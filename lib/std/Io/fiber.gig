@@ -173,6 +173,9 @@ pub const ClaimReason = enum(u32) {
 /// event sources (socket readiness, timer, cancellation) race safely via CAS,
 /// while only ONE event can ever claim and resume the continuation.
 pub const ClaimSlot = struct {
+    pub const is_sync = true;
+    pub const is_thread_safe = true;
+
     state: u32,
     fiber_ctx: Context,
     caller_ctx: Context,
@@ -184,6 +187,21 @@ pub const ClaimSlot = struct {
             .fiber_ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
             .caller_ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
             .payload = 0,
+        };
+    }
+
+    /// Safe handle constructor borrowing a region- or stack-pinned `ClaimSlot`.
+    pub fn handle(slot: &ClaimSlot) unique Continuation {
+        return unsafe blk: {
+            const res: unique Continuation = .{ .slot = @ptrCast(@constCast(slot)) };
+            break :blk move res;
+        };
+    }
+
+    /// Safe atomic load of the winning `ClaimReason`.
+    pub fn getReason(slot: &ClaimSlot) ClaimReason {
+        return unsafe blk: {
+            break :blk claimedReason(@ptrCast(slot));
         };
     }
 
@@ -213,11 +231,17 @@ pub const Continuation = struct {
         return .{ .slot = slot };
     }
 
+    unsafe fn forgetCont(cont: unique Continuation) void {
+        _ = cont;
+    }
+
     /// Consumes this one-shot continuation and attempts to claim it for `reason`.
     /// Returns `true` iff this event won the atomic one-shot claim.
     pub fn claim(cont: unique Continuation, reason: ClaimReason) bool {
         return unsafe blk: {
-            break :blk cont.slot.tryClaimRaw(reason);
+            const s = cont.slot;
+            forgetCont(move cont);
+            break :blk s.tryClaimRaw(reason);
         };
     }
 
@@ -225,11 +249,13 @@ pub const Continuation = struct {
     /// stores `payload`, and context-switches into the suspended fiber if claimed.
     pub fn resumeWith(cont: unique Continuation, reason: ClaimReason, payload: usize) bool {
         return unsafe blk: {
-            if (!cont.slot.tryClaimRaw(reason)) break :blk false;
-            cont.slot.payload = payload;
+            const s = cont.slot;
+            forgetCont(move cont);
+            if (!s.tryClaimRaw(reason)) break :blk false;
+            s.payload = payload;
             const sw: Switch = .{
-                .old = &cont.slot.caller_ctx,
-                .new = &cont.slot.fiber_ctx,
+                .old = &s.caller_ctx,
+                .new = &s.fiber_ctx,
             };
             _ = contextSwitch(@ptrCast(&sw));
             break :blk true;
@@ -239,6 +265,21 @@ pub const Continuation = struct {
     /// Cancels this one-shot continuation (alias for `claim(move cont, .canceled)`).
     pub fn cancel(cont: unique Continuation) bool {
         return claim(move cont, .canceled);
+    }
+
+    /// Dropping an unclaimed one-shot continuation automatically claims it with `.canceled`
+    /// and resumes any suspended fiber context so it can unwind without leaking its stack.
+    pub fn deinit(cont: unique Continuation) void {
+        unsafe {
+            if (!cont.slot.tryClaimRaw(.canceled)) return;
+            if (cont.slot.fiber_ctx.sp != 0) {
+                const sw: Switch = .{
+                    .old = &cont.slot.caller_ctx,
+                    .new = &cont.slot.fiber_ctx,
+                };
+                _ = contextSwitch(@ptrCast(&sw));
+            }
+        }
     }
 };
 

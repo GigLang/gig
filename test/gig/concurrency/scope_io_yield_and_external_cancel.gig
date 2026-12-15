@@ -1,0 +1,129 @@
+// ALSO: c-backend
+// EXPECT-STDOUT: a1;b1;a2;b2;|io-cancel-and-mutex-ok
+const std = @import("std");
+const builtin = @import("builtin");
+
+fn workerA(io: std.Io) !void {
+    std.debug.writeStdout("a1;");
+    try io.yield();
+    std.debug.writeStdout("a2;");
+}
+
+fn workerB(io: std.Io) !void {
+    std.debug.writeStdout("b1;");
+    try io.yield();
+    std.debug.writeStdout("b2;");
+}
+
+fn cancellableWorker(io: std.Io, n: u32) !u32 {
+    if (n == 1) {
+        // Simulate external cancellation via the `std.Io` handle; even `std.lang.checkCancel()`
+        // inside a nested scope must observe `io.requestCancel()` unless blocked!
+        io.requestCancel();
+        const prev = io.swapCancelProtection(.blocked);
+        std.debug.assert(prev == .unblocked);
+        // While blocked, neither `io.checkCancel()` nor `std.lang.checkCancel()` triggers!
+        try io.checkCancel();
+        try std.lang.checkCancel();
+        _ = io.swapCancelProtection(prev);
+    }
+    try io.yield();
+    tail return cancellableWorker(io, n + 1);
+}
+
+fn nestedObserver() !void {
+    scope {
+        const inner = spawn nestedLeaf();
+        try join inner;
+    }
+}
+
+fn nestedLeaf() !void {
+    std.lang.yieldNow();
+    try std.lang.checkCancel();
+}
+
+const Tally = struct {
+    sum: u64,
+};
+
+fn bumpMutex(mtx: &std.sync.Mutex(Tally), delta: u64, io: std.Io) !void {
+    const acq = mtx.acquire();
+    const cur = acq.@"1".sum;
+    // Yield while holding the Mutex in cooperative mode to prove a contending sibling fiber
+    // yields in `Mutex.spinLock` instead of deadlocking!
+    io.yield() catch {};
+    mtx.release(move acq.@"0", .{ .sum = cur + delta });
+}
+
+pub fn main() !void {
+    // 1. Cooperative `io.yield()` interleaving and yield count tracking.
+    {
+        const th = std.Io.Evented.init();
+        defer th.deinit();
+        const io = th.io();
+        scope(io) {
+            const ta = spawn workerA(io);
+            const tb = spawn workerB(io);
+            try join ta;
+            try join tb;
+        }
+        std.debug.assert(th.yieldCount() == 2);
+        std.debug.writeStdout("|");
+    }
+
+    // 2. External `io.requestCancel()` cascades into `scope(io)` and nested `scope`, respecting CancelProtection.
+    {
+        const th = std.Io.Evented.init();
+        defer th.deinit();
+        const io = th.io();
+        scope(io) {
+            const tw = spawn cancellableWorker(io, 0);
+            const tn = spawn nestedObserver();
+            const rw = join tw;
+            const rn = join tn;
+            std.debug.assert(if (rw) |_| false else |err| err == error.Canceled);
+            std.debug.assert(if (rn) |_| false else |err| err == error.Canceled);
+        }
+    }
+
+    // 3. `std.sync.Mutex(T)` shared safely via `&mtx` across spawned tasks (both cooperative and parallel).
+    {
+        const alloc = std.heap.page_allocator;
+        const mtx = try std.sync.Mutex(Tally).init(alloc, .{ .sum = 0 });
+        defer mtx.deinit();
+
+        const coop = std.Io.Evented.init();
+        defer coop.deinit();
+        const coop_io = coop.io();
+        scope(coop_io) {
+            const t1 = spawn bumpMutex(&mtx, 10, coop_io);
+            const t2 = spawn bumpMutex(&mtx, 20, coop_io);
+            const t3 = spawn bumpMutex(&mtx, 12, coop_io);
+            try join t1;
+            try join t2;
+            try join t3;
+        }
+
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+            const par = std.Io.Threaded.init();
+            defer par.deinit();
+            const par_io = par.io();
+            scope(par_io) {
+                const p1 = spawn bumpMutex(&mtx, 100, par_io);
+                const p2 = spawn bumpMutex(&mtx, 200, par_io);
+                try join p1;
+                try join p2;
+            }
+            const acq = mtx.acquire();
+            std.debug.assert(acq.@"1".sum == 342);
+            mtx.release(move acq.@"0", move acq.@"1");
+        } else {
+            const acq = mtx.acquire();
+            std.debug.assert(acq.@"1".sum == 42);
+            mtx.release(move acq.@"0", move acq.@"1");
+        }
+    }
+
+    std.debug.writeStdout("io-cancel-and-mutex-ok\n");
+}

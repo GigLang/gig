@@ -1,0 +1,94 @@
+// ALSO: c-backend
+// EXPECT-STDOUT: unjoined-result-drop-ok
+const std = @import("std");
+const builtin = @import("builtin");
+
+const Counter = struct {
+    drops: u32,
+};
+
+const Handle = struct {
+    counter_addr: usize,
+    tag: u32,
+
+    pub fn deinit(self: unique Handle) void {
+        unsafe {
+            const c: *raw Counter = @ptrFromInt(self.counter_addr);
+            _ = @atomicRmw(u32, &c.drops, .Add, self.tag, .acq_rel);
+        }
+    }
+};
+
+fn makeOwned(addr: usize, tag: u32) unique Handle {
+    return .{ .counter_addr = addr, .tag = tag };
+}
+
+fn makeFallible(addr: usize, tag: u32, fail_it: bool) error{Boom}!unique Handle {
+    if (fail_it) return error.Boom;
+    return .{ .counter_addr = addr, .tag = tag };
+}
+
+fn makeOptional(addr: usize, tag: u32, some: bool) ?unique Handle {
+    if (!some) return null;
+    return .{ .counter_addr = addr, .tag = tag };
+}
+
+fn runSuite(io: std.Io, addr: usize) void {
+    scope(io) {
+        // 1. Unjoined direct `unique Handle`: dropped once on scope drain (+1).
+        _ = spawn makeOwned(addr, 1);
+
+        // 2. Joined direct `unique Handle`: NOT dropped by Scope.release, dropped once by caller (+10).
+        const t_joined = spawn makeOwned(addr, 10);
+        const h_joined = join t_joined;
+        _ = h_joined;
+
+        // 3. Unjoined `!unique Handle` (Ok): dropped once on scope drain (+100).
+        _ = spawn makeFallible(addr, 100, false);
+
+        // 4. Unjoined `!unique Handle` (Err): destructor NOT called (+0).
+        _ = spawn makeFallible(addr, 9999, true);
+
+        // 5. Unjoined `?unique Handle` (Some): dropped once on scope drain (+1000).
+        _ = spawn makeOptional(addr, 1000, true);
+
+        // 6. Unjoined `?unique Handle` (null): destructor NOT called (+0).
+        _ = spawn makeOptional(addr, 9999, false);
+    }
+}
+
+pub fn main() !void {
+    region r {
+        const c_coop_ref = try r.create(Counter, .{ .drops = 0 });
+        const c_coop_addr = unsafe blk: {
+            break :blk @intFromPtr(c_coop_ref);
+        };
+        const coop_th = std.Io.Evented.init();
+        defer coop_th.deinit();
+        runSuite(coop_th.io(), c_coop_addr);
+
+        const coop_drops = unsafe blk: {
+            const p: *raw Counter = @ptrFromInt(c_coop_addr);
+            break :blk @atomicLoad(u32, &p.drops, .acquire);
+        };
+        std.debug.assert(coop_drops == 1111);
+
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+            const c_par_ref = try r.create(Counter, .{ .drops = 0 });
+            const c_par_addr = unsafe blk: {
+                break :blk @intFromPtr(c_par_ref);
+            };
+            const par_th = std.Io.Threaded.init();
+            defer par_th.deinit();
+            runSuite(par_th.io(), c_par_addr);
+
+            const par_drops = unsafe blk: {
+                const p: *raw Counter = @ptrFromInt(c_par_addr);
+                break :blk @atomicLoad(u32, &p.drops, .acquire);
+            };
+            std.debug.assert(par_drops == 1111);
+        }
+    }
+
+    std.debug.writeStdout("unjoined-result-drop-ok\n");
+}

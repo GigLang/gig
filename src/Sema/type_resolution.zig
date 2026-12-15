@@ -154,10 +154,11 @@ fn ensureLayoutResolvedInner(sema: *Sema, ty: Type, orig_ty: Type, reason: *cons
 /// are available from type *layout* resolution, see `ensureLayoutResolved`.
 ///
 /// Asserts that the *layout* of `ty` has already been resolved---see `ensureLayoutResolved`.
-pub fn ensureStructDefaultsResolved(sema: *Sema, ty: Type, src: LazySrcLoc) SemaError!void {
+pub fn ensureStructDefaultsResolved(sema: *Sema, raw_ty: Type, src: LazySrcLoc) SemaError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
+    const ty = raw_ty.unwrapGigQual(zcu);
 
     assert(ip.indexToKey(ty.toIntern()) == .struct_type);
     ty.assertHasLayout(zcu);

@@ -16282,7 +16282,8 @@ fn zirTypeInfo(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const ty = try sema.resolveType(block, src, inst_data.operand);
+    const raw_ty = try sema.resolveType(block, src, inst_data.operand);
+    const ty = if (raw_ty.zigTypeTag(zcu) == .pointer) raw_ty else raw_ty.unwrapGigQual(zcu);
     const type_info_ty = try sema.getStdLangType(src, .Type);
     const type_info_tag_ty = type_info_ty.unionTagType(zcu).?;
 
@@ -36374,6 +36375,115 @@ fn gigTypeHasDeinit(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type, depth
     return false;
 }
 
+fn gigTypeBoolMarker(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type, comptime marker_name: []const u8) CompileError!bool {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const base = ty.unwrapGigQual(zcu);
+    switch (base.zigTypeTag(zcu)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => {
+            if (base.zigTypeTag(zcu) != .@"opaque") try sema.ensureLayoutResolved(base, src, .init);
+            const marker = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, marker_name, .no_embedded_nulls);
+            if (base.getNamespace(zcu).unwrap()) |ns| {
+                if (try sema.namespaceLookupVal(block, src, ns, marker)) |ref| {
+                    if (sema.resolveValue(ref)) |v| {
+                        if (v.typeOf(zcu).zigTypeTag(zcu) == .bool and v.toBool()) return true;
+                    }
+                }
+            }
+        },
+        else => {},
+    }
+    return false;
+}
+
+/// Enforces Phase 5 `spawn` argument safety rules:
+/// 1. Plain non-borrowing values (and `Io` function-vtable handles),
+/// 2. Exclusively owned `unique` values transferred by `move`,
+/// 3. Deeply immutable `frozen` values/borrows (or shared borrows of plain immutable / `is_sync` types).
+fn gigValidateSpawnParamType(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    ty: Type,
+    in_unique: bool,
+    depth: u8,
+) CompileError!void {
+    if (depth > 16) return;
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+
+    if (depth == 0 and ty.isRawPtr(zcu)) {
+        return sema.requireUnsafe(block, src, "capturing a raw pointer in 'spawn'");
+    }
+    if (ty.isFrozen(zcu)) {
+        if (ty.isRawPtr(zcu)) {
+            return sema.requireUnsafe(block, src, "capturing a raw pointer in 'spawn'");
+        }
+        return;
+    }
+
+    const now_unique = in_unique or ty.isUnique(zcu);
+    const base = ty.unwrapGigQual(zcu);
+    switch (ip.indexToKey(base.toIntern())) {
+        .ptr_type => |p| {
+            if (p.gig_flags.is_raw) {
+                if (!now_unique) {
+                    return sema.requireUnsafe(block, src, "capturing a raw pointer in 'spawn'");
+                }
+                return;
+            }
+            if (p.gig_flags.is_frozen) return;
+            if (p.gig_flags.is_unique) {
+                return sema.gigValidateSpawnParamType(block, src, .fromInterned(p.child), true, depth + 1);
+            }
+            const child_ty: Type = .fromInterned(p.child);
+            if (child_ty.isFrozen(zcu)) return;
+            if (p.flags.size == .one and (try sema.gigTypeBoolMarker(block, src, child_ty, "is_sync") or
+                try sema.gigTypeBoolMarker(block, src, child_ty, "is_thread_safe")))
+            {
+                return;
+            }
+            if (child_ty.isAffine(zcu)) {
+                return sema.fail(
+                    block,
+                    src,
+                    "cannot capture non-'frozen' shared borrow '{f}' in 'spawn'; freeze the value with 'freeze(move ...)' first",
+                    .{ty.fmt(zcu)},
+                );
+            }
+            // Shared borrow crosses an indirection that is NOT exclusively owned: raw pointers behind `&` require `unsafe`.
+            return sema.gigValidateSpawnParamType(block, src, child_ty, false, depth + 1);
+        },
+        .func_type => {},
+        .opt_type => |child| try sema.gigValidateSpawnParamType(block, src, .fromInterned(child), now_unique, depth + 1),
+        .error_union_type => |eu| try sema.gigValidateSpawnParamType(block, src, .fromInterned(eu.payload_type), now_unique, depth + 1),
+        .array_type => |arr| try sema.gigValidateSpawnParamType(block, src, .fromInterned(arr.child), now_unique, depth + 1),
+        .vector_type => |vec| try sema.gigValidateSpawnParamType(block, src, .fromInterned(vec.child), now_unique, depth + 1),
+        .tuple_type => |tup| {
+            for (tup.types.get(ip)) |ft| {
+                try sema.gigValidateSpawnParamType(block, src, .fromInterned(ft), now_unique, depth + 1);
+            }
+        },
+        .struct_type => {
+            try sema.ensureLayoutResolved(base, src, .init);
+            if (!now_unique and (try sema.gigTypeBoolMarker(block, src, base, "is_sync") or
+                try sema.gigTypeBoolMarker(block, src, base, "is_thread_safe"))) return;
+            const st = ip.loadStructType(base.toIntern());
+            for (st.field_types.get(ip)) |ft| {
+                try sema.gigValidateSpawnParamType(block, src, .fromInterned(ft), now_unique, depth + 1);
+            }
+        },
+        .union_type => {
+            try sema.ensureLayoutResolved(base, src, .init);
+            const un = ip.loadUnionType(base.toIntern());
+            for (un.field_types.get(ip)) |ft| {
+                try sema.gigValidateSpawnParamType(block, src, .fromInterned(ft), now_unique, depth + 1);
+            }
+        },
+        else => {},
+    }
+}
+
 fn gigQueueLeafDeinits(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type, depth: u8) CompileError!void {
     if (depth > 8) return;
     const zcu = sema.pt.zcu;
@@ -36753,9 +36863,7 @@ fn zirGigSpawn(
         const arg_air = sema.resolveInst(arg_zir);
         const param_ty: Type = .fromInterned(param_types[idx]);
         coerced_args[idx] = try sema.coerce(block, param_ty, arg_air, src);
-        if (param_ty.containsRawPtr(zcu)) {
-            try sema.requireUnsafe(block, src, "capturing a raw pointer in 'spawn'");
-        }
+        try sema.gigValidateSpawnParamType(block, src, param_ty, false, 0);
     }
 
     if (callee_ty_raw.zigTypeTag(zcu) != .@"fn" or sema.resolveValue(callee_raw) == null) {
@@ -36776,11 +36884,12 @@ fn zirGigSpawn(
         const pty: Type = .fromInterned(param_ip);
         if (pty.isAffine(zcu)) {
             try sema.ensureLayoutResolved(pty, src, .init);
-            if (try sema.gigTypeIsMustConsume(block, src, pty, 0) or (try sema.gigLookupDeinit(block, src, pty)) != null) {
+            if (try sema.gigTypeIsMustConsume(block, src, pty, 0) or try sema.gigTypeHasDeinit(block, src, pty, 0)) {
                 skippable = false;
             }
         }
     }
+    const must_join = try sema.gigTypeIsMustConsume(block, src, ret_ty, 0);
 
     const tuple_values = try sema.arena.alloc(InternPool.Index, param_types.len);
     @memset(tuple_values, .none); // every field is a runtime value
@@ -36801,7 +36910,8 @@ fn zirGigSpawn(
         break :blk try block.addAggregateInit(tuple_ty, coerced_args);
     };
     const skippable_ref = if (skippable) Air.Inst.Ref.bool_true else Air.Inst.Ref.bool_false;
-    const handle = try sema.gigCallScopeFn(block, src, "spawnTask", &.{ scope_alloc, callee_ref, skippable_ref, args_tuple });
+    const must_join_ref = if (must_join) Air.Inst.Ref.bool_true else Air.Inst.Ref.bool_false;
+    const handle = try sema.gigCallScopeFn(block, src, "spawnTask", &.{ scope_alloc, callee_ref, skippable_ref, must_join_ref, args_tuple });
 
     // Marker for the checker: the queued task's capture rules and the handle's scope. Its value is the handle.
     try sema.air_extra.ensureUnusedCapacity(sema.gpa, @typeInfo(Air.GigSpawn).@"struct".field_names.len + coerced_args.len);

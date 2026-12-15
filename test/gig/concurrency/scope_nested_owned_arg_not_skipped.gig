@@ -1,0 +1,81 @@
+// ALSO: c-backend
+// EXPECT-STDOUT: nested-owned-args-ok
+const std = @import("std");
+
+const Counter = struct {
+    drops: u32,
+};
+
+const Handle = struct {
+    addr: usize,
+    weight: u32,
+
+    pub fn deinit(self: unique Handle) void {
+        unsafe {
+            const c: *raw Counter = @ptrFromInt(self.addr);
+            _ = @atomicRmw(u32, &c.drops, .Add, self.weight, .acq_rel);
+        }
+    }
+};
+
+// Wrapper has NO `deinit` of its own, only an inner `unique Handle` field WITH `deinit`.
+const Wrapper = struct {
+    inner: unique Handle,
+};
+
+fn takeOpt(mh: ?unique Handle) void {
+    if (mh) |h| {
+        _ = h;
+    }
+}
+
+fn takeErrUnion(eh: error{Nope}!unique Handle) void {
+    if (eh) |h| {
+        _ = h;
+    } else |_| {}
+}
+
+fn takeWrapper(w: unique Wrapper) void {
+    _ = w.inner;
+}
+
+fn skippablePlain(addr: usize) void {
+    // Must be skipped when scope cancels before starting!
+    unsafe {
+        const c: *raw Counter = @ptrFromInt(addr);
+        _ = @atomicRmw(u32, &c.drops, .Add, 9000, .acq_rel);
+    }
+}
+
+fn triggerEarlyCancel(addr: usize) !void {
+    const h1: ?unique Handle = .{ .addr = addr, .weight = 1 };
+    const h2: error{Nope}!unique Handle = .{ .addr = addr, .weight = 10 };
+    const w3: unique Wrapper = .{ .inner = .{ .addr = addr, .weight = 100 } };
+
+    scope {
+        // None of these fibers have started when `return error.Abort` cancels the scope:
+        // `skippablePlain` MUST be skipped, whereas `takeOpt`, `takeErrUnion`, and `takeWrapper`
+        // own nested `Handle` values with `deinit` and MUST run to drop their owned payloads!
+        _ = spawn skippablePlain(addr);
+        _ = spawn takeOpt(move h1);
+        _ = spawn takeErrUnion(move h2);
+        _ = spawn takeWrapper(move w3);
+        return error.Abort;
+    }
+}
+
+pub fn main() !void {
+    region r {
+        const c_ref = try r.create(Counter, .{ .drops = 0 });
+        const addr = unsafe blk: {
+            break :blk @intFromPtr(c_ref);
+        };
+        triggerEarlyCancel(addr) catch {};
+        const drops = unsafe blk: {
+            const c: *raw Counter = @ptrFromInt(addr);
+            break :blk @atomicLoad(u32, &c.drops, .acquire);
+        };
+        std.debug.assert(drops == 111);
+    }
+    std.debug.writeStdout("nested-owned-args-ok\n");
+}

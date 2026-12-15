@@ -1531,7 +1531,8 @@ fn gigSpawnExpr(
     defer astgen.scratch.items.len = scratch_top;
 
     for (full_call.ast.params) |arg_node| {
-        const arg_ref = try expr(gz, scope, .{ .rl = .none }, arg_node);
+        const arg_ref_raw = try expr(gz, scope, .{ .rl = .none }, arg_node);
+        const arg_ref = try moveIfBindingIdent(gz, arg_ref_raw, arg_node);
         try astgen.scratch.append(astgen.gpa, @backingInt(arg_ref));
     }
 
@@ -1564,7 +1565,8 @@ fn gigJoinExpr(
     node: Ast.Node.Index,
 ) InnerError!Zir.Inst.Ref {
     const task_node = gz.astgen.tree.nodeData(node).node;
-    const task_ref = try expr(gz, scope, .{ .rl = .none }, task_node);
+    const task_ref_raw = try expr(gz, scope, .{ .rl = .none }, task_node);
+    const task_ref = try moveIfBindingIdent(gz, task_ref_raw, task_node);
     const result = try gz.addExtendedPayload(.gig_join, Zir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(node),
         .operand = task_ref,

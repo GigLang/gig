@@ -661,7 +661,7 @@ pub const Type = union(enum) {
     @"fn": Fn,
     @"opaque": Opaque,
     frame: Frame,
-    @"anyframe": AnyFrame,
+    anyframe: AnyFrame,
     vector: Vector,
     enum_literal,
     spirv: Spirv,
@@ -1558,8 +1558,7 @@ pub const Region = struct {
                   [flags] "{r10}" (@as(usize, 0x22)),
                   [fd] "{r8}" (@as(usize, @bitCast(@as(isize, -1)))),
                   [off] "{r9}" (@as(usize, 0)),
-                : .{ .rcx = true, .r11 = true, .memory = true }
-            );
+                : .{ .rcx = true, .r11 = true, .memory = true });
         }
         if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
             return asm volatile ("svc #0"
@@ -1571,8 +1570,7 @@ pub const Region = struct {
                   [flags] "{x3}" (@as(usize, 0x22)),
                   [fd] "{x4}" (@as(usize, @bitCast(@as(isize, -1)))),
                   [off] "{x5}" (@as(usize, 0)),
-                : .{ .memory = true }
-            );
+                : .{ .memory = true });
         }
         @trap();
     }
@@ -1584,16 +1582,14 @@ pub const Region = struct {
                 : [num] "{rax}" (@as(usize, 11)),
                   [addr] "{rdi}" (addr),
                   [len] "{rsi}" (size),
-                : .{ .rcx = true, .r11 = true, .memory = true }
-            );
+                : .{ .rcx = true, .r11 = true, .memory = true });
         } else if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
             return asm volatile ("svc #0"
                 : [ret] "={x0}" (-> usize),
                 : [num] "{x8}" (@as(usize, 215)),
                   [addr] "{x0}" (addr),
                   [len] "{x1}" (size),
-                : .{ .memory = true }
-            );
+                : .{ .memory = true });
         }
         return 0;
     }
@@ -1605,7 +1601,7 @@ pub const TaskHeader = struct {
     /// Next task spawned in the same scope, oldest first.
     next: ?*raw TaskHeader,
     owner: *raw Scope,
-    /// 0 = pending (never started), 1 = started (running or suspended), 2 = finished.
+    /// 0 = pending (never started), 1 = started (running or suspended), 2 = finished, 3 = skipped, 4 = joined.
     state: u32,
     /// Cancellation may skip this task while it is still pending: it owns nothing that needs cleanup.
     skippable: bool,
@@ -1622,6 +1618,8 @@ pub const TaskHeader = struct {
     ctx: std.Io.fiber.Context,
     /// Runs the task's function to completion and stores its result.
     run: &fn (*raw TaskHeader) void,
+    /// Drops an unjoined task's result if it ran to completion (`state == 2`).
+    drop_result: &fn (*raw TaskHeader) void,
     /// Where the result lives inside the block.
     result: *raw anyopaque,
 };
@@ -1636,7 +1634,14 @@ pub const Canceled = error{Canceled};
 
 /// The affine handle returned by `spawn f(args)`; `join task` evaluates to the function's result.
 pub fn Task(comptime R: type) type {
+    return TaskWith(R, false);
+}
+
+/// Affine handle returned by `spawn f(args)`; linear (`must_consume`) when `R` itself is `must_consume`.
+pub fn TaskWith(comptime R: type, comptime must_join: bool) type {
     return struct {
+        pub const must_consume = must_join;
+
         header: unique TaskRef,
 
         /// Waits for the task (running it, or letting its siblings run while it is suspended, or blocking
@@ -1644,9 +1649,11 @@ pub fn Task(comptime R: type) type {
         pub fn @"join"(self: unique @This()) R {
             return unsafe blk: {
                 const task = self.header.task;
+                std.mem.forget(move self);
                 Scope.joinLoop(task.owner, task);
                 const result_ptr: *raw R = @ptrCast(@alignCast(task.result));
                 const result = result_ptr.*;
+                task.state = 4;
                 Scope.unlink(task.owner, task);
                 Scope.release(task);
                 break :blk result;
@@ -1689,6 +1696,8 @@ pub const Scope = struct {
     canceled: bool,
     /// Whether tasks run on OS threads instead of as fibers.
     parallel: bool,
+    /// Optional `std.Io` backend state attached via `scope(io)` so external `io.requestCancel()` cascades into this scope.
+    io_state: ?*raw std.Io.BackendState,
     /// The task whose code created this scope (null on the main flow): cancellation reaches through it.
     enclosing: ?*raw TaskHeader,
     /// Where the code that drives this scope's fiber tasks continues when a task yields or finishes.
@@ -1708,6 +1717,7 @@ pub const Scope = struct {
                 .canceled = false,
                 // Tasks started from a thread task are thread tasks too: fibers belong to the main thread.
                 .parallel = if (enclosing) |t| t.thread_slot != no_thread else false,
+                .io_state = null,
                 .enclosing = enclosing,
                 .driver = .{ .sp = 0, .fp = 0, .pc = 0 },
             };
@@ -1715,25 +1725,35 @@ pub const Scope = struct {
     }
 
     /// `scope(io) { ... }`: like `init`, but a threaded backend (`std.Io.Threaded`) makes the tasks run in
-    /// parallel. Anything else that is passed as `io` leaves the scope cooperative.
+    /// parallel, and external cancellation on `io` cascades into the scope.
     pub fn initIo(io: anytype) Scope {
         return unsafe blk: {
             const enclosing = currentTask();
-            const requested = if (@TypeOf(io) == std.Io) backendIsParallel(io) else false;
+            const io_state: ?*raw std.Io.BackendState = if (@TypeOf(io) == std.Io and io.userdata != 0)
+                @ptrFromInt(io.userdata)
+            else
+                null;
+            const requested = if (io_state) |st| @atomicLoad(u32, &st.parallel, .acquire) != 0 else false;
             break :blk .{
                 .head = null,
                 .last = null,
                 .canceled = false,
                 .parallel = requested or (if (enclosing) |t| t.thread_slot != no_thread else false),
+                .io_state = io_state,
                 .enclosing = enclosing,
                 .driver = .{ .sp = 0, .fp = 0, .pc = 0 },
             };
         };
     }
 
-    unsafe fn backendIsParallel(io: std.Io) bool {
-        const state: *raw std.Io.BackendState = @ptrFromInt(io.userdata);
-        return @atomicLoad(u32, &state.parallel, .acquire) != 0;
+    unsafe fn scopeCanceled(self: *raw Scope) bool {
+        if (@atomicLoad(bool, &self.canceled, .acquire)) return true;
+        if (self.io_state) |st| {
+            if (@atomicLoad(u32, &st.protection, .acquire) == 0 and @atomicLoad(u32, &st.canceled, .acquire) != 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// Requests cancellation: pending skippable tasks will not be started, running ones see it at their
@@ -1750,7 +1770,7 @@ pub const Scope = struct {
             if (self.parallel) {
                 waitAllThreads(self.head);
             } else {
-                if (@atomicLoad(bool, &self.canceled, .acquire)) skipPending(self.head);
+                if (scopeCanceled(self)) skipPending(self.head);
                 runRounds(self);
             }
             releaseAll(self);
@@ -1759,7 +1779,13 @@ pub const Scope = struct {
 
     /// Compiler entry point for `spawn f(args)`: allocates the task block, queues it and returns its handle.
     /// `skippable` is true if no argument owns anything that needs a destructor or must be consumed.
-    pub fn spawnTask(self: *raw Scope, comptime f: anytype, comptime skippable: bool, args: anytype) Task(ReturnOf(f)) {
+    pub fn spawnTask(
+        self: *raw Scope,
+        comptime f: anytype,
+        comptime skippable: bool,
+        comptime must_join: bool,
+        args: anytype,
+    ) TaskWith(ReturnOf(f), must_join) {
         const R = ReturnOf(f);
         const B = Block(@TypeOf(args), R);
         return unsafe blk: {
@@ -1779,10 +1805,11 @@ pub const Scope = struct {
                 .thread_slot = no_thread,
                 .tid_word = 0,
                 .ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
-                .run = &Runner(f, B).run,
+                .run = &Runner(f, B, must_join).run,
+                .drop_result = &Runner(f, B, must_join).dropResult,
                 .result = &task_block.result,
             };
-            task_block.args = args;
+            task_block.args = move args;
             if (self.last) |prev_last| {
                 prev_last.next = &task_block.header;
             } else {
@@ -1881,7 +1908,7 @@ pub const Scope = struct {
     }
 
     unsafe fn taskCanceled(task: *raw TaskHeader) bool {
-        if (@atomicLoad(bool, &task.owner.canceled, .acquire)) return true;
+        if (scopeCanceled(task.owner)) return true;
         const outer = task.owner.enclosing orelse return false;
         tail return taskCanceled(outer);
     }
@@ -1951,8 +1978,8 @@ pub const Scope = struct {
             waitThread(target);
             return;
         }
-        if (target.state != 2) resumeTask(self, target);
-        if (target.state == 2) return;
+        if (target.state < 2) resumeTask(self, target);
+        if (target.state >= 2) return;
         resumeOthers(self, self.head, target);
         // Waiting inside a task must not hold up that task's own scope: let it run other tasks meanwhile.
         suspendCurrent();
@@ -1962,13 +1989,13 @@ pub const Scope = struct {
     unsafe fn resumeOthers(self: *raw Scope, node: ?*raw TaskHeader, target: *raw TaskHeader) void {
         const task = node orelse return;
         const next = task.next;
-        if (task != target and task.state != 2) resumeTask(self, task);
+        if (task != target and task.state < 2) resumeTask(self, task);
         tail return resumeOthers(self, next, target);
     }
 
     unsafe fn skipPending(node: ?*raw TaskHeader) void {
         const task = node orelse return;
-        if (task.state == 0 and task.skippable) task.state = 2;
+        if (task.state == 0 and task.skippable) task.state = 3;
         tail return skipPending(task.next);
     }
 
@@ -1981,14 +2008,14 @@ pub const Scope = struct {
 
     unsafe fn anyUnfinished(node: ?*raw TaskHeader) bool {
         const task = node orelse return false;
-        if (task.state != 2) return true;
+        if (task.state < 2) return true;
         tail return anyUnfinished(task.next);
     }
 
     unsafe fn resumeRound(self: *raw Scope, node: ?*raw TaskHeader) void {
         const task = node orelse return;
         const next = task.next;
-        if (task.state != 2) resumeTask(self, task);
+        if (task.state < 2) resumeTask(self, task);
         tail return resumeRound(self, next);
     }
 
@@ -2102,6 +2129,7 @@ pub const Scope = struct {
     }
 
     unsafe fn release(task: *raw TaskHeader) void {
+        if (task.state == 2) task.drop_result(task);
         const stack = task.stack_base;
         const stack_len = task.stack_len;
         const thread_slot = task.thread_slot;
@@ -2256,7 +2284,8 @@ fn Block(comptime Args: type, comptime R: type) type {
     };
 }
 
-fn Runner(comptime f: anytype, comptime B: type) type {
+fn Runner(comptime f: anytype, comptime B: type, comptime must_join: bool) type {
+    const R = ReturnOf(f);
     return struct {
         fn run(h: *raw TaskHeader) void {
             unsafe {
@@ -2264,5 +2293,35 @@ fn Runner(comptime f: anytype, comptime B: type) type {
                 blk.result = @call(.auto, f, blk.args);
             }
         }
+
+        fn dropResult(h: *raw TaskHeader) void {
+            if (comptime must_join) return;
+            const res_ptr: *raw const R = unsafe blk: {
+                const b: *raw B = @fieldParentPtr("header", h);
+                break :blk &b.result;
+            };
+            dropTaskValue(R, res_ptr);
+        }
     };
+}
+
+fn dropTaskValue(comptime T: type, ptr: *raw const T) void {
+    switch (@typeInfo(T)) {
+        .error_union => |eu| {
+            if (comptime eu.payload == void) return;
+            const val: T = unsafe blk: {
+                break :blk ptr.*;
+            };
+            if (val) |payload| {
+                _ = payload;
+            } else |_| {}
+        },
+        .optional, .@"struct", .@"union", .array => {
+            const val: T = unsafe blk: {
+                break :blk ptr.*;
+            };
+            _ = val;
+        },
+        else => {},
+    }
 }

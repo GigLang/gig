@@ -117,13 +117,20 @@ pub const Threaded = struct {
     }
 
     fn vCheckCancel(ctx: usize) Cancelable!void {
-        if (ctx == 0) return;
-        return unsafe blk: {
-            const st: *raw BackendState = @ptrFromInt(ctx);
-            const prot = @atomicLoad(u32, &st.protection, .acquire);
-            if (prot == @backingInt(CancelProtection.blocked)) break :blk;
-            if (@atomicLoad(u32, &st.canceled, .acquire) != 0) break :blk error.Canceled;
-        };
+        if (ctx != 0) {
+            const blocked = unsafe blk: {
+                const st: *raw BackendState = @ptrFromInt(ctx);
+                if (@atomicLoad(u32, &st.protection, .acquire) == @backingInt(CancelProtection.blocked)) break :blk true;
+                break :blk false;
+            };
+            if (blocked) return;
+            const backend_canceled = unsafe blk: {
+                const st: *raw BackendState = @ptrFromInt(ctx);
+                break :blk @atomicLoad(u32, &st.canceled, .acquire) != 0;
+            };
+            if (backend_canceled) return error.Canceled;
+        }
+        if (std.lang.isCanceled()) return error.Canceled;
     }
 
     fn vRequestCancel(ctx: usize) void {
@@ -135,11 +142,19 @@ pub const Threaded = struct {
     }
 
     fn vIsCanceled(ctx: usize) bool {
-        if (ctx == 0) return false;
-        return unsafe blk: {
-            const st: *raw BackendState = @ptrFromInt(ctx);
-            break :blk @atomicLoad(u32, &st.canceled, .acquire) != 0;
-        };
+        if (ctx != 0) {
+            const blocked = unsafe blk: {
+                const st: *raw BackendState = @ptrFromInt(ctx);
+                break :blk @atomicLoad(u32, &st.protection, .acquire) == @backingInt(CancelProtection.blocked);
+            };
+            if (blocked) return false;
+            const backend_canceled = unsafe blk: {
+                const st: *raw BackendState = @ptrFromInt(ctx);
+                break :blk @atomicLoad(u32, &st.canceled, .acquire) != 0;
+            };
+            if (backend_canceled) return true;
+        }
+        return std.lang.isCanceled();
     }
 
     fn vSwapCancelProtection(ctx: usize, next: CancelProtection) CancelProtection {
@@ -153,11 +168,14 @@ pub const Threaded = struct {
 
     fn vYield(ctx: usize) Cancelable!void {
         try vCheckCancel(ctx);
-        if (ctx == 0) return;
-        unsafe {
-            const st: *raw BackendState = @ptrFromInt(ctx);
-            _ = @atomicRmw(u64, &st.yield_count, .Add, 1, .monotonic);
+        if (ctx != 0) {
+            unsafe {
+                const st: *raw BackendState = @ptrFromInt(ctx);
+                _ = @atomicRmw(u64, &st.yield_count, .Add, 1, .monotonic);
+            }
         }
+        std.lang.yieldNow();
+        try vCheckCancel(ctx);
     }
 
     fn vWrite(ctx: usize, fd: usize, bytes: []u8) IoError!usize {

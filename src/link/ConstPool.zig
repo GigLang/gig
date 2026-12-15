@@ -204,8 +204,9 @@ fn update(pool: *ConstPool, pt: Zcu.PerThread, user: User, index: ConstPool.Inde
         try user.updateConstIncomplete(pt, index, val);
     }
 }
-fn checkType(pool: *const ConstPool, ty: Type, zcu: *const Zcu) bool {
-    if (ty.isGenericPoison()) return true;
+fn checkType(pool: *const ConstPool, raw_ty: Type, zcu: *const Zcu) bool {
+    if (raw_ty.isGenericPoison()) return true;
+    const ty = raw_ty.unwrapGigQual(zcu);
     return switch (ty.zigTypeTag(zcu)) {
         .type,
         .void,
@@ -250,8 +251,9 @@ fn checkType(pool: *const ConstPool, ty: Type, zcu: *const Zcu) bool {
         },
     };
 }
-fn registerTypeDeps(pool: *ConstPool, root: Index, ty: Type, zcu: *const Zcu) Allocator.Error!void {
-    if (ty.isGenericPoison()) return;
+fn registerTypeDeps(pool: *ConstPool, root: Index, raw_ty: Type, zcu: *const Zcu) Allocator.Error!void {
+    if (raw_ty.isGenericPoison()) return;
+    const ty = raw_ty.unwrapGigQual(zcu);
     switch (ty.zigTypeTag(zcu)) {
         .type,
         .void,

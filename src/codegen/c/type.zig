@@ -1039,8 +1039,8 @@ pub const CType = union(enum) {
         ty: Type,
         zcu: *const Zcu,
         pub fn format(ctx: FormatZigType, w: *Writer) Writer.Error!void {
-            const ty = ctx.ty;
             const zcu = ctx.zcu;
+            const ty = ctx.ty.unwrapGigQual(zcu);
             const ip = &zcu.intern_pool;
             switch (ty.zigTypeTag(zcu)) {
                 .frame => unreachable,

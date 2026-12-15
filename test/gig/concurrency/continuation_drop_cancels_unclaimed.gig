@@ -1,0 +1,47 @@
+// ALSO: c-backend
+// EXPECT-STDOUT: continuation-drop-ok
+const std = @import("std");
+const fiber = std.Io.fiber;
+
+fn raceClaim(slot: &fiber.ClaimSlot, reason: fiber.ClaimReason) u32 {
+    const cont = slot.handle();
+    return if (cont.claim(reason)) 1 else 0;
+}
+
+pub fn main() !void {
+    // 1. Dropping an unclaimed `unique Continuation` at scope exit automatically transitions
+    // its `ClaimSlot` to `.canceled` so subsequent claims fail deterministically (100% safe API!).
+    region r {
+        const slot = try r.create(fiber.ClaimSlot, fiber.ClaimSlot.init());
+        {
+            const unclaimed = slot.handle();
+            _ = &unclaimed;
+            // `unclaimed` goes out of scope here without explicit `claim`/`cancel` -> `deinit` cancels it!
+        }
+        std.debug.assert(!slot.handle().claim(.ready));
+        std.debug.assert(slot.getReason() == .canceled);
+    }
+
+    // 2. Dropping an ALREADY-claimed `Continuation` handle is a harmless no-op (`reason` stays `.ready`),
+    // and concurrent `spawn` racers sharing `&ClaimSlot` produce exactly 1 winner!
+    region r2 {
+        const slot = try r2.create(fiber.ClaimSlot, fiber.ClaimSlot.init());
+        const winners = blk: {
+            scope {
+                const t1 = spawn raceClaim(slot, .ready);
+                const t2 = spawn raceClaim(slot, .timeout);
+                const t3 = spawn raceClaim(slot, .canceled);
+                break :blk (join t1) + (join t2) + (join t3);
+            }
+        };
+        std.debug.assert(winners == 1);
+        const winning_reason = slot.getReason();
+        {
+            const stale = slot.handle();
+            _ = &stale;
+        }
+        std.debug.assert(slot.getReason() == winning_reason);
+    }
+
+    std.debug.writeStdout("continuation-drop-ok\n");
+}

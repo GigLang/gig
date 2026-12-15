@@ -372,6 +372,7 @@ const BlockTarget = struct {
 
 const LoopTarget = struct {
     loop_inst: Air.Inst.Index,
+    active_scopes_at_entry: []const u32,
     repeat_state: ?PathState = null,
 };
 
@@ -411,6 +412,8 @@ const Checker = struct {
     id_to_place: std.ArrayListUnmanaged(Air.Inst.Index) = .empty,
     /// Maps a local `.alloc` and any direct projection of it to the root `.alloc` instruction.
     local_slot_root: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty,
+    /// Lexical depth at which each SSA instruction was defined.
+    inst_depth: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
     /// `.alloc` instructions and their `make_ptr_const` containers (not standalone user borrows of themselves).
     binding_ptrs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
     block_targets: std.ArrayListUnmanaged(BlockTarget) = .empty,
@@ -526,7 +529,7 @@ const Checker = struct {
                         const arg_idx = arg_ref.toIndex() orelse continue;
                         const arg_ty = c.air.typeOf(arg_ref, ip);
                         try c.ensurePointeeLayoutsResolved(arg_ty);
-                        if (!arg_ty.isAffine(zcu)) {
+                        if (arg_ty.containsBorrow(zcu)) {
                             if (c.holder_index.get(arg_idx)) |hid| {
                                 const gop = try c.scope_spawns.getOrPut(c.arena, scope_id);
                                 if (!gop.found_existing) gop.value_ptr.* = .empty;
@@ -1809,6 +1812,7 @@ const Checker = struct {
         const datas = c.air.instructions.items(.data);
 
         for (body) |inst| {
+            _ = try c.inst_depth.getOrPutValue(c.arena, inst, state.depth);
             const tag = tags[@backingInt(inst)];
             const data = datas[@backingInt(inst)];
             if (tag == .dbg_stmt) {
@@ -1877,6 +1881,9 @@ const Checker = struct {
                         try c.checkNotMoved(state, val_ref);
                         const v_root = state.resolveRoot(v_idx);
                         try state.aliases.put(c.gpa, d_idx, v_root);
+                        if (c.inst_depth.get(v_root)) |vd| {
+                            try state.origins.put(c.gpa, d_idx, .{ .lexical = .{ .local_stack = vd } });
+                        }
                         if (c.air.typeOf(val_ref, ip).isAffine(zcu) and !state.places.contains(v_root)) {
                             try state.places.put(c.gpa, v_root, .initialized);
                         }
@@ -2109,18 +2116,21 @@ const Checker = struct {
                     const args: []const Air.Inst.Ref = @ptrCast(c.air.extra.items[extra.end..][0..extra.data.args_len]);
                     for (args) |arg_ref| {
                         const arg_ty = c.air.typeOf(arg_ref, ip);
-                        if (!arg_ty.isAffine(zcu) and arg_ty.containsBorrow(zcu)) {
-                            // Central Concurrency-Lifetime Rule: any borrowed capture must outlive the scope!
-                            const arg_origin = c.originOf(state, arg_ref);
+                        const arg_origin = c.originOf(state, arg_ref);
+                        if (arg_origin.lexical == .task_handle) {
+                            return c.fail("cannot capture a task handle inside another 'spawn'", .{});
+                        }
+                        if (arg_ty.containsBorrow(zcu)) {
+                            // Central Concurrency-Lifetime Rule: any borrowed capture must strictly outlive the scope!
                             switch (arg_origin.lexical) {
                                 .static => {},
-                                .local_stack => |d| if (d > scope_depth) {
+                                .local_stack => |d| if (d >= scope_depth) {
                                     return c.fail("spawned task borrows local memory that does not outlive the enclosing 'scope' block", .{});
                                 },
-                                .named_region => |nr| if (nr.depth > scope_depth) {
+                                .named_region => |nr| if (nr.depth >= scope_depth) {
                                     return c.fail("spawned task borrows memory from a region shorter than the enclosing 'scope' block", .{});
                                 },
-                                .task_handle => return c.fail("cannot capture a task handle inside another 'spawn'", .{}),
+                                .task_handle => unreachable,
                             }
                         }
                     }
@@ -2559,6 +2569,19 @@ const Checker = struct {
                     }
                     for (c.block_targets.items) |*bt| {
                         if (bt.block_inst == data.br.block_inst) {
+                            // Pass C: verify no active `scope` was bypassed without `gig_scope_end`.
+                            for (state.scope_stack.items) |sf| {
+                                var was_active = false;
+                                for (bt.active_scopes_at_entry) |asid| {
+                                    if (asid == sf.scope_id) {
+                                        was_active = true;
+                                        break;
+                                    }
+                                }
+                                if (!was_active) {
+                                    return c.fail("control flow exits 'scope' block without draining spawned tasks", .{});
+                                }
+                            }
                             if (bt.exit_state) |*es| {
                                 try es.mergeFrom(c.gpa, c.arena, state);
                             } else {
@@ -2571,6 +2594,9 @@ const Checker = struct {
                 },
 
                 .ret, .ret_safe, .ret_load => {
+                    if (state.scope_stack.items.len > 0) {
+                        return c.fail("control flow exits function without draining active 'scope' block", .{});
+                    }
                     const op_ref = data.un_op;
                     try c.checkNotMoved(state, op_ref);
                     if (tag != .ret_load) {
@@ -2715,7 +2741,10 @@ const Checker = struct {
                     const sub = c.air.extraData(Air.Block, data.ty_pl.payload);
                     const sub_body: []const Air.Inst.Index = @ptrCast(c.air.extra.items[sub.end..][0..sub.data.body_len]);
 
-                    try c.loop_targets.append(c.gpa, .{ .loop_inst = inst });
+                    const active_s = try c.arena.alloc(u32, state.scope_stack.items.len);
+                    for (state.scope_stack.items, 0..) |sf, si| active_s[si] = sf.scope_id;
+
+                    try c.loop_targets.append(c.gpa, .{ .loop_inst = inst, .active_scopes_at_entry = active_s });
                     state.depth += 1;
                     _ = try c.checkBody(sub_body, state);
                     var lt = c.loop_targets.pop().?;
@@ -2723,7 +2752,7 @@ const Checker = struct {
                     // If any path inside the loop hit `repeat`, re-run the loop body with
                     // the merged back-edge state to catch moving an outer unique value across iterations!
                     if (lt.repeat_state) |*rs| {
-                        try c.loop_targets.append(c.gpa, .{ .loop_inst = inst });
+                        try c.loop_targets.append(c.gpa, .{ .loop_inst = inst, .active_scopes_at_entry = active_s });
                         _ = try c.checkBody(sub_body, rs);
                         var lt2 = c.loop_targets.pop().?;
                         if (lt2.repeat_state) |*rs2| rs2.deinit(c.gpa);
@@ -2736,6 +2765,18 @@ const Checker = struct {
                     const target_loop = data.repeat.loop_inst;
                     for (c.loop_targets.items) |*lt| {
                         if (lt.loop_inst == target_loop) {
+                            for (state.scope_stack.items) |sf| {
+                                var was_active = false;
+                                for (lt.active_scopes_at_entry) |asid| {
+                                    if (asid == sf.scope_id) {
+                                        was_active = true;
+                                        break;
+                                    }
+                                }
+                                if (!was_active) {
+                                    return c.fail("control flow repeats loop without draining active 'scope' block", .{});
+                                }
+                            }
                             if (lt.repeat_state) |*rs| {
                                 try rs.mergeFrom(c.gpa, c.arena, state);
                             } else {
