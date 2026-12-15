@@ -1,0 +1,89 @@
+// EXPECT-STDOUT: containers-ok
+// The allocators and containers of lib/std, used from a program (the unit tests live in the library files).
+const std = @import("std");
+
+fn lessThan(context: void, a: u32, b: u32) std.math.Order {
+    _ = context;
+    return std.math.order(a, b);
+}
+
+const Heap = std.PriorityQueue(u32, void, lessThan);
+
+fn pushAll(q: unique Heap, i: u32, n: u32) !unique Heap {
+    if (i >= n) return q;
+    const q2 = try q.push((i * 7919) % 101);
+    tail return pushAll(move q2, i + 1, n);
+}
+
+fn drainSorted(q: unique Heap, last: u32, count: usize) !usize {
+    const q2, const v = q.pop();
+    const item = v orelse {
+        q2.deinit();
+        return count;
+    };
+    if (item < last) @panic("heap order violated");
+    tail return drainSorted(move q2, item, count + 1);
+}
+
+fn fillMap(m: unique std.HashMap(u32, u32), i: u32, n: u32) !unique std.HashMap(u32, u32) {
+    if (i >= n) return m;
+    const m2 = try m.put(i, i * i);
+    tail return fillMap(move m2, i + 1, n);
+}
+
+pub fn main() !void {
+    const gpa = try std.heap.TestAllocator.init(std.heap.page_allocator);
+
+    // arena on top of the checking allocator: everything goes back when the arena dies
+    {
+        const arena = try std.heap.ArenaAllocator.init(gpa.allocator());
+        const a = arena.allocator();
+        const s = try a.alloc(u32, 1000, 5);
+        std.debug.assert(s.get(999) == 5);
+    }
+
+    // fixed buffer
+    {
+        const fba = try std.heap.FixedBufferAllocator.initCapacity(gpa.allocator(), 256);
+        const a = fba.allocator();
+        const s = try a.alloc(u8, 200, 1);
+        std.debug.assert(s.get(199) == 1);
+        if (a.alloc(u8, 100, 0)) |too_big| {
+            _ = too_big;
+            @panic("the fixed buffer should be full");
+        } else |err| {
+            std.debug.assert(err == error.OutOfMemory);
+        }
+        a.free(u8, move s);
+    }
+
+    // priority queue
+    const q = try pushAll(Heap.init(gpa.allocator(), {}), 0, 200);
+    std.debug.assert(try drainSorted(move q, 0, 0) == 200);
+
+    // hash map and array list
+    const m = try fillMap(std.HashMap(u32, u32).init(gpa.allocator()), 0, 500);
+    std.debug.assert(m.count() == 500);
+    std.debug.assert(m.get(23).? == 529);
+    m.deinit();
+
+    const l0 = std.ArrayList(u32).init(gpa.allocator());
+    const l1 = try l0.appendSlice(&.{ 5, 6, 7 });
+    const l2 = try l1.insert(1, 99);
+    const l3, const removed = l2.orderedRemove(0);
+    std.debug.assert(removed == 5);
+    std.debug.assert(l3.items()[0] == 99);
+    l3.deinit();
+
+    // deque
+    const d0 = std.Deque(u32).init(gpa.allocator());
+    const d1 = try d0.pushBack(1);
+    const d2 = try d1.pushFront(0);
+    const d3, const front = d2.popFront();
+    std.debug.assert(front.? == 0);
+    d3.deinit();
+
+    // nothing leaked
+    std.debug.assert(gpa.finish() == .ok);
+    std.debug.writeStdout("containers-ok\n");
+}
