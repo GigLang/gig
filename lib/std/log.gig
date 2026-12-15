@@ -1,0 +1,278 @@
+//! std.log is a standardized interface for logging which allows for the logging
+//! of programs and libraries using this interface to be filtered and written by the
+//! implementer of the `std_options.logFn` function.
+//!
+//! Each log message has an associated scope, which can be used to give
+//! context to the logging. The logging functions in std.log implicitly use a
+//! scope of .default.
+//!
+//! A logging namespace using a custom scope can be created using the
+//! std.log.scoped function, passing the scope as an argument; the logging
+//! functions in the resulting struct use the provided scope parameter.
+//! For example, a library called 'libfoo' might use
+//! `const log = std.log.scoped(.libfoo);` to use .libfoo as the scope of its
+//! log messages.
+//!
+//! The default implementation, `defaultLog`, outputs to stderr. Its output looks like this:
+//! ```
+//! error: this is an error
+//! error(scope): this is an error with a non-default scope
+//! warning: this is a warning
+//! info: this is an informative message
+//! debug: this is a debugging message
+//! ```
+//!
+//! Deviations from Zig, because `std.fmt` does not exist yet:
+//!
+//! * A message is a plain string, not a format string and arguments: `log.info("started")`. (Format
+//!   it into a string first, and pass that.)
+//! * Zig's `std.options` is the `std_options` declaration of the root file; so it is here, with these
+//!   members (all optional): `log_level: Level`, `log_scope_levels: []ScopeLevel`, and
+//!   `logFn: fn (level: Level, scope_name: []u8, message: []u8) void`.
+//! * No color: the output is plain text, on one `write` call per message.
+
+const std = @import("std.gig");
+const root = @import("root");
+const builtin = @import("builtin");
+const posix = std.posix;
+
+pub const Level = enum {
+    /// Error: something has gone wrong. This might be recoverable or might
+    /// be followed by the program exiting.
+    err,
+    /// Warning: it is uncertain if something has gone wrong or not, but the
+    /// circumstances would be worth investigating.
+    warn,
+    /// Info: general messages about the state of the program.
+    info,
+    /// Debug: messages only useful for debugging.
+    debug,
+
+    /// Returns a string literal of the given level in full text form.
+    pub fn asText(comptime self: Level) []u8 {
+        return switch (self) {
+            .err => "error",
+            .warn => "warning",
+            .info => "info",
+            .debug => "debug",
+        };
+    }
+};
+
+/// The default log level is based on build mode.
+pub const default_level: Level = switch (builtin.mode) {
+    .Debug => .debug,
+    .ReleaseSafe, .ReleaseFast, .ReleaseSmall => .info,
+};
+
+pub const ScopeLevel = struct {
+    @"scope": @EnumLiteral(),
+    level: Level,
+};
+
+/// The options the root file gave (`pub const std_options = .{ ... };`), or none.
+const options = if (@hasDecl(root, "std_options")) root.std_options else struct {};
+
+const log_level: Level = if (@hasDecl(options, "log_level")) options.log_level else default_level;
+
+fn log(comptime level: Level, comptime sc: @EnumLiteral(), message: []u8) void {
+    if (comptime !logEnabled(level, sc)) return;
+
+    if (comptime @hasDecl(options, "logFn")) {
+        options.logFn(level, @tagName(sc), message);
+    } else {
+        defaultLog(level, @tagName(sc), message);
+    }
+}
+
+/// Determine if a specific log message level and scope combination are enabled for logging.
+pub fn logEnabled(comptime level: Level, comptime sc: @EnumLiteral()) bool {
+    if (@hasDecl(options, "log_scope_levels")) {
+        inline for (options.log_scope_levels) |scope_level| {
+            if (scope_level.@"scope" == sc) return @backingInt(level) <= @backingInt(scope_level.level);
+        }
+    }
+    return @backingInt(level) <= @backingInt(log_level);
+}
+
+// ---- the default implementation ----------------------------------------------------------------------------
+
+/// Copies `src` into `dst` at `at`; returns the position after it.
+unsafe fn put(dst: [*]raw u8, at: usize, src: []u8) usize {
+    for (src, 0..) |b, i| dst[at + i] = b;
+    return at + src.len;
+}
+
+/// The default implementation for the log function: writes
+/// `<level>[(<scope>)]: <message>\n` to standard error. Custom log functions may forward log messages to
+/// this function.
+pub fn defaultLog(level: Level, scope_name: []u8, message: []u8) void {
+    logToFd(posix.STDERR_FILENO, level, scope_name, message);
+}
+
+/// `defaultLog` for any file descriptor. The line is built in one buffer and written with one `write`, so
+/// that lines of different threads do not mix; if memory is short it is written in pieces.
+pub fn logToFd(fd: posix.fd_t, level: Level, scope_name: []u8, message: []u8) void {
+    const text = levelText(level);
+    const has_scope = !std.mem.eql(u8, scope_name, "default");
+    const scope_len: usize = if (has_scope) scope_name.len + 2 else 0;
+    const total = text.len + scope_len + 2 + message.len + 1;
+    const line = std.heap.page_allocator.alloc(u8, total, 0) catch {
+        writePieces(fd, text, if (has_scope) scope_name else "", has_scope, message);
+        return;
+    };
+    unsafe {
+        const at0 = put(line.ptr, 0, text);
+        const at1 = if (has_scope) putScope(line.ptr, at0, scope_name) else at0;
+        const at2 = put(line.ptr, at1, ": ");
+        const at3 = put(line.ptr, at2, message);
+        line.ptr[at3] = '\n';
+    }
+    posix.writeAll(fd, line.asSlice()) catch {};
+    std.heap.page_allocator.free(u8, move line);
+}
+
+unsafe fn putScope(dst: [*]raw u8, at: usize, scope_name: []u8) usize {
+    dst[at] = '(';
+    const end = put(dst, at + 1, scope_name);
+    dst[end] = ')';
+    return end + 1;
+}
+
+fn writePieces(fd: posix.fd_t, text: []u8, scope_name: []u8, has_scope: bool, message: []u8) void {
+    posix.writeAll(fd, text) catch {};
+    if (has_scope) {
+        posix.writeAll(fd, "(") catch {};
+        posix.writeAll(fd, scope_name) catch {};
+        posix.writeAll(fd, ")") catch {};
+    }
+    posix.writeAll(fd, ": ") catch {};
+    posix.writeAll(fd, message) catch {};
+    posix.writeAll(fd, "\n") catch {};
+}
+
+fn levelText(level: Level) []u8 {
+    return switch (level) {
+        .err => Level.err.asText(),
+        .warn => Level.warn.asText(),
+        .info => Level.info.asText(),
+        .debug => Level.debug.asText(),
+    };
+}
+
+/// Returns a scoped logging namespace that logs all messages using the scope
+/// provided here.
+pub fn scoped(comptime sc: @EnumLiteral()) type {
+    return struct {
+        /// Log an error message. This log level is intended to be used
+        /// when something has gone wrong. This might be recoverable or might
+        /// be followed by the program exiting.
+        pub fn err(message: []u8) void {
+            @branchHint(.cold);
+            log(.err, sc, message);
+        }
+
+        /// Log a warning message. This log level is intended to be used if
+        /// it is uncertain whether something has gone wrong or not, but the
+        /// circumstances would be worth investigating.
+        pub fn warn(message: []u8) void {
+            log(.warn, sc, message);
+        }
+
+        /// Log an info message. This log level is intended to be used for
+        /// general messages about the state of the program.
+        pub fn info(message: []u8) void {
+            log(.info, sc, message);
+        }
+
+        /// Log a debug message. This log level is intended to be used for
+        /// messages which are only useful for debugging.
+        pub fn debug(message: []u8) void {
+            log(.debug, sc, message);
+        }
+    };
+}
+
+pub const default_log_scope = .default;
+
+/// The default scoped logging namespace.
+pub const default = scoped(default_log_scope);
+
+/// Log an error message using the default scope. This log level is intended to
+/// be used when something has gone wrong. This might be recoverable or might
+/// be followed by the program exiting.
+pub const err = default.err;
+
+/// Log a warning message using the default scope. This log level is intended
+/// to be used if it is uncertain whether something has gone wrong or not, but
+/// the circumstances would be worth investigating.
+pub const warn = default.warn;
+
+/// Log an info message using the default scope. This log level is intended to
+/// be used for general messages about the state of the program.
+pub const info = default.info;
+
+/// Log a debug message using the default scope. This log level is intended to
+/// be used for messages which are only useful for debugging.
+pub const debug = default.debug;
+
+// ---- tests -----------------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "levels" {
+    try testing.expectEqualStrings("error", Level.err.asText());
+    try testing.expectEqualStrings("warning", Level.warn.asText());
+    try testing.expectEqualStrings("info", Level.info.asText());
+    try testing.expectEqualStrings("debug", Level.debug.asText());
+    try testing.expect(@backingInt(Level.err) < @backingInt(Level.debug));
+}
+
+test "which messages are enabled" {
+    // The test program does not set options: errors, warnings and infos are always on.
+    try testing.expect(logEnabled(.err, .default));
+    try testing.expect(logEnabled(.warn, .default));
+    try testing.expect(logEnabled(.info, .anything));
+    try testing.expect(logEnabled(.debug, .default) == (@backingInt(default_level) >= @backingInt(Level.debug)));
+}
+
+fn lineThrough(level: Level, scope_name: []u8, message: []u8) !unique std.mem.OwnedSlice(u8) {
+    const fds = try posix.pipe();
+    logToFd(fds[1], level, scope_name, message);
+    posix.close(fds[1]);
+    const got = try posix.readToEndAlloc(testing.allocator, fds[0], 1 << 16);
+    posix.close(fds[0]);
+    return move got;
+}
+
+test "the default output format" {
+    const plain = try lineThrough(.err, "default", "this is an error");
+    try testing.expectEqualStrings("error: this is an error\n", plain.asSlice());
+    testing.allocator.free(u8, move plain);
+
+    const scoped_line = try lineThrough(.warn, "net", "this is a warning");
+    try testing.expectEqualStrings("warning(net): this is a warning\n", scoped_line.asSlice());
+    testing.allocator.free(u8, move scoped_line);
+
+    const info_line = try lineThrough(.info, "default", "informative");
+    try testing.expectEqualStrings("info: informative\n", info_line.asSlice());
+    testing.allocator.free(u8, move info_line);
+
+    const dbg = try lineThrough(.debug, "x", "");
+    try testing.expectEqualStrings("debug(x): \n", dbg.asSlice());
+    testing.allocator.free(u8, move dbg);
+}
+
+test "the logging functions exist for every level and scope" {
+    const mine = scoped(.mine);
+    // The real ones write to standard error; the test only checks that they exist.
+    _ = &mine.debug;
+    _ = &default.debug;
+    _ = &err;
+    _ = &warn;
+    _ = &info;
+    _ = &debug;
+    _ = &mine.err;
+    _ = &mine.warn;
+    _ = &mine.info;
+}
