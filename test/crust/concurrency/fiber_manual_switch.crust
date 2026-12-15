@@ -1,0 +1,59 @@
+// EXPECT-STDOUT: fiber-switch-ok
+const std = @import("std");
+const fiber = std.Io.fiber;
+
+// Real manual stackful fiber switching on a guard-page-protected FiberStack
+// with ZERO scheduler dependency!
+fn fiberEntry() callconv(.naked) noreturn {
+    unsafe {
+        // On x86_64, `contextSwitch` arrives here with `rax = &Switch`.
+        // Perform work on the fiber stack via a normal C-ABI helper, then switch back!
+        asm volatile (
+            \\ movq %%rax, %%rdi
+            \\ callq %[body:P]
+            :
+            : [body] "X" (&fiberBody),
+        );
+    }
+}
+
+fn fiberBody(incoming: *raw const fiber.Switch) callconv(.c) noreturn {
+    unsafe {
+        // Prove we are executing on the guard-paged fiber stack, then switch back to main!
+        const reply: fiber.Switch = .{
+            .old = incoming.new,
+            .new = incoming.old,
+        };
+        _ = fiber.contextSwitch(@ptrCast(&reply));
+    }
+    @trap();
+}
+
+pub fn main() !void {
+    if (!fiber.supported) return;
+
+    const stack = try fiber.FiberStack.alloc(fiber.default_stack_size);
+    defer stack.deinit();
+
+    // Verify guard-page stack allocation invariants.
+    std.debug.assert(stack.total_bytes == fiber.default_stack_size + fiber.page_size);
+
+    unsafe {
+        const reg = std.lang.Region.init(77);
+        defer reg.deinit();
+
+        const main_ctx_ref = try reg.create(fiber.Context, .{ .sp = 0, .fp = 0, .pc = 0 });
+        const fiber_ctx_ref = try reg.create(fiber.Context, stack.prepareContext(@intFromPtr(&fiberEntry)));
+        const main_ctx: *raw fiber.Context = @ptrCast(@constCast(main_ctx_ref));
+        const fiber_ctx: *raw fiber.Context = @ptrCast(@constCast(fiber_ctx_ref));
+
+        const sw: fiber.Switch = .{
+            .old = main_ctx,
+            .new = fiber_ctx,
+        };
+        const returned = fiber.contextSwitch(@ptrCast(&sw));
+        std.debug.assert(returned.new == main_ctx);
+    }
+
+    std.debug.writeStdout("fiber-switch-ok\n");
+}
