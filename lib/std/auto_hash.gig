@@ -1,0 +1,172 @@
+//! Hashing and equality of arbitrary keys, for the hash-map containers (`HashMap`, `ArrayHashMap`, `Treap`
+//! users, `BufSet`). This is the container batch's own copy of what Zig has as `std.hash.autoHash` and
+//! `std.meta.eql`: `hash(K, key)` mixes every byte-significant part of `key` into 64 bits, `eql(K, a, b)`
+//! compares structurally.
+//!
+//! Supported key types: integers, floats, `bool`, enums, `void`, optionals, arrays, structs, tagged unions
+//! and slices (hashed and compared by content, as `StringHashMap` does for `[]u8`). Pointers that are not
+//! slices cannot be keys.
+
+const std = @import("std.gig");
+
+const prime: u64 = 0x9E3779B97F4A7C15;
+
+fn mix(h: u64, x: u64) u64 {
+    const a = (h ^ x) *% prime;
+    return a ^ (a >> 29);
+}
+
+fn finish(h: u64) u64 {
+    const a = (h ^ (h >> 30)) *% 0xbf58476d1ce4e5b9;
+    const b = (a ^ (a >> 27)) *% 0x94d049bb133111eb;
+    return b ^ (b >> 31);
+}
+
+/// A 64-bit hash of `key`.
+pub fn hash(comptime K: type, key: K) u64 {
+    return finish(hashInto(K, key, 0x1234567));
+}
+
+fn hashInto(comptime K: type, key: K, h: u64) u64 {
+    switch (@typeInfo(K)) {
+        .int => |info| {
+            if (info.bits <= 64) {
+                const U = @Int(.unsigned, info.bits);
+                const bits: U = @bitCast(key);
+                return mix(h, bits);
+            }
+            const U = @Int(.unsigned, info.bits);
+            const bits: U = @bitCast(key);
+            return hashInto(u64, @truncate(bits >> 64), mix(h, @as(u64, @truncate(bits))));
+        },
+        .comptime_int => return mix(h, @as(u64, @intCast(key))),
+        .bool => return mix(h, @intFromBool(key)),
+        .@"enum" => return mix(h, @as(u64, @intCast(@intFromEnum(key)))),
+        .float => |info| {
+            const U = @Int(.unsigned, info.bits);
+            const bits: U = @bitCast(key);
+            return mix(h, @as(u64, @intCast(bits)));
+        },
+        .void, .null => return h,
+        .optional => |o| {
+            if (key) |v| return hashInto(o.child, v, mix(h, 1));
+            return mix(h, 0);
+        },
+        .array => |arr| return hashSliceFrom(arr.child, &key, 0, mix(h, arr.len)),
+        .pointer => |p| {
+            if (p.size == .slice) return hashSliceFrom(p.child, key, 0, mix(h, key.len));
+            @compileError("auto_hash: pointer keys are not supported (" ++ @typeName(K) ++ ")");
+        },
+        .@"struct" => |s| return hashFields(K, s.field_names, s.field_types, 0, key, h),
+        .@"union" => |u| {
+            const Tag = u.tag_type orelse @compileError("auto_hash: untagged union keys are not supported");
+            const tag: Tag = key;
+            const h2 = mix(h, @as(u64, @intCast(@intFromEnum(tag))));
+            return switch (key) {
+                inline else => |payload| hashInto(@TypeOf(payload), payload, h2),
+            };
+        },
+        else => @compileError("auto_hash: unsupported key type " ++ @typeName(K)),
+    }
+}
+
+fn hashSliceFrom(comptime T: type, s: []T, i: usize, h: u64) u64 {
+    if (i >= s.len) return h;
+    tail return hashSliceFrom(T, s, i + 1, hashInto(T, s[i], h));
+}
+
+fn hashFields(comptime K: type, comptime names: anytype, comptime types: anytype, comptime i: usize, key: K, h: u64) u64 {
+    if (i >= names.len) return h;
+    const h2 = hashInto(types[i], @field(key, names[i]), h);
+    return hashFields(K, names, types, i + 1, key, h2);
+}
+
+/// Structural equality of two keys (the same shapes `hash` accepts).
+pub fn eql(comptime K: type, a: K, b: K) bool {
+    switch (@typeInfo(K)) {
+        .int, .comptime_int, .bool, .@"enum", .float, .void, .null, .error_set => return a == b,
+        .optional => |o| {
+            if (a) |x| {
+                if (b) |y| return eql(o.child, x, y);
+                return false;
+            }
+            return b == null;
+        },
+        .array => |arr| return eqlSliceFrom(arr.child, &a, &b, 0),
+        .pointer => |p| {
+            if (p.size == .slice) return eqlSliceFrom(p.child, a, b, 0);
+            @compileError("auto_hash: pointer keys are not supported (" ++ @typeName(K) ++ ")");
+        },
+        .@"struct" => |s| return eqlFields(K, s.field_names, s.field_types, 0, a, b),
+        .@"union" => |u| {
+            const Tag = u.tag_type orelse @compileError("auto_hash: untagged union keys are not supported");
+            const ta: Tag = a;
+            const tb: Tag = b;
+            if (ta != tb) return false;
+            return switch (a) {
+                inline else => |payload, tag| eql(@TypeOf(payload), payload, @field(b, @tagName(tag))),
+            };
+        },
+        else => @compileError("auto_hash: unsupported key type " ++ @typeName(K)),
+    }
+}
+
+fn eqlSliceFrom(comptime T: type, a: []T, b: []T, i: usize) bool {
+    if (a.len != b.len) return false;
+    if (i >= a.len) return true;
+    if (!eql(T, a[i], b[i])) return false;
+    tail return eqlSliceFrom(T, a, b, i + 1);
+}
+
+fn eqlFields(comptime K: type, comptime names: anytype, comptime types: anytype, comptime i: usize, a: K, b: K) bool {
+    if (i >= names.len) return true;
+    if (!eql(types[i], @field(a, names[i]), @field(b, names[i]))) return false;
+    return eqlFields(K, names, types, i + 1, a, b);
+}
+
+const Point = struct { x: i32, y: i32 };
+const Shape = union(enum) { dot: u8, line: Point, none };
+const Color = enum { red, green, blue };
+
+test "auto_hash: equal keys hash equal, different keys (almost always) differ" {
+    try std.testing.expectEqual(hash(u32, 5), hash(u32, 5));
+    try std.testing.expect(hash(u32, 5) != hash(u32, 6));
+    try std.testing.expect(hash(i32, -1) != hash(i32, 1));
+    try std.testing.expectEqual(hash([]u8, "hello"), hash([]u8, "hello"));
+    try std.testing.expect(hash([]u8, "hello") != hash([]u8, "hellp"));
+    try std.testing.expect(hash([]u8, "") != hash([]u8, "a"));
+    try std.testing.expectEqual(hash(Point, .{ .x = 1, .y = 2 }), hash(Point, .{ .x = 1, .y = 2 }));
+    try std.testing.expect(hash(Point, .{ .x = 1, .y = 2 }) != hash(Point, .{ .x = 2, .y = 1 }));
+    try std.testing.expect(hash(Color, .red) != hash(Color, .blue));
+    try std.testing.expect(hash(u128, 1 << 100) != hash(u128, 1 << 101));
+    try std.testing.expect(hash(?u8, null) != hash(?u8, 0));
+    try std.testing.expect(hash([3]u8, .{ 1, 2, 3 }) != hash([3]u8, .{ 1, 2, 4 }));
+    try std.testing.expect(hash(f64, 1.5) != hash(f64, 2.5));
+    try std.testing.expect(hash(bool, true) != hash(bool, false));
+}
+
+test "auto_hash: eql" {
+    try std.testing.expect(eql(u32, 3, 3));
+    try std.testing.expect(!eql(u32, 3, 4));
+    try std.testing.expect(eql([]u8, "abc", "abc"));
+    try std.testing.expect(!eql([]u8, "abc", "abd"));
+    try std.testing.expect(!eql([]u8, "abc", "ab"));
+    try std.testing.expect(eql(Point, .{ .x = 1, .y = 2 }, .{ .x = 1, .y = 2 }));
+    try std.testing.expect(!eql(Point, .{ .x = 1, .y = 2 }, .{ .x = 1, .y = 3 }));
+    try std.testing.expect(eql(?u8, null, null));
+    try std.testing.expect(!eql(?u8, null, 0));
+    try std.testing.expect(eql(?u8, 4, 4));
+    try std.testing.expect(eql([2]u8, .{ 1, 2 }, .{ 1, 2 }));
+}
+
+test "auto_hash: tagged unions" {
+    const a: Shape = .{ .dot = 1 };
+    const b: Shape = .{ .dot = 2 };
+    const c: Shape = .{ .line = .{ .x = 1, .y = 1 } };
+    try std.testing.expect(eql(Shape, a, a));
+    try std.testing.expect(!eql(Shape, a, b));
+    try std.testing.expect(!eql(Shape, a, c));
+    try std.testing.expect(eql(Shape, .none, .none));
+    try std.testing.expect(hash(Shape, a) != hash(Shape, b));
+    try std.testing.expect(hash(Shape, a) != hash(Shape, c));
+}
