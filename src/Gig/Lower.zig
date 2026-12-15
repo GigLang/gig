@@ -22,6 +22,7 @@ const Sema = @import("../Sema.zig");
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
 const Zcu = @import("../Zcu.zig");
+const Check = @import("Check.zig");
 
 const Lowerer = struct {
     pt: Zcu.PerThread,
@@ -35,6 +36,9 @@ const Lowerer = struct {
     region_deinit_fn: ?Air.Inst.Ref = null,
     /// Instruction-to-replacement ref forwarding map (`gig_move`, `gig_join`).
     forward_map: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Ref) = .empty,
+    /// The runtime drop flags the checker asked for, and the `alloc` of each one.
+    flags: *const Check.Flags,
+    flag_allocs: []Air.Inst.Index = &.{},
     /// Current function index (for self-tail-recursion -> `loop` + `repeat` lowering).
     func_index: InternPool.Index,
     /// Self-tail-call lowering state (active only when rewriting a self-tail-recursive fn).
@@ -113,6 +117,15 @@ const Lowerer = struct {
                 .gig_move => {
                     const op = l.remapRef(data.ty_op.operand);
                     try l.forward_map.put(l.gpa, inst, op);
+                    if (l.flags.moves.get(inst)) |flag_index| {
+                        // This move hands a flagged value on: the marker's slot becomes `flag = true`
+                        // (the value itself keeps flowing through `forward_map`).
+                        l.sema.air_instructions.set(@backingInt(inst), .{
+                            .tag = .store,
+                            .data = .{ .bin_op = .{ .lhs = l.flag_allocs[flag_index].toRef(), .rhs = .bool_true } },
+                        });
+                        kept.appendAssumeCapacity(inst);
+                    }
                 },
 
                 .gig_freeze => {
@@ -152,6 +165,66 @@ const Lowerer = struct {
                     const drop = air_view.extraData(Air.GigDrop, data.pl_op.payload).data;
                     if (drop.kind == Air.GigDrop.must_consume) continue;
                     const operand = l.remapRef(data.pl_op.operand);
+                    if (drop.kind == Air.GigDrop.conditional) {
+                        // The value may or may not have been moved: its flag says. The slot becomes
+                        //   B: { moved = load flag; flag = false; if (moved) {} else { deinit(value) } }
+                        const flag = l.flag_allocs[drop.flag].toRef();
+                        try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Call).@"struct".field_names.len + @typeInfo(Air.CondBr).@"struct".field_names.len + @typeInfo(Air.Block).@"struct".field_names.len + 12);
+                        const ld_flag: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                        try l.sema.air_instructions.append(l.gpa, .{ .tag = .load, .data = .{ .ty_op = .{ .ty = .bool, .operand = flag } } });
+                        const reset: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                        try l.sema.air_instructions.append(l.gpa, .{ .tag = .store, .data = .{ .bin_op = .{ .lhs = flag, .rhs = .bool_false } } });
+                        const then_br: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                        try l.sema.air_instructions.append(l.gpa, .{ .tag = .br, .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } } });
+
+                        var else_insts: [3]Air.Inst.Index = undefined;
+                        var else_len: u32 = 0;
+                        var call_arg = operand;
+                        if (drop.operand_is_ptr != 0) {
+                            const val_ty = air_view.typeOf(operand, ip).childType(zcu);
+                            const ld_val: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                            try l.sema.air_instructions.append(l.gpa, .{ .tag = .load, .data = .{ .ty_op = .{ .ty = val_ty, .operand = operand } } });
+                            else_insts[else_len] = ld_val;
+                            else_len += 1;
+                            call_arg = ld_val.toRef();
+                        }
+                        const call_payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = 1 });
+                        l.sema.air_extra.appendAssumeCapacity(@backingInt(call_arg));
+                        const call_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                        try l.sema.air_instructions.append(l.gpa, .{
+                            .tag = .call,
+                            .data = .{ .pl_op = .{ .operand = drop.deinit_fn, .payload = call_payload } },
+                        });
+                        else_insts[else_len] = call_idx;
+                        else_len += 1;
+                        const else_br: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                        try l.sema.air_instructions.append(l.gpa, .{ .tag = .br, .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } } });
+                        else_insts[else_len] = else_br;
+                        else_len += 1;
+
+                        const cb_payload = l.sema.addExtraAssumeCapacity(Air.CondBr{
+                            .then_body_len = 1,
+                            .else_body_len = else_len,
+                            .branch_hints = .{},
+                        });
+                        l.sema.air_extra.appendAssumeCapacity(@backingInt(then_br));
+                        for (else_insts[0..else_len]) |ei| l.sema.air_extra.appendAssumeCapacity(@backingInt(ei));
+                        const cond_br: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                        try l.sema.air_instructions.append(l.gpa, .{
+                            .tag = .cond_br,
+                            .data = .{ .pl_op = .{ .operand = ld_flag.toRef(), .payload = cb_payload } },
+                        });
+                        const blk_payload = l.sema.addExtraAssumeCapacity(Air.Block{ .body_len = 3 });
+                        l.sema.air_extra.appendAssumeCapacity(@backingInt(ld_flag));
+                        l.sema.air_extra.appendAssumeCapacity(@backingInt(reset));
+                        l.sema.air_extra.appendAssumeCapacity(@backingInt(cond_br));
+                        l.sema.air_instructions.set(@backingInt(inst), .{
+                            .tag = .block,
+                            .data = .{ .ty_pl = .{ .ty = .void, .payload = blk_payload } },
+                        });
+                        kept.appendAssumeCapacity(inst);
+                        continue;
+                    }
                     try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Call).@"struct".field_names.len + @typeInfo(Air.Block).@"struct".field_names.len + 4);
                     if (drop.operand_is_ptr == 0) {
                         const call_payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = 1 });
@@ -819,6 +892,7 @@ pub fn run(
     sema: *Sema,
     root_block: *Sema.Block,
     func_index: InternPool.Index,
+    flags: *const Check.Flags,
 ) Sema.CompileError!void {
     const tags = sema.air_instructions.items(.tag);
     var has_gig = false;
@@ -830,7 +904,9 @@ pub fn run(
         .root_block = root_block,
         .gpa = pt.zcu.gpa,
         .func_index = func_index,
+        .flags = flags,
     };
+    defer if (lowerer.flag_allocs.len > 0) pt.zcu.gpa.free(lowerer.flag_allocs);
     defer lowerer.region_handles.deinit(pt.zcu.gpa);
     defer lowerer.forward_map.deinit(pt.zcu.gpa);
     defer if (lowerer.tail_param_slots.len > 0) pt.zcu.gpa.free(lowerer.tail_param_slots);
@@ -868,6 +944,26 @@ pub fn run(
     }
     if (!has_gig and !has_self_tail) return;
 
+    // Drop flags: one `bool` slot per flagged value, cleared at the top of the function.
+    var prologue: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+    defer prologue.deinit(pt.zcu.gpa);
+    if (flags.count > 0) {
+        lowerer.flag_allocs = try pt.zcu.gpa.alloc(Air.Inst.Index, flags.count);
+        const flag_ptr_ty = try pt.ptrType(.{ .child = .bool_type, .flags = .{ .size = .one } });
+        for (lowerer.flag_allocs) |*slot| {
+            const alloc_idx: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
+            try sema.air_instructions.append(pt.zcu.gpa, .{ .tag = .alloc, .data = .{ .ty = flag_ptr_ty } });
+            const store_idx: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
+            try sema.air_instructions.append(pt.zcu.gpa, .{
+                .tag = .store,
+                .data = .{ .bin_op = .{ .lhs = alloc_idx.toRef(), .rhs = .bool_false } },
+            });
+            slot.* = alloc_idx;
+            try prologue.append(pt.zcu.gpa, alloc_idx);
+            try prologue.append(pt.zcu.gpa, store_idx);
+        }
+    }
+
     if (has_self_tail) {
         const orig_main_idx = sema.air_extra.items[@backingInt(Air.ExtraIndex.main_block)];
         try lowerer.setupSelfTailLoop(orig_main_idx);
@@ -880,5 +976,26 @@ pub fn run(
         const main_block_index = sema.air_extra.items[@backingInt(Air.ExtraIndex.main_block)];
         const main_len = sema.air_extra.items[main_block_index];
         try lowerer.rewriteBody(main_block_index + 1, main_len);
+    }
+
+    if (prologue.items.len > 0) {
+        // Splice the flag slots in right after the leading `arg` instructions.
+        const gpa = pt.zcu.gpa;
+        const main_block_index = sema.air_extra.items[@backingInt(Air.ExtraIndex.main_block)];
+        const main_len = sema.air_extra.items[main_block_index];
+        const old_body: []const Air.Inst.Index = @ptrCast(sema.air_extra.items[main_block_index + 1 ..][0..main_len]);
+        var keep_args: usize = 0;
+        while (keep_args < old_body.len and sema.air_instructions.items(.tag)[@backingInt(old_body[keep_args])] == .arg) : (keep_args += 1) {}
+
+        var new_body: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+        defer new_body.deinit(gpa);
+        try new_body.appendSlice(gpa, old_body[0..keep_args]);
+        try new_body.appendSlice(gpa, prologue.items);
+        try new_body.appendSlice(gpa, old_body[keep_args..]);
+
+        try sema.air_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.Block).@"struct".field_names.len + new_body.items.len);
+        const new_index = sema.addExtraAssumeCapacity(Air.Block{ .body_len = @intCast(new_body.items.len) });
+        sema.air_extra.appendSliceAssumeCapacity(@ptrCast(new_body.items));
+        sema.air_extra.items[@backingInt(Air.ExtraIndex.main_block)] = new_index;
     }
 }

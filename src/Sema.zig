@@ -36274,6 +36274,7 @@ fn zirGigDrop(
         .deinit_fn = deinit_fn,
         .operand_is_ptr = extended.small,
         .in_tail = @intFromBool(sema.gig_in_tail_drops),
+        .flag = 0,
     });
     _ = try block.addInst(.{
         .tag = .gig_drop,

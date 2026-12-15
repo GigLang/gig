@@ -3534,14 +3534,16 @@ fn analyzeFuncBodyInner(
 
     // Run Gig post-Sema ownership, borrow, freeze, region, structured-concurrency,
     // and guaranteed tail-call verification, then lower/strip Gig markers before codegen.
+    var gig_flags: GigCheck.Flags = .{};
+    defer gig_flags.deinit(gpa);
     GigCheck.run(pt, &sema, &inner_block, func_index, .{
         .instructions = sema.air_instructions.slice(),
         .extra = sema.air_extra,
-    }) catch |err| switch (err) {
+    }, &gig_flags) catch |err| switch (err) {
         error.ComptimeReturn, error.ComptimeBreak => unreachable,
         else => |e| return e,
     };
-    GigLower.run(pt, &sema, &inner_block, func_index) catch |err| switch (err) {
+    GigLower.run(pt, &sema, &inner_block, func_index, &gig_flags) catch |err| switch (err) {
         error.ComptimeReturn, error.ComptimeBreak => unreachable,
         else => |e| return e,
     };

@@ -10458,7 +10458,9 @@ fn callExprWithModifier(
         defer arg_block.unstack();
 
         // `call_inst` is reused to provide the param type.
-        const arg_ref = try fullBodyExpr(&arg_block, &arg_block.base, .{ .rl = .{ .coerced_ty = call_inst }, .ctx = .fn_arg }, param_node, .normal);
+        const arg_ref_raw = try fullBodyExpr(&arg_block, &arg_block.base, .{ .rl = .{ .coerced_ty = call_inst }, .ctx = .fn_arg }, param_node, .normal);
+        // Handing a binding to a call hands over ownership: say so explicitly (a no-op for plain values).
+        const arg_ref = try moveIfBindingIdent(&arg_block, arg_ref_raw, param_node);
         if (tail_drops) |td| {
             if (param_i + 1 == call.ast.params.len) try genTailDrops(&arg_block, td.outer, td.inner, param_node);
         }

@@ -220,6 +220,18 @@ const PathState = struct {
     }
 };
 
+/// What the checker hands to lowering besides the verified AIR: the runtime drop flags it decided to need.
+pub const Flags = struct {
+    /// Number of flags (each guards one place that is moved on some paths only).
+    count: u32 = 0,
+    /// `gig_move` marker -> index of the flag it must set.
+    moves: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+
+    pub fn deinit(f: *Flags, gpa: Allocator) void {
+        f.moves.deinit(gpa);
+    }
+};
+
 const FieldKey = struct {
     parent: Air.Inst.Index,
     index: u32,
@@ -258,6 +270,13 @@ const Checker = struct {
     param_indices: std.AutoHashMapUnmanaged(Air.Inst.Index, u5) = .empty,
     /// Tracks which instructions are spawned task handles.
     task_handles: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+    /// Every instruction that consumed a place (for places that end up needing a drop flag).
+    consumers: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Air.Inst.Index)) = .empty,
+    /// Places that need a runtime drop flag -> flag index.
+    flag_of_place: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+    /// The type of each flagged place, for diagnostics.
+    flag_place_ty: std.ArrayListUnmanaged(Type) = .empty,
+    flags: *Flags,
     /// Canonical place id of every `struct_field_ptr*` instruction (all pointers to the same
     /// field of the same parent place share one id, so moving `a.x` twice is detected).
     ptr_place: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty,
@@ -701,6 +720,11 @@ const Checker = struct {
         const root = c.placeOf(state, idx);
         try c.checkNoLiveBorrow(state, root, cur_inst, action);
         try state.places.put(c.gpa, root, .moved);
+        const gop = try c.consumers.getOrPut(c.gpa, root);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        for (gop.value_ptr.items) |known| {
+            if (known == cur_inst) break;
+        } else try gop.value_ptr.append(c.gpa, cur_inst);
     }
 
     fn checkOriginValidAt(
@@ -925,7 +949,20 @@ const Checker = struct {
                     switch (place_state) {
                         .moved, .empty => c.eraseMarker(inst),
                         .maybe_moved => {
-                            return c.fail("unique value of type '{f}' is moved on some control-flow paths but not on others; consume it on every path (or on none) before its scope ends", .{ty.fmt(zcu)});
+                            if (is_must) {
+                                return c.fail("unique value of type '{f}' is moved on some control-flow paths but not on others; a 'must_consume' value has to be consumed on every path", .{ty.fmt(zcu)});
+                            }
+                            // A value with a destructor that is moved on some paths only is dropped under a
+                            // runtime flag that the explicit moves set (see `Flags`).
+                            const gop = try c.flag_of_place.getOrPut(c.gpa, place);
+                            if (!gop.found_existing) {
+                                gop.value_ptr.* = c.flags.count;
+                                c.flags.count += 1;
+                                try c.flag_place_ty.append(c.gpa, ty);
+                            }
+                            c.sema.air_extra.items[data.pl_op.payload + @typeInfo(Air.GigDrop).@"struct".field_names.len - 1] = gop.value_ptr.*;
+                            c.sema.air_extra.items[data.pl_op.payload] = Air.GigDrop.conditional;
+                            try state.places.put(c.gpa, place, .moved);
                         },
                         .initialized => {
                             if (is_must) {
@@ -1438,6 +1475,7 @@ pub fn run(
     root_block: *Sema.Block,
     func_index: InternPool.Index,
     air: Air,
+    flags: *Flags,
 ) Sema.CompileError!void {
     const zcu = pt.zcu;
     const gpa = zcu.gpa;
@@ -1457,10 +1495,18 @@ pub fn run(
         .air = air,
         .gpa = gpa,
         .arena = arena_state.allocator(),
+        .flags = flags,
     };
     defer checker.block_targets.deinit(gpa);
     defer checker.loop_targets.deinit(gpa);
     defer checker.ptr_place.deinit(gpa);
+    defer {
+        var cit = checker.consumers.valueIterator();
+        while (cit.next()) |list| list.deinit(gpa);
+        checker.consumers.deinit(gpa);
+    }
+    defer checker.flag_of_place.deinit(gpa);
+    defer checker.flag_place_ty.deinit(gpa);
     defer checker.field_canon.deinit(gpa);
     defer checker.place_parent.deinit(gpa);
     defer {
@@ -1477,4 +1523,19 @@ pub fn run(
     defer state.deinit(gpa);
 
     _ = try checker.checkBody(main_body, &state);
+
+    // Every move of a flagged place has to be an explicit `move`: that is the marker lowering turns into
+    // the flag update.
+    var fit = checker.flag_of_place.iterator();
+    while (fit.next()) |kv| {
+        const place = kv.key_ptr.*;
+        const flag = kv.value_ptr.*;
+        const tags = air.instructions.items(.tag);
+        for (checker.consumers.get(place).?.items) |consumer| {
+            if (tags[@backingInt(consumer)] != .gig_move) {
+                return checker.fail("a value of type '{f}' is moved on some control-flow paths but not on others, and one of its moves is not an explicit 'move': write 'move x' wherever it is handed on so that the compiler can track it", .{checker.flag_place_ty.items[flag].fmt(zcu)});
+            }
+            try flags.moves.put(gpa, consumer, flag);
+        }
+    }
 }

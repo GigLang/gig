@@ -367,7 +367,11 @@ const Writer = struct {
             .gig_drop => {
                 const pl_op = w.air.instructions.items(.data)[@backingInt(inst)].pl_op;
                 const extra = w.air.extraData(Air.GigDrop, pl_op.payload).data;
-                try s.writeAll(if (extra.kind == Air.GigDrop.must_consume) "must_consume, " else "destructor, ");
+                try s.writeAll(switch (extra.kind) {
+                    Air.GigDrop.must_consume => "must_consume, ",
+                    Air.GigDrop.conditional => "conditional, ",
+                    else => "destructor, ",
+                });
                 if (extra.operand_is_ptr != 0) try s.writeAll("ptr, ");
                 try w.writeOperand(s, inst, 0, pl_op.operand);
             },

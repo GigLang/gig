@@ -1502,9 +1502,13 @@ pub const GigDrop = struct {
     operand_is_ptr: u32,
     /// 1 if the marker sits on a `tail return` edge (generated between the last argument and the call).
     in_tail: u32,
+    /// For `conditional` drops: the index of the runtime drop flag that records whether the value was moved.
+    flag: u32,
 
     pub const destructor: u32 = 0;
     pub const must_consume: u32 = 1;
+    /// A destructor call guarded by a runtime flag: the value is moved on some paths only.
+    pub const conditional: u32 = 2;
 };
 
 /// Trailing: `args_len` `Air.Inst.Ref` elements.
