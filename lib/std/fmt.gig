@@ -1,0 +1,325 @@
+//! String formatting and parsing.
+//!
+//! The formatting entry point is `std.Io.Writer.print`; the functions here make strings out of it
+//! (`bufPrint`, `allocPrint`, `count`, `comptimePrint`), define the format-string language (`Placeholder`
+//! and friends) and parse text back (`parseInt`, `parseFloat`).
+//!
+//! Deviations from Zig, all consequences of the language (see `doc/stdlib-port/fmt-io.md`):
+//!
+//! * Gig has no mutable output slices: `bufPrint(N, fmt, args)` returns the `[N]u8` and the used length, and
+//!   `allocPrint` returns `unique OwnedSlice(u8)`.
+//! * A reference `&T` is printed as the `T` it points to (Zig prints the address); `{*}` prints the address.
+//! * The format-string parser is a set of pure comptime functions rather than a stateful `Parser`.
+
+const std = @import("std.gig");
+const Writer = std.Io.Writer;
+const Allocator = std.mem.Allocator;
+
+pub const float = @import("fmt/float.gig");
+
+pub const default_max_depth = 3;
+
+pub const Alignment = enum {
+    left,
+    center,
+    right,
+};
+
+pub const Case = enum { lower, upper };
+
+const default_alignment: Alignment = .right;
+const default_fill_char: u8 = ' ';
+
+pub const Options = struct {
+    precision: ?usize = null,
+    width: ?usize = null,
+    alignment: Alignment = .right,
+    fill: u8 = ' ',
+
+    pub fn toNumber(o: Options, mode: Number.Mode, case: Case) Number {
+        return .{
+            .mode = mode,
+            .case = case,
+            .precision = o.precision,
+            .width = o.width,
+            .alignment = o.alignment,
+            .fill = o.fill,
+        };
+    }
+};
+
+pub const Number = struct {
+    mode: Mode = .decimal,
+    /// Affects hex digits as well as floating point "inf"/"INF".
+    case: Case = .lower,
+    precision: ?usize = null,
+    width: ?usize = null,
+    alignment: Alignment = .right,
+    fill: u8 = ' ',
+
+    pub const Mode = enum {
+        decimal,
+        binary,
+        octal,
+        hex,
+        scientific,
+
+        pub fn base(mode: Mode) ?u8 {
+            return switch (mode) {
+                .decimal => 10,
+                .binary => 2,
+                .octal => 8,
+                .hex => 16,
+                .scientific => null,
+            };
+        }
+    };
+};
+
+pub const Specifier = union(enum) {
+    none,
+    number: usize,
+    named: []u8,
+};
+
+// ---- the format string language -----------------------------------------------------------------------
+//
+// `{[argument][specifier]:[fill][alignment][width].[precision]}`, see `std.Io.Writer.print`. Zig parses with
+// a cursor that is advanced by method calls; there is no mutation here, so every step takes an index and
+// returns the next one. All of it runs at comptime.
+
+pub const Placeholder = struct {
+    specifier_arg: []u8,
+    fill: u8,
+    alignment: Alignment,
+    arg: Specifier,
+    width: Specifier,
+    precision: Specifier,
+
+    /// Parses the text between `{` and `}`.
+    pub fn parse(comptime bytes: []u8) Placeholder {
+        const arg = parseSpecifier(bytes, 0);
+        const spec_end = until(bytes, arg.next, ':');
+        const specifier_arg = bytes[arg.next..spec_end];
+        const after_colon = if (spec_end < bytes.len) spec_end + 1 else spec_end;
+
+        // The fill byte, if present: it must be followed by an alignment specifier ('<', '^' or '>'); a
+        // leading '0' without alignment is the zero-fill flag of the width instead.
+        const has_fill = after_colon + 1 < bytes.len and isAlign(bytes[after_colon + 1]);
+        const after_fill = if (has_fill) after_colon + 1 else after_colon;
+        const has_align = after_fill < bytes.len and isAlign(bytes[after_fill]);
+        const alignment: Alignment = if (has_align) switch (bytes[after_fill]) {
+            '<' => .left,
+            '^' => .center,
+            else => .right,
+        } else default_alignment;
+        const after_align = if (has_align) after_fill + 1 else after_fill;
+        const zero_flag = !has_fill and !has_align and after_align < bytes.len and bytes[after_align] == '0';
+        const fill: u8 = if (has_fill) bytes[after_colon] else if (zero_flag) '0' else default_fill_char;
+
+        const width = parseSpecifier(bytes, after_align);
+        // Skip the dot, if present.
+        if (width.next < bytes.len and bytes[width.next] != '.') {
+            @compileError("expected . or }, found '" ++ bytes[width.next..][0..1] ++ "'");
+        }
+        const precision_start = if (width.next < bytes.len) width.next + 1 else width.next;
+        const precision = parseSpecifier(bytes, precision_start);
+        if (precision.next < bytes.len) {
+            @compileError("extraneous trailing character '" ++ bytes[precision.next..][0..1] ++ "'");
+        }
+
+        return .{
+            .specifier_arg = specifier_arg,
+            .fill = fill,
+            .alignment = alignment,
+            .arg = arg.value,
+            .width = width.value,
+            .precision = precision.value,
+        };
+    }
+};
+
+fn isAlign(c: u8) bool {
+    return c == '<' or c == '^' or c == '>';
+}
+
+/// The index of the first `delimiter` at or after `i`, or `bytes.len`.
+fn until(bytes: []u8, i: usize, delimiter: u8) usize {
+    if (i >= bytes.len) return bytes.len;
+    if (bytes[i] == delimiter) return i;
+    tail return until(bytes, i + 1, delimiter);
+}
+
+const ParsedSpecifier = struct {
+    value: Specifier,
+    next: usize,
+};
+
+/// `[name]`, a number or nothing, at `i`.
+fn parseSpecifier(bytes: []u8, i: usize) ParsedSpecifier {
+    if (i < bytes.len and bytes[i] == '[') {
+        const close = until(bytes, i + 1, ']');
+        if (close >= bytes.len) @compileError("Expected closing ]");
+        return .{ .value = .{ .named = bytes[i + 1 .. close] }, .next = close + 1 };
+    }
+    const end = digitsEnd(bytes, i);
+    if (end == i) return .{ .value = .none, .next = i };
+    return .{ .value = .{ .number = digitsValue(bytes, i, end, 0) }, .next = end };
+}
+
+fn digitsEnd(bytes: []u8, i: usize) usize {
+    if (i >= bytes.len or bytes[i] < '0' or bytes[i] > '9') return i;
+    tail return digitsEnd(bytes, i + 1);
+}
+
+fn digitsValue(bytes: []u8, i: usize, end: usize, acc: usize) usize {
+    if (i >= end) return acc;
+    tail return digitsValue(bytes, i + 1, end, acc * 10 + (bytes[i] - '0'));
+}
+
+/// The index of the field called `name` in the tuple or struct type `T`.
+pub fn fieldIndex(comptime T: type, comptime name: []u8) ?usize {
+    const names = @typeInfo(T).@"struct".field_names;
+    return fieldIndexFrom(names, name, 0);
+}
+
+fn fieldIndexFrom(names: [][:0]u8, name: []u8, i: usize) ?usize {
+    if (i >= names.len) return null;
+    if (std.mem.eql(u8, names[i], name)) return i;
+    tail return fieldIndexFrom(names, name, i + 1);
+}
+
+/// A piece of a format string: literal text or a placeholder together with the argument it takes.
+pub const Piece = struct {
+    /// The text to write, for a literal.
+    literal: []u8,
+    is_placeholder: bool,
+    placeholder: Placeholder,
+    /// The index of the argument to format, for a placeholder.
+    arg_index: usize,
+    /// The bit mask of the arguments this piece uses (the argument itself, a width or a precision).
+    used: u32,
+    /// Where the next piece starts in the format string.
+    next: usize,
+    /// The index of the next argument that has no explicit position.
+    next_auto: usize,
+};
+
+const no_placeholder: Placeholder = .{
+    .specifier_arg = "",
+    .fill = ' ',
+    .alignment = .right,
+    .arg = .none,
+    .width = .none,
+    .precision = .none,
+};
+
+fn literalPiece(text: []u8, next: usize, auto: usize) Piece {
+    return .{
+        .literal = text,
+        .is_placeholder = false,
+        .placeholder = no_placeholder,
+        .arg_index = 0,
+        .used = 0,
+        .next = next,
+        .next_auto = auto,
+    };
+}
+
+fn argIndexOf(comptime Args: type, spec: Specifier, auto: usize) usize {
+    return switch (spec) {
+        .none => auto,
+        .number => |n| n,
+        .named => |name| fieldIndex(Args, name) orelse @compileError("no argument with name '" ++ name ++ "'"),
+    };
+}
+
+fn bitFor(index: usize, nargs: usize) u32 {
+    if (index >= nargs) @compileError("too few arguments");
+    return @as(u32, 1) << @as(u5, @intCast(index));
+}
+
+/// The piece of `fmt` that starts at index `i`; `auto` is the index of the next argument without a position.
+pub fn pieceAt(comptime Args: type, fmt: []u8, i: usize, auto: usize) Piece {
+    const nargs = @typeInfo(Args).@"struct".field_names.len;
+    if (fmt[i] == '}') {
+        if (i + 1 < fmt.len and fmt[i + 1] == '}') return literalPiece(fmt[i .. i + 1], i + 2, auto);
+        @compileError("missing opening {");
+    }
+    if (fmt[i] != '{') {
+        const stop = nextBrace(fmt, i);
+        return literalPiece(fmt[i..stop], stop, auto);
+    }
+    if (i + 1 < fmt.len and fmt[i + 1] == '{') return literalPiece(fmt[i .. i + 1], i + 2, auto);
+    const close = until(fmt, i + 1, '}');
+    if (close >= fmt.len) @compileError("missing closing }");
+    const ph = Placeholder.parse(fmt[i + 1 .. close]);
+    const width_used: u32 = switch (ph.width) {
+        .named => |name| bitFor(argIndexOf(Args, .{ .named = name }, 0), nargs),
+        else => 0,
+    };
+    const precision_used: u32 = switch (ph.precision) {
+        .named => |name| bitFor(argIndexOf(Args, .{ .named = name }, 0), nargs),
+        else => 0,
+    };
+    const index = argIndexOf(Args, ph.arg, auto);
+    return .{
+        .literal = "",
+        .is_placeholder = true,
+        .placeholder = ph,
+        .arg_index = index,
+        .used = bitFor(index, nargs) | width_used | precision_used,
+        .next = close + 1,
+        .next_auto = if (ph.arg == .none) auto + 1 else auto,
+    };
+}
+
+fn nextBrace(fmt: []u8, i: usize) usize {
+    if (i >= fmt.len) return fmt.len;
+    if (fmt[i] == '{' or fmt[i] == '}') return i;
+    tail return nextBrace(fmt, i + 1);
+}
+
+/// The `k`-th piece of `fmt`, counting from 0.
+pub fn nthPiece(comptime Args: type, fmt: []u8, k: usize) Piece {
+    return nthPieceFrom(Args, fmt, k, 0, 0);
+}
+
+fn nthPieceFrom(comptime Args: type, fmt: []u8, k: usize, i: usize, auto: usize) Piece {
+    const p = pieceAt(Args, fmt, i, auto);
+    if (k == 0) return p;
+    tail return nthPieceFrom(Args, fmt, k - 1, p.next, p.next_auto);
+}
+
+/// How many pieces `fmt` has, and the bit mask of the arguments they use.
+pub const Scan = struct {
+    pieces: usize,
+    used: u32,
+};
+
+pub fn scan(comptime Args: type, fmt: []u8) Scan {
+    return scanFrom(Args, fmt, 0, 0, 0, 0);
+}
+
+fn scanFrom(comptime Args: type, fmt: []u8, i: usize, auto: usize, pieces: usize, used: u32) Scan {
+    if (i >= fmt.len) return .{ .pieces = pieces, .used = used };
+    const p = pieceAt(Args, fmt, i, auto);
+    tail return scanFrom(Args, fmt, p.next, p.next_auto, pieces + 1, used | p.used);
+}
+
+test {
+    _ = Writer;
+    _ = float;
+}
+
+test "Placeholder.parse" {
+    comptime {
+        const ph = Placeholder.parse("d:*>7.3");
+        std.debug.assert(std.mem.eql(u8, ph.specifier_arg, "d"));
+        std.debug.assert(ph.fill == '*');
+        std.debug.assert(ph.alignment == .right);
+        std.debug.assert(ph.width.number == 7);
+        std.debug.assert(ph.precision.number == 3);
+        std.debug.assert(ph.arg == .none);
+    }
+}
