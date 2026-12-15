@@ -39,6 +39,80 @@ fn indexOfLoop(comptime T: type, slice: []T, value: T, i: usize) ?usize {
     tail return indexOfLoop(T, slice, value, i + 1);
 }
 
+/// Lexicographic order of two slices of integers (or anything else with `<` and `>`).
+pub fn order(comptime T: type, lhs: []T, rhs: []T) std.math.Order {
+    return orderFrom(T, lhs, rhs, 0);
+}
+
+fn orderFrom(comptime T: type, lhs: []T, rhs: []T, i: usize) std.math.Order {
+    const n = if (lhs.len < rhs.len) lhs.len else rhs.len;
+    if (i >= n) return std.math.order(lhs.len, rhs.len);
+    if (lhs[i] < rhs[i]) return .lt;
+    if (lhs[i] > rhs[i]) return .gt;
+    tail return orderFrom(T, lhs, rhs, i + 1);
+}
+
+// ---- fixed-size arrays -------------------------------------------------------------------------------
+//
+// Gig has no `var` and a fixed-size array cannot be assigned to element by element, so code that fills an
+// array builds it in scratch storage that only the helper itself can reach, then reads it back as a value.
+// The scratch is a one-field struct (no hidden tag, payload at offset 0) that is initialised from a run-time
+// value, so that it is real stack storage rather than a compile-time constant. The helpers below are that
+// scratch step; the library's own array-building code goes through them.
+
+fn Scratch(comptime T: type, comptime N: usize) type {
+    return struct { items: [N]T };
+}
+
+/// A copy of `a` in which element `i` is replaced by `value`.
+pub fn arrayWith(comptime T: type, comptime N: usize, a: [N]T, i: usize, value: T) [N]T {
+    if (i >= N) @panic("arrayWith: index out of bounds");
+    const cell: Scratch(T, N) = .{ .items = a };
+    return unsafe blk: {
+        const items: [*]raw T = @ptrCast(@constCast(&cell.items));
+        items[i] = value;
+        const whole: *raw [N]T = @ptrCast(items);
+        break :blk whole.*;
+    };
+}
+
+/// An array whose element `i` is `f(i)`.
+pub fn arrayGenerate(comptime T: type, comptime N: usize, f: anytype) [N]T {
+    if (N == 0) return .{};
+    const cell: Scratch(T, N) = .{ .items = @splat(f(0)) };
+    return unsafe blk: {
+        const items: [*]raw T = @ptrCast(@constCast(&cell.items));
+        generateLoop(T, N, f, items, 1);
+        const whole: *raw [N]T = @ptrCast(items);
+        break :blk whole.*;
+    };
+}
+
+unsafe fn generateLoop(comptime T: type, comptime N: usize, f: anytype, items: [*]raw T, i: usize) void {
+    if (i >= N) return;
+    items[i] = f(i);
+    tail return generateLoop(T, N, f, items, i + 1);
+}
+
+/// The first `N` elements of `source` as an array. `source.len` must be at least `N`.
+pub fn arrayFromSlice(comptime T: type, comptime N: usize, source: []T) [N]T {
+    if (source.len < N) @panic("arrayFromSlice: slice is shorter than the array");
+    if (N == 0) return .{};
+    const cell: Scratch(T, N) = .{ .items = @splat(source[0]) };
+    return unsafe blk: {
+        const items: [*]raw T = @ptrCast(@constCast(&cell.items));
+        copyLoopPub(T, items, @ptrCast(source.ptr), 1, N);
+        const whole: *raw [N]T = @ptrCast(items);
+        break :blk whole.*;
+    };
+}
+
+unsafe fn copyLoopPub(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, len: usize) void {
+    if (idx >= len) return;
+    dst[idx] = src[idx];
+    tail return copyLoopPub(T, dst, src, idx + 1, len);
+}
+
 /// Affine heap-allocated single value. Must be freed via `alloc.destroy(move box)`.
 pub fn OwnedBox(comptime T: type) type {
     return struct {

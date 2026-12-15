@@ -1,16 +1,193 @@
 //! Gig unit testing assertions.
+//!
+//! Failures return an error from the `Test*` set, which `gig test` reports together with the name of the
+//! test. A failing expectation also writes a short description of the mismatch to stderr.
+
+const std = @import("std.gig");
+const heap = @import("heap.gig");
+
+/// The allocator to use in tests. It is the page allocator for now, so leaks are not detected.
+pub const allocator = heap.page_allocator;
+
+pub const Error = error{
+    TestUnexpectedResult,
+    TestExpectedEqual,
+    TestExpectedError,
+    TestExpectedApproxEqAbs,
+    TestExpectedApproxEqRel,
+    TestExpectedStartsWith,
+    TestExpectedEndsWith,
+};
 
 pub fn expect(ok: bool) !void {
     if (!ok) return error.TestUnexpectedResult;
 }
 
+/// Compares `expected` and `actual` structurally: integers, floats, booleans, enums and errors by value;
+/// slices, arrays and structs element by element; optionals, error unions and tagged unions by payload.
 pub fn expectEqual(expected: anytype, actual: @TypeOf(expected)) !void {
-    if (expected != actual) return error.TestExpectedEqual;
+    if (!eqlValue(@TypeOf(expected), expected, actual)) {
+        std.debug.writeStderr("expectEqual failed");
+        writeValues(@TypeOf(expected), expected, actual);
+        return error.TestExpectedEqual;
+    }
+}
+
+/// The same as `expectEqual`; kept so that code written for either name works.
+pub fn expectEqualDeep(expected: anytype, actual: @TypeOf(expected)) !void {
+    return expectEqual(expected, actual);
 }
 
 pub fn expectEqualSlices(comptime T: type, expected: []T, actual: []T) !void {
-    if (expected.len != actual.len) return error.TestExpectedEqual;
-    for (expected, actual) |e, a| {
-        if (e != a) return error.TestExpectedEqual;
+    if (expected.len != actual.len) {
+        std.debug.writeStderr("expectEqualSlices: lengths differ: expected ");
+        writeDec(expected.len);
+        std.debug.writeStderr(", found ");
+        writeDec(actual.len);
+        std.debug.writeStderr("\n");
+        return error.TestExpectedEqual;
     }
+    return slicesFrom(T, expected, actual, 0);
+}
+
+fn slicesFrom(comptime T: type, expected: []T, actual: []T, i: usize) !void {
+    if (i >= expected.len) return;
+    if (!eqlValue(T, expected[i], actual[i])) {
+        std.debug.writeStderr("expectEqualSlices: first difference at index ");
+        writeDec(i);
+        std.debug.writeStderr("\n");
+        return error.TestExpectedEqual;
+    }
+    tail return slicesFrom(T, expected, actual, i + 1);
+}
+
+pub fn expectEqualStrings(expected: []u8, actual: []u8) !void {
+    if (std.mem.eql(u8, expected, actual)) return;
+    std.debug.writeStderr("expectEqualStrings failed: expected \"");
+    std.debug.writeStderr(expected);
+    std.debug.writeStderr("\", found \"");
+    std.debug.writeStderr(actual);
+    std.debug.writeStderr("\"\n");
+    return error.TestExpectedEqual;
+}
+
+pub fn expectStringStartsWith(actual: []u8, expected_starts_with: []u8) !void {
+    if (std.mem.startsWith(u8, actual, expected_starts_with)) return;
+    return error.TestExpectedStartsWith;
+}
+
+pub fn expectStringEndsWith(actual: []u8, expected_ends_with: []u8) !void {
+    if (std.mem.endsWith(u8, actual, expected_ends_with)) return;
+    return error.TestExpectedEndsWith;
+}
+
+/// `actual` must be an error union (or error) holding exactly `expected_error`.
+pub fn expectError(expected_error: anyerror, actual_error_union: anytype) !void {
+    if (actual_error_union) |_| {
+        return error.TestExpectedError;
+    } else |actual_error| {
+        if (expected_error != actual_error) {
+            std.debug.writeStderr("expectError: found ");
+            std.debug.writeStderr(@errorName(actual_error));
+            std.debug.writeStderr(", expected ");
+            std.debug.writeStderr(@errorName(expected_error));
+            std.debug.writeStderr("\n");
+            return error.TestExpectedError;
+        }
+    }
+}
+
+/// Floating-point equality within an absolute tolerance. NaN is equal only to NaN.
+pub fn expectApproxEqAbs(expected: anytype, actual: @TypeOf(expected), tolerance: @TypeOf(expected)) !void {
+    const T = @TypeOf(expected);
+    if (expected != expected and actual != actual) return;
+    const diff = if (expected > actual) expected - actual else actual - expected;
+    if (!(diff <= tolerance)) {
+        _ = T;
+        std.debug.writeStderr("expectApproxEqAbs failed\n");
+        return error.TestExpectedApproxEqAbs;
+    }
+}
+
+/// Floating-point equality within a relative tolerance.
+pub fn expectApproxEqRel(expected: anytype, actual: @TypeOf(expected), tolerance: @TypeOf(expected)) !void {
+    if (expected != expected and actual != actual) return;
+    const diff = if (expected > actual) expected - actual else actual - expected;
+    const mag_e = if (expected < 0) -expected else expected;
+    const mag_a = if (actual < 0) -actual else actual;
+    const largest = if (mag_e > mag_a) mag_e else mag_a;
+    if (!(diff <= tolerance * largest)) {
+        std.debug.writeStderr("expectApproxEqRel failed\n");
+        return error.TestExpectedApproxEqRel;
+    }
+}
+
+fn eqlValue(comptime T: type, a: T, b: T) bool {
+    return switch (@typeInfo(T)) {
+        .int, .float, .bool, .@"enum", .error_set, .comptime_int, .comptime_float, .enum_literal, .type => a == b,
+        .void, .null, .undefined => true,
+        .pointer => |p| switch (p.size) {
+            .slice => sliceEql(p.child, a, b, 0),
+            .one => eqlValue(p.child, a.*, b.*),
+            else => a == b,
+        },
+        .array => |arr| sliceEql(arr.child, &a, &b, 0),
+        .optional => |o| if (a) |x| (if (b) |y| eqlValue(o.child, x, y) else false) else b == null,
+        .error_union => |e| if (a) |x| (if (b) |y| eqlValue(e.payload, x, y) else |_| false) else |ea| (if (b) |_| false else |eb| ea == eb),
+        .@"struct" => |s| fieldsEql(T, s.field_names, s.field_types, a, b),
+        .@"union" => |u| blk: {
+            const Tag = u.tag_type orelse @compileError("cannot compare an untagged union");
+            if (@as(Tag, a) != @as(Tag, b)) break :blk false;
+            break :blk switch (a) {
+                inline else => |payload, tag| eqlValue(@TypeOf(payload), payload, @field(b, @tagName(tag))),
+            };
+        },
+        else => @compileError("expectEqual: unsupported type " ++ @typeName(T)),
+    };
+}
+
+fn sliceEql(comptime T: type, a: []T, b: []T, i: usize) bool {
+    if (a.len != b.len) return false;
+    if (i >= a.len) return true;
+    if (!eqlValue(T, a[i], b[i])) return false;
+    tail return sliceEql(T, a, b, i + 1);
+}
+
+fn fieldsEql(comptime T: type, comptime names: anytype, comptime types: anytype, a: T, b: T) bool {
+    inline for (names, types) |name, field_type| {
+        if (!eqlValue(field_type, @field(a, name), @field(b, name))) return false;
+    }
+    return true;
+}
+
+/// Describes a mismatch of integer values; other types are only named.
+fn writeValues(comptime T: type, expected: T, actual: T) void {
+    switch (@typeInfo(T)) {
+        .int => {
+            std.debug.writeStderr(": expected ");
+            writeSigned(expected);
+            std.debug.writeStderr(", found ");
+            writeSigned(actual);
+        },
+        else => {},
+    }
+    std.debug.writeStderr("\n");
+}
+
+fn writeSigned(value: anytype) void {
+    const info = @typeInfo(@TypeOf(value)).int;
+    if (info.bits > 64) {
+        std.debug.writeStderr("<wide integer>");
+    } else if (info.signedness == .signed and value < 0) {
+        std.debug.writeStderr("-");
+        writeDec(@as(u64, @intCast(-@as(i128, value))));
+    } else {
+        writeDec(@as(u64, @intCast(value)));
+    }
+}
+
+fn writeDec(n: u64) void {
+    if (n >= 10) writeDec(n / 10);
+    const digit = [1]u8{@as(u8, '0') + @as(u8, @intCast(n % 10))};
+    std.debug.writeStderr(&digit);
 }

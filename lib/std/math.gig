@@ -1,0 +1,141 @@
+//! Gig math: orderings, integer limits and small integer helpers.
+//!
+//! This is the core other modules rely on; the rest of the port (floating-point functions, big integers, ...)
+//! is described in `doc/stdlib-port.md`.
+
+const std = @import("std.gig");
+
+/// The result of comparing two values.
+pub const Order = enum {
+    lt,
+    eq,
+    gt,
+
+    pub fn invert(self: Order) Order {
+        return switch (self) {
+            .lt => .gt,
+            .eq => .eq,
+            .gt => .lt,
+        };
+    }
+
+    pub fn compare(self: Order, op: CompareOperator) bool {
+        return switch (self) {
+            .lt => switch (op) {
+                .lt, .lte, .neq => true,
+                else => false,
+            },
+            .eq => switch (op) {
+                .lte, .eq, .gte => true,
+                else => false,
+            },
+            .gt => switch (op) {
+                .gt, .gte, .neq => true,
+                else => false,
+            },
+        };
+    }
+};
+
+pub const CompareOperator = enum { lt, lte, eq, gte, gt, neq };
+
+/// Orders two values of a type that supports `<` and `>` (integers and floats).
+pub fn order(a: anytype, b: @TypeOf(a)) Order {
+    if (a < b) return .lt;
+    if (a > b) return .gt;
+    return .eq;
+}
+
+pub fn compare(a: anytype, op: CompareOperator, b: @TypeOf(a)) bool {
+    return order(a, b).compare(op);
+}
+
+pub fn min(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
+    return if (b < a) b else a;
+}
+
+pub fn max(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
+    return if (b > a) b else a;
+}
+
+/// Limits `x` to `lower..=upper`.
+pub fn clamp(x: anytype, lower: @TypeOf(x), upper: @TypeOf(x)) @TypeOf(x) {
+    return min(upper, max(x, lower));
+}
+
+/// The largest value of the integer type `T`.
+pub fn maxInt(comptime T: type) comptime_int {
+    const info = @typeInfo(T).int;
+    return if (info.signedness == .unsigned)
+        (1 << info.bits) - 1
+    else
+        (1 << (info.bits - 1)) - 1;
+}
+
+/// The smallest value of the integer type `T`.
+pub fn minInt(comptime T: type) comptime_int {
+    const info = @typeInfo(T).int;
+    return if (info.signedness == .unsigned) 0 else -(1 << (info.bits - 1));
+}
+
+pub fn isPowerOfTwo(v: anytype) bool {
+    if (v <= 0) return false;
+    return (v & (v - 1)) == 0;
+}
+
+/// `ceil(numerator / denominator)` for unsigned integers.
+pub fn divCeil(comptime T: type, numerator: T, denominator: T) T {
+    return (numerator + (denominator - 1)) / denominator;
+}
+
+/// The smallest power of two that is greater than or equal to `value`.
+pub fn ceilPowerOfTwoAssert(comptime T: type, value: T) T {
+    std.debug.assert(value >= 1);
+    return if (value == 1) 1 else @as(T, 1) << @intCast(@typeInfo(T).int.bits - @clz(value - 1));
+}
+
+/// The smallest unsigned integer type that can hold a shift amount for `T` (`u5` for `u32`).
+pub fn Log2Int(comptime T: type) type {
+    if (T == comptime_int) return comptime_int;
+    const bits: u16 = @typeInfo(T).int.bits;
+    const log2_bits = 16 - @clz(bits - 1);
+    return @Int(.unsigned, log2_bits);
+}
+
+/// `floor(log2(x))`; `x` must be positive.
+pub fn log2_int(comptime T: type, x: T) Log2Int(T) {
+    std.debug.assert(x != 0);
+    return @intCast(@typeInfo(T).int.bits - 1 - @clz(x));
+}
+
+/// `x + y` as an error when it overflows.
+pub fn add(comptime T: type, x: T, y: T) error{Overflow}!T {
+    const result = @addWithOverflow(x, y);
+    if (result[1] != 0) return error.Overflow;
+    return result[0];
+}
+
+pub fn sub(comptime T: type, x: T, y: T) error{Overflow}!T {
+    const result = @subWithOverflow(x, y);
+    if (result[1] != 0) return error.Overflow;
+    return result[0];
+}
+
+pub fn mul(comptime T: type, x: T, y: T) error{Overflow}!T {
+    const result = @mulWithOverflow(x, y);
+    if (result[1] != 0) return error.Overflow;
+    return result[0];
+}
+
+/// The absolute value as the unsigned counterpart of `x`'s type (so `minInt` does not overflow).
+pub fn absCast(x: anytype) @Int(.unsigned, @typeInfo(@TypeOf(x)).int.bits) {
+    const U = @Int(.unsigned, @typeInfo(@TypeOf(x)).int.bits);
+    if (x >= 0) return @intCast(x);
+    return @as(U, @bitCast(x)) *% @as(U, @bitCast(@as(@TypeOf(x), -1)));
+}
+
+pub fn sign(x: anytype) @TypeOf(x) {
+    if (x > 0) return 1;
+    if (x < 0) return -1;
+    return 0;
+}
