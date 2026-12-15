@@ -1,0 +1,447 @@
+//! libm: argument reduction modulo pi/2 for the trigonometric functions. From `lib/compiler_rt/rem_pio2.zig`,
+//! `rem_pio2f.zig` and `rem_pio2_large.zig` (musl's `__rem_pio2`, `__rem_pio2f` and `__rem_pio2_large`).
+//!
+//! `rem_pio2_large` is a long imperative routine over four small arrays and a dozen counters; it is kept
+//! line for line: its scratch state is one struct that the loops (written as self-recursive functions, since
+//! Gig has no `while` that mutates) update through a raw pointer.
+
+const std = @import("std");
+const math = std.math;
+const common = @import("common.gig");
+const tables = @import("tables.gig");
+const rnd = @import("round.gig");
+
+const toint = 1.5 / 0x1p-52;
+// pi/4
+const pio4 = 0x1.921fb54442d18p-1;
+// invpio2:  53 bits of 2/pi
+const invpio2 = 6.36619772367581382433e-01; // 0x3FE45F30, 0x6DC9C883
+// pio2_1:   first  33 bit of pi/2
+const pio2_1 = 1.57079632673412561417e+00; // 0x3FF921FB, 0x54400000
+// pio2_1t:  pi/2 - pio2_1
+const pio2_1t = 6.07710050650619224932e-11; // 0x3DD0B461, 0x1A626331
+// pio2_2:   second 33 bit of pi/2
+const pio2_2 = 6.07710050630396597660e-11; // 0x3DD0B461, 0x1A600000
+// pio2_2t:  pi/2 - (pio2_1+pio2_2)
+const pio2_2t = 2.02226624879595063154e-21; // 0x3BA3198A, 0x2E037073
+// pio2_3:   third  33 bit of pi/2
+const pio2_3 = 2.02226624871116645580e-21; // 0x3BA3198A, 0x2E000000
+// pio2_3t:  pi/2 - (pio2_1+pio2_2+pio2_3)
+const pio2_3t = 8.47842766036889956997e-32; // 0x397B839A, 0x252049C1
+
+/// x rem pi/2 as `y0 + y1`, and the quotient `n` modulo 8 (negative for negative x in the small cases).
+pub const Rem2 = struct { n: i32, y0: f64, y1: f64 };
+
+/// One round of the reduction: `r - w` is the reduced argument to the precision of that round.
+const Round = struct { r: f64, w: f64, y: f64 };
+
+fn round1(fnn: f64, x: f64) Round {
+    const r = x - fnn * pio2_1;
+    const w = fnn * pio2_1t; // 1st round, good to 85 bits
+    return .{ .r = r, .w = w, .y = r - w };
+}
+
+fn biasedExponent(y: f64) i32 {
+    return @intCast((@as(u64, @bitCast(y)) >> 52) & 0x7ff);
+}
+
+/// 2nd and 3rd round, for a result that lost more than 16 (49) bits to cancellation.
+fn round23(fnn: f64, first: Round, ex: i32) Round {
+    const t = first.r;
+    const w2 = fnn * pio2_2;
+    const r2 = t - w2;
+    const w2t = fnn * pio2_2t - ((t - r2) - w2);
+    const y2 = r2 - w2t;
+    if (ex - biasedExponent(y2) > 49) { // 3rd round, good to 151 bits, covers all cases
+        const t3 = r2;
+        const w3 = fnn * pio2_3;
+        const r3 = t3 - w3;
+        const w3t = fnn * pio2_3t - ((t3 - r3) - w3);
+        return .{ .r = r3, .w = w3t, .y = r3 - w3t };
+    }
+    return .{ .r = r2, .w = w2t, .y = y2 };
+}
+
+fn medium(ix: u32, x: f64) Rem2 {
+    // rint(x/(pi/2))
+    const fn0 = x * invpio2 + toint - toint;
+    const n0: i32 = @intFromFloat(fn0);
+    const a = round1(fn0, x);
+    // Matters with directed rounding.
+    const adj: i32 = if (a.y < -pio4) -1 else if (a.y > pio4) 1 else 0;
+    const fnn = fn0 + @as(f64, @floatFromInt(adj));
+    const first = if (adj != 0) round1(fnn, x) else a;
+    const ex: i32 = @intCast(ix >> 20);
+    const last = if (ex - biasedExponent(first.y) > 16) round23(fnn, first, ex) else first;
+    return .{ .n = n0 + adj, .y0 = last.y, .y1 = (last.r - last.y) - last.w };
+}
+
+/// |x| in the 1st..4th multiples of pi/2: one round with the multiple `m` (1 to 4), the sign decides the direction.
+fn small(x: f64, comptime m: i32, negative: bool) Rem2 {
+    const a = @as(f64, m) * pio2_1;
+    const b = @as(f64, m) * pio2_1t;
+    if (!negative) {
+        const z = x - a; // one round good to 85 bits
+        const y0 = z - b;
+        return .{ .n = m, .y0 = y0, .y1 = (z - y0) - b };
+    }
+    const z = x + a;
+    const y0 = z + b;
+    return .{ .n = -m, .y0 = y0, .y1 = (z - y0) + b };
+}
+
+/// Returns the remainder of x rem pi/2 in y0+y1 and the quotient n.
+///
+/// use rem_pio2_large() for large x
+///
+/// caller must handle the case when reduction is not needed: |x| ~<= pi/4
+pub fn rem_pio2(x: f64) Rem2 {
+    const ui: u64 = @bitCast(x);
+    const sign = ui >> 63 != 0;
+    const ix: u32 = @truncate((ui >> 32) & 0x7fffffff);
+    if (ix <= 0x400f6a7a) { // |x| ~<= 5pi/4
+        if ((ix & 0xfffff) == 0x921fb) { // |x| ~= pi/2 or 2pi/2
+            return medium(ix, x);
+        }
+        if (ix <= 0x4002d97c) { // |x| ~<= 3pi/4
+            return small(x, 1, sign);
+        }
+        return small(x, 2, sign);
+    }
+    if (ix <= 0x401c463b) { // |x| ~<= 9pi/4
+        if (ix <= 0x4015fdbc) { // |x| ~<= 7pi/4
+            if (ix == 0x4012d97c) { // |x| ~= 3pi/2
+                return medium(ix, x);
+            }
+            return small(x, 3, sign);
+        }
+        if (ix == 0x401921fb) { // |x| ~= 4pi/2
+            return medium(ix, x);
+        }
+        return small(x, 4, sign);
+    }
+    if (ix < 0x413921fb) { // |x| ~< 2^20*(pi/2), medium size
+        return medium(ix, x);
+    }
+    // all other (large) arguments
+    if (ix >= 0x7ff00000) { // x is inf or NaN
+        const y = x - x;
+        return .{ .n = 0, .y0 = y, .y1 = y };
+    }
+    // set z = scalbn(|x|,-ilogb(x)+23)
+    const zbits = (ui & (~@as(u64, 0) >> 12)) | (@as(u64, 0x3ff + 23) << 52);
+    const z: f64 = @bitCast(zbits);
+    const tx0: f64 = @floatFromInt(@as(i32, @intFromFloat(z)));
+    const z1 = (z - tx0) * 0x1p24;
+    const tx1: f64 = @floatFromInt(@as(i32, @intFromFloat(z1)));
+    const tx2 = (z1 - tx1) * 0x1p24;
+    // skip zero terms, first term is non-zero
+    const nx: i32 = if (tx2 != 0.0) 3 else if (tx1 != 0.0) 2 else 1;
+    const large = remPio2Large(.{ tx0, tx1, tx2 }, @as(i32, @intCast(ix >> 20)) - (0x3ff + 23), nx, 1);
+    if (sign) {
+        return .{ .n = -large.n, .y0 = -large.y0, .y1 = -large.y1 };
+    }
+    return .{ .n = large.n, .y0 = large.y0, .y1 = large.y1 };
+}
+
+pub const Rem1 = struct { n: i32, y: f64 };
+
+/// `f32` version: returns the remainder of x rem pi/2 in y (to double precision) and the quotient n.
+pub fn rem_pio2f(x: f32) Rem1 {
+    const pio4f = 0x1.921fb6p-1;
+    const invpio2f = 6.36619772367581382433e-01; // 0x3FE45F30, 0x6DC9C883
+    const pio2_1f = 1.57079631090164184570e+00; // 0x3FF921FB, 0x50000000
+    const pio2_1tf = 1.58932547735281966916e-08; // 0x3E5110b4, 0x611A6263
+
+    const ui = common.bits32(x);
+    const ix = ui & 0x7fffffff;
+
+    // 25+53 bit pi is good enough for medium size
+    if (ix < 0x4dc90fdb) { // |x| ~< 2^28*(pi/2), medium size
+        // Use a specialized rint() to get fn.
+        const xd: f64 = x;
+        const fn0 = xd * invpio2f + toint - toint;
+        const n0: i32 = @intFromFloat(fn0);
+        const y0 = xd - fn0 * pio2_1f - fn0 * pio2_1tf;
+        // Matters with directed rounding.
+        if (y0 < -pio4f) {
+            const fnn = fn0 - 1;
+            return .{ .n = n0 - 1, .y = xd - fnn * pio2_1f - fnn * pio2_1tf };
+        }
+        if (y0 > pio4f) {
+            const fnn = fn0 + 1;
+            return .{ .n = n0 + 1, .y = xd - fnn * pio2_1f - fnn * pio2_1tf };
+        }
+        return .{ .n = n0, .y = y0 };
+    }
+    if (ix >= 0x7f800000) { // x is inf or NaN
+        return .{ .n = 0, .y = x - x };
+    }
+    // scale x into [2^23, 2^24-1]
+    const sign = ui >> 31 != 0;
+    const e0 = (ix >> 23) - (0x7f + 23); // e0 = ilogb(|x|)-23, positive
+    const scaled = common.fromBits32(ix - (e0 << 23));
+    const large = remPio2Large(.{ scaled, 0, 0 }, @intCast(e0), 1, 0);
+    if (sign) {
+        return .{ .n = -large.n, .y = -large.y0 };
+    }
+    return .{ .n = large.n, .y = large.y0 };
+}
+
+// ---- __rem_pio2_large ------------------------------------------------------------------------------------------
+
+/// Locals and scratch arrays of `__rem_pio2_large`; the names are those of the C source.
+const Large = struct {
+    x: [3]f64,
+    f: [20]f64,
+    fq: [20]f64,
+    q: [20]f64,
+    iq: [20]i32,
+    jz: i32,
+    jx: i32,
+    jv: i32,
+    jp: i32,
+    jk: i32,
+    q0: i32,
+    n: i32,
+    ih: i32,
+    carry: i32,
+    z: f64,
+    fw: f64,
+    y0: f64,
+    y1: f64,
+};
+
+const LargeOut = struct { n: i32, y0: f64, y1: f64 };
+
+/// Reduces the number x[0] + x[1]*2^24 + x[2]*2^48 (`nx` terms) times 2^e0 modulo pi/2.
+/// Only the precisions the library needs: `prec` 0 gives y0 only (24 bits, `f32`), 1 gives y0 + y1 (`f64`).
+fn remPio2Large(x: [3]f64, e0: i32, nx: i32, prec: i32) LargeOut {
+    // initialize jk
+    const jk: i32 = if (prec == 0) 3 else 4;
+    // determine jx,jv,q0, note that 3>q0
+    const jx = nx - 1;
+    const jv = @max(@divFloor(e0 - 3, 24), 0);
+    const q0 = e0 - 24 * (jv + 1);
+
+    // The scratch is initialised from a run-time value so that it is stack storage and not a constant.
+    const zero_f: f64 = (x[0] - x[0]);
+    const zero_i: i32 = @intFromFloat(zero_f);
+    const cell: Large = .{
+        .x = x,
+        .f = @splat(zero_f),
+        .fq = @splat(zero_f),
+        .q = @splat(zero_f),
+        .iq = @splat(zero_i),
+        .jz = jk,
+        .jx = jx,
+        .jv = jv,
+        .jp = jk,
+        .jk = jk,
+        .q0 = q0,
+        .n = zero_i,
+        .ih = zero_i,
+        .carry = zero_i,
+        .z = zero_f,
+        .fw = zero_f,
+        .y0 = zero_f,
+        .y1 = zero_f,
+    };
+    return unsafe blk: {
+        const s: *raw Large = @ptrCast(@constCast(&cell));
+        // set up f[0] to f[jx+jk] where f[jx+jk] = ipio2[jv+jk]
+        setupF(s, 0, jv - jx, jx + jk);
+        // compute q[0],q[1],...q[jk]
+        setupQ(s, 0);
+        const n = recompute(s, prec);
+        break :blk LargeOut{ .n = n, .y0 = s.y0, .y1 = s.y1 };
+    };
+}
+
+unsafe fn setupF(s: *raw Large, i: i32, j: i32, m: i32) void {
+    if (i > m) return;
+    s.f[@intCast(i)] = if (j < 0) 0.0 else @floatFromInt(tables.ipio2[@intCast(j)]);
+    tail return setupF(s, i + 1, j + 1, m);
+}
+
+/// q[i] = x[0]*f[jx+i] + x[1]*f[jx+i-1] + ... + x[jx]*f[i], for the terms from `j` on, starting from `fw`.
+unsafe fn dotX(s: *raw Large, i: i32, j: i32, fw: f64) f64 {
+    if (j > s.jx) return fw;
+    tail return dotX(s, i, j + 1, fw + s.x[@intCast(j)] * s.f[@intCast(s.jx + i - j)]);
+}
+
+unsafe fn setupQ(s: *raw Large, i: i32) void {
+    if (i > s.jk) return;
+    s.q[@intCast(i)] = dotX(s, i, 0, 0.0);
+    tail return setupQ(s, i + 1);
+}
+
+/// distill q[] into iq[] reversingly
+unsafe fn distill(s: *raw Large, i: i32, j: i32) void {
+    if (j <= 0) return;
+    const z = s.z;
+    const fw: f64 = @floatFromInt(@as(i32, @intFromFloat(0x1p-24 * z)));
+    s.iq[@intCast(i)] = @intFromFloat(z - 0x1p24 * fw);
+    s.z = s.q[@intCast(j - 1)] + fw;
+    tail return distill(s, i + 1, j - 1);
+}
+
+/// compute 1-q
+unsafe fn complement(s: *raw Large, i: i32) void {
+    if (i >= s.jz) return;
+    const j = s.iq[@intCast(i)];
+    if (s.carry == 0) {
+        if (j != 0) {
+            s.carry = 1;
+            s.iq[@intCast(i)] = 0x1000000 - j;
+        }
+    } else {
+        s.iq[@intCast(i)] = 0xffffff - j;
+    }
+    tail return complement(s, i + 1);
+}
+
+/// j |= iq[i] for i = jz-1 down to jk
+unsafe fn orTail(s: *raw Large, i: i32, j: i32) i32 {
+    if (i < s.jk) return j;
+    tail return orTail(s, i - 1, j | s.iq[@intCast(i)]);
+}
+
+/// k = no. of terms needed: the first k >= 1 with iq[jk-k] != 0
+unsafe fn termsNeeded(s: *raw Large, k: i32) i32 {
+    if (s.iq[@intCast(s.jk - k)] != 0) return k;
+    tail return termsNeeded(s, k + 1);
+}
+
+/// add q[jz+1] to q[jz+k]
+unsafe fn extendQ(s: *raw Large, i: i32, last: i32) void {
+    if (i > last) return;
+    s.f[@intCast(s.jx + i)] = @floatFromInt(tables.ipio2[@intCast(s.jv + i)]);
+    s.q[@intCast(i)] = dotX(s, i, 0, 0.0);
+    tail return extendQ(s, i + 1, last);
+}
+
+/// chop off zero terms
+unsafe fn chop(s: *raw Large) void {
+    s.jz = s.jz - 1;
+    s.q0 = s.q0 - 24;
+    if (s.iq[@intCast(s.jz)] == 0) tail return chop(s);
+}
+
+/// convert integer "bit" chunk to floating-point value
+unsafe fn toFloat(s: *raw Large, i: i32, fw: f64) void {
+    if (i < 0) return;
+    s.q[@intCast(i)] = fw * @as(f64, @floatFromInt(s.iq[@intCast(i)]));
+    tail return toFloat(s, i - 1, fw * 0x1p-24);
+}
+
+/// fw += PIo2[k]*q[i+k] for k = 0.. while k <= jp and k <= jz - i
+unsafe fn piTimesQ(s: *raw Large, i: i32, k: i32, fw: f64) f64 {
+    if (k > s.jp or k > s.jz - i) return fw;
+    tail return piTimesQ(s, i, k + 1, fw + tables.PIo2[@intCast(k)] * s.q[@intCast(i + k)]);
+}
+
+/// compute PIo2[0,...,jp]*q[jz,...,0]
+unsafe fn fillFq(s: *raw Large, i: i32) void {
+    if (i < 0) return;
+    s.fq[@intCast(s.jz - i)] = piTimesQ(s, i, 0, 0.0);
+    tail return fillFq(s, i - 1);
+}
+
+/// fw += fq[i] for i = jz down to `to`
+unsafe fn sumFq(s: *raw Large, i: i32, to: i32, fw: f64) f64 {
+    if (i < to) return fw;
+    tail return sumFq(s, i - 1, to, fw + s.fq[@intCast(i)]);
+}
+
+/// fw += fq[i] for i = from up to jz
+unsafe fn sumFqUp(s: *raw Large, i: i32, fw: f64) f64 {
+    if (i > s.jz) return fw;
+    tail return sumFqUp(s, i + 1, fw + s.fq[@intCast(i)]);
+}
+
+/// The body of the `recompute` loop of the C source (the `goto recompute` is the self tail call).
+unsafe fn recompute(s: *raw Large, prec: i32) i32 {
+    // distill q[] into iq[] reversingly
+    s.z = s.q[@intCast(s.jz)];
+    distill(s, 0, s.jz);
+
+    // compute n
+    s.z = math.scalbn(s.z, s.q0); // actual value of z
+    s.z = s.z - 8.0 * rnd.floor(f64, s.z * 0.125); // trim off integer >= 8
+    s.n = @intFromFloat(s.z);
+    s.z = s.z - @as(f64, @floatFromInt(s.n));
+    s.ih = 0;
+    if (s.q0 > 0) { // need iq[jz-1] to determine n
+        const i = s.iq[@intCast(s.jz - 1)] >> @intCast(24 - s.q0);
+        s.n = s.n + i;
+        s.iq[@intCast(s.jz - 1)] = s.iq[@intCast(s.jz - 1)] - (i << @intCast(24 - s.q0));
+        s.ih = s.iq[@intCast(s.jz - 1)] >> @intCast(23 - s.q0);
+    } else if (s.q0 == 0) {
+        s.ih = s.iq[@intCast(s.jz - 1)] >> 23;
+    } else if (s.z >= 0.5) {
+        s.ih = 2;
+    }
+
+    if (s.ih > 0) { // q > 0.5
+        s.n = s.n + 1;
+        s.carry = 0;
+        complement(s, 0);
+        if (s.q0 > 0) { // rare case: chance is 1 in 12
+            if (s.q0 == 1) {
+                s.iq[@intCast(s.jz - 1)] = s.iq[@intCast(s.jz - 1)] & 0x7fffff;
+            } else if (s.q0 == 2) {
+                s.iq[@intCast(s.jz - 1)] = s.iq[@intCast(s.jz - 1)] & 0x3fffff;
+            }
+        }
+        if (s.ih == 2) {
+            s.z = 1.0 - s.z;
+            if (s.carry != 0) {
+                s.z = s.z - math.scalbn(@as(f64, 1.0), s.q0);
+            }
+        }
+    }
+
+    // check if recomputation is needed
+    if (s.z == 0.0) {
+        const j = orTail(s, s.jz - 1, 0);
+        if (j == 0) { // need recomputation
+            const k = termsNeeded(s, 1);
+            extendQ(s, s.jz + 1, s.jz + k);
+            s.jz = s.jz + k;
+            tail return recompute(s, prec); // mimic goto recompute
+        }
+    }
+
+    // chop off zero terms
+    if (s.z == 0.0) {
+        chop(s);
+    } else { // break z into 24-bit if necessary
+        s.z = math.scalbn(s.z, -s.q0);
+        if (s.z >= 0x1p24) {
+            const fw: f64 = @floatFromInt(@as(i32, @intFromFloat(0x1p-24 * s.z)));
+            s.iq[@intCast(s.jz)] = @intFromFloat(s.z - 0x1p24 * fw);
+            s.jz = s.jz + 1;
+            s.q0 = s.q0 + 24;
+            s.iq[@intCast(s.jz)] = @intFromFloat(fw);
+        } else {
+            s.iq[@intCast(s.jz)] = @intFromFloat(s.z);
+        }
+    }
+
+    // convert integer "bit" chunk to floating-point value
+    toFloat(s, s.jz, math.scalbn(@as(f64, 1.0), s.q0));
+
+    // compute PIo2[0,...,jp]*q[jz,...,0]
+    fillFq(s, s.jz);
+
+    // compress fq[] into y[]
+    const total = sumFq(s, s.jz, 0, 0.0);
+    s.y0 = if (s.ih == 0) total else -total;
+    if (prec != 0) {
+        const rest = sumFqUp(s, 1, s.fq[0] - total);
+        s.y1 = if (s.ih == 0) rest else -rest;
+    }
+
+    return s.n & 7;
+}
