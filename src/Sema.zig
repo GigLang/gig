@@ -16392,6 +16392,8 @@ fn zirTypeInfo(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
                 Value.makeBool(func_ty_info.is_var_args).toIntern(),
                 // is_unsafe: bool = false,
                 Value.makeBool(func_ty_info.is_unsafe).toIntern(),
+                // return_regions: u32 = 0,
+                (try pt.intValue(.u32, func_ty_info.return_region_deps)).toIntern(),
             };
 
             const field_values = .{

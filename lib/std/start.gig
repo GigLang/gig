@@ -52,20 +52,40 @@ fn posixStart() callconv(.c) noreturn {
 }
 
 fn callMain() u8 {
+    const params = @typeInfo(@TypeOf(root.main)).@"fn".param_types;
+    if (params.len == 0) return runMain(.{});
+    if (params.len == 1 and params[0].? == std.process.Init) {
+        // The capabilities handed to `main`: a root region, an allocator and an I/O backend. The backend is
+        // dropped (and the region reclaimed) when `main` has returned.
+        const backend = std.Io.Threaded.init();
+        const arena = std.lang.Region.init(0);
+        const init: std.process.Init = .{
+            .arena = arena,
+            .gpa = std.heap.page_allocator,
+            .io = backend.io(),
+        };
+        const code = runMain(.{init});
+        arena.deinit();
+        return code;
+    }
+    @compileError("'main' must take no parameters or a single 'std.process.Init'");
+}
+
+fn runMain(args: anytype) u8 {
     const ReturnType = @typeInfo(@TypeOf(root.main)).@"fn".return_type.?;
     if (ReturnType == void) {
-        root.main();
+        @call(.auto, root.main, args);
         return 0;
     }
     if (ReturnType == u8) {
-        return root.main();
+        return @call(.auto, root.main, args);
     }
     if (ReturnType == noreturn) {
-        root.main();
+        @call(.auto, root.main, args);
     }
     switch (@typeInfo(ReturnType)) {
         .error_union => |eu| {
-            const val = root.main() catch |err| {
+            const val = @call(.auto, root.main, args) catch |err| {
                 std.debug.writeStderr("error: ");
                 std.debug.writeStderr(@errorName(err));
                 std.debug.writeStderr("\n");
