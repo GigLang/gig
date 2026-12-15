@@ -740,9 +740,11 @@ pub fn allocRemaining(r: &Reader, allocator: Allocator, limit: usize) LimitedAll
 
 pub const ReadAllocError = Error || Allocator.Error;
 
-fn copyChunks(r: &Reader, out: unique std.mem.OwnedSlice(u8), at: usize, len: usize) Error!unique std.mem.OwnedSlice(u8) {
-    if (at >= len) return move out;
-    const chunk = try r.peekGreedy(1);
+/// The buffer and the error that stopped the copy (null when it is full): on a failure the caller gets the
+/// buffer back so that it can release it.
+fn copyChunks(r: &Reader, out: unique std.mem.OwnedSlice(u8), at: usize, len: usize) struct { unique std.mem.OwnedSlice(u8), ?Error } {
+    if (at >= len) return .{ move out, null };
+    const chunk = r.peekGreedy(1) catch |err| return .{ move out, err };
     const n = @min(chunk.len, len - at);
     const next = setRange(move out, at, chunk, 0, n);
     r.toss(n);
@@ -758,15 +760,24 @@ fn setRange(out: unique std.mem.OwnedSlice(u8), at: usize, src: []u8, i: usize, 
 /// `allocator.free(u8, move bytes)`. `error.EndOfStream` if the stream ends first.
 pub fn readAllocAll(r: &Reader, allocator: Allocator, len: usize) ReadAllocError!unique std.mem.OwnedSlice(u8) {
     const dest = try allocator.alloc(u8, len, 0);
-    return copyChunks(r, move dest, 0, len);
+    const buf, const failure = copyChunks(r, move dest, 0, len);
+    if (failure) |err| {
+        allocator.free(u8, move buf);
+        return err;
+    }
+    return move buf;
 }
 
 /// The same as `readAllocAll` but a stream that ends early gives a shorter block instead of an error.
 pub fn readAllocShort(r: &Reader, allocator: Allocator, len: usize) (Allocator.Error || ShortError)!unique std.mem.OwnedSlice(u8) {
     const avail = try aheadOf(r, len);
     const dest = try allocator.alloc(u8, avail, 0);
-    const filled = copyChunks(r, move dest, 0, avail) catch return error.ReadFailed;
-    return move filled;
+    const buf, const failure = copyChunks(r, move dest, 0, avail);
+    if (failure != null) {
+        allocator.free(u8, move buf);
+        return error.ReadFailed;
+    }
+    return move buf;
 }
 
 /// How many bytes are left in the stream, up to `limit`, found by consuming a copy of it (the bytes stay
