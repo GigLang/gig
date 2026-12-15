@@ -1,0 +1,119 @@
+//! Cryptographically secure random bytes from the kernel (`getrandom(2)` on Linux).
+//!
+//! Zig reaches this through `std.Io.randomSecure` (and used to have `std.crypto.random`); `std.Io` has no
+//! entropy source here yet, so this module calls the syscall directly (the same way `std.debug.writeFd`
+//! writes to a file descriptor). Gig has no output slices: `bytes(n)` returns the `[n]u8`, and
+//! `bytesAlloc(allocator, n)` the bytes as an `unique OwnedSlice(u8)` for lengths only known at run time.
+//! On a system without a supported syscall interface every function returns `error.EntropyUnavailable`.
+
+const std = @import("../std.gig");
+const builtin = @import("builtin");
+const internal = @import("internal.gig");
+
+pub const Error = error{EntropyUnavailable};
+
+/// `n` random bytes.
+pub fn bytes(comptime n: usize) Error![n]u8 {
+    if (n == 0) return .{};
+    // The scratch is initialised from the result of the first, empty, call: a value only known at run time.
+    const probe: u8 = unsafe blk: {
+        break :blk @truncate(@as(usize, @bitCast(getrandom(@ptrCast(@constCast(&probe_cell)), 0))));
+    };
+    const cell: struct { items: [n]u8 } = .{ .items = @splat(probe) };
+    const ok = unsafe blk: {
+        const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
+        break :blk fill(p, n, 0);
+    };
+    if (!ok) return error.EntropyUnavailable;
+    return unsafe blk: {
+        const whole: *raw [n]u8 = @ptrCast(@constCast(&cell.items));
+        break :blk whole.*;
+    };
+}
+
+/// A random integer of type `T` (any unsigned or signed integer).
+pub fn int(comptime T: type) Error!T {
+    const b = try bytes(@sizeOf(T));
+    return @bitCast(b);
+}
+
+/// `n` random bytes in a buffer from `allocator`; the caller frees it.
+pub fn bytesAlloc(allocator: std.mem.Allocator, n: usize) (Error || std.mem.Allocator.Error)!unique std.mem.OwnedSlice(u8) {
+    const buf = try allocator.alloc(u8, n, 0);
+    const ok = unsafe blk: {
+        break :blk fill(buf.ptr, n, 0);
+    };
+    if (!ok) {
+        allocator.free(u8, move buf);
+        return error.EntropyUnavailable;
+    }
+    return move buf;
+}
+
+const probe_cell: u8 = 0;
+
+// Fills `p[i..n]`; false if the kernel refuses.
+unsafe fn fill(p: [*]raw u8, n: usize, i: usize) bool {
+    if (i >= n) return true;
+    const r: isize = @bitCast(getrandom(p + i, n - i));
+    if (r > 0) tail return fill(p, n, i + @as(usize, @intCast(r)));
+    if (r == -4) tail return fill(p, n, i); // EINTR: try again
+    return false;
+}
+
+/// `getrandom(buf, len, 0)`: the number of bytes written, or `-errno`.
+unsafe fn getrandom(buf: [*]raw u8, len: usize) usize {
+    if (builtin.os.tag == .linux) {
+        if (builtin.cpu.arch == .x86_64) {
+            return asm volatile ("syscall"
+                : [ret] "={rax}" (-> usize),
+                : [num] "{rax}" (@as(usize, 318)),
+                  [buf] "{rdi}" (@intFromPtr(buf)),
+                  [len] "{rsi}" (len),
+                  [flags] "{rdx}" (@as(usize, 0)),
+                : .{ .rcx = true, .r11 = true, .memory = true });
+        }
+        if (builtin.cpu.arch == .aarch64) {
+            return asm volatile ("svc #0"
+                : [ret] "={x0}" (-> usize),
+                : [num] "{x8}" (@as(usize, 278)),
+                  [buf] "{x0}" (@intFromPtr(buf)),
+                  [len] "{x1}" (len),
+                  [flags] "{x2}" (@as(usize, 0)),
+                : .{ .memory = true });
+        }
+    }
+    return @bitCast(@as(isize, -38)); // ENOSYS
+}
+
+test "bytes" {
+    const a = try bytes(32);
+    const b = try bytes(32);
+    // 32 random bytes are never all zero, and two draws are never equal (up to a probability of 2^-256).
+    try std.testing.expect(!std.mem.eql(u8, &a, &(@as([32]u8, @splat(0)))));
+    try std.testing.expect(!std.mem.eql(u8, &a, &b));
+    try std.testing.expectEqual(@as(usize, 0), (try bytes(0)).len);
+}
+
+test "bytes longer than one syscall may return" {
+    // 1000 bytes: more than the 256 that `getrandom` is guaranteed to return at once.
+    const a = try bytes(1000);
+    try std.testing.expect(!std.mem.eql(u8, a[0..500], a[500..1000]));
+    // The tail of a long draw is filled as well as its head.
+    try std.testing.expect(!std.mem.eql(u8, a[900..1000], &(@as([100]u8, @splat(0)))));
+}
+
+test "int" {
+    const a = try int(u64);
+    const b = try int(u64);
+    try std.testing.expect(a != b);
+    _ = try int(i16);
+}
+
+test "bytesAlloc" {
+    const allocator = std.testing.allocator;
+    const buf = try bytesAlloc(allocator, 300);
+    try std.testing.expectEqual(@as(usize, 300), buf.asSlice().len);
+    try std.testing.expect(!std.mem.eql(u8, buf.asSlice()[0..100], buf.asSlice()[100..200]));
+    allocator.free(u8, move buf);
+}

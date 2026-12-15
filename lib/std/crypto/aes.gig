@@ -1,0 +1,449 @@
+//! AES (FIPS 197): block encryption and decryption with 128-bit and 256-bit keys.
+//!
+//! Zig has an AES-NI, an ARM Crypto, a table-driven and a bitsliced implementation. This is a portable,
+//! constant-time one in the same spirit as the bitsliced code of Zig: no table is indexed by secret data, the
+//! S-box is computed as a field inversion followed by the affine map of the standard, and all loops run for a
+//! number of iterations that does not depend on the data. It is slow (a block takes a few microseconds).
+//!
+//! Deviations from Zig: Gig has no output slices, so `encrypt(ctx, src)` and `decrypt(ctx, src)` take the
+//! block by value and return it; there are no `Block`, `BlockVec` and `*Wide` types, and the key schedule is
+//! a plain array of the bytes of the round keys (`round_keys`, 16 bytes per round).
+
+const std = @import("../std.gig");
+const internal = @import("internal.gig");
+const htest = @import("test.gig");
+
+/// The length of a block in bytes.
+pub const block_length: usize = 16;
+
+pub const Aes128 = Aes(128);
+pub const Aes256 = Aes(256);
+
+fn Aes(comptime bits: usize) type {
+    return struct {
+        pub const key_bits: usize = bits;
+        pub const rounds = ((key_bits - 64) / 32 + 8);
+        pub const block_length: usize = 16;
+
+        /// The context to encrypt blocks with `key`.
+        pub fn initEnc(key: [key_bits / 8]u8) AesEncryptCtx(@This()) {
+            return AesEncryptCtx(@This()).init(key);
+        }
+
+        /// The context to decrypt blocks with `key`.
+        pub fn initDec(key: [key_bits / 8]u8) AesDecryptCtx(@This()) {
+            return AesDecryptCtx(@This()).init(key);
+        }
+    };
+}
+
+pub fn AesEncryptCtx(comptime Aes_: type) type {
+    return struct {
+        const Self = @This();
+        pub const block_length: usize = 16;
+        pub const Keys = [16 * (Aes_.rounds + 1)]u8;
+
+        round_keys: Keys,
+
+        pub fn init(key: [Aes_.key_bits / 8]u8) Self {
+            return .{ .round_keys = expandKey(Aes_.key_bits / 32, Aes_.rounds, key) };
+        }
+
+        /// Encrypt a block.
+        pub fn encrypt(ctx: Self, src: [16]u8) [16]u8 {
+            const first = xorBlock(src, ctx.round_keys, 0);
+            return encryptRounds(ctx.round_keys, first, 1, Aes_.rounds);
+        }
+
+        /// Encrypt a block, and add `src` to the result: `src ^ E(counter)`, the building block of the
+        /// counter mode.
+        pub fn xor(ctx: Self, src: [16]u8, counter: [16]u8) [16]u8 {
+            const pad = ctx.encrypt(counter);
+            return std.mem.arrayGenerateCtx(u8, 16, Pair{ .a = src, .b = pad }, xorByte);
+        }
+    };
+}
+
+pub fn AesDecryptCtx(comptime Aes_: type) type {
+    return struct {
+        const Self = @This();
+        pub const block_length: usize = 16;
+        pub const Keys = [16 * (Aes_.rounds + 1)]u8;
+
+        round_keys: Keys,
+
+        pub fn init(key: [Aes_.key_bits / 8]u8) Self {
+            return .{ .round_keys = expandKey(Aes_.key_bits / 32, Aes_.rounds, key) };
+        }
+
+        /// Decrypt a block.
+        pub fn decrypt(ctx: Self, src: [16]u8) [16]u8 {
+            const first = xorBlock(src, ctx.round_keys, Aes_.rounds);
+            return decryptRounds(ctx.round_keys, first, Aes_.rounds - 1);
+        }
+    };
+}
+
+// ---- the rounds -------------------------------------------------------------------------------------------
+
+const Pair = struct { a: [16]u8, b: [16]u8 };
+
+fn xorByte(p: Pair, i: usize) u8 {
+    return p.a[i] ^ p.b[i];
+}
+
+// The state is 16 bytes, column by column: byte `4 * column + row`.
+
+fn XorCtx(comptime K: type) type {
+    return struct { state: [16]u8, keys: K, round: usize };
+}
+
+/// `state ^ round_keys[16 * round ..][0..16]`.
+fn xorBlock(state: [16]u8, round_keys: anytype, round: usize) [16]u8 {
+    const K = @TypeOf(round_keys);
+    return std.mem.arrayGenerateCtx(u8, 16, XorCtx(K){ .state = state, .keys = round_keys, .round = round }, struct {
+        fn f(c: XorCtx(K), i: usize) u8 {
+            return c.state[i] ^ c.keys[16 * c.round + i];
+        }
+    }.f);
+}
+
+fn encryptRounds(round_keys: anytype, state: [16]u8, round: usize, rounds: usize) [16]u8 {
+    const sub = shiftRows(subBytes(state));
+    if (round >= rounds) return xorBlock(sub, round_keys, rounds);
+    const mixed = mixColumns(sub);
+    tail return encryptRounds(round_keys, xorBlock(mixed, round_keys, round), round + 1, rounds);
+}
+
+fn decryptRounds(round_keys: anytype, state: [16]u8, round: usize) [16]u8 {
+    const sub = invSubBytes(invShiftRows(state));
+    if (round == 0) return xorBlock(sub, round_keys, 0);
+    const keyed = xorBlock(sub, round_keys, round);
+    tail return decryptRounds(round_keys, invMixColumns(keyed), round - 1);
+}
+
+fn subBytes(state: [16]u8) [16]u8 {
+    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
+        fn f(s: [16]u8, i: usize) u8 {
+            return sbox(s[i]);
+        }
+    }.f);
+}
+
+fn invSubBytes(state: [16]u8) [16]u8 {
+    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
+        fn f(s: [16]u8, i: usize) u8 {
+            return invSbox(s[i]);
+        }
+    }.f);
+}
+
+fn shiftRows(state: [16]u8) [16]u8 {
+    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
+        fn f(s: [16]u8, i: usize) u8 {
+            const column = i / 4;
+            const row = i % 4;
+            return s[4 * ((column + row) % 4) + row];
+        }
+    }.f);
+}
+
+fn invShiftRows(state: [16]u8) [16]u8 {
+    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
+        fn f(s: [16]u8, i: usize) u8 {
+            const column = i / 4;
+            const row = i % 4;
+            return s[4 * ((column + 4 - row) % 4) + row];
+        }
+    }.f);
+}
+
+fn mixColumns(state: [16]u8) [16]u8 {
+    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
+        fn f(s: [16]u8, i: usize) u8 {
+            const base = 4 * (i / 4);
+            const row = i % 4;
+            // The row `row` of the circulant matrix (2 3 1 1).
+            return gmul(s[base + row], 2) ^ gmul(s[base + (row + 1) % 4], 3) ^ s[base + (row + 2) % 4] ^ s[base + (row + 3) % 4];
+        }
+    }.f);
+}
+
+fn invMixColumns(state: [16]u8) [16]u8 {
+    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
+        fn f(s: [16]u8, i: usize) u8 {
+            const base = 4 * (i / 4);
+            const row = i % 4;
+            // The row `row` of the circulant matrix (14 11 13 9).
+            return gmul(s[base + row], 14) ^ gmul(s[base + (row + 1) % 4], 11) ^ gmul(s[base + (row + 2) % 4], 13) ^ gmul(s[base + (row + 3) % 4], 9);
+        }
+    }.f);
+}
+
+// ---- the field and the S-box ------------------------------------------------------------------------------
+
+fn xtime(a: u8) u8 {
+    return (a << 1) ^ (0x1b & (0 -% (a >> 7)));
+}
+
+/// The product in GF(2^8) of x^8 + x^4 + x^3 + x + 1, without branches or lookups that depend on the operands.
+fn gmul(a: u8, b: u8) u8 {
+    return gmulStep(a, b, 0, 0);
+}
+
+fn gmulStep(a: u8, b: u8, acc: u8, i: u8) u8 {
+    if (i >= 8) return acc;
+    const mask: u8 = 0 -% (b & 1);
+    tail return gmulStep(xtime(a), b >> 1, acc ^ (a & mask), i + 1);
+}
+
+/// `x^254`, the inverse of `x` in the field (and 0 for 0).
+fn inverse(x: u8) u8 {
+    const x2 = gmul(x, x);
+    const x4 = gmul(x2, x2);
+    const x8 = gmul(x4, x4);
+    const x16 = gmul(x8, x8);
+    const x32 = gmul(x16, x16);
+    const x64 = gmul(x32, x32);
+    const x128 = gmul(x64, x64);
+    return gmul(gmul(gmul(x2, x4), gmul(x8, x16)), gmul(gmul(x32, x64), x128));
+}
+
+/// The AES S-box: the inverse in the field, then the affine map.
+fn sbox(x: u8) u8 {
+    const i = inverse(x);
+    return i ^ internal.rotl(u8, i, 1) ^ internal.rotl(u8, i, 2) ^ internal.rotl(u8, i, 3) ^ internal.rotl(u8, i, 4) ^ 0x63;
+}
+
+fn invSbox(y: u8) u8 {
+    return inverse(internal.rotl(u8, y, 1) ^ internal.rotl(u8, y, 3) ^ internal.rotl(u8, y, 6) ^ 0x05);
+}
+
+// ---- the key schedule -------------------------------------------------------------------------------------
+
+const rcon = [10]u8{ 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36 };
+
+fn keyByte(key: anytype, i: usize) u8 {
+    return if (i < key.len) key[i] else 0;
+}
+
+/// The round keys of a key of `nk` words: `rounds + 1` blocks of 16 bytes.
+fn expandKey(comptime nk: usize, comptime rounds: usize, key: [4 * nk]u8) [16 * (rounds + 1)]u8 {
+    const total = 16 * (rounds + 1);
+    const cell: struct { items: [total]u8 } = .{ .items = std.mem.arrayGenerateCtx(u8, total, key, keyByte) };
+    return unsafe blk: {
+        const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
+        expandLoop(nk, total / 4, p, nk);
+        const whole: *raw [total]u8 = @ptrCast(p);
+        break :blk whole.*;
+    };
+}
+
+// Word `i` of the schedule from the word before it and the word `nk` before it.
+unsafe fn expandLoop(comptime nk: usize, comptime total_words: usize, p: [*]raw u8, i: usize) void {
+    if (i >= total_words) return;
+    const prev = [4]u8{ p[4 * i - 4], p[4 * i - 3], p[4 * i - 2], p[4 * i - 1] };
+    const temp = if (i % nk == 0)
+        [4]u8{ sbox(prev[1]) ^ rcon[i / nk - 1], sbox(prev[2]), sbox(prev[3]), sbox(prev[0]) }
+    else if (nk > 6 and i % nk == 4)
+        [4]u8{ sbox(prev[0]), sbox(prev[1]), sbox(prev[2]), sbox(prev[3]) }
+    else
+        prev;
+    p[4 * i] = p[4 * (i - nk)] ^ temp[0];
+    p[4 * i + 1] = p[4 * (i - nk) + 1] ^ temp[1];
+    p[4 * i + 2] = p[4 * (i - nk) + 2] ^ temp[2];
+    p[4 * i + 3] = p[4 * (i - nk) + 3] ^ temp[3];
+    tail return expandLoop(nk, total_words, p, i + 1);
+}
+
+fn byteAt(i: usize) u8 {
+    return @intCast(i);
+}
+
+fn block(comptime hex: []u8) [16]u8 {
+    return hexBytes(16, hex);
+}
+
+fn hexBytes(comptime n: usize, comptime hex: []u8) [n]u8 {
+    return std.mem.arrayGenerateCtx(u8, n, hex, struct {
+        fn f(h: []u8, i: usize) u8 {
+            return (digit(h[2 * i]) << 4) | digit(h[2 * i + 1]);
+        }
+
+        fn digit(c: u8) u8 {
+            return if (c <= '9') c - '0' else c - 'a' + 10;
+        }
+    }.f);
+}
+
+test "encrypt" {
+    // Appendix B
+    {
+        const key = [_]u8{ 0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c };
+        const in = [_]u8{ 0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34 };
+        const exp_out = [_]u8{ 0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a, 0x0b, 0x32 };
+
+        const ctx = Aes128.initEnc(key);
+        try std.testing.expectEqualSlices(u8, exp_out[0..], &ctx.encrypt(in));
+    }
+
+    // Appendix C.1
+    {
+        const key = std.mem.arrayGenerate(u8, 16, &byteAt);
+        const in = block("00112233445566778899aabbccddeeff");
+        const ctx = Aes128.initEnc(key);
+        try htest.assertEqual("69c4e0d86a7b0430d8cdb78070b4c55a", &ctx.encrypt(in));
+    }
+
+    // Appendix C.3
+    {
+        const key = [_]u8{
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+        };
+        const in = [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
+        const exp_out = [_]u8{ 0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49, 0x60, 0x89 };
+
+        const ctx = Aes256.initEnc(key);
+        try std.testing.expectEqualSlices(u8, exp_out[0..], &ctx.encrypt(in));
+    }
+}
+
+test "decrypt" {
+    // Appendix B
+    {
+        const key = [_]u8{ 0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c };
+        const in = [_]u8{ 0x39, 0x25, 0x84, 0x1d, 0x02, 0xdc, 0x09, 0xfb, 0xdc, 0x11, 0x85, 0x97, 0x19, 0x6a, 0x0b, 0x32 };
+        const exp_out = [_]u8{ 0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d, 0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34 };
+
+        const ctx = Aes128.initDec(key);
+        try std.testing.expectEqualSlices(u8, exp_out[0..], &ctx.decrypt(in));
+    }
+
+    // Appendix C.3
+    {
+        const key = [_]u8{
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+        };
+        const in = [_]u8{ 0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49, 0x60, 0x89 };
+        const exp_out = [_]u8{ 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff };
+
+        const ctx = Aes256.initDec(key);
+        try std.testing.expectEqualSlices(u8, exp_out[0..], &ctx.decrypt(in));
+    }
+}
+
+test "expand 128-bit key" {
+    // FIPS 197 appendix A.1: the first and the last round keys.
+    const key = [_]u8{ 0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c };
+    const enc = Aes128.initEnc(key);
+    try htest.assertEqual("2b7e151628aed2a6abf7158809cf4f3c", enc.round_keys[0..16]);
+    try htest.assertEqual("a0fafe1788542cb123a339392a6c7605", enc.round_keys[16..32]);
+    try htest.assertEqual("d014f9a8c9ee2589e13f0cc8b6630ca6", enc.round_keys[160..176]);
+}
+
+test "expand 256-bit key" {
+    // FIPS 197 appendix A.3: the first and the last round keys.
+    const key = [_]u8{
+        0x60, 0x3d, 0xeb, 0x10, 0x15, 0xca, 0x71, 0xbe, 0x2b, 0x73, 0xae, 0xf0, 0x85, 0x7d, 0x77, 0x81,
+        0x1f, 0x35, 0x2c, 0x07, 0x3b, 0x61, 0x08, 0xd7, 0x2d, 0x98, 0x10, 0xa3, 0x09, 0x14, 0xdf, 0xf4,
+    };
+    const enc = Aes256.initEnc(key);
+    try htest.assertEqual("603deb1015ca71be2b73aef0857d7781", enc.round_keys[0..16]);
+    try htest.assertEqual("9ba354118e6925afa51a8b5f2067fcde", enc.round_keys[32..48]);
+    try htest.assertEqual("fe4890d1e6188d0b046df344706c631e", enc.round_keys[224..240]);
+}
+
+fn sboxRoundTrip(x: u16) bool {
+    if (x >= 256) return true;
+    const b: u8 = @intCast(x);
+    if (invSbox(sbox(b)) != b) return false;
+    tail return sboxRoundTrip(x + 1);
+}
+
+test "the S-box" {
+    try std.testing.expectEqual(@as(u8, 0x63), sbox(0x00));
+    try std.testing.expectEqual(@as(u8, 0x7c), sbox(0x01));
+    try std.testing.expectEqual(@as(u8, 0xed), sbox(0x53));
+    try std.testing.expectEqual(@as(u8, 0x16), sbox(0xff));
+    try std.testing.expectEqual(@as(u8, 0x52), invSbox(0x00));
+    try std.testing.expect(sboxRoundTrip(0));
+    // {57} x {83} = {c1} (FIPS 197 section 4.2)
+    try std.testing.expectEqual(@as(u8, 0xc1), gmul(0x57, 0x83));
+}
+
+test "against OpenSSL, for keys and blocks of many values" {
+    {
+        const key = block("901b6bb4fe80797abd763d4eab1be682");
+        const plain = block("54eddfe71f67706bc60f854ca78b067c");
+        try htest.assertEqual("1e2118d07cd92d653e9899b27032105b", &Aes128.initEnc(key).encrypt(plain));
+        try htest.assertEqual("54eddfe71f67706bc60f854ca78b067c", &Aes128.initDec(key).decrypt(block("1e2118d07cd92d653e9899b27032105b")));
+    }
+    {
+        const key = block("e3242797c8422bc9be1702e175b64410");
+        const plain = block("216853de656b851bc898aa9f6efdb537");
+        try htest.assertEqual("583404a5f34d9fdf3f265616698cacb9", &Aes128.initEnc(key).encrypt(plain));
+        try htest.assertEqual("216853de656b851bc898aa9f6efdb537", &Aes128.initDec(key).decrypt(block("583404a5f34d9fdf3f265616698cacb9")));
+    }
+    {
+        const key = block("a8a1ecf5ee46b165e541342c1a205349");
+        const plain = block("f4e4c895947e4191b8008268ffb00e20");
+        try htest.assertEqual("64631ae2bc54f122e3ed0bc8cf001705", &Aes128.initEnc(key).encrypt(plain));
+        try htest.assertEqual("f4e4c895947e4191b8008268ffb00e20", &Aes128.initDec(key).decrypt(block("64631ae2bc54f122e3ed0bc8cf001705")));
+    }
+    {
+        const key = block("2c0996bc67d7cfec206b688d7e517369");
+        const plain = block("d7debb6d3b0e4200594dcc9dd5c647fb");
+        try htest.assertEqual("653acd0f127ea1982bf5ad12e972d042", &Aes128.initEnc(key).encrypt(plain));
+        try htest.assertEqual("d7debb6d3b0e4200594dcc9dd5c647fb", &Aes128.initDec(key).decrypt(block("653acd0f127ea1982bf5ad12e972d042")));
+    }
+    {
+        const key = block("a0a162b5ceeef9e770215c4f9e4684ed");
+        const plain = block("1e94183854afed715c7f2192e8d1b50f");
+        try htest.assertEqual("d868a7ae18fefe2819161a65c8e3310b", &Aes128.initEnc(key).encrypt(plain));
+        try htest.assertEqual("1e94183854afed715c7f2192e8d1b50f", &Aes128.initDec(key).decrypt(block("d868a7ae18fefe2819161a65c8e3310b")));
+    }
+    {
+        const key = block("a19850e9fcee6b4a262f4f739c854e09");
+        const plain = block("9f0446fd985b6ad19a4c37e8b1c1f965");
+        try htest.assertEqual("15aa150308d0da6f639a8ab1de7ad37f", &Aes128.initEnc(key).encrypt(plain));
+        try htest.assertEqual("9f0446fd985b6ad19a4c37e8b1c1f965", &Aes128.initDec(key).decrypt(block("15aa150308d0da6f639a8ab1de7ad37f")));
+    }
+    {
+        const key = hexBytes(32, "4b8f83496adcd85bdf8a06aea6c08207415d2ea650ff8cf4e70b8a77f6a73342");
+        const plain = block("fda9f1354d10efbdfb86719fc9699de1");
+        try htest.assertEqual("2c4ffce8f675795474c05fb6d39f71a2", &Aes256.initEnc(key).encrypt(plain));
+        try htest.assertEqual("fda9f1354d10efbdfb86719fc9699de1", &Aes256.initDec(key).decrypt(block("2c4ffce8f675795474c05fb6d39f71a2")));
+    }
+    {
+        const key = hexBytes(32, "6959bdf4f1684c9229d9e8fe7c7c8733473dc3644fb51c5dd2c0627b431a4824");
+        const plain = block("ceba0e37cb92898a925de71775d93297");
+        try htest.assertEqual("5a5b114d40b278ee9f151ccc9a1a1a57", &Aes256.initEnc(key).encrypt(plain));
+        try htest.assertEqual("ceba0e37cb92898a925de71775d93297", &Aes256.initDec(key).decrypt(block("5a5b114d40b278ee9f151ccc9a1a1a57")));
+    }
+    {
+        const key = hexBytes(32, "2293475974309792ea874b35e26f252f225e84f8e92bb67b5f99cfc5ad7ddfde");
+        const plain = block("d422153320c8bd54c967437cdc933bed");
+        try htest.assertEqual("7d931d880e8e542375483cf2b22ccb5b", &Aes256.initEnc(key).encrypt(plain));
+        try htest.assertEqual("d422153320c8bd54c967437cdc933bed", &Aes256.initDec(key).decrypt(block("7d931d880e8e542375483cf2b22ccb5b")));
+    }
+    {
+        const key = hexBytes(32, "b622abca0885b281b802fbc6cc4bae5cd0b082b4bd0d91a1ec622a0a665772e1");
+        const plain = block("b513127cdf44664d60b718faf6d97f13");
+        try htest.assertEqual("fb2a96e29bcd6a9cd96570b0c857ea5a", &Aes256.initEnc(key).encrypt(plain));
+        try htest.assertEqual("b513127cdf44664d60b718faf6d97f13", &Aes256.initDec(key).decrypt(block("fb2a96e29bcd6a9cd96570b0c857ea5a")));
+    }
+    {
+        const key = hexBytes(32, "876a8972b58997aa99560027890aa050165e53112ad848f8d5585c86cf2b5f25");
+        const plain = block("b013e4fbec9444f3be0db568f5625c9d");
+        try htest.assertEqual("2afdd432e042ca415ee0f780aaf38bd2", &Aes256.initEnc(key).encrypt(plain));
+        try htest.assertEqual("b013e4fbec9444f3be0db568f5625c9d", &Aes256.initDec(key).decrypt(block("2afdd432e042ca415ee0f780aaf38bd2")));
+    }
+    {
+        const key = hexBytes(32, "419903dd5f497bed8ab0b1b235fb812f18561d6e01bf8c84e413e71fafa3e695");
+        const plain = block("bc8964cc00a2c7afc5876db6d33853fe");
+        try htest.assertEqual("7a441f0ef30afb355ff93ea914f0d700", &Aes256.initEnc(key).encrypt(plain));
+        try htest.assertEqual("bc8964cc00a2c7afc5876db6d33853fe", &Aes256.initDec(key).decrypt(block("7a441f0ef30afb355ff93ea914f0d700")));
+    }
+}

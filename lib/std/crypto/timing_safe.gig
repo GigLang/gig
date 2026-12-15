@@ -1,0 +1,182 @@
+//! Constant-time comparison and arithmetic of secrets.
+//!
+//! Please see this accepted Zig proposal for the long-term plans regarding
+//! constant-time operations: https://github.com/ziglang/zig/issues/1776
+//!
+//! Deviations from Zig: `eql` works on arrays only (Gig has no vector types yet). `add` and `sub` take and
+//! return arrays (`[N]T`, with `N` a compile-time argument), the second element of the result being the
+//! carry or borrow, because Gig has no output slices. `classify` and `declassify` (Valgrind annotations)
+//! are not ported.
+
+const std = @import("../std.gig");
+const internal = @import("internal.gig");
+const Order = std.math.Order;
+
+pub const Endian = internal.Endian;
+
+/// Compares two arrays in constant time (for a given length) and returns whether they are equal.
+/// This function was designed to compare short cryptographic secrets (MACs, signatures).
+/// For all other applications, use mem.eql() instead.
+pub fn eql(comptime T: type, a: T, b: T) bool {
+    switch (@typeInfo(T)) {
+        .array => |info| {
+            const C = info.child;
+            if (@typeInfo(C) != .int) {
+                @compileError("Elements to be compared must be integers");
+            }
+            const acc = orLoop(C, T, a, b, 0, 0);
+            const s = @typeInfo(C).int.bits;
+            const Cu = @Int(.unsigned, s);
+            const Cext = @Int(.unsigned, s + 1);
+            return (@as(u1, @truncate((@as(Cext, @as(Cu, @bitCast(acc))) -% 1) >> s))) == 1;
+        },
+        else => {
+            @compileError("Only arrays can be compared");
+        },
+    }
+}
+
+// The OR of all `a[i] ^ b[i]`: zero exactly when the arrays are equal. There is no early exit.
+fn orLoop(comptime C: type, comptime T: type, a: T, b: T, i: usize, acc: C) C {
+    if (i >= a.len) return acc;
+    tail return orLoop(C, T, a, b, i + 1, acc | (a[i] ^ b[i]));
+}
+
+fn Cmp(comptime T: type) type {
+    return struct { gt: T, eq: T };
+}
+
+/// Compare two integers serialized as arrays of the same size, in constant time.
+/// Returns .lt if a<b, .gt if a>b and .eq if a=b
+pub fn compare(comptime T: type, a: []T, b: []T, endian: Endian) Order {
+    std.debug.assert(a.len == b.len);
+    const bits = switch (@typeInfo(T)) {
+        .int => |cinfo| if (cinfo.signedness != .unsigned) @compileError("Elements to be compared must be unsigned") else cinfo.bits,
+        else => @compileError("Elements to be compared must be integers"),
+    };
+    const r = compareLoop(T, bits, a, b, endian, 0, 0, 1);
+    if (r.gt != 0) {
+        return Order.gt;
+    } else if (r.eq != 0) {
+        return Order.eq;
+    }
+    return Order.lt;
+}
+
+// Visits every element, from the least significant one if `endian` is little, and keeps whether `a` is
+// greater so far (`gt`) and whether all the elements seen are equal (`eq`).
+fn compareLoop(comptime T: type, comptime bits: usize, a: []T, b: []T, endian: Endian, k: usize, gt: T, eq: T) Cmp(T) {
+    if (k >= a.len) return .{ .gt = gt, .eq = eq };
+    const Cext = @Int(.unsigned, bits + 1);
+    const i = if (endian == .little) a.len - 1 - k else k;
+    const x1 = a[i];
+    const x2 = b[i];
+    const gt2 = gt | (@as(T, @truncate((@as(Cext, x2) -% @as(Cext, x1)) >> bits)) & eq);
+    const eq2 = eq & @as(T, @truncate((@as(Cext, (x2 ^ x1)) -% 1) >> bits));
+    tail return compareLoop(T, bits, a, b, endian, k + 1, gt2, eq2);
+}
+
+/// Add two integers serialized as arrays of the same size, in constant time.
+/// Returns the sum and `true` if an overflow occurred.
+pub fn add(comptime T: type, comptime N: usize, a: [N]T, b: [N]T, endian: Endian) struct { [N]T, bool } {
+    return addSub(T, N, false, a, b, endian);
+}
+
+/// Subtract two integers serialized as arrays of the same size, in constant time.
+/// Returns the difference and `true` if an underflow occurred.
+pub fn sub(comptime T: type, comptime N: usize, a: [N]T, b: [N]T, endian: Endian) struct { [N]T, bool } {
+    return addSub(T, N, true, a, b, endian);
+}
+
+fn addSub(comptime T: type, comptime N: usize, comptime subtract: bool, a: [N]T, b: [N]T, endian: Endian) struct { [N]T, bool } {
+    if (N == 0) return .{ a, false };
+    const cell: struct { items: [N]T } = .{ .items = a };
+    return unsafe blk: {
+        const p: [*]raw T = @ptrCast(@constCast(&cell.items));
+        const carry = carryLoop(T, N, subtract, p, a, b, endian, 0, 0);
+        const whole: *raw [N]T = @ptrCast(p);
+        break :blk .{ whole.*, carry == 1 };
+    };
+}
+
+unsafe fn carryLoop(comptime T: type, comptime N: usize, comptime subtract: bool, out: [*]raw T, a: [N]T, b: [N]T, endian: Endian, k: usize, carry: u1) u1 {
+    if (k >= N) return carry;
+    const i = if (endian == .little) k else N - 1 - k;
+    const ov1 = if (subtract) @subWithOverflow(a[i], b[i]) else @addWithOverflow(a[i], b[i]);
+    const ov2 = if (subtract) @subWithOverflow(ov1[0], @as(T, carry)) else @addWithOverflow(ov1[0], @as(T, carry));
+    out[i] = ov2[0];
+    tail return carryLoop(T, N, subtract, out, a, b, endian, k + 1, ov1[1] | ov2[1]);
+}
+
+fn pseudoRandom(i: usize) u8 {
+    return @truncate((i *% 2654435761) >> 7);
+}
+
+test eql {
+    const expect = std.testing.expect;
+    const a: [100]u8 = std.mem.arrayGenerate(u8, 100, &pseudoRandom);
+    const same: [100]u8 = std.mem.arrayGenerate(u8, 100, &pseudoRandom);
+    try expect(eql([100]u8, a, same));
+    try expect(!eql([100]u8, a, std.mem.arrayWith(u8, 100, a, 99, a[99] ^ 1)));
+    try expect(!eql([100]u8, a, std.mem.arrayWith(u8, 100, a, 0, a[0] ^ 0x80)));
+    try expect(eql([0]u8, .{}, .{}));
+    try expect(eql([3]u32, .{ 1, 2, 3 }, .{ 1, 2, 3 }));
+    try expect(!eql([3]u32, .{ 1, 2, 3 }, .{ 1, 2, 0x80000003 }));
+}
+
+test compare {
+    const expectEqual = std.testing.expectEqual;
+    const a: [32]u8 = @splat(10);
+    const b: [32]u8 = @splat(10);
+    try expectEqual(compare(u8, &a, &b, .big), .eq);
+    try expectEqual(compare(u8, &a, &b, .little), .eq);
+    const a1 = std.mem.arrayWith(u8, 32, a, 31, 1);
+    try expectEqual(compare(u8, &a1, &b, .big), .lt);
+    try expectEqual(compare(u8, &a1, &b, .little), .lt);
+    const a2 = std.mem.arrayWith(u8, 32, a1, 0, 20);
+    try expectEqual(compare(u8, &a2, &b, .big), .gt);
+    try expectEqual(compare(u8, &a2, &b, .little), .lt);
+    try expectEqual(compare(u8, &b, &a2, .big), .lt);
+    try expectEqual(compare(u8, &b, &a2, .little), .gt);
+    const w1 = [2]u32{ 1, 0xffffffff };
+    const w2 = [2]u32{ 2, 0 };
+    try expectEqual(compare(u32, &w1, &w2, .big), .lt);
+    try expectEqual(compare(u32, &w1, &w2, .little), .gt);
+}
+
+test "add and sub" {
+    const expectEqual = std.testing.expectEqual;
+    const len = 32;
+    const a: [len]u8 = std.mem.arrayGenerate(u8, len, &pseudoRandom);
+    const b: [len]u8 = std.mem.arrayGenerate(u8, len, &other);
+    inline for (.{ Endian.big, Endian.little }) |endian| {
+        const diff = sub(u8, len, a, b, endian); // a-b
+        const back = add(u8, len, diff[0], b, endian); // (a-b)+b
+        try expectEqual(a, back[0]);
+        // Wrapping around zero is reported by the borrow and by the carry, equally.
+        try expectEqual(diff[1], back[1]);
+        const zero = sub(u8, len, back[0], a, endian); // ((a-b)+b)-a
+        try expectEqual(@as([len]u8, @splat(0)), zero[0]);
+        try expectEqual(false, zero[1]);
+    }
+    // Carries propagate in the direction of the significance.
+    const ones: [4]u8 = @splat(0xff);
+    const one = [4]u8{ 0, 0, 0, 1 };
+    const one_le = [4]u8{ 1, 0, 0, 0 };
+    const sum_be = add(u8, 4, ones, one, .big);
+    try expectEqual([4]u8{ 0, 0, 0, 0 }, sum_be[0]);
+    try expectEqual(true, sum_be[1]);
+    const sum_le = add(u8, 4, ones, one_le, .little);
+    try expectEqual([4]u8{ 0, 0, 0, 0 }, sum_le[0]);
+    try expectEqual(true, sum_le[1]);
+    const no_carry = add(u8, 4, [4]u8{ 0, 0, 0, 0xfe }, one, .big);
+    try expectEqual([4]u8{ 0, 0, 0, 0xff }, no_carry[0]);
+    try expectEqual(false, no_carry[1]);
+    const borrow = sub(u8, 4, [4]u8{ 0, 0, 0, 0 }, one, .big);
+    try expectEqual([4]u8{ 0xff, 0xff, 0xff, 0xff }, borrow[0]);
+    try expectEqual(true, borrow[1]);
+}
+
+fn other(i: usize) u8 {
+    return @truncate((i *% 40503 +% 17) >> 3);
+}

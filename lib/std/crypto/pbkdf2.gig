@@ -1,0 +1,182 @@
+//! PBKDF2 (RFC 2898 section 5.2, RFC 8018).
+//!
+//! PBKDF2 applies a pseudorandom function to derive keys. The length of the derived key is essentially
+//! unbounded. PBKDF2 is recommended for new applications.
+//!
+//! PBKDF2 (P, S, c, dk_len)
+//!
+//! Options:        PRF        underlying pseudorandom function (h_len
+//!                            denotes the length in octets of the
+//!                            pseudorandom function output)
+//!
+//! Input:          P          password, an octet string
+//!                 S          salt, an octet string
+//!                 c          iteration count, a positive integer
+//!                 dk_len     intended length in octets of the derived
+//!                            key, a positive integer, at most
+//!                            (2^32 - 1) * h_len
+//!
+//! Output:         DK         derived key, a dk_len-octet string
+//!
+//! Deviations from Zig: Gig has no output slices, so `pbkdf2` takes the length of the derived key as a
+//! compile-time argument and returns the `[dk_len]u8`, and `pbkdf2Alloc` takes a run-time length and an
+//! allocator and returns the key as a `unique OwnedSlice(u8)` that the caller frees.
+
+const std = @import("../std.gig");
+const internal = @import("internal.gig");
+const errors = @import("errors.gig");
+const hmac = @import("hmac.gig");
+const htest = @import("test.gig");
+
+const WeakParametersError = errors.WeakParametersError;
+const OutputTooLongError = errors.OutputTooLongError;
+
+/// Apply PBKDF2 to generate a key of `dk_len` bytes from a password.
+///
+/// PBKDF2 is defined in RFC 2898, and is a recommendation of NIST SP 800-132.
+///
+/// dk_len: Size of the generated key. Generally 16 or 32 bytes.
+///         Maximum size is `maxInt(u32) * Prf.mac_length`.
+///
+/// password: Arbitrary sequence of bytes of any length, including empty.
+///
+/// salt: Arbitrary sequence of bytes of any length, including empty. A common length is 8 bytes.
+///
+/// rounds: Iteration count. Must be greater than 0. Common values range from 1,000 to 100,000.
+///         Larger iteration counts improve security by increasing the time required to compute
+///         the dk. It is common to tune this parameter to achieve approximately 100ms.
+///
+/// Prf: Pseudo-random function to use. A common choice is `std.crypto.auth.hmac.sha2.HmacSha256`.
+pub fn pbkdf2(comptime dk_len: usize, password: []u8, salt: []u8, rounds: u32, comptime Prf: type) (WeakParametersError || OutputTooLongError)![dk_len]u8 {
+    if (rounds < 1) return error.WeakParameters;
+    if (dk_len / Prf.mac_length >= std.math.maxInt(u32)) return error.OutputTooLong;
+    if (dk_len == 0) return .{};
+    const cell: struct { items: [dk_len]u8 } = .{ .items = @splat(@as(u8, @truncate(rounds))) };
+    return unsafe blk: {
+        const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
+        fillBlocks(Prf, p, dk_len, password, salt, rounds, 0);
+        const whole: *raw [dk_len]u8 = @ptrCast(p);
+        break :blk whole.*;
+    };
+}
+
+/// The same as `pbkdf2`, for a key whose length is only known at run time. The key is allocated with
+/// `allocator`; the caller frees it.
+pub fn pbkdf2Alloc(
+    allocator: std.mem.Allocator,
+    dk_len: usize,
+    password: []u8,
+    salt: []u8,
+    rounds: u32,
+    comptime Prf: type,
+) (WeakParametersError || OutputTooLongError || std.mem.Allocator.Error)!unique std.mem.OwnedSlice(u8) {
+    if (rounds < 1) return error.WeakParameters;
+    if (dk_len / Prf.mac_length >= std.math.maxInt(u32)) return error.OutputTooLong;
+    const dk = try allocator.alloc(u8, dk_len, 0);
+    unsafe {
+        fillBlocks(Prf, dk.ptr, dk_len, password, salt, rounds, 0);
+    }
+    return move dk;
+}
+
+// Writes the blocks `block`, `block + 1`, ... of the derived key to `dk[block * h_len ..][0..dk_len]`.
+unsafe fn fillBlocks(comptime Prf: type, dk: [*]raw u8, dk_len: usize, password: []u8, salt: []u8, rounds: u32, block: u32) void {
+    const h_len = Prf.mac_length;
+    const offset = @as(usize, block) * h_len;
+    if (offset >= dk_len) return;
+    const t = blockF(Prf, password, salt, rounds, block + 1);
+    const left = dk_len - offset;
+    const src: [*]raw const u8 = @ptrCast(&t);
+    internal.copyBytes(dk + offset, src, if (left < h_len) left else h_len, 0);
+    tail return fillBlocks(Prf, dk, dk_len, password, salt, rounds, block + 1);
+}
+
+// F (P, S, c, i) = U_1 \xor U_2 \xor ... \xor U_c
+//
+//   U_1 = PRF (P, S || INT (i)) ,
+//   U_2 = PRF (P, U_1) ,
+//   ...
+//   U_c = PRF (P, U_{c-1}) .
+//
+// Here, INT (i) is a four-octet encoding of the integer i, most significant octet first.
+fn blockF(comptime Prf: type, password: []u8, salt: []u8, rounds: u32, index: u32) [Prf.mac_length]u8 {
+    const block_index = [4]u8{ @truncate(index >> 24), @truncate(index >> 16), @truncate(index >> 8), @truncate(index) };
+    const u1_block = Prf.init(password).update(salt).update(&block_index).final();
+    return iterate(Prf, password, rounds, 1, u1_block, u1_block);
+}
+
+fn iterate(comptime Prf: type, password: []u8, rounds: u32, i: u32, prev: [Prf.mac_length]u8, acc: [Prf.mac_length]u8) [Prf.mac_length]u8 {
+    if (i >= rounds) return acc;
+    const next = Prf.create(&prev, password);
+    tail return iterate(Prf, password, rounds, i + 1, next, xorArrays(Prf.mac_length, acc, next));
+}
+
+fn XorCtx(comptime N: usize) type {
+    return struct { a: [N]u8, b: [N]u8 };
+}
+
+fn xorArrays(comptime N: usize, a: [N]u8, b: [N]u8) [N]u8 {
+    const ctx: XorCtx(N) = .{ .a = a, .b = b };
+    return std.mem.arrayGenerateCtx(u8, N, ctx, struct {
+        fn f(c: XorCtx(N), i: usize) u8 {
+            return c.a[i] ^ c.b[i];
+        }
+    }.f);
+}
+
+const HmacSha1 = hmac.HmacSha1;
+
+// RFC 6070 PBKDF2 HMAC-SHA1 Test Vectors
+
+test "RFC 6070 one iteration" {
+    const dk = try pbkdf2(20, "password", "salt", 1, HmacSha1);
+    try htest.assertEqual("0c60c80f961f0e71f3a9b524af6012062fe037a6", &dk);
+}
+
+test "RFC 6070 two iterations" {
+    const dk = try pbkdf2(20, "password", "salt", 2, HmacSha1);
+    try htest.assertEqual("ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957", &dk);
+}
+
+test "RFC 6070 4096 iterations" {
+    const dk = try pbkdf2(20, "password", "salt", 4096, HmacSha1);
+    try htest.assertEqual("4b007901b765489abead49d926f721d065a429c1", &dk);
+}
+
+// RFC 6070 also lists 16,777,216 iterations (eefe3d61cd4da4e4e9945b3d6ba2158c2634e984); Zig skips that test as
+// too slow, and so does this port.
+
+test "RFC 6070 multi-block salt and password" {
+    const dk = try pbkdf2(25, "passwordPASSWORDpassword", "saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, HmacSha1);
+    try htest.assertEqual("3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038", &dk);
+}
+
+test "RFC 6070 embedded NUL" {
+    const dk = try pbkdf2(16, "pass\x00word", "sa\x00lt", 4096, HmacSha1);
+    try htest.assertEqual("56fa6aa75548099dcc37d7f03425e0c3", &dk);
+}
+
+test "other PRFs, and keys of more than one block" {
+    const Sha256 = hmac.sha2.HmacSha256;
+    const Sha512 = hmac.sha2.HmacSha512;
+    try htest.assertEqual("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b", &(try pbkdf2(32, "password", "salt", 1, Sha256)));
+    try htest.assertEqual("c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134af7ad98c1b458ce3fd74ca35beba3cda7b8d1038d6a87071b918f837405f3fe7728ffe7f0976f", &(try pbkdf2(70, "password", "salt", 4096, Sha256)));
+    try htest.assertEqual("afe6c5530785b6cc6b1c6453384731bd5ee432ee549fd42fb6695779ad8a1c5bf59de69c48f774efc4007d5298f9033c0241d5ab69305e7b64eceeb8d834cfec6afdec3c1c23982a121f2d4be008889378a49a0dfb104f0d2856e38f44271cdaf6de4341", &(try pbkdf2(100, "password", "salt", 1000, Sha512)));
+    // Empty password and salt.
+    try htest.assertEqual("b372796454d37ac042a195b62eeb7cfed38ddd92f757e2fee04210df03ac1d2e60cacbca93caf145", &(try pbkdf2(40, "", "", 3, Sha256)));
+    // A password longer than the block of the hash.
+    const long_password: [100]u8 = @splat('k');
+    try htest.assertEqual("ae28d0c984d518ce78df9d4a437e52947cd3a9f5616eef9443e7de8b17e8c1cd7c063a4c8af82b5ff81d40cfb875f98a3fd030e2f96b5de04e73e456a83ee9e3", &(try pbkdf2(64, &long_password, "s", 5, Sha256)));
+}
+
+test "errors" {
+    try std.testing.expectError(error.WeakParameters, pbkdf2(20, "password", "salt", 0, HmacSha1));
+}
+
+test "pbkdf2Alloc" {
+    const allocator = std.testing.allocator;
+    const dk = try pbkdf2Alloc(allocator, 25, "passwordPASSWORDpassword", "saltSALTsaltSALTsaltSALTsaltSALTsalt", 4096, HmacSha1);
+    try htest.assertEqual("3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038", dk.asSlice());
+    allocator.free(u8, move dk);
+    try std.testing.expectError(error.WeakParameters, pbkdf2Alloc(allocator, 20, "password", "salt", 0, HmacSha1));
+}
