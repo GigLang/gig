@@ -2151,6 +2151,491 @@ test absorbSentinel {
     try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 0 }, absorbSentinel(slice));
 }
 
+// ---- in-place operations on owned slices -------------------------------------------------------------
+//
+// Zig mutates `[]T` arguments. A Gig slice is read-only, so these take the buffer as `unique OwnedSlice(T)`,
+// change it in place (the `unique` argument proves nothing else can see it) and give it back. Every one of them
+// has its raw-pointer loop in an `unsafe` helper and a safe public signature.
+
+/// Exchanges the elements `i` and `j` of `items`.
+///
+/// Deviation: Zig's `swap(T, a: *T, b: *T)` takes two pointers; Gig has no mutable pointers.
+pub fn swap(comptime T: type, items: unique OwnedSlice(T), i: usize, j: usize) unique OwnedSlice(T) {
+    return items.swap(i, j);
+}
+
+/// In-place order reversal of a slice
+pub fn reverse(comptime T: type, items: unique OwnedSlice(T)) unique OwnedSlice(T) {
+    unsafe {
+        reverseRange(T, items.ptr, 0, items.len);
+    }
+    return move items;
+}
+
+unsafe fn reverseRange(comptime T: type, p: [*]raw T, from: usize, to: usize) void {
+    const half = (to - from) / 2;
+    for (0..half) |k| {
+        const a = from + k;
+        const b = to - 1 - k;
+        const tmp = p[a];
+        p[a] = p[b];
+        p[b] = tmp;
+    }
+}
+
+/// In-place rotation of the values in an array ([0 1 2 3] becomes [1 2 3 0] if we rotate by 1)
+/// Assumes 0 <= amount <= items.len
+pub fn rotate(comptime T: type, items: unique OwnedSlice(T), amount: usize) unique OwnedSlice(T) {
+    std.debug.assert(amount <= items.len);
+    unsafe {
+        reverseRange(T, items.ptr, 0, amount);
+        reverseRange(T, items.ptr, amount, items.len);
+        reverseRange(T, items.ptr, 0, items.len);
+    }
+    return move items;
+}
+
+/// Replace all occurrences of `match` with `replacement`.
+pub fn replaceScalar(comptime T: type, slice: unique OwnedSlice(T), match: T, replacement: T) unique OwnedSlice(T) {
+    unsafe {
+        for (0..slice.len) |i| {
+            if (slice.ptr[i] == match) slice.ptr[i] = replacement;
+        }
+    }
+    return move slice;
+}
+
+/// Fills the first `source.len` elements of `dest` with `source`.
+/// `dest` must be at least as long as `source`.
+///
+/// Zig allows `dest` and `source` to overlap in `copyForwards`/`copyBackwards`; a `unique` buffer cannot be
+/// borrowed as `source`, so the two never overlap here and the functions only differ in their copy order.
+pub fn copyForwards(comptime T: type, dest: unique OwnedSlice(T), source: []T) unique OwnedSlice(T) {
+    std.debug.assert(dest.len >= source.len);
+    unsafe {
+        for (source, 0..) |item, i| {
+            dest.ptr[i] = item;
+        }
+    }
+    return move dest;
+}
+
+/// Like `copyForwards`, copying from the last element to the first.
+pub fn copyBackwards(comptime T: type, dest: unique OwnedSlice(T), source: []T) unique OwnedSlice(T) {
+    std.debug.assert(dest.len >= source.len);
+    unsafe {
+        for (0..source.len) |k| {
+            const i = source.len - 1 - k;
+            dest.ptr[i] = source[i];
+        }
+    }
+    return move dest;
+}
+
+/// Collapse consecutive duplicate elements into one entry, in place. Returns the buffer and the number of
+/// elements that are in use; the elements after them are not meaningful.
+pub fn collapseRepeatsLen(comptime T: type, slice: unique OwnedSlice(T), elem: T) struct { unique OwnedSlice(T), usize } {
+    if (slice.len == 0) return .{ move slice, 0 };
+    const used = unsafe blk: {
+        break :blk collapseFrom(T, slice.ptr, slice.len, elem, 1, 1);
+    };
+    return .{ move slice, used };
+}
+
+unsafe fn collapseFrom(comptime T: type, p: [*]raw T, n: usize, elem: T, read_idx: usize, write_idx: usize) usize {
+    if (read_idx >= n) return write_idx;
+    if (p[read_idx - 1] != elem or p[read_idx] != elem) {
+        p[write_idx] = p[read_idx];
+        tail return collapseFrom(T, p, n, elem, read_idx + 1, write_idx + 1);
+    }
+    tail return collapseFrom(T, p, n, elem, read_idx + 1, write_idx);
+}
+
+/// Calculate the size needed in an output buffer to perform a replacement.
+/// The needle must not be empty.
+pub fn replacementSize(comptime T: type, input: []T, needle: []T, replacement: []T) usize {
+    // Empty needle will loop forever.
+    std.debug.assert(needle.len > 0);
+    return replacementSizeFrom(T, input, needle, replacement, 0, input.len);
+}
+
+fn replacementSizeFrom(comptime T: type, input: []T, needle: []T, replacement: []T, i: usize, size: usize) usize {
+    if (i >= input.len) return size;
+    if (startsWith(T, input[i..], needle)) {
+        tail return replacementSizeFrom(T, input, needle, replacement, i + needle.len, size - needle.len + replacement.len);
+    }
+    tail return replacementSizeFrom(T, input, needle, replacement, i + 1, size);
+}
+
+/// Replace needle with replacement as many times as possible, writing to an output buffer which must be at
+/// least `replacementSize` long. The needle must not be empty.
+/// Returns the output buffer and the number of replacements made.
+pub fn replace(comptime T: type, input: []T, needle: []T, replacement: []T, output: unique OwnedSlice(T)) struct { unique OwnedSlice(T), usize } {
+    // Empty needle will loop until output buffer overflows.
+    std.debug.assert(needle.len > 0);
+    std.debug.assert(output.len >= replacementSize(T, input, needle, replacement));
+    const replacements = unsafe blk: {
+        break :blk replaceInto(T, input, needle, replacement, output.ptr, 0, 0, 0);
+    };
+    return .{ move output, replacements };
+}
+
+unsafe fn replaceInto(comptime T: type, input: []T, needle: []T, replacement: []T, out: [*]raw T, i: usize, slide: usize, replacements: usize) usize {
+    if (slide >= input.len) return replacements;
+    if (startsWith(T, input[slide..], needle)) {
+        for (replacement, 0..) |item, k| {
+            out[i + k] = item;
+        }
+        tail return replaceInto(T, input, needle, replacement, out, i + replacement.len, slide + needle.len, replacements + 1);
+    }
+    out[i] = input[slide];
+    tail return replaceInto(T, input, needle, replacement, out, i + 1, slide + 1, replacements);
+}
+
+/// Perform a replacement on an allocated buffer of pre-determined size. Caller must free returned memory.
+pub fn replaceOwned(comptime T: type, allocator: Allocator, input: []T, needle: []T, replacement: []T) Allocator.Error!unique OwnedSlice(T) {
+    const output = try allocUninitialized(allocator, T, replacementSize(T, input, needle, replacement));
+    const result = replace(T, input, needle, replacement, move output);
+    return move result[0];
+}
+
+/// A buffer of `n` elements whose contents are not meaningful; every caller below fills it before it is read.
+fn allocUninitialized(allocator: Allocator, comptime T: type, n: usize) Allocator.Error!unique OwnedSlice(T) {
+    return unsafe blk: {
+        break :blk try allocator.allocUninit(T, n);
+    };
+}
+
+/// Naively combines a series of slices with a separator.
+/// Allocates memory for the result, which must be freed by the caller.
+pub fn @"join"(allocator: Allocator, separator: []u8, slices: [][]u8) Allocator.Error!unique OwnedSlice(u8) {
+    if (slices.len == 0) return allocUninitialized(allocator, u8, 0);
+    const total = joinedLen(separator, slices, 0, 0);
+    const buf = try allocUninitialized(allocator, u8, total);
+    unsafe {
+        joinInto(buf.ptr, separator, slices, 0, 0);
+    }
+    return move buf;
+}
+
+fn joinedLen(separator: []u8, slices: [][]u8, i: usize, acc: usize) usize {
+    if (i >= slices.len) return acc;
+    const sep = if (i == 0) 0 else separator.len;
+    tail return joinedLen(separator, slices, i + 1, acc + sep + slices[i].len);
+}
+
+unsafe fn joinInto(out: [*]raw u8, separator: []u8, slices: [][]u8, i: usize, at: usize) void {
+    if (i >= slices.len) return;
+    const sep = if (i == 0) 0 else separator.len;
+    for (0..sep) |k| {
+        out[at + k] = separator[k];
+    }
+    for (slices[i], 0..) |item, k| {
+        out[at + sep + k] = item;
+    }
+    tail return joinInto(out, separator, slices, i + 1, at + sep + slices[i].len);
+}
+
+/// Copies all of `slices` into one new buffer, in order.
+/// Allocates memory for the result, which must be freed by the caller.
+pub fn concat(allocator: Allocator, comptime T: type, slices: [][]T) Allocator.Error!unique OwnedSlice(T) {
+    const total = concatLen(T, slices, 0, 0);
+    const buf = try allocUninitialized(allocator, T, total);
+    unsafe {
+        concatInto(T, buf.ptr, slices, 0, 0);
+    }
+    return move buf;
+}
+
+fn concatLen(comptime T: type, slices: [][]T, i: usize, acc: usize) usize {
+    if (i >= slices.len) return acc;
+    tail return concatLen(T, slices, i + 1, acc + slices[i].len);
+}
+
+unsafe fn concatInto(comptime T: type, out: [*]raw T, slices: [][]T, i: usize, at: usize) void {
+    if (i >= slices.len) return;
+    for (slices[i], 0..) |item, k| {
+        out[at + k] = item;
+    }
+    tail return concatInto(T, out, slices, i + 1, at + slices[i].len);
+}
+
+/// Zero initializes the type.
+/// This can be used to zero-initialize any type for which it makes sense: integers, floats, `bool`, enums
+/// (their tag 0), optionals (`null`), `void`, arrays and vectors of those, and structs whose fields are all such.
+///
+/// Zig also zeroes `extern` structs and unions of pointers, and sentinel-free empty slices; Gig has no zero
+/// pointers (a slice zeroes to the empty slice).
+pub fn zeroes(comptime T: type) T {
+    switch (@typeInfo(T)) {
+        .comptime_int, .int, .comptime_float, .float => {
+            return @as(T, 0);
+        },
+        .@"enum" => {
+            return @as(T, @fromBackingInt(@intCast(0)));
+        },
+        .void => {
+            return {};
+        },
+        .bool => {
+            return false;
+        },
+        .optional, .null => {
+            return null;
+        },
+        .@"struct" => |struct_info| {
+            if (@sizeOf(T) == 0) return unsafe blk: {
+                break :blk undefined;
+            };
+            if (comptime !allFieldsZeroBytes(struct_info.field_types, 0))
+                @compileError("zeroes: a field of " ++ @typeName(T) ++ " has no all-zero value");
+            return unsafe blk: {
+                break :blk bytesToValue(T, @splat(0));
+            };
+        },
+        .pointer => |ptr_info| {
+            switch (ptr_info.size) {
+                .slice => {
+                    if (ptr_info.sentinel()) |s| {
+                        if (ptr_info.child == u8 and s == 0) {
+                            return ""; // A special case for the most common use-case: null-terminated strings.
+                        }
+                        @compileError("Can't set a sentinel slice to zero. This would require allocating memory.");
+                    } else {
+                        return &[_]ptr_info.child{};
+                    }
+                },
+                else => @compileError("Can't set a " ++ @typeName(T) ++ " to zero."),
+            }
+        },
+        .array => |info| {
+            return @splat(zeroes(info.child));
+        },
+        .vector => |info| {
+            return @splat(zeroes(info.child));
+        },
+        else => {
+            @compileError("Can't set a " ++ @typeName(T) ++ " to zero.");
+        },
+    }
+}
+
+/// Whether the all-zero bytes are the zero value of `T` (true for integers, floats, `bool`, and arrays and
+/// structs of them).
+fn zeroBytesAreZero(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int, .float, .bool => true,
+        .array => |info| zeroBytesAreZero(info.child),
+        .vector => |info| zeroBytesAreZero(info.child),
+        .@"struct" => |info| allFieldsZeroBytes(info.field_types, 0),
+        else => false,
+    };
+}
+
+fn allFieldsZeroBytes(comptime types: []type, comptime i: usize) bool {
+    if (i == types.len) return true;
+    if (!zeroBytesAreZero(types[i])) return false;
+    return allFieldsZeroBytes(types, i + 1);
+}
+
+test zeroes {
+    const C_struct = struct {
+        x: u32,
+        y: u32,
+    };
+
+    try std.testing.expectEqual(@as(u8, 0), zeroes(u8));
+    try std.testing.expectEqual(@as(f32, 0), zeroes(f32));
+    try std.testing.expectEqual(false, zeroes(bool));
+    try std.testing.expectEqual(@as(?u32, null), zeroes(?u32));
+    try std.testing.expectEqual([3]u16{ 0, 0, 0 }, zeroes([3]u16));
+    try std.testing.expectEqual(C_struct{ .x = 0, .y = 0 }, zeroes(C_struct));
+    try std.testing.expectEqual(@as(usize, 0), zeroes([]u32).len);
+    try std.testing.expectEqual(@as(usize, 0), zeroes([:0]u8).len);
+    const Nested = struct { a: [2]C_struct, b: f64, c: bool };
+    const nested = zeroes(Nested);
+    try std.testing.expect(nested.a[1].y == 0 and nested.b == 0 and !nested.c);
+    const E = enum(u8) { a, b };
+    try std.testing.expectEqual(E.a, zeroes(E));
+    const V = @Vector(4, u8);
+    try std.testing.expect(@reduce(.And, zeroes(V) == @as(V, @splat(0))));
+}
+
+test swap {
+    const items = try std.testing.allocator.dupe(u8, "abc");
+    const swapped = swap(u8, move items, 0, 2);
+    try std.testing.expectEqualStrings("cba", swapped.asSlice());
+    std.testing.allocator.free(u8, move swapped);
+}
+
+fn testOwned(comptime T: type, values: []T) unique OwnedSlice(T) {
+    return std.testing.allocator.dupe(T, values) catch @panic("out of memory");
+}
+
+test reverse {
+    {
+        const arr = reverse(i32, testOwned(i32, &[_]i32{ 5, 3, 1, 2, 4 }));
+        try std.testing.expectEqualSlices(i32, &[_]i32{ 4, 2, 1, 3, 5 }, arr.asSlice());
+        std.testing.allocator.free(i32, move arr);
+    }
+    {
+        const arr = reverse(u0, testOwned(u0, &[_]u0{}));
+        try std.testing.expectEqualSlices(u0, &[_]u0{}, arr.asSlice());
+        std.testing.allocator.free(u0, move arr);
+    }
+    {
+        const arr = reverse(i64, testOwned(i64, &[_]i64{ 19, 17, 15, 13, 11, 9, 7, 5, 3, 1, 2, 4, 6, 8, 10, 12, 14, 16, 18 }));
+        try std.testing.expectEqualSlices(i64, &[_]i64{ 18, 16, 14, 12, 10, 8, 6, 4, 2, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19 }, arr.asSlice());
+        std.testing.allocator.free(i64, move arr);
+    }
+    {
+        const arr = reverse([]u8, testOwned([]u8, &[_][]u8{ "a", "b", "c", "d" }));
+        try std.testing.expectEqualSlices([]u8, &[_][]u8{ "d", "c", "b", "a" }, arr.asSlice());
+        std.testing.allocator.free([]u8, move arr);
+    }
+    {
+        const MyType = union(enum) {
+            a: [3]u8,
+            b: u24,
+            c,
+        };
+        const arr = reverse(MyType, testOwned(MyType, &[_]MyType{ .{ .a = .{ 0, 0, 0 } }, .{ .b = 0 }, .c }));
+        try std.testing.expectEqualSlices(MyType, &[_]MyType{ .c, .{ .b = 0 }, .{ .a = .{ 0, 0, 0 } } }, arr.asSlice());
+        std.testing.allocator.free(MyType, move arr);
+    }
+}
+
+test rotate {
+    const arr = rotate(i32, testOwned(i32, &[_]i32{ 5, 3, 1, 2, 4 }), 2);
+    try std.testing.expect(eql(i32, arr.asSlice(), &[_]i32{ 1, 2, 4, 5, 3 }));
+    const same = rotate(i32, move arr, 0);
+    try std.testing.expect(eql(i32, same.asSlice(), &[_]i32{ 1, 2, 4, 5, 3 }));
+    std.testing.allocator.free(i32, move same);
+}
+
+test replaceScalar {
+    const s = replaceScalar(u8, testOwned(u8, "a-b-c"), '-', '+');
+    try std.testing.expectEqualStrings("a+b+c", s.asSlice());
+    std.testing.allocator.free(u8, move s);
+}
+
+test "copyForwards and copyBackwards" {
+    const dest = copyForwards(u8, testOwned(u8, "xxxxx"), "abc");
+    try std.testing.expectEqualStrings("abcxx", dest.asSlice());
+    const dest2 = copyBackwards(u8, move dest, "zy");
+    try std.testing.expectEqualStrings("zycxx", dest2.asSlice());
+    std.testing.allocator.free(u8, move dest2);
+}
+
+fn testCollapseRepeats(str: []u8, elem: u8, expected: []u8) !void {
+    const result = collapseRepeatsLen(u8, testOwned(u8, str), elem);
+    try std.testing.expect(eql(u8, result[0].asSlice()[0..result[1]], expected));
+    std.testing.allocator.free(u8, move result[0]);
+}
+
+test collapseRepeatsLen {
+    try testCollapseRepeats("", '/', "");
+    try testCollapseRepeats("a", '/', "a");
+    try testCollapseRepeats("/", '/', "/");
+    try testCollapseRepeats("//", '/', "/");
+    try testCollapseRepeats("/a", '/', "/a");
+    try testCollapseRepeats("//a", '/', "/a");
+    try testCollapseRepeats("a/", '/', "a/");
+    try testCollapseRepeats("a//", '/', "a/");
+    try testCollapseRepeats("a/a", '/', "a/a");
+    try testCollapseRepeats("a//a", '/', "a/a");
+    try testCollapseRepeats("//a///a////", '/', "/a/a/");
+}
+
+test replacementSize {
+    try std.testing.expect(replacementSize(u8, "All your base are belong to us", "base", "Zig") == 29);
+    try std.testing.expect(replacementSize(u8, "Favor reading code over writing code.", "code", "") == 29);
+    try std.testing.expect(replacementSize(u8, "Only one obvious way to do things.", "things.", "things in Zig.") == 41);
+
+    // Empty needle is not allowed but input may be empty.
+    try std.testing.expect(replacementSize(u8, "", "x", "y") == 0);
+
+    // Adjacent replacements.
+    try std.testing.expect(replacementSize(u8, "\n\n", "\n", "\n") == 2);
+    try std.testing.expect(replacementSize(u8, "abbba", "b", "cd") == 8);
+}
+
+fn testReplace(input: []u8, needle: []u8, replacement: []u8, expected: []u8, expected_replacements: usize) !void {
+    const size = replacementSize(u8, input, needle, replacement);
+    const result = replace(u8, input, needle, replacement, testOwned(u8, "                              "[0..size]));
+    try std.testing.expect(result[1] == expected_replacements);
+    try std.testing.expectEqualStrings(expected, result[0].asSlice());
+    std.testing.allocator.free(u8, move result[0]);
+}
+
+test replace {
+    try testReplace("All your base are belong to us", "base", "Zig", "All your Zig are belong to us", 1);
+    try testReplace("Favor reading code over writing code.", "code", "", "Favor reading  over writing .", 2);
+    // Empty needle is not allowed but input may be empty.
+    try testReplace("", "x", "y", "", 0);
+    // Adjacent replacements.
+    try testReplace("\n\n", "\n", "\r\n", "\r\n\r\n", 2);
+    try testReplace("abbba", "b", "cd", "acdcdcda", 3);
+}
+
+test replaceOwned {
+    const gpa = std.testing.allocator;
+    const base_replace = replaceOwned(u8, gpa, "All your base are belong to us", "base", "Zig") catch @panic("out of memory");
+    try std.testing.expect(eql(u8, base_replace.asSlice(), "All your Zig are belong to us"));
+    gpa.free(u8, move base_replace);
+    const zen_replace = replaceOwned(u8, gpa, "Favor reading code over writing code.", " code", "") catch @panic("out of memory");
+    try std.testing.expect(eql(u8, zen_replace.asSlice(), "Favor reading over writing."));
+    gpa.free(u8, move zen_replace);
+}
+
+test @"join" {
+    const gpa = std.testing.allocator;
+    {
+        const str = try @"join"(gpa, ",", &[_][]u8{ "a", "b", "c" });
+        try std.testing.expectEqualStrings("a,b,c", str.asSlice());
+        gpa.free(u8, move str);
+    }
+    {
+        const str = try @"join"(gpa, ", ", &[_][]u8{ "a", "b", "c" });
+        try std.testing.expectEqualStrings("a, b, c", str.asSlice());
+        gpa.free(u8, move str);
+    }
+    {
+        const str = try @"join"(gpa, "", &[_][]u8{ "ab", "", "cd" });
+        try std.testing.expectEqualStrings("abcd", str.asSlice());
+        gpa.free(u8, move str);
+    }
+    {
+        const str = try @"join"(gpa, ", ", &[_][]u8{});
+        try std.testing.expectEqual(@as(usize, 0), str.len);
+        gpa.free(u8, move str);
+    }
+    {
+        const str = try @"join"(gpa, "/", &[_][]u8{"only"});
+        try std.testing.expectEqualStrings("only", str.asSlice());
+        gpa.free(u8, move str);
+    }
+}
+
+test concat {
+    const gpa = std.testing.allocator;
+    {
+        const str = try concat(gpa, u8, &[_][]u8{ "abc", "def", "ghi" });
+        try std.testing.expectEqualStrings("abcdefghi", str.asSlice());
+        gpa.free(u8, move str);
+    }
+    {
+        const str = try concat(gpa, u32, &[_][]u32{ &[_]u32{ 0, 1 }, &[_]u32{ 2, 3 }, &[_]u32{ 4, 5 } });
+        try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 1, 2, 3, 4, 5 }, str.asSlice());
+        gpa.free(u32, move str);
+    }
+    {
+        const str = try concat(gpa, u8, &[_][]u8{});
+        try std.testing.expectEqual(@as(usize, 0), str.len);
+        gpa.free(u8, move str);
+    }
+}
+
 // ---- fixed-size arrays -------------------------------------------------------------------------------
 //
 // Gig has no `var` and a fixed-size array cannot be assigned to element by element, so code that fills an
@@ -2284,6 +2769,17 @@ pub fn OwnedSlice(comptime T: type) type {
             }
             return move slice;
         }
+
+        /// Exchanges the elements `i` and `j` in place.
+        pub fn swap(slice: unique Self, i: usize, j: usize) unique Self {
+            if (i >= slice.len or j >= slice.len) @panic("OwnedSlice index out of bounds");
+            unsafe {
+                const tmp = slice.ptr[i];
+                slice.ptr[i] = slice.ptr[j];
+                slice.ptr[j] = tmp;
+            }
+            return move slice;
+        }
     };
 }
 
@@ -2322,6 +2818,25 @@ pub const Allocator = struct {
             const typed: [*]raw T = @ptrCast(@alignCast(raw_bytes));
             fillLoop(T, typed, fill, 0, n);
             break :blk .{ .ptr = typed, .len = n };
+        };
+    }
+
+    /// Like `alloc`, but the contents of the new buffer are not initialized: the caller promises to write every
+    /// element before reading it (`OwnedSlice.get` and `asSlice` would otherwise read garbage).
+    pub unsafe fn allocUninit(self: Allocator, comptime T: type, n: usize) Error!unique OwnedSlice(T) {
+        const byte_len = n * @sizeOf(T);
+        const raw_bytes = try self.vtable.allocBytes(self.ptr, if (byte_len == 0) 1 else byte_len, @alignOf(T));
+        const typed: [*]raw T = @ptrCast(@alignCast(raw_bytes));
+        return .{ .ptr = typed, .len = n };
+    }
+
+    /// A new buffer with a copy of `m`. The caller owns it and gives it back with `free`.
+    pub fn dupe(self: Allocator, comptime T: type, m: []T) Error!unique OwnedSlice(T) {
+        return unsafe blk: {
+            const buf = try self.allocUninit(T, m.len);
+            const source: [*]raw const T = @ptrCast(m.ptr);
+            copyLoop(T, buf.ptr, source, 0, m.len);
+            break :blk buf;
         };
     }
 
