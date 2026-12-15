@@ -364,7 +364,6 @@ pub fn build(b: *std.Build) !void {
         .filters = test_filters,
         .use_llvm = use_llvm,
         .use_lld = use_llvm,
-        .zig_lib_dir = b.path("lib"),
         .max_rss = 3_000_000_000,
     });
     if (link_libc) {
