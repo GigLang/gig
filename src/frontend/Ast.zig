@@ -479,6 +479,18 @@ pub fn renderError(tree: Ast, parse_error: Error, w: *Writer) Writer.Error!void 
         .invalid_bit_range => {
             return w.writeAll("bit range only allowed on single item pointers");
         },
+        .expected_raw_pointer => {
+            return w.writeAll("bare '*' / '[*]' pointers do not exist in Crust; use '&T' for safe shared borrows, or '*raw T' / '*raw const T' / '[*]raw T' inside 'unsafe'");
+        },
+        .c_pointer_removed_in_crust => {
+            return w.writeAll("C pointers '[*c]T' are removed in Crust; use '?[*]raw T' inside 'unsafe'");
+        },
+        .redundant_const_on_slice => {
+            return w.writeAll("safe slices '[]T' are always immutable in Crust; write '[]T' instead of '[]const T'");
+        },
+        .while_continue_expr_removed => {
+            return w.writeAll("'while (...) : (continue_expr)' is removed in Crust because there are no mutable variables; use tail recursion ('tail return')");
+        },
         .same_line_doc_comment => {
             return w.writeAll("same line documentation comment");
         },
@@ -600,19 +612,27 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
         .negation_wrap,
         .address_of,
         .@"try",
+        .unique_type,
+        .frozen_type,
+        .shared_ref_type,
+        .move,
+        .freeze,
+        .unique_update,
+        .spawn,
+        .join,
+        .region_block,
+        .scope_block,
+        .unsafe_block,
+        .tail_return,
         .optional_type,
         .@"switch",
         .switch_comma,
         .if_simple,
         .@"if",
-        .@"suspend",
-        .@"resume",
         .@"continue",
         .@"break",
         .@"return",
-        .anyframe_type,
         .identifier,
-        .anyframe_literal,
         .char_literal,
         .number_literal,
         .unreachable_literal,
@@ -625,7 +645,6 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
         .builtin_call_comma,
         .error_set_decl,
         .@"comptime",
-        .@"nosuspend",
         .asm_simple,
         .@"asm",
         .array_type,
@@ -651,23 +670,6 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
         .greater_than,
         .less_or_equal,
         .greater_or_equal,
-        .assign_mul,
-        .assign_div,
-        .assign_mod,
-        .assign_add,
-        .assign_sub,
-        .assign_shl,
-        .assign_shl_sat,
-        .assign_shr,
-        .assign_bit_and,
-        .assign_bit_xor,
-        .assign_bit_or,
-        .assign_mul_wrap,
-        .assign_add_wrap,
-        .assign_sub_wrap,
-        .assign_mul_sat,
-        .assign_add_sat,
-        .assign_sub_sat,
         .assign,
         .merge_error_sets,
         .mul,
@@ -737,6 +739,7 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
                     .keyword_extern,
                     .keyword_export,
                     .keyword_pub,
+                    .keyword_unsafe,
                     .keyword_inline,
                     .keyword_noinline,
                     .string_literal,
@@ -771,7 +774,6 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
                     .keyword_export,
                     .keyword_comptime,
                     .keyword_pub,
-                    .keyword_threadlocal,
                     .string_literal,
                     => continue,
 
@@ -873,12 +875,28 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
         .negation_wrap,
         .address_of,
         .@"try",
+        .unique_type,
+        .frozen_type,
+        .shared_ref_type,
+        .move,
+        .spawn,
+        .join,
+        .region_block,
+        .unsafe_block,
+        .tail_return,
         .optional_type,
-        .@"suspend",
-        .@"resume",
-        .@"nosuspend",
         .@"comptime",
         => n = tree.nodeData(n).node,
+
+        .freeze => {
+            end_offset += 1; // closing ')'
+            n = tree.nodeData(n).node;
+        },
+
+        .unique_update => {
+            end_offset += 1; // closing ')'
+            n = tree.nodeData(n).node_and_node[1];
+        },
 
         .@"catch",
         .equal_equal,
@@ -887,23 +905,6 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
         .greater_than,
         .less_or_equal,
         .greater_or_equal,
-        .assign_mul,
-        .assign_div,
-        .assign_mod,
-        .assign_add,
-        .assign_sub,
-        .assign_shl,
-        .assign_shl_sat,
-        .assign_shr,
-        .assign_bit_and,
-        .assign_bit_xor,
-        .assign_bit_or,
-        .assign_mul_wrap,
-        .assign_add_wrap,
-        .assign_sub_wrap,
-        .assign_mul_sat,
-        .assign_add_sat,
-        .assign_sub_sat,
         .assign,
         .merge_error_sets,
         .mul,
@@ -938,8 +939,8 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
 
         .test_decl => n = tree.nodeData(n).opt_token_and_node[1],
         .@"defer", .@"errdefer" => n = tree.nodeData(n).node,
-        .anyframe_type => n = tree.nodeData(n).token_and_node[1],
 
+        .scope_block,
         .switch_case_one,
         .switch_case_inline_one,
         .ptr_type_aligned,
@@ -974,7 +975,6 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
         .asm_output => return tree.nodeData(n).opt_node_and_token[1] + end_offset,
         .error_value => return tree.nodeMainToken(n) + 2 + end_offset,
 
-        .anyframe_literal,
         .char_literal,
         .number_literal,
         .unreachable_literal,
@@ -1991,7 +1991,6 @@ fn fullVarDeclComponents(tree: Ast, info: full.VarDecl.Components) full.VarDecl 
             .keyword_extern, .keyword_export => result.extern_export_token = i,
             .keyword_comptime => result.comptime_token = i,
             .keyword_pub => result.visib_token = i,
-            .keyword_threadlocal => result.threadlocal_token = i,
             .string_literal => result.lib_name = i,
             else => break,
         }
@@ -2062,9 +2061,11 @@ fn fullFnProtoComponents(tree: Ast, info: full.FnProto.Components) full.FnProto 
     var result: full.FnProto = .{
         .ast = info,
         .visib_token = null,
+        .unsafe_token = null,
         .extern_export_inline_token = null,
         .lib_name = null,
         .name_token = null,
+        .region_token = null,
         .lparen = undefined,
     };
     var i = info.fn_token;
@@ -2076,6 +2077,7 @@ fn fullFnProtoComponents(tree: Ast, info: full.FnProto.Components) full.FnProto 
             .keyword_inline,
             .keyword_noinline,
             => result.extern_export_inline_token = i,
+            .keyword_unsafe => result.unsafe_token = i,
             .keyword_pub => result.visib_token = i,
             .string_literal => result.lib_name = i,
             else => break,
@@ -2090,6 +2092,26 @@ fn fullFnProtoComponents(tree: Ast, info: full.FnProto.Components) full.FnProto 
     }
     assert(tree.tokenTag(result.lparen) == .l_paren);
 
+    // Detect optional borrowed-return region annotation: `region(a, b)` right before `!` or return type.
+    if (info.return_type.unwrap()) |ret_node| {
+        var tok = tree.firstToken(ret_node);
+        if (tok > 0 and tree.tokenTag(tok - 1) == .bang) {
+            tok -= 1;
+        }
+        if (tok > 0 and tree.tokenTag(tok - 1) == .r_paren) {
+            var scan = tok - 1;
+            while (scan > result.lparen) {
+                scan -= 1;
+                if (tree.tokenTag(scan) == .l_paren) {
+                    if (scan > result.lparen and tree.tokenTag(scan - 1) == .keyword_region) {
+                        result.region_token = scan - 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     return result;
 }
 
@@ -2097,7 +2119,7 @@ fn fullPtrTypeComponents(tree: Ast, info: full.PtrType.Components) full.PtrType 
     const size: std.lang.Type.Pointer.Size = switch (tree.tokenTag(info.main_token)) {
         .asterisk => .one,
         .l_bracket => switch (tree.tokenTag(info.main_token + 1)) {
-            .asterisk => if (tree.tokenTag(info.main_token + 2) == .identifier) .c else .many,
+            .asterisk => .many,
             else => .slice,
         },
         else => unreachable,
@@ -2107,6 +2129,7 @@ fn fullPtrTypeComponents(tree: Ast, info: full.PtrType.Components) full.PtrType 
         .allowzero_token = null,
         .const_token = null,
         .volatile_token = null,
+        .raw_token = null,
         .duplicate_token = null,
         .ast = info,
     };
@@ -2118,7 +2141,7 @@ fn fullPtrTypeComponents(tree: Ast, info: full.PtrType.Components) full.PtrType 
         .one => info.main_token,
         .slice => info.main_token + 1,
         .many => info.main_token + 2,
-        .c => info.main_token + 3,
+        .c => unreachable,
     }) + 1;
     const end = tree.firstToken(info.child_type);
     while (i < end) : (i += 1) {
@@ -2140,6 +2163,12 @@ fn fullPtrTypeComponents(tree: Ast, info: full.PtrType.Components) full.PtrType 
                     result.duplicate_token = i;
                 }
                 result.volatile_token = i;
+            },
+            .keyword_raw => {
+                if (result.raw_token != null) {
+                    result.duplicate_token = i;
+                }
+                result.raw_token = i;
             },
             .keyword_align => {
                 if (info.bit_range_end.unwrap()) |bit_range_end| {
@@ -2565,9 +2594,11 @@ pub const full = struct {
 
     pub const FnProto = struct {
         visib_token: ?TokenIndex,
+        unsafe_token: ?TokenIndex,
         extern_export_inline_token: ?TokenIndex,
         lib_name: ?TokenIndex,
         name_token: ?TokenIndex,
+        region_token: ?TokenIndex,
         lparen: TokenIndex,
         ast: Components,
 
@@ -2591,9 +2622,11 @@ pub const full = struct {
         };
 
         pub fn firstToken(fn_proto: FnProto) TokenIndex {
-            return fn_proto.visib_token orelse
-                fn_proto.extern_export_inline_token orelse
-                fn_proto.ast.fn_token;
+            var tok = fn_proto.ast.fn_token;
+            if (fn_proto.extern_export_inline_token) |t| tok = @min(tok, t);
+            if (fn_proto.unsafe_token) |t| tok = @min(tok, t);
+            if (fn_proto.visib_token) |t| tok = @min(tok, t);
+            return tok;
         }
 
         /// Abstracts over the fact that anytype and ... are not included
@@ -2737,6 +2770,7 @@ pub const full = struct {
         allowzero_token: ?TokenIndex,
         const_token: ?TokenIndex,
         volatile_token: ?TokenIndex,
+        raw_token: ?TokenIndex,
         duplicate_token: ?TokenIndex,
         ast: Components,
 
@@ -2873,6 +2907,10 @@ pub const Error = struct {
         extra_align_qualifier,
         ptr_mod_on_array_child_type,
         invalid_bit_range,
+        expected_raw_pointer,
+        c_pointer_removed_in_crust,
+        redundant_const_on_slice,
+        while_continue_expr_removed,
         same_line_doc_comment,
         unattached_doc_comment,
         test_doc_comment,
@@ -3099,40 +3137,6 @@ pub const Node = struct {
         less_or_equal,
         /// `lhs >= rhs`. The `main_token` field is the `>=` token.
         greater_or_equal,
-        /// `lhs *= rhs`. The `main_token` field is the `*=` token.
-        assign_mul,
-        /// `lhs /= rhs`. The `main_token` field is the `/=` token.
-        assign_div,
-        /// `lhs %= rhs`. The `main_token` field is the `%=` token.
-        assign_mod,
-        /// `lhs += rhs`. The `main_token` field is the `+=` token.
-        assign_add,
-        /// `lhs -= rhs`. The `main_token` field is the `-=` token.
-        assign_sub,
-        /// `lhs <<= rhs`. The `main_token` field is the `<<=` token.
-        assign_shl,
-        /// `lhs <<|= rhs`. The `main_token` field is the `<<|=` token.
-        assign_shl_sat,
-        /// `lhs >>= rhs`. The `main_token` field is the `>>=` token.
-        assign_shr,
-        /// `lhs &= rhs`. The `main_token` field is the `&=` token.
-        assign_bit_and,
-        /// `lhs ^= rhs`. The `main_token` field is the `^=` token.
-        assign_bit_xor,
-        /// `lhs |= rhs`. The `main_token` field is the `|=` token.
-        assign_bit_or,
-        /// `lhs *%= rhs`. The `main_token` field is the `*%=` token.
-        assign_mul_wrap,
-        /// `lhs +%= rhs`. The `main_token` field is the `+%=` token.
-        assign_add_wrap,
-        /// `lhs -%= rhs`. The `main_token` field is the `-%=` token.
-        assign_sub_wrap,
-        /// `lhs *|= rhs`. The `main_token` field is the `*%=` token.
-        assign_mul_sat,
-        /// `lhs +|= rhs`. The `main_token` field is the `+|=` token.
-        assign_add_sat,
-        /// `lhs -|= rhs`. The `main_token` field is the `-|=` token.
-        assign_sub_sat,
         /// `lhs = rhs`. The `main_token` field is the `=` token.
         assign,
         /// `a, b, ... = rhs`.
@@ -3480,18 +3484,6 @@ pub const Node = struct {
         /// `if (a) |x| b else c`.
         /// `if (a) |x| b else |y| d`.
         @"if",
-        /// `suspend expr`.
-        ///
-        /// The `data` field is a `.node` to expr.
-        ///
-        /// The `main_token` field is the `suspend` token.
-        @"suspend",
-        /// `resume expr`.
-        ///
-        /// The `data` field is a `.node` to expr.
-        ///
-        /// The `main_token` field is the `resume` token.
-        @"resume",
         /// `continue :label expr`,
         /// `continue expr`,
         /// `continue :label`,
@@ -3578,16 +3570,6 @@ pub const Node = struct {
         ///
         /// The `main_token` field is the `fn` token.
         fn_decl,
-        /// `anyframe->return_type`.
-        ///
-        /// The `data` field is a `.token_and_node`:
-        ///   1. a `TokenIndex` to the `->` token.
-        ///   2. a `Node.Index` to the function frame return type expression.
-        ///
-        /// The `main_token` field is the `anyframe` token.
-        anyframe_type,
-        /// The `data` field is unused.
-        anyframe_literal,
         /// The `data` field is unused.
         char_literal,
         /// The `data` field is unused.
@@ -3762,12 +3744,42 @@ pub const Node = struct {
         ///
         /// The `main_token` field is the `comptime` token.
         @"comptime",
-        /// `nosuspend expr`.
-        ///
-        /// The `data` field is a `.node` to expr.
-        ///
-        /// The `main_token` field is the `nosuspend` token.
-        @"nosuspend",
+        /// `unique T` affine uniqueness type qualifier.
+        /// `data` is `.node` (child type). `main_token` is `unique`.
+        unique_type,
+        /// `frozen T` deep immutability type qualifier.
+        /// `data` is `.node` (child type). `main_token` is `frozen`.
+        frozen_type,
+        /// `&T` safe immutable shared borrow type.
+        /// `data` is `.node` (child type). `main_token` is `&`.
+        shared_ref_type,
+        /// `move expr` affine ownership transfer expression.
+        /// `data` is `.node` (operand). `main_token` is `move`.
+        move,
+        /// `freeze(expr)` deep immutability transition expression.
+        /// `data` is `.node` (operand). `main_token` is `freeze`.
+        freeze,
+        /// `with(target, updates)` pure functional unique value update expression (FBIP).
+        /// `data` is `.node_and_node` (target, updates). `main_token` is `with`.
+        unique_update,
+        /// `spawn expr` structured concurrency task launch expression.
+        /// `data` is `.node` (call expression). `main_token` is `spawn`.
+        spawn,
+        /// `join expr` structured concurrency task await expression.
+        /// `data` is `.node` (task handle expression). `main_token` is `join`.
+        join,
+        /// `region name { ... }` named lexical region block.
+        /// `data` is `.node` (block). `main_token` is `region`, `main_token + 1` is name identifier.
+        region_block,
+        /// `scope { ... }` or `scope(io) { ... }` structured concurrency block.
+        /// `data` is `.opt_node_and_node` (optional io expr, block). `main_token` is `scope`.
+        scope_block,
+        /// `unsafe { ... }` explicit unsafe boundary block.
+        /// `data` is `.node` (block). `main_token` is `unsafe`.
+        unsafe_block,
+        /// `tail return expr` guaranteed tail-call return expression.
+        /// `data` is `.node` (call expr). `main_token` is `tail`, `main_token + 1` is `return`.
+        tail_return,
         /// `{lhs rhs}`.
         ///
         /// The `data` field is a `.opt_node_and_opt_node`:

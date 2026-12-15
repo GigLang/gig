@@ -378,9 +378,8 @@ fn parseContainerMembers(p: *Parse) Error!Members {
                 },
             },
             .keyword_pub,
+            .keyword_unsafe,
             .keyword_const,
-            .keyword_var,
-            .keyword_threadlocal,
             .keyword_export,
             .keyword_extern,
             .keyword_inline,
@@ -527,13 +526,12 @@ fn findNextContainerMember(p: *Parse) void {
             .keyword_test,
             .keyword_comptime,
             .keyword_pub,
+            .keyword_unsafe,
             .keyword_export,
             .keyword_extern,
             .keyword_inline,
             .keyword_noinline,
-            .keyword_threadlocal,
             .keyword_const,
-            .keyword_var,
             .keyword_fn,
             => {
                 if (level == 0) {
@@ -638,19 +636,27 @@ fn expectTestDeclRecoverable(p: *Parse) error{OutOfMemory}!?Node.Index {
 }
 
 fn expectTopLevelDecl(p: *Parse) !?Node.Index {
+    const has_unsafe_prefix = p.eatToken(.keyword_unsafe) != null;
     const extern_export_inline_token = p.nextToken();
     var is_extern: bool = false;
-    var expect_fn: bool = false;
+    var expect_fn: bool = has_unsafe_prefix;
     var expect_var_or_fn: bool = false;
     switch (p.tokenTag(extern_export_inline_token)) {
         .keyword_extern => {
             _ = p.eatToken(.string_literal);
             is_extern = true;
             expect_var_or_fn = true;
+            expect_fn = false;
         },
-        .keyword_export => expect_var_or_fn = true,
+        .keyword_export => {
+            expect_var_or_fn = true;
+            expect_fn = false;
+        },
         .keyword_inline, .keyword_noinline => expect_fn = true,
         else => p.tok_i -= 1,
+    }
+    if (!has_unsafe_prefix and p.eatToken(.keyword_unsafe) != null) {
+        expect_fn = true;
     }
     const opt_fn_proto = try p.parseFnProto();
     if (opt_fn_proto) |fn_proto| {
@@ -691,11 +697,7 @@ fn expectTopLevelDecl(p: *Parse) !?Node.Index {
         return error.ParseError;
     }
 
-    const thread_local_token = p.eatToken(.keyword_threadlocal);
     if (try p.parseGlobalVarDecl()) |var_decl| return var_decl;
-    if (thread_local_token != null) {
-        return p.fail(.expected_var_decl);
-    }
     if (expect_var_or_fn) {
         return p.fail(.expected_var_decl_or_fn);
     }
@@ -725,6 +727,15 @@ fn parseFnProto(p: *Parse) !?Node.Index {
     const addrspace_expr = try p.parseAddrSpace();
     const section_expr = try p.parseLinkSection();
     const callconv_expr = try p.parseCallconv();
+    if (p.eatToken(.keyword_region) != null) {
+        _ = try p.expectToken(.l_paren);
+        _ = try p.expectToken(.identifier);
+        while (p.eatToken(.comma) != null) {
+            if (p.tokenTag(p.tok_i) == .r_paren) break;
+            _ = try p.expectToken(.identifier);
+        }
+        _ = try p.expectToken(.r_paren);
+    }
     _ = p.eatToken(.bang);
 
     const return_type_expr = try p.parseTypeExpr();
@@ -805,10 +816,9 @@ fn setVarDeclInitExpr(p: *Parse, var_decl: Node.Index, init_expr: Node.OptionalI
 }
 
 /// Returns a `*_var_decl` node with its rhs (init expression) initialized to .none.
+/// Crust has immutable `const` bindings only — `var` does not exist.
 fn parseVarDeclProto(p: *Parse) !?Node.Index {
-    const mut_token = p.eatToken(.keyword_const) orelse
-        p.eatToken(.keyword_var) orelse
-        return null;
+    const mut_token = p.eatToken(.keyword_const) orelse return null;
 
     _ = try p.expectToken(.identifier);
     const opt_type_node = if (p.eatToken(.colon) == null) null else try p.expectTypeExpr();
@@ -967,22 +977,9 @@ fn expectStatement(p: *Parse, is_block_level: bool) Error!Node.Index {
     }
 
     switch (p.tokenTag(p.tok_i)) {
-        .keyword_nosuspend => {
-            return p.addNode(.{
-                .tag = .@"nosuspend",
-                .main_token = p.nextToken(),
-                .data = .{ .node = try p.expectBlockExprStatement() },
-            });
-        },
-        .keyword_suspend => {
-            const token = p.nextToken();
-            const block_expr = try p.expectBlockExprStatement();
-            return p.addNode(.{
-                .tag = .@"suspend",
-                .main_token = token,
-                .data = .{ .node = block_expr },
-            });
-        },
+        .keyword_region => return try p.expectRegionBlock(),
+        .keyword_scope => return try p.expectScopeBlock(),
+        .keyword_unsafe => return try p.expectUnsafeBlock(),
         .keyword_defer => if (is_block_level) return p.addNode(.{
             .tag = .@"defer",
             .main_token = p.nextToken(),
@@ -1448,23 +1445,6 @@ fn finishAssignExpr(p: *Parse, lhs: Node.Index) !Node.Index {
 
 fn assignOpNode(tok: Token.Tag) ?Node.Tag {
     return switch (tok) {
-        .asterisk_equal => .assign_mul,
-        .slash_equal => .assign_div,
-        .percent_equal => .assign_mod,
-        .plus_equal => .assign_add,
-        .minus_equal => .assign_sub,
-        .angle_bracket_angle_bracket_left_equal => .assign_shl,
-        .angle_bracket_angle_bracket_left_pipe_equal => .assign_shl_sat,
-        .angle_bracket_angle_bracket_right_equal => .assign_shr,
-        .ampersand_equal => .assign_bit_and,
-        .caret_equal => .assign_bit_xor,
-        .pipe_equal => .assign_bit_or,
-        .asterisk_percent_equal => .assign_mul_wrap,
-        .plus_percent_equal => .assign_add_wrap,
-        .minus_percent_equal => .assign_sub_wrap,
-        .asterisk_pipe_equal => .assign_mul_sat,
-        .plus_pipe_equal => .assign_add_sat,
-        .minus_pipe_equal => .assign_sub_sat,
         .equal => .assign,
         else => null,
     };
@@ -1634,6 +1614,17 @@ fn parseExprPrecedence(p: *Parse, min_prec: i32) Error!?Node.Index {
 }
 
 fn parsePrefixExpr(p: *Parse) Error!?Node.Index {
+    if (p.tokenTag(p.tok_i) == .keyword_freeze) {
+        const freeze_tok = p.nextToken();
+        _ = try p.expectToken(.l_paren);
+        const operand = try p.expectExpr();
+        _ = try p.expectToken(.r_paren);
+        return try p.addNode(.{
+            .tag = .freeze,
+            .main_token = freeze_tok,
+            .data = .{ .node = operand },
+        });
+    }
     const tag: Node.Tag = switch (p.tokenTag(p.tok_i)) {
         .bang => .bool_not,
         .minus => .negation,
@@ -1641,6 +1632,9 @@ fn parsePrefixExpr(p: *Parse) Error!?Node.Index {
         .minus_percent => .negation_wrap,
         .ampersand => .address_of,
         .keyword_try => .@"try",
+        .keyword_move => .move,
+        .keyword_spawn => .spawn,
+        .keyword_join => .join,
         else => return p.parsePrimaryExpr(),
     };
     return try p.addNode(.{
@@ -1661,20 +1655,27 @@ fn parseTypeExpr(p: *Parse) Error!?Node.Index {
             .main_token = p.nextToken(),
             .data = .{ .node = try p.expectTypeExpr() },
         }),
-        .keyword_anyframe => switch (p.tokenTag(p.tok_i + 1)) {
-            .arrow => return try p.addNode(.{
-                .tag = .anyframe_type,
-                .main_token = p.nextToken(),
-                .data = .{ .token_and_node = .{
-                    p.nextToken(),
-                    try p.expectTypeExpr(),
-                } },
-            }),
-            else => return try p.parseErrorUnionExpr(),
-        },
+        .keyword_unique => return try p.addNode(.{
+            .tag = .unique_type,
+            .main_token = p.nextToken(),
+            .data = .{ .node = try p.expectTypeExpr() },
+        }),
+        .keyword_frozen => return try p.addNode(.{
+            .tag = .frozen_type,
+            .main_token = p.nextToken(),
+            .data = .{ .node = try p.expectTypeExpr() },
+        }),
+        .ampersand => return try p.addNode(.{
+            .tag = .shared_ref_type,
+            .main_token = p.nextToken(),
+            .data = .{ .node = try p.expectTypeExpr() },
+        }),
         .asterisk => {
             const asterisk = p.nextToken();
             const mods = try p.parsePtrModifiers(.bit_align);
+            if (!mods.has_raw) {
+                try p.warnMsg(.{ .tag = .expected_raw_pointer, .token = asterisk });
+            }
             const elem_type = try p.expectTypeExpr();
             if (mods.bit_range_start != .none) {
                 return try p.addNode(.{
@@ -1720,20 +1721,23 @@ fn parseTypeExpr(p: *Parse) Error!?Node.Index {
                 const l_bracket = p.nextToken();
                 _ = p.nextToken();
                 var sentinel: ?Node.Index = null;
-                if (p.eatToken(.identifier)) |ident| {
+                if (p.tokenTag(p.tok_i) == .identifier) {
+                    const ident = p.tok_i;
                     const ident_start: usize = p.tokenStart(ident);
                     const next = ident_start + 1;
                     const continues_identifier = next < p.source.len and
                         (std.ascii.isAlphanumeric(p.source[next]) or p.source[next] == '_');
-                    const is_c = p.source[ident_start] == 'c' and !continues_identifier;
-                    if (!is_c) {
-                        p.tok_i -= 1;
+                    if (p.source[ident_start] == 'c' and !continues_identifier) {
+                        return p.failMsg(.{ .tag = .c_pointer_removed_in_crust, .token = l_bracket });
                     }
                 } else if (p.eatToken(.colon)) |_| {
                     sentinel = try p.expectExpr();
                 }
                 _ = try p.expectToken(.r_bracket);
                 const mods = try p.parsePtrModifiers(.byte_align);
+                if (!mods.has_raw) {
+                    try p.warnMsg(.{ .tag = .expected_raw_pointer, .token = l_bracket });
+                }
                 const elem_type = try p.expectTypeExpr();
                 if (sentinel == null and mods.addrspace_node == .none) {
                     return try p.addNode(.{
@@ -1778,6 +1782,9 @@ fn parseTypeExpr(p: *Parse) Error!?Node.Index {
                 _ = try p.expectToken(.r_bracket);
                 if (len_expr == null) {
                     const mods = try p.parsePtrModifiers(.byte_align);
+                    if (!mods.has_raw and mods.const_token != null) {
+                        try p.warnMsg(.{ .tag = .redundant_const_on_slice, .token = mods.const_token.? });
+                    }
                     const elem_type = try p.expectTypeExpr();
                     if (sentinel == null and mods.addrspace_node == .none) {
                         return try p.addNode(.{
@@ -1886,17 +1893,35 @@ fn parsePrimaryExpr(p: *Parse) !?Node.Index {
                 .data = .{ .node = try p.expectExpr() },
             });
         },
-        .keyword_nosuspend => {
+        .keyword_region => return try p.expectRegionBlock(),
+        .keyword_scope => return try p.expectScopeBlock(),
+        .keyword_unsafe => {
+            if (p.tokenTag(p.tok_i + 1) == .keyword_fn) {
+                p.tok_i += 1;
+                return (try p.parseFnProto()).?;
+            }
+            return try p.expectUnsafeBlock();
+        },
+        .keyword_with => {
+            const with_tok = p.nextToken();
+            _ = try p.expectToken(.l_paren);
+            const target = try p.expectExpr();
+            _ = try p.expectToken(.comma);
+            const updates = try p.expectExpr();
+            _ = p.eatToken(.comma);
+            _ = try p.expectToken(.r_paren);
             return try p.addNode(.{
-                .tag = .@"nosuspend",
-                .main_token = p.nextToken(),
-                .data = .{ .node = try p.expectExpr() },
+                .tag = .unique_update,
+                .main_token = with_tok,
+                .data = .{ .node_and_node = .{ target, updates } },
             });
         },
-        .keyword_resume => {
+        .keyword_tail => {
+            const tail_tok = p.nextToken();
+            _ = try p.expectToken(.keyword_return);
             return try p.addNode(.{
-                .tag = .@"resume",
-                .main_token = p.nextToken(),
+                .tag = .tail_return,
+                .main_token = tail_tok,
                 .data = .{ .node = try p.expectExpr() },
             });
         },
@@ -2215,11 +2240,6 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
             .main_token = p.nextToken(),
             .data = undefined,
         }),
-        .keyword_anyframe => return try p.addNode(.{
-            .tag = .anyframe_literal,
-            .main_token = p.nextToken(),
-            .data = undefined,
-        }),
         .string_literal => {
             const main_token = p.nextToken();
             return try p.addNode(.{
@@ -2230,6 +2250,13 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
         },
 
         .builtin => return try p.expectBuiltinCall(),
+        .keyword_unsafe => {
+            if (p.tokenTag(p.tok_i + 1) == .keyword_fn) {
+                p.tok_i += 1;
+                return (try p.parseFnProto()).?;
+            }
+            return try p.expectUnsafeBlock();
+        },
         .keyword_fn => return (try p.parseFnProto()).?,
         .keyword_if => return try p.expectIf(expectTypeExpr),
         .keyword_switch => return try p.expectSwitchExpr(false),
@@ -2682,11 +2709,46 @@ fn expectFieldInit(p: *Parse) !Node.Index {
 }
 
 fn parseWhileContinueExpr(p: *Parse) !?Node.Index {
-    _ = p.eatToken(.colon) orelse return null;
-    _ = try p.expectToken(.l_paren);
-    const node = try p.parseAssignExpr() orelse return p.fail(.expected_expr_or_assignment);
-    _ = try p.expectToken(.r_paren);
-    return node;
+    if (p.tokenTag(p.tok_i) == .colon) {
+        return p.fail(.while_continue_expr_removed);
+    }
+    return null;
+}
+
+fn expectRegionBlock(p: *Parse) Error!Node.Index {
+    const region_tok = p.assertToken(.keyword_region);
+    _ = try p.expectToken(.identifier);
+    const block_node = try p.parseBlock() orelse return p.fail(.expected_block);
+    return p.addNode(.{
+        .tag = .region_block,
+        .main_token = region_tok,
+        .data = .{ .node = block_node },
+    });
+}
+
+fn expectScopeBlock(p: *Parse) Error!Node.Index {
+    const scope_tok = p.assertToken(.keyword_scope);
+    const opt_io: Node.OptionalIndex = if (p.eatToken(.l_paren) != null) blk: {
+        const io_expr = try p.expectExpr();
+        _ = try p.expectToken(.r_paren);
+        break :blk io_expr.toOptional();
+    } else .none;
+    const block_node = try p.parseBlock() orelse return p.fail(.expected_block);
+    return p.addNode(.{
+        .tag = .scope_block,
+        .main_token = scope_tok,
+        .data = .{ .opt_node_and_node = .{ opt_io, block_node } },
+    });
+}
+
+fn expectUnsafeBlock(p: *Parse) Error!Node.Index {
+    const unsafe_tok = p.assertToken(.keyword_unsafe);
+    const block_node = try p.parseBlockExpr() orelse return p.fail(.expected_block);
+    return p.addNode(.{
+        .tag = .unsafe_block,
+        .main_token = unsafe_tok,
+        .data = .{ .node = block_node },
+    });
 }
 
 fn parseLinkSection(p: *Parse) !?Node.Index {
@@ -2826,6 +2888,8 @@ const PtrModifiers = struct {
     addrspace_node: Node.OptionalIndex,
     bit_range_start: Node.OptionalIndex,
     bit_range_end: Node.OptionalIndex,
+    has_raw: bool = false,
+    const_token: ?TokenIndex = null,
 };
 
 fn parsePtrModifiers(p: *Parse, align_type: enum { bit_align, byte_align }) !PtrModifiers {
@@ -2862,8 +2926,15 @@ fn parsePtrModifiers(p: *Parse, align_type: enum { bit_align, byte_align }) !Ptr
                 }
                 result.addrspace_node = .fromOptional(try p.parseAddrSpace());
             },
+            .keyword_raw => {
+                result.has_raw = true;
+                p.tok_i += 1;
+            },
+            .keyword_const => {
+                result.const_token = p.tok_i;
+                p.tok_i += 1;
+            },
             .keyword_allowzero,
-            .keyword_const,
             .keyword_volatile,
             => p.tok_i += 1,
             else => return result,

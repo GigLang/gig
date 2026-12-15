@@ -14,7 +14,6 @@ pub const Token = struct {
         .{ "align", .keyword_align },
         .{ "allowzero", .keyword_allowzero },
         .{ "and", .keyword_and },
-        .{ "anyframe", .keyword_anyframe },
         .{ "anytype", .keyword_anytype },
         .{ "asm", .keyword_asm },
         .{ "break", .keyword_break },
@@ -32,30 +31,37 @@ pub const Token = struct {
         .{ "extern", .keyword_extern },
         .{ "fn", .keyword_fn },
         .{ "for", .keyword_for },
+        .{ "freeze", .keyword_freeze },
+        .{ "frozen", .keyword_frozen },
         .{ "if", .keyword_if },
         .{ "inline", .keyword_inline },
+        .{ "join", .keyword_join },
+        .{ "linksection", .keyword_linksection },
+        .{ "move", .keyword_move },
         .{ "noalias", .keyword_noalias },
         .{ "noinline", .keyword_noinline },
-        .{ "nosuspend", .keyword_nosuspend },
         .{ "opaque", .keyword_opaque },
         .{ "or", .keyword_or },
         .{ "orelse", .keyword_orelse },
         .{ "packed", .keyword_packed },
         .{ "pub", .keyword_pub },
-        .{ "resume", .keyword_resume },
+        .{ "raw", .keyword_raw },
+        .{ "region", .keyword_region },
         .{ "return", .keyword_return },
-        .{ "linksection", .keyword_linksection },
+        .{ "scope", .keyword_scope },
+        .{ "spawn", .keyword_spawn },
         .{ "struct", .keyword_struct },
-        .{ "suspend", .keyword_suspend },
         .{ "switch", .keyword_switch },
+        .{ "tail", .keyword_tail },
         .{ "test", .keyword_test },
-        .{ "threadlocal", .keyword_threadlocal },
         .{ "try", .keyword_try },
         .{ "union", .keyword_union },
+        .{ "unique", .keyword_unique },
         .{ "unreachable", .keyword_unreachable },
-        .{ "var", .keyword_var },
+        .{ "unsafe", .keyword_unsafe },
         .{ "volatile", .keyword_volatile },
         .{ "while", .keyword_while },
+        .{ "with", .keyword_with },
     });
 
     pub fn getKeyword(bytes: []const u8) ?Tag {
@@ -73,7 +79,6 @@ pub const Token = struct {
         bang,
         pipe,
         pipe_pipe,
-        pipe_equal,
         equal,
         equal_equal,
         equal_angle_bracket_right,
@@ -82,7 +87,6 @@ pub const Token = struct {
         r_paren,
         semicolon,
         percent,
-        percent_equal,
         l_brace,
         r_brace,
         l_bracket,
@@ -92,44 +96,29 @@ pub const Token = struct {
         ellipsis2,
         ellipsis3,
         caret,
-        caret_equal,
         plus,
         plus_plus,
-        plus_equal,
         plus_percent,
-        plus_percent_equal,
         plus_pipe,
-        plus_pipe_equal,
         minus,
-        minus_equal,
         minus_percent,
-        minus_percent_equal,
         minus_pipe,
-        minus_pipe_equal,
         asterisk,
-        asterisk_equal,
         asterisk_percent,
-        asterisk_percent_equal,
         asterisk_pipe,
-        asterisk_pipe_equal,
         arrow,
         colon,
         slash,
-        slash_equal,
         comma,
         ampersand,
-        ampersand_equal,
         question_mark,
         angle_bracket_left,
         angle_bracket_left_equal,
         angle_bracket_angle_bracket_left,
-        angle_bracket_angle_bracket_left_equal,
         angle_bracket_angle_bracket_left_pipe,
-        angle_bracket_angle_bracket_left_pipe_equal,
         angle_bracket_right,
         angle_bracket_right_equal,
         angle_bracket_angle_bracket_right,
-        angle_bracket_angle_bracket_right_equal,
         tilde,
         number_literal,
         doc_comment,
@@ -138,7 +127,6 @@ pub const Token = struct {
         keyword_align,
         keyword_allowzero,
         keyword_and,
-        keyword_anyframe,
         keyword_anytype,
         keyword_asm,
         keyword_break,
@@ -156,30 +144,37 @@ pub const Token = struct {
         keyword_extern,
         keyword_fn,
         keyword_for,
+        keyword_freeze,
+        keyword_frozen,
         keyword_if,
         keyword_inline,
+        keyword_join,
+        keyword_linksection,
+        keyword_move,
         keyword_noalias,
         keyword_noinline,
-        keyword_nosuspend,
         keyword_opaque,
         keyword_or,
         keyword_orelse,
         keyword_packed,
         keyword_pub,
-        keyword_resume,
+        keyword_raw,
+        keyword_region,
         keyword_return,
-        keyword_linksection,
+        keyword_scope,
+        keyword_spawn,
         keyword_struct,
-        keyword_suspend,
         keyword_switch,
+        keyword_tail,
         keyword_test,
-        keyword_threadlocal,
         keyword_try,
         keyword_union,
+        keyword_unique,
         keyword_unreachable,
-        keyword_var,
+        keyword_unsafe,
         keyword_volatile,
         keyword_while,
+        keyword_with,
 
         pub fn lexeme(tag: Tag) ?[]const u8 {
             return switch (tag) {
@@ -198,7 +193,6 @@ pub const Token = struct {
                 .bang => "!",
                 .pipe => "|",
                 .pipe_pipe => "||",
-                .pipe_equal => "|=",
                 .equal => "=",
                 .equal_equal => "==",
                 .equal_angle_bracket_right => "=>",
@@ -207,7 +201,6 @@ pub const Token = struct {
                 .r_paren => ")",
                 .semicolon => ";",
                 .percent => "%",
-                .percent_equal => "%=",
                 .l_brace => "{",
                 .r_brace => "}",
                 .l_bracket => "[",
@@ -217,50 +210,34 @@ pub const Token = struct {
                 .ellipsis2 => "..",
                 .ellipsis3 => "...",
                 .caret => "^",
-                .caret_equal => "^=",
                 .plus => "+",
                 .plus_plus => "++",
-                .plus_equal => "+=",
                 .plus_percent => "+%",
-                .plus_percent_equal => "+%=",
                 .plus_pipe => "+|",
-                .plus_pipe_equal => "+|=",
                 .minus => "-",
-                .minus_equal => "-=",
                 .minus_percent => "-%",
-                .minus_percent_equal => "-%=",
                 .minus_pipe => "-|",
-                .minus_pipe_equal => "-|=",
                 .asterisk => "*",
-                .asterisk_equal => "*=",
                 .asterisk_percent => "*%",
-                .asterisk_percent_equal => "*%=",
                 .asterisk_pipe => "*|",
-                .asterisk_pipe_equal => "*|=",
                 .arrow => "->",
                 .colon => ":",
                 .slash => "/",
-                .slash_equal => "/=",
                 .comma => ",",
                 .ampersand => "&",
-                .ampersand_equal => "&=",
                 .question_mark => "?",
                 .angle_bracket_left => "<",
                 .angle_bracket_left_equal => "<=",
                 .angle_bracket_angle_bracket_left => "<<",
-                .angle_bracket_angle_bracket_left_equal => "<<=",
                 .angle_bracket_angle_bracket_left_pipe => "<<|",
-                .angle_bracket_angle_bracket_left_pipe_equal => "<<|=",
                 .angle_bracket_right => ">",
                 .angle_bracket_right_equal => ">=",
                 .angle_bracket_angle_bracket_right => ">>",
-                .angle_bracket_angle_bracket_right_equal => ">>=",
                 .tilde => "~",
                 .keyword_addrspace => "addrspace",
                 .keyword_align => "align",
                 .keyword_allowzero => "allowzero",
                 .keyword_and => "and",
-                .keyword_anyframe => "anyframe",
                 .keyword_anytype => "anytype",
                 .keyword_asm => "asm",
                 .keyword_break => "break",
@@ -278,30 +255,37 @@ pub const Token = struct {
                 .keyword_extern => "extern",
                 .keyword_fn => "fn",
                 .keyword_for => "for",
+                .keyword_freeze => "freeze",
+                .keyword_frozen => "frozen",
                 .keyword_if => "if",
                 .keyword_inline => "inline",
+                .keyword_join => "join",
+                .keyword_linksection => "linksection",
+                .keyword_move => "move",
                 .keyword_noalias => "noalias",
                 .keyword_noinline => "noinline",
-                .keyword_nosuspend => "nosuspend",
                 .keyword_opaque => "opaque",
                 .keyword_or => "or",
                 .keyword_orelse => "orelse",
                 .keyword_packed => "packed",
                 .keyword_pub => "pub",
-                .keyword_resume => "resume",
+                .keyword_raw => "raw",
+                .keyword_region => "region",
                 .keyword_return => "return",
-                .keyword_linksection => "linksection",
+                .keyword_scope => "scope",
+                .keyword_spawn => "spawn",
                 .keyword_struct => "struct",
-                .keyword_suspend => "suspend",
                 .keyword_switch => "switch",
+                .keyword_tail => "tail",
                 .keyword_test => "test",
-                .keyword_threadlocal => "threadlocal",
                 .keyword_try => "try",
                 .keyword_union => "union",
+                .keyword_unique => "unique",
                 .keyword_unreachable => "unreachable",
-                .keyword_var => "var",
+                .keyword_unsafe => "unsafe",
                 .keyword_volatile => "volatile",
                 .keyword_while => "while",
+                .keyword_with => "with",
             };
         }
 
@@ -354,11 +338,7 @@ pub const Tokenizer = struct {
         bang,
         pipe,
         minus,
-        minus_percent,
-        minus_pipe,
         asterisk,
-        asterisk_percent,
-        asterisk_pipe,
         slash,
         line_comment_start,
         line_comment,
@@ -369,17 +349,10 @@ pub const Tokenizer = struct {
         int_period,
         float,
         float_exponent,
-        ampersand,
-        caret,
-        percent,
         plus,
-        plus_percent,
-        plus_pipe,
         angle_bracket_left,
         angle_bracket_angle_bracket_left,
-        angle_bracket_angle_bracket_left_pipe,
         angle_bracket_right,
-        angle_bracket_angle_bracket_right,
         period,
         period_2,
         saw_at_sign,
@@ -464,12 +437,18 @@ pub const Tokenizer = struct {
                     result.tag = .colon;
                     self.index += 1;
                 },
-                '%' => continue :state .percent,
+                '%' => {
+                    result.tag = .percent;
+                    self.index += 1;
+                },
                 '*' => continue :state .asterisk,
                 '+' => continue :state .plus,
                 '<' => continue :state .angle_bracket_left,
                 '>' => continue :state .angle_bracket_right,
-                '^' => continue :state .caret,
+                '^' => {
+                    result.tag = .caret;
+                    self.index += 1;
+                },
                 '\\' => {
                     result.tag = .multiline_string_literal_line;
                     continue :state .backslash;
@@ -489,7 +468,10 @@ pub const Tokenizer = struct {
                 '.' => continue :state .period,
                 '-' => continue :state .minus,
                 '/' => continue :state .slash,
-                '&' => continue :state .ampersand,
+                '&' => {
+                    result.tag = .ampersand;
+                    self.index += 1;
+                },
                 '0'...'9' => {
                     result.tag = .number_literal;
                     self.index += 1;
@@ -546,110 +528,37 @@ pub const Tokenizer = struct {
                 }
             },
 
-            .ampersand => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .ampersand_equal;
-                        self.index += 1;
-                    },
-                    else => result.tag = .ampersand,
-                }
-            },
-
             .asterisk => {
                 self.index += 1;
                 switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .asterisk_equal;
+                    '%' => {
+                        result.tag = .asterisk_percent;
                         self.index += 1;
                     },
-                    '%' => continue :state .asterisk_percent,
-                    '|' => continue :state .asterisk_pipe,
+                    '|' => {
+                        result.tag = .asterisk_pipe;
+                        self.index += 1;
+                    },
                     else => result.tag = .asterisk,
-                }
-            },
-
-            .asterisk_percent => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .asterisk_percent_equal;
-                        self.index += 1;
-                    },
-                    else => result.tag = .asterisk_percent,
-                }
-            },
-
-            .asterisk_pipe => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .asterisk_pipe_equal;
-                        self.index += 1;
-                    },
-                    else => result.tag = .asterisk_pipe,
-                }
-            },
-
-            .percent => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .percent_equal;
-                        self.index += 1;
-                    },
-                    else => result.tag = .percent,
                 }
             },
 
             .plus => {
                 self.index += 1;
                 switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .plus_equal;
-                        self.index += 1;
-                    },
                     '+' => {
                         result.tag = .plus_plus;
                         self.index += 1;
                     },
-                    '%' => continue :state .plus_percent,
-                    '|' => continue :state .plus_pipe,
+                    '%' => {
+                        result.tag = .plus_percent;
+                        self.index += 1;
+                    },
+                    '|' => {
+                        result.tag = .plus_pipe;
+                        self.index += 1;
+                    },
                     else => result.tag = .plus,
-                }
-            },
-
-            .plus_percent => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .plus_percent_equal;
-                        self.index += 1;
-                    },
-                    else => result.tag = .plus_percent,
-                }
-            },
-
-            .plus_pipe => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .plus_pipe_equal;
-                        self.index += 1;
-                    },
-                    else => result.tag = .plus_pipe,
-                }
-            },
-
-            .caret => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .caret_equal;
-                        self.index += 1;
-                    },
-                    else => result.tag = .caret,
                 }
             },
 
@@ -779,10 +688,6 @@ pub const Tokenizer = struct {
             .pipe => {
                 self.index += 1;
                 switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .pipe_equal;
-                        self.index += 1;
-                    },
                     '|' => {
                         result.tag = .pipe_pipe;
                         self.index += 1;
@@ -813,34 +718,15 @@ pub const Tokenizer = struct {
                         result.tag = .arrow;
                         self.index += 1;
                     },
-                    '=' => {
-                        result.tag = .minus_equal;
+                    '%' => {
+                        result.tag = .minus_percent;
                         self.index += 1;
                     },
-                    '%' => continue :state .minus_percent,
-                    '|' => continue :state .minus_pipe,
+                    '|' => {
+                        result.tag = .minus_pipe;
+                        self.index += 1;
+                    },
                     else => result.tag = .minus,
-                }
-            },
-
-            .minus_percent => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .minus_percent_equal;
-                        self.index += 1;
-                    },
-                    else => result.tag = .minus_percent,
-                }
-            },
-            .minus_pipe => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .minus_pipe_equal;
-                        self.index += 1;
-                    },
-                    else => result.tag = .minus_pipe,
                 }
             },
 
@@ -859,46 +745,26 @@ pub const Tokenizer = struct {
             .angle_bracket_angle_bracket_left => {
                 self.index += 1;
                 switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .angle_bracket_angle_bracket_left_equal;
+                    '|' => {
+                        result.tag = .angle_bracket_angle_bracket_left_pipe;
                         self.index += 1;
                     },
-                    '|' => continue :state .angle_bracket_angle_bracket_left_pipe,
                     else => result.tag = .angle_bracket_angle_bracket_left,
-                }
-            },
-
-            .angle_bracket_angle_bracket_left_pipe => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .angle_bracket_angle_bracket_left_pipe_equal;
-                        self.index += 1;
-                    },
-                    else => result.tag = .angle_bracket_angle_bracket_left_pipe,
                 }
             },
 
             .angle_bracket_right => {
                 self.index += 1;
                 switch (self.buffer[self.index]) {
-                    '>' => continue :state .angle_bracket_angle_bracket_right,
+                    '>' => {
+                        result.tag = .angle_bracket_angle_bracket_right;
+                        self.index += 1;
+                    },
                     '=' => {
                         result.tag = .angle_bracket_right_equal;
                         self.index += 1;
                     },
                     else => result.tag = .angle_bracket_right,
-                }
-            },
-
-            .angle_bracket_angle_bracket_right => {
-                self.index += 1;
-                switch (self.buffer[self.index]) {
-                    '=' => {
-                        result.tag = .angle_bracket_angle_bracket_right_equal;
-                        self.index += 1;
-                    },
-                    else => result.tag = .angle_bracket_angle_bracket_right,
                 }
             },
 
@@ -929,10 +795,6 @@ pub const Tokenizer = struct {
                 self.index += 1;
                 switch (self.buffer[self.index]) {
                     '/' => continue :state .line_comment_start,
-                    '=' => {
-                        result.tag = .slash_equal;
-                        self.index += 1;
-                    },
                     else => result.tag = .slash,
                 }
             },
