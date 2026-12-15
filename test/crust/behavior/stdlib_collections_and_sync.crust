@@ -1,0 +1,77 @@
+// EXPECT-STDOUT: stdlib-ok
+const std = @import("std");
+
+const Counter = struct {
+    value: u64,
+};
+
+fn pushRange(list: unique std.ArrayList(u64), cur: u64, limit: u64) !unique std.ArrayList(u64) {
+    if (cur >= limit) return move list;
+    const next = try list.append(cur * 10);
+    tail return pushRange(move next, cur + 1, limit);
+}
+
+pub fn main() !void {
+    const alloc = std.heap.page_allocator;
+
+    // 1. Safe affine OwnedBox + consume-and-return updates
+    const b0 = try alloc.create(u64, 10);
+    const b1 = b0.set(42);
+    std.debug.assert(b1.get() == 42);
+    alloc.destroy(u64, move b1);
+
+    // 2. Safe affine OwnedSlice + realloc consuming old slice
+    const s0 = try alloc.alloc(u32, 4, 7);
+    const s1 = s0.set(2, 99);
+    const s2 = try alloc.realloc(u32, move s1, 8, 1);
+    std.debug.assert(s2.get(0) == 7);
+    std.debug.assert(s2.get(2) == 99);
+    std.debug.assert(s2.get(7) == 1);
+    alloc.free(u32, move s2);
+
+    // 3. Pure consume-and-return ArrayList(u64) with tail recursion + growth
+    const l0 = std.ArrayList(u64).init(alloc);
+    const l1 = try pushRange(move l0, 0, 20);
+    std.debug.assert(l1.len == 20);
+    std.debug.assert(l1.get(0) == 0);
+    std.debug.assert(l1.get(19) == 190);
+    const l2, const popped = l1.pop();
+    std.debug.assert(popped.? == 190);
+    std.debug.assert(l2.len == 19);
+    const slice_view = l2.items();
+    std.debug.assert(slice_view.len == 19);
+    std.debug.assert(slice_view[5] == 50);
+    l2.deinit();
+
+    // 4. Pure consume-and-return HashMap([]u8, u64)
+    const m0 = std.HashMap([]u8, u64).init(alloc);
+    const m1 = try m0.put("alpha", 11);
+    const m2 = try m1.put("beta", 22);
+    const m3 = try m2.put("gamma", 33);
+    const m4 = try m3.put("beta", 220);
+    std.debug.assert(m4.len() == 3);
+    std.debug.assert(m4.get("alpha").? == 11);
+    std.debug.assert(m4.get("beta").? == 220);
+    std.debug.assert(m4.get("gamma").? == 33);
+    std.debug.assert(m4.get("missing") == null);
+    const m5, const removed = m4.remove("alpha");
+    std.debug.assert(removed.? == 11);
+    std.debug.assert(m5.len() == 2);
+    std.debug.assert(m5.get("alpha") == null);
+    m5.deinit();
+
+    // 5. Linear take-and-return Mutex(Counter) (zero &mut, zero var!)
+    const init_counter: unique Counter = .{ .value = 100 };
+    const mtx = try std.sync.Mutex(Counter).init(alloc, move init_counter);
+    const tok, const c0 = mtx.acquire();
+    const next_counter_val = c0.value + 23;
+    const c1 = with(move c0, .{ .value = next_counter_val });
+    mtx.release(move tok, move c1);
+
+    const tok2, const c2 = mtx.acquire();
+    std.debug.assert(c2.value == 123);
+    mtx.release(move tok2, move c2);
+    mtx.deinit();
+
+    std.debug.writeStdout("stdlib-ok\n");
+}

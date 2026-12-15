@@ -1,0 +1,76 @@
+//! Pure-Crust linear take-and-return synchronization primitives (`Mutex(T)`).
+//!
+//! Because Crust has zero `&mut` and zero `var`, `Mutex(T).acquire` moves the
+//! protected `unique T` value OUT along with an affine `unique LockToken(T)`.
+//! The caller updates `unique T` via pure consume-and-return and moves BOTH
+//! the token and the updated `unique T` back into `release` — making double-
+//! release and unlocked access compile errors!
+
+const mem = @import("mem.crust");
+
+pub fn LockToken(comptime T: type) type {
+    return struct {
+        _phantom: usize,
+        pub const Payload = T;
+    };
+}
+
+pub fn Mutex(comptime T: type) type {
+    return struct {
+        alloc: mem.Allocator,
+        cell: *raw Cell,
+
+        const Self = @This();
+
+        const Cell = struct {
+            locked: u32,
+            value: unique T,
+        };
+
+        pub fn init(allocator: mem.Allocator, initial: unique T) mem.Allocator.Error!unique Self {
+            return unsafe blk: {
+                const raw_bytes = try allocator.vtable.allocBytes(allocator.ptr, @sizeOf(Cell), @alignOf(Cell));
+                const cell: *raw Cell = @ptrCast(@alignCast(raw_bytes));
+                cell.* = .{
+                    .locked = 0,
+                    .value = initial,
+                };
+                break :blk .{ .alloc = allocator, .cell = cell };
+            };
+        }
+
+        pub fn deinit(m: unique Self) void {
+            unsafe {
+                const raw_bytes: [*]raw u8 = @ptrCast(m.cell);
+                m.alloc.vtable.freeBytes(m.alloc.ptr, raw_bytes, @sizeOf(Cell));
+            }
+        }
+
+        /// Acquires exclusive ownership of the protected value and returns an
+        /// affine `(unique LockToken(T), unique T)` pair.
+        pub fn acquire(m: &Self) struct { unique LockToken(T), unique T } {
+            unsafe {
+                spinLock(&m.cell.locked);
+                const tok: unique LockToken(T) = .{ ._phantom = @intFromPtr(m.cell) };
+                return .{ move tok, move m.cell.value };
+            }
+        }
+
+        /// Consumes both `unique LockToken(T)` and the updated `unique T`,
+        /// writing the new value back and releasing the lock atomically.
+        pub fn release(m: &Self, tok: unique LockToken(T), updated: unique T) void {
+            unsafe {
+                if (tok._phantom != @intFromPtr(m.cell)) {
+                    @panic("LockToken does not match Mutex");
+                }
+                m.cell.value = move updated;
+                @atomicStore(u32, &m.cell.locked, 0, .release);
+            }
+        }
+
+        unsafe fn spinLock(flag: *raw u32) void {
+            if (@cmpxchgStrong(u32, flag, 0, 1, .acquire, .monotonic) == null) return;
+            tail return spinLock(flag);
+        }
+    };
+}

@@ -1,0 +1,53 @@
+// EXPECT-STDOUT: io-scope-ok
+const std = @import("std");
+
+fn worker(io: std.Io, base: u64) std.Io.Cancelable!u64 {
+    try io.yield();
+    try io.checkCancel();
+    return base * 3;
+}
+
+pub fn main() !void {
+    const fb = std.Io.FiberBackend.init();
+    defer fb.deinit();
+    const io = fb.io();
+
+    // Run two concurrent tasks inside a lexical `scope` sharing `io`.
+    const total = blk: {
+        scope(io) {
+            const t1 = spawn worker(io, 10);
+            const t2 = spawn worker(io, 4);
+            const a = try join t1;
+            const b = try join t2;
+            break :blk a + b;
+        }
+    };
+    std.debug.assert(total == 42);
+    std.debug.assert(fb.yieldCount() == 2);
+
+    // Cooperative cancellation & CancelProtection check:
+    io.requestCancel();
+    std.debug.assert(io.isCanceled());
+
+    // While cancel protection is `.blocked`, checkCancel succeeds.
+    const prev = io.swapCancelProtection(.blocked);
+    std.debug.assert(prev == .unblocked);
+    try io.checkCancel();
+
+    // Restoring `.unblocked` immediately delivers `error.Canceled`.
+    _ = io.swapCancelProtection(.unblocked);
+    const canceled_seen = blk: {
+        io.checkCancel() catch |err| {
+            std.debug.assert(err == error.Canceled);
+            break :blk true;
+        };
+        break :blk false;
+    };
+    std.debug.assert(canceled_seen);
+
+    // Threaded backend implements the exact same `std.Io` capability interface.
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    const tio = th.io();
+    _ = try tio.write(1, "io-scope-ok\n");
+}
