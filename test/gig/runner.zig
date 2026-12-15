@@ -267,6 +267,26 @@ fn runBehaviorTest(
         return true;
     }
 
+    // `// MODE: test-std <filter>`: runs the `test` blocks that live in the library itself, i.e. `gig test
+    // --test-filter <filter> lib/std/std.gig`. The file only names the modules whose tests it stands for.
+    if (mem.indexOf(u8, source, "// MODE: test-std ")) |at| {
+        const rest = source[at + "// MODE: test-std ".len ..];
+        const filter = mem.trim(u8, rest[0 .. mem.indexOfScalar(u8, rest, '\n') orelse rest.len], " \t\r");
+        const std_root = try std.fmt.allocPrint(arena, "{s}/std/std.gig", .{lib_dir});
+        const test_cache = try std.fmt.allocPrint(arena, "{s}/test-cache-{s}", .{ tmp_dir_path, std.fs.path.basename(rel_path) });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ gig_exe, "test", "--test-filter", filter, "--zig-lib-dir", lib_dir, "--cache-dir", test_cache, std_root },
+            .stdout_limit = .limited(1024 * 1024),
+            .stderr_limit = .limited(1024 * 1024),
+        });
+        if (!termIsZero(res.term)) {
+            std.debug.print("FAIL [test-std] {s}: `gig test --test-filter {s}` failed:\n{s}{s}\n", .{ rel_path, filter, res.stdout, res.stderr });
+            return false;
+        }
+        std.debug.print("PASS [test-std] {s}\n", .{rel_path});
+        return true;
+    }
+
     // `// MODE: test`: the file's `test` blocks are run by `gig test` and must all pass;
     // `// MODE: test-fail` expects `gig test` to report a failure (a guard for the test runner itself).
     const wants_test_pass = mem.indexOf(u8, source, "// MODE: test\n") != null;
