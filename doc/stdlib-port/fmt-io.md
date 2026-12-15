@@ -9,6 +9,7 @@ Batch: output and formatting. Branch `worktree-agent-a6f776942f84566e3`. Files:
 | `lib/std/fmt.gig` | format-string language (comptime parser), `bufPrint`, `allocPrint`, `count`, `parseInt`, hex helpers, `alt`, `fmtSliceHex*`, `fmtIntSize*` |
 | `lib/std/fmt/float.gig` | shortest float digits (Burger-Dybvig on a 40-limb bignum), decimal/scientific layout |
 | `lib/std/fmt/comptime_print.gig` | `comptimePrint`: a pure-comptime twin of `printValue` |
+| `lib/std/fmt/parse_float.gig` | `parseFloat` for `f16`/`f32`/`f64` (decimal, hex, inf, nan), exact rounding |
 | `lib/std/debug.gig` | `print` |
 | `lib/std/testing.gig` | `expectFmt`; every failure message now shows the values with `{any}` |
 
@@ -104,6 +105,7 @@ A custom sink (a hasher, a checksum, a line counter) is a struct that owns its s
 | `fmt.gig` | `fmt.zig` (1580) | `Alignment`, `Case`, `Options`, `Number`, `Specifier`, `Placeholder`, `bufPrint`, `count`, `allocPrint`, `comptimePrint`, `printInt`, `digits2`, `parseInt`/`parseUnsigned`/`parseIntWithGenericCharacter`/`parseIntSizeSuffix`, `charToDigit`/`digitToChar`, `bytesToHex`/`hexToBytes`/`hex`/`hex_charset`, `Alt`/`alt`, `fmtSliceHexLower/Upper`, `fmtIntSizeDec/Bin`, `fieldIndex` | `Parser`/`ArgState` are replaced by pure comptime scanners; `bufPrint` returns `struct { [N]u8, usize }`; `printInt` and `hexToBytes` the same; `allocPrint` returns `unique OwnedSlice(u8)`; `bufPrintSentinel`/`allocPrintSentinel` not provided | `fmt.test.*`: the `test` blocks of `fmt.zig` (escaped braces, int, optional, error, padded, array, slice, struct, enum, non-exhaustive enum, union, float.*, positional, padding, named/runtime width and precision, recursive format, vector, enum literal, type, null, parseInt/parseUnsigned/parseIntSizeSuffix, bytesToHex/hexToBytes/hex, alt) and more |
 | `fmt/float.gig` | `fmt/float.zig` (1695) | `render`, `bufferSize`, `FloatDecimal`, scientific/decimal layout, rounding to a precision, the f32/f64 check tables of Zig's own test | Ryu and its 100 KB of tables replaced by Burger-Dybvig free-format printing on a fixed 40-limb bignum (only `u64` arithmetic); `render` returns the text in an array (`Rendered(T)`); `{E}`/`INF`/`NAN` honour the case | `fmt.float.test.format f32`, `format f64`, `float.*` in `fmt.gig` |
 | `fmt/comptime_print.gig` | `fmt.comptimePrint` | the same format strings and types at comptime, floats included (shortest digits with `comptime_int`) | returns a comptime `[]u8`; `{f}`, `{*}`, `{B}`, pointers and hex floats are errors | `fmt.comptime_print.test.*` |
+| `fmt/parse_float.gig` | `fmt/parse_float.zig` and `parse_float/*` (~1500 lines) | `parseFloat(T, s)`, `ParseFloatError`: decimal with up to 768 significant digits, hex floats, `inf`/`infinity`/`nan`, Zig's underscore rule, round to nearest even, subnormals, overflow | Eisel-Lemire and the fast path are replaced by one exact route on a 128-limb big integer (`u128` at most); `f80`/`f128` unsupported | `fmt.parse_float.test.*`: Zig's `parseFloat`, `nan and inf`, `largest normals`, `hex.*` cases, ties and edge cases of rounding, 1200 pseudo-random print-then-parse round trips |
 | `debug.gig` | `debug.print` | `print(fmt, args)` to stderr through a 512-byte buffer | does not lock stderr | `fmt_api.gig` |
 | `testing.gig` | `testing.zig` | `expectFmt`; diagnostics with the values for `expectEqual`, `expectEqualSlices` (first difference), `expectEqualStrings` (first difference), `expectError`, `expectApprox*`, `expectStringStartsWith/EndsWith` | `expectEqual` keeps its structural comparison | `test/gig/stdlib/testing_module.gig` and every other `expectFmt` |
 
@@ -115,8 +117,7 @@ A custom sink (a hasher, a checksum, a line counter) is a struct that owns its s
 | `Writer.hashed`, `Hashed`, `Hashing` | ~130 | a hash sink is a custom sink (recipe above) once `std.hash`/`std.crypto` exist | DEPENDS (hash/crypto batches) |
 | `Writer.sendFile*`, `Reader.Limited`, `Reader.hashed`, `streamExactPreserve`, `takeStructPointer`/`peekStructPointer`, `takeStruct`, `writeStruct`, `writeSliceEndian`, `writeSliceSwap`, `fromArrayList`/`toArrayList`, `File.Reader/Writer` | ~500 | need `std.Io.File`, `Limit`, pointer-to-bytes reinterpretation (`@ptrCast` to packed structs in safe code) or `ArrayList(u8)` interop | DEPENDS (fs/Io.File batch) / EFFORT |
 | `Reader.readSliceAll/readSliceShort/readVec/appendExact/appendRemaining*` | ~250 | mutable output slices; use `readAllocAll`, `allocRemaining` or `stream` into a `Writer` | WALL-LANGUAGE |
-| `fmt.parseFloat` and `fmt/parse_float/*` | ~1500 | EFFORT: a correct decimal-to-binary converter needs the same bignum as `fmt/float.gig`; nothing blocks it. The float tests that round-trip through `parseFloat` compare the text only | EFFORT |
-| `{x}` on `f80`/`f128`, all of `f80`/`f128` formatting | ~100 | the compiler has no `f80`/`f128` arithmetic and `compiler_rt` no soft float; `f80`/`f128` values print as `(f80)` | WALL-COMPILER |
+| `{x}` on `f80`/`f128`, all of `f80`/`f128` formatting | ~100 | the compiler has no `f80`/`f128` arithmetic and `compiler_rt` no soft float; `f80`/`f128` values print as `(f80)` and `parseFloat` of them is a compile error | WALL-COMPILER |
 | `{f}`-style `Alt`'s generic `Formatter` of old `std.fmt` (`fmtSliceEscapeLower/Upper`, `fmtId`, `fmtDuration`, ...) | ~300 | removed from Zig's `fmt.zig`; `fmtId`/`stringEscape` belong to `std.zig` | OUT-OF-SCOPE |
 | `fmt.bufPrintSentinel`, `allocPrintSentinel`, `Parser` struct tests ("parser until", "parser peek", ...) | ~200 | `Parser` does not exist (mutable cursor); the pure scanners are tested through `Placeholder.parse` and every `print` | WALL-LANGUAGE |
 | `test "printValue max_depth"` with self-referential structs, `{*}` on `@ptrFromInt` addresses, `{x}` on f80/f128, `std.os.windows.Win32Error`, `[*c]const u8` | ~120 | no `?*Self` mutable cycles, no `@ptrFromInt` in safe test code, no `[*c]`, no windows | WALL-LANGUAGE / OUT-OF-SCOPE |
@@ -166,6 +167,6 @@ test "x" { @setEvalBranchQuota(10_000_000); try std.testing.expectEqual(@as(usiz
 * `mem.gig` (another batch) may grow `eql`/`readInt` helpers that make parts of `Reader.gig` shorter; nothing in
   this batch depends on a function that is not in `mem.gig` today except `arrayFromSlice`, `arrayGenerateCtx`,
   `eql`, `startsWith`, `OwnedSlice` and `Allocator`.
-* The shortest-digits code in `fmt/float.gig` is a compact bignum (`Big` of 40 `u32` limbs: add, subtract,
-  compare, multiply by a small number, shift); `fmt.parseFloat`, `std.math.big` and the float parts of `std.json`
-  can share it.
+* `fmt/float.gig` (40 limbs) and `fmt/parse_float.gig` (128 limbs) each carry a small copy of the same bignum
+  primitives (add, subtract, compare, multiply and divide by a small number, shift); `std.math.big` should
+  replace both once it exists.
