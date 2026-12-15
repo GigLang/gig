@@ -1,0 +1,1147 @@
+//! This module contains utilities and data structures for working with enums.
+//!
+//! `EnumSet`, `EnumMap` and `EnumArray` are plain values that Gig cannot update in place, so what Zig does with
+//! `set.insert(key)` is `const next = set.insert(key)` here: every updating operation returns the new value.
+//! Their iterators are values as well: `next` returns the iterator past the item and the item.
+//!
+//! Not ported: `EnumMultiset` and `BoundedEnumMultiset` (a counting array over `EnumArray`; nothing blocks
+//! them), and the pointer-returning `EnumMap.getPtr*` / `putUninitialized` family (Gig has no mutable pointers).
+
+const std = @import("std.gig");
+const testing = std.testing;
+const mem = std.mem;
+
+pub fn fromInt(comptime E: type, integer: anytype) ?E {
+    const enum_info = @typeInfo(E).@"enum";
+    const lowest = std.math.minInt(enum_info.tag_type);
+    const highest = std.math.maxInt(enum_info.tag_type);
+    if (integer < lowest or integer > highest) return null;
+    const tag: enum_info.tag_type = @intCast(integer);
+    if (enum_info.mode == .nonexhaustive) {
+        return @fromBackingInt(tag);
+    }
+    inline for (enum_info.field_values) |value| {
+        if (tag == value) return @fromBackingInt(tag);
+    }
+    return null;
+}
+
+/// Returns a struct with a field matching each unique named enum element.
+/// If the enum is extern and has multiple names for the same value, only
+/// the first name is used.  Each field is of type Data and has the provided
+/// default.
+pub fn EnumFieldStruct(comptime E: type, comptime Data: type, comptime field_default: ?Data) type {
+    const default_ptr: ?*raw const anyopaque = if (field_default) |d| unsafe blk: {
+        break :blk @ptrCast(&d);
+    } else null;
+    const field_names = @typeInfo(E).@"enum".field_names;
+    return @Struct(.auto, null, field_names, &@splat(Data), &@splat(.{ .default_value_ptr = default_ptr }));
+}
+
+/// Looks up the supplied field values in the given enum type.
+/// The result array is in the same order as the input.
+pub fn valuesFromFields(comptime E: type, comptime field_values: []comptime_int) [field_values.len]E {
+    return valuesFromAt(E, field_values, 0);
+}
+
+fn valuesFromAt(comptime E: type, comptime field_values: []comptime_int, comptime i: usize) [field_values.len - i]E {
+    if (i == field_values.len) return .{};
+    return [1]E{@fromBackingInt(@intCast(field_values[i]))} ++ valuesFromAt(E, field_values, i + 1);
+}
+
+/// Returns the set of all named values in the given enum, in
+/// declaration order.
+pub inline fn values(comptime E: type) [@typeInfo(E).@"enum".field_names.len]E {
+    return comptime valuesFromFields(E, @typeInfo(E).@"enum".field_values);
+}
+
+/// A safe alternative to @tagName() for non-exhaustive enums that doesn't
+/// panic when `e` has no tagged value.
+/// Returns the tag name for `e` or null if no tag exists.
+pub fn tagName(comptime E: type, e: E) ?[:0]u8 {
+    const field_names = @typeInfo(E).@"enum".field_names;
+    const field_values = @typeInfo(E).@"enum".field_values;
+    return inline for (field_names, field_values) |f_name, f_value| {
+        if (@backingInt(e) == f_value) break f_name;
+    } else null;
+}
+
+test tagName {
+    const E = enum(u8) { a, b, _ };
+    try testing.expect(tagName(E, .a) != null);
+    try testing.expectEqualStrings("a", tagName(E, .a).?);
+    try testing.expect(tagName(E, @as(E, @fromBackingInt(@intCast(42)))) == null);
+}
+
+/// Converts a name, an enum literal or an enum value to the value of the enum `E` with that name. A
+/// compile error if `E` has no such name.
+pub fn nameCast(comptime E: type, comptime value: anytype) E {
+    return comptime blk: {
+        const V = @TypeOf(value);
+        if (V == E) break :blk value;
+        const name: ?[]u8 = switch (@typeInfo(V)) {
+            .enum_literal, .@"enum" => @tagName(value),
+            .pointer => value,
+            else => null,
+        };
+        if (name) |n| {
+            if (@hasField(E, n)) {
+                break :blk @field(E, n);
+            }
+            @compileError("Enum " ++ @typeName(E) ++ " has no field named " ++ n);
+        }
+        @compileError("Cannot cast from " ++ @typeName(@TypeOf(value)) ++ " to " ++ @typeName(E));
+    };
+}
+
+test nameCast {
+    const A = enum(u1) { a = 0, b = 1 };
+    const B = enum(u1) { a = 1, b = 0 };
+    try testing.expectEqual(A.a, nameCast(A, .a));
+    try testing.expectEqual(A.a, nameCast(A, A.a));
+    try testing.expectEqual(A.a, nameCast(A, B.a));
+    try testing.expectEqual(A.a, nameCast(A, "a"));
+    try testing.expectEqual(B.a, nameCast(B, .a));
+    try testing.expectEqual(B.a, nameCast(B, A.a));
+    try testing.expectEqual(B.a, nameCast(B, B.a));
+    try testing.expectEqual(B.a, nameCast(B, "a"));
+
+    try testing.expectEqual(B.b, nameCast(B, .b));
+    try testing.expectEqual(B.b, nameCast(B, A.b));
+    try testing.expectEqual(B.b, nameCast(B, B.b));
+    try testing.expectEqual(B.b, nameCast(B, "b"));
+}
+
+/// Determines the length of a direct-mapped enum array, indexed by
+/// @intCast(usize, @intFromEnum(enum_value)).
+/// If the enum is non-exhaustive, the resulting length will only be enough
+/// to hold all explicit fields.
+/// If the enum contains any fields with values that cannot be represented
+/// by usize, a compile error is issued.  The max_unused_slots parameter limits
+/// the total number of items which have no matching enum key (holes in the enum
+/// numbering).  So for example, if an enum has values 1, 2, 5, and 6, max_unused_slots
+/// must be at least 3, to allow unused slots 0, 3, and 4.
+pub fn directEnumArrayLen(comptime E: type, comptime max_unused_slots: comptime_int) comptime_int {
+    const info = @typeInfo(E).@"enum";
+    const max_usize: comptime_int = ~@as(usize, 0);
+    inline for (info.field_names, info.field_values) |f_name, f_value| {
+        if (f_value < 0) {
+            @compileError("Cannot create a direct enum array for " ++ @typeName(E) ++ ", field ." ++ f_name ++ " has a negative value.");
+        }
+        if (f_value > max_usize) {
+            @compileError("Cannot create a direct enum array for " ++ @typeName(E) ++ ", field ." ++ f_name ++ " is larger than the max value of usize.");
+        }
+    }
+    const max_value = maxFieldValue(info.field_values, 0, -1);
+
+    const unused_slots = max_value + 1 - info.field_names.len;
+    if (unused_slots > max_unused_slots) {
+        @compileError("Cannot create a direct enum array for " ++ @typeName(E) ++ ": it would have more unused slots than max_unused_slots allows.");
+    }
+
+    return max_value + 1;
+}
+
+fn maxFieldValue(comptime field_values: []comptime_int, comptime i: usize, comptime best: comptime_int) comptime_int {
+    if (i == field_values.len) return best;
+    return maxFieldValue(field_values, i + 1, if (field_values[i] > best) field_values[i] else best);
+}
+
+/// Initializes an array of Data which can be indexed by
+/// @intCast(usize, @intFromEnum(enum_value)).
+/// If the enum is non-exhaustive, the resulting array will only be large enough
+/// to hold all explicit fields.
+/// If the enum contains any fields with values that cannot be represented
+/// by usize, a compile error is issued.  The max_unused_slots parameter limits
+/// the total number of items which have no matching enum key (holes in the enum
+/// numbering).  So for example, if an enum has values 1, 2, 5, and 6, max_unused_slots
+/// must be at least 3, to allow unused slots 0, 3, and 4.
+/// The init_values parameter must be a struct with field names that match the enum values.
+/// If the enum has multiple fields with the same value, the name of the first one must
+/// be used.
+///
+/// The unused slots hold a copy of the value of the first field (Zig leaves them undefined).
+pub fn directEnumArray(
+    comptime E: type,
+    comptime Data: type,
+    comptime max_unused_slots: comptime_int,
+    init_values: EnumFieldStruct(E, Data, null),
+) [directEnumArrayLen(E, max_unused_slots)]Data {
+    return directEnumArrayDefault(E, Data, null, max_unused_slots, init_values);
+}
+
+/// Initializes an array of Data which can be indexed by
+/// @intCast(usize, @intFromEnum(enum_value)).  The enum must be exhaustive.
+/// If the enum contains any fields with values that cannot be represented
+/// by usize, a compile error is issued.  The max_unused_slots parameter limits
+/// the total number of items which have no matching enum key (holes in the enum
+/// numbering).  So for example, if an enum has values 1, 2, 5, and 6, max_unused_slots
+/// must be at least 3, to allow unused slots 0, 3, and 4.
+/// The init_values parameter must be a struct with field names that match the enum values.
+/// If the enum has multiple fields with the same value, the name of the first one must
+/// be used.
+pub fn directEnumArrayDefault(
+    comptime E: type,
+    comptime Data: type,
+    comptime default: ?Data,
+    comptime max_unused_slots: comptime_int,
+    init_values: EnumFieldStruct(E, Data, default),
+) [directEnumArrayLen(E, max_unused_slots)]Data {
+    const len = comptime directEnumArrayLen(E, max_unused_slots);
+    if (len == 0) return .{};
+    const Source = struct {
+        init_values: EnumFieldStruct(E, Data, default),
+
+        /// The value of the field whose enum value is `i`, or the default.
+        fn at(self: @This(), i: usize) Data {
+            inline for (@typeInfo(E).@"enum".field_names) |f_name| {
+                if (@as(usize, @intCast(@backingInt(@field(E, f_name)))) == i) return @field(self.init_values, f_name);
+            }
+            if (default) |d| return d;
+            return @field(self.init_values, @typeInfo(E).@"enum".field_names[0]);
+        }
+    };
+    return mem.arrayGenerateCtx(Data, len, Source{ .init_values = init_values }, &Source.at);
+}
+
+test directEnumArray {
+    const E = enum(i4) { a = 4, b = 6, c = 2 };
+    const array = directEnumArray(E, bool, 4, .{
+        .a = true,
+        .b = false,
+        .c = true,
+    });
+
+    try testing.expectEqual([7]bool, @TypeOf(array));
+    try testing.expectEqual(true, array[4]);
+    try testing.expectEqual(false, array[6]);
+    try testing.expectEqual(true, array[2]);
+}
+
+test directEnumArrayDefault {
+    const E = enum(i4) { a = 4, b = 6, c = 2 };
+    const array = directEnumArrayDefault(E, bool, false, 4, .{
+        .a = true,
+        .b = false,
+    });
+
+    try testing.expectEqual([7]bool, @TypeOf(array));
+    try testing.expectEqual(true, array[4]);
+    try testing.expectEqual(false, array[6]);
+    try testing.expectEqual(false, array[2]);
+}
+
+test "directEnumArrayDefault slice" {
+    const E = enum(i4) { a = 4, b = 6, c = 2 };
+    const array = directEnumArrayDefault(E, []u8, "default", 4, .{
+        .a = "a",
+        .b = "b",
+    });
+
+    try testing.expectEqual([7][]u8, @TypeOf(array));
+    try testing.expectEqualSlices(u8, "a", array[4]);
+    try testing.expectEqualSlices(u8, "b", array[6]);
+    try testing.expectEqualSlices(u8, "default", array[2]);
+}
+
+test fromInt {
+    const E1 = enum {
+        A,
+    };
+    const E2 = enum {
+        A,
+        B,
+    };
+    const E3 = enum(i8) { A, _ };
+    const E4 = enum(u8) { A };
+
+    const zero: u8 = 0;
+    const one: u16 = 1;
+    try testing.expect(fromInt(E1, zero).? == E1.A);
+    try testing.expect(fromInt(E2, one).? == E2.B);
+    try testing.expect(fromInt(E3, zero).? == E3.A);
+    try testing.expect(fromInt(E3, 127).? == @as(E3, @fromBackingInt(@intCast(127))));
+    try testing.expect(fromInt(E3, -128).? == @as(E3, @fromBackingInt(@intCast(-128))));
+    try testing.expectEqual(@as(?E1, null), fromInt(E1, one));
+    try testing.expectEqual(@as(?E3, null), fromInt(E3, 128));
+    try testing.expectEqual(@as(?E3, null), fromInt(E3, -129));
+
+    // `fromInt` used to produce a compiler error instead of `null` if trying to convert an integer
+    // that wasn't out of range, but also wasn't a valid value.
+    try testing.expectEqual(@as(?E4, null), fromInt(E4, 1));
+}
+
+test values {
+    const E = enum {
+        X,
+        Y,
+        Z,
+        const A = 1;
+    };
+    try testing.expectEqualSlices(E, &.{ .X, .Y, .Z }, &values(E));
+}
+
+// ---- EnumIndexer ----
+
+pub fn EnumIndexer(comptime E: type) type {
+    const fields_len = @typeInfo(E).@"enum".field_names.len;
+
+    if (@typeInfo(E).@"enum".mode == .nonexhaustive) {
+        const BackingInt = @typeInfo(E).@"enum".tag_type;
+        if (@bitSizeOf(BackingInt) > @bitSizeOf(usize))
+            @compileError("Cannot create an enum indexer for a given non-exhaustive enum, tag_type is larger than usize.");
+
+        return struct {
+            pub const Key: type = E;
+
+            const backing_int_sign = @typeInfo(BackingInt).int.signedness;
+            const min_value = std.math.minInt(BackingInt);
+            const max_value = std.math.maxInt(BackingInt);
+
+            const RangeType = @Int(.unsigned, @bitSizeOf(BackingInt));
+            pub const count: comptime_int = std.math.maxInt(RangeType) + 1;
+
+            pub fn indexOf(e: E) usize {
+                if (backing_int_sign == .unsigned)
+                    return @backingInt(e);
+
+                return if (@backingInt(e) < 0)
+                    @intCast(@backingInt(e) - min_value)
+                else
+                    @as(RangeType, -min_value) + @as(RangeType, @intCast(@backingInt(e)));
+            }
+
+            pub fn keyForIndex(i: usize) E {
+                if (backing_int_sign == .unsigned)
+                    return @fromBackingInt(@intCast(i));
+
+                return @fromBackingInt(@intCast(@as(@Int(.signed, @bitSizeOf(RangeType) + 1), @intCast(i)) + min_value));
+            }
+        };
+    }
+
+    if (fields_len == 0) {
+        return struct {
+            pub const Key = E;
+            pub const count: comptime_int = 0;
+            pub fn indexOf(e: E) usize {
+                _ = e;
+                unreachable;
+            }
+            pub fn keyForIndex(i: usize) E {
+                _ = i;
+                unreachable;
+            }
+        };
+    }
+
+    const field_values = @typeInfo(E).@"enum".field_values;
+    const min = minFieldValue(field_values, 1, field_values[0]);
+    const max = maxFieldValue(field_values, 1, field_values[0]);
+    if (max - min == field_values.len - 1) {
+        return struct {
+            pub const Key = E;
+            pub const count: comptime_int = fields_len;
+            pub fn indexOf(e: E) usize {
+                return @as(usize, @intCast(@backingInt(e) - min));
+            }
+            pub fn keyForIndex(i: usize) E {
+                const enum_value: i128 = @as(i128, @intCast(i)) + min;
+                return @as(E, @fromBackingInt(@intCast(@as(@typeInfo(E).@"enum".tag_type, @intCast(enum_value)))));
+            }
+        };
+    }
+
+    // Sparse: the index of a key is the number of keys with a lower value. Zig sorts the values at comptime
+    // and searches them; counting needs no mutable array.
+    const keys = valuesFromFields(E, field_values);
+    const ranks = ranksFrom(field_values, 0);
+
+    return struct {
+        pub const Key = E;
+        pub const count: comptime_int = fields_len;
+        pub fn indexOf(e: E) usize {
+            for (keys, ranks) |k, rank| {
+                if (k == e) return rank;
+            }
+            unreachable;
+        }
+        pub fn keyForIndex(i: usize) E {
+            for (keys, ranks) |k, rank| {
+                if (rank == i) return k;
+            }
+            unreachable;
+        }
+    };
+}
+
+fn minFieldValue(comptime field_values: []comptime_int, comptime i: usize, comptime best: comptime_int) comptime_int {
+    if (i == field_values.len) return best;
+    return minFieldValue(field_values, i + 1, if (field_values[i] < best) field_values[i] else best);
+}
+
+/// `ranks[i]` is how many of `field_values` are lower than `field_values[i]`.
+fn ranksFrom(comptime field_values: []comptime_int, comptime i: usize) [field_values.len - i]usize {
+    if (i == field_values.len) return .{};
+    return [1]usize{lowerCount(field_values, field_values[i], 0)} ++ ranksFrom(field_values, i + 1);
+}
+
+fn lowerCount(comptime field_values: []comptime_int, comptime x: comptime_int, comptime i: usize) usize {
+    if (i == field_values.len) return 0;
+    return @intFromBool(field_values[i] < x) + lowerCount(field_values, x, i + 1);
+}
+
+test "EnumIndexer non-exhaustive" {
+    const backing_ints = [_]type{
+        i1,
+        i2,
+        i3,
+        i4,
+        i8,
+        i16,
+        @Int(.signed, @bitSizeOf(isize) - 1),
+        isize,
+        u1,
+        u2,
+        u3,
+        u4,
+        u16,
+        @Int(.unsigned, @bitSizeOf(usize) - 1),
+        usize,
+    };
+    inline for (backing_ints) |BackingInt| {
+        const E = enum(BackingInt) {
+            number_zero_tag = 0,
+            _,
+        };
+        const Indexer = EnumIndexer(E);
+
+        const min_tag: E = @fromBackingInt(@intCast(std.math.minInt(BackingInt)));
+        const max_tag: E = @fromBackingInt(@intCast(std.math.maxInt(BackingInt)));
+
+        const RangedType = @Int(.unsigned, @bitSizeOf(BackingInt));
+        const max_index: comptime_int = std.math.maxInt(RangedType);
+        const number_zero_tag_index: usize = switch (@typeInfo(BackingInt).int.signedness) {
+            .unsigned => 0,
+            .signed => (max_index + 1) / 2,
+        };
+
+        try testing.expectEqual(E, Indexer.Key);
+        try testing.expectEqual(max_index + 1, Indexer.count);
+
+        try testing.expectEqual(@as(usize, 0), Indexer.indexOf(min_tag));
+        try testing.expectEqual(number_zero_tag_index, Indexer.indexOf(E.number_zero_tag));
+        try testing.expectEqual(@as(usize, max_index), Indexer.indexOf(max_tag));
+
+        try testing.expectEqual(min_tag, Indexer.keyForIndex(0));
+        try testing.expectEqual(E.number_zero_tag, Indexer.keyForIndex(number_zero_tag_index));
+        try testing.expectEqual(max_tag, Indexer.keyForIndex(max_index));
+    }
+}
+
+test "EnumIndexer dense zeroed" {
+    const E = enum(u2) { b = 1, a = 0, c = 2 };
+    const Indexer = EnumIndexer(E);
+    try testing.expectEqual(E, Indexer.Key);
+    try testing.expectEqual(3, Indexer.count);
+
+    try testing.expectEqual(@as(usize, 0), Indexer.indexOf(.a));
+    try testing.expectEqual(@as(usize, 1), Indexer.indexOf(.b));
+    try testing.expectEqual(@as(usize, 2), Indexer.indexOf(.c));
+
+    try testing.expectEqual(E.a, Indexer.keyForIndex(0));
+    try testing.expectEqual(E.b, Indexer.keyForIndex(1));
+    try testing.expectEqual(E.c, Indexer.keyForIndex(2));
+}
+
+test "EnumIndexer dense positive" {
+    const E = enum(u4) { c = 6, a = 4, b = 5 };
+    const Indexer = EnumIndexer(E);
+    try testing.expectEqual(E, Indexer.Key);
+    try testing.expectEqual(3, Indexer.count);
+
+    try testing.expectEqual(@as(usize, 0), Indexer.indexOf(.a));
+    try testing.expectEqual(@as(usize, 1), Indexer.indexOf(.b));
+    try testing.expectEqual(@as(usize, 2), Indexer.indexOf(.c));
+
+    try testing.expectEqual(E.a, Indexer.keyForIndex(0));
+    try testing.expectEqual(E.b, Indexer.keyForIndex(1));
+    try testing.expectEqual(E.c, Indexer.keyForIndex(2));
+}
+
+test "EnumIndexer dense negative" {
+    const E = enum(i4) { a = -6, c = -4, b = -5 };
+    const Indexer = EnumIndexer(E);
+    try testing.expectEqual(E, Indexer.Key);
+    try testing.expectEqual(3, Indexer.count);
+
+    try testing.expectEqual(@as(usize, 0), Indexer.indexOf(.a));
+    try testing.expectEqual(@as(usize, 1), Indexer.indexOf(.b));
+    try testing.expectEqual(@as(usize, 2), Indexer.indexOf(.c));
+
+    try testing.expectEqual(E.a, Indexer.keyForIndex(0));
+    try testing.expectEqual(E.b, Indexer.keyForIndex(1));
+    try testing.expectEqual(E.c, Indexer.keyForIndex(2));
+}
+
+test "EnumIndexer sparse" {
+    const E = enum(i4) { a = -2, c = 6, b = 4 };
+    const Indexer = EnumIndexer(E);
+    try testing.expectEqual(E, Indexer.Key);
+    try testing.expectEqual(3, Indexer.count);
+
+    try testing.expectEqual(@as(usize, 0), Indexer.indexOf(.a));
+    try testing.expectEqual(@as(usize, 1), Indexer.indexOf(.b));
+    try testing.expectEqual(@as(usize, 2), Indexer.indexOf(.c));
+
+    try testing.expectEqual(E.a, Indexer.keyForIndex(0));
+    try testing.expectEqual(E.b, Indexer.keyForIndex(1));
+    try testing.expectEqual(E.c, Indexer.keyForIndex(2));
+}
+
+test "EnumIndexer empty" {
+    const E = enum {};
+    const Indexer = EnumIndexer(E);
+    try testing.expectEqual(E, Indexer.Key);
+    try testing.expectEqual(0, Indexer.count);
+}
+
+// ---- EnumSet ----
+
+/// A set of enum elements, backed by a bitfield.  If the enum
+/// is exhaustive but not dense, a mapping will be constructed from enum values
+/// to dense indices.  This type does no dynamic allocation and
+/// can be copied by value.
+pub fn EnumSet(comptime E: type) type {
+    return struct {
+        const Self = @This();
+
+        /// The indexing rules for converting between keys and indices.
+        pub const Indexer = EnumIndexer(E);
+        /// The element type for this set.
+        pub const Key = Indexer.Key;
+
+        const BitSet = std.bit_set.Static(Indexer.count);
+
+        /// The maximum number of items in this set.
+        pub const len = Indexer.count;
+
+        bits: BitSet = .empty,
+
+        /// Initializes the set using a struct of bools
+        pub fn init(init_values: EnumFieldStruct(E, bool, false)) Self {
+            return .{ .bits = initBits(0, init_values, BitSet.empty) };
+        }
+
+        /// One step per field, with the field's name known at comptime: the bits of the fields that are `true`.
+        fn initBits(comptime field: usize, init_values: EnumFieldStruct(E, bool, false), bits: BitSet) BitSet {
+            const field_names = @typeInfo(E).@"enum".field_names;
+            if (field == field_names.len) return bits;
+            const key = @field(E, field_names[field]);
+            const i = comptime Indexer.indexOf(key);
+            const next = if (@field(init_values, field_names[field])) bits.set(i) else bits;
+            return initBits(field + 1, init_values, next);
+        }
+
+        /// A set containing no keys.
+        pub const empty: Self = .{ .bits = .empty };
+
+        /// A set containing all possible keys.
+        pub const full: Self = .{ .bits = .full };
+
+        /// Returns a set containing multiple keys.
+        pub fn initMany(keys: []Key) Self {
+            return insertAll(empty, keys, 0);
+        }
+
+        fn insertAll(set: Self, keys: []Key, i: usize) Self {
+            if (i >= keys.len) return set;
+            return insertAll(set.insert(keys[i]), keys, i + 1);
+        }
+
+        /// Returns a set containing a single key.
+        pub fn initOne(key: Key) Self {
+            return empty.insert(key);
+        }
+
+        /// Returns the number of keys in the set.
+        pub fn count(self: Self) usize {
+            return self.bits.count();
+        }
+
+        /// Checks if a key is in the set.
+        pub fn contains(self: Self, key: Key) bool {
+            return self.bits.isSet(Indexer.indexOf(key));
+        }
+
+        /// Returns the set with a key put in it.
+        pub fn insert(self: Self, key: Key) Self {
+            return .{ .bits = self.bits.set(Indexer.indexOf(key)) };
+        }
+
+        /// Returns the set with a key removed from it.
+        pub fn remove(self: Self, key: Key) Self {
+            return .{ .bits = self.bits.unset(Indexer.indexOf(key)) };
+        }
+
+        /// Changes the presence of a key in the set to match the passed bool.
+        pub fn setPresent(self: Self, key: Key, present: bool) Self {
+            return .{ .bits = self.bits.setValue(Indexer.indexOf(key), present) };
+        }
+
+        /// Toggles the presence of a key in the set.  If the key is in
+        /// the set, removes it.  Otherwise adds it.
+        pub fn toggle(self: Self, key: Key) Self {
+            return .{ .bits = self.bits.toggle(Indexer.indexOf(key)) };
+        }
+
+        /// Toggles the presence of all keys in the passed set.
+        pub fn toggleSet(self: Self, other: Self) Self {
+            return .{ .bits = self.bits.toggleSet(other.bits) };
+        }
+
+        /// Toggles all possible keys in the set.
+        pub fn toggleAll(self: Self) Self {
+            return .{ .bits = self.bits.toggleAll() };
+        }
+
+        /// Adds all keys in the passed set to this set.
+        pub fn setUnion(self: Self, other: Self) Self {
+            return .{ .bits = self.bits.setUnion(other.bits) };
+        }
+
+        /// Removes all keys which are not in the passed set.
+        pub fn setIntersection(self: Self, other: Self) Self {
+            return .{ .bits = self.bits.setIntersection(other.bits) };
+        }
+
+        /// Returns true iff both sets have the same keys.
+        pub fn eql(self: Self, other: Self) bool {
+            return self.bits.eql(other.bits);
+        }
+
+        /// Returns true iff all the keys in this set are
+        /// in the other set. The other set may have keys
+        /// not found in this set.
+        pub fn subsetOf(self: Self, other: Self) bool {
+            return self.bits.subsetOf(other.bits);
+        }
+
+        /// Returns true iff this set contains all the keys
+        /// in the other set. This set may have keys not
+        /// found in the other set.
+        pub fn supersetOf(self: Self, other: Self) bool {
+            return self.bits.supersetOf(other.bits);
+        }
+
+        /// Returns a set with all the keys not in this set.
+        pub fn complement(self: Self) Self {
+            return .{ .bits = self.bits.complement() };
+        }
+
+        /// Returns a set with keys that are in either this
+        /// set or the other set.
+        pub fn unionWith(self: Self, other: Self) Self {
+            return .{ .bits = self.bits.unionWith(other.bits) };
+        }
+
+        /// Returns a set with keys that are in both this
+        /// set and the other set.
+        pub fn intersectWith(self: Self, other: Self) Self {
+            return .{ .bits = self.bits.intersectWith(other.bits) };
+        }
+
+        /// Returns a set with keys that are in either this
+        /// set or the other set, but not both.
+        pub fn xorWith(self: Self, other: Self) Self {
+            return .{ .bits = self.bits.xorWith(other.bits) };
+        }
+
+        /// Returns a set with keys that are in this set
+        /// except for keys in the other set.
+        pub fn differenceWith(self: Self, other: Self) Self {
+            return .{ .bits = self.bits.differenceWith(other.bits) };
+        }
+
+        /// Returns an iterator over this set, which iterates in
+        /// index order. The iterator borrows the set.
+        pub fn iterator(self: &Self) Iterator {
+            return .{ .inner = self.bits.iterator(.{}) };
+        }
+
+        pub const Iterator = struct {
+            inner: BitSet.Iterator(.{}),
+
+            /// Returns the iterator past the next key and the key, or the same iterator and null at the end.
+            pub fn next(self: Iterator) struct { Iterator, ?Key } {
+                const r = self.inner.next();
+                if (r[1]) |index| return .{ .{ .inner = r[0] }, Indexer.keyForIndex(index) };
+                return .{ .{ .inner = r[0] }, null };
+            }
+        };
+    };
+}
+
+test "pure EnumSet fns" {
+    const Suit = enum { spades, hearts, clubs, diamonds };
+
+    const empty = EnumSet(Suit).empty;
+    const full = EnumSet(Suit).full;
+    const black = EnumSet(Suit).initMany(&[_]Suit{ .spades, .clubs });
+    const red = EnumSet(Suit).initMany(&[_]Suit{ .hearts, .diamonds });
+
+    try testing.expect(empty.eql(empty));
+    try testing.expect(full.eql(full));
+    try testing.expect(!empty.eql(full));
+    try testing.expect(!full.eql(empty));
+    try testing.expect(!empty.eql(black));
+    try testing.expect(!full.eql(red));
+    try testing.expect(!red.eql(empty));
+    try testing.expect(!black.eql(full));
+
+    try testing.expect(empty.subsetOf(empty));
+    try testing.expect(empty.subsetOf(full));
+    try testing.expect(full.subsetOf(full));
+    try testing.expect(!black.subsetOf(red));
+    try testing.expect(!red.subsetOf(black));
+
+    try testing.expect(full.supersetOf(full));
+    try testing.expect(full.supersetOf(empty));
+    try testing.expect(empty.supersetOf(empty));
+    try testing.expect(!black.supersetOf(red));
+    try testing.expect(!red.supersetOf(black));
+
+    try testing.expect(empty.complement().eql(full));
+    try testing.expect(full.complement().eql(empty));
+    try testing.expect(black.complement().eql(red));
+    try testing.expect(red.complement().eql(black));
+
+    try testing.expect(empty.unionWith(empty).eql(empty));
+    try testing.expect(empty.unionWith(full).eql(full));
+    try testing.expect(full.unionWith(full).eql(full));
+    try testing.expect(full.unionWith(empty).eql(full));
+    try testing.expect(black.unionWith(red).eql(full));
+    try testing.expect(red.unionWith(black).eql(full));
+
+    try testing.expect(empty.intersectWith(empty).eql(empty));
+    try testing.expect(empty.intersectWith(full).eql(empty));
+    try testing.expect(full.intersectWith(full).eql(full));
+    try testing.expect(full.intersectWith(empty).eql(empty));
+    try testing.expect(black.intersectWith(red).eql(empty));
+    try testing.expect(red.intersectWith(black).eql(empty));
+
+    try testing.expect(empty.xorWith(empty).eql(empty));
+    try testing.expect(empty.xorWith(full).eql(full));
+    try testing.expect(full.xorWith(full).eql(empty));
+    try testing.expect(full.xorWith(empty).eql(full));
+    try testing.expect(black.xorWith(red).eql(full));
+    try testing.expect(red.xorWith(black).eql(full));
+
+    try testing.expect(empty.differenceWith(empty).eql(empty));
+    try testing.expect(empty.differenceWith(full).eql(empty));
+    try testing.expect(full.differenceWith(full).eql(empty));
+    try testing.expect(full.differenceWith(empty).eql(full));
+    try testing.expect(full.differenceWith(red).eql(black));
+    try testing.expect(full.differenceWith(black).eql(red));
+}
+
+test "EnumSet empty" {
+    const E = enum {};
+    const empty = EnumSet(E).empty;
+    const full = EnumSet(E).full;
+
+    try std.testing.expect(empty.eql(full));
+    try std.testing.expect(empty.complement().eql(full));
+    try std.testing.expect(empty.complement().eql(full.complement()));
+    try std.testing.expect(empty.eql(full.complement()));
+}
+
+fn collectKeys(comptime Set: type, it: Set.Iterator, acc: Set) Set {
+    const r = it.next();
+    const key = r[1] orelse return acc;
+    return collectKeys(Set, r[0], acc.insert(key));
+}
+
+test "EnumSet iterator" {
+    const Direction = enum { up, down, left, right };
+    const Set = EnumSet(Direction);
+    const diag_move = Set.empty.insert(.right).insert(.up);
+
+    const result = collectKeys(Set, diag_move.iterator(), Set.empty);
+    try testing.expect(result.eql(diag_move));
+    try testing.expectEqual(@as(usize, 2), result.count());
+
+    // keys come in index order
+    const first = diag_move.iterator().next();
+    try testing.expectEqual(@as(?Direction, .up), first[1]);
+    const second = first[0].next();
+    try testing.expectEqual(@as(?Direction, .right), second[1]);
+    try testing.expectEqual(@as(?Direction, null), second[0].next()[1]);
+}
+
+test "EnumSet init, insert, remove, toggle" {
+    const Color = enum { red, green, blue };
+    const Set = EnumSet(Color);
+    const s = Set.init(.{ .red = true, .blue = true });
+    try testing.expect(s.contains(.red) and !s.contains(.green) and s.contains(.blue));
+    try testing.expectEqual(@as(usize, 2), s.count());
+    try testing.expect(s.remove(.red).eql(Set.initOne(.blue)));
+    try testing.expect(s.toggle(.green).eql(Set.full));
+    try testing.expect(s.setPresent(.red, false).eql(Set.initOne(.blue)));
+    try testing.expect(s.setPresent(.green, true).eql(Set.full));
+    try testing.expect(s.toggleAll().eql(Set.initOne(.green)));
+    try testing.expect(s.toggleSet(Set.initOne(.red)).eql(Set.initOne(.blue)));
+    try testing.expect(s.setUnion(Set.initOne(.green)).eql(Set.full));
+    try testing.expect(s.setIntersection(Set.initOne(.red)).eql(Set.initOne(.red)));
+}
+
+test "EnumSet non-exhaustive" {
+    const BitIndices = enum(u4) {
+        a = 0,
+        b = 1,
+        c = 4,
+        _,
+    };
+    const BitField = EnumSet(BitIndices);
+
+    const flags = BitField.init(.{ .a = true, .b = true }).insert(.c).remove(.a);
+    try testing.expect(!flags.contains(.a));
+    try testing.expect(flags.contains(.b));
+    try testing.expect(flags.contains(.c));
+}
+
+// ---- EnumMap ----
+
+/// A map keyed by an enum, backed by a dense array of optional values.
+/// If the enum is exhaustive but not dense, a mapping will be constructed from
+/// enum values to dense indices.  This type does no dynamic
+/// allocation and can be copied by value.
+///
+/// Deviation: Zig keeps a bit set of the present keys beside an array of values that may be `undefined`;
+/// Gig cannot make an `undefined` value, so every slot is an optional. `get` returns a copy of the value and
+/// there are no `getPtr*` functions: `put` returns the updated map.
+pub fn EnumMap(comptime E: type, comptime V: type) type {
+    return struct {
+        const Self = @This();
+
+        /// The index mapping for this map
+        pub const Indexer = EnumIndexer(E);
+        /// The key type used to index this map
+        pub const Key = Indexer.Key;
+        /// The value type stored in this map
+        pub const Value = V;
+        /// The number of possible keys in the map
+        pub const len = Indexer.count;
+
+        /// The value of each key, or null for a key that is not in the map.
+        values: [Indexer.count]?Value = @splat(null),
+
+        pub const empty: Self = .{ .values = @splat(null) };
+
+        /// Initializes the map using a sparse struct of optionals
+        pub fn init(init_values: EnumFieldStruct(E, ?Value, @as(?Value, null))) Self {
+            return .{ .values = initFrom(0, init_values) };
+        }
+
+        fn initFrom(comptime i: usize, init_values: EnumFieldStruct(E, ?Value, @as(?Value, null))) [len - i]?Value {
+            if (i == len) return .{};
+            const tag = comptime @tagName(Indexer.keyForIndex(i));
+            return [1]?Value{@field(init_values, tag)} ++ initFrom(i + 1, init_values);
+        }
+
+        /// Initializes a full mapping with all keys set to value.
+        /// Consider using EnumArray instead if the map will remain full.
+        pub fn initFull(value: Value) Self {
+            return .{ .values = @splat(@as(?Value, value)) };
+        }
+
+        /// Initializes a full mapping with supplied values.
+        /// Consider using EnumArray instead if the map will remain full.
+        pub fn initFullWith(init_values: EnumFieldStruct(E, Value, null)) Self {
+            return initFullWithDefault(null, init_values);
+        }
+
+        /// Initializes a full mapping with a provided default.
+        /// Consider using EnumArray instead if the map will remain full.
+        pub fn initFullWithDefault(comptime default: ?Value, init_values: EnumFieldStruct(E, Value, default)) Self {
+            return .{ .values = fullFrom(default, 0, init_values) };
+        }
+
+        fn fullFrom(comptime default: ?Value, comptime i: usize, init_values: EnumFieldStruct(E, Value, default)) [len - i]?Value {
+            if (i == len) return .{};
+            const tag = comptime @tagName(Indexer.keyForIndex(i));
+            return [1]?Value{@field(init_values, tag)} ++ fullFrom(default, i + 1, init_values);
+        }
+
+        /// The number of items in the map.
+        pub fn count(self: &Self) usize {
+            return countFrom(self, 0, 0);
+        }
+
+        fn countFrom(self: &Self, i: usize, acc: usize) usize {
+            if (i >= len) return acc;
+            tail return countFrom(self, i + 1, acc + @intFromBool(self.values[i] != null));
+        }
+
+        /// Checks if the map contains an item.
+        pub fn contains(self: &Self, key: Key) bool {
+            return self.values[Indexer.indexOf(key)] != null;
+        }
+
+        /// Gets the value associated with a key.
+        /// If the key is not in the map, returns null.
+        pub fn get(self: &Self, key: Key) ?Value {
+            return self.values[Indexer.indexOf(key)];
+        }
+
+        /// Gets the value associated with a key, which must
+        /// exist in the map.
+        pub fn getAssertContains(self: &Self, key: Key) Value {
+            return self.values[Indexer.indexOf(key)].?;
+        }
+
+        /// Returns the map with the key added with the supplied value.
+        /// If the key is already in the map, the value is overwritten.
+        pub fn put(self: Self, key: Key, value: Value) Self {
+            return .{ .values = mem.arrayWith(?Value, len, self.values, Indexer.indexOf(key), value) };
+        }
+
+        /// Sets the value associated with the key in the map, and returns the new map and the old value.
+        /// If the key was not in the map, the old value is null.
+        pub fn fetchPut(self: Self, key: Key, value: Value) struct { Self, ?Value } {
+            return .{ self.put(key, value), self.values[Indexer.indexOf(key)] };
+        }
+
+        /// Returns the map without a key.  If the key was not in the map,
+        /// the map is unchanged.
+        pub fn remove(self: Self, key: Key) Self {
+            return .{ .values = mem.arrayWith(?Value, len, self.values, Indexer.indexOf(key), null) };
+        }
+
+        /// Removes a key from the map, and returns the new map and the old value.
+        /// If the key was not in the map, the old value is null.
+        pub fn fetchRemove(self: Self, key: Key) struct { Self, ?Value } {
+            return .{ self.remove(key), self.values[Indexer.indexOf(key)] };
+        }
+
+        /// Returns an iterator over the map, which visits items in index order.
+        /// The iterator holds a copy of the map as it was.
+        pub fn iterator(self: &Self) Iterator {
+            return .{ .values = self.values, .index = 0 };
+        }
+
+        /// An entry in the map.
+        pub const Entry = struct {
+            /// The key associated with this entry.
+            key: Key,
+
+            /// A copy of the value in the map associated with this key.
+            value: Value,
+        };
+
+        pub const Iterator = struct {
+            values: [Indexer.count]?Value,
+            index: usize,
+
+            /// Returns the iterator past the next entry and the entry, or the same iterator and null at the end.
+            pub fn next(self: Iterator) struct { Iterator, ?Entry } {
+                if (self.index >= len) return .{ self, null };
+                const rest: Iterator = .{ .values = self.values, .index = self.index + 1 };
+                if (self.values[self.index]) |value| {
+                    return .{ rest, .{ .key = Indexer.keyForIndex(self.index), .value = value } };
+                }
+                return next(rest);
+            }
+        };
+    };
+}
+
+test EnumMap {
+    const Ball = enum { red, green, blue };
+
+    const none: EnumMap(Ball, u8) = .empty;
+    try testing.expectEqual(@as(usize, 0), none.count());
+
+    const some: EnumMap(Ball, u8) = .init(.{
+        .green = 0xff,
+        .blue = 0x80,
+    });
+    try testing.expectEqual(@as(usize, 2), some.count());
+    try testing.expectEqual(@as(?u8, null), some.get(.red));
+    try testing.expectEqual(@as(?u8, 0xff), some.get(.green));
+    try testing.expectEqual(@as(?u8, 0x80), some.get(.blue));
+
+    const all: EnumMap(Ball, u8) = .initFull(0);
+    try testing.expectEqual(@as(usize, 3), all.count());
+}
+
+fn sumEntries(comptime Map: type, it: Map.Iterator, acc: usize) usize {
+    const r = it.next();
+    const entry = r[1] orelse return acc;
+    return sumEntries(Map, r[0], acc + entry.value);
+}
+
+test "EnumMap put, remove and iteration" {
+    const Ball = enum { red, green, blue };
+    const Map = EnumMap(Ball, u32);
+    const m0: Map = .empty;
+    try testing.expect(!m0.contains(.green));
+    const m1 = m0.put(.green, 5).put(.blue, 7);
+    try testing.expect(m1.contains(.green));
+    try testing.expectEqual(@as(u32, 5), m1.getAssertContains(.green));
+    try testing.expectEqual(@as(usize, 2), m1.count());
+
+    const fetched = m1.fetchPut(.green, 6);
+    try testing.expectEqual(@as(?u32, 5), fetched[1]);
+    try testing.expectEqual(@as(u32, 6), fetched[0].getAssertContains(.green));
+    const fresh = m1.fetchPut(.red, 1);
+    try testing.expectEqual(@as(?u32, null), fresh[1]);
+
+    const removed = m1.fetchRemove(.blue);
+    try testing.expectEqual(@as(?u32, 7), removed[1]);
+    try testing.expect(!removed[0].contains(.blue));
+    try testing.expectEqual(@as(?u32, null), m1.fetchRemove(.red)[1]);
+    try testing.expect(!m1.remove(.red).contains(.red));
+
+    // entries come in index order
+    const first = m1.iterator().next();
+    try testing.expectEqual(Ball.green, first[1].?.key);
+    try testing.expectEqual(@as(u32, 5), first[1].?.value);
+    const second = first[0].next();
+    try testing.expectEqual(Ball.blue, second[1].?.key);
+    try testing.expectEqual(@as(?Map.Entry, null), second[0].next()[1]);
+    try testing.expectEqual(@as(usize, 12), sumEntries(Map, m1.iterator(), 0));
+
+    const full = Map.initFullWith(.{ .red = 1, .green = 2, .blue = 3 });
+    try testing.expectEqual(@as(usize, 6), sumEntries(Map, full.iterator(), 0));
+    const with_default = Map.initFullWithDefault(9, .{ .green = 2 });
+    try testing.expectEqual(@as(?u32, 9), with_default.get(.red));
+    try testing.expectEqual(@as(?u32, 2), with_default.get(.green));
+}
+
+test "EnumMap with a sparse enum" {
+    const Code = enum(i8) { a = -3, b = 10, c = 50 };
+    const Map = EnumMap(Code, bool);
+    const m = Map.empty.put(.c, true).put(.a, false);
+    try testing.expectEqual(@as(?bool, true), m.get(.c));
+    try testing.expectEqual(@as(?bool, false), m.get(.a));
+    try testing.expectEqual(@as(?bool, null), m.get(.b));
+    try testing.expectEqual(@as(usize, 2), m.count());
+}
+
+// ---- EnumArray ----
+
+/// An array keyed by an enum, backed by a dense array.
+/// If the enum is not dense, a mapping will be constructed from
+/// enum values to dense indices.  This type does no dynamic
+/// allocation and can be copied by value.
+pub fn EnumArray(comptime E: type, comptime V: type) type {
+    return struct {
+        const Self = @This();
+
+        /// The index mapping for this map
+        pub const Indexer = EnumIndexer(E);
+        /// The key type used to index this map
+        pub const Key = Indexer.Key;
+        /// The value type stored in this map
+        pub const Value = V;
+        /// The number of possible keys in the map
+        pub const len = Indexer.count;
+
+        values: [Indexer.count]Value,
+
+        pub fn init(init_values: EnumFieldStruct(E, Value, null)) Self {
+            return initDefault(null, init_values);
+        }
+
+        /// Initializes values in the enum array, with the specified default.
+        pub fn initDefault(comptime default: ?Value, init_values: EnumFieldStruct(E, Value, default)) Self {
+            return .{ .values = initFrom(default, 0, init_values) };
+        }
+
+        fn initFrom(comptime default: ?Value, comptime i: usize, init_values: EnumFieldStruct(E, Value, default)) [len - i]Value {
+            if (i == len) return .{};
+            const tag = comptime @tagName(Indexer.keyForIndex(i));
+            return [1]Value{@field(init_values, tag)} ++ initFrom(default, i + 1, init_values);
+        }
+
+        pub fn initFill(v: Value) Self {
+            return .{ .values = @splat(v) };
+        }
+
+        /// Returns the value in the array associated with a key.
+        pub fn get(self: Self, key: Key) Value {
+            return self.values[Indexer.indexOf(key)];
+        }
+
+        /// Returns the array with the value in the slot associated with a key set.
+        pub fn set(self: Self, key: Key, value: Value) Self {
+            return .{ .values = mem.arrayWith(Value, len, self.values, Indexer.indexOf(key), value) };
+        }
+
+        /// Iterates over the items in the array, in index order. The iterator holds a copy of the array.
+        pub fn iterator(self: &Self) Iterator {
+            return .{ .values = self.values, .index = 0 };
+        }
+
+        /// An entry in the array.
+        pub const Entry = struct {
+            /// The key associated with this entry.
+            key: Key,
+
+            /// A copy of the value in the array associated with this key.
+            value: Value,
+        };
+
+        pub const Iterator = struct {
+            values: [Indexer.count]Value,
+            index: usize = 0,
+
+            /// Returns the iterator past the next entry and the entry, or the same iterator and null at the end.
+            pub fn next(self: Iterator) struct { Iterator, ?Entry } {
+                const index = self.index;
+                if (index < Indexer.count) {
+                    return .{
+                        .{ .values = self.values, .index = index + 1 },
+                        .{ .key = Indexer.keyForIndex(index), .value = self.values[index] },
+                    };
+                }
+                return .{ self, null };
+            }
+        };
+    };
+}
+
+test EnumArray {
+    const Color = enum { red, green, blue };
+    const Array = EnumArray(Color, u8);
+
+    const a = Array.init(.{ .red = 1, .green = 2, .blue = 3 });
+    try testing.expectEqual(@as(u8, 1), a.get(.red));
+    try testing.expectEqual(@as(u8, 3), a.get(.blue));
+    const b = a.set(.green, 20);
+    try testing.expectEqual(@as(u8, 20), b.get(.green));
+    try testing.expectEqual(@as(u8, 2), a.get(.green));
+
+    const filled = Array.initFill(7);
+    try testing.expectEqual(@as(u8, 7), filled.get(.blue));
+    const defaulted = Array.initDefault(5, .{ .green = 9 });
+    try testing.expectEqual(@as(u8, 5), defaulted.get(.red));
+    try testing.expectEqual(@as(u8, 9), defaulted.get(.green));
+
+    const first = a.iterator().next();
+    try testing.expectEqual(Color.red, first[1].?.key);
+    try testing.expectEqual(@as(u8, 1), first[1].?.value);
+    const second = first[0].next();
+    try testing.expectEqual(Color.green, second[1].?.key);
+    const third = second[0].next();
+    try testing.expectEqual(@as(u8, 3), third[1].?.value);
+    try testing.expectEqual(@as(?Array.Entry, null), third[0].next()[1]);
+
+    // a sparse enum
+    const Code = enum(u8) { x = 40, y = 2, z = 9 };
+    const codes = EnumArray(Code, u16).init(.{ .x = 400, .y = 20, .z = 90 });
+    try testing.expectEqual(@as(u16, 20), codes.get(.y));
+    try testing.expectEqual(@as(u16, 90), codes.get(.z));
+    try testing.expectEqual(@as(u16, 400), codes.get(.x));
+}
