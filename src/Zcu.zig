@@ -463,6 +463,7 @@ pub const StdLangDecl = enum {
     ExportOptions,
     ExternOptions,
     BranchHint,
+    Region,
 
     Type,
     @"Type.Fn",
@@ -549,6 +550,7 @@ pub const StdLangDecl = enum {
             .ExportOptions,
             .ExternOptions,
             .BranchHint,
+            .Region,
             .assembly,
             .@"assembly.Clobbers",
             => .type,

@@ -2780,7 +2780,17 @@ fn genBodyInner(f: *Function, body: []const Air.Inst.Index) Error!void {
 
         const result_value = switch (air_tags[@backingInt(inst)]) {
             // zig fmt: off
-            .inferred_alloc, .inferred_alloc_comptime => unreachable,
+            .inferred_alloc,
+            .inferred_alloc_comptime,
+            .crust_move,
+            .crust_freeze,
+            .crust_region_begin,
+            .crust_region_end,
+            .crust_scope_begin,
+            .crust_scope_end,
+            .crust_spawn,
+            .crust_join,
+            => unreachable,
 
             // Possible because `Air.Legalize.scalarize_bit_cast_vector_non_elementwise` is enabled.
             .legalize_vec_elem_val   => try airArrayElemVal(f, inst),

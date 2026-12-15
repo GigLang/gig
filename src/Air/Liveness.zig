@@ -483,7 +483,17 @@ fn analyzeInst(
         .work_group_id,
         => return analyzeOperands(a, pass, data, inst, .{ .none, .none, .none }),
 
-        .inferred_alloc, .inferred_alloc_comptime => unreachable,
+        .inferred_alloc,
+        .inferred_alloc_comptime,
+        .crust_move,
+        .crust_freeze,
+        .crust_region_begin,
+        .crust_region_end,
+        .crust_scope_begin,
+        .crust_scope_end,
+        .crust_spawn,
+        .crust_join,
+        => unreachable,
 
         .trap,
         .unreach,

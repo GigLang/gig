@@ -21,7 +21,7 @@ const Air = @import("Air.zig");
 const Zir = frontend.Zir;
 const Zcu = @import("Zcu.zig");
 const Namespace = Zcu.Namespace;
-const CompileError = Zcu.CompileError;
+pub const CompileError = Zcu.CompileError;
 const SemaError = Zcu.SemaError;
 const LazySrcLoc = Zcu.LazySrcLoc;
 const RangeSet = @import("RangeSet.zig");
@@ -1476,14 +1476,14 @@ fn analyzeBodyInner(
                     .float_op_result_ty => try sema.zirFloatOpResultType(block, extended),
                     .crust_unique_type => try sema.zirCrustQualifierType(block, extended, .unique),
                     .crust_frozen_type => try sema.zirCrustQualifierType(block, extended, .frozen),
+                    .crust_move => try sema.zirCrustMove(block, extended),
+                    .crust_freeze => try sema.zirCrustFreeze(block, extended),
                     .crust_unsafe_block => try sema.zirCrustUnsafeBlock(block, inst, extended),
+                    .crust_region_begin => try sema.zirCrustRegionBegin(block, extended),
+                    .crust_region_end => try sema.zirCrustRegionEnd(block, extended),
                     .crust_undef => try sema.zirCrustUndef(block, extended),
                     // Crust semantic analysis for these constructs lands in a later phase.
-                    .crust_move,
-                    .crust_freeze,
                     .crust_unique_update,
-                    .crust_region_begin,
-                    .crust_region_end,
                     .crust_scope_begin,
                     .crust_scope_end,
                     .crust_spawn,
@@ -27134,7 +27134,7 @@ fn namespaceLookupRef(
     return try sema.analyzeNavRef(block, src, nav);
 }
 
-fn namespaceLookupVal(
+pub fn namespaceLookupVal(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
@@ -35515,6 +35515,7 @@ fn getExpectedBuiltinFnType(sema: *Sema, decl: Zcu.StdLangDecl) CompileError!Typ
         .ExportOptions,
         .ExternOptions,
         .BranchHint,
+        .Region,
         .assembly,
         .@"assembly.Clobbers",
         .Type,
@@ -36013,6 +36014,51 @@ fn zirCrustQualifierType(
     return .fromType(qual_ty);
 }
 
+fn zirCrustMove(
+    sema: *Sema,
+    block: *Block,
+    extended: Zir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const operand = sema.resolveInst(extra.operand);
+    const operand_ty = sema.typeOf(operand);
+    if (block.isComptime() or block.is_typeof or sema.resolveValue(operand) != null) {
+        return operand;
+    }
+    return block.addTyOp(.crust_move, operand_ty, operand);
+}
+
+fn zirCrustFreeze(
+    sema: *Sema,
+    block: *Block,
+    extended: Zir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    const operand = sema.resolveInst(extra.operand);
+    const operand_ty = sema.typeOf(operand);
+    if (operand_ty.isFrozen(zcu)) {
+        return sema.fail(block, src, "cannot freeze value of type '{f}': value is already frozen", .{operand_ty.fmt(zcu)});
+    }
+    if (!operand_ty.isUnique(zcu)) {
+        return sema.fail(block, src, "cannot freeze non-unique type '{f}'; 'freeze' requires a uniquely owned ('unique') value", .{operand_ty.fmt(zcu)});
+    }
+    const frozen_ty: Type = .fromInterned(try ip.getCrustQualType(
+        zcu.comp.gpa,
+        zcu.comp.io,
+        pt.tid,
+        .frozen,
+        operand_ty.unwrapCrustQual(zcu).toIntern(),
+    ));
+    if (sema.resolveValue(operand)) |val| {
+        return .fromValue(try pt.getCoerced(val, frozen_ty));
+    }
+    return block.addTyOp(.crust_freeze, frozen_ty, operand);
+}
+
 fn zirCrustUnsafeBlock(
     sema: *Sema,
     parent_block: *Block,
@@ -36064,5 +36110,43 @@ fn zirCrustUnsafeBlock(
     defer label.merges.deinit(gpa);
 
     return sema.resolveBlockBody(parent_block, src, &child_block, body, inst, &label.merges);
+}
+
+fn zirCrustRegionBegin(
+    sema: *Sema,
+    block: *Block,
+    extended: Zir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const extra = sema.code.extraData(Zir.Inst.CrustRegionBegin, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    const region_ty = try sema.getStdLangType(src, .Region);
+    try sema.ensureLayoutResolved(region_ty, src, .init);
+    if (block.isComptime()) {
+        return sema.fail(block, src, "'region' blocks are runtime lexical arenas and cannot be evaluated at comptime", .{});
+    }
+    return block.addInst(.{
+        .tag = .crust_region_begin,
+        .data = .{ .ty_pl = .{
+            .ty = region_ty,
+            .payload = extended.small,
+        } },
+    });
+}
+
+fn zirCrustRegionEnd(
+    sema: *Sema,
+    block: *Block,
+    extended: Zir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    _ = sema;
+    if (block.isComptime() or block.is_typeof) return .void_value;
+    _ = try block.addInst(.{
+        .tag = .crust_region_end,
+        .data = .{ .pl_op = .{
+            .operand = .none,
+            .payload = extended.small,
+        } },
+    });
+    return .void_value;
 }
 

@@ -1352,7 +1352,17 @@ fn genInst(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         // No soft float legalizations are enabled.
         .legalize_compiler_rt_call => unreachable,
 
-        .inferred_alloc, .inferred_alloc_comptime => unreachable,
+        .inferred_alloc,
+        .inferred_alloc_comptime,
+        .crust_move,
+        .crust_freeze,
+        .crust_region_begin,
+        .crust_region_end,
+        .crust_scope_begin,
+        .crust_scope_end,
+        .crust_spawn,
+        .crust_join,
+        => unreachable,
 
         .legalize_vec_elem_val => cg.airArrayElemVal(inst),
         .legalize_vec_store_elem => {

@@ -60928,7 +60928,17 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
                 } });
                 try slot.finish(inst, &.{}, &.{}, cg);
             },
-            .inferred_alloc, .inferred_alloc_comptime => unreachable,
+            .inferred_alloc,
+            .inferred_alloc_comptime,
+            .crust_move,
+            .crust_freeze,
+            .crust_region_begin,
+            .crust_region_end,
+            .crust_scope_begin,
+            .crust_scope_end,
+            .crust_spawn,
+            .crust_join,
+            => unreachable,
             .ret_ptr => {
                 const ty = air_datas[@backingInt(inst)].ty;
                 var slot = switch (cg.ret_mcv.long) {

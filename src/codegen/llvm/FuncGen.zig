@@ -572,7 +572,17 @@ fn genBody(self: *FuncGen, body: []const Air.Inst.Index, coverage_point: Air.Cov
 
             .runtime_nav_ptr => try self.airRuntimeNavPtr(inst),
 
-            .inferred_alloc, .inferred_alloc_comptime => unreachable,
+            .inferred_alloc,
+            .inferred_alloc_comptime,
+            .crust_move,
+            .crust_freeze,
+            .crust_region_begin,
+            .crust_region_end,
+            .crust_scope_begin,
+            .crust_scope_end,
+            .crust_spawn,
+            .crust_join,
+            => unreachable,
 
             .dbg_stmt => try self.airDbgStmt(inst),
             .dbg_empty_stmt => try self.airDbgEmptyStmt(inst),

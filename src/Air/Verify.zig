@@ -432,6 +432,14 @@ fn body(verify: *Verify, body_insts: []const Air.Inst.Index) Error!void {
             .legalize_vec_store_elem,
             .legalize_vec_elem_val,
             .legalize_compiler_rt_call,
+            .crust_move,
+            .crust_freeze,
+            .crust_region_begin,
+            .crust_region_end,
+            .crust_scope_begin,
+            .crust_scope_end,
+            .crust_spawn,
+            .crust_join,
             => {},
         }
         if (air.typeOfIndex(inst, ip).isNoReturn(zcu)) {

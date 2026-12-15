@@ -18,6 +18,7 @@ const ZonGen = frontend.ZonGen;
 const Io = std.Io;
 
 const Air = @import("../Air.zig");
+const CrustCheck = @import("../Crust/Check.zig");
 const Builtin = @import("../Builtin.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
@@ -3525,6 +3526,16 @@ fn analyzeFuncBodyInner(
     });
     sema.air_extra.appendSliceAssumeCapacity(@ptrCast(inner_block.instructions.items));
     sema.air_extra.items[@backingInt(Air.ExtraIndex.main_block)] = main_block_index;
+
+    // Run Crust post-Sema ownership, borrow, freeze, region, structured-concurrency,
+    // and guaranteed tail-call verification, then lower/strip Crust markers before codegen.
+    CrustCheck.run(pt, &sema, &inner_block, func_index, .{
+        .instructions = sema.air_instructions.slice(),
+        .extra = sema.air_extra,
+    }) catch |err| switch (err) {
+        error.ComptimeReturn, error.ComptimeBreak => unreachable,
+        else => |e| return e,
+    };
 
     // Resolving inferred error sets is done *before* setting the function
     // state to success, so that "unable to resolve inferred error set" errors

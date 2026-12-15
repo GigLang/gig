@@ -252,6 +252,14 @@ pub fn analyze(isel: *Select, air_body: []const Air.Inst.Index) !void {
         },
         .inferred_alloc,
         .inferred_alloc_comptime,
+        .crust_move,
+        .crust_freeze,
+        .crust_region_begin,
+        .crust_region_end,
+        .crust_scope_begin,
+        .crust_scope_end,
+        .crust_spawn,
+        .crust_join,
         .wasm_memory_size,
         .wasm_memory_grow,
         .work_item_id,
@@ -2700,7 +2708,17 @@ pub fn body(isel: *Select, air_body: []const Air.Inst.Index) codegen.Error!void 
             }
             if (air.next()) |next_air_tag| continue :air_tag next_air_tag;
         },
-        .inferred_alloc, .inferred_alloc_comptime => unreachable,
+        .inferred_alloc,
+        .inferred_alloc_comptime,
+        .crust_move,
+        .crust_freeze,
+        .crust_region_begin,
+        .crust_region_end,
+        .crust_scope_begin,
+        .crust_scope_end,
+        .crust_spawn,
+        .crust_join,
+        => unreachable,
         .assembly => {
             const ty_pl = air.data(air.inst_index).ty_pl;
             const unwrapped_asm = isel.air.unwrapAsm(air.inst_index);
