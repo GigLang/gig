@@ -1481,13 +1481,13 @@ fn analyzeBodyInner(
                     .crust_unsafe_block => try sema.zirCrustUnsafeBlock(block, inst, extended),
                     .crust_region_begin => try sema.zirCrustRegionBegin(block, extended),
                     .crust_region_end => try sema.zirCrustRegionEnd(block, extended),
+                    .crust_scope_begin => try sema.zirCrustScopeBegin(block, extended),
+                    .crust_scope_end => try sema.zirCrustScopeEnd(block, extended),
+                    .crust_spawn => try sema.zirCrustSpawn(block, extended),
+                    .crust_join => try sema.zirCrustJoin(block, extended),
                     .crust_undef => try sema.zirCrustUndef(block, extended),
                     // Crust semantic analysis for these constructs lands in a later phase.
                     .crust_unique_update,
-                    .crust_scope_begin,
-                    .crust_scope_end,
-                    .crust_spawn,
-                    .crust_join,
                     => return sema.fail(block, block.nodeOffset(.zero), "Crust semantic analysis for this construct is not implemented yet", .{}),
                 };
             },
@@ -36150,3 +36150,131 @@ fn zirCrustRegionEnd(
     return .void_value;
 }
 
+fn zirCrustScopeBegin(
+    sema: *Sema,
+    block: *Block,
+    extended: Zir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    if (block.isComptime()) {
+        return sema.fail(block, src, "'scope' blocks cannot be evaluated at comptime", .{});
+    }
+    const io_ref: Air.Inst.Ref = if (extra.operand != .none) sema.resolveInst(extra.operand) else .none;
+    _ = try block.addInst(.{
+        .tag = .crust_scope_begin,
+        .data = .{ .pl_op = .{
+            .operand = io_ref,
+            .payload = extended.small,
+        } },
+    });
+    return .void_value;
+}
+
+fn zirCrustScopeEnd(
+    sema: *Sema,
+    block: *Block,
+    extended: Zir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    _ = sema;
+    if (block.isComptime() or block.is_typeof) return .void_value;
+    _ = try block.addInst(.{
+        .tag = .crust_scope_end,
+        .data = .{ .pl_op = .{
+            .operand = .none,
+            .payload = extended.small,
+        } },
+    });
+    return .void_value;
+}
+
+fn zirCrustSpawn(
+    sema: *Sema,
+    block: *Block,
+    extended: Zir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const extra = sema.code.extraData(Zir.Inst.CrustSpawn, extended.operand);
+    const src = block.nodeOffset(extra.data.node);
+    if (block.isComptime()) {
+        return sema.fail(block, src, "'spawn' cannot be evaluated at comptime", .{});
+    }
+
+    const callee_raw = sema.resolveInst(extra.data.callee);
+    const callee_ty_raw = sema.typeOf(callee_raw);
+    const func_ty: Type = switch (callee_ty_raw.zigTypeTag(zcu)) {
+        .@"fn" => callee_ty_raw,
+        .pointer => blk: {
+            const child = callee_ty_raw.childType(zcu);
+            if (child.zigTypeTag(zcu) != .@"fn") {
+                return sema.fail(block, src, "'spawn' callee must be a function, found '{f}'", .{callee_ty_raw.fmt(zcu)});
+            }
+            break :blk child;
+        },
+        else => return sema.fail(block, src, "'spawn' callee must be a function, found '{f}'", .{callee_ty_raw.fmt(zcu)}),
+    };
+
+    const fn_info = zcu.typeToFunc(func_ty).?;
+    if (fn_info.is_unsafe) {
+        try sema.requireUnsafe(block, src, "spawning an 'unsafe fn'");
+    }
+    const param_types = fn_info.param_types.get(ip);
+    if (extra.data.args_len != param_types.len) {
+        return sema.fail(block, src, "expected {d} arguments to spawned function, found {d}", .{
+            param_types.len, extra.data.args_len,
+        });
+    }
+
+    const raw_args = sema.code.extra[extra.end..][0..extra.data.args_len];
+    const coerced_args = try sema.arena.alloc(Air.Inst.Ref, extra.data.args_len);
+    for (raw_args, 0..) |arg_raw, idx| {
+        const arg_zir: Zir.Inst.Ref = @fromBackingInt(@intCast(arg_raw));
+        const arg_air = sema.resolveInst(arg_zir);
+        const param_ty: Type = .fromInterned(param_types[idx]);
+        coerced_args[idx] = try sema.coerce(block, param_ty, arg_air, src);
+        if (param_ty.containsRawPtr(zcu)) {
+            try sema.requireUnsafe(block, src, "capturing a raw pointer in 'spawn'");
+        }
+    }
+
+    const callee_ref: Air.Inst.Ref = if (callee_ty_raw.zigTypeTag(zcu) == .@"fn")
+        try sema.analyzeRef(block, src, callee_raw, .none)
+    else
+        callee_raw;
+
+    const ret_ty: Type = .fromInterned(fn_info.return_type);
+    try sema.ensureLayoutResolved(ret_ty, src, .return_type);
+
+    try sema.air_extra.ensureUnusedCapacity(sema.gpa, @typeInfo(Air.CrustSpawn).@"struct".field_names.len + coerced_args.len);
+    const payload = sema.addExtraAssumeCapacity(Air.CrustSpawn{
+        .scope_id = extended.small,
+        .callee = callee_ref,
+        .args_len = @intCast(coerced_args.len),
+    });
+    sema.air_extra.appendSliceAssumeCapacity(@ptrCast(coerced_args));
+
+    return block.addInst(.{
+        .tag = .crust_spawn,
+        .data = .{ .ty_pl = .{
+            .ty = ret_ty,
+            .payload = payload,
+        } },
+    });
+}
+
+fn zirCrustJoin(
+    sema: *Sema,
+    block: *Block,
+    extended: Zir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    if (block.isComptime()) {
+        return sema.fail(block, src, "'join' cannot be evaluated at comptime", .{});
+    }
+    const task_ref = sema.resolveInst(extra.operand);
+    const task_ty = sema.typeOf(task_ref);
+    return block.addTyOp(.crust_join, task_ty, task_ref);
+}
