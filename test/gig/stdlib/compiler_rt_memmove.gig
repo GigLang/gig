@@ -1,0 +1,151 @@
+// EXPECT-STDOUT: memmove-ok
+const std = @import("std");
+
+// Everything the checks compare against is a formula (`pat`) or a constant computed with Python 3; the byte
+// buffers are initialised at run time, so nothing is folded away at compile time.
+
+fn rt(x: usize) usize {
+    return x + std.debug.writeFd(1, "");
+}
+
+fn writeNum(n: usize) void {
+    if (n >= 10) writeNum(n / 10);
+    const d: [1]u8 = .{'0' + @as(u8, @intCast(n % 10))};
+    std.debug.writeStderr(&d);
+}
+
+fn fail(what: []u8, a: usize, b: usize, c: usize) noreturn {
+    std.debug.writeStderr(what);
+    std.debug.writeStderr(" (");
+    writeNum(a);
+    std.debug.writeStderr(", ");
+    writeNum(b);
+    std.debug.writeStderr(", ");
+    writeNum(c);
+    std.debug.writeStderr(")\n");
+    @panic("mem test failed");
+}
+
+/// The byte at index `i` of the source pattern.
+fn pat(i: usize) u8 {
+    return @truncate(i *% 131 +% 17);
+}
+
+unsafe fn initPattern(p: [*]raw u8, n: usize) void {
+    for (0..n) |i| {
+        p[i] = pat(i);
+    }
+}
+
+unsafe fn fillBytes(p: [*]raw u8, v: u8, n: usize) void {
+    for (0..n) |i| {
+        p[i] = v;
+    }
+}
+
+/// FNV-1a (64 bit) of `n` bytes.
+unsafe fn fnv(p: [*]raw u8, n: usize) u64 {
+    return fnvFrom(p, 0, n, 0xCBF29CE484222325);
+}
+
+unsafe fn fnvFrom(p: [*]raw u8, i: usize, n: usize, h: u64) u64 {
+    if (i >= n) return h;
+    tail return fnvFrom(p, i + 1, n, (h ^ p[i]) *% 0x100000001B3);
+}
+
+extern fn memmove(dest: ?[*]raw u8, src: ?[*]raw const u8, len: usize) callconv(.c) ?[*]raw u8;
+
+/// Moves `len` bytes from `m + so` to `m + doff` inside one pattern-initialised buffer; every byte of the window
+/// must then be either part of the moved block (the original byte it came from) or untouched.
+unsafe fn checkMove(m: [*]raw u8, so: usize, doff: usize, len: usize, window: usize) void {
+    initPattern(m, window);
+    const r = memmove(m + doff, m + so, len);
+    if (r.? != m + doff) fail("memmove returned a different pointer", so, doff, len);
+    for (0..window) |i| {
+        const want: u8 = if (i >= doff and i < doff + len) pat(so + (i - doff)) else pat(i);
+        if (m[i] != want) fail("memmove: wrong byte", len, so * 1000 + doff, i);
+    }
+}
+
+/// Every overlap from "destination 39 below the source" to "39 above" (and the same address), for every length
+/// up to 200: both directions, the small paths and the block paths.
+unsafe fn sweepSmall(m: [*]raw u8) void {
+    for (0..201) |len| {
+        for (0..79) |k| {
+            checkMove(m, 40, 1 + k, len, 300);
+        }
+    }
+}
+
+const big_lens = [_]usize{ 255, 256, 257, 511, 512, 513, 1000, 4095, 4096, 4097 };
+const deltas = [_]usize{ 1, 2, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 100, 129, 1000, 4097 };
+
+unsafe fn sweepBig(m: [*]raw u8) void {
+    for (big_lens) |len| {
+        for (deltas) |delta| {
+            // destination above the source (copy runs backwards) and below it (forwards); the base keeps both in the buffer
+            checkMove(m, 4100, 4100 + delta, len, 12400);
+            checkMove(m, 4100 + delta, 4100, len, 12400);
+        }
+    }
+}
+
+const Row = struct { dst: usize, src: usize, len: usize, hash: u64 };
+
+// FNV-1a of a 1100-byte pattern buffer after the move, computed by Python 3 (`m[d:d+n] = bytes(m[s:s+n])`).
+const rows = [_]Row{
+    .{ .dst = 3, .src = 0, .len = 1000, .hash = 0x4bff6630e2b9545d },
+    .{ .dst = 0, .src = 3, .len = 1000, .hash = 0xc39ed127eafab87d },
+    .{ .dst = 64, .src = 0, .len = 33, .hash = 0x646212a9df4b8065 },
+    .{ .dst = 0, .src = 64, .len = 33, .hash = 0x38b258178c9d7a65 },
+    .{ .dst = 1, .src = 0, .len = 70, .hash = 0x5bfc2a4de8839139 },
+    .{ .dst = 0, .src = 1, .len = 70, .hash = 0xd4b1c06a575e0fa1 },
+    .{ .dst = 16, .src = 0, .len = 100, .hash = 0xb5815c9688622d05 },
+    .{ .dst = 0, .src = 16, .len = 100, .hash = 0x9ca3b647c7ad7d85 },
+    .{ .dst = 31, .src = 0, .len = 64, .hash = 0x615f54cc2da81865 },
+    .{ .dst = 0, .src = 31, .len = 64, .hash = 0x2e143e12c9df6ce5 },
+    .{ .dst = 5, .src = 5, .len = 90, .hash = 0x3ca62e0307c94b25 },
+    .{ .dst = 10, .src = 3, .len = 17, .hash = 0xb9b6212a5904a81c },
+    .{ .dst = 3, .src = 10, .len = 17, .hash = 0x3253a8ba6e2cec8e },
+    .{ .dst = 8, .src = 0, .len = 1090, .hash = 0x8a9fcb0442c7d625 },
+    .{ .dst = 0, .src = 8, .len = 1090, .hash = 0xaea255126785f325 },
+    .{ .dst = 2, .src = 0, .len = 8, .hash = 0x99ff4cc11a614675 },
+};
+
+unsafe fn checkRows(m: [*]raw u8) void {
+    for (rows, 0..) |row, k| {
+        initPattern(m, 1100);
+        _ = memmove(m + row.dst, m + row.src, row.len);
+        if (fnv(m, 1100) != row.hash) fail("memmove: wrong hash of the result", k, row.dst, row.len);
+    }
+}
+
+/// `@memmove` of run-time sized, overlapping slices is lowered to a call of `memmove`.
+unsafe fn checkBuiltin(m: [*]raw u8) void {
+    const len = rt(150);
+    initPattern(m, 400);
+    @memmove(m[13..][0..len], m[10..][0..len]);
+    for (0..400) |i| {
+        const want: u8 = if (i >= 13 and i < 13 + len) pat(10 + (i - 13)) else pat(i);
+        if (m[i] != want) fail("@memmove (up): wrong byte", len, 0, i);
+    }
+    initPattern(m, 400);
+    @memmove(m[10..][0..len], m[13..][0..len]);
+    for (0..400) |i| {
+        const want: u8 = if (i >= 10 and i < 10 + len) pat(13 + (i - 10)) else pat(i);
+        if (m[i] != want) fail("@memmove (down): wrong byte", len, 0, i);
+    }
+}
+
+pub fn main() void {
+    const buf: struct { items: [12800]u8 } = .{ .items = @splat(@intCast(rt(0))) };
+    unsafe {
+        const m: [*]raw u8 = @ptrCast(@constCast(&buf.items));
+        sweepSmall(m);
+        sweepBig(m);
+        checkRows(m);
+        checkBuiltin(m);
+        if (memmove(null, null, 0) != null) fail("memmove(null, null, 0)", 0, 0, 0);
+    }
+    std.debug.writeStdout("memmove-ok\n");
+}

@@ -1,0 +1,159 @@
+// EXPECT-STDOUT: bcmp-ok
+const std = @import("std");
+
+// Everything the checks compare against is a formula (`pat`) or a constant computed with Python 3; the byte
+// buffers are initialised at run time, so nothing is folded away at compile time.
+
+fn rt(x: usize) usize {
+    return x + std.debug.writeFd(1, "");
+}
+
+fn writeNum(n: usize) void {
+    if (n >= 10) writeNum(n / 10);
+    const d: [1]u8 = .{'0' + @as(u8, @intCast(n % 10))};
+    std.debug.writeStderr(&d);
+}
+
+fn fail(what: []u8, a: usize, b: usize, c: usize) noreturn {
+    std.debug.writeStderr(what);
+    std.debug.writeStderr(" (");
+    writeNum(a);
+    std.debug.writeStderr(", ");
+    writeNum(b);
+    std.debug.writeStderr(", ");
+    writeNum(c);
+    std.debug.writeStderr(")\n");
+    @panic("mem test failed");
+}
+
+/// The byte at index `i` of the source pattern.
+fn pat(i: usize) u8 {
+    return @truncate(i *% 131 +% 17);
+}
+
+unsafe fn initPattern(p: [*]raw u8, n: usize) void {
+    for (0..n) |i| {
+        p[i] = pat(i);
+    }
+}
+
+unsafe fn fillBytes(p: [*]raw u8, v: u8, n: usize) void {
+    for (0..n) |i| {
+        p[i] = v;
+    }
+}
+
+/// FNV-1a (64 bit) of `n` bytes.
+unsafe fn fnv(p: [*]raw u8, n: usize) u64 {
+    return fnvFrom(p, 0, n, 0xCBF29CE484222325);
+}
+
+unsafe fn fnvFrom(p: [*]raw u8, i: usize, n: usize, h: u64) u64 {
+    if (i >= n) return h;
+    tail return fnvFrom(p, i + 1, n, (h ^ p[i]) *% 0x100000001B3);
+}
+
+extern fn memcmp(a: ?[*]raw const u8, b: ?[*]raw const u8, len: usize) callconv(.c) c_int;
+extern fn bcmp(a: ?[*]raw const u8, b: ?[*]raw const u8, len: usize) callconv(.c) c_int;
+
+const Row = struct { n: usize, p: usize, v: u8, want: c_int };
+
+// `a` is the pattern, `b` the pattern with byte `p` replaced by `v`; `want` is `a[p] - v` when `p < n` and 0 when
+// the difference is beyond the compared length (Python 3).
+const rows = [_]Row{
+    .{ .n = 10, .p = 3, .v = 0, .want = 154 },
+    .{ .n = 10, .p = 3, .v = 255, .want = -101 },
+    .{ .n = 10, .p = 9, .v = 255, .want = -83 },
+    .{ .n = 10, .p = 10, .v = 7, .want = 0 },
+    .{ .n = 16, .p = 7, .v = 128, .want = 38 },
+    .{ .n = 16, .p = 8, .v = 127, .want = -86 },
+    .{ .n = 17, .p = 16, .v = 0, .want = 65 },
+    .{ .n = 64, .p = 63, .v = 1, .want = 77 },
+    .{ .n = 64, .p = 0, .v = 200, .want = -183 },
+    .{ .n = 100, .p = 99, .v = 3, .want = 183 },
+    .{ .n = 100, .p = 50, .v = 255, .want = -88 },
+    .{ .n = 33, .p = 32, .v = 9, .want = 104 },
+    .{ .n = 8, .p = 8, .v = 1, .want = 0 },
+    .{ .n = 1, .p = 0, .v = 1, .want = 16 },
+    .{ .n = 0, .p = 0, .v = 1, .want = 0 },
+};
+
+const offsets = [_]usize{ 0, 1, 3, 7 };
+
+/// `bcmp` returns 0 for equal buffers and 1 for different ones; callers may only rely on zero versus non-zero.
+fn ok(got: c_int, want: c_int) bool {
+    return got == (if (want == 0) @as(c_int, 0) else 1);
+}
+
+/// A buffer pair where `b` equals `a` except for byte `p` of the compared window (set to `v`).
+unsafe fn prepare(a: [*]raw u8, b: [*]raw u8, p: usize, v: u8) void {
+    initPattern(a, 400);
+    initPattern(b, 400);
+    b[p] = v;
+}
+
+unsafe fn checkOne(a: [*]raw u8, b: [*]raw u8, ao: usize, bo: usize, n: usize, p: usize, v: u8) void {
+    prepare(a + ao, b + bo, p, v);
+    const diff = pat(p);
+    const differs = p < n and diff != v;
+    const want: c_int = if (differs) @as(c_int, diff) - @as(c_int, v) else 0;
+    const got = bcmp(a + ao, b + bo, n);
+    if (!ok(got, want)) fail("bcmp: wrong result", n, p, ao * 10 + bo);
+}
+
+unsafe fn sweep(a: [*]raw u8, b: [*]raw u8) void {
+    for (0..71) |n| {
+        for (0..72) |p| {
+            for (offsets) |ao| {
+                for (offsets) |bo| {
+                    // the byte below, above, a zero, and 0xff (unsigned comparison)
+                    checkOne(a, b, ao, bo, n, p, pat(p) +% 1);
+                    checkOne(a, b, ao, bo, n, p, pat(p) -% 1);
+                    checkOne(a, b, ao, bo, n, p, 0);
+                    checkOne(a, b, ao, bo, n, p, 0xFF);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn checkRows(a: [*]raw u8, b: [*]raw u8) void {
+    for (rows, 0..) |row, k| {
+        prepare(a, b, row.p, row.v);
+        const got = bcmp(a, b, row.n);
+        if (!ok(got, row.want)) fail("bcmp: wrong result for a table row", k, row.n, row.p);
+    }
+}
+
+unsafe fn checkLarge(a: [*]raw u8, b: [*]raw u8) void {
+    // 4000 equal bytes, then one difference at the very end, and one past the compared length
+    for ([_]usize{ 1000, 3999, 4000 }) |p| {
+        for ([_]usize{ 0, 1, 3999, 4000, 4001 }) |n| {
+            initPattern(a, 4100);
+            initPattern(b, 4100);
+            b[p] = pat(p) +% 5;
+            const want: c_int = if (p < n) @as(c_int, pat(p)) - @as(c_int, pat(p) +% 5) else 0;
+            const got = bcmp(a, b, n);
+            if (!ok(got, want)) fail("bcmp: wrong result on a large buffer", n, p, 0);
+        }
+    }
+}
+
+pub fn main() void {
+    const left: struct { items: [4100]u8 } = .{ .items = @splat(@intCast(rt(0))) };
+    const right: struct { items: [4100]u8 } = .{ .items = @splat(@intCast(rt(0))) };
+    unsafe {
+        const a: [*]raw u8 = @ptrCast(@constCast(&left.items));
+        const b: [*]raw u8 = @ptrCast(@constCast(&right.items));
+        sweep(a, b);
+        checkRows(a, b);
+        checkLarge(a, b);
+        // equal buffers, and a zero length (null pointers are fine then)
+        initPattern(a, 4100);
+        initPattern(b, 4100);
+        if (bcmp(a, b, 4100) != 0) fail("equal buffers", 0, 0, 0);
+        if (bcmp(a + 1, b + 1, 4097) != 0) fail("equal buffers, odd length", 0, 0, 0);
+        if (bcmp(null, null, 0) != 0) fail("zero length", 0, 0, 0);
+    }
+    std.debug.writeStdout("bcmp-ok\n");
+}

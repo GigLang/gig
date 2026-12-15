@@ -1,0 +1,143 @@
+// EXPECT-STDOUT: memcpy-ok
+const std = @import("std");
+
+// Everything the checks compare against is a formula (`pat`) or a constant computed with Python 3; the byte
+// buffers are initialised at run time, so nothing is folded away at compile time.
+
+fn rt(x: usize) usize {
+    return x + std.debug.writeFd(1, "");
+}
+
+fn writeNum(n: usize) void {
+    if (n >= 10) writeNum(n / 10);
+    const d: [1]u8 = .{'0' + @as(u8, @intCast(n % 10))};
+    std.debug.writeStderr(&d);
+}
+
+fn fail(what: []u8, a: usize, b: usize, c: usize) noreturn {
+    std.debug.writeStderr(what);
+    std.debug.writeStderr(" (");
+    writeNum(a);
+    std.debug.writeStderr(", ");
+    writeNum(b);
+    std.debug.writeStderr(", ");
+    writeNum(c);
+    std.debug.writeStderr(")\n");
+    @panic("mem test failed");
+}
+
+/// The byte at index `i` of the source pattern.
+fn pat(i: usize) u8 {
+    return @truncate(i *% 131 +% 17);
+}
+
+unsafe fn initPattern(p: [*]raw u8, n: usize) void {
+    for (0..n) |i| {
+        p[i] = pat(i);
+    }
+}
+
+unsafe fn fillBytes(p: [*]raw u8, v: u8, n: usize) void {
+    for (0..n) |i| {
+        p[i] = v;
+    }
+}
+
+/// FNV-1a (64 bit) of `n` bytes.
+unsafe fn fnv(p: [*]raw u8, n: usize) u64 {
+    return fnvFrom(p, 0, n, 0xCBF29CE484222325);
+}
+
+unsafe fn fnvFrom(p: [*]raw u8, i: usize, n: usize, h: u64) u64 {
+    if (i >= n) return h;
+    tail return fnvFrom(p, i + 1, n, (h ^ p[i]) *% 0x100000001B3);
+}
+
+extern fn memcpy(dest: ?[*]raw u8, src: ?[*]raw const u8, len: usize) callconv(.c) ?[*]raw u8;
+
+const small_offsets = [_]usize{ 0, 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 33 };
+
+/// Copies `len` bytes from `s + so` to `d + doff` (the destination was filled with 0xA5 first) and checks the
+/// copy, the bytes around it, and the returned pointer.
+unsafe fn checkCopy(s: [*]raw u8, d: [*]raw u8, so: usize, doff: usize, len: usize, window: usize) void {
+    fillBytes(d, 0xA5, window);
+    const r = memcpy(d + doff, s + so, len);
+    if (r.? != d + doff) fail("memcpy returned a different pointer", so, doff, len);
+    for (0..window) |i| {
+        const want: u8 = if (i >= doff and i < doff + len) pat(so + (i - doff)) else 0xA5;
+        if (d[i] != want) fail("memcpy: wrong byte", len, so * 1000 + doff, i);
+    }
+}
+
+unsafe fn sweepSmall(s: [*]raw u8, d: [*]raw u8) void {
+    for (0..201) |len| {
+        for (small_offsets) |so| {
+            for (small_offsets) |doff| {
+                checkCopy(s, d, so, doff, len, 300);
+            }
+        }
+    }
+}
+
+const big_lens = [_]usize{ 255, 256, 257, 511, 512, 513, 1000, 2047, 4096, 4097 };
+const big_offsets = [_]usize{ 0, 1, 7, 8, 63 };
+
+unsafe fn sweepBig(s: [*]raw u8, d: [*]raw u8) void {
+    for (big_lens) |len| {
+        for (big_offsets) |so| {
+            for (big_offsets) |doff| {
+                checkCopy(s, d, so, doff, len, 4400);
+            }
+        }
+    }
+}
+
+const Row = struct { dst: usize, src: usize, len: usize, hash: u64 };
+
+// FNV-1a of the 1100-byte destination after the copy, computed by Python 3 on a bytearray.
+const rows = [_]Row{
+    .{ .dst = 5, .src = 3, .len = 1000, .hash = 0x14fafee3a5453491 },
+    .{ .dst = 0, .src = 0, .len = 7, .hash = 0xd8acca25104dc7a8 },
+    .{ .dst = 17, .src = 1, .len = 64, .hash = 0xc20bd7583f08aaf9 },
+    .{ .dst = 1, .src = 2, .len = 65, .hash = 0xdf6bfbaf3a30577 },
+    .{ .dst = 0, .src = 9, .len = 0, .hash = 0x1b86340dfbaeb1f9 },
+    .{ .dst = 3, .src = 3, .len = 33, .hash = 0x8c02f2968ed54794 },
+    .{ .dst = 31, .src = 0, .len = 200, .hash = 0x5a11d7ded8d61a9 },
+    .{ .dst = 2, .src = 5, .len = 3, .hash = 0xf927af5887245291 },
+};
+
+unsafe fn checkRows(s: [*]raw u8, d: [*]raw u8) void {
+    for (rows, 0..) |row, k| {
+        fillBytes(d, 0xA5, 1100);
+        _ = memcpy(d + row.dst, s + row.src, row.len);
+        if (fnv(d, 1100) != row.hash) fail("memcpy: wrong hash of the result", k, row.dst, row.len);
+    }
+}
+
+/// `@memcpy` of run-time sized slices is lowered to a call of `memcpy`.
+unsafe fn checkBuiltin(s: [*]raw u8, d: [*]raw u8) void {
+    const len = rt(150);
+    fillBytes(d, 0xA5, 300);
+    @memcpy(d[10..][0..len], s[20..][0..len]);
+    for (0..300) |i| {
+        const want: u8 = if (i >= 10 and i < 10 + len) pat(20 + (i - 10)) else 0xA5;
+        if (d[i] != want) fail("@memcpy: wrong byte", len, 0, i);
+    }
+}
+
+pub fn main() void {
+    const src: struct { items: [4400]u8 } = .{ .items = @splat(@intCast(rt(0))) };
+    const dst: struct { items: [4400]u8 } = .{ .items = @splat(@intCast(rt(0))) };
+    unsafe {
+        const s: [*]raw u8 = @ptrCast(@constCast(&src.items));
+        const d: [*]raw u8 = @ptrCast(@constCast(&dst.items));
+        initPattern(s, 4400);
+        sweepSmall(s, d);
+        sweepBig(s, d);
+        checkRows(s, d);
+        checkBuiltin(s, d);
+        // a zero-length copy touches nothing, not even through a null pointer
+        if (memcpy(null, null, 0) != null) fail("memcpy(null, null, 0)", 0, 0, 0);
+    }
+    std.debug.writeStdout("memcpy-ok\n");
+}

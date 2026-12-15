@@ -1,3 +1,303 @@
-//! compiler_rt: mem (not ported yet).
+//! compiler_rt: the `mem*` functions the compiler lowers `@memcpy`, `@memmove` and friends to (and that C code
+//! linked into a Gig program calls): `memcpy`, `memmove`, `memset`, `memcmp` and `bcmp`.
+//!
+//! None of these may be implemented with an operation the compiler itself lowers to one of them (`@memcpy`,
+//! `@memset`, copying or initializing a large aggregate, `= undefined` on one), or they would call themselves.
+//! They work on scalars and `@Vector`s only, through raw pointers, so everything here is `unsafe`.
+//!
+//! Strategy, shared by copy and fill: sizes up to 64 bytes are handled branch-wise with a few possibly
+//! overlapping loads and stores of 1, 4, 8, 16 bytes (every load happens before every store, so the small
+//! path is also correct for overlapping `memmove`); larger sizes use `rep movsb`/`rep stosb` on x86_64 and a
+//! loop over 32-byte blocks elsewhere.
 
-comptime {}
+const builtin = @import("builtin");
+
+comptime {
+    unsafe {
+        @export(&memcpy, .{ .name = "memcpy", .linkage = .strong });
+        @export(&memmove, .{ .name = "memmove", .linkage = .strong });
+        @export(&memset, .{ .name = "memset", .linkage = .strong });
+        @export(&memcmp, .{ .name = "memcmp", .linkage = .strong });
+        @export(&bcmp, .{ .name = "bcmp", .linkage = .strong });
+    }
+}
+
+const V16 = @Vector(16, u8);
+
+/// `rep movsb`/`rep stosb` are the fast path for big blocks where the target has them.
+const have_rep = builtin.cpu.arch == .x86_64;
+
+// ---- unaligned loads and stores ----------------------------------------------------------------------------
+
+unsafe inline fn load16(p: [*]raw const u8) V16 {
+    const q: *align(1) raw const V16 = @ptrCast(p);
+    return q.*;
+}
+
+unsafe inline fn store16(p: [*]raw u8, v: V16) void {
+    const q: *align(1) raw V16 = @ptrCast(p);
+    q.* = v;
+}
+
+unsafe inline fn load8(p: [*]raw const u8) u64 {
+    const q: *align(1) raw const u64 = @ptrCast(p);
+    return q.*;
+}
+
+unsafe inline fn store8(p: [*]raw u8, v: u64) void {
+    const q: *align(1) raw u64 = @ptrCast(p);
+    q.* = v;
+}
+
+unsafe inline fn load4(p: [*]raw const u8) u32 {
+    const q: *align(1) raw const u32 = @ptrCast(p);
+    return q.*;
+}
+
+unsafe inline fn store4(p: [*]raw u8, v: u32) void {
+    const q: *align(1) raw u32 = @ptrCast(p);
+    q.* = v;
+}
+
+// ---- memcpy, memmove ---------------------------------------------------------------------------------------
+
+/// Copies `len` bytes from `src` to `dest`; the regions must not overlap. Returns `dest`.
+fn memcpy(dest: ?[*]raw u8, src: ?[*]raw const u8, len: usize) callconv(.c) ?[*]raw u8 {
+    if (len == 0) return dest;
+    unsafe {
+        copyForward(dest.?, src.?, len);
+    }
+    return dest;
+}
+
+/// Copies `len` bytes from `src` to `dest`; the regions may overlap. Returns `dest`.
+fn memmove(dest: ?[*]raw u8, src: ?[*]raw const u8, len: usize) callconv(.c) ?[*]raw u8 {
+    if (len == 0) return dest;
+    unsafe {
+        const d = dest.?;
+        const s = src.?;
+        // `dest - src` (wrapping) is in 1 .. len - 1 exactly when `dest` starts inside the source: a forward copy
+        // would overwrite source bytes before they are read, so go backwards.
+        const gap = @intFromPtr(d) -% @intFromPtr(s);
+        if (gap != 0 and gap < len) {
+            copyBackward(d, s, len);
+        } else {
+            copyForward(d, s, len);
+        }
+    }
+    return dest;
+}
+
+/// Copies up to 64 bytes, `len >= 1`. Every load happens before the first store.
+unsafe fn copySmall(d: [*]raw u8, s: [*]raw const u8, len: usize) void {
+    @setRuntimeSafety(false);
+    if (len < 16) {
+        if (len < 4) {
+            const mid = len / 2;
+            const b0 = s[0];
+            const b1 = s[mid];
+            const b2 = s[len - 1];
+            d[0] = b0;
+            d[mid] = b1;
+            d[len - 1] = b2;
+            return;
+        }
+        if (len < 8) {
+            const last = len - 4;
+            const h = load4(s);
+            const t = load4(s + last);
+            store4(d, h);
+            store4(d + last, t);
+            return;
+        }
+        const last = len - 8;
+        const h = load8(s);
+        const t = load8(s + last);
+        store8(d, h);
+        store8(d + last, t);
+        return;
+    }
+    if (len <= 32) {
+        const last = len - 16;
+        const h = load16(s);
+        const t = load16(s + last);
+        store16(d, h);
+        store16(d + last, t);
+        return;
+    }
+    // 33 .. 64: the first and last 32 bytes cover everything.
+    const last = len - 32;
+    const h0 = load16(s);
+    const h1 = load16(s + 16);
+    const t0 = load16(s + last);
+    const t1 = load16(s + last + 16);
+    store16(d, h0);
+    store16(d + 16, h1);
+    store16(d + last, t0);
+    store16(d + last + 16, t1);
+}
+
+/// Copies front to back; also correct when `d` is below `s` and the regions overlap.
+unsafe fn copyForward(d: [*]raw u8, s: [*]raw const u8, len: usize) void {
+    @setRuntimeSafety(false);
+    if (len <= 64) {
+        copySmall(d, s, len);
+        return;
+    }
+    if (have_rep) {
+        asm volatile ("rep movsb"
+            :
+            : [d] "{rdi}" (d),
+              [s] "{rsi}" (s),
+              [n] "{rcx}" (len),
+            : .{ .rdi = true, .rsi = true, .rcx = true, .memory = true });
+        return;
+    }
+    // The last 32 bytes are read before anything is written: they would be overwritten by the blocks otherwise.
+    const last = len - 32;
+    const t0 = load16(s + last);
+    const t1 = load16(s + last + 16);
+    for (0..len / 32) |i| {
+        const off = i * 32;
+        const b0 = load16(s + off);
+        const b1 = load16(s + off + 16);
+        store16(d + off, b0);
+        store16(d + off + 16, b1);
+    }
+    store16(d + last, t0);
+    store16(d + last + 16, t1);
+}
+
+/// Copies back to front; for `d` above `s` with overlapping regions.
+unsafe fn copyBackward(d: [*]raw u8, s: [*]raw const u8, len: usize) void {
+    @setRuntimeSafety(false);
+    if (len <= 64) {
+        copySmall(d, s, len);
+        return;
+    }
+    // The first 32 bytes are read before anything is written, and stored last.
+    const h0 = load16(s);
+    const h1 = load16(s + 16);
+    const blocks = len / 32;
+    for (0..blocks) |i| {
+        const off = len - 32 * (i + 1);
+        const b0 = load16(s + off);
+        const b1 = load16(s + off + 16);
+        store16(d + off, b0);
+        store16(d + off + 16, b1);
+    }
+    store16(d, h0);
+    store16(d + 16, h1);
+}
+
+// ---- memset ------------------------------------------------------------------------------------------------
+
+/// Sets `len` bytes at `dest` to the low byte of `c`. Returns `dest`.
+fn memset(dest: ?[*]raw u8, c: c_int, len: usize) callconv(.c) ?[*]raw u8 {
+    if (len == 0) return dest;
+    const b: u8 = @truncate(@as(c_uint, @bitCast(c)));
+    unsafe {
+        fill(dest.?, b, len);
+    }
+    return dest;
+}
+
+unsafe fn fill(d: [*]raw u8, b: u8, len: usize) void {
+    @setRuntimeSafety(false);
+    if (len < 16) {
+        if (len < 4) {
+            d[0] = b;
+            d[len / 2] = b;
+            d[len - 1] = b;
+            return;
+        }
+        if (len < 8) {
+            const p4 = @as(u32, b) *% 0x01010101;
+            store4(d, p4);
+            store4(d + (len - 4), p4);
+            return;
+        }
+        const p8 = @as(u64, b) *% 0x0101010101010101;
+        store8(d, p8);
+        store8(d + (len - 8), p8);
+        return;
+    }
+    // 8-byte stores of the byte pattern (not a vector splat: not every backend has one).
+    const p = @as(u64, b) *% 0x0101010101010101;
+    if (len <= 32) {
+        store8(d, p);
+        store8(d + 8, p);
+        store8(d + (len - 16), p);
+        store8(d + (len - 8), p);
+        return;
+    }
+    if (len <= 64) {
+        store8(d, p);
+        store8(d + 8, p);
+        store8(d + 16, p);
+        store8(d + 24, p);
+        store8(d + (len - 32), p);
+        store8(d + (len - 24), p);
+        store8(d + (len - 16), p);
+        store8(d + (len - 8), p);
+        return;
+    }
+    if (have_rep) {
+        asm volatile ("rep stosb"
+            :
+            : [d] "{rdi}" (d),
+              [n] "{rcx}" (len),
+              [b] "{rax}" (@as(usize, b)),
+            : .{ .rdi = true, .rcx = true, .memory = true });
+        return;
+    }
+    for (0..len / 32) |i| {
+        const off = i * 32;
+        store8(d + off, p);
+        store8(d + off + 8, p);
+        store8(d + off + 16, p);
+        store8(d + off + 24, p);
+    }
+    store8(d + (len - 32), p);
+    store8(d + (len - 24), p);
+    store8(d + (len - 16), p);
+    store8(d + (len - 8), p);
+}
+
+// ---- memcmp, bcmp ------------------------------------------------------------------------------------------
+
+/// Compares `len` bytes as unsigned numbers: the difference of the first two bytes that differ (negative,
+/// zero or positive), 0 when all are equal.
+fn memcmp(a: ?[*]raw const u8, b: ?[*]raw const u8, len: usize) callconv(.c) c_int {
+    if (len == 0) return 0;
+    return unsafe blk: {
+        break :blk compare(a.?, b.?, len);
+    };
+}
+
+/// Whether `len` bytes are equal: 0 when they are, 1 when they are not.
+fn bcmp(a: ?[*]raw const u8, b: ?[*]raw const u8, len: usize) callconv(.c) c_int {
+    if (len == 0) return 0;
+    return unsafe blk: {
+        break :blk if (compare(a.?, b.?, len) == 0) 0 else 1;
+    };
+}
+
+unsafe fn compare(a: [*]raw const u8, b: [*]raw const u8, len: usize) c_int {
+    @setRuntimeSafety(false);
+    // Eight bytes at a time until two words differ, then the bytes of that word.
+    const words = len / 8;
+    for (0..words) |w| {
+        const off = w * 8;
+        if (load8(a + off) != load8(b + off)) return compareBytes(a, b, off, off + 8);
+    }
+    return compareBytes(a, b, words * 8, len);
+}
+
+unsafe fn compareBytes(a: [*]raw const u8, b: [*]raw const u8, from: usize, to: usize) c_int {
+    @setRuntimeSafety(false);
+    for (from..to) |i| {
+        if (a[i] != b[i]) return @as(c_int, a[i]) - @as(c_int, b[i]);
+    }
+    return 0;
+}
