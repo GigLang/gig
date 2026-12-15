@@ -704,6 +704,26 @@ pub fn build(b: *std.Build) !void {
         .test_target_filters = test_target_filters,
     })) |test_llvm_ir_step| test_step.dependOn(test_llvm_ir_step);
 
+    const test_crust_step = b.step("test-crust", "Run the Crust language and compiler test suite");
+    const crust_test_runner = b.addExecutable(.{
+        .name = "crust-test-runner",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/crust/runner.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    const run_crust_tests = b.addRunArtifact(crust_test_runner);
+    run_crust_tests.addArtifactArg(exe);
+    run_crust_tests.addDirectoryArg(b.path("lib"));
+    run_crust_tests.addDirectoryArg(b.path("test/crust"));
+    if (test_filters.len > 0) {
+        for (test_filters) |f| {
+            run_crust_tests.addArg("--filter");
+            run_crust_tests.addArg(f);
+        }
+    }
+    test_crust_step.dependOn(&run_crust_tests.step);
 
     const update_mingw_step = b.step("update-mingw", "Update crust's bundled mingw");
     const opt_mingw_src_path = b.option([]const u8, "mingw-src", "path to mingw-w64 source directory");
