@@ -1,0 +1,2022 @@
+//! Unicode: UTF-8, UTF-16LE and WTF-8 encoding, decoding, validation and conversion.
+//!
+//! Ported from Zig's `std.unicode`. Gig has no mutable slices, no `var` and no `*Iterator`, so the shapes
+//! that Zig expresses by writing into caller memory or by mutating an iterator are different here:
+//!
+//! * `utf8Encode(c)` returns `.{ bytes, len }`, a `[4]u8` and the number of bytes used (Zig: `utf8Encode(c, out)`
+//!   returns the length). The same holds for `wtf8Encode`.
+//! * Functions that Zig gives an output buffer (`utf16LeToUtf8(utf8, utf16le)`, `utf8ToUtf16Le(utf16le, utf8)`,
+//!   `wtf8ToUtf8Lossy`) take the capacity `N` as a `comptime` argument instead and return `.{ array, len }`.
+//!   Asserts that the result fits in `N`.
+//! * The `...Alloc` functions return `unique OwnedSlice(T)` and the caller gives it back with
+//!   `allocator.free(T, move result)`. The `...AllocZ` variants return the buffer including its terminating
+//!   zero (there are no sentinel-terminated owned slices yet), so `result.len == string_len + 1`.
+//! * Iterators are values: `nextCodepoint` takes the iterator and returns `.{ next_iterator, ?codepoint }`
+//!   (so does `nextCodepointSlice`; `peek` and `peekCodepoint` just read). Visit every codepoint with
+//!   recursion that carries the iterator:
+//!
+//! ```
+//! fn count(it: Utf8Iterator, n: usize) usize {
+//!     const step = it.nextCodepoint();
+//!     if (step[1] == null) return n;
+//!     tail return count(step[0], n + 1);
+//! }
+//! // count(try Utf8View.init("hi there")).iterator(), 0)
+//! ```
+//!
+//! * The `std.array_list.Managed` variants (`utf8ToUtf16LeArrayList`, ...) take and return a `unique ArrayList`.
+//! * `fmtUtf8` and `fmtUtf16Le` write to a `std.Io.Writer` and wait for that interface (DEPENDS on the
+//!   fmt/Io writer batch). `utf8ReplaceIllFormedAlloc` and `utf16LeToUtf8LossyAlloc` do the same replacement
+//!   of ill-formed input without a writer, and `Utf8LossyIterator` is the decoder a future `fmtUtf8` runs.
+//! * No SIMD fast paths: scans are plain recursion (`tail return`).
+//!
+//! UTF-16LE strings are `[]u16` whose elements are little-endian code units, as in Zig.
+
+const std = @import("std.gig");
+const builtin = @import("builtin");
+const textbuf = @import("textbuf.gig");
+
+const assert = std.debug.assert;
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+
+/// Use this to replace an unknown, unrecognized, or unrepresentable character.
+///
+/// See also: https://en.wikipedia.org/wiki/Specials_(Unicode_block)#Replacement_character
+pub const replacement_character: u21 = 0xFFFD;
+pub const replacement_character_utf8: [3]u8 = .{ 0xEF, 0xBF, 0xBD };
+
+/// UTF-16LE code units are little-endian whatever the machine; these convert to and from the machine's order.
+const native_little = switch (builtin.cpu.arch) {
+    .aarch64_be, .armeb, .mips, .mips64, .powerpc, .powerpc64, .s390x, .sparc, .sparc64, .m68k, .hppa, .hppa64 => false,
+    else => true,
+};
+
+fn leToNative(x: u16) u16 {
+    return if (native_little) x else @byteSwap(x);
+}
+
+fn nativeToLe(x: u16) u16 {
+    return if (native_little) x else @byteSwap(x);
+}
+
+/// Returns how many bytes the UTF-8 representation would require
+/// for the given codepoint.
+pub fn utf8CodepointSequenceLength(c: u21) error{CodepointTooLarge}!u3 {
+    if (c < 0x80) return @as(u3, 1);
+    if (c < 0x800) return @as(u3, 2);
+    if (c < 0x10000) return @as(u3, 3);
+    if (c < 0x110000) return @as(u3, 4);
+    return error.CodepointTooLarge;
+}
+
+/// Given the first byte of a UTF-8 codepoint,
+/// returns a number 1-4 indicating the total length of the codepoint in bytes.
+/// If this byte does not match the form of a UTF-8 start byte, returns Utf8InvalidStartByte.
+pub fn utf8ByteSequenceLength(first_byte: u8) error{Utf8InvalidStartByte}!u3 {
+    return switch (first_byte) {
+        0b0000_0000...0b0111_1111 => 1,
+        0b1100_0000...0b1101_1111 => 2,
+        0b1110_0000...0b1110_1111 => 3,
+        0b1111_0000...0b1111_0111 => 4,
+        else => error.Utf8InvalidStartByte,
+    };
+}
+
+/// Encodes the given codepoint into a UTF-8 byte sequence.
+/// c: the codepoint.
+/// Errors: if c cannot be encoded in UTF-8.
+/// Returns: the bytes and the number of them that are used (`.{ bytes, len }`); the rest of `bytes` is zero.
+/// Zig writes into a caller buffer and returns the length.
+pub fn utf8Encode(c: u21) error{ Utf8CannotEncodeSurrogateHalf, CodepointTooLarge }!struct { [4]u8, u3 } {
+    return utf8EncodeImpl(c, .cannot_encode_surrogate_half);
+}
+
+const Surrogates = enum {
+    cannot_encode_surrogate_half,
+    can_encode_surrogate_half,
+};
+
+fn utf8EncodeImpl(c: u21, surrogates: Surrogates) error{ Utf8CannotEncodeSurrogateHalf, CodepointTooLarge }!struct { [4]u8, u3 } {
+    const length = try utf8CodepointSequenceLength(c);
+    switch (length) {
+        // The pattern for each is the same
+        // - Increasing the initial shift by 6 each time
+        // - Each time after the first shorten the shifted
+        //   value to a max of 0b111111 (63)
+        1 => return .{ .{ @as(u8, @intCast(c)), 0, 0, 0 }, 1 },
+        2 => return .{
+            .{
+                @as(u8, @intCast(0b11000000 | (c >> 6))),
+                @as(u8, @intCast(0b10000000 | (c & 0b111111))),
+                0,
+                0,
+            },
+            2,
+        },
+        3 => {
+            if (surrogates == .cannot_encode_surrogate_half and isSurrogateCodepoint(c)) {
+                return error.Utf8CannotEncodeSurrogateHalf;
+            }
+            return .{
+                .{
+                    @as(u8, @intCast(0b11100000 | (c >> 12))),
+                    @as(u8, @intCast(0b10000000 | ((c >> 6) & 0b111111))),
+                    @as(u8, @intCast(0b10000000 | (c & 0b111111))),
+                    0,
+                },
+                3,
+            };
+        },
+        4 => return .{
+            .{
+                @as(u8, @intCast(0b11110000 | (c >> 18))),
+                @as(u8, @intCast(0b10000000 | ((c >> 12) & 0b111111))),
+                @as(u8, @intCast(0b10000000 | ((c >> 6) & 0b111111))),
+                @as(u8, @intCast(0b10000000 | (c & 0b111111))),
+            },
+            4,
+        },
+        else => unreachable,
+    }
+}
+
+/// The UTF-8 bytes of a codepoint known at compile time, as an array of exactly the right length.
+pub fn utf8EncodeComptime(comptime c: u21) [
+    utf8CodepointSequenceLength(c) catch |err|
+        @compileError(@errorName(err))
+]u8 {
+    const encoded = comptime (utf8Encode(c) catch |err| @compileError(@errorName(err)));
+    return encoded[0][0..encoded[1]].*;
+}
+
+const Utf8DecodeError = Utf8Decode2Error || Utf8Decode3Error || Utf8Decode4Error;
+
+/// Deprecated. This function has an awkward API that is too easy to use incorrectly.
+pub fn utf8Decode(bytes: []u8) Utf8DecodeError!u21 {
+    return switch (bytes.len) {
+        1 => bytes[0],
+        2 => utf8Decode2(bytes[0..2].*),
+        3 => utf8Decode3(bytes[0..3].*),
+        4 => utf8Decode4(bytes[0..4].*),
+        else => unreachable,
+    };
+}
+
+const Utf8Decode2Error = error{
+    Utf8ExpectedContinuation,
+    Utf8OverlongEncoding,
+};
+
+pub fn utf8Decode2(bytes: [2]u8) Utf8Decode2Error!u21 {
+    assert(bytes[0] & 0b11100000 == 0b11000000);
+    if (bytes[1] & 0b11000000 != 0b10000000) return error.Utf8ExpectedContinuation;
+    const value: u21 = (@as(u21, bytes[0] & 0b00011111) << 6) | (bytes[1] & 0b00111111);
+    if (value < 0x80) return error.Utf8OverlongEncoding;
+    return value;
+}
+
+const Utf8Decode3Error = Utf8Decode3AllowSurrogateHalfError || error{
+    Utf8EncodesSurrogateHalf,
+};
+
+pub fn utf8Decode3(bytes: [3]u8) Utf8Decode3Error!u21 {
+    const value = try utf8Decode3AllowSurrogateHalf(bytes);
+
+    if (0xd800 <= value and value <= 0xdfff) return error.Utf8EncodesSurrogateHalf;
+
+    return value;
+}
+
+const Utf8Decode3AllowSurrogateHalfError = error{
+    Utf8ExpectedContinuation,
+    Utf8OverlongEncoding,
+};
+
+pub fn utf8Decode3AllowSurrogateHalf(bytes: [3]u8) Utf8Decode3AllowSurrogateHalfError!u21 {
+    assert(bytes[0] & 0b11110000 == 0b11100000);
+    if (bytes[1] & 0b11000000 != 0b10000000) return error.Utf8ExpectedContinuation;
+    if (bytes[2] & 0b11000000 != 0b10000000) return error.Utf8ExpectedContinuation;
+    const value: u21 = (@as(u21, bytes[0] & 0b00001111) << 12) |
+        (@as(u21, bytes[1] & 0b00111111) << 6) |
+        (bytes[2] & 0b00111111);
+    if (value < 0x800) return error.Utf8OverlongEncoding;
+    return value;
+}
+
+const Utf8Decode4Error = error{
+    Utf8ExpectedContinuation,
+    Utf8OverlongEncoding,
+    Utf8CodepointTooLarge,
+};
+
+pub fn utf8Decode4(bytes: [4]u8) Utf8Decode4Error!u21 {
+    assert(bytes[0] & 0b11111000 == 0b11110000);
+    if (bytes[1] & 0b11000000 != 0b10000000) return error.Utf8ExpectedContinuation;
+    if (bytes[2] & 0b11000000 != 0b10000000) return error.Utf8ExpectedContinuation;
+    if (bytes[3] & 0b11000000 != 0b10000000) return error.Utf8ExpectedContinuation;
+    const value: u21 = (@as(u21, bytes[0] & 0b00000111) << 18) |
+        (@as(u21, bytes[1] & 0b00111111) << 12) |
+        (@as(u21, bytes[2] & 0b00111111) << 6) |
+        (bytes[3] & 0b00111111);
+    if (value < 0x10000) return error.Utf8OverlongEncoding;
+    if (value > 0x10FFFF) return error.Utf8CodepointTooLarge;
+    return value;
+}
+
+/// Returns true if the given unicode codepoint can be encoded in UTF-8.
+pub fn utf8ValidCodepoint(value: u21) bool {
+    return switch (value) {
+        0xD800...0xDFFF => false, // Surrogates range
+        0x110000...0x1FFFFF => false, // Above the maximum codepoint value
+        else => true,
+    };
+}
+
+const Utf8CountCodepointsError = Utf8DecodeError || error{ Utf8InvalidStartByte, TruncatedInput };
+
+/// Returns the length of a supplied UTF-8 string literal in terms of unicode
+/// codepoints.
+pub fn utf8CountCodepoints(s: []u8) Utf8CountCodepointsError!usize {
+    return countCodepointsFrom(s, 0, 0);
+}
+
+fn countCodepointsFrom(s: []u8, i: usize, len: usize) Utf8CountCodepointsError!usize {
+    if (i >= s.len) return len;
+    const n = try utf8ByteSequenceLength(s[i]);
+    if (i + n > s.len) return error.TruncatedInput;
+    // ASCII (n == 1) needs no validation
+    if (n != 1) _ = try utf8Decode(s[i .. i + n]);
+    tail return countCodepointsFrom(s, i + n, len + 1);
+}
+
+/// Returns true if the input consists entirely of UTF-8 codepoints
+pub fn utf8ValidateSlice(input: []u8) bool {
+    return utf8ValidateSliceImpl(input, .cannot_encode_surrogate_half);
+}
+
+/// The length of a UTF-8 sequence from its first byte, and the range of the second byte that keeps the
+/// sequence well formed (this rules out overlong forms, surrogates and codepoints above U+10FFFF).
+const StartInfo = struct { size: usize, lo: u8, hi: u8 };
+
+fn startInfo(first_byte: u8, surrogates: Surrogates) ?StartInfo {
+    return switch (first_byte) {
+        0xC2...0xDF => .{ .size = 2, .lo = 0x80, .hi = 0xBF },
+        0xE0 => .{ .size = 3, .lo = 0xA0, .hi = 0xBF },
+        0xE1...0xEC, 0xEE...0xEF => .{ .size = 3, .lo = 0x80, .hi = 0xBF },
+        0xED => .{
+            .size = 3,
+            .lo = 0x80,
+            .hi = if (surrogates == .cannot_encode_surrogate_half) 0x9F else 0xBF,
+        },
+        0xF0 => .{ .size = 4, .lo = 0x90, .hi = 0xBF },
+        0xF1...0xF3 => .{ .size = 4, .lo = 0x80, .hi = 0xBF },
+        0xF4 => .{ .size = 4, .lo = 0x80, .hi = 0x8F },
+        else => null,
+    };
+}
+
+fn isContinuation(b: u8) bool {
+    return b & 0b11000000 == 0b10000000;
+}
+
+fn utf8ValidateSliceImpl(input: []u8, surrogates: Surrogates) bool {
+    return validateFrom(input, 0, surrogates);
+}
+
+fn validateFrom(input: []u8, i: usize, surrogates: Surrogates) bool {
+    if (i >= input.len) return true;
+    const first_byte = input[i];
+    if (first_byte < 0x80) {
+        tail return validateFrom(input, i + 1, surrogates);
+    }
+    const info = startInfo(first_byte, surrogates) orelse return false; // Illegal starter byte.
+    if (i + info.size > input.len) return false; // Short or invalid.
+    const c1 = input[i + 1];
+    if (c1 < info.lo or info.hi < c1) return false;
+    if (info.size >= 3 and !isContinuation(input[i + 2])) return false;
+    if (info.size == 4 and !isContinuation(input[i + 3])) return false;
+    tail return validateFrom(input, i + info.size, surrogates);
+}
+
+/// Utf8View iterates the code points of a utf-8 encoded string.
+///
+/// ```
+/// const view = try std.unicode.Utf8View.init("hi there");
+/// // visit(view.iterator()) where
+/// fn visit(it: Utf8Iterator) void {
+///     const next = it.nextCodepointSlice();
+///     const codepoint = next[1] orelse return;
+///     ...
+///     tail return visit(next[0]);
+/// }
+/// ```
+pub const Utf8View = struct {
+    bytes: []u8,
+
+    pub fn init(s: []u8) error{InvalidUtf8}!Utf8View {
+        if (!utf8ValidateSlice(s)) {
+            return error.InvalidUtf8;
+        }
+
+        return initUnchecked(s);
+    }
+
+    pub fn initUnchecked(s: []u8) Utf8View {
+        return Utf8View{ .bytes = s };
+    }
+
+    pub fn initComptime(comptime s: []u8) Utf8View {
+        return comptime if (init(s)) |r| r else |err| switch (err) {
+            error.InvalidUtf8 => {
+                @compileError("invalid utf8");
+            },
+        };
+    }
+
+    pub fn iterator(s: Utf8View) Utf8Iterator {
+        return Utf8Iterator{
+            .bytes = s.bytes,
+            .i = 0,
+        };
+    }
+};
+
+/// Iterates the codepoints of valid UTF-8 (`Utf8View`), as a value: every step takes the iterator and returns
+/// `.{ iterator_after_the_step, result }`, so `peek` and friends do not need to restore any state.
+pub const Utf8Iterator = CodepointIterator(.cannot_encode_surrogate_half);
+
+/// The iterator behind `Utf8Iterator` and `Wtf8Iterator`: they differ only in whether surrogate halves decode.
+fn CodepointIterator(comptime surrogates: Surrogates) type {
+    return struct {
+        bytes: []u8,
+        i: usize,
+
+        const Self = @This();
+
+        pub fn nextCodepointSlice(it: Self) struct { Self, ?[]u8 } {
+            if (it.i >= it.bytes.len) {
+                return .{ it, null };
+            }
+
+            const cp_len = utf8ByteSequenceLength(it.bytes[it.i]) catch unreachable;
+            const next: Self = .{ .bytes = it.bytes, .i = it.i + cp_len };
+            return .{ next, it.bytes[it.i .. it.i + cp_len] };
+        }
+
+        pub fn nextCodepoint(it: Self) struct { Self, ?u21 } {
+            const step = it.nextCodepointSlice();
+            const slice = step[1] orelse return .{ step[0], null };
+            const codepoint = switch (surrogates) {
+                .cannot_encode_surrogate_half => utf8Decode(slice) catch unreachable,
+                .can_encode_surrogate_half => wtf8Decode(slice) catch unreachable,
+            };
+            return .{ step[0], codepoint };
+        }
+
+        /// Look ahead at the next n codepoints without advancing the iterator.
+        /// If fewer than n codepoints are available, then return the remainder of the string.
+        pub fn peek(it: Self, n: usize) []u8 {
+            return it.bytes[it.i..peekEnd(it.bytes, it.i, n)];
+        }
+
+        /// Look ahead at the next codepoint without advancing the iterator.
+        /// If no codepoints exist, then returns null.
+        pub fn peekCodepoint(it: Self) ?u21 {
+            return it.nextCodepoint()[1];
+        }
+
+        fn peekEnd(bytes: []u8, i: usize, n: usize) usize {
+            if (n == 0 or i >= bytes.len) return i;
+            const cp_len = utf8ByteSequenceLength(bytes[i]) catch unreachable;
+            tail return peekEnd(bytes, i + cp_len, n - 1);
+        }
+    };
+}
+
+pub fn utf16IsHighSurrogate(c: u16) bool {
+    return c & ~@as(u16, 0x03ff) == 0xd800;
+}
+
+pub fn utf16IsLowSurrogate(c: u16) bool {
+    return c & ~@as(u16, 0x03ff) == 0xdc00;
+}
+
+/// Returns how many code units the UTF-16 representation would require
+/// for the given codepoint.
+pub fn utf16CodepointSequenceLength(c: u21) error{CodepointTooLarge}!u2 {
+    if (c <= 0xFFFF) return 1;
+    if (c <= 0x10FFFF) return 2;
+    return error.CodepointTooLarge;
+}
+
+test utf16CodepointSequenceLength {
+    try testing.expectEqual(@as(u2, 1), try utf16CodepointSequenceLength('a'));
+    try testing.expectEqual(@as(u2, 1), try utf16CodepointSequenceLength(0xFFFF));
+    try testing.expectEqual(@as(u2, 2), try utf16CodepointSequenceLength(0x10000));
+    try testing.expectEqual(@as(u2, 2), try utf16CodepointSequenceLength(0x10FFFF));
+    try testing.expectError(error.CodepointTooLarge, utf16CodepointSequenceLength(0x110000));
+}
+
+/// Given the first code unit of a UTF-16 codepoint, returns a number 1-2
+/// indicating the total length of the codepoint in UTF-16 code units.
+/// If this code unit does not match the form of a UTF-16 start code unit, returns Utf16InvalidStartCodeUnit.
+pub fn utf16CodeUnitSequenceLength(first_code_unit: u16) error{Utf16InvalidStartCodeUnit}!u2 {
+    if (utf16IsHighSurrogate(first_code_unit)) return 2;
+    if (utf16IsLowSurrogate(first_code_unit)) return error.Utf16InvalidStartCodeUnit;
+    return 1;
+}
+
+test utf16CodeUnitSequenceLength {
+    try testing.expectEqual(@as(u2, 1), try utf16CodeUnitSequenceLength('a'));
+    try testing.expectEqual(@as(u2, 1), try utf16CodeUnitSequenceLength(0xFFFF));
+    try testing.expectEqual(@as(u2, 2), try utf16CodeUnitSequenceLength(0xDBFF));
+    try testing.expectError(error.Utf16InvalidStartCodeUnit, utf16CodeUnitSequenceLength(0xDFFF));
+}
+
+/// Decodes the codepoint encoded in the given pair of UTF-16 code units.
+/// Asserts that `surrogate_pair.len >= 2` and that the first code unit is a high surrogate.
+/// If the second code unit is not a low surrogate, error.ExpectedSecondSurrogateHalf is returned.
+pub fn utf16DecodeSurrogatePair(surrogate_pair: []u16) error{ExpectedSecondSurrogateHalf}!u21 {
+    assert(surrogate_pair.len >= 2);
+    assert(utf16IsHighSurrogate(surrogate_pair[0]));
+    const high_half: u21 = surrogate_pair[0];
+    const low_half = surrogate_pair[1];
+    if (!utf16IsLowSurrogate(low_half)) return error.ExpectedSecondSurrogateHalf;
+    return 0x10000 + ((high_half & 0x03ff) << 10) | (low_half & 0x03ff);
+}
+
+/// Iterates the codepoints of a UTF-16LE string (`[]u16` of little-endian code units), as a value.
+pub const Utf16LeIterator = struct {
+    units: []u16,
+    i: usize,
+
+    pub fn init(s: []u16) Utf16LeIterator {
+        return Utf16LeIterator{
+            .units = s,
+            .i = 0,
+        };
+    }
+
+    pub const NextCodepointError = error{ DanglingSurrogateHalf, ExpectedSecondSurrogateHalf, UnexpectedSecondSurrogateHalf };
+
+    pub fn nextCodepoint(it: Utf16LeIterator) NextCodepointError!struct { Utf16LeIterator, ?u21 } {
+        assert(it.i <= it.units.len);
+        if (it.i == it.units.len) return .{ it, null };
+        const first = leToNative(it.units[it.i]);
+        if (utf16IsHighSurrogate(first)) {
+            // surrogate pair
+            if (it.i + 1 >= it.units.len) return error.DanglingSurrogateHalf;
+            const code_units = [2]u16{ first, leToNative(it.units[it.i + 1]) };
+            const codepoint = try utf16DecodeSurrogatePair(&code_units);
+            return .{ Utf16LeIterator{ .units = it.units, .i = it.i + 2 }, codepoint };
+        } else if (utf16IsLowSurrogate(first)) {
+            return error.UnexpectedSecondSurrogateHalf;
+        } else {
+            return .{ Utf16LeIterator{ .units = it.units, .i = it.i + 1 }, first };
+        }
+    }
+};
+
+/// Returns the length of a supplied UTF-16 string literal in terms of unicode
+/// codepoints.
+pub fn utf16CountCodepoints(utf16le: []u16) Utf16LeIterator.NextCodepointError!usize {
+    return utf16CountFrom(Utf16LeIterator.init(utf16le), 0);
+}
+
+fn utf16CountFrom(it: Utf16LeIterator, len: usize) Utf16LeIterator.NextCodepointError!usize {
+    const step = try it.nextCodepoint();
+    if (step[1] == null) return len;
+    tail return utf16CountFrom(step[0], len + 1);
+}
+
+// ---- tests: UTF-8 --------------------------------------------------------------------------------------
+
+test "utf8 encode" {
+    try comptime testUtf8Encode();
+    try testUtf8Encode();
+}
+
+fn testUtf8Encode() !void {
+    // A few taken from wikipedia a few taken elsewhere
+    const euro = try utf8Encode(try utf8Decode("€"));
+    try testing.expect(euro[1] == 3);
+    try testing.expect(euro[0][0] == 0b11100010);
+    try testing.expect(euro[0][1] == 0b10000010);
+    try testing.expect(euro[0][2] == 0b10101100);
+
+    const dollar = try utf8Encode(try utf8Decode("$"));
+    try testing.expect(dollar[1] == 1);
+    try testing.expect(dollar[0][0] == 0b00100100);
+
+    const cent = try utf8Encode(try utf8Decode("¢"));
+    try testing.expect(cent[1] == 2);
+    try testing.expect(cent[0][0] == 0b11000010);
+    try testing.expect(cent[0][1] == 0b10100010);
+
+    const gothic = try utf8Encode(try utf8Decode("𐍈"));
+    try testing.expect(gothic[1] == 4);
+    try testing.expect(gothic[0][0] == 0b11110000);
+    try testing.expect(gothic[0][1] == 0b10010000);
+    try testing.expect(gothic[0][2] == 0b10001101);
+    try testing.expect(gothic[0][3] == 0b10001000);
+}
+
+test "utf8 encode comptime" {
+    try testing.expectEqualSlices(u8, "€", &utf8EncodeComptime('€'));
+    try testing.expectEqualSlices(u8, "$", &utf8EncodeComptime('$'));
+    try testing.expectEqualSlices(u8, "¢", &utf8EncodeComptime('¢'));
+    try testing.expectEqualSlices(u8, "𐍈", &utf8EncodeComptime('𐍈'));
+    try testing.expectEqualSlices(u8, "\u{FFFD}", &replacement_character_utf8);
+}
+
+test "utf8 encode error" {
+    try comptime testUtf8EncodeError();
+    try testUtf8EncodeError();
+}
+
+fn testUtf8EncodeError() !void {
+    try testErrorEncode(0xd800, error.Utf8CannotEncodeSurrogateHalf);
+    try testErrorEncode(0xdfff, error.Utf8CannotEncodeSurrogateHalf);
+    try testErrorEncode(0x110000, error.CodepointTooLarge);
+    try testErrorEncode(0x1fffff, error.CodepointTooLarge);
+}
+
+fn testErrorEncode(codePoint: u21, expectedErr: anyerror) !void {
+    try testing.expectError(expectedErr, utf8Encode(codePoint));
+}
+
+test "utf8 iterator on ascii" {
+    try comptime testUtf8IteratorOnAscii();
+    try testUtf8IteratorOnAscii();
+}
+
+fn testUtf8IteratorOnAscii() !void {
+    const s = Utf8View.initComptime("abc");
+
+    const it1 = s.iterator();
+    const a = it1.nextCodepointSlice();
+    try testing.expectEqualStrings("a", a[1].?);
+    const b = a[0].nextCodepointSlice();
+    try testing.expectEqualStrings("b", b[1].?);
+    const c = b[0].nextCodepointSlice();
+    try testing.expectEqualStrings("c", c[1].?);
+    try testing.expect(c[0].nextCodepointSlice()[1] == null);
+
+    const it2 = s.iterator();
+    const p = it2.nextCodepoint();
+    try testing.expect(p[1].? == 'a');
+    const q = p[0].nextCodepoint();
+    try testing.expect(q[1].? == 'b');
+    const r = q[0].nextCodepoint();
+    try testing.expect(r[1].? == 'c');
+    try testing.expect(r[0].nextCodepoint()[1] == null);
+}
+
+test "utf8 view bad" {
+    try comptime testUtf8ViewBad();
+    try testUtf8ViewBad();
+}
+
+fn testUtf8ViewBad() !void {
+    // Compile-time error.
+    // const s3 = Utf8View.initComptime("\xfe\xf2");
+    try testing.expectError(error.InvalidUtf8, Utf8View.init("hel\xadlo"));
+}
+
+test "utf8 view ok" {
+    try comptime testUtf8ViewOk();
+    try testUtf8ViewOk();
+}
+
+fn testUtf8ViewOk() !void {
+    const s = Utf8View.initComptime("東京市");
+
+    const it1 = s.iterator();
+    const a = it1.nextCodepointSlice();
+    try testing.expectEqualStrings("東", a[1].?);
+    const b = a[0].nextCodepointSlice();
+    try testing.expectEqualStrings("京", b[1].?);
+    const c = b[0].nextCodepointSlice();
+    try testing.expectEqualStrings("市", c[1].?);
+    try testing.expect(c[0].nextCodepointSlice()[1] == null);
+
+    const it2 = s.iterator();
+    const p = it2.nextCodepoint();
+    try testing.expect(p[1].? == 0x6771);
+    const q = p[0].nextCodepoint();
+    try testing.expect(q[1].? == 0x4eac);
+    const r = q[0].nextCodepoint();
+    try testing.expect(r[1].? == 0x5e02);
+    try testing.expect(r[0].nextCodepoint()[1] == null);
+}
+
+test "validate slice" {
+    try comptime testValidateSlice();
+    try testValidateSlice();
+
+    // Zig skips chunks of ASCII with SIMD here; make sure the long prefix is scanned correctly anyway.
+    const str = @as([550]u8, @splat('a')) ++ "\xc0";
+    for (0..str.len - 3) |i| {
+        try testing.expect(!utf8ValidateSlice(str[i..]));
+    }
+}
+
+fn testValidateSlice() !void {
+    try testing.expect(utf8ValidateSlice("abc"));
+    try testing.expect(utf8ValidateSlice("abc\xdf\xbf"));
+    try testing.expect(utf8ValidateSlice(""));
+    try testing.expect(utf8ValidateSlice("a"));
+    try testing.expect(utf8ValidateSlice("abc"));
+    try testing.expect(utf8ValidateSlice("Ж"));
+    try testing.expect(utf8ValidateSlice("ЖЖ"));
+    try testing.expect(utf8ValidateSlice("брэд-ЛГТМ"));
+    try testing.expect(utf8ValidateSlice("☺☻☹"));
+    try testing.expect(utf8ValidateSlice("a\u{fffdb}"));
+    try testing.expect(utf8ValidateSlice("\xf4\x8f\xbf\xbf"));
+    try testing.expect(utf8ValidateSlice("abc\xdf\xbf"));
+
+    try testing.expect(!utf8ValidateSlice("abc\xc0"));
+    try testing.expect(!utf8ValidateSlice("abc\xc0abc"));
+    try testing.expect(!utf8ValidateSlice("aa\xe2"));
+    try testing.expect(!utf8ValidateSlice("\x42\xfa"));
+    try testing.expect(!utf8ValidateSlice("\x42\xfa\x43"));
+    try testing.expect(!utf8ValidateSlice("abc\xc0"));
+    try testing.expect(!utf8ValidateSlice("abc\xc0abc"));
+    try testing.expect(!utf8ValidateSlice("\xf4\x90\x80\x80"));
+    try testing.expect(!utf8ValidateSlice("\xf7\xbf\xbf\xbf"));
+    try testing.expect(!utf8ValidateSlice("\xfb\xbf\xbf\xbf\xbf"));
+    try testing.expect(!utf8ValidateSlice("\xc0\x80"));
+    try testing.expect(!utf8ValidateSlice("\xed\xa0\x80"));
+    try testing.expect(!utf8ValidateSlice("\xed\xbf\xbf"));
+}
+
+test "valid utf8" {
+    try comptime testValidUtf8();
+    try testValidUtf8();
+}
+
+fn testValidUtf8() !void {
+    try testValid("\x00", 0x0);
+    try testValid("\x20", 0x20);
+    try testValid("\x7f", 0x7f);
+    try testValid("\xc2\x80", 0x80);
+    try testValid("\xdf\xbf", 0x7ff);
+    try testValid("\xe0\xa0\x80", 0x800);
+    try testValid("\xe1\x80\x80", 0x1000);
+    try testValid("\xef\xbf\xbf", 0xffff);
+    try testValid("\xf0\x90\x80\x80", 0x10000);
+    try testValid("\xf1\x80\x80\x80", 0x40000);
+    try testValid("\xf3\xbf\xbf\xbf", 0xfffff);
+    try testValid("\xf4\x8f\xbf\xbf", 0x10ffff);
+}
+
+test "invalid utf8 continuation bytes" {
+    try comptime testInvalidUtf8ContinuationBytes();
+    try testInvalidUtf8ContinuationBytes();
+}
+
+fn testInvalidUtf8ContinuationBytes() !void {
+    // unexpected continuation
+    try testError("\x80", error.Utf8InvalidStartByte);
+    try testError("\xbf", error.Utf8InvalidStartByte);
+    // too many leading 1's
+    try testError("\xf8", error.Utf8InvalidStartByte);
+    try testError("\xff", error.Utf8InvalidStartByte);
+    // expected continuation for 2 byte sequences
+    try testError("\xc2", error.UnexpectedEof);
+    try testError("\xc2\x00", error.Utf8ExpectedContinuation);
+    try testError("\xc2\xc0", error.Utf8ExpectedContinuation);
+    // expected continuation for 3 byte sequences
+    try testError("\xe0", error.UnexpectedEof);
+    try testError("\xe0\x00", error.UnexpectedEof);
+    try testError("\xe0\xc0", error.UnexpectedEof);
+    try testError("\xe0\xa0", error.UnexpectedEof);
+    try testError("\xe0\xa0\x00", error.Utf8ExpectedContinuation);
+    try testError("\xe0\xa0\xc0", error.Utf8ExpectedContinuation);
+    // expected continuation for 4 byte sequences
+    try testError("\xf0", error.UnexpectedEof);
+    try testError("\xf0\x00", error.UnexpectedEof);
+    try testError("\xf0\xc0", error.UnexpectedEof);
+    try testError("\xf0\x90\x00", error.UnexpectedEof);
+    try testError("\xf0\x90\xc0", error.UnexpectedEof);
+    try testError("\xf0\x90\x80\x00", error.Utf8ExpectedContinuation);
+    try testError("\xf0\x90\x80\xc0", error.Utf8ExpectedContinuation);
+}
+
+test "overlong utf8 codepoint" {
+    try comptime testOverlongUtf8Codepoint();
+    try testOverlongUtf8Codepoint();
+}
+
+fn testOverlongUtf8Codepoint() !void {
+    try testError("\xc0\x80", error.Utf8OverlongEncoding);
+    try testError("\xc1\xbf", error.Utf8OverlongEncoding);
+    try testError("\xe0\x80\x80", error.Utf8OverlongEncoding);
+    try testError("\xe0\x9f\xbf", error.Utf8OverlongEncoding);
+    try testError("\xf0\x80\x80\x80", error.Utf8OverlongEncoding);
+    try testError("\xf0\x8f\xbf\xbf", error.Utf8OverlongEncoding);
+}
+
+test "misc invalid utf8" {
+    try comptime testMiscInvalidUtf8();
+    try testMiscInvalidUtf8();
+}
+
+fn testMiscInvalidUtf8() !void {
+    // codepoint out of bounds
+    try testError("\xf4\x90\x80\x80", error.Utf8CodepointTooLarge);
+    try testError("\xf7\xbf\xbf\xbf", error.Utf8CodepointTooLarge);
+    // surrogate halves
+    try testValid("\xed\x9f\xbf", 0xd7ff);
+    try testError("\xed\xa0\x80", error.Utf8EncodesSurrogateHalf);
+    try testError("\xed\xbf\xbf", error.Utf8EncodesSurrogateHalf);
+    try testValid("\xee\x80\x80", 0xe000);
+}
+
+test "utf8 iterator peeking" {
+    try comptime testUtf8Peeking();
+    try testUtf8Peeking();
+
+    try comptime testUtf8PeekCodepoint();
+    try testUtf8PeekCodepoint();
+}
+
+fn testUtf8Peeking() !void {
+    const s = Utf8View.initComptime("noël");
+    const it = s.iterator();
+
+    const n = it.nextCodepointSlice();
+    try testing.expectEqualStrings("n", n[1].?);
+    const rest = n[0];
+
+    try testing.expectEqualStrings("o", rest.peek(1));
+    try testing.expectEqualStrings("oë", rest.peek(2));
+    try testing.expectEqualStrings("oël", rest.peek(3));
+    try testing.expectEqualStrings("oël", rest.peek(4));
+    try testing.expectEqualStrings("oël", rest.peek(10));
+
+    const o = rest.nextCodepointSlice();
+    try testing.expectEqualStrings("o", o[1].?);
+    const e = o[0].nextCodepointSlice();
+    try testing.expectEqualStrings("ë", e[1].?);
+    const l = e[0].nextCodepointSlice();
+    try testing.expectEqualStrings("l", l[1].?);
+    try testing.expect(l[0].nextCodepointSlice()[1] == null);
+
+    try testing.expectEqualStrings("", l[0].peek(1));
+}
+
+fn testUtf8PeekCodepoint() !void {
+    const s = Utf8View.initComptime("東京市");
+    const it = s.iterator();
+
+    try testing.expect(it.peekCodepoint().? == 0x6771);
+    try testing.expect(it.peekCodepoint().? == 0x6771);
+    const a = it.nextCodepoint()[0];
+    try testing.expect(a.peekCodepoint().? == 0x4eac);
+    const b = a.nextCodepoint()[0];
+    try testing.expect(b.peekCodepoint().? == 0x5e02);
+    const c = b.nextCodepoint()[0];
+    try testing.expect(c.peekCodepoint() == null);
+}
+
+fn testError(bytes: []u8, expected_err: anyerror) !void {
+    try testing.expectError(expected_err, testDecode(bytes));
+}
+
+fn testValid(bytes: []u8, expected_codepoint: u21) !void {
+    try testing.expect((testDecode(bytes) catch unreachable) == expected_codepoint);
+}
+
+fn testDecode(bytes: []u8) !u21 {
+    const length = try utf8ByteSequenceLength(bytes[0]);
+    if (bytes.len < length) return error.UnexpectedEof;
+    try testing.expect(bytes.len == length);
+    return utf8Decode(bytes);
+}
+
+fn testUtf8CountCodepoints() !void {
+    try testing.expectEqual(@as(usize, 10), try utf8CountCodepoints("abcdefghij"));
+    try testing.expectEqual(@as(usize, 10), try utf8CountCodepoints("äåéëþüúíóö"));
+    try testing.expectEqual(@as(usize, 5), try utf8CountCodepoints("こんにちは"));
+    try testing.expectError(error.Utf8EncodesSurrogateHalf, utf8CountCodepoints("\xED\xA0\x80"));
+    try testing.expectError(error.TruncatedInput, utf8CountCodepoints("ab\xe3\x81"));
+    try testing.expectError(error.Utf8InvalidStartByte, utf8CountCodepoints("ab\xff"));
+}
+
+test "utf8 count codepoints" {
+    try testUtf8CountCodepoints();
+    try comptime testUtf8CountCodepoints();
+}
+
+fn testUtf8ValidCodepoint() !void {
+    try testing.expect(utf8ValidCodepoint('e'));
+    try testing.expect(utf8ValidCodepoint('ë'));
+    try testing.expect(utf8ValidCodepoint('は'));
+    try testing.expect(utf8ValidCodepoint(0xe000));
+    try testing.expect(utf8ValidCodepoint(0x10ffff));
+    try testing.expect(!utf8ValidCodepoint(0xd800));
+    try testing.expect(!utf8ValidCodepoint(0xdfff));
+    try testing.expect(!utf8ValidCodepoint(0x110000));
+}
+
+test "utf8 valid codepoint" {
+    try testUtf8ValidCodepoint();
+    try comptime testUtf8ValidCodepoint();
+}
+
+/// Returns true if the codepoint is a surrogate (U+D800 to U+DFFF)
+pub fn isSurrogateCodepoint(c: u21) bool {
+    return switch (c) {
+        0xD800...0xDFFF => true,
+        else => false,
+    };
+}
+
+/// Encodes the given codepoint into a WTF-8 byte sequence.
+/// Errors: if c cannot be encoded in WTF-8.
+/// Returns: `.{ bytes, len }`, as `utf8Encode` does.
+pub fn wtf8Encode(c: u21) error{CodepointTooLarge}!struct { [4]u8, u3 } {
+    return utf8EncodeImpl(c, .can_encode_surrogate_half) catch |err| switch (err) {
+        error.CodepointTooLarge => error.CodepointTooLarge,
+        error.Utf8CannotEncodeSurrogateHalf => unreachable,
+    };
+}
+
+const Wtf8DecodeError = Utf8Decode2Error || Utf8Decode3AllowSurrogateHalfError || Utf8Decode4Error;
+
+/// Deprecated. This function has an awkward API that is too easy to use incorrectly.
+pub fn wtf8Decode(bytes: []u8) Wtf8DecodeError!u21 {
+    return switch (bytes.len) {
+        1 => bytes[0],
+        2 => utf8Decode2(bytes[0..2].*),
+        3 => utf8Decode3AllowSurrogateHalf(bytes[0..3].*),
+        4 => utf8Decode4(bytes[0..4].*),
+        else => unreachable,
+    };
+}
+
+/// Returns true if the input consists entirely of WTF-8 codepoints
+/// (all the same restrictions as UTF-8, but allows surrogate codepoints
+/// U+D800 to U+DFFF).
+/// Does not check for well-formed WTF-8, meaning that this function
+/// does not check that all surrogate halves are unpaired.
+pub fn wtf8ValidateSlice(input: []u8) bool {
+    return utf8ValidateSliceImpl(input, .can_encode_surrogate_half);
+}
+
+test "validate WTF-8 slice" {
+    try testValidateWtf8Slice();
+    try comptime testValidateWtf8Slice();
+
+    // Zig skips chunks of ASCII with SIMD here; make sure the long prefix is scanned correctly anyway.
+    const str = @as([550]u8, @splat('a')) ++ "\xc0";
+    for (0..str.len - 3) |i| {
+        try testing.expect(!wtf8ValidateSlice(str[i..]));
+    }
+}
+
+fn testValidateWtf8Slice() !void {
+    // These are valid/invalid under both UTF-8 and WTF-8 rules.
+    try testing.expect(wtf8ValidateSlice("abc"));
+    try testing.expect(wtf8ValidateSlice("abc\xdf\xbf"));
+    try testing.expect(wtf8ValidateSlice(""));
+    try testing.expect(wtf8ValidateSlice("a"));
+    try testing.expect(wtf8ValidateSlice("abc"));
+    try testing.expect(wtf8ValidateSlice("Ж"));
+    try testing.expect(wtf8ValidateSlice("ЖЖ"));
+    try testing.expect(wtf8ValidateSlice("брэд-ЛГТМ"));
+    try testing.expect(wtf8ValidateSlice("☺☻☹"));
+    try testing.expect(wtf8ValidateSlice("a\u{fffdb}"));
+    try testing.expect(wtf8ValidateSlice("\xf4\x8f\xbf\xbf"));
+    try testing.expect(wtf8ValidateSlice("abc\xdf\xbf"));
+
+    try testing.expect(!wtf8ValidateSlice("abc\xc0"));
+    try testing.expect(!wtf8ValidateSlice("abc\xc0abc"));
+    try testing.expect(!wtf8ValidateSlice("aa\xe2"));
+    try testing.expect(!wtf8ValidateSlice("\x42\xfa"));
+    try testing.expect(!wtf8ValidateSlice("\x42\xfa\x43"));
+    try testing.expect(!wtf8ValidateSlice("abc\xc0"));
+    try testing.expect(!wtf8ValidateSlice("abc\xc0abc"));
+    try testing.expect(!wtf8ValidateSlice("\xf4\x90\x80\x80"));
+    try testing.expect(!wtf8ValidateSlice("\xf7\xbf\xbf\xbf"));
+    try testing.expect(!wtf8ValidateSlice("\xfb\xbf\xbf\xbf\xbf"));
+    try testing.expect(!wtf8ValidateSlice("\xc0\x80"));
+
+    // But surrogate codepoints are only valid in WTF-8.
+    try testing.expect(wtf8ValidateSlice("\xed\xa0\x80"));
+    try testing.expect(wtf8ValidateSlice("\xed\xbf\xbf"));
+}
+
+/// Wtf8View iterates the code points of a WTF-8 encoded string,
+/// including surrogate halves.
+pub const Wtf8View = struct {
+    bytes: []u8,
+
+    pub fn init(s: []u8) error{InvalidWtf8}!Wtf8View {
+        if (!wtf8ValidateSlice(s)) {
+            return error.InvalidWtf8;
+        }
+
+        return initUnchecked(s);
+    }
+
+    pub fn initUnchecked(s: []u8) Wtf8View {
+        return Wtf8View{ .bytes = s };
+    }
+
+    pub fn initComptime(comptime s: []u8) Wtf8View {
+        return comptime if (init(s)) |r| r else |err| switch (err) {
+            error.InvalidWtf8 => {
+                @compileError("invalid wtf8");
+            },
+        };
+    }
+
+    pub fn iterator(s: Wtf8View) Wtf8Iterator {
+        return Wtf8Iterator{
+            .bytes = s.bytes,
+            .i = 0,
+        };
+    }
+};
+
+/// Asserts that `bytes` is valid WTF-8. A value iterator, like `Utf8Iterator`.
+pub const Wtf8Iterator = CodepointIterator(.can_encode_surrogate_half);
+
+/// Iterates the codepoints of a WTF-16LE string. A surrogate pair is one codepoint; an unpaired surrogate is
+/// the codepoint of the surrogate itself.
+pub const Wtf16LeIterator = struct {
+    units: []u16,
+    i: usize,
+
+    pub fn init(s: []u16) Wtf16LeIterator {
+        return Wtf16LeIterator{
+            .units = s,
+            .i = 0,
+        };
+    }
+
+    /// If the next codepoint is encoded by a surrogate pair, returns the
+    /// codepoint that the surrogate pair represents.
+    /// If the next codepoint is an unpaired surrogate, returns the codepoint
+    /// of the unpaired surrogate.
+    pub fn nextCodepoint(it: Wtf16LeIterator) struct { Wtf16LeIterator, ?u21 } {
+        assert(it.i <= it.units.len);
+        if (it.i == it.units.len) return .{ it, null };
+        const first = leToNative(it.units[it.i]);
+        if (utf16IsHighSurrogate(first) and it.i + 1 < it.units.len) {
+            const code_units = [2]u16{ first, leToNative(it.units[it.i + 1]) };
+            if (utf16DecodeSurrogatePair(&code_units)) |codepoint| {
+                return .{ Wtf16LeIterator{ .units = it.units, .i = it.i + 2 }, codepoint };
+            } else |_| {}
+        }
+        return .{ Wtf16LeIterator{ .units = it.units, .i = it.i + 1 }, first };
+    }
+};
+
+// ---- conversions: UTF-16LE <-> UTF-8 / WTF-8 ---------------------------------------------------------------
+//
+// Every conversion has the same shape: a first pass validates the input and measures the output, then the
+// output is created at exactly that size (an owned buffer, or an array of the caller's capacity) and a second
+// pass, which cannot fail, writes it. The writers are the only `unsafe` code.
+
+/// Stores the UTF-8/WTF-8 bytes of `c` at `dst[di..]` and returns how many there are.
+unsafe fn putUtf8(dst: [*]raw u8, di: usize, c: u21) usize {
+    const e = utf8EncodeImpl(c, .can_encode_surrogate_half) catch unreachable;
+    dst[di] = e[0][0];
+    if (e[1] > 1) dst[di + 1] = e[0][1];
+    if (e[1] > 2) dst[di + 2] = e[0][2];
+    if (e[1] > 3) dst[di + 3] = e[0][3];
+    return e[1];
+}
+
+/// Stores the UTF-16LE code units of `c` at `dst[di..]` and returns how many there are.
+unsafe fn putUtf16(dst: [*]raw u16, di: usize, c: u21) usize {
+    if (c < 0x10000) {
+        dst[di] = nativeToLe(@intCast(c));
+        return 1;
+    }
+    const high = @as(u16, @intCast((c - 0x10000) >> 10)) + 0xD800;
+    const low = @as(u16, @intCast(c & 0x3FF)) + 0xDC00;
+    dst[di] = nativeToLe(high);
+    dst[di + 1] = nativeToLe(low);
+    return 2;
+}
+
+unsafe fn putBytes(dst: [*]raw u8, di: usize, src: []u8, i: usize) void {
+    if (i >= src.len) return;
+    dst[di + i] = src[i];
+    tail return putBytes(dst, di, src, i + 1);
+}
+
+unsafe fn writeUtf8FromUtf16Le(it: Utf16LeIterator, dst: [*]raw u8) usize {
+    return utf8FromUtf16LeLoop(it, dst, 0);
+}
+
+unsafe fn utf8FromUtf16LeLoop(it: Utf16LeIterator, dst: [*]raw u8, di: usize) usize {
+    // the first pass has checked the input
+    const step = it.nextCodepoint() catch unreachable;
+    const codepoint = step[1] orelse return di;
+    tail return utf8FromUtf16LeLoop(step[0], dst, di + putUtf8(dst, di, codepoint));
+}
+
+unsafe fn writeWtf8FromWtf16Le(it: Wtf16LeIterator, dst: [*]raw u8) usize {
+    return wtf8FromWtf16LeLoop(it, dst, 0);
+}
+
+unsafe fn wtf8FromWtf16LeLoop(it: Wtf16LeIterator, dst: [*]raw u8, di: usize) usize {
+    const step = it.nextCodepoint();
+    const codepoint = step[1] orelse return di;
+    tail return wtf8FromWtf16LeLoop(step[0], dst, di + putUtf8(dst, di, codepoint));
+}
+
+unsafe fn writeUtf16LeFromUtf8(it: Utf8Iterator, dst: [*]raw u16) usize {
+    return utf16LeFromUtf8Loop(it, dst, 0);
+}
+
+unsafe fn writeUtf16LeFromWtf8(it: Wtf8Iterator, dst: [*]raw u16) usize {
+    return utf16LeFromUtf8Loop(it, dst, 0);
+}
+
+unsafe fn utf16LeFromUtf8Loop(it: anytype, dst: [*]raw u16, di: usize) usize {
+    const step = it.nextCodepoint();
+    const codepoint = step[1] orelse return di;
+    tail return utf16LeFromUtf8Loop(step[0], dst, di + putUtf16(dst, di, codepoint));
+}
+
+/// How many UTF-8 bytes the codepoints still to come from `it` take.
+fn utf8LenOfUtf16Le(it: Utf16LeIterator, len: usize) Utf16LeIterator.NextCodepointError!usize {
+    const step = try it.nextCodepoint();
+    const codepoint = step[1] orelse return len;
+    tail return utf8LenOfUtf16Le(step[0], len + (utf8CodepointSequenceLength(codepoint) catch unreachable));
+}
+
+/// How many UTF-16 code units the codepoints still to come from `it` (any UTF-8/WTF-8 iterator) take.
+fn utf16LeLenOfUtf8(it: anytype, len: usize) usize {
+    const step = it.nextCodepoint();
+    const codepoint = step[1] orelse return len;
+    tail return utf16LeLenOfUtf8(step[0], len + (if (codepoint < 0x10000) @as(usize, 1) else 2));
+}
+
+pub const Utf16LeToUtf8Error = Utf16LeIterator.NextCodepointError;
+pub const Utf16LeToUtf8AllocError = Allocator.Error || Utf16LeToUtf8Error;
+
+/// Converts UTF-16LE to UTF-8 in a buffer that `allocator` provides.
+/// Caller owns the result and gives it back with `allocator.free(u8, move result)`.
+pub fn utf16LeToUtf8Alloc(allocator: Allocator, utf16le: []u16) Utf16LeToUtf8AllocError!unique OwnedSlice(u8) {
+    const it = Utf16LeIterator.init(utf16le);
+    const len = try utf8LenOfUtf16Le(it, 0);
+    return textbuf.ownedWritten(u8, allocator, len, 0, it, &writeUtf8FromUtf16Le);
+}
+
+/// As `utf16LeToUtf8Alloc`; the result has a terminating zero after the converted text, so
+/// `result.len` is one more than the length of the string.
+pub fn utf16LeToUtf8AllocZ(allocator: Allocator, utf16le: []u16) Utf16LeToUtf8AllocError!unique OwnedSlice(u8) {
+    const it = Utf16LeIterator.init(utf16le);
+    const len = try utf8LenOfUtf16Le(it, 0);
+    return textbuf.ownedWritten(u8, allocator, len + 1, 0, it, &writeUtf8FromUtf16Le);
+}
+
+/// Converts UTF-16LE to UTF-8 into an array of capacity `N`, returned with the number of bytes used.
+/// Zig fills a caller-provided buffer and returns the number of bytes. Asserts that the result fits in `N`
+/// (`3 * utf16le.len` always does).
+pub fn utf16LeToUtf8(comptime N: usize, utf16le: []u16) Utf16LeToUtf8Error!struct { [N]u8, usize } {
+    const it = Utf16LeIterator.init(utf16le);
+    assert(try utf8LenOfUtf16Le(it, 0) <= N);
+    const result = textbuf.arrayWritten(u8, N, 0, it, &writeUtf8FromUtf16Le);
+    return .{ result[0], result[1] };
+}
+
+/// Appends the UTF-8 form of `utf16le` to `result`. Zig: `utf16LeToUtf8ArrayList(*Managed(u8), ...)`.
+pub fn utf16LeToUtf8ArrayList(result: unique std.ArrayList(u8), utf16le: []u16) Utf16LeToUtf8AllocError!unique std.ArrayList(u8) {
+    return appendUtf8FromUtf16Le(result, Utf16LeIterator.init(utf16le));
+}
+
+fn appendUtf8FromUtf16Le(result: unique std.ArrayList(u8), it: Utf16LeIterator) Utf16LeToUtf8AllocError!unique std.ArrayList(u8) {
+    const step = try it.nextCodepoint();
+    const codepoint = step[1] orelse return move result;
+    const encoded = utf8Encode(codepoint) catch unreachable;
+    tail return appendUtf8FromUtf16Le(try appendBytes(result, encoded[0][0..encoded[1]], 0), step[0]);
+}
+
+fn appendBytes(list: unique std.ArrayList(u8), bytes: []u8, i: usize) Allocator.Error!unique std.ArrayList(u8) {
+    if (i >= bytes.len) return move list;
+    tail return appendBytes(try list.append(bytes[i]), bytes, i + 1);
+}
+
+/// Returns the length, in bytes, that would be necessary to encode the
+/// given WTF-16 LE slice as WTF-8.
+pub fn calcWtf8Len(wtf16le: []u16) usize {
+    return wtf8LenOfWtf16Le(Wtf16LeIterator.init(wtf16le), 0);
+}
+
+fn wtf8LenOfWtf16Le(it: Wtf16LeIterator, len: usize) usize {
+    const step = it.nextCodepoint();
+    const codepoint = step[1] orelse return len;
+    // Note: If utf8CodepointSequenceLength is ever changed to error on surrogate
+    // codepoints, then it would no longer be eligible to be used in this context.
+    tail return wtf8LenOfWtf16Le(step[0], len + (utf8CodepointSequenceLength(codepoint) catch unreachable));
+}
+
+/// Converts WTF-16LE to WTF-8 in a buffer that `allocator` provides. Unpaired surrogates are kept.
+pub fn wtf16LeToWtf8Alloc(allocator: Allocator, wtf16le: []u16) Allocator.Error!unique OwnedSlice(u8) {
+    return textbuf.ownedWritten(u8, allocator, calcWtf8Len(wtf16le), 0, Wtf16LeIterator.init(wtf16le), &writeWtf8FromWtf16Le);
+}
+
+/// As `wtf16LeToWtf8Alloc`, with a terminating zero after the text (`result.len` is one more).
+pub fn wtf16LeToWtf8AllocZ(allocator: Allocator, wtf16le: []u16) Allocator.Error!unique OwnedSlice(u8) {
+    return textbuf.ownedWritten(u8, allocator, calcWtf8Len(wtf16le) + 1, 0, Wtf16LeIterator.init(wtf16le), &writeWtf8FromWtf16Le);
+}
+
+/// Converts WTF-16LE to WTF-8 into an array of capacity `N`, returned with the number of bytes used.
+pub fn wtf16LeToWtf8(comptime N: usize, wtf16le: []u16) struct { [N]u8, usize } {
+    assert(calcWtf8Len(wtf16le) <= N);
+    const result = textbuf.arrayWritten(u8, N, 0, Wtf16LeIterator.init(wtf16le), &writeWtf8FromWtf16Le);
+    return .{ result[0], result[1] };
+}
+
+/// Appends the WTF-8 form of `wtf16le` to `result`.
+pub fn wtf16LeToWtf8ArrayList(result: unique std.ArrayList(u8), wtf16le: []u16) Allocator.Error!unique std.ArrayList(u8) {
+    return appendWtf8FromWtf16Le(result, Wtf16LeIterator.init(wtf16le));
+}
+
+fn appendWtf8FromWtf16Le(result: unique std.ArrayList(u8), it: Wtf16LeIterator) Allocator.Error!unique std.ArrayList(u8) {
+    const step = it.nextCodepoint();
+    const codepoint = step[1] orelse return move result;
+    const encoded = utf8EncodeImpl(codepoint, .can_encode_surrogate_half) catch unreachable;
+    tail return appendWtf8FromWtf16Le(try appendBytes(result, encoded[0][0..encoded[1]], 0), step[0]);
+}
+
+test utf16LeToUtf8 {
+    {
+        const utf16le = [2]u16{ nativeToLe('A'), nativeToLe('a') };
+        const utf8 = try utf16LeToUtf8Alloc(testing.allocator, &utf16le);
+        try testing.expectEqualStrings("Aa", utf8.asSlice());
+        testing.allocator.free(u8, move utf8);
+    }
+
+    {
+        const utf16le = [2]u16{ nativeToLe(0x80), nativeToLe(0xffff) };
+        const utf8 = try utf16LeToUtf8Alloc(testing.allocator, &utf16le);
+        try testing.expectEqualStrings("\xc2\x80" ++ "\xef\xbf\xbf", utf8.asSlice());
+        testing.allocator.free(u8, move utf8);
+    }
+
+    {
+        // the values just outside the surrogate half range
+        const utf16le = [2]u16{ nativeToLe(0xd7ff), nativeToLe(0xe000) };
+        const utf8 = try utf16LeToUtf8Alloc(testing.allocator, &utf16le);
+        try testing.expectEqualStrings("\xed\x9f\xbf" ++ "\xee\x80\x80", utf8.asSlice());
+        testing.allocator.free(u8, move utf8);
+    }
+
+    {
+        // smallest surrogate pair
+        const utf16le = [2]u16{ nativeToLe(0xd800), nativeToLe(0xdc00) };
+        const utf8 = try utf16LeToUtf8Alloc(testing.allocator, &utf16le);
+        try testing.expectEqualStrings("\xf0\x90\x80\x80", utf8.asSlice());
+        testing.allocator.free(u8, move utf8);
+    }
+
+    {
+        // largest surrogate pair
+        const utf16le = [2]u16{ nativeToLe(0xdbff), nativeToLe(0xdfff) };
+        const utf8 = try utf16LeToUtf8Alloc(testing.allocator, &utf16le);
+        try testing.expectEqualStrings("\xf4\x8f\xbf\xbf", utf8.asSlice());
+        testing.allocator.free(u8, move utf8);
+    }
+
+    {
+        const utf16le = [2]u16{ nativeToLe(0xdbff), nativeToLe(0xdc00) };
+        const utf8 = try utf16LeToUtf8Alloc(testing.allocator, &utf16le);
+        try testing.expectEqualStrings("\xf4\x8f\xb0\x80", utf8.asSlice());
+        testing.allocator.free(u8, move utf8);
+    }
+
+    {
+        const utf16le = [2]u16{ nativeToLe(0xdcdc), nativeToLe(0xdcdc) };
+        const result = utf16LeToUtf8Alloc(testing.allocator, &utf16le);
+        try testing.expectError(error.UnexpectedSecondSurrogateHalf, result);
+    }
+}
+
+test "utf16LeToUtf8 into arrays, with a terminator, and onto a list" {
+    const utf16le = [3]u16{ nativeToLe('a'), nativeToLe(0xd800), nativeToLe(0xdc00) };
+
+    const array = try utf16LeToUtf8(16, &utf16le);
+    try testing.expectEqualStrings("a\xf0\x90\x80\x80", array[0][0..array[1]]);
+    try testing.expect(array[0][array[1]] == 0);
+
+    const z = try utf16LeToUtf8AllocZ(testing.allocator, &utf16le);
+    try testing.expectEqual(@as(usize, 6), z.len);
+    try testing.expectEqualStrings("a\xf0\x90\x80\x80", z.asSlice()[0..5]);
+    try testing.expect(z.asSlice()[5] == 0);
+    testing.allocator.free(u8, move z);
+
+    const dangling = [2]u16{ nativeToLe('a'), nativeToLe(0xd800) };
+    try testing.expectError(error.DanglingSurrogateHalf, utf16LeToUtf8(16, &dangling));
+    const mismatched = [2]u16{ nativeToLe(0xd800), nativeToLe('a') };
+    try testing.expectError(error.ExpectedSecondSurrogateHalf, utf16LeToUtf8(16, &mismatched));
+
+    const list = try utf16LeToUtf8ArrayList(std.ArrayList(u8).init(testing.allocator), &utf16le);
+    try testing.expectEqualStrings("a\xf0\x90\x80\x80", list.items());
+    list.deinit();
+}
+
+/// Converts UTF-8 to UTF-16LE in a buffer that `allocator` provides.
+/// Caller owns the result and gives it back with `allocator.free(u16, move result)`.
+pub fn utf8ToUtf16LeAlloc(allocator: Allocator, utf8: []u8) error{ InvalidUtf8, OutOfMemory }!unique OwnedSlice(u16) {
+    const it = (try Utf8View.init(utf8)).iterator();
+    return textbuf.ownedWritten(u16, allocator, utf16LeLenOfUtf8(it, 0), 0, it, &writeUtf16LeFromUtf8);
+}
+
+/// As `utf8ToUtf16LeAlloc`; the result has a terminating zero after the text (`result.len` is one more).
+pub fn utf8ToUtf16LeAllocZ(allocator: Allocator, utf8: []u8) error{ InvalidUtf8, OutOfMemory }!unique OwnedSlice(u16) {
+    const it = (try Utf8View.init(utf8)).iterator();
+    return textbuf.ownedWritten(u16, allocator, utf16LeLenOfUtf8(it, 0) + 1, 0, it, &writeUtf16LeFromUtf8);
+}
+
+/// Converts UTF-8 to UTF-16LE into an array of capacity `N`, returned with the number of code units used.
+/// Zig fills a caller-provided buffer and returns the number of code units. Asserts that the result fits
+/// in `N` (`utf8.len` always does).
+pub fn utf8ToUtf16Le(comptime N: usize, utf8: []u8) error{InvalidUtf8}!struct { [N]u16, usize } {
+    const it = (try Utf8View.init(utf8)).iterator();
+    assert(utf16LeLenOfUtf8(it, 0) <= N);
+    const result = textbuf.arrayWritten(u16, N, 0, it, &writeUtf16LeFromUtf8);
+    return .{ result[0], result[1] };
+}
+
+/// Appends the UTF-16LE form of `utf8` to `result`.
+pub fn utf8ToUtf16LeArrayList(result: unique std.ArrayList(u16), utf8: []u8) error{ InvalidUtf8, OutOfMemory }!unique std.ArrayList(u16) {
+    const it = (try Utf8View.init(utf8)).iterator();
+    return appendUtf16LeFromUtf8(result, it);
+}
+
+fn appendUtf16LeFromUtf8(result: unique std.ArrayList(u16), it: anytype) Allocator.Error!unique std.ArrayList(u16) {
+    const step = it.nextCodepoint();
+    const codepoint = step[1] orelse return move result;
+    if (codepoint < 0x10000) {
+        tail return appendUtf16LeFromUtf8(try result.append(nativeToLe(@intCast(codepoint))), step[0]);
+    }
+    const high = @as(u16, @intCast((codepoint - 0x10000) >> 10)) + 0xD800;
+    const low = @as(u16, @intCast(codepoint & 0x3FF)) + 0xDC00;
+    tail return appendUtf16LeFromUtf8(try (try result.append(nativeToLe(high))).append(nativeToLe(low)), step[0]);
+}
+
+test utf8ToUtf16Le {
+    {
+        const result = try utf8ToUtf16Le(128, "𐐷");
+        try testing.expectEqualSlices(u8, "\x01\xd8\x37\xdc", bytesOfUnits(result[0][0..result[1]]));
+    }
+    {
+        const result = try utf8ToUtf16Le(128, "\u{10FFFF}");
+        try testing.expectEqualSlices(u8, "\xff\xdb\xff\xdf", bytesOfUnits(result[0][0..result[1]]));
+    }
+    {
+        const result = utf8ToUtf16Le(128, "\xf4\x90\x80\x80");
+        try testing.expectError(error.InvalidUtf8, result);
+    }
+    {
+        const result = try utf8ToUtf16Le(160, "This string has been designed to test the vectorized implementat" ++
+            "ion by beginning with one hundred twenty-seven ASCII characters¡");
+        const expected = "This string has been designed to test the vectorized implementation by beginning with one hundred twenty-seven ASCII characters";
+        try testing.expectEqual(expected.len + 1, result[1]);
+        try testing.expect(unitsEqualAscii(result[0][0 .. result[1] - 1], expected));
+        try testing.expect(result[0][result[1] - 1] == nativeToLe(0xA1));
+    }
+}
+
+/// The bytes of a UTF-16LE string, as the memory image of its little-endian code units (an array: only
+/// valid for the lengths the tests use).
+fn bytesOfUnits(units: []u16) []u8 {
+    return bytesOfUnitsFrom(units);
+}
+
+fn bytesOfUnitsFrom(units: []u16) []u8 {
+    return unsafe blk: {
+        const p: [*]raw const u8 = @ptrCast(units.ptr);
+        break :blk p[0 .. units.len * 2];
+    };
+}
+
+fn unitsEqualAscii(units: []u16, ascii: []u8) bool {
+    if (units.len != ascii.len) return false;
+    return unitsEqualAsciiFrom(units, ascii, 0);
+}
+
+fn unitsEqualAsciiFrom(units: []u16, ascii: []u8, i: usize) bool {
+    if (i >= units.len) return true;
+    if (leToNative(units[i]) != ascii[i]) return false;
+    tail return unitsEqualAsciiFrom(units, ascii, i + 1);
+}
+
+test utf8ToUtf16LeArrayList {
+    {
+        const list = try utf8ToUtf16LeArrayList(std.ArrayList(u16).init(testing.allocator), "𐐷");
+        try testing.expectEqualSlices(u8, "\x01\xd8\x37\xdc", bytesOfUnits(list.items()));
+        list.deinit();
+    }
+    {
+        const list = try utf8ToUtf16LeArrayList(std.ArrayList(u16).init(testing.allocator), "\u{10FFFF}");
+        try testing.expectEqualSlices(u8, "\xff\xdb\xff\xdf", bytesOfUnits(list.items()));
+        list.deinit();
+    }
+    {
+        const result = utf8ToUtf16LeArrayList(std.ArrayList(u16).init(testing.allocator), "\xf4\x90\x80\x80");
+        try testing.expectError(error.InvalidUtf8, result);
+    }
+}
+
+test utf8ToUtf16LeAlloc {
+    {
+        const utf16 = try utf8ToUtf16LeAlloc(testing.allocator, "𐐷");
+        try testing.expectEqualSlices(u8, "\x01\xd8\x37\xdc", bytesOfUnits(utf16.asSlice()));
+        testing.allocator.free(u16, move utf16);
+    }
+    {
+        const utf16 = try utf8ToUtf16LeAlloc(testing.allocator, "\u{10FFFF}");
+        try testing.expectEqualSlices(u8, "\xff\xdb\xff\xdf", bytesOfUnits(utf16.asSlice()));
+        testing.allocator.free(u16, move utf16);
+    }
+    {
+        const result = utf8ToUtf16LeAlloc(testing.allocator, "\xf4\x90\x80\x80");
+        try testing.expectError(error.InvalidUtf8, result);
+    }
+}
+
+test utf8ToUtf16LeAllocZ {
+    {
+        const utf16 = try utf8ToUtf16LeAllocZ(testing.allocator, "𐐷");
+        try testing.expectEqualSlices(u8, "\x01\xd8\x37\xdc", bytesOfUnits(utf16.asSlice()[0..2]));
+        try testing.expect(utf16.len == 3);
+        try testing.expect(utf16.asSlice()[2] == 0);
+        testing.allocator.free(u16, move utf16);
+    }
+    {
+        const utf16 = try utf8ToUtf16LeAllocZ(testing.allocator, "\u{10FFFF}");
+        try testing.expectEqualSlices(u8, "\xff\xdb\xff\xdf", bytesOfUnits(utf16.asSlice()[0..2]));
+        try testing.expect(utf16.asSlice()[2] == 0);
+        testing.allocator.free(u16, move utf16);
+    }
+    {
+        const result = utf8ToUtf16LeAllocZ(testing.allocator, "\xf4\x90\x80\x80");
+        try testing.expectError(error.InvalidUtf8, result);
+    }
+    {
+        const utf16 = try utf8ToUtf16LeAllocZ(testing.allocator, "This string has been designed to test the vectorized implementat" ++
+            "ion by beginning with one hundred twenty-seven ASCII characters¡");
+        const expected = "This string has been designed to test the vectorized implementation by beginning with one hundred twenty-seven ASCII characters";
+        try testing.expectEqual(expected.len + 2, utf16.len);
+        try testing.expect(unitsEqualAscii(utf16.asSlice()[0..expected.len], expected));
+        try testing.expect(utf16.asSlice()[expected.len] == nativeToLe(0xA1));
+        try testing.expect(utf16.asSlice()[expected.len + 1] == 0);
+        testing.allocator.free(u16, move utf16);
+    }
+}
+
+test "ArrayList functions on a re-used list" {
+    // utf8ToUtf16LeArrayList
+    {
+        const list = try appendAscii16(std.ArrayList(u16).init(testing.allocator), "abcdefg", 0);
+        const done = try utf8ToUtf16LeArrayList(list, "hijklmnopqrstuvwyxz");
+        try testing.expectEqualSlices(u16, utf8ToUtf16LeStringLiteral("abcdefghijklmnopqrstuvwyxz"), done.items());
+        done.deinit();
+    }
+
+    // utf16LeToUtf8ArrayList
+    {
+        const list = try appendBytes(std.ArrayList(u8).init(testing.allocator), "abcdefg", 0);
+        const done = try utf16LeToUtf8ArrayList(list, utf8ToUtf16LeStringLiteral("hijklmnopqrstuvwyxz"));
+        try testing.expectEqualStrings("abcdefghijklmnopqrstuvwyxz", done.items());
+        done.deinit();
+    }
+
+    // wtf8ToWtf16LeArrayList
+    {
+        const list = try appendAscii16(std.ArrayList(u16).init(testing.allocator), "abcdefg", 0);
+        const done = try wtf8ToWtf16LeArrayList(list, "hijklmnopqrstuvwyxz");
+        try testing.expectEqualSlices(u16, utf8ToUtf16LeStringLiteral("abcdefghijklmnopqrstuvwyxz"), done.items());
+        done.deinit();
+    }
+
+    // wtf16LeToWtf8ArrayList
+    {
+        const list = try appendBytes(std.ArrayList(u8).init(testing.allocator), "abcdefg", 0);
+        const done = try wtf16LeToWtf8ArrayList(list, utf8ToUtf16LeStringLiteral("hijklmnopqrstuvwyxz"));
+        try testing.expectEqualStrings("abcdefghijklmnopqrstuvwyxz", done.items());
+        done.deinit();
+    }
+}
+
+fn appendAscii16(list: unique std.ArrayList(u16), ascii: []u8, i: usize) Allocator.Error!unique std.ArrayList(u16) {
+    if (i >= ascii.len) return move list;
+    tail return appendAscii16(try list.append(nativeToLe(ascii[i])), ascii, i + 1);
+}
+
+fn utf8ToUtf16LeStringLiteralImpl(comptime utf8: []u8, comptime surrogates: Surrogates) &[calcUtf16LeLenImpl(utf8, surrogates) catch |err| @compileError(@errorName(err)):0]u16 {
+    return comptime blk: {
+        const final: [calcUtf16LeLenImpl(utf8, surrogates) catch unreachable:0]u16 =
+            literalUnits(utf8, 0, surrogates) ++ [0:0]u16{};
+        break :blk &final;
+    };
+}
+
+/// The code units of `utf8[i..]`, built by concatenation: there is no mutable array at compile time either.
+fn literalUnits(comptime utf8: []u8, comptime i: usize, comptime surrogates: Surrogates) [literalUnitsLen(utf8, i, surrogates)]u16 {
+    @setEvalBranchQuota(utf8.len * 200 + 2000);
+    if (i >= utf8.len) return .{};
+    const n = utf8ByteSequenceLength(utf8[i]) catch unreachable;
+    const codepoint = decodeBy(utf8[i .. i + n], surrogates) catch unreachable;
+    const rest = literalUnits(utf8, i + n, surrogates);
+    if (codepoint < 0x10000) {
+        return [1]u16{nativeToLe(@intCast(codepoint))} ++ rest;
+    }
+    const high = @as(u16, @intCast((codepoint - 0x10000) >> 10)) + 0xD800;
+    const low = @as(u16, @intCast(codepoint & 0x3FF)) + 0xDC00;
+    return [2]u16{ nativeToLe(high), nativeToLe(low) } ++ rest;
+}
+
+fn literalUnitsLen(comptime utf8: []u8, comptime i: usize, comptime surrogates: Surrogates) usize {
+    @setEvalBranchQuota(utf8.len * 200 + 2000);
+    if (i >= utf8.len) return 0;
+    const n = utf8ByteSequenceLength(utf8[i]) catch unreachable;
+    const codepoint = decodeBy(utf8[i .. i + n], surrogates) catch unreachable;
+    return (if (codepoint < 0x10000) @as(usize, 1) else 2) + literalUnitsLen(utf8, i + n, surrogates);
+}
+
+fn decodeBy(bytes: []u8, comptime surrogates: Surrogates) (Utf8DecodeError || Wtf8DecodeError)!u21 {
+    return switch (surrogates) {
+        .cannot_encode_surrogate_half => utf8Decode(bytes),
+        .can_encode_surrogate_half => wtf8Decode(bytes),
+    };
+}
+
+/// Converts a UTF-8 string literal into a UTF-16LE string literal.
+pub fn utf8ToUtf16LeStringLiteral(comptime utf8: []u8) &[calcUtf16LeLen(utf8) catch |err| @compileError(@errorName(err)):0]u16 {
+    return utf8ToUtf16LeStringLiteralImpl(utf8, .cannot_encode_surrogate_half);
+}
+
+/// Converts a WTF-8 string literal into a WTF-16LE string literal.
+pub fn wtf8ToWtf16LeStringLiteral(comptime wtf8: []u8) &[calcWtf16LeLen(wtf8) catch |err| @compileError(@errorName(err)):0]u16 {
+    return utf8ToUtf16LeStringLiteralImpl(wtf8, .can_encode_surrogate_half);
+}
+
+fn calcUtf16LeLenImpl(utf8: []u8, comptime surrogates: Surrogates) switch (surrogates) {
+    .cannot_encode_surrogate_half => CalcUtf16LeLenError,
+    .can_encode_surrogate_half => CalcWtf16LeLenError,
+}!usize {
+    return calcUtf16LeLenFrom(utf8, 0, 0, surrogates);
+}
+
+fn calcUtf16LeLenFrom(utf8: []u8, src_i: usize, dest_len: usize, comptime surrogates: Surrogates) switch (surrogates) {
+    .cannot_encode_surrogate_half => CalcUtf16LeLenError,
+    .can_encode_surrogate_half => CalcWtf16LeLenError,
+}!usize {
+    if (src_i >= utf8.len) return dest_len;
+    const n = try utf8ByteSequenceLength(utf8[src_i]);
+    const next_src_i = src_i + n;
+    const codepoint = switch (surrogates) {
+        .cannot_encode_surrogate_half => try utf8Decode(utf8[src_i..next_src_i]),
+        .can_encode_surrogate_half => try wtf8Decode(utf8[src_i..next_src_i]),
+    };
+    tail return calcUtf16LeLenFrom(utf8, next_src_i, dest_len + (if (codepoint < 0x10000) @as(usize, 1) else 2), surrogates);
+}
+
+const CalcUtf16LeLenError = Utf8DecodeError || error{Utf8InvalidStartByte};
+
+/// Returns length in UTF-16LE of UTF-8 slice as length of []u16.
+/// Length in []u8 is 2*len16.
+pub fn calcUtf16LeLen(utf8: []u8) CalcUtf16LeLenError!usize {
+    return calcUtf16LeLenImpl(utf8, .cannot_encode_surrogate_half);
+}
+
+const CalcWtf16LeLenError = Wtf8DecodeError || error{Utf8InvalidStartByte};
+
+/// Returns length in WTF-16LE of WTF-8 slice as length of []u16.
+/// Length in []u8 is 2*len16.
+pub fn calcWtf16LeLen(wtf8: []u8) CalcWtf16LeLenError!usize {
+    return calcUtf16LeLenImpl(wtf8, .can_encode_surrogate_half);
+}
+
+fn testCalcUtf16LeLenImpl(comptime calcUtf16LeLenImpl_: anytype) !void {
+    try testing.expectEqual(@as(usize, 1), try calcUtf16LeLenImpl_("a"));
+    try testing.expectEqual(@as(usize, 10), try calcUtf16LeLenImpl_("abcdefghij"));
+    try testing.expectEqual(@as(usize, 10), try calcUtf16LeLenImpl_("äåéëþüúíóö"));
+    try testing.expectEqual(@as(usize, 5), try calcUtf16LeLenImpl_("こんにちは"));
+}
+
+test calcUtf16LeLen {
+    try testCalcUtf16LeLenImpl(calcUtf16LeLen);
+    try comptime testCalcUtf16LeLenImpl(calcUtf16LeLen);
+}
+
+test calcWtf16LeLen {
+    try testCalcUtf16LeLenImpl(calcWtf16LeLen);
+    try comptime testCalcUtf16LeLenImpl(calcWtf16LeLen);
+}
+
+fn testUtf16CountCodepoints() !void {
+    try testing.expectEqual(
+        @as(usize, 1),
+        try utf16CountCodepoints(utf8ToUtf16LeStringLiteral("a")),
+    );
+    try testing.expectEqual(
+        @as(usize, 10),
+        try utf16CountCodepoints(utf8ToUtf16LeStringLiteral("abcdefghij")),
+    );
+    try testing.expectEqual(
+        @as(usize, 10),
+        try utf16CountCodepoints(utf8ToUtf16LeStringLiteral("äåéëþüúíóö")),
+    );
+    try testing.expectEqual(
+        @as(usize, 5),
+        try utf16CountCodepoints(utf8ToUtf16LeStringLiteral("こんにちは")),
+    );
+    try testing.expectEqual(
+        @as(usize, 2),
+        try utf16CountCodepoints(utf8ToUtf16LeStringLiteral("a𐐷")),
+    );
+}
+
+test "utf16 count codepoints" {
+    try testUtf16CountCodepoints();
+    try comptime testUtf16CountCodepoints();
+}
+
+fn testUtf8ToUtf16LeStringLiteral(comptime utf8ToUtf16LeStringLiteral_: anytype) !void {
+    {
+        const bytes = [_:0]u16{
+            nativeToLe(0x41),
+        };
+        const utf16 = utf8ToUtf16LeStringLiteral_("A");
+        try testing.expectEqualSlices(u16, &bytes, utf16);
+        try testing.expect(utf16[1] == 0);
+    }
+    {
+        const bytes = [_:0]u16{
+            nativeToLe(0xD801),
+            nativeToLe(0xDC37),
+        };
+        const utf16 = utf8ToUtf16LeStringLiteral_("𐐷");
+        try testing.expectEqualSlices(u16, &bytes, utf16);
+        try testing.expect(utf16[2] == 0);
+    }
+    {
+        const bytes = [_:0]u16{
+            nativeToLe(0x02FF),
+        };
+        const utf16 = utf8ToUtf16LeStringLiteral_("\u{02FF}");
+        try testing.expectEqualSlices(u16, &bytes, utf16);
+        try testing.expect(utf16[1] == 0);
+    }
+    {
+        const bytes = [_:0]u16{
+            nativeToLe(0x7FF),
+        };
+        const utf16 = utf8ToUtf16LeStringLiteral_("\u{7FF}");
+        try testing.expectEqualSlices(u16, &bytes, utf16);
+        try testing.expect(utf16[1] == 0);
+    }
+    {
+        const bytes = [_:0]u16{
+            nativeToLe(0x801),
+        };
+        const utf16 = utf8ToUtf16LeStringLiteral_("\u{801}");
+        try testing.expectEqualSlices(u16, &bytes, utf16);
+        try testing.expect(utf16[1] == 0);
+    }
+    {
+        const bytes = [_:0]u16{
+            nativeToLe(0xDBFF),
+            nativeToLe(0xDFFF),
+        };
+        const utf16 = utf8ToUtf16LeStringLiteral_("\u{10FFFF}");
+        try testing.expectEqualSlices(u16, &bytes, utf16);
+        try testing.expect(utf16[2] == 0);
+    }
+}
+
+test utf8ToUtf16LeStringLiteral {
+    try testUtf8ToUtf16LeStringLiteral(utf8ToUtf16LeStringLiteral);
+}
+
+test wtf8ToWtf16LeStringLiteral {
+    try testUtf8ToUtf16LeStringLiteral(wtf8ToWtf16LeStringLiteral);
+}
+
+// ---- WTF-8 -> WTF-16LE and lossy conversions ---------------------------------------------------------------
+
+/// Converts WTF-8 to WTF-16LE in a buffer that `allocator` provides.
+pub fn wtf8ToWtf16LeAlloc(allocator: Allocator, wtf8: []u8) error{ InvalidWtf8, OutOfMemory }!unique OwnedSlice(u16) {
+    const it = (try Wtf8View.init(wtf8)).iterator();
+    return textbuf.ownedWritten(u16, allocator, utf16LeLenOfUtf8(it, 0), 0, it, &writeUtf16LeFromWtf8);
+}
+
+/// As `wtf8ToWtf16LeAlloc`, with a terminating zero after the text (`result.len` is one more).
+pub fn wtf8ToWtf16LeAllocZ(allocator: Allocator, wtf8: []u8) error{ InvalidWtf8, OutOfMemory }!unique OwnedSlice(u16) {
+    const it = (try Wtf8View.init(wtf8)).iterator();
+    return textbuf.ownedWritten(u16, allocator, utf16LeLenOfUtf8(it, 0) + 1, 0, it, &writeUtf16LeFromWtf8);
+}
+
+/// Converts WTF-8 to WTF-16LE into an array of capacity `N`, returned with the number of code units used.
+/// Zig fills a caller-provided buffer and returns the number of code units.
+pub fn wtf8ToWtf16Le(comptime N: usize, wtf8: []u8) error{InvalidWtf8}!struct { [N]u16, usize } {
+    const it = (try Wtf8View.init(wtf8)).iterator();
+    assert(utf16LeLenOfUtf8(it, 0) <= N);
+    const result = textbuf.arrayWritten(u16, N, 0, it, &writeUtf16LeFromWtf8);
+    return .{ result[0], result[1] };
+}
+
+/// Appends the WTF-16LE form of `wtf8` to `result`.
+pub fn wtf8ToWtf16LeArrayList(result: unique std.ArrayList(u16), wtf8: []u8) error{ InvalidWtf8, OutOfMemory }!unique std.ArrayList(u16) {
+    const it = (try Wtf8View.init(wtf8)).iterator();
+    return appendUtf16LeFromUtf8(result, it);
+}
+
+unsafe fn writeLossy(it: Wtf8Iterator, dst: [*]raw u8) usize {
+    return lossyLoop(it, dst, 0);
+}
+
+unsafe fn lossyLoop(it: Wtf8Iterator, dst: [*]raw u8, di: usize) usize {
+    const step = it.nextCodepointSlice();
+    const codepoint_slice = step[1] orelse return di;
+    // All surrogate codepoints are encoded as 3 bytes
+    if (codepoint_slice.len == 3) {
+        const codepoint = wtf8Decode(codepoint_slice) catch unreachable;
+        if (isSurrogateCodepoint(codepoint)) {
+            putBytes(dst, di, &replacement_character_utf8, 0);
+            tail return lossyLoop(step[0], dst, di + replacement_character_utf8.len);
+        }
+    }
+    putBytes(dst, di, codepoint_slice, 0);
+    tail return lossyLoop(step[0], dst, di + codepoint_slice.len);
+}
+
+/// Surrogate codepoints (U+D800 to U+DFFF) are replaced by the Unicode replacement
+/// character (U+FFFD).
+/// All surrogate codepoints and the replacement character are encoded as three
+/// bytes, meaning the result is always as long as `wtf8`. It is returned as an array of capacity `N`
+/// (at least `wtf8.len`) with its length. Zig converts in place or into a caller buffer.
+/// Note: If `wtf8` is entirely composed of well-formed UTF-8, then no conversion is necessary.
+///       `utf8ValidateSlice` can be used to check if lossy conversion is worthwhile.
+/// If `wtf8` is not valid WTF-8, then `error.InvalidWtf8` is returned.
+pub fn wtf8ToUtf8Lossy(comptime N: usize, wtf8: []u8) error{InvalidWtf8}!struct { [N]u8, usize } {
+    assert(N >= wtf8.len);
+    const it = (try Wtf8View.init(wtf8)).iterator();
+    const result = textbuf.arrayWritten(u8, N, 0, it, &writeLossy);
+    return .{ result[0], result[1] };
+}
+
+pub fn wtf8ToUtf8LossyAlloc(allocator: Allocator, wtf8: []u8) error{ InvalidWtf8, OutOfMemory }!unique OwnedSlice(u8) {
+    const it = (try Wtf8View.init(wtf8)).iterator();
+    return textbuf.ownedWritten(u8, allocator, wtf8.len, 0, it, &writeLossy);
+}
+
+/// As `wtf8ToUtf8LossyAlloc`, with a terminating zero after the text (`result.len` is one more).
+pub fn wtf8ToUtf8LossyAllocZ(allocator: Allocator, wtf8: []u8) error{ InvalidWtf8, OutOfMemory }!unique OwnedSlice(u8) {
+    const it = (try Wtf8View.init(wtf8)).iterator();
+    return textbuf.ownedWritten(u8, allocator, wtf8.len + 1, 0, it, &writeLossy);
+}
+
+test wtf8ToUtf8Lossy {
+    const invalid_utf8 = "\xff";
+    try testing.expectError(error.InvalidWtf8, wtf8ToUtf8Lossy(32, invalid_utf8));
+
+    const ascii = "abcd";
+    const plain = try wtf8ToUtf8Lossy(32, ascii);
+    try testing.expectEqualStrings("abcd", plain[0][0..plain[1]]);
+
+    const high_surrogate_half = "ab\xed\xa0\xbdcd";
+    const high = try wtf8ToUtf8Lossy(32, high_surrogate_half);
+    try testing.expectEqualStrings("ab\u{FFFD}cd", high[0][0..high[1]]);
+    try testing.expectEqual(high_surrogate_half.len, high[1]);
+
+    const low_surrogate_half = "ab\xed\xb2\xa9cd";
+    const low = try wtf8ToUtf8Lossy(32, low_surrogate_half);
+    try testing.expectEqualStrings("ab\u{FFFD}cd", low[0][0..low[1]]);
+
+    // If the WTF-8 is not well-formed, each surrogate half is converted into a separate
+    // replacement character instead of being interpreted as a surrogate pair.
+    const encoded_surrogate_pair = "ab\xed\xa0\xbd\xed\xb2\xa9cd";
+    const pair = try wtf8ToUtf8Lossy(32, encoded_surrogate_pair);
+    try testing.expectEqualStrings("ab\u{FFFD}\u{FFFD}cd", pair[0][0..pair[1]]);
+}
+
+test wtf8ToUtf8LossyAlloc {
+    const invalid_utf8 = "\xff";
+    try testing.expectError(error.InvalidWtf8, wtf8ToUtf8LossyAlloc(testing.allocator, invalid_utf8));
+
+    {
+        const ascii = "abcd";
+        const utf8 = try wtf8ToUtf8LossyAlloc(testing.allocator, ascii);
+        try testing.expectEqualStrings("abcd", utf8.asSlice());
+        testing.allocator.free(u8, move utf8);
+    }
+
+    {
+        const surrogate_half = "ab\xed\xa0\xbdcd";
+        const utf8 = try wtf8ToUtf8LossyAlloc(testing.allocator, surrogate_half);
+        try testing.expectEqualStrings("ab\u{FFFD}cd", utf8.asSlice());
+        testing.allocator.free(u8, move utf8);
+    }
+
+    {
+        // If the WTF-8 is not well-formed, each surrogate half is converted into a separate
+        // replacement character instead of being interpreted as a surrogate pair.
+        const encoded_surrogate_pair = "ab\xed\xa0\xbd\xed\xb2\xa9cd";
+        const utf8 = try wtf8ToUtf8LossyAlloc(testing.allocator, encoded_surrogate_pair);
+        try testing.expectEqualStrings("ab\u{FFFD}\u{FFFD}cd", utf8.asSlice());
+        testing.allocator.free(u8, move utf8);
+    }
+}
+
+test wtf8ToUtf8LossyAllocZ {
+    const invalid_utf8 = "\xff";
+    try testing.expectError(error.InvalidWtf8, wtf8ToUtf8LossyAllocZ(testing.allocator, invalid_utf8));
+
+    {
+        const ascii = "abcd";
+        const utf8 = try wtf8ToUtf8LossyAllocZ(testing.allocator, ascii);
+        try testing.expectEqualStrings("abcd", utf8.asSlice()[0..4]);
+        try testing.expect(utf8.len == 5 and utf8.asSlice()[4] == 0);
+        testing.allocator.free(u8, move utf8);
+    }
+
+    {
+        const surrogate_half = "ab\xed\xa0\xbdcd";
+        const utf8 = try wtf8ToUtf8LossyAllocZ(testing.allocator, surrogate_half);
+        try testing.expectEqualStrings("ab\u{FFFD}cd", utf8.asSlice()[0..utf8.len - 1]);
+        try testing.expect(utf8.asSlice()[utf8.len - 1] == 0);
+        testing.allocator.free(u8, move utf8);
+    }
+}
+
+test "non-well-formed WTF-8 does not roundtrip" {
+    // This encodes the surrogate pair U+D83D U+DCA9.
+    // The well-formed version of this would be U+1F4A9 which is \xF0\x9F\x92\xA9.
+    const non_well_formed_wtf8 = "\xed\xa0\xbd\xed\xb2\xa9";
+
+    const wtf16_result = try wtf8ToWtf16Le(2, non_well_formed_wtf8);
+    const wtf16 = wtf16_result[0][0..wtf16_result[1]];
+
+    try testing.expectEqualSlices(u16, &[_]u16{
+        nativeToLe(0xD83D), // high surrogate
+        nativeToLe(0xDCA9), // low surrogate
+    }, wtf16);
+
+    const wtf8_result = wtf16LeToWtf8(4, wtf16);
+    const wtf8 = wtf8_result[0][0..wtf8_result[1]];
+
+    // Converting to WTF-16 and back results in well-formed WTF-8,
+    // but it does not match the input WTF-8
+    try testing.expectEqualSlices(u8, "\xf0\x9f\x92\xa9", wtf8);
+}
+
+fn testRoundtripWtf8(wtf8: []u8) !void {
+    // Buffer
+    {
+        const wtf16_result = try wtf8ToWtf16Le(32, wtf8);
+        try testing.expectEqual(wtf16_result[1], try calcWtf16LeLen(wtf8));
+        const wtf16 = wtf16_result[0][0..wtf16_result[1]];
+
+        const roundtripped_result = wtf16LeToWtf8(32, wtf16);
+        const roundtripped = roundtripped_result[0][0..roundtripped_result[1]];
+
+        try testing.expectEqualSlices(u8, wtf8, roundtripped);
+    }
+    // Alloc
+    {
+        const wtf16 = try wtf8ToWtf16LeAlloc(testing.allocator, wtf8);
+        const roundtripped = try wtf16LeToWtf8Alloc(testing.allocator, wtf16.asSlice());
+        try testing.expectEqualSlices(u8, wtf8, roundtripped.asSlice());
+        testing.allocator.free(u8, move roundtripped);
+        testing.allocator.free(u16, move wtf16);
+    }
+    // AllocZ
+    {
+        const wtf16 = try wtf8ToWtf16LeAllocZ(testing.allocator, wtf8);
+        const units = wtf16.asSlice()[0 .. wtf16.len - 1];
+        try testing.expect(wtf16.asSlice()[wtf16.len - 1] == 0);
+
+        const roundtripped = try wtf16LeToWtf8AllocZ(testing.allocator, units);
+        try testing.expectEqualSlices(u8, wtf8, roundtripped.asSlice()[0 .. roundtripped.len - 1]);
+        try testing.expect(roundtripped.asSlice()[roundtripped.len - 1] == 0);
+        testing.allocator.free(u8, move roundtripped);
+        testing.allocator.free(u16, move wtf16);
+    }
+}
+
+test "well-formed WTF-8 roundtrips" {
+    try testRoundtripWtf8("\xed\x9f\xbf"); // not a surrogate half
+    try testRoundtripWtf8("\xed\xa0\xbd"); // high surrogate
+    try testRoundtripWtf8("\xed\xb2\xa9"); // low surrogate
+    try testRoundtripWtf8("\xed\xa0\xbd \xed\xb2\xa9"); // <high surrogate><space><low surrogate>
+    try testRoundtripWtf8("\xed\xa0\x80\xed\xaf\xbf"); // <high surrogate><high surrogate>
+    try testRoundtripWtf8("\xed\xa0\x80\xee\x80\x80"); // <high surrogate><not surrogate>
+    try testRoundtripWtf8("\xed\x9f\xbf\xed\xb0\x80"); // <not surrogate><low surrogate>
+    try testRoundtripWtf8("a\xed\xb0\x80"); // <not surrogate><low surrogate>
+    try testRoundtripWtf8("\xf0\x9f\x92\xa9"); // U+1F4A9, encoded as a surrogate pair in WTF-16
+}
+
+fn testRoundtripWtf16(wtf16le: []u16) !void {
+    // Buffer
+    {
+        const wtf8_result = wtf16LeToWtf8(32, wtf16le);
+        const wtf8 = wtf8_result[0][0..wtf8_result[1]];
+
+        const roundtripped_result = try wtf8ToWtf16Le(32, wtf8);
+        const roundtripped = roundtripped_result[0][0..roundtripped_result[1]];
+
+        try testing.expectEqualSlices(u16, wtf16le, roundtripped);
+    }
+    // Alloc
+    {
+        const wtf8 = try wtf16LeToWtf8Alloc(testing.allocator, wtf16le);
+        const roundtripped = try wtf8ToWtf16LeAlloc(testing.allocator, wtf8.asSlice());
+        try testing.expectEqualSlices(u16, wtf16le, roundtripped.asSlice());
+        testing.allocator.free(u16, move roundtripped);
+        testing.allocator.free(u8, move wtf8);
+    }
+    // AllocZ
+    {
+        const wtf8 = try wtf16LeToWtf8AllocZ(testing.allocator, wtf16le);
+        const roundtripped = try wtf8ToWtf16LeAllocZ(testing.allocator, wtf8.asSlice()[0 .. wtf8.len - 1]);
+        try testing.expectEqualSlices(u16, wtf16le, roundtripped.asSlice()[0 .. roundtripped.len - 1]);
+        testing.allocator.free(u16, move roundtripped);
+        testing.allocator.free(u8, move wtf8);
+    }
+}
+
+test "well-formed WTF-16 roundtrips" {
+    try testRoundtripWtf16(&[_]u16{
+        nativeToLe(0xD83D), // high surrogate
+        nativeToLe(0xDCA9), // low surrogate
+    });
+    try testRoundtripWtf16(&[_]u16{
+        nativeToLe(0xD83D), // high surrogate
+        nativeToLe(' '), // not surrogate
+        nativeToLe(0xDCA9), // low surrogate
+    });
+    try testRoundtripWtf16(&[_]u16{
+        nativeToLe(0xD800), // high surrogate
+        nativeToLe(0xDBFF), // high surrogate
+    });
+    try testRoundtripWtf16(&[_]u16{
+        nativeToLe(0xD800), // high surrogate
+        nativeToLe(0xE000), // not surrogate
+    });
+    try testRoundtripWtf16(&[_]u16{
+        nativeToLe(0xD7FF), // not surrogate
+        nativeToLe(0xDC00), // low surrogate
+    });
+    try testRoundtripWtf16(&[_]u16{
+        nativeToLe(0x61), // not surrogate
+        nativeToLe(0xDC00), // low surrogate
+    });
+    try testRoundtripWtf16(&[_]u16{
+        nativeToLe(0xDC00), // low surrogate
+    });
+}
+
+fn testCalcWtf8Len() !void {
+    const L = utf8ToUtf16LeStringLiteral;
+    try testing.expectEqual(@as(usize, 1), calcWtf8Len(L("a")));
+    try testing.expectEqual(@as(usize, 10), calcWtf8Len(L("abcdefghij")));
+    // unpaired surrogate
+    try testing.expectEqual(@as(usize, 3), calcWtf8Len(&[_]u16{
+        nativeToLe(0xD800),
+    }));
+    try testing.expectEqual(@as(usize, 15), calcWtf8Len(L("こんにちは")));
+    // First codepoints that are encoded as 1, 2, 3, and 4 bytes
+    try testing.expectEqual(@as(usize, 1 + 2 + 3 + 4), calcWtf8Len(L("\u{0}\u{80}\u{800}\u{10000}")));
+}
+
+test "calculate wtf8 string length of given wtf16 string" {
+    try testCalcWtf8Len();
+    try comptime testCalcWtf8Len();
+}
+
+// ---- ill-formed input replaced by U+FFFD (the writer-free part of `fmtUtf8` and `fmtUtf16Le`) --------------
+
+/// Iterates the codepoints of a (potentially ill-formed) UTF-8 string. Ill-formed UTF-8 byte sequences are
+/// replaced by the replacement character (U+FFFD) according to "U+FFFD Substitution of Maximal Subparts" from
+/// Chapter 3 of the Unicode standard, and as specified by https://encoding.spec.whatwg.org/#utf-8-decoder
+pub const Utf8LossyIterator = struct {
+    bytes: []u8,
+    i: usize,
+
+    pub fn init(s: []u8) Utf8LossyIterator {
+        return .{ .bytes = s, .i = 0 };
+    }
+
+    pub fn nextCodepoint(it: Utf8LossyIterator) struct { Utf8LossyIterator, ?u21 } {
+        if (it.i >= it.bytes.len) return .{ it, null };
+        const step = lossyStep(it.bytes, it.i);
+        return .{ Utf8LossyIterator{ .bytes = it.bytes, .i = step[1] }, step[0] };
+    }
+};
+
+/// The codepoint at `bytes[i]` and the index after it; an ill-formed sequence is U+FFFD, and ends before the
+/// first byte that cannot continue it (that byte starts the next sequence).
+fn lossyStep(bytes: []u8, i: usize) struct { u21, usize } {
+    const b = bytes[i];
+    if (b < 0x80) return .{ b, i + 1 };
+    const info = startInfo(b, .cannot_encode_surrogate_half) orelse return .{ replacement_character, i + 1 };
+    if (i + 1 >= bytes.len or bytes[i + 1] < info.lo or info.hi < bytes[i + 1]) return .{ replacement_character, i + 1 };
+    if (info.size >= 3 and (i + 2 >= bytes.len or !isContinuation(bytes[i + 2]))) return .{ replacement_character, i + 2 };
+    if (info.size == 4 and (i + 3 >= bytes.len or !isContinuation(bytes[i + 3]))) return .{ replacement_character, i + 3 };
+    return .{ utf8Decode(bytes[i .. i + info.size]) catch unreachable, i + info.size };
+}
+
+/// UTF-8 length of the codepoints still to come from `it` (any iterator with `nextCodepoint`).
+fn utf8LenOfCodepoints(it: anytype, len: usize) usize {
+    const step = it.nextCodepoint();
+    const codepoint = step[1] orelse return len;
+    tail return utf8LenOfCodepoints(step[0], len + (utf8CodepointSequenceLength(lossless(codepoint)) catch unreachable));
+}
+
+/// Surrogate halves become the replacement character (they are only possible from `Wtf16LeIterator`).
+fn lossless(codepoint: u21) u21 {
+    return if (isSurrogateCodepoint(codepoint)) replacement_character else codepoint;
+}
+
+unsafe fn writeLossless(it: anytype, dst: [*]raw u8) usize {
+    return losslessLoop(it, dst, 0);
+}
+
+unsafe fn losslessLoop(it: anytype, dst: [*]raw u8, di: usize) usize {
+    const step = it.nextCodepoint();
+    const codepoint = step[1] orelse return di;
+    tail return losslessLoop(step[0], dst, di + putUtf8(dst, di, lossless(codepoint)));
+}
+
+unsafe fn writeLosslessUtf8(it: Utf8LossyIterator, dst: [*]raw u8) usize {
+    return losslessLoop(it, dst, 0);
+}
+
+unsafe fn writeLosslessUtf16(it: Wtf16LeIterator, dst: [*]raw u8) usize {
+    return losslessLoop(it, dst, 0);
+}
+
+/// A well-formed UTF-8 copy of `utf8` in a buffer that `allocator` provides: ill-formed byte sequences are
+/// replaced by U+FFFD as `fmtUtf8` prints them. Caller owns the result.
+pub fn utf8ReplaceIllFormedAlloc(allocator: Allocator, utf8: []u8) Allocator.Error!unique OwnedSlice(u8) {
+    const it = Utf8LossyIterator.init(utf8);
+    return textbuf.ownedWritten(u8, allocator, utf8LenOfCodepoints(it, 0), 0, it, &writeLosslessUtf8);
+}
+
+/// A UTF-8 copy of the UTF-16LE string `utf16le` in a buffer that `allocator` provides: unpaired surrogates
+/// are replaced by U+FFFD as `fmtUtf16Le` prints them. Caller owns the result.
+pub fn utf16LeToUtf8LossyAlloc(allocator: Allocator, utf16le: []u16) Allocator.Error!unique OwnedSlice(u8) {
+    const it = Wtf16LeIterator.init(utf16le);
+    return textbuf.ownedWritten(u8, allocator, utf8LenOfCodepoints(it, 0), 0, it, &writeLosslessUtf16);
+}
+
+fn expectReplaced(expected: []u8, utf8: []u8) !void {
+    const fixed = try utf8ReplaceIllFormedAlloc(testing.allocator, utf8);
+    try testing.expectEqualStrings(expected, fixed.asSlice());
+    testing.allocator.free(u8, move fixed);
+}
+
+fn expectReplaced16(expected: []u8, utf16le: []u16) !void {
+    const fixed = try utf16LeToUtf8LossyAlloc(testing.allocator, utf16le);
+    try testing.expectEqualStrings(expected, fixed.asSlice());
+    testing.allocator.free(u8, move fixed);
+}
+
+test utf8ReplaceIllFormedAlloc {
+    try expectReplaced("", "");
+    try expectReplaced("foo", "foo");
+    try expectReplaced("𐐷", "𐐷");
+
+    // Table 3-8. U+FFFD for Non-Shortest Form Sequences
+    try expectReplaced("��������A", "\xC0\xAF\xE0\x80\xBF\xF0\x81\x82A");
+
+    // Table 3-9. U+FFFD for Ill-Formed Sequences for Surrogates
+    try expectReplaced("��������A", "\xED\xA0\x80\xED\xBF\xBF\xED\xAFA");
+
+    // Table 3-10. U+FFFD for Other Ill-Formed Sequences
+    try expectReplaced("�����A��B", "\xF4\x91\x92\x93\xFFA\x80\xBFB");
+
+    // Table 3-11. U+FFFD for Truncated Sequences
+    try expectReplaced("����A", "\xE1\x80\xE2\xF0\x91\x92\xF1\xBFA");
+}
+
+test utf16LeToUtf8LossyAlloc {
+    try expectReplaced16("", utf8ToUtf16LeStringLiteral(""));
+    try expectReplaced16("", wtf8ToWtf16LeStringLiteral(""));
+    try expectReplaced16("foo", utf8ToUtf16LeStringLiteral("foo"));
+    try expectReplaced16("foo", wtf8ToWtf16LeStringLiteral("foo"));
+    try expectReplaced16("𐐷", wtf8ToWtf16LeStringLiteral("𐐷"));
+    try expectReplaced16("퟿", &[_]u16{nativeToLe(0xd7ff)});
+    try expectReplaced16("�", &[_]u16{nativeToLe(0xd800)});
+    try expectReplaced16("�", &[_]u16{nativeToLe(0xdbff)});
+    try expectReplaced16("�", &[_]u16{nativeToLe(0xdc00)});
+    try expectReplaced16("�", &[_]u16{nativeToLe(0xdfff)});
+    try expectReplaced16("\u{e000}", &[_]u16{nativeToLe(0xe000)});
+}
+
+// @@END

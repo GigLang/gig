@@ -1,0 +1,798 @@
+//! `StaticStringMap`: a map from string keys to values for small sets of disparate keys, built once.
+//!
+//! Ported from Zig's `std.static_string_map`. It works by separating the keys by length at initialization and
+//! only checking strings of equal length at run time.
+//!
+//! Differences from Zig, from not having mutable arrays or `*T`:
+//! * The map is built without sorting in place: the position of each key in the length-sorted order (its
+//!   rank) is computed from the list, which takes O(N^2) steps in `N` keys, and the sorted arrays are built
+//!   from that. That is fine at compile time for the keyword-sized sets this map is meant for, and at run
+//!   time for the same sizes.
+//! * `initComptime(kvs_list)` and `initEnum()` return the map by value: it only holds slices of arrays that
+//!   are constants of the program. `init(kvs_list, allocator)` returns an `Owned` map (a `unique` value that
+//!   owns its arrays); `owned.get(...)` and the other lookups work on it, `owned.view()` is the plain map,
+//!   and `owned.deinit(allocator)` frees it (Zig: `map.deinit(allocator)`).
+//! * `kvs_list` of `init` must be an array or a slice (not a tuple) of `struct { []u8, V }` (or `struct { []u8 }`
+//!   if `V` is `void`); `initComptime` also takes tuples.
+
+const std = @import("std.gig");
+const textbuf = @import("textbuf.gig");
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+
+/// Static string map optimized for small sets of disparate string keys.
+/// Works by separating the keys by length at initialization and only checking
+/// strings of equal length at runtime.
+pub fn StaticStringMap(comptime V: type) type {
+    return StaticStringMapWithEql(V, &defaultEql);
+}
+
+/// Like `std.mem.eql`, but takes advantage of the fact that the lengths
+/// of `a` and `b` are known to be equal.
+pub fn defaultEql(a: []u8, b: []u8) bool {
+    return defaultEqlFrom(a, b, 0);
+}
+
+fn defaultEqlFrom(a: []u8, b: []u8, i: usize) bool {
+    if (i >= a.len) return true;
+    if (a[i] != b[i]) return false;
+    tail return defaultEqlFrom(a, b, i + 1);
+}
+
+/// Like `std.ascii.eqlIgnoreCase` but takes advantage of the fact that
+/// the lengths of `a` and `b` are known to be equal.
+pub fn eqlAsciiIgnoreCase(a: []u8, b: []u8) bool {
+    return eqlAsciiIgnoreCaseFrom(a, b, 0);
+}
+
+fn eqlAsciiIgnoreCaseFrom(a: []u8, b: []u8, i: usize) bool {
+    if (i >= a.len) return true;
+    if (std.ascii.toLower(a[i]) != std.ascii.toLower(b[i])) return false;
+    tail return eqlAsciiIgnoreCaseFrom(a, b, i + 1);
+}
+
+fn keyLen(kvs_list: anytype, i: usize) usize {
+    return kvs_list[i][0].len;
+}
+
+/// The position of the `j`th entry of `kvs_list` once the entries are ordered by key length (entries with
+/// the same length keep their order): the number of entries that come before it.
+fn rankOf(kvs_list: anytype, j: usize) u32 {
+    return rankFrom(kvs_list, j, 0, 0);
+}
+
+fn rankFrom(kvs_list: anytype, j: usize, i: usize, count: u32) u32 {
+    if (i >= kvs_list.len) return count;
+    const before = keyLen(kvs_list, i) < keyLen(kvs_list, j) or (keyLen(kvs_list, i) == keyLen(kvs_list, j) and i < j);
+    tail return rankFrom(kvs_list, j, i + 1, count + @intFromBool(before));
+}
+
+/// The index of the entry whose rank is `rank`.
+fn entryWithRank(ranks: []u32, rank: usize, j: usize) usize {
+    if (j >= ranks.len) @panic("StaticStringMap: no entry has this rank");
+    if (ranks[j] == rank) return j;
+    tail return entryWithRank(ranks, rank, j + 1);
+}
+
+fn valueOf(comptime V: type, kvs_list: anytype, j: usize) V {
+    return if (V == void) {} else kvs_list[j][1];
+}
+
+/// How many of `keys` are shorter than `len`; as an index into the sorted keys, where the keys of length
+/// `len` start (given that there is one).
+fn shorterThan(keys: [][]u8, len: usize) u32 {
+    return shorterFrom(keys, len, 0, 0);
+}
+
+fn shorterFrom(keys: [][]u8, len: usize, i: usize, count: u32) u32 {
+    if (i >= keys.len) return count;
+    tail return shorterFrom(keys, len, i + 1, count + @intFromBool(keys[i].len < len));
+}
+
+fn minLenFrom(keys: [][]u8, i: usize, min: u32) u32 {
+    if (i >= keys.len) return min;
+    tail return minLenFrom(keys, i + 1, if (keys[i].len < min) @intCast(keys[i].len) else min);
+}
+
+fn maxLenFrom(keys: [][]u8, i: usize, max: u32) u32 {
+    if (i >= keys.len) return max;
+    tail return maxLenFrom(keys, i + 1, if (keys[i].len > max) @intCast(keys[i].len) else max);
+}
+
+fn lenIndexAt(keys: [][]u8, len: usize) u32 {
+    return shorterThan(keys, len);
+}
+
+/// StaticStringMap, but accepts an equality function (`eql`).
+/// The `eql` function is only called to determine the equality
+/// of equal length strings. Any strings that are not equal length
+/// are never compared using the `eql` function.
+pub fn StaticStringMapWithEql(
+    comptime V: type,
+    comptime eql: &fn ([]u8, []u8) bool,
+) type {
+    return struct {
+        /// The keys, in the order of their length.
+        sorted_keys: [][]u8 = &.{},
+        /// The values of the keys in `sorted_keys`.
+        sorted_values: []V = &.{},
+        /// For each length up to `max_len`: the index in `sorted_keys` of the first key that is that long.
+        len_indexes: []u32 = &.{},
+        min_len: u32 = std.math.maxInt(u32),
+        max_len: u32 = 0,
+
+        pub const KV = struct {
+            key: []u8,
+            value: V,
+        };
+
+        const Self = @This();
+
+        // `Allocator.alloc(void, ...)` crashes the x86_64 backend ("store: (none)"): a map of keys only has no
+        // values to store when it is built at run time.
+        const ValueStore = if (V == void) u8 else V;
+
+        /// The sorted keys and values, and the lengths that go with them.
+        fn fromSorted(sorted_keys: [][]u8, sorted_values: []V, len_indexes: []u32) Self {
+            return .{
+                .sorted_keys = sorted_keys,
+                .sorted_values = sorted_values,
+                .len_indexes = len_indexes,
+                .min_len = minLenFrom(sorted_keys, 0, std.math.maxInt(u32)),
+                .max_len = maxLenFrom(sorted_keys, 0, 0),
+            };
+        }
+
+        fn keyAtRank(context: anytype, r: usize) []u8 {
+            return context.kvs[entryWithRank(&context.ranks, r, 0)][0];
+        }
+
+        fn valueAtRank(context: anytype, r: usize) V {
+            return valueOf(V, context.kvs, entryWithRank(&context.ranks, r, 0));
+        }
+
+        /// Returns a map backed by static, comptime allocated memory.
+        ///
+        /// `kvs_list` must be either a list of `struct { []u8, V }`
+        /// (key-value pair) tuples, or a list of `struct { []u8 }`
+        /// (only keys) tuples if `V` is `void`.
+        pub fn initComptime(comptime kvs_list: anytype) Self {
+            return comptime blk: {
+                if (kvs_list.len == 0)
+                    break :blk Self{};
+
+                // The sorting is O(N^2) here, and every step is a call.
+                @setEvalBranchQuota(1000 * kvs_list.len * kvs_list.len + 100000);
+
+                const n = kvs_list.len;
+                const ranks = textbuf.tableGenerate(u32, 0, n, kvs_list, &rankOf);
+                const context = .{ .kvs = kvs_list, .ranks = ranks };
+                const final_keys: [n][]u8 = textbuf.tableGenerate([]u8, 0, n, context, keyAtRank);
+                const final_vals: [n]V = textbuf.tableGenerate(V, 0, n, context, valueAtRank);
+
+                const max_len = maxLenFrom(&final_keys, 0, 0);
+                const final_len_indexes = textbuf.tableGenerate(u32, 0, max_len + 1, @as([][]u8, &final_keys), &lenIndexAt);
+                break :blk fromSorted(&final_keys, &final_vals, &final_len_indexes);
+            };
+        }
+
+        /// Returns a map backed by static, comptime allocated memory.
+        ///
+        /// `V` must be an enum. The enum's tag names will be used as the keys.
+        pub fn initEnum() Self {
+            return comptime blk: {
+                const field_names = @typeInfo(V).@"enum".field_names;
+                if (field_names.len == 0) break :blk Self{};
+
+                @setEvalBranchQuota(1000 * field_names.len * field_names.len + 100000);
+
+                // the enum's names as the entries `{ name, value }`, then the same as `initComptime`
+                const entries = textbuf.tableGenerate(struct { []u8, V }, 0, field_names.len, field_names, enumEntry);
+                break :blk initComptime(entries);
+            };
+        }
+
+
+        fn enumEntry(names: anytype, i: usize) struct { []u8, V } {
+            return .{ names[i], @field(V, names[i]) };
+        }
+
+        /// Returns a map backed by memory allocated with `allocator`.
+        ///
+        /// Handles `kvs_list` the same way as `initComptime()`, with an array or slice of entries (or `.{}`).
+        /// The caller gives the map back with `deinit`.
+        pub fn init(kvs_list: anytype, allocator: Allocator) Allocator.Error!unique Owned {
+            if (@TypeOf(kvs_list) == @TypeOf(.{})) return emptyOwned(allocator);
+            if (kvs_list.len == 0) return emptyOwned(allocator);
+            const n = kvs_list.len;
+            const ranks = try allocator.alloc(u32, n, 0);
+            const ranked = fillRanks(ranks, kvs_list, 0);
+            const key_buf = allocator.alloc([]u8, n, "") catch |err| {
+                allocator.free(u32, move ranked);
+                return err;
+            };
+            const value_buf = allocator.alloc(ValueStore, if (V == void) 0 else n, if (V == void) 0 else valueOf(V, kvs_list, 0)) catch |err| {
+                allocator.free(u32, move ranked);
+                allocator.free([]u8, move key_buf);
+                return err;
+            };
+            const filled_keys = fillSortedKeys(key_buf, kvs_list, ranked.asSlice(), 0);
+            const filled_values = fillSortedValues(value_buf, kvs_list, ranked.asSlice(), 0);
+            allocator.free(u32, move ranked);
+            const min_len = minLenFrom(filled_keys.asSlice(), 0, std.math.maxInt(u32));
+            const max_len = maxLenFrom(filled_keys.asSlice(), 0, 0);
+            const len_indexes = allocator.alloc(u32, max_len + 1, 0) catch |err| {
+                allocator.free([]u8, move filled_keys);
+                allocator.free(ValueStore, move filled_values);
+                return err;
+            };
+            const filled_len_indexes = fillLenIndexes(len_indexes, filled_keys.asSlice(), 0);
+            return .{
+                .sorted_keys = move filled_keys,
+                .sorted_values = move filled_values,
+                .len_indexes = move filled_len_indexes,
+                .min_len = min_len,
+                .max_len = max_len,
+            };
+        }
+
+        /// The filler of the arrays of an empty map: there is no element to fill, whatever the type.
+        fn unsafeFill() ValueStore {
+            return unsafe blk: {
+                break :blk undefined;
+            };
+        }
+
+        fn emptyOwned(allocator: Allocator) Allocator.Error!unique Owned {
+            const key_buf = try allocator.alloc([]u8, 0, "");
+            const value_buf = allocator.alloc(ValueStore, 0, unsafeFill()) catch |err| {
+                allocator.free([]u8, move key_buf);
+                return err;
+            };
+            const len_indexes = allocator.alloc(u32, 0, 0) catch |err| {
+                allocator.free([]u8, move key_buf);
+                allocator.free(ValueStore, move value_buf);
+                return err;
+            };
+            return .{
+                .sorted_keys = move key_buf,
+                .sorted_values = move value_buf,
+                .len_indexes = move len_indexes,
+                .min_len = std.math.maxInt(u32),
+                .max_len = 0,
+            };
+        }
+
+        fn fillRanks(ranks: unique OwnedSlice(u32), kvs_list: anytype, j: usize) unique OwnedSlice(u32) {
+            if (j >= kvs_list.len) return move ranks;
+            tail return fillRanks(ranks.set(j, rankOf(kvs_list, j)), kvs_list, j + 1);
+        }
+
+        fn fillSortedKeys(key_buf: unique OwnedSlice([]u8), kvs_list: anytype, ranks: []u32, r: usize) unique OwnedSlice([]u8) {
+            if (r >= kvs_list.len) return move key_buf;
+            tail return fillSortedKeys(key_buf.set(r, kvs_list[entryWithRank(ranks, r, 0)][0]), kvs_list, ranks, r + 1);
+        }
+
+        fn fillSortedValues(value_buf: unique OwnedSlice(ValueStore), kvs_list: anytype, ranks: []u32, r: usize) unique OwnedSlice(ValueStore) {
+            if (comptime V == void) return move value_buf;
+            if (r >= kvs_list.len) return move value_buf;
+            tail return fillSortedValues(value_buf.set(r, valueOf(V, kvs_list, entryWithRank(ranks, r, 0))), kvs_list, ranks, r + 1);
+        }
+
+        fn fillLenIndexes(len_indexes: unique OwnedSlice(u32), key_buf: [][]u8, len: usize) unique OwnedSlice(u32) {
+            if (len >= len_indexes.len) return move len_indexes;
+            tail return fillLenIndexes(len_indexes.set(len, shorterThan(key_buf, len)), key_buf, len + 1);
+        }
+
+
+        /// The index in `sorted_keys` of `str`, if it is there: the keys of the length of `str` are the ones
+        /// from `len_indexes[str.len]` on.
+        fn indexIn(sorted_keys: [][]u8, len_indexes: []u32, min_len: u32, max_len: u32, str: []u8) ?usize {
+            if (sorted_keys.len == 0)
+                return null;
+
+            if (str.len < min_len or str.len > max_len)
+                return null;
+
+            return indexFrom(sorted_keys, str, len_indexes[str.len]);
+        }
+
+        fn indexFrom(sorted_keys: [][]u8, str: []u8, i: usize) ?usize {
+            const key = sorted_keys[i];
+            if (key.len != str.len)
+                return null;
+            if (eql(key, str))
+                return i;
+            if (i + 1 >= sorted_keys.len)
+                return null;
+            tail return indexFrom(sorted_keys, str, i + 1);
+        }
+
+        fn longestPrefixIndexIn(sorted_keys: [][]u8, len_indexes: []u32, min_len: u32, max_len: u32, str: []u8) ?usize {
+            if (sorted_keys.len == 0)
+                return null;
+
+            if (str.len < min_len)
+                return null;
+
+            return longestPrefixFrom(sorted_keys, len_indexes, min_len, max_len, str, @min(max_len, str.len));
+        }
+
+        fn longestPrefixFrom(sorted_keys: [][]u8, len_indexes: []u32, min_len: u32, max_len: u32, str: []u8, len: usize) ?usize {
+            if (len < min_len) return null;
+            if (indexIn(sorted_keys, len_indexes, min_len, max_len, str[0..len])) |i|
+                return i;
+            if (len == 0) return null;
+            tail return longestPrefixFrom(sorted_keys, len_indexes, min_len, max_len, str, len - 1);
+        }
+
+        fn valueAt(sorted_values: []V, i: usize) V {
+            return if (V == void) {} else sorted_values[i];
+        }
+
+        /// A map that owns its arrays (what `init` returns). Free it with `deinit`.
+        pub const Owned = struct {
+            sorted_keys: unique OwnedSlice([]u8),
+            sorted_values: unique OwnedSlice(ValueStore),
+            len_indexes: unique OwnedSlice(u32),
+            min_len: u32,
+            max_len: u32,
+
+            /// The values as a slice (none for a map of keys only).
+            fn valueSlice(self: &Owned) []V {
+                return if (V == void) &.{} else self.sorted_values.asSlice();
+            }
+
+            /// The map, as the plain value that `initComptime` returns.
+            pub fn view(self: &Owned) Self {
+                return .{
+                    .sorted_keys = self.sorted_keys.asSlice(),
+                    .sorted_values = self.valueSlice(),
+                    .len_indexes = self.len_indexes.asSlice(),
+                    .min_len = self.min_len,
+                    .max_len = self.max_len,
+                };
+            }
+
+            pub fn has(self: &Owned, str: []u8) bool {
+                return self.getIndex(str) != null;
+            }
+
+            pub fn get(self: &Owned, str: []u8) ?V {
+                const i = self.getIndex(str) orelse return null;
+                return valueAt(self.valueSlice(), i);
+            }
+
+            pub fn getIndex(self: &Owned, str: []u8) ?usize {
+                return indexIn(self.sorted_keys.asSlice(), self.len_indexes.asSlice(), self.min_len, self.max_len, str);
+            }
+
+            pub fn getLongestPrefix(self: &Owned, str: []u8) ?KV {
+                const i = self.getLongestPrefixIndex(str) orelse return null;
+                return .{ .key = self.sorted_keys.asSlice()[i], .value = valueAt(self.valueSlice(), i) };
+            }
+
+            pub fn getLongestPrefixIndex(self: &Owned, str: []u8) ?usize {
+                return longestPrefixIndexIn(self.sorted_keys.asSlice(), self.len_indexes.asSlice(), self.min_len, self.max_len, str);
+            }
+
+            pub fn keys(self: &Owned) [][]u8 {
+                return self.sorted_keys.asSlice();
+            }
+
+            pub fn values(self: &Owned) []V {
+                return self.valueSlice();
+            }
+
+            pub fn deinit(self: unique Owned, allocator: Allocator) void {
+                allocator.free([]u8, move self.sorted_keys);
+                allocator.free(ValueStore, move self.sorted_values);
+                allocator.free(u32, move self.len_indexes);
+            }
+        };
+
+        /// Checks if the map has a value for the key.
+        pub fn has(self: &Self, str: []u8) bool {
+            return self.getIndex(str) != null;
+        }
+
+        /// Returns the value for the key if any, else null.
+        pub fn get(self: &Self, str: []u8) ?V {
+            const i = self.getIndex(str) orelse return null;
+            return valueAt(self.sorted_values, i);
+        }
+
+        /// Returns the index corresponding to the `str` within the
+        /// generated `kvs`, or `null` if `str` was not found.
+        /// The returned index is unrelated to the input `kvs_list`.
+        pub fn getIndex(self: &Self, str: []u8) ?usize {
+            return indexIn(self.sorted_keys, self.len_indexes, self.min_len, self.max_len, str);
+        }
+
+        /// Returns the key-value pair where key is the longest prefix of `str`
+        /// else null.
+        ///
+        /// This is effectively an O(N) algorithm which loops from `max_len` to
+        /// `min_len` and calls `getIndex()` to check all keys with the given
+        /// len.
+        pub fn getLongestPrefix(self: &Self, str: []u8) ?KV {
+            const i = self.getLongestPrefixIndex(str) orelse return null;
+            return .{
+                .key = self.sorted_keys[i],
+                .value = valueAt(self.sorted_values, i),
+            };
+        }
+
+        /// Returns the index within the generated `kvs` corresponding to the
+        /// key-value pair where key is the longest prefix of `str`, or `null`
+        /// if no such key-value pair was found. The returned index is unrelated
+        /// to the input `kvs_list`.
+        ///
+        /// This is effectively an O(N) algorithm which loops from `max_len` to
+        /// `min_len` and calls `getIndex()` to check all keys with the given
+        /// len.
+        pub fn getLongestPrefixIndex(self: &Self, str: []u8) ?usize {
+            return longestPrefixIndexIn(self.sorted_keys, self.len_indexes, self.min_len, self.max_len, str);
+        }
+
+        /// Returns the slice of keys from the generated `kvs`, which may
+        /// be in a different order than the input `kvs_list`.
+        pub fn keys(self: &Self) [][]u8 {
+            return self.sorted_keys;
+        }
+
+        /// Returns the slice of values from the generated `kvs`, which may
+        /// be in a different order than the input `kvs_list`.
+        pub fn values(self: &Self) []V {
+            return self.sorted_values;
+        }
+    };
+}
+
+
+// ---- tests ---------------------------------------------------------------------------------------------------
+
+const TestEnum = enum { A, B, C, D, E };
+const TestMap = StaticStringMap(TestEnum);
+const TestKV = struct { []u8, TestEnum };
+const TestMapVoid = StaticStringMap(void);
+const TestKVVoid = struct { []u8 };
+const TestMapWithEql = StaticStringMapWithEql(TestEnum, &eqlAsciiIgnoreCase);
+const testing = std.testing;
+const test_alloc = testing.allocator;
+
+test "list literal of list literals" {
+    const slice: []TestKV = &.{
+        .{ "these", .D },
+        .{ "have", .A },
+        .{ "nothing", .B },
+        .{ "incommon", .C },
+        .{ "samelen", .E },
+    };
+
+    const map = TestMap.initComptime(slice);
+    try testMap(map);
+    // Default comparison is case sensitive
+    try testing.expect(null == map.get("NOTHING"));
+
+    // runtime init(), deinit()
+    const map_rt = try TestMap.init(slice, test_alloc);
+    try testMap(&map_rt);
+    // Default comparison is case sensitive
+    try testing.expect(null == map_rt.get("NOTHING"));
+    map_rt.deinit(test_alloc);
+}
+
+test "array of structs" {
+    const slice = [_]TestKV{
+        .{ "these", .D },
+        .{ "have", .A },
+        .{ "nothing", .B },
+        .{ "incommon", .C },
+        .{ "samelen", .E },
+    };
+
+    try testMap(TestMap.initComptime(slice));
+}
+
+test "slice of structs" {
+    const slice = [_]TestKV{
+        .{ "these", .D },
+        .{ "have", .A },
+        .{ "nothing", .B },
+        .{ "incommon", .C },
+        .{ "samelen", .E },
+    };
+
+    try testMap(TestMap.initComptime(slice));
+}
+
+test "tuple of tuples" {
+    try testMap(TestMap.initComptime(.{
+        .{ "these", TestEnum.D },
+        .{ "have", TestEnum.A },
+        .{ "nothing", TestEnum.B },
+        .{ "incommon", TestEnum.C },
+        .{ "samelen", TestEnum.E },
+    }));
+}
+
+fn testMap(map: anytype) !void {
+    try testing.expectEqual(TestEnum.A, map.get("have").?);
+    try testing.expectEqual(TestEnum.B, map.get("nothing").?);
+    try testing.expect(null == map.get("missing"));
+    try testing.expectEqual(TestEnum.D, map.get("these").?);
+    try testing.expectEqual(TestEnum.E, map.get("samelen").?);
+
+    try testing.expect(!map.has("missing"));
+    try testing.expect(map.has("these"));
+
+    try testing.expect(null == map.get(""));
+    try testing.expect(null == map.get("averylongstringthathasnomatches"));
+}
+
+test "void value type, slice of structs" {
+    const slice = [_]TestKVVoid{
+        .{"these"},
+        .{"have"},
+        .{"nothing"},
+        .{"incommon"},
+        .{"samelen"},
+    };
+    const map = TestMapVoid.initComptime(slice);
+    try testSet(map);
+    // Default comparison is case sensitive
+    try testing.expect(null == map.get("NOTHING"));
+
+    const map_rt = try TestMapVoid.init(slice, test_alloc);
+    try testSet(map_rt.view());
+    map_rt.deinit(test_alloc);
+}
+
+test "void value type, list literal of list literals" {
+    try testSet(TestMapVoid.initComptime(.{
+        .{"these"},
+        .{"have"},
+        .{"nothing"},
+        .{"incommon"},
+        .{"samelen"},
+    }));
+}
+
+fn testSet(map: TestMapVoid) !void {
+    try testing.expectEqual({}, map.get("have").?);
+    try testing.expectEqual({}, map.get("nothing").?);
+    try testing.expect(null == map.get("missing"));
+    try testing.expectEqual({}, map.get("these").?);
+    try testing.expectEqual({}, map.get("samelen").?);
+
+    try testing.expect(!map.has("missing"));
+    try testing.expect(map.has("these"));
+
+    try testing.expect(null == map.get(""));
+    try testing.expect(null == map.get("averylongstringthathasnomatches"));
+}
+
+fn testStaticStringMapWithEql(map: TestMapWithEql) !void {
+    try testMap(map);
+    try testing.expectEqual(TestEnum.A, map.get("HAVE").?);
+    try testing.expectEqual(TestEnum.E, map.get("SameLen").?);
+    try testing.expect(null == map.get("SameLength"));
+    try testing.expect(map.has("ThESe"));
+}
+
+test "StaticStringMapWithEql" {
+    const slice = [_]TestKV{
+        .{ "these", .D },
+        .{ "have", .A },
+        .{ "nothing", .B },
+        .{ "incommon", .C },
+        .{ "samelen", .E },
+    };
+
+    try testStaticStringMapWithEql(TestMapWithEql.initComptime(slice));
+}
+
+test "empty" {
+    const m1 = StaticStringMap(usize).initComptime(.{});
+    try testing.expect(null == m1.get("anything"));
+
+    const m2 = StaticStringMapWithEql(usize, &eqlAsciiIgnoreCase).initComptime(.{});
+    try testing.expect(null == m2.get("anything"));
+
+    const m3 = try StaticStringMap(usize).init(.{}, test_alloc);
+    try testing.expect(null == m3.get("anything"));
+    m3.deinit(test_alloc);
+
+    const m4 = try StaticStringMapWithEql(usize, &eqlAsciiIgnoreCase).init(.{}, test_alloc);
+    try testing.expect(null == m4.get("anything"));
+    m4.deinit(test_alloc);
+}
+
+test "redundant entries" {
+    const slice = [_]TestKV{
+        .{ "redundant", .D },
+        .{ "theNeedle", .A },
+        .{ "redundant", .B },
+        .{ "re" ++ "dundant", .C },
+        .{ "redun" ++ "dant", .E },
+    };
+    const map = TestMap.initComptime(slice);
+
+    // No promises about which one you get:
+    try testing.expect(null != map.get("redundant"));
+
+    // Default map is not case sensitive:
+    try testing.expect(null == map.get("REDUNDANT"));
+
+    try testing.expectEqual(TestEnum.A, map.get("theNeedle").?);
+}
+
+test "redundant insensitive" {
+    const slice = [_]TestKV{
+        .{ "redundant", .D },
+        .{ "theNeedle", .A },
+        .{ "redundanT", .B },
+        .{ "RE" ++ "dundant", .C },
+        .{ "redun" ++ "DANT", .E },
+    };
+
+    const map = TestMapWithEql.initComptime(slice);
+
+    // No promises about which result you'll get ...
+    try testing.expect(null != map.get("REDUNDANT"));
+    try testing.expect(null != map.get("ReDuNdAnT"));
+    try testing.expectEqual(TestEnum.A, map.get("theNeedle").?);
+}
+
+test "getIndex" {
+    const slice = [_]TestKV{
+        .{ "longer", .A },
+        .{ "short", .B },
+    };
+    const map = TestMap.initComptime(slice);
+
+    // This index can be different than the index of the "short" KV in `slice`
+    const short_index = map.getIndex("short").?;
+    try testing.expectEqualStrings("short", map.keys()[short_index]);
+    try testing.expectEqual(TestEnum.B, map.values()[short_index]);
+    try testing.expectEqual(@as(?usize, null), map.getIndex("missing"));
+}
+
+test "getLongestPrefix" {
+    const slice = [_]TestKV{
+        .{ "a", .A },
+        .{ "aa", .B },
+        .{ "aaa", .C },
+        .{ "aaaa", .D },
+    };
+
+    const map = TestMap.initComptime(slice);
+
+    try testing.expect(map.getLongestPrefix("") == null);
+    try testing.expect(map.getLongestPrefix("bar") == null);
+    try testing.expectEqualStrings("aaaa", map.getLongestPrefix("aaaabar").?.key);
+    try testing.expectEqualStrings("aaa", map.getLongestPrefix("aaabar").?.key);
+
+    const map_rt = try TestMap.init(slice, test_alloc);
+    try testing.expectEqualStrings("aaaa", map_rt.getLongestPrefix("aaaabar").?.key);
+    try testing.expect(map_rt.getLongestPrefix("bar") == null);
+    map_rt.deinit(test_alloc);
+}
+
+test "getLongestPrefix2" {
+    const slice = [_]struct { []u8, u8 }{
+        .{ "one", 1 },
+        .{ "two", 2 },
+        .{ "three", 3 },
+        .{ "four", 4 },
+        .{ "five", 5 },
+        .{ "six", 6 },
+        .{ "seven", 7 },
+        .{ "eight", 8 },
+        .{ "nine", 9 },
+    };
+    const map = StaticStringMap(u8).initComptime(slice);
+
+    try testing.expectEqual(@as(?u8, 1), map.get("one"));
+    try testing.expectEqual(@as(?u8, null), map.get("o"));
+    try testing.expectEqual(@as(?u8, null), map.get("onexxx"));
+    try testing.expectEqual(@as(?u8, 9), map.get("nine"));
+    try testing.expectEqual(@as(?u8, null), map.get("n"));
+    try testing.expectEqual(@as(?u8, null), map.get("ninexxx"));
+    try testing.expectEqual(@as(?u8, null), map.get("xxx"));
+
+    try testing.expectEqual(@as(u8, 1), map.getLongestPrefix("one").?.value);
+    try testing.expectEqual(@as(u8, 1), map.getLongestPrefix("onexxx").?.value);
+    try testing.expect(map.getLongestPrefix("o") == null);
+    try testing.expect(map.getLongestPrefix("on") == null);
+    try testing.expectEqual(@as(u8, 9), map.getLongestPrefix("nine").?.value);
+    try testing.expectEqual(@as(u8, 9), map.getLongestPrefix("ninexxx").?.value);
+    try testing.expect(map.getLongestPrefix("n") == null);
+    try testing.expect(map.getLongestPrefix("xxx") == null);
+}
+
+test "sorting kvs doesn't exceed eval branch quota" {
+    // from https://github.com/ziglang/zig/issues/19803
+    const TypeToByteSizeLUT = StaticStringMap(u32).initComptime(.{
+        .{ "bool", 0 },
+        .{ "c_int", 0 },
+        .{ "c_long", 0 },
+        .{ "c_longdouble", 0 },
+        .{ "t20", 0 },
+        .{ "t19", 0 },
+        .{ "t18", 0 },
+        .{ "t17", 0 },
+        .{ "t16", 0 },
+        .{ "t15", 0 },
+        .{ "t14", 0 },
+        .{ "t13", 0 },
+        .{ "t12", 0 },
+        .{ "t11", 0 },
+        .{ "t10", 0 },
+        .{ "t9", 0 },
+        .{ "t8", 0 },
+        .{ "t7", 0 },
+        .{ "t6", 0 },
+        .{ "t5", 0 },
+        .{ "t4", 0 },
+        .{ "t3", 0 },
+        .{ "t2", 0 },
+        .{ "t1", 1 },
+    });
+    try testing.expectEqual(@as(?u32, 1), TypeToByteSizeLUT.get("t1"));
+    try testing.expectEqual(@as(?u32, 0), TypeToByteSizeLUT.get("c_longdouble"));
+    try testing.expectEqual(@as(?u32, null), TypeToByteSizeLUT.get("t21"));
+}
+
+test "initEnum" {
+    const UnsortedEnum = enum { BB, A, CCC, DDD };
+    const map = StaticStringMap(UnsortedEnum).initEnum();
+    try testing.expect(map.has("A"));
+    try testing.expect(!map.has("a"));
+    try testing.expectEqual(UnsortedEnum.BB, map.get("BB").?);
+    try testing.expectEqual(UnsortedEnum.A, map.get("A").?);
+    try testing.expectEqual(UnsortedEnum.CCC, map.get("CCC").?);
+    try testing.expectEqual(UnsortedEnum.DDD, map.get("DDD").?);
+    try testing.expectEqual(@as(?usize, null), map.getIndex("F"));
+}
+
+test "sorted by length, keys of one length together" {
+    const map = StaticStringMap(u8).initComptime(.{
+        .{ "ccc", 3 },
+        .{ "a", 1 },
+        .{ "bb", 2 },
+        .{ "d", 4 },
+        .{ "ee", 5 },
+    });
+    try testing.expectEqual(@as(usize, 5), map.keys().len);
+    try testing.expectEqualStrings("a", map.keys()[0]);
+    try testing.expectEqualStrings("d", map.keys()[1]);
+    try testing.expectEqualStrings("bb", map.keys()[2]);
+    try testing.expectEqualStrings("ee", map.keys()[3]);
+    try testing.expectEqualStrings("ccc", map.keys()[4]);
+    try testing.expectEqual(@as(u8, 5), map.values()[3]);
+    try testing.expectEqual(@as(u32, 1), map.min_len);
+    try testing.expectEqual(@as(u32, 3), map.max_len);
+}
+
+// Values that only exist at compile time (types): lookups need `comptime` (Zig infers it for a comptime-only
+// result; here the borrow `&map` that the method takes is a run-time address).
+test "comptime-only value" {
+    const map = comptime StaticStringMap(type).initComptime(.{
+        .{ "a", struct {
+            pub const foo = 1;
+        } },
+        .{ "b", struct {
+            pub const foo = 2;
+        } },
+        .{ "c", struct {
+            pub const foo = 3;
+        } },
+    });
+
+    try testing.expect(comptime map.get("a").?.foo == 1);
+    try testing.expect(comptime map.get("b").?.foo == 2);
+    try testing.expect(comptime map.get("c").?.foo == 3);
+    try testing.expect(comptime map.get("d") == null);
+}

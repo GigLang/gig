@@ -1,0 +1,1171 @@
+//! Uniform Resource Identifier (URI) parsing roughly adhering to
+//! <https://tools.ietf.org/html/rfc3986>. Does not do perfect grammar and
+//! character class checking, but should be robust against URIs in the wild.
+//!
+//! Ported from Zig's `std.Uri`. What differs, because Gig has no writers yet, no mutable slices and no `*T`:
+//!
+//! * `format`, `writeToStream`, `fmt` and the `Component.format*` functions write to a `std.Io.Writer`
+//!   (DEPENDS on the fmt/Io writer batch). `toOwnedString(uri, allocator, flags)` and the
+//!   `Component.*Alloc` functions return the same text in an owned buffer.
+//! * `percentDecodeBackwards` and `percentDecodeInPlace` rewrite a buffer; `percentDecode*` return the
+//!   decoded text as an array (with the capacity `N` as a `comptime` argument) or an owned slice.
+//! * `resolveInPlace` is `resolve(allocator, base, new)`, which returns the resolved URI as text in an owned
+//!   buffer: parse it with `Uri.parse(result.asSlice())` to get a `Uri` (that points into the buffer).
+//! * `Component.toRaw` takes the capacity `N` of an array instead of a buffer; `toRawMaybeAlloc`, which
+//!   returns the input slice when nothing needs decoding, is `toRawAlloc` (always allocates).
+//! * `getHost` and `getHostAlloc`, already `@compileError` in Zig, are gone.
+
+const std = @import("std.gig");
+const testing = std.testing;
+const Uri = @This();
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+const textbuf = @import("textbuf.gig");
+
+scheme: []u8,
+user: ?Component = null,
+password: ?Component = null,
+host: ?Component = null,
+port: ?u16 = null,
+path: Component = Component.empty,
+query: ?Component = null,
+fragment: ?Component = null,
+
+/// `std.Io.net.HostName.max_len`: the longest host name that `parse` accepts.
+pub const host_name_max_len = 254;
+
+pub const Component = union(enum) {
+    /// Invalid characters in this component must be percent encoded
+    /// before being printed as part of a URI.
+    @"raw": []u8,
+    /// This component is already percent-encoded, it can be printed
+    /// directly as part of a URI.
+    percent_encoded: []u8,
+
+    pub const empty: Component = .{ .percent_encoded = "" };
+
+    pub fn isEmpty(component: Component) bool {
+        return switch (component) {
+            .@"raw", .percent_encoded => |string| string.len == 0,
+        };
+    }
+
+    /// The text of the component with percent-escapes decoded, in an array of capacity `N`, with its length.
+    /// Zig's version returns a slice of the caller's buffer (or of the original string when nothing is
+    /// escaped).
+    pub fn toRaw(component: Component, comptime N: usize) error{NoSpaceLeft}!struct { [N]u8, usize } {
+        return switch (component) {
+            .@"raw" => |raw_text| copyBytes(N, raw_text),
+            .percent_encoded => |percent_encoded| percentDecode(N, percent_encoded),
+        };
+    }
+
+    /// The text of the component with percent-escapes decoded, in a buffer that `allocator` provides.
+    pub fn toRawAlloc(component: Component, allocator: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+        return switch (component) {
+            .@"raw" => |raw_text| copyBytesAlloc(allocator, raw_text),
+            .percent_encoded => |percent_encoded| percentDecodeAlloc(allocator, percent_encoded),
+        };
+    }
+
+    /// The component as it is printed in a URI (`formatEscaped`): a raw component has everything that is not
+    /// "unreserved" percent-encoded, a percent-encoded one is as is.
+    pub fn escapedAlloc(component: Component, allocator: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+        return encodedAlloc(allocator, component, &isUnreserved);
+    }
+
+    /// The component as it is printed as the user of a URI (`formatUser`).
+    pub fn userAlloc(component: Component, allocator: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+        return encodedAlloc(allocator, component, &isUserChar);
+    }
+
+    pub fn passwordAlloc(component: Component, allocator: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+        return encodedAlloc(allocator, component, &isPasswordChar);
+    }
+
+    pub fn hostAlloc(component: Component, allocator: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+        return encodedAlloc(allocator, component, &isHostChar);
+    }
+
+    pub fn pathAlloc(component: Component, allocator: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+        return encodedAlloc(allocator, component, &isPathChar);
+    }
+
+    pub fn queryAlloc(component: Component, allocator: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+        return encodedAlloc(allocator, component, &isQueryChar);
+    }
+
+    pub fn fragmentAlloc(component: Component, allocator: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+        return encodedAlloc(allocator, component, &isFragmentChar);
+    }
+
+    /// `raw` percent-encoded: each byte for which `isValidChar` is false becomes `%XX` (upper case hex).
+    /// The result is an array of capacity `N` and its length. Zig: `percentEncode(writer, @"raw", isValidChar)`.
+    pub fn percentEncode(comptime N: usize, raw_text: []u8, isValidChar: &fn (u8) bool) error{NoSpaceLeft}!struct { [N]u8, usize } {
+        const len = encodedLen(raw_text, isValidChar, 0, 0);
+        if (len > N) return error.NoSpaceLeft;
+        const context = EncodeContext{ .text = raw_text, .isValidChar = isValidChar };
+        const result = textbuf.arrayWritten(u8, N, 0, context, &writeEncoded);
+        return .{ result[0], result[1] };
+    }
+
+    /// As `percentEncode`, into a buffer that `allocator` provides.
+    pub fn percentEncodeAlloc(allocator: Allocator, raw_text: []u8, isValidChar: &fn (u8) bool) Allocator.Error!unique OwnedSlice(u8) {
+        const context = EncodeContext{ .text = raw_text, .isValidChar = isValidChar };
+        return textbuf.ownedWritten(u8, allocator, encodedLen(raw_text, isValidChar, 0, 0), 0, context, &writeEncoded);
+    }
+};
+
+fn encodedAlloc(allocator: Allocator, component: Component, isValidChar: &fn (u8) bool) Allocator.Error!unique OwnedSlice(u8) {
+    return switch (component) {
+        .@"raw" => |raw_text| Component.percentEncodeAlloc(allocator, raw_text, isValidChar),
+        .percent_encoded => |percent_encoded| copyBytesAlloc(allocator, percent_encoded),
+    };
+}
+
+fn copyBytes(comptime N: usize, bytes: []u8) error{NoSpaceLeft}!struct { [N]u8, usize } {
+    if (bytes.len > N) return error.NoSpaceLeft;
+    const result = textbuf.arrayWritten(u8, N, 0, bytes, &writeCopy);
+    return .{ result[0], result[1] };
+}
+
+fn copyBytesAlloc(allocator: Allocator, bytes: []u8) Allocator.Error!unique OwnedSlice(u8) {
+    return textbuf.ownedWritten(u8, allocator, bytes.len, 0, bytes, &writeCopy);
+}
+
+unsafe fn writeCopy(bytes: []u8, dst: [*]raw u8) usize {
+    return putBytes(dst, 0, bytes, 0);
+}
+
+/// Stores `bytes[i..]` at `dst[di..]`; returns where the next byte goes.
+unsafe fn putBytes(dst: [*]raw u8, di: usize, bytes: []u8, i: usize) usize {
+    if (i >= bytes.len) return di;
+    dst[di] = bytes[i];
+    tail return putBytes(dst, di + 1, bytes, i + 1);
+}
+
+const hex_digits = "0123456789ABCDEF";
+
+/// The length of `raw[i..]` percent-encoded.
+fn encodedLen(raw_text: []u8, isValidChar: &fn (u8) bool, i: usize, len: usize) usize {
+    if (i >= raw_text.len) return len;
+    tail return encodedLen(raw_text, isValidChar, i + 1, len + @as(usize, if (isValidChar(raw_text[i])) 1 else 3));
+}
+
+const EncodeContext = struct {
+    text: []u8,
+    isValidChar: &fn (u8) bool,
+};
+
+unsafe fn writeEncoded(context: EncodeContext, dst: [*]raw u8) usize {
+    return writeEncodedFrom(context, dst, 0, 0);
+}
+
+unsafe fn writeEncodedFrom(context: EncodeContext, dst: [*]raw u8, i: usize, di: usize) usize {
+    if (i >= context.text.len) return di;
+    const c = context.text[i];
+    if (context.isValidChar(c)) {
+        dst[di] = c;
+        tail return writeEncodedFrom(context, dst, i + 1, di + 1);
+    }
+    dst[di] = '%';
+    dst[di + 1] = hex_digits[c >> 4];
+    dst[di + 2] = hex_digits[c & 15];
+    tail return writeEncodedFrom(context, dst, i + 1, di + 3);
+}
+
+/// The value of the escape `%XX` at `input[i..]`, if it is one.
+fn escapeAt(input: []u8, i: usize) ?u8 {
+    if (i + 3 > input.len) return null;
+    if (input[i] != '%') return null;
+    const hi = std.parse.charToDigit(input[i + 1], 16) catch return null;
+    const lo = std.parse.charToDigit(input[i + 2], 16) catch return null;
+    return (hi << 4) | lo;
+}
+
+fn decodedLen(input: []u8, i: usize, len: usize) usize {
+    if (i >= input.len) return len;
+    tail return decodedLen(input, i + if (escapeAt(input, i) != null) @as(usize, 3) else 1, len + 1);
+}
+
+unsafe fn writeDecoded(input: []u8, dst: [*]raw u8) usize {
+    return writeDecodedFrom(input, dst, 0, 0);
+}
+
+unsafe fn writeDecodedFrom(input: []u8, dst: [*]raw u8, i: usize, di: usize) usize {
+    if (i >= input.len) return di;
+    if (escapeAt(input, i)) |byte| {
+        dst[di] = byte;
+        tail return writeDecodedFrom(input, dst, i + 3, di + 1);
+    }
+    dst[di] = input[i];
+    tail return writeDecodedFrom(input, dst, i + 1, di + 1);
+}
+
+/// Percent decodes all %XX where XX is a valid hex number, into an array of capacity `N`, returned with the
+/// length of the decoded text. Zig: `percentDecodeBackwards(output, input)` and `percentDecodeInPlace(buffer)`,
+/// which rewrite a buffer.
+pub fn percentDecode(comptime N: usize, input: []u8) error{NoSpaceLeft}!struct { [N]u8, usize } {
+    if (decodedLen(input, 0, 0) > N) return error.NoSpaceLeft;
+    const result = textbuf.arrayWritten(u8, N, 0, input, &writeDecoded);
+    return .{ result[0], result[1] };
+}
+
+/// Percent decodes all %XX where XX is a valid hex number, into a buffer that `allocator` provides.
+pub fn percentDecodeAlloc(allocator: Allocator, input: []u8) Allocator.Error!unique OwnedSlice(u8) {
+    return textbuf.ownedWritten(u8, allocator, decodedLen(input, 0, 0), 0, input, &writeDecoded);
+}
+
+pub const ParseError = error{ UnexpectedCharacter, InvalidFormat, InvalidPort, InvalidHostName };
+
+// ---- searching ---------------------------------------------------------------------------------------------------
+
+fn findScalarPos(s: []u8, start: usize, c: u8) ?usize {
+    if (start >= s.len) return null;
+    if (s[start] == c) return start;
+    tail return findScalarPos(s, start + 1, c);
+}
+
+fn findLastScalar(s: []u8, c: u8) ?usize {
+    return findLastScalarBefore(s, s.len, c);
+}
+
+fn findLastScalarBefore(s: []u8, end: usize, c: u8) ?usize {
+    if (end == 0) return null;
+    if (s[end - 1] == c) return end - 1;
+    tail return findLastScalarBefore(s, end - 1, c);
+}
+
+fn findAnyPos(s: []u8, start: usize, set: []u8) ?usize {
+    if (start >= s.len) return null;
+    if (std.mem.indexOfScalar(u8, set, s[start]) != null) return start;
+    tail return findAnyPos(s, start + 1, set);
+}
+
+/// Parses the URI or returns an error. This function is not compliant, but is required to parse
+/// some forms of URIs in the wild, such as HTTP Location headers.
+/// The return value will contain strings pointing into the original `text`.
+/// Each component that is provided, will be non-`null`.
+pub fn parseAfterScheme(scheme: []u8, text: []u8) ParseError!Uri {
+    const has_authority = std.mem.startsWith(u8, text, "//");
+    const authority_end: usize = if (has_authority) (findAnyPos(text, 2, &authority_sep) orelse text.len) else 0;
+    const authority: Authority = blk: {
+        if (!has_authority) break :blk .{ .user = null, .password = null, .host = null, .port = null };
+        const authority = text[2..authority_end];
+        if (authority.len == 0) {
+            if (!std.mem.startsWith(u8, text[2..], "/")) return error.InvalidFormat;
+            break :blk .{ .user = null, .password = null, .host = null, .port = null };
+        }
+        break :blk try parseAuthority(authority);
+    };
+
+    const path_start = authority_end;
+    const path_end = findAnyPos(text, path_start, &path_sep) orelse text.len;
+    const path: Component = .{ .percent_encoded = text[path_start..path_end] };
+
+    const has_query = std.mem.startsWith(u8, text[path_end..], "?");
+    const query_start = path_end + 1;
+    const query_end = if (has_query) (findScalarPos(text, query_start, '#') orelse text.len) else path_end;
+    const query: ?Component = if (has_query) .{ .percent_encoded = text[query_start..query_end] } else null;
+
+    const fragment: ?Component = if (std.mem.startsWith(u8, text[query_end..], "#"))
+        Component{ .percent_encoded = text[query_end + 1 ..] }
+    else
+        null;
+
+    return Uri{
+        .scheme = scheme,
+        .user = authority.user,
+        .password = authority.password,
+        .host = authority.host,
+        .port = authority.port,
+        .path = path,
+        .query = query,
+        .fragment = fragment,
+    };
+}
+
+const Authority = struct {
+    user: ?Component,
+    password: ?Component,
+    host: ?Component,
+    port: ?u16,
+};
+
+/// The user, password, host and port of a non-empty authority (the text between `//` and the path).
+fn parseAuthority(authority: []u8) ParseError!Authority {
+    // Use findLast to handle unencoded @ in userinfo gracefully,
+    // e.g. scheme://user:p@ssword@hostname. This deviates from RFC3986
+    // (which requires @ to be percent-encoded as %40 in userinfo) but
+    // is more robust against URIs in the wild.
+    const at = findLastScalar(authority, '@');
+    const start_of_host: usize = if (at) |index| index + 1 else 0;
+    const user_info: []u8 = if (at) |index| authority[0..index] else "";
+    const colon = findScalarPos(user_info, 0, ':');
+    const user: ?Component = if (at == null) null else if (colon) |idx|
+        Component{ .percent_encoded = user_info[0..idx] }
+    else
+        Component{ .percent_encoded = user_info };
+    // empty password is also "no password"
+    const password: ?Component = if (at == null) null else if (colon) |idx|
+        (if (idx < user_info.len - 1) Component{ .percent_encoded = user_info[idx + 1 ..] } else null)
+    else
+        null;
+
+    // only possible if uri consists of only `userinfo@`
+    if (start_of_host >= authority.len) {
+        return .{ .user = user, .password = password, .host = null, .port = null };
+    }
+
+    // if  we see `]` first without `@`
+    if (authority[start_of_host] == ']') {
+        return error.InvalidFormat;
+    }
+
+    const last_colon = findLastScalar(authority, ':');
+    const end_and_port: struct { usize, ?u16 } = blk: {
+        if (authority[start_of_host] == '[') { // IPv6
+            const close = findLastScalar(authority, ']') orelse return error.InvalidFormat;
+            const end_of_host = close + 1;
+            if (last_colon) |index| {
+                if (index >= end_of_host) { // if not part of the V6 address field
+                    const port = std.parse.parseInt(u16, authority[index + 1 ..], 10) catch return error.InvalidPort;
+                    break :blk .{ @min(end_of_host, index), port };
+                }
+            }
+            break :blk .{ end_of_host, null };
+        }
+        if (last_colon) |index| {
+            if (index >= start_of_host) { // if not part of the userinfo field
+                const port = std.parse.parseInt(u16, authority[index + 1 ..], 10) catch return error.InvalidPort;
+                break :blk .{ @min(authority.len, index), port };
+            }
+        }
+        break :blk .{ authority.len, null };
+    };
+    const end_of_host = end_and_port[0];
+
+    if (start_of_host >= end_of_host) return error.InvalidFormat;
+    const host = authority[start_of_host..end_of_host];
+    if (host.len > host_name_max_len) return error.InvalidHostName;
+    return .{ .user = user, .password = password, .host = Component{ .percent_encoded = host }, .port = end_and_port[1] };
+}
+
+pub const Format = struct {
+    uri: Uri,
+    flags: Flags = .{},
+
+    pub const Flags = struct {
+        /// When true, include the scheme part of the URI.
+        scheme: bool = false,
+        /// When true, include the user and password part of the URI. Ignored if `authority` is false.
+        authentication: bool = false,
+        /// When true, include the authority part of the URI.
+        authority: bool = false,
+        /// When true, include the path part of the URI.
+        path: bool = false,
+        /// When true, include the query part of the URI. Ignored when `path` is false.
+        query: bool = false,
+        /// When true, include the fragment part of the URI. Ignored when `path` is false.
+        fragment: bool = false,
+        /// When true, include the port part of the URI. Ignored when `port` is null.
+        port: bool = true,
+
+        pub const all: Flags = .{
+            .scheme = true,
+            .authentication = true,
+            .authority = true,
+            .path = true,
+            .query = true,
+            .fragment = true,
+            .port = true,
+        };
+    };
+};
+
+// ---- writing a URI -----------------------------------------------------------------------------------------------
+//
+// One function describes the text of a URI, and runs twice: once to count the bytes and once to write them.
+// What it writes to is a `Sink`, passed along and returned.
+
+const Sink = struct {
+    /// Where the bytes go; null to only count them.
+    dst: ?[*]raw u8,
+    len: usize,
+};
+
+unsafe fn sinkBytes(sink: Sink, bytes: []u8) Sink {
+    if (sink.dst) |dst| {
+        _ = putBytes(dst, sink.len, bytes, 0);
+    }
+    return .{ .dst = sink.dst, .len = sink.len + bytes.len };
+}
+
+unsafe fn sinkByte(sink: Sink, byte: u8) Sink {
+    if (sink.dst) |dst| {
+        dst[sink.len] = byte;
+    }
+    return .{ .dst = sink.dst, .len = sink.len + 1 };
+}
+
+unsafe fn sinkEncoded(sink: Sink, raw_text: []u8, isValidChar: &fn (u8) bool, i: usize) Sink {
+    if (i >= raw_text.len) return sink;
+    const c = raw_text[i];
+    if (isValidChar(c)) {
+        tail return sinkEncoded(sinkByte(sink, c), raw_text, isValidChar, i + 1);
+    }
+    const percent = sinkByte(sink, '%');
+    const high = sinkByte(percent, hex_digits[c >> 4]);
+    tail return sinkEncoded(sinkByte(high, hex_digits[c & 15]), raw_text, isValidChar, i + 1);
+}
+
+unsafe fn sinkComponent(sink: Sink, component: Component, isValidChar: &fn (u8) bool) Sink {
+    return switch (component) {
+        .@"raw" => |raw_text| sinkEncoded(sink, raw_text, isValidChar, 0),
+        .percent_encoded => |percent_encoded| sinkBytes(sink, percent_encoded),
+    };
+}
+
+unsafe fn sinkPort(sink: Sink, port: u16) Sink {
+    // the decimal digits of the port, most significant first
+    const div: u32 = if (port >= 10000) 10000 else if (port >= 1000) 1000 else if (port >= 100) 100 else if (port >= 10) 10 else 1;
+    return sinkDigits(sink, port, div);
+}
+
+unsafe fn sinkDigits(sink: Sink, value: u32, div: u32) Sink {
+    const digit: u8 = @intCast(value / div % 10);
+    const next = sinkByte(sink, '0' + digit);
+    if (div == 1) return next;
+    tail return sinkDigits(next, value, div / 10);
+}
+
+unsafe fn emit(uri: Uri, flags: Format.Flags, sink0: Sink) Sink {
+    // scheme
+    const sink1 = if (flags.scheme) blk: {
+        const with_colon = sinkByte(sinkBytes(sink0, uri.scheme), ':');
+        break :blk if (flags.authority and uri.host != null) sinkBytes(with_colon, "//") else with_colon;
+    } else sink0;
+    // authority
+    const sink2 = if (flags.authority) blk: {
+        const with_user = if (flags.authentication and uri.host != null) (if (uri.user) |user| inner: {
+            const user_text = sinkComponent(sink1, user, &isUserChar);
+            const with_password = if (uri.password) |password|
+                sinkComponent(sinkByte(user_text, ':'), password, &isPasswordChar)
+            else
+                user_text;
+            break :inner sinkByte(with_password, '@');
+        } else sink1) else sink1;
+        if (uri.host) |host| {
+            const host_text = sinkComponent(with_user, host, &isHostChar);
+            break :blk if (flags.port) (if (uri.port) |port| sinkPort(sinkByte(host_text, ':'), port) else host_text) else host_text;
+        }
+        break :blk with_user;
+    } else sink1;
+    // path, query, fragment
+    if (flags.path) {
+        const uri_path: Component = if (uri.path.isEmpty()) .{ .percent_encoded = "/" } else uri.path;
+        const sink3 = sinkComponent(sink2, uri_path, &isPathChar);
+        const sink4 = if (flags.query) (if (uri.query) |query| sinkComponent(sinkByte(sink3, '?'), query, &isQueryChar) else sink3) else sink3;
+        return if (flags.fragment) (if (uri.fragment) |fragment| sinkComponent(sinkByte(sink4, '#'), fragment, &isFragmentChar) else sink4) else sink4;
+    }
+    return sink2;
+}
+
+const FormatContext = struct { uri: Uri, flags: Format.Flags };
+
+unsafe fn writeUri(context: FormatContext, dst: [*]raw u8) usize {
+    return emit(context.uri, context.flags, .{ .dst = dst, .len = 0 }).len;
+}
+
+/// The text of `uri` as `format`/`fmt(flags)` print it, in a buffer that `allocator` provides. Components that
+/// are `raw` are percent-encoded, the others are copied. The caller owns the result and gives it back with
+/// `allocator.free(u8, move result)`. Zig: `format(uri, writer)` is `writeToStream(uri, writer, .all)`.
+pub fn toOwnedString(uri: Uri, allocator: Allocator, flags: Format.Flags) Allocator.Error!unique OwnedSlice(u8) {
+    const len = unsafe blk: {
+        break :blk emit(uri, flags, .{ .dst = null, .len = 0 }).len;
+    };
+    return textbuf.ownedWritten(u8, allocator, len, 0, FormatContext{ .uri = uri, .flags = flags }, &writeUri);
+}
+
+/// The return value will contain strings pointing into the original `text`.
+/// Each component that is provided will be non-`null`.
+pub fn parse(text: []u8) ParseError!Uri {
+    const colon = findScalarPos(text, 0, ':') orelse return error.InvalidFormat;
+    const scheme = text[0..colon];
+    const rest = text[colon + 1 ..];
+    if (!isValidScheme(scheme))
+        return error.UnexpectedCharacter;
+    return parseAfterScheme(scheme, rest);
+}
+
+// ---- resolving ---------------------------------------------------------------------------------------------------
+
+pub const ResolveError = ParseError || Allocator.Error;
+
+/// `path` with its dot segments removed, written to `dst` (which needs `path.len` bytes), RFC 3986, Section 5.2.4.
+/// Returns the length. Zig does this in place.
+unsafe fn removeDotSegmentsInto(path: []u8, dst: [*]raw u8) usize {
+    return removeDotSegmentsFrom(path, dst, 0, 0);
+}
+
+/// The output length after the last segment of `dst[0..out_i]` is dropped, with its slash.
+unsafe fn popSegment(dst: [*]raw u8, out_i: usize) usize {
+    if (out_i == 0) return 0;
+    if (dst[out_i - 1] == '/') return out_i - 1;
+    tail return popSegment(dst, out_i - 1);
+}
+
+unsafe fn copySegment(path: []u8, dst: [*]raw u8, in_i: usize, out_i: usize) usize {
+    dst[out_i] = path[in_i];
+    const next = in_i + 1;
+    if (next >= path.len or path[next] == '/') return removeDotSegmentsFrom(path, dst, next, out_i + 1);
+    tail return copySegment(path, dst, next, out_i + 1);
+}
+
+unsafe fn removeDotSegmentsFrom(path: []u8, dst: [*]raw u8, in_i: usize, out_i: usize) usize {
+    if (in_i >= path.len) return out_i;
+    const rest = path[in_i..];
+    if (std.mem.startsWith(u8, rest, "./")) {
+        tail return removeDotSegmentsFrom(path, dst, in_i + 2, out_i);
+    } else if (std.mem.startsWith(u8, rest, "../")) {
+        tail return removeDotSegmentsFrom(path, dst, in_i + 3, out_i);
+    } else if (std.mem.startsWith(u8, rest, "/./")) {
+        tail return removeDotSegmentsFrom(path, dst, in_i + 2, out_i);
+    } else if (std.mem.eql(u8, rest, "/.")) {
+        // "/." is replaced by "/"
+        dst[out_i] = '/';
+        return out_i + 1;
+    } else if (std.mem.startsWith(u8, rest, "/../")) {
+        tail return removeDotSegmentsFrom(path, dst, in_i + 3, popSegment(dst, out_i));
+    } else if (std.mem.eql(u8, rest, "/..")) {
+        const popped = popSegment(dst, out_i);
+        dst[popped] = '/';
+        return popped + 1;
+    } else if (std.mem.eql(u8, rest, ".")) {
+        return out_i;
+    } else if (std.mem.eql(u8, rest, "..")) {
+        return out_i;
+    }
+    return copySegment(path, dst, in_i, out_i);
+}
+
+/// `uri` with `path` for its path.
+fn withPath(uri: Uri, path: Component) Uri {
+    return .{
+        .scheme = uri.scheme,
+        .user = uri.user,
+        .password = uri.password,
+        .host = uri.host,
+        .port = uri.port,
+        .path = path,
+        .query = uri.query,
+        .fragment = uri.fragment,
+    };
+}
+
+/// The text of `uri` (see `toOwnedString`) with `path`, without its dot segments, for its path.
+fn textWithCleanPath(allocator: Allocator, uri: Uri, path: []u8) ResolveError!unique OwnedSlice(u8) {
+    const out = try allocator.alloc(u8, path.len + 1, 0);
+    const used = unsafe blk: {
+        break :blk removeDotSegmentsInto(path, out.ptr);
+    };
+    const clean: Component = .{ .percent_encoded = out.asSlice()[0..used] };
+    const text = toOwnedString(withPath(uri, clean), allocator, Format.Flags.all) catch |err| {
+        allocator.free(u8, move out);
+        return err;
+    };
+    allocator.free(u8, move out);
+    return move text;
+}
+
+const ConcatContext = struct { first: []u8, second: []u8 };
+
+unsafe fn writeConcat(context: ConcatContext, dst: [*]raw u8) usize {
+    return putBytes(dst, putBytes(dst, 0, context.first, 0), context.second, 0);
+}
+
+fn concatAlloc(allocator: Allocator, first: []u8, second: []u8) Allocator.Error!unique OwnedSlice(u8) {
+    return textbuf.ownedWritten(u8, allocator, first.len + second.len, 0, ConcatContext{ .first = first, .second = second }, &writeConcat);
+}
+
+/// 5.2.3. Merge Paths: the path of the base up to and including its last slash (or just a slash if the base
+/// has no path), followed by the relative path `new`.
+fn mergedPath(allocator: Allocator, base_path: Component, new: []u8) Allocator.Error!unique OwnedSlice(u8) {
+    if (base_path.isEmpty()) return concatAlloc(allocator, "/", new);
+    const base_text = try base_path.pathAlloc(allocator);
+    const prefix_len = if (findLastScalar(base_text.asSlice(), '/')) |last| last + 1 else 0;
+    const merged = concatAlloc(allocator, base_text.asSlice()[0..prefix_len], new) catch |err| {
+        allocator.free(u8, move base_text);
+        return err;
+    };
+    allocator.free(u8, move base_text);
+    return move merged;
+}
+
+/// Resolves a URI against a base URI, conforming to
+/// [RFC 3986, Section 5](https://www.rfc-editor.org/rfc/rfc3986#section-5)
+///
+/// Parses `new` as a URI (or, with no scheme, a reference) and resolves its path, merging it with the path of
+/// `base` if it is relative. Returns the resolved URI as text (percent-encoded as `toOwnedString` does, with
+/// all of its parts) in a buffer that `allocator` provides; `Uri.parse` of it gives the components.
+/// Zig's `resolveInPlace` copies the new location and the merged path into the caller's buffer and returns
+/// a `Uri` pointing into it.
+pub fn resolve(allocator: Allocator, base: Uri, new: []u8) ResolveError!unique OwnedSlice(u8) {
+    const new_parsed = parse(new) catch |err| (parseAfterScheme("", new) catch return err);
+    const new_path: []u8 = new_parsed.path.percent_encoded;
+
+    if (new_parsed.scheme.len > 0 or new_parsed.host != null) {
+        const scheme = if (new_parsed.scheme.len > 0) new_parsed.scheme else base.scheme;
+        return textWithCleanPath(allocator, withPath(.{
+            .scheme = scheme,
+            .user = new_parsed.user,
+            .password = new_parsed.password,
+            .host = new_parsed.host,
+            .port = new_parsed.port,
+            .query = new_parsed.query,
+            .fragment = new_parsed.fragment,
+        }, Component.empty), new_path);
+    }
+
+    if (new_path.len == 0) {
+        return toOwnedString(.{
+            .scheme = base.scheme,
+            .user = base.user,
+            .password = base.password,
+            .host = base.host,
+            .port = base.port,
+            .path = base.path,
+            .query = new_parsed.query orelse base.query,
+            .fragment = new_parsed.fragment,
+        }, allocator, Format.Flags.all);
+    }
+
+    const keep_base: Uri = .{
+        .scheme = base.scheme,
+        .user = base.user,
+        .password = base.password,
+        .host = base.host,
+        .port = base.port,
+        .query = new_parsed.query,
+        .fragment = new_parsed.fragment,
+    };
+    if (new_path[0] == '/') return textWithCleanPath(allocator, keep_base, new_path);
+
+    const merged = try mergedPath(allocator, base.path, new_path);
+    const text = textWithCleanPath(allocator, keep_base, merged.asSlice()) catch |err| {
+        allocator.free(u8, move merged);
+        return err;
+    };
+    allocator.free(u8, move merged);
+    return move text;
+}
+
+/// scheme      = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+fn isValidScheme(scheme: []u8) bool {
+    if (scheme.len == 0) return false;
+    if (!std.ascii.isAlphabetic(scheme[0])) return false;
+    return schemeCharsAreValid(scheme, 1);
+}
+
+fn schemeCharsAreValid(scheme: []u8, i: usize) bool {
+    if (i >= scheme.len) return true;
+    switch (scheme[i]) {
+        'A'...'Z', 'a'...'z', '0'...'9', '+', '-', '.' => {},
+        else => return false,
+    }
+    tail return schemeCharsAreValid(scheme, i + 1);
+}
+
+/// sub-delims  = "!" / "$" / "&" / "'" / "(" / ")"
+///             / "*" / "+" / "," / ";" / "="
+fn isSubLimit(c: u8) bool {
+    return switch (c) {
+        '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=' => true,
+        else => false,
+    };
+}
+
+/// unreserved  = ALPHA / DIGIT / "-" / "." / "_" / "~"
+fn isUnreserved(c: u8) bool {
+    return switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~' => true,
+        else => false,
+    };
+}
+
+fn isUserChar(c: u8) bool {
+    return isUnreserved(c) or isSubLimit(c);
+}
+
+fn isPasswordChar(c: u8) bool {
+    return isUserChar(c) or c == ':';
+}
+
+fn isHostChar(c: u8) bool {
+    return isPasswordChar(c) or c == '[' or c == ']';
+}
+
+fn isPathChar(c: u8) bool {
+    return isUserChar(c) or c == '/' or c == ':' or c == '@';
+}
+
+fn isQueryChar(c: u8) bool {
+    return isPathChar(c) or c == '?';
+}
+
+fn isFragmentChar(c: u8) bool {
+    return isQueryChar(c);
+}
+
+const authority_sep: [3]u8 = .{ '/', '?', '#' };
+const path_sep: [2]u8 = .{ '?', '#' };
+
+
+// ---- tests ---------------------------------------------------------------------------------------------------
+
+test "basic" {
+    const parsed = try parse("https://ziglang.org/download");
+    try testing.expectEqualStrings("https", parsed.scheme);
+    try testing.expectEqualStrings("ziglang.org", parsed.host.?.percent_encoded);
+    try testing.expectEqualStrings("/download", parsed.path.percent_encoded);
+    try testing.expectEqual(@as(?u16, null), parsed.port);
+}
+
+test "with port" {
+    const parsed = try parse("http://example:1337/");
+    try testing.expectEqualStrings("http", parsed.scheme);
+    try testing.expectEqualStrings("example", parsed.host.?.percent_encoded);
+    try testing.expectEqualStrings("/", parsed.path.percent_encoded);
+    try testing.expectEqual(@as(?u16, 1337), parsed.port);
+}
+
+test "should fail gracefully" {
+    try testing.expectError(error.InvalidFormat, parse("foobar://"));
+}
+
+test "parse name too long" {
+    const uri = "http://" ++ @as([host_name_max_len + 1]u8, @splat('Z'));
+    try testing.expectError(error.InvalidHostName, parse(uri));
+}
+
+test "file" {
+    const parsed = try parse("file:///");
+    try testing.expectEqualStrings("file", parsed.scheme);
+    try testing.expectEqual(@as(?Component, null), parsed.host);
+    try testing.expectEqualStrings("/", parsed.path.percent_encoded);
+
+    const parsed2 = try parse("file:///an/absolute/path/to/something");
+    try testing.expectEqualStrings("file", parsed2.scheme);
+    try testing.expectEqual(@as(?Component, null), parsed2.host);
+    try testing.expectEqualStrings("/an/absolute/path/to/something", parsed2.path.percent_encoded);
+
+    const parsed3 = try parse("file://localhost/an/absolute/path/to/another/thing/");
+    try testing.expectEqualStrings("file", parsed3.scheme);
+    try testing.expectEqualStrings("localhost", parsed3.host.?.percent_encoded);
+    try testing.expectEqualStrings("/an/absolute/path/to/another/thing/", parsed3.path.percent_encoded);
+
+    const parsed4 = try parse("file:/an/absolute/path");
+    try testing.expectEqualStrings("file", parsed4.scheme);
+    try testing.expectEqual(@as(?Component, null), parsed4.host);
+    try testing.expectEqualStrings("/an/absolute/path", parsed4.path.percent_encoded);
+}
+
+test "scheme" {
+    try testing.expectEqualStrings("http", (try parse("http:_")).scheme);
+    try testing.expectEqualStrings("scheme-mee", (try parse("scheme-mee:_")).scheme);
+    try testing.expectEqualStrings("a.b.c", (try parse("a.b.c:_")).scheme);
+    try testing.expectEqualStrings("ab+", (try parse("ab+:_")).scheme);
+    try testing.expectEqualStrings("X+++", (try parse("X+++:_")).scheme);
+    try testing.expectEqualStrings("Y+-.", (try parse("Y+-.:_")).scheme);
+
+    try testing.expectError(error.InvalidFormat, parse(""));
+    try testing.expectError(error.UnexpectedCharacter, parse(":"));
+    try testing.expectError(error.UnexpectedCharacter, parse("-:"));
+    try testing.expectError(error.UnexpectedCharacter, parse("+hTTp:"));
+    try testing.expectError(error.UnexpectedCharacter, parse("$:"));
+    try testing.expectError(error.UnexpectedCharacter, parse("h$:"));
+}
+
+test "authority" {
+    try testing.expectEqualStrings("hostname", (try parse("scheme://hostname")).host.?.percent_encoded);
+
+    try testing.expectEqualStrings("hostname", (try parse("scheme://userinfo@hostname")).host.?.percent_encoded);
+    try testing.expectEqualStrings("userinfo", (try parse("scheme://userinfo@hostname")).user.?.percent_encoded);
+    try testing.expectEqual(@as(?Component, null), (try parse("scheme://userinfo@hostname")).password);
+    try testing.expectEqual(@as(?Component, null), (try parse("scheme://userinfo@")).host);
+
+    try testing.expectEqualStrings("hostname", (try parse("scheme://user:password@hostname")).host.?.percent_encoded);
+    try testing.expectEqualStrings("user", (try parse("scheme://user:password@hostname")).user.?.percent_encoded);
+    try testing.expectEqualStrings("password", (try parse("scheme://user:password@hostname")).password.?.percent_encoded);
+
+    try testing.expectEqualStrings("hostname", (try parse("scheme://hostname:0")).host.?.percent_encoded);
+    try testing.expectEqual(@as(u16, 1234), (try parse("scheme://hostname:1234")).port.?);
+
+    try testing.expectEqualStrings("hostname", (try parse("scheme://userinfo@hostname:1234")).host.?.percent_encoded);
+    try testing.expectEqual(@as(u16, 1234), (try parse("scheme://userinfo@hostname:1234")).port.?);
+    try testing.expectEqualStrings("userinfo", (try parse("scheme://userinfo@hostname:1234")).user.?.percent_encoded);
+    try testing.expectEqual(@as(?Component, null), (try parse("scheme://userinfo@hostname:1234")).password);
+
+    try testing.expectEqualStrings("hostname", (try parse("scheme://user:password@hostname:1234")).host.?.percent_encoded);
+    try testing.expectEqual(@as(u16, 1234), (try parse("scheme://user:password@hostname:1234")).port.?);
+    try testing.expectEqualStrings("user", (try parse("scheme://user:password@hostname:1234")).user.?.percent_encoded);
+    try testing.expectEqualStrings("password", (try parse("scheme://user:password@hostname:1234")).password.?.percent_encoded);
+
+    try testing.expectEqualStrings("user", (try parse("scheme://user:p@ssword@hostname:1234")).user.?.percent_encoded);
+    try testing.expectEqualStrings("p@ssword", (try parse("scheme://user:p@ssword@hostname:1234")).password.?.percent_encoded);
+    try testing.expectEqualStrings("hostname", (try parse("scheme://user:p@ssword@hostname:1234")).host.?.percent_encoded);
+
+    try testing.expectEqualStrings("user", (try parse("scheme://user:p@@@word@hostname:1234")).user.?.percent_encoded);
+    try testing.expectEqualStrings("p@@@word", (try parse("scheme://user:p@@@word@hostname:1234")).password.?.percent_encoded);
+    try testing.expectEqualStrings("hostname", (try parse("scheme://user:p@@@word@hostname:1234")).host.?.percent_encoded);
+
+    try testing.expectEqualStrings("user@name", (try parse("scheme://user@name@hostname")).user.?.percent_encoded);
+    try testing.expectEqual(@as(?Component, null), (try parse("scheme://user@name@hostname")).password);
+    try testing.expectEqualStrings("hostname", (try parse("scheme://user@name@hostname")).host.?.percent_encoded);
+
+    try testing.expectEqualStrings("user@name", (try parse("scheme://user@name@hostname:1234")).user.?.percent_encoded);
+    try testing.expectEqual(@as(?Component, null), (try parse("scheme://user@name@hostname:1234")).password);
+    try testing.expectEqualStrings("hostname", (try parse("scheme://user@name@hostname:1234")).host.?.percent_encoded);
+    try testing.expectEqual(@as(u16, 1234), (try parse("scheme://user@name@hostname:1234")).port.?);
+}
+
+test "authority.password" {
+    try testing.expectEqualStrings("username", (try parse("scheme://username@a")).user.?.percent_encoded);
+    try testing.expectEqual(@as(?Component, null), (try parse("scheme://username@a")).password);
+
+    try testing.expectEqualStrings("username", (try parse("scheme://username:@a")).user.?.percent_encoded);
+    try testing.expectEqual(@as(?Component, null), (try parse("scheme://username:@a")).password);
+
+    try testing.expectEqualStrings("username", (try parse("scheme://username:password@a")).user.?.percent_encoded);
+    try testing.expectEqualStrings("password", (try parse("scheme://username:password@a")).password.?.percent_encoded);
+
+    try testing.expectEqualStrings("username", (try parse("scheme://username::@a")).user.?.percent_encoded);
+    try testing.expectEqualStrings(":", (try parse("scheme://username::@a")).password.?.percent_encoded);
+}
+
+fn testAuthorityHost(comptime hostlist: anytype) !void {
+    inline for (hostlist) |hostname| {
+        try testing.expectEqualStrings(hostname, (try parse("scheme://" ++ hostname)).host.?.percent_encoded);
+    }
+}
+
+test "authority.dns-names" {
+    try testAuthorityHost(.{
+        "a",
+        "a.b",
+        "example.com",
+        "www.example.com",
+        "example.org.",
+        "www.example.org.",
+        "xn--nw2a.xn--j6w193g", // internationalized URI: 見.香港
+        "fe80--1ff-fe23-4567-890as3.ipv6-literal.net",
+    });
+}
+
+test "authority.IPv4" {
+    try testAuthorityHost(.{
+        "127.0.0.1",
+        "255.255.255.255",
+        "0.0.0.0",
+        "8.8.8.8",
+        "1.2.3.4",
+        "192.168.0.1",
+        "10.42.0.0",
+    });
+}
+
+test "authority.IPv6" {
+    try testAuthorityHost(.{
+        "[2001:db8:0:0:0:0:2:1]",
+        "[2001:db8::2:1]",
+        "[2001:db8:0000:1:1:1:1:1]",
+        "[2001:db8:0:1:1:1:1:1]",
+        "[0:0:0:0:0:0:0:0]",
+        "[0:0:0:0:0:0:0:1]",
+        "[::1]",
+        "[::]",
+        "[2001:db8:85a3:8d3:1319:8a2e:370:7348]",
+        "[fe80::1ff:fe23:4567:890a%25eth2]",
+        "[fe80::1ff:fe23:4567:890a]",
+        "[fe80::1ff:fe23:4567:890a%253]",
+        "[fe80:3::1ff:fe23:4567:890a]",
+    });
+}
+
+test "authority.ports" {
+    const v6 = try parse("scheme://[::1]:8080/x");
+    try testing.expectEqualStrings("[::1]", v6.host.?.percent_encoded);
+    try testing.expectEqual(@as(?u16, 8080), v6.port);
+    try testing.expectError(error.InvalidPort, parse("scheme://host:"));
+    try testing.expectError(error.InvalidPort, parse("scheme://host:99999"));
+    try testing.expectError(error.InvalidPort, parse("scheme://host:12a"));
+}
+
+test "RFC example 1" {
+    const uri = "foo://example.com:8042/over/there?name=ferret#nose";
+    try testing.expectEqual(Uri{
+        .scheme = uri[0..3],
+        .user = null,
+        .password = null,
+        .host = .{ .percent_encoded = uri[6..17] },
+        .port = 8042,
+        .path = .{ .percent_encoded = uri[22..33] },
+        .query = .{ .percent_encoded = uri[34..45] },
+        .fragment = .{ .percent_encoded = uri[46..50] },
+    }, try parse(uri));
+}
+
+test "RFC example 2" {
+    const uri = "urn:example:animal:ferret:nose";
+    try testing.expectEqual(Uri{
+        .scheme = uri[0..3],
+        .user = null,
+        .password = null,
+        .host = null,
+        .port = null,
+        .path = .{ .percent_encoded = uri[4..] },
+        .query = null,
+        .fragment = null,
+    }, try parse(uri));
+}
+
+// source:
+// https://en.wikipedia.org/wiki/Uniform_Resource_Identifier#Examples
+test "Examples from wikipedia" {
+    const list = [_][]u8{
+        "https://john.doe@www.example.com:123/forum/questions/?tag=networking&order=newest#top",
+        "ldap://[2001:db8::7]/c=GB?objectClass?one",
+        "mailto:John.Doe@example.com",
+        "news:comp.infosystems.www.servers.unix",
+        "tel:+1-816-555-1212",
+        "telnet://192.0.2.16:80/",
+        "urn:oasis:names:specification:docbook:dtd:xml:4.1.2",
+        "http://a/b/c/d;p?q",
+    };
+    for (list) |uri| {
+        _ = try parse(uri);
+    }
+}
+
+// source:
+// https://tools.ietf.org/html/rfc3986#section-5.4.1
+test "Examples from RFC3986" {
+    const list = [_][]u8{
+        "http://a/b/c/g",
+        "http://a/b/c/g",
+        "http://a/b/c/g/",
+        "http://a/g",
+        "http://g",
+        "http://a/b/c/d;p?y",
+        "http://a/b/c/g?y",
+        "http://a/b/c/d;p?q#s",
+        "http://a/b/c/g#s",
+        "http://a/b/c/g?y#s",
+        "http://a/b/c/;x",
+        "http://a/b/c/g;x",
+        "http://a/b/c/g;x?y#s",
+        "http://a/b/c/d;p?q",
+        "http://a/b/c/",
+        "http://a/b/c/",
+        "http://a/b/",
+        "http://a/b/",
+        "http://a/b/g",
+        "http://a/",
+        "http://a/",
+        "http://a/g",
+    };
+    for (list) |uri| {
+        _ = try parse(uri);
+    }
+}
+
+test "Special test" {
+    // This is for all of you code readers ♥
+    _ = try parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ&feature=youtu.be&t=0");
+}
+
+test "URI percent encoding" {
+    const component: Component = .{ .@"raw" = "\\ö/ äöß ~~.adas-https://canvas:123/#ads&&sad" };
+    const expected = "%5C%C3%B6%2F%20%C3%A4%C3%B6%C3%9F%20~~.adas-https%3A%2F%2Fcanvas%3A123%2F%23ads%26%26sad";
+    const escaped = try component.escapedAlloc(testing.allocator);
+    try testing.expectEqualStrings(expected, escaped.asSlice());
+    testing.allocator.free(u8, move escaped);
+
+    // into an array, and the lengths that an array has to have
+    const array = try Component.percentEncode(128, "\\ö/ äöß ~~.adas-https://canvas:123/#ads&&sad", &isUnreserved);
+    try testing.expectEqualStrings(expected, array[0][0..array[1]]);
+    try testing.expectError(error.NoSpaceLeft, Component.percentEncode(8, "\\ö/ äöß", &isUnreserved));
+}
+
+test "URI percent decoding" {
+    {
+        const expected = "\\ö/ äöß ~~.adas-https://canvas:123/#ads&&sad";
+        const input = "%5C%C3%B6%2F%20%C3%A4%C3%B6%C3%9F%20~~.adas-https%3A%2F%2Fcanvas%3A123%2F%23ads%26%26sad";
+
+        const component: Component = .{ .percent_encoded = input };
+        const decoded = try component.toRawAlloc(testing.allocator);
+        try testing.expectEqualStrings(expected, decoded.asSlice());
+        testing.allocator.free(u8, move decoded);
+
+        const array = try percentDecode(expected.len, input);
+        try testing.expectEqualStrings(expected, array[0][0..array[1]]);
+
+        const owned = try percentDecodeAlloc(testing.allocator, input);
+        try testing.expectEqualStrings(expected, owned.asSlice());
+        testing.allocator.free(u8, move owned);
+
+        const via_toRaw = try component.toRaw(expected.len);
+        try testing.expectEqualStrings(expected, via_toRaw[0][0..via_toRaw[1]]);
+        try testing.expectError(error.NoSpaceLeft, component.toRaw(4));
+    }
+
+    {
+        const expected = "/abc%";
+        const component: Component = .{ .percent_encoded = expected };
+        const decoded = try component.toRawAlloc(testing.allocator);
+        try testing.expectEqualStrings(expected, decoded.asSlice());
+        testing.allocator.free(u8, move decoded);
+
+        const array = try percentDecode(expected.len, expected);
+        try testing.expectEqualStrings(expected, array[0][0..array[1]]);
+    }
+
+    // only valid escapes are decoded
+    const mixed = try percentDecode(16, "%zz%4%41%4a%");
+    try testing.expectEqualStrings("%zz%4AJ%", mixed[0][0..mixed[1]]);
+}
+
+test "URI query encoding" {
+    const address = "https://objects.githubusercontent.com/?response-content-type=application%2Foctet-stream";
+    const parsed = try Uri.parse(address);
+
+    // format the URI to percent encode it
+    const text = try toOwnedString(parsed, testing.allocator, .{ .path = true, .query = true });
+    try testing.expectEqualStrings("/?response-content-type=application%2Foctet-stream", text.asSlice());
+    testing.allocator.free(u8, move text);
+}
+
+test "format" {
+    const uri: Uri = .{
+        .scheme = "file",
+        .user = null,
+        .password = null,
+        .host = null,
+        .port = null,
+        .path = .{ .@"raw" = "/foo/bar/baz" },
+        .query = null,
+        .fragment = null,
+    };
+    const text = try toOwnedString(uri, testing.allocator, .{ .scheme = true, .path = true, .query = true, .fragment = true });
+    try testing.expectEqualStrings("file:/foo/bar/baz", text.asSlice());
+    testing.allocator.free(u8, move text);
+}
+
+test "toOwnedString with every part" {
+    const uri: Uri = .{
+        .scheme = "https",
+        .user = .{ .@"raw" = "us er" },
+        .password = .{ .@"raw" = "p@ss:word" },
+        .host = .{ .@"raw" = "example.com" },
+        .port = 8443,
+        .path = .{ .@"raw" = "/a b/c" },
+        .query = .{ .@"raw" = "q=1&r=a b" },
+        .fragment = .{ .@"raw" = "top 1" },
+    };
+    const all = try toOwnedString(uri, testing.allocator, Format.Flags.all);
+    try testing.expectEqualStrings("https://us%20er:p%40ss:word@example.com:8443/a%20b/c?q=1&r=a%20b#top%201", all.asSlice());
+    testing.allocator.free(u8, move all);
+
+    const no_port = try toOwnedString(uri, testing.allocator, .{ .scheme = true, .authority = true, .port = false, .path = true });
+    try testing.expectEqualStrings("https://example.com/a%20b/c", no_port.asSlice());
+    testing.allocator.free(u8, move no_port);
+
+    // an empty path is printed as a slash, and the authentication is only printed with the authority
+    const bare: Uri = .{ .scheme = "http", .host = .{ .percent_encoded = "h" }, .port = 80 };
+    const text = try toOwnedString(bare, testing.allocator, Format.Flags.all);
+    try testing.expectEqualStrings("http://h:80/", text.asSlice());
+    testing.allocator.free(u8, move text);
+
+    // a parsed URI prints as it was written
+    const original = "foo://example.com:8042/over/there?name=ferret#nose";
+    const reprinted = try toOwnedString(try parse(original), testing.allocator, Format.Flags.all);
+    try testing.expectEqualStrings(original, reprinted.asSlice());
+    testing.allocator.free(u8, move reprinted);
+}
+
+test "URI malformed input" {
+    try testing.expectError(error.InvalidFormat, Uri.parse("http://]["));
+    try testing.expectError(error.InvalidFormat, Uri.parse("http://]@["));
+    try testing.expectError(error.InvalidFormat, Uri.parse("http://lo]s\x85hc@[/8\x10?0Q"));
+}
+
+fn expectResolved(base: Uri, reference: []u8, expected: []u8) !void {
+    const text = try resolve(testing.allocator, base, reference);
+    try testing.expectEqualStrings(expected, text.asSlice());
+    testing.allocator.free(u8, move text);
+}
+
+test "remove dot segments" {
+    const base = try parse("http://a/b/c/d;p?q");
+    try expectResolved(base, "/a/b/c/./../../g", "http://a/a/g");
+}
+
+// RFC 3986, section 5.4.1: normal examples
+test "resolve: normal examples" {
+    const base = try parse("http://a/b/c/d;p?q");
+    try expectResolved(base, "g:h", "g:h");
+    try expectResolved(base, "g", "http://a/b/c/g");
+    try expectResolved(base, "./g", "http://a/b/c/g");
+    try expectResolved(base, "g/", "http://a/b/c/g/");
+    try expectResolved(base, "/g", "http://a/g");
+    try expectResolved(base, "//g", "http://g/");
+    try expectResolved(base, "?y", "http://a/b/c/d;p?y");
+    try expectResolved(base, "g?y", "http://a/b/c/g?y");
+    try expectResolved(base, "#s", "http://a/b/c/d;p?q#s");
+    try expectResolved(base, "g#s", "http://a/b/c/g#s");
+    try expectResolved(base, "g?y#s", "http://a/b/c/g?y#s");
+    try expectResolved(base, ";x", "http://a/b/c/;x");
+    try expectResolved(base, "g;x", "http://a/b/c/g;x");
+    try expectResolved(base, "g;x?y#s", "http://a/b/c/g;x?y#s");
+    try expectResolved(base, "", "http://a/b/c/d;p?q");
+    try expectResolved(base, ".", "http://a/b/c/");
+    try expectResolved(base, "./", "http://a/b/c/");
+    try expectResolved(base, "..", "http://a/b/");
+    try expectResolved(base, "../", "http://a/b/");
+    try expectResolved(base, "../g", "http://a/b/g");
+    try expectResolved(base, "../..", "http://a/");
+    try expectResolved(base, "../../", "http://a/");
+    try expectResolved(base, "../../g", "http://a/g");
+}
+
+// RFC 3986, section 5.4.2: abnormal examples
+test "resolve: abnormal examples" {
+    const base = try parse("http://a/b/c/d;p?q");
+    try expectResolved(base, "../../../g", "http://a/g");
+    try expectResolved(base, "../../../../g", "http://a/g");
+    try expectResolved(base, "/./g", "http://a/g");
+    try expectResolved(base, "/../g", "http://a/g");
+    try expectResolved(base, "g.", "http://a/b/c/g.");
+    try expectResolved(base, ".g", "http://a/b/c/.g");
+    try expectResolved(base, "g..", "http://a/b/c/g..");
+    try expectResolved(base, "..g", "http://a/b/c/..g");
+    try expectResolved(base, "./../g", "http://a/b/g");
+    try expectResolved(base, "./g/.", "http://a/b/c/g/");
+    try expectResolved(base, "g/./h", "http://a/b/c/g/h");
+    try expectResolved(base, "g/../h", "http://a/b/c/h");
+    try expectResolved(base, "g;x=1/./y", "http://a/b/c/g;x=1/y");
+    try expectResolved(base, "g;x=1/../y", "http://a/b/c/y");
+    try expectResolved(base, "g?y/./x", "http://a/b/c/g?y/./x");
+    try expectResolved(base, "g#s/../x", "http://a/b/c/g#s/../x");
+    try expectResolved(base, "http:g", "http:g");
+}
+
+test "resolve: base without a path, and errors" {
+    const base = try parse("http://a");
+    try expectResolved(base, "g", "http://a/g");
+    try expectResolved(base, "../g", "http://a/g");
+    try expectResolved(base, "?y", "http://a/?y");
+    const with_raw: Uri = .{ .scheme = "http", .host = .{ .percent_encoded = "a" }, .path = .{ .@"raw" = "/x y/z" } };
+    try expectResolved(with_raw, "w", "http://a/x%20y/w");
+    try testing.expectError(error.InvalidFormat, resolve(testing.allocator, base, "//]["));
+}
