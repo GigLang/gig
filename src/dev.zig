@@ -70,7 +70,22 @@ pub const Env = enum {
 
     pub inline fn supports(comptime dev_env: Env, comptime feature: Feature) bool {
         return switch (dev_env) {
-            .full => true,
+            .full => switch (feature) {
+                // Frozen/disabled niche native backends (LLVM cross-compilation still targets all arches).
+                .spork8_backend,
+                .spork8_linker,
+                .spirv_backend,
+                .spirv_linker,
+                .sparc64_backend,
+                .loongarch_backend,
+                .powerpc_backend,
+                .riscv64_backend,
+                // Legacy Zig commands removed in Crust.
+                .translate_c_command,
+                .zen_command,
+                => false,
+                else => true,
+            },
             .bootstrap => switch (feature) {
                 .build_exe_command,
                 .build_obj_command,
