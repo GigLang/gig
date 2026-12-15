@@ -1,7 +1,7 @@
-//! Decoupled Crust language frontend umbrella module.
+//! Decoupled Gig language frontend umbrella module.
 //!
 //! Isolates the Stage 0 compiler frontend (`src/frontend/`) from host Zig's
-//! `std.zig` so that `lib/std/` can be written 100% in pure Crust while the
+//! `std.zig` so that `lib/std/` can be written 100% in pure Gig while the
 //! Stage 0 compiler builds cleanly with host Zig 0.17.1.
 
 const builtin = @import("builtin");
@@ -36,8 +36,8 @@ pub const ParsedCharLiteral = string_literal.ParsedCharLiteral;
 pub const parseCharLiteral = string_literal.parseCharLiteral;
 pub const parseNumberLiteral = number_literal.parseNumberLiteral;
 
-pub const default_local_crust_cache_basename = ".crust-cache";
-pub const build_crust_basename = "build.crust";
+pub const default_local_gig_cache_basename = ".gig-cache";
+pub const build_gig_basename = "build.gig";
 
 pub const SrcHasher = std.zig.SrcHasher;
 pub const SrcHash = std.zig.SrcHash;
@@ -457,16 +457,16 @@ pub fn putAstErrorsIntoBundle(
     }
 }
 
-pub fn findCrustLibDir(gpa: Allocator, io: Io) !Cache.Directory {
+pub fn findGigLibDir(gpa: Allocator, io: Io) !Cache.Directory {
     const cwd_path = try std.zig.getResolvedCwd(io, gpa);
     defer gpa.free(cwd_path);
     const self_exe_path = try std.process.executablePathAlloc(io, gpa);
     defer gpa.free(self_exe_path);
 
-    return findCrustLibDirFromSelfExe(gpa, io, cwd_path, self_exe_path);
+    return findGigLibDirFromSelfExe(gpa, io, cwd_path, self_exe_path);
 }
 
-pub fn findCrustLibDirFromSelfExe(
+pub fn findGigLibDirFromSelfExe(
     allocator: Allocator,
     io: Io,
     cwd_path: []const u8,
@@ -478,7 +478,7 @@ pub fn findCrustLibDirFromSelfExe(
         var base_dir = cwd.openDir(io, dirname, .{}) catch continue;
         defer base_dir.close(io);
 
-        const sub_directory = testCrustInstallPrefix(io, base_dir) orelse continue;
+        const sub_directory = testGigInstallPrefix(io, base_dir) orelse continue;
         const p = try Dir.path.join(allocator, &.{ dirname, sub_directory.path.? });
         defer allocator.free(p);
 
@@ -491,35 +491,35 @@ pub fn findCrustLibDirFromSelfExe(
     return error.FileNotFound;
 }
 
-fn testCrustInstallPrefix(io: Io, base_dir: Dir) ?Cache.Directory {
-    const test_index_file = "std" ++ Dir.path.sep_str ++ "std.crust";
+fn testGigInstallPrefix(io: Io, base_dir: Dir) ?Cache.Directory {
+    const test_index_file = "std" ++ Dir.path.sep_str ++ "std.gig";
 
-    crust_dir: {
-        // Try lib/crust/std/std.crust
-        const lib_crust = "lib" ++ Dir.path.sep_str ++ "crust";
-        var test_crust_dir = base_dir.openDir(io, lib_crust, .{}) catch break :crust_dir;
-        const file = test_crust_dir.openFile(io, test_index_file, .{}) catch {
-            test_crust_dir.close(io);
-            break :crust_dir;
+    gig_dir: {
+        // Try lib/gig/std/std.gig
+        const lib_gig = "lib" ++ Dir.path.sep_str ++ "gig";
+        var test_gig_dir = base_dir.openDir(io, lib_gig, .{}) catch break :gig_dir;
+        const file = test_gig_dir.openFile(io, test_index_file, .{}) catch {
+            test_gig_dir.close(io);
+            break :gig_dir;
         };
         file.close(io);
-        return .{ .handle = test_crust_dir, .path = lib_crust };
+        return .{ .handle = test_gig_dir, .path = lib_gig };
     }
 
-    // Try lib/std/std.crust
-    var test_crust_dir = base_dir.openDir(io, "lib", .{}) catch return null;
-    const file = test_crust_dir.openFile(io, test_index_file, .{}) catch {
-        test_crust_dir.close(io);
+    // Try lib/std/std.gig
+    var test_gig_dir = base_dir.openDir(io, "lib", .{}) catch return null;
+    const file = test_gig_dir.openFile(io, test_index_file, .{}) catch {
+        test_gig_dir.close(io);
         return null;
     };
     file.close(io);
-    return .{ .handle = test_crust_dir, .path = "lib" };
+    return .{ .handle = test_gig_dir, .path = "lib" };
 }
 
 pub fn resolveGlobalCacheDir(arena: Allocator, environ_map: *const std.process.Environ.Map) ![]const u8 {
-    if (environ_map.get("CRUST_GLOBAL_CACHE_DIR")) |value| return value;
+    if (environ_map.get("GIG_GLOBAL_CACHE_DIR")) |value| return value;
 
-    const app_name = "crust";
+    const app_name = "gig";
     switch (builtin.os.tag) {
         .wasi => @compileError("on WASI the global cache dir must be resolved with preopens"),
         .windows => {
@@ -546,9 +546,9 @@ pub fn resolveGlobalCacheDir(arena: Allocator, environ_map: *const std.process.E
 pub fn resolveSuitableLocalCacheDir(arena: Allocator, io: Io, cwd: []const u8) Allocator.Error!?[]u8 {
     var cur_dir = cwd;
     while (true) {
-        const joined = try Dir.path.join(arena, &.{ cur_dir, build_crust_basename });
+        const joined = try Dir.path.join(arena, &.{ cur_dir, build_gig_basename });
         if (Dir.cwd().access(io, joined, .{})) |_| {
-            return try Dir.path.join(arena, &.{ cur_dir, default_local_crust_cache_basename });
+            return try Dir.path.join(arena, &.{ cur_dir, default_local_gig_cache_basename });
         } else |_| {}
         cur_dir = Dir.path.dirname(cur_dir) orelse return null;
     }
@@ -559,12 +559,12 @@ pub fn initDirectories(arena: Allocator, io: Io, options: std.zig.Directories.In
     const wasi = builtin.target.os.tag == .wasi;
     const cwd = options.cwd;
 
-    const crust_lib: Cache.Directory = d: {
+    const gig_lib: Cache.Directory = d: {
         if (options.override_zig_lib) |path| break :d std.zig.Directories.openUnresolved(arena, io, cwd, path, .@"zig lib");
-        if (options.environ_map.get("CRUST_LIB_DIR")) |path| break :d std.zig.Directories.openUnresolved(arena, io, cwd, path, .@"zig lib");
+        if (options.environ_map.get("GIG_LIB_DIR")) |path| break :d std.zig.Directories.openUnresolved(arena, io, cwd, path, .@"zig lib");
         if (wasi) break :d std.zig.Directories.init(arena, io, options).zig_lib;
-        break :d findCrustLibDirFromSelfExe(arena, io, cwd, options.self_exe_path) catch |err| {
-            fatal("unable to find crust lib directory (lib/std/std.crust) from executable path {q}: {t}", .{
+        break :d findGigLibDirFromSelfExe(arena, io, cwd, options.self_exe_path) catch |err| {
+            fatal("unable to find gig lib directory (lib/std/std.gig) from executable path {q}: {t}", .{
                 options.self_exe_path, err,
             });
         };
@@ -578,7 +578,7 @@ pub fn initDirectories(arena: Allocator, io: Io, options: std.zig.Directories.In
         if (options.override_global_cache) |path| break :d std.zig.Directories.openUnresolved(arena, io, cwd, path, .@"global cache");
         if (wasi) break :d std.zig.Directories.init(arena, io, options).global_cache;
         const path = resolveGlobalCacheDir(arena, options.environ_map) catch |err| {
-            fatal("unable to resolve crust cache directory: {t}", .{err});
+            fatal("unable to resolve gig cache directory: {t}", .{err});
         };
         break :d std.zig.Directories.openUnresolved(arena, io, cwd, path, .@"global cache");
     };
@@ -587,23 +587,23 @@ pub fn initDirectories(arena: Allocator, io: Io, options: std.zig.Directories.In
         .override => |path| std.zig.Directories.openUnresolved(arena, io, cwd, path, .@"local cache"),
         .search => d: {
             const maybe_path = resolveSuitableLocalCacheDir(arena, io, cwd) catch |err|
-                fatal("unable to resolve crust local cache directory: {t}", .{err});
+                fatal("unable to resolve gig local cache directory: {t}", .{err});
             const path = maybe_path orelse break :d global_cache;
             break :d std.zig.Directories.openUnresolved(arena, io, cwd, path, .@"local cache");
         },
         .global => global_cache,
     };
 
-    if (mem.eql(u8, crust_lib.path orelse "", global_cache.path orelse "")) {
-        fatal("crust lib directory '{f}' cannot be equal to global cache directory '{f}'", .{ crust_lib, global_cache });
+    if (mem.eql(u8, gig_lib.path orelse "", global_cache.path orelse "")) {
+        fatal("gig lib directory '{f}' cannot be equal to global cache directory '{f}'", .{ gig_lib, global_cache });
     }
-    if (mem.eql(u8, crust_lib.path orelse "", local_cache.path orelse "")) {
-        fatal("crust lib directory '{f}' cannot be equal to local cache directory '{f}'", .{ crust_lib, local_cache });
+    if (mem.eql(u8, gig_lib.path orelse "", local_cache.path orelse "")) {
+        fatal("gig lib directory '{f}' cannot be equal to local cache directory '{f}'", .{ gig_lib, local_cache });
     }
 
     return .{
         .cwd = cwd,
-        .zig_lib = crust_lib,
+        .zig_lib = gig_lib,
         .global_cache = global_cache,
         .local_cache = local_cache,
         .build_root = build_root,

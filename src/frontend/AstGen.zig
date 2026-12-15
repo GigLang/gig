@@ -404,7 +404,7 @@ const coerced_bool_ri: ResultInfo = .{ .rl = .{ .coerced_ty = .bool_type } };
 
 fn typeExpr(gz: *GenZir, scope: *Scope, type_node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
     if (gz.astgen.tree.nodeTag(type_node) == .address_of) {
-        return crustSharedRefType(gz, scope, coerced_type_ri, type_node);
+        return gigSharedRefType(gz, scope, coerced_type_ri, type_node);
     }
     return comptimeExpr(gz, scope, coerced_type_ri, type_node, .type);
 }
@@ -1031,18 +1031,18 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
         .@"comptime" => return comptimeExprAst(gz, scope, ri, node),
         .@"switch", .switch_comma => return switchExpr(gz, scope, ri.br(), node, tree.fullSwitch(node).?, .none),
 
-        .unique_type => return crustQualifierType(gz, scope, ri, node, .crust_unique_type),
-        .frozen_type => return crustQualifierType(gz, scope, ri, node, .crust_frozen_type),
-        .shared_ref_type => return crustSharedRefType(gz, scope, ri, node),
-        .move => return crustMoveExpr(gz, scope, ri, node),
-        .freeze => return crustFreezeExpr(gz, scope, ri, node),
-        .unique_update => return crustUniqueUpdateExpr(gz, scope, ri, node),
-        .region_block => return crustRegionBlockExpr(gz, scope, ri, node),
-        .scope_block => return crustScopeBlockExpr(gz, scope, ri, node),
-        .unsafe_block => return crustUnsafeBlockExpr(gz, scope, ri, node),
-        .spawn => return crustSpawnExpr(gz, scope, ri, node),
-        .join => return crustJoinExpr(gz, scope, ri, node),
-        .tail_return => return crustTailReturnExpr(gz, scope, node),
+        .unique_type => return gigQualifierType(gz, scope, ri, node, .gig_unique_type),
+        .frozen_type => return gigQualifierType(gz, scope, ri, node, .gig_frozen_type),
+        .shared_ref_type => return gigSharedRefType(gz, scope, ri, node),
+        .move => return gigMoveExpr(gz, scope, ri, node),
+        .freeze => return gigFreezeExpr(gz, scope, ri, node),
+        .unique_update => return gigUniqueUpdateExpr(gz, scope, ri, node),
+        .region_block => return gigRegionBlockExpr(gz, scope, ri, node),
+        .scope_block => return gigScopeBlockExpr(gz, scope, ri, node),
+        .unsafe_block => return gigUnsafeBlockExpr(gz, scope, ri, node),
+        .spawn => return gigSpawnExpr(gz, scope, ri, node),
+        .join => return gigJoinExpr(gz, scope, ri, node),
+        .tail_return => return gigTailReturnExpr(gz, scope, node),
 
         .@"try" => return tryExpr(gz, scope, ri, node, tree.nodeData(node).node),
 
@@ -1136,7 +1136,7 @@ fn nameStratExpr(
     }
 }
 
-fn crustQualifierType(
+fn gigQualifierType(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1152,7 +1152,7 @@ fn crustQualifierType(
     return rvalue(gz, ri, result, node);
 }
 
-fn crustSharedRefType(
+fn gigSharedRefType(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1190,7 +1190,7 @@ fn crustSharedRefType(
     return rvalue(gz, ri, new_index.toRef(), node);
 }
 
-fn crustMoveExpr(
+fn gigMoveExpr(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1198,14 +1198,14 @@ fn crustMoveExpr(
 ) InnerError!Zir.Inst.Ref {
     const operand_node = gz.astgen.tree.nodeData(node).node;
     const operand = try expr(gz, scope, .{ .rl = .none }, operand_node);
-    const result = try gz.addExtendedPayload(.crust_move, Zir.Inst.UnNode{
+    const result = try gz.addExtendedPayload(.gig_move, Zir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(node),
         .operand = operand,
     });
     return rvalue(gz, ri, result, node);
 }
 
-fn crustFreezeExpr(
+fn gigFreezeExpr(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1213,14 +1213,14 @@ fn crustFreezeExpr(
 ) InnerError!Zir.Inst.Ref {
     const operand_node = gz.astgen.tree.nodeData(node).node;
     const operand = try expr(gz, scope, .{ .rl = .none }, operand_node);
-    const result = try gz.addExtendedPayload(.crust_freeze, Zir.Inst.UnNode{
+    const result = try gz.addExtendedPayload(.gig_freeze, Zir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(node),
         .operand = operand,
     });
     return rvalue(gz, ri, result, node);
 }
 
-fn crustUniqueUpdateExpr(
+fn gigUniqueUpdateExpr(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1229,7 +1229,7 @@ fn crustUniqueUpdateExpr(
     const target_node, const updates_node = gz.astgen.tree.nodeData(node).node_and_node;
     const target = try expr(gz, scope, .{ .rl = .none }, target_node);
     const updates = try expr(gz, scope, .{ .rl = .none }, updates_node);
-    const result = try gz.addExtendedPayload(.crust_unique_update, Zir.Inst.BinNode{
+    const result = try gz.addExtendedPayload(.gig_unique_update, Zir.Inst.BinNode{
         .node = gz.nodeIndexToRelative(node),
         .lhs = target,
         .rhs = updates,
@@ -1237,7 +1237,7 @@ fn crustUniqueUpdateExpr(
     return rvalue(gz, ri, result, node);
 }
 
-fn emitCrustMarkerDefer(
+fn emitGigMarkerDefer(
     gz: *GenZir,
     scope: *Scope,
     block_arena: Allocator,
@@ -1276,7 +1276,7 @@ fn emitCrustMarkerDefer(
     return &defer_scope.base;
 }
 
-fn crustRegionBlockExpr(
+fn gigRegionBlockExpr(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1295,11 +1295,11 @@ fn crustRegionBlockExpr(
     defer region_arena.deinit();
     const ra = region_arena.allocator();
 
-    const region_handle = try gz.addExtendedPayloadSmall(.crust_region_begin, region_id, Zir.Inst.CrustRegionBegin{
+    const region_handle = try gz.addExtendedPayloadSmall(.gig_region_begin, region_id, Zir.Inst.GigRegionBegin{
         .node = gz.nodeIndexToRelative(node),
         .name = ident_name,
     });
-    const exit_scope = try emitCrustMarkerDefer(gz, scope, ra, .crust_region_end, region_id, node);
+    const exit_scope = try emitGigMarkerDefer(gz, scope, ra, .gig_region_end, region_id, node);
 
     const handle_scope = try ra.create(Scope.LocalVal);
     handle_scope.* = .{
@@ -1319,7 +1319,7 @@ fn crustRegionBlockExpr(
     return res;
 }
 
-fn crustScopeBlockExpr(
+fn gigScopeBlockExpr(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1341,11 +1341,11 @@ fn crustScopeBlockExpr(
     defer scope_arena.deinit();
     const sa = scope_arena.allocator();
 
-    _ = try gz.addExtendedPayloadSmall(.crust_scope_begin, scope_id, Zir.Inst.UnNode{
+    _ = try gz.addExtendedPayloadSmall(.gig_scope_begin, scope_id, Zir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(node),
         .operand = io_ref,
     });
-    const exit_scope = try emitCrustMarkerDefer(gz, scope, sa, .crust_scope_end, scope_id, node);
+    const exit_scope = try emitGigMarkerDefer(gz, scope, sa, .gig_scope_end, scope_id, node);
 
     const prev_scope_id = gz.active_scope_id;
     gz.active_scope_id = scope_id;
@@ -1358,7 +1358,7 @@ fn crustScopeBlockExpr(
     return res;
 }
 
-fn crustUnsafeBlockExpr(
+fn gigUnsafeBlockExpr(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1381,7 +1381,7 @@ fn crustUnsafeBlockExpr(
     try astgen.instructions.append(gpa, .{
         .tag = .extended,
         .data = .{ .extended = .{
-            .opcode = .crust_unsafe_block,
+            .opcode = .gig_unsafe_block,
             .small = 0,
             .operand = 0,
         } },
@@ -1399,8 +1399,8 @@ fn crustUnsafeBlockExpr(
 
         const body = sub_gz.instructionsSlice();
         const body_len = astgen.countBodyLenAfterFixups(body);
-        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.CrustUnsafeBlock).@"struct".field_names.len + body_len);
-        const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.CrustUnsafeBlock{
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.GigUnsafeBlock).@"struct".field_names.len + body_len);
+        const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.GigUnsafeBlock{
             .node = gz.nodeIndexToRelative(node),
             .body_len = body_len,
         });
@@ -1411,7 +1411,7 @@ fn crustUnsafeBlockExpr(
     return rvalue(gz, ri, unsafe_inst.toRef(), node);
 }
 
-fn crustSpawnExpr(
+fn gigSpawnExpr(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1439,9 +1439,9 @@ fn crustSpawnExpr(
 
     try astgen.extra.ensureUnusedCapacity(
         astgen.gpa,
-        @typeInfo(Zir.Inst.CrustSpawn).@"struct".field_names.len + full_call.ast.params.len,
+        @typeInfo(Zir.Inst.GigSpawn).@"struct".field_names.len + full_call.ast.params.len,
     );
-    const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.CrustSpawn{
+    const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.GigSpawn{
         .node = gz.nodeIndexToRelative(node),
         .callee = callee,
         .args_len = @intCast(full_call.ast.params.len),
@@ -1451,7 +1451,7 @@ fn crustSpawnExpr(
     const result = try gz.add(.{
         .tag = .extended,
         .data = .{ .extended = .{
-            .opcode = .crust_spawn,
+            .opcode = .gig_spawn,
             .small = gz.active_scope_id,
             .operand = payload_index,
         } },
@@ -1459,7 +1459,7 @@ fn crustSpawnExpr(
     return rvalue(gz, ri, result, node);
 }
 
-fn crustJoinExpr(
+fn gigJoinExpr(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1467,7 +1467,7 @@ fn crustJoinExpr(
 ) InnerError!Zir.Inst.Ref {
     const task_node = gz.astgen.tree.nodeData(node).node;
     const task_ref = try expr(gz, scope, .{ .rl = .none }, task_node);
-    const result = try gz.addExtendedPayload(.crust_join, Zir.Inst.UnNode{
+    const result = try gz.addExtendedPayload(.gig_join, Zir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(node),
         .operand = task_ref,
     });
@@ -1488,7 +1488,7 @@ fn anyActiveDefers(outer_scope: *Scope, inner_scope: *Scope) bool {
     return false;
 }
 
-fn crustTailReturnExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+fn gigTailReturnExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
     if (astgen.fn_block == null) {
@@ -3135,9 +3135,9 @@ fn addEnsureResult(gz: *GenZir, maybe_unused_result: Zir.Inst.Ref, statement: As
                 .disable_intrinsics,
                 .set_float_mode,
                 .branch_hint,
-                .crust_region_end,
-                .crust_scope_begin,
-                .crust_scope_end,
+                .gig_region_end,
+                .gig_scope_begin,
+                .gig_scope_end,
                 => break :b true,
                 else => break :b false,
             },
@@ -8337,7 +8337,7 @@ fn identifier(
                 const undef_inst = try gz.add(.{
                     .tag = .extended,
                     .data = .{ .extended = .{
-                        .opcode = .crust_undef,
+                        .opcode = .gig_undef,
                         .small = 0,
                         .operand = @bitCast(@backingInt(gz.nodeIndexToRelative(ident))),
                     } },

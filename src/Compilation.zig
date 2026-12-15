@@ -1806,7 +1806,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             const compiler_rt_mod = Module.create(arena, .{
                 .paths = .{
                     .root = .zig_lib_root,
-                    .root_src_path = "compiler_rt.crust",
+                    .root_src_path = "compiler_rt.gig",
                 },
                 .fully_qualified_name = "compiler_rt",
                 .cc_argv = &.{},
@@ -1869,7 +1869,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             const ubsan_rt_mod = Module.create(arena, .{
                 .paths = .{
                     .root = .zig_lib_root,
-                    .root_src_path = "ubsan_rt.crust",
+                    .root_src_path = "ubsan_rt.gig",
                 },
                 .fully_qualified_name = "ubsan_rt",
                 .cc_argv = &.{},
@@ -1911,7 +1911,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             const zigc_mod = Module.create(arena, .{
                 .paths = .{
                     .root = .zig_lib_root,
-                    .root_src_path = "c.crust",
+                    .root_src_path = "c.gig",
                 },
                 .fully_qualified_name = "zigc",
                 .cc_argv = &.{},
@@ -2024,8 +2024,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
 
         const comp = try arena.create(Compilation);
         const opt_zcu: ?*Zcu = if (have_zcu) blk: {
-            // Pre-open the directory handles for cached Crust ZIR code (separate from Zig's "z" cache).
-            const zir_sub_dir = "cz";
+            // Pre-open the directory handles for cached Gig ZIR code (separate from Zig's "z" cache).
+            const zir_sub_dir = "gz";
 
             var local_zir_dir = options.dirs.local_cache.handle.createDirPathOpen(io, zir_sub_dir, .{}) catch |err| {
                 return diag.fail(.{ .create_cache_path = .{ .which = .local, .sub = zir_sub_dir, .err = err } });
@@ -2047,7 +2047,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             const std_mod = options.std_mod orelse Module.create(arena, .{
                 .paths = .{
                     .root = try .fromRoot(arena, options.dirs, .zig_lib, "std"),
-                    .root_src_path = "std.crust",
+                    .root_src_path = "std.gig",
                 },
                 .fully_qualified_name = "std",
                 .cc_argv = &.{},
@@ -4455,7 +4455,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
         // https://github.com/llvm/llvm-project/issues/43698#issuecomment-2542660611
         prelink_group.async(io, buildRt, .{
             comp,
-            "compiler_rt.crust",
+            "compiler_rt.gig",
             "compiler_rt",
             .Lib,
             .static,
@@ -4472,7 +4472,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     if (comp.queued_jobs.compiler_rt_obj and comp.compiler_rt_obj == null) {
         prelink_group.async(io, buildRt, .{
             comp,
-            "compiler_rt.crust",
+            "compiler_rt.gig",
             "compiler_rt",
             .Obj,
             .static,
@@ -4489,7 +4489,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     if (comp.queued_jobs.fuzzer_lib and comp.fuzzer_lib == null) {
         prelink_group.async(io, buildRt, .{
             comp,
-            "fuzzer.crust",
+            "fuzzer.gig",
             "fuzzer",
             .Lib,
             .static,
@@ -4503,7 +4503,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     if (comp.queued_jobs.ubsan_rt_lib and comp.ubsan_rt_lib == null) {
         prelink_group.async(io, buildRt, .{
             comp,
-            "ubsan_rt.crust",
+            "ubsan_rt.gig",
             "ubsan_rt",
             .Lib,
             .static,
@@ -4519,7 +4519,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     if (comp.queued_jobs.ubsan_rt_obj and comp.ubsan_rt_obj == null) {
         prelink_group.async(io, buildRt, .{
             comp,
-            "ubsan_rt.crust",
+            "ubsan_rt.gig",
             "ubsan_rt",
             .Obj,
             .static,
@@ -4781,9 +4781,9 @@ fn docsCopyModule(
     while (try walker.next(io)) |entry| {
         switch (entry.kind) {
             .file => {
-                if (!std.mem.endsWith(u8, entry.basename, ".crust")) continue;
-                if (std.mem.eql(u8, entry.basename, "test.crust")) continue;
-                if (std.mem.endsWith(u8, entry.basename, "_test.crust")) continue;
+                if (!std.mem.endsWith(u8, entry.basename, ".gig")) continue;
+                if (std.mem.eql(u8, entry.basename, "test.gig")) continue;
+                if (std.mem.endsWith(u8, entry.basename, "_test.gig")) continue;
             },
             else => continue,
         }
@@ -7040,7 +7040,7 @@ pub const FileExt = enum {
             .shared_library => target.dynamicLibSuffix(),
             .object => target.ofmt.fileExt(target.cpu.arch),
             .static_library => target.staticLibSuffix(),
-            .zig => ".crust",
+            .zig => ".gig",
             .def => ".def",
             .rc => ".rc",
             .res => ".res",
@@ -7183,7 +7183,7 @@ pub fn classifyFileExt(filename: []const u8) FileExt {
         return .assembly;
     } else if (mem.endsWith(u8, filename, ".S")) {
         return .assembly_with_cpp;
-    } else if (mem.endsWith(u8, filename, ".crust")) {
+    } else if (mem.endsWith(u8, filename, ".gig")) {
         return .zig;
     } else if (hasStaticLibraryExt(filename)) {
         return .static_library;
@@ -7216,7 +7216,7 @@ test "classifyFileExt" {
     try std.testing.expectEqual(FileExt.shared_library, classifyFileExt("foo.so.1.2.3.4"));
     try std.testing.expectEqual(FileExt.shared_library, classifyFileExt("foo.so.1.2.3.dev4"));
     try std.testing.expectEqual(FileExt.static_library, classifyFileExt("foo.so.1.a"));
-    try std.testing.expectEqual(FileExt.zig, classifyFileExt("foo.crust"));
+    try std.testing.expectEqual(FileExt.zig, classifyFileExt("foo.gig"));
     try std.testing.expectEqual(FileExt.unknown, classifyFileExt("foo.zig"));
 }
 

@@ -1,0 +1,318 @@
+//! Standalone stackful fiber context switching, guard-page stacks, and
+//! one-shot affine continuations (`unique Continuation`).
+//!
+//! Zero dependency on any scheduler — programs needing only manual stack
+//! switching can use `FiberStack` + `contextSwitch` directly.
+
+const builtin = @import("builtin");
+
+pub const supported: bool = switch (builtin.cpu.arch) {
+    .x86_64, .aarch64 => true,
+    else => false,
+};
+
+pub const page_size: usize = 4096;
+pub const default_stack_size: usize = 64 * 1024;
+
+pub const Context = extern struct {
+    sp: usize,
+    fp: usize,
+    pc: usize,
+};
+
+pub const Switch = extern struct {
+    old: *raw Context,
+    new: *raw Context,
+};
+
+/// Guard-page-protected stack allocation (bottom 4 KiB mapped `PROT_NONE`).
+/// Owned as `unique FiberStack` so stacks cannot be double-freed or aliased.
+pub const FiberStack = struct {
+    base: [*]raw u8,
+    total_bytes: usize,
+    usable_top: usize,
+
+    pub const Error = error{OutOfMemory};
+
+    pub fn alloc(usable_bytes: usize) Error!unique FiberStack {
+        return unsafe blk: {
+            const aligned_usable = alignUp(if (usable_bytes < page_size) page_size else usable_bytes, page_size);
+            const total = aligned_usable + page_size; // +1 bottom guard page
+            const raw_addr = mmapAnon(total);
+            if (raw_addr == 0 or raw_addr >= @as(usize, @bitCast(@as(isize, -4096)))) {
+                break :blk error.OutOfMemory;
+            }
+            // Mark lowest page inaccessible (`PROT_NONE = 0`) so stack overflow traps deterministically.
+            _ = mprotectPage(raw_addr, page_size, 0);
+            const top = (raw_addr + total) & ~@as(usize, 15);
+            break :blk .{
+                .base = @ptrFromInt(raw_addr),
+                .total_bytes = total,
+                .usable_top = top,
+            };
+        };
+    }
+
+    pub fn deinit(stack: unique FiberStack) void {
+        unsafe {
+            const addr = @intFromPtr(stack.base);
+            if (addr != 0 and stack.total_bytes != 0) {
+                _ = munmapAnon(addr, stack.total_bytes);
+            }
+        }
+    }
+
+    /// Initializes a `Context` on top of this stack ready to invoke `trampoline`
+    /// on the first `contextSwitch` into it.
+    pub fn prepareContext(stack: &FiberStack, entry_pc: usize) Context {
+        return .{
+            .sp = stack.usable_top - 16,
+            .fp = 0,
+            .pc = entry_pc,
+        };
+    }
+};
+
+/// Low-level stackful context switch.
+/// Saves current `(sp, fp, pc)` into `s.old`, switches to `s.new`, and returns
+/// the `*raw const Switch` passed by whichever side switched back into us.
+pub unsafe fn contextSwitch(s: *raw const Switch) *raw const Switch {
+    if (builtin.cpu.arch == .x86_64) {
+        return asm volatile (
+            \\ leaq 0f(%%rip), %%rdx
+            \\ movq 0(%%rax), %%rcx
+            \\ movq %%rsp, 0(%%rcx)
+            \\ movq %%rbp, 8(%%rcx)
+            \\ movq %%rdx, 16(%%rcx)
+            \\ movq 8(%%rax), %%rcx
+            \\ movq 0(%%rcx), %%rsp
+            \\ movq 8(%%rcx), %%rbp
+            \\ jmpq *16(%%rcx)
+            \\ 0:
+            : [ret] "={rax}" (-> *raw const Switch),
+            : [s] "{rax}" (s),
+            : .{
+              .rbx = true,
+              .rcx = true,
+              .rdx = true,
+              .rsi = true,
+              .rdi = true,
+              .r8 = true,
+              .r9 = true,
+              .r10 = true,
+              .r11 = true,
+              .r12 = true,
+              .r13 = true,
+              .r14 = true,
+              .r15 = true,
+              .memory = true,
+            });
+    }
+    if (builtin.cpu.arch == .aarch64) {
+        return asm volatile (
+            \\ adr x9, 0f
+            \\ ldr x10, [x0, #0]
+            \\ mov x11, sp
+            \\ str x11, [x10, #0]
+            \\ str x29, [x10, #8]
+            \\ str x9, [x10, #16]
+            \\ ldr x10, [x0, #8]
+            \\ ldr x11, [x10, #0]
+            \\ mov sp, x11
+            \\ ldr x29, [x10, #8]
+            \\ ldr x9, [x10, #16]
+            \\ br x9
+            \\ 0:
+            : [ret] "={x0}" (-> *raw const Switch),
+            : [s] "{x0}" (s),
+            : .{
+              .x1 = true,
+              .x2 = true,
+              .x3 = true,
+              .x4 = true,
+              .x5 = true,
+              .x6 = true,
+              .x7 = true,
+              .x8 = true,
+              .x9 = true,
+              .x10 = true,
+              .x11 = true,
+              .x12 = true,
+              .x13 = true,
+              .x14 = true,
+              .x15 = true,
+              .x16 = true,
+              .x17 = true,
+              .x18 = true,
+              .x19 = true,
+              .x20 = true,
+              .x21 = true,
+              .x22 = true,
+              .x23 = true,
+              .x24 = true,
+              .x25 = true,
+              .x26 = true,
+              .x27 = true,
+              .x28 = true,
+              .x30 = true,
+              .memory = true,
+            });
+    }
+    @trap();
+}
+
+/// Which event claimed a suspended one-shot continuation.
+pub const ClaimReason = enum(u32) {
+    unclaimed = 0,
+    ready = 1,
+    timeout = 2,
+    canceled = 3,
+};
+
+/// Shared atomic claim slot owned by a suspended fiber so multiple external
+/// event sources (socket readiness, timer, cancellation) race safely via CAS,
+/// while only ONE event can ever claim and resume the continuation.
+pub const ClaimSlot = struct {
+    state: u32,
+    fiber_ctx: Context,
+    caller_ctx: Context,
+    payload: usize,
+
+    pub fn init() ClaimSlot {
+        return .{
+            .state = @backingInt(ClaimReason.unclaimed),
+            .fiber_ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
+            .caller_ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
+            .payload = 0,
+        };
+    }
+
+    pub unsafe fn tryClaimRaw(slot: *raw ClaimSlot, reason: ClaimReason) bool {
+        const expected: u32 = @backingInt(ClaimReason.unclaimed);
+        const desired: u32 = @backingInt(reason);
+        return @cmpxchgStrong(u32, &slot.state, expected, desired, .acq_rel, .acquire) == null;
+    }
+
+    pub unsafe fn claimedReason(slot: *raw const ClaimSlot) ClaimReason {
+        const raw_state = @atomicLoad(u32, &slot.state, .acquire);
+        return @fromBackingInt(@intCast(raw_state));
+    }
+};
+
+/// One-shot affine continuation handle.
+///
+/// Using `unique Continuation` guarantees at COMPILE TIME (via Gig's affine
+/// move checker) that a continuation can be resumed or canceled at most once,
+/// and the underlying atomic `ClaimSlot` guarantees at RUNTIME that even across
+/// racing events (I/O readiness, timeout, cancellation) only a single winner
+/// claims the suspended fiber.
+pub const Continuation = struct {
+    slot: *raw ClaimSlot,
+
+    pub unsafe fn fromSlot(slot: *raw ClaimSlot) unique Continuation {
+        return .{ .slot = slot };
+    }
+
+    /// Consumes this one-shot continuation and attempts to claim it for `reason`.
+    /// Returns `true` iff this event won the atomic one-shot claim.
+    pub fn claim(cont: unique Continuation, reason: ClaimReason) bool {
+        return unsafe blk: {
+            break :blk cont.slot.tryClaimRaw(reason);
+        };
+    }
+
+    /// Consumes this one-shot continuation, atomically claims it with `reason`,
+    /// stores `payload`, and context-switches into the suspended fiber if claimed.
+    pub fn resumeWith(cont: unique Continuation, reason: ClaimReason, payload: usize) bool {
+        return unsafe blk: {
+            if (!cont.slot.tryClaimRaw(reason)) break :blk false;
+            cont.slot.payload = payload;
+            const sw: Switch = .{
+                .old = &cont.slot.caller_ctx,
+                .new = &cont.slot.fiber_ctx,
+            };
+            _ = contextSwitch(@ptrCast(&sw));
+            break :blk true;
+        };
+    }
+
+    /// Cancels this one-shot continuation (alias for `claim(move cont, .canceled)`).
+    pub fn cancel(cont: unique Continuation) bool {
+        return claim(move cont, .canceled);
+    }
+};
+
+fn alignUp(val: usize, alignment: usize) usize {
+    const mask = alignment - 1;
+    return (val + mask) & ~mask;
+}
+
+unsafe fn mmapAnon(size: usize) usize {
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [num] "{rax}" (@as(usize, 9)),
+              [addr] "{rdi}" (@as(usize, 0)),
+              [len] "{rsi}" (size),
+              [prot] "{rdx}" (@as(usize, 3)),
+              [flags] "{r10}" (@as(usize, 0x22)),
+              [fd] "{r8}" (@as(usize, @bitCast(@as(isize, -1)))),
+              [off] "{r9}" (@as(usize, 0)),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    }
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [num] "{x8}" (@as(usize, 222)),
+              [addr] "{x0}" (@as(usize, 0)),
+              [len] "{x1}" (size),
+              [prot] "{x2}" (@as(usize, 3)),
+              [flags] "{x3}" (@as(usize, 0x22)),
+              [fd] "{x4}" (@as(usize, @bitCast(@as(isize, -1)))),
+              [off] "{x5}" (@as(usize, 0)),
+            : .{ .memory = true });
+    }
+    return 0;
+}
+
+unsafe fn mprotectPage(addr: usize, len: usize, prot: usize) usize {
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [num] "{rax}" (@as(usize, 10)),
+              [addr] "{rdi}" (addr),
+              [len] "{rsi}" (len),
+              [prot] "{rdx}" (prot),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    }
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [num] "{x8}" (@as(usize, 226)),
+              [addr] "{x0}" (addr),
+              [len] "{x1}" (len),
+              [prot] "{x2}" (prot),
+            : .{ .memory = true });
+    }
+    return 0;
+}
+
+unsafe fn munmapAnon(addr: usize, size: usize) usize {
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [num] "{rax}" (@as(usize, 11)),
+              [addr] "{rdi}" (addr),
+              [len] "{rsi}" (size),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    }
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [num] "{x8}" (@as(usize, 215)),
+              [addr] "{x0}" (addr),
+              [len] "{x1}" (size),
+            : .{ .memory = true });
+    }
+    return 0;
+}

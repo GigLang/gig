@@ -1,8 +1,8 @@
-# Crust
+# Gig
 
-**Crust** is a native, memory-safe systems programming language with **no garbage collector, no virtual machine, no mandatory scheduler, no mutable variables (`var`), and no mutable borrows (`mut`/`&mut`)**.
+**Gig** is a native, memory-safe systems programming language with **no garbage collector, no virtual machine, no mandatory scheduler, no mutable variables (`var`), and no mutable borrows (`mut`/`&mut`)**.
 
-Crust enforces compile-time memory safety and data-race freedom through:
+Gig enforces compile-time memory safety and data-race freedom through:
 
 - **Zero Mutable Variables:** Every binding is immutable (`const` only). `var`, compound assignments (`+=`, `-=`, etc.), and `&mut` do not exist.
 - **Pure Affine Uniqueness (`unique T` & `move`):** Uniquely owned values transfer ownership by `move` (use-after-move is a compile error). Functional-but-in-place updates (`with(move s, .{ .field = v })` and consume-and-return APIs) update unique storage in place with zero copies.
@@ -15,27 +15,27 @@ Crust enforces compile-time memory safety and data-race freedom through:
 
 ## Building & Testing
 
-Build the Crust compiler (`zig-out/bin/crust`) and run the complete Crust language test suite:
+Build the Gig compiler (`zig-out/bin/gig`) and run the complete Gig language test suite:
 
 ```sh
 zig build -Dno-langref
-zig build test-crust -Dno-lib -Dno-langref
+zig build test-gig -Dno-lib -Dno-langref
 ```
 
-Run Crust CLI commands:
+Run Gig CLI commands:
 
 ```sh
-./zig-out/bin/crust version
-./zig-out/bin/crust fmt --check path/to/file.crust
-./zig-out/bin/crust ast-check path/to/file.crust
-./zig-out/bin/crust build-exe --zig-lib-dir ./lib path/to/main.crust
+./zig-out/bin/gig version
+./zig-out/bin/gig fmt --check path/to/file.gig
+./zig-out/bin/gig ast-check path/to/file.gig
+./zig-out/bin/gig build-exe --zig-lib-dir ./lib path/to/main.gig
 ```
 
 ## Architecture Overview
 
-- `src/frontend/` — Decoupled Crust lexer (`tokenizer.zig`), parser (`Parse.zig`), AST (`Ast.zig`), canonical formatter (`Ast/Render.zig`), RLS annotator (`AstRlAnnotate.zig`), and ZIR generator (`AstGen.zig`, `Zir.zig`).
+- `src/frontend/` — Decoupled Gig lexer (`tokenizer.zig`), parser (`Parse.zig`), AST (`Ast.zig`), canonical formatter (`Ast/Render.zig`), RLS annotator (`AstRlAnnotate.zig`), and ZIR generator (`AstGen.zig`, `Zir.zig`).
 - `src/InternPool.zig`, `src/Type.zig`, `src/Sema.zig` — First-class `unique T` / `frozen T` / `&T` / `*raw T` / `unsafe fn` / `region(...)` typing, `Block.unsafe_ctx` enforcement, and `comptime` reflection (`std.lang.Type`).
-- `src/Crust/Check.zig` — Post-Sema Annotated AIR verifier (affine moves, transitive shared-borrow exclusivity, lexical region & stack escape checking, structured concurrency lifetime & task-handle checking, guaranteed tail-call safety).
-- `src/Crust/Lower.zig` — Post-verification AIR lowering (zero-cost `move`/`freeze`, `std.lang.Region.init`/`deinit`, structured `spawn`/`join`, and guaranteed $O(1)$ stack self-tail-recursion loop lowering).
-- `lib/std/` — Pure-Crust zero-`var`, zero-`mut` standard library (`lang.crust`, `Io.crust`, `Io/fiber.crust`, `mem.crust`, `heap.crust`, `ArrayList.crust`, `HashMap.crust`, `sync.crust`, `debug.crust`, `start.crust`, `testing.crust`).
-- `test/crust/` — End-to-end runtime, compile-error, formatter, and zero-Zig-compatibility test suite.
+- `src/Gig/Check.zig` — Post-Sema Annotated AIR verifier (affine moves, transitive shared-borrow exclusivity, lexical region & stack escape checking, structured concurrency lifetime & task-handle checking, guaranteed tail-call safety).
+- `src/Gig/Lower.zig` — Post-verification AIR lowering (zero-cost `move`/`freeze`, `std.lang.Region.init`/`deinit`, structured `spawn`/`join`, and guaranteed $O(1)$ stack self-tail-recursion loop lowering).
+- `lib/std/` — Pure-Gig zero-`var`, zero-`mut` standard library (`lang.gig`, `Io.gig`, `Io/fiber.gig`, `mem.gig`, `heap.gig`, `ArrayList.gig`, `HashMap.gig`, `sync.gig`, `debug.gig`, `start.gig`, `testing.gig`).
+- `test/gig/` — End-to-end runtime, compile-error, formatter, and zero-Zig-compatibility test suite.

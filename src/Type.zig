@@ -3,28 +3,28 @@
 //! This struct abstracts around this storage by providing methods only
 //! applicable to types rather than values in general.
 
-pub fn crustQual(ty: Type, zcu: *const Zcu) InternPool.Key.CrustQualOrNone {
-    return zcu.intern_pool.crustQualOf(ty.toIntern());
+pub fn gigQual(ty: Type, zcu: *const Zcu) InternPool.Key.GigQualOrNone {
+    return zcu.intern_pool.gigQualOf(ty.toIntern());
 }
 
 pub fn isUnique(ty: Type, zcu: *const Zcu) bool {
-    return zcu.intern_pool.crustQualOf(ty.toIntern()) == .unique;
+    return zcu.intern_pool.gigQualOf(ty.toIntern()) == .unique;
 }
 
 pub fn isFrozen(ty: Type, zcu: *const Zcu) bool {
-    return zcu.intern_pool.crustQualOf(ty.toIntern()) == .frozen;
+    return zcu.intern_pool.gigQualOf(ty.toIntern()) == .frozen;
 }
 
-pub fn unwrapCrustQual(ty: Type, zcu: *const Zcu) Type {
-    return .fromInterned(zcu.intern_pool.unwrapCrustQual(ty.toIntern()));
+pub fn unwrapGigQual(ty: Type, zcu: *const Zcu) Type {
+    return .fromInterned(zcu.intern_pool.unwrapGigQual(ty.toIntern()));
 }
 
 pub fn isRawPtr(ty: Type, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
-        .ptr_type => |p| p.crust_flags.is_raw,
-        .opt_type => |child| switch (ip.indexToKey(ip.unwrapCrustQual(child))) {
-            .ptr_type => |p| p.crust_flags.is_raw,
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
+        .ptr_type => |p| p.gig_flags.is_raw,
+        .opt_type => |child| switch (ip.indexToKey(ip.unwrapGigQual(child))) {
+            .ptr_type => |p| p.gig_flags.is_raw,
             else => false,
         },
         else => false,
@@ -33,9 +33,9 @@ pub fn isRawPtr(ty: Type, zcu: *const Zcu) bool {
 
 pub fn isUnsafeFn(ty: Type, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .func_type => |f| f.is_unsafe,
-        .ptr_type => |p| switch (ip.indexToKey(ip.unwrapCrustQual(p.child))) {
+        .ptr_type => |p| switch (ip.indexToKey(ip.unwrapGigQual(p.child))) {
             .func_type => |f| f.is_unsafe,
             else => false,
         },
@@ -45,9 +45,9 @@ pub fn isUnsafeFn(ty: Type, zcu: *const Zcu) bool {
 
 pub fn fnReturnRegionDeps(ty: Type, zcu: *const Zcu) u32 {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .func_type => |f| f.return_region_deps,
-        .ptr_type => |p| switch (ip.indexToKey(ip.unwrapCrustQual(p.child))) {
+        .ptr_type => |p| switch (ip.indexToKey(ip.unwrapGigQual(p.child))) {
             .func_type => |f| f.return_region_deps,
             else => 0,
         },
@@ -60,7 +60,7 @@ pub fn fnReturnRegionDeps(ty: Type, zcu: *const Zcu) u32 {
 pub fn containsPtrOrUnique(ty: Type, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
     if (ty.isUnique(zcu)) return true;
-    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .ptr_type => true,
         .opt_type => |child| Type.fromInterned(child).containsPtrOrUnique(zcu),
         .error_union_type => |eu| Type.fromInterned(eu.payload_type).containsPtrOrUnique(zcu),
@@ -95,7 +95,7 @@ pub fn isAffine(ty: Type, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
     if (ty.isUnique(zcu)) return true;
     if (ty.isFrozen(zcu)) return false;
-    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .opt_type => |child| Type.fromInterned(child).isAffine(zcu),
         .error_union_type => |eu| Type.fromInterned(eu.payload_type).isAffine(zcu),
         .array_type => |arr| Type.fromInterned(arr.child).isAffine(zcu),
@@ -126,8 +126,8 @@ pub fn isAffine(ty: Type, zcu: *const Zcu) bool {
 /// Returns true if `ty` contains any raw pointer (`*raw`/`[*]raw`), which is never safe to capture across `spawn`.
 pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
-        .ptr_type => |p| p.crust_flags.is_raw,
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
+        .ptr_type => |p| p.gig_flags.is_raw,
         .opt_type => |child| Type.fromInterned(child).containsRawPtr(zcu),
         .error_union_type => |eu| Type.fromInterned(eu.payload_type).containsRawPtr(zcu),
         .array_type => |arr| Type.fromInterned(arr.child).containsRawPtr(zcu),
@@ -158,8 +158,8 @@ pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
 /// Returns true if `ty` is a borrowed reference/slice (or contains one) whose lifetime is tied to a region.
 pub fn containsBorrow(ty: Type, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
-        .ptr_type => |p| !p.crust_flags.is_unique and !p.crust_flags.is_raw,
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
+        .ptr_type => |p| !p.gig_flags.is_unique and !p.gig_flags.is_raw,
         .opt_type => |child| Type.fromInterned(child).containsBorrow(zcu),
         .error_union_type => |eu| Type.fromInterned(eu.payload_type).containsBorrow(zcu),
         .array_type => |arr| Type.fromInterned(arr.child).containsBorrow(zcu),
@@ -400,7 +400,7 @@ pub fn classify(start_ty: Type, zcu: *const Zcu) Class {
             cur_ty = .fromInterned(child_ty_ip);
             continue;
         },
-        .crust_qual_type => |qual| {
+        .gig_qual_type => |qual| {
             cur_ty = .fromInterned(qual.child);
             continue;
         },
@@ -458,7 +458,7 @@ pub fn classify(start_ty: Type, zcu: *const Zcu) Class {
         .ptr,
         .slice,
         .opt,
-        .crust_val,
+        .gig_val,
         .aggregate,
         .un,
         .bitpack,
@@ -649,15 +649,15 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
         .ptr_type => {
             const info = ty.ptrInfo(zcu);
 
-            if (info.crust_flags.is_unique) try writer.writeAll("unique ");
-            if (info.crust_flags.is_frozen) try writer.writeAll("frozen ");
+            if (info.gig_flags.is_unique) try writer.writeAll("unique ");
+            if (info.gig_flags.is_frozen) try writer.writeAll("frozen ");
 
             if (info.sentinel != .none) switch (info.flags.size) {
                 .one, .c => unreachable,
                 .many => try writer.print("[*:{f}]", .{Value.fromInterned(info.sentinel).fmtValue(zcu)}),
                 .slice => try writer.print("[:{f}]", .{Value.fromInterned(info.sentinel).fmtValue(zcu)}),
             } else switch (info.flags.size) {
-                .one => if (!info.crust_flags.is_raw and info.flags.is_const and !info.flags.is_allowzero and !info.flags.is_volatile and info.flags.alignment == .none and info.flags.address_space == .generic)
+                .one => if (!info.gig_flags.is_raw and info.flags.is_const and !info.flags.is_allowzero and !info.flags.is_volatile and info.flags.alignment == .none and info.flags.address_space == .generic)
                     try writer.writeAll("&")
                 else
                     try writer.writeAll("*"),
@@ -665,7 +665,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
                 .c => try writer.writeAll("[*c]"),
                 .slice => try writer.writeAll("[]"),
             }
-            if (info.crust_flags.is_raw) try writer.writeAll("raw ");
+            if (info.gig_flags.is_raw) try writer.writeAll("raw ");
             if (info.flags.is_allowzero and info.flags.size != .c) try writer.writeAll("allowzero ");
             if (info.flags.alignment != .none or
                 info.packed_offset.host_size != 0 or
@@ -690,7 +690,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
             if (info.flags.address_space != .generic) {
                 try writer.print("addrspace(.{s}) ", .{@tagName(info.flags.address_space)});
             }
-            if (info.flags.is_const and info.crust_flags.is_raw) try writer.writeAll("const ");
+            if (info.flags.is_const and info.gig_flags.is_raw) try writer.writeAll("const ");
             if (info.flags.is_volatile) try writer.writeAll("volatile ");
 
             try print(Type.fromInterned(info.child), writer, zcu, ctx);
@@ -719,7 +719,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
             try writer.writeByte('?');
             return print(Type.fromInterned(child), writer, zcu, ctx);
         },
-        .crust_qual_type => |qual| {
+        .gig_qual_type => |qual| {
             switch (qual.kind) {
                 .unique => try writer.writeAll("unique "),
                 .frozen => try writer.writeAll("frozen "),
@@ -917,7 +917,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
         .ptr,
         .slice,
         .opt,
-        .crust_val,
+        .gig_val,
         .aggregate,
         .un,
         .bitpack,
@@ -998,7 +998,7 @@ pub fn hasWellDefinedLayout(ty: Type, zcu: *const Zcu) bool {
 
         .array_type => |array_type| Type.fromInterned(array_type.child).hasWellDefinedLayout(zcu),
         .opt_type => ty.isPtrLikeOptional(zcu),
-        .crust_qual_type => |qual| Type.fromInterned(qual.child).hasWellDefinedLayout(zcu),
+        .gig_qual_type => |qual| Type.fromInterned(qual.child).hasWellDefinedLayout(zcu),
         .ptr_type => |ptr_type| ptr_type.flags.size != .slice,
 
         .simple_type => |t| switch (t) {
@@ -1063,7 +1063,7 @@ pub fn hasWellDefinedLayout(ty: Type, zcu: *const Zcu) bool {
         .ptr,
         .slice,
         .opt,
-        .crust_val,
+        .gig_val,
         .aggregate,
         .un,
         .bitpack,
@@ -1211,7 +1211,7 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
         },
 
         .opt_type => |child| Type.fromInterned(child).abiAlignment(zcu),
-        .crust_qual_type => |qual| Type.fromInterned(qual.child).abiAlignment(zcu),
+        .gig_qual_type => |qual| Type.fromInterned(qual.child).abiAlignment(zcu),
         .error_union_type => |eu| Alignment.maxStrict(
             Type.fromInterned(eu.payload_type).abiAlignment(zcu),
             errorAbiAlignment(zcu),
@@ -1326,7 +1326,7 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
         .ptr,
         .slice,
         .opt,
-        .crust_val,
+        .gig_val,
         .aggregate,
         .un,
         .bitpack,
@@ -1374,7 +1374,7 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
             };
             return ty.abiAlignment(zcu).forward(bytes);
         },
-        .crust_qual_type => |qual| return Type.fromInterned(qual.child).abiSize(zcu),
+        .gig_qual_type => |qual| return Type.fromInterned(qual.child).abiSize(zcu),
         .opt_type => |child_ty_ip| {
             const child_ty: Type = .fromInterned(child_ty_ip);
             switch (child_ty.classify(zcu)) {
@@ -1502,7 +1502,7 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
         .ptr,
         .slice,
         .opt,
-        .crust_val,
+        .gig_val,
         .aggregate,
         .un,
         .bitpack,
@@ -1761,7 +1761,7 @@ pub fn optionalChild(ty: Type, zcu: *const Zcu) Type {
 pub fn unionTagType(ty: Type, zcu: *const Zcu) ?Type {
     assertHasLayout(ty, zcu);
     const ip = &zcu.intern_pool;
-    switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+    switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .union_type => {},
         else => return null,
     }
@@ -1844,7 +1844,7 @@ pub fn unionGetLayout(ty: Type, zcu: *const Zcu) Zcu.UnionLayout {
 
 pub fn containerLayout(ty: Type, zcu: *const Zcu) std.lang.Type.ContainerLayout {
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.toIntern());
+    const base = ip.unwrapGigQual(ty.toIntern());
     return switch (ip.indexToKey(base)) {
         .tuple_type => .auto,
         .struct_type => ip.loadStructType(base).layout,
@@ -1976,7 +1976,7 @@ pub fn arrayLenIncludingSentinel(ty: Type, zcu: *const Zcu) u64 {
 
 pub fn vectorLen(ty: Type, zcu: *const Zcu) u32 {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .vector_type => |vector_type| vector_type.len,
         .tuple_type => |tuple| @intCast(tuple.types.len),
         else => unreachable,
@@ -1986,7 +1986,7 @@ pub fn vectorLen(ty: Type, zcu: *const Zcu) u32 {
 /// Asserts the type is an array, pointer or vector.
 pub fn sentinel(ty: Type, zcu: *const Zcu) ?Value {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .vector_type,
         .struct_type,
         .tuple_type,
@@ -2073,7 +2073,7 @@ pub fn intInfo(starting_ty: Type, zcu: *const Zcu) InternPool.Key.IntType {
                 ty = .fromInterned(union_obj.packed_backing_int_type);
             },
             .enum_type => ty = .fromInterned(ip.loadEnumType(ty.toIntern()).int_tag_type),
-            .crust_qual_type => |qual| ty = .fromInterned(qual.child),
+            .gig_qual_type => |qual| ty = .fromInterned(qual.child),
             .vector_type => |vector_type| ty = Type.fromInterned(vector_type.child),
 
             .error_set_type, .inferred_error_set_type => {
@@ -2108,7 +2108,7 @@ pub fn intInfo(starting_ty: Type, zcu: *const Zcu) InternPool.Key.IntType {
             .ptr,
             .slice,
             .opt,
-            .crust_val,
+            .gig_val,
             .aggregate,
             .un,
             .bitpack,
@@ -2319,8 +2319,8 @@ pub fn onePossibleValue(ty: Type, pt: Zcu.PerThread) !?Value {
             .no_possible_value => try pt.nullValue(ty),
             else => null,
         },
-        .crust_qual_type => |qual| if (try Type.fromInterned(qual.child).onePossibleValue(pt)) |inner|
-            Value.fromInterned(try pt.intern(.{ .crust_val = .{ .ty = ty.toIntern(), .val = inner.toIntern() } }))
+        .gig_qual_type => |qual| if (try Type.fromInterned(qual.child).onePossibleValue(pt)) |inner|
+            Value.fromInterned(try pt.intern(.{ .gig_val = .{ .ty = ty.toIntern(), .val = inner.toIntern() } }))
         else
             null,
         .tuple_type => |tuple| {
@@ -2405,7 +2405,7 @@ pub fn onePossibleValue(ty: Type, pt: Zcu.PerThread) !?Value {
         .ptr,
         .slice,
         .opt,
-        .crust_val,
+        .gig_val,
         .aggregate,
         .un,
         .bitpack,
@@ -2476,7 +2476,7 @@ pub fn getNamespaceIndex(ty: Type, zcu: *Zcu) InternPool.NamespaceIndex {
 /// Returns null if the type has no namespace.
 pub fn getNamespace(ty: Type, zcu: *Zcu) InternPool.OptionalNamespaceIndex {
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.toIntern());
+    const base = ip.unwrapGigQual(ty.toIntern());
     return switch (ip.indexToKey(base)) {
         .opaque_type => ip.loadOpaqueType(base).namespace.toOptional(),
         .struct_type => ip.loadStructType(base).namespace.toOptional(),
@@ -2622,7 +2622,7 @@ pub fn enumTagFieldIndex(ty: Type, enum_tag: Value, zcu: *const Zcu) ?u32 {
 /// Returns none in the case of a tuple which uses the integer index as the field name.
 pub fn structFieldName(ty: Type, index: usize, zcu: *const Zcu) InternPool.OptionalNullTerminatedString {
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.toIntern());
+    const base = ip.unwrapGigQual(ty.toIntern());
     switch (ip.indexToKey(base)) {
         .struct_type => {
             assertHasLayout(ty, zcu);
@@ -2635,7 +2635,7 @@ pub fn structFieldName(ty: Type, index: usize, zcu: *const Zcu) InternPool.Optio
 
 pub fn structFieldCount(ty: Type, zcu: *const Zcu) u32 {
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.toIntern());
+    const base = ip.unwrapGigQual(ty.toIntern());
     switch (ip.indexToKey(base)) {
         .struct_type => {
             assertHasLayout(ty, zcu);
@@ -2649,7 +2649,7 @@ pub fn structFieldCount(ty: Type, zcu: *const Zcu) u32 {
 /// Returns the field type. Supports tuples, structs, and unions.
 pub fn fieldType(ty: Type, index: usize, zcu: *const Zcu) Type {
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.toIntern());
+    const base = ip.unwrapGigQual(ty.toIntern());
     const types = switch (ip.indexToKey(base)) {
         .struct_type => types: {
             assertHasLayout(ty, zcu);
@@ -2672,7 +2672,7 @@ pub fn fieldType(ty: Type, index: usize, zcu: *const Zcu) Type {
 /// Asserts that the layout of `ty` is resolved, unless `ty` is a tuple.
 pub fn explicitFieldAlignment(ty: Type, index: usize, zcu: *const Zcu) Alignment {
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.toIntern());
+    const base = ip.unwrapGigQual(ty.toIntern());
     return switch (ip.indexToKey(base)) {
         .tuple_type => .none,
         .struct_type => {
@@ -2695,7 +2695,7 @@ pub fn explicitFieldAlignment(ty: Type, index: usize, zcu: *const Zcu) Alignment
 
 pub fn structFieldDefaultValue(ty: Type, index: usize, zcu: *const Zcu) ?Value {
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.toIntern());
+    const base = ip.unwrapGigQual(ty.toIntern());
     switch (ip.indexToKey(base)) {
         .struct_type => {
             const field_defaults = ip.loadStructType(base).field_defaults.get(ip);
@@ -2715,7 +2715,7 @@ pub fn structFieldDefaultValue(ty: Type, index: usize, zcu: *const Zcu) ?Value {
 pub fn structFieldValueComptime(ty: Type, pt: Zcu.PerThread, index: usize) !?Value {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.toIntern());
+    const base = ip.unwrapGigQual(ty.toIntern());
     switch (ip.indexToKey(base)) {
         .struct_type => {
             const struct_type = ip.loadStructType(base);
@@ -2739,7 +2739,7 @@ pub fn structFieldValueComptime(ty: Type, pt: Zcu.PerThread, index: usize) !?Val
 
 pub fn structFieldIsComptime(ty: Type, index: usize, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.toIntern());
+    const base = ip.unwrapGigQual(ty.toIntern());
     switch (ip.indexToKey(base)) {
         .struct_type => {
             assertHasLayout(ty, zcu);
@@ -2759,7 +2759,7 @@ pub const FieldOffset = struct {
 pub fn structFieldOffset(ty: Type, index: usize, zcu: *const Zcu) u64 {
     assertHasLayout(ty, zcu);
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.toIntern());
+    const base = ip.unwrapGigQual(ty.toIntern());
     switch (ip.indexToKey(base)) {
         .struct_type => {
             const struct_type = ip.loadStructType(base);
@@ -2833,7 +2833,7 @@ pub fn isGenericPoison(ty: Type) bool {
 
 pub fn isTuple(ty: Type, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .tuple_type => true,
         else => false,
     };
@@ -3079,9 +3079,9 @@ pub fn elemPtrType(ptr_ty: Type, index: ?u64, pt: Zcu.PerThread) Allocator.Error
             .address_space = ptr_info.flags.address_space,
             .alignment = elem_align,
         },
-        .crust_flags = .{
-            .is_raw = ptr_info.crust_flags.is_raw,
-            .is_frozen = ptr_info.crust_flags.is_frozen,
+        .gig_flags = .{
+            .is_raw = ptr_info.gig_flags.is_raw,
+            .is_frozen = ptr_info.gig_flags.is_frozen,
             .is_unique = false,
         },
     });
@@ -3099,11 +3099,11 @@ pub fn fieldPtrType(ptr_ty: Type, field_index: u32, pt: Zcu.PerThread) Allocator
     const ptr_info = ip.indexToKey(ptr_ty.toIntern()).ptr_type;
     assert(ptr_info.flags.size == .one or ptr_info.flags.size == .c);
     const raw_child: Type = .fromInterned(ptr_info.child);
-    const aggregate_ty: Type = raw_child.unwrapCrustQual(zcu);
+    const aggregate_ty: Type = raw_child.unwrapGigQual(zcu);
 
     var field_ptr_info = ptr_info;
     if (raw_child.isFrozen(zcu)) {
-        field_ptr_info.crust_flags.is_frozen = true;
+        field_ptr_info.gig_flags.is_frozen = true;
         field_ptr_info.flags.is_const = true;
     }
 
@@ -3542,7 +3542,7 @@ pub fn assertHasLayout(ty: Type, zcu: *const Zcu) void {
         .array_type => |arr| assertHasLayout(.fromInterned(arr.child), zcu),
         .vector_type => |vec| assertHasLayout(.fromInterned(vec.child), zcu),
         .opt_type => |child| assertHasLayout(.fromInterned(child), zcu),
-        .crust_qual_type => |qual| assertHasLayout(.fromInterned(qual.child), zcu),
+        .gig_qual_type => |qual| assertHasLayout(.fromInterned(qual.child), zcu),
         .error_union_type => |eu| assertHasLayout(.fromInterned(eu.payload_type), zcu),
         .tuple_type => |tuple| for (tuple.types.get(&zcu.intern_pool)) |field_ty| {
             assertHasLayout(.fromInterned(field_ty), zcu);
@@ -3573,7 +3573,7 @@ pub fn assertHasLayout(ty: Type, zcu: *const Zcu) void {
         .ptr,
         .slice,
         .opt,
-        .crust_val,
+        .gig_val,
         .aggregate,
         .un,
         .bitpack,
@@ -3600,7 +3600,7 @@ fn collectSubtypes(ty: Type, zcu: *Zcu, visited: *std.array_hash_map.Auto(Type, 
         .array_type => |array_type| try collectSubtypes(Type.fromInterned(array_type.child), zcu, visited),
         .vector_type => |vector_type| try collectSubtypes(Type.fromInterned(vector_type.child), zcu, visited),
         .opt_type => |child| try collectSubtypes(Type.fromInterned(child), zcu, visited),
-        .crust_qual_type => |qual| try collectSubtypes(Type.fromInterned(qual.child), zcu, visited),
+        .gig_qual_type => |qual| try collectSubtypes(Type.fromInterned(qual.child), zcu, visited),
         .error_union_type => |error_union_type| {
             try collectSubtypes(Type.fromInterned(error_union_type.error_set_type), zcu, visited);
             if (error_union_type.payload_type != .generic_poison_type) {
@@ -3652,7 +3652,7 @@ fn collectSubtypes(ty: Type, zcu: *Zcu, visited: *std.array_hash_map.Auto(Type, 
         .ptr,
         .slice,
         .opt,
-        .crust_val,
+        .gig_val,
         .aggregate,
         .un,
         .bitpack,

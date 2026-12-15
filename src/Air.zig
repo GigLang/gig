@@ -1033,34 +1033,34 @@ pub const Inst = struct {
         /// See `unwrapCompilerRtCall` for a way to load this tag's data.
         legalize_compiler_rt_call,
 
-        // Crust pre-lowered safety/concurrency markers emitted by Sema, verified by
-        // `Crust/Check.zig`, and lowered/stripped by `Crust/Lower.zig` before
+        // Gig pre-lowered safety/concurrency markers emitted by Sema, verified by
+        // `Gig/Check.zig`, and lowered/stripped by `Gig/Lower.zig` before
         // `Air.Legalize`, `Air.Liveness`, and backend codegen.
 
         /// Explicit affine ownership transfer (`move expr`).
         /// Uses `ty_op` (`ty` = result type, `operand` = source ref).
-        crust_move,
+        gig_move,
         /// Deep immutability transition (`freeze(move expr)`).
         /// Uses `ty_op` (`ty` = `frozen T`, `operand` = source ref).
-        crust_freeze,
+        gig_freeze,
         /// Named lexical region entry (`region name { ... }`).
         /// Uses `ty_pl` (`ty` = `std.lang.Region`, `payload` = `region_id: u32`).
-        crust_region_begin,
+        gig_region_begin,
         /// Named lexical region exit (emitted on every exit path in LIFO order).
         /// Uses `pl_op` (`operand` = region handle ref or `.none`, `payload` = `region_id: u32`).
-        crust_region_end,
+        gig_region_end,
         /// Structured concurrency scope entry (`scope { ... }`).
         /// Uses `pl_op` (`operand` = optional io ref or `.none`, `payload` = `scope_id: u32`).
-        crust_scope_begin,
+        gig_scope_begin,
         /// Structured concurrency scope exit barrier (cancels unjoined children and drains all).
         /// Uses `pl_op` (`operand` = `.none`, `payload` = `scope_id: u32`).
-        crust_scope_end,
+        gig_scope_end,
         /// Structured concurrency task spawn (`spawn callee(args...)`).
-        /// Uses `ty_pl` (`ty` = task handle type, `payload` = extra index to `Air.CrustSpawn`).
-        crust_spawn,
+        /// Uses `ty_pl` (`ty` = task handle type, `payload` = extra index to `Air.GigSpawn`).
+        gig_spawn,
         /// Structured concurrency task join (`join task`).
         /// Uses `ty_op` (`ty` = task result type, `operand` = task handle ref).
-        crust_join,
+        gig_join,
 
         pub fn fromCmpOp(op: std.math.CompareOperator, optimized: bool) Tag {
             switch (op) {
@@ -1481,7 +1481,7 @@ pub const Bin = struct {
 };
 
 /// Trailing: `args_len` `Air.Inst.Ref` elements.
-pub const CrustSpawn = struct {
+pub const GigSpawn = struct {
     scope_id: u32,
     callee: Inst.Ref,
     args_len: u32,
@@ -1854,9 +1854,9 @@ pub fn typeOfIndex(air: *const Air, inst: Air.Inst.Index, ip: *const InternPool)
         .set_err_return_trace,
         .c_va_end,
         .legalize_vec_store_elem,
-        .crust_region_end,
-        .crust_scope_begin,
-        .crust_scope_end,
+        .gig_region_end,
+        .gig_scope_begin,
+        .gig_scope_end,
         => return .void,
 
         .slice_len,
@@ -1914,13 +1914,13 @@ pub fn typeOfIndex(air: *const Air, inst: Air.Inst.Index, ip: *const InternPool)
 
         .legalize_compiler_rt_call => return datas[@backingInt(inst)].legalize_compiler_rt_call.func.returnType(),
 
-        .crust_move,
-        .crust_freeze,
-        .crust_join,
+        .gig_move,
+        .gig_freeze,
+        .gig_join,
         => return datas[@backingInt(inst)].ty_op.ty,
 
-        .crust_region_begin,
-        .crust_spawn,
+        .gig_region_begin,
+        .gig_spawn,
         => return datas[@backingInt(inst)].ty_pl.ty,
 
         .inferred_alloc => unreachable,
@@ -2078,14 +2078,14 @@ pub fn mustLower(air: Air, inst: Air.Inst.Index, ip: *const InternPool) bool {
         .alloc,
         .inferred_alloc,
         .inferred_alloc_comptime,
-        .crust_move,
-        .crust_freeze,
-        .crust_region_begin,
-        .crust_region_end,
-        .crust_scope_begin,
-        .crust_scope_end,
-        .crust_spawn,
-        .crust_join,
+        .gig_move,
+        .gig_freeze,
+        .gig_region_begin,
+        .gig_region_end,
+        .gig_scope_begin,
+        .gig_scope_end,
+        .gig_spawn,
+        .gig_join,
         .ret_ptr,
         .bit_and,
         .bit_or,

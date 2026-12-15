@@ -2189,43 +2189,43 @@ pub const Inst = struct {
         float_op_result_ty,
         /// `unique T` affine uniqueness type qualifier.
         /// `operand` is payload index to `UnNode`.
-        crust_unique_type,
+        gig_unique_type,
         /// `frozen T` deep immutability type qualifier.
         /// `operand` is payload index to `UnNode`.
-        crust_frozen_type,
+        gig_frozen_type,
         /// `move expr` affine ownership transfer expression.
         /// `operand` is payload index to `UnNode`.
-        crust_move,
+        gig_move,
         /// `freeze(expr)` deep immutability transition expression.
         /// `operand` is payload index to `UnNode`.
-        crust_freeze,
+        gig_freeze,
         /// `with(target, updates)` pure functional unique value update expression (FBIP).
         /// `operand` is payload index to `BinNode` (`lhs` = target, `rhs` = updates).
-        crust_unique_update,
+        gig_unique_update,
         /// `unsafe { ... }` explicit unsafe boundary block.
-        /// `operand` is payload index to `CrustUnsafeBlock` (trailing: `body_len` instructions).
-        crust_unsafe_block,
+        /// `operand` is payload index to `GigUnsafeBlock` (trailing: `body_len` instructions).
+        gig_unsafe_block,
         /// `region name { ... }` entry marker producing a `RegionHandle`.
-        /// `small` is `region_id: u16`. `operand` is payload index to `CrustRegionBegin`.
-        crust_region_begin,
+        /// `small` is `region_id: u16`. `operand` is payload index to `GigRegionBegin`.
+        gig_region_begin,
         /// `region name { ... }` exit marker (emitted via LIFO defer on every exit path).
         /// `small` is `region_id: u16`. `operand` is `src_node: Ast.Node.Offset`.
-        crust_region_end,
+        gig_region_end,
         /// `scope { ... }` / `scope(io) { ... }` entry marker.
         /// `small` is `scope_id: u16`. `operand` is payload index to `UnNode` (optional io ref or `.none`).
-        crust_scope_begin,
+        gig_scope_begin,
         /// `scope { ... }` exit barrier (cancels unjoined children and drains all tasks).
         /// `small` is `scope_id: u16`. `operand` is `src_node: Ast.Node.Offset`.
-        crust_scope_end,
+        gig_scope_end,
         /// `spawn callee(args...)` structured concurrency task launch.
-        /// `small` is `scope_id: u16`. `operand` is payload index to `CrustSpawn`.
-        crust_spawn,
+        /// `small` is `scope_id: u16`. `operand` is payload index to `GigSpawn`.
+        gig_spawn,
         /// `join task` structured concurrency task join.
         /// `operand` is payload index to `UnNode`.
-        crust_join,
+        gig_join,
         /// User-written `undefined` literal (gated behind `unsafe` in Sema).
         /// `operand` is `src_node: Ast.Node.Offset`.
-        crust_undef,
+        gig_undef,
 
         pub const InstData = struct {
             opcode: Extended,
@@ -3297,18 +3297,18 @@ pub const Inst = struct {
     };
 
     /// Trailing: `body_len` ZIR `Inst.Index`es.
-    pub const CrustUnsafeBlock = struct {
+    pub const GigUnsafeBlock = struct {
         node: Ast.Node.Offset,
         body_len: u32,
     };
 
-    pub const CrustRegionBegin = struct {
+    pub const GigRegionBegin = struct {
         node: Ast.Node.Offset,
         name: NullTerminatedString,
     };
 
     /// Trailing: `args_len` ZIR `Inst.Ref`s.
-    pub const CrustSpawn = struct {
+    pub const GigSpawn = struct {
         node: Ast.Node.Offset,
         callee: Ref,
         args_len: u32,
@@ -4501,22 +4501,22 @@ fn findTrackableInner(
                 .astgen_error,
                 .float_op_result_ty,
                 .round_op_ty,
-                .crust_unique_type,
-                .crust_frozen_type,
-                .crust_move,
-                .crust_freeze,
-                .crust_unique_update,
-                .crust_region_begin,
-                .crust_region_end,
-                .crust_scope_begin,
-                .crust_scope_end,
-                .crust_spawn,
-                .crust_join,
-                .crust_undef,
+                .gig_unique_type,
+                .gig_frozen_type,
+                .gig_move,
+                .gig_freeze,
+                .gig_unique_update,
+                .gig_region_begin,
+                .gig_region_end,
+                .gig_scope_begin,
+                .gig_scope_end,
+                .gig_spawn,
+                .gig_join,
+                .gig_undef,
                 => return,
 
-                .crust_unsafe_block => {
-                    const extra = zir.extraData(Zir.Inst.CrustUnsafeBlock, extended.operand);
+                .gig_unsafe_block => {
+                    const extra = zir.extraData(Zir.Inst.GigUnsafeBlock, extended.operand);
                     const body = zir.bodySlice(extra.end, extra.data.body_len);
                     try zir.findTrackableBody(gpa, contents, defers, body);
                 },

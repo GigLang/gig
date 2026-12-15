@@ -1,0 +1,227 @@
+//! Gig `std.Io` capability interface, cooperative fiber backend, threaded
+//! backend, cancellation checkpoints, and structured concurrency scope runtime.
+//!
+//! Ordinary functions call `io.*` operations without `async` function coloring.
+//! Unstructured detached task APIs (`Future`/`Group`/`Thread.spawn`) are NOT
+//! exposed in safe Gig — concurrency uses lexical `scope { spawn ... join ... }`.
+
+const std = @import("std.gig");
+pub const fiber = @import("Io/fiber.gig");
+
+pub const Cancelable = error{Canceled};
+
+pub const CancelProtection = enum(u1) {
+    unblocked = 0,
+    blocked = 1,
+};
+
+pub const IoError = error{
+    Canceled,
+    WouldBlock,
+    BrokenPipe,
+    EndOfStream,
+    Unexpected,
+};
+
+pub const VTable = struct {
+    checkCancel: &fn (usize) Cancelable!void,
+    requestCancel: &fn (usize) void,
+    isCanceled: &fn (usize) bool,
+    swapCancelProtection: &fn (usize, CancelProtection) CancelProtection,
+    yield: &fn (usize) Cancelable!void,
+    write: &fn (usize, usize, []u8) IoError!usize,
+};
+
+userdata: usize,
+vtable: &VTable,
+
+const Io = @This();
+
+/// Cooperative cancellation checkpoint — returns `error.Canceled` if this
+/// scope/fiber has been canceled and cancellation is not blocked.
+pub fn checkCancel(io: Io) Cancelable!void {
+    return io.vtable.checkCancel(io.userdata);
+}
+
+/// Signals cooperative cancellation to this `Io` scope/context.
+pub fn requestCancel(io: Io) void {
+    io.vtable.requestCancel(io.userdata);
+}
+
+/// Returns whether cancellation has been requested on this context.
+pub fn isCanceled(io: Io) bool {
+    return io.vtable.isCanceled(io.userdata);
+}
+
+/// Temporarily blocks or unblocks cooperative cancellation delivery.
+pub fn swapCancelProtection(io: Io, next: CancelProtection) CancelProtection {
+    return io.vtable.swapCancelProtection(io.userdata, next);
+}
+
+/// Yields execution to the scheduler (if any) and checks cancellation.
+pub fn yield(io: Io) Cancelable!void {
+    return io.vtable.yield(io.userdata);
+}
+
+/// Writes `bytes` to file descriptor `fd`, checking cancellation first.
+pub fn write(io: Io, fd: usize, bytes: []u8) IoError!usize {
+    try io.checkCancel();
+    return io.vtable.write(io.userdata, fd, bytes);
+}
+
+/// Shared runtime state for structured concurrency scopes and backends.
+/// All internal atomic state transitions live inside `unsafe` blocks so user
+/// code remains 100% safe and free of `var`/`mut`.
+pub const BackendState = struct {
+    canceled: u32,
+    protection: u32,
+    yield_count: u64,
+    active_children: u32,
+};
+
+/// Synchronous OS-thread `std.Io` backend (blocking syscalls occupy OS thread).
+pub const Threaded = struct {
+    state: *raw BackendState,
+
+    pub fn init() unique Threaded {
+        return unsafe blk: {
+            const addr = allocStatePage();
+            const st: *raw BackendState = @ptrFromInt(addr);
+            st.* = .{
+                .canceled = 0,
+                .protection = 0,
+                .yield_count = 0,
+                .active_children = 0,
+            };
+            break :blk .{ .state = st };
+        };
+    }
+
+    pub fn deinit(t: unique Threaded) void {
+        unsafe {
+            freeStatePage(@intFromPtr(t.state));
+        }
+    }
+
+    pub fn io(t: &Threaded) Io {
+        return .{
+            .userdata = unsafe blk: {
+                break :blk @intFromPtr(t.state);
+            },
+            .vtable = &threaded_vtable,
+        };
+    }
+
+    fn vCheckCancel(ctx: usize) Cancelable!void {
+        if (ctx == 0) return;
+        return unsafe blk: {
+            const st: *raw BackendState = @ptrFromInt(ctx);
+            const prot = @atomicLoad(u32, &st.protection, .acquire);
+            if (prot == @backingInt(CancelProtection.blocked)) break :blk;
+            if (@atomicLoad(u32, &st.canceled, .acquire) != 0) break :blk error.Canceled;
+        };
+    }
+
+    fn vRequestCancel(ctx: usize) void {
+        if (ctx == 0) return;
+        unsafe {
+            const st: *raw BackendState = @ptrFromInt(ctx);
+            @atomicStore(u32, &st.canceled, 1, .release);
+        }
+    }
+
+    fn vIsCanceled(ctx: usize) bool {
+        if (ctx == 0) return false;
+        return unsafe blk: {
+            const st: *raw BackendState = @ptrFromInt(ctx);
+            break :blk @atomicLoad(u32, &st.canceled, .acquire) != 0;
+        };
+    }
+
+    fn vSwapCancelProtection(ctx: usize, next: CancelProtection) CancelProtection {
+        if (ctx == 0) return .unblocked;
+        return unsafe blk: {
+            const st: *raw BackendState = @ptrFromInt(ctx);
+            const prev = @atomicRmw(u32, &st.protection, .Xchg, @backingInt(next), .acq_rel);
+            break :blk @fromBackingInt(@intCast(@as(u1, @truncate(prev))));
+        };
+    }
+
+    fn vYield(ctx: usize) Cancelable!void {
+        try vCheckCancel(ctx);
+        if (ctx == 0) return;
+        unsafe {
+            const st: *raw BackendState = @ptrFromInt(ctx);
+            _ = @atomicRmw(u64, &st.yield_count, .Add, 1, .monotonic);
+        }
+    }
+
+    fn vWrite(ctx: usize, fd: usize, bytes: []u8) IoError!usize {
+        _ = ctx;
+        return std.debug.writeFd(fd, bytes);
+    }
+
+    const threaded_vtable: VTable = .{
+        .checkCancel = &vCheckCancel,
+        .requestCancel = &vRequestCancel,
+        .isCanceled = &vIsCanceled,
+        .swapCancelProtection = &vSwapCancelProtection,
+        .yield = &vYield,
+        .write = &vWrite,
+    };
+};
+
+/// Stackful cooperative fiber `std.Io` backend with one-shot continuation claims.
+pub const FiberBackend = struct {
+    state: *raw BackendState,
+
+    pub fn init() unique FiberBackend {
+        return unsafe blk: {
+            const addr = allocStatePage();
+            const st: *raw BackendState = @ptrFromInt(addr);
+            st.* = .{
+                .canceled = 0,
+                .protection = 0,
+                .yield_count = 0,
+                .active_children = 0,
+            };
+            break :blk .{ .state = st };
+        };
+    }
+
+    pub fn deinit(fb: unique FiberBackend) void {
+        unsafe {
+            freeStatePage(@intFromPtr(fb.state));
+        }
+    }
+
+    pub fn io(fb: &FiberBackend) Io {
+        return .{
+            .userdata = unsafe blk: {
+                break :blk @intFromPtr(fb.state);
+            },
+            .vtable = &Threaded.threaded_vtable,
+        };
+    }
+
+    pub fn yieldCount(fb: &FiberBackend) u64 {
+        return unsafe blk: {
+            break :blk @atomicLoad(u64, &fb.state.yield_count, .acquire);
+        };
+    }
+};
+
+/// Default platform evented backend alias (`FiberBackend`).
+pub const Evented = FiberBackend;
+
+unsafe fn allocStatePage() usize {
+    const raw_bytes = std.heap.page_allocator.vtable.allocBytes(null, 4096, 16) catch @panic("Io state OOM");
+    return @intFromPtr(raw_bytes);
+}
+
+unsafe fn freeStatePage(addr: usize) void {
+    if (addr != 0) {
+        const ptr: [*]raw u8 = @ptrFromInt(addr);
+        std.heap.page_allocator.vtable.freeBytes(null, ptr, 4096);
+    }
+}

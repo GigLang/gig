@@ -18,8 +18,8 @@ const ZonGen = frontend.ZonGen;
 const Io = std.Io;
 
 const Air = @import("../Air.zig");
-const CrustCheck = @import("../Crust/Check.zig");
-const CrustLower = @import("../Crust/Lower.zig");
+const GigCheck = @import("../Gig/Check.zig");
+const GigLower = @import("../Gig/Lower.zig");
 const Builtin = @import("../Builtin.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
@@ -491,8 +491,8 @@ pub fn updateFile(
 
     const hex_digest: Cache.HexDigest = d: {
         var h: Cache.HashHelper = .{};
-        // Include Crust ZIR magic and compiler version so legacy Zig ZIR caches are never loaded.
-        h.addBytes("crust-zir-v1");
+        // Include Gig ZIR magic and compiler version so legacy Zig ZIR caches are never loaded.
+        h.addBytes("gig-zir-v1");
         file.path.addToHasher(&h.hasher);
         h.addBytes(build_options.version);
         h.add(builtin.zig_backend);
@@ -2399,7 +2399,7 @@ pub fn discoverImport(
     const io = comp.io;
     const gpa = comp.gpa;
 
-    if (!mem.endsWith(u8, import_string, ".crust") and !mem.endsWith(u8, import_string, ".zon")) {
+    if (!mem.endsWith(u8, import_string, ".gig") and !mem.endsWith(u8, import_string, ".zon")) {
         return .module;
     }
 
@@ -2485,7 +2485,7 @@ pub fn doImport(
             };
         }
     }
-    if (!std.mem.endsWith(u8, import_string, ".crust") and
+    if (!std.mem.endsWith(u8, import_string, ".gig") and
         !std.mem.endsWith(u8, import_string, ".zon"))
     {
         return error.ModuleNotFound;
@@ -2799,7 +2799,7 @@ fn updateBuiltinModule(pt: Zcu.PerThread, opts: Builtin) Allocator.Error!struct 
     const mod: *Module = try .createBuiltin(comp.arena, opts, comp.dirs);
     assert(std.mem.eql(u8, &mod.getBuiltinOptions(comp.config).hash(), gop.key_ptr)); // builtin is its own builtin
 
-    const path = try mod.root.join(gpa, comp.dirs, "builtin.crust");
+    const path = try mod.root.join(gpa, comp.dirs, "builtin.gig");
     errdefer path.deinit(gpa);
 
     const file_gop = try zcu.import_table.getOrPutAdapted(gpa, path, Zcu.ImportTableAdapter{ .zcu = zcu });
@@ -2823,7 +2823,7 @@ fn updateBuiltinModule(pt: Zcu.PerThread, opts: Builtin) Allocator.Error!struct 
         .zir = null,
         .zoir = null,
         .mod = mod,
-        .sub_file_path = "builtin.crust",
+        .sub_file_path = "builtin.gig",
         .module_changed = false,
         .prev_zir = null,
         .zoir_invalidated = false,
@@ -3528,16 +3528,16 @@ fn analyzeFuncBodyInner(
     sema.air_extra.appendSliceAssumeCapacity(@ptrCast(inner_block.instructions.items));
     sema.air_extra.items[@backingInt(Air.ExtraIndex.main_block)] = main_block_index;
 
-    // Run Crust post-Sema ownership, borrow, freeze, region, structured-concurrency,
-    // and guaranteed tail-call verification, then lower/strip Crust markers before codegen.
-    CrustCheck.run(pt, &sema, &inner_block, func_index, .{
+    // Run Gig post-Sema ownership, borrow, freeze, region, structured-concurrency,
+    // and guaranteed tail-call verification, then lower/strip Gig markers before codegen.
+    GigCheck.run(pt, &sema, &inner_block, func_index, .{
         .instructions = sema.air_instructions.slice(),
         .extra = sema.air_extra,
     }) catch |err| switch (err) {
         error.ComptimeReturn, error.ComptimeBreak => unreachable,
         else => |e| return e,
     };
-    CrustLower.run(pt, &sema, &inner_block, func_index) catch |err| switch (err) {
+    GigLower.run(pt, &sema, &inner_block, func_index) catch |err| switch (err) {
         error.ComptimeReturn, error.ComptimeBreak => unreachable,
         else => |e| return e,
     };

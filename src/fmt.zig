@@ -9,9 +9,9 @@ const Color = std.zig.Color;
 const fatal = std.process.fatal;
 
 const usage_fmt =
-    \\Usage: crust fmt [file]...
+    \\Usage: gig fmt [file]...
     \\
-    \\   Formats the input .crust/.zon files and modifies them in-place.
+    \\   Formats the input .gig/.zon files and modifies them in-place.
     \\   Arguments can be files or directories, which are searched
     \\   recursively.
     \\
@@ -21,7 +21,7 @@ const usage_fmt =
     \\  --stdin                Format code from stdin; output to stdout
     \\  --check                List non-conforming files and exit with an error
     \\                         if the list is non-empty
-    \\  --ast-check            Run crust ast-check on every file
+    \\  --ast-check            Run gig ast-check on every file
     \\  --exclude [file]       Exclude file or directory from formatting
     \\  --zon                  Treat all input files as ZON, regardless of file extension
     \\  --complexity           Print a complexity report for each file as well as total
@@ -255,7 +255,7 @@ fn fmtPathDir(
 
         if (mem.startsWith(u8, entry.name, ".")) continue;
 
-        if (is_dir or entry.kind == .file and (mem.endsWith(u8, entry.name, ".crust") or mem.endsWith(u8, entry.name, ".zon"))) {
+        if (is_dir or entry.kind == .file and (mem.endsWith(u8, entry.name, ".gig") or mem.endsWith(u8, entry.name, ".zon"))) {
             const full_path = try fs.path.join(fmt.gpa, &[_][]const u8{ file_path, entry.name });
             defer fmt.gpa.free(full_path);
 
@@ -310,7 +310,7 @@ fn fmtPathFile(
     const mode: frontend.Ast.Mode = mode: {
         if (fmt.force_zon) break :mode .zon;
         if (mem.endsWith(u8, sub_path, ".zig")) {
-            std.log.err("{s}: '.zig' files are not supported by Crust; use '.crust'", .{file_path});
+            std.log.err("{s}: '.zig' files are not supported by Gig; use '.gig'", .{file_path});
             fmt.any_error = true;
             return;
         }

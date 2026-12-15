@@ -571,11 +571,11 @@ const Writer = struct {
             .reify_tuple,
             .reify_pointer_sentinel_ty,
             .round_op_ty,
-            .crust_unique_type,
-            .crust_frozen_type,
-            .crust_move,
-            .crust_freeze,
-            .crust_join,
+            .gig_unique_type,
+            .gig_frozen_type,
+            .gig_move,
+            .gig_freeze,
+            .gig_join,
             => {
                 const inst_data = self.code.extraData(Zir.Inst.UnNode, extended.operand).data;
                 try self.writeInstRef(stream, inst_data.operand);
@@ -583,21 +583,21 @@ const Writer = struct {
                 try self.writeSrcNode(stream, inst_data.node);
             },
 
-            .crust_region_end,
-            .crust_scope_end,
-            .crust_undef,
+            .gig_region_end,
+            .gig_scope_end,
+            .gig_undef,
             => {
                 try stream.print("id={d})) ", .{extended.small});
                 try self.writeSrcNode(stream, @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand)))));
             },
 
-            .crust_region_begin => {
-                const extra = self.code.extraData(Zir.Inst.CrustRegionBegin, extended.operand).data;
+            .gig_region_begin => {
+                const extra = self.code.extraData(Zir.Inst.GigRegionBegin, extended.operand).data;
                 try stream.print("id={d}, name={q})) ", .{ extended.small, self.code.nullTerminatedString(extra.name) });
                 try self.writeSrcNode(stream, extra.node);
             },
 
-            .crust_scope_begin => {
+            .gig_scope_begin => {
                 const extra = self.code.extraData(Zir.Inst.UnNode, extended.operand).data;
                 try stream.print("id={d}, io=", .{extended.small});
                 try self.writeInstRef(stream, extra.operand);
@@ -605,8 +605,8 @@ const Writer = struct {
                 try self.writeSrcNode(stream, extra.node);
             },
 
-            .crust_unsafe_block => {
-                const extra = self.code.extraData(Zir.Inst.CrustUnsafeBlock, extended.operand);
+            .gig_unsafe_block => {
+                const extra = self.code.extraData(Zir.Inst.GigUnsafeBlock, extended.operand);
                 const body = self.code.bodySlice(extra.end, extra.data.body_len);
                 try stream.writeAll("{\n");
                 try self.writeBracedBody(stream, body);
@@ -614,8 +614,8 @@ const Writer = struct {
                 try self.writeSrcNode(stream, extra.data.node);
             },
 
-            .crust_spawn => {
-                const extra = self.code.extraData(Zir.Inst.CrustSpawn, extended.operand);
+            .gig_spawn => {
+                const extra = self.code.extraData(Zir.Inst.GigSpawn, extended.operand);
                 try stream.print("scope={d}, ", .{extended.small});
                 try self.writeInstRef(stream, extra.data.callee);
                 const args = self.code.extra[extra.end..][0..extra.data.args_len];
@@ -633,7 +633,7 @@ const Writer = struct {
             .prefetch,
             .c_va_arg,
             .reify_enum_value_slice_ty,
-            .crust_unique_update,
+            .gig_unique_update,
             => {
                 const inst_data = self.code.extraData(Zir.Inst.BinNode, extended.operand).data;
                 try self.writeInstRef(stream, inst_data.lhs);

@@ -79,10 +79,10 @@ pub const MutableValue = union(enum) {
                     interned_elem.* = (try mut_elem.intern(pt, arena)).toIntern();
                 }
                 const ip = &zcu.intern_pool;
-                const base_ty = ip.unwrapCrustQual(a.ty);
+                const base_ty = ip.unwrapGigQual(a.ty);
                 const agg = try pt.aggregateValue(.fromInterned(base_ty), elems);
                 if (base_ty != a.ty) {
-                    return Value.fromInterned(try pt.intern(.{ .crust_val = .{
+                    return Value.fromInterned(try pt.intern(.{ .gig_val = .{
                         .ty = a.ty,
                         .val = agg.toIntern(),
                     } }));

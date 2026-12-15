@@ -354,19 +354,19 @@ const Writer = struct {
             .work_group_id,
             => try w.writeWorkDimension(s, inst),
 
-            .crust_move,
-            .crust_freeze,
-            .crust_join,
+            .gig_move,
+            .gig_freeze,
+            .gig_join,
             => try w.writeTyOp(s, inst),
 
-            .crust_region_begin => {
+            .gig_region_begin => {
                 const ty_pl = w.air.instructions.items(.data)[@backingInt(inst)].ty_pl;
                 try w.writeType(s, ty_pl.ty);
                 try s.print(", region={d}", .{ty_pl.payload});
             },
-            .crust_region_end,
-            .crust_scope_begin,
-            .crust_scope_end,
+            .gig_region_end,
+            .gig_scope_begin,
+            .gig_scope_end,
             => {
                 const pl_op = w.air.instructions.items(.data)[@backingInt(inst)].pl_op;
                 try s.print("id={d}", .{pl_op.payload});
@@ -375,9 +375,9 @@ const Writer = struct {
                     try w.writeOperand(s, inst, 0, pl_op.operand);
                 }
             },
-            .crust_spawn => {
+            .gig_spawn => {
                 const ty_pl = w.air.instructions.items(.data)[@backingInt(inst)].ty_pl;
-                const extra = w.air.extraData(Air.CrustSpawn, ty_pl.payload);
+                const extra = w.air.extraData(Air.GigSpawn, ty_pl.payload);
                 try w.writeType(s, ty_pl.ty);
                 try s.print(", scope={d}, ", .{extra.data.scope_id});
                 try w.writeOperand(s, inst, 0, extra.data.callee);

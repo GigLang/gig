@@ -1,30 +1,30 @@
-# Crust Implementation Plan
+# Gig Implementation Plan
 
 > **Base snapshot:** Zig `0.17.1` release commit (`be248cc1fdc3cc654f9ec8ba68514bcb93b204fe`), initialized as a standalone root commit with no upstream remote or inherited git history.
-> **Design policy:** Crust is a **new language**. There is **no backward compatibility** with traditional unsafe Zig, no legacy `.zig` compatibility mode, and no ability to compile unguarded unsafe Zig code.
+> **Design policy:** Gig is a **new language**. There is **no backward compatibility** with traditional unsafe Zig, no legacy `.zig` compatibility mode, and no ability to compile unguarded unsafe Zig code.
 
 ---
 
 ## 1. Vision & Non-Negotiable Language Invariants
 
-Crust keeps Zig's native compilation, explicit allocators, `comptime` metaprogramming/reflection, guaranteed tail calls, and C interoperability (behind `unsafe`), with **no garbage collector, no virtual machine, and no mandatory scheduler**. It replaces Zig's permissive aliasing, mutable variables, and manual lifetime model with compile-time verified safety:
+Gig keeps Zig's native compilation, explicit allocators, `comptime` metaprogramming/reflection, guaranteed tail calls, and C interoperability (behind `unsafe`), with **no garbage collector, no virtual machine, and no mandatory scheduler**. It replaces Zig's permissive aliasing, mutable variables, and manual lifetime model with compile-time verified safety:
 
 1. **Central Concurrency-Lifetime Rule:** A spawned task must finish before any memory it borrows can be reclaimed—even when a function suspends deep inside a synchronous call chain.
 2. **Lexical Regions (Implicit + Named):** Every lexical scope defines an implicit lifetime. Temporary allocations default to the innermost scope and may be stack-allocated or eliminated without requiring an arena per block. Optional named regions (`region name { ... }`) allocate into an outer scope (`connection.dupe(...)`). Any reference escaping its backing region is a compile error.
 3. **Destination Passing & Borrowed Results:**
    - **Owned results** are constructed directly into caller-supplied storage via destination passing (building on Zig's existing RLS / `ret_ptr` / `sret` machinery).
    - **Borrowed results** remain tied to their source region. When multiple borrowed inputs with nested lifetimes are possible return sources, the compiler infers the shorter lifetime by default, supports optional explicit region-relation annotations for precision, and rejects any escape it cannot prove safe.
-4. **Zero Mutable Variables & Deep Immutability (`freeze`):** **Every binding is immutable (`const` only).** Neither `var` nor `mut` exists in Crust—there is no variable reassignment and no mutable borrowing. `freeze(move raw)` consumes a uniquely owned value and removes write access to **all transitively reachable data**. Any surviving alias makes `freeze` a compile error. Frozen values can be safely shared across concurrent fibers without synchronization.
+4. **Zero Mutable Variables & Deep Immutability (`freeze`):** **Every binding is immutable (`const` only).** Neither `var` nor `mut` exists in Gig—there is no variable reassignment and no mutable borrowing. `freeze(move raw)` consumes a uniquely owned value and removes write access to **all transitively reachable data**. Any surviving alias makes `freeze` a compile error. Frozen values can be safely shared across concurrent fibers without synchronization.
 5. **Pure Affine Uniqueness (Functional-But-In-Place):** Moving a buffer, socket, continuation, or `unique T` value consumes the old handle (use-after-move is a compile error). In-place updates work strictly via **consume-and-return** on `unique T` values: because uniqueness proves alias count is 1 with zero live borrows, the compiler updates the underlying buffer/struct/handle **in place with no copy**. Shared borrows (`&T` / `[]T`) are strictly immutable; any live shared borrow prevents moving, consuming, updating, freezing, reallocating, or destroying the value until the borrow ends.
 6. **Structured Concurrency (`scope`, `spawn`, `join`):** Every child task belongs to a lexically enclosing `scope` that cancels unjoined children and waits for all children to complete on **every** exit path (normal exit, `try` error propagation, early `return`/`break`, or parent cancellation) before releasing borrowed memory or running outer cleanups.
-7. **Guaranteed Tail Recursion (Stateful Loops Without `var`):** Because Crust has no mutable variables, explicitly marked tail calls (`@call(.always_tail, ...)` or dedicated tail-call syntax) are the primary mechanism for stateful loops—threading updated values and `unique` handles as arguments with guaranteed $O(1)$ stack reuse and in-place storage reuse. Tail calls must reuse stack space or fail compilation, and cannot bypass active `scope` joins, pending post-call cleanups, or local borrows.
+7. **Guaranteed Tail Recursion (Stateful Loops Without `var`):** Because Gig has no mutable variables, explicitly marked tail calls (`@call(.always_tail, ...)` or dedicated tail-call syntax) are the primary mechanism for stateful loops—threading updated values and `unique` handles as arguments with guaranteed $O(1)$ stack reuse and in-place storage reuse. Tail calls must reuse stack space or fail compilation, and cannot bypass active `scope` joins, pending post-call cleanups, or local borrows.
 8. **Stackful `std.Io` & One-Shot Continuations:** Modeled on Zig 0.17.1's `std.Io` (`Uring`, `Kqueue`, `Dispatch`, `Threaded`, `fiber`). Suspending a fiber produces a **one-shot affine continuation** claimed atomically by at most one event (readiness, timeout, or cancellation). Ordinary functions suspend without `async` coloring, blocking syscalls occupy OS threads, and manual stack switching works without a scheduler.
 9. **Explicit `unsafe` Boundary:** Raw pointers (`*raw T`, `*raw const T`), raw-pointer stores, FFI/C calls, inline assembly, pointer casts, and memory reinterpretation require an explicit `unsafe { ... }` block or `unsafe fn`.
 
-### Canonical Pure-Crust Examples (Zero `var`, Zero `mut`)
+### Canonical Pure-Gig Examples (Zero `var`, Zero `mut`)
 
 **Example A — Structured concurrency + pure `unique` consume-and-return:**
-```crust
+```gig
 fn handle(io: Io, conn: unique Connection) !void {
     const conn1, const raw = try readRequest(io, move conn);
     const req = freeze(move raw);
@@ -48,7 +48,7 @@ fn handle(io: Io, conn: unique Connection) !void {
 *(Each callee taking `unique Connection` closes it via its own `errdefer` if it fails; `conn` is updated completely in place at machine-code level with zero copies and zero mutable variables.)*
 
 **Example B — Named lexical region + consume-and-return:**
-```crust
+```gig
 region connection {
     const conn1, const session_id = parse: {
         const c, const headers = try readHeaders(io, move conn);
@@ -63,16 +63,16 @@ region connection {
 
 ## 2. Target Compiler Architecture
 
-Starting from Zig 0.17.1's actual pipeline (`src/Zcu/PerThread.zig`), Crust introduces a decoupled frontend, explicit ownership/immutability types, structured safety markers through ZIR/AIR, and a dedicated post-Sema safety checker + lowering stage before backend codegen:
+Starting from Zig 0.17.1's actual pipeline (`src/Zcu/PerThread.zig`), Gig introduces a decoupled frontend, explicit ownership/immutability types, structured safety markers through ZIR/AIR, and a dedicated post-Sema safety checker + lowering stage before backend codegen:
 
 ```text
-Source (.crust)
+Source (.gig)
   │
   ▼
 src/frontend/ (decoupled from host std.zig)
-  ├─ tokenizer.zig        (Crust keywords; `var`, compound-assign, legacy async, and C-ptr tokens removed)
+  ├─ tokenizer.zig        (Gig keywords; `var`, compound-assign, legacy async, and C-ptr tokens removed)
   ├─ Parse.zig / Ast.zig  (unique, frozen, move, freeze, region, scope, spawn, join, unsafe; `const`-only bindings)
-  ├─ Ast/Render.zig       (canonical `crust fmt`)
+  ├─ Ast/Render.zig       (canonical `gig fmt`)
   ├─ AstRlAnnotate.zig    (destination-passing / RLS tracking through new nodes & destructuring)
   └─ AstGen.zig -> Zir    (Zir.Inst.Extended opcodes for regions, scopes, unsafe, moves, shared borrows, freeze)
   │
@@ -84,14 +84,14 @@ src/Sema.zig + src/InternPool.zig + src/Type.zig
   └─ Emits Annotated AIR (preserves region/scope/spawn/join/borrow/move/unique-update/freeze markers)
   │
   ▼
-src/Crust/Check.zig  ◄── Hooked in src/Zcu/PerThread.zig immediately after Sema.analyzeFnBody
+src/Gig/Check.zig  ◄── Hooked in src/Zcu/PerThread.zig immediately after Sema.analyzeFnBody
   ├─ Pass A: Place, Affine Move & Linear `must_consume` Analysis (uninit, use-after-move, partial moves, loops)
   ├─ Pass B: Lexical Region & Shared-Borrow Checker (borrow-vs-move conflicts, escapes, deep freeze, fn returns)
   ├─ Pass C: Structured Concurrency Verifier (scope dominance, spawn borrow lifetimes, cancellation order)
   └─ Pass D: Tail-Call Safety Verifier (no active scope, no borrowed locals, no post-call cleanup)
   │
   ▼
-src/Crust/Lower.zig + src/Air/Legalize.zig
+src/Gig/Lower.zig + src/Air/Legalize.zig
   ├─ FBIP In-Place Reuse (unique consume-and-return & field-update storage reuse with zero copies)
   ├─ Deterministic Drop Elaboration (per-branch deaths + conditional drop flags)
   ├─ Region Allocation Lowering (stack alloc / escape elimination / scoped arena for named regions)
@@ -99,9 +99,9 @@ src/Crust/Lower.zig + src/Air/Legalize.zig
   └─ Strip compile-time-only safety markers
   │
   ▼
-src/Air/Verify.zig (extended with Crust invariants) -> src/Air/Liveness.zig -> Codegen
+src/Air/Verify.zig (extended with Gig invariants) -> src/Air/Liveness.zig -> Codegen
   ├─ Tier 1: LLVM (`noalias`, `readonly`, `!invariant.load`, `!alias.scope`, `sret`, `musttail`)
-  ├─ Tier 2: C backend (bootstrap/portability, `crust_always_tail`) & self-hosted x86_64 (add tail calls)
+  ├─ Tier 2: C backend (bootstrap/portability, `gig_always_tail`) & self-hosted x86_64 (add tail calls)
   └─ Tier 3: aarch64 / wasm (with `return_call`); niche backends frozen/pruned
 ```
 
@@ -110,11 +110,11 @@ src/Air/Verify.zig (extended with Crust invariants) -> src/Air/Liveness.zig -> C
 ## 3. Core Architectural Decisions
 
 ### 3.1 Solving the Bootstrap / `std.zig` Coupling Trap
-In Zig 0.17.1 (`build.zig:895-917`, `src/Zcu.zig:22-45`), the compiler binary compiles `src/main.zig` against the **host** compiler's `std` (importing `std.zig.Ast`, `std.zig.AstGen`, `std.zig.Zir`, `std.zig.BuiltinFn`), while shipping the repo's `lib/std/` for target programs. If Crust modifies `lib/std/zig/` or rewrites `lib/std/` into non-backward-compatible Crust code before decoupling, building the compiler with host Zig `0.17.1` breaks immediately.
+In Zig 0.17.1 (`build.zig:895-917`, `src/Zcu.zig:22-45`), the compiler binary compiles `src/main.zig` against the **host** compiler's `std` (importing `std.zig.Ast`, `std.zig.AstGen`, `std.zig.Zir`, `std.zig.BuiltinFn`), while shipping the repo's `lib/std/` for target programs. If Gig modifies `lib/std/zig/` or rewrites `lib/std/` into non-backward-compatible Gig code before decoupling, building the compiler with host Zig `0.17.1` breaks immediately.
 
 **Decision:** In **Phase 0**, move/fork the entire frontend (`tokenizer.zig`, `Parse.zig`, `Ast.zig`, `Ast/Render.zig`, `AstRlAnnotate.zig`, `AstGen.zig`, `Zir.zig`, `Zoir.zig`, `ZonGen.zig`, `BuiltinFn.zig`, `ErrorBundle.zig`, `primitives.zig`, `number_literal.zig`, `string_literal.zig`) into **`src/frontend/`**, compiled by host Zig 0.17.1 using host Zig's `std`. This completely isolates:
 - **Stage 0 compiler source (`src/`):** written in Zig 0.17.1 until Phase 9 self-hosting.
-- **Target standard library (`lib/std/`):** written 100% in pure Crust from Phase 1 onward, never compiled by Zig.
+- **Target standard library (`lib/std/`):** written 100% in pure Gig from Phase 1 onward, never compiled by Zig.
 
 ### 3.2 Type System vs. Erased Local Regions (`InternPool` Design)
 In `src/InternPool.zig`, types are globally interned and deduplicated across the entire compilation (`Key` at `:1964`, `Key.PtrType` at `:2052-2091`), and `PtrType.Flags` (`packed struct(u32)` at `:2063-2077`) is completely full (32/32 bits used).
@@ -129,19 +129,19 @@ Inspecting `AstGen.zig`, `Sema.zig`, and `Air/Liveness.zig` revealed three decis
 2. `AstGen` expands `defer` and `errdefer` onto each exit path (`AstGen.zig:2999-3071`). Under pure consume-and-return ownership, this gives exact per-exit verification: an `errdefer conn1.close(io)` scoped to the block where `conn1` is owned is verified on every error exit edge (confirming `conn1` is still `Initialized`, catching any premature `move conn1`, and catching any exit path that drops a `must_consume` linear handle without closing or transferring it!).
 3. Raw Zig 0.17.1 `Air` erases lexical scopes (`dbg_var_*` are only debug hints) and `Air/Liveness.zig` tracks SSA `Air.Inst.Index` values rather than memory places (`alloc` + field/index projections).
 
-**Decision:** Preserve structured markers (`region_begin`/`end`, `scope_begin`/`end`, `spawn`, `join`, `borrow_shared`, `move`, `unique_update`, `freeze`) through `Zir.Inst.Extended` -> `Sema` -> pre-legalization `Air`, run `src/Crust/Check.zig` per monomorphized runtime function immediately after `Sema.analyzeFnBody` (reusing `Air/Liveness.zig`'s structured two-pass CFG walker for `block`/`loop`/`repeat`/`cond_br`/`switch_br`/`try`), then perform FBIP reuse lowering and strip those markers in `src/Crust/Lower.zig` before `Air.Liveness` and backend codegen.
+**Decision:** Preserve structured markers (`region_begin`/`end`, `scope_begin`/`end`, `spawn`, `join`, `borrow_shared`, `move`, `unique_update`, `freeze`) through `Zir.Inst.Extended` -> `Sema` -> pre-legalization `Air`, run `src/Gig/Check.zig` per monomorphized runtime function immediately after `Sema.analyzeFnBody` (reusing `Air/Liveness.zig`'s structured two-pass CFG walker for `block`/`loop`/`repeat`/`cond_br`/`switch_br`/`try`), then perform FBIP reuse lowering and strip those markers in `src/Gig/Lower.zig` before `Air.Liveness` and backend codegen.
 
 ### 3.4 Zero Backward Compatibility Matrix (Legacy Zig Removal)
-Crust will **never** support compiling traditional Zig code:
+Gig will **never** support compiling traditional Zig code:
 
-| Legacy Zig Construct | Crust Disposition | Rationale |
+| Legacy Zig Construct | Gig Disposition | Rationale |
 |---|---|---|
-| `.zig` files / `build.zig` / `zig` CLI | **Hard-removed** (replaced by `.crust`, `build.crust`, `crust`) | Clean language break; no silent Zig fallback |
+| `.zig` files / `build.zig` / `zig` CLI | **Hard-removed** (replaced by `.gig`, `build.gig`, `gig`) | Clean language break; no silent Zig fallback |
 | `var` keyword (`var`, `comptime var`, `extern var`, `threadlocal var`), variable reassignment (`x = y`), compound assignments (`+=`, `-=`, etc.), and any `mut` / `&mut` construct | **Hard-removed from grammar** | All bindings are immutable `const`; stateful loops use guaranteed tail recursion; in-place updates use pure `unique T` consume-and-return (FBIP); C FFI globals use `unsafe` `@extern(*raw T, ...)` |
 | `[*c]T` C pointers | **Hard-removed from grammar** | Implicit nullability + pointer arithmetic + aliasing |
 | `suspend`, `resume`, `nosuspend`, `anyframe`, `@frame`, `@Frame`, `std.lang.Type.{frame,anyframe}`, `CallModifier.no_suspend` | **Hard-removed** | Replaced by stackful `std.Io` fibers + `scope`/`spawn`/`join` |
 | Deprecated `std.builtin` alias (`lib/std/std.zig:71`) | **Hard-removed** | Use `std.lang` exclusively |
-| Safe `undefined` | **Banned in safe Crust** | Eliminates uninitialized memory reads; use `MaybeUninit(T)` inside `unsafe` |
+| Safe `undefined` | **Banned in safe Gig** | Eliminates uninitialized memory reads; use `MaybeUninit(T)` inside `unsafe` |
 | Unconstrained `*T` aliasing | **Replaced** by `unique T` (affine owned, FBIP in-place updates), `&T` / `[]T` (strictly immutable shared borrow), and `frozen T` (deeply immutable) | Core memory safety & zero-aliasing guarantee |
 | `[*]T` many-pointers, `allowzero`, pointer arithmetic | **Gated behind `unsafe`** (explicit `*raw T` / `*raw const T` / `[*]raw T` syntax) | Cannot be bounds- or lifetime-checked |
 | `@ptrCast`, `@ptrFromInt`, `@constCast`, `@volatileCast`, `@alignCast`, `@addrSpaceCast`, `@fieldParentPtr`, pointer `@bitCast` | **Gated behind `unsafe`** | Breaks provenance, alignment, aliasing, or deep immutability |
@@ -154,7 +154,7 @@ Crust will **never** support compiling traditional Zig code:
 ## 4. Phased Implementation Roadmap
 
 ### Phase 0: Repository Rebranding, Toolchain Pruning & Frontend Decoupling
-**Goal:** Establish a cleanly building Stage 0 `crust` compiler binary (compiled by host Zig 0.17.1) whose frontend lives in `src/frontend/` and whose target `lib/` is completely decoupled from host Zig.
+**Goal:** Establish a cleanly building Stage 0 `gig` compiler binary (compiled by host Zig 0.17.1) whose frontend lives in `src/frontend/` and whose target `lib/` is completely decoupled from host Zig.
 
 **Concrete Changes:**
 1. **Decouple frontend into `src/frontend/`:**
@@ -162,25 +162,25 @@ Crust will **never** support compiling traditional Zig code:
    - Update imports across `src/Zcu.zig`, `src/Zcu/PerThread.zig`, `src/Sema.zig`, `src/Compilation.zig`, `src/main.zig`, `src/fmt.zig`, `src/print_zir.zig`, `src/print_zoir.zig`, and `src/Module.zig` from `std.zig.*` to `@import("frontend/...")`.
    - Maintain the comptime enum alignment check in `src/Zcu.zig:47-57` against the decoupled `frontend/Zir.zig`.
 2. **Rebrand CLI, file extensions, and build graph:**
-   - `build.zig`: rename executable `"zig"` -> `"crust"` (`addCompilerStep` `:910`), install subdir `"lib/crust"`, set Crust version (`0.1.0-dev`), remove `update-zig1` (`:878-884`).
-   - `build.zig.zon`: rename `.name = .crust`.
-   - `src/main.zig`: rebrand usage/commands (`crust build`, `crust build-exe`, `crust test`, `crust run`, `crust fmt`, `crust ast-check`), remove `zen` and Zig-emitting `translate-c`.
-   - `src/Zcu.zig`, `src/Module.zig`, `src/Compilation.zig`: accept **only** `.crust` (and `.zon`/`.crust.zon`) source files; reject `.zig` files with a clear diagnostic. Bump/replace ZIR cache magic header in `src/Zcu.zig` so Zig ZIR caches are never loaded.
-   - Rename `lib/zig.h` -> `lib/crust.h` (`src/codegen/c.zig`).
+   - `build.zig`: rename executable `"zig"` -> `"gig"` (`addCompilerStep` `:910`), install subdir `"lib/gig"`, set Gig version (`0.1.0-dev`), remove `update-zig1` (`:878-884`).
+   - `build.zig.zon`: rename `.name = .gig`.
+   - `src/main.zig`: rebrand usage/commands (`gig build`, `gig build-exe`, `gig test`, `gig run`, `gig fmt`, `gig ast-check`), remove `zen` and Zig-emitting `translate-c`.
+   - `src/Zcu.zig`, `src/Module.zig`, `src/Compilation.zig`: accept **only** `.gig` (and `.zon`/`.gig.zon`) source files; reject `.zig` files with a clear diagnostic. Bump/replace ZIR cache magic header in `src/Zcu.zig` so Zig ZIR caches are never loaded.
+   - Rename `lib/zig.h` -> `lib/gig.h` (`src/codegen/c.zig`).
 3. **Remove obsolete Zig bootstrap/CI/backend clutter:**
-   - Remove `stage1/zig1.wasm`, `bootstrap.c` (until Crust self-hosting in Phase 9), and `.forgejo/` Zig CI workflows.
+   - Remove `stage1/zig1.wasm`, `bootstrap.c` (until Gig self-hosting in Phase 9), and `.forgejo/` Zig CI workflows.
    - In `src/dev.zig` and `src/codegen.zig:30-65`, explicitly gate backends:
      - **Active:** `stage2_llvm` (Tier 1), `stage2_c` (Tier 2), `stage2_x86_64` (Tier 2), `stage2_aarch64` / `stage2_wasm` (Tier 3, gated for incremental bring-up).
-     - **Frozen/Disabled:** `spork8`, `spirv`, `sparc64`, `loongarch`, `powerpc`, `riscv64` native backends (fail fast with unsupported-backend error when Crust AIR tags are present; LLVM cross-compilation still targets all architectures including `riscv64`/`aarch64`).
-4. **Crust Test Harness:**
-   - Add `test/crust/` (`compile_errors/`, `behavior/`, `regions/`, `concurrency/`, `tailcalls/`) wired into `test/src/Cases.zig` and a fast `zig build test-crust` step in `build.zig` (retiring Zig's legacy unsafe test corpus).
+     - **Frozen/Disabled:** `spork8`, `spirv`, `sparc64`, `loongarch`, `powerpc`, `riscv64` native backends (fail fast with unsupported-backend error when Gig AIR tags are present; LLVM cross-compilation still targets all architectures including `riscv64`/`aarch64`).
+4. **Gig Test Harness:**
+   - Add `test/gig/` (`compile_errors/`, `behavior/`, `regions/`, `concurrency/`, `tailcalls/`) wired into `test/src/Cases.zig` and a fast `zig build test-gig` step in `build.zig` (retiring Zig's legacy unsafe test corpus).
 
-**Exit Criteria:** `zig build` builds `zig-out/bin/crust` cleanly using host Zig 0.17.1; `crust` compiles a minimal `.crust` program and rejects `.zig` files; `zig build test-crust` passes smoke tests.
+**Exit Criteria:** `zig build` builds `zig-out/bin/gig` cleanly using host Zig 0.17.1; `gig` compiles a minimal `.gig` program and rejects `.zig` files; `zig build test-gig` passes smoke tests.
 
 ---
 
-### Phase 1: Crust Lexer, Grammar, AST, Formatter, RLS & ZIR
-**Goal:** Implement Crust's complete pure-uniqueness surface syntax, canonical formatter (`crust fmt`), result-location propagation, and ZIR lowering—while physically deleting `var`, compound assignments, and legacy unsafe Zig syntax (with zero `mut` keyword anywhere).
+### Phase 1: Gig Lexer, Grammar, AST, Formatter, RLS & ZIR
+**Goal:** Implement Gig's complete pure-uniqueness surface syntax, canonical formatter (`gig fmt`), result-location propagation, and ZIR lowering—while physically deleting `var`, compound assignments, and legacy unsafe Zig syntax (with zero `mut` keyword anywhere).
 
 **Concrete Changes:**
 1. **Tokenizer (`src/frontend/tokenizer.zig`):**
@@ -211,7 +211,7 @@ Crust will **never** support compiling traditional Zig code:
    - **AST updates (`src/frontend/Ast.zig`):**
      - Add new `Node.Tag` entries, `Node.Data` / extra payloads (`PtrType`, `FnProto`), `firstToken`/`lastToken` spans, remove dead compound-assignment tags, and update error-recovery helpers (`findNextStmt` `:578`, `findNextContainerMember` `:515`).
 3. **Formatter (`src/frontend/Ast/Render.zig`):**
-   - Implement canonical formatting for all new AST tags and qualifiers; add round-trip parser/formatter tests for both pure-Crust examples in Section 1.
+   - Implement canonical formatting for all new AST tags and qualifiers; add round-trip parser/formatter tests for both pure-Gig examples in Section 1.
 4. **Result Location Annotation (`src/frontend/AstRlAnnotate.zig`):**
    - Add `expr()` (`:130-755`) cases for `move` (consumes/propagates result ptr directly for zero-copy destination passing!), `unique_update`, `freeze`, `region_block`, `scope_block`, `unsafe_block`, `spawn`, `join`.
    - Ensure `const a, const b = ...` destructuring and `break :label expr` out of a labeled block inside a `region` propagate destination pointers cleanly.
@@ -219,16 +219,16 @@ Crust will **never** support compiling traditional Zig code:
    - In `AstGen.varDecl` (`:3107-3250`), delete the `.keyword_var` branch (and user-facing `Scope.LocalPtr` / `alloc_comptime_mut` / mutable variable lowering); every binding lowers through the immutable `.keyword_const` path (`Scope.LocalVal` or one-time RLS `.alloc` + `make_ptr_const`).
    - Add `Scope` variants (`AstGen.zig:11121`): `region`, `conc_scope`, `unsafe_block`, updating all exhaustive `find_scope` loops (`:2250, 2361, 2476, 4718, 8308, 12901, 13194`).
    - Hook `genDefers` (`:2999`) so exiting a `region` or `scope` via block end, `break`, `continue`, `return`, or `try` emits structured exit markers **in strict LIFO order** (inner `scope_exit` before outer `defer`/`errdefer` before outer `region_exit`!).
-   - Because `Zir.Inst.Tag` (`enum(u8)`) is nearly full, add new Crust instructions as **`Zir.Inst.Extended` (`enum(u16)`, `Zir.zig:1924`)** opcodes:
+   - Because `Zir.Inst.Tag` (`enum(u8)`) is nearly full, add new Gig instructions as **`Zir.Inst.Extended` (`enum(u16)`, `Zir.zig:1924`)** opcodes:
      `unsafe_block`, `region_begin`, `region_end`, `scope_begin`, `scope_end`, `spawn`, `join`, `move`, `unique_update`, `freeze`, `unique_type`, `frozen_type`, `raw_ptr_type`.
    - Update exhaustive switches in `Zir.zig` (`:1100-1700`) and `src/print_zir.zig`.
 
-**Exit Criteria:** Both pure-Crust examples from Section 1 parse, format idempotently via `crust fmt`, pass `AstRlAnnotate`, and emit clean readable ZIR via `crust dump-zir`. `var`, `comptime var`, `+=`, `[*c]T`, `suspend`, `resume`, `nosuspend`, and `anyframe` all fail immediately with syntax errors.
+**Exit Criteria:** Both pure-Gig examples from Section 1 parse, format idempotently via `gig fmt`, pass `AstRlAnnotate`, and emit clean readable ZIR via `gig dump-zir`. `var`, `comptime var`, `+=`, `[*c]T`, `suspend`, `resume`, `nosuspend`, and `anyframe` all fail immediately with syntax errors.
 
 ---
 
 ### Phase 2: Strict `unsafe` Boundary & Elimination of Unsafe Zig Operations
-**Goal:** Enforce an airtight compile-time boundary between safe Crust and `unsafe` operations across `Sema`, builtins, and comptime evaluation.
+**Goal:** Enforce an airtight compile-time boundary between safe Gig and `unsafe` operations across `Sema`, builtins, and comptime evaluation.
 
 **Concrete Changes:**
 1. **`Block.unsafe_ctx` & `unsafe fn` (`src/Sema.zig`):**
@@ -239,7 +239,7 @@ Crust will **never** support compiling traditional Zig code:
 2. **Gate every unsafe Sema handler (`src/Sema.zig`, `src/Sema/reinterpret.zig`, `src/frontend/BuiltinFn.zig`):**
    - **Pointer casts & provenance:** `ptrCastFull` (`:21807`, covering `@ptrCast`, `@constCast`, `@volatileCast`, `@alignCast`, `@addrSpaceCast`), `zirPtrFromInt` (`:21459`), `zirFieldParentPtr` (`:24037`), `zirIntFromPtr` (`:9190` — consider whether address inspection requires `unsafe` or only `ptrFromInt`; recommend gating `ptrFromInt` and raw pointer deref strictly).
    - **Memory reinterpretation:** `bitCastUnchecked` / `bitCastVal` (`:30195`, `:30221`, `Sema/reinterpret.zig`): allow safe `@bitCast` **only** between plain-old-data (POD) types containing no pointers, references, `unique`, `frozen`, `Task`, `Continuation`, or padding-exposed invalid bit patterns; require `unsafe` otherwise.
-   - **Raw pointers, raw stores & arithmetic:** constructing/dereferencing `*raw T` / `*raw const T` / `[*]raw T`, raw-pointer stores (`raw_ptr.* = val` in `storePtr` `:29973`; any `.assign` statement outside `unsafe` is a compile error since safe Crust has no mutable bindings!), pointer arithmetic in `analyzeArithmetic` (`:15055`), `allowzero`, `is_volatile`.
+   - **Raw pointers, raw stores & arithmetic:** constructing/dereferencing `*raw T` / `*raw const T` / `[*]raw T`, raw-pointer stores (`raw_ptr.* = val` in `storePtr` `:29973`; any `.assign` statement outside `unsafe` is a compile error since safe Gig has no mutable bindings!), pointer arithmetic in `analyzeArithmetic` (`:15055`), `allowzero`, `is_volatile`.
    - **Uninitialized memory:** reject `undefined` in safe contexts (`Sema.zig:2340` and `zirUndefined`); expose `std.mem.MaybeUninit(T)` whose `assumeInit` is `unsafe`.
    - **Unions:** reject direct access to untagged/extern union fields (`unionFieldPtr` `:27224`, `unionFieldVal` `:27323`) outside `unsafe`; require tagged `switch` capture in safe code (removing reliance on runtime-only `addSafetyCheckInactiveUnionField` `:26124`).
    - **FFI, linkage & inline asm:** `zirExport` (`:5606`), `zirBuiltinExtern` (`:25319`, e.g. `@extern(*raw T, ...)` for C global symbols), `extern fn` declarations (`:35091`), `zirAsm` (`:15337`), `zirFrameAddress` (`:16026`), `zirRetAddr` (`:16011`), `zirWasmMemoryGrow` (`:25136`), `zirPrefetch` (`:25199`), C varargs (`c_va_*`).
@@ -247,12 +247,12 @@ Crust will **never** support compiling traditional Zig code:
    - **Memory intrinsics & atomics:** gate raw `zirMemcpy` (`:24627`), `zirMemset` (`:24890`), `zirMemmove`, and raw-pointer `zirAtomic*` / `zirCmpxchg` (`:23226-23855`) behind `unsafe`; expose safe `unique`-consuming slice copy/fill helpers in `std.mem` (taking `unique OwnedSlice(T)` by move, updating in place, returning `unique OwnedSlice(T)`) and safe `std.atomic.Value(T)` wrappers.
    - **Comptime evaluation:** Comptime code uses immutable `const` bindings and comptime recursion/folds (no `comptime var`). Enforce `unsafe_ctx` at `comptime` too for memory reinterpretation (`Sema/reinterpret.zig`, `Sema/comptime_ptr_access.zig`) so comptime cannot forge invalid references or violate deep immutability.
 
-**Exit Criteria:** Comprehensive `test/crust/compile_errors/unsafe_*.crust` suite proves every legacy unsafe Zig operation fails outside `unsafe` and succeeds inside explicit `unsafe { ... }` / `unsafe fn` boundaries.
+**Exit Criteria:** Comprehensive `test/gig/compile_errors/unsafe_*.gig` suite proves every legacy unsafe Zig operation fails outside `unsafe` and succeeds inside explicit `unsafe { ... }` / `unsafe fn` boundaries.
 
 ---
 
 ### Phase 3: Pure Uniqueness & Deep Immutability Type System
-**Goal:** Extend `InternPool`, `Type`, `Sema`, and `std.lang` reflection to represent Crust's pure uniqueness (`unique T`), immutable shared borrows (`&T`), and deep immutability (`frozen T`) cleanly—without any `mut` types and without polluting `InternPool` with local region names.
+**Goal:** Extend `InternPool`, `Type`, `Sema`, and `std.lang` reflection to represent Gig's pure uniqueness (`unique T`), immutable shared borrows (`&T`), and deep immutability (`frozen T`) cleanly—without any `mut` types and without polluting `InternPool` with local region names.
 
 **Concrete Changes:**
 1. **`InternPool` & `Type` extensions (`src/InternPool.zig`, `src/Type.zig`):**
@@ -284,23 +284,23 @@ Crust will **never** support compiling traditional Zig code:
      - Add `Type.unique`, `Type.frozen`, `Type.task`, `Type.continuation`, `Type.region_handle`, and `Type.Fn.is_unsafe` + `Type.Fn.return_regions`.
    - Keep `Sema.zirTypeInfo` (`:16145`), `zirReifyPointer` (`:20049`), and `zirReifyFn` (`:20138`) strictly in sync with `std.lang.Type` and `src/Builtin.zig`.
 
-**Exit Criteria:** Type-checking, coercions, deep-immutability projections, and `@typeInfo`/`@Pointer`/`@Fn` comptime reflection work across all Crust types.
+**Exit Criteria:** Type-checking, coercions, deep-immutability projections, and `@typeInfo`/`@Pointer`/`@Fn` comptime reflection work across all Gig types.
 
 ---
 
 ### Phase 4: Post-Sema Safety Checker — Pure Uniqueness, Shared Borrows, Deep Freeze & Lexical Regions
-**Goal:** Build `src/Crust/Check.zig`, the heart of Crust's memory-safety guarantee, running per monomorphized runtime function immediately after `Sema.analyzeFnBody`. Eliminating `var` and `&mut` dramatically simplifies the borrow lattice: all borrows are immutable, and every update goes through consuming `unique T`.
+**Goal:** Build `src/Gig/Check.zig`, the heart of Gig's memory-safety guarantee, running per monomorphized runtime function immediately after `Sema.analyzeFnBody`. Eliminating `var` and `&mut` dramatically simplifies the borrow lattice: all borrows are immutable, and every update goes through consuming `unique T`.
 
 **Hook Point:** `src/Zcu/PerThread.zig` right after `sema.analyzeFnBody` (`:3491-3551`), before `Air.Legalize` and `runCodegen` (`:4529-4583`).
 
 **Annotated AIR Markers (pre-legalization tags added to `src/Air.zig`):**
-- `crust_region_begin` (region ID, parent region ID, is_named, src_loc) / `crust_region_end` (region ID)
-- `crust_scope_begin` (scope ID, enclosing region ID) / `crust_scope_end` (scope ID)
-- `crust_borrow_shared` (place, region ID)
-- `crust_move` (place, dest)
-- `crust_unique_update` (consumed place, field/element patches -> new unique value)
-- `crust_freeze` (place -> frozen value)
-- `crust_spawn` (scope ID, callee, args, captured borrow list) / `crust_join` (task place)
+- `gig_region_begin` (region ID, parent region ID, is_named, src_loc) / `gig_region_end` (region ID)
+- `gig_scope_begin` (scope ID, enclosing region ID) / `gig_scope_end` (scope ID)
+- `gig_borrow_shared` (place, region ID)
+- `gig_move` (place, dest)
+- `gig_unique_update` (consumed place, field/element patches -> new unique value)
+- `gig_freeze` (place -> frozen value)
+- `gig_spawn` (scope ID, callee, args, captured borrow list) / `gig_join` (task place)
 
 **Sub-Pass Architecture (modelled on `src/Air/Liveness.zig`'s two-pass structured CFG walker):**
 
@@ -311,24 +311,24 @@ Crust will **never** support compiling traditional Zig code:
    - Per-place state lattice: `Uninitialized | Initialized | PartiallyMoved(field_bitmap) | Moved(move_src_loc)`.
    - Forward structured dataflow over `block`, `loop`/`repeat`, `cond_br`, `switch_br`, `try`/`try_ptr`, `br`, `ret`:
      - Reading or borrowing an `Uninitialized`, `PartiallyMoved`, or `Moved` place -> compile error with note showing where it was moved.
-     - Moving an affine place (or updating it via `crust_unique_update`) transitions the old place to `Moved` (or `PartiallyMoved` on the parent struct).
+     - Moving an affine place (or updating it via `gig_unique_update`) transitions the old place to `Moved` (or `PartiallyMoved` on the parent struct).
      - **Linear `must_consume` check:** Any `must_consume` handle (like `Connection` or `File`) that is still `Initialized` when exiting its owning block without an explicit `close(io)` or ownership transfer -> hard compile error (zero leaked I/O handles!).
      - **Loop soundness (inspired by `Air/Liveness.zig`'s two-pass loop analysis):** Before checking a `loop` body, run a fixpoint/two-pass check so moving an outer `unique` binding inside a `for`/`while` loop is immediately rejected as "value moved in previous iteration of loop" (stateful iteration over `unique` values uses guaranteed tail recursion passing `move val` as an argument!).
      - **Branch merges:** If a place is `Moved` on one branch and `Initialized` on another, mark it `ConditionallyMoved` (illegal to read after merge, and triggers a 1-byte stack drop flag in Phase 6 so only the unmoved branch drops it!).
      - **`defer` / `errdefer` accuracy:** Because `AstGen`/`Sema` already expanded `defer`/`errdefer` bodies onto exit edges, `errdefer conn1.close(io)` is verified on each exit edge: if `conn1` was already moved before an error path that triggers `errdefer`, `Check.zig` emits a precise error pointing to both the `move` and the `errdefer`.
 3. **Sub-Pass B: Lexical Region Nesting & Shared-Borrow Checker:**
-   - Construct the lexical region tree `RegionId -> parent: ?RegionId` from `crust_region_begin`/`crust_region_end`, rooted at `.caller_region` (with distinct parameter regions `.param(i)` strictly outliving the function body!).
+   - Construct the lexical region tree `RegionId -> parent: ?RegionId` from `gig_region_begin`/`gig_region_end`, rooted at `.caller_region` (with distinct parameter regions `.param(i)` strictly outliving the function body!).
    - Track active immutable loans: `Loan = { place, origin_region, borrowed_by: set of SSA/place holders, src_loc }`.
    - **Borrow liveness:** Compute precise last-use points across the structured CFG (NLL-style backward liveness within lexical region bounds so inspecting `&conn` before consuming `move conn` never requires artificial inner blocks!).
    - **Single unified conflict rule (no mutable-borrow aliasing complexity!):**
      - Multiple concurrent shared borrows `&p` are always allowed (every borrow is strictly immutable).
-     - Moving (`move p`), updating (`crust_unique_update`), freezing (`freeze(move p)`), dropping, or ending `p`'s backing region while **any** active loan overlaps `p`: compile error with notes pointing to the live borrow and its next use!
+     - Moving (`move p`), updating (`gig_unique_update`), freezing (`freeze(move p)`), dropping, or ending `p`'s backing region while **any** active loan overlaps `p`: compile error with notes pointing to the live borrow and its next use!
    - **Deep `freeze(move raw)` check:**
      - `raw` must be `Initialized` (no partial moves) and uniquely owned (`unique T`).
      - Active loan set must contain **zero** overlapping loans on `raw` or any reachable place (proving zero surviving aliases of any kind before sealing it as permanently deeply immutable).
      - Consumes `raw` (`Moved`) and binds the result with `frozen` deep-immutability type tied to the target region.
    - **Region escape & cross-call rules:**
-     - At `crust_region_end(R)`: reject any live value whose backing region is `<= R` if it flows into an outer `block` (`break :parse`), an outer binding, or `ret`/`ret_load`.
+     - At `gig_region_end(R)`: reject any live value whose backing region is `<= R` if it flows into an outer `block` (`break :parse`), an outer binding, or `ret`/`ret_load`.
      - **Named region allocation (`region connection { const conn1, const session_id = parse: { const c, const headers = try readHeaders(io, move conn); break :parse .{ c, try connection.dupe(u8, headers.session_id) }; }; }`):** `connection.dupe(...)` returns a slice tagged with region `connection`, which strictly outlives `parse`, so `break :parse` succeeds; returning `headers.session_id` (tagged with `parse`'s inner region) fails with `"borrowed value does not live long enough: backs region 'parse', escapes into region 'connection'"`.
      - **Function return rules:**
        - Owned return (`unique T` or value without borrowed regions): constructed directly into caller's destination (`ret_ptr`), always valid if no inner borrows are embedded inside it.
@@ -342,10 +342,10 @@ Crust will **never** support compiling traditional Zig code:
 ---
 
 ### Phase 5: Structured Concurrency (`scope`, `spawn`, `join`) Verification
-**Goal:** Enforce Crust's central concurrency rule: **a spawned task must finish before any memory it borrows can be reclaimed**, across normal returns, errors, early breaks, and cancellations.
+**Goal:** Enforce Gig's central concurrency rule: **a spawned task must finish before any memory it borrows can be reclaimed**, across normal returns, errors, early breaks, and cancellations.
 
 **Concrete Changes:**
-1. **Typing & Capture Rules for `spawn` (`src/Sema.zig` + `src/Crust/Check.zig`):**
+1. **Typing & Capture Rules for `spawn` (`src/Sema.zig` + `src/Gig/Check.zig`):**
    - `spawn expr` is only valid inside a lexically enclosing `scope { ... }` (compile error outside a `scope`).
    - Returns `Task(ResultType)` bound to that `scope`'s lifetime (`Task(T)` is affine and tagged with `scope_id` — cannot be returned from `scope` or stored in an outer region!).
    - **Argument safety check at every `spawn` (clean 3-case rule with zero `&mut`):** Each argument passed to the spawned call must satisfy one of:
@@ -357,14 +357,14 @@ Crust will **never** support compiling traditional Zig code:
    - `join task_handle` consumes `task_handle` (affine — double-join is a compile error), suspends the current fiber if the child is still running, and returns `ResultType` (including any transferred `unique` handles).
    - Note: `try join profile` propagates errors from `profile`; on the error branch, control immediately hits the `scope`'s synthesized exit barrier!
 3. **Unskippable Scope-Exit Cancellation & Drain Barrier (`AstGen` + `Sema` + `Check.zig`):**
-   - Every exit edge leaving `scope` — normal fallthrough, `try` error, `break`, `continue`, `return`, or parent cancellation — MUST pass through `crust_scope_end(scope_id)` **before** any outer `defer`/`errdefer`, owned drop, or `crust_region_end` executes!
-   - `crust_scope_end(scope_id)` runtime semantics:
+   - Every exit edge leaving `scope` — normal fallthrough, `try` error, `break`, `continue`, `return`, or parent cancellation — MUST pass through `gig_scope_end(scope_id)` **before** any outer `defer`/`errdefer`, owned drop, or `gig_region_end` executes!
+   - `gig_scope_end(scope_id)` runtime semantics:
      1. If any spawned tasks in `scope_id` are not yet joined, send cancellation requests to all of them (e.g., if `try join profile` fails, immediately cancel `policy`).
      2. Enter an **uncancelable drain loop** waiting until **every** child fiber in `scope_id` has completely finished and unwound its stack.
      3. Only after the last child finishes may control proceed to outer cleanups (e.g. `errdefer conn1.close(io)`) and release `req`'s region storage!
-   - `src/Crust/Check.zig` Pass C formally verifies on the AIR CFG that:
-     - Every path from `crust_scope_begin(S)` to any `br` leaving `S` or any `ret` passes through `crust_scope_end(S)`.
-     - Every borrowed region used by any `spawn` inside `S` encloses `S` (`region_end` strictly post-dominates `crust_scope_end(S)`).
+   - `src/Gig/Check.zig` Pass C formally verifies on the AIR CFG that:
+     - Every path from `gig_scope_begin(S)` to any `br` leaving `S` or any `ret` passes through `gig_scope_end(S)`.
+     - Every borrowed region used by any `spawn` inside `S` encloses `S` (`region_end` strictly post-dominates `gig_scope_end(S)`).
 
 **Exit Criteria:** Compile-time rejection of: `spawn` outside `scope`, `Task` escaping `scope`, spawning with a borrow from inside `scope` or a shorter-lived inner block, spawning with a non-`frozen` borrow, moving the same `unique` handle into two sibling `spawn`s (or parent + child concurrently), and double `join`. End-to-end execution of Section 1 Example A under normal completion, `profile` failure, early return, and external cancellation!
 
@@ -374,34 +374,34 @@ Crust will **never** support compiling traditional Zig code:
 **Goal:** Lower verified Annotated AIR into fast, minimal, leak-free machine code where pure `unique` consume-and-return updates run completely in place, temporary regions live on the stack, tail-recursive loops use $O(1)$ stack space, and LLVM gets maximal aliasing/immutability guarantees.
 
 **Concrete Changes:**
-1. **FBIP (Functional-But-In-Place) Reuse Lowering (`src/Crust/Lower.zig`):**
-   - When `crust_unique_update` consumes a `unique T` value and updates a subset of fields/elements, lower directly to in-place stores into the consumed slot (zero struct copy, zero heap traffic)—statically sound because Phase 4 proved alias count == 1 and zero live borrows!
+1. **FBIP (Functional-But-In-Place) Reuse Lowering (`src/Gig/Lower.zig`):**
+   - When `gig_unique_update` consumes a `unique T` value and updates a subset of fields/elements, lower directly to in-place stores into the consumed slot (zero struct copy, zero heap traffic)—statically sound because Phase 4 proved alias count == 1 and zero live borrows!
    - When a function takes `unique T` by move and returns `unique T` of the same layout (consume-and-return), reuse the caller's slot / `ret_ptr` directly where ABI permits so threading `unique` buffers/handles through calls and tail-recursive loops compiles to the exact same zero-copy machine code as imperative mutation.
-2. **Deterministic Drop Elaboration (`src/Crust/Lower.zig` / `src/Air/Legalize.zig`):**
+2. **Deterministic Drop Elaboration (`src/Gig/Lower.zig` / `src/Air/Legalize.zig`):**
    - Define a clear, explicit cleanup protocol for owned types (`unique T` resources implementing `pub fn deinit(self: unique Self)` or compiler-known handles like `RegionHandle`, `Task(T)`, `Continuation(T)`).
    - Using per-branch death points (following `src/Air/Liveness.zig`'s tombstone-per-branch model), insert cleanup calls in strict reverse declaration order on every exit edge where an initialized owned place dies.
    - For `ConditionallyMoved` places (moved on only one branch of an `if`/`switch`), emit a 1-byte stack drop flag initialized to `true`, cleared on `move`, and tested at exit.
 3. **Region Storage & Allocation Optimization:**
    - **Implicit lexical regions:** Fixed-size / bounded temporary allocations that never escape their block lower directly to stack `Air.alloc` (zero heap traffic, no per-block arena!).
    - **Destination-passing owned results:** Extend Zig's existing `AstRlAnnotate` + `ret_ptr` (`Air.zig:246`) + `ret_load` (`:613`) + LLVM `sret` (`llvm.zig:1715,2425`) so owned results constructed into caller storage work uniformly across all owned aggregate types (not just ABI-sret sizes).
-   - **Named `region name { ... }` blocks:** Lower `crust_region_begin(name)` to a scoped `std.heap.RegionArena` (hybrid stack-buffer fast path + explicit allocator overflow) bound to `name`, and `crust_region_end(name)` to guaranteed `arena.deinit()` on every exit edge.
+   - **Named `region name { ... }` blocks:** Lower `gig_region_begin(name)` to a scoped `std.heap.RegionArena` (hybrid stack-buffer fast path + explicit allocator overflow) bound to `name`, and `gig_region_end(name)` to guaranteed `arena.deinit()` on every exit edge.
 4. **Guaranteed Tail Calls (`Sema.zig:7426`, `Check.zig`, Backends):**
-   - Preserve `@call(.always_tail, ...)` (and optionally add ergonomic `tail return f(...)` sugar—especially valuable since tail recursion is Crust's primary stateful loop construct without `var`).
-   - Add **Pass D** in `src/Crust/Check.zig`:
+   - Preserve `@call(.always_tail, ...)` (and optionally add ergonomic `tail return f(...)` sugar—especially valuable since tail recursion is Gig's primary stateful loop construct without `var`).
+   - Add **Pass D** in `src/Gig/Check.zig`:
      - Hard-reject `always_tail` inside an active `scope` (cannot skip joining children!).
      - Hard-reject `always_tail` if any argument borrows from a local stack/region allocation of the current frame (would dangle when frame is reused!).
      - Schedule all drops and `defer`s of non-borrowed local owned values strictly **before** the tail call; hard-reject if any `errdefer` or cleanup must run *after* the callee returns!
    - **Backend enforcement (fixing Zig 0.17.1 gaps):**
      - **LLVM (`src/codegen/llvm/FuncGen.zig:621,989`):** Already emits `.musttail` — verify calling-convention/signature compatibility strictly.
-     - **C backend (`src/codegen/c.zig:4098`, `lib/crust.h`):** Require Clang/GCC with `__attribute__((musttail))` (fail compilation cleanly if target C compiler lacks `musttail`, or lower self-tail-recursion to a `loop`/`repeat` in `Legalize.zig`).
+     - **C backend (`src/codegen/c.zig:4098`, `lib/gig.h`):** Require Clang/GCC with `__attribute__((musttail))` (fail compilation cleanly if target C compiler lacks `musttail`, or lower self-tail-recursion to a `loop`/`repeat` in `Legalize.zig`).
      - **Self-hosted `x86_64` (`src/codegen/x86_64/CodeGen.zig:176523`):** Implement real `call_always_tail` lowering (frame teardown + arg move + `jmp`), replacing Zig 0.17.1's `TODO`.
      - **Self-hosted `wasm` (`CodeGen.zig:2064`):** Emit WASM `return_call` when tail-call feature is enabled, otherwise hard-reject.
      - Hard-reject `always_tail` at compile time on any backend that cannot guarantee stack reuse.
 5. **Strip Markers, Verify Invariants & Emit Optimization Metadata:**
-   - Extend `src/Air/Verify.zig` to verify Crust invariants pre-lowering (no store to frozen, no unjoined scope exit, no live borrow across region end) and clean AIR post-lowering.
+   - Extend `src/Air/Verify.zig` to verify Gig invariants pre-lowering (no store to frozen, no unjoined scope exit, no live borrow across region end) and clean AIR post-lowering.
    - **LLVM optimization payoffs (`src/codegen/llvm.zig:2384,3935`, `FuncGen.zig:957`):**
      - Automatically emit `noalias`, `nonnull`, and `dereferenceable` on all `unique T` pointer/sret parameters (removing Zig's manual `noalias` 32-parameter `u5` bitmask limitation!).
-     - Emit `readonly` on **every** safe `&T` and `frozen` parameter (since every safe borrow in Crust is strictly immutable!), plus **`!invariant.load`** / **`!alias.scope`** / **`!noalias`** metadata on loads from `frozen` memory and disjoint regions (LLVM's parameter `readonly` is shallow; metadata unlocks deep-immutability optimization!).
+     - Emit `readonly` on **every** safe `&T` and `frozen` parameter (since every safe borrow in Gig is strictly immutable!), plus **`!invariant.load`** / **`!alias.scope`** / **`!noalias`** metadata on loads from `frozen` memory and disjoint regions (LLVM's parameter `readonly` is shallow; metadata unlocks deep-immutability optimization!).
 
 **Exit Criteria:** Deep tail-recursive state machines threading `unique` buffers run with $O(1)$ stack space and zero copies on LLVM, C, and x86_64; stack-only temporary regions produce zero heap allocations; LLVM IR tests confirm FBIP in-place reuse, `noalias`, `readonly`, `!invariant.load`, `sret`, and `musttail`.
 
@@ -415,7 +415,7 @@ Crust will **never** support compiling traditional Zig code:
 - `lib/std/Io/Uring.zig` (Linux io_uring), `Kqueue.zig` (BSD), `Dispatch.zig` (macOS/Apple), and `Threaded.zig` (OS thread pool) implementing `Io.VTable` (`lib/std/Io.zig`).
 - Cooperative cancellation via `CancelStatus`, `CancelRegion`, `CancelProtection`, and `Io.Cancelable = error{Canceled}`.
 
-**Gaps in Zig 0.17.1 That Crust Must Fix:**
+**Gaps in Zig 0.17.1 That Gig Must Fix:**
 1. Suspended fibers are raw `*Fiber` pointers (not affine — single resumption relies purely on runtime discipline).
 2. Stack allocation/trampolines are duplicated across `Uring`/`Kqueue`/`Dispatch`, and `Uring.zig:256` uses an unguarded 60 MiB stack (`min_stack_size = 60 * 1024 * 1024`).
 3. Structured scoping is only an unenforced library convention (`Io.Group` + `defer cancel`), and cancellation does not automatically cascade from parent fiber to child tasks outside `Group`.
@@ -446,8 +446,8 @@ Crust will **never** support compiling traditional Zig code:
 
 ---
 
-### Phase 8: Pure-Crust Standard Library, Safe Allocators & C Interop
-**Goal:** Rewrite the core standard library in pure Crust so safe user programs never touch unsafe primitives, while preserving explicit allocators, `comptime` genericity, and audited `unsafe` C interop.
+### Phase 8: Pure-Gig Standard Library, Safe Allocators & C Interop
+**Goal:** Rewrite the core standard library in pure Gig so safe user programs never touch unsafe primitives, while preserving explicit allocators, `comptime` genericity, and audited `unsafe` C interop.
 
 **Concrete Changes:**
 1. **Safe Allocator & Region Library (`lib/std/mem/Allocator.zig`, `lib/std/heap/`):**
@@ -472,9 +472,9 @@ Crust will **never** support compiling traditional Zig code:
      - `main()` / `main(init: std.process.Init.Minimal)` -> zero-scheduler mode for embedded/manual-fiber programs.
 4. **C Interop Boundary:**
    - Keep `extern struct` (ABI layout), `unsafe extern "c" fn`, `unsafe export fn`, and `@extern(*raw T, ...)` (for external C global symbols) so C libraries integrate natively with zero FFI marshaling overhead, strictly enclosed inside `unsafe` wrapper modules.
-   - Replace legacy `translate-c` (if needed later) with a dedicated C-header binding generator that emits `unsafe extern "c"` Crust declarations using `*raw` / `*raw const` pointers.
+   - Replace legacy `translate-c` (if needed later) with a dedicated C-header binding generator that emits `unsafe extern "c"` Gig declarations using `*raw` / `*raw const` pointers.
 
-**Exit Criteria:** Core `lib/std` compiles cleanly as pure Crust (zero unsafe code outside explicitly audited `unsafe` blocks, zero `var` or `mut`), and `crust build test-std` passes across debug and release modes.
+**Exit Criteria:** Core `lib/std` compiles cleanly as pure Gig (zero unsafe code outside explicitly audited `unsafe` blocks, zero `var` or `mut`), and `gig build test-std` passes across debug and release modes.
 
 ---
 
@@ -482,23 +482,23 @@ Crust will **never** support compiling traditional Zig code:
 **Goal:** Achieve production-grade verification, developer tooling, language documentation, and complete independence from host Zig 0.17.1 via self-hosting.
 
 **Concrete Changes:**
-1. **Exhaustive Verification Matrix (`test/crust/`):**
+1. **Exhaustive Verification Matrix (`test/gig/`):**
    - **Memory & Lifetime Soundness (`compile_errors/`):** every negative case across affine moves, partial moves, linear `must_consume` leaks, loop moves, move-while-borrowed conflicts, `errdefer`+move conflicts, deep `freeze` alias rejections, inner-region escapes, borrowed-return escapes, and unguarded unsafe ops.
    - **Zero-Zig-Compatibility Regression Suite:** explicitly verify traditional unsafe Zig snippets—including `var`, `comptime var`, `extern var`, `+=`, variable reassignment, `[*c]T`, `suspend`/`resume`, and raw pointer aliasing—all fail to compile.
    - **Concurrency & Fiber Stress Suite:** cancellation on `try join` failure, early `return`/`break`, parent disconnect, deep call-stack suspension, readiness/timeout/cancellation one-shot continuation races, TSan + Valgrind/ASan verification, fiber stack guard-page tests.
    - **Tail-Call & FBIP Suite:** 10,000,000-step mutually/self tail-recursive state machines threading `unique` state on small stacks with zero heap copies (LLVM, C, x86_64) + compile-error tests rejecting `always_tail` inside `scope` or with borrowed locals.
    - **Destination-Passing & Optimization Tests:** verify zero-copy `sret`/RLS construction, FBIP in-place reuse, and LLVM `noalias`/`readonly`/`!invariant.load` emission.
 2. **Tooling & Documentation:**
-   - Port `lib/compiler/Maker.zig` (`crust build`), `lib/compiler/test_runner.zig` (`crust test`), and `src/fmt.zig` (`crust fmt`).
-   - Replace `doc/langref.html.in` and `doc/langref/grammar.peg` with the official **Crust Language Reference** (covering lexical regions, immutable bindings, pure uniqueness / FBIP, deep immutability, structured concurrency, tail calls, `std.Io`, and `unsafe`).
+   - Port `lib/compiler/Maker.zig` (`gig build`), `lib/compiler/test_runner.zig` (`gig test`), and `src/fmt.zig` (`gig fmt`).
+   - Replace `doc/langref.html.in` and `doc/langref/grammar.peg` with the official **Gig Language Reference** (covering lexical regions, immutable bindings, pure uniqueness / FBIP, deep immutability, structured concurrency, tail calls, `std.Io`, and `unsafe`).
 3. **Self-Hosting (Retiring Host Zig 0.17.1):**
-   - Port `src/` (including `src/frontend/`, `Sema`, `Crust/Check`, `Crust/Lower`, `Air`, `codegen`, `link`) from Zig 0.17.1 to pure Crust.
+   - Port `src/` (including `src/frontend/`, `Sema`, `Gig/Check`, `Gig/Lower`, `Air`, `codegen`, `link`) from Zig 0.17.1 to pure Gig.
    - Bootstrap validation:
-     - **Stage 0:** Host Zig 0.17.1 builds `crust0` (from last Zig-hosted `src/` commit).
-     - **Stage 1:** `crust0` compiles Crust-hosted `src/` -> `crust1`.
-     - **Stage 2:** `crust1` compiles `src/` -> `crust2`.
-     - **Stage 3:** `crust2` compiles `src/` -> `crust3`; assert `sha256(crust2) == sha256(crust3)`.
-   - Generate Crust's own minimal bootstrap artifact (WASM or C via `crust -ofmt=c`) and drop the Zig 0.17.1 host build requirement completely.
+     - **Stage 0:** Host Zig 0.17.1 builds `gig0` (from last Zig-hosted `src/` commit).
+     - **Stage 1:** `gig0` compiles Gig-hosted `src/` -> `gig1`.
+     - **Stage 2:** `gig1` compiles `src/` -> `gig2`.
+     - **Stage 3:** `gig2` compiles `src/` -> `gig3`; assert `sha256(gig2) == sha256(gig3)`.
+   - Generate Gig's own minimal bootstrap artifact (WASM or C via `gig -ofmt=c`) and drop the Zig 0.17.1 host build requirement completely.
 
 ---
 
@@ -506,14 +506,14 @@ Crust will **never** support compiling traditional Zig code:
 
 Locking these surface-syntax details early avoids churn across `Parse.zig`, `Sema.zig`, and `lib/std/`:
 
-1. **Source Extension & Build Files:** Recommend `.crust` (and `build.crust` / `build.crust.zon`) over `.cr` (avoids collision with Crystal).
+1. **Source Extension & Build Files:** Recommend `.gig` (and `build.gig` / `build.gig.zon`) over `.cr` (avoids collision with Crystal).
 2. **Lexical Rebinding of Consumed `const` Names:** With `var` and `mut` removed, consume-and-return threads values like `const conn1, const raw = try readRequest(io, move conn);`. Decide whether to allow shadowing an **already-moved** `const` binding in the same block (`const conn, const raw = try readRequest(io, move conn);` — still 100% immutable bindings, eliminates `conn1`/`conn2` numbering) or keep Zig's strict no-shadowing rule (distinct names `conn1`, `conn2`).
 3. **Pure Functional Update Syntax for `unique` Values (FBIP):** Decide the surface syntax for in-place field/element updates of `unique` aggregates without `mut` — e.g. `with(move s, .{ .field = val })` vs method/struct-update syntax — lowered by `Lower.zig` to in-place slot reuse.
-4. **Borrowed Slice Spelling (`[]T` vs `[]const T`):** Since Crust has no writable borrowed slices, recommend spelling immutable borrowed slices simply `[]T` (with `unique []T` / `unique OwnedSlice(T)` for uniquely owned writable buffers), reserving `const` on pointers strictly for `*raw const T` vs `*raw T` inside `unsafe`.
+4. **Borrowed Slice Spelling (`[]T` vs `[]const T`):** Since Gig has no writable borrowed slices, recommend spelling immutable borrowed slices simply `[]T` (with `unique []T` / `unique OwnedSlice(T)` for uniquely owned writable buffers), reserving `const` on pointers strictly for `*raw const T` vs `*raw T` inside `unsafe`.
 5. **Explicit Borrowed-Return Region Annotation Syntax:** Default = intersection (shortest lifetime) of candidate borrowed inputs. For explicit precision, recommend `fn select(a: []u8, b: []u8) region(a) []u8` (clean, no Rust `'a` sigil clutter, matches the `region` keyword).
 6. **Affine Drop vs. Linear `must_consume`:** Pure memory handles (`Box`, `OwnedSlice`, `RegionHandle`, `Task`, `Continuation`) have deterministic compiler-inserted drops (`deinit` requiring no extra parameters); I/O resources whose close takes `io: Io` (`Connection`, `File`) can be marked `must_consume` (linear — compile error if any path exits without explicit `close(io)`, `errdefer`, or ownership transfer via `move`).
 7. **`freeze` Syntax:** Recommend parsing `freeze(expr)` as a language keyword expression (like `sizeof` in C, avoiding `@freeze` noise while remaining unambiguous in `Parse.zig`).
-8. **`spawn` / `Io` Binding:** Recommend either (a) inferring the `io: Io` argument from the spawned call's first `Io` parameter (zero ceremony, matches `Crust.md` verbatim), or (b) allowing optional `scope(io) { ... }` when a spawned pure CPU function takes no `Io` parameter.
+8. **`spawn` / `Io` Binding:** Recommend either (a) inferring the `io: Io` argument from the spawned call's first `Io` parameter (zero ceremony, matches `Gig.md` verbatim), or (b) allowing optional `scope(io) { ... }` when a spawned pure CPU function takes no `Io` parameter.
 9. **Tail-Call Surface Syntax:** Keep `@call(.always_tail, fn, args)` from Zig 0.17.1 immediately, and add ergonomic `tail return f(...)` (or `become f(...)`) sugar in Phase 6 since guaranteed tail recursion replaces all `var`-based stateful loops.
 
 ---
@@ -524,8 +524,8 @@ Locking these surface-syntax details early avoids churn across `Parse.zig`, `Sem
 |---|---|---|
 | **Compiler-vs-stdlib circular dependency** | Editing `lib/std/` breaks compiling `src/` with host Zig 0.17.1 | Move `lib/std/zig/*` into `src/frontend/` in **Phase 0** before touching `lib/std/` |
 | **`InternPool` bloat / broken incremental cache** | Encoding local region IDs in `InternPool.Key.PtrType` explodes generics and invalidates caches | Erase local regions from `InternPool`; intern only ownership/frozen flags and parametric `FuncType` outlives relations |
-| **Hidden copies in pure consume-and-return** | Naive lowering of `unique T` updates/returns could copy large structs instead of mutating in place | Implement deterministic FBIP storage reuse (`crust_unique_update` + `ret_ptr` slot reuse) in `src/Crust/Lower.zig` and assert zero-copy in LLVM IR tests |
-| **`errdefer` + `move` ownership handoff** | Moving a `must_consume` handle after registering `errdefer` could trigger use-after-move on error paths | Run `src/Crust/Check.zig` post-Sema on expanded exit edges so every exit path verifies exact `Initialized` vs `Moved` state |
+| **Hidden copies in pure consume-and-return** | Naive lowering of `unique T` updates/returns could copy large structs instead of mutating in place | Implement deterministic FBIP storage reuse (`gig_unique_update` + `ret_ptr` slot reuse) in `src/Gig/Lower.zig` and assert zero-copy in LLVM IR tests |
+| **`errdefer` + `move` ownership handoff** | Moving a `must_consume` handle after registering `errdefer` could trigger use-after-move on error paths | Run `src/Gig/Check.zig` post-Sema on expanded exit edges so every exit path verifies exact `Initialized` vs `Moved` state |
 | **Missing tail calls in self-hosted backends** | Zig 0.17.1 `x86_64`/`wasm`/`riscv64` have `TODO` for `call_always_tail` — fatal when tail recursion replaces `var` loops | Target LLVM first (has `musttail`), implement `x86_64` tail calls in Phase 6, and hard-reject `always_tail` on unsupported backends |
 | **Fiber stack exhaustion / 60 MiB waste** | Zig 0.17.1 `Uring.zig:256` allocates unguarded 60 MiB stacks per fiber | Factor stack pool + `mprotect` guard pages + configurable sizes into `lib/std/Io/fiber.zig` in Phase 7 |
 | **Stdlib rewrite scope creep** | Full Zig `lib/std` is hundreds of files | Freeze non-core packages; port minimal core (`lang`, `mem`, `heap`, `Io`, `fmt`, `ArrayList`, `HashMap`, `start`, `testing`) first |

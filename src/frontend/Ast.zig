@@ -480,16 +480,16 @@ pub fn renderError(tree: Ast, parse_error: Error, w: *Writer) Writer.Error!void 
             return w.writeAll("bit range only allowed on single item pointers");
         },
         .expected_raw_pointer => {
-            return w.writeAll("bare '*' / '[*]' pointers do not exist in Crust; use '&T' for safe shared borrows, or '*raw T' / '*raw const T' / '[*]raw T' inside 'unsafe'");
+            return w.writeAll("bare '*' / '[*]' pointers do not exist in Gig; use '&T' for safe shared borrows, or '*raw T' / '*raw const T' / '[*]raw T' inside 'unsafe'");
         },
-        .c_pointer_removed_in_crust => {
-            return w.writeAll("C pointers '[*c]T' are removed in Crust; use '?[*]raw T' inside 'unsafe'");
+        .c_pointer_removed_in_gig => {
+            return w.writeAll("C pointers '[*c]T' are removed in Gig; use '?[*]raw T' inside 'unsafe'");
         },
         .redundant_const_on_slice => {
-            return w.writeAll("safe slices '[]T' are always immutable in Crust; write '[]T' instead of '[]const T'");
+            return w.writeAll("safe slices '[]T' are always immutable in Gig; write '[]T' instead of '[]const T'");
         },
         .while_continue_expr_removed => {
-            return w.writeAll("'while (...) : (continue_expr)' is removed in Crust because there are no mutable variables; use tail recursion ('tail return')");
+            return w.writeAll("'while (...) : (continue_expr)' is removed in Gig because there are no mutable variables; use tail recursion ('tail return')");
         },
         .same_line_doc_comment => {
             return w.writeAll("same line documentation comment");
@@ -2908,7 +2908,7 @@ pub const Error = struct {
         ptr_mod_on_array_child_type,
         invalid_bit_range,
         expected_raw_pointer,
-        c_pointer_removed_in_crust,
+        c_pointer_removed_in_gig,
         redundant_const_on_slice,
         while_continue_expr_removed,
         same_line_doc_comment,

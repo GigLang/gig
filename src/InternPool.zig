@@ -1968,7 +1968,7 @@ pub const Key = union(enum) {
     array_type: ArrayType,
     vector_type: VectorType,
     opt_type: Index,
-    crust_qual_type: CrustQualType,
+    gig_qual_type: GigQualType,
     /// `anyframe->T`. The payload is the child type, which may be `none` to indicate
     /// `anyframe`.
     anyframe_type: Index,
@@ -2007,7 +2007,7 @@ pub const Key = union(enum) {
     ptr: Ptr,
     slice: Slice,
     opt: Opt,
-    crust_val: CrustVal,
+    gig_val: GigVal,
     /// An instance of a struct, array, or vector.
     /// Each element/field stored as an `Index`.
     /// In the case of sentinel-terminated arrays, the sentinel value *is* stored,
@@ -2028,25 +2028,25 @@ pub const Key = union(enum) {
         val: Index,
     };
 
-    pub const CrustQual = enum(u32) {
+    pub const GigQual = enum(u32) {
         unique = 1,
         frozen = 2,
     };
 
-    pub const CrustQualOrNone = enum(u2) {
+    pub const GigQualOrNone = enum(u2) {
         none = 0,
         unique = 1,
         frozen = 2,
     };
 
     /// Extern layout so it can be hashed with `std.mem.asBytes`.
-    pub const CrustQualType = extern struct {
-        kind: CrustQual,
+    pub const GigQualType = extern struct {
+        kind: GigQual,
         child: Index,
     };
 
     /// Comptime value wrapped with a `unique T` or `frozen T` qualified type.
-    pub const CrustVal = extern struct {
+    pub const GigVal = extern struct {
         ty: Index,
         val: Index,
     };
@@ -2080,9 +2080,9 @@ pub const Key = union(enum) {
         sentinel: Index = .none,
         flags: Flags = .{},
         packed_offset: PackedOffset = .{ .bit_offset = 0, .host_size = 0 },
-        crust_flags: CrustFlags = .{},
+        gig_flags: GigFlags = .{},
 
-        pub const CrustFlags = packed struct(u32) {
+        pub const GigFlags = packed struct(u32) {
             is_raw: bool = false,
             is_frozen: bool = false,
             is_unique: bool = false,
@@ -2652,14 +2652,14 @@ pub const Key = union(enum) {
             .array_type,
             .vector_type,
             .opt_type,
-            .crust_qual_type,
+            .gig_qual_type,
             .anyframe_type,
             .error_union_type,
             .spirv_type,
             .simple_type,
             .simple_value,
             .opt,
-            .crust_val,
+            .gig_val,
             .undef,
             .err,
             .enum_literal,
@@ -2904,8 +2904,8 @@ pub const Key = union(enum) {
                 const b_info = b.opt_type;
                 return a_info == b_info;
             },
-            .crust_qual_type => |a_info| {
-                const b_info = b.crust_qual_type;
+            .gig_qual_type => |a_info| {
+                const b_info = b.gig_qual_type;
                 return std.meta.eql(a_info, b_info);
             },
             .anyframe_type => |a_info| {
@@ -2936,8 +2936,8 @@ pub const Key = union(enum) {
                 const b_info = b.opt;
                 return std.meta.eql(a_info, b_info);
             },
-            .crust_val => |a_info| {
-                const b_info = b.crust_val;
+            .gig_val => |a_info| {
+                const b_info = b.gig_val;
                 return std.meta.eql(a_info, b_info);
             },
             .un => |a_info| {
@@ -3206,7 +3206,7 @@ pub const Key = union(enum) {
             .array_type,
             .vector_type,
             .opt_type,
-            .crust_qual_type,
+            .gig_qual_type,
             .anyframe_type,
             .error_union_type,
             .error_set_type,
@@ -3226,7 +3226,7 @@ pub const Key = union(enum) {
             .int,
             .float,
             .opt,
-            .crust_val,
+            .gig_val,
             .@"extern",
             .func,
             .err,
@@ -3585,7 +3585,7 @@ pub const LoadedOpaqueType = struct {
 };
 
 pub fn loadStructType(ip: *const InternPool, index: Index) LoadedStructType {
-    const unwrapped_index = ip.unwrapCrustQual(index).unwrap(ip);
+    const unwrapped_index = ip.unwrapGigQual(index).unwrap(ip);
     const extra_list = unwrapped_index.getExtra(ip);
     const extra_items = extra_list.view().items(.@"0");
     const item = unwrapped_index.getItem(ip);
@@ -3751,7 +3751,7 @@ pub fn loadStructType(ip: *const InternPool, index: Index) LoadedStructType {
 }
 
 pub fn loadUnionType(ip: *const InternPool, index: Index) LoadedUnionType {
-    const unwrapped_index = ip.unwrapCrustQual(index).unwrap(ip);
+    const unwrapped_index = ip.unwrapGigQual(index).unwrap(ip);
     const extra_list = unwrapped_index.getExtra(ip);
     const extra_items = extra_list.view().items(.@"0");
     const item = unwrapped_index.getItem(ip);
@@ -3881,7 +3881,7 @@ pub fn loadUnionType(ip: *const InternPool, index: Index) LoadedUnionType {
 }
 
 pub fn loadEnumType(ip: *const InternPool, index: Index) LoadedEnumType {
-    const unwrapped_index = ip.unwrapCrustQual(index).unwrap(ip);
+    const unwrapped_index = ip.unwrapGigQual(index).unwrap(ip);
     const extra_list = unwrapped_index.getExtra(ip);
     const extra_items = extra_list.view().items(.@"0");
     const item = unwrapped_index.getItem(ip);
@@ -4872,13 +4872,13 @@ pub const Tag = enum(u8) {
     type_optional,
     /// `unique T` affine uniqueness qualified type.
     /// data is the child type.
-    type_crust_unique,
+    type_gig_unique,
     /// `frozen T` deep immutability qualified type.
     /// data is the child type.
-    type_crust_frozen,
+    type_gig_frozen,
     /// A comptime value with a `unique T` or `frozen T` qualified type.
-    /// data is extra index to `Key.CrustVal`.
-    crust_val,
+    /// data is extra index to `Key.GigVal`.
+    gig_val,
     /// The type `anyframe->T`.
     /// data is the child type.
     /// If the child type is `none`, the type is `anyframe`.
@@ -5227,9 +5227,9 @@ pub const Tag = enum(u8) {
         .type_pointer = .{ .summary = .@"*... {.payload.child%summary}", .payload = TypePointer },
         .type_slice = .{ .summary = .@"[]... {.data.unwrapped.payload.child%summary}", .data = Index },
         .type_optional = .{ .summary = .@"?{.data%summary}", .data = Index },
-        .type_crust_unique = .{ .summary = .@"unique {.data%summary}", .data = Index },
-        .type_crust_frozen = .{ .summary = .@"frozen {.data%summary}", .data = Index },
-        .crust_val = .{ .summary = .@"{.payload.val%summary}", .payload = Key.CrustVal },
+        .type_gig_unique = .{ .summary = .@"unique {.data%summary}", .data = Index },
+        .type_gig_frozen = .{ .summary = .@"frozen {.data%summary}", .data = Index },
+        .gig_val = .{ .summary = .@"{.payload.val%summary}", .payload = Key.GigVal },
         .type_anyframe = .{ .summary = .@"anyframe->{.data%summary}", .data = Index },
         .type_error_union = .{
             .summary = .@"{.payload.error_set_type%summary}!{.payload.payload_type%summary}",
@@ -6575,9 +6575,9 @@ pub fn indexToKey(ip: *const InternPool, index: Index) Key {
         },
 
         .type_optional => .{ .opt_type = @fromBackingInt(@intCast(data)) },
-        .type_crust_unique => .{ .crust_qual_type = .{ .kind = .unique, .child = @fromBackingInt(@intCast(data)) } },
-        .type_crust_frozen => .{ .crust_qual_type = .{ .kind = .frozen, .child = @fromBackingInt(@intCast(data)) } },
-        .crust_val => .{ .crust_val = extraData(unwrapped_index.getExtra(ip), Key.CrustVal, data) },
+        .type_gig_unique => .{ .gig_qual_type = .{ .kind = .unique, .child = @fromBackingInt(@intCast(data)) } },
+        .type_gig_frozen => .{ .gig_qual_type = .{ .kind = .frozen, .child = @fromBackingInt(@intCast(data)) } },
+        .gig_val => .{ .gig_val = extraData(unwrapped_index.getExtra(ip), Key.GigVal, data) },
         .type_anyframe => .{ .anyframe_type = @fromBackingInt(@intCast(data)) },
 
         .type_error_union => .{ .error_union_type = extraData(unwrapped_index.getExtra(ip), Key.ErrorUnionType, data) },
@@ -7422,20 +7422,20 @@ pub fn get(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, key: 
                 .data = @backingInt(payload_type),
             });
         },
-        .crust_qual_type => |qual| {
+        .gig_qual_type => |qual| {
             assert(qual.child != .none);
             items.appendAssumeCapacity(.{
                 .tag = switch (qual.kind) {
-                    .unique => .type_crust_unique,
-                    .frozen => .type_crust_frozen,
+                    .unique => .type_gig_unique,
+                    .frozen => .type_gig_frozen,
                 },
                 .data = @backingInt(qual.child),
             });
         },
-        .crust_val => |cv| {
+        .gig_val => |cv| {
             assert(cv.ty != .none and cv.val != .none);
             items.appendAssumeCapacity(.{
-                .tag = .crust_val,
+                .tag = .gig_val,
                 .data = try addExtra(extra, cv),
             });
         },
@@ -7589,7 +7589,7 @@ pub fn get(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, key: 
                         .arr_elem => assert(base_ptr_type.flags.size == .many),
                         .field => {
                             assert(base_ptr_type.flags.size == .one);
-                            const unwrapped_child = ip.unwrapCrustQual(base_ptr_type.child);
+                            const unwrapped_child = ip.unwrapGigQual(base_ptr_type.child);
                             switch (ip.indexToKey(unwrapped_child)) {
                                 .tuple_type => |tuple_type| {
                                     assert(ptr.base_addr == .field);
@@ -10058,7 +10058,7 @@ fn addExtraAssumeCapacity(extra: Local.Extra.Mutable, item: anytype) u32 {
             FuncAnalysis,
             Tag.Extern.Flags,
             Tag.TypePointer.Flags,
-            Tag.TypePointer.CrustFlags,
+            Tag.TypePointer.GigFlags,
             Tag.TypeFunction.Flags,
             Tag.TypePointer.PackedOffset,
             Tag.TypeUnion.Flags,
@@ -10126,7 +10126,7 @@ fn extraDataTrail(extra: Local.Extra, comptime T: type, index: u32) struct { dat
             i32,
             Tag.Extern.Flags,
             Tag.TypePointer.Flags,
-            Tag.TypePointer.CrustFlags,
+            Tag.TypePointer.GigFlags,
             Tag.TypeFunction.Flags,
             Tag.TypePointer.PackedOffset,
             Tag.TypeUnion.Flags,
@@ -10314,13 +10314,13 @@ pub fn getCoerced(
     if (ip.indexToKey(val) == .undef) {
         return ip.get(gpa, io, tid, .{ .undef = new_ty });
     }
-    if (ip.indexToKey(val) == .crust_val) {
-        return ip.getCoerced(gpa, io, tid, ip.indexToKey(val).crust_val.val, new_ty);
+    if (ip.indexToKey(val) == .gig_val) {
+        return ip.getCoerced(gpa, io, tid, ip.indexToKey(val).gig_val.val, new_ty);
     }
-    if (ip.indexToKey(new_ty) == .crust_qual_type) {
-        const child_ty = ip.indexToKey(new_ty).crust_qual_type.child;
+    if (ip.indexToKey(new_ty) == .gig_qual_type) {
+        const child_ty = ip.indexToKey(new_ty).gig_qual_type.child;
         const inner = try ip.getCoerced(gpa, io, tid, val, child_ty);
-        return ip.get(gpa, io, tid, .{ .crust_val = .{ .ty = new_ty, .val = inner } });
+        return ip.get(gpa, io, tid, .{ .gig_val = .{ .ty = new_ty, .val = inner } });
     }
 
     switch (ip.indexToKey(val)) {
@@ -10858,9 +10858,9 @@ fn dumpStatsFallible(ip: *const InternPool, w: *Io.Writer, arena: Allocator) !vo
                 .type_pointer => @sizeOf(Tag.TypePointer),
                 .type_slice => 0,
                 .type_optional => 0,
-                .type_crust_unique => 0,
-                .type_crust_frozen => 0,
-                .crust_val => @sizeOf(Key.CrustVal),
+                .type_gig_unique => 0,
+                .type_gig_frozen => 0,
+                .gig_val => @sizeOf(Key.GigVal),
                 .type_anyframe => 0,
                 .type_error_union => @sizeOf(Key.ErrorUnionType),
                 .type_spirv => @sizeOf(Tag.TypeSpirv),
@@ -11124,9 +11124,9 @@ fn dumpAllFallible(ip: *const InternPool, w: *Io.Writer) anyerror!void {
                 .type_vector,
                 .type_pointer,
                 .type_optional,
-                .type_crust_unique,
-                .type_crust_frozen,
-                .crust_val,
+                .type_gig_unique,
+                .type_gig_frozen,
+                .gig_val,
                 .type_anyframe,
                 .type_error_union,
                 .type_anyerror_union,
@@ -11866,8 +11866,8 @@ pub fn typeOf(ip: *const InternPool, index: Index) Index {
                 .type_pointer,
                 .type_slice,
                 .type_optional,
-                .type_crust_unique,
-                .type_crust_frozen,
+                .type_gig_unique,
+                .type_gig_frozen,
                 .type_anyframe,
                 .type_error_union,
                 .type_anyerror_union,
@@ -11909,7 +11909,7 @@ pub fn typeOf(ip: *const InternPool, index: Index) Index {
                 .ptr_field,
                 .ptr_slice,
                 .opt_payload,
-                .crust_val,
+                .gig_val,
                 .error_union_payload,
                 .int_small,
                 .error_set_error,
@@ -11980,7 +11980,7 @@ pub fn toFunc(ip: *const InternPool, i: Index) Key.Func {
 }
 
 pub fn aggregateTypeLen(ip: *const InternPool, ty: Index) u64 {
-    const base = ip.unwrapCrustQual(ty);
+    const base = ip.unwrapGigQual(ty);
     return switch (ip.indexToKey(base)) {
         .struct_type => ip.loadStructType(base).field_types.len,
         .tuple_type => |tuple_type| tuple_type.types.len,
@@ -12216,7 +12216,7 @@ pub fn zigTypeTag(ip: *const InternPool, index: Index) std.lang.TypeId {
             => .pointer,
 
             .type_optional => .optional,
-            .type_crust_unique, .type_crust_frozen => {
+            .type_gig_unique, .type_gig_frozen => {
                 const unwrapped = index.unwrap(ip);
                 const child: Index = @fromBackingInt(@intCast(unwrapped.getItem(ip).data));
                 return ip.zigTypeTag(child);
@@ -12305,7 +12305,7 @@ pub fn zigTypeTag(ip: *const InternPool, index: Index) std.lang.TypeId {
             .aggregate,
             .repeated,
             .bitpack,
-            .crust_val,
+            .gig_val,
             // memoization, not types
             .memoized_call,
             => unreachable,
@@ -12321,25 +12321,25 @@ pub fn isFuncBody(ip: *const InternPool, func: Index) bool {
     };
 }
 
-pub fn crustQualOf(ip: *const InternPool, ty: Index) Key.CrustQualOrNone {
+pub fn gigQualOf(ip: *const InternPool, ty: Index) Key.GigQualOrNone {
     return switch (ty.unwrap(ip).getTag(ip)) {
-        .type_crust_unique => .unique,
-        .type_crust_frozen => .frozen,
+        .type_gig_unique => .unique,
+        .type_gig_frozen => .frozen,
         .type_pointer, .type_slice => blk: {
             const p = ip.indexToKey(ty).ptr_type;
-            if (p.crust_flags.is_frozen) break :blk .frozen;
-            if (p.crust_flags.is_unique) break :blk .unique;
+            if (p.gig_flags.is_frozen) break :blk .frozen;
+            if (p.gig_flags.is_unique) break :blk .unique;
             break :blk .none;
         },
         else => .none,
     };
 }
 
-pub fn unwrapCrustQual(ip: *const InternPool, ty: Index) Index {
+pub fn unwrapGigQual(ip: *const InternPool, ty: Index) Index {
     var cur = ty;
     while (true) {
         switch (cur.unwrap(ip).getTag(ip)) {
-            .type_crust_unique, .type_crust_frozen => {
+            .type_gig_unique, .type_gig_frozen => {
                 cur = @fromBackingInt(@intCast(cur.unwrap(ip).getItem(ip).data));
             },
             else => return cur,
@@ -12347,41 +12347,41 @@ pub fn unwrapCrustQual(ip: *const InternPool, ty: Index) Index {
     }
 }
 
-pub fn unwrapCrustVal(ip: *const InternPool, val: Index) Index {
+pub fn unwrapGigVal(ip: *const InternPool, val: Index) Index {
     var cur = val;
-    while (cur.unwrap(ip).getTag(ip) == .crust_val) {
-        cur = ip.indexToKey(cur).crust_val.val;
+    while (cur.unwrap(ip).getTag(ip) == .gig_val) {
+        cur = ip.indexToKey(cur).gig_val.val;
     }
     return cur;
 }
 
-pub fn getCrustQualType(
+pub fn getGigQualType(
     ip: *InternPool,
     gpa: Allocator,
     io: Io,
     tid: Zcu.PerThread.Id,
-    kind: Key.CrustQual,
+    kind: Key.GigQual,
     child: Index,
 ) Allocator.Error!Index {
-    const base = ip.unwrapCrustQual(child);
-    // For pointer/slice types, embed unique/frozen directly in PtrType.crust_flags so
+    const base = ip.unwrapGigQual(child);
+    // For pointer/slice types, embed unique/frozen directly in PtrType.gig_flags so
     // pointer operations and slicing preserve qualifiers transparently.
     if (ip.isPointerType(base)) {
         var ptr_info = ip.indexToKey(base).ptr_type;
         switch (kind) {
             .unique => {
-                ptr_info.crust_flags.is_unique = true;
-                ptr_info.crust_flags.is_frozen = false;
+                ptr_info.gig_flags.is_unique = true;
+                ptr_info.gig_flags.is_frozen = false;
             },
             .frozen => {
-                ptr_info.crust_flags.is_frozen = true;
-                ptr_info.crust_flags.is_unique = false;
+                ptr_info.gig_flags.is_frozen = true;
+                ptr_info.gig_flags.is_unique = false;
                 ptr_info.flags.is_const = true;
             },
         }
         return ip.get(gpa, io, tid, .{ .ptr_type = ptr_info });
     }
-    return ip.get(gpa, io, tid, .{ .crust_qual_type = .{
+    return ip.get(gpa, io, tid, .{ .gig_qual_type = .{
         .kind = kind,
         .child = base,
     } });

@@ -1179,7 +1179,7 @@ pub const CType = union(enum) {
             .array_type => |arr| alwaysHasLayout(.fromInterned(arr.child), ip),
             .vector_type => |vec| alwaysHasLayout(.fromInterned(vec.child), ip),
             .opt_type => |child| alwaysHasLayout(.fromInterned(child), ip),
-            .crust_qual_type => |qual| alwaysHasLayout(.fromInterned(qual.child), ip),
+            .gig_qual_type => |qual| alwaysHasLayout(.fromInterned(qual.child), ip),
             .error_union_type => |eu| alwaysHasLayout(.fromInterned(eu.payload_type), ip),
 
             .tuple_type => |tuple| for (tuple.types.get(ip)) |field_ty| {
@@ -1204,7 +1204,7 @@ pub const CType = union(enum) {
             .ptr,
             .slice,
             .opt,
-            .crust_val,
+            .gig_val,
             .aggregate,
             .un,
             .bitpack,

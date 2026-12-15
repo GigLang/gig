@@ -484,7 +484,7 @@ pub fn createBuiltin(arena: Allocator, opts: Builtin, dirs: std.zig.Directories)
     const new = try arena.create(Module);
     new.* = .{
         .root = try .fromRoot(arena, dirs, .global_cache, sub_path),
-        .root_src_path = "builtin.crust",
+        .root_src_path = "builtin.gig",
         .fully_qualified_name = "builtin",
         .resolved_target = .{
             .result = opts.target,

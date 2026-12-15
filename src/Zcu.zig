@@ -1065,7 +1065,7 @@ pub const File = struct {
     pub fn modeFromPath(path: []const u8) ?Ast.Mode {
         if (std.mem.endsWith(u8, path, ".zon")) {
             return .zon;
-        } else if (std.mem.endsWith(u8, path, ".crust")) {
+        } else if (std.mem.endsWith(u8, path, ".gig")) {
             return .zig;
         } else {
             return null;
@@ -4147,7 +4147,7 @@ pub fn atomicPtrAlignment(
 pub fn typeToStruct(zcu: *const Zcu, ty: Type) ?InternPool.LoadedStructType {
     if (ty.ip_index == .none) return null;
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.ip_index);
+    const base = ip.unwrapGigQual(ty.ip_index);
     return switch (ip.indexToKey(base)) {
         .struct_type => ip.loadStructType(base),
         else => null,
@@ -4185,7 +4185,7 @@ pub fn structPackedFieldBitOffset(
 pub fn typeToUnion(zcu: *const Zcu, ty: Type) ?InternPool.LoadedUnionType {
     if (ty.ip_index == .none) return null;
     const ip = &zcu.intern_pool;
-    const base = ip.unwrapCrustQual(ty.ip_index);
+    const base = ip.unwrapGigQual(ty.ip_index);
     return switch (ip.indexToKey(base)) {
         .union_type => ip.loadUnionType(base),
         else => null,
@@ -4195,7 +4195,7 @@ pub fn typeToUnion(zcu: *const Zcu, ty: Type) ?InternPool.LoadedUnionType {
 pub fn typeToFunc(zcu: *const Zcu, ty: Type) ?InternPool.Key.FuncType {
     if (ty.ip_index == .none) return null;
     const ip = &zcu.intern_pool;
-    return ip.indexToFuncType(ip.unwrapCrustQual(ty.toIntern()));
+    return ip.indexToFuncType(ip.unwrapGigQual(ty.toIntern()));
 }
 
 pub fn iesFuncIndex(zcu: *const Zcu, ies_index: InternPool.Index) InternPool.Index {

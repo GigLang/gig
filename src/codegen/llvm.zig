@@ -2386,7 +2386,7 @@ pub const Object = struct {
                 const param_ty: Type = .fromInterned(fn_info.param_types[it.zig_index - 1]);
                 const ptr_info = param_ty.ptrInfo(zcu);
                 const llvm_ptr_index = it.llvm_index - 2;
-                if (ptr_info.crust_flags.is_unique or ptr_info.crust_flags.is_frozen) {
+                if (ptr_info.gig_flags.is_unique or ptr_info.gig_flags.is_frozen) {
                     try attributes.addParamAttr(llvm_ptr_index, .@"noalias", &o.builder);
                 } else if (std.math.cast(u5, it.zig_index - 1)) |i| {
                     if (@as(u1, @truncate(fn_info.noalias_bits >> i)) != 0) {
@@ -2399,7 +2399,7 @@ pub const Object = struct {
                 {
                     try attributes.addParamAttr(llvm_ptr_index, .nonnull, &o.builder);
                 }
-                if (ptr_info.flags.is_const or ptr_info.crust_flags.is_frozen) {
+                if (ptr_info.flags.is_const or ptr_info.gig_flags.is_frozen) {
                     try attributes.addParamAttr(llvm_ptr_index, .readonly, &o.builder);
                 }
                 const elem_align: Builder.Alignment.Lazy = switch (ptr_info.flags.alignment) {
@@ -2789,7 +2789,7 @@ pub const Object = struct {
                     const child_llvm_ty = try o.lowerType(.fromInterned(vector_type.child), .as_value);
                     return o.builder.vectorType(.normal, vector_type.len, child_llvm_ty);
                 },
-                .crust_qual_type => |qual| return o.lowerType(.fromInterned(qual.child), repr),
+                .gig_qual_type => |qual| return o.lowerType(.fromInterned(qual.child), repr),
                 .opt_type => |child_ty| {
                     // Must stay in sync with `opt_payload` logic in `lowerPtr`.
                     switch (Type.fromInterned(child_ty).classify(zcu)) {
@@ -3059,7 +3059,7 @@ pub const Object = struct {
                 .ptr,
                 .slice,
                 .opt,
-                .crust_val,
+                .gig_val,
                 .aggregate,
                 .un,
                 .bitpack,
@@ -3173,7 +3173,7 @@ pub const Object = struct {
             .array_type,
             .vector_type,
             .opt_type,
-            .crust_qual_type,
+            .gig_qual_type,
             .anyframe_type,
             .error_union_type,
             .simple_type,
@@ -3269,7 +3269,7 @@ pub const Object = struct {
                 );
             },
             .enum_tag => |enum_tag| o.lowerValue(enum_tag.int, repr),
-            .crust_val => |cv| o.lowerValue(cv.val, repr),
+            .gig_val => |cv| o.lowerValue(cv.val, repr),
             .float => switch (ty.floatBits(target)) {
                 else => unreachable,
                 16 => try o.f16Const(val.toFloat(f16, zcu)),

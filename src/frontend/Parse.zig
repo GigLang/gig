@@ -816,7 +816,7 @@ fn setVarDeclInitExpr(p: *Parse, var_decl: Node.Index, init_expr: Node.OptionalI
 }
 
 /// Returns a `*_var_decl` node with its rhs (init expression) initialized to .none.
-/// Crust has immutable `const` bindings only — `var` does not exist.
+/// Gig has immutable `const` bindings only — `var` does not exist.
 fn parseVarDeclProto(p: *Parse) !?Node.Index {
     const mut_token = p.eatToken(.keyword_const) orelse return null;
 
@@ -1728,7 +1728,7 @@ fn parseTypeExpr(p: *Parse) Error!?Node.Index {
                     const continues_identifier = next < p.source.len and
                         (std.ascii.isAlphanumeric(p.source[next]) or p.source[next] == '_');
                     if (p.source[ident_start] == 'c' and !continues_identifier) {
-                        return p.failMsg(.{ .tag = .c_pointer_removed_in_crust, .token = l_bracket });
+                        return p.failMsg(.{ .tag = .c_pointer_removed_in_gig, .token = l_bracket });
                     }
                 } else if (p.eatToken(.colon)) |_| {
                     sentinel = try p.expectExpr();
@@ -3489,7 +3489,7 @@ const ExtraIndex = Ast.ExtraIndex;
 const Token = frontend.Token;
 
 test {
-    // Crust parser tests live in test/crust/
+    // Gig parser tests live in test/gig/
 }
 
 test "unreserving a freshly reserved AST node must not create zombies" {

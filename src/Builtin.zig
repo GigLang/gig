@@ -52,7 +52,7 @@ pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Erro
     @setEvalBranchQuota(4000);
     try buffer.print(
         \\const std = @import("std");
-        \\pub const crust_version_string = "{s}";
+        \\pub const gig_version_string = "{s}";
         \\pub const zig_version = std.SemanticVersion.parse(zig_version_string) catch @panic("invalid version");
         \\pub const zig_version_string = "{s}";
         \\pub const zig_backend = std.lang.CompilerBackend.{f};

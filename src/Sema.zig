@@ -1474,19 +1474,19 @@ fn analyzeBodyInner(
                     },
                     .astgen_error => return sema.failTransitive(.astgen_error),
                     .float_op_result_ty => try sema.zirFloatOpResultType(block, extended),
-                    .crust_unique_type => try sema.zirCrustQualifierType(block, extended, .unique),
-                    .crust_frozen_type => try sema.zirCrustQualifierType(block, extended, .frozen),
-                    .crust_move => try sema.zirCrustMove(block, extended),
-                    .crust_freeze => try sema.zirCrustFreeze(block, extended),
-                    .crust_unique_update => try sema.zirCrustUniqueUpdate(block, extended),
-                    .crust_unsafe_block => try sema.zirCrustUnsafeBlock(block, inst, extended),
-                    .crust_region_begin => try sema.zirCrustRegionBegin(block, extended),
-                    .crust_region_end => try sema.zirCrustRegionEnd(block, extended),
-                    .crust_scope_begin => try sema.zirCrustScopeBegin(block, extended),
-                    .crust_scope_end => try sema.zirCrustScopeEnd(block, extended),
-                    .crust_spawn => try sema.zirCrustSpawn(block, extended),
-                    .crust_join => try sema.zirCrustJoin(block, extended),
-                    .crust_undef => try sema.zirCrustUndef(block, extended),
+                    .gig_unique_type => try sema.zirGigQualifierType(block, extended, .unique),
+                    .gig_frozen_type => try sema.zirGigQualifierType(block, extended, .frozen),
+                    .gig_move => try sema.zirGigMove(block, extended),
+                    .gig_freeze => try sema.zirGigFreeze(block, extended),
+                    .gig_unique_update => try sema.zirGigUniqueUpdate(block, extended),
+                    .gig_unsafe_block => try sema.zirGigUnsafeBlock(block, inst, extended),
+                    .gig_region_begin => try sema.zirGigRegionBegin(block, extended),
+                    .gig_region_end => try sema.zirGigRegionEnd(block, extended),
+                    .gig_scope_begin => try sema.zirGigScopeBegin(block, extended),
+                    .gig_scope_end => try sema.zirGigScopeEnd(block, extended),
+                    .gig_spawn => try sema.zirGigSpawn(block, extended),
+                    .gig_join => try sema.zirGigJoin(block, extended),
+                    .gig_undef => try sema.zirGigUndef(block, extended),
                 };
             },
 
@@ -16467,11 +16467,11 @@ fn zirTypeInfo(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
                 // @"align": ?usize = null,
                 alignment_val.toIntern(),
                 // is_raw: bool = false,
-                Value.makeBool(info.crust_flags.is_raw).toIntern(),
+                Value.makeBool(info.gig_flags.is_raw).toIntern(),
                 // is_unique: bool = false,
-                Value.makeBool(info.crust_flags.is_unique).toIntern(),
+                Value.makeBool(info.gig_flags.is_unique).toIntern(),
                 // is_frozen: bool = false,
-                Value.makeBool(info.crust_flags.is_frozen).toIntern(),
+                Value.makeBool(info.gig_flags.is_frozen).toIntern(),
             };
 
             const field_values = .{
@@ -18659,7 +18659,7 @@ fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
             .bit_offset = bit_offset,
             .host_size = host_size,
         },
-        .crust_flags = .{
+        .gig_flags = .{
             .is_raw = inst_data.flags.is_raw,
         },
     });
@@ -19016,7 +19016,7 @@ fn finishStructInit(
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const struct_ty = raw_struct_ty.unwrapCrustQual(zcu);
+    const struct_ty = raw_struct_ty.unwrapGigQual(zcu);
 
     var root_msg: ?*Zcu.ErrorMsg = null;
     errdefer if (root_msg) |msg| msg.destroy(sema.gpa);
@@ -19692,7 +19692,7 @@ fn fieldType(
     aggregate_ty.assertHasLayout(zcu);
     var cur_ty = aggregate_ty;
     while (true) {
-        cur_ty = cur_ty.unwrapCrustQual(zcu);
+        cur_ty = cur_ty.unwrapGigQual(zcu);
         switch (cur_ty.zigTypeTag(zcu)) {
             .@"struct" => switch (ip.indexToKey(cur_ty.toIntern())) {
                 .tuple_type => |tuple| {
@@ -23033,7 +23033,7 @@ fn checkAtomicPtrOperand(
     wanted_ptr_data.flags.address_space = ptr_data.flags.address_space;
     wanted_ptr_data.flags.is_allowzero = ptr_data.flags.is_allowzero;
     wanted_ptr_data.flags.is_volatile = ptr_data.flags.is_volatile;
-    wanted_ptr_data.crust_flags = ptr_data.crust_flags;
+    wanted_ptr_data.gig_flags = ptr_data.gig_flags;
 
     const wanted_ptr_ty = try pt.ptrType(wanted_ptr_data);
     const casted_ptr = try sema.coerce(block, wanted_ptr_ty, ptr, ptr_src);
@@ -26989,7 +26989,7 @@ fn fieldCallBind(
             if (func_type.param_types.len == 0) break :f;
 
             const first_param_type: Type = .fromInterned(func_type.param_types.get(ip)[0]);
-            const concrete_base = concrete_ty.unwrapCrustQual(zcu);
+            const concrete_base = concrete_ty.unwrapGigQual(zcu);
             const ptr_receiver_matches = first_param_type.zigTypeTag(zcu) == .pointer and
                 (first_param_type.ptrSize(zcu) == .one or first_param_type.ptrSize(zcu) == .c) and
                 (first_param_type.childType(zcu).eql(concrete_ty) or
@@ -27164,7 +27164,7 @@ fn structFieldPtr(
     assert(struct_ty.zigTypeTag(zcu) == .@"struct");
     struct_ty.assertHasLayout(zcu);
 
-    const base_ty = struct_ty.unwrapCrustQual(zcu);
+    const base_ty = struct_ty.unwrapGigQual(zcu);
     const field_index: u32 = if (base_ty.isTuple(zcu)) field_index: {
         if (field_name.eqlSlice("len", ip)) {
             const len_inst = try pt.intRef(.usize, base_ty.structFieldCount(zcu));
@@ -27184,11 +27184,11 @@ fn structFieldPtr(
         const cur_info = cur_ptr_ty.ptrInfo(zcu);
         const raw_child: Type = .fromInterned(cur_info.child);
         if (raw_child.containsPtrOrUnique(zcu) and !raw_child.isFrozen(zcu)) {
-            const frozen_child = try ip.getCrustQualType(zcu.comp.gpa, zcu.comp.io, pt.tid, .frozen, raw_child.toIntern());
+            const frozen_child = try ip.getGigQualType(zcu.comp.gpa, zcu.comp.io, pt.tid, .frozen, raw_child.toIntern());
             var new_info = cur_info;
             new_info.child = frozen_child;
             new_info.flags.is_const = true;
-            new_info.crust_flags.is_frozen = true;
+            new_info.gig_flags.is_frozen = true;
             const frozen_ptr_ty = try pt.ptrType(new_info);
             if (sema.resolveValue(field_ptr)) |val| {
                 return .fromValue(try pt.getCoerced(val, frozen_ptr_ty));
@@ -27246,7 +27246,7 @@ fn structFieldVal(
     assert(sema.typeOf(struct_byval).toIntern() == struct_ty.toIntern());
     struct_ty.assertHasLayout(zcu);
 
-    const base_ty = struct_ty.unwrapCrustQual(zcu);
+    const base_ty = struct_ty.unwrapGigQual(zcu);
     const parent_frozen = struct_ty.isFrozen(zcu);
     switch (ip.indexToKey(base_ty.toIntern())) {
         .struct_type => {
@@ -27260,14 +27260,14 @@ fn structFieldVal(
 
             const raw_field_ty: Type = .fromInterned(struct_type.field_types.get(ip)[field_index]);
             const field_ty: Type = if (parent_frozen and raw_field_ty.containsPtrOrUnique(zcu))
-                .fromInterned(try ip.getCrustQualType(zcu.comp.gpa, zcu.comp.io, pt.tid, .frozen, raw_field_ty.toIntern()))
+                .fromInterned(try ip.getGigQualType(zcu.comp.gpa, zcu.comp.io, pt.tid, .frozen, raw_field_ty.toIntern()))
             else
                 raw_field_ty;
             if (try field_ty.onePossibleValue(pt)) |field_val|
                 return .fromValue(field_val);
 
             if (sema.resolveValue(struct_byval)) |struct_val| {
-                const unwrapped = Value.fromInterned(ip.unwrapCrustVal(struct_val.toIntern()));
+                const unwrapped = Value.fromInterned(ip.unwrapGigVal(struct_val.toIntern()));
                 if (unwrapped.isUndef(zcu)) return pt.undefRef(field_ty);
                 const fv = try unwrapped.fieldValue(pt, field_index);
                 return .fromValue(try pt.getCoerced(fv, field_ty));
@@ -29398,10 +29398,10 @@ pub fn coerceInMemoryAllowed(
     if (dest_ty.eql(src_ty))
         return .{ .ok = .same_type };
 
-    // Crust ownership & immutability qualifier coercions (`unique T` / `frozen T`).
+    // Gig ownership & immutability qualifier coercions (`unique T` / `frozen T`).
     {
-        const dest_qual = dest_ty.crustQual(zcu);
-        const src_qual = src_ty.crustQual(zcu);
+        const dest_qual = dest_ty.gigQual(zcu);
+        const src_qual = src_ty.gigQual(zcu);
         if (dest_qual != .none or src_qual != .none) {
             // Forbidden qualifier transitions:
             // - frozen -> unique (cannot un-freeze deeply immutable data)
@@ -29411,15 +29411,15 @@ pub fn coerceInMemoryAllowed(
             {
                 return .{ .no_match = .{ .actual = src_ty, .wanted = dest_ty } };
             }
-            // Non-pointer crust_qual_type wrappers (`unique Struct`, `frozen Struct`, etc.):
-            const dest_is_wrap = zcu.intern_pool.indexToKey(dest_ty.toIntern()) == .crust_qual_type;
-            const src_is_wrap = zcu.intern_pool.indexToKey(src_ty.toIntern()) == .crust_qual_type;
+            // Non-pointer gig_qual_type wrappers (`unique Struct`, `frozen Struct`, etc.):
+            const dest_is_wrap = zcu.intern_pool.indexToKey(dest_ty.toIntern()) == .gig_qual_type;
+            const src_is_wrap = zcu.intern_pool.indexToKey(src_ty.toIntern()) == .gig_qual_type;
             if (dest_is_wrap or src_is_wrap) {
                 if (dest_is_mut) {
                     return .{ .no_match = .{ .actual = src_ty, .wanted = dest_ty } };
                 }
-                const dest_base = dest_ty.unwrapCrustQual(zcu);
-                const src_base = src_ty.unwrapCrustQual(zcu);
+                const dest_base = dest_ty.unwrapGigQual(zcu);
+                const src_base = src_ty.unwrapGigQual(zcu);
                 const allowed = (dest_qual == .unique and src_qual == .none) or
                     (src_qual == .frozen and dest_qual == .none and !dest_base.isRawPtr(zcu)) or
                     (dest_qual == src_qual);
@@ -29927,23 +29927,23 @@ fn coerceInMemoryAllowedPtrs(
 
     // Safe references/slices (`&T`, `[]T`) and unsafe raw pointers (`*raw T`, `[*]raw T`)
     // never coerce implicitly across the safe/raw boundary (must use `@ptrCast` inside `unsafe`).
-    if (dest_info.crust_flags.is_raw != src_info.crust_flags.is_raw) {
+    if (dest_info.gig_flags.is_raw != src_info.gig_flags.is_raw) {
         return .{ .no_match = .{ .actual = src_ty, .wanted = dest_ty } };
     }
     // Deep immutability / uniqueness on pointers & slices:
-    if (src_info.crust_flags.is_frozen and dest_info.crust_flags.is_unique) {
+    if (src_info.gig_flags.is_frozen and dest_info.gig_flags.is_unique) {
         return .{ .no_match = .{ .actual = src_ty, .wanted = dest_ty } };
     }
-    if (src_info.crust_flags.is_unique and dest_info.crust_flags.is_frozen) {
+    if (src_info.gig_flags.is_unique and dest_info.gig_flags.is_frozen) {
         return .{ .no_match = .{ .actual = src_ty, .wanted = dest_ty } };
     }
     // Borrowing a `unique T` or `frozen T` as an immutable `&T` (e.g. `unique_val.method()`
     // calling `fn method(self: &Self)`): allowed because `&T` is strictly read-only.
-    if (dest_info.flags.is_const and !dest_info.crust_flags.is_raw and !src_info.crust_flags.is_raw and
+    if (dest_info.flags.is_const and !dest_info.gig_flags.is_raw and !src_info.gig_flags.is_raw and
         dest_info.flags.size == src_info.flags.size and
         dest_info.flags.address_space == src_info.flags.address_space and
         dest_info.sentinel == src_info.sentinel and
-        dest_info.child == zcu.intern_pool.unwrapCrustQual(src_info.child) and
+        dest_info.child == zcu.intern_pool.unwrapGigQual(src_info.child) and
         dest_info.child != src_info.child)
     {
         return .{ .ok = .ptr_cast };
@@ -31194,7 +31194,7 @@ fn optRefValue(sema: *Sema, opt_val: ?Value) !Value {
     const ptr_anyopaque_ty = try pt.ptrType(.{
         .child = .anyopaque_type,
         .flags = .{ .size = .one, .is_const = true },
-        .crust_flags = .{ .is_raw = true },
+        .gig_flags = .{ .is_raw = true },
     });
     const opt_ptr_anyopaque_ty = try pt.optionalType(ptr_anyopaque_ty.toIntern());
     return .fromInterned(try pt.intern(.{ .opt = .{
@@ -35978,14 +35978,14 @@ pub fn failTransitive(sema: *Sema, reason: Zcu.TransitiveFailureReason) SemaErro
     return error.AlreadyReported;
 }
 
-const CrustQualifierKind = enum { unique, frozen };
+const GigQualifierKind = enum { unique, frozen };
 
 fn requireUnsafe(sema: *Sema, block: *Block, src: LazySrcLoc, comptime reason: []const u8) CompileError!void {
     if (block.unsafe_ctx or block.is_typeof) return;
     return sema.fail(block, src, "{s} requires an 'unsafe' block or 'unsafe fn'", .{reason});
 }
 
-fn zirCrustUndef(
+fn zirGigUndef(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
@@ -35996,11 +35996,11 @@ fn zirCrustUndef(
     return .undef;
 }
 
-fn zirCrustQualifierType(
+fn zirGigQualifierType(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
-    kind: CrustQualifierKind,
+    kind: GigQualifierKind,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -36008,15 +36008,15 @@ fn zirCrustQualifierType(
     const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const child_ty = try sema.resolveType(block, src, extra.operand);
-    const ip_kind: InternPool.Key.CrustQual = switch (kind) {
+    const ip_kind: InternPool.Key.GigQual = switch (kind) {
         .unique => .unique,
         .frozen => .frozen,
     };
-    const qual_ty: Type = .fromInterned(try ip.getCrustQualType(zcu.comp.gpa, zcu.comp.io, pt.tid, ip_kind, child_ty.toIntern()));
+    const qual_ty: Type = .fromInterned(try ip.getGigQualType(zcu.comp.gpa, zcu.comp.io, pt.tid, ip_kind, child_ty.toIntern()));
     return .fromType(qual_ty);
 }
 
-fn zirCrustMove(
+fn zirGigMove(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
@@ -36027,10 +36027,10 @@ fn zirCrustMove(
     if (block.isComptime() or block.is_typeof or sema.resolveValue(operand) != null) {
         return operand;
     }
-    return block.addTyOp(.crust_move, operand_ty, operand);
+    return block.addTyOp(.gig_move, operand_ty, operand);
 }
 
-fn zirCrustFreeze(
+fn zirGigFreeze(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
@@ -36048,20 +36048,20 @@ fn zirCrustFreeze(
     if (!operand_ty.isUnique(zcu)) {
         return sema.fail(block, src, "cannot freeze non-unique type '{f}'; 'freeze' requires a uniquely owned ('unique') value", .{operand_ty.fmt(zcu)});
     }
-    const frozen_ty: Type = .fromInterned(try ip.getCrustQualType(
+    const frozen_ty: Type = .fromInterned(try ip.getGigQualType(
         zcu.comp.gpa,
         zcu.comp.io,
         pt.tid,
         .frozen,
-        operand_ty.unwrapCrustQual(zcu).toIntern(),
+        operand_ty.unwrapGigQual(zcu).toIntern(),
     ));
     if (sema.resolveValue(operand)) |val| {
         return .fromValue(try pt.getCoerced(val, frozen_ty));
     }
-    return block.addTyOp(.crust_freeze, frozen_ty, operand);
+    return block.addTyOp(.gig_freeze, frozen_ty, operand);
 }
 
-fn zirCrustUniqueUpdate(
+fn zirGigUniqueUpdate(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
@@ -36077,7 +36077,7 @@ fn zirCrustUniqueUpdate(
     if (!target_ty.isUnique(zcu)) {
         return sema.fail(block, src, "'with(...)' requires a 'unique' struct value, found '{f}'", .{target_ty.fmt(zcu)});
     }
-    const base_ty = target_ty.unwrapCrustQual(zcu);
+    const base_ty = target_ty.unwrapGigQual(zcu);
     try sema.ensureLayoutResolved(base_ty, src, .init);
     if (base_ty.zigTypeTag(zcu) != .@"struct" or base_ty.isTuple(zcu)) {
         return sema.fail(block, src, "'with(...)' target must be a 'unique' struct, found '{f}'", .{target_ty.fmt(zcu)});
@@ -36138,13 +36138,13 @@ fn zirCrustUniqueUpdate(
     return block.addTyOp(.load, target_ty, alloc_ref);
 }
 
-fn zirCrustUnsafeBlock(
+fn zirGigUnsafeBlock(
     sema: *Sema,
     parent_block: *Block,
     inst: Zir.Inst.Index,
     extended: Zir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.CrustUnsafeBlock, extended.operand);
+    const extra = sema.code.extraData(Zir.Inst.GigUnsafeBlock, extended.operand);
     const body = sema.code.bodySlice(extra.end, extra.data.body_len);
     const src = parent_block.nodeOffset(extra.data.node);
     const gpa = sema.gpa;
@@ -36191,12 +36191,12 @@ fn zirCrustUnsafeBlock(
     return sema.resolveBlockBody(parent_block, src, &child_block, body, inst, &label.merges);
 }
 
-fn zirCrustRegionBegin(
+fn zirGigRegionBegin(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.CrustRegionBegin, extended.operand).data;
+    const extra = sema.code.extraData(Zir.Inst.GigRegionBegin, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const region_ty = try sema.getStdLangType(src, .Region);
     try sema.ensureLayoutResolved(region_ty, src, .init);
@@ -36204,7 +36204,7 @@ fn zirCrustRegionBegin(
         return sema.fail(block, src, "'region' blocks are runtime lexical arenas and cannot be evaluated at comptime", .{});
     }
     return block.addInst(.{
-        .tag = .crust_region_begin,
+        .tag = .gig_region_begin,
         .data = .{ .ty_pl = .{
             .ty = region_ty,
             .payload = extended.small,
@@ -36212,7 +36212,7 @@ fn zirCrustRegionBegin(
     });
 }
 
-fn zirCrustRegionEnd(
+fn zirGigRegionEnd(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
@@ -36220,7 +36220,7 @@ fn zirCrustRegionEnd(
     _ = sema;
     if (block.isComptime() or block.is_typeof) return .void_value;
     _ = try block.addInst(.{
-        .tag = .crust_region_end,
+        .tag = .gig_region_end,
         .data = .{ .pl_op = .{
             .operand = .none,
             .payload = extended.small,
@@ -36229,7 +36229,7 @@ fn zirCrustRegionEnd(
     return .void_value;
 }
 
-fn zirCrustScopeBegin(
+fn zirGigScopeBegin(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
@@ -36241,7 +36241,7 @@ fn zirCrustScopeBegin(
     }
     const io_ref: Air.Inst.Ref = if (extra.operand != .none) sema.resolveInst(extra.operand) else .none;
     _ = try block.addInst(.{
-        .tag = .crust_scope_begin,
+        .tag = .gig_scope_begin,
         .data = .{ .pl_op = .{
             .operand = io_ref,
             .payload = extended.small,
@@ -36250,7 +36250,7 @@ fn zirCrustScopeBegin(
     return .void_value;
 }
 
-fn zirCrustScopeEnd(
+fn zirGigScopeEnd(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
@@ -36258,7 +36258,7 @@ fn zirCrustScopeEnd(
     _ = sema;
     if (block.isComptime() or block.is_typeof) return .void_value;
     _ = try block.addInst(.{
-        .tag = .crust_scope_end,
+        .tag = .gig_scope_end,
         .data = .{ .pl_op = .{
             .operand = .none,
             .payload = extended.small,
@@ -36267,7 +36267,7 @@ fn zirCrustScopeEnd(
     return .void_value;
 }
 
-fn zirCrustSpawn(
+fn zirGigSpawn(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
@@ -36275,7 +36275,7 @@ fn zirCrustSpawn(
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const extra = sema.code.extraData(Zir.Inst.CrustSpawn, extended.operand);
+    const extra = sema.code.extraData(Zir.Inst.GigSpawn, extended.operand);
     const src = block.nodeOffset(extra.data.node);
     if (block.isComptime()) {
         return sema.fail(block, src, "'spawn' cannot be evaluated at comptime", .{});
@@ -36326,8 +36326,8 @@ fn zirCrustSpawn(
     const ret_ty: Type = .fromInterned(fn_info.return_type);
     try sema.ensureLayoutResolved(ret_ty, src, .return_type);
 
-    try sema.air_extra.ensureUnusedCapacity(sema.gpa, @typeInfo(Air.CrustSpawn).@"struct".field_names.len + coerced_args.len);
-    const payload = sema.addExtraAssumeCapacity(Air.CrustSpawn{
+    try sema.air_extra.ensureUnusedCapacity(sema.gpa, @typeInfo(Air.GigSpawn).@"struct".field_names.len + coerced_args.len);
+    const payload = sema.addExtraAssumeCapacity(Air.GigSpawn{
         .scope_id = extended.small,
         .callee = callee_ref,
         .args_len = @intCast(coerced_args.len),
@@ -36335,7 +36335,7 @@ fn zirCrustSpawn(
     sema.air_extra.appendSliceAssumeCapacity(@ptrCast(coerced_args));
 
     return block.addInst(.{
-        .tag = .crust_spawn,
+        .tag = .gig_spawn,
         .data = .{ .ty_pl = .{
             .ty = ret_ty,
             .payload = payload,
@@ -36343,7 +36343,7 @@ fn zirCrustSpawn(
     });
 }
 
-fn zirCrustJoin(
+fn zirGigJoin(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
@@ -36355,5 +36355,5 @@ fn zirCrustJoin(
     }
     const task_ref = sema.resolveInst(extra.operand);
     const task_ty = sema.typeOf(task_ref);
-    return block.addTyOp(.crust_join, task_ty, task_ref);
+    return block.addTyOp(.gig_join, task_ty, task_ref);
 }

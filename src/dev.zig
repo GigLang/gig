@@ -80,7 +80,7 @@ pub const Env = enum {
                 .loongarch_backend,
                 .powerpc_backend,
                 .riscv64_backend,
-                // Legacy Zig commands removed in Crust.
+                // Legacy Zig commands removed in Gig.
                 .translate_c_command,
                 .zen_command,
                 => false,

@@ -1,0 +1,60 @@
+// EXPECT-STDOUT: unique-ok
+const std = @import("std");
+
+const Inner = struct {
+    tag: u32,
+};
+
+const Box = struct {
+    id: u32,
+    count: u64,
+    inner: unique Inner,
+};
+
+fn bump(b: unique Box, delta: u64) unique Box {
+    const next_count = b.count + delta;
+    return with(move b, .{ .count = next_count });
+}
+
+fn inspectFrozen(f: frozen Box) u64 {
+    return f.id + f.count + f.inner.tag;
+}
+
+pub fn main() void {
+    // Comptime reflection on Gig qualifiers
+    comptime {
+        const ref_info = @typeInfo(&u32).pointer;
+        if (ref_info.attrs.is_raw) @compileError("&u32 must not be raw");
+        if (!ref_info.attrs.@"const") @compileError("&u32 must be immutable");
+
+        const raw_info = @typeInfo(*raw u32).pointer;
+        if (!raw_info.attrs.is_raw) @compileError("*raw u32 must be raw");
+
+        const uniq_slice = @typeInfo(unique []u8).pointer;
+        if (!uniq_slice.attrs.is_unique) @compileError("unique []u8 must set is_unique");
+
+        const froz_slice = @typeInfo(frozen []u8).pointer;
+        if (!froz_slice.attrs.is_frozen) @compileError("frozen []u8 must set is_frozen");
+
+        const ufn_info = @typeInfo(unsafe fn (*raw u32) void).@"fn";
+        if (!ufn_info.attrs.is_unsafe) @compileError("unsafe fn must set is_unsafe");
+
+        const sfn_info = @typeInfo(fn (u32) void).@"fn";
+        if (sfn_info.attrs.is_unsafe) @compileError("safe fn must not set is_unsafe");
+    }
+
+    const b0: unique Box = .{
+        .id = 10,
+        .count = 5,
+        .inner = .{ .tag = 7 },
+    };
+    const b1 = bump(move b0, 20);
+    const frozen_box = freeze(move b1);
+
+    // Frozen values can be read multiple times with zero synchronization.
+    const r1 = inspectFrozen(frozen_box);
+    const r2 = inspectFrozen(frozen_box);
+    std.debug.assert(r1 == 42);
+    std.debug.assert(r2 == 42);
+    std.debug.writeStdout("unique-ok\n");
+}

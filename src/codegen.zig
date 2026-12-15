@@ -344,7 +344,7 @@ pub fn generateSymbol(
         .array_type,
         .vector_type,
         .opt_type,
-        .crust_qual_type,
+        .gig_qual_type,
         .anyframe_type,
         .error_union_type,
         .simple_type,
@@ -437,7 +437,7 @@ pub fn generateSymbol(
             const int_tag_ty = ty.backingIntType(zcu);
             try generateSymbol(bin_file, pt, try pt.getCoerced(Value.fromInterned(enum_tag.int), int_tag_ty), w, reloc_parent);
         },
-        .crust_val => |cv| try generateSymbol(bin_file, pt, .fromInterned(cv.val), w, reloc_parent),
+        .gig_val => |cv| try generateSymbol(bin_file, pt, .fromInterned(cv.val), w, reloc_parent),
         .float => |float| storage: switch (float.storage) {
             .f16 => |f16_val| try w.writeInt(u16, @bitCast(f16_val), endian),
             .f32 => |f32_val| try w.writeInt(u32, @bitCast(f32_val), endian),
@@ -1101,7 +1101,7 @@ pub fn flattenType(items_buf: []FlattenedItem, ty: Type, zcu: *Zcu, opts: struct
             return items;
         },
         .opt_type, .error_union_type => return null,
-        .crust_qual_type => |qual| return flattenType(items_buf, .fromInterned(qual.child), zcu, opts),
+        .gig_qual_type => |qual| return flattenType(items_buf, .fromInterned(qual.child), zcu, opts),
         .simple_type => |simple_type| switch (simple_type) {
             .f16,
             .f32,
@@ -1222,7 +1222,7 @@ pub fn flattenType(items_buf: []FlattenedItem, ty: Type, zcu: *Zcu, opts: struct
         .ptr,
         .slice,
         .opt,
-        .crust_val,
+        .gig_val,
         .aggregate,
         .un,
         .bitpack,

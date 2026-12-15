@@ -9,7 +9,7 @@ const Io = std.Io;
 const tests = @import("test/tests.zig");
 const DevEnv = @import("src/dev.zig").Env;
 
-const crust_version: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0, .pre = "dev" };
+const gig_version: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0, .pre = "dev" };
 const stack_size = 46 * 1024 * 1024;
 
 const IoMode = enum { threaded, evented };
@@ -159,7 +159,7 @@ pub fn build(b: *std.Build) !void {
         b.installDirectory(.{
             .source_dir = b.path("lib"),
             .install_dir = if (flat) .prefix else .lib,
-            .install_subdir = if (flat) "lib" else "crust",
+            .install_subdir = if (flat) "lib" else "gig",
             .exclude_extensions = &[_][]const u8{
                 // exclude files from lib/std/compress/flate/testdata
                 ".expect",
@@ -309,7 +309,7 @@ pub fn build(b: *std.Build) !void {
         switch (mem.countScalar(u8, git_describe, '-')) {
             0 => {
                 if (!mem.eql(u8, git_describe, version_string)) {
-                    std.process.fatal("crust version {q} does not match Git tag {q}", .{
+                    std.process.fatal("gig version {q} does not match Git tag {q}", .{
                         version_string, git_describe,
                     });
                 }
@@ -322,9 +322,9 @@ pub fn build(b: *std.Build) !void {
                 const commit_id = it.next().?;
 
                 const ancestor_ver = try std.SemanticVersion.parse(tagged_ancestor);
-                if (crust_version.order(ancestor_ver) != .gt) {
-                    std.process.fatal("crust version {f} must be greater than tagged ancestor {qf}", .{
-                        crust_version, ancestor_ver,
+                if (gig_version.order(ancestor_ver) != .gt) {
+                    std.process.fatal("gig version {f} must be greater than tagged ancestor {qf}", .{
+                        gig_version, ancestor_ver,
                     });
                 }
 
@@ -704,28 +704,28 @@ pub fn build(b: *std.Build) !void {
         .test_target_filters = test_target_filters,
     })) |test_llvm_ir_step| test_step.dependOn(test_llvm_ir_step);
 
-    const test_crust_step = b.step("test-crust", "Run the Crust language and compiler test suite");
-    const crust_test_runner = b.addExecutable(.{
-        .name = "crust-test-runner",
+    const test_gig_step = b.step("test-gig", "Run the Gig language and compiler test suite");
+    const gig_test_runner = b.addExecutable(.{
+        .name = "gig-test-runner",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("test/crust/runner.zig"),
+            .root_source_file = b.path("test/gig/runner.zig"),
             .target = b.graph.host,
             .optimize = .debug,
         }),
     });
-    const run_crust_tests = b.addRunArtifact(crust_test_runner);
-    run_crust_tests.addArtifactArg(exe);
-    run_crust_tests.addDirectoryArg(b.path("lib"));
-    run_crust_tests.addDirectoryArg(b.path("test/crust"));
+    const run_gig_tests = b.addRunArtifact(gig_test_runner);
+    run_gig_tests.addArtifactArg(exe);
+    run_gig_tests.addDirectoryArg(b.path("lib"));
+    run_gig_tests.addDirectoryArg(b.path("test/gig"));
     if (test_filters.len > 0) {
         for (test_filters) |f| {
-            run_crust_tests.addArg("--filter");
-            run_crust_tests.addArg(f);
+            run_gig_tests.addArg("--filter");
+            run_gig_tests.addArg(f);
         }
     }
-    test_crust_step.dependOn(&run_crust_tests.step);
+    test_gig_step.dependOn(&run_gig_tests.step);
 
-    const update_mingw_step = b.step("update-mingw", "Update crust's bundled mingw");
+    const update_mingw_step = b.step("update-mingw", "Update gig's bundled mingw");
     const opt_mingw_src_path = b.option([]const u8, "mingw-src", "path to mingw-w64 source directory");
     if (opt_mingw_src_path) |mingw_src_path| {
         const update_mingw_exe = b.addExecutable(.{
@@ -857,7 +857,7 @@ fn addCompilerMod(b: *std.Build, options: AddCompilerModOptions) *std.Build.Modu
 
 fn addCompilerStep(b: *std.Build, options: AddCompilerModOptions) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
-        .name = "crust",
+        .name = "gig",
         // This number should never be raised. If the value is exceeded, then
         // it is considered a bug in the Zig project that building the
         // compiler takes more than 8G of memory.

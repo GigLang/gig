@@ -72,13 +72,13 @@ var stdin_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
 var stdout_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
 
 const normal_usage =
-    \\Usage: crust [command] [options]
+    \\Usage: gig [command] [options]
     \\
     \\Commands:
     \\
-    \\  build            Build project from build.crust
+    \\  build            Build project from build.gig
     \\  fetch            Copy a package into global cache and print its hash
-    \\  init             Initialize a Crust package in the current directory
+    \\  init             Initialize a Gig package in the current directory
     \\
     \\  build-exe        Create executable from source or object files
     \\  build-lib        Create library from source or object files
@@ -87,23 +87,23 @@ const normal_usage =
     \\  test-obj         Create object for unit testing
     \\  run              Create executable and run immediately
     \\
-    \\  ast-check        Look for simple compile errors in any set of .crust files
-    \\  fmt              Reformat Crust source into canonical form
+    \\  ast-check        Look for simple compile errors in any set of .gig files
+    \\  fmt              Reformat Gig source into canonical form
     \\  reduce           Minimize a bug report
     \\
     \\  ar               Combine object files into static archive
-    \\  cc               Use Crust as a drop-in C compiler
-    \\  c++              Use Crust as a drop-in C++ compiler
-    \\  dlltool          Use Crust as a drop-in dlltool.exe
-    \\  lib              Use Crust as a drop-in lib.exe
+    \\  cc               Use Gig as a drop-in C compiler
+    \\  c++              Use Gig as a drop-in C++ compiler
+    \\  dlltool          Use Gig as a drop-in dlltool.exe
+    \\  lib              Use Gig as a drop-in lib.exe
     \\  objcopy          Manipulate executables and relocatables
     \\  objdump          Print information about executables and relocatables
-    \\  ranlib           Use Crust as a drop-in ranlib
-    \\  rc               Use Crust as a drop-in rc.exe
+    \\  ranlib           Use Gig as a drop-in ranlib
+    \\  rc               Use Gig as a drop-in rc.exe
     \\
     \\  env              Print lib path, std path, cache directory, and version
     \\  help             Print this help and exit
-    \\  cache-cat        Print a crust-cache manifest file as zon
+    \\  cache-cat        Print a gig-cache manifest file as zon
     \\  std              View standard library documentation in a browser
     \\  libc             Display native libc paths file or validate one
     \\  targets          List available compilation targets
@@ -349,7 +349,7 @@ fn mainArgs(
         .build, .fetch, .init, .libc, .@"cache-cat" => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
                 .cmd_name = "maker",
-                .root_src_path = "Maker.crust",
+                .root_src_path = "Maker.gig",
                 .prepend_cmd = cmd,
                 .prepend_zig_lib_dir_path = true,
                 .prepend_global_cache_path = true,
@@ -475,7 +475,7 @@ fn mainArgs(
         .reduce => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
                 .cmd_name = "reduce",
-                .root_src_path = "reduce.crust",
+                .root_src_path = "reduce.gig",
             });
         },
         .help, .@"-h", .@"--help" => {
@@ -498,14 +498,14 @@ fn mainArgs(
 }
 
 const compile_usage =
-    \\Usage: crust build-exe   [options] [files]
-    \\       crust build-lib   [options] [files]
-    \\       crust build-obj   [options] [files]
-    \\       crust test        [options] [files]
-    \\       crust run         [options] [files] [-- [args]]
+    \\Usage: gig build-exe   [options] [files]
+    \\       gig build-lib   [options] [files]
+    \\       gig build-obj   [options] [files]
+    \\       gig test        [options] [files]
+    \\       gig run         [options] [files] [-- [args]]
     \\
     \\Supported file types:
-    \\                       .crust    Crust source code
+    \\                       .gig    Gig source code
     \\                           .o    ELF object file
     \\                           .o    Mach-O (macOS) object file
     \\                           .o    WebAssembly object file
@@ -1936,12 +1936,12 @@ fn buildOutputType(
                     },
                     .zig => {
                         if (root_src_file) |other| {
-                            fatal("found another crust file {q} after root source file {q}", .{ arg, other });
+                            fatal("found another gig file {q} after root source file {q}", .{ arg, other });
                         } else root_src_file = arg;
                     },
                     .unknown => {
                         if (std.ascii.eqlIgnoreCase(".zig", fs.path.extension(arg))) {
-                            fatal("'.zig' files are not supported by Crust; Crust has no backward compatibility with Zig (use '.crust')", .{});
+                            fatal("'.zig' files are not supported by Gig; Gig has no backward compatibility with Zig (use '.gig')", .{});
                         }
                         if (std.ascii.eqlIgnoreCase(".xml", fs.path.extension(arg))) {
                             warn("embedded manifest files must have the extension '.manifest'", .{});
@@ -3184,10 +3184,10 @@ fn buildOutputType(
     }
 
     if (show_builtin and root_src_file == null) {
-        // Without this, there will be no main module created and no crust
-        // compilation unit, and therefore also no builtin.crust contents
+        // Without this, there will be no main module created and no gig
+        // compilation unit, and therefore also no builtin.gig contents
         // created.
-        root_src_file = "builtin.crust";
+        root_src_file = "builtin.gig";
     }
 
     implicit_root_mod: {
@@ -3343,7 +3343,7 @@ fn buildOutputType(
     // When you're testing std, the main module is std, and we need to avoid duplicating the module.
     const main_mod_is_std = main_mod.root.root == .zig_lib and
         mem.eql(u8, main_mod.root.sub_path, "std") and
-        mem.eql(u8, main_mod.root_src_path, "std.crust");
+        mem.eql(u8, main_mod.root_src_path, "std.gig");
 
     const std_mod = m: {
         if (main_mod_is_std) break :m main_mod;
@@ -3370,7 +3370,7 @@ fn buildOutputType(
             } else try Module.create(arena, .{
                 .paths = .{
                     .root = try .fromRoot(arena, dirs, .zig_lib, "compiler"),
-                    .root_src_path = "test_runner.crust",
+                    .root_src_path = "test_runner.gig",
                 },
                 .fully_qualified_name = "root",
                 .cc_argv = &.{},
@@ -5563,9 +5563,9 @@ fn parseCodeModel(arg: []const u8) std.lang.CodeModel {
 }
 
 const usage_ast_check =
-    \\Usage: crust ast-check [file]
+    \\Usage: gig ast-check [file]
     \\
-    \\    Given a .crust source file or .zon file, reports any compile errors
+    \\    Given a .gig source file or .zon file, reports any compile errors
     \\    that can be ascertained on the basis of the source code alone,
     \\    without target information or type checking.
     \\
@@ -5636,7 +5636,7 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
         if (force_zon) break :mode .zon;
         if (zig_source_path) |path| {
             if (mem.endsWith(u8, path, ".zig")) {
-                fatal("'.zig' files are not supported by Crust; use '.crust'", .{});
+                fatal("'.zig' files are not supported by Gig; use '.gig'", .{});
             }
             if (mem.endsWith(u8, path, ".zon")) {
                 break :mode .zon;

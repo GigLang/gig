@@ -1,0 +1,225 @@
+//! Gig core debugging, assertions, stderr output, and panic runtime.
+
+const builtin = @import("builtin");
+
+pub fn assert(ok: bool) void {
+    if (!ok) @panic("assertion failed");
+}
+
+pub fn writeStdout(bytes: []u8) void {
+    _ = writeFd(1, bytes);
+}
+
+pub fn writeStderr(bytes: []u8) void {
+    _ = writeFd(2, bytes);
+}
+
+pub fn writeFd(fd: usize, bytes: []u8) usize {
+    if (bytes.len == 0) return 0;
+    return unsafe blk: {
+        if (builtin.os.tag == .linux) {
+            if (builtin.cpu.arch == .x86_64) {
+                break :blk asm volatile ("syscall"
+                    : [ret] "={rax}" (-> usize),
+                    : [num] "{rax}" (@as(usize, 1)),
+                      [fd] "{rdi}" (fd),
+                      [buf] "{rsi}" (@intFromPtr(bytes.ptr)),
+                      [len] "{rdx}" (bytes.len),
+                    : .{ .rcx = true, .r11 = true, .memory = true });
+            }
+            if (builtin.cpu.arch == .aarch64) {
+                break :blk asm volatile ("svc #0"
+                    : [ret] "={x0}" (-> usize),
+                    : [num] "{x8}" (@as(usize, 64)),
+                      [fd] "{x0}" (fd),
+                      [buf] "{x1}" (@intFromPtr(bytes.ptr)),
+                      [len] "{x2}" (bytes.len),
+                    : .{ .memory = true });
+            }
+        }
+        break :blk 0;
+    };
+}
+
+pub fn exitProcess(code: u8) noreturn {
+    unsafe {
+        if (builtin.os.tag == .linux) {
+            if (builtin.cpu.arch == .x86_64) {
+                _ = asm volatile ("syscall"
+                    :
+                    : [num] "{rax}" (@as(usize, 231)),
+                      [code] "{rdi}" (@as(usize, code)),
+                    : .{ .rcx = true, .r11 = true, .memory = true });
+            } else if (builtin.cpu.arch == .aarch64) {
+                _ = asm volatile ("svc #0"
+                    :
+                    : [num] "{x8}" (@as(usize, 94)),
+                      [code] "{x0}" (@as(usize, code)),
+                    : .{ .memory = true });
+            }
+        }
+    }
+    @trap();
+}
+
+pub fn defaultPanic(msg: []u8, ret_addr: ?usize) noreturn {
+    @branchHint(.cold);
+    _ = ret_addr;
+    writeStderr("panic: ");
+    writeStderr(msg);
+    writeStderr("\n");
+    exitProcess(1);
+}
+
+pub fn FullPanic(comptime panicFn: fn ([]u8, ?usize) noreturn) type {
+    return struct {
+        pub fn call(msg: []u8, ra: ?usize) noreturn {
+            @branchHint(.cold);
+            panicFn(msg, ra);
+        }
+
+        pub fn sentinelMismatch(expected: anytype, found: @TypeOf(expected)) noreturn {
+            @branchHint(.cold);
+            _ = found;
+            call("sentinel mismatch", null);
+        }
+
+        pub fn unwrapError(err: anyerror) noreturn {
+            @branchHint(.cold);
+            call(@errorName(err), null);
+        }
+
+        pub fn outOfBounds(index: usize, len: usize) noreturn {
+            @branchHint(.cold);
+            _ = index;
+            _ = len;
+            call("index out of bounds", null);
+        }
+
+        pub fn startGreaterThanEnd(start: usize, end: usize) noreturn {
+            @branchHint(.cold);
+            _ = start;
+            _ = end;
+            call("start index is larger than end index", null);
+        }
+
+        pub fn inactiveUnionField(active: anytype, accessed: @TypeOf(active)) noreturn {
+            @branchHint(.cold);
+            _ = accessed;
+            call("access of inactive union field", null);
+        }
+
+        pub fn sliceCastLenRemainder(rem: usize) noreturn {
+            @branchHint(.cold);
+            _ = rem;
+            call("slice cast length remainder", null);
+        }
+
+        pub fn reachedUnreachable() noreturn {
+            @branchHint(.cold);
+            call("reached unreachable code", null);
+        }
+
+        pub fn unwrapNull() noreturn {
+            @branchHint(.cold);
+            call("attempt to use null value", null);
+        }
+
+        pub fn castToNull() noreturn {
+            @branchHint(.cold);
+            call("cast causes pointer to be null", null);
+        }
+
+        pub fn incorrectAlignment() noreturn {
+            @branchHint(.cold);
+            call("incorrect alignment", null);
+        }
+
+        pub fn invalidErrorCode() noreturn {
+            @branchHint(.cold);
+            call("invalid error code", null);
+        }
+
+        pub fn unexpectedErrorCode(code: anyerror) noreturn {
+            @branchHint(.cold);
+            call(@errorName(code), null);
+        }
+
+        pub fn integerOutOfBounds() noreturn {
+            @branchHint(.cold);
+            call("integer does not fit in destination type", null);
+        }
+
+        pub fn integerOverflow() noreturn {
+            @branchHint(.cold);
+            call("integer overflow", null);
+        }
+
+        pub fn shlOverflow() noreturn {
+            @branchHint(.cold);
+            call("left shift overflowed bits", null);
+        }
+
+        pub fn shrOverflow() noreturn {
+            @branchHint(.cold);
+            call("right shift overflowed bits", null);
+        }
+
+        pub fn divideByZero() noreturn {
+            @branchHint(.cold);
+            call("division by zero", null);
+        }
+
+        pub fn exactDivisionRemainder() noreturn {
+            @branchHint(.cold);
+            call("exact division produced remainder", null);
+        }
+
+        pub fn integerPartOutOfBounds() noreturn {
+            @branchHint(.cold);
+            call("integer part of floating point value out of bounds", null);
+        }
+
+        pub fn corruptSwitch() noreturn {
+            @branchHint(.cold);
+            call("switch on corrupt value", null);
+        }
+
+        pub fn shiftRhsTooBig() noreturn {
+            @branchHint(.cold);
+            call("shift amount is greater than the type size", null);
+        }
+
+        pub fn invalidEnumValue() noreturn {
+            @branchHint(.cold);
+            call("invalid enum value", null);
+        }
+
+        pub fn forLenMismatch() noreturn {
+            @branchHint(.cold);
+            call("for loop over objects with non-equal lengths", null);
+        }
+
+        pub fn copyLenMismatch() noreturn {
+            @branchHint(.cold);
+            call("source and destination arguments have non-equal lengths", null);
+        }
+
+        pub fn memcpyAlias() noreturn {
+            @branchHint(.cold);
+            call("@memcpy arguments alias", null);
+        }
+
+        pub fn noreturnReturned() noreturn {
+            @branchHint(.cold);
+            call("noreturn function returned", null);
+        }
+
+        pub fn loadUninstantiableType() noreturn {
+            @branchHint(.cold);
+            call("attempted to load uninstantiable type", null);
+        }
+    };
+}
+
+pub const simple_panic = FullPanic(defaultPanic);

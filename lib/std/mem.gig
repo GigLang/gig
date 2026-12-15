@@ -1,0 +1,173 @@
+//! Gig memory utilities and safe affine ownership primitives (`OwnedBox`,
+//! `OwnedSlice`, `Allocator`).
+//!
+//! Unlike Zig's `std.mem.Allocator`, Gig's `Allocator.free` and `destroy`
+//! CONSUME `unique OwnedSlice(T)` / `unique OwnedBox(T)` by `move`, statically
+//! preventing use-after-free, double-free, and stale-alias-after-realloc.
+
+const std = @import("std.gig");
+const builtin = @import("builtin");
+
+pub fn eql(comptime T: type, a: []T, b: []T) bool {
+    if (a.len != b.len) return false;
+    return eqlLoop(T, a, b, 0);
+}
+
+fn eqlLoop(comptime T: type, a: []T, b: []T, i: usize) bool {
+    if (i >= a.len) return true;
+    if (a[i] != b[i]) return false;
+    tail return eqlLoop(T, a, b, i + 1);
+}
+
+pub fn startsWith(comptime T: type, haystack: []T, needle: []T) bool {
+    if (needle.len > haystack.len) return false;
+    return eql(T, haystack[0..needle.len], needle);
+}
+
+pub fn endsWith(comptime T: type, haystack: []T, needle: []T) bool {
+    if (needle.len > haystack.len) return false;
+    return eql(T, haystack[haystack.len - needle.len .. haystack.len], needle);
+}
+
+pub fn indexOfScalar(comptime T: type, slice: []T, value: T) ?usize {
+    return indexOfLoop(T, slice, value, 0);
+}
+
+fn indexOfLoop(comptime T: type, slice: []T, value: T, i: usize) ?usize {
+    if (i >= slice.len) return null;
+    if (slice[i] == value) return i;
+    tail return indexOfLoop(T, slice, value, i + 1);
+}
+
+/// Affine heap-allocated single value. Must be freed via `alloc.destroy(move box)`.
+pub fn OwnedBox(comptime T: type) type {
+    return struct {
+        ptr: *raw T,
+
+        const Self = @This();
+
+        pub fn get(self: &Self) T {
+            return unsafe blk: {
+                break :blk self.ptr.*;
+            };
+        }
+
+        pub fn set(box: unique Self, val: T) unique Self {
+            unsafe {
+                box.ptr.* = val;
+            }
+            return move box;
+        }
+    };
+}
+
+/// Affine heap-allocated contiguous slice.
+/// Consumed on `free`, `realloc`, or `set`, eliminating UAF and stale aliases.
+pub fn OwnedSlice(comptime T: type) type {
+    return struct {
+        ptr: [*]raw T,
+        len: usize,
+
+        const Self = @This();
+
+        pub fn asSlice(self: &Self) []T {
+            return unsafe blk: {
+                const ro: [*]raw const T = self.ptr;
+                break :blk ro[0..self.len];
+            };
+        }
+
+        pub fn get(self: &Self, index: usize) T {
+            if (index >= self.len) @panic("OwnedSlice index out of bounds");
+            return unsafe blk: {
+                break :blk self.ptr[index];
+            };
+        }
+
+        /// Functional-but-in-place element update: because `slice` is `unique`,
+        /// alias count is statically proven to be 1, so we overwrite in place!
+        pub fn set(slice: unique Self, index: usize, value: T) unique Self {
+            if (index >= slice.len) @panic("OwnedSlice index out of bounds");
+            unsafe {
+                slice.ptr[index] = value;
+            }
+            return move slice;
+        }
+    };
+}
+
+/// Safe explicit allocator capability using affine move-consuming ownership.
+pub const Allocator = struct {
+    ptr: ?*raw anyopaque,
+    vtable: &VTable,
+
+    pub const Error = error{OutOfMemory};
+
+    pub const VTable = struct {
+        allocBytes: &fn (?*raw anyopaque, usize, usize) Error![*]raw u8,
+        freeBytes: &fn (?*raw anyopaque, [*]raw u8, usize) void,
+    };
+
+    pub fn create(self: Allocator, comptime T: type, value: T) Error!unique OwnedBox(T) {
+        return unsafe blk: {
+            const raw_bytes = try self.vtable.allocBytes(self.ptr, @sizeOf(T), @alignOf(T));
+            const typed: *raw T = @ptrCast(@alignCast(raw_bytes));
+            typed.* = value;
+            break :blk .{ .ptr = typed };
+        };
+    }
+
+    pub fn destroy(self: Allocator, comptime T: type, box: unique OwnedBox(T)) void {
+        unsafe {
+            const raw_bytes: [*]raw u8 = @ptrCast(box.ptr);
+            self.vtable.freeBytes(self.ptr, raw_bytes, @sizeOf(T));
+        }
+    }
+
+    pub fn alloc(self: Allocator, comptime T: type, count: usize, fill: T) Error!unique OwnedSlice(T) {
+        return unsafe blk: {
+            const byte_len = count * @sizeOf(T);
+            const raw_bytes = try self.vtable.allocBytes(self.ptr, if (byte_len == 0) 1 else byte_len, @alignOf(T));
+            const typed: [*]raw T = @ptrCast(@alignCast(raw_bytes));
+            fillLoop(T, typed, fill, 0, count);
+            break :blk .{ .ptr = typed, .len = count };
+        };
+    }
+
+    pub fn free(self: Allocator, comptime T: type, slice: unique OwnedSlice(T)) void {
+        unsafe {
+            const byte_len = slice.len * @sizeOf(T);
+            const raw_bytes: [*]raw u8 = @ptrCast(slice.ptr);
+            self.vtable.freeBytes(self.ptr, raw_bytes, if (byte_len == 0) 1 else byte_len);
+        }
+    }
+
+    pub fn realloc(self: Allocator, comptime T: type, old: unique OwnedSlice(T), new_len: usize, fill: T) Error!unique OwnedSlice(T) {
+        return unsafe blk: {
+            const new_bytes = new_len * @sizeOf(T);
+            const raw_new = try self.vtable.allocBytes(self.ptr, if (new_bytes == 0) 1 else new_bytes, @alignOf(T));
+            const typed_new: [*]raw T = @ptrCast(@alignCast(raw_new));
+            const copy_n = if (old.len < new_len) old.len else new_len;
+            copyLoop(T, typed_new, old.ptr, 0, copy_n);
+            if (new_len > copy_n) {
+                fillLoop(T, typed_new, fill, copy_n, new_len);
+            }
+            const old_bytes = old.len * @sizeOf(T);
+            const raw_old: [*]raw u8 = @ptrCast(old.ptr);
+            self.vtable.freeBytes(self.ptr, raw_old, if (old_bytes == 0) 1 else old_bytes);
+            break :blk .{ .ptr = typed_new, .len = new_len };
+        };
+    }
+
+    unsafe fn fillLoop(comptime T: type, dst: [*]raw T, value: T, idx: usize, len: usize) void {
+        if (idx >= len) return;
+        dst[idx] = value;
+        tail return fillLoop(T, dst, value, idx + 1, len);
+    }
+
+    unsafe fn copyLoop(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, len: usize) void {
+        if (idx >= len) return;
+        dst[idx] = src[idx];
+        tail return copyLoop(T, dst, src, idx + 1, len);
+    }
+};

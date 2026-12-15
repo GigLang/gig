@@ -1006,7 +1006,7 @@ pub const DeclGen = struct {
             .array_type,
             .vector_type,
             .opt_type,
-            .crust_qual_type,
+            .gig_qual_type,
             .anyframe_type,
             .error_union_type,
             .simple_type,
@@ -1060,7 +1060,7 @@ pub const DeclGen = struct {
                 try w.writeAll(" }");
             },
             .enum_tag => |enum_tag| try dg.renderValue(w, .fromInterned(enum_tag.int), location),
-            .crust_val => |cv| try dg.renderValue(w, .fromInterned(cv.val), location),
+            .gig_val => |cv| try dg.renderValue(w, .fromInterned(cv.val), location),
             .float => {
                 const bits = ty.floatBits(target);
                 const f128_val = val.toFloat(f128, zcu);
@@ -1549,7 +1549,7 @@ pub const DeclGen = struct {
                         try w.writeByte('}');
                     },
                 },
-                .crust_qual_type => |qual| try dg.renderUndefValue(w, .fromInterned(qual.child), location),
+                .gig_qual_type => |qual| try dg.renderUndefValue(w, .fromInterned(qual.child), location),
                 .opt_type => |child_type| switch (CType.classifyOptional(ty, zcu)) {
                     .npv_payload => unreachable, // opv optional
 
@@ -1731,7 +1731,7 @@ pub const DeclGen = struct {
                 .ptr,
                 .slice,
                 .opt,
-                .crust_val,
+                .gig_val,
                 .aggregate,
                 .un,
                 .bitpack,
@@ -2095,7 +2095,7 @@ pub fn genHeader(zcu: *Zcu, w: *Writer) !void {
     };
     try w.print(
         \\#define ZIG_TARGET_MAX_INT_ALIGNMENT {d}
-        \\#include "crust.h"
+        \\#include "gig.h"
         \\
         \\
     ,
@@ -2782,14 +2782,14 @@ fn genBodyInner(f: *Function, body: []const Air.Inst.Index) Error!void {
             // zig fmt: off
             .inferred_alloc,
             .inferred_alloc_comptime,
-            .crust_move,
-            .crust_freeze,
-            .crust_region_begin,
-            .crust_region_end,
-            .crust_scope_begin,
-            .crust_scope_end,
-            .crust_spawn,
-            .crust_join,
+            .gig_move,
+            .gig_freeze,
+            .gig_region_begin,
+            .gig_region_end,
+            .gig_scope_begin,
+            .gig_scope_end,
+            .gig_spawn,
+            .gig_join,
             => unreachable,
 
             // Possible because `Air.Legalize.scalarize_bit_cast_vector_non_elementwise` is enabled.
