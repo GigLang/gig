@@ -52,6 +52,15 @@ pub const byte_size_in_bits = 8;
 /// The byte order of an integer in memory.
 pub const Endian = std.lang.Endian;
 
+/// The byte order of the target.
+///
+/// WALL: `std.lang.Endian.native` does not compile yet (`Target.Cpu.Arch.endian` is not ported), so the byte
+/// order is decided here from the list of big-endian architectures.
+pub const native_endian: Endian = switch (builtin.cpu.arch) {
+    .aarch64_be, .armeb, .arceb, .bpfeb, .hppa, .hppa64, .m68k, .m88k, .microblaze, .mips, .mips64, .powerpc, .powerpc64, .riscv32be, .riscv64be, .s390x, .sheb, .sparc, .sparc64 => .big,
+    else => .little,
+};
+
 // ---- searching ---------------------------------------------------------------------------------------
 //
 // Zig's loops with a mutable index become `for` loops that `return` early, or self tail calls that carry the
@@ -1309,6 +1318,437 @@ test reverseIterator {
     const aa = reverseIterator(&array).next();
     try std.testing.expectEqual(@as(?i32, 7), aa[1]);
     try std.testing.expectEqual(@as(?i32, 3), aa[0].next()[1]);
+}
+
+// ---- alignment ---------------------------------------------------------------------------------------
+
+/// Stored as a power-of-two.
+pub const Alignment = enum(std.math.Log2Int(usize)) {
+    @"1" = 0,
+    @"2" = 1,
+    @"4" = 2,
+    @"8" = 3,
+    @"16" = 4,
+    @"32" = 5,
+    @"64" = 6,
+    _,
+
+    pub fn toByteUnits(a: Alignment) usize {
+        return @as(usize, 1) << @backingInt(a);
+    }
+
+    pub fn fromByteUnits(n: usize) Alignment {
+        std.debug.assert(std.math.isPowerOfTwo(n));
+        return @fromBackingInt(@intCast(@ctz(n)));
+    }
+
+    pub fn fromByteUnitsOptional(maybe_n: ?usize) ?Alignment {
+        return if (maybe_n) |n| fromByteUnits(n) else null;
+    }
+
+    pub inline fn of(comptime T: type) Alignment {
+        return comptime fromByteUnits(@alignOf(T));
+    }
+
+    pub fn order(lhs: Alignment, rhs: Alignment) std.math.Order {
+        return std.math.order(@backingInt(lhs), @backingInt(rhs));
+    }
+
+    pub fn compare(lhs: Alignment, op: std.math.CompareOperator, rhs: Alignment) bool {
+        return std.math.compare(@backingInt(lhs), op, @backingInt(rhs));
+    }
+
+    pub fn max(lhs: Alignment, rhs: Alignment) Alignment {
+        return @fromBackingInt(@intCast(@max(@backingInt(lhs), @backingInt(rhs))));
+    }
+
+    pub fn min(lhs: Alignment, rhs: Alignment) Alignment {
+        return @fromBackingInt(@intCast(@min(@backingInt(lhs), @backingInt(rhs))));
+    }
+
+    /// Return next address with this alignment.
+    pub fn forward(a: Alignment, address: usize) usize {
+        const x = (@as(usize, 1) << @backingInt(a)) - 1;
+        return (address + x) & ~x;
+    }
+
+    /// Return previous address with this alignment.
+    pub fn backward(a: Alignment, address: usize) usize {
+        const x = (@as(usize, 1) << @backingInt(a)) - 1;
+        return address & ~x;
+    }
+
+    /// Return whether address is aligned to this amount.
+    pub fn check(a: Alignment, address: usize) bool {
+        return @ctz(address) >= @backingInt(a);
+    }
+};
+
+test Alignment {
+    try std.testing.expectEqual(@as(usize, 8), Alignment.@"8".toByteUnits());
+    try std.testing.expectEqual(Alignment.@"16", Alignment.fromByteUnits(16));
+    try std.testing.expectEqual(@as(?Alignment, null), Alignment.fromByteUnitsOptional(null));
+    try std.testing.expectEqual(@as(?Alignment, .@"4"), Alignment.fromByteUnitsOptional(4));
+    try std.testing.expectEqual(Alignment.@"4", Alignment.of(u32));
+    try std.testing.expectEqual(std.math.Order.lt, Alignment.@"2".order(.@"8"));
+    try std.testing.expect(Alignment.@"2".compare(.lt, .@"8"));
+    try std.testing.expectEqual(Alignment.@"8", Alignment.@"2".max(.@"8"));
+    try std.testing.expectEqual(Alignment.@"2", Alignment.@"2".min(.@"8"));
+    try std.testing.expectEqual(@as(usize, 16), Alignment.@"8".forward(9));
+    try std.testing.expectEqual(@as(usize, 8), Alignment.@"8".backward(15));
+    try std.testing.expect(Alignment.@"8".check(24));
+    try std.testing.expect(!Alignment.@"8".check(20));
+}
+
+/// Round an address down to the next (or current) aligned address.
+/// Unlike `alignForward`, `alignment` can be any positive number, not just a power of 2.
+pub fn alignForwardAnyAlign(comptime T: type, addr: T, alignment: T) T {
+    if (isValidAlignGeneric(T, alignment))
+        return alignForward(T, addr, alignment);
+    std.debug.assert(alignment != 0);
+    return alignBackwardAnyAlign(T, addr + (alignment - 1), alignment);
+}
+
+/// Round an address up to the next (or current) aligned address.
+/// The alignment must be a power of 2 and greater than 0.
+/// Asserts that rounding up the address does not cause integer overflow.
+pub fn alignForward(comptime T: type, addr: T, alignment: T) T {
+    std.debug.assert(isValidAlignGeneric(T, alignment));
+    return alignBackward(T, addr + (alignment - 1), alignment);
+}
+
+/// Rounds an address up to the next alignment boundary using log2 representation.
+/// Equivalent to alignForward with alignment = 1 << log2_alignment.
+/// More efficient when alignment is known to be a power of 2.
+pub fn alignForwardLog2(addr: usize, log2_alignment: u8) usize {
+    const alignment = @as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(log2_alignment));
+    return alignForward(usize, addr, alignment);
+}
+
+test alignForward {
+    try std.testing.expect(alignForward(usize, 1, 1) == 1);
+    try std.testing.expect(alignForward(usize, 2, 1) == 2);
+    try std.testing.expect(alignForward(usize, 1, 2) == 2);
+    try std.testing.expect(alignForward(usize, 2, 2) == 2);
+    try std.testing.expect(alignForward(usize, 3, 2) == 4);
+    try std.testing.expect(alignForward(usize, 4, 2) == 4);
+    try std.testing.expect(alignForward(usize, 7, 8) == 8);
+    try std.testing.expect(alignForward(usize, 8, 8) == 8);
+    try std.testing.expect(alignForward(usize, 9, 8) == 16);
+    try std.testing.expect(alignForward(usize, 15, 8) == 16);
+    try std.testing.expect(alignForward(usize, 16, 8) == 16);
+    try std.testing.expect(alignForward(usize, 17, 8) == 24);
+    try std.testing.expect(alignForwardLog2(17, 3) == 24);
+    try std.testing.expect(alignForwardAnyAlign(usize, 7, 3) == 9);
+    try std.testing.expect(alignForwardAnyAlign(usize, 9, 3) == 9);
+    try std.testing.expect(alignForwardAnyAlign(u32, 9, 4) == 12);
+}
+
+/// Round an address down to the previous (or current) aligned address.
+/// Unlike `alignBackward`, `alignment` can be any positive number, not just a power of 2.
+pub fn alignBackwardAnyAlign(comptime T: type, addr: T, alignment: T) T {
+    if (isValidAlignGeneric(T, alignment))
+        return alignBackward(T, addr, alignment);
+    std.debug.assert(alignment != 0);
+    return addr - addr % alignment;
+}
+
+/// Round an address down to the previous (or current) aligned address.
+/// The alignment must be a power of 2 and greater than 0.
+pub fn alignBackward(comptime T: type, addr: T, alignment: T) T {
+    std.debug.assert(isValidAlignGeneric(T, alignment));
+    // 000010000 // example alignment
+    // 000001111 // subtract 1
+    // 111110000 // binary not
+    return addr & ~(alignment - 1);
+}
+
+test alignBackward {
+    try std.testing.expect(alignBackward(usize, 0, 8) == 0);
+    try std.testing.expect(alignBackward(usize, 7, 8) == 0);
+    try std.testing.expect(alignBackward(usize, 8, 8) == 8);
+    try std.testing.expect(alignBackward(usize, 15, 8) == 8);
+    try std.testing.expect(alignBackward(u16, 1000, 64) == 960);
+    try std.testing.expect(alignBackwardAnyAlign(usize, 10, 3) == 9);
+    try std.testing.expect(alignBackwardAnyAlign(usize, 10, 4) == 8);
+}
+
+/// Returns whether `alignment` is a valid alignment, meaning it is
+/// a positive power of 2.
+pub fn isValidAlign(alignment: usize) bool {
+    return isValidAlignGeneric(usize, alignment);
+}
+
+/// Returns whether `alignment` is a valid alignment, meaning it is
+/// a positive power of 2.
+pub fn isValidAlignGeneric(comptime T: type, alignment: T) bool {
+    return alignment > 0 and std.math.isPowerOfTwo(alignment);
+}
+
+/// Returns true if i is aligned to the given alignment.
+/// Works with any positive alignment value, not just powers of 2.
+/// For power-of-2 alignments, `isAligned` is more efficient.
+pub fn isAlignedAnyAlign(i: usize, alignment: usize) bool {
+    if (isValidAlign(alignment))
+        return isAligned(i, alignment);
+    std.debug.assert(alignment != 0);
+    return 0 == i % alignment;
+}
+
+/// Returns true if addr is aligned to 2^log2_alignment.
+/// More efficient than `isAligned` when alignment is known to be a power of 2.
+/// log2_alignment must be < @bitSizeOf(usize).
+pub fn isAlignedLog2(addr: usize, log2_alignment: u8) bool {
+    return @ctz(addr) >= log2_alignment;
+}
+
+/// Given an address and an alignment, return true if the address is a multiple of the alignment
+/// The alignment must be a power of 2 and greater than 0.
+pub fn isAligned(addr: usize, alignment: usize) bool {
+    return isAlignedGeneric(u64, addr, alignment);
+}
+
+/// Generic version of `isAligned` that works with any integer type.
+/// Returns true if addr is aligned to the given alignment.
+/// Alignment must be a power of 2 and greater than 0.
+pub fn isAlignedGeneric(comptime T: type, addr: T, alignment: T) bool {
+    return alignBackward(T, addr, alignment) == addr;
+}
+
+test isAligned {
+    try std.testing.expect(isAligned(0, 4));
+    try std.testing.expect(isAligned(1, 1));
+    try std.testing.expect(isAligned(2, 1));
+    try std.testing.expect(isAligned(2, 2));
+    try std.testing.expect(!isAligned(2, 4));
+    try std.testing.expect(isAligned(3, 1));
+    try std.testing.expect(!isAligned(3, 2));
+    try std.testing.expect(!isAligned(3, 4));
+    try std.testing.expect(isAligned(4, 4));
+    try std.testing.expect(isAligned(4, 2));
+    try std.testing.expect(isAligned(4, 1));
+    try std.testing.expect(!isAligned(4, 8));
+    try std.testing.expect(!isAligned(4, 16));
+    try std.testing.expect(isAlignedLog2(16, 4));
+    try std.testing.expect(!isAlignedLog2(8, 4));
+    try std.testing.expect(isAlignedAnyAlign(9, 3));
+    try std.testing.expect(!isAlignedAnyAlign(10, 3));
+    try std.testing.expect(isValidAlign(16));
+    try std.testing.expect(!isValidAlign(0));
+    try std.testing.expect(!isValidAlign(12));
+}
+
+// ---- integers in memory ------------------------------------------------------------------------------
+//
+// Zig reads and writes integers through pointers into a byte buffer. Gig's `readInt` takes the bytes as an
+// array value (`&[N]u8`, which a slice of known length coerces to) and its `writeInt` returns the `[N]u8`.
+
+/// Reads an integer from memory with size equal to bytes.len.
+/// ReturnType specifies the return type, which must be large enough to store
+/// the result.
+pub fn readVarInt(comptime ReturnType: type, bytes: []u8, endian: Endian) ReturnType {
+    std.debug.assert(@typeInfo(ReturnType).int.bits >= bytes.len * 8);
+    const bits = @typeInfo(ReturnType).int.bits;
+    const signedness = @typeInfo(ReturnType).int.signedness;
+    const WorkType = @Int(signedness, @max(16, bits));
+    const result: WorkType = switch (endian) {
+        .big => readVarIntBig(WorkType, bytes, 0, 0),
+        .little => readVarIntLittle(WorkType, bytes, 0, 0),
+    };
+    return @truncate(result);
+}
+
+fn readVarIntBig(comptime W: type, bytes: []u8, i: usize, acc: W) W {
+    if (i >= bytes.len) return acc;
+    tail return readVarIntBig(W, bytes, i + 1, (acc << 8) | bytes[i]);
+}
+
+fn readVarIntLittle(comptime W: type, bytes: []u8, i: usize, acc: W) W {
+    if (i >= bytes.len) return acc;
+    const ShiftType = std.math.Log2Int(W);
+    tail return readVarIntLittle(W, bytes, i + 1, acc | (@as(W, bytes[i]) << @as(ShiftType, @intCast(i * 8))));
+}
+
+test readVarInt {
+    try std.testing.expect(readVarInt(u0, &[_]u8{}, .big) == 0x0);
+    try std.testing.expect(readVarInt(u0, &[_]u8{}, .little) == 0x0);
+    try std.testing.expect(readVarInt(u8, &[_]u8{0x12}, .big) == 0x12);
+    try std.testing.expect(readVarInt(u8, &[_]u8{0xde}, .little) == 0xde);
+    try std.testing.expect(readVarInt(u16, &[_]u8{ 0x12, 0x34 }, .big) == 0x1234);
+    try std.testing.expect(readVarInt(u16, &[_]u8{ 0x12, 0x34 }, .little) == 0x3412);
+
+    try std.testing.expect(readVarInt(i8, &[_]u8{0xff}, .big) == -1);
+    try std.testing.expect(readVarInt(i8, &[_]u8{0xfe}, .little) == -2);
+    try std.testing.expect(readVarInt(i16, &[_]u8{ 0xff, 0xfd }, .big) == -3);
+    try std.testing.expect(readVarInt(i16, &[_]u8{ 0xfc, 0xff }, .little) == -4);
+
+    // Return type can be oversized (bytes.len * 8 < @typeInfo(ReturnType).int.bits)
+    try std.testing.expect(readVarInt(u9, &[_]u8{0x12}, .little) == 0x12);
+    try std.testing.expect(readVarInt(u9, &[_]u8{0xde}, .big) == 0xde);
+    try std.testing.expect(readVarInt(u80, &[_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x24 }, .big) == 0x123456789abcdef024);
+    try std.testing.expect(readVarInt(u80, &[_]u8{ 0xec, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe }, .little) == 0xfedcba9876543210ec);
+
+    try std.testing.expect(readVarInt(i9, &[_]u8{0xff}, .big) == 0xff);
+    try std.testing.expect(readVarInt(i9, &[_]u8{0xfe}, .little) == 0xfe);
+}
+
+/// Reads an integer from memory with bit count specified by T.
+/// The bit count of T must be evenly divisible by 8.
+/// This function cannot fail and cannot cause undefined behavior.
+pub inline fn readInt(comptime T: type, buffer: &[@divExact(@typeInfo(T).int.bits, 8)]u8, endian: Endian) T {
+    // Zig's logical bit order aligns with a little-endian byte array, so when reading in big-endian
+    // we must `@byteSwap` the int after we `@bitCast` to it.
+    const little_val: T = @bitCast(buffer.*);
+    return switch (endian) {
+        .little => little_val,
+        .big => @byteSwap(little_val),
+    };
+}
+
+test readInt {
+    try std.testing.expect(readInt(u0, &[_]u8{}, .big) == 0x0);
+    try std.testing.expect(readInt(u0, &[_]u8{}, .little) == 0x0);
+
+    try std.testing.expect(readInt(u8, &[_]u8{0x32}, .big) == 0x32);
+    try std.testing.expect(readInt(u8, &[_]u8{0x12}, .little) == 0x12);
+
+    try std.testing.expect(readInt(u16, &[_]u8{ 0x12, 0x34 }, .big) == 0x1234);
+    try std.testing.expect(readInt(u16, &[_]u8{ 0x12, 0x34 }, .little) == 0x3412);
+
+    try std.testing.expect(readInt(u72, &[_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x24 }, .big) == 0x123456789abcdef024);
+    try std.testing.expect(readInt(u72, &[_]u8{ 0xec, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe }, .little) == 0xfedcba9876543210ec);
+
+    try std.testing.expect(readInt(i8, &[_]u8{0xff}, .big) == -1);
+    try std.testing.expect(readInt(i8, &[_]u8{0xfe}, .little) == -2);
+
+    try std.testing.expect(readInt(i16, &[_]u8{ 0xff, 0xfd }, .big) == -3);
+    try std.testing.expect(readInt(i16, &[_]u8{ 0xfc, 0xff }, .little) == -4);
+
+    try moreReadIntTests();
+    try comptime moreReadIntTests();
+}
+
+/// Writes an integer to memory, storing it in twos-complement.
+/// This function always succeeds, has defined behavior for all inputs, but
+/// the integer bit width must be divisible by 8.
+///
+/// Deviation: Zig stores the bytes into a buffer argument (`writeInt(T, buffer, value, endian)`); Gig has no
+/// mutable buffers, so the bytes are the result.
+pub inline fn writeInt(comptime T: type, value: T, endian: Endian) [@divExact(@typeInfo(T).int.bits, 8)]u8 {
+    const swapped = switch (endian) {
+        .little => value,
+        .big => @byteSwap(value),
+    };
+    return @bitCast(swapped);
+}
+
+test writeInt {
+    try std.testing.expectEqual([0]u8{}, writeInt(u0, 0, .big));
+    try std.testing.expectEqual([1]u8{0x12}, writeInt(u8, 0x12, .little));
+    try std.testing.expectEqual([2]u8{ 0x12, 0x34 }, writeInt(u16, 0x1234, .big));
+    try std.testing.expectEqual([2]u8{ 0x34, 0x12 }, writeInt(u16, 0x1234, .little));
+    try std.testing.expectEqual([9]u8{ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x24 }, writeInt(u72, 0x123456789abcdef024, .big));
+    try std.testing.expectEqual([9]u8{ 0xec, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe }, writeInt(u72, 0xfedcba9876543210ec, .little));
+    try std.testing.expectEqual([2]u8{ 0xff, 0xfd }, writeInt(i16, -3, .big));
+    try std.testing.expectEqual([2]u8{ 0xfc, 0xff }, writeInt(i16, -4, .little));
+    try std.testing.expectEqual([4]u8{ 0xff, 0xff, 0xff, 0xff }, writeInt(i32, -1, .big));
+    const round: u64 = 0x0123456789abcdef;
+    try std.testing.expectEqual(round, readInt(u64, &writeInt(u64, round, .big), .big));
+    try std.testing.expectEqual(round, readInt(u64, &writeInt(u64, round, .little), .little));
+}
+
+fn moreReadIntTests() !void {
+    {
+        const bytes = [_]u8{ 0x12, 0x34, 0x56, 0x78 };
+        try std.testing.expect(readInt(u32, &bytes, .big) == 0x12345678);
+        try std.testing.expect(readInt(i32, &bytes, .big) == 0x12345678);
+        try std.testing.expect(readInt(u32, &bytes, .little) == 0x78563412);
+        try std.testing.expect(readInt(i32, &bytes, .little) == 0x78563412);
+    }
+    {
+        const buf = [_]u8{ 0x00, 0x00, 0x12, 0x34 };
+        const answer = readInt(u32, &buf, .big);
+        try std.testing.expect(answer == 0x00001234);
+    }
+    {
+        const buf = [_]u8{ 0x12, 0x34, 0x00, 0x00 };
+        const answer = readInt(u32, &buf, .little);
+        try std.testing.expect(answer == 0x00003412);
+    }
+    {
+        const bytes = [_]u8{ 0xff, 0xfe };
+        try std.testing.expect(readInt(u16, &bytes, .big) == 0xfffe);
+        try std.testing.expect(readInt(i16, &bytes, .big) == -0x0002);
+        try std.testing.expect(readInt(u16, &bytes, .little) == 0xfeff);
+        try std.testing.expect(readInt(i16, &bytes, .little) == -0x0101);
+    }
+    {
+        const bytes = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
+        try std.testing.expect(readInt(u64, &bytes, .big) == 0x0102030405060708);
+        try std.testing.expect(readInt(u64, &bytes, .little) == 0x0807060504030201);
+        // a slice with a known length converts to the reference to an array
+        try std.testing.expect(readInt(u16, bytes[2..4], .big) == 0x0304);
+    }
+}
+
+// ---- byte order --------------------------------------------------------------------------------------
+
+/// Converts an integer from little-endian to the host's byte order.
+pub fn littleToNative(comptime T: type, x: T) T {
+    return switch (native_endian) {
+        .little => x,
+        .big => @byteSwap(x),
+    };
+}
+
+/// Converts an integer from big-endian to the host's byte order.
+pub fn bigToNative(comptime T: type, x: T) T {
+    return switch (native_endian) {
+        .little => @byteSwap(x),
+        .big => x,
+    };
+}
+
+/// Converts an integer from the specified endianness to the host's byte order.
+pub fn toNative(comptime T: type, x: T, endianness_of_x: Endian) T {
+    return switch (endianness_of_x) {
+        .little => littleToNative(T, x),
+        .big => bigToNative(T, x),
+    };
+}
+
+/// Converts an integer from the host's byte order to the specified endianness.
+pub fn nativeTo(comptime T: type, x: T, desired_endianness: Endian) T {
+    return switch (desired_endianness) {
+        .little => nativeToLittle(T, x),
+        .big => nativeToBig(T, x),
+    };
+}
+
+/// Converts an integer from the host's byte order to little-endian.
+pub fn nativeToLittle(comptime T: type, x: T) T {
+    return switch (native_endian) {
+        .little => x,
+        .big => @byteSwap(x),
+    };
+}
+
+/// Converts an integer from the host's byte order to big-endian.
+pub fn nativeToBig(comptime T: type, x: T) T {
+    return switch (native_endian) {
+        .little => @byteSwap(x),
+        .big => x,
+    };
+}
+
+test "byte order conversions" {
+    try std.testing.expectEqual(@as(u32, 0x78563412), nativeToBig(u32, 0x12345678));
+    try std.testing.expectEqual(@as(u32, 0x12345678), nativeToLittle(u32, 0x12345678));
+    try std.testing.expectEqual(@as(u32, 0x12345678), bigToNative(u32, 0x78563412));
+    try std.testing.expectEqual(@as(u32, 0x12345678), littleToNative(u32, 0x12345678));
+    try std.testing.expectEqual(@as(u16, 0x3412), nativeTo(u16, 0x1234, .big));
+    try std.testing.expectEqual(@as(u16, 0x1234), toNative(u16, 0x3412, .big));
+    try std.testing.expectEqual(@as(u16, 0x1234), toNative(u16, 0x1234, .little));
 }
 
 // ---- fixed-size arrays -------------------------------------------------------------------------------
