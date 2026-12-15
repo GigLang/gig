@@ -1,0 +1,82 @@
+//! Verification helpers used by the tests of the hash functions.
+//!
+//! A hash function under test is either `fn (bytes) T`, `fn (bytes, seed) T` or `fn (seed, bytes) T`;
+//! a hasher under test has `init()` or `init(seed)`, `update`, `final` and `hash` in the same shapes.
+
+const std = @import("../std.gig");
+
+fn hashMaybeSeed(comptime hash_fn: anytype, seed: anytype, buf: []u8) @typeInfo(@TypeOf(hash_fn)).@"fn".return_type.? {
+    const HashFn = @typeInfo(@TypeOf(hash_fn)).@"fn";
+    if (HashFn.param_types.len > 1) {
+        if (@typeInfo(HashFn.param_types[0].?) == .int) {
+            return hash_fn(@intCast(seed), buf);
+        } else {
+            return hash_fn(buf, @intCast(seed));
+        }
+    } else {
+        return hash_fn(buf);
+    }
+}
+
+fn initMaybeSeed(comptime Hash: anytype, seed: anytype) unique Hash {
+    const HashFn = @typeInfo(@TypeOf(Hash.init)).@"fn";
+    if (HashFn.param_types.len == 1) {
+        return Hash.init(@intCast(seed));
+    } else {
+        return Hash.init();
+    }
+}
+
+fn Scratch(comptime N: usize) type {
+    return struct { items: [N]u8 };
+}
+
+/// Returns a verification code, the same as used by SMHasher.
+///
+/// Hash keys of the form {0}, {0,1}, {0,1,2}... up to N=255, using 256-N as seed.
+/// First four-bytes of the hash, interpreted as little-endian is the verification code.
+///
+/// This runs at run time only: it fills a scratch buffer through raw pointers.
+pub fn smhasher(comptime hash_fn: anytype) u32 {
+    const HashResult = @typeInfo(@TypeOf(hash_fn)).@"fn".return_type.?;
+    const hash_size = @sizeOf(HashResult);
+    const cell: Scratch(256 * hash_size) = .{ .items = @splat(0) };
+    const iota_cell: Scratch(256) = .{ .items = @splat(0) };
+    const all: [256 * hash_size]u8 = unsafe blk: {
+        const out: [*]raw u8 = @ptrCast(@constCast(&cell.items));
+        const iota: [*]raw u8 = @ptrCast(@constCast(&iota_cell.items));
+        smhasherFill(hash_fn, hash_size, out, iota, 0);
+        const whole: *raw [256 * hash_size]u8 = @ptrCast(out);
+        break :blk whole.*;
+    };
+    return @truncate(hashMaybeSeed(hash_fn, 0, &all));
+}
+
+unsafe fn smhasherFill(comptime hash_fn: anytype, comptime hash_size: usize, out: [*]raw u8, iota: [*]raw u8, i: usize) void {
+    if (i >= 256) return;
+    iota[i] = @intCast(i);
+    const key: [*]raw const u8 = iota;
+    const h = hashMaybeSeed(hash_fn, 256 - i, key[0..i]);
+    inline for (0..hash_size) |j| {
+        out[i * hash_size + j] = @truncate(h >> (8 * j));
+    }
+    tail return smhasherFill(hash_fn, hash_size, out, iota, i + 1);
+}
+
+/// Feeds a stream of zero bytes in pieces of 1, 2, 3, ... bytes to a hasher and checks after every piece that
+/// `final` is idempotent and agrees with the one-shot `hash` of the bytes so far.
+pub fn iterativeApi(comptime Hash: anytype) !void {
+    const buf: [528]u8 = @splat(0); // Sum(1..32) = 528
+    return iterativeStep(Hash, &buf, initMaybeSeed(Hash, 0), 1, 0);
+}
+
+fn iterativeStep(comptime Hash: anytype, buf: []u8, hasher: unique Hash, i: usize, len: usize) !void {
+    if (i >= 32) return;
+    const r = hashMaybeSeed(Hash.hash, 0, buf[0 .. len + i]);
+    const next = hasher.update(buf[len..][0..i]);
+    const f1 = next.final();
+    const f2 = next.final();
+    if (f1 != f2) return error.IterativeHashWasNotIdempotent;
+    if (f1 != r) return error.IterativeHashDidNotMatchDirect;
+    return iterativeStep(Hash, buf, next, i + 1, len + i);
+}

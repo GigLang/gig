@@ -1,0 +1,97 @@
+//! Private helpers shared by the hash and random-number modules: unaligned integer reads and writes,
+//! rotations and small fixed-size buffer updates. They stand in for the parts of `std.mem` and `std.math`
+//! that are not ported yet; they are not part of the public library (`std.hash` does not export them).
+
+const std = @import("../std.gig");
+const builtin = @import("builtin");
+
+/// Whether the target stores the most significant byte of an integer first.
+// WALL: `Target.Cpu.Arch.endian()` does not exist in Gig's `std.Target` yet; this is its table.
+pub const native_is_big = switch (builtin.target.cpu.arch) {
+    .arceb, .armeb, .aarch64_be, .bpfeb, .hppa, .hppa64, .m68k, .m88k, .microblaze, .mips, .mips64, .or1k, .powerpc, .powerpc64, .riscv32be, .riscv64be, .s390x, .sheb, .sparc, .sparc64, .thumbeb, .xtensaeb, .lanai => true,
+    else => false,
+};
+
+/// Reads an integer of type `T` from `bytes[offset..]`, least significant byte first.
+/// At run time this is one unaligned load; at compile time (where raw pointers do not exist) it is
+/// assembled byte by byte, so the hash functions that use it also work in `comptime` blocks.
+pub fn readLe(comptime T: type, bytes: []u8, offset: usize) T {
+    if (offset + @sizeOf(T) > bytes.len) @panic("readLe: out of bounds");
+    if (@inComptime()) return readLeBytes(T, bytes, offset, 0);
+    const v = unsafe blk: {
+        const base: [*]raw const u8 = @ptrCast(bytes.ptr);
+        const p: *raw align(1) const T = @ptrCast(base + offset);
+        break :blk p.*;
+    };
+    return if (native_is_big) @byteSwap(v) else v;
+}
+
+fn readLeBytes(comptime T: type, bytes: []u8, offset: usize, comptime i: usize) T {
+    if (i == @sizeOf(T)) return 0;
+    return (@as(T, bytes[offset + i]) << (8 * i)) | readLeBytes(T, bytes, offset, i + 1);
+}
+
+/// Reads an integer of type `T` from `bytes[offset..]`, most significant byte first.
+pub fn readBe(comptime T: type, bytes: []u8, offset: usize) T {
+    return @byteSwap(readLe(T, bytes, offset));
+}
+
+/// `x` rotated left by `r` bits (`r` is taken modulo the bit width of `T`).
+pub fn rotl(comptime T: type, x: T, r: usize) T {
+    const bits = @typeInfo(T).int.bits;
+    const k: u32 = @intCast(r % bits);
+    if (k == 0) return x;
+    return (x << @intCast(k)) | (x >> @intCast(bits - k));
+}
+
+/// `x` rotated right by `r` bits.
+pub fn rotr(comptime T: type, x: T, r: usize) T {
+    const bits = @typeInfo(T).int.bits;
+    const k: u32 = @intCast(r % bits);
+    if (k == 0) return x;
+    return (x >> @intCast(k)) | (x << @intCast(bits - k));
+}
+
+fn Scratch(comptime T: type, comptime N: usize) type {
+    return struct { items: [N]T };
+}
+
+/// `buf` with the bytes of `input` written at `buf[at..]`; `at + input.len` must not exceed `N`.
+pub fn writeBytes(comptime N: usize, buf: [N]u8, at: usize, input: []u8) [N]u8 {
+    if (at + input.len > N) @panic("writeBytes: out of bounds");
+    if (input.len == 0) return buf;
+    const cell: Scratch(u8, N) = .{ .items = buf };
+    return unsafe blk: {
+        const items: [*]raw u8 = @ptrCast(@constCast(&cell.items));
+        copyBytes(items + at, @ptrCast(input.ptr), 0, input.len);
+        const whole: *raw [N]u8 = @ptrCast(items);
+        break :blk whole.*;
+    };
+}
+
+unsafe fn copyBytes(dst: [*]raw u8, src: [*]raw const u8, i: usize, len: usize) void {
+    if (i >= len) return;
+    dst[i] = src[i];
+    tail return copyBytes(dst, src, i + 1, len);
+}
+
+test "readLe and readBe" {
+    const data = "\x01\x02\x03\x04\x05\x06\x07\x08\x09";
+    try std.testing.expectEqual(@as(u64, 0x0807060504030201), readLe(u64, data, 0));
+    try std.testing.expectEqual(@as(u32, 0x08070605), readLe(u32, data, 4));
+    try std.testing.expectEqual(@as(u16, 0x0201), readLe(u16, data, 0));
+    try std.testing.expectEqual(@as(u32, 0x01020304), readBe(u32, data, 0));
+    try std.testing.expectEqual(@as(u8, 9), readLe(u8, data, 8));
+}
+
+test "rotations" {
+    try std.testing.expectEqual(@as(u32, 0x00000001), rotl(u32, 0x80000000, 1));
+    try std.testing.expectEqual(@as(u32, 0x80000000), rotr(u32, 0x00000001, 1));
+    try std.testing.expectEqual(@as(u64, 0x12345678), rotl(u64, 0x12345678, 64));
+}
+
+test "writeBytes" {
+    const a: [8]u8 = @splat(0);
+    const b = writeBytes(8, a, 2, "xyz");
+    try std.testing.expectEqualSlices(u8, "\x00\x00xyz\x00\x00\x00", &b);
+}
