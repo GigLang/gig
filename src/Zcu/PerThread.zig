@@ -19,6 +19,7 @@ const Io = std.Io;
 
 const Air = @import("../Air.zig");
 const CrustCheck = @import("../Crust/Check.zig");
+const CrustLower = @import("../Crust/Lower.zig");
 const Builtin = @import("../Builtin.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
@@ -3533,6 +3534,10 @@ fn analyzeFuncBodyInner(
         .instructions = sema.air_instructions.slice(),
         .extra = sema.air_extra,
     }) catch |err| switch (err) {
+        error.ComptimeReturn, error.ComptimeBreak => unreachable,
+        else => |e| return e,
+    };
+    CrustLower.run(pt, &sema, &inner_block, func_index) catch |err| switch (err) {
         error.ComptimeReturn, error.ComptimeBreak => unreachable,
         else => |e| return e,
     };

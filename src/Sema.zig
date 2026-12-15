@@ -1478,6 +1478,7 @@ fn analyzeBodyInner(
                     .crust_frozen_type => try sema.zirCrustQualifierType(block, extended, .frozen),
                     .crust_move => try sema.zirCrustMove(block, extended),
                     .crust_freeze => try sema.zirCrustFreeze(block, extended),
+                    .crust_unique_update => try sema.zirCrustUniqueUpdate(block, extended),
                     .crust_unsafe_block => try sema.zirCrustUnsafeBlock(block, inst, extended),
                     .crust_region_begin => try sema.zirCrustRegionBegin(block, extended),
                     .crust_region_end => try sema.zirCrustRegionEnd(block, extended),
@@ -1486,9 +1487,6 @@ fn analyzeBodyInner(
                     .crust_spawn => try sema.zirCrustSpawn(block, extended),
                     .crust_join => try sema.zirCrustJoin(block, extended),
                     .crust_undef => try sema.zirCrustUndef(block, extended),
-                    // Crust semantic analysis for these constructs lands in a later phase.
-                    .crust_unique_update,
-                    => return sema.fail(block, block.nodeOffset(.zero), "Crust semantic analysis for this construct is not implemented yet", .{}),
                 };
             },
 
@@ -7169,7 +7167,11 @@ fn analyzeCall(
                 error.NotCoercible => unreachable,
                 else => |e| return e,
             };
-            return sema.handleTailCall(block, call_src, runtime_func_ty, result);
+            const is_self_tail = if (sema.resolveValue(runtime_func)) |fv|
+                sema.owner.unwrap() == .func and ip.unwrapCoercedFunc(fv.toIntern()) == ip.unwrapCoercedFunc(sema.owner.unwrap().func)
+            else
+                false;
+            return sema.handleTailCall(block, call_src, runtime_func_ty, result, is_self_tail);
         }
 
         switch (actual_ret_ty.classify(zcu)) {
@@ -7480,12 +7482,12 @@ fn analyzeCall(
     return maybe_opv;
 }
 
-fn handleTailCall(sema: *Sema, block: *Block, call_src: LazySrcLoc, func_ty: Type, result: Air.Inst.Ref) !Air.Inst.Ref {
+fn handleTailCall(sema: *Sema, block: *Block, call_src: LazySrcLoc, func_ty: Type, result: Air.Inst.Ref, is_self_tail: bool) !Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const target = zcu.getTarget();
     const backend = zcu.comp.getZigBackend();
-    if (!target_util.supportsTailCall(target, backend)) {
+    if (!is_self_tail and !target_util.supportsTailCall(target, backend)) {
         return sema.fail(block, call_src, "unable to perform tail call: compiler backend '{s}' does not support tail calls on target architecture '{s}' with the selected CPU feature flags", .{
             @tagName(backend), @tagName(target.cpu.arch),
         });
@@ -36057,6 +36059,83 @@ fn zirCrustFreeze(
         return .fromValue(try pt.getCoerced(val, frozen_ty));
     }
     return block.addTyOp(.crust_freeze, frozen_ty, operand);
+}
+
+fn zirCrustUniqueUpdate(
+    sema: *Sema,
+    block: *Block,
+    extended: Zir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    const target = sema.resolveInst(extra.lhs);
+    const updates = sema.resolveInst(extra.rhs);
+    const target_ty = sema.typeOf(target);
+    if (!target_ty.isUnique(zcu)) {
+        return sema.fail(block, src, "'with(...)' requires a 'unique' struct value, found '{f}'", .{target_ty.fmt(zcu)});
+    }
+    const base_ty = target_ty.unwrapCrustQual(zcu);
+    try sema.ensureLayoutResolved(base_ty, src, .init);
+    if (base_ty.zigTypeTag(zcu) != .@"struct" or base_ty.isTuple(zcu)) {
+        return sema.fail(block, src, "'with(...)' target must be a 'unique' struct, found '{f}'", .{target_ty.fmt(zcu)});
+    }
+
+    const updates_ty = sema.typeOf(updates);
+    if (updates_ty.zigTypeTag(zcu) != .@"struct") {
+        return sema.fail(block, src, "'with(...)' second argument must be a struct literal of field updates, found '{f}'", .{updates_ty.fmt(zcu)});
+    }
+
+    const target_struct = ip.loadStructType(base_ty.toIntern());
+    const update_struct = ip.loadStructType(updates_ty.toIntern());
+
+    for (update_struct.field_names.get(ip)) |upd_name| {
+        if (target_struct.nameIndex(ip, upd_name) == null) {
+            return sema.fail(block, src, "struct '{f}' has no field named '{f}'", .{
+                base_ty.fmt(zcu), upd_name.fmt(ip),
+            });
+        }
+    }
+
+    const field_count = target_struct.field_types.len;
+    const result_fields = try sema.arena.alloc(Air.Inst.Ref, field_count);
+    const field_names = target_struct.field_names.get(ip);
+    const field_types = target_struct.field_types.get(ip);
+
+    var all_comptime = true;
+    for (0..field_count) |fi| {
+        const fname = field_names[fi];
+        const fty: Type = .fromInterned(field_types[fi]);
+        if (update_struct.nameIndex(ip, fname) != null) {
+            const raw_val = try sema.structFieldVal(block, updates, fname, src, updates_ty);
+            result_fields[fi] = try sema.coerce(block, fty, raw_val, src);
+        } else {
+            result_fields[fi] = try sema.structFieldVal(block, target, fname, src, target_ty);
+        }
+        if (sema.resolveValue(result_fields[fi]) == null) all_comptime = false;
+    }
+
+    if (all_comptime) {
+        const vals = try sema.arena.alloc(InternPool.Index, field_count);
+        for (result_fields, 0..) |rf, fi| {
+            vals[fi] = sema.resolveValue(rf).?.toIntern();
+        }
+        const agg = try pt.aggregateValue(base_ty, vals);
+        return .fromValue(try pt.getCoerced(agg, target_ty));
+    }
+
+    const ptr_ty = try pt.ptrType(.{
+        .child = target_ty.toIntern(),
+        .flags = .{ .size = .one, .is_const = false },
+    });
+    const alloc_ref = try block.addTy(.alloc, ptr_ty);
+    for (result_fields, 0..) |rf, fi| {
+        const field_ptr = try sema.structFieldPtrByIndex(block, src, alloc_ref, @intCast(fi), base_ty);
+        _ = try block.addBinOp(.store, field_ptr, rf);
+    }
+    return block.addTyOp(.load, target_ty, alloc_ref);
 }
 
 fn zirCrustUnsafeBlock(

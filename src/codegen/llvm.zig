@@ -2386,7 +2386,9 @@ pub const Object = struct {
                 const param_ty: Type = .fromInterned(fn_info.param_types[it.zig_index - 1]);
                 const ptr_info = param_ty.ptrInfo(zcu);
                 const llvm_ptr_index = it.llvm_index - 2;
-                if (std.math.cast(u5, it.zig_index - 1)) |i| {
+                if (ptr_info.crust_flags.is_unique or ptr_info.crust_flags.is_frozen) {
+                    try attributes.addParamAttr(llvm_ptr_index, .@"noalias", &o.builder);
+                } else if (std.math.cast(u5, it.zig_index - 1)) |i| {
                     if (@as(u1, @truncate(fn_info.noalias_bits >> i)) != 0) {
                         try attributes.addParamAttr(llvm_ptr_index, .@"noalias", &o.builder);
                     }
@@ -2397,7 +2399,7 @@ pub const Object = struct {
                 {
                     try attributes.addParamAttr(llvm_ptr_index, .nonnull, &o.builder);
                 }
-                if (ptr_info.flags.is_const) {
+                if (ptr_info.flags.is_const or ptr_info.crust_flags.is_frozen) {
                     try attributes.addParamAttr(llvm_ptr_index, .readonly, &o.builder);
                 }
                 const elem_align: Builder.Alignment.Lazy = switch (ptr_info.flags.alignment) {
