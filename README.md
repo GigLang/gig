@@ -18,8 +18,8 @@ Gig enforces compile-time memory safety and data-race freedom through:
 Build the Gig compiler (`zig-out/bin/gig`) and run the complete Gig language test suite:
 
 ```sh
-zig build -Dno-langref
-zig build test-gig -Dno-lib -Dno-langref
+zig build -Dno-lib
+zig build test-gig -Dno-lib
 ```
 
 Run Gig CLI commands:

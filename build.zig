@@ -6,7 +6,6 @@ const InstallDirectoryOptions = std.Build.InstallDirectoryOptions;
 const assert = std.debug.assert;
 const Io = std.Io;
 
-const tests = @import("test/tests.zig");
 const DevEnv = @import("src/dev.zig").Env;
 
 const gig_version: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0, .pre = "dev" };
@@ -31,100 +30,13 @@ pub fn build(b: *std.Build) !void {
     const use_zig_libcxx = b.option(bool, "use-zig-libcxx", "If libc++ is needed, use zig's bundled version, don't try to integrate with the system") orelse false;
 
     const test_step = b.step("test", "Run all the tests");
-    const skip_install_lib_files = b.option(bool, "no-lib", "skip copying of lib/ files and langref to installation prefix. Useful for development") orelse only_c;
-    const skip_install_langref = b.option(bool, "no-langref", "skip copying of langref to the installation prefix") orelse skip_install_lib_files;
-    const std_docs = b.option(bool, "std-docs", "include standard library autodocs") orelse false;
+    const skip_install_lib_files = b.option(bool, "no-lib", "skip copying of lib/ files to installation prefix. Useful for development") orelse only_c;
     const no_bin = b.option(bool, "no-bin", "skip emitting compiler binary") orelse false;
-    const enable_superhtml = b.option(bool, "enable-superhtml", "Check langref output HTML validity") orelse false;
-
-    const langref_file = try generateLangRef(b);
-    const install_langref = b.addInstallFileWithDir(langref_file, .prefix, "doc/langref.html");
-    const check_langref = superHtmlCheck(b, langref_file);
-    if (enable_superhtml) install_langref.step.dependOn(check_langref);
-
-    const check_autodocs = superHtmlCheck(b, b.path("lib/docs/index.html"));
-    if (enable_superhtml) {
-        test_step.dependOn(check_langref);
-        test_step.dependOn(check_autodocs);
-    }
-    if (!skip_install_langref) {
-        b.getInstallStep().dependOn(&install_langref.step);
-    }
-
-    const autodoc_test = b.addObject(.{
-        .name = "std",
-        .zig_lib_dir = b.path("lib"),
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("lib/std/std.zig"),
-            .target = target,
-            .optimize = .debug,
-        }),
-    });
-    const install_std_docs = b.addInstallDirectory(.{
-        .source_dir = autodoc_test.getEmittedDocs(),
-        .install_dir = .prefix,
-        .install_subdir = "doc/std",
-    });
-    //if (enable_tidy) install_std_docs.step.dependOn(check_autodocs);
-    if (std_docs) {
-        b.getInstallStep().dependOn(&install_std_docs.step);
-    }
-
-    const update_cpu_features = b.addExecutable(.{
-        .name = "update-cpu-features",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/update_cpu_features.zig"),
-            .target = b.graph.host,
-            .imports = &.{.{
-                .name = "spirv_spec",
-                .module = b.createModule(.{
-                    .root_source_file = b.path("src/codegen/spirv/spec.zig"),
-                    .target = b.graph.host,
-                }),
-            }},
-        }),
-    });
-    const run_update_cpu_features = b.addRunArtifact(update_cpu_features);
-    run_update_cpu_features.addPassthruArgs();
 
     if (flat) {
         b.installFile("LICENSE", "LICENSE");
         b.installFile("README.md", "README.md");
     }
-
-    const langref_step = b.step("langref", "Build and install the language reference");
-    langref_step.dependOn(&install_langref.step);
-
-    const std_docs_step = b.step("std-docs", "Build and install the standard library documentation");
-    std_docs_step.dependOn(&install_std_docs.step);
-
-    const docs_step = b.step("docs", "Build and install documentation");
-    docs_step.dependOn(langref_step);
-    docs_step.dependOn(std_docs_step);
-
-    const update_cpu_features_step = b.step("update-cpu-features", "Update CPU Features");
-    update_cpu_features_step.dependOn(&run_update_cpu_features.step);
-
-    const no_matrix = b.option(bool, "no-matrix", "Limit test matrix to exactly one target configuration") orelse false;
-    const fuzz_only = b.option(bool, "fuzz-only", "Limit test matrix to one target suitable for fuzzing") orelse false;
-    const skip_debug = b.option(bool, "skip-debug", "Main test suite skips debug builds") orelse false;
-    const skip_release = b.option(bool, "skip-release", "Main test suite skips release builds") orelse no_matrix;
-    const skip_release_small = b.option(bool, "skip-release-small", "Main test suite skips release-small builds") orelse skip_release;
-    const skip_release_fast = b.option(bool, "skip-release-fast", "Main test suite skips release-fast builds") orelse skip_release;
-    const skip_release_safe = b.option(bool, "skip-release-safe", "Main test suite skips release-safe builds") orelse skip_release;
-    const skip_non_native = b.option(bool, "skip-non-native", "Main test suite skips non-native builds") orelse no_matrix;
-    const skip_libc = b.option(bool, "skip-libc", "Main test suite skips tests that link libc") orelse false;
-    const skip_single_threaded = b.option(bool, "skip-single-threaded", "Main test suite skips tests that are single-threaded") orelse false;
-    const skip_compile_errors = b.option(bool, "skip-compile-errors", "Main test suite skips compile error tests") orelse false;
-    const skip_spirv = b.option(bool, "skip-spirv", "Main test suite skips targets with spirv32/spirv64 architecture") orelse false;
-    const skip_wasm = b.option(bool, "skip-wasm", "Main test suite skips targets with wasm32/wasm64 architecture") orelse false;
-    const skip_freebsd = b.option(bool, "skip-freebsd", "Main test suite skips targets with freebsd OS") orelse false;
-    const skip_netbsd = b.option(bool, "skip-netbsd", "Main test suite skips targets with netbsd OS") orelse false;
-    const skip_openbsd = b.option(bool, "skip-openbsd", "Main test suite skips targets with openbsd OS") orelse false;
-    const skip_windows = b.option(bool, "skip-windows", "Main test suite skips targets with windows OS") orelse false;
-    const skip_darwin = b.option(bool, "skip-darwin", "Main test suite skips targets with darwin OSs") orelse false;
-    const skip_linux = b.option(bool, "skip-linux", "Main test suite skips targets with linux OS") orelse false;
-    const skip_llvm = b.option(bool, "skip-llvm", "Main test suite skips targets that use LLVM backend") orelse false;
 
     const only_install_lib_files = b.option(bool, "lib-files-only", "Only install library files") orelse false;
 
@@ -150,9 +62,6 @@ pub fn build(b: *std.Build) !void {
         "llvm-has-xtensa",
         "Whether LLVM has the experimental target xtensa enabled",
     ) orelse false;
-    const enable_ios_sdk = b.option(bool, "enable-ios-sdk", "Run tests requiring presence of iOS SDK and frameworks") orelse false;
-    const enable_macos_sdk = b.option(bool, "enable-macos-sdk", "Run tests requiring presence of macOS SDK and frameworks") orelse enable_ios_sdk;
-    const enable_symlinks_windows = b.option(bool, "enable-symlinks-windows", "Run tests requiring presence of symlinks on Windows") orelse false;
     const config_h_path_option = b.option([]const u8, "config_h", "Path to the generated config.h");
 
     if (!skip_install_lib_files) {
@@ -179,9 +88,6 @@ pub fn build(b: *std.Build) !void {
                 ".pack",
                 // others
                 "README.md",
-            },
-            .blank_extensions = &[_][]const u8{
-                "test.zig",
             },
         });
     }
@@ -429,185 +335,21 @@ pub fn build(b: *std.Build) !void {
     }
 
     const test_filters = b.option([]const []const u8, "test-filter", "Skip tests that do not match any filter") orelse &[0][]const u8{};
-    const test_target_filters = b.option([]const []const u8, "test-target-filter", "Skip tests whose target triple do not match any filter") orelse &[0][]const u8{};
-    const test_extra_targets = b.option(bool, "test-extra-targets", "Enable running module tests for additional targets") orelse false;
 
-    var chosen_opt_modes_buf: [4]std.lang.Optimize = undefined;
-    var chosen_mode_index: usize = 0;
-    if (!skip_debug) {
-        chosen_opt_modes_buf[chosen_mode_index] = .debug;
-        chosen_mode_index += 1;
-    }
-    if (!skip_release_safe) {
-        chosen_opt_modes_buf[chosen_mode_index] = .safe;
-        chosen_mode_index += 1;
-    }
-    if (!skip_release_fast) {
-        chosen_opt_modes_buf[chosen_mode_index] = .fast;
-        chosen_mode_index += 1;
-    }
-    if (!skip_release_small) {
-        chosen_opt_modes_buf[chosen_mode_index] = .small;
-        chosen_mode_index += 1;
-    }
-    const optimize_modes = chosen_opt_modes_buf[0..chosen_mode_index];
-
-    const test_only: ?tests.ModuleTestOptions.TestOnly = if (no_matrix)
-        .default
-    else if (fuzz_only)
-        .{ .fuzz = optimize }
-    else
-        null;
-
-    const fmt_include_paths = b.pathList(&.{ "lib", "src", "test", "tools", "build.zig", "build.zig.zon" });
-    const fmt_exclude_paths = b.pathList(&.{ "test/cases", "test/behavior/zon" });
+    // `zig fmt` only knows `.zig`/`.zon`: this covers the stage-0 compiler sources, the
+    // test harness and the build files. Gig sources are formatted with `gig fmt`.
+    const fmt_include_paths = b.pathList(&.{ "src", "test/gig", "build.zig", "build.zig.zon" });
     const do_fmt = b.addFmt(.{
         .paths = fmt_include_paths,
-        .exclude_paths = fmt_exclude_paths,
     });
     b.step("fmt", "Modify source files in place to have conforming formatting").dependOn(&do_fmt.step);
 
     const check_fmt = b.step("test-fmt", "Check source files having conforming formatting");
     check_fmt.dependOn(&b.addFmt(.{
         .paths = fmt_include_paths,
-        .exclude_paths = fmt_exclude_paths,
         .check = true,
     }).step);
     test_step.dependOn(check_fmt);
-
-    const test_cases_step = b.step("test-cases", "Run the main compiler test cases");
-    try tests.addCases(b, test_cases_step, .{
-        .test_filters = test_filters,
-        .test_target_filters = test_target_filters,
-        .skip_compile_errors = skip_compile_errors,
-        .skip_non_native = skip_non_native,
-        .skip_spirv = skip_spirv,
-        .skip_wasm = skip_wasm,
-        .skip_freebsd = skip_freebsd,
-        .skip_netbsd = skip_netbsd,
-        .skip_openbsd = skip_openbsd,
-        .skip_windows = skip_windows,
-        .skip_darwin = skip_darwin,
-        .skip_linux = skip_linux,
-        .skip_llvm = skip_llvm,
-        .skip_libc = skip_libc,
-    }, .{
-        .enable_llvm = enable_llvm,
-        .llvm_has_m68k = llvm_has_m68k,
-        .llvm_has_csky = llvm_has_csky,
-        .llvm_has_arc = llvm_has_arc,
-        .llvm_has_xtensa = llvm_has_xtensa,
-    });
-    test_step.dependOn(test_cases_step);
-
-    const test_modules_step = b.step("test-modules", "Run the per-target module tests");
-    test_step.dependOn(test_modules_step);
-
-    test_modules_step.dependOn(tests.addModuleTests(b, .{
-        .test_filters = test_filters,
-        .test_target_filters = test_target_filters,
-        .test_extra_targets = test_extra_targets,
-        .root_src = "test/behavior.zig",
-        .name = "behavior",
-        .desc = "Run the behavior tests",
-        .optimize_modes = optimize_modes,
-        .include_paths = &.{},
-        .sanitize_thread = sanitize_thread,
-        .skip_single_threaded = skip_single_threaded,
-        .skip_non_native = skip_non_native,
-        .test_only = test_only,
-        .skip_spirv = skip_spirv,
-        .skip_wasm = skip_wasm,
-        .skip_freebsd = skip_freebsd,
-        .skip_netbsd = skip_netbsd,
-        .skip_openbsd = skip_openbsd,
-        .skip_windows = skip_windows,
-        .skip_darwin = skip_darwin,
-        .skip_linux = skip_linux,
-        .skip_llvm = skip_llvm,
-        .skip_libc = skip_libc,
-        .max_rss = 4_000_000_000,
-    }));
-
-    test_modules_step.dependOn(tests.addModuleTests(b, .{
-        .test_filters = test_filters,
-        .test_target_filters = test_target_filters,
-        .test_extra_targets = test_extra_targets,
-        .root_src = "lib/compiler_rt.zig",
-        .name = "compiler-rt",
-        .desc = "Run the compiler_rt tests",
-        .optimize_modes = optimize_modes,
-        .include_paths = &.{},
-        .sanitize_thread = sanitize_thread,
-        .skip_single_threaded = true,
-        .skip_non_native = skip_non_native,
-        .test_only = test_only,
-        .skip_spirv = skip_spirv,
-        .skip_wasm = skip_wasm,
-        .skip_freebsd = skip_freebsd,
-        .skip_netbsd = skip_netbsd,
-        .skip_openbsd = skip_openbsd,
-        .skip_windows = skip_windows,
-        .skip_darwin = skip_darwin,
-        .skip_linux = skip_linux,
-        .skip_llvm = skip_llvm,
-        .skip_libc = true,
-        .no_builtin = true,
-        .max_rss = 4_000_000_000,
-    }));
-
-    test_modules_step.dependOn(tests.addModuleTests(b, .{
-        .test_filters = test_filters,
-        .test_target_filters = test_target_filters,
-        .test_extra_targets = test_extra_targets,
-        .root_src = "lib/std/std.zig",
-        .name = "std",
-        .desc = "Run the standard library tests",
-        .optimize_modes = optimize_modes,
-        .include_paths = &.{},
-        .sanitize_thread = sanitize_thread,
-        .skip_single_threaded = skip_single_threaded,
-        .skip_non_native = skip_non_native,
-        .test_only = test_only,
-        .skip_spirv = true,
-        .skip_wasm = skip_wasm,
-        .skip_freebsd = skip_freebsd,
-        .skip_netbsd = skip_netbsd,
-        .skip_openbsd = skip_openbsd,
-        .skip_windows = skip_windows,
-        .skip_darwin = skip_darwin,
-        .skip_linux = skip_linux,
-        .skip_llvm = skip_llvm,
-        .skip_libc = skip_libc,
-        .max_rss = 9_600_000_000,
-    }));
-
-    test_modules_step.dependOn(tests.addModuleTests(b, .{
-        .test_filters = test_filters,
-        .test_target_filters = test_target_filters,
-        .test_extra_targets = test_extra_targets,
-        .root_src = "test/c.zig",
-        .name = "libc",
-        .desc = "Run the libc API tests",
-        .optimize_modes = optimize_modes,
-        .include_paths = &.{},
-        .sanitize_thread = sanitize_thread,
-        .skip_single_threaded = true,
-        .skip_non_native = skip_non_native,
-        .test_only = test_only,
-        .skip_spirv = true,
-        .skip_wasm = skip_wasm,
-        .skip_freebsd = skip_freebsd,
-        .skip_netbsd = skip_netbsd,
-        .skip_openbsd = skip_openbsd,
-        .skip_windows = skip_windows,
-        .skip_darwin = skip_darwin,
-        .skip_linux = skip_linux,
-        .skip_llvm = skip_llvm,
-        .skip_libc = skip_libc,
-        .no_builtin = true,
-        .max_rss = 4_000_000_000,
-    }));
 
     const unit_tests_step = b.step("test-unit", "Run the compiler source unit tests");
     test_step.dependOn(unit_tests_step);
@@ -631,79 +373,6 @@ pub fn build(b: *std.Build) !void {
     unit_tests.root_module.addOptions("build_options", exe_options);
     unit_tests_step.dependOn(&b.addRunArtifact(unit_tests).step);
 
-    test_step.dependOn(tests.addStandaloneTests(
-        b,
-        optimize_modes,
-        enable_macos_sdk,
-        enable_ios_sdk,
-        enable_symlinks_windows,
-    ));
-    test_step.dependOn(tests.addCAbiTests(b, .{
-        .test_target_filters = test_target_filters,
-        .optimize_modes = optimize_modes,
-        .skip_non_native = skip_non_native,
-        .skip_wasm = skip_wasm,
-        .skip_freebsd = skip_freebsd,
-        .skip_netbsd = skip_netbsd,
-        .skip_openbsd = skip_openbsd,
-        .skip_windows = skip_windows,
-        .skip_darwin = skip_darwin,
-        .skip_linux = skip_linux,
-        .skip_llvm = skip_llvm,
-        .max_rss = 4_300_000_000,
-    }));
-    test_step.dependOn(tests.addLinkTests(b, .{
-        .test_target_filters = test_target_filters,
-        .test_filters = test_filters,
-        .optimize_modes = optimize_modes,
-        .skip_non_native = skip_non_native,
-        .skip_freebsd = skip_freebsd,
-        .skip_netbsd = skip_netbsd,
-        .skip_openbsd = skip_openbsd,
-        .skip_windows = skip_windows,
-        .skip_darwin = skip_darwin,
-        .skip_linux = skip_linux,
-        .skip_llvm = skip_llvm,
-        .skip_libc = skip_libc,
-        .max_rss = 100_000_000,
-    }));
-    test_step.dependOn(tests.addStackTraceTests(b, .{
-        .test_filters = test_filters,
-        .test_target_filters = test_target_filters,
-        .test_extra_targets = test_extra_targets,
-        .optimize_modes = optimize_modes,
-        .skip_non_native = skip_non_native,
-        .skip_freebsd = skip_freebsd,
-        .skip_netbsd = skip_netbsd,
-        .skip_openbsd = skip_openbsd,
-        .skip_windows = skip_windows,
-        .skip_darwin = skip_darwin,
-        .skip_linux = skip_linux,
-        .skip_llvm = skip_llvm,
-        .skip_libc = skip_libc,
-    }));
-    test_step.dependOn(tests.addErrorTraceTests(b, .{
-        .test_filters = test_filters,
-        .test_target_filters = test_target_filters,
-        .test_extra_targets = test_extra_targets,
-        .optimize_modes = optimize_modes,
-        .skip_non_native = skip_non_native,
-        .skip_freebsd = skip_freebsd,
-        .skip_netbsd = skip_netbsd,
-        .skip_openbsd = skip_openbsd,
-        .skip_windows = skip_windows,
-        .skip_darwin = skip_darwin,
-        .skip_linux = skip_linux,
-        .skip_llvm = skip_llvm,
-        .skip_libc = skip_libc,
-    }));
-    test_step.dependOn(tests.addCliTests(b));
-    if (tests.addLlvmIrTests(b, .{
-        .enable_llvm = enable_llvm,
-        .test_filters = test_filters,
-        .test_target_filters = test_target_filters,
-    })) |test_llvm_ir_step| test_step.dependOn(test_llvm_ir_step);
-
     const test_gig_step = b.step("test-gig", "Run the Gig language and compiler test suite");
     const gig_test_runner = b.addExecutable(.{
         .name = "gig-test-runner",
@@ -724,112 +393,6 @@ pub fn build(b: *std.Build) !void {
         }
     }
     test_gig_step.dependOn(&run_gig_tests.step);
-
-    const update_mingw_step = b.step("update-mingw", "Update gig's bundled mingw");
-    const opt_mingw_src_path = b.option([]const u8, "mingw-src", "path to mingw-w64 source directory");
-    if (opt_mingw_src_path) |mingw_src_path| {
-        const update_mingw_exe = b.addExecutable(.{
-            .name = "update_mingw",
-            .root_module = b.createModule(.{
-                .target = b.graph.host,
-                .root_source_file = b.path("tools/update_mingw.zig"),
-            }),
-        });
-        const update_mingw_run = b.addRunArtifact(update_mingw_exe);
-        update_mingw_run.addDirectoryArg(b.path("lib"));
-        update_mingw_run.addDirectoryArg(.{ .cwd_relative = mingw_src_path });
-
-        update_mingw_step.dependOn(&update_mingw_run.step);
-    } else {
-        update_mingw_step.dependOn(&b.addFail("The -Dmingw-src=... option is required for this step").step);
-    }
-
-    const check_mingw_step = b.step("check-mingw", "Checks for mingw preprocessor regressions");
-    const mingw_preprocessor_mod = b.createModule(.{
-        .root_source_file = b.path("src/libs/mingw/Preprocessor.zig"),
-        .target = target,
-    });
-
-    const check_mingw_exe = b.addExecutable(.{
-        .name = "check_mingw",
-        .root_module = b.createModule(.{
-            .target = b.graph.host,
-            .root_source_file = b.path("tools/check_mingw.zig"),
-            .imports = &.{
-                .{ .name = "preprocessor", .module = mingw_preprocessor_mod },
-            },
-        }),
-    });
-    const check_mingw_run = b.addRunArtifact(check_mingw_exe);
-    check_mingw_run.addDirectoryArg(b.path("lib/libc/mingw"));
-    check_mingw_step.dependOn(&check_mingw_run.step);
-
-    {
-        const gen_oracle_exe = b.addExecutable(.{
-            .name = "gen_parser_oracle",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("tools/gen_parser_oracle.zig"),
-                .target = b.graph.host,
-            }),
-        });
-
-        const gen_oracle_step = b.step("gen-parser-oracle", "Regenerate lib/std/zig/parser_generated_oracle.zig from doc/langref/grammar.peg");
-        const gen_oracle_run = b.addRunArtifact(gen_oracle_exe);
-        gen_oracle_run.addFileArg(b.path("doc/langref/grammar.peg"));
-        gen_oracle_run.addFileArg(b.path("lib/std/zig/parser_generated_oracle.zig"));
-        gen_oracle_step.dependOn(&gen_oracle_run.step);
-
-        const check_oracle_step = b.step("check-parser-oracle", "Check if doc/langref/grammar.peg was modified without regenerating the oracle");
-        const check_oracle_run = b.addRunArtifact(gen_oracle_exe);
-        check_oracle_run.addFileArg(b.path("doc/langref/grammar.peg"));
-        check_oracle_run.addFileArg(b.path("lib/std/zig/parser_generated_oracle.zig"));
-        check_oracle_run.addArg("--check");
-        check_oracle_step.dependOn(&check_oracle_run.step);
-        test_step.dependOn(check_oracle_step);
-    }
-
-    if (tests.addLibcTestNszTests(b, .{
-        .optimize_modes = optimize_modes,
-        .test_filters = test_filters,
-        .test_target_filters = test_target_filters,
-        .skip_wasm = skip_wasm,
-        .max_rss = 4_300_000_000,
-    })) |test_libc_nsz_step| test_step.dependOn(test_libc_nsz_step);
-
-    const runner = b.addExecutable(.{
-        .name = "runner",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test/src/Runner.zig"),
-            .target = b.graph.host,
-        }),
-    });
-    const runner_opts: tests.RunnerOptions = .{
-        .test_filters = test_filters,
-        .test_target_filters = test_target_filters,
-        .skip_non_native = skip_non_native,
-        .skip_wasm = skip_wasm,
-        .skip_freebsd = skip_freebsd,
-        .skip_netbsd = skip_netbsd,
-        .skip_openbsd = skip_openbsd,
-        .skip_windows = skip_windows,
-        .skip_darwin = skip_darwin,
-        .skip_linux = skip_linux,
-        .skip_llvm = skip_llvm,
-        .gdb = b.option([]const u8, "gdb", "path to gdb binary"),
-        .lldb = b.option([]const u8, "lldb", "path to lldb binary"),
-    };
-
-    const test_incremental_step = b.step("test-incremental", "Run the incremental compilation tests");
-    try tests.addRunnerTests(b, runner, test_incremental_step, "test/incremental", tests.incremental_matrix, runner_opts);
-    test_step.dependOn(test_incremental_step);
-
-    const test_debugger_step = b.step("test-debugger", "Run the debugger tests");
-    if (runner_opts.gdb == null and runner_opts.lldb == null) {
-        test_debugger_step.dependOn(&b.addFail("test-debugger requires -Dgdb and/or -Dlldb").step);
-    } else {
-        try tests.addRunnerTests(b, runner, test_debugger_step, "test/debugger", tests.debugger_matrix, runner_opts);
-        test_step.dependOn(test_debugger_step);
-    }
 }
 
 const AddCompilerModOptions = struct {
@@ -1576,78 +1139,3 @@ const llvm_libs_xtensa = [_][]const u8{
     "LLVMXtensaDesc",
     "LLVMXtensaInfo",
 };
-
-fn generateLangRef(b: *std.Build) !std.Build.LazyPath {
-    const io = b.graph.io;
-    const arena = b.graph.arena;
-
-    const doctest_exe = b.addExecutable(.{
-        .name = "doctest",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/doctest.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
-    });
-
-    const langref_path = try b.root.join(arena, "doc/langref");
-
-    var dir = langref_path.root_dir.handle.openDir(io, langref_path.sub_path, .{ .iterate = true }) catch |err|
-        std.debug.panic("unable to open directory {f}: {t}", .{ langref_path, err });
-    defer dir.close(io);
-
-    var wf = b.addWriteFiles();
-    b.step("test-docs", "Test code snippets from the docs").dependOn(&wf.step);
-
-    var it = dir.iterateAssumeFirstIteration();
-    while (it.next(io) catch @panic("failed to read dir")) |entry| {
-        if (entry.kind != .file) continue;
-        if (std.mem.startsWith(u8, entry.name, ".")) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
-
-        const out_basename = b.fmt("{s}.out", .{std.fs.path.stem(entry.name)});
-        const cmd = b.addRunArtifact(doctest_exe);
-
-        cmd.addArg("--zig");
-        cmd.addFileArg(.zig_exe);
-
-        cmd.addArg("--cache-root");
-        cmd.addDirectoryArg(.cache_root);
-
-        cmd.addArg("--zig-lib-dir");
-        cmd.addDirectoryArg(.zig_lib);
-
-        cmd.addArg("-i");
-        cmd.addFileArg(b.path(b.fmt("doc/langref/{s}", .{entry.name})));
-
-        cmd.addArg("-o");
-        _ = wf.addCopyFile(cmd.addOutputFileArg(out_basename), out_basename);
-    }
-
-    const docgen_exe = b.addExecutable(.{
-        .name = "docgen",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/docgen.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
-    });
-
-    const docgen_cmd = b.addRunArtifact(docgen_exe);
-    docgen_cmd.addArgs(&.{"--code-dir"});
-    docgen_cmd.addDirectoryArg(wf.getDirectory());
-    docgen_cmd.addArgs(&.{"--grammar"});
-    docgen_cmd.addFileArg(b.path("doc/langref/grammar.peg"));
-
-    docgen_cmd.addFileArg(b.path("doc/langref.html.in"));
-    return docgen_cmd.addOutputFileArg("langref.html");
-}
-
-fn superHtmlCheck(b: *std.Build, html_file: std.Build.LazyPath) *std.Build.Step {
-    const run_superhtml = b.addSystemCommand(&.{
-        "superhtml", "check",
-    });
-    run_superhtml.addFileArg(html_file);
-    run_superhtml.expectExitCode(0);
-    return &run_superhtml.step;
-}
