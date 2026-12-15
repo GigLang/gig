@@ -1,3 +1,75 @@
-//! compiler_rt: libm (not ported yet).
+//! compiler_rt: libm. The C math functions the compiler lowers float builtins (`@sin`, `@exp`, `@rem`, ...) and
+//! `std.math` call into. `f64` has the C name, `f32` the `f` suffix, `f16` the `__<name>h` compiler_rt name.
+//!
+//! The algorithms are the musl/FreeBSD ones, as in Zig's `lib/compiler_rt`; the sources are in `libm/`. Floating
+//! point exceptions are not raised.
 
-comptime {}
+const common = @import("libm/common.gig");
+const rnd = @import("libm/round.gig");
+
+/// Exports `f` under the C symbol `name`.
+fn sym(comptime name: []u8, comptime f: anytype) void {
+    unsafe {
+        @export(&f, .{ .name = name, .linkage = .strong });
+    }
+}
+
+/// `fn (x: T) T` with the C calling convention, from the generic `g(T, x)`.
+fn unaryG(comptime T: type, comptime g: anytype) fn (T) callconv(.c) T {
+    return struct {
+        fn call(x: T) callconv(.c) T {
+            return g(T, x);
+        }
+    }.call;
+}
+
+fn binaryG(comptime T: type, comptime g: anytype) fn (T, T) callconv(.c) T {
+    return struct {
+        fn call(x: T, y: T) callconv(.c) T {
+            return g(T, x, y);
+        }
+    }.call;
+}
+
+/// `fn (x: T) T` with the C calling convention, from the per-type `f(x)`.
+fn unary(comptime T: type, comptime f: fn (T) T) fn (T) callconv(.c) T {
+    return struct {
+        fn call(x: T) callconv(.c) T {
+            return f(x);
+        }
+    }.call;
+}
+
+fn binary(comptime T: type, comptime f: fn (T, T) T) fn (T, T) callconv(.c) T {
+    return struct {
+        fn call(x: T, y: T) callconv(.c) T {
+            return f(x, y);
+        }
+    }.call;
+}
+
+comptime {
+    sym("trunc", unaryG(f64, rnd.trunc));
+    sym("truncf", unaryG(f32, rnd.trunc));
+    sym("__trunch", unaryG(f16, rnd.trunc));
+    sym("floor", unaryG(f64, rnd.floor));
+    sym("floorf", unaryG(f32, rnd.floor));
+    sym("__floorh", unaryG(f16, rnd.floor));
+    sym("ceil", unaryG(f64, rnd.ceil));
+    sym("ceilf", unaryG(f32, rnd.ceil));
+    sym("__ceilh", unaryG(f16, rnd.ceil));
+    sym("round", unaryG(f64, rnd.round));
+    sym("roundf", unaryG(f32, rnd.round));
+    sym("__roundh", unaryG(f16, rnd.round));
+    sym("fabs", unaryG(f64, rnd.fabs));
+    sym("fabsf", unaryG(f32, rnd.fabs));
+    sym("__fabsh", unaryG(f16, rnd.fabs));
+    sym("fmin", binaryG(f64, rnd.fmin));
+    sym("fminf", binaryG(f32, rnd.fmin));
+    sym("__fminh", binaryG(f16, rnd.fmin));
+    sym("fmax", binaryG(f64, rnd.fmax));
+    sym("fmaxf", binaryG(f32, rnd.fmax));
+    sym("__fmaxh", binaryG(f16, rnd.fmax));
+    sym("copysign", binaryG(f64, common.copysignBits));
+    sym("copysignf", binaryG(f32, common.copysignBits));
+}
