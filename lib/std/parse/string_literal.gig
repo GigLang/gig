@@ -1,0 +1,290 @@
+//! Parsing of character and string literals, as in `std.zig.string_literal`.
+//!
+//! Zig's functions that advance an `offset: *usize` return the new offset instead (`.{ result, offset }`),
+//! and `parseWrite` (which writes to a `std.Io.Writer`) is replaced by `parseAlloc` alone; the
+//! `Error.fmt` message formatter also waits for the writer (DEPENDS on the fmt/Io writer batch).
+
+const std = @import("../std.gig");
+const assert = std.debug.assert;
+const testing = std.testing;
+const textbuf = @import("../textbuf.gig");
+
+pub const ParseError = error{
+    OutOfMemory,
+    InvalidLiteral,
+};
+
+pub const ParsedCharLiteral = union(enum) {
+    success: u21,
+    failure: Error,
+};
+
+pub const Result = union(enum) {
+    success,
+    failure: Error,
+};
+
+pub const Error = union(enum) {
+    /// The character after backslash is missing or not recognized.
+    invalid_escape_character: usize,
+    /// Expected hex digit at this index.
+    expected_hex_digit: usize,
+    /// Unicode escape sequence had no digits with rbrace at this index.
+    empty_unicode_escape_sequence: usize,
+    /// Expected hex digit or '}' at this index.
+    expected_hex_digit_or_rbrace: usize,
+    /// Invalid unicode codepoint at this index.
+    invalid_unicode_codepoint: usize,
+    /// Expected '{' at this index.
+    expected_lbrace: usize,
+    /// Expected '}' at this index.
+    expected_rbrace: usize,
+    /// Expected '\'' at this index.
+    expected_single_quote: usize,
+    /// The character at this index cannot be represented without an escape sequence.
+    invalid_character: usize,
+    /// `''`. Not returned for string literals.
+    empty_char_literal,
+
+    pub fn offset(err: Error) usize {
+        return switch (err) {
+            .invalid_escape_character,
+            .expected_hex_digit,
+            .empty_unicode_escape_sequence,
+            .expected_hex_digit_or_rbrace,
+            .invalid_unicode_codepoint,
+            .expected_lbrace,
+            .expected_rbrace,
+            .expected_single_quote,
+            .invalid_character,
+            => |n| n,
+            .empty_char_literal => 0,
+        };
+    }
+};
+
+/// Asserts the slice starts and ends with single-quotes.
+/// Returns an error if there is not exactly one UTF-8 codepoint in between.
+pub fn parseCharLiteral(slice: []u8) ParsedCharLiteral {
+    if (slice.len < 3) return .{ .failure = .empty_char_literal };
+    assert(slice[0] == '\'');
+    assert(slice[slice.len - 1] == '\'');
+
+    switch (slice[1]) {
+        '\\' => {
+            const parsed = parseEscapeSequence(slice, 1);
+            switch (parsed[0]) {
+                .success => {
+                    if (parsed[1] + 1 != slice.len or slice[parsed[1]] != '\'')
+                        return .{ .failure = .{ .expected_single_quote = parsed[1] } };
+                },
+                .failure => {},
+            }
+            return parsed[0];
+        },
+        0 => return .{ .failure = .{ .invalid_character = 1 } },
+        else => {
+            const inner = slice[1 .. slice.len - 1];
+            const n = std.unicode.utf8ByteSequenceLength(inner[0]) catch return .{
+                .failure = .{ .invalid_unicode_codepoint = 1 },
+            };
+            if (inner.len > n) return .{ .failure = .{ .expected_single_quote = 1 + n } };
+            const codepoint = switch (n) {
+                1 => inner[0],
+                2 => std.unicode.utf8Decode2(inner[0..2].*),
+                3 => std.unicode.utf8Decode3(inner[0..3].*),
+                4 => std.unicode.utf8Decode4(inner[0..4].*),
+                else => unreachable,
+            } catch return .{ .failure = .{ .invalid_unicode_codepoint = 1 } };
+            return .{ .success = codepoint };
+        },
+    }
+}
+
+fn hexValue(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+/// Parse an escape sequence from `slice[offset..]`, which starts with a backslash. If parsing is successful,
+/// returns the result and the offset after the characters consumed (Zig updates `offset` in place).
+pub fn parseEscapeSequence(slice: []u8, offset: usize) struct { ParsedCharLiteral, usize } {
+    assert(slice.len > offset);
+    assert(slice[offset] == '\\');
+
+    if (slice.len == offset + 1)
+        return .{ .{ .failure = .{ .invalid_escape_character = offset + 1 } }, offset };
+
+    const after = offset + 2;
+    switch (slice[after - 1]) {
+        'n' => return .{ .{ .success = '\n' }, after },
+        'r' => return .{ .{ .success = '\r' }, after },
+        '\\' => return .{ .{ .success = '\\' }, after },
+        't' => return .{ .{ .success = '\t' }, after },
+        '\'' => return .{ .{ .success = '\'' }, after },
+        '"' => return .{ .{ .success = '"' }, after },
+        'x' => {
+            if (after == slice.len) return .{ .{ .failure = .{ .expected_hex_digit = after } }, after };
+            const high = hexValue(slice[after]) orelse return .{ .{ .failure = .{ .expected_hex_digit = after } }, after };
+            if (after + 1 == slice.len) return .{ .{ .failure = .{ .expected_hex_digit = after + 1 } }, after };
+            const low = hexValue(slice[after + 1]) orelse return .{ .{ .failure = .{ .expected_hex_digit = after + 1 } }, after };
+            return .{ .{ .success = @as(u21, high) * 16 + low }, after + 2 };
+        },
+        'u' => {
+            if (after >= slice.len or slice[after] != '{') return .{ .{ .failure = .{ .expected_lbrace = after } }, after };
+            const i = after + 1;
+            if (i >= slice.len) return .{ .{ .failure = .{ .expected_hex_digit_or_rbrace = i } }, after };
+            if (slice[i] == '}') return .{ .{ .failure = .{ .empty_unicode_escape_sequence = i } }, after };
+            return unicodeDigits(slice, after, i, 0);
+        },
+        else => return .{ .{ .failure = .{ .invalid_escape_character = after - 1 } }, after },
+    }
+}
+
+/// The hex digits of a `\u{...}` escape, from `slice[i]` on, with `value` of the ones before.
+fn unicodeDigits(slice: []u8, after: usize, i: usize, value: u32) struct { ParsedCharLiteral, usize } {
+    if (i >= slice.len) return .{ .{ .failure = .{ .expected_rbrace = i } }, after };
+    const c = slice[i];
+    if (c == '}') return .{ .{ .success = @as(u21, @intCast(value)) }, i + 1 };
+    const digit = hexValue(c) orelse return .{ .{ .failure = .{ .expected_hex_digit_or_rbrace = i } }, after };
+    const next = value * 16 + digit;
+    if (next > 0x10ffff) return .{ .{ .failure = .{ .invalid_unicode_codepoint = i } }, after };
+    tail return unicodeDigits(slice, after, i + 1, next);
+}
+
+test parseCharLiteral {
+    try testing.expectEqual(ParsedCharLiteral{ .success = 'a' }, parseCharLiteral("'a'"));
+    try testing.expectEqual(ParsedCharLiteral{ .success = 'ä' }, parseCharLiteral("'ä'"));
+    try testing.expectEqual(ParsedCharLiteral{ .success = 0 }, parseCharLiteral("'\\x00'"));
+    try testing.expectEqual(ParsedCharLiteral{ .success = 0x4f }, parseCharLiteral("'\\x4f'"));
+    try testing.expectEqual(ParsedCharLiteral{ .success = 0x4f }, parseCharLiteral("'\\x4F'"));
+    try testing.expectEqual(ParsedCharLiteral{ .success = 0x3041 }, parseCharLiteral("'ぁ'"));
+    try testing.expectEqual(ParsedCharLiteral{ .success = 0 }, parseCharLiteral("'\\u{0}'"));
+    try testing.expectEqual(ParsedCharLiteral{ .success = 0x3041 }, parseCharLiteral("'\\u{3041}'"));
+    try testing.expectEqual(ParsedCharLiteral{ .success = 0x7f }, parseCharLiteral("'\\u{7f}'"));
+    try testing.expectEqual(ParsedCharLiteral{ .success = 0x7fff }, parseCharLiteral("'\\u{7FFF}'"));
+    try testing.expectEqual(ParsedCharLiteral{ .failure = .{ .expected_hex_digit = 4 } }, parseCharLiteral("'\\x0'"));
+    try testing.expectEqual(ParsedCharLiteral{ .failure = .{ .expected_single_quote = 5 } }, parseCharLiteral("'\\x000'"));
+    try testing.expectEqual(ParsedCharLiteral{ .failure = .{ .invalid_escape_character = 2 } }, parseCharLiteral("'\\y'"));
+    try testing.expectEqual(ParsedCharLiteral{ .failure = .{ .expected_lbrace = 3 } }, parseCharLiteral("'\\u'"));
+    try testing.expectEqual(ParsedCharLiteral{ .failure = .{ .expected_lbrace = 3 } }, parseCharLiteral("'\\uFFFF'"));
+    try testing.expectEqual(ParsedCharLiteral{ .failure = .{ .empty_unicode_escape_sequence = 4 } }, parseCharLiteral("'\\u{}'"));
+    try testing.expectEqual(ParsedCharLiteral{ .failure = .{ .invalid_unicode_codepoint = 9 } }, parseCharLiteral("'\\u{FFFFFF}'"));
+    try testing.expectEqual(ParsedCharLiteral{ .failure = .{ .expected_hex_digit_or_rbrace = 8 } }, parseCharLiteral("'\\u{FFFF'"));
+    try testing.expectEqual(ParsedCharLiteral{ .failure = .{ .expected_single_quote = 9 } }, parseCharLiteral("'\\u{FFFF}x'"));
+    try testing.expectEqual(ParsedCharLiteral{ .failure = .{ .invalid_character = 1 } }, parseCharLiteral("'\x00'"));
+}
+
+test "parseEscapeSequence returns the offset after the sequence" {
+    const nl = parseEscapeSequence("a\\nb", 1);
+    try testing.expectEqual(ParsedCharLiteral{ .success = '\n' }, nl[0]);
+    try testing.expectEqual(@as(usize, 3), nl[1]);
+    const hex = parseEscapeSequence("\\x41!", 0);
+    try testing.expectEqual(ParsedCharLiteral{ .success = 'A' }, hex[0]);
+    try testing.expectEqual(@as(usize, 4), hex[1]);
+    const uni = parseEscapeSequence("\\u{1F4AF}!", 0);
+    try testing.expectEqual(ParsedCharLiteral{ .success = 0x1f4af }, uni[0]);
+    try testing.expectEqual(@as(usize, 9), uni[1]);
+    try testing.expectEqual(@as(usize, 3), (Error{ .expected_hex_digit = 3 }).offset());
+    try testing.expectEqual(@as(usize, 0), (Error{ .empty_char_literal = {} }).offset());
+}
+
+/// The number of bytes the string literal `bytes` produces from index `index`, or why it is not a valid
+/// literal.
+fn literalLen(bytes: []u8, index: usize, len: usize) LiteralLen {
+    const b = bytes[index];
+    switch (b) {
+        '\\' => {
+            const escape_char_index = index + 1;
+            const parsed = parseEscapeSequence(bytes, index);
+            switch (parsed[0]) {
+                .success => |codepoint| {
+                    if (bytes[escape_char_index] == 'u') {
+                        const encoded = std.unicode.utf8Encode(codepoint) catch {
+                            return .{ .failure = .{ .invalid_unicode_codepoint = escape_char_index + 1 } };
+                        };
+                        tail return literalLen(bytes, parsed[1], len + encoded[1]);
+                    }
+                    tail return literalLen(bytes, parsed[1], len + 1);
+                },
+                .failure => |err| return .{ .failure = err },
+            }
+        },
+        '\n' => return .{ .failure = .{ .invalid_character = index } },
+        '"' => return .{ .success = len },
+        else => tail return literalLen(bytes, index + 1, len + 1),
+    }
+}
+
+const LiteralLen = union(enum) {
+    success: usize,
+    failure: Error,
+};
+
+/// Writes the string literal `bytes` (already checked by `literalLen`) to `dst`.
+unsafe fn writeLiteral(bytes: []u8, dst: [*]raw u8) usize {
+    return writeLiteralFrom(bytes, dst, 1, 0);
+}
+
+unsafe fn writeLiteralFrom(bytes: []u8, dst: [*]raw u8, index: usize, written: usize) usize {
+    const b = bytes[index];
+    switch (b) {
+        '\\' => {
+            const parsed = parseEscapeSequence(bytes, index);
+            const codepoint = switch (parsed[0]) {
+                .success => |c| c,
+                .failure => unreachable,
+            };
+            if (bytes[index + 1] == 'u') {
+                const encoded = std.unicode.utf8Encode(codepoint) catch unreachable;
+                dst[written] = encoded[0][0];
+                if (encoded[1] > 1) dst[written + 1] = encoded[0][1];
+                if (encoded[1] > 2) dst[written + 2] = encoded[0][2];
+                if (encoded[1] > 3) dst[written + 3] = encoded[0][3];
+                tail return writeLiteralFrom(bytes, dst, parsed[1], written + encoded[1]);
+            }
+            dst[written] = @intCast(codepoint);
+            tail return writeLiteralFrom(bytes, dst, parsed[1], written + 1);
+        },
+        '"' => return written,
+        else => {
+            dst[written] = b;
+            tail return writeLiteralFrom(bytes, dst, index + 1, written + 1);
+        },
+    }
+}
+
+/// Higher level API. Does not return extra info about parse errors.
+/// Parses `bytes` as a Zig string literal (asserts it has '"' at beginning and end) into a buffer that
+/// `allocator` provides; the caller owns it and gives it back with `allocator.free(u8, move result)`.
+pub fn parseAlloc(allocator: std.mem.Allocator, bytes: []u8) ParseError!unique std.mem.OwnedSlice(u8) {
+    assert(bytes.len >= 2 and bytes[0] == '"' and bytes[bytes.len - 1] == '"');
+    const len = switch (literalLen(bytes, 1, 0)) {
+        .success => |n| n,
+        .failure => return error.InvalidLiteral,
+    };
+    return textbuf.ownedWritten(u8, allocator, len, 0, bytes, &writeLiteral);
+}
+
+test parseAlloc {
+    try testing.expectError(error.InvalidLiteral, parseAlloc(testing.allocator, "\"\\x6\""));
+    try expectParsed("foo\nbar", "\"foo\\nbar\"");
+    try expectParsed("\x12foo", "\"\\x12foo\"");
+    try expectParsed("bytes\u{1234}foo", "\"bytes\\u{1234}foo\"");
+    try expectParsed("foo", "\"foo\"");
+    try expectParsed("foo", "\"f\x6f\x6f\"");
+    try expectParsed("f💯", "\"f\u{1f4af}\"");
+    try expectParsed("", "\"\"");
+    try testing.expectError(error.InvalidLiteral, parseAlloc(testing.allocator, "\"a\nb\""));
+    try testing.expectError(error.InvalidLiteral, parseAlloc(testing.allocator, "\"\\u{d800}\""));
+}
+
+fn expectParsed(expected: []u8, literal: []u8) !void {
+    const parsed = try parseAlloc(testing.allocator, literal);
+    try testing.expectEqualStrings(expected, parsed.asSlice());
+    testing.allocator.free(u8, move parsed);
+}

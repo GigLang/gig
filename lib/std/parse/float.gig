@@ -1,0 +1,921 @@
+//! `parseFloat`: decimal and hexadecimal text to `f16`, `f32` and `f64`, correctly rounded.
+//!
+//! Ported from Zig's `std.fmt.parse_float`. The accepted text and the results are Zig's; how they are
+//! computed is smaller:
+//!
+//! * Decimal numbers whose digits and exponent are small enough for exact machine arithmetic take Zig's fast
+//!   path (an exactly representable integer times or divided by an exactly representable power of ten).
+//! * Every other decimal number takes the slow path that Zig falls back to, "Simple Decimal Conversion" on an
+//!   arbitrary-precision decimal of at most 768 digits, which is exact (and ties to even). Zig tries the
+//!   Eisel-Lemire algorithm in between; that needs a 650-entry table of 128-bit powers of five and is only
+//!   an optimization, so it is left out: inputs with more than 19 significant digits, or an exponent outside
+//!   the fast path, are slower (a few microseconds) than in Zig.
+//! * Hexadecimal floats are converted as in Zig (rounding to nearest even, from at most 16 hex digits plus a
+//!   sticky bit).
+//! * The decimal needs a mutable digit buffer: that is the one `unsafe` core, `slowWrite`, run over scratch
+//!   storage that `textbuf.arrayWritten` provides.
+//!
+//! Limits: `f80` and `f128` are not supported (their arithmetic is not available yet, WALL-COMPILER
+//! `compiler_rt/float.gig`). The slow path returns its bits through a `usize`, so it needs a 64-bit target.
+
+const std = @import("../std.gig");
+const testing = std.testing;
+const textbuf = @import("../textbuf.gig");
+
+pub const ParseFloatError = error{
+    InvalidCharacter,
+};
+
+/// The bit widths of the exponent field and of the explicit mantissa field.
+fn expBits(comptime T: type) u6 {
+    return switch (T) {
+        f16 => 5,
+        f32 => 8,
+        f64 => 11,
+        else => @compileError("parseFloat: " ++ @typeName(T) ++ " is not supported yet"),
+    };
+}
+
+fn mantBits(comptime T: type) u6 {
+    return switch (T) {
+        f16 => 10,
+        f32 => 23,
+        f64 => 52,
+        else => @compileError("parseFloat: " ++ @typeName(T) ++ " is not supported yet"),
+    };
+}
+
+fn Bits(comptime T: type) type {
+    return @Int(.unsigned, @as(u16, expBits(T)) + mantBits(T) + 1);
+}
+
+fn fromBits(comptime T: type, bits: u64) T {
+    return @bitCast(@as(Bits(T), @truncate(bits)));
+}
+
+fn infinity(comptime T: type, negative: bool) T {
+    const sign: u64 = if (negative) @as(u64, 1) << (expBits(T) + mantBits(T)) else 0;
+    return fromBits(T, sign | (((@as(u64, 1) << expBits(T)) - 1) << mantBits(T)));
+}
+
+fn quietNan(comptime T: type) T {
+    return fromBits(T, (((@as(u64, 1) << expBits(T)) - 1) << mantBits(T)) | (@as(u64, 1) << (mantBits(T) - 1)));
+}
+
+pub fn parseFloat(comptime T: type, s: []u8) ParseFloatError!T {
+    if (@typeInfo(T) != .float) {
+        @compileError("Cannot parse a float into a non-floating point type.");
+    }
+
+    if (s.len == 0) {
+        return error.InvalidCharacter;
+    }
+
+    const negative = s[0] == '-';
+    const start: usize = if (s[0] == '-' or s[0] == '+') 1 else 0;
+    if (s.len == start) {
+        return error.InvalidCharacter;
+    }
+    const body = s[start..];
+
+    const n = parseNumber(body) orelse {
+        return parseInfOrNan(T, body, negative) orelse error.InvalidCharacter;
+    };
+
+    if (n.hex) {
+        return convertHex(T, n, negative);
+    }
+
+    if (convertFast(T, n, negative)) |f| {
+        return f;
+    }
+
+    return convertSlow(T, body, negative);
+}
+
+// ---- parsing the text ----------------------------------------------------------------------------------------
+
+/// A parsed number: `mantissa * 10^exponent` (decimal) or `mantissa * 2^exponent` (hex).
+const Number = struct {
+    exponent: i64,
+    mantissa: u64,
+    /// More digits than fit in the mantissa were found (the number is not exactly `mantissa * base^exponent`).
+    many_digits: bool,
+    /// The number was a hex-float (e.g. 0x1.234p567)
+    hex: bool,
+};
+
+/// What reading the digits of a number gathers.
+const Digits = struct {
+    mantissa: u64,
+    /// Digits that went into the mantissa, without the leading zeros.
+    kept: usize,
+    /// All digits seen.
+    total: usize,
+    /// Digits after the point that were taken into account (leading zeros included), each one lowers the exponent.
+    fraction: usize,
+    /// Digits before the point that did not fit in the mantissa, each one raises the exponent.
+    dropped: usize,
+    many: bool,
+};
+
+const no_digits = Digits{ .mantissa = 0, .kept = 0, .total = 0, .fraction = 0, .dropped = 0, .many = false };
+
+fn digitValue(c: u8, base: u8) ?u8 {
+    const v: u8 = switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => return null,
+    };
+    return if (v < base) v else null;
+}
+
+fn addDigit(acc: Digits, d: u8, base: u8, max_kept: usize, after_point: bool) Digits {
+    if (acc.mantissa == 0 and d == 0) {
+        // a leading zero: no mantissa, but after the point it still moves the exponent
+        return .{ .mantissa = 0, .kept = acc.kept, .total = acc.total + 1, .fraction = acc.fraction + @intFromBool(after_point), .dropped = acc.dropped, .many = acc.many };
+    }
+    if (acc.kept < max_kept) {
+        return .{
+            .mantissa = acc.mantissa * base + d,
+            .kept = acc.kept + 1,
+            .total = acc.total + 1,
+            .fraction = acc.fraction + @intFromBool(after_point),
+            .dropped = acc.dropped,
+            .many = acc.many,
+        };
+    }
+    return .{ .mantissa = acc.mantissa, .kept = acc.kept, .total = acc.total + 1, .fraction = acc.fraction, .dropped = acc.dropped + @intFromBool(!after_point), .many = true };
+}
+
+const Scanned = struct { index: usize, digits: Digits };
+
+/// Reads digits (and the underscores between them) from `body[i..]`.
+fn scanDigits(body: []u8, i: usize, base: u8, max_kept: usize, after_point: bool, acc: Digits) Scanned {
+    if (i >= body.len) return .{ .index = i, .digits = acc };
+    const c = body[i];
+    if (c == '_') tail return scanDigits(body, i + 1, base, max_kept, after_point, acc);
+    const d = digitValue(c, base) orelse return .{ .index = i, .digits = acc };
+    tail return scanDigits(body, i + 1, base, max_kept, after_point, addDigit(acc, d, base, max_kept, after_point));
+}
+
+/// The digits of an exponent from `body[i..]`, saturating long before overflow.
+fn scanExponent(body: []u8, i: usize, exponent: i64) Scanned {
+    if (i >= body.len) return .{ .index = i, .digits = .{ .mantissa = @intCast(exponent), .kept = 0, .total = 0, .fraction = 0, .dropped = 0, .many = false } };
+    const c = body[i];
+    if (c == '_') tail return scanExponent(body, i + 1, exponent);
+    const d = digitValue(c, 10) orelse return .{ .index = i, .digits = .{ .mantissa = @intCast(exponent), .kept = 0, .total = 0, .fraction = 0, .dropped = 0, .many = false } };
+    // no overflows here, saturate well before overflow
+    tail return scanExponent(body, i + 1, if (exponent < 0x1000_0000) 10 * exponent + d else exponent);
+}
+
+/// Whether every underscore of `s` is between two digits of `base`.
+fn validUnderscores(s: []u8, base: u8, i: usize) bool {
+    if (i >= s.len) return true;
+    if (s[i] == '_') {
+        // underscore at start of end
+        if (i == 0 or i + 1 == s.len) return false;
+        // consecutive underscores
+        if (digitValue(s[i - 1], base) == null or digitValue(s[i + 1], base) == null) return false;
+        // next is guaranteed a digit, skip an extra
+        tail return validUnderscores(s, base, i + 2);
+    }
+    tail return validUnderscores(s, base, i + 1);
+}
+
+fn containsUnderscore(s: []u8, i: usize) bool {
+    if (i >= s.len) return false;
+    if (s[i] == '_') return true;
+    tail return containsUnderscore(s, i + 1);
+}
+
+/// Parses the whole of `s` (without sign) as a decimal or hex floating-point number, or null.
+fn parseNumber(s: []u8) ?Number {
+    const hex = s.len >= 2 and s[0] == '0' and std.ascii.toLower(s[1]) == 'x';
+    const body: []u8 = if (hex) s[2..] else s;
+    const base: u8 = if (hex) 16 else 10;
+    const max_kept: usize = if (hex) 16 else 19;
+    const exp_char: u8 = if (hex) 'p' else 'e';
+
+    // digits before the point, then after it
+    const whole = scanDigits(body, 0, base, max_kept, false, no_digits);
+    const has_point = whole.index < body.len and body[whole.index] == '.';
+    const fraction_start = if (has_point) whole.index + 1 else whole.index;
+    const frac = if (has_point) scanDigits(body, fraction_start, base, max_kept, true, whole.digits) else whole;
+    const digits = frac.digits;
+    if (digits.total == 0) return null;
+
+    // handle scientific format
+    const exp_at = frac.index;
+    const has_exp = exp_at < body.len and (body[exp_at] | 0x20) == exp_char;
+    const sign_at = exp_at + 1;
+    const negative_exp = has_exp and sign_at < body.len and body[sign_at] == '-';
+    const digits_at = if (has_exp and sign_at < body.len and (body[sign_at] == '-' or body[sign_at] == '+')) sign_at + 1 else sign_at;
+    if (has_exp and !(digits_at < body.len and digitValue(body[digits_at], 10) != null)) return null;
+    const exp_scan = if (has_exp) scanExponent(body, digits_at, 0) else Scanned{ .index = exp_at, .digits = no_digits };
+    const exp_number: i64 = if (has_exp) (if (negative_exp) -@as(i64, @intCast(exp_scan.digits.mantissa)) else @as(i64, @intCast(exp_scan.digits.mantissa))) else 0;
+
+    // must consume the entire float (no trailing data), with underscores only between digits
+    if (exp_scan.index != body.len) return null;
+    if (containsUnderscore(body, 0) and !validUnderscores(body, base, 0)) return null;
+
+    const per_digit: i64 = if (hex) 4 else 1;
+    const exponent = (@as(i64, @intCast(digits.dropped)) - @as(i64, @intCast(digits.fraction))) * per_digit + exp_number;
+    return Number{ .exponent = exponent, .mantissa = digits.mantissa, .many_digits = digits.many, .hex = hex };
+}
+
+fn startsWithIgnoreCase(s: []u8, prefix: []u8) bool {
+    return std.ascii.startsWithIgnoreCase(s, prefix);
+}
+
+/// `inf`, `infinity` or `nan`, in any case, and nothing else.
+fn parseInfOrNan(comptime T: type, s: []u8, negative: bool) ?T {
+    if (startsWithIgnoreCase(s, "inf")) {
+        const consumed: usize = if (startsWithIgnoreCase(s[3..], "inity")) 8 else 3;
+        return if (s.len == consumed) infinity(T, negative) else null;
+    }
+    if (startsWithIgnoreCase(s, "nan")) {
+        return if (s.len == 3) quietNan(T) else null;
+    }
+    return null;
+}
+
+// ---- hexadecimal ----------------------------------------------------------------------------------------------
+
+const Hex = struct { mantissa: u64, exponent: i64 };
+
+/// Shifts the mantissa up until it has `mantissa_bits + 3` bits.
+fn hexNormalizeUp(h: Hex, mantissa_bits: u6) Hex {
+    if (h.mantissa == 0 or (h.mantissa >> @intCast(mantissa_bits + 2)) != 0) return h;
+    tail return hexNormalizeUp(.{ .mantissa = h.mantissa << 1, .exponent = h.exponent - 1 }, mantissa_bits);
+}
+
+/// Shifts the mantissa down (keeping a sticky bit) while it has more than `1 + fractional_bits + 2` bits.
+fn hexNormalizeDown(h: Hex, fractional_bits: u6) Hex {
+    if ((h.mantissa >> @intCast(1 + fractional_bits + 2)) == 0) return h;
+    tail return hexNormalizeDown(.{ .mantissa = (h.mantissa >> 1) | (h.mantissa & 1), .exponent = h.exponent + 1 }, fractional_bits);
+}
+
+/// If the exponent is too negative, denormalizes in hopes of making it representable.
+/// (The -2 is for the rounding bits.)
+fn hexDenormalize(h: Hex, min_exp: i64) Hex {
+    if (!(h.mantissa > 1 and h.exponent < min_exp - 2)) return h;
+    tail return hexDenormalize(.{ .mantissa = (h.mantissa >> 1) | (h.mantissa & 1), .exponent = h.exponent + 1 }, min_exp);
+}
+
+// converts the form 0xMMM.NNNpEEE.
+//
+// MMM.NNN = mantissa
+// EEE = exponent
+//
+// MMM.NNN is stored as an integer, the exponent is offset.
+fn convertHex(comptime T: type, n: Number, negative: bool) T {
+    const mantissa_bits: u6 = mantBits(T);
+    const fractional_bits = mantissa_bits;
+    const exp_bits: u6 = expBits(T);
+    const max_exp: i64 = (@as(i64, 1) << (exp_bits - 1)) - 1;
+    const min_exp: i64 = -max_exp + 1;
+    const exp_bias = min_exp - 1;
+    const sign: u64 = if (negative) @as(u64, 1) << (mantissa_bits + exp_bits) else 0;
+
+    if (n.mantissa == 0) {
+        return fromBits(T, sign);
+    }
+
+    // mantissa now implicitly divided by 2^fractional_bits
+    // Shift mantissa and exponent to bring representation into float range.
+    // Eventually we want a mantissa with a leading 1-bit followed by mantbits other bits.
+    // For rounding, we need two more, where the bottom bit represents
+    // whether that bit or any later bit was non-zero.
+    // (If the mantissa has already lost non-zero bits, trunc is true,
+    // and we OR in a 1 below after shifting left appropriately.)
+    const up = hexNormalizeUp(.{ .mantissa = n.mantissa, .exponent = n.exponent + fractional_bits }, mantissa_bits);
+    const sticky: Hex = .{ .mantissa = if (n.many_digits) up.mantissa | 1 else up.mantissa, .exponent = up.exponent };
+    const down = hexNormalizeDown(sticky, fractional_bits);
+    const denormal = hexDenormalize(down, min_exp);
+
+    // Round using two bottom bits.
+    const round = (denormal.mantissa & 3) | ((denormal.mantissa >> 2) & 1);
+    const shifted = denormal.mantissa >> 2;
+    const exponent0 = denormal.exponent + 2;
+    const carry = round == 3;
+    const mantissa1 = if (carry) shifted + 1 else shifted;
+    const overflowed = carry and mantissa1 == (@as(u64, 1) << (1 + fractional_bits));
+    const mantissa2 = if (overflowed) mantissa1 >> 1 else mantissa1;
+    const exponent1 = if (overflowed) exponent0 + 1 else exponent0;
+
+    // Denormal or zero
+    const exponent2 = if ((mantissa2 >> fractional_bits) == 0) exp_bias else exponent1;
+
+    // Infinity and range error
+    if (exponent2 > max_exp) {
+        return infinity(T, negative);
+    }
+
+    const fraction = mantissa2 & ((@as(u64, 1) << mantissa_bits) - 1);
+    const biased: u64 = @intCast((exponent2 - exp_bias) & ((@as(i64, 1) << exp_bits) - 1));
+    return fromBits(T, fraction | (biased << mantissa_bits) | sign);
+}
+
+// ---- the fast path ---------------------------------------------------------------------------------------------
+
+fn pow10(comptime T: type, i: usize) T {
+    if (i == 0) return 1;
+    return 10 * pow10(T, i - 1);
+}
+
+fn pow10Int(i: usize) u64 {
+    if (i == 0) return 1;
+    return 10 * pow10Int(i - 1);
+}
+
+/// The unsigned integer `m` (at most 2^53) as a `T`, exactly.
+fn floatFromMantissa(comptime T: type, m: u64) T {
+    return @floatFromInt(@as(i64, @intCast(m)));
+}
+
+/// The fast path: only works if both the mantissa and the exponent can be exactly represented as a machine
+/// float, since IEEE-754 guarantees no rounding will occur beyond the single operation.
+///
+/// There is an exception: disguised fast-path cases, where we can shift powers-of-10 from the exponent to the
+/// significant digits.
+fn convertFast(comptime T: type, n: Number, negative: bool) ?T {
+    const max_exponent_fast_path: i64 = switch (T) {
+        f16 => 4,
+        f32 => 10,
+        f64 => 22,
+        else => unreachable,
+    };
+    const max_exponent_fast_path_disguised: i64 = switch (T) {
+        f16 => 7,
+        f32 => 17,
+        f64 => 37,
+        else => unreachable,
+    };
+    const max_mantissa_fast_path: u64 = @as(u64, 2) << mantBits(T);
+
+    if (n.many_digits or n.exponent < -max_exponent_fast_path or n.exponent > max_exponent_fast_path_disguised or n.mantissa > max_mantissa_fast_path) {
+        return null;
+    }
+
+    const value: T = if (n.exponent <= max_exponent_fast_path) blk: {
+        // normal fast path
+        const m = floatFromMantissa(T, n.mantissa);
+        break :blk if (n.exponent < 0)
+            m / pow10(T, @intCast(-n.exponent))
+        else
+            m * pow10(T, @intCast(n.exponent));
+    } else blk: {
+        // disguised fast path
+        const shift: usize = @intCast(n.exponent - max_exponent_fast_path);
+        const scaled = @mulWithOverflow(n.mantissa, pow10Int(shift));
+        if (scaled[1] != 0 or scaled[0] > max_mantissa_fast_path) return null;
+        break :blk floatFromMantissa(T, scaled[0]) * pow10(T, @intCast(max_exponent_fast_path));
+    };
+    return if (negative) -value else value;
+}
+
+// ---- the slow path: simple decimal conversion -------------------------------------------------------------------
+//
+// Arbitrary-precision decimal class for fallback algorithms.
+//
+// The technique used is "Simple Decimal Conversion", developed by Nigel Tao and Ken Thompson. A detailed
+// description of the algorithm can be found in "ParseNumberF64 by Simple Decimal Conversion", available online:
+// <https://nigeltao.github.io/blog/2020/parse-number-f64-simple.html>.
+//
+// The digits are a mutable buffer, so everything below that touches it is `unsafe` and works on raw pointers
+// to scratch storage; the decimal's other fields travel by value.
+
+/// The maximum number of digits required to unambiguously round a float (767 for `f64`, plus one).
+const max_digits: usize = 768;
+const decimal_point_range: i32 = 2047;
+const min_decimal_exponent: i32 = -324;
+const max_decimal_exponent: i32 = 310;
+const max_decimal_digits: i32 = 18;
+const max_shift: usize = 60;
+
+/// The decimal `0.d0d1d2... * 10^decimal_point`, digits in a buffer.
+const Dec = struct {
+    /// The number of significant digits in the decimal.
+    num_digits: usize,
+    /// The offset of the decimal point in the significant digits.
+    decimal_point: i32,
+    /// If the number of significant digits stored in the decimal is truncated.
+    truncated: bool,
+};
+
+/// Trim trailing zeroes from the buffer
+unsafe fn decTrim(d: Dec, buf: [*]raw u8) Dec {
+    if (d.num_digits != 0 and buf[d.num_digits - 1] == 0) {
+        tail return decTrim(.{ .num_digits = d.num_digits - 1, .decimal_point = d.decimal_point, .truncated = d.truncated }, buf);
+    }
+    return d;
+}
+
+/// The first `dp` digits as an integer.
+unsafe fn decAccumulate(d: Dec, buf: [*]raw u8, i: usize, dp: usize, n: u64) u64 {
+    if (i >= dp) return n;
+    const digit: u64 = if (i < d.num_digits) buf[i] else 0;
+    tail return decAccumulate(d, buf, i + 1, dp, n * 10 + digit);
+}
+
+unsafe fn decRound(d: Dec, buf: [*]raw u8) u64 {
+    if (d.num_digits == 0 or d.decimal_point < 0) {
+        return 0;
+    } else if (d.decimal_point > max_decimal_digits) {
+        return std.math.maxInt(u64);
+    }
+
+    const dp: usize = @intCast(d.decimal_point);
+    const n = decAccumulate(d, buf, 0, dp, 0);
+
+    const round_up = if (dp < d.num_digits)
+        (if (buf[dp] == 5 and dp + 1 == d.num_digits)
+            d.truncated or (dp != 0 and (1 & buf[dp - 1]) != 0)
+        else
+            buf[dp] >= 5)
+    else
+        false;
+    return if (round_up) n + 1 else n;
+}
+
+/// The digits of the carry of a left shift, least significant first, into `tmp[count..]`; returns the count.
+unsafe fn shiftCarry(tmp: [*]raw u8, n: u64, count: usize) usize {
+    if (n == 0) return count;
+    tmp[count] = @intCast(n % 10);
+    tail return shiftCarry(tmp, n / 10, count + 1);
+}
+
+/// The digits of `buf[0..read_index] * 2^shift + n`, least significant first, into `tmp[count..]`.
+unsafe fn shiftDigits(buf: [*]raw u8, tmp: [*]raw u8, read_index: usize, n: u64, count: usize, shift: usize) usize {
+    if (read_index == 0) return shiftCarry(tmp, n, count);
+    const index = read_index - 1;
+    const sum = n + (@as(u64, buf[index]) << @intCast(shift));
+    tmp[count] = @intCast(sum % 10);
+    tail return shiftDigits(buf, tmp, index, sum / 10, count + 1, shift);
+}
+
+/// Copies the `count` digits in `tmp` (least significant first) into `buf` (most significant first), dropping
+/// the ones that do not fit; returns whether a non-zero digit was dropped.
+unsafe fn shiftStore(buf: [*]raw u8, tmp: [*]raw u8, k: usize, count: usize, dropped_nonzero: bool) bool {
+    if (k >= count) return dropped_nonzero;
+    const position = count - 1 - k;
+    if (position < max_digits) {
+        buf[position] = tmp[k];
+        tail return shiftStore(buf, tmp, k + 1, count, dropped_nonzero);
+    }
+    tail return shiftStore(buf, tmp, k + 1, count, dropped_nonzero or tmp[k] != 0);
+}
+
+/// Computes decimal * 2^shift. `tmp` is scratch of `max_digits + 64` bytes.
+unsafe fn decLeftShift(d: Dec, buf: [*]raw u8, tmp: [*]raw u8, shift: usize) Dec {
+    if (d.num_digits == 0) {
+        return d;
+    }
+    const count = shiftDigits(buf, tmp, d.num_digits, 0, 0, shift);
+    const dropped_nonzero = shiftStore(buf, tmp, 0, count, false);
+    const num_new_digits = count - d.num_digits;
+    return decTrim(.{
+        .num_digits = if (count > max_digits) max_digits else count,
+        .decimal_point = d.decimal_point + @as(i32, @intCast(num_new_digits)),
+        .truncated = d.truncated or dropped_nonzero,
+    }, buf);
+}
+
+/// How far into the digits a right shift has to read before the shifted number has a digit: the read index
+/// and the number read so far, or null when the decimal is zero.
+const Prefix = struct { read_index: usize, n: u64 };
+
+unsafe fn rightShiftPrefix(d: Dec, buf: [*]raw u8, shift: usize, read_index: usize, n: u64) ?Prefix {
+    if ((n >> @intCast(shift)) != 0) return Prefix{ .read_index = read_index, .n = n };
+    if (read_index < d.num_digits) {
+        tail return rightShiftPrefix(d, buf, shift, read_index + 1, 10 * n + buf[read_index]);
+    }
+    if (n == 0) return null;
+    // all digits read, shift in zeros until there is a digit
+    return rightShiftZeros(shift, read_index, n);
+}
+
+unsafe fn rightShiftZeros(shift: usize, read_index: usize, n: u64) ?Prefix {
+    if ((n >> @intCast(shift)) != 0) return Prefix{ .read_index = read_index, .n = n };
+    tail return rightShiftZeros(shift, read_index + 1, n * 10);
+}
+
+/// What the middle of a right shift leaves: the digits written so far and the remainder in `n`.
+const Written = struct { write_index: usize, n: u64 };
+
+unsafe fn rightShiftRead(d: Dec, buf: [*]raw u8, shift: usize, mask: u64, read_index: usize, write_index: usize, n: u64) Written {
+    if (read_index >= d.num_digits) return .{ .write_index = write_index, .n = n };
+    const new_digit: u8 = @intCast(n >> @intCast(shift));
+    const next_n = (10 * (n & mask)) + buf[read_index];
+    buf[write_index] = new_digit;
+    tail return rightShiftRead(d, buf, shift, mask, read_index + 1, write_index + 1, next_n);
+}
+
+/// The remaining digits of a right shift, after all of the old digits were read; returns the number of digits
+/// and whether a non-zero digit did not fit.
+unsafe fn rightShiftTail(buf: [*]raw u8, shift: usize, mask: u64, write_index: usize, n: u64, truncated: bool) Written2 {
+    if (n == 0) return .{ .write_index = write_index, .truncated = truncated };
+    const new_digit: u8 = @intCast(n >> @intCast(shift));
+    const next_n = 10 * (n & mask);
+    if (write_index < max_digits) {
+        buf[write_index] = new_digit;
+        tail return rightShiftTail(buf, shift, mask, write_index + 1, next_n, truncated);
+    }
+    tail return rightShiftTail(buf, shift, mask, write_index, next_n, truncated or new_digit > 0);
+}
+
+const Written2 = struct { write_index: usize, truncated: bool };
+
+/// Computes decimal * 2^-shift.
+unsafe fn decRightShift(d: Dec, buf: [*]raw u8, shift: usize) Dec {
+    const prefix = rightShiftPrefix(d, buf, shift, 0, 0) orelse return d;
+    const decimal_point = d.decimal_point - (@as(i32, @intCast(prefix.read_index)) - 1);
+    if (decimal_point < -decimal_point_range) {
+        return .{ .num_digits = 0, .decimal_point = 0, .truncated = false };
+    }
+    const mask = (@as(u64, 1) << @intCast(shift)) - 1;
+    const read = rightShiftRead(d, buf, shift, mask, prefix.read_index, 0, prefix.n);
+    const rest = rightShiftTail(buf, shift, mask, read.write_index, read.n, d.truncated);
+    return decTrim(.{ .num_digits = rest.write_index, .decimal_point = decimal_point, .truncated = rest.truncated }, buf);
+}
+
+// Parse the decimal text into the buffer. The number is known to be well-formed (`parseNumber` accepted it)
+// and not hex.
+
+const Reading = struct {
+    index: usize,
+    total: usize,
+    int_digits: usize,
+    leading_fraction_zeros: usize,
+    truncated: bool,
+};
+
+/// Reads digits from `body[i..]`: `after_point` tells whether they are fractional.
+unsafe fn readDecimalDigits(body: []u8, buf: [*]raw u8, after_point: bool, r: Reading) Reading {
+    if (r.index >= body.len) return r;
+    const c = body[r.index];
+    if (c == '_') tail return readDecimalDigits(body, buf, after_point, .{ .index = r.index + 1, .total = r.total, .int_digits = r.int_digits, .leading_fraction_zeros = r.leading_fraction_zeros, .truncated = r.truncated });
+    if (c < '0' or c > '9') return r;
+    const d: u8 = c - '0';
+    if (r.total == 0 and d == 0) {
+        // leading zero: no digit, but a fractional one moves the point
+        tail return readDecimalDigits(body, buf, after_point, .{
+            .index = r.index + 1,
+            .total = r.total,
+            .int_digits = r.int_digits,
+            .leading_fraction_zeros = r.leading_fraction_zeros + @intFromBool(after_point),
+            .truncated = r.truncated,
+        });
+    }
+    const fits = r.total < max_digits;
+    if (fits) buf[r.total] = d;
+    tail return readDecimalDigits(body, buf, after_point, .{
+        .index = r.index + 1,
+        .total = r.total + 1,
+        .int_digits = r.int_digits + @intFromBool(!after_point),
+        .leading_fraction_zeros = r.leading_fraction_zeros,
+        .truncated = r.truncated or (!fits and d != 0),
+    });
+}
+
+unsafe fn readExponent(body: []u8, i: usize, value: i32) i32 {
+    if (i >= body.len) return value;
+    const c = body[i];
+    if (c == '_') tail return readExponent(body, i + 1, value);
+    if (c < '0' or c > '9') return value;
+    tail return readExponent(body, i + 1, if (value < 0x10000) 10 * value + (c - '0') else value);
+}
+
+unsafe fn decParse(body: []u8, buf: [*]raw u8) Dec {
+    const whole = readDecimalDigits(body, buf, false, .{ .index = 0, .total = 0, .int_digits = 0, .leading_fraction_zeros = 0, .truncated = false });
+    const has_point = whole.index < body.len and body[whole.index] == '.';
+    const frac = if (has_point) readDecimalDigits(body, buf, true, .{ .index = whole.index + 1, .total = whole.total, .int_digits = whole.int_digits, .leading_fraction_zeros = whole.leading_fraction_zeros, .truncated = whole.truncated }) else whole;
+    const has_exp = frac.index < body.len and (body[frac.index] | 0x20) == 'e';
+    const negative_exp = has_exp and frac.index + 1 < body.len and body[frac.index + 1] == '-';
+    const signed = has_exp and frac.index + 1 < body.len and (body[frac.index + 1] == '-' or body[frac.index + 1] == '+');
+    const exp_num: i32 = if (has_exp) readExponent(body, if (signed) frac.index + 2 else frac.index + 1, 0) else 0;
+    const exponent: i32 = if (negative_exp) -exp_num else exp_num;
+    const decimal_point = @as(i32, @intCast(frac.int_digits)) - @as(i32, @intCast(frac.leading_fraction_zeros)) + exponent;
+    return decTrim(.{
+        .num_digits = if (frac.total > max_digits) max_digits else frac.total,
+        .decimal_point = decimal_point,
+        .truncated = frac.truncated,
+    }, buf);
+}
+
+// The conversion itself.
+
+const powers = [19]u8{ 0, 3, 6, 9, 13, 16, 19, 23, 26, 29, 33, 36, 39, 43, 46, 49, 53, 56, 59 };
+
+fn getShift(n: usize) usize {
+    return if (n < 19) powers[n] else max_shift;
+}
+
+/// Where the conversion is: the decimal, the binary exponent, and `status` (0 going on, 1 the result is zero,
+/// 2 the result is infinity).
+const Conv = struct { d: Dec, exp2: i32, status: u8 };
+
+/// Shift right toward (1/2 .. 1]
+unsafe fn convRightPhase(c: Conv, buf: [*]raw u8) Conv {
+    if (c.d.decimal_point <= 0) return c;
+    const shift = getShift(@intCast(c.d.decimal_point));
+    const d = decRightShift(c.d, buf, shift);
+    if (d.decimal_point < -decimal_point_range) return .{ .d = d, .exp2 = c.exp2, .status = 1 };
+    tail return convRightPhase(.{ .d = d, .exp2 = c.exp2 + @as(i32, @intCast(shift)), .status = 0 }, buf);
+}
+
+/// Shift left toward (1/2 .. 1]
+unsafe fn convLeftPhase(c: Conv, buf: [*]raw u8, tmp: [*]raw u8) Conv {
+    if (c.d.decimal_point > 0) return c;
+    const shift: usize = if (c.d.decimal_point == 0) switch (buf[0]) {
+        5...9 => return c,
+        0, 1 => 2,
+        else => 1,
+    } else getShift(@intCast(-c.d.decimal_point));
+    const d = decLeftShift(c.d, buf, tmp, shift);
+    if (d.decimal_point > decimal_point_range) return .{ .d = d, .exp2 = c.exp2, .status = 2 };
+    tail return convLeftPhase(.{ .d = d, .exp2 = c.exp2 - @as(i32, @intCast(shift)), .status = 0 }, buf, tmp);
+}
+
+unsafe fn convDenormalPhase(c: Conv, buf: [*]raw u8, min_exponent: i32) Conv {
+    if (!(min_exponent + 1 > c.exp2)) return c;
+    const wanted: usize = @intCast((min_exponent + 1) - c.exp2);
+    const n = if (wanted > max_shift) max_shift else wanted;
+    const d = decRightShift(c.d, buf, n);
+    tail return convDenormalPhase(.{ .d = d, .exp2 = c.exp2 + @as(i32, @intCast(n)), .status = 0 }, buf, min_exponent);
+}
+
+const SlowContext = struct {
+    body: []u8,
+    exp_bits: u16,
+    mant_bits: u16,
+};
+
+/// Parse the significant digits and biased, binary exponent of a float.
+///
+/// This is a fallback algorithm that uses a big-decimal representation of the float, and therefore is
+/// considerably slower than faster approximations. However, it will always determine how to round the
+/// significant digits to the nearest machine float, allowing us to handle near half-way cases.
+///
+/// Near half-way cases are halfway between two consecutive machine floats. For example, the float
+/// `16777217.0` has a bitwise representation of `100000000000000000000000 1`. Rounding to a single-precision
+/// float, the trailing `1` is truncated. Using round-nearest, tie-even, any value above `16777217.0` must be
+/// rounded up to `16777218.0`, while any value before or equal to `16777217.0` must be rounded down
+/// to `16777216.0`. These near-halfway conversions therefore may require a large number of digits to
+/// unambiguously determine how to round.
+///
+/// Writes nothing useful to `dst`: it is `max_digits` bytes of digits followed by scratch. Returns the bits of
+/// the float without the sign.
+unsafe fn slowWrite(ctx: SlowContext, dst: [*]raw u8) usize {
+    const buf = dst;
+    const tmp: [*]raw u8 = @ptrFromInt(@intFromPtr(dst) + max_digits);
+    const exp_bits: i32 = ctx.exp_bits;
+    const fractional_bits: usize = ctx.mant_bits;
+    const min_exponent: i32 = -(@as(i32, 1) << @intCast(exp_bits - 1)) + 1;
+    const infinite_power: i32 = (@as(i32, 1) << @intCast(exp_bits)) - 1;
+    const inf_bits: usize = @as(usize, @intCast(infinite_power)) << @intCast(ctx.mant_bits);
+
+    const d0 = decParse(ctx.body, buf);
+    if (d0.num_digits == 0 or d0.decimal_point < min_decimal_exponent) {
+        return 0;
+    } else if (d0.decimal_point >= max_decimal_exponent) {
+        return inf_bits;
+    }
+
+    const right = convRightPhase(.{ .d = d0, .exp2 = 0, .status = 0 }, buf);
+    if (right.status == 1) return 0;
+    const left = convLeftPhase(right, buf, tmp);
+    if (left.status == 2) return inf_bits;
+    // We are now in the range [1/2 .. 1] but the binary format uses [1 .. 2]
+    const denormal = convDenormalPhase(.{ .d = left.d, .exp2 = left.exp2 - 1, .status = 0 }, buf, min_exponent);
+    if (denormal.exp2 - min_exponent >= infinite_power) {
+        return inf_bits;
+    }
+
+    // Shift the decimal to the hidden bit, and then round the value to get the high mantissa+1 bits.
+    const shifted = decLeftShift(denormal.d, buf, tmp, fractional_bits + 1);
+    const mantissa0 = decRound(shifted, buf);
+    const carry_bit: u64 = @as(u64, 1) << @intCast(fractional_bits + 1);
+    const hidden_bit: u64 = @as(u64, 1) << @intCast(fractional_bits);
+    const overflowed = mantissa0 >= carry_bit;
+    // Rounding up overflowed to the carry bit, need to shift back to the hidden bit.
+    const back = if (overflowed) decRightShift(shifted, buf, 1) else shifted;
+    const mantissa = if (overflowed) decRound(back, buf) else mantissa0;
+    const exp2 = if (overflowed) denormal.exp2 + 1 else denormal.exp2;
+    if (overflowed and (exp2 - min_exponent) >= infinite_power) {
+        return inf_bits;
+    }
+    const power2 = if (mantissa < hidden_bit) exp2 - min_exponent - 1 else exp2 - min_exponent;
+    // Zero out all the bits above the mantissa bits.
+    const fraction = mantissa & (hidden_bit - 1);
+    return fraction | (@as(usize, @intCast(power2)) << @intCast(ctx.mant_bits));
+}
+
+fn convertSlow(comptime T: type, body: []u8, negative: bool) T {
+    const context = SlowContext{ .body = body, .exp_bits = expBits(T), .mant_bits = mantBits(T) };
+    const result = textbuf.arrayWritten(u8, max_digits + max_digits + 64, 0, context, &slowWrite);
+    const sign: u64 = if (negative) @as(u64, 1) << (expBits(T) + mantBits(T)) else 0;
+    return fromBits(T, result[1] | sign);
+}
+
+// ---- tests -----------------------------------------------------------------------------------------------------
+
+const epsilon = 1e-7;
+
+fn approx(comptime T: type, actual: T, expected: T) !void {
+    if (actual == expected) return; // also infinities, which have no difference
+    try testing.expectApproxEqAbs(expected, actual, @as(T, epsilon));
+}
+
+// See https://github.com/tiehuis/parse-number-fxx-test-data for a wider-selection of test-data.
+
+test parseFloat {
+    inline for ([_]type{ f16, f32, f64 }) |T| {
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, ""));
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "   1"));
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "1abc"));
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "+"));
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "-"));
+
+        try testing.expectEqual(try parseFloat(T, "0"), 0.0);
+        try testing.expectEqual(try parseFloat(T, "0"), 0.0);
+        try testing.expectEqual(try parseFloat(T, "+0"), 0.0);
+        try testing.expectEqual(try parseFloat(T, "-0"), 0.0);
+
+        try testing.expectEqual(try parseFloat(T, "0e0"), 0);
+        try testing.expectEqual(try parseFloat(T, "2e3"), 2000.0);
+        try testing.expectEqual(try parseFloat(T, "1e0"), 1.0);
+        try testing.expectEqual(try parseFloat(T, "-2e3"), -2000.0);
+        try testing.expectEqual(try parseFloat(T, "-1e0"), -1.0);
+        try testing.expectEqual(try parseFloat(T, "1.234e3"), 1234);
+
+        try approx(T, try parseFloat(T, "3.141"), 3.141);
+        try approx(T, try parseFloat(T, "-3.141"), -3.141);
+
+        try testing.expectEqual(try parseFloat(T, "1e-5000"), 0);
+        try testing.expectEqual(try parseFloat(T, "1e+5000"), infinity(T, false));
+
+        try testing.expectEqual(try parseFloat(T, "0.4e0066999999999999999999999999999999999999999999999999999"), infinity(T, false));
+        try approx(T, try parseFloat(T, "0_1_2_3_4_5_6.7_8_9_0_0_0e0_0_1_0"), @as(T, 123456.789000e10));
+
+        // underscore rule is simple and reduces to "can only occur between two digits" and multiple are not supported.
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "0123456.789000e_0010")); // cannot occur immediately after exponent
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "_0123456.789000e0010")); // cannot occur before any digits
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "0__123456.789000e_0010")); // cannot occur twice in a row
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "0123456_.789000e0010")); // cannot occur before decimal point
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "0123456.789000e0010_")); // cannot occur at end of number
+
+        try approx(T, try parseFloat(T, "1e-2"), 0.01);
+        try approx(T, try parseFloat(T, "1234e-2"), 12.34);
+
+        try approx(T, try parseFloat(T, "1."), 1);
+        try approx(T, try parseFloat(T, "0."), 0);
+        try approx(T, try parseFloat(T, ".1"), 0.1);
+        try approx(T, try parseFloat(T, ".0"), 0);
+        try approx(T, try parseFloat(T, ".1e-1"), 0.01);
+
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, ".")); // At least one digit is required.
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, ".e1")); // At least one digit is required.
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "0.e")); // At least one digit is required.
+
+        try approx(T, try parseFloat(T, "123142.1"), 123142.1);
+        try approx(T, try parseFloat(T, "-123142.1124"), @as(T, -123142.1124));
+        try approx(T, try parseFloat(T, "0.7062146892655368"), @as(T, 0.7062146892655368));
+        try approx(T, try parseFloat(T, "2.71828182845904523536"), @as(T, 2.718281828459045));
+    }
+}
+
+fn expectBits(comptime T: type, expected: Bits(T), s: []u8) !void {
+    try testing.expectEqual(expected, @as(Bits(T), @bitCast(try parseFloat(T, s))));
+}
+
+test "nan and inf" {
+    inline for ([_]type{ f16, f32, f64 }) |T| {
+        const Z = Bits(T);
+
+        try testing.expectEqual(@as(Z, @bitCast(try parseFloat(T, "nAn"))), @as(Z, @bitCast(quietNan(T))));
+        try testing.expectEqual(try parseFloat(T, "inF"), infinity(T, false));
+        try testing.expectEqual(try parseFloat(T, "-INF"), infinity(T, true));
+        try testing.expectEqual(try parseFloat(T, "infinity"), infinity(T, false));
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "infx"));
+        try testing.expectError(error.InvalidCharacter, parseFloat(T, "nanx"));
+    }
+}
+
+test "largest normals" {
+    try expectBits(f16, 0x7bff, "65504");
+    try expectBits(f32, 0x7f7f_ffff, "3.4028234664E38");
+    try expectBits(f64, 0x7fef_ffff_ffff_ffff, "1.7976931348623157E308");
+}
+
+test "rounding, ties and the slow path" {
+    // 2^24 + 1 is half way between two f32: ties to even
+    try expectBits(f32, 0x4b80_0000, "16777217");
+    try expectBits(f32, 0x4b80_0001, "16777217.000001");
+    try expectBits(f32, 0x4b80_0002, "16777219");
+    // 2^53 + 1 likewise for f64
+    try expectBits(f64, 0x4340_0000_0000_0000, "9007199254740993");
+    try expectBits(f64, 0x4340_0000_0000_0001, "9007199254740993.0000000000000000000000000001");
+    try expectBits(f64, 0x4340_0000_0000_0000, "9007199254740993.0"); // #11169
+    // smallest values: denormals, the smallest normal, and what rounds to zero
+    try expectBits(f64, 0x0000_0000_0000_0001, "4.9406564584124654e-324");
+    try expectBits(f64, 0x0000_0000_0000_0000, "2.4703282292062327e-324");
+    try expectBits(f64, 0x0000_0000_0000_0001, "2.4703282292062328e-324");
+    try expectBits(f64, 0x0010_0000_0000_0000, "2.2250738585072014e-308");
+    try expectBits(f32, 0x0000_0001, "1.4012984643e-45");
+    try expectBits(f32, 0x0080_0000, "1.17549435e-38");
+    // one past the largest: infinity
+    try expectBits(f64, 0x7ff0_0000_0000_0000, "1.7976931348623159e308");
+    try expectBits(f32, 0x7f80_0000, "3.4028236e38");
+    try expectBits(f16, 0x7c00, "65520");
+    try expectBits(f16, 0x7bff, "65519.99");
+    // a lot of digits
+    try expectBits(f64, 0x3ff0_0000_0000_0000, "1.00000000000000000000000000000000000000000000000000000000000000000000000000000001");
+    try expectBits(f64, 0x3ff0_0000_0000_0001, "1.00000000000000022204460492503130808472633361816406251");
+    try expectBits(f64, 0x400921fb54442d18, "3.14159265358979323846264338327950288419716939937510582097494459");
+    try expectBits(f32, 0x4048_0000, "3.125");
+    try expectBits(f32, 0x3dcc_cccd, "0.1");
+    try expectBits(f64, 0x3fb9_9999_9999_999a, "0.1");
+    try expectBits(f16, 0x2e66, "0.1");
+}
+
+test "hex.special" {
+    const not_a_number = try parseFloat(f32, "nAn");
+    try testing.expect(not_a_number != not_a_number);
+    try testing.expectEqual(infinity(f32, false), try parseFloat(f32, "iNf"));
+    try testing.expectEqual(infinity(f32, false), try parseFloat(f32, "+Inf"));
+    try testing.expectEqual(infinity(f32, true), try parseFloat(f32, "-iNf"));
+
+    try testing.expectEqual(infinity(f32, false), try parseFloat(f32, "0x9999p9999"));
+    try testing.expectEqual(infinity(f32, true), try parseFloat(f32, "-0x9999p9999"));
+}
+
+test "hex.zero" {
+    try testing.expectEqual(@as(f32, 0.0), try parseFloat(f32, "0x0"));
+    try testing.expectEqual(@as(f32, 0.0), try parseFloat(f32, "-0x0"));
+    try testing.expectEqual(@as(f32, 0.0), try parseFloat(f32, "0x0p42"));
+    try testing.expectEqual(@as(f32, 0.0), try parseFloat(f32, "-0x0.00000p42"));
+    try testing.expectEqual(@as(f32, 0.0), try parseFloat(f32, "0x0.00000p666"));
+}
+
+test "hex.f16" {
+    try testing.expectEqual(try parseFloat(f16, "0x1p0"), 1.0);
+    try testing.expectEqual(try parseFloat(f16, "-0x1p-1"), -0.5);
+    try testing.expectEqual(try parseFloat(f16, "0x10p+10"), 16384.0);
+    try testing.expectEqual(try parseFloat(f16, "0x10p-10"), 0.015625);
+    // Max normalized value.
+    try expectBits(f16, 0x7bff, "0x1.ffcp+15");
+    try expectBits(f16, 0xfbff, "-0x1.ffcp+15");
+    // Min normalized value.
+    try expectBits(f16, 0x0400, "0x1p-14");
+    try expectBits(f16, 0x8400, "-0x1p-14");
+    // Min denormal value.
+    try expectBits(f16, 0x0001, "0x1p-24");
+    try expectBits(f16, 0x8001, "-0x1p-24");
+}
+
+test "hex.f32" {
+    try testing.expectError(error.InvalidCharacter, parseFloat(f32, "0x"));
+    try testing.expectEqual(try parseFloat(f32, "0x1p0"), 1.0);
+    try testing.expectEqual(try parseFloat(f32, "-0x1p-1"), -0.5);
+    try testing.expectEqual(try parseFloat(f32, "0x10p+10"), 16384.0);
+    try testing.expectEqual(try parseFloat(f32, "0x10p-10"), 0.015625);
+    try testing.expectEqual(try parseFloat(f32, "0x0.ffffffp128"), 0x0.ffffffp128);
+    try testing.expectEqual(try parseFloat(f32, "0x0.1234570p-125"), 0x0.1234570p-125);
+    // Max normalized value.
+    try expectBits(f32, 0x7f7f_ffff, "0x1.fffffeP+127");
+    try expectBits(f32, 0xff7f_ffff, "-0x1.fffffeP+127");
+    // Min normalized value.
+    try expectBits(f32, 0x0080_0000, "0x1p-126");
+    try expectBits(f32, 0x8080_0000, "-0x1p-126");
+    // Min denormal value.
+    try expectBits(f32, 0x0000_0001, "0x1P-149");
+    try expectBits(f32, 0x8000_0001, "-0x1P-149");
+}
+
+test "hex.f64" {
+    try testing.expectEqual(try parseFloat(f64, "0x1p0"), 1.0);
+    try testing.expectEqual(try parseFloat(f64, "-0x1p-1"), -0.5);
+    try testing.expectEqual(try parseFloat(f64, "0x10p+10"), 16384.0);
+    try testing.expectEqual(try parseFloat(f64, "0x10p-10"), 0.015625);
+    // Max normalized value.
+    try expectBits(f64, 0x7fef_ffff_ffff_ffff, "0x1.fffffffffffffp+1023");
+    try expectBits(f64, 0xffef_ffff_ffff_ffff, "-0x1.fffffffffffffp1023");
+    // Min normalized value.
+    try expectBits(f64, 0x0010_0000_0000_0000, "0x1p-1022");
+    try expectBits(f64, 0x8010_0000_0000_0000, "-0x1p-1022");
+    // Min denormalized value.
+    try expectBits(f64, 0x0000_0000_0000_0001, "0x1p-1074");
+    try expectBits(f64, 0x8000_0000_0000_0001, "-0x1p-1074");
+}
+
+test "many_digits hex" {
+    // 2^64 - 1 rounds to 2^64 in an f32 (Zig compares with the f128 conversion, which is not available here)
+    try expectBits(f32, 0x5f80_0000, "0xffffffffffffffff.0p0");
+    try expectBits(f32, 0x6780_0000, "0xffffffffffffffffffffp0");
+    try expectBits(f64, 0x43f0_0000_0000_0000, "0xffffffffffffffff.0p0");
+    // round to even with a long hex mantissa
+    try expectBits(f64, 0x3fee_dcb3_4a23_5254, "0x1.edcb34a235253948765432134674fp-1");
+}
