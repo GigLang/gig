@@ -13,6 +13,17 @@ Gig enforces compile-time memory safety and data-race freedom through:
 - **Stackful `std.Io` & One-Shot Continuations:** Guard-page-protected `std.Io.fiber.FiberStack`, scheduler-free `contextSwitch`, and affine `unique Continuation` handles claimed atomically by at most one event (`ready`, `timeout`, or `canceled`).
 - **Explicit `unsafe` Boundary:** Raw pointers (`*raw T`, `[*]raw T`), inline `asm`, pointer casts, `@ptrFromInt`/`@intFromPtr`, non-POD `@bitCast`, `undefined`, untagged unions, `@export`/`@extern`, and `unsafe fn` calls are strictly gated behind `unsafe { ... }` or `unsafe fn`.
 
+## Status
+
+Gig is early. The stage-0 compiler is written in Zig and is built by a host Zig 0.17.1 toolchain; `build.zig`, `build.zig.zon`, `src/` and the test harness `test/gig/runner.zig` are the only Zig files in the repository, and they stay until self-hosting (PLAN.md, Phase 9).
+
+A first implementation pass of PLAN.md Phases 0-8 is in place and covered by the 54 end-to-end cases in `test/gig/` (`zig build test-gig -Dno-lib`). See the status table at the top of [PLAN.md](PLAN.md). Known gaps:
+
+- `with(move s, .{ ... })` currently rebuilds the struct field by field. Guaranteed in-place storage reuse and the zero-copy IR tests of Phase 6 are not implemented yet.
+- The standard library is a small core: `lang`, `debug`, `start`, `testing`, `Target`, `SemanticVersion`, `Io` with fibers, `mem`, `heap`, `ArrayList`, `HashMap` and `sync`. There is no `fmt`, `fs`, `posix`, `crypto`, ... yet.
+- `gig build`, `init`, `fetch`, `libc` and `cache-cat` need a build runner written in Gig (`lib/compiler/Maker.gig`), and `gig rc`, `objcopy`, `objdump`, `std`, `reduce` and `translate-c` need Gig ports of the former Zig tools. None of these exist yet.
+- The language reference (`doc/langref.html.in`) still describes Zig.
+
 ## Building & Testing
 
 Build the Gig compiler (`zig-out/bin/gig`) and run the complete Gig language test suite:
