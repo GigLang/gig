@@ -1,0 +1,133 @@
+# Standard library port: status
+
+What of Zig's `std` (0.17.1, `git show master:lib/std/...`: 563 files, about 485,000 lines) exists in Gig today,
+what does not, and what stopped it. [stdlib-porting.md](stdlib-porting.md) is the how-to; the per-batch notes in
+[stdlib-port/](stdlib-port/) have the function-level tables and the minimal reproductions.
+
+Verified by `zig build test-gig -Dno-lib` (193 cases, of which about 90 run the library's own tests through
+`gig test lib/std/std.gig --test-filter <module>`) and by the unfiltered `gig test lib/std/std.gig`, which runs
+about 1,160 `test` blocks on x86_64 Linux with every `std.testing.allocator` allocation checked for leaks.
+
+| | |
+|---|---|
+| Gig written in this port | about 62,900 lines in 167 files (`lib/std`, `lib/compiler_rt`) |
+| Targets run | Linux x86_64 (self-hosted backend). aarch64 is compile-checked only: no aarch64 executable can be built yet (below) |
+| Not attempted by design | other operating systems, libc, the Zig-language tooling in `std.zig` |
+
+## Status by original module
+
+"Ported" means the module's public API exists under Zig's names (with the deviations in the batch notes) and its
+original tests, adapted, pass. Line counts are the original Zig sources.
+
+| Original module | Lines | Status | Notes |
+|---|---:|---|---|
+| `zig/` | 83,529 | not ported, out of scope | the tokenizer, parser, AstGen, ZIR and friends *of the Zig language*. Gig's frontend is `src/frontend/` in the stage-0 compiler; porting that is the compiler's self-hosting, not the library's |
+| `os/` | 62,322 | partial | Linux x86_64 + aarch64: syscall tables, `E`, flags, ~90 wrappers. Other operating systems and architectures out of scope; sockets, epoll, io_uring, signals, vDSO not done ([os](stdlib-port/os.md)) |
+| `crypto/` | 61,190 | partial | sha2, md5, sha1, blake2, sha3/shake/keccak, blake3, hmac, hkdf, pbkdf2, chacha20/xchacha20 (+Poly1305 AEADs), aes block, `getrandom`, `timing_safe`. Not: curves, ml-kem/dsa, argon2/scrypt/bcrypt, tls/Certificate, siphash-auth/cmac/aegis/modes ([crypto](stdlib-port/crypto.md)) |
+| `Io/` | 51,467 | partial | the concurrency `Io` (fibers, threads, continuations) predates the port. New: `Writer`, `Reader` (+ sinks). Not: `Uring`/`Kqueue`/`Dispatch`, `Io.File`/`Dir`, `net`, `Group` ([fmt-io](stdlib-port/fmt-io.md)) |
+| `Target/` | 38,984 | not ported | `Target.gig` has the basic types. The per-CPU feature tables are generated data: mechanical, not blocked (EFFORT) |
+| `math/` | 19,630 | ported, except `big` and `complex` | f16/f32/f64/f128 functions, integer helpers, constants ([rt-float-libm-math](stdlib-port/rt-float-libm-math.md)) |
+| `c/` | 16,881 | not ported, out of scope | libc bindings; there is no libc |
+| `Build/` | 15,897 | not ported | needs the build runner `lib/compiler/Maker.gig` (still absent); `fs`, `process` and `fmt` now exist |
+| `debug/` | 14,795 | minimal | panic, `print`, `writeFd`. No stack traces, DWARF, `SelfInfo`: need the `dwarf`/`elf` readers |
+| `compress/` | 8,101 | not ported | pure algorithms (flate, lzma, zstd, xz); unblocked now (Reader/Writer, hash). EFFORT |
+| `zon/`, `json/` | 14,674 | not ported | reflection plus `Writer`; unblocked now. EFFORT |
+| `heap/` | 7,132 | partial | Fixed buffer, Arena, MemoryPool, StackFallback, Debug/GeneralPurpose, a process-wide leak-checking test allocator. No libc/wasm/SMP allocators ([containers](stdlib-port/containers.md)) |
+| `mem/` | 5,939 | mostly | search, trim, split/tokenize, ints, owned-slice algorithms, array helpers. Not: packed-int, byte-swap, sentinel-allocating forms ([mem-meta-sort](stdlib-port/mem-meta-sort.md)) |
+| `fmt/` | 5,878 | mostly | comptime format strings, ints, floats (f16/f32/f64), `parseInt`/`parseFloat`, hex. `f80`/`f128` not |
+| `http/` | 5,814 | not ported | needs sockets, `Io`, tls. DEPENDS |
+| `fs/` | 5,778 | partial | `fs.path` complete (POSIX), `File`, `Dir`, `cwd`, `readFileAlloc`. Not: locks, `walk`, `AtomicFile`, Windows |
+| `hash/` | 5,748 | ported | fnv, adler, the CRC catalogue, murmur, wyhash, xxhash, cityhash, siphash, `autoHash` ([hash-random](stdlib-port/hash-random.md)) |
+| `lang/` | 4,563 | n/a | Gig's own `lang.gig` (rewritten for Gig) |
+| `elf`, `macho`, `coff`, `pdb`, `dwarf/`, `wasm`, `spirv` | 10,481 | not ported | binary-format readers. EFFORT |
+| `process/` | 3,374 | partial | args, environment, `exit`, `Child` (spawn/wait/kill/run). `start.gig` now records `argc/argv/envp` |
+| `array_list`, `array_hash_map`, `hash_map`, `multi_array_list` | 8,584 | partial | `ArrayList` (full API), `HashMap`/`AutoHashMap`/`StringHashMap`, `ArrayHashMap` family, `MultiArrayList`, over `RawList`/`RawHashMap`. No pointer-returning APIs (`getPtr`, `addOne`), no custom contexts |
+| `testing/` | 2,582 | partial | `expect*` family with structural `expectEqual`, `expectFmt`, leak-checking allocator. No fuzzing, no `FailingAllocator` |
+| `sort/` | 2,554 | ported | insertion, heap, block (stable), pdq (introsort), binary search family, `sortedArray`. Algorithms are not Zig's |
+| `Random/` | 2,452 | mostly | SplitMix64, Xoshiro256, Xoroshiro128, Pcg, Sfc64, RomuTrio, Isaac64, helper layer. Not: `floatNorm`/`floatExp`, ChaCha/Ascon-based CSPRNGs, the type-erased `Random` struct |
+| `unicode/` | 2,291 | ported | utf8, utf16le, wtf8, iterators |
+| `tar/`, `zip` | 2,953 | not ported | need `compress` and the `fs` readers/writers. DEPENDS |
+| `posix` | 2,207 | partial | errno-mapped wrappers for the calls the library uses |
+| `bit_set` | 1,874 | ported | Integer, Array, Static, managed Dynamic |
+| `Thread`, `Progress` | 3,404 | not ported | `Thread`: Gig's threads are `scope`/`spawn` tasks (`std.lang.Scope`), an unstructured `Thread.spawn` is a design question (WALL-DESIGN). `Progress` needs a terminal writer |
+| `enums`, `meta/` | 2,809 | mostly | `EnumSet/Map/Array`, reflection helpers over the new `field_names`/`field_types` shape. Not: `TrailerFlags`, `EnumMultiset` |
+| `priority_queue`, `priority_dequeue`, `deque`, `treap`, `DoublyLinkedList`, `SinglyLinkedList`, `buf_map`, `buf_set`, `BitStack` | 3,980 | ported (owned design) | linked lists and `Treap` own their nodes and are used through version-checked cursors; the intrusive forms are not expressible safely |
+| `start` | 895 | n/a | Gig's own `start.gig` |
+| `Uri`, `static_string_map`, `base64`, `ascii`, `leb128`, `time`, `log` | 3,500 | ported | the formatting entry points that take a `Writer` are listed in [text](stdlib-port/text.md) |
+| `simd`, `atomic`, `tz`, `valgrind`, `dynamic_library`, `pie`, `SemanticVersion` | 2,800 | mostly not ported | `simd`: array-only helpers. `atomic`/`tz`/`SemanticVersion`: EFFORT, nothing blocks them. `valgrind`, `dynamic_library`, `pie`: out of scope without libc |
+| `lib/compiler_rt/` | 140 files | ported for x86_64 | 33 exported symbols: 128/256-bit division, overflow/bit ops for C callers, `mem*`, f128 soft float, libm (f64/f32/f16) ([rt-int-mem](stdlib-port/rt-int-mem.md)) |
+
+## What the port decided
+
+* **Mutation.** Gig has no assignment to variables, elements or fields. Library code is a safe API over small
+  `unsafe` cores; fixed arrays are built through `std.mem.arrayWith/arrayGenerate/arrayFromSlice`, buffers are
+  `unique OwnedSlice`, stateful objects (hashers, PRNGs, containers) are `unique` values updated by
+  consume-and-return.
+* **`std.Io.Writer` / `Reader`** are immutable, copyable handles `{ ctx, vtable }`; the sink's state lives behind
+  `ctx` and is touched only in `unsafe` vtable functions, as `mem.Allocator` does.
+* **Owned nodes instead of intrusive nodes** for lists and trees, because a node that is a field of the user's
+  struct is a raw alias.
+* **Fixed addresses.** Gig has no mutable globals, so process-wide state sits in a page mapped at a fixed address:
+  `0x6f60_0000_0000` the `std.lang` task table, `0x6f61_0000_0000` `std.process` start information,
+  `0x6f62_0000_0000` the `heap.test_allocator`. The next module takes `0x6f63_...`.
+* **Tests** live next to the code (as in Zig) and run with `gig test lib/std/std.gig --test-filter <module>`;
+  `std.zig`-style `test { refAllDecls(@This()); }` in `std.gig` makes them discoverable. The test runner fails a
+  test that leaks through `std.testing.allocator`.
+
+## What was not tackled, and why
+
+Reasons: **WALL-COMPILER** a compiler bug or missing feature, **WALL-LANGUAGE** something Gig does not have by
+design, **WALL-DESIGN** needs a decision first, **DEPENDS** blocked on another unfinished piece, **EFFORT** nothing
+blocks it, **OUT-OF-SCOPE**. The per-item tables are in the batch notes.
+
+### Blocked by the compiler (each has a minimal repro in the batch notes)
+
+* **x86_64 backend**: a `void` value (a `void` field in a struct used with `with`, `alloc(void, ...)`, a `void`
+  context argument through a generic `tail return`) crashes codegen with `store: (none)`; a self `tail return`
+  with a zero-size argument (`[0]T`, `void`) crashes it too; an `inline fn` containing `@mulAdd` called twice in
+  one function crashes `Air/Liveness`.
+* **aarch64 backend**: a function using more than 8 argument registers, `@splat` of an array above 16 elements and
+  of a `@Vector`, and 128-bit `@mulWithOverflow`/`@popCount`/`@byteSwap` crash or are rejected; `start.gig` fails
+  with `invalid constraint: 'X'`, so **no aarch64 executable can be built**. All aarch64 code in the port is
+  compile-checked and disassembled only.
+* **Sema/comptime**: `@typeInfo(@TypeOf(x))` with `x: unique S` crashes (`zirTypeInfo`); `@Pointer(...)` aborts
+  with "std.lang is corrupt"; comptime recursion deeper than a few hundred (tail calls) or about 4000 calls
+  aborts the compiler; `unsafe` code, in particular raw-pointer writes, cannot be evaluated at comptime, so
+  comptime tables are built by `++` recursion and `arrayGenerate` is run-time only.
+* **Soundness and checker**: a borrow stored in a struct field is not tracked (a hole); a copied `Allocator`
+  counts as a live borrow of its source and a scalar read from `&self` before `try f(move x)` is reported as live
+  (both false positives).
+* **Toolchain**: `Target.Cpu.Arch.endian()` is missing, so `std.lang.Endian.native` does not compile
+  (`mem.native_endian` is the workaround); `**` array repetition is rejected; `@bitCast` to an extern struct is
+  rejected; `--test-filter` with no match, and tests in files nothing references, are silently ignored; the test
+  runner reports only the first failing test.
+* A scratch array initialised with `@splat(0)` silently loses writes made through `@constCast` (constant folding);
+  scratch must be initialised from a run-time value (`std.mem.Scratch`-style helpers do).
+
+### Blocked by the language (by design)
+
+Pointers into containers (`getPtr`, `addOne`, `Treap` entries), mutable slices and out-parameters
+(`readSliceAll`, `percentDecodeInPlace`, `lowerString(output, ...)`), intrusive nodes, the type-erased
+`Random` struct, `TrailerFlags`, `zeroInit`, closures, `unique anytype`. Each has a Gig-shaped replacement
+documented in the batch notes (arrays and owned slices returned by value, cursors, context arguments).
+
+### Needs a design decision
+
+An unstructured `std.Thread` next to structured `scope`/`spawn`; `Writer` buffer/`drain` exposure (the handle
+cannot hand out its sink's buffer); a managed-only `DynamicBitSet` (a destructor cannot take an allocator);
+`OwnedSlice` has no destructor and is not `must_consume`, so a dropped slice leaks silently (the runtime allocator
+check found one in the port; making it `must_consume` would turn those into compile errors but touches every
+caller).
+
+### Unblocked by this port, not done (EFFORT)
+
+`compress`, `tar`, `zip`, `json`, `zon`, `Target` tables, `elf`/`macho`/`coff`/`dwarf`/`pdb` readers (and with them
+stack traces), `Uri.format` and the other `Writer`-taking functions of `Uri`/`unicode`/`base64`/`string_literal`,
+`atomic`, `tz`, `Progress`, `Build` (needs `Maker`), `crypto` curves, tls and the remaining AEAD modes,
+`FailingAllocator`/fuzzing in `testing`, `f80`/`f128` transcendental functions and formatting.
+
+### Out of scope
+
+Other operating systems and architectures (`os/windows`, `uefi`, `wasi`, ...), libc and `std.c`, `valgrind`,
+`dynamic_library`, `pie`, `zig/` (Zig-language tooling), `math.big`/`math.complex`, 32-bit `compiler_rt` helpers,
+`secureZero`/`classify` (volatile and Valgrind annotations).
