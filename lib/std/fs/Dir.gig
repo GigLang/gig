@@ -1,0 +1,442 @@
+//! An open directory: a base for relative paths, and a list of entries.
+//!
+//! As with `File`, `Dir` owns its descriptor and is `must_consume`: give it up with `close` (usually
+//! `defer dir.close();`). The operations are on `Dir.Unowned`, a plain copy of the descriptor; `std.fs.cwd()`
+//! is the `Unowned` for the working directory and cannot be closed. Every `Dir` method with a `&Dir`
+//! receiver is the one of the same name on its `Unowned` (`dir.unowned()`).
+//!
+//! All the `sub_path` arguments are relative to the directory (or absolute: then the directory does not
+//! matter) and are opaque sequences of bytes. A path of `PATH_MAX` bytes or more is `error.NameTooLong`.
+//!
+//! Deviations from Zig: `Dir.Iterator` is a heap object that is not advanced in place by a `*Iterator`:
+//! `next` takes `&Iterator`, and the position lives in the heap buffer that the iterator owns (so it
+//! must be dropped to free it: `deinit` does). A `Dir.Entry.name` is valid until the next call of `next`
+//! of the same iterator. The functions that Zig implements with a `std.ArrayList` or a fixed buffer
+//! (`realpath`, `readLink`, `readFileAlloc`, `deleteTree`) allocate or recurse instead.
+
+const std = @import("../std.gig");
+const builtin = @import("builtin");
+const posix = std.posix;
+const linux = std.os.linux;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+const File = @import("File.gig");
+const Dir = @This();
+
+/// The directory descriptor.
+fd: posix.fd_t,
+
+pub const must_consume = true;
+
+pub const Handle = posix.fd_t;
+
+pub const max_path_bytes = posix.PATH_MAX;
+pub const max_name_bytes = posix.NAME_MAX;
+
+pub const OpenError = posix.OpenError;
+pub const MakeError = posix.MakeDirError;
+pub const DeleteFileError = posix.UnlinkError;
+pub const DeleteDirError = posix.UnlinkError;
+pub const RenameError = posix.RenameError;
+pub const StatFileError = File.StatError || posix.FStatAtError;
+pub const AccessError = posix.AccessError;
+pub const ReadLinkError = posix.ReadLinkError;
+pub const SymLinkError = posix.SymLinkError;
+
+pub const OpenOptions = struct {
+    /// `true` means the directory can be used to list its entries (`iterate`). With `false`, it is only a base
+    /// for relative paths (and `iterate` fails).
+    iterate: bool = false,
+
+    /// `true` means the directory is a base for relative paths; `false` means it is only the object that
+    /// `stat` and `close` work on.
+    access_sub_paths: bool = true,
+
+    /// Do not follow a symbolic link at the end of the path.
+    no_follow: bool = false,
+};
+
+pub const Entry = struct {
+    /// The name of the entry. Valid until the next call of `Iterator.next` of the iterator that returned it.
+    name: []u8,
+    kind: File.Kind,
+    inode: posix.ino_t,
+};
+
+/// Closes the directory descriptor. This is the only way to give a `Dir` up.
+pub fn close(self: unique Dir) void {
+    posix.close(self.fd);
+    unsafe {
+        std.mem.forget(move self);
+    }
+}
+
+/// Takes ownership of an open directory descriptor.
+pub fn fromHandle(fd: Handle) unique Dir {
+    return .{ .fd = fd };
+}
+
+/// A copy of the descriptor that does not own it: for use while `self` is open.
+pub fn unowned(self: &Dir) Unowned {
+    return .{ .fd = self.fd };
+}
+
+pub fn openFile(self: &Dir, sub_path: []u8, flags: File.OpenFlags) File.OpenError!unique File {
+    return self.unowned().openFile(sub_path, flags);
+}
+
+pub fn createFile(self: &Dir, sub_path: []u8, flags: File.CreateFlags) File.OpenError!unique File {
+    return self.unowned().createFile(sub_path, flags);
+}
+
+pub fn openDir(self: &Dir, sub_path: []u8, options: OpenOptions) OpenError!unique Dir {
+    return self.unowned().openDir(sub_path, options);
+}
+
+pub fn makeDir(self: &Dir, sub_path: []u8) MakeError!void {
+    return self.unowned().makeDir(sub_path);
+}
+
+pub fn makePath(self: &Dir, sub_path: []u8) MakeError!void {
+    return self.unowned().makePath(sub_path);
+}
+
+pub fn deleteFile(self: &Dir, sub_path: []u8) DeleteFileError!void {
+    return self.unowned().deleteFile(sub_path);
+}
+
+pub fn deleteDir(self: &Dir, sub_path: []u8) DeleteDirError!void {
+    return self.unowned().deleteDir(sub_path);
+}
+
+pub fn rename(self: &Dir, old_sub_path: []u8, new_sub_path: []u8) RenameError!void {
+    return self.unowned().rename(old_sub_path, new_sub_path);
+}
+
+pub fn statFile(self: &Dir, sub_path: []u8) StatFileError!File.Stat {
+    return self.unowned().statFile(sub_path);
+}
+
+pub fn stat(self: &Dir) File.StatError!File.Stat {
+    return self.unowned().stat();
+}
+
+pub fn access(self: &Dir, sub_path: []u8, flags: AccessFlags) AccessError!void {
+    return self.unowned().access(sub_path, flags);
+}
+
+pub fn readFileAlloc(self: &Dir, allocator: Allocator, file_path: []u8, max_bytes: usize) ReadFileAllocError!unique OwnedSlice(u8) {
+    return self.unowned().readFileAlloc(allocator, file_path, max_bytes);
+}
+
+pub fn writeFile(self: &Dir, sub_path: []u8, data: []u8) WriteFileError!void {
+    return self.unowned().writeFile(sub_path, data);
+}
+
+pub fn iterate(self: &Dir, allocator: Allocator) (Iterator.Error || Allocator.Error)!unique Iterator {
+    return self.unowned().iterate(allocator);
+}
+
+pub fn deleteTree(self: &Dir, allocator: Allocator, sub_path: []u8) DeleteTreeError!void {
+    return self.unowned().deleteTree(allocator, sub_path);
+}
+
+pub fn readLink(self: &Dir, allocator: Allocator, sub_path: []u8) (ReadLinkError || Allocator.Error)!unique OwnedSlice(u8) {
+    return self.unowned().readLink(allocator, sub_path);
+}
+
+pub fn symLink(self: &Dir, target_path: []u8, sym_link_path: []u8) SymLinkError!void {
+    return self.unowned().symLink(target_path, sym_link_path);
+}
+
+pub const AccessFlags = struct {
+    mode: File.OpenMode = .read_only,
+
+    /// The `mode` of `access(2)`: `R_OK`, `W_OK`, or both.
+    pub fn accessMode(self: AccessFlags) u32 {
+        return switch (self.mode) {
+            .read_only => posix.R_OK,
+            .write_only => posix.W_OK,
+            .read_write => posix.R_OK | posix.W_OK,
+        };
+    }
+};
+
+pub const ReadFileAllocError = File.OpenError || File.ReadError || Allocator.Error || error{FileTooBig};
+pub const WriteFileError = File.OpenError || File.WriteError;
+pub const DeleteTreeError = Iterator.Error || Allocator.Error || OpenError || DeleteFileError;
+
+/// A directory descriptor that is not owned by this value: the operations of `Dir`. Nothing here closes it.
+/// `fd` may be `AT.FDCWD` (the working directory).
+pub const Unowned = struct {
+    fd: Handle,
+
+    /// Opens an existing file, relative to this directory. The caller closes it.
+    pub fn openFile(self: Unowned, sub_path: []u8, flags: File.OpenFlags) File.OpenError!unique File {
+        const fd = try posix.openat(self.fd, sub_path, File.openFlagsOf(flags), 0);
+        return .{ .handle = fd };
+    }
+
+    /// Creates a file (or opens and truncates an existing one: see `File.CreateFlags`).
+    pub fn createFile(self: Unowned, sub_path: []u8, flags: File.CreateFlags) File.OpenError!unique File {
+        const fd = try posix.openat(self.fd, sub_path, File.createFlagsOf(flags), flags.mode);
+        return .{ .handle = fd };
+    }
+
+    /// Opens a directory. The caller closes it.
+    pub fn openDir(self: Unowned, sub_path: []u8, options: OpenOptions) OpenError!unique Dir {
+        const flags: posix.O = .{
+            .ACCMODE = .RDONLY,
+            .NOFOLLOW = options.no_follow,
+            .DIRECTORY = true,
+            .CLOEXEC = true,
+            // A descriptor opened with `PATH` can be the base of relative paths, but cannot list.
+            .PATH = !options.iterate,
+        };
+        const fd = try posix.openat(self.fd, sub_path, flags, 0);
+        return .{ .fd = fd };
+    }
+
+    /// The `Stat` of the directory itself.
+    pub fn stat(self: Unowned) File.StatError!File.Stat {
+        return (File.Unowned{ .handle = self.fd }).stat();
+    }
+
+    /// Creates a directory (`error.PathAlreadyExists` if it exists).
+    pub fn makeDir(self: Unowned, sub_path: []u8) MakeError!void {
+        return posix.mkdirat(self.fd, sub_path, default_dir_mode);
+    }
+
+    /// Creates a directory and, as needed, its parents (`mkdir -p`); nothing happens for one that exists.
+    pub fn makePath(self: Unowned, sub_path: []u8) MakeError!void {
+        // Make the directories above first, from the root down: a missing parent is the only error that
+        // `makeDir` of `sub_path` has that a parent can fix.
+        self.makeDir(sub_path) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                // It exists: fine if it is a directory.
+                const st = posix.fstatat(self.fd, sub_path, 0) catch return error.PathAlreadyExists;
+                if (!posix.S.ISDIR(st.mode)) return error.NotDir;
+                return;
+            },
+            error.FileNotFound => {
+                const parent = std.fs.path.dirname(sub_path) orelse return error.FileNotFound;
+                try self.makePath(parent);
+                self.makeDir(sub_path) catch |err2| switch (err2) {
+                    error.PathAlreadyExists => return,
+                    else => |e| return e,
+                };
+                return;
+            },
+            else => |e| return e,
+        };
+    }
+
+    /// Removes a file or symbolic link (not a directory).
+    pub fn deleteFile(self: Unowned, sub_path: []u8) DeleteFileError!void {
+        return posix.unlinkat(self.fd, sub_path, 0);
+    }
+
+    /// Removes an empty directory.
+    pub fn deleteDir(self: Unowned, sub_path: []u8) DeleteDirError!void {
+        return posix.unlinkat(self.fd, sub_path, posix.AT.REMOVEDIR);
+    }
+
+    /// Changes the name or location of a file or directory, within this directory.
+    pub fn rename(self: Unowned, old_sub_path: []u8, new_sub_path: []u8) RenameError!void {
+        return posix.renameat(self.fd, old_sub_path, self.fd, new_sub_path);
+    }
+
+    /// The `Stat` of the file at `sub_path`, following symbolic links.
+    pub fn statFile(self: Unowned, sub_path: []u8) StatFileError!File.Stat {
+        return File.Stat.fromPosix(try posix.fstatat(self.fd, sub_path, 0));
+    }
+
+    /// Like `statFile`, but for a symbolic link it is the link that is described.
+    pub fn statLink(self: Unowned, sub_path: []u8) StatFileError!File.Stat {
+        return File.Stat.fromPosix(try posix.fstatat(self.fd, sub_path, posix.AT.SYMLINK_NOFOLLOW));
+    }
+
+    /// Succeeds when the file exists and the process may access it as `flags` says.
+    pub fn access(self: Unowned, sub_path: []u8, flags: AccessFlags) AccessError!void {
+        return posix.faccessat(self.fd, sub_path, flags.accessMode(), 0);
+    }
+
+    /// The whole content of the file, at most `max_bytes` (else `error.FileTooBig`). The caller owns the
+    /// result (`allocator.free(u8, move bytes)`).
+    pub fn readFileAlloc(self: Unowned, allocator: Allocator, file_path: []u8, max_bytes: usize) ReadFileAllocError!unique OwnedSlice(u8) {
+        const file = try self.openFile(file_path, .{});
+        defer file.close();
+        return file.readToEndAlloc(allocator, max_bytes);
+    }
+
+    /// Writes `data` as the whole content of the file `sub_path` (created, or truncated).
+    pub fn writeFile(self: Unowned, sub_path: []u8, data: []u8) WriteFileError!void {
+        const file = try self.createFile(sub_path, .{});
+        defer file.close();
+        return file.writeAll(data);
+    }
+
+    /// Opens the directory for listing (`iterate` at open time is needed: use `openDir` with `.iterate = true`
+    /// to make the directory, or call this on the working directory, which can always list).
+    /// The caller owns the iterator (`it.deinit()` runs when it dies).
+    pub fn iterate(self: Unowned, allocator: Allocator) (Iterator.Error || Allocator.Error)!unique Iterator {
+        // The position of the listing is that of the open file description, which iterators of the same
+        // descriptor share: start from the beginning.
+        posix.lseek_SET(self.fd, 0) catch {};
+        const state = try allocator.alloc(u64, Iterator.state_words, 0);
+        return .{ .allocator = allocator, .fd = self.fd, .state = move state };
+    }
+
+    /// Removes `sub_path` and everything below it. A path that does not exist is not an error.
+    pub fn deleteTree(self: Unowned, allocator: Allocator, sub_path: []u8) DeleteTreeError!void {
+        // A file (or link, or empty directory) goes with one call.
+        self.deleteFile(sub_path) catch |err| switch (err) {
+            error.FileNotFound => return,
+            error.IsDir => return self.deleteDirContents(allocator, sub_path),
+            else => |e| return e,
+        };
+    }
+
+    fn deleteDirContents(self: Unowned, allocator: Allocator, sub_path: []u8) DeleteTreeError!void {
+        const dir = try self.openDir(sub_path, .{ .iterate = true });
+        defer dir.close();
+        const it = try dir.iterate(allocator);
+        try deleteEntries(dir.unowned(), allocator, &it);
+        // Now empty.
+        return self.deleteDir(sub_path);
+    }
+
+    pub fn readLink(self: Unowned, allocator: Allocator, sub_path: []u8) (ReadLinkError || Allocator.Error)!unique OwnedSlice(u8) {
+        return posix.readlinkatAlloc(allocator, self.fd, sub_path);
+    }
+
+    pub fn symLink(self: Unowned, target_path: []u8, sym_link_path: []u8) SymLinkError!void {
+        return posix.symlinkat(target_path, self.fd, sym_link_path);
+    }
+};
+
+/// The permissions a directory is created with (before the umask).
+pub const default_dir_mode: posix.mode_t = 0o755;
+
+/// Deletes the entries that `it` lists, each from `dir`.
+fn deleteEntries(dir: Unowned, allocator: Allocator, it: &Iterator) DeleteTreeError!void {
+    const entry = (try it.next()) orelse return;
+    // The name is only valid until the next call: copy it, as the child may need a sub-iterator.
+    const name = try allocator.alloc(u8, entry.name.len, 0);
+    unsafe {
+        for (entry.name, 0..) |b, i| name.ptr[i] = b;
+    }
+    dir.deleteTree(allocator, name.asSlice()) catch |err| {
+        allocator.free(u8, move name);
+        return err;
+    };
+    allocator.free(u8, move name);
+    tail return deleteEntries(dir, allocator, it);
+}
+
+/// Lists the entries of a directory (not `.` and `..`), in the order the file system gives them.
+///
+/// ```
+/// const it = try dir.iterate(allocator);
+/// while (try it.next()) |entry| { ... entry.name, entry.kind ... }
+/// ```
+pub const Iterator = struct {
+    allocator: Allocator,
+    fd: Handle,
+    /// `[0]` is the offset in the buffer of the next record, `[1]` the number of bytes in it; the bytes
+    /// the kernel wrote follow.
+    state: unique OwnedSlice(u64),
+
+    /// The buffer size of one `getdents64` call.
+    pub const buffer_bytes: usize = 4096;
+    /// The number of 8-byte words of `state`.
+    pub const state_words: usize = 2 + buffer_bytes / 8;
+
+    pub const Error = error{
+        AccessDenied,
+        SystemResources,
+        PermissionDenied,
+        /// The directory was not opened to be listed (`iterate`), or is not a directory.
+        NotDir,
+    } || posix.UnexpectedError;
+
+    pub fn deinit(self: unique Iterator) void {
+        self.allocator.free(u64, move self.state);
+    }
+
+    /// The next entry, or null at the end. Skips `.` and `..`.
+    ///
+    /// The position is kept in the heap buffer of the iterator, so this works through `&Iterator`.
+    pub fn next(self: &Iterator) Error!?Entry {
+        return unsafe blk: {
+            break :blk nextFrom(self.fd, self.state.ptr);
+        };
+    }
+
+    /// The `OwnedSlice` words as the pointer the core works on.
+    unsafe fn nextFrom(fd: Handle, words: [*]raw u64) Error!?Entry {
+        const bytes: [*]raw u8 = @ptrCast(words + 2);
+        const index = words[0];
+        const end = words[1];
+        if (index >= end) {
+            const rc = linux.getdents64(fd, bytes, buffer_bytes);
+            switch (posix.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => tail return nextFrom(fd, words),
+                .ACCES => return error.AccessDenied,
+                .PERM => return error.PermissionDenied,
+                .NOMEM => return error.SystemResources,
+                .NOTDIR => return error.NotDir,
+                // `INVAL`: a descriptor opened with `PATH`; `BADF`: closed.
+                .BADF, .INVAL => return error.NotDir,
+                .FAULT => unreachable,
+                else => |err| return posix.unexpectedErrno(err),
+            }
+            if (rc == 0) return null;
+            words[0] = 0;
+            words[1] = rc;
+            tail return nextFrom(fd, words);
+        }
+        // A record: ino (8), off (8), reclen (2), type (1), the name.
+        const reclen: usize = @as(usize, bytes[index + 16]) | (@as(usize, bytes[index + 17]) << 8);
+        const kind_byte = bytes[index + 18];
+        const name_at = index + linux.dirent64.name_offset;
+        const name_len = nameLength(bytes, name_at, 0);
+        words[0] = index + reclen;
+        const name: []u8 = @as([*]raw const u8, bytes + name_at)[0..name_len];
+        if (mem.eql(u8, name, ".") or mem.eql(u8, name, "..")) tail return nextFrom(fd, words);
+        const inode = readU64(bytes, index);
+        return .{ .name = name, .kind = kindOfDirent(kind_byte), .inode = inode };
+    }
+
+    unsafe fn nameLength(bytes: [*]raw u8, at: usize, i: usize) usize {
+        if (bytes[at + i] == 0) return i;
+        tail return nameLength(bytes, at, i + 1);
+    }
+
+    /// A little-endian `u64` at byte `at` (both supported architectures are little-endian; the buffer is only
+    /// 4-byte aligned for the `reclen` records' sake, so read it byte by byte).
+    unsafe fn readU64(bytes: [*]raw u8, at: usize) u64 {
+        return readBytesLE(bytes, at, 0, 0);
+    }
+
+    unsafe fn readBytesLE(bytes: [*]raw u8, at: usize, i: usize, acc: u64) u64 {
+        if (i == 8) return acc;
+        tail return readBytesLE(bytes, at, i + 1, acc | (@as(u64, bytes[at + i]) << @intCast(8 * i)));
+    }
+};
+
+fn kindOfDirent(kind: u8) File.Kind {
+    return switch (kind) {
+        linux.DT.BLK => .block_device,
+        linux.DT.CHR => .character_device,
+        linux.DT.DIR => .directory,
+        linux.DT.FIFO => .named_pipe,
+        linux.DT.LNK => .sym_link,
+        linux.DT.REG => .file,
+        linux.DT.SOCK => .unix_domain_socket,
+        linux.DT.WHT => .whiteout,
+        else => .unknown,
+    };
+}
