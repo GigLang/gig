@@ -1,0 +1,472 @@
+//! `std.fmt.comptimePrint`: formatting at compile time.
+//!
+//! The `Writer` keeps the state of its sink behind an address, which comptime evaluation cannot follow, and
+//! Gig has no `var` to build an array in. So the text is built the only way left: by concatenating comptime
+//! strings (`a ++ b`), with a pure recursive twin of `Writer.printValue`. It understands the same format
+//! strings and the same types except that a `{f}` method (which needs a `Writer`), `{*}` and `{B}` are errors,
+//! and it prints floats with `{d}` and `{e}` (shortest digits computed with `comptime_int` arithmetic).
+
+const std = @import("../std.gig");
+const Options = std.fmt.Options;
+const Case = std.fmt.Case;
+const float = std.fmt.float;
+
+/// Formats `args` with `fmt` at compile time and returns the text. The arguments must be comptime-known.
+pub fn comptimePrint(comptime fmt: []u8, comptime args: anytype) []u8 {
+    @setEvalBranchQuota(@as(comptime_int, fmt.len) * 4000 + 200000);
+    const Args = @TypeOf(args);
+    const field_names = @typeInfo(Args).@"struct".field_names;
+    const scanned = comptime std.fmt.scan(Args, fmt);
+    comptime {
+        const all: u64 = (@as(u64, 1) << field_names.len) - 1;
+        if (@as(u64, scanned.used) != all) @compileError("unused argument in '" ++ fmt ++ "'");
+    }
+    return comptime pieces(Args, fmt, args, 0, scanned.pieces, "");
+}
+
+fn pieces(
+    comptime Args: type,
+    comptime fmt: []u8,
+    comptime args: Args,
+    comptime k: usize,
+    comptime n: usize,
+    comptime acc: []u8,
+) []u8 {
+    if (k == n) return acc;
+    const piece = comptime std.fmt.nthPiece(Args, fmt, k);
+    if (!piece.is_placeholder) return pieces(Args, fmt, args, k + 1, n, acc ++ piece.literal);
+    const ph = piece.placeholder;
+    const field_names = @typeInfo(Args).@"struct".field_names;
+    const width: ?usize = switch (ph.width) {
+        .none => null,
+        .number => |v| v,
+        .named => |name| @field(args, name),
+    };
+    const precision: ?usize = switch (ph.precision) {
+        .none => null,
+        .number => |v| v,
+        .named => |name| @field(args, name),
+    };
+    const options: Options = .{
+        .fill = ph.fill,
+        .alignment = ph.alignment,
+        .width = width,
+        .precision = precision,
+    };
+    const text = valueText(ph.specifier_arg, options, @field(args, field_names[piece.arg_index]), std.fmt.default_max_depth);
+    return pieces(Args, fmt, args, k + 1, n, acc ++ text);
+}
+
+// ---- padding and numbers ----------------------------------------------------------------------------------
+
+// Comptime calls nest in the compiler (about 500 levels at most), so these recurse on halves, not on one
+// element at a time.
+
+fn repeat(comptime c: u8, comptime n: usize) []u8 {
+    if (n == 0) return "";
+    if (n == 1) return &[1]u8{c};
+    return repeat(c, n / 2) ++ repeat(c, n - n / 2);
+}
+
+fn aligned(comptime text: []u8, comptime options: Options) []u8 {
+    const width = options.width orelse text.len;
+    if (text.len >= width) return text;
+    const padding = width - text.len;
+    return switch (options.alignment) {
+        .left => text ++ repeat(options.fill, padding),
+        .center => repeat(options.fill, padding / 2) ++ text ++ repeat(options.fill, (padding + 1) / 2),
+        .right => repeat(options.fill, padding) ++ text,
+    };
+}
+
+fn digitText(comptime d: comptime_int, comptime case: Case) []u8 {
+    const set = if (case == .upper) "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" else "0123456789abcdefghijklmnopqrstuvwxyz";
+    return set[d .. d + 1];
+}
+
+fn magnitudeText(comptime v: comptime_int, comptime base: comptime_int, comptime case: Case) []u8 {
+    if (v < base) return digitText(v, case);
+    return magnitudeText(v / base, base, case) ++ digitText(v % base, case);
+}
+
+fn intText(comptime value: anytype, comptime base: comptime_int, comptime case: Case, comptime options: Options) []u8 {
+    const T = @TypeOf(value);
+    const v: comptime_int = value;
+    const signed = switch (@typeInfo(T)) {
+        .int => |info| info.signedness == .signed,
+        else => false,
+    };
+    const sign: []u8 = if (v < 0) "-" else if (signed and (options.width orelse 0) != 0) "+" else "";
+    const mag = if (v < 0) -v else v;
+    return aligned(sign ++ magnitudeText(mag, base, case), options);
+}
+
+fn utf8Text(comptime c: comptime_int) []u8 {
+    if (c < 0x80) return &[1]u8{c};
+    if (c < 0x800) return &[2]u8{ 0xC0 | (c >> 6), 0x80 | (c & 0x3F) };
+    if (c >= 0xD800 and c <= 0xDFFF) return "\xEF\xBF\xBD";
+    if (c < 0x10000) return &[3]u8{ 0xE0 | (c >> 12), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F) };
+    if (c > 0x10FFFF) return "\xEF\xBF\xBD";
+    return &[4]u8{ 0xF0 | (c >> 18), 0x80 | ((c >> 12) & 0x3F), 0x80 | ((c >> 6) & 0x3F), 0x80 | (c & 0x3F) };
+}
+
+fn hexText(comptime bytes: []u8, comptime case: Case) []u8 {
+    if (bytes.len == 0) return "";
+    if (bytes.len == 1) return digitText(bytes[0] >> 4, case) ++ digitText(bytes[0] & 15, case);
+    return hexText(bytes[0 .. bytes.len / 2], case) ++ hexText(bytes[bytes.len / 2 ..], case);
+}
+
+fn isPlainReference(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.size == .one and !p.attrs.is_raw and switch (@typeInfo(p.child)) {
+            .@"fn", .@"opaque" => false,
+            else => true,
+        },
+        else => false,
+    };
+}
+
+fn enumTagName(comptime value: anytype) ?[]u8 {
+    return std.Io.Writer.enumTagName(@TypeOf(value), value);
+}
+
+// ---- floats -----------------------------------------------------------------------------------------------
+
+fn pow10Int(comptime n: comptime_int) comptime_int {
+    if (n == 0) return 1;
+    if (n % 2 == 1) return 10 * pow10Int(n - 1);
+    const half = pow10Int(n / 2);
+    return half * half;
+}
+
+const Generated = struct {
+    mantissa: comptime_int,
+    count: comptime_int,
+};
+
+fn generate(
+    comptime r: comptime_int,
+    comptime s: comptime_int,
+    comptime mp: comptime_int,
+    comptime mm: comptime_int,
+    comptime even: bool,
+    comptime mantissa: comptime_int,
+    comptime count: comptime_int,
+) Generated {
+    const d = r / s;
+    const rest = r % s;
+    const tc1 = if (even) rest <= mm else rest < mm;
+    const tc2 = if (even) rest + mp >= s else rest + mp > s;
+    if (!tc1 and !tc2) return generate(rest * 10, s, mp * 10, mm * 10, even, mantissa * 10 + d, count + 1);
+    if (tc1 and !tc2) return .{ .mantissa = mantissa * 10 + d, .count = count + 1 };
+    if (!tc1 and tc2) return .{ .mantissa = mantissa * 10 + d + 1, .count = count + 1 };
+    const up = rest * 2 > s or (rest * 2 == s and d % 2 == 1);
+    return .{ .mantissa = mantissa * 10 + d + (if (up) 1 else 0), .count = count + 1 };
+}
+
+/// The shortest digits of a float, as `float.binaryToDecimal` finds them but with exact integer arithmetic of
+/// the compiler.
+fn shortest(comptime T: type, comptime value: T) float.FloatDecimal {
+    const Bits = switch (T) {
+        f16 => u16,
+        f32 => u32,
+        f64 => u64,
+        else => @compileError("unsupported float type " ++ @typeName(T)),
+    };
+    const mantissa_bits: comptime_int = switch (T) {
+        f16 => 10,
+        f32 => 23,
+        else => 52,
+    };
+    const exponent_bits: comptime_int = switch (T) {
+        f16 => 5,
+        f32 => 8,
+        else => 11,
+    };
+    const bias: comptime_int = (1 << (exponent_bits - 1)) - 1;
+    const bits: u64 = @as(Bits, @bitCast(value));
+    const sign = ((bits >> (mantissa_bits + exponent_bits)) & 1) != 0;
+    const ieee_mantissa: comptime_int = bits & ((1 << mantissa_bits) - 1);
+    const ieee_exponent: comptime_int = (bits >> mantissa_bits) & ((1 << exponent_bits) - 1);
+    if (ieee_exponent == 0 and ieee_mantissa == 0) return .{ .mantissa = 0, .exponent = 0, .sign = sign };
+    if (ieee_exponent == (1 << exponent_bits) - 1) {
+        return .{ .mantissa = ieee_mantissa, .exponent = float.special_exponent, .sign = sign };
+    }
+    const hidden: comptime_int = 1 << mantissa_bits;
+    const f: comptime_int = if (ieee_exponent == 0) ieee_mantissa else ieee_mantissa + hidden;
+    const min_e: comptime_int = 1 - bias - mantissa_bits;
+    const e: comptime_int = (if (ieee_exponent == 0) 1 else ieee_exponent) - bias - mantissa_bits;
+    const lower_closer = f == hidden and e > min_e;
+    const even = f % 2 == 0;
+
+    const r0: comptime_int = if (e >= 0) (if (lower_closer) f * (1 << e) * 4 else f * (1 << e) * 2) else (if (lower_closer) f * 4 else f * 2);
+    const s0: comptime_int = if (e >= 0) (if (lower_closer) 4 else 2) else (if (lower_closer) 1 << (-e + 2) else 1 << (-e + 1));
+    const mp0: comptime_int = if (e >= 0) (if (lower_closer) (1 << e) * 2 else 1 << e) else (if (lower_closer) 2 else 1);
+    const mm0: comptime_int = if (e >= 0) 1 << e else 1;
+
+    // The decimal exponent `k` with value = 0.d1d2... * 10^k: estimated from the binary exponent, then
+    // corrected by one step if the top of the interval is not below 1.
+    const lead: comptime_int = e + bitLength(f) - 1;
+    const estimate: comptime_int = ((lead * 1292913987) >> 32) + 1;
+    const high_scaled = if (estimate >= 0) r0 + mp0 else (r0 + mp0) * pow10Int(-estimate);
+    const s_scaled = if (estimate >= 0) s0 * pow10Int(estimate) else s0;
+    const too_low = if (even) high_scaled >= s_scaled else high_scaled > s_scaled;
+    const k: comptime_int = if (too_low) estimate + 1 else estimate;
+    const r1 = if (k >= 0) r0 else r0 * pow10Int(-k);
+    const s1 = if (k >= 0) s0 * pow10Int(k) else s0;
+    const mp1 = if (k >= 0) mp0 else mp0 * pow10Int(-k);
+    const mm1 = if (k >= 0) mm0 else mm0 * pow10Int(-k);
+    const digits = generate(r1 * 10, s1, mp1 * 10, mm1 * 10, even, 0, 0);
+    return .{ .mantissa = digits.mantissa, .exponent = k - digits.count, .sign = sign };
+}
+
+fn bitLength(comptime v: comptime_int) comptime_int {
+    if (v == 0) return 0;
+    return 1 + bitLength(v >> 1);
+}
+
+fn floatText(comptime value: anytype, comptime mode: float.Mode, comptime case: Case, comptime options: Options) []u8 {
+    const T = switch (@typeInfo(@TypeOf(value))) {
+        .comptime_float => f64,
+        else => @TypeOf(value),
+    };
+    const d = shortest(T, value);
+    const sign: []u8 = if (d.sign) "-" else "";
+    if (d.exponent == float.special_exponent) {
+        const word: []u8 = if (d.mantissa != 0) (if (case == .upper) "NAN" else "nan") else (if (case == .upper) "INF" else "inf");
+        return aligned(sign ++ word, options);
+    }
+    return aligned(sign ++ switch (mode) {
+        .scientific => scientificText(d, options.precision, case),
+        .decimal => decimalText(d, options.precision),
+    }, options);
+}
+
+fn fractionText(comptime digits: []u8, comptime precision: ?usize) []u8 {
+    if (precision) |p| {
+        if (p > digits.len) return digits ++ repeat('0', p - digits.len);
+        return digits[0..p];
+    }
+    return digits;
+}
+
+fn scientificText(comptime f_: float.FloatDecimal, comptime precision: ?usize, comptime case: Case) []u8 {
+    const f = if (precision) |p| float.round(f_, .scientific, p) else f_;
+    const digits = magnitudeText(f.mantissa, 10, .lower);
+    const frac = fractionText(digits[1..], precision);
+    const length: comptime_int = digits.len;
+    const exp: comptime_int = @as(comptime_int, f.exponent) + length - 1;
+    const exp_text = if (exp < 0) "-" ++ magnitudeText(-exp, 10, .lower) else magnitudeText(exp, 10, .lower);
+    return digits[0..1] ++ (if (frac.len > 0) "." ++ frac else "") ++ (if (case == .upper) "E" else "e") ++ exp_text;
+}
+
+fn decimalText(comptime f_: float.FloatDecimal, comptime precision: ?usize) []u8 {
+    const f = if (precision) |p| float.round(f_, .decimal, p) else f_;
+    const digits = magnitudeText(f.mantissa, 10, .lower);
+    const length: comptime_int = digits.len;
+    const dp_offset: comptime_int = @as(comptime_int, f.exponent) + length;
+    if (dp_offset <= 0) {
+        // 0.000001234
+        const frac = fractionText(repeat('0', -dp_offset) ++ digits, precision);
+        return "0" ++ (if (frac.len > 0) "." ++ frac else "");
+    }
+    if (dp_offset >= length) {
+        // 123456000
+        const whole = digits ++ repeat('0', dp_offset - length);
+        if (precision) |p| {
+            if (p != 0) return whole ++ "." ++ repeat('0', p);
+        }
+        return whole;
+    }
+    // 12345.6789
+    const frac = fractionText(digits[dp_offset..], precision);
+    return digits[0..dp_offset] ++ (if (frac.len > 0) "." ++ frac else "");
+}
+
+// ---- values ----------------------------------------------------------------------------------------------
+
+fn invalid(comptime fmt: []u8, comptime T: type) noreturn {
+    @compileError("invalid format string '" ++ fmt ++ "' for type '" ++ @typeName(T) ++ "'");
+}
+
+/// The texts of `items[lo..hi]` separated by commas.
+fn joinItems(comptime items: anytype, comptime lo: usize, comptime hi: usize, comptime options: Options, comptime depth: usize, comptime fmt: []u8) []u8 {
+    if (lo >= hi) return "";
+    if (hi - lo == 1) return valueText(fmt, options, items[lo], depth);
+    const mid = lo + (hi - lo) / 2;
+    return joinItems(items, lo, mid, options, depth, fmt) ++ ", " ++ joinItems(items, mid, hi, options, depth, fmt);
+}
+
+fn fieldsText(comptime value: anytype, comptime names: anytype, comptime i: usize, comptime tuple: bool, comptime depth: usize, comptime acc: []u8) []u8 {
+    if (i >= names.len) return acc;
+    const name = names[i];
+    const field = valueText("any", .{}, @field(value, name), depth);
+    const lead: []u8 = if (i == 0) (if (tuple) " " else " .") else (if (tuple) ", " else ", .");
+    const label: []u8 = if (tuple) "" else name ++ " = ";
+    return fieldsText(value, names, i + 1, tuple, depth, acc ++ lead ++ label ++ field);
+}
+
+/// The text `Writer.printValue` writes for `value`, with `spec` the specifier of the placeholder.
+fn valueText(comptime spec: []u8, comptime options: Options, comptime value: anytype, comptime max_depth: usize) []u8 {
+    const T = @TypeOf(value);
+    if (isPlainReference(T)) return valueText(spec, options, value.*, max_depth);
+
+    const is_any = std.mem.eql(u8, spec, "any");
+    const info = @typeInfo(T);
+    if (spec.len == 1) {
+        switch (spec[0]) {
+            'f' => @compileError("{f} formats with a Writer and cannot be used at comptime"),
+            '*', 'B' => @compileError("'{" ++ spec ++ "}' cannot be used at comptime"),
+            'd' => switch (info) {
+                .int, .comptime_int => return intText(value, 10, .lower, options),
+                .float, .comptime_float => return floatText(value, .decimal, .lower, options),
+                .@"enum" => return intText(@backingInt(value), 10, .lower, options),
+                else => invalid(spec, T),
+            },
+            'b' => switch (info) {
+                .int, .comptime_int => return intText(value, 2, .lower, options),
+                .@"enum" => return intText(@backingInt(value), 2, .lower, options),
+                else => invalid(spec, T),
+            },
+            'o' => switch (info) {
+                .int, .comptime_int => return intText(value, 8, .lower, options),
+                .@"enum" => return intText(@backingInt(value), 8, .lower, options),
+                else => invalid(spec, T),
+            },
+            'x', 'X' => {
+                const case: Case = if (spec[0] == 'X') .upper else .lower;
+                switch (info) {
+                    .int, .comptime_int => return intText(value, 16, case, options),
+                    .@"enum" => return intText(@backingInt(value), 16, case, options),
+                    .pointer, .array => return hexText(asBytesOf(value), case),
+                    else => invalid(spec, T),
+                }
+            },
+            'c' => return aligned(utf8Text(value), options),
+            'u' => return utf8Text(value),
+            's' => switch (info) {
+                .pointer, .array => return aligned(asBytesOf(value), options),
+                else => invalid(spec, T),
+            },
+            'e', 'E' => switch (info) {
+                .float, .comptime_float => return floatText(value, .scientific, if (spec[0] == 'E') .upper else .lower, options),
+                else => invalid(spec, T),
+            },
+            't' => switch (info) {
+                .error_set => return aligned(@errorName(value), options),
+                .@"enum", .enum_literal, .@"union" => return aligned(@tagName(value), options),
+                else => invalid(spec, T),
+            },
+            else => {},
+        }
+    }
+
+    switch (info) {
+        .float, .comptime_float => {
+            if (!is_any and spec.len != 0) invalid(spec, T);
+            return floatText(value, .decimal, .lower, options);
+        },
+        .int, .comptime_int => {
+            if (!is_any and spec.len != 0) invalid(spec, T);
+            return intText(value, 10, .lower, options);
+        },
+        .bool => return aligned(if (value) "true" else "false", options),
+        .void => return aligned("void", options),
+        .null => return aligned("null", options),
+        .optional => {
+            const rest = if (spec.len > 0 and spec[0] == '?') (if (std.mem.eql(u8, spec[1..], "any")) "any" else spec[1..]) else if (is_any) "any" else @compileError("cannot print optional without a specifier (i.e. {?} or {any})");
+            if (value) |payload| return valueText(rest, options, payload, max_depth);
+            return aligned("null", options);
+        },
+        .error_union => {
+            const rest = if (spec.len > 0 and spec[0] == '!') (if (std.mem.eql(u8, spec[1..], "any")) "any" else spec[1..]) else if (is_any) "any" else @compileError("cannot print error union without a specifier (i.e. {!} or {any})");
+            if (value) |payload| {
+                return valueText(rest, options, payload, max_depth);
+            } else |err| {
+                return "error." ++ @errorName(err);
+            }
+        },
+        .error_set => return "error." ++ @errorName(value),
+        .@"enum" => |e| {
+            if (e.mode == .exhaustive) return "." ++ @tagName(value);
+            if (enumTagName(value)) |name| return "." ++ name;
+            return "@fromBackingInt(" ++ magnitudeText(@backingInt(value), 10, .lower) ++ ")";
+        },
+        .enum_literal => return "." ++ @tagName(value),
+        .type => return aligned(@typeName(value), options),
+        .@"union" => |u| {
+            if (max_depth == 0 or u.tag_type == null) return ".{ ... }";
+            switch (value) {
+                inline else => |payload, tag| return ".{ ." ++ @tagName(tag) ++ " = " ++ valueText("any", options, payload, max_depth - 1) ++ " }",
+            }
+        },
+        .@"struct" => |s| {
+            if (max_depth == 0) return ".{ ... }";
+            return ".{" ++ fieldsText(value, s.field_names, 0, s.is_tuple, max_depth - 1, "") ++ " }";
+        },
+        .array => {
+            if (!is_any) @compileError("cannot format array without a specifier (i.e. {s} or {any})");
+            if (max_depth == 0) return "{ ... }";
+            return "{ " ++ joinItems(value, 0, value.len, options, max_depth - 1, spec) ++ " }";
+        },
+        .pointer => |p| switch (p.size) {
+            .slice => {
+                if (!is_any) @compileError("cannot format slice without a specifier (i.e. {s}, {x}, {b64}, or {any})");
+                if (max_depth == 0) return "{ ... }";
+                return "{ " ++ joinItems(value, 0, value.len, options, max_depth - 1, spec) ++ " }";
+            },
+            else => @compileError("pointers cannot be formatted at comptime"),
+        },
+        else => @compileError("unable to format type '" ++ @typeName(T) ++ "' at comptime"),
+    }
+}
+
+fn asBytesOf(comptime value: anytype) []u8 {
+    return switch (@typeInfo(@TypeOf(value))) {
+        .array => &value,
+        else => value,
+    };
+}
+
+const testing = std.testing;
+
+test "comptimePrint" {
+    try testing.expectEqualStrings("100", comptimePrint("{}", .{100}));
+    try testing.expectEqualStrings("30", comptimePrint("{d}", .{30.0}));
+    try testing.expectEqualStrings("30.0", comptimePrint("{d:3.1}", .{30.0}));
+    try testing.expectEqualStrings("0.05", comptimePrint("{d}", .{0.05}));
+    try testing.expectEqualStrings("5e-2", comptimePrint("{e}", .{0.05}));
+}
+
+test "comptimePrint: integers and strings" {
+    try testing.expectEqualStrings("a=-5, b=ff, c=0b101, d=  7|", comptimePrint("a={}, b={x}, c=0b{b}, d={:3}|", .{ -5, 255, 5, 7 }));
+    try testing.expectEqualStrings("hello world!", comptimePrint("{s} world{c}", .{ "hello", '!' }));
+    try testing.expectEqualStrings("{x} 00+7 ==ab==", comptimePrint("{{x}} {:0>4} {s:=^6}", .{ @as(i8, 7), "ab" }));
+    try testing.expectEqualStrings("cafe CAFE", comptimePrint("{x} {X}", .{ "\xca\xfe", "\xca\xfe" }));
+    try testing.expectEqualStrings("2 1 0", comptimePrint("{2} {1} {}", .{ 0, 1, 2 }));
+    try testing.expectEqualStrings("hello world!", comptimePrint("{[g]s} world{[p]c}", .{ .p = '!', .g = "hello" }));
+}
+
+test "comptimePrint: other types" {
+    const E = enum { one, two };
+    const P = struct { a: u8, b: ?E };
+    try testing.expectEqualStrings(".{ .a = 1, .b = .two }", comptimePrint("{}", .{P{ .a = 1, .b = .two }}));
+    try testing.expectEqualStrings(".{ .a = 2, .b = null }", comptimePrint("{any}", .{P{ .a = 2, .b = null }}));
+    try testing.expectEqualStrings("two one", comptimePrint("{t} {t}", .{ E.two, E.one }));
+    try testing.expectEqualStrings("{ 1, 2, 3 }", comptimePrint("{any}", .{[3]u8{ 1, 2, 3 }}));
+    try testing.expectEqualStrings(".{ 1, true }", comptimePrint("{}", .{.{ 1, true }}));
+    try testing.expectEqualStrings("optional: 5, null", comptimePrint("optional: {?}, {?}", .{ @as(?u8, 5), @as(?u8, null) }));
+    try testing.expectEqualStrings("u8 []u8", comptimePrint("{} {}", .{ u8, []u8 }));
+    try testing.expectEqualStrings("\u{1F310}", comptimePrint("{u}", .{@as(u21, 0x1F310)}));
+    try testing.expectEqualStrings("error.Oops", comptimePrint("{}", .{error.Oops}));
+}
+
+test "comptimePrint: floats" {
+    try testing.expectEqualStrings("1.5e0 1e-6 1.7976931348623157e308 5e-324", comptimePrint("{e} {e} {e} {e}", .{ 1.5, 1e-6, @as(f64, @bitCast(@as(u64, 0x7fefffffffffffff))), @as(f64, @bitCast(@as(u64, 1))) }));
+    try testing.expectEqualStrings("1.1754944e-38 3.4028235e38", comptimePrint("{e} {e}", .{ @as(f32, @bitCast(@as(u32, 0x00800000))), @as(f32, @bitCast(@as(u32, 0x7f7fffff))) }));
+    try testing.expectEqualStrings("3.142 3.1416", comptimePrint("{d:.3} {d:.4}", .{ 3.14159265, 3.14159265 }));
+    try testing.expectEqualStrings("0.00030000 10.0 1.000", comptimePrint("{d:.8} {d:.1} {d:.3}", .{ 0.0003, 9.999, 1.0 }));
+    try testing.expectEqualStrings("152314000000000000000000000000", comptimePrint("{d}", .{@as(f64, 1.52314e29)}));
+    try testing.expectEqualStrings("0.30000000000000004 -0.5 inf nan", comptimePrint("{d} {d} {d} {d}", .{ @as(f64, 0.1) + 0.2, -0.5, @as(f64, @bitCast(@as(u64, 0x7ff0000000000000))), @as(f64, @bitCast(@as(u64, 0x7ff8000000000000))) }));
+    try testing.expectEqualStrings("1.00001e5", comptimePrint("{e:.5}", .{@as(f64, @as(f32, @bitCast(@as(u32, 1203982400))))}));
+}
