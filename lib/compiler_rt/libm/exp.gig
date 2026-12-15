@@ -1,0 +1,185 @@
+//! libm: `exp` and `exp2` for `f32` and `f64`. From `lib/compiler_rt/exp.zig` and `exp2.zig` (musl, FreeBSD's
+//! `e_exp.c` and the table-driven `exp2`). The C code mutates `x`, `hi`, `lo` and `k` while it reduces the
+//! argument; here the reduction is a function that returns the reduced argument and the final step takes it.
+
+const std = @import("std");
+const math = std.math;
+const common = @import("common.gig");
+const tables = @import("tables.gig");
+
+pub fn exp32(x: f32) f32 {
+    const ln2hi = 6.9314575195e-1;
+    const ln2lo = 1.4286067653e-6;
+    const invln2 = 1.4426950216e+0;
+
+    const hx_all = common.bits32(x);
+    const sign: i32 = @intCast(hx_all >> 31);
+    const hx = hx_all & 0x7FFFFFFF;
+
+    if (x != x) return x;
+
+    // |x| >= -87.33655 or nan
+    if (hx >= 0x42AEAC50) {
+        // x >= 88.722839
+        if (hx >= 0x42b17218 and sign == 0) return x * 0x1.0p127;
+        // x <= -103.972084
+        if (sign != 0 and hx >= 0x42CFF1B5) return 0;
+    }
+
+    // |x| > 0.5 * ln2
+    if (hx > 0x3EB17218) {
+        // |x| > 1.5 * ln2
+        const k: i32 = if (hx > 0x3F851592)
+            @intFromFloat(invln2 * x + @as(f32, if (sign == 0) 0.5 else -0.5))
+        else
+            1 - sign - sign;
+        const fk: f32 = @floatFromInt(k);
+        const hi = x - fk * ln2hi;
+        const lo = fk * ln2lo;
+        return expFinish32(hi - lo, k, hi, lo);
+    }
+    // |x| > 2^(-14)
+    if (hx > 0x39000000) return expFinish32(x, 0, x, 0);
+    return 1 + x;
+}
+
+fn expFinish32(x: f32, k: i32, hi: f32, lo: f32) f32 {
+    const P1 = 1.6666625440e-1;
+    const P2 = -2.7667332906e-3;
+    const xx = x * x;
+    const c = x - xx * (P1 + xx * P2);
+    const y = 1 + (x * c / (2 - c) - lo + hi);
+    return if (k == 0) y else math.scalbn(y, k);
+}
+
+pub fn exp64(x: f64) f64 {
+    const ln2hi: f64 = 6.93147180369123816490e-01;
+    const ln2lo: f64 = 1.90821492927058770002e-10;
+    const invln2: f64 = 1.44269504088896338700e+00;
+
+    const hx_all = common.hi(x);
+    const sign: i32 = @intCast(hx_all >> 31);
+    const hx = hx_all & 0x7FFFFFFF;
+
+    if (x != x) return x;
+
+    // |x| >= 708.39 or nan
+    if (hx >= 0x4086232B) {
+        // overflow if x != inf
+        if (x > 709.782712893383973096) return math.inf(f64);
+        // underflow if x != -inf
+        if (x < -708.39641853226410622 and x < -745.13321910194110842) return 0;
+    }
+
+    // |x| > 0.5 * ln2
+    if (hx > 0x3FD62E42) {
+        // |x| >= 1.5 * ln2
+        const k: i32 = if (hx > 0x3FF0A2B2)
+            @intFromFloat(invln2 * x + @as(f64, if (sign == 0) 0.5 else -0.5))
+        else
+            1 - sign - sign;
+        const dk: f64 = @floatFromInt(k);
+        const hi = x - dk * ln2hi;
+        const lo = dk * ln2lo;
+        return expFinish64(hi - lo, k, hi, lo);
+    }
+    // |x| > 2^(-28)
+    if (hx > 0x3E300000) return expFinish64(x, 0, x, 0);
+    // inexact if x != 0
+    return 1 + x;
+}
+
+fn expFinish64(x: f64, k: i32, hi: f64, lo: f64) f64 {
+    const P1: f64 = 1.66666666666666019037e-01;
+    const P2: f64 = -2.77777777770155933842e-03;
+    const P3: f64 = 6.61375632143793436117e-05;
+    const P4: f64 = -1.65339022054652515390e-06;
+    const P5: f64 = 4.13813679705723846039e-08;
+    const xx = x * x;
+    const c = x - xx * (P1 + xx * (P2 + xx * (P3 + xx * (P4 + xx * P5))));
+    const y = 1 + (x * c / (2 - c) - lo + hi);
+    return if (k == 0) y else math.scalbn(y, k);
+}
+
+pub fn exp2_32(x: f32) f32 {
+    const tblsiz: u32 = 16;
+    const redux: f32 = 0x1.8p23 / 16.0;
+    const P1: f32 = 0x1.62e430p-1;
+    const P2: f32 = 0x1.ebfbe0p-3;
+    const P3: f32 = 0x1.c6b348p-5;
+    const P4: f32 = 0x1.3b2c9cp-7;
+
+    const u: u32 = common.bits32(x);
+    const ix = u & 0x7FFFFFFF;
+
+    // |x| > 126
+    if (ix > 0x42FC0000) {
+        // nan
+        if (ix > 0x7F800000) return x;
+        // x >= 128
+        if (u >= 0x43000000 and u < 0x80000000) return x * 0x1.0p127;
+        // x <= -150
+        if (u >= 0xC3160000) return 0;
+    } else if (ix <= 0x33000000) {
+        // |x| <= 0x1p-25
+        return 1.0 + x;
+    }
+
+    // reduce x: the table index sits in the low bits of `x + redux`
+    const uf = x + redux;
+    const i_0: u32 = common.bits32(uf) +% (tblsiz / 2);
+    const k = i_0 / tblsiz;
+    const uk: f64 = @bitCast(@as(u64, 0x3FF + k) << 52);
+    const idx: usize = @intCast(i_0 & (tblsiz - 1));
+    const uf_rounded = uf - redux;
+
+    const z: f64 = x - uf_rounded;
+    const r0: f64 = tables.exp2ft[idx];
+    const t: f64 = r0 * z;
+    const r = r0 + t * (P1 + z * P2) + t * (z * z) * (P3 + z * P4);
+    return @floatCast(r * uk);
+}
+
+pub fn exp2_64(x: f64) f64 {
+    const tblsiz: u32 = 256;
+    const redux: f64 = 0x1.8p52 / 256.0;
+    const P1: f64 = 0x1.62e42fefa39efp-1;
+    const P2: f64 = 0x1.ebfbdff82c575p-3;
+    const P3: f64 = 0x1.c6b08d704a0a6p-5;
+    const P4: f64 = 0x1.3b2ab88f70400p-7;
+    const P5: f64 = 0x1.5d88003875c74p-10;
+
+    const ux: u64 = @bitCast(x);
+    const ix = @as(u32, @intCast(ux >> 32)) & 0x7FFFFFFF;
+
+    if (x != x) return math.nan(f64);
+
+    // |x| >= 1022 or nan
+    if (ix >= 0x408FF000) {
+        // x >= 1024 or nan
+        if (ix >= 0x40900000 and ux >> 63 == 0) return math.inf(f64);
+        // -inf or -nan
+        if (ix >= 0x7FF00000) return -1 / x;
+        // x <= -1075
+        if (ux >> 63 != 0 and x <= -1075) return 0;
+    } else if (ix < 0x3C900000) {
+        // |x| < 0x1p-54
+        return 1.0 + x;
+    }
+
+    // reduce x
+    const uf: f64 = x + redux;
+    const i_0: u32 = @as(u32, @truncate(@as(u64, @bitCast(uf)))) +% (tblsiz / 2);
+    const k: u32 = i_0 / tblsiz * tblsiz;
+    const ik: i32 = @divTrunc(@as(i32, @bitCast(k)), @as(i32, tblsiz));
+    const idx: usize = @intCast(i_0 % tblsiz);
+    const uf_rounded = uf - redux;
+
+    // r = exp2(y) = exp2t[i_0] * p(z - eps[i])
+    const z0: f64 = x - uf_rounded;
+    const t: f64 = tables.exp2dt[2 * idx];
+    const z: f64 = z0 - tables.exp2dt[2 * idx + 1];
+    const r: f64 = t + t * z * (P1 + z * (P2 + z * (P3 + z * (P4 + z * P5))));
+
+    return math.scalbn(r, ik);
+}
