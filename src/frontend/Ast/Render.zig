@@ -1104,7 +1104,7 @@ fn renderPtrType(r: *Render, ptr_type: Ast.full.PtrType, space: Space) Error!voi
         @"addrspace",
         @"align",
         @"allowzero",
-        @"raw",
+        raw,
         none,
     } = if (ptr_type.volatile_token != null)
         .@"volatile"
@@ -1117,14 +1117,14 @@ fn renderPtrType(r: *Render, ptr_type: Ast.full.PtrType, space: Space) Error!voi
     else if (ptr_type.allowzero_token != null)
         .@"allowzero"
     else if (ptr_type.raw_token != null)
-        .@"raw"
+        .raw
     else
         .none;
     const final_qual_space: Space = if (tree.tokenTag(tree.firstToken(ptr_type.ast.child_type)) !=
         .multiline_string_literal_line) .space else .none;
 
     if (ptr_type.raw_token) |raw_token| {
-        const this_space: Space = if (final_qual == .@"raw") final_qual_space else .space;
+        const this_space: Space = if (final_qual == .raw) final_qual_space else .space;
         try renderToken(r, raw_token, this_space);
     }
 
