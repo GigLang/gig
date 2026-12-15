@@ -1,0 +1,153 @@
+//! MD5 (RFC 1321).
+//!
+//! Deviations from Zig: a hasher is a `unique` value, so `init(options)` returns it, `update(h, bytes)` takes
+//! it and returns the next one, and `final(h)` consumes it and returns the digest (there is no out
+//! parameter). `peek` reads the digest of the data so far from a borrow. `hash(bytes, options)` returns the
+//! digest, like `hashResult(bytes)`.
+
+const std = @import("../std.gig");
+const internal = @import("internal.gig");
+const htest = @import("test.gig");
+
+/// The MD5 function is now considered cryptographically broken.
+/// Namely, it is trivial to find multiple inputs producing the same hash.
+/// For a fast-performing, cryptographically secure hash function, see SHA512/256, BLAKE2 or BLAKE3.
+pub const Md5 = struct {
+    const Self = @This();
+    pub const block_length = 64;
+    pub const digest_length = 16;
+    pub const Options = struct {};
+
+    s: [4]u32,
+    // Streaming Cache
+    buf: [64]u8,
+    buf_len: usize,
+    total_len: u64,
+
+    pub fn init(options: Options) unique Self {
+        _ = options;
+        return .{
+            .s = .{ 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476 },
+            .buf = @splat(0),
+            .buf_len = 0,
+            .total_len = 0,
+        };
+    }
+
+    pub fn hash(data: []u8, options: Options) [digest_length]u8 {
+        return Self.init(options).update(data).final();
+    }
+
+    pub fn hashResult(data: []u8) [digest_length]u8 {
+        return Self.init(.{}).update(data).final();
+    }
+
+    pub fn update(d: unique Self, b: []u8) unique Self {
+        const r = internal.absorb([4]u32, 64, compress, d.s, d.buf, d.buf_len, b);
+        // Md5 uses the bottom 64-bits for length padding
+        const total = d.total_len +% b.len;
+        return with(move d, .{ .s = r.state, .buf = r.buf, .buf_len = r.buf_len, .total_len = total });
+    }
+
+    /// The digest of the data fed so far; the hasher can be used further.
+    pub fn peek(d: &Self) [digest_length]u8 {
+        return digest(d.s, d.buf, d.buf_len, d.total_len);
+    }
+
+    /// Pads the message and returns the digest.
+    pub fn final(d: unique Self) [digest_length]u8 {
+        return digest(d.s, d.buf, d.buf_len, d.total_len);
+    }
+
+    fn digest(s: [4]u32, buf: [64]u8, buf_len: usize, total_len: u64) [digest_length]u8 {
+        const fin = internal.finishBlocks([4]u32, 64, 8, .little, compress, s, buf, buf_len, total_len);
+        return internal.wordsToBytes(u32, 4, digest_length, .little, fin);
+    }
+
+    unsafe fn compress(s: [4]u32, block: [*]raw const u8) [4]u32 {
+        const v = rounds(block, 0, s[0], s[1], s[2], s[3]);
+        return .{ s[0] +% v[0], s[1] +% v[1], s[2] +% v[2], s[3] +% v[3] };
+    }
+
+    // One step per iteration; `i / 16` selects the round function, the message word and the rotation.
+    unsafe fn rounds(block: [*]raw const u8, i: usize, a: u32, b: u32, c: u32, d: u32) [4]u32 {
+        if (i >= 64) return .{ a, b, c, d };
+        const quarter = i / 16;
+        const f = switch (quarter) {
+            0 => d ^ (b & (c ^ d)),
+            1 => c ^ (d & (b ^ c)),
+            2 => b ^ c ^ d,
+            else => c ^ (b | ~d),
+        };
+        const g = switch (quarter) {
+            0 => i,
+            1 => (5 * i + 1) % 16,
+            2 => (3 * i + 5) % 16,
+            else => (7 * i) % 16,
+        };
+        const m = internal.loadInt(u32, block + 4 * g, .little);
+        const x = a +% f +% T[i] +% m;
+        const sh: u5 = @intCast(S[quarter * 4 + i % 4]);
+        tail return rounds(block, i + 1, d, b +% internal.rotlv(u32, x, sh), b, c);
+    }
+
+    const S = [16]u8{ 7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21 };
+
+    const T = [64]u32{
+        0xD76AA478, 0xE8C7B756, 0x242070DB, 0xC1BDCEEE,
+        0xF57C0FAF, 0x4787C62A, 0xA8304613, 0xFD469501,
+        0x698098D8, 0x8B44F7AF, 0xFFFF5BB1, 0x895CD7BE,
+        0x6B901122, 0xFD987193, 0xA679438E, 0x49B40821,
+        0xF61E2562, 0xC040B340, 0x265E5A51, 0xE9B6C7AA,
+        0xD62F105D, 0x02441453, 0xD8A1E681, 0xE7D3FBC8,
+        0x21E1CDE6, 0xC33707D6, 0xF4D50D87, 0x455A14ED,
+        0xA9E3E905, 0xFCEFA3F8, 0x676F02D9, 0x8D2A4C8A,
+        0xFFFA3942, 0x8771F681, 0x6D9D6122, 0xFDE5380C,
+        0xA4BEEA44, 0x4BDECFA9, 0xF6BB4B60, 0xBEBFBC70,
+        0x289B7EC6, 0xEAA127FA, 0xD4EF3085, 0x04881D05,
+        0xD9D4D039, 0xE6DB99E5, 0x1FA27CF8, 0xC4AC5665,
+        0xF4292244, 0x432AFF97, 0xAB9423A7, 0xFC93A039,
+        0x655B59C3, 0x8F0CCC92, 0xFFEFF47D, 0x85845DD1,
+        0x6FA87E4F, 0xFE2CE6E0, 0xA3014314, 0x4E0811A1,
+        0xF7537E82, 0xBD3AF235, 0x2AD7D2BB, 0xEB86D391,
+    };
+};
+
+test "single" {
+    try htest.assertEqualHash(Md5, "d41d8cd98f00b204e9800998ecf8427e", "");
+    try htest.assertEqualHash(Md5, "0cc175b9c0f1b6a831c399e269772661", "a");
+    try htest.assertEqualHash(Md5, "900150983cd24fb0d6963f7d28e17f72", "abc");
+    try htest.assertEqualHash(Md5, "f96b697d7cb7938d525a2f31aaf161d0", "message digest");
+    try htest.assertEqualHash(Md5, "c3fcd3d76192e4007dfb496cca67e13b", "abcdefghijklmnopqrstuvwxyz");
+    try htest.assertEqualHash(Md5, "d174ab98d277d9f5a5611c2c9f419d9f", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789");
+    try htest.assertEqualHash(Md5, "57edf4a22be3c955ac49da2e2107b67a", "12345678901234567890123456789012345678901234567890123456789012345678901234567890");
+}
+
+test "hashResult" {
+    try htest.assertEqual("900150983cd24fb0d6963f7d28e17f72", &Md5.hashResult("abc"));
+}
+
+test "streaming" {
+    try htest.assertEqual("d41d8cd98f00b204e9800998ecf8427e", &Md5.init(.{}).final());
+    try htest.assertEqual("900150983cd24fb0d6963f7d28e17f72", &Md5.init(.{}).update("abc").final());
+    try htest.assertEqual("900150983cd24fb0d6963f7d28e17f72", &Md5.init(.{}).update("a").update("b").update("c").final());
+}
+
+test "aligned final" {
+    const block: [Md5.block_length]u8 = @splat(0);
+    const out = Md5.init(.{}).update(&block).final();
+    try htest.assertEqual("3b5d3c7d207e37dceeedd301e35e2e58", &out);
+}
+
+test "multi-block and incremental" {
+    // One million `a` in updates of 1000 bytes.
+    const long: [1000]u8 = @splat(0x61);
+    try htest.assertEqual("7707d6ae4e027c70eea2a935c2296f21", &htest.hashRepeated(Md5, &long, 1000));
+    // Updates that do not line up with the blocks give the digest of the concatenation.
+    const odd: [63]u8 = @splat(0x61);
+    const big: [64000]u8 = @splat(0x61);
+    const h = htest.feedRepeated(Md5, Md5.init(.{}), &odd, 1000).update(&long);
+    const direct = Md5.hash(&big, .{});
+    try std.testing.expectEqual(direct, h.peek());
+    try std.testing.expectEqual(direct, h.final());
+}
