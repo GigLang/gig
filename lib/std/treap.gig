@@ -1,0 +1,546 @@
+//! A treap: a binary search tree whose shape is balanced by random node priorities (a binary heap on the
+//! priorities, a search tree on the keys). Mirrors Zig's `std.Treap`.
+//!
+//! Zig's treap is intrusive: the caller embeds a `Node` in its own struct and hands the treap `*Node`s. In Gig:
+//! * `Treap(Key, compareFn)` is an ordered set of `Key` values. The nodes are heap cells owned by the treap
+//!   (a `unique` handle; `deinit` frees them all) and linked with raw pointers (child links, and parent links
+//!   so that `next`/`prev` work without a stack). For a map, make `Key` a struct and let `compareFn` compare
+//!   only its key part; `put` replaces the stored entry that compares equal.
+//! * Nodes are reached through a `Cursor`, a copyable token for "this node as of now". Inserting never
+//!   invalidates a cursor; removing a key retires every cursor taken before (using one panics, "stale cursor",
+//!   instead of touching freed memory). `getMin`, `getMax`, `find`, `next` and `prev` make cursors; `key`
+//!   reads one.
+//! * `Entry`/`getEntryFor`/`Entry.set` become `find`, `insert`, `put` and `remove`.
+//! * `compareFn(a, b)` returns a `math.Order`; `std.math.order` works for integers.
+
+const mem = @import("mem.gig");
+const math = @import("math.gig");
+const std = @import("std.gig");
+
+const Order = math.Order;
+
+pub fn Treap(comptime Key: type, comptime compareFn: anytype) type {
+    return struct {
+        alloc: mem.Allocator,
+        h: *raw Header,
+
+        const Self = @This();
+
+        pub const Error = mem.Allocator.Error;
+
+        fn compare(a: Key, b: Key) Order {
+            return compareFn(a, b);
+        }
+
+        const Node = struct {
+            key: Key,
+            priority: usize,
+            parent: ?*raw Node,
+            children: [2]?*raw Node,
+        };
+
+        const Header = struct {
+            root: ?*raw Node,
+            /// The state of the xorshift generator that makes priorities (0 until the first insert).
+            prng: usize,
+            n: usize,
+            version: usize,
+        };
+
+        /// A node of the treap, valid until a key is removed.
+        pub const Cursor = struct {
+            node: *raw Node,
+            version: usize,
+        };
+
+        /// An empty treap (allocates its small header).
+        pub fn init(allocator: mem.Allocator) Error!unique Self {
+            return unsafe blk: {
+                const bytes = try allocator.vtable.allocBytes(allocator.ptr, @sizeOf(Header), @alignOf(Header));
+                const h: *raw Header = @ptrCast(@alignCast(bytes));
+                h.* = .{ .root = null, .prng = 0, .n = 0, .version = 0 };
+                break :blk .{ .alloc = allocator, .h = h };
+            };
+        }
+
+        /// Frees every node and the header.
+        pub fn deinit(self: unique Self) void {
+            unsafe {
+                freeSubtree(self.alloc, self.h.root);
+                self.alloc.vtable.freeBytes(self.alloc.ptr, @ptrCast(self.h), @sizeOf(Header));
+            }
+        }
+
+        unsafe fn freeSubtree(a: mem.Allocator, node: ?*raw Node) void {
+            const nd = node orelse return;
+            freeSubtree(a, nd.children[0]);
+            freeSubtree(a, nd.children[1]);
+            a.vtable.freeBytes(a.ptr, @ptrCast(nd), @sizeOf(Node));
+        }
+
+        /// The number of keys.
+        pub fn count(self: &Self) usize {
+            return unsafe blk: {
+                break :blk self.h.n;
+            };
+        }
+
+        fn cursorFor(self: &Self, node: *raw Node) Cursor {
+            return unsafe blk: {
+                break :blk .{ .node = node, .version = self.h.version };
+            };
+        }
+
+        fn check(self: &Self, c: Cursor) void {
+            unsafe {
+                if (c.version != self.h.version) @panic("Treap: stale cursor (a key was removed after it was taken)");
+            }
+        }
+
+        // ---- navigation -----------------------------------------------------------------------------
+
+        unsafe fn extremeInSubtreeOnDirection(node: *raw Node, direction: usize) *raw Node {
+            const child = node.children[direction] orelse return node;
+            tail return extremeInSubtreeOnDirection(child, direction);
+        }
+
+        unsafe fn nextOnDirection(node: *raw Node, direction: usize) ?*raw Node {
+            if (node.children[direction]) |child| {
+                return extremeInSubtreeOnDirection(child, direction ^ 1);
+            }
+            return climb(node, direction);
+        }
+
+        /// Goes up until `cur` is not on the `direction` side of its parent: that parent is the next node.
+        unsafe fn climb(cur: *raw Node, direction: usize) ?*raw Node {
+            const parent = cur.parent orelse return null;
+            if (parent.children[direction] != cur) return parent;
+            tail return climb(parent, direction);
+        }
+
+        /// The smallest key's node, if any.
+        pub fn getMin(self: &Self) ?Cursor {
+            const root = unsafe blk: {
+                break :blk self.h.root;
+            } orelse return null;
+            const node = unsafe blk: {
+                break :blk extremeInSubtreeOnDirection(root, 0);
+            };
+            return self.cursorFor(node);
+        }
+
+        /// The largest key's node, if any.
+        pub fn getMax(self: &Self) ?Cursor {
+            const root = unsafe blk: {
+                break :blk self.h.root;
+            } orelse return null;
+            const node = unsafe blk: {
+                break :blk extremeInSubtreeOnDirection(root, 1);
+            };
+            return self.cursorFor(node);
+        }
+
+        /// The node with the next larger key, if any.
+        pub fn next(self: &Self, c: Cursor) ?Cursor {
+            self.check(c);
+            const node = unsafe blk: {
+                break :blk nextOnDirection(c.node, 1);
+            } orelse return null;
+            return self.cursorFor(node);
+        }
+
+        /// The node with the next smaller key, if any.
+        pub fn prev(self: &Self, c: Cursor) ?Cursor {
+            self.check(c);
+            const node = unsafe blk: {
+                break :blk nextOnDirection(c.node, 0);
+            } orelse return null;
+            return self.cursorFor(node);
+        }
+
+        /// The key stored in the node `c`.
+        pub fn key(self: &Self, c: Cursor) Key {
+            self.check(c);
+            return unsafe blk: {
+                break :blk c.node.key;
+            };
+        }
+
+        // ---- searching ------------------------------------------------------------------------------
+
+        const Found = struct {
+            node: ?*raw Node,
+            parent: ?*raw Node,
+        };
+
+        /// Binary search for `k`, tracking the last node passed: the node that holds it, and its parent (or where
+        /// it would be inserted).
+        unsafe fn findFrom(k: Key, node: ?*raw Node, parent: ?*raw Node) Found {
+            const current = node orelse return .{ .node = null, .parent = parent };
+            const order = compare(k, current.key);
+            if (order == .eq) return .{ .node = current, .parent = parent };
+            tail return findFrom(k, current.children[@intFromBool(order == .gt)], current);
+        }
+
+        /// The node holding the key that compares equal to `k`.
+        pub fn find(self: &Self, k: Key) ?Cursor {
+            const found = unsafe blk: {
+                break :blk findFrom(k, self.h.root, null);
+            };
+            const node = found.node orelse return null;
+            return self.cursorFor(node);
+        }
+
+        pub fn contains(self: &Self, k: Key) bool {
+            return self.find(k) != null;
+        }
+
+        // ---- inserting ------------------------------------------------------------------------------
+
+        /// Adds `k`; if a key that compares equal is in the treap already, nothing changes.
+        pub fn insert(self: unique Self, k: Key) Error!unique Self {
+            return self.insertOrReplace(k, false);
+        }
+
+        /// Adds `k`, or replaces the stored key that compares equal to it.
+        pub fn put(self: unique Self, k: Key) Error!unique Self {
+            return self.insertOrReplace(k, true);
+        }
+
+        fn insertOrReplace(self: unique Self, k: Key, replace: bool) Error!unique Self {
+            unsafe {
+                const found = findFrom(k, self.h.root, null);
+                if (found.node) |existing| {
+                    if (replace) existing.key = k;
+                    return move self;
+                }
+                const bytes = try self.alloc.vtable.allocBytes(self.alloc.ptr, @sizeOf(Node), @alignOf(Node));
+                const node: *raw Node = @ptrCast(@alignCast(bytes));
+                insertNode(self.h, k, found.parent, node);
+                self.h.n = self.h.n + 1;
+            }
+            return move self;
+        }
+
+        unsafe fn nextPriority(h: *raw Header, seed: usize) usize {
+            // lazily seed the generator, then xorshift (64-bit constants)
+            const start = if (h.prng == 0) seed else h.prng;
+            const a = start ^ (start >> 13);
+            const b = a ^ (a << 7);
+            const c = b ^ (b >> 17);
+            h.prng = c;
+            return c;
+        }
+
+        unsafe fn insertNode(h: *raw Header, k: Key, parent: ?*raw Node, node: *raw Node) void {
+            node.* = .{
+                .key = k,
+                .priority = nextPriority(h, @intFromPtr(node) | 1),
+                .parent = parent,
+                .children = .{ null, null },
+            };
+            // point the parent at the new node
+            if (parent) |p| {
+                p.children[@intFromBool(compare(k, p.key) == .gt)] = node;
+            } else {
+                h.root = node;
+            }
+            // rotate the node up into the tree to balance it according to its priority
+            riseUp(h, node);
+        }
+
+        unsafe fn riseUp(h: *raw Header, node: *raw Node) void {
+            const p = node.parent orelse return;
+            if (p.priority <= node.priority) return;
+            const is_right = p.children[1] == node;
+            rotate(h, p, !is_right);
+            tail return riseUp(h, node);
+        }
+
+        /// Rotates `node` down, so that its child on the other side takes its place.
+        unsafe fn rotate(h: *raw Header, node: *raw Node, right: bool) void {
+            const parent = node.parent;
+            const target = node.children[@intFromBool(!right)].?;
+            const adjacent = target.children[@intFromBool(right)];
+            // rotate the children
+            target.children[@intFromBool(right)] = node;
+            node.children[@intFromBool(!right)] = adjacent;
+            // rotate the parents
+            node.parent = target;
+            target.parent = parent;
+            if (adjacent) |adj| adj.parent = node;
+            // fix the parent link
+            if (parent) |p| {
+                p.children[@intFromBool(p.children[1] == node)] = target;
+            } else {
+                h.root = target;
+            }
+        }
+
+        // ---- removing -------------------------------------------------------------------------------
+
+        /// Removes the key that compares equal to `k` and returns the key that was stored, or `null`.
+        pub fn remove(self: unique Self, k: Key) struct { unique Self, ?Key } {
+            const found = unsafe blk: {
+                break :blk findFrom(k, self.h.root, null);
+            };
+            const node = found.node orelse return .{ move self, null };
+            const stored = unsafe blk: {
+                break :blk node.key;
+            };
+            return .{ self.dropNode(node), stored };
+        }
+
+        /// Removes the node `c` and returns its key.
+        pub fn removeAt(self: unique Self, c: Cursor) struct { unique Self, Key } {
+            self.check(c);
+            const k = unsafe blk: {
+                break :blk c.node.key;
+            };
+            return .{ self.dropNode(c.node), k };
+        }
+
+        fn dropNode(self: unique Self, node: *raw Node) unique Self {
+            unsafe {
+                // rotate the node down to be a leaf, respecting priorities
+                sinkDown(self.h, node);
+                if (node.parent) |p| {
+                    p.children[@intFromBool(p.children[1] == node)] = null;
+                } else {
+                    self.h.root = null;
+                }
+                self.alloc.vtable.freeBytes(self.alloc.ptr, @ptrCast(node), @sizeOf(Node));
+                self.h.n = self.h.n - 1;
+                self.h.version = self.h.version + 1;
+            }
+            return move self;
+        }
+
+        unsafe fn sinkDown(h: *raw Header, node: *raw Node) void {
+            const left = node.children[0];
+            const right = node.children[1];
+            if (left == null and right == null) return;
+            const rotate_right = blk: {
+                const r = right orelse break :blk true;
+                const l = left orelse break :blk false;
+                break :blk l.priority < r.priority;
+            };
+            rotate(h, node, rotate_right);
+            tail return sinkDown(h, node);
+        }
+
+        // ---- iteration ------------------------------------------------------------------------------
+
+        /// Walks the keys in ascending order.
+        pub const InorderIterator = struct {
+            current: ?Cursor,
+
+            pub fn next(it: InorderIterator, treap: &Self) struct { InorderIterator, ?Key } {
+                const c = it.current orelse return .{ it, null };
+                return .{ .{ .current = treap.next(c) }, treap.key(c) };
+            }
+        };
+
+        pub fn inorderIterator(self: &Self) InorderIterator {
+            return .{ .current = self.getMin() };
+        }
+    };
+}
+
+const TestTreap = Treap(u64, math.order);
+
+/// A deterministic key sequence (a linear congruential generator).
+fn nextKey(seed: u64) u64 {
+    return seed *% 6364136223846793005 +% 1442695040888963407;
+}
+
+fn insertRandom(t: unique TestTreap, seed: u64, n: usize) !struct { unique TestTreap, u64 } {
+    if (n == 0) return .{ move t, seed };
+    const s = nextKey(seed);
+    const t2 = try t.insert(s >> 8);
+    tail return insertRandom(move t2, s, n - 1);
+}
+
+fn expectAscending(t: &TestTreap, it: TestTreap.InorderIterator, last: u64, n: usize) !usize {
+    const it2, const k = it.next(t);
+    const key = k orelse return n;
+    try std.testing.expect(key >= last);
+    tail return expectAscending(t, it2, key, n + 1);
+}
+
+test "Treap: insert, find, remove" {
+    const t0 = try TestTreap.init(std.testing.allocator);
+    const t1, const seed = try insertRandom(move t0, 0xdeadbeef, 10);
+    try std.testing.expectEqual(@as(usize, 10), t1.count());
+    // every inserted key is found; the in-order walk is sorted and complete
+    try std.testing.expectEqual(@as(usize, 10), try expectAscending(&t1, t1.inorderIterator(), 0, 0));
+    try expectFound(&t1, 0xdeadbeef, 10);
+    try std.testing.expect(!t1.contains(seed));
+    t1.deinit();
+}
+
+fn expectFound(t: &TestTreap, seed: u64, n: usize) !void {
+    if (n == 0) return;
+    const s = nextKey(seed);
+    const c = t.find(s >> 8).?;
+    try std.testing.expectEqual(s >> 8, t.key(c));
+    tail return expectFound(t, s, n - 1);
+}
+
+fn removeRandom(t: unique TestTreap, seed: u64, n: usize) !unique TestTreap {
+    if (n == 0) return t;
+    const s = nextKey(seed);
+    const t2, const removed = t.remove(s >> 8);
+    try std.testing.expectEqual(@as(?u64, s >> 8), removed);
+    tail return removeRandom(move t2, s, n - 1);
+}
+
+test "Treap: remove everything again" {
+    const t0 = try TestTreap.init(std.testing.allocator);
+    const t1, _ = try insertRandom(move t0, 77, 50);
+    const t2 = try removeRandom(move t1, 77, 50);
+    try std.testing.expectEqual(@as(usize, 0), t2.count());
+    try std.testing.expect(t2.getMin() == null);
+    const t3, const none = t2.remove(5);
+    try std.testing.expect(none == null);
+    t3.deinit();
+}
+
+test "Treap: put replaces, insert keeps" {
+    const Entry = struct { id: u32, name: []u8 };
+    const cmp = struct {
+        fn order(a: Entry, b: Entry) Order {
+            return math.order(a.id, b.id);
+        }
+    }.order;
+    const Map = Treap(Entry, cmp);
+    const m0 = try Map.init(std.testing.allocator);
+    const m1 = try m0.put(.{ .id = 2, .name = "two" });
+    const m2 = try m1.put(.{ .id = 1, .name = "one" });
+    const m3 = try m2.insert(.{ .id = 2, .name = "TWO" });
+    try std.testing.expectEqualStrings("two", m3.key(m3.find(.{ .id = 2, .name = "" }).?).name);
+    const m4 = try m3.put(.{ .id = 2, .name = "TWO" });
+    try std.testing.expectEqualStrings("TWO", m4.key(m4.find(.{ .id = 2, .name = "" }).?).name);
+    try std.testing.expectEqual(@as(usize, 2), m4.count());
+    m4.deinit();
+}
+
+fn insertSequential(t: unique TestTreap, i: u64, n: u64) !unique TestTreap {
+    if (i >= n) return t;
+    const t2 = try t.insert(i);
+    tail return insertSequential(move t2, i + 1, n);
+}
+
+test "Treap: inorderIterator" {
+    const t0 = try TestTreap.init(std.testing.allocator);
+    const t1 = try insertSequential(move t0, 0, 10);
+    try expectSequence(&t1, t1.inorderIterator(), 0);
+    t1.deinit();
+}
+
+fn expectSequence(t: &TestTreap, it: TestTreap.InorderIterator, i: u64) !void {
+    const it2, const k = it.next(t);
+    const key = k orelse {
+        try std.testing.expectEqual(@as(u64, 10), i);
+        return;
+    };
+    try std.testing.expectEqual(i, key);
+    tail return expectSequence(t, it2, i + 1);
+}
+
+test "Treap: getMin, getMax, simple" {
+    const t0 = try TestTreap.init(std.testing.allocator);
+    try std.testing.expect(t0.getMin() == null);
+    try std.testing.expect(t0.getMax() == null);
+    const t1 = try t0.insert(1);
+    try std.testing.expectEqual(@as(u64, 1), t1.key(t1.getMin().?));
+    try std.testing.expectEqual(@as(u64, 1), t1.key(t1.getMax().?));
+    const t2 = try t1.insert(0);
+    try std.testing.expectEqual(@as(u64, 0), t2.key(t2.getMin().?));
+    try std.testing.expectEqual(@as(u64, 1), t2.key(t2.getMax().?));
+    const t3 = try t2.insert(2);
+    try std.testing.expectEqual(@as(u64, 0), t3.key(t3.getMin().?));
+    try std.testing.expectEqual(@as(u64, 2), t3.key(t3.getMax().?));
+    t3.deinit();
+}
+
+fn checkMinMax(t: unique TestTreap, seed: u64, n: usize, lo: u64, hi: u64) !void {
+    if (n == 0) {
+        t.deinit();
+        return;
+    }
+    const s = nextKey(seed);
+    const k = s >> 8;
+    const t2 = try t.insert(k);
+    const new_lo = if (k < lo) k else lo;
+    const new_hi = if (k > hi) k else hi;
+    const min_node = t2.getMin().?;
+    try std.testing.expect(t2.prev(min_node) == null);
+    try std.testing.expectEqual(new_lo, t2.key(min_node));
+    const max_node = t2.getMax().?;
+    try std.testing.expect(t2.next(max_node) == null);
+    try std.testing.expectEqual(new_hi, t2.key(max_node));
+    tail return checkMinMax(move t2, s, n - 1, new_lo, new_hi);
+}
+
+test "Treap: getMin, getMax, random" {
+    const t0 = try TestTreap.init(std.testing.allocator);
+    try checkMinMax(move t0, 0xdeadbeef, 100, ~@as(u64, 0), 0);
+}
+
+test "Treap: next and prev with sequential insertion and deletion" {
+    // Insert order: 50, 0, 1, ..., 49, 51, 52, ..., 99. Delete order: 0, ..., 49, 51, ..., 99.
+    const t0 = try TestTreap.init(std.testing.allocator);
+    const t1 = try t0.insert(50);
+    try std.testing.expect(t1.prev(t1.find(50).?) == null);
+    try std.testing.expect(t1.next(t1.find(50).?) == null);
+    const t2 = try insertSequential(move t1, 0, 50);
+    try std.testing.expectEqual(@as(u64, 49), t2.key(t2.prev(t2.find(50).?).?));
+    try std.testing.expect(t2.next(t2.find(50).?) == null);
+    const t3 = try insertRange(move t2, 51, 100);
+    try std.testing.expectEqual(@as(u64, 49), t3.key(t3.prev(t3.find(50).?).?));
+    try std.testing.expectEqual(@as(u64, 51), t3.key(t3.next(t3.find(50).?).?));
+    const t4 = removeRange(move t3, 0, 49);
+    try std.testing.expectEqual(@as(u64, 49), t4.key(t4.prev(t4.find(50).?).?));
+    const t5, _ = t4.remove(49);
+    try std.testing.expect(t5.prev(t5.find(50).?) == null);
+    try std.testing.expectEqual(@as(u64, 51), t5.key(t5.next(t5.find(50).?).?));
+    const t6 = removeRange(move t5, 51, 99);
+    try std.testing.expectEqual(@as(u64, 99), t6.key(t6.next(t6.find(50).?).?));
+    const t7, _ = t6.remove(99);
+    try std.testing.expect(t7.prev(t7.find(50).?) == null);
+    try std.testing.expect(t7.next(t7.find(50).?) == null);
+    t7.deinit();
+}
+
+fn insertRange(t: unique TestTreap, i: u64, n: u64) !unique TestTreap {
+    return insertSequential(move t, i, n);
+}
+
+fn removeRange(t: unique TestTreap, i: u64, n: u64) unique TestTreap {
+    if (i >= n) return t;
+    const t2, _ = t.remove(i);
+    tail return removeRange(move t2, i + 1, n);
+}
+
+test "Treap: removeAt and a sorted-array oracle" {
+    const t0 = try TestTreap.init(std.testing.allocator);
+    const t1, _ = try insertRandom(move t0, 5, 100);
+    const lowest = t1.getMin().?;
+    const smallest = t1.key(lowest);
+    const t2, const removed = t1.removeAt(lowest);
+    try std.testing.expectEqual(smallest, removed);
+    try std.testing.expectEqual(@as(usize, 99), t2.count());
+    try std.testing.expect(smallest < t2.key(t2.getMin().?));
+    try std.testing.expectEqual(@as(usize, 99), try expectAscending(&t2, t2.inorderIterator(), 0, 0));
+    t2.deinit();
+}
+
+test "Treap: no leaks with the test allocator" {
+    const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
+    const t0 = try TestTreap.init(ta.allocator());
+    const t1, _ = try insertRandom(move t0, 1, 64);
+    const t2 = try removeRandom(move t1, 1, 30);
+    t2.deinit();
+    try std.testing.expect(ta.finish() == .ok);
+}
