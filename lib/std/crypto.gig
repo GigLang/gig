@@ -1,9 +1,18 @@
 //! Cryptography.
 //!
-//! Ported so far: the SHA-2 family, MD5 and SHA-1 under `hash`. See doc/stdlib-port/crypto.md for the status
-//! of the rest.
+//! Ported so far: the hashes SHA-2, MD5, SHA-1, BLAKE2, SHA-3 (Keccak, SHAKE) and BLAKE3, HMAC, HKDF, PBKDF2,
+//! the constant-time comparisons of `timing_safe` and random bytes from the kernel. See
+//! doc/stdlib-port/crypto.md for what differs from Zig and for the status of the rest.
+//!
+//! A hasher is a `unique` value that is consumed and returned by every step:
+//!
+//! ```
+//! const digest = crypto.hash.sha2.Sha256.init(.{}).update("ab").update("c").final();
+//! const same = crypto.hash.sha2.Sha256.hash("abc", .{});
+//! ```
 
 const std = @import("std.gig");
+const htest = @import("crypto/test.gig");
 
 /// Hash functions.
 pub const hash = struct {
@@ -31,7 +40,18 @@ pub const pwhash = struct {
     pub const pbkdf2Alloc = @import("crypto/pbkdf2.gig").pbkdf2Alloc;
 };
 
+/// Cryptographically secure random bytes from the operating system.
+pub const random = @import("crypto/random.gig");
+
 pub const timing_safe = @import("crypto/timing_safe.gig");
+
+/// The names of the constant-time functions in older versions of Zig.
+pub const utils = struct {
+    pub const timingSafeEql = timing_safe.eql;
+    pub const timingSafeCompare = timing_safe.compare;
+    pub const timingSafeAdd = timing_safe.add;
+    pub const timingSafeSub = timing_safe.sub;
+};
 
 pub const errors = @import("crypto/errors.gig");
 
@@ -47,4 +67,35 @@ test {
     std.testing.refAllDecls(kdf);
     std.testing.refAllDecls(pwhash);
     std.testing.refAllDecls(timing_safe);
+    std.testing.refAllDecls(random);
+}
+
+test "incremental updates equal one-shot hashing, for random data cut at random places" {
+    const data = try random.bytes(3000);
+    try checkCuts(12, &data);
+}
+
+fn checkCuts(rounds: usize, data: []u8) !void {
+    if (rounds == 0) return;
+    const a = @as(usize, try random.int(u16)) % (data.len + 1);
+    const b = a + @as(usize, try random.int(u16)) % (data.len - a + 1);
+    try htest.checkCuts(hash.Md5, data, a, b);
+    try htest.checkCuts(hash.Sha1, data, a, b);
+    try htest.checkCuts(hash.sha2.Sha224, data, a, b);
+    try htest.checkCuts(hash.sha2.Sha256, data, a, b);
+    try htest.checkCuts(hash.sha2.Sha384, data, a, b);
+    try htest.checkCuts(hash.sha2.Sha512, data, a, b);
+    try htest.checkCuts(hash.sha2.Sha512_256, data, a, b);
+    try htest.checkCuts(hash.blake2.Blake2s256, data, a, b);
+    try htest.checkCuts(hash.blake2.Blake2b512, data, a, b);
+    try htest.checkCuts(hash.sha3.Sha3_256, data, a, b);
+    try htest.checkCuts(hash.sha3.Sha3_512, data, a, b);
+    try htest.checkCuts(hash.sha3.Keccak256, data, a, b);
+    try htest.checkCuts(hash.Blake3, data, a, b);
+    tail return checkCuts(rounds - 1, data);
+}
+
+test "utils" {
+    try std.testing.expect(utils.timingSafeEql([4]u8, .{ 1, 2, 3, 4 }, .{ 1, 2, 3, 4 }));
+    try std.testing.expectEqual(std.math.Order.lt, utils.timingSafeCompare(u8, &[2]u8{ 1, 2 }, &[2]u8{ 1, 3 }, .big));
 }
