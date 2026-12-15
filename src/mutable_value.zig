@@ -68,11 +68,22 @@ pub const MutableValue = union(enum) {
                 .ty = sv.ty,
                 .val = (try sv.child.intern(pt, arena)).toIntern(),
             } }),
-            .repeated => |sv| return pt.aggregateSplatValue(.fromInterned(sv.ty), try sv.child.intern(pt, arena)),
-            .bytes => |b| try pt.intern(.{ .aggregate = .{
-                .ty = b.ty,
-                .storage = .{ .bytes = try zcu.intern_pool.getOrPutString(comp.gpa, io, pt.tid, b.data, .maybe_embedded_nulls) },
-            } }),
+            .repeated => |sv| {
+                // A `unique`/`frozen` array is stored as its plain array wrapped in a `gig_val`.
+                const base_ty = zcu.intern_pool.unwrapGigQual(sv.ty);
+                const splat = try pt.aggregateSplatValue(.fromInterned(base_ty), try sv.child.intern(pt, arena));
+                if (base_ty == sv.ty) return splat;
+                return Value.fromInterned(try pt.intern(.{ .gig_val = .{ .ty = sv.ty, .val = splat.toIntern() } }));
+            },
+            .bytes => |b| bytes: {
+                const base_ty = zcu.intern_pool.unwrapGigQual(b.ty);
+                const plain = try pt.intern(.{ .aggregate = .{
+                    .ty = base_ty,
+                    .storage = .{ .bytes = try zcu.intern_pool.getOrPutString(comp.gpa, io, pt.tid, b.data, .maybe_embedded_nulls) },
+                } });
+                if (base_ty == b.ty) break :bytes plain;
+                break :bytes try pt.intern(.{ .gig_val = .{ .ty = b.ty, .val = plain } });
+            },
             .aggregate => |a| {
                 const elems = try arena.alloc(InternPool.Index, a.elems.len);
                 for (a.elems, elems) |mut_elem, *interned_elem| {

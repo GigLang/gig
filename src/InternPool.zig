@@ -2762,7 +2762,7 @@ pub const Key = union(enum) {
                 var hasher = Hash.init(seed);
                 std.hash.autoHash(&hasher, aggregate.ty);
                 const len = ip.aggregateTypeLen(aggregate.ty);
-                const child = switch (ip.indexToKey(aggregate.ty)) {
+                const child = switch (ip.indexToKey(ip.unwrapGigQual(aggregate.ty))) {
                     .array_type => |array_type| array_type.child,
                     .vector_type => |vector_type| vector_type.child,
                     .tuple_type, .struct_type => .none,
@@ -10184,13 +10184,14 @@ test "basic usage" {
 }
 
 pub fn childType(ip: *const InternPool, i: Index) Index {
-    return switch (ip.indexToKey(i)) {
+    // `unique`/`frozen` qualifiers are looked through: the child of `unique [4]u8` is `u8`.
+    return switch (ip.indexToKey(ip.unwrapGigQual(i))) {
         .ptr_type => |ptr_type| ptr_type.child,
         .vector_type => |vector_type| vector_type.child,
         .array_type => |array_type| array_type.child,
         .opt_type, .anyframe_type => |child| child,
         .spirv_type => blk: {
-            const info = ip.loadSpirvType(i);
+            const info = ip.loadSpirvType(ip.unwrapGigQual(i));
             assert(info.flags.tag == .runtime_array);
             break :blk info.ty;
         },
@@ -11990,7 +11991,8 @@ pub fn aggregateTypeLen(ip: *const InternPool, ty: Index) u64 {
     };
 }
 
-pub fn aggregateTypeLenIncludingSentinel(ip: *const InternPool, ty: Index) u64 {
+pub fn aggregateTypeLenIncludingSentinel(ip: *const InternPool, ty_qualified: Index) u64 {
+    const ty = ip.unwrapGigQual(ty_qualified);
     return switch (ip.indexToKey(ty)) {
         .struct_type => ip.loadStructType(ty).field_types.len,
         .tuple_type => |tuple_type| tuple_type.types.len,

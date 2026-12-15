@@ -3039,7 +3039,8 @@ pub fn elemPtrType(ptr_ty: Type, index: ?u64, pt: Zcu.PerThread) Allocator.Error
     const ptr_info = ip.indexToKey(ptr_ty.toIntern()).ptr_type;
     const elem_ty: Type = switch (ptr_info.flags.size) {
         .slice, .many, .c => .fromInterned(ptr_info.child),
-        .one => switch (ip.indexToKey(ptr_info.child)) {
+        // The array may carry a `unique`/`frozen` qualifier: elements are reached through it.
+        .one => switch (ip.indexToKey(ip.unwrapGigQual(ptr_info.child))) {
             .array_type => |array_type| .fromInterned(array_type.child),
             .spirv_type => Type.fromInterned(ptr_info.child).childType(zcu),
             else => unreachable,
