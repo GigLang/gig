@@ -3626,6 +3626,15 @@ fn emitDbgNode(gz: *GenZir, node: Ast.Node.Index) !void {
     try emitDbgStmt(gz, .{ line, column });
 }
 
+/// Whether `node` is a call (possibly under `try`), i.e. an expression that produces a fresh temporary.
+fn isCallTemporary(tree: *const Ast, node: Ast.Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .call, .call_comma, .call_one, .call_one_comma => true,
+        .@"try" => isCallTemporary(tree, tree.nodeData(node).node),
+        else => false,
+    };
+}
+
 fn assign(gz: *GenZir, scope: *Scope, infix_node: Ast.Node.Index) InnerError!void {
     try emitDbgNode(gz, infix_node);
     const astgen = gz.astgen;
@@ -3636,6 +3645,16 @@ fn assign(gz: *GenZir, scope: *Scope, infix_node: Ast.Node.Index) InnerError!voi
         // This intentionally does not support `@"_"` syntax.
         const ident_name = tree.tokenSlice(tree.nodeMainToken(lhs));
         if (mem.eql(u8, ident_name, "_")) {
+            if (!gz.is_comptime and isCallTemporary(tree, rhs)) {
+                // `_ = f();` discards a temporary that nobody else owns: it is dropped on the spot (or
+                // rejected, if it is `must_consume`). Discarding a *binding* (`_ = x;`) is just a use.
+                const value = try expr(gz, scope, .{ .rl = .none, .ctx = .assignment }, rhs);
+                _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Zir.Inst.UnNode{
+                    .node = gz.nodeIndexToRelative(rhs),
+                    .operand = value,
+                });
+                return;
+            }
             _ = try expr(gz, scope, .{ .rl = .discard, .ctx = .assignment }, rhs);
             return;
         }
