@@ -1,3 +1,141 @@
-//! compiler_rt: float (not ported yet).
+//! compiler_rt: soft-float. The operations the compiler calls when the target has no instruction for them:
+//! `f128` arithmetic and comparison, conversions between float widths and between floats and integers
+//! (including 128-bit integers). Ported from Zig's `lib/compiler_rt/{addf3,mulf3,divtf3,comparef,extendf,truncf,
+//! float_from_int,int_from_float}.zig`; the algorithms are in `float/core.gig` and `float/convert.gig`.
+//!
+//! Deviation: results that are subnormal are rounded (the original `__addtf3` truncates them), and NaN
+//! operands are returned quieted. Floating-point exception flags are not raised.
 
-comptime {}
+const core = @import("float/core.gig");
+const convert = @import("float/convert.gig");
+
+/// Exports `f` under the symbol `name`.
+fn sym(comptime name: []u8, comptime f: anytype) void {
+    unsafe {
+        @export(&f, .{ .name = name, .linkage = .strong });
+    }
+}
+
+fn binary128(comptime f: fn (u128, u128) u128) fn (f128, f128) callconv(.c) f128 {
+    return struct {
+        fn call(a: f128, b: f128) callconv(.c) f128 {
+            return @bitCast(f(@bitCast(a), @bitCast(b)));
+        }
+    }.call;
+}
+
+fn negtf2(a: f128) callconv(.c) f128 {
+    return @bitCast(core.neg(@bitCast(a)));
+}
+
+fn compare128(comptime unordered_result: i32) fn (f128, f128) callconv(.c) i32 {
+    return struct {
+        fn call(a: f128, b: f128) callconv(.c) i32 {
+            return core.compare(@bitCast(a), @bitCast(b), unordered_result);
+        }
+    }.call;
+}
+
+fn unordtf2(a: f128, b: f128) callconv(.c) i32 {
+    return @intFromBool(core.unordered(@bitCast(a), @bitCast(b)));
+}
+
+fn extendFn(comptime S: type, comptime D: type) fn (S) callconv(.c) D {
+    return struct {
+        fn call(a: S) callconv(.c) D {
+            return @bitCast(convert.extend(S, D, @bitCast(a)));
+        }
+    }.call;
+}
+
+fn truncFn(comptime S: type, comptime D: type) fn (S) callconv(.c) D {
+    return struct {
+        fn call(a: S) callconv(.c) D {
+            return @bitCast(convert.trunc(S, D, @bitCast(a)));
+        }
+    }.call;
+}
+
+fn extendxftf2(a: f80) callconv(.c) f128 {
+    return @bitCast(convert.extendF80(@bitCast(a)));
+}
+
+fn trunctfxf2(a: f128) callconv(.c) f80 {
+    return @bitCast(convert.truncToF80(@bitCast(a)));
+}
+
+fn fromIntFn(comptime T: type, comptime I: type) fn (I) callconv(.c) T {
+    return struct {
+        fn call(x: I) callconv(.c) T {
+            return @bitCast(convert.floatFromInt(T, I, x));
+        }
+    }.call;
+}
+
+fn toIntFn(comptime I: type, comptime T: type) fn (T) callconv(.c) I {
+    return struct {
+        fn call(a: T) callconv(.c) I {
+            return convert.intFromFloat(I, T, @bitCast(a));
+        }
+    }.call;
+}
+
+comptime {
+    sym("__addtf3", binary128(core.add));
+    sym("__subtf3", binary128(core.sub));
+    sym("__multf3", binary128(core.mul));
+    sym("__divtf3", binary128(core.div));
+    sym("__negtf2", negtf2);
+
+    // comparisons: -1, 0, 1; a NaN operand makes every comparison false
+    sym("__cmptf2", compare128(1));
+    sym("__eqtf2", compare128(1));
+    sym("__netf2", compare128(1));
+    sym("__lttf2", compare128(1));
+    sym("__letf2", compare128(1));
+    sym("__gttf2", compare128(-1));
+    sym("__getf2", compare128(-1));
+    sym("__unordtf2", unordtf2);
+
+    sym("__extendhftf2", extendFn(f16, f128));
+    sym("__extendsftf2", extendFn(f32, f128));
+    sym("__extenddftf2", extendFn(f64, f128));
+    sym("__extendxftf2", extendxftf2);
+    sym("__extendhfsf2", extendFn(f16, f32));
+    sym("__trunctfhf2", truncFn(f128, f16));
+    sym("__trunctfsf2", truncFn(f128, f32));
+    sym("__trunctfdf2", truncFn(f128, f64));
+    sym("__trunctfxf2", trunctfxf2);
+    sym("__truncdfhf2", truncFn(f64, f16));
+    sym("__truncsfhf2", truncFn(f32, f16));
+
+    sym("__floatsitf", fromIntFn(f128, i32));
+    sym("__floatditf", fromIntFn(f128, i64));
+    sym("__floattitf", fromIntFn(f128, i128));
+    sym("__floatunsitf", fromIntFn(f128, u32));
+    sym("__floatunditf", fromIntFn(f128, u64));
+    sym("__floatuntitf", fromIntFn(f128, u128));
+    sym("__floattidf", fromIntFn(f64, i128));
+    sym("__floatuntidf", fromIntFn(f64, u128));
+    sym("__floattisf", fromIntFn(f32, i128));
+    sym("__floatuntisf", fromIntFn(f32, u128));
+    sym("__floattihf", fromIntFn(f16, i128));
+    sym("__floatuntihf", fromIntFn(f16, u128));
+    sym("__floatsihf", fromIntFn(f16, i32));
+    sym("__floatdihf", fromIntFn(f16, i64));
+    sym("__floatunsihf", fromIntFn(f16, u32));
+    sym("__floatundihf", fromIntFn(f16, u64));
+
+    sym("__fixtfsi", toIntFn(i32, f128));
+    sym("__fixtfdi", toIntFn(i64, f128));
+    sym("__fixtfti", toIntFn(i128, f128));
+    sym("__fixunstfsi", toIntFn(u32, f128));
+    sym("__fixunstfdi", toIntFn(u64, f128));
+    sym("__fixunstfti", toIntFn(u128, f128));
+    sym("__fixdfti", toIntFn(i128, f64));
+    sym("__fixunsdfti", toIntFn(u128, f64));
+    sym("__fixsfti", toIntFn(i128, f32));
+    sym("__fixunssfti", toIntFn(u128, f32));
+    sym("__fixhfti", toIntFn(i128, f16));
+    sym("__fixunshfti", toIntFn(u128, f16));
+}

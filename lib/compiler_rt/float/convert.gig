@@ -1,0 +1,189 @@
+//! compiler_rt: conversions between floats of different widths and between floats and integers. From
+//! `lib/compiler_rt/{extendf,truncf,float_from_int,int_from_float}.zig`, written over `pack` (see `core.gig`)
+//! which does the rounding.
+
+const std = @import("std");
+const math = std.math;
+const core = @import("core.gig");
+const U = core.U;
+
+fn fracBits(comptime T: type) comptime_int {
+    return math.floatFractionalBits(T);
+}
+
+fn expBits(comptime T: type) comptime_int {
+    return math.floatExponentBits(T);
+}
+
+fn expMax(comptime T: type) comptime_int {
+    return (1 << expBits(T)) - 1;
+}
+
+fn bias(comptime T: type) comptime_int {
+    return math.floatExponentMax(T);
+}
+
+/// Widening conversion `S` to `D` (both IEEE binary formats other than `f80`): exact, so no rounding.
+pub fn extend(comptime S: type, comptime D: type, a: U(S)) U(D) {
+    const ZS = U(S);
+    const ZD = U(D);
+    const s_bits = @typeInfo(S).float.bits;
+    const d_bits = @typeInfo(D).float.bits;
+    const s_frac = fracBits(S);
+    const d_frac = fracBits(D);
+    const sign: ZD = @as(ZD, @intCast(a >> (s_bits - 1))) << (d_bits - 1);
+    const e: i32 = @intCast((a >> s_frac) & expMax(S));
+    const f: ZS = a & ((@as(ZS, 1) << s_frac) - 1);
+
+    if (e == expMax(S)) {
+        // infinity or NaN: keep the payload, and make a NaN quiet
+        const payload = @as(ZD, f) << (d_frac - s_frac);
+        const quiet: ZD = if (f != 0) @as(ZD, 1) << (d_frac - 1) else 0;
+        return sign | (@as(ZD, expMax(D)) << d_frac) | payload | quiet;
+    }
+    if (e != 0) {
+        const exponent: ZD = @intCast(e - bias(S) + bias(D));
+        return sign | (exponent << d_frac) | (@as(ZD, f) << (d_frac - s_frac));
+    }
+    if (f == 0) return sign;
+    // a subnormal of `S` is a normal number of `D`: f = 1.xxx * 2^p
+    const p: u32 = @as(u32, s_bits) - 1 - @as(u32, @clz(f));
+    const exponent: ZD = @intCast(@as(i32, @intCast(p)) + 1 - s_frac - bias(S) + bias(D));
+    const mantissa: ZD = (@as(ZD, f) << @intCast(d_frac - p)) & ((@as(ZD, 1) << d_frac) - 1);
+    return sign | (exponent << d_frac) | mantissa;
+}
+
+/// Narrowing conversion `S` to `D` (both IEEE binary formats other than `f80`), rounding to nearest even.
+pub fn trunc(comptime S: type, comptime D: type, a: U(S)) U(D) {
+    const ZS = U(S);
+    const ZD = U(D);
+    const s_bits = @typeInfo(S).float.bits;
+    const d_bits = @typeInfo(D).float.bits;
+    const s_frac = fracBits(S);
+    const d_frac = fracBits(D);
+    const drop = s_frac - d_frac;
+    const negative = a >> (s_bits - 1) != 0;
+    const sign: ZD = if (negative) @as(ZD, 1) << (d_bits - 1) else 0;
+    const e: i32 = @intCast((a >> s_frac) & expMax(S));
+    const f: ZS = a & ((@as(ZS, 1) << s_frac) - 1);
+
+    if (e == expMax(S)) {
+        if (f == 0) return sign | (@as(ZD, expMax(D)) << d_frac);
+        // NaN: keep the top of the payload and quiet it
+        const payload: ZD = @intCast(f >> drop);
+        return sign | (@as(ZD, expMax(D)) << d_frac) | (@as(ZD, 1) << (d_frac - 1)) | payload;
+    }
+    // zero, or a subnormal of `S`, which is below the smallest subnormal of the narrower `D`
+    if (e == 0) return sign;
+
+    const significand: ZS = f | (@as(ZS, 1) << s_frac);
+    const mant: ZD = @intCast(significand >> drop);
+    const round = (significand >> (drop - 1)) & 1 != 0;
+    const sticky = (significand & ((@as(ZS, 1) << (drop - 1)) - 1)) != 0;
+    return core.pack(D, negative, e - bias(S) + bias(D), mant, round, sticky);
+}
+
+/// `f80` has an explicit integer bit: this is `f80` to `f128`, exact.
+pub fn extendF80(a: u80) u128 {
+    const sign: u128 = @as(u128, a >> 79) << 127;
+    const e: i32 = @intCast((a >> 64) & 0x7FFF);
+    const m: u64 = @truncate(a);
+    if (e == 0x7FFF) {
+        // infinity or NaN: the explicit integer bit is not part of the payload
+        const payload = @as(u128, m & 0x7FFFFFFFFFFFFFFF) << 49;
+        const quiet: u128 = if (m & 0x7FFFFFFFFFFFFFFF != 0) @as(u128, 1) << 111 else 0;
+        return sign | (@as(u128, 0x7FFF) << 112) | payload | quiet;
+    }
+    if (m == 0) return sign;
+    // An `f80` subnormal (e == 0, clear integer bit) is value = m * 2^(1 - 16383 - 63), which is a subnormal of
+    // `f128` (the smallest is 2^-16494) with the fraction m * 2^49; a normal number keeps its exponent.
+    if (e == 0) return sign | (@as(u128, m) << 49);
+    return sign | (@as(u128, @intCast(e)) << 112) | (@as(u128, m & 0x7FFFFFFFFFFFFFFF) << 49);
+}
+
+/// `f128` to `f80`, rounding to nearest even.
+pub fn truncToF80(a: u128) u80 {
+    const negative = a >> 127 != 0;
+    const sign: u80 = if (negative) @as(u80, 1) << 79 else 0;
+    const e: i32 = @intCast((a >> 112) & 0x7FFF);
+    const f = a & ((@as(u128, 1) << 112) - 1);
+    if (e == 0x7FFF) {
+        const integer: u80 = @as(u80, 1) << 63;
+        if (f == 0) return sign | (@as(u80, 0x7FFF) << 64) | integer;
+        const payload: u80 = @intCast(f >> 49);
+        return sign | (@as(u80, 0x7FFF) << 64) | integer | (@as(u80, 1) << 62) | payload;
+    }
+    if (e == 0) {
+        // an `f128` subnormal is f * 2^-16494; the `f80` subnormals are multiples of 2^-16445
+        const m: u64 = @intCast(f >> 49);
+        const inc: u64 = if ((f >> 48) & 1 != 0 and (f & ((@as(u128, 1) << 48) - 1) != 0 or m & 1 != 0)) 1 else 0;
+        const rounded = m + inc;
+        // a carry into the integer bit is the smallest normal number
+        if (rounded == @as(u64, 1) << 63) return sign | (@as(u80, 1) << 64) | (@as(u80, 1) << 63);
+        return sign | rounded;
+    }
+    const significand = f | (@as(u128, 1) << 112);
+    // 64-bit significand: 113 - 64 = 49 bits dropped
+    const mant: u64 = @intCast(significand >> 49);
+    const round = (significand >> 48) & 1 != 0;
+    const sticky = (significand & ((@as(u128, 1) << 48) - 1)) != 0;
+    if (e >= 1) {
+        const inc: u64 = if (round and (sticky or mant & 1 != 0)) 1 else 0;
+        const rounded = mant +% inc;
+        // a carry out of the significand renormalizes it
+        const carried = inc == 1 and rounded == 0;
+        const m: u64 = if (carried) @as(u64, 1) << 63 else rounded;
+        const exp: i32 = e + @as(i32, @intFromBool(carried));
+        if (exp >= 0x7FFF) return sign | (@as(u80, 0x7FFF) << 64) | (@as(u80, 1) << 63);
+        return sign | (@as(u80, @intCast(exp)) << 64) | m;
+    }
+    return sign;
+}
+
+/// Integer to float, rounding to nearest even. `I` has at most 128 bits.
+pub fn floatFromInt(comptime T: type, comptime I: type, x: I) U(T) {
+    const Z = U(T);
+    const info = @typeInfo(I).int;
+    const negative = info.signedness == .signed and x < 0;
+    const abs: u128 = @abs(x);
+    if (abs == 0) return 0;
+    const len: u32 = 128 - @as(u32, @clz(abs)); // bit length, 1 to 128
+    const exp: i32 = bias(T) + @as(i32, @intCast(len)) - 1;
+    if (len - 1 <= fracBits(T)) {
+        const mant: Z = @intCast(abs << @intCast(fracBits(T) - (len - 1)));
+        return core.pack(T, negative, exp, mant, false, false);
+    }
+    const d: u32 = len - 1 - fracBits(T); // low bits that do not fit
+    const mant: Z = @intCast(abs >> @intCast(d));
+    const round = (abs >> @intCast(d - 1)) & 1 != 0;
+    const sticky = (abs & ((@as(u128, 1) << @intCast(d - 1)) - 1)) != 0;
+    return core.pack(T, negative, exp, mant, round, sticky);
+}
+
+/// Float to integer, truncating toward zero. Out of range values (including infinities) saturate, NaN counts
+/// as a positive number and saturates upwards; a negative value gives 0 for an unsigned `I`.
+pub fn intFromFloat(comptime I: type, comptime T: type, a: U(T)) I {
+    const info = @typeInfo(I).int;
+    const bits = info.bits;
+    const t_bits = @typeInfo(T).float.bits;
+    const frac = fracBits(T);
+    const negative = a >> (t_bits - 1) != 0;
+    const e: i32 = @as(i32, @intCast((a >> frac) & expMax(T))) - bias(T);
+    const significand: u128 = @as(u128, a & ((@as(U(T), 1) << frac) - 1)) | (@as(u128, 1) << frac);
+
+    // negative values are 0 for an unsigned result, and magnitudes below 1 truncate to 0
+    if (negative and info.signedness == .unsigned) return 0;
+    if (e < 0) return 0;
+    const value_bits: i32 = if (info.signedness == .signed) bits - 1 else bits;
+    if (e >= value_bits) {
+        if (info.signedness == .unsigned) return math.maxInt(I);
+        return if (negative) math.minInt(I) else math.maxInt(I);
+    }
+    const magnitude: u128 = if (e <= frac)
+        significand >> @intCast(frac - e)
+    else
+        significand << @intCast(e - frac);
+    if (info.signedness == .unsigned) return @intCast(magnitude);
+    const positive: I = @intCast(magnitude);
+    return if (negative) -positive else positive;
+}

@@ -1,0 +1,287 @@
+//! compiler_rt: soft-float core. Rounding and packing of an IEEE binary float from a significand, and the
+//! `f128` operations built on it (`add`, `mul`, `div`, `compare`).
+//!
+//! Zig's `lib/compiler_rt/{addf3,mulf3,divtf3,comparef}.zig` are written around mutable locals and a
+//! 256-bit Newton division. These are the same specifications written as pure functions: every operation
+//! computes a significand with an integer bit, the exponent that goes with it and the round and sticky bits
+//! below it, and `pack` rounds to nearest even, handles overflow and produces subnormal results. Unlike the
+//! original `__addtf3`, subnormal results are rounded instead of truncated.
+
+const std = @import("std");
+const math = std.math;
+
+/// The unsigned integer type with the width of the float `T`.
+pub fn U(comptime T: type) type {
+    return @Int(.unsigned, @typeInfo(T).float.bits);
+}
+
+/// Rounds (to nearest even) and packs the value `(-1)^sign * (mant + (r + s/2) ulp) * 2^(exp - bias - frac)` of the
+/// binary float `T` (not `f80`). `mant` has its integer bit at position `frac` when the value is normal; `r` is
+/// the bit just below `mant` and `s` is set when anything lies below `r`. Exponents above the range give an
+/// infinity, below it a subnormal or zero.
+pub fn pack(comptime T: type, sign: bool, exp: i32, mant: U(T), r: bool, s: bool) U(T) {
+    const Z = U(T);
+    const bits = @typeInfo(T).float.bits;
+    const frac = math.floatFractionalBits(T);
+    const exp_max: i32 = (1 << math.floatExponentBits(T)) - 1;
+    const sbit: Z = if (sign) @as(Z, 1) << (bits - 1) else 0;
+
+    if (exp >= exp_max) return sbit | (@as(Z, @intCast(exp_max)) << frac);
+
+    if (exp >= 1) {
+        // The exponent field is `exp`; adding `mant` (with its integer bit) to `(exp - 1) << frac` also carries a
+        // rounded-up significand into the exponent, up to the infinity.
+        const base = @as(Z, @intCast(exp - 1)) << frac;
+        const inc: Z = if (r and (s or mant & 1 != 0)) 1 else 0;
+        return sbit | (base + mant + inc);
+    }
+
+    // Subnormal or zero: shift the significand right by `sh`, keeping what falls off as round and sticky bits.
+    const sh: u32 = @intCast(1 - exp);
+    if (sh > frac + 1) return sbit;
+    const shifted = mant >> @intCast(sh);
+    const round = (mant >> @intCast(sh - 1)) & 1 != 0;
+    const lost = (mant & ((@as(Z, 1) << @intCast(sh - 1)) - 1)) != 0;
+    const inc: Z = if (round and (lost or r or s or shifted & 1 != 0)) 1 else 0;
+    return sbit | (shifted + inc);
+}
+
+// ---- f128 ----------------------------------------------------------------------------------------------------
+
+const sign_bit: u128 = @as(u128, 1) << 127;
+const abs_mask: u128 = sign_bit - 1;
+const inf_rep: u128 = @as(u128, 0x7FFF) << 112;
+const integer_bit: u128 = @as(u128, 1) << 112;
+const quiet_bit: u128 = integer_bit >> 1;
+const frac_mask: u128 = integer_bit - 1;
+const qnan_rep: u128 = inf_rep | quiet_bit;
+const bias: i32 = 16383;
+
+/// A finite non-zero `f128` as sign, exponent and a significand with the integer bit (subnormals are
+/// normalized, their exponent is then 0 or negative).
+const Unpacked = struct { negative: bool, exp: i32, sig: u128 };
+
+fn unpack(rep: u128) Unpacked {
+    const e: i32 = @intCast((rep >> 112) & 0x7FFF);
+    const f = rep & frac_mask;
+    const negative = rep >> 127 != 0;
+    if (e != 0) return .{ .negative = negative, .exp = e, .sig = f | integer_bit };
+    // subnormal: shift the leading one to the integer bit
+    const shift: u32 = @as(u32, @clz(f)) - 15;
+    return .{ .negative = negative, .exp = 1 - @as(i32, @intCast(shift)), .sig = f << @intCast(shift) };
+}
+
+pub fn neg(a: u128) u128 {
+    return a ^ sign_bit;
+}
+
+pub fn isNan(a: u128) bool {
+    return (a & abs_mask) > inf_rep;
+}
+
+pub fn add(a: u128, b: u128) u128 {
+    const a_abs = a & abs_mask;
+    const b_abs = b & abs_mask;
+
+    if (a_abs > inf_rep) return a | quiet_bit;
+    if (b_abs > inf_rep) return b | quiet_bit;
+    if (a_abs == inf_rep) {
+        // inf - inf is invalid
+        if (b_abs == inf_rep and (a ^ b) == sign_bit) return qnan_rep;
+        return a;
+    }
+    if (b_abs == inf_rep) return b;
+    if (a_abs == 0) {
+        // (+0) + (-0) = +0
+        if (b_abs == 0) return a & b;
+        return b;
+    }
+    if (b_abs == 0) return a;
+
+    // x is the operand of larger magnitude
+    const swap = b_abs > a_abs;
+    const x = if (swap) b else a;
+    const y = if (swap) a else b;
+    const ux = unpack(x);
+    const uy = unpack(y);
+    const subtraction = (x ^ y) & sign_bit != 0;
+
+    // three extra low bits: guard, round and sticky
+    const xs = ux.sig << 3;
+    const ys0 = uy.sig << 3;
+    const distance: u32 = @intCast(ux.exp - uy.exp);
+    const ys = if (distance == 0)
+        ys0
+    else if (distance < 128)
+        (ys0 >> @intCast(distance)) | @intFromBool((ys0 << @intCast(128 - distance)) != 0)
+    else
+        1; // sticky: y is known to be non-zero
+
+    if (subtraction) {
+        const d = xs - ys;
+        if (d == 0) return 0;
+        // renormalize: the integer bit sits at position 115
+        const lead: u32 = 12;
+        const shift: u32 = if (@clz(d) > lead) @as(u32, @clz(d)) - lead else 0;
+        return finishAdd(ux.negative, ux.exp - @as(i32, @intCast(shift)), d << @intCast(shift));
+    }
+    const sum = xs + ys;
+    if (sum & (integer_bit << 4) != 0) {
+        return finishAdd(ux.negative, ux.exp + 1, (sum >> 1) | (sum & 1));
+    }
+    return finishAdd(ux.negative, ux.exp, sum);
+}
+
+fn finishAdd(negative: bool, exp: i32, sig: u128) u128 {
+    return pack(f128, negative, exp, sig >> 3, sig & 4 != 0, sig & 3 != 0);
+}
+
+pub fn sub(a: u128, b: u128) u128 {
+    return add(a, neg(b));
+}
+
+/// The 256-bit product `hi * 2^128 + lo` of two operands below 2^127.
+const Wide = struct { hi: u128, lo: u128 };
+
+fn wideMul(a: u128, b: u128) Wide {
+    const mask64: u128 = 0xFFFFFFFFFFFFFFFF;
+    const al = a & mask64;
+    const ah = a >> 64;
+    const bl = b & mask64;
+    const bh = b >> 64;
+    const ll = al * bl;
+    const lh = al * bh;
+    const hl = ah * bl;
+    const hh = ah * bh;
+    const mid = lh + hl + (ll >> 64);
+    return .{ .hi = hh + (mid >> 64), .lo = (ll & mask64) | (mid << 64) };
+}
+
+pub fn mul(a: u128, b: u128) u128 {
+    const a_abs = a & abs_mask;
+    const b_abs = b & abs_mask;
+    const product_sign = (a ^ b) & sign_bit;
+
+    if (a_abs > inf_rep) return a | quiet_bit;
+    if (b_abs > inf_rep) return b | quiet_bit;
+    if (a_abs == inf_rep) {
+        // inf * 0 is invalid
+        if (b_abs != 0) return inf_rep | product_sign;
+        return qnan_rep;
+    }
+    if (b_abs == inf_rep) {
+        if (a_abs != 0) return inf_rep | product_sign;
+        return qnan_rep;
+    }
+    if (a_abs == 0 or b_abs == 0) return product_sign;
+
+    const ua = unpack(a);
+    const ub = unpack(b);
+    const p = wideMul(ua.sig, ub.sig);
+    // the product of two significands in [2^112, 2^113) is in [2^224, 2^226)
+    const top = p.hi >> 97 != 0;
+    const exp = ua.exp + ub.exp - bias + @as(i32, @intFromBool(top));
+    if (top) {
+        const mant = (p.hi << 15) | (p.lo >> 113);
+        return pack(f128, product_sign != 0, exp, mant, (p.lo >> 112) & 1 != 0, p.lo & (integer_bit - 1) != 0);
+    }
+    const mant = (p.hi << 16) | (p.lo >> 112);
+    return pack(f128, product_sign != 0, exp, mant, (p.lo >> 111) & 1 != 0, p.lo & ((integer_bit >> 1) - 1) != 0);
+}
+
+const Quotient = struct { q: u128, inexact: bool };
+
+/// `n` steps of binary long division of `r / den` (with `r < 2 * den`): `q` collects the quotient bits.
+fn longDivide(den: u128, q: u128, r: u128, n: u32) Quotient {
+    if (n == 0) return .{ .q = q, .inexact = r != 0 };
+    const ge = r >= den;
+    tail return longDivide(den, (q << 1) | @intFromBool(ge), (if (ge) r - den else r) << 1, n - 1);
+}
+
+pub fn div(a: u128, b: u128) u128 {
+    const a_abs = a & abs_mask;
+    const b_abs = b & abs_mask;
+    const quotient_sign = (a ^ b) & sign_bit;
+
+    if (a_abs > inf_rep) return a | quiet_bit;
+    if (b_abs > inf_rep) return b | quiet_bit;
+    if (a_abs == inf_rep) {
+        // inf / inf is invalid
+        if (b_abs == inf_rep) return qnan_rep;
+        return inf_rep | quotient_sign;
+    }
+    if (b_abs == inf_rep) return quotient_sign;
+    if (b_abs == 0) {
+        // 0 / 0 is invalid
+        if (a_abs == 0) return qnan_rep;
+        return inf_rep | quotient_sign;
+    }
+    if (a_abs == 0) return quotient_sign;
+
+    const ua = unpack(a);
+    const ub = unpack(b);
+    // ua.sig / ub.sig is in (1/2, 2); 116 quotient bits: the integer bit and 115 fractional bits
+    const d = longDivide(ub.sig, 0, ua.sig, 116);
+    const exp = ua.exp - ub.exp + bias;
+    if (d.q >> 115 != 0) {
+        return pack(f128, quotient_sign != 0, exp, d.q >> 3, (d.q >> 2) & 1 != 0, d.q & 3 != 0 or d.inexact);
+    }
+    return pack(f128, quotient_sign != 0, exp - 1, d.q >> 2, (d.q >> 1) & 1 != 0, d.q & 1 != 0 or d.inexact);
+}
+
+/// The result of `__cmptf2` and friends: -1, 0, 1, or `unordered_result` when a NaN is involved.
+pub fn compare(a: u128, b: u128, unordered_result: i32) i32 {
+    const a_abs = a & abs_mask;
+    const b_abs = b & abs_mask;
+
+    // If either a or b is NaN, they are unordered.
+    if (a_abs > inf_rep or b_abs > inf_rep) return unordered_result;
+
+    // If a and b are both zeros, they are equal.
+    if ((a_abs | b_abs) == 0) return 0;
+
+    const ai: i128 = @bitCast(a);
+    const bi: i128 = @bitCast(b);
+
+    // If at least one of a and b is positive, we get the same result comparing a and b as signed integers as
+    // we would with a floating-point compare; if both are negative, the order is reversed.
+    if ((ai & bi) >= 0) {
+        return if (ai < bi) -1 else if (ai == bi) 0 else 1;
+    }
+    return if (ai > bi) -1 else if (ai == bi) 0 else 1;
+}
+
+pub fn unordered(a: u128, b: u128) bool {
+    return isNan(a) or isNan(b);
+}
+
+/// The square root, correctly rounded: the significand (scaled by an even power of two) goes through the
+/// restoring digit-by-digit square root, 114 result bits (113 and the round bit) and a sticky bit from the
+/// remainder.
+pub fn sqrt(a: u128) u128 {
+    if (a & abs_mask > inf_rep) return a | quiet_bit; // NaN
+    if (a & abs_mask == 0) return a; // +-0
+    if (a >> 127 != 0) return qnan_rep; // negative, including -inf
+    if (a == inf_rep) return a;
+
+    const u = unpack(a);
+    const e = u.exp - bias - 112; // value = sig * 2^e
+    const t: u32 = if (@mod(e, 2) == 0) 114 else 115;
+    // N = sig * 2^t, in [2^226, 2^228)
+    const n: Wide = .{ .hi = u.sig >> @intCast(128 - t), .lo = u.sig << @intCast(t) };
+    const root = sqrtLoop(n, 0, 0, 0);
+    const exp = @divExact(e - @as(i32, @intCast(t)), 2) + 1 + bias + 112;
+    return pack(f128, false, exp, root.root >> 1, root.root & 1 != 0, root.rem != 0);
+}
+
+const Root = struct { root: u128, rem: u128 };
+
+fn sqrtLoop(n: Wide, i: u32, rem: u128, root: u128) Root {
+    if (i == 114) return .{ .root = root, .rem = rem };
+    const s: u32 = 2 * (113 - i);
+    const pair: u128 = if (s >= 128) (n.hi >> @intCast(s - 128)) & 3 else (n.lo >> @intCast(s)) & 3;
+    const r2 = (rem << 2) | pair;
+    const trial = (root << 2) | 1;
+    if (r2 >= trial) tail return sqrtLoop(n, i + 1, r2 - trial, (root << 1) | 1);
+    tail return sqrtLoop(n, i + 1, r2, root << 1);
+}
