@@ -502,3 +502,895 @@ test "writeVecAll and writeSplatAll" {
     try w.splatBytesAll("xy", 2);
     try testing.expectEqualStrings("abcdeabcdeeexyxy", fx.buffered());
 }
+
+// ---- formatted printing -------------------------------------------------------------------------------
+
+/// Renders `fmt` with `args`, writing pieces of the result to `w`.
+///
+/// The format string must be comptime-known and may contain placeholders following this format:
+/// ```
+/// {[argument][specifier]:[fill][alignment][width].[precision]}
+/// ```
+///
+/// Above, each word including its surrounding [ and ] is a parameter to be replaced with:
+///
+/// - **argument** is either the numeric index or the field name of the argument that should be inserted.
+///   - When using a field name, the field name (an identifier) must be enclosed in square
+///     brackets, e.g. `{[score]...}` as opposed to the numeric index form which can be written e.g. `{2...}`.
+/// - **specifier** is a type-dependent formatting option that determines how a type should formatted (see below).
+/// - **fill** is a single byte which is used to pad formatted numbers.
+/// - **alignment** is one of the three bytes '<', '^', or '>' to make numbers
+///   left, center, or right-aligned, respectively.
+///   - Not all specifiers support alignment.
+///   - Alignment is not Unicode-aware; appropriate only when used with raw
+///     bytes or ASCII.
+/// - **width** is the total size of the field in bytes, only applicable to
+///   number formatting.
+/// - **precision** specifies how many decimals a formatted number should have.
+///
+/// Most of the parameters are optional and may be omitted. The separators (':' and '.') may be omitted when
+/// all parameters afterwards are omitted.
+///
+/// The **fill** parameter is an exception. If a non-zero **fill** character is required at the same time as
+/// **width** is specified, **alignment** is required, otherwise the digit following ':' is interpreted as
+/// **width**.
+///
+/// **specifier** supports:
+/// - "x" and "X": numeric value in hexadecimal notation, or string in hexadecimal bytes
+/// - "s": a slice or array of `u8` (or a `[*:0]raw u8`) as a string
+/// - "t": for enums and tagged unions the tag name; for error sets the error name
+/// - "b64": string as standard base64
+/// - "e" and "E": floating point value in scientific notation
+/// - "d": numeric value in decimal notation
+/// - "b": integer value in binary notation
+/// - "o": integer value in octal notation
+/// - "c": integer as an ASCII character. Integer type must have 8 bits at max.
+/// - "u": integer as an UTF-8 sequence. Integer type must have 21 bits at max.
+/// - "B": bytes in SI units (decimal)
+/// - "Bi": bytes in IEC units (binary)
+/// - "?": optional value as either the unwrapped value, or `null`; may be followed by a format specifier for
+///   the underlying value.
+/// - "!": error union value as either the unwrapped value, or the formatted error value; may be followed by a
+///   format specifier for the underlying value.
+/// - "*": the address of the value instead of the value itself.
+/// - "any": a value of any type using its default format.
+/// - "f": delegates to the `format` method of the type, passing `&Writer` and expecting `Error!void`
+///   returned.
+/// - "q": prints as a double-quote escaped string.
+///
+/// Literal curly braces can be escaped in the format string via doubling, e.g. "{{" or "}}".
+///
+/// A reference `&T` is formatted as the `T` it points to (Zig prints an address); use "*" for the address.
+pub fn print(w: &Writer, comptime fmt: []u8, args: anytype) Error!void {
+    const ArgsType = @TypeOf(args);
+    const field_names = switch (@typeInfo(ArgsType)) {
+        .@"struct" => |s| s.field_names,
+        else => @compileError("expected tuple or struct argument, found " ++ @typeName(ArgsType)),
+    };
+    if (field_names.len > 32) {
+        @compileError("32 arguments max are supported per format call");
+    }
+
+    @setEvalBranchQuota(@as(comptime_int, fmt.len) * 2000 + 20000);
+    const scanned = comptime std.fmt.scan(ArgsType, fmt);
+    comptime {
+        const all: u64 = (@as(u64, 1) << field_names.len) - 1;
+        if (@as(u64, scanned.used) != all) {
+            const missing = field_names.len - @popCount(scanned.used);
+            if (missing == 1) {
+                @compileError("unused argument in '" ++ fmt ++ "'");
+            } else {
+                @compileError("unused arguments in '" ++ fmt ++ "'");
+            }
+        }
+    }
+
+    inline for (0..scanned.pieces) |k| {
+        const piece = comptime std.fmt.nthPiece(ArgsType, fmt, k);
+        if (comptime !piece.is_placeholder) {
+            try w.writeAll(piece.literal);
+        } else {
+            const ph = comptime piece.placeholder;
+            const width: ?usize = switch (ph.width) {
+                .none => null,
+                .number => |v| v,
+                .named => |name| @field(args, name),
+            };
+            const precision: ?usize = switch (ph.precision) {
+                .none => null,
+                .number => |v| v,
+                .named => |name| @field(args, name),
+            };
+            try w.printValue(
+                ph.specifier_arg,
+                .{
+                    .fill = ph.fill,
+                    .alignment = ph.alignment,
+                    .width = width,
+                    .precision = precision,
+                },
+                @field(args, field_names[piece.arg_index]),
+                std.fmt.default_max_depth,
+            );
+        }
+    }
+}
+
+pub fn alignBuffer(
+    w: &Writer,
+    buffer: []u8,
+    width: usize,
+    alignment: std.fmt.Alignment,
+    fill: u8,
+) Error!void {
+    const padding = if (buffer.len < width) width - buffer.len else 0;
+    if (padding == 0) return w.writeAll(buffer);
+    switch (alignment) {
+        .left => {
+            try w.writeAll(buffer);
+            try w.splatByteAll(fill, padding);
+        },
+        .center => {
+            const left_padding = padding / 2;
+            const right_padding = (padding + 1) / 2;
+            try w.splatByteAll(fill, left_padding);
+            try w.writeAll(buffer);
+            try w.splatByteAll(fill, right_padding);
+        },
+        .right => {
+            try w.splatByteAll(fill, padding);
+            try w.writeAll(buffer);
+        },
+    }
+}
+
+pub fn alignBufferOptions(w: &Writer, buffer: []u8, options: std.fmt.Options) Error!void {
+    return w.alignBuffer(buffer, options.width orelse buffer.len, options.alignment, options.fill);
+}
+
+pub fn printAddress(w: &Writer, value: anytype) Error!void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .pointer => |info| {
+            try w.writeAll(@typeName(info.child) ++ "@");
+            const int = unsafe blk: {
+                break :blk if (info.size == .slice) @intFromPtr(value.ptr) else @intFromPtr(value);
+            };
+            return w.printInt(int, 16, .lower, .{});
+        },
+        .optional => |info| {
+            if (@typeInfo(info.child) == .pointer) {
+                try w.writeAll(@typeName(info.child) ++ "@");
+                const int = unsafe blk: {
+                    break :blk @intFromPtr(value);
+                };
+                try w.printInt(int, 16, .lower, .{});
+                return;
+            }
+        },
+        else => {},
+    }
+
+    @compileError("cannot format non-pointer type " ++ @typeName(T) ++ " with * specifier");
+}
+
+fn isPlainReference(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.size == .one and !p.attrs.is_raw and switch (@typeInfo(p.child)) {
+            .@"fn", .@"opaque" => false,
+            else => true,
+        },
+        else => false,
+    };
+}
+
+/// Formats `value` according to the specifier `fmt` (the part of a placeholder before the `:`).
+pub fn printValue(
+    w: &Writer,
+    comptime fmt: []u8,
+    options: std.fmt.Options,
+    value: anytype,
+    max_depth: usize,
+) Error!void {
+    const T = @TypeOf(value);
+
+    if (comptime isPlainReference(T) and !(fmt.len == 1 and fmt[0] == '*')) {
+        return w.printValue(fmt, options, value.*, max_depth);
+    }
+
+    switch (fmt.len) {
+        1 => switch (fmt[0]) {
+            '*' => return w.printAddress(value),
+            'f' => return value.format(w),
+            'd' => switch (@typeInfo(T)) {
+                .float, .comptime_float => return w.printFloat(value, options.toNumber(.decimal, .lower)),
+                .int, .comptime_int => return w.printInt(value, 10, .lower, options),
+                .@"struct" => return value.formatNumber(w, options.toNumber(.decimal, .lower)),
+                .@"enum" => return w.printInt(@backingInt(value), 10, .lower, options),
+                .vector => return w.printVector(fmt, options, value, max_depth),
+                else => invalidFmtError(fmt, value),
+            },
+            'c' => return w.printAsciiChar(value, options),
+            'u' => return w.printUnicodeCodepoint(value),
+            'b' => switch (@typeInfo(T)) {
+                .int, .comptime_int => return w.printInt(value, 2, .lower, options),
+                .@"enum" => return w.printInt(@backingInt(value), 2, .lower, options),
+                .@"struct" => return value.formatNumber(w, options.toNumber(.binary, .lower)),
+                .vector => return w.printVector(fmt, options, value, max_depth),
+                else => invalidFmtError(fmt, value),
+            },
+            'o' => switch (@typeInfo(T)) {
+                .int, .comptime_int => return w.printInt(value, 8, .lower, options),
+                .@"enum" => return w.printInt(@backingInt(value), 8, .lower, options),
+                .@"struct" => return value.formatNumber(w, options.toNumber(.octal, .lower)),
+                .vector => return w.printVector(fmt, options, value, max_depth),
+                else => invalidFmtError(fmt, value),
+            },
+            'x' => switch (@typeInfo(T)) {
+                .float, .comptime_float => return w.printFloatHexOptions(value, options.toNumber(.hex, .lower)),
+                .int, .comptime_int => return w.printInt(value, 16, .lower, options),
+                .@"enum" => return w.printInt(@backingInt(value), 16, .lower, options),
+                .@"struct" => return value.formatNumber(w, options.toNumber(.hex, .lower)),
+                .pointer => |info| switch (info.size) {
+                    .slice => {
+                        const slice: []u8 = value;
+                        optionsForbidden(options);
+                        return w.printHex(slice, .lower);
+                    },
+                    .many, .c => {
+                        const slice: []u8 = spanSentinel(value);
+                        optionsForbidden(options);
+                        return w.printHex(slice, .lower);
+                    },
+                    .one => invalidFmtError(fmt, value),
+                },
+                .array => {
+                    const slice: []u8 = &value;
+                    optionsForbidden(options);
+                    return w.printHex(slice, .lower);
+                },
+                .vector => return w.printVector(fmt, options, value, max_depth),
+                else => invalidFmtError(fmt, value),
+            },
+            'X' => switch (@typeInfo(T)) {
+                .float, .comptime_float => return w.printFloatHexOptions(value, options.toNumber(.hex, .upper)),
+                .int, .comptime_int => return w.printInt(value, 16, .upper, options),
+                .@"enum" => return w.printInt(@backingInt(value), 16, .upper, options),
+                .@"struct" => return value.formatNumber(w, options.toNumber(.hex, .upper)),
+                .pointer => |info| switch (info.size) {
+                    .slice => {
+                        const slice: []u8 = value;
+                        optionsForbidden(options);
+                        return w.printHex(slice, .upper);
+                    },
+                    .many, .c => {
+                        const slice: []u8 = spanSentinel(value);
+                        optionsForbidden(options);
+                        return w.printHex(slice, .upper);
+                    },
+                    .one => invalidFmtError(fmt, value),
+                },
+                .array => {
+                    const slice: []u8 = &value;
+                    optionsForbidden(options);
+                    return w.printHex(slice, .upper);
+                },
+                .vector => return w.printVector(fmt, options, value, max_depth),
+                else => invalidFmtError(fmt, value),
+            },
+            's' => switch (@typeInfo(T)) {
+                .pointer => |info| switch (info.size) {
+                    .slice => {
+                        const slice: []u8 = value;
+                        return w.alignBufferOptions(slice, options);
+                    },
+                    .many, .c => {
+                        const slice: []u8 = spanSentinel(value);
+                        return w.alignBufferOptions(slice, options);
+                    },
+                    .one => invalidFmtError(fmt, value),
+                },
+                .array => {
+                    const slice: []u8 = &value;
+                    return w.alignBufferOptions(slice, options);
+                },
+                else => invalidFmtError(fmt, value),
+            },
+            'q' => switch (@typeInfo(T)) {
+                .pointer => |info| switch (info.size) {
+                    .slice => return w.printStringEscaped(value),
+                    .many, .c => return w.printStringEscaped(spanSentinel(value)),
+                    .one => invalidFmtError(fmt, value),
+                },
+                .array => {
+                    const slice: []u8 = &value;
+                    return w.printStringEscaped(slice);
+                },
+                else => invalidFmtError(fmt, value),
+            },
+            'B' => switch (@typeInfo(T)) {
+                .int, .comptime_int => return w.printByteSize(value, .decimal, options),
+                .@"struct" => return value.formatByteSize(w, .decimal),
+                else => invalidFmtError(fmt, value),
+            },
+            'e' => switch (@typeInfo(T)) {
+                .float, .comptime_float => return w.printFloat(value, options.toNumber(.scientific, .lower)),
+                .@"struct" => return value.formatNumber(w, options.toNumber(.scientific, .lower)),
+                else => invalidFmtError(fmt, value),
+            },
+            'E' => switch (@typeInfo(T)) {
+                .float, .comptime_float => return w.printFloat(value, options.toNumber(.scientific, .upper)),
+                .@"struct" => return value.formatNumber(w, options.toNumber(.scientific, .upper)),
+                else => invalidFmtError(fmt, value),
+            },
+            't' => switch (@typeInfo(T)) {
+                .error_set => return w.alignBufferOptions(@errorName(value), options),
+                .@"enum", .enum_literal, .@"union" => return w.alignBufferOptions(@tagName(value), options),
+                else => invalidFmtError(fmt, value),
+            },
+            else => {},
+        },
+        2 => switch (fmt[0]) {
+            'B' => switch (fmt[1]) {
+                'i' => switch (@typeInfo(T)) {
+                    .int, .comptime_int => return w.printByteSize(value, .binary, options),
+                    .@"struct" => return value.formatByteSize(w, .binary),
+                    else => invalidFmtError(fmt, value),
+                },
+                else => {},
+            },
+            else => {},
+        },
+        3 => if (fmt[0] == 'b' and fmt[1] == '6' and fmt[2] == '4') switch (@typeInfo(T)) {
+            .pointer => |info| switch (info.size) {
+                .slice => {
+                    const slice: []u8 = value;
+                    optionsForbidden(options);
+                    return w.printBase64(slice);
+                },
+                .many, .c => {
+                    const slice: []u8 = spanSentinel(value);
+                    optionsForbidden(options);
+                    return w.printBase64(slice);
+                },
+                .one => invalidFmtError(fmt, value),
+            },
+            .array => {
+                const slice: []u8 = &value;
+                optionsForbidden(options);
+                return w.printBase64(slice);
+            },
+            else => invalidFmtError(fmt, value),
+        },
+        else => {},
+    }
+
+    const is_any = comptime std.mem.eql(u8, fmt, ANY);
+
+    switch (@typeInfo(T)) {
+        .float, .comptime_float => {
+            if (!is_any and fmt.len != 0) invalidFmtError(fmt, value);
+            return w.printFloat(value, options.toNumber(.decimal, .lower));
+        },
+        .int, .comptime_int => {
+            if (!is_any and fmt.len != 0) invalidFmtError(fmt, value);
+            return w.printInt(value, 10, .lower, options);
+        },
+        .bool => {
+            if (!is_any and fmt.len != 0) invalidFmtError(fmt, value);
+            const string: []u8 = if (value) "true" else "false";
+            return w.alignBufferOptions(string, options);
+        },
+        .void => {
+            if (!is_any and fmt.len != 0) invalidFmtError(fmt, value);
+            return w.alignBufferOptions("void", options);
+        },
+        .optional => {
+            const remaining_fmt = comptime if (fmt.len > 0 and fmt[0] == '?')
+                stripOptionalOrErrorUnionSpec(fmt)
+            else if (is_any)
+                ANY
+            else
+                @compileError("cannot print optional without a specifier (i.e. {?} or {any})");
+            if (value) |payload| {
+                return w.printValue(remaining_fmt, options, payload, max_depth);
+            } else {
+                return w.alignBufferOptions("null", options);
+            }
+        },
+        .error_union => {
+            const remaining_fmt = comptime if (fmt.len > 0 and fmt[0] == '!')
+                stripOptionalOrErrorUnionSpec(fmt)
+            else if (is_any)
+                ANY
+            else
+                @compileError("cannot print error union without a specifier (i.e. {!} or {any})");
+            if (value) |payload| {
+                return w.printValue(remaining_fmt, options, payload, max_depth);
+            } else |err| {
+                return w.printValue("", options, err, max_depth);
+            }
+        },
+        .error_set => {
+            if (!is_any and fmt.len != 0) invalidFmtError(fmt, value);
+            optionsForbidden(options);
+            return w.printErrorSet(value);
+        },
+        .@"enum" => |info| {
+            if (!is_any and fmt.len != 0) invalidFmtError(fmt, value);
+            optionsForbidden(options);
+            if (info.mode == .exhaustive) {
+                return w.printEnumExhaustive(value);
+            } else {
+                return w.printEnumNonexhaustive(value);
+            }
+        },
+        .@"union" => |info| {
+            if (!is_any) {
+                if (fmt.len != 0) invalidFmtError(fmt, value);
+                return w.printValue(ANY, options, value, max_depth);
+            }
+            if (max_depth == 0) {
+                try w.writeAll(".{ ... }");
+                return;
+            }
+            if (info.tag_type == null) return w.writeAll(".{ ... }");
+            switch (value) {
+                inline else => |payload, tag| {
+                    try w.writeAll(".{ .");
+                    try w.writeAll(@tagName(tag));
+                    try w.writeAll(" = ");
+                    try w.printValue(ANY, options, payload, max_depth - 1);
+                    try w.writeAll(" }");
+                },
+            }
+        },
+        .@"struct" => |info| {
+            if (!is_any) {
+                if (fmt.len != 0) invalidFmtError(fmt, value);
+                return w.printValue(ANY, options, value, max_depth);
+            }
+            if (max_depth == 0) {
+                try w.writeAll(".{ ... }");
+                return;
+            }
+            try w.writeAll(".{");
+            inline for (info.field_names, 0..) |f_name, i| {
+                if (info.is_tuple) {
+                    // Skip the type and field names when formatting tuples.
+                    if (i == 0) {
+                        try w.writeAll(" ");
+                    } else {
+                        try w.writeAll(", ");
+                    }
+                } else {
+                    if (i == 0) {
+                        try w.writeAll(" .");
+                    } else {
+                        try w.writeAll(", .");
+                    }
+                    try w.writeAll(f_name);
+                    try w.writeAll(" = ");
+                }
+                try w.printValue(ANY, options, @field(value, f_name), max_depth - 1);
+            }
+            try w.writeAll(" }");
+        },
+        .pointer => |ptr_info| switch (ptr_info.size) {
+            .one => {
+                // A function pointer, an opaque pointer or a raw pointer: its address.
+                try w.writeAll(@typeName(ptr_info.child) ++ "@");
+                const int = unsafe blk: {
+                    break :blk @intFromPtr(value);
+                };
+                return w.printInt(int, 16, .lower, options);
+            },
+            .many, .c => {
+                if (!is_any) @compileError("cannot format pointer without a specifier (i.e. {s} or {*})");
+                optionsForbidden(options);
+                try w.printAddress(value);
+            },
+            .slice => {
+                if (!is_any)
+                    @compileError("cannot format slice without a specifier (i.e. {s}, {x}, {b64}, or {any})");
+                if (max_depth == 0) return w.writeAll("{ ... }");
+                try w.writeAll("{ ");
+                for (value, 0..) |elem, i| {
+                    try w.printValue(fmt, options, elem, max_depth - 1);
+                    if (i != value.len - 1) {
+                        try w.writeAll(", ");
+                    }
+                }
+                try w.writeAll(" }");
+            },
+        },
+        .array => {
+            if (!is_any) @compileError("cannot format array without a specifier (i.e. {s} or {any})");
+            const slice: []@typeInfo(T).array.child = &value;
+            return w.printArray(fmt, options, slice, max_depth);
+        },
+        .vector => |vector| {
+            if (!is_any and fmt.len != 0) invalidFmtError(fmt, value);
+            const array: [vector.len]vector.child = value;
+            const slice: []vector.child = &array;
+            return w.printArray(fmt, options, slice, max_depth);
+        },
+        .@"fn" => @compileError("unable to format function body type, use a function pointer type for " ++ @typeName(T)),
+        .type => {
+            if (!is_any and fmt.len != 0) invalidFmtError(fmt, value);
+            return w.alignBufferOptions(@typeName(value), options);
+        },
+        .enum_literal => {
+            if (!is_any and fmt.len != 0) invalidFmtError(fmt, value);
+            optionsForbidden(options);
+            try w.writeAll(".");
+            return w.writeAll(@tagName(value));
+        },
+        .null => {
+            if (!is_any and fmt.len != 0) invalidFmtError(fmt, value);
+            return w.alignBufferOptions("null", options);
+        },
+        else => @compileError("unable to format type '" ++ @typeName(T) ++ "'"),
+    }
+}
+
+const ANY = "any";
+
+fn stripOptionalOrErrorUnionSpec(comptime fmt: []u8) []u8 {
+    return if (std.mem.eql(u8, fmt[1..], ANY))
+        ANY
+    else
+        fmt[1..];
+}
+
+fn optionsForbidden(options: std.fmt.Options) void {
+    std.debug.assert(options.precision == null);
+    std.debug.assert(options.width == null);
+}
+
+pub fn invalidFmtError(comptime fmt: []u8, value: anytype) noreturn {
+    @compileError("invalid format string '" ++ fmt ++ "' for type '" ++ @typeName(@TypeOf(value)) ++ "'");
+}
+
+/// The bytes of a sentinel-terminated many-item pointer, up to the sentinel.
+fn spanSentinel(ptr: anytype) []u8 {
+    const info = @typeInfo(@TypeOf(ptr)).pointer;
+    const sentinel = info.sentinel() orelse @compileError("expected a sentinel-terminated pointer");
+    return unsafe blk: {
+        const p: [*]raw const u8 = @ptrCast(ptr);
+        break :blk p[0..sentinelIndex(p, sentinel, 0)];
+    };
+}
+
+unsafe fn sentinelIndex(p: [*]raw const u8, sentinel: u8, i: usize) usize {
+    if (p[i] == sentinel) return i;
+    tail return sentinelIndex(p, sentinel, i + 1);
+}
+
+fn printErrorSet(w: &Writer, error_set: anyerror) Error!void {
+    try w.writeAll("error.");
+    return w.writeAll(@errorName(error_set));
+}
+
+fn printEnumExhaustive(w: &Writer, value: anytype) Error!void {
+    try w.writeAll(".");
+    return w.writeAll(@tagName(value));
+}
+
+fn printEnumNonexhaustive(w: &Writer, value: anytype) Error!void {
+    if (enumTagName(@TypeOf(value), value)) |tag_name| {
+        try w.writeAll(".");
+        return w.writeAll(tag_name);
+    }
+    try w.writeAll("@fromBackingInt(");
+    try w.printInt(@backingInt(value), 10, .lower, .{});
+    try w.writeByte(')');
+}
+
+/// The name of the field of enum `E` that has value `value`, or null when there is none.
+pub fn enumTagName(comptime E: type, value: E) ?[]u8 {
+    inline for (@typeInfo(E).@"enum".field_names, @typeInfo(E).@"enum".field_values) |name, field_value| {
+        if (@backingInt(value) == field_value) return name;
+    }
+    return null;
+}
+
+pub fn printArray(
+    w: &Writer,
+    comptime fmt: []u8,
+    options: std.fmt.Options,
+    items: anytype,
+    max_depth: usize,
+) Error!void {
+    if (max_depth == 0) return w.writeAll("{ ... }");
+    try w.writeAll("{ ");
+    for (items, 0..) |elem, i| {
+        try w.printValue(fmt, options, elem, max_depth - 1);
+        if (i < items.len - 1) {
+            try w.writeAll(", ");
+        }
+    }
+    try w.writeAll(" }");
+}
+
+pub fn printVector(
+    w: &Writer,
+    comptime fmt: []u8,
+    options: std.fmt.Options,
+    value: anytype,
+    max_depth: usize,
+) Error!void {
+    const vector = @typeInfo(@TypeOf(value)).vector;
+    const array: [vector.len]vector.child = value;
+    const slice: []vector.child = &array;
+    return w.printArray(fmt, options, slice, max_depth);
+}
+
+// ---- integers -----------------------------------------------------------------------------------------
+
+fn Scratch(comptime T: type, comptime N: usize) type {
+    return struct { items: [N]T };
+}
+
+const digit_buf_len = 72;
+
+fn digitChar(digit: u8, upper: bool) u8 {
+    return switch (digit) {
+        0...9 => digit + '0',
+        else => digit + ((if (upper) @as(u8, 'A') else @as(u8, 'a')) - 10),
+    };
+}
+
+/// Writes the digits of `magnitude` right to left, ending before `index`; then `sign` if it is not 0.
+/// Returns the index of the first byte written.
+unsafe fn digitsRev(p: [*]raw u8, index: usize, magnitude: u64, base: u64, upper: bool, sign: u8) usize {
+    const i = index - 1;
+    p[i] = digitChar(@intCast(magnitude % base), upper);
+    const rest = magnitude / base;
+    if (rest == 0) {
+        if (sign == 0) return i;
+        p[i - 1] = sign;
+        return i - 1;
+    }
+    tail return digitsRev(p, i, rest, base, upper, sign);
+}
+
+/// Divides the little-endian base 2^32 number in `limbs[0..n]` by `d` in place and returns the remainder.
+unsafe fn divSmall(limbs: [*]raw u32, n: usize, d: u64, rem: u64) u8 {
+    if (n == 0) return @intCast(rem);
+    const cur = (rem << 32) | @as(u64, limbs[n - 1]);
+    limbs[n - 1] = @intCast(cur / d);
+    tail return divSmall(limbs, n - 1, d, cur % d);
+}
+
+unsafe fn limbsAreZero(limbs: [*]raw u32, n: usize) bool {
+    if (n == 0) return true;
+    if (limbs[n - 1] != 0) return false;
+    tail return limbsAreZero(limbs, n - 1);
+}
+
+unsafe fn wideDigitsRev(limbs: [*]raw u32, n: usize, p: [*]raw u8, index: usize, base: u64, upper: bool, sign: u8) usize {
+    const i = index - 1;
+    p[i] = digitChar(divSmall(limbs, n, base, 0), upper);
+    if (limbsAreZero(limbs, n)) {
+        if (sign == 0) return i;
+        p[i - 1] = sign;
+        return i - 1;
+    }
+    tail return wideDigitsRev(limbs, n, p, i, base, upper, sign);
+}
+
+fn printMagnitude(
+    w: &Writer,
+    magnitude: u64,
+    negative: bool,
+    signed: bool,
+    base: u8,
+    case: std.fmt.Case,
+    options: std.fmt.Options,
+) Error!void {
+    std.debug.assert(base >= 2 and base <= 36);
+    const sign: u8 = if (negative) '-' else if (signed and (options.width orelse 0) != 0) '+' else 0;
+    const cell: Scratch(u8, digit_buf_len) = .{ .items = @splat(options.fill) };
+    const start = unsafe blk: {
+        const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
+        break :blk digitsRev(p, digit_buf_len, magnitude, base, case == .upper, sign);
+    };
+    return w.alignBufferOptions(cell.items[start..digit_buf_len], options);
+}
+
+/// Integers wider than 64 bits: long division of the magnitude, kept as 32-bit limbs, by the base.
+fn printWide(
+    w: &Writer,
+    value: anytype,
+    base: u8,
+    case: std.fmt.Case,
+    options: std.fmt.Options,
+) Error!void {
+    std.debug.assert(base >= 2 and base <= 36);
+    const info = @typeInfo(@TypeOf(value)).int;
+    const U = @Int(.unsigned, info.bits);
+    const limb_count = (info.bits + 31) / 32;
+    const buf_len = info.bits + 2;
+    const signed = info.signedness == .signed;
+    const negative = signed and value < 0;
+    const as_bits: U = @bitCast(value);
+    const magnitude: U = if (negative) 0 -% as_bits else as_bits;
+    const sign: u8 = if (negative) '-' else if (signed and (options.width orelse 0) != 0) '+' else 0;
+    const limbs: Scratch(u32, limb_count) = .{ .items = @splat(@as(u32, options.fill)) };
+    const digits: Scratch(u8, buf_len) = .{ .items = @splat(options.fill) };
+    const start = unsafe blk: {
+        const lp: [*]raw u32 = @ptrCast(@constCast(&limbs.items));
+        const dp: [*]raw u8 = @ptrCast(@constCast(&digits.items));
+        inline for (0..limb_count) |i| {
+            lp[i] = @truncate(magnitude >> (32 * i));
+        }
+        break :blk wideDigitsRev(lp, limb_count, dp, buf_len, base, case == .upper, sign);
+    };
+    return w.alignBufferOptions(digits.items[start..buf_len], options);
+}
+
+/// The type that holds the comptime-known integer `v`.
+fn FittingInt(comptime v: comptime_int) type {
+    if (v >= 0) {
+        if (v <= 0xffff_ffff_ffff_ffff) return u64;
+        if (v <= 0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff) return u128;
+        return @Int(.unsigned, 256);
+    }
+    if (v >= -0x8000_0000_0000_0000) return i64;
+    if (v >= -0x8000_0000_0000_0000_0000_0000_0000_0000) return i128;
+    return @Int(.signed, 256);
+}
+
+/// Prints `value`, an integer of any width (or a `comptime_int`), in `base`, padded as `options` say.
+/// A non-negative signed value gets a `+` when a width is given, as in Zig.
+pub fn printInt(
+    w: &Writer,
+    value: anytype,
+    base: u8,
+    case: std.fmt.Case,
+    options: std.fmt.Options,
+) Error!void {
+    const T = @TypeOf(value);
+    if (comptime T == comptime_int) {
+        // Zig prints non-negative comptime integers as unsigned numbers: no `+`.
+        const Int = FittingInt(value);
+        return w.printInt(@as(Int, value), base, case, options);
+    }
+    const info = @typeInfo(T).int;
+    if (comptime info.bits > 64) return printWide(w, value, base, case, options);
+    if (comptime info.signedness == .signed) {
+        const as_i64: i64 = value;
+        const as_bits: u64 = @bitCast(as_i64);
+        const negative = value < 0;
+        return printMagnitude(w, if (negative) 0 -% as_bits else as_bits, negative, true, base, case, options);
+    }
+    const as_u64: u64 = value;
+    return printMagnitude(w, as_u64, false, false, base, case, options);
+}
+
+pub fn printAsciiChar(w: &Writer, c: u8, options: std.fmt.Options) Error!void {
+    const one = [1]u8{c};
+    return w.alignBufferOptions(&one, options);
+}
+
+pub fn printAscii(w: &Writer, bytes: []u8, options: std.fmt.Options) Error!void {
+    return w.alignBufferOptions(bytes, options);
+}
+
+/// The UTF-8 encoding of `c`; U+FFFD for surrogates and values beyond U+10FFFF.
+pub fn printUnicodeCodepoint(w: &Writer, c: u21) Error!void {
+    if (c < 0x80) return w.writeByte(@intCast(c));
+    if (c < 0x800) {
+        const b = [2]u8{ @as(u8, 0xC0) | @as(u8, @intCast(c >> 6)), 0x80 | @as(u8, @intCast(c & 0x3F)) };
+        return w.writeAll(&b);
+    }
+    if (c >= 0xD800 and c <= 0xDFFF) return w.writeAll("\xEF\xBF\xBD");
+    if (c < 0x10000) {
+        const b = [3]u8{
+            @as(u8, 0xE0) | @as(u8, @intCast(c >> 12)),
+            0x80 | @as(u8, @intCast((c >> 6) & 0x3F)),
+            0x80 | @as(u8, @intCast(c & 0x3F)),
+        };
+        return w.writeAll(&b);
+    }
+    if (c > 0x10FFFF) return w.writeAll("\xEF\xBF\xBD");
+    const b = [4]u8{
+        @as(u8, 0xF0) | @as(u8, @intCast(c >> 18)),
+        0x80 | @as(u8, @intCast((c >> 12) & 0x3F)),
+        0x80 | @as(u8, @intCast((c >> 6) & 0x3F)),
+        0x80 | @as(u8, @intCast(c & 0x3F)),
+    };
+    return w.writeAll(&b);
+}
+
+// ---- strings, bytes ------------------------------------------------------------------------------------
+
+pub fn printHex(w: &Writer, bytes: []u8, case: std.fmt.Case) Error!void {
+    const charset = switch (case) {
+        .upper => "0123456789ABCDEF",
+        .lower => "0123456789abcdef",
+    };
+    for (bytes) |c| {
+        const pair = [2]u8{ charset[c >> 4], charset[c & 15] };
+        try w.writeAll(&pair);
+    }
+}
+
+pub fn printBase64(w: &Writer, bytes: []u8) Error!void {
+    const charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    return base64From(w, bytes, 0, charset);
+}
+
+fn base64From(w: &Writer, bytes: []u8, i: usize, charset: []u8) Error!void {
+    if (i >= bytes.len) return;
+    const rest = bytes.len - i;
+    const b0: u32 = bytes[i];
+    const b1: u32 = if (rest > 1) bytes[i + 1] else 0;
+    const b2: u32 = if (rest > 2) bytes[i + 2] else 0;
+    const group = (b0 << 16) | (b1 << 8) | b2;
+    const out = [4]u8{
+        charset[(group >> 18) & 63],
+        charset[(group >> 12) & 63],
+        if (rest > 1) charset[(group >> 6) & 63] else '=',
+        if (rest > 2) charset[group & 63] else '=',
+    };
+    try w.writeAll(&out);
+    tail return base64From(w, bytes, i + 3, charset);
+}
+
+/// Prints a double quote, then the bytes escaped according to Zig string literal rules, then a double quote.
+pub fn printStringEscaped(w: &Writer, bytes: []u8) Error!void {
+    try w.writeByte('"');
+    try escapeFrom(w, bytes, 0);
+    try w.writeByte('"');
+}
+
+fn escapeFrom(w: &Writer, bytes: []u8, i: usize) Error!void {
+    if (i >= bytes.len) return;
+    const c = bytes[i];
+    switch (c) {
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        '\\' => try w.writeAll("\\\\"),
+        '"' => try w.writeAll("\\\""),
+        ' ', '!', '#'...'[', ']'...'~' => try w.writeByte(c),
+        else => {
+            const hex = "0123456789abcdef";
+            const out = [4]u8{ '\\', 'x', hex[c >> 4], hex[c & 15] };
+            try w.writeAll(&out);
+        },
+    }
+    tail return escapeFrom(w, bytes, i + 1);
+}
+
+// ---- floats (see std.fmt.float) ------------------------------------------------------------------------
+
+pub fn printFloat(w: &Writer, value: anytype, options: std.fmt.Number) Error!void {
+    _ = value;
+    _ = options;
+    return w.writeAll("(float)");
+}
+
+pub fn printFloatHexOptions(w: &Writer, value: anytype, options: std.fmt.Number) Error!void {
+    _ = value;
+    _ = options;
+    return w.writeAll("(float)");
+}
+
+pub fn printByteSize(w: &Writer, value: u64, comptime units: ByteSizeUnits, options: std.fmt.Options) Error!void {
+    _ = value;
+    _ = units;
+    _ = options;
+    return w.writeAll("(size)");
+}
+
+pub const ByteSizeUnits = enum {
+    /// This formatter represents the number as multiple of 1000 and uses the SI
+    /// measurement units (kB, MB, GB, ...).
+    decimal,
+    /// This formatter represents the number as multiple of 1024 and uses the IEC
+    /// measurement units (KiB, MiB, GiB, ...).
+    binary,
+};

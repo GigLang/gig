@@ -307,6 +307,37 @@ fn scanFrom(comptime Args: type, fmt: []u8, i: usize, auto: usize, pieces: usize
     tail return scanFrom(Args, fmt, p.next, p.next_auto, pieces + 1, used | p.used);
 }
 
+pub const BufPrintError = error{
+    /// The array of `N` bytes was too small for the formatted text.
+    NoSpaceLeft,
+};
+
+/// Formats into an array of `N` bytes. Gig has no mutable output slices, so unlike Zig's `bufPrint(buf, ...)`
+/// the buffer is a result: the array and the number of bytes of it that are the text.
+pub fn bufPrint(comptime N: usize, comptime fmt: []u8, args: anytype) BufPrintError!struct { [N]u8, usize } {
+    const fx = Writer.Fixed(N).init();
+    const w = fx.writer();
+    w.print(fmt, args) catch return error.NoSpaceLeft;
+    return .{ fx.buf, fx.end };
+}
+
+/// Counts the characters needed for format.
+pub fn count(comptime fmt: []u8, args: anytype) u64 {
+    const d = Writer.Discarding.init();
+    const w = d.writer();
+    w.print(fmt, args) catch unreachable;
+    return d.count();
+}
+
+/// Formats into a new block that `allocator` provides. The caller owns the result and releases it with
+/// `allocator.free(u8, move result)`.
+pub fn allocPrint(allocator: Allocator, comptime fmt: []u8, args: anytype) Allocator.Error!unique std.mem.OwnedSlice(u8) {
+    const aw = try Writer.Allocating.init(allocator);
+    const w = aw.writer();
+    w.print(fmt, args) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
 test {
     _ = Writer;
     _ = float;
@@ -322,4 +353,344 @@ test "Placeholder.parse" {
         std.debug.assert(ph.precision.number == 3);
         std.debug.assert(ph.arg == .none);
     }
+}
+
+const expectFmt = std.testing.expectFmt;
+const testing = std.testing;
+
+test "escaped braces" {
+    try expectFmt("escaped: {{foo}}\n", "escaped: {{{{foo}}}}\n", .{});
+    try expectFmt("escaped: {foo}\n", "escaped: {{foo}}\n", .{});
+}
+
+test "int.small" {
+    {
+        const value: u3 = 0b101;
+        try expectFmt("u3: 5\n", "u3: {}\n", .{value});
+    }
+}
+
+test "int.specifier" {
+    {
+        const value: u8 = 'a';
+        try expectFmt("u8: a\n", "u8: {c}\n", .{value});
+    }
+    {
+        const value: u8 = 0b1100;
+        try expectFmt("u8: 0b1100\n", "u8: 0b{b}\n", .{value});
+    }
+    {
+        const value: u16 = 0o1234;
+        try expectFmt("u16: 0o1234\n", "u16: 0o{o}\n", .{value});
+    }
+}
+
+test "optional" {
+    {
+        const value: ?i32 = 1234;
+        try expectFmt("optional: 1234\n", "optional: {?}\n", .{value});
+        try expectFmt("optional: 1234\n", "optional: {?d}\n", .{value});
+        try expectFmt("optional: 4d2\n", "optional: {?x}\n", .{value});
+    }
+    {
+        const value: ?[]u8 = "string";
+        try expectFmt("optional: string\n", "optional: {?s}\n", .{value});
+    }
+    {
+        const value: ?i32 = null;
+        try expectFmt("optional: null\n", "optional: {?}\n", .{value});
+    }
+}
+
+test "error" {
+    {
+        const value: anyerror!i32 = 1234;
+        try expectFmt("error union: 1234\n", "error union: {!}\n", .{value});
+        try expectFmt("error union: 1234\n", "error union: {!d}\n", .{value});
+        try expectFmt("error union: 4d2\n", "error union: {!x}\n", .{value});
+    }
+    {
+        const value: anyerror![]u8 = "string";
+        try expectFmt("error union: string\n", "error union: {!s}\n", .{value});
+    }
+    {
+        const value: anyerror!i32 = error.InvalidChar;
+        try expectFmt("error union: error.InvalidChar\n", "error union: {!}\n", .{value});
+    }
+}
+
+test "int.padded" {
+    try expectFmt("u8: '   1'", "u8: '{:4}'", .{@as(u8, 1)});
+    try expectFmt("u8: '1000'", "u8: '{:0<4}'", .{@as(u8, 1)});
+    try expectFmt("u8: '0001'", "u8: '{:0>4}'", .{@as(u8, 1)});
+    try expectFmt("u8: '0100'", "u8: '{:0^4}'", .{@as(u8, 1)});
+    try expectFmt("i8: '-1  '", "i8: '{:<4}'", .{@as(i8, -1)});
+    try expectFmt("i8: '  -1'", "i8: '{:>4}'", .{@as(i8, -1)});
+    try expectFmt("i8: ' -1 '", "i8: '{:^4}'", .{@as(i8, -1)});
+    try expectFmt("i16: '-1234'", "i16: '{:4}'", .{@as(i16, -1234)});
+    try expectFmt("i16: '+1234'", "i16: '{:4}'", .{@as(i16, 1234)});
+    try expectFmt("i16: '-12345'", "i16: '{:4}'", .{@as(i16, -12345)});
+    try expectFmt("i16: '+12345'", "i16: '{:4}'", .{@as(i16, 12345)});
+    try expectFmt("u16: '12345'", "u16: '{:4}'", .{@as(u16, 12345)});
+}
+
+test "buffer" {
+    const fx = Writer.Fixed(32).init();
+    const w = fx.writer();
+    try w.printValue("", .{}, 1234, default_max_depth);
+    try testing.expectEqualStrings("1234", fx.buffered());
+
+    fx.reset();
+    try w.printValue("c", .{}, 'a', default_max_depth);
+    try testing.expectEqualStrings("a", fx.buffered());
+
+    fx.reset();
+    try w.printValue("b", .{}, 0b1100, default_max_depth);
+    try testing.expectEqualStrings("1100", fx.buffered());
+}
+
+test "array" {
+    const value: [3]u8 = "abc".*;
+    try expectFmt("array: abc\n", "array: {s}\n", .{value});
+    try expectFmt("array: 616263\n", "array: {x}\n", .{value});
+    try expectFmt("array: { 97, 98, 99 }\n", "array: {any}\n", .{value});
+    try expectFmt("array: abc\n", "array: {s}\n", .{&value});
+    try expectFmt("array: 616263\n", "array: {x}\n", .{&value});
+    try expectFmt("array: { 97, 98, 99 }\n", "array: {any}\n", .{&value});
+    try expectFmt("array: abc\n", "array: {s}\n", .{value[0..]});
+    try expectFmt("array: { 97, 98, 99 }\n", "array: {any}\n", .{value[0..]});
+}
+
+const S1 = struct {
+    x: u8,
+};
+
+const S2 = struct {
+    x: u8,
+
+    pub fn format(s: S2, writer: &Writer) Writer.Error!void {
+        try writer.print("S2({})", .{s.x});
+    }
+};
+
+test "slice" {
+    {
+        const value: []u8 = "abc";
+        try expectFmt("slice: abc\n", "slice: {s}\n", .{value});
+        try expectFmt("slice: 616263\n", "slice: {x}\n", .{value});
+        try expectFmt("slice: { 97, 98, 99 }\n", "slice: {any}\n", .{value});
+    }
+    {
+        const null_term_slice: [:0]u8 = "\x00hello\x00";
+        try expectFmt("buf: \x00hello\x00\n", "buf: {s}\n", .{null_term_slice});
+    }
+
+    try expectFmt("buf: Test\n Other text", "buf: {s}\n Other text", .{"Test"});
+
+    {
+        const int_slice = [_]u32{ 1, 4096, 391891, 1111111111 };
+        const input: []u32 = &int_slice;
+        try expectFmt("int: { 1, 4096, 391891, 1111111111 }", "int: {any}", .{input});
+    }
+    {
+        const struct_slice: []S1 = &[_]S1{ S1{ .x = 8 }, S1{ .x = 42 } };
+        try expectFmt("slice: { .{ .x = 8 }, .{ .x = 42 } }", "slice: {any}", .{struct_slice});
+    }
+    {
+        const struct_slice: []S2 = &[_]S2{ S2{ .x = 8 }, S2{ .x = 42 } };
+        try expectFmt("slice: { .{ .x = 8 }, .{ .x = 42 } }", "slice: {any}", .{struct_slice});
+    }
+}
+
+test "struct" {
+    {
+        const Struct = struct {
+            field: u8,
+        };
+        const value = Struct{ .field = 42 };
+        try expectFmt("struct: .{ .field = 42 }\n", "struct: {}\n", .{value});
+        try expectFmt("struct: .{ .field = 42 }\n", "struct: {}\n", .{&value});
+    }
+    {
+        const Struct = struct {
+            a: u0,
+            b: u1,
+        };
+        const value = Struct{ .a = 0, .b = 1 };
+        try expectFmt("struct: .{ .a = 0, .b = 1 }\n", "struct: {}\n", .{value});
+    }
+
+    const S = struct {
+        a: u32,
+        b: anyerror,
+    };
+
+    const inst = S{
+        .a = 456,
+        .b = error.Unused,
+    };
+
+    try expectFmt(".{ .a = 456, .b = error.Unused }", "{}", .{inst});
+    // Tuples
+    try expectFmt(".{ }", "{}", .{.{}});
+    try expectFmt(".{ -1 }", "{}", .{.{-1}});
+    try expectFmt(".{ -1, 42, 25000 }", "{}", .{.{ -1, 42, 25000 }});
+}
+
+test "enum" {
+    const Enum = enum {
+        One,
+        Two,
+    };
+    const value = Enum.Two;
+    try expectFmt("enum: .Two\n", "enum: {}\n", .{value});
+    try expectFmt("enum: .Two\n", "enum: {}\n", .{&value});
+    try expectFmt("enum: .One\n", "enum: {}\n", .{Enum.One});
+    try expectFmt("enum: .Two\n", "enum: {}\n", .{Enum.Two});
+
+    const E = enum {
+        One,
+        Two,
+        Three,
+    };
+
+    const inst = E.Two;
+
+    try expectFmt(".Two", "{}", .{inst});
+}
+
+test "non-exhaustive enum" {
+    const Enum = enum(u16) {
+        One = 0x000f,
+        Two = 0xbeef,
+        _,
+    };
+    try expectFmt("enum: .One\n", "enum: {}\n", .{Enum.One});
+    try expectFmt("enum: .Two\n", "enum: {}\n", .{Enum.Two});
+    try expectFmt("enum: @fromBackingInt(4660)\n", "enum: {}\n", .{@as(Enum, @fromBackingInt(@intCast(0x1234)))});
+    try expectFmt("enum: f\n", "enum: {x}\n", .{Enum.One});
+    try expectFmt("enum: beef\n", "enum: {x}\n", .{Enum.Two});
+    try expectFmt("enum: BEEF\n", "enum: {X}\n", .{Enum.Two});
+    try expectFmt("enum: 1234\n", "enum: {x}\n", .{@as(Enum, @fromBackingInt(@intCast(0x1234)))});
+
+    try expectFmt("enum: 15\n", "enum: {d}\n", .{Enum.One});
+    try expectFmt("enum: 48879\n", "enum: {d}\n", .{Enum.Two});
+    try expectFmt("enum: 4660\n", "enum: {d}\n", .{@as(Enum, @fromBackingInt(@intCast(0x1234)))});
+}
+
+test "union" {
+    const TU = union(enum) {
+        float: f32,
+        int: u32,
+    };
+
+    const tu_inst: TU = .{ .int = 123 };
+    try expectFmt(".{ .int = 123 }", "{}", .{tu_inst});
+}
+
+test "struct.zero-size" {
+    const A = struct {
+        fn foo() void {}
+    };
+    const B = struct {
+        a: A,
+        c: i32,
+    };
+
+    const a = A{};
+    const b = B{ .a = a, .c = 0 };
+
+    try expectFmt(".{ .a = .{ }, .c = 0 }", "{}", .{b});
+}
+
+test "positional" {
+    try expectFmt("2 1 0", "{2} {1} {0}", .{ @as(usize, 0), @as(usize, 1), @as(usize, 2) });
+    try expectFmt("2 1 0", "{2} {1} {}", .{ @as(usize, 0), @as(usize, 1), @as(usize, 2) });
+    try expectFmt("0 0", "{0} {0}", .{@as(usize, 0)});
+    try expectFmt("0 1", "{} {1}", .{ @as(usize, 0), @as(usize, 1) });
+    try expectFmt("1 0 0 1", "{1} {} {0} {}", .{ @as(usize, 0), @as(usize, 1) });
+}
+
+test "enum-literal" {
+    try expectFmt(".hello_world", "{}", .{.hello_world});
+    try expectFmt("hello_world", "{t}", .{.hello_world});
+}
+
+test "padding" {
+    try expectFmt("Simple", "{s}", .{"Simple"});
+    try expectFmt("      1234", "{:10}", .{1234});
+    try expectFmt("      1234", "{:>10}", .{1234});
+    try expectFmt("======1234", "{:=>10}", .{1234});
+    try expectFmt("1234======", "{:=<10}", .{1234});
+    try expectFmt("   1234   ", "{:^10}", .{1234});
+    try expectFmt("===1234===", "{:=^10}", .{1234});
+    try expectFmt("====a", "{c:=>5}", .{'a'});
+    try expectFmt("==a==", "{c:=^5}", .{'a'});
+    try expectFmt("a====", "{c:=<5}", .{'a'});
+}
+
+test "padding.zero" {
+    try expectFmt("zero-pad: '0042'", "zero-pad: '{:04}'", .{42});
+    try expectFmt("std-pad: '        42'", "std-pad: '{:10}'", .{42});
+    try expectFmt("std-pad-1: '001'", "std-pad-1: '{:0>3}'", .{1});
+    try expectFmt("std-pad-2: '911'", "std-pad-2: '{:1<03}'", .{9});
+    try expectFmt("std-pad-3: '  1'", "std-pad-3: '{:>03}'", .{1});
+    try expectFmt("center-pad: '515'", "center-pad: '{:5^03}'", .{1});
+}
+
+test "null" {
+    const inst = null;
+    try expectFmt("null", "{}", .{inst});
+}
+
+test "type" {
+    try expectFmt("u8", "{}", .{u8});
+    try expectFmt("?f32", "{}", .{?f32});
+    try expectFmt("[]u8", "{}", .{[]u8});
+}
+
+test "named arguments" {
+    try expectFmt("hello world!", "{s} world{c}", .{ "hello", '!' });
+    try expectFmt("hello world!", "{[greeting]s} world{[punctuation]c}", .{ .punctuation = '!', .greeting = "hello" });
+    try expectFmt("hello world!", "{[1]s} world{[0]c}", .{ '!', "hello" });
+}
+
+test "runtime width specifier" {
+    const width: usize = 9;
+    try expectFmt("~~12345~~", "{d:~^[1]}", .{ 12345, width });
+    try expectFmt("~~12345~~", "{d:~^[width]}", .{ .string = 12345, .width = width });
+    try expectFmt("    12345", "{d:[1]}", .{ 12345, width });
+    try expectFmt("42     12345", "{d} {d:[2]}", .{ 42, 12345, width });
+}
+
+const R = union(enum) {
+    Leaf: i32,
+    Branch: struct { left: &R, right: &R },
+
+    pub fn format(self: R, writer: &Writer) Writer.Error!void {
+        return switch (self) {
+            .Leaf => |n| writer.print("Leaf({})", .{n}),
+            .Branch => |b| writer.print("Branch({f}, {f})", .{ b.left, b.right }),
+        };
+    }
+};
+
+test "recursive format function" {
+    const leaf: R = .{ .Leaf = 1 };
+    try expectFmt("Leaf(1)\n", "{f}\n", .{&leaf});
+    const leaf2: R = .{ .Leaf = 2 };
+    const tree: R = .{ .Branch = .{ .left = &leaf, .right = &leaf2 } };
+    try expectFmt("Branch(Leaf(1), Leaf(2))", "{f}", .{tree});
+}
+
+test "wide integers" {
+    try expectFmt("340282366920938463463374607431768211455", "{}", .{@as(u128, 0xffffffffffffffffffffffffffffffff)});
+    try expectFmt("-170141183460469231731687303715884105728", "{}", .{@as(i128, -0x80000000000000000000000000000000)});
+    try expectFmt("ffffffffffffffffffffffffffffffff", "{x}", .{@as(u128, 0xffffffffffffffffffffffffffffffff)});
+    try expectFmt("18446744073709551616", "{d}", .{@as(u65, 1) << 64});
+    try expectFmt("-9223372036854775808", "{}", .{@as(i64, -0x8000000000000000)});
+    try expectFmt("18446744073709551615", "{}", .{@as(u64, 0xffffffffffffffff)});
+    try expectFmt("1111", "{b}", .{@as(u4, 15)});
+    try expectFmt("0", "{}", .{@as(u0, 0)});
+    try expectFmt("0", "{}", .{@as(u128, 0)});
 }
