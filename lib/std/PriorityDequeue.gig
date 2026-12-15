@@ -1,0 +1,655 @@
+//! Double-ended priority queue (a min-max heap): the minimum and the maximum can both be peeked and popped in
+//! O(log n). Mirrors Zig's `std.PriorityDequeue`.
+//!
+//! `compareFn` returns `Order.lt` when its second argument is before its third, `Order.eq` when they are
+//! of equal priority, `Order.gt` when the third is before the second. `popMin` returns the element that
+//! compares lowest, `popMax` the highest.
+//!
+//! Differences from Zig: see `PriorityQueue`: a `unique` handle owning its buffer and allocator
+//! (`init(allocator, context)`, `deinit` runs when it dies); operations consume it and return it
+//! (`Error!unique Self` when they may allocate); `popMin`/`popMax`/`popIndex` return `.{ queue, item }`;
+//! `peekMin`, `peekMax`, `count`, `capacity` and `iterator().next(&queue)` borrow it.
+
+const mem = @import("mem.gig");
+const math = @import("math.gig");
+const RawList = @import("RawList.gig").RawList;
+const std = @import("std.gig");
+
+const Order = math.Order;
+
+pub fn PriorityDequeue(comptime T: type, comptime Context: type, comptime compareFn: fn (context: Context, a: T, b: T) Order) type {
+    return struct {
+        alloc: mem.Allocator,
+        ptr: ?[*]raw T,
+        len: usize,
+        cap: usize,
+        // WALL: a `void` field makes `with` crash the x86_64 backend (`store: (none)`), so the context
+        // is held in a struct that also has a byte.
+        ctx: Held,
+
+        const Self = @This();
+        const Held = struct { value: Context, pad: u8 };
+        const Raw = RawList(T);
+
+        pub const Error = mem.Allocator.Error;
+
+        /// A queue containing no elements.
+        pub fn init(allocator: mem.Allocator, context: Context) unique Self {
+            return .{ .alloc = allocator, .ptr = null, .len = 0, .cap = 0, .ctx = .{ .value = context, .pad = 0 } };
+        }
+
+        /// Free memory used by the queue.
+        pub fn deinit(self: unique Self) void {
+            unsafe {
+                if (self.ptr) |p| {
+                    if (self.cap > 0) self.alloc.vtable.freeBytes(self.alloc.ptr, @ptrCast(p), Raw.bytesOf(self.cap));
+                }
+            }
+        }
+
+        fn adopt(q: unique Self, r: Raw) unique Self {
+            return with(move q, .{ .ptr = r.ptr, .len = r.len, .cap = r.cap });
+        }
+
+        // ---- inserting ------------------------------------------------------------------------------
+
+        /// Insert a new element, maintaining priority.
+        pub fn push(self: unique Self, elem: T) Error!unique Self {
+            const room = try self.ensureUnusedCapacity(1);
+            return pushUnchecked(move room, elem);
+        }
+
+        /// Add each element in `elems` to the queue.
+        pub fn pushSlice(self: unique Self, elems: []T) Error!unique Self {
+            const room = try self.ensureUnusedCapacity(elems.len);
+            return pushEach(move room, elems, 0);
+        }
+
+        fn pushEach(q: unique Self, elems: []T, i: usize) unique Self {
+            if (i >= elems.len) return q;
+            const q2 = pushUnchecked(move q, elems[i]);
+            tail return pushEach(move q2, elems, i + 1);
+        }
+
+        /// Adds `elem`; there must be room.
+        fn pushUnchecked(q: unique Self, elem: T) unique Self {
+            unsafe {
+                const p = q.ptr.?;
+                p[q.len] = elem;
+                if (q.len > 0) {
+                    const min_layer = isMinLayer(q.len);
+                    const parent_index = parentIndex(q.len);
+                    const parent = p[parent_index];
+                    const order = compareFn(q.ctx.value, elem, parent);
+                    if ((min_layer and order == .gt) or (!min_layer and order == .lt)) {
+                        // swap the item with its parent: it is on the "wrong" layer
+                        p[parent_index] = elem;
+                        p[q.len] = parent;
+                        doSiftUp(&q, p, parent_index, if (min_layer) .gt else .lt);
+                    } else {
+                        doSiftUp(&q, p, q.len, if (min_layer) .lt else .gt);
+                    }
+                }
+            }
+            const n = q.len + 1;
+            return with(move q, .{ .len = n });
+        }
+
+        /// In a min-max heap the first element is on a min layer, the next two on a max layer, the next four
+        /// on a min layer, and so on.
+        fn isMinLayer(index: usize) bool {
+            return (@clz(index +% 1) & 1) == 1;
+        }
+
+        fn parentIndex(index: usize) usize {
+            return (index - 1) >> 1;
+        }
+
+        fn grandparentIndex(index: usize) usize {
+            return parentIndex(parentIndex(index));
+        }
+
+        fn firstChildIndex(index: usize) usize {
+            return (index << 1) + 1;
+        }
+
+        fn firstGrandchildIndex(index: usize) usize {
+            return firstChildIndex(firstChildIndex(index));
+        }
+
+        unsafe fn doSiftUp(q: &Self, p: [*]raw T, child_index: usize, target_order: Order) void {
+            if (child_index <= 2) return;
+            const grandparent_index = grandparentIndex(child_index);
+            const child = p[child_index];
+            const grandparent = p[grandparent_index];
+            // if the grandparent is already better or equal, we have gone as far as we need to
+            if (compareFn(q.ctx.value, child, grandparent) != target_order) return;
+            p[grandparent_index] = child;
+            p[child_index] = grandparent;
+            tail return doSiftUp(q, p, grandparent_index, target_order);
+        }
+
+        // ---- looking ----------------------------------------------------------------------------------
+
+        /// The element with the lowest priority value (next `popMin`), or `null` if empty.
+        pub fn peekMin(self: &Self) ?T {
+            if (self.len == 0) return null;
+            return unsafe blk: {
+                break :blk self.ptr.?[0];
+            };
+        }
+
+        /// The element with the highest priority value (next `popMax`), or `null` if empty.
+        pub fn peekMax(self: &Self) ?T {
+            const i = self.maxIndex() orelse return null;
+            return unsafe blk: {
+                break :blk self.ptr.?[i];
+            };
+        }
+
+        fn maxIndex(self: &Self) ?usize {
+            if (self.len == 0) return null;
+            if (self.len == 1) return 0;
+            if (self.len == 2) return 1;
+            return unsafe blk: {
+                break :blk bestAtIndices(self, self.ptr.?, 1, 2, .gt).index;
+            };
+        }
+
+        // ---- removing -------------------------------------------------------------------------------
+
+        /// Remove and return the minimum element, or `null` if empty.
+        pub fn popMin(self: unique Self) struct { unique Self, ?T } {
+            if (self.len == 0) return .{ move self, null };
+            const q, const item = self.popIndex(0);
+            return .{ move q, item };
+        }
+
+        /// Remove and return the maximum element, or `null` if empty.
+        pub fn popMax(self: unique Self) struct { unique Self, ?T } {
+            const i = self.maxIndex() orelse return .{ move self, null };
+            const q, const item = self.popIndex(i);
+            return .{ move q, item };
+        }
+
+        /// Remove and return the element at `index` (indices are in the order of the heap array, not sorted).
+        pub fn popIndex(self: unique Self, index: usize) struct { unique Self, T } {
+            if (index >= self.len) @panic("PriorityDequeue.popIndex: index out of bounds");
+            const n = self.len - 1;
+            const item = unsafe blk: {
+                const p = self.ptr.?;
+                const taken = p[index];
+                p[index] = p[n];
+                break :blk taken;
+            };
+            const q = with(move self, .{ .len = n });
+            unsafe {
+                siftDown(&q, q.ptr.?, n, index);
+            }
+            return .{ move q, item };
+        }
+
+        unsafe fn siftDown(q: &Self, p: [*]raw T, n: usize, index: usize) void {
+            if (isMinLayer(index)) {
+                doSiftDown(q, p, n, index, .lt);
+            } else {
+                doSiftDown(q, p, n, index, .gt);
+            }
+        }
+
+        unsafe fn doSiftDown(q: &Self, p: [*]raw T, n: usize, index: usize, target_order: Order) void {
+            const first_grandchild_index = firstGrandchildIndex(index);
+            const last_grandchild_index = first_grandchild_index + 3;
+            const elem = p[index];
+            if (last_grandchild_index < n) {
+                // all four grandchildren exist
+                const index2 = first_grandchild_index + 1;
+                const index3 = index2 + 1;
+                const best_left = bestAtIndices(q, p, first_grandchild_index, index2, target_order);
+                const best_right = bestAtIndices(q, p, index3, last_grandchild_index, target_order);
+                const best_grandchild = bestItem(q, best_left, best_right, target_order);
+                // if the item is better than or equal to its best grandchild, we are done
+                if (compareFn(q.ctx.value, best_grandchild.item, elem) != target_order) return;
+                p[best_grandchild.index] = elem;
+                p[index] = best_grandchild.item;
+                // we might need to swap the element with its parent
+                swapIfParentIsBetter(q, p, elem, best_grandchild.index, target_order);
+                // if we are now in the last layer, we are done
+                if (best_grandchild.index >= (n >> 1)) return;
+                tail return doSiftDown(q, p, n, best_grandchild.index, target_order);
+            }
+            // the children or grandchildren are the last layer
+            const first_child_index = firstChildIndex(index);
+            if (first_child_index >= n) return;
+            const best = bestDescendent(q, p, n, first_child_index, first_grandchild_index, target_order);
+            if (compareFn(q.ctx.value, best.item, elem) != target_order) return;
+            p[best.index] = elem;
+            p[index] = best.item;
+            // if we didn't swap a grandchild, we are done
+            if (best.index < first_grandchild_index) return;
+            swapIfParentIsBetter(q, p, elem, best.index, target_order);
+        }
+
+        unsafe fn swapIfParentIsBetter(q: &Self, p: [*]raw T, child: T, child_index: usize, target_order: Order) void {
+            const parent_index = parentIndex(child_index);
+            const parent = p[parent_index];
+            if (compareFn(q.ctx.value, parent, child) == target_order) {
+                p[parent_index] = child;
+                p[child_index] = parent;
+            }
+        }
+
+        const ItemAndIndex = struct {
+            item: T,
+            index: usize,
+        };
+
+        unsafe fn bestItem(q: &Self, item1: ItemAndIndex, item2: ItemAndIndex, target_order: Order) ItemAndIndex {
+            if (compareFn(q.ctx.value, item1.item, item2.item) == target_order) return item1;
+            return item2;
+        }
+
+        unsafe fn bestAtIndices(q: &Self, p: [*]raw T, index1: usize, index2: usize, target_order: Order) ItemAndIndex {
+            const item1: ItemAndIndex = .{ .item = p[index1], .index = index1 };
+            const item2: ItemAndIndex = .{ .item = p[index2], .index = index2 };
+            return bestItem(q, item1, item2, target_order);
+        }
+
+        unsafe fn bestDescendent(q: &Self, p: [*]raw T, n: usize, first_child_index: usize, first_grandchild_index: usize, target_order: Order) ItemAndIndex {
+            const second_child_index = first_child_index + 1;
+            if (first_grandchild_index >= n) {
+                // no grandchildren, find the best child (the second may not exist)
+                if (second_child_index >= n) return .{ .item = p[first_child_index], .index = first_child_index };
+                return bestAtIndices(q, p, first_child_index, second_child_index, target_order);
+            }
+            const second_grandchild_index = first_grandchild_index + 1;
+            if (second_grandchild_index >= n) {
+                // one grandchild, so there is a second child: compare the first grandchild and the second child
+                return bestAtIndices(q, p, first_grandchild_index, second_child_index, target_order);
+            }
+            const best_left_grandchild_index = bestAtIndices(q, p, first_grandchild_index, second_grandchild_index, target_order).index;
+            const third_grandchild_index = second_grandchild_index + 1;
+            if (third_grandchild_index >= n) {
+                // two grandchildren, and we know the best: compare it to the second child
+                return bestAtIndices(q, p, best_left_grandchild_index, second_child_index, target_order);
+            }
+            // three grandchildren: compare the best of the first two with the third
+            return bestAtIndices(q, p, best_left_grandchild_index, third_grandchild_index, target_order);
+        }
+
+        // ---- size and capacity ----------------------------------------------------------------------
+
+        pub fn count(self: &Self) usize {
+            return self.len;
+        }
+
+        pub fn capacity(self: &Self) usize {
+            return self.cap;
+        }
+
+        /// The queue takes ownership of `slice` (allocated from `allocator`) and makes it a heap.
+        pub fn fromOwnedSlice(allocator: mem.Allocator, slice: unique mem.OwnedSlice(T), context: Context) unique Self {
+            if (slice.len == 0) {
+                allocator.free(T, move slice);
+                return init(allocator, context);
+            }
+            const n = slice.len;
+            const q: unique Self = .{ .alloc = allocator, .ptr = slice.ptr, .len = n, .cap = n, .ctx = .{ .value = context, .pad = 0 } };
+            if (n <= 1) return q;
+            return heapify(move q, (n >> 1) - 1);
+        }
+
+        /// Sifts down `half`, `half - 1`, ... 0.
+        fn heapify(q: unique Self, i: usize) unique Self {
+            unsafe {
+                siftDown(&q, q.ptr.?, q.len, i);
+            }
+            if (i == 0) return q;
+            tail return heapify(move q, i - 1);
+        }
+
+        pub fn ensureTotalCapacity(self: unique Self, new_capacity: usize) Error!unique Self {
+            const r = try Raw.of(self.alloc, self.ptr, self.len, self.cap).ensureTotalCapacity(new_capacity);
+            return adopt(move self, r);
+        }
+
+        pub fn ensureUnusedCapacity(self: unique Self, additional_count: usize) Error!unique Self {
+            return self.ensureTotalCapacity(self.len + additional_count);
+        }
+
+        /// Reduce allocated capacity to `new_len` (at least the number of elements).
+        pub fn shrinkAndFree(self: unique Self, new_len: usize) unique Self {
+            if (new_len > self.cap) @panic("PriorityDequeue.shrinkAndFree: capacity grows");
+            if (new_len < self.len) @panic("PriorityDequeue.shrinkAndFree: cannot shrink below the length");
+            const r = Raw.of(self.alloc, self.ptr, self.len, self.cap).shrinkAndFree(new_len);
+            return adopt(move self, r);
+        }
+
+        pub fn clearRetainingCapacity(self: unique Self) unique Self {
+            return with(move self, .{ .len = 0 });
+        }
+
+        pub fn clearAndFree(self: unique Self) unique Self {
+            const r = Raw.of(self.alloc, self.ptr, self.len, self.cap).clearAndFree();
+            return adopt(move self, r);
+        }
+
+        /// Replace an element (the first that compares `.eq` to `elem`) with `new_elem`, maintaining priority.
+        /// `error.ElementNotFound` if there is none (the queue is consumed).
+        pub fn update(self: unique Self, elem: T, new_elem: T) error{ElementNotFound}!unique Self {
+            const old_index = findEq(&self, elem, 0) orelse return error.ElementNotFound;
+            const q, _ = self.popIndex(old_index);
+            return pushUnchecked(move q, new_elem);
+        }
+
+        fn findEq(q: &Self, elem: T, i: usize) ?usize {
+            if (i >= q.len) return null;
+            const item = unsafe blk: {
+                break :blk q.ptr.?[i];
+            };
+            if (compareFn(q.ctx.value, item, elem) == .eq) return i;
+            tail return findEq(q, elem, i + 1);
+        }
+
+        /// The elements in heap order (not sorted).
+        pub fn items(self: &Self) []T {
+            return unsafe blk: {
+                const p = self.ptr orelse break :blk &.{};
+                const ro: [*]raw const T = p;
+                break :blk ro[0..self.len];
+            };
+        }
+
+        /// Walks the queue without consuming it, in `items()` order. Invalid after the queue changes.
+        pub const Iterator = struct {
+            index: usize,
+
+            pub fn next(it: Iterator, queue: &Self) struct { Iterator, ?T } {
+                if (it.index >= queue.len) return .{ it, null };
+                const v = unsafe blk: {
+                    break :blk queue.ptr.?[it.index];
+                };
+                return .{ .{ .index = it.index + 1 }, v };
+            }
+
+            pub fn reset(it: Iterator) Iterator {
+                _ = it;
+                return .{ .index = 0 };
+            }
+        };
+
+        pub fn iterator(self: &Self) Iterator {
+            _ = self;
+            return .{ .index = 0 };
+        }
+    };
+}
+
+fn lessThanComparison(context: void, a: u32, b: u32) Order {
+    _ = context;
+    return math.order(a, b);
+}
+
+const MinHeap = PriorityDequeue(u32, void, lessThanComparison);
+
+fn pushAll(q: unique MinHeap, elems: []u32, i: usize) !unique MinHeap {
+    if (i >= elems.len) return q;
+    const q2 = try q.push(elems[i]);
+    tail return pushAll(move q2, elems, i + 1);
+}
+
+fn expectPopsMin(q: unique MinHeap, expected: []u32, i: usize) !void {
+    if (i >= expected.len) {
+        const rest, const none = q.popMin();
+        try std.testing.expectEqual(@as(?u32, null), none);
+        rest.deinit();
+        return;
+    }
+    const q2, const got = q.popMin();
+    try std.testing.expectEqual(@as(?u32, expected[i]), got);
+    tail return expectPopsMin(move q2, expected, i + 1);
+}
+
+fn expectPopsMax(q: unique MinHeap, expected: []u32, i: usize) !void {
+    if (i >= expected.len) {
+        const rest, const none = q.popMax();
+        try std.testing.expectEqual(@as(?u32, null), none);
+        rest.deinit();
+        return;
+    }
+    const q2, const got = q.popMax();
+    try std.testing.expectEqual(@as(?u32, expected[i]), got);
+    tail return expectPopsMax(move q2, expected, i + 1);
+}
+
+const odd_items = [_]u32{ 15, 7, 21, 14, 13, 22, 12, 6, 7, 25, 5, 24, 11, 16, 15, 24, 2, 1 };
+const sorted_asc = [_]u32{ 1, 2, 5, 6, 7, 7, 11, 12, 13, 14, 15, 15, 16, 21, 22, 24, 24, 25 };
+const sorted_desc = [_]u32{ 25, 24, 24, 22, 21, 16, 15, 15, 14, 13, 12, 11, 7, 7, 6, 5, 2, 1 };
+
+test "PriorityDequeue: push and pop min in min heap" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 54, 12, 7, 23, 25, 13 }, 0);
+    try expectPopsMin(move q, &.{ 7, 12, 13, 23, 25, 54 }, 0);
+}
+
+const S = struct { size: u32 };
+
+fn orderS(context: void, a: S, b: S) Order {
+    _ = context;
+    return math.order(a.size, b.size);
+}
+
+test "PriorityDequeue: push and pop min structs" {
+    const SQueue = PriorityDequeue(S, void, orderS);
+    const q0 = SQueue.init(std.testing.allocator, {});
+    const q1 = try q0.push(.{ .size = 54 });
+    const q2 = try q1.push(.{ .size = 12 });
+    const q3 = try q2.push(.{ .size = 7 });
+    const q4 = try q3.push(.{ .size = 23 });
+    const q5 = try q4.push(.{ .size = 25 });
+    const q6 = try q5.push(.{ .size = 13 });
+    const q7, const a = q6.popMin();
+    const q8, const b = q7.popMin();
+    const q9, const c = q8.popMax();
+    try std.testing.expectEqual(@as(u32, 7), a.?.size);
+    try std.testing.expectEqual(@as(u32, 12), b.?.size);
+    try std.testing.expectEqual(@as(u32, 54), c.?.size);
+    q9.deinit();
+}
+
+test "PriorityDequeue: push and pop max in min heap" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 54, 12, 7, 23, 25, 13 }, 0);
+    try expectPopsMax(move q, &.{ 54, 25, 23, 13, 12, 7 }, 0);
+}
+
+test "PriorityDequeue: push and pop same min in min heap" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 1, 1, 2, 2, 1, 1 }, 0);
+    try expectPopsMin(move q, &.{ 1, 1, 1, 1, 2, 2 }, 0);
+}
+
+test "PriorityDequeue: push and pop same max in min heap" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 1, 1, 2, 2, 1, 1 }, 0);
+    try expectPopsMax(move q, &.{ 2, 2, 1, 1, 1, 1 }, 0);
+}
+
+test "PriorityDequeue: pop empty in min heap" {
+    const q = MinHeap.init(std.testing.allocator, {});
+    const q1, const a = q.popMin();
+    const q2, const b = q1.popMax();
+    try std.testing.expect(a == null and b == null);
+    q2.deinit();
+}
+
+test "PriorityDequeue: edge case 3 elements" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 9, 3, 2 }, 0);
+    try expectPopsMin(move q, &.{ 2, 3, 9 }, 0);
+    const q2 = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 9, 3, 2 }, 0);
+    try expectPopsMax(move q2, &.{ 9, 3, 2 }, 0);
+}
+
+test "PriorityDequeue: peekMin and peekMax" {
+    const q0 = MinHeap.init(std.testing.allocator, {});
+    try std.testing.expect(q0.peekMin() == null);
+    try std.testing.expect(q0.peekMax() == null);
+    const q1 = try pushAll(move q0, &.{ 9, 3, 2 }, 0);
+    try std.testing.expectEqual(@as(u32, 2), q1.peekMin().?);
+    try std.testing.expectEqual(@as(u32, 2), q1.peekMin().?);
+    try std.testing.expectEqual(@as(u32, 9), q1.peekMax().?);
+    try std.testing.expectEqual(@as(u32, 9), q1.peekMax().?);
+    q1.deinit();
+}
+
+test "PriorityDequeue: sift up with odd indices" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &odd_items, 0);
+    const q2 = try pushAll(MinHeap.init(std.testing.allocator, {}), &odd_items, 0);
+    try expectPopsMin(move q, &sorted_asc, 0);
+    try expectPopsMax(move q2, &sorted_desc, 0);
+}
+
+test "PriorityDequeue: pushSlice in min heap" {
+    const q = try MinHeap.init(std.testing.allocator, {}).pushSlice(&odd_items);
+    const q2 = try MinHeap.init(std.testing.allocator, {}).pushSlice(&odd_items);
+    try expectPopsMin(move q, &sorted_asc, 0);
+    try expectPopsMax(move q2, &sorted_desc, 0);
+}
+
+fn fillFrom(s: unique mem.OwnedSlice(u32), src: []u32, i: usize) unique mem.OwnedSlice(u32) {
+    if (i >= src.len) return s;
+    const s2 = s.set(i, src[i]);
+    tail return fillFrom(move s2, src, i + 1);
+}
+
+test "PriorityDequeue: fromOwnedSlice trivial cases" {
+    const a = std.testing.allocator;
+    const empty = try a.alloc(u32, 0, 0);
+    const q0 = MinHeap.fromOwnedSlice(a, move empty, {});
+    try std.testing.expectEqual(@as(usize, 0), q0.count());
+    const q0b, const none = q0.popMin();
+    try std.testing.expect(none == null);
+    q0b.deinit();
+
+    const one = try a.alloc(u32, 1, 1);
+    const q1 = MinHeap.fromOwnedSlice(a, move one, {});
+    try std.testing.expectEqual(@as(usize, 1), q1.count());
+    const q1b, const v = q1.popMin();
+    try std.testing.expectEqual(@as(?u32, 1), v);
+    const q1c, const none2 = q1b.popMin();
+    try std.testing.expect(none2 == null);
+    q1c.deinit();
+}
+
+test "PriorityDequeue: fromOwnedSlice" {
+    const a = std.testing.allocator;
+    const buf = try a.alloc(u32, odd_items.len, 0);
+    const filled = fillFrom(move buf, &odd_items, 0);
+    const q = MinHeap.fromOwnedSlice(a, move filled, {});
+    try expectPopsMin(move q, &sorted_asc, 0);
+    const buf2 = try a.alloc(u32, odd_items.len, 0);
+    const filled2 = fillFrom(move buf2, &odd_items, 0);
+    const q2 = MinHeap.fromOwnedSlice(a, move filled2, {});
+    try expectPopsMax(move q2, &sorted_desc, 0);
+}
+
+test "PriorityDequeue: update" {
+    const q0 = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 55, 44, 11 }, 0);
+    const q1 = try q0.update(55, 5);
+    const q2 = try q1.update(44, 4);
+    const q3 = try q2.update(11, 1);
+    try expectPopsMin(move q3, &.{ 1, 4, 5 }, 0);
+}
+
+test "PriorityDequeue: update same element and popMax" {
+    const q0 = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 1, 1, 2, 2 }, 0);
+    const q1 = try q0.update(1, 5);
+    const q2 = try q1.update(2, 4);
+    try expectPopsMax(move q2, &.{ 5, 4, 2, 1 }, 0);
+}
+
+test "PriorityDequeue: update after pop" {
+    const q0 = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{1}, 0);
+    const q1, const v = q0.popMin();
+    try std.testing.expectEqual(@as(?u32, 1), v);
+    try std.testing.expectError(error.ElementNotFound, q1.update(1, 1));
+}
+
+fn iterSum(q: &MinHeap, it: MinHeap.Iterator, sum: u32, n: u32) struct { u32, u32 } {
+    const it2, const v = it.next(q);
+    const e = v orelse return .{ sum, n };
+    tail return iterSum(q, it2, sum + e, n + 1);
+}
+
+test "PriorityDequeue: iterator" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 54, 12, 7, 23, 25, 13 }, 0);
+    const sum, const n = iterSum(&q, q.iterator(), 0, 0);
+    try std.testing.expectEqual(@as(u32, 54 + 12 + 7 + 23 + 25 + 13), sum);
+    try std.testing.expectEqual(@as(u32, 6), n);
+    q.deinit();
+    const empty = MinHeap.init(std.testing.allocator, {});
+    _, const none = empty.iterator().next(&empty);
+    try std.testing.expect(none == null);
+    empty.deinit();
+}
+
+fn indexOfItem(q: &MinHeap, v: u32, i: usize) ?usize {
+    const xs = q.items();
+    if (i >= xs.len) return null;
+    if (xs[i] == v) return i;
+    tail return indexOfItem(q, v, i + 1);
+}
+
+test "PriorityDequeue: pop at index" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 2, 1, 8, 9, 3, 4, 5 }, 0);
+    const two_idx = indexOfItem(&q, 2, 0).?;
+    const q2, const removed = q.popIndex(two_idx);
+    try std.testing.expectEqual(@as(u32, 2), removed);
+    try expectPopsMin(move q2, &.{ 1, 3, 4, 5, 8, 9 }, 0);
+}
+
+test "PriorityDequeue: shrinkAndFree" {
+    const q0 = try MinHeap.init(std.testing.allocator, {}).ensureTotalCapacity(4);
+    try std.testing.expect(q0.capacity() >= 4);
+    const q1 = try pushAll(move q0, &.{ 1, 2, 3 }, 0);
+    try std.testing.expectEqual(@as(usize, 3), q1.count());
+    const q2 = q1.shrinkAndFree(3);
+    try std.testing.expectEqual(@as(usize, 3), q2.capacity());
+    try expectPopsMin(move q2, &.{ 1, 2, 3 }, 0);
+}
+
+/// Deterministic pseudo-random pushes, then pops from both ends against a sorted oracle.
+fn randomPush(q: unique MinHeap, seed: u64, n: usize) !struct { unique MinHeap, u64 } {
+    if (n == 0) return .{ move q, seed };
+    const next_seed = seed *% 6364136223846793005 +% 1442695040888963407;
+    const value: u32 = @intCast((next_seed >> 33) % 1000);
+    const q2 = try q.push(value);
+    tail return randomPush(move q2, next_seed, n - 1);
+}
+
+fn checkOrdered(q: unique MinHeap, lo: u32, hi: u32, remaining: usize, take_min: bool) !void {
+    if (remaining == 0) {
+        try std.testing.expectEqual(@as(usize, 0), q.count());
+        q.deinit();
+        return;
+    }
+    if (take_min) {
+        const q2, const v = q.popMin();
+        try std.testing.expect(v.? >= lo);
+        tail return checkOrdered(move q2, v.?, hi, remaining - 1, false);
+    }
+    const q2, const v = q.popMax();
+    try std.testing.expect(v.? <= hi);
+    tail return checkOrdered(move q2, lo, v.?, remaining - 1, true);
+}
+
+test "PriorityDequeue: fuzz testing min and max (alternating ends)" {
+    const q, _ = try randomPush(MinHeap.init(std.testing.allocator, {}), 99, 400);
+    try std.testing.expectEqual(@as(usize, 400), q.count());
+    try checkOrdered(move q, 0, 1000, 400, true);
+}
+
+test "PriorityDequeue: no leaks with the test allocator" {
+    const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
+    const q = try pushAll(MinHeap.init(ta.allocator(), {}), &odd_items, 0);
+    const q2 = q.clearAndFree();
+    const q3 = try pushAll(move q2, &.{ 3, 2, 1 }, 0);
+    q3.deinit();
+    try std.testing.expect(ta.finish() == .ok);
+}
