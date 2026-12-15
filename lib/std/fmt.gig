@@ -356,6 +356,330 @@ test "Placeholder.parse" {
     }
 }
 
+// ---- number parsing -----------------------------------------------------------------------------------
+
+pub const ParseIntError = error{
+    /// The result cannot fit in the type specified.
+    Overflow,
+    /// The input was empty or contained an invalid character.
+    InvalidCharacter,
+};
+
+/// Parses the string `buf` as signed or unsigned representation in the
+/// specified base of an integral value of type `T`.
+///
+/// When `base` is zero the string prefix is examined to detect the true base:
+///  * A prefix of "0b" implies base=2,
+///  * A prefix of "0o" implies base=8,
+///  * A prefix of "0x" implies base=16,
+///  * Otherwise base=10 is assumed.
+///
+/// Ignores '_' character in `buf`.
+/// See also `parseUnsigned`.
+pub fn parseInt(comptime T: type, buf: []u8, base: u8) ParseIntError!T {
+    return parseIntWithGenericCharacter(T, u8, buf, base);
+}
+
+/// Like `parseInt`, but with a generic `Character` type.
+pub fn parseIntWithGenericCharacter(
+    comptime Result: type,
+    comptime Character: type,
+    buf: []Character,
+    base: u8,
+) ParseIntError!Result {
+    if (buf.len == 0) return error.InvalidCharacter;
+    if (buf[0] == '+') return parseIntWithSign(Result, Character, buf[1..], base, .pos);
+    if (buf[0] == '-') return parseIntWithSign(Result, Character, buf[1..], base, .neg);
+    return parseIntWithSign(Result, Character, buf, base, .pos);
+}
+
+fn lowerChar(c: u8) u8 {
+    return if (c >= 'A' and c <= 'Z') c + ('a' - 'A') else c;
+}
+
+fn parseIntWithSign(
+    comptime Result: type,
+    comptime Character: type,
+    buf: []Character,
+    base: u8,
+    comptime sign: enum { pos, neg },
+) ParseIntError!Result {
+    if (buf.len == 0) return error.InvalidCharacter;
+
+    // Detect the base by looking at the prefix, when asked to.
+    const prefixed = base == 0 and buf.len > 2 and buf[0] == '0' and buf[1] <= 0xff;
+    const prefix_base: u8 = if (!prefixed) 0 else switch (lowerChar(@intCast(buf[1]))) {
+        'b' => 2,
+        'o' => 8,
+        'x' => 16,
+        else => 0,
+    };
+    // Treat it as a decimal number by default.
+    const buf_base: u8 = if (base != 0) base else if (prefix_base != 0) prefix_base else 10;
+    const buf_start = if (base == 0 and prefix_base != 0) buf[2..] else buf;
+
+    // accumulate into Accumulate which is always 8 bits or larger. this prevents
+    // `buf_base` from overflowing Result.
+    const info = @typeInfo(Result).int;
+    const Accumulate = @Int(info.signedness, @max(8, info.bits));
+
+    if (buf_start.len == 0) return error.InvalidCharacter;
+    if (buf_start[0] == '_' or buf_start[buf_start.len - 1] == '_') return error.InvalidCharacter;
+
+    const accumulate = try accumulateDigits(Accumulate, Character, buf_start, 0, buf_base, 0, sign == .neg);
+    if (Result == Accumulate) return accumulate;
+    return castInt(Result, accumulate) orelse error.Overflow;
+}
+
+fn castInt(comptime T: type, value: anytype) ?T {
+    if (value < std.math.minInt(T) or value > std.math.maxInt(T)) return null;
+    return @intCast(value);
+}
+
+fn accumulateDigits(
+    comptime Accumulate: type,
+    comptime Character: type,
+    buf: []Character,
+    i: usize,
+    base: u8,
+    accumulate: Accumulate,
+    negative: bool,
+) ParseIntError!Accumulate {
+    if (i >= buf.len) return accumulate;
+    const c = buf[i];
+    if (c == '_') tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, accumulate, negative);
+    if (c > 0xff) return error.InvalidCharacter;
+    const digit = try charToDigit(@intCast(c), base);
+    if (accumulate != 0) {
+        const scaled = @mulWithOverflow(accumulate, castInt(Accumulate, base) orelse return error.Overflow);
+        if (scaled[1] != 0) return error.Overflow;
+        const digit_value: Accumulate = castInt(Accumulate, digit) orelse return error.Overflow;
+        const next = if (negative) @subWithOverflow(scaled[0], digit_value) else @addWithOverflow(scaled[0], digit_value);
+        if (next[1] != 0) return error.Overflow;
+        tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, next[0], negative);
+    }
+    if (negative) {
+        // The first digit of a negative number.
+        // Consider parsing "-4" as an i3.
+        // This should work, but positive 4 overflows i3, so we can't cast the digit to T and subtract.
+        const first: Accumulate = castInt(Accumulate, -@as(i16, digit)) orelse return error.Overflow;
+        tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, first, negative);
+    }
+    const first: Accumulate = castInt(Accumulate, digit) orelse return error.Overflow;
+    tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, first, negative);
+}
+
+/// Parses the string `buf` as unsigned representation in the specified base
+/// of an integral value of type `T`.
+///
+/// When `base` is zero the string prefix is examined to detect the true base:
+///  * A prefix of "0b" implies base=2,
+///  * A prefix of "0o" implies base=8,
+///  * A prefix of "0x" implies base=16,
+///  * Otherwise base=10 is assumed.
+///
+/// Ignores '_' character in `buf`.
+/// See also `parseInt`.
+pub fn parseUnsigned(comptime T: type, buf: []u8, base: u8) ParseIntError!T {
+    return parseIntWithSign(T, u8, buf, base, .pos);
+}
+
+fn endsWithByte(bytes: []u8, byte: u8) bool {
+    return bytes.len > 0 and bytes[bytes.len - 1] == byte;
+}
+
+/// Parses a number like '2G', '2Gi', or '2GiB'.
+pub fn parseIntSizeSuffix(buf: []u8, digit_base: u8) ParseIntError!usize {
+    const without_B = if (endsWithByte(buf, 'B')) buf[0 .. buf.len - 1] else buf;
+    const binary = endsWithByte(without_B, 'i');
+    const without_i = if (binary) without_B[0 .. without_B.len - 1] else without_B;
+    const magnitude_base: usize = if (binary) 1024 else 1000;
+    if (without_i.len == 0) return error.InvalidCharacter;
+    const orders_of_magnitude: usize = switch (without_i[without_i.len - 1]) {
+        'k', 'K' => 1,
+        'M' => 2,
+        'G' => 3,
+        'T' => 4,
+        'P' => 5,
+        'E' => 6,
+        'Z' => 7,
+        'Y' => 8,
+        'R' => 9,
+        'Q' => 10,
+        else => 0,
+    };
+    if (orders_of_magnitude == 0 and without_i.len != without_B.len) return error.InvalidCharacter;
+    const without_suffix = if (orders_of_magnitude > 0) without_i[0 .. without_i.len - 1] else without_i;
+    const multiplier = try powUsize(magnitude_base, orders_of_magnitude, 1);
+    const number = try parseInt(usize, without_suffix, digit_base);
+    const product = @mulWithOverflow(number, multiplier);
+    if (product[1] != 0) return error.Overflow;
+    return product[0];
+}
+
+fn powUsize(base: usize, exponent: usize, acc: usize) error{Overflow}!usize {
+    if (exponent == 0) return acc;
+    const next = @mulWithOverflow(acc, base);
+    if (next[1] != 0) return error.Overflow;
+    tail return powUsize(base, exponent - 1, next[0]);
+}
+
+pub fn charToDigit(c: u8, base: u8) (error{InvalidCharacter}!u8) {
+    const value = switch (c) {
+        '0'...'9' => c - '0',
+        'A'...'Z' => c - 'A' + 10,
+        'a'...'z' => c - 'a' + 10,
+        else => return error.InvalidCharacter,
+    };
+
+    if (value >= base) return error.InvalidCharacter;
+
+    return value;
+}
+
+pub fn digitToChar(digit: u8, case: Case) u8 {
+    return switch (digit) {
+        0...9 => digit + '0',
+        10...35 => digit + ((if (case == .upper) @as(u8, 'A') else @as(u8, 'a')) - 10),
+        else => unreachable,
+    };
+}
+
+// ---- hexadecimal --------------------------------------------------------------------------------------
+
+pub const hex_charset = "0123456789abcdef";
+
+/// Encodes a sequence of bytes as hexadecimal digits.
+/// Returns an array containing the encoded bytes.
+pub fn bytesToHex(input: anytype, case: Case) [input.len * 2]u8 {
+    if (input.len == 0) return [_]u8{};
+    comptime std.debug.assert(@TypeOf(input[0]) == u8); // elements to encode must be unsigned bytes
+    const bytes: []u8 = switch (@typeInfo(@TypeOf(input))) {
+        .array => &input,
+        else => input,
+    };
+    return std.mem.arrayGenerateCtx(u8, input.len * 2, HexCtx{ .input = bytes, .case = case }, &hexAt);
+}
+
+const HexCtx = struct {
+    input: []u8,
+    case: Case,
+};
+
+fn hexAt(ctx: HexCtx, i: usize) u8 {
+    const b = ctx.input[i / 2];
+    return digitToChar(if (i % 2 == 0) b >> 4 else b & 15, ctx.case);
+}
+
+/// Decodes the sequence of bytes represented by the specified string of hexadecimal characters. Gig has no
+/// mutable output slices: the result is an array of `N` bytes (the capacity) and the number of them that
+/// were decoded.
+pub fn hexToBytes(comptime N: usize, input: []u8) (error{ InvalidLength, NoSpaceLeft, InvalidCharacter }!struct { [N]u8, usize }) {
+    // Expect 0 or n pairs of hexadecimal digits.
+    if (input.len & 1 != 0)
+        return error.InvalidLength;
+    if (N * 2 < input.len)
+        return error.NoSpaceLeft;
+    // Check the characters first, so that the generator below cannot fail.
+    try checkHex(input, 0);
+    return .{ std.mem.arrayGenerateCtx(u8, N, input, &byteAt), input.len / 2 };
+}
+
+fn checkHex(input: []u8, i: usize) error{InvalidCharacter}!void {
+    if (i >= input.len) return;
+    _ = try charToDigit(input[i], 16);
+    tail return checkHex(input, i + 1);
+}
+
+fn byteAt(input: []u8, i: usize) u8 {
+    if (i * 2 + 1 >= input.len) return 0;
+    const hi = charToDigit(input[i * 2], 16) catch unreachable;
+    const lo = charToDigit(input[i * 2 + 1], 16) catch unreachable;
+    return (hi << 4) | lo;
+}
+
+/// Converts an unsigned integer of any multiple of u8 to an array of lowercase
+/// hex bytes, little endian.
+pub fn hex(x: anytype) [@typeInfo(@TypeOf(x)).int.bits / 4]u8 {
+    comptime std.debug.assert(@typeInfo(@TypeOf(x)).int.signedness == .unsigned);
+    return std.mem.arrayGenerateCtx(u8, @typeInfo(@TypeOf(x)).int.bits / 4, x, hexOfInt(@TypeOf(x)));
+}
+
+fn hexOfInt(comptime T: type) fn (T, usize) u8 {
+    return struct {
+        fn at(x: T, i: usize) u8 {
+            const byte: u8 = @truncate(x >> @as(std.math.Log2Int(T), @intCast(8 * (i / 2))));
+            return hex_charset[if (i % 2 == 0) byte >> 4 else byte & 15];
+        }
+    }.at;
+}
+
+// ---- helpers for `{f}` ----------------------------------------------------------------------------------
+
+/// Creates a type suitable for instantiating and passing to a "{f}" placeholder.
+pub fn Alt(
+    comptime Data: type,
+    comptime formatFn: fn (data: Data, writer: &Writer) Writer.Error!void,
+) type {
+    return struct {
+        data: Data,
+        pub inline fn format(self: @This(), writer: &Writer) Writer.Error!void {
+            try formatFn(self.data, writer);
+        }
+    };
+}
+
+/// Helper for calling alternate format methods besides one named "format".
+pub fn alt(
+    context: anytype,
+    comptime func_name: @EnumLiteral(),
+) Alt(@TypeOf(context), @field(@TypeOf(context), @tagName(func_name))) {
+    return .{ .data = context };
+}
+
+/// The bytes of a slice as hexadecimal digits when used with `{f}`.
+pub const SliceHex = struct {
+    bytes: []u8,
+    case: Case,
+
+    pub fn format(self: SliceHex, w: &Writer) Writer.Error!void {
+        return w.printHex(self.bytes, self.case);
+    }
+};
+
+/// For `{f}`: the bytes of `bytes` as lowercase hexadecimal digits.
+pub fn fmtSliceHexLower(bytes: []u8) SliceHex {
+    return .{ .bytes = bytes, .case = .lower };
+}
+
+/// For `{f}`: the bytes of `bytes` as uppercase hexadecimal digits.
+pub fn fmtSliceHexUpper(bytes: []u8) SliceHex {
+    return .{ .bytes = bytes, .case = .upper };
+}
+
+/// A byte count in SI (`decimal`) or IEC (`binary`) units when used with `{f}`.
+pub const IntSize = struct {
+    value: u64,
+    units: Writer.ByteSizeUnits,
+
+    pub fn format(self: IntSize, w: &Writer) Writer.Error!void {
+        return switch (self.units) {
+            .decimal => w.printByteSize(self.value, .decimal, .{}),
+            .binary => w.printByteSize(self.value, .binary, .{}),
+        };
+    }
+};
+
+/// For `{f}`: `value` bytes as `1.5kB`.
+pub fn fmtIntSizeDec(value: u64) IntSize {
+    return .{ .value = value, .units = .decimal };
+}
+
+/// For `{f}`: `value` bytes as `1.5KiB`.
+pub fn fmtIntSizeBin(value: u64) IntSize {
+    return .{ .value = value, .units = .binary };
+}
+
 const expectFmt = std.testing.expectFmt;
 const testing = std.testing;
 
@@ -884,4 +1208,209 @@ test "printByteSize" {
     try expectFmt("1GB", "{B}", .{@as(u64, 1000 * 1000 * 1000)});
     try expectFmt("1GiB", "{Bi}", .{@as(u64, 1024 * 1024 * 1024)});
     try expectFmt("   1kB", "{B:6}", .{1000});
+}
+
+test parseInt {
+    try testing.expectEqual(@as(i32, -10), try parseInt(i32, "-10", 10));
+    try testing.expectEqual(@as(i32, 10), try parseInt(i32, "+10", 10));
+    try testing.expectEqual(@as(u32, 10), try parseInt(u32, "+10", 10));
+    try testing.expectError(error.Overflow, parseInt(u32, "-10", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, " 10", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "10 ", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "_10_", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0x_10_", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0x10_", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0x_10", 10));
+    try testing.expectEqual(@as(u8, 255), try parseInt(u8, "255", 10));
+    try testing.expectError(error.Overflow, parseInt(u8, "256", 10));
+
+    // +0 and -0 should work for unsigned
+    try testing.expectEqual(@as(u8, 0), try parseInt(u8, "-0", 10));
+    try testing.expectEqual(@as(u8, 0), try parseInt(u8, "+0", 10));
+
+    // ensure minInt is parsed correctly
+    try testing.expectEqual(@as(i1, std.math.minInt(i1)), try parseInt(i1, "-1", 10));
+    try testing.expectEqual(@as(i8, std.math.minInt(i8)), try parseInt(i8, "-128", 10));
+    try testing.expectEqual(@as(i43, std.math.minInt(i43)), try parseInt(i43, "-4398046511104", 10));
+
+    // empty string or bare +- is invalid
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(i32, "", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "+", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(i32, "+", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "-", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(i32, "-", 10));
+
+    // autodectect the base
+    try testing.expectEqual(@as(i32, 111), try parseInt(i32, "111", 0));
+    try testing.expectEqual(@as(i32, 111), try parseInt(i32, "1_1_1", 0));
+    try testing.expectEqual(@as(i32, 111), try parseInt(i32, "1_1_1", 0));
+    try testing.expectEqual(@as(i32, 7), try parseInt(i32, "+0b111", 0));
+    try testing.expectEqual(@as(i32, 7), try parseInt(i32, "+0B111", 0));
+    try testing.expectEqual(@as(i32, 7), try parseInt(i32, "+0b1_11", 0));
+    try testing.expectEqual(@as(i32, 73), try parseInt(i32, "+0o111", 0));
+    try testing.expectEqual(@as(i32, 73), try parseInt(i32, "+0O111", 0));
+    try testing.expectEqual(@as(i32, 73), try parseInt(i32, "+0o11_1", 0));
+    try testing.expectEqual(@as(i32, 273), try parseInt(i32, "+0x111", 0));
+    try testing.expectEqual(@as(i32, -7), try parseInt(i32, "-0b111", 0));
+    try testing.expectEqual(@as(i32, -7), try parseInt(i32, "-0b11_1", 0));
+    try testing.expectEqual(@as(i32, -73), try parseInt(i32, "-0o111", 0));
+    try testing.expectEqual(@as(i32, -273), try parseInt(i32, "-0x111", 0));
+    try testing.expectEqual(@as(i32, -273), try parseInt(i32, "-0X111", 0));
+    try testing.expectEqual(@as(i32, -273), try parseInt(i32, "-0x1_11", 0));
+
+    // bare binary/octal/decimal prefix is invalid
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0b", 0));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0o", 0));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0x", 0));
+
+    // edge cases which previously errored due to base overflowing T
+    try testing.expectEqual(@as(i2, -2), try std.fmt.parseInt(i2, "-10", 2));
+    try testing.expectEqual(@as(i4, -8), try std.fmt.parseInt(i4, "-10", 8));
+    try testing.expectEqual(@as(i5, -16), try std.fmt.parseInt(i5, "-10", 16));
+}
+
+test parseUnsigned {
+    try testing.expectEqual(@as(u16, 50124), try parseUnsigned(u16, "050124", 10));
+    try testing.expectEqual(@as(u16, 65535), try parseUnsigned(u16, "65535", 10));
+    try testing.expectEqual(@as(u16, 65535), try parseUnsigned(u16, "65_535", 10));
+    try testing.expectError(error.Overflow, parseUnsigned(u16, "65536", 10));
+
+    try testing.expectEqual(@as(u64, 0xffffffffffffffff), try parseUnsigned(u64, "0ffffffffffffffff", 16));
+    try testing.expectEqual(@as(u64, 0xffffffffffffffff), try parseUnsigned(u64, "0f_fff_fff_fff_fff_fff", 16));
+    try testing.expectError(error.Overflow, parseUnsigned(u64, "10000000000000000", 16));
+
+    try testing.expectEqual(@as(u32, 0xDEADBEEF), try parseUnsigned(u32, "DeadBeef", 16));
+
+    try testing.expectEqual(@as(u7, 1), try parseUnsigned(u7, "1", 10));
+    try testing.expectEqual(@as(u7, 8), try parseUnsigned(u7, "1000", 2));
+
+    try testing.expectError(error.InvalidCharacter, parseUnsigned(u32, "f", 10));
+    try testing.expectError(error.InvalidCharacter, parseUnsigned(u8, "109", 8));
+
+    try testing.expectEqual(@as(u32, 1442151747), try parseUnsigned(u32, "NUMBER", 36));
+
+    // these numbers should fit even though the base itself doesn't fit in the destination type
+    try testing.expectEqual(@as(u1, 0), try parseUnsigned(u1, "0", 10));
+    try testing.expectEqual(@as(u1, 1), try parseUnsigned(u1, "1", 10));
+    try testing.expectError(error.Overflow, parseUnsigned(u1, "2", 10));
+    try testing.expectEqual(@as(u1, 1), try parseUnsigned(u1, "001", 16));
+    try testing.expectEqual(@as(u2, 3), try parseUnsigned(u2, "3", 16));
+    try testing.expectError(error.Overflow, parseUnsigned(u2, "4", 16));
+
+    // parseUnsigned does not expect a sign
+    try testing.expectError(error.InvalidCharacter, parseUnsigned(u8, "+0", 10));
+    try testing.expectError(error.InvalidCharacter, parseUnsigned(u8, "-0", 10));
+
+    // test empty string error
+    try testing.expectError(error.InvalidCharacter, parseUnsigned(u8, "", 10));
+}
+
+test parseIntSizeSuffix {
+    try testing.expectEqual(@as(usize, 2), try parseIntSizeSuffix("2", 10));
+    try testing.expectEqual(@as(usize, 2), try parseIntSizeSuffix("2B", 10));
+    try testing.expectEqual(@as(usize, 2000), try parseIntSizeSuffix("2kB", 10));
+    try testing.expectEqual(@as(usize, 2000), try parseIntSizeSuffix("2k", 10));
+    try testing.expectEqual(@as(usize, 2048), try parseIntSizeSuffix("2KiB", 10));
+    try testing.expectEqual(@as(usize, 2048), try parseIntSizeSuffix("2Ki", 10));
+    try testing.expectEqual(@as(usize, 10240), try parseIntSizeSuffix("aKiB", 16));
+    try testing.expectError(error.InvalidCharacter, parseIntSizeSuffix("", 10));
+    try testing.expectError(error.InvalidCharacter, parseIntSizeSuffix("2iB", 10));
+}
+
+test "parse u64 digit too big" {
+    _ = parseUnsigned(u64, "123a", 10) catch |err| {
+        if (err == error.InvalidCharacter) return;
+        unreachable;
+    };
+    unreachable;
+}
+
+test "parse unsigned comptime" {
+    comptime {
+        try testing.expectEqual(@as(usize, 2), try parseUnsigned(usize, "2", 10));
+    }
+}
+
+test "charToDigit and digitToChar" {
+    try testing.expectEqual(@as(u8, 9), try charToDigit('9', 10));
+    try testing.expectEqual(@as(u8, 35), try charToDigit('z', 36));
+    try testing.expectEqual(@as(u8, 10), try charToDigit('A', 16));
+    try testing.expectError(error.InvalidCharacter, charToDigit('a', 10));
+    try testing.expectError(error.InvalidCharacter, charToDigit('-', 10));
+    try testing.expectEqual(@as(u8, 'f'), digitToChar(15, .lower));
+    try testing.expectEqual(@as(u8, 'F'), digitToChar(15, .upper));
+    try testing.expectEqual(@as(u8, '7'), digitToChar(7, .upper));
+}
+
+test bytesToHex {
+    const input = "input slice";
+    const encoded = bytesToHex(input, .lower);
+    try testing.expectEqualStrings("696e70757420736c696365", &encoded);
+    const decoded = try hexToBytes(input.len, &encoded);
+    try testing.expectEqualSlices(u8, input, decoded[0][0..decoded[1]]);
+    const upper = bytesToHex("\xab\xcd", .upper);
+    try testing.expectEqualStrings("ABCD", &upper);
+    const empty = bytesToHex("", .lower);
+    try testing.expectEqual(@as(usize, 0), empty.len);
+}
+
+test hexToBytes {
+    const repeated: []u8 = "90909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090";
+    const decoded = try hexToBytes(64, repeated);
+    try expectFmt(repeated, "{X}", .{decoded[0][0..decoded[1]]});
+    const abcd = try hexToBytes(32, "ABCD");
+    try expectFmt("ABCD", "{X}", .{abcd[0][0..abcd[1]]});
+    const none = try hexToBytes(32, "");
+    try expectFmt("", "{X}", .{none[0][0..none[1]]});
+    try testing.expectError(error.InvalidCharacter, hexToBytes(32, "012Z"));
+    try testing.expectError(error.InvalidLength, hexToBytes(32, "AAA"));
+    try testing.expectError(error.NoSpaceLeft, hexToBytes(1, "ABAB"));
+}
+
+test hex {
+    {
+        const x = hex(@as(u32, 0xdeadbeef));
+        try testing.expect(x.len == 8);
+        try testing.expectEqualStrings("efbeadde", &x);
+    }
+    {
+        const s = hex(@as(u48, 0x12345678_abcd));
+        try testing.expect(s.len == 12);
+        try testing.expectEqualStrings("cdab78563412", &s);
+    }
+    {
+        const s = hex(@as(u64, 0x12345678_abcdef00));
+        try testing.expect(s.len == 16);
+        try testing.expectEqualStrings("00efcdab78563412", &s);
+    }
+}
+
+const Example = struct {
+    number: u8,
+
+    pub fn other(ex: Example, w: &Writer) Writer.Error!void {
+        try w.writeByte(ex.number);
+    }
+};
+
+test alt {
+    const ex: Example = .{ .number = 'a' };
+    try expectFmt("a", "{f}", .{alt(ex, .other)});
+}
+
+test "slice hex and int size helpers" {
+    try expectFmt("cafe", "{f}", .{fmtSliceHexLower("\xca\xfe")});
+    try expectFmt("CAFE", "{f}", .{fmtSliceHexUpper("\xca\xfe")});
+    try expectFmt("size: 1.5kB, 1.5KiB", "size: {f}, {f}", .{ fmtIntSizeDec(1500), fmtIntSizeBin(1536) });
+}
+
+test "bufPrint, count and allocPrint" {
+    const printed = try bufPrint(32, "{d} + {d} = {d}", .{ 1, 2, 3 });
+    try testing.expectEqualStrings("1 + 2 = 3", printed[0][0..printed[1]]);
+    try testing.expectError(error.NoSpaceLeft, bufPrint(4, "{d} + {d} = {d}", .{ 1, 2, 3 }));
+    try testing.expectEqual(@as(u64, 9), count("{d} + {d} = {d}", .{ 1, 2, 3 }));
+    const text = try allocPrint(testing.allocator, "{s}-{s}", .{ "ab", "cd" });
+    try testing.expectEqualStrings("ab-cd", text.asSlice());
+    testing.allocator.free(u8, move text);
 }
