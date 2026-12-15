@@ -1,9 +1,25 @@
 //! Gig memory utilities and safe affine ownership primitives (`OwnedBox`,
-//! `OwnedSlice`, `Allocator`).
+//! `OwnedSlice`, `Allocator`), and Zig's `std.mem` over read-only slices.
 //!
 //! Unlike Zig's `std.mem.Allocator`, Gig's `Allocator.free` and `destroy`
 //! CONSUME `unique OwnedSlice(T)` / `unique OwnedBox(T)` by `move`, statically
 //! preventing use-after-free, double-free, and stale-alias-after-realloc.
+//!
+//! The rest of the module follows Zig's names. Gig slices are read-only, so:
+//!
+//! * the functions that only read (`find*`, `trim*`, `count`, `cut*`, `min`/`max`, `readInt`, the iterators
+//!   `tokenize*`/`split*`/`window`, ...) take `[]T` like Zig's `[]const T`, and the iterators are values whose
+//!   `next` returns the iterator past the item and the item;
+//! * the functions that write (`reverse`, `rotate`, `replaceScalar`, `copyForwards`, `collapseRepeatsLen`,
+//!   `replace`, `sort`, ...) take the buffer as `unique OwnedSlice(T)`, change it in place and return it
+//!   (with a count where Zig returns one);
+//! * the functions that fill a caller's buffer return the bytes (`writeInt` returns `[N]u8`) or an owned
+//!   buffer (`concat`, `join`, `replaceOwned`, `Allocator.dupe`).
+//!
+//! Not ported: the packed-int readers and writers (`readPackedInt`, `writePackedInt`, ...), `byteSwap*`,
+//! `copySentinel*`, `zeroInit`, `alignPointer*`/`alignIn*`, `doNotOptimizeAway`, `ValidationAllocator`, the
+//! sentinel-allocating `joinZ`/`concatWithSentinel`, `print`/`printSentinel`, `orderZ`/`lessThanZ`, and the
+//! Boyer-Moore-Horspool and vector shortcuts (every search is linear). See `doc/stdlib-port/mem-meta-sort.md`.
 
 const std = @import("std.gig");
 const builtin = @import("builtin");
@@ -29,16 +45,6 @@ pub fn endsWith(comptime T: type, haystack: []T, needle: []T) bool {
     return eql(T, haystack[haystack.len - needle.len .. haystack.len], needle);
 }
 
-pub fn indexOfScalar(comptime T: type, slice: []T, value: T) ?usize {
-    return indexOfLoop(T, slice, value, 0);
-}
-
-fn indexOfLoop(comptime T: type, slice: []T, value: T, i: usize) ?usize {
-    if (i >= slice.len) return null;
-    if (slice[i] == value) return i;
-    tail return indexOfLoop(T, slice, value, i + 1);
-}
-
 /// Lexicographic order of two slices of integers (or anything else with `<` and `>`).
 pub fn order(comptime T: type, lhs: []T, rhs: []T) std.math.Order {
     return orderFrom(T, lhs, rhs, 0);
@@ -50,6 +56,2654 @@ fn orderFrom(comptime T: type, lhs: []T, rhs: []T, i: usize) std.math.Order {
     if (lhs[i] < rhs[i]) return .lt;
     if (lhs[i] > rhs[i]) return .gt;
     tail return orderFrom(T, lhs, rhs, i + 1);
+}
+
+/// Returns whether the lexicographical order of `lhs` is lower than `rhs`.
+pub fn lessThan(comptime T: type, lhs: []T, rhs: []T) bool {
+    return order(T, lhs, rhs) == .lt;
+}
+
+pub const byte_size_in_bits = 8;
+
+/// The byte order of an integer in memory.
+pub const Endian = std.lang.Endian;
+
+/// The byte order of the target.
+///
+/// WALL: `std.lang.Endian.native` does not compile yet (`Target.Cpu.Arch.endian` is not ported), so the byte
+/// order is decided here from the list of big-endian architectures.
+pub const native_endian: Endian = switch (builtin.cpu.arch) {
+    .aarch64_be, .armeb, .arceb, .bpfeb, .hppa, .hppa64, .m68k, .m88k, .microblaze, .mips, .mips64, .powerpc, .powerpc64, .riscv32be, .riscv64be, .s390x, .sheb, .sparc, .sparc64 => .big,
+    else => .little,
+};
+
+// ---- searching ---------------------------------------------------------------------------------------
+//
+// Zig's loops with a mutable index become `for` loops that `return` early, or self tail calls that carry the
+// index. Zig's Boyer-Moore-Horspool shortcut in `find`/`findLast` (and its vector shortcuts in
+// `findScalarPos`/`countScalar`) are not ported: every search is the linear one.
+
+/// Returns the index of the first element at which `a` and `b` differ, or the length of the shorter one if one
+/// is a prefix of the other; `null` when they are equal.
+pub fn findDiff(comptime T: type, a: []T, b: []T) ?usize {
+    const shortest = if (a.len < b.len) a.len else b.len;
+    for (0..shortest) |i| {
+        if (a[i] != b[i]) return i;
+    }
+    if (a.len == b.len) return null;
+    return shortest;
+}
+
+pub const indexOfDiff = findDiff;
+
+/// Returns true if all elements in a slice are equal to the scalar value provided
+pub fn allEqual(comptime T: type, slice: []T, scalar: T) bool {
+    for (slice) |item| {
+        if (item != scalar) return false;
+    }
+    return true;
+}
+
+/// Remove a set of values from the beginning of a slice.
+pub fn trimStart(comptime T: type, slice: []T, values_to_strip: []T) []T {
+    return slice[trimStartIndex(T, slice, values_to_strip, 0)..];
+}
+
+fn trimStartIndex(comptime T: type, slice: []T, values_to_strip: []T, begin: usize) usize {
+    if (begin >= slice.len or findScalar(T, values_to_strip, slice[begin]) == null) return begin;
+    tail return trimStartIndex(T, slice, values_to_strip, begin + 1);
+}
+
+/// Remove a set of values from the end of a slice.
+pub fn trimEnd(comptime T: type, slice: []T, values_to_strip: []T) []T {
+    return slice[0..trimEndIndex(T, slice, values_to_strip, 0, slice.len)];
+}
+
+fn trimEndIndex(comptime T: type, slice: []T, values_to_strip: []T, begin: usize, end: usize) usize {
+    if (end <= begin or findScalar(T, values_to_strip, slice[end - 1]) == null) return end;
+    tail return trimEndIndex(T, slice, values_to_strip, begin, end - 1);
+}
+
+/// Remove a set of values from the beginning and end of a slice.
+pub fn trim(comptime T: type, slice: []T, values_to_strip: []T) []T {
+    const begin = trimStartIndex(T, slice, values_to_strip, 0);
+    return slice[begin..trimEndIndex(T, slice, values_to_strip, begin, slice.len)];
+}
+
+/// Linear search for the index of a scalar value inside a slice.
+pub fn findScalar(comptime T: type, slice: []T, value: T) ?usize {
+    return findScalarPos(T, slice, 0, value);
+}
+
+pub const indexOfScalar = findScalar;
+
+/// Linear search for the last index of a scalar value inside a slice.
+pub fn findScalarLast(comptime T: type, slice: []T, value: T) ?usize {
+    for (0..slice.len) |k| {
+        const i = slice.len - 1 - k;
+        if (slice[i] == value) return i;
+    }
+    return null;
+}
+
+pub const lastIndexOfScalar = findScalarLast;
+
+/// Linear search for the index of a scalar value inside a slice, starting from a given position.
+/// Returns null if the value is not found.
+pub fn findScalarPos(comptime T: type, slice: []T, start_index: usize, value: T) ?usize {
+    if (start_index >= slice.len) return null;
+    for (slice[start_index..], start_index..) |c, j| {
+        if (c == value) return j;
+    }
+    return null;
+}
+
+pub const indexOfScalarPos = findScalarPos;
+
+/// Linear search for the index of any value in the provided list inside a slice.
+/// Returns null if no values are found.
+pub fn findAny(comptime T: type, slice: []T, values: []T) ?usize {
+    return findAnyPos(T, slice, 0, values);
+}
+
+pub const indexOfAny = findAny;
+
+/// Linear search for the last index of any value in the provided list inside a slice.
+/// Returns null if no values are found.
+pub fn findLastAny(comptime T: type, slice: []T, values: []T) ?usize {
+    for (0..slice.len) |k| {
+        const i = slice.len - 1 - k;
+        for (values) |value| {
+            if (slice[i] == value) return i;
+        }
+    }
+    return null;
+}
+
+pub const lastIndexOfAny = findLastAny;
+
+/// Linear search for the index of any value in the provided list inside a slice, starting from a given position.
+/// Returns null if no values are found.
+pub fn findAnyPos(comptime T: type, slice: []T, start_index: usize, values: []T) ?usize {
+    if (start_index >= slice.len) return null;
+    for (slice[start_index..], start_index..) |c, i| {
+        for (values) |value| {
+            if (c == value) return i;
+        }
+    }
+    return null;
+}
+
+pub const indexOfAnyPos = findAnyPos;
+
+/// Find the first item in `slice` which is not contained in `values`.
+///
+/// Comparable to `strspn` in the C standard library.
+pub fn findNone(comptime T: type, slice: []T, values: []T) ?usize {
+    return findNonePos(T, slice, 0, values);
+}
+
+pub const indexOfNone = findNone;
+
+/// Find the last item in `slice` which is not contained in `values`.
+///
+/// Like `strspn` in the C standard library, but searches from the end.
+pub fn findLastNone(comptime T: type, slice: []T, values: []T) ?usize {
+    for (0..slice.len) |k| {
+        const i = slice.len - 1 - k;
+        if (findScalar(T, values, slice[i]) == null) return i;
+    }
+    return null;
+}
+
+pub const lastIndexOfNone = findLastNone;
+
+/// Find the first item in `slice[start_index..]` which is not contained in `values`.
+/// The returned index will be relative to the start of `slice`, and never less than `start_index`.
+///
+/// Comparable to `strspn` in the C standard library.
+pub fn findNonePos(comptime T: type, slice: []T, start_index: usize, values: []T) ?usize {
+    if (start_index >= slice.len) return null;
+    for (slice[start_index..], start_index..) |c, i| {
+        if (findScalar(T, values, c) == null) return i;
+    }
+    return null;
+}
+
+pub const indexOfNonePos = findNonePos;
+
+/// Search for needle in haystack and return the index of the first occurrence.
+/// Returns null if needle is not found.
+pub fn find(comptime T: type, haystack: []T, needle: []T) ?usize {
+    return findPos(T, haystack, 0, needle);
+}
+
+pub const indexOf = find;
+
+/// Find the index in a slice of a sub-slice, searching from the end backwards.
+/// To start looking at a different index, slice the haystack first.
+pub fn findLastLinear(comptime T: type, haystack: []T, needle: []T) ?usize {
+    if (needle.len > haystack.len) return null;
+    const last = haystack.len - needle.len;
+    for (0..last + 1) |k| {
+        const i = last - k;
+        if (eql(T, haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+pub const lastIndexOfLinear = findLastLinear;
+
+pub fn findPosLinear(comptime T: type, haystack: []T, start_index: usize, needle: []T) ?usize {
+    if (needle.len > haystack.len) return null;
+    const end = haystack.len - needle.len;
+    if (start_index > end) return null;
+    for (start_index..end + 1) |i| {
+        if (eql(T, haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+pub const indexOfPosLinear = findPosLinear;
+
+/// Find the index in a slice of a sub-slice, searching from the end backwards.
+/// To start looking at a different index, slice the haystack first.
+pub fn findLast(comptime T: type, haystack: []T, needle: []T) ?usize {
+    if (needle.len > haystack.len) return null;
+    if (needle.len == 0) return haystack.len;
+    return findLastLinear(T, haystack, needle);
+}
+
+pub const lastIndexOf = findLast;
+
+pub fn findPos(comptime T: type, haystack: []T, start_index: usize, needle: []T) ?usize {
+    if (needle.len > haystack.len) return null;
+    if (needle.len < 2) {
+        if (needle.len == 0) return start_index;
+        return findScalarPos(T, haystack, start_index, needle[0]);
+    }
+    return findPosLinear(T, haystack, start_index, needle);
+}
+
+pub const indexOfPos = findPos;
+
+/// Returns the number of needles inside the haystack
+/// needle.len must be > 0
+/// does not count overlapping needles
+pub fn count(comptime T: type, haystack: []T, needle: []T) usize {
+    if (needle.len == 1) return countScalar(T, haystack, needle[0]);
+    std.debug.assert(needle.len > 0);
+    return countFrom(T, haystack, needle, 0, 0);
+}
+
+fn countFrom(comptime T: type, haystack: []T, needle: []T, i: usize, found: usize) usize {
+    const idx = findPos(T, haystack, i, needle) orelse return found;
+    tail return countFrom(T, haystack, needle, idx + needle.len, found + 1);
+}
+
+/// Returns the number of times `element` appears in a slice of memory.
+pub fn countScalar(comptime T: type, list: []T, element: T) usize {
+    return countScalarFrom(T, list, element, 0, 0);
+}
+
+fn countScalarFrom(comptime T: type, list: []T, element: T, i: usize, found: usize) usize {
+    if (i >= list.len) return found;
+    tail return countScalarFrom(T, list, element, i + 1, found + @intFromBool(list[i] == element));
+}
+
+/// Returns true if the haystack contains expected_count or more needles
+/// needle.len must be > 0
+/// does not count overlapping needles
+///
+/// See also: `containsAtLeastScalar`
+pub fn containsAtLeast(comptime T: type, haystack: []T, expected_count: usize, needle: []T) bool {
+    if (needle.len == 1) return containsAtLeastScalar(T, haystack, needle[0], expected_count);
+    std.debug.assert(needle.len > 0);
+    if (expected_count == 0) return true;
+    return containsFrom(T, haystack, needle, expected_count, 0, 0);
+}
+
+fn containsFrom(comptime T: type, haystack: []T, needle: []T, expected_count: usize, i: usize, found: usize) bool {
+    const idx = findPos(T, haystack, i, needle) orelse return false;
+    if (found + 1 == expected_count) return true;
+    tail return containsFrom(T, haystack, needle, expected_count, idx + needle.len, found + 1);
+}
+
+/// Returns true if `element` appears at least `minimum` number of times in `list`.
+///
+/// Related:
+/// * `containsAtLeast`
+/// * `countScalar`
+pub fn containsAtLeastScalar(comptime T: type, list: []T, element: T, minimum: usize) bool {
+    if (minimum == 0) return true;
+    return containsScalarFrom(T, list, element, minimum, 0, 0);
+}
+
+fn containsScalarFrom(comptime T: type, list: []T, element: T, minimum: usize, i: usize, found: usize) bool {
+    if (i >= list.len) return false;
+    const next_found = found + @intFromBool(list[i] == element);
+    if (next_found >= minimum) return true;
+    tail return containsScalarFrom(T, list, element, minimum, i + 1, next_found);
+}
+
+/// If `slice` starts with `prefix`, returns the rest of `slice` starting at `prefix.len`.
+pub fn cutPrefix(comptime T: type, slice: []T, prefix: []T) ?[]T {
+    return if (startsWith(T, slice, prefix)) slice[prefix.len..] else null;
+}
+
+/// If `slice` ends with `suffix`, returns `slice` from beginning to start of `suffix`.
+pub fn cutSuffix(comptime T: type, slice: []T, suffix: []T) ?[]T {
+    return if (endsWith(T, slice, suffix)) slice[0 .. slice.len - suffix.len] else null;
+}
+
+/// Splits `haystack` into the part before the first `needle` and the part after it.
+pub fn cut(comptime T: type, haystack: []T, needle: []T) ?struct { []T, []T } {
+    const index = find(T, haystack, needle) orelse return null;
+    return .{ haystack[0..index], haystack[index + needle.len ..] };
+}
+
+/// Splits `haystack` into the part before the last `needle` and the part after it.
+pub fn cutLast(comptime T: type, haystack: []T, needle: []T) ?struct { []T, []T } {
+    const index = findLast(T, haystack, needle) orelse return null;
+    return .{ haystack[0..index], haystack[index + needle.len ..] };
+}
+
+/// Splits `haystack` into the part before the first `needle` and the part after it.
+pub fn cutScalar(comptime T: type, haystack: []T, needle: T) ?struct { []T, []T } {
+    const index = findScalar(T, haystack, needle) orelse return null;
+    return .{ haystack[0..index], haystack[index + 1 ..] };
+}
+
+/// Splits `haystack` into the part before the last `needle` and the part after it.
+pub fn cutScalarLast(comptime T: type, haystack: []T, needle: T) ?struct { []T, []T } {
+    const index = findScalarLast(T, haystack, needle) orelse return null;
+    return .{ haystack[0..index], haystack[index + 1 ..] };
+}
+
+test findDiff {
+    try std.testing.expectEqual(@as(?usize, null), findDiff(u8, "abc", "abc"));
+    try std.testing.expectEqual(@as(?usize, 1), findDiff(u8, "abc", "aXc"));
+    try std.testing.expectEqual(@as(?usize, 2), findDiff(u8, "ab", "abc"));
+    try std.testing.expectEqual(@as(?usize, 2), findDiff(u8, "abc", "ab"));
+    try std.testing.expectEqual(@as(?usize, null), findDiff(u8, "", ""));
+    try std.testing.expectEqual(@as(?usize, 0), indexOfDiff(u8, "", "a"));
+}
+
+test allEqual {
+    try std.testing.expect(allEqual(u8, "aaaa", 'a'));
+    try std.testing.expect(!allEqual(u8, "aaba", 'a'));
+    try std.testing.expect(allEqual(u8, "", 'a'));
+}
+
+test trimStart {
+    try std.testing.expectEqualSlices(u8, "foo\n ", trimStart(u8, " foo\n ", " \n"));
+    try std.testing.expectEqualSlices(u8, "", trimStart(u8, "   ", " "));
+}
+
+test trimEnd {
+    try std.testing.expectEqualSlices(u8, " foo", trimEnd(u8, " foo\n ", " \n"));
+    try std.testing.expectEqualSlices(u8, "", trimEnd(u8, "   ", " "));
+}
+
+test trim {
+    try std.testing.expectEqualSlices(u8, "foo", trim(u8, " foo\n ", " \n"));
+    try std.testing.expectEqualSlices(u8, "foo", trim(u8, "foo", " \n"));
+    try std.testing.expectEqualSlices(u8, "", trim(u8, " \n ", " \n"));
+    try std.testing.expectEqualSlices(u8, "", trim(u8, "", " \n"));
+}
+
+test findScalarPos {
+    try std.testing.expectEqual(@as(?usize, 3), findScalarPos(u8, "abcdabcd", 0, 'd'));
+    try std.testing.expectEqual(@as(?usize, 7), findScalarPos(u8, "abcdabcd", 4, 'd'));
+    try std.testing.expectEqual(@as(?usize, null), findScalarPos(u8, "abcdabcd", 8, 'd'));
+    try std.testing.expectEqual(@as(?usize, null), findScalarPos(u8, "abcdabcd", 0, 'z'));
+    try std.testing.expectEqual(@as(?usize, 1), indexOfScalar(u8, "abc", 'b'));
+    try std.testing.expectEqual(@as(?usize, 2), findScalarLast(u8, "boo", 'o'));
+    try std.testing.expectEqual(@as(?usize, null), findScalarLast(u8, "boo", 'x'));
+    try std.testing.expectEqual(@as(?usize, null), findScalarLast(u8, "", 'x'));
+    const wide = [_]u32{ 0xaa, 0xaa, 0xaa, 0 };
+    try std.testing.expectEqual(@as(?usize, 3), findScalarPos(u32, &wide, 0, 0));
+}
+
+test findAny {
+    try std.testing.expectEqual(@as(?usize, 1), findAny(u8, "a,b", ",b"));
+    try std.testing.expectEqual(@as(?usize, null), findAny(u8, "abc", "xyz"));
+    try std.testing.expectEqual(@as(?usize, 2), findAnyPos(u8, "a,b,c", 2, ",b"));
+    try std.testing.expectEqual(@as(?usize, 3), findAnyPos(u8, "a,b,c", 3, ",b"));
+    try std.testing.expectEqual(@as(?usize, 6), findLastAny(u8, "boo, cat", "abo"));
+    try std.testing.expectEqual(@as(?usize, null), findLastAny(u8, "boo, cat", "xyz"));
+    try std.testing.expectEqual(@as(?usize, 0), indexOfAny(u8, "abc", "a"));
+}
+
+test findNone {
+    try std.testing.expect(findNone(u8, "abc123", "123").? == 0);
+    try std.testing.expect(findLastNone(u8, "abc123", "123").? == 2);
+    try std.testing.expect(findNone(u8, "123abc", "123").? == 3);
+    try std.testing.expect(findLastNone(u8, "123abc", "123").? == 5);
+    try std.testing.expect(findNone(u8, "123123", "123") == null);
+    try std.testing.expect(findNone(u8, "333333", "123") == null);
+
+    try std.testing.expect(findNonePos(u8, "abc123", 3, "321") == null);
+    try std.testing.expect(findNonePos(u8, "abc123", 2, "ab").? == 2);
+}
+
+test findPosLinear {
+    try std.testing.expectEqual(@as(?usize, 0), findPosLinear(u8, "", 0, ""));
+    try std.testing.expectEqual(@as(?usize, 0), findPosLinear(u8, "123", 0, ""));
+
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "", 0, "1"));
+    try std.testing.expectEqual(@as(?usize, 0), findPosLinear(u8, "1", 0, "1"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "2", 0, "1"));
+    try std.testing.expectEqual(@as(?usize, 1), findPosLinear(u8, "21", 0, "1"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "222", 0, "1"));
+
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "1", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "2", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, 0), findPosLinear(u8, "12", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "21", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, 1), findPosLinear(u8, "212", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, 0), findPosLinear(u8, "122", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, 1), findPosLinear(u8, "212112", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "212112", 5, "12"));
+}
+
+test find {
+    try std.testing.expect(find(u8, "one two three four five six seven eight nine ten eleven", "three four").? == 8);
+    try std.testing.expect(findLast(u8, "one two three four five six seven eight nine ten eleven", "three four").? == 8);
+    try std.testing.expect(find(u8, "one two three four five six seven eight nine ten eleven", "two two") == null);
+    try std.testing.expect(findLast(u8, "one two three four five six seven eight nine ten eleven", "two two") == null);
+
+    try std.testing.expect(find(u8, "one two three four five six seven eight nine ten", "").? == 0);
+    try std.testing.expect(findLast(u8, "one two three four five six seven eight nine ten", "").? == 48);
+
+    try std.testing.expect(find(u8, "one two three four", "four").? == 14);
+    try std.testing.expect(findLast(u8, "one two three two four", "two").? == 14);
+    try std.testing.expect(find(u8, "one two three four", "gour") == null);
+    try std.testing.expect(findLast(u8, "one two three four", "gour") == null);
+    try std.testing.expect(find(u8, "foo", "foo").? == 0);
+    try std.testing.expect(findLast(u8, "foo", "foo").? == 0);
+    try std.testing.expect(find(u8, "foo", "fool") == null);
+    try std.testing.expect(findLast(u8, "foo", "lfoo") == null);
+    try std.testing.expect(findLast(u8, "foo", "fool") == null);
+
+    try std.testing.expect(find(u8, "foo foo", "foo").? == 0);
+    try std.testing.expect(findLast(u8, "foo foo", "foo").? == 4);
+    try std.testing.expect(findLastAny(u8, "boo, cat", "abo").? == 6);
+    try std.testing.expect(findScalarLast(u8, "boo", 'o').? == 2);
+    try std.testing.expect(indexOf(u8, "abcabc", "ca").? == 2);
+    try std.testing.expect(lastIndexOf(u8, "abcabc", "ab").? == 3);
+}
+
+test "find multibyte" {
+    const haystack = [_]u16{ 0xbbaa, 0xccbb, 0xddcc, 0xeedd, 0xffee, 0x00ff, 0, 0, 0xbbaa, 0xccbb, 0xddcc, 0xeedd, 0xffee };
+    const needle = [_]u16{ 0xbbaa, 0xccbb, 0xddcc, 0xeedd, 0xffee };
+    try std.testing.expectEqual(@as(?usize, 0), findPos(u16, &haystack, 0, &needle));
+    try std.testing.expectEqual(@as(?usize, 8), findPos(u16, &haystack, 1, &needle));
+    try std.testing.expectEqual(@as(?usize, 8), findLast(u16, &haystack, &needle));
+    const needleLE = [_]u16{ 0xbbbb, 0xcccc, 0xdddd, 0xeeee, 0xffff };
+    try std.testing.expectEqual(@as(?usize, null), findPos(u16, &haystack, 0, &needleLE));
+    try std.testing.expectEqual(@as(?usize, null), findLast(u16, &haystack, &needleLE));
+}
+
+test "findPos empty needle" {
+    try std.testing.expectEqual(@as(?usize, 5), findPos(u8, "abracadabra", 5, ""));
+}
+
+test count {
+    try std.testing.expect(count(u8, "", "h") == 0);
+    try std.testing.expect(count(u8, "h", "h") == 1);
+    try std.testing.expect(count(u8, "hh", "h") == 2);
+    try std.testing.expect(count(u8, "world!", "hello") == 0);
+    try std.testing.expect(count(u8, "hello world!", "hello") == 1);
+    try std.testing.expect(count(u8, "   abcabc   abc", "abc") == 3);
+    try std.testing.expect(count(u8, "udexdcbvbruhasdrw", "bruh") == 1);
+    try std.testing.expect(count(u8, "foo bar", "o bar") == 1);
+    try std.testing.expect(count(u8, "foofoofoo", "foo") == 3);
+    try std.testing.expect(count(u8, "fffffff", "ff") == 3);
+    try std.testing.expect(count(u8, "owowowu", "owowu") == 1);
+}
+
+test countScalar {
+    try std.testing.expectEqual(@as(usize, 0), countScalar(u8, "", 'h'));
+    try std.testing.expectEqual(@as(usize, 1), countScalar(u8, "h", 'h'));
+    try std.testing.expectEqual(@as(usize, 2), countScalar(u8, "hh", 'h'));
+    try std.testing.expectEqual(@as(usize, 2), countScalar(u8, "ahhb", 'h'));
+    try std.testing.expectEqual(@as(usize, 3), countScalar(u8, "   abcabc   abc", 'b'));
+}
+
+test containsAtLeast {
+    try std.testing.expect(containsAtLeast(u8, "aa", 0, "a"));
+    try std.testing.expect(containsAtLeast(u8, "aa", 1, "a"));
+    try std.testing.expect(containsAtLeast(u8, "aa", 2, "a"));
+    try std.testing.expect(!containsAtLeast(u8, "aa", 3, "a"));
+
+    try std.testing.expect(containsAtLeast(u8, "radaradar", 1, "radar"));
+    try std.testing.expect(!containsAtLeast(u8, "radaradar", 2, "radar"));
+
+    try std.testing.expect(containsAtLeast(u8, "radarradaradarradar", 3, "radar"));
+    try std.testing.expect(!containsAtLeast(u8, "radarradaradarradar", 4, "radar"));
+
+    try std.testing.expect(containsAtLeast(u8, "   radar      radar   ", 2, "radar"));
+    try std.testing.expect(!containsAtLeast(u8, "   radar      radar   ", 3, "radar"));
+}
+
+test containsAtLeastScalar {
+    try std.testing.expect(containsAtLeastScalar(u8, "aa", 'a', 0));
+    try std.testing.expect(containsAtLeastScalar(u8, "aa", 'a', 1));
+    try std.testing.expect(containsAtLeastScalar(u8, "aa", 'a', 2));
+    try std.testing.expect(!containsAtLeastScalar(u8, "aa", 'a', 3));
+
+    try std.testing.expect(containsAtLeastScalar(u8, "adadda", 'd', 3));
+    try std.testing.expect(!containsAtLeastScalar(u8, "adadda", 'd', 4));
+}
+
+test startsWith {
+    try std.testing.expect(startsWith(u8, "Bob", "Bo"));
+    try std.testing.expect(!startsWith(u8, "Needle in haystack", "haystack"));
+    try std.testing.expect(startsWith(u8, "abc", ""));
+}
+
+test endsWith {
+    try std.testing.expect(endsWith(u8, "Needle in haystack", "haystack"));
+    try std.testing.expect(!endsWith(u8, "Bob", "Bo"));
+    try std.testing.expect(endsWith(u8, "abc", ""));
+}
+
+test cutPrefix {
+    try std.testing.expectEqualStrings("bar", cutPrefix(u8, "foobar", "foo").?);
+    try std.testing.expect(cutPrefix(u8, "foobar", "baz") == null);
+}
+
+test cutSuffix {
+    try std.testing.expectEqualStrings("foo", cutSuffix(u8, "foobar", "bar").?);
+    try std.testing.expect(cutSuffix(u8, "foobar", "baz") == null);
+}
+
+test cut {
+    const parts = cut(u8, "foo=bar=baz", "=").?;
+    try std.testing.expectEqualStrings("foo", parts[0]);
+    try std.testing.expectEqualStrings("bar=baz", parts[1]);
+    try std.testing.expect(cut(u8, "foobar", "=") == null);
+    const wide = cut(u8, "a, b, c", ", ").?;
+    try std.testing.expectEqualStrings("a", wide[0]);
+    try std.testing.expectEqualStrings("b, c", wide[1]);
+}
+
+test cutLast {
+    const parts = cutLast(u8, "foo=bar=baz", "=").?;
+    try std.testing.expectEqualStrings("foo=bar", parts[0]);
+    try std.testing.expectEqualStrings("baz", parts[1]);
+    try std.testing.expect(cutLast(u8, "foobar", "=") == null);
+}
+
+test cutScalar {
+    const parts = cutScalar(u8, "foo=bar=baz", '=').?;
+    try std.testing.expectEqualStrings("foo", parts[0]);
+    try std.testing.expectEqualStrings("bar=baz", parts[1]);
+    try std.testing.expect(cutScalar(u8, "foobar", '=') == null);
+}
+
+test cutScalarLast {
+    const parts = cutScalarLast(u8, "foo=bar=baz", '=').?;
+    try std.testing.expectEqualStrings("foo=bar", parts[0]);
+    try std.testing.expectEqualStrings("baz", parts[1]);
+    try std.testing.expect(cutScalarLast(u8, "foobar", '=') == null);
+}
+
+test lessThan {
+    try std.testing.expect(lessThan(u8, "a", "b"));
+    try std.testing.expect(lessThan(u8, "a", "aa"));
+    try std.testing.expect(!lessThan(u8, "b", "a"));
+    try std.testing.expect(!lessThan(u8, "a", "a"));
+}
+
+// ---- tokenizing and splitting ------------------------------------------------------------------------
+//
+// Zig's iterators advance through `next(self: *Self)`. Gig's are plain values: `next` takes the iterator and
+// returns a pair of the iterator past the item and the item, `.{ it, item }`. `peek` and `rest` only read.
+
+/// Returns an iterator that iterates over the slices of `buffer` that
+/// are separated by any item in `delimiters`. Empty slices are skipped.
+///
+/// `tokenizeAny(u8, "   abc|def ||  ghi  ", " |")` will return slices
+/// for "abc", "def", "ghi", null, in that order.
+///
+/// If `buffer` is empty, the iterator will return null.
+/// If none of `delimiters` exist in buffer,
+/// the iterator will return `buffer`, null, in that order.
+///
+/// See also: `tokenizeSequence`, `tokenizeScalar`,
+///           `splitSequence`,`splitAny`, and `splitScalar`
+pub fn tokenizeAny(comptime T: type, buffer: []T, delimiters: []T) TokenIterator(T, .any) {
+    return .{
+        .index = 0,
+        .buffer = buffer,
+        .delimiter = delimiters,
+    };
+}
+
+/// Returns an iterator that iterates over the slices of `buffer` that
+/// are separated by the sequence in `delimiter`. Empty slices are skipped.
+///
+/// `tokenizeSequence(u8, "<<<some><><thing>", "<>")` will return slices
+/// for "<<some", "thing>", null, in that order.
+///
+/// If `buffer` is empty, the iterator will return null.
+/// If `delimiter` does not exist in buffer,
+/// the iterator will return `buffer`, null, in that order.
+/// The delimiter length must not be zero.
+///
+/// See also: `tokenizeAny`, `tokenizeScalar`,
+///           `splitSequence`,`splitAny`, and `splitScalar`
+pub fn tokenizeSequence(comptime T: type, buffer: []T, delimiter: []T) TokenIterator(T, .sequence) {
+    std.debug.assert(delimiter.len != 0);
+    return .{
+        .index = 0,
+        .buffer = buffer,
+        .delimiter = delimiter,
+    };
+}
+
+/// Returns an iterator that iterates over the slices of `buffer` that
+/// are separated by `delimiter`. Empty slices are skipped.
+///
+/// `tokenizeScalar(u8, "   abc def     ghi  ", ' ')` will return slices
+/// for "abc", "def", "ghi", null, in that order.
+///
+/// If `buffer` is empty, the iterator will return null.
+/// If `delimiter` does not exist in buffer,
+/// the iterator will return `buffer`, null, in that order.
+///
+/// See also: `tokenizeAny`, `tokenizeSequence`,
+///           `splitSequence`,`splitAny`, and `splitScalar`
+pub fn tokenizeScalar(comptime T: type, buffer: []T, delimiter: T) TokenIterator(T, .scalar) {
+    return .{
+        .index = 0,
+        .buffer = buffer,
+        .delimiter = delimiter,
+    };
+}
+
+/// Returns an iterator that iterates over the slices of `buffer` that
+/// are separated by the byte sequence in `delimiter`.
+///
+/// `splitSequence(u8, "abc||def||||ghi", "||")` will return slices
+/// for "abc", "def", "", "ghi", null, in that order.
+///
+/// If `delimiter` does not exist in buffer,
+/// the iterator will return `buffer`, null, in that order.
+/// The delimiter length must not be zero.
+///
+/// See also: `splitAny`, `splitScalar`, `splitBackwardsSequence`,
+///           `splitBackwardsAny`,`splitBackwardsScalar`,
+///           `tokenizeAny`, `tokenizeSequence`, and `tokenizeScalar`.
+pub fn splitSequence(comptime T: type, buffer: []T, delimiter: []T) SplitIterator(T, .sequence) {
+    std.debug.assert(delimiter.len != 0);
+    return .{
+        .index = 0,
+        .buffer = buffer,
+        .delimiter = delimiter,
+    };
+}
+
+/// Returns an iterator that iterates over the slices of `buffer` that
+/// are separated by any item in `delimiters`.
+///
+/// `splitAny(u8, "abc,def||ghi", "|,")` will return slices
+/// for "abc", "def", "", "ghi", null, in that order.
+///
+/// If none of `delimiters` exist in buffer,
+/// the iterator will return `buffer`, null, in that order.
+///
+/// See also: `splitSequence`, `splitScalar`, `splitBackwardsSequence`,
+///           `splitBackwardsAny`,`splitBackwardsScalar`,
+///           `tokenizeAny`, `tokenizeSequence`, and `tokenizeScalar`.
+pub fn splitAny(comptime T: type, buffer: []T, delimiters: []T) SplitIterator(T, .any) {
+    return .{
+        .index = 0,
+        .buffer = buffer,
+        .delimiter = delimiters,
+    };
+}
+
+/// Returns an iterator that iterates over the slices of `buffer` that
+/// are separated by `delimiter`.
+///
+/// `splitScalar(u8, "abc|def||ghi", '|')` will return slices
+/// for "abc", "def", "", "ghi", null, in that order.
+///
+/// If `delimiter` does not exist in buffer,
+/// the iterator will return `buffer`, null, in that order.
+///
+/// See also: `splitSequence`, `splitAny`, `splitBackwardsSequence`,
+///           `splitBackwardsAny`,`splitBackwardsScalar`,
+///           `tokenizeAny`, `tokenizeSequence`, and `tokenizeScalar`.
+pub fn splitScalar(comptime T: type, buffer: []T, delimiter: T) SplitIterator(T, .scalar) {
+    return .{
+        .index = 0,
+        .buffer = buffer,
+        .delimiter = delimiter,
+    };
+}
+
+/// Returns an iterator that iterates backwards over the slices of `buffer` that
+/// are separated by the sequence in `delimiter`.
+///
+/// `splitBackwardsSequence(u8, "abc||def||||ghi", "||")` will return slices
+/// for "ghi", "", "def", "abc", null, in that order.
+///
+/// If `delimiter` does not exist in buffer,
+/// the iterator will return `buffer`, null, in that order.
+/// The delimiter length must not be zero.
+///
+/// See also: `splitBackwardsAny`, `splitBackwardsScalar`,
+///           `splitSequence`, `splitAny`,`splitScalar`,
+///           `tokenizeAny`, `tokenizeSequence`, and `tokenizeScalar`.
+pub fn splitBackwardsSequence(comptime T: type, buffer: []T, delimiter: []T) SplitBackwardsIterator(T, .sequence) {
+    std.debug.assert(delimiter.len != 0);
+    return .{
+        .index = buffer.len,
+        .buffer = buffer,
+        .delimiter = delimiter,
+    };
+}
+
+/// Returns an iterator that iterates backwards over the slices of `buffer` that
+/// are separated by any item in `delimiters`.
+///
+/// `splitBackwardsAny(u8, "abc,def||ghi", "|,")` will return slices
+/// for "ghi", "", "def", "abc", null, in that order.
+///
+/// If none of `delimiters` exist in buffer,
+/// the iterator will return `buffer`, null, in that order.
+///
+/// See also: `splitBackwardsSequence`, `splitBackwardsScalar`,
+///           `splitSequence`, `splitAny`,`splitScalar`,
+///           `tokenizeAny`, `tokenizeSequence`, and `tokenizeScalar`.
+pub fn splitBackwardsAny(comptime T: type, buffer: []T, delimiters: []T) SplitBackwardsIterator(T, .any) {
+    return .{
+        .index = buffer.len,
+        .buffer = buffer,
+        .delimiter = delimiters,
+    };
+}
+
+/// Returns an iterator that iterates backwards over the slices of `buffer` that
+/// are separated by `delimiter`.
+///
+/// `splitBackwardsScalar(u8, "abc|def||ghi", '|')` will return slices
+/// for "ghi", "", "def", "abc", null, in that order.
+///
+/// If `delimiter` does not exist in buffer,
+/// the iterator will return `buffer`, null, in that order.
+///
+/// See also: `splitBackwardsSequence`, `splitBackwardsAny`,
+///           `splitSequence`, `splitAny`,`splitScalar`,
+///           `tokenizeAny`, `tokenizeSequence`, and `tokenizeScalar`.
+pub fn splitBackwardsScalar(comptime T: type, buffer: []T, delimiter: T) SplitBackwardsIterator(T, .scalar) {
+    return .{
+        .index = buffer.len,
+        .buffer = buffer,
+        .delimiter = delimiter,
+    };
+}
+
+/// Returns an iterator with a sliding window of slices for `buffer`.
+/// The sliding window has length `size` and on every iteration moves
+/// forward by `advance`.
+///
+/// Extract data for moving average with:
+/// `window(u8, "abcdefg", 3, 1)` will return slices
+/// "abc", "bcd", "cde", "def", "efg", null, in that order.
+///
+/// Chunk or split every N items with:
+/// `window(u8, "abcdefg", 3, 3)` will return slices
+/// "abc", "def", "g", null, in that order.
+///
+/// Pick every even index with:
+/// `window(u8, "abcdefg", 1, 2)` will return slices
+/// "a", "c", "e", "g" null, in that order.
+///
+/// The `size` and `advance` must be not be zero.
+pub fn window(comptime T: type, buffer: []T, size: usize, advance: usize) WindowIterator(T) {
+    std.debug.assert(size != 0);
+    std.debug.assert(advance != 0);
+    return .{
+        .index = if (buffer.len > 0) 0 else null,
+        .buffer = buffer,
+        .size = size,
+        .advance = advance,
+    };
+}
+
+pub const DelimiterType = enum { sequence, any, scalar };
+
+/// Iterator type for tokenization operations, skipping empty sequences and delimiter sequences.
+pub fn TokenIterator(comptime T: type, comptime delimiter_type: DelimiterType) type {
+    return struct {
+        buffer: []T,
+        delimiter: switch (delimiter_type) {
+            .sequence, .any => []T,
+            .scalar => T,
+        },
+        index: usize,
+
+        const Self = @This();
+
+        /// Returns the iterator past the current token and the token, or the same iterator and null if
+        /// tokenization is complete.
+        pub fn next(self: Self) struct { Self, ?[]T } {
+            const start = skipDelimiters(self, self.index);
+            if (start == self.buffer.len) return .{ self.at(start), null };
+            const end = tokenEnd(self, start);
+            return .{ self.at(end), self.buffer[start..end] };
+        }
+
+        /// Returns a slice of the current token, or null if tokenization is
+        /// complete. Does not advance to the next token.
+        pub fn peek(self: Self) ?[]T {
+            const start = skipDelimiters(self, self.index);
+            if (start == self.buffer.len) return null;
+            return self.buffer[start..tokenEnd(self, start)];
+        }
+
+        /// Returns a slice of the remaining bytes. Does not affect iterator state.
+        pub fn rest(self: Self) []T {
+            return self.buffer[skipDelimiters(self, self.index)..];
+        }
+
+        /// Returns the iterator at the initial token.
+        pub fn reset(self: Self) Self {
+            return self.at(0);
+        }
+
+        fn at(self: Self, index: usize) Self {
+            return .{ .buffer = self.buffer, .delimiter = self.delimiter, .index = index };
+        }
+
+        fn skipDelimiters(self: Self, index: usize) usize {
+            if (index >= self.buffer.len or !isDelimiter(self, index)) return index;
+            tail return skipDelimiters(self, index + switch (delimiter_type) {
+                .sequence => self.delimiter.len,
+                .any, .scalar => 1,
+            });
+        }
+
+        fn tokenEnd(self: Self, end: usize) usize {
+            if (end >= self.buffer.len or isDelimiter(self, end)) return end;
+            tail return tokenEnd(self, end + 1);
+        }
+
+        fn isDelimiter(self: Self, index: usize) bool {
+            switch (delimiter_type) {
+                .sequence => return startsWith(T, self.buffer[index..], self.delimiter),
+                .any => return findScalar(T, self.delimiter, self.buffer[index]) != null,
+                .scalar => return self.buffer[index] == self.delimiter,
+            }
+        }
+    };
+}
+
+/// Iterator type for splitting operations, including empty sequences between delimiters.
+pub fn SplitIterator(comptime T: type, comptime delimiter_type: DelimiterType) type {
+    return struct {
+        buffer: []T,
+        index: ?usize,
+        delimiter: switch (delimiter_type) {
+            .sequence, .any => []T,
+            .scalar => T,
+        },
+
+        const Self = @This();
+
+        /// Returns the iterator past the first field and the first field.
+        /// Call this only to get the first field and then use `next` to get all subsequent fields.
+        /// Asserts that iteration has not begun.
+        pub fn first(self: Self) struct { Self, []T } {
+            std.debug.assert(self.index.? == 0);
+            const r = self.next();
+            return .{ r[0], r[1].? };
+        }
+
+        /// Returns the iterator past the next field and the field, or the same iterator and null if splitting
+        /// is complete.
+        pub fn next(self: Self) struct { Self, ?[]T } {
+            const start = self.index orelse return .{ self, null };
+            if (delimiterPos(self, start)) |delim_start| {
+                const after = delim_start + switch (delimiter_type) {
+                    .sequence => self.delimiter.len,
+                    .any, .scalar => 1,
+                };
+                return .{ self.at(after), self.buffer[start..delim_start] };
+            }
+            return .{ self.at(null), self.buffer[start..] };
+        }
+
+        /// Returns a slice of the next field, or null if splitting is complete.
+        /// This method does not alter the iterator.
+        pub fn peek(self: Self) ?[]T {
+            const start = self.index orelse return null;
+            const end = delimiterPos(self, start) orelse self.buffer.len;
+            return self.buffer[start..end];
+        }
+
+        /// Returns a slice of the remaining bytes. Does not affect iterator state.
+        pub fn rest(self: Self) []T {
+            const end = self.buffer.len;
+            const start = self.index orelse end;
+            return self.buffer[start..end];
+        }
+
+        /// Returns the iterator at the initial slice.
+        pub fn reset(self: Self) Self {
+            return self.at(0);
+        }
+
+        fn at(self: Self, index: ?usize) Self {
+            return .{ .buffer = self.buffer, .index = index, .delimiter = self.delimiter };
+        }
+
+        fn delimiterPos(self: Self, start: usize) ?usize {
+            return switch (delimiter_type) {
+                .sequence => findPos(T, self.buffer, start, self.delimiter),
+                .any => findAnyPos(T, self.buffer, start, self.delimiter),
+                .scalar => findScalarPos(T, self.buffer, start, self.delimiter),
+            };
+        }
+    };
+}
+
+/// Iterator type for splitting operations from the end backwards, including empty sequences.
+pub fn SplitBackwardsIterator(comptime T: type, comptime delimiter_type: DelimiterType) type {
+    return struct {
+        buffer: []T,
+        index: ?usize,
+        delimiter: switch (delimiter_type) {
+            .sequence, .any => []T,
+            .scalar => T,
+        },
+
+        const Self = @This();
+
+        /// Returns the iterator past the first field and the first field.
+        /// Call this only to get the first field and then use `next` to get all subsequent fields.
+        /// Asserts that iteration has not begun.
+        pub fn first(self: Self) struct { Self, []T } {
+            std.debug.assert(self.index.? == self.buffer.len);
+            const r = self.next();
+            return .{ r[0], r[1].? };
+        }
+
+        /// Returns the iterator past the next field and the field, or the same iterator and null if splitting
+        /// is complete.
+        pub fn next(self: Self) struct { Self, ?[]T } {
+            const end = self.index orelse return .{ self, null };
+            const found = switch (delimiter_type) {
+                .sequence => findLast(T, self.buffer[0..end], self.delimiter),
+                .any => findLastAny(T, self.buffer[0..end], self.delimiter),
+                .scalar => findScalarLast(T, self.buffer[0..end], self.delimiter),
+            };
+            if (found) |delim_start| {
+                const start = delim_start + switch (delimiter_type) {
+                    .sequence => self.delimiter.len,
+                    .any, .scalar => 1,
+                };
+                return .{ self.at(delim_start), self.buffer[start..end] };
+            }
+            return .{ self.at(null), self.buffer[0..end] };
+        }
+
+        /// Returns a slice of the remaining bytes. Does not affect iterator state.
+        pub fn rest(self: Self) []T {
+            const end = self.index orelse 0;
+            return self.buffer[0..end];
+        }
+
+        /// Returns the iterator at the initial slice.
+        pub fn reset(self: Self) Self {
+            return self.at(self.buffer.len);
+        }
+
+        fn at(self: Self, index: ?usize) Self {
+            return .{ .buffer = self.buffer, .index = index, .delimiter = self.delimiter };
+        }
+    };
+}
+
+/// Iterator type returned by the `window` function for sliding window operations.
+pub fn WindowIterator(comptime T: type) type {
+    return struct {
+        buffer: []T,
+        index: ?usize,
+        size: usize,
+        advance: usize,
+
+        const Self = @This();
+
+        /// Returns the iterator past the next window and the window, or the same iterator and null if the
+        /// window is at the end.
+        pub fn next(self: Self) struct { Self, ?[]T } {
+            const start = self.index orelse return .{ self, null };
+            const next_index = start + self.advance;
+            if (start + self.size < self.buffer.len) {
+                return .{ self.at(if (next_index < self.buffer.len) next_index else null), self.buffer[start .. start + self.size] };
+            }
+            return .{ self.at(null), self.buffer[start..] };
+        }
+
+        /// Returns the iterator at the initial window.
+        pub fn reset(self: Self) Self {
+            return self.at(0);
+        }
+
+        fn at(self: Self, index: ?usize) Self {
+            return .{ .buffer = self.buffer, .index = index, .size = self.size, .advance = self.advance };
+        }
+    };
+}
+
+/// Returned by `reverseIterator`. `T` is a slice or a reference to an array.
+pub fn ReverseIterator(comptime T: type) type {
+    const Element = std.meta.Elem(T);
+    return struct {
+        buffer: []Element,
+        index: usize,
+
+        const Self = @This();
+
+        /// Returns the iterator past the next element (counting from the end) and the element, or the same
+        /// iterator and null at the beginning.
+        pub fn next(self: Self) struct { Self, ?Element } {
+            if (self.index == 0) return .{ self, null };
+            return .{ .{ .buffer = self.buffer, .index = self.index - 1 }, self.buffer[self.index - 1] };
+        }
+    };
+}
+
+/// Iterates over a slice (or a reference to an array) in reverse.
+pub fn reverseIterator(slice: anytype) ReverseIterator(@TypeOf(slice)) {
+    return .{ .buffer = slice, .index = slice.len };
+}
+
+/// Checks that `it` yields exactly the items of `expected`, then null.
+fn expectItems(it: anytype, expected: [][]u8) !void {
+    return expectItemsFrom(it, expected, 0);
+}
+
+fn expectItemsFrom(it: anytype, expected: [][]u8, i: usize) !void {
+    const r = it.next();
+    if (i >= expected.len) {
+        try std.testing.expect(r[1] == null);
+        return;
+    }
+    try std.testing.expectEqualSlices(u8, expected[i], r[1].?);
+    return expectItemsFrom(r[0], expected, i + 1);
+}
+
+test tokenizeScalar {
+    const it = tokenizeScalar(u8, "   abc def   ghi  ", ' ');
+    const a = it.next();
+    try std.testing.expect(eql(u8, a[1].?, "abc"));
+    try std.testing.expect(eql(u8, a[0].peek().?, "def"));
+    const b = a[0].next();
+    try std.testing.expect(eql(u8, b[1].?, "def"));
+    const c = b[0].next();
+    try std.testing.expect(eql(u8, c[1].?, "ghi"));
+    const d = c[0].next();
+    try std.testing.expect(d[1] == null);
+    try std.testing.expect(d[0].peek() == null);
+
+    try expectItems(tokenizeScalar(u8, "..\\bob", '\\'), &[_][]u8{ "..", "bob" });
+    const first = tokenizeScalar(u8, "..\\bob", '\\').next();
+    try std.testing.expect(eql(u8, "..", "..\\bob"[0..first[0].index]));
+
+    try expectItems(tokenizeScalar(u8, "//a/b", '/'), &[_][]u8{ "a", "b" });
+    try expectItems(tokenizeScalar(u8, "|", '|'), &[_][]u8{});
+    try std.testing.expect(tokenizeScalar(u8, "|", '|').peek() == null);
+    try expectItems(tokenizeScalar(u8, "", '|'), &[_][]u8{});
+    try std.testing.expect(tokenizeScalar(u8, "", '|').peek() == null);
+    try expectItems(tokenizeScalar(u8, "hello", ' '), &[_][]u8{"hello"});
+
+    const wide = [_]u16{ 'h', 'i', ' ', 'y', 'o' };
+    const wit = tokenizeScalar(u16, &wide, ' ');
+    const w1 = wit.next();
+    try std.testing.expect(eql(u16, w1[1].?, &[_]u16{ 'h', 'i' }));
+    const w2 = w1[0].next();
+    try std.testing.expect(eql(u16, w2[1].?, &[_]u16{ 'y', 'o' }));
+    try std.testing.expect(w2[0].next()[1] == null);
+
+    const r = tokenizeScalar(u8, "  abc def", ' ');
+    try std.testing.expectEqualStrings("abc def", r.rest());
+}
+
+test tokenizeAny {
+    try expectItems(tokenizeAny(u8, "a|b,c/d e", " /,|"), &[_][]u8{ "a", "b", "c", "d", "e" });
+    try std.testing.expect(eql(u8, tokenizeAny(u8, "a|b,c/d e", " /,|").peek().?, "a"));
+    try expectItems(tokenizeAny(u8, "hello", ""), &[_][]u8{"hello"});
+    try expectItems(tokenizeAny(u8, " |, ", " /,|"), &[_][]u8{});
+}
+
+test tokenizeSequence {
+    try expectItems(tokenizeSequence(u8, "a<>b<><>c><>d><", "<>"), &[_][]u8{ "a", "b", "c>", "d><" });
+    const it = tokenizeSequence(u8, "a<>b<><>c><>d><", "<>").next()[0];
+    try std.testing.expectEqualStrings("b", it.peek().?);
+    try std.testing.expectEqualStrings("b<><>c><>d><", it.rest());
+    try expectItems(tokenizeSequence(u8, "<>", "<>"), &[_][]u8{});
+}
+
+test "tokenize (reset)" {
+    const it = tokenizeAny(u8, "   abc def   ghi  ", " ");
+    const done = it.next()[0].next()[0].next()[0];
+    try expectItems(done.reset(), &[_][]u8{ "abc", "def", "ghi" });
+
+    const sq = tokenizeSequence(u8, "<><>abc<>def<><>ghi<>", "<>");
+    const sq_done = sq.next()[0].next()[0].next()[0];
+    try expectItems(sq_done.reset(), &[_][]u8{ "abc", "def", "ghi" });
+
+    const sc = tokenizeScalar(u8, "   abc def   ghi  ", ' ');
+    const sc_done = sc.next()[0].next()[0].next()[0];
+    try expectItems(sc_done.reset(), &[_][]u8{ "abc", "def", "ghi" });
+}
+
+test splitScalar {
+    const it = splitScalar(u8, "abc|def||ghi", '|');
+    try std.testing.expectEqualSlices(u8, it.rest(), "abc|def||ghi");
+    const f = it.first();
+    try std.testing.expectEqualSlices(u8, f[1], "abc");
+    try std.testing.expectEqualSlices(u8, f[0].rest(), "def||ghi");
+    try std.testing.expectEqualSlices(u8, f[0].peek().?, "def");
+    const a = f[0].next();
+    try std.testing.expectEqualSlices(u8, a[1].?, "def");
+    try std.testing.expectEqualSlices(u8, a[0].rest(), "|ghi");
+    const b = a[0].next();
+    try std.testing.expectEqualSlices(u8, b[1].?, "");
+    try std.testing.expectEqualSlices(u8, b[0].rest(), "ghi");
+    try std.testing.expectEqualSlices(u8, b[0].peek().?, "ghi");
+    const c = b[0].next();
+    try std.testing.expectEqualSlices(u8, c[1].?, "ghi");
+    try std.testing.expectEqualSlices(u8, c[0].rest(), "");
+    try std.testing.expect(c[0].peek() == null);
+    try std.testing.expect(c[0].next()[1] == null);
+
+    try std.testing.expectEqualSlices(u8, splitScalar(u8, "", '|').first()[1], "");
+    try std.testing.expect(splitScalar(u8, "", '|').first()[0].next()[1] == null);
+
+    const bar = splitScalar(u8, "|", '|').first();
+    try std.testing.expectEqualSlices(u8, bar[1], "");
+    const bar2 = bar[0].next();
+    try std.testing.expectEqualSlices(u8, bar2[1].?, "");
+    try std.testing.expect(bar2[0].peek() == null);
+    try std.testing.expect(bar2[0].next()[1] == null);
+
+    try expectItems(splitScalar(u8, "hello", ' '), &[_][]u8{"hello"});
+
+    const wide = [_]u16{ 'a', '|', 'b' };
+    const w1 = splitScalar(u16, &wide, '|').first();
+    try std.testing.expectEqualSlices(u16, w1[1], &[_]u16{'a'});
+    try std.testing.expectEqualSlices(u16, w1[0].next()[1].?, &[_]u16{'b'});
+}
+
+test splitSequence {
+    const it = splitSequence(u8, "a, b ,, c, d, e", ", ");
+    const f = it.first();
+    try std.testing.expectEqualSlices(u8, f[1], "a");
+    try std.testing.expectEqualSlices(u8, f[0].rest(), "b ,, c, d, e");
+    try expectItems(f[0], &[_][]u8{ "b ,", "c", "d", "e" });
+    try expectItems(splitSequence(u8, "abc||def||||ghi", "||"), &[_][]u8{ "abc", "def", "", "ghi" });
+}
+
+test splitAny {
+    const it = splitAny(u8, "a,b, c d e", ", ");
+    const f = it.first();
+    try std.testing.expectEqualSlices(u8, f[1], "a");
+    try std.testing.expectEqualSlices(u8, f[0].rest(), "b, c d e");
+    try expectItems(f[0], &[_][]u8{ "b", "", "c", "d", "e" });
+    try expectItems(splitAny(u8, "hello", ""), &[_][]u8{"hello"});
+}
+
+test "split (reset)" {
+    const a = splitSequence(u8, "abc def ghi", " ");
+    const a_done = a.first()[0].next()[0].next()[0];
+    try expectItems(a_done.reset(), &[_][]u8{ "abc", "def", "ghi" });
+
+    const b = splitAny(u8, "abc def,ghi", " ,");
+    const b_done = b.first()[0].next()[0].next()[0];
+    try expectItems(b_done.reset(), &[_][]u8{ "abc", "def", "ghi" });
+
+    const c = splitScalar(u8, "abc def ghi", ' ');
+    const c_done = c.first()[0].next()[0].next()[0];
+    try expectItems(c_done.reset(), &[_][]u8{ "abc", "def", "ghi" });
+}
+
+test splitBackwardsScalar {
+    const it = splitBackwardsScalar(u8, "abc|def||ghi", '|');
+    try std.testing.expectEqualSlices(u8, it.rest(), "abc|def||ghi");
+    const f = it.first();
+    try std.testing.expectEqualSlices(u8, f[1], "ghi");
+    try std.testing.expectEqualSlices(u8, f[0].rest(), "abc|def|");
+    const a = f[0].next();
+    try std.testing.expectEqualSlices(u8, a[1].?, "");
+    try std.testing.expectEqualSlices(u8, a[0].rest(), "abc|def");
+    const b = a[0].next();
+    try std.testing.expectEqualSlices(u8, b[1].?, "def");
+    try std.testing.expectEqualSlices(u8, b[0].rest(), "abc");
+    const c = b[0].next();
+    try std.testing.expectEqualSlices(u8, c[1].?, "abc");
+    try std.testing.expectEqualSlices(u8, c[0].rest(), "");
+    try std.testing.expect(c[0].next()[1] == null);
+
+    const empty = splitBackwardsScalar(u8, "", '|').first();
+    try std.testing.expectEqualSlices(u8, empty[1], "");
+    try std.testing.expect(empty[0].next()[1] == null);
+
+    const bar = splitBackwardsScalar(u8, "|", '|').first();
+    try std.testing.expectEqualSlices(u8, bar[1], "");
+    const bar2 = bar[0].next();
+    try std.testing.expectEqualSlices(u8, bar2[1].?, "");
+    try std.testing.expect(bar2[0].next()[1] == null);
+
+    try expectItems(splitBackwardsScalar(u8, "hello", ' '), &[_][]u8{"hello"});
+}
+
+test splitBackwardsSequence {
+    const it = splitBackwardsSequence(u8, "a, b ,, c, d, e", ", ");
+    try std.testing.expectEqualSlices(u8, it.rest(), "a, b ,, c, d, e");
+    const f = it.first();
+    try std.testing.expectEqualSlices(u8, f[1], "e");
+    try std.testing.expectEqualSlices(u8, f[0].rest(), "a, b ,, c, d");
+    const d = f[0].next();
+    try std.testing.expectEqualSlices(u8, d[1].?, "d");
+    try std.testing.expectEqualSlices(u8, d[0].rest(), "a, b ,, c");
+    try expectItems(f[0], &[_][]u8{ "d", "c", "b ,", "a" });
+    try expectItems(splitBackwardsSequence(u8, "abc||def||||ghi", "||"), &[_][]u8{ "ghi", "", "def", "abc" });
+}
+
+test splitBackwardsAny {
+    const it = splitBackwardsAny(u8, "a,b, c d e", ", ");
+    try std.testing.expectEqualSlices(u8, it.rest(), "a,b, c d e");
+    const f = it.first();
+    try std.testing.expectEqualSlices(u8, f[1], "e");
+    try std.testing.expectEqualSlices(u8, f[0].rest(), "a,b, c d");
+    try expectItems(f[0], &[_][]u8{ "d", "c", "", "b", "a" });
+}
+
+test "splitBackwards (reset)" {
+    const a = splitBackwardsSequence(u8, "abc def ghi", " ");
+    const a_done = a.first()[0].next()[0].next()[0];
+    try expectItems(a_done.reset(), &[_][]u8{ "ghi", "def", "abc" });
+
+    const b = splitBackwardsAny(u8, "abc def,ghi", " ,");
+    const b_done = b.first()[0].next()[0].next()[0];
+    try expectItems(b_done.reset(), &[_][]u8{ "ghi", "def", "abc" });
+
+    const c = splitBackwardsScalar(u8, "abc def ghi", ' ');
+    const c_done = c.first()[0].next()[0].next()[0];
+    try expectItems(c_done.reset(), &[_][]u8{ "ghi", "def", "abc" });
+}
+
+test window {
+    try expectItems(window(u8, "abcdefg", 3, 1), &[_][]u8{ "abc", "bcd", "cde", "def", "efg" });
+    try expectItems(window(u8, "abcdefg", 3, 3), &[_][]u8{ "abc", "def", "g" });
+    try expectItems(window(u8, "abcdefg", 1, 2), &[_][]u8{ "a", "c", "e", "g" });
+    try expectItems(window(u8, "abcdefgh", 1, 2), &[_][]u8{ "a", "c", "e", "g" });
+    try expectItems(window(u8, "abcdefg", 3, 2), &[_][]u8{ "abc", "cde", "efg" });
+    try expectItems(window(u8, "abcdefg", 1, 7), &[_][]u8{"a"});
+    try expectItems(window(u8, "abcdefg", 2, 3), &[_][]u8{ "ab", "de", "g" });
+    try expectItems(window(u8, "abcdefg", 5, 1), &[_][]u8{ "abcde", "bcdef", "cdefg" });
+    try expectItems(window(u8, "abcdefg", 7, 7), &[_][]u8{"abcdefg"});
+    try expectItems(window(u8, "", 3, 1), &[_][]u8{});
+
+    const it = window(u8, "abcdefg", 3, 1);
+    const done = it.next()[0].next()[0];
+    try std.testing.expectEqualSlices(u8, "abc", it.reset().next()[1].?);
+    try std.testing.expectEqualSlices(u8, "cde", done.next()[1].?);
+}
+
+test reverseIterator {
+    const it = reverseIterator("abc");
+    const a = it.next();
+    try std.testing.expectEqual(@as(?u8, 'c'), a[1]);
+    const b = a[0].next();
+    try std.testing.expectEqual(@as(?u8, 'b'), b[1]);
+    const c = b[0].next();
+    try std.testing.expectEqual(@as(?u8, 'a'), c[1]);
+    try std.testing.expectEqual(@as(?u8, null), c[0].next()[1]);
+
+    const array = [2]i32{ 3, 7 };
+    const aa = reverseIterator(&array).next();
+    try std.testing.expectEqual(@as(?i32, 7), aa[1]);
+    try std.testing.expectEqual(@as(?i32, 3), aa[0].next()[1]);
+}
+
+// ---- alignment ---------------------------------------------------------------------------------------
+
+/// Stored as a power-of-two.
+pub const Alignment = enum(std.math.Log2Int(usize)) {
+    @"1" = 0,
+    @"2" = 1,
+    @"4" = 2,
+    @"8" = 3,
+    @"16" = 4,
+    @"32" = 5,
+    @"64" = 6,
+    _,
+
+    pub fn toByteUnits(a: Alignment) usize {
+        return @as(usize, 1) << @backingInt(a);
+    }
+
+    pub fn fromByteUnits(n: usize) Alignment {
+        std.debug.assert(std.math.isPowerOfTwo(n));
+        return @fromBackingInt(@intCast(@ctz(n)));
+    }
+
+    pub fn fromByteUnitsOptional(maybe_n: ?usize) ?Alignment {
+        return if (maybe_n) |n| fromByteUnits(n) else null;
+    }
+
+    pub inline fn of(comptime T: type) Alignment {
+        return comptime fromByteUnits(@alignOf(T));
+    }
+
+    pub fn order(lhs: Alignment, rhs: Alignment) std.math.Order {
+        return std.math.order(@backingInt(lhs), @backingInt(rhs));
+    }
+
+    pub fn compare(lhs: Alignment, op: std.math.CompareOperator, rhs: Alignment) bool {
+        return std.math.compare(@backingInt(lhs), op, @backingInt(rhs));
+    }
+
+    pub fn max(lhs: Alignment, rhs: Alignment) Alignment {
+        return @fromBackingInt(@intCast(@max(@backingInt(lhs), @backingInt(rhs))));
+    }
+
+    pub fn min(lhs: Alignment, rhs: Alignment) Alignment {
+        return @fromBackingInt(@intCast(@min(@backingInt(lhs), @backingInt(rhs))));
+    }
+
+    /// Return next address with this alignment.
+    pub fn forward(a: Alignment, address: usize) usize {
+        const x = (@as(usize, 1) << @backingInt(a)) - 1;
+        return (address + x) & ~x;
+    }
+
+    /// Return previous address with this alignment.
+    pub fn backward(a: Alignment, address: usize) usize {
+        const x = (@as(usize, 1) << @backingInt(a)) - 1;
+        return address & ~x;
+    }
+
+    /// Return whether address is aligned to this amount.
+    pub fn check(a: Alignment, address: usize) bool {
+        return @ctz(address) >= @backingInt(a);
+    }
+};
+
+test Alignment {
+    try std.testing.expectEqual(@as(usize, 8), Alignment.@"8".toByteUnits());
+    try std.testing.expectEqual(Alignment.@"16", Alignment.fromByteUnits(16));
+    try std.testing.expectEqual(@as(?Alignment, null), Alignment.fromByteUnitsOptional(null));
+    try std.testing.expectEqual(@as(?Alignment, .@"4"), Alignment.fromByteUnitsOptional(4));
+    try std.testing.expectEqual(Alignment.@"4", Alignment.of(u32));
+    try std.testing.expectEqual(std.math.Order.lt, Alignment.@"2".order(.@"8"));
+    try std.testing.expect(Alignment.@"2".compare(.lt, .@"8"));
+    try std.testing.expectEqual(Alignment.@"8", Alignment.@"2".max(.@"8"));
+    try std.testing.expectEqual(Alignment.@"2", Alignment.@"2".min(.@"8"));
+    try std.testing.expectEqual(@as(usize, 16), Alignment.@"8".forward(9));
+    try std.testing.expectEqual(@as(usize, 8), Alignment.@"8".backward(15));
+    try std.testing.expect(Alignment.@"8".check(24));
+    try std.testing.expect(!Alignment.@"8".check(20));
+}
+
+/// Round an address down to the next (or current) aligned address.
+/// Unlike `alignForward`, `alignment` can be any positive number, not just a power of 2.
+pub fn alignForwardAnyAlign(comptime T: type, addr: T, alignment: T) T {
+    if (isValidAlignGeneric(T, alignment))
+        return alignForward(T, addr, alignment);
+    std.debug.assert(alignment != 0);
+    return alignBackwardAnyAlign(T, addr + (alignment - 1), alignment);
+}
+
+/// Round an address up to the next (or current) aligned address.
+/// The alignment must be a power of 2 and greater than 0.
+/// Asserts that rounding up the address does not cause integer overflow.
+pub fn alignForward(comptime T: type, addr: T, alignment: T) T {
+    std.debug.assert(isValidAlignGeneric(T, alignment));
+    return alignBackward(T, addr + (alignment - 1), alignment);
+}
+
+/// Rounds an address up to the next alignment boundary using log2 representation.
+/// Equivalent to alignForward with alignment = 1 << log2_alignment.
+/// More efficient when alignment is known to be a power of 2.
+pub fn alignForwardLog2(addr: usize, log2_alignment: u8) usize {
+    const alignment = @as(usize, 1) << @as(std.math.Log2Int(usize), @intCast(log2_alignment));
+    return alignForward(usize, addr, alignment);
+}
+
+test alignForward {
+    try std.testing.expect(alignForward(usize, 1, 1) == 1);
+    try std.testing.expect(alignForward(usize, 2, 1) == 2);
+    try std.testing.expect(alignForward(usize, 1, 2) == 2);
+    try std.testing.expect(alignForward(usize, 2, 2) == 2);
+    try std.testing.expect(alignForward(usize, 3, 2) == 4);
+    try std.testing.expect(alignForward(usize, 4, 2) == 4);
+    try std.testing.expect(alignForward(usize, 7, 8) == 8);
+    try std.testing.expect(alignForward(usize, 8, 8) == 8);
+    try std.testing.expect(alignForward(usize, 9, 8) == 16);
+    try std.testing.expect(alignForward(usize, 15, 8) == 16);
+    try std.testing.expect(alignForward(usize, 16, 8) == 16);
+    try std.testing.expect(alignForward(usize, 17, 8) == 24);
+    try std.testing.expect(alignForwardLog2(17, 3) == 24);
+    try std.testing.expect(alignForwardAnyAlign(usize, 7, 3) == 9);
+    try std.testing.expect(alignForwardAnyAlign(usize, 9, 3) == 9);
+    try std.testing.expect(alignForwardAnyAlign(u32, 9, 4) == 12);
+}
+
+/// Round an address down to the previous (or current) aligned address.
+/// Unlike `alignBackward`, `alignment` can be any positive number, not just a power of 2.
+pub fn alignBackwardAnyAlign(comptime T: type, addr: T, alignment: T) T {
+    if (isValidAlignGeneric(T, alignment))
+        return alignBackward(T, addr, alignment);
+    std.debug.assert(alignment != 0);
+    return addr - addr % alignment;
+}
+
+/// Round an address down to the previous (or current) aligned address.
+/// The alignment must be a power of 2 and greater than 0.
+pub fn alignBackward(comptime T: type, addr: T, alignment: T) T {
+    std.debug.assert(isValidAlignGeneric(T, alignment));
+    // 000010000 // example alignment
+    // 000001111 // subtract 1
+    // 111110000 // binary not
+    return addr & ~(alignment - 1);
+}
+
+test alignBackward {
+    try std.testing.expect(alignBackward(usize, 0, 8) == 0);
+    try std.testing.expect(alignBackward(usize, 7, 8) == 0);
+    try std.testing.expect(alignBackward(usize, 8, 8) == 8);
+    try std.testing.expect(alignBackward(usize, 15, 8) == 8);
+    try std.testing.expect(alignBackward(u16, 1000, 64) == 960);
+    try std.testing.expect(alignBackwardAnyAlign(usize, 10, 3) == 9);
+    try std.testing.expect(alignBackwardAnyAlign(usize, 10, 4) == 8);
+}
+
+/// Returns whether `alignment` is a valid alignment, meaning it is
+/// a positive power of 2.
+pub fn isValidAlign(alignment: usize) bool {
+    return isValidAlignGeneric(usize, alignment);
+}
+
+/// Returns whether `alignment` is a valid alignment, meaning it is
+/// a positive power of 2.
+pub fn isValidAlignGeneric(comptime T: type, alignment: T) bool {
+    return alignment > 0 and std.math.isPowerOfTwo(alignment);
+}
+
+/// Returns true if i is aligned to the given alignment.
+/// Works with any positive alignment value, not just powers of 2.
+/// For power-of-2 alignments, `isAligned` is more efficient.
+pub fn isAlignedAnyAlign(i: usize, alignment: usize) bool {
+    if (isValidAlign(alignment))
+        return isAligned(i, alignment);
+    std.debug.assert(alignment != 0);
+    return 0 == i % alignment;
+}
+
+/// Returns true if addr is aligned to 2^log2_alignment.
+/// More efficient than `isAligned` when alignment is known to be a power of 2.
+/// log2_alignment must be < @bitSizeOf(usize).
+pub fn isAlignedLog2(addr: usize, log2_alignment: u8) bool {
+    return @ctz(addr) >= log2_alignment;
+}
+
+/// Given an address and an alignment, return true if the address is a multiple of the alignment
+/// The alignment must be a power of 2 and greater than 0.
+pub fn isAligned(addr: usize, alignment: usize) bool {
+    return isAlignedGeneric(u64, addr, alignment);
+}
+
+/// Generic version of `isAligned` that works with any integer type.
+/// Returns true if addr is aligned to the given alignment.
+/// Alignment must be a power of 2 and greater than 0.
+pub fn isAlignedGeneric(comptime T: type, addr: T, alignment: T) bool {
+    return alignBackward(T, addr, alignment) == addr;
+}
+
+test isAligned {
+    try std.testing.expect(isAligned(0, 4));
+    try std.testing.expect(isAligned(1, 1));
+    try std.testing.expect(isAligned(2, 1));
+    try std.testing.expect(isAligned(2, 2));
+    try std.testing.expect(!isAligned(2, 4));
+    try std.testing.expect(isAligned(3, 1));
+    try std.testing.expect(!isAligned(3, 2));
+    try std.testing.expect(!isAligned(3, 4));
+    try std.testing.expect(isAligned(4, 4));
+    try std.testing.expect(isAligned(4, 2));
+    try std.testing.expect(isAligned(4, 1));
+    try std.testing.expect(!isAligned(4, 8));
+    try std.testing.expect(!isAligned(4, 16));
+    try std.testing.expect(isAlignedLog2(16, 4));
+    try std.testing.expect(!isAlignedLog2(8, 4));
+    try std.testing.expect(isAlignedAnyAlign(9, 3));
+    try std.testing.expect(!isAlignedAnyAlign(10, 3));
+    try std.testing.expect(isValidAlign(16));
+    try std.testing.expect(!isValidAlign(0));
+    try std.testing.expect(!isValidAlign(12));
+}
+
+// ---- integers in memory ------------------------------------------------------------------------------
+//
+// Zig reads and writes integers through pointers into a byte buffer. Gig's `readInt` takes the bytes as an
+// array value (`&[N]u8`, which a slice of known length coerces to) and its `writeInt` returns the `[N]u8`.
+
+/// Reads an integer from memory with size equal to bytes.len.
+/// ReturnType specifies the return type, which must be large enough to store
+/// the result.
+pub fn readVarInt(comptime ReturnType: type, bytes: []u8, endian: Endian) ReturnType {
+    std.debug.assert(@typeInfo(ReturnType).int.bits >= bytes.len * 8);
+    const bits = @typeInfo(ReturnType).int.bits;
+    const signedness = @typeInfo(ReturnType).int.signedness;
+    const WorkType = @Int(signedness, @max(16, bits));
+    const result: WorkType = switch (endian) {
+        .big => readVarIntBig(WorkType, bytes, 0, 0),
+        .little => readVarIntLittle(WorkType, bytes, 0, 0),
+    };
+    return @truncate(result);
+}
+
+fn readVarIntBig(comptime W: type, bytes: []u8, i: usize, acc: W) W {
+    if (i >= bytes.len) return acc;
+    tail return readVarIntBig(W, bytes, i + 1, (acc << 8) | bytes[i]);
+}
+
+fn readVarIntLittle(comptime W: type, bytes: []u8, i: usize, acc: W) W {
+    if (i >= bytes.len) return acc;
+    const ShiftType = std.math.Log2Int(W);
+    tail return readVarIntLittle(W, bytes, i + 1, acc | (@as(W, bytes[i]) << @as(ShiftType, @intCast(i * 8))));
+}
+
+test readVarInt {
+    try std.testing.expect(readVarInt(u0, &[_]u8{}, .big) == 0x0);
+    try std.testing.expect(readVarInt(u0, &[_]u8{}, .little) == 0x0);
+    try std.testing.expect(readVarInt(u8, &[_]u8{0x12}, .big) == 0x12);
+    try std.testing.expect(readVarInt(u8, &[_]u8{0xde}, .little) == 0xde);
+    try std.testing.expect(readVarInt(u16, &[_]u8{ 0x12, 0x34 }, .big) == 0x1234);
+    try std.testing.expect(readVarInt(u16, &[_]u8{ 0x12, 0x34 }, .little) == 0x3412);
+
+    try std.testing.expect(readVarInt(i8, &[_]u8{0xff}, .big) == -1);
+    try std.testing.expect(readVarInt(i8, &[_]u8{0xfe}, .little) == -2);
+    try std.testing.expect(readVarInt(i16, &[_]u8{ 0xff, 0xfd }, .big) == -3);
+    try std.testing.expect(readVarInt(i16, &[_]u8{ 0xfc, 0xff }, .little) == -4);
+
+    // Return type can be oversized (bytes.len * 8 < @typeInfo(ReturnType).int.bits)
+    try std.testing.expect(readVarInt(u9, &[_]u8{0x12}, .little) == 0x12);
+    try std.testing.expect(readVarInt(u9, &[_]u8{0xde}, .big) == 0xde);
+    try std.testing.expect(readVarInt(u80, &[_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x24 }, .big) == 0x123456789abcdef024);
+    try std.testing.expect(readVarInt(u80, &[_]u8{ 0xec, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe }, .little) == 0xfedcba9876543210ec);
+
+    try std.testing.expect(readVarInt(i9, &[_]u8{0xff}, .big) == 0xff);
+    try std.testing.expect(readVarInt(i9, &[_]u8{0xfe}, .little) == 0xfe);
+}
+
+/// Reads an integer from memory with bit count specified by T.
+/// The bit count of T must be evenly divisible by 8.
+/// This function cannot fail and cannot cause undefined behavior.
+pub inline fn readInt(comptime T: type, buffer: &[@divExact(@typeInfo(T).int.bits, 8)]u8, endian: Endian) T {
+    // Zig's logical bit order aligns with a little-endian byte array, so when reading in big-endian
+    // we must `@byteSwap` the int after we `@bitCast` to it.
+    const little_val: T = @bitCast(buffer.*);
+    return switch (endian) {
+        .little => little_val,
+        .big => @byteSwap(little_val),
+    };
+}
+
+test readInt {
+    try std.testing.expect(readInt(u0, &[_]u8{}, .big) == 0x0);
+    try std.testing.expect(readInt(u0, &[_]u8{}, .little) == 0x0);
+
+    try std.testing.expect(readInt(u8, &[_]u8{0x32}, .big) == 0x32);
+    try std.testing.expect(readInt(u8, &[_]u8{0x12}, .little) == 0x12);
+
+    try std.testing.expect(readInt(u16, &[_]u8{ 0x12, 0x34 }, .big) == 0x1234);
+    try std.testing.expect(readInt(u16, &[_]u8{ 0x12, 0x34 }, .little) == 0x3412);
+
+    try std.testing.expect(readInt(u72, &[_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x24 }, .big) == 0x123456789abcdef024);
+    try std.testing.expect(readInt(u72, &[_]u8{ 0xec, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe }, .little) == 0xfedcba9876543210ec);
+
+    try std.testing.expect(readInt(i8, &[_]u8{0xff}, .big) == -1);
+    try std.testing.expect(readInt(i8, &[_]u8{0xfe}, .little) == -2);
+
+    try std.testing.expect(readInt(i16, &[_]u8{ 0xff, 0xfd }, .big) == -3);
+    try std.testing.expect(readInt(i16, &[_]u8{ 0xfc, 0xff }, .little) == -4);
+
+    try moreReadIntTests();
+    try comptime moreReadIntTests();
+}
+
+/// Writes an integer to memory, storing it in twos-complement.
+/// This function always succeeds, has defined behavior for all inputs, but
+/// the integer bit width must be divisible by 8.
+///
+/// Deviation: Zig stores the bytes into a buffer argument (`writeInt(T, buffer, value, endian)`); Gig has no
+/// mutable buffers, so the bytes are the result.
+pub inline fn writeInt(comptime T: type, value: T, endian: Endian) [@divExact(@typeInfo(T).int.bits, 8)]u8 {
+    const swapped = switch (endian) {
+        .little => value,
+        .big => @byteSwap(value),
+    };
+    return @bitCast(swapped);
+}
+
+test writeInt {
+    try std.testing.expectEqual([0]u8{}, writeInt(u0, 0, .big));
+    try std.testing.expectEqual([1]u8{0x12}, writeInt(u8, 0x12, .little));
+    try std.testing.expectEqual([2]u8{ 0x12, 0x34 }, writeInt(u16, 0x1234, .big));
+    try std.testing.expectEqual([2]u8{ 0x34, 0x12 }, writeInt(u16, 0x1234, .little));
+    try std.testing.expectEqual([9]u8{ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x24 }, writeInt(u72, 0x123456789abcdef024, .big));
+    try std.testing.expectEqual([9]u8{ 0xec, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe }, writeInt(u72, 0xfedcba9876543210ec, .little));
+    try std.testing.expectEqual([2]u8{ 0xff, 0xfd }, writeInt(i16, -3, .big));
+    try std.testing.expectEqual([2]u8{ 0xfc, 0xff }, writeInt(i16, -4, .little));
+    try std.testing.expectEqual([4]u8{ 0xff, 0xff, 0xff, 0xff }, writeInt(i32, -1, .big));
+    const round: u64 = 0x0123456789abcdef;
+    try std.testing.expectEqual(round, readInt(u64, &writeInt(u64, round, .big), .big));
+    try std.testing.expectEqual(round, readInt(u64, &writeInt(u64, round, .little), .little));
+}
+
+fn moreReadIntTests() !void {
+    {
+        const bytes = [_]u8{ 0x12, 0x34, 0x56, 0x78 };
+        try std.testing.expect(readInt(u32, &bytes, .big) == 0x12345678);
+        try std.testing.expect(readInt(i32, &bytes, .big) == 0x12345678);
+        try std.testing.expect(readInt(u32, &bytes, .little) == 0x78563412);
+        try std.testing.expect(readInt(i32, &bytes, .little) == 0x78563412);
+    }
+    {
+        const buf = [_]u8{ 0x00, 0x00, 0x12, 0x34 };
+        const answer = readInt(u32, &buf, .big);
+        try std.testing.expect(answer == 0x00001234);
+    }
+    {
+        const buf = [_]u8{ 0x12, 0x34, 0x00, 0x00 };
+        const answer = readInt(u32, &buf, .little);
+        try std.testing.expect(answer == 0x00003412);
+    }
+    {
+        const bytes = [_]u8{ 0xff, 0xfe };
+        try std.testing.expect(readInt(u16, &bytes, .big) == 0xfffe);
+        try std.testing.expect(readInt(i16, &bytes, .big) == -0x0002);
+        try std.testing.expect(readInt(u16, &bytes, .little) == 0xfeff);
+        try std.testing.expect(readInt(i16, &bytes, .little) == -0x0101);
+    }
+    {
+        const bytes = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
+        try std.testing.expect(readInt(u64, &bytes, .big) == 0x0102030405060708);
+        try std.testing.expect(readInt(u64, &bytes, .little) == 0x0807060504030201);
+        // a slice with a known length converts to the reference to an array
+        try std.testing.expect(readInt(u16, bytes[2..4], .big) == 0x0304);
+    }
+}
+
+// ---- byte order --------------------------------------------------------------------------------------
+
+/// Converts an integer from little-endian to the host's byte order.
+pub fn littleToNative(comptime T: type, x: T) T {
+    return switch (native_endian) {
+        .little => x,
+        .big => @byteSwap(x),
+    };
+}
+
+/// Converts an integer from big-endian to the host's byte order.
+pub fn bigToNative(comptime T: type, x: T) T {
+    return switch (native_endian) {
+        .little => @byteSwap(x),
+        .big => x,
+    };
+}
+
+/// Converts an integer from the specified endianness to the host's byte order.
+pub fn toNative(comptime T: type, x: T, endianness_of_x: Endian) T {
+    return switch (endianness_of_x) {
+        .little => littleToNative(T, x),
+        .big => bigToNative(T, x),
+    };
+}
+
+/// Converts an integer from the host's byte order to the specified endianness.
+pub fn nativeTo(comptime T: type, x: T, desired_endianness: Endian) T {
+    return switch (desired_endianness) {
+        .little => nativeToLittle(T, x),
+        .big => nativeToBig(T, x),
+    };
+}
+
+/// Converts an integer from the host's byte order to little-endian.
+pub fn nativeToLittle(comptime T: type, x: T) T {
+    return switch (native_endian) {
+        .little => x,
+        .big => @byteSwap(x),
+    };
+}
+
+/// Converts an integer from the host's byte order to big-endian.
+pub fn nativeToBig(comptime T: type, x: T) T {
+    return switch (native_endian) {
+        .little => @byteSwap(x),
+        .big => x,
+    };
+}
+
+test "byte order conversions" {
+    try std.testing.expectEqual(@as(u32, 0x78563412), nativeToBig(u32, 0x12345678));
+    try std.testing.expectEqual(@as(u32, 0x12345678), nativeToLittle(u32, 0x12345678));
+    try std.testing.expectEqual(@as(u32, 0x12345678), bigToNative(u32, 0x78563412));
+    try std.testing.expectEqual(@as(u32, 0x12345678), littleToNative(u32, 0x12345678));
+    try std.testing.expectEqual(@as(u16, 0x3412), nativeTo(u16, 0x1234, .big));
+    try std.testing.expectEqual(@as(u16, 0x1234), toNative(u16, 0x3412, .big));
+    try std.testing.expectEqual(@as(u16, 0x1234), toNative(u16, 0x1234, .little));
+}
+
+// ---- extremes ----------------------------------------------------------------------------------------
+
+/// Returns the smallest number in a slice. O(n).
+/// `slice` must not be empty.
+pub fn min(comptime T: type, slice: []T) T {
+    std.debug.assert(slice.len > 0);
+    return minFrom(T, slice, 1, slice[0]);
+}
+
+fn minFrom(comptime T: type, slice: []T, i: usize, best: T) T {
+    if (i >= slice.len) return best;
+    tail return minFrom(T, slice, i + 1, @min(best, slice[i]));
+}
+
+/// Returns the largest number in a slice. O(n).
+/// `slice` must not be empty.
+pub fn max(comptime T: type, slice: []T) T {
+    std.debug.assert(slice.len > 0);
+    return maxFrom(T, slice, 1, slice[0]);
+}
+
+fn maxFrom(comptime T: type, slice: []T, i: usize, best: T) T {
+    if (i >= slice.len) return best;
+    tail return maxFrom(T, slice, i + 1, @max(best, slice[i]));
+}
+
+/// Finds the smallest and largest number in a slice. O(n).
+/// Returns a tuple of the minimum and the maximum.
+/// `slice` must not be empty.
+pub fn minMax(comptime T: type, slice: []T) struct { T, T } {
+    std.debug.assert(slice.len > 0);
+    return .{ min(T, slice), max(T, slice) };
+}
+
+/// Returns the index of the smallest number in a slice. O(n).
+/// `slice` must not be empty.
+pub fn findMin(comptime T: type, slice: []T) usize {
+    std.debug.assert(slice.len > 0);
+    return findMinFrom(T, slice, 1, 0);
+}
+
+fn findMinFrom(comptime T: type, slice: []T, i: usize, index: usize) usize {
+    if (i >= slice.len) return index;
+    tail return findMinFrom(T, slice, i + 1, if (slice[i] < slice[index]) i else index);
+}
+
+pub const indexOfMin = findMin;
+
+/// Returns the index of the largest number in a slice. O(n).
+/// `slice` must not be empty.
+pub fn findMax(comptime T: type, slice: []T) usize {
+    std.debug.assert(slice.len > 0);
+    return findMaxFrom(T, slice, 1, 0);
+}
+
+fn findMaxFrom(comptime T: type, slice: []T, i: usize, index: usize) usize {
+    if (i >= slice.len) return index;
+    tail return findMaxFrom(T, slice, i + 1, if (slice[i] > slice[index]) i else index);
+}
+
+pub const indexOfMax = findMax;
+
+/// Finds the indices of the smallest and largest number in a slice. O(n).
+/// Returns the indices of the smallest and largest numbers in that order.
+/// `slice` must not be empty.
+pub fn findMinMax(comptime T: type, slice: []T) struct { usize, usize } {
+    std.debug.assert(slice.len > 0);
+    return .{ findMin(T, slice), findMax(T, slice) };
+}
+
+pub const indexOfMinMax = findMinMax;
+
+test min {
+    try std.testing.expectEqual(min(u8, "abcdefg"), 'a');
+    try std.testing.expectEqual(min(u8, "bcdefga"), 'a');
+    try std.testing.expectEqual(min(u8, "a"), 'a');
+}
+
+test max {
+    try std.testing.expectEqual(max(u8, "abcdefg"), 'g');
+    try std.testing.expectEqual(max(u8, "gabcdef"), 'g');
+    try std.testing.expectEqual(max(u8, "g"), 'g');
+}
+
+test minMax {
+    {
+        const actual_min, const actual_max = minMax(u8, "abcdefg");
+        try std.testing.expectEqual(@as(u8, 'a'), actual_min);
+        try std.testing.expectEqual(@as(u8, 'g'), actual_max);
+    }
+    {
+        const actual_min, const actual_max = minMax(u8, "bcdefga");
+        try std.testing.expectEqual(@as(u8, 'a'), actual_min);
+        try std.testing.expectEqual(@as(u8, 'g'), actual_max);
+    }
+    {
+        const actual_min, const actual_max = minMax(u8, "a");
+        try std.testing.expectEqual(@as(u8, 'a'), actual_min);
+        try std.testing.expectEqual(@as(u8, 'a'), actual_max);
+    }
+}
+
+test findMin {
+    try std.testing.expectEqual(findMin(u8, "abcdefg"), 0);
+    try std.testing.expectEqual(findMin(u8, "bcdefga"), 6);
+    try std.testing.expectEqual(findMin(u8, "a"), 0);
+    try std.testing.expectEqual(indexOfMin(u8, "cbaab"), 2);
+}
+
+test findMax {
+    try std.testing.expectEqual(findMax(u8, "abcdefg"), 6);
+    try std.testing.expectEqual(findMax(u8, "gabcdef"), 0);
+    try std.testing.expectEqual(findMax(u8, "a"), 0);
+    try std.testing.expectEqual(indexOfMax(u8, "abccb"), 2);
+}
+
+test findMinMax {
+    try std.testing.expectEqual(@as(struct { usize, usize }, .{ 0, 6 }), findMinMax(u8, "abcdefg"));
+    try std.testing.expectEqual(@as(struct { usize, usize }, .{ 1, 0 }), findMinMax(u8, "gabcdef"));
+    try std.testing.expectEqual(@as(struct { usize, usize }, .{ 0, 0 }), findMinMax(u8, "a"));
+}
+
+// ---- bytes and values --------------------------------------------------------------------------------
+//
+// Reinterpreting memory as another type is `unsafe` in Gig. These helpers are the safe shapes of Zig's
+// `asBytes`/`toBytes`/`bytesAsValue`/`bytesToValue`/`bytesAsSlice`/`sliceAsBytes`: the by-value ones copy, the
+// borrowing ones return a read-only view of the same memory.
+
+const Ref = std.meta.Ref;
+
+fn AsBytesReturnType(comptime P: type) type {
+    const info = @typeInfo(P);
+    if (info != .pointer or info.pointer.size != .one)
+        @compileError("expected a reference, found '" ++ @typeName(P) ++ "'");
+    return Ref([@sizeOf(info.pointer.child)]u8);
+}
+
+/// Given a reference to a value, returns a reference to the bytes that represent the value.
+pub fn asBytes(ptr: anytype) AsBytesReturnType(@TypeOf(ptr)) {
+    return unsafe blk: {
+        break :blk @ptrCast(ptr);
+    };
+}
+
+/// Given a value, returns the bytes that represent it. Padding bytes are not meaningful.
+pub fn toBytes(value: anytype) [@sizeOf(@TypeOf(value))]u8 {
+    const T = @TypeOf(value);
+    const cell: struct { v: T } = .{ .v = value };
+    return unsafe blk: {
+        const bytes: *raw [@sizeOf(T)]u8 = @ptrCast(@constCast(&cell.v));
+        break :blk bytes.*;
+    };
+}
+
+/// The value whose bytes are `bytes`: the inverse of `toBytes`. The caller promises that every byte pattern is a
+/// valid `T` (an integer, a float, an array or `extern struct` of those); the result for anything else, like a
+/// `bool` byte other than 0 and 1, is not defined.
+///
+/// Deviation: Zig's `bytesAsValue` returns a pointer to the same memory; this is `bytesToValue` that copies.
+pub unsafe fn bytesToValue(comptime T: type, bytes: [@sizeOf(T)]u8) T {
+    const cell: struct { v: [@sizeOf(T)]u8 } = .{ .v = bytes };
+    const value: *raw T = @ptrCast(@alignCast(@constCast(&cell.v)));
+    return value.*;
+}
+
+/// `bytesToValue` for types in which every byte pattern is valid: integers, floats and arrays and `extern`
+/// structs of them. A compile error for any other type.
+pub fn bytesAsValue(comptime T: type, bytes: [@sizeOf(T)]u8) T {
+    if (comptime !anyBitPatternIsValid(T)) @compileError("bytesAsValue: not every byte pattern is a valid " ++ @typeName(T));
+    return unsafe blk: {
+        break :blk bytesToValue(T, bytes);
+    };
+}
+
+/// Whether every sequence of `@sizeOf(T)` bytes is a valid `T`.
+fn anyBitPatternIsValid(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int => |info| @sizeOf(T) * 8 == info.bits,
+        .float => true,
+        .array => |info| anyBitPatternIsValid(info.child),
+        .vector => |info| anyBitPatternIsValid(info.child),
+        .@"struct" => |info| info.layout == .@"extern" and allFieldsAnyBitPattern(info.field_types, 0),
+        else => false,
+    };
+}
+
+fn allFieldsAnyBitPattern(comptime types: []type, comptime i: usize) bool {
+    if (i == types.len) return true;
+    if (!anyBitPatternIsValid(types[i])) return false;
+    return allFieldsAnyBitPattern(types, i + 1);
+}
+
+/// Returns a view of the bytes of `slice`.
+pub fn sliceAsBytes(comptime T: type, slice: []T) []u8 {
+    return unsafe blk: {
+        const bytes: [*]raw const u8 = @ptrCast(slice.ptr);
+        break :blk bytes[0 .. slice.len * @sizeOf(T)];
+    };
+}
+
+/// Returns a view of `bytes` as a slice of `T`. The length of `bytes` must be a multiple of `@sizeOf(T)` and
+/// its address must be aligned for `T`.
+pub fn bytesAsSlice(comptime T: type, bytes: []u8) []T {
+    std.debug.assert(@sizeOf(T) != 0);
+    std.debug.assert(bytes.len % @sizeOf(T) == 0);
+    return unsafe blk: {
+        std.debug.assert(isAligned(@intFromPtr(bytes.ptr), @alignOf(T)));
+        const items: [*]raw const T = @ptrCast(@alignCast(bytes.ptr));
+        break :blk items[0 .. bytes.len / @sizeOf(T)];
+    };
+}
+
+test asBytes {
+    const value: u32 = 0xdeadbeef;
+    const bytes = asBytes(&value);
+    try std.testing.expect(bytes.len == 4);
+    try std.testing.expect(bytes[0] == 0xef);
+    try std.testing.expect(bytes[1] == 0xbe);
+    try std.testing.expect(bytes[2] == 0xad);
+    try std.testing.expect(bytes[3] == 0xde);
+    const arr: [3]u16 = .{ 1, 2, 3 };
+    try std.testing.expect(asBytes(&arr).len == 6);
+    try std.testing.expect(asBytes(&arr)[2] == 2);
+}
+
+test toBytes {
+    try std.testing.expectEqual([4]u8{ 0xef, 0xbe, 0xad, 0xde }, toBytes(@as(u32, 0xdeadbeef)));
+    try std.testing.expectEqual([2]u8{ 1, 0 }, toBytes(@as(u16, 1)));
+    try std.testing.expectEqual([0]u8{}, toBytes({}));
+    const Pair = extern struct { a: u16, b: u16 };
+    try std.testing.expectEqual([4]u8{ 1, 0, 2, 0 }, toBytes(Pair{ .a = 1, .b = 2 }));
+}
+
+test bytesAsValue {
+    try std.testing.expectEqual(@as(u32, 0xdeadbeef), bytesAsValue(u32, .{ 0xef, 0xbe, 0xad, 0xde }));
+    const Pair = extern struct { a: u16, b: u16 };
+    const pair = bytesAsValue(Pair, .{ 1, 0, 2, 0 });
+    try std.testing.expect(pair.a == 1 and pair.b == 2);
+    try std.testing.expectEqual(@as(f32, 1.0), bytesAsValue(f32, toBytes(@as(f32, 1.0))));
+    const arr = bytesAsValue([2]u16, .{ 7, 0, 9, 0 });
+    try std.testing.expectEqual([2]u16{ 7, 9 }, arr);
+    const value = unsafe blk: {
+        break :blk bytesToValue(bool, .{1});
+    };
+    try std.testing.expect(value);
+}
+
+test "sliceAsBytes and bytesAsSlice" {
+    const words = [_]u16{ 0x0102, 0x0304 };
+    const bytes = sliceAsBytes(u16, &words);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x02, 0x01, 0x04, 0x03 }, bytes);
+    const back = bytesAsSlice(u16, bytes);
+    try std.testing.expectEqualSlices(u16, &words, back);
+    try std.testing.expect(sliceAsBytes(u32, &[_]u32{}).len == 0);
+}
+
+// ---- sentinels ---------------------------------------------------------------------------------------
+//
+// Many-item sentinel pointers are `[*:s]raw T` in Gig, so they only exist inside `unsafe`; the functions on them
+// are safe to call because the sentinel is part of the pointer's type, as in Zig.
+
+/// Returns the index of the sentinel value in a sentinel-terminated pointer.
+/// Linear search through memory until the sentinel is found.
+pub fn findSentinel(comptime T: type, comptime s: T, p: [*:s]raw T) usize {
+    return unsafe blk: {
+        break :blk findSentinelFrom(T, s, p, 0);
+    };
+}
+
+unsafe fn findSentinelFrom(comptime T: type, comptime s: T, p: [*:s]raw T, i: usize) usize {
+    if (p[i] == s) return i;
+    tail return findSentinelFrom(T, s, p, i + 1);
+}
+
+pub const indexOfSentinel = findSentinel;
+
+/// Takes a sentinel-terminated pointer and iterates over the memory to find the
+/// sentinel and determine the length.
+pub fn len(value: anytype) usize {
+    switch (@typeInfo(@TypeOf(value))) {
+        .pointer => |info| switch (info.size) {
+            .many => {
+                const s = info.sentinel() orelse
+                    @compileError("invalid type given to std.mem.len: " ++ @typeName(@TypeOf(value)));
+                return findSentinel(info.child, s, value);
+            },
+            .slice, .one => return value.len,
+            else => @compileError("invalid type given to std.mem.len: " ++ @typeName(@TypeOf(value))),
+        },
+        .array => return value.len,
+        else => @compileError("invalid type given to std.mem.len: " ++ @typeName(@TypeOf(value))),
+    }
+}
+
+fn SpanOf(comptime T: type) type {
+    const info = @typeInfo(T);
+    if (info != .pointer or info.pointer.size != .many)
+        @compileError("invalid type given to std.mem.span: " ++ @typeName(T));
+    const s = info.pointer.sentinel() orelse @compileError("invalid type given to std.mem.span: " ++ @typeName(T));
+    return [:s]info.pointer.child;
+}
+
+/// Takes a sentinel-terminated pointer and returns a slice, iterating over the
+/// memory to find the sentinel and determine the length.
+pub fn span(ptr: anytype) SpanOf(@TypeOf(ptr)) {
+    const info = @typeInfo(@TypeOf(ptr)).pointer;
+    const s = info.sentinel().?;
+    const length = len(ptr);
+    return unsafe blk: {
+        const items: [*]raw const info.child = @ptrCast(ptr);
+        break :blk items[0..length :s];
+    };
+}
+
+fn SliceToOf(comptime T: type, comptime end: std.meta.Elem(T)) type {
+    const Element = std.meta.Elem(T);
+    const have_sentinel = if (std.meta.sentinel(T)) |s| s == end else false;
+    return if (have_sentinel) [:end]Element else []Element;
+}
+
+/// Takes a reference to an array, or a slice, and returns a slice of the items up to the first occurrence of
+/// `end`. If `end` is not found, the resulting slice includes all items. If the input is sentinel-terminated
+/// by `end`, so is the resulting slice.
+pub fn sliceTo(ptr: anytype, comptime end: std.meta.Elem(@TypeOf(ptr))) SliceToOf(@TypeOf(ptr), end) {
+    const length = lenSliceTo(ptr, end);
+    if (comptime std.meta.sentinel(@TypeOf(ptr))) |s| {
+        if (s == end) return ptr[0..length :end];
+    }
+    return ptr[0..length];
+}
+
+/// The length of `sliceTo(ptr, end)`.
+fn lenSliceTo(ptr: anytype, comptime end: std.meta.Elem(@TypeOf(ptr))) usize {
+    const Element = std.meta.Elem(@TypeOf(ptr));
+    const items: []Element = ptr;
+    return findScalar(Element, items, end) orelse items.len;
+}
+
+/// Takes a sentinel-terminated slice and returns the slice that includes the sentinel.
+pub fn absorbSentinel(slice: anytype) std.meta.AbsorbSentinel(@TypeOf(slice)) {
+    const info = @typeInfo(@TypeOf(slice)).pointer;
+    return unsafe blk: {
+        const items: [*]raw const info.child = @ptrCast(slice.ptr);
+        break :blk items[0 .. slice.len + 1];
+    };
+}
+
+test findSentinel {
+    const array = [_:0]u16{ 1, 2, 3, 4, 5 };
+    const sentinel_ptr = unsafe blk: {
+        const q: [*:0]raw u16 = @ptrCast(@constCast(&array));
+        break :blk q;
+    };
+    try std.testing.expectEqual(@as(usize, 5), findSentinel(u16, 0, sentinel_ptr));
+    try std.testing.expectEqual(@as(usize, 5), indexOfSentinel(u16, 0, sentinel_ptr));
+    try std.testing.expectEqual(@as(usize, 5), len(sentinel_ptr));
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 1, 2, 3, 4, 5 }, span(sentinel_ptr));
+    try std.testing.expect(@TypeOf(span(sentinel_ptr)) == [:0]u16);
+}
+
+test sliceTo {
+    try std.testing.expectEqualSlices(u8, "aoeu", sliceTo("aoeu", 0));
+    const array: [5]u16 = [_]u16{ 1, 2, 3, 4, 5 };
+    try std.testing.expectEqualSlices(u16, &array, sliceTo(&array, 0));
+    try std.testing.expectEqualSlices(u16, array[0..3], sliceTo(array[0..3], 0));
+    try std.testing.expectEqualSlices(u16, array[0..2], sliceTo(&array, 3));
+    try std.testing.expectEqualSlices(u16, array[0..2], sliceTo(array[0..3], 3));
+    const slice: []u16 = &array;
+    try std.testing.expectEqualSlices(u16, array[0..2], sliceTo(slice, 3));
+    try std.testing.expectEqualSlices(u16, &array, sliceTo(slice, 99));
+    const sentinel_array: [5:0]u16 = [_:0]u16{ 1, 2, 3, 4, 5 };
+    try std.testing.expectEqualSlices(u16, sentinel_array[0..2], sliceTo(&sentinel_array, 3));
+    try std.testing.expectEqualSlices(u16, &sentinel_array, sliceTo(&sentinel_array, 0));
+    try std.testing.expectEqualSlices(u16, &sentinel_array, sliceTo(&sentinel_array, 99));
+    try std.testing.expect(@TypeOf(sliceTo(&sentinel_array, 0)) == [:0]u16);
+    try std.testing.expect(@TypeOf(sliceTo(&sentinel_array, 3)) == []u16);
+}
+
+test lenSliceTo {
+    try std.testing.expect(lenSliceTo("aoeu", 0) == 4);
+    const array: [5]u16 = [_]u16{ 1, 2, 3, 4, 5 };
+    try std.testing.expectEqual(@as(usize, 5), lenSliceTo(&array, 0));
+    try std.testing.expectEqual(@as(usize, 3), lenSliceTo(array[0..3], 0));
+    try std.testing.expectEqual(@as(usize, 2), lenSliceTo(&array, 3));
+    try std.testing.expectEqual(@as(usize, 2), lenSliceTo(array[0..3], 3));
+}
+
+test len {
+    const array = [_]u16{ 1, 2, 3 };
+    try std.testing.expect(len(&array) == 3);
+    try std.testing.expect(len("hello") == 5);
+    try std.testing.expect(len(array) == 3);
+}
+
+test absorbSentinel {
+    const array = [_:0]u8{ 1, 2, 3 };
+    const slice: [:0]u8 = &array;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 0 }, absorbSentinel(slice));
+}
+
+// ---- in-place operations on owned slices -------------------------------------------------------------
+//
+// Zig mutates `[]T` arguments. A Gig slice is read-only, so these take the buffer as `unique OwnedSlice(T)`,
+// change it in place (the `unique` argument proves nothing else can see it) and give it back. Every one of them
+// has its raw-pointer loop in an `unsafe` helper and a safe public signature.
+
+/// Exchanges the elements `i` and `j` of `items`.
+///
+/// Deviation: Zig's `swap(T, a: *T, b: *T)` takes two pointers; Gig has no mutable pointers.
+pub fn swap(comptime T: type, items: unique OwnedSlice(T), i: usize, j: usize) unique OwnedSlice(T) {
+    return items.swap(i, j);
+}
+
+/// In-place order reversal of a slice
+pub fn reverse(comptime T: type, items: unique OwnedSlice(T)) unique OwnedSlice(T) {
+    unsafe {
+        reverseRange(T, items.ptr, 0, items.len);
+    }
+    return move items;
+}
+
+unsafe fn reverseRange(comptime T: type, p: [*]raw T, from: usize, to: usize) void {
+    const half = (to - from) / 2;
+    for (0..half) |k| {
+        const a = from + k;
+        const b = to - 1 - k;
+        const tmp = p[a];
+        p[a] = p[b];
+        p[b] = tmp;
+    }
+}
+
+/// In-place rotation of the values in an array ([0 1 2 3] becomes [1 2 3 0] if we rotate by 1)
+/// Assumes 0 <= amount <= items.len
+pub fn rotate(comptime T: type, items: unique OwnedSlice(T), amount: usize) unique OwnedSlice(T) {
+    std.debug.assert(amount <= items.len);
+    unsafe {
+        reverseRange(T, items.ptr, 0, amount);
+        reverseRange(T, items.ptr, amount, items.len);
+        reverseRange(T, items.ptr, 0, items.len);
+    }
+    return move items;
+}
+
+/// Replace all occurrences of `match` with `replacement`.
+pub fn replaceScalar(comptime T: type, slice: unique OwnedSlice(T), match: T, replacement: T) unique OwnedSlice(T) {
+    unsafe {
+        for (0..slice.len) |i| {
+            if (slice.ptr[i] == match) slice.ptr[i] = replacement;
+        }
+    }
+    return move slice;
+}
+
+/// Fills the first `source.len` elements of `dest` with `source`.
+/// `dest` must be at least as long as `source`.
+///
+/// Zig allows `dest` and `source` to overlap in `copyForwards`/`copyBackwards`; a `unique` buffer cannot be
+/// borrowed as `source`, so the two never overlap here and the functions only differ in their copy order.
+pub fn copyForwards(comptime T: type, dest: unique OwnedSlice(T), source: []T) unique OwnedSlice(T) {
+    std.debug.assert(dest.len >= source.len);
+    unsafe {
+        for (source, 0..) |item, i| {
+            dest.ptr[i] = item;
+        }
+    }
+    return move dest;
+}
+
+/// Like `copyForwards`, copying from the last element to the first.
+pub fn copyBackwards(comptime T: type, dest: unique OwnedSlice(T), source: []T) unique OwnedSlice(T) {
+    std.debug.assert(dest.len >= source.len);
+    unsafe {
+        for (0..source.len) |k| {
+            const i = source.len - 1 - k;
+            dest.ptr[i] = source[i];
+        }
+    }
+    return move dest;
+}
+
+/// Collapse consecutive duplicate elements into one entry, in place. Returns the buffer and the number of
+/// elements that are in use; the elements after them are not meaningful.
+pub fn collapseRepeatsLen(comptime T: type, slice: unique OwnedSlice(T), elem: T) struct { unique OwnedSlice(T), usize } {
+    if (slice.len == 0) return .{ move slice, 0 };
+    const used = unsafe blk: {
+        break :blk collapseFrom(T, slice.ptr, slice.len, elem, 1, 1);
+    };
+    return .{ move slice, used };
+}
+
+unsafe fn collapseFrom(comptime T: type, p: [*]raw T, n: usize, elem: T, read_idx: usize, write_idx: usize) usize {
+    if (read_idx >= n) return write_idx;
+    if (p[read_idx - 1] != elem or p[read_idx] != elem) {
+        p[write_idx] = p[read_idx];
+        tail return collapseFrom(T, p, n, elem, read_idx + 1, write_idx + 1);
+    }
+    tail return collapseFrom(T, p, n, elem, read_idx + 1, write_idx);
+}
+
+/// Calculate the size needed in an output buffer to perform a replacement.
+/// The needle must not be empty.
+pub fn replacementSize(comptime T: type, input: []T, needle: []T, replacement: []T) usize {
+    // Empty needle will loop forever.
+    std.debug.assert(needle.len > 0);
+    return replacementSizeFrom(T, input, needle, replacement, 0, input.len);
+}
+
+fn replacementSizeFrom(comptime T: type, input: []T, needle: []T, replacement: []T, i: usize, size: usize) usize {
+    if (i >= input.len) return size;
+    if (startsWith(T, input[i..], needle)) {
+        tail return replacementSizeFrom(T, input, needle, replacement, i + needle.len, size - needle.len + replacement.len);
+    }
+    tail return replacementSizeFrom(T, input, needle, replacement, i + 1, size);
+}
+
+/// Replace needle with replacement as many times as possible, writing to an output buffer which must be at
+/// least `replacementSize` long. The needle must not be empty.
+/// Returns the output buffer and the number of replacements made.
+pub fn replace(comptime T: type, input: []T, needle: []T, replacement: []T, output: unique OwnedSlice(T)) struct { unique OwnedSlice(T), usize } {
+    // Empty needle will loop until output buffer overflows.
+    std.debug.assert(needle.len > 0);
+    std.debug.assert(output.len >= replacementSize(T, input, needle, replacement));
+    const replacements = unsafe blk: {
+        break :blk replaceInto(T, input, needle, replacement, output.ptr, 0, 0, 0);
+    };
+    return .{ move output, replacements };
+}
+
+unsafe fn replaceInto(comptime T: type, input: []T, needle: []T, replacement: []T, out: [*]raw T, i: usize, slide: usize, replacements: usize) usize {
+    if (slide >= input.len) return replacements;
+    if (startsWith(T, input[slide..], needle)) {
+        for (replacement, 0..) |item, k| {
+            out[i + k] = item;
+        }
+        tail return replaceInto(T, input, needle, replacement, out, i + replacement.len, slide + needle.len, replacements + 1);
+    }
+    out[i] = input[slide];
+    tail return replaceInto(T, input, needle, replacement, out, i + 1, slide + 1, replacements);
+}
+
+/// Perform a replacement on an allocated buffer of pre-determined size. Caller must free returned memory.
+pub fn replaceOwned(comptime T: type, allocator: Allocator, input: []T, needle: []T, replacement: []T) Allocator.Error!unique OwnedSlice(T) {
+    const output = try allocUninitialized(allocator, T, replacementSize(T, input, needle, replacement));
+    const result = replace(T, input, needle, replacement, move output);
+    return move result[0];
+}
+
+/// A buffer of `n` elements whose contents are not meaningful; every caller below fills it before it is read.
+fn allocUninitialized(allocator: Allocator, comptime T: type, n: usize) Allocator.Error!unique OwnedSlice(T) {
+    return unsafe blk: {
+        break :blk try allocator.allocUninit(T, n);
+    };
+}
+
+/// Naively combines a series of slices with a separator.
+/// Allocates memory for the result, which must be freed by the caller.
+pub fn @"join"(allocator: Allocator, separator: []u8, slices: [][]u8) Allocator.Error!unique OwnedSlice(u8) {
+    if (slices.len == 0) return allocUninitialized(allocator, u8, 0);
+    const total = joinedLen(separator, slices, 0, 0);
+    const buf = try allocUninitialized(allocator, u8, total);
+    unsafe {
+        joinInto(buf.ptr, separator, slices, 0, 0);
+    }
+    return move buf;
+}
+
+fn joinedLen(separator: []u8, slices: [][]u8, i: usize, acc: usize) usize {
+    if (i >= slices.len) return acc;
+    const sep = if (i == 0) 0 else separator.len;
+    tail return joinedLen(separator, slices, i + 1, acc + sep + slices[i].len);
+}
+
+unsafe fn joinInto(out: [*]raw u8, separator: []u8, slices: [][]u8, i: usize, at: usize) void {
+    if (i >= slices.len) return;
+    const sep = if (i == 0) 0 else separator.len;
+    for (0..sep) |k| {
+        out[at + k] = separator[k];
+    }
+    for (slices[i], 0..) |item, k| {
+        out[at + sep + k] = item;
+    }
+    tail return joinInto(out, separator, slices, i + 1, at + sep + slices[i].len);
+}
+
+/// Copies all of `slices` into one new buffer, in order.
+/// Allocates memory for the result, which must be freed by the caller.
+pub fn concat(allocator: Allocator, comptime T: type, slices: [][]T) Allocator.Error!unique OwnedSlice(T) {
+    const total = concatLen(T, slices, 0, 0);
+    const buf = try allocUninitialized(allocator, T, total);
+    unsafe {
+        concatInto(T, buf.ptr, slices, 0, 0);
+    }
+    return move buf;
+}
+
+fn concatLen(comptime T: type, slices: [][]T, i: usize, acc: usize) usize {
+    if (i >= slices.len) return acc;
+    tail return concatLen(T, slices, i + 1, acc + slices[i].len);
+}
+
+unsafe fn concatInto(comptime T: type, out: [*]raw T, slices: [][]T, i: usize, at: usize) void {
+    if (i >= slices.len) return;
+    for (slices[i], 0..) |item, k| {
+        out[at + k] = item;
+    }
+    tail return concatInto(T, out, slices, i + 1, at + slices[i].len);
+}
+
+/// Zero initializes the type.
+/// This can be used to zero-initialize any type for which it makes sense: integers, floats, `bool`, enums
+/// (their tag 0), optionals (`null`), `void`, arrays and vectors of those, and structs whose fields are all such.
+///
+/// Zig also zeroes `extern` structs and unions of pointers, and sentinel-free empty slices; Gig has no zero
+/// pointers (a slice zeroes to the empty slice).
+pub fn zeroes(comptime T: type) T {
+    switch (@typeInfo(T)) {
+        .comptime_int, .int, .comptime_float, .float => {
+            return @as(T, 0);
+        },
+        .@"enum" => {
+            return @as(T, @fromBackingInt(@intCast(0)));
+        },
+        .void => {
+            return {};
+        },
+        .bool => {
+            return false;
+        },
+        .optional, .null => {
+            return null;
+        },
+        .@"struct" => |struct_info| {
+            if (@sizeOf(T) == 0) return unsafe blk: {
+                break :blk undefined;
+            };
+            if (comptime !allFieldsZeroBytes(struct_info.field_types, 0))
+                @compileError("zeroes: a field of " ++ @typeName(T) ++ " has no all-zero value");
+            return unsafe blk: {
+                break :blk bytesToValue(T, @splat(0));
+            };
+        },
+        .pointer => |ptr_info| {
+            switch (ptr_info.size) {
+                .slice => {
+                    if (ptr_info.sentinel()) |s| {
+                        if (ptr_info.child == u8 and s == 0) {
+                            return ""; // A special case for the most common use-case: null-terminated strings.
+                        }
+                        @compileError("Can't set a sentinel slice to zero. This would require allocating memory.");
+                    } else {
+                        return &[_]ptr_info.child{};
+                    }
+                },
+                else => @compileError("Can't set a " ++ @typeName(T) ++ " to zero."),
+            }
+        },
+        .array => |info| {
+            return @splat(zeroes(info.child));
+        },
+        .vector => |info| {
+            return @splat(zeroes(info.child));
+        },
+        else => {
+            @compileError("Can't set a " ++ @typeName(T) ++ " to zero.");
+        },
+    }
+}
+
+/// Whether the all-zero bytes are the zero value of `T` (true for integers, floats, `bool`, and arrays and
+/// structs of them).
+fn zeroBytesAreZero(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int, .float, .bool => true,
+        .array => |info| zeroBytesAreZero(info.child),
+        .vector => |info| zeroBytesAreZero(info.child),
+        .@"struct" => |info| allFieldsZeroBytes(info.field_types, 0),
+        else => false,
+    };
+}
+
+fn allFieldsZeroBytes(comptime types: []type, comptime i: usize) bool {
+    if (i == types.len) return true;
+    if (!zeroBytesAreZero(types[i])) return false;
+    return allFieldsZeroBytes(types, i + 1);
+}
+
+test zeroes {
+    const C_struct = struct {
+        x: u32,
+        y: u32,
+    };
+
+    try std.testing.expectEqual(@as(u8, 0), zeroes(u8));
+    try std.testing.expectEqual(@as(f32, 0), zeroes(f32));
+    try std.testing.expectEqual(false, zeroes(bool));
+    try std.testing.expectEqual(@as(?u32, null), zeroes(?u32));
+    try std.testing.expectEqual([3]u16{ 0, 0, 0 }, zeroes([3]u16));
+    try std.testing.expectEqual(C_struct{ .x = 0, .y = 0 }, zeroes(C_struct));
+    try std.testing.expectEqual(@as(usize, 0), zeroes([]u32).len);
+    try std.testing.expectEqual(@as(usize, 0), zeroes([:0]u8).len);
+    const Nested = struct { a: [2]C_struct, b: f64, c: bool };
+    const nested = zeroes(Nested);
+    try std.testing.expect(nested.a[1].y == 0 and nested.b == 0 and !nested.c);
+    const E = enum(u8) { a, b };
+    try std.testing.expectEqual(E.a, zeroes(E));
+    const V = @Vector(4, u8);
+    try std.testing.expect(@reduce(.And, zeroes(V) == @as(V, @splat(0))));
+}
+
+test swap {
+    const items = try std.testing.allocator.dupe(u8, "abc");
+    const swapped = swap(u8, move items, 0, 2);
+    try std.testing.expectEqualStrings("cba", swapped.asSlice());
+    std.testing.allocator.free(u8, move swapped);
+}
+
+fn testOwned(comptime T: type, values: []T) unique OwnedSlice(T) {
+    return std.testing.allocator.dupe(T, values) catch @panic("out of memory");
+}
+
+test reverse {
+    {
+        const arr = reverse(i32, testOwned(i32, &[_]i32{ 5, 3, 1, 2, 4 }));
+        try std.testing.expectEqualSlices(i32, &[_]i32{ 4, 2, 1, 3, 5 }, arr.asSlice());
+        std.testing.allocator.free(i32, move arr);
+    }
+    {
+        const arr = reverse(u0, testOwned(u0, &[_]u0{}));
+        try std.testing.expectEqualSlices(u0, &[_]u0{}, arr.asSlice());
+        std.testing.allocator.free(u0, move arr);
+    }
+    {
+        const arr = reverse(i64, testOwned(i64, &[_]i64{ 19, 17, 15, 13, 11, 9, 7, 5, 3, 1, 2, 4, 6, 8, 10, 12, 14, 16, 18 }));
+        try std.testing.expectEqualSlices(i64, &[_]i64{ 18, 16, 14, 12, 10, 8, 6, 4, 2, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19 }, arr.asSlice());
+        std.testing.allocator.free(i64, move arr);
+    }
+    {
+        const arr = reverse([]u8, testOwned([]u8, &[_][]u8{ "a", "b", "c", "d" }));
+        try std.testing.expectEqualSlices([]u8, &[_][]u8{ "d", "c", "b", "a" }, arr.asSlice());
+        std.testing.allocator.free([]u8, move arr);
+    }
+    {
+        const MyType = union(enum) {
+            a: [3]u8,
+            b: u24,
+            c,
+        };
+        const arr = reverse(MyType, testOwned(MyType, &[_]MyType{ .{ .a = .{ 0, 0, 0 } }, .{ .b = 0 }, .c }));
+        try std.testing.expectEqualSlices(MyType, &[_]MyType{ .c, .{ .b = 0 }, .{ .a = .{ 0, 0, 0 } } }, arr.asSlice());
+        std.testing.allocator.free(MyType, move arr);
+    }
+}
+
+test rotate {
+    const arr = rotate(i32, testOwned(i32, &[_]i32{ 5, 3, 1, 2, 4 }), 2);
+    try std.testing.expect(eql(i32, arr.asSlice(), &[_]i32{ 1, 2, 4, 5, 3 }));
+    const same = rotate(i32, move arr, 0);
+    try std.testing.expect(eql(i32, same.asSlice(), &[_]i32{ 1, 2, 4, 5, 3 }));
+    std.testing.allocator.free(i32, move same);
+}
+
+test replaceScalar {
+    const s = replaceScalar(u8, testOwned(u8, "a-b-c"), '-', '+');
+    try std.testing.expectEqualStrings("a+b+c", s.asSlice());
+    std.testing.allocator.free(u8, move s);
+}
+
+test "copyForwards and copyBackwards" {
+    const dest = copyForwards(u8, testOwned(u8, "xxxxx"), "abc");
+    try std.testing.expectEqualStrings("abcxx", dest.asSlice());
+    const dest2 = copyBackwards(u8, move dest, "zy");
+    try std.testing.expectEqualStrings("zycxx", dest2.asSlice());
+    std.testing.allocator.free(u8, move dest2);
+}
+
+fn testCollapseRepeats(str: []u8, elem: u8, expected: []u8) !void {
+    const result = collapseRepeatsLen(u8, testOwned(u8, str), elem);
+    try std.testing.expect(eql(u8, result[0].asSlice()[0..result[1]], expected));
+    std.testing.allocator.free(u8, move result[0]);
+}
+
+test collapseRepeatsLen {
+    try testCollapseRepeats("", '/', "");
+    try testCollapseRepeats("a", '/', "a");
+    try testCollapseRepeats("/", '/', "/");
+    try testCollapseRepeats("//", '/', "/");
+    try testCollapseRepeats("/a", '/', "/a");
+    try testCollapseRepeats("//a", '/', "/a");
+    try testCollapseRepeats("a/", '/', "a/");
+    try testCollapseRepeats("a//", '/', "a/");
+    try testCollapseRepeats("a/a", '/', "a/a");
+    try testCollapseRepeats("a//a", '/', "a/a");
+    try testCollapseRepeats("//a///a////", '/', "/a/a/");
+}
+
+test replacementSize {
+    try std.testing.expect(replacementSize(u8, "All your base are belong to us", "base", "Zig") == 29);
+    try std.testing.expect(replacementSize(u8, "Favor reading code over writing code.", "code", "") == 29);
+    try std.testing.expect(replacementSize(u8, "Only one obvious way to do things.", "things.", "things in Zig.") == 41);
+
+    // Empty needle is not allowed but input may be empty.
+    try std.testing.expect(replacementSize(u8, "", "x", "y") == 0);
+
+    // Adjacent replacements.
+    try std.testing.expect(replacementSize(u8, "\n\n", "\n", "\n") == 2);
+    try std.testing.expect(replacementSize(u8, "abbba", "b", "cd") == 8);
+}
+
+fn testReplace(input: []u8, needle: []u8, replacement: []u8, expected: []u8, expected_replacements: usize) !void {
+    const size = replacementSize(u8, input, needle, replacement);
+    const result = replace(u8, input, needle, replacement, testOwned(u8, "                              "[0..size]));
+    try std.testing.expect(result[1] == expected_replacements);
+    try std.testing.expectEqualStrings(expected, result[0].asSlice());
+    std.testing.allocator.free(u8, move result[0]);
+}
+
+test replace {
+    try testReplace("All your base are belong to us", "base", "Zig", "All your Zig are belong to us", 1);
+    try testReplace("Favor reading code over writing code.", "code", "", "Favor reading  over writing .", 2);
+    // Empty needle is not allowed but input may be empty.
+    try testReplace("", "x", "y", "", 0);
+    // Adjacent replacements.
+    try testReplace("\n\n", "\n", "\r\n", "\r\n\r\n", 2);
+    try testReplace("abbba", "b", "cd", "acdcdcda", 3);
+}
+
+test replaceOwned {
+    const gpa = std.testing.allocator;
+    const base_replace = replaceOwned(u8, gpa, "All your base are belong to us", "base", "Zig") catch @panic("out of memory");
+    try std.testing.expect(eql(u8, base_replace.asSlice(), "All your Zig are belong to us"));
+    gpa.free(u8, move base_replace);
+    const zen_replace = replaceOwned(u8, gpa, "Favor reading code over writing code.", " code", "") catch @panic("out of memory");
+    try std.testing.expect(eql(u8, zen_replace.asSlice(), "Favor reading over writing."));
+    gpa.free(u8, move zen_replace);
+}
+
+test @"join" {
+    const gpa = std.testing.allocator;
+    {
+        const str = try @"join"(gpa, ",", &[_][]u8{ "a", "b", "c" });
+        try std.testing.expectEqualStrings("a,b,c", str.asSlice());
+        gpa.free(u8, move str);
+    }
+    {
+        const str = try @"join"(gpa, ", ", &[_][]u8{ "a", "b", "c" });
+        try std.testing.expectEqualStrings("a, b, c", str.asSlice());
+        gpa.free(u8, move str);
+    }
+    {
+        const str = try @"join"(gpa, "", &[_][]u8{ "ab", "", "cd" });
+        try std.testing.expectEqualStrings("abcd", str.asSlice());
+        gpa.free(u8, move str);
+    }
+    {
+        const str = try @"join"(gpa, ", ", &[_][]u8{});
+        try std.testing.expectEqual(@as(usize, 0), str.len);
+        gpa.free(u8, move str);
+    }
+    {
+        const str = try @"join"(gpa, "/", &[_][]u8{"only"});
+        try std.testing.expectEqualStrings("only", str.asSlice());
+        gpa.free(u8, move str);
+    }
+}
+
+test concat {
+    const gpa = std.testing.allocator;
+    {
+        const str = try concat(gpa, u8, &[_][]u8{ "abc", "def", "ghi" });
+        try std.testing.expectEqualStrings("abcdefghi", str.asSlice());
+        gpa.free(u8, move str);
+    }
+    {
+        const str = try concat(gpa, u32, &[_][]u32{ &[_]u32{ 0, 1 }, &[_]u32{ 2, 3 }, &[_]u32{ 4, 5 } });
+        try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 1, 2, 3, 4, 5 }, str.asSlice());
+        gpa.free(u32, move str);
+    }
+    {
+        const str = try concat(gpa, u8, &[_][]u8{});
+        try std.testing.expectEqual(@as(usize, 0), str.len);
+        gpa.free(u8, move str);
+    }
+}
+
+// ---- sorting -----------------------------------------------------------------------------------------
+
+/// Stable in-place sort. n best case, n*log(n) worst case and average case.
+/// O(1) memory (no allocator required).
+/// Sorts in ascending order with respect to the given `lessThan` function.
+/// The buffer is `unique`: it is sorted in place and handed back.
+pub fn sort(
+    comptime T: type,
+    items: unique OwnedSlice(T),
+    context: anytype,
+    comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
+) unique OwnedSlice(T) {
+    return std.sort.block(T, move items, context, lessThanFn);
+}
+
+/// Unstable in-place sort. n best case, n*log(n) worst case and average case.
+/// O(1) memory (no allocator required).
+/// Sorts in ascending order with respect to the given `lessThan` function.
+pub fn sortUnstable(
+    comptime T: type,
+    items: unique OwnedSlice(T),
+    context: anytype,
+    comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
+) unique OwnedSlice(T) {
+    return std.sort.pdq(T, move items, context, lessThanFn);
+}
+
+/// Stable in-place sort of the indices `a..b`.
+/// `context` must have methods `swap` and `lessThan`,
+/// which each take 2 `usize` parameters indicating the index of an item.
+pub fn sortContext(a: usize, b: usize, context: anytype) void {
+    std.sort.blockContext(a, b, context);
+}
+
+/// Unstable in-place sort of the indices `a..b`.
+/// `context` must have methods `swap` and `lessThan`,
+/// which each take 2 `usize` parameters indicating the index of an item.
+pub fn sortUnstableContext(a: usize, b: usize, context: anytype) void {
+    std.sort.pdqContext(a, b, context);
+}
+
+fn lessThanU8(_: void, a: u8, b: u8) bool {
+    return a < b;
+}
+
+test sort {
+    const stable = sort(u8, testOwned(u8, "hello world"), {}, lessThanU8);
+    try std.testing.expectEqualStrings(" dehllloorw", stable.asSlice());
+    std.testing.allocator.free(u8, move stable);
+    const unstable = sortUnstable(u8, testOwned(u8, "the quick brown fox"), {}, lessThanU8);
+    try std.testing.expectEqualStrings("   bcefhiknooqrtuwx", unstable.asSlice());
+    std.testing.allocator.free(u8, move unstable);
 }
 
 // ---- fixed-size arrays -------------------------------------------------------------------------------
@@ -125,10 +2779,10 @@ pub fn arrayFromSlice(comptime T: type, comptime N: usize, source: []T) [N]T {
     };
 }
 
-unsafe fn copyLoopPub(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, len: usize) void {
-    if (idx >= len) return;
+unsafe fn copyLoopPub(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, n: usize) void {
+    if (idx >= n) return;
     dst[idx] = src[idx];
-    tail return copyLoopPub(T, dst, src, idx + 1, len);
+    tail return copyLoopPub(T, dst, src, idx + 1, n);
 }
 
 /// Affine heap-allocated single value. Must be freed via `alloc.destroy(move box)`.
@@ -185,6 +2839,17 @@ pub fn OwnedSlice(comptime T: type) type {
             }
             return move slice;
         }
+
+        /// Exchanges the elements `i` and `j` in place.
+        pub fn swap(slice: unique Self, i: usize, j: usize) unique Self {
+            if (i >= slice.len or j >= slice.len) @panic("OwnedSlice index out of bounds");
+            unsafe {
+                const tmp = slice.ptr[i];
+                slice.ptr[i] = slice.ptr[j];
+                slice.ptr[j] = tmp;
+            }
+            return move slice;
+        }
     };
 }
 
@@ -216,13 +2881,32 @@ pub const Allocator = struct {
         }
     }
 
-    pub fn alloc(self: Allocator, comptime T: type, count: usize, fill: T) Error!unique OwnedSlice(T) {
+    pub fn alloc(self: Allocator, comptime T: type, n: usize, fill: T) Error!unique OwnedSlice(T) {
         return unsafe blk: {
-            const byte_len = count * @sizeOf(T);
+            const byte_len = n * @sizeOf(T);
             const raw_bytes = try self.vtable.allocBytes(self.ptr, if (byte_len == 0) 1 else byte_len, @alignOf(T));
             const typed: [*]raw T = @ptrCast(@alignCast(raw_bytes));
-            fillLoop(T, typed, fill, 0, count);
-            break :blk .{ .ptr = typed, .len = count };
+            fillLoop(T, typed, fill, 0, n);
+            break :blk .{ .ptr = typed, .len = n };
+        };
+    }
+
+    /// Like `alloc`, but the contents of the new buffer are not initialized: the caller promises to write every
+    /// element before reading it (`OwnedSlice.get` and `asSlice` would otherwise read garbage).
+    pub unsafe fn allocUninit(self: Allocator, comptime T: type, n: usize) Error!unique OwnedSlice(T) {
+        const byte_len = n * @sizeOf(T);
+        const raw_bytes = try self.vtable.allocBytes(self.ptr, if (byte_len == 0) 1 else byte_len, @alignOf(T));
+        const typed: [*]raw T = @ptrCast(@alignCast(raw_bytes));
+        return .{ .ptr = typed, .len = n };
+    }
+
+    /// A new buffer with a copy of `m`. The caller owns it and gives it back with `free`.
+    pub fn dupe(self: Allocator, comptime T: type, m: []T) Error!unique OwnedSlice(T) {
+        return unsafe blk: {
+            const buf = try self.allocUninit(T, m.len);
+            const source: [*]raw const T = @ptrCast(m.ptr);
+            copyLoop(T, buf.ptr, source, 0, m.len);
+            break :blk buf;
         };
     }
 
@@ -251,16 +2935,16 @@ pub const Allocator = struct {
         };
     }
 
-    unsafe fn fillLoop(comptime T: type, dst: [*]raw T, value: T, idx: usize, len: usize) void {
-        if (idx >= len) return;
+    unsafe fn fillLoop(comptime T: type, dst: [*]raw T, value: T, idx: usize, n: usize) void {
+        if (idx >= n) return;
         dst[idx] = value;
-        tail return fillLoop(T, dst, value, idx + 1, len);
+        tail return fillLoop(T, dst, value, idx + 1, n);
     }
 
-    unsafe fn copyLoop(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, len: usize) void {
-        if (idx >= len) return;
+    unsafe fn copyLoop(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, n: usize) void {
+        if (idx >= n) return;
         dst[idx] = src[idx];
-        tail return copyLoop(T, dst, src, idx + 1, len);
+        tail return copyLoop(T, dst, src, idx + 1, n);
     }
 };
 
