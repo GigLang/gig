@@ -4145,8 +4145,9 @@ pub fn atomicPtrAlignment(
 pub fn typeToStruct(zcu: *const Zcu, ty: Type) ?InternPool.LoadedStructType {
     if (ty.ip_index == .none) return null;
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.ip_index)) {
-        .struct_type => ip.loadStructType(ty.ip_index),
+    const base = ip.unwrapCrustQual(ty.ip_index);
+    return switch (ip.indexToKey(base)) {
+        .struct_type => ip.loadStructType(base),
         else => null,
     };
 }
@@ -4182,15 +4183,17 @@ pub fn structPackedFieldBitOffset(
 pub fn typeToUnion(zcu: *const Zcu, ty: Type) ?InternPool.LoadedUnionType {
     if (ty.ip_index == .none) return null;
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.ip_index)) {
-        .union_type => ip.loadUnionType(ty.ip_index),
+    const base = ip.unwrapCrustQual(ty.ip_index);
+    return switch (ip.indexToKey(base)) {
+        .union_type => ip.loadUnionType(base),
         else => null,
     };
 }
 
 pub fn typeToFunc(zcu: *const Zcu, ty: Type) ?InternPool.Key.FuncType {
     if (ty.ip_index == .none) return null;
-    return zcu.intern_pool.indexToFuncType(ty.toIntern());
+    const ip = &zcu.intern_pool;
+    return ip.indexToFuncType(ip.unwrapCrustQual(ty.toIntern()));
 }
 
 pub fn iesFuncIndex(zcu: *const Zcu, ies_index: InternPool.Index) InternPool.Index {

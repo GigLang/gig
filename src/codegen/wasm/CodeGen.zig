@@ -5104,6 +5104,7 @@ fn lowerConstant(cg: *CodeGen, val: Value) InnerError!WValue {
         .array_type,
         .vector_type,
         .opt_type,
+        .crust_qual_type,
         .anyframe_type,
         .error_union_type,
         .simple_type,
@@ -5171,6 +5172,7 @@ fn lowerConstant(cg: *CodeGen, val: Value) InnerError!WValue {
             return cg.fail("Wasm TODO: lowerConstant error union with non-zero-bit payload type", .{});
         },
         .enum_tag => |enum_tag| return cg.lowerConstant(.fromInterned(enum_tag.int)),
+        .crust_val => |cv| return cg.lowerConstant(.fromInterned(cv.val)),
         .float => |float| switch (float.storage) {
             .f16 => |f16_val| return .{ .imm32 = @as(u16, @bitCast(f16_val)) },
             .f32 => |f32_val| return .{ .float32 = f32_val },

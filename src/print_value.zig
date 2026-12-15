@@ -52,6 +52,7 @@ pub fn print(
         .array_type,
         .vector_type,
         .opt_type,
+        .crust_qual_type,
         .anyframe_type,
         .error_union_type,
         .simple_type,
@@ -149,6 +150,7 @@ pub fn print(
             .none => try writer.writeAll("null"),
             else => |payload| try print(Value.fromInterned(payload), writer, level, zcu, opt_sema),
         },
+        .crust_val => |cv| try print(Value.fromInterned(cv.val), writer, level, zcu, opt_sema),
         .aggregate => |aggregate| try printAggregate(val, aggregate, false, writer, level, zcu, opt_sema),
         .un => |un| {
             if (level == 0) {

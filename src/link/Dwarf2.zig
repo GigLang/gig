@@ -2310,6 +2310,7 @@ pub fn updateComptimeGlobal(
         .array_type,
         .vector_type,
         .opt_type,
+        .crust_qual_type,
         .error_union_type,
         .anyframe_type,
         .simple_type,
@@ -2329,6 +2330,7 @@ pub fn updateComptimeGlobal(
         .ptr,
         .slice,
         .opt,
+        .crust_val,
         .aggregate,
         .un,
         .bitpack,
@@ -2631,6 +2633,8 @@ fn updateConstInner(
             try di_w.writeUleb128(vector_type.len);
             try di_w.writeUleb128(@backingInt(AbbrevCode.null));
         },
+        .crust_qual_type => |qual| try dwarf.refType(pt, di_nw, .fromInterned(qual.child)),
+        .crust_val => |cv| try dwarf.blockConst(pt, di_nw, .fromInterned(cv.val)),
         .opt_type => |opt_child_type_index| {
             const opt_ty: Type = .fromInterned(@"const");
             const opt_child_ty: Type = .fromInterned(opt_child_type_index);

@@ -1006,6 +1006,7 @@ pub const DeclGen = struct {
             .array_type,
             .vector_type,
             .opt_type,
+            .crust_qual_type,
             .anyframe_type,
             .error_union_type,
             .simple_type,
@@ -1059,6 +1060,7 @@ pub const DeclGen = struct {
                 try w.writeAll(" }");
             },
             .enum_tag => |enum_tag| try dg.renderValue(w, .fromInterned(enum_tag.int), location),
+            .crust_val => |cv| try dg.renderValue(w, .fromInterned(cv.val), location),
             .float => {
                 const bits = ty.floatBits(target);
                 const f128_val = val.toFloat(f128, zcu);
@@ -1547,6 +1549,7 @@ pub const DeclGen = struct {
                         try w.writeByte('}');
                     },
                 },
+                .crust_qual_type => |qual| try dg.renderUndefValue(w, .fromInterned(qual.child), location),
                 .opt_type => |child_type| switch (CType.classifyOptional(ty, zcu)) {
                     .npv_payload => unreachable, // opv optional
 
@@ -1728,6 +1731,7 @@ pub const DeclGen = struct {
                 .ptr,
                 .slice,
                 .opt,
+                .crust_val,
                 .aggregate,
                 .un,
                 .bitpack,

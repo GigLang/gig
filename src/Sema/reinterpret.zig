@@ -146,6 +146,7 @@ const UnpackValueBytes = struct {
             .array_type,
             .vector_type,
             .opt_type,
+            .crust_qual_type,
             .anyframe_type,
             .error_union_type,
             .simple_type,
@@ -175,6 +176,7 @@ const UnpackValueBytes = struct {
             .ptr,
             .opt,
             => try unpack.primitive(val),
+            .crust_val => |cv| try unpack.add(.fromInterned(cv.val)),
 
             .bitpack => |bitpack| try unpack.primitive(.fromInterned(bitpack.backing_int_val)),
 

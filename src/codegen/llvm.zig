@@ -2787,6 +2787,7 @@ pub const Object = struct {
                     const child_llvm_ty = try o.lowerType(.fromInterned(vector_type.child), .as_value);
                     return o.builder.vectorType(.normal, vector_type.len, child_llvm_ty);
                 },
+                .crust_qual_type => |qual| return o.lowerType(.fromInterned(qual.child), repr),
                 .opt_type => |child_ty| {
                     // Must stay in sync with `opt_payload` logic in `lowerPtr`.
                     switch (Type.fromInterned(child_ty).classify(zcu)) {
@@ -3056,6 +3057,7 @@ pub const Object = struct {
                 .ptr,
                 .slice,
                 .opt,
+                .crust_val,
                 .aggregate,
                 .un,
                 .bitpack,
@@ -3169,6 +3171,7 @@ pub const Object = struct {
             .array_type,
             .vector_type,
             .opt_type,
+            .crust_qual_type,
             .anyframe_type,
             .error_union_type,
             .simple_type,
@@ -3264,6 +3267,7 @@ pub const Object = struct {
                 );
             },
             .enum_tag => |enum_tag| o.lowerValue(enum_tag.int, repr),
+            .crust_val => |cv| o.lowerValue(cv.val, repr),
             .float => switch (ty.floatBits(target)) {
                 else => unreachable,
                 16 => try o.f16Const(val.toFloat(f16, zcu)),

@@ -1968,6 +1968,7 @@ pub const Key = union(enum) {
     array_type: ArrayType,
     vector_type: VectorType,
     opt_type: Index,
+    crust_qual_type: CrustQualType,
     /// `anyframe->T`. The payload is the child type, which may be `none` to indicate
     /// `anyframe`.
     anyframe_type: Index,
@@ -2006,6 +2007,7 @@ pub const Key = union(enum) {
     ptr: Ptr,
     slice: Slice,
     opt: Opt,
+    crust_val: CrustVal,
     /// An instance of a struct, array, or vector.
     /// Each element/field stored as an `Index`.
     /// In the case of sentinel-terminated arrays, the sentinel value *is* stored,
@@ -2022,6 +2024,29 @@ pub const Key = union(enum) {
     memoized_call: Key.MemoizedCall,
 
     pub const TypeValue = extern struct {
+        ty: Index,
+        val: Index,
+    };
+
+    pub const CrustQual = enum(u32) {
+        unique = 1,
+        frozen = 2,
+    };
+
+    pub const CrustQualOrNone = enum(u2) {
+        none = 0,
+        unique = 1,
+        frozen = 2,
+    };
+
+    /// Extern layout so it can be hashed with `std.mem.asBytes`.
+    pub const CrustQualType = extern struct {
+        kind: CrustQual,
+        child: Index,
+    };
+
+    /// Comptime value wrapped with a `unique T` or `frozen T` qualified type.
+    pub const CrustVal = extern struct {
         ty: Index,
         val: Index,
     };
@@ -2055,6 +2080,14 @@ pub const Key = union(enum) {
         sentinel: Index = .none,
         flags: Flags = .{},
         packed_offset: PackedOffset = .{ .bit_offset = 0, .host_size = 0 },
+        crust_flags: CrustFlags = .{},
+
+        pub const CrustFlags = packed struct(u32) {
+            is_raw: bool = false,
+            is_frozen: bool = false,
+            is_unique: bool = false,
+            _: u29 = 0,
+        };
 
         pub const VectorIndex = enum(u16) {
             none = std.math.maxInt(u16),
@@ -2183,6 +2216,8 @@ pub const Key = union(enum) {
         cc: std.lang.CallingConvention,
         is_var_args: bool,
         is_noinline: bool,
+        is_unsafe: bool = false,
+        return_region_deps: u32 = 0,
 
         pub fn paramIsComptime(self: @This(), i: u5) bool {
             assert(i < self.param_types.len);
@@ -2201,6 +2236,8 @@ pub const Key = union(enum) {
                 a.noalias_bits == b.noalias_bits and
                 a.is_var_args == b.is_var_args and
                 a.is_noinline == b.is_noinline and
+                a.is_unsafe == b.is_unsafe and
+                a.return_region_deps == b.return_region_deps and
                 std.meta.eql(a.cc, b.cc);
         }
 
@@ -2214,6 +2251,8 @@ pub const Key = union(enum) {
             std.hash.autoHash(hasher, self.cc);
             std.hash.autoHash(hasher, self.is_var_args);
             std.hash.autoHash(hasher, self.is_noinline);
+            std.hash.autoHash(hasher, self.is_unsafe);
+            std.hash.autoHash(hasher, self.return_region_deps);
         }
     };
 
@@ -2613,12 +2652,14 @@ pub const Key = union(enum) {
             .array_type,
             .vector_type,
             .opt_type,
+            .crust_qual_type,
             .anyframe_type,
             .error_union_type,
             .spirv_type,
             .simple_type,
             .simple_value,
             .opt,
+            .crust_val,
             .undef,
             .err,
             .enum_literal,
@@ -2863,6 +2904,10 @@ pub const Key = union(enum) {
                 const b_info = b.opt_type;
                 return a_info == b_info;
             },
+            .crust_qual_type => |a_info| {
+                const b_info = b.crust_qual_type;
+                return std.meta.eql(a_info, b_info);
+            },
             .anyframe_type => |a_info| {
                 const b_info = b.anyframe_type;
                 return a_info == b_info;
@@ -2889,6 +2934,10 @@ pub const Key = union(enum) {
             },
             .opt => |a_info| {
                 const b_info = b.opt;
+                return std.meta.eql(a_info, b_info);
+            },
+            .crust_val => |a_info| {
+                const b_info = b.crust_val;
                 return std.meta.eql(a_info, b_info);
             },
             .un => |a_info| {
@@ -3157,6 +3206,7 @@ pub const Key = union(enum) {
             .array_type,
             .vector_type,
             .opt_type,
+            .crust_qual_type,
             .anyframe_type,
             .error_union_type,
             .error_set_type,
@@ -3176,6 +3226,7 @@ pub const Key = union(enum) {
             .int,
             .float,
             .opt,
+            .crust_val,
             .@"extern",
             .func,
             .err,
@@ -3534,7 +3585,7 @@ pub const LoadedOpaqueType = struct {
 };
 
 pub fn loadStructType(ip: *const InternPool, index: Index) LoadedStructType {
-    const unwrapped_index = index.unwrap(ip);
+    const unwrapped_index = ip.unwrapCrustQual(index).unwrap(ip);
     const extra_list = unwrapped_index.getExtra(ip);
     const extra_items = extra_list.view().items(.@"0");
     const item = unwrapped_index.getItem(ip);
@@ -3700,7 +3751,7 @@ pub fn loadStructType(ip: *const InternPool, index: Index) LoadedStructType {
 }
 
 pub fn loadUnionType(ip: *const InternPool, index: Index) LoadedUnionType {
-    const unwrapped_index = index.unwrap(ip);
+    const unwrapped_index = ip.unwrapCrustQual(index).unwrap(ip);
     const extra_list = unwrapped_index.getExtra(ip);
     const extra_items = extra_list.view().items(.@"0");
     const item = unwrapped_index.getItem(ip);
@@ -3830,7 +3881,7 @@ pub fn loadUnionType(ip: *const InternPool, index: Index) LoadedUnionType {
 }
 
 pub fn loadEnumType(ip: *const InternPool, index: Index) LoadedEnumType {
-    const unwrapped_index = index.unwrap(ip);
+    const unwrapped_index = ip.unwrapCrustQual(index).unwrap(ip);
     const extra_list = unwrapped_index.getExtra(ip);
     const extra_items = extra_list.view().items(.@"0");
     const item = unwrapped_index.getItem(ip);
@@ -4819,6 +4870,15 @@ pub const Tag = enum(u8) {
     /// An optional type.
     /// data is the child type.
     type_optional,
+    /// `unique T` affine uniqueness qualified type.
+    /// data is the child type.
+    type_crust_unique,
+    /// `frozen T` deep immutability qualified type.
+    /// data is the child type.
+    type_crust_frozen,
+    /// A comptime value with a `unique T` or `frozen T` qualified type.
+    /// data is extra index to `Key.CrustVal`.
+    crust_val,
     /// The type `anyframe->T`.
     /// data is the child type.
     /// If the child type is `none`, the type is `anyframe`.
@@ -5167,6 +5227,9 @@ pub const Tag = enum(u8) {
         .type_pointer = .{ .summary = .@"*... {.payload.child%summary}", .payload = TypePointer },
         .type_slice = .{ .summary = .@"[]... {.data.unwrapped.payload.child%summary}", .data = Index },
         .type_optional = .{ .summary = .@"?{.data%summary}", .data = Index },
+        .type_crust_unique = .{ .summary = .@"unique {.data%summary}", .data = Index },
+        .type_crust_frozen = .{ .summary = .@"frozen {.data%summary}", .data = Index },
+        .crust_val = .{ .summary = .@"{.payload.val%summary}", .payload = Key.CrustVal },
         .type_anyframe = .{ .summary = .@"anyframe->{.data%summary}", .data = Index },
         .type_error_union = .{
             .summary = .@"{.payload.error_set_type%summary}!{.payload.payload_type%summary}",
@@ -5197,6 +5260,7 @@ pub const Tag = enum(u8) {
             .trailing = struct {
                 param_comptime_bits: ?[]u32,
                 param_noalias_bits: ?[]u32,
+                return_region_deps: ?u32,
                 spirv_kernel_options: ?extern struct { x: u32, y: u32, z: u32 },
                 spirv_mesh_options: ?extern struct { max_primitives: u32, max_vertices: u32, x: u32, y: u32, z: u32 },
                 param_types: []Index,
@@ -5206,6 +5270,7 @@ pub const Tag = enum(u8) {
                 .@"trailing.param_comptime_bits.?.len" = .@"(payload.params_len + 31) / 32",
                 .@"trailing.param_noalias_bits.?" = .@"payload.flags.has_noalias_bits",
                 .@"trailing.param_noalias_bits.?.len" = .@"(payload.params_len + 31) / 32",
+                .@"trailing.return_region_deps.?" = .@"payload.flags.has_return_region_deps",
                 .@"trailing.spirv_kernel_options.?" = .@"payload.flags.cc.tag == .spirv_kernel or payload.flags.cc.tag == .spirv_task",
                 .@"trailing.spirv_mesh_options.?" = .@"payload.flags.cc.tag == .spirv_mesh",
                 .@"trailing.param_types.len" = .@"payload.params_len",
@@ -5516,7 +5581,9 @@ pub const Tag = enum(u8) {
             has_comptime_bits: bool,
             has_noalias_bits: bool,
             is_noinline: bool,
-            _: u10 = 0,
+            is_unsafe: bool = false,
+            has_return_region_deps: bool = false,
+            _: u8 = 0,
         };
     };
 
@@ -6508,6 +6575,9 @@ pub fn indexToKey(ip: *const InternPool, index: Index) Key {
         },
 
         .type_optional => .{ .opt_type = @fromBackingInt(@intCast(data)) },
+        .type_crust_unique => .{ .crust_qual_type = .{ .kind = .unique, .child = @fromBackingInt(@intCast(data)) } },
+        .type_crust_frozen => .{ .crust_qual_type = .{ .kind = .frozen, .child = @fromBackingInt(@intCast(data)) } },
+        .crust_val => .{ .crust_val = extraData(unwrapped_index.getExtra(ip), Key.CrustVal, data) },
         .type_anyframe => .{ .anyframe_type = @fromBackingInt(@intCast(data)) },
 
         .type_error_union => .{ .error_union_type = extraData(unwrapped_index.getExtra(ip), Key.ErrorUnionType, data) },
@@ -6980,6 +7050,11 @@ fn extraFuncType(tid: Zcu.PerThread.Id, extra: Local.Extra, extra_index: u32) Ke
         trail_index += 1;
         break :b x;
     };
+    const return_region_deps: u32 = if (!type_function.data.flags.has_return_region_deps) 0 else b: {
+        const x = extra.view().items(.@"0")[trail_index];
+        trail_index += 1;
+        break :b x;
+    };
     const cc_extra_len = type_function.data.flags.cc.extraLen();
     const cc = type_function.data.flags.cc.unpack(extra.view().items(.@"0")[trail_index..][0..cc_extra_len]);
     trail_index += cc_extra_len;
@@ -6995,6 +7070,8 @@ fn extraFuncType(tid: Zcu.PerThread.Id, extra: Local.Extra, extra_index: u32) Ke
         .cc = cc,
         .is_var_args = type_function.data.flags.is_var_args,
         .is_noinline = type_function.data.flags.is_noinline,
+        .is_unsafe = type_function.data.flags.is_unsafe,
+        .return_region_deps = return_region_deps,
     };
 }
 
@@ -7345,6 +7422,23 @@ pub fn get(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, key: 
                 .data = @backingInt(payload_type),
             });
         },
+        .crust_qual_type => |qual| {
+            assert(qual.child != .none);
+            items.appendAssumeCapacity(.{
+                .tag = switch (qual.kind) {
+                    .unique => .type_crust_unique,
+                    .frozen => .type_crust_frozen,
+                },
+                .data = @backingInt(qual.child),
+            });
+        },
+        .crust_val => |cv| {
+            assert(cv.ty != .none and cv.val != .none);
+            items.appendAssumeCapacity(.{
+                .tag = .crust_val,
+                .data = try addExtra(extra, cv),
+            });
+        },
         .anyframe_type => |payload_type| {
             // payload_type might be none, indicating the type is `anyframe`.
             items.appendAssumeCapacity(.{
@@ -7495,17 +7589,18 @@ pub fn get(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, key: 
                         .arr_elem => assert(base_ptr_type.flags.size == .many),
                         .field => {
                             assert(base_ptr_type.flags.size == .one);
-                            switch (ip.indexToKey(base_ptr_type.child)) {
+                            const unwrapped_child = ip.unwrapCrustQual(base_ptr_type.child);
+                            switch (ip.indexToKey(unwrapped_child)) {
                                 .tuple_type => |tuple_type| {
                                     assert(ptr.base_addr == .field);
                                     assert(base_index.index < tuple_type.types.len);
                                 },
                                 .struct_type => {
                                     assert(ptr.base_addr == .field);
-                                    assert(base_index.index < ip.loadStructType(base_ptr_type.child).field_types.len);
+                                    assert(base_index.index < ip.loadStructType(unwrapped_child).field_types.len);
                                 },
                                 .union_type => {
-                                    const union_type = ip.loadUnionType(base_ptr_type.child);
+                                    const union_type = ip.loadUnionType(unwrapped_child);
                                     assert(ptr.base_addr == .field);
                                     assert(base_index.index < union_type.field_types.len);
                                 },
@@ -9086,6 +9181,8 @@ pub const GetFuncTypeKey = struct {
     cc: ?std.lang.CallingConvention = .auto,
     is_var_args: bool = false,
     is_noinline: bool = false,
+    is_unsafe: bool = false,
+    return_region_deps: u32 = 0,
 };
 
 pub fn getFuncType(
@@ -9115,6 +9212,7 @@ pub fn getFuncType(
     try extra.ensureUnusedCapacity(@typeInfo(Tag.TypeFunction).@"struct".field_names.len +
         @intFromBool(key.comptime_bits != 0) +
         @intFromBool(key.noalias_bits != 0) +
+        @intFromBool(key.return_region_deps != 0) +
         cc_extra_len +
         params_len);
 
@@ -9127,11 +9225,14 @@ pub fn getFuncType(
             .has_comptime_bits = key.comptime_bits != 0,
             .has_noalias_bits = key.noalias_bits != 0,
             .is_noinline = key.is_noinline,
+            .is_unsafe = key.is_unsafe,
+            .has_return_region_deps = key.return_region_deps != 0,
         },
     });
 
     if (key.comptime_bits != 0) extra.appendAssumeCapacity(.{key.comptime_bits});
     if (key.noalias_bits != 0) extra.appendAssumeCapacity(.{key.noalias_bits});
+    if (key.return_region_deps != 0) extra.appendAssumeCapacity(.{key.return_region_deps});
     if (key.cc) |cc| switch (cc) {
         .spirv_kernel, .spirv_task => |kernel| extra.appendSliceAssumeCapacity(.{&.{
             kernel.x,
@@ -9329,6 +9430,8 @@ pub const GetFuncDeclIesKey = struct {
     cc: ?std.lang.CallingConvention,
     is_var_args: bool,
     is_noinline: bool,
+    is_unsafe: bool = false,
+    return_region_deps: u32 = 0,
     zir_body_inst: TrackedInst.Index,
     lbrace_line: u32,
     rbrace_line: u32,
@@ -9364,6 +9467,7 @@ pub fn getFuncDeclIes(
         @typeInfo(Tag.TypeFunction).@"struct".field_names.len +
         @intFromBool(key.comptime_bits != 0) +
         @intFromBool(key.noalias_bits != 0) +
+        @intFromBool(key.return_region_deps != 0) +
         params_len);
 
     const func_index = Index.Unwrapped.wrap(.{
@@ -9412,10 +9516,13 @@ pub fn getFuncDeclIes(
             .has_comptime_bits = key.comptime_bits != 0,
             .has_noalias_bits = key.noalias_bits != 0,
             .is_noinline = key.is_noinline,
+            .is_unsafe = key.is_unsafe,
+            .has_return_region_deps = key.return_region_deps != 0,
         },
     });
     if (key.comptime_bits != 0) extra.appendAssumeCapacity(.{key.comptime_bits});
     if (key.noalias_bits != 0) extra.appendAssumeCapacity(.{key.noalias_bits});
+    if (key.return_region_deps != 0) extra.appendAssumeCapacity(.{key.return_region_deps});
     extra.appendSliceAssumeCapacity(.{@ptrCast(key.param_types)});
 
     items.appendSliceAssumeCapacity(.{
@@ -9545,6 +9652,8 @@ pub const GetFuncInstanceKey = struct {
     noalias_bits: u32,
     bare_return_type: Index,
     is_noinline: bool,
+    is_unsafe: bool = false,
+    return_region_deps: u32 = 0,
     generic_owner: Index,
     inferred_error_set: bool,
     anon_name_counter: *u32,
@@ -9569,6 +9678,8 @@ pub fn getFuncInstance(
         .noalias_bits = arg.noalias_bits,
         .cc = generic_owner_ty.cc,
         .is_noinline = arg.is_noinline,
+        .is_unsafe = arg.is_unsafe,
+        .return_region_deps = arg.return_region_deps,
     });
 
     const local = ip.getLocal(tid);
@@ -9665,6 +9776,7 @@ fn getFuncInstanceIes(
         @typeInfo(Tag.ErrorUnionType).@"struct".field_names.len +
         @typeInfo(Tag.TypeFunction).@"struct".field_names.len +
         @intFromBool(arg.noalias_bits != 0) +
+        @intFromBool(arg.return_region_deps != 0) +
         params_len);
 
     const func_index = Index.Unwrapped.wrap(.{
@@ -9713,10 +9825,13 @@ fn getFuncInstanceIes(
             .has_comptime_bits = false,
             .has_noalias_bits = arg.noalias_bits != 0,
             .is_noinline = arg.is_noinline,
+            .is_unsafe = arg.is_unsafe,
+            .has_return_region_deps = arg.return_region_deps != 0,
         },
     });
     // no comptime_bits because has_comptime_bits is false
     if (arg.noalias_bits != 0) extra.appendAssumeCapacity(.{arg.noalias_bits});
+    if (arg.return_region_deps != 0) extra.appendAssumeCapacity(.{arg.return_region_deps});
     extra.appendSliceAssumeCapacity(.{@ptrCast(arg.param_types)});
 
     items.appendSliceAssumeCapacity(.{
@@ -9943,6 +10058,7 @@ fn addExtraAssumeCapacity(extra: Local.Extra.Mutable, item: anytype) u32 {
             FuncAnalysis,
             Tag.Extern.Flags,
             Tag.TypePointer.Flags,
+            Tag.TypePointer.CrustFlags,
             Tag.TypeFunction.Flags,
             Tag.TypePointer.PackedOffset,
             Tag.TypeUnion.Flags,
@@ -10010,6 +10126,7 @@ fn extraDataTrail(extra: Local.Extra, comptime T: type, index: u32) struct { dat
             i32,
             Tag.Extern.Flags,
             Tag.TypePointer.Flags,
+            Tag.TypePointer.CrustFlags,
             Tag.TypeFunction.Flags,
             Tag.TypePointer.PackedOffset,
             Tag.TypeUnion.Flags,
@@ -10192,6 +10309,18 @@ pub fn getCoerced(
                 else => {},
             }
         },
+    }
+
+    if (ip.indexToKey(val) == .undef) {
+        return ip.get(gpa, io, tid, .{ .undef = new_ty });
+    }
+    if (ip.indexToKey(val) == .crust_val) {
+        return ip.getCoerced(gpa, io, tid, ip.indexToKey(val).crust_val.val, new_ty);
+    }
+    if (ip.indexToKey(new_ty) == .crust_qual_type) {
+        const child_ty = ip.indexToKey(new_ty).crust_qual_type.child;
+        const inner = try ip.getCoerced(gpa, io, tid, val, child_ty);
+        return ip.get(gpa, io, tid, .{ .crust_val = .{ .ty = new_ty, .val = inner } });
     }
 
     switch (ip.indexToKey(val)) {
@@ -10729,6 +10858,9 @@ fn dumpStatsFallible(ip: *const InternPool, w: *Io.Writer, arena: Allocator) !vo
                 .type_pointer => @sizeOf(Tag.TypePointer),
                 .type_slice => 0,
                 .type_optional => 0,
+                .type_crust_unique => 0,
+                .type_crust_frozen => 0,
+                .crust_val => @sizeOf(Key.CrustVal),
                 .type_anyframe => 0,
                 .type_error_union => @sizeOf(Key.ErrorUnionType),
                 .type_spirv => @sizeOf(Tag.TypeSpirv),
@@ -10748,7 +10880,8 @@ fn dumpStatsFallible(ip: *const InternPool, w: *Io.Writer, arena: Allocator) !vo
                         (@sizeOf(Index) * info.params_len) +
                         (@as(u32, 4) * info.flags.cc.extraLen()) +
                         (@as(u32, 4) * @intFromBool(info.flags.has_comptime_bits)) +
-                        (@as(u32, 4) * @intFromBool(info.flags.has_noalias_bits));
+                        (@as(u32, 4) * @intFromBool(info.flags.has_noalias_bits)) +
+                        (@as(u32, 4) * @intFromBool(info.flags.has_return_region_deps));
                 },
 
                 .type_struct => b: {
@@ -10991,6 +11124,9 @@ fn dumpAllFallible(ip: *const InternPool, w: *Io.Writer) anyerror!void {
                 .type_vector,
                 .type_pointer,
                 .type_optional,
+                .type_crust_unique,
+                .type_crust_frozen,
+                .crust_val,
                 .type_anyframe,
                 .type_error_union,
                 .type_anyerror_union,
@@ -11730,6 +11866,8 @@ pub fn typeOf(ip: *const InternPool, index: Index) Index {
                 .type_pointer,
                 .type_slice,
                 .type_optional,
+                .type_crust_unique,
+                .type_crust_frozen,
                 .type_anyframe,
                 .type_error_union,
                 .type_anyerror_union,
@@ -11771,6 +11909,7 @@ pub fn typeOf(ip: *const InternPool, index: Index) Index {
                 .ptr_field,
                 .ptr_slice,
                 .opt_payload,
+                .crust_val,
                 .error_union_payload,
                 .int_small,
                 .error_set_error,
@@ -11841,8 +11980,9 @@ pub fn toFunc(ip: *const InternPool, i: Index) Key.Func {
 }
 
 pub fn aggregateTypeLen(ip: *const InternPool, ty: Index) u64 {
-    return switch (ip.indexToKey(ty)) {
-        .struct_type => ip.loadStructType(ty).field_types.len,
+    const base = ip.unwrapCrustQual(ty);
+    return switch (ip.indexToKey(base)) {
+        .struct_type => ip.loadStructType(base).field_types.len,
         .tuple_type => |tuple_type| tuple_type.types.len,
         .array_type => |array_type| array_type.len,
         .vector_type => |vector_type| vector_type.len,
@@ -12076,6 +12216,11 @@ pub fn zigTypeTag(ip: *const InternPool, index: Index) std.lang.TypeId {
             => .pointer,
 
             .type_optional => .optional,
+            .type_crust_unique, .type_crust_frozen => {
+                const unwrapped = index.unwrap(ip);
+                const child: Index = @fromBackingInt(@intCast(unwrapped.getItem(ip).data));
+                return ip.zigTypeTag(child);
+            },
             .type_anyframe => .@"anyframe",
 
             .type_error_union,
@@ -12160,6 +12305,7 @@ pub fn zigTypeTag(ip: *const InternPool, index: Index) std.lang.TypeId {
             .aggregate,
             .repeated,
             .bitpack,
+            .crust_val,
             // memoization, not types
             .memoized_call,
             => unreachable,
@@ -12173,6 +12319,72 @@ pub fn isFuncBody(ip: *const InternPool, func: Index) bool {
         .func_decl, .func_instance, .func_coerced => true,
         else => false,
     };
+}
+
+pub fn crustQualOf(ip: *const InternPool, ty: Index) Key.CrustQualOrNone {
+    return switch (ty.unwrap(ip).getTag(ip)) {
+        .type_crust_unique => .unique,
+        .type_crust_frozen => .frozen,
+        .type_pointer, .type_slice => blk: {
+            const p = ip.indexToKey(ty).ptr_type;
+            if (p.crust_flags.is_frozen) break :blk .frozen;
+            if (p.crust_flags.is_unique) break :blk .unique;
+            break :blk .none;
+        },
+        else => .none,
+    };
+}
+
+pub fn unwrapCrustQual(ip: *const InternPool, ty: Index) Index {
+    var cur = ty;
+    while (true) {
+        switch (cur.unwrap(ip).getTag(ip)) {
+            .type_crust_unique, .type_crust_frozen => {
+                cur = @fromBackingInt(@intCast(cur.unwrap(ip).getItem(ip).data));
+            },
+            else => return cur,
+        }
+    }
+}
+
+pub fn unwrapCrustVal(ip: *const InternPool, val: Index) Index {
+    var cur = val;
+    while (cur.unwrap(ip).getTag(ip) == .crust_val) {
+        cur = ip.indexToKey(cur).crust_val.val;
+    }
+    return cur;
+}
+
+pub fn getCrustQualType(
+    ip: *InternPool,
+    gpa: Allocator,
+    io: Io,
+    tid: Zcu.PerThread.Id,
+    kind: Key.CrustQual,
+    child: Index,
+) Allocator.Error!Index {
+    const base = ip.unwrapCrustQual(child);
+    // For pointer/slice types, embed unique/frozen directly in PtrType.crust_flags so
+    // pointer operations and slicing preserve qualifiers transparently.
+    if (ip.isPointerType(base)) {
+        var ptr_info = ip.indexToKey(base).ptr_type;
+        switch (kind) {
+            .unique => {
+                ptr_info.crust_flags.is_unique = true;
+                ptr_info.crust_flags.is_frozen = false;
+            },
+            .frozen => {
+                ptr_info.crust_flags.is_frozen = true;
+                ptr_info.crust_flags.is_unique = false;
+                ptr_info.flags.is_const = true;
+            },
+        }
+        return ip.get(gpa, io, tid, .{ .ptr_type = ptr_info });
+    }
+    return ip.get(gpa, io, tid, .{ .crust_qual_type = .{
+        .kind = kind,
+        .child = base,
+    } });
 }
 
 fn funcAnalysisPtr(ip: *const InternPool, func: Index) *FuncAnalysis {

@@ -3,6 +3,190 @@
 //! This struct abstracts around this storage by providing methods only
 //! applicable to types rather than values in general.
 
+pub fn crustQual(ty: Type, zcu: *const Zcu) InternPool.Key.CrustQualOrNone {
+    return zcu.intern_pool.crustQualOf(ty.toIntern());
+}
+
+pub fn isUnique(ty: Type, zcu: *const Zcu) bool {
+    return zcu.intern_pool.crustQualOf(ty.toIntern()) == .unique;
+}
+
+pub fn isFrozen(ty: Type, zcu: *const Zcu) bool {
+    return zcu.intern_pool.crustQualOf(ty.toIntern()) == .frozen;
+}
+
+pub fn unwrapCrustQual(ty: Type, zcu: *const Zcu) Type {
+    return .fromInterned(zcu.intern_pool.unwrapCrustQual(ty.toIntern()));
+}
+
+pub fn isRawPtr(ty: Type, zcu: *const Zcu) bool {
+    const ip = &zcu.intern_pool;
+    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+        .ptr_type => |p| p.crust_flags.is_raw,
+        .opt_type => |child| switch (ip.indexToKey(ip.unwrapCrustQual(child))) {
+            .ptr_type => |p| p.crust_flags.is_raw,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+pub fn isUnsafeFn(ty: Type, zcu: *const Zcu) bool {
+    const ip = &zcu.intern_pool;
+    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+        .func_type => |f| f.is_unsafe,
+        .ptr_type => |p| switch (ip.indexToKey(ip.unwrapCrustQual(p.child))) {
+            .func_type => |f| f.is_unsafe,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+pub fn fnReturnRegionDeps(ty: Type, zcu: *const Zcu) u32 {
+    const ip = &zcu.intern_pool;
+    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+        .func_type => |f| f.return_region_deps,
+        .ptr_type => |p| switch (ip.indexToKey(ip.unwrapCrustQual(p.child))) {
+            .func_type => |f| f.return_region_deps,
+            else => 0,
+        },
+        else => 0,
+    };
+}
+
+/// Returns true if `ty` is or transitively contains any pointer, slice, or `unique` value.
+/// Used to gate `@bitCast` behind `unsafe` for non-POD types.
+pub fn containsPtrOrUnique(ty: Type, zcu: *const Zcu) bool {
+    const ip = &zcu.intern_pool;
+    if (ty.isUnique(zcu)) return true;
+    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+        .ptr_type => true,
+        .opt_type => |child| Type.fromInterned(child).containsPtrOrUnique(zcu),
+        .error_union_type => |eu| Type.fromInterned(eu.payload_type).containsPtrOrUnique(zcu),
+        .array_type => |arr| Type.fromInterned(arr.child).containsPtrOrUnique(zcu),
+        .vector_type => |vec| Type.fromInterned(vec.child).containsPtrOrUnique(zcu),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).containsPtrOrUnique(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            const st = ip.loadStructType(ty.toIntern());
+            for (st.field_types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).containsPtrOrUnique(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            const un = ip.loadUnionType(ty.toIntern());
+            for (un.field_types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).containsPtrOrUnique(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Returns true if `ty` contains a `unique` qualifier anywhere in its structure (making it affine/move-only).
+pub fn isAffine(ty: Type, zcu: *const Zcu) bool {
+    const ip = &zcu.intern_pool;
+    if (ty.isUnique(zcu)) return true;
+    if (ty.isFrozen(zcu)) return false;
+    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+        .opt_type => |child| Type.fromInterned(child).isAffine(zcu),
+        .error_union_type => |eu| Type.fromInterned(eu.payload_type).isAffine(zcu),
+        .array_type => |arr| Type.fromInterned(arr.child).isAffine(zcu),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).isAffine(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            const st = ip.loadStructType(ty.toIntern());
+            for (st.field_types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).isAffine(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            const un = ip.loadUnionType(ty.toIntern());
+            for (un.field_types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).isAffine(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Returns true if `ty` contains any raw pointer (`*raw`/`[*]raw`), which is never safe to capture across `spawn`.
+pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
+    const ip = &zcu.intern_pool;
+    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+        .ptr_type => |p| p.crust_flags.is_raw,
+        .opt_type => |child| Type.fromInterned(child).containsRawPtr(zcu),
+        .error_union_type => |eu| Type.fromInterned(eu.payload_type).containsRawPtr(zcu),
+        .array_type => |arr| Type.fromInterned(arr.child).containsRawPtr(zcu),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).containsRawPtr(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            const st = ip.loadStructType(ty.toIntern());
+            for (st.field_types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).containsRawPtr(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            const un = ip.loadUnionType(ty.toIntern());
+            for (un.field_types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).containsRawPtr(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Returns true if `ty` is a borrowed reference/slice (or contains one) whose lifetime is tied to a region.
+pub fn containsBorrow(ty: Type, zcu: *const Zcu) bool {
+    const ip = &zcu.intern_pool;
+    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
+        .ptr_type => |p| !p.crust_flags.is_unique and !p.crust_flags.is_raw,
+        .opt_type => |child| Type.fromInterned(child).containsBorrow(zcu),
+        .error_union_type => |eu| Type.fromInterned(eu.payload_type).containsBorrow(zcu),
+        .array_type => |arr| Type.fromInterned(arr.child).containsBorrow(zcu),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).containsBorrow(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            const st = ip.loadStructType(ty.toIntern());
+            for (st.field_types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).containsBorrow(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            const un = ip.loadUnionType(ty.toIntern());
+            for (un.field_types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).containsBorrow(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
 const std = @import("std");
 const frontend = @import("frontend.zig");
 const builtin = @import("builtin");
@@ -216,6 +400,10 @@ pub fn classify(start_ty: Type, zcu: *const Zcu) Class {
             cur_ty = .fromInterned(child_ty_ip);
             continue;
         },
+        .crust_qual_type => |qual| {
+            cur_ty = .fromInterned(qual.child);
+            continue;
+        },
         .tuple_type => |tuple| {
             @branchHint(.unlikely);
             break classifyTuple(tuple.types.get(ip), tuple.values.get(ip), zcu);
@@ -270,6 +458,7 @@ pub fn classify(start_ty: Type, zcu: *const Zcu) Class {
         .ptr,
         .slice,
         .opt,
+        .crust_val,
         .aggregate,
         .un,
         .bitpack,
@@ -460,16 +649,23 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
         .ptr_type => {
             const info = ty.ptrInfo(zcu);
 
+            if (info.crust_flags.is_unique) try writer.writeAll("unique ");
+            if (info.crust_flags.is_frozen) try writer.writeAll("frozen ");
+
             if (info.sentinel != .none) switch (info.flags.size) {
                 .one, .c => unreachable,
                 .many => try writer.print("[*:{f}]", .{Value.fromInterned(info.sentinel).fmtValue(zcu)}),
                 .slice => try writer.print("[:{f}]", .{Value.fromInterned(info.sentinel).fmtValue(zcu)}),
             } else switch (info.flags.size) {
-                .one => try writer.writeAll("*"),
+                .one => if (!info.crust_flags.is_raw and info.flags.is_const and !info.flags.is_allowzero and !info.flags.is_volatile and info.flags.alignment == .none and info.flags.address_space == .generic)
+                    try writer.writeAll("&")
+                else
+                    try writer.writeAll("*"),
                 .many => try writer.writeAll("[*]"),
                 .c => try writer.writeAll("[*c]"),
                 .slice => try writer.writeAll("[]"),
             }
+            if (info.crust_flags.is_raw) try writer.writeAll("raw ");
             if (info.flags.is_allowzero and info.flags.size != .c) try writer.writeAll("allowzero ");
             if (info.flags.alignment != .none or
                 info.packed_offset.host_size != 0 or
@@ -494,7 +690,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
             if (info.flags.address_space != .generic) {
                 try writer.print("addrspace(.{s}) ", .{@tagName(info.flags.address_space)});
             }
-            if (info.flags.is_const) try writer.writeAll("const ");
+            if (info.flags.is_const and info.crust_flags.is_raw) try writer.writeAll("const ");
             if (info.flags.is_volatile) try writer.writeAll("volatile ");
 
             try print(Type.fromInterned(info.child), writer, zcu, ctx);
@@ -522,6 +718,13 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
         .opt_type => |child| {
             try writer.writeByte('?');
             return print(Type.fromInterned(child), writer, zcu, ctx);
+        },
+        .crust_qual_type => |qual| {
+            switch (qual.kind) {
+                .unique => try writer.writeAll("unique "),
+                .frozen => try writer.writeAll("frozen "),
+            }
+            return print(Type.fromInterned(qual.child), writer, zcu, ctx);
         },
         .error_union_type => |error_union_type| {
             try print(Type.fromInterned(error_union_type.error_set_type), writer, zcu, ctx);
@@ -714,6 +917,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
         .ptr,
         .slice,
         .opt,
+        .crust_val,
         .aggregate,
         .un,
         .bitpack,
@@ -794,6 +998,7 @@ pub fn hasWellDefinedLayout(ty: Type, zcu: *const Zcu) bool {
 
         .array_type => |array_type| Type.fromInterned(array_type.child).hasWellDefinedLayout(zcu),
         .opt_type => ty.isPtrLikeOptional(zcu),
+        .crust_qual_type => |qual| Type.fromInterned(qual.child).hasWellDefinedLayout(zcu),
         .ptr_type => |ptr_type| ptr_type.flags.size != .slice,
 
         .simple_type => |t| switch (t) {
@@ -858,6 +1063,7 @@ pub fn hasWellDefinedLayout(ty: Type, zcu: *const Zcu) bool {
         .ptr,
         .slice,
         .opt,
+        .crust_val,
         .aggregate,
         .un,
         .bitpack,
@@ -1005,6 +1211,7 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
         },
 
         .opt_type => |child| Type.fromInterned(child).abiAlignment(zcu),
+        .crust_qual_type => |qual| Type.fromInterned(qual.child).abiAlignment(zcu),
         .error_union_type => |eu| Alignment.maxStrict(
             Type.fromInterned(eu.payload_type).abiAlignment(zcu),
             errorAbiAlignment(zcu),
@@ -1119,6 +1326,7 @@ pub fn abiAlignment(ty: Type, zcu: *const Zcu) Alignment {
         .ptr,
         .slice,
         .opt,
+        .crust_val,
         .aggregate,
         .un,
         .bitpack,
@@ -1166,6 +1374,7 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
             };
             return ty.abiAlignment(zcu).forward(bytes);
         },
+        .crust_qual_type => |qual| return Type.fromInterned(qual.child).abiSize(zcu),
         .opt_type => |child_ty_ip| {
             const child_ty: Type = .fromInterned(child_ty_ip);
             switch (child_ty.classify(zcu)) {
@@ -1293,6 +1502,7 @@ pub fn abiSize(ty: Type, zcu: *const Zcu) u64 {
         .ptr,
         .slice,
         .opt,
+        .crust_val,
         .aggregate,
         .un,
         .bitpack,
@@ -1551,7 +1761,7 @@ pub fn optionalChild(ty: Type, zcu: *const Zcu) Type {
 pub fn unionTagType(ty: Type, zcu: *const Zcu) ?Type {
     assertHasLayout(ty, zcu);
     const ip = &zcu.intern_pool;
-    switch (ip.indexToKey(ty.toIntern())) {
+    switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
         .union_type => {},
         else => return null,
     }
@@ -1634,10 +1844,11 @@ pub fn unionGetLayout(ty: Type, zcu: *const Zcu) Zcu.UnionLayout {
 
 pub fn containerLayout(ty: Type, zcu: *const Zcu) std.lang.Type.ContainerLayout {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
+    const base = ip.unwrapCrustQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
         .tuple_type => .auto,
-        .struct_type => ip.loadStructType(ty.toIntern()).layout,
-        .union_type => ip.loadUnionType(ty.toIntern()).layout,
+        .struct_type => ip.loadStructType(base).layout,
+        .union_type => ip.loadUnionType(base).layout,
         else => unreachable,
     };
 }
@@ -1764,7 +1975,8 @@ pub fn arrayLenIncludingSentinel(ty: Type, zcu: *const Zcu) u64 {
 }
 
 pub fn vectorLen(ty: Type, zcu: *const Zcu) u32 {
-    return switch (zcu.intern_pool.indexToKey(ty.toIntern())) {
+    const ip = &zcu.intern_pool;
+    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
         .vector_type => |vector_type| vector_type.len,
         .tuple_type => |tuple| @intCast(tuple.types.len),
         else => unreachable,
@@ -1773,7 +1985,8 @@ pub fn vectorLen(ty: Type, zcu: *const Zcu) u32 {
 
 /// Asserts the type is an array, pointer or vector.
 pub fn sentinel(ty: Type, zcu: *const Zcu) ?Value {
-    return switch (zcu.intern_pool.indexToKey(ty.toIntern())) {
+    const ip = &zcu.intern_pool;
+    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
         .vector_type,
         .struct_type,
         .tuple_type,
@@ -1860,6 +2073,7 @@ pub fn intInfo(starting_ty: Type, zcu: *const Zcu) InternPool.Key.IntType {
                 ty = .fromInterned(union_obj.packed_backing_int_type);
             },
             .enum_type => ty = .fromInterned(ip.loadEnumType(ty.toIntern()).int_tag_type),
+            .crust_qual_type => |qual| ty = .fromInterned(qual.child),
             .vector_type => |vector_type| ty = Type.fromInterned(vector_type.child),
 
             .error_set_type, .inferred_error_set_type => {
@@ -1894,6 +2108,7 @@ pub fn intInfo(starting_ty: Type, zcu: *const Zcu) InternPool.Key.IntType {
             .ptr,
             .slice,
             .opt,
+            .crust_val,
             .aggregate,
             .un,
             .bitpack,
@@ -2104,6 +2319,10 @@ pub fn onePossibleValue(ty: Type, pt: Zcu.PerThread) !?Value {
             .no_possible_value => try pt.nullValue(ty),
             else => null,
         },
+        .crust_qual_type => |qual| if (try Type.fromInterned(qual.child).onePossibleValue(pt)) |inner|
+            Value.fromInterned(try pt.intern(.{ .crust_val = .{ .ty = ty.toIntern(), .val = inner.toIntern() } }))
+        else
+            null,
         .tuple_type => |tuple| {
             // Check *whether* the OPV exists first, because constructing it is a little more expensive.
             if (ty.classify(zcu) != .one_possible_value) return null;
@@ -2186,6 +2405,7 @@ pub fn onePossibleValue(ty: Type, pt: Zcu.PerThread) !?Value {
         .ptr,
         .slice,
         .opt,
+        .crust_val,
         .aggregate,
         .un,
         .bitpack,
@@ -2256,11 +2476,12 @@ pub fn getNamespaceIndex(ty: Type, zcu: *Zcu) InternPool.NamespaceIndex {
 /// Returns null if the type has no namespace.
 pub fn getNamespace(ty: Type, zcu: *Zcu) InternPool.OptionalNamespaceIndex {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
-        .opaque_type => ip.loadOpaqueType(ty.toIntern()).namespace.toOptional(),
-        .struct_type => ip.loadStructType(ty.toIntern()).namespace.toOptional(),
-        .union_type => ip.loadUnionType(ty.toIntern()).namespace.toOptional(),
-        .enum_type => ip.loadEnumType(ty.toIntern()).namespace.toOptional(),
+    const base = ip.unwrapCrustQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .opaque_type => ip.loadOpaqueType(base).namespace.toOptional(),
+        .struct_type => ip.loadStructType(base).namespace.toOptional(),
+        .union_type => ip.loadUnionType(base).namespace.toOptional(),
+        .enum_type => ip.loadEnumType(base).namespace.toOptional(),
         else => .none,
     };
 }
@@ -2401,10 +2622,11 @@ pub fn enumTagFieldIndex(ty: Type, enum_tag: Value, zcu: *const Zcu) ?u32 {
 /// Returns none in the case of a tuple which uses the integer index as the field name.
 pub fn structFieldName(ty: Type, index: usize, zcu: *const Zcu) InternPool.OptionalNullTerminatedString {
     const ip = &zcu.intern_pool;
-    switch (ip.indexToKey(ty.toIntern())) {
+    const base = ip.unwrapCrustQual(ty.toIntern());
+    switch (ip.indexToKey(base)) {
         .struct_type => {
             assertHasLayout(ty, zcu);
-            return ip.loadStructType(ty.toIntern()).field_names.get(ip)[index].toOptional();
+            return ip.loadStructType(base).field_names.get(ip)[index].toOptional();
         },
         .tuple_type => return .none,
         else => unreachable,
@@ -2413,10 +2635,11 @@ pub fn structFieldName(ty: Type, index: usize, zcu: *const Zcu) InternPool.Optio
 
 pub fn structFieldCount(ty: Type, zcu: *const Zcu) u32 {
     const ip = &zcu.intern_pool;
-    switch (ip.indexToKey(ty.toIntern())) {
+    const base = ip.unwrapCrustQual(ty.toIntern());
+    switch (ip.indexToKey(base)) {
         .struct_type => {
             assertHasLayout(ty, zcu);
-            return ip.loadStructType(ty.toIntern()).field_types.len;
+            return ip.loadStructType(base).field_types.len;
         },
         .tuple_type => |tuple| return tuple.types.len,
         else => unreachable,
@@ -2426,14 +2649,15 @@ pub fn structFieldCount(ty: Type, zcu: *const Zcu) u32 {
 /// Returns the field type. Supports tuples, structs, and unions.
 pub fn fieldType(ty: Type, index: usize, zcu: *const Zcu) Type {
     const ip = &zcu.intern_pool;
-    const types = switch (ip.indexToKey(ty.toIntern())) {
+    const base = ip.unwrapCrustQual(ty.toIntern());
+    const types = switch (ip.indexToKey(base)) {
         .struct_type => types: {
             assertHasLayout(ty, zcu);
-            break :types ip.loadStructType(ty.toIntern()).field_types;
+            break :types ip.loadStructType(base).field_types;
         },
         .union_type => types: {
             assertHasLayout(ty, zcu);
-            break :types ip.loadUnionType(ty.toIntern()).field_types;
+            break :types ip.loadUnionType(base).field_types;
         },
         .tuple_type => |tuple| tuple.types,
         else => unreachable,
@@ -2448,18 +2672,19 @@ pub fn fieldType(ty: Type, index: usize, zcu: *const Zcu) Type {
 /// Asserts that the layout of `ty` is resolved, unless `ty` is a tuple.
 pub fn explicitFieldAlignment(ty: Type, index: usize, zcu: *const Zcu) Alignment {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
+    const base = ip.unwrapCrustQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
         .tuple_type => .none,
         .struct_type => {
             assertHasLayout(ty, zcu);
-            const struct_obj = ip.loadStructType(ty.toIntern());
+            const struct_obj = ip.loadStructType(base);
             assert(struct_obj.layout != .@"packed");
             if (struct_obj.field_aligns.len == 0) return .none;
             return struct_obj.field_aligns.get(ip)[index];
         },
         .union_type => {
             assertHasLayout(ty, zcu);
-            const union_obj = ip.loadUnionType(ty.toIntern());
+            const union_obj = ip.loadUnionType(base);
             assert(union_obj.layout != .@"packed");
             if (union_obj.field_aligns.len == 0) return .none;
             return union_obj.field_aligns.get(ip)[index];
@@ -2470,9 +2695,10 @@ pub fn explicitFieldAlignment(ty: Type, index: usize, zcu: *const Zcu) Alignment
 
 pub fn structFieldDefaultValue(ty: Type, index: usize, zcu: *const Zcu) ?Value {
     const ip = &zcu.intern_pool;
-    switch (ip.indexToKey(ty.toIntern())) {
+    const base = ip.unwrapCrustQual(ty.toIntern());
+    switch (ip.indexToKey(base)) {
         .struct_type => {
-            const field_defaults = ip.loadStructType(ty.toIntern()).field_defaults.get(ip);
+            const field_defaults = ip.loadStructType(base).field_defaults.get(ip);
             if (field_defaults.len == 0) return null;
             if (field_defaults[index] == .none) return null;
             return .fromInterned(field_defaults[index]);
@@ -2489,9 +2715,10 @@ pub fn structFieldDefaultValue(ty: Type, index: usize, zcu: *const Zcu) ?Value {
 pub fn structFieldValueComptime(ty: Type, pt: Zcu.PerThread, index: usize) !?Value {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    switch (ip.indexToKey(ty.toIntern())) {
+    const base = ip.unwrapCrustQual(ty.toIntern());
+    switch (ip.indexToKey(base)) {
         .struct_type => {
-            const struct_type = ip.loadStructType(ty.toIntern());
+            const struct_type = ip.loadStructType(base);
             if (struct_type.field_is_comptime_bits.get(ip, index)) {
                 return .fromInterned(struct_type.field_defaults.get(ip)[index]);
             } else {
@@ -2512,10 +2739,11 @@ pub fn structFieldValueComptime(ty: Type, pt: Zcu.PerThread, index: usize) !?Val
 
 pub fn structFieldIsComptime(ty: Type, index: usize, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
-    switch (ip.indexToKey(ty.toIntern())) {
+    const base = ip.unwrapCrustQual(ty.toIntern());
+    switch (ip.indexToKey(base)) {
         .struct_type => {
             assertHasLayout(ty, zcu);
-            return ip.loadStructType(ty.toIntern()).field_is_comptime_bits.get(ip, index);
+            return ip.loadStructType(base).field_is_comptime_bits.get(ip, index);
         },
         .tuple_type => |tuple| return tuple.values.get(ip)[index] != .none,
         else => unreachable,
@@ -2531,9 +2759,10 @@ pub const FieldOffset = struct {
 pub fn structFieldOffset(ty: Type, index: usize, zcu: *const Zcu) u64 {
     assertHasLayout(ty, zcu);
     const ip = &zcu.intern_pool;
-    switch (ip.indexToKey(ty.toIntern())) {
+    const base = ip.unwrapCrustQual(ty.toIntern());
+    switch (ip.indexToKey(base)) {
         .struct_type => {
-            const struct_type = ip.loadStructType(ty.toIntern());
+            const struct_type = ip.loadStructType(base);
             assert(struct_type.layout != .@"packed");
             return struct_type.field_offsets.get(ip)[index];
         },
@@ -2560,7 +2789,7 @@ pub fn structFieldOffset(ty: Type, index: usize, zcu: *const Zcu) u64 {
         },
 
         .union_type => {
-            const union_type = ip.loadUnionType(ty.toIntern());
+            const union_type = ip.loadUnionType(base);
             if (!union_type.has_runtime_tag) return 0;
             const layout = Type.getUnionLayout(union_type, zcu);
             if (layout.tag_align.compare(.gte, layout.payload_align)) {
@@ -2604,7 +2833,7 @@ pub fn isGenericPoison(ty: Type) bool {
 
 pub fn isTuple(ty: Type, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
+    return switch (ip.indexToKey(ip.unwrapCrustQual(ty.toIntern()))) {
         .tuple_type => true,
         else => false,
     };
@@ -2850,6 +3079,11 @@ pub fn elemPtrType(ptr_ty: Type, index: ?u64, pt: Zcu.PerThread) Allocator.Error
             .address_space = ptr_info.flags.address_space,
             .alignment = elem_align,
         },
+        .crust_flags = .{
+            .is_raw = ptr_info.crust_flags.is_raw,
+            .is_frozen = ptr_info.crust_flags.is_frozen,
+            .is_unique = false,
+        },
     });
 }
 
@@ -2864,9 +3098,14 @@ pub fn fieldPtrType(ptr_ty: Type, field_index: u32, pt: Zcu.PerThread) Allocator
     const ip = &zcu.intern_pool;
     const ptr_info = ip.indexToKey(ptr_ty.toIntern()).ptr_type;
     assert(ptr_info.flags.size == .one or ptr_info.flags.size == .c);
-    const aggregate_ty: Type = .fromInterned(ptr_info.child);
+    const raw_child: Type = .fromInterned(ptr_info.child);
+    const aggregate_ty: Type = raw_child.unwrapCrustQual(zcu);
 
     var field_ptr_info = ptr_info;
+    if (raw_child.isFrozen(zcu)) {
+        field_ptr_info.crust_flags.is_frozen = true;
+        field_ptr_info.flags.is_const = true;
+    }
 
     field_ptr_info.child = if (aggregate_ty.isSlice(zcu)) switch (field_index) {
         Value.slice_ptr_index => aggregate_ty.slicePtrFieldType(zcu).toIntern(),
@@ -3303,6 +3542,7 @@ pub fn assertHasLayout(ty: Type, zcu: *const Zcu) void {
         .array_type => |arr| assertHasLayout(.fromInterned(arr.child), zcu),
         .vector_type => |vec| assertHasLayout(.fromInterned(vec.child), zcu),
         .opt_type => |child| assertHasLayout(.fromInterned(child), zcu),
+        .crust_qual_type => |qual| assertHasLayout(.fromInterned(qual.child), zcu),
         .error_union_type => |eu| assertHasLayout(.fromInterned(eu.payload_type), zcu),
         .tuple_type => |tuple| for (tuple.types.get(&zcu.intern_pool)) |field_ty| {
             assertHasLayout(.fromInterned(field_ty), zcu);
@@ -3333,6 +3573,7 @@ pub fn assertHasLayout(ty: Type, zcu: *const Zcu) void {
         .ptr,
         .slice,
         .opt,
+        .crust_val,
         .aggregate,
         .un,
         .bitpack,
@@ -3359,6 +3600,7 @@ fn collectSubtypes(ty: Type, zcu: *Zcu, visited: *std.array_hash_map.Auto(Type, 
         .array_type => |array_type| try collectSubtypes(Type.fromInterned(array_type.child), zcu, visited),
         .vector_type => |vector_type| try collectSubtypes(Type.fromInterned(vector_type.child), zcu, visited),
         .opt_type => |child| try collectSubtypes(Type.fromInterned(child), zcu, visited),
+        .crust_qual_type => |qual| try collectSubtypes(Type.fromInterned(qual.child), zcu, visited),
         .error_union_type => |error_union_type| {
             try collectSubtypes(Type.fromInterned(error_union_type.error_set_type), zcu, visited);
             if (error_union_type.payload_type != .generic_poison_type) {
@@ -3410,6 +3652,7 @@ fn collectSubtypes(ty: Type, zcu: *Zcu, visited: *std.array_hash_map.Auto(Type, 
         .ptr,
         .slice,
         .opt,
+        .crust_val,
         .aggregate,
         .un,
         .bitpack,

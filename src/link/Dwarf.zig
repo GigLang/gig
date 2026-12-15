@@ -3055,6 +3055,7 @@ fn updateComptimeNavInner(dwarf: *Dwarf, pt: Zcu.PerThread, nav_index: InternPoo
         .array_type,
         .vector_type,
         .opt_type,
+        .crust_qual_type,
         .error_union_type,
         .anyframe_type,
         .simple_type,
@@ -3117,6 +3118,7 @@ fn updateComptimeNavInner(dwarf: *Dwarf, pt: Zcu.PerThread, nav_index: InternPoo
         .ptr,
         .slice,
         .opt,
+        .crust_val,
         .aggregate,
         .un,
         .bitpack,
@@ -3630,6 +3632,8 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
             try diw.writeUleb128(vector_type.len);
             try diw.writeUleb128(@backingInt(AbbrevCode.null));
         },
+        .crust_qual_type => |qual| try wip_nav.refType(.fromInterned(qual.child)),
+        .crust_val => |cv| try wip_nav.blockValue(.fromInterned(cv.val)),
         .opt_type => |opt_child_type_index| {
             const opt_child_type: Type = .fromInterned(opt_child_type_index);
             const opt_repr = optRepr(opt_child_type, zcu);

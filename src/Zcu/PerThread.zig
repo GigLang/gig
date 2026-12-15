@@ -3489,6 +3489,7 @@ fn analyzeFuncBodyInner(
     const error_return_trace_index = try sema.analyzeSaveErrRetIndex(&inner_block);
     sema.error_return_trace_index_on_fn_entry = error_return_trace_index;
     inner_block.error_return_trace_index = error_return_trace_index;
+    inner_block.unsafe_ctx = fn_ty_info.is_unsafe;
 
     sema.analyzeFnBody(&inner_block, fn_info.body) catch |err| switch (err) {
         error.ComptimeReturn => unreachable,

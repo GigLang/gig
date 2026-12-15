@@ -78,7 +78,16 @@ pub const MutableValue = union(enum) {
                 for (a.elems, elems) |mut_elem, *interned_elem| {
                     interned_elem.* = (try mut_elem.intern(pt, arena)).toIntern();
                 }
-                return pt.aggregateValue(.fromInterned(a.ty), elems);
+                const ip = &zcu.intern_pool;
+                const base_ty = ip.unwrapCrustQual(a.ty);
+                const agg = try pt.aggregateValue(.fromInterned(base_ty), elems);
+                if (base_ty != a.ty) {
+                    return Value.fromInterned(try pt.intern(.{ .crust_val = .{
+                        .ty = a.ty,
+                        .val = agg.toIntern(),
+                    } }));
+                }
+                return agg;
             },
             .slice => |s| try pt.intern(.{ .slice = .{
                 .ty = s.ty,
