@@ -1470,6 +1470,21 @@ fn analyzeBodyInner(
                     },
                     .astgen_error => return sema.failTransitive(.astgen_error),
                     .float_op_result_ty => try sema.zirFloatOpResultType(block, extended),
+                    // Crust semantic analysis for these constructs lands in a later phase.
+                    .crust_unique_type,
+                    .crust_frozen_type,
+                    .crust_move,
+                    .crust_freeze,
+                    .crust_unique_update,
+                    .crust_unsafe_block,
+                    .crust_region_begin,
+                    .crust_region_end,
+                    .crust_scope_begin,
+                    .crust_scope_end,
+                    .crust_spawn,
+                    .crust_join,
+                    .crust_undef,
+                    => return sema.fail(block, block.nodeOffset(.zero), "Crust semantic analysis for this construct is not implemented yet", .{}),
                 };
             },
 

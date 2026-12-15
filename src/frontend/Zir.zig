@@ -2187,6 +2187,45 @@ pub const Inst = struct {
         /// For example: Provided with `error{Foo}!?f64`, returns `f64`.
         /// `operand` is payload index to `UnNode`.
         float_op_result_ty,
+        /// `unique T` affine uniqueness type qualifier.
+        /// `operand` is payload index to `UnNode`.
+        crust_unique_type,
+        /// `frozen T` deep immutability type qualifier.
+        /// `operand` is payload index to `UnNode`.
+        crust_frozen_type,
+        /// `move expr` affine ownership transfer expression.
+        /// `operand` is payload index to `UnNode`.
+        crust_move,
+        /// `freeze(expr)` deep immutability transition expression.
+        /// `operand` is payload index to `UnNode`.
+        crust_freeze,
+        /// `with(target, updates)` pure functional unique value update expression (FBIP).
+        /// `operand` is payload index to `BinNode` (`lhs` = target, `rhs` = updates).
+        crust_unique_update,
+        /// `unsafe { ... }` explicit unsafe boundary block.
+        /// `operand` is payload index to `CrustUnsafeBlock` (trailing: `body_len` instructions).
+        crust_unsafe_block,
+        /// `region name { ... }` entry marker producing a `RegionHandle`.
+        /// `small` is `region_id: u16`. `operand` is payload index to `CrustRegionBegin`.
+        crust_region_begin,
+        /// `region name { ... }` exit marker (emitted via LIFO defer on every exit path).
+        /// `small` is `region_id: u16`. `operand` is `src_node: Ast.Node.Offset`.
+        crust_region_end,
+        /// `scope { ... }` / `scope(io) { ... }` entry marker.
+        /// `small` is `scope_id: u16`. `operand` is payload index to `UnNode` (optional io ref or `.none`).
+        crust_scope_begin,
+        /// `scope { ... }` exit barrier (cancels unjoined children and drains all tasks).
+        /// `small` is `scope_id: u16`. `operand` is `src_node: Ast.Node.Offset`.
+        crust_scope_end,
+        /// `spawn callee(args...)` structured concurrency task launch.
+        /// `small` is `scope_id: u16`. `operand` is payload index to `CrustSpawn`.
+        crust_spawn,
+        /// `join task` structured concurrency task join.
+        /// `operand` is payload index to `UnNode`.
+        crust_join,
+        /// User-written `undefined` literal (gated behind `unsafe` in Sema).
+        /// `operand` is `src_node: Ast.Node.Offset`.
+        crust_undef,
 
         pub const InstData = struct {
             opcode: Extended,
@@ -2458,7 +2497,7 @@ pub const Inst = struct {
                 has_align: bool,
                 has_addrspace: bool,
                 has_bit_range: bool,
-                _: u1 = 0,
+                is_raw: bool = false,
             },
             size: std.lang.Type.Pointer.Size,
             /// Index into extra. See `PtrType`.
@@ -2678,7 +2717,9 @@ pub const Inst = struct {
             has_ret_ty_body: bool,
             has_any_noalias: bool,
             ret_ty_is_generic: bool,
-            _: u23 = 0,
+            is_unsafe: bool = false,
+            has_return_region_deps: bool = false,
+            _: u21 = 0,
         };
     };
 
@@ -3253,6 +3294,24 @@ pub const Inst = struct {
     pub const UnNode = struct {
         node: Ast.Node.Offset,
         operand: Ref,
+    };
+
+    /// Trailing: `body_len` ZIR `Inst.Index`es.
+    pub const CrustUnsafeBlock = struct {
+        node: Ast.Node.Offset,
+        body_len: u32,
+    };
+
+    pub const CrustRegionBegin = struct {
+        node: Ast.Node.Offset,
+        name: NullTerminatedString,
+    };
+
+    /// Trailing: `args_len` ZIR `Inst.Ref`s.
+    pub const CrustSpawn = struct {
+        node: Ast.Node.Offset,
+        callee: Ref,
+        args_len: u32,
     };
 
     pub const ElemPtrImm = struct {
@@ -4442,7 +4501,25 @@ fn findTrackableInner(
                 .astgen_error,
                 .float_op_result_ty,
                 .round_op_ty,
+                .crust_unique_type,
+                .crust_frozen_type,
+                .crust_move,
+                .crust_freeze,
+                .crust_unique_update,
+                .crust_region_begin,
+                .crust_region_end,
+                .crust_scope_begin,
+                .crust_scope_end,
+                .crust_spawn,
+                .crust_join,
+                .crust_undef,
                 => return,
+
+                .crust_unsafe_block => {
+                    const extra = zir.extraData(Zir.Inst.CrustUnsafeBlock, extended.operand);
+                    const body = zir.bodySlice(extra.end, extra.data.body_len);
+                    try zir.findTrackableBody(gpa, contents, defers, body);
+                },
 
                 // `@TypeOf` has a body.
                 .typeof_peer => {
@@ -4533,6 +4610,7 @@ fn findTrackableInner(
             }
 
             extra_index += @intFromBool(extra.data.bits.has_any_noalias);
+            extra_index += @intFromBool(extra.data.bits.has_return_region_deps);
 
             const body = zir.bodySlice(extra_index, extra.data.body_len);
             return zir.findTrackableBody(gpa, contents, defers, body);
@@ -4778,6 +4856,7 @@ pub fn getFnInfo(zir: Zir, fn_inst: Inst.Index) FnInfo {
             }
 
             extra_index += @intFromBool(extra.data.bits.has_any_noalias);
+            extra_index += @intFromBool(extra.data.bits.has_return_region_deps);
 
             const body = zir.bodySlice(extra_index, extra.data.body_len);
             extra_index += body.len;
@@ -4935,6 +5014,7 @@ pub fn getAssociatedSrcHash(zir: Zir, inst: Zir.Inst.Index) ?frontend.SrcHash {
                 extra_index += 1 + body_len;
             } else extra_index += @intFromBool(bits.has_ret_ty_ref);
             extra_index += @intFromBool(bits.has_any_noalias);
+            extra_index += @intFromBool(bits.has_return_region_deps);
             extra_index += extra.data.body_len;
             extra_index += @typeInfo(Zir.Inst.Func.SrcLocs).@"struct".field_names.len;
             return @bitCast([4]u32{

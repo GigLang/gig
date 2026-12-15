@@ -571,11 +571,60 @@ const Writer = struct {
             .reify_tuple,
             .reify_pointer_sentinel_ty,
             .round_op_ty,
+            .crust_unique_type,
+            .crust_frozen_type,
+            .crust_move,
+            .crust_freeze,
+            .crust_join,
             => {
                 const inst_data = self.code.extraData(Zir.Inst.UnNode, extended.operand).data;
                 try self.writeInstRef(stream, inst_data.operand);
                 try stream.writeAll(")) ");
                 try self.writeSrcNode(stream, inst_data.node);
+            },
+
+            .crust_region_end,
+            .crust_scope_end,
+            .crust_undef,
+            => {
+                try stream.print("id={d})) ", .{extended.small});
+                try self.writeSrcNode(stream, @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand)))));
+            },
+
+            .crust_region_begin => {
+                const extra = self.code.extraData(Zir.Inst.CrustRegionBegin, extended.operand).data;
+                try stream.print("id={d}, name={q})) ", .{ extended.small, self.code.nullTerminatedString(extra.name) });
+                try self.writeSrcNode(stream, extra.node);
+            },
+
+            .crust_scope_begin => {
+                const extra = self.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+                try stream.print("id={d}, io=", .{extended.small});
+                try self.writeInstRef(stream, extra.operand);
+                try stream.writeAll(")) ");
+                try self.writeSrcNode(stream, extra.node);
+            },
+
+            .crust_unsafe_block => {
+                const extra = self.code.extraData(Zir.Inst.CrustUnsafeBlock, extended.operand);
+                const body = self.code.bodySlice(extra.end, extra.data.body_len);
+                try stream.writeAll("{\n");
+                try self.writeBracedBody(stream, body);
+                try stream.writeAll(")) ");
+                try self.writeSrcNode(stream, extra.data.node);
+            },
+
+            .crust_spawn => {
+                const extra = self.code.extraData(Zir.Inst.CrustSpawn, extended.operand);
+                try stream.print("scope={d}, ", .{extended.small});
+                try self.writeInstRef(stream, extra.data.callee);
+                const args = self.code.extra[extra.end..][0..extra.data.args_len];
+                for (args) |arg_raw| {
+                    try stream.writeAll(", ");
+                    try self.writeInstRef(stream, @fromBackingInt(@intCast(arg_raw)));
+                }
+                try stream.writeAll(")) ");
+                try self.writeSrcNode(stream, extra.data.node);
             },
 
             .builtin_extern,
@@ -584,6 +633,7 @@ const Writer = struct {
             .prefetch,
             .c_va_arg,
             .reify_enum_value_slice_ty,
+            .crust_unique_update,
             => {
                 const inst_data = self.code.extraData(Zir.Inst.BinNode, extended.operand).data;
                 try self.writeInstRef(stream, inst_data.lhs);
@@ -800,9 +850,11 @@ const Writer = struct {
         inst: Zir.Inst.Index,
     ) Error!void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].ptr_type;
+        const str_raw = if (inst_data.flags.is_raw) "raw, " else "";
         const str_allowzero = if (inst_data.flags.is_allowzero) "allowzero, " else "";
         const str_const = if (!inst_data.flags.is_mutable) "const, " else "";
         const str_volatile = if (inst_data.flags.is_volatile) "volatile, " else "";
+        _ = str_raw;
         const extra = self.code.extraData(Zir.Inst.PtrType, inst_data.payload_index);
         try self.writeInstRef(stream, extra.data.elem_type);
         try stream.print(", {s}{s}{s}{s}", .{
@@ -1987,6 +2039,9 @@ const Writer = struct {
             extra_index += 1;
             break :blk x;
         } else 0;
+        if (extra.data.bits.has_return_region_deps) {
+            extra_index += 1;
+        }
 
         const body = self.code.bodySlice(extra_index, extra.data.body_len);
         extra_index += body.len;

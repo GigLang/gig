@@ -188,12 +188,6 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
                     }
                     return false;
                 },
-                .keyword_var => {
-                    // We'll create an alloc either way, so don't care if the
-                    // result pointer is consumed.
-                    _ = try astrl.expr(init_node, block, init_ri);
-                    return false;
-                },
                 else => unreachable,
             }
         },
@@ -210,29 +204,6 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
             const lhs, const rhs = tree.nodeData(node).node_and_node;
             _ = try astrl.expr(lhs, block, ResultInfo.none);
             _ = try astrl.expr(rhs, block, ResultInfo.typed_ptr);
-            return false;
-        },
-        .assign_shl,
-        .assign_shl_sat,
-        .assign_shr,
-        .assign_bit_and,
-        .assign_bit_or,
-        .assign_bit_xor,
-        .assign_div,
-        .assign_sub,
-        .assign_sub_wrap,
-        .assign_sub_sat,
-        .assign_mod,
-        .assign_add,
-        .assign_add_wrap,
-        .assign_add_sat,
-        .assign_mul,
-        .assign_mul_wrap,
-        .assign_mul_sat,
-        => {
-            const lhs, const rhs = tree.nodeData(node).node_and_node;
-            _ = try astrl.expr(lhs, block, ResultInfo.none);
-            _ = try astrl.expr(rhs, block, ResultInfo.none);
             return false;
         },
         .shl, .shr => {
@@ -303,7 +274,6 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
         .@"asm",
         .enum_literal,
         .error_value,
-        .anyframe_literal,
         .@"continue",
         .char_literal,
         .error_set_decl,
@@ -469,13 +439,46 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
             _ = try astrl.expr(tree.nodeData(node).node, block, ResultInfo.none);
             return false;
         },
-        .optional_type => {
+        .optional_type,
+        .unique_type,
+        .frozen_type,
+        .shared_ref_type,
+        => {
             _ = try astrl.expr(tree.nodeData(node).node, block, ResultInfo.type_only);
             return false;
         },
         .@"try",
-        .@"nosuspend",
+        .move,
+        .region_block,
         => return astrl.expr(tree.nodeData(node).node, block, ri),
+        .unsafe_block => {
+            _ = try astrl.expr(tree.nodeData(node).node, block, ResultInfo.none);
+            return false;
+        },
+        .scope_block => {
+            const opt_io, const blk = tree.nodeData(node).opt_node_and_node;
+            if (opt_io.unwrap()) |io_expr| {
+                _ = try astrl.expr(io_expr, block, ResultInfo.none);
+            }
+            return astrl.expr(blk, block, ri);
+        },
+        .freeze,
+        .spawn,
+        .join,
+        => {
+            _ = try astrl.expr(tree.nodeData(node).node, block, ResultInfo.none);
+            return false;
+        },
+        .unique_update => {
+            const target, const updates = tree.nodeData(node).node_and_node;
+            _ = try astrl.expr(target, block, ResultInfo.none);
+            _ = try astrl.expr(updates, block, ResultInfo.none);
+            return false;
+        },
+        .tail_return => {
+            _ = try astrl.expr(tree.nodeData(node).node, block, ResultInfo.none);
+            return false;
+        },
         .grouped_expression,
         .unwrap_optional,
         => return astrl.expr(tree.nodeData(node).node_and_token[0], block, ri),
@@ -488,11 +491,6 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
             var buf: [2]Ast.Node.Index = undefined;
             const statements = tree.blockStatements(&buf, node).?;
             return astrl.blockExpr(block, ri, node, statements);
-        },
-        .anyframe_type => {
-            _, const child_type = tree.nodeData(node).token_and_node;
-            _ = try astrl.expr(child_type, block, ResultInfo.type_only);
-            return false;
         },
         .@"catch", .@"orelse" => {
             const lhs, const rhs = tree.nodeData(node).node_and_node;
@@ -630,14 +628,6 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
                 try astrl.nodes_need_rl.putNoClobber(astrl.gpa, node, {});
             }
             return any_prong_consumed_rl;
-        },
-        .@"suspend" => {
-            _ = try astrl.expr(tree.nodeData(node).node, block, ResultInfo.none);
-            return false;
-        },
-        .@"resume" => {
-            _ = try astrl.expr(tree.nodeData(node).node, block, ResultInfo.none);
-            return false;
         },
 
         .array_init_one,

@@ -70,7 +70,10 @@ ref_table: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index) = .empty,
 /// Any information which should trigger invalidation of incremental compilation
 /// data should be used to update this hasher. The result is the final source
 /// hash of the enclosing declaration/etc.
-src_hasher: std.zig.SrcHasher,
+src_hasher: frontend.SrcHasher,
+/// Per-file monotonically increasing region and concurrency-scope IDs.
+next_region_id: u16 = 1,
+next_scope_id: u16 = 1,
 
 const InnerError = error{ OutOfMemory, AnalysisFail };
 
@@ -400,6 +403,9 @@ const coerced_type_ri: ResultInfo = .{ .rl = .{ .coerced_ty = .type_type } };
 const coerced_bool_ri: ResultInfo = .{ .rl = .{ .coerced_ty = .bool_type } };
 
 fn typeExpr(gz: *GenZir, scope: *Scope, type_node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+    if (gz.astgen.tree.nodeTag(type_node) == .address_of) {
+        return crustSharedRefType(gz, scope, coerced_type_ri, type_node);
+    }
     return comptimeExpr(gz, scope, coerced_type_ri, type_node, .type);
 }
 
@@ -467,23 +473,6 @@ fn lvalExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Ins
 
         .assign,
         .assign_destructure,
-        .assign_bit_and,
-        .assign_bit_or,
-        .assign_shl,
-        .assign_shl_sat,
-        .assign_shr,
-        .assign_bit_xor,
-        .assign_div,
-        .assign_sub,
-        .assign_sub_wrap,
-        .assign_sub_sat,
-        .assign_mod,
-        .assign_add,
-        .assign_add_wrap,
-        .assign_add_sat,
-        .assign_mul,
-        .assign_mul_wrap,
-        .assign_mul_sat,
         .add,
         .add_wrap,
         .add_sat,
@@ -552,8 +541,19 @@ fn lvalExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Ins
         .bit_not,
         .negation,
         .negation_wrap,
-        .@"resume",
         .@"try",
+        .unique_type,
+        .frozen_type,
+        .shared_ref_type,
+        .move,
+        .freeze,
+        .unique_update,
+        .spawn,
+        .join,
+        .region_block,
+        .scope_block,
+        .unsafe_block,
+        .tail_return,
         .slice,
         .slice_open,
         .slice_sentinel,
@@ -577,15 +577,12 @@ fn lvalExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Ins
         .switch_comma,
         .@"for",
         .for_simple,
-        .@"suspend",
         .@"continue",
         .fn_proto_simple,
         .fn_proto_multi,
         .fn_proto_one,
         .fn_proto,
         .fn_decl,
-        .anyframe_type,
-        .anyframe_literal,
         .error_set_decl,
         .container_decl,
         .container_decl_trailing,
@@ -600,7 +597,6 @@ fn lvalExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Ins
         .tagged_union_enum_tag,
         .tagged_union_enum_tag_trailing,
         .@"comptime",
-        .@"nosuspend",
         .error_value,
         => return astgen.failNode(node, "invalid left-hand side to assignment", .{}),
 
@@ -676,76 +672,6 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
             // Note that this variant does not declare any new var/const: that
             // variant is handled by `blockExprStmts`.
             try assignDestructure(gz, scope, node);
-            return rvalue(gz, ri, .void_value, node);
-        },
-
-        .assign_shl => {
-            try assignShift(gz, scope, node, .shl);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_shl_sat => {
-            try assignShiftSat(gz, scope, node);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_shr => {
-            try assignShift(gz, scope, node, .shr);
-            return rvalue(gz, ri, .void_value, node);
-        },
-
-        .assign_bit_and => {
-            try assignOp(gz, scope, node, .bit_and);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_bit_or => {
-            try assignOp(gz, scope, node, .bit_or);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_bit_xor => {
-            try assignOp(gz, scope, node, .xor);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_div => {
-            try assignOp(gz, scope, node, .div);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_sub => {
-            try assignOp(gz, scope, node, .sub);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_sub_wrap => {
-            try assignOp(gz, scope, node, .subwrap);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_sub_sat => {
-            try assignOp(gz, scope, node, .sub_sat);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_mod => {
-            try assignOp(gz, scope, node, .mod_rem);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_add => {
-            try assignOp(gz, scope, node, .add);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_add_wrap => {
-            try assignOp(gz, scope, node, .addwrap);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_add_sat => {
-            try assignOp(gz, scope, node, .add_sat);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_mul => {
-            try assignOp(gz, scope, node, .mul);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_mul_wrap => {
-            try assignOp(gz, scope, node, .mulwrap);
-            return rvalue(gz, ri, .void_value, node);
-        },
-        .assign_mul_sat => {
-            try assignOp(gz, scope, node, .mul_sat);
             return rvalue(gz, ri, .void_value, node);
         },
 
@@ -1011,17 +937,6 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
             }
         } else return simpleStrTok(gz, ri, tree.nodeMainToken(node), node, .enum_literal),
         .error_value => return simpleStrTok(gz, ri, tree.nodeMainToken(node) + 2, node, .error_value),
-        // TODO restore this when implementing https://github.com/ziglang/zig/issues/6025
-        // .anyframe_literal => return rvalue(gz, ri, .anyframe_type, node),
-        .anyframe_literal => {
-            const result = try gz.addUnNode(.anyframe_type, .void_type, node);
-            return rvalue(gz, ri, result, node);
-        },
-        .anyframe_type => {
-            const return_type = try typeExpr(gz, scope, tree.nodeData(node).token_and_node[1]);
-            const result = try gz.addUnNode(.anyframe_type, return_type, node);
-            return rvalue(gz, ri, result, node);
-        },
         .@"catch" => {
             const catch_token = tree.nodeMainToken(node);
             const payload_token: ?Ast.TokenIndex = if (tree.tokenTag(catch_token + 1) == .pipe)
@@ -1116,9 +1031,18 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
         .@"comptime" => return comptimeExprAst(gz, scope, ri, node),
         .@"switch", .switch_comma => return switchExpr(gz, scope, ri.br(), node, tree.fullSwitch(node).?, .none),
 
-        .@"nosuspend" => return nosuspendExpr(gz, scope, ri, node),
-        .@"suspend" => return suspendExpr(gz, scope, node),
-        .@"resume" => return resumeExpr(gz, scope, ri, node),
+        .unique_type => return crustQualifierType(gz, scope, ri, node, .crust_unique_type),
+        .frozen_type => return crustQualifierType(gz, scope, ri, node, .crust_frozen_type),
+        .shared_ref_type => return crustSharedRefType(gz, scope, ri, node),
+        .move => return crustMoveExpr(gz, scope, ri, node),
+        .freeze => return crustFreezeExpr(gz, scope, ri, node),
+        .unique_update => return crustUniqueUpdateExpr(gz, scope, ri, node),
+        .region_block => return crustRegionBlockExpr(gz, scope, ri, node),
+        .scope_block => return crustScopeBlockExpr(gz, scope, ri, node),
+        .unsafe_block => return crustUnsafeBlockExpr(gz, scope, ri, node),
+        .spawn => return crustSpawnExpr(gz, scope, ri, node),
+        .join => return crustJoinExpr(gz, scope, ri, node),
+        .tail_return => return crustTailReturnExpr(gz, scope, node),
 
         .@"try" => return tryExpr(gz, scope, ri, node, tree.nodeData(node).node),
 
@@ -1212,7 +1136,147 @@ fn nameStratExpr(
     }
 }
 
-fn nosuspendExpr(
+fn crustQualifierType(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    opcode: Zir.Inst.Extended,
+) InnerError!Zir.Inst.Ref {
+    const child_node = gz.astgen.tree.nodeData(node).node;
+    const child_ty = try typeExpr(gz, scope, child_node);
+    const result = try gz.addExtendedPayload(opcode, Zir.Inst.UnNode{
+        .node = gz.nodeIndexToRelative(node),
+        .operand = child_ty,
+    });
+    return rvalue(gz, ri, result, node);
+}
+
+fn crustSharedRefType(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+) InnerError!Zir.Inst.Ref {
+    const child_node = gz.astgen.tree.nodeData(node).node;
+    const elem_type = try typeExpr(gz, scope, child_node);
+    const gpa = gz.astgen.gpa;
+    try gz.instructions.ensureUnusedCapacity(gpa, 1);
+    try gz.astgen.instructions.ensureUnusedCapacity(gpa, 1);
+    try gz.astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.PtrType).@"struct".field_names.len);
+    const payload_index = gz.astgen.addExtraAssumeCapacity(Zir.Inst.PtrType{
+        .elem_type = elem_type,
+        .src_node = gz.nodeIndexToRelative(node),
+    });
+    const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+    gz.astgen.instructions.appendAssumeCapacity(.{
+        .tag = .ptr_type,
+        .data = .{ .ptr_type = .{
+            .flags = .{
+                .is_allowzero = false,
+                .is_mutable = false,
+                .is_volatile = false,
+                .has_sentinel = false,
+                .has_align = false,
+                .has_addrspace = false,
+                .has_bit_range = false,
+                .is_raw = false,
+            },
+            .size = .one,
+            .payload_index = payload_index,
+        } },
+    });
+    gz.instructions.appendAssumeCapacity(new_index);
+    return rvalue(gz, ri, new_index.toRef(), node);
+}
+
+fn crustMoveExpr(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+) InnerError!Zir.Inst.Ref {
+    const operand_node = gz.astgen.tree.nodeData(node).node;
+    const operand = try expr(gz, scope, .{ .rl = .none }, operand_node);
+    const result = try gz.addExtendedPayload(.crust_move, Zir.Inst.UnNode{
+        .node = gz.nodeIndexToRelative(node),
+        .operand = operand,
+    });
+    return rvalue(gz, ri, result, node);
+}
+
+fn crustFreezeExpr(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+) InnerError!Zir.Inst.Ref {
+    const operand_node = gz.astgen.tree.nodeData(node).node;
+    const operand = try expr(gz, scope, .{ .rl = .none }, operand_node);
+    const result = try gz.addExtendedPayload(.crust_freeze, Zir.Inst.UnNode{
+        .node = gz.nodeIndexToRelative(node),
+        .operand = operand,
+    });
+    return rvalue(gz, ri, result, node);
+}
+
+fn crustUniqueUpdateExpr(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+) InnerError!Zir.Inst.Ref {
+    const target_node, const updates_node = gz.astgen.tree.nodeData(node).node_and_node;
+    const target = try expr(gz, scope, .{ .rl = .none }, target_node);
+    const updates = try expr(gz, scope, .{ .rl = .none }, updates_node);
+    const result = try gz.addExtendedPayload(.crust_unique_update, Zir.Inst.BinNode{
+        .node = gz.nodeIndexToRelative(node),
+        .lhs = target,
+        .rhs = updates,
+    });
+    return rvalue(gz, ri, result, node);
+}
+
+fn emitCrustMarkerDefer(
+    gz: *GenZir,
+    scope: *Scope,
+    block_arena: Allocator,
+    opcode: Zir.Inst.Extended,
+    marker_id: u16,
+    node: Ast.Node.Index,
+) InnerError!*Scope {
+    var defer_gen = gz.makeSubBlock(scope);
+    defer_gen.cur_defer_node = node.toOptional();
+    defer_gen.any_defer_node = node.toOptional();
+    defer defer_gen.unstack();
+
+    _ = try defer_gen.add(.{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = opcode,
+            .small = marker_id,
+            .operand = @bitCast(@backingInt(defer_gen.nodeIndexToRelative(node))),
+        } },
+    });
+    _ = try defer_gen.addBreak(.break_inline, @fromBackingInt(@intCast(0)), .void_value);
+
+    const body = defer_gen.instructionsSlice();
+    const body_len = gz.astgen.countBodyLenAfterFixupsExtraRefs(body, &.{});
+    const index: u32 = @intCast(gz.astgen.extra.items.len);
+    try gz.astgen.extra.ensureUnusedCapacity(gz.astgen.gpa, body_len);
+    gz.astgen.appendBodyWithFixupsExtraRefsArrayList(&gz.astgen.extra, body, &.{});
+
+    const defer_scope = try block_arena.create(Scope.Defer);
+    defer_scope.* = .{
+        .base = .{ .tag = .defer_normal },
+        .parent = scope,
+        .index = index,
+        .len = body_len,
+    };
+    return &defer_scope.base;
+}
+
+fn crustRegionBlockExpr(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1220,55 +1284,134 @@ fn nosuspendExpr(
 ) InnerError!Zir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
-    const body_node = tree.nodeData(node).node;
-    if (gz.nosuspend_node.unwrap()) |nosuspend_node| {
-        try astgen.appendErrorNodeNotes(node, "redundant nosuspend block", .{}, &[_]u32{
-            try astgen.errNoteNode(nosuspend_node, "other nosuspend block here", .{}),
-        });
+    const name_token = tree.nodeMainToken(node) + 1;
+    const ident_name = try astgen.identAsString(name_token);
+    const block_node = tree.nodeData(node).node;
+
+    const region_id = astgen.next_region_id;
+    astgen.next_region_id +%= 1;
+
+    var region_arena = std.heap.ArenaAllocator.init(astgen.gpa);
+    defer region_arena.deinit();
+    const ra = region_arena.allocator();
+
+    const region_handle = try gz.addExtendedPayloadSmall(.crust_region_begin, region_id, Zir.Inst.CrustRegionBegin{
+        .node = gz.nodeIndexToRelative(node),
+        .name = ident_name,
+    });
+    const exit_scope = try emitCrustMarkerDefer(gz, scope, ra, .crust_region_end, region_id, node);
+
+    const handle_scope = try ra.create(Scope.LocalVal);
+    handle_scope.* = .{
+        .parent = exit_scope,
+        .gen_zir = gz,
+        .name = ident_name,
+        .inst = region_handle,
+        .token_src = name_token,
+        .used = .fromToken(name_token),
+        .id_cat = .@"local constant",
+    };
+
+    const res = try expr(gz, &handle_scope.base, ri, block_node);
+    if (!gz.refIsNoReturn(res)) {
+        try genDefers(gz, scope, exit_scope, .normal_only);
     }
-    gz.nosuspend_node = node.toOptional();
-    defer gz.nosuspend_node = .none;
-    return expr(gz, scope, ri, body_node);
+    return res;
 }
 
-fn suspendExpr(
+fn crustScopeBlockExpr(
     gz: *GenZir,
     scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+) InnerError!Zir.Inst.Ref {
+    const astgen = gz.astgen;
+    const tree = astgen.tree;
+    const opt_io_node, const block_node = tree.nodeData(node).opt_node_and_node;
+
+    const io_ref: Zir.Inst.Ref = if (opt_io_node.unwrap()) |io_node|
+        try expr(gz, scope, .{ .rl = .none }, io_node)
+    else
+        .none;
+
+    const scope_id = astgen.next_scope_id;
+    astgen.next_scope_id +%= 1;
+
+    var scope_arena = std.heap.ArenaAllocator.init(astgen.gpa);
+    defer scope_arena.deinit();
+    const sa = scope_arena.allocator();
+
+    _ = try gz.addExtendedPayloadSmall(.crust_scope_begin, scope_id, Zir.Inst.UnNode{
+        .node = gz.nodeIndexToRelative(node),
+        .operand = io_ref,
+    });
+    const exit_scope = try emitCrustMarkerDefer(gz, scope, sa, .crust_scope_end, scope_id, node);
+
+    const prev_scope_id = gz.active_scope_id;
+    gz.active_scope_id = scope_id;
+    defer gz.active_scope_id = prev_scope_id;
+
+    const res = try expr(gz, exit_scope, ri, block_node);
+    if (!gz.refIsNoReturn(res)) {
+        try genDefers(gz, scope, exit_scope, .normal_only);
+    }
+    return res;
+}
+
+fn crustUnsafeBlockExpr(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
     node: Ast.Node.Index,
 ) InnerError!Zir.Inst.Ref {
     const astgen = gz.astgen;
     const gpa = astgen.gpa;
-    const tree = astgen.tree;
-    const body_node = tree.nodeData(node).node;
+    const body_node = astgen.tree.nodeData(node).node;
 
-    if (gz.nosuspend_node.unwrap()) |nosuspend_node| {
-        return astgen.failNodeNotes(node, "suspend inside nosuspend block", .{}, &[_]u32{
-            try astgen.errNoteNode(nosuspend_node, "nosuspend block here", .{}),
+    // Must compute `resultType` on `gz` BEFORE creating `sub_gz` (shared `astgen.scratch` stack!).
+    const ty_only_ri: ResultInfo = .{
+        .ctx = ri.ctx,
+        .rl = if (try ri.rl.resultType(gz, node)) |res_ty|
+            .{ .coerced_ty = res_ty }
+        else
+            .none,
+    };
+
+    const unsafe_inst: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+    try astgen.instructions.append(gpa, .{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = .crust_unsafe_block,
+            .small = 0,
+            .operand = 0,
+        } },
+    });
+    try gz.instructions.append(gpa, unsafe_inst);
+
+    {
+        var sub_gz = gz.makeSubBlock(scope);
+        defer sub_gz.unstack();
+
+        const body_result = try fullBodyExpr(&sub_gz, scope, ty_only_ri, body_node, .normal);
+        if (!sub_gz.refIsNoReturn(body_result)) {
+            _ = try sub_gz.addBreak(.@"break", unsafe_inst, body_result);
+        }
+
+        const body = sub_gz.instructionsSlice();
+        const body_len = astgen.countBodyLenAfterFixups(body);
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.CrustUnsafeBlock).@"struct".field_names.len + body_len);
+        const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.CrustUnsafeBlock{
+            .node = gz.nodeIndexToRelative(node),
+            .body_len = body_len,
         });
-    }
-    if (gz.suspend_node.unwrap()) |suspend_node| {
-        return astgen.failNodeNotes(node, "cannot suspend inside suspend block", .{}, &[_]u32{
-            try astgen.errNoteNode(suspend_node, "other suspend block here", .{}),
-        });
+        astgen.appendBodyWithFixups(body);
+        astgen.instructions.items(.data)[@backingInt(unsafe_inst)].extended.operand = payload_index;
     }
 
-    const suspend_inst = try gz.makeBlockInst(.suspend_block, node);
-    try gz.instructions.append(gpa, suspend_inst);
-
-    var suspend_scope = gz.makeSubBlock(scope);
-    suspend_scope.suspend_node = node.toOptional();
-    defer suspend_scope.unstack();
-
-    const body_result = try fullBodyExpr(&suspend_scope, &suspend_scope.base, .{ .rl = .none }, body_node, .normal);
-    if (!gz.refIsNoReturn(body_result)) {
-        _ = try suspend_scope.addBreak(.break_inline, suspend_inst, .void_value);
-    }
-    try suspend_scope.setBlockBody(suspend_inst);
-
-    return suspend_inst.toRef();
+    return rvalue(gz, ri, unsafe_inst.toRef(), node);
 }
 
-fn resumeExpr(
+fn crustSpawnExpr(
     gz: *GenZir,
     scope: *Scope,
     ri: ResultInfo,
@@ -1276,10 +1419,111 @@ fn resumeExpr(
 ) InnerError!Zir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
-    const rhs_node = tree.nodeData(node).node;
-    const operand = try expr(gz, scope, .{ .rl = .ref }, rhs_node);
-    const result = try gz.addUnNode(.@"resume", operand, node);
+    if (gz.active_scope_id == 0) {
+        return astgen.failNode(node, "'spawn' must appear inside a lexical 'scope {{ ... }}' block", .{});
+    }
+    const call_node = tree.nodeData(node).node;
+    var call_buf: [1]Ast.Node.Index = undefined;
+    const full_call = tree.fullCall(&call_buf, call_node) orelse {
+        return astgen.failNode(call_node, "'spawn' operand must be a function call expression", .{});
+    };
+
+    const callee = try expr(gz, scope, .{ .rl = .none }, full_call.ast.fn_expr);
+    const scratch_top = astgen.scratch.items.len;
+    defer astgen.scratch.items.len = scratch_top;
+
+    for (full_call.ast.params) |arg_node| {
+        const arg_ref = try expr(gz, scope, .{ .rl = .none }, arg_node);
+        try astgen.scratch.append(astgen.gpa, @backingInt(arg_ref));
+    }
+
+    try astgen.extra.ensureUnusedCapacity(
+        astgen.gpa,
+        @typeInfo(Zir.Inst.CrustSpawn).@"struct".field_names.len + full_call.ast.params.len,
+    );
+    const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.CrustSpawn{
+        .node = gz.nodeIndexToRelative(node),
+        .callee = callee,
+        .args_len = @intCast(full_call.ast.params.len),
+    });
+    astgen.extra.appendSliceAssumeCapacity(astgen.scratch.items[scratch_top..]);
+
+    const result = try gz.add(.{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = .crust_spawn,
+            .small = gz.active_scope_id,
+            .operand = payload_index,
+        } },
+    });
     return rvalue(gz, ri, result, node);
+}
+
+fn crustJoinExpr(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+) InnerError!Zir.Inst.Ref {
+    const task_node = gz.astgen.tree.nodeData(node).node;
+    const task_ref = try expr(gz, scope, .{ .rl = .none }, task_node);
+    const result = try gz.addExtendedPayload(.crust_join, Zir.Inst.UnNode{
+        .node = gz.nodeIndexToRelative(node),
+        .operand = task_ref,
+    });
+    return rvalue(gz, ri, result, node);
+}
+
+fn anyActiveDefers(outer_scope: *Scope, inner_scope: *Scope) bool {
+    var s = inner_scope;
+    while (s != outer_scope) {
+        switch (s.unwrap()) {
+            .gen_zir => |gz_s| s = gz_s.parent,
+            .local_val => |lv| s = lv.parent,
+            .local_ptr => |lp| s = lp.parent,
+            .defer_normal, .defer_error => return true,
+            .namespace, .top => return false,
+        }
+    }
+    return false;
+}
+
+fn crustTailReturnExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+    const astgen = gz.astgen;
+    const tree = astgen.tree;
+    if (astgen.fn_block == null) {
+        return astgen.failNode(node, "'tail return' outside function scope", .{});
+    }
+    if (gz.any_defer_node.unwrap()) |any_defer_node| {
+        return astgen.failNodeNotes(node, "cannot 'tail return' from defer expression", .{}, &.{
+            try astgen.errNoteNode(any_defer_node, "defer expression here", .{}),
+        });
+    }
+    if (gz.active_scope_id != 0) {
+        return astgen.failNode(node, "cannot perform guaranteed tail call ('tail return') inside an active 'scope' block", .{});
+    }
+    const defer_outer = &astgen.fn_block.?.base;
+    if (anyActiveDefers(defer_outer, scope)) {
+        return astgen.failNode(node, "cannot perform guaranteed tail call ('tail return') with active defer, errdefer, or lexical region cleanup", .{});
+    }
+
+    const call_node = tree.nodeData(node).node;
+    var call_buf: [1]Ast.Node.Index = undefined;
+    const full_call = tree.fullCall(&call_buf, call_node) orelse {
+        return astgen.failNode(call_node, "'tail return' operand must be a direct function call", .{});
+    };
+
+    if (!gz.is_comptime) {
+        try emitDbgNode(gz, node);
+    }
+    const ri: ResultInfo = .{
+        .rl = .{ .coerced_ty = astgen.fn_ret_ty },
+        .ctx = .@"return",
+    };
+    const call_result = try callExprWithModifier(gz, scope, ri, .none, call_node, full_call, .always_tail);
+    _ = try gz.addRestoreErrRetIndex(.ret, .always, node);
+    try gz.addRet(ri, call_result, node);
+    return .unreachable_value;
 }
 
 fn fnProtoExpr(
@@ -1431,6 +1675,7 @@ fn fnProtoExprInner(
         .is_inferred_error = false,
         .is_noinline = false,
         .noalias_bits = noalias_bits,
+        .is_unsafe = fn_proto.unsafe_token != null,
 
         .proto_hash = undefined, // ignored for `body_gz == null`
     });
@@ -2031,14 +2276,15 @@ fn comptimeExpr2(
         .multiline_string_literal,
         .enum_literal,
         .error_value,
-        .anyframe_literal,
         .error_set_decl,
         // These nodes are not leaves, but will force comptime evaluation of all sub-expressions, and
         // hence behave the same regardless of whether they're in a comptime scope.
         .error_union,
         .merge_error_sets,
         .optional_type,
-        .anyframe_type,
+        .unique_type,
+        .frozen_type,
+        .shared_ref_type,
         .ptr_type_aligned,
         .ptr_type_sentinel,
         .ptr_type,
@@ -2598,21 +2844,6 @@ fn blockExprStmts(gz: *GenZir, parent_scope: *Scope, statements: []const Ast.Nod
 
                 .assign => try assign(gz, scope, statement),
 
-                .assign_shl => try assignShift(gz, scope, statement, .shl),
-                .assign_shr => try assignShift(gz, scope, statement, .shr),
-
-                .assign_bit_and  => try assignOp(gz, scope, statement, .bit_and),
-                .assign_bit_or   => try assignOp(gz, scope, statement, .bit_or),
-                .assign_bit_xor  => try assignOp(gz, scope, statement, .xor),
-                .assign_div      => try assignOp(gz, scope, statement, .div),
-                .assign_sub      => try assignOp(gz, scope, statement, .sub),
-                .assign_sub_wrap => try assignOp(gz, scope, statement, .subwrap),
-                .assign_mod      => try assignOp(gz, scope, statement, .mod_rem),
-                .assign_add      => try assignOp(gz, scope, statement, .add),
-                .assign_add_wrap => try assignOp(gz, scope, statement, .addwrap),
-                .assign_mul      => try assignOp(gz, scope, statement, .mul),
-                .assign_mul_wrap => try assignOp(gz, scope, statement, .mulwrap),
-
                 .grouped_expression => {
                     inner_node = tree.nodeData(inner_node).node_and_token[0];
                     continue;
@@ -2904,6 +3135,9 @@ fn addEnsureResult(gz: *GenZir, maybe_unused_result: Zir.Inst.Ref, statement: As
                 .disable_intrinsics,
                 .set_float_mode,
                 .branch_hint,
+                .crust_region_end,
+                .crust_scope_begin,
+                .crust_scope_end,
                 => break :b true,
                 else => break :b false,
             },
@@ -3262,81 +3496,6 @@ fn varDecl(
             };
             return &sub_scope.base;
         },
-        .keyword_var => {
-            if (var_decl.comptime_token != null and gz.is_comptime)
-                return astgen.failTok(var_decl.comptime_token.?, "'comptime var' is redundant in comptime scope", .{});
-            const is_comptime = var_decl.comptime_token != null or gz.is_comptime;
-            const alloc: Zir.Inst.Ref, const resolve_inferred: bool, const result_info: ResultInfo = if (type_inst != .none) a: {
-                const alloc = alloc: {
-                    if (align_inst == .none) {
-                        const tag: Zir.Inst.Tag = if (is_comptime)
-                            .alloc_comptime_mut
-                        else
-                            .alloc_mut;
-                        break :alloc try gz.addUnNode(tag, type_inst, node);
-                    } else {
-                        break :alloc try gz.addAllocExtended(.{
-                            .node = node,
-                            .type_inst = type_inst,
-                            .align_inst = align_inst,
-                            .is_const = false,
-                            .is_comptime = is_comptime,
-                        });
-                    }
-                };
-                break :a .{ alloc, false, .{ .rl = .{ .ptr = .{ .inst = alloc } } } };
-            } else a: {
-                const alloc = alloc: {
-                    if (align_inst == .none) {
-                        const tag: Zir.Inst.Tag = if (is_comptime)
-                            .alloc_inferred_comptime_mut
-                        else
-                            .alloc_inferred_mut;
-                        break :alloc try gz.addNode(tag, node);
-                    } else {
-                        break :alloc try gz.addAllocExtended(.{
-                            .node = node,
-                            .type_inst = .none,
-                            .align_inst = align_inst,
-                            .is_const = false,
-                            .is_comptime = is_comptime,
-                        });
-                    }
-                };
-                break :a .{ alloc, true, .{ .rl = .{ .inferred_ptr = alloc } } };
-            };
-            _ = try nameStratExpr(
-                gz,
-                scope,
-                result_info,
-                init_node,
-                .dbg_var,
-            ) orelse try reachableExprComptime(
-                gz,
-                scope,
-                result_info,
-                init_node,
-                node,
-                if (var_decl.comptime_token != null) .comptime_keyword else null,
-            );
-            const final_ptr: Zir.Inst.Ref = if (resolve_inferred) ptr: {
-                break :ptr try gz.addUnNode(.resolve_inferred_alloc, alloc, node);
-            } else alloc;
-
-            try gz.addDbgVar(.dbg_var_ptr, ident_name, final_ptr);
-
-            const sub_scope = try block_arena.create(Scope.LocalPtr);
-            sub_scope.* = .{
-                .parent = scope,
-                .gen_zir = gz,
-                .name = ident_name,
-                .ptr = final_ptr,
-                .token_src = name_token,
-                .maybe_comptime = is_comptime,
-                .id_cat = .@"local variable",
-            };
-            return &sub_scope.base;
-        },
         else => unreachable,
     }
 }
@@ -3485,7 +3644,6 @@ fn assignDestructureMaybeDecls(
                 }
 
                 const is_const = switch (tree.tokenTag(full_var_decl.ast.mut_token)) {
-                    .keyword_var => false,
                     .keyword_const => true,
                     else => unreachable,
                 };
@@ -3615,7 +3773,6 @@ fn assignDestructureMaybeDecls(
             .inferred_ptr => |ptr_inst| .{ ptr_inst, true },
         };
         const is_const = switch (tree.tokenTag(full_var_decl.ast.mut_token)) {
-            .keyword_var => false,
             .keyword_const => true,
             else => unreachable,
         };
@@ -3851,18 +4008,21 @@ fn ptrType(
         gz.astgen.extra.appendAssumeCapacity(@backingInt(bit_end_ref));
     }
 
+    const is_raw = ptr_info.raw_token != null;
+    const is_mutable = if (is_raw) ptr_info.const_token == null else false;
     const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
     const result = new_index.toRef();
     gz.astgen.instructions.appendAssumeCapacity(.{ .tag = .ptr_type, .data = .{
         .ptr_type = .{
             .flags = .{
                 .is_allowzero = ptr_info.allowzero_token != null,
-                .is_mutable = ptr_info.const_token == null,
+                .is_mutable = is_mutable,
                 .is_volatile = ptr_info.volatile_token != null,
                 .has_sentinel = sentinel_ref != .none,
                 .has_align = align_ref != .none,
                 .has_addrspace = addrspace_ref != .none,
                 .has_bit_range = bit_start_ref != .none,
+                .is_raw = is_raw,
             },
             .size = ptr_info.size,
             .payload_index = payload_index,
@@ -4386,6 +4546,36 @@ fn fnDeclInner(
         _ = try body_gz.addUnTok(.ret_implicit, .void_value, tree.lastToken(body_node));
     }
 
+    const is_unsafe_fn = fn_proto.unsafe_token != null;
+    const return_region_deps: u32 = rrd: {
+        const region_tok = fn_proto.region_token orelse break :rrd 0;
+        var mask: u32 = 0;
+        var tok = region_tok + 2; // skip `region` and `(`
+        while (tree.tokenTag(tok) != .r_paren) : (tok += 1) {
+            if (tree.tokenTag(tok) != .identifier) continue;
+            const dep_name = try astgen.identAsString(tok);
+            var matched = false;
+            var pi: usize = 0;
+            var pit = fn_proto.iterate(tree);
+            while (pit.next()) |param| : (pi += 1) {
+                if (param.name_token) |pname_tok| {
+                    const pname = try astgen.identAsString(pname_tok);
+                    if (pname == dep_name) {
+                        const bit_idx = std.math.cast(u5, pi) orelse
+                            return astgen.failTok(tok, "region return annotations support the first 32 parameters", .{});
+                        mask |= @as(u32, 1) << bit_idx;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) {
+                return astgen.failTok(tok, "unknown parameter '{s}' in return region annotation", .{tree.tokenSlice(tok)});
+            }
+        }
+        break :rrd mask;
+    };
+
     const func_inst = try decl_gz.addFunc(.{
         .src_node = decl_node,
         .cc_ref = cc_ref,
@@ -4403,6 +4593,8 @@ fn fnDeclInner(
         .is_inferred_error = is_inferred_error,
         .is_noinline = is_noinline,
         .noalias_bits = noalias_bits,
+        .is_unsafe = is_unsafe_fn,
+        .return_region_deps = return_region_deps,
         .proto_hash = proto_hash,
     });
     _ = try decl_gz.addBreakWithSrcNode(.break_inline, decl_inst, func_inst, decl_node);
@@ -4424,7 +4616,7 @@ fn globalVarDecl(
     astgen.src_hasher.update(tree.getNodeSource(node));
     astgen.src_hasher.update(std.mem.asBytes(&astgen.source_column));
 
-    const is_mutable = tree.tokenTag(var_decl.ast.mut_token) == .keyword_var;
+    const is_mutable = false;
     const name_token = var_decl.ast.mut_token + 1;
     const is_pub = var_decl.visib_token != null;
     const is_export = blk: {
@@ -8141,6 +8333,17 @@ fn identifier(
     // if not @"" syntax, just use raw token slice
     if (ident_name_raw[0] != '@') {
         if (primitive_instrs.get(ident_name_raw)) |zir_const_ref| {
+            if (zir_const_ref == .undef) {
+                const undef_inst = try gz.add(.{
+                    .tag = .extended,
+                    .data = .{ .extended = .{
+                        .opcode = .crust_undef,
+                        .small = 0,
+                        .operand = @bitCast(@backingInt(gz.nodeIndexToRelative(ident))),
+                    } },
+                });
+                return rvalue(gz, ri, undef_inst, ident);
+            }
             return rvalue(gz, ri, zir_const_ref, ident);
         }
 
@@ -9618,7 +9821,7 @@ fn builtinCall(
                 .callee = callee,
                 .args = args,
                 .flags = .{
-                    .is_nosuspend = gz.nosuspend_node != .none,
+                    .is_nosuspend = false,
                     .ensure_result_used = false,
                 },
             });
@@ -10041,15 +10244,21 @@ fn callExpr(
     node: Ast.Node.Index,
     call: Ast.full.Call,
 ) InnerError!Zir.Inst.Ref {
+    return callExprWithModifier(gz, scope, ri, override_decl_literal_type, node, call, .auto);
+}
+
+fn callExprWithModifier(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    override_decl_literal_type: Zir.Inst.Ref,
+    node: Ast.Node.Index,
+    call: Ast.full.Call,
+    modifier: std.lang.CallModifier,
+) InnerError!Zir.Inst.Ref {
     const astgen = gz.astgen;
 
     const callee = try calleeExpr(gz, scope, ri.rl, override_decl_literal_type, call.ast.fn_expr);
-    const modifier: std.lang.CallModifier = blk: {
-        if (gz.nosuspend_node != .none) {
-            break :blk .no_suspend;
-        }
-        break :blk .auto;
-    };
 
     {
         astgen.advanceSourceCursor(astgen.tree.tokenStart(call.ast.lparen));
@@ -10214,7 +10423,6 @@ fn calleeExpr(
 
 const primitive_instrs = std.StaticStringMap(Zir.Inst.Ref).initComptime(.{
     .{ "anyerror", .anyerror_type },
-    .{ "anyframe", .anyframe_type },
     .{ "anyopaque", .anyopaque_type },
     .{ "bool", .bool_type },
     .{ "c_int", .c_int_type },
@@ -10305,8 +10513,13 @@ fn nodeMayAppendToErrorTrace(tree: *const Ast, start_node: Ast.Node.Index) bool 
 
             // Forward the question to the LHS sub-expression.
             .@"try",
-            .@"nosuspend",
+            .move,
+            .freeze,
+            .join,
+            .region_block,
+            .unsafe_block,
             => node = tree.nodeData(node).node,
+            .scope_block => node = tree.nodeData(node).opt_node_and_node[1],
             .grouped_expression,
             .unwrap_optional,
             => node = tree.nodeData(node).node_and_token[0],
@@ -10371,23 +10584,22 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             .@"errdefer",
             .address_of,
             .optional_type,
+            .unique_type,
+            .frozen_type,
+            .shared_ref_type,
             .negation,
             .negation_wrap,
-            .@"resume",
             .array_type,
             .array_type_sentinel,
             .ptr_type_aligned,
             .ptr_type_sentinel,
             .ptr_type,
             .ptr_type_bit_range,
-            .@"suspend",
             .fn_proto_simple,
             .fn_proto_multi,
             .fn_proto_one,
             .fn_proto,
             .fn_decl,
-            .anyframe_type,
-            .anyframe_literal,
             .number_literal,
             .enum_literal,
             .string_literal,
@@ -10413,23 +10625,6 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             .array_cat,
             .assign,
             .assign_destructure,
-            .assign_bit_and,
-            .assign_bit_or,
-            .assign_shl,
-            .assign_shl_sat,
-            .assign_shr,
-            .assign_bit_xor,
-            .assign_div,
-            .assign_sub,
-            .assign_sub_wrap,
-            .assign_sub_sat,
-            .assign_mod,
-            .assign_add,
-            .assign_add_wrap,
-            .assign_add_sat,
-            .assign_mul,
-            .assign_mul_wrap,
-            .assign_mul_sat,
             .bang_equal,
             .bit_and,
             .bit_or,
@@ -10480,8 +10675,17 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             // Forward the question to the LHS sub-expression.
             .@"try",
             .@"comptime",
-            .@"nosuspend",
+            .move,
+            .freeze,
+            .region_block,
+            .unsafe_block,
+            .tail_return,
             => node = tree.nodeData(node).node,
+            .scope_block => node = tree.nodeData(node).opt_node_and_node[1],
+            .spawn,
+            .join,
+            .unique_update,
+            => return .maybe,
             .grouped_expression,
             .unwrap_optional,
             => node = tree.nodeData(node).node_and_token[0],
@@ -11340,8 +11544,8 @@ const GenZir = struct {
     /// be `undefined`.
     continue_result_info: AstGen.ResultInfo = undefined,
 
-    suspend_node: Ast.Node.OptionalIndex = .none,
-    nosuspend_node: Ast.Node.OptionalIndex = .none,
+    /// Non-zero when inside a structured concurrency `scope { ... }` block.
+    active_scope_id: u16 = 0,
     /// Set if this GenZir is a defer.
     cur_defer_node: Ast.Node.OptionalIndex = .none,
     // Set if this GenZir is a defer or it is inside a defer.
@@ -11393,8 +11597,7 @@ const GenZir = struct {
             .decl_line = gz.decl_line,
             .parent = scope,
             .astgen = gz.astgen,
-            .suspend_node = gz.suspend_node,
-            .nosuspend_node = gz.nosuspend_node,
+            .active_scope_id = gz.active_scope_id,
             .any_defer_node = gz.any_defer_node,
             .instructions = gz.instructions,
             .instructions_top = gz.instructions.items.len,
@@ -11573,6 +11776,8 @@ const GenZir = struct {
             is_var_args: bool,
             is_inferred_error: bool,
             is_noinline: bool,
+            is_unsafe: bool = false,
+            return_region_deps: u32 = 0,
 
             /// Ignored if `body_gz == null`.
             proto_hash: frontend.SrcHash,
@@ -11640,7 +11845,8 @@ const GenZir = struct {
         const body_len = astgen.countBodyLenAfterFixupsExtraRefs(body, args.param_insts);
 
         const tag: Zir.Inst.Tag, const payload_index: u32 = if (args.cc_ref != .none or
-            args.is_var_args or args.noalias_bits != 0 or args.is_noinline)
+            args.is_var_args or args.noalias_bits != 0 or args.is_noinline or
+            args.is_unsafe or args.return_region_deps != 0)
         inst_info: {
             try astgen.extra.ensureUnusedCapacity(
                 gpa,
@@ -11648,7 +11854,8 @@ const GenZir = struct {
                     fancyFnExprExtraLen(astgen, &.{}, cc_body, args.cc_ref) +
                     fancyFnExprExtraLen(astgen, args.ret_param_refs, ret_body, ret_ref) +
                     body_len + src_locs_and_hash.len +
-                    @intFromBool(args.noalias_bits != 0),
+                    @intFromBool(args.noalias_bits != 0) +
+                    @intFromBool(args.return_region_deps != 0),
             );
             const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.FuncFancy{
                 .param_block = args.param_block,
@@ -11666,6 +11873,8 @@ const GenZir = struct {
                     .has_ret_ty_body = ret_body.len != 0,
 
                     .ret_ty_is_generic = args.ret_ty_is_generic,
+                    .is_unsafe = args.is_unsafe,
+                    .has_return_region_deps = args.return_region_deps != 0,
                 },
             });
 
@@ -11695,6 +11904,9 @@ const GenZir = struct {
 
             if (args.noalias_bits != 0) {
                 astgen.extra.appendAssumeCapacity(args.noalias_bits);
+            }
+            if (args.return_region_deps != 0) {
+                astgen.extra.appendAssumeCapacity(args.return_region_deps);
             }
 
             astgen.appendBodyWithFixupsExtraRefsArrayList(&astgen.extra, body, args.param_insts);
