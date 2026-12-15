@@ -189,6 +189,11 @@ const PathState = struct {
     }
 };
 
+const FieldKey = struct {
+    parent: Air.Inst.Index,
+    index: u32,
+};
+
 const BlockTarget = struct {
     block_inst: Air.Inst.Index,
     target_depth: u32,
@@ -222,6 +227,15 @@ const Checker = struct {
     param_indices: std.AutoHashMapUnmanaged(Air.Inst.Index, u5) = .empty,
     /// Tracks which instructions are spawned task handles.
     task_handles: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+    /// Canonical place id of every `struct_field_ptr*` instruction (all pointers to the same
+    /// field of the same parent place share one id, so moving `a.x` twice is detected).
+    ptr_place: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty,
+    /// (parent place, field index) -> canonical field place id.
+    field_canon: std.AutoHashMapUnmanaged(FieldKey, Air.Inst.Index) = .empty,
+    /// Field place -> the place it is a projection of.
+    place_parent: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty,
+    /// Place -> its known field projections (for partial-move detection on whole-value uses).
+    place_children: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Air.Inst.Index)) = .empty,
 
     fn srcLoc(c: *const Checker) Zcu.LazySrcLoc {
         return .{
@@ -525,24 +539,103 @@ const Checker = struct {
         return .static;
     }
 
-    fn checkNotMoved(c: *Checker, state: *const PathState, ref: Air.Inst.Ref) Sema.CompileError!void {
+    /// Canonical place of `ref`: the canonical field place for field pointers, else the alias root.
+    fn placeOf(c: *const Checker, state: *const PathState, idx: Air.Inst.Index) Air.Inst.Index {
+        if (c.ptr_place.get(idx)) |p| return p;
+        return state.resolveRoot(idx);
+    }
+
+    /// Returns the canonical place for field `index` of `parent`, registering it on first use.
+    fn fieldPlace(c: *Checker, parent: Air.Inst.Index, index: u32, first_inst: Air.Inst.Index) Allocator.Error!Air.Inst.Index {
+        const gop = try c.field_canon.getOrPut(c.gpa, .{ .parent = parent, .index = index });
+        if (gop.found_existing) return gop.value_ptr.*;
+        gop.value_ptr.* = first_inst;
+        try c.place_parent.put(c.gpa, first_inst, parent);
+        const kids = try c.place_children.getOrPut(c.gpa, parent);
+        if (!kids.found_existing) kids.value_ptr.* = .empty;
+        try kids.value_ptr.append(c.gpa, first_inst);
+        return first_inst;
+    }
+
+    fn isMoved(state: *const PathState, place: Air.Inst.Index) bool {
+        if (state.places.get(place)) |ps| return ps == .moved;
+        return false;
+    }
+
+    fn hasMovedDescendant(c: *const Checker, state: *const PathState, place: Air.Inst.Index) bool {
+        const kids = c.place_children.get(place) orelse return false;
+        for (kids.items) |kid| {
+            if (isMoved(state, kid) or c.hasMovedDescendant(state, kid)) return true;
+        }
+        return false;
+    }
+
+    /// True if `a` and `b` are the same place or one is a projection of the other.
+    fn placesOverlap(c: *const Checker, a: Air.Inst.Index, b: Air.Inst.Index) bool {
+        var cur = a;
+        while (true) {
+            if (cur == b) return true;
+            cur = c.place_parent.get(cur) orelse break;
+        }
+        cur = b;
+        while (true) {
+            if (cur == a) return true;
+            cur = c.place_parent.get(cur) orelse break;
+        }
+        return false;
+    }
+
+    fn isTrackedPlace(c: *const Checker, state: *const PathState, place: Air.Inst.Index) bool {
+        var cur = place;
+        while (true) {
+            if (state.places.contains(cur)) return true;
+            cur = c.place_parent.get(cur) orelse return false;
+        }
+    }
+
+    const UseKind = enum {
+        /// The whole value is read, moved or borrowed: no part of it may have been moved out.
+        whole,
+        /// A field of the value is being projected: only the value itself (or an enclosing
+        /// value) may not have been moved; sibling fields moved earlier are fine.
+        projection,
+    };
+
+    fn checkNotMovedKind(c: *Checker, state: *const PathState, ref: Air.Inst.Ref, comptime kind: UseKind) Sema.CompileError!void {
         const idx = ref.toIndex() orelse return;
-        const root = state.resolveRoot(idx);
-        if (state.places.get(root)) |ps| {
-            if (ps == .moved) {
-                if (c.task_handles.contains(root)) {
+        const root = c.placeOf(state, idx);
+        const raw_ty = c.air.typeOf(ref, &c.pt.zcu.intern_pool);
+        const ty = if (raw_ty.zigTypeTag(c.pt.zcu) == .pointer) raw_ty.childType(c.pt.zcu) else raw_ty;
+        var cur = root;
+        while (true) {
+            if (isMoved(state, cur)) {
+                if (c.task_handles.contains(cur)) {
                     return c.fail("task handle has already been joined (use after move)", .{});
                 }
-                const ty = c.air.typeOf(ref, &c.pt.zcu.intern_pool);
+                if (cur != root) {
+                    return c.fail("use of a field of a moved unique value (the enclosing value of type '{f}' was moved)", .{ty.fmt(c.pt.zcu)});
+                }
                 return c.fail("use of moved unique value of type '{f}'", .{ty.fmt(c.pt.zcu)});
             }
+            cur = c.place_parent.get(cur) orelse break;
         }
+        if (kind == .whole and c.hasMovedDescendant(state, root)) {
+            return c.fail("use of partially moved unique value of type '{f}': a field of it was moved out earlier", .{ty.fmt(c.pt.zcu)});
+        }
+    }
+
+    fn checkNotMoved(c: *Checker, state: *const PathState, ref: Air.Inst.Ref) Sema.CompileError!void {
+        return c.checkNotMovedKind(state, ref, .whole);
+    }
+
+    fn checkNotMovedProjection(c: *Checker, state: *const PathState, ref: Air.Inst.Ref) Sema.CompileError!void {
+        return c.checkNotMovedKind(state, ref, .projection);
     }
 
     fn checkNoLiveBorrow(c: *Checker, state: *const PathState, root: Air.Inst.Index, cur_inst: Air.Inst.Index, comptime action: []const u8) Sema.CompileError!void {
         const cur_ord = c.inst_order.get(cur_inst) orelse return;
         for (state.borrows.items) |br| {
-            if (br.target_root != root) continue;
+            if (!c.placesOverlap(br.target_root, root)) continue;
             if (c.last_use_order.get(br.borrow_inst)) |last_ord| {
                 if (last_ord > cur_ord) {
                     return c.fail("cannot {s} unique value while a shared borrow is still active", .{action});
@@ -574,7 +667,7 @@ const Checker = struct {
         if (!is_task and !ty.isAffine(zcu)) return;
 
         try c.checkNotMoved(state, ref);
-        const root = state.resolveRoot(idx);
+        const root = c.placeOf(state, idx);
         try c.checkNoLiveBorrow(state, root, cur_inst, action);
         try state.places.put(c.gpa, root, .moved);
     }
@@ -718,16 +811,7 @@ const Checker = struct {
                             // Destructured tuple/struct fields get independent affine places so
                             // moving one field (e.g. `raw_req`) does not falsely conflict with
                             // sibling fields (e.g. `conn1`).
-                            const is_field_ptr = switch (tags[@backingInt(ptr_idx)]) {
-                                .struct_field_ptr,
-                                .struct_field_ptr_index_0,
-                                .struct_field_ptr_index_1,
-                                .struct_field_ptr_index_2,
-                                .struct_field_ptr_index_3,
-                                => true,
-                                else => false,
-                            };
-                            const place_id = if (is_field_ptr) ptr_idx else root;
+                            const place_id = c.ptr_place.get(ptr_idx) orelse root;
                             try state.aliases.put(c.gpa, inst, place_id);
                             if (!state.places.contains(place_id)) {
                                 try state.places.put(c.gpa, place_id, .initialized);
@@ -930,12 +1014,22 @@ const Checker = struct {
                         c.air.extraData(Air.StructField, data.ty_pl.payload).data.struct_operand
                     else
                         data.ty_op.operand;
-                    try c.checkNotMoved(state, parent_ref);
+                    try c.checkNotMovedProjection(state, parent_ref);
                     try c.propagateBorrows(state, parent_ref, inst);
                     if (parent_ref.toIndex()) |p_idx| {
-                        const root = state.resolveRoot(p_idx);
-                        if (state.places.contains(root)) {
-                            try state.borrows.append(c.gpa, .{ .target_root = root, .borrow_inst = inst });
+                        const parent_place = c.placeOf(state, p_idx);
+                        const field_index: u32 = switch (tag) {
+                            .struct_field_ptr => c.air.extraData(Air.StructField, data.ty_pl.payload).data.field_index,
+                            .struct_field_ptr_index_0 => 0,
+                            .struct_field_ptr_index_1 => 1,
+                            .struct_field_ptr_index_2 => 2,
+                            .struct_field_ptr_index_3 => 3,
+                            else => unreachable,
+                        };
+                        const field_place = try c.fieldPlace(parent_place, field_index, inst);
+                        try c.ptr_place.put(c.gpa, inst, field_place);
+                        if (c.isTrackedPlace(state, parent_place)) {
+                            try state.borrows.append(c.gpa, .{ .target_root = field_place, .borrow_inst = inst });
                         }
                     }
                     const orig = c.originOf(state, parent_ref);
@@ -944,7 +1038,7 @@ const Checker = struct {
 
                 .agg_field_val => {
                     const sf = c.air.extraData(Air.StructField, data.ty_pl.payload).data;
-                    try c.checkNotMoved(state, sf.struct_operand);
+                    try c.checkNotMovedProjection(state, sf.struct_operand);
                     const orig = c.originOf(state, sf.struct_operand);
                     if (orig != .static) try state.origins.put(c.gpa, inst, orig);
                     if (data.ty_pl.ty.isAffine(zcu)) {
@@ -1252,6 +1346,14 @@ pub fn run(
     };
     defer checker.block_targets.deinit(gpa);
     defer checker.loop_targets.deinit(gpa);
+    defer checker.ptr_place.deinit(gpa);
+    defer checker.field_canon.deinit(gpa);
+    defer checker.place_parent.deinit(gpa);
+    defer {
+        var kit = checker.place_children.valueIterator();
+        while (kit.next()) |kids| kids.deinit(gpa);
+        checker.place_children.deinit(gpa);
+    }
 
     const main_body = air.getMainBody();
     var ord: u32 = 0;
