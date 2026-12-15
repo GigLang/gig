@@ -1,0 +1,69 @@
+//! libm: `fmod`. The exact remainder of a float division, `x - trunc(x / y) * y`, with the sign of `x`.
+//!
+//! musl's `fmod.c` shifts and subtracts significands one bit at a time. This is the same computation, written
+//! as one reduction `mx mod my` followed by `exponent difference` doubling steps (`r = 2r mod my`), each a
+//! shift and a conditional subtract; the result `r * 2^ey` is exactly representable.
+
+const common = @import("common.gig");
+
+pub fn fmod(comptime T: type, x: T, y: T) T {
+    const U = common.UInt(T);
+    const bits = @typeInfo(T).float.bits;
+    const digits = if (T == f32) 23 else if (T == f64) 52 else @compileError("fmod: f32 and f64 only");
+    const exp_mask: i32 = (1 << (bits - 1 - digits)) - 1;
+    const ux: U = @bitCast(x);
+    const uy: U = @bitCast(y);
+    const ex: i32 = @intCast((ux >> digits) & exp_mask);
+    const ey: i32 = @intCast((uy >> digits) & exp_mask);
+
+    // y == 0, y is NaN, or x is inf or NaN: invalid operation
+    if (uy << 1 == 0 or y != y or ex == exp_mask) return (x * y) / (x * y);
+
+    // |x| <= |y|
+    if (ux << 1 <= uy << 1) {
+        if (ux << 1 == uy << 1) return 0 * x;
+        return x;
+    }
+
+    const mx = significand(T, ux, ex);
+    const my = significand(T, uy, ey);
+    // value = significand * 2^scale
+    const sx = scaleOf(T, ex);
+    const sy = scaleOf(T, ey);
+    const r = reduce(U, mx % my, my, sx - sy);
+    if (r == 0) return 0 * x;
+    const magnitude = @as(T, @floatFromInt(r)) * pow2(T, sy);
+    return common.copysignBits(T, magnitude, x);
+}
+
+/// The integer significand of a finite float with its hidden bit (a subnormal has none).
+fn significand(comptime T: type, u: common.UInt(T), e: i32) common.UInt(T) {
+    const U = common.UInt(T);
+    const digits = if (T == f32) 23 else 52;
+    const fraction = u & ((@as(U, 1) << digits) - 1);
+    return if (e == 0) fraction else fraction | (@as(U, 1) << digits);
+}
+
+/// The exponent `s` such that `significand * 2^s` is the value of a float with biased exponent `e`.
+fn scaleOf(comptime T: type, e: i32) i32 {
+    const digits = if (T == f32) 23 else 52;
+    const bias = if (T == f32) 127 else 1023;
+    return (if (e == 0) 1 else e) - bias - digits;
+}
+
+/// `2^e` for `e` in the range of the scales above (it can be subnormal).
+fn pow2(comptime T: type, e: i32) T {
+    const U = common.UInt(T);
+    const digits = if (T == f32) 23 else 52;
+    const bias = if (T == f32) 127 else 1023;
+    const min_normal_scale = 1 - bias;
+    if (e >= min_normal_scale) return @bitCast(@as(U, @intCast(e + bias)) << digits);
+    return @bitCast(@as(U, 1) << @intCast(e + bias + digits - 1));
+}
+
+/// `(r * 2^n) mod m` for `r < m`, by `n` doublings.
+fn reduce(comptime U: type, r: U, m: U, n: i32) U {
+    if (n <= 0) return r;
+    const doubled = r << 1;
+    tail return reduce(U, if (doubled >= m) doubled - m else doubled, m, n - 1);
+}

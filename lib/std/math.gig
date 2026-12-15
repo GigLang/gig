@@ -159,6 +159,199 @@ pub const long_double = float.long_double;
 pub const nan = float.nan;
 pub const snan = float.snan;
 
+pub const isNan = @import("math/isnan.gig").isNan;
+pub const isSignalNan = @import("math/isnan.gig").isSignalNan;
+pub const copysign = @import("math/copysign.gig").copysign;
+pub const isFinite = @import("math/isfinite.gig").isFinite;
+pub const isInf = @import("math/isinf.gig").isInf;
+pub const isPositiveInf = @import("math/isinf.gig").isPositiveInf;
+pub const isNegativeInf = @import("math/isinf.gig").isNegativeInf;
+pub const isPositiveZero = @import("math/iszero.gig").isPositiveZero;
+pub const isNegativeZero = @import("math/iszero.gig").isNegativeZero;
+pub const isNormal = @import("math/isnormal.gig").isNormal;
+pub const signbit = @import("math/signbit.gig").signbit;
+pub const frexp = @import("math/frexp.gig").frexp;
+pub const Frexp = @import("math/frexp.gig").Frexp;
+pub const modf = @import("math/modf.gig").modf;
+pub const Modf = @import("math/modf.gig").Modf;
+pub const scalbn = @import("math/scalbn.gig").scalbn;
+pub const ldexp = @import("math/ldexp.gig").ldexp;
+pub const ilogb = @import("math/ilogb.gig").ilogb;
+pub const nextAfter = @import("math/nextafter.gig").nextAfter;
+
+pub fn raiseInvalid() void {
+    // Raise INVALID fpu exception
+}
+
+pub fn raiseUnderflow() void {
+    // Raise UNDERFLOW fpu exception
+}
+
+pub fn raiseOverflow() void {
+    // Raise OVERFLOW fpu exception
+}
+
+pub fn raiseInexact() void {
+    // Raise INEXACT fpu exception
+}
+
+pub fn raiseDivByZero() void {
+    // Raise DIVBYZERO fpu exception
+}
+
+pub const F80 = struct {
+    fraction: u64,
+    exp: u16,
+
+    pub fn toFloat(self: F80) f80 {
+        const int = (@as(u80, self.exp) << 64) | self.fraction;
+        return @as(f80, @bitCast(int));
+    }
+
+    pub fn fromFloat(x: f80) F80 {
+        const int = @as(u80, @bitCast(x));
+        return .{
+            .fraction = @as(u64, @truncate(int)),
+            .exp = @as(u16, @truncate(int >> 64)),
+        };
+    }
+};
+
 test "math submodules" {
     _ = float;
+    _ = @import("math/isnan.gig");
+    _ = @import("math/isinf.gig");
+    _ = @import("math/isfinite.gig");
+    _ = @import("math/isnormal.gig");
+    _ = @import("math/iszero.gig");
+    _ = @import("math/signbit.gig");
+    _ = @import("math/copysign.gig");
+    _ = @import("math/frexp.gig");
+    _ = @import("math/modf.gig");
+    _ = @import("math/scalbn.gig");
+    _ = @import("math/ldexp.gig");
+    _ = @import("math/ilogb.gig");
+    _ = @import("math/nextafter.gig");
+}
+
+// ---- shifts and rotations ----------------------------------------------------------------------------------
+
+/// Shifts a left by shift_amt. Returns an error on overflow. shift_amt is unsigned.
+pub fn shlExact(comptime T: type, a: T, shift_amt: Log2Int(T)) !T {
+    if (T == comptime_int) return a << shift_amt;
+    const ov = @shlWithOverflow(a, shift_amt);
+    if (ov[1] != 0) return error.Overflow;
+    return ov[0];
+}
+
+/// Shifts left. Overflowed bits are truncated.
+/// A negative shift amount results in a right shift.
+/// Deviation: scalar integers only (no vectors).
+pub fn shl(comptime T: type, a: T, shift_amt: anytype) T {
+    const is_shl = shift_amt >= 0;
+    const abs_shift_amt = @abs(shift_amt);
+    const info = @typeInfo(T).int;
+    if (abs_shift_amt >= info.bits) {
+        if (info.signedness == .unsigned or is_shl) return 0;
+        return a >> (info.bits - 1);
+    }
+    const casted_shift_amt: Log2Int(T) = @intCast(abs_shift_amt);
+    return if (is_shl) a << casted_shift_amt else a >> casted_shift_amt;
+}
+
+/// Shifts right. Overflowed bits are truncated.
+/// A negative shift amount results in a left shift.
+/// Deviation: scalar integers only (no vectors).
+pub fn shr(comptime T: type, a: T, shift_amt: anytype) T {
+    const is_shl = shift_amt < 0;
+    const abs_shift_amt = @abs(shift_amt);
+    const info = @typeInfo(T).int;
+    if (abs_shift_amt >= info.bits) {
+        if (info.signedness == .unsigned or is_shl) return 0;
+        return a >> (info.bits - 1);
+    }
+    const casted_shift_amt: Log2Int(T) = @intCast(abs_shift_amt);
+    return if (is_shl) a << casted_shift_amt else a >> casted_shift_amt;
+}
+
+/// Rotates right. Only unsigned values can be rotated. Negative shift values result in shift modulo the
+/// bit count.
+pub fn rotr(comptime T: type, x: T, r: anytype) T {
+    if (@typeInfo(T).int.signedness == .signed) {
+        @compileError("cannot rotate signed integer");
+    }
+    if (T == u0) return 0;
+    const bits = @typeInfo(T).int.bits;
+    if (comptime isPowerOfTwo(bits)) {
+        const ar: Log2Int(T) = @intCast(@mod(r, bits));
+        return x >> ar | x << (1 +% ~ar);
+    }
+    const ar = @mod(r, bits);
+    return shr(T, x, ar) | shl(T, x, bits - ar);
+}
+
+/// Rotates left. Only unsigned values can be rotated. Negative shift values result in shift modulo the
+/// bit count.
+pub fn rotl(comptime T: type, x: T, r: anytype) T {
+    if (@typeInfo(T).int.signedness == .signed) {
+        @compileError("cannot rotate signed integer");
+    }
+    if (T == u0) return 0;
+    const bits = @typeInfo(T).int.bits;
+    if (comptime isPowerOfTwo(bits)) {
+        const ar: Log2Int(T) = @intCast(@mod(r, bits));
+        return x << ar | x >> (1 +% ~ar);
+    }
+    const ar = @mod(r, bits);
+    return shl(T, x, ar) | shr(T, x, bits - ar);
+}
+
+test "shl" {
+    try std.testing.expect(shl(u8, 0b11111111, @as(usize, 3)) == 0b11111000);
+    try std.testing.expect(shl(u8, 0b11111111, @as(usize, 8)) == 0);
+    try std.testing.expect(shl(u8, 0b11111111, @as(usize, 9)) == 0);
+    try std.testing.expect(shl(u8, 0b11111111, @as(isize, -2)) == 0b00111111);
+    try std.testing.expect(shl(u8, 0b11111111, 3) == 0b11111000);
+    try std.testing.expect(shl(u8, 0b11111111, 8) == 0);
+    try std.testing.expect(shl(u8, 0b11111111, 9) == 0);
+    try std.testing.expect(shl(u8, 0b11111111, -2) == 0b00111111);
+    try std.testing.expect(shl(i8, -1, -100) == -1);
+    try std.testing.expect(shl(i8, -1, 100) == 0);
+}
+
+test "shr" {
+    try std.testing.expect(shr(u8, 0b11111111, @as(usize, 3)) == 0b00011111);
+    try std.testing.expect(shr(u8, 0b11111111, @as(usize, 8)) == 0);
+    try std.testing.expect(shr(u8, 0b11111111, @as(usize, 9)) == 0);
+    try std.testing.expect(shr(u8, 0b11111111, @as(isize, -2)) == 0b11111100);
+    try std.testing.expect(shr(u8, 0b11111111, 3) == 0b00011111);
+    try std.testing.expect(shr(u8, 0b11111111, 8) == 0);
+    try std.testing.expect(shr(u8, 0b11111111, 9) == 0);
+    try std.testing.expect(shr(u8, 0b11111111, -2) == 0b11111100);
+    try std.testing.expect(shr(i8, -1, -100) == 0);
+    try std.testing.expect(shr(i8, -1, 100) == -1);
+}
+
+test "rotr" {
+    try std.testing.expect(rotr(u0, 0b0, @as(usize, 3)) == 0b0);
+    try std.testing.expect(rotr(u5, 0b00001, @as(usize, 0)) == 0b00001);
+    try std.testing.expect(rotr(u6, 0b000001, @as(usize, 7)) == 0b100000);
+    try std.testing.expect(rotr(u8, 0b00000001, @as(usize, 0)) == 0b00000001);
+    try std.testing.expect(rotr(u8, 0b00000001, @as(usize, 9)) == 0b10000000);
+    try std.testing.expect(rotr(u8, 0b00000001, @as(usize, 8)) == 0b00000001);
+    try std.testing.expect(rotr(u8, 0b00000001, @as(usize, 4)) == 0b00010000);
+    try std.testing.expect(rotr(u8, 0b00000001, @as(isize, -1)) == 0b00000010);
+    try std.testing.expect(rotr(u12, 0o7777, 1) == 0o7777);
+}
+
+test "rotl" {
+    try std.testing.expect(rotl(u0, 0b0, @as(usize, 3)) == 0b0);
+    try std.testing.expect(rotl(u5, 0b00001, @as(usize, 0)) == 0b00001);
+    try std.testing.expect(rotl(u6, 0b000001, @as(usize, 7)) == 0b000010);
+    try std.testing.expect(rotl(u8, 0b00000001, @as(usize, 0)) == 0b00000001);
+    try std.testing.expect(rotl(u8, 0b00000001, @as(usize, 9)) == 0b00000010);
+    try std.testing.expect(rotl(u8, 0b00000001, @as(usize, 8)) == 0b00000001);
+    try std.testing.expect(rotl(u8, 0b00000001, @as(usize, 4)) == 0b00010000);
+    try std.testing.expect(rotl(u8, 0b00000001, @as(isize, -1)) == 0b10000000);
+    try std.testing.expect(rotl(u12, 0o7777, 1) == 0o7777);
 }
