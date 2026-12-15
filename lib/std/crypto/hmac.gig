@@ -1,0 +1,134 @@
+//! HMAC (RFC 2104), generic over a hash function.
+//!
+//! Deviations from Zig: like the hashers, an `Hmac(Hash)` is a `unique` value: `init(key)` returns it,
+//! `update(ctx, msg)` takes it and returns the next one, and `final(ctx)` consumes it and returns the tag.
+//! `create(msg, key)` returns the tag (there is no out parameter).
+
+const std = @import("../std.gig");
+const htest = @import("test.gig");
+
+pub const HmacMd5 = Hmac(@import("md5.gig").Md5);
+pub const HmacSha1 = Hmac(@import("Sha1.gig"));
+
+pub const sha2 = struct {
+    const sha2_hashes = @import("sha2.gig");
+    pub const HmacSha224 = Hmac(sha2_hashes.Sha224);
+    pub const HmacSha256 = Hmac(sha2_hashes.Sha256);
+    pub const HmacSha384 = Hmac(sha2_hashes.Sha384);
+    pub const HmacSha512 = Hmac(sha2_hashes.Sha512);
+};
+
+pub fn Hmac(comptime Hash: type) type {
+    return struct {
+        const Self = @This();
+        pub const mac_length = Hash.digest_length;
+        pub const key_length_min = 0;
+        pub const key_length = mac_length; // recommended key length
+
+        o_key_pad: [Hash.block_length]u8,
+        hash: unique Hash,
+
+        // HMAC(k, m) = H(o_key_pad || H(i_key_pad || msg)) where || is concatenation
+        pub fn create(msg: []u8, key: []u8) [mac_length]u8 {
+            return Self.init(key).update(msg).final();
+        }
+
+        pub fn init(key: []u8) unique Self {
+            // Normalize key length to block size of hash
+            const scratch: [Hash.block_length]u8 = if (key.len > Hash.block_length)
+                std.mem.arrayGenerateCtx(u8, Hash.block_length, Hash.hash(key, .{}), digestByte)
+            else
+                std.mem.arrayGenerateCtx(u8, Hash.block_length, key, keyByte);
+
+            const o_key_pad = std.mem.arrayGenerateCtx(u8, Hash.block_length, scratch, struct {
+                fn f(s: [Hash.block_length]u8, i: usize) u8 {
+                    return s[i] ^ 0x5c;
+                }
+            }.f);
+            const i_key_pad = std.mem.arrayGenerateCtx(u8, Hash.block_length, scratch, struct {
+                fn f(s: [Hash.block_length]u8, i: usize) u8 {
+                    return s[i] ^ 0x36;
+                }
+            }.f);
+
+            return .{ .o_key_pad = o_key_pad, .hash = Hash.init(.{}).update(&i_key_pad) };
+        }
+
+        fn digestByte(digest: [mac_length]u8, i: usize) u8 {
+            return if (i < mac_length) digest[i] else 0;
+        }
+
+        fn keyByte(key: []u8, i: usize) u8 {
+            return if (i < key.len) key[i] else 0;
+        }
+
+        pub fn update(ctx: unique Self, msg: []u8) unique Self {
+            const o_key_pad = ctx.o_key_pad;
+            return .{ .o_key_pad = o_key_pad, .hash = ctx.hash.update(msg) };
+        }
+
+        pub fn final(ctx: unique Self) [mac_length]u8 {
+            const o_key_pad = ctx.o_key_pad;
+            const inner = ctx.hash.final();
+            return Hash.init(.{}).update(&o_key_pad).update(&inner).final();
+        }
+    };
+}
+
+test "md5" {
+    try htest.assertEqual("74e6f7298a9c2d168935f58c001bad88", &HmacMd5.create("", ""));
+    try htest.assertEqual("80070713463e7749b90c2dc24911e275", &HmacMd5.create("The quick brown fox jumps over the lazy dog", "key"));
+}
+
+test "sha1" {
+    try htest.assertEqual("fbdb1d1b18aa6c08324b7d64b71fb76370690e1d", &HmacSha1.create("", ""));
+    try htest.assertEqual("de7c9b85b8b78aa6bc8a7a36f70a90701c9db4d9", &HmacSha1.create("The quick brown fox jumps over the lazy dog", "key"));
+}
+
+test "sha256" {
+    try htest.assertEqual("b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad", &sha2.HmacSha256.create("", ""));
+    try htest.assertEqual("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8", &sha2.HmacSha256.create("The quick brown fox jumps over the lazy dog", "key"));
+}
+
+test "sha224, sha384 and sha512" {
+    try htest.assertEqual("5ce14f72894662213e2748d2a6ba234b74263910cedde2f5a9271524", &sha2.HmacSha224.create("", ""));
+    try htest.assertEqual("88ff8b54675d39b8f72322e65ff945c52d96379988ada25639747e69", &sha2.HmacSha224.create("The quick brown fox jumps over the lazy dog", "key"));
+    try htest.assertEqual("a30e01098bc6dbbf45690f3a7e9e6d0f8bbea2a39e6148008fd05e44", &sha2.HmacSha224.create("what do ya want for nothing?", "Jefe"));
+    try htest.assertEqual("6c1f2ee938fad2e24bd91298474382ca218c75db3d83e114b3d4367776d14d3551289e75e8209cd4b792302840234adc", &sha2.HmacSha384.create("", ""));
+    try htest.assertEqual("d7f4727e2c0b39ae0f1e40cc96f60242d5b7801841cea6fc592c5d3e1ae50700582a96cf35e1e554995fe4e03381c237", &sha2.HmacSha384.create("The quick brown fox jumps over the lazy dog", "key"));
+    try htest.assertEqual("af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649", &sha2.HmacSha384.create("what do ya want for nothing?", "Jefe"));
+    try htest.assertEqual("b936cee86c9f87aa5d3c6f2e84cb5a4239a5fe50480a6ec66b70ab5b1f4ac6730c6c515421b327ec1d69402e53dfb49ad7381eb067b338fd7b0cb22247225d47", &sha2.HmacSha512.create("", ""));
+    try htest.assertEqual("b42af09057bac1e2d41708e48a902e09b5ff7f12ab428a4fe86653c73dd248fb82f948a549f7b791a5b41915ee4d1ec3935357e4e2317250d0372afa2ebeeb3a", &sha2.HmacSha512.create("The quick brown fox jumps over the lazy dog", "key"));
+    try htest.assertEqual("164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737", &sha2.HmacSha512.create("what do ya want for nothing?", "Jefe"));
+}
+
+test "keys of the block length and longer" {
+    // Keys longer than the block are hashed first (RFC 4231 test case 6, and the borders).
+    const key131: [131]u8 = @splat(0xaa);
+    const msg = "Test Using Larger Than Block-Size Key - Hash Key First";
+    try htest.assertEqual("60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54", &sha2.HmacSha256.create(msg, &key131));
+    try htest.assertEqual("80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598", &sha2.HmacSha512.create(msg, &key131));
+    const key64: [64]u8 = @splat('k');
+    const key65: [65]u8 = @splat('k');
+    const key128: [128]u8 = @splat('k');
+    const key129: [129]u8 = @splat('k');
+    try htest.assertEqual("ae0c0e4a2340cf50185eb46aaa8723f4769153661612e212fb0d1fa3170c6202", &sha2.HmacSha256.create("abc", &key64));
+    try htest.assertEqual("ed378e5dfa30dc98814ba09b2e610d9b6af66054922ceef9480da094a3f11b2d", &sha2.HmacSha256.create("abc", &key65));
+    try htest.assertEqual("b3327a783059e7fa5af7b4836f7b7d3a9403e96a2cb5fd4dd50a78b3eb9b4e71111fc2286d58ea8f997d4271e709ae184d7d825cbab47c392970b4d84190b9c3", &sha2.HmacSha512.create("abc", &key128));
+    try htest.assertEqual("a1486b47baffa36173ff9d14c6be4ad40a33f1bbd1a226fdf75b884fe56804056571f40130c8aa35001e15a5cbfcd3f8be6c1fc971cb31e0180eb64670e6626c", &sha2.HmacSha512.create("abc", &key129));
+    try htest.assertEqual("5a862526949f6b70acd6243269508b526c52d2a0", &HmacSha1.create("abc", &key65));
+}
+
+test "streaming" {
+    const key = "Jefe";
+    const expected = "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843";
+    try htest.assertEqual(expected, &sha2.HmacSha256.init(key).update("what do ya").update(" want for ").update("nothing?").final());
+    try htest.assertEqual(expected, &sha2.HmacSha256.create("what do ya want for nothing?", key));
+}
+
+test "sha3" {
+    // HMAC over a hash whose block (rate) differs from its digest: SHA3-256 has a 136-byte block.
+    const Sha3_256 = @import("sha3.gig").Sha3_256;
+    const HmacSha3_256 = Hmac(Sha3_256);
+    try htest.assertEqual("8c6e0683409427f8931711b10ca92a506eb1fafa48fadd66d76126f47ac2c333", &HmacSha3_256.create("The quick brown fox jumps over the lazy dog", "key"));
+}
