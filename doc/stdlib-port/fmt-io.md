@@ -75,7 +75,8 @@ Sinks (`Fixed(N)`, `Discarding`, `Buffered(N)`) keep their state inline: create 
 writer aliases the sink (`region(self)` on `writer()` is accepted but, as `Writer` has no reference field, never
 enforced), so a writer outliving its sink is not caught: that is the one soft spot of the design, and it is the
 same as handing out `@intFromPtr`. `Allocating` keeps its state in a heap block precisely so that its handle
-can move. The `const x = Sink.init()` must be a call (not a literal): a comptime-known aggregate may be placed in
+can move. The `const x = Sink.init()` must be a local constant initialised by a call (not a literal, and not a
+container-level declaration, which is evaluated at comptime): a comptime-known aggregate may be placed in
 read-only memory, and the sink writes to itself.
 
 A custom sink (a hasher, a checksum, a line counter) is a struct that owns its state, a `VTable` and
