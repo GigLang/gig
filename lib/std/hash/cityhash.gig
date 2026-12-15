@@ -1,0 +1,343 @@
+//! CityHash32 and CityHash64, by Geoff Pike and Jyrki Alakuijala (Google).
+//!
+//! These are pure functions of the input, so they also work in `comptime` blocks.
+
+const std = @import("../std.gig");
+const bits = @import("bits.gig");
+
+fn fetch32(bytes: []u8, offset: usize) u32 {
+    return bits.readLe(u32, bytes, offset);
+}
+
+fn fetch64(bytes: []u8, offset: usize) u64 {
+    return bits.readLe(u64, bytes, offset);
+}
+
+pub const CityHash32 = struct {
+    const Self = @This();
+
+    // Magic numbers for 32-bit hashing. Copied from Murmur3.
+    const c1: u32 = 0xcc9e2d51;
+    const c2: u32 = 0x1b873593;
+
+    // A 32-bit to 32-bit integer hash copied from Murmur3.
+    fn fmix(h: u32) u32 {
+        const h1 = (h ^ (h >> 16)) *% 0x85ebca6b;
+        const h2 = (h1 ^ (h1 >> 13)) *% 0xc2b2ae35;
+        return h2 ^ (h2 >> 16);
+    }
+
+    // Rotate right helper
+    fn rotr32(x: u32, comptime r: u32) u32 {
+        return (x >> r) | (x << (32 - r));
+    }
+
+    // Helper from Murmur3 for combining two 32-bit values.
+    fn mur(a: u32, h: u32) u32 {
+        const a1 = rotr32(a *% c1, 17) *% c2;
+        const h1 = rotr32(h ^ a1, 19);
+        return h1 *% 5 +% 0xe6546b64;
+    }
+
+    fn hash32Len0To4(str: []u8) u32 {
+        const len: u32 = @as(u32, @truncate(str.len));
+        const bc = len0To4Fold(str, 0, 0, 9);
+        return fmix(mur(bc[0], mur(len, bc[1])));
+    }
+
+    fn len0To4Fold(str: []u8, i: usize, b: u32, c: u32) struct { u32, u32 } {
+        if (i >= str.len) return .{ b, c };
+        const signed: i8 = @bitCast(str[i]);
+        const b1 = b *% c1 +% @as(u32, @bitCast(@as(i32, signed)));
+        tail return len0To4Fold(str, i + 1, b1, c ^ b1);
+    }
+
+    fn hash32Len5To12(str: []u8) u32 {
+        const a: u32 = @as(u32, @truncate(str.len));
+        const b: u32 = a *% 5;
+        const c: u32 = 9;
+        const d: u32 = b;
+
+        const a1 = a +% fetch32(str, 0);
+        const b1 = b +% fetch32(str, str.len - 4);
+        const c1_ = c +% fetch32(str, (str.len >> 1) & 4);
+
+        return fmix(mur(c1_, mur(b1, mur(a1, d))));
+    }
+
+    fn hash32Len13To24(str: []u8) u32 {
+        const len: u32 = @as(u32, @truncate(str.len));
+        const a: u32 = fetch32(str, (str.len >> 1) - 4);
+        const b: u32 = fetch32(str, 4);
+        const c: u32 = fetch32(str, str.len - 8);
+        const d: u32 = fetch32(str, str.len >> 1);
+        const e: u32 = fetch32(str, 0);
+        const f: u32 = fetch32(str, str.len - 4);
+
+        return fmix(mur(f, mur(e, mur(d, mur(c, mur(b, mur(a, len)))))));
+    }
+
+    const Mix = struct { h: u32, g: u32, f: u32 };
+
+    pub fn hash(str: []u8) u32 {
+        if (str.len <= 24) {
+            if (str.len <= 4) {
+                return hash32Len0To4(str);
+            } else {
+                if (str.len <= 12)
+                    return hash32Len5To12(str);
+                return hash32Len13To24(str);
+            }
+        }
+
+        const len: u32 = @as(u32, @truncate(str.len));
+        const g0: u32 = c1 *% len;
+
+        const a0: u32 = rotr32(fetch32(str, str.len - 4) *% c1, 17) *% c2;
+        const a1: u32 = rotr32(fetch32(str, str.len - 8) *% c1, 17) *% c2;
+        const a2: u32 = rotr32(fetch32(str, str.len - 16) *% c1, 17) *% c2;
+        const a3: u32 = rotr32(fetch32(str, str.len - 12) *% c1, 17) *% c2;
+        const a4: u32 = rotr32(fetch32(str, str.len - 20) *% c1, 17) *% c2;
+
+        const h = step19(step19(len ^ a0) ^ a2);
+        const g = step19(step19(g0 ^ a1) ^ a3);
+        const f = step19(g0 +% a4);
+
+        const m = loop(.{ .h = h, .g = g, .f = f }, str, 0, (str.len - 1) / 20);
+
+        const g1 = rotr32(rotr32(m.g, 11) *% c1, 17) *% c1;
+        const f1 = rotr32(rotr32(m.f, 11) *% c1, 17) *% c1;
+        const h1 = rotr32(step19raw(rotr32(m.h +% g1, 19)), 17) *% c1;
+        const h2 = rotr32(step19raw(rotr32(h1 +% f1, 19)), 17) *% c1;
+        return h2;
+    }
+
+    // `rotr32(x, 19) * 5 + 0xe6546b64`
+    fn step19(x: u32) u32 {
+        return rotr32(x, 19) *% 5 +% 0xe6546b64;
+    }
+
+    // `x * 5 + 0xe6546b64`
+    fn step19raw(x: u32) u32 {
+        return x *% 5 +% 0xe6546b64;
+    }
+
+    fn loop(m: Mix, str: []u8, at: usize, iters: usize) Mix {
+        if (iters == 0) return m;
+        const b0: u32 = rotr32(fetch32(str, at) *% c1, 17) *% c2;
+        const b1: u32 = fetch32(str, at + 4);
+        const b2: u32 = rotr32(fetch32(str, at + 8) *% c1, 17) *% c2;
+        const b3: u32 = rotr32(fetch32(str, at + 12) *% c1, 17) *% c2;
+        const b4: u32 = fetch32(str, at + 16);
+
+        const h1 = rotr32(m.h ^ b0, 18) *% 5 +% 0xe6546b64;
+        const f1 = rotr32(m.f +% b1, 19) *% c1;
+        const g1 = rotr32(m.g +% b2, 18) *% 5 +% 0xe6546b64;
+        const h2 = rotr32(h1 ^ (b3 +% b1), 19) *% 5 +% 0xe6546b64;
+        const g2 = @byteSwap(g1 ^ b4) *% 5;
+        const h3 = @byteSwap(h2 +% b4 *% 5);
+        const f2 = f1 +% b0;
+        // the three sums rotate: (h, f, g) = (f, g, h)
+        tail return loop(.{ .h = f2, .g = h3, .f = g2 }, str, at + 20, iters - 1);
+    }
+};
+
+pub const CityHash64 = struct {
+    const Self = @This();
+
+    // Some primes between 2^63 and 2^64 for various uses.
+    const k0: u64 = 0xc3a5c85c97cb3127;
+    const k1: u64 = 0xb492b66fbe98f273;
+    const k2: u64 = 0x9ae16a3b2f90404f;
+
+    // Rotate right helper
+    fn rotr64(x: u64, comptime r: u64) u64 {
+        return (x >> r) | (x << (64 - r));
+    }
+
+    fn shiftmix(v: u64) u64 {
+        return v ^ (v >> 47);
+    }
+
+    fn hashLen16(u: u64, v: u64) u64 {
+        return hash128To64(u, v);
+    }
+
+    fn hashLen16Mul(low: u64, high: u64, mul: u64) u64 {
+        const a0: u64 = (low ^ high) *% mul;
+        const a = a0 ^ (a0 >> 47);
+        const b0: u64 = (high ^ a) *% mul;
+        const b = b0 ^ (b0 >> 47);
+        return b *% mul;
+    }
+
+    fn hash128To64(low: u64, high: u64) u64 {
+        return hashLen16Mul(low, high, 0x9ddfea08eb382d69);
+    }
+
+    fn hashLen0To16(str: []u8) u64 {
+        const len: u64 = @as(u64, str.len);
+        if (len >= 8) {
+            const mul: u64 = k2 +% len *% 2;
+            const a: u64 = fetch64(str, 0) +% k2;
+            const b: u64 = fetch64(str, str.len - 8);
+            const c: u64 = rotr64(b, 37) *% mul +% a;
+            const d: u64 = (rotr64(a, 25) +% b) *% mul;
+            return hashLen16Mul(c, d, mul);
+        }
+        if (len >= 4) {
+            const mul: u64 = k2 +% len *% 2;
+            const a: u64 = fetch32(str, 0);
+            return hashLen16Mul(len +% (a << 3), fetch32(str, str.len - 4), mul);
+        }
+        if (len > 0) {
+            const a: u8 = str[0];
+            const b: u8 = str[str.len >> 1];
+            const c: u8 = str[str.len - 1];
+            const y: u32 = @as(u32, a) +% (@as(u32, b) << 8);
+            const z: u32 = @as(u32, @truncate(str.len)) +% (@as(u32, c) << 2);
+            return shiftmix(@as(u64, y) *% k2 ^ @as(u64, z) *% k0) *% k2;
+        }
+        return k2;
+    }
+
+    fn hashLen17To32(str: []u8) u64 {
+        const len: u64 = @as(u64, str.len);
+        const mul: u64 = k2 +% len *% 2;
+        const a: u64 = fetch64(str, 0) *% k1;
+        const b: u64 = fetch64(str, 8);
+        const c: u64 = fetch64(str, str.len - 8) *% mul;
+        const d: u64 = fetch64(str, str.len - 16) *% k2;
+
+        return hashLen16Mul(rotr64(a +% b, 43) +% rotr64(c, 30) +% d, a +% rotr64(b +% k2, 18) +% c, mul);
+    }
+
+    fn hashLen33To64(str: []u8) u64 {
+        const len: u64 = @as(u64, str.len);
+        const mul: u64 = k2 +% len *% 2;
+        const a: u64 = fetch64(str, 0) *% k2;
+        const b: u64 = fetch64(str, 8);
+        const c: u64 = fetch64(str, str.len - 24);
+        const d: u64 = fetch64(str, str.len - 32);
+        const e: u64 = fetch64(str, 16) *% k2;
+        const f: u64 = fetch64(str, 24) *% 9;
+        const g: u64 = fetch64(str, str.len - 8);
+        const h: u64 = fetch64(str, str.len - 16) *% mul;
+
+        const u: u64 = rotr64(a +% g, 43) +% (rotr64(b, 30) +% c) *% 9;
+        const v: u64 = ((a +% g) ^ d) +% f +% 1;
+        const w: u64 = @byteSwap((u +% v) *% mul) +% h;
+        const x: u64 = rotr64(e +% f, 42) +% c;
+        const y: u64 = (@byteSwap((v +% w) *% mul) +% g) *% mul;
+        const z: u64 = e +% f +% c;
+        const a1: u64 = @byteSwap((x +% z) *% mul +% y) +% b;
+        const b1: u64 = shiftmix((z +% a1) *% mul +% d +% h) *% mul;
+        return b1 +% x;
+    }
+
+    const WeakPair = struct {
+        first: u64,
+        second: u64,
+    };
+
+    fn weakHashLen32WithSeedsHelper(w: u64, x: u64, y: u64, z: u64, a: u64, b: u64) WeakPair {
+        const a1: u64 = a +% w;
+        const b1: u64 = rotr64(b +% a1 +% z, 21);
+        const c: u64 = a1;
+        const a2: u64 = a1 +% x +% y;
+        const b2: u64 = b1 +% rotr64(a2, 44);
+        return WeakPair{ .first = a2 +% z, .second = b2 +% c };
+    }
+
+    fn weakHashLen32WithSeeds(str: []u8, at: usize, a: u64, b: u64) WeakPair {
+        return weakHashLen32WithSeedsHelper(
+            fetch64(str, at),
+            fetch64(str, at + 8),
+            fetch64(str, at + 16),
+            fetch64(str, at + 24),
+            a,
+            b,
+        );
+    }
+
+    const Mix = struct { x: u64, y: u64, z: u64, v: WeakPair, w: WeakPair };
+
+    // The main loop over 64-byte chunks: `chunks` of them, starting at `at`.
+    fn loop(m: Mix, str: []u8, at: usize, chunks: usize) Mix {
+        const x1 = rotr64(m.x +% m.y +% m.v.first +% fetch64(str, at + 8), 37) *% k1;
+        const y1 = rotr64(m.y +% m.v.second +% fetch64(str, at + 48), 42) *% k1;
+        const x2 = x1 ^ m.w.second;
+        const y2 = y1 +% (m.v.first +% fetch64(str, at + 40));
+        const z1 = rotr64(m.z +% m.w.first, 33) *% k1;
+        const v = weakHashLen32WithSeeds(str, at, m.v.second *% k1, x2 +% m.w.first);
+        const w = weakHashLen32WithSeeds(str, at + 32, z1 +% m.w.second, y2 +% fetch64(str, at + 16));
+        // x and z swap places
+        const next: Mix = .{ .x = z1, .y = y2, .z = x2, .v = v, .w = w };
+        if (chunks <= 1) return next;
+        tail return loop(next, str, at + 64, chunks - 1);
+    }
+
+    pub fn hash(str: []u8) u64 {
+        if (str.len <= 32) {
+            if (str.len <= 16) {
+                return hashLen0To16(str);
+            } else {
+                return hashLen17To32(str);
+            }
+        } else if (str.len <= 64) {
+            return hashLen33To64(str);
+        }
+
+        const len: u64 = @as(u64, str.len);
+
+        const x: u64 = fetch64(str, str.len - 40);
+        const y: u64 = fetch64(str, str.len - 16) +% fetch64(str, str.len - 56);
+        const z: u64 = hashLen16(fetch64(str, str.len - 48) +% len, fetch64(str, str.len - 24));
+        const v: WeakPair = weakHashLen32WithSeeds(str, str.len - 64, len, z);
+        const w: WeakPair = weakHashLen32WithSeeds(str, str.len - 32, y +% k1, x);
+
+        const x1 = x *% k1 +% fetch64(str, 0);
+        const chunks = ((str.len - 1) & ~@as(usize, 63)) / 64;
+
+        const m = loop(.{ .x = x1, .y = y, .z = z, .v = v, .w = w }, str, 0, chunks);
+        return hashLen16(hashLen16(m.v.first, m.w.first) +% shiftmix(m.y) *% k1 +% m.z, hashLen16(m.v.second, m.w.second) +% m.x);
+    }
+
+    pub fn hashWithSeed(str: []u8, seed: u64) u64 {
+        return Self.hashWithSeeds(str, k2, seed);
+    }
+
+    pub fn hashWithSeeds(str: []u8, seed0: u64, seed1: u64) u64 {
+        return hashLen16(hash(str) -% seed0, seed1);
+    }
+};
+
+fn CityHash32hashIgnoreSeed(str: []u8, seed: u32) u32 {
+    _ = seed;
+    return CityHash32.hash(str);
+}
+
+const verify = @import("verify.gig");
+
+test "cityhash32" {
+    // SMHasher doesn't provide a 32bit version of the algorithm.
+    // The implementation was verified against the Google Abseil version.
+    try std.testing.expectEqual(verify.smhasher(CityHash32hashIgnoreSeed), 0x68254F81);
+}
+
+test "cityhash64" {
+    // This is not compliant with the SMHasher implementation of CityHash64!
+    // The implementation was verified against the Google Abseil version.
+    try std.testing.expectEqual(verify.smhasher(CityHash64.hashWithSeed), 0x5FABC5C5);
+}
+
+test "cityhash at comptime equals cityhash at run time" {
+    const a = "The quick brown fox jumps over the lazy dog";
+    const b = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+    const run_a = CityHash64.hash(a);
+    const run_b = CityHash64.hash(b);
+    try std.testing.expectEqual(comptime CityHash64.hash(a), run_a);
+    try std.testing.expectEqual(comptime CityHash64.hash(b), run_b);
+    try std.testing.expectEqual(comptime CityHash32.hash(a), CityHash32.hash(a));
+    try std.testing.expectEqual(comptime CityHash32.hash(b), CityHash32.hash(b));
+}
