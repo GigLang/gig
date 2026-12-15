@@ -83,11 +83,39 @@ pub fn absorb(
     buf_len: usize,
     b: []u8,
 ) Absorbed(S, N) {
+    return absorbWith(S, N, false, compress, state, buf, buf_len, b);
+}
+
+/// Like `absorb`, for the hashes that treat the last block specially (BLAKE2): a block is compressed only
+/// when more input follows it, so the returned `buf_len` can be `N` and the buffer is never empty once
+/// any input was seen.
+pub fn absorbKeepLast(
+    comptime S: type,
+    comptime N: usize,
+    comptime compress: anytype,
+    state: S,
+    buf: [N]u8,
+    buf_len: usize,
+    b: []u8,
+) Absorbed(S, N) {
+    return absorbWith(S, N, true, compress, state, buf, buf_len, b);
+}
+
+fn absorbWith(
+    comptime S: type,
+    comptime N: usize,
+    comptime keep_last: bool,
+    comptime compress: anytype,
+    state: S,
+    buf: [N]u8,
+    buf_len: usize,
+    b: []u8,
+) Absorbed(S, N) {
     const cell: Scratch(N) = .{ .items = buf };
     return unsafe blk: {
         const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
         const src: [*]raw const u8 = @ptrCast(b.ptr);
-        const r = absorbLoop(S, N, compress, state, p, src, b.len, buf_len, 0);
+        const r = absorbLoop(S, N, keep_last, compress, state, p, src, b.len, buf_len, 0);
         const whole: *raw [N]u8 = @ptrCast(p);
         break :blk .{ .state = r.state, .buf = whole.*, .buf_len = r.len };
     };
@@ -96,6 +124,7 @@ pub fn absorb(
 unsafe fn absorbLoop(
     comptime S: type,
     comptime N: usize,
+    comptime keep_last: bool,
     comptime compress: anytype,
     state: S,
     p: [*]raw u8,
@@ -104,19 +133,23 @@ unsafe fn absorbLoop(
     n: usize,
     off: usize,
 ) ProgressOf(S) {
+    const avail = len - off;
     if (n > 0) {
         const room = N - n;
-        const avail = len - off;
-        const take = if (avail < room) avail else room;
-        copyBytes(p + n, src + off, take, 0);
-        if (take < room) return .{ .state = state, .len = n + take };
-        tail return absorbLoop(S, N, compress, compress(state, p), p, src, len, 0, off + take);
+        const fits = if (keep_last) avail <= room else avail < room;
+        if (fits) {
+            copyBytes(p + n, src + off, avail, 0);
+            return .{ .state = state, .len = n + avail };
+        }
+        copyBytes(p + n, src + off, room, 0);
+        tail return absorbLoop(S, N, keep_last, compress, compress(state, p), p, src, len, 0, off + room);
     }
-    if (len - off >= N) {
-        tail return absorbLoop(S, N, compress, compress(state, src + off), p, src, len, 0, off + N);
+    const direct = if (keep_last) avail > N else avail >= N;
+    if (direct) {
+        tail return absorbLoop(S, N, keep_last, compress, compress(state, src + off), p, src, len, 0, off + N);
     }
-    copyBytes(p, src + off, len - off, 0);
-    return .{ .state = state, .len = len - off };
+    copyBytes(p, src + off, avail, 0);
+    return .{ .state = state, .len = avail };
 }
 
 /// `dst[0..n] = src[0..n]` (the ranges must not overlap).
