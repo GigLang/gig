@@ -17,7 +17,7 @@ Gig enforces compile-time memory safety and data-race freedom through:
 
 Gig is early. The stage-0 compiler is written in Zig and is built by a host Zig 0.17.1 toolchain; `build.zig`, `build.zig.zon`, `src/` and the test harness `test/gig/runner.zig` are the only Zig files in the repository, and they stay until self-hosting (PLAN.md, Phase 9).
 
-A first implementation pass of PLAN.md Phases 0-8 is in place and covered by the 94 end-to-end cases in `test/gig/` (`zig build test-gig -Dno-lib`). See the status table at the top of [PLAN.md](PLAN.md). Known gaps:
+A first implementation pass of PLAN.md Phases 0-8 is in place and covered by the 94 end-to-end cases in `test/gig/` (`zig build test-gig -Dno-lib`). See the status table at the top of [PLAN.md](PLAN.md); [doc/gig-vs-zig.md](doc/gig-vs-zig.md) summarizes how Gig differs from Zig and how it is implemented. Known gaps:
 
 - `with(move s, .{ ... })` rebuilds the struct field by field. Guaranteed in-place storage reuse, stack elimination of implicit regions and the zero-copy IR tests of Phase 6 are future work. Named regions are a chunked arena (`std.lang.Region`) whose first chunk lives in the caller's stack frame.
 - Values are dropped when their binding's scope ends (`pub fn deinit(self: unique T) void`) and `pub const must_consume = true;` types must be consumed. A value that is moved on only some paths is dropped through a runtime drop flag; `if (x) |v|` captures are owned bindings. Captures of `while`/`for`/`switch`/`catch` are not dropped yet, and an aggregate without its own `deinit` does not drop its fields (no drop glue).
