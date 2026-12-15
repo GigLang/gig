@@ -16,8 +16,10 @@ pub const native_is_big = switch (builtin.target.cpu.arch) {
 /// At run time this is one unaligned load; at compile time (where raw pointers do not exist) it is
 /// assembled byte by byte, so the hash functions that use it also work in `comptime` blocks.
 pub fn readLe(comptime T: type, bytes: []u8, offset: usize) T {
-    if (offset + @sizeOf(T) > bytes.len) @panic("readLe: out of bounds");
-    if (@inComptime()) return readLeBytes(T, bytes, offset, 0);
+    // the bytes that hold the value (3 for a `u24`, whose `@sizeOf` is 4)
+    const n = (@typeInfo(T).int.bits + 7) / 8;
+    if (offset + n > bytes.len) @panic("readLe: out of bounds");
+    if (@inComptime() or n != @sizeOf(T)) return readLeBytes(T, bytes, offset, 0);
     const v = unsafe blk: {
         const base: [*]raw const u8 = @ptrCast(bytes.ptr);
         const p: *raw align(1) const T = @ptrCast(base + offset);
@@ -27,7 +29,7 @@ pub fn readLe(comptime T: type, bytes: []u8, offset: usize) T {
 }
 
 fn readLeBytes(comptime T: type, bytes: []u8, offset: usize, comptime i: usize) T {
-    if (i == @sizeOf(T)) return 0;
+    if (i == (@typeInfo(T).int.bits + 7) / 8) return 0;
     return (@as(T, bytes[offset + i]) << (8 * i)) | readLeBytes(T, bytes, offset, i + 1);
 }
 
@@ -73,6 +75,13 @@ unsafe fn copyBytes(dst: [*]raw u8, src: [*]raw const u8, i: usize, len: usize) 
     if (i >= len) return;
     dst[i] = src[i];
     tail return copyBytes(dst, src, i + 1, len);
+}
+
+/// Zero, as a run-time value. A scratch buffer that is written through raw pointers must be initialised from a
+/// run-time value: a compile-time-known initialiser is kept as a constant and the writes are lost (see
+/// "Writing into memory" in doc/stdlib-porting.md). A call is run-time, so `@splat(runtimeZero())` is fine.
+pub fn runtimeZero() u8 {
+    return 0;
 }
 
 /// A heap buffer of `n` bytes holding 0, 1, 2, ..., 255, 0, 1, ... for the tests (Gig has no array element

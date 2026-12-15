@@ -1,0 +1,98 @@
+//! Xoroshiro128+ - https://prng.di.unimi.it/xoroshiro128plus.c
+//!
+//! PRNG. A `unique` value: `next` consumes it and returns the next state with the output. `seed` is `init`.
+
+const std = @import("../std.gig");
+const bits = @import("../hash/bits.gig");
+const Random = @import("../Random.gig");
+const SplitMix64 = @import("SplitMix64.gig");
+const Xoroshiro128 = @This();
+
+s: [2]u64,
+
+/// What `next` returns; `std.Random.fill` builds byte strings out of these.
+pub const Word = u64;
+
+pub fn init(init_s: u64) unique Xoroshiro128 {
+    // Xoroshiro requires 128-bits of seed.
+    const g0 = SplitMix64.init(init_s);
+    const g1, const s0 = g0.next();
+    _, const s1 = g1.next();
+    return .{ .s = .{ s0, s1 } };
+}
+
+// The state after one step.
+fn step(s: [2]u64) [2]u64 {
+    const s1 = s[1] ^ s[0];
+    return .{ bits.rotl(u64, s[0], 55) ^ s1 ^ (s1 << 14), bits.rotl(u64, s1, 36) };
+}
+
+pub fn next(self: unique Xoroshiro128) struct { unique Xoroshiro128, u64 } {
+    const s = self.s;
+    const r = s[0] +% s[1];
+    return .{ with(move self, .{ .s = step(s) }), r };
+}
+
+// The jump polynomial.
+const jump_table = [2]u64{ 0xbeac0467eba5facb, 0xd86b048b86aa9922 };
+
+// Skip 2^64 places ahead in the sequence
+pub fn jump(self: unique Xoroshiro128) unique Xoroshiro128 {
+    const s = jumpLoop(self.s, .{ 0, 0 }, 0);
+    return with(move self, .{ .s = s });
+}
+
+fn jumpLoop(s: [2]u64, acc: [2]u64, k: usize) [2]u64 {
+    if (k >= 128) return acc;
+    const bit = (jump_table[k / 64] >> @intCast(k % 64)) & 1;
+    const next_acc: [2]u64 = if (bit == 1) .{ acc[0] ^ s[0], acc[1] ^ s[1] } else acc;
+    tail return jumpLoop(step(s), next_acc, k + 1);
+}
+
+/// Fills `n` bytes from the engine; see `std.Random.fill`.
+pub const fill = Random.fill;
+
+const rtest = @import("test.gig");
+
+test "sequence" {
+    const r0: unique Xoroshiro128 = .{ .s = .{ 0xaeecf86f7878dd75, 0x01cd153642e72622 } };
+
+    const seq1 = [_]u64{
+        0xb0ba0da5bb600397,
+        0x18a08afde614dccc,
+        0xa2635b956a31b929,
+        0xabe633c971efa045,
+        0x9ac19f9706ca3cac,
+        0xf62b426578c1e3fb,
+    };
+
+    const r1 = try rtest.expectSequence(r0, &seq1, 0);
+
+    const r2 = r1.jump();
+
+    const seq2 = [_]u64{
+        0x95344a13556d3e22,
+        0xb4fb32dafa4d00df,
+        0xb2011d9ccdcfe2dd,
+        0x05679a9b2119b908,
+        0xa860a1da7c9cd8a0,
+        0x658a96efe3f86550,
+    };
+
+    _ = try rtest.expectSequence(r2, &seq2, 0);
+}
+
+test fill {
+    const r: unique Xoroshiro128 = .{ .s = .{ 0xaeecf86f7878dd75, 0x01cd153642e72622 } };
+
+    const seq = [_]u64{
+        0xb0ba0da5bb600397,
+        0x18a08afde614dccc,
+        0xa2635b956a31b929,
+        0xabe633c971efa045,
+        0x9ac19f9706ca3cac,
+        0xf62b426578c1e3fb,
+    };
+
+    try rtest.expectFill64(r, &seq, 0);
+}

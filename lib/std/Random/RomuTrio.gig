@@ -1,0 +1,78 @@
+//! Website: romu-random.org
+//! Reference paper:   http://arxiv.org/abs/2002.11331
+//! Beware: this PRNG is trivially predictable. While fast, it should *never* be used for cryptographic purposes.
+//!
+//! A `unique` value: `next` consumes it and returns the next state with the output. `seed` is `init`.
+
+const std = @import("../std.gig");
+const bits = @import("../hash/bits.gig");
+const Random = @import("../Random.gig");
+const SplitMix64 = @import("SplitMix64.gig");
+const RomuTrio = @This();
+
+x_state: u64,
+y_state: u64,
+z_state: u64, // set to nonzero seed
+
+/// What `next` returns; `std.Random.fill` builds byte strings out of these.
+pub const Word = u64;
+
+pub fn init(init_s: u64) unique RomuTrio {
+    // RomuTrio requires 192-bits of seed.
+    const g0 = SplitMix64.init(init_s);
+    const g1, const x = g0.next();
+    const g2, const y = g1.next();
+    _, const z = g2.next();
+    return .{ .x_state = x, .y_state = y, .z_state = z };
+}
+
+pub fn next(self: unique RomuTrio) struct { unique RomuTrio, u64 } {
+    const xp = self.x_state;
+    const yp = self.y_state;
+    const zp = self.z_state;
+    const x = 15241094284759029579 *% zp;
+    const y = bits.rotl(u64, yp -% xp, 12);
+    const z = bits.rotl(u64, zp -% yp, 44);
+    return .{ with(move self, .{ .x_state = x, .y_state = y, .z_state = z }), xp };
+}
+
+/// A generator whose state is the 24 bytes of `buf`, as three little-endian integers.
+pub fn seedWithBuf(buf: [24]u8) unique RomuTrio {
+    return .{ .x_state = bits.readLe(u64, &buf, 0), .y_state = bits.readLe(u64, &buf, 8), .z_state = bits.readLe(u64, &buf, 16) };
+}
+
+/// Fills `n` bytes from the engine; see `std.Random.fill`.
+pub const fill = Random.fill;
+
+const rtest = @import("test.gig");
+
+const test_sequence = [_]u64{
+    16294208416658607535,
+    13964609475759908645,
+    4703697494102998476,
+    3425221541186733346,
+    2285772463536419399,
+    9454187757529463048,
+    13695907680080547496,
+    8328236714879408626,
+    12323357569716880909,
+    12375466223337721820,
+};
+
+test "sequence" {
+    // Unfortunately there does not seem to be an official test sequence.
+    _ = try rtest.expectSequence(RomuTrio.init(0), &test_sequence, 0);
+}
+
+test fill {
+    // Unfortunately there does not seem to be an official test sequence.
+    try rtest.expectFill64(RomuTrio.init(0), &test_sequence, 0);
+}
+
+test "buf seeding test" {
+    const buf0: [24]u8 = @bitCast([3]u64{ 16294208416658607535, 13964609475759908645, 4703697494102998476 });
+    const r = RomuTrio.seedWithBuf(buf0);
+    try std.testing.expect(r.x_state == 16294208416658607535);
+    try std.testing.expect(r.y_state == 13964609475759908645);
+    try std.testing.expect(r.z_state == 4703697494102998476);
+}
