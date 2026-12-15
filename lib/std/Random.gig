@@ -1,0 +1,512 @@
+//! The engines provided here should be initialized from an external source.
+//! Be sure to use a CSPRNG when required, otherwise using a normal PRNG will
+//! be faster and use substantially less stack space.
+//!
+//! How this differs from Zig's `std.Random`, which is a pointer to a generator plus a `fill` function that
+//! mutates it: Gig has no mutable pointers, so an engine is a `unique` value that is consumed and returned.
+//! An engine type provides
+//!
+//!   * `Word`: the integer type that `next` returns (`u64`, or `u32` for `Pcg`);
+//!   * `next(self: unique E) struct { unique E, Word }`: the engine in its next state and the output.
+//!
+//! (An engine that produces bytes directly, not words, can provide `fillBytes(self: unique E, comptime n: usize)
+//! struct { unique E, [n]u8 }` instead.)  Every function below takes the engine as its first argument,
+//! `rng: anytype`, and returns the engine in its new state together with the result:
+//!
+//! ```
+//! const rng = Random.DefaultPrng.init(42);
+//! const rng1, const roll = Random.intRangeAtMost(rng, u8, 1, 6);
+//! const rng2, const coin = Random.boolean(rng1);
+//! ```
+//!
+//! The engines and the sequences they produce are those of Zig. Not ported: the `Random` interface struct
+//! (`ptr` and `fillFn`; nothing here needs a type-erased generator), `IoSource`, `ChaCha` and `Ascon` (they
+//! need `std.crypto`), and `floatNorm`/`floatExp`/`ziggurat` (they need `@exp` and `@log`).
+
+const std = @import("std.gig");
+const bits = @import("hash/bits.gig");
+const assert = std.debug.assert;
+
+/// Fast unbiased random numbers.
+pub const DefaultPrng = Xoshiro256;
+
+pub const Isaac64 = @import("Random/Isaac64.gig");
+pub const Pcg = @import("Random/Pcg.gig");
+pub const Xoroshiro128 = @import("Random/Xoroshiro128.gig");
+pub const Xoshiro256 = @import("Random/Xoshiro256.gig");
+pub const Sfc64 = @import("Random/Sfc64.gig");
+pub const RomuTrio = @import("Random/RomuTrio.gig");
+pub const SplitMix64 = @import("Random/SplitMix64.gig");
+pub const lcg = @import("Random/lcg.gig");
+
+fn Result(comptime R: type, comptime T: type) type {
+    return struct { R, T };
+}
+
+fn Scratch(comptime N: usize) type {
+    return struct { items: [N]u8 };
+}
+
+/// Read `n` random bytes. The bytes of an engine whose `next` returns words are the words' bytes, least
+/// significant first; the last word is cut where the bytes run out, like Zig's `fill` does ("cuts the stream").
+pub fn fill(rng: anytype, comptime n: usize) struct { @TypeOf(rng), [n]u8 } {
+    if (@hasDecl(@TypeOf(rng), "fillBytes")) return rng.fillBytes(n);
+    return fillFromWords(rng, n);
+}
+
+fn fillFromWords(rng: anytype, comptime n: usize) struct { @TypeOf(rng), [n]u8 } {
+    if (n == 0) return .{ rng, .{} };
+    const cell: Scratch(n) = .{ .items = @splat(bits.runtimeZero()) };
+    return unsafe blk: {
+        const out: [*]raw u8 = @ptrCast(@constCast(&cell.items));
+        const g = fillWords(rng, out, 0, n);
+        const whole: *raw [n]u8 = @ptrCast(out);
+        break :blk .{ g, whole.* };
+    };
+}
+
+unsafe fn fillWords(rng: anytype, out: [*]raw u8, i: usize, comptime n: usize) @TypeOf(rng) {
+    if (i >= n) return rng;
+    const g, const word = rng.next();
+    const word_bytes = @sizeOf(@TypeOf(word));
+    inline for (0..word_bytes) |j| {
+        if (i + j < n) out[i + j] = @truncate(word >> (8 * j));
+    }
+    tail return fillWords(g, out, i + word_bytes, n);
+}
+
+/// Read random bytes into `buf` until it is full. `buf` is an owned buffer: it is consumed and returned.
+pub fn fillOwned(rng: anytype, buf: unique std.mem.OwnedSlice(u8)) struct { @TypeOf(rng), unique std.mem.OwnedSlice(u8) } {
+    return fillOwnedFrom(rng, buf, 0);
+}
+
+fn fillOwnedFrom(rng: anytype, buf: unique std.mem.OwnedSlice(u8), i: usize) struct { @TypeOf(rng), unique std.mem.OwnedSlice(u8) } {
+    if (i >= buf.len) return .{ rng, move buf };
+    const chunk = if (buf.len - i >= 8) 8 else buf.len - i;
+    const g, const bytes8 = fill(rng, 8);
+    tail return fillOwnedFrom(g, setBytes(buf, bytes8, i, chunk, 0), i + chunk);
+}
+
+fn setBytes(buf: unique std.mem.OwnedSlice(u8), src: [8]u8, at: usize, n: usize, j: usize) unique std.mem.OwnedSlice(u8) {
+    if (j >= n) return move buf;
+    tail return setBytes(buf.set(at + j, src[j]), src, at, n, j + 1);
+}
+
+/// `N` random bytes. (Zig's `bytes(buf)` is `fillOwned` for a heap buffer; this is the array form.)
+pub fn bytes(rng: anytype, comptime n: usize) struct { @TypeOf(rng), [n]u8 } {
+    return fill(rng, n);
+}
+
+/// `N` random values of the integer type `E`, filled from the bytes of the engine as Zig's
+/// `array(E, N)` does (the memory of the array is filled).
+pub fn array(rng: anytype, comptime E: type, comptime N: usize) struct { @TypeOf(rng), [N]E } {
+    const g, const data = fill(rng, N * @sizeOf(E));
+    return .{ g, @as([N]E, @bitCast(data)) };
+}
+
+pub fn boolean(rng: anytype) struct { @TypeOf(rng), bool } {
+    const g, const v = int(rng, u1);
+    return .{ g, v != 0 };
+}
+
+/// Returns a random value from an enum, evenly distributed.
+///
+/// Note that this will not yield consistent results across all targets
+/// due to dependence on the representation of `usize` as an index.
+/// See `enumValueWithIndex` for further commentary.
+pub fn enumValue(rng: anytype, comptime EnumType: type) struct { @TypeOf(rng), EnumType } {
+    return enumValueWithIndex(rng, EnumType, usize);
+}
+
+/// Returns a random value from an enum, evenly distributed.
+///
+/// An index into an array of all named values is generated using the
+/// specified `Index` type to determine the return value.
+/// This allows for results to be independent of `usize` representation.
+///
+/// Prefer `enumValue` if this isn't important.
+///
+/// See `uintLessThan`, which this function uses in most cases,
+/// for commentary on the runtime of this function.
+pub fn enumValueWithIndex(rng: anytype, comptime EnumType: type, comptime Index: type) struct { @TypeOf(rng), EnumType } {
+    comptime assert(@typeInfo(EnumType) == .@"enum");
+
+    // We won't use int -> enum casting because enum elements can have
+    //  arbitrary values.  Instead we'll randomly pick one of the type's values.
+    const names = @typeInfo(EnumType).@"enum".field_names;
+    comptime assert(names.len > 0); // can't return anything
+    comptime assert(std.math.maxInt(Index) >= names.len - 1); // can't access all values
+    if (names.len == 1) return .{ rng, @field(EnumType, names[0]) };
+
+    const g, const index = if (comptime names.len - 1 == std.math.maxInt(Index))
+        int(rng, Index)
+    else
+        uintLessThan(rng, Index, names.len);
+
+    return .{ g, enumValueAt(EnumType, @as(usize, @intCast(index))) };
+}
+
+fn enumValueAt(comptime EnumType: type, index: usize) EnumType {
+    const names = @typeInfo(EnumType).@"enum".field_names;
+    inline for (names, 0..) |name, i| {
+        if (i == index) return @field(EnumType, name);
+    }
+    unreachable;
+}
+
+/// Returns a random int `i` such that `minInt(T) <= i <= maxInt(T)`.
+/// `i` is evenly distributed.
+pub fn int(rng: anytype, comptime T: type) struct { @TypeOf(rng), T } {
+    const n = @typeInfo(T).int.bits;
+    const ceil_bytes = (n + 7) / 8;
+    if (ceil_bytes == 0) {
+        const g, _ = fill(rng, 0);
+        return .{ g, 0 };
+    }
+    const UnsignedT = @Int(.unsigned, n);
+    const ByteAlignedT = @Int(.unsigned, ceil_bytes * 8);
+
+    const g, const rand_bytes = fill(rng, ceil_bytes);
+
+    // use LE instead of native endian for better portability maybe?
+    // TODO: endian portability is pointless if the underlying prng isn't endian portable.
+    // TODO: document the endian portability of this library.
+    const byte_aligned_result = bits.readLe(ByteAlignedT, &rand_bytes, 0);
+    const unsigned_result: UnsignedT = @truncate(byte_aligned_result);
+    return .{ g, @bitCast(unsigned_result) };
+}
+
+fn MulWide(comptime T: type) type {
+    return @Int(.unsigned, 2 * @typeInfo(T).int.bits);
+}
+
+fn mulWide(comptime T: type, a: T, b: T) MulWide(T) {
+    return @as(MulWide(T), a) * @as(MulWide(T), b);
+}
+
+/// Constant-time implementation off `uintLessThan`.
+/// The results of this function may be biased.
+pub fn uintLessThanBiased(rng: anytype, comptime T: type, less_than: T) struct { @TypeOf(rng), T } {
+    comptime assert(@typeInfo(T).int.signedness == .unsigned);
+    assert(0 < less_than);
+    const g, const x = int(rng, T);
+    return .{ g, limitRangeBiased(T, x, less_than) };
+}
+
+/// Returns an evenly distributed random unsigned integer `0 <= i < less_than`.
+/// This function assumes that the underlying engine produces evenly distributed values.
+/// Within this assumption, the runtime of this function is exponentially distributed.
+/// If the engine were backed by a true random generator,
+/// the runtime of this function would technically be unbounded.
+/// However, if the engine is any evenly distributed pseudo random number generator,
+/// this function is guaranteed to return.
+/// If you need deterministic runtime bounds, use `uintLessThanBiased`.
+///
+/// `T` is at most 64 bits wide (the 128-bit product of a 128-bit `T` needs 256-bit multiplication).
+pub fn uintLessThan(rng: anytype, comptime T: type, less_than: T) struct { @TypeOf(rng), T } {
+    comptime assert(@typeInfo(T).int.signedness == .unsigned);
+    const n = @typeInfo(T).int.bits;
+    assert(0 < less_than);
+
+    // adapted from:
+    //   http://www.pcg-random.org/posts/bounded-rands.html
+    //   "Lemire's (with an extra tweak from me)"
+    const g, const x = int(rng, T);
+    const m = mulWide(T, x, less_than);
+    const l: T = @truncate(m);
+    if (l < less_than) {
+        const t0 = -%less_than;
+        const t1 = if (t0 >= less_than) t0 - less_than else t0;
+        const t = if (t0 >= less_than and t1 >= less_than) t1 % less_than else t1;
+        const g2, const m2 = lemireLoop(g, T, less_than, t, m);
+        return .{ g2, @intCast(m2 >> n) };
+    }
+    return .{ g, @intCast(m >> n) };
+}
+
+fn lemireLoop(rng: anytype, comptime T: type, less_than: T, t: T, m: MulWide(T)) struct { @TypeOf(rng), MulWide(T) } {
+    const l: T = @truncate(m);
+    if (!(l < t)) return .{ rng, m };
+    const g, const x = int(rng, T);
+    tail return lemireLoop(g, T, less_than, t, mulWide(T, x, less_than));
+}
+
+/// Constant-time implementation off `uintAtMost`.
+/// The results of this function may be biased.
+pub fn uintAtMostBiased(rng: anytype, comptime T: type, at_most: T) struct { @TypeOf(rng), T } {
+    assert(@typeInfo(T).int.signedness == .unsigned);
+    if (at_most == std.math.maxInt(T)) {
+        // have the full range
+        return int(rng, T);
+    }
+    return uintLessThanBiased(rng, T, at_most + 1);
+}
+
+/// Returns an evenly distributed random unsigned integer `0 <= i <= at_most`.
+/// See `uintLessThan`, which this function uses in most cases,
+/// for commentary on the runtime of this function.
+pub fn uintAtMost(rng: anytype, comptime T: type, at_most: T) struct { @TypeOf(rng), T } {
+    assert(@typeInfo(T).int.signedness == .unsigned);
+    if (at_most == std.math.maxInt(T)) {
+        // have the full range
+        return int(rng, T);
+    }
+    return uintLessThan(rng, T, at_most + 1);
+}
+
+/// Constant-time implementation off `intRangeLessThan`.
+/// The results of this function may be biased.
+pub fn intRangeLessThanBiased(rng: anytype, comptime T: type, at_least: T, less_than: T) struct { @TypeOf(rng), T } {
+    assert(at_least < less_than);
+    const info = @typeInfo(T).int;
+    if (info.signedness == .signed) {
+        // Two's complement makes this math pretty easy.
+        const UnsignedT = @Int(.unsigned, info.bits);
+        const lo: UnsignedT = @bitCast(at_least);
+        const hi: UnsignedT = @bitCast(less_than);
+        const g, const r = uintLessThanBiased(rng, UnsignedT, hi -% lo);
+        return .{ g, @bitCast(lo +% r) };
+    } else {
+        // The signed implementation would work fine, but we can use stricter arithmetic operators here.
+        const g, const r = uintLessThanBiased(rng, T, less_than - at_least);
+        return .{ g, at_least + r };
+    }
+}
+
+/// Returns an evenly distributed random integer `at_least <= i < less_than`.
+/// See `uintLessThan`, which this function uses in most cases,
+/// for commentary on the runtime of this function.
+pub fn intRangeLessThan(rng: anytype, comptime T: type, at_least: T, less_than: T) struct { @TypeOf(rng), T } {
+    assert(at_least < less_than);
+    const info = @typeInfo(T).int;
+    if (info.signedness == .signed) {
+        // Two's complement makes this math pretty easy.
+        const UnsignedT = @Int(.unsigned, info.bits);
+        const lo: UnsignedT = @bitCast(at_least);
+        const hi: UnsignedT = @bitCast(less_than);
+        const g, const r = uintLessThan(rng, UnsignedT, hi -% lo);
+        return .{ g, @bitCast(lo +% r) };
+    } else {
+        // The signed implementation would work fine, but we can use stricter arithmetic operators here.
+        const g, const r = uintLessThan(rng, T, less_than - at_least);
+        return .{ g, at_least + r };
+    }
+}
+
+/// Constant-time implementation off `intRangeAtMostBiased`.
+/// The results of this function may be biased.
+pub fn intRangeAtMostBiased(rng: anytype, comptime T: type, at_least: T, at_most: T) struct { @TypeOf(rng), T } {
+    assert(at_least <= at_most);
+    const info = @typeInfo(T).int;
+    if (info.signedness == .signed) {
+        // Two's complement makes this math pretty easy.
+        const UnsignedT = @Int(.unsigned, info.bits);
+        const lo: UnsignedT = @bitCast(at_least);
+        const hi: UnsignedT = @bitCast(at_most);
+        const g, const r = uintAtMostBiased(rng, UnsignedT, hi -% lo);
+        return .{ g, @bitCast(lo +% r) };
+    } else {
+        // The signed implementation would work fine, but we can use stricter arithmetic operators here.
+        const g, const r = uintAtMostBiased(rng, T, at_most - at_least);
+        return .{ g, at_least + r };
+    }
+}
+
+/// Returns an evenly distributed random integer `at_least <= i <= at_most`.
+/// See `uintLessThan`, which this function uses in most cases,
+/// for commentary on the runtime of this function.
+pub fn intRangeAtMost(rng: anytype, comptime T: type, at_least: T, at_most: T) struct { @TypeOf(rng), T } {
+    assert(at_least <= at_most);
+    const info = @typeInfo(T).int;
+    if (info.signedness == .signed) {
+        // Two's complement makes this math pretty easy.
+        const UnsignedT = @Int(.unsigned, info.bits);
+        const lo: UnsignedT = @bitCast(at_least);
+        const hi: UnsignedT = @bitCast(at_most);
+        const g, const r = uintAtMost(rng, UnsignedT, hi -% lo);
+        return .{ g, @bitCast(lo +% r) };
+    } else {
+        // The signed implementation would work fine, but we can use stricter arithmetic operators here.
+        const g, const r = uintAtMost(rng, T, at_most - at_least);
+        return .{ g, at_least + r };
+    }
+}
+
+/// Return a floating point value evenly distributed in the range [0, 1).
+pub fn float(rng: anytype, comptime T: type) struct { @TypeOf(rng), T } {
+    // Generate a uniformly random value for the mantissa.
+    // Then generate an exponentially biased random value for the exponent.
+    // This covers every possible value in the range.
+    switch (T) {
+        f32 => {
+            // Use 23 random bits for the mantissa, and the rest for the exponent.
+            // If all 41 bits are zero, generate additional random bits, until a
+            // set bit is found, or 126 bits have been generated.
+            const g0, const rand = int(rng, u64);
+            const lz0: u64 = @clz(rand);
+            const g, const rand_lz = if (lz0 >= 41) blk: {
+                const g1, const rand2 = int(g0, u64);
+                const lz1: u64 = 41 + @as(u64, @clz(rand2));
+                if (lz1 == 41 + 64) {
+                    // It is astronomically unlikely to reach this point.
+                    const g2, const rand3 = int(g1, u32);
+                    break :blk .{ g2, lz1 + @as(u64, @clz(rand3 | 0x7FF)) };
+                }
+                break :blk .{ g1, lz1 };
+            } else .{ g0, lz0 };
+            const mantissa: u23 = @truncate(rand);
+            const exponent = @as(u32, @intCast(126 - rand_lz)) << 23;
+            return .{ g, @bitCast(exponent | mantissa) };
+        },
+        f64 => {
+            // Use 52 random bits for the mantissa, and the rest for the exponent.
+            // If all 12 bits are zero, generate additional random bits, until a
+            // set bit is found, or 1022 bits have been generated.
+            const g0, const rand = int(rng, u64);
+            const lz0: u64 = @clz(rand);
+            const g, const rand_lz = if (lz0 >= 12) float64Zeros(g0, 12) else .{ g0, lz0 };
+            const mantissa = rand & 0xFFFFFFFFFFFFF;
+            const exponent = (1022 - rand_lz) << 52;
+            return .{ g, @bitCast(exponent | mantissa) };
+        },
+        else => @compileError("unknown floating point type"),
+    }
+}
+
+// It is astronomically unlikely for this loop to execute more than once.
+fn float64Zeros(rng: anytype, rand_lz: u64) struct { @TypeOf(rng), u64 } {
+    const g, const rand = int(rng, u64);
+    const addl_rand_lz: u64 = @clz(rand);
+    const total = rand_lz + addl_rand_lz;
+    if (addl_rand_lz != 64) return .{ g, total };
+    if (total >= 1022) return .{ g, 1022 };
+    tail return float64Zeros(g, total);
+}
+
+fn floatEps(comptime T: type) T {
+    return switch (T) {
+        f32 => 0x1p-23,
+        f64 => 0x1p-52,
+        else => @compileError("unknown floating point type"),
+    };
+}
+
+/// Shuffle a buffer into a random order. The buffer is consumed and returned.
+///
+/// Note that this will not yield consistent results across all targets
+/// due to dependence on the representation of `usize` as an index.
+/// See `shuffleWithIndex` for further commentary.
+pub fn shuffle(rng: anytype, comptime T: type, buf: unique std.mem.OwnedSlice(T)) struct { @TypeOf(rng), unique std.mem.OwnedSlice(T) } {
+    return shuffleWithIndex(rng, T, buf, usize);
+}
+
+/// Shuffle a buffer into a random order, using an index of a
+/// specified type to maintain distribution across targets.
+/// Asserts the index type can represent `buf.len`.
+///
+/// Indexes into the buffer are generated using the specified `Index`
+/// type, which determines distribution properties. This allows for
+/// results to be independent of `usize` representation.
+///
+/// Prefer `shuffle` if this isn't important.
+///
+/// See `intRangeLessThan`, which this function uses,
+/// for commentary on the runtime of this function.
+pub fn shuffleWithIndex(rng: anytype, comptime T: type, buf: unique std.mem.OwnedSlice(T), comptime Index: type) struct { @TypeOf(rng), unique std.mem.OwnedSlice(T) } {
+    const MinInt = MinArrayIndex(Index);
+    if (buf.len < 2) {
+        return .{ rng, move buf };
+    }
+
+    // `i <= j < max <= maxInt(MinInt)`
+    const max: MinInt = @intCast(buf.len);
+    return shuffleFrom(rng, T, buf, Index, MinInt, 0, max);
+}
+
+fn shuffleFrom(rng: anytype, comptime T: type, buf: unique std.mem.OwnedSlice(T), comptime Index: type, comptime MinInt: type, i: MinInt, max: MinInt) struct { @TypeOf(rng), unique std.mem.OwnedSlice(T) } {
+    if (i >= max - 1) return .{ rng, move buf };
+    const g, const jj = intRangeLessThan(rng, Index, i, max);
+    const j: MinInt = @intCast(jj);
+    // swap `buf[i]` and `buf[j]`
+    const bi = buf.get(i);
+    const bj = buf.get(j);
+    tail return shuffleFrom(g, T, buf.set(i, bj).set(j, bi), Index, MinInt, i + 1, max);
+}
+
+/// Randomly selects an index into `proportions`, where the likelihood of each
+/// index is weighted by that proportion.
+/// It is more likely for the index of the last proportion to be returned
+/// than the index of the first proportion in the slice, and vice versa.
+///
+/// This is useful for selecting an item from a slice where weights are not equal.
+/// `T` must be a numeric type capable of holding the sum of `proportions`.
+pub fn weightedIndex(rng: anytype, comptime T: type, proportions: []T) struct { @TypeOf(rng), usize } {
+    // This implementation works by summing the proportions and picking a
+    // random point in [0, sum).  We then loop over the proportions,
+    // accumulating until our accumulator is greater than the random point.
+
+    const sum = sumFrom(T, proportions, 0, 0);
+
+    const g, const point = switch (@typeInfo(T)) {
+        .int => |int_info| switch (int_info.signedness) {
+            .signed => intRangeLessThan(rng, T, 0, sum),
+            .unsigned => uintLessThan(rng, T, sum),
+        },
+        // take care that imprecision doesn't lead to a value slightly greater than sum
+        .float => blk: {
+            const g1, const f = float(rng, T);
+            break :blk .{ g1, @min(f * sum, sum - floatEps(T)) };
+        },
+        else => @compileError("weightedIndex does not support proportions of type " ++
+            @typeName(T)),
+    };
+
+    assert(point < sum);
+
+    return .{ g, pickIndex(T, proportions, point, 0, 0) };
+}
+
+fn sumFrom(comptime T: type, proportions: []T, i: usize, acc: T) T {
+    if (i >= proportions.len) return acc;
+    tail return sumFrom(T, proportions, i + 1, acc + proportions[i]);
+}
+
+fn pickIndex(comptime T: type, proportions: []T, point: T, i: usize, accumulator: T) usize {
+    if (i >= proportions.len) unreachable;
+    const acc = accumulator + proportions[i];
+    if (point < acc) return i;
+    tail return pickIndex(T, proportions, point, i + 1, acc);
+}
+
+/// Convert a random integer 0 <= random_int <= maxValue(T),
+/// into an integer 0 <= result < less_than.
+/// This function introduces a minor bias.
+pub fn limitRangeBiased(comptime T: type, random_int: T, less_than: T) T {
+    comptime assert(@typeInfo(T).int.signedness == .unsigned);
+    const n = @typeInfo(T).int.bits;
+
+    // adapted from:
+    //   http://www.pcg-random.org/posts/bounded-rands.html
+    //   "Integer Multiplication (Biased)"
+    const m = mulWide(T, random_int, less_than);
+    return @intCast(m >> n);
+}
+
+/// Returns the smallest of `Index` and `usize`.
+fn MinArrayIndex(comptime Index: type) type {
+    const index_info = @typeInfo(Index).int;
+    assert(index_info.signedness == .unsigned);
+    return if (index_info.bits >= @typeInfo(usize).int.bits) usize else Index;
+}
+
+test {
+    _ = @import("Random/test.gig");
+    _ = Isaac64;
+    _ = Pcg;
+    _ = Xoroshiro128;
+    _ = Xoshiro256;
+    _ = Sfc64;
+    _ = RomuTrio;
+    _ = SplitMix64;
+    _ = lcg;
+}

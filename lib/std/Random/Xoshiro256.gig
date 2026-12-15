@@ -1,0 +1,108 @@
+//! Xoshiro256++ - https://prng.di.unimi.it/xoshiro256plusplus.c
+//!
+//! PRNG. A `unique` value: `next` consumes it and returns the next state with the output. `seed` is `init`.
+
+const std = @import("../std.gig");
+const bits = @import("../hash/bits.gig");
+const Random = @import("../Random.gig");
+const SplitMix64 = @import("SplitMix64.gig");
+const Xoshiro256 = @This();
+
+s: [4]u64,
+
+/// What `next` returns; `std.Random.fill` builds byte strings out of these.
+pub const Word = u64;
+
+pub fn init(init_s: u64) unique Xoshiro256 {
+    // Xoshiro requires 256-bits of seed.
+    const g0 = SplitMix64.init(init_s);
+    const g1, const s0 = g0.next();
+    const g2, const s1 = g1.next();
+    const g3, const s2 = g2.next();
+    _, const s3 = g3.next();
+    return .{ .s = .{ s0, s1, s2, s3 } };
+}
+
+// The state after one step.
+fn step(s: [4]u64) [4]u64 {
+    const t = s[1] << 17;
+
+    const s2a = s[2] ^ s[0];
+    const s3a = s[3] ^ s[1];
+    const s1a = s[1] ^ s2a;
+    const s0a = s[0] ^ s3a;
+    const s2b = s2a ^ t;
+    const s3b = bits.rotl(u64, s3a, 45);
+    return .{ s0a, s1a, s2b, s3b };
+}
+
+pub fn next(self: unique Xoshiro256) struct { unique Xoshiro256, u64 } {
+    const s = self.s;
+    const r = bits.rotl(u64, s[0] +% s[3], 23) +% s[0];
+    return .{ with(move self, .{ .s = step(s) }), r };
+}
+
+// Skip 2^128 places ahead in the sequence
+pub fn jump(self: unique Xoshiro256) unique Xoshiro256 {
+    const s = jumpLoop(self.s, .{ 0, 0, 0, 0 }, 0);
+    return with(move self, .{ .s = s });
+}
+
+// The jump polynomial, least significant word first.
+const jump_table = [4]u64{ 0x180ec6d33cfd0aba, 0xd5a61266f0c9392c, 0xa9582618e03fc9aa, 0x39abdc4529b1661c };
+
+fn jumpLoop(s: [4]u64, acc: [4]u64, k: usize) [4]u64 {
+    if (k >= 256) return acc;
+    const bit = (jump_table[k / 64] >> @intCast(k % 64)) & 1;
+    const next_acc: [4]u64 = if (bit == 1)
+        .{ acc[0] ^ s[0], acc[1] ^ s[1], acc[2] ^ s[2], acc[3] ^ s[3] }
+    else
+        acc;
+    tail return jumpLoop(step(s), next_acc, k + 1);
+}
+
+/// Fills `n` bytes from the engine; see `std.Random.fill`.
+pub const fill = Random.fill;
+
+const rtest = @import("test.gig");
+
+test "sequence" {
+    const r0 = Xoshiro256.init(0);
+
+    const seq1 = [_]u64{
+        0x53175d61490b23df,
+        0x61da6f3dc380d507,
+        0x5c0fdf91ec9a7bfc,
+        0x02eebf8c3bbe5e1a,
+        0x7eca04ebaf4a5eea,
+        0x0543c37757f08d9a,
+    };
+
+    const r1 = try rtest.expectSequence(r0, &seq1, 0);
+
+    const r2 = r1.jump();
+
+    const seq2 = [_]u64{
+        0xae1db5c5e27807be,
+        0xb584c6a7fd8709fe,
+        0xc46a0ee9330fb6e,
+        0xdc0c9606f49ed76e,
+        0x1f5bb6540f6651fb,
+        0x72fa2ca734601488,
+    };
+
+    _ = try rtest.expectSequence(r2, &seq2, 0);
+}
+
+test fill {
+    const seq = [_]u64{
+        0x53175d61490b23df,
+        0x61da6f3dc380d507,
+        0x5c0fdf91ec9a7bfc,
+        0x02eebf8c3bbe5e1a,
+        0x7eca04ebaf4a5eea,
+        0x0543c37757f08d9a,
+    };
+
+    try rtest.expectFill64(Xoshiro256.init(0), &seq, 0);
+}

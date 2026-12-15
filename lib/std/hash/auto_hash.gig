@@ -1,0 +1,410 @@
+//! Generic hashing of values: `autoHash(hasher, key)` feeds the bytes of `key` to any hasher.
+//!
+//! A hasher here is a `unique` value with `update(self: unique H, bytes: []u8) unique H` (all of `std.hash`'s
+//! hashers are). Zig's functions mutate the hasher they are given (`autoHash(&hasher, key)`); these consume it and
+//! return the next one: `const h = autoHash(Wyhash.init(0), key);` and then `h.final()`.
+
+const std = @import("../std.gig");
+const bits = @import("bits.gig");
+const assert = std.debug.assert;
+
+/// Describes how pointer types should be hashed.
+pub const HashStrategy = enum {
+    /// Do not follow pointers, only hash their value.
+    Shallow,
+
+    /// Follow pointers, hash the pointee content.
+    /// Only dereferences one level, ie. it is changed into .Shallow when a
+    /// pointer type is encountered.
+    Deep,
+
+    /// Follow pointers, hash the pointee content.
+    /// Dereferences all pointers encountered.
+    /// Assumes no cycle.
+    DeepRecursive,
+};
+
+// The address of a pointer, as an integer (the one `unsafe` step of hashing a pointer by value).
+fn addressOf(pointer: anytype) usize {
+    return unsafe blk: {
+        break :blk @intFromPtr(pointer);
+    };
+}
+
+// The value a one-item pointer points to. Following a raw pointer is `unsafe`: it is the caller's promise that the
+// pointer is valid (for borrows `&T` it is always safe).
+fn pointee(key: anytype) @typeInfo(@TypeOf(key)).pointer.child {
+    if (@typeInfo(@TypeOf(key)).pointer.attrs.is_raw) {
+        return unsafe blk: {
+            break :blk key.*;
+        };
+    }
+    return key.*;
+}
+
+/// Helper function to hash a pointer and mutate the strategy if needed.
+pub fn hashPointer(hasher: anytype, key: anytype, comptime strat: HashStrategy) @TypeOf(hasher) {
+    const info = @typeInfo(@TypeOf(key));
+
+    switch (info.pointer.size) {
+        .one => switch (strat) {
+            .Shallow => return hash(hasher, addressOf(key), .Shallow),
+            .Deep => return hash(hasher, pointee(key), .Shallow),
+            .DeepRecursive => return hash(hasher, pointee(key), .DeepRecursive),
+        },
+
+        .slice => {
+            const hashed = switch (strat) {
+                .Shallow => hashPointer(hasher, key.ptr, .Shallow),
+                .Deep => hashArray(hasher, key, .Shallow),
+                .DeepRecursive => hashArray(hasher, key, .DeepRecursive),
+            };
+            return hash(hashed, key.len, .Shallow);
+        },
+
+        .many,
+        .c,
+        => switch (strat) {
+            .Shallow => return hash(hasher, addressOf(key), .Shallow),
+            else => @compileError(
+                \\ unknown-length pointers and C pointers cannot be hashed deeply.
+                \\ Consider providing your own hash function.
+            ),
+        },
+    }
+}
+
+/// Helper function to hash a set of contiguous objects, from an array or slice.
+pub fn hashArray(hasher: anytype, key: anytype, comptime strat: HashStrategy) @TypeOf(hasher) {
+    return hashArrayFrom(hasher, key, strat, 0);
+}
+
+fn hashArrayFrom(hasher: anytype, key: anytype, comptime strat: HashStrategy, i: usize) @TypeOf(hasher) {
+    if (i >= key.len) return hasher;
+    tail return hashArrayFrom(hash(hasher, key[i], strat), key, strat, i + 1);
+}
+
+// The bytes of an unsigned integer that holds `bits` bits, least significant first: only the bytes that hold
+// part of the value (3 for a `u24`, 1 for a `u3`).
+fn hashUnsigned(hasher: anytype, key: anytype) @TypeOf(hasher) {
+    const Key = @TypeOf(key);
+    const n = @typeInfo(Key).int.bits;
+    if (n == 0) return hasher;
+    const byte_size = (n + 7) / 8;
+    const Wide = @Int(.unsigned, byte_size * 8);
+    const wide: Wide = key;
+    const bytes: [byte_size]u8 = @bitCast(if (bits.native_is_big) @byteSwap(wide) else wide);
+    return hasher.update(&bytes);
+}
+
+/// Provides generic hashing for any eligible type.
+/// Strategy is provided to determine if pointers should be followed or not.
+pub fn hash(hasher: anytype, key: anytype, comptime strat: HashStrategy) @TypeOf(hasher) {
+    const Key = @TypeOf(key);
+
+    switch (@typeInfo(Key)) {
+        .noreturn,
+        .@"opaque",
+        .spirv,
+        .undefined,
+        .null,
+        .comptime_float,
+        .comptime_int,
+        .type,
+        .enum_literal,
+        .frame,
+        .float,
+        => @compileError("unable to hash type " ++ @typeName(Key)),
+
+        .void => return hasher,
+
+        .int => |int| switch (int.signedness) {
+            .signed => return hash(hasher, @as(@Int(.unsigned, int.bits), @bitCast(key)), strat),
+            .unsigned => return hashUnsigned(hasher, key),
+        },
+
+        .bool => return hash(hasher, @as(u1, @intFromBool(key)), strat),
+        .@"enum" => return hash(hasher, @backingInt(key), strat),
+        .error_set => return hash(hasher, @intFromError(key), strat),
+        .@"anyframe", .@"fn" => return hash(hasher, addressOf(key), strat),
+
+        .pointer => return hashPointer(hasher, key, strat),
+
+        .optional => return if (key) |k| hash(hasher, k, strat) else hasher,
+
+        .array => return hashArray(hasher, key, strat),
+
+        .vector => |info| return hashVectorFrom(hasher, key, strat, 0, info.len),
+
+        .@"struct" => return hashFieldsFrom(hasher, key, strat, 0),
+
+        .@"union" => |info| {
+            if (info.tag_type) |tag_type| {
+                // hash the tag, then the payload
+                const tagged = hash(hasher, @as(tag_type, key), strat);
+                return switch (key) {
+                    inline else => |payload| if (@TypeOf(payload) == void) tagged else hash(tagged, payload, strat),
+                };
+            } else @compileError("cannot hash untagged union type: " ++ @typeName(Key) ++ ", provide your own hash function");
+        },
+
+        .error_union => return if (key) |payload| hash(hasher, payload, strat) else |err| hash(hasher, err, strat),
+    }
+}
+
+fn hashVectorFrom(hasher: anytype, key: anytype, comptime strat: HashStrategy, comptime i: usize, comptime len: usize) @TypeOf(hasher) {
+    if (i >= len) return hasher;
+    return hashVectorFrom(hash(hasher, key[i], strat), key, strat, i + 1, len);
+}
+
+// We reuse the hash of the previous field as the seed for the next one so that they're dependant.
+fn hashFieldsFrom(hasher: anytype, key: anytype, comptime strat: HashStrategy, comptime i: usize) @TypeOf(hasher) {
+    const names = @typeInfo(@TypeOf(key)).@"struct".field_names;
+    if (i >= names.len) return hasher;
+    return hashFieldsFrom(hash(hasher, @field(key, names[i]), strat), key, strat, i + 1);
+}
+
+inline fn typeContainsSlice(comptime K: type) bool {
+    return switch (@typeInfo(K)) {
+        .pointer => |info| info.size == .slice,
+
+        inline .@"struct", .@"union" => |info| {
+            inline for (info.field_types) |field_type| {
+                if (typeContainsSlice(field_type)) {
+                    return true;
+                }
+            }
+            return false;
+        },
+
+        else => false,
+    };
+}
+
+/// Provides generic hashing for any eligible type.
+/// Only hashes `key` itself, pointers are not followed.
+/// Slices as well as unions and structs containing slices are rejected to avoid
+/// ambiguity on the user's intention.
+pub fn autoHash(hasher: anytype, key: anytype) @TypeOf(hasher) {
+    const Key = @TypeOf(key);
+    if (comptime typeContainsSlice(Key)) {
+        @compileError("std.hash.autoHash does not allow slices as well as unions and structs containing slices here (" ++ @typeName(Key) ++
+            ") because the intent is unclear. Consider using std.hash.autoHashStrat or providing your own hash function instead.");
+    }
+
+    return hash(hasher, key, .Shallow);
+}
+
+const testing = std.testing;
+const Wyhash = @import("wyhash.gig").Wyhash;
+
+fn testHash(key: anytype) u64 {
+    // Any hash could be used here, for testing autoHash.
+    const hasher = hash(Wyhash.init(0), key, .Shallow);
+    return hasher.final();
+}
+
+fn testHashShallow(key: anytype) u64 {
+    // Any hash could be used here, for testing autoHash.
+    const hasher = hash(Wyhash.init(0), key, .Shallow);
+    return hasher.final();
+}
+
+fn testHashDeep(key: anytype) u64 {
+    // Any hash could be used here, for testing autoHash.
+    const hasher = hash(Wyhash.init(0), key, .Deep);
+    return hasher.final();
+}
+
+fn testHashDeepRecursive(key: anytype) u64 {
+    // Any hash could be used here, for testing autoHash.
+    const hasher = hash(Wyhash.init(0), key, .DeepRecursive);
+    return hasher.final();
+}
+
+test "typeContainsSlice" {
+    comptime {
+        try testing.expect(!typeContainsSlice(std.meta.Tag(std.lang.Type)));
+
+        try testing.expect(typeContainsSlice([]u8));
+        try testing.expect(!typeContainsSlice(u8));
+        const A = struct { x: []u8 };
+        const B = struct { a: A };
+        const C = struct { b: B };
+        const D = struct { x: u8 };
+        try testing.expect(typeContainsSlice(A));
+        try testing.expect(typeContainsSlice(B));
+        try testing.expect(typeContainsSlice(C));
+        try testing.expect(!typeContainsSlice(D));
+    }
+}
+
+test "hash pointer" {
+    const array = [_]u32{ 123, 123, 123 };
+    const a = &array[0];
+    const b = &array[1];
+    const c = &array[2];
+    const d = a;
+
+    try testing.expect(testHashShallow(a) == testHashShallow(d));
+    try testing.expect(testHashShallow(a) != testHashShallow(c));
+    try testing.expect(testHashShallow(a) != testHashShallow(b));
+
+    try testing.expect(testHashDeep(a) == testHashDeep(a));
+    try testing.expect(testHashDeep(a) == testHashDeep(c));
+    try testing.expect(testHashDeep(a) == testHashDeep(b));
+
+    try testing.expect(testHashDeepRecursive(a) == testHashDeepRecursive(a));
+    try testing.expect(testHashDeepRecursive(a) == testHashDeepRecursive(c));
+    try testing.expect(testHashDeepRecursive(a) == testHashDeepRecursive(b));
+}
+
+test "hash slice shallow" {
+    // Allocate one array dynamically so that we're assured it is not merged
+    // with the other by the optimization passes.
+    const array1 = try testing.allocator.alloc(u32, 6, 0);
+    const filled = array1.set(0, 1).set(1, 2).set(2, 3).set(3, 4).set(4, 5).set(5, 6);
+    const array2 = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    const a = filled.asSlice();
+    const b: []u32 = &array2;
+    const c = a[0..3];
+    try testing.expect(testHashShallow(a) == testHashShallow(a));
+    try testing.expect(testHashShallow(a) != testHashShallow(&array2));
+    try testing.expect(testHashShallow(a) != testHashShallow(b));
+    try testing.expect(testHashShallow(a) != testHashShallow(c));
+    testing.allocator.free(u32, move filled);
+}
+
+test "hash slice deep" {
+    const array1 = try testing.allocator.alloc(u32, 6, 0);
+    const filled = array1.set(0, 1).set(1, 2).set(2, 3).set(3, 4).set(4, 5).set(5, 6);
+    const array2 = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    const a = filled.asSlice();
+    const b: []u32 = &array2;
+    const c = a[0..3];
+    try testing.expect(testHashDeep(a) == testHashDeep(a));
+    try testing.expect(testHashDeep(a) == testHashDeep(b));
+    try testing.expect(testHashDeep(a) != testHashDeep(c));
+    testing.allocator.free(u32, move filled);
+}
+
+test "hash struct deep" {
+    const Foo = struct {
+        a: u32,
+        b: u16,
+        c: &bool,
+    };
+
+    const yes1 = true;
+    const yes2 = true;
+    const no = false;
+    const foo = Foo{ .a = 123, .b = 10, .c = &yes1 };
+    const bar = Foo{ .a = 123, .b = 10, .c = &yes2 };
+    const baz = Foo{ .a = 123, .b = 10, .c = &no };
+
+    try testing.expect(testHashDeep(foo) == testHashDeep(bar));
+    try testing.expect(testHashDeep(foo) != testHashDeep(baz));
+    try testing.expect(testHashDeep(bar) != testHashDeep(baz));
+
+    const h = testHashDeep(foo);
+    const hasher = autoHash(autoHash(autoHash(Wyhash.init(0), foo.a), foo.b), foo.c.*);
+    try testing.expectEqual(h, hasher.final());
+
+    const h2 = testHashDeepRecursive(&foo);
+    try testing.expect(h2 != testHashDeep(&foo));
+    try testing.expect(h2 == testHashDeep(foo));
+}
+
+test "testHash optional" {
+    const a: ?u32 = 123;
+    const b: ?u32 = null;
+    try testing.expectEqual(testHash(a), testHash(@as(u32, 123)));
+    try testing.expect(testHash(a) != testHash(b));
+    try testing.expectEqual(testHash(b), 0x409638ee2bde459); // wyhash empty input hash
+}
+
+test "testHash array" {
+    const a = [_]u32{ 1, 2, 3 };
+    const h = testHash(a);
+    const hasher = autoHash(autoHash(autoHash(Wyhash.init(0), @as(u32, 1)), @as(u32, 2)), @as(u32, 3));
+    try testing.expectEqual(h, hasher.final());
+}
+
+test "testHash multi-dimensional array" {
+    const a = [_][]u32{ &[_]u32{ 1, 2, 3 }, &[_]u32{ 4, 5 } };
+    const b = [_][]u32{ &[_]u32{ 1, 2 }, &[_]u32{ 3, 4, 5 } };
+    try testing.expect(testHash(a) != testHash(b));
+}
+
+test "testHash struct" {
+    const Foo = struct {
+        a: u32 = 1,
+        b: u32 = 2,
+        c: u32 = 3,
+    };
+    const f = Foo{};
+    const h = testHash(f);
+    const hasher = autoHash(autoHash(autoHash(Wyhash.init(0), @as(u32, 1)), @as(u32, 2)), @as(u32, 3));
+    try testing.expectEqual(h, hasher.final());
+}
+
+test "testHash union" {
+    const Foo = union(enum) {
+        A: u32,
+        B: bool,
+        C: u32,
+        D: void,
+    };
+
+    const a = Foo{ .A = 18 };
+    const b = Foo{ .B = true };
+    const c = Foo{ .C = 18 };
+    const d: Foo = .D;
+    try testing.expect(testHash(a) == testHash(a));
+    try testing.expect(testHash(a) != testHash(b));
+    try testing.expect(testHash(a) != testHash(c));
+    try testing.expect(testHash(a) != testHash(d));
+
+    const b2 = Foo{ .A = 18 };
+    try testing.expect(testHash(a) == testHash(b2));
+
+    const b3: Foo = .D;
+    try testing.expect(testHash(d) == testHash(b3));
+}
+
+test "testHash vector" {
+    const a: @Vector(4, u32) = [_]u32{ 1, 2, 3, 4 };
+    const b: @Vector(4, u32) = [_]u32{ 1, 2, 3, 5 };
+    try testing.expect(testHash(a) == testHash(a));
+    try testing.expect(testHash(a) != testHash(b));
+
+    const c: @Vector(4, u31) = [_]u31{ 1, 2, 3, 4 };
+    const d: @Vector(4, u31) = [_]u31{ 1, 2, 3, 5 };
+    try testing.expect(testHash(c) == testHash(c));
+    try testing.expect(testHash(c) != testHash(d));
+}
+
+test "testHash error union" {
+    const Errors = error{Test};
+    const Foo = struct {
+        a: u32 = 1,
+        b: u32 = 2,
+        c: u32 = 3,
+    };
+    const f = Foo{};
+    const g: Errors!Foo = Errors.Test;
+    try testing.expect(testHash(f) != testHash(g));
+    try testing.expect(testHash(f) == testHash(Foo{}));
+    try testing.expect(testHash(g) == testHash(Errors.Test));
+}
+
+test "autoHash of integers matches the little-endian bytes" {
+    // 0x01020304 as a u32 is the four bytes 04 03 02 01; a u24 only hashes its three bytes; a signed integer
+    // hashes like the unsigned integer of the same width.
+    try testing.expect(testHash(@as(u32, 0x01020304)) == Wyhash.hash(0, "\x04\x03\x02\x01"));
+    try testing.expect(testHash(@as(u24, 0x010203)) == Wyhash.hash(0, "\x03\x02\x01"));
+    try testing.expect(testHash(@as(u3, 5)) == Wyhash.hash(0, "\x05"));
+    try testing.expect(testHash(@as(i16, -2)) == Wyhash.hash(0, "\xfe\xff"));
+    try testing.expect(testHash(@as(u64, 7)) == Wyhash.hash(0, "\x07\x00\x00\x00\x00\x00\x00\x00"));
+    try testing.expect(testHash(true) == Wyhash.hash(0, "\x01"));
+}

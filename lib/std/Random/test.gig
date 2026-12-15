@@ -1,0 +1,509 @@
+//! Tests of `std.Random` and the helpers that the engines' tests share.
+//!
+//! Ported from `lib/std/Random/test.zig`. The tests that need a generator that mutates a buffer in place thread
+//! the generator through their steps instead (each helper returns the next state), and the statistics that
+//! Zig collects in a `HashMap` and in arrays use heap buffers (`OwnedSlice`).
+
+const std = @import("../std.gig");
+const bits = @import("../hash/bits.gig");
+const math = std.math;
+const Random = @import("../Random.gig");
+const DefaultPrng = Random.DefaultPrng;
+const SplitMix64 = Random.SplitMix64;
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+
+// ---- helpers shared with the engines' own tests ----------------------------------------------------------
+
+/// Checks that the outputs of `r` are `seq[i..]`, in order; returns the engine after them.
+pub fn expectSequence(r: anytype, seq: anytype, i: usize) !@TypeOf(r) {
+    if (i >= seq.len) return r;
+    const g, const v = r.next();
+    try expect(seq[i] == v);
+    tail return expectSequence(g, seq, i + 1);
+}
+
+/// For each word of `seq` (64 bits each): `fill` of 7 bytes is the first 7 bytes of the word's bytes, least
+/// significant first (Zig's `test fill` of the 64-bit engines).
+pub fn expectFill64(r: anytype, seq: []u64, i: usize) !void {
+    if (i >= seq.len) return;
+    const g, const buf1 = Random.fill(r, 7);
+    const buf0: [7]u8 = @bitCast(@as(u56, @truncate(seq[i])));
+    try expect(std.mem.eql(u8, &buf0, &buf1));
+    tail return expectFill64(g, seq, i + 1);
+}
+
+/// The same for the 32-bit engines: 7 bytes are the bytes of two consecutive words (Zig's `test fill` of `Pcg`).
+pub fn expectFill32(r: anytype, seq: []u32, i: usize) !void {
+    if (i + 1 >= seq.len) return;
+    const g, const buf1 = Random.fill(r, 7);
+    const both = @as(u64, seq[i]) | (@as(u64, seq[i + 1]) << 32);
+    const buf0: [7]u8 = @bitCast(@as(u56, @truncate(both)));
+    try expect(std.mem.eql(u8, &buf0, &buf1));
+    tail return expectFill32(g, seq, i + 2);
+}
+
+// ---- engines that exist for the tests -----------------------------------------------------------------
+
+/// Each byte of a fill is the same value, which then increments (once per fill).
+const SequentialPrng = struct {
+    const Self = @This();
+    next_value: u8,
+
+    pub fn init() unique Self {
+        return .{ .next_value = 0 };
+    }
+
+    /// An engine whose next fill is `value`.
+    pub fn at(value: u8) unique Self {
+        return .{ .next_value = value };
+    }
+
+    pub fn fillBytes(self: unique Self, comptime n: usize) struct { unique Self, [n]u8 } {
+        const v = self.next_value;
+        return .{ with(move self, .{ .next_value = v +% 1 }), @splat(v) };
+    }
+};
+
+/// Do not use this PRNG! It is meant to be predictable, for the purposes of test reproducibility and coverage.
+/// Its output is just a repeat of a user-specified byte pattern.
+/// Name is a reference to this comic: https://dilbert.com/strip/2001-10-25
+const Dilbert = struct {
+    pattern: []u8,
+    curr_idx: usize,
+
+    pub fn init(pattern: []u8) !unique Dilbert {
+        if (pattern.len == 0)
+            return error.EmptyPattern;
+        return .{ .pattern = pattern, .curr_idx = 0 };
+    }
+
+    pub fn fillBytes(self: unique Dilbert, comptime n: usize) struct { unique Dilbert, [n]u8 } {
+        const out = std.mem.arrayGenerateCtx(u8, n, .{ self.pattern, self.curr_idx }, &patternAt);
+        const idx = (self.curr_idx + n) % self.pattern.len;
+        return .{ with(move self, .{ .curr_idx = idx }), out };
+    }
+
+    fn patternAt(context: struct { []u8, usize }, i: usize) u8 {
+        return context[0][(context[1] + i) % context[0].len];
+    }
+
+    test "Dilbert fill" {
+        const r = try Dilbert.init("9nine");
+
+        const seq = [_]u64{
+            0x396E696E65396E69,
+            0x6E65396E696E6539,
+            0x6E696E65396E696E,
+            0x65396E696E65396E,
+            0x696E65396E696E65,
+        };
+
+        try checkFills(r, &seq, 0);
+    }
+
+    fn checkFills(r: unique Dilbert, seq: []u64, i: usize) !void {
+        if (i >= seq.len) return;
+        const g, const buf1 = Random.fill(r, 8);
+        const buf0: [8]u8 = @bitCast(@byteSwap(seq[i]));
+        try std.testing.expect(std.mem.eql(u8, &buf0, &buf1));
+        tail return checkFills(g, seq, i + 1);
+    }
+};
+
+// ---- the tests ----------------------------------------------------------------------------------------
+
+fn expectInt(rng: anytype, comptime T: type, expected: T) !@TypeOf(rng) {
+    const g, const v = Random.int(rng, T);
+    try expect(v == expected);
+    return g;
+}
+
+test "Random int" {
+    const SeqPrng = SequentialPrng;
+    const r0 = try expectInt(SeqPrng.init(), u0, 0);
+
+    _ = r0;
+    const r1 = try expectInt(SeqPrng.at(0), u1, 0);
+    const r2 = try expectInt(r1, u1, 1);
+    const r3 = try expectInt(r2, u2, 2);
+    const r4 = try expectInt(r3, u2, 3);
+    _ = try expectInt(r4, u2, 0);
+
+    _ = try expectInt(SeqPrng.at(0xff), u8, 0xff);
+    _ = try expectInt(SeqPrng.at(0x11), u8, 0x11);
+
+    _ = try expectInt(SeqPrng.at(0xff), u32, 0xffffffff);
+    _ = try expectInt(SeqPrng.at(0x11), u32, 0x11111111);
+
+    _ = try expectInt(SeqPrng.at(0xff), i32, -1);
+    _ = try expectInt(SeqPrng.at(0x11), i32, 0x11111111);
+
+    _ = try expectInt(SeqPrng.at(0xff), i8, -1);
+    _ = try expectInt(SeqPrng.at(0x11), i8, 0x11);
+
+    _ = try expectInt(SeqPrng.at(0xff), u33, 0x1ffffffff);
+    _ = try expectInt(SeqPrng.at(0xff), i1, -1);
+    _ = try expectInt(SeqPrng.at(0xff), i2, -1);
+    _ = try expectInt(SeqPrng.at(0xff), i33, -1);
+}
+
+test "Random int at comptime" {
+    comptime {
+        const g = try expectInt(SequentialPrng.at(0xff), u32, 0xffffffff);
+        _ = try expectInt(g, i8, 0);
+    }
+}
+
+fn expectBool(rng: anytype, expected: bool) !@TypeOf(rng) {
+    const g, const v = Random.boolean(rng);
+    try expect(v == expected);
+    return g;
+}
+
+test "Random boolean" {
+    const r1 = try expectBool(SequentialPrng.init(), false);
+    const r2 = try expectBool(r1, true);
+    const r3 = try expectBool(r2, false);
+    _ = try expectBool(r3, true);
+}
+
+test "Random enum" {
+    const TestEnum = enum {
+        First,
+        Second,
+        Third,
+    };
+    const r0 = SequentialPrng.at(0);
+    const r1, const a = Random.enumValue(r0, TestEnum);
+    const r2, const b = Random.enumValue(r1, TestEnum);
+    _, const c = Random.enumValue(r2, TestEnum);
+    try expect(a == TestEnum.First);
+    try expect(b == TestEnum.First);
+    try expect(c == TestEnum.First);
+}
+
+fn expectLessThan(rng: anytype, comptime T: type, less_than: T, expected: T) !@TypeOf(rng) {
+    const g, const v = Random.uintLessThan(rng, T, less_than);
+    try expect(v == expected);
+    return g;
+}
+
+fn expectRangeLessThan(rng: anytype, comptime T: type, at_least: T, less_than: T, expected: T) !void {
+    _, const v = Random.intRangeLessThan(rng, T, at_least, less_than);
+    try expect(v == expected);
+}
+
+test "Random intLessThan" {
+    const r1 = try expectLessThan(SequentialPrng.at(0xff), u8, 4, 3);
+    try expect(r1.next_value == 0);
+    const r2 = try expectLessThan(r1, u8, 4, 0);
+    try expect(r2.next_value == 1);
+
+    _ = try expectLessThan(SequentialPrng.at(0), u64, 32, 0);
+
+    // trigger the bias rejection code path
+    const r3 = try expectLessThan(SequentialPrng.at(0), u8, 3, 0);
+    // verify we incremented twice
+    try expect(r3.next_value == 2);
+
+    try expectRangeLessThan(SequentialPrng.at(0xff), u8, 0, 0x80, 0x7f);
+    try expectRangeLessThan(SequentialPrng.at(0xff), u8, 0x7f, 0xff, 0xfe);
+
+    try expectRangeLessThan(SequentialPrng.at(0xff), i8, 0, 0x40, 0x3f);
+    try expectRangeLessThan(SequentialPrng.at(0xff), i8, -0x40, 0x40, 0x3f);
+    try expectRangeLessThan(SequentialPrng.at(0xff), i8, -0x80, 0, -1);
+
+    try expectRangeLessThan(SequentialPrng.at(0xff), i3, -4, 0, -1);
+    try expectRangeLessThan(SequentialPrng.at(0xff), i3, -2, 2, 1);
+}
+
+test "Random intLessThan at comptime" {
+    comptime {
+        const r1 = try expectLessThan(SequentialPrng.at(0xff), u8, 4, 3);
+        try expect(r1.next_value == 0);
+        const r3 = try expectLessThan(SequentialPrng.at(0), u8, 3, 0);
+        try expect(r3.next_value == 2);
+    }
+}
+
+fn expectAtMost(rng: anytype, comptime T: type, at_most: T, expected: T) !@TypeOf(rng) {
+    const g, const v = Random.uintAtMost(rng, T, at_most);
+    try expect(v == expected);
+    return g;
+}
+
+fn expectRangeAtMost(rng: anytype, comptime T: type, at_least: T, at_most: T, expected: T) !void {
+    _, const v = Random.intRangeAtMost(rng, T, at_least, at_most);
+    try expect(v == expected);
+}
+
+test "Random intAtMost" {
+    const r1 = try expectAtMost(SequentialPrng.at(0xff), u8, 3, 3);
+    try expect(r1.next_value == 0);
+    _ = try expectAtMost(r1, u8, 3, 0);
+
+    // trigger the bias rejection code path
+    const r2 = try expectAtMost(SequentialPrng.at(0), u8, 2, 0);
+    // verify we incremented twice
+    try expect(r2.next_value == 2);
+
+    try expectRangeAtMost(SequentialPrng.at(0xff), u8, 0, 0x7f, 0x7f);
+    try expectRangeAtMost(SequentialPrng.at(0xff), u8, 0x7f, 0xfe, 0xfe);
+
+    try expectRangeAtMost(SequentialPrng.at(0xff), i8, 0, 0x3f, 0x3f);
+    try expectRangeAtMost(SequentialPrng.at(0xff), i8, -0x40, 0x3f, 0x3f);
+    try expectRangeAtMost(SequentialPrng.at(0xff), i8, -0x80, -1, -1);
+
+    try expectRangeAtMost(SequentialPrng.at(0xff), i3, -4, -1, -1);
+    try expectRangeAtMost(SequentialPrng.at(0xff), i3, -2, 1, 1);
+
+    _ = try expectAtMost(SequentialPrng.at(0), u0, 0, 0);
+}
+
+test "Random Biased" {
+    const p0 = DefaultPrng.init(0);
+    // Not thoroughly checking the logic here.
+    // Just want to execute all the paths with different types.
+
+    const p1, const a1 = Random.uintLessThanBiased(p0, u1, 1);
+    try expect(a1 == 0);
+    const p2, const a2 = Random.uintLessThanBiased(p1, u32, 10);
+    try expect(a2 < 10);
+    const p3, const a3 = Random.uintLessThanBiased(p2, u64, 20);
+    try expect(a3 < 20);
+
+    const p4, const b0 = Random.uintAtMostBiased(p3, u0, 0);
+    try expect(b0 == 0);
+    const p5, const b1 = Random.uintAtMostBiased(p4, u1, 0);
+    try expect(b1 <= 0);
+    const p6, const b2 = Random.uintAtMostBiased(p5, u32, 10);
+    try expect(b2 <= 10);
+    const p7, const b3 = Random.uintAtMostBiased(p6, u64, 20);
+    try expect(b3 <= 20);
+
+    const p8, const c0 = Random.intRangeLessThanBiased(p7, u1, 0, 1);
+    try expect(c0 == 0);
+    const p9, const c1 = Random.intRangeLessThanBiased(p8, i1, -1, 0);
+    try expect(c1 == -1);
+    const p10, const c2 = Random.intRangeLessThanBiased(p9, u32, 10, 20);
+    try expect(c2 >= 10);
+    const p11, const c3 = Random.intRangeLessThanBiased(p10, i32, 10, 20);
+    try expect(c3 >= 10);
+    const p12, const c4 = Random.intRangeLessThanBiased(p11, u64, 20, 40);
+    try expect(c4 >= 20);
+    const p13, const c5 = Random.intRangeLessThanBiased(p12, i64, 20, 40);
+    try expect(c5 >= 20);
+
+    // uncomment for broken module error:
+    //expect(random.intRangeAtMostBiased(u0, 0, 0) == 0);
+    const p14, const d0 = Random.intRangeAtMostBiased(p13, u1, 0, 1);
+    try expect(d0 >= 0);
+    const p15, const d1 = Random.intRangeAtMostBiased(p14, i1, -1, 0);
+    try expect(d1 >= -1);
+    const p16, const d2 = Random.intRangeAtMostBiased(p15, u32, 10, 20);
+    try expect(d2 >= 10);
+    const p17, const d3 = Random.intRangeAtMostBiased(p16, i32, 10, 20);
+    try expect(d3 >= 10);
+    const p18, const d4 = Random.intRangeAtMostBiased(p17, u64, 20, 40);
+    try expect(d4 >= 20);
+    _, const d5 = Random.intRangeAtMostBiased(p18, i64, 20, 40);
+    try expect(d5 >= 20);
+}
+
+test "splitmix64 sequence" {
+    const r = SplitMix64.init(0xaeecf86f7878dd75);
+
+    const seq = [_]u64{
+        0x5dbd39db0178eb44,
+        0xa9900fb66b397da3,
+        0x5c1a28b1aeebcf5c,
+        0x64a963238f776912,
+        0xc6d4177b21d1c0ab,
+        0xb2cbdbdb5ea35394,
+    };
+
+    _ = try expectSequence(r, &seq, 0);
+}
+
+// Actual Random helper function tests, pcg engine is assumed correct.
+test "Random float correctness" {
+    try floatCorrectness(DefaultPrng.init(0), 0);
+}
+
+fn floatCorrectness(rng: anytype, i: usize) !void {
+    if (i >= 1000) return;
+    const g1, const val1 = Random.float(rng, f32);
+    try expect(val1 >= 0.0);
+    try expect(val1 < 1.0);
+
+    const g2, const val2 = Random.float(g1, f64);
+    try expect(val2 >= 0.0);
+    try expect(val2 < 1.0);
+    tail return floatCorrectness(g2, i + 1);
+}
+
+// Check the "astronomically unlikely" code paths.
+test "Random float coverage" {
+    const prng = try Dilbert.init(&[_]u8{0});
+
+    const g, const rand_f64 = Random.float(prng, f64);
+    _, const rand_f32 = Random.float(g, f32);
+
+    try expect(rand_f32 == 0.0);
+    try expect(rand_f64 == 0.0);
+}
+
+test "Random float chi-square goodness of fit" {
+    const num_numbers = 100000;
+    const num_buckets = 1000;
+
+    // the histograms of the f32 and of the f64 values, one count per bucket
+    const f32_hist = try std.testing.allocator.alloc(u32, num_buckets, 0);
+    const f64_hist = try std.testing.allocator.alloc(u32, num_buckets, 0);
+
+    const hists = fillHistograms(DefaultPrng.init(0), f32_hist, f64_hist, 0, num_numbers, num_buckets);
+    const f32_total_variance = chiSquare(hists[0].asSlice(), num_numbers, 0, 0.0);
+    const f64_total_variance = chiSquare(hists[1].asSlice(), num_numbers, 0, 0.0);
+
+    // Accept p-values >= 0.05.
+    // Critical value is calculated by opening a Python interpreter and running:
+    // scipy.stats.chi2.isf(0.05, num_buckets - 1)
+    const critical_value = 1073.6426506574246;
+    try expect(f32_total_variance < critical_value);
+    try expect(f64_total_variance < critical_value);
+    std.testing.allocator.free(u32, move hists[0]);
+    std.testing.allocator.free(u32, move hists[1]);
+}
+
+fn fillHistograms(rng: anytype, h32: unique std.mem.OwnedSlice(u32), h64: unique std.mem.OwnedSlice(u32), i: usize, n: usize, buckets: usize) struct { unique std.mem.OwnedSlice(u32), unique std.mem.OwnedSlice(u32) } {
+    if (i >= n) return .{ move h32, move h64 };
+    const g1, const rand_f32 = Random.float(rng, f32);
+    const g2, const rand_f64 = Random.float(g1, f64);
+    const b32: usize = @intFromFloat(rand_f32 * @as(f32, @floatFromInt(buckets)));
+    const b64: usize = @intFromFloat(rand_f64 * @as(f64, @floatFromInt(buckets)));
+    const c32 = h32.get(b32) + 1;
+    const c64 = h64.get(b64) + 1;
+    tail return fillHistograms(g2, h32.set(b32, c32), h64.set(b64, c64), i + 1, n, buckets);
+}
+
+fn chiSquare(hist: []u32, num_numbers: usize, j: usize, total: f64) f64 {
+    if (j >= hist.len) return total;
+    const count = @as(f64, @floatFromInt(hist[j]));
+    const expected = @as(f64, @floatFromInt(num_numbers)) / @as(f64, @floatFromInt(hist.len));
+    const delta = count - expected;
+    const variance = (delta * delta) / expected;
+    tail return chiSquare(hist, num_numbers, j + 1, total + variance);
+}
+
+test "Random shuffle" {
+    const buf = try std.testing.allocator.alloc(u8, 5, 0);
+    const seq = buf.set(0, 0).set(1, 1).set(2, 2).set(3, 3).set(4, 4);
+    const seen = try std.testing.allocator.alloc(bool, 5, false);
+
+    const end = try shuffleMany(DefaultPrng.init(0), seq, seen, 0);
+
+    // we should see every entry at the head at least once
+    try expect(end[0].get(0));
+    try expect(end[0].get(1));
+    try expect(end[0].get(2));
+    try expect(end[0].get(3));
+    try expect(end[0].get(4));
+    std.testing.allocator.free(bool, move end[0]);
+    std.testing.allocator.free(u8, move end[1]);
+}
+
+// 1000 shuffles; `seen` records which value was first after each one.
+fn shuffleMany(rng: anytype, seq: unique std.mem.OwnedSlice(u8), seen: unique std.mem.OwnedSlice(bool), i: usize) !struct { unique std.mem.OwnedSlice(bool), unique std.mem.OwnedSlice(u8) } {
+    if (i >= 1000) return .{ move seen, move seq };
+    const g, const shuffled = Random.shuffle(rng, u8, seq);
+    try expect(sumArray(shuffled.asSlice(), 0, 0) == 10);
+    const first = shuffled.get(0);
+    tail return shuffleMany(g, shuffled, seen.set(first, true), i + 1);
+}
+
+fn sumArray(s: []u8, i: usize, acc: u32) u32 {
+    if (i >= s.len) return acc;
+    tail return sumArray(s, i + 1, acc + s[i]);
+}
+
+test "Random range" {
+    const p0 = DefaultPrng.init(0);
+
+    const p1 = try testRange(p0, -4, 3);
+    const p2 = try testRange(p1, -4, -1);
+    const p3 = try testRange(p2, 10, 14);
+    _ = try testRange(p3, -0x80, 0x7f);
+}
+
+fn testRange(r: anytype, start: i8, end: i8) !@TypeOf(r) {
+    const g = try testRangeBias(r, start, end, true);
+    return testRangeBias(g, start, end, false);
+}
+
+fn testRangeBias(r: anytype, start: i8, end: i8, biased: bool) !@TypeOf(r) {
+    const count: usize = @intCast(@as(i32, end) - @as(i32, start));
+    const values = try std.testing.allocator.alloc(bool, count, false);
+    const result = rangeLoop(r, start, end, biased, values, 0, count);
+    std.testing.allocator.free(bool, move result[1]);
+    return result[0];
+}
+
+// Draws until every value of the range was seen.
+fn rangeLoop(r: anytype, start: i8, end: i8, biased: bool, values: unique std.mem.OwnedSlice(bool), i: usize, count: usize) struct { @TypeOf(r), unique std.mem.OwnedSlice(bool) } {
+    if (i >= count) return .{ r, move values };
+    const g, const value: i32 = if (biased) Random.intRangeLessThanBiased(r, i8, start, end) else Random.intRangeLessThan(r, i8, start, end);
+    const index = @as(usize, @intCast(value - start));
+    if (!values.get(index)) {
+        tail return rangeLoop(g, start, end, biased, values.set(index, true), i + 1, count);
+    }
+    tail return rangeLoop(g, start, end, biased, values, i, count);
+}
+
+test "Random weightedIndex" {
+    // Make sure weightedIndex works for various integers and floats
+    inline for (.{ u64, i4, f32, f64 }) |T| {
+        const proportions = [_]T{ 2, 1, 1, 2 };
+        const counts = weightedTrials(T, DefaultPrng.init(0), &proportions, .{ 0.0, 0.0, 0.0, 0.0 }, 0);
+
+        // We expect the first and last counts to be roughly 2x the second and third
+        // Define "roughly" to be within 10%
+        const tolerance = 0.1;
+        try std.testing.expectApproxEqRel(counts[0], counts[1] * 2, tolerance);
+        try std.testing.expectApproxEqRel(counts[1], counts[2], tolerance);
+        try std.testing.expectApproxEqRel(counts[2] * 2, counts[3], tolerance);
+    }
+}
+
+fn weightedTrials(comptime T: type, rng: anytype, proportions: []T, counts: [4]f64, i: usize) [4]f64 {
+    const n_trials = 10_000;
+    if (i >= n_trials) return counts;
+    const g, const pick = Random.weightedIndex(rng, T, proportions);
+    tail return weightedTrials(T, g, proportions, std.mem.arrayWith(f64, 4, counts, pick, counts[pick] + 1), i + 1);
+}
+
+test "array, bytes and fillOwned" {
+    // the same stream drawn in different pieces
+    const p1, const a = Random.array(DefaultPrng.init(7), u32, 2);
+    _, const b = Random.bytes(p1, 8);
+    _, const all = Random.bytes(DefaultPrng.init(7), 16);
+    try std.testing.expectEqualSlices(u8, all[0..8], &@as([8]u8, @bitCast(a)));
+    try std.testing.expectEqualSlices(u8, all[8..16], &b);
+
+    // 11 bytes come from two words: 8 + 3 of the next
+    const buf = try std.testing.allocator.alloc(u8, 11, 0);
+    _, const filled = Random.fillOwned(DefaultPrng.init(7), buf);
+    _, const expected = Random.bytes(DefaultPrng.init(7), 16);
+    try std.testing.expectEqualSlices(u8, expected[0..11], filled.asSlice());
+    std.testing.allocator.free(u8, move filled);
+}
+
+test "engines cut the stream like Zig's fill" {
+    // 3 bytes then 3 bytes are two different words, not one word split in two
+    const p1, const a = Random.bytes(DefaultPrng.init(1), 3);
+    _, const b = Random.bytes(p1, 3);
+    const q0, const w0 = DefaultPrng.init(1).next();
+    _, const w1 = q0.next();
+    try expect(a[0] == @as(u8, @truncate(w0)));
+    try expect(b[0] == @as(u8, @truncate(w1)));
+}

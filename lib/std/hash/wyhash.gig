@@ -1,0 +1,244 @@
+//! Wyhash (final version 4), by Wang Yi: https://github.com/wangyi-fudan/wyhash
+//!
+//! `Wyhash` is a `unique` value: `init(seed)` makes one, `update` consumes it and returns the next, `final`
+//! reads the hash (any number of times), `hash(seed, input)` hashes a buffer in one call. Both ways give the
+//! same result, and `hash` also works at compile time.
+
+const std = @import("../std.gig");
+const bits = @import("bits.gig");
+
+/// The three running sums of a hash.
+const State = struct { s0: u64, s1: u64, s2: u64 };
+
+pub const Wyhash = struct {
+    const secret = [_]u64{
+        0xa0761d6478bd642f,
+        0xe7037ed1a0b428db,
+        0x8ebc6af09c88c6e3,
+        0x589965cc75374cc3,
+    };
+
+    s0: u64,
+    s1: u64,
+    s2: u64,
+    total_len: usize,
+
+    buf: [48]u8,
+    buf_len: usize,
+
+    pub fn init(seed: u64) unique Wyhash {
+        const s = initState(seed);
+        return .{ .s0 = s.s0, .s1 = s.s1, .s2 = s.s2, .total_len = 0, .buf = @splat(0), .buf_len = 0 };
+    }
+
+    fn initState(seed: u64) State {
+        const s0 = seed ^ mix(seed ^ secret[0], secret[1]);
+        return .{ .s0 = s0, .s1 = s0, .s2 = s0 };
+    }
+
+    // This is subtly different from other hash function update calls. Wyhash requires the last
+    // full 48-byte block to be run through final1 if is exactly aligned to 48-bytes.
+    pub fn update(self: unique Wyhash, input: []u8) unique Wyhash {
+        const total_len = self.total_len + input.len;
+
+        if (input.len <= 48 - self.buf_len) {
+            const buf = bits.writeBytes(48, self.buf, self.buf_len, input);
+            const buf_len = self.buf_len + input.len;
+            return with(move self, .{ .total_len = total_len, .buf = buf, .buf_len = buf_len });
+        }
+
+        const state: State = .{ .s0 = self.s0, .s1 = self.s1, .s2 = self.s2 };
+        // complete the buffered block first
+        const first = if (self.buf_len > 0) 48 - self.buf_len else 0;
+        const full = bits.writeBytes(48, self.buf, self.buf_len, input[0..first]);
+        const state1 = if (self.buf_len > 0) round(state, &full, 0) else state;
+
+        const loop = rounds(state1, input, first);
+        const i = loop.i;
+        const remaining_bytes = input[i..];
+        const buf0 = if (remaining_bytes.len < 16 and i >= 48)
+            bits.writeBytes(48, self.buf, 48 - (16 - remaining_bytes.len), input[i - (16 - remaining_bytes.len) .. i])
+        else
+            self.buf;
+        const buf = bits.writeBytes(48, buf0, 0, remaining_bytes);
+        return with(move self, .{
+            .s0 = loop.state.s0,
+            .s1 = loop.state.s1,
+            .s2 = loop.state.s2,
+            .total_len = total_len,
+            .buf = buf,
+            .buf_len = remaining_bytes.len,
+        });
+    }
+
+    // Runs `round` over the whole 48-byte blocks of `input[i..]` that are followed by more input.
+    fn rounds(state: State, input: []u8, i: usize) struct { state: State, i: usize } {
+        if (i + 48 >= input.len) return .{ .state = state, .i = i };
+        tail return rounds(round(state, input, i), input, i + 48);
+    }
+
+    /// The hash of everything fed so far. It does not change the hasher: it can be called again, and more
+    /// input can follow.
+    pub fn final(self: &Wyhash) u64 {
+        const state: State = .{ .s0 = self.s0, .s1 = self.s1, .s2 = self.s2 };
+        if (self.total_len <= 16) {
+            const ab = smallKey(self.buf[0..self.buf_len]);
+            return final2(state.s0, ab[0], ab[1], self.total_len);
+        }
+        if (self.buf_len < 16) {
+            const rem = 16 - self.buf_len;
+            // the last bytes of the previous block, then the buffered bytes
+            const head = bits.writeBytes(16, @splat(0), 0, self.buf[self.buf.len - rem ..][0..rem]);
+            const scratch = bits.writeBytes(16, head, rem, self.buf[0..self.buf_len]);
+            const ab = final1(final0(state), &scratch, rem);
+            return final2(ab.s0, ab.a, ab.b, self.total_len);
+        }
+        const ab = final1(final0(state), self.buf[0..self.buf_len], 0);
+        return final2(ab.s0, ab.a, ab.b, self.total_len);
+    }
+
+    fn smallKey(input: []u8) struct { u64, u64 } {
+        std.debug.assert(input.len <= 16);
+
+        if (input.len >= 4) {
+            const end = input.len - 4;
+            const quarter = (input.len >> 3) << 2;
+            return .{
+                (read(4, input, 0) << 32) | read(4, input, quarter),
+                (read(4, input, end) << 32) | read(4, input, end - quarter),
+            };
+        } else if (input.len > 0) {
+            return .{ (@as(u64, input[0]) << 16) | (@as(u64, input[input.len >> 1]) << 8) | input[input.len - 1], 0 };
+        } else {
+            return .{ 0, 0 };
+        }
+    }
+
+    fn round(state: State, input: []u8, at: usize) State {
+        return .{
+            .s0 = mix(read(8, input, at) ^ secret[1], read(8, input, at + 8) ^ state.s0),
+            .s1 = mix(read(8, input, at + 16) ^ secret[2], read(8, input, at + 24) ^ state.s1),
+            .s2 = mix(read(8, input, at + 32) ^ secret[3], read(8, input, at + 40) ^ state.s2),
+        };
+    }
+
+    fn read(comptime n: usize, data: []u8, at: usize) u64 {
+        std.debug.assert(n <= 8);
+        const T = @Int(.unsigned, 8 * n);
+        return @as(u64, bits.readLe(T, data, at));
+    }
+
+    // The 128-bit product of `a` and `b`: its low half and its high half.
+    fn mum(a: u64, b: u64) struct { u64, u64 } {
+        const x = @as(u128, a) *% b;
+        return .{ @as(u64, @truncate(x)), @as(u64, @truncate(x >> 64)) };
+    }
+
+    fn mix(a: u64, b: u64) u64 {
+        const x = mum(a, b);
+        return x[0] ^ x[1];
+    }
+
+    fn final0(state: State) State {
+        return .{ .s0 = state.s0 ^ state.s1 ^ state.s2, .s1 = state.s1, .s2 = state.s2 };
+    }
+
+    // input_lb must be at least 16-bytes long (in shorter key cases the smallKey function will be
+    // used instead). The result is the new first sum and the last 16 bytes read as two integers.
+    fn final1(state: State, input_lb: []u8, start_pos: usize) struct { s0: u64, a: u64, b: u64 } {
+        std.debug.assert(input_lb.len >= 16);
+        std.debug.assert(input_lb.len - start_pos <= 48);
+        const s0 = final1Loop(state.s0, input_lb[start_pos..], 0);
+        return .{ .s0 = s0, .a = read(8, input_lb, input_lb.len - 16), .b = read(8, input_lb, input_lb.len - 8) };
+    }
+
+    fn final1Loop(s0: u64, input: []u8, i: usize) u64 {
+        if (i + 16 >= input.len) return s0;
+        tail return final1Loop(mix(read(8, input, i) ^ secret[1], read(8, input, i + 8) ^ s0), input, i + 16);
+    }
+
+    fn final2(s0: u64, a0: u64, b0: u64, total_len: usize) u64 {
+        const x = mum(a0 ^ secret[1], b0 ^ s0);
+        return mix(x[0] ^ secret[0] ^ total_len, x[1] ^ secret[1]);
+    }
+
+    pub fn hash(seed: u64, input: []u8) u64 {
+        const state = initState(seed);
+
+        if (input.len <= 16) {
+            const ab = smallKey(input);
+            return final2(state.s0, ab[0], ab[1], input.len);
+        }
+        if (input.len >= 48) {
+            const loop = rounds(state, input, 0);
+            const ab = final1(final0(loop.state), input, loop.i);
+            return final2(ab.s0, ab.a, ab.b, input.len);
+        }
+        const ab = final1(state, input, 0);
+        return final2(ab.s0, ab.a, ab.b, input.len);
+    }
+};
+
+const verify = @import("verify.gig");
+const expectEqual = std.testing.expectEqual;
+
+const TestVector = struct {
+    expected: u64,
+    seed: u64,
+    input: []u8,
+};
+
+// Run https://github.com/wangyi-fudan/wyhash/blob/77e50f267fbc7b8e2d09f2d455219adb70ad4749/test_vector.cpp directly.
+const vectors = [_]TestVector{
+    .{ .seed = 0, .expected = 0x409638ee2bde459, .input = "" },
+    .{ .seed = 1, .expected = 0xa8412d091b5fe0a9, .input = "a" },
+    .{ .seed = 2, .expected = 0x32dd92e4b2915153, .input = "abc" },
+    .{ .seed = 3, .expected = 0x8619124089a3a16b, .input = "message digest" },
+    .{ .seed = 4, .expected = 0x7a43afb61d7f5f40, .input = "abcdefghijklmnopqrstuvwxyz" },
+    .{ .seed = 5, .expected = 0xff42329b90e50d58, .input = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" },
+    .{ .seed = 6, .expected = 0xc39cab13b115aad3, .input = "12345678901234567890123456789012345678901234567890123456789012345678901234567890" },
+};
+
+test "test vectors" {
+    for (vectors) |e| {
+        try expectEqual(e.expected, Wyhash.hash(e.seed, e.input));
+    }
+}
+
+test "test vectors at comptime" {
+    comptime {
+        for (vectors) |e| {
+            try expectEqual(e.expected, Wyhash.hash(e.seed, e.input));
+        }
+    }
+}
+
+test "test vectors through the iterative api" {
+    for (vectors) |e| {
+        const h = Wyhash.init(e.seed).update(e.input);
+        try expectEqual(e.expected, h.final());
+    }
+}
+
+test "smhasher" {
+    try expectEqual(verify.smhasher(Wyhash.hash), 0xBD5E840C);
+}
+
+test "iterative api" {
+    try verify.iterativeApi(Wyhash);
+}
+
+test "iterative maintains last sixteen" {
+    const input = @as([48]u8, @splat('Z')) ++ "01234567890abcdefg".*;
+    const seed = 0;
+
+    for (0..17) |i| {
+        const payload = input[0 .. input.len - i];
+        const non_iterative_hash = Wyhash.hash(seed, payload);
+
+        const wh = Wyhash.init(seed).update(payload);
+        const iterative_hash = wh.final();
+
+        try expectEqual(non_iterative_hash, iterative_hash);
+    }
+}
