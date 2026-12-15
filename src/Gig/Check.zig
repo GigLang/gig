@@ -68,9 +68,15 @@ const PlaceState = enum {
     /// Moved out on some paths only (e.g. consumed in one branch of an `if`). Reading such a
     /// place is an error just like a moved one, and it cannot be dropped or leak-checked.
     maybe_moved,
+    /// An optional or error union that is known to hold no payload on this path (the `else` side of
+    /// `if (opt) |v|`): it can still be read, but it owns nothing, so there is nothing to drop or consume.
+    empty,
 
     fn join(a: PlaceState, b: PlaceState) PlaceState {
-        return if (a == b) a else .maybe_moved;
+        if (a == b) return a;
+        if ((a == .moved and b == .empty) or (a == .empty and b == .moved)) return .moved;
+        if ((a == .initialized and b == .empty) or (a == .empty and b == .initialized)) return .initialized;
+        return .maybe_moved;
     }
 };
 
@@ -583,7 +589,7 @@ const Checker = struct {
     }
 
     fn isMoved(state: *const PathState, place: Air.Inst.Index) bool {
-        if (state.places.get(place)) |ps| return ps != .initialized;
+        if (state.places.get(place)) |ps| return ps == .moved or ps == .maybe_moved;
         return false;
     }
 
@@ -747,6 +753,16 @@ const Checker = struct {
         try state.mergeOrigins(c.gpa, arm);
     }
 
+    /// Records that the optional / error union `ref` is known to hold no payload on this path.
+    fn markEmpty(c: *Checker, state: *PathState, ref: Air.Inst.Ref) Allocator.Error!void {
+        const idx = ref.toIndex() orelse return;
+        if (!c.air.typeOf(ref, &c.pt.zcu.intern_pool).isAffine(c.pt.zcu)) return;
+        const place = c.placeOf(state, idx);
+        if (state.places.getPtr(place)) |ps| {
+            if (ps.* == .initialized) ps.* = .empty;
+        }
+    }
+
     /// Turns a proven-unnecessary marker into a no-op so later passes never see it.
     fn eraseMarker(c: *Checker, inst: Air.Inst.Index) void {
         c.sema.air_instructions.items(.tag)[@backingInt(inst)] = .dbg_empty_stmt;
@@ -907,7 +923,7 @@ const Checker = struct {
                     }
                     const place_state: PlaceState = state.places.get(place) orelse .initialized;
                     switch (place_state) {
-                        .moved => c.eraseMarker(inst),
+                        .moved, .empty => c.eraseMarker(inst),
                         .maybe_moved => {
                             return c.fail("unique value of type '{f}' is moved on some control-flow paths but not on others; consume it on every path (or on none) before its scope ends", .{ty.fmt(zcu)});
                         },
@@ -1283,6 +1299,17 @@ const Checker = struct {
                     defer then_state.deinit(c.gpa);
                     var else_state = try state.clone(c.gpa);
                     defer else_state.deinit(c.gpa);
+
+                    // `if (opt) |v|` / `if (eu) |v| ... else |e|`: on the branch where the optional is null (or the
+                    // error union holds an error) there is no payload, hence nothing left to consume or drop.
+                    if (cond_ref.toIndex()) |cond_idx| {
+                        const cond_data = datas[@backingInt(cond_idx)];
+                        switch (tags[@backingInt(cond_idx)]) {
+                            .is_non_null, .is_non_err => try c.markEmpty(&else_state, cond_data.un_op),
+                            .is_null, .is_err => try c.markEmpty(&then_state, cond_data.un_op),
+                            else => {},
+                        }
+                    }
 
                     const then_div = try c.checkBody(then_body, &then_state);
                     const else_div = try c.checkBody(else_body, &else_state);

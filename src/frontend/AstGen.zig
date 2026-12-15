@@ -6514,6 +6514,18 @@ fn boolBinOp(
     return rvalue(gz, ri, block_ref, node);
 }
 
+/// The scope of a by-value capture (`if (x) |v|`): a scope-exit drop of the captured payload follows it.
+fn captureDropScope(
+    gz: *GenZir,
+    capture_scope: *Scope,
+    payload_inst: Zir.Inst.Ref,
+    payload_is_ref: bool,
+    node: Ast.Node.Index,
+) InnerError!*Scope {
+    if (payload_is_ref or gz.is_comptime) return capture_scope;
+    return emitGigDropDefer(gz, capture_scope, gz.astgen.arena, payload_inst, false, node);
+}
+
 fn ifExpr(
     parent_gz: *GenZir,
     scope: *Scope,
@@ -6617,7 +6629,7 @@ fn ifExpr(
                     .id_cat = .capture,
                 };
                 try then_scope.addDbgVar(.dbg_var_val, ident_name, payload_inst);
-                break :s &payload_val_scope.base;
+                break :s try captureDropScope(&then_scope, &payload_val_scope.base, payload_inst, payload_is_ref, then_node);
             } else {
                 _ = try then_scope.addUnNode(.ensure_err_union_payload_void, cond.inst, node);
                 break :s &then_scope.base;
@@ -6645,7 +6657,7 @@ fn ifExpr(
                 .id_cat = .capture,
             };
             try then_scope.addDbgVar(.dbg_var_val, ident_name, payload_inst);
-            break :s &payload_val_scope.base;
+            break :s try captureDropScope(&then_scope, &payload_val_scope.base, payload_inst, payload_is_ref, then_node);
         } else {
             break :s &then_scope.base;
         }
@@ -6654,7 +6666,10 @@ fn ifExpr(
     const then_result = try fullBodyExpr(&then_scope, then_sub_scope, block_scope.break_result_info, then_node, .allow_branch_hint);
     try checkUsed(parent_gz, &then_scope.base, then_sub_scope);
     if (!then_scope.endsWithNoReturn()) {
-        _ = try then_scope.addBreakWithSrcNode(.@"break", block, then_result, then_node);
+        // Falling out of the branch ends the capture's scope: drop it (a bare `v` result moves it out).
+        const result = if (block_scope.break_result_info.rl == .ptr) then_result else try moveIfBindingIdent(&then_scope, then_result, then_node);
+        try genDefers(&then_scope, &then_scope.base, then_sub_scope, .normal_only);
+        _ = try then_scope.addBreakWithSrcNode(.@"break", block, result, then_node);
     }
 
     var else_scope = parent_gz.makeSubBlock(scope);
