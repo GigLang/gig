@@ -19,6 +19,26 @@ comptime {
         @export(&umodei4, .{ .name = "__umodei4", .linkage = .strong });
         @export(&divei4, .{ .name = "__divei4", .linkage = .strong });
         @export(&modei4, .{ .name = "__modei4", .linkage = .strong });
+        // The rest of the libgcc / LLVM compiler-rt integer ABI for 128-bit (and some 64-bit) operands. The
+        // compiler does these inline, so only C code and other compilers' objects call them.
+        @export(&negti2, .{ .name = "__negti2", .linkage = .strong });
+        @export(&absvti2, .{ .name = "__absvti2", .linkage = .strong });
+        @export(&cmpti2, .{ .name = "__cmpti2", .linkage = .strong });
+        @export(&ucmpti2, .{ .name = "__ucmpti2", .linkage = .strong });
+        @export(&clzti2, .{ .name = "__clzti2", .linkage = .strong });
+        @export(&ctzti2, .{ .name = "__ctzti2", .linkage = .strong });
+        @export(&popcountti2, .{ .name = "__popcountti2", .linkage = .strong });
+        @export(&paritydi2, .{ .name = "__paritydi2", .linkage = .strong });
+        @export(&parityti2, .{ .name = "__parityti2", .linkage = .strong });
+        @export(&bswapti2, .{ .name = "__bswapti2", .linkage = .strong });
+        @export(&ashlti3, .{ .name = "__ashlti3", .linkage = .strong });
+        @export(&ashrti3, .{ .name = "__ashrti3", .linkage = .strong });
+        @export(&lshrti3, .{ .name = "__lshrti3", .linkage = .strong });
+        @export(&mulosi4, .{ .name = "__mulosi4", .linkage = .strong });
+        @export(&mulodi4, .{ .name = "__mulodi4", .linkage = .strong });
+        @export(&muloti4, .{ .name = "__muloti4", .linkage = .strong });
+        @export(&addoti4, .{ .name = "__addoti4", .linkage = .strong });
+        @export(&suboti4, .{ .name = "__suboti4", .linkage = .strong });
     }
 }
 
@@ -400,3 +420,128 @@ fn modei4(r: [*]raw u32, u: [*]raw u32, v: [*]raw u32, bits: usize) callconv(.c)
         sdivmod(r, false, u, v, limbCount(bits));
     }
 }
+
+// ---- the rest of the integer ABI ---------------------------------------------------------------------------
+//
+// Small functions for C code (the compiler emits these operations inline on x86_64 and aarch64). Arguments and
+// results are those of libgcc and LLVM's compiler-rt: `ti` is a 128-bit, `di` a 64-bit and `si` a 32-bit integer.
+
+const min_i128: i128 = -170141183460469231731687303715884105728;
+
+/// `-a`, wrapping.
+fn negti2(a: i128) callconv(.c) i128 {
+    return 0 -% a;
+}
+
+/// `|a|`; panics when `a` is the minimum (the result is not representable).
+fn absvti2(a: i128) callconv(.c) i128 {
+    if (a == min_i128) @panic("compiler-rt: absv overflow");
+    return if (a < 0) -a else a;
+}
+
+/// 0 when `a < b`, 1 when equal, 2 when `a > b` (signed).
+fn cmpti2(a: i128, b: i128) callconv(.c) i32 {
+    return if (a < b) 0 else if (a == b) 1 else 2;
+}
+
+/// 0 when `a < b`, 1 when equal, 2 when `a > b` (unsigned).
+fn ucmpti2(a: u128, b: u128) callconv(.c) i32 {
+    return if (a < b) 0 else if (a == b) 1 else 2;
+}
+
+/// Leading zero bits (128 for 0).
+fn clzti2(a: i128) callconv(.c) i32 {
+    return @as(i32, @intCast(@clz(@as(u128, @bitCast(a)))));
+}
+
+/// Trailing zero bits (128 for 0).
+fn ctzti2(a: i128) callconv(.c) i32 {
+    return @as(i32, @intCast(@ctz(@as(u128, @bitCast(a)))));
+}
+
+// WALL: the aarch64 backend cannot do `@popCount` and `@byteSwap` on 128-bit integers ("too big popcount
+// u128"), so these work on the two 64-bit halves.
+fn popcountti2(a: i128) callconv(.c) i32 {
+    const x: u128 = @bitCast(a);
+    return @as(i32, @popCount(lo64(x))) + @as(i32, @popCount(hi64(x)));
+}
+
+/// 1 when an odd number of bits is set, else 0.
+fn paritydi2(a: i64) callconv(.c) i32 {
+    return @as(i32, @intCast(@popCount(@as(u64, @bitCast(a))) & 1));
+}
+
+fn parityti2(a: i128) callconv(.c) i32 {
+    const x: u128 = @bitCast(a);
+    return (@as(i32, @popCount(lo64(x))) + @as(i32, @popCount(hi64(x)))) & 1;
+}
+
+fn bswapti2(a: i128) callconv(.c) i128 {
+    const x: u128 = @bitCast(a);
+    return @bitCast(join64(@byteSwap(lo64(x)), @byteSwap(hi64(x))));
+}
+
+/// Shifts take a count of 0 ..= 127 (the count is reduced modulo 128 here, so no count is undefined).
+fn ashlti3(a: i128, b: i32) callconv(.c) i128 {
+    return a << @as(u7, @truncate(@as(u32, @bitCast(b))));
+}
+
+fn ashrti3(a: i128, b: i32) callconv(.c) i128 {
+    return a >> @as(u7, @truncate(@as(u32, @bitCast(b))));
+}
+
+fn lshrti3(a: i128, b: i32) callconv(.c) i128 {
+    const x: u128 = @bitCast(a);
+    return @bitCast(x >> @as(u7, @truncate(@as(u32, @bitCast(b)))));
+}
+
+/// `a * b` wrapped; `*overflow` is 1 when the product does not fit, else 0.
+fn mulosi4(a: i32, b: i32, overflow: *raw c_int) callconv(.c) i32 {
+    const wide = @as(i64, a) *% @as(i64, b);
+    unsafe {
+        overflow.* = if (wide < @as(i64, min_i32) or wide > @as(i64, max_i32)) 1 else 0;
+    }
+    return @truncate(wide);
+}
+
+fn mulodi4(a: i64, b: i64, overflow: *raw c_int) callconv(.c) i64 {
+    const wide = @as(i128, a) *% @as(i128, b);
+    unsafe {
+        overflow.* = if (wide < @as(i128, min_i64) or wide > @as(i128, max_i64)) 1 else 0;
+    }
+    return @truncate(wide);
+}
+
+fn muloti4(a: i128, b: i128, overflow: *raw c_int) callconv(.c) i128 {
+    const res = a *% b;
+    // Hacker's Delight, "Overflow" / "Multiplication": the product overflowed when dividing it by one factor
+    // does not give the other (the case minInt * -1 is checked first because that division overflows too).
+    const ovf = (a < 0 and b == min_i128) or (a != 0 and sdivq(res, a) != b);
+    unsafe {
+        overflow.* = if (ovf) 1 else 0;
+    }
+    return res;
+}
+
+/// `a + b` wrapped; `*overflow` is 1 when the sum does not fit, else 0.
+fn addoti4(a: i128, b: i128, overflow: *raw c_int) callconv(.c) i128 {
+    const r = a +% b;
+    unsafe {
+        overflow.* = if ((b < 0) != (r < a)) 1 else 0;
+    }
+    return r;
+}
+
+/// `a - b` wrapped; `*overflow` is 1 when the difference does not fit, else 0.
+fn suboti4(a: i128, b: i128, overflow: *raw c_int) callconv(.c) i128 {
+    const r = a -% b;
+    unsafe {
+        overflow.* = if ((b > 0) != (r < a)) 1 else 0;
+    }
+    return r;
+}
+
+const min_i32: i32 = -2147483648;
+const max_i32: i32 = 2147483647;
+const min_i64: i64 = -9223372036854775808;
+const max_i64: i64 = 9223372036854775807;
