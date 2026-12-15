@@ -67,7 +67,7 @@ const Lowerer = struct {
 
     fn getRegionInitFn(l: *Lowerer) Sema.CompileError!Air.Inst.Ref {
         if (l.region_init_fn) |f| return f;
-        const f = try l.resolveRegionFn("init");
+        const f = try l.resolveRegionFn("initInline");
         l.region_init_fn = f;
         return f;
     }
@@ -193,21 +193,56 @@ const Lowerer = struct {
                 },
 
                 .gig_region_begin => {
+                    // A region starts in 2 KiB lent by this function's stack frame, so small regions never touch
+                    // the kernel (`Region.initInline`); the marker's slot becomes
+                    //   { buf = alloc [2048]u8 align(16); region = initInline(id, buf, 2048); br region }
                     const region_id = data.ty_pl.payload;
                     const init_fn = try l.getRegionInitFn();
-                    const id_val = try l.pt.intValue(.u32, region_id);
-                    const id_ref = Air.internedToRef(id_val.toIntern());
+                    const inline_bytes: u64 = 2048;
+                    const arr_ty = try l.pt.arrayType(.{ .len = inline_bytes, .child = .u8_type });
+                    const buf_ptr_ty = try l.pt.ptrType(.{
+                        .child = arr_ty.toIntern(),
+                        .flags = .{ .size = .one, .alignment = .fromByteUnits(16) },
+                    });
+                    const many_ptr_ty = try l.pt.ptrType(.{
+                        .child = .u8_type,
+                        .flags = .{ .size = .many },
+                        .gig_flags = .{ .is_raw = true },
+                    });
+                    const id_ref = Air.internedToRef((try l.pt.intValue(.u32, region_id)).toIntern());
+                    const len_ref = Air.internedToRef((try l.pt.intValue(.usize, inline_bytes)).toIntern());
 
-                    try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Call).@"struct".field_names.len + 1);
-                    const payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = 1 });
+                    const alloc_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                    try l.sema.air_instructions.append(l.gpa, .{ .tag = .alloc, .data = .{ .ty = buf_ptr_ty } });
+                    const cast_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                    try l.sema.air_instructions.append(l.gpa, .{
+                        .tag = .ptr_cast,
+                        .data = .{ .ty_op = .{ .ty = many_ptr_ty, .operand = alloc_idx.toRef() } },
+                    });
+
+                    try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Call).@"struct".field_names.len + 3 + @typeInfo(Air.Block).@"struct".field_names.len + 4);
+                    const call_payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = 3 });
                     l.sema.air_extra.appendAssumeCapacity(@backingInt(id_ref));
-
-                    l.sema.air_instructions.set(@backingInt(inst), .{
+                    l.sema.air_extra.appendAssumeCapacity(@backingInt(cast_idx.toRef()));
+                    l.sema.air_extra.appendAssumeCapacity(@backingInt(len_ref));
+                    const call_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                    try l.sema.air_instructions.append(l.gpa, .{
                         .tag = .call,
-                        .data = .{ .pl_op = .{
-                            .operand = init_fn,
-                            .payload = payload,
-                        } },
+                        .data = .{ .pl_op = .{ .operand = init_fn, .payload = call_payload } },
+                    });
+                    const br_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                    try l.sema.air_instructions.append(l.gpa, .{
+                        .tag = .br,
+                        .data = .{ .br = .{ .block_inst = inst, .operand = call_idx.toRef() } },
+                    });
+                    const blk_payload = l.sema.addExtraAssumeCapacity(Air.Block{ .body_len = 4 });
+                    l.sema.air_extra.appendAssumeCapacity(@backingInt(alloc_idx));
+                    l.sema.air_extra.appendAssumeCapacity(@backingInt(cast_idx));
+                    l.sema.air_extra.appendAssumeCapacity(@backingInt(call_idx));
+                    l.sema.air_extra.appendAssumeCapacity(@backingInt(br_idx));
+                    l.sema.air_instructions.set(@backingInt(inst), .{
+                        .tag = .block,
+                        .data = .{ .ty_pl = .{ .ty = data.ty_pl.ty, .payload = blk_payload } },
                     });
                     try l.region_handles.put(l.gpa, region_id, inst);
                     kept.appendAssumeCapacity(inst);

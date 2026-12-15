@@ -1406,63 +1406,117 @@ pub const Region = struct {
 
     pub const Error = error{OutOfMemory};
 
+    /// Bytes of the enclosing function's stack frame that a `region` block lends to its region as the first
+    /// chunk, so that small regions never touch the kernel.
+    pub const inline_bytes: usize = 2048;
+
     pub const State = struct {
+        /// The chunk allocations currently come from.
         base: [*]raw u8,
         cap: usize,
         offset: usize,
         id: u32,
+        /// Whether the first chunk (the one holding this `State`) is a mapping that `deinit` must release, as
+        /// opposed to stack memory lent by the compiler (`initInline`).
+        first_is_mapping: bool,
+        first_len: usize,
+        /// Overflow chunks, newest first.
+        chunks: ?*raw Chunk,
     };
 
+    const Chunk = struct {
+        next: ?*raw Chunk,
+        len: usize,
+    };
+
+    const chunk_bytes: usize = 64 * 1024;
+
+    /// A region whose first chunk is a fresh mapping.
     pub fn init(id: u32) Region {
         return unsafe blk: {
-            const cap: usize = 64 * 1024;
-            const raw_addr = mmapAnon(cap);
-            const state_ptr: *raw State = @ptrFromInt(raw_addr);
-            const data_start = alignForward(@sizeOf(State), 16);
-            state_ptr.* = .{
-                .base = @ptrFromInt(raw_addr),
-                .cap = cap,
-                .offset = data_start,
-                .id = id,
-            };
-            break :blk .{ .state = state_ptr };
+            const addr = mmapAnon(chunk_bytes);
+            if (addr == 0 or addr >= @as(usize, @bitCast(@as(isize, -4096)))) @trap();
+            break :blk start(@ptrFromInt(addr), chunk_bytes, id, true);
         };
     }
 
+    /// A region whose first chunk is `buf[0..len]`, memory the caller owns (16-byte aligned, at least 128
+    /// bytes): this is what a `region` block uses. More chunks are mapped when it fills up.
+    pub fn initInline(id: u32, buf: [*]raw u8, len: usize) Region {
+        return unsafe blk: {
+            break :blk start(buf, len, id, false);
+        };
+    }
+
+    unsafe fn start(buf: [*]raw u8, len: usize, id: u32, first_is_mapping: bool) Region {
+        const state_ptr: *raw State = @ptrCast(@alignCast(buf));
+        state_ptr.* = .{
+            .base = buf,
+            .cap = len,
+            .offset = alignForward(@sizeOf(State), 16),
+            .id = id,
+            .first_is_mapping = first_is_mapping,
+            .first_len = len,
+            .chunks = null,
+        };
+        return .{ .state = state_ptr };
+    }
+
+    /// Releases every chunk: the region and everything allocated from it is gone.
     pub fn deinit(self: Region) void {
         unsafe {
-            const addr = @intFromPtr(self.state.base);
-            const cap = self.state.cap;
-            if (addr != 0 and cap != 0) {
-                _ = munmapAnon(addr, cap);
-            }
+            const state = self.state;
+            const first_base = @intFromPtr(state);
+            const first_len = state.first_len;
+            const first_is_mapping = state.first_is_mapping;
+            freeChunks(state.chunks);
+            if (first_is_mapping) _ = munmapAnon(first_base, first_len);
         }
+    }
+
+    unsafe fn freeChunks(chunk_or_null: ?*raw Chunk) void {
+        const chunk = chunk_or_null orelse return;
+        const next = chunk.next;
+        const len = chunk.len;
+        _ = munmapAnon(@intFromPtr(chunk), len);
+        tail return freeChunks(next);
+    }
+
+    /// Carves `size` bytes aligned to `align_bytes` out of the current chunk, mapping a new chunk (big enough
+    /// for the request) when it does not fit.
+    unsafe fn bump(self: Region, size: usize, align_bytes: usize) Error![*]raw u8 {
+        const state = self.state;
+        const cur = alignForward(state.offset, align_bytes);
+        if (cur + size <= state.cap) {
+            state.offset = cur + size;
+            return @ptrFromInt(@intFromPtr(state.base) + cur);
+        }
+        const header = alignForward(@sizeOf(Chunk), 16);
+        const need = header + align_bytes + size;
+        const len = alignForward(if (need > chunk_bytes) need else chunk_bytes, 4096);
+        const addr = mmapAnon(len);
+        if (addr == 0 or addr >= @as(usize, @bitCast(@as(isize, -4096)))) return error.OutOfMemory;
+        const chunk: *raw Chunk = @ptrFromInt(addr);
+        chunk.* = .{ .next = state.chunks, .len = len };
+        state.chunks = chunk;
+        state.base = @ptrFromInt(addr);
+        state.cap = len;
+        state.offset = header;
+        tail return bump(self, size, align_bytes);
     }
 
     pub fn alloc(self: Region, comptime T: type, count: usize) region(self) Error![]T {
         return unsafe blk: {
-            const byte_len = count * @sizeOf(T);
-            const align_bytes = @alignOf(T);
-            const cur = alignForward(self.state.offset, align_bytes);
-            const next = cur + byte_len;
-            if (next > self.state.cap) break :blk error.OutOfMemory;
-            self.state.offset = next;
-            const addr = @intFromPtr(self.state.base) + cur;
-            const ptr: [*]raw const T = @ptrFromInt(addr);
+            const bytes = try bump(self, count * @sizeOf(T), @alignOf(T));
+            const ptr: [*]raw const T = @ptrCast(@alignCast(bytes));
             break :blk ptr[0..count];
         };
     }
 
     pub fn dupe(self: Region, comptime T: type, items: []T) region(self) Error![]T {
         return unsafe blk: {
-            const byte_len = items.len * @sizeOf(T);
-            const align_bytes = @alignOf(T);
-            const cur = alignForward(self.state.offset, align_bytes);
-            const next = cur + byte_len;
-            if (next > self.state.cap) break :blk error.OutOfMemory;
-            self.state.offset = next;
-            const addr = @intFromPtr(self.state.base) + cur;
-            const dst: [*]raw T = @ptrFromInt(addr);
+            const bytes = try bump(self, items.len * @sizeOf(T), @alignOf(T));
+            const dst: [*]raw T = @ptrCast(@alignCast(bytes));
             if (items.len > 0) {
                 const src: [*]raw const T = @ptrCast(items.ptr);
                 copyLoop(T, dst, src, 0, items.len);
@@ -1474,13 +1528,8 @@ pub const Region = struct {
 
     pub fn create(self: Region, comptime T: type, val: T) region(self) Error!&T {
         return unsafe blk: {
-            const align_bytes = @alignOf(T);
-            const cur = alignForward(self.state.offset, align_bytes);
-            const next = cur + @sizeOf(T);
-            if (next > self.state.cap) break :blk error.OutOfMemory;
-            self.state.offset = next;
-            const addr = @intFromPtr(self.state.base) + cur;
-            const dst: *raw T = @ptrFromInt(addr);
+            const bytes = try bump(self, @sizeOf(T), @alignOf(T));
+            const dst: *raw T = @ptrCast(@alignCast(bytes));
             dst.* = val;
             break :blk @ptrCast(dst);
         };
