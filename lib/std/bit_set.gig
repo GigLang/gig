@@ -1,0 +1,1613 @@
+//! This file defines several variants of bit sets.  A bit set
+//! is a densely stored set of integers with a known maximum,
+//! in which each integer gets a single bit.  Bit sets have very
+//! fast presence checks, update operations, and union and intersection
+//! operations.  However, if the number of possible items is very
+//! large and the number of actual items in a given set is usually
+//! small, they may be less memory efficient than an array set.
+//!
+//! There are four variants defined here:
+//!
+//! Integer:
+//!   A bit set with static size, which is backed by a single integer.
+//!   This set is good for sets with a small size, but may generate
+//!   inefficient code for larger sets, especially in debug mode.
+//!
+//! Array:
+//!   A bit set with static size, which is backed by an array of usize.
+//!   This set is good for sets with a larger size, but may use
+//!   more bytes than necessary if your set is small.
+//!
+//! Static:
+//!   Picks either Integer or Array depending on the requested
+//!   size.  The interfaces of these two types match exactly, except for fields.
+//!
+//! Dynamic:
+//!   A bit set with runtime-known size, backed by an allocated buffer of usize. It stores
+//!   its allocator (Zig's `DynamicManaged`; there is no unmanaged variant).
+//!
+//! Gig has no mutable references, so the sets are values: the operations that Zig performs in place
+//! (`set`, `unset`, `setUnion`, ...) take the set and return the updated one. The static sets are plain copyable
+//! values (`s = s.set(3)` is spelled `const t = s.set(3)`); `Dynamic` owns memory and is `unique`: its
+//! updating operations consume it and give it back, and `deinit` runs when its owner dies. Iterators are values
+//! too: `next` returns the iterator past the item and the item.
+
+const std = @import("std.gig");
+const mem = std.mem;
+
+/// Deprecated in Zig: use `Static`.
+pub const StaticBitSet = Static;
+
+/// Returns the optimal static bit set type for the specified number
+/// of elements: either `IntegerBitSet` or `ArrayBitSet`,
+/// both of which fulfill the same interface.
+/// The returned type will perform no allocations,
+/// can be copied by value, and does not require deinitialization.
+pub fn Static(comptime size: usize) type {
+    if (size <= @bitSizeOf(usize)) {
+        return Integer(size);
+    } else {
+        return Array(usize, size);
+    }
+}
+
+/// Deprecated in Zig: use `Integer`.
+pub const IntegerBitSet = Integer;
+
+/// A bit set with static size, which is backed by a single integer.
+/// This set is good for sets with a small size, but may generate
+/// inefficient code for larger sets, especially in debug mode.
+pub fn Integer(comptime size: u16) type {
+    return struct {
+        const Self = @This();
+
+        /// The number of items in this bit set
+        pub const bit_length: usize = size;
+
+        /// The integer type used to represent a mask in this bit set
+        pub const MaskInt = @Int(.unsigned, size);
+
+        /// The integer type used to shift a mask in this bit set
+        pub const ShiftInt = if (size == 0) u0 else std.math.Log2Int(MaskInt);
+
+        /// The bit mask, as a single integer
+        mask: MaskInt,
+
+        /// A bit set with no elements present.
+        pub const empty: Self = .{ .mask = 0 };
+
+        /// A bit set with all elements present.
+        pub const full: Self = .{ .mask = ~@as(MaskInt, 0) };
+
+        /// Returns the number of bits in this bit set
+        pub inline fn capacity(self: Self) usize {
+            _ = self;
+            return bit_length;
+        }
+
+        /// Returns true if the bit at the specified index
+        /// is present in the set, false otherwise.
+        pub fn isSet(self: Self, index: usize) bool {
+            std.debug.assert(index < bit_length);
+            return (self.mask & maskBit(index)) != 0;
+        }
+
+        /// Returns the total number of set bits in this bit set.
+        pub fn count(self: Self) usize {
+            return @popCount(self.mask);
+        }
+
+        /// Changes the value of the specified bit of the bit
+        /// set to match the passed boolean.
+        pub fn setValue(self: Self, index: usize, value: bool) Self {
+            std.debug.assert(index < bit_length);
+            if (MaskInt == u0) return self;
+            const bit = maskBit(index);
+            return .{ .mask = if (value) self.mask | bit else self.mask & ~bit };
+        }
+
+        /// Adds a specific bit to the bit set
+        pub fn set(self: Self, index: usize) Self {
+            std.debug.assert(index < bit_length);
+            return .{ .mask = self.mask | maskBit(index) };
+        }
+
+        /// Changes the value of all bits in the specified range to
+        /// match the passed boolean.
+        pub fn setRangeValue(self: Self, range: Range, value: bool) Self {
+            std.debug.assert(range.end <= bit_length);
+            std.debug.assert(range.start <= range.end);
+            if (range.start == range.end) return self;
+            if (MaskInt == u0) return self;
+            const below_end: MaskInt = if (range.end == bit_length) ~@as(MaskInt, 0) else maskBit(range.end) - 1;
+            const below_start: MaskInt = maskBit(range.start) - 1;
+            const in_range = below_end & ~below_start;
+            return .{ .mask = if (value) self.mask | in_range else self.mask & ~in_range };
+        }
+
+        /// Removes a specific bit from the bit set
+        pub fn unset(self: Self, index: usize) Self {
+            std.debug.assert(index < bit_length);
+            if (MaskInt == u0) return self;
+            return .{ .mask = self.mask & ~maskBit(index) };
+        }
+
+        /// Flips a specific bit in the bit set
+        pub fn toggle(self: Self, index: usize) Self {
+            std.debug.assert(index < bit_length);
+            return .{ .mask = self.mask ^ maskBit(index) };
+        }
+
+        /// Flips all bits in this bit set which are present
+        /// in the toggles bit set.
+        pub fn toggleSet(self: Self, toggles: Self) Self {
+            return .{ .mask = self.mask ^ toggles.mask };
+        }
+
+        /// Flips every bit in the bit set.
+        pub fn toggleAll(self: Self) Self {
+            return .{ .mask = ~self.mask };
+        }
+
+        /// Set all bits to 0.
+        pub fn unsetAll(self: Self) Self {
+            _ = self;
+            return empty;
+        }
+
+        /// Set all bits to 1.
+        pub fn setAll(self: Self) Self {
+            _ = self;
+            return full;
+        }
+
+        /// Performs a union of two bit sets. Bits in the result are
+        /// set if the corresponding bits were set in either input.
+        pub fn setUnion(self: Self, other: Self) Self {
+            return .{ .mask = self.mask | other.mask };
+        }
+
+        /// Performs an intersection of two bit sets. Bits in the result are
+        /// set if the corresponding bits were set in both inputs.
+        pub fn setIntersection(self: Self, other: Self) Self {
+            return .{ .mask = self.mask & other.mask };
+        }
+
+        /// Finds the index of the first set bit.
+        /// If no bits are set, returns null.
+        pub fn findFirstSet(self: Self) ?usize {
+            const mask = self.mask;
+            if (mask == 0) return null;
+            return @ctz(mask);
+        }
+
+        /// Finds the index of the last set bit.
+        /// If no bits are set, returns null.
+        pub fn findLastSet(self: Self) ?usize {
+            const mask = self.mask;
+            if (mask == 0) return null;
+            return bit_length - @clz(mask) - 1;
+        }
+
+        /// Finds the index of the first set bit, and unsets it.
+        /// Returns the set without that bit and the index; if no bits are set, the same set and null.
+        pub fn toggleFirstSet(self: Self) struct { Self, ?usize } {
+            const mask = self.mask;
+            if (mask == 0) return .{ self, null };
+            return .{ .{ .mask = mask & (mask - 1) }, @ctz(mask) };
+        }
+
+        /// Returns true iff every corresponding bit in both
+        /// bit sets are the same.
+        pub fn eql(self: Self, other: Self) bool {
+            return bit_length == 0 or self.mask == other.mask;
+        }
+
+        /// Returns true iff the first bit set is the subset
+        /// of the second one.
+        pub fn subsetOf(self: Self, other: Self) bool {
+            return self.intersectWith(other).eql(self);
+        }
+
+        /// Returns true iff the first bit set is the superset
+        /// of the second one.
+        pub fn supersetOf(self: Self, other: Self) bool {
+            return other.subsetOf(self);
+        }
+
+        /// Returns the complement bit sets. Bits in the result
+        /// are set if the corresponding bits were not set.
+        pub fn complement(self: Self) Self {
+            return self.toggleAll();
+        }
+
+        /// Returns the union of two bit sets. Bits in the
+        /// result are set if the corresponding bits were set
+        /// in either input.
+        pub fn unionWith(self: Self, other: Self) Self {
+            return self.setUnion(other);
+        }
+
+        /// Returns the intersection of two bit sets. Bits in
+        /// the result are set if the corresponding bits were
+        /// set in both inputs.
+        pub fn intersectWith(self: Self, other: Self) Self {
+            return self.setIntersection(other);
+        }
+
+        /// Returns the xor of two bit sets. Bits in the
+        /// result are set if the corresponding bits were
+        /// not the same in both inputs.
+        pub fn xorWith(self: Self, other: Self) Self {
+            return self.toggleSet(other);
+        }
+
+        /// Returns the difference of two bit sets. Bits in
+        /// the result are set if set in the first but not
+        /// set in the second set.
+        pub fn differenceWith(self: Self, other: Self) Self {
+            return self.setIntersection(other.complement());
+        }
+
+        /// Iterates through the items in the set, according to the options.
+        /// The default options (.{}) will iterate indices of set bits in
+        /// ascending order.
+        pub fn iterator(self: &Self, comptime options: IteratorOptions) Iterator(options) {
+            return .{
+                .bits_remain = switch (options.kind) {
+                    .set => self.mask,
+                    .unset => ~self.mask,
+                },
+            };
+        }
+
+        pub fn Iterator(comptime options: IteratorOptions) type {
+            return SingleWordIterator(options.direction);
+        }
+
+        fn SingleWordIterator(comptime direction: IteratorOptions.Direction) type {
+            return struct {
+                const IterSelf = @This();
+                // all bits which have not yet been iterated over
+                bits_remain: MaskInt,
+
+                /// Returns the iterator past the next unvisited bit and the index of that bit,
+                /// or the same iterator and null when all have been visited.
+                pub fn next(self: IterSelf) struct { IterSelf, ?usize } {
+                    if (self.bits_remain == 0) return .{ self, null };
+
+                    switch (direction) {
+                        .forward => {
+                            const next_index = @ctz(self.bits_remain);
+                            return .{ .{ .bits_remain = self.bits_remain & (self.bits_remain - 1) }, next_index };
+                        },
+                        .reverse => {
+                            const leading_zeroes = @clz(self.bits_remain);
+                            const top_bit: usize = (@bitSizeOf(MaskInt) - 1) - leading_zeroes;
+                            return .{ .{ .bits_remain = self.bits_remain & (maskBit(top_bit) -% 1) }, top_bit };
+                        },
+                    }
+                }
+            };
+        }
+
+        fn maskBit(index: usize) MaskInt {
+            if (MaskInt == u0) return 0;
+            return @as(MaskInt, 1) << @as(ShiftInt, @intCast(index));
+        }
+    };
+}
+
+/// Deprecated in Zig: use `Array`.
+pub const ArrayBitSet = Array;
+
+/// A bit set with static size, which is backed by an array of usize.
+/// This set is good for sets with a larger size, but may use
+/// more bytes than necessary if your set is small.
+pub fn Array(comptime MaskIntType: type, comptime size: usize) type {
+    const mask_info = @typeInfo(MaskIntType);
+
+    // Make sure the mask int is indeed an int
+    if (mask_info != .int) @compileError("Array can only operate on integer masks, but was passed " ++ @typeName(MaskIntType));
+
+    // It must also be unsigned.
+    if (mask_info.int.signedness != .unsigned) @compileError("Array requires an unsigned integer mask type, but was passed " ++ @typeName(MaskIntType));
+
+    // And it must not be empty.
+    if (MaskIntType == u0)
+        @compileError("Array requires a sized integer for its mask int.  u0 does not work.");
+
+    // We use shift and truncate to decompose indices into mask indices and bit indices.
+    // This operation requires that the mask has an exact power of two number of bits.
+    if (!std.math.isPowerOfTwo(@bitSizeOf(MaskIntType)))
+        @compileError("Array was passed integer type " ++ @typeName(MaskIntType) ++ ", which is not a power of two.");
+
+    // Make sure the integer has no padding bits.
+    if (@bitSizeOf(MaskIntType) != @sizeOf(MaskIntType) * mem.byte_size_in_bits)
+        @compileError("Array was passed integer type " ++ @typeName(MaskIntType) ++ ", which contains padding bits.");
+
+    return struct {
+        const Self = @This();
+
+        /// The number of items in this bit set
+        pub const bit_length: usize = size;
+
+        /// The integer type used to represent a mask in this bit set
+        pub const MaskInt = MaskIntType;
+
+        /// The integer type used to shift a mask in this bit set
+        pub const ShiftInt = std.math.Log2Int(MaskInt);
+
+        // bits in one mask
+        const mask_len = @bitSizeOf(MaskInt);
+        // total number of masks
+        const num_masks = (size + mask_len - 1) / mask_len;
+        // padding bits in the last mask (may be 0)
+        const last_pad_bits = mask_len * num_masks - size;
+        // Mask of valid bits in the last mask.
+        // All functions will ensure that the invalid
+        // bits in the last mask are zero.
+        pub const last_item_mask = ~@as(MaskInt, 0) >> last_pad_bits;
+
+        /// The bit masks, ordered with lower indices first.
+        /// Padding bits at the end are zero.
+        masks: [num_masks]MaskInt,
+
+        /// A bit set with no elements present.
+        pub const empty: Self = .{ .masks = @splat(0) };
+
+        /// A bit set with all elements present.
+        pub const full: Self = .{ .masks = fullMasks() };
+
+        fn fullMasks() [num_masks]MaskInt {
+            if (num_masks == 0) return .{};
+            const head: [num_masks - 1]MaskInt = @splat(~@as(MaskInt, 0));
+            return head ++ [_]MaskInt{last_item_mask};
+        }
+
+        /// Returns the number of bits in this bit set
+        pub inline fn capacity(self: Self) usize {
+            _ = self;
+            return bit_length;
+        }
+
+        /// Returns true if the bit at the specified index
+        /// is present in the set, false otherwise.
+        pub fn isSet(self: Self, index: usize) bool {
+            std.debug.assert(index < bit_length);
+            if (num_masks == 0) return false; // doesn't compile in this case
+            return (self.masks[maskIndex(index)] & maskBit(index)) != 0;
+        }
+
+        /// Returns the total number of set bits in this bit set.
+        pub fn count(self: Self) usize {
+            // not a call of `countFrom` for 0 masks: a zero-size array cannot be passed to a tail call
+            if (num_masks == 0) return 0;
+            return countFrom(self.masks, 0, 0);
+        }
+
+        fn countFrom(masks: [num_masks]MaskInt, i: usize, acc: usize) usize {
+            if (i >= num_masks) return acc;
+            tail return countFrom(masks, i + 1, acc + @popCount(masks[i]));
+        }
+
+        /// Changes the value of the specified bit of the bit
+        /// set to match the passed boolean.
+        pub fn setValue(self: Self, index: usize, value: bool) Self {
+            std.debug.assert(index < bit_length);
+            if (num_masks == 0) return self;
+            const i = maskIndex(index);
+            const bit = maskBit(index);
+            return .{ .masks = mem.arrayWith(MaskInt, num_masks, self.masks, i, if (value) self.masks[i] | bit else self.masks[i] & ~bit) };
+        }
+
+        /// Adds a specific bit to the bit set
+        pub fn set(self: Self, index: usize) Self {
+            return self.setValue(index, true);
+        }
+
+        /// Removes a specific bit from the bit set
+        pub fn unset(self: Self, index: usize) Self {
+            return self.setValue(index, false);
+        }
+
+        /// Flips a specific bit in the bit set
+        pub fn toggle(self: Self, index: usize) Self {
+            std.debug.assert(index < bit_length);
+            if (num_masks == 0) return self;
+            const i = maskIndex(index);
+            return .{ .masks = mem.arrayWith(MaskInt, num_masks, self.masks, i, self.masks[i] ^ maskBit(index)) };
+        }
+
+        const RangeContext = struct {
+            masks: [num_masks]MaskInt,
+            range: Range,
+            value: bool,
+        };
+
+        /// Changes the value of all bits in the specified range to
+        /// match the passed boolean.
+        pub fn setRangeValue(self: Self, range: Range, value: bool) Self {
+            std.debug.assert(range.end <= bit_length);
+            std.debug.assert(range.start <= range.end);
+            if (range.start == range.end) return self;
+            if (num_masks == 0) return self;
+            return .{ .masks = mem.arrayGenerateCtx(MaskInt, num_masks, RangeContext{ .masks = self.masks, .range = range, .value = value }, &rangeMaskAt) };
+        }
+
+        fn rangeMaskAt(ctx: RangeContext, i: usize) MaskInt {
+            const word_start = i * mask_len;
+            const start = @max(ctx.range.start, word_start);
+            const end = @min(ctx.range.end, word_start + mask_len);
+            if (start >= end) return ctx.masks[i];
+            // the bits `start - word_start .. end - word_start` of this mask
+            const width = end - start;
+            const bits: MaskInt = (~@as(MaskInt, 0) >> @as(ShiftInt, @intCast(mask_len - width))) << @as(ShiftInt, @intCast(start - word_start));
+            return if (ctx.value) ctx.masks[i] | bits else ctx.masks[i] & ~bits;
+        }
+
+        const Pair = struct {
+            a: [num_masks]MaskInt,
+            b: [num_masks]MaskInt,
+        };
+
+        fn xorAt(p: Pair, i: usize) MaskInt {
+            return p.a[i] ^ p.b[i];
+        }
+
+        fn orAt(p: Pair, i: usize) MaskInt {
+            return p.a[i] | p.b[i];
+        }
+
+        fn andAt(p: Pair, i: usize) MaskInt {
+            return p.a[i] & p.b[i];
+        }
+
+        fn differenceAt(p: Pair, i: usize) MaskInt {
+            return p.a[i] & ~p.b[i];
+        }
+
+        fn notAt(masks: [num_masks]MaskInt, i: usize) MaskInt {
+            const flipped = ~masks[i];
+            // Zero the padding bits
+            return if (i == num_masks - 1) flipped & last_item_mask else flipped;
+        }
+
+        /// Flips all bits in this bit set which are present
+        /// in the toggles bit set.
+        pub fn toggleSet(self: Self, toggles: Self) Self {
+            if (num_masks == 0) return self;
+            return .{ .masks = mem.arrayGenerateCtx(MaskInt, num_masks, Pair{ .a = self.masks, .b = toggles.masks }, &xorAt) };
+        }
+
+        /// Flips every bit in the bit set.
+        pub fn toggleAll(self: Self) Self {
+            if (num_masks == 0) return self;
+            return .{ .masks = mem.arrayGenerateCtx(MaskInt, num_masks, self.masks, &notAt) };
+        }
+
+        /// Set all bits to 0.
+        pub fn unsetAll(self: Self) Self {
+            _ = self;
+            return empty;
+        }
+
+        /// Set all bits to 1.
+        pub fn setAll(self: Self) Self {
+            _ = self;
+            return full;
+        }
+
+        /// Performs a union of two bit sets. Bits in the result are
+        /// set if the corresponding bits were set in either input.
+        pub fn setUnion(self: Self, other: Self) Self {
+            if (num_masks == 0) return self;
+            return .{ .masks = mem.arrayGenerateCtx(MaskInt, num_masks, Pair{ .a = self.masks, .b = other.masks }, &orAt) };
+        }
+
+        /// Performs an intersection of two bit sets. Bits in the result are
+        /// set if the corresponding bits were set in both inputs.
+        pub fn setIntersection(self: Self, other: Self) Self {
+            if (num_masks == 0) return self;
+            return .{ .masks = mem.arrayGenerateCtx(MaskInt, num_masks, Pair{ .a = self.masks, .b = other.masks }, &andAt) };
+        }
+
+        /// Finds the index of the first set bit.
+        /// If no bits are set, returns null.
+        pub fn findFirstSet(self: Self) ?usize {
+            for (self.masks, 0..) |mask, i| {
+                if (mask != 0) return i * mask_len + @ctz(mask);
+            }
+            return null;
+        }
+
+        /// Finds the index of the last set bit.
+        /// If no bits are set, returns null.
+        pub fn findLastSet(self: Self) ?usize {
+            for (0..num_masks) |k| {
+                const i = num_masks - 1 - k;
+                if (self.masks[i] != 0) return i * mask_len + (mask_len - 1 - @clz(self.masks[i]));
+            }
+            return null;
+        }
+
+        /// Finds the index of the first set bit, and unsets it.
+        /// Returns the set without that bit and the index; if no bits are set, the same set and null.
+        pub fn toggleFirstSet(self: Self) struct { Self, ?usize } {
+            for (self.masks, 0..) |mask, i| {
+                if (mask != 0) {
+                    const index = i * mask_len + @ctz(mask);
+                    return .{ .{ .masks = mem.arrayWith(MaskInt, num_masks, self.masks, i, mask & (mask - 1)) }, index };
+                }
+            }
+            return .{ self, null };
+        }
+
+        /// Returns true iff every corresponding bit in both
+        /// bit sets are the same.
+        pub fn eql(self: Self, other: Self) bool {
+            for (self.masks, other.masks) |a, b| {
+                if (a != b) return false;
+            }
+            return true;
+        }
+
+        /// Returns true iff the first bit set is the subset
+        /// of the second one.
+        pub fn subsetOf(self: Self, other: Self) bool {
+            return self.intersectWith(other).eql(self);
+        }
+
+        /// Returns true iff the first bit set is the superset
+        /// of the second one.
+        pub fn supersetOf(self: Self, other: Self) bool {
+            return other.subsetOf(self);
+        }
+
+        /// Returns the complement bit sets. Bits in the result
+        /// are set if the corresponding bits were not set.
+        pub fn complement(self: Self) Self {
+            return self.toggleAll();
+        }
+
+        /// Returns the union of two bit sets. Bits in the
+        /// result are set if the corresponding bits were set
+        /// in either input.
+        pub fn unionWith(self: Self, other: Self) Self {
+            return self.setUnion(other);
+        }
+
+        /// Returns the intersection of two bit sets. Bits in
+        /// the result are set if the corresponding bits were
+        /// set in both inputs.
+        pub fn intersectWith(self: Self, other: Self) Self {
+            return self.setIntersection(other);
+        }
+
+        /// Returns the xor of two bit sets. Bits in the
+        /// result are set if the corresponding bits were
+        /// not the same in both inputs.
+        pub fn xorWith(self: Self, other: Self) Self {
+            return self.toggleSet(other);
+        }
+
+        /// Returns the difference of two bit sets. Bits in
+        /// the result are set if set in the first but not
+        /// set in the second set.
+        pub fn differenceWith(self: Self, other: Self) Self {
+            if (num_masks == 0) return self;
+            return .{ .masks = mem.arrayGenerateCtx(MaskInt, num_masks, Pair{ .a = self.masks, .b = other.masks }, &differenceAt) };
+        }
+
+        /// Iterates through the items in the set, according to the options.
+        /// The default options (.{}) will iterate indices of set bits in
+        /// ascending order. The iterator reads the masks of the set that it borrows.
+        pub fn iterator(self: &Self, comptime options: IteratorOptions) Iterator(options) {
+            return Iterator(options).init(&self.masks, last_item_mask);
+        }
+
+        pub fn Iterator(comptime options: IteratorOptions) type {
+            return GenericIterator(MaskInt, options);
+        }
+
+        fn maskBit(index: usize) MaskInt {
+            return @as(MaskInt, 1) << @as(ShiftInt, @truncate(index));
+        }
+
+        fn maskIndex(index: usize) usize {
+            return index >> @bitSizeOf(ShiftInt);
+        }
+    };
+}
+
+/// Deprecated in Zig: use `Dynamic`.
+pub const DynamicBitSet = Dynamic;
+
+/// A bit set with runtime-known size, backed by an allocated buffer of `usize` masks. It owns its memory:
+/// the updating operations consume the set and return the updated one, and `deinit` runs when the owner dies.
+/// Padding bits in the last mask are always zero.
+///
+/// Deviations from Zig's `DynamicManaged`: operations that allocate (`resize`) consume the set, and if they fail
+/// the set is released (there is no "unchanged on error"); `toggleSet(a, a)` is spelled `unsetAll`, since a
+/// consumed set cannot also be borrowed.
+pub const Dynamic = struct {
+    allocator: mem.Allocator,
+    /// The masks, `numMasks(bit_length)` of them.
+    masks: [*]raw MaskInt,
+    /// The number of items in this bit set
+    bit_length: usize,
+
+    const Self = @This();
+
+    /// The integer type used to represent a mask in this bit set
+    pub const MaskInt = usize;
+
+    /// The integer type used to shift a mask in this bit set
+    pub const ShiftInt = std.math.Log2Int(MaskInt);
+
+    const mask_len = @bitSizeOf(MaskInt);
+
+    fn numMasks(bit_length: usize) usize {
+        return (bit_length + (mask_len - 1)) / mask_len;
+    }
+
+    /// Creates a bit set with no elements present.
+    pub fn initEmpty(allocator: mem.Allocator, bit_length: usize) mem.Allocator.Error!unique Self {
+        return initFilled(allocator, bit_length, false);
+    }
+
+    /// Creates a bit set with all elements present.
+    pub fn initFull(allocator: mem.Allocator, bit_length: usize) mem.Allocator.Error!unique Self {
+        return initFilled(allocator, bit_length, true);
+    }
+
+    fn initFilled(allocator: mem.Allocator, bit_length: usize, value: bool) mem.Allocator.Error!unique Self {
+        const result = unsafe blk: {
+            const masks = try allocMasks(allocator, numMasks(bit_length));
+            fillMasks(masks, 0, numMasks(bit_length), if (value) ~@as(MaskInt, 0) else 0);
+            break :blk build(allocator, masks, bit_length);
+        };
+        return result.clearPadding();
+    }
+
+    fn build(allocator: mem.Allocator, masks: [*]raw MaskInt, bit_length: usize) unique Self {
+        return .{ .allocator = allocator, .masks = masks, .bit_length = bit_length };
+    }
+
+    /// Resizes to a new length. If the new length is larger than the old length, fills the new bits with `fill`.
+    /// The old buffer is released, and so is the set if the allocation fails.
+    pub fn resize(self: unique Self, new_len: usize, fill: bool) mem.Allocator.Error!unique Self {
+        const old_masks = numMasks(self.bit_length);
+        const new_masks = numMasks(new_len);
+        const result = unsafe blk: {
+            const masks = try allocMasks(self.allocator, new_masks);
+            // keep the bits below the shorter length, then fill the rest
+            const keep = if (new_masks < old_masks) new_masks else old_masks;
+            copyMasks(masks, self.masks, 0, keep);
+            fillMasks(masks, keep, new_masks, 0);
+            if (fill and new_len > self.bit_length) {
+                // the padding bits of the old last mask were zero: set the bits from the old length on
+                setBitRange(masks, self.bit_length, new_len, true);
+            }
+            break :blk build(self.allocator, masks, new_len);
+        };
+        // `self` dies here: its destructor frees the old buffer.
+        return result.clearPadding();
+    }
+
+    /// Frees the memory. Runs when the owner of the set dies.
+    pub fn deinit(self: unique Self) void {
+        unsafe {
+            freeMasks(self.allocator, self.masks, numMasks(self.bit_length));
+        }
+    }
+
+    /// Creates a duplicate of this bit set, using the new allocator.
+    pub fn clone(self: &Self, new_allocator: mem.Allocator) mem.Allocator.Error!unique Self {
+        const n = numMasks(self.bit_length);
+        return unsafe blk: {
+            const masks = try allocMasks(new_allocator, n);
+            copyMasks(masks, self.masks, 0, n);
+            break :blk build(new_allocator, masks, self.bit_length);
+        };
+    }
+
+    /// Returns the number of bits in this bit set
+    pub fn capacity(self: &Self) usize {
+        return self.bit_length;
+    }
+
+    /// Returns true if the bit at the specified index
+    /// is present in the set, false otherwise.
+    pub fn isSet(self: &Self, index: usize) bool {
+        std.debug.assert(index < self.bit_length);
+        return unsafe blk: {
+            break :blk (self.masks[maskIndex(index)] & maskBit(index)) != 0;
+        };
+    }
+
+    /// Returns the total number of set bits in this bit set.
+    pub fn count(self: &Self) usize {
+        return unsafe blk: {
+            break :blk countFrom(self.masks, 0, numMasks(self.bit_length), 0);
+        };
+    }
+
+    /// Changes the value of the specified bit of the bit
+    /// set to match the passed boolean.
+    pub fn setValue(self: unique Self, index: usize, value: bool) unique Self {
+        std.debug.assert(index < self.bit_length);
+        unsafe {
+            const i = maskIndex(index);
+            if (value) {
+                self.masks[i] = self.masks[i] | maskBit(index);
+            } else {
+                self.masks[i] = self.masks[i] & ~maskBit(index);
+            }
+        }
+        return move self;
+    }
+
+    /// Adds a specific bit to the bit set
+    pub fn set(self: unique Self, index: usize) unique Self {
+        return self.setValue(index, true);
+    }
+
+    /// Removes a specific bit from the bit set
+    pub fn unset(self: unique Self, index: usize) unique Self {
+        return self.setValue(index, false);
+    }
+
+    /// Flips a specific bit in the bit set
+    pub fn toggle(self: unique Self, index: usize) unique Self {
+        std.debug.assert(index < self.bit_length);
+        unsafe {
+            const i = maskIndex(index);
+            self.masks[i] = self.masks[i] ^ maskBit(index);
+        }
+        return move self;
+    }
+
+    /// Changes the value of all bits in the specified range to
+    /// match the passed boolean.
+    pub fn setRangeValue(self: unique Self, range: Range, value: bool) unique Self {
+        std.debug.assert(range.end <= self.bit_length);
+        std.debug.assert(range.start <= range.end);
+        unsafe {
+            setBitRange(self.masks, range.start, range.end, value);
+        }
+        return move self;
+    }
+
+    /// Flips all bits in this bit set which are present
+    /// in the toggles bit set. Both must have the same length.
+    pub fn toggleSet(self: unique Self, toggles: &Self) unique Self {
+        std.debug.assert(self.bit_length == toggles.bit_length);
+        unsafe {
+            for (0..numMasks(self.bit_length)) |i| {
+                self.masks[i] = self.masks[i] ^ toggles.masks[i];
+            }
+        }
+        return move self;
+    }
+
+    /// Flips every bit in the bit set.
+    pub fn toggleAll(self: unique Self) unique Self {
+        unsafe {
+            for (0..numMasks(self.bit_length)) |i| {
+                self.masks[i] = ~self.masks[i];
+            }
+        }
+        return self.clearPadding();
+    }
+
+    /// Set all bits to 0.
+    pub fn unsetAll(self: unique Self) unique Self {
+        unsafe {
+            fillMasks(self.masks, 0, numMasks(self.bit_length), 0);
+        }
+        return move self;
+    }
+
+    /// Set all bits to 1.
+    pub fn setAll(self: unique Self) unique Self {
+        unsafe {
+            fillMasks(self.masks, 0, numMasks(self.bit_length), ~@as(MaskInt, 0));
+        }
+        return self.clearPadding();
+    }
+
+    /// Performs a union of two bit sets. Bits in the result are
+    /// set if the corresponding bits were set in either input.
+    /// The two sets must have the same length.
+    pub fn setUnion(self: unique Self, other: &Self) unique Self {
+        std.debug.assert(self.bit_length == other.bit_length);
+        unsafe {
+            for (0..numMasks(self.bit_length)) |i| {
+                self.masks[i] = self.masks[i] | other.masks[i];
+            }
+        }
+        return move self;
+    }
+
+    /// Performs an intersection of two bit sets. Bits in the result are
+    /// set if the corresponding bits were set in both inputs.
+    /// The two sets must have the same length.
+    pub fn setIntersection(self: unique Self, other: &Self) unique Self {
+        std.debug.assert(self.bit_length == other.bit_length);
+        unsafe {
+            for (0..numMasks(self.bit_length)) |i| {
+                self.masks[i] = self.masks[i] & other.masks[i];
+            }
+        }
+        return move self;
+    }
+
+    /// Finds the index of the first set bit.
+    /// If no bits are set, returns null.
+    pub fn findFirstSet(self: &Self) ?usize {
+        return unsafe blk: {
+            for (0..numMasks(self.bit_length)) |i| {
+                if (self.masks[i] != 0) break :blk i * mask_len + @ctz(self.masks[i]);
+            }
+            break :blk null;
+        };
+    }
+
+    /// Finds the index of the last set bit.
+    /// If no bits are set, returns null.
+    pub fn findLastSet(self: &Self) ?usize {
+        return unsafe blk: {
+            const n = numMasks(self.bit_length);
+            for (0..n) |k| {
+                const i = n - 1 - k;
+                if (self.masks[i] != 0) break :blk i * mask_len + (mask_len - 1 - @clz(self.masks[i]));
+            }
+            break :blk null;
+        };
+    }
+
+    /// Finds the index of the first set bit, and unsets it.
+    /// Returns the set without that bit and the index; if no bits are set, the same set and null.
+    pub fn toggleFirstSet(self: unique Self) struct { unique Self, ?usize } {
+        const found = unsafe blk: {
+            for (0..numMasks(self.bit_length)) |i| {
+                const mask = self.masks[i];
+                if (mask != 0) {
+                    self.masks[i] = mask & (mask - 1);
+                    break :blk @as(?usize, i * mask_len + @ctz(mask));
+                }
+            }
+            break :blk @as(?usize, null);
+        };
+        return .{ move self, found };
+    }
+
+    /// Returns true iff every corresponding bit in both
+    /// bit sets are the same.
+    pub fn eql(self: &Self, other: &Self) bool {
+        if (self.bit_length != other.bit_length) return false;
+        return unsafe blk: {
+            for (0..numMasks(self.bit_length)) |i| {
+                if (self.masks[i] != other.masks[i]) break :blk false;
+            }
+            break :blk true;
+        };
+    }
+
+    /// Returns true iff the first bit set is the subset
+    /// of the second one. Both must have the same length.
+    pub fn subsetOf(self: &Self, other: &Self) bool {
+        std.debug.assert(self.bit_length == other.bit_length);
+        return unsafe blk: {
+            for (0..numMasks(self.bit_length)) |i| {
+                if (self.masks[i] & other.masks[i] != self.masks[i]) break :blk false;
+            }
+            break :blk true;
+        };
+    }
+
+    /// Returns true iff the first bit set is the superset
+    /// of the second one. Both must have the same length.
+    pub fn supersetOf(self: &Self, other: &Self) bool {
+        return other.subsetOf(self);
+    }
+
+    /// Iterates through the items in the set, according to the options.
+    /// The default options (.{}) will iterate indices of set bits in
+    /// ascending order. The iterator reads the masks of the set that it borrows.
+    pub fn iterator(self: &Self, comptime options: IteratorOptions) GenericIterator(MaskInt, options) {
+        const n = numMasks(self.bit_length);
+        const words: []MaskInt = unsafe blk: {
+            const ro: [*]raw const MaskInt = self.masks;
+            break :blk ro[0..n];
+        };
+        const last_pad_bits = mask_len * n - self.bit_length;
+        return GenericIterator(MaskInt, options).init(words, ~@as(MaskInt, 0) >> @as(ShiftInt, @intCast(last_pad_bits % mask_len)));
+    }
+
+    // Zeroes the padding bits of the last mask.
+    fn clearPadding(self: unique Self) unique Self {
+        const n = numMasks(self.bit_length);
+        const pad = mask_len * n - self.bit_length;
+        if (n > 0 and pad > 0) {
+            unsafe {
+                self.masks[n - 1] = self.masks[n - 1] & (~@as(MaskInt, 0) >> @as(ShiftInt, @intCast(pad)));
+            }
+        }
+        return move self;
+    }
+
+    unsafe fn allocMasks(allocator: mem.Allocator, n: usize) mem.Allocator.Error![*]raw MaskInt {
+        const byte_len = n * @sizeOf(MaskInt);
+        const raw_bytes = try allocator.vtable.allocBytes(allocator.ptr, if (byte_len == 0) 1 else byte_len, @alignOf(MaskInt));
+        return @ptrCast(@alignCast(raw_bytes));
+    }
+
+    unsafe fn freeMasks(allocator: mem.Allocator, masks: [*]raw MaskInt, n: usize) void {
+        const bytes: [*]raw u8 = @ptrCast(masks);
+        const byte_len = n * @sizeOf(MaskInt);
+        allocator.vtable.freeBytes(allocator.ptr, bytes, if (byte_len == 0) 1 else byte_len);
+    }
+
+    unsafe fn fillMasks(masks: [*]raw MaskInt, from: usize, to: usize, value: MaskInt) void {
+        for (from..to) |i| {
+            masks[i] = value;
+        }
+    }
+
+    unsafe fn copyMasks(dst: [*]raw MaskInt, src: [*]raw MaskInt, from: usize, to: usize) void {
+        for (from..to) |i| {
+            dst[i] = src[i];
+        }
+    }
+
+    unsafe fn countFrom(masks: [*]raw MaskInt, i: usize, n: usize, acc: usize) usize {
+        if (i >= n) return acc;
+        tail return countFrom(masks, i + 1, n, acc + @popCount(masks[i]));
+    }
+
+    /// Sets the bits in `start..end` of the masks to `value`.
+    unsafe fn setBitRange(masks: [*]raw MaskInt, start: usize, end: usize, value: bool) void {
+        if (start >= end) return;
+        const first = start / mask_len;
+        const last = (end - 1) / mask_len;
+        for (first..last + 1) |i| {
+            const word_start = i * mask_len;
+            const lo = if (start > word_start) start else word_start;
+            const hi = if (end < word_start + mask_len) end else word_start + mask_len;
+            const width = hi - lo;
+            const bits: MaskInt = (~@as(MaskInt, 0) >> @as(ShiftInt, @intCast(mask_len - width))) << @as(ShiftInt, @intCast(lo - word_start));
+            masks[i] = if (value) masks[i] | bits else masks[i] & ~bits;
+        }
+    }
+
+    fn maskBit(index: usize) MaskInt {
+        return @as(MaskInt, 1) << @as(ShiftInt, @truncate(index));
+    }
+
+    fn maskIndex(index: usize) usize {
+        return index >> @bitSizeOf(ShiftInt);
+    }
+};
+
+pub const IteratorOptions = struct {
+    /// determines which bits should be visited
+    kind: Type = .set,
+    /// determines the order in which bit indices should be visited
+    direction: Direction = .forward,
+
+    pub const Type = enum {
+        /// visit indexes of set bits
+        set,
+        /// visit indexes of unset bits
+        unset,
+    };
+
+    pub const Direction = enum {
+        /// visit indices in ascending order
+        forward,
+        /// visit indices in descending order.
+        /// Note that this may be slightly more expensive than forward iteration.
+        reverse,
+    };
+};
+
+// The iterator is reusable between several bit set types
+fn GenericIterator(comptime MaskInt: type, comptime options: IteratorOptions) type {
+    const ShiftInt = std.math.Log2Int(MaskInt);
+    const kind = options.kind;
+    const direction = options.direction;
+    return struct {
+        const Self = @This();
+
+        // all bits which have not yet been iterated over
+        bits_remain: MaskInt,
+        // all words which have not yet been iterated over
+        words_remain: []MaskInt,
+        // the offset of the current word
+        bit_offset: usize,
+        // the mask of the last word
+        last_word_mask: MaskInt,
+
+        fn init(masks: []MaskInt, last_word_mask: MaskInt) Self {
+            if (masks.len == 0) {
+                return Self{
+                    .bits_remain = 0,
+                    .words_remain = masks,
+                    .last_word_mask = last_word_mask,
+                    .bit_offset = 0,
+                };
+            } else {
+                const unloaded = Self{
+                    .bits_remain = 0,
+                    .words_remain = masks,
+                    .last_word_mask = last_word_mask,
+                    .bit_offset = if (direction == .forward) 0 else (masks.len - 1) * @bitSizeOf(MaskInt),
+                };
+                return unloaded.nextWord(true);
+            }
+        }
+
+        /// Returns the iterator past the next unvisited bit and the index of that bit
+        /// (ascending or descending, as the options say), or the same iterator and null when all
+        /// have been visited.
+        pub fn next(self: Self) struct { Self, ?usize } {
+            if (self.bits_remain == 0) {
+                if (self.words_remain.len == 0) return .{ self, null };
+                const loaded = self.nextWord(false);
+                tail return next(Self{
+                    .bits_remain = loaded.bits_remain,
+                    .words_remain = loaded.words_remain,
+                    .last_word_mask = loaded.last_word_mask,
+                    .bit_offset = switch (direction) {
+                        .forward => loaded.bit_offset + @bitSizeOf(MaskInt),
+                        .reverse => loaded.bit_offset -% @bitSizeOf(MaskInt),
+                    },
+                });
+            }
+
+            switch (direction) {
+                .forward => {
+                    const next_index = @as(usize, @ctz(self.bits_remain)) + self.bit_offset;
+                    return .{ self.withBits(self.bits_remain & (self.bits_remain - 1)), next_index };
+                },
+                .reverse => {
+                    const leading_zeroes = @clz(self.bits_remain);
+                    const top_bit: usize = (@bitSizeOf(MaskInt) - 1) - leading_zeroes;
+                    const no_top_bit_mask = (@as(MaskInt, 1) << @as(ShiftInt, @intCast(top_bit))) - 1;
+                    return .{ self.withBits(self.bits_remain & no_top_bit_mask), top_bit + self.bit_offset };
+                },
+            }
+        }
+
+        fn withBits(self: Self, bits: MaskInt) Self {
+            return .{ .bits_remain = bits, .words_remain = self.words_remain, .last_word_mask = self.last_word_mask, .bit_offset = self.bit_offset };
+        }
+
+        // Load the next word.  Don't call this if there
+        // isn't a next word.  If the next word is the
+        // last word, mask off the padding bits so we
+        // don't visit them.
+        fn nextWord(self: Self, comptime is_first_word: bool) Self {
+            const raw_word = switch (direction) {
+                .forward => self.words_remain[0],
+                .reverse => self.words_remain[self.words_remain.len - 1],
+            };
+            const word = switch (kind) {
+                .set => raw_word,
+                .unset => if ((direction == .reverse and is_first_word) or
+                    (direction == .forward and self.words_remain.len == 1))
+                    ~raw_word & self.last_word_mask
+                else
+                    ~raw_word,
+            };
+            return .{
+                .bits_remain = word,
+                .words_remain = switch (direction) {
+                    .forward => self.words_remain[1..],
+                    .reverse => self.words_remain[0 .. self.words_remain.len - 1],
+                },
+                .last_word_mask = self.last_word_mask,
+                .bit_offset = self.bit_offset,
+            };
+        }
+    };
+}
+
+/// A range of indices within a bitset.
+pub const Range = struct {
+    /// The index of the first bit of interest.
+    start: usize,
+    /// The index immediately after the last bit of interest.
+    end: usize,
+};
+
+// ---------------- Tests -----------------
+
+const testing = std.testing;
+
+fn isEvenBit(i: usize) bool {
+    return i & 1 == 0;
+}
+
+fn isOddBit(i: usize) bool {
+    return i & 1 == 1;
+}
+
+fn isSecondBit(i: usize) bool {
+    return i & 2 == 0;
+}
+
+fn isUnionBit(i: usize) bool {
+    return i & 1 != 0 or i & 2 == 0;
+}
+
+fn isAndBit(i: usize) bool {
+    return i & 1 == 0 and i & 2 == 0;
+}
+
+/// `set` with the bits `0..len` set to `pred(i)`.
+fn fillWith(set: anytype, len: usize, comptime pred: fn (usize) bool) @TypeOf(set) {
+    return fillFrom(set, len, pred, 0);
+}
+
+fn fillFrom(set: anytype, len: usize, comptime pred: fn (usize) bool, i: usize) @TypeOf(set) {
+    if (i >= len) return set;
+    // not a `tail return`: a set of size 0 is a zero-size value, which the x86_64 backend cannot pass to a tail call
+    return fillFrom(set.setValue(i, pred(i)), len, pred, i + 1);
+}
+
+fn expectNoMore(it: anytype) !void {
+    const first = it.next();
+    try testing.expectEqual(@as(?usize, null), first[1]);
+    const second = first[0].next();
+    try testing.expectEqual(@as(?usize, null), second[1]);
+    const third = second[0].next();
+    try testing.expectEqual(@as(?usize, null), third[1]);
+}
+
+/// The iterator yields, in ascending order, exactly the `i` in `start..len` for which `pred(i)`.
+fn expectForward(it: anytype, comptime pred: fn (usize) bool, len: usize, i: usize) !void {
+    if (i >= len) return expectNoMore(it);
+    if (pred(i)) {
+        const r = it.next();
+        try testing.expectEqual(@as(?usize, i), r[1]);
+        return expectForward(r[0], pred, len, i + 1);
+    }
+    return expectForward(it, pred, len, i + 1);
+}
+
+/// The iterator yields, in descending order, exactly the `i` in `0..end` for which `pred(i)`.
+fn expectReverse(it: anytype, comptime pred: fn (usize) bool, end: usize) !void {
+    if (end == 0) return expectNoMore(it);
+    if (pred(end - 1)) {
+        const r = it.next();
+        try testing.expectEqual(@as(?usize, end - 1), r[1]);
+        return expectReverse(r[0], pred, end - 1);
+    }
+    return expectReverse(it, pred, end - 1);
+}
+
+fn expectBits(set: anytype, len: usize, comptime pred: fn (usize) bool) !void {
+    for (0..len) |i| {
+        try testing.expectEqual(pred(i), set.isSet(i));
+    }
+}
+
+fn notPred(comptime pred: fn (usize) bool) fn (usize) bool {
+    return struct {
+        fn inner(i: usize) bool {
+            return !pred(i);
+        }
+    }.inner;
+}
+
+fn testEql(empty: anytype, full: anytype, len: usize) !void {
+    try testing.expect(empty.eql(empty));
+    try testing.expect(full.eql(full));
+    switch (len) {
+        0 => {
+            try testing.expect(empty.eql(full));
+            try testing.expect(full.eql(empty));
+        },
+        else => {
+            try testing.expect(!empty.eql(full));
+            try testing.expect(!full.eql(empty));
+        },
+    }
+}
+
+fn testSubsetOf(empty: anytype, full: anytype, even: anytype, odd: anytype, len: usize) !void {
+    try testing.expect(empty.subsetOf(empty));
+    try testing.expect(empty.subsetOf(full));
+    try testing.expect(full.subsetOf(full));
+    switch (len) {
+        0 => {
+            try testing.expect(even.subsetOf(odd));
+            try testing.expect(odd.subsetOf(even));
+        },
+        1 => {
+            try testing.expect(!even.subsetOf(odd));
+            try testing.expect(odd.subsetOf(even));
+        },
+        else => {
+            try testing.expect(!even.subsetOf(odd));
+            try testing.expect(!odd.subsetOf(even));
+        },
+    }
+}
+
+fn testSupersetOf(empty: anytype, full: anytype, even: anytype, odd: anytype, len: usize) !void {
+    try testing.expect(full.supersetOf(full));
+    try testing.expect(full.supersetOf(empty));
+    try testing.expect(empty.supersetOf(empty));
+    switch (len) {
+        0 => {
+            try testing.expect(even.supersetOf(odd));
+            try testing.expect(odd.supersetOf(even));
+        },
+        1 => {
+            try testing.expect(even.supersetOf(odd));
+            try testing.expect(!odd.supersetOf(even));
+        },
+        else => {
+            try testing.expect(!even.supersetOf(odd));
+            try testing.expect(!odd.supersetOf(even));
+        },
+    }
+}
+
+/// The sequence of operations of Zig's `testBitSet`, over values.
+fn testBitSet(a0: anytype, b0: anytype, len: usize) !void {
+    try testing.expectEqual(len, a0.capacity());
+    try testing.expectEqual(len, b0.capacity());
+
+    const a1 = fillWith(a0, len, isEvenBit);
+    const b = fillWith(b0, len, isSecondBit);
+
+    try testing.expectEqual((len + 1) / 2, a1.count());
+    try testing.expectEqual((len + 3) / 4 + (len + 2) / 4, b.count());
+
+    try expectForward(a1.iterator(.{}), isEvenBit, len, 0);
+    const a2 = a1.toggleAll();
+    try expectForward(a2.iterator(.{}), isOddBit, len, 0);
+    try expectForward(b.iterator(.{ .kind = .unset }), notPred(isSecondBit), len, 0);
+    try expectBits(a2, len, isOddBit);
+    try expectBits(b, len, isSecondBit);
+
+    const a3 = a2.setUnion(b);
+    try expectBits(a3, len, isUnionBit);
+    try expectBits(b, len, isSecondBit);
+    try expectReverse(a3.iterator(.{ .direction = .reverse }), isUnionBit, len);
+    try expectReverse(a3.iterator(.{ .kind = .unset, .direction = .reverse }), notPred(isUnionBit), len);
+
+    const a4 = a3.toggleSet(b);
+    try testing.expectEqual(len / 4, a4.count());
+    try expectBits(a4, len, struct {
+        fn inner(i: usize) bool {
+            return i & 1 != 0 and i & 2 != 0;
+        }
+    }.inner);
+
+    // set the even bits, unset the odd ones
+    const a5 = fillWith(a4, len, isEvenBit).setIntersection(b);
+    try testing.expectEqual((len + 3) / 4, a5.count());
+    try expectBits(a5, len, isAndBit);
+
+    const a6 = a5.toggleSet(a5);
+    try expectNoMore(a6.iterator(.{}));
+    try expectNoMore(a6.iterator(.{ .direction = .reverse }));
+    try testing.expectEqual(@as(usize, 0), a6.count());
+
+    try testFinds(a6, len);
+    try testRanges(a6, len);
+
+    const cleared = fillWith(a6, len, isEvenBit).unsetAll();
+    try testing.expectEqual(@as(usize, 0), cleared.count());
+    try testing.expectEqual(len, fillWith(cleared, len, isEvenBit).setAll().count());
+}
+
+const test_bits = [_]usize{
+    0,  1,  2,   3,   4,   5,    6, 7, 9, 10, 11, 22, 31, 32, 63, 64,
+    66, 95, 127, 160, 192, 1000,
+};
+
+fn setTestBits(set: anytype, i: usize) @TypeOf(set) {
+    if (i >= test_bits.len) return set;
+    const bit = test_bits[i];
+    return setTestBits(if (bit < set.capacity()) set.set(bit) else set, i + 1);
+}
+
+/// Takes the lowest set bits one by one, as `findFirstSet` and `toggleFirstSet` must report.
+fn expectTakeFirst(set: anytype, i: usize) !void {
+    if (i >= test_bits.len) {
+        try testing.expectEqual(@as(?usize, null), set.findFirstSet());
+        try testing.expectEqual(@as(?usize, null), set.findLastSet());
+        const r = set.toggleFirstSet();
+        try testing.expectEqual(@as(?usize, null), r[1]);
+        try testing.expectEqual(@as(usize, 0), r[0].count());
+        return;
+    }
+    const bit = test_bits[i];
+    if (bit >= set.capacity()) return expectTakeFirst(set, i + 1);
+    try testing.expectEqual(@as(?usize, bit), set.findFirstSet());
+    const r = set.toggleFirstSet();
+    try testing.expectEqual(@as(?usize, bit), r[1]);
+    return expectTakeFirst(r[0], i + 1);
+}
+
+fn testFinds(empty: anytype, len: usize) !void {
+    _ = len;
+    const set = setTestBits(empty, 0);
+    try expectTakeFirst(set, 0);
+    // the last set bit is the largest of the test bits that fit
+    if (set.findLastSet()) |last| {
+        try testing.expect(set.isSet(last));
+        for (last + 1..set.capacity()) |i| {
+            try testing.expect(!set.isSet(i));
+        }
+    }
+}
+
+fn testRanges(empty: anytype, len: usize) !void {
+    try testing.expectEqual(@as(usize, 0), empty.setRangeValue(.{ .start = 0, .end = len }, false).count());
+    try testing.expectEqual(len, empty.setRangeValue(.{ .start = 0, .end = len }, true).count());
+    try testing.expectEqual(@as(usize, 0), empty.setRangeValue(.{ .start = 0, .end = 0 }, true).count());
+    try testing.expectEqual(@as(usize, 0), empty.setRangeValue(.{ .start = len, .end = len }, true).count());
+
+    if (len >= 1) {
+        const full = empty.setRangeValue(.{ .start = 0, .end = len }, true);
+        const first = empty.setRangeValue(.{ .start = 0, .end = 1 }, true);
+        try testing.expectEqual(@as(usize, 1), first.count());
+        try testing.expect(first.isSet(0));
+
+        const not_last = empty.setRangeValue(.{ .start = 0, .end = len - 1 }, true);
+        try testing.expectEqual(len - 1, not_last.count());
+        try testing.expect(!not_last.isSet(len - 1));
+
+        const not_first = empty.setRangeValue(.{ .start = 1, .end = len }, true);
+        try testing.expectEqual(@as(usize, len - 1), not_first.count());
+        try testing.expect(!not_first.isSet(0));
+
+        const last = empty.setRangeValue(.{ .start = len - 1, .end = len }, true);
+        try testing.expectEqual(@as(usize, 1), last.count());
+        try testing.expect(last.isSet(len - 1));
+
+        // clearing a range of a full set
+        const hole = full.setRangeValue(.{ .start = 0, .end = 1 }, false);
+        try testing.expectEqual(len - 1, hole.count());
+        try testing.expect(!hole.isSet(0));
+
+        if (len >= 4) {
+            const middle = empty.setRangeValue(.{ .start = 1, .end = len - 2 }, true);
+            try testing.expectEqual(@as(usize, len - 3), middle.count());
+            try testing.expect(!middle.isSet(0));
+            try testing.expect(middle.isSet(1));
+            try testing.expect(middle.isSet(len - 3));
+            try testing.expect(!middle.isSet(len - 2));
+            try testing.expect(!middle.isSet(len - 1));
+            const punched = full.setRangeValue(.{ .start = 1, .end = len - 2 }, false);
+            try testing.expectEqual(@as(usize, 3), punched.count());
+        }
+    }
+}
+
+fn testPureBitSet(comptime Set: type) !void {
+    const empty = Set.empty;
+    const full = Set.full;
+
+    const even = fillWith(Set.empty, Set.bit_length, isEvenBit);
+    const odd = fillWith(Set.empty, Set.bit_length, isOddBit);
+
+    try testSubsetOf(empty, full, even, odd, Set.bit_length);
+    try testSupersetOf(empty, full, even, odd, Set.bit_length);
+
+    try testing.expect(empty.complement().eql(full));
+    try testing.expect(full.complement().eql(empty));
+    try testing.expect(even.complement().eql(odd));
+    try testing.expect(odd.complement().eql(even));
+
+    try testing.expect(empty.unionWith(empty).eql(empty));
+    try testing.expect(empty.unionWith(full).eql(full));
+    try testing.expect(full.unionWith(full).eql(full));
+    try testing.expect(full.unionWith(empty).eql(full));
+    try testing.expect(even.unionWith(odd).eql(full));
+    try testing.expect(odd.unionWith(even).eql(full));
+
+    try testing.expect(empty.intersectWith(empty).eql(empty));
+    try testing.expect(empty.intersectWith(full).eql(empty));
+    try testing.expect(full.intersectWith(full).eql(full));
+    try testing.expect(full.intersectWith(empty).eql(empty));
+    try testing.expect(even.intersectWith(odd).eql(empty));
+    try testing.expect(odd.intersectWith(even).eql(empty));
+
+    try testing.expect(empty.xorWith(empty).eql(empty));
+    try testing.expect(empty.xorWith(full).eql(full));
+    try testing.expect(full.xorWith(full).eql(empty));
+    try testing.expect(full.xorWith(empty).eql(full));
+    try testing.expect(even.xorWith(odd).eql(full));
+    try testing.expect(odd.xorWith(even).eql(full));
+
+    try testing.expect(empty.differenceWith(empty).eql(empty));
+    try testing.expect(empty.differenceWith(full).eql(empty));
+    try testing.expect(full.differenceWith(full).eql(empty));
+    try testing.expect(full.differenceWith(empty).eql(full));
+    try testing.expect(full.differenceWith(odd).eql(even));
+    try testing.expect(full.differenceWith(even).eql(odd));
+}
+
+fn testStaticBitSet(comptime Set: type) !void {
+    const a = Set.empty;
+    const b = Set.full;
+    try testing.expectEqual(@as(usize, 0), a.count());
+    try testing.expectEqual(@as(usize, Set.bit_length), b.count());
+
+    try testEql(a, b, Set.bit_length);
+    try testBitSet(a, b, Set.bit_length);
+
+    try testPureBitSet(Set);
+}
+
+test Integer {
+    try testStaticBitSet(Integer(0));
+    try testStaticBitSet(Integer(1));
+    try testStaticBitSet(Integer(2));
+    try testStaticBitSet(Integer(5));
+    try testStaticBitSet(Integer(8));
+    try testStaticBitSet(Integer(32));
+    try testStaticBitSet(Integer(64));
+    try testStaticBitSet(Integer(126));
+    try testStaticBitSet(Integer(127));
+}
+
+test Array {
+    inline for (.{ 0, 1, 2, 31, 32, 33, 63, 64, 65, 254, 500 }) |size| {
+        try testStaticBitSet(Array(u8, size));
+        try testStaticBitSet(Array(u16, size));
+        try testStaticBitSet(Array(u32, size));
+        try testStaticBitSet(Array(u64, size));
+        try testStaticBitSet(Array(u128, size));
+    }
+}
+
+test "Array with 3000 bits" {
+    try testStaticBitSet(Array(u64, 3000));
+    try testStaticBitSet(Array(u8, 3000));
+}
+
+test Static {
+    try testing.expectEqual(Integer(0), Static(0));
+    try testing.expectEqual(Integer(5), Static(5));
+    try testing.expectEqual(Integer(@bitSizeOf(usize)), Static(@bitSizeOf(usize)));
+    try testing.expectEqual(Array(usize, @bitSizeOf(usize) + 1), Static(@bitSizeOf(usize) + 1));
+    try testing.expectEqual(Array(usize, 500), Static(500));
+}
+
+// ---- Dynamic ----
+
+/// The bits of the dynamic set `set` follow `pred`.
+fn expectDynamicBits(set: &Dynamic, comptime pred: fn (usize) bool) !void {
+    for (0..set.capacity()) |i| {
+        try testing.expectEqual(pred(i), set.isSet(i));
+    }
+}
+
+fn fillDynamic(set: unique Dynamic, comptime pred: fn (usize) bool, i: usize) unique Dynamic {
+    if (i >= set.capacity()) return move set;
+    tail return fillDynamic(set.setValue(i, pred(i)), pred, i + 1);
+}
+
+fn testDynamicSize(size: usize) !void {
+    const allocator = std.testing.allocator;
+
+    const empty = try Dynamic.initEmpty(allocator, size);
+    try testing.expectEqual(@as(usize, 0), empty.count());
+    try testing.expectEqual(size, empty.capacity());
+    const full = try Dynamic.initFull(allocator, size);
+    try testing.expectEqual(size, full.count());
+
+    try testing.expect(empty.eql(&empty));
+    try testing.expect(full.eql(&full));
+    try testing.expect(empty.eql(&full) == (size == 0));
+
+    const even = fillDynamic(try Dynamic.initEmpty(allocator, size), isEvenBit, 0);
+    const odd = fillDynamic(try Dynamic.initEmpty(allocator, size), isOddBit, 0);
+    try testSubsetOf(&empty, &full, &even, &odd, size);
+    try testSupersetOf(&empty, &full, &even, &odd, size);
+
+    // the sequence of testBitSet
+    const a1 = fillDynamic(try Dynamic.initEmpty(allocator, size), isEvenBit, 0);
+    const b = fillDynamic(try Dynamic.initFull(allocator, size), isSecondBit, 0);
+    try testing.expectEqual((size + 1) / 2, a1.count());
+    try testing.expectEqual((size + 3) / 4 + (size + 2) / 4, b.count());
+    try expectForward(a1.iterator(.{}), isEvenBit, size, 0);
+    try expectForward(b.iterator(.{ .kind = .unset }), notPred(isSecondBit), size, 0);
+    try expectReverse(b.iterator(.{ .direction = .reverse }), isSecondBit, size);
+    try expectReverse(b.iterator(.{ .kind = .unset, .direction = .reverse }), notPred(isSecondBit), size);
+
+    const a2 = a1.toggleAll();
+    try expectDynamicBits(&a2, isOddBit);
+    try expectForward(a2.iterator(.{}), isOddBit, size, 0);
+
+    const a3 = a2.setUnion(&b);
+    try expectDynamicBits(&a3, isUnionBit);
+    const a4 = a3.toggleSet(&b);
+    try testing.expectEqual(size / 4, a4.count());
+
+    const a5 = fillDynamic(move a4, isEvenBit, 0).setIntersection(&b);
+    try testing.expectEqual((size + 3) / 4, a5.count());
+    try expectDynamicBits(&a5, isAndBit);
+
+    const a6 = a5.unsetAll();
+    try expectNoMore(a6.iterator(.{}));
+    try expectNoMore(a6.iterator(.{ .direction = .reverse }));
+    try testing.expectEqual(@as(usize, 0), a6.count());
+
+    // find and toggle the first set bits
+    const a7 = if (size > 0) Dynamic.set(move a6, size - 1) else move a6;
+    if (size > 0) {
+        try testing.expectEqual(@as(?usize, size - 1), a7.findFirstSet());
+        try testing.expectEqual(@as(?usize, size - 1), a7.findLastSet());
+        const r = Dynamic.toggleFirstSet(move a7);
+        try testing.expectEqual(@as(?usize, size - 1), r[1]);
+        try testing.expectEqual(@as(usize, 0), r[0].count());
+        const r2 = r[0].toggleFirstSet();
+        try testing.expectEqual(@as(?usize, null), r2[1]);
+        try testing.expectEqual(@as(?usize, null), r2[0].findLastSet());
+
+        // ranges
+        const ranged = r2[0].setRangeValue(.{ .start = 0, .end = size }, true);
+        try testing.expectEqual(size, ranged.count());
+        const holed = ranged.setRangeValue(.{ .start = 0, .end = 1 }, false);
+        try testing.expectEqual(size - 1, holed.count());
+        try testing.expect(!holed.isSet(0));
+        const mid = holed.unsetAll().setRangeValue(.{ .start = 1, .end = size }, true);
+        try testing.expectEqual(size - 1, mid.count());
+    }
+
+}
+
+test Dynamic {
+    const allocator = std.testing.allocator;
+    const a = try Dynamic.initEmpty(allocator, 300);
+    try testing.expectEqual(@as(usize, 0), a.count());
+
+    inline for (.{ 0, 1, 2, 31, 32, 33, 63, 64, 65, 254, 500, 3000 }) |size| {
+        try testDynamicSize(size);
+    }
+}
+
+test "Dynamic resize and clone" {
+    const allocator = std.testing.allocator;
+    const a = fillDynamic(try Dynamic.initEmpty(allocator, 70), isEvenBit, 0);
+    const copy = try a.clone(allocator);
+    try testing.expect(copy.eql(&a));
+    try testing.expectEqual(@as(usize, 35), copy.count());
+
+    // growing keeps the old bits and fills the new ones
+    const grown = try copy.resize(200, true);
+    try testing.expectEqual(@as(usize, 200), grown.capacity());
+    try testing.expectEqual(@as(usize, 35 + 130), grown.count());
+    for (0..200) |i| {
+        try testing.expectEqual(if (i < 70) i & 1 == 0 else true, grown.isSet(i));
+    }
+
+    // growing without fill adds clear bits
+    const grown_clear = try (try a.clone(allocator)).resize(200, false);
+    try testing.expectEqual(@as(usize, 35), grown_clear.count());
+
+    // shrinking drops the bits above the new length, and growing again must not bring them back
+    const shrunk = try grown.resize(10, false);
+    try testing.expectEqual(@as(usize, 10), shrunk.capacity());
+    try testing.expectEqual(@as(usize, 5), shrunk.count());
+    const regrown = try shrunk.resize(100, false);
+    try testing.expectEqual(@as(usize, 5), regrown.count());
+
+    // zero length
+    const none = try regrown.resize(0, true);
+    try testing.expectEqual(@as(usize, 0), none.count());
+    try testing.expect(none.findFirstSet() == null);
+    const back = try none.resize(3, true);
+    try testing.expectEqual(@as(usize, 3), back.count());
+}
