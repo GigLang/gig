@@ -706,7 +706,6 @@ pub fn build(b: *std.Build) !void {
         .test_target_filters = test_target_filters,
     })) |test_llvm_ir_step| test_step.dependOn(test_llvm_ir_step);
 
-    try addWasiUpdateStep(b, version);
 
     const update_mingw_step = b.step("update-mingw", "Update zig's bundled mingw");
     const opt_mingw_src_path = b.option([]const u8, "mingw-src", "path to mingw-w64 source directory");
@@ -813,74 +812,6 @@ pub fn build(b: *std.Build) !void {
         try tests.addRunnerTests(b, runner, test_debugger_step, "test/debugger", tests.debugger_matrix, runner_opts);
         test_step.dependOn(test_debugger_step);
     }
-}
-
-fn addWasiUpdateStep(b: *std.Build, version: [:0]const u8) !void {
-    const semver = try std.SemanticVersion.parse(version);
-
-    const exe = addCompilerStep(b, .{
-        .optimize = .small,
-        .target = b.resolveTargetQuery(std.Target.Query.parse(.{
-            .arch_os_abi = "wasm32-wasi",
-            // * `nontrapping_bulk_memory_len0` is supported by `wasm2c`.
-            .cpu_features = "baseline+nontrapping_bulk_memory_len0",
-        }) catch unreachable),
-    });
-
-    const exe_options = b.addOptions();
-    exe.root_module.addOptions("build_options", exe_options);
-
-    exe_options.addOption(u32, "mem_leak_frames", 0);
-    exe_options.addOption(bool, "have_llvm", false);
-    exe_options.addOption(bool, "debug_gpa", false);
-    exe_options.addOption([:0]const u8, "version", version);
-    exe_options.addOption(std.SemanticVersion, "semver", semver);
-    exe_options.addOption(bool, "enable_debug_extensions", false);
-    exe_options.addOption(bool, "enable_logging", false);
-    exe_options.addOption(bool, "enable_tracy", false);
-    exe_options.addOption(bool, "enable_tracy_callstack", false);
-    exe_options.addOption(bool, "enable_tracy_allocation", false);
-    exe_options.addOption(u32, "tracy_callstack_depth", 0);
-    exe_options.addOption(bool, "value_tracing", false);
-    exe_options.addOption(DevEnv, "dev", .bootstrap);
-    exe_options.addOption(IoMode, "io_mode", .threaded);
-
-    // zig1 chooses to interpret values by name. The tradeoff is as follows:
-    //
-    // * We lose a small amount of performance. This is essentially irrelevant for zig1.
-    //
-    // * We lose the ability to perform trivial renames on certain `std.lang` types without
-    //   zig1.wasm updates. For instance, we cannot rename an enum from PascalCase fields to
-    //   snake_case fields without an update.
-    //
-    // * We gain the ability to add and remove fields to and from `std.lang` types without
-    //   zig1.wasm updates. For instance, we can add a new tag to `CallingConvention` without
-    //   an update.
-    //
-    // Because field renames only happen when we apply a breaking change to the language (which
-    // is becoming progressively rarer), but tags may be added to or removed from target-dependent
-    // types over time in response to new targets coming into use, we gain more than we lose here.
-    exe_options.addOption(ValueInterpretMode, "value_interpret_mode", .by_name);
-
-    const run_opt = b.addSystemCommand(&.{
-        "wasm-opt",
-        "-Oz",
-        "--enable-bulk-memory",
-        "--enable-mutable-globals",
-        "--enable-extended-const",
-        "--enable-nontrapping-float-to-int",
-        "--enable-sign-ext",
-    });
-    run_opt.addArtifactArg(exe);
-    run_opt.addArg("-o");
-    const optimized_wasm = run_opt.addOutputFileArg("zig1.wasm");
-
-    const update_zig1 = b.addUpdateSourceFiles();
-    update_zig1.addCopyFileToSource(optimized_wasm, "stage1/zig1.wasm");
-    update_zig1.addCopyFileToSource(b.path("lib/zig.h"), "stage1/zig.h");
-
-    const update_zig1_step = b.step("update-zig1", "Update stage1/zig1.wasm");
-    update_zig1_step.dependOn(&update_zig1.step);
 }
 
 const AddCompilerModOptions = struct {
