@@ -356,18 +356,6 @@ test {
     _ = @import("fmt/comptime_print.gig");
 }
 
-test "Placeholder.parse" {
-    comptime {
-        const ph = Placeholder.parse("d:*>7.3");
-        std.debug.assert(std.mem.eql(u8, ph.specifier_arg, "d"));
-        std.debug.assert(ph.fill == '*');
-        std.debug.assert(ph.alignment == .right);
-        std.debug.assert(ph.width.number == 7);
-        std.debug.assert(ph.precision.number == 3);
-        std.debug.assert(ph.arg == .none);
-    }
-}
-
 // ---- number parsing -----------------------------------------------------------------------------------
 
 pub const ParseIntError = error{
@@ -1425,4 +1413,101 @@ test "bufPrint, count and allocPrint" {
     const text = try allocPrint(testing.allocator, "{s}-{s}", .{ "ab", "cd" });
     try testing.expectEqualStrings("ab-cd", text.asSlice());
     testing.allocator.free(u8, move text);
+}
+
+const Point = struct { x: i32, y: i32 };
+
+test "references and raw pointers" {
+    const p = Point{ .x = 1, .y = 2 };
+    try expectFmt(".{ .x = 1, .y = 2 }", "{}", .{&p});
+    const s: [*:0]raw u8 = unsafe blk: {
+        break :blk @ptrCast(@constCast("c string"));
+    };
+    try expectFmt("c string", "{s}", .{s});
+    try expectFmt("6320737472696e67", "{x}", .{s});
+    const rp: *raw const Point = unsafe blk: {
+        break :blk @ptrCast(&p);
+    };
+    const text = try allocPrint(testing.allocator, "{*}", .{rp});
+    try testing.expect(std.mem.startsWith(u8, text.asSlice(), "fmt.Point@"));
+    testing.allocator.free(u8, move text);
+}
+
+test "nested values" {
+    const Inner = struct { a: ?[]u8, b: anyerror![2]u8 };
+    const v = Inner{ .a = "hi", .b = .{ 1, 2 } };
+    try expectFmt(".{ .a = { 104, 105 }, .b = { 1, 2 } }", "{any}", .{v});
+    const w = Inner{ .a = null, .b = error.Bad };
+    try expectFmt(".{ .a = null, .b = error.Bad }", "{any}", .{w});
+}
+
+test "mixed arguments" {
+    try expectFmt("1 2.5 x true null", "{} {d} {c} {} {any}", .{ 1, 2.5, 'x', true, null });
+    try expectFmt("{ 1, 2 } .{ 3, 4 }", "{any} {any}", .{ [2]u8{ 1, 2 }, .{ 3, 4 } });
+}
+
+test "widths with strings and optionals" {
+    try expectFmt("[  ab]", "[{s:>4}]", .{"ab"});
+    try expectFmt("[ab  ]", "[{s:<4}]", .{"ab"});
+    try expectFmt("[-ab-]", "[{s:-^4}]", .{"ab"});
+    try expectFmt("[true ]", "[{:<5}]", .{true});
+    try expectFmt("[ null]", "[{?:>5}]", .{@as(?u8, null)});
+    try expectFmt("[    1]", "[{?:>5}]", .{@as(?u8, 1)});
+}
+
+test "int.specifier: utf-8" {
+    try expectFmt("UTF-8: a", "UTF-8: {u}", .{@as(u8, 'a')});
+    try expectFmt("UTF-8: \u{1F310}", "UTF-8: {u}", .{@as(u21, 0x1F310)});
+    try expectFmt("UTF-8: \u{FFFD}", "UTF-8: {u}", .{@as(u21, 0xD800)});
+    try expectFmt("UTF-8: \u{FFFD}", "UTF-8: {u}", .{@as(u21, 0x110001)});
+    try expectFmt("\u{e9}", "{u}", .{@as(u21, 0xe9)});
+}
+
+test "a long literal and many placeholders" {
+    const ten = "0123456789";
+    const hundred = ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten;
+    const literal = hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred;
+    try expectFmt(literal ++ "!", literal ++ "{c}", .{'!'});
+    try expectFmt("0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15", "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}", .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
+}
+
+test "Placeholder.parse" {
+    comptime {
+        const ph = Placeholder.parse("d:*>7.3");
+        std.debug.assert(std.mem.eql(u8, ph.specifier_arg, "d"));
+        std.debug.assert(ph.fill == '*');
+        std.debug.assert(ph.alignment == .right);
+        std.debug.assert(ph.width.number == 7);
+        std.debug.assert(ph.precision.number == 3);
+        std.debug.assert(ph.arg == .none);
+
+        const named = Placeholder.parse("[count]x:<[w].[p]");
+        std.debug.assert(std.mem.eql(u8, named.arg.named, "count"));
+        std.debug.assert(std.mem.eql(u8, named.specifier_arg, "x"));
+        std.debug.assert(named.alignment == .left);
+        std.debug.assert(std.mem.eql(u8, named.width.named, "w"));
+        std.debug.assert(std.mem.eql(u8, named.precision.named, "p"));
+
+        const zero = Placeholder.parse(":08");
+        std.debug.assert(zero.fill == '0');
+        std.debug.assert(zero.width.number == 8);
+
+        const empty = Placeholder.parse("");
+        std.debug.assert(empty.specifier_arg.len == 0);
+        std.debug.assert(empty.arg == .none);
+        std.debug.assert(empty.width == .none);
+    }
+}
+
+test "format methods" {
+    const Celsius = struct {
+        degrees: f32,
+
+        pub fn format(self: @This(), w: &Writer) Writer.Error!void {
+            try w.print("{d:.1} C", .{self.degrees});
+        }
+    };
+    try expectFmt("21.5 C", "{f}", .{Celsius{ .degrees = 21.5 }});
+    try expectFmt("[21.5 C]", "[{f}]", .{&Celsius{ .degrees = 21.5 }});
+    try expectFmt(".{ .degrees = 21.5 }", "{any}", .{Celsius{ .degrees = 21.5 }});
 }
