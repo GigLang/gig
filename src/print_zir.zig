@@ -586,6 +586,7 @@ const Writer = struct {
 
             .gig_region_end,
             .gig_scope_end,
+            .gig_scope_cancel,
             .gig_undef,
             .gig_tail_drops,
             => {

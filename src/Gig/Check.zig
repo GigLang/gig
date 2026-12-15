@@ -974,6 +974,9 @@ const Checker = struct {
                 },
 
                 .gig_spawn => {
+                    // The task was queued by an ordinary call of `std.lang.Scope.spawnTask` just before this
+                    // marker: affine arguments were consumed when they were packed into its argument tuple.
+                    // What is left to verify is where the task may read from and where its handle may go.
                     const extra = c.air.extraData(Air.GigSpawn, data.ty_pl.payload);
                     const scope_id = extra.data.scope_id;
                     const scope_depth = state.activeScopeDepth(scope_id) orelse {
@@ -981,12 +984,8 @@ const Checker = struct {
                     };
                     const args: []const Air.Inst.Ref = @ptrCast(c.air.extra.items[extra.end..][0..extra.data.args_len]);
                     for (args) |arg_ref| {
-                        try c.checkNotMoved(state, arg_ref);
                         const arg_ty = c.air.typeOf(arg_ref, ip);
-                        if (arg_ty.isAffine(zcu)) {
-                            // Moving a `unique` value into a spawned task consumes it from the parent!
-                            try c.consumeIfAffine(state, arg_ref, inst, "move");
-                        } else if (!arg_ty.isFrozen(zcu) and arg_ty.containsBorrow(zcu)) {
+                        if (!arg_ty.isAffine(zcu) and !arg_ty.isFrozen(zcu) and arg_ty.containsBorrow(zcu)) {
                             // Central Concurrency-Lifetime Rule: any borrowed capture must outlive the scope!
                             const arg_origin = c.originOf(state, arg_ref);
                             switch (arg_origin) {
@@ -1001,7 +1000,8 @@ const Checker = struct {
                             }
                         }
                     }
-                    // Register the resulting task handle as an affine handle tied to `scope_id`.
+                    // The queued task's handle becomes this marker's value: an affine handle tied to `scope_id`.
+                    try c.consumeIfAffine(state, extra.data.handle, inst, "move");
                     try c.task_handles.put(c.arena, inst, scope_id);
                     try state.places.put(c.gpa, inst, .initialized);
                     try state.origins.put(c.gpa, inst, .{ .task_handle = scope_id });

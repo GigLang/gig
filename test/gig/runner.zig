@@ -281,6 +281,12 @@ fn runBehaviorTest(
         std.debug.print("FAIL [build] {s}:\n{s}\n", .{ rel_path, build_res.stderr });
         return false;
     }
+    // The AIR verifier reports its findings without failing the compilation: a program that makes it
+    // complain was lowered to malformed AIR, which a test must never let slide.
+    if (mem.indexOf(u8, build_res.stderr, "air_verify") != null) {
+        std.debug.print("FAIL [build] {s}: the AIR verifier reported errors:\n{s}\n", .{ rel_path, build_res.stderr });
+        return false;
+    }
 
     const exec_res = try std.process.run(arena, io, .{
         .argv = &.{out_bin},

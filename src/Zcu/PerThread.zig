@@ -493,6 +493,10 @@ pub fn updateFile(
         var h: Cache.HashHelper = .{};
         // Include Gig ZIR magic and compiler version so legacy Zig ZIR caches are never loaded.
         h.addBytes("gig-zir-v1");
+        // Cached ZIR is only valid for the exact instruction set that produced it: adding or removing a
+        // ZIR opcode renumbers the ones after it, so the sizes of the opcode enums are part of the key.
+        h.add(@as(u32, @typeInfo(Zir.Inst.Tag).@"enum".field_names.len));
+        h.add(@as(u32, @typeInfo(Zir.Inst.Extended).@"enum".field_names.len));
         file.path.addToHasher(&h.hasher);
         h.addBytes(build_options.version);
         h.add(builtin.zig_backend);

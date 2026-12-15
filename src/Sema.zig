@@ -132,6 +132,8 @@ dependencies: std.array_hash_map.Auto(InternPool.Dependee, void) = .empty,
 /// to the `Sema`, such as `@setEvalBranchQuota`, set this to `false`. It is observed
 /// by `analyzeCall`.
 allow_memoize: bool = true,
+/// `scope_id` -> the `alloc` holding the `std.lang.Scope` runtime object of an active `scope` block.
+gig_scope_handles: std.AutoHashMapUnmanaged(u16, Air.Inst.Ref) = .empty,
 /// True while the `gig_drop` markers of a `tail return` are being analyzed (see `Zir.Inst.Extended.gig_tail_drops`).
 gig_in_tail_drops: bool = false,
 
@@ -988,6 +990,7 @@ const InferredAlloc = struct {
 
 pub fn deinit(sema: *Sema) void {
     const gpa = sema.gpa;
+    sema.gig_scope_handles.deinit(gpa);
     sema.air_instructions.deinit(gpa);
     sema.air_extra.deinit(gpa);
     sema.inst_map.deinit(gpa);
@@ -1486,6 +1489,7 @@ fn analyzeBodyInner(
                     .gig_region_end => try sema.zirGigRegionEnd(block, extended),
                     .gig_scope_begin => try sema.zirGigScopeBegin(block, extended),
                     .gig_scope_end => try sema.zirGigScopeEnd(block, extended),
+                    .gig_scope_cancel => try sema.zirGigScopeCancel(block, extended),
                     .gig_spawn => try sema.zirGigSpawn(block, extended),
                     .gig_join => try sema.zirGigJoin(block, extended),
                     .gig_undef => try sema.zirGigUndef(block, extended),
@@ -35525,6 +35529,7 @@ fn getExpectedBuiltinFnType(sema: *Sema, decl: Zcu.StdLangDecl) CompileError!Typ
         .ExternOptions,
         .BranchHint,
         .Region,
+        .Scope,
         .assembly,
         .@"assembly.Clobbers",
         .Type,
@@ -36366,17 +36371,54 @@ fn zirGigRegionEnd(
     return .void_value;
 }
 
+/// Looks up `std.lang.Scope.<name>` and calls it with already resolved arguments.
+fn gigCallScopeFn(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    comptime name: []const u8,
+    args: []const Air.Inst.Ref,
+) CompileError!Air.Inst.Ref {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const scope_ty = try sema.getStdLangType(src, .Scope);
+    const ns = scope_ty.getNamespaceIndex(zcu);
+    const decl_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, name, .no_embedded_nulls);
+    const fn_ref = (try sema.namespaceLookupVal(block, src, ns, decl_name)) orelse
+        return sema.fail(block, src, "'std.lang.Scope' has no declaration '{s}'", .{name});
+    return sema.analyzeCall(block, fn_ref, sema.typeOf(fn_ref), src, src, .auto, false, .{ .resolved = .{ .src = src, .args = args } }, null, .call);
+}
+
+fn gigScopeSrc(block: *Block, extended: Zir.Inst.Extended.InstData) LazySrcLoc {
+    const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
+    return block.nodeOffset(src_node);
+}
+
 fn zirGigScopeBegin(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
     const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     if (block.isComptime()) {
         return sema.fail(block, src, "'scope' blocks cannot be evaluated at comptime", .{});
     }
     const io_ref: Air.Inst.Ref = if (extra.operand != .none) sema.resolveInst(extra.operand) else .none;
+
+    // The scope's runtime object lives in a local slot for as long as the block is active.
+    const scope_ty = try sema.getStdLangType(src, .Scope);
+    const handle_ptr_ty = try pt.ptrType(.{
+        .child = scope_ty.toIntern(),
+        .flags = .{ .size = .one },
+        .gig_flags = .{ .is_raw = true },
+    });
+    const handle = try block.addTy(.alloc, handle_ptr_ty);
+    const initial = try sema.gigCallScopeFn(block, src, "init", &.{});
+    _ = try block.addBinOp(.store, handle, initial);
+    try sema.gig_scope_handles.put(sema.gpa, extended.small, handle);
+
     _ = try block.addInst(.{
         .tag = .gig_scope_begin,
         .data = .{ .pl_op = .{
@@ -36387,13 +36429,28 @@ fn zirGigScopeBegin(
     return .void_value;
 }
 
+/// Error exit of a `scope`: requests cancellation before the children are drained.
+fn zirGigScopeCancel(
+    sema: *Sema,
+    block: *Block,
+    extended: Zir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    if (block.isComptime() or block.is_typeof) return .void_value;
+    const handle = sema.gig_scope_handles.get(extended.small) orelse return .void_value;
+    _ = try sema.gigCallScopeFn(block, gigScopeSrc(block, extended), "cancel", &.{handle});
+    return .void_value;
+}
+
+/// Every exit of a `scope`: no child outlives the block (run or, if canceled, skipped, then released).
 fn zirGigScopeEnd(
     sema: *Sema,
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    _ = sema;
     if (block.isComptime() or block.is_typeof) return .void_value;
+    if (sema.gig_scope_handles.get(extended.small)) |handle| {
+        _ = try sema.gigCallScopeFn(block, gigScopeSrc(block, extended), "drain", &.{handle});
+    }
     _ = try block.addInst(.{
         .tag = .gig_scope_end,
         .data = .{ .pl_op = .{
@@ -36455,26 +36512,54 @@ fn zirGigSpawn(
         }
     }
 
-    const callee_ref: Air.Inst.Ref = if (callee_ty_raw.zigTypeTag(zcu) == .@"fn")
-        try sema.analyzeRef(block, src, callee_raw, .none)
-    else
-        callee_raw;
+    if (callee_ty_raw.zigTypeTag(zcu) != .@"fn" or sema.resolveValue(callee_raw) == null) {
+        return sema.fail(block, src, "'spawn' requires a comptime-known function", .{});
+    }
+    const callee_ref = callee_raw;
 
     const ret_ty: Type = .fromInterned(fn_info.return_type);
     try sema.ensureLayoutResolved(ret_ty, src, .return_type);
 
+    const scope_alloc = sema.gig_scope_handles.get(extended.small) orelse
+        return sema.fail(block, src, "'spawn' must appear inside an active 'scope' block", .{});
+
+    // A task that is canceled before it started is skipped; that is only allowed if its arguments
+    // own nothing that needs a destructor or has to be consumed.
+    var skippable = true;
+    for (param_types) |param_ip| {
+        const pty: Type = .fromInterned(param_ip);
+        if (pty.isAffine(zcu)) {
+            try sema.ensureLayoutResolved(pty, src, .init);
+            if (try sema.gigTypeIsMustConsume(block, src, pty, 0) or (try sema.gigLookupDeinit(block, src, pty)) != null) {
+                skippable = false;
+            }
+        }
+    }
+
+    const tuple_values = try sema.arena.alloc(InternPool.Index, param_types.len);
+    @memset(tuple_values, .none); // every field is a runtime value
+    const tuple_ty: Type = .fromInterned(try ip.getTupleType(sema.gpa, zcu.comp.io, pt.tid, .{
+        .types = param_types,
+        .values = tuple_values,
+    }));
+    const args_tuple = try block.addAggregateInit(tuple_ty, coerced_args);
+    const skippable_ref = if (skippable) Air.Inst.Ref.bool_true else Air.Inst.Ref.bool_false;
+    const handle = try sema.gigCallScopeFn(block, src, "spawnTask", &.{ scope_alloc, callee_ref, skippable_ref, args_tuple });
+
+    // Marker for the checker: the queued task's capture rules and the handle's scope. Its value is the handle.
     try sema.air_extra.ensureUnusedCapacity(sema.gpa, @typeInfo(Air.GigSpawn).@"struct".field_names.len + coerced_args.len);
     const payload = sema.addExtraAssumeCapacity(Air.GigSpawn{
         .scope_id = extended.small,
         .callee = callee_ref,
         .args_len = @intCast(coerced_args.len),
+        .handle = handle,
     });
     sema.air_extra.appendSliceAssumeCapacity(@ptrCast(coerced_args));
 
     return block.addInst(.{
         .tag = .gig_spawn,
         .data = .{ .ty_pl = .{
-            .ty = ret_ty,
+            .ty = sema.typeOf(handle),
             .payload = payload,
         } },
     });
@@ -36485,6 +36570,8 @@ fn zirGigJoin(
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
     const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     if (block.isComptime()) {
@@ -36492,5 +36579,11 @@ fn zirGigJoin(
     }
     const task_ref = sema.resolveInst(extra.operand);
     const task_ty = sema.typeOf(task_ref);
-    return block.addTyOp(.gig_join, task_ty, task_ref);
+    // The handle is an ordinary affine value; `join` consumes it by calling its `join` method.
+    const ns = task_ty.getNamespace(zcu).unwrap() orelse
+        return sema.fail(block, src, "'join' expects a task handle (the result of 'spawn'), found '{f}'", .{task_ty.fmt(zcu)});
+    const name = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "join", .no_embedded_nulls);
+    const join_fn = (try sema.namespaceLookupVal(block, src, ns, name)) orelse
+        return sema.fail(block, src, "'join' expects a task handle (the result of 'spawn'), found '{f}'", .{task_ty.fmt(zcu)});
+    return sema.analyzeCall(block, join_fn, sema.typeOf(join_fn), src, src, .auto, false, .{ .resolved = .{ .src = src, .args = &.{task_ref} } }, null, .call);
 }

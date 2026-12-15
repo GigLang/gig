@@ -7,10 +7,12 @@
 //!   - `gig_freeze`       -> zero-cost `.bit_cast` (`unique T` -> `frozen T`)
 //!   - `gig_region_begin` -> `.call` to `std.lang.Region.init(region_id)`
 //!   - `gig_region_end`   -> `.call` to `std.lang.Region.deinit(handle)`
+//!   - `gig_drop`         -> call of the type's `deinit` (or erased: already moved / `must_consume`)
 //!   - `gig_scope_begin`  -> no-op (stripped after verification)
-//!   - `gig_scope_end`    -> no-op (stripped after verification)
-//!   - `gig_spawn`        -> `.call` launching callee with captured args
-//!   - `gig_join`         -> zero-cost forwarding of task result
+//!   - `gig_scope_end`    -> no-op (stripped after verification); the runtime calls that create, cancel and
+//!                           drain the scope's `std.lang.Scope` are ordinary calls emitted by Sema
+//!   - `gig_spawn`        -> its value is the task handle returned by the preceding `Scope.spawnTask` call
+//!   - `gig_join`         -> (no longer emitted: `join` calls the handle's `join` method)
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -236,32 +238,14 @@ const Lowerer = struct {
                 },
 
                 .gig_spawn => {
+                    // The task was queued by the runtime call that precedes the marker; the marker's
+                    // value is that call's result (the task handle).
                     const air_view: Air = .{
                         .instructions = l.sema.air_instructions.slice(),
                         .extra = l.sema.air_extra,
                     };
                     const extra = air_view.extraData(Air.GigSpawn, data.ty_pl.payload);
-                    const callee = l.remapRef(extra.data.callee);
-                    const args_len = extra.data.args_len;
-                    const args_copy = try l.gpa.alloc(Air.Inst.Ref, args_len);
-                    defer l.gpa.free(args_copy);
-                    const raw_args: []const Air.Inst.Ref = @ptrCast(l.sema.air_extra.items[extra.end..][0..args_len]);
-                    for (raw_args, 0..) |a, ai| {
-                        args_copy[ai] = l.remapRef(a);
-                    }
-
-                    try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Call).@"struct".field_names.len + args_len);
-                    const payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = args_len });
-                    l.sema.air_extra.appendSliceAssumeCapacity(@ptrCast(args_copy));
-
-                    l.sema.air_instructions.set(@backingInt(inst), .{
-                        .tag = .call,
-                        .data = .{ .pl_op = .{
-                            .operand = callee,
-                            .payload = payload,
-                        } },
-                    });
-                    kept.appendAssumeCapacity(inst);
+                    try l.forward_map.put(l.gpa, inst, l.remapRef(extra.data.handle));
                 },
 
                 .bit_cast => {

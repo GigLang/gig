@@ -2217,6 +2217,10 @@ pub const Inst = struct {
         /// `scope { ... }` exit barrier (cancels unjoined children and drains all tasks).
         /// `small` is `scope_id: u16`. `operand` is `src_node: Ast.Node.Offset`.
         gig_scope_end,
+        /// `scope { ... }` error-exit marker (emitted via an errdefer): requests cancellation of the
+        /// scope's unfinished children before `gig_scope_end` drains them.
+        /// `small` is `scope_id: u16`. `operand` is `src_node: Ast.Node.Offset`.
+        gig_scope_cancel,
         /// `spawn callee(args...)` structured concurrency task launch.
         /// `small` is `scope_id: u16`. `operand` is payload index to `GigSpawn`.
         gig_spawn,
@@ -4520,6 +4524,7 @@ fn findTrackableInner(
                 .gig_region_end,
                 .gig_scope_begin,
                 .gig_scope_end,
+                .gig_scope_cancel,
                 .gig_spawn,
                 .gig_join,
                 .gig_undef,

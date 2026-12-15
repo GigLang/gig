@@ -1247,6 +1247,7 @@ fn emitGigMarkerDefer(
     opcode: Zir.Inst.Extended,
     marker_id: u16,
     node: Ast.Node.Index,
+    scope_tag: Scope.Tag,
 ) InnerError!*Scope {
     var defer_gen = gz.makeSubBlock(scope);
     defer_gen.cur_defer_node = node.toOptional();
@@ -1271,7 +1272,7 @@ fn emitGigMarkerDefer(
 
     const defer_scope = try block_arena.create(Scope.Defer);
     defer_scope.* = .{
-        .base = .{ .tag = .defer_normal },
+        .base = .{ .tag = scope_tag },
         .parent = scope,
         .index = index,
         .len = body_len,
@@ -1392,7 +1393,7 @@ fn gigRegionBlockExpr(
         .node = gz.nodeIndexToRelative(node),
         .name = ident_name,
     });
-    const exit_scope = try emitGigMarkerDefer(gz, scope, ra, .gig_region_end, region_id, node);
+    const exit_scope = try emitGigMarkerDefer(gz, scope, ra, .gig_region_end, region_id, node, .defer_normal);
 
     const handle_scope = try ra.create(Scope.LocalVal);
     handle_scope.* = .{
@@ -1438,7 +1439,11 @@ fn gigScopeBlockExpr(
         .node = gz.nodeIndexToRelative(node),
         .operand = io_ref,
     });
-    const exit_scope = try emitGigMarkerDefer(gz, scope, sa, .gig_scope_end, scope_id, node);
+    // On every way out the scope drains its children (`gig_scope_end`); on an error way out it first
+    // requests their cancellation (`gig_scope_cancel`, an errdefer registered after the drain defer so it
+    // runs before it): unstarted children are then skipped instead of run.
+    const drain_scope = try emitGigMarkerDefer(gz, scope, sa, .gig_scope_end, scope_id, node, .defer_normal);
+    const exit_scope = try emitGigMarkerDefer(gz, drain_scope, sa, .gig_scope_cancel, scope_id, node, .defer_error);
 
     const prev_scope_id = gz.active_scope_id;
     gz.active_scope_id = scope_id;
@@ -3242,6 +3247,7 @@ fn addEnsureResult(gz: *GenZir, maybe_unused_result: Zir.Inst.Ref, statement: As
                 .gig_region_end,
                 .gig_scope_begin,
                 .gig_scope_end,
+                .gig_scope_cancel,
                 .gig_drop,
                 .gig_tail_drops,
                 => break :b true,

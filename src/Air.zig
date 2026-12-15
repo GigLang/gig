@@ -1062,9 +1062,12 @@ pub const Inst = struct {
         /// Structured concurrency scope exit barrier (cancels unjoined children and drains all).
         /// Uses `pl_op` (`operand` = `.none`, `payload` = `scope_id: u32`).
         gig_scope_end,
-        /// Structured concurrency task spawn (`spawn callee(args...)`).
+        /// Structured concurrency task spawn (`spawn callee(args...)`). A checker marker that follows the
+        /// ordinary call of `std.lang.Scope.spawnTask` which queued the task; its value is that call's
+        /// result, the affine task handle.
         /// Uses `ty_pl` (`ty` = task handle type, `payload` = extra index to `Air.GigSpawn`).
         gig_spawn,
+        /// Reserved: `join task` is now a call of the handle type's `join` method, which consumes the handle.
         /// Structured concurrency task join (`join task`).
         /// Uses `ty_op` (`ty` = task result type, `operand` = task handle ref).
         gig_join,
@@ -1509,6 +1512,9 @@ pub const GigSpawn = struct {
     scope_id: u32,
     callee: Inst.Ref,
     args_len: u32,
+    /// The task handle returned by the runtime call that actually queued the task
+    /// (`std.lang.Scope.spawnTask`); the marker's own value *is* that handle.
+    handle: Inst.Ref,
 };
 
 pub const FieldParentPtr = struct {
