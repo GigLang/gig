@@ -5415,7 +5415,7 @@ fn buildLibTsan(comp: *Compilation, prog_node: std.Progress.Node) void {
 
 fn buildLibZigC(comp: *Compilation, prog_node: std.Progress.Node) void {
     comp.buildOutputFromZig(
-        "c.zig",
+        "c.gig",
         "zigc",
         .Lib,
         .static,
