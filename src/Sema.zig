@@ -36418,7 +36418,11 @@ fn zirGigScopeBegin(
         .gig_flags = .{ .is_raw = true },
     });
     const handle = try block.addTy(.alloc, handle_ptr_ty);
-    const initial = try sema.gigCallScopeFn(block, src, "init", &.{});
+    // `scope(io)`: a threaded backend makes the scope's tasks run in parallel.
+    const initial = if (io_ref != .none)
+        try sema.gigCallScopeFn(block, src, "initIo", &.{io_ref})
+    else
+        try sema.gigCallScopeFn(block, src, "init", &.{});
     _ = try block.addBinOp(.store, handle, initial);
     try sema.gig_scope_handles.put(sema.gpa, extended.small, handle);
 

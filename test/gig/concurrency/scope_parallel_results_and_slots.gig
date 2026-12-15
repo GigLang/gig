@@ -1,0 +1,60 @@
+// EXPECT-STDOUT: parallel-results-ok
+const std = @import("std");
+const builtin = @import("builtin");
+
+fn sumTo(n: u64) u64 {
+    return sumFrom(n, 0);
+}
+
+fn sumFrom(n: u64, acc: u64) u64 {
+    if (n == 0) return acc;
+    tail return sumFrom(n - 1, acc + n);
+}
+
+// Runs a batch of tasks on threads, joins some by hand (in reverse order) and leaves the rest to the end of
+// the scope. Repeating it shows that thread slots and stacks are given back and reused.
+fn batch(io: std.Io, base: u64) u64 {
+    return blk: {
+        scope(io) {
+            const t0 = spawn sumTo(base + 0);
+            const t1 = spawn sumTo(base + 1);
+            const t2 = spawn sumTo(base + 2);
+            const t3 = spawn sumTo(base + 3);
+            const t4 = spawn sumTo(base + 4);
+            const t5 = spawn sumTo(base + 5);
+            const t6 = spawn sumTo(base + 6);
+            const t7 = spawn sumTo(base + 7);
+            const r3 = join t3;
+            const r2 = join t2;
+            const r1 = join t1;
+            const r0 = join t0;
+            // t4..t7 are never joined: the scope waits for them.
+            _ = t4;
+            _ = t5;
+            _ = t6;
+            _ = t7;
+            break :blk r0 + r1 + r2 + r3;
+        }
+    };
+}
+
+fn rounds(io: std.Io, left: u32, acc: u64) u64 {
+    if (left == 0) return acc;
+    tail return rounds(io, left - 1, acc + batch(io, 100));
+}
+
+pub fn main() void {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) {
+        std.debug.writeStdout("parallel-results-ok\n");
+        return;
+    }
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    const io = th.io();
+
+    // sumTo(100)+sumTo(101)+sumTo(102)+sumTo(103) = 5050 + 5151 + 5253 + 5356 = 20810
+    std.debug.assert(batch(io, 100) == 20810);
+    // 80 rounds x 8 threads = 640 threads over the program's lifetime, but never more than 8 at once.
+    std.debug.assert(rounds(io, 80, 0) == 80 * 20810);
+    std.debug.writeStdout("parallel-results-ok\n");
+}

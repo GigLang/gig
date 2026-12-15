@@ -1611,10 +1611,14 @@ pub const TaskHeader = struct {
     skippable: bool,
     map_base: usize,
     map_len: usize,
-    /// The task's fiber stack, mapped when the task first starts (0 until then).
+    /// The task's fiber stack, mapped when the task first starts (0 until then; unused for thread tasks).
     stack_base: usize,
     stack_len: usize,
-    /// Where the task continues when it is resumed.
+    /// For a task that runs on an OS thread: which thread slot, and the word the kernel clears when the thread
+    /// has exited (`Scope.no_thread` and 0 for a fiber task).
+    thread_slot: u32,
+    tid_word: u32,
+    /// Where a fiber task continues when it is resumed.
     ctx: std.Io.fiber.Context,
     /// Runs the task's function to completion and stores its result.
     run: &fn (*raw TaskHeader) void,
@@ -1635,8 +1639,8 @@ pub fn Task(comptime R: type) type {
     return struct {
         header: unique TaskRef,
 
-        /// Runs the task (letting its siblings run whenever it suspends) until it has finished, then hands out
-        /// its result and releases the block.
+        /// Waits for the task (running it, or letting its siblings run while it is suspended, or blocking
+        /// until its thread is done), then hands out its result and releases the block.
         pub fn @"join"(self: unique @This()) R {
             return unsafe blk: {
                 const task = self.header.task;
@@ -1651,8 +1655,8 @@ pub fn Task(comptime R: type) type {
     };
 }
 
-/// Suspends the running task and lets its scope run other tasks; it continues later. Outside a task this is a
-/// no-op, so library code can call it freely.
+/// Suspends the running task and lets its scope run other tasks; it continues later. For a task running on its
+/// own thread this is a scheduler hint. Outside a task it is a no-op, so library code can call it freely.
 pub fn yieldNow() void {
     Scope.suspendCurrent();
 }
@@ -1669,10 +1673,11 @@ pub fn checkCancel() Canceled!void {
 
 /// Runtime of one `scope { ... }` block: the list of its not yet joined tasks and the scheduler that runs them.
 ///
-/// Scheduling is cooperative and single-threaded. `spawn` only queues a task and returns; a task starts, on a
-/// stack of its own, when the parent `join`s it or when the scope is left. A started task runs until it
-/// finishes or calls `yieldNow`; whenever the parent blocks in `join` while its task is suspended, the other
-/// tasks of the scope take turns (oldest first) until the awaited task has finished.
+/// A scope runs its tasks in one of two ways. By default it is cooperative and single-threaded: `spawn` only
+/// queues a task; a task starts, on a stack of its own, when the parent `join`s it or when the scope is left,
+/// and runs until it finishes or calls `yieldNow`, whereupon the scope runs its other tasks (oldest first)
+/// until the awaited task is done. A scope opened with a threaded backend (`scope(io)` where `io` comes from
+/// `std.Io.Threaded`) starts every task on an OS thread right away, and `join` blocks until its thread is done.
 ///
 /// On a normal exit every remaining task runs to completion. On an error exit the scope is canceled first:
 /// tasks that never started and own nothing needing cleanup are skipped, and the others see
@@ -1682,40 +1687,72 @@ pub const Scope = struct {
     head: ?*raw TaskHeader,
     last: ?*raw TaskHeader,
     canceled: bool,
+    /// Whether tasks run on OS threads instead of as fibers.
+    parallel: bool,
     /// The task whose code created this scope (null on the main flow): cancellation reaches through it.
     enclosing: ?*raw TaskHeader,
-    /// Where the code that drives this scope's tasks continues when a task yields or finishes.
+    /// Where the code that drives this scope's fiber tasks continues when a task yields or finishes.
     driver: std.Io.fiber.Context,
 
     const fiber = std.Io.fiber;
     const page: usize = 4096;
     const stack_bytes: usize = 1024 * 1024;
+    const no_thread: u32 = 0xffff_ffff;
 
     pub fn init() Scope {
         return unsafe blk: {
+            const enclosing = currentTask();
             break :blk .{
                 .head = null,
                 .last = null,
                 .canceled = false,
-                .enclosing = currentTask(),
+                // Tasks started from a thread task are thread tasks too: fibers belong to the main thread.
+                .parallel = if (enclosing) |t| t.thread_slot != no_thread else false,
+                .enclosing = enclosing,
                 .driver = .{ .sp = 0, .fp = 0, .pc = 0 },
             };
         };
+    }
+
+    /// `scope(io) { ... }`: like `init`, but a threaded backend (`std.Io.Threaded`) makes the tasks run in
+    /// parallel. Anything else that is passed as `io` leaves the scope cooperative.
+    pub fn initIo(io: anytype) Scope {
+        return unsafe blk: {
+            const enclosing = currentTask();
+            const requested = if (@TypeOf(io) == std.Io) backendIsParallel(io) else false;
+            break :blk .{
+                .head = null,
+                .last = null,
+                .canceled = false,
+                .parallel = requested or (if (enclosing) |t| t.thread_slot != no_thread else false),
+                .enclosing = enclosing,
+                .driver = .{ .sp = 0, .fp = 0, .pc = 0 },
+            };
+        };
+    }
+
+    unsafe fn backendIsParallel(io: std.Io) bool {
+        const state: *raw std.Io.BackendState = @ptrFromInt(io.userdata);
+        return @atomicLoad(u32, &state.parallel, .acquire) != 0;
     }
 
     /// Requests cancellation: pending skippable tasks will not be started, running ones see it at their
     /// next `checkCancel`.
     pub fn cancel(self: *raw Scope) void {
         unsafe {
-            self.canceled = true;
+            @atomicStore(bool, &self.canceled, true, .release);
         }
     }
 
     /// Finishes the scope: every task still queued is run (or skipped if canceled) and released.
     pub fn drain(self: *raw Scope) void {
         unsafe {
-            if (self.canceled) skipPending(self.head);
-            runRounds(self);
+            if (self.parallel) {
+                waitAllThreads(self.head);
+            } else {
+                if (@atomicLoad(bool, &self.canceled, .acquire)) skipPending(self.head);
+                runRounds(self);
+            }
             releaseAll(self);
         }
     }
@@ -1739,6 +1776,8 @@ pub const Scope = struct {
                 .map_len = map_len,
                 .stack_base = 0,
                 .stack_len = 0,
+                .thread_slot = no_thread,
+                .tid_word = 0,
                 .ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
                 .run = &Runner(f, B).run,
                 .result = &task_block.result,
@@ -1750,29 +1789,38 @@ pub const Scope = struct {
                 self.head = &task_block.header;
             }
             self.last = &task_block.header;
+            if (self.parallel) startThread(&task_block.header);
             break :blk .{ .header = .{ .task = &task_block.header } };
         };
     }
 
     // ---- the process-wide "which task is running" slot -------------------------------------------------
     //
-    // Gig has no mutable globals, so the running task is recorded in one page that is mapped, once, at a
-    // fixed address that nothing else should occupy.
+    // Gig has no mutable globals, so this lives in one page that is mapped, once, at a fixed address that
+    // nothing else should occupy. It records the running task of the main thread (`main_current`) and of
+    // each task thread (`current[i]`, thread slot `i`), and which thread slots are in use.
 
     const slot_addr: usize = 0x6f60_0000_0000;
     const slot_magic: u64 = 0x4749_4753_4c4f_5421;
+    const thread_slots: usize = 256;
+    const thread_span: usize = 1024 * 1024; // per thread: a guard page and its stack
 
     const Slot = struct {
         magic: u64,
-        current: ?*raw TaskHeader,
+        main_current: ?*raw TaskHeader,
+        /// Start of the address range that holds all thread stacks (0 until the first thread is started).
+        thread_base: usize,
+        used: [4]u64,
+        current: [256]?*raw TaskHeader,
     };
 
     unsafe fn slot() *raw Slot {
-        const result = mapFixedNoReplace(slot_addr, page);
+        const result = mmapRaw(slot_addr, page, 3, 0x100022); // PRIVATE | ANONYMOUS | FIXED_NOREPLACE
         const ptr: *raw Slot = @ptrFromInt(slot_addr);
         if (result == slot_addr) {
             ptr.magic = slot_magic;
-            ptr.current = null;
+            ptr.main_current = null;
+            ptr.thread_base = 0;
         } else if (result != @as(usize, @bitCast(@as(isize, -17))) or ptr.magic != slot_magic) {
             // Not "already ours": the address is taken by something else, or the kernel ignores
             // MAP_FIXED_NOREPLACE.
@@ -1781,8 +1829,34 @@ pub const Scope = struct {
         return ptr;
     }
 
+    /// The cell that records the running task of the calling thread.
+    unsafe fn currentCell(sl: *raw Slot) *raw ?*raw TaskHeader {
+        const base = @atomicLoad(usize, &sl.thread_base, .acquire);
+        if (base != 0) {
+            const sp = stackPointer();
+            if (sp >= base and sp < base + thread_slots * thread_span) {
+                return &sl.current[(sp - base) / thread_span];
+            }
+        }
+        return &sl.main_current;
+    }
+
+    unsafe fn stackPointer() usize {
+        if (builtin.cpu.arch == .x86_64) {
+            return asm volatile ("movq %%rsp, %[out]"
+                : [out] "=r" (-> usize),
+            );
+        }
+        if (builtin.cpu.arch == .aarch64) {
+            return asm volatile ("mov %[out], sp"
+                : [out] "=r" (-> usize),
+            );
+        }
+        @trap();
+    }
+
     unsafe fn currentTask() ?*raw TaskHeader {
-        return slot().current;
+        return currentCell(slot()).*;
     }
 
     // ---- suspension and cancellation points ------------------------------------------------------------
@@ -1790,6 +1864,10 @@ pub const Scope = struct {
     fn suspendCurrent() void {
         unsafe {
             const task = currentTask() orelse return;
+            if (task.thread_slot != no_thread) {
+                _ = schedYield();
+                return;
+            }
             const sw: fiber.Switch = .{ .old = &task.ctx, .new = &task.owner.driver };
             _ = fiber.contextSwitch(@ptrCast(&sw));
         }
@@ -1803,22 +1881,22 @@ pub const Scope = struct {
     }
 
     unsafe fn taskCanceled(task: *raw TaskHeader) bool {
-        if (task.owner.canceled) return true;
+        if (@atomicLoad(bool, &task.owner.canceled, .acquire)) return true;
         const outer = task.owner.enclosing orelse return false;
         tail return taskCanceled(outer);
     }
 
-    // ---- scheduling ------------------------------------------------------------------------------------
+    // ---- fiber scheduling ------------------------------------------------------------------------------
 
     /// Runs `task` for one turn: until it yields or finishes. Starts it on a fresh stack if it never ran.
     unsafe fn resumeTask(self: *raw Scope, task: *raw TaskHeader) void {
-        const sl = slot();
-        const previous = sl.current;
+        const cell = currentCell(slot());
+        const previous = cell.*;
         if (task.state == 0) startTask(task);
-        sl.current = task;
+        cell.* = task;
         const sw: fiber.Switch = .{ .old = &self.driver, .new = &task.ctx };
         _ = fiber.contextSwitch(@ptrCast(&sw));
-        sl.current = previous;
+        cell.* = previous;
     }
 
     unsafe fn startTask(task: *raw TaskHeader) void {
@@ -1866,8 +1944,13 @@ pub const Scope = struct {
         @trap();
     }
 
-    /// Runs `target` until it has finished. Whenever it is suspended the other unfinished tasks get a turn.
+    /// Waits for `target`: a thread task is waited for, a fiber task is run until it has finished, and
+    /// whenever it is suspended the other unfinished tasks get a turn.
     unsafe fn joinLoop(self: *raw Scope, target: *raw TaskHeader) void {
+        if (target.thread_slot != no_thread) {
+            waitThread(target);
+            return;
+        }
         if (target.state != 2) resumeTask(self, target);
         if (target.state == 2) return;
         resumeOthers(self, self.head, target);
@@ -1909,6 +1992,89 @@ pub const Scope = struct {
         tail return resumeRound(self, next);
     }
 
+    // ---- thread tasks ----------------------------------------------------------------------------------
+
+    /// Starts `task` on a new OS thread: its stack is a slot in one reserved address range, so that "which
+    /// task runs on this thread" can be answered from the stack pointer alone.
+    unsafe fn startThread(task: *raw TaskHeader) void {
+        const sl = slot();
+        const base = threadRange(sl);
+        const index = claimSlot(sl, 0);
+        const stack_low = base + index * thread_span;
+        _ = fiber.mprotectPage(stack_low + page, thread_span - page, 3); // keep the lowest page as a guard
+        const sp = ((stack_low + thread_span) & ~@as(usize, 15)) - 16;
+        const frame: [*]raw usize = @ptrFromInt(sp);
+        frame[0] = @intFromPtr(&threadMain);
+        frame[1] = @intFromPtr(task);
+        task.thread_slot = @intCast(index);
+        task.state = 1;
+        task.tid_word = 1;
+        sl.current[index] = task;
+        // CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | CHILD_SETTID | CHILD_CLEARTID
+        const flags: usize = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x0100_0000 | 0x0020_0000;
+        const tid = cloneThread(flags, sp, &task.tid_word);
+        if (tid < 0) @trap();
+    }
+
+    /// What a new thread runs (on its own stack): the task, then the "finished" notification.
+    fn threadMain(task: *raw TaskHeader) callconv(.c) void {
+        unsafe {
+            task.run(task);
+            @atomicStore(u32, &task.state, 2, .release);
+            _ = futex(&task.state, 1, 1);
+        }
+    }
+
+    unsafe fn threadRange(sl: *raw Slot) usize {
+        const published = @atomicLoad(usize, &sl.thread_base, .acquire);
+        if (published != 0) return published;
+        const len = thread_slots * thread_span;
+        const addr = mmapRaw(0, len, 0, 0x4022); // PROT_NONE; PRIVATE | ANONYMOUS | NORESERVE
+        if (addr == 0 or addr >= @as(usize, @bitCast(@as(isize, -4096)))) @trap();
+        if (@cmpxchgStrong(usize, &sl.thread_base, 0, addr, .acq_rel, .acquire)) |winner| {
+            _ = fiber.munmapAnon(addr, len);
+            return winner;
+        }
+        return addr;
+    }
+
+    unsafe fn claimSlot(sl: *raw Slot, word: usize) usize {
+        if (word >= 4) @trap(); // more than 256 threads at once
+        const cur = @atomicLoad(u64, &sl.used[word], .acquire);
+        if (cur == ~@as(u64, 0)) tail return claimSlot(sl, word + 1);
+        const bit: u6 = @intCast(@ctz(~cur));
+        const mask = @as(u64, 1) << bit;
+        if (@cmpxchgStrong(u64, &sl.used[word], cur, cur | mask, .acq_rel, .acquire) == null) return word * 64 + bit;
+        tail return claimSlot(sl, word);
+    }
+
+    unsafe fn freeSlot(sl: *raw Slot, index: usize) void {
+        const bit: u6 = @intCast(index % 64);
+        const mask = @as(u64, 1) << bit;
+        _ = @atomicRmw(u64, &sl.used[index / 64], .And, ~mask, .release);
+    }
+
+    unsafe fn waitThread(task: *raw TaskHeader) void {
+        waitWord(&task.state, 2, false); // the task's function has returned
+        waitWord(&task.tid_word, 0, false); // and the thread itself is gone (its stack may be reused)
+    }
+
+    /// Blocks until `*word == want`.
+    unsafe fn waitWord(word: *raw u32, want: u32, _unused: bool) void {
+        const cur = @atomicLoad(u32, word, .acquire);
+        if (cur == want) return;
+        _ = futex(word, 0, cur);
+        tail return waitWord(word, want, _unused);
+    }
+
+    unsafe fn waitAllThreads(node: ?*raw TaskHeader) void {
+        const task = node orelse return;
+        if (task.thread_slot != no_thread) waitThread(task);
+        tail return waitAllThreads(task.next);
+    }
+
+    // ---- releasing -------------------------------------------------------------------------------------
+
     unsafe fn releaseAll(self: *raw Scope) void {
         const task = self.head orelse return;
         self.head = task.next;
@@ -1938,22 +2104,33 @@ pub const Scope = struct {
     unsafe fn release(task: *raw TaskHeader) void {
         const stack = task.stack_base;
         const stack_len = task.stack_len;
+        const thread_slot = task.thread_slot;
         const base = task.map_base;
         const len = task.map_len;
         if (stack != 0) _ = fiber.munmapAnon(stack, stack_len);
+        if (thread_slot != no_thread) {
+            // Give the thread's stack back (and its memory) and free the slot.
+            const sl = slot();
+            const low = @atomicLoad(usize, &sl.thread_base, .acquire) + thread_slot * thread_span;
+            _ = mmapRaw(low, thread_span, 0, 0x4032); // PROT_NONE; PRIVATE | ANONYMOUS | NORESERVE | FIXED
+            sl.current[thread_slot] = null;
+            freeSlot(sl, thread_slot);
+        }
         _ = fiber.munmapAnon(base, len);
     }
 
-    /// `mmap(addr, len, RW, PRIVATE | ANONYMOUS | FIXED_NOREPLACE)`: the address, or a negative errno.
-    unsafe fn mapFixedNoReplace(addr: usize, len: usize) usize {
+    // ---- system calls ----------------------------------------------------------------------------------
+
+    /// `mmap(addr, len, prot, flags, -1, 0)`: the address, or a negative errno.
+    unsafe fn mmapRaw(addr: usize, len: usize, prot: usize, flags: usize) usize {
         if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
             return asm volatile ("syscall"
                 : [ret] "={rax}" (-> usize),
                 : [num] "{rax}" (@as(usize, 9)),
                   [addr] "{rdi}" (addr),
                   [len] "{rsi}" (len),
-                  [prot] "{rdx}" (@as(usize, 3)),
-                  [flags] "{r10}" (@as(usize, 0x100022)),
+                  [prot] "{rdx}" (prot),
+                  [flags] "{r10}" (flags),
                   [fd] "{r8}" (@as(usize, @bitCast(@as(isize, -1)))),
                   [off] "{r9}" (@as(usize, 0)),
                 : .{ .rcx = true, .r11 = true, .memory = true });
@@ -1964,10 +2141,103 @@ pub const Scope = struct {
                 : [num] "{x8}" (@as(usize, 222)),
                   [addr] "{x0}" (addr),
                   [len] "{x1}" (len),
-                  [prot] "{x2}" (@as(usize, 3)),
-                  [flags] "{x3}" (@as(usize, 0x100022)),
+                  [prot] "{x2}" (prot),
+                  [flags] "{x3}" (flags),
                   [fd] "{x4}" (@as(usize, @bitCast(@as(isize, -1)))),
                   [off] "{x5}" (@as(usize, 0)),
+                : .{ .memory = true });
+        }
+        @trap();
+    }
+
+    /// `futex(word, op, val)` with no timeout: 0 = wait while `*word == val`, 1 = wake up to `val` waiters.
+    unsafe fn futex(word: *raw u32, op: usize, val: usize) isize {
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+            return asm volatile ("syscall"
+                : [ret] "={rax}" (-> isize),
+                : [num] "{rax}" (@as(usize, 202)),
+                  [word] "{rdi}" (@intFromPtr(word)),
+                  [op] "{rsi}" (op),
+                  [val] "{rdx}" (val),
+                  [timeout] "{r10}" (@as(usize, 0)),
+                  [word2] "{r8}" (@as(usize, 0)),
+                  [val3] "{r9}" (@as(usize, 0)),
+                : .{ .rcx = true, .r11 = true, .memory = true });
+        }
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+            return asm volatile ("svc #0"
+                : [ret] "={x0}" (-> isize),
+                : [num] "{x8}" (@as(usize, 98)),
+                  [word] "{x0}" (@intFromPtr(word)),
+                  [op] "{x1}" (op),
+                  [val] "{x2}" (val),
+                  [timeout] "{x3}" (@as(usize, 0)),
+                  [word2] "{x4}" (@as(usize, 0)),
+                  [val3] "{x5}" (@as(usize, 0)),
+                : .{ .memory = true });
+        }
+        @trap();
+    }
+
+    unsafe fn schedYield() isize {
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+            return asm volatile ("syscall"
+                : [ret] "={rax}" (-> isize),
+                : [num] "{rax}" (@as(usize, 24)),
+                : .{ .rcx = true, .r11 = true, .memory = true });
+        }
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+            return asm volatile ("svc #0"
+                : [ret] "={x0}" (-> isize),
+                : [num] "{x8}" (@as(usize, 124)),
+                : .{ .memory = true });
+        }
+        @trap();
+    }
+
+    /// Raw `clone`: starts a thread whose stack pointer is `stack` (the entry function and its argument are
+    /// on top of that stack). The child pops them, calls the entry and exits; the parent gets the thread id.
+    unsafe fn cloneThread(flags: usize, stack: usize, ctid: *raw u32) isize {
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+            return asm volatile (
+                \\ syscall
+                \\ testq %%rax, %%rax
+                \\ jnz 2f
+                \\ xorl %%ebp, %%ebp
+                \\ popq %%rax
+                \\ popq %%rdi
+                \\ callq *%%rax
+                \\ movl $60, %%eax
+                \\ xorl %%edi, %%edi
+                \\ syscall
+                \\ 2:
+                : [ret] "={rax}" (-> isize),
+                : [num] "{rax}" (@as(usize, 56)),
+                  [flags] "{rdi}" (flags),
+                  [stack] "{rsi}" (stack),
+                  [ptid] "{rdx}" (@as(usize, 0)),
+                  [ctid] "{r10}" (@intFromPtr(ctid)),
+                  [tls] "{r8}" (@as(usize, 0)),
+                : .{ .rcx = true, .r11 = true, .memory = true });
+        }
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+            return asm volatile (
+                \\ svc #0
+                \\ cbnz x0, 2f
+                \\ mov x29, xzr
+                \\ ldp x1, x0, [sp], #16
+                \\ blr x1
+                \\ mov x8, #93
+                \\ mov x0, #0
+                \\ svc #0
+                \\ 2:
+                : [ret] "={x0}" (-> isize),
+                : [num] "{x8}" (@as(usize, 220)),
+                  [flags] "{x0}" (flags),
+                  [stack] "{x1}" (stack),
+                  [ptid] "{x2}" (@as(usize, 0)),
+                  [tls] "{x3}" (@as(usize, 0)),
+                  [ctid] "{x4}" (@intFromPtr(ctid)),
                 : .{ .memory = true });
         }
         @trap();

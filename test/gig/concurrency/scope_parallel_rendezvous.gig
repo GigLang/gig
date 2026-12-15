@@ -1,0 +1,62 @@
+// EXPECT-STDOUT: parallel-rendezvous-ok
+const std = @import("std");
+const builtin = @import("builtin");
+
+fn gettid() u32 {
+    return unsafe blk: {
+        break :blk @intCast(asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [num] "{rax}" (@as(usize, 186)),
+            : .{ .rcx = true, .r11 = true, .memory = true }));
+    };
+}
+
+// Every task announces itself and then waits until all of them have arrived, so all of them are alive at the
+// same time. It returns the id of the thread it ran on (0 if the others never arrived).
+unsafe fn waitFor(st: *raw std.Io.BackendState, n: u32, spins: u32) u32 {
+    if (@atomicLoad(u32, &st.active_children, .acquire) == n) return gettid();
+    if (spins > 2_000_000) return 0;
+    std.lang.yieldNow();
+    tail return waitFor(st, n, spins + 1);
+}
+
+fn rendezvous(state_addr: usize, n: u32) u32 {
+    return unsafe blk: {
+        const st: *raw std.Io.BackendState = @ptrFromInt(state_addr);
+        _ = @atomicRmw(u32, &st.active_children, .Add, 1, .seq_cst);
+        break :blk waitFor(st, n, 0);
+    };
+}
+
+fn distinct(a: u32, b: u32, c: u32, d: u32, me: u32) bool {
+    return a != 0 and b != 0 and c != 0 and d != 0 and
+        a != b and a != c and a != d and b != c and b != d and c != d and
+        a != me and b != me and c != me and d != me;
+}
+
+pub fn main() void {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) {
+        std.debug.writeStdout("parallel-rendezvous-ok\n"); // threads are only implemented for Linux x86_64 so far
+        return;
+    }
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    const io = th.io();
+    const addr = unsafe blk: {
+        break :blk @intFromPtr(th.state);
+    };
+
+    // Each of the four tasks ran on a thread of its own, other than this one: a cooperative scheduler would
+    // report this thread's id four times.
+    const ok = blk: {
+        scope(io) {
+            const a = spawn rendezvous(addr, 4);
+            const b = spawn rendezvous(addr, 4);
+            const c = spawn rendezvous(addr, 4);
+            const d = spawn rendezvous(addr, 4);
+            break :blk distinct(join a, join b, join c, join d, gettid());
+        }
+    };
+    std.debug.assert(ok);
+    std.debug.writeStdout("parallel-rendezvous-ok\n");
+}

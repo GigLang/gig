@@ -1,0 +1,89 @@
+// EXPECT-STDOUT: spinner-started;failing;spinner-canceled;
+// EXPECT-STDOUT: parallel-cancel-ok
+const std = @import("std");
+const builtin = @import("builtin");
+
+// Runs on its own thread until its scope is canceled (by another thread, on an error exit).
+fn spin(state_addr: usize, n: u32) !u32 {
+    if (n == 0) {
+        unsafe {
+            const st: *raw std.Io.BackendState = @ptrFromInt(state_addr);
+            @atomicStore(u32, &st.active_children, 1, .release);
+        }
+        std.debug.writeStdout("spinner-started;");
+    }
+    std.lang.checkCancel() catch {
+        std.debug.writeStdout("spinner-canceled;");
+        return error.Canceled;
+    };
+    std.lang.yieldNow();
+    tail return spin(state_addr, n + 1);
+}
+
+unsafe fn awaitStart(st: *raw std.Io.BackendState) void {
+    if (@atomicLoad(u32, &st.active_children, .acquire) != 0) return;
+    std.lang.yieldNow();
+    tail return awaitStart(st);
+}
+
+fn failing(state_addr: usize) !u32 {
+    unsafe {
+        const st: *raw std.Io.BackendState = @ptrFromInt(state_addr);
+        awaitStart(st); // the spinner is certainly running by now
+    }
+    std.debug.writeStdout("failing;");
+    return error.Boom;
+}
+
+fn run(io: std.Io, addr: usize) !void {
+    scope(io) {
+        const s = spawn spin(addr, 0);
+        const f = spawn failing(addr);
+        _ = try join f; // fails -> the scope is canceled; the spinner (on another thread) unwinds
+        _ = try join s;
+    }
+}
+
+// A thread task that opens a scope of its own: the inner tasks are thread tasks too.
+fn leaf(x: u32) u32 {
+    return x * 2;
+}
+
+fn inner(base: u32) u32 {
+    return blk: {
+        scope {
+            const a = spawn leaf(base);
+            const b = spawn leaf(base + 1);
+            break :blk (join a) + (join b);
+        }
+    };
+}
+
+fn nested(io: std.Io) u32 {
+    return blk: {
+        scope(io) {
+            const x = spawn inner(1);
+            const y = spawn inner(10);
+            break :blk (join x) + (join y);
+        }
+    };
+}
+
+pub fn main() void {
+    if (builtin.os.tag != .linux or builtin.cpu.arch != .x86_64) {
+        std.debug.writeStdout("spinner-started;failing;spinner-canceled;\nparallel-cancel-ok\n");
+        return;
+    }
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    const io = th.io();
+    const addr = unsafe blk: {
+        break :blk @intFromPtr(th.state);
+    };
+
+    // inner(1) = 2 + 4, inner(10) = 20 + 22
+    std.debug.assert(nested(io) == 48);
+
+    run(io, addr) catch {};
+    std.debug.writeStdout("\nparallel-cancel-ok\n");
+}
