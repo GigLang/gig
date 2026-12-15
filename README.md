@@ -1,4 +1,19 @@
-# Gig
+# Gig: a memory-safe runtime-less system language with coroutines
+
+Think of Gig as taking the best from Zig, Rust, Go: it is Zig with Rust-style memory safety, but no lifetime annotations, and stackful coroutines (fibers) instead of `async`/`await` (like in Go, but with no runtime/garbage collector).
+
+## TL;DR
+
+Think of Gig as Zig with Rust-style memory safety, minus Rust's complexity. You keep Zig's simple, explicit style, compile-time code (`comptime`), and no garbage collector or runtime. Like Rust, the compiler catches use-after-move, dangling references, forgotten cleanup and data races, and runs destructors for you. The differences from Rust are these:
+
+- **No mutable references:** there is no `mut`, `&mut` or `var`; everything is `const`. To change something you pass an owned value to a function and get the updated value back.
+- **No lifetime annotations:** references are tied to scopes called regions, and the compiler infers most of it.
+- **Stackful coroutines instead of `async`/`await`:** concurrent tasks are fibers, each with its own stack, so any ordinary function can suspend. There are no `async` functions and no function colouring, and Zig's old `async`/`suspend`/`resume` syntax is removed. You write `scope { spawn ...; join ... }` and no task can outlive its scope. Pass a threaded `std.Io` as `scope(io)` and the same code runs on OS threads.
+- **Loops without `var`:** a `tail return` statement is guaranteed not to grow the stack.
+
+It's early. The compiler is still written in Zig.
+
+## Overview
 
 **Gig** is a native, memory-safe systems programming language with **no garbage collector, no virtual machine, no mandatory scheduler, no mutable variables (`var`), and no mutable borrows (`mut`/`&mut`)**.
 
