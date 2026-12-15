@@ -15,6 +15,10 @@ comptime {
         @export(&modti3, .{ .name = "__modti3", .linkage = .strong });
         @export(&udivmodti4, .{ .name = "__udivmodti4", .linkage = .strong });
         @export(&divmodti4, .{ .name = "__divmodti4", .linkage = .strong });
+        @export(&udivei4, .{ .name = "__udivei4", .linkage = .strong });
+        @export(&umodei4, .{ .name = "__umodei4", .linkage = .strong });
+        @export(&divei4, .{ .name = "__divei4", .linkage = .strong });
+        @export(&modei4, .{ .name = "__modei4", .linkage = .strong });
     }
 }
 
@@ -187,4 +191,212 @@ fn divmodti4(a: i128, b: i128, rem: *raw i128) callconv(.c) i128 {
         rem.* = a -% q *% b;
     }
     return q;
+}
+
+// ---- integers wider than 128 bits --------------------------------------------------------------------------
+//
+// `/` and `%` on `u129` ... `u65535` (and the signed types) are lowered to `__udivei4`, `__umodei4`, `__divei4`
+// and `__modei4`: (result, dividend, divisor, bit width), the three operands being little-endian arrays of 32-bit
+// limbs in the memory layout of the integer type. The signed functions may overwrite their operands (the
+// compiler passes temporaries), and the result never overlaps an operand.
+//
+// The algorithm is Knuth's Algorithm D (TAOCP vol. 2, 4.3.1) as in Hacker's Delight `divmnu64`, with its loops
+// as tail recursions (Gig has no `var`) and without scratch memory (the aarch64 backend cannot build the large
+// arrays that scratch would need):
+//
+// * the normalized dividend lives in the result buffer, its extra top limb in a scalar passed along the steps;
+// * the normalized divisor is never stored: its limbs are computed from the divisor where they are used;
+// * quotient digit `j` is stored where the dividend limb `j + n + 1` just became zero, so when the steps are
+//   done the quotient is moved down (or the remainder shifted back) inside the same buffer.
+
+/// Limbs in the memory image of an integer of `bits` bits (wider than 128 bits): its ABI size is the number of
+/// bytes rounded up to a multiple of 16 on x86_64 and aarch64.
+fn limbCount(bits: usize) usize {
+    return (bits + 127) / 128 * 4;
+}
+
+const no_limb = ~@as(usize, 0);
+
+/// Index of the highest non-zero limb among the first `count`, or `no_limb`.
+unsafe fn topLimb(x: [*]raw const u32, count: usize) usize {
+    if (count == 0) return no_limb;
+    if (x[count - 1] != 0) return count - 1;
+    tail return topLimb(x, count - 1);
+}
+
+/// `p[from .. to] = 0`.
+unsafe fn zeroLimbs(p: [*]raw u32, from: usize, to: usize) void {
+    for (from..to) |i| {
+        p[i] = 0;
+    }
+}
+
+/// Shifts that give 0 for a distance of 32 (`k` is 0 ..= 32).
+fn shr32(x: u32, k: u6) u32 {
+    return if (k >= 32) 0 else x >> @as(u5, @intCast(k));
+}
+
+fn shl32(x: u32, k: u6) u32 {
+    return if (k >= 32) 0 else x << @as(u5, @intCast(k));
+}
+
+/// `dst[0 .. count] = (src[0 .. count] << s)` truncated to `count` limbs, for `s` in 0 ..= 31, `count >= 1`.
+unsafe fn shlLimbs(dst: [*]raw u32, src: [*]raw const u32, count: usize, s: u6) void {
+    const back: u6 = 32 - s;
+    for (1..count) |k| {
+        const i = count - k;
+        dst[i] = shl32(src[i], s) | shr32(src[i - 1], back);
+    }
+    dst[0] = shl32(src[0], s);
+}
+
+/// Limb `i` of the normalized divisor, `v << s`.
+unsafe fn vnAt(v: [*]raw const u32, i: usize, s: u6) u32 {
+    const low: u32 = if (i > 0) shr32(v[i - 1], 32 - s) else 0;
+    return shl32(v[i], s) | low;
+}
+
+/// Two's complement negation of `len` limbs, from limb `i` on (`carry` is the carry into it); may be in place.
+unsafe fn negLimbs(out: [*]raw u32, in: [*]raw const u32, i: usize, len: usize, carry: u64) void {
+    if (i >= len) return;
+    const t: u64 = @as(u64, ~in[i]) + carry;
+    out[i] = @truncate(t);
+    tail return negLimbs(out, in, i + 1, len, t >> 32);
+}
+
+/// Knuth's refinement of a quotient digit estimate: decrement while it is too large (at most twice).
+fn refine(qhat: u64, rhat: u64, vtop: u64, vsecond: u64, usecond: u64, has_second: bool) u64 {
+    const base: u64 = @as(u64, 1) << 32;
+    if (qhat >= base or (has_second and qhat * vsecond > (rhat << 32) + usecond)) {
+        const q2 = qhat - 1;
+        const r2 = rhat + vtop;
+        if (r2 < base) tail return refine(q2, r2, vtop, vsecond, usecond, has_second);
+        return q2;
+    }
+    return qhat;
+}
+
+/// `un[0 .. count] -= qhat * vn[0 .. count]`; returns the final borrow (the carry state of the loop).
+unsafe fn mulSub(un: [*]raw u32, v: [*]raw const u32, s: u6, qhat: u64, i: usize, count: usize, carry: i64) i64 {
+    if (i >= count) return carry;
+    const p: u64 = qhat * @as(u64, vnAt(v, i, s));
+    const t: i64 = @as(i64, un[i]) - carry - @as(i64, @as(u32, @truncate(p)));
+    un[i] = @truncate(@as(u64, @bitCast(t)));
+    const next: i64 = @as(i64, @intCast(p >> 32)) - (t >> 32);
+    tail return mulSub(un, v, s, qhat, i + 1, count, next);
+}
+
+/// `un[0 .. count] += vn[0 .. count]`, dropping the carry out.
+unsafe fn addBack(un: [*]raw u32, v: [*]raw const u32, s: u6, i: usize, count: usize, carry: u64) void {
+    if (i >= count) return;
+    const t: u64 = @as(u64, un[i]) + @as(u64, vnAt(v, i, s)) + carry;
+    un[i] = @truncate(t);
+    tail return addBack(un, v, s, i + 1, count, t >> 32);
+}
+
+/// Computes quotient digit `j` of the normalized dividend `un[0 ..= m]` (plus `top`, its limb `m + 1`) by the
+/// normalized divisor of `n + 1` limbs, subtracts `digit * divisor << (32 * j)` from it and then does the next
+/// lower digit. The digit replaces the dividend limb `j + n + 1`, which the subtraction cleared. Returns the
+/// final `top`, which by then holds the highest digit.
+unsafe fn divStep(un: [*]raw u32, v: [*]raw const u32, s: u6, n: usize, m: usize, j: usize, top: u32) u32 {
+    const hi_at = j + n + 1;
+    const first = hi_at == m + 1;
+    const hi: u32 = if (first) top else un[hi_at];
+    const vtop: u64 = vnAt(v, n, s);
+    const uu: u64 = (@as(u64, hi) << 32) + @as(u64, un[j + n]);
+    const est = uu / vtop;
+    const rhat = uu - est * vtop;
+    const vsecond: u64 = if (n > 0) vnAt(v, n - 1, s) else 0;
+    const usecond: u64 = if (n > 0) un[j + n - 1] else 0;
+    const qhat = refine(est, rhat, vtop, vsecond, usecond, n > 0);
+    const borrow = mulSub(un + j, v, s, qhat, 0, n + 1, 0);
+    const t: i64 = @as(i64, hi) -% borrow;
+    const too_big = t < 0;
+    if (too_big) {
+        // the estimate was one too large: add the divisor back
+        addBack(un + j, v, s, 0, n + 1, 0);
+    }
+    const digit: u32 = if (too_big) @as(u32, @truncate(qhat)) -% 1 else @truncate(qhat);
+    const next_top: u32 = if (first) digit else top;
+    if (!first) {
+        un[hi_at] = digit;
+    }
+    if (j == 0) return next_top;
+    tail return divStep(un, v, s, n, m, j - 1, next_top);
+}
+
+/// Divides `u` by `v` (unsigned, `len` limbs each) and leaves the quotient (`want_quotient`) or the remainder
+/// in `out` (`len` limbs, not overlapping `u` and `v`).
+unsafe fn divmodCore(out: [*]raw u32, want_quotient: bool, u: [*]raw const u32, v: [*]raw const u32, len: usize) void {
+    const m = topLimb(u, len);
+    const n = topLimb(v, len);
+    if (n == no_limb) @panic("division by zero");
+    if (m == no_limb or n > m) {
+        // a quotient of 0; the remainder is the dividend itself
+        if (want_quotient or m == no_limb) {
+            zeroLimbs(out, 0, len);
+        } else {
+            for (0..m + 1) |i| {
+                out[i] = u[i];
+            }
+            zeroLimbs(out, m + 1, len);
+        }
+        return;
+    }
+    const s: u6 = @intCast(@clz(v[n]));
+    shlLimbs(out, u, m + 1, s);
+    const top = divStep(out, v, s, n, m, m - n, shr32(u[m], 32 - s));
+    if (want_quotient) {
+        // digits 0 ..< m - n sit at n + 1 ..= m, the last one is `top`
+        for (0..m - n) |i| {
+            out[i] = out[n + 1 + i];
+        }
+        out[m - n] = top;
+        zeroLimbs(out, m - n + 1, len);
+    } else {
+        for (0..n) |i| {
+            out[i] = shr32(out[i], s) | shl32(out[i + 1], 32 - s);
+        }
+        out[n] = shr32(out[n], s);
+        zeroLimbs(out, n + 1, len);
+    }
+}
+
+/// Signed: divide the magnitudes (negating `u` and `v` in place), then fix the signs. The remainder takes the
+/// sign of the dividend, the quotient is negative when the signs differ.
+unsafe fn sdivmod(out: [*]raw u32, want_quotient: bool, u: [*]raw u32, v: [*]raw u32, len: usize) void {
+    const u_neg = (u[len - 1] >> 31) != 0;
+    const v_neg = (v[len - 1] >> 31) != 0;
+    if (u_neg) negLimbs(u, u, 0, len, 1);
+    if (v_neg) negLimbs(v, v, 0, len, 1);
+    divmodCore(out, want_quotient, u, v, len);
+    if (want_quotient) {
+        if (u_neg != v_neg) negLimbs(out, out, 0, len, 1);
+    } else {
+        if (u_neg) negLimbs(out, out, 0, len, 1);
+    }
+}
+
+fn udivei4(q: [*]raw u32, u: [*]raw const u32, v: [*]raw const u32, bits: usize) callconv(.c) void {
+    unsafe {
+        divmodCore(q, true, u, v, limbCount(bits));
+    }
+}
+
+fn umodei4(r: [*]raw u32, u: [*]raw const u32, v: [*]raw const u32, bits: usize) callconv(.c) void {
+    unsafe {
+        divmodCore(r, false, u, v, limbCount(bits));
+    }
+}
+
+fn divei4(q: [*]raw u32, u: [*]raw u32, v: [*]raw u32, bits: usize) callconv(.c) void {
+    unsafe {
+        sdivmod(q, true, u, v, limbCount(bits));
+    }
+}
+
+fn modei4(r: [*]raw u32, u: [*]raw u32, v: [*]raw u32, bits: usize) callconv(.c) void {
+    unsafe {
+        sdivmod(r, false, u, v, limbCount(bits));
+    }
 }

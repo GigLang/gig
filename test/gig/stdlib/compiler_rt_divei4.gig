@@ -1,0 +1,362 @@
+// EXPECT-STDOUT: divei4-ok
+const std = @import("std");
+
+// The operands come from a run-time call so that nothing is folded at compile time: `/` and `%` on integers
+// wider than 128 bits are lowered to calls of functions that have to come from `lib/compiler_rt`.
+// Expected values computed with Python 3 integers.
+
+fn rt(comptime T: type, n: T) T {
+    return n +% @as(T, @intCast(std.debug.writeFd(1, "")));
+}
+
+fn writeNum(n: usize) void {
+    if (n >= 10) writeNum(n / 10);
+    const d: [1]u8 = .{'0' + @as(u8, @intCast(n % 10))};
+    std.debug.writeStderr(&d);
+}
+
+fn fail(comptime T: type, what: []u8, i: usize) noreturn {
+    std.debug.writeStderr(what);
+    std.debug.writeStderr(" for u/i");
+    writeNum(@bitSizeOf(T));
+    std.debug.writeStderr(", case ");
+    writeNum(i);
+    std.debug.writeStderr("\n");
+    @panic("wide division test failed");
+}
+
+// splitmix64
+fn mix(x: u64) u64 {
+    const z1 = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9;
+    const z2 = (z1 ^ (z1 >> 27)) *% 0x94D049BB133111EB;
+    return z2 ^ (z2 >> 31);
+}
+
+/// A pseudo-random value of the unsigned type `T` with a pseudo-random number of significant bits.
+fn shaped(comptime T: type, s: u64) T {
+    const bits = @bitSizeOf(T);
+    const full = fillFrom(T, s, 0, 0);
+    return full >> @intCast(mix(s +% 1000) % bits);
+}
+
+fn fillFrom(comptime T: type, s: u64, k: u32, acc: T) T {
+    if (k * 64 >= @bitSizeOf(T)) return acc;
+    const word: T = @intCast(mix(s +% k));
+    tail return fillFrom(T, s, k + 1, (acc << 64) | word);
+}
+
+fn check(comptime T: type, i: usize, a: T, b: T, want: T) void {
+    const x = rt(T, a);
+    const y = rt(T, b);
+    if (@divTrunc(x, y) != want) fail(T, "@divTrunc is wrong", i);
+}
+
+/// A pseudo-random signed value: a random sign on a value of at most `bits - 1` bits.
+fn shapedS(comptime T: type, comptime U: type, s: u64) T {
+    const m: T = @intCast(shaped(U, s) >> 1);
+    return if (mix(s +% 5) & 1 == 0) m else -m;
+}
+
+/// Property check: `q * b + r == a`, `|r| < |b|`, and the remainder has the sign of the dividend.
+fn props(comptime T: type, comptime U: type, i: u32, s: u64) void {
+    if (i == 0) return;
+    const a = rt(T, shapedS(T, U, s));
+    const b = rt(T, shapedS(T, U, s +% 77));
+    if (b != 0) {
+        const q = @divTrunc(a, b);
+        const r = @rem(a, b);
+        if (q *% b +% r != a) fail(T, "q * b + r != a", i);
+        if (r != 0 and (r < 0) != (a < 0)) fail(T, "remainder has the wrong sign", i);
+        if (@abs(r) >= @abs(b)) fail(T, "remainder is not below the divisor", i);
+    }
+    tail return props(T, U, i - 1, s +% 200);
+}
+
+pub fn main() void {
+    check(i129, 0, 0x0, 0x1, 0x0);
+    check(i129, 1, 0x0, -0x1, 0x0);
+    check(i129, 2, 0x1, 0x1, 0x1);
+    check(i129, 3, -0x1, 0x1, -0x1);
+    check(i129, 4, 0x1, -0x1, -0x1);
+    check(i129, 5, -0x1, -0x1, 0x1);
+    check(i129, 6, 0xffffffffffffffffffffffffffffffff, 0x1, 0xffffffffffffffffffffffffffffffff);
+    check(i129, 7, 0xffffffffffffffffffffffffffffffff, -0x1, -0xffffffffffffffffffffffffffffffff);
+    check(i129, 8, -0x100000000000000000000000000000000, 0x1, -0x100000000000000000000000000000000);
+    check(i129, 9, -0xffffffffffffffffffffffffffffffff, -0x1, 0xffffffffffffffffffffffffffffffff);
+    check(i129, 10, -0x100000000000000000000000000000000, 0x2, -0x80000000000000000000000000000000);
+    check(i129, 11, -0x100000000000000000000000000000000, -0x2, 0x80000000000000000000000000000000);
+    check(i129, 12, -0x100000000000000000000000000000000, 0xffffffffffffffffffffffffffffffff, -0x1);
+    check(i129, 13, 0xffffffffffffffffffffffffffffffff, -0x100000000000000000000000000000000, 0x0);
+    check(i129, 14, -0x100000000000000000000000000000000, -0x100000000000000000000000000000000, 0x1);
+    check(i129, 15, 0xffffffffffffffffffffffffffffffff, 0xffffffffffffffffffffffffffffffff, 0x1);
+    check(i129, 16, 0x7, -0x3, -0x2);
+    check(i129, 17, -0x7, 0x3, -0x2);
+    check(i129, 18, -0x7, -0x3, 0x2);
+    check(i129, 19, 0x7, 0x3, 0x2);
+    check(i129, 20, -0x100000000000000000000000000000000, 0x10000000000000001, -0xffffffffffffffff);
+    check(i129, 21, 0xffffffffffffffffffffffffffffffff, -0x10000000000000000000000007, -0xfffffff);
+    check(i129, 22, -0x100000000000000000000000000000000, 0x3, -0x55555555555555555555555555555555);
+    check(i129, 23, -0x100000000000000000000000000000000, -0x3, 0x55555555555555555555555555555555);
+    check(i129, 24, -0xfffffffffffffffffffffffffffffffb, 0x10000000000, -0xffffffffffffffffffffff);
+    check(i129, 25, -0x5, 0x2, -0x2);
+    check(i129, 26, 0x837589cf56663afc8247933e, 0x8ef830da5777fc20, 0xeb63bf90);
+    check(i129, 27, 0x7a6bfde691ca13db9331afe1, 0x9bf6fcf129f0d668341b88fa75e8c65d, 0x0);
+    check(i129, 28, 0xe61dcb9128108d736dc7a3322f9e9d28, 0x87a6e2aef722c45c, 0x1b24595a0fc4dc582);
+    check(i129, 29, 0x993cd662e47b50df09d897a57f4872db, 0x1, 0x993cd662e47b50df09d897a57f4872db);
+    check(i129, 30, 0x609c08a01d1ec8922aeab72d, -0xd783bdd0f86d2346, -0x72c20e90);
+    check(i129, 31, -0xbe6b4017fe079eb8, 0xb76e9c2a, -0x109c03f79);
+    check(i129, 32, -0xbe8fdfcd, 0x9b8b87496cb3657097a0f18ab5c86977, 0x0);
+    check(i129, 33, 0x54f3db89, -0x60cdcbd4, 0x0);
+    check(i129, 34, -0x1, 0x456117059a23362d, 0x0);
+    check(i129, 35, 0x4129ad46, 0x88c1597775cf3a12caf9162e, 0x0);
+    check(i129, 36, 0x48b83f5bae194515, 0x8830aa01aa95cff92f14297603478280, 0x0);
+    check(i129, 37, 0x4685a8b5, -0xf20b89bbcbf65b27, 0x0);
+    check(i129, 38, -0xe7f10814, 0x4add0f49b90ceb533ef51177245a0173, 0x0);
+    check(i129, 39, 0x13abaf422, 0x1ea1f866b555d18ac, 0x0);
+    check(i130, 40, 0x0, 0x1, 0x0);
+    check(i130, 41, 0x0, -0x1, 0x0);
+    check(i130, 42, 0x1, 0x1, 0x1);
+    check(i130, 43, -0x1, 0x1, -0x1);
+    check(i130, 44, 0x1, -0x1, -0x1);
+    check(i130, 45, -0x1, -0x1, 0x1);
+    check(i130, 46, 0x1ffffffffffffffffffffffffffffffff, 0x1, 0x1ffffffffffffffffffffffffffffffff);
+    check(i130, 47, 0x1ffffffffffffffffffffffffffffffff, -0x1, -0x1ffffffffffffffffffffffffffffffff);
+    check(i130, 48, -0x200000000000000000000000000000000, 0x1, -0x200000000000000000000000000000000);
+    check(i130, 49, -0x1ffffffffffffffffffffffffffffffff, -0x1, 0x1ffffffffffffffffffffffffffffffff);
+    check(i130, 50, -0x200000000000000000000000000000000, 0x2, -0x100000000000000000000000000000000);
+    check(i130, 51, -0x200000000000000000000000000000000, -0x2, 0x100000000000000000000000000000000);
+    check(i130, 52, -0x200000000000000000000000000000000, 0x1ffffffffffffffffffffffffffffffff, -0x1);
+    check(i130, 53, 0x1ffffffffffffffffffffffffffffffff, -0x200000000000000000000000000000000, 0x0);
+    check(i130, 54, -0x200000000000000000000000000000000, -0x200000000000000000000000000000000, 0x1);
+    check(i130, 55, 0x1ffffffffffffffffffffffffffffffff, 0x1ffffffffffffffffffffffffffffffff, 0x1);
+    check(i130, 56, 0x7, -0x3, -0x2);
+    check(i130, 57, -0x7, 0x3, -0x2);
+    check(i130, 58, -0x7, -0x3, 0x2);
+    check(i130, 59, 0x7, 0x3, 0x2);
+    check(i130, 60, -0x200000000000000000000000000000000, 0x10000000000000001, -0x1fffffffffffffffe);
+    check(i130, 61, 0x1ffffffffffffffffffffffffffffffff, -0x10000000000000000000000007, -0x1fffffff);
+    check(i130, 62, -0x200000000000000000000000000000000, 0x3, -0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa);
+    check(i130, 63, -0x200000000000000000000000000000000, -0x3, 0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa);
+    check(i130, 64, -0x1fffffffffffffffffffffffffffffffb, 0x10000000000, -0x1ffffffffffffffffffffff);
+    check(i130, 65, -0x5, 0x2, -0x2);
+    check(i130, 66, -0x1b5cb1c954e82238613e22a34, 0xe4ac5680, -0x1ea1c435b828b3d0a);
+    check(i130, 67, -0xb83a2dad8437310c59b1e767, -0x1e31f598c3b41691c4bcdf09f92870a04, 0x0);
+    check(i130, 68, -0x1ea13ed01307677da2438fb339beed403, 0xd28f3e19, -0x253d7324dc19f2b38bc5d9f62);
+    check(i130, 69, 0x77b103ca76c4911d, 0x1, 0x77b103ca76c4911d);
+    check(i130, 70, -0xdad7eb4b, -0x75627d4bd72eedc3, 0x0);
+    check(i130, 71, 0x14d0de1e7, -0x1034421c5, -0x1);
+    check(i130, 72, -0xc815363b, -0x88ed954b, 0x1);
+    check(i130, 73, 0x52b95071bc5a02bef315a96033e9ef01, 0x1a50fb5521a667cc371d7d21f65ae7859, 0x0);
+    check(i130, 74, 0x1c0f3a5deb91f3ede1d9b8f5b, 0x18386d3aa, 0x12893cfe648cfe3a1);
+    check(i130, 75, 0xd048c0c9d137f755c5281dc262aa95f1, -0x1ba39396205d9784d64100ee2, -0x7892ff70);
+    check(i130, 76, 0xde21e450c8eb1a67617dc060, 0x91deccf121ab4183915b9e29, 0x1);
+    check(i130, 77, -0x1a79ce26d9a7bc60a1092eb2a43b558f4, 0x5974bafe, -0x4bc455d818a2356acbe989600);
+    check(i130, 78, 0x18ba2514ae033bbf7, -0x1f1dc667d, -0xcb6f5931);
+    check(i130, 79, 0xf452a7a3a96afd9d45832ed0884c62bd, 0xb98ae462, 0x15119f63021968507cfd83a54);
+    check(i192, 80, 0x0, 0x1, 0x0);
+    check(i192, 81, 0x0, -0x1, 0x0);
+    check(i192, 82, 0x1, 0x1, 0x1);
+    check(i192, 83, -0x1, 0x1, -0x1);
+    check(i192, 84, 0x1, -0x1, -0x1);
+    check(i192, 85, -0x1, -0x1, 0x1);
+    check(i192, 86, 0x7fffffffffffffffffffffffffffffffffffffffffffffff, 0x1, 0x7fffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i192, 87, 0x7fffffffffffffffffffffffffffffffffffffffffffffff, -0x1, -0x7fffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i192, 88, -0x800000000000000000000000000000000000000000000000, 0x1, -0x800000000000000000000000000000000000000000000000);
+    check(i192, 89, -0x7fffffffffffffffffffffffffffffffffffffffffffffff, -0x1, 0x7fffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i192, 90, -0x800000000000000000000000000000000000000000000000, 0x2, -0x400000000000000000000000000000000000000000000000);
+    check(i192, 91, -0x800000000000000000000000000000000000000000000000, -0x2, 0x400000000000000000000000000000000000000000000000);
+    check(i192, 92, -0x800000000000000000000000000000000000000000000000, 0x7fffffffffffffffffffffffffffffffffffffffffffffff, -0x1);
+    check(i192, 93, 0x7fffffffffffffffffffffffffffffffffffffffffffffff, -0x800000000000000000000000000000000000000000000000, 0x0);
+    check(i192, 94, -0x800000000000000000000000000000000000000000000000, -0x800000000000000000000000000000000000000000000000, 0x1);
+    check(i192, 95, 0x7fffffffffffffffffffffffffffffffffffffffffffffff, 0x7fffffffffffffffffffffffffffffffffffffffffffffff, 0x1);
+    check(i192, 96, 0x7, -0x3, -0x2);
+    check(i192, 97, -0x7, 0x3, -0x2);
+    check(i192, 98, -0x7, -0x3, 0x2);
+    check(i192, 99, 0x7, 0x3, 0x2);
+    check(i192, 100, -0x800000000000000000000000000000000000000000000000, 0x10000000000000001, -0x7fffffffffffffff8000000000000000);
+    check(i192, 101, 0x7fffffffffffffffffffffffffffffffffffffffffffffff, -0x10000000000000000000000007, -0x7ffffffffffffffffffffff);
+    check(i192, 102, -0x800000000000000000000000000000000000000000000000, 0x3, -0x2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa);
+    check(i192, 103, -0x800000000000000000000000000000000000000000000000, -0x3, 0x2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa);
+    check(i192, 104, -0x7ffffffffffffffffffffffffffffffffffffffffffffffb, 0x10000000000, -0x7fffffffffffffffffffffffffffffffffffff);
+    check(i192, 105, -0x200000000000000000000000000000063, 0x200000001, -0xffffffff800000003fffffff);
+    check(i192, 106, 0x8cd6c703, 0x9e5c424b107299ae, 0x0);
+    check(i192, 107, -0x165b12fd6, 0x6b60024dc14d8ec9, 0x0);
+    check(i192, 108, 0xc82c798a26985aebf07c2f180605e07d415a6bf5, 0xd33a9dbc4394fe80a8cd6653e8d568a4, 0xf299fefe);
+    check(i192, 109, 0x33dc72fe52bd7776d8c4540bbf3339afbcf8006f, 0x329cabf429e781b3f47acf0d316242d3433724d3, 0x1);
+    check(i192, 110, 0x152f56e4d, -0x743fe999e23ada419157c1c2caae1f17, 0x0);
+    check(i192, 111, -0xa4e2647a230a7891cc8036f1, 0x593c2bfd356fdd58c5f0263291f06588, 0x0);
+    check(i192, 112, 0xe3514a3e, 0x38b3f559173b6bcd2ef98eceb7d5a1b33acf6377, 0x0);
+    check(i192, 113, 0xa3e7270f390124f03c4ee111bed97b56, -0x7e9f0939, -0x14b601538a5f48758a2a5ce7e);
+    check(i192, 114, -0x594ed6166b19c758d54f5596b69480fc3ea2ef4496704770, 0xa2e91fb337d296fb, -0x8c56f8f828924f4004473004f078ce2e);
+    check(i192, 115, 0x72e1b8cb, -0x1fab30c62, 0x0);
+    check(i192, 116, 0xbb2697f69467eb9f057495b0cc45b0820a9a0e2c, 0xd99637669e46fb3ed8007cbcbbbf3bef45aca6fd, 0x0);
+    check(i192, 117, -0xc4905f6b1634126c544b514cb4dc687a012cf333, 0xff28fc4d57808a02052550951dbf2532e0b4766a, 0x0);
+    check(i192, 118, 0x561e5a339eadfab8281311e5090521fe191ec6770dea9bb2, -0x1f98a677c1e6d6eff, -0x2b9c054e7e777f7633d669e022be9997);
+    check(i192, 119, 0xa39f3c8622237290ee448dc52728735e, -0x134e38da852e49c156e4215e1e395688f, 0x0);
+    check(i256, 120, 0x0, 0x1, 0x0);
+    check(i256, 121, 0x0, -0x1, 0x0);
+    check(i256, 122, 0x1, 0x1, 0x1);
+    check(i256, 123, -0x1, 0x1, -0x1);
+    check(i256, 124, 0x1, -0x1, -0x1);
+    check(i256, 125, -0x1, -0x1, 0x1);
+    check(i256, 126, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0x1, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i256, 127, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1, -0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i256, 128, -0x8000000000000000000000000000000000000000000000000000000000000000, 0x1, -0x8000000000000000000000000000000000000000000000000000000000000000);
+    check(i256, 129, -0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i256, 130, -0x8000000000000000000000000000000000000000000000000000000000000000, 0x2, -0x4000000000000000000000000000000000000000000000000000000000000000);
+    check(i256, 131, -0x8000000000000000000000000000000000000000000000000000000000000000, -0x2, 0x4000000000000000000000000000000000000000000000000000000000000000);
+    check(i256, 132, -0x8000000000000000000000000000000000000000000000000000000000000000, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1);
+    check(i256, 133, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x8000000000000000000000000000000000000000000000000000000000000000, 0x0);
+    check(i256, 134, -0x8000000000000000000000000000000000000000000000000000000000000000, -0x8000000000000000000000000000000000000000000000000000000000000000, 0x1);
+    check(i256, 135, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0x1);
+    check(i256, 136, 0x7, -0x3, -0x2);
+    check(i256, 137, -0x7, 0x3, -0x2);
+    check(i256, 138, -0x7, -0x3, 0x2);
+    check(i256, 139, 0x7, 0x3, 0x2);
+    check(i256, 140, -0x8000000000000000000000000000000000000000000000000000000000000000, 0x10000000000000001, -0x7fffffffffffffff80000000000000007fffffffffffffff);
+    check(i256, 141, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x10000000000000000000000007, -0x7fffffffffffffffffffffffc80000000000000);
+    check(i256, 142, -0x8000000000000000000000000000000000000000000000000000000000000000, 0x3, -0x2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa);
+    check(i256, 143, -0x8000000000000000000000000000000000000000000000000000000000000000, -0x3, 0x2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa);
+    check(i256, 144, -0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb, 0x10000000000, -0x7fffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i256, 145, -0x200000000000000000000000000000063, 0x200000001, -0xffffffff800000003fffffff);
+    check(i256, 146, 0x14a8de8be9edc3d50a0a121663fd432aa, -0x388e12942ae0c1704a79775f868898efd8968982f0d6873fe31eda82, 0x0);
+    check(i256, 147, 0xdf2a6d7b7d26f5a2, -0x1, -0xdf2a6d7b7d26f5a2);
+    check(i256, 148, 0x75ac84dfd2241afba3bb0fe3275904eaafbfb8c16547349a8ac54343, 0x184ff4c32288da384, 0x4d71041fa99766750cbe30e245a2348859b3e570);
+    check(i256, 149, -0x1847f61d1, -0x1, 0x1847f61d1);
+    check(i256, 150, -0x1f1791688, 0x511be7eab6c1652d4e579add116b84dcfc6ed14f71576fb53970a2a6d10b6009, 0x0);
+    check(i256, 151, -0xb53751ac, -0xa061a6881c00613a94187c19c024d038, 0x0);
+    check(i256, 152, 0x137db66181694e19c, -0x11c350445b8de02bc, -0x1);
+    check(i256, 153, 0x60d1bcb4, -0x6a5d219f4746e1d0a3244ade795cc026936ee33207c043bcc27b3bba59ee64bd, 0x0);
+    check(i256, 154, -0x54e6211927e7c7d6879c01895198395d0c22c42138ad2504f21e768c, 0x594b1aa2e6e7bd33, -0xf366bfc578d8a4a11f02028b45f004f145d3b228);
+    check(i256, 155, -0x6aeb81143ac73060e6f8c2c686bc20f395d9a047307fb0c7b8dbf8d7def0e9f1, -0x7b61ca70c941c380fa43c3ee839b746f7cd151186f4ae10eef1708bff368c096, 0x0);
+    check(i256, 156, 0xbb71c499bdcb218c2dec2768, -0x5e21707c57e7cfa20d55c2751c334f7c9749be96922961ddc429cf36, 0x0);
+    check(i256, 157, -0x114bd8bedb7240fe44d1eba83297a13aa, -0x1688d5b17, 0xc47de6e01a8b677ed54bfe2e);
+    check(i256, 158, 0xeeba2c9897ee8ecb, 0xf4f02cbf17615256, 0x0);
+    check(i256, 159, -0x7c72878c3d337aff1c754a10ef08f507, 0x400b56831683839f58a90bd98df48297, -0x1);
+    check(i257, 160, 0x0, 0x1, 0x0);
+    check(i257, 161, 0x0, -0x1, 0x0);
+    check(i257, 162, 0x1, 0x1, 0x1);
+    check(i257, 163, -0x1, 0x1, -0x1);
+    check(i257, 164, 0x1, -0x1, -0x1);
+    check(i257, 165, -0x1, -0x1, 0x1);
+    check(i257, 166, 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0x1, 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i257, 167, 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1, -0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i257, 168, -0x10000000000000000000000000000000000000000000000000000000000000000, 0x1, -0x10000000000000000000000000000000000000000000000000000000000000000);
+    check(i257, 169, -0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1, 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i257, 170, -0x10000000000000000000000000000000000000000000000000000000000000000, 0x2, -0x8000000000000000000000000000000000000000000000000000000000000000);
+    check(i257, 171, -0x10000000000000000000000000000000000000000000000000000000000000000, -0x2, 0x8000000000000000000000000000000000000000000000000000000000000000);
+    check(i257, 172, -0x10000000000000000000000000000000000000000000000000000000000000000, 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1);
+    check(i257, 173, 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x10000000000000000000000000000000000000000000000000000000000000000, 0x0);
+    check(i257, 174, -0x10000000000000000000000000000000000000000000000000000000000000000, -0x10000000000000000000000000000000000000000000000000000000000000000, 0x1);
+    check(i257, 175, 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0x1);
+    check(i257, 176, 0x7, -0x3, -0x2);
+    check(i257, 177, -0x7, 0x3, -0x2);
+    check(i257, 178, -0x7, -0x3, 0x2);
+    check(i257, 179, 0x7, 0x3, 0x2);
+    check(i257, 180, -0x10000000000000000000000000000000000000000000000000000000000000000, 0x10000000000000001, -0xffffffffffffffff0000000000000000ffffffffffffffff);
+    check(i257, 181, 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x10000000000000000000000007, -0xffffffffffffffffffffffff900000000000000);
+    check(i257, 182, -0x10000000000000000000000000000000000000000000000000000000000000000, 0x3, -0x5555555555555555555555555555555555555555555555555555555555555555);
+    check(i257, 183, -0x10000000000000000000000000000000000000000000000000000000000000000, -0x3, 0x5555555555555555555555555555555555555555555555555555555555555555);
+    check(i257, 184, -0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb, 0x10000000000, -0xffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i257, 185, -0x200000000000000000000000000000063, 0x200000001, -0xffffffff800000003fffffff);
+    check(i257, 186, -0xba8177c2, 0xf16bd10379453f55b9d73498, 0x0);
+    check(i257, 187, 0xaba264d7465c295f7a9dc257b9d345ee58860ab0, 0xbcaae2e3ece0c4a94f63df8846afa280901812970b5959fd9e7bf770, 0x0);
+    check(i257, 188, -0x727c9040, -0x65fedcbfc6a2f572fff767e42c9ea8832e51b72402b81f4d8540b561, 0x0);
+    check(i257, 189, 0x12e0a27eb848f9441d344cbc6eab9179e, -0xde467b37b60abc104ad51380b640facb, -0x1);
+    check(i257, 190, -0x183c388c8, -0x4d64d69b0e0902078dc644e15e966cb0238cc467540d840569d388fc, 0x0);
+    check(i257, 191, 0xc30952d6ca626fba543ca6ee0ea09f9b62569394, 0x489e9b915447a59e, 0x2af8be5fbd5be0840a41b3e59);
+    check(i257, 192, -0x916465ac3346ab9d, -0x98275111e4ef13bbf22c006c, 0x0);
+    check(i257, 193, -0xc473d7ec5424920c8347d725, 0x9d578218, -0x13fa260b50f214b21);
+    check(i257, 194, -0x172f71521, 0xc96ad06920291e63, 0x0);
+    check(i257, 195, -0x98c3276d8fa73c891ed3bee3, -0x1, 0x98c3276d8fa73c891ed3bee3);
+    check(i257, 196, 0x126485480, 0x53cb695f0794e01d, 0x0);
+    check(i257, 197, -0xfc227344b095df10edfbdfa0a10e675310ebcb4b7da8d9af4c6d6dc2, -0x1, 0xfc227344b095df10edfbdfa0a10e675310ebcb4b7da8d9af4c6d6dc2);
+    check(i257, 198, 0x40ea03bd8251c1a2985347eb679f60a4, 0x51cfa7c9f716b9d5, 0xcb20634b58eb55c7);
+    check(i257, 199, 0x1, -0x6c0745d7, 0x0);
+    check(i512, 200, 0x0, 0x1, 0x0);
+    check(i512, 201, 0x0, -0x1, 0x0);
+    check(i512, 202, 0x1, 0x1, 0x1);
+    check(i512, 203, -0x1, 0x1, -0x1);
+    check(i512, 204, 0x1, -0x1, -0x1);
+    check(i512, 205, -0x1, -0x1, 0x1);
+    check(i512, 206, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0x1, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i512, 207, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1, -0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i512, 208, -0x80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x1, -0x80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000);
+    check(i512, 209, -0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i512, 210, -0x80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x2, -0x40000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000);
+    check(i512, 211, -0x80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, -0x2, 0x40000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000);
+    check(i512, 212, -0x80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1);
+    check(i512, 213, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x0);
+    check(i512, 214, -0x80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, -0x80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x1);
+    check(i512, 215, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0x1);
+    check(i512, 216, 0x7, -0x3, -0x2);
+    check(i512, 217, -0x7, 0x3, -0x2);
+    check(i512, 218, -0x7, -0x3, 0x2);
+    check(i512, 219, 0x7, 0x3, 0x2);
+    check(i512, 220, -0x80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x10000000000000001, -0x7fffffffffffffff80000000000000007fffffffffffffff80000000000000007fffffffffffffff80000000000000007fffffffffffffff);
+    check(i512, 221, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x10000000000000000000000007, -0x7fffffffffffffffffffffffc80000000000000000000000187ffffffffffffffffffffff5480000000000000000000004b07ff);
+    check(i512, 222, -0x80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x3, -0x2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa);
+    check(i512, 223, -0x80000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, -0x3, 0x2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa);
+    check(i512, 224, -0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb, 0x10000000000, -0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i512, 225, -0x200000000000000000000000000000063, 0x200000001, -0xffffffff800000003fffffff);
+    check(i512, 226, 0x68c7631d5985c16d, 0x1ef14d5c18aa2a28981da7692444a9cdb, 0x0);
+    check(i512, 227, 0x5f6532ca95aed217, -0xea1ef21eb91b4eecda88c1840a0270b012b72413, 0x0);
+    check(i512, 228, 0x3394e676b2f73a741265137020cf6b22dca0888e059f434dcf3bcc8e243b2529de7db6510a7aa8ce8532735f6fbcc851f8b87a0ea21ea274d93661cb, 0xd92f0122, 0x3cccf60c907d0508cfcfe406e7465daaacecbed0ed36eb68d79eb79f775662b19f49edc03b81121ae290556f022fe5c7bc82711215465c15);
+    check(i512, 229, -0x4e2639d9, -0xc09df9b8d0d5ceea, 0x0);
+    check(i512, 230, 0x272ce07c285d0b2c3fba77bd2c663883e4aca169c8c12776f84f90aa3e79bced51466c8904f83589ef887de7f776ca3353ca7d2026c560f0f090801d, -0xb99006e5092586f473ae0512, -0x360bb8a5977d27539f90c09cba4fc2e1c2b01c922bcfdbc0009724e0614b4695aea2ec8c6a19148c73b7bcf574cbc935);
+    check(i512, 231, -0x7513d03a73c247da, 0x44f675aecf136f45, -0x1);
+    check(i512, 232, 0x679f57c8a00e825cfd220fb8c733374a8e4340228fb3d9ebc746f75248e62ced242a06cc891cdbc83c8634d4bc2b976ef5c36958487b9bab27f756237a6bbe05, 0xfc2d40d2, 0x69318587999d88294dd2a6f6c868f82cfe2c6f9dcbcb31967082f28ed91fd227c18ee74a8a1eb17c002e4e25dd73e73fab5c1d8bacadd0a0e483dd4e);
+    check(i512, 233, 0x19b4eed331b0af976, -0xcd55148d0db80d19f86cc28f2fb7e2ae, 0x0);
+    check(i512, 234, 0xf0cd990ebc4a139e, -0x2f541a3b971083ec16ecb8a9f461a6b72709bd4d005638414161c3a6a9348df4f9d78a5ee5c84a6f622ca621a021494d47afe996ea04cd1c3b2769bc, 0x0);
+    check(i512, 235, 0x1bf29068138cf773fcbe1a6ff6982721e, 0x7dcb2d98550ef1700ef0a7268a8a39058ee395e01c55339063d17934c1c5264ee62ac531426c5c92d5a996f7a3c8593520c2a6c756cc8fcc16907060b81a0aef, 0x0);
+    check(i512, 236, -0x76c53ccf, -0x7eaac0ea, 0x0);
+    check(i512, 237, 0x1, -0xcc27707b7e75f1461954c16f500d501108c23b85, 0x0);
+    check(i512, 238, -0xee79dd6827c807c9, -0x59cd134792ee72a6bca57eff84311ca8a17e732b50205475b515400f3d840f6f6a2e55560a94a8785fa489e250532ff57992c25dde0b6fe06f84a583, 0x0);
+    check(i512, 239, -0x2517515ec4d41fe33c0f2cbff1474a485f66732a86ef9760b78d218afa87f0d73d92c2684ea204ce594fc7480d5840b36fbfd54b15ff40f00b282765, -0xd578cde743c9572e, 0x2c7afc53eb2ea9b82960abf19a956f07feba414bd2f12adbebb89fbe79f31932e4a764b2008f40d878b8dd255742b7c68d8f529e);
+    check(i1000, 240, 0x0, 0x1, 0x0);
+    check(i1000, 241, 0x0, -0x1, 0x0);
+    check(i1000, 242, 0x1, 0x1, 0x1);
+    check(i1000, 243, -0x1, 0x1, -0x1);
+    check(i1000, 244, 0x1, -0x1, -0x1);
+    check(i1000, 245, -0x1, -0x1, 0x1);
+    check(i1000, 246, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0x1, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i1000, 247, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1, -0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i1000, 248, -0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x1, -0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000);
+    check(i1000, 249, -0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i1000, 250, -0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x2, -0x4000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000);
+    check(i1000, 251, -0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, -0x2, 0x4000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000);
+    check(i1000, 252, -0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x1);
+    check(i1000, 253, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x0);
+    check(i1000, 254, -0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, -0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x1);
+    check(i1000, 255, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, 0x1);
+    check(i1000, 256, 0x7, -0x3, -0x2);
+    check(i1000, 257, -0x7, 0x3, -0x2);
+    check(i1000, 258, -0x7, -0x3, 0x2);
+    check(i1000, 259, 0x7, 0x3, 0x2);
+    check(i1000, 260, -0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x10000000000000001, -0x7fffffffffffffff80000000000000007fffffffffffffff80000000000000007fffffffffffffff80000000000000007fffffffffffffff80000000000000007fffffffffffffff80000000000000007fffffffffffffff80000000000000007fffffffffffffff80000000000000007fffffffff);
+    check(i1000, 261, 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff, -0x10000000000000000000000007, -0x7fffffffffffffffffffffffc80000000000000000000000187ffffffffffffffffffffff5480000000000000000000004b07ffffffffffffffffffffdf2c800000000000000000000e5c87fffffffffffffffffff9b78480000000000000000002bfb607fffffffffffffffffecc205c);
+    check(i1000, 262, -0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, 0x3, -0x2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa);
+    check(i1000, 263, -0x8000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000, -0x3, 0x2aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa);
+    check(i1000, 264, -0x7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb, 0x10000000000, -0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff);
+    check(i1000, 265, -0x200000000000000000000000000000063, 0x200000001, -0xffffffff800000003fffffff);
+    check(i1000, 266, 0x1e8909035, 0x871ca94b664f5829876780db667415b5, 0x0);
+    check(i1000, 267, -0xb8aa7474340b339fd078118209e1e45a5da8196b5a4e03f700ae78a9f5aec3d800dd13f035c4e7a50241b0731edb0488f248ab20aaac08ab4e5295b806e3a, 0xe7645a92224d5828, -0xcc4dfb3f30f6910aeca397e1ce001b5a128f3ef55cb58494592bff03f196ef1e710f6ecd7e1af596d0fb065907aebfc6f88bcae58db31);
+    check(i1000, 268, -0xef2c97fd28e3f1114ac6dafe, 0x1846c10af48b57805, -0x9da257e6);
+    check(i1000, 269, 0x72445ea190d2544551ec1267bbf083d5, 0xb5fc0b13, 0xa0bdaf51e5f6b446fd26d164);
+    check(i1000, 270, -0x1, -0x5a52ad59e38bbe35, 0x0);
+    check(i1000, 271, -0x777b4dd0a56ee6b639d32176358ee447395e59d95b085e25c2e37ee689c0ddf65cb683729c944141dc9e5334e8659293775c9d27d97933dcfbdd0ef5a6c572c52bb090e37131b21c2b916fcd17b89ac40fe77bd3a96f1a808f84bf727fd15c1f8c520406070436e6a214f6684ad576e9eb1cc76ff2e2c70ffaf093b350, 0xc195538b009094403ffd54629a60c286b02ed579c394533313613ccb46476867519d00ded09a2b4ba07fcff7e9a396c940e26771dd42503ca79983c1060c4, -0x9e01827be93cdee1c1cc305ccb7b8c0b757ed2234755bd8103885dde9cc58eb34759e0ef75daa07b2b1bf4e02eb65c9d21f9d69d32151c52472864dc48ed5);
+    check(i1000, 272, 0x90628d0212c8c4538e77233f27bdd22c, -0xe644794ecee74e9f9f800df8a14af12a7b970aa1, 0x0);
+    check(i1000, 273, -0xe4b37824414a89e12c4b5910458fea8cb6a2fd05d7aac29dc09c3109d97ccdce9a29429cafceaa885364bfe5febea0dd33bdf1e4768a75aece7a143bc26e3, -0x1feaf04f84933e3196e73483097517130, 0x72a530afc9904ff51bd211e841e1045515c76b0172ad8ddea2aeda0ed136604356400b6f6b2cbf6c34d196877c64e);
+    check(i1000, 274, 0x12139a5e3, 0xd2698e644efb89069916fe95, 0x0);
+    check(i1000, 275, -0x1ef1d33aa3cfd1e0888eada5e4b0d7600, -0x1, 0x1ef1d33aa3cfd1e0888eada5e4b0d7600);
+    check(i1000, 276, 0x5e0018fe, -0x182c5624f, 0x0);
+    check(i1000, 277, -0x137d5f45e52c79d22ae95f72cab95feb7, -0x7300ef13f376add4abf9fdbbc18c5e2f2e4fed5ac2bbad8874102258b75414df7c0f40dceb31b6f8975e241bfe42880141cb2ec74f003fb1933414305b402e535b0e7fbef31ac06cd57fa8f1a110447ee9ea5028e1b528b090c4e3d6bb0a77c966db7f745392e31650c6ca5d250d34191b2b91a859b95102af, 0x0);
+    check(i1000, 278, -0x668b7cee9c75dd87, -0xdf03037f8bd1189c63abd64805c7d699bd318d27bcf77d9e52ac0b8f535c6b3abd9421297bc111ec2a062b903abd32669f819bb47e346c074add774ac36a0, 0x0);
+    check(i1000, 279, -0xbfcf53951f25880f67f714e6a95fe4815d993257, -0x53331ee0d430198914146ad75b871da1bb38935bd3167670e70dddd489418f9dce502605e50af9fda638cb5d94ab7d4abda8a2357bed7c93b39dc12a4295901714dcf7a60c139d727baec8623e7b67a12058ac7810bb43986e849a080412056a2528ec1cf9a1b41d58d2ce1871ba9e0bbd875c70a1c9104b46, 0x0);
+    props(i192, u192, 300, 21);
+    props(i256, u256, 300, 22);
+    props(i257, u257, 300, 23);
+    props(i513, u513, 100, 24);
+    props(i1000, u1000, 60, 25);
+    std.debug.writeStdout("divei4-ok\n");
+}
