@@ -57,8 +57,9 @@ build of the native backend: MD5 0.09 s, SHA-512 0.13 s, BLAKE2b 0.14 s, SHA-1 0
 | `crypto/aes.gig` | `aes.zig`, `aes/soft.zig` | `Aes128`, `Aes256` (`core.aes`): `initEnc(key).encrypt(block)`, `initDec(key).decrypt(block)`, `xor` (counter mode helper), `round_keys` | constant-time arithmetic S-box instead of the tables, bitsliced code, AES-NI and ARM code of Zig; blocks by value; no `Block`/`BlockVec`/`*Wide` | FIPS 197 appendices B, C.1, C.3, the key schedules of A.1 and A.3, the S-box, 12 random keys and blocks against OpenSSL, in both directions |
 | `crypto/internal.gig`, `crypto/test.gig` | `test.zig` | private helpers; the test helpers `assertEqual`, `assertEqualHash` | `assertEqual` compares the hex text | |
 
-`crypto.gig` also has a test that hashes random data cut at random places with every ported hash and checks
-that the digest equals the one-shot digest.
+`crypto.gig` also has two cross-checks over the hashes: random data cut at random places gives the one-shot
+digest, and the digest of the concatenated digests of the first 300 prefixes of a message (every message length
+from 0 to 299, so every block and padding boundary) matches Python's `hashlib`.
 
 ## Not ported
 
