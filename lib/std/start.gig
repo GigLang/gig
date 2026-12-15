@@ -20,8 +20,11 @@ comptime {
 }
 
 fn cMain(argc: c_int, argv: [*]raw [*:0]raw u8) callconv(.c) c_int {
-    _ = argc;
-    _ = argv;
+    // The environment follows the arguments and their terminating null pointer.
+    const count: usize = @intCast(argc);
+    unsafe {
+        std.process.saveStartInfo(count, @intFromPtr(argv), @intFromPtr(argv) + 8 * (count + 1));
+    }
     return @intCast(callMain());
 }
 
@@ -30,6 +33,7 @@ fn _start() callconv(.naked) noreturn {
         if (builtin.cpu.arch == .x86_64) {
             asm volatile (
                 \\ xorl %%ebp, %%ebp
+                \\ movq %%rsp, %%rdi
                 \\ andq $-16, %%rsp
                 \\ callq %[entry:P]
                 :
@@ -39,6 +43,7 @@ fn _start() callconv(.naked) noreturn {
             asm volatile (
                 \\ mov fp, #0
                 \\ mov lr, #0
+                \\ mov x0, sp
                 \\ bl %[entry]
                 :
                 : [entry] "X" (&posixStart),
@@ -49,7 +54,11 @@ fn _start() callconv(.naked) noreturn {
     }
 }
 
-fn posixStart() callconv(.c) noreturn {
+/// `sp` is the stack pointer at the entry of the process: `argc`, the arguments, the environment, ...
+fn posixStart(sp: usize) callconv(.c) noreturn {
+    unsafe {
+        std.process.saveStartInfoFromStack(sp);
+    }
     const code = callMain();
     std.debug.exitProcess(code);
 }
@@ -66,6 +75,7 @@ fn callMain() u8 {
             .arena = arena,
             .gpa = std.heap.page_allocator,
             .io = backend.io(),
+            .args = std.process.args(),
         };
         const code = runMain(.{init});
         arena.deinit();

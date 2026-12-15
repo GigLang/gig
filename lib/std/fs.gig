@@ -1,0 +1,448 @@
+//! File System: paths (`path`), files (`File`) and directories (`Dir`), on top of `std.posix`. Linux only.
+//!
+//! Zig's `std.fs` of 0.17 only re-exports `std.Io`'s file system; this keeps the earlier shape (`std.fs.cwd()`,
+//! `File`, `Dir`, `readFileAlloc`, the `*Absolute` functions) that the rest of the library and programs use,
+//! until `std.Io` has files.
+//!
+//! See `File` and `Dir` for how the ownership rules of Gig shape the API: handles that must be closed are
+//! `must_consume` types (`defer file.close();`), the operations are on the `Unowned` variants, and reading
+//! returns owned slices.
+
+const std = @import("std.gig");
+const builtin = @import("builtin");
+const posix = std.posix;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+
+pub const path = @import("fs/path.gig");
+pub const File = @import("fs/File.gig");
+pub const Dir = @import("fs/Dir.gig");
+
+pub const max_path_bytes = Dir.max_path_bytes;
+pub const max_name_bytes = Dir.max_name_bytes;
+
+/// The working directory of the process, as a base for relative paths. It is not owned and cannot be closed.
+pub fn cwd() Dir.Unowned {
+    return .{ .fd = posix.AT.FDCWD };
+}
+
+/// The absolute path of the working directory. The caller owns the result.
+pub fn getcwdAlloc(allocator: Allocator) (posix.GetCwdError || Allocator.Error)!unique OwnedSlice(u8) {
+    return posix.getcwdAlloc(allocator);
+}
+
+/// The content of the file `file_path` (relative to the working directory, or absolute), at most `max_bytes`.
+/// The caller owns the result.
+pub fn readFileAlloc(allocator: Allocator, file_path: []u8, max_bytes: usize) Dir.ReadFileAllocError!unique OwnedSlice(u8) {
+    return cwd().readFileAlloc(allocator, file_path, max_bytes);
+}
+
+/// Writes `data` as the whole content of the file `file_path`.
+pub fn writeFile(file_path: []u8, data: []u8) Dir.WriteFileError!void {
+    return cwd().writeFile(file_path, data);
+}
+
+/// Opens a file by an absolute path. The caller closes it.
+pub fn openFileAbsolute(absolute_path: []u8, flags: File.OpenFlags) File.OpenError!unique File {
+    std.debug.assert(path.isAbsolute(absolute_path));
+    return cwd().openFile(absolute_path, flags);
+}
+
+/// Creates a file by an absolute path. The caller closes it.
+pub fn createFileAbsolute(absolute_path: []u8, flags: File.CreateFlags) File.OpenError!unique File {
+    std.debug.assert(path.isAbsolute(absolute_path));
+    return cwd().createFile(absolute_path, flags);
+}
+
+/// Opens a directory by an absolute path. The caller closes it.
+pub fn openDirAbsolute(absolute_path: []u8, options: Dir.OpenOptions) Dir.OpenError!unique Dir {
+    std.debug.assert(path.isAbsolute(absolute_path));
+    return cwd().openDir(absolute_path, options);
+}
+
+pub fn makeDirAbsolute(absolute_path: []u8) Dir.MakeError!void {
+    std.debug.assert(path.isAbsolute(absolute_path));
+    return cwd().makeDir(absolute_path);
+}
+
+pub fn deleteFileAbsolute(absolute_path: []u8) Dir.DeleteFileError!void {
+    std.debug.assert(path.isAbsolute(absolute_path));
+    return cwd().deleteFile(absolute_path);
+}
+
+pub fn deleteDirAbsolute(absolute_path: []u8) Dir.DeleteDirError!void {
+    std.debug.assert(path.isAbsolute(absolute_path));
+    return cwd().deleteDir(absolute_path);
+}
+
+pub fn renameAbsolute(old_path: []u8, new_path: []u8) Dir.RenameError!void {
+    std.debug.assert(path.isAbsolute(old_path));
+    std.debug.assert(path.isAbsolute(new_path));
+    return cwd().rename(old_path, new_path);
+}
+
+pub fn accessAbsolute(absolute_path: []u8, flags: Dir.AccessFlags) Dir.AccessError!void {
+    std.debug.assert(path.isAbsolute(absolute_path));
+    return cwd().access(absolute_path, flags);
+}
+
+/// The absolute path of the running executable. The caller owns the result.
+pub fn selfExePathAlloc(allocator: Allocator) (posix.ReadLinkError || Allocator.Error)!unique OwnedSlice(u8) {
+    return posix.readlinkAlloc(allocator, "/proc/self/exe");
+}
+
+/// The canonical absolute path of `pathname`: every symbolic link resolved, no `.` or `..`. The path must
+/// exist. The caller owns the result.
+pub fn realpathAlloc(allocator: Allocator, pathname: []u8) (File.OpenError || posix.ReadLinkError || Allocator.Error)!unique OwnedSlice(u8) {
+    // Open the path without reading it (`O_PATH`), then ask the kernel what it opened: `/proc/self/fd/N`.
+    const fd = try posix.open(pathname, .{ .PATH = true, .CLOEXEC = true }, 0);
+    defer posix.close(fd);
+    const link = try std.os.tmp.procFdName(allocator, fd);
+    defer allocator.free(u8, move link);
+    return posix.readlinkAlloc(allocator, link.asSlice()[0 .. link.len - 1]);
+}
+
+test {
+    _ = path;
+    _ = File;
+    _ = Dir;
+}
+
+// ---- tests -----------------------------------------------------------------------------------------------
+//
+// These use real files under `/tmp`, in a directory with a unique name that each test removes (`deleteTree`).
+
+const testing = std.testing;
+const tmp = std.os.tmp;
+
+/// A fresh directory under `/tmp`, made for a test: `name` ends with the `0` byte of `uniqueName`.
+const TestDir = struct {
+    name: unique OwnedSlice(u8),
+
+    fn make(tag: []u8) !unique TestDir {
+        const name = try tmp.uniqueName(testing.allocator, tag);
+        try cwd().makeDir(name.asSlice()[0 .. name.len - 1]);
+        return .{ .name = move name };
+    }
+
+    /// The path of the directory (no terminator).
+    fn path(self: &TestDir) []u8 {
+        const s = self.name.asSlice();
+        return s[0 .. s.len - 1];
+    }
+
+    /// Removes the directory and everything in it, and the name.
+    fn cleanup(self: unique TestDir) void {
+        cwd().deleteTree(testing.allocator, self.name.asSlice()[0 .. self.name.len - 1]) catch {};
+        testing.allocator.free(u8, move self.name);
+    }
+};
+
+test "create a file, write, seek, read back, stat" {
+    const t = try TestDir.make("fs-file");
+    defer t.cleanup();
+    const dir = try cwd().openDir(t.path(), .{});
+    defer dir.close();
+
+    const file = try dir.createFile("hello.txt", .{ .read = true });
+    defer file.close();
+    try file.writeAll("hello, ");
+    try file.writeAll("file");
+    try testing.expectEqual(@as(u64, 11), try file.getEndPos());
+    try testing.expectEqual(@as(u64, 11), try file.getPos());
+
+    try file.seekTo(0);
+    const all = try file.readToEndAlloc(testing.allocator, 100);
+    try testing.expectEqualStrings("hello, file", all.asSlice());
+    testing.allocator.free(u8, move all);
+
+    try file.seekTo(7);
+    const part = try file.readAlloc(testing.allocator, 100);
+    try testing.expectEqualStrings("file", part.asSlice());
+    testing.allocator.free(u8, move part);
+
+    try file.seekBy(-4);
+    try testing.expectEqual(@as(u64, 7), try file.getPos());
+    try file.seekFromEnd(-2);
+    try testing.expectEqual(@as(u64, 9), try file.getPos());
+
+    try testing.expectEqual(@as(usize, 2), try file.pwrite("HE", 0));
+    try file.pwriteAll("LLO", 2);
+    const head = try file.preadAlloc(testing.allocator, 5, 0);
+    try testing.expectEqualStrings("HELLO", head.asSlice());
+    testing.allocator.free(u8, move head);
+
+    const st = try file.stat();
+    try testing.expectEqual(@as(u64, 11), st.size);
+    try testing.expect(st.kind == .file);
+    try testing.expectEqual(@as(u32, 0o600), st.mode & 0o600);
+    try testing.expect(st.mtime > @as(i128, 1_577_836_800) * std.time.ns_per_s);
+    try testing.expect(st.ctime >= st.mtime);
+
+    try file.setEndPos(5);
+    try testing.expectEqual(@as(u64, 5), try file.getEndPos());
+    try file.sync();
+    try file.chmod(0o600);
+    try testing.expectEqual(@as(u32, 0o600), (try file.stat()).mode & 0o7777);
+}
+
+// `testing.expectError` takes the error union as `anytype` and would own the file of a success: a
+// `must_consume` value, which it cannot close. These close it.
+fn expectFileError(expected: anyerror, result: File.OpenError!unique File) !void {
+    const file = result catch |err| {
+        if (err == expected) return;
+        return error.TestExpectedError;
+    };
+    file.close();
+    return error.TestExpectedError;
+}
+
+fn expectDirError(expected: anyerror, result: Dir.OpenError!unique Dir) !void {
+    const dir = result catch |err| {
+        if (err == expected) return;
+        return error.TestExpectedError;
+    };
+    dir.close();
+    return error.TestExpectedError;
+}
+
+test "open errors and flags" {
+    const t = try TestDir.make("fs-errors");
+    defer t.cleanup();
+    const dir = try cwd().openDir(t.path(), .{});
+    defer dir.close();
+
+    try expectFileError(error.FileNotFound, dir.openFile("missing", .{}));
+    try dir.writeFile("exists", "x");
+    try expectFileError(error.PathAlreadyExists, dir.createFile("exists", .{ .exclusive = true }));
+
+    // Truncation, and not.
+    {
+        const f = try dir.createFile("exists", .{ .truncate = false });
+        defer f.close();
+        try testing.expectEqual(@as(u64, 1), try f.getEndPos());
+    }
+    {
+        const f = try dir.createFile("exists", .{});
+        defer f.close();
+        try testing.expectEqual(@as(u64, 0), try f.getEndPos());
+    }
+
+    // A file opened for reading cannot be written; and the other way around.
+    {
+        const f = try dir.openFile("exists", .{});
+        defer f.close();
+        try testing.expectError(error.NotOpenForWriting, f.write("x"));
+    }
+    {
+        const f = try dir.openFile("exists", .{ .mode = .write_only });
+        defer f.close();
+        try testing.expectError(error.NotOpenForReading, f.readAlloc(testing.allocator, 1));
+    }
+    // A directory is not a file one can write.
+    try expectFileError(error.IsDir, dir.openFile(".", .{ .mode = .write_only }));
+    // A file is not a directory.
+    try expectDirError(error.NotDir, dir.openDir("exists", .{}));
+    try expectFileError(error.NotDir, dir.openFile("exists/below", .{}));
+}
+
+test "directories: make, makePath, iterate, rename, delete" {
+    const t = try TestDir.make("fs-dir");
+    defer t.cleanup();
+    const dir = try cwd().openDir(t.path(), .{ .iterate = true });
+    defer dir.close();
+
+    try dir.makeDir("a");
+    try testing.expectError(error.PathAlreadyExists, dir.makeDir("a"));
+    try dir.makePath("a/b/c");
+    try dir.makePath("a/b/c"); // it exists: fine
+    try dir.makePath("x/y");
+    try dir.writeFile("a/file", "x");
+    try testing.expectError(error.NotDir, dir.makePath("a/file"));
+    try testing.expectError(error.NotDir, dir.makePath("a/file/z"));
+
+    try testing.expect((try dir.statFile("a")).kind == .directory);
+    try testing.expect((try dir.statFile("a/b/c")).kind == .directory);
+    try testing.expect((try dir.statFile("a/file")).kind == .file);
+    try testing.expectError(error.FileNotFound, dir.statFile("nope"));
+    try testing.expect((try dir.stat()).kind == .directory);
+
+    // The entries of the directory: `a` and `x`, in either order, and not `.` or `..`.
+    try testing.expectEqual(@as(usize, 2), try countEntries(&dir));
+    try testing.expect(try hasEntry(&dir, "a", .directory));
+    try testing.expect(try hasEntry(&dir, "x", .directory));
+    try testing.expect(!(try hasEntry(&dir, "a", .file)));
+    try testing.expect(!(try hasEntry(&dir, "y", .directory)));
+    try testing.expect(!(try hasEntry(&dir, ".", .directory)));
+    {
+        const sub = try dir.openDir("a", .{ .iterate = true });
+        defer sub.close();
+        try testing.expectEqual(@as(usize, 2), try countEntries(&sub));
+    }
+
+    try dir.rename("a/file", "a/moved");
+    try dir.access("a/moved", .{});
+    try dir.access("a/moved", .{ .mode = .read_write });
+    try testing.expectError(error.FileNotFound, dir.access("a/file", .{}));
+    try testing.expectError(error.FileNotFound, dir.rename("a/file", "a/other"));
+
+    try testing.expectError(error.DirNotEmpty, dir.deleteDir("a"));
+    try testing.expectError(error.IsDir, dir.deleteFile("a"));
+    try dir.deleteFile("a/moved");
+    try testing.expectError(error.FileNotFound, dir.deleteFile("a/moved"));
+    try dir.deleteDir("a/b/c");
+    try dir.deleteDir("a/b");
+    try dir.deleteDir("a");
+    try dir.deleteDir("x/y");
+    try dir.deleteDir("x");
+    try testing.expectEqual(@as(usize, 0), try countEntries(&dir));
+}
+
+/// How many entries `dir` lists.
+fn countEntries(dir: &Dir) !usize {
+    const it = try dir.iterate(testing.allocator);
+    return countFrom(&it, 0);
+}
+
+fn countFrom(it: &Dir.Iterator, n: usize) !usize {
+    if (try it.next()) |_| tail return countFrom(it, n + 1);
+    return n;
+}
+
+/// Whether `dir` lists an entry called `name` of that kind.
+fn hasEntry(dir: &Dir, name: []u8, kind: File.Kind) !bool {
+    const it = try dir.iterate(testing.allocator);
+    return hasFrom(&it, name, kind);
+}
+
+fn hasFrom(it: &Dir.Iterator, name: []u8, kind: File.Kind) !bool {
+    const entry = (try it.next()) orelse return false;
+    if (std.mem.eql(u8, entry.name, name) and entry.kind == kind) return true;
+    tail return hasFrom(it, name, kind);
+}
+
+test "deleteTree removes a whole tree and tolerates a missing one" {
+    const t = try TestDir.make("fs-tree");
+    defer t.cleanup();
+    const dir = try cwd().openDir(t.path(), .{ .iterate = true });
+    defer dir.close();
+
+    try dir.makePath("t/one/two/three");
+    try dir.writeFile("t/f1", "1");
+    try dir.writeFile("t/one/f2", "22");
+    try dir.writeFile("t/one/two/three/f3", "333");
+    try dir.symLink("f1", "t/link");
+    try dir.deleteTree(testing.allocator, "t");
+    try testing.expectError(error.FileNotFound, dir.statFile("t"));
+    try dir.deleteTree(testing.allocator, "t"); // nothing to do
+    try dir.deleteTree(testing.allocator, "never-was");
+    try testing.expectEqual(@as(usize, 0), try countEntries(&dir));
+}
+
+test "readFileAlloc, writeFile and the size limit" {
+    const t = try TestDir.make("fs-read");
+    defer t.cleanup();
+    const dir = try cwd().openDir(t.path(), .{});
+    defer dir.close();
+
+    try dir.writeFile("data", "0123456789");
+    const all = try dir.readFileAlloc(testing.allocator, "data", 100);
+    try testing.expectEqualStrings("0123456789", all.asSlice());
+    testing.allocator.free(u8, move all);
+    const exact = try dir.readFileAlloc(testing.allocator, "data", 10);
+    try testing.expectEqual(@as(usize, 10), exact.len);
+    testing.allocator.free(u8, move exact);
+    try testing.expectError(error.FileTooBig, dir.readFileAlloc(testing.allocator, "data", 9));
+    try testing.expectError(error.FileNotFound, dir.readFileAlloc(testing.allocator, "missing", 9));
+
+    // An empty file, and a file larger than the first read buffer.
+    try dir.writeFile("empty", "");
+    const empty = try dir.readFileAlloc(testing.allocator, "empty", 10);
+    try testing.expectEqual(@as(usize, 0), empty.len);
+    testing.allocator.free(u8, move empty);
+
+    const big = try testing.allocator.alloc(u8, 20000, 'z');
+    try dir.writeFile("big", big.asSlice());
+    const back = try dir.readFileAlloc(testing.allocator, "big", 1 << 20);
+    try testing.expectEqual(@as(usize, 20000), back.len);
+    try testing.expectEqual(@as(u8, 'z'), back.get(19999));
+    try testing.expect(std.mem.eql(u8, big.asSlice(), back.asSlice()));
+    testing.allocator.free(u8, move back);
+    testing.allocator.free(u8, move big);
+
+    // By absolute path, from the working directory.
+    const full = try path.@"join"(testing.allocator, &[_][]u8{ t.path(), "data" });
+    const via_cwd = try readFileAlloc(testing.allocator, full.asSlice(), 100);
+    try testing.expectEqualStrings("0123456789", via_cwd.asSlice());
+    testing.allocator.free(u8, move via_cwd);
+    try accessAbsolute(full.asSlice(), .{});
+    try deleteFileAbsolute(full.asSlice());
+    try testing.expectError(error.FileNotFound, accessAbsolute(full.asSlice(), .{}));
+    testing.allocator.free(u8, move full);
+}
+
+test "symbolic links" {
+    const t = try TestDir.make("fs-link");
+    defer t.cleanup();
+    const dir = try cwd().openDir(t.path(), .{});
+    defer dir.close();
+
+    try dir.writeFile("target", "t");
+    try dir.symLink("target", "link");
+    const dest = try dir.readLink(testing.allocator, "link");
+    try testing.expectEqualStrings("target", dest.asSlice());
+    testing.allocator.free(u8, move dest);
+    try testing.expect((try dir.unowned().statLink("link")).kind == .sym_link);
+    try testing.expect((try dir.statFile("link")).kind == .file);
+    try testing.expectError(error.NotLink, dir.readLink(testing.allocator, "target"));
+}
+
+test "absolute paths and the working directory" {
+    const here = try getcwdAlloc(testing.allocator);
+    try testing.expect(path.isAbsolute(here.asSlice()));
+    // The working directory can be opened by its absolute path, and is the same directory as ".".
+    const abs = try openDirAbsolute(here.asSlice(), .{});
+    defer abs.close();
+    const dot = try cwd().openDir(".", .{});
+    defer dot.close();
+    try testing.expectEqual((try abs.stat()).inode, (try dot.stat()).inode);
+    testing.allocator.free(u8, move here);
+
+    // The absolute forms of create, rename, delete.
+    const t = try TestDir.make("fs-abs");
+    defer t.cleanup();
+    const a = try path.@"join"(testing.allocator, &[_][]u8{ t.path(), "a" });
+    const b = try path.@"join"(testing.allocator, &[_][]u8{ t.path(), "b" });
+    const f = try createFileAbsolute(a.asSlice(), .{});
+    f.close();
+    try renameAbsolute(a.asSlice(), b.asSlice());
+    const g = try openFileAbsolute(b.asSlice(), .{});
+    g.close();
+    try deleteFileAbsolute(b.asSlice());
+    try makeDirAbsolute(a.asSlice());
+    try deleteDirAbsolute(a.asSlice());
+    testing.allocator.free(u8, move a);
+    testing.allocator.free(u8, move b);
+}
+
+test "the executable and real paths" {
+    const exe = try selfExePathAlloc(testing.allocator);
+    try testing.expect(path.isAbsolute(exe.asSlice()));
+    const real = try realpathAlloc(testing.allocator, exe.asSlice());
+    try testing.expectEqualStrings(exe.asSlice(), real.asSlice());
+    testing.allocator.free(u8, move real);
+    testing.allocator.free(u8, move exe);
+
+    const dot = try realpathAlloc(testing.allocator, ".");
+    const here = try getcwdAlloc(testing.allocator);
+    try testing.expectEqualStrings(here.asSlice(), dot.asSlice());
+    testing.allocator.free(u8, move dot);
+    testing.allocator.free(u8, move here);
+    try testing.expectError(error.FileNotFound, realpathAlloc(testing.allocator, "/no/such/path/here"));
+}
+
+test "standard streams" {
+    // Nothing visible is written: an empty write to standard error.
+    try File.stderr().writeAll("");
+    try testing.expect((try File.stdout().stat()).kind != .directory);
+}

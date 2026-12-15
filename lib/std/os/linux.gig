@@ -1,0 +1,2068 @@
+//! The system interface of Linux: system call numbers, the generic `syscall0` .. `syscall6`, the error
+//! numbers `E`, flag types and the C-layout structures of the kernel interface, and one thin wrapper per
+//! system call. Port of Zig's `std.os.linux`, for `x86_64` and `aarch64` only (the other architectures are not
+//! supported: a different table of system call numbers, flag layouts and `Stat` is needed for each).
+//!
+//! This is the raw layer, as in Zig: a wrapper returns the kernel's result as a `usize`, an error is a
+//! small negative number that `errno` decodes. Every function that takes a pointer, and the system calls
+//! themselves, are `unsafe`: call them inside `unsafe { }` or from an `unsafe fn`. The safe layer is
+//! `std.posix`.
+//!
+//! Deviations from Zig:
+//!
+//! * Pointers are Gig raw pointers (`[*]raw u8`, `*raw timespec`, `[*:0]raw const u8` for paths).
+//! * `clock_gettime` always enters the kernel: Zig first tries the vDSO, which needs the auxiliary vector
+//!   and an ELF symbol lookup.
+//! * Wrappers for system calls that only some architectures have (`open`, `stat`, `unlink`, `dup2`, `pipe`,
+//!   `fork`, ...) are provided for both, implemented on top of the `*at`, `dup3`, `pipe2` and `clone`
+//!   forms that both have, as Zig does.
+//! * Only `x86_64` and `aarch64` Linux: `fstat` and `stat` use `Stat`, which is the layout of those two.
+//! * The system call interfaces that no other part of the library needs yet (sockets, io_uring, BPF,
+//!   signals' handlers, ptrace, the SysV IPC family, ...) are not ported.
+
+const std = @import("../std.gig");
+const builtin = @import("builtin");
+
+pub const syscalls = @import("linux/syscalls.gig");
+
+const native_arch = builtin.cpu.arch;
+
+comptime {
+    if (builtin.os.tag != .linux) @compileError("std.os.linux is for Linux targets");
+    if (native_arch != .x86_64 and native_arch != .aarch64) {
+        @compileError("std.os.linux supports x86_64 and aarch64 only");
+    }
+}
+
+// ---- types -------------------------------------------------------------------------------------------
+
+pub const blkcnt_t = u64;
+pub const blksize_t = u32;
+pub const dev_t = u64;
+pub const ino_t = u64;
+pub const mode_t = u32;
+pub const nlink_t = u32;
+pub const off_t = i64;
+pub const pid_t = i32;
+pub const fd_t = i32;
+pub const socket_t = fd_t;
+pub const uid_t = u32;
+pub const gid_t = u32;
+pub const clock_t = isize;
+pub const time_t = i64;
+
+pub const NAME_MAX = 255;
+pub const PATH_MAX = 4096;
+pub const IOV_MAX = 1024;
+
+pub const STDIN_FILENO = 0;
+pub const STDOUT_FILENO = 1;
+pub const STDERR_FILENO = 2;
+
+/// The system call numbers of the target.
+pub const SYS = switch (native_arch) {
+    .x86_64 => syscalls.X64,
+    .aarch64 => syscalls.Arm64,
+    else => @compileError("std.os.linux supports x86_64 and aarch64 only"),
+};
+
+/// The type of every system call argument: a register.
+pub const syscall_arg_t = usize;
+
+// ---- system calls ------------------------------------------------------------------------------------
+
+/// Performs the system call `number` with no argument. All of `syscall0` .. `syscall6` return the raw result
+/// register: a value in `-4095 ... -1` (as an unsigned number) is an error number, see `errno`.
+pub unsafe fn syscall0(number: SYS) usize {
+    if (native_arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [number] "{rax}" (@backingInt(number)),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    } else {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (@backingInt(number)),
+            : .{ .memory = true });
+    }
+}
+
+pub unsafe fn syscall1(number: SYS, arg1: usize) usize {
+    if (native_arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [number] "{rax}" (@backingInt(number)),
+              [arg1] "{rdi}" (arg1),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    } else {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (@backingInt(number)),
+              [arg1] "{x0}" (arg1),
+            : .{ .memory = true });
+    }
+}
+
+pub unsafe fn syscall2(number: SYS, arg1: usize, arg2: usize) usize {
+    if (native_arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [number] "{rax}" (@backingInt(number)),
+              [arg1] "{rdi}" (arg1),
+              [arg2] "{rsi}" (arg2),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    } else {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (@backingInt(number)),
+              [arg1] "{x0}" (arg1),
+              [arg2] "{x1}" (arg2),
+            : .{ .memory = true });
+    }
+}
+
+pub unsafe fn syscall3(number: SYS, arg1: usize, arg2: usize, arg3: usize) usize {
+    if (native_arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [number] "{rax}" (@backingInt(number)),
+              [arg1] "{rdi}" (arg1),
+              [arg2] "{rsi}" (arg2),
+              [arg3] "{rdx}" (arg3),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    } else {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (@backingInt(number)),
+              [arg1] "{x0}" (arg1),
+              [arg2] "{x1}" (arg2),
+              [arg3] "{x2}" (arg3),
+            : .{ .memory = true });
+    }
+}
+
+pub unsafe fn syscall4(number: SYS, arg1: usize, arg2: usize, arg3: usize, arg4: usize) usize {
+    if (native_arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [number] "{rax}" (@backingInt(number)),
+              [arg1] "{rdi}" (arg1),
+              [arg2] "{rsi}" (arg2),
+              [arg3] "{rdx}" (arg3),
+              [arg4] "{r10}" (arg4),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    } else {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (@backingInt(number)),
+              [arg1] "{x0}" (arg1),
+              [arg2] "{x1}" (arg2),
+              [arg3] "{x2}" (arg3),
+              [arg4] "{x3}" (arg4),
+            : .{ .memory = true });
+    }
+}
+
+pub unsafe fn syscall5(number: SYS, arg1: usize, arg2: usize, arg3: usize, arg4: usize, arg5: usize) usize {
+    if (native_arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [number] "{rax}" (@backingInt(number)),
+              [arg1] "{rdi}" (arg1),
+              [arg2] "{rsi}" (arg2),
+              [arg3] "{rdx}" (arg3),
+              [arg4] "{r10}" (arg4),
+              [arg5] "{r8}" (arg5),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    } else {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (@backingInt(number)),
+              [arg1] "{x0}" (arg1),
+              [arg2] "{x1}" (arg2),
+              [arg3] "{x2}" (arg3),
+              [arg4] "{x3}" (arg4),
+              [arg5] "{x4}" (arg5),
+            : .{ .memory = true });
+    }
+}
+
+pub unsafe fn syscall6(number: SYS, arg1: usize, arg2: usize, arg3: usize, arg4: usize, arg5: usize, arg6: usize) usize {
+    if (native_arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [number] "{rax}" (@backingInt(number)),
+              [arg1] "{rdi}" (arg1),
+              [arg2] "{rsi}" (arg2),
+              [arg3] "{rdx}" (arg3),
+              [arg4] "{r10}" (arg4),
+              [arg5] "{r8}" (arg5),
+              [arg6] "{r9}" (arg6),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    } else {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [number] "{x8}" (@backingInt(number)),
+              [arg1] "{x0}" (arg1),
+              [arg2] "{x1}" (arg2),
+              [arg3] "{x2}" (arg3),
+              [arg4] "{x3}" (arg4),
+              [arg5] "{x4}" (arg5),
+              [arg6] "{x5}" (arg6),
+            : .{ .memory = true });
+    }
+}
+
+/// Get the errno from a syscall return value. SUCCESS means no error.
+pub fn errno(r: usize) E {
+    const signed_r: isize = @bitCast(r);
+    return @fromBackingInt(@intCast(if (signed_r > -4096 and signed_r < 0) -signed_r else 0));
+}
+
+// ---- scratch storage for results ----------------------------------------------------------------------
+
+fn runtimeZero() u64 {
+    return 0;
+}
+
+/// Storage for one `T` that a system call fills in (a `Stat`, a `timespec`, a buffer of bytes, ...).
+///
+/// Gig has no mutable local variables, so the system call writes through a raw pointer into the stack slot
+/// of a constant. That is only sound if the constant is not folded away, and it is, when the compiler
+/// knows its value: `zeroed` therefore fills the slot from a run-time zero. Read the result back through
+/// `ptr()` (the pointer you passed), not through the constant.
+///
+/// ```
+/// const cell = Scratch(timespec).zeroed();
+/// const rc = unsafe blk: { const p = cell.ptr(); _ = clock_gettime(.MONOTONIC, p); break :blk p.*; };
+/// ```
+pub fn Scratch(comptime T: type) type {
+    return struct {
+        // Eight-byte words, so that the storage is aligned for every type of this file.
+        words: [(@sizeOf(T) + 7) / 8]u64,
+
+        const Self = @This();
+
+        pub fn zeroed() Self {
+            return .{ .words = @splat(runtimeZero()) };
+        }
+
+        /// The address of the storage as a `*raw T`.
+        pub unsafe fn ptr(self: &Self) *raw T {
+            return @ptrCast(@alignCast(@constCast(&self.words)));
+        }
+    };
+}
+
+/// Storage for `N` bytes that a system call fills in; see `Scratch`.
+pub fn ByteScratch(comptime N: usize) type {
+    return struct {
+        words: [(N + 7) / 8]u64,
+
+        const Self = @This();
+
+        pub fn zeroed() Self {
+            return .{ .words = @splat(runtimeZero()) };
+        }
+
+        /// The address of the storage as a `[*]raw u8`.
+        pub unsafe fn ptr(self: &Self) [*]raw u8 {
+            return @ptrCast(@constCast(&self.words));
+        }
+    };
+}
+
+// ---- errno ---------------------------------------------------------------------------------------------
+
+/// The error numbers of Linux (the generic table that x86_64 and aarch64 share).
+pub const E = enum(u16) {
+    /// No error occurred.
+    /// Same code used for `NSROK`.
+    SUCCESS = 0,
+    /// Operation not permitted
+    PERM = 1,
+    /// No such file or directory
+    NOENT = 2,
+    /// No such process
+    SRCH = 3,
+    /// Interrupted system call
+    INTR = 4,
+    /// I/O error
+    IO = 5,
+    /// No such device or address
+    NXIO = 6,
+    /// Arg list too long
+    @"2BIG" = 7,
+    /// Exec format error
+    NOEXEC = 8,
+    /// Bad file number
+    BADF = 9,
+    /// No child processes
+    CHILD = 10,
+    /// Try again
+    /// Also means: WOULDBLOCK: operation would block
+    AGAIN = 11,
+    /// Out of memory
+    NOMEM = 12,
+    /// Permission denied
+    ACCES = 13,
+    /// Bad address
+    FAULT = 14,
+    /// Block device required
+    NOTBLK = 15,
+    /// Device or resource busy
+    BUSY = 16,
+    /// File exists
+    EXIST = 17,
+    /// Cross-device link
+    XDEV = 18,
+    /// No such device
+    NODEV = 19,
+    /// Not a directory
+    NOTDIR = 20,
+    /// Is a directory
+    ISDIR = 21,
+    /// Invalid argument
+    INVAL = 22,
+    /// File table overflow
+    NFILE = 23,
+    /// Too many open files
+    MFILE = 24,
+    /// Not a typewriter
+    NOTTY = 25,
+    /// Text file busy
+    TXTBSY = 26,
+    /// File too large
+    FBIG = 27,
+    /// No space left on device
+    NOSPC = 28,
+    /// Illegal seek
+    SPIPE = 29,
+    /// Read-only file system
+    ROFS = 30,
+    /// Too many links
+    MLINK = 31,
+    /// Broken pipe
+    PIPE = 32,
+    /// Math argument out of domain of func
+    DOM = 33,
+    /// Math result not representable
+    RANGE = 34,
+    /// Resource deadlock would occur
+    DEADLK = 35,
+    /// File name too long
+    NAMETOOLONG = 36,
+    /// No record locks available
+    NOLCK = 37,
+    /// Function not implemented
+    NOSYS = 38,
+    /// Directory not empty
+    NOTEMPTY = 39,
+    /// Too many symbolic links encountered
+    LOOP = 40,
+    /// No message of desired type
+    NOMSG = 42,
+    /// Identifier removed
+    IDRM = 43,
+    /// Channel number out of range
+    CHRNG = 44,
+    /// Level 2 not synchronized
+    L2NSYNC = 45,
+    /// Level 3 halted
+    L3HLT = 46,
+    /// Level 3 reset
+    L3RST = 47,
+    /// Link number out of range
+    LNRNG = 48,
+    /// Protocol driver not attached
+    UNATCH = 49,
+    /// No CSI structure available
+    NOCSI = 50,
+    /// Level 2 halted
+    L2HLT = 51,
+    /// Invalid exchange
+    BADE = 52,
+    /// Invalid request descriptor
+    BADR = 53,
+    /// Exchange full
+    XFULL = 54,
+    /// No anode
+    NOANO = 55,
+    /// Invalid request code
+    BADRQC = 56,
+    /// Invalid slot
+    BADSLT = 57,
+    /// Bad font file format
+    BFONT = 59,
+    /// Device not a stream
+    NOSTR = 60,
+    /// No data available
+    NODATA = 61,
+    /// Timer expired
+    TIME = 62,
+    /// Out of streams resources
+    NOSR = 63,
+    /// Machine is not on the network
+    NONET = 64,
+    /// Package not installed
+    NOPKG = 65,
+    /// Object is remote
+    REMOTE = 66,
+    /// Link has been severed
+    NOLINK = 67,
+    /// Advertise error
+    ADV = 68,
+    /// Srmount error
+    SRMNT = 69,
+    /// Communication error on send
+    COMM = 70,
+    /// Protocol error
+    PROTO = 71,
+    /// Multihop attempted
+    MULTIHOP = 72,
+    /// RFS specific error
+    DOTDOT = 73,
+    /// Not a data message
+    BADMSG = 74,
+    /// Value too large for defined data type
+    OVERFLOW = 75,
+    /// Name not unique on network
+    NOTUNIQ = 76,
+    /// File descriptor in bad state
+    BADFD = 77,
+    /// Remote address changed
+    REMCHG = 78,
+    /// Can not access a needed shared library
+    LIBACC = 79,
+    /// Accessing a corrupted shared library
+    LIBBAD = 80,
+    /// .lib section in a.out corrupted
+    LIBSCN = 81,
+    /// Attempting to link in too many shared libraries
+    LIBMAX = 82,
+    /// Cannot exec a shared library directly
+    LIBEXEC = 83,
+    /// Illegal byte sequence
+    ILSEQ = 84,
+    /// Interrupted system call should be restarted
+    RESTART = 85,
+    /// Streams pipe error
+    STRPIPE = 86,
+    /// Too many users
+    USERS = 87,
+    /// Socket operation on non-socket
+    NOTSOCK = 88,
+    /// Destination address required
+    DESTADDRREQ = 89,
+    /// Message too long
+    MSGSIZE = 90,
+    /// Protocol wrong type for socket
+    PROTOTYPE = 91,
+    /// Protocol not available
+    NOPROTOOPT = 92,
+    /// Protocol not supported
+    PROTONOSUPPORT = 93,
+    /// Socket type not supported
+    SOCKTNOSUPPORT = 94,
+    /// Operation not supported on transport endpoint
+    /// This code also means `NOTSUP`.
+    OPNOTSUPP = 95,
+    /// Protocol family not supported
+    PFNOSUPPORT = 96,
+    /// Address family not supported by protocol
+    AFNOSUPPORT = 97,
+    /// Address already in use
+    ADDRINUSE = 98,
+    /// Cannot assign requested address
+    ADDRNOTAVAIL = 99,
+    /// Network is down
+    NETDOWN = 100,
+    /// Network is unreachable
+    NETUNREACH = 101,
+    /// Network dropped connection because of reset
+    NETRESET = 102,
+    /// Software caused connection abort
+    CONNABORTED = 103,
+    /// Connection reset by peer
+    CONNRESET = 104,
+    /// No buffer space available
+    NOBUFS = 105,
+    /// Transport endpoint is already connected
+    ISCONN = 106,
+    /// Transport endpoint is not connected
+    NOTCONN = 107,
+    /// Cannot send after transport endpoint shutdown
+    SHUTDOWN = 108,
+    /// Too many references: cannot splice
+    TOOMANYREFS = 109,
+    /// Connection timed out
+    TIMEDOUT = 110,
+    /// Connection refused
+    CONNREFUSED = 111,
+    /// Host is down
+    HOSTDOWN = 112,
+    /// No route to host
+    HOSTUNREACH = 113,
+    /// Operation already in progress
+    ALREADY = 114,
+    /// Operation now in progress
+    INPROGRESS = 115,
+    /// Stale NFS file handle
+    STALE = 116,
+    /// Structure needs cleaning
+    UCLEAN = 117,
+    /// Not a XENIX named type file
+    NOTNAM = 118,
+    /// No XENIX semaphores available
+    NAVAIL = 119,
+    /// Is a named type file
+    ISNAM = 120,
+    /// Remote I/O error
+    REMOTEIO = 121,
+    /// Quota exceeded
+    DQUOT = 122,
+    /// No medium found
+    NOMEDIUM = 123,
+    /// Wrong medium type
+    MEDIUMTYPE = 124,
+    /// Operation canceled
+    CANCELED = 125,
+    /// Required key not available
+    NOKEY = 126,
+    /// Key has expired
+    KEYEXPIRED = 127,
+    /// Key has been revoked
+    KEYREVOKED = 128,
+    /// Key was rejected by service
+    KEYREJECTED = 129,
+    // for robust mutexes
+    /// Owner died
+    OWNERDEAD = 130,
+    /// State not recoverable
+    NOTRECOVERABLE = 131,
+    /// Operation not possible due to RF-kill
+    RFKILL = 132,
+    /// Memory page has hardware error
+    HWPOISON = 133,
+    // nameserver query return codes
+    /// DNS server returned answer with no data
+    NSRNODATA = 160,
+    /// DNS server claims query was misformatted
+    NSRFORMERR = 161,
+    /// DNS server returned general failure
+    NSRSERVFAIL = 162,
+    /// Domain name not found
+    NSRNOTFOUND = 163,
+    /// DNS server does not implement requested operation
+    NSRNOTIMP = 164,
+    /// DNS server refused query
+    NSRREFUSED = 165,
+    /// Misformatted DNS query
+    NSRBADQUERY = 166,
+    /// Misformatted domain name
+    NSRBADNAME = 167,
+    /// Unsupported address family
+    NSRBADFAMILY = 168,
+    /// Misformatted DNS reply
+    NSRBADRESP = 169,
+    /// Could not contact DNS servers
+    NSRCONNREFUSED = 170,
+    /// Timeout while contacting DNS servers
+    NSRTIMEOUT = 171,
+    /// End of file
+    NSROF = 172,
+    /// Error reading file
+    NSRFILE = 173,
+    /// Out of memory
+    NSRNOMEM = 174,
+    /// Application terminated lookup
+    NSRDESTRUCTION = 175,
+    /// Domain name is too long
+    NSRQUERYDOMAINTOOLONG = 176,
+    /// Domain name is too long
+    NSRCNAMELOOP = 177,
+
+    _,
+};
+
+// ---- flags ---------------------------------------------------------------------------------------------
+
+/// The access mode in the low bits of `O`.
+pub const ACCMODE = enum(u2) {
+    RDONLY = 0,
+    WRONLY = 1,
+    RDWR = 2,
+};
+
+/// Flags of `open`, `openat` and `pipe2` (the layout differs between architectures).
+pub const O = switch (native_arch) {
+    .x86_64 => packed struct(u32) {
+        ACCMODE: ACCMODE = .RDONLY,
+        _2: u4 = 0,
+        CREAT: bool = false,
+        EXCL: bool = false,
+        NOCTTY: bool = false,
+        TRUNC: bool = false,
+        APPEND: bool = false,
+        NONBLOCK: bool = false,
+        DSYNC: bool = false,
+        ASYNC: bool = false,
+        DIRECT: bool = false,
+        _15: u1 = 0,
+        DIRECTORY: bool = false,
+        NOFOLLOW: bool = false,
+        NOATIME: bool = false,
+        CLOEXEC: bool = false,
+        SYNC: bool = false,
+        PATH: bool = false,
+        /// This is typically invalid without also setting `DIRECTORY`.
+        TMPFILE: bool = false,
+        _23: u9 = 0,
+    },
+    .aarch64 => packed struct(u32) {
+        ACCMODE: ACCMODE = .RDONLY,
+        _2: u4 = 0,
+        CREAT: bool = false,
+        EXCL: bool = false,
+        NOCTTY: bool = false,
+        TRUNC: bool = false,
+        APPEND: bool = false,
+        NONBLOCK: bool = false,
+        DSYNC: bool = false,
+        ASYNC: bool = false,
+        DIRECTORY: bool = false,
+        NOFOLLOW: bool = false,
+        DIRECT: bool = false,
+        LARGEFILE: bool = false,
+        NOATIME: bool = false,
+        CLOEXEC: bool = false,
+        SYNC: bool = false,
+        PATH: bool = false,
+        /// This is typically invalid without also setting `DIRECTORY`.
+        TMPFILE: bool = false,
+        _23: u9 = 0,
+    },
+    else => @compileError("std.os.linux supports x86_64 and aarch64 only"),
+};
+
+pub const MAP_TYPE = enum(u4) {
+    SHARED = 0x01,
+    PRIVATE = 0x02,
+    SHARED_VALIDATE = 0x03,
+    DROPPABLE = 0x08,
+};
+
+/// Flags of `mmap`.
+pub const MAP = switch (native_arch) {
+    .x86_64 => packed struct(u32) {
+        TYPE: MAP_TYPE,
+        FIXED: bool = false,
+        ANONYMOUS: bool = false,
+        @"32BIT": bool = false,
+        _7: u1 = 0,
+        GROWSDOWN: bool = false,
+        _9: u2 = 0,
+        DENYWRITE: bool = false,
+        EXECUTABLE: bool = false,
+        LOCKED: bool = false,
+        NORESERVE: bool = false,
+        POPULATE: bool = false,
+        NONBLOCK: bool = false,
+        STACK: bool = false,
+        HUGETLB: bool = false,
+        SYNC: bool = false,
+        FIXED_NOREPLACE: bool = false,
+        _21: u5 = 0,
+        UNINITIALIZED: bool = false,
+        _: u5 = 0,
+    },
+    .aarch64 => packed struct(u32) {
+        TYPE: MAP_TYPE,
+        FIXED: bool = false,
+        ANONYMOUS: bool = false,
+        _6: u2 = 0,
+        GROWSDOWN: bool = false,
+        _9: u2 = 0,
+        DENYWRITE: bool = false,
+        EXECUTABLE: bool = false,
+        LOCKED: bool = false,
+        NORESERVE: bool = false,
+        POPULATE: bool = false,
+        NONBLOCK: bool = false,
+        STACK: bool = false,
+        HUGETLB: bool = false,
+        SYNC: bool = false,
+        FIXED_NOREPLACE: bool = false,
+        _21: u5 = 0,
+        UNINITIALIZED: bool = false,
+        _: u5 = 0,
+    },
+    else => @compileError("std.os.linux supports x86_64 and aarch64 only"),
+};
+
+pub const MREMAP = packed struct(u32) {
+    MAYMOVE: bool = false,
+    FIXED: bool = false,
+    DONTUNMAP: bool = false,
+    _: u29 = 0,
+};
+
+/// Memory protection of `mmap` and `mprotect`.
+pub const PROT = packed struct(u32) {
+    READ: bool = false,
+    WRITE: bool = false,
+    EXEC: bool = false,
+    /// Page may be used for atomic ops.
+    SEM: bool = false,
+    __: u20 = 0,
+    GROWSDOWN: bool = false,
+    GROWSUP: bool = false,
+    ___: u6 = 0,
+};
+
+pub const MSF = struct {
+    pub const ASYNC = 1;
+    pub const INVALIDATE = 2;
+    pub const SYNC = 4;
+};
+
+/// Flags and special values of the `*at` family of system calls.
+pub const AT = struct {
+    /// Special value used to indicate openat should use the current working directory
+    pub const FDCWD = -100;
+
+    /// Do not follow symbolic links
+    pub const SYMLINK_NOFOLLOW = 0x100;
+
+    /// Remove directory instead of unlinking file
+    pub const REMOVEDIR = 0x200;
+
+    /// Follow symbolic links.
+    pub const SYMLINK_FOLLOW = 0x400;
+
+    /// Suppress terminal automount traversal
+    pub const NO_AUTOMOUNT = 0x800;
+
+    /// Allow empty relative pathname
+    pub const EMPTY_PATH = 0x1000;
+
+    /// Type of synchronisation required from statx()
+    pub const STATX_SYNC_TYPE = 0x6000;
+
+    /// - Do whatever stat() does
+    pub const STATX_SYNC_AS_STAT = 0x0000;
+
+    /// - Force the attributes to be sync'd with the server
+    pub const STATX_FORCE_SYNC = 0x2000;
+
+    /// - Don't sync attributes with the server
+    pub const STATX_DONT_SYNC = 0x4000;
+
+    /// Apply to the entire subtree
+    pub const RECURSIVE = 0x8000;
+
+    pub const HANDLE_FID = REMOVEDIR;
+};
+
+pub const FALLOC = struct {
+    /// Default is extend size
+    pub const FL_KEEP_SIZE = 0x01;
+
+    /// De-allocates range
+    pub const FL_PUNCH_HOLE = 0x02;
+
+    /// Reserved codepoint
+    pub const FL_NO_HIDE_STALE = 0x04;
+
+    /// Removes a range of a file without leaving a hole in the file
+    pub const FL_COLLAPSE_RANGE = 0x08;
+
+    /// Converts a range of file to zeros preferably without issuing data IO
+    pub const FL_ZERO_RANGE = 0x10;
+
+    /// Inserts space within the file size without overwriting any existing data
+    pub const FL_INSERT_RANGE = 0x20;
+
+    /// Unshares shared blocks within the file size without overwriting any existing data
+    pub const FL_UNSHARE_RANGE = 0x40;
+};
+
+pub const FD_CLOEXEC = 1;
+
+pub const F_OK = 0;
+pub const X_OK = 1;
+pub const W_OK = 2;
+pub const R_OK = 4;
+
+/// Commands of `fcntl`.
+pub const F = struct {
+    pub const DUPFD = 0;
+    pub const GETFD = 1;
+    pub const SETFD = 2;
+    pub const GETFL = 3;
+    pub const SETFL = 4;
+
+    pub const GETLK = 5;
+    pub const SETLK = 6;
+    pub const SETLKW = 7;
+
+    pub const SETOWN = 8;
+    pub const GETOWN = 9;
+
+    pub const SETSIG = 10;
+    pub const GETSIG = 11;
+
+    pub const SETOWN_EX = 15;
+    pub const GETOWN_EX = 16;
+
+    pub const GETOWNER_UIDS = 17;
+
+    pub const OFD_GETLK = 36;
+    pub const OFD_SETLK = 37;
+    pub const OFD_SETLKW = 38;
+
+    pub const RDLCK = 0;
+    pub const WRLCK = 1;
+    pub const UNLCK = 2;
+
+    pub const LINUX_SPECIFIC_BASE = 1024;
+
+    pub const SETLEASE = LINUX_SPECIFIC_BASE + 0;
+    pub const GETLEASE = LINUX_SPECIFIC_BASE + 1;
+    pub const NOTIFY = LINUX_SPECIFIC_BASE + 2;
+    pub const DUPFD_QUERY = LINUX_SPECIFIC_BASE + 3;
+    pub const CREATED_QUERY = LINUX_SPECIFIC_BASE + 4;
+    pub const CANCELLK = LINUX_SPECIFIC_BASE + 5;
+    pub const DUPFD_CLOEXEC = LINUX_SPECIFIC_BASE + 6;
+    pub const SETPIPE_SZ = LINUX_SPECIFIC_BASE + 7;
+    pub const GETPIPE_SZ = LINUX_SPECIFIC_BASE + 8;
+    pub const ADD_SEALS = LINUX_SPECIFIC_BASE + 9;
+    pub const GET_SEALS = LINUX_SPECIFIC_BASE + 10;
+
+    pub const SEAL_SEAL = 0x0001;
+    pub const SEAL_SHRINK = 0x0002;
+    pub const SEAL_GROW = 0x0004;
+    pub const SEAL_WRITE = 0x0008;
+    pub const SEAL_FUTURE_WRITE = 0x0010;
+    pub const SEAL_EXEC = 0x0020;
+
+    pub const GET_RW_HINT = LINUX_SPECIFIC_BASE + 11;
+    pub const SET_RW_HINT = LINUX_SPECIFIC_BASE + 12;
+    pub const GET_FILE_RW_HINT = LINUX_SPECIFIC_BASE + 13;
+    pub const SET_FILE_RW_HINT = LINUX_SPECIFIC_BASE + 14;
+};
+
+pub const SEEK = struct {
+    pub const SET = 0;
+    pub const CUR = 1;
+    pub const END = 2;
+};
+
+/// File types and permission bits of a `mode_t`.
+pub const S = struct {
+    pub const IFMT = 0o170000;
+
+    pub const IFDIR = 0o040000;
+    pub const IFCHR = 0o020000;
+    pub const IFBLK = 0o060000;
+    pub const IFREG = 0o100000;
+    pub const IFIFO = 0o010000;
+    pub const IFLNK = 0o120000;
+    pub const IFSOCK = 0o140000;
+
+    pub const ISUID = 0o4000;
+    pub const ISGID = 0o2000;
+    pub const ISVTX = 0o1000;
+    pub const IRUSR = 0o400;
+    pub const IWUSR = 0o200;
+    pub const IXUSR = 0o100;
+    pub const IRWXU = 0o700;
+    pub const IRGRP = 0o040;
+    pub const IWGRP = 0o020;
+    pub const IXGRP = 0o010;
+    pub const IRWXG = 0o070;
+    pub const IROTH = 0o004;
+    pub const IWOTH = 0o002;
+    pub const IXOTH = 0o001;
+    pub const IRWXO = 0o007;
+
+    pub fn ISREG(m: mode_t) bool {
+        return m & IFMT == IFREG;
+    }
+
+    pub fn ISDIR(m: mode_t) bool {
+        return m & IFMT == IFDIR;
+    }
+
+    pub fn ISCHR(m: mode_t) bool {
+        return m & IFMT == IFCHR;
+    }
+
+    pub fn ISBLK(m: mode_t) bool {
+        return m & IFMT == IFBLK;
+    }
+
+    pub fn ISFIFO(m: mode_t) bool {
+        return m & IFMT == IFIFO;
+    }
+
+    pub fn ISLNK(m: mode_t) bool {
+        return m & IFMT == IFLNK;
+    }
+
+    pub fn ISSOCK(m: mode_t) bool {
+        return m & IFMT == IFSOCK;
+    }
+};
+
+/// The status word of `wait4`.
+pub const W = struct {
+    pub const NOHANG = 1;
+    pub const UNTRACED = 2;
+    pub const STOPPED = 2;
+    pub const EXITED = 4;
+    pub const CONTINUED = 8;
+    pub const NOWAIT = 0x1000000;
+
+    pub fn EXITSTATUS(s: u32) u8 {
+        return @as(u8, @intCast((s & 0xff00) >> 8));
+    }
+    pub fn TERMSIG(s: u32) SIG {
+        return @fromBackingInt(@intCast(s & 0x7f));
+    }
+    pub fn STOPSIG(s: u32) SIG {
+        return @fromBackingInt(@intCast(EXITSTATUS(s)));
+    }
+    pub fn IFEXITED(s: u32) bool {
+        return (s & 0x7f) == 0;
+    }
+    pub fn IFSTOPPED(s: u32) bool {
+        return @as(u16, @truncate(((s & 0xffff) *% 0x10001) >> 8)) > 0x7f00;
+    }
+    pub fn IFSIGNALED(s: u32) bool {
+        return (s & 0xffff) -% 1 < 0xff;
+    }
+};
+
+pub const CLOCK = clockid_t;
+
+/// The clocks of `clock_gettime` and `nanosleep`.
+pub const clockid_t = enum(u32) {
+    REALTIME = 0,
+    MONOTONIC = 1,
+    PROCESS_CPUTIME_ID = 2,
+    THREAD_CPUTIME_ID = 3,
+    MONOTONIC_RAW = 4,
+    REALTIME_COARSE = 5,
+    MONOTONIC_COARSE = 6,
+    BOOTTIME = 7,
+    REALTIME_ALARM = 8,
+    BOOTTIME_ALARM = 9,
+    _,
+};
+
+/// Signal numbers (the generic table of x86_64 and aarch64).
+pub const SIG = enum(u32) {
+    pub const BLOCK = 0;
+    pub const UNBLOCK = 1;
+    pub const SETMASK = 2;
+
+    pub const POLL: SIG = .IO;
+    pub const IOT: SIG = .ABRT;
+
+    HUP = 1,
+    INT = 2,
+    QUIT = 3,
+    ILL = 4,
+    TRAP = 5,
+    ABRT = 6,
+    BUS = 7,
+    FPE = 8,
+    KILL = 9,
+    USR1 = 10,
+    SEGV = 11,
+    USR2 = 12,
+    PIPE = 13,
+    ALRM = 14,
+    TERM = 15,
+    STKFLT = 16,
+    CHLD = 17,
+    CONT = 18,
+    STOP = 19,
+    TSTP = 20,
+    TTIN = 21,
+    TTOU = 22,
+    URG = 23,
+    XCPU = 24,
+    XFSZ = 25,
+    VTALRM = 26,
+    PROF = 27,
+    WINCH = 28,
+    IO = 29,
+    PWR = 30,
+    SYS = 31,
+    _,
+};
+
+/// Flags of `getrandom`.
+pub const GRND = struct {
+    pub const NONBLOCK = 0x0001;
+    pub const RANDOM = 0x0002;
+    pub const INSECURE = 0x0004;
+};
+
+pub const RENAME = packed struct(u32) {
+    /// Cannot be set together with `EXCHANGE`.
+    NOREPLACE: bool = false,
+    /// Cannot be set together with `NOREPLACE`.
+    EXCHANGE: bool = false,
+    WHITEOUT: bool = false,
+    _: u29 = 0,
+};
+
+/// Futex v1 API commands.  See futex man page for each command's interpretation of the futex arguments.
+pub const FUTEX_COMMAND = enum(u7) {
+    WAIT = 0,
+    WAKE = 1,
+    FD = 2,
+    REQUEUE = 3,
+    CMP_REQUEUE = 4,
+    WAKE_OP = 5,
+    LOCK_PI = 6,
+    UNLOCK_PI = 7,
+    TRYLOCK_PI = 8,
+    WAIT_BITSET = 9,
+    WAKE_BITSET = 10,
+    WAIT_REQUEUE_PI = 11,
+    CMP_REQUEUE_PI = 12,
+};
+
+/// Futex v1 API command and flags for the `futex_op` parameter
+pub const FUTEX_OP = packed struct(u32) {
+    cmd: FUTEX_COMMAND,
+    private: bool,
+    realtime: bool = false, // realtime clock vs. monotonic clock
+    _reserved: u23 = 0,
+};
+
+pub const STATX = packed struct(u32) {
+    /// Want `mode & S.IFMT`.
+    TYPE: bool = false,
+    /// Want `mode & ~S.IFMT`.
+    MODE: bool = false,
+    /// Want the `nlink` member.
+    NLINK: bool = false,
+    /// Want the `uid` member.
+    UID: bool = false,
+    /// Want the `gid` member.
+    GID: bool = false,
+    /// Want the `atime` member.
+    ATIME: bool = false,
+    /// Want the `mtime` member.
+    MTIME: bool = false,
+    /// Want the `ctime` member.
+    CTIME: bool = false,
+    /// Want the `ino` member.
+    INO: bool = false,
+    /// Want the `size` member.
+    SIZE: bool = false,
+    /// Want the `blocks` member.
+    BLOCKS: bool = false,
+    /// Want the `btime` member.
+    BTIME: bool = false,
+    /// Want the `mnt_id` member.
+    MNT_ID: bool = false,
+    /// Want the `dio_mem_align` and `dio_offset_align` members.
+    DIOALIGN: bool = false,
+    /// Want the `stx_mnt_id` member.
+    MNT_ID_UNIQUE: bool = false,
+    /// Want the `sub` member.
+    SUBVOL: bool = false,
+    /// Want the `atomic_write_unit_min`, `atomic_write_unit_max` and
+    /// `atomic_write_segments_max` members.
+    WRITE_ATOMIC: bool = false,
+    /// Want the `dio_read_offset_align` member.
+    DIO_READ_ALIGN: bool = false,
+    __pad: u13 = 0,
+    /// Reserved for future expansion; must not be set.
+    __RESERVED: bool = false,
+
+    /// `STATX_BASIC_STATS`: everything a plain `stat` returns.
+    pub const BASIC_STATS: STATX = @bitCast(@as(u32, 0x7ff));
+};
+
+/// Attributes about the state or features of a file as a bitmask.
+pub const STATX_ATTR = packed struct(u64) {
+    __pad1: u3 = 0,
+    /// File is compressed by the fs.
+    COMPRESSED: bool = false,
+    __pad2: u1 = 0,
+    /// File is marked immutable.
+    IMMUTABLE: bool = false,
+    /// File is append-only.
+    APPEND: bool = false,
+    /// File is not to be dumped.
+    NODUMP: bool = false,
+    /// File requires a key to decrypt in the filesystem.
+    ENCRYPTED: bool = false,
+    /// File names a directory that triggers an automount.
+    AUTOMOUNT: bool = false,
+    /// File names the root of a mount.
+    MOUNT_ROOT: bool = false,
+    /// File is protected by the `dm-verity` device.
+    VERITY: bool = false,
+    /// File is currently in the CPU direct access state.
+    DAX: bool = false,
+    /// File supports atomic write operations.
+    WRITE_ATOMIC: bool = false,
+    __pad3: u50 = 0,
+};
+
+// ---- structures ----------------------------------------------------------------------------------------
+
+/// A point or a length of time, as the kernel gives it (a 64-bit `time_t` on both architectures).
+pub const timespec = extern struct {
+    sec: i64,
+    nsec: i64,
+};
+
+/// The timespec struct used by the kernel.
+pub const kernel_timespec = timespec;
+
+pub const timeval = extern struct {
+    sec: isize,
+    usec: i64,
+};
+
+pub const timezone = extern struct {
+    minuteswest: i32,
+    dsttime: i32,
+};
+
+/// For use with `utimensat` and `futimens`.
+pub const UTIME = struct {
+    pub const NOW: timespec = .{ .sec = 0, .nsec = 0x3fffffff };
+    pub const OMIT: timespec = .{ .sec = 0, .nsec = 0x3ffffffe };
+};
+
+/// A buffer for `readv`/`preadv`.
+pub const iovec = extern struct {
+    base: ?[*]raw u8,
+    len: usize,
+};
+
+/// A buffer for `writev`/`pwritev`.
+pub const iovec_const = extern struct {
+    base: ?[*]raw const u8,
+    len: usize,
+};
+
+pub const utsname = extern struct {
+    sysname: [65]u8,
+    nodename: [65]u8,
+    release: [65]u8,
+    version: [65]u8,
+    machine: [65]u8,
+    domainname: [65]u8,
+};
+pub const HOST_NAME_MAX = 64;
+
+/// What `fstat`, `stat` and `lstat` fill in (the kernel `struct stat` of the architecture).
+pub const Stat = switch (native_arch) {
+    .x86_64 => extern struct {
+        dev: u64,
+        ino: u64,
+        nlink: u64,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        __pad0: u32,
+        rdev: u64,
+        size: i64,
+        blksize: i64,
+        blocks: i64,
+        atim: timespec,
+        mtim: timespec,
+        ctim: timespec,
+        __unused: [3]i64,
+
+        pub fn atime(self: @This()) timespec {
+            return self.atim;
+        }
+
+        pub fn mtime(self: @This()) timespec {
+            return self.mtim;
+        }
+
+        pub fn ctime(self: @This()) timespec {
+            return self.ctim;
+        }
+    },
+    .aarch64 => extern struct {
+        dev: u64,
+        ino: u64,
+        mode: u32,
+        nlink: u32,
+        uid: u32,
+        gid: u32,
+        rdev: u64,
+        __pad: u64,
+        size: i64,
+        blksize: i32,
+        __pad2: i32,
+        blocks: i64,
+        atim: timespec,
+        mtim: timespec,
+        ctim: timespec,
+        __unused: [2]u32,
+
+        pub fn atime(self: @This()) timespec {
+            return self.atim;
+        }
+
+        pub fn mtime(self: @This()) timespec {
+            return self.mtim;
+        }
+
+        pub fn ctime(self: @This()) timespec {
+            return self.ctim;
+        }
+    },
+    else => @compileError("std.os.linux supports x86_64 and aarch64 only"),
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Stat) == if (native_arch == .x86_64) 144 else 128);
+}
+
+pub const statx_timestamp = extern struct {
+    /// Number of seconds before or after `1970-01-01T00:00:00Z`.
+    sec: i64,
+    /// Number of nanoseconds (0..999,999,999) after `sec`.
+    nsec: u32,
+    // Reserved for future increases in resolution.
+    __pad1: u32,
+};
+
+/// What `statx` fills in. (Named `Statx` so that it does not collide with the `statx` function.)
+pub const Statx = extern struct {
+    /// Mask of bits indicating filled fields. Updated with what information
+    /// the kernel returned. Callers must check this field since support varies
+    /// by kernel version and filesystem.
+    mask: STATX,
+    /// Block size for filesystem I/O.
+    blksize: u32,
+    /// Extra file attribute indicators.
+    attributes: STATX_ATTR,
+    /// Number of hard links.
+    nlink: u32,
+    /// User ID of owner.
+    uid: uid_t,
+    /// Group ID of owner.
+    gid: gid_t,
+    /// File type and mode.
+    mode: u16,
+    __spare0: u16,
+    /// Inode number.
+    ino: u64,
+    /// Total size in bytes.
+    size: u64,
+    /// Number of 512B blocks allocated.
+    blocks: u64,
+    /// Mask to show what's supported in `attributes`.
+    attributes_mask: STATX_ATTR,
+    /// Last access file timestamp.
+    atime: statx_timestamp,
+    /// Creation file timestamp.
+    btime: statx_timestamp,
+    /// Last status change file timestamp.
+    ctime: statx_timestamp,
+    /// Last modification file timestamp.
+    mtime: statx_timestamp,
+    /// Major ID, if this file represents a device.
+    rdev_major: u32,
+    /// Minor ID, if this file represents a device.
+    rdev_minor: u32,
+    /// Major ID of the device containing the filesystem where this file resides.
+    dev_major: u32,
+    /// Minor ID of the device containing the filesystem where this file resides.
+    dev_minor: u32,
+    /// Mount ID
+    mnt_id: u64,
+    /// Memory buffer alignment for direct I/O.
+    dio_mem_align: u32,
+    /// File offset alignment for direct I/O.
+    dio_offset_align: u32,
+    /// Subvolume identifier.
+    subvol: u64,
+    /// Min atomic write unit in bytes.
+    atomic_write_unit_min: u32,
+    /// Max atomic write unit in bytes.
+    atomic_write_unit_max: u32,
+    /// Max atomic write segment count.
+    atomic_write_segments_max: u32,
+    /// File offset alignment for direct I/O reads.
+    dio_read_offset_align: u32,
+    /// Optimised max atomic write unit in bytes.
+    atomic_write_unit_max_opt: u32,
+    __spare2: [1]u32,
+    __spare3: [8]u64,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(Statx) == 0x100);
+}
+
+/// The head of one record that `getdents64` returns; the name (`reclen - name_offset` bytes, terminated by a
+/// `0`) follows it. Records are read from the byte buffer with the offsets below, since they need not be
+/// aligned for this struct: `ino` at 0, `off` at 8, `reclen` at 16, `type` at 18, the name at 19.
+pub const dirent64 = extern struct {
+    ino: u64,
+    off: u64,
+    reclen: u16,
+    type: u8,
+    name: [0]u8,
+
+    pub const name_offset: usize = 19;
+};
+
+/// The `type` values of `dirent64`.
+pub const DT = struct {
+    pub const UNKNOWN = 0;
+    pub const FIFO = 1;
+    pub const CHR = 2;
+    pub const DIR = 4;
+    pub const BLK = 6;
+    pub const REG = 8;
+    pub const LNK = 10;
+    pub const SOCK = 12;
+    pub const WHT = 14;
+};
+
+pub const rusage = extern struct {
+    utime: timeval,
+    stime: timeval,
+    maxrss: isize,
+    ixrss: isize,
+    idrss: isize,
+    isrss: isize,
+    minflt: isize,
+    majflt: isize,
+    nswap: isize,
+    inblock: isize,
+    oublock: isize,
+    msgsnd: isize,
+    msgrcv: isize,
+    nsignals: isize,
+    nvcsw: isize,
+    nivcsw: isize,
+
+    pub const SELF = 0;
+    pub const CHILDREN = -1;
+    pub const THREAD = 1;
+};
+
+// ---- system calls: files -------------------------------------------------------------------------------
+
+/// The raw (not yet an `fd_t`) form of an argument that can be negative, such as `AT.FDCWD`.
+inline fn fdArg(fd: fd_t) usize {
+    return @as(u32, @bitCast(fd));
+}
+
+pub unsafe fn read(fd: fd_t, buf: [*]raw u8, count: usize) usize {
+    return syscall3(.read, fdArg(fd), @intFromPtr(buf), count);
+}
+
+pub unsafe fn pread(fd: fd_t, buf: [*]raw u8, count: usize, offset: off_t) usize {
+    return syscall4(.pread64, fdArg(fd), @intFromPtr(buf), count, @as(u64, @bitCast(offset)));
+}
+
+pub unsafe fn readv(fd: fd_t, iov: [*]raw const iovec, count: usize) usize {
+    return syscall3(.readv, fdArg(fd), @intFromPtr(iov), count);
+}
+
+pub unsafe fn write(fd: fd_t, buf: [*]raw const u8, count: usize) usize {
+    return syscall3(.write, fdArg(fd), @intFromPtr(buf), count);
+}
+
+pub unsafe fn pwrite(fd: fd_t, buf: [*]raw const u8, count: usize, offset: off_t) usize {
+    return syscall4(.pwrite64, fdArg(fd), @intFromPtr(buf), count, @as(u64, @bitCast(offset)));
+}
+
+pub unsafe fn writev(fd: fd_t, iov: [*]raw const iovec_const, count: usize) usize {
+    return syscall3(.writev, fdArg(fd), @intFromPtr(iov), count);
+}
+
+pub unsafe fn open(path: [*:0]raw const u8, flags: O, perm: mode_t) usize {
+    return syscall4(.openat, fdArg(AT.FDCWD), @intFromPtr(path), @as(u32, @bitCast(flags)), perm);
+}
+
+pub unsafe fn openat(dirfd: fd_t, path: [*:0]raw const u8, flags: O, mode: mode_t) usize {
+    // dirfd could be negative, for example AT.FDCWD is -100
+    return syscall4(.openat, fdArg(dirfd), @intFromPtr(path), @as(u32, @bitCast(flags)), mode);
+}
+
+/// `creat`: open for writing, creating or truncating the file.
+pub unsafe fn create(path: [*:0]raw const u8, perm: mode_t) usize {
+    return open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, perm);
+}
+
+pub fn close(fd: fd_t) usize {
+    return unsafe blk: {
+        break :blk syscall1(.close, fdArg(fd));
+    };
+}
+
+/// Returns the new offset, or an error number as for the other system calls.
+pub fn lseek(fd: fd_t, offset: off_t, whence: u32) usize {
+    return unsafe blk: {
+        break :blk syscall3(.lseek, fdArg(fd), @as(u64, @bitCast(offset)), whence);
+    };
+}
+
+pub fn ftruncate(fd: fd_t, length: off_t) usize {
+    return unsafe blk: {
+        break :blk syscall2(.ftruncate, fdArg(fd), @as(u64, @bitCast(length)));
+    };
+}
+
+pub unsafe fn truncate(path: [*:0]raw const u8, length: off_t) usize {
+    return syscall2(.truncate, @intFromPtr(path), @as(u64, @bitCast(length)));
+}
+
+pub fn fsync(fd: fd_t) usize {
+    return unsafe blk: {
+        break :blk syscall1(.fsync, fdArg(fd));
+    };
+}
+
+pub fn fdatasync(fd: fd_t) usize {
+    return unsafe blk: {
+        break :blk syscall1(.fdatasync, fdArg(fd));
+    };
+}
+
+pub fn dup(old: fd_t) usize {
+    return unsafe blk: {
+        break :blk syscall1(.dup, fdArg(old));
+    };
+}
+
+pub fn dup3(old: fd_t, new: fd_t, flags: u32) usize {
+    return unsafe blk: {
+        break :blk syscall3(.dup3, fdArg(old), fdArg(new), flags);
+    };
+}
+
+pub fn dup2(old: fd_t, new: fd_t) usize {
+    if (native_arch == .x86_64) {
+        return unsafe blk: {
+            break :blk syscall2(.dup2, fdArg(old), fdArg(new));
+        };
+    }
+    // aarch64 has no `dup2`; `dup3` fails when both are the same, `dup2` returns it if it is open.
+    if (old == new) {
+        const rc = unsafe blk: {
+            break :blk fcntl(old, F.GETFD, 0);
+        };
+        if (@as(isize, @bitCast(rc)) < 0) return rc;
+        return @intCast(old);
+    }
+    return dup3(old, new, 0);
+}
+
+pub unsafe fn fcntl(fd: fd_t, cmd: i32, arg: usize) usize {
+    return syscall3(.fcntl, fdArg(fd), @as(u32, @bitCast(cmd)), arg);
+}
+
+pub unsafe fn ioctl(fd: fd_t, request: u32, arg: usize) usize {
+    return syscall3(.ioctl, fdArg(fd), request, arg);
+}
+
+/// Fills `fd` (two file descriptors: the read end, then the write end).
+pub unsafe fn pipe2(fd: *raw [2]fd_t, flags: O) usize {
+    return syscall2(.pipe2, @intFromPtr(fd), @as(u32, @bitCast(flags)));
+}
+
+pub unsafe fn pipe(fd: *raw [2]fd_t) usize {
+    return pipe2(fd, .{});
+}
+
+pub unsafe fn getdents64(fd: fd_t, dirp: [*]raw u8, len: usize) usize {
+    return syscall3(.getdents64, fdArg(fd), @intFromPtr(dirp), len);
+}
+
+// ---- system calls: file system -------------------------------------------------------------------------
+
+pub unsafe fn fstat(fd: fd_t, stat_buf: *raw Stat) usize {
+    return syscall2(.fstat, fdArg(fd), @intFromPtr(stat_buf));
+}
+
+pub unsafe fn newfstatat(dirfd: fd_t, path: [*:0]raw const u8, stat_buf: *raw Stat, flags: u32) usize {
+    return syscall4(.newfstatat, fdArg(dirfd), @intFromPtr(path), @intFromPtr(stat_buf), flags);
+}
+
+pub const fstatat = newfstatat;
+
+pub unsafe fn stat(path: [*:0]raw const u8, stat_buf: *raw Stat) usize {
+    return newfstatat(AT.FDCWD, path, stat_buf, 0);
+}
+
+pub unsafe fn lstat(path: [*:0]raw const u8, stat_buf: *raw Stat) usize {
+    return newfstatat(AT.FDCWD, path, stat_buf, AT.SYMLINK_NOFOLLOW);
+}
+
+pub unsafe fn statx(dirfd: fd_t, path: [*:0]raw const u8, flags: u32, mask: STATX, statx_buf: *raw Statx) usize {
+    return syscall5(.statx, fdArg(dirfd), @intFromPtr(path), flags, @as(u32, @bitCast(mask)), @intFromPtr(statx_buf));
+}
+
+pub unsafe fn faccessat(dirfd: fd_t, path: [*:0]raw const u8, mode: u32, flags: u32) usize {
+    return syscall4(.faccessat2, fdArg(dirfd), @intFromPtr(path), mode, flags);
+}
+
+pub unsafe fn access(path: [*:0]raw const u8, mode: u32) usize {
+    return faccessat(AT.FDCWD, path, mode, 0);
+}
+
+pub unsafe fn unlinkat(dirfd: fd_t, path: [*:0]raw const u8, flags: u32) usize {
+    return syscall3(.unlinkat, fdArg(dirfd), @intFromPtr(path), flags);
+}
+
+pub unsafe fn unlink(path: [*:0]raw const u8) usize {
+    return unlinkat(AT.FDCWD, path, 0);
+}
+
+pub unsafe fn rmdir(path: [*:0]raw const u8) usize {
+    return unlinkat(AT.FDCWD, path, AT.REMOVEDIR);
+}
+
+pub unsafe fn mkdirat(dirfd: fd_t, path: [*:0]raw const u8, mode: mode_t) usize {
+    return syscall3(.mkdirat, fdArg(dirfd), @intFromPtr(path), mode);
+}
+
+pub unsafe fn mkdir(path: [*:0]raw const u8, mode: mode_t) usize {
+    return mkdirat(AT.FDCWD, path, mode);
+}
+
+pub unsafe fn renameat(oldfd: fd_t, oldpath: [*:0]raw const u8, newfd: fd_t, newpath: [*:0]raw const u8) usize {
+    return syscall4(.renameat, fdArg(oldfd), @intFromPtr(oldpath), fdArg(newfd), @intFromPtr(newpath));
+}
+
+pub unsafe fn renameat2(oldfd: fd_t, oldpath: [*:0]raw const u8, newfd: fd_t, newpath: [*:0]raw const u8, flags: RENAME) usize {
+    return syscall5(.renameat2, fdArg(oldfd), @intFromPtr(oldpath), fdArg(newfd), @intFromPtr(newpath), @as(u32, @bitCast(flags)));
+}
+
+pub unsafe fn rename(old: [*:0]raw const u8, new: [*:0]raw const u8) usize {
+    return renameat(AT.FDCWD, old, AT.FDCWD, new);
+}
+
+pub unsafe fn readlinkat(dirfd: fd_t, path: [*:0]raw const u8, buf_ptr: [*]raw u8, buf_len: usize) usize {
+    return syscall4(.readlinkat, fdArg(dirfd), @intFromPtr(path), @intFromPtr(buf_ptr), buf_len);
+}
+
+pub unsafe fn readlink(path: [*:0]raw const u8, buf_ptr: [*]raw u8, buf_len: usize) usize {
+    return readlinkat(AT.FDCWD, path, buf_ptr, buf_len);
+}
+
+pub unsafe fn symlinkat(existing: [*:0]raw const u8, newfd: fd_t, newpath: [*:0]raw const u8) usize {
+    return syscall3(.symlinkat, @intFromPtr(existing), fdArg(newfd), @intFromPtr(newpath));
+}
+
+pub unsafe fn symlink(existing: [*:0]raw const u8, newpath: [*:0]raw const u8) usize {
+    return symlinkat(existing, AT.FDCWD, newpath);
+}
+
+pub unsafe fn linkat(oldfd: fd_t, oldpath: [*:0]raw const u8, newfd: fd_t, newpath: [*:0]raw const u8, flags: i32) usize {
+    return syscall5(.linkat, fdArg(oldfd), @intFromPtr(oldpath), fdArg(newfd), @intFromPtr(newpath), @as(u32, @bitCast(flags)));
+}
+
+pub unsafe fn fchmodat(dirfd: fd_t, path: [*:0]raw const u8, mode: mode_t, flags: u32) usize {
+    return syscall4(.fchmodat, fdArg(dirfd), @intFromPtr(path), mode, flags);
+}
+
+pub fn fchmod(fd: fd_t, mode: mode_t) usize {
+    return unsafe blk: {
+        break :blk syscall2(.fchmod, fdArg(fd), mode);
+    };
+}
+
+pub fn umask(mode: mode_t) mode_t {
+    return unsafe blk: {
+        break :blk @truncate(syscall1(.umask, mode));
+    };
+}
+
+/// On success, the number of bytes written to `buf` including the terminating `0`.
+pub unsafe fn getcwd(buf: [*]raw u8, size: usize) usize {
+    return syscall2(.getcwd, @intFromPtr(buf), size);
+}
+
+pub unsafe fn chdir(path: [*:0]raw const u8) usize {
+    return syscall1(.chdir, @intFromPtr(path));
+}
+
+pub fn fchdir(fd: fd_t) usize {
+    return unsafe blk: {
+        break :blk syscall1(.fchdir, fdArg(fd));
+    };
+}
+
+// ---- system calls: memory ------------------------------------------------------------------------------
+
+pub unsafe fn mmap(address: ?[*]raw u8, length: usize, prot: PROT, flags: MAP, fd: fd_t, offset: off_t) usize {
+    return syscall6(
+        .mmap,
+        @intFromPtr(address),
+        length,
+        @as(u32, @bitCast(prot)),
+        @as(u32, @bitCast(flags)),
+        fdArg(fd),
+        @as(u64, @bitCast(offset)),
+    );
+}
+
+pub unsafe fn mprotect(address: [*]raw const u8, length: usize, protection: PROT) usize {
+    return syscall3(.mprotect, @intFromPtr(address), length, @as(u32, @bitCast(protection)));
+}
+
+pub unsafe fn mremap(old_addr: ?[*]raw const u8, old_len: usize, new_len: usize, flags: MREMAP, new_addr: ?[*]raw const u8) usize {
+    return syscall5(.mremap, @intFromPtr(old_addr), old_len, new_len, @as(u32, @bitCast(flags)), @intFromPtr(new_addr));
+}
+
+pub unsafe fn msync(address: [*]raw const u8, length: usize, flags: i32) usize {
+    return syscall3(.msync, @intFromPtr(address), length, @as(u32, @bitCast(flags)));
+}
+
+pub unsafe fn munmap(address: [*]raw const u8, length: usize) usize {
+    return syscall2(.munmap, @intFromPtr(address), length);
+}
+
+pub unsafe fn brk(addr: usize) usize {
+    return syscall1(.brk, addr);
+}
+
+// ---- system calls: time, random, scheduling, futex -----------------------------------------------------
+
+/// Always a system call (Zig calls the vDSO function first).
+pub unsafe fn clock_gettime(clk_id: clockid_t, tp: *raw timespec) usize {
+    return syscall2(.clock_gettime, @backingInt(clk_id), @intFromPtr(tp));
+}
+
+pub unsafe fn clock_getres(clk_id: clockid_t, tp: *raw timespec) usize {
+    return syscall2(.clock_getres, @backingInt(clk_id), @intFromPtr(tp));
+}
+
+pub unsafe fn nanosleep(req: *raw const timespec, rem: ?*raw timespec) usize {
+    return syscall2(.nanosleep, @intFromPtr(req), @intFromPtr(rem));
+}
+
+pub unsafe fn clock_nanosleep(clockid: clockid_t, flags: u32, request: *raw const timespec, remain: ?*raw timespec) usize {
+    return syscall4(.clock_nanosleep, @backingInt(clockid), flags, @intFromPtr(request), @intFromPtr(remain));
+}
+
+pub unsafe fn getrandom(buf: [*]raw u8, count: usize, flags: u32) usize {
+    return syscall3(.getrandom, @intFromPtr(buf), count, flags);
+}
+
+pub fn sched_yield() usize {
+    return unsafe blk: {
+        break :blk syscall0(.sched_yield);
+    };
+}
+
+/// The futex v1 system call. `val2timeout` is either the `val2` count or the address of a `timespec`,
+/// depending on the command (Zig has a union for it).
+pub unsafe fn futex(uaddr: *raw const u32, futex_op: FUTEX_OP, val: u32, val2timeout: usize, uaddr2: ?*raw const u32, val3: u32) usize {
+    return syscall6(.futex, @intFromPtr(uaddr), @as(u32, @bitCast(futex_op)), val, val2timeout, @intFromPtr(uaddr2), val3);
+}
+
+/// Three-argument variation of the v1 futex call.  Only suitable for a
+/// futex_op that ignores the remaining arguments (e.g., `WAKE`).
+pub unsafe fn futex_3arg(uaddr: *raw const u32, futex_op: FUTEX_OP, val: u32) usize {
+    return syscall3(.futex, @intFromPtr(uaddr), @as(u32, @bitCast(futex_op)), val);
+}
+
+/// Four-argument variation on the v1 futex call.  Only suitable for
+/// futex_op that ignores the remaining arguments (e.g., `WAIT`).
+pub unsafe fn futex_4arg(uaddr: *raw const u32, futex_op: FUTEX_OP, val: u32, timeout: ?*raw const timespec) usize {
+    return syscall4(.futex, @intFromPtr(uaddr), @as(u32, @bitCast(futex_op)), val, @intFromPtr(timeout));
+}
+
+// ---- system calls: processes ---------------------------------------------------------------------------
+
+/// The process id of the caller.
+pub fn getpid() pid_t {
+    return unsafe blk: {
+        break :blk @bitCast(@as(u32, @truncate(syscall0(.getpid))));
+    };
+}
+
+pub fn getppid() pid_t {
+    return unsafe blk: {
+        break :blk @bitCast(@as(u32, @truncate(syscall0(.getppid))));
+    };
+}
+
+/// The thread id of the caller.
+pub fn gettid() pid_t {
+    return unsafe blk: {
+        break :blk @bitCast(@as(u32, @truncate(syscall0(.gettid))));
+    };
+}
+
+pub fn getuid() uid_t {
+    return unsafe blk: {
+        break :blk @truncate(syscall0(.getuid));
+    };
+}
+
+pub fn geteuid() uid_t {
+    return unsafe blk: {
+        break :blk @truncate(syscall0(.geteuid));
+    };
+}
+
+pub fn getgid() gid_t {
+    return unsafe blk: {
+        break :blk @truncate(syscall0(.getgid));
+    };
+}
+
+pub fn kill(pid: pid_t, sig: SIG) usize {
+    return unsafe blk: {
+        break :blk syscall2(.kill, @as(u32, @bitCast(pid)), @backingInt(sig));
+    };
+}
+
+/// Ends the calling thread.
+pub fn exit(status: i32) noreturn {
+    unsafe {
+        _ = syscall1(.exit, @as(u32, @bitCast(status)));
+    }
+    @trap();
+}
+
+/// Ends every thread of the process.
+pub fn exit_group(status: i32) noreturn {
+    unsafe {
+        _ = syscall1(.exit_group, @as(u32, @bitCast(status)));
+    }
+    @trap();
+}
+
+/// Creates a child process. Returns `0` in the child and the child's pid in the parent (or an error number).
+/// Zig has a `fork` that does not exist on aarch64; there it is `clone` with `SIGCHLD`.
+pub fn fork() usize {
+    return unsafe blk: {
+        if (native_arch == .x86_64) {
+            break :blk syscall0(.fork);
+        } else {
+            break :blk syscall5(.clone, @backingInt(SIG.CHLD), 0, 0, 0, 0);
+        }
+    };
+}
+
+pub unsafe fn execve(path: [*:0]raw const u8, argv: [*:null]raw const ?[*:0]raw const u8, envp: [*:null]raw const ?[*:0]raw const u8) usize {
+    return syscall3(.execve, @intFromPtr(path), @intFromPtr(argv), @intFromPtr(envp));
+}
+
+pub unsafe fn wait4(pid: pid_t, status: ?*raw u32, flags: u32, usage: ?*raw rusage) usize {
+    return syscall4(.wait4, @as(u32, @bitCast(pid)), @intFromPtr(status), flags, @intFromPtr(usage));
+}
+
+pub unsafe fn waitpid(pid: pid_t, status: *raw u32, flags: u32) usize {
+    return wait4(pid, status, flags, null);
+}
+
+pub unsafe fn uname(uts: *raw utsname) usize {
+    return syscall1(.uname, @intFromPtr(uts));
+}
+
+pub unsafe fn getrusage(who: i32, usage: *raw rusage) usize {
+    return syscall2(.getrusage, @as(u32, @bitCast(who)), @intFromPtr(usage));
+}
+
+/// Flags of `memfd_create`.
+pub const MFD = struct {
+    pub const CLOEXEC = 0x0001;
+    pub const ALLOW_SEALING = 0x0002;
+};
+
+/// An anonymous file that lives in memory; `name` is only a label (it shows in `/proc/self/fd`).
+pub unsafe fn memfd_create(name: [*:0]raw const u8, flags: u32) usize {
+    return syscall2(.memfd_create, @intFromPtr(name), flags);
+}
+
+/// One descriptor of `ppoll`.
+pub const pollfd = extern struct {
+    fd: fd_t,
+    events: i16,
+    revents: i16,
+};
+
+/// The event bits of `pollfd`.
+pub const POLL = struct {
+    pub const IN = 0x001;
+    pub const PRI = 0x002;
+    pub const OUT = 0x004;
+    pub const ERR = 0x008;
+    pub const HUP = 0x010;
+    pub const NVAL = 0x020;
+};
+
+/// Waits for an event on one of the `n` descriptors at `fds`, for at most `timeout` (forever if null).
+/// `mask` is the signal mask to use meanwhile (null: the current one), `sigsetsize` the size of that set in
+/// bytes (8). Returns the number of descriptors with events.
+pub unsafe fn ppoll(fds: [*]raw pollfd, n: usize, timeout: ?*raw const timespec, mask: ?*raw const u64, sigsetsize: usize) usize {
+    return syscall5(.ppoll, @intFromPtr(fds), n, @intFromPtr(timeout), @intFromPtr(mask), sigsetsize);
+}
+
+// ---- tests -----------------------------------------------------------------------------------------------
+//
+// The tests make real system calls. Files and directories go under `/tmp`, in a name made of the process
+// id and the monotonic clock, and are removed again.
+
+const testing = std.testing;
+const tmp = @import("tmp.gig");
+
+unsafe fn cpath(name: []u8) [*:0]raw const u8 {
+    return @ptrCast(name.ptr);
+}
+
+fn expectOk(rc: usize) !void {
+    if (errno(rc) != .SUCCESS) {
+        std.debug.writeStderr("system call failed: ");
+        std.debug.writeStderr(@tagName(errno(rc)));
+        std.debug.writeStderr("\n");
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "errno decoding" {
+    try testing.expect(errno(0) == .SUCCESS);
+    try testing.expect(errno(5) == .SUCCESS);
+    try testing.expect(errno(@as(usize, @bitCast(@as(isize, -2)))) == .NOENT);
+    try testing.expect(errno(@as(usize, @bitCast(@as(isize, -22)))) == .INVAL);
+    try testing.expect(errno(@as(usize, @bitCast(@as(isize, -4095)))) != .SUCCESS);
+    try testing.expect(errno(@as(usize, @bitCast(@as(isize, -4096)))) == .SUCCESS);
+    try testing.expectEqual(@as(u16, 13), @backingInt(E.ACCES));
+    try testing.expectEqual(@as(u16, 38), @backingInt(E.NOSYS));
+}
+
+test "system call numbers" {
+    if (native_arch == .x86_64) {
+        try testing.expectEqual(@as(usize, 0), @backingInt(SYS.read));
+        try testing.expectEqual(@as(usize, 1), @backingInt(SYS.write));
+        try testing.expectEqual(@as(usize, 231), @backingInt(SYS.exit_group));
+        try testing.expectEqual(@as(usize, 257), @backingInt(SYS.openat));
+    } else {
+        try testing.expectEqual(@as(usize, 63), @backingInt(SYS.read));
+        try testing.expectEqual(@as(usize, 64), @backingInt(SYS.write));
+        try testing.expectEqual(@as(usize, 94), @backingInt(SYS.exit_group));
+        try testing.expectEqual(@as(usize, 56), @backingInt(SYS.openat));
+    }
+}
+
+test "flags have the kernel's bit layout" {
+    try testing.expectEqual(@as(u32, 0o2), @as(u32, @bitCast(O{ .ACCMODE = .RDWR })));
+    try testing.expectEqual(@as(u32, 0o100), @as(u32, @bitCast(O{ .CREAT = true })));
+    try testing.expectEqual(@as(u32, 0o2000000), @as(u32, @bitCast(O{ .CLOEXEC = true })));
+    try testing.expectEqual(@as(u32, 0o200000), @as(u32, @bitCast(O{ .DIRECTORY = true })));
+    try testing.expectEqual(@as(u32, 0o4000), @as(u32, @bitCast(O{ .NONBLOCK = true })));
+    try testing.expectEqual(@as(u32, 0x22), @as(u32, @bitCast(MAP{ .TYPE = .PRIVATE, .ANONYMOUS = true })));
+    try testing.expectEqual(@as(u32, 3), @as(u32, @bitCast(PROT{ .READ = true, .WRITE = true })));
+    try testing.expectEqual(@as(u32, 0x7ff), @as(u32, @bitCast(STATX.BASIC_STATS)));
+    try testing.expect(S.ISDIR(S.IFDIR | 0o755));
+    try testing.expect(!S.ISREG(S.IFDIR | 0o755));
+    try testing.expect(S.ISLNK(S.IFLNK));
+    try testing.expectEqual(@as(usize, 16), @sizeOf(timespec));
+}
+
+test "getpid, gettid and getppid" {
+    try testing.expect(getpid() > 0);
+    try testing.expect(getppid() > 0);
+    // The main thread's id is the process id.
+    try testing.expectEqual(getpid(), gettid());
+}
+
+test "write to a pipe and read it back" {
+    const cell = Scratch([2]fd_t).zeroed();
+    unsafe {
+        const fds = cell.ptr();
+        try expectOk(pipe2(fds, .{ .CLOEXEC = true }));
+        const read_end = fds[0];
+        const write_end = fds[1];
+        try testing.expect(read_end != write_end);
+
+        const message: []u8 = "through the pipe";
+        try testing.expectEqual(message.len, write(write_end, @ptrCast(message.ptr), message.len));
+
+        const buf = ByteScratch(64).zeroed();
+        const out = buf.ptr();
+        const n = read(read_end, out, 64);
+        try testing.expectEqual(message.len, n);
+        try testing.expectEqualStrings(message, @as([*]raw const u8, out)[0..n]);
+
+        // Nothing left: with the write end closed, a read reports end of file.
+        try expectOk(close(write_end));
+        try testing.expectEqual(@as(usize, 0), read(read_end, out, 64));
+        try expectOk(close(read_end));
+        // A closed descriptor is a bad descriptor.
+        try testing.expect(errno(close(read_end)) == .BADF);
+    }
+}
+
+test "the clock is monotonic and the real-time clock is after 2020" {
+    const first = Scratch(timespec).zeroed();
+    const second = Scratch(timespec).zeroed();
+    const real = Scratch(timespec).zeroed();
+    unsafe {
+        try expectOk(clock_gettime(.MONOTONIC, first.ptr()));
+        try expectOk(clock_gettime(.MONOTONIC, second.ptr()));
+        const a = first.ptr().*;
+        const b = second.ptr().*;
+        try testing.expect(b.sec > a.sec or (b.sec == a.sec and b.nsec >= a.nsec));
+        try testing.expect(a.nsec >= 0 and a.nsec < 1_000_000_000);
+
+        try expectOk(clock_gettime(.REALTIME, real.ptr()));
+        try testing.expect(real.ptr().sec > 1_577_836_800);
+        try expectOk(clock_getres(.MONOTONIC, first.ptr()));
+        try testing.expectEqual(@as(i64, 0), first.ptr().sec);
+    }
+}
+
+test "nanosleep sleeps at least as long as asked" {
+    const before = Scratch(timespec).zeroed();
+    const after = Scratch(timespec).zeroed();
+    const request = Scratch(timespec).zeroed();
+    unsafe {
+        try expectOk(clock_gettime(.MONOTONIC, before.ptr()));
+        request.ptr().* = .{ .sec = 0, .nsec = 20_000_000 };
+        try expectOk(nanosleep(request.ptr(), null));
+        try expectOk(clock_gettime(.MONOTONIC, after.ptr()));
+        const a = before.ptr().*;
+        const b = after.ptr().*;
+        const elapsed = (b.sec - a.sec) * 1_000_000_000 + (b.nsec - a.nsec);
+        try testing.expect(elapsed >= 20_000_000);
+    }
+}
+
+test "create, stat, rename and unlink a file; make and remove a directory" {
+    const dir = try tmp.uniqueName(testing.allocator, "dir");
+    const dir_path = unsafe blk: {
+        break :blk cpath(dir.asSlice());
+    };
+    unsafe {
+        try expectOk(mkdir(dir_path, 0o755));
+    }
+
+    // `<dir>/f` is the file; `<dir>/g` what it is renamed to.
+    const file = try tmp.childName(testing.allocator, dir.asSlice(), "f");
+    const moved = try tmp.childName(testing.allocator, dir.asSlice(), "g");
+    unsafe {
+        const fd_rc = open(@ptrCast(file.ptr), .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o644);
+        try expectOk(fd_rc);
+        const fd: fd_t = @intCast(fd_rc);
+
+        const text: []u8 = "hello, file";
+        try testing.expectEqual(text.len, write(fd, @ptrCast(text.ptr), text.len));
+        try expectOk(fsync(fd));
+
+        // fstat (the kernel's `struct stat`) and statx (the other interface) agree.
+        const st = Scratch(Stat).zeroed();
+        try expectOk(fstat(fd, st.ptr()));
+        try testing.expectEqual(@as(i64, 11), st.ptr().size);
+        try testing.expect(S.ISREG(st.ptr().mode));
+        try testing.expectEqual(@as(u32, 0o644), st.ptr().mode & 0o7777 & ~umaskNow());
+        const sx = Scratch(Statx).zeroed();
+        try expectOk(statx(fd, @ptrCast("".ptr), AT.EMPTY_PATH, STATX.BASIC_STATS, sx.ptr()));
+        try testing.expectEqual(@as(u64, 11), sx.ptr().size);
+        try testing.expectEqual(st.ptr().ino, sx.ptr().ino);
+        try testing.expect(S.ISREG(sx.ptr().mode));
+        try testing.expectEqual(st.ptr().atim.sec, sx.ptr().atime.sec);
+
+        // lseek, pread, pwrite
+        try testing.expectEqual(@as(usize, 0), lseek(fd, 0, SEEK.SET));
+        const buf = ByteScratch(32).zeroed();
+        try testing.expectEqual(@as(usize, 4), pread(fd, buf.ptr(), 5, 7));
+        try testing.expectEqualStrings("file", @as([*]raw const u8, buf.ptr())[0..4]);
+        try testing.expectEqual(@as(usize, 3), pwrite(fd, @ptrCast("XYZ".ptr), 3, 1));
+        try testing.expectEqual(@as(usize, 11), lseek(fd, 0, SEEK.END));
+        try testing.expectEqual(@as(usize, 4), lseek(fd, 4, SEEK.SET));
+        try testing.expectEqual(@as(usize, 7), read(fd, buf.ptr(), 32));
+        try testing.expectEqualStrings("o, file", @as([*]raw const u8, buf.ptr())[0..7]);
+        try testing.expectEqual(@as(usize, 1), pread(fd, buf.ptr(), 1, 1));
+        try testing.expectEqual(@as(u8, 'X'), buf.ptr()[0]);
+
+        // ftruncate
+        try expectOk(ftruncate(fd, 4));
+        try expectOk(fstat(fd, st.ptr()));
+        try testing.expectEqual(@as(i64, 4), st.ptr().size);
+        try expectOk(close(fd));
+
+        // stat by path, access, rename, and the file is gone under its old name
+        try expectOk(stat(@ptrCast(file.ptr), st.ptr()));
+        try testing.expectEqual(@as(i64, 4), st.ptr().size);
+        try expectOk(access(@ptrCast(file.ptr), R_OK));
+        try expectOk(rename(@ptrCast(file.ptr), @ptrCast(moved.ptr)));
+        try testing.expect(errno(stat(@ptrCast(file.ptr), st.ptr())) == .NOENT);
+        try expectOk(stat(@ptrCast(moved.ptr), st.ptr()));
+
+        // The directory lists the file (getdents64 on a descriptor opened with DIRECTORY).
+        const dfd_rc = open(dir_path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+        try expectOk(dfd_rc);
+        const dfd: fd_t = @intCast(dfd_rc);
+        const entries = ByteScratch(1024).zeroed();
+        const got = getdents64(dfd, entries.ptr(), 1024);
+        try testing.expect(errno(got) == .SUCCESS and got > 0);
+        try testing.expect(containsName(entries.ptr(), got, "g"));
+        try testing.expect(containsName(entries.ptr(), got, "."));
+        try testing.expect(!containsName(entries.ptr(), got, "f"));
+        try expectOk(close(dfd));
+
+        // openat relative to the directory, and unlinkat
+        const dfd2_rc = open(dir_path, .{ .DIRECTORY = true }, 0);
+        try expectOk(dfd2_rc);
+        const dfd2: fd_t = @intCast(dfd2_rc);
+        const fd3 = openat(dfd2, @ptrCast("g".ptr), .{}, 0);
+        try expectOk(fd3);
+        try expectOk(close(@intCast(fd3)));
+        try expectOk(unlinkat(dfd2, @ptrCast("g".ptr), 0));
+        try testing.expect(errno(openat(dfd2, @ptrCast("g".ptr), .{}, 0)) == .NOENT);
+        try expectOk(close(dfd2));
+
+        // The directory cannot be removed as a file, and can be removed as a directory.
+        try testing.expect(errno(unlink(dir_path)) == .ISDIR);
+        try expectOk(rmdir(dir_path));
+        try testing.expect(errno(stat(dir_path, st.ptr())) == .NOENT);
+        try testing.expect(errno(mkdir(@ptrCast("/proc/gig-no-such".ptr), 0o755)) != .SUCCESS);
+    }
+    testing.allocator.free(u8, move file);
+    testing.allocator.free(u8, move moved);
+    testing.allocator.free(u8, move dir);
+}
+
+fn umaskNow() u32 {
+    const old = umask(0o022);
+    _ = umask(old);
+    return old;
+}
+
+/// Whether the `getdents64` records in `buf[0..len]` contain an entry called `name`.
+unsafe fn containsName(buf: [*]raw u8, len: usize, name: []u8) bool {
+    return containsFrom(buf, len, 0, name);
+}
+
+unsafe fn containsFrom(buf: [*]raw u8, len: usize, at: usize, name: []u8) bool {
+    if (at >= len) return false;
+    const reclen: usize = @as(usize, buf[at + 16]) | (@as(usize, buf[at + 17]) << 8);
+    if (nameEquals(buf, at + dirent64.name_offset, name)) return true;
+    tail return containsFrom(buf, len, at + reclen, name);
+}
+
+unsafe fn nameEquals(buf: [*]raw u8, start: usize, name: []u8) bool {
+    for (name, 0..) |b, i| {
+        if (buf[start + i] != b) return false;
+    }
+    return buf[start + name.len] == 0;
+}

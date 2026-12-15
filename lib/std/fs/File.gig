@@ -1,0 +1,389 @@
+//! An open file (or pipe, socket, terminal: any file descriptor).
+//!
+//! `File` owns the descriptor and must be closed: it is a `must_consume` type, so the compiler rejects code
+//! that lets one go without `close` (usually `defer file.close();`, as in Zig). The operations are on
+//! `File.Unowned`, a plain copy of the descriptor that is never closed through; every `File` method with a
+//! `&File` receiver is the one of the same name on its `Unowned` (`file.unowned()`), and `stdin()`,
+//! `stdout()` and `stderr()` are `Unowned`.
+//!
+//! Deviations from Zig, forced by the language:
+//!
+//! * Reading into a caller's buffer (`file.read(buf)`, `file.readAll(buf)`) needs a mutable slice, which
+//!   Gig does not have: `readAlloc` and `readToEndAlloc` return the bytes read as an owned slice
+//!   (`allocator.free(u8, move bytes)`).
+//! * `Stat` times are nanoseconds since the epoch as `i128`, as in Zig; building them uses a 128-bit
+//!   multiplication, which works; there is no 128-bit division in the compiler's runtime yet.
+//! * File locks (`OpenFlags.lock`, `CreateFlags.lock`) are not supported, and neither are the readers and
+//!   writers of `std.Io` (they do not exist yet).
+
+const std = @import("../std.gig");
+const builtin = @import("builtin");
+const posix = std.posix;
+const linux = std.os.linux;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+const File = @This();
+
+/// The file descriptor.
+handle: posix.fd_t,
+
+pub const must_consume = true;
+
+pub const Handle = posix.fd_t;
+pub const Mode = posix.mode_t;
+pub const INode = posix.ino_t;
+pub const Uid = posix.uid_t;
+pub const Gid = posix.gid_t;
+
+/// The permissions a file is created with when nothing else is asked for (before the umask).
+pub const default_mode: Mode = 0o666;
+
+pub const Kind = enum {
+    block_device,
+    character_device,
+    directory,
+    named_pipe,
+    sym_link,
+    file,
+    unix_domain_socket,
+    whiteout,
+    door,
+    event_port,
+    unknown,
+};
+
+pub const OpenMode = enum {
+    read_only,
+    write_only,
+    read_write,
+};
+
+pub const OpenFlags = struct {
+    mode: OpenMode = .read_only,
+
+    /// Open the file with the `NOCTTY` flag unset: it may become the controlling terminal of the process.
+    allow_ctty: bool = false,
+
+    pub fn isRead(self: OpenFlags) bool {
+        return self.mode != .write_only;
+    }
+
+    pub fn isWrite(self: OpenFlags) bool {
+        return self.mode != .read_only;
+    }
+};
+
+pub const CreateFlags = struct {
+    /// Whether the file is also opened for reading.
+    read: bool = false,
+
+    /// If the file already exists, truncate it to zero length.
+    truncate: bool = true,
+
+    /// Fail with `error.PathAlreadyExists` when the file already exists.
+    exclusive: bool = false,
+
+    /// The permissions of a new file, before the umask.
+    mode: Mode = default_mode,
+};
+
+pub const OpenError = posix.OpenError;
+pub const ReadError = posix.ReadError;
+pub const PReadError = posix.PReadError;
+pub const WriteError = posix.WriteError;
+pub const PWriteError = posix.PWriteError;
+pub const SeekError = posix.SeekError;
+pub const SyncError = posix.SyncError;
+pub const StatError = posix.FStatError;
+pub const GetEndPosError = StatError;
+pub const GetSeekPosError = posix.SeekError || StatError;
+pub const SetEndPosError = posix.FTruncateError;
+pub const ChmodError = error{
+    AccessDenied,
+    PermissionDenied,
+    InputOutput,
+    SymLinkLoop,
+    FileNotFound,
+    SystemResources,
+    ReadOnlyFileSystem,
+} || posix.UnexpectedError;
+
+/// Metadata about a file. Zig has `atime`, `mtime` and `ctime` in nanoseconds since the epoch.
+pub const Stat = struct {
+    /// A number that the system uses to point to the file metadata. This
+    /// number is not guaranteed to be unique across time, as some file
+    /// systems may reuse an inode after its file has been deleted. Some
+    /// systems may change the inode of a file over time.
+    inode: INode,
+    /// This is available on POSIX systems and is always 0 otherwise.
+    size: u64,
+    /// This is available on POSIX systems and is always 0 otherwise.
+    mode: Mode,
+    kind: Kind,
+
+    /// Last access time in nanoseconds, relative to UTC 1970-01-01.
+    atime: i128,
+    /// Last modification time in nanoseconds, relative to UTC 1970-01-01.
+    mtime: i128,
+    /// Last status/metadata change time in nanoseconds, relative to UTC 1970-01-01.
+    ctime: i128,
+
+    /// From the kernel's `struct stat`.
+    pub fn fromPosix(st: posix.Stat) Stat {
+        return .{
+            .inode = st.ino,
+            .size = @intCast(st.size),
+            .mode = st.mode,
+            .kind = kindOfMode(st.mode),
+            .atime = nanos(st.atim),
+            .mtime = nanos(st.mtim),
+            .ctime = nanos(st.ctim),
+        };
+    }
+};
+
+fn nanos(ts: posix.timespec) i128 {
+    return @as(i128, ts.sec) * std.time.ns_per_s + ts.nsec;
+}
+
+/// The kind of file a `mode` (the `mode` of a `Stat`) describes.
+pub fn kindOfMode(mode: Mode) Kind {
+    return switch (mode & posix.S.IFMT) {
+        posix.S.IFBLK => .block_device,
+        posix.S.IFCHR => .character_device,
+        posix.S.IFDIR => .directory,
+        posix.S.IFIFO => .named_pipe,
+        posix.S.IFLNK => .sym_link,
+        posix.S.IFREG => .file,
+        posix.S.IFSOCK => .unix_domain_socket,
+        else => .unknown,
+    };
+}
+
+/// The flags `open` takes for `flags`.
+pub fn openFlagsOf(flags: OpenFlags) posix.O {
+    return .{
+        .ACCMODE = switch (flags.mode) {
+            .read_only => .RDONLY,
+            .write_only => .WRONLY,
+            .read_write => .RDWR,
+        },
+        .NOCTTY = !flags.allow_ctty,
+        .CLOEXEC = true,
+    };
+}
+
+/// The flags `open` takes for creating a file as `flags` says.
+pub fn createFlagsOf(flags: CreateFlags) posix.O {
+    return .{
+        .ACCMODE = if (flags.read) .RDWR else .WRONLY,
+        .CREAT = true,
+        .TRUNC = flags.truncate,
+        .EXCL = flags.exclusive,
+        .NOCTTY = true,
+        .CLOEXEC = true,
+    };
+}
+
+/// Closes the file descriptor. This is the only way to give a `File` up.
+pub fn close(self: unique File) void {
+    posix.close(self.handle);
+    unsafe {
+        std.mem.forget(move self);
+    }
+}
+
+/// Takes ownership of an open file descriptor.
+pub fn fromHandle(handle: Handle) unique File {
+    return .{ .handle = handle };
+}
+
+/// A copy of the descriptor that does not own it: for use while `self` is open.
+pub fn unowned(self: &File) Unowned {
+    return .{ .handle = self.handle };
+}
+
+/// The standard input of the process.
+pub fn stdin() Unowned {
+    return .{ .handle = posix.STDIN_FILENO };
+}
+
+/// The standard output of the process.
+pub fn stdout() Unowned {
+    return .{ .handle = posix.STDOUT_FILENO };
+}
+
+/// The standard error of the process.
+pub fn stderr() Unowned {
+    return .{ .handle = posix.STDERR_FILENO };
+}
+
+pub fn stat(self: &File) StatError!Stat {
+    return self.unowned().stat();
+}
+
+pub fn getEndPos(self: &File) GetEndPosError!u64 {
+    return self.unowned().getEndPos();
+}
+
+pub fn getPos(self: &File) GetSeekPosError!u64 {
+    return self.unowned().getPos();
+}
+
+pub fn seekTo(self: &File, offset: u64) SeekError!void {
+    return self.unowned().seekTo(offset);
+}
+
+pub fn seekBy(self: &File, offset: i64) SeekError!void {
+    return self.unowned().seekBy(offset);
+}
+
+pub fn seekFromEnd(self: &File, offset: i64) SeekError!void {
+    return self.unowned().seekFromEnd(offset);
+}
+
+pub fn setEndPos(self: &File, length: u64) SetEndPosError!void {
+    return self.unowned().setEndPos(length);
+}
+
+pub fn sync(self: &File) SyncError!void {
+    return self.unowned().sync();
+}
+
+pub fn chmod(self: &File, new_mode: Mode) ChmodError!void {
+    return self.unowned().chmod(new_mode);
+}
+
+pub fn write(self: &File, bytes: []u8) WriteError!usize {
+    return self.unowned().write(bytes);
+}
+
+pub fn writeAll(self: &File, bytes: []u8) WriteError!void {
+    return self.unowned().writeAll(bytes);
+}
+
+pub fn pwrite(self: &File, bytes: []u8, offset: u64) PWriteError!usize {
+    return self.unowned().pwrite(bytes, offset);
+}
+
+pub fn pwriteAll(self: &File, bytes: []u8, offset: u64) PWriteError!void {
+    return self.unowned().pwriteAll(bytes, offset);
+}
+
+pub fn readAlloc(self: &File, allocator: Allocator, max_len: usize) (ReadError || Allocator.Error)!unique OwnedSlice(u8) {
+    return self.unowned().readAlloc(allocator, max_len);
+}
+
+pub fn preadAlloc(self: &File, allocator: Allocator, max_len: usize, offset: u64) (PReadError || Allocator.Error)!unique OwnedSlice(u8) {
+    return self.unowned().preadAlloc(allocator, max_len, offset);
+}
+
+pub fn readToEndAlloc(self: &File, allocator: Allocator, max_bytes: usize) (ReadError || Allocator.Error || error{FileTooBig})!unique OwnedSlice(u8) {
+    return self.unowned().readToEndAlloc(allocator, max_bytes);
+}
+
+/// A file descriptor that is not owned by this value: the operations of `File`. Nothing here closes it.
+pub const Unowned = struct {
+    handle: Handle,
+
+    /// Returns the size of the file.
+    pub fn getEndPos(self: Unowned) GetEndPosError!u64 {
+        return (try self.stat()).size;
+    }
+
+    pub fn stat(self: Unowned) StatError!Stat {
+        return Stat.fromPosix(try posix.fstat(self.handle));
+    }
+
+    /// Returns the current position of the file offset.
+    pub fn getPos(self: Unowned) GetSeekPosError!u64 {
+        return posix.lseek_CUR_get(self.handle);
+    }
+
+    /// Sets the file offset (from the start).
+    pub fn seekTo(self: Unowned, offset: u64) SeekError!void {
+        return posix.lseek_SET(self.handle, offset);
+    }
+
+    /// Moves the file offset by `offset` bytes (backwards if negative).
+    pub fn seekBy(self: Unowned, offset: i64) SeekError!void {
+        return posix.lseek_CUR(self.handle, offset);
+    }
+
+    /// Sets the file offset relative to the end of the file.
+    pub fn seekFromEnd(self: Unowned, offset: i64) SeekError!void {
+        return posix.lseek_END(self.handle, offset);
+    }
+
+    /// Shrinks or grows the file to `length` bytes; new bytes are zero.
+    pub fn setEndPos(self: Unowned, length: u64) SetEndPosError!void {
+        return posix.ftruncate(self.handle, length);
+    }
+
+    /// Blocks until all data of the file reached the disk (`fsync`).
+    pub fn sync(self: Unowned) SyncError!void {
+        return posix.fsync(self.handle);
+    }
+
+    /// Changes the permission bits.
+    pub fn chmod(self: Unowned, new_mode: Mode) ChmodError!void {
+        const rc = linux.fchmod(self.handle, new_mode);
+        switch (posix.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => tail return self.chmod(new_mode),
+            .BADF => unreachable,
+            .FAULT => unreachable,
+            .INVAL => unreachable,
+            .ACCES => return error.AccessDenied,
+            .IO => return error.InputOutput,
+            .LOOP => return error.SymLinkLoop,
+            .NOENT => return error.FileNotFound,
+            .NOMEM => return error.SystemResources,
+            .PERM => return error.PermissionDenied,
+            .ROFS => return error.ReadOnlyFileSystem,
+            else => |err| return posix.unexpectedErrno(err),
+        }
+    }
+
+    /// Writes `bytes` at the file offset, which moves; returns how many bytes were written.
+    pub fn write(self: Unowned, bytes: []u8) WriteError!usize {
+        return posix.write(self.handle, bytes);
+    }
+
+    /// Writes all of `bytes`.
+    pub fn writeAll(self: Unowned, bytes: []u8) WriteError!void {
+        return posix.writeAll(self.handle, bytes);
+    }
+
+    /// Writes `bytes` at `offset`; the file offset does not change.
+    pub fn pwrite(self: Unowned, bytes: []u8, offset: u64) PWriteError!usize {
+        return posix.pwrite(self.handle, bytes, offset);
+    }
+
+    /// Writes all of `bytes` at `offset`; the file offset does not change.
+    pub fn pwriteAll(self: Unowned, bytes: []u8, offset: u64) PWriteError!void {
+        if (bytes.len == 0) return;
+        const n = try posix.pwrite(self.handle, bytes, offset);
+        tail return self.pwriteAll(bytes[n..], offset + n);
+    }
+
+    /// Reads at most `max_len` bytes at the file offset (one `read` call): fewer than that is normal, and none
+    /// means the end of the file. The caller owns the result.
+    pub fn readAlloc(self: Unowned, allocator: Allocator, max_len: usize) (ReadError || Allocator.Error)!unique OwnedSlice(u8) {
+        return posix.readAlloc(allocator, self.handle, max_len);
+    }
+
+    /// Reads at most `max_len` bytes at `offset`; the file offset does not change.
+    pub fn preadAlloc(self: Unowned, allocator: Allocator, max_len: usize, offset: u64) (PReadError || Allocator.Error)!unique OwnedSlice(u8) {
+        return posix.preadAlloc(allocator, self.handle, max_len, offset);
+    }
+
+    /// Reads from the file offset to the end of the file. Fails with `error.FileTooBig` if that is more than
+    /// `max_bytes`. The caller owns the result.
+    pub fn readToEndAlloc(self: Unowned, allocator: Allocator, max_bytes: usize) (ReadError || Allocator.Error || error{FileTooBig})!unique OwnedSlice(u8) {
+        return posix.readToEndAlloc(allocator, self.handle, max_bytes) catch |err| switch (err) {
+            error.StreamTooLong => error.FileTooBig,
+            else => |e| e,
+        };
+    }
+};
