@@ -1556,12 +1556,17 @@ pub const TaskHeader = struct {
     /// Next task spawned in the same scope, oldest first.
     next: ?*raw TaskHeader,
     owner: *raw Scope,
-    /// 0 = pending (never started), 1 = finished.
+    /// 0 = pending (never started), 1 = started (running or suspended), 2 = finished.
     state: u32,
     /// Cancellation may skip this task while it is still pending: it owns nothing that needs cleanup.
     skippable: bool,
     map_base: usize,
     map_len: usize,
+    /// The task's fiber stack, mapped when the task first starts (0 until then).
+    stack_base: usize,
+    stack_len: usize,
+    /// Where the task continues when it is resumed.
+    ctx: std.Io.fiber.Context,
     /// Runs the task's function to completion and stores its result.
     run: &fn (*raw TaskHeader) void,
     /// Where the result lives inside the block.
@@ -1573,16 +1578,20 @@ pub const TaskRef = struct {
     task: *raw TaskHeader,
 };
 
+/// Error returned by `checkCancel` once the scope a task belongs to has been canceled.
+pub const Canceled = error{Canceled};
+
 /// The affine handle returned by `spawn f(args)`; `join task` evaluates to the function's result.
 pub fn Task(comptime R: type) type {
     return struct {
         header: unique TaskRef,
 
-        /// Runs the task now if it has not started yet, then hands out its result and releases the block.
+        /// Runs the task (letting its siblings run whenever it suspends) until it has finished, then hands out
+        /// its result and releases the block.
         pub fn @"join"(self: unique @This()) R {
             return unsafe blk: {
                 const task = self.header.task;
-                if (task.state == 0) task.run(task);
+                Scope.joinLoop(task.owner, task);
                 const result_ptr: *raw R = @ptrCast(@alignCast(task.result));
                 const result = result_ptr.*;
                 Scope.unlink(task.owner, task);
@@ -1593,23 +1602,60 @@ pub fn Task(comptime R: type) type {
     };
 }
 
-/// Runtime of one `scope { ... }` block: the list of its not yet joined tasks.
+/// Suspends the running task and lets its scope run other tasks; it continues later. Outside a task this is a
+/// no-op, so library code can call it freely.
+pub fn yieldNow() void {
+    Scope.suspendCurrent();
+}
+
+/// Whether the scope of the running task (or of a task enclosing it) has been canceled. False outside a task.
+pub fn isCanceled() bool {
+    return Scope.isCanceled();
+}
+
+/// Cancellation checkpoint: fails with `error.Canceled` once the running task's scope has been canceled.
+pub fn checkCancel() Canceled!void {
+    if (Scope.isCanceled()) return error.Canceled;
+}
+
+/// Runtime of one `scope { ... }` block: the list of its not yet joined tasks and the scheduler that runs them.
 ///
-/// Scheduling is cooperative and single-threaded. `spawn` only queues a task and returns; a task starts when
-/// the parent `join`s it or when the scope is left. On a normal exit every remaining task runs to completion
-/// (oldest first); on an error exit the scope is canceled first and the tasks that never started and own
-/// nothing needing cleanup are skipped. Either way no task outlives the scope. Tasks cannot suspend yet, so a
-/// task that has started always runs to completion before control returns to its parent.
+/// Scheduling is cooperative and single-threaded. `spawn` only queues a task and returns; a task starts, on a
+/// stack of its own, when the parent `join`s it or when the scope is left. A started task runs until it
+/// finishes or calls `yieldNow`; whenever the parent blocks in `join` while its task is suspended, the other
+/// tasks of the scope take turns (oldest first) until the awaited task has finished.
+///
+/// On a normal exit every remaining task runs to completion. On an error exit the scope is canceled first:
+/// tasks that never started and own nothing needing cleanup are skipped, and the others see
+/// `error.Canceled` at their next `checkCancel` (also when it is a scope enclosing their own that was
+/// canceled). Either way no task outlives the scope.
 pub const Scope = struct {
     head: ?*raw TaskHeader,
     last: ?*raw TaskHeader,
     canceled: bool,
+    /// The task whose code created this scope (null on the main flow): cancellation reaches through it.
+    enclosing: ?*raw TaskHeader,
+    /// Where the code that drives this scope's tasks continues when a task yields or finishes.
+    driver: std.Io.fiber.Context,
+
+    const fiber = std.Io.fiber;
+    const page: usize = 4096;
+    const stack_bytes: usize = 1024 * 1024;
 
     pub fn init() Scope {
-        return .{ .head = null, .last = null, .canceled = false };
+        return unsafe blk: {
+            break :blk .{
+                .head = null,
+                .last = null,
+                .canceled = false,
+                .enclosing = currentTask(),
+                .driver = .{ .sp = 0, .fp = 0, .pc = 0 },
+            };
+        };
     }
 
-    /// Requests cancellation: pending skippable tasks will not be started.
+    /// Requests cancellation: pending skippable tasks will not be started, running ones see it at their
+    /// next `checkCancel`.
     pub fn cancel(self: *raw Scope) void {
         unsafe {
             self.canceled = true;
@@ -1619,7 +1665,9 @@ pub const Scope = struct {
     /// Finishes the scope: every task still queued is run (or skipped if canceled) and released.
     pub fn drain(self: *raw Scope) void {
         unsafe {
-            drainLoop(self);
+            if (self.canceled) skipPending(self.head);
+            runRounds(self);
+            releaseAll(self);
         }
     }
 
@@ -1640,6 +1688,9 @@ pub const Scope = struct {
                 .skippable = skippable,
                 .map_base = addr,
                 .map_len = map_len,
+                .stack_base = 0,
+                .stack_len = 0,
+                .ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
                 .run = &Runner(f, B).run,
                 .result = &task_block.result,
             };
@@ -1654,12 +1705,167 @@ pub const Scope = struct {
         };
     }
 
-    unsafe fn drainLoop(self: *raw Scope) void {
+    // ---- the process-wide "which task is running" slot -------------------------------------------------
+    //
+    // Gig has no mutable globals, so the running task is recorded in one page that is mapped, once, at a
+    // fixed address that nothing else should occupy.
+
+    const slot_addr: usize = 0x6f60_0000_0000;
+    const slot_magic: u64 = 0x4749_4753_4c4f_5421;
+
+    const Slot = struct {
+        magic: u64,
+        current: ?*raw TaskHeader,
+    };
+
+    unsafe fn slot() *raw Slot {
+        const result = mapFixedNoReplace(slot_addr, page);
+        const ptr: *raw Slot = @ptrFromInt(slot_addr);
+        if (result == slot_addr) {
+            ptr.magic = slot_magic;
+            ptr.current = null;
+        } else if (result != @as(usize, @bitCast(@as(isize, -17))) or ptr.magic != slot_magic) {
+            // Not "already ours": the address is taken by something else, or the kernel ignores
+            // MAP_FIXED_NOREPLACE.
+            @trap();
+        }
+        return ptr;
+    }
+
+    unsafe fn currentTask() ?*raw TaskHeader {
+        return slot().current;
+    }
+
+    // ---- suspension and cancellation points ------------------------------------------------------------
+
+    fn suspendCurrent() void {
+        unsafe {
+            const task = currentTask() orelse return;
+            const sw: fiber.Switch = .{ .old = &task.ctx, .new = &task.owner.driver };
+            _ = fiber.contextSwitch(@ptrCast(&sw));
+        }
+    }
+
+    fn isCanceled() bool {
+        return unsafe blk: {
+            const task = currentTask() orelse break :blk false;
+            break :blk taskCanceled(task);
+        };
+    }
+
+    unsafe fn taskCanceled(task: *raw TaskHeader) bool {
+        if (task.owner.canceled) return true;
+        const outer = task.owner.enclosing orelse return false;
+        tail return taskCanceled(outer);
+    }
+
+    // ---- scheduling ------------------------------------------------------------------------------------
+
+    /// Runs `task` for one turn: until it yields or finishes. Starts it on a fresh stack if it never ran.
+    unsafe fn resumeTask(self: *raw Scope, task: *raw TaskHeader) void {
+        const sl = slot();
+        const previous = sl.current;
+        if (task.state == 0) startTask(task);
+        sl.current = task;
+        const sw: fiber.Switch = .{ .old = &self.driver, .new = &task.ctx };
+        _ = fiber.contextSwitch(@ptrCast(&sw));
+        sl.current = previous;
+    }
+
+    unsafe fn startTask(task: *raw TaskHeader) void {
+        const total = stack_bytes + page;
+        const base = fiber.mmapAnon(total);
+        if (base == 0 or base >= @as(usize, @bitCast(@as(isize, -4096)))) @trap();
+        _ = fiber.mprotectPage(base, page, 0); // bottom guard page: a stack overflow traps
+        const top = (base + total) & ~@as(usize, 15);
+        task.stack_base = base;
+        task.stack_len = total;
+        task.ctx = .{ .sp = top - 16, .fp = 0, .pc = @intFromPtr(&taskEntry) };
+        task.state = 1;
+    }
+
+    fn taskEntry() callconv(.naked) noreturn {
+        unsafe {
+            if (builtin.cpu.arch == .x86_64) {
+                asm volatile (
+                    \\ movq %%rax, %%rdi
+                    \\ callq %[body:P]
+                    :
+                    : [body] "X" (&taskBody),
+                );
+            } else if (builtin.cpu.arch == .aarch64) {
+                asm volatile (
+                    \\ bl %[body]
+                    :
+                    : [body] "X" (&taskBody),
+                );
+            } else {
+                @trap();
+            }
+        }
+    }
+
+    fn taskBody(incoming: *raw const fiber.Switch) callconv(.c) noreturn {
+        unsafe {
+            _ = incoming;
+            const task = currentTask() orelse @trap();
+            task.run(task);
+            task.state = 2;
+            const sw: fiber.Switch = .{ .old = &task.ctx, .new = &task.owner.driver };
+            _ = fiber.contextSwitch(@ptrCast(&sw));
+        }
+        @trap();
+    }
+
+    /// Runs `target` until it has finished. Whenever it is suspended the other unfinished tasks get a turn.
+    unsafe fn joinLoop(self: *raw Scope, target: *raw TaskHeader) void {
+        if (target.state != 2) resumeTask(self, target);
+        if (target.state == 2) return;
+        resumeOthers(self, self.head, target);
+        // Waiting inside a task must not hold up that task's own scope: let it run other tasks meanwhile.
+        suspendCurrent();
+        tail return joinLoop(self, target);
+    }
+
+    unsafe fn resumeOthers(self: *raw Scope, node: ?*raw TaskHeader, target: *raw TaskHeader) void {
+        const task = node orelse return;
+        const next = task.next;
+        if (task != target and task.state != 2) resumeTask(self, task);
+        tail return resumeOthers(self, next, target);
+    }
+
+    unsafe fn skipPending(node: ?*raw TaskHeader) void {
+        const task = node orelse return;
+        if (task.state == 0 and task.skippable) task.state = 2;
+        tail return skipPending(task.next);
+    }
+
+    unsafe fn runRounds(self: *raw Scope) void {
+        if (!anyUnfinished(self.head)) return;
+        resumeRound(self, self.head);
+        suspendCurrent();
+        tail return runRounds(self);
+    }
+
+    unsafe fn anyUnfinished(node: ?*raw TaskHeader) bool {
+        const task = node orelse return false;
+        if (task.state != 2) return true;
+        tail return anyUnfinished(task.next);
+    }
+
+    unsafe fn resumeRound(self: *raw Scope, node: ?*raw TaskHeader) void {
+        const task = node orelse return;
+        const next = task.next;
+        if (task.state != 2) resumeTask(self, task);
+        tail return resumeRound(self, next);
+    }
+
+    unsafe fn releaseAll(self: *raw Scope) void {
         const task = self.head orelse return;
-        unlink(self, task);
-        if (task.state == 0 and !(self.canceled and task.skippable)) task.run(task);
+        self.head = task.next;
+        if (self.head == null) self.last = null;
         release(task);
-        tail return drainLoop(self);
+        tail return releaseAll(self);
     }
 
     unsafe fn unlink(self: *raw Scope, target: *raw TaskHeader) void {
@@ -1681,9 +1887,41 @@ pub const Scope = struct {
     }
 
     unsafe fn release(task: *raw TaskHeader) void {
+        const stack = task.stack_base;
+        const stack_len = task.stack_len;
         const base = task.map_base;
         const len = task.map_len;
-        _ = Region.munmapAnon(base, len);
+        if (stack != 0) _ = fiber.munmapAnon(stack, stack_len);
+        _ = fiber.munmapAnon(base, len);
+    }
+
+    /// `mmap(addr, len, RW, PRIVATE | ANONYMOUS | FIXED_NOREPLACE)`: the address, or a negative errno.
+    unsafe fn mapFixedNoReplace(addr: usize, len: usize) usize {
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+            return asm volatile ("syscall"
+                : [ret] "={rax}" (-> usize),
+                : [num] "{rax}" (@as(usize, 9)),
+                  [addr] "{rdi}" (addr),
+                  [len] "{rsi}" (len),
+                  [prot] "{rdx}" (@as(usize, 3)),
+                  [flags] "{r10}" (@as(usize, 0x100022)),
+                  [fd] "{r8}" (@as(usize, @bitCast(@as(isize, -1)))),
+                  [off] "{r9}" (@as(usize, 0)),
+                : .{ .rcx = true, .r11 = true, .memory = true });
+        }
+        if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+            return asm volatile ("svc #0"
+                : [ret] "={x0}" (-> usize),
+                : [num] "{x8}" (@as(usize, 222)),
+                  [addr] "{x0}" (addr),
+                  [len] "{x1}" (len),
+                  [prot] "{x2}" (@as(usize, 3)),
+                  [flags] "{x3}" (@as(usize, 0x100022)),
+                  [fd] "{x4}" (@as(usize, @bitCast(@as(isize, -1)))),
+                  [off] "{x5}" (@as(usize, 0)),
+                : .{ .memory = true });
+        }
+        @trap();
     }
 };
 
@@ -1705,7 +1943,6 @@ fn Runner(comptime f: anytype, comptime B: type) type {
             unsafe {
                 const blk: *raw B = @fieldParentPtr("header", h);
                 blk.result = @call(.auto, f, blk.args);
-                h.state = 1;
             }
         }
     };

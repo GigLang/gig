@@ -1,0 +1,45 @@
+// ALSO: c-backend
+// EXPECT-STDOUT: outer-start;inner-spin;boom;inner-canceled;
+// EXPECT-STDOUT: nested-cancel-ok
+const std = @import("std");
+
+fn innerSpin(n: u32) !u32 {
+    if (n == 0) std.debug.writeStdout("inner-spin;");
+    std.lang.checkCancel() catch {
+        std.debug.writeStdout("inner-canceled;");
+        return error.Canceled;
+    };
+    std.lang.yieldNow();
+    tail return innerSpin(n + 1);
+}
+
+// A task that opens a scope of its own: canceling the outer scope reaches the inner one through it.
+fn middle() !u32 {
+    scope {
+        const t = spawn innerSpin(0);
+        return try join t;
+    }
+}
+
+fn boom() !u32 {
+    std.lang.yieldNow(); // lets `middle` start and suspend inside its inner scope
+    std.debug.writeStdout("boom;");
+    return error.Boom;
+}
+
+fn run() !void {
+    scope {
+        std.debug.writeStdout("outer-start;");
+        const m = spawn middle();
+        const b = spawn boom();
+        // `m` starts first and suspends inside its inner scope; `b` then fails, cancels the outer scope, and
+        // the canceled flag of the outer scope is what `innerSpin` observes.
+        _ = try join b;
+        _ = try join m;
+    }
+}
+
+pub fn main() void {
+    run() catch {};
+    std.debug.writeStdout("\nnested-cancel-ok\n");
+}

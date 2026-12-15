@@ -7499,7 +7499,7 @@ fn handleTailCall(sema: *Sema, block: *Block, call_src: LazySrcLoc, func_ty: Typ
     const target = zcu.getTarget();
     const backend = zcu.comp.getZigBackend();
     if (!is_self_tail and !target_util.supportsTailCall(target, backend)) {
-        return sema.fail(block, call_src, "unable to perform tail call: compiler backend '{s}' does not support tail calls on target architecture '{s}' with the selected CPU feature flags", .{
+        return sema.fail(block, call_src, "unable to perform tail call: compiler backend '{s}' does not support tail calls on target architecture '{s}' with the selected CPU feature flags (Gig supports tail calls to *other* functions only on the LLVM and C back ends; a function tail-calling itself works everywhere)", .{
             @tagName(backend), @tagName(target.cpu.arch),
         });
     }
@@ -36544,7 +36544,18 @@ fn zirGigSpawn(
         .types = param_types,
         .values = tuple_values,
     }));
-    const args_tuple = try block.addAggregateInit(tuple_ty, coerced_args);
+    // A tuple without runtime bits (no arguments, or only zero-bit ones) is a comptime value.
+    const args_tuple: Air.Inst.Ref = blk: {
+        if (!tuple_ty.hasRuntimeBits(zcu)) {
+            const elem_vals = try sema.arena.alloc(InternPool.Index, param_types.len);
+            for (param_types, elem_vals) |param_ip, *elem_val| {
+                const opv = (try Type.fromInterned(param_ip).onePossibleValue(pt)) orelse break :blk try block.addAggregateInit(tuple_ty, coerced_args);
+                elem_val.* = opv.toIntern();
+            }
+            break :blk Air.internedToRef((try pt.aggregateValue(tuple_ty, elem_vals)).toIntern());
+        }
+        break :blk try block.addAggregateInit(tuple_ty, coerced_args);
+    };
     const skippable_ref = if (skippable) Air.Inst.Ref.bool_true else Air.Inst.Ref.bool_false;
     const handle = try sema.gigCallScopeFn(block, src, "spawnTask", &.{ scope_alloc, callee_ref, skippable_ref, args_tuple });
 
