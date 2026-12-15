@@ -59,6 +59,34 @@ fn pageFreeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
     }
 }
 
+unsafe fn mmapRaw(addr: usize, size: usize, prot: usize, flags: usize) usize {
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [num] "{rax}" (@as(usize, 9)),
+              [addr] "{rdi}" (addr),
+              [len] "{rsi}" (size),
+              [prot] "{rdx}" (prot),
+              [flags] "{r10}" (flags),
+              [fd] "{r8}" (@as(usize, @bitCast(@as(isize, -1)))),
+              [off] "{r9}" (@as(usize, 0)),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    }
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [num] "{x8}" (@as(usize, 222)),
+              [addr] "{x0}" (addr),
+              [len] "{x1}" (size),
+              [prot] "{x2}" (prot),
+              [flags] "{x3}" (flags),
+              [fd] "{x4}" (@as(usize, @bitCast(@as(isize, -1)))),
+              [off] "{x5}" (@as(usize, 0)),
+            : .{ .memory = true });
+    }
+    return 0;
+}
+
 unsafe fn mmapAnon(size: usize) usize {
     if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
         return asm volatile ("syscall"
@@ -121,6 +149,109 @@ pub const GeneralPurposeAllocator = DebugAllocator;
 /// leak check runs when `ta` goes out of scope.
 pub const TestAllocator = DebugAllocator(.{ .panic_on_error = true });
 
+// ---- the process-wide test allocator ----------------------------------------------------------------------
+//
+// Gig has no mutable globals, so the state of `test_allocator` lives in one page that is mapped, once, at a
+// fixed address (the way `std.lang` keeps its task table). It is a `TestAllocator` over `page_allocator` that
+// every test shares; `checkTestAllocator` closes the books after a test.
+//
+// How `std.testing` adopts it (one line each, in the files that own them):
+//   testing.gig:     `pub const allocator = heap.test_allocator;`
+//   test_runner.gig: after each `t.func()` returns, `const r = std.heap.checkTestAllocator();` and fail the test
+//                    when `r.leaked_blocks != 0 or r.bad_frees != 0`.
+// A test that leaks is then reported ("FAIL name: memory leaked") instead of silently passing, and a double or
+// invalid free panics at the free (the test fails there).
+
+const test_slot_addr: usize = 0x6f61_0000_0000;
+const test_slot_magic: u64 = 0x4749_4754_4553_5421;
+
+const TestSlot = struct {
+    magic: u64,
+    state: debug_allocator.State,
+};
+
+const test_vtable: mem.Allocator.VTable = .{
+    .allocBytes = &testAllocBytes,
+    .freeBytes = &testFreeBytes,
+};
+
+/// An allocator for tests that tracks every allocation. Use `checkTestAllocator` after each test.
+pub const test_allocator: mem.Allocator = .{
+    .ptr = null,
+    .vtable = &test_vtable,
+};
+
+/// What was wrong with the use of `test_allocator` since the last check.
+pub const TestReport = debug_allocator.Report;
+
+unsafe fn testSlot() *raw TestSlot {
+    const result = mmapRaw(test_slot_addr, page_size, 3, 0x100022); // PRIVATE | ANONYMOUS | FIXED_NOREPLACE
+    const slot: *raw TestSlot = @ptrFromInt(test_slot_addr);
+    if (result == test_slot_addr) {
+        slot.magic = test_slot_magic;
+        debug_allocator.initState(&slot.state, page_allocator);
+    } else if (result != @as(usize, @bitCast(@as(isize, -17))) or slot.magic != test_slot_magic) {
+        // not "already ours": the address is taken by something else
+        @panic("heap.test_allocator: its address range is in use");
+    }
+    return slot;
+}
+
+fn testAllocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
+    _ = ctx;
+    return unsafe blk: {
+        break :blk TestAllocator.allocBytes(@ptrCast(&testSlot().state), len, alignment);
+    };
+}
+
+fn testFreeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
+    _ = ctx;
+    unsafe {
+        TestAllocator.freeBytes(@ptrCast(&testSlot().state), ptr, len);
+    }
+}
+
+/// Closes the books on `test_allocator`: how many blocks (and bytes) are still allocated and how many frees were
+/// bad. The leaked blocks are released and the counters reset, so the next test starts clean.
+pub fn checkTestAllocator() TestReport {
+    return unsafe blk: {
+        break :blk debug_allocator.endPeriod(&testSlot().state);
+    };
+}
+
 test {
     @import("testing.gig").refAllDecls(@This());
+}
+
+test "test_allocator: clean use leaves nothing behind" {
+    const a = test_allocator;
+    const s = try a.alloc(u32, 10, 7);
+    try @import("testing.gig").expectEqual(@as(u32, 7), s.get(9));
+    a.free(u32, move s);
+    const r = checkTestAllocator();
+    try @import("testing.gig").expectEqual(@as(usize, 0), r.leaked_blocks);
+    try @import("testing.gig").expectEqual(@as(usize, 0), r.bad_frees);
+}
+
+test "test_allocator: a leak is reported once and then cleared" {
+    const a = test_allocator;
+    const leaked = try a.alloc(u8, 100, 1);
+    const kept = try a.alloc(u8, 28, 2);
+    try @import("testing.gig").expectEqual(@as(u8, 1), leaked.get(99));
+    a.free(u8, move kept);
+    const r = checkTestAllocator();
+    try @import("testing.gig").expectEqual(@as(usize, 1), r.leaked_blocks);
+    try @import("testing.gig").expectEqual(@as(usize, 100), r.leaked_bytes);
+    const again = checkTestAllocator();
+    try @import("testing.gig").expectEqual(@as(usize, 0), again.leaked_blocks);
+}
+
+test "test_allocator: containers run on it" {
+    const a = test_allocator;
+    const list0 = @import("ArrayList.gig").ArrayList(u32).init(a);
+    const list1 = try list0.append(1);
+    const list2 = try list1.append(2);
+    list2.deinit();
+    const r = checkTestAllocator();
+    try @import("testing.gig").expectEqual(@as(usize, 0), r.leaked_blocks);
 }

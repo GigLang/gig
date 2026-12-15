@@ -38,7 +38,8 @@ const Entry = struct {
     state: usize,
 };
 
-const State = struct {
+/// The tracking state (`pub` so that `heap.test_allocator` can keep one at a fixed address).
+pub const State = struct {
     backing: mem.Allocator,
     table: ?[*]raw Entry,
     cap: usize,
@@ -165,7 +166,8 @@ pub fn DebugAllocator(comptime config: Config) type {
             }
         }
 
-        fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
+        /// The vtable entries (context: the state cell).
+        pub fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
             return unsafe blk: {
                 const st: *raw State = @ptrCast(@alignCast(ctx.?));
                 if (config.enable_memory_limit and len > st.limit - @min(st.limit, st.live_bytes)) break :blk error.OutOfMemory;
@@ -182,7 +184,7 @@ pub fn DebugAllocator(comptime config: Config) type {
             };
         }
 
-        fn freeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
+        pub fn freeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
             unsafe {
                 const st: *raw State = @ptrCast(@alignCast(ctx.?));
                 const addr = @intFromPtr(ptr);
@@ -230,6 +232,55 @@ pub fn DebugAllocator(comptime config: Config) type {
             if (config.panic_on_error) @panic("DebugAllocator: bad free");
         }
     };
+}
+
+/// Fills in a state cell that lives somewhere other than a handle (no table yet).
+pub unsafe fn initState(st: *raw State, backing: mem.Allocator) void {
+    st.* = .{
+        .backing = backing,
+        .table = null,
+        .cap = 0,
+        .used = 0,
+        .live = 0,
+        .live_bytes = 0,
+        .limit = ~@as(usize, 0),
+        .double_frees = 0,
+        .invalid_frees = 0,
+        .size_mismatches = 0,
+    };
+}
+
+/// What `endPeriod` found.
+pub const Report = struct {
+    leaked_blocks: usize,
+    leaked_bytes: usize,
+    bad_frees: usize,
+};
+
+/// Ends an accounting period (a test): reports the blocks still live and the bad frees, gives the live blocks
+/// back to the backing allocator, and resets the counters so the next period starts clean. The table stays.
+pub unsafe fn endPeriod(st: *raw State) Report {
+    const report_value: Report = .{
+        .leaked_blocks = st.live,
+        .leaked_bytes = st.live_bytes,
+        .bad_frees = st.double_frees + st.invalid_frees + st.size_mismatches,
+    };
+    if (st.table) |table| {
+        for (0..st.cap) |i| {
+            if (table[i].state == 1) {
+                const p: [*]raw u8 = @ptrFromInt(table[i].addr);
+                st.backing.vtable.freeBytes(st.backing.ptr, p, table[i].len);
+            }
+            table[i] = .{ .addr = 0, .len = 0, .state = 0 };
+        }
+    }
+    st.used = 0;
+    st.live = 0;
+    st.live_bytes = 0;
+    st.double_frees = 0;
+    st.invalid_frees = 0;
+    st.size_mismatches = 0;
+    return report_value;
 }
 
 // ---- the tracking table (shared by every instantiation of `DebugAllocator`) ---------------------------------
