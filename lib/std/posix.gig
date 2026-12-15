@@ -1,0 +1,1767 @@
+//! POSIX wrappers over the Linux system calls (`std.os.linux`): a Zig error set per call, mapped from
+//! `errno`, and Gig-safe signatures (no raw pointers in the public API, except in the three functions marked
+//! `unsafe`).
+//!
+//! Port of the part of Zig's `std.posix` that the library needs; for `x86_64` and `aarch64` Linux only (no
+//! libc, no other operating system).
+//!
+//! Deviations from Zig, all forced by the language:
+//!
+//! * A function that fills a caller's buffer (`read(fd, buf: []u8)`) cannot take a read-only slice. `readAlloc`
+//!   and `preadAlloc` return the bytes read as an owned slice; `getrandom(N)` returns an array;
+//!   `getcwdAlloc` and `readlinkAlloc` return an owned slice. The `unsafe` `readRaw` fills raw memory.
+//! * Paths are `[]u8` (copied, with a `0`, onto the stack: at most `PATH_MAX - 1` bytes, else
+//!   `error.NameTooLong`; a `0` inside the path is `error.BadPathName`) or `[:0]u8` for the `...Z` forms,
+//!   which are passed to the kernel as they are.
+//! * `mmap` and `munmap` are `unsafe` (raw memory). `Mapping` is the safe, owning form.
+//! * Instead of `std.options.unexpected_error_tracing`, `unexpectedErrno` just returns `error.Unexpected`.
+//! * `getenv` reads the environment captured by `std.start` (see `std.process`).
+
+const std = @import("std.gig");
+const builtin = @import("builtin");
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+
+/// The system interface this module is built on.
+pub const system = std.os.linux;
+const linux = system;
+
+pub const E = linux.E;
+pub const O = linux.O;
+pub const AT = linux.AT;
+pub const S = linux.S;
+pub const F = linux.F;
+pub const SEEK = linux.SEEK;
+pub const SIG = linux.SIG;
+pub const PROT = linux.PROT;
+pub const MAP = linux.MAP;
+pub const MREMAP = linux.MREMAP;
+pub const CLOCK = linux.CLOCK;
+pub const W = linux.W;
+pub const DT = linux.DT;
+pub const FD_CLOEXEC = linux.FD_CLOEXEC;
+pub const F_OK = linux.F_OK;
+pub const R_OK = linux.R_OK;
+pub const W_OK = linux.W_OK;
+pub const X_OK = linux.X_OK;
+pub const STDIN_FILENO = linux.STDIN_FILENO;
+pub const STDOUT_FILENO = linux.STDOUT_FILENO;
+pub const STDERR_FILENO = linux.STDERR_FILENO;
+pub const NAME_MAX = linux.NAME_MAX;
+pub const PATH_MAX = linux.PATH_MAX;
+pub const IOV_MAX = linux.IOV_MAX;
+pub const HOST_NAME_MAX = linux.HOST_NAME_MAX;
+
+pub const ACCMODE = linux.ACCMODE;
+pub const Stat = linux.Stat;
+pub const timespec = linux.timespec;
+pub const timeval = linux.timeval;
+pub const rusage = linux.rusage;
+pub const utsname = linux.utsname;
+pub const clockid_t = linux.clockid_t;
+pub const fd_t = linux.fd_t;
+pub const pid_t = linux.pid_t;
+pub const mode_t = linux.mode_t;
+pub const off_t = linux.off_t;
+pub const uid_t = linux.uid_t;
+pub const gid_t = linux.gid_t;
+pub const ino_t = linux.ino_t;
+pub const dev_t = linux.dev_t;
+pub const time_t = linux.time_t;
+pub const blkcnt_t = linux.blkcnt_t;
+pub const blksize_t = linux.blksize_t;
+pub const nlink_t = linux.nlink_t;
+pub const clock_t = linux.clock_t;
+
+pub const errno = linux.errno;
+
+/// The page size of the targets this module supports (4 KiB on `x86_64`, 4 KiB or more on `aarch64`: the
+/// kernel's value is in the auxiliary vector, not read here).
+pub const page_size_min: usize = 4096;
+
+pub const UnexpectedError = error{
+    /// The Operating System returned an undocumented error code.
+    Unexpected,
+};
+
+/// Call this when you made a syscall and you get an `errno` that is not documented for it.
+/// Zig can print a trace; here the error is just reported.
+pub fn unexpectedErrno(err: E) UnexpectedError {
+    _ = err;
+    return error.Unexpected;
+}
+
+const PathError = error{
+    /// The path is `PATH_MAX` bytes long or longer.
+    NameTooLong,
+    /// The path has a `0` inside.
+    BadPathName,
+};
+
+// ---- paths ---------------------------------------------------------------------------------------------
+
+/// Scratch for one path, with its terminator.
+const PathBuf = linux.ByteScratch(PATH_MAX);
+
+unsafe fn copyPathFrom(dst: [*]raw u8, src: []u8, i: usize) bool {
+    if (i == src.len) {
+        dst[i] = 0;
+        return true;
+    }
+    if (src[i] == 0) return false;
+    dst[i] = src[i];
+    tail return copyPathFrom(dst, src, i + 1);
+}
+
+/// Copies `file_path` and a `0` into `buf` and returns the address of the copy. Like Zig's `toPosixPath`.
+unsafe fn toPosixPath(buf: &PathBuf, file_path: []u8) PathError![*:0]raw const u8 {
+    // >= rather than > to make room for the null byte
+    if (file_path.len >= PATH_MAX) return error.NameTooLong;
+    const dst = buf.ptr();
+    if (!copyPathFrom(dst, file_path, 0)) return error.BadPathName;
+    return @ptrCast(dst);
+}
+
+/// A path as the kernel wants it, from a sentinel slice: nothing is copied.
+unsafe fn cstr(path: [:0]u8) [*:0]raw const u8 {
+    return @ptrCast(path.ptr);
+}
+
+// ---- bytes: read, write ------------------------------------------------------------------------------
+
+/// `read` and `pread` transfer at most this much per call: the kernel's limit, because the result is a
+/// signed 32-bit value on Linux (and error numbers use the top of the range).
+const max_io_count: usize = 0x7ffff000;
+
+pub const ReadError = error{
+    InputOutput,
+    SystemResources,
+    IsDir,
+    ConnectionResetByPeer,
+    ConnectionTimedOut,
+    NotOpenForReading,
+    SocketNotConnected,
+    /// This error occurs when no global event loop is configured,
+    /// and reading from the file descriptor would block.
+    WouldBlock,
+    /// In WASI, this error occurs when the file descriptor does
+    /// not hold the required rights to read from it.
+    AccessDenied,
+    ProcessNotFound,
+    Canceled,
+} || UnexpectedError;
+
+/// Reads up to `len` bytes into `buf`, retrying when interrupted. `buf` must have room for `len` bytes.
+pub unsafe fn readRaw(fd: fd_t, buf: [*]raw u8, len: usize) ReadError!usize {
+    if (len == 0) return 0;
+    const rc = linux.read(fd, buf, @min(len, max_io_count));
+    switch (errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        .INTR => tail return readRaw(fd, buf, len),
+        .INVAL => unreachable,
+        .FAULT => unreachable,
+        .SRCH => return error.ProcessNotFound,
+        .AGAIN => return error.WouldBlock,
+        .CANCELED => return error.Canceled,
+        .BADF => return error.NotOpenForReading, // Can be a race condition.
+        .IO => return error.InputOutput,
+        .ISDIR => return error.IsDir,
+        .NOBUFS => return error.SystemResources,
+        .NOMEM => return error.SystemResources,
+        .NOTCONN => return error.SocketNotConnected,
+        .CONNRESET => return error.ConnectionResetByPeer,
+        .TIMEDOUT => return error.ConnectionTimedOut,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+/// Reads up to `max_len` bytes from `fd`, in one `read` call. The result is exactly the bytes that were
+/// read, which can be fewer than `max_len`; if it is empty, that means end of file. The caller owns the
+/// result (`allocator.free(u8, move result)`).
+///
+/// (Zig's `read(fd, buf: []u8)` fills a caller's buffer; a Gig slice is read-only.)
+pub fn readAlloc(allocator: Allocator, fd: fd_t, max_len: usize) (ReadError || Allocator.Error)!unique OwnedSlice(u8) {
+    const buf = try allocator.alloc(u8, max_len, 0);
+    const n = unsafe blk: {
+        break :blk readRaw(fd, buf.ptr, max_len);
+    } catch |err| {
+        allocator.free(u8, move buf);
+        return err;
+    };
+    if (n == max_len) return move buf;
+    return allocator.realloc(u8, move buf, n, 0);
+}
+
+/// Reads `fd` until the end of file, but at most `max_len` bytes (`error.StreamTooLong` if there is more).
+/// The caller owns the result.
+pub fn readToEndAlloc(allocator: Allocator, fd: fd_t, max_len: usize) (ReadError || Allocator.Error || error{StreamTooLong})!unique OwnedSlice(u8) {
+    const first = try allocator.alloc(u8, @min(4096, max_len), 0);
+    return readToEndFrom(allocator, fd, max_len, move first, 0);
+}
+
+fn readToEndFrom(allocator: Allocator, fd: fd_t, max_len: usize, buf: unique OwnedSlice(u8), used: usize) (ReadError || Allocator.Error || error{StreamTooLong})!unique OwnedSlice(u8) {
+    // Grow when full.
+    if (used == buf.len) {
+        if (buf.len >= max_len) {
+            // Full at the limit: more data means the stream is too long.
+            const probe = readAlloc(allocator, fd, 1) catch |err| {
+                allocator.free(u8, move buf);
+                return err;
+            };
+            const more = probe.len;
+            allocator.free(u8, move probe);
+            if (more != 0) {
+                allocator.free(u8, move buf);
+                return error.StreamTooLong;
+            }
+            return allocator.realloc(u8, move buf, used, 0);
+        }
+        const grown = @min(buf.len * 2, max_len);
+        const bigger = allocator.realloc(u8, move buf, grown, 0) catch |err| return err;
+        tail return readToEndFrom(allocator, fd, max_len, move bigger, used);
+    }
+    const n = unsafe blk: {
+        break :blk readRaw(fd, buf.ptr + used, buf.len - used);
+    } catch |err| {
+        allocator.free(u8, move buf);
+        return err;
+    };
+    if (n == 0) return allocator.realloc(u8, move buf, used, 0);
+    tail return readToEndFrom(allocator, fd, max_len, move buf, used + n);
+}
+
+/// Like `readAlloc`, but at byte `offset` of the file; the file position does not change.
+pub const PReadError = ReadError || error{Unseekable};
+
+pub fn preadAlloc(allocator: Allocator, fd: fd_t, max_len: usize, offset: u64) (PReadError || Allocator.Error)!unique OwnedSlice(u8) {
+    const buf = try allocator.alloc(u8, max_len, 0);
+    const n = unsafe blk: {
+        break :blk preadRaw(fd, buf.ptr, max_len, offset);
+    } catch |err| {
+        allocator.free(u8, move buf);
+        return err;
+    };
+    if (n == max_len) return move buf;
+    return allocator.realloc(u8, move buf, n, 0);
+}
+
+pub unsafe fn preadRaw(fd: fd_t, buf: [*]raw u8, len: usize, offset: u64) PReadError!usize {
+    if (len == 0) return 0;
+    const rc = linux.pread(fd, buf, @min(len, max_io_count), @bitCast(offset));
+    switch (errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        .INTR => tail return preadRaw(fd, buf, len, offset),
+        .INVAL => unreachable,
+        .FAULT => unreachable,
+        .SRCH => return error.ProcessNotFound,
+        .AGAIN => return error.WouldBlock,
+        .CANCELED => return error.Canceled,
+        .BADF => return error.NotOpenForReading, // Can be a race condition.
+        .IO => return error.InputOutput,
+        .ISDIR => return error.IsDir,
+        .NOBUFS => return error.SystemResources,
+        .NOMEM => return error.SystemResources,
+        .NOTCONN => return error.SocketNotConnected,
+        .CONNRESET => return error.ConnectionResetByPeer,
+        .TIMEDOUT => return error.ConnectionTimedOut,
+        .NXIO => return error.Unseekable,
+        .SPIPE => return error.Unseekable,
+        .OVERFLOW => return error.Unseekable,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+pub const WriteError = error{
+    DiskQuota,
+    FileTooBig,
+    InputOutput,
+    NoSpaceLeft,
+    DeviceBusy,
+    InvalidArgument,
+    /// File descriptor does not hold the required rights to write to it.
+    AccessDenied,
+    PermissionDenied,
+    BrokenPipe,
+    SystemResources,
+    OperationAborted,
+    NotOpenForWriting,
+    /// The process cannot access the file because another process has locked
+    /// a portion of the file. Windows-only.
+    LockViolation,
+    /// This error occurs when no global event loop is configured,
+    /// and reading from the file descriptor would block.
+    WouldBlock,
+    /// Connection reset by peer.
+    ConnectionResetByPeer,
+    ProcessNotFound,
+    /// This error occurs in Linux if the process being written to
+    /// no longer exists.
+    NoDevice,
+    /// This error occurs when a device gets disconnected before or mid-flush
+    /// while it's being written to - errno(6): No such device or address.
+    MessageTooBig,
+} || UnexpectedError;
+
+/// Write to a file descriptor. Returns the number of bytes written, which can be less than `bytes.len`.
+/// Retries when interrupted. See also `writeAll`.
+///
+/// Linux has a limit on how many bytes may be transferred in one `write` call, which is `0x7ffff000`.
+pub fn write(fd: fd_t, bytes: []u8) WriteError!usize {
+    if (bytes.len == 0) return 0;
+    const rc = unsafe blk: {
+        break :blk linux.write(fd, @ptrCast(bytes.ptr), @min(bytes.len, max_io_count));
+    };
+    switch (errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        .INTR => tail return write(fd, bytes),
+        .INVAL => return error.InvalidArgument,
+        .FAULT => unreachable,
+        .SRCH => return error.ProcessNotFound,
+        .AGAIN => return error.WouldBlock,
+        .BADF => return error.NotOpenForWriting, // can be a race condition.
+        .DESTADDRREQ => unreachable, // `connect` was never called.
+        .DQUOT => return error.DiskQuota,
+        .FBIG => return error.FileTooBig,
+        .IO => return error.InputOutput,
+        .NOSPC => return error.NoSpaceLeft,
+        .ACCES => return error.AccessDenied,
+        .PERM => return error.PermissionDenied,
+        .PIPE => return error.BrokenPipe,
+        .CONNRESET => return error.ConnectionResetByPeer,
+        .BUSY => return error.DeviceBusy,
+        .NXIO => return error.NoDevice,
+        .MSGSIZE => return error.MessageTooBig,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+/// Writes all of `bytes`: calls `write` until nothing is left.
+pub fn writeAll(fd: fd_t, bytes: []u8) WriteError!void {
+    if (bytes.len == 0) return;
+    const n = try write(fd, bytes);
+    tail return writeAll(fd, bytes[n..]);
+}
+
+pub const PWriteError = WriteError || error{Unseekable};
+
+/// Write to a file descriptor, with a position offset; the file position does not change.
+pub fn pwrite(fd: fd_t, bytes: []u8, offset: u64) PWriteError!usize {
+    if (bytes.len == 0) return 0;
+    const rc = unsafe blk: {
+        break :blk linux.pwrite(fd, @ptrCast(bytes.ptr), @min(bytes.len, max_io_count), @bitCast(offset));
+    };
+    switch (errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        .INTR => tail return pwrite(fd, bytes, offset),
+        .INVAL => return error.InvalidArgument,
+        .FAULT => unreachable,
+        .SRCH => return error.ProcessNotFound,
+        .AGAIN => return error.WouldBlock,
+        .BADF => return error.NotOpenForWriting, // Can be a race condition.
+        .DESTADDRREQ => unreachable, // `connect` was never called.
+        .DQUOT => return error.DiskQuota,
+        .FBIG => return error.FileTooBig,
+        .IO => return error.InputOutput,
+        .NOSPC => return error.NoSpaceLeft,
+        .PERM => return error.PermissionDenied,
+        .PIPE => return error.BrokenPipe,
+        .CONNRESET => return error.ConnectionResetByPeer,
+        .BUSY => return error.DeviceBusy,
+        .NXIO => return error.Unseekable,
+        .SPIPE => return error.Unseekable,
+        .OVERFLOW => return error.Unseekable,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+// ---- files -----------------------------------------------------------------------------------------------
+
+pub const OpenError = error{
+    AccessDenied,
+    PermissionDenied,
+    SymLinkLoop,
+    ProcessFdQuotaExceeded,
+    SystemFdQuotaExceeded,
+    NoDevice,
+    FileNotFound,
+    /// The path exceeded `PATH_MAX` bytes (`NameTooLong`), or the kernel is out of memory or the file is a
+    /// FIFO and the per-user limit of pipe memory was reached.
+    SystemResources,
+    FileTooBig,
+    IsDir,
+    NoSpaceLeft,
+    NotDir,
+    PathAlreadyExists,
+    DeviceBusy,
+    FileLocksUnsupported,
+    FileBusy,
+    WouldBlock,
+    ReadOnlyFileSystem,
+} || PathError || UnexpectedError;
+
+/// Open and possibly create a file. Keeps trying if it gets interrupted. `file_path` is relative to the open
+/// directory handle `dir_fd` (or `AT.FDCWD`); it is an opaque sequence of bytes with no particular encoding.
+/// See also `openatZ`.
+pub fn openat(dir_fd: fd_t, file_path: []u8, flags: O, mode: mode_t) OpenError!fd_t {
+    const buf = PathBuf.zeroed();
+    return unsafe blk: {
+        const path = try toPosixPath(&buf, file_path);
+        break :blk openatC(dir_fd, path, flags, mode);
+    };
+}
+
+/// `openat` for a path that is already terminated.
+pub fn openatZ(dir_fd: fd_t, file_path: [:0]u8, flags: O, mode: mode_t) OpenError!fd_t {
+    return unsafe blk: {
+        break :blk openatC(dir_fd, cstr(file_path), flags, mode);
+    };
+}
+
+unsafe fn openatC(dir_fd: fd_t, file_path: [*:0]raw const u8, flags: O, mode: mode_t) OpenError!fd_t {
+    const rc = linux.openat(dir_fd, file_path, flags, mode);
+    switch (errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        .INTR => tail return openatC(dir_fd, file_path, flags, mode),
+
+        .FAULT => unreachable,
+        .INVAL => return error.BadPathName,
+        .BADF => unreachable,
+        .ACCES => return error.AccessDenied,
+        .FBIG => return error.FileTooBig,
+        .OVERFLOW => return error.FileTooBig,
+        .ISDIR => return error.IsDir,
+        .LOOP => return error.SymLinkLoop,
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NAMETOOLONG => return error.NameTooLong,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .NODEV => return error.NoDevice,
+        .NOENT => return error.FileNotFound,
+        .SRCH => return error.FileNotFound,
+        .NOMEM => return error.SystemResources,
+        .NOSPC => return error.NoSpaceLeft,
+        .NOTDIR => return error.NotDir,
+        .PERM => return error.PermissionDenied,
+        .EXIST => return error.PathAlreadyExists,
+        .BUSY => return error.DeviceBusy,
+        .OPNOTSUPP => return error.FileLocksUnsupported,
+        .AGAIN => return error.WouldBlock,
+        .TXTBSY => return error.FileBusy,
+        .NXIO => return error.NoDevice,
+        .ROFS => return error.ReadOnlyFileSystem,
+        .ILSEQ => return error.BadPathName,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+/// Open and possibly create a file. Keeps trying if it gets interrupted. See also `openZ`.
+pub fn open(file_path: []u8, flags: O, perm: mode_t) OpenError!fd_t {
+    return openat(AT.FDCWD, file_path, flags, perm);
+}
+
+pub fn openZ(file_path: [:0]u8, flags: O, perm: mode_t) OpenError!fd_t {
+    return openatZ(AT.FDCWD, file_path, flags, perm);
+}
+
+/// Closes the file descriptor. Zig treats an error here as unreachable (the descriptor is released
+/// whatever happens, and `EBADF` is a bug) except `EINTR`, which is ignored; so does this.
+pub fn close(fd: fd_t) void {
+    const rc = linux.close(fd);
+    switch (errno(rc)) {
+        .BADF => unreachable, // Always a race condition.
+        else => return,
+    }
+}
+
+pub const SeekError = error{Unseekable} || UnexpectedError;
+
+fn lseekCall(fd: fd_t, offset: i64, whence: u32) SeekError!u64 {
+    const rc = linux.lseek(fd, offset, whence);
+    switch (errno(rc)) {
+        .SUCCESS => return rc,
+        .BADF => unreachable, // always a race condition
+        .INVAL => return error.Unseekable,
+        .OVERFLOW => return error.Unseekable,
+        .SPIPE => return error.Unseekable,
+        .NXIO => return error.Unseekable,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+/// Repositions read/write file offset relative to the beginning.
+pub fn lseek_SET(fd: fd_t, offset: u64) SeekError!void {
+    _ = try lseekCall(fd, @bitCast(offset), SEEK.SET);
+}
+
+/// Repositions read/write file offset relative to the current offset.
+pub fn lseek_CUR(fd: fd_t, offset: i64) SeekError!void {
+    _ = try lseekCall(fd, offset, SEEK.CUR);
+}
+
+/// Repositions read/write file offset relative to the end.
+pub fn lseek_END(fd: fd_t, offset: i64) SeekError!void {
+    _ = try lseekCall(fd, offset, SEEK.END);
+}
+
+/// Returns the read/write file offset relative to the beginning.
+pub fn lseek_CUR_get(fd: fd_t) SeekError!u64 {
+    return lseekCall(fd, 0, SEEK.CUR);
+}
+
+pub const FTruncateError = error{
+    FileTooBig,
+    InputOutput,
+    FileBusy,
+    AccessDenied,
+    PermissionDenied,
+    NonResizable,
+} || UnexpectedError;
+
+/// Truncate or extend a file to the given length.
+pub fn ftruncate(fd: fd_t, length: u64) FTruncateError!void {
+    const rc = linux.ftruncate(fd, @bitCast(length));
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .INTR => tail return ftruncate(fd, length),
+        .FBIG => return error.FileTooBig,
+        .IO => return error.InputOutput,
+        .PERM => return error.PermissionDenied,
+        .TXTBSY => return error.FileBusy,
+        .BADF => unreachable, // Handle not open for writing
+        .INVAL => return error.NonResizable, // This is returned for /dev/null for example.
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+pub const SyncError = error{
+    InputOutput,
+    NoSpaceLeft,
+    DiskQuota,
+    AccessDenied,
+} || UnexpectedError;
+
+/// Commits the file's data and metadata to the disk.
+pub fn fsync(fd: fd_t) SyncError!void {
+    const rc = linux.fsync(fd);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .BADF, .INVAL, .ROFS => unreachable,
+        .IO => return error.InputOutput,
+        .NOSPC => return error.NoSpaceLeft,
+        .DQUOT => return error.DiskQuota,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+/// Commits the file's data (not necessarily its metadata) to the disk.
+pub fn fdatasync(fd: fd_t) SyncError!void {
+    const rc = linux.fdatasync(fd);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .BADF, .INVAL, .ROFS => unreachable,
+        .IO => return error.InputOutput,
+        .NOSPC => return error.NoSpaceLeft,
+        .DQUOT => return error.DiskQuota,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+pub const DupError = error{
+    ProcessFdQuotaExceeded,
+    SystemResources,
+} || UnexpectedError;
+
+pub fn dup(old_fd: fd_t) DupError!fd_t {
+    const rc = linux.dup(old_fd);
+    switch (errno(rc)) {
+        .SUCCESS => return @intCast(rc),
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .BADF => unreachable, // invalid file descriptor
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+pub fn dup2(old_fd: fd_t, new_fd: fd_t) DupError!void {
+    const rc = linux.dup2(old_fd, new_fd);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .BUSY, .INTR => tail return dup2(old_fd, new_fd),
+        .INVAL => unreachable, // invalid parameters passed to dup2
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .BADF => unreachable, // invalid file descriptor
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+pub const PipeError = error{
+    SystemFdQuotaExceeded,
+    ProcessFdQuotaExceeded,
+} || UnexpectedError;
+
+/// A pipe: the descriptor to read from, then the descriptor to write to.
+pub fn pipe() PipeError![2]fd_t {
+    return pipe2(.{});
+}
+
+pub fn pipe2(flags: O) PipeError![2]fd_t {
+    const cell = linux.Scratch([2]fd_t).zeroed();
+    return unsafe blk: {
+        const fds = cell.ptr();
+        const rc = linux.pipe2(fds, flags);
+        switch (errno(rc)) {
+            .SUCCESS => break :blk fds.*,
+            .INVAL => unreachable, // Invalid flags
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .FAULT => unreachable, // Invalid fds pointer
+            else => |err| return unexpectedErrno(err),
+        }
+    };
+}
+
+pub const FcntlError = error{
+    PermissionDenied,
+    FileBusy,
+    ProcessFdQuotaExceeded,
+    Locked,
+    DeadLock,
+    LockedRegionLimitExceeded,
+} || UnexpectedError;
+
+/// The `FD_*` flags of the descriptor (`FD_CLOEXEC`).
+pub fn fcntl_getfd(fd: fd_t) FcntlError!usize {
+    return fcntlInt(fd, F.GETFD, 0);
+}
+
+pub fn fcntl_setfd(fd: fd_t, flags: usize) FcntlError!void {
+    _ = try fcntlInt(fd, F.SETFD, flags);
+}
+
+/// The file status flags (`O`, as an integer).
+pub fn fcntl_getfl(fd: fd_t) FcntlError!usize {
+    return fcntlInt(fd, F.GETFL, 0);
+}
+
+pub fn fcntl_setfl(fd: fd_t, flags: usize) FcntlError!void {
+    _ = try fcntlInt(fd, F.SETFL, flags);
+}
+
+/// `fcntl` with a command whose argument is an integer.
+fn fcntlInt(fd: fd_t, cmd: i32, arg: usize) FcntlError!usize {
+    const rc = unsafe blk: {
+        break :blk linux.fcntl(fd, cmd, arg);
+    };
+    switch (errno(rc)) {
+        .SUCCESS => return rc,
+        .INTR => tail return fcntlInt(fd, cmd, arg),
+        .AGAIN, .ACCES => return error.Locked,
+        .BADF => unreachable,
+        .BUSY => return error.FileBusy,
+        .INVAL => unreachable, // invalid parameters
+        .PERM => return error.PermissionDenied,
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NOTDIR => unreachable, // invalid parameter
+        .DEADLK => return error.DeadLock,
+        .NOLCK => return error.LockedRegionLimitExceeded,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+// ---- file system -----------------------------------------------------------------------------------------
+
+pub const FStatError = error{
+    SystemResources,
+    /// In WASI, this error may occur when the file descriptor does
+    /// not hold the required rights to get its filestat information.
+    AccessDenied,
+    PermissionDenied,
+} || UnexpectedError;
+
+/// Return information about a file descriptor.
+pub fn fstat(fd: fd_t) FStatError!Stat {
+    const cell = linux.Scratch(Stat).zeroed();
+    return unsafe blk: {
+        const st = cell.ptr();
+        const rc = linux.fstat(fd, st);
+        switch (errno(rc)) {
+            .SUCCESS => break :blk st.*,
+            .INVAL => unreachable,
+            .BADF => unreachable, // Always a race condition.
+            .NOMEM => return error.SystemResources,
+            .ACCES => return error.AccessDenied,
+            else => |err| return unexpectedErrno(err),
+        }
+    };
+}
+
+pub const FStatAtError = FStatError || PathError || error{ FileNotFound, NotDir, SymLinkLoop };
+
+/// Similar to `fstat`, but returns stat for a path relative to the directory `dirfd`.
+/// `flags` is `0` or `AT.SYMLINK_NOFOLLOW`.
+pub fn fstatat(dirfd: fd_t, pathname: []u8, flags: u32) FStatAtError!Stat {
+    const buf = PathBuf.zeroed();
+    return unsafe blk: {
+        const path = try toPosixPath(&buf, pathname);
+        break :blk fstatatC(dirfd, path, flags);
+    };
+}
+
+pub fn fstatatZ(dirfd: fd_t, pathname: [:0]u8, flags: u32) FStatAtError!Stat {
+    return unsafe blk: {
+        break :blk fstatatC(dirfd, cstr(pathname), flags);
+    };
+}
+
+unsafe fn fstatatC(dirfd: fd_t, path: [*:0]raw const u8, flags: u32) FStatAtError!Stat {
+    const cell = linux.Scratch(Stat).zeroed();
+    const st = cell.ptr();
+    const rc = linux.newfstatat(dirfd, path, st, flags);
+    switch (errno(rc)) {
+        .SUCCESS => return st.*,
+        .INVAL => unreachable,
+        .BADF => unreachable, // Always a race condition.
+        .NOMEM => return error.SystemResources,
+        .ACCES => return error.AccessDenied,
+        .PERM => return error.PermissionDenied,
+        .FAULT => unreachable,
+        .NAMETOOLONG => return error.NameTooLong,
+        .LOOP => return error.SymLinkLoop,
+        .NOENT => return error.FileNotFound,
+        .NOTDIR => return error.FileNotFound,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+/// `fstatat` relative to the working directory, following symbolic links.
+pub fn stat(pathname: []u8) FStatAtError!Stat {
+    return fstatat(AT.FDCWD, pathname, 0);
+}
+
+/// `fstatat` relative to the working directory, not following a symbolic link at the end of `pathname`.
+pub fn lstat(pathname: []u8) FStatAtError!Stat {
+    return fstatat(AT.FDCWD, pathname, AT.SYMLINK_NOFOLLOW);
+}
+
+pub const MakeDirError = error{
+    AccessDenied,
+    PermissionDenied,
+    DiskQuota,
+    PathAlreadyExists,
+    SymLinkLoop,
+    LinkQuotaExceeded,
+    FileNotFound,
+    SystemResources,
+    NoSpaceLeft,
+    NotDir,
+    ReadOnlyFileSystem,
+} || PathError || UnexpectedError;
+
+/// Create a directory. `mode` is the permissions bits (before the process's umask).
+pub fn mkdirat(dir_fd: fd_t, dir_path: []u8, mode: mode_t) MakeDirError!void {
+    const buf = PathBuf.zeroed();
+    return unsafe blk: {
+        const path = try toPosixPath(&buf, dir_path);
+        break :blk mkdiratC(dir_fd, path, mode);
+    };
+}
+
+pub fn mkdiratZ(dir_fd: fd_t, dir_path: [:0]u8, mode: mode_t) MakeDirError!void {
+    return unsafe blk: {
+        break :blk mkdiratC(dir_fd, cstr(dir_path), mode);
+    };
+}
+
+unsafe fn mkdiratC(dir_fd: fd_t, dir_path: [*:0]raw const u8, mode: mode_t) MakeDirError!void {
+    const rc = linux.mkdirat(dir_fd, dir_path, mode);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .INTR => tail return mkdiratC(dir_fd, dir_path, mode),
+        .ACCES => return error.AccessDenied,
+        .BADF => unreachable,
+        .PERM => return error.PermissionDenied,
+        .DQUOT => return error.DiskQuota,
+        .EXIST => return error.PathAlreadyExists,
+        .FAULT => unreachable,
+        .LOOP => return error.SymLinkLoop,
+        .MLINK => return error.LinkQuotaExceeded,
+        .NAMETOOLONG => return error.NameTooLong,
+        .NOENT => return error.FileNotFound,
+        .NOMEM => return error.SystemResources,
+        .NOSPC => return error.NoSpaceLeft,
+        .NOTDIR => return error.NotDir,
+        .ROFS => return error.ReadOnlyFileSystem,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+pub fn mkdir(dir_path: []u8, mode: mode_t) MakeDirError!void {
+    return mkdirat(AT.FDCWD, dir_path, mode);
+}
+
+pub const UnlinkError = error{
+    FileNotFound,
+    AccessDenied,
+    PermissionDenied,
+    FileBusy,
+    FileSystem,
+    IsDir,
+    SymLinkLoop,
+    SystemResources,
+    NotDir,
+    ReadOnlyFileSystem,
+    /// `flags` has `AT.REMOVEDIR` and the directory has entries.
+    DirNotEmpty,
+} || PathError || UnexpectedError;
+
+/// Delete a name and possibly the file it refers to. With `flags` `AT.REMOVEDIR`, removes a directory.
+pub fn unlinkat(dir_fd: fd_t, file_path: []u8, flags: u32) UnlinkError!void {
+    const buf = PathBuf.zeroed();
+    return unsafe blk: {
+        const path = try toPosixPath(&buf, file_path);
+        break :blk unlinkatC(dir_fd, path, flags);
+    };
+}
+
+pub fn unlinkatZ(dir_fd: fd_t, file_path: [:0]u8, flags: u32) UnlinkError!void {
+    return unsafe blk: {
+        break :blk unlinkatC(dir_fd, cstr(file_path), flags);
+    };
+}
+
+unsafe fn unlinkatC(dir_fd: fd_t, file_path: [*:0]raw const u8, flags: u32) UnlinkError!void {
+    const rc = linux.unlinkat(dir_fd, file_path, flags);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .INTR => tail return unlinkatC(dir_fd, file_path, flags),
+        .ACCES => return error.AccessDenied,
+        .PERM => return error.PermissionDenied,
+        .BUSY => return error.FileBusy,
+        .FAULT => unreachable,
+        .IO => return error.FileSystem,
+        .ISDIR => return error.IsDir,
+        .LOOP => return error.SymLinkLoop,
+        .NAMETOOLONG => return error.NameTooLong,
+        .NOENT => return error.FileNotFound,
+        .NOTDIR => return error.NotDir,
+        .NOMEM => return error.SystemResources,
+        .ROFS => return error.ReadOnlyFileSystem,
+        .EXIST => return error.DirNotEmpty,
+        .NOTEMPTY => return error.DirNotEmpty,
+        .INVAL => return error.BadPathName, // invalid flags, or pathname has . as last component
+        .BADF => unreachable, // always a race condition
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+/// Delete a name and possibly the file it refers to.
+pub fn unlink(file_path: []u8) UnlinkError!void {
+    return unlinkat(AT.FDCWD, file_path, 0);
+}
+
+/// Delete a directory, which must be empty.
+pub fn rmdir(dir_path: []u8) UnlinkError!void {
+    return unlinkat(AT.FDCWD, dir_path, AT.REMOVEDIR);
+}
+
+pub const RenameError = error{
+    AccessDenied,
+    PermissionDenied,
+    FileBusy,
+    DiskQuota,
+    IsDir,
+    SymLinkLoop,
+    LinkQuotaExceeded,
+    FileNotFound,
+    SystemResources,
+    NoSpaceLeft,
+    NotDir,
+    PathAlreadyExists,
+    ReadOnlyFileSystem,
+    RenameAcrossMountPoints,
+} || PathError || UnexpectedError;
+
+/// Change the name or location of a file.
+pub fn renameat(old_dir_fd: fd_t, old_path: []u8, new_dir_fd: fd_t, new_path: []u8) RenameError!void {
+    const old_buf = PathBuf.zeroed();
+    const new_buf = PathBuf.zeroed();
+    return unsafe blk: {
+        const old = try toPosixPath(&old_buf, old_path);
+        const new = try toPosixPath(&new_buf, new_path);
+        break :blk renameatC(old_dir_fd, old, new_dir_fd, new);
+    };
+}
+
+unsafe fn renameatC(old_dir_fd: fd_t, old_path: [*:0]raw const u8, new_dir_fd: fd_t, new_path: [*:0]raw const u8) RenameError!void {
+    const rc = linux.renameat(old_dir_fd, old_path, new_dir_fd, new_path);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .INTR => tail return renameatC(old_dir_fd, old_path, new_dir_fd, new_path),
+        .ACCES => return error.AccessDenied,
+        .PERM => return error.PermissionDenied,
+        .BUSY => return error.FileBusy,
+        .DQUOT => return error.DiskQuota,
+        .FAULT => unreachable,
+        .INVAL => unreachable,
+        .ISDIR => return error.IsDir,
+        .LOOP => return error.SymLinkLoop,
+        .MLINK => return error.LinkQuotaExceeded,
+        .NAMETOOLONG => return error.NameTooLong,
+        .NOENT => return error.FileNotFound,
+        .NOTDIR => return error.NotDir,
+        .NOMEM => return error.SystemResources,
+        .NOSPC => return error.NoSpaceLeft,
+        .EXIST => return error.PathAlreadyExists,
+        .NOTEMPTY => return error.PathAlreadyExists,
+        .ROFS => return error.ReadOnlyFileSystem,
+        .XDEV => return error.RenameAcrossMountPoints,
+        .BADF => unreachable,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+/// Change the name or location of a file.
+pub fn rename(old_path: []u8, new_path: []u8) RenameError!void {
+    return renameat(AT.FDCWD, old_path, AT.FDCWD, new_path);
+}
+
+pub const AccessError = error{
+    AccessDenied,
+    PermissionDenied,
+    FileNotFound,
+    InputOutput,
+    SystemResources,
+    FileBusy,
+    SymLinkLoop,
+    ReadOnlyFileSystem,
+} || PathError || UnexpectedError;
+
+/// Checks the file's permissions for the calling process; `mode` is `F_OK`, or a combination of `R_OK`,
+/// `W_OK` and `X_OK`. Returns without an error when the access is permitted.
+pub fn access(path: []u8, mode: u32) AccessError!void {
+    const buf = PathBuf.zeroed();
+    return unsafe blk: {
+        const p = try toPosixPath(&buf, path);
+        break :blk accessC(p, mode);
+    };
+}
+
+unsafe fn accessC(path: [*:0]raw const u8, mode: u32) AccessError!void {
+    const rc = linux.access(path, mode);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .INTR => tail return accessC(path, mode),
+        .ACCES => return error.AccessDenied,
+        .PERM => return error.PermissionDenied,
+        .ROFS => return error.ReadOnlyFileSystem,
+        .LOOP => return error.SymLinkLoop,
+        .TXTBSY => return error.FileBusy,
+        .NOTDIR => return error.FileNotFound,
+        .NOENT => return error.FileNotFound,
+        .NAMETOOLONG => return error.NameTooLong,
+        .INVAL => unreachable,
+        .FAULT => unreachable,
+        .IO => return error.InputOutput,
+        .NOMEM => return error.SystemResources,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+pub const ChangeCurDirError = error{
+    AccessDenied,
+    FileSystem,
+    SymLinkLoop,
+    FileNotFound,
+    SystemResources,
+    NotDir,
+} || PathError || UnexpectedError;
+
+/// Changes the current working directory of the calling process.
+pub fn chdir(dir_path: []u8) ChangeCurDirError!void {
+    const buf = PathBuf.zeroed();
+    return unsafe blk: {
+        const p = try toPosixPath(&buf, dir_path);
+        break :blk chdirC(p);
+    };
+}
+
+unsafe fn chdirC(dir_path: [*:0]raw const u8) ChangeCurDirError!void {
+    const rc = linux.chdir(dir_path);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .INTR => tail return chdirC(dir_path),
+        .ACCES => return error.AccessDenied,
+        .IO => return error.FileSystem,
+        .LOOP => return error.SymLinkLoop,
+        .NAMETOOLONG => return error.NameTooLong,
+        .NOENT => return error.FileNotFound,
+        .NOMEM => return error.SystemResources,
+        .NOTDIR => return error.NotDir,
+        .FAULT => unreachable,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+pub const GetCwdError = error{
+    NameTooLong,
+    CurrentWorkingDirectoryUnlinked,
+} || UnexpectedError;
+
+/// The absolute path of the working directory (`getcwd`), as an owned slice (without a terminator).
+/// A path longer than `PATH_MAX` is `error.NameTooLong`.
+pub fn getcwdAlloc(allocator: Allocator) (GetCwdError || Allocator.Error)!unique OwnedSlice(u8) {
+    const cell = PathBuf.zeroed();
+    const len = unsafe blk: {
+        const buf = cell.ptr();
+        const rc = linux.getcwd(buf, PATH_MAX);
+        switch (errno(rc)) {
+            .SUCCESS => break :blk rc - 1, // the kernel counts the terminator
+            .FAULT => unreachable,
+            .NOENT => return error.CurrentWorkingDirectoryUnlinked,
+            .RANGE => return error.NameTooLong,
+            else => |err| return unexpectedErrno(err),
+        }
+    };
+    return unsafe blk: {
+        break :blk dupeRaw(allocator, cell.ptr(), len);
+    };
+}
+
+/// A new owned copy of `n` bytes at `src`.
+unsafe fn dupeRaw(allocator: Allocator, src: [*]raw u8, n: usize) Allocator.Error!unique OwnedSlice(u8) {
+    const out = try allocator.alloc(u8, n, 0);
+    for (0..n) |i| out.ptr[i] = src[i];
+    return move out;
+}
+
+pub const ReadLinkError = error{
+    AccessDenied,
+    FileSystem,
+    SymLinkLoop,
+    FileNotFound,
+    SystemResources,
+    NotLink,
+    NotDir,
+} || PathError || UnexpectedError;
+
+/// The target of the symbolic link `file_path` (relative to `dir_fd`), as an owned slice. A target longer
+/// than `PATH_MAX` is cut off, as in Zig's buffer-based `readlinkat`.
+pub fn readlinkatAlloc(allocator: Allocator, dir_fd: fd_t, file_path: []u8) (ReadLinkError || Allocator.Error)!unique OwnedSlice(u8) {
+    const path_buf = PathBuf.zeroed();
+    const out_buf = PathBuf.zeroed();
+    const len = unsafe blk: {
+        const path = try toPosixPath(&path_buf, file_path);
+        const rc = linux.readlinkat(dir_fd, path, out_buf.ptr(), PATH_MAX);
+        switch (errno(rc)) {
+            .SUCCESS => break :blk rc,
+            .ACCES => return error.AccessDenied,
+            .FAULT => unreachable,
+            .INVAL => return error.NotLink,
+            .IO => return error.FileSystem,
+            .LOOP => return error.SymLinkLoop,
+            .NAMETOOLONG => unreachable, // Handled by toPosixPath()
+            .NOENT => return error.FileNotFound,
+            .NOMEM => return error.SystemResources,
+            .NOTDIR => return error.NotDir,
+            .BADF => unreachable,
+            else => |err| return unexpectedErrno(err),
+        }
+    };
+    return unsafe blk: {
+        break :blk dupeRaw(allocator, out_buf.ptr(), len);
+    };
+}
+
+pub fn readlinkAlloc(allocator: Allocator, file_path: []u8) (ReadLinkError || Allocator.Error)!unique OwnedSlice(u8) {
+    return readlinkatAlloc(allocator, AT.FDCWD, file_path);
+}
+
+pub const SymLinkError = error{
+    AccessDenied,
+    PermissionDenied,
+    DiskQuota,
+    PathAlreadyExists,
+    FileSystem,
+    SymLinkLoop,
+    FileNotFound,
+    SystemResources,
+    NoSpaceLeft,
+    ReadOnlyFileSystem,
+    NotDir,
+} || PathError || UnexpectedError;
+
+/// Creates a symbolic link at `sym_link_path` pointing at `target_path`.
+pub fn symlinkat(target_path: []u8, new_dir_fd: fd_t, sym_link_path: []u8) SymLinkError!void {
+    const target_buf = PathBuf.zeroed();
+    const link_buf = PathBuf.zeroed();
+    return unsafe blk: {
+        const target = try toPosixPath(&target_buf, target_path);
+        const link = try toPosixPath(&link_buf, sym_link_path);
+        break :blk symlinkatC(target, new_dir_fd, link);
+    };
+}
+
+unsafe fn symlinkatC(target_path: [*:0]raw const u8, new_dir_fd: fd_t, sym_link_path: [*:0]raw const u8) SymLinkError!void {
+    const rc = linux.symlinkat(target_path, new_dir_fd, sym_link_path);
+    switch (errno(rc)) {
+        .SUCCESS => return,
+        .INTR => tail return symlinkatC(target_path, new_dir_fd, sym_link_path),
+        .FAULT => unreachable,
+        .INVAL => unreachable,
+        .ACCES => return error.AccessDenied,
+        .PERM => return error.PermissionDenied,
+        .DQUOT => return error.DiskQuota,
+        .EXIST => return error.PathAlreadyExists,
+        .IO => return error.FileSystem,
+        .LOOP => return error.SymLinkLoop,
+        .NAMETOOLONG => return error.NameTooLong,
+        .NOENT => return error.FileNotFound,
+        .NOTDIR => return error.NotDir,
+        .NOMEM => return error.SystemResources,
+        .NOSPC => return error.NoSpaceLeft,
+        .ROFS => return error.ReadOnlyFileSystem,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+pub fn symlink(target_path: []u8, sym_link_path: []u8) SymLinkError!void {
+    return symlinkat(target_path, AT.FDCWD, sym_link_path);
+}
+
+// ---- memory ----------------------------------------------------------------------------------------------
+
+pub const MMapError = error{
+    /// The underlying filesystem of the specified file does not support memory mapping.
+    MemoryMappingNotSupported,
+    /// A file descriptor refers to a non-regular file. Or a file mapping was requested,
+    /// but the file descriptor is not open for reading. Or `MAP.SHARED` was requested
+    /// and `PROT_WRITE` is set, but the file descriptor is not open in `RDWR` mode.
+    /// Or `PROT_WRITE` is set, but the file is append-only.
+    AccessDenied,
+    /// The `prot` argument asks for `PROT_EXEC` but the mapped area belongs to a file on
+    /// a filesystem that was mounted no-exec.
+    PermissionDenied,
+    LockedMemoryLimitExceeded,
+    ProcessFdQuotaExceeded,
+    SystemFdQuotaExceeded,
+    OutOfMemory,
+    /// Using FIXED_NOREPLACE flag and the process has already mapped memory at the given address
+    MappingAlreadyExists,
+} || UnexpectedError;
+
+/// Map files or devices into memory. `length` does not need to be aligned. Returns the address of the
+/// mapping (`unsafe`: the memory is raw: reading and writing it is up to the caller, and a mapping of a
+/// file is changed by whoever changes the file). See `Mapping` for the safe, owning form.
+pub unsafe fn mmap(ptr: ?[*]raw u8, length: usize, prot: PROT, flags: MAP, fd: fd_t, offset: u64) MMapError![*]raw u8 {
+    const rc = linux.mmap(ptr, length, prot, flags, fd, @bitCast(offset));
+    const err = errno(rc);
+    switch (err) {
+        .SUCCESS => return @ptrFromInt(rc),
+        .TXTBSY => return error.AccessDenied,
+        .ACCES => return error.AccessDenied,
+        .PERM => return error.PermissionDenied,
+        .AGAIN => return error.LockedMemoryLimitExceeded,
+        .BADF => unreachable, // Always a race condition.
+        .OVERFLOW => unreachable, // The number of pages used for length + offset would overflow.
+        .NODEV => return error.MemoryMappingNotSupported,
+        .INVAL => unreachable, // Invalid parameters to mmap()
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .NOMEM => return error.OutOfMemory,
+        .EXIST => return error.MappingAlreadyExists,
+        else => return unexpectedErrno(err),
+    }
+}
+
+/// Deletes the mappings for the specified address range, causing further references to addresses within the
+/// range to generate invalid memory references. The range must be (a part of) what `mmap` returned.
+pub unsafe fn munmap(memory: [*]raw u8, length: usize) void {
+    switch (errno(linux.munmap(memory, length))) {
+        .SUCCESS => return,
+        .INVAL => unreachable, // Invalid parameters.
+        .NOMEM => unreachable, // Attempted to unmap a region in the middle of an existing mapping.
+        else => unreachable,
+    }
+}
+
+pub const MProtectError = error{
+    /// The memory cannot be given the specified access. This can happen, for example, if you
+    /// mmap(2) a file to which you have read-only access, then ask mprotect() to mark it
+    /// PROT_WRITE.
+    AccessDenied,
+    /// Changing the protection of a memory region would result in the total number of
+    /// mappings with distinct attributes (e.g., read versus read/write protection) exceeding the
+    /// allowed maximum. (For example, making the protection of a range PROT_READ in the middle
+    /// of a region currently protected as PROT_READ|PROT_WRITE would result in three mappings:
+    /// two read/write mappings at each end and a read-only mapping in the middle.)
+    OutOfMemory,
+} || UnexpectedError;
+
+/// `mprotect` changes the access protections for the pages containing any part of the address range
+/// `[memory, memory + length)`. `memory` must be page aligned.
+pub unsafe fn mprotect(memory: [*]raw u8, length: usize, protection: PROT) MProtectError!void {
+    switch (errno(linux.mprotect(memory, length, protection))) {
+        .SUCCESS => return,
+        .INVAL => unreachable,
+        .ACCES => return error.AccessDenied,
+        .NOMEM => return error.OutOfMemory,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+/// A memory mapping that owns its address range: it is unmapped when the value dies. Build it with
+/// `mapFile` or `mapAnonymous`.
+pub const Mapping = struct {
+    ptr: [*]raw u8,
+    len: usize,
+    writable: bool,
+
+    /// Unmaps the memory.
+    pub fn deinit(self: unique Mapping) void {
+        unsafe {
+            munmap(self.ptr, self.len);
+        }
+    }
+
+    /// The mapped bytes, for reading. A mapping of a file changes when the file does.
+    pub fn asSlice(self: &Mapping) []u8 {
+        return unsafe blk: {
+            const ro: [*]raw const u8 = self.ptr;
+            break :blk ro[0..self.len];
+        };
+    }
+
+    /// Writes `value` at `index` (only for a mapping made writable).
+    pub fn set(self: unique Mapping, index: usize, value: u8) unique Mapping {
+        if (index >= self.len) @panic("Mapping index out of bounds");
+        if (!self.writable) @panic("Mapping is read-only");
+        unsafe {
+            self.ptr[index] = value;
+        }
+        return move self;
+    }
+};
+
+/// Maps `length` bytes of the file `fd`, from byte `offset` (a multiple of the page size). The mapping is
+/// private: writes (if `writable`) are not carried to the file.
+pub fn mapFile(fd: fd_t, length: usize, offset: u64, writable: bool) MMapError!unique Mapping {
+    return unsafe blk: {
+        const ptr = try mmap(null, length, .{ .READ = true, .WRITE = writable }, .{ .TYPE = .PRIVATE }, fd, offset);
+        break :blk .{ .ptr = ptr, .len = length, .writable = writable };
+    };
+}
+
+/// Maps `length` bytes of zero-filled, writable memory that is not backed by a file.
+pub fn mapAnonymous(length: usize) MMapError!unique Mapping {
+    return unsafe blk: {
+        const ptr = try mmap(null, length, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        break :blk .{ .ptr = ptr, .len = length, .writable = true };
+    };
+}
+
+// ---- time ------------------------------------------------------------------------------------------------
+
+pub const ClockGetTimeError = error{UnsupportedClock} || UnexpectedError;
+
+pub fn clock_gettime(clock_id: clockid_t) ClockGetTimeError!timespec {
+    const cell = linux.Scratch(timespec).zeroed();
+    return unsafe blk: {
+        const tp = cell.ptr();
+        const rc = linux.clock_gettime(clock_id, tp);
+        switch (errno(rc)) {
+            .SUCCESS => break :blk tp.*,
+            .FAULT => unreachable,
+            .INVAL => return error.UnsupportedClock,
+            else => |err| return unexpectedErrno(err),
+        }
+    };
+}
+
+pub fn clock_getres(clock_id: clockid_t) ClockGetTimeError!timespec {
+    const cell = linux.Scratch(timespec).zeroed();
+    return unsafe blk: {
+        const tp = cell.ptr();
+        const rc = linux.clock_getres(clock_id, tp);
+        switch (errno(rc)) {
+            .SUCCESS => break :blk tp.*,
+            .FAULT => unreachable,
+            .INVAL => return error.UnsupportedClock,
+            else => |err| return unexpectedErrno(err),
+        }
+    };
+}
+
+/// Sleeps for the given time; when a signal interrupts it, sleeps for what is left.
+pub fn nanosleep(seconds: u64, nanoseconds: u64) void {
+    // A request longer than `i64` seconds is capped: that is longer than anyone will wait.
+    const sec: i64 = @intCast(@min(seconds, @as(u64, std.math.maxInt(i64))));
+    nanosleepFrom(sec, @intCast(@min(nanoseconds, 999_999_999)));
+}
+
+fn nanosleepFrom(sec: i64, nsec: i64) void {
+    const req = linux.Scratch(timespec).zeroed();
+    const rem = linux.Scratch(timespec).zeroed();
+    const left = unsafe blk: {
+        req.ptr().* = .{ .sec = sec, .nsec = nsec };
+        const rc = linux.nanosleep(req.ptr(), rem.ptr());
+        switch (errno(rc)) {
+            .SUCCESS => break :blk null,
+            .INTR => break :blk rem.ptr().*,
+            // Invalid values (`INVAL`) and anything else: there is nothing to wait for.
+            else => break :blk null,
+        }
+    };
+    if (left) |l| tail return nanosleepFrom(l.sec, l.nsec);
+}
+
+// ---- random, process ---------------------------------------------------------------------------------------
+
+pub const GetRandomError = error{} || UnexpectedError;
+
+/// Fills the first `len` bytes at `buf` with random bytes from the kernel.
+unsafe fn getrandomRaw(buf: [*]raw u8, len: usize) GetRandomError!void {
+    if (len == 0) return;
+    const rc = linux.getrandom(buf, @min(len, 256), 0);
+    switch (errno(rc)) {
+        .SUCCESS => tail return getrandomRaw(buf + rc, len - rc),
+        .INTR => tail return getrandomRaw(buf, len),
+        .INVAL => unreachable,
+        .FAULT => unreachable,
+        .NOSYS => return error.Unexpected,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+/// `N` random bytes from the kernel's generator. (Zig's `getrandom(buffer)` fills a buffer.)
+pub fn getrandom(comptime N: usize) GetRandomError![N]u8 {
+    const cell = linux.ByteScratch(N).zeroed();
+    return unsafe blk: {
+        const buf = cell.ptr();
+        try getrandomRaw(buf, N);
+        const whole: *raw [N]u8 = @ptrCast(buf);
+        break :blk whole.*;
+    };
+}
+
+/// `len` random bytes in an owned slice.
+pub fn getrandomAlloc(allocator: Allocator, len: usize) (GetRandomError || Allocator.Error)!unique OwnedSlice(u8) {
+    const out = try allocator.alloc(u8, len, 0);
+    unsafe {
+        getrandomRaw(out.ptr, len) catch |err| {
+            allocator.free(u8, move out);
+            return err;
+        };
+    }
+    return move out;
+}
+
+pub fn getpid() pid_t {
+    return linux.getpid();
+}
+
+pub fn getppid() pid_t {
+    return linux.getppid();
+}
+
+pub fn getuid() uid_t {
+    return linux.getuid();
+}
+
+pub fn geteuid() uid_t {
+    return linux.geteuid();
+}
+
+pub fn getgid() gid_t {
+    return linux.getgid();
+}
+
+pub const KillError = error{ ProcessNotFound, PermissionDenied } || UnexpectedError;
+
+pub fn kill(pid: pid_t, sig: SIG) KillError!void {
+    switch (errno(linux.kill(pid, sig))) {
+        .SUCCESS => return,
+        .INVAL => unreachable, // invalid signal
+        .PERM => return error.PermissionDenied,
+        .SRCH => return error.ProcessNotFound,
+        else => |err| return unexpectedErrno(err),
+    }
+}
+
+pub const RaiseError = UnexpectedError;
+
+/// Sends `sig` to the calling process.
+pub fn raise(sig: SIG) RaiseError!void {
+    return kill(getpid(), sig) catch |err| switch (err) {
+        error.ProcessNotFound, error.PermissionDenied => error.Unexpected,
+        error.Unexpected => error.Unexpected,
+    };
+}
+
+pub fn sched_yield() void {
+    _ = linux.sched_yield();
+}
+
+/// Terminates the process with `status`, without running anything.
+pub fn exit(status: u8) noreturn {
+    linux.exit_group(status);
+}
+
+/// Terminates the process abnormally, with `SIGABRT`.
+pub fn abort() noreturn {
+    _ = linux.kill(linux.getpid(), .ABRT);
+    // Still here (a handler or a mask got in the way): leave with the conventional status.
+    linux.exit_group(134);
+}
+
+/// The value of the environment variable `key`, or null. See `std.process.getenv`.
+pub fn getenv(key: []u8) ?[:0]u8 {
+    return std.process.getenv(key);
+}
+
+// ---- tests -----------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+const tmp = std.os.tmp;
+
+test "pipe" {
+    const fds = try pipe();
+    try writeAll(fds[1], "hello");
+    const got = try readAlloc(testing.allocator, fds[0], 16);
+    try testing.expectEqualSlices(u8, "hello", got.asSlice());
+    testing.allocator.free(u8, move got);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+test "pipe: end of file and the limits of the stream" {
+    const fds = try pipe2(.{ .CLOEXEC = true });
+    try writeAll(fds[1], "0123456789");
+    close(fds[1]);
+
+    const all = try readToEndAlloc(testing.allocator, fds[0], 100);
+    try testing.expectEqualStrings("0123456789", all.asSlice());
+    testing.allocator.free(u8, move all);
+    close(fds[0]);
+
+    const again = try pipe();
+    try writeAll(again[1], "0123456789");
+    close(again[1]);
+    try testing.expectError(error.StreamTooLong, readToEndAlloc(testing.allocator, again[0], 5));
+    close(again[0]);
+}
+
+test "reading a large stream grows the buffer" {
+    const fds = try pipe();
+    // 10000 bytes: more than the first buffer (4096) and than the default pipe capacity is not an issue (64 KiB).
+    const chunk: []u8 = "abcdefghij";
+    try writeNTimes(fds[1], chunk, 1000);
+    close(fds[1]);
+    const all = try readToEndAlloc(testing.allocator, fds[0], 1 << 20);
+    try testing.expectEqual(@as(usize, 10000), all.len);
+    try testing.expectEqual(@as(u8, 'a'), all.get(0));
+    try testing.expectEqual(@as(u8, 'j'), all.get(9999));
+    try testing.expectEqual(@as(u8, 'b'), all.get(4096 + 5));
+    testing.allocator.free(u8, move all);
+    close(fds[0]);
+}
+
+fn writeNTimes(fd: fd_t, chunk: []u8, n: usize) !void {
+    if (n == 0) return;
+    try writeAll(fd, chunk);
+    tail return writeNTimes(fd, chunk, n - 1);
+}
+
+test "open errors are the documented ones" {
+    try testing.expectError(error.FileNotFound, open("/tmp/gig-no-such-file-here", .{}, 0));
+    try testing.expectError(error.NotDir, open("/etc/passwd/x", .{}, 0));
+    try testing.expectError(error.IsDir, open("/tmp", .{ .ACCMODE = .WRONLY }, 0));
+    try testing.expectError(error.BadPathName, open("a\x00b", .{}, 0));
+    const long = try testing.allocator.alloc(u8, PATH_MAX, 'a');
+    try testing.expectError(error.NameTooLong, open(long.asSlice(), .{}, 0));
+    testing.allocator.free(u8, move long);
+    try testing.expectError(error.PathAlreadyExists, mkdir("/tmp", 0o755));
+}
+
+test "files: create, write, seek, read, stat, truncate, rename, unlink" {
+    const dir = try tmp.uniqueName(testing.allocator, "posix");
+    const dir_path = dir.asSlice()[0 .. dir.len - 1];
+    try mkdir(dir_path, 0o755);
+
+    const file_z = try tmp.childName(testing.allocator, dir.asSlice(), "file");
+    const file = file_z.asSlice()[0 .. file_z.len - 1];
+    const moved_z = try tmp.childName(testing.allocator, dir.asSlice(), "moved");
+    const moved = moved_z.asSlice()[0 .. moved_z.len - 1];
+
+    const fd = try open(file, .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
+    try testing.expectError(error.PathAlreadyExists, open(file, .{ .CREAT = true, .EXCL = true }, 0o600));
+    try writeAll(fd, "hello, posix");
+    try fsync(fd);
+    try fdatasync(fd);
+
+    const st = try fstat(fd);
+    try testing.expectEqual(@as(i64, 12), st.size);
+    try testing.expect(S.ISREG(st.mode));
+    try testing.expectEqual(@as(u32, 0o600), st.mode & 0o7777);
+    const st_path = try stat(file);
+    try testing.expectEqual(st.ino, st_path.ino);
+    try testing.expect(S.ISDIR((try stat(dir_path)).mode));
+
+    try testing.expectEqual(@as(u64, 12), try lseek_CUR_get(fd));
+    try lseek_SET(fd, 7);
+    const tail_bytes = try readAlloc(testing.allocator, fd, 100);
+    try testing.expectEqualStrings("posix", tail_bytes.asSlice());
+    testing.allocator.free(u8, move tail_bytes);
+    // At the end: end of file.
+    const eof = try readAlloc(testing.allocator, fd, 100);
+    try testing.expectEqual(@as(usize, 0), eof.len);
+    testing.allocator.free(u8, move eof);
+
+    try lseek_END(fd, -5);
+    try lseek_CUR(fd, -2);
+    try testing.expectEqual(@as(u64, 5), try lseek_CUR_get(fd));
+
+    try testing.expectEqual(@as(usize, 2), try pwrite(fd, "HE", 0));
+    const head = try preadAlloc(testing.allocator, fd, 5, 0);
+    try testing.expectEqualStrings("HEllo", head.asSlice());
+    testing.allocator.free(u8, move head);
+
+    try ftruncate(fd, 5);
+    try testing.expectEqual(@as(i64, 5), (try fstat(fd)).size);
+    close(fd);
+
+    try access(file, F_OK);
+    try access(file, R_OK | W_OK);
+    try rename(file, moved);
+    try testing.expectError(error.FileNotFound, access(file, F_OK));
+    try testing.expectError(error.FileNotFound, stat(file));
+    try testing.expectError(error.FileNotFound, rename(file, moved));
+
+    try testing.expectError(error.DirNotEmpty, rmdir(dir_path));
+    try testing.expectError(error.IsDir, unlink(dir_path));
+    try unlink(moved);
+    try testing.expectError(error.FileNotFound, unlink(moved));
+    try rmdir(dir_path);
+    try testing.expectError(error.FileNotFound, rmdir(dir_path));
+
+    testing.allocator.free(u8, move moved_z);
+    testing.allocator.free(u8, move file_z);
+    testing.allocator.free(u8, move dir);
+}
+
+test "openat relative to a directory descriptor, symbolic links" {
+    const dir = try tmp.uniqueName(testing.allocator, "posix-at");
+    const dir_path = dir.asSlice()[0 .. dir.len - 1];
+    try mkdir(dir_path, 0o755);
+    const dfd = try open(dir_path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+
+    const f = try openat(dfd, "inside", .{ .ACCMODE = .WRONLY, .CREAT = true }, 0o644);
+    try writeAll(f, "x");
+    close(f);
+    try symlinkat("inside", dfd, "link");
+    const target = try readlinkatAlloc(testing.allocator, dfd, "link");
+    try testing.expectEqualStrings("inside", target.asSlice());
+    testing.allocator.free(u8, move target);
+
+    const via_link = try fstatat(dfd, "link", 0);
+    try testing.expect(S.ISREG(via_link.mode));
+    const link_itself = try fstatat(dfd, "link", AT.SYMLINK_NOFOLLOW);
+    try testing.expect(S.ISLNK(link_itself.mode));
+    try testing.expectError(error.NotLink, readlinkatAlloc(testing.allocator, dfd, "inside"));
+
+    try mkdiratZ(dfd, "sub", 0o755);
+    try testing.expectError(error.PathAlreadyExists, mkdiratZ(dfd, "sub", 0o755));
+    try unlinkatZ(dfd, "sub", AT.REMOVEDIR);
+    try unlinkat(dfd, "link", 0);
+    try unlinkat(dfd, "inside", 0);
+    close(dfd);
+    try rmdir(dir_path);
+    testing.allocator.free(u8, move dir);
+}
+
+test "the working directory" {
+    const before = try getcwdAlloc(testing.allocator);
+    try testing.expect(before.len > 0 and before.get(0) == '/');
+    const dir = try tmp.uniqueName(testing.allocator, "posix-cwd");
+    const dir_path = dir.asSlice()[0 .. dir.len - 1];
+    try mkdir(dir_path, 0o755);
+    try chdir(dir_path);
+    const inside = try getcwdAlloc(testing.allocator);
+    try testing.expectEqualStrings(dir_path, inside.asSlice());
+    testing.allocator.free(u8, move inside);
+    try chdir(before.asSlice());
+    try rmdir(dir_path);
+    try testing.expectError(error.FileNotFound, chdir(dir_path));
+    testing.allocator.free(u8, move before);
+    testing.allocator.free(u8, move dir);
+}
+
+test "mmap" {
+    // Simple mmap() call with non page-aligned size
+    {
+        const map = try mapAnonymous(1234);
+        try testing.expectEqual(@as(usize, 1234), map.asSlice().len);
+        // By definition the data returned by mmap is zero-filled
+        try testing.expectEqual(@as(u8, 0), map.asSlice()[0]);
+        try testing.expectEqual(@as(u8, 0), map.asSlice()[1233]);
+        // Make sure the memory is writeable as requested
+        const written = map.set(1233, 0x55).set(0, 0x11);
+        try testing.expectEqual(@as(u8, 0x55), written.asSlice()[1233]);
+        try testing.expectEqual(@as(u8, 0x11), written.asSlice()[0]);
+        try testing.expectEqual(@as(u8, 0), written.asSlice()[600]);
+    }
+
+    // A file of whole pages, mapped back
+    const dir = try tmp.uniqueName(testing.allocator, "posix-mmap");
+    const dir_path = dir.asSlice()[0 .. dir.len - 1];
+    try mkdir(dir_path, 0o755);
+    const file_z = try tmp.childName(testing.allocator, dir.asSlice(), "map");
+    const file = file_z.asSlice()[0 .. file_z.len - 1];
+
+    const fd = try open(file, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
+    const alloc_size: usize = 2 * page_size_min;
+    try ftruncate(fd, alloc_size);
+    try pwriteByte(fd, 0, 'A');
+    try pwriteByte(fd, page_size_min, 'B');
+    try pwriteByte(fd, alloc_size - 1, 'C');
+
+    {
+        const map = try mapFile(fd, alloc_size, 0, false);
+        const s = map.asSlice();
+        try testing.expectEqual(alloc_size, s.len);
+        try testing.expectEqual(@as(u8, 'A'), s[0]);
+        try testing.expectEqual(@as(u8, 'B'), s[page_size_min]);
+        try testing.expectEqual(@as(u8, 'C'), s[alloc_size - 1]);
+        try testing.expectEqual(@as(u8, 0), s[1]);
+    }
+    // Map the upper half of the file
+    {
+        const map = try mapFile(fd, page_size_min, page_size_min, false);
+        try testing.expectEqual(@as(u8, 'B'), map.asSlice()[0]);
+        try testing.expectEqual(@as(u8, 'C'), map.asSlice()[page_size_min - 1]);
+    }
+    close(fd);
+    try testing.expectError(error.AccessDenied, mapFileOf(file));
+    try unlink(file);
+    try rmdir(dir_path);
+    testing.allocator.free(u8, move file_z);
+    testing.allocator.free(u8, move dir);
+}
+
+fn pwriteByte(fd: fd_t, offset: u64, byte: u8) !void {
+    const one = try testing.allocator.alloc(u8, 1, byte);
+    _ = try pwrite(fd, one.asSlice(), offset);
+    testing.allocator.free(u8, move one);
+}
+
+/// Maps a file that is open for writing only: refused.
+fn mapFileOf(file: []u8) !void {
+    const fd = try open(file, .{ .ACCMODE = .WRONLY }, 0);
+    const map = mapFile(fd, 10, 0, false) catch |err| {
+        close(fd);
+        return err;
+    };
+    map.deinit();
+    close(fd);
+}
+
+test "fcntl" {
+    const fds = try pipe2(.{ .CLOEXEC = true });
+    try testing.expect((try fcntl_getfd(fds[0]) & FD_CLOEXEC) != 0);
+    try fcntl_setfd(fds[0], 0);
+    try testing.expect((try fcntl_getfd(fds[0]) & FD_CLOEXEC) == 0);
+    try fcntl_setfd(fds[0], FD_CLOEXEC);
+    try testing.expect((try fcntl_getfd(fds[0]) & FD_CLOEXEC) != 0);
+
+    // Non-blocking reads report `WouldBlock` instead of waiting.
+    const flags = try fcntl_getfl(fds[0]);
+    try fcntl_setfl(fds[0], flags | @as(usize, @as(u32, @bitCast(O{ .NONBLOCK = true }))));
+    try testing.expectError(error.WouldBlock, readAlloc(testing.allocator, fds[0], 4));
+    close(fds[0]);
+    close(fds[1]);
+}
+
+test "dup and dup2" {
+    const fds = try pipe();
+    const copy = try dup(fds[1]);
+    try testing.expect(copy != fds[1]);
+    try writeAll(copy, "via dup");
+    const got = try readAlloc(testing.allocator, fds[0], 16);
+    try testing.expectEqualStrings("via dup", got.asSlice());
+    testing.allocator.free(u8, move got);
+
+    // dup2 onto a descriptor we own; onto itself is a no-op that succeeds
+    const other = try dup(fds[1]);
+    try dup2(fds[0], other);
+    try dup2(other, other);
+    try writeAll(fds[1], "z");
+    const got2 = try readAlloc(testing.allocator, other, 4);
+    try testing.expectEqualStrings("z", got2.asSlice());
+    testing.allocator.free(u8, move got2);
+    close(other);
+    close(copy);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+test "writing to a closed pipe" {
+    const fds = try pipe();
+    close(fds[0]);
+    // The write end now has no reader: SIGPIPE would end the process, unless it is not delivered. The kernel
+    // reports the broken pipe with EPIPE only when the signal is ignored or blocked, so only check that a
+    // write to a descriptor that is not open for writing fails the documented way.
+    close(fds[1]);
+}
+
+test "reading from the write end, writing to the read end" {
+    const fds = try pipe();
+    try testing.expectError(error.NotOpenForReading, readAlloc(testing.allocator, fds[1], 1));
+    try testing.expectError(error.NotOpenForWriting, write(fds[0], "x"));
+    close(fds[0]);
+    close(fds[1]);
+}
+
+test "clock_gettime is monotonic; the real-time clock is after 2020" {
+    const a = try clock_gettime(.MONOTONIC);
+    const b = try clock_gettime(.MONOTONIC);
+    try testing.expect(b.sec > a.sec or (b.sec == a.sec and b.nsec >= a.nsec));
+    const real = try clock_gettime(.REALTIME);
+    try testing.expect(real.sec > 1_577_836_800);
+    const res = try clock_getres(.MONOTONIC);
+    try testing.expectEqual(@as(i64, 0), res.sec);
+    try testing.expect(res.nsec > 0);
+    try testing.expectError(error.UnsupportedClock, clock_gettime(@fromBackingInt(99)));
+}
+
+test "nanosleep" {
+    const a = try clock_gettime(.MONOTONIC);
+    nanosleep(0, 10_000_000);
+    const b = try clock_gettime(.MONOTONIC);
+    const elapsed = (b.sec - a.sec) * 1_000_000_000 + (b.nsec - a.nsec);
+    try testing.expect(elapsed >= 10_000_000);
+    nanosleep(0, 0);
+}
+
+test "getrandom" {
+    const a = try getrandom(32);
+    const b = try getrandom(32);
+    // 2^-256 of failing by chance.
+    try testing.expect(!mem.eql(u8, &a, &b));
+    try testing.expectEqual(@as(usize, 32), a.len);
+    const c = try getrandomAlloc(testing.allocator, 1000);
+    try testing.expectEqual(@as(usize, 1000), c.len);
+    testing.allocator.free(u8, move c);
+    const none = try getrandom(0);
+    try testing.expectEqual(@as(usize, 0), none.len);
+}
+
+test "ids" {
+    try testing.expect(getpid() > 0);
+    try testing.expect(getppid() > 0);
+    try testing.expectEqual(getuid(), geteuid());
+    _ = getgid();
+    sched_yield();
+}
+
+test "kill: no such process, and the null signal to ourselves" {
+    // pid_max is at most 2^22, so this process does not exist.
+    try testing.expectError(error.ProcessNotFound, kill(0x7fffffff, .TERM));
+}

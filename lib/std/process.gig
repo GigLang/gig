@@ -1,9 +1,25 @@
-//! Process-level entry types.
+//! Process-level entry types, the arguments and the environment of the process, and exiting.
 //!
 //! A program's `main` may take a single `std.process.Init`: the explicit capabilities of the process
 //! (its root region, its allocator and its I/O backend) instead of reaching for globals.
+//!
+//! The arguments and the environment: `std.start` (the entry point of an executable, `_start`) hands the
+//! stack pointer of the process to `saveStartInfo`, which records `argc`, `argv` and `envp`. Gig has no
+//! mutable globals, so they are kept in one page that is mapped, once, at a fixed address (the technique of
+//! `std.lang.Scope`). Without `std.start` (a library, or an object linked into another program) nothing is
+//! recorded, and the process has no arguments and an empty environment as far as this module can tell.
+//!
+//! Deviations from Zig: arguments and environment strings are slices of the memory the kernel put on the
+//! process's initial stack (valid for the life of the process), not copies; the iterators are plain values
+//! (`next` returns the item and the advanced iterator); `Child` is not ported (`std.process.Child`), and
+//! neither are the Windows and WASI branches.
 
 const std = @import("std.gig");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+const linux = std.os.linux;
+const posix = std.posix;
 
 /// What `pub fn main(init: std.process.Init)` receives.
 pub const Init = struct {
@@ -13,4 +29,288 @@ pub const Init = struct {
     gpa: std.mem.Allocator,
     /// The I/O backend the program runs on.
     io: std.Io,
+    /// The command line of the process.
+    args: Args,
 };
+
+// ---- the start information ---------------------------------------------------------------------------------
+
+/// Where the information is kept: a page mapped at this address (nothing else should be there).
+const info_addr: usize = 0x6f61_0000_0000;
+/// Marks the page as ours (and as filled in).
+const info_magic: u64 = 0x4749_4741_5247_5321;
+
+const StartInfo = struct {
+    magic: u64,
+    argc: usize,
+    /// The address of the array of `argc` argument pointers (followed by a null pointer).
+    argv: usize,
+    /// The address of the array of environment pointers (ending with a null pointer).
+    envp: usize,
+};
+
+/// The page that holds the `StartInfo`, mapped on first use. A page that was mapped by an earlier call (or
+/// by the parent of a forked process) is the same page.
+unsafe fn infoPage() *raw StartInfo {
+    const flags: linux.MAP = .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED_NOREPLACE = true };
+    const rc = linux.mmap(@ptrFromInt(info_addr), 4096, .{ .READ = true, .WRITE = true }, flags, -1, 0);
+    // Fresh and zeroed, or the page that is already there; anything else leaves the address with
+    // whatever is mapped there, and the magic number tells whether that is ours.
+    _ = rc;
+    return @ptrFromInt(info_addr);
+}
+
+/// Records the arguments and the environment of the process. Called once by `std.start`, with the pointer to
+/// the strings: `argv` is the address of the array of `argc` argument pointers, which is followed by `0` and
+/// the array of environment pointers.
+pub unsafe fn saveStartInfo(argc: usize, argv: usize, envp: usize) void {
+    const page = infoPage();
+    page.argc = argc;
+    page.argv = argv;
+    page.envp = envp;
+    page.magic = info_magic;
+}
+
+/// Like `saveStartInfo`, from the stack pointer at the entry of the process: `argc`, then the `argv` array,
+/// a null pointer, the `envp` array.
+pub unsafe fn saveStartInfoFromStack(sp: usize) void {
+    const words: [*]raw usize = @ptrFromInt(sp);
+    const argc = words[0];
+    saveStartInfo(argc, sp + 8, sp + 8 * (argc + 2));
+}
+
+/// The recorded information; all zero when there is none.
+fn startInfo() StartInfo {
+    return unsafe blk: {
+        const page = infoPage();
+        if (page.magic != info_magic) break :blk .{ .magic = 0, .argc = 0, .argv = 0, .envp = 0 };
+        break :blk page.*;
+    };
+}
+
+/// The length of the string at `p` (without the terminator).
+unsafe fn strlen(p: [*:0]raw const u8, i: usize) usize {
+    if (p[i] == 0) return i;
+    tail return strlen(p, i + 1);
+}
+
+/// The `0`-terminated string at address `addr`, as a slice.
+unsafe fn cstringAt(addr: usize) [:0]u8 {
+    const p: [*:0]raw const u8 = @ptrFromInt(addr);
+    return p[0..strlen(p, 0) :0];
+}
+
+/// The `index`-th pointer of the array at `base`, as an address (`0` for the null pointer that ends it).
+unsafe fn wordAt(base: usize, index: usize) usize {
+    const words: [*]raw const usize = @ptrFromInt(base);
+    return words[index];
+}
+
+// ---- arguments ---------------------------------------------------------------------------------------------
+
+/// The command line of the process.
+pub const Args = struct {
+    argc: usize,
+    argv: usize,
+
+    /// The number of arguments, including the program name.
+    pub fn count(self: Args) usize {
+        return self.argc;
+    }
+
+    /// The `index`-th argument (`0` is the program name), or null past the end.
+    pub fn get(self: Args, index: usize) ?[:0]u8 {
+        if (index >= self.argc) return null;
+        return unsafe blk: {
+            break :blk cstringAt(wordAt(self.argv, index));
+        };
+    }
+
+    /// An iterator over the arguments, starting with the program name.
+    pub fn iterate(self: Args) Iterator {
+        return .{ .args = self, .index = 0 };
+    }
+
+    /// The arguments in an owned slice of strings. The strings themselves are not copied: they stay valid
+    /// for the life of the process. Free the slice with `allocator.free([:0]u8, move result)`.
+    pub fn toSlice(self: Args, allocator: Allocator) Allocator.Error!unique OwnedSlice([:0]u8) {
+        const out = try allocator.alloc([:0]u8, self.argc, "");
+        return fillArgs(self, move out, 0);
+    }
+
+    pub const Iterator = struct {
+        args: Args,
+        index: usize,
+
+        /// The next argument and the advanced iterator, or null when there are no more.
+        pub fn next(self: Iterator) ?Item {
+            const arg = self.args.get(self.index) orelse return null;
+            return .{ .arg = arg, .iterator = .{ .args = self.args, .index = self.index + 1 } };
+        }
+
+        pub const Item = struct {
+            arg: [:0]u8,
+            iterator: Iterator,
+        };
+    };
+};
+
+fn fillArgs(a: Args, out: unique OwnedSlice([:0]u8), i: usize) unique OwnedSlice([:0]u8) {
+    if (i >= a.argc) return move out;
+    tail return fillArgs(a, out.set(i, a.get(i).?), i + 1);
+}
+
+/// The command line of the process.
+pub fn args() Args {
+    const info = startInfo();
+    return .{ .argc = info.argc, .argv = info.argv };
+}
+
+/// The arguments in an owned slice of strings (see `Args.toSlice`). Zig's `argsAlloc` copies the strings
+/// and has a matching `argsFree`; here, free the slice with `allocator.free([:0]u8, move result)`.
+pub fn argsAlloc(allocator: Allocator) Allocator.Error!unique OwnedSlice([:0]u8) {
+    return args().toSlice(allocator);
+}
+
+// ---- environment ---------------------------------------------------------------------------------------------
+
+/// How many `NAME=value` entries the environment has.
+pub fn environCount() usize {
+    const info = startInfo();
+    if (info.envp == 0) return 0;
+    return unsafe blk: {
+        break :blk countWords(info.envp, 0);
+    };
+}
+
+unsafe fn countWords(base: usize, i: usize) usize {
+    if (wordAt(base, i) == 0) return i;
+    tail return countWords(base, i + 1);
+}
+
+/// The `index`-th environment entry, `NAME=value`, or null past the end.
+pub fn environAt(index: usize) ?[:0]u8 {
+    const info = startInfo();
+    if (info.envp == 0) return null;
+    return unsafe blk: {
+        // Walk to the entry rather than trusting `index`: the array has no recorded length.
+        if (index >= countWords(info.envp, 0)) break :blk null;
+        break :blk cstringAt(wordAt(info.envp, index));
+    };
+}
+
+/// The value of the variable `key` in the environment of the process, or null if it is not set. The value
+/// is a slice of the initial stack: valid for the life of the process.
+pub fn getenv(key: []u8) ?[:0]u8 {
+    const info = startInfo();
+    if (info.envp == 0) return null;
+    return unsafe blk: {
+        break :blk findEnv(info.envp, key, 0);
+    };
+}
+
+unsafe fn findEnv(base: usize, key: []u8, i: usize) ?[:0]u8 {
+    const addr = wordAt(base, i);
+    if (addr == 0) return null;
+    const entry = cstringAt(addr);
+    if (entry.len > key.len and entry[key.len] == '=' and std.mem.startsWith(u8, entry, key)) {
+        return entry[key.len + 1 .. :0];
+    }
+    tail return findEnv(base, key, i + 1);
+}
+
+pub const GetEnvVarOwnedError = error{
+    OutOfMemory,
+    EnvironmentVariableNotFound,
+};
+
+/// A copy of the value of the environment variable `key`, which the caller owns
+/// (`allocator.free(u8, move result)`).
+pub fn getEnvVarOwned(allocator: Allocator, key: []u8) GetEnvVarOwnedError!unique OwnedSlice(u8) {
+    const value = getenv(key) orelse return error.EnvironmentVariableNotFound;
+    const out = try allocator.alloc(u8, value.len, 0);
+    unsafe {
+        for (value, 0..) |b, i| out.ptr[i] = b;
+    }
+    return move out;
+}
+
+/// Whether the environment has a variable `key`.
+pub fn hasEnvVar(key: []u8) bool {
+    return getenv(key) != null;
+}
+
+// ---- working directory ---------------------------------------------------------------------------------------
+
+/// The absolute path of the working directory, owned (`allocator.free(u8, move result)`).
+pub fn getCwdAlloc(allocator: Allocator) (posix.GetCwdError || Allocator.Error)!unique OwnedSlice(u8) {
+    return posix.getcwdAlloc(allocator);
+}
+
+/// Changes the working directory of the process.
+pub fn changeCurDir(dir_path: []u8) posix.ChangeCurDirError!void {
+    return posix.chdir(dir_path);
+}
+
+// ---- exiting -------------------------------------------------------------------------------------------------
+
+/// Terminates the process with `status`; nothing is cleaned up.
+pub fn exit(status: u8) noreturn {
+    posix.exit(status);
+}
+
+/// Terminates the process abnormally (with the signal `ABRT`).
+pub fn abort() noreturn {
+    posix.abort();
+}
+
+/// Prints `message` (a plain string, not a format) to standard error, then exits with status 1.
+pub fn fatal(message: []u8) noreturn {
+    std.debug.writeStderr("error: ");
+    std.debug.writeStderr(message);
+    std.debug.writeStderr("\n");
+    exit(1);
+}
+
+// ---- tests -----------------------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "the test program has a name, and its environment is readable" {
+    // `gig test` runs a program through `std.start`, so there is at least the program name.
+    try testing.expect(args().count() >= 1);
+    const name = args().get(0).?;
+    try testing.expect(name.len > 0);
+    try testing.expect(args().get(args().count()) == null);
+    try testing.expectEqual(@as(u8, 0), name[name.len]);
+
+    const first = args().iterate().next().?;
+    try testing.expectEqualStrings(name, first.arg);
+    try testing.expectEqual(@as(usize, 1), first.iterator.index);
+
+    // The environment: `environAt` and `getenv` agree.
+    const n = environCount();
+    if (n > 0) {
+        const entry = environAt(0).?;
+        const eq = std.mem.indexOfScalar(u8, entry, '=').?;
+        try testing.expectEqualStrings(entry[eq + 1 ..], getenv(entry[0..eq]).?);
+    }
+    try testing.expect(environAt(n) == null);
+    try testing.expect(getenv("GIG_SURELY_NOT_SET_IN_ANY_ENVIRONMENT") == null);
+    try testing.expect(!hasEnvVar("GIG_SURELY_NOT_SET_IN_ANY_ENVIRONMENT"));
+    try testing.expectError(error.EnvironmentVariableNotFound, getEnvVarOwned(testing.allocator, "GIG_SURELY_NOT_SET_IN_ANY_ENVIRONMENT"));
+    try testing.expect(posix.getenv("GIG_SURELY_NOT_SET_IN_ANY_ENVIRONMENT") == null);
+}
+
+test "arguments in an owned slice" {
+    const all = try argsAlloc(testing.allocator);
+    try testing.expectEqual(args().count(), all.len);
+    try testing.expectEqualStrings(args().get(0).?, all.get(0));
+    testing.allocator.free([:0]u8, move all);
+}
+
+test "the working directory through std.process" {
+    const cwd = try getCwdAlloc(testing.allocator);
+    try testing.expect(cwd.len > 0 and cwd.get(0) == '/');
+    testing.allocator.free(u8, move cwd);
+}

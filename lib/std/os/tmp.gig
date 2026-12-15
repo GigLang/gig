@@ -1,0 +1,81 @@
+//! Names for temporary files and directories under `/tmp`, for tests (Zig's `std.testing.tmpDir` is a
+//! `std.Io.Dir`, which does not exist here).
+
+const std = @import("../std.gig");
+const linux = @import("linux.gig");
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+
+fn decimalLen(n: u64) usize {
+    if (n < 10) return 1;
+    return 1 + decimalLen(n / 10);
+}
+
+/// Writes `n` in decimal ending just before `end`.
+unsafe fn putDecimal(dst: [*]raw u8, end: usize, n: u64) void {
+    dst[end - 1] = '0' + @as(u8, @intCast(n % 10));
+    if (n >= 10) tail return putDecimal(dst, end - 1, n / 10);
+}
+
+/// A name that no other process and no earlier call of this function uses:
+/// `/tmp/gig-<tag>-<pid>-<nanoseconds of the monotonic clock>`, followed by a `0` byte (the last byte of the
+/// result, so `len` includes it). Give it back with `allocator.free(u8, move name)`.
+///
+/// Two calls in the same nanosecond of the same process would give the same name; the clock is read with a
+/// system call, so they do not.
+pub fn uniqueName(allocator: Allocator, tag: []u8) Allocator.Error!unique OwnedSlice(u8) {
+    const cell = linux.Scratch(linux.timespec).zeroed();
+    const now = unsafe blk: {
+        const p = cell.ptr();
+        _ = linux.clock_gettime(.MONOTONIC, p);
+        break :blk p.*;
+    };
+    const stamp: u64 = @as(u64, @intCast(now.sec)) *% 1_000_000_000 +% @as(u64, @intCast(now.nsec));
+    const pid: u64 = @intCast(linux.getpid());
+    const prefix = "/tmp/gig-";
+    const pid_len = decimalLen(pid);
+    const stamp_len = decimalLen(stamp);
+    const total = prefix.len + tag.len + 1 + pid_len + 1 + stamp_len + 1;
+    const buf = try allocator.alloc(u8, total, 0);
+    unsafe {
+        for (prefix, 0..) |b, i| buf.ptr[i] = b;
+        for (tag, 0..) |b, i| buf.ptr[prefix.len + i] = b;
+        const a = prefix.len + tag.len;
+        buf.ptr[a] = '-';
+        putDecimal(buf.ptr, a + 1 + pid_len, pid);
+        buf.ptr[a + 1 + pid_len] = '-';
+        putDecimal(buf.ptr, a + 2 + pid_len + stamp_len, stamp);
+        buf.ptr[total - 1] = 0;
+    }
+    return move buf;
+}
+
+/// `<base>/<leaf>` and a `0` byte, where `base` is a name made by `uniqueName` (with its `0`). Give it back
+/// with `allocator.free(u8, move path)`.
+pub fn childName(allocator: Allocator, base: []u8, leaf: []u8) Allocator.Error!unique OwnedSlice(u8) {
+    const stem_len = base.len - 1;
+    const total = stem_len + 1 + leaf.len + 1;
+    const buf = try allocator.alloc(u8, total, 0);
+    unsafe {
+        for (base[0..stem_len], 0..) |b, i| buf.ptr[i] = b;
+        buf.ptr[stem_len] = '/';
+        for (leaf, 0..) |b, i| buf.ptr[stem_len + 1 + i] = b;
+        buf.ptr[total - 1] = 0;
+    }
+    return move buf;
+}
+
+test "unique names differ and end with a terminator" {
+    const a = try uniqueName(std.testing.allocator, "t");
+    const b = try uniqueName(std.testing.allocator, "t");
+    try std.testing.expect(!std.mem.eql(u8, a.asSlice(), b.asSlice()));
+    try std.testing.expect(std.mem.startsWith(u8, a.asSlice(), "/tmp/gig-t-"));
+    try std.testing.expectEqual(@as(u8, 0), a.get(a.len - 1));
+
+    const c = try childName(std.testing.allocator, a.asSlice(), "leaf");
+    try std.testing.expect(std.mem.endsWith(u8, c.asSlice(), "/leaf\x00"));
+    try std.testing.expectEqual(a.len + 5, c.len);
+    std.testing.allocator.free(u8, move c);
+    std.testing.allocator.free(u8, move a);
+    std.testing.allocator.free(u8, move b);
+}

@@ -1462,7 +1462,9 @@ pub fn dup2(old: fd_t, new: fd_t) usize {
     }
     // aarch64 has no `dup2`; `dup3` fails when both are the same, `dup2` returns it if it is open.
     if (old == new) {
-        const rc = fcntl(old, F.GETFD, 0);
+        const rc = unsafe blk: {
+            break :blk fcntl(old, F.GETFD, 0);
+        };
         if (@as(isize, @bitCast(rc)) < 0) return rc;
         return @intCast(old);
     }
@@ -1786,50 +1788,7 @@ pub unsafe fn getrusage(who: i32, usage: *raw rusage) usize {
 // id and the monotonic clock, and are removed again.
 
 const testing = std.testing;
-
-fn lastIsNul(s: []u8) bool {
-    return s.len > 0 and s[s.len - 1] == 0;
-}
-
-fn decimalLen(n: u64) usize {
-    if (n < 10) return 1;
-    return 1 + decimalLen(n / 10);
-}
-
-/// Writes `n` in decimal ending just before `end`.
-unsafe fn putDecimal(dst: [*]raw u8, end: usize, n: u64) void {
-    dst[end - 1] = '0' + @as(u8, @intCast(n % 10));
-    if (n >= 10) tail return putDecimal(dst, end - 1, n / 10);
-}
-
-/// A unique, NUL-terminated name `/tmp/gig-<tag>-<pid>-<nanoseconds>`; the last byte of the result is the `0`.
-/// For tests: give it back with `testing.allocator.free(u8, move name)`.
-pub fn testTmpName(tag: []u8) std.mem.Allocator.Error!unique std.mem.OwnedSlice(u8) {
-    const cell = Scratch(timespec).zeroed();
-    const now = unsafe blk: {
-        const p = cell.ptr();
-        _ = clock_gettime(.MONOTONIC, p);
-        break :blk p.*;
-    };
-    const stamp: u64 = @as(u64, @intCast(now.sec)) *% 1_000_000_000 +% @as(u64, @intCast(now.nsec));
-    const pid: u64 = @intCast(getpid());
-    const prefix = "/tmp/gig-";
-    const pid_len = decimalLen(pid);
-    const stamp_len = decimalLen(stamp);
-    const total = prefix.len + tag.len + 1 + pid_len + 1 + stamp_len + 1;
-    const buf = try testing.allocator.alloc(u8, total, 0);
-    unsafe {
-        for (prefix, 0..) |b, i| buf.ptr[i] = b;
-        for (tag, 0..) |b, i| buf.ptr[prefix.len + i] = b;
-        const a = prefix.len + tag.len;
-        buf.ptr[a] = '-';
-        putDecimal(buf.ptr, a + 1 + pid_len, pid);
-        buf.ptr[a + 1 + pid_len] = '-';
-        putDecimal(buf.ptr, a + 2 + pid_len + stamp_len, stamp);
-        buf.ptr[total - 1] = 0;
-    }
-    return move buf;
-}
+const tmp = @import("tmp.gig");
 
 unsafe fn cpath(name: []u8) [*:0]raw const u8 {
     return @ptrCast(name.ptr);
@@ -1954,7 +1913,7 @@ test "nanosleep sleeps at least as long as asked" {
 }
 
 test "create, stat, rename and unlink a file; make and remove a directory" {
-    const dir = try testTmpName("dir");
+    const dir = try tmp.uniqueName(testing.allocator, "dir");
     const dir_path = unsafe blk: {
         break :blk cpath(dir.asSlice());
     };
@@ -1963,20 +1922,9 @@ test "create, stat, rename and unlink a file; make and remove a directory" {
     }
 
     // `<dir>/f` is the file; `<dir>/g` what it is renamed to.
-    const file = try testing.allocator.alloc(u8, dir.len + 2, 0);
-    const moved = try testing.allocator.alloc(u8, dir.len + 2, 0);
+    const file = try tmp.childName(testing.allocator, dir.asSlice(), "f");
+    const moved = try tmp.childName(testing.allocator, dir.asSlice(), "g");
     unsafe {
-        for (dir.asSlice()[0 .. dir.len - 1], 0..) |b, i| {
-            file.ptr[i] = b;
-            moved.ptr[i] = b;
-        }
-        file.ptr[dir.len - 1] = '/';
-        file.ptr[dir.len] = 'f';
-        file.ptr[dir.len + 1] = 0;
-        moved.ptr[dir.len - 1] = '/';
-        moved.ptr[dir.len] = 'g';
-        moved.ptr[dir.len + 1] = 0;
-
         const fd_rc = open(@ptrCast(file.ptr), .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o644);
         try expectOk(fd_rc);
         const fd: fd_t = @intCast(fd_rc);
