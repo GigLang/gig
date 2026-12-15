@@ -4,13 +4,14 @@ What of Zig's `std` (0.17.1, `git show master:lib/std/...`: 563 files, about 485
 what does not, and what stopped it. [stdlib-porting.md](stdlib-porting.md) is the how-to; the per-batch notes in
 [stdlib-port/](stdlib-port/) have the function-level tables and the minimal reproductions.
 
-Verified by `zig build test-gig -Dno-lib` (193 cases, of which about 90 run the library's own tests through
-`gig test lib/std/std.gig --test-filter <module>`) and by the unfiltered `gig test lib/std/std.gig`, which runs
+Verified by `zig build test-gig -Dno-lib` (193 cases: 43 run one module's own tests through
+`gig test lib/std/std.gig --test-filter <module>`, 41 are `compiler_rt` programs checked against independently
+computed values) and by the unfiltered `gig test lib/std/std.gig`, which runs
 about 1,160 `test` blocks on x86_64 Linux with every `std.testing.allocator` allocation checked for leaks.
 
 | | |
 |---|---|
-| Gig written in this port | about 62,900 lines in 167 files (`lib/std`, `lib/compiler_rt`) |
+| Gig added or changed in `lib/` by this port | about 62,900 lines in 167 files (`lib/std`, `lib/compiler_rt`) |
 | Targets run | Linux x86_64 (self-hosted backend). aarch64 is compile-checked only: no aarch64 executable can be built yet (below) |
 | Not attempted by design | other operating systems, libc, the Zig-language tooling in `std.zig` |
 
@@ -41,7 +42,7 @@ original tests, adapted, pass. Line counts are the original Zig sources.
 | `lang/` | 4,563 | n/a | Gig's own `lang.gig` (rewritten for Gig) |
 | `elf`, `macho`, `coff`, `pdb`, `dwarf/`, `wasm`, `spirv` | 10,481 | not ported | binary-format readers. EFFORT |
 | `process/` | 3,374 | partial | args, environment, `exit`, `Child` (spawn/wait/kill/run). `start.gig` now records `argc/argv/envp` |
-| `array_list`, `array_hash_map`, `hash_map`, `multi_array_list` | 8,584 | partial | `ArrayList` (full API), `HashMap`/`AutoHashMap`/`StringHashMap`, `ArrayHashMap` family, `MultiArrayList`, over `RawList`/`RawHashMap`. No pointer-returning APIs (`getPtr`, `addOne`), no custom contexts |
+| `array_list`, `array_hash_map`, `hash_map`, `multi_array_list` | 8,284 | partial | `ArrayList` (full API), `HashMap`/`AutoHashMap`/`StringHashMap`, `ArrayHashMap` family, `MultiArrayList`, over `RawList`/`RawHashMap`. No pointer-returning APIs (`getPtr`, `addOne`), no custom contexts |
 | `testing/` | 2,582 | partial | `expect*` family with structural `expectEqual`, `expectFmt`, leak-checking allocator. No fuzzing, no `FailingAllocator` |
 | `sort/` | 2,554 | ported | insertion, heap, block (stable), pdq (introsort), binary search family, `sortedArray`. Algorithms are not Zig's |
 | `Random/` | 2,452 | mostly | SplitMix64, Xoshiro256, Xoroshiro128, Pcg, Sfc64, RomuTrio, Isaac64, helper layer. Not: `floatNorm`/`floatExp`, ChaCha/Ascon-based CSPRNGs, the type-erased `Random` struct |
@@ -51,10 +52,10 @@ original tests, adapted, pass. Line counts are the original Zig sources.
 | `bit_set` | 1,874 | ported | Integer, Array, Static, managed Dynamic |
 | `Thread`, `Progress` | 3,404 | not ported | `Thread`: Gig's threads are `scope`/`spawn` tasks (`std.lang.Scope`), an unstructured `Thread.spawn` is a design question (WALL-DESIGN). `Progress` needs a terminal writer |
 | `enums`, `meta/` | 2,809 | mostly | `EnumSet/Map/Array`, reflection helpers over the new `field_names`/`field_types` shape. Not: `TrailerFlags`, `EnumMultiset` |
-| `priority_queue`, `priority_dequeue`, `deque`, `treap`, `DoublyLinkedList`, `SinglyLinkedList`, `buf_map`, `buf_set`, `BitStack` | 3,980 | ported (owned design) | linked lists and `Treap` own their nodes and are used through version-checked cursors; the intrusive forms are not expressible safely |
+| `priority_queue`, `priority_dequeue`, `deque`, `treap`, `DoublyLinkedList`, `SinglyLinkedList`, `buf_map`, `buf_set`, `BitStack` | 3,993 | ported (owned design) | linked lists and `Treap` own their nodes and are used through version-checked cursors; the intrusive forms are not expressible safely |
 | `start` | 895 | n/a | Gig's own `start.gig` |
-| `Uri`, `static_string_map`, `base64`, `ascii`, `leb128`, `time`, `log` | 3,500 | ported | the formatting entry points that take a `Writer` are listed in [text](stdlib-port/text.md) |
-| `simd`, `atomic`, `tz`, `valgrind`, `dynamic_library`, `pie`, `SemanticVersion` | 2,800 | mostly not ported | `simd`: array-only helpers. `atomic`/`tz`/`SemanticVersion`: EFFORT, nothing blocks them. `valgrind`, `dynamic_library`, `pie`: out of scope without libc |
+| `Uri`, `static_string_map`, `base64`, `ascii`, `leb128`, `time`, `log` | 3,172 | ported | the formatting entry points that take a `Writer` are listed in [text](stdlib-port/text.md) |
+| `simd`, `atomic`, `tz`, `valgrind`, `dynamic_library`, `pie`, `SemanticVersion` | 3,220 | mostly not ported | `simd`: array-only helpers. `atomic`/`tz`/`SemanticVersion`: EFFORT, nothing blocks them. `valgrind`, `dynamic_library`, `pie`: out of scope without libc |
 | `lib/compiler_rt/` | 140 files | ported for x86_64 | 33 exported symbols: 128/256-bit division, overflow/bit ops for C callers, `mem*`, f128 soft float, libm (f64/f32/f16) ([rt-int-mem](stdlib-port/rt-int-mem.md)) |
 
 ## What the port decided
@@ -102,7 +103,7 @@ blocks it, **OUT-OF-SCOPE**. The per-item tables are in the batch notes.
   rejected; `--test-filter` with no match, and tests in files nothing references, are silently ignored; the test
   runner reports only the first failing test.
 * A scratch array initialised with `@splat(0)` silently loses writes made through `@constCast` (constant folding);
-  scratch must be initialised from a run-time value (`std.mem.Scratch`-style helpers do).
+  scratch must be initialised from a run-time value (the `std.mem.array*` helpers do).
 
 ### Blocked by the language (by design)
 

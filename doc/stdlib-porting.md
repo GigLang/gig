@@ -111,18 +111,29 @@ function taking a writer. Document which in the module's doc comment.
 
 ## Things that do not work yet (verified)
 
-Each of these was hit while porting; the third column says what to do instead. Add new ones to your notes file.
+Each of these was hit while porting; the third column says what to do instead. The complete list, with minimal
+reproductions, is in [stdlib-port.md](stdlib-port.md) and the notes under `stdlib-port/`. Add new ones.
 
 | Operation | Symptom | Instead |
 |---|---|---|
-| `@memcpy`, `@memmove` | `undefined symbol: memcpy` | a loop in `unsafe`, or `std.mem` helpers (`lib/compiler_rt/mem.gig` will export the symbols) |
-| `u128`/`i128` `/` and `%` | `undefined symbol: __udivti3` (`__umodti3`, `__divti3`, `__modti3`) | `__udivti3` exists; avoid `%` on 128-bit until `lib/compiler_rt/int.gig` has the rest |
-| `f128` arithmetic, `@sin`, `@cos`, `@exp`, `@log`, `@pow`, `@rem` on floats | `undefined symbol: sin` / `fmod` / `__multf3` | `@sqrt`, `@abs`, `@floor`, `@ceil`, `@trunc`, `@round`, `@min`, `@max` and `f16`/`f32`/`f64` `+ - * /` are native; the rest wait for `compiler_rt/libm.gig` and `float.gig` |
-| a `void` value as an `anytype` argument to a generic function with `tail return` | x86_64 backend `store: (none)` | do not pass `void` context |
-| tail call to another function | compile error on the native backends | only self tail calls; helper recursion must be the same function |
-| `std.c`, libc, `@cImport` | none are available | raw syscalls (`asm volatile ("syscall" ...)`, see `std.debug.writeFd`) |
-| `std.Io.Writer` / `Reader` / `std.fmt` formatting | not ported yet | return values, not text; do not format in your module |
-| `std.testing.allocator` leak checking | it is the page allocator | free what you allocate anyway |
+| `unsafe` code at comptime (raw-pointer writes, so `std.mem.arrayGenerate`) | `unable to evaluate comptime expression` | build comptime tables with `++` recursion or `inline for` over a tuple |
+| a scratch array initialised with `@splat(0)` and written through `@constCast` | the writes are silently lost (constant folding) | initialise scratch from a run-time value |
+| a `void` value in a `with`, `alloc(void, ..)`, or a `void` context through a generic `tail return` | x86_64 backend `store: (none)` | do not use `void` fields/arguments in such code |
+| self `tail return` with a zero-size argument (`[0]T`, `void`) | x86_64 backend crash | branch before the call |
+| `@typeInfo(@TypeOf(x))` for `x: unique S` | compiler crash in `zirTypeInfo` | take the type from a non-`unique` parameter |
+| comptime recursion deeper than a few hundred calls | compiler segfault | `inline for`, or restructure |
+| `**` (array repetition) | does not parse/compile | `++` |
+| `unique anytype` | rejected | plain `anytype` carries a `unique` value correctly |
+| tail call to another function | compile error on the native backends | self tail calls only; use `inline for` for comptime iteration |
+| `@bitCast` to an `extern struct`, `@Pointer(..)` | rejected / compiler abort | `@ptrCast` in `unsafe` |
+| aarch64: executables, `@splat` of arrays > 16 or vectors, >8 argument registers | the backend crashes or `start.gig` fails | aarch64 code is compile-checked only |
+| f80 arithmetic and formatting | no support | none |
+| `std.c`, libc, `@cImport` | not available | raw syscalls (`std.os.linux`, `std.posix`) |
+| a borrow stored in a struct field | not tracked (soundness hole) | do not rely on the checker for such code |
+
+Things that *were* on this list and now work: `@memcpy`/`@memmove` (exported by `lib/compiler_rt/mem.gig`), 128-
+and 256-bit `/` and `%`, `f128` arithmetic, `@sin`/`@cos`/`@exp`/`@log`/`@pow`/`@rem` on floats, `std.Io.Writer`,
+`std.Io.Reader`, `std.fmt`, `std.debug.print`.
 
 Write `// WALL:` comments where a limitation shaped the code, and list every limitation in your notes file with
 a minimal reproduction.
