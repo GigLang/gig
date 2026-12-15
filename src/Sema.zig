@@ -31261,6 +31261,12 @@ fn analyzeNavRefInner(sema: *Sema, block: *Block, src: LazySrcLoc, orig_nav_inde
 
     const is_runtime: bool = runtime: {
         if (nav_resolved.@"threadlocal") break :runtime true;
+        // `builtin.test_functions` holds a placeholder until the whole compilation has discovered its tests
+        // (`populateTestFunctions`). Gig has no `var`, so the placeholder is a `const`; it must still be
+        // read at run time, or the test runner would see the empty placeholder folded in.
+        if (zcu.comp.config.is_test and
+            ip.getNav(nav_index).name.eqlSlice("test_functions", ip) and
+            zcu.navFileScope(nav_index).is_builtin) break :runtime true;
         if (nav_resolved.value == .none) {
             // This didn't come from `@extern`, so even if extern it couldn't be dllimport or pcrel.
             break :runtime false;

@@ -267,6 +267,28 @@ fn runBehaviorTest(
         return true;
     }
 
+    // `// MODE: test`: the file's `test` blocks are run by `gig test` and must all pass;
+    // `// MODE: test-fail` expects `gig test` to report a failure (a guard for the test runner itself).
+    const wants_test_pass = mem.indexOf(u8, source, "// MODE: test\n") != null;
+    const wants_test_fail = mem.indexOf(u8, source, "// MODE: test-fail") != null;
+    if (wants_test_pass or wants_test_fail) {
+        const test_cache = try std.fmt.allocPrint(arena, "{s}/test-cache-{s}", .{ tmp_dir_path, std.fs.path.basename(rel_path) });
+        const res = try std.process.run(arena, io, .{
+            .argv = &.{ gig_exe, "test", "--zig-lib-dir", lib_dir, "--cache-dir", test_cache, full_path },
+            .stdout_limit = .limited(1024 * 1024),
+            .stderr_limit = .limited(1024 * 1024),
+        });
+        const passed = termIsZero(res.term);
+        if (passed != wants_test_pass) {
+            std.debug.print("FAIL [test] {s}: `gig test` {s}:\n{s}{s}\n", .{
+                rel_path, if (passed) "passed but a failure was expected" else "failed", res.stdout, res.stderr,
+            });
+            return false;
+        }
+        std.debug.print("PASS [test] {s}\n", .{rel_path});
+        return true;
+    }
+
     const sanitized = try arena.dupe(u8, rel_path);
     mem.replaceScalar(u8, sanitized, '/', '_');
     const out_bin = try std.fs.path.join(arena, &.{ tmp_dir_path, sanitized });
