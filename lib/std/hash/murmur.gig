@@ -1,0 +1,231 @@
+//! Murmur2 (32 and 64 bit) and Murmur3 (32 bit) by Austin Appleby.
+//!
+//! These are pure functions of the input (no hasher state), so they also work in `comptime` blocks.
+
+const std = @import("../std.gig");
+const testing = std.testing;
+const bits = @import("bits.gig");
+
+const default_seed: u32 = 0xc70f6907;
+
+pub const Murmur2_32 = struct {
+    const Self = @This();
+
+    pub fn hash(str: []u8) u32 {
+        return Self.hashWithSeed(str, default_seed);
+    }
+
+    pub fn hashWithSeed(str: []u8, seed: u32) u32 {
+        const m: u32 = 0x5bd1e995;
+        const len: u32 = @truncate(str.len);
+        const h1 = blocks(str, seed ^ len, 0, len >> 2);
+        const offset = len & 0xfffffffc;
+        const rest = len & 3;
+        const h2 = if (rest >= 3) h1 ^ (@as(u32, str[offset + 2]) << 16) else h1;
+        const h3 = if (rest >= 2) h2 ^ (@as(u32, str[offset + 1]) << 8) else h2;
+        const h4 = if (rest >= 1) (h3 ^ @as(u32, str[offset])) *% m else h3;
+        const h5 = (h4 ^ (h4 >> 13)) *% m;
+        return h5 ^ (h5 >> 15);
+    }
+
+    fn blocks(str: []u8, h1: u32, i: usize, n: usize) u32 {
+        if (i >= n) return h1;
+        const m: u32 = 0x5bd1e995;
+        const k0 = bits.readLe(u32, str, 4 * i) *% m;
+        const k1 = (k0 ^ (k0 >> 24)) *% m;
+        tail return blocks(str, (h1 *% m) ^ k1, i + 1, n);
+    }
+
+    pub fn hashUint32(v: u32) u32 {
+        return Self.hashUint32WithSeed(v, default_seed);
+    }
+
+    pub fn hashUint32WithSeed(v: u32, seed: u32) u32 {
+        const m: u32 = 0x5bd1e995;
+        const len: u32 = 4;
+        const k0 = v *% m;
+        const k1 = (k0 ^ (k0 >> 24)) *% m;
+        const h1 = ((seed ^ len) *% m) ^ k1;
+        const h2 = (h1 ^ (h1 >> 13)) *% m;
+        return h2 ^ (h2 >> 15);
+    }
+
+    pub fn hashUint64(v: u64) u32 {
+        return Self.hashUint64WithSeed(v, default_seed);
+    }
+
+    pub fn hashUint64WithSeed(v: u64, seed: u32) u32 {
+        const m: u32 = 0x5bd1e995;
+        const len: u32 = 8;
+        const h0 = seed ^ len;
+        const ka = @as(u32, @truncate(v)) *% m;
+        const h1 = (h0 *% m) ^ ((ka ^ (ka >> 24)) *% m);
+        const kb = @as(u32, @truncate(v >> 32)) *% m;
+        const h2 = (h1 *% m) ^ ((kb ^ (kb >> 24)) *% m);
+        const h3 = (h2 ^ (h2 >> 13)) *% m;
+        return h3 ^ (h3 >> 15);
+    }
+};
+
+pub const Murmur2_64 = struct {
+    const Self = @This();
+
+    pub fn hash(str: []u8) u64 {
+        return Self.hashWithSeed(str, default_seed);
+    }
+
+    pub fn hashWithSeed(str: []u8, seed: u64) u64 {
+        const m: u64 = 0xc6a4a7935bd1e995;
+        const h1 = blocks(str, seed ^ (@as(u64, str.len) *% m), 0, str.len / 8);
+        const rest = str.len & 7;
+        const offset = str.len - rest;
+        const h2 = if (rest > 0) (h1 ^ bits.readPartialLe(u64, str, offset, rest)) *% m else h1;
+        const h3 = (h2 ^ (h2 >> 47)) *% m;
+        return h3 ^ (h3 >> 47);
+    }
+
+    fn blocks(str: []u8, h1: u64, i: usize, n: usize) u64 {
+        if (i >= n) return h1;
+        const m: u64 = 0xc6a4a7935bd1e995;
+        const k0 = bits.readLe(u64, str, 8 * i) *% m;
+        const k1 = (k0 ^ (k0 >> 47)) *% m;
+        tail return blocks(str, (h1 ^ k1) *% m, i + 1, n);
+    }
+
+    pub fn hashUint32(v: u32) u64 {
+        return Self.hashUint32WithSeed(v, default_seed);
+    }
+
+    pub fn hashUint32WithSeed(v: u32, seed: u64) u64 {
+        const m: u64 = 0xc6a4a7935bd1e995;
+        const len: u64 = 4;
+        const h1 = (seed ^ (len *% m)) ^ @as(u64, v);
+        const h2 = (h1 *% m);
+        const h3 = (h2 ^ (h2 >> 47)) *% m;
+        return h3 ^ (h3 >> 47);
+    }
+
+    pub fn hashUint64(v: u64) u64 {
+        return Self.hashUint64WithSeed(v, default_seed);
+    }
+
+    pub fn hashUint64WithSeed(v: u64, seed: u64) u64 {
+        const m: u64 = 0xc6a4a7935bd1e995;
+        const len: u64 = 8;
+        const h0 = seed ^ (len *% m);
+        const k0 = v *% m;
+        const k1 = (k0 ^ (k0 >> 47)) *% m;
+        const h1 = (h0 ^ k1) *% m;
+        const h2 = (h1 ^ (h1 >> 47)) *% m;
+        return h2 ^ (h2 >> 47);
+    }
+};
+
+pub const Murmur3_32 = struct {
+    const Self = @This();
+
+    fn rotl32(x: u32, comptime r: u32) u32 {
+        return (x << r) | (x >> (32 - r));
+    }
+
+    pub fn hash(str: []u8) u32 {
+        return Self.hashWithSeed(str, default_seed);
+    }
+
+    pub fn hashWithSeed(str: []u8, seed: u32) u32 {
+        const c1: u32 = 0xcc9e2d51;
+        const c2: u32 = 0x1b873593;
+        const len: u32 = @truncate(str.len);
+        const h1 = blocks(str, seed, 0, len >> 2);
+        const offset = len & 0xfffffffc;
+        const rest = len & 3;
+        // the 1 to 3 trailing bytes, assembled little endian
+        const k0 = bits.readPartialLe(u32, str, offset, rest);
+        const h2 = if (rest >= 1) h1 ^ (rotl32(k0 *% c1, 15) *% c2) else h1;
+        return finalMix(h2 ^ len);
+    }
+
+    fn finalMix(h: u32) u32 {
+        const a = (h ^ (h >> 16)) *% 0x85ebca6b;
+        const b = (a ^ (a >> 13)) *% 0xc2b2ae35;
+        return b ^ (b >> 16);
+    }
+
+    fn round(h1: u32, k: u32) u32 {
+        const c1: u32 = 0xcc9e2d51;
+        const c2: u32 = 0x1b873593;
+        const k1 = rotl32(k *% c1, 15) *% c2;
+        return rotl32(h1 ^ k1, 13) *% 5 +% 0xe6546b64;
+    }
+
+    fn blocks(str: []u8, h1: u32, i: usize, n: usize) u32 {
+        if (i >= n) return h1;
+        tail return blocks(str, round(h1, bits.readLe(u32, str, 4 * i)), i + 1, n);
+    }
+
+    pub fn hashUint32(v: u32) u32 {
+        return Self.hashUint32WithSeed(v, default_seed);
+    }
+
+    pub fn hashUint32WithSeed(v: u32, seed: u32) u32 {
+        const len: u32 = 4;
+        return finalMix(round(seed, v) ^ len);
+    }
+
+    pub fn hashUint64(v: u64) u32 {
+        return Self.hashUint64WithSeed(v, default_seed);
+    }
+
+    pub fn hashUint64WithSeed(v: u64, seed: u32) u32 {
+        const len: u32 = 8;
+        return finalMix(round(round(seed, @truncate(v)), @truncate(v >> 32)) ^ len);
+    }
+};
+
+const verify = @import("verify.gig");
+
+test "murmur2_32" {
+    const v0: u32 = 0x12345678;
+    const v1: u64 = 0x1234567812345678;
+    const v0le = [4]u8{ 0x78, 0x56, 0x34, 0x12 };
+    const v1le = [8]u8{ 0x78, 0x56, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12 };
+    try testing.expectEqual(Murmur2_32.hash(&v0le), Murmur2_32.hashUint32(v0));
+    try testing.expectEqual(Murmur2_32.hash(&v1le), Murmur2_32.hashUint64(v1));
+}
+
+test "murmur2_32 smhasher" {
+    try testing.expectEqual(verify.smhasher(Murmur2_32.hashWithSeed), 0x27864C1E);
+}
+
+test "murmur2_64" {
+    const v0: u32 = 0x12345678;
+    const v1: u64 = 0x1234567812345678;
+    const v0le = [4]u8{ 0x78, 0x56, 0x34, 0x12 };
+    const v1le = [8]u8{ 0x78, 0x56, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12 };
+    try testing.expectEqual(Murmur2_64.hash(&v0le), Murmur2_64.hashUint32(v0));
+    try testing.expectEqual(Murmur2_64.hash(&v1le), Murmur2_64.hashUint64(v1));
+}
+
+test "mumur2_64 smhasher" {
+    try testing.expectEqual(verify.smhasher(Murmur2_64.hashWithSeed), 0x1F0D3804);
+}
+
+test "murmur3_32" {
+    const v0: u32 = 0x12345678;
+    const v1: u64 = 0x1234567812345678;
+    const v0le = [4]u8{ 0x78, 0x56, 0x34, 0x12 };
+    const v1le = [8]u8{ 0x78, 0x56, 0x34, 0x12, 0x78, 0x56, 0x34, 0x12 };
+    try testing.expectEqual(Murmur3_32.hash(&v0le), Murmur3_32.hashUint32(v0));
+    try testing.expectEqual(Murmur3_32.hash(&v1le), Murmur3_32.hashUint64(v1));
+}
+
+test "mumur3_32 smhasher" {
+    try testing.expectEqual(verify.smhasher(Murmur3_32.hashWithSeed), 0xB0F57EE3);
+}
+
+test "murmur at comptime" {
+    const v0le = [4]u8{ 0x78, 0x56, 0x34, 0x12 };
+    try comptime testing.expectEqual(Murmur2_32.hash(&v0le), Murmur2_32.hashUint32(0x12345678));
+    try comptime testing.expectEqual(Murmur2_64.hash(&v0le), Murmur2_64.hashUint32(0x12345678));
+    try comptime testing.expectEqual(Murmur3_32.hash(&v0le), Murmur3_32.hashUint32(0x12345678));
+}
