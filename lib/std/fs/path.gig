@@ -1,0 +1,1117 @@
+//! POSIX paths are arbitrary sequences of `u8` with no particular encoding.
+//!
+//! Port of Zig's `std.fs.path` for the POSIX (and UEFI separator) flavours: everything here is a pure
+//! function over strings. The Windows flavours (drive letters, UNC paths, WTF-16) are not ported: this
+//! library targets Linux. `ComponentIterator(.windows, T)` is a compile error.
+//!
+//! Deviations from Zig, all forced by Gig's ownership rules:
+//!
+//! * Results that Zig returns as an allocated `[]u8` are a `unique std.mem.OwnedSlice(u8)`; the caller gives
+//!   it back with `allocator.free(u8, move result)`. `joinZ` returns a buffer whose last byte is the `0`
+//!   terminator (`len` includes it).
+//! * Functions that return a part of the path (`basename`, `dirname`, `extension`, `stem`) return a slice
+//!   of their input, as in Zig.
+//! * `ComponentIterator` is a plain value. Zig's `it.next()` mutates the iterator; here `next`, `previous`,
+//!   `first` and `last` return the component together with the advanced iterator (`Step`).
+//! * The `resolveAppend*` / `relativeAppend*` functions take a `std.ArrayList` and are not provided; the
+//!   allocating forms are (`resolve` and `relative` are those, as in Zig).
+
+const std = @import("../std.gig");
+const builtin = @import("builtin");
+const native_os = builtin.os.tag;
+const mem = std.mem;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+const testing = std.testing;
+
+pub const sep_windows: u8 = '\\';
+pub const sep_posix: u8 = '/';
+pub const sep: u8 = switch (native_os) {
+    .windows, .uefi => sep_windows,
+    else => sep_posix,
+};
+
+pub const sep_str_windows = "\\";
+pub const sep_str_posix = "/";
+pub const sep_str = switch (native_os) {
+    .windows, .uefi => sep_str_windows,
+    else => sep_str_posix,
+};
+
+pub const delimiter_windows: u8 = ';';
+pub const delimiter_posix: u8 = ':';
+pub const delimiter: u8 = if (native_os == .windows) delimiter_windows else delimiter_posix;
+
+/// Returns if the given byte is a valid path separator
+pub fn isSep(byte: u8) bool {
+    return switch (native_os) {
+        .windows => byte == '/' or byte == '\\',
+        .uefi => byte == '\\',
+        else => byte == '/',
+    };
+}
+
+pub const PathType = enum {
+    windows,
+    uefi,
+    posix,
+
+    /// Returns true if `c` is a valid path separator for the `path_type`.
+    /// `c` is compared as a little-endian value (which is the native order of every supported target).
+    pub inline fn isSep(comptime path_type: PathType, comptime T: type, c: T) bool {
+        return switch (path_type) {
+            .windows => c == '/' or c == '\\',
+            .posix => c == '/',
+            .uefi => c == '\\',
+        };
+    }
+};
+
+// ---- building strings -----------------------------------------------------------------------------------
+//
+// Every function below that returns a new string computes its exact length first, allocates one buffer, and
+// fills it through a raw pointer inside a small `unsafe` helper.
+
+/// Copies `src` into `dst` at `at`; returns the position after the copy.
+unsafe fn put(dst: [*]raw u8, at: usize, src: []u8) usize {
+    for (src, 0..) |b, i| dst[at + i] = b;
+    return at + src.len;
+}
+
+/// Writes `byte` at `at`; returns the position after it.
+unsafe fn putByte(dst: [*]raw u8, at: usize, byte: u8) usize {
+    dst[at] = byte;
+    return at + 1;
+}
+
+// ---- join ----------------------------------------------------------------------------------------------
+
+/// The index of the first non-empty path, or `paths.len` when they are all empty.
+fn firstNonEmpty(paths: [][]u8, i: usize) usize {
+    if (i >= paths.len or paths[i].len != 0) return i;
+    tail return firstNonEmpty(paths, i + 1);
+}
+
+fn joinLen(paths: [][]u8, i: usize, prev: []u8, sum: usize, comptime sepPredicate: fn (u8) bool) usize {
+    if (i >= paths.len) return sum;
+    const this_path = paths[i];
+    if (this_path.len == 0) tail return joinLen(paths, i + 1, prev, sum, sepPredicate);
+    const prev_sep = sepPredicate(prev[prev.len - 1]);
+    const this_sep = sepPredicate(this_path[0]);
+    const add_sep: usize = @intFromBool(!prev_sep and !this_sep);
+    const body = if (prev_sep and this_sep) this_path.len - 1 else this_path.len;
+    tail return joinLen(paths, i + 1, this_path, sum + add_sep + body, sepPredicate);
+}
+
+unsafe fn joinFill(buf: [*]raw u8, paths: [][]u8, i: usize, prev: []u8, at: usize, separator: u8, comptime sepPredicate: fn (u8) bool) void {
+    if (i >= paths.len) return;
+    const this_path = paths[i];
+    if (this_path.len == 0) tail return joinFill(buf, paths, i + 1, prev, at, separator, sepPredicate);
+    const prev_sep = sepPredicate(prev[prev.len - 1]);
+    const this_sep = sepPredicate(this_path[0]);
+    const at1 = if (!prev_sep and !this_sep) putByte(buf, at, separator) else at;
+    const at2 = put(buf, at1, if (prev_sep and this_sep) this_path[1..] else this_path);
+    tail return joinFill(buf, paths, i + 1, this_path, at2, separator, sepPredicate);
+}
+
+/// This is different from mem.join in that the separator will not be repeated if
+/// it is found at the end or beginning of a pair of consecutive paths.
+fn joinSepMaybeZ(allocator: Allocator, separator: u8, comptime sepPredicate: fn (u8) bool, paths: [][]u8, zero: bool) Allocator.Error!unique OwnedSlice(u8) {
+    const first = firstNonEmpty(paths, 0);
+    // No path, or only empty ones: the result is empty (or just the terminator).
+    if (first >= paths.len) return allocator.alloc(u8, @intFromBool(zero), 0);
+    const total = joinLen(paths, first + 1, paths[first], paths[first].len, sepPredicate) + @intFromBool(zero);
+    const buf = try allocator.alloc(u8, total, 0);
+    unsafe {
+        const at = put(buf.ptr, 0, paths[first]);
+        joinFill(buf.ptr, paths, first + 1, paths[first], at, separator, sepPredicate);
+    }
+    return move buf;
+}
+
+/// Naively combines a series of paths with the native path separator.
+/// Allocates memory for the result, which must be freed by the caller.
+pub fn @"join"(allocator: Allocator, paths: [][]u8) Allocator.Error!unique OwnedSlice(u8) {
+    return joinSepMaybeZ(allocator, sep, isSep, paths, false);
+}
+
+/// Naively combines a series of paths with the native path separator and null terminator.
+/// Allocates memory for the result, which must be freed by the caller. The last byte of the result is the
+/// terminator (Zig returns a `[:0]u8`; the owned buffer of Gig has no sentinel type).
+pub fn joinZ(allocator: Allocator, paths: [][]u8) Allocator.Error!unique OwnedSlice(u8) {
+    return joinSepMaybeZ(allocator, sep, isSep, paths, true);
+}
+
+fn isSepWindows(byte: u8) bool {
+    return byte == '/' or byte == '\\';
+}
+
+fn isSepUefi(byte: u8) bool {
+    return byte == '\\';
+}
+
+fn isSepPosix(byte: u8) bool {
+    return byte == '/';
+}
+
+fn testJoinMaybeZ(comptime flavour: PathType, paths: [][]u8, expected: []u8, zero: bool) !void {
+    const actual = switch (flavour) {
+        .windows => try joinSepMaybeZ(testing.allocator, sep_windows, isSepWindows, paths, zero),
+        .uefi => try joinSepMaybeZ(testing.allocator, sep_windows, isSepUefi, paths, zero),
+        .posix => try joinSepMaybeZ(testing.allocator, sep_posix, isSepPosix, paths, zero),
+    };
+    const text = actual.asSlice();
+    const body = if (zero) text[0 .. text.len - 1] else text;
+    try testing.expectEqualSlices(u8, expected, body);
+    if (zero) try testing.expect(text[text.len - 1] == 0);
+    testing.allocator.free(u8, move actual);
+}
+
+fn testJoinMaybeZUefi(paths: [][]u8, expected: []u8, zero: bool) !void {
+    return testJoinMaybeZ(.uefi, paths, expected, zero);
+}
+
+fn testJoinMaybeZWindows(paths: [][]u8, expected: []u8, zero: bool) !void {
+    return testJoinMaybeZ(.windows, paths, expected, zero);
+}
+
+fn testJoinMaybeZPosix(paths: [][]u8, expected: []u8, zero: bool) !void {
+    return testJoinMaybeZ(.posix, paths, expected, zero);
+}
+
+test @"join" {
+    {
+        const actual = try @"join"(testing.allocator, &[_][]u8{});
+        try testing.expectEqualSlices(u8, "", actual.asSlice());
+        testing.allocator.free(u8, move actual);
+    }
+    {
+        const actual = try joinZ(testing.allocator, &[_][]u8{});
+        try testing.expectEqualSlices(u8, "\x00", actual.asSlice());
+        testing.allocator.free(u8, move actual);
+    }
+    try joinCases(false);
+    try joinCases(true);
+}
+
+fn joinCases(zero: bool) !void {
+    try testJoinMaybeZWindows(&[_][]u8{}, "", zero);
+    try testJoinMaybeZWindows(&[_][]u8{ "c:\\a\\b", "c" }, "c:\\a\\b\\c", zero);
+    try testJoinMaybeZWindows(&[_][]u8{ "c:\\a\\b", "c" }, "c:\\a\\b\\c", zero);
+    try testJoinMaybeZWindows(&[_][]u8{ "c:\\a\\b\\", "\\c" }, "c:\\a\\b\\c", zero);
+
+    try testJoinMaybeZWindows(&[_][]u8{ "c:\\", "a", "b\\", "c" }, "c:\\a\\b\\c", zero);
+    try testJoinMaybeZWindows(&[_][]u8{ "c:\\a\\", "b\\", "c" }, "c:\\a\\b\\c", zero);
+
+    try testJoinMaybeZWindows(
+        &[_][]u8{ "c:\\home\\andy\\dev\\zig\\build\\lib\\zig\\std", "ab.zig" },
+        "c:\\home\\andy\\dev\\zig\\build\\lib\\zig\\std\\ab.zig",
+        zero,
+    );
+
+    try testJoinMaybeZUefi(&[_][]u8{ "EFI", "Boot", "bootx64.efi" }, "EFI\\Boot\\bootx64.efi", zero);
+    try testJoinMaybeZUefi(&[_][]u8{ "EFI\\Boot", "bootx64.efi" }, "EFI\\Boot\\bootx64.efi", zero);
+    try testJoinMaybeZUefi(&[_][]u8{ "EFI\\", "\\Boot", "bootx64.efi" }, "EFI\\Boot\\bootx64.efi", zero);
+    try testJoinMaybeZUefi(&[_][]u8{ "EFI\\", "\\Boot\\", "\\bootx64.efi" }, "EFI\\Boot\\bootx64.efi", zero);
+
+    try testJoinMaybeZWindows(&[_][]u8{ "c:\\", "a", "b/", "c" }, "c:\\a\\b/c", zero);
+    try testJoinMaybeZWindows(&[_][]u8{ "c:\\a/", "b\\", "/c" }, "c:\\a/b\\c", zero);
+
+    try testJoinMaybeZWindows(&[_][]u8{ "", "c:\\", "", "", "a", "b\\", "c", "" }, "c:\\a\\b\\c", zero);
+    try testJoinMaybeZWindows(&[_][]u8{ "c:\\a/", "", "b\\", "", "/c" }, "c:\\a/b\\c", zero);
+    try testJoinMaybeZWindows(&[_][]u8{ "", "" }, "", zero);
+
+    try testJoinMaybeZPosix(&[_][]u8{}, "", zero);
+    try testJoinMaybeZPosix(&[_][]u8{ "/a/b", "c" }, "/a/b/c", zero);
+    try testJoinMaybeZPosix(&[_][]u8{ "/a/b/", "c" }, "/a/b/c", zero);
+
+    try testJoinMaybeZPosix(&[_][]u8{ "/", "a", "b/", "c" }, "/a/b/c", zero);
+    try testJoinMaybeZPosix(&[_][]u8{ "/a/", "b/", "c" }, "/a/b/c", zero);
+
+    try testJoinMaybeZPosix(
+        &[_][]u8{ "/home/andy/dev/zig/build/lib/zig/std", "ab.zig" },
+        "/home/andy/dev/zig/build/lib/zig/std/ab.zig",
+        zero,
+    );
+
+    try testJoinMaybeZPosix(&[_][]u8{ "a", "/c" }, "a/c", zero);
+    try testJoinMaybeZPosix(&[_][]u8{ "a/", "/c" }, "a/c", zero);
+
+    try testJoinMaybeZPosix(&[_][]u8{ "", "/", "a", "", "b/", "c", "" }, "/a/b/c", zero);
+    try testJoinMaybeZPosix(&[_][]u8{ "/a/", "", "", "b/", "c" }, "/a/b/c", zero);
+    try testJoinMaybeZPosix(&[_][]u8{ "", "" }, "", zero);
+}
+
+// ---- absolute paths and roots --------------------------------------------------------------------------
+
+/// Zig has `isAbsoluteZ(path_c: [*:0]const u8)`; the sentinel slice carries the length here.
+pub fn isAbsoluteZ(path_c: [:0]u8) bool {
+    return isAbsolutePosix(path_c);
+}
+
+pub fn isAbsolute(path: []u8) bool {
+    return isAbsolutePosix(path);
+}
+
+pub fn isAbsolutePosix(path: []u8) bool {
+    return path.len > 0 and path[0] == sep_posix;
+}
+
+pub fn isAbsolutePosixZ(path_c: [:0]u8) bool {
+    return isAbsolutePosix(path_c);
+}
+
+test isAbsolutePosix {
+    try testIsAbsolutePosix("", false);
+    try testIsAbsolutePosix("/home/foo", true);
+    try testIsAbsolutePosix("/home/foo/..", true);
+    try testIsAbsolutePosix("bar/", false);
+    try testIsAbsolutePosix("./baz", false);
+}
+
+fn testIsAbsolutePosix(path: []u8, expected_result: bool) !void {
+    try testing.expectEqual(expected_result, isAbsolutePosix(path));
+    try testing.expectEqual(expected_result, isAbsolute(path));
+}
+
+pub const PosixPath = struct {
+    kind: Kind,
+    root: []u8,
+
+    pub const Kind = enum { relative, absolute };
+};
+
+/// Returns a struct with two fields: `root` and `kind`.
+/// The `root` will be a slice of `path` (`/` for POSIX absolute paths).
+/// If the path is of kind `.relative`, then `root` will be zero-length.
+/// (Zig's `parsePath` also covers Windows; only the POSIX flavour exists here.)
+pub fn parsePath(path: []u8) PosixPath {
+    return parsePathPosix(path);
+}
+
+pub fn parsePathPosix(path: []u8) PosixPath {
+    const abs = isAbsolutePosix(path);
+    return .{
+        .kind = if (abs) .absolute else .relative,
+        .root = if (abs) path[0..1] else path[0..0],
+    };
+}
+
+test parsePathPosix {
+    {
+        const parsed = parsePathPosix("a/b");
+        try testing.expect(parsed.kind == .relative);
+        try testing.expectEqualStrings("", parsed.root);
+    }
+    {
+        const parsed = parsePathPosix("/a/b");
+        try testing.expect(parsed.kind == .absolute);
+        try testing.expectEqualStrings("/", parsed.root);
+    }
+    {
+        const parsed = parsePathPosix("///a/b");
+        try testing.expect(parsed.kind == .absolute);
+        try testing.expectEqualStrings("/", parsed.root);
+    }
+}
+
+// ---- resolve ---------------------------------------------------------------------------------------------
+
+/// Deprecated in favor of `resolveAlloc`.
+pub const resolve = resolveAlloc;
+/// Deprecated in favor of `resolveAllocPosix`.
+pub const resolvePosix = resolveAllocPosix;
+
+/// Deprecated in favor of `relativeAlloc`.
+pub const relative = relativeAlloc;
+/// Deprecated in favor of `relativeAllocPosix`.
+pub const relativePosix = relativeAllocPosix;
+
+/// Calls `resolveAllocPosix` (Zig calls `resolveAllocWindows` on Windows).
+///
+/// See also:
+/// `resolveAllocPosix`
+pub fn resolveAlloc(gpa: Allocator, paths: [][]u8) Allocator.Error!unique OwnedSlice(u8) {
+    return resolveAllocPosix(gpa, paths);
+}
+
+/// What the resolver has built so far in its work buffer: `len` bytes of path, how many leading `..`
+/// components must still be put in front of it, and whether the path became absolute.
+const Resolved = struct {
+    len: usize,
+    negative_count: usize,
+    is_abs: bool,
+};
+
+/// Removes the last component (and the `/` before it) from the `len` bytes in `buf`; returns the new length.
+unsafe fn popComponent(buf: [*]raw u8, len: usize) usize {
+    const ends_with_slash = buf[len - 1] == '/';
+    const shorter = len - 1;
+    if (ends_with_slash or shorter == 0) return shorter;
+    tail return popComponent(buf, shorter);
+}
+
+unsafe fn applyComponent(buf: [*]raw u8, st: Resolved, component: []u8) Resolved {
+    if (mem.eql(u8, component, ".")) return st;
+    if (mem.eql(u8, component, "..")) {
+        if (st.len == 0) {
+            return .{ .len = 0, .negative_count = st.negative_count + @intFromBool(!st.is_abs), .is_abs = st.is_abs };
+        }
+        return .{ .len = popComponent(buf, st.len), .negative_count = st.negative_count, .is_abs = st.is_abs };
+    }
+    if (st.len > 0 or st.is_abs) {
+        const at = putByte(buf, st.len, '/');
+        return .{ .len = put(buf, at, component), .negative_count = st.negative_count, .is_abs = st.is_abs };
+    }
+    return .{ .len = put(buf, st.len, component), .negative_count = st.negative_count, .is_abs = st.is_abs };
+}
+
+/// Folds the components of `paths[pi]` (from byte `pos`) and of the paths after it into `st`.
+unsafe fn resolveWalk(buf: [*]raw u8, paths: [][]u8, pi: usize, pos: usize, st: Resolved) Resolved {
+    if (pi >= paths.len) return st;
+    const p = paths[pi];
+    const st1: Resolved = if (pos == 0 and isAbsolutePosix(p)) .{ .len = 0, .negative_count = 0, .is_abs = true } else st;
+    const start = skipSlashes(p, pos);
+    if (start >= p.len) tail return resolveWalk(buf, paths, pi + 1, 0, st1);
+    const end = skipComponent(p, start);
+    const st2 = applyComponent(buf, st1, p[start..end]);
+    tail return resolveWalk(buf, paths, pi, end, st2);
+}
+
+/// The index of the first byte at or after `i` that is not a `'/'`.
+fn skipSlashes(s: []u8, i: usize) usize {
+    if (i >= s.len or s[i] != '/') return i;
+    tail return skipSlashes(s, i + 1);
+}
+
+/// The index of the first `'/'` at or after `i` (or `s.len`).
+fn skipComponent(s: []u8, i: usize) usize {
+    if (i >= s.len or s[i] == '/') return i;
+    tail return skipComponent(s, i + 1);
+}
+
+fn resolveBound(paths: [][]u8, i: usize, sum: usize) usize {
+    if (i >= paths.len) return sum;
+    tail return resolveBound(paths, i + 1, sum + paths[i].len + 1);
+}
+
+/// `count` times `"../"`, from byte `at`; returns the position after them.
+unsafe fn putUps(buf: [*]raw u8, at: usize, count: usize) usize {
+    if (count == 0) return at;
+    tail return putUps(buf, put(buf, at, "../"), count - 1);
+}
+
+/// Simulates a series of relative directory changes on a virtual filesystem that has no symlinks, returning the result
+/// as an allocated slice.
+///
+/// "." and ".." are resolved but will not make relative paths absolute. ".." components remain in the resolved path
+/// when the resolved path is relative and there are not previous components to cancel out.
+///
+/// The result does not have a trailing path separator.
+///
+/// This function does not perform any syscalls. Executing this series of path lookups on an actual filesystem may
+/// produce different results due to symlinks.
+///
+/// Gig: the caller owns the result (`gpa.free(u8, move result)`).
+pub fn resolveAllocPosix(gpa: Allocator, paths: [][]u8) Allocator.Error!unique OwnedSlice(u8) {
+    std.debug.assert(paths.len > 0);
+    // The work buffer: a resolved path is never longer than its inputs, `+1` per path for the `/` that can
+    // start each of its components, plus one for the lone `/` or `.`.
+    const work = try gpa.alloc(u8, resolveBound(paths, 0, 1), 0);
+    const st = unsafe blk: {
+        break :blk resolveWalk(work.ptr, paths, 0, 0, .{ .len = 0, .negative_count = 0, .is_abs = false });
+    };
+    const out_len = if (st.len == 0)
+        (if (st.is_abs or st.negative_count == 0) 1 else 3 * st.negative_count - 1)
+    else
+        st.len + 3 * st.negative_count;
+    const result = gpa.alloc(u8, out_len, 0) catch |err| {
+        gpa.free(u8, move work);
+        return err;
+    };
+    unsafe {
+        if (st.len == 0) {
+            if (st.is_abs) {
+                _ = putByte(result.ptr, 0, '/');
+            } else if (st.negative_count == 0) {
+                _ = putByte(result.ptr, 0, '.');
+            } else {
+                const at = putUps(result.ptr, 0, st.negative_count - 1);
+                _ = put(result.ptr, at, "..");
+            }
+        } else {
+            const at = putUps(result.ptr, 0, st.negative_count);
+            _ = put(result.ptr, at, work.asSlice()[0..st.len]);
+        }
+    }
+    gpa.free(u8, move work);
+    return move result;
+}
+
+fn testResolvePosix(paths: [][]u8, expected: []u8) !void {
+    const actual = try resolveAllocPosix(testing.allocator, paths);
+    try testing.expectEqualStrings(expected, actual.asSlice());
+    testing.allocator.free(u8, move actual);
+    const generic = try resolve(testing.allocator, paths);
+    try testing.expectEqualStrings(expected, generic.asSlice());
+    testing.allocator.free(u8, move generic);
+}
+
+test resolve {
+    try testResolvePosix(&[_][]u8{ "a", "../../.." }, "../..");
+    try testResolvePosix(&[_][]u8{ "..", "", "../../foo" }, "../../../foo");
+    try testResolvePosix(&[_][]u8{ "a/b/c/", "../../.." }, ".");
+    try testResolvePosix(&[_][]u8{"."}, ".");
+    try testResolvePosix(&[_][]u8{""}, ".");
+}
+
+test resolveAllocPosix {
+    try testResolvePosix(&.{ "/a/b", "c" }, "/a/b/c");
+    try testResolvePosix(&.{ "/a/b", "c", "//d", "e///" }, "/d/e");
+    try testResolvePosix(&.{ "/a/b/c", "..", "../" }, "/a");
+    try testResolvePosix(&.{ "/", "..", ".." }, "/");
+    try testResolvePosix(&.{"/a/b/c/"}, "/a/b/c");
+
+    try testResolvePosix(&.{ "/var/lib", "../", "file/" }, "/var/file");
+    try testResolvePosix(&.{ "/var/lib", "/../", "file/" }, "/file");
+    try testResolvePosix(&.{ "/some/dir", ".", "/absolute/" }, "/absolute");
+    try testResolvePosix(&.{ "/foo/tmp.3/", "../tmp.3/cycles/root.js" }, "/foo/tmp.3/cycles/root.js");
+
+    // Keep relative paths relative.
+    try testResolvePosix(&.{"a/b"}, "a/b");
+    try testResolvePosix(&.{"."}, ".");
+    try testResolvePosix(&.{ ".", "src/test.zig", "..", "../test/cases.zig" }, "test/cases.zig");
+}
+
+// ---- components ------------------------------------------------------------------------------------------
+
+/// A path component iterator that can move forwards and backwards.
+/// The 'root' of the path (`/` for POSIX, `\` for UEFI) is treated specially and will never be returned by any
+/// of the `first`, `last`, `next`, or `previous` functions.
+/// Multiple consecutive path separators are skipped (treated as a single separator)
+/// when iterating.
+/// All returned component names/paths are slices of the original path.
+/// There is no normalization of paths performed while iterating.
+///
+/// Gig: the iterator is an immutable value. `first`, `last`, `next` and `previous` return a `Step`: the
+/// component and the iterator that is positioned on it (Zig mutates the iterator in place). They return `null`
+/// when there is no such component. `Windows` paths are not supported.
+pub fn ComponentIterator(comptime path_type: PathType, comptime T: type) type {
+    if (path_type == .windows) @compileError("std.fs.path: Windows paths are not supported (Linux only)");
+    return struct {
+        path: []T,
+        /// Length of the root with at most one trailing path separator included (e.g. `/`).
+        root_len: usize,
+        /// Length of the root with all trailing path separators included (e.g. `/////`).
+        root_end_index: usize,
+        start_index: usize,
+        end_index: usize,
+
+        const Self = @This();
+
+        pub const Component = struct {
+            /// The current component's path name, e.g. 'b'.
+            /// This will never contain path separators.
+            name: []T,
+            /// The full path up to and including the current component, e.g. '/a/b'
+            /// This will never contain trailing path separators.
+            path: []T,
+        };
+
+        /// A component and the iterator positioned on it.
+        pub const Step = struct {
+            component: Component,
+            iterator: Self,
+        };
+
+        /// After `init`, `next` will return the first component after the root
+        /// (there is no need to call `first` after `init`).
+        /// To iterate backwards (from the end of the path to the beginning), call `last`
+        /// after `init` and then iterate via `previous` calls.
+        pub fn init(path: []T) Self {
+            const root_len: usize = if (path.len > 0 and path_type.isSep(T, path[0])) 1 else 0;
+            // If there are repeated path separators directly after the root,
+            // keep track of that info so that they don't have to be dealt with when
+            // iterating components.
+            const root_end_index = skipSeps(path, root_len);
+            return .{
+                .path = path,
+                .root_len = root_len,
+                .root_end_index = root_end_index,
+                .start_index = root_end_index,
+                .end_index = root_end_index,
+            };
+        }
+
+        fn skipSeps(path: []T, i: usize) usize {
+            if (i >= path.len or !path_type.isSep(T, path[i])) return i;
+            tail return skipSeps(path, i + 1);
+        }
+
+        fn skipName(path: []T, i: usize) usize {
+            if (i >= path.len or path_type.isSep(T, path[i])) return i;
+            tail return skipName(path, i + 1);
+        }
+
+        /// Moves `i` back over separators, but never into the root.
+        fn backSeps(path: []T, i: usize, root_end_index: usize) usize {
+            if (i == root_end_index or !path_type.isSep(T, path[i - 1])) return i;
+            tail return backSeps(path, i - 1, root_end_index);
+        }
+
+        /// Moves `i` back over a name, but never into the root.
+        fn backName(path: []T, i: usize, root_end_index: usize) usize {
+            if (i == root_end_index or path_type.isSep(T, path[i - 1])) return i;
+            tail return backName(path, i - 1, root_end_index);
+        }
+
+        fn at(self: Self, start_index: usize, end_index: usize) Step {
+            return .{
+                .component = .{
+                    .name = self.path[start_index..end_index],
+                    .path = self.path[0..end_index],
+                },
+                .iterator = .{
+                    .path = self.path,
+                    .root_len = self.root_len,
+                    .root_end_index = self.root_end_index,
+                    .start_index = start_index,
+                    .end_index = end_index,
+                },
+            };
+        }
+
+        /// Returns the root of the path if it is not a relative path, or null otherwise.
+        /// For POSIX paths, this will be `/`.
+        /// For UEFI paths, this will be `\`.
+        pub fn root(self: Self) ?[]T {
+            if (self.root_end_index == 0) return null;
+            return self.path[0..self.root_len];
+        }
+
+        /// Returns the first component (from the beginning of the path).
+        /// For example, if the path is `/a/b/c` then this will return the `a` component.
+        /// After calling `first`, `previous` will always return `null`, and `next` will return
+        /// the component to the right of the one returned by `first`, if any exist.
+        pub fn first(self: Self) ?Step {
+            const start_index = self.root_end_index;
+            const end_index = skipName(self.path, start_index);
+            if (end_index == start_index) return null;
+            return self.at(start_index, end_index);
+        }
+
+        /// Returns the last component (from the end of the path).
+        /// For example, if the path is `/a/b/c` then this will return the `c` component.
+        /// After calling `last`, `next` will always return `null`, and `previous` will return
+        /// the component to the left of the one returned by `last`, if any exist.
+        pub fn last(self: Self) ?Step {
+            const end_index = backSeps(self.path, self.path.len, self.root_end_index);
+            if (end_index == self.root_end_index) return null;
+            const start_index = backName(self.path, end_index, self.root_end_index);
+            if (start_index == end_index) return null;
+            return self.at(start_index, end_index);
+        }
+
+        /// Returns the next component (the component to the right of the most recently
+        /// returned component), or null if no such component exists.
+        /// For example, if the path is `/a/b/c` and the most recently returned component
+        /// is `b`, then this will return the `c` component.
+        pub fn next(self: Self) ?Step {
+            const start_index = skipSeps(self.path, self.end_index);
+            const end_index = skipName(self.path, start_index);
+            if (start_index == end_index) return null;
+            return self.at(start_index, end_index);
+        }
+
+        /// Like `next`, but does not report the iterator state.
+        pub fn peekNext(self: Self) ?Component {
+            const step = self.next() orelse return null;
+            return step.component;
+        }
+
+        /// Returns the previous component (the component to the left of the most recently
+        /// returned component), or null if no such component exists.
+        /// For example, if the path is `/a/b/c` and the most recently returned component
+        /// is `b`, then this will return the `a` component.
+        pub fn previous(self: Self) ?Step {
+            const end_index = backSeps(self.path, self.start_index, self.root_end_index);
+            if (end_index == self.root_end_index) return null;
+            const start_index = backName(self.path, end_index, self.root_end_index);
+            if (start_index == end_index) return null;
+            return self.at(start_index, end_index);
+        }
+
+        /// Like `previous`, but does not report the iterator state.
+        pub fn peekPrevious(self: Self) ?Component {
+            const step = self.previous() orelse return null;
+            return step.component;
+        }
+    };
+}
+
+pub const NativeComponentIterator = ComponentIterator(switch (native_os) {
+    .windows => .windows,
+    .uefi => .uefi,
+    else => .posix,
+}, u8);
+
+pub fn componentIterator(path: []u8) NativeComponentIterator {
+    return NativeComponentIterator.init(path);
+}
+
+// ---- dirname, basename, extension, stem --------------------------------------------------------------------
+
+/// Strip the last component from a file path.
+///
+/// If the path is a file in the current directory (no directory component)
+/// then returns null.
+///
+/// If the path is the root directory, returns null.
+pub fn dirname(path: []u8) ?[]u8 {
+    return dirnamePosix(path);
+}
+
+pub fn dirnamePosix(path: []u8) ?[]u8 {
+    return dirnameInner(.posix, path);
+}
+
+fn dirnameInner(comptime path_type: PathType, path: []u8) ?[]u8 {
+    const it = ComponentIterator(path_type, u8).init(path);
+    const last = it.last() orelse return null;
+    const up = last.iterator.previous() orelse return it.root();
+    return up.component.path;
+}
+
+test dirnamePosix {
+    try testDirnamePosix("/a/b/c", "/a/b");
+    try testDirnamePosix("/a/b/c///", "/a/b");
+    try testDirnamePosix("/a", "/");
+    try testDirnamePosix("/", null);
+    try testDirnamePosix("//", null);
+    try testDirnamePosix("///", null);
+    try testDirnamePosix("////", null);
+    try testDirnamePosix("", null);
+    try testDirnamePosix("a", null);
+    try testDirnamePosix("a/", null);
+    try testDirnamePosix("a//", null);
+}
+
+fn testDirnamePosix(input: []u8, expected_output: ?[]u8) !void {
+    if (dirnamePosix(input)) |output| {
+        try testing.expect(mem.eql(u8, output, expected_output.?));
+    } else {
+        try testing.expect(expected_output == null);
+    }
+}
+
+pub fn basename(path: []u8) []u8 {
+    return basenamePosix(path);
+}
+
+pub fn basenamePosix(path: []u8) []u8 {
+    return basenameInner(.posix, path);
+}
+
+fn basenameInner(comptime path_type: PathType, path: []u8) []u8 {
+    const last = ComponentIterator(path_type, u8).init(path).last() orelse return path[0..0];
+    return last.component.name;
+}
+
+test basename {
+    try testBasename("", "");
+    try testBasename("/", "");
+    try testBasename("/dir/basename.ext", "basename.ext");
+    try testBasename("/basename.ext", "basename.ext");
+    try testBasename("basename.ext", "basename.ext");
+    try testBasename("basename.ext/", "basename.ext");
+    try testBasename("basename.ext//", "basename.ext");
+    try testBasename("/aaa/bbb", "bbb");
+    try testBasename("/aaa/", "aaa");
+    try testBasename("/aaa/b", "b");
+    try testBasename("/a/b", "b");
+    try testBasename("//a", "a");
+
+    try testBasenamePosix("\\dir\\basename.ext", "\\dir\\basename.ext");
+    try testBasenamePosix("\\basename.ext", "\\basename.ext");
+    try testBasenamePosix("basename.ext", "basename.ext");
+    try testBasenamePosix("basename.ext\\", "basename.ext\\");
+    try testBasenamePosix("basename.ext\\\\", "basename.ext\\\\");
+    try testBasenamePosix("foo", "foo");
+}
+
+fn testBasename(input: []u8, expected_output: []u8) !void {
+    try testing.expectEqualSlices(u8, expected_output, basename(input));
+}
+
+fn testBasenamePosix(input: []u8, expected_output: []u8) !void {
+    try testing.expectEqualSlices(u8, expected_output, basenamePosix(input));
+}
+
+/// The index of the last `needle` in `s[0..end]`, or null.
+fn lastIndexOfScalar(s: []u8, needle: u8, end: usize) ?usize {
+    if (end == 0) return null;
+    if (s[end - 1] == needle) return end - 1;
+    tail return lastIndexOfScalar(s, needle, end - 1);
+}
+
+/// Searches for a file extension separated by a `.` and returns the string after that `.`.
+/// Files that start with `.` and have no other `.` in their name
+/// are considered to have no extension, in which case this returns "".
+/// Examples:
+/// - `"main.zig"`      => `".zig"`
+/// - `"src/main.zig"`  => `".zig"`
+/// - `".gitignore"`    => `""`
+/// - `".image.png"`    => `".png"`
+/// - `"keep."`         => `"."`
+/// - `"src.keep.me"`   => `".me"`
+/// - `"/src/keep.me"`  => `".me"`
+/// - `"/src/keep.me/"` => `".me"`
+/// The returned slice is guaranteed to have its pointer within the start and end
+/// pointer address range of `path`, even if it is length zero.
+pub fn extension(path: []u8) []u8 {
+    const filename = basename(path);
+    const index = lastIndexOfScalar(filename, '.', filename.len) orelse return path[path.len..];
+    if (index == 0) return path[path.len..];
+    return filename[index..];
+}
+
+fn testExtension(path: []u8, expected: []u8) !void {
+    try testing.expectEqualStrings(expected, extension(path));
+}
+
+test extension {
+    try testExtension("", "");
+    try testExtension(".", "");
+    try testExtension("a.", ".");
+    try testExtension("abc.", ".");
+    try testExtension(".a", "");
+    try testExtension(".file", "");
+    try testExtension(".gitignore", "");
+    try testExtension(".image.png", ".png");
+    try testExtension("file.ext", ".ext");
+    try testExtension("file.ext.", ".");
+    try testExtension("very-long-file.bruh", ".bruh");
+    try testExtension("a.b.c", ".c");
+    try testExtension("a.b.c/", ".c");
+
+    try testExtension("/", "");
+    try testExtension("/.", "");
+    try testExtension("/a.", ".");
+    try testExtension("/abc.", ".");
+    try testExtension("/.a", "");
+    try testExtension("/.file", "");
+    try testExtension("/.gitignore", "");
+    try testExtension("/file.ext", ".ext");
+    try testExtension("/file.ext.", ".");
+    try testExtension("/very-long-file.bruh", ".bruh");
+    try testExtension("/a.b.c", ".c");
+    try testExtension("/a.b.c/", ".c");
+
+    try testExtension("/foo/bar/bam/", "");
+    try testExtension("/foo/bar/bam/.", "");
+    try testExtension("/foo/bar/bam/a.", ".");
+    try testExtension("/foo/bar/bam/abc.", ".");
+    try testExtension("/foo/bar/bam/.a", "");
+    try testExtension("/foo/bar/bam/.file", "");
+    try testExtension("/foo/bar/bam/.gitignore", "");
+    try testExtension("/foo/bar/bam/file.ext", ".ext");
+    try testExtension("/foo/bar/bam/file.ext.", ".");
+    try testExtension("/foo/bar/bam/very-long-file.bruh", ".bruh");
+    try testExtension("/foo/bar/bam/a.b.c", ".c");
+    try testExtension("/foo/bar/bam/a.b.c/", ".c");
+}
+
+/// Returns the last component of this path without its extension (if any):
+/// - "hello/world/lib.tar.gz" => "lib.tar"
+/// - "hello/world/lib.tar"    => "lib"
+/// - "hello/world/lib"        => "lib"
+pub fn stem(path: []u8) []u8 {
+    const filename = basename(path);
+    const index = lastIndexOfScalar(filename, '.', filename.len) orelse return filename;
+    if (index == 0) return filename;
+    return filename[0..index];
+}
+
+fn testStem(path: []u8, expected: []u8) !void {
+    try testing.expectEqualStrings(expected, stem(path));
+}
+
+test stem {
+    try testStem("hello/world/lib.tar.gz", "lib.tar");
+    try testStem("hello/world/lib.tar", "lib");
+    try testStem("hello/world/lib", "lib");
+    try testStem("hello/lib/", "lib");
+    try testStem("hello...", "hello..");
+    try testStem("hello.", "hello");
+    try testStem("/hello.", "hello");
+    try testStem("hello/world/.gitignore", ".gitignore");
+    try testStem("/.gitignore", ".gitignore");
+    try testStem(".gitignore", ".gitignore");
+    try testStem(".gitignore/", ".gitignore");
+    try testStem("hello/world/.image.png", ".image");
+    try testStem("/.image.png", ".image");
+    try testStem(".image.png", ".image");
+    try testStem(".image.png/", ".image");
+    try testStem("file.ext", "file");
+    try testStem("file.ext.", "file.ext");
+    try testStem("a.b.c", "a.b");
+    try testStem("a.b.c/", "a.b");
+    try testStem(".a", ".a");
+    try testStem("///", "");
+    try testStem("..", ".");
+    try testStem(".", ".");
+    try testStem(" ", " ");
+    try testStem("", "");
+}
+
+// ---- relative -------------------------------------------------------------------------------------------
+
+/// Calls `relativeAllocPosix` (Zig calls the Windows flavour on Windows). Zig's `environ_map` parameter
+/// (which only the Windows flavour reads) is not part of the signature.
+///
+/// See also:
+/// `relativeAllocPosix`
+pub fn relativeAlloc(gpa: Allocator, cwd: []u8, from: []u8, to: []u8) Allocator.Error!unique OwnedSlice(u8) {
+    return relativeAllocPosix(gpa, cwd, from, to);
+}
+
+/// How the path from one resolved path to another goes: `up` times `../`, then `to[rest..]`.
+const Relative = struct {
+    up: usize,
+    rest: usize,
+};
+
+/// The number of components in `s[i..]`.
+fn countComponents(s: []u8, i: usize) usize {
+    const start = skipSlashes(s, i);
+    if (start >= s.len) return 0;
+    return 1 + countComponents(s, skipComponent(s, start));
+}
+
+/// Walks the components of the resolved paths `from` (at `fi`) and `to` (at `ti`) while they agree.
+fn relativeWalk(from: []u8, to: []u8, fi: usize, ti: usize) Relative {
+    const from_start = skipSlashes(from, fi);
+    const to_start = skipSlashes(to, ti);
+    // `from` is used up: what is left of `to` is the answer.
+    if (from_start >= from.len) return .{ .up = 0, .rest = to_start };
+    const from_end = skipComponent(from, from_start);
+    if (to_start < to.len) {
+        const to_end = skipComponent(to, to_start);
+        if (mem.eql(u8, from[from_start..from_end], to[to_start..to_end])) {
+            tail return relativeWalk(from, to, from_end, to_end);
+        }
+    }
+    // They differ here: go up out of every remaining component of `from`, then down into `to`.
+    return .{ .up = 1 + countComponents(from, from_end), .rest = to_start };
+}
+
+/// Returns the non-absolute path from `from` to `to` according to POSIX rules as an allocated slice.
+///
+/// Other than memory allocation, this is a pure function; the result solely depends on the input parameters.
+///
+/// If `from` and `to` each resolve to the same path (after calling `resolve` on each), a zero-length string is
+/// returned.
+///
+/// Gig: the caller owns the result (`gpa.free(u8, move result)`).
+pub fn relativeAllocPosix(gpa: Allocator, cwd: []u8, from: []u8, to: []u8) Allocator.Error!unique OwnedSlice(u8) {
+    const resolved_from = try resolveAllocPosix(gpa, &.{ cwd, from });
+    const resolved_to = resolveAllocPosix(gpa, &.{ cwd, to }) catch |err| {
+        gpa.free(u8, move resolved_from);
+        return err;
+    };
+    const f = resolved_from.asSlice();
+    const t = resolved_to.asSlice();
+    const rel = relativeWalk(f, t, 0, 0);
+    const tail_len = t.len - rel.rest;
+    // Going up and then nowhere: the last `../` loses its slash.
+    const out_len = if (rel.up == 0) tail_len else 3 * rel.up + tail_len - @intFromBool(tail_len == 0);
+    const result = gpa.alloc(u8, out_len, 0) catch |err| {
+        gpa.free(u8, move resolved_from);
+        gpa.free(u8, move resolved_to);
+        return err;
+    };
+    unsafe {
+        const at = putUps(result.ptr, 0, rel.up);
+        _ = put(result.ptr, at, t[rel.rest..]);
+    }
+    gpa.free(u8, move resolved_from);
+    gpa.free(u8, move resolved_to);
+    return move result;
+}
+
+test relative {
+    try testRelativePosix("/var/lib", "/var", "..");
+    try testRelativePosix("/var/lib", "/bin", "../../bin");
+    try testRelativePosix("/var/lib", "/var/lib", "");
+    try testRelativePosix("/var/lib", "/var/apache", "../apache");
+    try testRelativePosix("/var/", "/var/lib", "lib");
+    try testRelativePosix("/", "/var/lib", "var/lib");
+    try testRelativePosix("/foo/test", "/foo/test/bar/package.json", "bar/package.json");
+    try testRelativePosix("/Users/a/web/b/test/mails", "/Users/a/web/b", "../..");
+    try testRelativePosix("/foo/bar/baz-quux", "/foo/bar/baz", "../baz");
+    try testRelativePosix("/foo/bar/baz", "/foo/bar/baz-quux", "../baz-quux");
+    try testRelativePosix("/baz-quux", "/baz", "../baz");
+    try testRelativePosix("/baz", "/baz-quux", "../baz-quux");
+}
+
+fn testRelativePosix(from: []u8, to: []u8, expected_output: []u8) !void {
+    const result = try relativePosix(testing.allocator, ".", from, to);
+    try testing.expectEqualStrings(expected_output, result.asSlice());
+    testing.allocator.free(u8, move result);
+    const generic = try relative(testing.allocator, ".", from, to);
+    try testing.expectEqualStrings(expected_output, generic.asSlice());
+    testing.allocator.free(u8, move generic);
+}
+
+// ---- ComponentIterator tests --------------------------------------------------------------------------------
+
+const PosixComponentIterator = ComponentIterator(.posix, u8);
+
+/// Checks one component against its expected name and path.
+fn expectComponent(step: ?PosixComponentIterator.Step, name: []u8, path: []u8) !PosixComponentIterator {
+    const s = step orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(name, s.component.name);
+    try testing.expectEqualStrings(path, s.component.path);
+    return s.iterator;
+}
+
+/// The Zig test walks "a/b/c/" and variants forwards and backwards, in this fixed order.
+fn testPosixWalk(path: []u8, root_len: usize, root_end_index: usize, root: ?[]u8, a: []u8, ab: []u8, abc: []u8) !void {
+    const it = PosixComponentIterator.init(path);
+    try testing.expectEqual(root_len, it.root_len);
+    try testing.expectEqual(root_end_index, it.root_end_index);
+    if (root) |r| {
+        try testing.expectEqualStrings(r, it.root().?);
+    } else {
+        try testing.expect(it.root() == null);
+    }
+    {
+        try testing.expect(it.previous() == null);
+
+        _ = try expectComponent(it.next(), "a", a);
+
+        const first = try expectComponent(it.first(), "a", a);
+        try testing.expect(first.previous() == null);
+
+        const second = try expectComponent(first.next(), "b", ab);
+        const third = try expectComponent(second.next(), "c", abc);
+        try testing.expect(third.next() == null);
+    }
+    {
+        const last = try expectComponent(it.last(), "c", abc);
+        try testing.expect(last.next() == null);
+
+        const second_to_last = try expectComponent(last.previous(), "b", ab);
+        const third_to_last = try expectComponent(second_to_last.previous(), "a", a);
+        try testing.expect(third_to_last.previous() == null);
+    }
+}
+
+test "ComponentIterator posix" {
+    try testPosixWalk("a/b/c/", 0, 0, null, "a", "a/b", "a/b/c");
+    try testPosixWalk("/a/b/c/", 1, 1, "/", "/a", "/a/b", "/a/b/c");
+    try testPosixWalk("////a///b///c////", 1, 4, "/", "////a", "////a///b", "////a///b///c");
+
+    {
+        const it = PosixComponentIterator.init("/");
+        try testing.expectEqual(@as(usize, 1), it.root_len);
+        try testing.expectEqual(@as(usize, 1), it.root_end_index);
+        try testing.expectEqualStrings("/", it.root().?);
+
+        try testing.expect(it.first() == null);
+        try testing.expect(it.previous() == null);
+        try testing.expect(it.next() == null);
+        try testing.expect(it.last() == null);
+    }
+
+    {
+        const it = PosixComponentIterator.init("");
+        try testing.expectEqual(@as(usize, 0), it.root_len);
+        try testing.expectEqual(@as(usize, 0), it.root_end_index);
+        try testing.expect(it.root() == null);
+
+        try testing.expect(it.first() == null);
+        try testing.expect(it.previous() == null);
+        try testing.expect(it.next() == null);
+        try testing.expect(it.last() == null);
+    }
+}
+
+test "ComponentIterator peeks and native alias" {
+    const it = PosixComponentIterator.init("/usr/local/bin");
+    try testing.expectEqualStrings("usr", it.peekNext().?.name);
+    try testing.expect(it.peekPrevious() == null);
+    const last = it.last().?;
+    try testing.expectEqualStrings("local", last.iterator.peekPrevious().?.name);
+    try testing.expect(last.iterator.peekNext() == null);
+
+    const native = componentIterator("x/y");
+    try testing.expectEqualStrings("x", native.next().?.component.name);
+    try testing.expectEqualStrings("y", native.last().?.component.name);
+}
+
+test "ComponentIterator roots" {
+    // UEFI
+    {
+        const it = ComponentIterator(.uefi, u8).init("\\\\a");
+        try testing.expectEqualStrings("\\", it.root().?);
+
+        const other = ComponentIterator(.uefi, u8).init("//a");
+        try testing.expect(other.root() == null);
+    }
+    // POSIX
+    {
+        const it = ComponentIterator(.posix, u8).init("//a");
+        try testing.expectEqualStrings("/", it.root().?);
+
+        const other = ComponentIterator(.posix, u8).init("\\\\a");
+        try testing.expect(other.root() == null);
+    }
+}
+
+test "dirname walks to the root" {
+    try testDirnamePosix("/usr/local/bin", "/usr/local");
+    try testDirnamePosix("/usr/local", "/usr");
+    try testDirnamePosix("/usr", "/");
+    try testDirnamePosix("usr/local/bin", "usr/local");
+    try testDirnamePosix("usr/local", "usr");
+}
+
+test "resolve: many components and parents" {
+    try testResolvePosix(&.{ "a/b/c", "../../d", "../e" }, "a/e");
+    try testResolvePosix(&.{ "../..", "x", "../../.." }, "../../../..");
+    try testResolvePosix(&.{ "/", "a", "..", "..", "b" }, "/b");
+    try testResolvePosix(&.{ "a", "/" }, "/");
+    try testResolvePosix(&.{ "////", "" }, "/");
+    try testResolvePosix(&.{ "./a/./b/.", "./c" }, "a/b/c");
+}
+
+test "relative: relative inputs and the working directory" {
+    {
+        const r = try relativePosix(testing.allocator, "/work/dir", "a/b", "a/c/d");
+        try testing.expectEqualStrings("../c/d", r.asSlice());
+        testing.allocator.free(u8, move r);
+    }
+    {
+        const r = try relativePosix(testing.allocator, "/work/dir", "/work", "x");
+        try testing.expectEqualStrings("dir/x", r.asSlice());
+        testing.allocator.free(u8, move r);
+    }
+    {
+        const r = try relativePosix(testing.allocator, "/", "/", "/");
+        try testing.expectEqualStrings("", r.asSlice());
+        testing.allocator.free(u8, move r);
+    }
+}
+
+test "join: only empty paths and the sentinel form" {
+    const only_empty = try joinZ(testing.allocator, &[_][]u8{ "", "" });
+    try testing.expectEqual(@as(usize, 1), only_empty.len);
+    try testing.expect(only_empty.get(0) == 0);
+    testing.allocator.free(u8, move only_empty);
+
+    const z = try joinZ(testing.allocator, &[_][]u8{ "dir", "file.txt" });
+    try testing.expectEqualStrings("dir/file.txt", z.asSlice()[0 .. z.len - 1]);
+    try testing.expect(z.get(z.len - 1) == 0);
+    testing.allocator.free(u8, move z);
+}
