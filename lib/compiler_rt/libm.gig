@@ -1,3 +1,242 @@
-//! compiler_rt: libm (not ported yet).
+//! compiler_rt: libm. The C math functions the compiler lowers float builtins (`@sin`, `@exp`, `@rem`, ...) and
+//! `std.math` call into. `f64` has the C name, `f32` the `f` suffix, `f16` the `__<name>h` compiler_rt name,
+//! `f80` the `__<name>x` name and `f128` the `<name>f128` name.
+//!
+//! Exported: `sin cos tan sincos asin acos atan atan2 sinh cosh tanh asinh acosh atanh exp exp2 expm1 log log2
+//! log10 log1p pow cbrt hypot fmod fma sqrt` for `f64` and `f32` (`f16` through `f32` where Zig does the same),
+//! and `trunc floor ceil round fabs fmin fmax` for every width (`sqrt` also for `f128`). Not ported: the
+//! `f80`/`f128` transcendental functions.
+//!
+//! The algorithms are the musl/FreeBSD ones, as in Zig's `lib/compiler_rt`; the sources are in `libm/`, and the
+//! generic ones in `lib/std/math/`. Floating point exceptions are not raised.
 
-comptime {}
+const common = @import("libm/common.gig");
+const rnd = @import("libm/round.gig");
+const fmodm = @import("libm/fmod.gig");
+const expm = @import("libm/exp.gig");
+const logm = @import("libm/log.gig");
+const trigm = @import("libm/trigfn.gig");
+const fmam = @import("libm/fma.gig");
+const softfloat = @import("float/core.gig");
+const std = @import("std");
+const math = std.math;
+
+/// Exports `f` under the C symbol `name`.
+fn sym(comptime name: []u8, comptime f: anytype) void {
+    unsafe {
+        @export(&f, .{ .name = name, .linkage = .strong });
+    }
+}
+
+/// `fn (x: T) T` with the C calling convention, from the generic `g(T, x)`.
+fn unaryG(comptime T: type, comptime g: anytype) fn (T) callconv(.c) T {
+    return struct {
+        fn call(x: T) callconv(.c) T {
+            return g(T, x);
+        }
+    }.call;
+}
+
+fn binaryG(comptime T: type, comptime g: anytype) fn (T, T) callconv(.c) T {
+    return struct {
+        fn call(x: T, y: T) callconv(.c) T {
+            return g(T, x, y);
+        }
+    }.call;
+}
+
+/// `fn (x: T) T` with the C calling convention, from a generic `g(x)` of `std.math` (`math.atan`, ...).
+fn unaryA(comptime T: type, comptime g: anytype) fn (T) callconv(.c) T {
+    return struct {
+        fn call(x: T) callconv(.c) T {
+            return g(x);
+        }
+    }.call;
+}
+
+fn binaryA(comptime T: type, comptime g: anytype) fn (T, T) callconv(.c) T {
+    return struct {
+        fn call(x: T, y: T) callconv(.c) T {
+            return g(x, y);
+        }
+    }.call;
+}
+
+fn ternary(comptime T: type, comptime f: fn (T, T, T) T) fn (T, T, T) callconv(.c) T {
+    return struct {
+        fn call(x: T, y: T, z: T) callconv(.c) T {
+            return f(x, y, z);
+        }
+    }.call;
+}
+
+fn sqrtq(x: f128) callconv(.c) f128 {
+    return @bitCast(softfloat.sqrt(@bitCast(x)));
+}
+
+// WALL: a target without a square root instruction would lower `@sqrt` to a call of these very functions.
+fn sqrt64(x: f64) f64 {
+    return @sqrt(x);
+}
+
+fn sqrt32(x: f32) f32 {
+    return @sqrt(x);
+}
+
+fn sqrt16(x: f16) f16 {
+    return @sqrt(x);
+}
+
+fn fma16(x: f16, y: f16, z: f16) f16 {
+    return @floatCast(fmam.fma32(x, y, z));
+}
+
+/// `fn (x: T) T` with the C calling convention, from the per-type `f(x)`.
+fn unary(comptime T: type, comptime f: fn (T) T) fn (T) callconv(.c) T {
+    return struct {
+        fn call(x: T) callconv(.c) T {
+            return f(x);
+        }
+    }.call;
+}
+
+fn binary(comptime T: type, comptime f: fn (T, T) T) fn (T, T) callconv(.c) T {
+    return struct {
+        fn call(x: T, y: T) callconv(.c) T {
+            return f(x, y);
+        }
+    }.call;
+}
+
+/// `f16` via `f32`: `fn (f16) f16` that computes `f(x)` in single precision, as the original does.
+fn viaF32(comptime f: fn (f32) f32) fn (f16) callconv(.c) f16 {
+    return struct {
+        fn call(x: f16) callconv(.c) f16 {
+            return @floatCast(f(@floatCast(x)));
+        }
+    }.call;
+}
+
+/// The C `sincos(x, &sin, &cos)` signature from a function that returns both values.
+fn sincosC(comptime T: type, comptime f: fn (T) trigm.SinCos(T)) unsafe fn (T, *raw T, *raw T) callconv(.c) void {
+    return struct {
+        unsafe fn call(x: T, r_sin: *raw T, r_cos: *raw T) callconv(.c) void {
+            const r = f(x);
+            r_sin.* = r.sin;
+            r_cos.* = r.cos;
+        }
+    }.call;
+}
+
+fn sincos16(x: f16) trigm.SinCos(f16) {
+    const r = trigm.sincos32(x);
+    return .{ .sin = @floatCast(r.sin), .cos = @floatCast(r.cos) };
+}
+
+comptime {
+    // functions of `std.math` (the algorithms of FreeBSD/musl, generic over the float type)
+    sym("acos", unaryA(f64, math.acos));
+    sym("acosf", unaryA(f32, math.acos));
+    sym("asin", unaryA(f64, math.asin));
+    sym("asinf", unaryA(f32, math.asin));
+    sym("atan", unaryA(f64, math.atan));
+    sym("atanf", unaryA(f32, math.atan));
+    sym("atan2", binaryA(f64, math.atan2));
+    sym("atan2f", binaryA(f32, math.atan2));
+    sym("sinh", unaryA(f64, math.sinh));
+    sym("sinhf", unaryA(f32, math.sinh));
+    sym("cosh", unaryA(f64, math.cosh));
+    sym("coshf", unaryA(f32, math.cosh));
+    sym("tanh", unaryA(f64, math.tanh));
+    sym("tanhf", unaryA(f32, math.tanh));
+    sym("asinh", unaryA(f64, math.asinh));
+    sym("asinhf", unaryA(f32, math.asinh));
+    sym("acosh", unaryA(f64, math.acosh));
+    sym("acoshf", unaryA(f32, math.acosh));
+    sym("atanh", unaryA(f64, math.atanh));
+    sym("atanhf", unaryA(f32, math.atanh));
+    sym("expm1", unaryA(f64, math.expm1));
+    sym("expm1f", unaryA(f32, math.expm1));
+    sym("log1p", unaryA(f64, math.log1p));
+    sym("log1pf", unaryA(f32, math.log1p));
+    sym("cbrt", unaryA(f64, math.cbrt));
+    sym("cbrtf", unaryA(f32, math.cbrt));
+    sym("hypot", binaryA(f64, math.hypot));
+    sym("hypotf", binaryA(f32, math.hypot));
+    sym("pow", binaryG(f64, math.pow));
+    sym("powf", binaryG(f32, math.pow));
+    sym("fma", ternary(f64, fmam.fma64));
+    sym("fmaf", ternary(f32, fmam.fma32));
+    sym("__fmah", ternary(f16, fma16));
+    // sqrt is the instruction of the target (`@sqrt`), exported for the callers that take its address
+    sym("sqrt", unary(f64, sqrt64));
+    sym("sqrtf", unary(f32, sqrt32));
+    sym("sqrtf128", sqrtq);
+    sym("__sqrth", unary(f16, sqrt16));
+    sym("sin", unary(f64, trigm.sin64));
+    sym("sinf", unary(f32, trigm.sin32));
+    sym("__sinh", viaF32(trigm.sin32));
+    sym("cos", unary(f64, trigm.cos64));
+    sym("cosf", unary(f32, trigm.cos32));
+    sym("__cosh", viaF32(trigm.cos32));
+    sym("tan", unary(f64, trigm.tan64));
+    sym("tanf", unary(f32, trigm.tan32));
+    sym("__tanh", viaF32(trigm.tan32));
+    sym("sincos", sincosC(f64, trigm.sincos64));
+    sym("sincosf", sincosC(f32, trigm.sincos32));
+    sym("__sincosh", sincosC(f16, sincos16));
+    sym("exp", unary(f64, expm.exp64));
+    sym("expf", unary(f32, expm.exp32));
+    sym("__exph", viaF32(expm.exp32));
+    sym("exp2", unary(f64, expm.exp2_64));
+    sym("exp2f", unary(f32, expm.exp2_32));
+    sym("__exp2h", viaF32(expm.exp2_32));
+    sym("log", unary(f64, logm.log64));
+    sym("logf", unary(f32, logm.log32));
+    sym("__logh", viaF32(logm.log32));
+    sym("log2", unary(f64, logm.log2_64));
+    sym("log2f", unary(f32, logm.log2_32));
+    sym("__log2h", viaF32(logm.log2_32));
+    sym("log10", unary(f64, logm.log10_64));
+    sym("log10f", unary(f32, logm.log10_32));
+    sym("__log10h", viaF32(logm.log10_32));
+    sym("trunc", unaryG(f64, rnd.trunc));
+    sym("truncf", unaryG(f32, rnd.trunc));
+    sym("__trunch", unaryG(f16, rnd.trunc));
+    sym("__truncx", unaryG(f80, rnd.trunc));
+    sym("truncf128", unaryG(f128, rnd.trunc));
+    sym("floor", unaryG(f64, rnd.floor));
+    sym("floorf", unaryG(f32, rnd.floor));
+    sym("__floorh", unaryG(f16, rnd.floor));
+    sym("__floorx", unaryG(f80, rnd.floor));
+    sym("floorf128", unaryG(f128, rnd.floor));
+    sym("ceil", unaryG(f64, rnd.ceil));
+    sym("ceilf", unaryG(f32, rnd.ceil));
+    sym("__ceilh", unaryG(f16, rnd.ceil));
+    sym("__ceilx", unaryG(f80, rnd.ceil));
+    sym("ceilf128", unaryG(f128, rnd.ceil));
+    sym("round", unaryG(f64, rnd.round));
+    sym("roundf", unaryG(f32, rnd.round));
+    sym("__roundh", unaryG(f16, rnd.round));
+    sym("__roundx", unaryG(f80, rnd.round));
+    sym("roundf128", unaryG(f128, rnd.round));
+    sym("fabs", unaryG(f64, rnd.fabs));
+    sym("fabsf", unaryG(f32, rnd.fabs));
+    sym("__fabsh", unaryG(f16, rnd.fabs));
+    sym("__fabsx", unaryG(f80, rnd.fabs));
+    sym("fabsf128", unaryG(f128, rnd.fabs));
+    sym("fmin", binaryG(f64, rnd.fmin));
+    sym("fminf", binaryG(f32, rnd.fmin));
+    sym("__fminh", binaryG(f16, rnd.fmin));
+    sym("__fminx", binaryG(f80, rnd.fmin));
+    sym("fminf128", binaryG(f128, rnd.fmin));
+    sym("fmax", binaryG(f64, rnd.fmax));
+    sym("fmaxf", binaryG(f32, rnd.fmax));
+    sym("__fmaxh", binaryG(f16, rnd.fmax));
+    sym("__fmaxx", binaryG(f80, rnd.fmax));
+    sym("fmaxf128", binaryG(f128, rnd.fmax));
+    sym("fmod", binaryG(f64, fmodm.fmod));
+    sym("fmodf", binaryG(f32, fmodm.fmod));
+    sym("copysign", binaryG(f64, common.copysignBits));
+    sym("copysignf", binaryG(f32, common.copysignBits));
+}

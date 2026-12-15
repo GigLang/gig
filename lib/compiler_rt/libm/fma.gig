@@ -1,0 +1,133 @@
+//! libm: `fma`, the fused multiply-add. From `lib/compiler_rt/fma.zig` (musl): `f32` goes through double
+//! precision with a correction for double rounding at a midpoint; `f64` uses Dekker's exact products and sums
+//! after scaling the operands so that nothing overflows. Not used by the compiler when the target has an
+//! instruction (`@mulAdd` lowers to it), this is the fall-back and the C-visible symbol.
+
+const std = @import("std");
+const math = std.math;
+const common = @import("common.gig");
+
+pub fn fma32(x: f32, y: f32, z: f32) f32 {
+    const xy = @as(f64, x) * y;
+    const zd: f64 = z;
+    const xy_z = xy + zd;
+    const u = @as(u64, @bitCast(xy_z));
+    const e = (u >> 52) & 0x7FF;
+
+    if ((u & 0x1FFFFFFF) != 0x10000000 or e == 0x7FF or (xy_z - xy == zd and xy_z - zd == xy)) {
+        return @floatCast(xy_z);
+    }
+    // Correct double rounding at an f32 midpoint.
+    const negative = u >> 63 != 0;
+    const err = if (negative == (zd > xy)) xy - xy_z + zd else zd - xy_z + xy;
+    return @floatCast(@as(f64, @bitCast(if (negative == (err < 0)) u + 1 else u - 1)));
+}
+
+const DD = struct { hi: f64, lo: f64 };
+
+/// Compute a+b exactly, returning the exact result in a struct dd.
+fn dd_add(a: f64, b: f64) DD {
+    const hi = a + b;
+    const s = hi - a;
+    return .{ .hi = hi, .lo = (a - (hi - s)) + (b - s) };
+}
+
+/// Compute a*b exactly (Dekker, with the Veltkamp split).
+fn dd_mul(a: f64, b: f64) DD {
+    const split: f64 = 0x1.0p27 + 1.0;
+
+    const pa = a * split;
+    const ha = (a - pa) + pa;
+    const la = a - ha;
+
+    const pb = b * split;
+    const hb = (b - pb) + pb;
+    const lb = b - hb;
+
+    const p = ha * hb;
+    const q = ha * lb + la * hb;
+
+    const hi = p + q;
+    return .{ .hi = hi, .lo = p - hi + q + la * lb };
+}
+
+/// Compute a+b, with a small tweak: the least significant bit of the result is adjusted (a sticky bit) so that a
+/// later addition rounds correctly.
+fn add_adjusted(a: f64, b: f64) f64 {
+    const sum = dd_add(a, b);
+    if (sum.lo != 0) {
+        const uhii: u64 = @bitCast(sum.hi);
+        if (uhii & 1 == 0) {
+            // hibits += copysign(1.0, sum.hi, sum.lo)
+            const uloi: u64 = @bitCast(sum.lo);
+            return @bitCast(uhii + 1 - ((uhii ^ uloi) >> 62));
+        }
+    }
+    return sum.hi;
+}
+
+/// Like `add_adjusted`, but for a result that will be scaled into the subnormal range.
+fn add_and_denorm(a: f64, b: f64, scale: i32) f64 {
+    const sum = dd_add(a, b);
+    if (sum.lo != 0) {
+        const uhii: u64 = @bitCast(sum.hi);
+        const bits_lost = -@as(i32, @intCast((uhii >> 52) & 0x7FF)) - scale + 1;
+        if ((bits_lost != 1) != (uhii & 1 != 0)) {
+            const uloi: u64 = @bitCast(sum.lo);
+            const adjusted: f64 = @bitCast(uhii + 1 - (((uhii ^ uloi) >> 62) & 2));
+            return math.scalbn(adjusted, scale);
+        }
+    }
+    return math.scalbn(sum.hi, scale);
+}
+
+/// Fused multiply-add: Compute x * y + z with a single rounding error.
+///
+/// We use scaling to avoid overflow/underflow, along with the canonical precision-doubling technique adapted from:
+///
+///      Dekker, T.  A Floating-Point Technique for Extending the
+///      Available Precision.  Numer. Math. 18, 224-242 (1971).
+pub fn fma64(x: f64, y: f64, z: f64) f64 {
+    if (!math.isFinite(x) or !math.isFinite(y)) {
+        return x * y + z;
+    }
+    if (!math.isFinite(z)) {
+        return z;
+    }
+    if (x == 0.0 or y == 0.0) {
+        return x * y + z;
+    }
+    if (z == 0.0) {
+        return x * y;
+    }
+
+    const x1 = math.frexp(x);
+    const ex = x1.exponent;
+    const xs = x1.significand;
+    const x2 = math.frexp(y);
+    const ey = x2.exponent;
+    const ys = x2.significand;
+    const x3 = math.frexp(z);
+    const ez = x3.exponent;
+
+    const spread0 = ex + ey - ez;
+    if (spread0 < -53) return z;
+    const zs = if (spread0 <= 53 * 2)
+        math.scalbn(x3.significand, -spread0)
+    else
+        math.copysign(math.floatMin(f64), x3.significand);
+
+    const xy = dd_mul(xs, ys);
+    const r = dd_add(xy.hi, zs);
+    const spread = ex + ey;
+
+    if (r.hi == 0.0) {
+        return if (xy.lo == 0.0) xy.hi + zs else math.scalbn(xy.lo, spread);
+    }
+
+    const adj = add_adjusted(r.lo, xy.lo);
+    if (spread + math.ilogb(r.hi) > -1023) {
+        return math.scalbn(r.hi + adj, spread);
+    }
+    return add_and_denorm(r.hi, adj, spread);
+}

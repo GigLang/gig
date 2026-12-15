@@ -1,0 +1,272 @@
+//! Properties of the floating-point types (`std.math.floatEps`, `inf`, `nan`, ...).
+//!
+//! Ported from `lib/std/math/float.zig`. Not ported: `FloatRepr` (a `packed struct` with an enum field whose
+//! reflection Gig does not model yet) and `long_double.mantissaTop`/`signExponent` are kept below.
+//!
+//! This file must not import `std.gig` outside of its `test` blocks: `lib/compiler_rt/libm.gig` uses it and
+//! the compiler runtime may not drag the whole library in.
+
+const std = @import("../std.gig");
+
+/// A namespace for functions that deal with floats that provide greater than double precision (`f80`,
+/// `f128`, `c_longdouble`). Commonly referred to as `long double` in C.
+pub const long_double = struct {
+    inline fn bitWidth(x: anytype) u16 {
+        const T = @TypeOf(x);
+        return switch (T) {
+            f80, f128 => @typeInfo(T).float.bits,
+            else => @compileError("Unsupported type: " ++ @typeName(T) ++ "\nPass a `f80` or `f128`."),
+        };
+    }
+
+    /// Returns the sign + exponent bits of a `long double`.
+    pub fn signExponent(x: anytype) u16 {
+        const bit_width = bitWidth(x);
+        switch (bit_width) {
+            80 => {
+                const bits: @Int(.unsigned, 80) = @bitCast(x);
+                return @intCast(bits >> 64);
+            },
+            128 => {
+                const bits: u128 = @bitCast(x);
+                return @intCast(bits >> 112);
+            },
+            else => @compileError("`signExponent` supports floats of only `80` and `128` bit width"),
+        }
+    }
+
+    /// Takes the top 16 bits of a `long double`'s mantissa.
+    pub fn mantissaTop(x: anytype) u16 {
+        const bit_width = bitWidth(x);
+        switch (bit_width) {
+            80 => {
+                const bits: @Int(.unsigned, 80) = @bitCast(x);
+                return @intCast((bits >> 48) & 0xFFFF);
+            },
+            128 => {
+                const bits: u128 = @bitCast(x);
+                return @intCast((bits >> 96) & 0xFFFF);
+            },
+            else => @compileError("`mantissaTop` supports floats of only `80` and `128` bit width"),
+        }
+    }
+};
+
+/// Creates a raw "1.0" mantissa for floating point type T. Used to dedupe f80 logic.
+inline fn mantissaOne(comptime T: type) comptime_int {
+    return if (@typeInfo(T).float.bits == 80) 1 << floatFractionalBits(T) else 0;
+}
+
+/// Creates floating point type T from an unbiased exponent and raw mantissa.
+inline fn reconstructFloat(comptime T: type, comptime exponent: comptime_int, comptime mantissa: comptime_int) T {
+    const TBits = @Int(.unsigned, @bitSizeOf(T));
+    const biased_exponent = @as(TBits, exponent + floatExponentMax(T));
+    return @as(T, @bitCast((biased_exponent << floatMantissaBits(T)) | @as(TBits, mantissa)));
+}
+
+/// Returns the number of bits in the exponent of floating point type T.
+pub inline fn floatExponentBits(comptime T: type) comptime_int {
+    comptime {
+        if (@typeInfo(T) != .float) @compileError("expected a float type");
+    }
+
+    return switch (@typeInfo(T).float.bits) {
+        16 => 5,
+        32 => 8,
+        64 => 11,
+        80 => 15,
+        128 => 15,
+        else => @compileError("unknown floating point type " ++ @typeName(T)),
+    };
+}
+
+/// Returns the number of bits in the mantissa of floating point type T.
+pub inline fn floatMantissaBits(comptime T: type) comptime_int {
+    comptime {
+        if (@typeInfo(T) != .float) @compileError("expected a float type");
+    }
+
+    return switch (@typeInfo(T).float.bits) {
+        16 => 10,
+        32 => 23,
+        64 => 52,
+        80 => 64,
+        128 => 112,
+        else => @compileError("unknown floating point type " ++ @typeName(T)),
+    };
+}
+
+/// Returns the number of fractional bits in the mantissa of floating point type T.
+pub inline fn floatFractionalBits(comptime T: type) comptime_int {
+    comptime {
+        if (@typeInfo(T) != .float) @compileError("expected a float type");
+    }
+
+    // standard IEEE floats have an implicit 0.m or 1.m integer part
+    // f80 is special and has an explicitly stored bit in the MSB
+    // this function corresponds to `MANT_DIG - 1' from C
+    return switch (@typeInfo(T).float.bits) {
+        16 => 10,
+        32 => 23,
+        64 => 52,
+        80 => 63,
+        128 => 112,
+        else => @compileError("unknown floating point type " ++ @typeName(T)),
+    };
+}
+
+/// Returns the minimum exponent that can represent a normalised value in floating point type T.
+pub inline fn floatExponentMin(comptime T: type) comptime_int {
+    return -floatExponentMax(T) + 1;
+}
+
+/// Returns the maximum exponent that can represent a normalised value in floating point type T.
+pub inline fn floatExponentMax(comptime T: type) comptime_int {
+    return (1 << (floatExponentBits(T) - 1)) - 1;
+}
+
+/// Returns the smallest subnormal number representable in floating point type T.
+pub inline fn floatTrueMin(comptime T: type) T {
+    return reconstructFloat(T, floatExponentMin(T) - 1, 1);
+}
+
+/// Returns the smallest normal number representable in floating point type T.
+pub inline fn floatMin(comptime T: type) T {
+    return reconstructFloat(T, floatExponentMin(T), mantissaOne(T));
+}
+
+/// Returns the largest normal number representable in floating point type T.
+pub inline fn floatMax(comptime T: type) T {
+    const all1s_mantissa = (1 << floatMantissaBits(T)) - 1;
+    return reconstructFloat(T, floatExponentMax(T), all1s_mantissa);
+}
+
+/// Returns the machine epsilon of floating point type T.
+pub inline fn floatEps(comptime T: type) T {
+    return reconstructFloat(T, -floatFractionalBits(T), mantissaOne(T));
+}
+
+/// Returns the local epsilon of floating point type T.
+pub inline fn floatEpsAt(comptime T: type, x: T) T {
+    switch (@typeInfo(T)) {
+        .float => |F| {
+            const U: type = @Int(.unsigned, F.bits);
+            const u: U = @bitCast(x);
+            const y: T = @bitCast(u ^ 1);
+            return @abs(x - y);
+        },
+        else => @compileError("floatEpsAt only supports floats"),
+    }
+}
+
+/// Returns the inf value for a floating point `Type`.
+pub inline fn inf(comptime Type: type) Type {
+    const RuntimeType = switch (Type) {
+        else => Type,
+        comptime_float => f128, // any float type will do
+    };
+    return reconstructFloat(RuntimeType, floatExponentMax(RuntimeType) + 1, mantissaOne(RuntimeType));
+}
+
+/// Returns the canonical quiet NaN representation for a floating point `Type`.
+pub inline fn nan(comptime Type: type) Type {
+    const RuntimeType = switch (Type) {
+        else => Type,
+        comptime_float => f128, // any float type will do
+    };
+    return reconstructFloat(
+        RuntimeType,
+        floatExponentMax(RuntimeType) + 1,
+        mantissaOne(RuntimeType) | 1 << (floatFractionalBits(RuntimeType) - 1),
+    );
+}
+
+/// Returns a signalling NaN representation for a floating point `Type`.
+pub inline fn snan(comptime Type: type) Type {
+    const RuntimeType = switch (Type) {
+        else => Type,
+        comptime_float => f128, // any float type will do
+    };
+    return reconstructFloat(
+        RuntimeType,
+        floatExponentMax(RuntimeType) + 1,
+        mantissaOne(RuntimeType) | 1 << (floatFractionalBits(RuntimeType) - 2),
+    );
+}
+
+fn floatBits(comptime Type: type) !void {
+    // (1 +) for the sign bit, since it is separate from the other bits
+    const size = 1 + floatExponentBits(Type) + floatMantissaBits(Type);
+    try std.testing.expect(@bitSizeOf(Type) == size);
+    try std.testing.expect(floatFractionalBits(Type) <= floatMantissaBits(Type));
+
+    // for machine epsilon, assert expmin <= -prec <= expmax
+    try std.testing.expect(floatExponentMin(Type) <= -floatFractionalBits(Type));
+    try std.testing.expect(-floatFractionalBits(Type) <= floatExponentMax(Type));
+}
+
+test "floatBits" {
+    try floatBits(f16);
+    try floatBits(f32);
+    try floatBits(f64);
+    try floatBits(f80);
+    try floatBits(f128);
+}
+
+test "inf" {
+    const inf_u16: u16 = 0x7C00;
+    const inf_u32: u32 = 0x7F800000;
+    const inf_u64: u64 = 0x7FF0000000000000;
+    const inf_u80: u80 = 0x7FFF8000000000000000;
+    const inf_u128: u128 = 0x7FFF0000000000000000000000000000;
+    try std.testing.expectEqual(inf_u16, @as(u16, @bitCast(inf(f16))));
+    try std.testing.expectEqual(inf_u32, @as(u32, @bitCast(inf(f32))));
+    try std.testing.expectEqual(inf_u64, @as(u64, @bitCast(inf(f64))));
+    try std.testing.expectEqual(inf_u80, @as(u80, @bitCast(inf(f80))));
+    try std.testing.expectEqual(inf_u128, @as(u128, @bitCast(inf(f128))));
+}
+
+test "nan" {
+    const qnan_u16: u16 = 0x7E00;
+    const qnan_u32: u32 = 0x7FC00000;
+    const qnan_u64: u64 = 0x7FF8000000000000;
+    const qnan_u80: u80 = 0x7FFFC000000000000000;
+    const qnan_u128: u128 = 0x7FFF8000000000000000000000000000;
+    try std.testing.expectEqual(qnan_u16, @as(u16, @bitCast(nan(f16))));
+    try std.testing.expectEqual(qnan_u32, @as(u32, @bitCast(nan(f32))));
+    try std.testing.expectEqual(qnan_u64, @as(u64, @bitCast(nan(f64))));
+    try std.testing.expectEqual(qnan_u80, @as(u80, @bitCast(nan(f80))));
+    try std.testing.expectEqual(qnan_u128, @as(u128, @bitCast(nan(f128))));
+}
+
+test "snan" {
+    const snan_u16: u16 = 0x7D00;
+    const snan_u32: u32 = 0x7FA00000;
+    const snan_u64: u64 = 0x7FF4000000000000;
+    const snan_u80: u80 = 0x7FFFA000000000000000;
+    const snan_u128: u128 = 0x7FFF4000000000000000000000000000;
+    try std.testing.expectEqual(snan_u16, @as(u16, @bitCast(snan(f16))));
+    try std.testing.expectEqual(snan_u32, @as(u32, @bitCast(snan(f32))));
+    try std.testing.expectEqual(snan_u64, @as(u64, @bitCast(snan(f64))));
+    try std.testing.expectEqual(snan_u80, @as(u80, @bitCast(snan(f80))));
+    try std.testing.expectEqual(snan_u128, @as(u128, @bitCast(snan(f128))));
+}
+
+test "long_double" {
+    try std.testing.expectEqual(long_double.signExponent(@as(f80, -0.0)), 0x8000);
+    try std.testing.expectEqual(long_double.signExponent(@as(f128, 0.0)), 0x0000);
+    try std.testing.expectEqual(long_double.signExponent(@as(f128, 42.0)), 0x4004);
+    try std.testing.expectEqual(long_double.signExponent(nan(f128)), 0x7FFF);
+    try std.testing.expectEqual(long_double.mantissaTop(@as(f80, -0.0)), 0x0000);
+    try std.testing.expectEqual(long_double.mantissaTop(nan(f128)), 0x8000);
+    try std.testing.expectEqual(long_double.mantissaTop(@as(f128, 42.0)), 0x5000);
+}
+
+test "eps and extremes" {
+    try std.testing.expect(floatEps(f64) == 0x1p-52);
+    try std.testing.expect(floatEps(f32) == 0x1p-23);
+    try std.testing.expect(floatMin(f64) == 0x1p-1022);
+    try std.testing.expect(floatMax(f32) == 0x1.fffffep127);
+    try std.testing.expect(floatTrueMin(f64) == 0x1p-1074);
+    try std.testing.expect(floatEpsAt(f64, 1.0) == 0x1p-52);
+}

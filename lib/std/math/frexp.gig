@@ -1,0 +1,143 @@
+//! `std.math.frexp`. From `lib/std/math/frexp.zig`.
+//!
+//! Deviations: `frexp(nan)` returns exponent 0 instead of `undefined`; the original's `var` results are consts.
+
+const std = @import("../std.gig");
+const math = std.math;
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectApproxEqAbs = std.testing.expectApproxEqAbs;
+
+pub fn Frexp(comptime T: type) type {
+    return struct {
+        significand: T,
+        exponent: i32,
+    };
+}
+
+/// Breaks x into a normalized fraction and an integral power of two.
+/// f == frac * 2^exp, with |frac| in the interval [0.5, 1).
+///
+/// Special Cases:
+///  - frexp(+-0)   = +-0, 0
+///  - frexp(+-inf) = +-inf, 0
+///  - frexp(nan)   = nan, 0 (unspecified in Zig)
+pub fn frexp(x: anytype) Frexp(@TypeOf(x)) {
+    const T: type = @TypeOf(x);
+
+    const bits: comptime_int = @typeInfo(T).float.bits;
+    const Int: type = @Int(.unsigned, bits);
+
+    const exp_bits: comptime_int = math.floatExponentBits(T);
+    const mant_bits: comptime_int = math.floatMantissaBits(T);
+    const frac_bits: comptime_int = math.floatFractionalBits(T);
+    const exp_min: comptime_int = math.floatExponentMin(T);
+
+    const ExpInt: type = @Int(.unsigned, exp_bits);
+    const MantInt: type = @Int(.unsigned, mant_bits);
+
+    const unreal_exponent: comptime_int = (1 << exp_bits) - 1;
+    const bias: comptime_int = (1 << (exp_bits - 1)) - 2;
+    const exp_mask: comptime_int = unreal_exponent << mant_bits;
+    const zero_exponent: comptime_int = bias << mant_bits;
+    const sign_mask: comptime_int = 1 << (bits - 1);
+    const not_exp: comptime_int = ~@as(Int, exp_mask);
+    const ones_place: comptime_int = mant_bits - frac_bits;
+    const extra_denorm_shift: comptime_int = 1 - ones_place;
+
+    const v: Int = @bitCast(x);
+    const m: MantInt = @truncate(v);
+    const e: ExpInt = @truncate(v >> mant_bits);
+
+    if (e == 0) {
+        if (m == 0) {
+            // +-0 = (+-0, 0)
+            return .{ .significand = x, .exponent = 0 };
+        }
+        // subnormal
+        const offset = @clz(m);
+        const shift = offset + extra_denorm_shift;
+        const bits_out: Int = (v & sign_mask) | zero_exponent | math.shl(MantInt, m, shift);
+        return .{
+            .significand = @bitCast(bits_out),
+            .exponent = exp_min - @as(i32, offset) + ones_place,
+        };
+    }
+    if (e == unreal_exponent) {
+        // +-nan -> {+-nan, unspecified}, +-inf -> {+-inf, 0}
+        return .{ .significand = x, .exponent = 0 };
+    }
+    // normal
+    const bits_out: Int = (v & not_exp) | zero_exponent;
+    return .{ .significand = @bitCast(bits_out), .exponent = @as(i32, e) - bias };
+}
+
+/// Tests for frexp on values of one type.
+fn testFrexp(comptime T: type) !void {
+    const epsilon = 1e-6;
+
+    // normal
+    const a = frexp(@as(T, 1.3));
+    try expectApproxEqAbs(@as(T, 0.65), a.significand, epsilon);
+    try expectEqual(@as(i32, 1), a.exponent);
+
+    const b = frexp(@as(T, 78.0234));
+    try expectApproxEqAbs(@as(T, 0.609558), b.significand, epsilon);
+    try expectEqual(@as(i32, 7), b.exponent);
+
+    const c = frexp(@as(T, -1234.5678));
+    try expectEqual(@as(i32, 11), c.exponent);
+    try expectApproxEqAbs(@as(T, -0.602816), c.significand, epsilon);
+
+    // max
+    const max_exponent = math.floatExponentMax(T) + 1;
+    const max_significand: T = 1.0 - math.floatEps(T) / 2;
+    const rmax = frexp(math.floatMax(T));
+    try expectEqual(@as(i32, max_exponent), rmax.exponent);
+    try expectEqual(max_significand, rmax.significand);
+
+    // min
+    const min_exponent = math.floatExponentMin(T) + 1;
+    const rmin = frexp(math.floatMin(T));
+    try expectEqual(@as(i32, min_exponent), rmin.exponent);
+    try expectEqual(@as(T, 0.5), rmin.significand);
+
+    // subnormal
+    const truemin_exponent = min_exponent - math.floatFractionalBits(T);
+    const rsub = frexp(math.floatTrueMin(T));
+    try expectEqual(@as(i32, truemin_exponent), rsub.exponent);
+    try expectEqual(@as(T, 0.5), rsub.significand);
+
+    // zero
+    const rz = frexp(@as(T, 0.0));
+    try expectEqual(@as(i32, 0), rz.exponent);
+    try expect(math.isPositiveZero(rz.significand));
+    const rnz = frexp(@as(T, -0.0));
+    try expectEqual(@as(i32, 0), rnz.exponent);
+    try expect(math.isNegativeZero(rnz.significand));
+
+    // inf
+    const ri = frexp(math.inf(T));
+    try expectEqual(@as(i32, 0), ri.exponent);
+    try expect(math.isPositiveInf(ri.significand));
+    const rni = frexp(-math.inf(T));
+    try expectEqual(@as(i32, 0), rni.exponent);
+    try expect(math.isNegativeInf(rni.significand));
+
+    // nan
+    const rn = frexp(math.nan(T));
+    try expect(math.isNan(rn.significand));
+
+    // round trips through ldexp
+    const rr = frexp(@as(T, 1234.5678));
+    try expectEqual(@as(T, 1234.5678), math.ldexp(rr.significand, rr.exponent));
+    try expectEqual(math.floatMax(T), math.ldexp(rmax.significand, rmax.exponent));
+    try expectEqual(math.floatMin(T), math.ldexp(rmin.significand, rmin.exponent));
+    try expectEqual(math.floatTrueMin(T), math.ldexp(rsub.significand, rsub.exponent));
+}
+
+test "frexp" {
+    inline for ([_]type{ f16, f32, f64, f80, f128 }) |T| {
+        try testFrexp(T);
+    }
+}

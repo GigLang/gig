@@ -1,0 +1,98 @@
+//! `std.math.log_int`. From `lib/std/math/log_int.zig`; the loop is a tail-recursive function.
+
+const std = @import("../std.gig");
+const math = std.math;
+const testing = std.testing;
+const assert = std.debug.assert;
+const Log2Int = math.Log2Int;
+
+/// Returns the logarithm of `x` for the base `base`, rounded down to the integer.
+pub fn log_int(comptime T: type, base: T, x: T) Log2Int(T) {
+    const valid = switch (@typeInfo(T)) {
+        .comptime_int => true,
+        .int => |IntType| IntType.signedness == .unsigned,
+        else => false,
+    };
+    if (!valid) @compileError("log_int requires an unsigned integer, found " ++ @typeName(T));
+
+    assert(base > 1 and x > 0);
+    if (base == 2) return math.log2_int(T, x);
+
+    // Only using the integer part of the logarithm. This is a loop:
+    // `power` is the highest power of `base` not above `x` once the loop stops.
+    return logIntLoop(T, base, x, 1, 0);
+}
+
+fn logIntLoop(comptime T: type, base: T, x: T, power: T, exponent: Log2Int(T)) Log2Int(T) {
+    if (power > x / base) return exponent;
+    tail return logIntLoop(T, base, x, power * base, exponent + 1);
+}
+
+const tu = @import("test_util.gig");
+
+fn checkPowers(comptime T: type, base: T, exp: Log2Int(T), pow: T) !void {
+    if (pow > math.maxInt(T) / base) return;
+    const next_exp = exp + 1;
+    const next_pow = pow * base;
+    // `log_int` detects the jump in the logarithm from `log(pow-1) == exp-1` to `log(pow) == exp`.
+    try tu.expectEqual(next_exp - 1, log_int(T, base, next_pow - 1));
+    try tu.expectEqual(next_exp, log_int(T, base, next_pow));
+    return checkPowers(T, base, next_exp, next_pow);
+}
+
+/// bases 2, 3, ..., min(maxInt(T), 1025)
+fn checkBases(comptime T: type, base: T) !void {
+    if (!(base < math.maxInt(T) and base <= 1024)) return;
+    const next = base + 1;
+    // test that `log_int(T, base, 1) == 0`
+    try tu.expectEqual(@as(Log2Int(T), 0), log_int(T, next, 1));
+    try checkPowers(T, next, 0, 1);
+    return checkBases(T, next);
+}
+
+fn checkVsLog2(comptime T: type, n: T) !void {
+    if (n >= math.maxInt(T)) return;
+    const m = n + 1;
+    try tu.expectEqual(math.log2_int(T, m), log_int(T, 2, m));
+    return checkVsLog2(T, m);
+}
+
+fn checkVsLog10(comptime T: type, n: T) !void {
+    if (n >= math.maxInt(T)) return;
+    const m = n + 1;
+    try tu.expectEqual(math.log10_int(m), log_int(T, 10, m));
+    return checkVsLog10(T, m);
+}
+
+test "log_int" {
+    @setEvalBranchQuota(2000);
+    // Test all unsigned integers with 2, 3, ..., 64 bits.
+    // We cannot test 0 or 1 bits since base must be > 1.
+    inline for (2..64 + 1) |bits| {
+        const T = @Int(.unsigned, @intCast(bits));
+        try checkBases(T, 1);
+    }
+}
+
+test "log_int vs math.log2" {
+    const types = [_]type{ u2, u3, u4, u8, u16 };
+    inline for (types) |T| {
+        try checkVsLog2(T, 0);
+    }
+}
+
+test "log_int vs math.log10" {
+    const types = [_]type{ u4, u5, u6, u8, u16 };
+    inline for (types) |T| {
+        try checkVsLog10(T, 0);
+    }
+}
+
+test "log_int at comptime" {
+    const x = 59049; // 9 ** 5;
+    comptime {
+        if (math.log_int(comptime_int, 9, x) != 5) {
+            @compileError("log(9, 59049) should be 5");
+        }
+    }
+}

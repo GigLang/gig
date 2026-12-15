@@ -1,0 +1,73 @@
+//! libm: `trunc`, `floor`, `ceil`, `round`, `fabs`, `fmin`, `fmax`, `copysign` for any float width.
+//!
+//! The originals (musl via `lib/compiler_rt/{trunc,floor_ceil,round}.zig`) are bit-twiddling per width. Here
+//! one function clears the fraction bits below the binary point, and the other three are exact corrections
+//! of that result (all the arithmetic below is exact: both operands are integers or differ by less than 1).
+//! The compiler lowers `@floor`, `@ceil`, `@trunc` and `@sqrt` to instructions where it can; these are the
+//! fall-backs and the C-visible symbols, so none of them may use the matching builtin.
+
+const common = @import("common.gig");
+
+/// Rounds toward zero.
+pub fn trunc(comptime T: type, x: T) T {
+    const U = common.UInt(T);
+    const bits = @typeInfo(T).float.bits;
+    // fraction bits below the binary point (`f80` stores its integer bit explicitly) and exponent width
+    const frac = switch (bits) {
+        16 => 10,
+        32 => 23,
+        64 => 52,
+        80 => 63,
+        128 => 112,
+        else => @compileError("unsupported float width"),
+    };
+    const exponent_bits = if (bits == 16) 5 else if (bits == 32) 8 else if (bits == 64) 11 else 15;
+    const exp_shift = bits - 1 - exponent_bits;
+    const bias = (1 << (exponent_bits - 1)) - 1;
+    const u: U = @bitCast(x);
+    const e: i32 = @as(i32, @intCast((u >> exp_shift) & ((1 << exponent_bits) - 1))) - bias;
+    // |x| >= 2^frac is integral already, and so are infinities and NaNs.
+    if (e >= frac) return x;
+    const sign_bit = @as(U, 1) << (bits - 1);
+    // |x| < 1 truncates to a zero of the same sign.
+    if (e < 0) return @bitCast(u & sign_bit);
+    const fraction_mask = (@as(U, 1) << @intCast(frac - e)) - 1;
+    return @bitCast(u & ~fraction_mask);
+}
+
+/// Rounds toward negative infinity.
+pub fn floor(comptime T: type, x: T) T {
+    const t = trunc(T, x);
+    return if (t != x and x < 0) t - 1 else t;
+}
+
+/// Rounds toward positive infinity.
+pub fn ceil(comptime T: type, x: T) T {
+    const t = trunc(T, x);
+    return if (t != x and x > 0) t + 1 else t;
+}
+
+/// Rounds to the nearest integer, halfway cases away from zero.
+pub fn round(comptime T: type, x: T) T {
+    const t = trunc(T, x);
+    const diff = @abs(x - t);
+    return if (diff >= 0.5) t + common.copysignBits(T, 1, x) else t;
+}
+
+pub fn fabs(comptime T: type, x: T) T {
+    const U = common.UInt(T);
+    const sign_bit = @as(U, 1) << (@typeInfo(T).float.bits - 1);
+    return @bitCast(@as(U, @bitCast(x)) & ~sign_bit);
+}
+
+pub fn fmin(comptime T: type, x: T, y: T) T {
+    if (x != x) return y;
+    if (y != y) return x;
+    return if (y < x) y else x;
+}
+
+pub fn fmax(comptime T: type, x: T, y: T) T {
+    if (x != x) return y;
+    if (y != y) return x;
+    return if (y > x) y else x;
+}
