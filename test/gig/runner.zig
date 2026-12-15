@@ -10,11 +10,17 @@
 //! - `fmt/*.gig`:
 //!     Runs `gig fmt --stdin` twice and asserts idempotency (and optional `// EXPECT-FMT`).
 //! - `zero_zig_compat/*`:
-//!     Tests both `.zig` extension rejection and legacy Zig syntax rejection.
+//!     Tests both `.zig` extension rejection (`*.zig.in` fixtures are written out as `.zig`
+//!     files at run time) and legacy Zig syntax rejection.
 
 const std = @import("std");
 const Io = std.Io;
 const mem = std.mem;
+
+/// Fixtures that must be fed to the compiler as `.zig` files are stored as `<name>.zig.in`
+/// and materialized under their real `.zig` name in the temp dir at run time, so that no
+/// Zig-language source file is checked in under `test/gig/`.
+const zig_fixture_suffix = ".zig.in";
 
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
@@ -49,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         if (mem.eql(u8, entry.basename, "runner.zig")) continue;
-        if (!mem.endsWith(u8, entry.basename, ".gig") and !mem.endsWith(u8, entry.basename, ".zig")) continue;
+        if (!mem.endsWith(u8, entry.basename, ".gig") and !mem.endsWith(u8, entry.basename, zig_fixture_suffix)) continue;
         if (filters.items.len > 0) {
             var matched = false;
             for (filters.items) |f| {
@@ -110,9 +116,15 @@ fn runCompileErrorTest(
     source: []const u8,
 ) !bool {
     const use_ast_check = mem.indexOf(u8, source, "// MODE: ast-check") != null;
-    const is_zig_file = mem.endsWith(u8, rel_path, ".zig");
+    const is_zig_file = mem.endsWith(u8, rel_path, zig_fixture_suffix);
     var check_path = full_path;
-    if (!use_ast_check and !is_zig_file) {
+    if (is_zig_file) {
+        const tmp_dir_path = ".zig-cache/gig-test-tmp";
+        const sanitized = try arena.dupe(u8, rel_path[0 .. rel_path.len - ".in".len]);
+        mem.replaceScalar(u8, sanitized, '/', '_');
+        check_path = try std.fs.path.join(arena, &.{ tmp_dir_path, sanitized });
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = check_path, .data = source });
+    } else if (!use_ast_check) {
         // Force full Sema + Gig/Check.zig verification of every `pub fn` in the file
         // by appending a tiny comptime/runtime reference harness to a temp copy.
         const tmp_dir_path = ".zig-cache/gig-test-tmp";
