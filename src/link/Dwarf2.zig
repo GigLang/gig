@@ -2368,7 +2368,7 @@ fn genComptimeGlobal(
     dwarf: *Dwarf,
     pt: Zcu.PerThread,
     global: InternPool.Nav.Index,
-    decl: *const std.zig.Zir.Inst.Declaration.Unwrapped,
+    decl: *const frontend.Zir.Inst.Declaration.Unwrapped,
 ) link.Error!void {
     const gpa = pt.zcu.gpa;
     const gi = try dwarf.getGlobal(global);
@@ -2390,7 +2390,7 @@ fn genComptimeGlobalInner(
     pt: Zcu.PerThread,
     di_nw: *link.MappedFile.Node.Writer,
     global: InternPool.Nav.Index,
-    decl: *const std.zig.Zir.Inst.Declaration.Unwrapped,
+    decl: *const frontend.Zir.Inst.Declaration.Unwrapped,
 ) link.EmitError!void {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
@@ -3908,7 +3908,7 @@ fn updateConstIncompleteInner(
                             },
                             .reify_struct => {
                                 const decl = zir.extraData(
-                                    std.zig.Zir.Inst.ReifyStruct,
+                                    frontend.Zir.Inst.ReifyStruct,
                                     data.operand,
                                 ).data;
                                 break :src_loc .{ decl.src_line, decl.src_column };
@@ -3944,7 +3944,7 @@ fn updateConstIncompleteInner(
                         break :src_loc .{ decl.src_line, decl.src_column };
                     },
                     .reify_union => {
-                        const decl = zir.extraData(std.zig.Zir.Inst.ReifyUnion, data.operand).data;
+                        const decl = zir.extraData(frontend.Zir.Inst.ReifyUnion, data.operand).data;
                         break :src_loc .{ decl.src_line, decl.src_column };
                     },
                 };
@@ -3982,7 +3982,7 @@ fn updateConstIncompleteInner(
                         break :src_loc .{ decl.src_line, decl.src_column };
                     },
                     .reify_enum => {
-                        const decl = zir.extraData(std.zig.Zir.Inst.ReifyEnum, data.operand).data;
+                        const decl = zir.extraData(frontend.Zir.Inst.ReifyEnum, data.operand).data;
                         break :src_loc .{ decl.src_line, decl.src_column };
                     },
                 };
@@ -4180,14 +4180,14 @@ fn genDeclInner(
                         else => unreachable,
                         .struct_init, .struct_init_ref => {
                             const decl = zir.extraData(
-                                std.zig.Zir.Inst.StructInit,
+                                frontend.Zir.Inst.StructInit,
                                 inst.data.pl_node.payload_index,
                             ).data;
                             break :decl .{ decl.src_line, decl.src_column, &.{} };
                         },
                         .struct_init_anon => {
                             const decl = zir.extraData(
-                                std.zig.Zir.Inst.StructInitAnon,
+                                frontend.Zir.Inst.StructInitAnon,
                                 inst.data.pl_node.payload_index,
                             ).data;
                             break :decl .{ decl.src_line, decl.src_column, &.{} };
@@ -4200,7 +4200,7 @@ fn genDeclInner(
                             },
                             .reify_struct => {
                                 const decl = zir.extraData(
-                                    std.zig.Zir.Inst.ReifyStruct,
+                                    frontend.Zir.Inst.ReifyStruct,
                                     inst.data.extended.operand,
                                 ).data;
                                 break :decl .{ decl.src_line, decl.src_column, &.{} };
@@ -4237,7 +4237,7 @@ fn genDeclInner(
                             },
                             .reify_union => {
                                 const decl = zir.extraData(
-                                    std.zig.Zir.Inst.ReifyUnion,
+                                    frontend.Zir.Inst.ReifyUnion,
                                     inst.data.extended.operand,
                                 ).data;
                                 break :decl .{ decl.src_line, decl.src_column, &.{} };
@@ -4274,7 +4274,7 @@ fn genDeclInner(
                             },
                             .reify_enum => {
                                 const decl = zir.extraData(
-                                    std.zig.Zir.Inst.ReifyEnum,
+                                    frontend.Zir.Inst.ReifyEnum,
                                     inst.data.extended.operand,
                                 ).data;
                                 break :decl .{ decl.src_line, decl.src_column, &.{} };
@@ -6315,6 +6315,7 @@ const link = @import("../link.zig");
 const log = std.log.scoped(.dwarf);
 const Module = @import("../Module.zig");
 const std = @import("std");
+const frontend = @import("../frontend.zig");
 const target_info = @import("../target.zig");
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");

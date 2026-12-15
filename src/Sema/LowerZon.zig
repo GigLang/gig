@@ -1,23 +1,24 @@
 const std = @import("std");
+const frontend = @import("../frontend.zig");
 const Zcu = @import("../Zcu.zig");
 const Sema = @import("../Sema.zig");
 const Air = @import("../Air.zig");
 const InternPool = @import("../InternPool.zig");
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
-const Zir = std.zig.Zir;
-const AstGen = std.zig.AstGen;
+const Zir = frontend.Zir;
+const AstGen = frontend.AstGen;
 const CompileError = Zcu.CompileError;
-const Ast = std.zig.Ast;
+const Ast = frontend.Ast;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const File = Zcu.File;
 const LazySrcLoc = Zcu.LazySrcLoc;
-const Ref = std.zig.Zir.Inst.Ref;
+const Ref = frontend.Zir.Inst.Ref;
 const NullTerminatedString = InternPool.NullTerminatedString;
-const NumberLiteralError = std.zig.number_literal.Error;
-const NodeIndex = std.zig.Ast.Node.Index;
-const Zoir = std.zig.Zoir;
+const NumberLiteralError = frontend.number_literal.Error;
+const NodeIndex = frontend.Ast.Node.Index;
+const Zoir = frontend.Zoir;
 
 const LowerZon = @This();
 
@@ -648,7 +649,7 @@ fn lowerEnum(self: *LowerZon, node: Zoir.Node.Index, res_ty: Type) !InternPool.I
                     "enum {f} has no member named '{f}'",
                     .{
                         res_ty.fmt(self.sema.pt.zcu),
-                        std.zig.fmtId(field_name.get(self.zoir)),
+                        frontend.fmtId(field_name.get(self.zoir)),
                     },
                 );
             };

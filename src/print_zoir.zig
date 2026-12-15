@@ -72,7 +72,7 @@ const PrintZon = struct {
             },
             .float_literal => |x| try pz.w.print("float({d})", .{x}),
             .char_literal => |x| try pz.w.print("char({d})", .{x}),
-            .enum_literal => |x| try pz.w.print("enum_literal({f})", .{std.zig.fmtIdP(x.get(zoir))}),
+            .enum_literal => |x| try pz.w.print("enum_literal({f})", .{frontend.fmtIdP(x.get(zoir))}),
             .string_literal => |x| try pz.w.print("str(\"{f}\")", .{std.zig.fmtString(x)}),
             .empty_literal => try pz.w.writeAll("empty_literal(.{})"),
             .array_literal => |vals| {
@@ -92,7 +92,7 @@ const PrintZon = struct {
                 pz.indent += 1;
                 for (s.names, 0..s.vals.len) |name, idx| {
                     try pz.newline();
-                    try pz.w.print("[{f}] ", .{std.zig.fmtIdP(name.get(zoir))});
+                    try pz.w.print("[{f}] ", .{frontend.fmtIdP(name.get(zoir))});
                     try pz.renderNode(s.vals.at(@intCast(idx)));
                     try pz.w.writeByte(',');
                 }
@@ -110,7 +110,8 @@ const PrintZon = struct {
 };
 
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const Zoir = std.zig.Zoir;
+const Zoir = frontend.Zoir;
 const Writer = std.Io.Writer;

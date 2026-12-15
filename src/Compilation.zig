@@ -2,6 +2,7 @@ const Compilation = @This();
 const builtin = @import("builtin");
 
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const Io = std.Io;
 const Writer = std.Io.Writer;
 const fs = std.fs;
@@ -37,7 +38,7 @@ const InternPool = @import("InternPool.zig");
 const Cache = std.Build.Cache;
 const c_codegen = @import("codegen/c.zig");
 const libtsan = @import("libs/libtsan.zig");
-const Zir = std.zig.Zir;
+const Zir = frontend.Zir;
 const Air = @import("Air.zig");
 const Builtin = @import("Builtin.zig");
 const LlvmObject = @import("codegen/llvm.zig").Object;
@@ -1805,7 +1806,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             const compiler_rt_mod = Module.create(arena, .{
                 .paths = .{
                     .root = .zig_lib_root,
-                    .root_src_path = "compiler_rt.zig",
+                    .root_src_path = "compiler_rt.crust",
                 },
                 .fully_qualified_name = "compiler_rt",
                 .cc_argv = &.{},
@@ -1868,7 +1869,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             const ubsan_rt_mod = Module.create(arena, .{
                 .paths = .{
                     .root = .zig_lib_root,
-                    .root_src_path = "ubsan_rt.zig",
+                    .root_src_path = "ubsan_rt.crust",
                 },
                 .fully_qualified_name = "ubsan_rt",
                 .cc_argv = &.{},
@@ -1910,7 +1911,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             const zigc_mod = Module.create(arena, .{
                 .paths = .{
                     .root = .zig_lib_root,
-                    .root_src_path = "c.zig",
+                    .root_src_path = "c.crust",
                 },
                 .fully_qualified_name = "zigc",
                 .cc_argv = &.{},
@@ -2023,9 +2024,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
 
         const comp = try arena.create(Compilation);
         const opt_zcu: ?*Zcu = if (have_zcu) blk: {
-            // Pre-open the directory handles for cached ZIR code so that it does not need
-            // to redundantly happen for each AstGen operation.
-            const zir_sub_dir = "z";
+            // Pre-open the directory handles for cached Crust ZIR code (separate from Zig's "z" cache).
+            const zir_sub_dir = "cz";
 
             var local_zir_dir = options.dirs.local_cache.handle.createDirPathOpen(io, zir_sub_dir, .{}) catch |err| {
                 return diag.fail(.{ .create_cache_path = .{ .which = .local, .sub = zir_sub_dir, .err = err } });
@@ -2047,7 +2047,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             const std_mod = options.std_mod orelse Module.create(arena, .{
                 .paths = .{
                     .root = try .fromRoot(arena, options.dirs, .zig_lib, "std"),
-                    .root_src_path = "std.zig",
+                    .root_src_path = "std.crust",
                 },
                 .fully_qualified_name = "std",
                 .cc_argv = &.{},
@@ -3956,9 +3956,9 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
                 const path = try std.fmt.allocPrint(gpa, "{f}", .{file.path.fmt(comp)});
                 defer gpa.free(path);
                 if (file.zir != null) {
-                    try bundle.addZirErrorMessages(file.zir.?, file.tree.?, file.source.?, path);
+                    try frontend.addZirErrorMessages(&bundle, file.zir.?, file.tree.?, file.source.?, path);
                 } else if (file.zoir != null) {
-                    try bundle.addZoirErrorMessages(file.zoir.?, file.tree.?, file.source.?, path);
+                    try frontend.addZoirErrorMessages(&bundle, file.zoir.?, file.tree.?, file.source.?, path);
                 } else {
                     // Either Zir or Zoir must have been loaded.
                     unreachable;
@@ -4455,7 +4455,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
         // https://github.com/llvm/llvm-project/issues/43698#issuecomment-2542660611
         prelink_group.async(io, buildRt, .{
             comp,
-            "compiler_rt.zig",
+            "compiler_rt.crust",
             "compiler_rt",
             .Lib,
             .static,
@@ -4472,7 +4472,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     if (comp.queued_jobs.compiler_rt_obj and comp.compiler_rt_obj == null) {
         prelink_group.async(io, buildRt, .{
             comp,
-            "compiler_rt.zig",
+            "compiler_rt.crust",
             "compiler_rt",
             .Obj,
             .static,
@@ -4489,7 +4489,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     if (comp.queued_jobs.fuzzer_lib and comp.fuzzer_lib == null) {
         prelink_group.async(io, buildRt, .{
             comp,
-            "fuzzer.zig",
+            "fuzzer.crust",
             "fuzzer",
             .Lib,
             .static,
@@ -4503,7 +4503,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     if (comp.queued_jobs.ubsan_rt_lib and comp.ubsan_rt_lib == null) {
         prelink_group.async(io, buildRt, .{
             comp,
-            "ubsan_rt.zig",
+            "ubsan_rt.crust",
             "ubsan_rt",
             .Lib,
             .static,
@@ -4519,7 +4519,7 @@ fn dispatchPrelinkWork(comp: *Compilation, main_progress_node: std.Progress.Node
     if (comp.queued_jobs.ubsan_rt_obj and comp.ubsan_rt_obj == null) {
         prelink_group.async(io, buildRt, .{
             comp,
-            "ubsan_rt.zig",
+            "ubsan_rt.crust",
             "ubsan_rt",
             .Obj,
             .static,
@@ -4781,9 +4781,9 @@ fn docsCopyModule(
     while (try walker.next(io)) |entry| {
         switch (entry.kind) {
             .file => {
-                if (!std.mem.endsWith(u8, entry.basename, ".zig")) continue;
-                if (std.mem.eql(u8, entry.basename, "test.zig")) continue;
-                if (std.mem.endsWith(u8, entry.basename, "_test.zig")) continue;
+                if (!std.mem.endsWith(u8, entry.basename, ".crust")) continue;
+                if (std.mem.eql(u8, entry.basename, "test.crust")) continue;
+                if (std.mem.endsWith(u8, entry.basename, "_test.crust")) continue;
             },
             else => continue,
         }
@@ -7040,7 +7040,7 @@ pub const FileExt = enum {
             .shared_library => target.dynamicLibSuffix(),
             .object => target.ofmt.fileExt(target.cpu.arch),
             .static_library => target.staticLibSuffix(),
-            .zig => ".zig",
+            .zig => ".crust",
             .def => ".def",
             .rc => ".rc",
             .res => ".res",
@@ -7183,7 +7183,7 @@ pub fn classifyFileExt(filename: []const u8) FileExt {
         return .assembly;
     } else if (mem.endsWith(u8, filename, ".S")) {
         return .assembly_with_cpp;
-    } else if (mem.endsWith(u8, filename, ".zig")) {
+    } else if (mem.endsWith(u8, filename, ".crust")) {
         return .zig;
     } else if (hasStaticLibraryExt(filename)) {
         return .static_library;
@@ -7216,7 +7216,8 @@ test "classifyFileExt" {
     try std.testing.expectEqual(FileExt.shared_library, classifyFileExt("foo.so.1.2.3.4"));
     try std.testing.expectEqual(FileExt.shared_library, classifyFileExt("foo.so.1.2.3.dev4"));
     try std.testing.expectEqual(FileExt.static_library, classifyFileExt("foo.so.1.a"));
-    try std.testing.expectEqual(FileExt.zig, classifyFileExt("foo.zig"));
+    try std.testing.expectEqual(FileExt.zig, classifyFileExt("foo.crust"));
+    try std.testing.expectEqual(FileExt.unknown, classifyFileExt("foo.zig"));
 }
 
 fn get_libc_crt_file(comp: *Compilation, arena: Allocator, basename: []const u8) !Cache.Path {

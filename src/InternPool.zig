@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
@@ -14,7 +15,7 @@ const BigIntMutable = std.math.big.int.Mutable;
 const Cache = std.Build.Cache;
 const Limb = std.math.big.Limb;
 const Hash = std.hash.Wyhash;
-const Zir = std.zig.Zir;
+const Zir = frontend.Zir;
 
 const Zcu = @import("Zcu.zig");
 const TypeClass = @import("Type.zig").Class;
@@ -1878,7 +1879,7 @@ pub const NullTerminatedString = enum(u32) {
         if (!data.id) {
             try writer.writeAll(slice);
         } else {
-            try writer.print("{f}", .{std.zig.fmtIdP(slice)});
+            try writer.print("{f}", .{frontend.fmtIdP(slice)});
         }
     }
 

@@ -208,8 +208,9 @@ fn dumpCrashContextSema(anal: *AnalyzeBody, stderr: *Io.Writer, crash_heap: []u8
 }
 
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const Io = std.Io;
-const Zir = std.zig.Zir;
+const Zir = frontend.Zir;
 
 const Sema = @import("Sema.zig");
 const Zcu = @import("Zcu.zig");

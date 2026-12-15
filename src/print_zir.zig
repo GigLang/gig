@@ -1,11 +1,12 @@
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
-const Ast = std.zig.Ast;
+const Ast = frontend.Ast;
 const InternPool = @import("InternPool.zig");
 
-const Zir = std.zig.Zir;
+const Zir = frontend.Zir;
 const Zcu = @import("Zcu.zig");
 const LazySrcLoc = Zcu.LazySrcLoc;
 
@@ -1309,7 +1310,7 @@ const Writer = struct {
                 const name = self.code.nullTerminatedString(output.data.name);
                 const constraint = self.code.nullTerminatedString(output.data.constraint);
                 try stream.print("output({f}, \"{f}\", ", .{
-                    std.zig.fmtIdP(name), std.zig.fmtString(constraint),
+                    frontend.fmtIdP(name), std.zig.fmtString(constraint),
                 });
                 try self.writeFlag(stream, "-> ", is_type);
                 try self.writeInstRef(stream, output.data.operand);
@@ -1325,7 +1326,7 @@ const Writer = struct {
                 const name = self.code.nullTerminatedString(input.data.name);
                 const constraint = self.code.nullTerminatedString(input.data.constraint);
                 try stream.print("input({f}, \"{f}\", ", .{
-                    std.zig.fmtIdP(name), std.zig.fmtString(constraint),
+                    frontend.fmtIdP(name), std.zig.fmtString(constraint),
                 });
                 try self.writeInstRef(stream, input.data.operand);
                 try stream.writeAll("), ");
@@ -1484,7 +1485,7 @@ const Writer = struct {
                 try stream.splatByteAll(' ', self.indent);
                 try self.writeFlag(stream, "comptime ", field.is_comptime);
                 const field_name = self.code.nullTerminatedString(field.name);
-                try stream.print("{f}: ", .{std.zig.fmtIdP(field_name)});
+                try stream.print("{f}: ", .{frontend.fmtIdP(field_name)});
 
                 self.indent += 2;
                 try self.writeBracedDeclWithBaseline(stream, field.type_body, struct_decl.fields_baseline_src_node);
@@ -1560,7 +1561,7 @@ const Writer = struct {
             while (it.next()) |field| {
                 try stream.splatByteAll(' ', self.indent);
                 const field_name = self.code.nullTerminatedString(field.name);
-                try stream.print("{f}", .{std.zig.fmtIdP(field_name)});
+                try stream.print("{f}", .{frontend.fmtIdP(field_name)});
 
                 self.indent += 2;
                 if (field.type_body) |body| {
@@ -1622,7 +1623,7 @@ const Writer = struct {
             while (it.next()) |field| {
                 try stream.splatByteAll(' ', self.indent);
                 const field_name = self.code.nullTerminatedString(field.name);
-                try stream.print("{f}", .{std.zig.fmtIdP(field_name)});
+                try stream.print("{f}", .{frontend.fmtIdP(field_name)});
                 if (field.value_body) |body| {
                     try stream.writeAll(" = ");
                     try self.writeBracedDeclWithBaseline(stream, body, enum_decl.fields_baseline_src_node);
@@ -1696,7 +1697,7 @@ const Writer = struct {
             const name_index: Zir.NullTerminatedString = @fromBackingInt(@intCast(self.code.extra[extra_index]));
             const name = self.code.nullTerminatedString(name_index);
             try stream.splatByteAll(' ', self.indent);
-            try stream.print("{f},\n", .{std.zig.fmtIdP(name)});
+            try stream.print("{f},\n", .{frontend.fmtIdP(name)});
         }
 
         self.indent -= 2;

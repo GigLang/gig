@@ -1,4 +1,5 @@
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const Io = std.Io;
 const mem = std.mem;
 const fs = std.fs;
@@ -8,9 +9,9 @@ const Color = std.zig.Color;
 const fatal = std.process.fatal;
 
 const usage_fmt =
-    \\Usage: zig fmt [file]...
+    \\Usage: crust fmt [file]...
     \\
-    \\   Formats the input files and modifies them in-place.
+    \\   Formats the input .crust/.zon files and modifies them in-place.
     \\   Arguments can be files or directories, which are searched
     \\   recursively.
     \\
@@ -20,7 +21,7 @@ const usage_fmt =
     \\  --stdin                Format code from stdin; output to stdout
     \\  --check                List non-conforming files and exit with an error
     \\                         if the list is non-empty
-    \\  --ast-check            Run zig ast-check on every file
+    \\  --ast-check            Run crust ast-check on every file
     \\  --exclude [file]       Exclude file or directory from formatting
     \\  --zon                  Treat all input files as ZON, regardless of file extension
     \\  --complexity           Print a complexity report for each file as well as total
@@ -117,7 +118,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, args: []const []const u8) !
         };
         defer gpa.free(source_code);
 
-        var tree = std.zig.Ast.parse(gpa, source_code, .{
+        var tree = frontend.Ast.parse(gpa, source_code, .{
             .mode = if (force_zon) .zon else .zig,
         }) catch |err| {
             fatal("error parsing stdin: {}", .{err});
@@ -126,26 +127,26 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, args: []const []const u8) !
 
         if (check_ast_flag) {
             if (!force_zon) {
-                var zir = try std.zig.AstGen.generate(gpa, tree);
+                var zir = try frontend.AstGen.generate(gpa, tree);
                 defer zir.deinit(gpa);
 
                 if (zir.hasCompileErrors()) {
                     var wip_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
                     defer wip_errors.deinit();
-                    try wip_errors.addZirErrorMessages(zir, tree, source_code, "<stdin>");
+                    try frontend.addZirErrorMessages(&wip_errors, zir, tree, source_code, "<stdin>");
                     var error_bundle = try wip_errors.toOwnedBundle("");
                     defer error_bundle.deinit(gpa);
                     error_bundle.renderToStderr(io, .{}, color) catch {};
                     process.exit(2);
                 }
             } else {
-                const zoir = try std.zig.ZonGen.generate(gpa, tree, .{});
+                const zoir = try frontend.ZonGen.generate(gpa, tree, .{});
                 defer zoir.deinit(gpa);
 
                 if (zoir.hasCompileErrors()) {
                     var wip_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
                     defer wip_errors.deinit();
-                    try wip_errors.addZoirErrorMessages(zoir, tree, source_code, "<stdin>");
+                    try frontend.addZoirErrorMessages(&wip_errors, zoir, tree, source_code, "<stdin>");
                     var error_bundle = try wip_errors.toOwnedBundle("");
                     defer error_bundle.deinit(gpa);
                     error_bundle.renderToStderr(io, .{}, color) catch {};
@@ -153,7 +154,7 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, args: []const []const u8) !
                 }
             }
         } else if (tree.errors.len != 0) {
-            std.zig.printAstErrorsToStderr(gpa, io, tree, "<stdin>", color) catch {};
+            frontend.printAstErrorsToStderr(gpa, io, tree, "<stdin>", color) catch {};
             process.exit(2);
         }
         const formatted = try tree.renderAlloc(gpa);
@@ -254,7 +255,7 @@ fn fmtPathDir(
 
         if (mem.startsWith(u8, entry.name, ".")) continue;
 
-        if (is_dir or entry.kind == .file and (mem.endsWith(u8, entry.name, ".zig") or mem.endsWith(u8, entry.name, ".zon"))) {
+        if (is_dir or entry.kind == .file and (mem.endsWith(u8, entry.name, ".crust") or mem.endsWith(u8, entry.name, ".zon"))) {
             const full_path = try fs.path.join(fmt.gpa, &[_][]const u8{ file_path, entry.name });
             defer fmt.gpa.free(full_path);
 
@@ -306,17 +307,22 @@ fn fmtPathFile(
     // Add to set after no longer possible to get error.IsDir.
     if (try fmt.seen.fetchPut(stat.inode, {})) |_| return;
 
-    const mode: std.zig.Ast.Mode = mode: {
+    const mode: frontend.Ast.Mode = mode: {
         if (fmt.force_zon) break :mode .zon;
+        if (mem.endsWith(u8, sub_path, ".zig")) {
+            std.log.err("{s}: '.zig' files are not supported by Crust; use '.crust'", .{file_path});
+            fmt.any_error = true;
+            return;
+        }
         if (mem.endsWith(u8, sub_path, ".zon")) break :mode .zon;
         break :mode .zig;
     };
 
-    var tree = try std.zig.Ast.parse(gpa, source_code, .{ .mode = mode });
+    var tree = try frontend.Ast.parse(gpa, source_code, .{ .mode = mode });
     defer tree.deinit(gpa);
 
     if (tree.errors.len != 0) {
-        try std.zig.printAstErrorsToStderr(gpa, io, tree, file_path, fmt.color);
+        try frontend.printAstErrorsToStderr(gpa, io, tree, file_path, fmt.color);
         fmt.any_error = true;
         return;
     }
@@ -327,13 +333,13 @@ fn fmtPathFile(
 
         switch (mode) {
             .zig => {
-                var zir = try std.zig.AstGen.generate(gpa, tree);
+                var zir = try frontend.AstGen.generate(gpa, tree);
                 defer zir.deinit(gpa);
 
                 if (zir.hasCompileErrors()) {
                     var wip_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
                     defer wip_errors.deinit();
-                    try wip_errors.addZirErrorMessages(zir, tree, source_code, file_path);
+                    try frontend.addZirErrorMessages(&wip_errors, zir, tree, source_code, file_path);
                     var error_bundle = try wip_errors.toOwnedBundle("");
                     defer error_bundle.deinit(gpa);
                     try error_bundle.renderToStderr(io, .{}, fmt.color);
@@ -341,13 +347,13 @@ fn fmtPathFile(
                 }
             },
             .zon => {
-                var zoir = try std.zig.ZonGen.generate(gpa, tree, .{});
+                var zoir = try frontend.ZonGen.generate(gpa, tree, .{});
                 defer zoir.deinit(gpa);
 
                 if (zoir.hasCompileErrors()) {
                     var wip_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
                     defer wip_errors.deinit();
-                    try wip_errors.addZoirErrorMessages(zoir, tree, source_code, file_path);
+                    try frontend.addZoirErrorMessages(&wip_errors, zoir, tree, source_code, file_path);
                     var error_bundle = try wip_errors.toOwnedBundle("");
                     defer error_bundle.deinit(gpa);
                     try error_bundle.renderToStderr(io, .{}, fmt.color);

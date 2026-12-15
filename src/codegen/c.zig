@@ -2091,7 +2091,7 @@ pub fn genHeader(zcu: *Zcu, w: *Writer) !void {
     };
     try w.print(
         \\#define ZIG_TARGET_MAX_INT_ALIGNMENT {d}
-        \\#include "zig.h"
+        \\#include "crust.h"
         \\
         \\
     ,

@@ -8,6 +8,7 @@ const Zcu = @This();
 const builtin = @import("builtin");
 
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const Io = std.Io;
 const Writer = std.Io.Writer;
 const mem = std.mem;
@@ -19,7 +20,7 @@ const refs_log = std.log.scoped(.zcu_refs);
 const BigIntConst = std.math.big.int.Const;
 const BigIntMutable = std.math.big.int.Mutable;
 const Target = std.Target;
-const Ast = std.zig.Ast;
+const Ast = frontend.Ast;
 
 const Compilation = @import("Compilation.zig");
 const Cache = std.Build.Cache;
@@ -28,21 +29,21 @@ pub const Type = @import("Type.zig");
 const Module = @import("Module.zig");
 const link = @import("link.zig");
 const Air = @import("Air.zig");
-const Zir = std.zig.Zir;
+const Zir = frontend.Zir;
 const tracy = @import("tracy.zig");
-const AstGen = std.zig.AstGen;
+const AstGen = frontend.AstGen;
 const Sema = @import("Sema.zig");
 const target_util = @import("target.zig");
 const build_options = @import("build_options");
 const InternPool = @import("InternPool.zig");
 const Alignment = InternPool.Alignment;
 const AnalUnit = InternPool.AnalUnit;
-const BuiltinFn = std.zig.BuiltinFn;
+const BuiltinFn = frontend.BuiltinFn;
 const codegen = @import("codegen.zig");
 const LlvmObject = @import("codegen/llvm.zig").Object;
 const dev = @import("dev.zig");
-const Zoir = std.zig.Zoir;
-const ZonGen = std.zig.ZonGen;
+const Zoir = frontend.Zoir;
+const ZonGen = frontend.ZonGen;
 
 comptime {
     @setEvalBranchQuota(4000);
@@ -1062,7 +1063,7 @@ pub const File = struct {
     pub fn modeFromPath(path: []const u8) ?Ast.Mode {
         if (std.mem.endsWith(u8, path, ".zon")) {
             return .zon;
-        } else if (std.mem.endsWith(u8, path, ".zig")) {
+        } else if (std.mem.endsWith(u8, path, ".crust")) {
             return .zig;
         } else {
             return null;
@@ -1315,7 +1316,7 @@ pub const AstGenSrc = union(enum) {
     root,
     import: struct {
         importing_file: Zcu.File.Index,
-        import_tok: std.zig.Ast.TokenIndex,
+        import_tok: frontend.Ast.TokenIndex,
     },
 };
 

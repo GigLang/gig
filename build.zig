@@ -9,7 +9,7 @@ const Io = std.Io;
 const tests = @import("test/tests.zig");
 const DevEnv = @import("src/dev.zig").Env;
 
-const zig_version: std.SemanticVersion = .{ .major = 0, .minor = 17, .patch = 1 };
+const crust_version: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0, .pre = "dev" };
 const stack_size = 46 * 1024 * 1024;
 
 const IoMode = enum { threaded, evented };
@@ -159,7 +159,7 @@ pub fn build(b: *std.Build) !void {
         b.installDirectory(.{
             .source_dir = b.path("lib"),
             .install_dir = if (flat) .prefix else .lib,
-            .install_subdir = if (flat) "lib" else "zig",
+            .install_subdir = if (flat) "lib" else "crust",
             .exclude_extensions = &[_][]const u8{
                 // exclude files from lib/std/compress/flate/testdata
                 ".expect",
@@ -292,7 +292,7 @@ pub fn build(b: *std.Build) !void {
             }
         }
 
-        const version_string = b.fmt("{d}.{d}.{d}", .{ zig_version.major, zig_version.minor, zig_version.patch });
+        const version_string = "0.1.0-dev";
 
         var code: u8 = undefined;
         const git_describe_untrimmed = b.runAllowFail(&[_][]const u8{
@@ -308,25 +308,23 @@ pub fn build(b: *std.Build) !void {
 
         switch (mem.countScalar(u8, git_describe, '-')) {
             0 => {
-                // Tagged release version (e.g. 0.10.0).
                 if (!mem.eql(u8, git_describe, version_string)) {
-                    std.process.fatal("zig version {q} does not match Git tag {q}", .{
+                    std.process.fatal("crust version {q} does not match Git tag {q}", .{
                         version_string, git_describe,
                     });
                 }
                 break :v version_string;
             },
             2 => {
-                // Untagged development build (e.g. 0.10.0-dev.2025+ecf0050a9).
                 var it = mem.splitScalar(u8, git_describe, '-');
                 const tagged_ancestor = it.first();
                 const commit_height = it.next().?;
                 const commit_id = it.next().?;
 
                 const ancestor_ver = try std.SemanticVersion.parse(tagged_ancestor);
-                if (zig_version.order(ancestor_ver) != .gt) {
-                    std.process.fatal("zig version {f} must be greater than tagged ancestor {qf}", .{
-                        zig_version, ancestor_ver,
+                if (crust_version.order(ancestor_ver) != .gt) {
+                    std.process.fatal("crust version {f} must be greater than tagged ancestor {qf}", .{
+                        crust_version, ancestor_ver,
                     });
                 }
 
@@ -707,7 +705,7 @@ pub fn build(b: *std.Build) !void {
     })) |test_llvm_ir_step| test_step.dependOn(test_llvm_ir_step);
 
 
-    const update_mingw_step = b.step("update-mingw", "Update zig's bundled mingw");
+    const update_mingw_step = b.step("update-mingw", "Update crust's bundled mingw");
     const opt_mingw_src_path = b.option([]const u8, "mingw-src", "path to mingw-w64 source directory");
     if (opt_mingw_src_path) |mingw_src_path| {
         const update_mingw_exe = b.addExecutable(.{
@@ -839,7 +837,7 @@ fn addCompilerMod(b: *std.Build, options: AddCompilerModOptions) *std.Build.Modu
 
 fn addCompilerStep(b: *std.Build, options: AddCompilerModOptions) *std.Build.Step.Compile {
     const exe = b.addExecutable(.{
-        .name = "zig",
+        .name = "crust",
         // This number should never be raised. If the value is exceeded, then
         // it is considered a bug in the Zig project that building the
         // compiler takes more than 8G of memory.

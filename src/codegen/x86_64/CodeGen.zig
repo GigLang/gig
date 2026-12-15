@@ -1,4 +1,5 @@
 const std = @import("std");
+const frontend = @import("../../frontend.zig");
 const assert = std.debug.assert;
 const codegen = @import("../../codegen.zig");
 const link = @import("../../link.zig");
@@ -2085,8 +2086,8 @@ fn asmMemoryRegisterImmediate(
 
 fn gen(
     self: *CodeGen,
-    zir: *const std.zig.Zir,
-    func_zir_inst: std.zig.Zir.Inst.Index,
+    zir: *const frontend.Zir,
+    func_zir_inst: frontend.Zir.Inst.Index,
     func: *const InternPool.Key.Func,
     air_arg_count: u32,
 ) InnerError!void {
@@ -2318,8 +2319,8 @@ fn gen(
 
 fn genMainBody(
     cg: *CodeGen,
-    zir: *const std.zig.Zir,
-    func_zir_inst: std.zig.Zir.Inst.Index,
+    zir: *const frontend.Zir,
+    func_zir_inst: frontend.Zir.Inst.Index,
     comptime_args: InternPool.Index.Slice,
     air_arg_count: u32,
 ) InnerError!void {

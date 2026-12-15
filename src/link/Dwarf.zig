@@ -1,10 +1,11 @@
 const Dwarf = @This();
 
 const std = @import("std");
+const frontend = @import("../frontend.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const DW = std.dwarf;
-const Zir = std.zig.Zir;
+const Zir = frontend.Zir;
 const assert = std.debug.assert;
 const log = std.log.scoped(.dwarf);
 const Writer = std.Io.Writer;
@@ -2208,7 +2209,7 @@ pub const WipNav = struct {
         },
         nav: *const InternPool.Nav,
         file: Zcu.File.Index,
-        decl: *const std.zig.Zir.Inst.Declaration.Unwrapped,
+        decl: *const frontend.Zir.Inst.Declaration.Unwrapped,
     ) (UpdateError || Writer.Error)!void {
         const zcu = wip_nav.pt.zcu;
         const ip = &zcu.intern_pool;

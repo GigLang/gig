@@ -47,13 +47,13 @@ pub fn generate(opts: @This(), allocator: Allocator) Allocator.Error![:0]u8 {
 
 pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Error!void {
     const target = opts.target;
-    const arch_family_name = @tagName(target.cpu.arch.family());
     const zig_backend = opts.zig_backend;
 
     @setEvalBranchQuota(4000);
     try buffer.print(
         \\const std = @import("std");
-        \\pub const zig_version = std.SemanticVersion.parse(zig_version_string) catch unreachable;
+        \\pub const crust_version_string = "{s}";
+        \\pub const zig_version = std.SemanticVersion.parse(zig_version_string) catch @panic("invalid version");
         \\pub const zig_version_string = "{s}";
         \\pub const zig_backend = std.lang.CompilerBackend.{f};
         \\
@@ -62,46 +62,28 @@ pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Erro
         \\pub const unwind_tables: std.lang.UnwindTables = .{f};
         \\pub const is_test = {};
         \\pub const single_threaded = {};
-        \\/// Deprecated; to be removed in 0.18.0. Use `target.abi` instead.
         \\pub const abi: std.Target.Abi = .{f};
-        \\/// Deprecated; to be removed in 0.18.0. Use `target.cpu` instead.
         \\pub const cpu: std.Target.Cpu = .{{
         \\    .arch = .{f},
-        \\    .model = &std.Target.{f}.cpu.{f},
-        \\    .features = std.Target.{f}.featureSet(&.{{
-        \\
-    , .{
-        build_options.version,
-        std.zig.fmtIdPU(@tagName(zig_backend)),
-        std.zig.fmtIdPU(@tagName(opts.output_mode)),
-        std.zig.fmtIdPU(@tagName(opts.link_mode)),
-        std.zig.fmtIdPU(@tagName(opts.unwind_tables)),
-        opts.is_test,
-        opts.single_threaded,
-        std.zig.fmtIdPU(@tagName(target.abi)),
-        std.zig.fmtIdPU(@tagName(target.cpu.arch)),
-        std.zig.fmtIdPU(arch_family_name),
-        std.zig.fmtIdPU(target.cpu.model.name),
-        std.zig.fmtIdPU(arch_family_name),
-    });
-
-    for (target.cpu.arch.allFeaturesList(), 0..) |feature, index_usize| {
-        const index = @as(std.Target.Cpu.Feature.Set.Index, @intCast(index_usize));
-        const is_enabled = target.cpu.features.isEnabled(index);
-        if (is_enabled) {
-            try buffer.print("        .{f},\n", .{std.zig.fmtIdPU(feature.name)});
-        }
-    }
-    try buffer.print(
-        \\    }}),
+        \\    .model_name = "{s}",
         \\}};
-        \\/// Deprecated; to be removed in 0.18.0. Use `target.os` instead.
         \\pub const os: std.Target.Os = .{{
         \\    .tag = .{f},
         \\    .version_range = .{{
-    ,
-        .{std.zig.fmtIdPU(@tagName(target.os.tag))},
-    );
+    , .{
+        build_options.version,
+        build_options.version,
+        frontend.fmtIdPU(@tagName(zig_backend)),
+        frontend.fmtIdPU(@tagName(opts.output_mode)),
+        frontend.fmtIdPU(@tagName(opts.link_mode)),
+        frontend.fmtIdPU(@tagName(opts.unwind_tables)),
+        opts.is_test,
+        opts.single_threaded,
+        frontend.fmtIdPU(@tagName(target.abi)),
+        frontend.fmtIdPU(@tagName(target.cpu.arch)),
+        target.cpu.model.name,
+        frontend.fmtIdPU(@tagName(target.os.tag)),
+    });
 
     switch (target.os.versionRange()) {
         .none => try buffer.appendSlice(" .none = {} },\n"),
@@ -257,8 +239,8 @@ pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Erro
         \\pub const omit_frame_pointer = {};
         \\
     , .{
-        std.zig.fmtIdPU(@tagName(target.ofmt)),
-        std.zig.fmtIdPU(@tagName(opts.optimize_mode)),
+        frontend.fmtIdPU(@tagName(target.ofmt)),
+        frontend.fmtIdPU(@tagName(opts.optimize_mode)),
         link_libc,
         opts.link_libcpp,
         opts.error_tracing,
@@ -268,7 +250,7 @@ pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Erro
         opts.pic,
         opts.pie,
         opts.strip,
-        std.zig.fmtIdPU(@tagName(opts.code_model)),
+        frontend.fmtIdPU(@tagName(opts.code_model)),
         opts.omit_frame_pointer,
     });
 
@@ -276,12 +258,12 @@ pub fn append(opts: @This(), buffer: *std.array_list.Managed(u8)) Allocator.Erro
         try buffer.print(
             \\pub const wasi_exec_model: std.lang.WasiExecModel = .{f};
             \\
-        , .{std.zig.fmtIdPU(@tagName(opts.wasi_exec_model))});
+        , .{frontend.fmtIdPU(@tagName(opts.wasi_exec_model))});
     }
 
     if (opts.is_test) {
         try buffer.appendSlice(
-            \\pub var test_functions: []const std.lang.TestFn = &.{}; // overwritten later
+            \\pub const test_functions: []std.lang.TestFn = &.{}; // overwritten later
             \\
         );
     }
@@ -300,7 +282,7 @@ pub fn populateFile(opts: @This(), gpa: Allocator, file: *File) Allocator.Error!
 
     log.debug("parsing and generating 'builtin.zig'", .{});
 
-    file.tree = try std.zig.Ast.parse(gpa, file.source.?, .{});
+    file.tree = try frontend.Ast.parse(gpa, file.source.?, .{});
     assert(file.tree.?.errors.len == 0); // builtin.zig must parse
 
     file.zir = try AstGen.generate(gpa, file.tree.?);
@@ -371,12 +353,13 @@ pub fn updateFileOnDisk(file: *File, comp: *Compilation) !void {
 
 const builtin = @import("builtin");
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const Allocator = std.mem.Allocator;
 const Cache = std.Build.Cache;
 const build_options = @import("build_options");
 const Module = @import("Module.zig");
 const assert = std.debug.assert;
-const AstGen = std.zig.AstGen;
+const AstGen = frontend.AstGen;
 const File = @import("Zcu.zig").File;
 const Compilation = @import("Compilation.zig");
 const log = std.log.scoped(.builtin);

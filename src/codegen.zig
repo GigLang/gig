@@ -1,4 +1,5 @@
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
@@ -18,7 +19,7 @@ const Zcu = @import("Zcu.zig");
 
 const Type = @import("Type.zig");
 const Value = @import("Value.zig");
-const Zir = std.zig.Zir;
+const Zir = frontend.Zir;
 const Alignment = InternPool.Alignment;
 const dev = @import("dev.zig");
 

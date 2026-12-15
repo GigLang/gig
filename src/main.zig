@@ -2,13 +2,14 @@ const builtin = @import("builtin");
 const native_os = builtin.os.tag;
 
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const Io = std.Io;
 const assert = std.debug.assert;
 const fs = std.fs;
 const mem = std.mem;
 const process = std.process;
 const Allocator = mem.Allocator;
-const Ast = std.zig.Ast;
+const Ast = frontend.Ast;
 const Color = std.zig.Color;
 const warn = std.log.warn;
 const cleanExit = std.process.cleanExit;
@@ -17,8 +18,8 @@ const Path = std.Build.Cache.Path;
 const Directory = std.Build.Cache.Directory;
 const EnvVar = std.zig.EnvVar;
 const LibCInstallation = std.zig.LibCInstallation;
-const AstGen = std.zig.AstGen;
-const ZonGen = std.zig.ZonGen;
+const AstGen = frontend.AstGen;
+const ZonGen = frontend.ZonGen;
 const Server = std.zig.Server;
 const stringToEnum = std.meta.stringToEnum;
 
@@ -71,13 +72,13 @@ var stdin_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
 var stdout_buffer: [4096]u8 align(std.heap.page_size_min) = undefined;
 
 const normal_usage =
-    \\Usage: zig [command] [options]
+    \\Usage: crust [command] [options]
     \\
     \\Commands:
     \\
-    \\  build            Build project from build.zig
+    \\  build            Build project from build.crust
     \\  fetch            Copy a package into global cache and print its hash
-    \\  init             Initialize a Zig package in the current directory
+    \\  init             Initialize a Crust package in the current directory
     \\
     \\  build-exe        Create executable from source or object files
     \\  build-lib        Create library from source or object files
@@ -86,29 +87,27 @@ const normal_usage =
     \\  test-obj         Create object for unit testing
     \\  run              Create executable and run immediately
     \\
-    \\  ast-check        Look for simple compile errors in any set of files
-    \\  fmt              Reformat Zig source into canonical form
+    \\  ast-check        Look for simple compile errors in any set of .crust files
+    \\  fmt              Reformat Crust source into canonical form
     \\  reduce           Minimize a bug report
-    \\  translate-c      Convert C code to Zig code
     \\
     \\  ar               Combine object files into static archive
-    \\  cc               Use Zig as a drop-in C compiler
-    \\  c++              Use Zig as a drop-in C++ compiler
-    \\  dlltool          Use Zig as a drop-in dlltool.exe
-    \\  lib              Use Zig as a drop-in lib.exe
+    \\  cc               Use Crust as a drop-in C compiler
+    \\  c++              Use Crust as a drop-in C++ compiler
+    \\  dlltool          Use Crust as a drop-in dlltool.exe
+    \\  lib              Use Crust as a drop-in lib.exe
     \\  objcopy          Manipulate executables and relocatables
     \\  objdump          Print information about executables and relocatables
-    \\  ranlib           Use Zig as a drop-in ranlib
-    \\  rc               Use Zig as a drop-in rc.exe
+    \\  ranlib           Use Crust as a drop-in ranlib
+    \\  rc               Use Crust as a drop-in rc.exe
     \\
     \\  env              Print lib path, std path, cache directory, and version
     \\  help             Print this help and exit
-    \\  cache-cat        Print a zig-cache manifest file as zon
+    \\  cache-cat        Print a crust-cache manifest file as zon
     \\  std              View standard library documentation in a browser
     \\  libc             Display native libc paths file or validate one
     \\  targets          List available compilation targets
     \\  version          Print version number and exit
-    \\  zen              Print Zen of Zig and exit
     \\
     \\General Options:
     \\
@@ -254,7 +253,6 @@ const Cmd = enum {
 
     cc,
     @"c++",
-    @"translate-c",
     rc,
     fmt,
     objcopy,
@@ -264,7 +262,6 @@ const Cmd = enum {
     version,
     env,
     reduce,
-    zen,
     @"ast-check",
 
     help,
@@ -352,7 +349,7 @@ fn mainArgs(
         .build, .fetch, .init, .libc, .@"cache-cat" => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
                 .cmd_name = "maker",
-                .root_src_path = "Maker.zig",
+                .root_src_path = "Maker.crust",
                 .prepend_cmd = cmd,
                 .prepend_zig_lib_dir_path = true,
                 .prepend_global_cache_path = true,
@@ -376,10 +373,6 @@ fn mainArgs(
         .@"c++" => {
             dev.check(.cc_command);
             return buildOutputType(gpa, arena, io, args, .cpp, environ_map);
-        },
-        .@"translate-c" => {
-            dev.check(.translate_c_command);
-            return buildOutputType(gpa, arena, io, args, .translate_c, environ_map);
         },
         .rc => {
             const use_server = cmd_args.len > 0 and std.mem.eql(u8, cmd_args[0], "--zig-integration");
@@ -422,7 +415,7 @@ fn mainArgs(
                 .wasi => {},
                 else => process.executablePathAlloc(io, arena) catch |err| fatal("unable to find zig self exe path: {t}", .{err}),
             };
-            var dirs: std.zig.Directories = .init(arena, io, .{
+            var dirs: std.zig.Directories = frontend.initDirectories(arena, io, .{
                 .override_zig_lib = EnvVar.ZIG_LIB_DIR.get(environ_map),
                 .override_global_cache = EnvVar.ZIG_GLOBAL_CACHE_DIR.get(environ_map),
                 .build_root = null,
@@ -456,7 +449,7 @@ fn mainArgs(
                 .wasi => args[0],
                 else => process.executablePathAlloc(io, arena) catch |err| fatal("unable to find zig self exe path: {t}", .{err}),
             };
-            var dirs: std.zig.Directories = .init(arena, io, .{
+            var dirs: std.zig.Directories = frontend.initDirectories(arena, io, .{
                 .override_zig_lib = EnvVar.ZIG_LIB_DIR.get(environ_map),
                 .override_global_cache = EnvVar.ZIG_GLOBAL_CACHE_DIR.get(environ_map),
                 .build_root = null,
@@ -482,12 +475,8 @@ fn mainArgs(
         .reduce => {
             return jitCmd(gpa, arena, io, cmd_args, environ_map, .{
                 .cmd_name = "reduce",
-                .root_src_path = "reduce.zig",
+                .root_src_path = "reduce.crust",
             });
-        },
-        .zen => {
-            dev.check(.zen_command);
-            return Io.File.stdout().writeStreamingAll(io, info_zen);
         },
         .help, .@"-h", .@"--help" => {
             dev.check(.help_command);
@@ -509,15 +498,14 @@ fn mainArgs(
 }
 
 const compile_usage =
-    \\Usage: zig build-exe   [options] [files]
-    \\       zig build-lib   [options] [files]
-    \\       zig build-obj   [options] [files]
-    \\       zig test        [options] [files]
-    \\       zig run         [options] [files] [-- [args]]
-    \\       zig translate-c [options] [file]
+    \\Usage: crust build-exe   [options] [files]
+    \\       crust build-lib   [options] [files]
+    \\       crust build-obj   [options] [files]
+    \\       crust test        [options] [files]
+    \\       crust run         [options] [files] [-- [args]]
     \\
     \\Supported file types:
-    \\                         .zig    Zig source code
+    \\                       .crust    Crust source code
     \\                           .o    ELF object file
     \\                           .o    Mach-O (macOS) object file
     \\                           .o    WebAssembly object file
@@ -1948,10 +1936,13 @@ fn buildOutputType(
                     },
                     .zig => {
                         if (root_src_file) |other| {
-                            fatal("found another zig file {q} after root source file {q}", .{ arg, other });
+                            fatal("found another crust file {q} after root source file {q}", .{ arg, other });
                         } else root_src_file = arg;
                     },
                     .unknown => {
+                        if (std.ascii.eqlIgnoreCase(".zig", fs.path.extension(arg))) {
+                            fatal("'.zig' files are not supported by Crust; Crust has no backward compatibility with Zig (use '.crust')", .{});
+                        }
                         if (std.ascii.eqlIgnoreCase(".xml", fs.path.extension(arg))) {
                             warn("embedded manifest files must have the extension '.manifest'", .{});
                         }
@@ -3193,10 +3184,10 @@ fn buildOutputType(
     }
 
     if (show_builtin and root_src_file == null) {
-        // Without this, there will be no main module created and no zig
-        // compilation unit, and therefore also no builtin.zig contents
+        // Without this, there will be no main module created and no crust
+        // compilation unit, and therefore also no builtin.crust contents
         // created.
-        root_src_file = "builtin.zig";
+        root_src_file = "builtin.crust";
     }
 
     implicit_root_mod: {
@@ -3317,7 +3308,7 @@ fn buildOutputType(
     std.log.debug("cwd_path={s}", .{cwd_path});
 
     // This `init` calls `fatal` on error.
-    var dirs: std.zig.Directories = .init(arena, io, .{
+    var dirs: std.zig.Directories = frontend.initDirectories(arena, io, .{
         .override_zig_lib = override_lib_dir,
         .override_global_cache = override_global_cache_dir,
         .build_root = build_root_path,
@@ -3352,7 +3343,7 @@ fn buildOutputType(
     // When you're testing std, the main module is std, and we need to avoid duplicating the module.
     const main_mod_is_std = main_mod.root.root == .zig_lib and
         mem.eql(u8, main_mod.root.sub_path, "std") and
-        mem.eql(u8, main_mod.root_src_path, "std.zig");
+        mem.eql(u8, main_mod.root_src_path, "std.crust");
 
     const std_mod = m: {
         if (main_mod_is_std) break :m main_mod;
@@ -3379,7 +3370,7 @@ fn buildOutputType(
             } else try Module.create(arena, .{
                 .paths = .{
                     .root = try .fromRoot(arena, dirs, .zig_lib, "compiler"),
-                    .root_src_path = "test_runner.zig",
+                    .root_src_path = "test_runner.crust",
                 },
                 .fully_qualified_name = "root",
                 .cc_argv = &.{},
@@ -5076,7 +5067,7 @@ fn jitCmdInner(
     const cwd_path = try std.zig.getResolvedCwd(io, arena);
 
     // This `init` calls `fatal` on error.
-    var dirs: std.zig.Directories = .init(arena, io, .{
+    var dirs: std.zig.Directories = frontend.initDirectories(arena, io, .{
         .override_zig_lib = override_lib_dir,
         .override_global_cache = override_global_cache_dir,
         .build_root = null,
@@ -5572,9 +5563,9 @@ fn parseCodeModel(arg: []const u8) std.lang.CodeModel {
 }
 
 const usage_ast_check =
-    \\Usage: zig ast-check [file]
+    \\Usage: crust ast-check [file]
     \\
-    \\    Given a .zig source file or .zon file, reports any compile errors
+    \\    Given a .crust source file or .zon file, reports any compile errors
     \\    that can be ascertained on the basis of the source code alone,
     \\    without target information or type checking.
     \\
@@ -5590,7 +5581,7 @@ const usage_ast_check =
 ;
 
 fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: *const std.process.Environ.Map) !void {
-    const Zir = std.zig.Zir;
+    const Zir = frontend.Zir;
 
     var color: Color = Color.settingFromEnvironment(environ_map);
     var want_output_text = false;
@@ -5644,6 +5635,9 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
     const mode: Ast.Mode = mode: {
         if (force_zon) break :mode .zon;
         if (zig_source_path) |path| {
+            if (mem.endsWith(u8, path, ".zig")) {
+                fatal("'.zig' files are not supported by Crust; use '.crust'", .{});
+            }
             if (mem.endsWith(u8, path, ".zon")) {
                 break :mode .zon;
             }
@@ -5661,7 +5655,7 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
 
             if (zir.hasCompileErrors()) {
                 var wip_errors: std.zig.ErrorBundle.Wip = try .init(arena);
-                try wip_errors.addZirErrorMessages(zir, tree, source, display_path);
+                try frontend.addZirErrorMessages(&wip_errors, zir, tree, source, display_path);
                 var error_bundle = try wip_errors.toOwnedBundle("");
                 try error_bundle.renderToStderr(io, .{}, color);
                 if (zir.loweringFailed()) {
@@ -5682,7 +5676,7 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
 
             {
                 const token_bytes = @sizeOf(Ast.TokenList) +
-                    tree.tokens.len * (@sizeOf(std.zig.Token.Tag) + @sizeOf(Ast.ByteOffset));
+                    tree.tokens.len * (@sizeOf(frontend.Token.Tag) + @sizeOf(Ast.ByteOffset));
                 const tree_bytes = @sizeOf(Ast) + tree.nodes.len *
                     (@sizeOf(Ast.Node.Tag) +
                         @sizeOf(Ast.TokenIndex) +
@@ -5731,7 +5725,7 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
             const zoir = try ZonGen.generate(arena, tree, .{});
             if (zoir.hasCompileErrors()) {
                 var wip_errors: std.zig.ErrorBundle.Wip = try .init(arena);
-                try wip_errors.addZoirErrorMessages(zoir, tree, source, display_path);
+                try frontend.addZoirErrorMessages(&wip_errors, zoir, tree, source, display_path);
                 var error_bundle = try wip_errors.toOwnedBundle("");
                 error_bundle.renderToStderr(io, .{}, color) catch {};
                 process.exit(1);
@@ -5754,7 +5748,7 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
 
 /// This is only enabled for debug builds.
 fn cmdDumpZir(arena: Allocator, io: Io, args: []const []const u8) !void {
-    const Zir = std.zig.Zir;
+    const Zir = frontend.Zir;
 
     const cache_file = args[0];
 
@@ -5797,7 +5791,7 @@ fn cmdDumpZir(arena: Allocator, io: Io, args: []const []const u8) !void {
 /// This is only enabled for debug builds.
 fn cmdChangelist(arena: Allocator, io: Io, args: []const []const u8, environ_map: *const std.process.Environ.Map) !void {
     const color: Color = Color.settingFromEnvironment(environ_map);
-    const Zir = std.zig.Zir;
+    const Zir = frontend.Zir;
 
     const old_source_path = args[0];
     const new_source_path = args[1];
@@ -5824,7 +5818,7 @@ fn cmdChangelist(arena: Allocator, io: Io, args: []const []const u8, environ_map
 
     if (old_zir.loweringFailed()) {
         var wip_errors: std.zig.ErrorBundle.Wip = try .init(arena);
-        try wip_errors.addZirErrorMessages(old_zir, old_tree, old_source, old_source_path);
+        try frontend.addZirErrorMessages(&wip_errors, old_zir, old_tree, old_source, old_source_path);
         var error_bundle = try wip_errors.toOwnedBundle("");
         error_bundle.renderToStderr(io, .{}, color) catch {};
         process.exit(1);
@@ -5835,7 +5829,7 @@ fn cmdChangelist(arena: Allocator, io: Io, args: []const []const u8, environ_map
 
     if (new_zir.loweringFailed()) {
         var wip_errors: std.zig.ErrorBundle.Wip = try .init(arena);
-        try wip_errors.addZirErrorMessages(new_zir, new_tree, new_source, new_source_path);
+        try frontend.addZirErrorMessages(&wip_errors, new_zir, new_tree, new_source, new_source_path);
         var error_bundle = try wip_errors.toOwnedBundle("");
         error_bundle.renderToStderr(io, .{}, color) catch {};
         process.exit(1);

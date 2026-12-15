@@ -6,6 +6,7 @@
 //! This is the the heart of the Zig compiler.
 
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const math = std.math;
 const mem = std.mem;
 const Allocator = mem.Allocator;
@@ -17,7 +18,7 @@ const Value = @import("Value.zig");
 const MutableValue = @import("mutable_value.zig").MutableValue;
 const Type = @import("Type.zig");
 const Air = @import("Air.zig");
-const Zir = std.zig.Zir;
+const Zir = frontend.Zir;
 const Zcu = @import("Zcu.zig");
 const Namespace = Zcu.Namespace;
 const CompileError = Zcu.CompileError;
@@ -418,18 +419,18 @@ pub const Block = struct {
         return block.comptime_reason != null;
     }
 
-    pub fn builtinCallArgSrc(block: *Block, builtin_call_node: std.zig.Ast.Node.Offset, arg_index: u32) LazySrcLoc {
+    pub fn builtinCallArgSrc(block: *Block, builtin_call_node: frontend.Ast.Node.Offset, arg_index: u32) LazySrcLoc {
         return block.src(.{ .node_offset_builtin_call_arg = .{
             .builtin_call_node = builtin_call_node,
             .arg_index = arg_index,
         } });
     }
 
-    pub fn nodeOffset(block: Block, node_offset: std.zig.Ast.Node.Offset) LazySrcLoc {
+    pub fn nodeOffset(block: Block, node_offset: frontend.Ast.Node.Offset) LazySrcLoc {
         return block.src(LazySrcLoc.Offset.nodeOffset(node_offset));
     }
 
-    fn tokenOffset(block: Block, tok_offset: std.zig.Ast.TokenOffset) LazySrcLoc {
+    fn tokenOffset(block: Block, tok_offset: frontend.Ast.TokenOffset) LazySrcLoc {
         return block.src(.{ .token_offset = tok_offset });
     }
 
@@ -870,10 +871,10 @@ pub const Block = struct {
 };
 
 /// Represents the reason we are resolving a value or evaluating code at comptime.
-/// Most reasons are represented by a `std.zig.SimpleComptimeReason`, which provides a plain message.
+/// Most reasons are represented by a `frontend.SimpleComptimeReason`, which provides a plain message.
 const ComptimeReason = union(enum) {
-    /// Evaluating at comptime for a reason in the `std.zig.SimpleComptimeReason` enum.
-    simple: std.zig.SimpleComptimeReason,
+    /// Evaluating at comptime for a reason in the `frontend.SimpleComptimeReason` enum.
+    simple: frontend.SimpleComptimeReason,
 
     /// Evaluating at comptime because of a comptime-only type. This field is separate so that
     /// the type in question can be included in the error message. AstGen could never emit this
@@ -2173,7 +2174,7 @@ pub fn analyzeAsType(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    reason: std.zig.SimpleComptimeReason,
+    reason: frontend.SimpleComptimeReason,
     air_inst: Air.Inst.Ref,
 ) !Type {
     const wanted_type: Type = .type;
@@ -5153,7 +5154,7 @@ fn zirTrap(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
 }
 
 fn zirBreakpoint(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!void {
-    const src_node: std.zig.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
+    const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
     if (block.isComptime())
         return sema.fail(block, src, "encountered @breakpoint at comptime", .{});
@@ -6447,7 +6448,7 @@ const CallArgsInfo = union(enum) {
     /// The list of resolved (but uncoerced) arguments is known ahead of time, but
     /// originated from a usage of the @call builtin at the given node offset.
     call_builtin: struct {
-        call_node_offset: std.zig.Ast.Node.Offset,
+        call_node_offset: frontend.Ast.Node.Offset,
         args: []const Air.Inst.Ref,
     },
 
@@ -6465,7 +6466,7 @@ const CallArgsInfo = union(enum) {
         /// analyzing arguments.
         call_inst: Zir.Inst.Index,
         /// The node offset of `call_inst`.
-        call_node_offset: std.zig.Ast.Node.Offset,
+        call_node_offset: frontend.Ast.Node.Offset,
         /// The number of arguments to this call, not including `bound_arg`.
         num_args: u32,
         /// The ZIR corresponding to all function arguments (other than `bound_arg`, if it
@@ -8966,7 +8967,7 @@ const Section = union(enum) {
 fn funcCommon(
     sema: *Sema,
     block: *Block,
-    src_node_offset: std.zig.Ast.Node.Offset,
+    src_node_offset: frontend.Ast.Node.Offset,
     func_inst: Zir.Inst.Index,
     cc: std.lang.CallingConvention,
     /// this might be Type.generic_poison
@@ -13397,7 +13398,7 @@ fn analyzeBitNot(
 fn analyzeTupleCat(
     sema: *Sema,
     block: *Block,
-    src_node: std.zig.Ast.Node.Offset,
+    src_node: frontend.Ast.Node.Offset,
     lhs: Air.Inst.Ref,
     rhs: Air.Inst.Ref,
 ) CompileError!Air.Inst.Ref {
@@ -13857,7 +13858,7 @@ fn getArrayCatInfo(sema: *Sema, block: *Block, src: LazySrcLoc, operand: Air.Ins
 fn analyzeTupleMul(
     sema: *Sema,
     block: *Block,
-    src_node: std.zig.Ast.Node.Offset,
+    src_node: frontend.Ast.Node.Offset,
     operand: Air.Inst.Ref,
     factor: usize,
 ) CompileError!Air.Inst.Ref {
@@ -15936,7 +15937,7 @@ fn zirClosureGet(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDat
     const ip = &zcu.intern_pool;
     const captures = Type.fromInterned(zcu.namespacePtr(block.namespace).owner_type).getCaptures(zcu);
 
-    const src_node: std.zig.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
+    const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
 
     const capture_ty = switch (captures.get(ip)[extended.small].unwrap()) {
@@ -16028,7 +16029,7 @@ fn zirFrameAddress(
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    const src_node: std.zig.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
+    const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
     try sema.requireRuntimeBlock(block, src, null);
     return try block.addNoOp(.frame_addr);
@@ -19684,7 +19685,7 @@ fn zirFrame(
     block: *Block,
     extended: Zir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    const src_node: std.zig.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
+    const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
     return sema.failWithUseOfAsync(block, src);
 }
@@ -19933,7 +19934,7 @@ fn zirReifySliceArgTy(
 
     const src = block.nodeOffset(extra.node);
 
-    const comptime_reason: std.zig.SimpleComptimeReason, const in_scalar_ty: Type, const out_scalar_ty: Type = switch (info) {
+    const comptime_reason: frontend.SimpleComptimeReason, const in_scalar_ty: Type, const out_scalar_ty: Type = switch (info) {
         // zig fmt: off
         .type_to_fn_param_attrs       => .{ .fn_param_attrs,     .type,           try sema.getStdLangType(src, .@"Type.Fn.ParamAttributes") },
         .string_to_struct_field_type  => .{ .struct_field_types, .slice_const_u8, .type },
@@ -21198,7 +21199,7 @@ fn zirCVaEnd(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
 }
 
 fn zirCVaStart(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
-    const src_node: std.zig.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
+    const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
 
     const va_list_ty = try sema.getStdLangType(src, .VaList);
@@ -23466,7 +23467,7 @@ fn zirShuffle(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
 fn analyzeShuffle(
     sema: *Sema,
     block: *Block,
-    src_node: std.zig.Ast.Node.Offset,
+    src_node: frontend.Ast.Node.Offset,
     elem_ty: Type,
     a_uncoerced: Air.Inst.Ref,
     b_uncoerced: Air.Inst.Ref,
@@ -25503,7 +25504,7 @@ fn zirStdLangValue(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstD
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const src_node: std.zig.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
+    const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
     const value: Zir.Inst.StdLangValue = @fromBackingInt(@intCast(extended.small));
 
@@ -32655,7 +32656,7 @@ const PeerTypeCandidateSrc = union(enum) {
     /// index i in this slice
     override: []const ?LazySrcLoc,
     /// resolvePeerTypes originates from a @TypeOf(...) call
-    typeof_builtin_call_node_offset: std.zig.Ast.Node.Offset,
+    typeof_builtin_call_node_offset: frontend.Ast.Node.Offset,
 
     pub fn resolve(
         self: PeerTypeCandidateSrc,

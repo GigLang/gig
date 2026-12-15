@@ -4,6 +4,7 @@
 //! applicable to types rather than values in general.
 
 const std = @import("std");
+const frontend = @import("frontend.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Value = @import("Value.zig");
@@ -14,7 +15,7 @@ const log = std.log.scoped(.Type);
 const target_util = @import("target.zig");
 const InternPool = @import("InternPool.zig");
 const Alignment = InternPool.Alignment;
-const Zir = std.zig.Zir;
+const Zir = frontend.Zir;
 const Type = @This();
 
 ip_index: InternPool.Index,
@@ -683,7 +684,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
                 }
                 switch (fn_info.cc) {
                     .auto, .async, .naked, .@"inline" => try writer.print("callconv(.{f}) ", .{
-                        std.zig.fmtId(@tagName(fn_info.cc)),
+                        frontend.fmtId(@tagName(fn_info.cc)),
                     }),
                     else => try writer.print("callconv({any}) ", .{fn_info.cc}),
                 }

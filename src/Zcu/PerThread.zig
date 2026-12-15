@@ -2,18 +2,19 @@
 //! Any operation which mutates `InternPool` state lives here rather than on `Zcu`.
 
 const std = @import("std");
+const frontend = @import("../frontend.zig");
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
-const Ast = std.zig.Ast;
-const AstGen = std.zig.AstGen;
+const Ast = frontend.Ast;
+const AstGen = frontend.AstGen;
 const BigIntConst = std.math.big.int.Const;
 const BigIntMutable = std.math.big.int.Mutable;
 const Cache = std.Build.Cache;
 const log = std.log.scoped(.zcu);
 const mem = std.mem;
-const Zir = std.zig.Zir;
-const Zoir = std.zig.Zoir;
-const ZonGen = std.zig.ZonGen;
+const Zir = frontend.Zir;
+const Zoir = frontend.Zoir;
+const ZonGen = frontend.ZonGen;
 const Io = std.Io;
 
 const Air = @import("../Air.zig");
@@ -488,7 +489,8 @@ pub fn updateFile(
 
     const hex_digest: Cache.HexDigest = d: {
         var h: Cache.HashHelper = .{};
-        // As well as the file path, we also include the compiler version in case of backwards-incompatible ZIR changes.
+        // Include Crust ZIR magic and compiler version so legacy Zig ZIR caches are never loaded.
+        h.addBytes("crust-zir-v1");
         file.path.addToHasher(&h.hasher);
         h.addBytes(build_options.version);
         h.add(builtin.zig_backend);
@@ -2395,7 +2397,7 @@ pub fn discoverImport(
     const io = comp.io;
     const gpa = comp.gpa;
 
-    if (!mem.endsWith(u8, import_string, ".zig") and !mem.endsWith(u8, import_string, ".zon")) {
+    if (!mem.endsWith(u8, import_string, ".crust") and !mem.endsWith(u8, import_string, ".zon")) {
         return .module;
     }
 
@@ -2481,7 +2483,7 @@ pub fn doImport(
             };
         }
     }
-    if (!std.mem.endsWith(u8, import_string, ".zig") and
+    if (!std.mem.endsWith(u8, import_string, ".crust") and
         !std.mem.endsWith(u8, import_string, ".zon"))
     {
         return error.ModuleNotFound;
@@ -2795,7 +2797,7 @@ fn updateBuiltinModule(pt: Zcu.PerThread, opts: Builtin) Allocator.Error!struct 
     const mod: *Module = try .createBuiltin(comp.arena, opts, comp.dirs);
     assert(std.mem.eql(u8, &mod.getBuiltinOptions(comp.config).hash(), gop.key_ptr)); // builtin is its own builtin
 
-    const path = try mod.root.join(gpa, comp.dirs, "builtin.zig");
+    const path = try mod.root.join(gpa, comp.dirs, "builtin.crust");
     errdefer path.deinit(gpa);
 
     const file_gop = try zcu.import_table.getOrPutAdapted(gpa, path, Zcu.ImportTableAdapter{ .zcu = zcu });
@@ -2819,7 +2821,7 @@ fn updateBuiltinModule(pt: Zcu.PerThread, opts: Builtin) Allocator.Error!struct 
         .zir = null,
         .zoir = null,
         .mod = mod,
-        .sub_file_path = "builtin.zig",
+        .sub_file_path = "builtin.crust",
         .module_changed = false,
         .prev_zir = null,
         .zoir_invalidated = false,
