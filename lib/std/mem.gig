@@ -1751,6 +1751,406 @@ test "byte order conversions" {
     try std.testing.expectEqual(@as(u16, 0x1234), toNative(u16, 0x1234, .little));
 }
 
+// ---- extremes ----------------------------------------------------------------------------------------
+
+/// Returns the smallest number in a slice. O(n).
+/// `slice` must not be empty.
+pub fn min(comptime T: type, slice: []T) T {
+    std.debug.assert(slice.len > 0);
+    return minFrom(T, slice, 1, slice[0]);
+}
+
+fn minFrom(comptime T: type, slice: []T, i: usize, best: T) T {
+    if (i >= slice.len) return best;
+    tail return minFrom(T, slice, i + 1, @min(best, slice[i]));
+}
+
+/// Returns the largest number in a slice. O(n).
+/// `slice` must not be empty.
+pub fn max(comptime T: type, slice: []T) T {
+    std.debug.assert(slice.len > 0);
+    return maxFrom(T, slice, 1, slice[0]);
+}
+
+fn maxFrom(comptime T: type, slice: []T, i: usize, best: T) T {
+    if (i >= slice.len) return best;
+    tail return maxFrom(T, slice, i + 1, @max(best, slice[i]));
+}
+
+/// Finds the smallest and largest number in a slice. O(n).
+/// Returns a tuple of the minimum and the maximum.
+/// `slice` must not be empty.
+pub fn minMax(comptime T: type, slice: []T) struct { T, T } {
+    std.debug.assert(slice.len > 0);
+    return .{ min(T, slice), max(T, slice) };
+}
+
+/// Returns the index of the smallest number in a slice. O(n).
+/// `slice` must not be empty.
+pub fn findMin(comptime T: type, slice: []T) usize {
+    std.debug.assert(slice.len > 0);
+    return findMinFrom(T, slice, 1, 0);
+}
+
+fn findMinFrom(comptime T: type, slice: []T, i: usize, index: usize) usize {
+    if (i >= slice.len) return index;
+    tail return findMinFrom(T, slice, i + 1, if (slice[i] < slice[index]) i else index);
+}
+
+pub const indexOfMin = findMin;
+
+/// Returns the index of the largest number in a slice. O(n).
+/// `slice` must not be empty.
+pub fn findMax(comptime T: type, slice: []T) usize {
+    std.debug.assert(slice.len > 0);
+    return findMaxFrom(T, slice, 1, 0);
+}
+
+fn findMaxFrom(comptime T: type, slice: []T, i: usize, index: usize) usize {
+    if (i >= slice.len) return index;
+    tail return findMaxFrom(T, slice, i + 1, if (slice[i] > slice[index]) i else index);
+}
+
+pub const indexOfMax = findMax;
+
+/// Finds the indices of the smallest and largest number in a slice. O(n).
+/// Returns the indices of the smallest and largest numbers in that order.
+/// `slice` must not be empty.
+pub fn findMinMax(comptime T: type, slice: []T) struct { usize, usize } {
+    std.debug.assert(slice.len > 0);
+    return .{ findMin(T, slice), findMax(T, slice) };
+}
+
+pub const indexOfMinMax = findMinMax;
+
+test min {
+    try std.testing.expectEqual(min(u8, "abcdefg"), 'a');
+    try std.testing.expectEqual(min(u8, "bcdefga"), 'a');
+    try std.testing.expectEqual(min(u8, "a"), 'a');
+}
+
+test max {
+    try std.testing.expectEqual(max(u8, "abcdefg"), 'g');
+    try std.testing.expectEqual(max(u8, "gabcdef"), 'g');
+    try std.testing.expectEqual(max(u8, "g"), 'g');
+}
+
+test minMax {
+    {
+        const actual_min, const actual_max = minMax(u8, "abcdefg");
+        try std.testing.expectEqual(@as(u8, 'a'), actual_min);
+        try std.testing.expectEqual(@as(u8, 'g'), actual_max);
+    }
+    {
+        const actual_min, const actual_max = minMax(u8, "bcdefga");
+        try std.testing.expectEqual(@as(u8, 'a'), actual_min);
+        try std.testing.expectEqual(@as(u8, 'g'), actual_max);
+    }
+    {
+        const actual_min, const actual_max = minMax(u8, "a");
+        try std.testing.expectEqual(@as(u8, 'a'), actual_min);
+        try std.testing.expectEqual(@as(u8, 'a'), actual_max);
+    }
+}
+
+test findMin {
+    try std.testing.expectEqual(findMin(u8, "abcdefg"), 0);
+    try std.testing.expectEqual(findMin(u8, "bcdefga"), 6);
+    try std.testing.expectEqual(findMin(u8, "a"), 0);
+    try std.testing.expectEqual(indexOfMin(u8, "cbaab"), 2);
+}
+
+test findMax {
+    try std.testing.expectEqual(findMax(u8, "abcdefg"), 6);
+    try std.testing.expectEqual(findMax(u8, "gabcdef"), 0);
+    try std.testing.expectEqual(findMax(u8, "a"), 0);
+    try std.testing.expectEqual(indexOfMax(u8, "abccb"), 2);
+}
+
+test findMinMax {
+    try std.testing.expectEqual(@as(struct { usize, usize }, .{ 0, 6 }), findMinMax(u8, "abcdefg"));
+    try std.testing.expectEqual(@as(struct { usize, usize }, .{ 1, 0 }), findMinMax(u8, "gabcdef"));
+    try std.testing.expectEqual(@as(struct { usize, usize }, .{ 0, 0 }), findMinMax(u8, "a"));
+}
+
+// ---- bytes and values --------------------------------------------------------------------------------
+//
+// Reinterpreting memory as another type is `unsafe` in Gig. These helpers are the safe shapes of Zig's
+// `asBytes`/`toBytes`/`bytesAsValue`/`bytesToValue`/`bytesAsSlice`/`sliceAsBytes`: the by-value ones copy, the
+// borrowing ones return a read-only view of the same memory.
+
+const Ref = std.meta.Ref;
+
+fn AsBytesReturnType(comptime P: type) type {
+    const info = @typeInfo(P);
+    if (info != .pointer or info.pointer.size != .one)
+        @compileError("expected a reference, found '" ++ @typeName(P) ++ "'");
+    return Ref([@sizeOf(info.pointer.child)]u8);
+}
+
+/// Given a reference to a value, returns a reference to the bytes that represent the value.
+pub fn asBytes(ptr: anytype) AsBytesReturnType(@TypeOf(ptr)) {
+    return unsafe blk: {
+        break :blk @ptrCast(ptr);
+    };
+}
+
+/// Given a value, returns the bytes that represent it. Padding bytes are not meaningful.
+pub fn toBytes(value: anytype) [@sizeOf(@TypeOf(value))]u8 {
+    const T = @TypeOf(value);
+    const cell: struct { v: T } = .{ .v = value };
+    return unsafe blk: {
+        const bytes: *raw [@sizeOf(T)]u8 = @ptrCast(@constCast(&cell.v));
+        break :blk bytes.*;
+    };
+}
+
+/// The value whose bytes are `bytes`: the inverse of `toBytes`. The caller promises that every byte pattern is a
+/// valid `T` (an integer, a float, an array or `extern struct` of those); the result for anything else, like a
+/// `bool` byte other than 0 and 1, is not defined.
+///
+/// Deviation: Zig's `bytesAsValue` returns a pointer to the same memory; this is `bytesToValue` that copies.
+pub unsafe fn bytesToValue(comptime T: type, bytes: [@sizeOf(T)]u8) T {
+    const cell: struct { v: [@sizeOf(T)]u8 } = .{ .v = bytes };
+    const value: *raw T = @ptrCast(@alignCast(@constCast(&cell.v)));
+    return value.*;
+}
+
+/// `bytesToValue` for types in which every byte pattern is valid: integers, floats and arrays and `extern`
+/// structs of them. A compile error for any other type.
+pub fn bytesAsValue(comptime T: type, bytes: [@sizeOf(T)]u8) T {
+    if (comptime !anyBitPatternIsValid(T)) @compileError("bytesAsValue: not every byte pattern is a valid " ++ @typeName(T));
+    return unsafe blk: {
+        break :blk bytesToValue(T, bytes);
+    };
+}
+
+/// Whether every sequence of `@sizeOf(T)` bytes is a valid `T`.
+fn anyBitPatternIsValid(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .int => |info| @sizeOf(T) * 8 == info.bits,
+        .float => true,
+        .array => |info| anyBitPatternIsValid(info.child),
+        .vector => |info| anyBitPatternIsValid(info.child),
+        .@"struct" => |info| info.layout == .@"extern" and allFieldsAnyBitPattern(info.field_types, 0),
+        else => false,
+    };
+}
+
+fn allFieldsAnyBitPattern(comptime types: []type, comptime i: usize) bool {
+    if (i == types.len) return true;
+    if (!anyBitPatternIsValid(types[i])) return false;
+    return allFieldsAnyBitPattern(types, i + 1);
+}
+
+/// Returns a view of the bytes of `slice`.
+pub fn sliceAsBytes(comptime T: type, slice: []T) []u8 {
+    return unsafe blk: {
+        const bytes: [*]raw const u8 = @ptrCast(slice.ptr);
+        break :blk bytes[0 .. slice.len * @sizeOf(T)];
+    };
+}
+
+/// Returns a view of `bytes` as a slice of `T`. The length of `bytes` must be a multiple of `@sizeOf(T)` and
+/// its address must be aligned for `T`.
+pub fn bytesAsSlice(comptime T: type, bytes: []u8) []T {
+    std.debug.assert(@sizeOf(T) != 0);
+    std.debug.assert(bytes.len % @sizeOf(T) == 0);
+    return unsafe blk: {
+        std.debug.assert(isAligned(@intFromPtr(bytes.ptr), @alignOf(T)));
+        const items: [*]raw const T = @ptrCast(@alignCast(bytes.ptr));
+        break :blk items[0 .. bytes.len / @sizeOf(T)];
+    };
+}
+
+test asBytes {
+    const value: u32 = 0xdeadbeef;
+    const bytes = asBytes(&value);
+    try std.testing.expect(bytes.len == 4);
+    try std.testing.expect(bytes[0] == 0xef);
+    try std.testing.expect(bytes[1] == 0xbe);
+    try std.testing.expect(bytes[2] == 0xad);
+    try std.testing.expect(bytes[3] == 0xde);
+    const arr: [3]u16 = .{ 1, 2, 3 };
+    try std.testing.expect(asBytes(&arr).len == 6);
+    try std.testing.expect(asBytes(&arr)[2] == 2);
+}
+
+test toBytes {
+    try std.testing.expectEqual([4]u8{ 0xef, 0xbe, 0xad, 0xde }, toBytes(@as(u32, 0xdeadbeef)));
+    try std.testing.expectEqual([2]u8{ 1, 0 }, toBytes(@as(u16, 1)));
+    try std.testing.expectEqual([0]u8{}, toBytes({}));
+    const Pair = extern struct { a: u16, b: u16 };
+    try std.testing.expectEqual([4]u8{ 1, 0, 2, 0 }, toBytes(Pair{ .a = 1, .b = 2 }));
+}
+
+test bytesAsValue {
+    try std.testing.expectEqual(@as(u32, 0xdeadbeef), bytesAsValue(u32, .{ 0xef, 0xbe, 0xad, 0xde }));
+    const Pair = extern struct { a: u16, b: u16 };
+    const pair = bytesAsValue(Pair, .{ 1, 0, 2, 0 });
+    try std.testing.expect(pair.a == 1 and pair.b == 2);
+    try std.testing.expectEqual(@as(f32, 1.0), bytesAsValue(f32, toBytes(@as(f32, 1.0))));
+    const arr = bytesAsValue([2]u16, .{ 7, 0, 9, 0 });
+    try std.testing.expectEqual([2]u16{ 7, 9 }, arr);
+    const value = unsafe blk: {
+        break :blk bytesToValue(bool, .{1});
+    };
+    try std.testing.expect(value);
+}
+
+test "sliceAsBytes and bytesAsSlice" {
+    const words = [_]u16{ 0x0102, 0x0304 };
+    const bytes = sliceAsBytes(u16, &words);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0x02, 0x01, 0x04, 0x03 }, bytes);
+    const back = bytesAsSlice(u16, bytes);
+    try std.testing.expectEqualSlices(u16, &words, back);
+    try std.testing.expect(sliceAsBytes(u32, &[_]u32{}).len == 0);
+}
+
+// ---- sentinels ---------------------------------------------------------------------------------------
+//
+// Many-item sentinel pointers are `[*:s]raw T` in Gig, so they only exist inside `unsafe`; the functions on them
+// are safe to call because the sentinel is part of the pointer's type, as in Zig.
+
+/// Returns the index of the sentinel value in a sentinel-terminated pointer.
+/// Linear search through memory until the sentinel is found.
+pub fn findSentinel(comptime T: type, comptime s: T, p: [*:s]raw T) usize {
+    return unsafe blk: {
+        break :blk findSentinelFrom(T, s, p, 0);
+    };
+}
+
+unsafe fn findSentinelFrom(comptime T: type, comptime s: T, p: [*:s]raw T, i: usize) usize {
+    if (p[i] == s) return i;
+    tail return findSentinelFrom(T, s, p, i + 1);
+}
+
+pub const indexOfSentinel = findSentinel;
+
+/// Takes a sentinel-terminated pointer and iterates over the memory to find the
+/// sentinel and determine the length.
+pub fn len(value: anytype) usize {
+    switch (@typeInfo(@TypeOf(value))) {
+        .pointer => |info| switch (info.size) {
+            .many => {
+                const s = info.sentinel() orelse
+                    @compileError("invalid type given to std.mem.len: " ++ @typeName(@TypeOf(value)));
+                return findSentinel(info.child, s, value);
+            },
+            .slice, .one => return value.len,
+            else => @compileError("invalid type given to std.mem.len: " ++ @typeName(@TypeOf(value))),
+        },
+        .array => return value.len,
+        else => @compileError("invalid type given to std.mem.len: " ++ @typeName(@TypeOf(value))),
+    }
+}
+
+fn SpanOf(comptime T: type) type {
+    const info = @typeInfo(T);
+    if (info != .pointer or info.pointer.size != .many)
+        @compileError("invalid type given to std.mem.span: " ++ @typeName(T));
+    const s = info.pointer.sentinel() orelse @compileError("invalid type given to std.mem.span: " ++ @typeName(T));
+    return [:s]info.pointer.child;
+}
+
+/// Takes a sentinel-terminated pointer and returns a slice, iterating over the
+/// memory to find the sentinel and determine the length.
+pub fn span(ptr: anytype) SpanOf(@TypeOf(ptr)) {
+    const info = @typeInfo(@TypeOf(ptr)).pointer;
+    const s = info.sentinel().?;
+    const length = len(ptr);
+    return unsafe blk: {
+        const items: [*]raw const info.child = @ptrCast(ptr);
+        break :blk items[0..length :s];
+    };
+}
+
+fn SliceToOf(comptime T: type, comptime end: std.meta.Elem(T)) type {
+    const Element = std.meta.Elem(T);
+    const have_sentinel = if (std.meta.sentinel(T)) |s| s == end else false;
+    return if (have_sentinel) [:end]Element else []Element;
+}
+
+/// Takes a reference to an array, or a slice, and returns a slice of the items up to the first occurrence of
+/// `end`. If `end` is not found, the resulting slice includes all items. If the input is sentinel-terminated
+/// by `end`, so is the resulting slice.
+pub fn sliceTo(ptr: anytype, comptime end: std.meta.Elem(@TypeOf(ptr))) SliceToOf(@TypeOf(ptr), end) {
+    const length = lenSliceTo(ptr, end);
+    if (comptime std.meta.sentinel(@TypeOf(ptr))) |s| {
+        if (s == end) return ptr[0..length :end];
+    }
+    return ptr[0..length];
+}
+
+/// The length of `sliceTo(ptr, end)`.
+fn lenSliceTo(ptr: anytype, comptime end: std.meta.Elem(@TypeOf(ptr))) usize {
+    const Element = std.meta.Elem(@TypeOf(ptr));
+    const items: []Element = ptr;
+    return findScalar(Element, items, end) orelse items.len;
+}
+
+/// Takes a sentinel-terminated slice and returns the slice that includes the sentinel.
+pub fn absorbSentinel(slice: anytype) std.meta.AbsorbSentinel(@TypeOf(slice)) {
+    const info = @typeInfo(@TypeOf(slice)).pointer;
+    return unsafe blk: {
+        const items: [*]raw const info.child = @ptrCast(slice.ptr);
+        break :blk items[0 .. slice.len + 1];
+    };
+}
+
+test findSentinel {
+    const array = [_:0]u16{ 1, 2, 3, 4, 5 };
+    const sentinel_ptr = unsafe blk: {
+        const q: [*:0]raw u16 = @ptrCast(@constCast(&array));
+        break :blk q;
+    };
+    try std.testing.expectEqual(@as(usize, 5), findSentinel(u16, 0, sentinel_ptr));
+    try std.testing.expectEqual(@as(usize, 5), indexOfSentinel(u16, 0, sentinel_ptr));
+    try std.testing.expectEqual(@as(usize, 5), len(sentinel_ptr));
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 1, 2, 3, 4, 5 }, span(sentinel_ptr));
+    try std.testing.expect(@TypeOf(span(sentinel_ptr)) == [:0]u16);
+}
+
+test sliceTo {
+    try std.testing.expectEqualSlices(u8, "aoeu", sliceTo("aoeu", 0));
+    const array: [5]u16 = [_]u16{ 1, 2, 3, 4, 5 };
+    try std.testing.expectEqualSlices(u16, &array, sliceTo(&array, 0));
+    try std.testing.expectEqualSlices(u16, array[0..3], sliceTo(array[0..3], 0));
+    try std.testing.expectEqualSlices(u16, array[0..2], sliceTo(&array, 3));
+    try std.testing.expectEqualSlices(u16, array[0..2], sliceTo(array[0..3], 3));
+    const slice: []u16 = &array;
+    try std.testing.expectEqualSlices(u16, array[0..2], sliceTo(slice, 3));
+    try std.testing.expectEqualSlices(u16, &array, sliceTo(slice, 99));
+    const sentinel_array: [5:0]u16 = [_:0]u16{ 1, 2, 3, 4, 5 };
+    try std.testing.expectEqualSlices(u16, sentinel_array[0..2], sliceTo(&sentinel_array, 3));
+    try std.testing.expectEqualSlices(u16, &sentinel_array, sliceTo(&sentinel_array, 0));
+    try std.testing.expectEqualSlices(u16, &sentinel_array, sliceTo(&sentinel_array, 99));
+    try std.testing.expect(@TypeOf(sliceTo(&sentinel_array, 0)) == [:0]u16);
+    try std.testing.expect(@TypeOf(sliceTo(&sentinel_array, 3)) == []u16);
+}
+
+test lenSliceTo {
+    try std.testing.expect(lenSliceTo("aoeu", 0) == 4);
+    const array: [5]u16 = [_]u16{ 1, 2, 3, 4, 5 };
+    try std.testing.expectEqual(@as(usize, 5), lenSliceTo(&array, 0));
+    try std.testing.expectEqual(@as(usize, 3), lenSliceTo(array[0..3], 0));
+    try std.testing.expectEqual(@as(usize, 2), lenSliceTo(&array, 3));
+    try std.testing.expectEqual(@as(usize, 2), lenSliceTo(array[0..3], 3));
+}
+
+test len {
+    const array = [_]u16{ 1, 2, 3 };
+    try std.testing.expect(len(&array) == 3);
+    try std.testing.expect(len("hello") == 5);
+    try std.testing.expect(len(array) == 3);
+}
+
+test absorbSentinel {
+    const array = [_:0]u8{ 1, 2, 3 };
+    const slice: [:0]u8 = &array;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 0 }, absorbSentinel(slice));
+}
+
 // ---- fixed-size arrays -------------------------------------------------------------------------------
 //
 // Gig has no `var` and a fixed-size array cannot be assigned to element by element, so code that fills an
@@ -1824,10 +2224,10 @@ pub fn arrayFromSlice(comptime T: type, comptime N: usize, source: []T) [N]T {
     };
 }
 
-unsafe fn copyLoopPub(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, len: usize) void {
-    if (idx >= len) return;
+unsafe fn copyLoopPub(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, n: usize) void {
+    if (idx >= n) return;
     dst[idx] = src[idx];
-    tail return copyLoopPub(T, dst, src, idx + 1, len);
+    tail return copyLoopPub(T, dst, src, idx + 1, n);
 }
 
 /// Affine heap-allocated single value. Must be freed via `alloc.destroy(move box)`.
@@ -1950,16 +2350,16 @@ pub const Allocator = struct {
         };
     }
 
-    unsafe fn fillLoop(comptime T: type, dst: [*]raw T, value: T, idx: usize, len: usize) void {
-        if (idx >= len) return;
+    unsafe fn fillLoop(comptime T: type, dst: [*]raw T, value: T, idx: usize, n: usize) void {
+        if (idx >= n) return;
         dst[idx] = value;
-        tail return fillLoop(T, dst, value, idx + 1, len);
+        tail return fillLoop(T, dst, value, idx + 1, n);
     }
 
-    unsafe fn copyLoop(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, len: usize) void {
-        if (idx >= len) return;
+    unsafe fn copyLoop(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, n: usize) void {
+        if (idx >= n) return;
         dst[idx] = src[idx];
-        tail return copyLoop(T, dst, src, idx + 1, len);
+        tail return copyLoop(T, dst, src, idx + 1, n);
     }
 };
 
