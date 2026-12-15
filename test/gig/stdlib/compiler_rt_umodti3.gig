@@ -1,0 +1,243 @@
+// EXPECT-STDOUT: umodti3-ok
+const std = @import("std");
+
+// Operands come from a run-time call so that nothing is folded at compile time: the operations below are lowered
+// to calls of functions that have to come from `lib/compiler_rt`.
+fn big(n: u128) u128 {
+    return n + std.debug.writeFd(1, "");
+}
+
+fn bigi(n: i128) i128 {
+    return n + @as(i128, @intCast(std.debug.writeFd(1, "")));
+}
+
+fn writeNum(n: usize) void {
+    if (n >= 10) writeNum(n / 10);
+    const d: [1]u8 = .{'0' + @as(u8, @intCast(n % 10))};
+    std.debug.writeStderr(&d);
+}
+
+fn fail(i: usize, what: []u8) noreturn {
+    std.debug.writeStderr("case ");
+    writeNum(i);
+    std.debug.writeStderr(": ");
+    @panic(what);
+}
+
+// splitmix64
+fn mix(x: u64) u64 {
+    const z1 = (x ^ (x >> 30)) *% 0xBF58476D1CE4E5B9;
+    const z2 = (z1 ^ (z1 >> 27)) *% 0x94D049BB133111EB;
+    return z2 ^ (z2 >> 31);
+}
+
+/// A pseudo-random 128-bit value with a pseudo-random number of significant bits.
+fn shaped(s: u64) u128 {
+    const v = (@as(u128, mix(s)) << 64) | @as(u128, mix(s +% 1));
+    return v >> @as(u7, @intCast(mix(s +% 2) % 128));
+}
+
+/// The signed counterpart: random sign, magnitude of at most 127 bits.
+fn shapedi(s: u64) i128 {
+    const m: i128 = @intCast(shaped(s) >> 1);
+    return if (mix(s +% 5) & 1 == 0) m else -m;
+}
+
+const Case = struct { a: u128, b: u128, q: u128, r: u128 };
+
+// Expected values computed with Python 3 integers.
+const cases = [_]Case{
+    .{ .a = 0xffffffffffffffffffffffffffffffff, .b = 0x1, .q = 0xffffffffffffffffffffffffffffffff, .r = 0x0 },
+    .{ .a = 0x1ffffffffffffffff, .b = 0x10000000000000000, .q = 0x1, .r = 0xffffffffffffffff },
+    .{ .a = 0x10000000000000001, .b = 0x100000000, .q = 0x100000000, .r = 0x1 },
+    .{ .a = 0xffffffffffffffff0000000000000001, .b = 0xa, .q = 0x19999999999999998000000000000000, .r = 0x1 },
+    .{ .a = 0xfffffffffffffffffffffffffffffffe, .b = 0x8000000000000000ffffffffffffffff, .q = 0x1, .r = 0x7ffffffffffffffeffffffffffffffff },
+    .{ .a = 0x8000000000000001, .b = 0x10000000000000000, .q = 0x0, .r = 0x8000000000000001 },
+    .{ .a = 0x1000000000000000000003039, .b = 0x2, .q = 0x80000000000000000000181c, .r = 0x1 },
+    .{ .a = 0x7, .b = 0x1ffffffffffffffff, .q = 0x0, .r = 0x7 },
+    .{ .a = 0xdeadbeefcafebabe0123456789abcdef, .b = 0x7, .q = 0x1fcfad8ff86d8864494e2e7c8161afb4, .r = 0x3 },
+    .{ .a = 0x0, .b = 0xa, .q = 0x0, .r = 0x0 },
+    .{ .a = 0x1ffffffffffffffff, .b = 0x1ffffffffffffffff, .q = 0x1, .r = 0x0 },
+    .{ .a = 0x80000000000000000000000000000000, .b = 0x8000000000000001, .q = 0xfffffffffffffffe, .r = 0x2 },
+    .{ .a = 0x80000000000000000000000000000000, .b = 0x10000000000000000, .q = 0x8000000000000000, .r = 0x0 },
+    .{ .a = 0x7fffffffffffffff, .b = 0x7, .q = 0x1249249249249249, .r = 0x0 },
+    .{ .a = 0x3, .b = 0x80000000000000000000000000000000, .q = 0x0, .r = 0x3 },
+    .{ .a = 0x100000000, .b = 0xffffffff, .q = 0x1, .r = 0x1 },
+    .{ .a = 0x80000000000000000000000000000000, .b = 0xa, .q = 0xccccccccccccccccccccccccccccccc, .r = 0x8 },
+    .{ .a = 0xffffffffffffffff0000000000000001, .b = 0x1, .q = 0xffffffffffffffff0000000000000001, .r = 0x0 },
+    .{ .a = 0xffffffffffffffffffffffffffffffff, .b = 0x7, .q = 0x24924924924924924924924924924924, .r = 0x3 },
+    .{ .a = 0xdeadbeefcafebabe0123456789abcdef, .b = 0x100000000, .q = 0xdeadbeefcafebabe01234567, .r = 0x89abcdef },
+    .{ .a = 0x1ffffffffffffffff, .b = 0x1, .q = 0x1ffffffffffffffff, .r = 0x0 },
+    .{ .a = 0x100000000, .b = 0x80000000000000000000000000000001, .q = 0x0, .r = 0x100000000 },
+    .{ .a = 0x80000000000000000000000000000001, .b = 0x7fffffffffffffffffffffffffffffff, .q = 0x1, .r = 0x2 },
+    .{ .a = 0x0, .b = 0x8000000000000000, .q = 0x0, .r = 0x0 },
+    .{ .a = 0x7, .b = 0xdeadbeefcafebabe0123456789abcdef, .q = 0x0, .r = 0x7 },
+    .{ .a = 0x1000000000000000000000000, .b = 0xffffffffffffffffffffffffffffffff, .q = 0x0, .r = 0x1000000000000000000000000 },
+    .{ .a = 0xdeadbeefcafebabe0123456789abcdef, .b = 0x10000000000000000, .q = 0xdeadbeefcafebabe, .r = 0x123456789abcdef },
+    .{ .a = 0xfffffffffffffffffffffffffffffffe, .b = 0xdeadbeefcafebabe0123456789abcdef, .q = 0x1, .r = 0x2152411035014541fedcba987654320f },
+    .{ .a = 0x0, .b = 0xffffffffffffffff, .q = 0x0, .r = 0x0 },
+    .{ .a = 0xfffffffffffffffffffffffffffffffe, .b = 0x7fffffffffffffffffffffffffffffff, .q = 0x2, .r = 0x0 },
+    .{ .a = 0x1000000000000000000000000, .b = 0x80000000000000000000000000000001, .q = 0x0, .r = 0x1000000000000000000000000 },
+    .{ .a = 0x2, .b = 0xdeadbeefcafebabe0123456789abcdef, .q = 0x0, .r = 0x2 },
+    .{ .a = 0x8000000000000000, .b = 0x80000000000000000000000000000000, .q = 0x0, .r = 0x8000000000000000 },
+    .{ .a = 0x7fffffffffffffffffffffffffffffff, .b = 0x1000000000000000000000000, .q = 0x7fffffff, .r = 0xffffffffffffffffffffffff },
+    .{ .a = 0x8000000000000000, .b = 0x1ffffffffffffffff, .q = 0x0, .r = 0x8000000000000000 },
+    .{ .a = 0x3, .b = 0x7, .q = 0x0, .r = 0x3 },
+    .{ .a = 0x3, .b = 0xdeadbeefcafebabe0123456789abcdef, .q = 0x0, .r = 0x3 },
+    .{ .a = 0x80000000000000000000000000000000, .b = 0x1ffffffffffffffff, .q = 0x4000000000000000, .r = 0x4000000000000000 },
+    .{ .a = 0xfffffffffffffffffffffffffffffffe, .b = 0x1000000000000000000000000, .q = 0xffffffff, .r = 0xfffffffffffffffffffffffe },
+    .{ .a = 0x7, .b = 0x7fffffffffffffffffffffffffffffff, .q = 0x0, .r = 0x7 },
+    .{ .a = 0x2, .b = 0x1ffffffffffffffff, .q = 0x0, .r = 0x2 },
+    .{ .a = 0xffffffffffffffffffffffffffffffff, .b = 0xffffffffffffffff, .q = 0x10000000000000001, .r = 0x0 },
+    .{ .a = 0x7fffffffffffffff, .b = 0x8000000000000000, .q = 0x0, .r = 0x7fffffffffffffff },
+    .{ .a = 0xffffffffffffffff0000000000000001, .b = 0xffffffffffffffffffffffffffffffff, .q = 0x0, .r = 0xffffffffffffffff0000000000000001 },
+    .{ .a = 0xdeadbeefcafebabe0123456789abcdef, .b = 0xfffffffffffffffffffffffffffffffe, .q = 0x0, .r = 0xdeadbeefcafebabe0123456789abcdef },
+    .{ .a = 0x7, .b = 0x1000000000000000000000000, .q = 0x0, .r = 0x7 },
+    .{ .a = 0x1ffffffffffffffff, .b = 0x8000000000000001, .q = 0x3, .r = 0x7ffffffffffffffc },
+    .{ .a = 0x8000000000000000ffffffffffffffff, .b = 0x3, .q = 0x2aaaaaaaaaaaaaaaffffffffffffffff, .r = 0x2 },
+    .{ .a = 0x100000000, .b = 0x10000000000000000, .q = 0x0, .r = 0x100000000 },
+    .{ .a = 0x1ffffffffffffffff, .b = 0x8000000000000000ffffffffffffffff, .q = 0x0, .r = 0x1ffffffffffffffff },
+    .{ .a = 0x1, .b = 0xffffffffffffffff0000000000000001, .q = 0x0, .r = 0x1 },
+    .{ .a = 0x7, .b = 0x3, .q = 0x2, .r = 0x1 },
+    .{ .a = 0x1000000000000000000003039, .b = 0x8000000000000000ffffffffffffffff, .q = 0x0, .r = 0x1000000000000000000003039 },
+    .{ .a = 0xffffffff, .b = 0x8000000000000000, .q = 0x0, .r = 0xffffffff },
+    .{ .a = 0xa, .b = 0x1ffffffffffffffff, .q = 0x0, .r = 0xa },
+    .{ .a = 0x3, .b = 0xa, .q = 0x0, .r = 0x3 },
+    .{ .a = 0xffffffffffffffff, .b = 0x7fffffffffffffffffffffffffffffff, .q = 0x0, .r = 0xffffffffffffffff },
+    .{ .a = 0xdeadbeefcafebabe0123456789abcdef, .b = 0x1000000000000000000000000, .q = 0xdeadbeef, .r = 0xcafebabe0123456789abcdef },
+    .{ .a = 0x10000000000000000, .b = 0x10000000000000001, .q = 0x0, .r = 0x10000000000000000 },
+    .{ .a = 0x1000000000000000000003039, .b = 0x1, .q = 0x1000000000000000000003039, .r = 0x0 },
+    .{ .a = 0xffffffffffffffffffffffffffffffff, .b = 0x80000000000000008000000000000000, .q = 0x1, .r = 0x7fffffffffffffff7fffffffffffffff },
+    .{ .a = 0x7fffffffffffffffffffffffffffffff, .b = 0x40000000000000000000000000000001, .q = 0x1, .r = 0x3ffffffffffffffffffffffffffffffe },
+    .{ .a = 0xfffffffffffffffffffffffffffffffe, .b = 0xffffffffffffffff0000000000000001, .q = 0x1, .r = 0xfffffffffffffffd },
+    .{ .a = 0xffffffffffffffff0000000000000000, .b = 0xffffffffffffffff0000000000000001, .q = 0x0, .r = 0xffffffffffffffff0000000000000000 },
+    .{ .a = 0x1234567890abcdeffedcba0987654321, .b = 0x100000000ffffffffffffffff, .q = 0x12345678, .r = 0x7e777777fedcba0999999999 },
+    .{ .a = 0xfedcba9876543210fedcba9876543210, .b = 0xffffffff00000000ffffffff, .q = 0xfedcba99, .r = 0x7530eca9000000007530eca9 },
+    .{ .a = 0x80000000000000000000000000000000, .b = 0x10000000000000001, .q = 0x7fffffffffffffff, .r = 0x8000000000000001 },
+    .{ .a = 0x1ffffffffffffffff, .b = 0x1ffffffffffffffff, .q = 0x1, .r = 0x0 },
+    .{ .a = 0xffffffffffffffffffffffffffffffff, .b = 0x1ffffffffffffffff, .q = 0x8000000000000000, .r = 0x7fffffffffffffff },
+    .{ .a = 0x2fffffffffffffffe, .b = 0x1ffffffffffffffff, .q = 0x1, .r = 0xffffffffffffffff },
+    .{ .a = 0x1, .b = 0x1, .q = 0x1, .r = 0x0 },
+    .{ .a = 0x1, .b = 0xd2114, .q = 0x0, .r = 0x1 },
+    .{ .a = 0x1, .b = 0xc4c81df1, .q = 0x0, .r = 0x1 },
+    .{ .a = 0x1, .b = 0x5c5f18bca6ec67a0, .q = 0x0, .r = 0x1 },
+    .{ .a = 0x1, .b = 0xece95c62cdf18e7c, .q = 0x0, .r = 0x1 },
+    .{ .a = 0x1, .b = 0x1a6a5e832aba6c5d8, .q = 0x0, .r = 0x1 },
+    .{ .a = 0x1, .b = 0x32611a8328eb9cc2b4f5960, .q = 0x0, .r = 0x1 },
+    .{ .a = 0x1, .b = 0xd008c84d4e10cb55aa83edf29f3ec9, .q = 0x0, .r = 0x1 },
+    .{ .a = 0x1, .b = 0x624cd06ec61eb123812dae54fc10a29c, .q = 0x0, .r = 0x1 },
+    .{ .a = 0x1, .b = 0xaec410e5b08c013ad9d19a4e19aff2c3, .q = 0x0, .r = 0x1 },
+    .{ .a = 0xc7846, .b = 0x1, .q = 0xc7846, .r = 0x0 },
+    .{ .a = 0xbada5, .b = 0xfbac6, .q = 0x0, .r = 0xbada5 },
+    .{ .a = 0xf10cf, .b = 0xaa9f32d1, .q = 0x0, .r = 0xf10cf },
+    .{ .a = 0x91f28, .b = 0x5c125902899c5937, .q = 0x0, .r = 0x91f28 },
+    .{ .a = 0xf4524, .b = 0xf89598df44e03b5d, .q = 0x0, .r = 0xf4524 },
+    .{ .a = 0xfe74d, .b = 0x1d18447d6cfc74223, .q = 0x0, .r = 0xfe74d },
+    .{ .a = 0xed2aa, .b = 0x3857f99b3ce23957763f5a8, .q = 0x0, .r = 0xed2aa },
+    .{ .a = 0xab090, .b = 0xa3a34be2a64827768766273cd5bd22, .q = 0x0, .r = 0xab090 },
+    .{ .a = 0x8411d, .b = 0x6dc63401a758409db756d883cd85059e, .q = 0x0, .r = 0x8411d },
+    .{ .a = 0x81abd, .b = 0x83f657ab0f813b2b1c494e928bb8b252, .q = 0x0, .r = 0x81abd },
+    .{ .a = 0xdc1f41dd, .b = 0x1, .q = 0xdc1f41dd, .r = 0x0 },
+    .{ .a = 0x9d63de52, .b = 0x91e65, .q = 0x1142, .r = 0x55348 },
+    .{ .a = 0xa5c5e2d1, .b = 0x9a163f82, .q = 0x1, .r = 0xbafa34f },
+    .{ .a = 0xac3debba, .b = 0x56a28dcb0d6712dc, .q = 0x0, .r = 0xac3debba },
+    .{ .a = 0xda212a0c, .b = 0xffe8d28d7bc40bb6, .q = 0x0, .r = 0xda212a0c },
+    .{ .a = 0x8b4c8afd, .b = 0x1649c1fcbb866f780, .q = 0x0, .r = 0x8b4c8afd },
+    .{ .a = 0x823a66f6, .b = 0x36f649c5398a2e654b7b3d2, .q = 0x0, .r = 0x823a66f6 },
+    .{ .a = 0x9b08e3ea, .b = 0xd0ce1df874e8c5bfbe9a2a899de96a, .q = 0x0, .r = 0x9b08e3ea },
+    .{ .a = 0xe75369e6, .b = 0x5262babab735a9cd4dcfaea9c87e04f1, .q = 0x0, .r = 0xe75369e6 },
+    .{ .a = 0xfa04d1dd, .b = 0xe51451c869484e66475ec367075b3688, .q = 0x0, .r = 0xfa04d1dd },
+    .{ .a = 0x41f76eead168042f, .b = 0x1, .q = 0x41f76eead168042f, .r = 0x0 },
+    .{ .a = 0x69c70d43f33c6262, .b = 0xf84a4, .q = 0x6d0feabbfe2, .r = 0x6ed9a },
+    .{ .a = 0x401ccf5863f5f9a1, .b = 0x8a75561e, .q = 0x768a296a, .r = 0x4698335 },
+    .{ .a = 0x7c295c4ee9d703e7, .b = 0x5718942aabadfbe4, .q = 0x1, .r = 0x2510c8243e290803 },
+    .{ .a = 0x681703d256740295, .b = 0xa03de2e84f77f63c, .q = 0x0, .r = 0x681703d256740295 },
+    .{ .a = 0x717c12957592e41e, .b = 0x187bd37341497b7d3, .q = 0x0, .r = 0x717c12957592e41e },
+    .{ .a = 0x7685997db190d392, .b = 0x3d4ae01c65f54c1338f3dd6, .q = 0x0, .r = 0x7685997db190d392 },
+    .{ .a = 0x7b074910f161f44c, .b = 0x95b22ac86106ff2815b7520b166eea, .q = 0x0, .r = 0x7b074910f161f44c },
+    .{ .a = 0x723e2c7bdbcba837, .b = 0x424e7334542b61f5ad1c27109c6e1bf8, .q = 0x0, .r = 0x723e2c7bdbcba837 },
+    .{ .a = 0x6cc84ba077744b0b, .b = 0xc494ef77e7929c8a7f4b3a24e5767aad, .q = 0x0, .r = 0x6cc84ba077744b0b },
+    .{ .a = 0xe611af3766de4c85, .b = 0x1, .q = 0xe611af3766de4c85, .r = 0x0 },
+    .{ .a = 0x9a4ac06cadffb0ac, .b = 0xa855b, .q = 0xeaa4e51d51e, .r = 0x45902 },
+    .{ .a = 0xd82962a328b06eb4, .b = 0x9424667e, .q = 0x1758ad92f, .r = 0x4534cf92 },
+    .{ .a = 0xfabe64973df129fa, .b = 0x6f8c1bd22105cddf, .q = 0x2, .r = 0x1ba62cf2fbe58e3c },
+    .{ .a = 0xcfef74c2f0d5d672, .b = 0x8cfcfaf11f53dbfb, .q = 0x1, .r = 0x42f279d1d181fa77 },
+    .{ .a = 0xfc3d0c61dd9db903, .b = 0x1e4e9640d75580eca, .q = 0x0, .r = 0xfc3d0c61dd9db903 },
+    .{ .a = 0xba612e96e16fe776, .b = 0x31f12f4178f1bcc97da7dc7, .q = 0x0, .r = 0xba612e96e16fe776 },
+    .{ .a = 0xa590a41cb0ebf01e, .b = 0xe6c4d8b7b447ec5ef9ea7f8c8c9f9d, .q = 0x0, .r = 0xa590a41cb0ebf01e },
+    .{ .a = 0xedeb40657d13e2e5, .b = 0x7615cce703e67f365722703ee5d5c72b, .q = 0x0, .r = 0xedeb40657d13e2e5 },
+    .{ .a = 0xb383ac39b1684389, .b = 0xecf1a8e6cc94715b635aa4a2035e1283, .q = 0x0, .r = 0xb383ac39b1684389 },
+    .{ .a = 0x1192d70e028e935b8, .b = 0x1, .q = 0x1192d70e028e935b8, .r = 0x0 },
+    .{ .a = 0x1853ff789171098f2, .b = 0xcabe9, .q = 0x1eb7eddab5a3, .r = 0x96697 },
+    .{ .a = 0x12de65b26685a6b0b, .b = 0x95a40861, .q = 0x2047ab57e, .r = 0x4577b64d },
+    .{ .a = 0x1f255f279fbbfbfc1, .b = 0x50e74027a901474b, .q = 0x6, .r = 0xcea718c05b813ff },
+    .{ .a = 0x1503fb4ab33e90bae, .b = 0xb116c5c6a02afafb, .q = 0x1, .r = 0x9f28eee493be10b3 },
+    .{ .a = 0x109e5bc9876c5d228, .b = 0x101829cf634a08102, .q = 0x1, .r = 0x8631fa242255126 },
+    .{ .a = 0x13a81eb88551bdf63, .b = 0x2e64639c17aacee6ca94057, .q = 0x0, .r = 0x13a81eb88551bdf63 },
+    .{ .a = 0x1f8d2e6a1cc70be61, .b = 0xa8c6a94858fcb431c7703752b710f1, .q = 0x0, .r = 0x1f8d2e6a1cc70be61 },
+    .{ .a = 0x1bff338a303bf3df2, .b = 0x6bb1ba28d18bd0dd73e0c6912c8a03c8, .q = 0x0, .r = 0x1bff338a303bf3df2 },
+    .{ .a = 0x11c4f6a48669f7c4e, .b = 0xa92cc5edcd132de89634c9280be15382, .q = 0x0, .r = 0x11c4f6a48669f7c4e },
+    .{ .a = 0x31772c5ec1cd3c8d5626392, .b = 0x1, .q = 0x31772c5ec1cd3c8d5626392, .r = 0x0 },
+    .{ .a = 0x3ceb6171c3212bd57ffe03e, .b = 0xd31f9, .q = 0x49de5c2b198ef67866, .r = 0xb3f08 },
+    .{ .a = 0x315f782bf659bec643f8e25, .b = 0xa799caf8, .q = 0x4b6a0627319b263, .r = 0x6a6da03d },
+    .{ .a = 0x35d9f641eba48cfb6e41184, .b = 0x6756b0727ea3f3f5, .q = 0x8567dbc, .r = 0xc7d22310c104898 },
+    .{ .a = 0x341572cc360535f419e7614, .b = 0xef9cecbaddec3ef4, .q = 0x37a550f, .r = 0x9cece169f397c1c8 },
+    .{ .a = 0x3e1fb66b46cd6bbd3881e15, .b = 0x16359b46175a09244, .q = 0x2cc1489, .r = 0x106beb44a3efc87b1 },
+    .{ .a = 0x29a35a0b0faffd62704904b, .b = 0x34266ac8d804d181ff71176, .q = 0x0, .r = 0x29a35a0b0faffd62704904b },
+    .{ .a = 0x3f34b4d93c05ab1b3fae154, .b = 0xdf1ef72e193565a55e19efa9326495, .q = 0x0, .r = 0x3f34b4d93c05ab1b3fae154 },
+    .{ .a = 0x2cba14d8fd7d71b0010c11d, .b = 0x6c3429b279fc0d6f93095c12fa0b6600, .q = 0x0, .r = 0x2cba14d8fd7d71b0010c11d },
+    .{ .a = 0x26a79ca1d8fe08a21647e36, .b = 0x8aa457d470bc96e227a8e8bfa832e043, .q = 0x0, .r = 0x26a79ca1d8fe08a21647e36 },
+    .{ .a = 0x9789fc4914a7301751234216851515, .b = 0x1, .q = 0x9789fc4914a7301751234216851515, .r = 0x0 },
+    .{ .a = 0xabadb33d8145e16f9eb4b0d1e547b1, .b = 0xc28ac, .q = 0xe1e9e7df1e798d4504aeb7964, .r = 0x81881 },
+    .{ .a = 0xacfdf9156955558715879824b5e0c4, .b = 0x95a298e5, .q = 0x127f5aefe5fade6721b60dc, .r = 0x797d9bf8 },
+    .{ .a = 0xf9ce108f817a40aa424176122a6bfc, .b = 0x501dbade708a1a58, .q = 0x31e3791ece1b05a, .r = 0x39e394614828a90c },
+    .{ .a = 0x850ba1b5cc52aae3e996497f611e55, .b = 0xd8e2dcadd4e0ed42, .q = 0x9d0a08dd4aa3f0, .r = 0x4fec50e0265daa75 },
+    .{ .a = 0xd6ea6955f181b3d3b340ed309b05bf, .b = 0x1d0f6e94e8dcc11a5, .q = 0x765404d5409393, .r = 0x10f4c851ee40b2500 },
+    .{ .a = 0xd55e21aee1c20a59f156ccedddc828, .b = 0x32db218cbfc3f5338987d92, .q = 0x4320e22f, .r = 0x1c7a74d848342a202c3d65a },
+    .{ .a = 0xbe7f767c3fa9a54a2edf8bb321952f, .b = 0x9431002569c66d6d1c1ca477d9ea78, .q = 0x1, .r = 0x2a4e7656d5e337dd12c2e73b47aab7 },
+    .{ .a = 0xbb23db0260c93fa153846cfb1d0caa, .b = 0x6e3edba70466c62a3a592197aaca1473, .q = 0x0, .r = 0xbb23db0260c93fa153846cfb1d0caa },
+    .{ .a = 0xde151f7ab1be353d094d30f3c87671, .b = 0xb9865739b2a87b757ee6562886d3b039, .q = 0x0, .r = 0xde151f7ab1be353d094d30f3c87671 },
+    .{ .a = 0x5d40c11d61a7f42b9b43f62d54c1eb5d, .b = 0x1, .q = 0x5d40c11d61a7f42b9b43f62d54c1eb5d, .r = 0x0 },
+    .{ .a = 0x637c1db12f5238b4a77782df6cb6a035, .b = 0x868d4, .q = 0xbd47fba752a0408b8a753c891ea, .r = 0x6ba6d },
+    .{ .a = 0x5b8b23d3b382cc066214cbe4518edfb7, .b = 0xc7bb5626, .q = 0x755542f93526fe51d836d1c5, .r = 0x710c8e79 },
+    .{ .a = 0x472653ffdb11c70802bfe1e5152e242a, .b = 0x5924b9c810ff2cb8, .q = 0xcc5375e12c6fafc1, .r = 0x13066e65d173a572 },
+    .{ .a = 0x53da797135f5b88720c4132493ea9fe5, .b = 0x84b8d1655e9b0f20, .q = 0xa1bd7df62a028d11, .r = 0x56d5ffdc8609fec5 },
+    .{ .a = 0x7019aecca50316a5ef5879cb63b213a1, .b = 0x156e1f6db3f39cac8, .q = 0x53b201fa2429936d, .r = 0x316690dae9de479 },
+    .{ .a = 0x4ccb4934c6f2441387e63752ae10a694, .b = 0x274713edb4537969836bd1c, .q = 0x1f4855d919, .r = 0xa8ec3833944cd6c01f72d8 },
+    .{ .a = 0x6f7c31ac2cfc2d08288815a02e8e9ede, .b = 0xb1a321bddedc2e79be765f85d4bc6a, .q = 0xa0, .r = 0x763c9581b28ffc117e19ec8998dc9e },
+    .{ .a = 0x618691155a2aff0934e2872e08506296, .b = 0x4e2fff0b631f7fdf33700015f2741096, .q = 0x1, .r = 0x13569209f70b7f2a0172871815dc5200 },
+    .{ .a = 0x5bda77ca16f6b914a200fae35a19f40b, .b = 0x98d40ad0773909cae37472e115e4a139, .q = 0x0, .r = 0x5bda77ca16f6b914a200fae35a19f40b },
+    .{ .a = 0xb893dda5644a7c63dad97adc293819c4, .b = 0x1, .q = 0xb893dda5644a7c63dad97adc293819c4, .r = 0x0 },
+    .{ .a = 0xf7419d292281bc8f9b4f89d218f3387f, .b = 0xb615c, .q = 0x15ba0768b577203b0f09104ec354, .r = 0x6324f },
+    .{ .a = 0xc1a4725bc42cef559fdb3b24ff407778, .b = 0xa8c05fea, .q = 0x125c295e0f6cfc37d6b2ea5b4, .r = 0x501f34f0 },
+    .{ .a = 0x8cf064d3ceee66e1016406e79fbb95d1, .b = 0x64b1d691231b5039, .q = 0x16650967e1260d16d, .r = 0x36573582493be48c },
+    .{ .a = 0xcca33bf89414a46d4e0cf640c9839b9f, .b = 0xad27faa4a6ca2497, .q = 0x12e8b1414e284e051, .r = 0x1e4e79e2f7ade7d8 },
+    .{ .a = 0xcc648bf76a1c8270f7113fc39c1ce774, .b = 0x1ac536f3bb5eec53f, .q = 0x7a291c722abfc094, .r = 0x3b04853bda229f08 },
+    .{ .a = 0xe0850fcae1f0db82500dfefb569a988f, .b = 0x39e38675f4e0f0cff23ba14, .q = 0x3e0e34fa0c, .r = 0x253fdc40e73c0ef9926579f },
+    .{ .a = 0xf70e6fd1b8e5eea8817de53f63d78a60, .b = 0x818ff6a90a6000d1c89a5ebb6451f5, .q = 0x1e8, .r = 0x14019f7d1eed189b17a0aa2c9b4f58 },
+    .{ .a = 0x85f5c3204f091078acd50b9b14ed6f98, .b = 0x7e5f39d5e9965e08fae608bd43ee832b, .q = 0x1, .r = 0x796894a6572b26fb1ef02ddd0feec6d },
+    .{ .a = 0xebb475a7ca1c9989cd1c28e552373f48, .b = 0xcfa66c5bf9ef0b7000e26d41d4e51f1e, .q = 0x1, .r = 0x1c0e094bd02d8e19cc39bba37d52202a },
+};
+
+/// Property check on pseudo-random operands of every size: `r < b` and `(a / b) * b + r == a`.
+fn props(i: u32, s: u64) void {
+    if (i == 0) return;
+    const a = big(shaped(s));
+    const b = big(shaped(s +% 3));
+    if (b != 0) {
+        const r = a % b;
+        if (r >= b) @panic("remainder is not below the divisor");
+        if ((a / b) *% b +% r != a) @panic("q * b + r != a");
+    }
+    tail return props(i - 1, s +% 8);
+}
+
+pub fn main() void {
+    for (cases, 0..) |c, i| {
+        const a = big(c.a);
+        const b = big(c.b);
+        if (a % b != c.r) fail(i, "remainder is wrong");
+    }
+    props(3000, 1);
+    std.debug.writeStdout("umodti3-ok\n");
+}

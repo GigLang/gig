@@ -1,22 +1,201 @@
 //! compiler_rt: integer operations.
+//!
+//! The compiler lowers 128-bit `/` and `%` (and `@divTrunc`, `@mod`, ... on top of them) to calls of
+//! `__udivti3`, `__umodti3`, `__divti3` and `__modti3`. Everything else the compiler needs for integers is
+//! native on x86_64 and aarch64. The remaining exports are the libgcc/compiler-rt ABI that C code compiled by
+//! other compilers may call.
+
+const builtin = @import("builtin");
 
 comptime {
     unsafe {
         @export(&udivti3, .{ .name = "__udivti3", .linkage = .strong });
+        @export(&umodti3, .{ .name = "__umodti3", .linkage = .strong });
+        @export(&divti3, .{ .name = "__divti3", .linkage = .strong });
+        @export(&modti3, .{ .name = "__modti3", .linkage = .strong });
+        @export(&udivmodti4, .{ .name = "__udivmodti4", .linkage = .strong });
+        @export(&divmodti4, .{ .name = "__divmodti4", .linkage = .strong });
     }
 }
 
-/// Unsigned 128-bit division: restoring shift-subtract, one bit per step (a baseline, not a fast path).
+// ---- unsigned 128-bit division ---------------------------------------------------------------------------
+//
+// Gig has no `var`, so the algorithm is straight-line code over `const`s plus one tiny recursion (`quotCorrect`).
+//
+// * both operands fit in 64 bits: the CPU's own 64-bit divide;
+// * the divisor fits in 64 bits: one or two 128-by-64 steps (`divWide`);
+// * otherwise the quotient fits in 64 bits (Knuth, TAOCP vol. 2, 4.3.1): normalize the divisor, estimate the
+//   quotient with one `divWide`, and correct the estimate (it is at most one too large).
+
+/// A quotient and a remainder.
+const QR = struct { q: u128, r: u128 };
+
+/// A 64-bit quotient and remainder.
+const QR64 = struct { q: u64, r: u64 };
+
+fn lo64(x: u128) u64 {
+    return @truncate(x);
+}
+
+fn hi64(x: u128) u64 {
+    return @truncate(x >> 64);
+}
+
+fn join64(hi: u64, lo: u64) u128 {
+    return (@as(u128, hi) << 64) | @as(u128, lo);
+}
+
+fn udivmod(a: u128, b: u128) QR {
+    if (b > a) return .{ .q = 0, .r = a };
+    const a_hi = hi64(a);
+    const a_lo = lo64(a);
+    const b_hi = hi64(b);
+    const b_lo = lo64(b);
+    if (b_hi == 0) {
+        if (a_hi == 0) {
+            // Both fit in 64 bits: the hardware divide (a zero divisor traps or panics here, as it must).
+            const q = a_lo / b_lo;
+            return .{ .q = q, .r = a_lo -% q *% b_lo };
+        }
+        if (a_hi < b_lo) {
+            // The quotient fits in 64 bits.
+            const d = divWide(a_hi, a_lo, b_lo);
+            return .{ .q = d.q, .r = d.r };
+        }
+        // Divide the high word first; after that the remainder of it is below the divisor.
+        const q_hi = a_hi / b_lo;
+        const r_hi = a_hi -% q_hi *% b_lo;
+        const d = divWide(r_hi, a_lo, b_lo);
+        return .{ .q = join64(q_hi, d.q), .r = d.r };
+    }
+    // b >= 2^64, so the quotient fits in 64 bits.
+    const s: u6 = @intCast(@clz(b_hi));
+    if (s == 0) {
+        // b >= 2^127 and a >= b, so a / b is exactly 1.
+        return .{ .q = 1, .r = a - b };
+    }
+    const sr: u6 = @intCast(64 - @as(u7, s));
+    const bn_hi: u64 = (b_hi << s) | (b_lo >> sr);
+    const a2: u64 = a_hi >> sr;
+    const a1: u64 = (a_hi << s) | (a_lo >> sr);
+    // `a2 < bn_hi` holds (a2 < 2^s and bn_hi >= 2^63), so the estimate is defined; it is the true quotient or one more.
+    const q_hat = divWide(a2, a1, bn_hi).q;
+    // q_hat * b is below 2^192: `top` holds its bits above the low 128, `prod` the low 128.
+    const p_lo = @as(u128, q_hat) *% @as(u128, b_lo);
+    const p_hi = @as(u128, q_hat) *% @as(u128, b_hi);
+    const carry = (@as(u128, lo64(p_hi)) + @as(u128, hi64(p_lo))) >> 64;
+    const top = @as(u128, hi64(p_hi)) + carry;
+    const prod = p_lo +% (p_hi << 64);
+    if (top != 0 or prod > a) {
+        // One too large: the true product (q_hat - 1) * b is at most `a`, so wrapping arithmetic is exact.
+        return .{ .q = @as(u128, q_hat - 1), .r = a -% (prod -% b) };
+    }
+    return .{ .q = @as(u128, q_hat), .r = a - prod };
+}
+
+/// `(hi:lo) / v` and `(hi:lo) % v` for `hi < v`: the quotient fits in 64 bits.
+fn divWide(hi: u64, lo: u64, v: u64) QR64 {
+    if (builtin.cpu.arch == .x86_64) {
+        // One `divq`: rdx:rax / v -> rax, remainder in rdx. The remainder is recomputed from the quotient, since
+        // it is below `v` and so equal to the low word of `(hi:lo) - q * v`.
+        const q: u64 = unsafe blk: {
+            break :blk asm volatile ("divq %[v]"
+                : [q] "={rax}" (-> u64),
+                : [v] "r" (v),
+                  [lo] "{rax}" (lo),
+                  [hi] "{rdx}" (hi),
+                : .{ .rdx = true, .cc = true });
+        };
+        return .{ .q = q, .r = lo -% q *% v };
+    }
+    return divWideGeneric(hi, lo, v);
+}
+
+/// `divWide` with 64-bit operations only (Hacker's Delight `divlu`): for targets without a 128/64 divide.
+fn divWideGeneric(hi: u64, lo: u64, v_in: u64) QR64 {
+    const base: u64 = @as(u64, 1) << 32;
+    const s: u6 = @intCast(@clz(v_in));
+    const v = v_in << s;
+    // Normalize the dividend by the same shift (a shift by 64 - s would be undefined for s == 0).
+    const un64: u64 = if (s > 0) (hi << s) | (lo >> @as(u6, @intCast(64 - @as(u7, s)))) else hi;
+    const un10: u64 = lo << s;
+    const vn1 = v >> 32;
+    const vn0 = v & 0xFFFFFFFF;
+    const un1 = un10 >> 32;
+    const un0 = un10 & 0xFFFFFFFF;
+
+    const q1_est = un64 / vn1;
+    const q1 = quotCorrect(q1_est, un64 -% q1_est *% vn1, vn1, vn0, un1, 2, base);
+    const un21 = un64 *% base +% un1 -% q1 *% v;
+
+    const q0_est = un21 / vn1;
+    const q0 = quotCorrect(q0_est, un21 -% q0_est *% vn1, vn1, vn0, un0, 2, base);
+    return .{ .q = q1 *% base +% q0, .r = (un21 *% base +% un0 -% q0 *% v) >> s };
+}
+
+/// Knuth's correction of a quotient digit estimate (at most two decrements).
+fn quotCorrect(q: u64, rhat: u64, vn1: u64, vn0: u64, un: u64, rounds: u32, base: u64) u64 {
+    if (rounds == 0) return q;
+    if (q >= base or q * vn0 > rhat * base + un) {
+        const rhat2 = rhat + vn1;
+        if (rhat2 >= base) return q - 1;
+        tail return quotCorrect(q - 1, rhat2, vn1, vn0, un, rounds - 1, base);
+    }
+    return q;
+}
+
+// ---- signed 128-bit division -----------------------------------------------------------------------------
+
+/// Absolute value as an unsigned number (`minInt` maps to 2^127).
+fn absu(x: i128) u128 {
+    const s = x >> 127;
+    return @bitCast((x ^ s) -% s);
+}
+
+/// Truncating signed division and remainder: the quotient is negative when the signs differ, the remainder
+/// has the sign of the dividend. `minInt / -1` wraps to `minInt`, remainder 0.
+fn sdivmod(a: i128, b: i128) struct { q: i128, r: i128 } {
+    const sa = a >> 127;
+    const sb = b >> 127;
+    const d = udivmod(absu(a), absu(b));
+    const sq = sa ^ sb;
+    const q: i128 = (@as(i128, @bitCast(d.q)) ^ sq) -% sq;
+    const r: i128 = (@as(i128, @bitCast(d.r)) ^ sa) -% sa;
+    return .{ .q = q, .r = r };
+}
+
+// ---- exports ---------------------------------------------------------------------------------------------
+
 fn udivti3(a: u128, b: u128) callconv(.c) u128 {
-    return udivStep(a, b, 0, 0, 128);
+    return udivmod(a, b).q;
 }
 
-fn udivStep(a: u128, b: u128, quotient: u128, remainder: u128, bits_left: u32) u128 {
-    if (bits_left == 0) return quotient;
-    const i: u7 = @intCast(bits_left - 1);
-    const shifted = (remainder << 1) | ((a >> i) & 1);
-    if (shifted >= b) {
-        tail return udivStep(a, b, quotient | (@as(u128, 1) << i), shifted - b, bits_left - 1);
+fn umodti3(a: u128, b: u128) callconv(.c) u128 {
+    return udivmod(a, b).r;
+}
+
+fn divti3(a: i128, b: i128) callconv(.c) i128 {
+    return sdivmod(a, b).q;
+}
+
+fn modti3(a: i128, b: i128) callconv(.c) i128 {
+    return sdivmod(a, b).r;
+}
+
+/// Returns `a / b` and stores `a % b` in `*rem` when `rem` is not null.
+fn udivmodti4(a: u128, b: u128, rem: ?*raw u128) callconv(.c) u128 {
+    const d = udivmod(a, b);
+    if (rem) |p| unsafe {
+        p.* = d.r;
+    };
+    return d.q;
+}
+
+/// Returns `a / b` (truncated) and stores `a % b` in `*rem`.
+fn divmodti4(a: i128, b: i128, rem: *raw i128) callconv(.c) i128 {
+    const d = sdivmod(a, b);
+    unsafe {
+        rem.* = d.r;
     }
-    tail return udivStep(a, b, quotient, shifted, bits_left - 1);
+    return d.q;
 }
