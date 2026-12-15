@@ -1,0 +1,242 @@
+//! Time: units, the calendar (`epoch`), reading the clocks, sleeping, and measuring elapsed time.
+//!
+//! Zig 0.17's `std.time` only has the unit constants and `epoch`; the clocks and `sleep` moved to `std.Io`.
+//! This module keeps the shape of the earlier `std.time` (`timestamp`, `nanoTimestamp`, `sleep`, `Instant`,
+//! `Timer`) on top of `std.posix`, since `std.Io` has no clock yet. Linux only.
+//!
+//! Deviations from Zig: `Timer` and `Instant` are plain values. Zig's `Timer.lap` and `Timer.reset` update
+//! the timer in place; here they return the new timer (`lap` together with the time that passed).
+
+const std = @import("std.gig");
+const builtin = @import("builtin");
+const posix = std.posix;
+const math = std.math;
+const testing = std.testing;
+
+pub const epoch = @import("time/epoch.gig");
+
+// Divisions of a nanosecond.
+pub const ns_per_us = 1000;
+pub const ns_per_ms = 1000 * ns_per_us;
+pub const ns_per_s = 1000 * ns_per_ms;
+pub const ns_per_min = 60 * ns_per_s;
+pub const ns_per_hour = 60 * ns_per_min;
+pub const ns_per_day = 24 * ns_per_hour;
+pub const ns_per_week = 7 * ns_per_day;
+
+// Divisions of a microsecond.
+pub const us_per_ms = 1000;
+pub const us_per_s = 1000 * us_per_ms;
+pub const us_per_min = 60 * us_per_s;
+pub const us_per_hour = 60 * us_per_min;
+pub const us_per_day = 24 * us_per_hour;
+pub const us_per_week = 7 * us_per_day;
+
+// Divisions of a millisecond.
+pub const ms_per_s = 1000;
+pub const ms_per_min = 60 * ms_per_s;
+pub const ms_per_hour = 60 * ms_per_min;
+pub const ms_per_day = 24 * ms_per_hour;
+pub const ms_per_week = 7 * ms_per_day;
+
+// Divisions of a second.
+pub const s_per_min = 60;
+pub const s_per_hour = s_per_min * 60;
+pub const s_per_day = s_per_hour * 24;
+pub const s_per_week = s_per_day * 7;
+
+/// Spurious wakeups are possible and no precision of timing is guaranteed: this can return early after a
+/// signal; it sleeps again for what is left, so it returns after at least `nanoseconds`.
+pub fn sleep(nanoseconds: u64) void {
+    posix.nanosleep(nanoseconds / ns_per_s, nanoseconds % ns_per_s);
+}
+
+/// The real-time clock. If the clock cannot be read, this is `{ .sec = 0, .nsec = 0 }`.
+fn realtime() posix.timespec {
+    return posix.clock_gettime(.REALTIME) catch .{ .sec = 0, .nsec = 0 };
+}
+
+/// Get a calendar timestamp, in seconds, relative to UTC 1970-01-01.
+/// Precision of timing depends on the hardware and operating system.
+/// The return value is signed because it is possible to have a date that is before the epoch.
+/// See `posix.clock_gettime` for a related function that also can return an error.
+pub fn timestamp() i64 {
+    return realtime().sec;
+}
+
+/// Get a calendar timestamp, in milliseconds, relative to UTC 1970-01-01.
+/// Precision of timing depends on the hardware and operating system.
+/// The return value is signed because it is possible to have a date that is before the epoch.
+pub fn milliTimestamp() i64 {
+    const ts = realtime();
+    return ts.sec * ms_per_s + @divFloor(ts.nsec, ns_per_ms);
+}
+
+/// Get a calendar timestamp, in microseconds, relative to UTC 1970-01-01.
+/// Precision of timing depends on the hardware and operating system.
+/// The return value is signed because it is possible to have a date that is before the epoch.
+pub fn microTimestamp() i64 {
+    const ts = realtime();
+    return ts.sec * us_per_s + @divFloor(ts.nsec, ns_per_us);
+}
+
+/// Get a calendar timestamp, in nanoseconds, relative to UTC 1970-01-01.
+/// Precision of timing depends on the hardware and operating system.
+/// On Linux the nanosecond count of a `timespec` is below 10^9, so a 128-bit result is exact.
+pub fn nanoTimestamp() i128 {
+    const ts = realtime();
+    return @as(i128, ts.sec) * ns_per_s + ts.nsec;
+}
+
+/// A monotonic instant in time: it does not jump when the wall clock is set, and (on Linux) it keeps ticking
+/// while the machine is suspended (`CLOCK_BOOTTIME`).
+pub const Instant = struct {
+    timestamp: posix.timespec,
+
+    /// The time that has passed from the start of the clock; only meaningful in differences.
+    pub fn now() error{Unsupported}!Instant {
+        const ts = posix.clock_gettime(.BOOTTIME) catch return error.Unsupported;
+        return .{ .timestamp = ts };
+    }
+
+    /// Quickly compares two instances: `.lt` when `self` is before `other`.
+    pub fn order(self: Instant, other: Instant) math.Order {
+        if (self.timestamp.sec != other.timestamp.sec) return math.order(self.timestamp.sec, other.timestamp.sec);
+        return math.order(self.timestamp.nsec, other.timestamp.nsec);
+    }
+
+    /// Returns elapsed time in nanoseconds since the `earlier` `Instant`.
+    /// This assumes that the `earlier` `Instant` represents a moment in time before or equal to `self`.
+    /// This also assumes that the time that has passed between both `Instant`s fits into a `u64` (about 584
+    /// years of nanoseconds). Otherwise it is `0`: use `order` to tell the two apart.
+    pub fn since(self: Instant, earlier: Instant) u64 {
+        if (self.order(earlier) == .lt) return 0;
+        const seconds: u64 = @intCast(self.timestamp.sec - earlier.timestamp.sec);
+        const elapsed: i64 = @as(i64, @intCast(seconds * ns_per_s)) + (self.timestamp.nsec - earlier.timestamp.nsec);
+        return @intCast(elapsed);
+    }
+};
+
+/// A stopwatch: starts when made, and reports the time that has passed. Uses `Instant`, so it is monotonic
+/// and counts the time the machine is suspended.
+///
+/// ```
+/// const timer = try std.time.Timer.start();
+/// ... work ...
+/// const ns = timer.read();
+/// ```
+pub const Timer = struct {
+    started: Instant,
+    previous: Instant,
+
+    pub const Error = error{TimerUnsupported};
+
+    /// Initialize the timer by querying for a supported clock. Returns `error.TimerUnsupported` when such a
+    /// clock is unavailable.
+    pub fn start() Error!Timer {
+        const current = Instant.now() catch return error.TimerUnsupported;
+        return .{ .started = current, .previous = current };
+    }
+
+    /// Reads the timer value since start or the last `reset`, in nanoseconds.
+    pub fn read(self: Timer) u64 {
+        const current = Instant.now() catch return 0;
+        return current.since(self.started);
+    }
+
+    /// Resets the timer value to 0/now.
+    pub fn reset(self: Timer) Timer {
+        const current = Instant.now() catch return self;
+        return .{ .started = current, .previous = current };
+    }
+
+    /// What `lap` returns: the time that passed and the timer to go on with.
+    pub const Lap = struct {
+        /// Nanoseconds since the previous lap (or `start`).
+        ns: u64,
+        timer: Timer,
+    };
+
+    /// Returns the time since the last `lap` (or `start`), in nanoseconds, and the timer that counts the next
+    /// lap from now. `read` is not affected.
+    pub fn lap(self: Timer) Lap {
+        const current = Instant.now() catch return .{ .ns = 0, .timer = self };
+        return .{
+            .ns = current.since(self.previous),
+            .timer = .{ .started = self.started, .previous = current },
+        };
+    }
+};
+
+test {
+    _ = epoch;
+}
+
+test "unit constants" {
+    try testing.expectEqual(1_000_000_000, ns_per_s);
+    try testing.expectEqual(86_400 * 1_000_000_000, ns_per_day);
+    try testing.expectEqual(7 * 86_400, s_per_week);
+    try testing.expectEqual(60 * 60 * 1000, ms_per_hour);
+    try testing.expectEqual(1_000_000 * 60, us_per_min);
+}
+
+test "timestamps agree with each other and are after 2020" {
+    const s = timestamp();
+    const ms = milliTimestamp();
+    const us = microTimestamp();
+    const ns = nanoTimestamp();
+    try testing.expect(s > 1_577_836_800);
+    // They were read a moment apart, so they agree to within a few seconds.
+    try testing.expect(@divFloor(ms, ms_per_s) - s < 5 and @divFloor(ms, ms_per_s) >= s);
+    try testing.expect(@divFloor(us, us_per_s) - s < 5 and @divFloor(us, us_per_s) >= s);
+    try testing.expect(ns >= @as(i128, s) * ns_per_s and ns < @as(i128, s + 5) * ns_per_s);
+    try testing.expect(ns > @as(i128, 1_577_836_800) * ns_per_s);
+}
+
+test "sleep sleeps at least that long" {
+    const before = try Instant.now();
+    sleep(15 * ns_per_ms);
+    const after = try Instant.now();
+    try testing.expect(after.since(before) >= 15 * ns_per_ms);
+    // and not absurdly longer
+    try testing.expect(after.since(before) < 5 * ns_per_s);
+    sleep(0);
+}
+
+test "Instant: order and since" {
+    const a = try Instant.now();
+    const b = try Instant.now();
+    try testing.expect(a.order(b) != .gt);
+    try testing.expect(a.order(a) == .eq);
+    try testing.expect(b.since(a) < ns_per_s);
+    // `since` an instant that is in the future is zero.
+    const later: Instant = .{ .timestamp = .{ .sec = a.timestamp.sec + 10, .nsec = 5 } };
+    try testing.expect(a.order(later) == .lt);
+    try testing.expect(later.order(a) == .gt);
+    try testing.expectEqual(@as(u64, 0), a.since(later));
+    try testing.expectEqual(@as(u64, @intCast(10 * ns_per_s + 5 - a.timestamp.nsec)), later.since(a));
+}
+
+test "Instant.since across a second boundary" {
+    const a: Instant = .{ .timestamp = .{ .sec = 5, .nsec = 900_000_000 } };
+    const b: Instant = .{ .timestamp = .{ .sec = 6, .nsec = 100_000_000 } };
+    try testing.expectEqual(@as(u64, 200_000_000), b.since(a));
+    try testing.expectEqual(@as(u64, 0), a.since(b));
+}
+
+test "Timer" {
+    const timer = try Timer.start();
+    sleep(10 * ns_per_ms);
+    const first = timer.lap();
+    try testing.expect(first.ns >= 10 * ns_per_ms);
+    sleep(10 * ns_per_ms);
+    const second = first.timer.lap();
+    // The second lap does not include the first.
+    try testing.expect(second.ns >= 10 * ns_per_ms);
+    try testing.expect(second.ns < first.ns + 10 * ns_per_s);
+    // `read` counts from the start, through the laps.
+    try testing.expect(second.timer.read() >= 20 * ns_per_ms);
+    const fresh = second.timer.reset();
+    try testing.expect(fresh.read() < 10 * ns_per_s);
+    try testing.expect(fresh.read() <= second.timer.read());
+}
