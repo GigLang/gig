@@ -1,0 +1,112 @@
+//! `std.math.atanh`. From `lib/std/math/atanh.zig` (musl).
+
+const std = @import("../std.gig");
+const math = std.math;
+const mem = std.mem;
+const expect = std.testing.expect;
+const tu = @import("test_util.gig");
+const maxInt = std.math.maxInt;
+
+/// Returns the hyperbolic arc-tangent of x.
+///
+/// Special Cases:
+///  - atanh(+-1)   = +-inf with a division by zero
+///  - atanh(x)     = nan if |x| > 1 with invalid
+///  - atanh(nan)   = nan
+pub fn atanh(x: anytype) @TypeOf(x) {
+    const T = @TypeOf(x);
+    return switch (T) {
+        f32 => atanh_32(x),
+        f64 => atanh_64(x),
+        else => @compileError("atanh not implemented for " ++ @typeName(T)),
+    };
+}
+
+// atanh(x) = log((1 + x) / (1 - x)) / 2 = log1p(2x / (1 - x)) / 2 ~= x + x^3 / 3 + o(x^5)
+fn atanh_32(x: f32) f32 {
+    const u = @as(u32, @bitCast(x));
+    const i = u & 0x7FFFFFFF;
+    const s = u >> 31;
+
+    const y0 = @as(f32, @bitCast(i)); // |x|
+
+    if (y0 == 1.0) {
+        return math.copysign(math.inf(f32), x);
+    }
+
+    const y: f32 = if (u < 0x3F800000 - (1 << 23))
+        // |x| < 0.5, up to 1.7ulp error
+        (if (u < 0x3F800000 - (32 << 23))
+            // |x| < 0x1p-32, x is subnormal when u < (1 << 23)
+            y0
+        else
+            0.5 * math.log1p(2 * y0 + 2 * y0 * y0 / (1 - y0)))
+    else
+        // avoid overflow
+        0.5 * math.log1p(2 * (y0 / (1 - y0)));
+
+    return if (s != 0) -y else y;
+}
+
+fn atanh_64(x: f64) f64 {
+    const u: u64 = @bitCast(x);
+    const e = (u >> 52) & 0x7FF;
+    const s = u >> 63;
+
+    const y0: f64 = @bitCast(u & (maxInt(u64) >> 1)); // |x|
+
+    if (y0 == 1.0) {
+        return math.copysign(math.inf(f64), x);
+    }
+
+    const y: f64 = if (e < 0x3FF - 1)
+        // |x| < 0.5, up to 1.7ulp error
+        (if (e < 0x3FF - 32)
+            // |x| < 0x1p-32, x is subnormal when e == 0
+            y0
+        else
+            0.5 * math.log1p(2 * y0 + 2 * y0 * y0 / (1 - y0)))
+    else
+        // avoid overflow
+        0.5 * math.log1p(2 * (y0 / (1 - y0)));
+
+    return if (s != 0) -y else y;
+}
+
+test atanh {
+    try expect(atanh(@as(f32, 0.0)) == atanh_32(0.0));
+    try expect(atanh(@as(f64, 0.0)) == atanh_64(0.0));
+}
+
+test atanh_32 {
+    const epsilon = 0.000001;
+
+    try expect(math.approxEqAbs(f32, atanh_32(0.0), 0.0, epsilon));
+    try expect(math.approxEqAbs(f32, atanh_32(0.2), 0.202733, epsilon));
+    try expect(math.approxEqAbs(f32, atanh_32(0.8923), 1.433099, epsilon));
+}
+
+test atanh_64 {
+    const epsilon = 0.000001;
+
+    try expect(math.approxEqAbs(f64, atanh_64(0.0), 0.0, epsilon));
+    try expect(math.approxEqAbs(f64, atanh_64(0.2), 0.202733, epsilon));
+    try expect(math.approxEqAbs(f64, atanh_64(0.8923), 1.433099, epsilon));
+}
+
+test "atanh32.special" {
+    try expect(math.isPositiveInf(atanh_32(1)));
+    try expect(math.isNegativeInf(atanh_32(-1)));
+    try expect(math.isNan(atanh_32(1.5)));
+    try expect(math.isNan(atanh_32(-1.5)));
+    try expect(math.isNan(atanh_32(math.nan(f32))));
+}
+
+test "atanh64.special" {
+    try expect(math.isPositiveInf(atanh_64(1)));
+    try expect(math.isNegativeInf(atanh_64(-1)));
+    try expect(math.isNan(atanh_64(1.5)));
+    try expect(math.isNan(atanh_64(-1.5)));
+    try expect(math.isNan(atanh_64(math.nan(f64))));
+}
+

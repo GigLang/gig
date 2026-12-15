@@ -1,0 +1,54 @@
+//! `std.math.log2`. From `lib/std/math/log2.zig`; the comptime_int loop is a recursion.
+
+const std = @import("../std.gig");
+const builtin = @import("builtin");
+const math = std.math;
+const expect = std.testing.expect;
+const tu = @import("test_util.gig");
+
+pub fn log2(x: anytype) @TypeOf(x) {
+    const T = @TypeOf(x);
+    return switch (@typeInfo(T)) {
+        .comptime_float, .float => @log2(x),
+        .comptime_int => comptime blk: {
+            std.debug.assert(x > 0);
+            break :blk log2ComptimeInt(x);
+        },
+        .int => |int_info| math.log2_int(switch (int_info.signedness) {
+            .signed => @Int(.unsigned, int_info.bits -| 1),
+            .unsigned => T,
+        }, @intCast(x)),
+        else => @compileError("log2 not implemented for " ++ @typeName(T)),
+    };
+}
+
+/// floor(log2(x)) of a positive comptime_int: the doubling and halving phases of the original's two loops, as
+/// recursions of depth O(log bits). (A recursion of depth `bits` crashes the compiler, see the notes file.)
+fn log2ComptimeInt(comptime x: comptime_int) comptime_int {
+    return log2Up(x, 1);
+}
+
+fn log2Up(comptime x: comptime_int, comptime shift_amt: comptime_int) comptime_int {
+    if (x >> (shift_amt << 1) != 0) return log2Up(x, shift_amt << 1);
+    return log2Down(x, shift_amt, 0);
+}
+
+fn log2Down(comptime x: comptime_int, comptime shift_amt: comptime_int, comptime result: comptime_int) comptime_int {
+    if (shift_amt == 0) return result;
+    if (x >> shift_amt != 0) return log2Down(x >> shift_amt, shift_amt >> 1, result + shift_amt);
+    return log2Down(x, shift_amt >> 1, result);
+}
+
+test log2 {
+    // https://github.com/ziglang/zig/issues/13703
+
+    try expect(log2(@as(f32, 0.2)) == @log2(0.2));
+    try expect(log2(@as(f64, 0.2)) == @log2(0.2));
+    comptime {
+        try expect(log2(1) == 0);
+        try expect(log2(15) == 3);
+        try expect(log2(16) == 4);
+        try expect(log2(1 << 4073) == 4073);
+    }
+}
+

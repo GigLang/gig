@@ -1,0 +1,128 @@
+//! `std.math.log10` and `log10_int`. From `lib/std/math/log10.zig`; the loops are recursions.
+
+const std = @import("../std.gig");
+const testing = std.testing;
+const tu = @import("test_util.gig");
+
+/// Returns the base-10 logarithm of x.
+///
+/// Special Cases:
+///  - log10(+inf)  = +inf
+///  - log10(0)     = -inf
+///  - log10(x)     = nan if x < 0
+///  - log10(nan)   = nan
+pub fn log10(x: anytype) @TypeOf(x) {
+    const T = @TypeOf(x);
+    switch (@typeInfo(T)) {
+        .comptime_float => {
+            return @as(comptime_float, @log10(x));
+        },
+        .float => return @log10(x),
+        .comptime_int => {
+            const Int = @Int(
+                if (x < 0) .signed else .unsigned,
+                @max(16, if (x == 0) 0 else 1 + std.math.log2(x)),
+            );
+            return @as(comptime_int, log10_int(@as(Int, x)));
+        },
+        .int => |IntType| switch (IntType.signedness) {
+            .signed => @compileError("log10 not implemented for signed integers"),
+            .unsigned => return log10_int(x),
+        },
+        else => @compileError("log10 not implemented for " ++ @typeName(T)),
+    }
+}
+
+/// Returns the base-10 logarithm of an unsigned integer, rounded down.
+pub fn log10_int(x: anytype) std.math.Log2Int(@TypeOf(x)) {
+    const T = @TypeOf(x);
+    const OutT = std.math.Log2Int(T);
+    if (@typeInfo(T) != .int or @typeInfo(T).int.signedness != .unsigned)
+        @compileError("log10_int requires an unsigned integer, found " ++ @typeName(T));
+
+    std.debug.assert(x != 0);
+
+    const bit_size = @typeInfo(T).int.bits;
+
+    if (bit_size <= 8) {
+        return @as(OutT, @intCast(log10_int_u8(x)));
+    } else if (bit_size <= 16) {
+        return @as(OutT, @intCast(less_than_5(x)));
+    }
+
+    const big = chunks(T, bit_size, 0, x, 0);
+    const val = big.val;
+    const log = big.log;
+
+    if (val >= pow10(5)) {
+        return @as(OutT, @intCast(log + 5 + less_than_5(@as(u32, @intCast(val / pow10(5))))));
+    }
+
+    return @as(OutT, @intCast(log + less_than_5(@as(u32, @intCast(val)))));
+}
+
+fn Chunked(comptime T: type) type {
+    return struct { val: T, log: u32 };
+}
+
+/// The `inline for (0..11) |i|` of the original: strip 5 * 2^(11 - i) decimal digits while the value has them.
+fn chunks(comptime T: type, comptime bit_size: comptime_int, comptime i: comptime_int, val: T, log: u32) Chunked(T) {
+    if (i == 11) return .{ .val = val, .log = log };
+    const num_digits = (1 << (11 - i)) * 5;
+    if (bit_size > num_digits * @log2(10.0) and val >= pow10(num_digits)) {
+        return chunks(T, bit_size, i + 1, val / pow10(num_digits), log + num_digits);
+    }
+    return chunks(T, bit_size, i + 1, val, log);
+}
+
+fn pow10(comptime y: comptime_int) comptime_int {
+    if (y == 0) return 1;
+    const half = pow10(y / 2);
+    return half * half * (if (y % 2 == 1) 10 else 1);
+}
+
+inline fn log10_int_u8(x: u8) u32 {
+    // Hacker's Delight
+    const C1: u32 = 0b11_00000000 - 10; // 758
+    const C2: u32 = 0b10_00000000 - 100; // 412
+
+    return ((x + C1) & (x + C2)) >> 8;
+}
+
+inline fn less_than_5(x: u32) u32 {
+    const C1: u32 = 0b011_00000000000000000 - 10; // 393206
+    const C2: u32 = 0b100_00000000000000000 - 100; // 524188
+    const C3: u32 = 0b111_00000000000000000 - 1000; // 916504
+    const C4: u32 = 0b100_00000000000000000 - 10000; // 514288
+
+    return (((x + C1) & (x + C2)) ^ ((x + C3) & (x + C4))) >> 17;
+}
+
+test log10_int {
+    inline for (
+        .{ u8, u16, u32, u64, u128 },
+        .{ 2, 4, 9, 19, 38 },
+    ) |T, max_exponent| {
+        for (0..max_exponent + 1) |exponent_usize| {
+            const exponent: std.math.Log2Int(T) = @intCast(exponent_usize);
+            const power_of_ten = try std.math.powi(T, 10, exponent);
+
+            if (exponent > 0) {
+                try tu.expectEqual(exponent - 1, log10_int(power_of_ten - 9));
+                try tu.expectEqual(exponent - 1, log10_int(power_of_ten - 1));
+            }
+            try tu.expectEqual(exponent, log10_int(power_of_ten));
+            try tu.expectEqual(exponent, log10_int(power_of_ten + 1));
+            try tu.expectEqual(exponent, log10_int(power_of_ten + 8));
+        }
+        try tu.expectEqual(max_exponent, log10_int(@as(T, std.math.maxInt(T))));
+    }
+}
+
+test "log10 with comptime types" {
+    try tu.expectEqual(0, log10(2));
+    try tu.expectEqual(2.0, log10(100.0));
+    try tu.expectEqual(2, log10(123));
+    try tu.expectEqual(3.0, log10(1000.0));
+}
+

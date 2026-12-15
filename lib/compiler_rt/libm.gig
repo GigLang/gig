@@ -10,6 +10,9 @@ const fmodm = @import("libm/fmod.gig");
 const expm = @import("libm/exp.gig");
 const logm = @import("libm/log.gig");
 const trigm = @import("libm/trigfn.gig");
+const fmam = @import("libm/fma.gig");
+const std = @import("std");
+const math = std.math;
 
 /// Exports `f` under the C symbol `name`.
 fn sym(comptime name: []u8, comptime f: anytype) void {
@@ -33,6 +36,48 @@ fn binaryG(comptime T: type, comptime g: anytype) fn (T, T) callconv(.c) T {
             return g(T, x, y);
         }
     }.call;
+}
+
+/// `fn (x: T) T` with the C calling convention, from a generic `g(x)` of `std.math` (`math.atan`, ...).
+fn unaryA(comptime T: type, comptime g: anytype) fn (T) callconv(.c) T {
+    return struct {
+        fn call(x: T) callconv(.c) T {
+            return g(x);
+        }
+    }.call;
+}
+
+fn binaryA(comptime T: type, comptime g: anytype) fn (T, T) callconv(.c) T {
+    return struct {
+        fn call(x: T, y: T) callconv(.c) T {
+            return g(x, y);
+        }
+    }.call;
+}
+
+fn ternary(comptime T: type, comptime f: fn (T, T, T) T) fn (T, T, T) callconv(.c) T {
+    return struct {
+        fn call(x: T, y: T, z: T) callconv(.c) T {
+            return f(x, y, z);
+        }
+    }.call;
+}
+
+// WALL: a target without a square root instruction would lower `@sqrt` to a call of these very functions.
+fn sqrt64(x: f64) f64 {
+    return @sqrt(x);
+}
+
+fn sqrt32(x: f32) f32 {
+    return @sqrt(x);
+}
+
+fn sqrt16(x: f16) f16 {
+    return @sqrt(x);
+}
+
+fn fma16(x: f16, y: f16, z: f16) f16 {
+    return @floatCast(fmam.fma32(x, y, z));
 }
 
 /// `fn (x: T) T` with the C calling convention, from the per-type `f(x)`.
@@ -78,6 +123,44 @@ fn sincos16(x: f16) trigm.SinCos(f16) {
 }
 
 comptime {
+    // functions of `std.math` (the algorithms of FreeBSD/musl, generic over the float type)
+    sym("acos", unaryA(f64, math.acos));
+    sym("acosf", unaryA(f32, math.acos));
+    sym("asin", unaryA(f64, math.asin));
+    sym("asinf", unaryA(f32, math.asin));
+    sym("atan", unaryA(f64, math.atan));
+    sym("atanf", unaryA(f32, math.atan));
+    sym("atan2", binaryA(f64, math.atan2));
+    sym("atan2f", binaryA(f32, math.atan2));
+    sym("sinh", unaryA(f64, math.sinh));
+    sym("sinhf", unaryA(f32, math.sinh));
+    sym("cosh", unaryA(f64, math.cosh));
+    sym("coshf", unaryA(f32, math.cosh));
+    sym("tanh", unaryA(f64, math.tanh));
+    sym("tanhf", unaryA(f32, math.tanh));
+    sym("asinh", unaryA(f64, math.asinh));
+    sym("asinhf", unaryA(f32, math.asinh));
+    sym("acosh", unaryA(f64, math.acosh));
+    sym("acoshf", unaryA(f32, math.acosh));
+    sym("atanh", unaryA(f64, math.atanh));
+    sym("atanhf", unaryA(f32, math.atanh));
+    sym("expm1", unaryA(f64, math.expm1));
+    sym("expm1f", unaryA(f32, math.expm1));
+    sym("log1p", unaryA(f64, math.log1p));
+    sym("log1pf", unaryA(f32, math.log1p));
+    sym("cbrt", unaryA(f64, math.cbrt));
+    sym("cbrtf", unaryA(f32, math.cbrt));
+    sym("hypot", binaryA(f64, math.hypot));
+    sym("hypotf", binaryA(f32, math.hypot));
+    sym("pow", binaryG(f64, math.pow));
+    sym("powf", binaryG(f32, math.pow));
+    sym("fma", ternary(f64, fmam.fma64));
+    sym("fmaf", ternary(f32, fmam.fma32));
+    sym("__fmah", ternary(f16, fma16));
+    // sqrt is the instruction of the target (`@sqrt`), exported for the callers that take its address
+    sym("sqrt", unary(f64, sqrt64));
+    sym("sqrtf", unary(f32, sqrt32));
+    sym("__sqrth", unary(f16, sqrt16));
     sym("sin", unary(f64, trigm.sin64));
     sym("sinf", unary(f32, trigm.sin32));
     sym("__sinh", viaF32(trigm.sin32));
