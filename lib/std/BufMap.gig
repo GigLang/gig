@@ -1,0 +1,203 @@
+//! A map from strings to strings that owns a copy of every key and value. Mirrors Zig's `std.BufMap`.
+//!
+//! Differences from Zig: it is a `unique` handle (`deinit` runs when it dies, freeing every copy); `put`,
+//! `putMove` and `remove` consume it and return it; `getPtr` is gone (no pointers: `get` returns the value
+//! slice, valid until the map changes or dies); `putMove` takes `unique OwnedSlice(u8)`s; `iterator()` is a
+//! cursor (`it.next(&map)` returns `.{ cursor, ?Entry }`).
+
+const mem = @import("mem.gig");
+const RawHashMap = @import("RawHashMap.gig").RawHashMap;
+const buf_set = @import("BufSet.gig");
+const std = @import("std.gig");
+
+const BufMap = @This();
+
+const Table = RawHashMap([]u8, []u8);
+
+table: Table,
+
+pub const Error = mem.Allocator.Error;
+
+pub const Entry = Table.Entry;
+
+pub fn init(a: mem.Allocator) unique BufMap {
+    return .{ .table = Table.init(a) };
+}
+
+/// Frees every key and value and the table.
+pub fn deinit(self: unique BufMap) void {
+    freeAll(&self.table, self.table.alloc, self.table.iterator());
+    self.table.free();
+}
+
+fn freeAll(table: &Table, a: mem.Allocator, it: Table.Iterator) void {
+    const it2, const entry = it.next(table);
+    const e = entry orelse return;
+    buf_set.freeString(a, e.key);
+    buf_set.freeString(a, e.value);
+    tail return freeAll(table, a, it2);
+}
+
+/// Same as `put`, but takes ownership of `key` and `value` (allocated from the map's allocator) instead of
+/// copying them. If `key` is in the map already, the old key and value are freed.
+pub fn putMove(self: unique BufMap, key: unique mem.OwnedSlice(u8), value: unique mem.OwnedSlice(u8)) Error!unique BufMap {
+    // `key`/`value` are bare allocations from here on: the map owns them (OwnedSlice has no destructor), so
+    // the slices are built from the raw pointers and do not borrow the owned values.
+    const k: []u8 = unsafe blk: {
+        const ro: [*]raw const u8 = key.ptr;
+        break :blk ro[0..key.len];
+    };
+    const v: []u8 = unsafe blk: {
+        const ro: [*]raw const u8 = value.ptr;
+        break :blk ro[0..value.len];
+    };
+    return self.adopt(k, v);
+}
+
+fn adopt(self: unique BufMap, k: []u8, v: []u8) Error!unique BufMap {
+    const a = self.table.alloc;
+    const t0, const old = self.table.fetchRemove(k);
+    if (old) |e| {
+        buf_set.freeString(a, e.key);
+        buf_set.freeString(a, e.value);
+    }
+    const t1 = t0.put(k, v) catch |err| {
+        buf_set.freeString(a, k);
+        buf_set.freeString(a, v);
+        return err;
+    };
+    return with(move self, .{ .table = t1 });
+}
+
+/// A string detached from the borrow checker: `put` frees the old value only after the new one is stored.
+const Detached = struct {
+    ptr: [*]raw u8,
+    len: usize,
+};
+
+unsafe fn detach(s: []u8) Detached {
+    return .{ .ptr = @ptrCast(@constCast(s.ptr)), .len = s.len };
+}
+
+unsafe fn freeDetached(a: mem.Allocator, d: Detached) void {
+    a.vtable.freeBytes(a.ptr, d.ptr, if (d.len == 0) 1 else d.len);
+}
+
+/// Maps a copy of `key` to a copy of `value` (replacing the value of an existing key).
+pub fn put(self: unique BufMap, key: []u8, value: []u8) Error!unique BufMap {
+    const value_copy = try buf_set.dupeString(self.table.alloc, value);
+    const old_value: ?Detached = unsafe blk: {
+        const e = self.table.getEntry(key) orelse break :blk null;
+        break :blk detach(e.value);
+    };
+    // an existing key stays as it is stored; only the value changes
+    const key_copy: []u8 = if (old_value != null) key else buf_set.dupeString(self.table.alloc, key) catch |err| {
+        buf_set.freeString(self.table.alloc, value_copy);
+        return err;
+    };
+    const t = self.table.put(key_copy, value_copy) catch |err| {
+        if (old_value == null) buf_set.freeString(self.table.alloc, key_copy);
+        buf_set.freeString(self.table.alloc, value_copy);
+        return err;
+    };
+    if (old_value) |d| {
+        unsafe {
+            freeDetached(self.table.alloc, d);
+        }
+    }
+    return with(move self, .{ .table = t });
+}
+
+pub fn get(self: &BufMap, key: []u8) ?[]u8 {
+    return self.table.get(key);
+}
+
+/// Removes `key` (and frees the copies) if the map has it.
+pub fn remove(self: unique BufMap, key: []u8) unique BufMap {
+    const t, const entry = self.table.fetchRemove(key);
+    if (entry) |e| {
+        buf_set.freeString(self.table.alloc, e.key);
+        buf_set.freeString(self.table.alloc, e.value);
+    }
+    return with(move self, .{ .table = t });
+}
+
+pub fn count(self: &BufMap) usize {
+    return self.table.live;
+}
+
+/// A cursor over the entries of the map.
+pub const Iterator = struct {
+    inner: Table.Iterator,
+
+    pub fn next(it: Iterator, map: &BufMap) struct { Iterator, ?Entry } {
+        const inner2, const entry = it.inner.next(&map.table);
+        return .{ .{ .inner = inner2 }, entry };
+    }
+};
+
+pub fn iterator(self: &BufMap) Iterator {
+    return .{ .inner = self.table.iterator() };
+}
+
+test "BufMap" {
+    const allocator = std.testing.allocator;
+    const m0 = init(allocator);
+    const m1 = try m0.put("x", "1");
+    try std.testing.expectEqualStrings("1", m1.get("x").?);
+    try std.testing.expect(1 == m1.count());
+
+    const m2 = try m1.put("x", "2");
+    try std.testing.expectEqualStrings("2", m2.get("x").?);
+    try std.testing.expect(1 == m2.count());
+
+    const m3 = try m2.put("x", "3");
+    try std.testing.expectEqualStrings("3", m3.get("x").?);
+    try std.testing.expect(1 == m3.count());
+
+    const m4 = m3.remove("x");
+    try std.testing.expect(0 == m4.count());
+    try std.testing.expect(m4.get("x") == null);
+
+    const k1 = try allocator.alloc(u8, 1, 'k');
+    const v1 = try allocator.alloc(u8, 2, 'a');
+    const m5 = try m4.putMove(move k1, move v1);
+    const k2 = try allocator.alloc(u8, 1, 'k');
+    const v2 = try allocator.alloc(u8, 2, 'b');
+    const m6 = try m5.putMove(move k2, move v2);
+    try std.testing.expectEqualStrings("bb", m6.get("k").?);
+    try std.testing.expectEqual(@as(usize, 1), m6.count());
+    m6.deinit();
+}
+
+fn countEntries(map: &BufMap, it: BufMap.Iterator, n: usize, bytes: usize) struct { usize, usize } {
+    const it2, const entry = it.next(map);
+    const e = entry orelse return .{ n, bytes };
+    tail return countEntries(map, it2, n + 1, bytes + e.key.len + e.value.len);
+}
+
+test "BufMap: several keys, iterator, values are copies" {
+    const a = std.testing.allocator;
+    const text = try a.alloc(u8, 3, 'v');
+    const m0 = try init(a).put("one", text.asSlice());
+    a.free(u8, move text);
+    const m1 = try m0.put("two", "22");
+    const m2 = try m1.put("", "");
+    try std.testing.expectEqualStrings("vvv", m2.get("one").?);
+    try std.testing.expectEqualStrings("", m2.get("").?);
+    try std.testing.expect(m2.get("three") == null);
+    const n, const bytes = countEntries(&m2, m2.iterator(), 0, 0);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqual(@as(usize, 3 + 3 + 3 + 2 + 0 + 0), bytes);
+    m2.deinit();
+}
+
+test "BufMap: no leaks with the test allocator" {
+    const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
+    const m0 = try init(ta.allocator()).put("alpha", "1");
+    const m1 = try m0.put("beta", "2");
+    const m2 = try m1.put("alpha", "11");
+    const m3 = m2.remove("beta");
+    m3.deinit();
+    try std.testing.expect(ta.finish() == .ok);
+}

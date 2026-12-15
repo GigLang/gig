@@ -1,0 +1,204 @@
+//! A bump allocator over one fixed buffer. Allocations are taken from the front of the buffer and are never
+//! returned, except that freeing the most recent allocation takes it back (as in Zig's
+//! `std.heap.FixedBufferAllocator`). It never calls the system.
+//!
+//! Differences from Zig:
+//! * Gig has no mutable pointers, so the bookkeeping (`end_index`, ...) lives in a small header carved from the
+//!   first bytes of the buffer, and the handle is a `unique` value that points at it. `allocator()` borrows the
+//!   handle and returns a `mem.Allocator` that points at the same header.
+//! * The buffer is a `unique OwnedSlice(u8)` handed over together with the allocator it came from (`init`), a
+//!   fresh allocation (`initCapacity`), or caller-owned raw memory (`initUnsafe`). `deinit` (which runs when the
+//!   handle dies) gives an owned buffer back; allocations made from the buffer must not outlive the handle.
+//! * `reset` and the queries take `&Self`: they change only the header, never anything the type system tracks.
+
+const mem = @import("../mem.gig");
+const std = @import("../std.gig");
+
+const FixedBufferAllocator = @This();
+
+/// The bookkeeping, at the start of the buffer (`pub` for `StackFallbackAllocator`, which builds on it).
+pub const State = struct {
+    /// First usable byte (after the header).
+    base: [*]raw u8,
+    /// Usable bytes.
+    len: usize,
+    /// Bytes handed out so far (including alignment padding): the next allocation starts at `base + end_index`.
+    end_index: usize,
+    /// Who the whole buffer came from (`null`: caller-owned memory that `deinit` leaves alone).
+    owner: ?mem.Allocator,
+    /// The whole buffer, header included.
+    buf: [*]raw u8,
+    buf_len: usize,
+};
+
+/// Bytes at the start of the buffer that hold the header.
+pub const header_size: usize = 64;
+
+state: *raw State,
+
+const vtable: mem.Allocator.VTable = .{
+    .allocBytes = &allocBytes,
+    .freeBytes = &freeBytes,
+};
+
+/// Takes `buffer` (allocated from `backing`, which gets it back in `deinit`). `buffer` must hold more than
+/// `header_size` bytes, otherwise this panics; the capacity is `buffer.len` minus the header and the padding that
+/// aligns it.
+pub fn init(backing: mem.Allocator, buffer: unique mem.OwnedSlice(u8)) unique FixedBufferAllocator {
+    return unsafe blk: {
+        break :blk create(buffer.ptr, buffer.len, backing);
+    };
+}
+
+/// A buffer of `n` usable bytes allocated from `backing`.
+pub fn initCapacity(backing: mem.Allocator, n: usize) mem.Allocator.Error!unique FixedBufferAllocator {
+    return unsafe blk: {
+        const bytes = try backing.vtable.allocBytes(backing.ptr, n + header_size, 16);
+        break :blk create(bytes, n + header_size, backing);
+    };
+}
+
+/// A fixed buffer over memory that stays the caller's: `deinit` does not free it.
+pub unsafe fn initUnsafe(ptr: [*]raw u8, len: usize) unique FixedBufferAllocator {
+    return create(ptr, len, null);
+}
+
+unsafe fn create(buf: [*]raw u8, buf_len: usize, owner: ?mem.Allocator) unique FixedBufferAllocator {
+    return .{ .state = createState(buf, buf_len, owner) };
+}
+
+/// Sets up the header in `buf` and returns it (the handle-less form of `initUnsafe` and `init`).
+pub unsafe fn createState(buf: [*]raw u8, buf_len: usize, owner: ?mem.Allocator) *raw State {
+    const addr = @intFromPtr(buf);
+    const aligned = (addr + 15) & ~@as(usize, 15);
+    const skip = aligned - addr;
+    if (buf_len < skip + header_size + 1) @panic("FixedBufferAllocator: buffer is too small");
+    const st: *raw State = @ptrCast(@alignCast(buf + skip));
+    st.* = .{
+        .base = buf + skip + header_size,
+        .len = buf_len - skip - header_size,
+        .end_index = 0,
+        .owner = owner,
+        .buf = buf,
+        .buf_len = buf_len,
+    };
+    return st;
+}
+
+/// Gives the buffer of a handle-less fixed buffer back to its owner.
+pub unsafe fn destroyState(st: *raw State) void {
+    if (st.owner) |o| o.vtable.freeBytes(o.ptr, st.buf, st.buf_len);
+}
+
+/// The `mem.Allocator` of a handle-less fixed buffer.
+pub unsafe fn stateAllocator(st: *raw State) mem.Allocator {
+    return .{ .ptr = @ptrCast(st), .vtable = &vtable };
+}
+
+/// Whether `ptr` lies in the usable part of the buffer.
+pub unsafe fn stateOwns(st: *raw State, ptr: [*]raw u8) bool {
+    const lo = @intFromPtr(st.base);
+    const p = @intFromPtr(ptr);
+    return p >= lo and p < lo + st.len;
+}
+
+
+/// Gives an owned buffer back to the allocator it came from.
+pub fn deinit(self: unique FixedBufferAllocator) void {
+    unsafe {
+        const st = self.state;
+        if (st.owner) |o| o.vtable.freeBytes(o.ptr, st.buf, st.buf_len);
+    }
+}
+
+/// The allocator interface: `alloc`/`free` carve from the buffer and fail with `error.OutOfMemory` when it is
+/// full. The handle must outlive every allocation made through it.
+pub fn allocator(self: &FixedBufferAllocator) mem.Allocator {
+    return unsafe blk: {
+        break :blk .{ .ptr = @ptrCast(self.state), .vtable = &vtable };
+    };
+}
+
+/// Forgets every allocation: the whole buffer is available again.
+pub fn reset(self: &FixedBufferAllocator) void {
+    unsafe {
+        self.state.end_index = 0;
+    }
+}
+
+/// Usable size of the buffer.
+pub fn capacity(self: &FixedBufferAllocator) usize {
+    return unsafe blk: {
+        break :blk self.state.len;
+    };
+}
+
+/// Bytes taken so far, padding included.
+pub fn bytesUsed(self: &FixedBufferAllocator) usize {
+    return unsafe blk: {
+        break :blk self.state.end_index;
+    };
+}
+
+/// Whether `slice` lies inside the buffer.
+pub fn ownsSlice(self: &FixedBufferAllocator, comptime T: type, slice: &mem.OwnedSlice(T)) bool {
+    return unsafe blk: {
+        const st = self.state;
+        const lo = @intFromPtr(st.base);
+        const p = @intFromPtr(slice.ptr);
+        break :blk p >= lo and p + slice.len * @sizeOf(T) <= lo + st.len;
+    };
+}
+
+/// Whether `slice` is the most recent allocation (the only one `free` can take back).
+pub fn isLastAllocation(self: &FixedBufferAllocator, comptime T: type, slice: &mem.OwnedSlice(T)) bool {
+    return unsafe blk: {
+        const st = self.state;
+        break :blk @intFromPtr(slice.ptr) + sizeBytes(slice.len * @sizeOf(T)) == @intFromPtr(st.base) + st.end_index;
+    };
+}
+
+fn sizeBytes(n: usize) usize {
+    return if (n == 0) 1 else n;
+}
+
+/// The vtable entries (context: the state cell).
+pub fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
+    return unsafe blk: {
+        const st: *raw State = @ptrCast(@alignCast(ctx.?));
+        const addr = @intFromPtr(st.base) + st.end_index;
+        const aligned = (addr + alignment - 1) & ~(alignment - 1);
+        const start = st.end_index + (aligned - addr);
+        if (start > st.len or len > st.len - start) break :blk error.OutOfMemory;
+        st.end_index = start + len;
+        break :blk st.base + start;
+    };
+}
+
+pub fn freeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
+    unsafe {
+        const st: *raw State = @ptrCast(@alignCast(ctx.?));
+        const lo = @intFromPtr(st.base);
+        const p = @intFromPtr(ptr);
+        if (p >= lo and p + len == lo + st.end_index) st.end_index = p - lo;
+    }
+}
+
+test "FixedBufferAllocator" {
+    const fba = try init0(512);
+    const a = fba.allocator();
+    try std.testing.expectEqual(@as(usize, 512), fba.capacity());
+    const s = try a.alloc(u32, 4, 7);
+    const s2 = s.set(1, 5);
+    try std.testing.expectEqual(@as(u32, 5), s2.get(1));
+    try std.testing.expectEqual(@as(u32, 7), s2.get(3));
+    try std.testing.expect(fba.ownsSlice(u32, &s2));
+    try std.testing.expect(fba.isLastAllocation(u32, &s2));
+    try std.testing.expectEqual(@as(usize, 16), fba.bytesUsed());
+    a.free(u32, move s2);
+    try std.testing.expectEqual(@as(usize, 0), fba.bytesUsed());
+}
+
+fn init0(n: usize) mem.Allocator.Error!unique FixedBufferAllocator {
+    return initCapacity(std.heap.page_allocator, n);
+}

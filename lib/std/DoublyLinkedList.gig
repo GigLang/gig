@@ -1,0 +1,416 @@
+//! A doubly-linked list has a pointer to the first and to the last node, and every node points to both of its
+//! neighbours, so insertion and removal anywhere are O(1) given the node. Mirrors Zig's
+//! `std.DoublyLinkedList`.
+//!
+//! Design: see `SinglyLinkedList` (the same decisions apply). `DoublyLinkedList(T)` is generic over the payload;
+//! its nodes are heap cells owned by the list (a `unique` handle) and linked with raw pointers; nodes are
+//! reached through `Cursor` tokens that a structural change (`append`, `prepend`, `insertAfter`,
+//! `insertBefore`, `remove`, `popFirst`, `popLast`, `concatByMoving`, `clear`) retires: a stale cursor panics
+//! instead of touching freed memory. `len()` is O(1). Operations that allocate return `Error!unique Self`.
+
+const mem = @import("mem.gig");
+const std = @import("std.gig");
+
+pub fn DoublyLinkedList(comptime T: type) type {
+    return struct {
+        alloc: mem.Allocator,
+        head: ?*raw Node,
+        back_node: ?*raw Node,
+        n: usize,
+        version: usize,
+
+        const Self = @This();
+
+        pub const Error = mem.Allocator.Error;
+
+        const Node = struct {
+            prev: ?*raw Node,
+            next: ?*raw Node,
+            data: T,
+        };
+
+        /// A node of the list, valid until the next structural change.
+        pub const Cursor = struct {
+            node: *raw Node,
+            version: usize,
+        };
+
+        pub fn init(allocator: mem.Allocator) unique Self {
+            return .{ .alloc = allocator, .head = null, .back_node = null, .n = 0, .version = 0 };
+        }
+
+        /// Frees every node.
+        pub fn deinit(list: unique Self) void {
+            unsafe {
+                freeChain(list.alloc, list.head);
+            }
+        }
+
+        unsafe fn freeChain(a: mem.Allocator, node: ?*raw Node) void {
+            const nd = node orelse return;
+            const following = nd.next;
+            a.vtable.freeBytes(a.ptr, @ptrCast(nd), @sizeOf(Node));
+            tail return freeChain(a, following);
+        }
+
+        /// The number of nodes.
+        pub fn len(list: &Self) usize {
+            return list.n;
+        }
+
+        unsafe fn newNode(a: mem.Allocator, value: T, before: ?*raw Node, after: ?*raw Node) Error!*raw Node {
+            const bytes = try a.vtable.allocBytes(a.ptr, @sizeOf(Node), @alignOf(Node));
+            const nd: *raw Node = @ptrCast(@alignCast(bytes));
+            nd.* = .{ .prev = before, .next = after, .data = value };
+            return nd;
+        }
+
+        fn check(list: &Self, c: Cursor) void {
+            if (c.version != list.version) @panic("DoublyLinkedList: stale cursor (the list changed after it was taken)");
+        }
+
+        // ---- cursors --------------------------------------------------------------------------------
+
+        pub fn first(list: &Self) ?Cursor {
+            const nd = list.head orelse return null;
+            return .{ .node = nd, .version = list.version };
+        }
+
+        pub fn last(list: &Self) ?Cursor {
+            const nd = list.back_node orelse return null;
+            return .{ .node = nd, .version = list.version };
+        }
+
+        /// The node after `c`, if any.
+        pub fn next(list: &Self, c: Cursor) ?Cursor {
+            check(list, c);
+            const nd = unsafe blk: {
+                break :blk c.node.next;
+            } orelse return null;
+            return .{ .node = nd, .version = list.version };
+        }
+
+        /// The node before `c`, if any.
+        pub fn prev(list: &Self, c: Cursor) ?Cursor {
+            check(list, c);
+            const nd = unsafe blk: {
+                break :blk c.node.prev;
+            } orelse return null;
+            return .{ .node = nd, .version = list.version };
+        }
+
+        /// The node at position `index` counted from the front.
+        pub fn nth(list: &Self, index: usize) ?Cursor {
+            const f = list.first() orelse return null;
+            return advance(list, f, index);
+        }
+
+        fn advance(list: &Self, c: Cursor, steps: usize) ?Cursor {
+            if (steps == 0) return c;
+            const nx = list.next(c) orelse return null;
+            tail return advance(list, nx, steps - 1);
+        }
+
+        pub fn get(list: &Self, c: Cursor) T {
+            check(list, c);
+            return unsafe blk: {
+                break :blk c.node.data;
+            };
+        }
+
+        /// Overwrites the value in the node `c`. Cursors stay valid.
+        pub fn set(list: unique Self, c: Cursor, value: T) unique Self {
+            check(&list, c);
+            unsafe {
+                c.node.data = value;
+            }
+            return move list;
+        }
+
+        // ---- adding ---------------------------------------------------------------------------------
+
+        /// Adds a node holding `value` after the node `c`.
+        pub fn insertAfter(list: unique Self, c: Cursor, value: T) Error!unique Self {
+            check(&list, c);
+            const is_tail = unsafe blk: {
+                const after = c.node.next;
+                const nd = try newNode(list.alloc, value, c.node, after);
+                c.node.next = nd;
+                if (after) |a| a.prev = nd;
+                break :blk after == null;
+            };
+            const tail_node = if (is_tail) unsafe blk: {
+                break :blk c.node.next;
+            } else list.back_node;
+            const n = list.n + 1;
+            const v = list.version + 1;
+            return with(move list, .{ .back_node = tail_node, .n = n, .version = v });
+        }
+
+        /// Adds a node holding `value` before the node `c`.
+        pub fn insertBefore(list: unique Self, c: Cursor, value: T) Error!unique Self {
+            check(&list, c);
+            const new_head = unsafe blk: {
+                const before = c.node.prev;
+                const nd = try newNode(list.alloc, value, before, c.node);
+                c.node.prev = nd;
+                if (before) |b| {
+                    b.next = nd;
+                    break :blk list.head;
+                }
+                break :blk nd;
+            };
+            const n = list.n + 1;
+            const v = list.version + 1;
+            return with(move list, .{ .head = new_head, .n = n, .version = v });
+        }
+
+        /// Adds a node holding `value` at the end.
+        pub fn append(list: unique Self, value: T) Error!unique Self {
+            const t = list.last() orelse return list.prepend(value);
+            return list.insertAfter(t, value);
+        }
+
+        /// Adds a node holding `value` at the front.
+        pub fn prepend(list: unique Self, value: T) Error!unique Self {
+            const h = list.first() orelse {
+                const nd = unsafe blk: {
+                    break :blk try newNode(list.alloc, value, null, null);
+                };
+                const v = list.version + 1;
+                return with(move list, .{ .head = nd, .back_node = nd, .n = 1, .version = v });
+            };
+            return list.insertBefore(h, value);
+        }
+
+        /// Moves every node of `list2` to the end of `list1`. Returns `list1` (extended) and `list2`
+        /// (empty, still usable). Both lists must use the same allocator.
+        pub fn concatByMoving(list1: unique Self, list2: unique Self) struct { unique Self, unique Self } {
+            const head2 = list2.head orelse return .{ move list1, move list2 };
+            unsafe {
+                if (list1.back_node) |t| {
+                    t.next = head2;
+                    head2.prev = t;
+                }
+            }
+            const new_head = list1.head orelse head2;
+            const new_tail = list2.back_node;
+            const n = list1.n + list2.n;
+            const v1 = list1.version + 1;
+            const v2 = list2.version + 1;
+            return .{
+                with(move list1, .{ .head = new_head, .back_node = new_tail, .n = n, .version = v1 }),
+                with(move list2, .{ .head = null, .back_node = null, .n = 0, .version = v2 }),
+            };
+        }
+
+        // ---- removing -------------------------------------------------------------------------------
+
+        /// Removes the node `c` and returns its value.
+        pub fn remove(list: unique Self, c: Cursor) struct { unique Self, T } {
+            check(&list, c);
+            const value, const new_head, const new_tail = unsafe blk: {
+                const nd = c.node;
+                const before = nd.prev;
+                const after = nd.next;
+                if (before) |b| b.next = after;
+                if (after) |a| a.prev = before;
+                const v = nd.data;
+                list.alloc.vtable.freeBytes(list.alloc.ptr, @ptrCast(nd), @sizeOf(Node));
+                const h = if (before == null) after else list.head;
+                const t = if (after == null) before else list.back_node;
+                break :blk .{ v, h, t };
+            };
+            const n = list.n - 1;
+            const ver = list.version + 1;
+            return .{ with(move list, .{ .head = new_head, .back_node = new_tail, .n = n, .version = ver }), value };
+        }
+
+        /// Removes the last node and returns its value.
+        pub fn popLast(list: unique Self) struct { unique Self, ?T } {
+            const t = list.last() orelse return .{ move list, null };
+            const l2, const v = list.remove(t);
+            return .{ move l2, v };
+        }
+
+        pub const pop = popLast;
+
+        /// Removes the first node and returns its value.
+        pub fn popFirst(list: unique Self) struct { unique Self, ?T } {
+            const h = list.first() orelse return .{ move list, null };
+            const l2, const v = list.remove(h);
+            return .{ move l2, v };
+        }
+
+        /// Frees every node; the list is empty afterwards.
+        pub fn clear(list: unique Self) unique Self {
+            unsafe {
+                freeChain(list.alloc, list.head);
+            }
+            const v = list.version + 1;
+            return with(move list, .{ .head = null, .back_node = null, .n = 0, .version = v });
+        }
+
+        // ---- iteration ------------------------------------------------------------------------------
+
+        /// Walks the values from the front. Retired by a structural change, like a cursor.
+        pub const Iterator = struct {
+            cursor: ?Cursor,
+
+            pub fn next(it: Iterator, list: &Self) struct { Iterator, ?T } {
+                const c = it.cursor orelse return .{ it, null };
+                const v = list.get(c);
+                return .{ .{ .cursor = list.next(c) }, v };
+            }
+        };
+
+        pub fn iterator(list: &Self) Iterator {
+            return .{ .cursor = list.first() };
+        }
+
+        /// Walks the values from the back.
+        pub const ReverseIterator = struct {
+            cursor: ?Cursor,
+
+            pub fn next(it: ReverseIterator, list: &Self) struct { ReverseIterator, ?T } {
+                const c = it.cursor orelse return .{ it, null };
+                const v = list.get(c);
+                return .{ .{ .cursor = list.prev(c) }, v };
+            }
+        };
+
+        pub fn reverseIterator(list: &Self) ReverseIterator {
+            return .{ .cursor = list.last() };
+        }
+    };
+}
+
+const L = DoublyLinkedList(u32);
+
+fn expectForward(list: &L, c: ?L.Cursor, want: []u32, i: usize) !void {
+    const cur = c orelse {
+        try std.testing.expectEqual(want.len, i);
+        return;
+    };
+    try std.testing.expect(i < want.len);
+    try std.testing.expectEqual(want[i], list.get(cur));
+    tail return expectForward(list, list.next(cur), want, i + 1);
+}
+
+fn expectBackward(list: &L, c: ?L.Cursor, want: []u32, i: usize) !void {
+    const cur = c orelse {
+        try std.testing.expectEqual(want.len, i);
+        return;
+    };
+    try std.testing.expect(i < want.len);
+    try std.testing.expectEqual(want[want.len - 1 - i], list.get(cur));
+    tail return expectBackward(list, list.prev(cur), want, i + 1);
+}
+
+test "DoublyLinkedList: basics" {
+    const l0 = L.init(std.testing.allocator);
+    const l1 = try l0.append(2); // {2}
+    const l2 = try l1.append(5); // {2, 5}
+    const l3 = try l2.prepend(1); // {1, 2, 5}
+    const l4 = try l3.insertBefore(l3.nth(2).?, 4); // {1, 2, 4, 5}
+    const l5 = try l4.insertAfter(l4.nth(1).?, 3); // {1, 2, 3, 4, 5}
+
+    try expectForward(&l5, l5.first(), &.{ 1, 2, 3, 4, 5 }, 0);
+    try expectBackward(&l5, l5.last(), &.{ 1, 2, 3, 4, 5 }, 0);
+
+    const l6, const f = l5.popFirst(); // {2, 3, 4, 5}
+    try std.testing.expectEqual(@as(?u32, 1), f);
+    const l7, const t = l6.popLast(); // {2, 3, 4}
+    try std.testing.expectEqual(@as(?u32, 5), t);
+    const l8, const three = l7.remove(l7.nth(1).?); // {2, 4}
+    try std.testing.expectEqual(@as(u32, 3), three);
+
+    // peek first and last elements of the list
+    try std.testing.expectEqual(@as(u32, 2), l8.get(l8.first().?));
+    try std.testing.expectEqual(@as(u32, 4), l8.get(l8.last().?));
+    // list length
+    try std.testing.expect(l8.len() == 2);
+    l8.deinit();
+}
+
+test "DoublyLinkedList: concatenation" {
+    const a0 = try L.init(std.testing.allocator).append(1);
+    const list1 = try a0.append(2);
+    const b0 = try L.init(std.testing.allocator).append(3);
+    const b1 = try b0.append(4);
+    const list2 = try b1.append(5);
+
+    const merged, const emptied = list1.concatByMoving(list2);
+    try std.testing.expectEqual(@as(u32, 5), merged.get(merged.last().?));
+    try std.testing.expect(merged.len() == 5);
+    try std.testing.expect(emptied.first() == null);
+    try std.testing.expect(emptied.last() == null);
+    try std.testing.expect(emptied.len() == 0);
+    try expectForward(&merged, merged.first(), &.{ 1, 2, 3, 4, 5 }, 0);
+    try expectBackward(&merged, merged.last(), &.{ 1, 2, 3, 4, 5 }, 0);
+
+    // Swap them back, this verifies that concatenating to an empty list works.
+    const back_to, const now_empty = emptied.concatByMoving(merged);
+    try expectForward(&back_to, back_to.first(), &.{ 1, 2, 3, 4, 5 }, 0);
+    try expectBackward(&back_to, back_to.last(), &.{ 1, 2, 3, 4, 5 }, 0);
+    try std.testing.expectEqual(@as(usize, 0), now_empty.len());
+    back_to.deinit();
+    now_empty.deinit();
+}
+
+test "DoublyLinkedList: single element, removal of ends, iterators" {
+    const l0 = try L.init(std.testing.allocator).prepend(7);
+    try std.testing.expect(sameNode(l0.first().?, l0.last().?));
+    const l1 = try l0.append(8);
+    const l2 = try l1.prepend(6);
+    const it = l2.iterator();
+    const it2, const v1 = it.next(&l2);
+    const it3, const v2 = it2.next(&l2);
+    const it4, const v3 = it3.next(&l2);
+    _, const v4 = it4.next(&l2);
+    try std.testing.expectEqual(@as(?u32, 6), v1);
+    try std.testing.expectEqual(@as(?u32, 7), v2);
+    try std.testing.expectEqual(@as(?u32, 8), v3);
+    try std.testing.expect(v4 == null);
+    const rit = l2.reverseIterator();
+    const rit2, const r1 = rit.next(&l2);
+    try std.testing.expectEqual(@as(?u32, 8), r1);
+    _ = rit2;
+    const l3, const popped = l2.pop();
+    try std.testing.expectEqual(@as(?u32, 8), popped);
+    const l4, const head = l3.remove(l3.first().?);
+    try std.testing.expectEqual(@as(u32, 6), head);
+    try std.testing.expectEqual(@as(usize, 1), l4.len());
+    try std.testing.expect(sameNode(l4.first().?, l4.last().?));
+    const l5 = l4.set(l4.first().?, 70);
+    try std.testing.expectEqual(@as(u32, 70), l5.get(l5.last().?));
+    const l6, _ = l5.popFirst();
+    try std.testing.expectEqual(@as(usize, 0), l6.len());
+    try std.testing.expect(l6.first() == null);
+    try std.testing.expect(l6.last() == null);
+    const l7, const none = l6.popLast();
+    try std.testing.expect(none == null);
+    l7.deinit();
+}
+
+test "DoublyLinkedList: no leaks with the test allocator" {
+    const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
+    const l0 = try appendMany(L.init(ta.allocator()), 40);
+    const l1, _ = l0.popLast();
+    const l2 = l1.clear();
+    const l3 = try l2.append(1);
+    l3.deinit();
+    try std.testing.expect(ta.finish() == .ok);
+}
+
+fn appendMany(list: unique L, n: u32) !unique L {
+    if (n == 0) return list;
+    const l2 = try list.append(n);
+    tail return appendMany(move l2, n - 1);
+}
+
+fn sameNode(a: L.Cursor, b: L.Cursor) bool {
+    return unsafe blk: {
+        break :blk @intFromPtr(a.node) == @intFromPtr(b.node);
+    };
+}

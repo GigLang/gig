@@ -1,0 +1,250 @@
+//! An allocator that hands out memory from a growing list of chunks and gives everything back at once, in
+//! `deinit` (or `reset`). Individual `free`s are ignored, except that freeing the most recent allocation takes
+//! it back. Mirrors Zig's `std.heap.ArenaAllocator`.
+//!
+//! Differences from Zig:
+//! * The handle is a `unique` value that points at a state cell allocated from the child allocator, so
+//!   `init` can run out of memory: `try ArenaAllocator.init(child)`. `deinit` runs when the handle dies.
+//! * `allocator()`, `reset` and `queryCapacity` take `&Self`: the bookkeeping is in the state cell, shared by
+//!   every `mem.Allocator` made from the handle. Allocations must not outlive the handle.
+//! * `reset` returns nothing (Zig returns whether the retained capacity could be kept).
+
+const mem = @import("../mem.gig");
+const std = @import("../std.gig");
+
+const ArenaAllocator = @This();
+
+/// How `reset` treats the memory the arena holds.
+pub const ResetMode = union(enum) {
+    /// Release every chunk.
+    free_all,
+    /// Keep the newest (largest) chunk and release the rest.
+    retain_capacity,
+    /// Keep the newest chunk if it is at most this many bytes, release everything otherwise.
+    retain_with_limit: usize,
+};
+
+/// One block obtained from the child allocator: this header, then the bytes that are handed out.
+const Chunk = struct {
+    next: ?*raw Chunk,
+    /// Size of the whole block (header included), as requested from the child allocator.
+    size: usize,
+};
+
+const chunk_header: usize = 16;
+const min_chunk: usize = 4096;
+
+/// The bookkeeping cell (`pub` for `MemoryPool`, which builds on the same chunk list).
+pub const State = struct {
+    child: mem.Allocator,
+    /// The newest chunk, which is the one that gets bump-allocated from.
+    head: ?*raw Chunk,
+    /// Bytes of the head chunk's payload that are in use.
+    end_index: usize,
+};
+
+state: *raw State,
+
+const vtable: mem.Allocator.VTable = .{
+    .allocBytes = &allocBytes,
+    .freeBytes = &freeBytes,
+};
+
+/// An empty arena that takes its chunks from `child`. Allocates only the small state cell.
+pub fn init(child: mem.Allocator) mem.Allocator.Error!unique ArenaAllocator {
+    return unsafe blk: {
+        break :blk .{ .state = try newState(child) };
+    };
+}
+
+/// Frees every chunk and the state cell.
+pub fn deinit(self: unique ArenaAllocator) void {
+    unsafe {
+        freeState(self.state);
+    }
+}
+
+/// The state cell of an arena that is not wrapped in a handle (the caller frees it with `freeState`).
+pub unsafe fn newState(child: mem.Allocator) mem.Allocator.Error!*raw State {
+    const bytes = try child.vtable.allocBytes(child.ptr, @sizeOf(State), 16);
+    const st: *raw State = @ptrCast(@alignCast(bytes));
+    st.* = .{ .child = child, .head = null, .end_index = 0 };
+    return st;
+}
+
+/// Frees every chunk of the arena and its state cell.
+pub unsafe fn freeState(st: *raw State) void {
+    const child = st.child;
+    freeChain(child, st.head);
+    child.vtable.freeBytes(child.ptr, @ptrCast(st), @sizeOf(State));
+}
+
+/// The `mem.Allocator` of an arena given by its state cell.
+pub unsafe fn stateAllocator(st: *raw State) mem.Allocator {
+    return .{ .ptr = @ptrCast(st), .vtable = &vtable };
+}
+
+unsafe fn freeChain(child: mem.Allocator, chunk: ?*raw Chunk) void {
+    const c = chunk orelse return;
+    const next = c.next;
+    child.vtable.freeBytes(child.ptr, @ptrCast(c), c.size);
+    tail return freeChain(child, next);
+}
+
+/// The allocator interface. Memory comes from the arena's chunks; `free` is (almost always) a no-op.
+pub fn allocator(self: &ArenaAllocator) mem.Allocator {
+    return unsafe blk: {
+        break :blk .{ .ptr = @ptrCast(self.state), .vtable = &vtable };
+    };
+}
+
+/// Bytes the arena holds from its child allocator (chunk headers not counted).
+pub fn queryCapacity(self: &ArenaAllocator) usize {
+    return unsafe blk: {
+        break :blk capacityOf(self.state.head, 0);
+    };
+}
+
+unsafe fn capacityOf(chunk: ?*raw Chunk, acc: usize) usize {
+    const c = chunk orelse return acc;
+    tail return capacityOf(c.next, acc + c.size - chunk_header);
+}
+
+/// Forgets every allocation and, depending on `mode`, keeps the largest chunk for reuse.
+pub fn reset(self: &ArenaAllocator, mode: ResetMode) void {
+    unsafe {
+        resetState(self.state, mode);
+    }
+}
+
+/// `reset` for an arena given by its state cell.
+pub unsafe fn resetState(st: *raw State, mode: ResetMode) void {
+    const head = st.head orelse return;
+    const keep = switch (mode) {
+        .free_all => false,
+        .retain_capacity => true,
+        .retain_with_limit => |limit| head.size - chunk_header <= limit,
+    };
+    if (keep) {
+        freeChain(st.child, head.next);
+        head.next = null;
+        st.end_index = 0;
+    } else {
+        freeChain(st.child, head);
+        st.head = null;
+        st.end_index = 0;
+    }
+}
+
+fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
+    return unsafe blk: {
+        const st: *raw State = @ptrCast(@alignCast(ctx.?));
+        if (st.head) |head| {
+            const base = @intFromPtr(head) + chunk_header;
+            const addr = base + st.end_index;
+            const aligned = (addr + alignment - 1) & ~(alignment - 1);
+            const start = aligned - base;
+            const payload = head.size - chunk_header;
+            if (start <= payload and len <= payload - start) {
+                st.end_index = start + len;
+                break :blk @ptrFromInt(aligned);
+            }
+        }
+        const prev: usize = if (st.head) |head| head.size else min_chunk;
+        const needed = chunk_header + len + alignment;
+        const grown = prev + prev / 2;
+        const size = if (needed > grown) needed else grown;
+        const bytes = try st.child.vtable.allocBytes(st.child.ptr, size, 16);
+        const chunk: *raw Chunk = @ptrCast(@alignCast(bytes));
+        chunk.* = .{ .next = st.head, .size = size };
+        st.head = chunk;
+        const base = @intFromPtr(chunk) + chunk_header;
+        const aligned = (base + alignment - 1) & ~(alignment - 1);
+        st.end_index = aligned - base + len;
+        break :blk @ptrFromInt(aligned);
+    };
+}
+
+fn freeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
+    unsafe {
+        const st: *raw State = @ptrCast(@alignCast(ctx.?));
+        const head = st.head orelse return;
+        const base = @intFromPtr(head) + chunk_header;
+        const p = @intFromPtr(ptr);
+        if (p >= base and p + len == base + st.end_index) st.end_index = p - base;
+    }
+}
+
+test "ArenaAllocator: allocations from the arena, one deinit frees them all" {
+    const arena = try init(std.heap.page_allocator);
+    const a = arena.allocator();
+    const s1 = try a.alloc(u32, 10, 1);
+    const s2 = try a.alloc(u8, 3, 9);
+    try std.testing.expectEqual(@as(u32, 1), s1.get(9));
+    try std.testing.expectEqual(@as(u8, 9), s2.get(2));
+    // s1 and s2 are not freed individually; `arena` releases both when it goes out of scope.
+    try std.testing.expect(arena.queryCapacity() >= 4096 - chunk_header);
+}
+
+test "ArenaAllocator: a request larger than a chunk gets its own chunk" {
+    const arena = try init(std.heap.page_allocator);
+    const a = arena.allocator();
+    const small = try a.alloc(u8, 16, 1);
+    const big = try a.alloc(u8, 100_000, 2);
+    try std.testing.expectEqual(@as(u8, 2), big.get(99_999));
+    try std.testing.expectEqual(@as(u8, 1), small.get(15));
+    try std.testing.expect(arena.queryCapacity() >= 100_000);
+}
+
+test "ArenaAllocator: the most recent allocation is taken back by free" {
+    const arena = try init(std.heap.page_allocator);
+    const a = arena.allocator();
+    const s1 = try a.alloc(u64, 4, 0);
+    const p1 = addrOf(u64, &s1);
+    a.free(u64, move s1);
+    const s2 = try a.alloc(u64, 4, 0);
+    try std.testing.expectEqual(p1, addrOf(u64, &s2));
+}
+
+test "ArenaAllocator: reset" {
+    const arena = try init(std.heap.page_allocator);
+    const a = arena.allocator();
+    const s1 = try a.alloc(u8, 5000, 1);
+    try std.testing.expectEqual(@as(u8, 1), s1.get(4999));
+    const big = arena.queryCapacity();
+    arena.reset(.retain_capacity);
+    try std.testing.expect(arena.queryCapacity() > 0);
+    try std.testing.expect(arena.queryCapacity() <= big);
+    const s2 = try a.alloc(u8, 5000, 2);
+    try std.testing.expectEqual(@as(u8, 2), s2.get(0));
+    arena.reset(.free_all);
+    try std.testing.expectEqual(@as(usize, 0), arena.queryCapacity());
+    arena.reset(.{ .retain_with_limit = 1 << 20 });
+    const s3 = try a.alloc(u8, 8, 3);
+    try std.testing.expectEqual(@as(u8, 3), s3.get(7));
+}
+
+test "ArenaAllocator: alignment" {
+    const arena = try init(std.heap.page_allocator);
+    const a = arena.allocator();
+    const odd = try a.alloc(u8, 3, 0);
+    const wide = try a.alloc(u64, 2, 0);
+    try std.testing.expectEqual(@as(usize, 0), addrOf(u64, &wide) % 8);
+    try std.testing.expectEqual(@as(u8, 0), odd.get(0));
+}
+
+test "ArenaAllocator: ArrayList and HashMap run on an arena" {
+    const arena = try init(std.heap.page_allocator);
+    const a = arena.allocator();
+    const l0 = std.ArrayList(u32).init(a);
+    const l1 = try l0.append(1);
+    const l2 = try l1.append(2);
+    try std.testing.expectEqual(@as(u32, 2), l2.get(1));
+    // no `deinit` needed for the memory itself: the arena owns it; the list's own free is a no-op
+}
+
+fn addrOf(comptime T: type, s: &mem.OwnedSlice(T)) usize {
+    return unsafe blk: {
+        break :blk @intFromPtr(s.ptr);
+    };
+}

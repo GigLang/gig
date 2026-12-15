@@ -1,0 +1,572 @@
+//! Priority queue (binary heap) for storing generic data. Mirrors Zig's `std.PriorityQueue`.
+//!
+//! `compareFn` returns `Order.lt` when its second argument should get popped before its third argument,
+//! `Order.eq` if they are of equal priority, or `Order.gt` if the third should be popped first. To make `pop`
+//! return the smallest number, give it `fn (context: void, a: T, b: T) Order { return std.math.order(a, b); }`.
+//!
+//! Differences from Zig:
+//! * It is a `unique` handle that owns its buffer, with the allocator stored in it (like `ArrayList`):
+//!   `init(allocator, context)` instead of `.empty`/`initContext`; `deinit()` runs when it dies.
+//! * Operations consume the queue and return it: `push`, `pushSlice`, `update`, ... return
+//!   `Error!unique Self`; `pop` and `popIndex` return `.{ queue, item }`.
+//! * `peek`, `count`, `capacity`, `items` and `iterator().next(&queue)` only borrow it.
+//! * `items()` is the heap array in heap order (index 0 is the next to pop), not a sorted slice.
+
+const mem = @import("mem.gig");
+const math = @import("math.gig");
+const RawList = @import("RawList.gig").RawList;
+const std = @import("std.gig");
+
+const Order = math.Order;
+
+pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareFn: fn (context: Context, a: T, b: T) Order) type {
+    return struct {
+        alloc: mem.Allocator,
+        ptr: ?[*]raw T,
+        len: usize,
+        cap: usize,
+        // WALL: a `void` field makes `with` crash the x86_64 backend (`store: (none)`), so the context
+        // is held in a struct that also has a byte.
+        ctx: Held,
+
+        const Self = @This();
+        const Held = struct { value: Context, pad: u8 };
+        const Raw = RawList(T);
+
+        pub const Error = mem.Allocator.Error;
+
+        /// A queue containing no elements.
+        pub fn init(allocator: mem.Allocator, context: Context) unique Self {
+            return .{ .alloc = allocator, .ptr = null, .len = 0, .cap = 0, .ctx = .{ .value = context, .pad = 0 } };
+        }
+
+        /// Free memory used by the queue.
+        pub fn deinit(self: unique Self) void {
+            unsafe {
+                if (self.ptr) |p| {
+                    if (self.cap > 0) self.alloc.vtable.freeBytes(self.alloc.ptr, @ptrCast(p), Raw.bytesOf(self.cap));
+                }
+            }
+        }
+
+        fn adopt(q: unique Self, r: Raw) unique Self {
+            return with(move q, .{ .ptr = r.ptr, .len = r.len, .cap = r.cap });
+        }
+
+        // ---- inserting ------------------------------------------------------------------------------
+
+        /// Insert a new element, maintaining priority.
+        pub fn push(self: unique Self, elem: T) Error!unique Self {
+            const r = try Raw.of(self.alloc, self.ptr, self.len, self.cap).append(elem);
+            const q = adopt(move self, r);
+            unsafe {
+                siftUp(&q, q.ptr.?, q.len - 1);
+            }
+            return q;
+        }
+
+        /// Add each element in `elems` to the queue.
+        pub fn pushSlice(self: unique Self, elems: []T) Error!unique Self {
+            const r = try Raw.of(self.alloc, self.ptr, self.len, self.cap).ensureUnusedCapacity(elems.len);
+            const q = adopt(move self, r);
+            return pushEach(move q, elems, 0);
+        }
+
+        fn pushEach(q: unique Self, elems: []T, i: usize) unique Self {
+            if (i >= elems.len) return q;
+            const r = Raw.of(q.alloc, q.ptr, q.len, q.cap).appendAssumeCapacity(elems[i]);
+            const q2 = adopt(move q, r);
+            unsafe {
+                siftUp(&q2, q2.ptr.?, q2.len - 1);
+            }
+            tail return pushEach(move q2, elems, i + 1);
+        }
+
+        /// Moves `p[start]` up until its parent is not after it.
+        unsafe fn siftUp(q: &Self, p: [*]raw T, start: usize) void {
+            const child = p[start];
+            return siftUpFrom(q, p, child, start);
+        }
+
+        unsafe fn siftUpFrom(q: &Self, p: [*]raw T, child: T, child_index: usize) void {
+            if (child_index == 0) {
+                p[0] = child;
+                return;
+            }
+            const parent_index = (child_index - 1) >> 1;
+            const parent = p[parent_index];
+            if (compareFn(q.ctx.value, child, parent) != .lt) {
+                p[child_index] = child;
+                return;
+            }
+            p[child_index] = parent;
+            tail return siftUpFrom(q, p, child, parent_index);
+        }
+
+        /// Moves `p[target_index]` down until its children are not before it.
+        unsafe fn siftDown(q: &Self, p: [*]raw T, n: usize, target_index: usize) void {
+            const target = p[target_index];
+            return siftDownFrom(q, p, n, target, target_index);
+        }
+
+        unsafe fn siftDownFrom(q: &Self, p: [*]raw T, n: usize, target: T, index: usize) void {
+            if (index > (~@as(usize, 0)) / 2 or (index * 2) | 1 >= n) {
+                p[index] = target;
+                return;
+            }
+            const left = (index * 2) | 1;
+            const right = left + 1;
+            const lesser = if (right < n and compareFn(q.ctx.value, p[right], p[left]) == .lt) right else left;
+            if (compareFn(q.ctx.value, target, p[lesser]) == .lt) {
+                p[index] = target;
+                return;
+            }
+            p[index] = p[lesser];
+            tail return siftDownFrom(q, p, n, target, lesser);
+        }
+
+        // ---- removing -------------------------------------------------------------------------------
+
+        /// Look at the highest priority element in the queue. Returns `null` if empty.
+        pub fn peek(self: &Self) ?T {
+            if (self.len == 0) return null;
+            return unsafe blk: {
+                break :blk self.ptr.?[0];
+            };
+        }
+
+        /// Remove and return the highest priority element from the queue. Returns `null` if empty.
+        pub fn pop(self: unique Self) struct { unique Self, ?T } {
+            if (self.len == 0) return .{ move self, null };
+            const q, const item = self.popIndex(0);
+            return .{ move q, item };
+        }
+
+        /// Remove and return element at index. Indices are in the same order as `items()`, which is not
+        /// necessarily priority order.
+        pub fn popIndex(self: unique Self, index: usize) struct { unique Self, T } {
+            if (index >= self.len) @panic("PriorityQueue.popIndex: index out of bounds");
+            const n = self.len - 1;
+            const item = unsafe blk: {
+                const p = self.ptr.?;
+                const taken = p[index];
+                p[index] = p[n];
+                break :blk taken;
+            };
+            const q = with(move self, .{ .len = n });
+            unsafe {
+                if (index == n) {
+                    // last element removed, nothing more to do
+                } else if (index == 0) {
+                    siftDown(&q, q.ptr.?, n, index);
+                } else {
+                    const p = q.ptr.?;
+                    const moved = p[index];
+                    const parent = p[(index - 1) >> 1];
+                    if (compareFn(q.ctx.value, moved, parent) == .gt) {
+                        siftDown(&q, p, n, index);
+                    } else {
+                        siftUp(&q, p, index);
+                    }
+                }
+            }
+            return .{ move q, item };
+        }
+
+        /// Replace an element in the queue with a new element, maintaining priority. If the element being
+        /// updated (the first one that compares `.eq` to `elem`) is not there, `error.ElementNotFound`
+        /// (the queue is consumed).
+        pub fn update(self: unique Self, elem: T, new_elem: T) error{ElementNotFound}!unique Self {
+            const idx = findEq(&self, elem, 0) orelse return error.ElementNotFound;
+            const old_elem = unsafe blk: {
+                const p = self.ptr.?;
+                const old = p[idx];
+                p[idx] = new_elem;
+                break :blk old;
+            };
+            unsafe {
+                switch (compareFn(self.ctx.value, new_elem, old_elem)) {
+                    .lt => siftUp(&self, self.ptr.?, idx),
+                    .gt => siftDown(&self, self.ptr.?, self.len, idx),
+                    .eq => {},
+                }
+            }
+            return move self;
+        }
+
+        fn findEq(q: &Self, elem: T, i: usize) ?usize {
+            if (i >= q.len) return null;
+            const item = unsafe blk: {
+                break :blk q.ptr.?[i];
+            };
+            if (compareFn(q.ctx.value, item, elem) == .eq) return i;
+            tail return findEq(q, elem, i + 1);
+        }
+
+        // ---- size and capacity ----------------------------------------------------------------------
+
+        /// Return the number of elements remaining in the priority queue.
+        pub fn count(self: &Self) usize {
+            return self.len;
+        }
+
+        /// Return the number of elements that can be added to the queue before more memory is allocated.
+        pub fn capacity(self: &Self) usize {
+            return self.cap;
+        }
+
+        /// The elements in heap order (not sorted).
+        pub fn items(self: &Self) []T {
+            return unsafe blk: {
+                const p = self.ptr orelse break :blk &.{};
+                const ro: [*]raw const T = p;
+                break :blk ro[0..self.len];
+            };
+        }
+
+        /// Ensure that the queue can fit at least `new_capacity` items.
+        pub fn ensureTotalCapacity(self: unique Self, new_capacity: usize) Error!unique Self {
+            const r = try Raw.of(self.alloc, self.ptr, self.len, self.cap).ensureTotalCapacity(new_capacity);
+            return adopt(move self, r);
+        }
+
+        /// Modify the array so that it can hold exactly `new_capacity` items (if that is more than now).
+        pub fn ensureTotalCapacityPrecise(self: unique Self, new_capacity: usize) Error!unique Self {
+            const r = try Raw.of(self.alloc, self.ptr, self.len, self.cap).ensureTotalCapacityPrecise(new_capacity);
+            return adopt(move self, r);
+        }
+
+        /// Ensure that the queue can fit at least `additional_count` **more** items.
+        pub fn ensureUnusedCapacity(self: unique Self, additional_count: usize) Error!unique Self {
+            return self.ensureTotalCapacity(self.len + additional_count);
+        }
+
+        /// Reduce allocated capacity to `new_capacity` (at least the number of elements).
+        pub fn shrinkAndFree(self: unique Self, new_capacity: usize) unique Self {
+            if (new_capacity > self.cap) @panic("PriorityQueue.shrinkAndFree: capacity grows");
+            if (new_capacity < self.len) @panic("PriorityQueue.shrinkAndFree: cannot shrink below the length");
+            const r = Raw.of(self.alloc, self.ptr, self.len, self.cap).shrinkAndFree(new_capacity);
+            return adopt(move self, r);
+        }
+
+        /// Remove all elements.
+        pub fn clearRetainingCapacity(self: unique Self) unique Self {
+            return with(move self, .{ .len = 0 });
+        }
+
+        /// Remove all elements and free the buffer.
+        pub fn clearAndFree(self: unique Self) unique Self {
+            const r = Raw.of(self.alloc, self.ptr, self.len, self.cap).clearAndFree();
+            return adopt(move self, r);
+        }
+
+        /// The queue takes ownership of `slice` (allocated from `allocator`) and makes it a heap.
+        pub fn fromOwnedSlice(allocator: mem.Allocator, slice: unique mem.OwnedSlice(T), context: Context) unique Self {
+            if (slice.len == 0) {
+                allocator.free(T, move slice);
+                return init(allocator, context);
+            }
+            const n = slice.len;
+            const q: unique Self = .{ .alloc = allocator, .ptr = slice.ptr, .len = n, .cap = n, .ctx = .{ .value = context, .pad = 0 } };
+            return heapify(move q, n >> 1);
+        }
+
+        fn heapify(q: unique Self, i: usize) unique Self {
+            if (i == 0) return q;
+            unsafe {
+                siftDown(&q, q.ptr.?, q.len, i - 1);
+            }
+            tail return heapify(move q, i - 1);
+        }
+
+        // ---- iteration ------------------------------------------------------------------------------
+
+        /// Walks the queue without consuming it, in `items()` order. Invalid after the queue changes.
+        pub const Iterator = struct {
+            index: usize,
+
+            pub fn next(it: Iterator, queue: &Self) struct { Iterator, ?T } {
+                if (it.index >= queue.len) return .{ it, null };
+                const v = unsafe blk: {
+                    break :blk queue.ptr.?[it.index];
+                };
+                return .{ .{ .index = it.index + 1 }, v };
+            }
+
+            pub fn reset(it: Iterator) Iterator {
+                _ = it;
+                return .{ .index = 0 };
+            }
+        };
+
+        pub fn iterator(self: &Self) Iterator {
+            _ = self;
+            return .{ .index = 0 };
+        }
+    };
+}
+
+fn lessThan(context: void, a: u32, b: u32) Order {
+    _ = context;
+    return math.order(a, b);
+}
+
+fn greaterThan(context: void, a: u32, b: u32) Order {
+    return lessThan(context, a, b).invert();
+}
+
+const MinHeap = PriorityQueue(u32, void, lessThan);
+const MaxHeap = PriorityQueue(u32, void, greaterThan);
+
+fn pushAll(q: unique MinHeap, elems: []u32, i: usize) !unique MinHeap {
+    if (i >= elems.len) return q;
+    const q2 = try q.push(elems[i]);
+    tail return pushAll(move q2, elems, i + 1);
+}
+
+fn pushAllMax(q: unique MaxHeap, elems: []u32, i: usize) !unique MaxHeap {
+    if (i >= elems.len) return q;
+    const q2 = try q.push(elems[i]);
+    tail return pushAllMax(move q2, elems, i + 1);
+}
+
+/// Pops the queue once per element of `expected` and compares.
+fn expectPops(q: unique MinHeap, expected: []u32, i: usize) !void {
+    if (i >= expected.len) {
+        const rest, const none = q.pop();
+        try std.testing.expectEqual(@as(?u32, null), none);
+        rest.deinit();
+        return;
+    }
+    const q2, const got = q.pop();
+    try std.testing.expectEqual(@as(?u32, expected[i]), got);
+    tail return expectPops(move q2, expected, i + 1);
+}
+
+fn expectPopsMax(q: unique MaxHeap, expected: []u32, i: usize) !void {
+    if (i >= expected.len) {
+        q.deinit();
+        return;
+    }
+    const q2, const got = q.pop();
+    try std.testing.expectEqual(@as(?u32, expected[i]), got);
+    tail return expectPopsMax(move q2, expected, i + 1);
+}
+
+const test_items = [_]u32{ 15, 7, 21, 14, 13, 22, 12, 6, 7, 25, 5, 24, 11, 16, 15, 24, 2, 1 };
+const test_sorted = [_]u32{ 1, 2, 5, 6, 7, 7, 11, 12, 13, 14, 15, 15, 16, 21, 22, 24, 24, 25 };
+
+test "PriorityQueue: add and remove min heap" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 54, 12, 7, 23, 25, 13 }, 0);
+    try expectPops(move q, &.{ 7, 12, 13, 23, 25, 54 }, 0);
+}
+
+test "PriorityQueue: add and remove same min heap" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 1, 1, 2, 2, 1, 1 }, 0);
+    try expectPops(move q, &.{ 1, 1, 1, 1, 2, 2 }, 0);
+}
+
+test "PriorityQueue: pop on empty" {
+    const q = MinHeap.init(std.testing.allocator, {});
+    const q2, const v = q.pop();
+    try std.testing.expect(v == null);
+    q2.deinit();
+}
+
+test "PriorityQueue: edge case 3 elements" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 9, 3, 2 }, 0);
+    try expectPops(move q, &.{ 2, 3, 9 }, 0);
+}
+
+test "PriorityQueue: peek" {
+    const q = MinHeap.init(std.testing.allocator, {});
+    try std.testing.expect(q.peek() == null);
+    const q2 = try pushAll(move q, &.{ 9, 3, 2 }, 0);
+    try std.testing.expectEqual(@as(u32, 2), q2.peek().?);
+    try std.testing.expectEqual(@as(u32, 2), q2.peek().?);
+    q2.deinit();
+}
+
+test "PriorityQueue: sift up with odd indices" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &test_items, 0);
+    try expectPops(move q, &test_sorted, 0);
+}
+
+test "PriorityQueue: pushSlice" {
+    const q = try MinHeap.init(std.testing.allocator, {}).pushSlice(&test_items);
+    try expectPops(move q, &test_sorted, 0);
+}
+
+test "PriorityQueue: fromOwnedSlice trivial cases" {
+    const a = std.testing.allocator;
+    const empty = try a.alloc(u32, 0, 0);
+    const q0 = MinHeap.fromOwnedSlice(a, move empty, {});
+    try std.testing.expectEqual(@as(usize, 0), q0.count());
+    const q0b, const none = q0.pop();
+    try std.testing.expect(none == null);
+    q0b.deinit();
+
+    const one = try a.alloc(u32, 1, 1);
+    const q1 = MinHeap.fromOwnedSlice(a, move one, {});
+    try std.testing.expectEqual(@as(usize, 1), q1.count());
+    const q1b, const v = q1.pop();
+    try std.testing.expectEqual(@as(?u32, 1), v);
+    const q1c, const none2 = q1b.pop();
+    try std.testing.expect(none2 == null);
+    q1c.deinit();
+}
+
+test "PriorityQueue: fromOwnedSlice" {
+    const a = std.testing.allocator;
+    const heap_items = try a.alloc(u32, test_items.len, 0);
+    const filled = fillFrom(move heap_items, &test_items, 0);
+    const q = MinHeap.fromOwnedSlice(a, move filled, {});
+    try expectPops(move q, &test_sorted, 0);
+}
+
+fn fillFrom(s: unique mem.OwnedSlice(u32), src: []u32, i: usize) unique mem.OwnedSlice(u32) {
+    if (i >= src.len) return s;
+    const s2 = s.set(i, src[i]);
+    tail return fillFrom(move s2, src, i + 1);
+}
+
+test "PriorityQueue: add and remove max heap" {
+    const q = try pushAllMax(MaxHeap.init(std.testing.allocator, {}), &.{ 54, 12, 7, 23, 25, 13 }, 0);
+    try expectPopsMax(move q, &.{ 54, 25, 23, 13, 12, 7 }, 0);
+}
+
+test "PriorityQueue: add and remove same max heap" {
+    const q = try pushAllMax(MaxHeap.init(std.testing.allocator, {}), &.{ 1, 1, 2, 2, 1, 1 }, 0);
+    try expectPopsMax(move q, &.{ 2, 2, 1, 1, 1, 1 }, 0);
+}
+
+test "PriorityQueue: iterator" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 54, 12, 7, 23, 25, 13 }, 0);
+    // the sum of what the iterator yields is the sum of what went in, and it yields every element once
+    try std.testing.expectEqual(@as(u32, 54 + 12 + 7 + 23 + 25 + 13), iterSum(&q, q.iterator(), 0, 0)[0]);
+    try std.testing.expectEqual(@as(u32, 6), iterSum(&q, q.iterator(), 0, 0)[1]);
+    q.deinit();
+}
+
+fn iterSum(q: &MinHeap, it: MinHeap.Iterator, sum: u32, n: u32) struct { u32, u32 } {
+    const it2, const v = it.next(q);
+    const e = v orelse return .{ sum, n };
+    tail return iterSum(q, it2, sum + e, n + 1);
+}
+
+test "PriorityQueue: iterator while empty" {
+    const q = MinHeap.init(std.testing.allocator, {});
+    _, const v = q.iterator().next(&q);
+    try std.testing.expect(v == null);
+    q.deinit();
+}
+
+test "PriorityQueue: remove at index" {
+    const q = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 2, 1, 8, 9, 3, 4, 5 }, 0);
+    const two_idx = indexOfItem(&q, 2, 0).?;
+    const q2, const removed = q.popIndex(two_idx);
+    try std.testing.expectEqual(@as(u32, 2), removed);
+    try expectPops(move q2, &.{ 1, 3, 4, 5, 8, 9 }, 0);
+}
+
+fn indexOfItem(q: &MinHeap, v: u32, i: usize) ?usize {
+    const items = q.items();
+    if (i >= items.len) return null;
+    if (items[i] == v) return i;
+    tail return indexOfItem(q, v, i + 1);
+}
+
+test "PriorityQueue: shrinkAndFree" {
+    const q0 = try MinHeap.init(std.testing.allocator, {}).ensureTotalCapacity(4);
+    try std.testing.expect(q0.capacity() >= 4);
+    const q1 = try pushAll(move q0, &.{ 1, 2, 3 }, 0);
+    try std.testing.expect(q1.capacity() >= 4);
+    try std.testing.expectEqual(@as(usize, 3), q1.count());
+    const q2 = q1.shrinkAndFree(3);
+    try std.testing.expectEqual(@as(usize, 3), q2.capacity());
+    try std.testing.expectEqual(@as(usize, 3), q2.count());
+    try expectPops(move q2, &.{ 1, 2, 3 }, 0);
+}
+
+test "PriorityQueue: update min heap" {
+    const q0 = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 55, 44, 11 }, 0);
+    const q1 = try q0.update(55, 5);
+    const q2 = try q1.update(44, 4);
+    const q3 = try q2.update(11, 1);
+    try expectPops(move q3, &.{ 1, 4, 5 }, 0);
+}
+
+test "PriorityQueue: update same min heap" {
+    const q0 = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{ 1, 1, 2, 2 }, 0);
+    const q1 = try q0.update(1, 5);
+    const q2 = try q1.update(2, 4);
+    try expectPops(move q2, &.{ 1, 2, 4, 5 }, 0);
+}
+
+test "PriorityQueue: update max heap" {
+    const q0 = try pushAllMax(MaxHeap.init(std.testing.allocator, {}), &.{ 55, 44, 11 }, 0);
+    const q1 = try q0.update(55, 5);
+    const q2 = try q1.update(44, 1);
+    const q3 = try q2.update(11, 4);
+    try expectPopsMax(move q3, &.{ 5, 4, 1 }, 0);
+}
+
+test "PriorityQueue: update same max heap" {
+    const q0 = try pushAllMax(MaxHeap.init(std.testing.allocator, {}), &.{ 1, 1, 2, 2 }, 0);
+    const q1 = try q0.update(1, 5);
+    const q2 = try q1.update(2, 4);
+    try expectPopsMax(move q2, &.{ 5, 4, 2, 1 }, 0);
+}
+
+test "PriorityQueue: update after remove" {
+    const q0 = try pushAll(MinHeap.init(std.testing.allocator, {}), &.{1}, 0);
+    const q1, const v = q0.pop();
+    try std.testing.expectEqual(@as(?u32, 1), v);
+    try std.testing.expectError(error.ElementNotFound, q1.update(1, 1));
+}
+
+test "PriorityQueue: siftUp in remove" {
+    const q0 = try MinHeap.init(std.testing.allocator, {}).pushSlice(&.{ 0, 1, 100, 2, 3, 101, 102, 4, 5, 6, 7, 103, 104, 105, 106, 8 });
+    const idx = indexOfItem(&q0, 102, 0).?;
+    const q1, _ = q0.popIndex(idx);
+    try expectPops(move q1, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 100, 101, 103, 104, 105, 106 }, 0);
+}
+
+fn contextLessThan(context: []u32, a: usize, b: usize) Order {
+    return math.order(context[a], context[b]);
+}
+
+const MinHeapWithContext = PriorityQueue(usize, []u32, contextLessThan);
+
+fn pushAllCtx(q: unique MinHeapWithContext, n: usize, i: usize) !unique MinHeapWithContext {
+    if (i >= n) return q;
+    const q2 = try q.push(i);
+    tail return pushAllCtx(move q2, n, i + 1);
+}
+
+test "PriorityQueue: add and remove min heap with context comparator" {
+    const context = [_]u32{ 5, 3, 4, 2, 2, 8, 0 };
+    const q0 = try pushAllCtx(MinHeapWithContext.init(std.testing.allocator, &context), 7, 0);
+    const expected = [_]usize{ 6, 4, 3, 1, 2, 0, 5 };
+    try expectPopsCtx(move q0, &expected, 0);
+}
+
+fn expectPopsCtx(q: unique MinHeapWithContext, expected: []usize, i: usize) !void {
+    if (i >= expected.len) {
+        q.deinit();
+        return;
+    }
+    const q2, const got = q.pop();
+    try std.testing.expectEqual(@as(?usize, expected[i]), got);
+    tail return expectPopsCtx(move q2, expected, i + 1);
+}
+
+test "PriorityQueue: no leaks with the test allocator" {
+    const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
+    const q = try pushAll(MinHeap.init(ta.allocator(), {}), &test_items, 0);
+    const q2 = q.clearAndFree();
+    try std.testing.expectEqual(@as(usize, 0), q2.capacity());
+    const q3 = try pushAll(move q2, &.{ 3, 2, 1 }, 0);
+    q3.deinit();
+    try std.testing.expect(ta.finish() == .ok);
+}

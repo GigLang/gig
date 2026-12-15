@@ -1,0 +1,189 @@
+//! `MemoryPool(Item)`: a pool of `Item`-sized cells. `create` takes a cell (reusing one that `destroy` gave
+//! back), `destroy` returns it; the memory itself comes from an arena and goes back to the child allocator
+//! in `deinit`. Mirrors Zig's `std.heap.MemoryPool`.
+//!
+//! Differences from Zig:
+//! * `create(value)` returns a `unique OwnedBox(Item)` holding `value`; `destroy` consumes it. Boxes must not
+//!   outlive the pool (as in Zig, `deinit` frees the cells whether or not they were destroyed).
+//! * The pool is a `unique` handle to a state cell; `create`, `destroy`, `reset` take `&Self` because they
+//!   change only that cell.
+//! * `init` allocates the state cell, so it can fail.
+
+const mem = @import("../mem.gig");
+const std = @import("../std.gig");
+const Arena = @import("ArenaAllocator.gig");
+
+pub fn MemoryPool(comptime Item: type) type {
+    return struct {
+        state: *raw State,
+
+        const Self = @This();
+
+        const Node = struct {
+            next: ?*raw Node,
+        };
+
+        const State = struct {
+            child: mem.Allocator,
+            arena: *raw Arena.State,
+            free_list: ?*raw Node,
+        };
+
+        const item_size: usize = if (@sizeOf(Item) > @sizeOf(Node)) @sizeOf(Item) else @sizeOf(Node);
+        const item_align: usize = if (@alignOf(Item) > @alignOf(Node)) @alignOf(Item) else @alignOf(Node);
+
+        /// An empty pool whose cells come from `child`.
+        pub fn init(child: mem.Allocator) mem.Allocator.Error!unique Self {
+            return unsafe blk: {
+                const arena = try Arena.newState(child);
+                const bytes = child.vtable.allocBytes(child.ptr, @sizeOf(State), 16) catch |err| {
+                    Arena.freeState(arena);
+                    break :blk err;
+                };
+                const st: *raw State = @ptrCast(@alignCast(bytes));
+                st.* = .{ .child = child, .arena = arena, .free_list = null };
+                break :blk .{ .state = st };
+            };
+        }
+
+        /// A pool with `initial_size` cells already set aside.
+        pub fn initPreheated(child: mem.Allocator, initial_size: usize) mem.Allocator.Error!unique Self {
+            const pool = try init(child);
+            try pool.preheat(initial_size);
+            return pool;
+        }
+
+        /// Frees every cell, destroyed or not, and the state cell.
+        pub fn deinit(self: unique Self) void {
+            unsafe {
+                const st = self.state;
+                const child = st.child;
+                Arena.freeState(st.arena);
+                child.vtable.freeBytes(child.ptr, @ptrCast(st), @sizeOf(State));
+            }
+        }
+
+        /// Sets `n` more cells aside so that the next `n` calls of `create` cannot fail.
+        pub fn preheat(self: &Self, n: usize) mem.Allocator.Error!void {
+            return unsafe blk: {
+                const st = self.state;
+                const a = Arena.stateAllocator(st.arena);
+                for (0..n) |_| {
+                    const bytes = try a.vtable.allocBytes(a.ptr, item_size, item_align);
+                    const node: *raw Node = @ptrCast(@alignCast(bytes));
+                    node.next = st.free_list;
+                    st.free_list = node;
+                }
+                break :blk {};
+            };
+        }
+
+        /// A cell holding `value`.
+        pub fn create(self: &Self, value: Item) mem.Allocator.Error!unique mem.OwnedBox(Item) {
+            return unsafe blk: {
+                const st = self.state;
+                if (st.free_list) |node| {
+                    st.free_list = node.next;
+                    const item: *raw Item = @ptrCast(@alignCast(node));
+                    item.* = value;
+                    break :blk .{ .ptr = item };
+                }
+                const a = Arena.stateAllocator(st.arena);
+                const bytes = try a.vtable.allocBytes(a.ptr, item_size, item_align);
+                const item: *raw Item = @ptrCast(@alignCast(bytes));
+                item.* = value;
+                break :blk .{ .ptr = item };
+            };
+        }
+
+        /// Gives the cell back; the next `create` may reuse it.
+        pub fn destroy(self: &Self, box: unique mem.OwnedBox(Item)) void {
+            unsafe {
+                const st = self.state;
+                const node: *raw Node = @ptrCast(@alignCast(box.ptr));
+                node.next = st.free_list;
+                st.free_list = node;
+            }
+        }
+
+        /// Forgets every cell (outstanding boxes become invalid) and keeps the memory for reuse.
+        pub fn reset(self: &Self) void {
+            unsafe {
+                const st = self.state;
+                Arena.resetState(st.arena, .retain_capacity);
+                st.free_list = null;
+            }
+        }
+    };
+}
+
+const Pool = MemoryPool(u32);
+
+test "MemoryPool: basic" {
+    const pool = try Pool.init(std.heap.page_allocator);
+    const p1 = try pool.create(1);
+    const p2 = try pool.create(2);
+    const p3 = try pool.create(3);
+    try std.testing.expectEqual(@as(u32, 1), p1.get());
+    try std.testing.expectEqual(@as(u32, 3), p3.get());
+    const a1 = addrOf(&p1);
+    pool.destroy(move p1);
+    pool.destroy(move p2);
+    const p4 = try pool.create(4);
+    // the most recently destroyed cell comes back first
+    try std.testing.expect(addrOf(&p4) != a1);
+    try std.testing.expectEqual(@as(u32, 4), p4.get());
+    const p5 = try pool.create(5);
+    try std.testing.expectEqual(a1, addrOf(&p5));
+    pool.destroy(move p3);
+    pool.destroy(move p4);
+    pool.destroy(move p5);
+}
+
+test "MemoryPool: preheating" {
+    const pool = try Pool.initPreheated(std.heap.page_allocator, 4);
+    const b = try pool.create(10);
+    const c = try pool.create(20);
+    const d = try pool.create(30);
+    const e = try pool.create(40);
+    try std.testing.expectEqual(@as(u32, 40), e.get());
+    pool.destroy(move b);
+    pool.destroy(move c);
+    pool.destroy(move d);
+    pool.destroy(move e);
+}
+
+test "MemoryPool: reset keeps the memory usable" {
+    const pool = try Pool.init(std.heap.page_allocator);
+    const a = try pool.create(7);
+    _ = a.get();
+    pool.reset();
+    const b = try pool.create(9);
+    try std.testing.expectEqual(@as(u32, 9), b.get());
+    pool.destroy(move b);
+}
+
+test "MemoryPool: large struct items and many cells" {
+    const Big = struct { a: u64, b: [8]u8 };
+    const BigPool = MemoryPool(Big);
+    const pool = try BigPool.init(std.heap.page_allocator);
+    const x = try pool.create(.{ .a = 5, .b = .{ 1, 2, 3, 4, 5, 6, 7, 8 } });
+    try std.testing.expectEqual(@as(u64, 5), x.get().a);
+    try std.testing.expectEqual(@as(u8, 8), x.get().b[7]);
+    pool.destroy(move x);
+    try fillAndDrain(BigPool, &pool, 500);
+}
+
+fn fillAndDrain(comptime P: type, pool: &P, n: usize) !void {
+    if (n == 0) return;
+    const t = try pool.create(.{ .a = n, .b = .{ 0, 0, 0, 0, 0, 0, 0, 0 } });
+    try std.testing.expectEqual(@as(u64, n), t.get().a);
+    pool.destroy(move t);
+    tail return fillAndDrain(P, pool, n - 1);
+}
+
+fn addrOf(box: &mem.OwnedBox(u32)) usize {
+    return unsafe blk: {
+        break :blk @intFromPtr(box.ptr);
+    };
+}
