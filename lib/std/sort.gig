@@ -1,0 +1,949 @@
+//! Sorting and searching in sorted slices.
+//!
+//! Zig sorts a `[]T` in place. A Gig slice is read-only, so the sorts take the buffer as a
+//! `unique OwnedSlice(T)` (what `Allocator.alloc` and `dupe` return), reorder it in place and return it:
+//!
+//! ```
+//! const sorted = std.sort.pdq(u32, move items, {}, std.sort.asc(u32));
+//! ```
+//!
+//! `sortedArray` sorts a small array by value. The `*Context` variants take `context.lessThan(i, j)` and
+//! `context.swap(i, j)` by index, as in Zig; their `swap` writes through a raw pointer, so it is `unsafe`
+//! inside (see `SliceContext`). The searches and the predicates only read, and take a plain `[]T`.
+//!
+//! Deviations: `pdq` is an introsort and `block` a SymMerge sort (see `sort/pdq.gig`, `sort/block.gig`).
+
+const std = @import("std.gig");
+const mem = std.mem;
+const math = std.math;
+const testing = std.testing;
+
+pub const Mode = enum { stable, unstable };
+
+pub const block = @import("sort/block.gig").block;
+pub const blockContext = @import("sort/block.gig").blockContext;
+pub const pdq = @import("sort/pdq.gig").pdq;
+pub const pdqContext = @import("sort/pdq.gig").pdqContext;
+
+/// The context that sorts the elements of a buffer by `lessThanFn`: `lessThan` and `swap` take indices.
+/// `ptr` is the buffer of a `unique OwnedSlice(T)`, which the sorts hold on to while they run.
+pub fn SliceContext(comptime T: type, comptime SubContext: type, comptime lessThanFn: fn (SubContext, lhs: T, rhs: T) bool) type {
+    return struct {
+        ptr: [*]raw T,
+        sub_ctx: SubContext,
+
+        pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+            return unsafe blk: {
+                break :blk lessThanFn(ctx.sub_ctx, ctx.ptr[a], ctx.ptr[b]);
+            };
+        }
+
+        pub fn swap(ctx: @This(), a: usize, b: usize) void {
+            unsafe {
+                const tmp = ctx.ptr[a];
+                ctx.ptr[a] = ctx.ptr[b];
+                ctx.ptr[b] = tmp;
+            }
+        }
+    };
+}
+
+/// Stable in-place sort. O(n) best case, O(pow(n, 2)) worst case.
+/// O(1) memory (no allocator required).
+/// Sorts in ascending order with respect to the given `lessThan` function.
+pub fn insertion(
+    comptime T: type,
+    items: unique mem.OwnedSlice(T),
+    context: anytype,
+    comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
+) unique mem.OwnedSlice(T) {
+    const Context = SliceContext(T, @TypeOf(context), lessThanFn);
+    const ctx = unsafe blk: {
+        break :blk Context{ .ptr = items.ptr, .sub_ctx = context };
+    };
+    insertionContext(0, items.len, ctx);
+    return move items;
+}
+
+/// Stable in-place sort. O(n) best case, O(pow(n, 2)) worst case.
+/// O(1) memory (no allocator required).
+/// `context` must have methods `swap` and `lessThan`,
+/// which each take 2 `usize` parameters indicating the index of an item.
+/// Sorts in ascending order with respect to `lessThan`.
+pub fn insertionContext(a: usize, b: usize, context: anytype) void {
+    std.debug.assert(a <= b);
+    if (b - a < 2) return;
+    for (a + 1..b) |i| {
+        // Sift the element at `i` down while it is less than its predecessor.
+        for (0..i - a) |k| {
+            const j = i - k;
+            if (!context.lessThan(j, j - 1)) break;
+            context.swap(j, j - 1);
+        }
+    }
+}
+
+/// Unstable in-place sort. O(n*log(n)) best case, worst case and average case.
+/// O(1) memory (no allocator required).
+/// Sorts in ascending order with respect to the given `lessThan` function.
+pub fn heap(
+    comptime T: type,
+    items: unique mem.OwnedSlice(T),
+    context: anytype,
+    comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
+) unique mem.OwnedSlice(T) {
+    const Context = SliceContext(T, @TypeOf(context), lessThanFn);
+    const ctx = unsafe blk: {
+        break :blk Context{ .ptr = items.ptr, .sub_ctx = context };
+    };
+    heapContext(0, items.len, ctx);
+    return move items;
+}
+
+/// Unstable in-place sort. O(n*log(n)) best case, worst case and average case.
+/// O(1) memory (no allocator required).
+/// `context` must have methods `swap` and `lessThan`,
+/// which each take 2 `usize` parameters indicating the index of an item.
+/// Sorts in ascending order with respect to `lessThan`.
+pub fn heapContext(a: usize, b: usize, context: anytype) void {
+    std.debug.assert(a <= b);
+    // build the heap in linear time: `i` runs from `a + (b - a) / 2 - 1` down to `a`.
+    const half = (b - a) / 2;
+    for (0..half) |k| {
+        siftDown(a, a + half - 1 - k, b, context);
+    }
+
+    // pop maximal elements from the heap: `i` runs from `b - 1` down to `a`.
+    for (0..b - a) |k| {
+        const i = b - 1 - k;
+        context.swap(a, i);
+        siftDown(a, a, i, context);
+    }
+}
+
+fn siftDown(a: usize, target: usize, b: usize, context: anytype) void {
+    // When we don't overflow from the multiply below, the following expression equals (2*cur) - (2*a) + a + 1
+    // The `+ a + 1` is safe because:
+    //  for `a > 0` then `2a >= a + 1`.
+    //  for `a = 0`, the expression equals `2*cur+1`. `2*cur` is an even number, therefore adding 1 is safe.
+    const doubled = math.mul(usize, target - a, 2) catch return;
+    const first = doubled + a + 1;
+
+    // stop if we overshot the boundary
+    if (!(first < b)) return;
+
+    // `next_child` is at most `b`, therefore no overflow is possible
+    const next_child = first + 1;
+
+    // the greater child
+    const child = if (next_child < b and context.lessThan(first, next_child)) next_child else first;
+
+    // stop if the Heap invariant holds at `cur`.
+    if (context.lessThan(child, target)) return;
+
+    // swap `cur` with the greater child, move one step down, and continue sifting.
+    context.swap(child, target);
+    tail return siftDown(a, child, b, context);
+}
+
+/// Use to generate a comparator function for a given type. e.g. `sort(u8, slice, {}, asc(u8))`.
+pub fn asc(comptime T: type) fn (void, T, T) bool {
+    return struct {
+        pub fn inner(_: void, a: T, b: T) bool {
+            return a < b;
+        }
+    }.inner;
+}
+
+/// Use to generate a comparator function for a given type. e.g. `sort(u8, slice, {}, desc(u8))`.
+pub fn desc(comptime T: type) fn (void, T, T) bool {
+    return struct {
+        pub fn inner(_: void, a: T, b: T) bool {
+            return a > b;
+        }
+    }.inner;
+}
+
+/// Sorts a small array by value, keeping equal elements in order (stable). O(N^2) comparisons: the rank of
+/// every element is found by counting, and the element of rank `i` becomes item `i` of the result. Use
+/// `block` or `pdq` on an `OwnedSlice` for anything bigger.
+pub fn sortedArray(
+    comptime T: type,
+    comptime N: usize,
+    items: [N]T,
+    context: anytype,
+    comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
+) [N]T {
+    if (N == 0) return items;
+    const Ranker = struct {
+        items: [N]T,
+        context: @TypeOf(context),
+
+        /// How many elements go before item `i`: the smaller ones, and the equal ones that come earlier.
+        fn rankOf(self: @This(), i: usize) usize {
+            return countBefore(self, i, 0, 0);
+        }
+
+        fn countBefore(self: @This(), i: usize, j: usize, acc: usize) usize {
+            if (j >= N) return acc;
+            const before = lessThanFn(self.context, self.items[j], self.items[i]) or
+                (j < i and !lessThanFn(self.context, self.items[i], self.items[j]));
+            tail return countBefore(self, i, j + 1, acc + @intFromBool(before));
+        }
+    };
+    const ranker: Ranker = .{ .items = items, .context = context };
+    const ranks = mem.arrayGenerateCtx(usize, N, ranker, &Ranker.rankOf);
+    const Pick = struct {
+        items: [N]T,
+        ranks: [N]usize,
+
+        /// The item whose rank is `r`.
+        fn at(self: @This(), r: usize) T {
+            return self.items[indexWithRank(self.ranks, r, 0)];
+        }
+
+        fn indexWithRank(all_ranks: [N]usize, r: usize, i: usize) usize {
+            if (all_ranks[i] == r) return i;
+            tail return indexWithRank(all_ranks, r, i + 1);
+        }
+    };
+    return mem.arrayGenerateCtx(T, N, Pick{ .items = items, .ranks = ranks }, &Pick.at);
+}
+
+/// Returns the index of an element in `items` returning `.eq` when given to `compareFn`.
+/// - If there are multiple such elements, returns the index of any one of them.
+/// - If there are no such elements, returns `null`.
+///
+/// `items` must be sorted in ascending order with respect to `compareFn`: first the elements that compare
+/// `.lt`, then the `.eq` ones, then the `.gt` ones (each group may be empty).
+///
+/// `O(log n)` time complexity.
+///
+/// See also: `lowerBound, `upperBound`, `partitionPoint`, `equalRange`.
+pub fn binarySearch(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime compareFn: fn (@TypeOf(context), T) std.math.Order,
+) ?usize {
+    return binarySearchIn(T, items, context, compareFn, 0, items.len);
+}
+
+fn binarySearchIn(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime compareFn: fn (@TypeOf(context), T) std.math.Order,
+    low: usize,
+    high: usize,
+) ?usize {
+    if (low >= high) return null;
+    // Avoid overflowing in the midpoint calculation
+    const mid = low + (high - low) / 2;
+    return switch (compareFn(context, items[mid])) {
+        .eq => mid,
+        .gt => binarySearchIn(T, items, context, compareFn, mid + 1, high),
+        .lt => binarySearchIn(T, items, context, compareFn, low, mid),
+    };
+}
+
+/// Returns the index of the first element in `items` that is greater than or equal to `context`,
+/// as determined by `compareFn`. If no such element exists, returns `items.len`.
+///
+/// `items` must be sorted in ascending order with respect to `compareFn`.
+///
+/// `O(log n)` time complexity.
+///
+/// See also: `binarySearch`, `upperBound`, `partitionPoint`, `equalRange`.
+pub fn lowerBound(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime compareFn: fn (@TypeOf(context), T) std.math.Order,
+) usize {
+    const S = struct {
+        fn predicate(ctx: @TypeOf(context), item: T) bool {
+            return compareFn(ctx, item).invert() == .lt;
+        }
+    };
+    return partitionPoint(T, items, context, S.predicate);
+}
+
+/// Returns the index of the first element in `items` that is greater than `context`, as determined
+/// by `compareFn`. If no such element exists, returns `items.len`.
+///
+/// `items` must be sorted in ascending order with respect to `compareFn`.
+///
+/// `O(log n)` time complexity.
+///
+/// See also: `binarySearch`, `lowerBound`, `partitionPoint`, `equalRange`.
+pub fn upperBound(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime compareFn: fn (@TypeOf(context), T) std.math.Order,
+) usize {
+    const S = struct {
+        fn predicate(ctx: @TypeOf(context), item: T) bool {
+            return compareFn(ctx, item).invert() != .gt;
+        }
+    };
+    return partitionPoint(T, items, context, S.predicate);
+}
+
+/// Returns the index of the partition point of `items` in relation to the given predicate.
+/// - If all elements of `items` satisfy the predicate the returned value is `items.len`.
+///
+/// `items` must contain a prefix for which all elements satisfy the predicate,
+/// and beyond which none of the elements satisfy the predicate.
+///
+/// `O(log n)` time complexity.
+///
+/// See also: `binarySearch`, `lowerBound, `upperBound`, `equalRange`.
+pub fn partitionPoint(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime predicate: fn (@TypeOf(context), T) bool,
+) usize {
+    const it = partitionFrom(T, items, context, predicate, 0, items.len);
+    if (it < items.len) return it + @intFromBool(predicate(context, items[it]));
+    return it;
+}
+
+fn partitionFrom(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime predicate: fn (@TypeOf(context), T) bool,
+    it: usize,
+    len: usize,
+) usize {
+    if (len <= 1) return it;
+    const half: usize = len / 2;
+    const next_it = if (predicate(context, items[it + half - 1])) it + half else it;
+    return partitionFrom(T, items, context, predicate, next_it, len - half);
+}
+
+/// Returns a tuple of the lower and upper indices in `items` between which all
+/// elements return `.eq` when given to `compareFn`.
+/// If no element in `items` returns `.eq`, both indices are the index of the
+/// first element in `items` which returns `.gt`, or if no element returns `.gt`,
+/// both indices are `items.len`.
+///
+/// `items` must be sorted in ascending order with respect to `compareFn`.
+///
+/// `O(log n)` time complexity.
+///
+/// See also: `binarySearch`, `lowerBound, `upperBound`, `partitionPoint`.
+pub fn equalRange(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime compareFn: fn (@TypeOf(context), T) std.math.Order,
+) struct { usize, usize } {
+    return equalRangeIn(T, items, context, compareFn, 0, items.len);
+}
+
+fn equalRangeIn(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime compareFn: fn (@TypeOf(context), T) std.math.Order,
+    low: usize,
+    high: usize,
+) struct { usize, usize } {
+    if (low >= high) return .{ low, low };
+    const mid = low + (high - low) / 2;
+    return switch (compareFn(context, items[mid])) {
+        .gt => equalRangeIn(T, items, context, compareFn, mid + 1, high),
+        .lt => equalRangeIn(T, items, context, compareFn, low, mid),
+        .eq => .{
+            low + lowerBound(T, items[low..mid], context, compareFn),
+            mid + upperBound(T, items[mid..high], context, compareFn),
+        },
+    };
+}
+
+pub fn argMin(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime lessThan: fn (@TypeOf(context), lhs: T, rhs: T) bool,
+) ?usize {
+    if (items.len == 0) {
+        return null;
+    }
+    return argMinFrom(T, items, context, lessThan, 1, 0);
+}
+
+fn argMinFrom(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime lessThan: fn (@TypeOf(context), lhs: T, rhs: T) bool,
+    i: usize,
+    smallest: usize,
+) usize {
+    if (i >= items.len) return smallest;
+    const next = if (lessThan(context, items[i], items[smallest])) i else smallest;
+    return argMinFrom(T, items, context, lessThan, i + 1, next);
+}
+
+pub fn min(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime lessThan: fn (context: @TypeOf(context), lhs: T, rhs: T) bool,
+) ?T {
+    const i = argMin(T, items, context, lessThan) orelse return null;
+    return items[i];
+}
+
+pub fn argMax(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime lessThan: fn (context: @TypeOf(context), lhs: T, rhs: T) bool,
+) ?usize {
+    if (items.len == 0) {
+        return null;
+    }
+    return argMaxFrom(T, items, context, lessThan, 1, 0);
+}
+
+fn argMaxFrom(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime lessThan: fn (@TypeOf(context), lhs: T, rhs: T) bool,
+    i: usize,
+    biggest: usize,
+) usize {
+    if (i >= items.len) return biggest;
+    const next = if (lessThan(context, items[biggest], items[i])) i else biggest;
+    return argMaxFrom(T, items, context, lessThan, i + 1, next);
+}
+
+pub fn max(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime lessThan: fn (context: @TypeOf(context), lhs: T, rhs: T) bool,
+) ?T {
+    const i = argMax(T, items, context, lessThan) orelse return null;
+    return items[i];
+}
+
+pub fn isSorted(
+    comptime T: type,
+    items: []T,
+    context: anytype,
+    comptime lessThan: fn (context: @TypeOf(context), lhs: T, rhs: T) bool,
+) bool {
+    if (items.len < 2) return true;
+    for (1..items.len) |i| {
+        if (lessThan(context, items[i], items[i - 1])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const asc_u8 = asc(u8);
+const asc_i32 = asc(i32);
+const desc_u8 = desc(u8);
+const desc_i32 = desc(i32);
+
+fn owned(comptime T: type, values: []T) unique mem.OwnedSlice(T) {
+    return testing.allocator.dupe(T, values) catch @panic("out of memory");
+}
+
+/// Sorts a copy of `input` with `sortFn` and checks that the result is `expected`.
+fn expectSorted(comptime T: type, comptime sortFn: anytype, input: []T, expected: []T, comptime lessThanFn: anytype) !void {
+    const sorted = sortFn(T, owned(T, input), {}, lessThanFn);
+    try testing.expectEqualSlices(T, expected, sorted.asSlice());
+    testing.allocator.free(T, move sorted);
+}
+
+const IdAndValue = struct {
+    id: usize,
+    value: i32,
+
+    fn lessThan(context: void, a: IdAndValue, b: IdAndValue) bool {
+        _ = context;
+        return a.value < b.value;
+    }
+};
+
+fn idAndValue(id: usize, value: i32) IdAndValue {
+    return .{ .id = id, .value = value };
+}
+
+test "stable sort" {
+    const expected = [_]IdAndValue{
+        idAndValue(0, 0),
+        idAndValue(1, 0),
+        idAndValue(2, 0),
+        idAndValue(0, 1),
+        idAndValue(1, 1),
+        idAndValue(2, 1),
+        idAndValue(0, 2),
+        idAndValue(1, 2),
+        idAndValue(2, 2),
+    };
+
+    const case0 = [_]IdAndValue{
+        idAndValue(0, 0), idAndValue(0, 1), idAndValue(0, 2),
+        idAndValue(1, 0), idAndValue(1, 1), idAndValue(1, 2),
+        idAndValue(2, 0), idAndValue(2, 1), idAndValue(2, 2),
+    };
+    const case1 = [_]IdAndValue{
+        idAndValue(0, 2), idAndValue(0, 1), idAndValue(0, 0),
+        idAndValue(1, 2), idAndValue(1, 1), idAndValue(1, 0),
+        idAndValue(2, 2), idAndValue(2, 1), idAndValue(2, 0),
+    };
+    inline for (.{ block, insertion }) |sortFn| {
+        try expectSorted(IdAndValue, sortFn, &case0, &expected, IdAndValue.lessThan);
+        try expectSorted(IdAndValue, sortFn, &case1, &expected, IdAndValue.lessThan);
+    }
+}
+
+/// A pseudo-random generator for the fuzz tests: xorshift64.
+fn nextRandom(state: u64) u64 {
+    const a = state ^ (state << 13);
+    const b = a ^ (a >> 7);
+    return b ^ (b << 17);
+}
+
+/// `n` pseudo-random values in `0..modulus`, with the ids counting down from `n`.
+fn randomItems(n: usize, modulus: u64, seed: u64) unique mem.OwnedSlice(IdAndValue) {
+    const items = testing.allocator.alloc(IdAndValue, n, idAndValue(0, 0)) catch @panic("out of memory");
+    return fillRandom(items, n, modulus, seed, 0);
+}
+
+fn fillRandom(items: unique mem.OwnedSlice(IdAndValue), n: usize, modulus: u64, state: u64, i: usize) unique mem.OwnedSlice(IdAndValue) {
+    if (i >= n) return move items;
+    const next = nextRandom(state);
+    const value: i32 = @intCast(next % modulus);
+    tail return fillRandom(items.set(i, idAndValue(n - i, value)), n, modulus, next, i + 1);
+}
+
+test "stable sort fuzz testing" {
+    inline for (.{ 0, 1, 2, 17, 100, 333, 1000 }) |array_size| {
+        const array = randomItems(array_size, 100, 0x9e3779b97f4a7c15 +% array_size);
+        const sorted = block(IdAndValue, move array, {}, IdAndValue.lessThan);
+        const items = sorted.asSlice();
+        try testing.expect(isSorted(IdAndValue, items, {}, IdAndValue.lessThan));
+        if (array_size > 1) {
+            for (items[0 .. array_size - 1], items[1..]) |x, y| {
+                try testing.expect(x.value <= y.value);
+                if (x.value == y.value) {
+                    try testing.expect(x.id > y.id);
+                }
+            }
+        }
+        testing.allocator.free(IdAndValue, move sorted);
+    }
+}
+
+const u8cases = [_][2][]u8{
+    .{ "", "" },
+    .{ "a", "a" },
+    .{ "az", "az" },
+    .{ "za", "az" },
+    .{ "asdf", "adfs" },
+    .{ "one", "eno" },
+};
+
+const i32cases = [_][2][]i32{
+    .{ &[_]i32{}, &[_]i32{} },
+    .{ &[_]i32{1}, &[_]i32{1} },
+    .{ &[_]i32{ 0, 1 }, &[_]i32{ 0, 1 } },
+    .{ &[_]i32{ 1, 0 }, &[_]i32{ 0, 1 } },
+    .{ &[_]i32{ 1, -1, 0 }, &[_]i32{ -1, 0, 1 } },
+    .{ &[_]i32{ 2, 1, 3 }, &[_]i32{ 1, 2, 3 } },
+    .{
+        &[_]i32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 55, 32, 39, 58, 21, 88, 43, 22, 59 },
+        &[_]i32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 21, 22, 32, 39, 43, 55, 58, 59, 88 },
+    },
+};
+
+test "sort" {
+    inline for (.{ block, pdq, insertion, heap }) |sortFn| {
+        for (u8cases) |case| {
+            try expectSorted(u8, sortFn, case[0], case[1], asc_u8);
+        }
+        for (i32cases) |case| {
+            try expectSorted(i32, sortFn, case[0], case[1], asc_i32);
+        }
+    }
+}
+
+test "sort descending" {
+    const rev_cases = [_][2][]i32{
+        .{ &[_]i32{}, &[_]i32{} },
+        .{ &[_]i32{1}, &[_]i32{1} },
+        .{ &[_]i32{ 0, 1 }, &[_]i32{ 1, 0 } },
+        .{ &[_]i32{ 1, 0 }, &[_]i32{ 1, 0 } },
+        .{ &[_]i32{ 1, -1, 0 }, &[_]i32{ 1, 0, -1 } },
+        .{ &[_]i32{ 2, 1, 3 }, &[_]i32{ 3, 2, 1 } },
+    };
+    inline for (.{ block, pdq, insertion, heap }) |sortFn| {
+        for (rev_cases) |case| {
+            try expectSorted(i32, sortFn, case[0], case[1], desc_i32);
+        }
+    }
+}
+
+/// An index-based context over a raw buffer, as the Zig test of the same name has it over a slice.
+const MiddleContext = struct {
+    ptr: [*]raw i32,
+
+    pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
+        return unsafe blk: {
+            break :blk ctx.ptr[a] < ctx.ptr[b];
+        };
+    }
+
+    pub fn swap(ctx: @This(), a: usize, b: usize) void {
+        unsafe {
+            const tmp = ctx.ptr[a];
+            ctx.ptr[a] = ctx.ptr[b];
+            ctx.ptr[b] = tmp;
+        }
+    }
+};
+
+test "sort with context in the middle of a slice" {
+    const input = [_]i32{ 0, 1, 8, 3, 6, 5, 4, 2, 9, 7, 10, 55, 32, 39, 58, 21, 88, 43, 22, 59 };
+    const expected = [_]i32{ 50, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 21, 22, 32, 39, 43, 55, 58, 59, 88 };
+    const ranges = [_]struct { start: usize, end: usize }{
+        .{ .start = 10, .end = 20 },
+        .{ .start = 1, .end = 11 },
+        .{ .start = 3, .end = 7 },
+    };
+    inline for (.{ blockContext, pdqContext, insertionContext, heapContext }) |sortFn| {
+        for (ranges) |range| {
+            const buf = owned(i32, &input);
+            const ctx = unsafe blk: {
+                break :blk MiddleContext{ .ptr = buf.ptr };
+            };
+            sortFn(range.start, range.end, ctx);
+            const items = buf.asSlice();
+            try testing.expect(isSorted(i32, items[range.start..range.end], {}, asc_i32));
+            try testing.expectEqualSlices(i32, input[0..range.start], items[0..range.start]);
+            try testing.expectEqualSlices(i32, input[range.end..], items[range.end..]);
+            try testing.expectEqualSlices(i32, expected[range.start..range.end], items[range.start..range.end]);
+            testing.allocator.free(i32, move buf);
+        }
+    }
+}
+
+test "sort fuzz testing" {
+    inline for (.{ block, pdq, insertion, heap }) |sortFn| {
+        inline for (.{ 0, 1, 5, 13, 64, 250, 700 }) |array_size| {
+            const array = randomItems(array_size, 100, 0xdeadbeef +% array_size);
+            const sorted = sortFn(IdAndValue, move array, {}, IdAndValue.lessThan);
+            try testing.expect(isSorted(IdAndValue, sorted.asSlice(), {}, IdAndValue.lessThan));
+            testing.allocator.free(IdAndValue, move sorted);
+        }
+    }
+}
+
+test "sort of sorted, reversed and all-equal arrays" {
+    inline for (.{ block, pdq, heap }) |sortFn| {
+        const ascending = owned(i32, &[_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 });
+        const descending = owned(i32, &[_]i32{ 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1 });
+        const equal = owned(i32, &[_]i32{ 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 });
+        const a = sortFn(i32, move ascending, {}, asc_i32);
+        const d = sortFn(i32, move descending, {}, asc_i32);
+        const e = sortFn(i32, move equal, {}, asc_i32);
+        try testing.expectEqualSlices(i32, a.asSlice(), d.asSlice());
+        try testing.expect(isSorted(i32, d.asSlice(), {}, asc_i32));
+        try testing.expect(mem.allEqual(i32, e.asSlice(), 7));
+        testing.allocator.free(i32, move a);
+        testing.allocator.free(i32, move d);
+        testing.allocator.free(i32, move e);
+    }
+}
+
+test sortedArray {
+    try testing.expectEqual([5]i32{ 1, 2, 3, 4, 5 }, sortedArray(i32, 5, .{ 3, 1, 5, 2, 4 }, {}, asc_i32));
+    try testing.expectEqual([5]i32{ 5, 4, 3, 2, 1 }, sortedArray(i32, 5, .{ 3, 1, 5, 2, 4 }, {}, desc_i32));
+    try testing.expectEqual([0]i32{}, sortedArray(i32, 0, .{}, {}, asc_i32));
+    try testing.expectEqual([1]u8{'x'}, sortedArray(u8, 1, "x".*, {}, asc_u8));
+    // stable
+    const in = [4]IdAndValue{ idAndValue(0, 2), idAndValue(1, 1), idAndValue(2, 2), idAndValue(3, 1) };
+    const out = sortedArray(IdAndValue, 4, in, {}, IdAndValue.lessThan);
+    try testing.expectEqual([4]IdAndValue{ idAndValue(1, 1), idAndValue(3, 1), idAndValue(0, 2), idAndValue(2, 2) }, out);
+}
+
+test binarySearch {
+    const S = struct {
+        fn orderU32(context: u32, item: u32) std.math.Order {
+            return std.math.order(context, item);
+        }
+        fn orderI32(context: i32, item: i32) std.math.Order {
+            return std.math.order(context, item);
+        }
+        fn orderLength(context: usize, item: []u8) std.math.Order {
+            return std.math.order(context, item.len);
+        }
+    };
+    const R = struct {
+        b: i32,
+        e: i32,
+
+        fn r(b: i32, e: i32) @This() {
+            return .{ .b = b, .e = e };
+        }
+
+        fn order(context: i32, item: @This()) std.math.Order {
+            if (context < item.b) {
+                return .lt;
+            } else if (context > item.e) {
+                return .gt;
+            } else {
+                return .eq;
+            }
+        }
+    };
+    try testing.expectEqual(@as(?usize, null), binarySearch(u32, &[_]u32{}, @as(u32, 1), S.orderU32));
+    try testing.expectEqual(@as(?usize, 0), binarySearch(u32, &[_]u32{1}, @as(u32, 1), S.orderU32));
+    try testing.expectEqual(@as(?usize, null), binarySearch(u32, &[_]u32{0}, @as(u32, 1), S.orderU32));
+    try testing.expectEqual(@as(?usize, null), binarySearch(u32, &[_]u32{1}, @as(u32, 0), S.orderU32));
+    try testing.expectEqual(@as(?usize, 4), binarySearch(u32, &[_]u32{ 1, 2, 3, 4, 5 }, @as(u32, 5), S.orderU32));
+    try testing.expectEqual(@as(?usize, 0), binarySearch(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 2), S.orderU32));
+    try testing.expectEqual(@as(?usize, 1), binarySearch(i32, &[_]i32{ -7, -4, 0, 9, 10 }, @as(i32, -4), S.orderI32));
+    try testing.expectEqual(@as(?usize, 3), binarySearch(i32, &[_]i32{ -100, -25, 2, 98, 99, 100 }, @as(i32, 98), S.orderI32));
+    try testing.expectEqual(@as(?usize, null), binarySearch(R, &[_]R{ R.r(-100, -50), R.r(-40, -20), R.r(-10, 20), R.r(30, 40) }, @as(i32, -45), R.order));
+    try testing.expectEqual(@as(?usize, 2), binarySearch(R, &[_]R{ R.r(-100, -50), R.r(-40, -20), R.r(-10, 20), R.r(30, 40) }, @as(i32, 10), R.order));
+    try testing.expectEqual(@as(?usize, 1), binarySearch(R, &[_]R{ R.r(-100, -50), R.r(-40, -20), R.r(-10, 20), R.r(30, 40) }, @as(i32, -20), R.order));
+    try testing.expectEqual(@as(?usize, 2), binarySearch([]u8, &[_][]u8{ "", "abc", "1234", "vwxyz" }, @as(usize, 4), S.orderLength));
+}
+
+test lowerBound {
+    const S = struct {
+        fn compareU32(context: u32, item: u32) std.math.Order {
+            return std.math.order(context, item);
+        }
+        fn compareI32(context: i32, item: i32) std.math.Order {
+            return std.math.order(context, item);
+        }
+        fn compareF32(context: f32, item: f32) std.math.Order {
+            return std.math.order(context, item);
+        }
+    };
+    const R = struct {
+        val: i32,
+
+        fn r(val: i32) @This() {
+            return .{ .val = val };
+        }
+
+        fn compareFn(context: i32, item: @This()) std.math.Order {
+            return std.math.order(context, item.val);
+        }
+    };
+    try testing.expectEqual(@as(usize, 0), lowerBound(u32, &[_]u32{}, @as(u32, 0), S.compareU32));
+    try testing.expectEqual(@as(usize, 0), lowerBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 0), S.compareU32));
+    try testing.expectEqual(@as(usize, 0), lowerBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 2), S.compareU32));
+    try testing.expectEqual(@as(usize, 2), lowerBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 5), S.compareU32));
+    try testing.expectEqual(@as(usize, 2), lowerBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 8), S.compareU32));
+    try testing.expectEqual(@as(usize, 6), lowerBound(u32, &[_]u32{ 2, 4, 7, 7, 7, 7, 16, 32, 64 }, @as(u32, 8), S.compareU32));
+    try testing.expectEqual(@as(usize, 2), lowerBound(u32, &[_]u32{ 2, 4, 8, 8, 8, 8, 16, 32, 64 }, @as(u32, 8), S.compareU32));
+    try testing.expectEqual(@as(usize, 5), lowerBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 64), S.compareU32));
+    try testing.expectEqual(@as(usize, 6), lowerBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 100), S.compareU32));
+    try testing.expectEqual(@as(usize, 2), lowerBound(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 5), S.compareI32));
+    try testing.expectEqual(@as(usize, 1), lowerBound(f32, &[_]f32{ -54.2, -26.7, 0.0, 56.55, 100.1, 322.0 }, @as(f32, -33.4), S.compareF32));
+    try testing.expectEqual(@as(usize, 2), lowerBound(R, &[_]R{ R.r(-100), R.r(-40), R.r(-10), R.r(30) }, @as(i32, -20), R.compareFn));
+}
+
+test upperBound {
+    const S = struct {
+        fn compareU32(context: u32, item: u32) std.math.Order {
+            return std.math.order(context, item);
+        }
+        fn compareI32(context: i32, item: i32) std.math.Order {
+            return std.math.order(context, item);
+        }
+        fn compareF32(context: f32, item: f32) std.math.Order {
+            return std.math.order(context, item);
+        }
+    };
+    const R = struct {
+        val: i32,
+
+        fn r(val: i32) @This() {
+            return .{ .val = val };
+        }
+
+        fn compareFn(context: i32, item: @This()) std.math.Order {
+            return std.math.order(context, item.val);
+        }
+    };
+    try testing.expectEqual(@as(usize, 0), upperBound(u32, &[_]u32{}, @as(u32, 0), S.compareU32));
+    try testing.expectEqual(@as(usize, 0), upperBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 0), S.compareU32));
+    try testing.expectEqual(@as(usize, 1), upperBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 2), S.compareU32));
+    try testing.expectEqual(@as(usize, 2), upperBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 5), S.compareU32));
+    try testing.expectEqual(@as(usize, 6), upperBound(u32, &[_]u32{ 2, 4, 7, 7, 7, 7, 16, 32, 64 }, @as(u32, 8), S.compareU32));
+    try testing.expectEqual(@as(usize, 6), upperBound(u32, &[_]u32{ 2, 4, 8, 8, 8, 8, 16, 32, 64 }, @as(u32, 8), S.compareU32));
+    try testing.expectEqual(@as(usize, 3), upperBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 8), S.compareU32));
+    try testing.expectEqual(@as(usize, 6), upperBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 64), S.compareU32));
+    try testing.expectEqual(@as(usize, 6), upperBound(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 100), S.compareU32));
+    try testing.expectEqual(@as(usize, 2), upperBound(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 5), S.compareI32));
+    try testing.expectEqual(@as(usize, 1), upperBound(f32, &[_]f32{ -54.2, -26.7, 0.0, 56.55, 100.1, 322.0 }, @as(f32, -33.4), S.compareF32));
+    try testing.expectEqual(@as(usize, 2), upperBound(R, &[_]R{ R.r(-100), R.r(-40), R.r(-10), R.r(30) }, @as(i32, -20), R.compareFn));
+}
+
+test partitionPoint {
+    const S = struct {
+        fn lowerU32(context: u32, item: u32) bool {
+            return item < context;
+        }
+        fn lowerI32(context: i32, item: i32) bool {
+            return item < context;
+        }
+        fn lowerF32(context: f32, item: f32) bool {
+            return item < context;
+        }
+        fn lowerEqU32(context: u32, item: u32) bool {
+            return item <= context;
+        }
+        fn lowerEqI32(context: i32, item: i32) bool {
+            return item <= context;
+        }
+        fn lowerEqF32(context: f32, item: f32) bool {
+            return item <= context;
+        }
+        fn isEven(_: void, item: u8) bool {
+            return item % 2 == 0;
+        }
+    };
+    try testing.expectEqual(@as(usize, 0), partitionPoint(u32, &[_]u32{}, @as(u32, 0), S.lowerU32));
+    try testing.expectEqual(@as(usize, 0), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 0), S.lowerU32));
+    try testing.expectEqual(@as(usize, 0), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 2), S.lowerU32));
+    try testing.expectEqual(@as(usize, 2), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 5), S.lowerU32));
+    try testing.expectEqual(@as(usize, 2), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 8), S.lowerU32));
+    try testing.expectEqual(@as(usize, 6), partitionPoint(u32, &[_]u32{ 2, 4, 7, 7, 7, 7, 16, 32, 64 }, @as(u32, 8), S.lowerU32));
+    try testing.expectEqual(@as(usize, 2), partitionPoint(u32, &[_]u32{ 2, 4, 8, 8, 8, 8, 16, 32, 64 }, @as(u32, 8), S.lowerU32));
+    try testing.expectEqual(@as(usize, 5), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 64), S.lowerU32));
+    try testing.expectEqual(@as(usize, 6), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 100), S.lowerU32));
+    try testing.expectEqual(@as(usize, 2), partitionPoint(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 5), S.lowerI32));
+    try testing.expectEqual(@as(usize, 1), partitionPoint(f32, &[_]f32{ -54.2, -26.7, 0.0, 56.55, 100.1, 322.0 }, @as(f32, -33.4), S.lowerF32));
+    try testing.expectEqual(@as(usize, 0), partitionPoint(u32, &[_]u32{}, @as(u32, 0), S.lowerEqU32));
+    try testing.expectEqual(@as(usize, 0), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 0), S.lowerEqU32));
+    try testing.expectEqual(@as(usize, 1), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 2), S.lowerEqU32));
+    try testing.expectEqual(@as(usize, 2), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 5), S.lowerEqU32));
+    try testing.expectEqual(@as(usize, 6), partitionPoint(u32, &[_]u32{ 2, 4, 7, 7, 7, 7, 16, 32, 64 }, @as(u32, 8), S.lowerEqU32));
+    try testing.expectEqual(@as(usize, 6), partitionPoint(u32, &[_]u32{ 2, 4, 8, 8, 8, 8, 16, 32, 64 }, @as(u32, 8), S.lowerEqU32));
+    try testing.expectEqual(@as(usize, 3), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 8), S.lowerEqU32));
+    try testing.expectEqual(@as(usize, 6), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 64), S.lowerEqU32));
+    try testing.expectEqual(@as(usize, 6), partitionPoint(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 100), S.lowerEqU32));
+    try testing.expectEqual(@as(usize, 2), partitionPoint(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 5), S.lowerEqI32));
+    try testing.expectEqual(@as(usize, 1), partitionPoint(f32, &[_]f32{ -54.2, -26.7, 0.0, 56.55, 100.1, 322.0 }, @as(f32, -33.4), S.lowerEqF32));
+    try testing.expectEqual(@as(usize, 4), partitionPoint(u8, &[_]u8{ 0, 50, 14, 2, 5, 71 }, {}, S.isEven));
+}
+
+test equalRange {
+    const S = struct {
+        fn orderU32(context: u32, item: u32) std.math.Order {
+            return std.math.order(context, item);
+        }
+        fn orderI32(context: i32, item: i32) std.math.Order {
+            return std.math.order(context, item);
+        }
+        fn orderF32(context: f32, item: f32) std.math.Order {
+            return std.math.order(context, item);
+        }
+        fn orderLength(context: usize, item: []u8) std.math.Order {
+            return std.math.order(context, item.len);
+        }
+    };
+    const Pair = struct { usize, usize };
+    try testing.expectEqual(Pair{ 0, 0 }, equalRange(i32, &[_]i32{}, @as(i32, 0), S.orderI32));
+    try testing.expectEqual(Pair{ 0, 0 }, equalRange(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 0), S.orderI32));
+    try testing.expectEqual(Pair{ 0, 1 }, equalRange(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 2), S.orderI32));
+    try testing.expectEqual(Pair{ 2, 2 }, equalRange(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 5), S.orderI32));
+    try testing.expectEqual(Pair{ 2, 3 }, equalRange(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 8), S.orderI32));
+    try testing.expectEqual(Pair{ 5, 6 }, equalRange(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 64), S.orderI32));
+    try testing.expectEqual(Pair{ 6, 6 }, equalRange(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 100), S.orderI32));
+    try testing.expectEqual(Pair{ 2, 6 }, equalRange(i32, &[_]i32{ 2, 4, 8, 8, 8, 8, 15, 22 }, @as(i32, 8), S.orderI32));
+    try testing.expectEqual(Pair{ 2, 2 }, equalRange(u32, &[_]u32{ 2, 4, 8, 16, 32, 64 }, @as(u32, 5), S.orderU32));
+    try testing.expectEqual(Pair{ 3, 5 }, equalRange(u32, &[_]u32{ 2, 3, 4, 5, 5 }, @as(u32, 5), S.orderU32));
+    try testing.expectEqual(Pair{ 1, 1 }, equalRange(f32, &[_]f32{ -54.2, -26.7, 0.0, 56.55, 100.1, 322.0 }, @as(f32, -33.4), S.orderF32));
+    try testing.expectEqual(Pair{ 3, 5 }, equalRange(
+        []u8,
+        &[_][]u8{ "Mars", "Venus", "Earth", "Saturn", "Uranus", "Mercury", "Jupiter", "Neptune" },
+        @as(usize, 6),
+        S.orderLength,
+    ));
+}
+
+test argMin {
+    try testing.expectEqual(@as(?usize, null), argMin(i32, &[_]i32{}, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 0), argMin(i32, &[_]i32{1}, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 0), argMin(i32, &[_]i32{ 1, 2, 3, 4, 5 }, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 3), argMin(i32, &[_]i32{ 9, 3, 8, 2, 5 }, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 0), argMin(i32, &[_]i32{ 1, 1, 1, 1, 1 }, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 0), argMin(i32, &[_]i32{ -10, 1, 10 }, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 3), argMin(i32, &[_]i32{ 6, 3, 5, 7, 6 }, {}, desc_i32));
+}
+
+test min {
+    try testing.expectEqual(@as(?i32, null), min(i32, &[_]i32{}, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, 1), min(i32, &[_]i32{1}, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, 1), min(i32, &[_]i32{ 1, 2, 3, 4, 5 }, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, 2), min(i32, &[_]i32{ 9, 3, 8, 2, 5 }, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, 1), min(i32, &[_]i32{ 1, 1, 1, 1, 1 }, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, -10), min(i32, &[_]i32{ -10, 1, 10 }, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, 7), min(i32, &[_]i32{ 6, 3, 5, 7, 6 }, {}, desc_i32));
+}
+
+test argMax {
+    try testing.expectEqual(@as(?usize, null), argMax(i32, &[_]i32{}, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 0), argMax(i32, &[_]i32{1}, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 4), argMax(i32, &[_]i32{ 1, 2, 3, 4, 5 }, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 0), argMax(i32, &[_]i32{ 9, 3, 8, 2, 5 }, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 0), argMax(i32, &[_]i32{ 1, 1, 1, 1, 1 }, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 2), argMax(i32, &[_]i32{ -10, 1, 10 }, {}, asc_i32));
+    try testing.expectEqual(@as(?usize, 1), argMax(i32, &[_]i32{ 6, 3, 5, 7, 6 }, {}, desc_i32));
+}
+
+test max {
+    try testing.expectEqual(@as(?i32, null), max(i32, &[_]i32{}, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, 1), max(i32, &[_]i32{1}, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, 5), max(i32, &[_]i32{ 1, 2, 3, 4, 5 }, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, 9), max(i32, &[_]i32{ 9, 3, 8, 2, 5 }, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, 1), max(i32, &[_]i32{ 1, 1, 1, 1, 1 }, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, 10), max(i32, &[_]i32{ -10, 1, 10 }, {}, asc_i32));
+    try testing.expectEqual(@as(?i32, 3), max(i32, &[_]i32{ 6, 3, 5, 7, 6 }, {}, desc_i32));
+}
+
+test isSorted {
+    try testing.expect(isSorted(i32, &[_]i32{}, {}, asc_i32));
+    try testing.expect(isSorted(i32, &[_]i32{10}, {}, asc_i32));
+    try testing.expect(isSorted(i32, &[_]i32{ 1, 2, 3, 4, 5 }, {}, asc_i32));
+    try testing.expect(isSorted(i32, &[_]i32{ -10, 1, 1, 1, 10 }, {}, asc_i32));
+
+    try testing.expect(isSorted(i32, &[_]i32{}, {}, desc_i32));
+    try testing.expect(isSorted(i32, &[_]i32{-20}, {}, desc_i32));
+    try testing.expect(isSorted(i32, &[_]i32{ 3, 2, 1, 0, -1 }, {}, desc_i32));
+    try testing.expect(isSorted(i32, &[_]i32{ 10, -10 }, {}, desc_i32));
+
+    try testing.expect(isSorted(i32, &[_]i32{ 1, 1, 1, 1, 1 }, {}, asc_i32));
+    try testing.expect(isSorted(i32, &[_]i32{ 1, 1, 1, 1, 1 }, {}, desc_i32));
+
+    try testing.expectEqual(false, isSorted(i32, &[_]i32{ 5, 4, 3, 2, 1 }, {}, asc_i32));
+    try testing.expectEqual(false, isSorted(i32, &[_]i32{ 1, 2, 3, 4, 5 }, {}, desc_i32));
+
+    try testing.expect(isSorted(u8, "abcd", {}, asc_u8));
+    try testing.expect(isSorted(u8, "zyxw", {}, desc_u8));
+
+    try testing.expectEqual(false, isSorted(u8, "abcd", {}, desc_u8));
+    try testing.expectEqual(false, isSorted(u8, "zyxw", {}, asc_u8));
+
+    try testing.expect(isSorted(u8, "ffff", {}, asc_u8));
+    try testing.expect(isSorted(u8, "ffff", {}, desc_u8));
+}

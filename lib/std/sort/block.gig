@@ -1,0 +1,108 @@
+//! Stable in-place sort of `std.sort`: a merge sort whose merges are done in place by `SymMerge` (binary
+//! searches and rotations), with insertion sort on short ranges.
+//!
+//! Zig's `block` is WikiSort, which merges with a cache and block rotation in O(n log n); this one has the same
+//! interface and guarantees (stable, O(1) memory, no allocator) in O(n log n) comparisons and O(n log^2 n)
+//! swaps, and is far shorter.
+
+const std = @import("../std.gig");
+const sort = @import("../sort.gig");
+
+/// Stable in-place sort. O(n*log(n)) comparisons, O(n*log(n)^2) moves.
+/// O(1) memory (no allocator required).
+/// Sorts in ascending order with respect to the given `lessThan` function.
+pub fn block(
+    comptime T: type,
+    items: unique std.mem.OwnedSlice(T),
+    context: anytype,
+    comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
+) unique std.mem.OwnedSlice(T) {
+    const Context = sort.SliceContext(T, @TypeOf(context), lessThanFn);
+    const ctx = unsafe blk: {
+        break :blk Context{ .ptr = items.ptr, .sub_ctx = context };
+    };
+    blockContext(0, items.len, ctx);
+    return move items;
+}
+
+/// Stable in-place sort.
+/// `context` must have methods `swap` and `lessThan`,
+/// which each take 2 `usize` parameters indicating the index of an item.
+/// Sorts in ascending order with respect to `lessThan`.
+pub fn blockContext(a: usize, b: usize, context: anytype) void {
+    std.debug.assert(a <= b);
+    mergeSort(a, b, context);
+}
+
+const small_range = 16;
+
+fn mergeSort(a: usize, b: usize, context: anytype) void {
+    if (b - a <= small_range) {
+        sort.insertionContext(a, b, context);
+        return;
+    }
+    const mid = a + (b - a) / 2;
+    mergeSort(a, mid, context);
+    mergeSort(mid, b, context);
+    symMerge(a, mid, b, context);
+}
+
+/// Merges the sorted ranges `a..m` and `m..b` in place, keeping equal elements in order.
+fn symMerge(a: usize, m: usize, b: usize, context: anytype) void {
+    // One element in the first range: it moves right to its place in the second one.
+    if (m - a == 1) {
+        const i = firstNotBefore(m, b, a, context);
+        for (a..i - 1) |k| context.swap(k, k + 1);
+        return;
+    }
+    // One element in the second range: it moves left to its place in the first one.
+    if (b - m == 1) {
+        const i = firstAfter(a, m, m, context);
+        for (0..m - i) |k| context.swap(m - k, m - k - 1);
+        return;
+    }
+
+    const mid = a + (b - a) / 2;
+    const n = mid + m;
+    const start = symSplit(if (m > mid) n - b else a, if (m > mid) mid else m, n - 1, context);
+    const end = n - start;
+    if (start < m and m < end) rotate(start, m, end, context);
+    if (a < start and start < mid) symMerge(a, start, mid, context);
+    if (mid < end and end < b) symMerge(mid, end, b, context);
+}
+
+/// Binary search over `start..r` for the split point of the symmetric merge: the first `c` with
+/// `lessThan(p - c, c)`.
+fn symSplit(start: usize, r: usize, p: usize, context: anytype) usize {
+    if (start >= r) return start;
+    const c = start + (r - start) / 2;
+    if (!context.lessThan(p - c, c)) return symSplit(c + 1, r, p, context);
+    return symSplit(start, c, p, context);
+}
+
+/// The first index in `lo..hi` whose element is not less than the element at `x`.
+fn firstNotBefore(lo: usize, hi: usize, x: usize, context: anytype) usize {
+    if (lo >= hi) return lo;
+    const h = lo + (hi - lo) / 2;
+    if (context.lessThan(h, x)) return firstNotBefore(h + 1, hi, x, context);
+    return firstNotBefore(lo, h, x, context);
+}
+
+/// The first index in `lo..hi` whose element is greater than the element at `x`.
+fn firstAfter(lo: usize, hi: usize, x: usize, context: anytype) usize {
+    if (lo >= hi) return lo;
+    const h = lo + (hi - lo) / 2;
+    if (!context.lessThan(x, h)) return firstAfter(h + 1, hi, x, context);
+    return firstAfter(lo, h, x, context);
+}
+
+/// Rotates `a..b` so that the element at `m` comes first, using three reversals.
+fn rotate(a: usize, m: usize, b: usize, context: anytype) void {
+    reverse(a, m, context);
+    reverse(m, b, context);
+    reverse(a, b, context);
+}
+
+fn reverse(a: usize, b: usize, context: anytype) void {
+    for (0..(b - a) / 2) |k| context.swap(a + k, b - 1 - k);
+}

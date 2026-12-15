@@ -1,0 +1,94 @@
+//! Unstable in-place sort of `std.sort`: an introsort (median-of-three quicksort with Hoare partitioning, a
+//! heapsort fallback when the recursion gets too deep, insertion sort for short ranges).
+//!
+//! Zig's `pdq` is pattern-defeating quicksort with block partitioning; the interface and the guarantees are the
+//! same (unstable, O(n log n) worst case, O(1) extra memory apart from O(log n) stack) but the algorithm is the
+//! simpler one: it does not special-case sorted or reversed runs, and it does not shuffle on bad pivots.
+
+const std = @import("../std.gig");
+const sort = @import("../sort.gig");
+
+/// Unstable in-place sort. O(n*log(n)) worst case and average case.
+/// O(1) memory (no allocator required).
+/// Sorts in ascending order with respect to the given `lessThan` function.
+pub fn pdq(
+    comptime T: type,
+    items: unique std.mem.OwnedSlice(T),
+    context: anytype,
+    comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
+) unique std.mem.OwnedSlice(T) {
+    const Context = sort.SliceContext(T, @TypeOf(context), lessThanFn);
+    const ctx = unsafe blk: {
+        break :blk Context{ .ptr = items.ptr, .sub_ctx = context };
+    };
+    pdqContext(0, items.len, ctx);
+    return move items;
+}
+
+/// Unstable in-place sort. O(n*log(n)) worst case and average case.
+/// `context` must have methods `swap` and `lessThan`,
+/// which each take 2 `usize` parameters indicating the index of an item.
+/// Sorts in ascending order with respect to `lessThan`.
+pub fn pdqContext(a: usize, b: usize, context: anytype) void {
+    std.debug.assert(a <= b);
+    const n = b - a;
+    if (n < 2) return;
+    // Quicksort halves the work at best, so a budget of 2*log2(n) levels is generous; running out of it means
+    // the pivots were bad, and heapsort finishes the range.
+    const log2_n: usize = @typeInfo(usize).int.bits - @clz(n);
+    const depth_limit = 2 * log2_n;
+    introsort(a, b, depth_limit, context);
+}
+
+const small_range = 12;
+
+fn introsort(a: usize, b: usize, depth: usize, context: anytype) void {
+    if (b - a <= small_range) {
+        sort.insertionContext(a, b, context);
+        return;
+    }
+    if (depth == 0) {
+        sort.heapContext(a, b, context);
+        return;
+    }
+    medianToFront(a, b - 1, context);
+    const p = partition(a, b - 1, a, b, context);
+    introsort(a, p, depth - 1, context);
+    introsort(p + 1, b, depth - 1, context);
+}
+
+/// Moves the median of the elements at `lo`, the middle and `hi` (inclusive) to `lo`.
+fn medianToFront(lo: usize, hi: usize, context: anytype) void {
+    const mid = lo + (hi - lo) / 2;
+    if (context.lessThan(mid, lo)) context.swap(mid, lo);
+    if (context.lessThan(hi, mid)) {
+        context.swap(hi, mid);
+        if (context.lessThan(mid, lo)) context.swap(mid, lo);
+    }
+    context.swap(lo, mid);
+}
+
+/// Hoare partition of `lo..=hi` around the pivot at `lo`; returns the final index of the pivot. Elements equal
+/// to the pivot stop both scans, so ranges full of equal elements split in the middle.
+fn partition(lo: usize, hi: usize, i: usize, j: usize, context: anytype) usize {
+    const next_i = scanUp(lo, hi, i + 1, context);
+    const next_j = scanDown(lo, j - 1, context);
+    if (next_i >= next_j) {
+        context.swap(lo, next_j);
+        return next_j;
+    }
+    context.swap(next_i, next_j);
+    tail return partition(lo, hi, next_i, next_j, context);
+}
+
+/// The first index from `i` on whose element is not less than the pivot (or `hi`).
+fn scanUp(lo: usize, hi: usize, i: usize, context: anytype) usize {
+    if (!context.lessThan(i, lo) or i == hi) return i;
+    tail return scanUp(lo, hi, i + 1, context);
+}
+
+/// The first index from `j` down whose element is not greater than the pivot (or `lo`).
+fn scanDown(lo: usize, j: usize, context: anytype) usize {
+    if (!context.lessThan(lo, j) or j == lo) return j;
+    tail return scanDown(lo, j - 1, context);
+}
