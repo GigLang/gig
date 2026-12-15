@@ -1,0 +1,715 @@
+//! Base64 encoding/decoding as specified by
+//! [RFC 4648](https://datatracker.ietf.org/doc/html/rfc4648).
+//!
+//! Ported from Zig's `std.base64`. Gig has no mutable slices, so Zig's `encode(dest, source)` and
+//! `decode(dest, source)` become functions that return their result:
+//!
+//! * `Encoder.encode(N, source)` and `Decoder.decode(N, source)` take the capacity `N` of the result as a
+//!   `comptime` argument and return `.{ array, len }` (the rest of the array is zero). `encode` asserts that
+//!   the result fits in `N` (see `calcSize`); `decode` returns `error.NoSpaceLeft` when it does not (see
+//!   `calcSizeForSlice`). Both work at compile time too (the `...WithIgnore` decoder does not).
+//! * `Encoder.encodeAlloc(allocator, source)` and `Decoder.decodeAlloc(allocator, source)` return a
+//!   `unique OwnedSlice(u8)` of exactly the result; give it back with `allocator.free(u8, move result)`.
+//! * `encodeWriter` writes to a `std.Io.Writer`, which does not exist yet (DEPENDS on the fmt/Io writer batch).
+//! * The decoder keeps one lookup table (`char_to_index`); the four 32-bit tables of Zig's 16-bytes-at-a-time
+//!   fast path are not carried over, and neither is that fast path.
+
+const std = @import("std.gig");
+const assert = std.debug.assert;
+const testing = std.testing;
+const textbuf = @import("textbuf.gig");
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+
+pub const Error = error{
+    InvalidCharacter,
+    InvalidPadding,
+    NoSpaceLeft,
+};
+
+/// Base64 codecs
+pub const Codecs = struct {
+    alphabet_chars: [64]u8,
+    pad_char: ?u8,
+    decoderWithIgnore: &fn ([]u8) Base64DecoderWithIgnore,
+    Encoder: Base64Encoder,
+    Decoder: Base64Decoder,
+};
+
+/// The Base64 alphabet defined in
+/// [RFC 4648 section 4](https://datatracker.ietf.org/doc/html/rfc4648#section-4).
+pub const standard_alphabet_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".*;
+
+fn standardBase64DecoderWithIgnore(ignore: []u8) Base64DecoderWithIgnore {
+    return Base64DecoderWithIgnore.init(standard_alphabet_chars, '=', ignore);
+}
+
+/// Standard Base64 codecs, with padding, as defined in
+/// [RFC 4648 section 4](https://datatracker.ietf.org/doc/html/rfc4648#section-4).
+pub const standard = Codecs{
+    .alphabet_chars = standard_alphabet_chars,
+    .pad_char = '=',
+    .decoderWithIgnore = &standardBase64DecoderWithIgnore,
+    .Encoder = Base64Encoder.init(standard_alphabet_chars, '='),
+    .Decoder = Base64Decoder.init(standard_alphabet_chars, '='),
+};
+
+/// Standard Base64 codecs, without padding, as defined in
+/// [RFC 4648 section 3.2](https://datatracker.ietf.org/doc/html/rfc4648#section-3.2).
+pub const standard_no_pad = Codecs{
+    .alphabet_chars = standard_alphabet_chars,
+    .pad_char = null,
+    .decoderWithIgnore = &standardBase64DecoderWithIgnore,
+    .Encoder = Base64Encoder.init(standard_alphabet_chars, null),
+    .Decoder = Base64Decoder.init(standard_alphabet_chars, null),
+};
+
+/// The URL-safe Base64 alphabet defined in
+/// [RFC 4648 section 5](https://datatracker.ietf.org/doc/html/rfc4648#section-5).
+pub const url_safe_alphabet_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".*;
+
+fn urlSafeBase64DecoderWithIgnore(ignore: []u8) Base64DecoderWithIgnore {
+    return Base64DecoderWithIgnore.init(url_safe_alphabet_chars, null, ignore);
+}
+
+/// URL-safe Base64 codecs, with padding, as defined in
+/// [RFC 4648 section 5](https://datatracker.ietf.org/doc/html/rfc4648#section-5).
+pub const url_safe = Codecs{
+    .alphabet_chars = url_safe_alphabet_chars,
+    .pad_char = '=',
+    .decoderWithIgnore = &urlSafeBase64DecoderWithIgnore,
+    .Encoder = Base64Encoder.init(url_safe_alphabet_chars, '='),
+    .Decoder = Base64Decoder.init(url_safe_alphabet_chars, '='),
+};
+
+/// URL-safe Base64 codecs, without padding, as defined in
+/// [RFC 4648 section 3.2](https://datatracker.ietf.org/doc/html/rfc4648#section-3.2).
+pub const url_safe_no_pad = Codecs{
+    .alphabet_chars = url_safe_alphabet_chars,
+    .pad_char = null,
+    .decoderWithIgnore = &urlSafeBase64DecoderWithIgnore,
+    .Encoder = Base64Encoder.init(url_safe_alphabet_chars, null),
+    .Decoder = Base64Decoder.init(url_safe_alphabet_chars, null),
+};
+
+/// Whether `c` occurs in `chars[i..]`.
+fn occursFrom(chars: []u8, i: usize, c: u8) bool {
+    if (i >= chars.len) return false;
+    if (chars[i] == c) return true;
+    tail return occursFrom(chars, i + 1, c);
+}
+
+/// Whether the 64 characters are distinct and none of them is the padding.
+fn alphabetIsValid(alphabet_chars: [64]u8, pad_char: ?u8, i: usize) bool {
+    if (i >= 64) return true;
+    const c = alphabet_chars[i];
+    if (occursFrom(&alphabet_chars, i + 1, c)) return false;
+    if (pad_char != null and c == pad_char.?) return false;
+    tail return alphabetIsValid(alphabet_chars, pad_char, i + 1);
+}
+
+pub const Base64Encoder = struct {
+    alphabet_chars: [64]u8,
+    pad_char: ?u8,
+
+    /// A bunch of assertions, then simply pass the data right through.
+    pub fn init(alphabet_chars: [64]u8, pad_char: ?u8) Base64Encoder {
+        @setEvalBranchQuota(400000);
+        assert(alphabetIsValid(alphabet_chars, pad_char, 0));
+        return Base64Encoder{
+            .alphabet_chars = alphabet_chars,
+            .pad_char = pad_char,
+        };
+    }
+
+    /// Compute the encoded length
+    pub fn calcSize(encoder: &Base64Encoder, source_len: usize) usize {
+        if (encoder.pad_char != null) {
+            return @divTrunc(source_len + 2, 3) * 4;
+        } else {
+            return dataLen(source_len);
+        }
+    }
+
+    /// The number of characters of the encoding that are not padding.
+    fn dataLen(source_len: usize) usize {
+        const leftover = source_len % 3;
+        return @divTrunc(source_len, 3) * 4 + @divTrunc(leftover * 4 + 2, 3);
+    }
+
+    /// Encodes `source` into an array of capacity `N` (at least `calcSize(source.len)`, which this asserts)
+    /// and returns it with the length of the encoding; the rest of the array is zero.
+    /// Zig: `encode(dest, source)` fills `dest` and returns `dest[0..calcSize(source.len)]`.
+    pub fn encode(encoder: &Base64Encoder, comptime N: usize, source: []u8) struct { [N]u8, usize } {
+        const out_len = encoder.calcSize(source.len);
+        assert(N >= out_len);
+        const context = EncodeContext{ .encoder = encoder.*, .source = source, .out_len = out_len };
+        return .{ textbuf.tableGenerate(u8, 0, N, context, &encodeCharAt), out_len };
+    }
+
+    /// Encodes `source` into a buffer that `allocator` provides, of exactly `calcSize(source.len)` bytes.
+    /// The caller owns the result and gives it back with `allocator.free(u8, move result)`.
+    pub fn encodeAlloc(encoder: &Base64Encoder, allocator: Allocator, source: []u8) Allocator.Error!unique OwnedSlice(u8) {
+        const out_len = encoder.calcSize(source.len);
+        const out = try allocator.alloc(u8, out_len, 0);
+        return fillEncoded(out, EncodeContext{ .encoder = encoder.*, .source = source, .out_len = out_len }, 0);
+    }
+};
+
+const EncodeContext = struct {
+    encoder: Base64Encoder,
+    source: []u8,
+    out_len: usize,
+};
+
+fn fillEncoded(out: unique OwnedSlice(u8), context: EncodeContext, i: usize) unique OwnedSlice(u8) {
+    if (i >= context.out_len) return move out;
+    tail return fillEncoded(out.set(i, encodeCharAt(context, i)), context, i + 1);
+}
+
+fn sourceByte(source: []u8, i: usize) u8 {
+    return if (i < source.len) source[i] else 0;
+}
+
+/// Output character `i` of the encoding: a function of three source bytes (missing ones count as zero), or
+/// the padding character, or (past `out_len`) zero.
+fn encodeCharAt(context: EncodeContext, i: usize) u8 {
+    if (i >= context.out_len) return 0;
+    if (i >= Base64Encoder.dataLen(context.source.len)) return context.encoder.pad_char.?;
+    const base = i / 4 * 3;
+    const b0 = sourceByte(context.source, base);
+    const b1 = sourceByte(context.source, base + 1);
+    const b2 = sourceByte(context.source, base + 2);
+    const index: u8 = switch (i % 4) {
+        0 => b0 >> 2,
+        1 => ((b0 & 0x3) << 4) | (b1 >> 4),
+        2 => ((b1 & 0xf) << 2) | (b2 >> 6),
+        else => b2 & 0x3f,
+    };
+    return context.encoder.alphabet_chars[index];
+}
+
+const invalid_char: u8 = 0xff;
+
+fn indexInAlphabet(alphabet_chars: [64]u8, c: usize) u8 {
+    return indexFrom(&alphabet_chars, c, 0);
+}
+
+fn indexFrom(chars: []u8, c: usize, i: usize) u8 {
+    if (i >= chars.len) return invalid_char;
+    if (chars[i] == c) return @intCast(i);
+    tail return indexFrom(chars, c, i + 1);
+}
+
+pub const Base64Decoder = struct {
+
+    /// e.g. 'A' => 0.
+    /// `invalid_char` for any value not in the 64 alphabet chars.
+    char_to_index: [256]u8,
+    pad_char: ?u8,
+
+    pub fn init(alphabet_chars: [64]u8, pad_char: ?u8) Base64Decoder {
+        @setEvalBranchQuota(400000);
+        assert(alphabetIsValid(alphabet_chars, pad_char, 0));
+        return Base64Decoder{
+            .char_to_index = textbuf.tableGenerate(u8, 0, 256, alphabet_chars, &indexInAlphabet),
+            .pad_char = pad_char,
+        };
+    }
+
+    /// Return the maximum possible decoded size for a given input length - The actual length may be less if the input includes padding.
+    /// `InvalidPadding` is returned if the input length is not valid.
+    pub fn calcSizeUpperBound(decoder: &Base64Decoder, source_len: usize) Error!usize {
+        const result = source_len / 4 * 3;
+        const leftover = source_len % 4;
+        if (decoder.pad_char != null) {
+            if (leftover % 4 != 0) return error.InvalidPadding;
+            return result;
+        }
+        if (leftover % 4 == 1) return error.InvalidPadding;
+        return result + leftover * 3 / 4;
+    }
+
+    /// Return the exact decoded size for a slice.
+    /// `InvalidPadding` is returned if the input length is not valid.
+    pub fn calcSizeForSlice(decoder: &Base64Decoder, source: []u8) Error!usize {
+        const source_len = source.len;
+        const upper_bound = try decoder.calcSizeUpperBound(source_len);
+        if (decoder.pad_char) |pad_char| {
+            const last: usize = if (source_len >= 1 and source[source_len - 1] == pad_char) 1 else 0;
+            const before_last: usize = if (source_len >= 2 and source[source_len - 2] == pad_char) 1 else 0;
+            return upper_bound - last - before_last;
+        }
+        return upper_bound;
+    }
+
+    /// Decodes `source` into an array of capacity `N`, returned with the length of the decoded data (the rest
+    /// of the array is zero).
+    /// Invalid characters result in `error.InvalidCharacter`.
+    /// Invalid padding results in `error.InvalidPadding`.
+    /// Decoding more data than fits in `N` results in `error.NoSpaceLeft`. See also `calcSizeForSlice`.
+    /// Zig: `decode(dest, source)` with `dest.len == calcSizeForSlice(source)`.
+    pub fn decode(decoder: &Base64Decoder, comptime N: usize, source: []u8) Error!struct { [N]u8, usize } {
+        const scan = try scanAndCheck(decoder.context(source, N));
+        const extract = ExtractContext{
+            .char_to_index = decoder.char_to_index,
+            .source = source,
+            .m = scan.m,
+            .out_len = scan.m * 3 / 4,
+        };
+        return .{ textbuf.tableGenerate(u8, 0, N, extract, &decodeByteAt), extract.out_len };
+    }
+
+    /// Decodes `source` into a buffer that `allocator` provides, of exactly the size of the decoded data.
+    /// The caller owns the result and gives it back with `allocator.free(u8, move result)`.
+    pub fn decodeAlloc(decoder: &Base64Decoder, allocator: Allocator, source: []u8) (Error || Allocator.Error)!unique OwnedSlice(u8) {
+        const scan = try scanAndCheck(decoder.context(source, std.math.maxInt(usize)));
+        const extract = ExtractContext{
+            .char_to_index = decoder.char_to_index,
+            .source = source,
+            .m = scan.m,
+            .out_len = scan.m * 3 / 4,
+        };
+        const out = try allocator.alloc(u8, extract.out_len, 0);
+        return fillDecoded(out, extract, 0);
+    }
+
+    fn context(decoder: &Base64Decoder, source: []u8, limit: usize) DecodeContext {
+        return .{
+            .char_to_index = decoder.char_to_index,
+            .pad_char = decoder.pad_char,
+            .ignored = null,
+            .source = source,
+            .limit = limit,
+            .strict = true,
+        };
+    }
+};
+
+/// What the scan of the input needs.
+const DecodeContext = struct {
+    char_to_index: [256]u8,
+    pad_char: ?u8,
+    /// Characters to skip (the `...WithIgnore` decoder).
+    ignored: ?[256]bool,
+    source: []u8,
+    /// The most bytes the decoded data may have.
+    limit: usize,
+    /// The plain decoder, which is stricter than the one that ignores characters: the length must be a
+    /// multiple of four with padding, and padding is only allowed in the last group.
+    strict: bool,
+};
+
+/// The data characters of the input, up to the padding.
+const Scan = struct {
+    /// How many data characters there are (those that are in the alphabet, not ignored).
+    m: usize,
+    /// Where the padding starts, if there is any.
+    leftover: ?usize,
+    /// The value of the last data character.
+    last_d: u8,
+};
+
+fn scanData(ctx: DecodeContext, i: usize, m: usize, last_d: u8) Error!Scan {
+    if (i >= ctx.source.len) return .{ .m = m, .leftover = null, .last_d = last_d };
+    const c = ctx.source[i];
+    if (ctx.ignored) |ignored| {
+        if (ignored[c]) tail return scanData(ctx, i + 1, m, last_d);
+    }
+    const d = ctx.char_to_index[c];
+    if (d == invalid_char) {
+        if (ctx.pad_char == null or c != ctx.pad_char.?) return error.InvalidCharacter;
+        // Zig's fast path reads whole groups of four and does not know about padding, so padding anywhere but
+        // in the last group is an invalid character there.
+        if (ctx.strict and i + 4 < ctx.source.len) return error.InvalidCharacter;
+        return .{ .m = m, .leftover = i, .last_d = last_d };
+    }
+    const m_next = m + 1;
+    // every four data characters are three bytes
+    if (m_next * 3 / 4 > ctx.limit) return error.NoSpaceLeft;
+    tail return scanData(ctx, i + 1, m_next, d);
+}
+
+/// How many padding characters there are from `i` on, or the error for a character that is not padding.
+fn countPadding(ctx: DecodeContext, pad_char: u8, i: usize, count: usize) Error!usize {
+    if (i >= ctx.source.len) return count;
+    const c = ctx.source[i];
+    if (ctx.ignored) |ignored| {
+        if (ignored[c]) tail return countPadding(ctx, pad_char, i + 1, count);
+    }
+    if (c != pad_char) {
+        return if (c == invalid_char) error.InvalidCharacter else error.InvalidPadding;
+    }
+    tail return countPadding(ctx, pad_char, i + 1, count + 1);
+}
+
+/// Checks the whole input, with the error that Zig's `decode` gives, and returns what it found.
+fn scanAndCheck(ctx: DecodeContext) Error!Scan {
+    if (ctx.strict and ctx.pad_char != null and ctx.source.len % 4 != 0) return error.InvalidPadding;
+    const scan = try scanData(ctx, 0, 0, 0);
+    // bits left over after the last whole byte must be zero and fewer than a character's worth
+    const remainder = scan.m % 4;
+    if (remainder == 1) return error.InvalidPadding;
+    if (remainder == 2 and scan.last_d & 0xf != 0) return error.InvalidPadding;
+    if (remainder == 3 and scan.last_d & 0x3 != 0) return error.InvalidPadding;
+    const padding_len: usize = if (remainder == 2) 2 else if (remainder == 3) 1 else 0;
+    if (scan.leftover) |leftover_idx| {
+        const count = try countPadding(ctx, ctx.pad_char.?, leftover_idx, 0);
+        if (count != padding_len) return error.InvalidPadding;
+    } else if (ctx.pad_char != null and padding_len != 0) {
+        return error.InvalidPadding;
+    }
+    return scan;
+}
+
+const ExtractContext = struct {
+    char_to_index: [256]u8,
+    source: []u8,
+    m: usize,
+    out_len: usize,
+};
+
+fn digitAt(ctx: ExtractContext, k: usize) u8 {
+    return if (k < ctx.m) ctx.char_to_index[ctx.source[k]] else 0;
+}
+
+/// Decoded byte `j` of an input without ignored characters: a function of the four characters of its group.
+fn decodeByteAt(ctx: ExtractContext, j: usize) u8 {
+    if (j >= ctx.out_len) return 0;
+    const base = j / 3 * 4;
+    const d0 = digitAt(ctx, base);
+    const d1 = digitAt(ctx, base + 1);
+    const d2 = digitAt(ctx, base + 2);
+    const d3 = digitAt(ctx, base + 3);
+    return switch (j % 3) {
+        0 => (d0 << 2) | (d1 >> 4),
+        1 => ((d1 & 0xf) << 4) | (d2 >> 2),
+        else => ((d2 & 0x3) << 6) | d3,
+    };
+}
+
+fn fillDecoded(out: unique OwnedSlice(u8), ctx: ExtractContext, j: usize) unique OwnedSlice(u8) {
+    if (j >= ctx.out_len) return move out;
+    tail return fillDecoded(out.set(j, decodeByteAt(ctx, j)), ctx, j + 1);
+}
+
+/// Writes the decoded data of an already checked input (any input that `scanAndCheck` accepted).
+unsafe fn writeDecoded(ctx: DecodeContext, dst: [*]raw u8) usize {
+    return writeDecodedFrom(ctx, dst, 0, 0, 0, 0);
+}
+
+unsafe fn writeDecodedFrom(ctx: DecodeContext, dst: [*]raw u8, i: usize, acc: u32, acc_len: u32, written: usize) usize {
+    if (i >= ctx.source.len) return written;
+    const c = ctx.source[i];
+    if (ctx.ignored) |ignored| {
+        if (ignored[c]) tail return writeDecodedFrom(ctx, dst, i + 1, acc, acc_len, written);
+    }
+    const d = ctx.char_to_index[c];
+    if (d == invalid_char) return written; // the padding: the data is over
+    const acc_next = ((acc << 6) | d) & 0xfff;
+    const acc_len_next = acc_len + 6;
+    if (acc_len_next >= 8) {
+        dst[written] = @truncate(acc_next >> @intCast(acc_len_next - 8));
+        tail return writeDecodedFrom(ctx, dst, i + 1, acc_next, acc_len_next - 8, written + 1);
+    }
+    tail return writeDecodedFrom(ctx, dst, i + 1, acc_next, acc_len_next, written);
+}
+
+fn isIgnoredChar(ignore_chars: []u8, c: usize) bool {
+    return occursFrom(ignore_chars, 0, @intCast(c));
+}
+
+/// Whether each of the characters is outside the alphabet, not the padding, and not listed twice.
+fn ignoreCharsAreValid(decoder: Base64Decoder, ignore_chars: []u8, i: usize) bool {
+    if (i >= ignore_chars.len) return true;
+    const c = ignore_chars[i];
+    if (decoder.char_to_index[c] != invalid_char) return false;
+    if (occursFrom(ignore_chars, i + 1, c)) return false;
+    if (decoder.pad_char != null and decoder.pad_char.? == c) return false;
+    tail return ignoreCharsAreValid(decoder, ignore_chars, i + 1);
+}
+
+pub const Base64DecoderWithIgnore = struct {
+    decoder: Base64Decoder,
+    char_is_ignored: [256]bool,
+
+    pub fn init(alphabet_chars: [64]u8, pad_char: ?u8, ignore_chars: []u8) Base64DecoderWithIgnore {
+        @setEvalBranchQuota(400000);
+        const decoder = Base64Decoder.init(alphabet_chars, pad_char);
+        assert(ignoreCharsAreValid(decoder, ignore_chars, 0));
+        return Base64DecoderWithIgnore{
+            .decoder = decoder,
+            .char_is_ignored = textbuf.tableGenerate(bool, 0, 256, ignore_chars, &isIgnoredChar),
+        };
+    }
+
+    /// Return the maximum possible decoded size for a given input length - The actual length may be
+    /// less if the input includes padding or ignored characters.
+    pub fn calcSizeUpperBound(decoder_with_ignore: &Base64DecoderWithIgnore, source_len: usize) usize {
+        const result = source_len / 4 * 3;
+        if (decoder_with_ignore.decoder.pad_char == null) {
+            const leftover = source_len % 4;
+            return result + leftover * 3 / 4;
+        }
+        return result;
+    }
+
+    /// Invalid characters that are not ignored result in `error.InvalidCharacter`.
+    /// Invalid padding results in `error.InvalidPadding`.
+    /// Decoding more data than can fit in `N` results in `error.NoSpaceLeft`. See also `calcSizeUpperBound`.
+    /// Returns the decoded data in an array of capacity `N` with its length (the rest is zero).
+    pub fn decode(decoder_with_ignore: &Base64DecoderWithIgnore, comptime N: usize, source: []u8) Error!struct { [N]u8, usize } {
+        const ctx = decoder_with_ignore.context(source, N);
+        const scan = try scanAndCheck(ctx);
+        const result = textbuf.arrayWritten(u8, N, 0, ctx, &writeDecoded);
+        assert(result[1] == scan.m * 3 / 4);
+        return .{ result[0], result[1] };
+    }
+
+    /// As `decode`, into a buffer that `allocator` provides, of exactly the size of the decoded data.
+    /// The caller owns the result and gives it back with `allocator.free(u8, move result)`.
+    pub fn decodeAlloc(decoder_with_ignore: &Base64DecoderWithIgnore, allocator: Allocator, source: []u8) (Error || Allocator.Error)!unique OwnedSlice(u8) {
+        const ctx = decoder_with_ignore.context(source, std.math.maxInt(usize));
+        const scan = try scanAndCheck(ctx);
+        return textbuf.ownedWritten(u8, allocator, scan.m * 3 / 4, 0, ctx, &writeDecoded);
+    }
+
+    fn context(decoder_with_ignore: &Base64DecoderWithIgnore, source: []u8, limit: usize) DecodeContext {
+        return .{
+            .char_to_index = decoder_with_ignore.decoder.char_to_index,
+            .pad_char = decoder_with_ignore.decoder.pad_char,
+            .ignored = decoder_with_ignore.char_is_ignored,
+            .source = source,
+            .limit = limit,
+            .strict = false,
+        };
+    }
+};
+
+// ---- tests ---------------------------------------------------------------------------------------------------
+
+test "base64" {
+    @setEvalBranchQuota(400000);
+    try testBase64();
+    try comptime testPlainApis(standard, "comptime", "Y29tcHRpbWU=");
+}
+
+test "base64 result arrays are zero after the data" {
+    const input = "foo";
+    const encoded = url_safe.Encoder.encode(128, input);
+    try testing.expectEqual(@as(usize, 4), encoded[1]);
+    try testing.expectEqualStrings("Zm9v", encoded[0][0..4]);
+    for (encoded[0][4..]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+
+    const padded = url_safe.Encoder.encode(128, "fo");
+    try testing.expectEqualStrings("Zm8=", padded[0][0..padded[1]]);
+
+    const decoded = try url_safe.Decoder.decode(128, "Zm9v");
+    try testing.expectEqualStrings("foo", decoded[0][0..decoded[1]]);
+    for (decoded[0][3..]) |byte| try testing.expectEqual(@as(u8, 0), byte);
+}
+
+test "base64 url_safe_no_pad" {
+    @setEvalBranchQuota(400000);
+    try testBase64UrlSafeNoPad();
+    try comptime testPlainApis(url_safe_no_pad, "comptime", "Y29tcHRpbWU");
+}
+
+test "base64 into owned buffers" {
+    const long = "The quick brown fox jumps over the lazy dog, again and again and again.";
+    const encoded = try standard.Encoder.encodeAlloc(testing.allocator, long);
+    try testing.expectEqual(standard.Encoder.calcSize(long.len), encoded.len);
+    const decoded = try standard.Decoder.decodeAlloc(testing.allocator, encoded.asSlice());
+    try testing.expectEqualStrings(long, decoded.asSlice());
+    testing.allocator.free(u8, move decoded);
+    const ignoring = standard.decoderWithIgnore("\n ");
+    const again = try ignoring.decodeAlloc(testing.allocator, "VGhlIHF1aWNr\n IGJyb3du");
+    try testing.expectEqualStrings("The quick brown", again.asSlice());
+    testing.allocator.free(u8, move again);
+    testing.allocator.free(u8, move encoded);
+
+    try testing.expectError(error.InvalidCharacter, standard.Decoder.decodeAlloc(testing.allocator, "Zm9v!mFy"));
+    try testing.expectError(error.InvalidPadding, standard.Decoder.decodeAlloc(testing.allocator, "Zm9vYg"));
+    const empty = try standard.Encoder.encodeAlloc(testing.allocator, "");
+    try testing.expectEqual(@as(usize, 0), empty.len);
+    testing.allocator.free(u8, move empty);
+}
+
+test "base64 with a custom alphabet" {
+    const alphabet = "ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210-_".*;
+    const encoder = Base64Encoder.init(alphabet, null);
+    const decoder = Base64Decoder.init(alphabet, null);
+    const encoded = encoder.encode(16, "foobar");
+    try testing.expectEqualStrings("An0eBnUb", encoded[0][0..encoded[1]]);
+    const decoded = try decoder.decode(16, encoded[0][0..encoded[1]]);
+    try testing.expectEqualStrings("foobar", decoded[0][0..decoded[1]]);
+}
+
+fn testBase64() !void {
+    const codecs = standard;
+
+    try testAllApis(codecs, "", "");
+    try testAllApis(codecs, "f", "Zg==");
+    try testAllApis(codecs, "fo", "Zm8=");
+    try testAllApis(codecs, "foo", "Zm9v");
+    try testAllApis(codecs, "foob", "Zm9vYg==");
+    try testAllApis(codecs, "fooba", "Zm9vYmE=");
+    try testAllApis(codecs, "foobar", "Zm9vYmFy");
+    try testAllApis(codecs, "foobarfoobarfoo", "Zm9vYmFyZm9vYmFyZm9v");
+    try testAllApis(codecs, "foobarfoobarfoob", "Zm9vYmFyZm9vYmFyZm9vYg==");
+    try testAllApis(codecs, "foobarfoobarfooba", "Zm9vYmFyZm9vYmFyZm9vYmE=");
+    try testAllApis(codecs, "foobarfoobarfoobar", "Zm9vYmFyZm9vYmFyZm9vYmFy");
+
+    try testDecodeIgnoreSpace(codecs, "", " ");
+    try testDecodeIgnoreSpace(codecs, "f", "Z g= =");
+    try testDecodeIgnoreSpace(codecs, "fo", "    Zm8=");
+    try testDecodeIgnoreSpace(codecs, "foo", "Zm9v    ");
+    try testDecodeIgnoreSpace(codecs, "foob", "Zm9vYg = = ");
+    try testDecodeIgnoreSpace(codecs, "fooba", "Zm9v YmE=");
+    try testDecodeIgnoreSpace(codecs, "foobar", " Z m 9 v Y m F y ");
+
+    // test getting some api errors
+    try testError(codecs, "A", error.InvalidPadding);
+    try testError(codecs, "AA", error.InvalidPadding);
+    try testError(codecs, "AAA", error.InvalidPadding);
+    try testError(codecs, "A..A", error.InvalidCharacter);
+    try testError(codecs, "AA=A", error.InvalidPadding);
+    try testError(codecs, "AA/=", error.InvalidPadding);
+    try testError(codecs, "A/==", error.InvalidPadding);
+    try testError(codecs, "A===", error.InvalidPadding);
+    try testError(codecs, "====", error.InvalidPadding);
+    try testError(codecs, "Zm9vYmFyZm9vYmFyA..A", error.InvalidCharacter);
+    try testError(codecs, "Zm9vYmFyZm9vYmFyAA=A", error.InvalidPadding);
+    try testError(codecs, "Zm9vYmFyZm9vYmFyAA/=", error.InvalidPadding);
+    try testError(codecs, "Zm9vYmFyZm9vYmFyA/==", error.InvalidPadding);
+    try testError(codecs, "Zm9vYmFyZm9vYmFyA===", error.InvalidPadding);
+    try testError(codecs, "A..AZm9vYmFyZm9vYmFy", error.InvalidCharacter);
+    try testError(codecs, "Zm9vYmFyZm9vAA=A", error.InvalidPadding);
+    try testError(codecs, "Zm9vYmFyZm9vAA/=", error.InvalidPadding);
+    try testError(codecs, "Zm9vYmFyZm9vA/==", error.InvalidPadding);
+    try testError(codecs, "Zm9vYmFyZm9vA===", error.InvalidPadding);
+
+    try testNoSpaceLeftError(codecs, 0, "AA==");
+    try testNoSpaceLeftError(codecs, 1, "AAA=");
+    try testNoSpaceLeftError(codecs, 2, "AAAA");
+    try testNoSpaceLeftError(codecs, 3, "AAAAAA==");
+
+    try testNoSpaceLeftError(codecs, 4, "AAAAAAAAAAAAAAAA");
+}
+
+fn testBase64UrlSafeNoPad() !void {
+    const codecs = url_safe_no_pad;
+
+    try testAllApis(codecs, "", "");
+    try testAllApis(codecs, "f", "Zg");
+    try testAllApis(codecs, "fo", "Zm8");
+    try testAllApis(codecs, "foo", "Zm9v");
+    try testAllApis(codecs, "foob", "Zm9vYg");
+    try testAllApis(codecs, "fooba", "Zm9vYmE");
+    try testAllApis(codecs, "foobar", "Zm9vYmFy");
+    try testAllApis(codecs, "foobarfoobarfoobar", "Zm9vYmFyZm9vYmFyZm9vYmFy");
+
+    try testDecodeIgnoreSpace(codecs, "", " ");
+    try testDecodeIgnoreSpace(codecs, "f", "Z g ");
+    try testDecodeIgnoreSpace(codecs, "fo", "    Zm8");
+    try testDecodeIgnoreSpace(codecs, "foo", "Zm9v    ");
+    try testDecodeIgnoreSpace(codecs, "foob", "Zm9vYg   ");
+    try testDecodeIgnoreSpace(codecs, "fooba", "Zm9v YmE");
+    try testDecodeIgnoreSpace(codecs, "foobar", " Z m 9 v Y m F y ");
+
+    // test getting some api errors
+    try testError(codecs, "A", error.InvalidPadding);
+    try testError(codecs, "AAA=", error.InvalidCharacter);
+    try testError(codecs, "A..A", error.InvalidCharacter);
+    try testError(codecs, "AA=A", error.InvalidCharacter);
+    try testError(codecs, "AA/=", error.InvalidCharacter);
+    try testError(codecs, "A/==", error.InvalidCharacter);
+    try testError(codecs, "A===", error.InvalidCharacter);
+    try testError(codecs, "====", error.InvalidCharacter);
+    try testError(codecs, "Zm9vYmFyZm9vYmFyA..A", error.InvalidCharacter);
+    try testError(codecs, "A..AZm9vYmFyZm9vYmFy", error.InvalidCharacter);
+
+    try testNoSpaceLeftError(codecs, 0, "AA");
+    try testNoSpaceLeftError(codecs, 1, "AAA");
+    try testNoSpaceLeftError(codecs, 2, "AAAA");
+    try testNoSpaceLeftError(codecs, 3, "AAAAAA");
+
+    try testNoSpaceLeftError(codecs, 4, "AAAAAAAAAAAAAAAA");
+}
+
+/// Everything but the decoder that ignores characters (which cannot run at compile time).
+fn testPlainApis(codecs: Codecs, expected_decoded: []u8, expected_encoded: []u8) !void {
+    // Base64Encoder
+    {
+        const encoded = codecs.Encoder.encode(0x100, expected_decoded);
+        try testing.expectEqualSlices(u8, expected_encoded, encoded[0][0..encoded[1]]);
+    }
+
+    // Base64Decoder
+    {
+        const size = try codecs.Decoder.calcSizeForSlice(expected_encoded);
+        const decoded = try codecs.Decoder.decode(0x100, expected_encoded);
+        try testing.expectEqual(size, decoded[1]);
+        try testing.expectEqualSlices(u8, expected_decoded, decoded[0][0..decoded[1]]);
+    }
+}
+
+fn testAllApis(codecs: Codecs, expected_decoded: []u8, expected_encoded: []u8) !void {
+    try testPlainApis(codecs, expected_decoded, expected_encoded);
+
+    // Base64Encoder, into an owned buffer
+    {
+        const encoded = try codecs.Encoder.encodeAlloc(testing.allocator, expected_decoded);
+        try testing.expectEqualSlices(u8, expected_encoded, encoded.asSlice());
+        testing.allocator.free(u8, move encoded);
+    }
+
+    // Base64Decoder, into an owned buffer
+    {
+        const decoded = try codecs.Decoder.decodeAlloc(testing.allocator, expected_encoded);
+        try testing.expectEqualSlices(u8, expected_decoded, decoded.asSlice());
+        testing.allocator.free(u8, move decoded);
+    }
+
+    // Base64DecoderWithIgnore
+    {
+        const decoder_ignore_nothing = codecs.decoderWithIgnore("");
+        const size = decoder_ignore_nothing.calcSizeUpperBound(expected_encoded.len);
+        try testing.expect(size <= 0x100);
+        const decoded = try decoder_ignore_nothing.decode(0x100, expected_encoded);
+        try testing.expect(decoded[1] <= size);
+        try testing.expectEqualSlices(u8, expected_decoded, decoded[0][0..decoded[1]]);
+    }
+}
+
+fn testDecodeIgnoreSpace(codecs: Codecs, expected_decoded: []u8, encoded: []u8) !void {
+    const decoder_ignore_space = codecs.decoderWithIgnore(" ");
+    const decoded = try decoder_ignore_space.decode(0x100, encoded);
+    try testing.expect(decoded[1] <= decoder_ignore_space.calcSizeUpperBound(encoded.len));
+    try testing.expectEqualSlices(u8, expected_decoded, decoded[0][0..decoded[1]]);
+}
+
+fn testError(codecs: Codecs, encoded: []u8, expected_err: anyerror) !void {
+    const decoder_ignore_space = codecs.decoderWithIgnore(" ");
+    if (codecs.Decoder.calcSizeForSlice(encoded)) |_| {
+        if (codecs.Decoder.decode(0x100, encoded)) |_| {
+            return error.ExpectedError;
+        } else |err| if (err != expected_err) return err;
+    } else |err| if (err != expected_err) return err;
+
+    if (decoder_ignore_space.decode(0x100, encoded)) |_| {
+        return error.ExpectedError;
+    } else |err| if (err != expected_err) return err;
+}
+
+/// The data of `encoded` is one byte more than `n`.
+fn testNoSpaceLeftError(codecs: Codecs, comptime n: usize, encoded: []u8) !void {
+    const decoder_ignore_space = codecs.decoderWithIgnore(" ");
+    
+    if (decoder_ignore_space.decode(n, encoded)) |_| {
+        return error.ExpectedError;
+    } else |err| if (err != error.NoSpaceLeft) return err;
+    if (codecs.Decoder.decode(n, encoded)) |_| {
+        return error.ExpectedError;
+    } else |err| if (err != error.NoSpaceLeft) return err;
+}
