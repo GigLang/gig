@@ -1,0 +1,1127 @@
+//! Reflection helpers over `@typeInfo`: the names, types and tags of containers, structural equality of values,
+//! and a few type constructors.
+//!
+//! Zig keeps these in `std.meta`; the names are the same. The shape of `@typeInfo` is the newer Zig one that Gig
+//! also has: parallel `field_names` / `field_types` / `field_attrs` arrays instead of a `fields` slice.
+//! Zig builds arrays at comptime with a `var` and a loop; Gig has no `var`, so the helpers that return an array
+//! (`tags`, `ArgsTuple`, ...) build it by recursion with `++`.
+//!
+//! Not ported: `TrailerFlags` (it addresses memory through mutable pointers computed from byte offsets).
+
+const std = @import("std.gig");
+const mem = std.mem;
+const testing = std.testing;
+
+const Type = std.lang.Type;
+
+/// The reference type `&T`. (In expression position `&T` is the address-of operator, so a reference *type*
+/// is spelled through the parameter list of a function type.)
+fn Ref(comptime T: type) type {
+    return @typeInfo(fn (&T) void).@"fn".param_types[0].?;
+}
+
+/// Returns the variant of an enum type corresponding to the provided tag name,
+/// or `null` if no such variant exists.
+///
+/// Zig answers with a perfect hash table (`std.StaticStringMap`); this is a linear scan of the names.
+pub fn stringToEnum(comptime T: type, tag_name: []u8) ?T {
+    inline for (@typeInfo(T).@"enum".field_names) |name| {
+        if (mem.eql(u8, name, tag_name)) return @field(T, name);
+    }
+    return null;
+}
+
+test stringToEnum {
+    const E1 = enum { A, B };
+    try testing.expect(E1.A == stringToEnum(E1, "A").?);
+    try testing.expect(E1.B == stringToEnum(E1, "B").?);
+    try testing.expect(null == stringToEnum(E1, "C"));
+    try testing.expect(null == stringToEnum(E1, ""));
+    try testing.expect(null == stringToEnum(enum {}, "A"));
+}
+
+/// Returns the alignment of type T.
+/// Note that if T is a pointer type the result is different than the one
+/// returned by @alignOf(T).
+/// If T is a pointer type the alignment of the type it points to is returned.
+pub fn alignment(comptime T: type) comptime_int {
+    return switch (@typeInfo(T)) {
+        .optional => |info| switch (@typeInfo(info.child)) {
+            .pointer, .@"fn" => alignment(info.child),
+            else => @alignOf(T),
+        },
+        .pointer => |info| info.attrs.@"align" orelse @alignOf(info.child),
+        else => @alignOf(T),
+    };
+}
+
+test alignment {
+    try testing.expect(alignment(u8) == 1);
+    try testing.expect(alignment(u32) == 4);
+    try testing.expect(alignment([]u32) == 4);
+    try testing.expect(alignment(?Ref(u32)) == 4);
+}
+
+/// Given a parameterized type (array, vector, pointer, optional), returns the "child type".
+pub fn Child(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .array => |info| info.child,
+        .vector => |info| info.child,
+        .pointer => |info| info.child,
+        .optional => |info| info.child,
+        else => @compileError("Expected pointer, optional, array or vector type, found '" ++ @typeName(T) ++ "'"),
+    };
+}
+
+test Child {
+    try testing.expect(Child([1]u8) == u8);
+    try testing.expect(Child(Ref(u8)) == u8);
+    try testing.expect(Child([]u8) == u8);
+    try testing.expect(Child(?u8) == u8);
+    try testing.expect(Child(@Vector(2, u8)) == u8);
+}
+
+/// Given a "memory span" type (array, slice, vector, or pointer to such), returns the "element type".
+pub fn Elem(comptime T: type) type {
+    switch (@typeInfo(T)) {
+        .array => |info| return info.child,
+        .vector => |info| return info.child,
+        .pointer => |info| switch (info.size) {
+            .one => switch (@typeInfo(info.child)) {
+                .array => |array_info| return array_info.child,
+                .vector => |vector_info| return vector_info.child,
+                else => {},
+            },
+            .many, .c, .slice => return info.child,
+        },
+        .optional => |info| return Elem(info.child),
+        else => {},
+    }
+    @compileError("Expected pointer, slice, array or vector type, found '" ++ @typeName(T) ++ "'");
+}
+
+test Elem {
+    try testing.expect(Elem([1]u8) == u8);
+    try testing.expect(Elem([]u8) == u8);
+    try testing.expect(Elem(Ref([10]u8)) == u8);
+    try testing.expect(Elem(@Vector(2, u8)) == u8);
+    try testing.expect(Elem(Ref(@Vector(2, u8))) == u8);
+    try testing.expect(Elem([:0]u8) == u8);
+}
+
+/// Given a type which can have a sentinel e.g. `[:0]u8`, returns the sentinel value,
+/// or `null` if there is not one.
+/// Types which cannot possibly have a sentinel will be a compile error.
+/// Result is always comptime-known.
+pub inline fn sentinel(comptime T: type) ?Elem(T) {
+    switch (@typeInfo(T)) {
+        .array => |info| return info.sentinel(),
+        .pointer => |info| {
+            switch (info.size) {
+                .many, .slice => return info.sentinel(),
+                .one => switch (@typeInfo(info.child)) {
+                    .array => |array_info| return array_info.sentinel(),
+                    else => {},
+                },
+                else => {},
+            }
+        },
+        else => {},
+    }
+    @compileError("type '" ++ @typeName(T) ++ "' cannot possibly have a sentinel");
+}
+
+test sentinel {
+    try testSentinel();
+    try comptime testSentinel();
+}
+
+fn testSentinel() !void {
+    try testing.expectEqual(@as(u8, 0), sentinel([:0]u8).?);
+    try testing.expectEqual(@as(u8, 0), sentinel([5:0]u8).?);
+    try testing.expectEqual(@as(u8, 0), sentinel(Ref([5:0]u8)).?);
+
+    try testing.expect(sentinel([]u8) == null);
+    try testing.expect(sentinel([5]u8) == null);
+    try testing.expect(sentinel(Ref([5]u8)) == null);
+}
+
+/// Given a "memory span" type, returns the same type except with the given sentinel value.
+///
+/// WALL: `@Pointer(size, attrs, child, sentinel)` aborts the compiler ("std.lang is corrupt") for any `attrs`,
+/// so the type is written out instead; the attributes of `T` other than its size and child are not carried over
+/// (slices and references are read-only already; `unique`/`frozen` slices do not exist).
+pub fn Sentinel(comptime T: type, comptime sentinel_val: Elem(T)) type {
+    switch (@typeInfo(T)) {
+        .pointer => |info| switch (info.size) {
+            .one => switch (@typeInfo(info.child)) {
+                .array => |array_info| return Ref([array_info.len:sentinel_val]array_info.child),
+                else => {},
+            },
+            .slice => return [:sentinel_val]info.child,
+            else => {},
+        },
+        else => {},
+    }
+    @compileError("Unable to derive a sentinel pointer type from " ++ @typeName(T));
+}
+
+test Sentinel {
+    try testing.expect(Sentinel([]u8, 0) == [:0]u8);
+    try testing.expect(Sentinel(Ref([4]u8), 0) == Ref([4:0]u8));
+}
+
+pub fn containerLayout(comptime T: type) Type.ContainerLayout {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |info| info.layout,
+        .@"union" => |info| info.layout,
+        else => @compileError("expected struct or union type, found '" ++ @typeName(T) ++ "'"),
+    };
+}
+
+test containerLayout {
+    const S1 = struct {};
+    const S2 = packed struct {};
+    const S3 = extern struct {};
+    const U1 = union {
+        a: u8,
+    };
+    const U2 = packed union {
+        a: u8,
+    };
+    const U3 = extern union {
+        a: u8,
+    };
+
+    try testing.expect(containerLayout(S1) == .auto);
+    try testing.expect(containerLayout(S2) == .@"packed");
+    try testing.expect(containerLayout(S3) == .@"extern");
+    try testing.expect(containerLayout(U1) == .auto);
+    try testing.expect(containerLayout(U2) == .@"packed");
+    try testing.expect(containerLayout(U3) == .@"extern");
+}
+
+/// Returns the list of declaration names of namespace types.
+///
+/// This function is only useful when the callsite does not know statically
+/// which kind of container it is.
+pub fn declarations(comptime T: type) [][:0]u8 {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |info| info.decl_names,
+        .@"enum" => |info| info.decl_names,
+        .@"union" => |info| info.decl_names,
+        .@"opaque" => |info| info.decl_names,
+        else => @compileError("type '" ++ @typeName(T) ++ "' lacks a namespace"),
+    };
+}
+
+test declarations {
+    const E1 = enum {
+        A,
+
+        pub fn a() void {}
+    };
+    const S1 = struct {
+        pub fn a() void {}
+    };
+    const U1 = union {
+        b: u8,
+
+        pub fn a() void {}
+    };
+    const O1 = opaque {
+        pub fn a() void {}
+    };
+
+    try testing.expect(declarations(E1).len == 1);
+    try testing.expect(comptime mem.eql(u8, declarations(E1)[0], "a"));
+    try testing.expect(declarations(S1).len == 1);
+    try testing.expect(comptime mem.eql(u8, declarations(S1)[0], "a"));
+    try testing.expect(declarations(U1).len == 1);
+    try testing.expect(comptime mem.eql(u8, declarations(U1)[0], "a"));
+    try testing.expect(declarations(O1).len == 1);
+    try testing.expect(comptime mem.eql(u8, declarations(O1)[0], "a"));
+}
+
+/// The field `field` of a struct, union, enum or error set, as `@typeInfo` describes it.
+pub fn fieldInfo(comptime T: type, comptime field: FieldEnum(T)) switch (@typeInfo(T)) {
+    .@"struct" => struct { name: [:0]u8, type: type, attrs: Type.Struct.FieldAttributes },
+    .@"union" => struct { name: [:0]u8, type: type, attrs: Type.Union.FieldAttributes },
+    .@"enum" => struct { name: [:0]u8, value: comptime_int },
+    .error_set => struct { name: [:0]u8 },
+    else => @compileError("Expected struct, union, error set or enum type, found '" ++ @typeName(T) ++ "'"),
+} {
+    const idx = @backingInt(field);
+    return switch (@typeInfo(T)) {
+        .@"struct" => |info| .{
+            .name = info.field_names[idx],
+            .type = info.field_types[idx],
+            .attrs = info.field_attrs[idx],
+        },
+        .@"union" => |info| .{
+            .name = info.field_names[idx],
+            .type = info.field_types[idx],
+            .attrs = info.field_attrs[idx],
+        },
+        .@"enum" => |info| .{
+            .name = info.field_names[idx],
+            .value = info.field_values[idx],
+        },
+        .error_set => |info| .{ .name = info.error_names.?[idx] },
+        else => @compileError("Expected struct, union, error set or enum type, found '" ++ @typeName(T) ++ "'"),
+    };
+}
+
+test fieldInfo {
+    const E1 = enum {
+        A,
+    };
+    const E2 = error{A};
+    const S1 = struct {
+        a: u8,
+    };
+    const U1 = union {
+        a: u8,
+    };
+
+    const e1f = fieldInfo(E1, .A);
+    const e2f = fieldInfo(E2, .A);
+    const sf = fieldInfo(S1, .a);
+    const uf = fieldInfo(U1, .a);
+
+    try testing.expect(mem.eql(u8, e1f.name, "A"));
+    try testing.expect(mem.eql(u8, e2f.name, "A"));
+    try testing.expect(mem.eql(u8, sf.name, "a"));
+    try testing.expect(mem.eql(u8, uf.name, "a"));
+    try testing.expect(comptime sf.type == u8);
+    try testing.expect(comptime uf.type == u8);
+}
+
+/// The names of the fields of a struct, union, enum or error set.
+pub fn fieldNames(comptime T: type) [][:0]u8 {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |s| s.field_names,
+        .@"union" => |u| u.field_names,
+        .@"enum" => |e| e.field_names,
+        .error_set => |es| es.error_names.?,
+        else => @compileError("type '" ++ @typeName(T) ++ "' has no fields"),
+    };
+}
+
+test fieldNames {
+    const E1 = enum { A, B };
+    const E2 = error{A};
+    const S1 = struct {
+        a: u8,
+    };
+    const U1 = union {
+        a: u8,
+        b: void,
+    };
+
+    const e1names = fieldNames(E1);
+    const e2names = fieldNames(E2);
+    const s1names = fieldNames(S1);
+    const u1names = fieldNames(U1);
+
+    try testing.expect(e1names.len == 2);
+    try testing.expectEqualSlices(u8, e1names[0], "A");
+    try testing.expectEqualSlices(u8, e1names[1], "B");
+    try testing.expect(e2names.len == 1);
+    try testing.expectEqualSlices(u8, e2names[0], "A");
+    try testing.expect(s1names.len == 1);
+    try testing.expectEqualSlices(u8, s1names[0], "a");
+    try testing.expect(u1names.len == 2);
+    try testing.expectEqualSlices(u8, u1names[0], "a");
+    try testing.expectEqualSlices(u8, u1names[1], "b");
+}
+
+/// The types of the fields of a struct or union.
+pub fn fieldTypes(comptime T: type) []type {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |s| s.field_types,
+        .@"union" => |u| u.field_types,
+        else => @compileError("type '" ++ @typeName(T) ++ "' has no field types"),
+    };
+}
+
+test fieldTypes {
+    const S1 = struct {
+        a: u8,
+    };
+    const U1 = union {
+        a: u8,
+        b: void,
+    };
+
+    const s1types = comptime fieldTypes(S1);
+    const u1types = comptime fieldTypes(U1);
+
+    try testing.expect(s1types.len == 1);
+    try testing.expect(s1types[0] == u8);
+    try testing.expect(u1types.len == 2);
+    try testing.expect(u1types[0] == u8);
+    try testing.expect(u1types[1] == void);
+}
+
+/// Given an enum or error set type, returns an array containing all tags for that enum or error set.
+/// (Zig returns a pointer to the array.)
+pub fn tags(comptime T: type) [fieldNames(T).len]T {
+    return comptime tagsFrom(T, fieldNames(T), 0);
+}
+
+fn tagsFrom(comptime T: type, comptime names: [][:0]u8, comptime i: usize) [names.len - i]T {
+    if (i == names.len) return .{};
+    return [1]T{@field(T, names[i])} ++ tagsFrom(T, names, i + 1);
+}
+
+test tags {
+    const E1 = enum { A, B };
+    const E2 = error{A};
+
+    const e1_tags = tags(E1);
+    const e2_tags = tags(E2);
+
+    try testing.expect(e1_tags.len == 2);
+    try testing.expectEqual(E1.A, e1_tags[0]);
+    try testing.expectEqual(E1.B, e1_tags[1]);
+    try testing.expect(e2_tags.len == 1);
+    try testing.expectEqual(E2.A, e2_tags[0]);
+}
+
+/// The integer type with the fewest bits that holds every value in `0..=max_value`.
+fn IntFittingMax(comptime max_value: comptime_int) type {
+    if (max_value == 0) return u0;
+    return @Int(.unsigned, @typeInfo(u64).int.bits - @clz(@as(u64, max_value)));
+}
+
+/// The `0, 1, ..., len - 1` array, as the integer type `T`.
+fn iotaFrom(comptime T: type, comptime len: usize, comptime i: usize) [len - i]T {
+    if (i == len) return .{};
+    return [1]T{@as(T, @intCast(i))} ++ iotaFrom(T, len, i + 1);
+}
+
+/// Returns an enum with a variant named after each field of `T`.
+pub fn FieldEnum(comptime T: type) type {
+    const field_names = fieldNames(T);
+
+    switch (@typeInfo(T)) {
+        .@"union" => |@"union"| if (@"union".tag_type) |EnumTag| {
+            if (consecutiveTagMatchesFields(EnumTag, field_names, 0)) return EnumTag;
+        },
+        else => {},
+    }
+
+    if (field_names.len == 0) return enum {};
+    const IntTag = IntFittingMax(field_names.len - 1);
+    return @Enum(IntTag, .exhaustive, field_names, &iotaFrom(IntTag, field_names.len, 0));
+}
+
+/// Whether the variants of the enum `E` have the values `0, 1, ...` and are named like `names`, in order.
+fn consecutiveTagMatchesFields(comptime E: type, comptime names: [][:0]u8, comptime i: usize) bool {
+    const info = @typeInfo(E).@"enum";
+    if (info.field_names.len != names.len) return false;
+    if (i == names.len) return true;
+    if (info.field_values[i] != i) return false;
+    if (!mem.eql(u8, info.field_names[i], names[i])) return false;
+    return consecutiveTagMatchesFields(E, names, i + 1);
+}
+
+fn expectEqualEnum(comptime expected: type, comptime actual: type) !void {
+    const e = @typeInfo(expected).@"enum";
+    const a = @typeInfo(actual).@"enum";
+    try testing.expectEqual(e.tag_type, a.tag_type);
+    try testing.expectEqual(e.mode, a.mode);
+    try testing.expect(e.field_names.len == a.field_names.len);
+    inline for (e.field_names, e.field_values, a.field_names, a.field_values) |en, ev, an, av| {
+        try testing.expectEqual(ev, av);
+        try testing.expectEqualStrings(en, an);
+    }
+    try testing.expect(e.decl_names.len == a.decl_names.len);
+    inline for (e.decl_names, a.decl_names) |en, an| {
+        try testing.expectEqualStrings(en, an);
+    }
+}
+
+test FieldEnum {
+    try expectEqualEnum(enum {}, FieldEnum(struct {}));
+    try expectEqualEnum(enum { a }, FieldEnum(struct { a: u8 }));
+    try expectEqualEnum(enum { a, b, c }, FieldEnum(struct { a: u8, b: void, c: f32 }));
+    try expectEqualEnum(enum { a, b, c }, FieldEnum(union { a: u8, b: void, c: f32 }));
+
+    const Tag2 = enum { a, b, c };
+    const Tagged2 = union(Tag2) { a: u8, b: void, c: f32 };
+    try testing.expect(FieldEnum(Tagged2) == Tag2);
+
+    const Tag3 = enum(u8) { a, b, c = 7 };
+    const Tagged3 = union(Tag3) { a: u8, b: void, c: f32 };
+    try testing.expect(FieldEnum(Tagged3) != Tag3);
+}
+
+pub fn DeclEnum(comptime T: type) type {
+    const decl_names = declarations(T);
+    if (decl_names.len == 0) return enum {};
+    const IntTag = IntFittingMax(decl_names.len - 1);
+    return @Enum(IntTag, .exhaustive, decl_names, &iotaFrom(IntTag, decl_names.len, 0));
+}
+
+test DeclEnum {
+    const A = struct {
+        pub const a: u8 = 0;
+    };
+    const B = union {
+        foo: void,
+
+        pub const a: u8 = 0;
+        pub const b: void = {};
+        pub const c: f32 = 0;
+    };
+    const C = enum {
+        bar,
+
+        pub const a: u8 = 0;
+        pub const b: void = {};
+        pub const c: f32 = 0;
+    };
+    const D = struct {};
+
+    try expectEqualEnum(enum { a }, DeclEnum(A));
+    try expectEqualEnum(enum { a, b, c }, DeclEnum(B));
+    try expectEqualEnum(enum { a, b, c }, DeclEnum(C));
+    try expectEqualEnum(enum {}, DeclEnum(D));
+}
+
+pub fn BareUnion(comptime T: type) type {
+    const u = switch (@typeInfo(T)) {
+        .@"union" => |u| u,
+        else => @compileError("expected union type, found '" ++ @typeName(T) ++ "'"),
+    };
+    return @Union(u.layout, null, u.field_names, u.field_types[0..], u.field_attrs[0..]);
+}
+
+/// For enums, packed unions and packed structs, returns their backing integer type.
+/// For tagged unions, returns the backing integer type of their enum tag type.
+pub fn BackingInt(comptime T: type) type {
+    switch (@typeInfo(T)) {
+        .@"enum" => |info| return info.tag_type,
+        .@"struct" => |info| if (info.backing_integer) |BackingInteger| return BackingInteger,
+        .@"union" => |info| switch (info.layout) {
+            .@"packed" => return info.backing_integer.?,
+            .auto => if (info.tag_type) |EnumTag|
+                return @typeInfo(EnumTag).@"enum".tag_type,
+            .@"extern" => {},
+        },
+        else => {},
+    }
+    @compileError("expected enum, tagged union, packed union or packed struct type, found '" ++ @typeName(T) ++ "'");
+}
+
+test BackingInt {
+    const E = enum(u8) { a, b, c };
+    try testing.expect(BackingInt(E) == u8);
+
+    const S = packed struct(u16) { x: u8, y: i8 };
+    try testing.expect(BackingInt(S) == u16);
+
+    const T = union(enum(i8)) { a, b, c };
+    try testing.expect(BackingInt(T) == i8);
+}
+
+/// The tag type of an enum (its integer type) or of a tagged union (its enum type).
+pub fn Tag(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .@"enum" => |info| info.tag_type,
+        .@"union" => |info| info.tag_type orelse @compileError(@typeName(T) ++ " has no tag type"),
+        else => @compileError("expected enum or union type, found '" ++ @typeName(T) ++ "'"),
+    };
+}
+
+test Tag {
+    const E = enum(u8) {
+        C = 33,
+        D,
+    };
+    const U = union(E) {
+        C: u8,
+        D: u16,
+    };
+
+    try testing.expect(Tag(E) == u8);
+    try testing.expect(Tag(U) == E);
+}
+
+/// The type of the payload of variant `tag` of the tagged union `U`.
+pub fn TagPayload(comptime U: type, comptime tag: Tag(U)) type {
+    const info = @typeInfo(U).@"union";
+    return info.field_types[fieldIndex(U, @tagName(tag)).?];
+}
+
+test TagPayload {
+    const Event = union(enum) {
+        click: u32,
+        key: u8,
+        none,
+    };
+    try testing.expect(TagPayload(Event, .click) == u32);
+    try testing.expect(TagPayload(Event, .key) == u8);
+    try testing.expect(TagPayload(Event, .none) == void);
+}
+
+/// The type of the field `field` of the struct or union `T`.
+pub fn FieldType(comptime T: type, comptime field: FieldEnum(T)) type {
+    return switch (@typeInfo(T)) {
+        .@"struct" => |info| info.field_types[@backingInt(field)],
+        .@"union" => |info| info.field_types[@backingInt(field)],
+        else => @compileError("expected struct or union type, found '" ++ @typeName(T) ++ "'"),
+    };
+}
+
+test FieldType {
+    const S = struct {
+        a: u8,
+        b: []u16,
+    };
+    const U = union {
+        x: f32,
+        y: void,
+    };
+    try testing.expect(FieldType(S, .a) == u8);
+    try testing.expect(FieldType(S, .b) == []u16);
+    try testing.expect(FieldType(U, .x) == f32);
+    try testing.expect(FieldType(U, .y) == void);
+}
+
+/// Returns the active tag of a tagged union
+pub fn activeTag(u: anytype) Tag(@TypeOf(u)) {
+    const T = @TypeOf(u);
+    return @as(Tag(T), u);
+}
+
+test activeTag {
+    const UE = enum {
+        Int,
+        Float,
+    };
+
+    const U = union(UE) {
+        Int: u32,
+        Float: f32,
+    };
+
+    const a = U{ .Int = 32 };
+    try testing.expect(activeTag(a) == UE.Int);
+
+    const b = U{ .Float = 112.9876 };
+    try testing.expect(activeTag(b) == UE.Float);
+}
+
+/// Converts an integer to the tag of an enum, or fails with `error.InvalidEnumTag` when no variant has that
+/// value (any value of the tag type is accepted by a non-exhaustive enum).
+pub fn intToEnum(comptime EnumTag: type, tag_int: anytype) error{InvalidEnumTag}!EnumTag {
+    const info = @typeInfo(EnumTag).@"enum";
+    const lowest = std.math.minInt(info.tag_type);
+    const highest = std.math.maxInt(info.tag_type);
+    if (tag_int < lowest or tag_int > highest) return error.InvalidEnumTag;
+    const as_tag: info.tag_type = @intCast(tag_int);
+    if (info.mode == .nonexhaustive) return @enumFromInt(as_tag);
+    inline for (info.field_values) |value| {
+        if (as_tag == value) return @enumFromInt(as_tag);
+    }
+    return error.InvalidEnumTag;
+}
+
+test intToEnum {
+    const E = enum(u8) { a = 1, b = 5 };
+    try testing.expectEqual(E.a, try intToEnum(E, @as(u8, 1)));
+    try testing.expectEqual(E.b, try intToEnum(E, 5));
+    try testing.expectError(error.InvalidEnumTag, intToEnum(E, 2));
+    try testing.expectError(error.InvalidEnumTag, intToEnum(E, 256));
+    try testing.expectError(error.InvalidEnumTag, intToEnum(E, -1));
+    const Open = enum(u8) { a = 1, _ };
+    try testing.expectEqual(@as(Open, @enumFromInt(77)), try intToEnum(Open, 77));
+    try testing.expectError(error.InvalidEnumTag, intToEnum(Open, 300));
+}
+
+/// Compares two of any type for equality. Containers that do not support comparison
+/// on their own are compared on a field-by-field basis. Pointers are not followed.
+pub fn eql(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| {
+            if (info.layout == .@"packed") return a == b;
+
+            inline for (info.field_names) |field_name| {
+                if (!eql(@field(a, field_name), @field(b, field_name))) return false;
+            }
+            return true;
+        },
+        .error_union => {
+            if (a) |a_p| {
+                if (b) |b_p| return eql(a_p, b_p) else |_| return false;
+            } else |a_e| {
+                if (b) |_| return false else |b_e| return a_e == b_e;
+            }
+        },
+        .@"union" => |info| {
+            if (info.layout == .@"packed") return a == b;
+            const UnionTag = info.tag_type orelse
+                @compileError("cannot compare untagged union type " ++ @typeName(T));
+
+            const tag_a: UnionTag = a;
+            const tag_b: UnionTag = b;
+            if (tag_a != tag_b) return false;
+
+            return switch (a) {
+                inline else => |val, tag| return eql(val, @field(b, @tagName(tag))),
+            };
+        },
+        .array => {
+            for (a, b) |x, y| {
+                if (!eql(x, y)) return false;
+            }
+            return true;
+        },
+        .vector => return @reduce(.And, a == b),
+        .pointer => |info| {
+            return switch (info.size) {
+                .one, .many, .c => a == b,
+                .slice => a.ptr == b.ptr and a.len == b.len,
+            };
+        },
+        .optional => {
+            const some_a = a orelse return b == null;
+            const some_b = b orelse return false;
+            return eql(some_a, some_b);
+        },
+        else => return a == b,
+    }
+}
+
+test eql {
+    const S = struct {
+        a: u32,
+        b: f64,
+        c: [5]u8,
+    };
+
+    const U = union(enum) {
+        s: S,
+        f: ?f32,
+    };
+
+    const s_1 = S{
+        .a = 134,
+        .b = 123.3,
+        .c = "12345".*,
+    };
+
+    const s_3 = S{
+        .a = 134,
+        .b = 123.3,
+        .c = "12345".*,
+    };
+
+    const u_1 = U{ .f = 24 };
+    const u_2 = U{ .s = s_1 };
+    const u_3 = U{ .f = 24 };
+
+    try testing.expect(eql(s_1, s_3));
+    try testing.expect(eql(u_1, u_3));
+    try testing.expect(!eql(u_1, u_2));
+
+    const a1 = "abcdef".*;
+    const a2 = "abcdef".*;
+    const a3 = "ghijkl".*;
+
+    try testing.expect(eql(a1, a2));
+    try testing.expect(!eql(a1, a3));
+
+    const EU = struct {
+        fn tst(err: bool) !u8 {
+            if (err) return error.Error;
+            return @as(u8, 5);
+        }
+    };
+
+    try testing.expect(eql(EU.tst(true), EU.tst(true)));
+    try testing.expect(eql(EU.tst(false), EU.tst(false)));
+    try testing.expect(!eql(EU.tst(false), EU.tst(true)));
+
+    const CU = union(enum) {
+        a: void,
+        b: void,
+        c: comptime_int,
+    };
+
+    try testing.expect(eql(CU{ .a = {} }, .a));
+    try testing.expect(!eql(CU{ .a = {} }, .b));
+
+    const V = @Vector(4, u32);
+    const v1: V = @splat(1);
+    const v2: V = @splat(1);
+    const v3: V = @splat(2);
+
+    try testing.expect(eql(v1, v2));
+    try testing.expect(!eql(v1, v3));
+
+    const o1: ?u8 = 4;
+    const o2: ?u8 = null;
+    try testing.expect(eql(o1, o1));
+    try testing.expect(!eql(o1, o2));
+    try testing.expect(eql(o2, o2));
+}
+
+/// Given a type and a name, return the field index according to source order.
+/// Returns `null` if the field is not found.
+pub fn fieldIndex(comptime T: type, comptime name: []u8) ?comptime_int {
+    inline for (fieldNames(T), 0..) |field_name, i| {
+        if (mem.eql(u8, field_name, name))
+            return i;
+    }
+    return null;
+}
+
+test fieldIndex {
+    const S = struct { a: u8, b: u8, c: u8 };
+    try testing.expect(fieldIndex(S, "a").? == 0);
+    try testing.expect(fieldIndex(S, "c").? == 2);
+    try testing.expect(fieldIndex(S, "d") == null);
+}
+
+/// The unsigned or signed integer type with `bit_count` bits.
+pub fn Int(comptime signedness: std.lang.Signedness, comptime bit_count: u16) type {
+    return @Int(signedness, bit_count);
+}
+
+test Int {
+    try testing.expect(Int(.unsigned, 8) == u8);
+    try testing.expect(Int(.signed, 17) == i17);
+}
+
+pub fn Float(comptime bit_count: u8) type {
+    return switch (bit_count) {
+        16 => f16,
+        32 => f32,
+        64 => f64,
+        80 => f80,
+        128 => f128,
+        else => @compileError("invalid float bit count"),
+    };
+}
+
+test Float {
+    try testing.expectEqual(f16, Float(16));
+    try testing.expectEqual(f32, Float(32));
+    try testing.expectEqual(f64, Float(64));
+    try testing.expectEqual(f80, Float(80));
+    try testing.expectEqual(f128, Float(128));
+}
+
+/// For a given function type, returns a tuple type which fields will
+/// correspond to the argument types.
+///
+/// Examples:
+/// - `ArgsTuple(fn () void)` => `tuple { }`
+/// - `ArgsTuple(fn (a: u32) u32)` => `tuple { u32 }`
+/// - `ArgsTuple(fn (a: u32, b: f16) noreturn)` => `tuple { u32, f16 }`
+pub fn ArgsTuple(comptime Function: type) type {
+    const info = @typeInfo(Function);
+    if (info != .@"fn")
+        @compileError("ArgsTuple expects a function type");
+
+    const function_info = info.@"fn";
+    if (function_info.attrs.varargs)
+        @compileError("Cannot create ArgsTuple for variadic function");
+
+    return @Tuple(&argTypesFrom(function_info.param_types, 0));
+}
+
+fn argTypesFrom(comptime param_types: []?type, comptime i: usize) [param_types.len - i]type {
+    if (i == param_types.len) return .{};
+    const T = param_types[i] orelse @compileError("cannot create ArgsTuple for function with an 'anytype' parameter");
+    return [1]type{T} ++ argTypesFrom(param_types, i + 1);
+}
+
+fn assertTuple(comptime expected: anytype, comptime Actual: type) void {
+    const info = @typeInfo(Actual);
+    if (info != .@"struct")
+        @compileError("Expected struct type");
+    if (!info.@"struct".is_tuple)
+        @compileError("Struct type must be a tuple type");
+
+    const field_names = info.@"struct".field_names;
+    if (expected.len != field_names.len)
+        @compileError("Argument count mismatch");
+
+    inline for (field_names, info.@"struct".field_types, 0..) |fld_name, fld_type, i| {
+        if (expected[i] != fld_type) {
+            @compileError("Field " ++ fld_name ++ " expected to be type " ++ @typeName(expected[i]) ++ ", but was type " ++ @typeName(fld_type));
+        }
+    }
+}
+
+test ArgsTuple {
+    assertTuple(.{}, ArgsTuple(fn () void));
+    assertTuple(.{u32}, ArgsTuple(fn (a: u32) []u8));
+    assertTuple(.{ u32, f16 }, ArgsTuple(fn (a: u32, b: f16) noreturn));
+    assertTuple(.{ u32, f16, []u8, void }, ArgsTuple(fn (a: u32, b: f16, c: []u8, void) noreturn));
+    assertTuple(.{u32}, ArgsTuple(fn (comptime a: u32) []u8));
+}
+
+/// Returns whether `error_union` contains an error.
+pub fn isError(error_union: anytype) bool {
+    return if (error_union) |_| false else |_| true;
+}
+
+test isError {
+    const Pair = struct {
+        fn make(fail: bool) error{Boom}!u8 {
+            if (fail) return error.Boom;
+            return 1;
+        }
+    };
+    try testing.expect(isError(Pair.make(true)));
+    try testing.expect(!isError(Pair.make(false)));
+}
+
+/// Returns true if a type has a namespace and the namespace contains `name`;
+/// `false` otherwise. Result is always comptime-known.
+pub inline fn hasFn(comptime T: type, comptime name: []u8) bool {
+    switch (@typeInfo(T)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => {},
+        else => return false,
+    }
+    if (!@hasDecl(T, name))
+        return false;
+
+    return @typeInfo(@TypeOf(@field(T, name))) == .@"fn";
+}
+
+test hasFn {
+    const S1 = struct {
+        pub fn foo() void {}
+    };
+
+    try testing.expect(hasFn(S1, "foo"));
+    try testing.expect(!hasFn(S1, "bar"));
+    try testing.expect(!hasFn(Ref(S1), "foo"));
+
+    const S2 = struct {
+        foo: fn () void,
+    };
+
+    try testing.expect(!hasFn(S2, "foo"));
+}
+
+/// Returns true if a type has a `name` method; `false` otherwise.
+/// Result is always comptime-known.
+pub inline fn hasMethod(comptime T: type, comptime name: []u8) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => |P| switch (P.size) {
+            .one => hasFn(P.child, name),
+            .many, .slice, .c => false,
+        },
+        else => hasFn(T, name),
+    };
+}
+
+test hasMethod {
+    try testing.expect(!hasMethod(u32, "foo"));
+    try testing.expect(!hasMethod([]u32, "len"));
+    try testing.expect(!hasMethod(struct { u32, u64 }, "len"));
+
+    const S1 = struct {
+        pub fn foo() void {}
+    };
+
+    try testing.expect(hasMethod(S1, "foo"));
+    try testing.expect(hasMethod(Ref(S1), "foo"));
+
+    try testing.expect(!hasMethod(S1, "bar"));
+    try testing.expect(!hasMethod(Ref([1]S1), "foo"));
+    try testing.expect(!hasMethod(Ref([10]S1), "foo"));
+    try testing.expect(!hasMethod([]S1, "foo"));
+
+    const S2 = struct {
+        foo: fn () void,
+    };
+
+    try testing.expect(!hasMethod(S2, "foo"));
+
+    const U = union {
+        a: u8,
+
+        pub fn foo() void {}
+    };
+
+    try testing.expect(hasMethod(U, "foo"));
+    try testing.expect(hasMethod(Ref(U), "foo"));
+    try testing.expect(!hasMethod(U, "bar"));
+}
+
+/// True if every value of the type `T` has a unique bit pattern representing it.
+/// In other words, `T` has no unused bits and no padding.
+/// Result is always comptime-known.
+pub inline fn hasUniqueRepresentation(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        else => false, // TODO can we know if it's true for some of these types ?
+
+        .@"anyframe",
+        .error_set,
+        .@"fn",
+        => true,
+
+        .bool => false,
+
+        .@"enum" => |info| hasUniqueRepresentation(info.tag_type),
+        .int => |info| @sizeOf(T) * 8 == info.bits,
+
+        .pointer => |info| info.size != .slice,
+
+        .optional => |info| switch (@typeInfo(info.child)) {
+            .pointer => |ptr| !ptr.attrs.@"allowzero" and switch (ptr.size) {
+                .slice, .c => false,
+                .one, .many => true,
+            },
+            else => false,
+        },
+
+        .array => |info| hasUniqueRepresentation(info.child),
+
+        .@"struct" => |info| {
+            if (info.layout == .@"packed") return @sizeOf(T) * 8 == @bitSizeOf(T);
+            return fieldsAreUnique(info.field_attrs, info.field_types, 0) and @sizeOf(T) == fieldSizeSum(info.field_attrs, info.field_types, 0);
+        },
+
+        .@"union" => |info| {
+            if (info.layout == .@"packed") return @sizeOf(T) * 8 == @bitSizeOf(T);
+            inline for (info.field_types) |field_type| {
+                if (@sizeOf(field_type) != @sizeOf(T)) return false;
+                if (!hasUniqueRepresentation(field_type)) return false;
+            }
+            return true;
+        },
+
+        .vector => |info| hasUniqueRepresentation(info.child) and
+            @sizeOf(T) == @sizeOf(info.child) * info.len,
+    };
+}
+
+fn fieldsAreUnique(comptime attrs: []Type.Struct.FieldAttributes, comptime types: []type, comptime i: usize) bool {
+    if (i == types.len) return true;
+    if (!attrs[i].@"comptime" and !hasUniqueRepresentation(types[i])) return false;
+    return fieldsAreUnique(attrs, types, i + 1);
+}
+
+fn fieldSizeSum(comptime attrs: []Type.Struct.FieldAttributes, comptime types: []type, comptime i: usize) usize {
+    if (i == types.len) return 0;
+    const own = if (attrs[i].@"comptime") 0 else @sizeOf(types[i]);
+    return own + fieldSizeSum(attrs, types, i + 1);
+}
+
+test hasUniqueRepresentation {
+    const TestStruct1 = struct {
+        a: u32,
+        b: u32,
+    };
+
+    try testing.expect(hasUniqueRepresentation(TestStruct1));
+
+    const TestStruct2 = struct {
+        a: u32,
+        b: u16,
+    };
+
+    try testing.expect(!hasUniqueRepresentation(TestStruct2));
+
+    const TestStruct4 = struct { a: []u8 };
+
+    try testing.expect(!hasUniqueRepresentation(TestStruct4));
+
+    const TestStruct5 = struct { a: TestStruct4 };
+
+    try testing.expect(!hasUniqueRepresentation(TestStruct5));
+
+    const TestStruct6 = packed struct(u8) {
+        @"0": bool,
+        @"1": bool,
+        @"2": bool,
+        @"3": bool,
+        @"4": bool,
+        @"5": bool,
+        @"6": bool,
+        @"7": bool,
+    };
+
+    try testing.expect(hasUniqueRepresentation(TestStruct6));
+
+    const TestUnion2 = extern union {
+        a: u32,
+        b: u16,
+    };
+
+    try testing.expect(!hasUniqueRepresentation(TestUnion2));
+
+    const TestUnion5 = extern union {
+        a: u32,
+        b: i32,
+    };
+
+    try testing.expect(hasUniqueRepresentation(TestUnion5));
+
+    inline for ([_]type{ u8, i16, u32, i64 }) |T| {
+        try testing.expect(hasUniqueRepresentation(T));
+        try testing.expect(hasUniqueRepresentation(enum(T) { _ }));
+    }
+    inline for ([_]type{ i1, u9, i17, u33, i24 }) |T| {
+        try testing.expect(!hasUniqueRepresentation(T));
+        try testing.expect(!hasUniqueRepresentation(enum(T) { _ }));
+    }
+
+    try testing.expect(!hasUniqueRepresentation([]u8));
+    try testing.expect(!hasUniqueRepresentation(?[]u8));
+    try testing.expect(hasUniqueRepresentation([4]u32));
+}
+
+/// Given a pointer type, type-erases the array length if present, returning an
+/// equivalent pointer type that is always a slice. (See `Sentinel` for what is not carried over.)
+pub fn Slice(comptime Pointer: type) type {
+    const info = @typeInfo(Pointer).pointer;
+    switch (info.size) {
+        .slice => return Pointer,
+        .one => {
+            const child_info = @typeInfo(info.child);
+            if (child_info != .array) @compileError("expected a pointer to an array");
+            if (child_info.array.sentinel()) |s| return [:s]child_info.array.child;
+            return []child_info.array.child;
+        },
+        else => @compileError("expected a slice or a pointer to an array"),
+    }
+}
+
+/// Given a pointer type, removes the sentinel if present, returning an
+/// equivalent pointer type with no sentinel
+pub fn AbsorbSentinel(comptime Pointer: type) type {
+    const info = @typeInfo(Pointer).pointer;
+    switch (info.size) {
+        .slice => return []info.child,
+        .one => {
+            const child_info = @typeInfo(info.child).array;
+            if (child_info.sentinel_ptr == null) {
+                return Pointer;
+            } else {
+                return Ref([child_info.len + 1]child_info.child);
+            }
+        },
+        else => @compileError("expected a slice or a pointer to an array"),
+    }
+}
+
+test Slice {
+    try testing.expectEqual([]i32, Slice(Ref([10]i32)));
+}
+
+test AbsorbSentinel {
+    try testing.expectEqual(Ref([5]u32), AbsorbSentinel(Ref([4:0]u32)));
+}
