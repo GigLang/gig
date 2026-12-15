@@ -1,0 +1,77 @@
+// EXPECT-STDOUT: d2;d1;|d3;|d4;|d5;|d6;|d7;
+// EXPECT-STDOUT: drop-ok
+const std = @import("std");
+
+const H = struct {
+    id: u32,
+
+    pub fn deinit(self: unique H) void {
+        // Prints "d<id>;" so the test can observe exactly which handles are dropped, and when.
+        std.debug.writeStdout("d");
+        printId(self.id);
+        std.debug.writeStdout(";");
+    }
+};
+
+fn printId(id: u32) void {
+    const digits = "0123456789";
+    std.debug.writeStdout(digits[id % 10 ..][0..1]);
+}
+
+fn make(id: u32) unique H {
+    return .{ .id = id };
+}
+
+fn consume(h: unique H) u32 {
+    const id = h.id;
+    return id; // `h` is dropped here, at the end of the callee
+}
+
+fn passThrough(h: unique H) unique H {
+    return h; // moved out, so it is NOT dropped here
+}
+
+fn fails(h: unique H, bad: bool) !void {
+    _ = h;
+    if (bad) return error.Bad; // `h` is dropped on the error path too
+}
+
+pub fn main() !void {
+    // Reverse declaration order at the end of a block: prints d2;d1;
+    {
+        const a = make(1);
+        const b = make(2);
+        _ = &a;
+        _ = &b;
+    }
+    std.debug.writeStdout("|");
+
+    // A moved binding is not dropped again; the callee drops its parameter.
+    {
+        const c = make(3);
+        _ = consume(move c);
+    }
+    std.debug.writeStdout("|");
+
+    // Returned bindings are moved out, not dropped by the producer.
+    {
+        const d = passThrough(make(4));
+        _ = &d;
+    }
+    std.debug.writeStdout("|");
+
+    // Early exits: drop on both the error path and the normal path.
+    fails(make(5), true) catch {};
+    std.debug.writeStdout("|");
+    try fails(make(6), false);
+    std.debug.writeStdout("|");
+
+    // Dropping on `break` out of a loop body.
+    var_free_loop: {
+        const e = make(7);
+        _ = &e;
+        break :var_free_loop;
+    }
+    std.debug.writeStdout("\n");
+    std.debug.writeStdout("drop-ok\n");
+}

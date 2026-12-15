@@ -1049,6 +1049,13 @@ pub const Inst = struct {
         /// Named lexical region exit (emitted on every exit path in LIFO order).
         /// Uses `pl_op` (`operand` = region handle ref or `.none`, `payload` = `region_id: u32`).
         gig_region_end,
+        /// Scope-exit drop of an owned `unique` value (emitted on every exit edge of its scope).
+        /// Uses `pl_op` (`operand` = the value, `payload` = extra index to `Air.GigDrop`).
+        /// `Gig/Check.zig` either proves the value was already moved (the marker is then
+        /// erased) or that it is still live, and `Gig/Lower.zig` turns a live marker into a
+        /// call of the type's `deinit`. `must_consume` types never reach Lower: a live value
+        /// of such a type at its scope exit is a compile error.
+        gig_drop,
         /// Structured concurrency scope entry (`scope { ... }`).
         /// Uses `pl_op` (`operand` = optional io ref or `.none`, `payload` = `scope_id: u32`).
         gig_scope_begin,
@@ -1480,6 +1487,23 @@ pub const Bin = struct {
     rhs: Inst.Ref,
 };
 
+/// Payload of `gig_drop`.
+pub const GigDrop = struct {
+    /// 0 = call `deinit_fn` if the value is still live; 1 = `must_consume`: it must have been moved.
+    kind: u32,
+    /// The type's `deinit(self: unique T) void` (`.none` for `must_consume`).
+    deinit_fn: Inst.Ref,
+    /// 1 if the marker's operand is a pointer to the owned value (a binding that lives in an
+    /// `alloc`), 0 if it is the value itself. Using the pointer lets the checker see a binding
+    /// that was already moved out without it counting as a read of that binding.
+    operand_is_ptr: u32,
+    /// 1 if the marker sits on a `tail return` edge (generated between the last argument and the call).
+    in_tail: u32,
+
+    pub const destructor: u32 = 0;
+    pub const must_consume: u32 = 1;
+};
+
 /// Trailing: `args_len` `Air.Inst.Ref` elements.
 pub const GigSpawn = struct {
     scope_id: u32,
@@ -1855,6 +1879,7 @@ pub fn typeOfIndex(air: *const Air, inst: Air.Inst.Index, ip: *const InternPool)
         .c_va_end,
         .legalize_vec_store_elem,
         .gig_region_end,
+        .gig_drop,
         .gig_scope_begin,
         .gig_scope_end,
         => return .void,
@@ -2082,6 +2107,7 @@ pub fn mustLower(air: Air, inst: Air.Inst.Index, ip: *const InternPool) bool {
         .gig_freeze,
         .gig_region_begin,
         .gig_region_end,
+        .gig_drop,
         .gig_scope_begin,
         .gig_scope_end,
         .gig_spawn,

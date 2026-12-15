@@ -364,6 +364,13 @@ const Writer = struct {
                 try w.writeType(s, ty_pl.ty);
                 try s.print(", region={d}", .{ty_pl.payload});
             },
+            .gig_drop => {
+                const pl_op = w.air.instructions.items(.data)[@backingInt(inst)].pl_op;
+                const extra = w.air.extraData(Air.GigDrop, pl_op.payload).data;
+                try s.writeAll(if (extra.kind == Air.GigDrop.must_consume) "must_consume, " else "destructor, ");
+                if (extra.operand_is_ptr != 0) try s.writeAll("ptr, ");
+                try w.writeOperand(s, inst, 0, pl_op.operand);
+            },
             .gig_region_end,
             .gig_scope_begin,
             .gig_scope_end,

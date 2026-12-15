@@ -63,7 +63,15 @@ const Origin = union(enum) {
 
 const PlaceState = enum {
     initialized,
+    /// Moved out on every path that reaches this point.
     moved,
+    /// Moved out on some paths only (e.g. consumed in one branch of an `if`). Reading such a
+    /// place is an error just like a moved one, and it cannot be dropped or leak-checked.
+    maybe_moved,
+
+    fn join(a: PlaceState, b: PlaceState) PlaceState {
+        return if (a == b) a else .maybe_moved;
+    }
 };
 
 const BorrowRecord = struct {
@@ -122,13 +130,24 @@ const PathState = struct {
         self.scope_stack.deinit(gpa);
     }
 
-    fn mergeFrom(self: *PathState, gpa: Allocator, other: *const PathState) Allocator.Error!void {
-        var it = other.places.iterator();
+    /// Takes over the place states of `other` for every place both states know about
+    /// (used when `other` is the only path that reaches the merge point).
+    fn adoptPlaces(self: *PathState, other: *const PathState) void {
+        var it = self.places.iterator();
         while (it.next()) |kv| {
-            if (kv.value_ptr.* == .moved) {
-                try self.places.put(gpa, kv.key_ptr.*, .moved);
-            }
+            if (other.places.get(kv.key_ptr.*)) |ps| kv.value_ptr.* = ps;
         }
+    }
+
+    /// Joins the place states of a second incoming path into `self`.
+    fn joinPlaces(self: *PathState, other: *const PathState) void {
+        var it = self.places.iterator();
+        while (it.next()) |kv| {
+            if (other.places.get(kv.key_ptr.*)) |ps| kv.value_ptr.* = kv.value_ptr.*.join(ps);
+        }
+    }
+
+    fn mergeOrigins(self: *PathState, gpa: Allocator, other: *const PathState) Allocator.Error!void {
         var oit = other.origins.iterator();
         while (oit.next()) |kv| {
             if (self.origins.getPtr(kv.key_ptr.*)) |existing| {
@@ -145,6 +164,12 @@ const PathState = struct {
                 try self.slot_origins.put(gpa, kv.key_ptr.*, kv.value_ptr.*);
             }
         }
+    }
+
+    /// Merges a path that joins a state which already holds the other paths' effects.
+    fn mergeFrom(self: *PathState, gpa: Allocator, other: *const PathState) Allocator.Error!void {
+        self.joinPlaces(other);
+        try self.mergeOrigins(gpa, other);
     }
 
     fn resolveRoot(self: *const PathState, start: Air.Inst.Index) Air.Inst.Index {
@@ -558,7 +583,7 @@ const Checker = struct {
     }
 
     fn isMoved(state: *const PathState, place: Air.Inst.Index) bool {
-        if (state.places.get(place)) |ps| return ps == .moved;
+        if (state.places.get(place)) |ps| return ps != .initialized;
         return false;
     }
 
@@ -715,6 +740,19 @@ const Checker = struct {
         }
     }
 
+    /// Folds the end state of one non-diverging arm into the merge state: the first arm replaces the
+    /// pre-branch place states, later arms join with them.
+    fn joinArm(c: *Checker, state: *PathState, arm: *const PathState, first: bool) Allocator.Error!void {
+        if (first) state.adoptPlaces(arm) else state.joinPlaces(arm);
+        try state.mergeOrigins(c.gpa, arm);
+    }
+
+    /// Turns a proven-unnecessary marker into a no-op so later passes never see it.
+    fn eraseMarker(c: *Checker, inst: Air.Inst.Index) void {
+        c.sema.air_instructions.items(.tag)[@backingInt(inst)] = .dbg_empty_stmt;
+        c.sema.air_instructions.items(.data)[@backingInt(inst)] = .{ .no_op = {} };
+    }
+
     fn checkBody(c: *Checker, body: []const Air.Inst.Index, state: *PathState) Sema.CompileError!bool {
         const zcu = c.pt.zcu;
         const ip = &zcu.intern_pool;
@@ -848,6 +886,42 @@ const Checker = struct {
                     try c.consumeIfAffine(state, src_ref, inst, "freeze");
                     const orig = c.originOf(state, src_ref);
                     if (orig != .static) try state.origins.put(c.gpa, inst, orig);
+                },
+
+                .gig_drop => {
+                    const extra = c.air.extraData(Air.GigDrop, data.pl_op.payload).data;
+                    const operand_ref = data.pl_op.operand;
+                    const is_must = extra.kind == Air.GigDrop.must_consume;
+                    const raw_ty = c.air.typeOf(operand_ref, ip);
+                    const ty = if (extra.operand_is_ptr != 0) raw_ty.childType(zcu) else raw_ty;
+                    const idx = operand_ref.toIndex() orelse {
+                        c.eraseMarker(inst);
+                        continue;
+                    };
+                    const place = c.placeOf(state, idx);
+                    if (!isMoved(state, place) and c.hasMovedDescendant(state, place)) {
+                        if (is_must) {
+                            return c.fail("unique value of type '{f}' must be consumed as a whole, but a field of it was moved out", .{ty.fmt(zcu)});
+                        }
+                        return c.fail("cannot move a field out of a value of type '{f}': it has a destructor ('deinit') that needs the whole value", .{ty.fmt(zcu)});
+                    }
+                    const place_state: PlaceState = state.places.get(place) orelse .initialized;
+                    switch (place_state) {
+                        .moved => c.eraseMarker(inst),
+                        .maybe_moved => {
+                            return c.fail("unique value of type '{f}' is moved on some control-flow paths but not on others; consume it on every path (or on none) before its scope ends", .{ty.fmt(zcu)});
+                        },
+                        .initialized => {
+                            if (is_must) {
+                                return c.fail("unique value of type '{f}' is marked 'must_consume' but is still owned when its scope ends; pass it on with 'move' (e.g. to its close function)", .{ty.fmt(zcu)});
+                            }
+                            if (extra.in_tail != 0) {
+                                return c.fail("cannot 'tail return' while a value of type '{f}' is still owned by this frame: its destructor would have to run after the call; move it into the call or end its scope first", .{ty.fmt(zcu)});
+                            }
+                            try c.checkNoLiveBorrow(state, place, inst, "drop");
+                            try state.places.put(c.gpa, place, .moved);
+                        },
+                    }
                 },
 
                 .gig_region_begin => {
@@ -1128,7 +1202,10 @@ const Checker = struct {
                     var bt = c.block_targets.pop().?;
                     defer if (bt.exit_state) |*es| es.deinit(c.gpa);
                     if (bt.exit_state) |*es| {
-                        try state.mergeFrom(c.gpa, es);
+                        // Paths leaving through `br` are the only ones reaching the block's end if the
+                        // body itself diverged; otherwise the fallthrough path joins them.
+                        if (body_div) state.adoptPlaces(es) else state.joinPlaces(es);
+                        try state.mergeOrigins(c.gpa, es);
                     } else if (body_div) {
                         // Block never breaks cleanly and its body diverged.
                         return true;
@@ -1210,8 +1287,18 @@ const Checker = struct {
                     const then_div = try c.checkBody(then_body, &then_state);
                     const else_div = try c.checkBody(else_body, &else_state);
 
-                    if (!then_div) try state.mergeFrom(c.gpa, &then_state);
-                    if (!else_div) try state.mergeFrom(c.gpa, &else_state);
+                    if (!then_div and !else_div) {
+                        state.adoptPlaces(&then_state);
+                        state.joinPlaces(&else_state);
+                        try state.mergeOrigins(c.gpa, &then_state);
+                        try state.mergeOrigins(c.gpa, &else_state);
+                    } else if (!then_div) {
+                        state.adoptPlaces(&then_state);
+                        try state.mergeOrigins(c.gpa, &then_state);
+                    } else if (!else_div) {
+                        state.adoptPlaces(&else_state);
+                        try state.mergeOrigins(c.gpa, &else_state);
+                    }
                     return then_div and else_div;
                 },
 
@@ -1256,8 +1343,8 @@ const Checker = struct {
                         defer case_state.deinit(c.gpa);
                         const div = try c.checkBody(case.body, &case_state);
                         if (!div) {
+                            try c.joinArm(state, &case_state, all_div);
                             all_div = false;
-                            try state.mergeFrom(c.gpa, &case_state);
                         }
                     }
                     const else_body = it.elseBody();
@@ -1266,8 +1353,8 @@ const Checker = struct {
                         defer else_state.deinit(c.gpa);
                         const div = try c.checkBody(else_body, &else_state);
                         if (!div) {
+                            try c.joinArm(state, &else_state, all_div);
                             all_div = false;
-                            try state.mergeFrom(c.gpa, &else_state);
                         }
                     }
                     return all_div;

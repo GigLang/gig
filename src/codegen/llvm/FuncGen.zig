@@ -578,6 +578,7 @@ fn genBody(self: *FuncGen, body: []const Air.Inst.Index, coverage_point: Air.Cov
             .gig_freeze,
             .gig_region_begin,
             .gig_region_end,
+            .gig_drop,
             .gig_scope_begin,
             .gig_scope_end,
             .gig_spawn,

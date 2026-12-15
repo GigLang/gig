@@ -436,6 +436,7 @@ fn body(verify: *Verify, body_insts: []const Air.Inst.Index) Error!void {
             .gig_freeze,
             .gig_region_begin,
             .gig_region_end,
+            .gig_drop,
             .gig_scope_begin,
             .gig_scope_end,
             .gig_spawn,

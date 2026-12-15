@@ -132,6 +132,8 @@ dependencies: std.array_hash_map.Auto(InternPool.Dependee, void) = .empty,
 /// to the `Sema`, such as `@setEvalBranchQuota`, set this to `false`. It is observed
 /// by `analyzeCall`.
 allow_memoize: bool = true,
+/// True while the `gig_drop` markers of a `tail return` are being analyzed (see `Zir.Inst.Extended.gig_tail_drops`).
+gig_in_tail_drops: bool = false,
 
 /// The largest quota requested by `@setEvalBranchQuota` within the comptime call
 /// currently being analyzed.
@@ -1487,6 +1489,11 @@ fn analyzeBodyInner(
                     .gig_spawn => try sema.zirGigSpawn(block, extended),
                     .gig_join => try sema.zirGigJoin(block, extended),
                     .gig_undef => try sema.zirGigUndef(block, extended),
+                    .gig_drop => try sema.zirGigDrop(block, extended),
+                    .gig_tail_drops => blk: {
+                        sema.gig_in_tail_drops = extended.small == 1;
+                        break :blk .void_value;
+                    },
                 };
             },
 
@@ -36136,6 +36143,136 @@ fn zirGigUniqueUpdate(
         _ = try block.addBinOp(.store, field_ptr, rf);
     }
     return block.addTyOp(.load, target_ty, alloc_ref);
+}
+
+/// Does `ty` (or anything it owns by value) carry a `pub const must_consume = true;` marker?
+/// Such values are linear: every path must hand them on (`move`) before their scope ends.
+fn gigTypeIsMustConsume(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type, depth: u8) CompileError!bool {
+    if (depth > 8) return false;
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const base = ty.unwrapGigQual(zcu);
+    switch (base.zigTypeTag(zcu)) {
+        .@"struct", .@"union", .@"enum", .@"opaque" => {
+            if (base.zigTypeTag(zcu) != .@"opaque") try sema.ensureLayoutResolved(base, src, .init);
+            const marker = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "must_consume", .no_embedded_nulls);
+            if (base.getNamespace(zcu).unwrap()) |ns| {
+                if (try sema.namespaceLookupVal(block, src, ns, marker)) |ref| {
+                    if (sema.resolveValue(ref)) |v| {
+                        if (v.typeOf(zcu).zigTypeTag(zcu) == .bool and v.toBool()) return true;
+                    }
+                }
+            }
+        },
+        else => {},
+    }
+    switch (base.zigTypeTag(zcu)) {
+        .optional => return sema.gigTypeIsMustConsume(block, src, base.optionalChild(zcu), depth + 1),
+        .error_union => return sema.gigTypeIsMustConsume(block, src, base.errorUnionPayload(zcu), depth + 1),
+        .array => return sema.gigTypeIsMustConsume(block, src, base.childType(zcu), depth + 1),
+        .@"struct" => {
+            const n = base.structFieldCount(zcu);
+            for (0..n) |i| {
+                if (try sema.gigTypeIsMustConsume(block, src, base.fieldType(i, zcu), depth + 1)) return true;
+            }
+        },
+        .@"union" => {
+            const union_obj = zcu.typeToUnion(base).?;
+            for (union_obj.field_types.get(ip)) |ft| {
+                if (try sema.gigTypeIsMustConsume(block, src, .fromInterned(ft), depth + 1)) return true;
+            }
+        },
+        else => {},
+    }
+    return false;
+}
+
+/// Looks up the type's destructor: `pub fn deinit(self: unique T) void` (exactly one parameter).
+fn gigLookupDeinit(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type) CompileError!?Air.Inst.Ref {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const base = ty.unwrapGigQual(zcu);
+    switch (base.zigTypeTag(zcu)) {
+        .@"struct", .@"union", .@"enum" => {},
+        else => return null,
+    }
+    const ns = base.getNamespace(zcu).unwrap() orelse return null;
+    const name = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "deinit", .no_embedded_nulls);
+    const fn_ref = (try sema.namespaceLookupVal(block, src, ns, name)) orelse return null;
+    const fn_ty = sema.typeOf(fn_ref);
+    if (fn_ty.zigTypeTag(zcu) != .@"fn") return null;
+    const info = zcu.typeToFunc(fn_ty) orelse return null;
+    if (info.is_var_args or info.param_types.len != 1) return null;
+    if (info.return_type != .void_type) return null;
+    const self_ty: Type = .fromInterned(info.param_types.get(ip)[0]);
+    if (self_ty.isGenericPoison()) return null;
+    if (!self_ty.isUnique(zcu) or !self_ty.unwrapGigQual(zcu).eql(base)) return null;
+    return fn_ref;
+}
+
+/// Implicit scope-exit drop (see `Zir.Inst.Extended.gig_drop`). Emits an `Air.gig_drop` marker
+/// only for owned runtime values whose type has a destructor or is `must_consume`.
+fn zirGigDrop(
+    sema: *Sema,
+    block: *Block,
+    extended: Zir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    // `unsafe` code manages ownership itself and is allowed to leak.
+    if (block.isComptime() or block.is_typeof or block.unsafe_ctx) return .void_value;
+
+    const operand = sema.resolveInst(extra.operand);
+    if (sema.resolveValue(operand) != null) return .void_value; // comptime-known: no runtime identity
+    const operand_ty = sema.typeOf(operand);
+    const value_ty: Type = if (extended.small == 1) blk: {
+        if (operand_ty.zigTypeTag(zcu) != .pointer) return .void_value;
+        break :blk operand_ty.childType(zcu);
+    } else operand_ty;
+    if (value_ty.isGenericPoison()) return .void_value;
+    switch (value_ty.zigTypeTag(zcu)) {
+        .@"struct", .@"union", .optional, .error_union, .array => {},
+        else => return .void_value,
+    }
+    if (!value_ty.isAffine(zcu)) return .void_value;
+
+    const must_consume = try sema.gigTypeIsMustConsume(block, src, value_ty, 0);
+    var deinit_fn: Air.Inst.Ref = .none;
+    if (!must_consume) {
+        const fn_ref = (try sema.gigLookupDeinit(block, src, value_ty)) orelse return .void_value;
+        // A destructor must not drop its own `self` again.
+        if (sema.owner.unwrap() == .func) {
+            if (fn_ref.toInterned()) |fn_ip| {
+                if (ip.isFuncBody(fn_ip) and ip.unwrapCoercedFunc(fn_ip) == ip.unwrapCoercedFunc(sema.owner.unwrap().func)) {
+                    return .void_value;
+                }
+            }
+        }
+        if (fn_ref.toInterned()) |fn_ip| {
+            if (ip.isFuncBody(fn_ip)) {
+                const orig_fn = ip.unwrapCoercedFunc(fn_ip);
+                try sema.addReferenceEntry(block, src, .wrap(.{ .func = orig_fn }));
+                try zcu.ensureFuncBodyAnalysisQueued(orig_fn);
+            }
+        }
+        deinit_fn = fn_ref;
+    }
+
+    try sema.air_extra.ensureUnusedCapacity(sema.gpa, @typeInfo(Air.GigDrop).@"struct".field_names.len);
+    const payload = sema.addExtraAssumeCapacity(Air.GigDrop{
+        .kind = if (must_consume) Air.GigDrop.must_consume else Air.GigDrop.destructor,
+        .deinit_fn = deinit_fn,
+        .operand_is_ptr = extended.small,
+        .in_tail = @intFromBool(sema.gig_in_tail_drops),
+    });
+    _ = try block.addInst(.{
+        .tag = .gig_drop,
+        .data = .{ .pl_op = .{ .operand = operand, .payload = payload } },
+    });
+    return .void_value;
 }
 
 fn zirGigUnsafeBlock(

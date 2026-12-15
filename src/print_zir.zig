@@ -576,6 +576,7 @@ const Writer = struct {
             .gig_move,
             .gig_freeze,
             .gig_join,
+            .gig_drop,
             => {
                 const inst_data = self.code.extraData(Zir.Inst.UnNode, extended.operand).data;
                 try self.writeInstRef(stream, inst_data.operand);
@@ -586,6 +587,7 @@ const Writer = struct {
             .gig_region_end,
             .gig_scope_end,
             .gig_undef,
+            .gig_tail_drops,
             => {
                 try stream.print("id={d})) ", .{extended.small});
                 try self.writeSrcNode(stream, @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand)))));

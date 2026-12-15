@@ -140,6 +140,56 @@ const Lowerer = struct {
                     try l.forward_map.put(l.gpa, inst, op);
                 },
 
+                .gig_drop => {
+                    // The checker erased every marker whose value was already moved and rejected every
+                    // `must_consume` value that is still live; what is left is a real destructor call.
+                    const air_view: Air = .{
+                        .instructions = l.sema.air_instructions.slice(),
+                        .extra = l.sema.air_extra,
+                    };
+                    const drop = air_view.extraData(Air.GigDrop, data.pl_op.payload).data;
+                    if (drop.kind == Air.GigDrop.must_consume) continue;
+                    const operand = l.remapRef(data.pl_op.operand);
+                    try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Call).@"struct".field_names.len + @typeInfo(Air.Block).@"struct".field_names.len + 4);
+                    if (drop.operand_is_ptr == 0) {
+                        const call_payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = 1 });
+                        l.sema.air_extra.appendAssumeCapacity(@backingInt(operand));
+                        l.sema.air_instructions.set(@backingInt(inst), .{
+                            .tag = .call,
+                            .data = .{ .pl_op = .{ .operand = drop.deinit_fn, .payload = call_payload } },
+                        });
+                    } else {
+                        // The binding lives in an `alloc`: `{ load; deinit(loaded); br }` in this slot.
+                        const val_ty = air_view.typeOf(operand, ip).childType(zcu);
+                        const load_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                        try l.sema.air_instructions.append(l.gpa, .{
+                            .tag = .load,
+                            .data = .{ .ty_op = .{ .ty = val_ty, .operand = operand } },
+                        });
+                        const call_payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = 1 });
+                        l.sema.air_extra.appendAssumeCapacity(@backingInt(load_idx.toRef()));
+                        const call_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                        try l.sema.air_instructions.append(l.gpa, .{
+                            .tag = .call,
+                            .data = .{ .pl_op = .{ .operand = drop.deinit_fn, .payload = call_payload } },
+                        });
+                        const br_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                        try l.sema.air_instructions.append(l.gpa, .{
+                            .tag = .br,
+                            .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } },
+                        });
+                        const blk_payload = l.sema.addExtraAssumeCapacity(Air.Block{ .body_len = 3 });
+                        l.sema.air_extra.appendAssumeCapacity(@backingInt(load_idx));
+                        l.sema.air_extra.appendAssumeCapacity(@backingInt(call_idx));
+                        l.sema.air_extra.appendAssumeCapacity(@backingInt(br_idx));
+                        l.sema.air_instructions.set(@backingInt(inst), .{
+                            .tag = .block,
+                            .data = .{ .ty_pl = .{ .ty = .void, .payload = blk_payload } },
+                        });
+                    }
+                    kept.appendAssumeCapacity(inst);
+                },
+
                 .gig_region_begin => {
                     const region_id = data.ty_pl.payload;
                     const init_fn = try l.getRegionInitFn();
@@ -770,6 +820,7 @@ pub fn run(
         switch (t) {
             .gig_move,
             .gig_freeze,
+            .gig_drop,
             .gig_region_begin,
             .gig_region_end,
             .gig_scope_begin,

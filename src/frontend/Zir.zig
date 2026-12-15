@@ -2226,6 +2226,16 @@ pub const Inst = struct {
         /// User-written `undefined` literal (gated behind `unsafe` in Sema).
         /// `operand` is `src_node: Ast.Node.Offset`.
         gig_undef,
+        /// Implicit scope-exit drop of a binding (emitted via a LIFO defer scope on every
+        /// exit edge). Sema turns it into a `gig_drop` AIR marker only when the bound value is
+        /// an owned `unique` runtime value whose type has a `deinit` destructor or is
+        /// `must_consume`; for everything else it is a no-op.
+        /// `small` is 0 if `operand`'s `UnNode.operand` is the value, 1 if it is a pointer to it.
+        /// `operand` is payload index to `UnNode`.
+        gig_drop,
+        /// Brackets the `gig_drop` markers generated for a `tail return` (between its last argument and the
+        /// call). `small` is 1 for the start and 0 for the end; `operand` is `src_node: Ast.Node.Offset`.
+        gig_tail_drops,
 
         pub const InstData = struct {
             opcode: Extended,
@@ -4513,6 +4523,8 @@ fn findTrackableInner(
                 .gig_spawn,
                 .gig_join,
                 .gig_undef,
+                .gig_drop,
+                .gig_tail_drops,
                 => return,
 
                 .gig_unsafe_block => {

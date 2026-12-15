@@ -60934,6 +60934,7 @@ fn genBody(cg: *CodeGen, body: []const Air.Inst.Index) InnerError!void {
             .gig_freeze,
             .gig_region_begin,
             .gig_region_end,
+            .gig_drop,
             .gig_scope_begin,
             .gig_scope_end,
             .gig_spawn,

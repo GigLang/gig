@@ -73,6 +73,9 @@ ref_table: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index) = .empty,
 src_hasher: frontend.SrcHasher,
 /// Per-file monotonically increasing region and concurrency-scope IDs.
 next_region_id: u16 = 1,
+/// Set by `tail return` for the one call it emits: the scope-exit drops of the bindings still owned by the
+/// frame are generated right after the last argument has been evaluated and before the call itself.
+pending_tail_drops: ?struct { outer: *Scope, inner: *Scope } = null,
 next_scope_id: u16 = 1,
 
 const InnerError = error{ OutOfMemory, AnalysisFail };
@@ -1276,6 +1279,96 @@ fn emitGigMarkerDefer(
     return &defer_scope.base;
 }
 
+/// Registers an implicit drop of `ref` (a binding's value, or a pointer to it if `is_ptr`) that runs on
+/// every exit edge out of the binding's scope, in reverse declaration order (like a `defer`).
+/// Sema decides whether anything has to happen at all (see `Zir.Inst.Extended.gig_drop`).
+fn emitGigDropDefer(
+    gz: *GenZir,
+    scope: *Scope,
+    block_arena: Allocator,
+    ref: Zir.Inst.Ref,
+    is_ptr: bool,
+    node: Ast.Node.Index,
+) InnerError!*Scope {
+    var defer_gen = gz.makeSubBlock(scope);
+    defer_gen.cur_defer_node = node.toOptional();
+    defer_gen.any_defer_node = node.toOptional();
+    defer defer_gen.unstack();
+
+    _ = try defer_gen.addExtendedPayloadSmall(.gig_drop, @intFromBool(is_ptr), Zir.Inst.UnNode{
+        .node = defer_gen.nodeIndexToRelative(node),
+        .operand = ref,
+    });
+    _ = try defer_gen.addBreak(.break_inline, @fromBackingInt(@intCast(0)), .void_value);
+
+    const body = defer_gen.instructionsSlice();
+    const body_len = gz.astgen.countBodyLenAfterFixupsExtraRefs(body, &.{});
+    const index: u32 = @intCast(gz.astgen.extra.items.len);
+    try gz.astgen.extra.ensureUnusedCapacity(gz.astgen.gpa, body_len);
+    gz.astgen.appendBodyWithFixupsExtraRefsArrayList(&gz.astgen.extra, body, &.{});
+
+    const defer_scope = try block_arena.create(Scope.Defer);
+    defer_scope.* = .{
+        .base = .{ .tag = .defer_normal },
+        .parent = scope,
+        .index = index,
+        .len = body_len,
+        .is_drop = true,
+    };
+    return &defer_scope.base;
+}
+
+/// False for bindings that obviously hold a plain scalar or literal, to keep ZIR small.
+fn bindingMayOwnValue(tree: *const Ast, type_node: Ast.Node.OptionalIndex, init_node: Ast.Node.Index) bool {
+    switch (tree.nodeTag(init_node)) {
+        .number_literal,
+        .string_literal,
+        .multiline_string_literal,
+        .char_literal,
+        .enum_literal,
+        => return false,
+        else => {},
+    }
+    if (type_node.unwrap()) |type_node_idx| {
+        if (tree.nodeTag(type_node_idx) == .identifier) {
+            if (primitive_instrs.get(tree.tokenSlice(tree.nodeMainToken(type_node_idx))) != null) return false;
+        }
+    }
+    return true;
+}
+
+/// A bare identifier operand of `return`/`break` consumes the binding it names; make that explicit
+/// (an implicit `move`) so the binding's scope-exit drop sees it as moved.
+fn moveIfBindingIdent(gz: *GenZir, operand: Zir.Inst.Ref, operand_node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+    const tree = gz.astgen.tree;
+    if (gz.is_comptime or tree.nodeTag(operand_node) != .identifier) return operand;
+    const name = tree.tokenSlice(tree.nodeMainToken(operand_node));
+    if (mem.eql(u8, name, "_") or primitive_instrs.get(name) != null) return operand;
+    return gz.addExtendedPayload(.gig_move, Zir.Inst.UnNode{
+        .node = gz.nodeIndexToRelative(operand_node),
+        .operand = operand,
+    });
+}
+
+/// The scope-exit drops of a `tail return`, tagged (via `gig_tail_drops`) so that Sema marks them as being
+/// on a tail-call edge: a binding that is still owned there would have to be dropped after the callee returned.
+fn genTailDrops(gz: *GenZir, outer: *Scope, inner: *Scope, node: Ast.Node.Index) InnerError!void {
+    try addTailDropsMarker(gz, node, true);
+    try genDefers(gz, outer, inner, .normal_only);
+    try addTailDropsMarker(gz, node, false);
+}
+
+fn addTailDropsMarker(gz: *GenZir, node: Ast.Node.Index, start: bool) InnerError!void {
+    _ = try gz.add(.{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = .gig_tail_drops,
+            .small = @intFromBool(start),
+            .operand = @bitCast(@backingInt(gz.nodeIndexToRelative(node))),
+        } },
+    });
+}
+
 fn gigRegionBlockExpr(
     gz: *GenZir,
     scope: *Scope,
@@ -1481,7 +1574,12 @@ fn anyActiveDefers(outer_scope: *Scope, inner_scope: *Scope) bool {
             .gen_zir => |gz_s| s = gz_s.parent,
             .local_val => |lv| s = lv.parent,
             .local_ptr => |lp| s = lp.parent,
-            .defer_normal, .defer_error => return true,
+            // Scope-exit drops of bindings do not block a tail call: the checker proves that every
+            // value still owned at the call has been moved into it (see `gig_drop`).
+            .defer_normal => |d| if (d.is_drop) {
+                s = d.parent;
+            } else return true,
+            .defer_error => return true,
             .namespace, .top => return false,
         }
     }
@@ -1520,7 +1618,12 @@ fn gigTailReturnExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerErro
         .rl = .{ .coerced_ty = astgen.fn_ret_ty },
         .ctx = .@"return",
     };
+    // Drop markers for bindings still owned by this frame are generated between the last argument and the
+    // call: the checker rejects any that are still live, because their destructors would have to run
+    // after the callee returned (a tail call must not keep this frame alive).
+    astgen.pending_tail_drops = .{ .outer = defer_outer, .inner = scope };
     const call_result = try callExprWithModifier(gz, scope, ri, .none, call_node, full_call, .always_tail);
+    astgen.pending_tail_drops = null;
     _ = try gz.addRestoreErrRetIndex(.ret, .always, node);
     try gz.addRet(ri, call_result, node);
     return .unreachable_value;
@@ -2457,7 +2560,8 @@ fn breakExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) Inn
 
             if (opt_rhs.unwrap()) |rhs| {
                 // We have a `break` operand.
-                const operand = try reachableExpr(parent_gz, parent_scope, gen_zir.break_result_info, rhs, node);
+                const operand_raw = try reachableExpr(parent_gz, parent_scope, gen_zir.break_result_info, rhs, node);
+                const operand = if (gen_zir.break_result_info.rl == .ptr) operand_raw else try moveIfBindingIdent(parent_gz, operand_raw, rhs);
 
                 try genDefers(parent_gz, scope, parent_scope, .normal_only);
 
@@ -3138,6 +3242,8 @@ fn addEnsureResult(gz: *GenZir, maybe_unused_result: Zir.Inst.Ref, statement: As
                 .gig_region_end,
                 .gig_scope_begin,
                 .gig_scope_end,
+                .gig_drop,
+                .gig_tail_drops,
                 => break :b true,
                 else => break :b false,
             },
@@ -3426,7 +3532,8 @@ fn varDecl(
                     .token_src = name_token,
                     .id_cat = .@"local constant",
                 };
-                return &sub_scope.base;
+                if (gz.is_comptime or !bindingMayOwnValue(tree, var_decl.ast.type_node, init_node)) return &sub_scope.base;
+                return emitGigDropDefer(gz, &sub_scope.base, block_arena, init_inst, false, node);
             }
 
             const is_comptime = gz.is_comptime or
@@ -3494,7 +3601,8 @@ fn varDecl(
                 .maybe_comptime = true,
                 .id_cat = .@"local constant",
             };
-            return &sub_scope.base;
+            if (gz.is_comptime or !bindingMayOwnValue(tree, var_decl.ast.type_node, init_node)) return &sub_scope.base;
+            return emitGigDropDefer(gz, &sub_scope.base, block_arena, const_ptr, true, node);
         },
         else => unreachable,
     }
@@ -3808,6 +3916,9 @@ fn assignDestructureMaybeDecls(
             .id_cat = if (is_const) .@"local constant" else .@"local variable",
         };
         cur_scope = &sub_scope.base;
+        if (!gz.is_comptime and !is_comptime) {
+            cur_scope = try emitGigDropDefer(gz, cur_scope, block_arena, final_ptr, true, variable_node);
+        }
     }
 
     return cur_scope;
@@ -4328,6 +4439,8 @@ fn fnDeclInner(
 
     // Note that the capacity here may not be sufficient, as this does not include `anytype` parameters.
     var param_insts: std.ArrayList(Zir.Inst.Index) = try .initCapacity(astgen.arena, fn_proto.ast.params.len);
+    // Runtime parameters whose values the function owns: dropped on every exit (see `emitGigDropDefer`).
+    var drop_params: std.ArrayList(Zir.Inst.Ref) = .empty;
 
     // We use this as `is_used_or_discarded` to figure out if parameters / return types are generic.
     var any_param_used = false;
@@ -4434,6 +4547,7 @@ fn fnDeclInner(
             };
             params_scope = &sub_scope.base;
             try param_insts.append(astgen.arena, param_inst.toIndex().?);
+            if (!is_comptime) try drop_params.append(astgen.arena, param_inst);
         }
         break :is_var_args false;
     };
@@ -4535,10 +4649,18 @@ fn fnDeclInner(
     const lbrace_line = astgen.source_line - decl_gz.decl_line;
     const lbrace_column = astgen.source_column;
 
-    _ = try fullBodyExpr(&body_gz, &body_gz.base, .{ .rl = .none }, body_node, .allow_branch_hint);
+    // Parameters are dropped last, in reverse declaration order, on every way out of the body.
+    var body_scope: *Scope = &body_gz.base;
+    for (drop_params.items) |param_ref| {
+        body_scope = try emitGigDropDefer(&body_gz, body_scope, astgen.arena, param_ref, false, decl_node);
+    }
+
+    _ = try fullBodyExpr(&body_gz, body_scope, .{ .rl = .none }, body_node, .allow_branch_hint);
     try checkUsed(decl_gz, scope, params_scope);
 
     if (!body_gz.endsWithNoReturn()) {
+        try genDefers(&body_gz, &body_gz.base, body_scope, .normal_only);
+
         // As our last action before the return, "pop" the error trace if needed
         _ = try body_gz.addRestoreErrRetIndex(.ret, .always, decl_node);
 
@@ -8222,8 +8344,9 @@ fn ret(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref
         .rl = .{ .coerced_ty = astgen.fn_ret_ty },
         .ctx = .@"return",
     };
-    const operand: Zir.Inst.Ref = try nameStratExpr(gz, scope, ri, operand_node, .func) orelse
+    const operand_raw: Zir.Inst.Ref = try nameStratExpr(gz, scope, ri, operand_node, .func) orelse
         try reachableExpr(gz, scope, ri, operand_node, node);
+    const operand = if (ri.rl == .ptr) operand_raw else try moveIfBindingIdent(gz, operand_raw, operand_node);
 
     switch (nodeMayEvalToError(tree, operand_node)) {
         .never => {
@@ -10260,6 +10383,12 @@ fn callExprWithModifier(
 
     const callee = try calleeExpr(gz, scope, ri.rl, override_decl_literal_type, call.ast.fn_expr);
 
+    const tail_drops = astgen.pending_tail_drops;
+    astgen.pending_tail_drops = null;
+    if (tail_drops) |td| {
+        if (call.ast.params.len == 0) try genTailDrops(gz, td.outer, td.inner, node);
+    }
+
     {
         astgen.advanceSourceCursor(astgen.tree.tokenStart(call.ast.lparen));
         const line = astgen.source_line - gz.decl_line;
@@ -10284,12 +10413,15 @@ fn callExprWithModifier(
     var scratch_index = scratch_top;
     try astgen.scratch.resize(astgen.gpa, scratch_top + call.ast.params.len);
 
-    for (call.ast.params) |param_node| {
+    for (call.ast.params, 0..) |param_node, param_i| {
         var arg_block = gz.makeSubBlock(scope);
         defer arg_block.unstack();
 
         // `call_inst` is reused to provide the param type.
         const arg_ref = try fullBodyExpr(&arg_block, &arg_block.base, .{ .rl = .{ .coerced_ty = call_inst }, .ctx = .fn_arg }, param_node, .normal);
+        if (tail_drops) |td| {
+            if (param_i + 1 == call.ast.params.len) try genTailDrops(&arg_block, td.outer, td.inner, param_node);
+        }
         _ = try arg_block.addBreakWithSrcNode(.break_inline, call_index, arg_ref, param_node);
 
         const body = arg_block.instructionsSlice();
@@ -11454,6 +11586,8 @@ const Scope = struct {
         parent: *Scope,
         index: u32,
         len: u32,
+        /// Synthetic scope-exit drop of a binding (`gig_drop`), not a user-written `defer`.
+        is_drop: bool = false,
     };
 
     /// Represents a global scope that has any number of declarations in it.
