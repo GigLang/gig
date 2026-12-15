@@ -78,15 +78,15 @@ that the digest equals the one-shot digest.
 
 | Operation | Symptom | Instead |
 |---|---|---|
-| `"a" ** 1000` | `binary operator '*' has whitespace on one side, but not the other`: array repetition `**` is tokenized as two `*` | `const x: [1000]u8 = @splat('a')` |
+| `const a = "ab" ** 3;` (compiler finding: probably the tokenizer reads `**` as two operators; `++` works) | `binary operator '*' has whitespace on one side, but not the other` | `const x: [1000]u8 = @splat('a')` |
 | `Target.Cpu.Arch.endian()` | no such member | `internal.native_endian` lists the big-endian architectures |
 | a safe function that takes a raw pointer to build an array (`arrayGenerateCtx` with a callback that dereferences it) | the callback must be safe: `arrayGenerateCtx` calls it outside `unsafe` | pass a slice (`block[0..n]` in `unsafe`) or a copy of the data as the context |
 | two separate anonymous struct types for the context and the parameter of the callback | `expected type '...f__struct_350', found '...struct_349'` | name the context type (`fn Ctx(comptime N: usize) type`) |
-| `comptime Sha256.hash("abc", .{})` | `unable to evaluate comptime expression` at `dst[i] = src[i]` ("operation is runtime due to this operand"): a raw-pointer write into a local scratch struct is not evaluated at comptime | none; compute at run time (`WALL-COMPILER`: the comptime evaluator has no raw pointers into locals) |
-| `"ab" ** 3` | `binary operator '*' has whitespace on one side, but not the other` (`++` works) | `@splat`, or `++` |
+| `const d = comptime Sha256.hash("abc", .{});` | `unable to evaluate comptime expression` at `dst[i] = src[i]` ("operation is runtime due to this operand"): a raw-pointer write into a local scratch struct is not evaluated at comptime | none; compute at run time (compiler finding: the comptime evaluator does not do raw-pointer writes into a local scratch struct) |
 | `std.testing.refAllDecls(stream)` where `stream.chacha.ChaCha20IETF = variants.ChaCha20IETF` and `variants` is a private `@import` | the tests of the imported file are not run (only the decls that are evaluated reach it) | import the file in a top-level `const` and `refAllDecls` it too (`crypto.gig` does) |
 | `const n = lengthOf(@TypeOf(x));` used as a `comptime` argument | `unable to resolve comptime value` | `const n = comptime lengthOf(@TypeOf(x));` |
 | a `unique` struct as the field of a `unique` struct | the field must be written `unique Hash`; the owner's `update` then rebuilds the owner with a struct literal | `.{ .o_key_pad = pad, .hash = ctx.hash.update(msg) }` |
 
-The first two rows are the compiler findings (the second is probably the tokenizer reading `**` as two
-operators); nothing else in this batch needed a compiler fix.
+The two rows marked "compiler finding" are the ones that look like compiler limitations; the others are
+language rules that cost time. Minimal repros: the lines in the first column, in a `pub fn main`
+(`comptime Sha256.hash("abc", .{})` needs `std.crypto.hash.sha2.Sha256` from this branch).
