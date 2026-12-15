@@ -34,7 +34,8 @@ const Chunk = struct {
 const chunk_header: usize = 16;
 const min_chunk: usize = 4096;
 
-const State = struct {
+/// The bookkeeping cell (`pub` for `MemoryPool`, which builds on the same chunk list).
+pub const State = struct {
     child: mem.Allocator,
     /// The newest chunk, which is the one that gets bump-allocated from.
     head: ?*raw Chunk,
@@ -52,21 +53,35 @@ const vtable: mem.Allocator.VTable = .{
 /// An empty arena that takes its chunks from `child`. Allocates only the small state cell.
 pub fn init(child: mem.Allocator) mem.Allocator.Error!unique ArenaAllocator {
     return unsafe blk: {
-        const bytes = try child.vtable.allocBytes(child.ptr, @sizeOf(State), 16);
-        const st: *raw State = @ptrCast(@alignCast(bytes));
-        st.* = .{ .child = child, .head = null, .end_index = 0 };
-        break :blk .{ .state = st };
+        break :blk .{ .state = try newState(child) };
     };
 }
 
 /// Frees every chunk and the state cell.
 pub fn deinit(self: unique ArenaAllocator) void {
     unsafe {
-        const st = self.state;
-        const child = st.child;
-        freeChain(child, st.head);
-        child.vtable.freeBytes(child.ptr, @ptrCast(st), @sizeOf(State));
+        freeState(self.state);
     }
+}
+
+/// The state cell of an arena that is not wrapped in a handle (the caller frees it with `freeState`).
+pub unsafe fn newState(child: mem.Allocator) mem.Allocator.Error!*raw State {
+    const bytes = try child.vtable.allocBytes(child.ptr, @sizeOf(State), 16);
+    const st: *raw State = @ptrCast(@alignCast(bytes));
+    st.* = .{ .child = child, .head = null, .end_index = 0 };
+    return st;
+}
+
+/// Frees every chunk of the arena and its state cell.
+pub unsafe fn freeState(st: *raw State) void {
+    const child = st.child;
+    freeChain(child, st.head);
+    child.vtable.freeBytes(child.ptr, @ptrCast(st), @sizeOf(State));
+}
+
+/// The `mem.Allocator` of an arena given by its state cell.
+pub unsafe fn stateAllocator(st: *raw State) mem.Allocator {
+    return .{ .ptr = @ptrCast(st), .vtable = &vtable };
 }
 
 unsafe fn freeChain(child: mem.Allocator, chunk: ?*raw Chunk) void {
@@ -98,22 +113,26 @@ unsafe fn capacityOf(chunk: ?*raw Chunk, acc: usize) usize {
 /// Forgets every allocation and, depending on `mode`, keeps the largest chunk for reuse.
 pub fn reset(self: &ArenaAllocator, mode: ResetMode) void {
     unsafe {
-        const st = self.state;
-        const head = st.head orelse return;
-        const keep = switch (mode) {
-            .free_all => false,
-            .retain_capacity => true,
-            .retain_with_limit => |limit| head.size - chunk_header <= limit,
-        };
-        if (keep) {
-            freeChain(st.child, head.next);
-            head.next = null;
-            st.end_index = 0;
-        } else {
-            freeChain(st.child, head);
-            st.head = null;
-            st.end_index = 0;
-        }
+        resetState(self.state, mode);
+    }
+}
+
+/// `reset` for an arena given by its state cell.
+pub unsafe fn resetState(st: *raw State, mode: ResetMode) void {
+    const head = st.head orelse return;
+    const keep = switch (mode) {
+        .free_all => false,
+        .retain_capacity => true,
+        .retain_with_limit => |limit| head.size - chunk_header <= limit,
+    };
+    if (keep) {
+        freeChain(st.child, head.next);
+        head.next = null;
+        st.end_index = 0;
+    } else {
+        freeChain(st.child, head);
+        st.head = null;
+        st.end_index = 0;
     }
 }
 

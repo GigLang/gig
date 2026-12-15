@@ -16,8 +16,8 @@ const std = @import("../std.gig");
 
 const FixedBufferAllocator = @This();
 
-/// The bookkeeping, at the start of the buffer.
-const State = struct {
+/// The bookkeeping, at the start of the buffer (`pub` for `StackFallbackAllocator`, which builds on it).
+pub const State = struct {
     /// First usable byte (after the header).
     base: [*]raw u8,
     /// Usable bytes.
@@ -64,6 +64,11 @@ pub unsafe fn initUnsafe(ptr: [*]raw u8, len: usize) unique FixedBufferAllocator
 }
 
 unsafe fn create(buf: [*]raw u8, buf_len: usize, owner: ?mem.Allocator) unique FixedBufferAllocator {
+    return .{ .state = createState(buf, buf_len, owner) };
+}
+
+/// Sets up the header in `buf` and returns it (the handle-less form of `initUnsafe` and `init`).
+pub unsafe fn createState(buf: [*]raw u8, buf_len: usize, owner: ?mem.Allocator) *raw State {
     const addr = @intFromPtr(buf);
     const aligned = (addr + 15) & ~@as(usize, 15);
     const skip = aligned - addr;
@@ -77,8 +82,26 @@ unsafe fn create(buf: [*]raw u8, buf_len: usize, owner: ?mem.Allocator) unique F
         .buf = buf,
         .buf_len = buf_len,
     };
-    return .{ .state = st };
+    return st;
 }
+
+/// Gives the buffer of a handle-less fixed buffer back to its owner.
+pub unsafe fn destroyState(st: *raw State) void {
+    if (st.owner) |o| o.vtable.freeBytes(o.ptr, st.buf, st.buf_len);
+}
+
+/// The `mem.Allocator` of a handle-less fixed buffer.
+pub unsafe fn stateAllocator(st: *raw State) mem.Allocator {
+    return .{ .ptr = @ptrCast(st), .vtable = &vtable };
+}
+
+/// Whether `ptr` lies in the usable part of the buffer.
+pub unsafe fn stateOwns(st: *raw State, ptr: [*]raw u8) bool {
+    const lo = @intFromPtr(st.base);
+    const p = @intFromPtr(ptr);
+    return p >= lo and p < lo + st.len;
+}
+
 
 /// Gives an owned buffer back to the allocator it came from.
 pub fn deinit(self: unique FixedBufferAllocator) void {
@@ -139,7 +162,8 @@ fn sizeBytes(n: usize) usize {
     return if (n == 0) 1 else n;
 }
 
-fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
+/// The vtable entries (context: the state cell).
+pub fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
     return unsafe blk: {
         const st: *raw State = @ptrCast(@alignCast(ctx.?));
         const addr = @intFromPtr(st.base) + st.end_index;
@@ -151,7 +175,7 @@ fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.
     };
 }
 
-fn freeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
+pub fn freeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
     unsafe {
         const st: *raw State = @ptrCast(@alignCast(ctx.?));
         const lo = @intFromPtr(st.base);
