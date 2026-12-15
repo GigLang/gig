@@ -7,19 +7,19 @@
 
 ## Implementation Status
 
-First-pass status of the roadmap in section 4, as verified by `zig build test-gig -Dno-lib` (54 cases) on the commit that introduced this table. "Done" means the listed exit criteria are met by the tests; the right-hand column lists what is still open.
+Status of the roadmap in section 4, as verified by `zig build test-gig -Dno-lib` (82 cases) on the commit that last touched this table. Ten of the behavior tests are also built through the C backend (`-ofmt=c`, then `cc`) and must print the same output; three more fail there because a tuple type with a `unique` element is never defined in the generated C. "Done" means the listed exit criteria are met by the tests; the right-hand column lists what is still open.
 
 | Phase | Status | Evidence | Still open |
 |---|---|---|---|
 | 0. Rebrand, prune, decouple | Done | `zig build` yields `gig`; `.zig` inputs are rejected; `test-gig` harness; frontend lives in `src/frontend/` | `CMakeLists.txt`, `cmake/` and `ci/` still describe the removed Zig bootstrap |
 | 1. Lexer, grammar, AST, formatter, RLS, ZIR | Done | `fmt/canonical_examples`, 8 `zero_zig_compat` cases | `dump-zir` on the canonical examples is not covered by a test |
-| 2. `unsafe` boundary | Done | 10 `unsafe_*` compile-error cases + `unsafe_boundary_ok` | Comptime-side enforcement beyond Sema gating is not separately tested |
-| 3. `unique` / `frozen` types | Done | `frozen_*`, `freeze_non_unique`, `std.lang` reflection | |
-| 4. Safety checker (moves, borrows, freeze, regions) | Done | `use_after_move*`, `move_*`, `freeze_*`, `region_*`, `local_stack_escape_return` | |
-| 5. `scope` / `spawn` / `join` | Done (static checks + runtime smoke) | `spawn_*`, `double_join_rejected`, `canonical_handler`, `scope_cancellation_and_io` | |
-| 6. Lowering, tail calls, FBIP | Partial | `deep_tail_recursion` (self tail calls), `tail_*`, `with` | In-place storage reuse for `with`, zero-copy `sret` / LLVM metadata tests, non-self tail calls on native back ends |
-| 7. `std.Io`, fibers, continuations | Partial | `fiber_manual_switch`, `oneshot_continuation`, `continuation_double_resume` | io_uring / kqueue back ends, fiber stress, TSan/Valgrind runs |
-| 8. Standard library | Partial | `stdlib_collections_and_sync`, `arraylist_use_after_append`, `mutex_double_release`, `use_after_free_owned_slice` | `fmt`, `fs`, `posix`, `crypto`, ... (only the core modules are ported) |
+| 2. `unsafe` boundary | Done | 10 `unsafe_*` compile-error cases + `unsafe_boundary_ok`, `maybe_uninit`, `maybe_uninit_assume_init_needs_unsafe` | Comptime-side enforcement beyond Sema gating is not separately tested |
+| 3. `unique` / `frozen` types | Done | `frozen_*`, `freeze_non_unique`, `reflect_gig_attributes` (`return_regions`, pointer `capability()`) | No dedicated `Type.task` / `continuation` / `region_handle` variants (they are ordinary library structs); `Pointer.Size.c` is still in `std.lang` |
+| 4. Safety checker (moves, borrows, freeze, regions) | Done | `use_after_move*`, `partial_move_*`, `field_*`, `move_*`, `freeze_*`, `region_*`, `local_stack_escape_return`; drops: `drop_elaboration`, `drop_tail_and_try`, `discard_drops_temporary`, `must_consume_*` | No runtime drop flags: a value with a destructor that is moved on only some paths is rejected, not flagged. No drop glue: an aggregate without its own `deinit` does not drop its fields. Bindings made by `if`/`while`/`for`/`switch`/`catch` captures are not dropped or leak-checked |
+| 5. `scope` / `spawn` / `join` | Done as a single-threaded cooperative scheduler | `scope_*` (deferred start, drain on normal exit, cancel-on-error skipping unstarted tasks, owned args always finish), `spawn_*`, `double_join_rejected`, `canonical_handler` | No parallelism and no suspension points inside tasks; cancellation cannot interrupt a running task or cascade from a parent; `scope(io)` ignores its `io` |
+| 6. Lowering, tail calls, FBIP | Partial | `deep_tail_recursion` (self tail calls), `tail_*` (incl. `tail_return_with_owned_value`), `with`; LLVM `noalias`/`readonly`/`dereferenceable` on `unique`/`frozen` references (not run: this build has no LLVM backend) | In-place storage reuse for `with`, stack elimination of implicit regions, `RegionArena`, LLVM `!invariant.load`/`!alias.scope` (the host LLVM builder cannot attach them), non-self tail calls on the native x86_64/aarch64/wasm back ends |
+| 7. `std.Io`, fibers, continuations | Partial | `fiber_manual_switch`, `oneshot_continuation`, `continuation_double_resume`, `main_with_init` | io_uring / kqueue back ends, fiber stress, TSan/Valgrind runs |
+| 8. Standard library | Partial | `stdlib_collections_and_sync`, `arraylist_use_after_append`, `mutex_double_release`, `use_after_free_owned_slice`, `std.process.Init`, `std.mem.MaybeUninit` | `fmt`, `fs`, `posix`, `crypto`, ... (only the core modules are ported); `main` gets no command-line arguments yet |
 | 9. Verification, tooling, docs, self-hosting | Not started | | Gig language reference, `Maker` build runner, ported tools, Stage 0-3 bootstrap |
 
 ---
