@@ -29,16 +29,6 @@ pub fn endsWith(comptime T: type, haystack: []T, needle: []T) bool {
     return eql(T, haystack[haystack.len - needle.len .. haystack.len], needle);
 }
 
-pub fn indexOfScalar(comptime T: type, slice: []T, value: T) ?usize {
-    return indexOfLoop(T, slice, value, 0);
-}
-
-fn indexOfLoop(comptime T: type, slice: []T, value: T, i: usize) ?usize {
-    if (i >= slice.len) return null;
-    if (slice[i] == value) return i;
-    tail return indexOfLoop(T, slice, value, i + 1);
-}
-
 /// Lexicographic order of two slices of integers (or anything else with `<` and `>`).
 pub fn order(comptime T: type, lhs: []T, rhs: []T) std.math.Order {
     return orderFrom(T, lhs, rhs, 0);
@@ -50,6 +40,557 @@ fn orderFrom(comptime T: type, lhs: []T, rhs: []T, i: usize) std.math.Order {
     if (lhs[i] < rhs[i]) return .lt;
     if (lhs[i] > rhs[i]) return .gt;
     tail return orderFrom(T, lhs, rhs, i + 1);
+}
+
+/// Returns whether the lexicographical order of `lhs` is lower than `rhs`.
+pub fn lessThan(comptime T: type, lhs: []T, rhs: []T) bool {
+    return order(T, lhs, rhs) == .lt;
+}
+
+pub const byte_size_in_bits = 8;
+
+/// The byte order of an integer in memory.
+pub const Endian = std.lang.Endian;
+
+// ---- searching ---------------------------------------------------------------------------------------
+//
+// Zig's loops with a mutable index become `for` loops that `return` early, or self tail calls that carry the
+// index. Zig's Boyer-Moore-Horspool shortcut in `find`/`findLast` (and its vector shortcuts in
+// `findScalarPos`/`countScalar`) are not ported: every search is the linear one.
+
+/// Returns the index of the first element at which `a` and `b` differ, or the length of the shorter one if one
+/// is a prefix of the other; `null` when they are equal.
+pub fn findDiff(comptime T: type, a: []T, b: []T) ?usize {
+    const shortest = if (a.len < b.len) a.len else b.len;
+    for (0..shortest) |i| {
+        if (a[i] != b[i]) return i;
+    }
+    if (a.len == b.len) return null;
+    return shortest;
+}
+
+pub const indexOfDiff = findDiff;
+
+/// Returns true if all elements in a slice are equal to the scalar value provided
+pub fn allEqual(comptime T: type, slice: []T, scalar: T) bool {
+    for (slice) |item| {
+        if (item != scalar) return false;
+    }
+    return true;
+}
+
+/// Remove a set of values from the beginning of a slice.
+pub fn trimStart(comptime T: type, slice: []T, values_to_strip: []T) []T {
+    return slice[trimStartIndex(T, slice, values_to_strip, 0)..];
+}
+
+fn trimStartIndex(comptime T: type, slice: []T, values_to_strip: []T, begin: usize) usize {
+    if (begin >= slice.len or findScalar(T, values_to_strip, slice[begin]) == null) return begin;
+    tail return trimStartIndex(T, slice, values_to_strip, begin + 1);
+}
+
+/// Remove a set of values from the end of a slice.
+pub fn trimEnd(comptime T: type, slice: []T, values_to_strip: []T) []T {
+    return slice[0..trimEndIndex(T, slice, values_to_strip, 0, slice.len)];
+}
+
+fn trimEndIndex(comptime T: type, slice: []T, values_to_strip: []T, begin: usize, end: usize) usize {
+    if (end <= begin or findScalar(T, values_to_strip, slice[end - 1]) == null) return end;
+    tail return trimEndIndex(T, slice, values_to_strip, begin, end - 1);
+}
+
+/// Remove a set of values from the beginning and end of a slice.
+pub fn trim(comptime T: type, slice: []T, values_to_strip: []T) []T {
+    const begin = trimStartIndex(T, slice, values_to_strip, 0);
+    return slice[begin..trimEndIndex(T, slice, values_to_strip, begin, slice.len)];
+}
+
+/// Linear search for the index of a scalar value inside a slice.
+pub fn findScalar(comptime T: type, slice: []T, value: T) ?usize {
+    return findScalarPos(T, slice, 0, value);
+}
+
+pub const indexOfScalar = findScalar;
+
+/// Linear search for the last index of a scalar value inside a slice.
+pub fn findScalarLast(comptime T: type, slice: []T, value: T) ?usize {
+    for (0..slice.len) |k| {
+        const i = slice.len - 1 - k;
+        if (slice[i] == value) return i;
+    }
+    return null;
+}
+
+pub const lastIndexOfScalar = findScalarLast;
+
+/// Linear search for the index of a scalar value inside a slice, starting from a given position.
+/// Returns null if the value is not found.
+pub fn findScalarPos(comptime T: type, slice: []T, start_index: usize, value: T) ?usize {
+    if (start_index >= slice.len) return null;
+    for (slice[start_index..], start_index..) |c, j| {
+        if (c == value) return j;
+    }
+    return null;
+}
+
+pub const indexOfScalarPos = findScalarPos;
+
+/// Linear search for the index of any value in the provided list inside a slice.
+/// Returns null if no values are found.
+pub fn findAny(comptime T: type, slice: []T, values: []T) ?usize {
+    return findAnyPos(T, slice, 0, values);
+}
+
+pub const indexOfAny = findAny;
+
+/// Linear search for the last index of any value in the provided list inside a slice.
+/// Returns null if no values are found.
+pub fn findLastAny(comptime T: type, slice: []T, values: []T) ?usize {
+    for (0..slice.len) |k| {
+        const i = slice.len - 1 - k;
+        for (values) |value| {
+            if (slice[i] == value) return i;
+        }
+    }
+    return null;
+}
+
+pub const lastIndexOfAny = findLastAny;
+
+/// Linear search for the index of any value in the provided list inside a slice, starting from a given position.
+/// Returns null if no values are found.
+pub fn findAnyPos(comptime T: type, slice: []T, start_index: usize, values: []T) ?usize {
+    if (start_index >= slice.len) return null;
+    for (slice[start_index..], start_index..) |c, i| {
+        for (values) |value| {
+            if (c == value) return i;
+        }
+    }
+    return null;
+}
+
+pub const indexOfAnyPos = findAnyPos;
+
+/// Find the first item in `slice` which is not contained in `values`.
+///
+/// Comparable to `strspn` in the C standard library.
+pub fn findNone(comptime T: type, slice: []T, values: []T) ?usize {
+    return findNonePos(T, slice, 0, values);
+}
+
+pub const indexOfNone = findNone;
+
+/// Find the last item in `slice` which is not contained in `values`.
+///
+/// Like `strspn` in the C standard library, but searches from the end.
+pub fn findLastNone(comptime T: type, slice: []T, values: []T) ?usize {
+    for (0..slice.len) |k| {
+        const i = slice.len - 1 - k;
+        if (findScalar(T, values, slice[i]) == null) return i;
+    }
+    return null;
+}
+
+pub const lastIndexOfNone = findLastNone;
+
+/// Find the first item in `slice[start_index..]` which is not contained in `values`.
+/// The returned index will be relative to the start of `slice`, and never less than `start_index`.
+///
+/// Comparable to `strspn` in the C standard library.
+pub fn findNonePos(comptime T: type, slice: []T, start_index: usize, values: []T) ?usize {
+    if (start_index >= slice.len) return null;
+    for (slice[start_index..], start_index..) |c, i| {
+        if (findScalar(T, values, c) == null) return i;
+    }
+    return null;
+}
+
+pub const indexOfNonePos = findNonePos;
+
+/// Search for needle in haystack and return the index of the first occurrence.
+/// Returns null if needle is not found.
+pub fn find(comptime T: type, haystack: []T, needle: []T) ?usize {
+    return findPos(T, haystack, 0, needle);
+}
+
+pub const indexOf = find;
+
+/// Find the index in a slice of a sub-slice, searching from the end backwards.
+/// To start looking at a different index, slice the haystack first.
+pub fn findLastLinear(comptime T: type, haystack: []T, needle: []T) ?usize {
+    if (needle.len > haystack.len) return null;
+    const last = haystack.len - needle.len;
+    for (0..last + 1) |k| {
+        const i = last - k;
+        if (eql(T, haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+pub const lastIndexOfLinear = findLastLinear;
+
+pub fn findPosLinear(comptime T: type, haystack: []T, start_index: usize, needle: []T) ?usize {
+    if (needle.len > haystack.len) return null;
+    const end = haystack.len - needle.len;
+    if (start_index > end) return null;
+    for (start_index..end + 1) |i| {
+        if (eql(T, haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+pub const indexOfPosLinear = findPosLinear;
+
+/// Find the index in a slice of a sub-slice, searching from the end backwards.
+/// To start looking at a different index, slice the haystack first.
+pub fn findLast(comptime T: type, haystack: []T, needle: []T) ?usize {
+    if (needle.len > haystack.len) return null;
+    if (needle.len == 0) return haystack.len;
+    return findLastLinear(T, haystack, needle);
+}
+
+pub const lastIndexOf = findLast;
+
+pub fn findPos(comptime T: type, haystack: []T, start_index: usize, needle: []T) ?usize {
+    if (needle.len > haystack.len) return null;
+    if (needle.len < 2) {
+        if (needle.len == 0) return start_index;
+        return findScalarPos(T, haystack, start_index, needle[0]);
+    }
+    return findPosLinear(T, haystack, start_index, needle);
+}
+
+pub const indexOfPos = findPos;
+
+/// Returns the number of needles inside the haystack
+/// needle.len must be > 0
+/// does not count overlapping needles
+pub fn count(comptime T: type, haystack: []T, needle: []T) usize {
+    if (needle.len == 1) return countScalar(T, haystack, needle[0]);
+    std.debug.assert(needle.len > 0);
+    return countFrom(T, haystack, needle, 0, 0);
+}
+
+fn countFrom(comptime T: type, haystack: []T, needle: []T, i: usize, found: usize) usize {
+    const idx = findPos(T, haystack, i, needle) orelse return found;
+    tail return countFrom(T, haystack, needle, idx + needle.len, found + 1);
+}
+
+/// Returns the number of times `element` appears in a slice of memory.
+pub fn countScalar(comptime T: type, list: []T, element: T) usize {
+    return countScalarFrom(T, list, element, 0, 0);
+}
+
+fn countScalarFrom(comptime T: type, list: []T, element: T, i: usize, found: usize) usize {
+    if (i >= list.len) return found;
+    tail return countScalarFrom(T, list, element, i + 1, found + @intFromBool(list[i] == element));
+}
+
+/// Returns true if the haystack contains expected_count or more needles
+/// needle.len must be > 0
+/// does not count overlapping needles
+///
+/// See also: `containsAtLeastScalar`
+pub fn containsAtLeast(comptime T: type, haystack: []T, expected_count: usize, needle: []T) bool {
+    if (needle.len == 1) return containsAtLeastScalar(T, haystack, needle[0], expected_count);
+    std.debug.assert(needle.len > 0);
+    if (expected_count == 0) return true;
+    return containsFrom(T, haystack, needle, expected_count, 0, 0);
+}
+
+fn containsFrom(comptime T: type, haystack: []T, needle: []T, expected_count: usize, i: usize, found: usize) bool {
+    const idx = findPos(T, haystack, i, needle) orelse return false;
+    if (found + 1 == expected_count) return true;
+    tail return containsFrom(T, haystack, needle, expected_count, idx + needle.len, found + 1);
+}
+
+/// Returns true if `element` appears at least `minimum` number of times in `list`.
+///
+/// Related:
+/// * `containsAtLeast`
+/// * `countScalar`
+pub fn containsAtLeastScalar(comptime T: type, list: []T, element: T, minimum: usize) bool {
+    if (minimum == 0) return true;
+    return containsScalarFrom(T, list, element, minimum, 0, 0);
+}
+
+fn containsScalarFrom(comptime T: type, list: []T, element: T, minimum: usize, i: usize, found: usize) bool {
+    if (i >= list.len) return false;
+    const next_found = found + @intFromBool(list[i] == element);
+    if (next_found >= minimum) return true;
+    tail return containsScalarFrom(T, list, element, minimum, i + 1, next_found);
+}
+
+/// If `slice` starts with `prefix`, returns the rest of `slice` starting at `prefix.len`.
+pub fn cutPrefix(comptime T: type, slice: []T, prefix: []T) ?[]T {
+    return if (startsWith(T, slice, prefix)) slice[prefix.len..] else null;
+}
+
+/// If `slice` ends with `suffix`, returns `slice` from beginning to start of `suffix`.
+pub fn cutSuffix(comptime T: type, slice: []T, suffix: []T) ?[]T {
+    return if (endsWith(T, slice, suffix)) slice[0 .. slice.len - suffix.len] else null;
+}
+
+/// Splits `haystack` into the part before the first `needle` and the part after it.
+pub fn cut(comptime T: type, haystack: []T, needle: []T) ?struct { []T, []T } {
+    const index = find(T, haystack, needle) orelse return null;
+    return .{ haystack[0..index], haystack[index + needle.len ..] };
+}
+
+/// Splits `haystack` into the part before the last `needle` and the part after it.
+pub fn cutLast(comptime T: type, haystack: []T, needle: []T) ?struct { []T, []T } {
+    const index = findLast(T, haystack, needle) orelse return null;
+    return .{ haystack[0..index], haystack[index + needle.len ..] };
+}
+
+/// Splits `haystack` into the part before the first `needle` and the part after it.
+pub fn cutScalar(comptime T: type, haystack: []T, needle: T) ?struct { []T, []T } {
+    const index = findScalar(T, haystack, needle) orelse return null;
+    return .{ haystack[0..index], haystack[index + 1 ..] };
+}
+
+/// Splits `haystack` into the part before the last `needle` and the part after it.
+pub fn cutScalarLast(comptime T: type, haystack: []T, needle: T) ?struct { []T, []T } {
+    const index = findScalarLast(T, haystack, needle) orelse return null;
+    return .{ haystack[0..index], haystack[index + 1 ..] };
+}
+
+test findDiff {
+    try std.testing.expectEqual(@as(?usize, null), findDiff(u8, "abc", "abc"));
+    try std.testing.expectEqual(@as(?usize, 1), findDiff(u8, "abc", "aXc"));
+    try std.testing.expectEqual(@as(?usize, 2), findDiff(u8, "ab", "abc"));
+    try std.testing.expectEqual(@as(?usize, 2), findDiff(u8, "abc", "ab"));
+    try std.testing.expectEqual(@as(?usize, null), findDiff(u8, "", ""));
+    try std.testing.expectEqual(@as(?usize, 0), indexOfDiff(u8, "", "a"));
+}
+
+test allEqual {
+    try std.testing.expect(allEqual(u8, "aaaa", 'a'));
+    try std.testing.expect(!allEqual(u8, "aaba", 'a'));
+    try std.testing.expect(allEqual(u8, "", 'a'));
+}
+
+test trimStart {
+    try std.testing.expectEqualSlices(u8, "foo\n ", trimStart(u8, " foo\n ", " \n"));
+    try std.testing.expectEqualSlices(u8, "", trimStart(u8, "   ", " "));
+}
+
+test trimEnd {
+    try std.testing.expectEqualSlices(u8, " foo", trimEnd(u8, " foo\n ", " \n"));
+    try std.testing.expectEqualSlices(u8, "", trimEnd(u8, "   ", " "));
+}
+
+test trim {
+    try std.testing.expectEqualSlices(u8, "foo", trim(u8, " foo\n ", " \n"));
+    try std.testing.expectEqualSlices(u8, "foo", trim(u8, "foo", " \n"));
+    try std.testing.expectEqualSlices(u8, "", trim(u8, " \n ", " \n"));
+    try std.testing.expectEqualSlices(u8, "", trim(u8, "", " \n"));
+}
+
+test findScalarPos {
+    try std.testing.expectEqual(@as(?usize, 3), findScalarPos(u8, "abcdabcd", 0, 'd'));
+    try std.testing.expectEqual(@as(?usize, 7), findScalarPos(u8, "abcdabcd", 4, 'd'));
+    try std.testing.expectEqual(@as(?usize, null), findScalarPos(u8, "abcdabcd", 8, 'd'));
+    try std.testing.expectEqual(@as(?usize, null), findScalarPos(u8, "abcdabcd", 0, 'z'));
+    try std.testing.expectEqual(@as(?usize, 1), indexOfScalar(u8, "abc", 'b'));
+    try std.testing.expectEqual(@as(?usize, 2), findScalarLast(u8, "boo", 'o'));
+    try std.testing.expectEqual(@as(?usize, null), findScalarLast(u8, "boo", 'x'));
+    try std.testing.expectEqual(@as(?usize, null), findScalarLast(u8, "", 'x'));
+    const wide = [_]u32{ 0xaa, 0xaa, 0xaa, 0 };
+    try std.testing.expectEqual(@as(?usize, 3), findScalarPos(u32, &wide, 0, 0));
+}
+
+test findAny {
+    try std.testing.expectEqual(@as(?usize, 1), findAny(u8, "a,b", ",b"));
+    try std.testing.expectEqual(@as(?usize, null), findAny(u8, "abc", "xyz"));
+    try std.testing.expectEqual(@as(?usize, 2), findAnyPos(u8, "a,b,c", 2, ",b"));
+    try std.testing.expectEqual(@as(?usize, 3), findAnyPos(u8, "a,b,c", 3, ",b"));
+    try std.testing.expectEqual(@as(?usize, 6), findLastAny(u8, "boo, cat", "abo"));
+    try std.testing.expectEqual(@as(?usize, null), findLastAny(u8, "boo, cat", "xyz"));
+    try std.testing.expectEqual(@as(?usize, 0), indexOfAny(u8, "abc", "a"));
+}
+
+test findNone {
+    try std.testing.expect(findNone(u8, "abc123", "123").? == 0);
+    try std.testing.expect(findLastNone(u8, "abc123", "123").? == 2);
+    try std.testing.expect(findNone(u8, "123abc", "123").? == 3);
+    try std.testing.expect(findLastNone(u8, "123abc", "123").? == 5);
+    try std.testing.expect(findNone(u8, "123123", "123") == null);
+    try std.testing.expect(findNone(u8, "333333", "123") == null);
+
+    try std.testing.expect(findNonePos(u8, "abc123", 3, "321") == null);
+    try std.testing.expect(findNonePos(u8, "abc123", 2, "ab").? == 2);
+}
+
+test findPosLinear {
+    try std.testing.expectEqual(@as(?usize, 0), findPosLinear(u8, "", 0, ""));
+    try std.testing.expectEqual(@as(?usize, 0), findPosLinear(u8, "123", 0, ""));
+
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "", 0, "1"));
+    try std.testing.expectEqual(@as(?usize, 0), findPosLinear(u8, "1", 0, "1"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "2", 0, "1"));
+    try std.testing.expectEqual(@as(?usize, 1), findPosLinear(u8, "21", 0, "1"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "222", 0, "1"));
+
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "1", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "2", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, 0), findPosLinear(u8, "12", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "21", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, 1), findPosLinear(u8, "212", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, 0), findPosLinear(u8, "122", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, 1), findPosLinear(u8, "212112", 0, "12"));
+    try std.testing.expectEqual(@as(?usize, null), findPosLinear(u8, "212112", 5, "12"));
+}
+
+test find {
+    try std.testing.expect(find(u8, "one two three four five six seven eight nine ten eleven", "three four").? == 8);
+    try std.testing.expect(findLast(u8, "one two three four five six seven eight nine ten eleven", "three four").? == 8);
+    try std.testing.expect(find(u8, "one two three four five six seven eight nine ten eleven", "two two") == null);
+    try std.testing.expect(findLast(u8, "one two three four five six seven eight nine ten eleven", "two two") == null);
+
+    try std.testing.expect(find(u8, "one two three four five six seven eight nine ten", "").? == 0);
+    try std.testing.expect(findLast(u8, "one two three four five six seven eight nine ten", "").? == 48);
+
+    try std.testing.expect(find(u8, "one two three four", "four").? == 14);
+    try std.testing.expect(findLast(u8, "one two three two four", "two").? == 14);
+    try std.testing.expect(find(u8, "one two three four", "gour") == null);
+    try std.testing.expect(findLast(u8, "one two three four", "gour") == null);
+    try std.testing.expect(find(u8, "foo", "foo").? == 0);
+    try std.testing.expect(findLast(u8, "foo", "foo").? == 0);
+    try std.testing.expect(find(u8, "foo", "fool") == null);
+    try std.testing.expect(findLast(u8, "foo", "lfoo") == null);
+    try std.testing.expect(findLast(u8, "foo", "fool") == null);
+
+    try std.testing.expect(find(u8, "foo foo", "foo").? == 0);
+    try std.testing.expect(findLast(u8, "foo foo", "foo").? == 4);
+    try std.testing.expect(findLastAny(u8, "boo, cat", "abo").? == 6);
+    try std.testing.expect(findScalarLast(u8, "boo", 'o').? == 2);
+    try std.testing.expect(indexOf(u8, "abcabc", "ca").? == 2);
+    try std.testing.expect(lastIndexOf(u8, "abcabc", "ab").? == 3);
+}
+
+test "find multibyte" {
+    const haystack = [_]u16{ 0xbbaa, 0xccbb, 0xddcc, 0xeedd, 0xffee, 0x00ff, 0, 0, 0xbbaa, 0xccbb, 0xddcc, 0xeedd, 0xffee };
+    const needle = [_]u16{ 0xbbaa, 0xccbb, 0xddcc, 0xeedd, 0xffee };
+    try std.testing.expectEqual(@as(?usize, 0), findPos(u16, &haystack, 0, &needle));
+    try std.testing.expectEqual(@as(?usize, 8), findPos(u16, &haystack, 1, &needle));
+    try std.testing.expectEqual(@as(?usize, 8), findLast(u16, &haystack, &needle));
+    const needleLE = [_]u16{ 0xbbbb, 0xcccc, 0xdddd, 0xeeee, 0xffff };
+    try std.testing.expectEqual(@as(?usize, null), findPos(u16, &haystack, 0, &needleLE));
+    try std.testing.expectEqual(@as(?usize, null), findLast(u16, &haystack, &needleLE));
+}
+
+test "findPos empty needle" {
+    try std.testing.expectEqual(@as(?usize, 5), findPos(u8, "abracadabra", 5, ""));
+}
+
+test count {
+    try std.testing.expect(count(u8, "", "h") == 0);
+    try std.testing.expect(count(u8, "h", "h") == 1);
+    try std.testing.expect(count(u8, "hh", "h") == 2);
+    try std.testing.expect(count(u8, "world!", "hello") == 0);
+    try std.testing.expect(count(u8, "hello world!", "hello") == 1);
+    try std.testing.expect(count(u8, "   abcabc   abc", "abc") == 3);
+    try std.testing.expect(count(u8, "udexdcbvbruhasdrw", "bruh") == 1);
+    try std.testing.expect(count(u8, "foo bar", "o bar") == 1);
+    try std.testing.expect(count(u8, "foofoofoo", "foo") == 3);
+    try std.testing.expect(count(u8, "fffffff", "ff") == 3);
+    try std.testing.expect(count(u8, "owowowu", "owowu") == 1);
+}
+
+test countScalar {
+    try std.testing.expectEqual(@as(usize, 0), countScalar(u8, "", 'h'));
+    try std.testing.expectEqual(@as(usize, 1), countScalar(u8, "h", 'h'));
+    try std.testing.expectEqual(@as(usize, 2), countScalar(u8, "hh", 'h'));
+    try std.testing.expectEqual(@as(usize, 2), countScalar(u8, "ahhb", 'h'));
+    try std.testing.expectEqual(@as(usize, 3), countScalar(u8, "   abcabc   abc", 'b'));
+}
+
+test containsAtLeast {
+    try std.testing.expect(containsAtLeast(u8, "aa", 0, "a"));
+    try std.testing.expect(containsAtLeast(u8, "aa", 1, "a"));
+    try std.testing.expect(containsAtLeast(u8, "aa", 2, "a"));
+    try std.testing.expect(!containsAtLeast(u8, "aa", 3, "a"));
+
+    try std.testing.expect(containsAtLeast(u8, "radaradar", 1, "radar"));
+    try std.testing.expect(!containsAtLeast(u8, "radaradar", 2, "radar"));
+
+    try std.testing.expect(containsAtLeast(u8, "radarradaradarradar", 3, "radar"));
+    try std.testing.expect(!containsAtLeast(u8, "radarradaradarradar", 4, "radar"));
+
+    try std.testing.expect(containsAtLeast(u8, "   radar      radar   ", 2, "radar"));
+    try std.testing.expect(!containsAtLeast(u8, "   radar      radar   ", 3, "radar"));
+}
+
+test containsAtLeastScalar {
+    try std.testing.expect(containsAtLeastScalar(u8, "aa", 'a', 0));
+    try std.testing.expect(containsAtLeastScalar(u8, "aa", 'a', 1));
+    try std.testing.expect(containsAtLeastScalar(u8, "aa", 'a', 2));
+    try std.testing.expect(!containsAtLeastScalar(u8, "aa", 'a', 3));
+
+    try std.testing.expect(containsAtLeastScalar(u8, "adadda", 'd', 3));
+    try std.testing.expect(!containsAtLeastScalar(u8, "adadda", 'd', 4));
+}
+
+test startsWith {
+    try std.testing.expect(startsWith(u8, "Bob", "Bo"));
+    try std.testing.expect(!startsWith(u8, "Needle in haystack", "haystack"));
+    try std.testing.expect(startsWith(u8, "abc", ""));
+}
+
+test endsWith {
+    try std.testing.expect(endsWith(u8, "Needle in haystack", "haystack"));
+    try std.testing.expect(!endsWith(u8, "Bob", "Bo"));
+    try std.testing.expect(endsWith(u8, "abc", ""));
+}
+
+test cutPrefix {
+    try std.testing.expectEqualStrings("bar", cutPrefix(u8, "foobar", "foo").?);
+    try std.testing.expect(cutPrefix(u8, "foobar", "baz") == null);
+}
+
+test cutSuffix {
+    try std.testing.expectEqualStrings("foo", cutSuffix(u8, "foobar", "bar").?);
+    try std.testing.expect(cutSuffix(u8, "foobar", "baz") == null);
+}
+
+test cut {
+    const parts = cut(u8, "foo=bar=baz", "=").?;
+    try std.testing.expectEqualStrings("foo", parts[0]);
+    try std.testing.expectEqualStrings("bar=baz", parts[1]);
+    try std.testing.expect(cut(u8, "foobar", "=") == null);
+    const wide = cut(u8, "a, b, c", ", ").?;
+    try std.testing.expectEqualStrings("a", wide[0]);
+    try std.testing.expectEqualStrings("b, c", wide[1]);
+}
+
+test cutLast {
+    const parts = cutLast(u8, "foo=bar=baz", "=").?;
+    try std.testing.expectEqualStrings("foo=bar", parts[0]);
+    try std.testing.expectEqualStrings("baz", parts[1]);
+    try std.testing.expect(cutLast(u8, "foobar", "=") == null);
+}
+
+test cutScalar {
+    const parts = cutScalar(u8, "foo=bar=baz", '=').?;
+    try std.testing.expectEqualStrings("foo", parts[0]);
+    try std.testing.expectEqualStrings("bar=baz", parts[1]);
+    try std.testing.expect(cutScalar(u8, "foobar", '=') == null);
+}
+
+test cutScalarLast {
+    const parts = cutScalarLast(u8, "foo=bar=baz", '=').?;
+    try std.testing.expectEqualStrings("foo=bar", parts[0]);
+    try std.testing.expectEqualStrings("baz", parts[1]);
+    try std.testing.expect(cutScalarLast(u8, "foobar", '=') == null);
+}
+
+test lessThan {
+    try std.testing.expect(lessThan(u8, "a", "b"));
+    try std.testing.expect(lessThan(u8, "a", "aa"));
+    try std.testing.expect(!lessThan(u8, "b", "a"));
+    try std.testing.expect(!lessThan(u8, "a", "a"));
 }
 
 // ---- fixed-size arrays -------------------------------------------------------------------------------
@@ -216,13 +757,13 @@ pub const Allocator = struct {
         }
     }
 
-    pub fn alloc(self: Allocator, comptime T: type, count: usize, fill: T) Error!unique OwnedSlice(T) {
+    pub fn alloc(self: Allocator, comptime T: type, n: usize, fill: T) Error!unique OwnedSlice(T) {
         return unsafe blk: {
-            const byte_len = count * @sizeOf(T);
+            const byte_len = n * @sizeOf(T);
             const raw_bytes = try self.vtable.allocBytes(self.ptr, if (byte_len == 0) 1 else byte_len, @alignOf(T));
             const typed: [*]raw T = @ptrCast(@alignCast(raw_bytes));
-            fillLoop(T, typed, fill, 0, count);
-            break :blk .{ .ptr = typed, .len = count };
+            fillLoop(T, typed, fill, 0, n);
+            break :blk .{ .ptr = typed, .len = n };
         };
     }
 
