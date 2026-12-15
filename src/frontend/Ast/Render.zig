@@ -1995,7 +1995,10 @@ fn renderFnProto(r: *Render, fn_proto: Ast.full.FnProto, space: Space) Error!voi
         while (tree.tokenTag(tok) != .r_paren) : (tok += 1) {
             switch (tree.tokenTag(tok)) {
                 .identifier => try renderIdentifier(r, tok, .none, .preserve_when_shadowing),
-                .comma => try renderToken(r, tok, .space),
+                .period_asterisk => try renderToken(r, tok, .none),
+                .comma => if (tree.tokenTag(tok + 1) != .r_paren) {
+                    try renderToken(r, tok, .space);
+                },
                 else => try renderToken(r, tok, .none),
             }
         }

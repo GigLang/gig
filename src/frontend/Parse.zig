@@ -729,10 +729,14 @@ fn parseFnProto(p: *Parse) !?Node.Index {
     const callconv_expr = try p.parseCallconv();
     if (p.eatToken(.keyword_region) != null) {
         _ = try p.expectToken(.l_paren);
-        _ = try p.expectToken(.identifier);
-        while (p.eatToken(.comma) != null) {
-            if (p.tokenTag(p.tok_i) == .r_paren) break;
+        if (p.tokenTag(p.tok_i) != .r_paren) {
             _ = try p.expectToken(.identifier);
+            _ = p.eatToken(.period_asterisk);
+            while (p.eatToken(.comma) != null) {
+                if (p.tokenTag(p.tok_i) == .r_paren) break;
+                _ = try p.expectToken(.identifier);
+                _ = p.eatToken(.period_asterisk);
+            }
         }
         _ = try p.expectToken(.r_paren);
     }

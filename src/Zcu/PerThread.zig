@@ -3569,6 +3569,9 @@ fn analyzeFuncBodyInner(
     defer {
         sema.air_instructions = .empty;
         sema.air_extra = .empty;
+        sema.gig_inst_src.clearRetainingCapacity();
+        sema.gig_deinit_fns.clearRetainingCapacity();
+        sema.gig_drop_projs.clearRetainingCapacity();
     }
     return .{
         .instructions = sema.air_instructions.slice(),

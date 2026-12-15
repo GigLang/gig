@@ -1,0 +1,173 @@
+// EXPECT-STDOUT: container-pointee-frozen-drops-ok
+const std = @import("std");
+
+const Foo = struct {
+    a: u32,
+    b: []u8,
+};
+
+const DropCounter = struct {
+    ptr: *raw usize,
+
+    pub fn inc(self: DropCounter) void {
+        unsafe {
+            self.ptr.* = self.ptr.* + 1;
+        }
+    }
+};
+
+const Tracked = struct {
+    counter: DropCounter,
+    tag: u32,
+
+    pub fn deinit(self: unique Tracked) void {
+        self.counter.inc();
+    }
+};
+
+const CompositeHolder = struct {
+    first: unique Tracked,
+    second: unique Tracked,
+};
+
+const Tagged = union(enum) {
+    owned: unique Tracked,
+    plain: u32,
+};
+
+fn nextTracked(counter: DropCounter, step_ptr: *raw usize) ?unique Tracked {
+    const step = unsafe blk: {
+        const cur = step_ptr.*;
+        step_ptr.* = cur + 1;
+        break :blk cur;
+    };
+    if (step >= 2) return null;
+    return .{ .counter = counter, .tag = @intCast(step) };
+}
+
+fn testContainerPointeeBorrows() !void {
+    const alloc = std.heap.page_allocator;
+
+    // Copying a static slice out of `ArrayList([]u8)` via `get` does not keep `l1` borrowed.
+    const l0 = std.ArrayList([]u8).init(alloc);
+    const l1 = try l0.append("hello");
+    const first = l1.get(0);
+    l1.deinit();
+    std.debug.assert(std.mem.eql(u8, first, "hello"));
+
+    // `MultiArrayList` with slice fields: `get`, `pop`, and `orderedRemove` copy inner borrows cleanly.
+    const m0 = try std.MultiArrayList(Foo).init(alloc).append(.{ .a = 1, .b = "alpha" });
+    const m1 = try m0.append(.{ .a = 2, .b = "beta" });
+    const m2 = try m1.append(.{ .a = 3, .b = "gamma" });
+    const got0 = m2.get(0);
+    const m3, const popped = m2.pop();
+    const m4, const removed = m3.orderedRemove(0);
+    m4.deinit();
+    std.debug.assert(std.mem.eql(u8, got0.b, "alpha"));
+    std.debug.assert(std.mem.eql(u8, popped.?.b, "gamma"));
+    std.debug.assert(std.mem.eql(u8, removed.b, "alpha"));
+
+    // `StringHashMap([]u8).get` copies the stored static value slice so the map can be freed before reading it.
+    const hm0 = std.StringHashMap([]u8).init(alloc);
+    const hm1 = try hm0.put("k", "static-val");
+    const val = hm1.get("k").?;
+    hm1.deinit();
+    std.debug.assert(std.mem.eql(u8, val, "static-val"));
+
+    // `BufMap` owns copies of keys and values, so transient input buffers can be freed immediately.
+    const tmp = try alloc.alloc(u8, 3, 'z');
+    const bm0 = std.BufMap.init(alloc);
+    const bm1 = try bm0.put(tmp.asSlice(), tmp.asSlice());
+    const tmp2 = try alloc.alloc(u8, 3, 'z');
+    const bm2 = try bm1.put(tmp2.asSlice(), "updated");
+    alloc.free(u8, move tmp);
+    alloc.free(u8, move tmp2);
+    std.debug.assert(std.mem.eql(u8, bm2.get("zzz").?, "updated"));
+    bm2.deinit();
+}
+
+fn testFrozenTransitiveProjection() !void {
+    const alloc = std.heap.page_allocator;
+    const b0 = try alloc.alloc(u8, 2, 10);
+    const b1 = try alloc.alloc(u8, 2, 20);
+    const arr: unique [2]unique std.mem.OwnedSlice(u8) = .{ move b0, move b1 };
+    const farr = freeze(move arr);
+    const sub = (&farr)[1..2];
+    const elem = sub[0];
+    std.debug.assert(elem.asSlice()[0] == 20);
+    // Clean up underlying raw allocations inside `unsafe` so test leaks nothing.
+    unsafe {
+        alloc.vtable.freeBytes(alloc.ptr, @constCast(farr[0].ptr), 2);
+        alloc.vtable.freeBytes(alloc.ptr, @constCast(farr[1].ptr), 2);
+    }
+}
+
+fn testCompositeAndCaptureDrops() void {
+    const box = std.heap.page_allocator.create(usize, 0) catch @panic("oom");
+    const step_box = std.heap.page_allocator.create(usize, 0) catch @panic("oom");
+    const counter: DropCounter = .{ .ptr = box.ptr };
+
+    // 1. Struct without custom `deinit` drops owned fields (+2 -> 2), even with partial move (+1 -> 3).
+    {
+        const h: CompositeHolder = .{
+            .first = .{ .counter = counter, .tag = 1 },
+            .second = .{ .counter = counter, .tag = 2 },
+        };
+        _ = h.first.tag;
+    }
+    std.debug.assert(box.get() == 2);
+
+    {
+        const h: CompositeHolder = .{
+            .first = .{ .counter = counter, .tag = 3 },
+            .second = .{ .counter = counter, .tag = 4 },
+        };
+        const moved_first = move h.first;
+        moved_first.deinit();
+    }
+    std.debug.assert(box.get() == 4);
+
+    // 2. Optional, array, and tagged union composite drops (+1 + 2 + 1 = +4 -> 8).
+    {
+        const some_t: ?unique Tracked = .{ .counter = counter, .tag = 5 };
+        const none_t: ?unique Tracked = null;
+        const arr_t: [2]unique Tracked = .{
+            .{ .counter = counter, .tag = 6 },
+            .{ .counter = counter, .tag = 7 },
+        };
+        const u_owned: Tagged = .{ .owned = .{ .counter = counter, .tag = 8 } };
+        const u_plain: Tagged = .{ .plain = 99 };
+        _ = some_t;
+        _ = none_t;
+        _ = arr_t;
+        _ = u_owned;
+        _ = u_plain;
+    }
+    std.debug.assert(box.get() == 8);
+
+    // 3. `switch` payload capture drops on capture prong without double-dropping outer union (+1 -> 9).
+    {
+        const u: Tagged = .{ .owned = .{ .counter = counter, .tag = 9 } };
+        switch (u) {
+            .owned => |v| std.debug.assert(v.tag == 9),
+            .plain => unreachable,
+        }
+    }
+    std.debug.assert(box.get() == 9);
+
+    // 4. `while (next()) |v|` drops payload at the end of every iteration (+2 -> 11).
+    while (nextTracked(counter, step_box.ptr)) |item| {
+        std.debug.assert(item.tag < 2);
+    }
+    std.debug.assert(box.get() == 11);
+
+    std.heap.page_allocator.destroy(usize, move step_box);
+    std.heap.page_allocator.destroy(usize, move box);
+}
+
+pub fn main() !void {
+    try testContainerPointeeBorrows();
+    try testFrozenTransitiveProjection();
+    testCompositeAndCaptureDrops();
+    std.debug.writeStdout("container-pointee-frozen-drops-ok\n");
+}

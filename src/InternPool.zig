@@ -18,7 +18,8 @@ const Hash = std.hash.Wyhash;
 const Zir = frontend.Zir;
 
 const Zcu = @import("Zcu.zig");
-const TypeClass = @import("Type.zig").Class;
+const ZigType = @import("Type.zig");
+const TypeClass = ZigType.Class;
 
 /// One item per thread, indexed by `tid`, which is dense and unique per thread.
 locals: []Local,
@@ -10701,22 +10702,22 @@ pub fn isInferredErrorSetType(ip: *const InternPool, ty: Index) bool {
 }
 
 pub fn isErrorUnionType(ip: *const InternPool, ty: Index) bool {
-    return ip.indexToKey(ty) == .error_union_type;
+    return ip.indexToKey(ip.unwrapGigQual(ty)) == .error_union_type;
 }
 
 pub fn isAggregateType(ip: *const InternPool, ty: Index) bool {
-    return switch (ip.indexToKey(ty)) {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty))) {
         .array_type, .vector_type, .tuple_type, .struct_type => true,
         else => false,
     };
 }
 
 pub fn errorUnionSet(ip: *const InternPool, ty: Index) Index {
-    return ip.indexToKey(ty).error_union_type.error_set_type;
+    return ip.indexToKey(ip.unwrapGigQual(ty)).error_union_type.error_set_type;
 }
 
 pub fn errorUnionPayload(ip: *const InternPool, ty: Index) Index {
-    return ip.indexToKey(ty).error_union_type.payload_type;
+    return ip.indexToKey(ip.unwrapGigQual(ty)).error_union_type.payload_type;
 }
 
 pub fn dump(ip: *const InternPool) void {
@@ -12324,6 +12325,7 @@ pub fn isFuncBody(ip: *const InternPool, func: Index) bool {
 }
 
 pub fn gigQualOf(ip: *const InternPool, ty: Index) Key.GigQualOrNone {
+    if (ty == .none) return .none;
     return switch (ty.unwrap(ip).getTag(ip)) {
         .type_gig_unique => .unique,
         .type_gig_frozen => .frozen,
@@ -12339,7 +12341,7 @@ pub fn gigQualOf(ip: *const InternPool, ty: Index) Key.GigQualOrNone {
 
 pub fn unwrapGigQual(ip: *const InternPool, ty: Index) Index {
     var cur = ty;
-    while (true) {
+    while (cur != .none) {
         switch (cur.unwrap(ip).getTag(ip)) {
             .type_gig_unique, .type_gig_frozen => {
                 cur = @fromBackingInt(@intCast(cur.unwrap(ip).getItem(ip).data));
@@ -12347,6 +12349,7 @@ pub fn unwrapGigQual(ip: *const InternPool, ty: Index) Index {
             else => return cur,
         }
     }
+    return .none;
 }
 
 pub fn unwrapGigVal(ip: *const InternPool, val: Index) Index {
@@ -12379,6 +12382,9 @@ pub fn getGigQualType(
                 ptr_info.gig_flags.is_frozen = true;
                 ptr_info.gig_flags.is_unique = false;
                 ptr_info.flags.is_const = true;
+                if (!ptr_info.gig_flags.is_raw and ZigType.fromInterned(ptr_info.child).containsPtrOrUniqueIP(ip)) {
+                    ptr_info.child = try ip.getGigQualType(gpa, io, tid, .frozen, ptr_info.child);
+                }
             },
         }
         return ip.get(gpa, io, tid, .{ .ptr_type = ptr_info });

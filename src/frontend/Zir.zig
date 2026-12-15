@@ -62,6 +62,33 @@ pub const ExtraIndex = enum(u32) {
     _,
 };
 
+/// Packed `region(...)` return-borrow provenance annotation on function signatures.
+/// Distinguishes direct parameter borrows (`region(a)`) from borrows copied out of a
+/// parameter's pointee (`region(a.*)`) and explicit empty `region()` (static-only).
+pub const ReturnRegionDeps = packed struct(u32) {
+    /// Bitmask of parameter indices (0..14) borrowed directly (`region(param)`).
+    direct: u15 = 0,
+    /// Bitmask of parameter indices (0..14) whose pointee's inner borrows are copied (`region(param.*)`).
+    deref: u15 = 0,
+    /// True whenever an explicit `region(...)` clause (including empty `region()`) is present.
+    is_explicit: bool = false,
+    _pad: u1 = 0,
+
+    pub const none: ReturnRegionDeps = .{};
+
+    pub fn hasAnnotation(self: ReturnRegionDeps) bool {
+        return self.is_explicit or self.direct != 0 or self.deref != 0;
+    }
+
+    pub fn toU32(self: ReturnRegionDeps) u32 {
+        return @bitCast(self);
+    }
+
+    pub fn fromU32(raw: u32) ReturnRegionDeps {
+        return @bitCast(raw);
+    }
+};
+
 fn ExtraData(comptime T: type) type {
     return struct { data: T, end: usize };
 }

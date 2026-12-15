@@ -43,9 +43,9 @@ pub fn isUnsafeFn(ty: Type, zcu: *const Zcu) bool {
     };
 }
 
-pub fn fnReturnRegionDeps(ty: Type, zcu: *const Zcu) u32 {
+pub fn fnReturnRegionDeps(ty: Type, zcu: *const Zcu) frontend.Zir.ReturnRegionDeps {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
+    const raw: u32 = switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .func_type => |f| f.return_region_deps,
         .ptr_type => |p| switch (ip.indexToKey(ip.unwrapGigQual(p.child))) {
             .func_type => |f| f.return_region_deps,
@@ -53,36 +53,73 @@ pub fn fnReturnRegionDeps(ty: Type, zcu: *const Zcu) u32 {
         },
         else => 0,
     };
+    return frontend.Zir.ReturnRegionDeps.fromU32(raw);
 }
 
-/// Returns true if `ty` is or transitively contains any pointer, slice, or `unique` value.
-/// Used to gate `@bitCast` behind `unsafe` for non-POD types.
-pub fn containsPtrOrUnique(ty: Type, zcu: *const Zcu) bool {
-    const ip = &zcu.intern_pool;
-    if (ty.isUnique(zcu)) return true;
-    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
+const VisitedTypes = struct {
+    buf: [32]InternPool.Index = undefined,
+    len: usize = 0,
+
+    fn enter(self: *VisitedTypes, idx: InternPool.Index) enum { ok, seen, overflow } {
+        for (self.buf[0..self.len]) |seen_idx| {
+            if (seen_idx == idx) return .seen;
+        }
+        if (self.len >= self.buf.len) return .overflow;
+        self.buf[self.len] = idx;
+        self.len += 1;
+        return .ok;
+    }
+};
+
+pub fn containsPtrOrUniqueIP(ty: Type, ip: *const InternPool) bool {
+    var visited: VisitedTypes = .{};
+    return containsPtrOrUniqueImpl(ty, ip, &visited);
+}
+
+fn containsPtrOrUniqueImpl(ty: Type, ip: *const InternPool, visited: *VisitedTypes) bool {
+    if (ty.toIntern() == .none) return false;
+    if (ip.gigQualOf(ty.toIntern()) == .unique) return true;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
         .ptr_type => true,
-        .opt_type => |child| Type.fromInterned(child).containsPtrOrUnique(zcu),
-        .error_union_type => |eu| Type.fromInterned(eu.payload_type).containsPtrOrUnique(zcu),
-        .array_type => |arr| Type.fromInterned(arr.child).containsPtrOrUnique(zcu),
-        .vector_type => |vec| Type.fromInterned(vec.child).containsPtrOrUnique(zcu),
+        .opt_type => |child| containsPtrOrUniqueImpl(.fromInterned(child), ip, visited),
+        .error_union_type => |eu| containsPtrOrUniqueImpl(.fromInterned(eu.payload_type), ip, visited),
+        .array_type => |arr| containsPtrOrUniqueImpl(.fromInterned(arr.child), ip, visited),
+        .vector_type => |vec| containsPtrOrUniqueImpl(.fromInterned(vec.child), ip, visited),
         .tuple_type => |tup| blk: {
             for (tup.types.get(ip)) |ft| {
-                if (Type.fromInterned(ft).containsPtrOrUnique(zcu)) break :blk true;
+                if (containsPtrOrUniqueImpl(.fromInterned(ft), ip, visited)) break :blk true;
             }
             break :blk false;
         },
         .struct_type => blk: {
-            const st = ip.loadStructType(ty.toIntern());
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const st = ip.loadStructType(base);
             for (st.field_types.get(ip)) |ft| {
-                if (Type.fromInterned(ft).containsPtrOrUnique(zcu)) break :blk true;
+                if (ft == .none) continue;
+                if (containsPtrOrUniqueImpl(.fromInterned(ft), ip, visited)) break :blk true;
             }
             break :blk false;
         },
         .union_type => blk: {
-            const un = ip.loadUnionType(ty.toIntern());
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const un = ip.loadUnionType(base);
             for (un.field_types.get(ip)) |ft| {
-                if (Type.fromInterned(ft).containsPtrOrUnique(zcu)) break :blk true;
+                if (ft == .none) continue;
+                if (containsPtrOrUniqueImpl(.fromInterned(ft), ip, visited)) break :blk true;
             }
             break :blk false;
         },
@@ -90,8 +127,15 @@ pub fn containsPtrOrUnique(ty: Type, zcu: *const Zcu) bool {
     };
 }
 
+/// Returns true if `ty` is or transitively contains any pointer, slice, or `unique` value.
+/// Used to gate `@bitCast` behind `unsafe` for non-POD types.
+pub fn containsPtrOrUnique(ty: Type, zcu: *const Zcu) bool {
+    return ty.containsPtrOrUniqueIP(&zcu.intern_pool);
+}
+
 /// Returns true if `ty` contains a `unique` qualifier anywhere in its structure (making it affine/move-only).
 pub fn isAffine(ty: Type, zcu: *const Zcu) bool {
+    if (ty.toIntern() == .none) return false;
     const ip = &zcu.intern_pool;
     if (ty.isUnique(zcu)) return true;
     if (ty.isFrozen(zcu)) return false;
@@ -108,6 +152,7 @@ pub fn isAffine(ty: Type, zcu: *const Zcu) bool {
         .struct_type => blk: {
             const st = ip.loadStructType(ty.toIntern());
             for (st.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
                 if (Type.fromInterned(ft).isAffine(zcu)) break :blk true;
             }
             break :blk false;
@@ -115,6 +160,7 @@ pub fn isAffine(ty: Type, zcu: *const Zcu) bool {
         .union_type => blk: {
             const un = ip.loadUnionType(ty.toIntern());
             for (un.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
                 if (Type.fromInterned(ft).isAffine(zcu)) break :blk true;
             }
             break :blk false;
@@ -125,6 +171,7 @@ pub fn isAffine(ty: Type, zcu: *const Zcu) bool {
 
 /// Returns true if `ty` contains any raw pointer (`*raw`/`[*]raw`), which is never safe to capture across `spawn`.
 pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
+    if (ty.toIntern() == .none) return false;
     const ip = &zcu.intern_pool;
     return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .ptr_type => |p| p.gig_flags.is_raw,
@@ -140,6 +187,7 @@ pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
         .struct_type => blk: {
             const st = ip.loadStructType(ty.toIntern());
             for (st.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
                 if (Type.fromInterned(ft).containsRawPtr(zcu)) break :blk true;
             }
             break :blk false;
@@ -147,6 +195,7 @@ pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
         .union_type => blk: {
             const un = ip.loadUnionType(ty.toIntern());
             for (un.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
                 if (Type.fromInterned(ft).containsRawPtr(zcu)) break :blk true;
             }
             break :blk false;
@@ -155,31 +204,273 @@ pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
     };
 }
 
-/// Returns true if `ty` is a borrowed reference/slice (or contains one) whose lifetime is tied to a region.
-pub fn containsBorrow(ty: Type, zcu: *const Zcu) bool {
+fn isFnOrVTablePtr(p: InternPool.Key.PtrType, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
-        .ptr_type => |p| !p.gig_flags.is_unique and !p.gig_flags.is_raw,
-        .opt_type => |child| Type.fromInterned(child).containsBorrow(zcu),
-        .error_union_type => |eu| Type.fromInterned(eu.payload_type).containsBorrow(zcu),
-        .array_type => |arr| Type.fromInterned(arr.child).containsBorrow(zcu),
+    const child_unwrapped = ip.unwrapGigQual(p.child);
+    if (child_unwrapped == .none) return false;
+    switch (ip.indexToKey(child_unwrapped)) {
+        .func_type => return true,
+        .struct_type => {
+            if (p.flags.size != .one) return false;
+            const st = ip.loadStructType(child_unwrapped);
+            const fields = st.field_types.get(ip);
+            if (fields.len == 0) return false;
+            for (fields) |ft| {
+                const uft = ip.unwrapGigQual(ft);
+                if (uft == .none) return false;
+                switch (ip.indexToKey(uft)) {
+                    .ptr_type => |fp| {
+                        const fpc = ip.unwrapGigQual(fp.child);
+                        if (fpc == .none or ip.indexToKey(fpc) != .func_type) return false;
+                    },
+                    else => return false,
+                }
+            }
+            return true;
+        },
+        else => return false,
+    }
+}
+
+/// Returns true if `ty` is a borrowed reference/slice (or transitively contains one, including
+/// behind container `*raw`/`[*]raw` storage pointers) whose lifetime is tied to a region or owner.
+pub fn containsBorrow(ty: Type, zcu: *const Zcu) bool {
+    var visited: VisitedTypes = .{};
+    return containsBorrowImpl(ty, zcu, &visited);
+}
+
+fn containsBorrowImpl(ty: Type, zcu: *const Zcu, visited: *VisitedTypes) bool {
+    if (ty.toIntern() == .none) return false;
+    const ip = &zcu.intern_pool;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| if (!p.gig_flags.is_unique and !p.gig_flags.is_raw)
+            true
+        else
+            containsBorrowImpl(.fromInterned(p.child), zcu, visited),
+        .opt_type => |child| containsBorrowImpl(.fromInterned(child), zcu, visited),
+        .error_union_type => |eu| containsBorrowImpl(.fromInterned(eu.payload_type), zcu, visited),
+        .array_type => |arr| containsBorrowImpl(.fromInterned(arr.child), zcu, visited),
         .tuple_type => |tup| blk: {
             for (tup.types.get(ip)) |ft| {
-                if (Type.fromInterned(ft).containsBorrow(zcu)) break :blk true;
+                if (containsBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
             }
             break :blk false;
         },
         .struct_type => blk: {
-            const st = ip.loadStructType(ty.toIntern());
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const st = ip.loadStructType(base);
             for (st.field_types.get(ip)) |ft| {
-                if (Type.fromInterned(ft).containsBorrow(zcu)) break :blk true;
+                if (ft == .none) continue;
+                if (containsBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
             }
             break :blk false;
         },
         .union_type => blk: {
-            const un = ip.loadUnionType(ty.toIntern());
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const un = ip.loadUnionType(base);
             for (un.field_types.get(ip)) |ft| {
-                if (Type.fromInterned(ft).containsBorrow(zcu)) break :blk true;
+                if (ft == .none) continue;
+                if (containsBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Returns true if `ty` is or transitively contains a borrowed data reference/slice (including
+/// slices/references stored behind container `*raw`/`[*]raw` pointers, while excluding static
+/// function pointers and pure function-pointer vtable references like `Allocator.vtable`).
+pub fn containsDataBorrow(ty: Type, zcu: *const Zcu) bool {
+    var visited: VisitedTypes = .{};
+    return containsDataBorrowImpl(ty, zcu, &visited);
+}
+
+fn containsDataBorrowImpl(ty: Type, zcu: *const Zcu, visited: *VisitedTypes) bool {
+    if (ty.toIntern() == .none) return false;
+    const ip = &zcu.intern_pool;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| if (!p.gig_flags.is_unique and !p.gig_flags.is_raw)
+            !isFnOrVTablePtr(p, zcu)
+        else
+            containsDataBorrowImpl(.fromInterned(p.child), zcu, visited),
+        .opt_type => |child| containsDataBorrowImpl(.fromInterned(child), zcu, visited),
+        .error_union_type => |eu| containsDataBorrowImpl(.fromInterned(eu.payload_type), zcu, visited),
+        .array_type => |arr| containsDataBorrowImpl(.fromInterned(arr.child), zcu, visited),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (containsDataBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const st = ip.loadStructType(base);
+            for (st.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (containsDataBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const un = ip.loadUnionType(base);
+            for (un.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (containsDataBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Returns true if `ty` is or contains a function pointer or pure function-pointer vtable reference.
+pub fn containsFnOrVTableBorrow(ty: Type, zcu: *const Zcu) bool {
+    var visited: VisitedTypes = .{};
+    return containsFnOrVTableBorrowImpl(ty, zcu, &visited);
+}
+
+fn containsFnOrVTableBorrowImpl(ty: Type, zcu: *const Zcu, visited: *VisitedTypes) bool {
+    if (ty.toIntern() == .none) return false;
+    const ip = &zcu.intern_pool;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| if (!p.gig_flags.is_unique and !p.gig_flags.is_raw)
+            isFnOrVTablePtr(p, zcu)
+        else
+            containsFnOrVTableBorrowImpl(.fromInterned(p.child), zcu, visited),
+        .opt_type => |child| containsFnOrVTableBorrowImpl(.fromInterned(child), zcu, visited),
+        .error_union_type => |eu| containsFnOrVTableBorrowImpl(.fromInterned(eu.payload_type), zcu, visited),
+        .array_type => |arr| containsFnOrVTableBorrowImpl(.fromInterned(arr.child), zcu, visited),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (containsFnOrVTableBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const st = ip.loadStructType(base);
+            for (st.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (containsFnOrVTableBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const un = ip.loadUnionType(base);
+            for (un.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (containsFnOrVTableBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Returns true if a non-moved value of type `ty` reaches unfrozen `*raw`/`[*]raw` state or
+/// unfrozen `unique` fields, making concurrent sharing across `spawn` unsafe unless `frozen`
+/// or explicitly marked thread-safe (`pub const is_thread_safe = true;`).
+pub fn hasUnfrozenInteriorRawOrUnique(ty: Type, zcu: *const Zcu) bool {
+    var visited: VisitedTypes = .{};
+    return hasUnfrozenInteriorRawOrUniqueImpl(ty, zcu, &visited);
+}
+
+fn hasUnfrozenInteriorRawOrUniqueImpl(ty: Type, zcu: *const Zcu, visited: *VisitedTypes) bool {
+    if (ty.toIntern() == .none) return false;
+    const ip = &zcu.intern_pool;
+    if (ty.isFrozen(zcu)) return false;
+    if (ty.isUnique(zcu)) return true;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| {
+            if (p.gig_flags.is_frozen) return false;
+            if (p.gig_flags.is_unique) return true;
+            if (p.gig_flags.is_raw) return !isFnOrVTablePtr(p, zcu);
+            if (isFnOrVTablePtr(p, zcu)) return false;
+            return hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(p.child), zcu, visited);
+        },
+        .opt_type => |child| hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(child), zcu, visited),
+        .error_union_type => |eu| hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(eu.payload_type), zcu, visited),
+        .array_type => |arr| hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(arr.child), zcu, visited),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const st = ip.loadStructType(base);
+            for (st.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const un = ip.loadUnionType(base);
+            for (un.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(ft), zcu, visited)) break :blk true;
             }
             break :blk false;
         },
@@ -1747,7 +2038,8 @@ pub fn scalarType(ty: Type, zcu: *const Zcu) Type {
 /// Asserts that the type is an optional, or a C pointer.
 /// For C pointers this returns the type unmodified.
 pub fn optionalChild(ty: Type, zcu: *const Zcu) Type {
-    switch (zcu.intern_pool.indexToKey(ty.toIntern())) {
+    const ip = &zcu.intern_pool;
+    switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .opt_type => |child| return .fromInterned(child),
         .ptr_type => |ptr_type| {
             assert(ptr_type.flags.size == .c);
@@ -1877,7 +2169,8 @@ pub fn backingIntMode(ty: Type, zcu: *const Zcu) InternPool.BackingTypeMode {
 
 /// Asserts that the type is an error union.
 pub fn errorUnionPayload(ty: Type, zcu: *const Zcu) Type {
-    return Type.fromInterned(zcu.intern_pool.indexToKey(ty.toIntern()).error_union_type.payload_type);
+    const ip = &zcu.intern_pool;
+    return Type.fromInterned(ip.indexToKey(ip.unwrapGigQual(ty.toIntern())).error_union_type.payload_type);
 }
 
 /// Asserts that the type is an error union.
@@ -3037,7 +3330,10 @@ pub fn elemPtrType(ptr_ty: Type, index: ?u64, pt: Zcu.PerThread) Allocator.Error
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const ptr_info = ip.indexToKey(ptr_ty.toIntern()).ptr_type;
-    const elem_ty: Type = switch (ptr_info.flags.size) {
+    const parent_frozen = ptr_info.gig_flags.is_frozen or
+        (ptr_info.flags.size == .one and ip.gigQualOf(ptr_info.child) == .frozen);
+    const ptr_stays_frozen = ptr_info.gig_flags.is_frozen or (parent_frozen and ptr_info.flags.is_const);
+    const raw_elem_ty: Type = switch (ptr_info.flags.size) {
         .slice, .many, .c => .fromInterned(ptr_info.child),
         // The array may carry a `unique`/`frozen` qualifier: elements are reached through it.
         .one => switch (ip.indexToKey(ip.unwrapGigQual(ptr_info.child))) {
@@ -3046,6 +3342,10 @@ pub fn elemPtrType(ptr_ty: Type, index: ?u64, pt: Zcu.PerThread) Allocator.Error
             else => unreachable,
         },
     };
+    const elem_ty: Type = if (parent_frozen and !ptr_info.gig_flags.is_raw and !raw_elem_ty.isFrozen(zcu) and raw_elem_ty.containsPtrOrUnique(zcu))
+        .fromInterned(try ip.getGigQualType(zcu.comp.gpa, zcu.comp.io, pt.tid, .frozen, raw_elem_ty.toIntern()))
+    else
+        raw_elem_ty;
     elem_ty.assertHasLayout(zcu);
     const elem_align: Alignment = switch (elem_ty.classify(zcu)) {
         .no_possible_value,
@@ -3074,7 +3374,7 @@ pub fn elemPtrType(ptr_ty: Type, index: ?u64, pt: Zcu.PerThread) Allocator.Error
         .child = elem_ty.toIntern(),
         .flags = .{
             .size = .one,
-            .is_const = ptr_info.flags.is_const,
+            .is_const = ptr_info.flags.is_const or ptr_stays_frozen,
             .is_volatile = ptr_info.flags.is_volatile,
             .is_allowzero = ptr_info.flags.is_allowzero and (index == null or index == 0),
             .address_space = ptr_info.flags.address_space,
@@ -3082,7 +3382,7 @@ pub fn elemPtrType(ptr_ty: Type, index: ?u64, pt: Zcu.PerThread) Allocator.Error
         },
         .gig_flags = .{
             .is_raw = ptr_info.gig_flags.is_raw,
-            .is_frozen = ptr_info.gig_flags.is_frozen,
+            .is_frozen = ptr_stays_frozen,
             .is_unique = false,
         },
     });
@@ -3103,16 +3403,25 @@ pub fn fieldPtrType(ptr_ty: Type, field_index: u32, pt: Zcu.PerThread) Allocator
     const aggregate_ty: Type = raw_child.unwrapGigQual(zcu);
 
     var field_ptr_info = ptr_info;
-    if (raw_child.isFrozen(zcu)) {
+    const parent_frozen = raw_child.isFrozen(zcu) or (ptr_info.gig_flags.is_frozen and !ptr_info.gig_flags.is_raw);
+    const ptr_stays_frozen = (ptr_info.gig_flags.is_frozen and !ptr_info.gig_flags.is_raw) or
+        (raw_child.isFrozen(zcu) and ptr_info.flags.is_const);
+    if (ptr_stays_frozen) {
         field_ptr_info.gig_flags.is_frozen = true;
+        field_ptr_info.gig_flags.is_unique = false;
         field_ptr_info.flags.is_const = true;
     }
 
-    field_ptr_info.child = if (aggregate_ty.isSlice(zcu)) switch (field_index) {
+    const raw_field_ty: InternPool.Index = if (aggregate_ty.isSlice(zcu)) switch (field_index) {
         Value.slice_ptr_index => aggregate_ty.slicePtrFieldType(zcu).toIntern(),
         Value.slice_len_index => .usize_type,
         else => unreachable,
     } else aggregate_ty.fieldType(field_index, zcu).toIntern();
+
+    field_ptr_info.child = if (parent_frozen and !Type.fromInterned(raw_field_ty).isFrozen(zcu) and Type.fromInterned(raw_field_ty).containsPtrOrUnique(zcu))
+        try ip.getGigQualType(zcu.comp.gpa, zcu.comp.io, pt.tid, .frozen, raw_field_ty)
+    else
+        raw_field_ty;
 
     field_ptr_info.flags.alignment = aggregate_ty.fieldPtrAlign(ptr_info.flags.alignment, field_index, zcu);
 

@@ -4696,10 +4696,11 @@ fn fnDeclInner(
     const is_unsafe_fn = fn_proto.unsafe_token != null;
     const return_region_deps: u32 = rrd: {
         const region_tok = fn_proto.region_token orelse break :rrd 0;
-        var mask: u32 = 0;
+        var deps: Zir.ReturnRegionDeps = .{ .is_explicit = true };
         var tok = region_tok + 2; // skip `region` and `(`
         while (tree.tokenTag(tok) != .r_paren) : (tok += 1) {
             if (tree.tokenTag(tok) != .identifier) continue;
+            const is_deref = tree.tokenTag(tok + 1) == .period_asterisk;
             const dep_name = try astgen.identAsString(tok);
             var matched = false;
             var pi: usize = 0;
@@ -4708,9 +4709,15 @@ fn fnDeclInner(
                 if (param.name_token) |pname_tok| {
                     const pname = try astgen.identAsString(pname_tok);
                     if (pname == dep_name) {
-                        const bit_idx = std.math.cast(u5, pi) orelse
-                            return astgen.failTok(tok, "region return annotations support the first 32 parameters", .{});
-                        mask |= @as(u32, 1) << bit_idx;
+                        if (pi >= 15) {
+                            return astgen.failTok(tok, "region return annotations support the first 15 parameters", .{});
+                        }
+                        const bit: u15 = @as(u15, 1) << @intCast(pi);
+                        if (is_deref) {
+                            deps.deref |= bit;
+                        } else {
+                            deps.direct |= bit;
+                        }
                         matched = true;
                         break;
                     }
@@ -4720,7 +4727,7 @@ fn fnDeclInner(
                 return astgen.failTok(tok, "unknown parameter '{s}' in return region annotation", .{tree.tokenSlice(tok)});
             }
         }
-        break :rrd mask;
+        break :rrd deps.toU32();
     };
 
     const func_inst = try decl_gz.addFunc(.{
@@ -6960,8 +6967,12 @@ fn whileExpr(
     then_scope.instructions_top = then_scope.instructions.items.len;
 
     const then_node = while_full.ast.then_expr;
+    var while_body_sub_scope = then_sub_scope;
     if (opt_payload_inst.unwrap()) |payload_inst| {
         try then_scope.instructions.append(astgen.gpa, payload_inst);
+        if (dbg_var_name != .empty) {
+            while_body_sub_scope = try captureDropScope(&then_scope, then_sub_scope, payload_inst.toRef(), payload_is_ref, then_node);
+        }
     }
     if (dbg_var_name != .empty) try then_scope.addDbgVar(.dbg_var_val, dbg_var_name, dbg_var_inst);
     try then_scope.instructions.append(astgen.gpa, continue_block);
@@ -6970,16 +6981,17 @@ fn whileExpr(
     // and there are no `continue` statements.
     // Tracking issue: https://github.com/ziglang/zig/issues/9185
     if (while_full.ast.cont_expr.unwrap()) |cont_expr| {
-        _ = try unusedResultExpr(&then_scope, then_sub_scope, cont_expr);
+        _ = try unusedResultExpr(&then_scope, while_body_sub_scope, cont_expr);
     }
 
+    continue_scope.parent = while_body_sub_scope;
     continue_scope.instructions_top = continue_scope.instructions.items.len;
     {
         try emitDbgNode(&continue_scope, then_node);
         const unused_result = try fullBodyExpr(&continue_scope, &continue_scope.base, .{ .rl = .none }, then_node, .allow_branch_hint);
         _ = try addEnsureResult(&continue_scope, unused_result, then_node);
     }
-    try checkUsed(parent_gz, &then_scope.base, then_sub_scope);
+    try checkUsed(parent_gz, &then_scope.base, while_body_sub_scope);
     const break_tag: Zir.Inst.Tag = if (is_inline) .break_inline else .@"break";
     if (!continue_scope.endsWithNoReturn()) {
         astgen.advanceSourceCursor(tree.tokenStart(tree.lastToken(then_node)));
@@ -6998,6 +7010,9 @@ fn whileExpr(
         _ = try continue_scope.addBreak(break_tag, continue_block, .void_value);
     }
     try continue_scope.setBlockBody(continue_block);
+    if (!then_scope.endsWithNoReturn()) {
+        try genDefers(&then_scope, &then_scope.base, while_body_sub_scope, .normal_only);
+    }
     if (!then_scope.is_comptime) {
         const cont_node = while_full.ast.cont_expr.unwrap() orelse then_node;
         _ = try then_scope.addRestoreErrRetIndex(.{ .block = cond_block }, .always, cont_node);
@@ -8122,15 +8137,27 @@ fn switchExpr(
                 _ = try scratch_scope.addSaveErrRetIndex(.always);
             }
             const target_expr_node = case.ast.target_expr;
-            const case_result = try fullBodyExpr(&scratch_scope, prong_body_scope, block_scope.break_result_info, target_expr_node, .allow_branch_hint);
+            const active_prong_scope = if (capture == .by_val and !is_err_switch and dbg_var_payload_name != .empty)
+                try captureDropScope(&scratch_scope, prong_body_scope, payload_capture_inst.toRef(), false, target_expr_node)
+            else
+                prong_body_scope;
+            const case_result = try fullBodyExpr(&scratch_scope, active_prong_scope, block_scope.break_result_info, target_expr_node, .allow_branch_hint);
             if (needs_non_err_handling) {
                 // If we would check `scratch_scope` here, we would get a false
                 // positive, that being the switch operand itself!
-                try checkUsed(parent_gz, &err_capture_scope.base, prong_body_scope);
+                try checkUsed(parent_gz, &err_capture_scope.base, active_prong_scope);
             } else {
-                try checkUsed(parent_gz, &scratch_scope.base, prong_body_scope);
+                try checkUsed(parent_gz, &scratch_scope.base, active_prong_scope);
             }
             if (!scratch_scope.endsWithNoReturn()) {
+                const moved_case_result = if (block_scope.break_result_info.rl == .ptr or active_prong_scope == prong_body_scope)
+                    case_result
+                else
+                    try moveIfBindingIdent(&scratch_scope, case_result, target_expr_node);
+                if (active_prong_scope != prong_body_scope) {
+                    const outer_defer_scope = if (needs_non_err_handling) &err_capture_scope.base else &scratch_scope.base;
+                    try genDefers(&scratch_scope, outer_defer_scope, active_prong_scope, .normal_only);
+                }
                 // As our last action before the break, "pop" the error trace if needed
                 if (do_err_trace) {
                     try restoreErrRetIndex(
@@ -8138,10 +8165,10 @@ fn switchExpr(
                         .{ .block = switch_block },
                         block_scope.break_result_info,
                         target_expr_node,
-                        case_result,
+                        moved_case_result,
                     );
                 }
-                _ = try scratch_scope.addBreakWithSrcNode(.@"break", switch_block, case_result, target_expr_node);
+                _ = try scratch_scope.addBreakWithSrcNode(.@"break", switch_block, moved_case_result, target_expr_node);
             }
 
             const body_slice = scratch_scope.instructionsSlice();

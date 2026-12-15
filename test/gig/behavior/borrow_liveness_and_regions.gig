@@ -1,0 +1,102 @@
+// EXPECT-STDOUT: borrow-liveness-ok
+const std = @import("std");
+
+const L = struct {
+    n: usize,
+
+    pub const It = struct {
+        list: &L,
+        i: usize,
+    };
+
+    pub fn iter(self: &L) It {
+        return .{ .list = self, .i = 0 };
+    }
+
+    pub fn bump(l: unique L) unique L {
+        const n = l.n + 1;
+        return with(move l, .{ .n = n });
+    }
+};
+
+fn pickFirst(a: []u8, b: []u8) region(a) []u8 {
+    _ = b;
+    return a;
+}
+
+fn readFirst(s: []u8) u8 {
+    return s[0];
+}
+
+const IntMap = std.HashMap(u32, u32);
+
+fn fillAssume(map: unique IntMap, n: u32) !unique IntMap {
+    if (n == 0) return map;
+    const next = map.putAssumeCapacity(n, n + 10);
+    tail return fillAssume(move next, n - 1);
+}
+
+fn lookupThenPut(map: unique IntMap, k: u32) !unique IntMap {
+    if (map.getEntry(k)) |e| {
+        const bonus = e.value;
+        return map.put(k, bonus + 1) catch |err| {
+            return err;
+        };
+    }
+    return map.put(k, 1);
+}
+
+pub fn main() !void {
+    const alloc = std.heap.page_allocator;
+
+    // 1. NLL: `buf.asSlice()` used, then `buf` freed later in the same block.
+    const buf = try alloc.alloc(u8, 4, 7);
+    const s = buf.asSlice();
+    std.debug.assert(s[0] == 7);
+    std.debug.assert(s.len == 4);
+    alloc.free(u8, move buf);
+
+    // 2. NLL: struct-wrapped borrow (`It{ .list = &l }`) dies at last use, allowing `l.bump()`.
+    const l: unique L = .{ .n = 41 };
+    const it = l.iter();
+    const seen = it.list.n;
+    const l2 = l.bump();
+    std.debug.assert(seen == 41);
+    std.debug.assert(l2.n == 42);
+
+    // 3. Explicit `region(a)` return annotation: freeing `buf_b` while returned slice from `buf_a` is live is valid!
+    const buf_a = try alloc.alloc(u8, 3, 11);
+    const buf_b = try alloc.alloc(u8, 3, 22);
+    const chosen = pickFirst(buf_a.asSlice(), buf_b.asSlice());
+    alloc.free(u8, move buf_b);
+    std.debug.assert(chosen[0] == 11);
+    alloc.free(u8, move buf_a);
+
+    // 4. `containers.md` Findings #3 & #4: copying `Allocator`, `!unique IntMap` drop liveness, and `catch` error branch!
+    const map0 = try IntMap.init(alloc).ensureTotalCapacity(8);
+    const copied_alloc = map0.table.alloc;
+    const initial_cap = map0.capacity();
+    const map1 = try fillAssume(move map0, 4);
+    try std.testing.expectEqual(initial_cap, map1.capacity());
+    const map2 = try lookupThenPut(move map1, 2);
+    std.debug.assert(map2.get(2).? == 13);
+    map2.deinit();
+    const check_buf = try copied_alloc.alloc(u8, 2, 5);
+    copied_alloc.free(u8, move check_buf);
+
+    // 5. `scope` + `spawn` borrowing `buf_conc.asSlice()`, then freeing `buf_conc` after `scope` drains!
+    const buf_conc = try alloc.alloc(u8, 4, 9);
+    const sum: u8 = blk: {
+        scope {
+            const t1 = spawn readFirst(buf_conc.asSlice());
+            const t2 = spawn readFirst(buf_conc.asSlice());
+            const r1 = join t1;
+            const r2 = join t2;
+            break :blk r1 + r2;
+        }
+    };
+    std.debug.assert(sum == 18);
+    alloc.free(u8, move buf_conc);
+
+    std.debug.writeStdout("borrow-liveness-ok\n");
+}

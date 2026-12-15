@@ -79,20 +79,20 @@ pub fn MemoryPool(comptime Item: type) type {
         }
 
         /// A cell holding `value`.
-        pub fn create(self: &Self, value: Item) mem.Allocator.Error!unique mem.OwnedBox(Item) {
+        pub fn create(self: &Self, value: Item) region(self, value) mem.Allocator.Error!unique mem.OwnedBox(Item) {
             return unsafe blk: {
                 const st = self.state;
                 if (st.free_list) |node| {
                     st.free_list = node.next;
                     const item: *raw Item = @ptrCast(@alignCast(node));
                     item.* = value;
-                    break :blk .{ .ptr = item };
+                    break :blk .{ .ptr = item, ._alloc_marker = .{} };
                 }
                 const a = Arena.stateAllocator(st.arena);
                 const bytes = try a.vtable.allocBytes(a.ptr, item_size, item_align);
                 const item: *raw Item = @ptrCast(@alignCast(bytes));
                 item.* = value;
-                break :blk .{ .ptr = item };
+                break :blk .{ .ptr = item, ._alloc_marker = .{} };
             };
         }
 
@@ -107,12 +107,13 @@ pub fn MemoryPool(comptime Item: type) type {
         }
 
         /// Forgets every cell (outstanding boxes become invalid) and keeps the memory for reuse.
-        pub fn reset(self: &Self) void {
+        pub fn reset(self: unique Self) unique Self {
             unsafe {
                 const st = self.state;
                 Arena.resetState(st.arena, .retain_capacity);
                 st.free_list = null;
             }
+            return move self;
         }
     };
 }
@@ -157,10 +158,10 @@ test "MemoryPool: reset keeps the memory usable" {
     const pool = try Pool.init(std.heap.page_allocator);
     const a = try pool.create(7);
     _ = a.get();
-    pool.reset();
-    const b = try pool.create(9);
+    const pool2 = pool.reset();
+    const b = try pool2.create(9);
     try std.testing.expectEqual(@as(u32, 9), b.get());
-    pool.destroy(move b);
+    pool2.destroy(move b);
 }
 
 test "MemoryPool: large struct items and many cells" {

@@ -83,6 +83,214 @@ const Lowerer = struct {
         return f;
     }
 
+    fn appendAirInst(l: *Lowerer, inst: Air.Inst) Allocator.Error!Air.Inst.Index {
+        const idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+        try l.sema.air_instructions.append(l.gpa, inst);
+        return idx;
+    }
+
+    fn typeNeedsRuntimeDrop(l: *const Lowerer, ty: Type) bool {
+        const zcu = l.pt.zcu;
+        const ip = &zcu.intern_pool;
+        if (!ty.isAffine(zcu)) return false;
+        const base = ty.unwrapGigQual(zcu);
+        if (l.sema.gig_deinit_fns.contains(base.toIntern())) return true;
+        return switch (base.zigTypeTag(zcu)) {
+            .optional => l.typeNeedsRuntimeDrop(base.optionalChild(zcu)),
+            .error_union => l.typeNeedsRuntimeDrop(base.errorUnionPayload(zcu)),
+            .array => base.arrayLen(zcu) > 0 and l.typeNeedsRuntimeDrop(base.childType(zcu)),
+            .@"struct" => blk: {
+                for (0..base.structFieldCount(zcu)) |fi| {
+                    if (l.typeNeedsRuntimeDrop(base.fieldType(fi, zcu))) break :blk true;
+                }
+                break :blk false;
+            },
+            .@"union" => blk: {
+                if (base.unionTagType(zcu) == null) break :blk false;
+                const uo = zcu.typeToUnion(base).?;
+                for (uo.field_types.get(ip)) |ft| {
+                    if (l.typeNeedsRuntimeDrop(.fromInterned(ft))) break :blk true;
+                }
+                break :blk false;
+            },
+            else => false,
+        };
+    }
+
+    fn emitGuardedSubBody(
+        l: *Lowerer,
+        out_insts: *std.ArrayListUnmanaged(Air.Inst.Index),
+        cond_ref: Air.Inst.Ref,
+        then_body: []const Air.Inst.Index,
+    ) Allocator.Error!void {
+        const blk_idx = try l.appendAirInst(.{ .tag = .block, .data = undefined });
+        try out_insts.append(l.gpa, blk_idx);
+        const then_br = try l.appendAirInst(.{
+            .tag = .br,
+            .data = .{ .br = .{ .block_inst = blk_idx, .operand = .void_value } },
+        });
+        const else_br = try l.appendAirInst(.{
+            .tag = .br,
+            .data = .{ .br = .{ .block_inst = blk_idx, .operand = .void_value } },
+        });
+        try l.sema.air_extra.ensureUnusedCapacity(
+            l.gpa,
+            @typeInfo(Air.CondBr).@"struct".field_names.len + then_body.len + 2 +
+                @typeInfo(Air.Block).@"struct".field_names.len + 1,
+        );
+        const cb_payload = l.sema.addExtraAssumeCapacity(Air.CondBr{
+            .then_body_len = @intCast(then_body.len + 1),
+            .else_body_len = 1,
+            .branch_hints = .{},
+        });
+        for (then_body) |ti| l.sema.air_extra.appendAssumeCapacity(@backingInt(ti));
+        l.sema.air_extra.appendAssumeCapacity(@backingInt(then_br));
+        l.sema.air_extra.appendAssumeCapacity(@backingInt(else_br));
+        const cb_idx = try l.appendAirInst(.{
+            .tag = .cond_br,
+            .data = .{ .pl_op = .{ .operand = cond_ref, .payload = cb_payload } },
+        });
+        const blk_payload = l.sema.addExtraAssumeCapacity(Air.Block{ .body_len = 1 });
+        l.sema.air_extra.appendAssumeCapacity(@backingInt(cb_idx));
+        l.sema.air_instructions.set(@backingInt(blk_idx), .{
+            .tag = .block,
+            .data = .{ .ty_pl = .{ .ty = .void, .payload = blk_payload } },
+        });
+    }
+
+    fn emitDropOfValue(
+        l: *Lowerer,
+        out_insts: *std.ArrayListUnmanaged(Air.Inst.Index),
+        val_ref: Air.Inst.Ref,
+        val_ty: Type,
+        explicit_deinit: Air.Inst.Ref,
+    ) Sema.CompileError!void {
+        const zcu = l.pt.zcu;
+        const ip = &zcu.intern_pool;
+        if (!val_ty.isAffine(zcu)) return;
+        const base = val_ty.unwrapGigQual(zcu);
+
+        const direct_fn: Air.Inst.Ref = if (explicit_deinit != .none)
+            explicit_deinit
+        else
+            (l.sema.gig_deinit_fns.get(base.toIntern()) orelse .none);
+
+        if (direct_fn != .none) {
+            try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Call).@"struct".field_names.len + 1);
+            const call_payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = 1 });
+            l.sema.air_extra.appendAssumeCapacity(@backingInt(val_ref));
+            const call_idx = try l.appendAirInst(.{
+                .tag = .call,
+                .data = .{ .pl_op = .{ .operand = direct_fn, .payload = call_payload } },
+            });
+            try out_insts.append(l.gpa, call_idx);
+            return;
+        }
+
+        switch (base.zigTypeTag(zcu)) {
+            .optional => {
+                const child_ty = base.optionalChild(zcu);
+                if (!l.typeNeedsRuntimeDrop(child_ty)) return;
+                const is_nn = try l.appendAirInst(.{ .tag = .is_non_null, .data = .{ .un_op = val_ref } });
+                try out_insts.append(l.gpa, is_nn);
+                var then_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                defer then_insts.deinit(l.gpa);
+                const pl_idx = try l.appendAirInst(.{
+                    .tag = .optional_payload,
+                    .data = .{ .ty_op = .{ .ty = child_ty, .operand = val_ref } },
+                });
+                try then_insts.append(l.gpa, pl_idx);
+                try l.emitDropOfValue(&then_insts, pl_idx.toRef(), child_ty, .none);
+                try l.emitGuardedSubBody(out_insts, is_nn.toRef(), then_insts.items);
+            },
+            .error_union => {
+                const pl_ty = base.errorUnionPayload(zcu);
+                if (!l.typeNeedsRuntimeDrop(pl_ty)) return;
+                const is_ok = try l.appendAirInst(.{ .tag = .is_non_err, .data = .{ .un_op = val_ref } });
+                try out_insts.append(l.gpa, is_ok);
+                var then_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                defer then_insts.deinit(l.gpa);
+                const pl_idx = try l.appendAirInst(.{
+                    .tag = .unwrap_errunion_payload,
+                    .data = .{ .ty_op = .{ .ty = pl_ty, .operand = val_ref } },
+                });
+                try then_insts.append(l.gpa, pl_idx);
+                try l.emitDropOfValue(&then_insts, pl_idx.toRef(), pl_ty, .none);
+                try l.emitGuardedSubBody(out_insts, is_ok.toRef(), then_insts.items);
+            },
+            .array => {
+                const elem_ty = base.childType(zcu);
+                const len = base.arrayLen(zcu);
+                if (len == 0 or !l.typeNeedsRuntimeDrop(elem_ty)) return;
+                var i: u64 = len;
+                while (i > 0) {
+                    i -= 1;
+                    const idx_ref = Air.internedToRef((try l.pt.intValue(.usize, i)).toIntern());
+                    const elem_idx = try l.appendAirInst(.{
+                        .tag = .array_elem_val,
+                        .data = .{ .bin_op = .{ .lhs = val_ref, .rhs = idx_ref } },
+                    });
+                    try out_insts.append(l.gpa, elem_idx);
+                    try l.emitDropOfValue(out_insts, elem_idx.toRef(), elem_ty, .none);
+                }
+            },
+            .@"struct" => {
+                var fi: usize = base.structFieldCount(zcu);
+                while (fi > 0) {
+                    fi -= 1;
+                    const fty = base.fieldType(fi, zcu);
+                    if (!l.typeNeedsRuntimeDrop(fty)) continue;
+                    try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.StructField).@"struct".field_names.len);
+                    const sf_payload = l.sema.addExtraAssumeCapacity(Air.StructField{
+                        .struct_operand = val_ref,
+                        .field_index = @intCast(fi),
+                    });
+                    const fv_idx = try l.appendAirInst(.{
+                        .tag = .agg_field_val,
+                        .data = .{ .ty_pl = .{ .ty = fty, .payload = sf_payload } },
+                    });
+                    try out_insts.append(l.gpa, fv_idx);
+                    try l.emitDropOfValue(out_insts, fv_idx.toRef(), fty, .none);
+                }
+            },
+            .@"union" => {
+                const tag_ty = base.unionTagType(zcu) orelse return;
+                const uo = zcu.typeToUnion(base).?;
+                const ftypes = uo.field_types.get(ip);
+                const tag_idx = try l.appendAirInst(.{
+                    .tag = .get_union_tag,
+                    .data = .{ .ty_op = .{ .ty = tag_ty, .operand = val_ref } },
+                });
+                try out_insts.append(l.gpa, tag_idx);
+                for (ftypes, 0..) |ft_ip, fi| {
+                    const fty: Type = .fromInterned(ft_ip);
+                    if (!l.typeNeedsRuntimeDrop(fty)) continue;
+                    const want_tag = try l.pt.enumValueFieldIndex(tag_ty, @intCast(fi));
+                    const eq_idx = try l.appendAirInst(.{
+                        .tag = .cmp_eq,
+                        .data = .{ .bin_op = .{ .lhs = tag_idx.toRef(), .rhs = .fromValue(want_tag) } },
+                    });
+                    try out_insts.append(l.gpa, eq_idx);
+                    var then_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                    defer then_insts.deinit(l.gpa);
+                    try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.StructField).@"struct".field_names.len);
+                    const sf_payload = l.sema.addExtraAssumeCapacity(Air.StructField{
+                        .struct_operand = val_ref,
+                        .field_index = @intCast(fi),
+                    });
+                    const fv_idx = try l.appendAirInst(.{
+                        .tag = .agg_field_val,
+                        .data = .{ .ty_pl = .{ .ty = fty, .payload = sf_payload } },
+                    });
+                    try then_insts.append(l.gpa, fv_idx);
+                    try l.emitDropOfValue(&then_insts, fv_idx.toRef(), fty, .none);
+                    try l.emitGuardedSubBody(out_insts, eq_idx.toRef(), then_insts.items);
+                }
+            },
+            else => {},
+        }
+    }
+
     fn remapRef(l: *const Lowerer, ref: Air.Inst.Ref) Air.Inst.Ref {
         var cur = ref;
         var steps: usize = 0;
@@ -157,7 +365,8 @@ const Lowerer = struct {
 
                 .gig_drop => {
                     // The checker erased every marker whose value was already moved and rejected every
-                    // `must_consume` value that is still live; what is left is a real destructor call.
+                    // `must_consume` value that is still live; what is left is a real destructor call
+                    // (direct `deinit_fn` or composite optional/error-union/array/union drop).
                     const air_view: Air = .{
                         .instructions = l.sema.air_instructions.slice(),
                         .extra = l.sema.air_extra,
@@ -165,52 +374,44 @@ const Lowerer = struct {
                     const drop = air_view.extraData(Air.GigDrop, data.pl_op.payload).data;
                     if (drop.kind == Air.GigDrop.must_consume) continue;
                     const operand = l.remapRef(data.pl_op.operand);
+                    const val_ty = if (drop.operand_is_ptr != 0)
+                        air_view.typeOf(operand, ip).childType(zcu)
+                    else
+                        air_view.typeOf(operand, ip);
+
                     if (drop.kind == Air.GigDrop.conditional) {
                         // The value may or may not have been moved: its flag says. The slot becomes
-                        //   B: { moved = load flag; flag = false; if (moved) {} else { deinit(value) } }
+                        //   B: { moved = load flag; flag = false; if (moved) {} else { drop(value) } }
                         const flag = l.flag_allocs[drop.flag].toRef();
-                        try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Call).@"struct".field_names.len + @typeInfo(Air.CondBr).@"struct".field_names.len + @typeInfo(Air.Block).@"struct".field_names.len + 12);
-                        const ld_flag: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
-                        try l.sema.air_instructions.append(l.gpa, .{ .tag = .load, .data = .{ .ty_op = .{ .ty = .bool, .operand = flag } } });
-                        const reset: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
-                        try l.sema.air_instructions.append(l.gpa, .{ .tag = .store, .data = .{ .bin_op = .{ .lhs = flag, .rhs = .bool_false } } });
-                        const then_br: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
-                        try l.sema.air_instructions.append(l.gpa, .{ .tag = .br, .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } } });
+                        const ld_flag = try l.appendAirInst(.{ .tag = .load, .data = .{ .ty_op = .{ .ty = .bool, .operand = flag } } });
+                        const reset = try l.appendAirInst(.{ .tag = .store, .data = .{ .bin_op = .{ .lhs = flag, .rhs = .bool_false } } });
+                        const then_br = try l.appendAirInst(.{ .tag = .br, .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } } });
 
-                        var else_insts: [3]Air.Inst.Index = undefined;
-                        var else_len: u32 = 0;
-                        var call_arg = operand;
+                        var else_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                        defer else_insts.deinit(l.gpa);
+                        var drop_val = operand;
                         if (drop.operand_is_ptr != 0) {
-                            const val_ty = air_view.typeOf(operand, ip).childType(zcu);
-                            const ld_val: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
-                            try l.sema.air_instructions.append(l.gpa, .{ .tag = .load, .data = .{ .ty_op = .{ .ty = val_ty, .operand = operand } } });
-                            else_insts[else_len] = ld_val;
-                            else_len += 1;
-                            call_arg = ld_val.toRef();
+                            const ld_val = try l.appendAirInst(.{ .tag = .load, .data = .{ .ty_op = .{ .ty = val_ty, .operand = operand } } });
+                            try else_insts.append(l.gpa, ld_val);
+                            drop_val = ld_val.toRef();
                         }
-                        const call_payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = 1 });
-                        l.sema.air_extra.appendAssumeCapacity(@backingInt(call_arg));
-                        const call_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
-                        try l.sema.air_instructions.append(l.gpa, .{
-                            .tag = .call,
-                            .data = .{ .pl_op = .{ .operand = drop.deinit_fn, .payload = call_payload } },
-                        });
-                        else_insts[else_len] = call_idx;
-                        else_len += 1;
-                        const else_br: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
-                        try l.sema.air_instructions.append(l.gpa, .{ .tag = .br, .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } } });
-                        else_insts[else_len] = else_br;
-                        else_len += 1;
+                        try l.emitDropOfValue(&else_insts, drop_val, val_ty, drop.deinit_fn);
+                        const else_br = try l.appendAirInst(.{ .tag = .br, .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } } });
+                        try else_insts.append(l.gpa, else_br);
 
+                        try l.sema.air_extra.ensureUnusedCapacity(
+                            l.gpa,
+                            @typeInfo(Air.CondBr).@"struct".field_names.len + 1 + else_insts.items.len +
+                                @typeInfo(Air.Block).@"struct".field_names.len + 3,
+                        );
                         const cb_payload = l.sema.addExtraAssumeCapacity(Air.CondBr{
                             .then_body_len = 1,
-                            .else_body_len = else_len,
+                            .else_body_len = @intCast(else_insts.items.len),
                             .branch_hints = .{},
                         });
                         l.sema.air_extra.appendAssumeCapacity(@backingInt(then_br));
-                        for (else_insts[0..else_len]) |ei| l.sema.air_extra.appendAssumeCapacity(@backingInt(ei));
-                        const cond_br: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
-                        try l.sema.air_instructions.append(l.gpa, .{
+                        for (else_insts.items) |ei| l.sema.air_extra.appendAssumeCapacity(@backingInt(ei));
+                        const cond_br = try l.appendAirInst(.{
                             .tag = .cond_br,
                             .data = .{ .pl_op = .{ .operand = ld_flag.toRef(), .payload = cb_payload } },
                         });
@@ -225,8 +426,9 @@ const Lowerer = struct {
                         kept.appendAssumeCapacity(inst);
                         continue;
                     }
-                    try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Call).@"struct".field_names.len + @typeInfo(Air.Block).@"struct".field_names.len + 4);
-                    if (drop.operand_is_ptr == 0) {
+
+                    if (drop.operand_is_ptr == 0 and drop.deinit_fn != .none) {
+                        try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Call).@"struct".field_names.len + 1);
                         const call_payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = 1 });
                         l.sema.air_extra.appendAssumeCapacity(@backingInt(operand));
                         l.sema.air_instructions.set(@backingInt(inst), .{
@@ -234,29 +436,26 @@ const Lowerer = struct {
                             .data = .{ .pl_op = .{ .operand = drop.deinit_fn, .payload = call_payload } },
                         });
                     } else {
-                        // The binding lives in an `alloc`: `{ load; deinit(loaded); br }` in this slot.
-                        const val_ty = air_view.typeOf(operand, ip).childType(zcu);
-                        const load_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
-                        try l.sema.air_instructions.append(l.gpa, .{
-                            .tag = .load,
-                            .data = .{ .ty_op = .{ .ty = val_ty, .operand = operand } },
-                        });
-                        const call_payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = 1 });
-                        l.sema.air_extra.appendAssumeCapacity(@backingInt(load_idx.toRef()));
-                        const call_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
-                        try l.sema.air_instructions.append(l.gpa, .{
-                            .tag = .call,
-                            .data = .{ .pl_op = .{ .operand = drop.deinit_fn, .payload = call_payload } },
-                        });
-                        const br_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
-                        try l.sema.air_instructions.append(l.gpa, .{
+                        var body_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                        defer body_insts.deinit(l.gpa);
+                        var drop_val = operand;
+                        if (drop.operand_is_ptr != 0) {
+                            const load_idx = try l.appendAirInst(.{
+                                .tag = .load,
+                                .data = .{ .ty_op = .{ .ty = val_ty, .operand = operand } },
+                            });
+                            try body_insts.append(l.gpa, load_idx);
+                            drop_val = load_idx.toRef();
+                        }
+                        try l.emitDropOfValue(&body_insts, drop_val, val_ty, drop.deinit_fn);
+                        const br_idx = try l.appendAirInst(.{
                             .tag = .br,
                             .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } },
                         });
-                        const blk_payload = l.sema.addExtraAssumeCapacity(Air.Block{ .body_len = 3 });
-                        l.sema.air_extra.appendAssumeCapacity(@backingInt(load_idx));
-                        l.sema.air_extra.appendAssumeCapacity(@backingInt(call_idx));
-                        l.sema.air_extra.appendAssumeCapacity(@backingInt(br_idx));
+                        try body_insts.append(l.gpa, br_idx);
+                        try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Block).@"struct".field_names.len + body_insts.items.len);
+                        const blk_payload = l.sema.addExtraAssumeCapacity(Air.Block{ .body_len = @intCast(body_insts.items.len) });
+                        for (body_insts.items) |bi| l.sema.air_extra.appendAssumeCapacity(@backingInt(bi));
                         l.sema.air_instructions.set(@backingInt(inst), .{
                             .tag = .block,
                             .data = .{ .ty_pl = .{ .ty = .void, .payload = blk_payload } },
