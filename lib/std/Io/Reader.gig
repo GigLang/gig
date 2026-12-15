@@ -715,6 +715,19 @@ fn streamDelimFrom(r: &Reader, w: &Writer, delimiter: u8, done: usize, ending_ok
 
 pub const LimitedAllocError = Allocator.Error || ShortError || error{StreamTooLong};
 
+/// Everything up to the end of the stream in a new block that `allocator` provides, which the caller
+/// releases with `allocator.free(u8, move bytes)`. `error.StreamTooLong` if there is more than `limit` bytes.
+pub fn allocRemaining(r: &Reader, allocator: Allocator, limit: usize) LimitedAllocError!unique std.mem.OwnedSlice(u8) {
+    const sink = try Writer.Allocating.init(allocator);
+    const w = sink.writer();
+    const all = r.streamRemaining(&w) catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    if (all > limit) return error.StreamTooLong;
+    return try sink.toOwnedSlice();
+}
+
 pub const ReadAllocError = Error || Allocator.Error;
 
 fn copyChunks(r: &Reader, out: unique std.mem.OwnedSlice(u8), at: usize, len: usize) Error!unique std.mem.OwnedSlice(u8) {
@@ -1074,4 +1087,17 @@ test "Fd reports a delimiter that is too far away" {
     unsafe {
         _ = sysClose(read_end);
     }
+}
+
+test "allocRemaining" {
+    const src = Fixed.init("hello world");
+    const r = src.reader();
+    r.toss(6);
+    const rest = try r.allocRemaining(testing.allocator, 100);
+    try testing.expectEqualStrings("world", rest.asSlice());
+    testing.allocator.free(u8, move rest);
+
+    const src2 = Fixed.init("hello world");
+    const r2 = src2.reader();
+    try testing.expectError(error.StreamTooLong, r2.allocRemaining(testing.allocator, 5));
 }

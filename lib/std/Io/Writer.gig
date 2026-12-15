@@ -1962,3 +1962,40 @@ test "vector" {
     try testing.expectFmt("{ 1000, 2000, 3000, 4000 }", "{}", .{vu64});
     try testing.expectFmt("{ 3e8, 7d0, bb8, fa0 }", "{x}", .{vu64});
 }
+
+/// The recipe for a custom sink: a struct that owns the state, a vtable, and a `writer` that names the state by
+/// its address. This one counts lines.
+const LineCounter = struct {
+    lines: usize,
+
+    fn init() LineCounter {
+        return .{ .lines = 0 };
+    }
+
+    fn writer(self: &LineCounter) Writer {
+        const ctx = unsafe blk: {
+            break :blk @intFromPtr(self);
+        };
+        return Writer.init(ctx, &vtable);
+    }
+
+    const vtable: VTable = .{ .write = &countWrite, .flush = &noopFlush };
+
+    fn countWrite(ctx: usize, bytes: []u8) Error!usize {
+        unsafe {
+            const self: *raw LineCounter = @ptrFromInt(ctx);
+            for (bytes) |b| {
+                if (b == '\n') self.lines = self.lines + 1;
+            }
+        }
+        return bytes.len;
+    }
+};
+
+test "a custom sink" {
+    const counter = LineCounter.init();
+    const w = counter.writer();
+    try w.print("one\ntwo\n{s}\n", .{"three"});
+    try w.writeAll("no newline");
+    try testing.expectEqual(@as(usize, 3), counter.lines);
+}
