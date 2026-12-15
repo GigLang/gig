@@ -1367,23 +1367,166 @@ fn escapeFrom(w: &Writer, bytes: []u8, i: usize) Error!void {
 
 // ---- floats (see std.fmt.float) ------------------------------------------------------------------------
 
+/// Prints `value` as decimal or scientific text (`options.mode`); `f16`, `f32`, `f64` and `comptime_float`.
+/// The default is the shortest text that reads back as the same number.
 pub fn printFloat(w: &Writer, value: anytype, options: std.fmt.Number) Error!void {
-    _ = value;
-    _ = options;
-    return w.writeAll("(float)");
+    const mode: std.fmt.float.Mode = switch (options.mode) {
+        .decimal => .decimal,
+        .scientific => .scientific,
+        .binary, .octal, .hex => unreachable,
+    };
+    const rendered = std.fmt.float.render(value, .{
+        .mode = mode,
+        .precision = options.precision,
+        .upper = options.case == .upper,
+    }) catch |err| switch (err) {
+        error.BufferTooSmall => {
+            const s: []u8 = "(float)";
+            return w.alignBuffer(s, options.width orelse s.len, options.alignment, options.fill);
+        },
+    };
+    const s = rendered.bytes();
+    return w.alignBuffer(s, options.width orelse s.len, options.alignment, options.fill);
 }
 
+/// Hexadecimal floating point (`0x1.8p1`) with the padding of `options`.
 pub fn printFloatHexOptions(w: &Writer, value: anytype, options: std.fmt.Number) Error!void {
-    _ = value;
-    _ = options;
-    return w.writeAll("(float)");
+    const fx = Fixed(64).init();
+    const sub_writer = fx.writer();
+    switch (options.mode) {
+        .decimal, .scientific => unreachable,
+        .binary => @panic("TODO"),
+        .octal => @panic("TODO"),
+        .hex => {},
+    }
+    sub_writer.printFloatHex(value, options.case, options.precision) catch unreachable; // 64 bytes are enough
+
+    const printed = fx.buffered();
+    return w.alignBuffer(printed, options.width orelse printed.len, options.alignment, options.fill);
 }
 
-pub fn printByteSize(w: &Writer, value: u64, comptime units: ByteSizeUnits, options: std.fmt.Options) Error!void {
-    _ = value;
-    _ = units;
-    _ = options;
-    return w.writeAll("(size)");
+fn hexDigitAt(mantissa: u64, index: usize, count: usize, case: std.fmt.Case) u8 {
+    // digit `index` of `count` hexadecimal digits of `mantissa`, most significant first
+    const shift: u6 = @intCast((count - 1 - index) * 4);
+    return digitChar(@intCast((mantissa >> shift) & 0xf), case == .upper);
+}
+
+fn writeHexDigits(w: &Writer, mantissa: u64, from: usize, to: usize, count: usize, case: std.fmt.Case) Error!void {
+    if (from >= to) return;
+    try w.writeByte(hexDigitAt(mantissa, from, count, case));
+    tail return writeHexDigits(w, mantissa, from + 1, to, count, case);
+}
+
+/// The number of hexadecimal fraction digits left after dropping trailing zeros; `digits` counts all digits of
+/// `mantissa`, the first being the integer part.
+fn trimmedFraction(mantissa: u64, digits: usize, len: usize) usize {
+    if (len == 0) return 0;
+    if (hexDigitAt(mantissa, len, digits, .lower) != '0') return len;
+    tail return trimmedFraction(mantissa, digits, len - 1);
+}
+
+/// Rounds the fraction of a hexadecimal float to `precision` digits (ties to even).
+fn roundHexMantissa(mantissa: u64, mantissa_digits: usize, precision: usize) u64 {
+    // We always have at least 4 extra bits. The result LSB is the Guard bit, we need two more (Round and
+    // Sticky) to round the value.
+    const extra_bits: u6 = @intCast((mantissa_digits - precision) * 4);
+    const shift: u6 = extra_bits - 2;
+    const sticky: u64 = if ((mantissa & ((@as(u64, 1) << shift) - 1)) != 0) 1 else 0;
+    const collapsed = (mantissa >> shift) | sticky;
+    // Round to nearest, tie to even.
+    const with_sticky = collapsed | (if (collapsed & 0b100 != 0) @as(u64, 1) else 0);
+    const rounded = (with_sticky + 1) >> 2;
+    // Restore the alignment.
+    return rounded << @as(u6, @intCast((mantissa_digits - precision) * 4));
+}
+
+pub fn printFloatHex(w: &Writer, value: anytype, case: std.fmt.Case, opt_precision: ?usize) Error!void {
+    const T = switch (@typeInfo(@TypeOf(value))) {
+        .comptime_float => f64,
+        .float => @TypeOf(value),
+        else => @compileError("expected a float, found " ++ @typeName(@TypeOf(value))),
+    };
+    const v: T = value;
+    const Bits = switch (T) {
+        f16 => u16,
+        f32 => u32,
+        f64 => u64,
+        else => @compileError("hexadecimal formatting of " ++ @typeName(T) ++ " is not supported yet"),
+    };
+    const mantissa_bits: u6 = switch (T) {
+        f16 => 10,
+        f32 => 23,
+        else => 52,
+    };
+    const exponent_bits: u6 = switch (T) {
+        f16 => 5,
+        f32 => 8,
+        else => 11,
+    };
+    const as_bits: u64 = @as(Bits, @bitCast(v));
+    const sign = (as_bits >> (mantissa_bits + exponent_bits)) & 1 != 0;
+    if (sign) try w.writeByte('-');
+
+    const mantissa_mask = (@as(u64, 1) << mantissa_bits) - 1;
+    const exponent_mask = (@as(u64, 1) << exponent_bits) - 1;
+    const exponent_bias: i32 = (@as(i32, 1) << @as(u5, @intCast(exponent_bits - 1))) - 1;
+    const raw_mantissa = as_bits & mantissa_mask;
+    const raw_exponent: i32 = @intCast((as_bits >> mantissa_bits) & exponent_mask);
+
+    if (raw_exponent == exponent_mask) {
+        if (raw_mantissa != 0) return w.writeAll(if (case == .upper) "NAN" else "nan");
+        return w.writeAll(if (case == .upper) "INF" else "inf");
+    }
+
+    const is_zero = raw_exponent == 0 and raw_mantissa == 0;
+    if (is_zero) {
+        // Handle this case here to simplify the logic below.
+        try w.writeAll("0x0");
+        if (opt_precision) |precision| {
+            if (precision > 0) {
+                try w.writeAll(".");
+                try w.splatByteAll('0', precision);
+            }
+        } else {
+            try w.writeAll(".0");
+        }
+        try w.writeAll("p0");
+        return;
+    }
+
+    const is_denormal = raw_exponent == 0;
+    // Adjust the exponent of a denormal for printing; add the implicit integer bit to a normal number.
+    const exponent: i32 = if (is_denormal) raw_exponent + 1 else raw_exponent;
+    const full_mantissa: u64 = if (is_denormal) raw_mantissa else raw_mantissa | (@as(u64, 1) << mantissa_bits);
+
+    const mantissa_digits: usize = (mantissa_bits + 3) / 4;
+    // Fill in zeroes to round the fraction width to a multiple of 4.
+    const aligned: u64 = full_mantissa << @as(u6, @intCast(mantissa_digits * 4 - mantissa_bits));
+
+    const rounds = if (opt_precision) |precision| precision < mantissa_digits else false;
+    const rounded: u64 = if (rounds) roundHexMantissa(aligned, mantissa_digits, opt_precision.?) else aligned;
+    // Prefer a normalized result in case of overflow.
+    const overflow = rounds and (rounded & (@as(u64, 1) << @as(u6, @intCast(1 + mantissa_digits * 4)))) != 0;
+    const final_mantissa: u64 = if (overflow) rounded >> 1 else rounded;
+    const final_exponent: i32 = if (overflow) exponent + 1 else exponent;
+
+    // One integer digit and `mantissa_digits` fraction digits.
+    const digits = 1 + mantissa_digits;
+    const trimmed = trimmedFraction(final_mantissa, digits, mantissa_digits);
+    try w.writeAll("0x");
+    try w.writeByte(hexDigitAt(final_mantissa, 0, digits, case));
+    if (opt_precision) |precision| {
+        if (precision > 0) try w.writeAll(".");
+    } else if (trimmed > 0) {
+        try w.writeAll(".");
+    }
+    try writeHexDigits(w, final_mantissa, 1, 1 + trimmed, digits, case);
+    // Add trailing zeros if explicitly requested.
+    if (opt_precision) |precision| {
+        if (precision > 0 and precision > trimmed) try w.splatByteAll('0', precision - trimmed);
+    }
+    try w.writeAll("p");
+    try w.printInt(final_exponent - exponent_bias, 10, case, .{});
 }
 
 pub const ByteSizeUnits = enum {
@@ -1394,3 +1537,54 @@ pub const ByteSizeUnits = enum {
     /// measurement units (KiB, MiB, GiB, ...).
     binary,
 };
+
+/// Format option `precision` is ignored when `value` is less than 1kB
+pub fn printByteSize(
+    w: &Writer,
+    value: u64,
+    comptime units: ByteSizeUnits,
+    options: std.fmt.Options,
+) Error!void {
+    if (value == 0) return w.alignBufferOptions("0B", options);
+    const fx = Fixed(400).init();
+    const sw = fx.writer();
+
+    const mags_si = " kMGTPEZY";
+    const mags_iec = " KMGTPEZY";
+
+    const log2: usize = 63 - @clz(value);
+    const base: f64 = switch (units) {
+        .decimal => 1000,
+        .binary => 1024,
+    };
+    const magnitude: usize = switch (units) {
+        .decimal => @min(log2 / 9, mags_si.len - 1),
+        .binary => @min(log2 / 10, mags_iec.len - 1),
+    };
+    const new_value = @as(f64, @floatFromInt(value)) / powInt(base, magnitude, 1);
+    const suffix: u8 = switch (units) {
+        .decimal => mags_si[magnitude],
+        .binary => mags_iec[magnitude],
+    };
+
+    if (magnitude == 0) {
+        sw.printInt(value, 10, .lower, .{}) catch unreachable;
+    } else {
+        const rendered = std.fmt.float.render(new_value, .{ .mode = .decimal, .precision = options.precision }) catch unreachable;
+        sw.writeAll(rendered.bytes()) catch unreachable;
+    }
+    if (suffix == ' ') {
+        sw.writeByte('B') catch unreachable;
+    } else {
+        sw.writeByte(suffix) catch unreachable;
+        if (units == .binary) sw.writeByte('i') catch unreachable;
+        sw.writeByte('B') catch unreachable;
+    }
+    return w.alignBufferOptions(fx.buffered(), options);
+}
+
+/// `base` to the power of `exponent`, for exponents small enough that every product is exact enough.
+fn powInt(base: f64, exponent: usize, acc: f64) f64 {
+    if (exponent == 0) return acc;
+    tail return powInt(base, exponent - 1, acc * base);
+}

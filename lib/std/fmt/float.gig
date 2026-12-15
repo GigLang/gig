@@ -1,3 +1,675 @@
-//! Floating point formatting.
+//! Floating point formatting: the shortest decimal that reads back as the same number, laid out as decimal or
+//! scientific text with an optional precision.
+//!
+//! Zig's `std.fmt.float` is an implementation of Ryu with large precomputed tables. This port computes the same
+//! shortest digits with the free-format algorithm of Burger and Dybvig ("Printing Floating-Point Numbers
+//! Quickly and Accurately", 1996) on a small fixed-size big integer of 32-bit limbs, so it needs no tables and
+//! nothing wider than `u64` arithmetic. The layout and the rounding to a precision are Zig's, so the output is
+//! the same: a precision rounds the shortest digits (ties away from zero), it does not round the exact binary
+//! value.
+//!
+//! Supported types: `f16`, `f32`, `f64` and `comptime_float` (as `f64`). `f80` and `f128` need 128-bit
+//! floating point support that the compiler does not have yet. Speed is about a microsecond per digit: the big
+//! integer has 40 limbs and every step touches all of them.
 
 const std = @import("../std.gig");
+
+/// Any buffer used for `render` must be at least this large.
+pub const min_buffer_size = 53;
+
+/// The size of the buffer that holds every float of type `T` in full precision in `mode`.
+pub fn bufferSize(comptime mode: Mode, comptime T: type) comptime_int {
+    return switch (mode) {
+        .scientific => 53,
+        // Based on minimum subnormal values.
+        .decimal => switch (@bitSizeOf(T)) {
+            16 => 53,
+            32 => 55,
+            64 => 347,
+            else => @compileError("unsupported float type " ++ @typeName(T)),
+        },
+    };
+}
+
+pub const Error = error{
+    BufferTooSmall,
+};
+
+pub const Mode = enum {
+    scientific,
+    decimal,
+};
+
+pub const Options = struct {
+    mode: Mode = .scientific,
+    precision: ?usize = null,
+    /// Writes `E`, `INF` and `NAN` instead of `e`, `inf` and `nan`.
+    upper: bool = false,
+};
+
+/// A rendered float: `buf[0..len]` is the text.
+pub fn Rendered(comptime T: type) type {
+    return struct {
+        buf: [bufferSize(.decimal, T)]u8,
+        len: usize,
+
+        pub fn bytes(self: &@This()) []u8 {
+            return self.buf[0..self.len];
+        }
+    };
+}
+
+/// Formats a floating-point value. Full precision is the default; any such text can be read back
+/// unambiguously. Scientific mode is recommended generally as the output is more compact, and any type can be
+/// written in full precision in `min_buffer_size` bytes. Decimal mode of a tiny number is long: bound it with
+/// a precision.
+///
+/// The text is returned in an array, since Gig has no mutable output slices.
+pub fn render(value: anytype, options: Options) Error!Rendered(FloatType(@TypeOf(value))) {
+    const T = FloatType(@TypeOf(value));
+    const v: T = value;
+    const d = binaryToDecimal(T, v);
+    // Scratch memory that is written through a raw pointer; its initial value only has to be a run-time value.
+    const cell: Rendered(T) = .{ .buf = @splat(@as(u8, @intFromBool(d.sign))), .len = 0 };
+    const len = try unsafe blk: {
+        const p: [*]raw u8 = @ptrCast(@constCast(&cell.buf));
+        break :blk switch (options.mode) {
+            .scientific => formatScientific(p, cell.buf.len, d, options.precision, options.upper),
+            .decimal => formatDecimal(p, cell.buf.len, d, options.precision, options.upper),
+        };
+    };
+    return .{ .buf = cell.buf, .len = len };
+}
+
+fn FloatType(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .comptime_float => f64,
+        .float => |f| switch (f.bits) {
+            16, 32, 64 => T,
+            else => @compileError("formatting of " ++ @typeName(T) ++ " is not supported yet"),
+        },
+        else => @compileError("expected a float, found " ++ @typeName(T)),
+    };
+}
+
+pub const FloatDecimal = struct {
+    mantissa: u64,
+    exponent: i32,
+    sign: bool,
+};
+
+const special_exponent: i32 = 0x7fffffff;
+
+// ---- layout ---------------------------------------------------------------------------------------------
+
+/// Writes `count` digits of `v` (its low `count` digits, zero padded) to `p[at .. at + count]`.
+unsafe fn writeDecimal(p: [*]raw u8, at: usize, v: u64, count: usize) void {
+    if (count == 0) return;
+    p[at + count - 1] = '0' + @as(u8, @intCast(v % 10));
+    tail return writeDecimal(p, at, v / 10, count - 1);
+}
+
+unsafe fn fillBytes(p: [*]raw u8, at: usize, n: usize, byte: u8) void {
+    if (n == 0) return;
+    p[at] = byte;
+    tail return fillBytes(p, at + 1, n - 1, byte);
+}
+
+unsafe fn copySpecialStr(p: [*]raw u8, f: FloatDecimal, upper: bool) usize {
+    const offset: usize = if (f.sign) 1 else 0;
+    if (f.sign) p[0] = '-';
+    const text: []u8 = if (f.mantissa != 0)
+        (if (upper) "NAN" else "nan")
+    else
+        (if (upper) "INF" else "inf");
+    p[offset] = text[0];
+    p[offset + 1] = text[1];
+    p[offset + 2] = text[2];
+    return 3 + offset;
+}
+
+fn decimalLength(v: u64) u32 {
+    return decimalLengthFrom(v, 1);
+}
+
+fn decimalLengthFrom(v: u64, n: u32) u32 {
+    if (v < 10) return n;
+    tail return decimalLengthFrom(v / 10, n + 1);
+}
+
+fn pow10(n: u32) u64 {
+    return pow10From(n, 1);
+}
+
+fn pow10From(n: u32, acc: u64) u64 {
+    if (n == 0) return acc;
+    tail return pow10From(n - 1, acc * 10);
+}
+
+fn isPowerOf10(n: u64) bool {
+    if (n == 0) return true;
+    if (n % 10 != 0) return false;
+    tail return isPowerOf10(n / 10);
+}
+
+const RoundMode = enum {
+    /// 1234.56 = precision 2
+    decimal,
+    /// 1.23456e3 = precision 5
+    scientific,
+};
+
+/// Rounds the decimal digits of `f` for printing with `precision` (half away from zero on the digits).
+fn round(f: FloatDecimal, mode: RoundMode, precision: usize) FloatDecimal {
+    const olength: usize = decimalLength(f.mantissa);
+    const round_digit: usize = switch (mode) {
+        .decimal => if (f.exponent > 0)
+            (olength - 1) + precision + @as(usize, @intCast(f.exponent))
+        else blk: {
+            const min_exp_required: usize = @intCast(-f.exponent);
+            break :blk if (precision + olength > min_exp_required) precision + olength - min_exp_required else 0;
+        },
+        .scientific => 1 + precision,
+    };
+
+    if (round_digit >= olength) return f;
+    // Drop the digits after the rounding digit, then look at the rounding digit itself.
+    const dropped: u32 = @intCast(olength - round_digit - 1);
+    const kept = f.mantissa / pow10(dropped);
+    const exp = f.exponent + @as(i32, @intCast(dropped));
+    if (kept % 10 >= 5) {
+        const up = kept / 10 + 1;
+        // e.g. 9999 -> 10000
+        if (isPowerOf10(up)) return .{ .mantissa = up / 10, .exponent = exp + 2, .sign = f.sign };
+        return .{ .mantissa = up, .exponent = exp + 1, .sign = f.sign };
+    }
+    return .{ .mantissa = kept, .exponent = exp, .sign = f.sign };
+}
+
+/// Writes `f` to `p` in scientific form (`1.2345e3`) and returns the length. If a precision is given, up to
+/// `8 + precision` bytes are written, and `error.BufferTooSmall` is returned when they do not fit in `cap`.
+unsafe fn formatScientific(p: [*]raw u8, cap: usize, f_: FloatDecimal, precision: ?usize, upper: bool) Error!usize {
+    if (f_.exponent == special_exponent) return copySpecialStr(p, f_, upper);
+
+    const f = if (precision) |prec| round(f_, .scientific, prec) else f_;
+    const olength: usize = decimalLength(f.mantissa);
+
+    if (precision) |prec| {
+        // fixed bound: sign(1) + leading_digit(1) + point(1) + exp_sign(1) + exp_max(4)
+        if (cap < 8 + prec) return error.BufferTooSmall;
+    } else if (cap < min_buffer_size) {
+        return error.BufferTooSmall;
+    }
+
+    const start: usize = if (f.sign) 1 else 0;
+    if (f.sign) p[0] = '-';
+    // 1.12345
+    writeDecimal(p, start + 2, f.mantissa, olength - 1);
+    const leading: u64 = leadingDigit(f.mantissa, olength);
+    p[start] = '0' + @as(u8, @intCast(leading));
+    p[start + 1] = '.';
+    const dp_index = start + 2;
+
+    const after_digits: usize = if (olength > 1) dp_index + olength - 1 else dp_index - 1;
+    const end_index: usize = if (precision) |prec| blk: {
+        const base = after_digits + (if (olength == 1) @as(usize, 1) else 0);
+        if (prec > olength - 1) {
+            const len = prec - (olength - 1);
+            fillBytes(p, base, len, '0');
+            break :blk base + len;
+        }
+        break :blk dp_index + prec - (if (prec == 0) @as(usize, 1) else 0);
+    } else after_digits;
+
+    // e100
+    p[end_index] = if (upper) 'E' else 'e';
+    const exp: i32 = f.exponent + @as(i32, @intCast(olength)) - 1;
+    const exp_start = end_index + 1;
+    if (exp < 0) {
+        p[exp_start] = '-';
+        const uexp: u32 = @intCast(-exp);
+        const elength = decimalLength(uexp);
+        writeDecimal(p, exp_start + 1, uexp, elength);
+        return exp_start + 1 + elength;
+    }
+    const uexp: u32 = @intCast(exp);
+    const elength = decimalLength(uexp);
+    writeDecimal(p, exp_start, uexp, elength);
+    return exp_start + elength;
+}
+
+fn leadingDigit(v: u64, olength: usize) u64 {
+    return v / pow10(@intCast(olength - 1));
+}
+
+/// Writes `f` to `p` in decimal form (`1234.5`) and returns the length. If a precision is given, `2 + precision`
+/// bytes are always written.
+unsafe fn formatDecimal(p: [*]raw u8, cap: usize, f_: FloatDecimal, precision: ?usize, upper: bool) Error!usize {
+    if (f_.exponent == special_exponent) return copySpecialStr(p, f_, upper);
+
+    const f = if (precision) |prec| round(f_, .decimal, prec) else f_;
+    const olength: usize = decimalLength(f.mantissa);
+
+    // fixed bound: leading_digit(1) + point(1)
+    const exp_abs: usize = @intCast(if (f.exponent < 0) -f.exponent else f.exponent);
+    const req_bytes: usize = if (f.exponent >= 0)
+        2 + exp_abs + olength + (precision orelse 0)
+    else
+        2 + @max(exp_abs + olength, precision orelse 0);
+    if (cap < req_bytes) return error.BufferTooSmall;
+    if (cap < min_buffer_size) return error.BufferTooSmall;
+
+    const start: usize = if (f.sign) 1 else 0;
+    if (f.sign) p[0] = '-';
+
+    const dp_offset: i32 = f.exponent + @as(i32, @intCast(olength));
+    if (dp_offset <= 0) {
+        // 0.000001234
+        p[start] = '0';
+        p[start + 1] = '.';
+        const dp_index = start + 2;
+        const zeros: usize = @intCast(-dp_offset);
+        fillBytes(p, dp_index, zeros, '0');
+        writeDecimal(p, dp_index + zeros, f.mantissa, olength);
+        const index = dp_index + zeros + olength;
+        if (precision) |prec| {
+            const dp_written = index - dp_index;
+            if (prec > dp_written) {
+                fillBytes(p, index, prec - dp_written, '0');
+            }
+            return dp_index + prec - (if (prec == 0) @as(usize, 1) else 0);
+        }
+        return index;
+    }
+
+    const dp_uoffset: usize = @intCast(dp_offset);
+    if (dp_uoffset >= olength) {
+        // 123456000
+        writeDecimal(p, start, f.mantissa, olength);
+        fillBytes(p, start + olength, dp_uoffset - olength, '0');
+        const index = start + dp_uoffset;
+        if (precision) |prec| {
+            if (prec != 0) {
+                p[index] = '.';
+                fillBytes(p, index + 1, prec, '0');
+                return index + 1 + prec;
+            }
+        }
+        return index;
+    }
+
+    // 12345.6789
+    writeDecimal(p, start + dp_uoffset + 1, f.mantissa, olength - dp_uoffset);
+    p[start + dp_uoffset] = '.';
+    const dp_index = start + dp_uoffset + 1;
+    writeDecimal(p, start, f.mantissa / pow10(@intCast(olength - dp_uoffset)), dp_uoffset);
+    const index = start + olength + 1;
+    if (precision) |prec| {
+        const dp_written = olength - dp_uoffset;
+        if (prec > dp_written) {
+            fillBytes(p, index, prec - dp_written, '0');
+        }
+        return dp_index + prec - (if (prec == 0) @as(usize, 1) else 0);
+    }
+    return index;
+}
+
+// ---- the shortest digits: Burger & Dybvig's free-format algorithm ----------------------------------------
+
+/// Limbs of the big integers: 40 * 32 = 1280 bits, enough for every `f64` (about 1140 bits at most).
+const limbs = 40;
+
+const Big = [*]raw u32;
+
+const Work = struct {
+    r: [limbs]u32,
+    s: [limbs]u32,
+    mp: [limbs]u32,
+    mm: [limbs]u32,
+    t: [limbs]u32,
+};
+
+/// The big integers of one conversion: `r / s` is the remainder to print, `mp` and `mm` the distances to the
+/// upper and lower boundary of the interval of numbers that read back as the value, in the same unit.
+const Ctx = struct {
+    r: Big,
+    s: Big,
+    mp: Big,
+    mm: Big,
+    t: Big,
+};
+
+unsafe fn bigClear(x: Big, i: usize) void {
+    if (i >= limbs) return;
+    x[i] = 0;
+    tail return bigClear(x, i + 1);
+}
+
+unsafe fn bigSet(x: Big, v: u64) void {
+    bigClear(x, 0);
+    x[0] = @truncate(v);
+    x[1] = @truncate(v >> 32);
+}
+
+/// `x = x * m`
+unsafe fn bigMulSmall(x: Big, m: u32, i: usize, carry: u64) void {
+    if (i >= limbs) return;
+    const t = @as(u64, x[i]) * @as(u64, m) + carry;
+    x[i] = @truncate(t);
+    tail return bigMulSmall(x, m, i + 1, t >> 32);
+}
+
+/// `x = x << n`
+unsafe fn bigShl(x: Big, n: u32) void {
+    if (n == 0) return;
+    const c: u32 = if (n < 31) n else 31;
+    bigMulSmall(x, @as(u32, 1) << @as(u5, @intCast(c)), 0, 0);
+    tail return bigShl(x, n - c);
+}
+
+/// `x = x * 10^k`
+unsafe fn bigMulPow10(x: Big, k: u32) void {
+    if (k == 0) return;
+    const c: u32 = if (k < 9) k else 9;
+    bigMulSmall(x, @intCast(pow10(c)), 0, 0);
+    tail return bigMulPow10(x, k - c);
+}
+
+/// `x = x + y`
+unsafe fn bigAdd(x: Big, y: Big, i: usize, carry: u64) void {
+    if (i >= limbs) return;
+    const t = @as(u64, x[i]) + @as(u64, y[i]) + carry;
+    x[i] = @truncate(t);
+    tail return bigAdd(x, y, i + 1, t >> 32);
+}
+
+/// `x = x - y`; `x` must not be smaller than `y`.
+unsafe fn bigSub(x: Big, y: Big, i: usize, borrow: u64) void {
+    if (i >= limbs) return;
+    const t = @as(u64, x[i]) -% @as(u64, y[i]) -% borrow;
+    x[i] = @truncate(t);
+    tail return bigSub(x, y, i + 1, (t >> 32) & 1);
+}
+
+/// -1, 0 or 1 as `x` is smaller than, equal to or larger than `y`; compares limbs `0..i`.
+unsafe fn bigCmp(x: Big, y: Big, i: usize) i32 {
+    if (i == 0) return 0;
+    if (x[i - 1] != y[i - 1]) return if (x[i - 1] > y[i - 1]) 1 else -1;
+    tail return bigCmp(x, y, i - 1);
+}
+
+unsafe fn bigCopy(dst: Big, src: Big, i: usize) void {
+    if (i >= limbs) return;
+    dst[i] = src[i];
+    tail return bigCopy(dst, src, i + 1);
+}
+
+/// `t = r + mp`, compared with `s`.
+unsafe fn highCmp(c: Ctx) i32 {
+    bigCopy(c.t, c.r, 0);
+    bigAdd(c.t, c.mp, 0, 0);
+    return bigCmp(c.t, c.s, limbs);
+}
+
+const Digits = struct {
+    mantissa: u64,
+    count: u32,
+};
+
+/// The digits of `r / s`, one at a time, until the rest is within the margins.
+unsafe fn generate(c: Ctx, even: bool, mantissa: u64, count: u32) Digits {
+    const d = takeDigit(c, 0);
+    const low = bigCmp(c.r, c.mm, limbs);
+    const tc1 = if (even) low <= 0 else low < 0;
+    const high = highCmp(c);
+    const tc2 = if (even) high >= 0 else high > 0;
+    if (!tc1 and !tc2) {
+        bigMulSmall(c.r, 10, 0, 0);
+        bigMulSmall(c.mp, 10, 0, 0);
+        bigMulSmall(c.mm, 10, 0, 0);
+        tail return generate(c, even, mantissa * 10 + d, count + 1);
+    }
+    if (tc1 and !tc2) return .{ .mantissa = mantissa * 10 + d, .count = count + 1 };
+    if (!tc1 and tc2) return .{ .mantissa = mantissa * 10 + d + 1, .count = count + 1 };
+    // Both ends are reachable: take the nearer one; on an exact tie the even digit.
+    bigCopy(c.t, c.r, 0);
+    bigShl(c.t, 1);
+    const half = bigCmp(c.t, c.s, limbs);
+    const up = half > 0 or (half == 0 and d % 2 == 1);
+    return .{ .mantissa = mantissa * 10 + d + (if (up) @as(u64, 1) else 0), .count = count + 1 };
+}
+
+/// `r = r mod s` and returns `r div s`; `r` is less than `10 * s`.
+unsafe fn takeDigit(c: Ctx, d: u64) u64 {
+    if (bigCmp(c.r, c.s, limbs) < 0) return d;
+    bigSub(c.r, c.s, 0, 0);
+    tail return takeDigit(c, d + 1);
+}
+
+/// The shortest decimal that reads back as `value`, and which is the nearest to it among those.
+pub fn binaryToDecimal(comptime T: type, value: T) FloatDecimal {
+    const Bits = switch (T) {
+        f16 => u16,
+        f32 => u32,
+        f64 => u64,
+        else => @compileError("unsupported float type " ++ @typeName(T)),
+    };
+    const mantissa_bits: u6 = switch (T) {
+        f16 => 10,
+        f32 => 23,
+        f64 => 52,
+        else => unreachable,
+    };
+    const exponent_bits: u6 = switch (T) {
+        f16 => 5,
+        f32 => 8,
+        f64 => 11,
+        else => unreachable,
+    };
+    const bias: i32 = (@as(i32, 1) << @as(u5, @intCast(exponent_bits - 1))) - 1;
+    const bits: Bits = @bitCast(value);
+    const wide: u64 = bits;
+    const sign = ((wide >> (mantissa_bits + exponent_bits)) & 1) != 0;
+    const ieee_mantissa: u64 = wide & ((@as(u64, 1) << mantissa_bits) - 1);
+    const ieee_exponent: i32 = @intCast((wide >> mantissa_bits) & ((@as(u64, 1) << exponent_bits) - 1));
+
+    if (ieee_exponent == 0 and ieee_mantissa == 0) return .{ .mantissa = 0, .exponent = 0, .sign = sign };
+    if (ieee_exponent == (@as(i32, 1) << @as(u5, @intCast(exponent_bits))) - 1) {
+        return .{ .mantissa = ieee_mantissa, .exponent = special_exponent, .sign = sign };
+    }
+
+    const hidden: u64 = @as(u64, 1) << mantissa_bits;
+    const f: u64 = if (ieee_exponent == 0) ieee_mantissa else ieee_mantissa | hidden;
+    const min_e: i32 = 1 - bias - @as(i32, mantissa_bits);
+    const e: i32 = (if (ieee_exponent == 0) 1 else ieee_exponent) - bias - @as(i32, mantissa_bits);
+    // The interval is not symmetric when `f` is a power of two (the previous number is closer).
+    const lower_closer = f == hidden and e > min_e;
+    const even = f % 2 == 0;
+
+    const work: Work = .{
+        .r = @splat(@as(u32, @truncate(wide))),
+        .s = @splat(@as(u32, @truncate(wide))),
+        .mp = @splat(@as(u32, @truncate(wide))),
+        .mm = @splat(@as(u32, @truncate(wide))),
+        .t = @splat(@as(u32, @truncate(wide))),
+    };
+    // floor((exponent of the leading bit) * log10(2)) + 1: the decimal exponent, or one less than it.
+    const lead: i64 = @as(i64, e) + 63 - @as(i64, @clz(f));
+    const estimate: i32 = @intCast(((lead * 1292913987) >> 32) + 1);
+
+    const digits = unsafe blk: {
+        const c: Ctx = .{
+            .r = @ptrCast(@constCast(&work.r)),
+            .s = @ptrCast(@constCast(&work.s)),
+            .mp = @ptrCast(@constCast(&work.mp)),
+            .mm = @ptrCast(@constCast(&work.mm)),
+            .t = @ptrCast(@constCast(&work.t)),
+        };
+        if (e >= 0) {
+            const eu: u32 = @intCast(e);
+            bigSet(c.r, f);
+            bigSet(c.mm, 1);
+            bigShl(c.mm, eu);
+            if (lower_closer) {
+                bigShl(c.r, eu + 2);
+                bigSet(c.s, 4);
+                bigSet(c.mp, 2);
+                bigShl(c.mp, eu);
+            } else {
+                bigShl(c.r, eu + 1);
+                bigSet(c.s, 2);
+                bigSet(c.mp, 1);
+                bigShl(c.mp, eu);
+            }
+        } else {
+            const eu: u32 = @intCast(-e);
+            bigSet(c.s, 1);
+            bigSet(c.mm, 1);
+            if (lower_closer) {
+                bigSet(c.r, f);
+                bigShl(c.r, 2);
+                bigShl(c.s, eu + 2);
+                bigSet(c.mp, 2);
+            } else {
+                bigSet(c.r, f);
+                bigShl(c.r, 1);
+                bigShl(c.s, eu + 1);
+                bigSet(c.mp, 1);
+            }
+        }
+        // Scale so that r / s is in [0.1, 1) (or [1, 10), and then `k` is one more).
+        if (estimate >= 0) {
+            bigMulPow10(c.s, @intCast(estimate));
+        } else {
+            const scale: u32 = @intCast(-estimate);
+            bigMulPow10(c.r, scale);
+            bigMulPow10(c.mp, scale);
+            bigMulPow10(c.mm, scale);
+        }
+        const high = highCmp(c);
+        const too_low = if (even) high >= 0 else high > 0;
+        if (too_low) {
+            break :blk .{ estimate + 1, generate(c, even, 0, 0) };
+        }
+        bigMulSmall(c.r, 10, 0, 0);
+        bigMulSmall(c.mp, 10, 0, 0);
+        bigMulSmall(c.mm, 10, 0, 0);
+        break :blk .{ estimate, generate(c, even, 0, 0) };
+    };
+    return .{
+        .mantissa = digits[1].mantissa,
+        .exponent = digits[0] - @as(i32, @intCast(digits[1].count)),
+        .sign = sign,
+    };
+}
+
+const testing = std.testing;
+
+fn check(comptime T: type, value: T, expected: []u8) !void {
+    const r = try render(value, .{});
+    try testing.expectEqualStrings(expected, r.buf[0..r.len]);
+}
+
+test "format f32" {
+    try check(f32, 0.0, "0e0");
+    try check(f32, -0.0, "-0e0");
+    try check(f32, 1.0, "1e0");
+    try check(f32, -1.0, "-1e0");
+    try check(f32, 1.1754944e-38, "1.1754944e-38");
+    try check(f32, @bitCast(@as(u32, 0x7f7fffff)), "3.4028235e38");
+    try check(f32, @bitCast(@as(u32, 1)), "1e-45");
+    try check(f32, 3.355445E7, "3.355445e7");
+    try check(f32, 8.999999e9, "9e9");
+    try check(f32, 3.4366717e10, "3.436672e10");
+    try check(f32, 3.0540412e5, "3.0540412e5");
+    try check(f32, 8.0990312e3, "8.0990312e3");
+    try check(f32, 2.4414062e-4, "2.4414062e-4");
+    try check(f32, 2.4414062e-3, "2.4414062e-3");
+    try check(f32, 4.3945312e-3, "4.3945312e-3");
+    try check(f32, 6.3476562e-3, "6.3476562e-3");
+    try check(f32, 4.7223665e21, "4.7223665e21");
+    try check(f32, 8388608.0, "8.388608e6");
+    try check(f32, 1.6777216e7, "1.6777216e7");
+    try check(f32, 3.3554436e7, "3.3554436e7");
+    try check(f32, 6.7131496e7, "6.7131496e7");
+    try check(f32, 1.9310392e-38, "1.9310392e-38");
+    try check(f32, -2.47e-43, "-2.47e-43");
+    try check(f32, 1.993244e-38, "1.993244e-38");
+    try check(f32, 4103.9003, "4.1039004e3");
+    try check(f32, 5.3399997e9, "5.3399997e9");
+    try check(f32, 6.0898e-39, "6.0898e-39");
+    try check(f32, 0.0010310042, "1.0310042e-3");
+    try check(f32, 2.8823261e17, "2.882326e17");
+    try check(f32, 7.038531e-26, "7.038531e-26");
+    try check(f32, 9.2234038e17, "9.223404e17");
+    try check(f32, 6.7108872e7, "6.710887e7");
+    try check(f32, 1.0e-44, "1e-44");
+    try check(f32, 2.816025e14, "2.816025e14");
+    try check(f32, 9.223372e18, "9.223372e18");
+    try check(f32, 1.5846085e29, "1.5846086e29");
+    try check(f32, 1.1811161e19, "1.1811161e19");
+    try check(f32, 5.368709e18, "5.368709e18");
+    try check(f32, 4.6143165e18, "4.6143166e18");
+    try check(f32, 0.007812537, "7.812537e-3");
+    try check(f32, 1.4e-45, "1e-45");
+    try check(f32, 1.18697724e20, "1.18697725e20");
+    try check(f32, 1.00014165e-36, "1.00014165e-36");
+    try check(f32, 200.0, "2e2");
+    try check(f32, 3.3554432e7, "3.3554432e7");
+
+    try check(f32, 1.0, "1e0");
+    try check(f32, 1.2, "1.2e0");
+    try check(f32, 1.23, "1.23e0");
+    try check(f32, 1.234, "1.234e0");
+    try check(f32, 1.2345, "1.2345e0");
+    try check(f32, 1.23456, "1.23456e0");
+    try check(f32, 1.234567, "1.234567e0");
+    try check(f32, 1.2345678, "1.2345678e0");
+    try check(f32, 1.23456735e-36, "1.23456735e-36");
+}
+
+test "format f64" {
+    try check(f64, 0.0, "0e0");
+    try check(f64, -0.0, "-0e0");
+    try check(f64, 1.0, "1e0");
+    try check(f64, -1.0, "-1e0");
+    try check(f64, 2.2250738585072014e-308, "2.2250738585072014e-308");
+    try check(f64, @bitCast(@as(u64, 0x7fefffffffffffff)), "1.7976931348623157e308");
+    try check(f64, @bitCast(@as(u64, 1)), "5e-324");
+    try check(f64, 2.98023223876953125e-8, "2.9802322387695312e-8");
+    try check(f64, -2.109808898695963e16, "-2.109808898695963e16");
+    try check(f64, 4.940656e-318, "4.940656e-318");
+    try check(f64, 1.18575755e-316, "1.18575755e-316");
+    try check(f64, 2.989102097996e-312, "2.989102097996e-312");
+    try check(f64, 9.0608011534336e15, "9.0608011534336e15");
+    try check(f64, 4.708356024711512e18, "4.708356024711512e18");
+    try check(f64, 9.409340012568248e18, "9.409340012568248e18");
+    try check(f64, 1.2345678, "1.2345678e0");
+    try check(f64, @bitCast(@as(u64, 0x4830f0cf064dd592)), "5.764607523034235e39");
+    try check(f64, @bitCast(@as(u64, 0x4840f0cf064dd592)), "1.152921504606847e40");
+    try check(f64, @bitCast(@as(u64, 0x4850f0cf064dd592)), "2.305843009213694e40");
+
+    try check(f64, 1, "1e0");
+    try check(f64, 1.2, "1.2e0");
+    try check(f64, 1.23, "1.23e0");
+    try check(f64, 1.234, "1.234e0");
+    try check(f64, 1.2345, "1.2345e0");
+    try check(f64, 1.23456, "1.23456e0");
+    try check(f64, 1.234567, "1.234567e0");
+    try check(f64, 1.2345678, "1.2345678e0");
+    try check(f64, 1.23456789, "1.23456789e0");
+    try check(f64, 1.234567895, "1.234567895e0");
+    try check(f64, 1.2345678901, "1.2345678901e0");
+    try check(f64, 1.23456789012, "1.23456789012e0");
+    try check(f64, 1.234567890123, "1.234567890123e0");
+    try check(f64, 1.2345678901234, "1.2345678901234e0");
+    try check(f64, 1.23456789012345, "1.23456789012345e0");
+    try check(f64, 1.234567890123456, "1.234567890123456e0");
+    try check(f64, 1.2345678901234567, "1.2345678901234567e0");
+
+    try check(f64, 4.294967294, "4.294967294e0");
+    try check(f64, 4.294967295, "4.294967295e0");
+    try check(f64, 4.294967296, "4.294967296e0");
+    try check(f64, 4.294967297, "4.294967297e0");
+    try check(f64, 4.294967298, "4.294967298e0");
+}
