@@ -169,6 +169,7 @@ fn renderMember(
                     .keyword_extern,
                     .keyword_export,
                     .keyword_pub,
+                    .keyword_unsafe,
                     .string_literal,
                     .keyword_inline,
                     .keyword_noinline,
@@ -253,6 +254,7 @@ fn renderMember(
                     .keyword_extern,
                     .keyword_export,
                     .keyword_pub,
+                    .keyword_unsafe,
                     .string_literal,
                     .keyword_inline,
                     .keyword_noinline,
@@ -336,7 +338,6 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
         .number_literal,
         .char_literal,
         .unreachable_literal,
-        .anyframe_literal,
         .string_literal,
         => return renderToken(r, tree.nodeMainToken(node), space),
 
@@ -403,13 +404,64 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
         .@"defer",
         .@"errdefer",
         .@"comptime",
-        .@"nosuspend",
-        .@"suspend",
+        .unsafe_block,
         => {
             const main_token = tree.nodeMainToken(node);
             const item = tree.nodeData(node).node;
             try renderToken(r, main_token, .maybe_space);
             return renderExpression(r, item, space);
+        },
+
+        .region_block => {
+            const main_token = tree.nodeMainToken(node);
+            const block_node = tree.nodeData(node).node;
+            try renderToken(r, main_token, .space); // region
+            try renderIdentifier(r, main_token + 1, .space, .preserve_when_shadowing); // name
+            return renderExpression(r, block_node, space);
+        },
+
+        .scope_block => {
+            const main_token = tree.nodeMainToken(node);
+            const opt_io, const block_node = tree.nodeData(node).opt_node_and_node;
+            if (opt_io.unwrap()) |io_expr| {
+                try renderToken(r, main_token, .none); // scope
+                try renderToken(r, main_token + 1, .none); // (
+                try renderExpression(r, io_expr, .none);
+                try renderToken(r, tree.lastToken(io_expr) + 1, .space); // )
+            } else {
+                try renderToken(r, main_token, .space); // scope
+            }
+            return renderExpression(r, block_node, space);
+        },
+
+        .freeze => {
+            const main_token = tree.nodeMainToken(node);
+            const operand = tree.nodeData(node).node;
+            try renderToken(r, main_token, .none); // freeze
+            try renderToken(r, main_token + 1, .none); // (
+            try renderExpression(r, operand, .none);
+            return renderToken(r, tree.lastToken(operand) + 1, space); // )
+        },
+
+        .unique_update => {
+            const main_token = tree.nodeMainToken(node);
+            const target, const updates = tree.nodeData(node).node_and_node;
+            try renderToken(r, main_token, .none); // with
+            try renderToken(r, main_token + 1, .none); // (
+            try renderExpression(r, target, .none);
+            try renderToken(r, tree.lastToken(target) + 1, .space); // ,
+            try renderExpression(r, updates, .none);
+            const after_updates = tree.lastToken(updates) + 1;
+            const rparen = if (tree.tokenTag(after_updates) == .comma) after_updates + 1 else after_updates;
+            return renderToken(r, rparen, space); // )
+        },
+
+        .tail_return => {
+            const main_token = tree.nodeMainToken(node);
+            const call_expr = tree.nodeData(node).node;
+            try renderToken(r, main_token, .space); // tail
+            try renderToken(r, main_token + 1, .maybe_space); // return
+            return renderExpression(r, call_expr, space);
         },
 
         .@"catch" => {
@@ -481,23 +533,6 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
         },
 
         .assign,
-        .assign_bit_and,
-        .assign_bit_or,
-        .assign_shl,
-        .assign_shl_sat,
-        .assign_shr,
-        .assign_bit_xor,
-        .assign_div,
-        .assign_sub,
-        .assign_sub_wrap,
-        .assign_sub_sat,
-        .assign_mod,
-        .assign_add,
-        .assign_add_wrap,
-        .assign_add_sat,
-        .assign_mul,
-        .assign_mul_wrap,
-        .assign_mul_sat,
         => {
             const lhs, const rhs = tree.nodeData(node).node_and_node;
             try renderExpression(r, lhs, .space);
@@ -584,13 +619,18 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
         .negation_wrap,
         .optional_type,
         .address_of,
+        .shared_ref_type,
         => {
             try renderToken(r, tree.nodeMainToken(node), .none);
             return renderExpression(r, tree.nodeData(node).node, space);
         },
 
         .@"try",
-        .@"resume",
+        .unique_type,
+        .frozen_type,
+        .move,
+        .spawn,
+        .join,
         => {
             try renderToken(r, tree.nodeMainToken(node), .maybe_space);
             return renderExpression(r, tree.nodeData(node).node, space);
@@ -856,13 +896,6 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
             return renderFnProto(r, tree.fullFnProto(&buf, node).?, space);
         },
 
-        .anyframe_type => {
-            const main_token = tree.nodeMainToken(node);
-            try renderToken(r, main_token, .none); // anyframe
-            try renderToken(r, main_token + 1, .none); // ->
-            return renderExpression(r, tree.nodeData(node).token_and_node[1], space);
-        },
-
         .@"switch",
         .switch_comma,
         => {
@@ -1050,12 +1083,7 @@ fn renderPtrType(r: *Render, ptr_type: Ast.full.PtrType, space: Space) Error!voi
                 try renderToken(r, main_token + 2, .none); // rbracket
             }
         },
-        .c => {
-            try renderToken(r, main_token, .none); // lbracket
-            try renderToken(r, main_token + 1, .none); // asterisk
-            try renderToken(r, main_token + 2, .none); // c
-            try renderToken(r, main_token + 3, .none); // rbracket
-        },
+        .c => unreachable,
         .slice => {
             if (ptr_type.ast.sentinel.unwrap()) |sentinel| {
                 try renderToken(r, main_token, .none); // lbracket
@@ -1076,6 +1104,7 @@ fn renderPtrType(r: *Render, ptr_type: Ast.full.PtrType, space: Space) Error!voi
         @"addrspace",
         @"align",
         @"allowzero",
+        @"raw",
         none,
     } = if (ptr_type.volatile_token != null)
         .@"volatile"
@@ -1087,10 +1116,17 @@ fn renderPtrType(r: *Render, ptr_type: Ast.full.PtrType, space: Space) Error!voi
         .@"align"
     else if (ptr_type.allowzero_token != null)
         .@"allowzero"
+    else if (ptr_type.raw_token != null)
+        .@"raw"
     else
         .none;
     const final_qual_space: Space = if (tree.tokenTag(tree.firstToken(ptr_type.ast.child_type)) !=
         .multiline_string_literal_line) .space else .none;
+
+    if (ptr_type.raw_token) |raw_token| {
+        const this_space: Space = if (final_qual == .@"raw") final_qual_space else .space;
+        try renderToken(r, raw_token, this_space);
+    }
 
     if (ptr_type.allowzero_token) |allowzero_token| {
         const this_space: Space = if (final_qual == .@"allowzero") final_qual_space else .space;
@@ -1732,6 +1768,14 @@ fn fnProtoRparen(tree: Ast, fn_proto: Ast.full.FnProto, maybe_bang: Ast.TokenInd
             smallest_start = start;
         }
     }
+    if (fn_proto.region_token) |region_tok| {
+        const tok = region_tok - 1;
+        const start = tree.tokenStart(tok);
+        if (start < smallest_start) {
+            rparen = tok;
+            smallest_start = start;
+        }
+    }
     if (fn_proto.ast.callconv_expr.unwrap()) |callconv_expr| {
         const tok = tree.firstToken(callconv_expr) - 3;
         const start = tree.tokenStart(tok);
@@ -1768,6 +1812,13 @@ fn isOneLineFnProto(
 fn renderFnProto(r: *Render, fn_proto: Ast.full.FnProto, space: Space) Error!void {
     const tree = r.tree;
     const ais = r.ais;
+
+    // For anonymous function type expressions (`unsafe fn(...) T`), render `unsafe` here.
+    if (fn_proto.name_token == null) {
+        if (fn_proto.unsafe_token) |unsafe_tok| {
+            try renderToken(r, unsafe_tok, .space);
+        }
+    }
 
     const after_fn_token = fn_proto.ast.fn_token + 1;
     const lparen = if (tree.tokenTag(after_fn_token) == .identifier) blk: {
@@ -1935,6 +1986,20 @@ fn renderFnProto(r: *Render, fn_proto: Ast.full.FnProto, space: Space) Error!voi
             try renderExpression(r, callconv_expr, .none);
             try renderToken(r, callconv_rparen, .maybe_space); // )
         }
+    }
+
+    if (fn_proto.region_token) |region_tok| {
+        try renderToken(r, region_tok, .none); // region
+        try renderToken(r, region_tok + 1, .none); // (
+        var tok = region_tok + 2;
+        while (tree.tokenTag(tok) != .r_paren) : (tok += 1) {
+            switch (tree.tokenTag(tok)) {
+                .identifier => try renderIdentifier(r, tok, .none, .preserve_when_shadowing),
+                .comma => try renderToken(r, tok, .space),
+                else => try renderToken(r, tok, .none),
+            }
+        }
+        try renderToken(r, tok, .maybe_space); // )
     }
 
     if (tree.tokenTag(maybe_bang) == .bang) {
@@ -3364,6 +3429,9 @@ fn nodeIsBlock(tag: Ast.Node.Tag) bool {
         .block_semicolon,
         .block_two,
         .block_two_semicolon,
+        .region_block,
+        .scope_block,
+        .unsafe_block,
         => true,
         else => false,
     };
@@ -3392,19 +3460,6 @@ fn nodeCausesSliceOpSpace(tag: Ast.Node.Tag) bool {
         .add_wrap,
         .array_cat,
         .assign,
-        .assign_bit_and,
-        .assign_bit_or,
-        .assign_shl,
-        .assign_shr,
-        .assign_bit_xor,
-        .assign_div,
-        .assign_sub,
-        .assign_sub_wrap,
-        .assign_mod,
-        .assign_add,
-        .assign_add_wrap,
-        .assign_mul,
-        .assign_mul_wrap,
         .bang_equal,
         .bit_and,
         .bit_or,
