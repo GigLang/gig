@@ -1,0 +1,75 @@
+// MODE: test
+// The public face of std.fmt, std.Io.Writer and std.Io.Reader as a user of the library sees it.
+const std = @import("std");
+const testing = std.testing;
+const Writer = std.Io.Writer;
+const Reader = std.Io.Reader;
+
+const Version = struct {
+    major: u32,
+    minor: u32,
+
+    pub fn format(self: Version, w: &Writer) Writer.Error!void {
+        try w.print("v{d}.{d}", .{ self.major, self.minor });
+    }
+};
+
+const Level = enum { debug, info, warn };
+
+test "format into a fixed buffer" {
+    const text = try std.fmt.bufPrint(64, "{f} at level {t}: {s} ({d:.2})", .{ Version{ .major = 1, .minor = 12 }, Level.warn, "careful", 0.125 });
+    try testing.expectEqualStrings("v1.12 at level warn: careful (0.13)", text[0][0..text[1]]);
+}
+
+test "write with a Writer" {
+    const buffer = Writer.Fixed(128).init();
+    const w = buffer.writer();
+    try w.writeAll("name=");
+    try w.print("{s:>6}", .{"gig"});
+    try w.writeByte(';');
+    try w.splatByteAll('.', 3);
+    try w.writeInt(u16, 0x0102, .big);
+    try testing.expectEqualSlices(u8, "name=   gig;...\x01\x02", buffer.buffered());
+}
+
+test "format into the heap and back out of it" {
+    const out = try std.fmt.allocPrint(testing.allocator, "{d} {x} {b} {o} {c}", .{ 255, 255, 5, 8, 'z' });
+    try testing.expectEqualStrings("255 ff 101 10 z", out.asSlice());
+    testing.allocator.free(u8, move out);
+}
+
+test "count and comptimePrint" {
+    try testing.expectEqual(@as(u64, 11), std.fmt.count("{s} {s}", .{ "hello", "world" }));
+    try testing.expectEqualStrings("answer: 42", std.fmt.comptimePrint("answer: {d}", .{42}));
+}
+
+test "read what was written" {
+    const buffer = Writer.Fixed(64).init();
+    const w = buffer.writer();
+    try w.print("{d}\n{d}\n", .{ 12, 345 });
+    try w.writeInt(u32, 0xdeadbeef, .little);
+
+    const source = Reader.Fixed.init(buffer.buffered());
+    const r = source.reader();
+    try testing.expectEqualStrings("12", (try r.takeDelimiter('\n')).?);
+    try testing.expectEqual(@as(u16, 345), try std.fmt.parseInt(u16, (try r.takeDelimiter('\n')).?, 10));
+    try testing.expectEqual(@as(u32, 0xdeadbeef), try r.takeInt(u32, .little));
+    try testing.expectError(error.EndOfStream, r.takeByte());
+}
+
+test "parse numbers" {
+    try testing.expectEqual(@as(i32, -42), try std.fmt.parseInt(i32, "-42", 10));
+    try testing.expectEqual(@as(u8, 0xff), try std.fmt.parseInt(u8, "0xff", 0));
+    try testing.expectError(error.Overflow, std.fmt.parseInt(u8, "256", 10));
+    try testing.expectError(error.InvalidCharacter, std.fmt.parseInt(u8, "12x", 10));
+}
+
+test "expectFmt" {
+    try testing.expectFmt("[  42]", "[{d:>4}]", .{42});
+    try testing.expectFmt("1.5e0", "{e}", .{1.5});
+    try testing.expectFmt("{ 1, 2, 3 }", "{any}", .{[3]u8{ 1, 2, 3 }});
+}
+
+test "debug.print goes to stderr" {
+    std.debug.print("std.debug.print: {d} + {d} = {d}\n", .{ 1, 2, 3 });
+}

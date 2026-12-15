@@ -1,0 +1,1593 @@
+//! String formatting and parsing.
+//!
+//! The formatting entry point is `std.Io.Writer.print`; the functions here make strings out of it
+//! (`bufPrint`, `allocPrint`, `count`, `comptimePrint`), define the format-string language (`Placeholder`
+//! and friends) and parse text back (`parseInt`, `parseFloat`).
+//!
+//! Deviations from Zig, all consequences of the language (see `doc/stdlib-port/fmt-io.md`):
+//!
+//! * Gig has no mutable output slices: `bufPrint(N, fmt, args)` returns the `[N]u8` and the used length, and
+//!   `allocPrint` returns `unique OwnedSlice(u8)`.
+//! * A reference `&T` is printed as the `T` it points to (Zig prints the address); `{*}` prints the address.
+//! * The format-string parser is a set of pure comptime functions rather than a stateful `Parser`.
+
+const std = @import("std.gig");
+const Writer = std.Io.Writer;
+const Allocator = std.mem.Allocator;
+
+pub const float = @import("fmt/float.gig");
+pub const comptimePrint = @import("fmt/comptime_print.gig").comptimePrint;
+pub const parseFloat = @import("fmt/parse_float.gig").parseFloat;
+pub const ParseFloatError = @import("fmt/parse_float.gig").ParseFloatError;
+
+pub const default_max_depth = 3;
+
+pub const Alignment = enum {
+    left,
+    center,
+    right,
+};
+
+pub const Case = enum { lower, upper };
+
+const default_alignment: Alignment = .right;
+const default_fill_char: u8 = ' ';
+
+pub const Options = struct {
+    precision: ?usize = null,
+    width: ?usize = null,
+    alignment: Alignment = .right,
+    fill: u8 = ' ',
+
+    pub fn toNumber(o: Options, mode: Number.Mode, case: Case) Number {
+        return .{
+            .mode = mode,
+            .case = case,
+            .precision = o.precision,
+            .width = o.width,
+            .alignment = o.alignment,
+            .fill = o.fill,
+        };
+    }
+};
+
+pub const Number = struct {
+    mode: Mode = .decimal,
+    /// Affects hex digits as well as floating point "inf"/"INF".
+    case: Case = .lower,
+    precision: ?usize = null,
+    width: ?usize = null,
+    alignment: Alignment = .right,
+    fill: u8 = ' ',
+
+    pub const Mode = enum {
+        decimal,
+        binary,
+        octal,
+        hex,
+        scientific,
+
+        pub fn base(mode: Mode) ?u8 {
+            return switch (mode) {
+                .decimal => 10,
+                .binary => 2,
+                .octal => 8,
+                .hex => 16,
+                .scientific => null,
+            };
+        }
+    };
+};
+
+pub const Specifier = union(enum) {
+    none,
+    number: usize,
+    named: []u8,
+};
+
+// ---- the format string language -----------------------------------------------------------------------
+//
+// `{[argument][specifier]:[fill][alignment][width].[precision]}`, see `std.Io.Writer.print`. Zig parses with
+// a cursor that is advanced by method calls; there is no mutation here, so every step takes an index and
+// returns the next one. All of it runs at comptime.
+
+pub const Placeholder = struct {
+    specifier_arg: []u8,
+    fill: u8,
+    alignment: Alignment,
+    arg: Specifier,
+    width: Specifier,
+    precision: Specifier,
+
+    /// Parses the text between `{` and `}`.
+    pub fn parse(comptime bytes: []u8) Placeholder {
+        const arg = parseSpecifier(bytes, 0);
+        const spec_end = until(bytes, arg.next, ':');
+        const specifier_arg = bytes[arg.next..spec_end];
+        const after_colon = if (spec_end < bytes.len) spec_end + 1 else spec_end;
+
+        // The fill byte, if present: it must be followed by an alignment specifier ('<', '^' or '>'); a
+        // leading '0' without alignment is the zero-fill flag of the width instead.
+        const has_fill = after_colon + 1 < bytes.len and isAlign(bytes[after_colon + 1]);
+        const after_fill = if (has_fill) after_colon + 1 else after_colon;
+        const has_align = after_fill < bytes.len and isAlign(bytes[after_fill]);
+        const alignment: Alignment = if (has_align) switch (bytes[after_fill]) {
+            '<' => .left,
+            '^' => .center,
+            else => .right,
+        } else default_alignment;
+        const after_align = if (has_align) after_fill + 1 else after_fill;
+        const zero_flag = !has_fill and !has_align and after_align < bytes.len and bytes[after_align] == '0';
+        const fill: u8 = if (has_fill) bytes[after_colon] else if (zero_flag) '0' else default_fill_char;
+
+        const width = parseSpecifier(bytes, after_align);
+        // Skip the dot, if present.
+        if (width.next < bytes.len and bytes[width.next] != '.') {
+            @compileError("expected . or }, found '" ++ bytes[width.next..][0..1] ++ "'");
+        }
+        const precision_start = if (width.next < bytes.len) width.next + 1 else width.next;
+        const precision = parseSpecifier(bytes, precision_start);
+        if (precision.next < bytes.len) {
+            @compileError("extraneous trailing character '" ++ bytes[precision.next..][0..1] ++ "'");
+        }
+
+        return .{
+            .specifier_arg = specifier_arg,
+            .fill = fill,
+            .alignment = alignment,
+            .arg = arg.value,
+            .width = width.value,
+            .precision = precision.value,
+        };
+    }
+};
+
+fn isAlign(c: u8) bool {
+    return c == '<' or c == '^' or c == '>';
+}
+
+/// The index of the first `delimiter` at or after `i`, or `bytes.len`.
+///
+/// Loops, not recursion: comptime calls nest in the compiler (about 500 levels at most), and a format string
+/// can have a long stretch of literal text.
+fn until(bytes: []u8, i: usize, delimiter: u8) usize {
+    if (i >= bytes.len) return bytes.len;
+    for (bytes[i..], i..) |c, index| {
+        if (c == delimiter) return index;
+    }
+    return bytes.len;
+}
+
+const ParsedSpecifier = struct {
+    value: Specifier,
+    next: usize,
+};
+
+/// `[name]`, a number or nothing, at `i`.
+fn parseSpecifier(bytes: []u8, i: usize) ParsedSpecifier {
+    if (i < bytes.len and bytes[i] == '[') {
+        const close = until(bytes, i + 1, ']');
+        if (close >= bytes.len) @compileError("Expected closing ]");
+        return .{ .value = .{ .named = bytes[i + 1 .. close] }, .next = close + 1 };
+    }
+    const end = digitsEnd(bytes, i);
+    if (end == i) return .{ .value = .none, .next = i };
+    return .{ .value = .{ .number = digitsValue(bytes, i, end, 0) }, .next = end };
+}
+
+fn digitsEnd(bytes: []u8, i: usize) usize {
+    if (i >= bytes.len) return i;
+    for (bytes[i..], i..) |c, index| {
+        if (c < '0' or c > '9') return index;
+    }
+    return bytes.len;
+}
+
+fn digitsValue(bytes: []u8, i: usize, end: usize, acc: usize) usize {
+    if (i >= end) return acc;
+    tail return digitsValue(bytes, i + 1, end, acc * 10 + (bytes[i] - '0'));
+}
+
+/// The index of the field called `name` in the tuple or struct type `T`.
+pub fn fieldIndex(comptime T: type, comptime name: []u8) ?usize {
+    const names = @typeInfo(T).@"struct".field_names;
+    return fieldIndexFrom(names, name, 0);
+}
+
+fn fieldIndexFrom(names: [][:0]u8, name: []u8, i: usize) ?usize {
+    if (i >= names.len) return null;
+    if (std.mem.eql(u8, names[i], name)) return i;
+    tail return fieldIndexFrom(names, name, i + 1);
+}
+
+/// A piece of a format string: literal text or a placeholder together with the argument it takes.
+pub const Piece = struct {
+    /// The text to write, for a literal.
+    literal: []u8,
+    is_placeholder: bool,
+    placeholder: Placeholder,
+    /// The index of the argument to format, for a placeholder.
+    arg_index: usize,
+    /// The bit mask of the arguments this piece uses (the argument itself, a width or a precision).
+    used: u32,
+    /// Where the next piece starts in the format string.
+    next: usize,
+    /// The index of the next argument that has no explicit position.
+    next_auto: usize,
+};
+
+const no_placeholder: Placeholder = .{
+    .specifier_arg = "",
+    .fill = ' ',
+    .alignment = .right,
+    .arg = .none,
+    .width = .none,
+    .precision = .none,
+};
+
+fn literalPiece(text: []u8, next: usize, auto: usize) Piece {
+    return .{
+        .literal = text,
+        .is_placeholder = false,
+        .placeholder = no_placeholder,
+        .arg_index = 0,
+        .used = 0,
+        .next = next,
+        .next_auto = auto,
+    };
+}
+
+fn argIndexOf(comptime Args: type, spec: Specifier, auto: usize) usize {
+    return switch (spec) {
+        .none => auto,
+        .number => |n| n,
+        .named => |name| fieldIndex(Args, name) orelse @compileError("no argument with name '" ++ name ++ "'"),
+    };
+}
+
+fn bitFor(index: usize, nargs: usize) u32 {
+    if (index >= nargs) @compileError("too few arguments");
+    return @as(u32, 1) << @as(u5, @intCast(index));
+}
+
+/// The piece of `fmt` that starts at index `i`; `auto` is the index of the next argument without a position.
+pub fn pieceAt(comptime Args: type, fmt: []u8, i: usize, auto: usize) Piece {
+    const nargs = @typeInfo(Args).@"struct".field_names.len;
+    if (fmt[i] == '}') {
+        if (i + 1 < fmt.len and fmt[i + 1] == '}') return literalPiece(fmt[i .. i + 1], i + 2, auto);
+        @compileError("missing opening {");
+    }
+    if (fmt[i] != '{') {
+        const stop = nextBrace(fmt, i);
+        return literalPiece(fmt[i..stop], stop, auto);
+    }
+    if (i + 1 < fmt.len and fmt[i + 1] == '{') return literalPiece(fmt[i .. i + 1], i + 2, auto);
+    const close = until(fmt, i + 1, '}');
+    if (close >= fmt.len) @compileError("missing closing }");
+    const ph = Placeholder.parse(fmt[i + 1 .. close]);
+    const width_used: u32 = switch (ph.width) {
+        .named => |name| bitFor(argIndexOf(Args, .{ .named = name }, 0), nargs),
+        else => 0,
+    };
+    const precision_used: u32 = switch (ph.precision) {
+        .named => |name| bitFor(argIndexOf(Args, .{ .named = name }, 0), nargs),
+        else => 0,
+    };
+    const index = argIndexOf(Args, ph.arg, auto);
+    return .{
+        .literal = "",
+        .is_placeholder = true,
+        .placeholder = ph,
+        .arg_index = index,
+        .used = bitFor(index, nargs) | width_used | precision_used,
+        .next = close + 1,
+        .next_auto = if (ph.arg == .none) auto + 1 else auto,
+    };
+}
+
+fn nextBrace(fmt: []u8, i: usize) usize {
+    if (i >= fmt.len) return fmt.len;
+    for (fmt[i..], i..) |c, index| {
+        if (c == '{' or c == '}') return index;
+    }
+    return fmt.len;
+}
+
+/// The `k`-th piece of `fmt`, counting from 0.
+pub fn nthPiece(comptime Args: type, fmt: []u8, k: usize) Piece {
+    return nthPieceFrom(Args, fmt, k, 0, 0);
+}
+
+fn nthPieceFrom(comptime Args: type, fmt: []u8, k: usize, i: usize, auto: usize) Piece {
+    const p = pieceAt(Args, fmt, i, auto);
+    if (k == 0) return p;
+    tail return nthPieceFrom(Args, fmt, k - 1, p.next, p.next_auto);
+}
+
+/// How many pieces `fmt` has, and the bit mask of the arguments they use.
+pub const Scan = struct {
+    pieces: usize,
+    used: u32,
+};
+
+pub fn scan(comptime Args: type, fmt: []u8) Scan {
+    return scanFrom(Args, fmt, 0, 0, 0, 0);
+}
+
+fn scanFrom(comptime Args: type, fmt: []u8, i: usize, auto: usize, pieces: usize, used: u32) Scan {
+    if (i >= fmt.len) return .{ .pieces = pieces, .used = used };
+    const p = pieceAt(Args, fmt, i, auto);
+    tail return scanFrom(Args, fmt, p.next, p.next_auto, pieces + 1, used | p.used);
+}
+
+pub const BufPrintError = error{
+    /// The array of `N` bytes was too small for the formatted text.
+    NoSpaceLeft,
+};
+
+/// Formats into an array of `N` bytes. Gig has no mutable output slices, so unlike Zig's `bufPrint(buf, ...)`
+/// the buffer is a result: the array and the number of bytes of it that are the text.
+pub fn bufPrint(comptime N: usize, comptime fmt: []u8, args: anytype) BufPrintError!struct { [N]u8, usize } {
+    const fx = Writer.Fixed(N).init();
+    const w = fx.writer();
+    w.print(fmt, args) catch return error.NoSpaceLeft;
+    return .{ fx.buf, fx.end };
+}
+
+/// Counts the characters needed for format.
+pub fn count(comptime fmt: []u8, args: anytype) u64 {
+    const d = Writer.Discarding.init();
+    const w = d.writer();
+    w.print(fmt, args) catch unreachable;
+    return d.count();
+}
+
+/// Formats into a new block that `allocator` provides. The caller owns the result and releases it with
+/// `allocator.free(u8, move result)`.
+pub fn allocPrint(allocator: Allocator, comptime fmt: []u8, args: anytype) Allocator.Error!unique std.mem.OwnedSlice(u8) {
+    const aw = try Writer.Allocating.init(allocator);
+    const w = aw.writer();
+    w.print(fmt, args) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
+test {
+    _ = Writer;
+    _ = std.Io.Reader;
+    _ = float;
+    _ = @import("fmt/comptime_print.gig");
+    _ = @import("fmt/parse_float.gig");
+}
+
+// ---- number parsing -----------------------------------------------------------------------------------
+
+pub const ParseIntError = error{
+    /// The result cannot fit in the type specified.
+    Overflow,
+    /// The input was empty or contained an invalid character.
+    InvalidCharacter,
+};
+
+/// Parses the string `buf` as signed or unsigned representation in the
+/// specified base of an integral value of type `T`.
+///
+/// When `base` is zero the string prefix is examined to detect the true base:
+///  * A prefix of "0b" implies base=2,
+///  * A prefix of "0o" implies base=8,
+///  * A prefix of "0x" implies base=16,
+///  * Otherwise base=10 is assumed.
+///
+/// Ignores '_' character in `buf`.
+/// See also `parseUnsigned`.
+pub fn parseInt(comptime T: type, buf: []u8, base: u8) ParseIntError!T {
+    return parseIntWithGenericCharacter(T, u8, buf, base);
+}
+
+/// Like `parseInt`, but with a generic `Character` type.
+pub fn parseIntWithGenericCharacter(
+    comptime Result: type,
+    comptime Character: type,
+    buf: []Character,
+    base: u8,
+) ParseIntError!Result {
+    if (buf.len == 0) return error.InvalidCharacter;
+    if (buf[0] == '+') return parseIntWithSign(Result, Character, buf[1..], base, .pos);
+    if (buf[0] == '-') return parseIntWithSign(Result, Character, buf[1..], base, .neg);
+    return parseIntWithSign(Result, Character, buf, base, .pos);
+}
+
+fn lowerChar(c: u8) u8 {
+    return if (c >= 'A' and c <= 'Z') c + ('a' - 'A') else c;
+}
+
+fn parseIntWithSign(
+    comptime Result: type,
+    comptime Character: type,
+    buf: []Character,
+    base: u8,
+    comptime sign: enum { pos, neg },
+) ParseIntError!Result {
+    if (buf.len == 0) return error.InvalidCharacter;
+
+    // Detect the base by looking at the prefix, when asked to.
+    const prefixed = base == 0 and buf.len > 2 and buf[0] == '0' and buf[1] <= 0xff;
+    const prefix_base: u8 = if (!prefixed) 0 else switch (lowerChar(@intCast(buf[1]))) {
+        'b' => 2,
+        'o' => 8,
+        'x' => 16,
+        else => 0,
+    };
+    // Treat it as a decimal number by default.
+    const buf_base: u8 = if (base != 0) base else if (prefix_base != 0) prefix_base else 10;
+    const buf_start = if (base == 0 and prefix_base != 0) buf[2..] else buf;
+
+    // accumulate into Accumulate which is always 8 bits or larger. this prevents
+    // `buf_base` from overflowing Result.
+    const info = @typeInfo(Result).int;
+    const Accumulate = @Int(info.signedness, @max(8, info.bits));
+
+    if (buf_start.len == 0) return error.InvalidCharacter;
+    if (buf_start[0] == '_' or buf_start[buf_start.len - 1] == '_') return error.InvalidCharacter;
+
+    const accumulate = try accumulateDigits(Accumulate, Character, buf_start, 0, buf_base, 0, sign == .neg);
+    if (Result == Accumulate) return accumulate;
+    return castInt(Result, accumulate) orelse error.Overflow;
+}
+
+fn castInt(comptime T: type, value: anytype) ?T {
+    if (value < std.math.minInt(T) or value > std.math.maxInt(T)) return null;
+    return @intCast(value);
+}
+
+fn accumulateDigits(
+    comptime Accumulate: type,
+    comptime Character: type,
+    buf: []Character,
+    i: usize,
+    base: u8,
+    accumulate: Accumulate,
+    negative: bool,
+) ParseIntError!Accumulate {
+    if (i >= buf.len) return accumulate;
+    const c = buf[i];
+    if (c == '_') tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, accumulate, negative);
+    if (c > 0xff) return error.InvalidCharacter;
+    const digit = try charToDigit(@intCast(c), base);
+    if (accumulate != 0) {
+        const scaled = @mulWithOverflow(accumulate, castInt(Accumulate, base) orelse return error.Overflow);
+        if (scaled[1] != 0) return error.Overflow;
+        const digit_value: Accumulate = castInt(Accumulate, digit) orelse return error.Overflow;
+        const next = if (negative) @subWithOverflow(scaled[0], digit_value) else @addWithOverflow(scaled[0], digit_value);
+        if (next[1] != 0) return error.Overflow;
+        tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, next[0], negative);
+    }
+    if (negative) {
+        // The first digit of a negative number.
+        // Consider parsing "-4" as an i3.
+        // This should work, but positive 4 overflows i3, so we can't cast the digit to T and subtract.
+        const first: Accumulate = castInt(Accumulate, -@as(i16, digit)) orelse return error.Overflow;
+        tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, first, negative);
+    }
+    const first: Accumulate = castInt(Accumulate, digit) orelse return error.Overflow;
+    tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, first, negative);
+}
+
+/// Parses the string `buf` as unsigned representation in the specified base
+/// of an integral value of type `T`.
+///
+/// When `base` is zero the string prefix is examined to detect the true base:
+///  * A prefix of "0b" implies base=2,
+///  * A prefix of "0o" implies base=8,
+///  * A prefix of "0x" implies base=16,
+///  * Otherwise base=10 is assumed.
+///
+/// Ignores '_' character in `buf`.
+/// See also `parseInt`.
+pub fn parseUnsigned(comptime T: type, buf: []u8, base: u8) ParseIntError!T {
+    return parseIntWithSign(T, u8, buf, base, .pos);
+}
+
+fn endsWithByte(bytes: []u8, byte: u8) bool {
+    return bytes.len > 0 and bytes[bytes.len - 1] == byte;
+}
+
+/// Parses a number like '2G', '2Gi', or '2GiB'.
+pub fn parseIntSizeSuffix(buf: []u8, digit_base: u8) ParseIntError!usize {
+    const without_B = if (endsWithByte(buf, 'B')) buf[0 .. buf.len - 1] else buf;
+    const binary = endsWithByte(without_B, 'i');
+    const without_i = if (binary) without_B[0 .. without_B.len - 1] else without_B;
+    const magnitude_base: usize = if (binary) 1024 else 1000;
+    if (without_i.len == 0) return error.InvalidCharacter;
+    const orders_of_magnitude: usize = switch (without_i[without_i.len - 1]) {
+        'k', 'K' => 1,
+        'M' => 2,
+        'G' => 3,
+        'T' => 4,
+        'P' => 5,
+        'E' => 6,
+        'Z' => 7,
+        'Y' => 8,
+        'R' => 9,
+        'Q' => 10,
+        else => 0,
+    };
+    if (orders_of_magnitude == 0 and without_i.len != without_B.len) return error.InvalidCharacter;
+    const without_suffix = if (orders_of_magnitude > 0) without_i[0 .. without_i.len - 1] else without_i;
+    const multiplier = try powUsize(magnitude_base, orders_of_magnitude, 1);
+    const number = try parseInt(usize, without_suffix, digit_base);
+    const product = @mulWithOverflow(number, multiplier);
+    if (product[1] != 0) return error.Overflow;
+    return product[0];
+}
+
+fn powUsize(base: usize, exponent: usize, acc: usize) error{Overflow}!usize {
+    if (exponent == 0) return acc;
+    const next = @mulWithOverflow(acc, base);
+    if (next[1] != 0) return error.Overflow;
+    tail return powUsize(base, exponent - 1, next[0]);
+}
+
+/// Converts values in the range [0, 100) to a base 10 string.
+pub fn digits2(value: u8) [2]u8 {
+    return .{ '0' + value / 10, '0' + value % 10 };
+}
+
+/// Renders the integer `value` into an array of `N` bytes, which must be enough, and returns it with the
+/// number of bytes used. Zig's `printInt(buffer, ...)` writes into a slice and returns the end index.
+pub fn printInt(comptime N: usize, value: anytype, base: u8, case: Case, options: Options) struct { [N]u8, usize } {
+    const fx = Writer.Fixed(N).init();
+    const w = fx.writer();
+    w.printInt(value, base, case, options) catch unreachable;
+    return .{ fx.buf, fx.end };
+}
+
+pub fn charToDigit(c: u8, base: u8) (error{InvalidCharacter}!u8) {
+    const value = switch (c) {
+        '0'...'9' => c - '0',
+        'A'...'Z' => c - 'A' + 10,
+        'a'...'z' => c - 'a' + 10,
+        else => return error.InvalidCharacter,
+    };
+
+    if (value >= base) return error.InvalidCharacter;
+
+    return value;
+}
+
+pub fn digitToChar(digit: u8, case: Case) u8 {
+    return switch (digit) {
+        0...9 => digit + '0',
+        10...35 => digit + ((if (case == .upper) @as(u8, 'A') else @as(u8, 'a')) - 10),
+        else => unreachable,
+    };
+}
+
+// ---- hexadecimal --------------------------------------------------------------------------------------
+
+pub const hex_charset = "0123456789abcdef";
+
+/// Encodes a sequence of bytes as hexadecimal digits.
+/// Returns an array containing the encoded bytes.
+pub fn bytesToHex(input: anytype, case: Case) [input.len * 2]u8 {
+    if (input.len == 0) return [_]u8{};
+    comptime std.debug.assert(@TypeOf(input[0]) == u8); // elements to encode must be unsigned bytes
+    const bytes: []u8 = switch (@typeInfo(@TypeOf(input))) {
+        .array => &input,
+        else => input,
+    };
+    return std.mem.arrayGenerateCtx(u8, input.len * 2, HexCtx{ .input = bytes, .case = case }, &hexAt);
+}
+
+const HexCtx = struct {
+    input: []u8,
+    case: Case,
+};
+
+fn hexAt(ctx: HexCtx, i: usize) u8 {
+    const b = ctx.input[i / 2];
+    return digitToChar(if (i % 2 == 0) b >> 4 else b & 15, ctx.case);
+}
+
+/// Decodes the sequence of bytes represented by the specified string of hexadecimal characters. Gig has no
+/// mutable output slices: the result is an array of `N` bytes (the capacity) and the number of them that
+/// were decoded.
+pub fn hexToBytes(comptime N: usize, input: []u8) (error{ InvalidLength, NoSpaceLeft, InvalidCharacter }!struct { [N]u8, usize }) {
+    // Expect 0 or n pairs of hexadecimal digits.
+    if (input.len & 1 != 0)
+        return error.InvalidLength;
+    if (N * 2 < input.len)
+        return error.NoSpaceLeft;
+    // Check the characters first, so that the generator below cannot fail.
+    try checkHex(input, 0);
+    return .{ std.mem.arrayGenerateCtx(u8, N, input, &byteAt), input.len / 2 };
+}
+
+fn checkHex(input: []u8, i: usize) error{InvalidCharacter}!void {
+    if (i >= input.len) return;
+    _ = try charToDigit(input[i], 16);
+    tail return checkHex(input, i + 1);
+}
+
+fn byteAt(input: []u8, i: usize) u8 {
+    if (i * 2 + 1 >= input.len) return 0;
+    const hi = charToDigit(input[i * 2], 16) catch unreachable;
+    const lo = charToDigit(input[i * 2 + 1], 16) catch unreachable;
+    return (hi << 4) | lo;
+}
+
+/// Converts an unsigned integer of any multiple of u8 to an array of lowercase
+/// hex bytes, little endian.
+pub fn hex(x: anytype) [@typeInfo(@TypeOf(x)).int.bits / 4]u8 {
+    comptime std.debug.assert(@typeInfo(@TypeOf(x)).int.signedness == .unsigned);
+    return std.mem.arrayGenerateCtx(u8, @typeInfo(@TypeOf(x)).int.bits / 4, x, hexOfInt(@TypeOf(x)));
+}
+
+fn hexOfInt(comptime T: type) fn (T, usize) u8 {
+    return struct {
+        fn at(x: T, i: usize) u8 {
+            const byte: u8 = @truncate(x >> @as(std.math.Log2Int(T), @intCast(8 * (i / 2))));
+            return hex_charset[if (i % 2 == 0) byte >> 4 else byte & 15];
+        }
+    }.at;
+}
+
+// ---- helpers for `{f}` ----------------------------------------------------------------------------------
+
+/// Creates a type suitable for instantiating and passing to a "{f}" placeholder.
+pub fn Alt(
+    comptime Data: type,
+    comptime formatFn: fn (data: Data, writer: &Writer) Writer.Error!void,
+) type {
+    return struct {
+        data: Data,
+        pub inline fn format(self: @This(), writer: &Writer) Writer.Error!void {
+            try formatFn(self.data, writer);
+        }
+    };
+}
+
+/// Helper for calling alternate format methods besides one named "format".
+pub fn alt(
+    context: anytype,
+    comptime func_name: @EnumLiteral(),
+) Alt(@TypeOf(context), @field(@TypeOf(context), @tagName(func_name))) {
+    return .{ .data = context };
+}
+
+/// The bytes of a slice as hexadecimal digits when used with `{f}`.
+pub const SliceHex = struct {
+    bytes: []u8,
+    case: Case,
+
+    pub fn format(self: SliceHex, w: &Writer) Writer.Error!void {
+        return w.printHex(self.bytes, self.case);
+    }
+};
+
+/// For `{f}`: the bytes of `bytes` as lowercase hexadecimal digits.
+pub fn fmtSliceHexLower(bytes: []u8) SliceHex {
+    return .{ .bytes = bytes, .case = .lower };
+}
+
+/// For `{f}`: the bytes of `bytes` as uppercase hexadecimal digits.
+pub fn fmtSliceHexUpper(bytes: []u8) SliceHex {
+    return .{ .bytes = bytes, .case = .upper };
+}
+
+/// A byte count in SI (`decimal`) or IEC (`binary`) units when used with `{f}`.
+pub const IntSize = struct {
+    value: u64,
+    units: Writer.ByteSizeUnits,
+
+    pub fn format(self: IntSize, w: &Writer) Writer.Error!void {
+        return switch (self.units) {
+            .decimal => w.printByteSize(self.value, .decimal, .{}),
+            .binary => w.printByteSize(self.value, .binary, .{}),
+        };
+    }
+};
+
+/// For `{f}`: `value` bytes as `1.5kB`.
+pub fn fmtIntSizeDec(value: u64) IntSize {
+    return .{ .value = value, .units = .decimal };
+}
+
+/// For `{f}`: `value` bytes as `1.5KiB`.
+pub fn fmtIntSizeBin(value: u64) IntSize {
+    return .{ .value = value, .units = .binary };
+}
+
+const expectFmt = std.testing.expectFmt;
+const testing = std.testing;
+
+test "escaped braces" {
+    try expectFmt("escaped: {{foo}}\n", "escaped: {{{{foo}}}}\n", .{});
+    try expectFmt("escaped: {foo}\n", "escaped: {{foo}}\n", .{});
+}
+
+test "int.small" {
+    {
+        const value: u3 = 0b101;
+        try expectFmt("u3: 5\n", "u3: {}\n", .{value});
+    }
+}
+
+test "int.specifier" {
+    {
+        const value: u8 = 'a';
+        try expectFmt("u8: a\n", "u8: {c}\n", .{value});
+    }
+    {
+        const value: u8 = 0b1100;
+        try expectFmt("u8: 0b1100\n", "u8: 0b{b}\n", .{value});
+    }
+    {
+        const value: u16 = 0o1234;
+        try expectFmt("u16: 0o1234\n", "u16: 0o{o}\n", .{value});
+    }
+}
+
+test "optional" {
+    {
+        const value: ?i32 = 1234;
+        try expectFmt("optional: 1234\n", "optional: {?}\n", .{value});
+        try expectFmt("optional: 1234\n", "optional: {?d}\n", .{value});
+        try expectFmt("optional: 4d2\n", "optional: {?x}\n", .{value});
+    }
+    {
+        const value: ?[]u8 = "string";
+        try expectFmt("optional: string\n", "optional: {?s}\n", .{value});
+    }
+    {
+        const value: ?i32 = null;
+        try expectFmt("optional: null\n", "optional: {?}\n", .{value});
+    }
+}
+
+test "error" {
+    {
+        const value: anyerror!i32 = 1234;
+        try expectFmt("error union: 1234\n", "error union: {!}\n", .{value});
+        try expectFmt("error union: 1234\n", "error union: {!d}\n", .{value});
+        try expectFmt("error union: 4d2\n", "error union: {!x}\n", .{value});
+    }
+    {
+        const value: anyerror![]u8 = "string";
+        try expectFmt("error union: string\n", "error union: {!s}\n", .{value});
+    }
+    {
+        const value: anyerror!i32 = error.InvalidChar;
+        try expectFmt("error union: error.InvalidChar\n", "error union: {!}\n", .{value});
+    }
+}
+
+test "int.padded" {
+    try expectFmt("u8: '   1'", "u8: '{:4}'", .{@as(u8, 1)});
+    try expectFmt("u8: '1000'", "u8: '{:0<4}'", .{@as(u8, 1)});
+    try expectFmt("u8: '0001'", "u8: '{:0>4}'", .{@as(u8, 1)});
+    try expectFmt("u8: '0100'", "u8: '{:0^4}'", .{@as(u8, 1)});
+    try expectFmt("i8: '-1  '", "i8: '{:<4}'", .{@as(i8, -1)});
+    try expectFmt("i8: '  -1'", "i8: '{:>4}'", .{@as(i8, -1)});
+    try expectFmt("i8: ' -1 '", "i8: '{:^4}'", .{@as(i8, -1)});
+    try expectFmt("i16: '-1234'", "i16: '{:4}'", .{@as(i16, -1234)});
+    try expectFmt("i16: '+1234'", "i16: '{:4}'", .{@as(i16, 1234)});
+    try expectFmt("i16: '-12345'", "i16: '{:4}'", .{@as(i16, -12345)});
+    try expectFmt("i16: '+12345'", "i16: '{:4}'", .{@as(i16, 12345)});
+    try expectFmt("u16: '12345'", "u16: '{:4}'", .{@as(u16, 12345)});
+}
+
+test "buffer" {
+    const fx = Writer.Fixed(32).init();
+    const w = fx.writer();
+    try w.printValue("", .{}, 1234, default_max_depth);
+    try testing.expectEqualStrings("1234", fx.buffered());
+
+    fx.reset();
+    try w.printValue("c", .{}, 'a', default_max_depth);
+    try testing.expectEqualStrings("a", fx.buffered());
+
+    fx.reset();
+    try w.printValue("b", .{}, 0b1100, default_max_depth);
+    try testing.expectEqualStrings("1100", fx.buffered());
+}
+
+test "array" {
+    const value: [3]u8 = "abc".*;
+    try expectFmt("array: abc\n", "array: {s}\n", .{value});
+    try expectFmt("array: 616263\n", "array: {x}\n", .{value});
+    try expectFmt("array: { 97, 98, 99 }\n", "array: {any}\n", .{value});
+    try expectFmt("array: abc\n", "array: {s}\n", .{&value});
+    try expectFmt("array: 616263\n", "array: {x}\n", .{&value});
+    try expectFmt("array: { 97, 98, 99 }\n", "array: {any}\n", .{&value});
+    try expectFmt("array: abc\n", "array: {s}\n", .{value[0..]});
+    try expectFmt("array: { 97, 98, 99 }\n", "array: {any}\n", .{value[0..]});
+}
+
+const S1 = struct {
+    x: u8,
+};
+
+const S2 = struct {
+    x: u8,
+
+    pub fn format(s: S2, writer: &Writer) Writer.Error!void {
+        try writer.print("S2({})", .{s.x});
+    }
+};
+
+test "slice" {
+    {
+        const value: []u8 = "abc";
+        try expectFmt("slice: abc\n", "slice: {s}\n", .{value});
+        try expectFmt("slice: 616263\n", "slice: {x}\n", .{value});
+        try expectFmt("slice: { 97, 98, 99 }\n", "slice: {any}\n", .{value});
+    }
+    {
+        const null_term_slice: [:0]u8 = "\x00hello\x00";
+        try expectFmt("buf: \x00hello\x00\n", "buf: {s}\n", .{null_term_slice});
+    }
+
+    try expectFmt("buf: Test\n Other text", "buf: {s}\n Other text", .{"Test"});
+
+    {
+        const int_slice = [_]u32{ 1, 4096, 391891, 1111111111 };
+        const input: []u32 = &int_slice;
+        try expectFmt("int: { 1, 4096, 391891, 1111111111 }", "int: {any}", .{input});
+    }
+    {
+        const struct_slice: []S1 = &[_]S1{ S1{ .x = 8 }, S1{ .x = 42 } };
+        try expectFmt("slice: { .{ .x = 8 }, .{ .x = 42 } }", "slice: {any}", .{struct_slice});
+    }
+    {
+        const struct_slice: []S2 = &[_]S2{ S2{ .x = 8 }, S2{ .x = 42 } };
+        try expectFmt("slice: { .{ .x = 8 }, .{ .x = 42 } }", "slice: {any}", .{struct_slice});
+    }
+}
+
+test "struct" {
+    {
+        const Struct = struct {
+            field: u8,
+        };
+        const value = Struct{ .field = 42 };
+        try expectFmt("struct: .{ .field = 42 }\n", "struct: {}\n", .{value});
+        try expectFmt("struct: .{ .field = 42 }\n", "struct: {}\n", .{&value});
+    }
+    {
+        const Struct = struct {
+            a: u0,
+            b: u1,
+        };
+        const value = Struct{ .a = 0, .b = 1 };
+        try expectFmt("struct: .{ .a = 0, .b = 1 }\n", "struct: {}\n", .{value});
+    }
+
+    const S = struct {
+        a: u32,
+        b: anyerror,
+    };
+
+    const inst = S{
+        .a = 456,
+        .b = error.Unused,
+    };
+
+    try expectFmt(".{ .a = 456, .b = error.Unused }", "{}", .{inst});
+    // Tuples
+    try expectFmt(".{ }", "{}", .{.{}});
+    try expectFmt(".{ -1 }", "{}", .{.{-1}});
+    try expectFmt(".{ -1, 42, 25000 }", "{}", .{.{ -1, 42, 25000 }});
+}
+
+test "enum" {
+    const Enum = enum {
+        One,
+        Two,
+    };
+    const value = Enum.Two;
+    try expectFmt("enum: .Two\n", "enum: {}\n", .{value});
+    try expectFmt("enum: .Two\n", "enum: {}\n", .{&value});
+    try expectFmt("enum: .One\n", "enum: {}\n", .{Enum.One});
+    try expectFmt("enum: .Two\n", "enum: {}\n", .{Enum.Two});
+
+    const E = enum {
+        One,
+        Two,
+        Three,
+    };
+
+    const inst = E.Two;
+
+    try expectFmt(".Two", "{}", .{inst});
+}
+
+test "non-exhaustive enum" {
+    const Enum = enum(u16) {
+        One = 0x000f,
+        Two = 0xbeef,
+        _,
+    };
+    try expectFmt("enum: .One\n", "enum: {}\n", .{Enum.One});
+    try expectFmt("enum: .Two\n", "enum: {}\n", .{Enum.Two});
+    try expectFmt("enum: @fromBackingInt(4660)\n", "enum: {}\n", .{@as(Enum, @fromBackingInt(@intCast(0x1234)))});
+    try expectFmt("enum: f\n", "enum: {x}\n", .{Enum.One});
+    try expectFmt("enum: beef\n", "enum: {x}\n", .{Enum.Two});
+    try expectFmt("enum: BEEF\n", "enum: {X}\n", .{Enum.Two});
+    try expectFmt("enum: 1234\n", "enum: {x}\n", .{@as(Enum, @fromBackingInt(@intCast(0x1234)))});
+
+    try expectFmt("enum: 15\n", "enum: {d}\n", .{Enum.One});
+    try expectFmt("enum: 48879\n", "enum: {d}\n", .{Enum.Two});
+    try expectFmt("enum: 4660\n", "enum: {d}\n", .{@as(Enum, @fromBackingInt(@intCast(0x1234)))});
+}
+
+test "union" {
+    const TU = union(enum) {
+        float: f32,
+        int: u32,
+    };
+
+    const tu_inst: TU = .{ .int = 123 };
+    try expectFmt(".{ .int = 123 }", "{}", .{tu_inst});
+}
+
+test "struct.zero-size" {
+    const A = struct {
+        fn foo() void {}
+    };
+    const B = struct {
+        a: A,
+        c: i32,
+    };
+
+    const a = A{};
+    const b = B{ .a = a, .c = 0 };
+
+    try expectFmt(".{ .a = .{ }, .c = 0 }", "{}", .{b});
+}
+
+test "positional" {
+    try expectFmt("2 1 0", "{2} {1} {0}", .{ @as(usize, 0), @as(usize, 1), @as(usize, 2) });
+    try expectFmt("2 1 0", "{2} {1} {}", .{ @as(usize, 0), @as(usize, 1), @as(usize, 2) });
+    try expectFmt("0 0", "{0} {0}", .{@as(usize, 0)});
+    try expectFmt("0 1", "{} {1}", .{ @as(usize, 0), @as(usize, 1) });
+    try expectFmt("1 0 0 1", "{1} {} {0} {}", .{ @as(usize, 0), @as(usize, 1) });
+}
+
+test "enum-literal" {
+    try expectFmt(".hello_world", "{}", .{.hello_world});
+    try expectFmt("hello_world", "{t}", .{.hello_world});
+}
+
+test "padding" {
+    try expectFmt("Simple", "{s}", .{"Simple"});
+    try expectFmt("      1234", "{:10}", .{1234});
+    try expectFmt("      1234", "{:>10}", .{1234});
+    try expectFmt("======1234", "{:=>10}", .{1234});
+    try expectFmt("1234======", "{:=<10}", .{1234});
+    try expectFmt("   1234   ", "{:^10}", .{1234});
+    try expectFmt("===1234===", "{:=^10}", .{1234});
+    try expectFmt("====a", "{c:=>5}", .{'a'});
+    try expectFmt("==a==", "{c:=^5}", .{'a'});
+    try expectFmt("a====", "{c:=<5}", .{'a'});
+}
+
+test "padding.zero" {
+    try expectFmt("zero-pad: '0042'", "zero-pad: '{:04}'", .{42});
+    try expectFmt("std-pad: '        42'", "std-pad: '{:10}'", .{42});
+    try expectFmt("std-pad-1: '001'", "std-pad-1: '{:0>3}'", .{1});
+    try expectFmt("std-pad-2: '911'", "std-pad-2: '{:1<03}'", .{9});
+    try expectFmt("std-pad-3: '  1'", "std-pad-3: '{:>03}'", .{1});
+    try expectFmt("center-pad: '515'", "center-pad: '{:5^03}'", .{1});
+}
+
+test "null" {
+    const inst = null;
+    try expectFmt("null", "{}", .{inst});
+}
+
+test "type" {
+    try expectFmt("u8", "{}", .{u8});
+    try expectFmt("?f32", "{}", .{?f32});
+    try expectFmt("[]u8", "{}", .{[]u8});
+}
+
+test "named arguments" {
+    try expectFmt("hello world!", "{s} world{c}", .{ "hello", '!' });
+    try expectFmt("hello world!", "{[greeting]s} world{[punctuation]c}", .{ .punctuation = '!', .greeting = "hello" });
+    try expectFmt("hello world!", "{[1]s} world{[0]c}", .{ '!', "hello" });
+}
+
+test "runtime width specifier" {
+    const width: usize = 9;
+    try expectFmt("~~12345~~", "{d:~^[1]}", .{ 12345, width });
+    try expectFmt("~~12345~~", "{d:~^[width]}", .{ .string = 12345, .width = width });
+    try expectFmt("    12345", "{d:[1]}", .{ 12345, width });
+    try expectFmt("42     12345", "{d} {d:[2]}", .{ 42, 12345, width });
+}
+
+const R = union(enum) {
+    Leaf: i32,
+    Branch: struct { left: &R, right: &R },
+
+    pub fn format(self: R, writer: &Writer) Writer.Error!void {
+        return switch (self) {
+            .Leaf => |n| writer.print("Leaf({})", .{n}),
+            .Branch => |b| writer.print("Branch({f}, {f})", .{ b.left, b.right }),
+        };
+    }
+};
+
+test "recursive format function" {
+    const leaf: R = .{ .Leaf = 1 };
+    try expectFmt("Leaf(1)\n", "{f}\n", .{&leaf});
+    const leaf2: R = .{ .Leaf = 2 };
+    const tree: R = .{ .Branch = .{ .left = &leaf, .right = &leaf2 } };
+    try expectFmt("Branch(Leaf(1), Leaf(2))", "{f}", .{tree});
+}
+
+test "wide integers" {
+    try expectFmt("340282366920938463463374607431768211455", "{}", .{@as(u128, 0xffffffffffffffffffffffffffffffff)});
+    try expectFmt("-170141183460469231731687303715884105728", "{}", .{@as(i128, -0x80000000000000000000000000000000)});
+    try expectFmt("ffffffffffffffffffffffffffffffff", "{x}", .{@as(u128, 0xffffffffffffffffffffffffffffffff)});
+    try expectFmt("18446744073709551616", "{d}", .{@as(u65, 1) << 64});
+    try expectFmt("-9223372036854775808", "{}", .{@as(i64, -0x8000000000000000)});
+    try expectFmt("18446744073709551615", "{}", .{@as(u64, 0xffffffffffffffff)});
+    try expectFmt("1111", "{b}", .{@as(u4, 15)});
+    try expectFmt("0", "{}", .{@as(u0, 0)});
+    try expectFmt("0", "{}", .{@as(u128, 0)});
+}
+
+fn bits64(bits: u64) f64 {
+    return @bitCast(bits);
+}
+
+fn bits32(bits: u32) f32 {
+    return @bitCast(bits);
+}
+
+fn bits16(bits: u16) f16 {
+    return @bitCast(bits);
+}
+
+test "float.scientific" {
+    try expectFmt("f32: 1.34e0", "f32: {e}", .{@as(f32, 1.34)});
+    try expectFmt("f32: 1.234e1", "f32: {e}", .{@as(f32, 12.34)});
+    try expectFmt("f64: -1.234e11", "f64: {e}", .{@as(f64, -12.34e10)});
+    try expectFmt("f64: 9.99996e-40", "f64: {e}", .{@as(f64, 9.999960e-40)});
+}
+
+test "float.scientific.precision" {
+    try expectFmt("f64: 1.40971e-42", "f64: {e:.5}", .{@as(f64, 1.409706e-42)});
+    try expectFmt("f64: 1.00000e-9", "f64: {e:.5}", .{@as(f64, bits32(814313563))});
+    try expectFmt("f64: 7.81250e-3", "f64: {e:.5}", .{@as(f64, bits32(1006632960))});
+    // libc rounds 1.000005e5 to 1.00000e5 but zig does 1.00001e5.
+    // In fact, libc doesn't round a lot of 5 cases up when one past the precision point.
+    try expectFmt("f64: 1.00001e5", "f64: {e:.5}", .{@as(f64, bits32(1203982400))});
+}
+
+test "float.special" {
+    try expectFmt("f64: nan", "f64: {}", .{bits64(0x7ff8000000000000)});
+    try expectFmt("f64: -nan", "f64: {}", .{bits64(0xfff8000000000000)});
+    try expectFmt("f64: inf", "f64: {}", .{bits64(0x7ff0000000000000)});
+    try expectFmt("f64: -inf", "f64: {}", .{bits64(0xfff0000000000000)});
+}
+
+test "float.hexadecimal.special" {
+    try expectFmt("f64: nan", "f64: {x}", .{bits64(0x7ff8000000000000)});
+    try expectFmt("f64: -nan", "f64: {x}", .{bits64(0xfff8000000000000)});
+    try expectFmt("f64: inf", "f64: {x}", .{bits64(0x7ff0000000000000)});
+    try expectFmt("f64: -inf", "f64: {x}", .{bits64(0xfff0000000000000)});
+
+    try expectFmt("f64: 0x0.0p0", "f64: {x}", .{@as(f64, 0)});
+    try expectFmt("f64: -0x0.0p0", "f64: {x}", .{bits64(0x8000000000000000)});
+}
+
+test "float.hexadecimal" {
+    try expectFmt("f16: 0x1.554p-2", "f16: {x}", .{@as(f16, 1.0 / 3.0)});
+    try expectFmt("f32: 0x1.555556p-2", "f32: {x}", .{@as(f32, 1.0 / 3.0)});
+    try expectFmt("f64: 0x1.5555555555555p-2", "f64: {x}", .{@as(f64, 1.0 / 3.0)});
+
+    try expectFmt("f16: 0x1p-14", "f16: {x}", .{bits16(0x0400)});
+    try expectFmt("f32: 0x1p-126", "f32: {x}", .{bits32(0x00800000)});
+    try expectFmt("f64: 0x1p-1022", "f64: {x}", .{bits64(0x0010000000000000)});
+
+    try expectFmt("f16: 0x0.004p-14", "f16: {x}", .{bits16(1)});
+    try expectFmt("f32: 0x0.000002p-126", "f32: {x}", .{bits32(1)});
+    try expectFmt("f64: 0x0.0000000000001p-1022", "f64: {x}", .{bits64(1)});
+
+    try expectFmt("f16: 0x1.ffcp15", "f16: {x}", .{bits16(0x7bff)});
+    try expectFmt("f32: 0x1.fffffep127", "f32: {x}", .{bits32(0x7f7fffff)});
+    try expectFmt("f64: 0x1.fffffffffffffp1023", "f64: {x}", .{bits64(0x7fefffffffffffff)});
+}
+
+test "float.hexadecimal.precision" {
+    try expectFmt("f16: 0x1.5p-2", "f16: {x:.1}", .{@as(f16, 1.0 / 3.0)});
+    try expectFmt("f32: 0x1.555p-2", "f32: {x:.3}", .{@as(f32, 1.0 / 3.0)});
+    try expectFmt("f64: 0x1.55555p-2", "f64: {x:.5}", .{@as(f64, 1.0 / 3.0)});
+
+    try expectFmt("f16: 0x1.00000p0", "f16: {x:.5}", .{@as(f16, 1.0)});
+    try expectFmt("f32: 0x1.00000p0", "f32: {x:.5}", .{@as(f32, 1.0)});
+    try expectFmt("f64: 0x1.00000p0", "f64: {x:.5}", .{@as(f64, 1.0)});
+}
+
+test "float.decimal" {
+    try expectFmt("f64: 152314000000000000000000000000", "f64: {d}", .{@as(f64, 1.52314e29)});
+    try expectFmt("f32: 0", "f32: {d}", .{@as(f32, 0.0)});
+    try expectFmt("f32: 0", "f32: {d:.0}", .{@as(f32, 0.0)});
+    try expectFmt("f32: 1.1", "f32: {d:.1}", .{@as(f32, 1.1234)});
+    try expectFmt("f32: 1234.57", "f32: {d:.2}", .{@as(f32, 1234.567)});
+    // -11.1234 is converted to f64 -11.12339... internally (errol3() function takes f64).
+    // -11.12339... is rounded back up to -11.1234
+    try expectFmt("f32: -11.1234", "f32: {d:.4}", .{@as(f32, -11.1234)});
+    try expectFmt("f32: 91.12345", "f32: {d:.5}", .{@as(f32, 91.12345)});
+    try expectFmt("f64: 91.1234567890", "f64: {d:.10}", .{@as(f64, 91.12345678901235)});
+    try expectFmt("f64: 0.00000", "f64: {d:.5}", .{@as(f64, 0.0)});
+    try expectFmt("f64: 6", "f64: {d:.0}", .{@as(f64, 5.700)});
+    try expectFmt("f64: 10.0", "f64: {d:.1}", .{@as(f64, 9.999)});
+    try expectFmt("f64: 1.000", "f64: {d:.3}", .{@as(f64, 1.0)});
+    try expectFmt("f64: 0.00030000", "f64: {d:.8}", .{@as(f64, 0.0003)});
+    try expectFmt("f64: 0.00000", "f64: {d:.5}", .{@as(f64, 1.40130e-45)});
+    try expectFmt("f64: 0.00000", "f64: {d:.5}", .{@as(f64, 9.999960e-40)});
+    try expectFmt("f64: 10000000000000.00", "f64: {d:.2}", .{@as(f64, 9999999999999.999)});
+    try expectFmt("f64: 10000000000000000000000000000000000000", "f64: {d}", .{@as(f64, 1e37)});
+    try expectFmt("f64: 100000000000000000000000000000000000000", "f64: {d}", .{@as(f64, 1e38)});
+}
+
+test "float.libc.sanity" {
+    try expectFmt("f64: 0.00001", "f64: {d:.5}", .{@as(f64, bits32(916964781))});
+    try expectFmt("f64: 0.00001", "f64: {d:.5}", .{@as(f64, bits32(925353389))});
+    try expectFmt("f64: 0.10000", "f64: {d:.5}", .{@as(f64, bits32(1036831278))});
+    try expectFmt("f64: 1.00000", "f64: {d:.5}", .{@as(f64, bits32(1065353133))});
+    try expectFmt("f64: 10.00000", "f64: {d:.5}", .{@as(f64, bits32(1092616192))});
+
+    // libc differences
+    //
+    // This is 0.015625 exactly according to gdb. We thus round down,
+    // however glibc rounds up for some reason. This occurs for all
+    // floats of the form x.yyyy25 on a precision point.
+    try expectFmt("f64: 0.01563", "f64: {d:.5}", .{@as(f64, bits32(1015021568))});
+    // errol3 rounds to ... 630 but libc rounds to ...632. Grisu3
+    // also rounds to 630 so I'm inclined to believe libc is not
+    // optimal here.
+    try expectFmt("f64: 18014400656965630.00000", "f64: {d:.5}", .{@as(f64, bits32(1518338049))});
+}
+
+test "decimal float padding" {
+    const number: f32 = 3.1415;
+    try expectFmt("left-pad:   **3.142\n", "left-pad:   {d:*>7.3}\n", .{number});
+    try expectFmt("center-pad: *3.142*\n", "center-pad: {d:*^7.3}\n", .{number});
+    try expectFmt("right-pad:  3.142**\n", "right-pad:  {d:*<7.3}\n", .{number});
+}
+
+test "sci float padding" {
+    const number: f32 = 3.1415;
+    try expectFmt("left-pad:   ****3.142e0\n", "left-pad:   {e:*>11.3}\n", .{number});
+    try expectFmt("center-pad: **3.142e0**\n", "center-pad: {e:*^11.3}\n", .{number});
+    try expectFmt("right-pad:  3.142e0****\n", "right-pad:  {e:*<11.3}\n", .{number});
+}
+
+test "positional with specifier" {
+    try expectFmt("10.0", "{0d:.1}", .{@as(f64, 9.999)});
+}
+
+test "positional/alignment/width/precision" {
+    try expectFmt("10.0", "{0d: >3.1}", .{@as(f64, 9.999)});
+}
+
+test "runtime precision specifier" {
+    const number: f32 = 3.1415;
+    const precision: usize = 2;
+    try expectFmt("3.14e0", "{e:1.[1]}", .{ number, precision });
+    try expectFmt("3.14e0", "{e:1.[precision]}", .{ .number = number, .precision = precision });
+}
+
+test "format float to decimal with zero precision" {
+    try expectFmt("5", "{d:.0}", .{5});
+    try expectFmt("6", "{d:.0}", .{6});
+    try expectFmt("7", "{d:.0}", .{7});
+    try expectFmt("8", "{d:.0}", .{8});
+}
+
+test "float default format" {
+    try expectFmt("1", "{}", .{@as(f64, 1.0)});
+    try expectFmt("1.5", "{}", .{@as(f32, 1.5)});
+    try expectFmt("-0", "{}", .{bits64(0x8000000000000000)});
+    try expectFmt("1.5", "{}", .{1.5});
+    try expectFmt("1.5", "{d}", .{1.5});
+    try expectFmt("1.5e0", "{e}", .{1.5});
+    try expectFmt("1.5E0", "{E}", .{1.5});
+    try expectFmt("INF", "{E}", .{bits64(0x7ff0000000000000)});
+    try expectFmt("0.1", "{}", .{@as(f64, 0.1)});
+    try expectFmt("0.30000000000000004", "{}", .{@as(f64, 0.1) + @as(f64, 0.2)});
+    try expectFmt("123456789", "{}", .{@as(f64, 123456789.0)});
+    try expectFmt("0.000001", "{d}", .{@as(f64, 1e-6)});
+    try expectFmt("1e-6", "{e}", .{@as(f64, 1e-6)});
+}
+
+test "printByteSize" {
+    try expectFmt("file size: 42B\n", "file size: {B}\n", .{42});
+    try expectFmt("file size: 42B\n", "file size: {Bi}\n", .{42});
+    try expectFmt("file size: 63MB\n", "file size: {B}\n", .{63 * 1000 * 1000});
+    try expectFmt("file size: 63MiB\n", "file size: {Bi}\n", .{63 * 1024 * 1024});
+    try expectFmt("file size: 42B\n", "file size: {B:.2}\n", .{42});
+    try expectFmt("file size:       42B\n", "file size: {B:>9.2}\n", .{42});
+    try expectFmt("file size: 66.06MB\n", "file size: {B:.2}\n", .{63 * 1024 * 1024});
+    try expectFmt("file size: 60.08MiB\n", "file size: {Bi:.2}\n", .{63 * 1000 * 1000});
+    try expectFmt("file size: =66.06MB=\n", "file size: {B:=^9.2}\n", .{63 * 1024 * 1024});
+    try expectFmt("file size:   66.06MB\n", "file size: {B: >9.2}\n", .{63 * 1024 * 1024});
+    try expectFmt("file size: 66.06MB  \n", "file size: {B: <9.2}\n", .{63 * 1024 * 1024});
+    try expectFmt("file size: 0.01844674407370955ZB\n", "file size: {B}\n", .{@as(u64, 0xffffffffffffffff)});
+    try expectFmt("0B", "{B}", .{0});
+    try expectFmt("1kB", "{B}", .{1000});
+    try expectFmt("1.5kB", "{B}", .{1500});
+    try expectFmt("1KiB", "{Bi}", .{1024});
+    try expectFmt("1.50KiB", "{Bi:.2}", .{1536});
+    try expectFmt("1GB", "{B}", .{@as(u64, 1000 * 1000 * 1000)});
+    try expectFmt("1GiB", "{Bi}", .{@as(u64, 1024 * 1024 * 1024)});
+    try expectFmt("   1kB", "{B:6}", .{1000});
+}
+
+test parseInt {
+    try testing.expectEqual(@as(i32, -10), try parseInt(i32, "-10", 10));
+    try testing.expectEqual(@as(i32, 10), try parseInt(i32, "+10", 10));
+    try testing.expectEqual(@as(u32, 10), try parseInt(u32, "+10", 10));
+    try testing.expectError(error.Overflow, parseInt(u32, "-10", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, " 10", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "10 ", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "_10_", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0x_10_", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0x10_", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0x_10", 10));
+    try testing.expectEqual(@as(u8, 255), try parseInt(u8, "255", 10));
+    try testing.expectError(error.Overflow, parseInt(u8, "256", 10));
+
+    // +0 and -0 should work for unsigned
+    try testing.expectEqual(@as(u8, 0), try parseInt(u8, "-0", 10));
+    try testing.expectEqual(@as(u8, 0), try parseInt(u8, "+0", 10));
+
+    // ensure minInt is parsed correctly
+    try testing.expectEqual(@as(i1, std.math.minInt(i1)), try parseInt(i1, "-1", 10));
+    try testing.expectEqual(@as(i8, std.math.minInt(i8)), try parseInt(i8, "-128", 10));
+    try testing.expectEqual(@as(i43, std.math.minInt(i43)), try parseInt(i43, "-4398046511104", 10));
+
+    // empty string or bare +- is invalid
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(i32, "", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "+", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(i32, "+", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "-", 10));
+    try testing.expectError(error.InvalidCharacter, parseInt(i32, "-", 10));
+
+    // autodectect the base
+    try testing.expectEqual(@as(i32, 111), try parseInt(i32, "111", 0));
+    try testing.expectEqual(@as(i32, 111), try parseInt(i32, "1_1_1", 0));
+    try testing.expectEqual(@as(i32, 111), try parseInt(i32, "1_1_1", 0));
+    try testing.expectEqual(@as(i32, 7), try parseInt(i32, "+0b111", 0));
+    try testing.expectEqual(@as(i32, 7), try parseInt(i32, "+0B111", 0));
+    try testing.expectEqual(@as(i32, 7), try parseInt(i32, "+0b1_11", 0));
+    try testing.expectEqual(@as(i32, 73), try parseInt(i32, "+0o111", 0));
+    try testing.expectEqual(@as(i32, 73), try parseInt(i32, "+0O111", 0));
+    try testing.expectEqual(@as(i32, 73), try parseInt(i32, "+0o11_1", 0));
+    try testing.expectEqual(@as(i32, 273), try parseInt(i32, "+0x111", 0));
+    try testing.expectEqual(@as(i32, -7), try parseInt(i32, "-0b111", 0));
+    try testing.expectEqual(@as(i32, -7), try parseInt(i32, "-0b11_1", 0));
+    try testing.expectEqual(@as(i32, -73), try parseInt(i32, "-0o111", 0));
+    try testing.expectEqual(@as(i32, -273), try parseInt(i32, "-0x111", 0));
+    try testing.expectEqual(@as(i32, -273), try parseInt(i32, "-0X111", 0));
+    try testing.expectEqual(@as(i32, -273), try parseInt(i32, "-0x1_11", 0));
+
+    // bare binary/octal/decimal prefix is invalid
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0b", 0));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0o", 0));
+    try testing.expectError(error.InvalidCharacter, parseInt(u32, "0x", 0));
+
+    // edge cases which previously errored due to base overflowing T
+    try testing.expectEqual(@as(i2, -2), try std.fmt.parseInt(i2, "-10", 2));
+    try testing.expectEqual(@as(i4, -8), try std.fmt.parseInt(i4, "-10", 8));
+    try testing.expectEqual(@as(i5, -16), try std.fmt.parseInt(i5, "-10", 16));
+}
+
+test parseUnsigned {
+    try testing.expectEqual(@as(u16, 50124), try parseUnsigned(u16, "050124", 10));
+    try testing.expectEqual(@as(u16, 65535), try parseUnsigned(u16, "65535", 10));
+    try testing.expectEqual(@as(u16, 65535), try parseUnsigned(u16, "65_535", 10));
+    try testing.expectError(error.Overflow, parseUnsigned(u16, "65536", 10));
+
+    try testing.expectEqual(@as(u64, 0xffffffffffffffff), try parseUnsigned(u64, "0ffffffffffffffff", 16));
+    try testing.expectEqual(@as(u64, 0xffffffffffffffff), try parseUnsigned(u64, "0f_fff_fff_fff_fff_fff", 16));
+    try testing.expectError(error.Overflow, parseUnsigned(u64, "10000000000000000", 16));
+
+    try testing.expectEqual(@as(u32, 0xDEADBEEF), try parseUnsigned(u32, "DeadBeef", 16));
+
+    try testing.expectEqual(@as(u7, 1), try parseUnsigned(u7, "1", 10));
+    try testing.expectEqual(@as(u7, 8), try parseUnsigned(u7, "1000", 2));
+
+    try testing.expectError(error.InvalidCharacter, parseUnsigned(u32, "f", 10));
+    try testing.expectError(error.InvalidCharacter, parseUnsigned(u8, "109", 8));
+
+    try testing.expectEqual(@as(u32, 1442151747), try parseUnsigned(u32, "NUMBER", 36));
+
+    // these numbers should fit even though the base itself doesn't fit in the destination type
+    try testing.expectEqual(@as(u1, 0), try parseUnsigned(u1, "0", 10));
+    try testing.expectEqual(@as(u1, 1), try parseUnsigned(u1, "1", 10));
+    try testing.expectError(error.Overflow, parseUnsigned(u1, "2", 10));
+    try testing.expectEqual(@as(u1, 1), try parseUnsigned(u1, "001", 16));
+    try testing.expectEqual(@as(u2, 3), try parseUnsigned(u2, "3", 16));
+    try testing.expectError(error.Overflow, parseUnsigned(u2, "4", 16));
+
+    // parseUnsigned does not expect a sign
+    try testing.expectError(error.InvalidCharacter, parseUnsigned(u8, "+0", 10));
+    try testing.expectError(error.InvalidCharacter, parseUnsigned(u8, "-0", 10));
+
+    // test empty string error
+    try testing.expectError(error.InvalidCharacter, parseUnsigned(u8, "", 10));
+}
+
+test parseIntSizeSuffix {
+    try testing.expectEqual(@as(usize, 2), try parseIntSizeSuffix("2", 10));
+    try testing.expectEqual(@as(usize, 2), try parseIntSizeSuffix("2B", 10));
+    try testing.expectEqual(@as(usize, 2000), try parseIntSizeSuffix("2kB", 10));
+    try testing.expectEqual(@as(usize, 2000), try parseIntSizeSuffix("2k", 10));
+    try testing.expectEqual(@as(usize, 2048), try parseIntSizeSuffix("2KiB", 10));
+    try testing.expectEqual(@as(usize, 2048), try parseIntSizeSuffix("2Ki", 10));
+    try testing.expectEqual(@as(usize, 10240), try parseIntSizeSuffix("aKiB", 16));
+    try testing.expectError(error.InvalidCharacter, parseIntSizeSuffix("", 10));
+    try testing.expectError(error.InvalidCharacter, parseIntSizeSuffix("2iB", 10));
+}
+
+test "parse u64 digit too big" {
+    _ = parseUnsigned(u64, "123a", 10) catch |err| {
+        if (err == error.InvalidCharacter) return;
+        unreachable;
+    };
+    unreachable;
+}
+
+test "parse unsigned comptime" {
+    comptime {
+        try testing.expectEqual(@as(usize, 2), try parseUnsigned(usize, "2", 10));
+    }
+}
+
+test "charToDigit and digitToChar" {
+    try testing.expectEqual(@as(u8, 9), try charToDigit('9', 10));
+    try testing.expectEqual(@as(u8, 35), try charToDigit('z', 36));
+    try testing.expectEqual(@as(u8, 10), try charToDigit('A', 16));
+    try testing.expectError(error.InvalidCharacter, charToDigit('a', 10));
+    try testing.expectError(error.InvalidCharacter, charToDigit('-', 10));
+    try testing.expectEqual(@as(u8, 'f'), digitToChar(15, .lower));
+    try testing.expectEqual(@as(u8, 'F'), digitToChar(15, .upper));
+    try testing.expectEqual(@as(u8, '7'), digitToChar(7, .upper));
+}
+
+test bytesToHex {
+    const input = "input slice";
+    const encoded = bytesToHex(input, .lower);
+    try testing.expectEqualStrings("696e70757420736c696365", &encoded);
+    const decoded = try hexToBytes(input.len, &encoded);
+    try testing.expectEqualSlices(u8, input, decoded[0][0..decoded[1]]);
+    const upper = bytesToHex("\xab\xcd", .upper);
+    try testing.expectEqualStrings("ABCD", &upper);
+    const empty = bytesToHex("", .lower);
+    try testing.expectEqual(@as(usize, 0), empty.len);
+}
+
+test hexToBytes {
+    const repeated: []u8 = "90909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090";
+    const decoded = try hexToBytes(64, repeated);
+    try expectFmt(repeated, "{X}", .{decoded[0][0..decoded[1]]});
+    const abcd = try hexToBytes(32, "ABCD");
+    try expectFmt("ABCD", "{X}", .{abcd[0][0..abcd[1]]});
+    const none = try hexToBytes(32, "");
+    try expectFmt("", "{X}", .{none[0][0..none[1]]});
+    try testing.expectError(error.InvalidCharacter, hexToBytes(32, "012Z"));
+    try testing.expectError(error.InvalidLength, hexToBytes(32, "AAA"));
+    try testing.expectError(error.NoSpaceLeft, hexToBytes(1, "ABAB"));
+}
+
+test hex {
+    {
+        const x = hex(@as(u32, 0xdeadbeef));
+        try testing.expect(x.len == 8);
+        try testing.expectEqualStrings("efbeadde", &x);
+    }
+    {
+        const s = hex(@as(u48, 0x12345678_abcd));
+        try testing.expect(s.len == 12);
+        try testing.expectEqualStrings("cdab78563412", &s);
+    }
+    {
+        const s = hex(@as(u64, 0x12345678_abcdef00));
+        try testing.expect(s.len == 16);
+        try testing.expectEqualStrings("00efcdab78563412", &s);
+    }
+}
+
+const Example = struct {
+    number: u8,
+
+    pub fn other(ex: Example, w: &Writer) Writer.Error!void {
+        try w.writeByte(ex.number);
+    }
+};
+
+test alt {
+    const ex: Example = .{ .number = 'a' };
+    try expectFmt("a", "{f}", .{alt(ex, .other)});
+}
+
+test "slice hex and int size helpers" {
+    try expectFmt("cafe", "{f}", .{fmtSliceHexLower("\xca\xfe")});
+    try expectFmt("CAFE", "{f}", .{fmtSliceHexUpper("\xca\xfe")});
+    try expectFmt("size: 1.5kB, 1.5KiB", "size: {f}, {f}", .{ fmtIntSizeDec(1500), fmtIntSizeBin(1536) });
+}
+
+test "bufPrint, count and allocPrint" {
+    const printed = try bufPrint(32, "{d} + {d} = {d}", .{ 1, 2, 3 });
+    try testing.expectEqualStrings("1 + 2 = 3", printed[0][0..printed[1]]);
+    try testing.expectError(error.NoSpaceLeft, bufPrint(4, "{d} + {d} = {d}", .{ 1, 2, 3 }));
+    try testing.expectEqual(@as(u64, 9), count("{d} + {d} = {d}", .{ 1, 2, 3 }));
+    const text = try allocPrint(testing.allocator, "{s}-{s}", .{ "ab", "cd" });
+    try testing.expectEqualStrings("ab-cd", text.asSlice());
+    testing.allocator.free(u8, move text);
+}
+
+const Point = struct { x: i32, y: i32 };
+
+test "references and raw pointers" {
+    const p = Point{ .x = 1, .y = 2 };
+    try expectFmt(".{ .x = 1, .y = 2 }", "{}", .{&p});
+    const s: [*:0]raw u8 = unsafe blk: {
+        break :blk @ptrCast(@constCast("c string"));
+    };
+    try expectFmt("c string", "{s}", .{s});
+    try expectFmt("6320737472696e67", "{x}", .{s});
+    const rp: *raw const Point = unsafe blk: {
+        break :blk @ptrCast(&p);
+    };
+    const text = try allocPrint(testing.allocator, "{*}", .{rp});
+    try testing.expect(std.mem.startsWith(u8, text.asSlice(), "fmt.Point@"));
+    testing.allocator.free(u8, move text);
+}
+
+test "nested values" {
+    const Inner = struct { a: ?[]u8, b: anyerror![2]u8 };
+    const v = Inner{ .a = "hi", .b = .{ 1, 2 } };
+    try expectFmt(".{ .a = { 104, 105 }, .b = { 1, 2 } }", "{any}", .{v});
+    const w = Inner{ .a = null, .b = error.Bad };
+    try expectFmt(".{ .a = null, .b = error.Bad }", "{any}", .{w});
+}
+
+test "mixed arguments" {
+    try expectFmt("1 2.5 x true null", "{} {d} {c} {} {any}", .{ 1, 2.5, 'x', true, null });
+    try expectFmt("{ 1, 2 } .{ 3, 4 }", "{any} {any}", .{ [2]u8{ 1, 2 }, .{ 3, 4 } });
+}
+
+test "widths with strings and optionals" {
+    try expectFmt("[  ab]", "[{s:>4}]", .{"ab"});
+    try expectFmt("[ab  ]", "[{s:<4}]", .{"ab"});
+    try expectFmt("[-ab-]", "[{s:-^4}]", .{"ab"});
+    try expectFmt("[true ]", "[{:<5}]", .{true});
+    try expectFmt("[ null]", "[{?:>5}]", .{@as(?u8, null)});
+    try expectFmt("[    1]", "[{?:>5}]", .{@as(?u8, 1)});
+}
+
+test "int.specifier: utf-8" {
+    try expectFmt("UTF-8: a", "UTF-8: {u}", .{@as(u8, 'a')});
+    try expectFmt("UTF-8: \u{1F310}", "UTF-8: {u}", .{@as(u21, 0x1F310)});
+    try expectFmt("UTF-8: \u{FFFD}", "UTF-8: {u}", .{@as(u21, 0xD800)});
+    try expectFmt("UTF-8: \u{FFFD}", "UTF-8: {u}", .{@as(u21, 0x110001)});
+    try expectFmt("\u{e9}", "{u}", .{@as(u21, 0xe9)});
+}
+
+test "a long literal and many placeholders" {
+    const ten = "0123456789";
+    const hundred = ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten;
+    const literal = hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred;
+    try expectFmt(literal ++ "!", literal ++ "{c}", .{'!'});
+    try expectFmt("0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15", "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}", .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
+}
+
+test "Placeholder.parse" {
+    comptime {
+        const ph = Placeholder.parse("d:*>7.3");
+        std.debug.assert(std.mem.eql(u8, ph.specifier_arg, "d"));
+        std.debug.assert(ph.fill == '*');
+        std.debug.assert(ph.alignment == .right);
+        std.debug.assert(ph.width.number == 7);
+        std.debug.assert(ph.precision.number == 3);
+        std.debug.assert(ph.arg == .none);
+
+        const named = Placeholder.parse("[count]x:<[w].[p]");
+        std.debug.assert(std.mem.eql(u8, named.arg.named, "count"));
+        std.debug.assert(std.mem.eql(u8, named.specifier_arg, "x"));
+        std.debug.assert(named.alignment == .left);
+        std.debug.assert(std.mem.eql(u8, named.width.named, "w"));
+        std.debug.assert(std.mem.eql(u8, named.precision.named, "p"));
+
+        const zero = Placeholder.parse(":08");
+        std.debug.assert(zero.fill == '0');
+        std.debug.assert(zero.width.number == 8);
+
+        const empty = Placeholder.parse("");
+        std.debug.assert(empty.specifier_arg.len == 0);
+        std.debug.assert(empty.arg == .none);
+        std.debug.assert(empty.width == .none);
+    }
+}
+
+test "format methods" {
+    const Celsius = struct {
+        degrees: f32,
+
+        pub fn format(self: @This(), w: &Writer) Writer.Error!void {
+            try w.print("{d:.1} C", .{self.degrees});
+        }
+    };
+    try expectFmt("21.5 C", "{f}", .{Celsius{ .degrees = 21.5 }});
+    try expectFmt("[21.5 C]", "[{f}]", .{&Celsius{ .degrees = 21.5 }});
+    try expectFmt(".{ .degrees = 21.5 }", "{any}", .{Celsius{ .degrees = 21.5 }});
+}
+
+test printInt {
+    const x: i32 = -3;
+    const s = printInt(64, x, 10, .lower, .{});
+    try testing.expectEqualStrings("-3", s[0][0..s[1]]);
+    const t = printInt(16, @as(u16, 0xbeef), 16, .upper, .{ .width = 6, .fill = '0' });
+    try testing.expectEqualStrings("00BEEF", t[0][0..t[1]]);
+}
+
+test digits2 {
+    try testing.expectEqualStrings("07", &digits2(7));
+    try testing.expectEqualStrings("99", &digits2(99));
+    try testing.expectEqualStrings("00", &digits2(0));
+}
+
+test "f80 and f128 print their type name" {
+    const a: f80 = 1.5;
+    const b: f128 = 2.5;
+    try expectFmt("(f80) (f128)", "{} {d}", .{ a, b });
+    try expectFmt("[  (f80)]", "[{x:>7}]", .{a});
+    try expectFmt("(f80)", "{any}", .{a});
+    try testing.expectEqual(a, a);
+}
+
+test "wide integers in every base" {
+    try expectFmt("8000000000000000000000000000000000000000000000000000000000000000", "{x}", .{@as(u256, 1) << 255});
+    try expectFmt("57896044618658097711785492504343953926634992332820282019728792003956564819968", "{d}", .{@as(u256, 1) << 255});
+    try expectFmt("-36893488147419103232", "{d}", .{@as(i67, -0x20000000000000000)});
+    try expectFmt("-20000000000000000", "{x}", .{@as(i67, -0x20000000000000000)});
+    try expectFmt("11111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111", "{b}", .{@as(u128, 0xffffffffffffffffffffffffffffffff)});
+    try expectFmt(" +12345678901234567890123", "{d:>25}", .{@as(i80, 12345678901234567890123)});
+    try expectFmt("0000000000000000000000ff", "{x:0>24}", .{@as(u128, 255)});
+    try expectFmt("33", "{o}", .{@as(u7, 0o33)});
+    try expectFmt("0", "{d}", .{@as(u0, 0)});
+    try expectFmt("1606938044258990275541962092341162602522202993782792835313721", "{d}", .{(@as(u201, 1) << 200) + 12345});
+    try expectFmt("1777777777777777777777777777777777", "{o}", .{(@as(u101, 1) << 100) - 1});
+}
+
+test "untagged unions print as .{ ... }" {
+    const UU = union {
+        float: f32,
+        int: u32,
+    };
+    const uu_inst: UU = unsafe blk: {
+        break :blk .{ .int = 456 };
+    };
+    try expectFmt(".{ ... }", "{}", .{uu_inst});
+    try expectFmt(".{ ... }", "{any}", .{uu_inst});
+}
+
+test "union.tagged payloads" {
+    const TU = union(enum) {
+        float: f32,
+        int: u32,
+        text: []u8,
+        none,
+    };
+    try expectFmt(".{ .float = 1.5 }", "{}", .{TU{ .float = 1.5 }});
+    try expectFmt(".{ .text = { 104, 105 } }", "{any}", .{TU{ .text = "hi" }});
+    const none: TU = .none;
+    try expectFmt(".{ .none = void }", "{}", .{none});
+    try expectFmt("none int", "{t} {t}", .{ none, TU{ .int = 1 } });
+}

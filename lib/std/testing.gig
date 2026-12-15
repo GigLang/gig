@@ -32,10 +32,14 @@ pub fn expect(ok: bool) !void {
 
 /// Compares `expected` and `actual` structurally: integers, floats, booleans, enums and errors by value;
 /// slices, arrays and structs element by element; optionals, error unions and tagged unions by payload.
+/// A mismatch is described on stderr with `{any}`.
 pub fn expectEqual(expected: anytype, actual: @TypeOf(expected)) !void {
     if (!eqlValue(@TypeOf(expected), expected, actual)) {
-        std.debug.writeStderr("expectEqual failed");
-        writeValues(@TypeOf(expected), expected, actual);
+        if (comptime isPrintable(@TypeOf(expected), 6)) {
+            std.debug.print("expectEqual failed: expected {any}, found {any}\n", .{ expected, actual });
+        } else {
+            std.debug.writeStderr("expectEqual failed\n");
+        }
         return error.TestExpectedEqual;
     }
 }
@@ -47,11 +51,7 @@ pub fn expectEqualDeep(expected: anytype, actual: @TypeOf(expected)) !void {
 
 pub fn expectEqualSlices(comptime T: type, expected: []T, actual: []T) !void {
     if (expected.len != actual.len) {
-        std.debug.writeStderr("expectEqualSlices: lengths differ: expected ");
-        writeDec(expected.len);
-        std.debug.writeStderr(", found ");
-        writeDec(actual.len);
-        std.debug.writeStderr("\n");
+        std.debug.print("expectEqualSlices: lengths differ: expected {d}, found {d}\n", .{ expected.len, actual.len });
         return error.TestExpectedEqual;
     }
     return slicesFrom(T, expected, actual, 0);
@@ -60,9 +60,11 @@ pub fn expectEqualSlices(comptime T: type, expected: []T, actual: []T) !void {
 fn slicesFrom(comptime T: type, expected: []T, actual: []T, i: usize) !void {
     if (i >= expected.len) return;
     if (!eqlValue(T, expected[i], actual[i])) {
-        std.debug.writeStderr("expectEqualSlices: first difference at index ");
-        writeDec(i);
-        std.debug.writeStderr("\n");
+        if (comptime isPrintable(T, 6)) {
+            std.debug.print("expectEqualSlices: first difference at index {d}: expected {any}, found {any}\n", .{ i, expected[i], actual[i] });
+        } else {
+            std.debug.print("expectEqualSlices: first difference at index {d}\n", .{i});
+        }
         return error.TestExpectedEqual;
     }
     tail return slicesFrom(T, expected, actual, i + 1);
@@ -70,35 +72,51 @@ fn slicesFrom(comptime T: type, expected: []T, actual: []T, i: usize) !void {
 
 pub fn expectEqualStrings(expected: []u8, actual: []u8) !void {
     if (std.mem.eql(u8, expected, actual)) return;
-    std.debug.writeStderr("expectEqualStrings failed: expected \"");
-    std.debug.writeStderr(expected);
-    std.debug.writeStderr("\", found \"");
-    std.debug.writeStderr(actual);
-    std.debug.writeStderr("\"\n");
+    const at = firstDifference(expected, actual, 0);
+    std.debug.print("expectEqualStrings failed: first difference at index {d}\n  expected: \"{s}\"\n  found:    \"{s}\"\n", .{ at, expected, actual });
     return error.TestExpectedEqual;
+}
+
+fn firstDifference(a: []u8, b: []u8, i: usize) usize {
+    if (i >= a.len or i >= b.len or a[i] != b[i]) return i;
+    tail return firstDifference(a, b, i + 1);
+}
+
+/// Formats `args` with `template` and compares the result with `expected`.
+pub fn expectFmt(expected: []u8, comptime template: []u8, args: anytype) !void {
+    const actual = try std.fmt.allocPrint(allocator, template, args);
+    const same = std.mem.eql(u8, expected, actual.asSlice());
+    if (!same) {
+        std.debug.print("expectFmt failed: expected \"{s}\", found \"{s}\"\n", .{ expected, actual.asSlice() });
+    }
+    allocator.free(u8, move actual);
+    if (!same) return error.TestExpectedEqual;
 }
 
 pub fn expectStringStartsWith(actual: []u8, expected_starts_with: []u8) !void {
     if (std.mem.startsWith(u8, actual, expected_starts_with)) return;
+    std.debug.print("expectStringStartsWith failed: \"{s}\" does not start with \"{s}\"\n", .{ actual, expected_starts_with });
     return error.TestExpectedStartsWith;
 }
 
 pub fn expectStringEndsWith(actual: []u8, expected_ends_with: []u8) !void {
     if (std.mem.endsWith(u8, actual, expected_ends_with)) return;
+    std.debug.print("expectStringEndsWith failed: \"{s}\" does not end with \"{s}\"\n", .{ actual, expected_ends_with });
     return error.TestExpectedEndsWith;
 }
 
 /// `actual` must be an error union (or error) holding exactly `expected_error`.
 pub fn expectError(expected_error: anyerror, actual_error_union: anytype) !void {
-    if (actual_error_union) |_| {
+    if (actual_error_union) |payload| {
+        if (comptime isPrintable(@TypeOf(payload), 6)) {
+            std.debug.print("expectError: expected {any}, found {any}\n", .{ expected_error, payload });
+        } else {
+            std.debug.print("expectError: expected {any}, found a value\n", .{expected_error});
+        }
         return error.TestExpectedError;
     } else |actual_error| {
         if (expected_error != actual_error) {
-            std.debug.writeStderr("expectError: found ");
-            std.debug.writeStderr(@errorName(actual_error));
-            std.debug.writeStderr(", expected ");
-            std.debug.writeStderr(@errorName(expected_error));
-            std.debug.writeStderr("\n");
+            std.debug.print("expectError: expected {any}, found {any}\n", .{ expected_error, actual_error });
             return error.TestExpectedError;
         }
     }
@@ -106,12 +124,10 @@ pub fn expectError(expected_error: anyerror, actual_error_union: anytype) !void 
 
 /// Floating-point equality within an absolute tolerance. NaN is equal only to NaN.
 pub fn expectApproxEqAbs(expected: anytype, actual: @TypeOf(expected), tolerance: @TypeOf(expected)) !void {
-    const T = @TypeOf(expected);
     if (expected != expected and actual != actual) return;
     const diff = if (expected > actual) expected - actual else actual - expected;
     if (!(diff <= tolerance)) {
-        _ = T;
-        std.debug.writeStderr("expectApproxEqAbs failed\n");
+        std.debug.print("expectApproxEqAbs failed: expected {d}, found {d}: they differ by {d}, more than {d}\n", .{ expected, actual, diff, tolerance });
         return error.TestExpectedApproxEqAbs;
     }
 }
@@ -124,9 +140,42 @@ pub fn expectApproxEqRel(expected: anytype, actual: @TypeOf(expected), tolerance
     const mag_a = if (actual < 0) -actual else actual;
     const largest = if (mag_e > mag_a) mag_e else mag_a;
     if (!(diff <= tolerance * largest)) {
-        std.debug.writeStderr("expectApproxEqRel failed\n");
+        std.debug.print("expectApproxEqRel failed: expected {d}, found {d}: they differ by {d}, more than {d} of the larger\n", .{ expected, actual, diff, tolerance });
         return error.TestExpectedApproxEqRel;
     }
+}
+
+/// Whether `std.fmt` can print a value of type `T` with `{any}`, looking `depth` levels into it.
+fn isPrintable(comptime T: type, comptime depth: usize) bool {
+    if (depth == 0) return true;
+    // WALL: `@typeInfo` of a `unique T` or `frozen T` crashes the compiler.
+    if (std.mem.startsWith(u8, @typeName(T), "unique ") or std.mem.startsWith(u8, @typeName(T), "frozen ")) return false;
+    return switch (@typeInfo(T)) {
+        .int, .float, .bool, .void, .@"enum", .error_set, .comptime_int, .comptime_float, .enum_literal, .null, .type => true,
+        .optional => |o| isPrintable(o.child, depth - 1),
+        .error_union => |e| isPrintable(e.payload, depth - 1),
+        .array => |a| isPrintable(a.child, depth - 1),
+        .vector => |v| isPrintable(v.child, depth - 1),
+        .pointer => |p| switch (p.size) {
+            .one => !p.attrs.is_raw and isPrintable(p.child, depth - 1),
+            .slice => isPrintable(p.child, depth - 1),
+            else => true,
+        },
+        .@"struct" => |s| blk: {
+            inline for (s.field_types) |field_type| {
+                if (!isPrintable(field_type, depth - 1)) break :blk false;
+            }
+            break :blk true;
+        },
+        .@"union" => |u| blk: {
+            if (u.tag_type == null) break :blk true;
+            inline for (u.field_types) |field_type| {
+                if (!isPrintable(field_type, depth - 1)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
 }
 
 fn eqlValue(comptime T: type, a: T, b: T) bool {
@@ -165,36 +214,4 @@ fn fieldsEql(comptime T: type, comptime names: anytype, comptime types: anytype,
         if (!eqlValue(field_type, @field(a, name), @field(b, name))) return false;
     }
     return true;
-}
-
-/// Describes a mismatch of integer values; other types are only named.
-fn writeValues(comptime T: type, expected: T, actual: T) void {
-    switch (@typeInfo(T)) {
-        .int => {
-            std.debug.writeStderr(": expected ");
-            writeSigned(expected);
-            std.debug.writeStderr(", found ");
-            writeSigned(actual);
-        },
-        else => {},
-    }
-    std.debug.writeStderr("\n");
-}
-
-fn writeSigned(value: anytype) void {
-    const info = @typeInfo(@TypeOf(value)).int;
-    if (info.bits > 64) {
-        std.debug.writeStderr("<wide integer>");
-    } else if (info.signedness == .signed and value < 0) {
-        std.debug.writeStderr("-");
-        writeDec(@as(u64, @intCast(-@as(i128, value))));
-    } else {
-        writeDec(@as(u64, @intCast(value)));
-    }
-}
-
-fn writeDec(n: u64) void {
-    if (n >= 10) writeDec(n / 10);
-    const digit = [1]u8{@as(u8, '0') + @as(u8, @intCast(n % 10))};
-    std.debug.writeStderr(&digit);
 }

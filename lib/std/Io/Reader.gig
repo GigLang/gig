@@ -1,0 +1,1124 @@
+//! `std.Io.Reader`: a byte source with look-ahead.
+//!
+//! The design mirrors `std.Io.Writer` (read its documentation first): a `Reader` is an immutable handle
+//! `{ ctx: usize, vtable: &VTable }`, every method takes `&Reader`, and the state of the source (what is
+//! buffered, how far it was consumed, the file descriptor) lives behind `ctx` in the object that made the
+//! handle: `Fixed` over a slice in memory, `Fd(N)` over a file descriptor with an `N`-byte buffer.
+//!
+//! The vocabulary is Zig's: `peek` looks at the next bytes without consuming them, `take` consumes them,
+//! `toss` consumes bytes that were looked at, `fill` makes sure enough bytes are buffered. The slices that
+//! `peek` and `take` return point into the source's buffer and are valid until the next call that reads from
+//! the source. Zig's `Reader` also reads into caller-provided mutable buffers (`readSliceAll`); Gig cannot
+//! hand out a writable slice, so those become `readAllocAll` (a new `unique OwnedSlice(u8)`) or `stream`
+//! into a `Writer`.
+//!
+//! Deviations from Zig: no `Limit` type (limits are `usize`), `takeArray`/`peekArray` return the array by
+//! value, there is no `rebase`/`readVec`/`hashed` and no pointer-to-struct reads.
+
+const Reader = @This();
+
+const builtin = @import("builtin");
+const std = @import("../std.gig");
+const Writer = std.Io.Writer;
+const Allocator = std.mem.Allocator;
+
+/// The state of the source: what `ctx` means is up to the source that made the handle.
+ctx: usize,
+vtable: &VTable,
+
+pub const VTable = struct {
+    /// Makes at least `n` unread bytes available to `buffered`, reading from the source as needed; `n` is at
+    /// most `capacity`. When the stream ends first the bytes that are there stay buffered and the result is
+    /// `error.EndOfStream`.
+    fill: &fn (usize, usize) Error!void,
+    /// The bytes that are buffered and not yet consumed.
+    buffered: &fn (usize) []u8,
+    /// Consumes `n` buffered bytes.
+    toss: &fn (usize, usize) void,
+    /// The most bytes that `fill` can make available at once.
+    capacity: &fn (usize) usize,
+};
+
+pub const Error = error{
+    /// See the source for the details.
+    ReadFailed,
+    EndOfStream,
+};
+
+pub const ShortError = error{
+    ReadFailed,
+};
+
+pub const StreamError = error{
+    ReadFailed,
+    WriteFailed,
+    EndOfStream,
+};
+
+pub const DelimiterError = error{
+    ReadFailed,
+    /// For "inclusive" functions, stream ended before the delimiter was found.
+    /// For "exclusive" functions, stream ended and there are no more bytes to return.
+    EndOfStream,
+    /// The delimiter was not found within a number of bytes matching the capacity of the `Reader`.
+    StreamTooLong,
+};
+
+/// A handle for a custom source: `ctx` is whatever the vtable functions need to find their state.
+pub fn init(ctx: usize, vtable: &VTable) Reader {
+    return .{ .ctx = ctx, .vtable = vtable };
+}
+
+/// A reader of a stream that has ended.
+pub const ending: Reader = .{ .ctx = 0, .vtable = &ending_vtable };
+
+const ending_vtable: VTable = .{
+    .fill = &endingFill,
+    .buffered = &endingBuffered,
+    .toss = &endingToss,
+    .capacity = &endingCapacity,
+};
+
+fn endingFill(ctx: usize, n: usize) Error!void {
+    _ = ctx;
+    if (n != 0) return error.EndOfStream;
+}
+
+fn endingBuffered(ctx: usize) []u8 {
+    _ = ctx;
+    return &.{};
+}
+
+fn endingToss(ctx: usize, n: usize) void {
+    _ = ctx;
+    std.debug.assert(n == 0);
+}
+
+fn endingCapacity(ctx: usize) usize {
+    _ = ctx;
+    return 0;
+}
+
+/// A reader of a stream that fails.
+pub const failing: Reader = .{ .ctx = 0, .vtable = &failing_vtable };
+
+const failing_vtable: VTable = .{
+    .fill = &failingFill,
+    .buffered = &endingBuffered,
+    .toss = &endingToss,
+    .capacity = &endingCapacity,
+};
+
+fn failingFill(ctx: usize, n: usize) Error!void {
+    _ = ctx;
+    _ = n;
+    return error.ReadFailed;
+}
+
+fn addressOf(source: anytype) usize {
+    return unsafe blk: {
+        break :blk @intFromPtr(source);
+    };
+}
+
+// ---- sources ------------------------------------------------------------------------------------------
+
+/// Reads from a slice in memory. The slices that `peek` and `take` return are views of that slice.
+pub const Fixed = struct {
+    data: []u8,
+    seek: usize,
+
+    pub fn init(data: []u8) Fixed {
+        return .{ .data = data, .seek = 0 };
+    }
+
+    pub fn reader(self: &Fixed) Reader {
+        return .{ .ctx = addressOf(self), .vtable = &vtable };
+    }
+
+    /// The bytes that were not consumed yet.
+    pub fn remaining(self: &Fixed) []u8 {
+        return self.data[self.seek..];
+    }
+
+    const vtable: VTable = .{
+        .fill = &fixedFill,
+        .buffered = &fixedBuffered,
+        .toss = &fixedToss,
+        .capacity = &fixedCapacity,
+    };
+
+    fn fixedFill(ctx: usize, n: usize) Error!void {
+        return unsafe blk: {
+            const s: *raw Fixed = @ptrFromInt(ctx);
+            if (s.data.len - s.seek < n) break :blk error.EndOfStream;
+        };
+    }
+
+    fn fixedBuffered(ctx: usize) []u8 {
+        return unsafe blk: {
+            const s: *raw Fixed = @ptrFromInt(ctx);
+            break :blk s.data[s.seek..];
+        };
+    }
+
+    fn fixedToss(ctx: usize, n: usize) void {
+        unsafe {
+            const s: *raw Fixed = @ptrFromInt(ctx);
+            std.debug.assert(n <= s.data.len - s.seek);
+            s.seek = s.seek + n;
+        }
+    }
+
+    fn fixedCapacity(ctx: usize) usize {
+        return unsafe blk: {
+            const s: *raw Fixed = @ptrFromInt(ctx);
+            break :blk s.data.len;
+        };
+    }
+};
+
+/// Reads from a file descriptor through an `N`-byte buffer that is part of the source.
+pub fn Fd(comptime N: usize) type {
+    return struct {
+        buf: [N]u8,
+        start: usize,
+        end: usize,
+        fd: usize,
+        eof: bool,
+
+        const Self = @This();
+
+        pub fn init(fd: usize) Self {
+            return .{ .buf = @splat(0), .start = 0, .end = 0, .fd = fd, .eof = false };
+        }
+
+        pub fn reader(self: &Self) Reader {
+            return .{ .ctx = addressOf(self), .vtable = &vtable };
+        }
+
+        const vtable: VTable = .{
+            .fill = &fdFill,
+            .buffered = &fdBuffered,
+            .toss = &fdToss,
+            .capacity = &fdCapacity,
+        };
+
+        fn fdFill(ctx: usize, n: usize) Error!void {
+            std.debug.assert(n <= N);
+            const s: *raw Self = unsafe blk: {
+                break :blk @ptrFromInt(ctx);
+            };
+            return fillFrom(s, n);
+        }
+
+        fn fillFrom(s: *raw Self, n: usize) Error!void {
+            const have = unsafe blk: {
+                break :blk s.end - s.start;
+            };
+            if (have >= n) return;
+            if (unsafe blk: {
+                break :blk s.eof;
+            }) return error.EndOfStream;
+            const got = unsafe blk: {
+                // Move the unread bytes to the front, then read as much as fits.
+                const p: [*]raw u8 = @ptrCast(&s.buf);
+                moveDown(p, s.start, s.end - s.start, 0);
+                s.end = s.end - s.start;
+                s.start = 0;
+                break :blk sysRead(s.fd, p + s.end, N - s.end);
+            };
+            if (got > N) return error.ReadFailed;
+            unsafe {
+                if (got == 0) s.eof = true;
+                s.end = s.end + got;
+            }
+            tail return fillFrom(s, n);
+        }
+
+        fn fdBuffered(ctx: usize) []u8 {
+            return unsafe blk: {
+                const s: *raw Self = @ptrFromInt(ctx);
+                const ro: [*]raw const u8 = @ptrCast(&s.buf);
+                break :blk ro[s.start..s.end];
+            };
+        }
+
+        fn fdToss(ctx: usize, n: usize) void {
+            unsafe {
+                const s: *raw Self = @ptrFromInt(ctx);
+                std.debug.assert(n <= s.end - s.start);
+                s.start = s.start + n;
+            }
+        }
+
+        fn fdCapacity(ctx: usize) usize {
+            _ = ctx;
+            return N;
+        }
+    };
+}
+
+unsafe fn moveDown(p: [*]raw u8, from: usize, n: usize, i: usize) void {
+    if (i >= n or from == 0) return;
+    p[i] = p[from + i];
+    tail return moveDown(p, from, n, i + 1);
+}
+
+unsafe fn sysRead(fd: usize, buf: [*]raw u8, len: usize) usize {
+    if (builtin.os.tag == .linux) {
+        if (builtin.cpu.arch == .x86_64) {
+            return asm volatile ("syscall"
+                : [ret] "={rax}" (-> usize),
+                : [num] "{rax}" (@as(usize, 0)),
+                  [fd] "{rdi}" (fd),
+                  [buf] "{rsi}" (@intFromPtr(buf)),
+                  [len] "{rdx}" (len),
+                : .{ .rcx = true, .r11 = true, .memory = true });
+        }
+        if (builtin.cpu.arch == .aarch64) {
+            return asm volatile ("svc #0"
+                : [ret] "={x0}" (-> usize),
+                : [num] "{x8}" (@as(usize, 63)),
+                  [fd] "{x0}" (fd),
+                  [buf] "{x1}" (@intFromPtr(buf)),
+                  [len] "{x2}" (len),
+                : .{ .memory = true });
+        }
+    }
+    return std.math.maxInt(usize);
+}
+
+// ---- looking at and consuming bytes --------------------------------------------------------------------
+
+/// Makes sure `n` unread bytes are buffered. `n` must not exceed the capacity of the source.
+pub fn fill(r: &Reader, n: usize) Error!void {
+    return r.vtable.fill(r.ctx, n);
+}
+
+/// The unread bytes that are buffered right now.
+pub fn buffered(r: &Reader) []u8 {
+    return r.vtable.buffered(r.ctx);
+}
+
+pub fn bufferedLen(r: &Reader) usize {
+    return r.buffered().len;
+}
+
+/// The most bytes that can be buffered at once.
+pub fn capacity(r: &Reader) usize {
+    return r.vtable.capacity(r.ctx);
+}
+
+/// Consumes `n` buffered bytes.
+pub fn toss(r: &Reader, n: usize) void {
+    r.vtable.toss(r.ctx, n);
+}
+
+/// Consumes everything that is buffered.
+pub fn tossBuffered(r: &Reader) void {
+    r.toss(r.bufferedLen());
+}
+
+/// The next `n` bytes, without consuming them. Invalidated by the next read.
+///
+/// See also `take`, `peekGreedy`.
+pub fn peek(r: &Reader, n: usize) Error![]u8 {
+    try r.fill(n);
+    return r.buffered()[0..n];
+}
+
+/// All the bytes that are buffered after making sure there are at least `n`.
+pub fn peekGreedy(r: &Reader, n: usize) Error![]u8 {
+    try r.fill(n);
+    return r.buffered();
+}
+
+/// The next `n` bytes, consuming them.
+pub fn take(r: &Reader, n: usize) Error![]u8 {
+    const result = try r.peek(n);
+    r.toss(n);
+    return result;
+}
+
+/// The next `n` bytes as an array, without consuming them.
+pub fn peekArray(r: &Reader, comptime n: usize) Error![n]u8 {
+    const bytes = try r.peek(n);
+    return std.mem.arrayFromSlice(u8, n, bytes);
+}
+
+/// The next `n` bytes as an array, consuming them.
+pub fn takeArray(r: &Reader, comptime n: usize) Error![n]u8 {
+    const result = try r.peekArray(n);
+    r.toss(n);
+    return result;
+}
+
+pub fn peekByte(r: &Reader) Error!u8 {
+    const bytes = try r.peek(1);
+    return bytes[0];
+}
+
+pub fn takeByte(r: &Reader) Error!u8 {
+    const result = try r.peekByte();
+    r.toss(1);
+    return result;
+}
+
+pub fn takeByteSigned(r: &Reader) Error!i8 {
+    return @bitCast(try r.takeByte());
+}
+
+/// Consumes `n` bytes without looking at them; `error.EndOfStream` if the stream ends first.
+pub fn discardAll(r: &Reader, n: usize) Error!void {
+    if (n == 0) return;
+    const step = @min(n, @max(r.capacity(), 1));
+    const available = try r.peekGreedy(1);
+    const take_now = @min(step, available.len);
+    r.toss(take_now);
+    tail return r.discardAll(n - take_now);
+}
+
+/// Consumes up to `n` bytes without looking at them and returns how many there were.
+pub fn discardShort(r: &Reader, n: usize) ShortError!usize {
+    return discardShortFrom(r, n, 0);
+}
+
+fn discardShortFrom(r: &Reader, n: usize, done: usize) ShortError!usize {
+    if (done >= n) return done;
+    const available = r.peekGreedy(1) catch |err| switch (err) {
+        error.EndOfStream => return done,
+        error.ReadFailed => return error.ReadFailed,
+    };
+    const take_now = @min(n - done, available.len);
+    r.toss(take_now);
+    tail return discardShortFrom(r, n, done + take_now);
+}
+
+/// Consumes everything up to the end of the stream and returns how many bytes that was.
+pub fn discardRemaining(r: &Reader) ShortError!usize {
+    return r.discardShort(std.math.maxInt(usize));
+}
+
+// ---- integers -------------------------------------------------------------------------------------------
+
+fn foldBytes(comptime U: type, bytes: []u8, i: usize, little: bool, acc: U) U {
+    if (i >= bytes.len) return acc;
+    const b: U = bytes[i];
+    if (little) {
+        const shifted: U = if (U == u8) b else b << @as(std.math.Log2Int(U), @intCast(8 * i));
+        tail return foldBytes(U, bytes, i + 1, little, acc | shifted);
+    }
+    const moved: U = if (U == u8) 0 else acc << 8;
+    tail return foldBytes(U, bytes, i + 1, little, moved | b);
+}
+
+/// The integer of type `T` stored in the bytes of `bytes` (as many as `T` has), in the order `endian`.
+pub fn intFromBytes(comptime T: type, bytes: []u8, endian: std.lang.Endian) T {
+    const info = @typeInfo(T).int;
+    const U = @Int(.unsigned, @max(info.bits, 8));
+    const folded = foldBytes(U, bytes, 0, endian == .little, 0);
+    return @bitCast(@as(@Int(.unsigned, info.bits), @truncate(folded)));
+}
+
+fn intBytes(comptime T: type) usize {
+    const bits = @typeInfo(T).int.bits;
+    if (bits % 8 != 0) @compileError("expected an integer type whose size is a whole number of bytes");
+    return bits / 8;
+}
+
+/// The next integer of type `T`, without consuming it. `T` must be a whole number of bytes wide.
+pub fn peekInt(r: &Reader, comptime T: type, endian: std.lang.Endian) Error!T {
+    const bytes = try r.peek(intBytes(T));
+    return intFromBytes(T, bytes, endian);
+}
+
+/// The next integer of type `T`, consuming it. `T` must be a whole number of bytes wide.
+pub fn takeInt(r: &Reader, comptime T: type, endian: std.lang.Endian) Error!T {
+    const result = try r.peekInt(T, endian);
+    r.toss(intBytes(T));
+    return result;
+}
+
+/// An integer of `n` bytes (at most as many as `Int` has), zero extended.
+pub fn takeVarInt(r: &Reader, comptime Int: type, endian: std.lang.Endian, n: usize) Error!Int {
+    std.debug.assert(n <= @sizeOf(Int));
+    const bytes = try r.take(n);
+    const U = @Int(.unsigned, @max(@typeInfo(Int).int.bits, 8));
+    const folded = foldBytes(U, bytes, 0, endian == .little, 0);
+    return @bitCast(@as(@Int(.unsigned, @typeInfo(Int).int.bits), @truncate(folded)));
+}
+
+pub const TakeEnumError = Error || error{InvalidEnumTag};
+
+/// The next integer of the enum's tag type, as an enum value; `error.InvalidEnumTag` if it names no field.
+pub fn takeEnum(r: &Reader, comptime Enum: type, endian: std.lang.Endian) TakeEnumError!Enum {
+    const Tag = @typeInfo(Enum).@"enum".tag_type;
+    const int = try r.takeInt(Tag, endian);
+    return enumFromInt(Enum, int) orelse error.InvalidEnumTag;
+}
+
+/// Like `takeEnum` for a non-exhaustive enum: every integer is a value.
+pub fn takeEnumNonexhaustive(r: &Reader, comptime Enum: type, endian: std.lang.Endian) Error!Enum {
+    const Tag = @typeInfo(Enum).@"enum".tag_type;
+    const int = try r.takeInt(Tag, endian);
+    return @fromBackingInt(int);
+}
+
+fn enumFromInt(comptime E: type, int: anytype) ?E {
+    inline for (@typeInfo(E).@"enum".field_values) |field_value| {
+        if (int == field_value) return @fromBackingInt(int);
+    }
+    return null;
+}
+
+/// A LEB128 encoded integer of type `T`.
+pub fn takeLeb128(r: &Reader, comptime T: type) (Error || error{Overflow})!T {
+    const info = @typeInfo(T).int;
+    const U = @Int(.unsigned, @max(info.bits, 8) + 7);
+    const folded = try takeLebFrom(r, U, info.signedness == .signed, 0, 0);
+    if (info.signedness == .signed) {
+        const S = @Int(.signed, @typeInfo(U).int.bits);
+        const value: S = @bitCast(folded);
+        return castInt(T, value) orelse error.Overflow;
+    }
+    return castInt(T, folded) orelse error.Overflow;
+}
+
+fn castInt(comptime T: type, value: anytype) ?T {
+    if (value < std.math.minInt(T) or value > std.math.maxInt(T)) return null;
+    return @intCast(value);
+}
+
+fn takeLebFrom(r: &Reader, comptime U: type, signed: bool, shift: u32, acc: U) (Error || error{Overflow})!U {
+    const byte = try r.takeByte();
+    const payload: U = byte & 0x7f;
+    const bits = @typeInfo(U).int.bits;
+    if (shift >= bits) {
+        if (payload != 0 and !(signed and payload == 0x7f)) return error.Overflow;
+    }
+    const placed: U = if (shift >= bits) 0 else payload << @as(std.math.Log2Int(U), @intCast(shift));
+    const next = acc | placed;
+    if (byte & 0x80 != 0) {
+        tail return takeLebFrom(r, U, signed, shift + 7, next);
+    }
+    if (signed and byte & 0x40 != 0 and shift + 7 < bits) {
+        // sign extend
+        const ones: U = ~@as(U, 0);
+        return next | (ones << @as(std.math.Log2Int(U), @intCast(shift + 7)));
+    }
+    return next;
+}
+
+// ---- delimiters ------------------------------------------------------------------------------------------
+
+fn indexOfFrom(bytes: []u8, start: usize, delimiter: u8) ?usize {
+    if (start >= bytes.len) return null;
+    if (bytes[start] == delimiter) return start;
+    tail return indexOfFrom(bytes, start + 1, delimiter);
+}
+
+/// The bytes up to and including the next `delimiter`, without consuming them.
+pub fn peekDelimiterInclusive(r: &Reader, delimiter: u8) DelimiterError![]u8 {
+    return peekDelimFrom(r, delimiter, 0);
+}
+
+fn peekDelimFrom(r: &Reader, delimiter: u8, scanned: usize) DelimiterError![]u8 {
+    const contents = r.buffered();
+    if (indexOfFrom(contents, scanned, delimiter)) |end| return contents[0 .. end + 1];
+    if (contents.len >= r.capacity()) return error.StreamTooLong;
+    const have = contents.len;
+    try r.fill(have + 1);
+    tail return peekDelimFrom(r, delimiter, have);
+}
+
+/// The bytes up to and including the next `delimiter`, consuming them.
+pub fn takeDelimiterInclusive(r: &Reader, delimiter: u8) DelimiterError![]u8 {
+    const result = try r.peekDelimiterInclusive(delimiter);
+    r.toss(result.len);
+    return result;
+}
+
+/// The bytes before the next `delimiter` without consuming anything; the end of the stream counts as a
+/// delimiter unless that would return nothing, which is `error.EndOfStream`.
+pub fn peekDelimiterExclusive(r: &Reader, delimiter: u8) DelimiterError![]u8 {
+    const result = r.peekDelimiterInclusive(delimiter) catch |err| switch (err) {
+        error.EndOfStream => {
+            const remaining = r.buffered();
+            if (remaining.len == 0) return error.EndOfStream;
+            return remaining;
+        },
+        else => |e| return e,
+    };
+    return result[0 .. result.len - 1];
+}
+
+/// The bytes before the next `delimiter`, consuming them but not the delimiter.
+pub fn takeDelimiterExclusive(r: &Reader, delimiter: u8) DelimiterError![]u8 {
+    const result = try r.peekDelimiterExclusive(delimiter);
+    r.toss(result.len);
+    return result;
+}
+
+/// The bytes before the next `delimiter`, consuming them and the delimiter. The end of the stream counts as
+/// a delimiter unless that would return nothing, which is `null`.
+pub fn takeDelimiter(r: &Reader, delimiter: u8) error{ ReadFailed, StreamTooLong }!?[]u8 {
+    const inclusive = r.peekDelimiterInclusive(delimiter) catch |err| switch (err) {
+        error.EndOfStream => {
+            const remaining = r.buffered();
+            if (remaining.len == 0) return null;
+            r.toss(remaining.len);
+            return remaining;
+        },
+        error.ReadFailed => return error.ReadFailed,
+        error.StreamTooLong => return error.StreamTooLong,
+    };
+    r.toss(inclusive.len);
+    return inclusive[0 .. inclusive.len - 1];
+}
+
+/// The bytes before the next `sentinel`, consuming them and the sentinel.
+pub fn takeSentinel(r: &Reader, comptime sentinel: u8) DelimiterError![:sentinel]u8 {
+    const result = try r.peekSentinel(sentinel);
+    r.toss(result.len + 1);
+    return result;
+}
+
+pub fn peekSentinel(r: &Reader, comptime sentinel: u8) DelimiterError![:sentinel]u8 {
+    const result = try r.peekDelimiterInclusive(sentinel);
+    return result[0 .. result.len - 1 :sentinel];
+}
+
+/// Consumes up to and including the next `delimiter` and returns how many bytes that was.
+pub fn discardDelimiterInclusive(r: &Reader, delimiter: u8) Error!usize {
+    const result = r.takeDelimiterInclusive(delimiter) catch |err| switch (err) {
+        error.StreamTooLong => {
+            const n = r.bufferedLen();
+            r.toss(n);
+            return discardMore(r, delimiter, n);
+        },
+        error.EndOfStream => return error.EndOfStream,
+        error.ReadFailed => return error.ReadFailed,
+    };
+    return result.len;
+}
+
+fn discardMore(r: &Reader, delimiter: u8, done: usize) Error!usize {
+    const result = r.takeDelimiterInclusive(delimiter) catch |err| switch (err) {
+        error.StreamTooLong => {
+            const n = r.bufferedLen();
+            r.toss(n);
+            tail return discardMore(r, delimiter, done + n);
+        },
+        error.EndOfStream => return error.EndOfStream,
+        error.ReadFailed => return error.ReadFailed,
+    };
+    return done + result.len;
+}
+
+/// Consumes up to (not including) the next `delimiter`, or the end of the stream, and returns how many bytes
+/// that was.
+pub fn discardDelimiterExclusive(r: &Reader, delimiter: u8) ShortError!usize {
+    return discardExclusiveFrom(r, delimiter, 0);
+}
+
+fn discardExclusiveFrom(r: &Reader, delimiter: u8, done: usize) ShortError!usize {
+    const found = r.peekDelimiterInclusive(delimiter) catch |err| switch (err) {
+        error.EndOfStream => {
+            const n = r.bufferedLen();
+            r.toss(n);
+            return done + n;
+        },
+        error.StreamTooLong => {
+            const n = r.bufferedLen();
+            r.toss(n);
+            tail return discardExclusiveFrom(r, delimiter, done + n);
+        },
+        error.ReadFailed => return error.ReadFailed,
+    };
+    r.toss(found.len - 1);
+    return done + found.len - 1;
+}
+
+// ---- moving data on --------------------------------------------------------------------------------------
+
+/// Writes at most `limit` of the buffered bytes (reading some first if there are none) to `w` and returns how
+/// many it moved. A short count is not the end of the stream.
+pub fn stream(r: &Reader, w: &Writer, limit: usize) StreamError!usize {
+    if (limit == 0) return 0;
+    const available = try r.peekGreedy(1);
+    const n = @min(limit, available.len);
+    try w.writeAll(available[0..n]);
+    r.toss(n);
+    return n;
+}
+
+/// Writes exactly `n` bytes to `w`; `error.EndOfStream` if the stream ends first.
+pub fn streamExact(r: &Reader, w: &Writer, n: usize) StreamError!void {
+    if (n == 0) return;
+    const moved = try r.stream(w, n);
+    tail return r.streamExact(w, n - moved);
+}
+
+pub const StreamRemainingError = error{
+    ReadFailed,
+    WriteFailed,
+};
+
+/// The names the old `std.io.Reader` had, for code written against it.
+pub const readByte = takeByte;
+pub const readInt = takeInt;
+
+/// Reads everything up to the end of the stream into `w`: the closest thing to the old `Reader.readAll`, which
+/// filled a mutable buffer. See `allocRemaining` for the result in memory.
+pub fn readAll(r: &Reader, w: &Writer) StreamRemainingError!usize {
+    return r.streamRemaining(w);
+}
+
+/// Writes everything up to the end of the stream to `w` and returns how many bytes that was.
+pub fn streamRemaining(r: &Reader, w: &Writer) StreamRemainingError!usize {
+    return streamRemainingFrom(r, w, 0);
+}
+
+fn streamRemainingFrom(r: &Reader, w: &Writer, done: usize) StreamRemainingError!usize {
+    const n = r.stream(w, std.math.maxInt(usize)) catch |err| switch (err) {
+        error.EndOfStream => return done,
+        error.ReadFailed => return error.ReadFailed,
+        error.WriteFailed => return error.WriteFailed,
+    };
+    tail return streamRemainingFrom(r, w, done + n);
+}
+
+/// Writes the bytes before the next `delimiter` to `w` (not the delimiter, which stays unread) and returns
+/// how many that was; `error.EndOfStream` if the stream ends first.
+pub fn streamDelimiter(r: &Reader, w: &Writer, delimiter: u8) StreamError!usize {
+    return streamDelimFrom(r, w, delimiter, 0, false);
+}
+
+/// Like `streamDelimiter`, but the end of the stream also ends the data.
+pub fn streamDelimiterEnding(r: &Reader, w: &Writer, delimiter: u8) StreamRemainingError!usize {
+    return streamDelimFrom(r, w, delimiter, 0, true) catch |err| switch (err) {
+        error.EndOfStream => unreachable,
+        error.ReadFailed => return error.ReadFailed,
+        error.WriteFailed => return error.WriteFailed,
+    };
+}
+
+fn streamDelimFrom(r: &Reader, w: &Writer, delimiter: u8, done: usize, ending_ok: bool) StreamError!usize {
+    const available = r.peekGreedy(1) catch |err| switch (err) {
+        error.EndOfStream => {
+            if (ending_ok) return done;
+            return error.EndOfStream;
+        },
+        error.ReadFailed => return error.ReadFailed,
+    };
+    if (indexOfFrom(available, 0, delimiter)) |i| {
+        try w.writeAll(available[0..i]);
+        r.toss(i);
+        return done + i;
+    }
+    const n = available.len;
+    try w.writeAll(available);
+    r.toss(n);
+    tail return streamDelimFrom(r, w, delimiter, done + n, ending_ok);
+}
+
+pub const LimitedAllocError = Allocator.Error || ShortError || error{StreamTooLong};
+
+/// Everything up to the end of the stream in a new block that `allocator` provides, which the caller
+/// releases with `allocator.free(u8, move bytes)`. `error.StreamTooLong` if there is more than `limit` bytes.
+pub fn allocRemaining(r: &Reader, allocator: Allocator, limit: usize) LimitedAllocError!unique std.mem.OwnedSlice(u8) {
+    const sink = try Writer.Allocating.init(allocator);
+    const w = sink.writer();
+    const all = r.streamRemaining(&w) catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    if (all > limit) return error.StreamTooLong;
+    return try sink.toOwnedSlice();
+}
+
+pub const ReadAllocError = Error || Allocator.Error;
+
+fn copyChunks(r: &Reader, out: unique std.mem.OwnedSlice(u8), at: usize, len: usize) Error!unique std.mem.OwnedSlice(u8) {
+    if (at >= len) return move out;
+    const chunk = try r.peekGreedy(1);
+    const n = @min(chunk.len, len - at);
+    const next = setRange(move out, at, chunk, 0, n);
+    r.toss(n);
+    tail return copyChunks(r, move next, at + n, len);
+}
+
+fn setRange(out: unique std.mem.OwnedSlice(u8), at: usize, src: []u8, i: usize, n: usize) unique std.mem.OwnedSlice(u8) {
+    if (i >= n) return move out;
+    tail return setRange(out.set(at + i, src[i]), at, src, i + 1, n);
+}
+
+/// Reads exactly `len` bytes into a new block that `allocator` provides, which the caller releases with
+/// `allocator.free(u8, move bytes)`. `error.EndOfStream` if the stream ends first.
+pub fn readAllocAll(r: &Reader, allocator: Allocator, len: usize) ReadAllocError!unique std.mem.OwnedSlice(u8) {
+    const dest = try allocator.alloc(u8, len, 0);
+    return copyChunks(r, move dest, 0, len);
+}
+
+/// The same as `readAllocAll` but a stream that ends early gives a shorter block instead of an error.
+pub fn readAllocShort(r: &Reader, allocator: Allocator, len: usize) (Allocator.Error || ShortError)!unique std.mem.OwnedSlice(u8) {
+    const avail = try aheadOf(r, len);
+    const dest = try allocator.alloc(u8, avail, 0);
+    const filled = copyChunks(r, move dest, 0, avail) catch return error.ReadFailed;
+    return move filled;
+}
+
+/// How many bytes are left in the stream, up to `limit`, found by consuming a copy of it (the bytes stay
+/// buffered only up to the capacity, so this reads at most `capacity` bytes ahead).
+fn aheadOf(r: &Reader, limit: usize) ShortError!usize {
+    const want = @min(limit, @max(r.capacity(), 1));
+    r.fill(want) catch |err| switch (err) {
+        error.EndOfStream => return r.bufferedLen(),
+        error.ReadFailed => return error.ReadFailed,
+    };
+    return want;
+}
+
+const testing = std.testing;
+
+test "Fixed: fill, peek, take" {
+    const src = Fixed.init("abcdef");
+    const r = src.reader();
+    try r.fill(1);
+    try r.fill(6);
+    try testing.expectError(error.EndOfStream, r.fill(7));
+    try testing.expectEqualStrings("ab", try r.peek(2));
+    try testing.expectEqualStrings("a", try r.peek(1));
+    try testing.expectEqualStrings("abcdef", try r.peekGreedy(1));
+    try testing.expectEqualStrings("ab", try r.take(2));
+    try testing.expectEqualStrings("cdef", r.buffered());
+    r.toss(1);
+    try testing.expectEqualStrings("def", r.buffered());
+    try testing.expectEqualStrings("def", src.remaining());
+    try testing.expectError(error.EndOfStream, r.take(4));
+    try testing.expectEqualStrings("def", try r.take(3));
+}
+
+test "peekArray and takeArray" {
+    const src = Fixed.init("abc");
+    const r = src.reader();
+    try testing.expectEqualStrings("ab", &(try r.peekArray(2)));
+    try testing.expectEqualStrings("ab", &(try r.takeArray(2)));
+    try testing.expectEqualStrings("c", &(try r.takeArray(1)));
+}
+
+test "discardAll and discardRemaining" {
+    const src = Fixed.init("foobar");
+    const r = src.reader();
+    try r.discardAll(3);
+    try testing.expectEqualStrings("bar", try r.take(3));
+    try r.discardAll(0);
+    try testing.expectError(error.EndOfStream, r.discardAll(1));
+
+    const src2 = Fixed.init("foobar");
+    const r2 = src2.reader();
+    r2.toss(1);
+    try testing.expectEqual(@as(usize, 5), try r2.discardRemaining());
+    try testing.expectEqual(@as(usize, 0), try r2.discardRemaining());
+}
+
+test "takeByte" {
+    const src = Fixed.init("ab");
+    const r = src.reader();
+    try testing.expectEqual(@as(u8, 'a'), try r.takeByte());
+    try testing.expectEqual(@as(u8, 'b'), try r.takeByte());
+    try testing.expectError(error.EndOfStream, r.takeByte());
+}
+
+test "takeByteSigned" {
+    const src = Fixed.init(&[_]u8{ 255, 5 });
+    const r = src.reader();
+    try testing.expectEqual(@as(i8, -1), try r.takeByteSigned());
+    try testing.expectEqual(@as(i8, 5), try r.takeByteSigned());
+    try testing.expectError(error.EndOfStream, r.takeByteSigned());
+}
+
+test "takeInt and takeVarInt" {
+    const src = Fixed.init(&[_]u8{ 0x12, 0x34, 0x56 });
+    const r = src.reader();
+    try testing.expectEqual(@as(u16, 0x1234), try r.takeInt(u16, .big));
+    try testing.expectError(error.EndOfStream, r.takeInt(u16, .little));
+
+    const src2 = Fixed.init(&[_]u8{ 0x12, 0x34, 0x56 });
+    const r2 = src2.reader();
+    try testing.expectEqual(@as(u64, 0x123456), try r2.takeVarInt(u64, .big, 3));
+    try testing.expectError(error.EndOfStream, r2.takeVarInt(u16, .little, 1));
+
+    const src3 = Fixed.init(&[_]u8{ 0x78, 0x56, 0x34, 0x12, 0xff, 0xff });
+    const r3 = src3.reader();
+    try testing.expectEqual(@as(u32, 0x12345678), try r3.peekInt(u32, .little));
+    try testing.expectEqual(@as(u32, 0x12345678), try r3.takeInt(u32, .little));
+    try testing.expectEqual(@as(i16, -1), try r3.takeInt(i16, .big));
+}
+
+test "takeEnum" {
+    const E1 = enum(u8) { a, b, c };
+    const E2 = enum(u16) { _ };
+    const src = Fixed.init(&[_]u8{ 2, 0, 1, 9 });
+    const r = src.reader();
+    try testing.expectEqual(E1.c, try r.takeEnum(E1, .little));
+    try testing.expectEqual(@as(E2, @fromBackingInt(@intCast(0x0001))), try r.takeEnumNonexhaustive(E2, .big));
+    try testing.expectError(error.InvalidEnumTag, r.takeEnum(E1, .little));
+}
+
+test "takeSentinel and peekSentinel" {
+    const src = Fixed.init("ab\nc");
+    const r = src.reader();
+    try testing.expectEqualStrings("ab", try r.peekSentinel('\n'));
+    try testing.expectEqualStrings("ab", try r.takeSentinel('\n'));
+    try testing.expectError(error.EndOfStream, r.takeSentinel('\n'));
+    try testing.expectEqualStrings("c", try r.peek(1));
+}
+
+test "takeDelimiterInclusive" {
+    const src = Fixed.init("ab\nc");
+    const r = src.reader();
+    try testing.expectEqualStrings("ab\n", try r.peekDelimiterInclusive('\n'));
+    try testing.expectEqualStrings("ab\n", try r.takeDelimiterInclusive('\n'));
+    try testing.expectError(error.EndOfStream, r.takeDelimiterInclusive('\n'));
+}
+
+test "takeDelimiterExclusive and peekDelimiterExclusive" {
+    const src = Fixed.init("ab\nc");
+    const r = src.reader();
+    try testing.expectEqualStrings("ab", try r.peekDelimiterExclusive('\n'));
+    try testing.expectEqualStrings("ab", try r.takeDelimiterExclusive('\n'));
+    try testing.expectEqualStrings("", try r.takeDelimiterExclusive('\n'));
+    try testing.expectEqualStrings("", try r.takeDelimiterExclusive('\n'));
+    try testing.expectEqualStrings("\n", try r.take(1));
+    try testing.expectEqualStrings("c", try r.takeDelimiterExclusive('\n'));
+    try testing.expectError(error.EndOfStream, r.takeDelimiterExclusive('\n'));
+}
+
+test "takeDelimiter" {
+    const src = Fixed.init("ab\nc\n\nd");
+    const r = src.reader();
+    try testing.expectEqualStrings("ab", (try r.takeDelimiter('\n')).?);
+    try testing.expectEqualStrings("c", (try r.takeDelimiter('\n')).?);
+    try testing.expectEqualStrings("", (try r.takeDelimiter('\n')).?);
+    try testing.expectEqualStrings("d", (try r.takeDelimiter('\n')).?);
+    try testing.expectEqual(@as(?[]u8, null), try r.takeDelimiter('\n'));
+    try testing.expectEqual(@as(?[]u8, null), try r.takeDelimiter('\n'));
+
+    const src2 = Fixed.init("ab\nc\n\nd\n"); // one trailing newline does not affect behavior
+    const r2 = src2.reader();
+    try testing.expectEqualStrings("ab", (try r2.takeDelimiter('\n')).?);
+    try testing.expectEqualStrings("c", (try r2.takeDelimiter('\n')).?);
+    try testing.expectEqualStrings("", (try r2.takeDelimiter('\n')).?);
+    try testing.expectEqualStrings("d", (try r2.takeDelimiter('\n')).?);
+    try testing.expectEqual(@as(?[]u8, null), try r2.takeDelimiter('\n'));
+}
+
+test "discardDelimiterExclusive and discardDelimiterInclusive" {
+    const src = Fixed.init("foob\nar");
+    const r = src.reader();
+    try testing.expectEqual(@as(usize, 4), try r.discardDelimiterExclusive('\n'));
+    try testing.expectEqualStrings("\n", try r.take(1));
+    try testing.expectEqual(@as(usize, 2), try r.discardDelimiterExclusive('\n'));
+    try testing.expectEqual(@as(usize, 0), try r.discardDelimiterExclusive('\n'));
+
+    const src2 = Fixed.init("foob\nar");
+    const r2 = src2.reader();
+    try testing.expectEqual(@as(usize, 5), try r2.discardDelimiterInclusive('\n'));
+    try testing.expectError(error.EndOfStream, r2.discardDelimiterInclusive('\n'));
+}
+
+test "stream, streamExact, streamRemaining, streamDelimiter" {
+    const out = Writer.Fixed(16).init();
+    const w = out.writer();
+    const src = Fixed.init("foobar");
+    const r = src.reader();
+    try testing.expectEqual(@as(usize, 2), try r.stream(&w, 2));
+    try testing.expectEqualStrings("fo", out.buffered());
+    try testing.expectEqual(@as(usize, 4), try r.stream(&w, std.math.maxInt(usize)));
+    try testing.expectEqualStrings("foobar", out.buffered());
+
+    out.reset();
+    const src2 = Fixed.init("foobar");
+    const r2 = src2.reader();
+    try r2.streamExact(&w, 4);
+    try testing.expectEqualStrings("foob", out.buffered());
+    try testing.expectError(error.EndOfStream, r2.streamExact(&w, 3));
+    try testing.expectEqual(@as(usize, 0), try r2.streamRemaining(&w));
+
+    out.reset();
+    const src3 = Fixed.init("foo\nbars");
+    const r3 = src3.reader();
+    try testing.expectEqual(@as(usize, 3), try r3.streamDelimiter(&w, '\n'));
+    try testing.expectEqualStrings("foo", out.buffered());
+    try testing.expectEqual(@as(usize, 0), try r3.streamDelimiter(&w, '\n'));
+    r3.toss(1);
+    try testing.expectError(error.EndOfStream, r3.streamDelimiter(&w, '\n'));
+
+    out.reset();
+    const src4 = Fixed.init("foo\nbars");
+    const r4 = src4.reader();
+    try testing.expectEqual(@as(usize, 3), try r4.streamDelimiterEnding(&w, '\n'));
+    r4.toss(1);
+    try testing.expectEqual(@as(usize, 4), try r4.streamDelimiterEnding(&w, '\n'));
+    try testing.expectEqualStrings("foobars", out.buffered());
+    try testing.expectEqual(@as(usize, 0), try r4.streamDelimiterEnding(&w, '\n'));
+}
+
+test "readAllocAll and readAllocShort" {
+    const src = Fixed.init("HelloFren");
+    const r = src.reader();
+    const s1 = try r.readAllocAll(testing.allocator, 5);
+    try testing.expectEqualStrings("Hello", s1.asSlice());
+    testing.allocator.free(u8, move s1);
+    const s2 = try r.readAllocAll(testing.allocator, 4);
+    try testing.expectEqualStrings("Fren", s2.asSlice());
+    testing.allocator.free(u8, move s2);
+    try testing.expectError(error.EndOfStream, r.readAllocAll(testing.allocator, 1) catch |err| switch (err) {
+        error.OutOfMemory => error.ReadFailed,
+        else => err,
+    });
+
+    const src2 = Fixed.init("HelloFren");
+    const r2 = src2.reader();
+    const t1 = try r2.readAllocShort(testing.allocator, 5);
+    try testing.expectEqualStrings("Hello", t1.asSlice());
+    testing.allocator.free(u8, move t1);
+    const t2 = try r2.readAllocShort(testing.allocator, 10);
+    try testing.expectEqualStrings("Fren", t2.asSlice());
+    testing.allocator.free(u8, move t2);
+    const t3 = try r2.readAllocShort(testing.allocator, 10);
+    try testing.expectEqual(@as(usize, 0), t3.len);
+    testing.allocator.free(u8, move t3);
+}
+
+test "ending and failing" {
+    try testing.expectError(error.EndOfStream, ending.takeByte());
+    try testing.expectError(error.ReadFailed, failing.takeByte());
+    try ending.fill(0);
+}
+
+test "leb128" {
+    const src = Fixed.init(&[_]u8{ 0xe5, 0x8e, 0x26, 0x7f, 0x80, 0x7f });
+    const r = src.reader();
+    try testing.expectEqual(@as(u32, 624485), try r.takeLeb128(u32));
+    try testing.expectEqual(@as(i32, -1), try r.takeLeb128(i32));
+    try testing.expectEqual(@as(i32, -128), try r.takeLeb128(i32));
+}
+
+const PipeEnds = struct { fds: [2]i32 };
+
+// A call, so that the array is storage on the stack and not a constant.
+fn newEnds() PipeEnds {
+    return .{ .fds = .{ 0, 0 } };
+}
+
+unsafe fn sysPipe(fds: [*]raw i32) usize {
+    if (builtin.cpu.arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [num] "{rax}" (@as(usize, 293)),
+              [fds] "{rdi}" (@intFromPtr(fds)),
+              [flags] "{rsi}" (@as(usize, 0)),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    }
+    return asm volatile ("svc #0"
+        : [ret] "={x0}" (-> usize),
+        : [num] "{x8}" (@as(usize, 59)),
+          [fds] "{x0}" (@intFromPtr(fds)),
+          [flags] "{x1}" (@as(usize, 0)),
+        : .{ .memory = true });
+}
+
+unsafe fn sysClose(fd: usize) usize {
+    if (builtin.cpu.arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [num] "{rax}" (@as(usize, 3)),
+              [fd] "{rdi}" (fd),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    }
+    return asm volatile ("svc #0"
+        : [ret] "={x0}" (-> usize),
+        : [num] "{x8}" (@as(usize, 57)),
+          [fd] "{x0}" (fd),
+        : .{ .memory = true });
+}
+
+test "Fd reads through a small buffer" {
+    if (builtin.os.tag != .linux) return;
+    const ends = newEnds();
+    unsafe {
+        const p: [*]raw i32 = @ptrCast(@constCast(&ends.fds));
+        try testing.expectEqual(@as(usize, 0), sysPipe(p));
+    }
+    const read_end: usize = @intCast(ends.fds[0]);
+    const write_end: usize = @intCast(ends.fds[1]);
+    const out = Writer.fd(write_end);
+    try out.writeAll("hello world\nsecond line\nthird");
+    unsafe {
+        _ = sysClose(write_end);
+    }
+
+    const src = Fd(16).init(read_end);
+    const r = src.reader();
+    try testing.expectEqualStrings("hello world", try r.takeDelimiterExclusive('\n'));
+    r.toss(1);
+    try testing.expectEqualStrings("second line", (try r.takeDelimiter('\n')).?);
+    try testing.expectEqualStrings("thi", try r.take(3));
+    try testing.expectEqualStrings("rd", try r.take(2));
+    try testing.expectError(error.EndOfStream, r.takeByte());
+    unsafe {
+        _ = sysClose(read_end);
+    }
+}
+
+test "Fd reports a delimiter that is too far away" {
+    if (builtin.os.tag != .linux) return;
+    const ends = newEnds();
+    unsafe {
+        const p: [*]raw i32 = @ptrCast(@constCast(&ends.fds));
+        try testing.expectEqual(@as(usize, 0), sysPipe(p));
+    }
+    const read_end: usize = @intCast(ends.fds[0]);
+    const write_end: usize = @intCast(ends.fds[1]);
+    const out = Writer.fd(write_end);
+    try out.writeAll("0123456789abcdefghij\nk\n");
+    unsafe {
+        _ = sysClose(write_end);
+    }
+
+    const src = Fd(8).init(read_end);
+    const r = src.reader();
+    try testing.expectError(error.StreamTooLong, r.takeDelimiterExclusive('\n'));
+    try testing.expectEqual(@as(usize, 21), try r.discardDelimiterInclusive('\n'));
+    try testing.expectEqualStrings("k", try r.takeDelimiterExclusive('\n'));
+    unsafe {
+        _ = sysClose(read_end);
+    }
+}
+
+test "allocRemaining" {
+    const src = Fixed.init("hello world");
+    const r = src.reader();
+    r.toss(6);
+    const rest = try r.allocRemaining(testing.allocator, 100);
+    try testing.expectEqualStrings("world", rest.asSlice());
+    testing.allocator.free(u8, move rest);
+
+    const src2 = Fixed.init("hello world");
+    const r2 = src2.reader();
+    try testing.expectError(error.StreamTooLong, r2.allocRemaining(testing.allocator, 5));
+}
+
+test "readByte, readInt and readAll" {
+    const src = Fixed.init(&[_]u8{ 7, 0x12, 0x34, 'a', 'b', 'c' });
+    const r = src.reader();
+    try testing.expectEqual(@as(u8, 7), try r.readByte());
+    try testing.expectEqual(@as(u16, 0x1234), try r.readInt(u16, .big));
+    const out = Writer.Fixed(8).init();
+    const w = out.writer();
+    try testing.expectEqual(@as(usize, 3), try r.readAll(&w));
+    try testing.expectEqualStrings("abc", out.buffered());
+}
