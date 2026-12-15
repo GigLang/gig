@@ -2,8 +2,17 @@
 //!
 //! The hashers are `unique` values (see the module doc of each): `Hash.init(...)` makes one, `update` consumes
 //! it and returns the next, `final` reads the result, and `Hash.hash(...)` hashes a buffer in one call.
+//! `autoHash` and `autoHashStrat` feed any value to a hasher; like `update`, they consume the hasher and return
+//! the next one.
+
+const std = @import("std.gig");
 
 pub const Adler32 = @import("hash/Adler32.gig");
+
+const auto_hash = @import("hash/auto_hash.gig");
+pub const autoHash = auto_hash.autoHash;
+pub const autoHashStrat = auto_hash.hash;
+pub const Strategy = auto_hash.HashStrategy;
 
 pub const crc = @import("hash/crc.gig");
 pub const Crc32 = crc.@"CRC-32/ISO-HDLC";
@@ -35,15 +44,90 @@ pub const XxHash3 = xxhash.XxHash3;
 pub const XxHash64 = xxhash.XxHash64;
 pub const XxHash32 = xxhash.XxHash32;
 
+/// Integer-to-integer hashing for bit widths <= 256.
+pub fn int(input: anytype) @TypeOf(input) {
+    // This function is only intended for integer types
+    const info = @typeInfo(@TypeOf(input)).int;
+    const bits = info.bits;
+    // Convert input to unsigned integer (easier to deal with)
+    const Uint = @Int(.unsigned, bits);
+    const u_input: Uint = @bitCast(input);
+    if (bits > 256) @compileError("bit widths > 256 are unsupported, use std.hash.autoHash functionality.");
+    // For bit widths that don't have a dedicated function, use a heuristic
+    // construction with a multiplier suited to diffusion -
+    // a mod 2^bits where a^2 - 46 * a + 1 = 0 mod 2^(bits + 4),
+    // on Mathematica: bits = 256; BaseForm[Solve[1 - 46 a + a^2 == 0, a, Modulus -> 2^(bits + 4)][[-1]][[1]][[2]], 16]
+    const mult: Uint = @truncate(0xfac2e27ed2036860a062b5f264d80a512b00aa459b448bf1eca24d41c96f59e5b);
+    // The bit width of the input integer determines how to hash it
+    const output = switch (bits) {
+        0...2 => u_input *% mult,
+        16 => uint16(u_input),
+        32 => uint32(u_input),
+        64 => uint64(u_input),
+        else => intRounds(Uint, bits, u_input, mult, 4),
+    };
+    return @bitCast(output);
+}
+
+// `n` rounds of `x ^= x >> (bits / 2); x *%= mult`.
+fn intRounds(comptime Uint: type, comptime bits: u16, x: Uint, mult: Uint, comptime n: usize) Uint {
+    if (n == 0) return x;
+    return intRounds(Uint, bits, (x ^ (x >> (bits / 2))) *% mult, mult, n - 1);
+}
+
+/// Source: https://github.com/skeeto/hash-prospector
+fn uint16(input: u16) u16 {
+    const x0: u16 = input;
+    const x1 = (x0 ^ (x0 >> 7)) *% 0x2993;
+    const x2 = (x1 ^ (x1 >> 5)) *% 0xe877;
+    const x3 = (x2 ^ (x2 >> 9)) *% 0x0235;
+    return x3 ^ (x3 >> 10);
+}
+
+/// Source: https://github.com/skeeto/hash-prospector
+fn uint32(input: u32) u32 {
+    const x0: u32 = input;
+    const x1 = (x0 ^ (x0 >> 17)) *% 0xed5ad4bb;
+    const x2 = (x1 ^ (x1 >> 11)) *% 0xac4c1b51;
+    const x3 = (x2 ^ (x2 >> 15)) *% 0x31848bab;
+    return x3 ^ (x3 >> 14);
+}
+
+/// Source: https://github.com/jonmaiga/mx3
+fn uint64(input: u64) u64 {
+    const x0: u64 = input;
+    const c = 0xbea225f9eb34556d;
+    const x1 = (x0 ^ (x0 >> 32)) *% c;
+    const x2 = (x1 ^ (x1 >> 29)) *% c;
+    const x3 = (x2 ^ (x2 >> 32)) *% c;
+    return x3 ^ (x3 >> 29);
+}
+
+test int {
+    const expectEqual = std.testing.expectEqual;
+    try expectEqual(@as(u1, 0x1), int(@as(u1, 1)));
+    try expectEqual(@as(u2, 0x3), int(@as(u2, 1)));
+    try expectEqual(@as(u3, 0x4), int(@as(u3, 1)));
+    try expectEqual(@as(u8, 0xD6), int(@as(u8, 1)));
+    try expectEqual(@as(u16, 0x2880), int(@as(u16, 1)));
+    try expectEqual(@as(i16, 0x2880), int(@as(i16, 1)));
+    try expectEqual(@as(u24, 0x838380), int(@as(u24, 1)));
+    try expectEqual(@as(u32, 0x42741D6), int(@as(u32, 1)));
+    try expectEqual(@as(i32, 0x42741D6), int(@as(i32, 1)));
+    try expectEqual(@as(u64, 0x71894DE00D9981F), int(@as(u64, 1)));
+    try expectEqual(@as(i64, 0x71894DE00D9981F), int(@as(i64, 1)));
+}
+
 test {
-    _ = siphash;
-    _ = cityhash;
-    _ = wyhash;
-    _ = xxhash;
-    _ = murmur;
     _ = @import("hash/bits.gig");
     _ = @import("hash/verify.gig");
     _ = Adler32;
+    _ = auto_hash;
     _ = crc;
     _ = fnv;
+    _ = siphash;
+    _ = murmur;
+    _ = cityhash;
+    _ = wyhash;
+    _ = xxhash;
 }
