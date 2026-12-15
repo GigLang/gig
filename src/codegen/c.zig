@@ -5083,7 +5083,7 @@ fn airAsm(f: *Function, inst: Air.Inst.Index) !CValue {
                 try f.allocs.put(gpa, input_local.new_local, false);
                 // Do not render the declaration as `const` qualified if we're generating an
                 // explicit `register` local, as GCC will ignore the constraint completely.
-                try f.dg.renderTypeAndName(w, input_ty, input_local, .{ .@"const" = is_reg }, .none);
+                try f.dg.renderTypeAndName(w, input_ty, input_local, .{ .@"const" = !is_reg }, .none);
                 if (is_reg) {
                     try w.writeAll(" __asm(\"");
                     try w.writeAll(constraint["{".len .. constraint.len - "}".len]);
@@ -5426,7 +5426,7 @@ fn airOptionalPayloadPtrSet(f: *Function, inst: Air.Inst.Index) !CValue {
 }
 
 fn fieldLocation(
-    container_ty: Type,
+    container_ty_raw: Type,
     field_ty: Type,
     field_index: u32,
     zcu: *Zcu,
@@ -5436,6 +5436,8 @@ fn fieldLocation(
     byte_offset: u64,
 } {
     const ip = &zcu.intern_pool;
+    // A `unique T` / `frozen T` container has the layout of `T`.
+    const container_ty = container_ty_raw.unwrapGigQual(zcu);
     switch (ip.indexToKey(container_ty.toIntern())) {
         .struct_type => {
             const loaded_struct = ip.loadStructType(container_ty.toIntern());
@@ -5621,10 +5623,10 @@ fn airAggFieldVal(f: *Function, inst: Air.Inst.Index) !CValue {
     const w = &f.code.writer;
 
     assert(struct_ty.containerLayout(zcu) != .@"packed"); // `Air.Legalize.Feature.expand_packed_agg_field_val` handles this case
-    const field_name: CValue = switch (ip.indexToKey(struct_ty.toIntern())) {
+    const field_name: CValue = switch (ip.indexToKey(ip.unwrapGigQual(struct_ty.toIntern()))) {
         .struct_type => .{ .identifier = struct_ty.structFieldName(extra.field_index, zcu).unwrap().?.toSlice(ip) },
         .union_type => name: {
-            const union_type = ip.loadUnionType(struct_ty.toIntern());
+            const union_type = ip.loadUnionType(ip.unwrapGigQual(struct_ty.toIntern()));
             const enum_tag_ty: Type = .fromInterned(union_type.enum_tag_type);
             const field_name_str = enum_tag_ty.enumFieldName(extra.field_index, zcu).toSlice(ip);
             break :name .{ .payload_identifier = field_name_str };
@@ -7075,7 +7077,7 @@ fn airAggregateInit(f: *Function, inst: Air.Inst.Index) !CValue {
 
     const w = &f.code.writer;
     const local = try f.allocLocal(inst, inst_ty);
-    switch (ip.indexToKey(inst_ty.toIntern())) {
+    switch (ip.indexToKey(ip.unwrapGigQual(inst_ty.toIntern()))) {
         inline .array_type, .vector_type => |info, tag| {
             for (resolved_elements, 0..) |element, i| {
                 try f.writeCValueMember(w, local, .{ .identifier = "array" });

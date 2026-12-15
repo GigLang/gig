@@ -3944,7 +3944,11 @@ pub const Object = struct {
         const zcu = o.zcu;
         if (param_ty.isPtrAtRuntime(zcu)) {
             const ptr_info = param_ty.ptrInfo(zcu);
-            if (std.math.cast(u5, param_index)) |i| {
+            if (ptr_info.gig_flags.is_unique or ptr_info.gig_flags.is_frozen) {
+                // A `unique` or `frozen` reference is the only way to reach (or the only way to write)
+                // what it points to for the duration of the call.
+                try attributes.addParamAttr(llvm_arg_i, .@"noalias", &o.builder);
+            } else if (std.math.cast(u5, param_index)) |i| {
                 if (@as(u1, @truncate(fn_info.noalias_bits >> i)) != 0) {
                     try attributes.addParamAttr(llvm_arg_i, .@"noalias", &o.builder);
                 }
@@ -3954,6 +3958,15 @@ pub const Object = struct {
                 ptr_info.flags.address_space == .generic)
             {
                 try attributes.addParamAttr(llvm_arg_i, .nonnull, &o.builder);
+                // Safe references never dangle: the pointee is dereferenceable for its whole size.
+                if (!ptr_info.gig_flags.is_raw and ptr_info.flags.size == .one) {
+                    const child: Type = .fromInterned(ptr_info.child);
+                    if (child.hasRuntimeBits(zcu)) {
+                        if (std.math.cast(u32, child.abiSize(zcu))) |size| {
+                            try attributes.addParamAttr(llvm_arg_i, .{ .dereferenceable = size }, &o.builder);
+                        }
+                    }
+                }
             }
             switch (fn_info.cc) {
                 else => {},
@@ -3964,7 +3977,7 @@ pub const Object = struct {
                     try attributes.addParamAttr(llvm_arg_i, .{ .byval = child_type }, &o.builder);
                 },
             }
-            if (ptr_info.flags.is_const) {
+            if (ptr_info.flags.is_const or ptr_info.gig_flags.is_frozen) {
                 try attributes.addParamAttr(llvm_arg_i, .readonly, &o.builder);
             }
             const elem_align: Builder.Alignment.Lazy = switch (ptr_info.flags.alignment) {

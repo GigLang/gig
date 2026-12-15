@@ -3251,21 +3251,23 @@ pub fn containerTypeName(ty: Type, ip: *const InternPool) struct {
     name: InternPool.NullTerminatedString,
     fqn: InternPool.NullTerminatedString,
 } {
-    switch (ip.indexToKey(ty.toIntern())) {
+    // `unique T` / `frozen T` are named like `T`.
+    const base = ip.unwrapGigQual(ty.toIntern());
+    switch (ip.indexToKey(base)) {
         .struct_type => {
-            const loaded_struct = ip.loadStructType(ty.toIntern());
+            const loaded_struct = ip.loadStructType(base);
             return .{ .name = loaded_struct.name, .fqn = loaded_struct.fqn };
         },
         .union_type => {
-            const loaded_union = ip.loadUnionType(ty.toIntern());
+            const loaded_union = ip.loadUnionType(base);
             return .{ .name = loaded_union.name, .fqn = loaded_union.fqn };
         },
         .enum_type => {
-            const loaded_enum = ip.loadEnumType(ty.toIntern());
+            const loaded_enum = ip.loadEnumType(base);
             return .{ .name = loaded_enum.name, .fqn = loaded_enum.fqn };
         },
         .opaque_type => {
-            const loaded_opaque = ip.loadOpaqueType(ty.toIntern());
+            const loaded_opaque = ip.loadOpaqueType(base);
             return .{ .name = loaded_opaque.name, .fqn = loaded_opaque.fqn };
         },
         else => unreachable,

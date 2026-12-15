@@ -314,7 +314,74 @@ fn runBehaviorTest(
         }
     }
 
+    if (mem.indexOf(u8, source, "// ALSO: c-backend") != null) {
+        if (!try runCBackendPass(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source)) return false;
+    }
+
     std.debug.print("PASS [behavior] {s}\n", .{rel_path});
+    return true;
+}
+
+/// Builds the program again through the C backend (`-ofmt=c`), compiles the C with the system C compiler
+/// and runs it: it must print the same lines as the native build. Skipped (not failed) without a `cc`.
+fn runCBackendPass(
+    arena: mem.Allocator,
+    io: Io,
+    gig_exe: []const u8,
+    lib_dir: []const u8,
+    tmp_dir_path: []const u8,
+    rel_path: []const u8,
+    full_path: []const u8,
+    source: []const u8,
+) !bool {
+    const sanitized = try arena.dupe(u8, rel_path);
+    mem.replaceScalar(u8, sanitized, '/', '_');
+    const c_path = try std.fmt.allocPrint(arena, "{s}/{s}.c", .{ tmp_dir_path, sanitized });
+    const bin_path = try std.fmt.allocPrint(arena, "{s}/{s}.cbin", .{ tmp_dir_path, sanitized });
+    const emit_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{c_path});
+
+    const gen = try std.process.run(arena, io, .{
+        .argv = &.{ gig_exe, "build-exe", "-ofmt=c", "--zig-lib-dir", lib_dir, emit_flag, full_path },
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    if (!termIsZero(gen.term)) {
+        std.debug.print("FAIL [c-backend] {s}: generating C failed:\n{s}\n", .{ rel_path, gen.stderr });
+        return false;
+    }
+    const include_flag = try std.fmt.allocPrint(arena, "-I{s}", .{lib_dir});
+    const cc = std.process.run(arena, io, .{
+        .argv = &.{ "cc", "-w", "-O2", include_flag, "-nostartfiles", "-static", "-fno-stack-protector", "-fno-strict-aliasing", "-o", bin_path, c_path },
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    }) catch {
+        std.debug.print("SKIP [c-backend] {s}: no C compiler (`cc`) available\n", .{rel_path});
+        return true;
+    };
+    if (!termIsZero(cc.term)) {
+        std.debug.print("FAIL [c-backend] {s}: the generated C does not compile:\n{s}\n", .{ rel_path, cc.stderr });
+        return false;
+    }
+    const exec = try std.process.run(arena, io, .{
+        .argv = &.{bin_path},
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    if (!termIsZero(exec.term)) {
+        std.debug.print("FAIL [c-backend] {s}: exited with {any}\nstdout:\n{s}\n", .{ rel_path, exec.term, exec.stdout });
+        return false;
+    }
+    var lines = mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |line| {
+        const trimmed = mem.trim(u8, line, " \t\r");
+        if (mem.cutPrefix(u8, trimmed, "// EXPECT-STDOUT:")) |want_raw| {
+            const want = mem.trim(u8, want_raw, " \t");
+            if (mem.indexOf(u8, exec.stdout, want) == null) {
+                std.debug.print("FAIL [c-backend] {s}:\n  expected: {s}\n  actual:\n{s}\n", .{ rel_path, want, exec.stdout });
+                return false;
+            }
+        }
+    }
     return true;
 }
 

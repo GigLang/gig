@@ -414,6 +414,8 @@ pub const CType = union(enum) {
         const ip = &zcu.intern_pool;
         var cur_ty = start_ty;
         while (true) {
+            // `unique T` / `frozen T` are `T` as far as C is concerned (same layout, same definition).
+            cur_ty = cur_ty.unwrapGigQual(zcu);
             switch (cur_ty.zigTypeTag(zcu)) {
                 .type,
                 .comptime_int,
@@ -593,7 +595,8 @@ pub const CType = union(enum) {
                 },
 
                 .error_union => {
-                    const payload_ty = cur_ty.errorUnionPayload(zcu);
+                    // `!unique T` and `!T` are the same C type: key everything by the unqualified payload.
+                    const payload_ty = cur_ty.errorUnionPayload(zcu).unwrapGigQual(zcu);
                     if (allow_incomplete) {
                         try deps.errunion_type_fwd.put(gpa, payload_ty.toIntern(), {});
                     } else {
@@ -1088,7 +1091,7 @@ pub const CType = union(enum) {
                     else => try w.print("error_{d}", .{@backingInt(ty.toIntern())}),
                 },
                 .optional => try w.print("opt_{f}", .{fmtZigType(ty.optionalChild(zcu), zcu)}),
-                .error_union => try w.print("errunion_{f}", .{fmtZigType(ty.errorUnionPayload(zcu), zcu)}),
+                .error_union => try w.print("errunion_{f}", .{fmtZigType(ty.errorUnionPayload(zcu).unwrapGigQual(zcu), zcu)}),
 
                 .pointer => switch (ty.ptrSize(zcu)) {
                     .one, .many, .c => try w.print("ptr_{f}", .{fmtZigType(ty.childType(zcu), zcu)}),
