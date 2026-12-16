@@ -493,7 +493,7 @@ fn runCBackendPass(
     }
     const include_flag = try std.fmt.allocPrint(arena, "-I{s}", .{lib_dir});
     const cc = std.process.run(arena, io, .{
-        .argv = &.{ "cc", "-w", "-O2", include_flag, "-nostartfiles", "-static", "-fno-stack-protector", "-fno-strict-aliasing", "-o", bin_path, c_path },
+        .argv = &.{ "cc", "-w", "-O2", include_flag, "-nostartfiles", "-fno-stack-protector", "-fno-strict-aliasing", "-o", bin_path, c_path },
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     }) catch {
