@@ -594,12 +594,17 @@ const Checker = struct {
     /// Memoized types whose transitive raw/safe pointee struct/union layouts have been resolved.
     resolved_pointee_tys: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty,
     /// Most recent instruction source location or `dbg_stmt` `(rel_line, column)` for precise diagnostics.
+    cur_baseline: ?Zcu.LazySrcLoc.Baseline = null,
     cur_src: ?Zcu.LazySrcLoc = null,
     cur_dbg: ?struct { line: u32, column: u32 } = null,
 
+    fn activeBaseline(c: *const Checker) Zcu.LazySrcLoc.Baseline {
+        return c.cur_baseline orelse c.root_block.src_baseline;
+    }
+
     fn resolveDbgByteAbs(c: *const Checker, rel_line: u32, col: u32) ?u32 {
         const zcu = c.pt.zcu;
-        const file_idx, const base_node = c.root_block.src_baseline.resolve(zcu) orelse return null;
+        const file_idx, const base_node = c.activeBaseline().resolve(zcu) orelse return null;
         const file = zcu.fileByIndex(file_idx);
         const tree = file.getTree(zcu) catch return null;
         const src = tree.source;
@@ -620,16 +625,17 @@ const Checker = struct {
 
     fn srcLoc(c: *const Checker) Zcu.LazySrcLoc {
         if (c.cur_src) |exact| return exact;
+        const baseline = c.activeBaseline();
         if (c.cur_dbg) |dbg| {
             if (c.resolveDbgByteAbs(dbg.line, dbg.column)) |byte_abs| {
                 return .{
-                    .baseline = c.root_block.src_baseline,
+                    .baseline = baseline,
                     .offset = .{ .byte_abs = byte_abs },
                 };
             }
         }
         return .{
-            .baseline = c.root_block.src_baseline,
+            .baseline = baseline,
             .offset = Zcu.LazySrcLoc.Offset.nodeOffset(.zero),
         };
     }
@@ -2910,10 +2916,29 @@ const Checker = struct {
                 },
 
                 .block, .dbg_inline_block => {
+                    const prev_baseline = c.cur_baseline;
+                    const prev_src = c.cur_src;
+                    const prev_dbg = c.cur_dbg;
                     const sub_body: []const Air.Inst.Index = if (tag == .block) blk: {
                         const sub = c.air.extraData(Air.Block, data.ty_pl.payload);
                         break :blk @ptrCast(c.air.extra.items[sub.end..][0..sub.data.body_len]);
-                    } else c.air.unwrapDbgBlock(inst).body;
+                    } else blk: {
+                        const sub = c.air.unwrapDbgBlock(inst);
+                        if (ip.isFuncBody(sub.func)) {
+                            const fn_nav = ip.getNav(zcu.funcInfo(sub.func).owner_nav);
+                            if (fn_nav.analysis) |an| {
+                                c.cur_baseline = .{ .inst = an.zir_index, .node = .main };
+                                c.cur_src = null;
+                                c.cur_dbg = null;
+                            }
+                        }
+                        break :blk sub.body;
+                    };
+                    defer if (tag == .dbg_inline_block) {
+                        c.cur_baseline = prev_baseline;
+                        c.cur_src = prev_src;
+                        c.cur_dbg = prev_dbg;
+                    };
 
                     const active_r = try c.arena.alloc(u32, state.region_stack.items.len);
                     for (state.region_stack.items, 0..) |rf, ri| active_r[ri] = rf.region_id;

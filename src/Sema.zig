@@ -155,6 +155,8 @@ gig_deinit_fns: std.AutoHashMapUnmanaged(InternPool.Index, Air.Inst.Ref) = .empt
 gig_drop_projs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 /// True while the `gig_drop` markers of a `tail return` are being analyzed (see `Zir.Inst.Extended.gig_tail_drops`).
 gig_in_tail_drops: bool = false,
+/// True if the declaration currently being analyzed directly entered an `unsafe` block (not inside an inlined callee).
+gig_decl_used_unsafe: bool = false,
 
 /// The largest quota requested by `@setEvalBranchQuota` within the comptime call
 /// currently being analyzed.
@@ -3553,9 +3555,11 @@ fn resolveComptimeKnownAllocPtr(sema: *Sema, block: *Block, alloc: Air.Inst.Ref,
     elem_ty.assertHasLayout(zcu);
 
     const alloc_inst = alloc.toIndex() orelse return null;
-    // Affine (`unique`) bindings in runtime blocks have linear/drop/borrow identity and must
-    // not be constant-folded into static `.uav` globals.
-    if (!block.isComptime() and !block.is_typeof and elem_ty.isAffine(zcu)) {
+    // Affine (`unique`) or interior-mutable bindings in runtime blocks have per-call identity/state and
+    // must not be constant-folded into read-only static `.uav` globals.
+    if (!block.isComptime() and !block.is_typeof and
+        (elem_ty.isAffine(zcu) or (try sema.gigTypeHasInteriorMutability(block, block.nodeOffset(.zero), elem_ty, 0))))
+    {
         try sema.markMaybeComptimeAllocRuntime(block, alloc_inst);
         return null;
     }
@@ -7128,7 +7132,9 @@ fn analyzeCallImpl(
         }
         for (args, 0..) |arg, arg_idx| {
             const arg_src = args_info.argSrc(block, arg_idx);
-            try sema.validateRuntimeValue(block, arg_src, arg);
+            const is_comptime_param = (if (std.math.cast(u5, arg_idx)) |i| func_ty_info.paramIsComptime(i) else false) or
+                sema.typeOf(arg).comptimeOnly(zcu);
+            try sema.validateRuntimeValueEx(block, arg_src, arg, !is_comptime_param);
         }
         const runtime_func: Air.Inst.Ref, const runtime_args: []const Air.Inst.Ref = func: {
             if (!any_generic_types and !any_comptime_params) break :func .{ callee, args };
@@ -31670,7 +31676,9 @@ fn analyzeRef(
     });
 
     if (sema.resolveValue(operand)) |val| {
-        if (block.isComptime() or block.is_typeof or !operand_ty.isAffine(zcu)) {
+        const allow_static_uav = block.isComptime() or block.is_typeof or
+            (!operand_ty.isAffine(zcu) and !(try sema.gigTypeHasInteriorMutability(block, src, operand_ty, 0)));
+        if (allow_static_uav) {
             switch (zcu.intern_pool.indexToKey(val.toIntern())) {
                 .@"extern" => |e| return sema.analyzeNavRef(block, src, e.owner_nav),
                 .func => |f| return sema.analyzeNavRef(block, src, f.owner_nav),
@@ -35242,6 +35250,23 @@ fn checkRuntimeValue(sema: *Sema, ptr: Air.Inst.Ref) bool {
 }
 
 fn validateRuntimeValue(sema: *Sema, block: *Block, val_src: LazySrcLoc, val: Air.Inst.Ref) CompileError!void {
+    return sema.validateRuntimeValueEx(block, val_src, val, true);
+}
+
+fn validateRuntimeValueEx(
+    sema: *Sema,
+    block: *Block,
+    val_src: LazySrcLoc,
+    val: Air.Inst.Ref,
+    enters_runtime: bool,
+) CompileError!void {
+    if (enters_runtime) {
+        if (val.toInterned()) |ip_val| {
+            if (!block.isComptime() and !block.is_typeof) {
+                try sema.gigValidateRuntimeComptimeUavs(block, val_src, .fromInterned(ip_val), 0);
+            }
+        }
+    }
     if (sema.checkRuntimeValue(val)) return;
     return sema.failWithOwnedErrorMsg(block, msg: {
         const pt = sema.pt;
@@ -36777,9 +36802,33 @@ fn gigHasUnsafeTraitFn(
             if (base.zigTypeTag(zcu) != .@"opaque") try sema.ensureLayoutResolved(base, src, .init);
             const ns = base.getNamespace(zcu).unwrap() orelse return false;
             const decl_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, fn_name, .no_embedded_nulls);
-            const ref = (try sema.namespaceLookupVal(block, src, ns, decl_name)) orelse return false;
-            const ref_ty = sema.typeOf(ref);
-            if (ref_ty.zigTypeTag(zcu) != .@"fn") return false;
+            const lookup = (try sema.lookupInNamespace(block, ns, decl_name)) orelse return false;
+            if (lookup.accessible != .public) {
+                return sema.fail(block, src, "thread-safety marker '{s}' on '{f}' must be declared 'pub unsafe fn'", .{
+                    fn_name, base.fmt(zcu),
+                });
+            }
+            try sema.ensureNavResolved(block, src, lookup.nav, .fully);
+            const nav = ip.getNav(lookup.nav);
+            if (nav.resolved.?.is_extern_decl) {
+                return sema.fail(block, src, "thread-safety marker '{s}' on '{f}' must be an 'unsafe fn' declared directly inside '{f}'", .{
+                    fn_name, base.fmt(zcu), base.fmt(zcu),
+                });
+            }
+            const nav_val = zcu.navValue(lookup.nav);
+            const is_direct_fn = switch (ip.indexToKey(nav_val.toIntern())) {
+                .func => |f| f.owner_nav == lookup.nav,
+                else => false,
+            };
+            if (!is_direct_fn) {
+                return sema.fail(
+                    block,
+                    src,
+                    "thread-safety marker '{s}' on '{f}' must be an 'unsafe fn' declared directly inside '{f}' (aliases are not allowed)",
+                    .{ fn_name, base.fmt(zcu), base.fmt(zcu) },
+                );
+            }
+            const ref_ty = nav_val.typeOf(zcu);
             const info = zcu.typeToFunc(ref_ty) orelse return false;
             if (!info.is_unsafe) {
                 return sema.fail(block, src, "thread-safety marker '{s}' on '{f}' must be declared 'pub unsafe fn'", .{
@@ -36926,27 +36975,55 @@ fn gigValidateSync(
     visited: *[128]SpawnSafetyEntry,
     visited_len: usize,
 ) CompileError!void {
+    return sema.gigValidateSyncImpl(block, src, ty, visited, visited_len, false);
+}
+
+fn gigValidateSyncImpl(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    ty: Type,
+    visited: *[128]SpawnSafetyEntry,
+    visited_len: usize,
+    comptime is_global_const: bool,
+) CompileError!void {
     if (ty.toIntern() == .none or ty.isGenericPoison()) return;
     const zcu = sema.pt.zcu;
     const ip = &zcu.intern_pool;
+    if (!ty.isFrozen(zcu) and ty.isUnique(zcu)) {
+        if (is_global_const) {
+            return sema.requireUnsafe(block, src, "declaring a non-'frozen' unique value as a global constant");
+        }
+        return sema.fail(
+            block,
+            src,
+            "cannot share non-'frozen' unique value '{f}' across tasks; freeze it with 'freeze(move ...)' first",
+            .{ty.fmt(zcu)},
+        );
+    }
     const base = ty.unwrapGigQual(zcu);
 
     switch (ip.indexToKey(base.toIntern())) {
         .ptr_type => |p| {
             if (p.gig_flags.is_raw) {
+                if (is_global_const) {
+                    return sema.requireUnsafe(block, src, "declaring a global constant that contains a raw pointer (not thread-safe / 'Sync')");
+                }
                 return sema.requireUnsafe(block, src, "capturing a raw pointer in 'spawn'");
             }
             if (base.isFnOrVTableBorrowPtr(zcu)) return;
-            return sema.gigValidateSync(block, src, .fromInterned(p.child), visited, visited_len);
+            const child_ty: Type = .fromInterned(p.child);
+            const eff_child = if (p.gig_flags.is_frozen) child_ty.unwrapGigQual(zcu) else child_ty;
+            return sema.gigValidateSyncImpl(block, src, eff_child, visited, visited_len, is_global_const);
         },
         .func_type => {},
-        .opt_type => |child| try sema.gigValidateSync(block, src, .fromInterned(child), visited, visited_len),
-        .error_union_type => |eu| try sema.gigValidateSync(block, src, .fromInterned(eu.payload_type), visited, visited_len),
-        .array_type => |arr| try sema.gigValidateSync(block, src, .fromInterned(arr.child), visited, visited_len),
-        .vector_type => |vec| try sema.gigValidateSync(block, src, .fromInterned(vec.child), visited, visited_len),
+        .opt_type => |child| try sema.gigValidateSyncImpl(block, src, .fromInterned(child), visited, visited_len, is_global_const),
+        .error_union_type => |eu| try sema.gigValidateSyncImpl(block, src, .fromInterned(eu.payload_type), visited, visited_len, is_global_const),
+        .array_type => |arr| try sema.gigValidateSyncImpl(block, src, .fromInterned(arr.child), visited, visited_len, is_global_const),
+        .vector_type => |vec| try sema.gigValidateSyncImpl(block, src, .fromInterned(vec.child), visited, visited_len, is_global_const),
         .tuple_type => |tup| {
             for (tup.types.get(ip)) |ft| {
-                try sema.gigValidateSync(block, src, .fromInterned(ft), visited, visited_len);
+                try sema.gigValidateSyncImpl(block, src, .fromInterned(ft), visited, visited_len, is_global_const);
             }
         },
         .struct_type, .union_type => {
@@ -36954,6 +37031,9 @@ fn gigValidateSync(
                 if (entry.ty == base.toIntern() and entry.is_sync_check) return;
             }
             if (visited_len >= visited.len) {
+                if (is_global_const) {
+                    return sema.requireUnsafe(block, src, "type nesting too deep to verify thread safety ('Sync') of global constant");
+                }
                 return sema.requireUnsafe(block, src, "type nesting too deep to verify thread safety for 'spawn'");
             }
             visited[visited_len] = .{ .ty = base.toIntern(), .is_sync_check = true };
@@ -36963,23 +37043,181 @@ fn gigValidateSync(
                     try sema.gigValidateSend(block, src, req_send, visited, visited_len + 1);
                 }
                 if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSync")) |req_sync| {
-                    try sema.gigValidateSync(block, src, req_sync, visited, visited_len + 1);
+                    try sema.gigValidateSyncImpl(block, src, req_sync, visited, visited_len + 1, is_global_const);
                 }
                 return;
             }
             if (base.zigTypeTag(zcu) == .@"struct") {
                 const st = ip.loadStructType(base.toIntern());
                 for (st.field_types.get(ip)) |ft| {
-                    try sema.gigValidateSync(block, src, .fromInterned(ft), visited, visited_len + 1);
+                    try sema.gigValidateSyncImpl(block, src, .fromInterned(ft), visited, visited_len + 1, is_global_const);
                 }
             } else {
                 const un = ip.loadUnionType(base.toIntern());
                 for (un.field_types.get(ip)) |ft| {
-                    try sema.gigValidateSync(block, src, .fromInterned(ft), visited, visited_len + 1);
+                    try sema.gigValidateSyncImpl(block, src, .fromInterned(ft), visited, visited_len + 1, is_global_const);
                 }
             }
         },
         else => {},
+    }
+}
+
+/// Enforces `static: Sync` on container-level `const` declarations so non-thread-safe state (such as
+/// `Io.Writer.Fixed`, `Io.Writer.Discarding`, or types holding raw pointers without `unsafeSync`) cannot
+/// be placed in global constants and accessed concurrently from spawned threads without `unsafe`.
+pub fn gigValidateGlobalConst(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    ty: Type,
+    maybe_val: ?Value,
+) CompileError!void {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    if (ty.toIntern() == .none or ty.isGenericPoison() or ty.comptimeOnly(zcu)) return;
+    if (ty.zigTypeTag(zcu) == .@"fn") return;
+    if (sema.gig_decl_used_unsafe or block.unsafe_ctx) return;
+    if (ty.containsTaskHandle(zcu)) {
+        return sema.fail(block, src, "task handle cannot be stored in a global constant", .{});
+    }
+    if (!ty.isFrozen(zcu) and ty.isAffine(zcu)) {
+        return sema.requireUnsafe(block, src, "declaring an affine ('unique') value as a global constant");
+    }
+    // Allow aliasing stateless/synchronized global `std.mem.Allocator` handles whose `ptr` context is `null`
+    // (such as `std.heap.page_allocator` and spinlock-protected `std.testing.allocator`).
+    if (maybe_val) |val| {
+        const base = ty.unwrapGigQual(zcu);
+        if (base.zigTypeTag(zcu) == .@"struct" and !(try sema.gigTypeHasInteriorMutability(block, src, base, 0))) {
+            try sema.ensureLayoutResolved(base, src, .init);
+            if (base.structFieldCount(zcu) == 2) {
+                const st = ip.loadStructType(base.toIntern());
+                const f0_name = st.nameIndex(ip, try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "ptr", .no_embedded_nulls));
+                const f1_name = st.nameIndex(ip, try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "vtable", .no_embedded_nulls));
+                if (f0_name == 0 and f1_name == 1 and base.fieldType(1, zcu).isFnOrVTableBorrowPtr(zcu)) {
+                    const ptr_val = try val.fieldValue(sema.pt, 0);
+                    if (ip.indexToKey(ptr_val.toIntern()) == .opt and ip.indexToKey(ptr_val.toIntern()).opt.val == .none) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    var visited: [128]SpawnSafetyEntry = undefined;
+    const prev_unsafe = block.unsafe_ctx;
+    block.unsafe_ctx = false;
+    defer block.unsafe_ctx = prev_unsafe;
+    try sema.gigValidateSyncImpl(block, src, ty, &visited, 0, true);
+}
+
+fn gigValidateRuntimeComptimeUavs(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    val: Value,
+    depth: u8,
+) CompileError!void {
+    if (depth > 32) return;
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    switch (ip.indexToKey(val.toIntern())) {
+        .slice => |s| try sema.gigValidateRuntimeComptimeUavs(block, src, .fromInterned(s.ptr), depth + 1),
+        .opt => |o| if (o.val != .none) try sema.gigValidateRuntimeComptimeUavs(block, src, .fromInterned(o.val), depth + 1),
+        .error_union => |eu| switch (eu.val) {
+            .payload => |p| if (p != .none) try sema.gigValidateRuntimeComptimeUavs(block, src, .fromInterned(p), depth + 1),
+            .err_name => {},
+        },
+        .un => |u| if (u.val != .none) try sema.gigValidateRuntimeComptimeUavs(block, src, .fromInterned(u.val), depth + 1),
+        .aggregate => |agg| switch (agg.storage) {
+            .bytes => {},
+            .elems => |elems| for (elems) |e| {
+                try sema.gigValidateRuntimeComptimeUavs(block, src, .fromInterned(e), depth + 1);
+            },
+            .repeated_elem => |e| try sema.gigValidateRuntimeComptimeUavs(block, src, .fromInterned(e), depth + 1),
+        },
+        .ptr => |p| switch (p.base_addr) {
+            .uav => |uav| {
+                const uav_val: Value = .fromInterned(uav.val);
+                const uav_ty = uav_val.typeOf(zcu);
+                if (try sema.gigTypeHasInteriorMutability(block, src, uav_ty, 0)) {
+                    return sema.fail(
+                        block,
+                        src,
+                        "cannot materialize interior-mutable type '{f}' as an unnamed comptime constant; declare a top-level 'const' of a thread-safe ('Sync') type instead",
+                        .{uav_ty.fmt(zcu)},
+                    );
+                }
+                if (!block.unsafe_ctx) {
+                    const base = uav_ty.unwrapGigQual(zcu);
+                    if (!(base.zigTypeTag(zcu) == .array and base.arrayLen(zcu) == 0)) {
+                        var visited: [128]SpawnSafetyEntry = undefined;
+                        try sema.gigValidateSyncImpl(block, src, uav_ty, &visited, 0, true);
+                    }
+                }
+                try sema.gigValidateRuntimeComptimeUavs(block, src, uav_val, depth + 1);
+            },
+            .eu_payload, .opt_payload => |base_ptr| {
+                try sema.gigValidateRuntimeComptimeUavs(block, src, .fromInterned(base_ptr), depth + 1);
+            },
+            .arr_elem, .field => |bi| {
+                try sema.gigValidateRuntimeComptimeUavs(block, src, .fromInterned(bi.base), depth + 1);
+            },
+            else => {},
+        },
+        else => {},
+    }
+}
+
+/// Returns `true` if `ty` (by value, not behind a pointer/slice) contains interior-mutable state that
+/// may be modified through `&self` (`pub const interior_mutable = true` or a `Sync` opt-in `unsafeSync`).
+/// Global `const` declarations of such types are emitted in writable `.data`/`.bss` and never constant-folded.
+pub fn gigTypeHasInteriorMutability(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    ty: Type,
+    depth: u8,
+) CompileError!bool {
+    if (depth > 16 or ty.toIntern() == .none or ty.isGenericPoison()) return false;
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    if (ty.comptimeOnly(zcu)) return false;
+    const base = ty.unwrapGigQual(zcu);
+    switch (ip.indexToKey(base.toIntern())) {
+        .ptr_type, .func_type => return false,
+        .opt_type => |child| return sema.gigTypeHasInteriorMutability(block, src, .fromInterned(child), depth + 1),
+        .error_union_type => |eu| return sema.gigTypeHasInteriorMutability(block, src, .fromInterned(eu.payload_type), depth + 1),
+        .array_type => |arr| {
+            if (arr.len == 0) return false;
+            return sema.gigTypeHasInteriorMutability(block, src, .fromInterned(arr.child), depth + 1);
+        },
+        .tuple_type => |tup| {
+            for (tup.types.get(ip)) |ft| {
+                if (try sema.gigTypeHasInteriorMutability(block, src, .fromInterned(ft), depth + 1)) return true;
+            }
+            return false;
+        },
+        .struct_type, .union_type => {
+            try sema.ensureLayoutResolved(base, src, .init);
+            if (try sema.gigTypeBoolMarker(block, src, base, "interior_mutable")) return true;
+            if (base.getNamespace(zcu).unwrap()) |ns| {
+                const sync_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "unsafeSync", .no_embedded_nulls);
+                if ((try sema.lookupInNamespace(block, ns, sync_name)) != null) return true;
+            }
+            if (base.zigTypeTag(zcu) == .@"struct") {
+                const st = ip.loadStructType(base.toIntern());
+                for (st.field_types.get(ip)) |ft| {
+                    if (try sema.gigTypeHasInteriorMutability(block, src, .fromInterned(ft), depth + 1)) return true;
+                }
+            } else {
+                const un = ip.loadUnionType(base.toIntern());
+                for (un.field_types.get(ip)) |ft| {
+                    if (try sema.gigTypeHasInteriorMutability(block, src, .fromInterned(ft), depth + 1)) return true;
+                }
+            }
+            return false;
+        },
+        else => return false,
     }
 }
 
@@ -37062,7 +37300,7 @@ fn emitGigDropImpl(
     if (!value_ty.isAffine(zcu)) return;
     try sema.ensureLayoutResolved(value_ty, src, .init);
 
-    const must_consume = try sema.gigTypeIsMustConsume(block, src, value_ty, 0);
+    var must_consume = try sema.gigTypeBoolMarker(block, src, value_ty, "must_consume");
     var deinit_fn: Air.Inst.Ref = .none;
     if (!must_consume) {
         if (try sema.gigLookupDeinit(block, src, value_ty)) |fn_ref| {
@@ -37083,16 +37321,20 @@ fn emitGigDropImpl(
             }
             deinit_fn = fn_ref;
         } else {
-            if (!(try sema.gigTypeHasDeinit(block, src, value_ty, 0))) return;
             const base = value_ty.unwrapGigQual(zcu);
+            const has_deinit = try sema.gigTypeHasDeinit(block, src, value_ty, 0);
+            const has_must_consume = try sema.gigTypeIsMustConsume(block, src, value_ty, 0);
+            if (!has_deinit and !has_must_consume) return;
             if (base.zigTypeTag(zcu) == .@"struct") {
-                // Struct or tuple without its own `deinit`: emit per-field drops in reverse
-                // declaration order so partial moves of sibling fields work seamlessly!
+                // Struct or tuple without its own `deinit` or direct `must_consume`: emit per-field drops in
+                // reverse declaration order so partial moves of sibling fields (e.g. `move acq.@"0"`) work!
                 var fi: usize = base.structFieldCount(zcu);
                 while (fi > 0) {
                     fi -= 1;
                     const fty = base.fieldType(fi, zcu);
-                    if (!fty.isAffine(zcu) or !(try sema.gigTypeHasDeinit(block, src, fty, 0))) continue;
+                    if (!fty.isAffine(zcu)) continue;
+                    if (!(try sema.gigTypeHasDeinit(block, src, fty, 0)) and
+                        !(try sema.gigTypeIsMustConsume(block, src, fty, 0))) continue;
                     if (operand_is_ptr == 1) {
                         const field_ptr = try sema.structFieldPtrByIndex(block, src, operand, @intCast(fi), base);
                         if (field_ptr.toIndex()) |fp_idx| {
@@ -37109,10 +37351,14 @@ fn emitGigDropImpl(
                 }
                 return;
             }
-            // Optional, error union, array, or tagged union owning a `deinit` type:
-            // queue all leaf destructors and emit a composite `gig_drop` (`deinit_fn = .none`).
-            if (base.zigTypeTag(zcu) == .@"union" and base.unionTagType(zcu) == null) return;
-            try sema.gigQueueLeafDeinits(block, src, value_ty, 0);
+            if (has_must_consume) {
+                must_consume = true;
+            } else {
+                // Optional, error union, array, or tagged union owning a `deinit` type:
+                // queue all leaf destructors and emit a composite `gig_drop` (`deinit_fn = .none`).
+                if (base.zigTypeTag(zcu) == .@"union" and base.unionTagType(zcu) == null) return;
+                try sema.gigQueueLeafDeinits(block, src, value_ty, 0);
+            }
         }
     }
 
@@ -37178,6 +37424,9 @@ fn zirGigUnsafeBlock(
         .type_name_ctx = parent_block.type_name_ctx,
         .type_fqn_ctx = parent_block.type_fqn_ctx,
     };
+    if (parent_block.inlining == null and !parent_block.is_typeof) {
+        sema.gig_decl_used_unsafe = true;
+    }
     defer child_block.instructions.deinit(gpa);
     defer label.merges.deinit(gpa);
 
@@ -37302,6 +37551,7 @@ fn zirGigScopeBegin(
     else
         try sema.gigCallScopeFn(block, src, "init", &.{});
     _ = try block.addBinOp(.store, handle, initial);
+    _ = try sema.gigCallScopeFn(block, src, "enter", &.{handle});
 
     sema.next_gig_scope_id += 1;
     const scope_id = sema.next_gig_scope_id;

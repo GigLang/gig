@@ -92,6 +92,7 @@ pub fn write(io: Io, fd: usize, bytes: []u8) IoError!usize {
 /// code remains 100% safe and free of `var`/`mut`.
 pub const BackendState = struct {
     pub const unsafe_init = true;
+    pub const interior_mutable = true;
 
     canceled: u32,
     protection: u32,
@@ -105,38 +106,37 @@ pub const BackendState = struct {
 /// Synchronous OS-thread `std.Io` backend (blocking syscalls occupy OS thread).
 pub const Threaded = struct {
     pub const unsafe_init = true;
+    pub const interior_mutable = true;
+    pub unsafe fn unsafeSync() void {}
 
-    state: *raw BackendState,
+    state: BackendState,
 
     pub fn initChecked() error{OutOfMemory}!unique Threaded {
-        return unsafe blk: {
-            const addr = try allocStatePage();
-            const st: *raw BackendState = @ptrFromInt(addr);
-            st.* = .{
-                .canceled = 0,
-                .protection = 0,
-                .yield_count = 0,
-                .active_children = 0,
-                .parallel = 1,
-            };
-            break :blk .{ .state = st };
-        };
+        return init();
     }
 
     pub fn init() unique Threaded {
-        return initChecked() catch @panic("Io.Threaded.init: OutOfMemory");
+        return unsafe blk: {
+            break :blk .{
+                .state = .{
+                    .canceled = 0,
+                    .protection = 0,
+                    .yield_count = 0,
+                    .active_children = 0,
+                    .parallel = 1,
+                },
+            };
+        };
     }
 
     pub fn deinit(t: unique Threaded) void {
-        unsafe {
-            freeStatePage(@intFromPtr(t.state));
-        }
+        _ = t;
     }
 
     pub fn io(t: &Threaded) region(t) Io {
         return unsafe blk: {
             break :blk .{
-                .userdata = @ptrCast(t.state),
+                .userdata = @ptrCast(@constCast(&t.state)),
                 .vtable = &threaded_vtable,
             };
         };
@@ -203,38 +203,37 @@ pub const Threaded = struct {
 /// Stackful cooperative fiber `std.Io` backend with one-shot continuation claims.
 pub const FiberBackend = struct {
     pub const unsafe_init = true;
+    pub const interior_mutable = true;
+    pub unsafe fn unsafeSync() void {}
 
-    state: *raw BackendState,
+    state: BackendState,
 
     pub fn initChecked() error{OutOfMemory}!unique FiberBackend {
-        return unsafe blk: {
-            const addr = try allocStatePage();
-            const st: *raw BackendState = @ptrFromInt(addr);
-            st.* = .{
-                .canceled = 0,
-                .protection = 0,
-                .yield_count = 0,
-                .active_children = 0,
-                .parallel = 0,
-            };
-            break :blk .{ .state = st };
-        };
+        return init();
     }
 
     pub fn init() unique FiberBackend {
-        return initChecked() catch @panic("Io.FiberBackend.init: OutOfMemory");
+        return unsafe blk: {
+            break :blk .{
+                .state = .{
+                    .canceled = 0,
+                    .protection = 0,
+                    .yield_count = 0,
+                    .active_children = 0,
+                    .parallel = 0,
+                },
+            };
+        };
     }
 
     pub fn deinit(fb: unique FiberBackend) void {
-        unsafe {
-            freeStatePage(@intFromPtr(fb.state));
-        }
+        _ = fb;
     }
 
     pub fn io(fb: &FiberBackend) region(fb) Io {
         return unsafe blk: {
             break :blk .{
-                .userdata = @ptrCast(fb.state),
+                .userdata = @ptrCast(@constCast(&fb.state)),
                 .vtable = &Threaded.threaded_vtable,
             };
         };
@@ -249,18 +248,6 @@ pub const FiberBackend = struct {
 
 /// Default platform evented backend alias (`FiberBackend`).
 pub const Evented = FiberBackend;
-
-unsafe fn allocStatePage() error{OutOfMemory}!usize {
-    const raw_bytes = try std.heap.page_allocator.vtable.allocBytes(null, 4096, 16);
-    return @intFromPtr(raw_bytes);
-}
-
-unsafe fn freeStatePage(addr: usize) void {
-    if (addr != 0) {
-        const ptr: [*]raw u8 = @ptrFromInt(addr);
-        std.heap.page_allocator.vtable.freeBytes(null, ptr, 4096);
-    }
-}
 
 pub const Writer = @import("Io/Writer.gig");
 

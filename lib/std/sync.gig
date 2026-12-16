@@ -11,23 +11,25 @@ const mem = @import("mem.gig");
 
 pub fn LockToken(comptime T: type) type {
     return struct {
+        pub const must_consume = true;
         pub const unsafe_init = true;
         pub const Payload = T;
 
         _phantom: usize,
+        _mutex_marker: [0]&Mutex(T) = .{},
     };
 }
 
 pub fn Mutex(comptime T: type) type {
     return struct {
         pub const unsafe_init = true;
+        pub const interior_mutable = true;
         pub const SyncRequiresSend = unique T;
         pub unsafe fn unsafeSync() void {}
-        pub const SendRequiresSend = unique T;
-        pub unsafe fn unsafeSend() void {}
 
         alloc: mem.Allocator,
         cell: *raw Cell,
+        _alloc_marker: [0]&mem.Allocator.VTable = .{},
 
         const Self = @This();
 
@@ -36,7 +38,7 @@ pub fn Mutex(comptime T: type) type {
             value: unique T,
         };
 
-        pub fn init(allocator: mem.Allocator, initial: unique T) mem.Allocator.Error!unique Self {
+        pub fn init(allocator: mem.Allocator, initial: unique T) region(allocator) mem.Allocator.Error!unique Self {
             return unsafe blk: {
                 const raw_bytes = try allocator.vtable.allocBytes(allocator.ptr, @sizeOf(Cell), @alignOf(Cell));
                 const cell: *raw Cell = @ptrCast(@alignCast(raw_bytes));
@@ -44,12 +46,17 @@ pub fn Mutex(comptime T: type) type {
                     .locked = 0,
                     .value = initial,
                 };
-                break :blk .{ .alloc = allocator, .cell = cell };
+                break :blk .{ .alloc = allocator, .cell = cell, ._alloc_marker = .{} };
             };
         }
 
         pub fn deinit(m: unique Self) void {
             unsafe {
+                if (@cmpxchgStrong(u32, &m.cell.locked, 0, 1, .acq_rel, .acquire) != null) {
+                    @panic("Mutex.deinit: mutex is currently locked");
+                }
+                const val = move m.cell.value;
+                _ = val;
                 const raw_bytes: [*]raw u8 = @ptrCast(m.cell);
                 m.alloc.vtable.freeBytes(m.alloc.ptr, raw_bytes, @sizeOf(Cell));
             }
@@ -59,6 +66,9 @@ pub fn Mutex(comptime T: type) type {
         pub fn intoInner(m: unique Self) unique T {
             return unsafe blk: {
                 const cell = m.cell;
+                if (@cmpxchgStrong(u32, &cell.locked, 0, 1, .acq_rel, .acquire) != null) {
+                    @panic("Mutex.intoInner: mutex is currently locked");
+                }
                 const alloc = m.alloc;
                 mem.forget(move m);
                 const val = move cell.value;
@@ -68,12 +78,12 @@ pub fn Mutex(comptime T: type) type {
             };
         }
 
-        /// Acquires exclusive ownership of the protected value and returns an
-        /// affine `(unique LockToken(T), unique T)` pair.
-        pub fn acquire(m: &Self) struct { unique LockToken(T), unique T } {
+        /// Acquires exclusive ownership of the protected value and returns a
+        /// linear `(unique LockToken(T), unique T)` pair tied to `&Mutex`'s lifetime.
+        pub fn acquire(m: &Self) region(m) struct { unique LockToken(T), unique T } {
             unsafe {
                 spinLock(&m.cell.locked);
-                const tok: unique LockToken(T) = .{ ._phantom = @intFromPtr(m.cell) };
+                const tok: unique LockToken(T) = .{ ._phantom = @intFromPtr(m.cell), ._mutex_marker = .{} };
                 return .{ move tok, move m.cell.value };
             }
         }
@@ -82,7 +92,9 @@ pub fn Mutex(comptime T: type) type {
         /// writing the new value back and releasing the lock atomically.
         pub fn release(m: &Self, tok: unique LockToken(T), updated: unique T) void {
             unsafe {
-                if (tok._phantom != @intFromPtr(m.cell)) {
+                const phantom = tok._phantom;
+                mem.forget(move tok);
+                if (phantom != @intFromPtr(m.cell)) {
                     @panic("LockToken does not match Mutex");
                 }
                 m.cell.value = move updated;

@@ -2722,7 +2722,7 @@ fn parseWhileContinueExpr(p: *Parse) !?Node.Index {
 fn expectRegionBlock(p: *Parse) Error!Node.Index {
     const region_tok = p.assertToken(.keyword_region);
     _ = try p.expectToken(.identifier);
-    const block_node = try p.parseBlock() orelse return p.fail(.expected_block);
+    const block_node = try p.parseBlockExpr() orelse return p.fail(.expected_block);
     return p.addNode(.{
         .tag = .region_block,
         .main_token = region_tok,
@@ -2737,7 +2737,7 @@ fn expectScopeBlock(p: *Parse) Error!Node.Index {
         _ = try p.expectToken(.r_paren);
         break :blk io_expr.toOptional();
     } else .none;
-    const block_node = try p.parseBlock() orelse return p.fail(.expected_block);
+    const block_node = try p.parseBlockExpr() orelse return p.fail(.expected_block);
     return p.addNode(.{
         .tag = .scope_block,
         .main_token = scope_tok,

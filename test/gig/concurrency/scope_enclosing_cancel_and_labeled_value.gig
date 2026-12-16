@@ -1,0 +1,88 @@
+// EXPECT-STDOUT: bg-drained;outer-cancel-cascaded;
+// ALSO: c-backend
+const std = @import("std");
+
+const Flag = struct {
+    pub unsafe fn unsafeSync() void {}
+
+    val: u32,
+
+    pub fn set(self: &Flag, v: u32) void {
+        unsafe {
+            const p: *raw u32 = @ptrCast(@constCast(&self.val));
+            @atomicStore(u32, p, v, .release);
+        }
+    }
+
+    pub fn get(self: &Flag) u32 {
+        return unsafe blk: {
+            const p: *raw const u32 = @ptrCast(&self.val);
+            break :blk @atomicLoad(u32, p, .acquire);
+        };
+    }
+};
+
+const bg_flag: Flag = .{ .val = 0 };
+const inner_unstarted_ran: Flag = .{ .val = 0 };
+const inner_saw_cancel: Flag = .{ .val = 0 };
+
+fn backgroundTask() void {
+    bg_flag.set(1);
+}
+
+fn computeValue() u32 {
+    return 42;
+}
+
+fn markRan() void {
+    inner_unstarted_ran.set(1);
+}
+
+fn checkInnerCancel() !void {
+    try std.lang.checkCancel();
+}
+
+fn childWithNestedScope() !void {
+    // Yield once so the outer scope cancels before we enter the inner scope.
+    std.lang.yieldNow();
+    scope {
+        // Pending skippable task in an inner scope whose outer scope is already canceled must be skipped!
+        _ = spawn markRan();
+        const c = spawn checkInnerCancel();
+        if (join c) |_| {} else |err| {
+            if (err == error.Canceled) inner_saw_cancel.set(1);
+        }
+    }
+}
+
+fn failImmediately() !void {
+    return error.Boom;
+}
+
+fn runNestedCancel() !void {
+    scope {
+        const child = spawn childWithNestedScope();
+        std.lang.yieldNow();
+        const failer = spawn failImmediately();
+        try join failer;
+        try join child;
+    }
+}
+
+pub fn main() void {
+    // 1. Labeled `scope blk: { ... break :blk val; }` returns a value AND drains background tasks without canceling.
+    const v = scope blk: {
+        _ = spawn backgroundTask();
+        const t = spawn computeValue();
+        break :blk join t;
+    };
+    std.debug.assert(v == 42);
+    std.debug.assert(bg_flag.get() == 1);
+    std.debug.writeStdout("bg-drained;");
+
+    // 2. Canceling an outer scope cascades into nested inner scopes (`drain` skips pending tasks and `checkCancel` sees it).
+    runNestedCancel() catch {};
+    std.debug.assert(inner_unstarted_ran.get() == 0);
+    std.debug.assert(inner_saw_cancel.get() == 1);
+    std.debug.writeStdout("outer-cancel-cascaded;\n");
+}

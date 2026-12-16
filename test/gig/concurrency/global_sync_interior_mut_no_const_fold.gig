@@ -1,0 +1,46 @@
+// EXPECT-STDOUT: sync-globals-ok
+// ALSO: c-backend
+const std = @import("std");
+
+const AtomicCounter = struct {
+    pub unsafe fn unsafeSync() void {}
+
+    hits: u32,
+
+    pub fn add(self: &AtomicCounter, delta: u32) void {
+        unsafe {
+            const p: *raw u32 = @ptrCast(@constCast(&self.hits));
+            _ = @atomicRmw(u32, p, .Add, delta, .acq_rel);
+        }
+    }
+};
+
+const g_counter: AtomicCounter = .{ .hits = 0 };
+const g_slot = std.Io.fiber.ClaimSlot.init();
+
+fn worker(iterations: u32) void {
+    if (iterations == 0) return;
+    g_counter.add(1);
+    _ = g_slot.tryClaim(.ready);
+    tail return worker(iterations - 1);
+}
+
+pub fn main() void {
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    scope(th.io()) {
+        const a = spawn worker(250);
+        const b = spawn worker(250);
+        const c = spawn worker(250);
+        const d = spawn worker(250);
+        join a;
+        join b;
+        join c;
+        join d;
+    }
+    // Direct field reads on interior-mutable `Sync` globals must NOT be constant-folded to 0.
+    std.debug.assert(g_counter.hits == 1000);
+    std.debug.assert(g_slot.state == @backingInt(std.Io.fiber.ClaimReason.ready));
+    std.debug.assert(g_slot.getReason() == .ready);
+    std.debug.writeStdout("sync-globals-ok\n");
+}

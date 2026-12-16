@@ -1,0 +1,136 @@
+// EXPECT-STDOUT: thread-fallback-ok
+const std = @import("std");
+const builtin = @import("builtin");
+
+const RLimit = extern struct {
+    cur: usize,
+    max: usize,
+};
+
+const Shared = struct {
+    pub unsafe fn unsafeSync() void {}
+
+    step: u32,
+
+    pub fn load(self: &Shared) u32 {
+        return unsafe blk: {
+            const p: *raw const u32 = @ptrCast(&self.step);
+            break :blk @atomicLoad(u32, p, .acquire);
+        };
+    }
+
+    pub fn store(self: &Shared, v: u32) void {
+        unsafe {
+            const p: *raw u32 = @ptrCast(@constCast(&self.step));
+            @atomicStore(u32, p, v, .release);
+        }
+    }
+};
+
+const state: Shared = .{ .step = 0 };
+
+unsafe fn getRlimitNproc(out: *raw RLimit) usize {
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [num] "{rax}" (@as(usize, 97)),
+              [res] "{rdi}" (@as(usize, 6)),
+              [lim] "{rsi}" (@intFromPtr(out)),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    }
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [num] "{x8}" (@as(usize, 163)),
+              [res] "{x0}" (@as(usize, 6)),
+              [lim] "{x1}" (@intFromPtr(out)),
+            : .{ .memory = true });
+    }
+    return 1;
+}
+
+unsafe fn setRlimitNproc(in_lim: &RLimit) usize {
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        return asm volatile ("syscall"
+            : [ret] "={rax}" (-> usize),
+            : [num] "{rax}" (@as(usize, 160)),
+              [res] "{rdi}" (@as(usize, 6)),
+              [lim] "{rsi}" (@intFromPtr(in_lim)),
+            : .{ .rcx = true, .r11 = true, .memory = true });
+    }
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+        return asm volatile ("svc #0"
+            : [ret] "={x0}" (-> usize),
+            : [num] "{x8}" (@as(usize, 164)),
+              [res] "{x0}" (@as(usize, 6)),
+              [lim] "{x1}" (@intFromPtr(in_lim)),
+            : .{ .memory = true });
+    }
+    return 1;
+}
+
+fn waitUntil(want: u32, spins: u32) void {
+    if (state.load() >= want or spins > 5_000_000) return;
+    std.lang.yieldNow();
+    tail return waitUntil(want, spins + 1);
+}
+
+fn fallbackLeaf(x: u32) u32 {
+    std.lang.yieldNow();
+    return x + 10;
+}
+
+fn threadWaitingOnFallback(saved_max: usize) u32 {
+    // Drop soft RLIMIT_NPROC to 1 so subsequent `clone` calls fail with EAGAIN and fall back to fibers.
+    unsafe {
+        const tight: RLimit = .{ .cur = 1, .max = saved_max };
+        _ = setRlimitNproc(&tight);
+    }
+    state.store(1);
+    // Also exercise fallback fiber creation INSIDE a thread task (verifies `RangeBlock.active_cell` redirection).
+    const nested = scope blk: {
+        const f1 = spawn fallbackLeaf(5);
+        const f2 = spawn fallbackLeaf(7);
+        break :blk (join f1) + (join f2);
+    };
+    // Wait for the outer scope's fallback sibling (`fallbackResponder`) to run during `drain` BEFORE `waitAllThreads` blocks!
+    waitUntil(2, 0);
+    return nested;
+}
+
+fn fallbackResponder() void {
+    state.store(2);
+}
+
+pub fn main() void {
+    if (builtin.os.tag != .linux) {
+        std.debug.writeStdout("thread-fallback-ok\n");
+        return;
+    }
+    const saved = unsafe blk: {
+        const cell: struct { r: RLimit } = .{ .r = .{ .cur = 0, .max = 0 } };
+        const p: *raw RLimit = @ptrCast(@constCast(&cell.r));
+        if (getRlimitNproc(p) != 0) {
+            std.debug.writeStdout("thread-fallback-ok\n");
+            return;
+        }
+        break :blk cell.r;
+    };
+    defer unsafe {
+        _ = setRlimitNproc(&saved);
+    };
+
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    scope(th.io()) {
+        // First task spawns as a real OS thread, lowers RLIMIT_NPROC to 1, and signals `step = 1`.
+        const t1 = spawn threadWaitingOnFallback(saved.max);
+        waitUntil(1, 0);
+        // Second task fails `clone` with EAGAIN and falls back to a cooperative fiber on the main flow.
+        // Leaving both unjoined tests `Scope.drain` running fallback fibers BEFORE blocking on `waitAllThreads`!
+        _ = spawn fallbackResponder();
+        _ = t1;
+    }
+    std.debug.assert(state.load() == 2);
+    std.debug.writeStdout("thread-fallback-ok\n");
+}

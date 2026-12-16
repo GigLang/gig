@@ -10,6 +10,7 @@
 
 const builtin = @import("builtin");
 const mem = @import("mem.gig");
+const std = @import("std.gig");
 
 pub const page_size: usize = 4096;
 pub const page_size_min: usize = 4096;
@@ -163,6 +164,7 @@ pub const TestAllocator = DebugAllocator(.{ .panic_on_error = true });
 const runtime_test_slot_addr: usize linksection(".data.gig_runtime") = 0;
 
 const TestSlot = struct {
+    lock: u32,
     state: debug_allocator.State,
 };
 
@@ -191,6 +193,7 @@ unsafe fn testSlot() *raw TestSlot {
         @panic("heap.test_allocator: OutOfMemory");
     }
     const slot: *raw TestSlot = @ptrFromInt(addr);
+    slot.lock = 0;
     debug_allocator.initState(&slot.state, page_allocator);
     if (@cmpxchgStrong(usize, addr_cell, 0, addr, .acq_rel, .acquire)) |winner| {
         _ = munmapAnon(addr, page_size);
@@ -199,21 +202,40 @@ unsafe fn testSlot() *raw TestSlot {
     return slot;
 }
 
+unsafe fn lockTestSlot(slot: *raw TestSlot) void {
+    if (@cmpxchgStrong(u32, &slot.lock, 0, 1, .acquire, .monotonic) == null) return;
+    std.lang.yieldNow();
+    tail return lockTestSlot(slot);
+}
+
+unsafe fn unlockTestSlot(slot: *raw TestSlot) void {
+    @atomicStore(u32, &slot.lock, 0, .release);
+}
+
 unsafe fn testAllocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
     _ = ctx;
-    return TestAllocator.allocBytes(@ptrCast(&testSlot().state), len, alignment);
+    const slot = testSlot();
+    lockTestSlot(slot);
+    defer unlockTestSlot(slot);
+    return TestAllocator.allocBytes(@ptrCast(&slot.state), len, alignment);
 }
 
 unsafe fn testFreeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
     _ = ctx;
-    TestAllocator.freeBytes(@ptrCast(&testSlot().state), ptr, len);
+    const slot = testSlot();
+    lockTestSlot(slot);
+    defer unlockTestSlot(slot);
+    TestAllocator.freeBytes(@ptrCast(&slot.state), ptr, len);
 }
 
 /// Closes the books on `test_allocator`: how many blocks (and bytes) are still allocated and how many frees were
 /// bad. The leaked blocks are released and the counters reset, so the next test starts clean.
 /// `unsafe` because releasing live blocks while caller-owned `OwnedSlice`s still exist would dangle them.
 pub unsafe fn checkTestAllocator() TestReport {
-    return debug_allocator.endPeriod(&testSlot().state);
+    const slot = testSlot();
+    lockTestSlot(slot);
+    defer unlockTestSlot(slot);
+    return debug_allocator.endPeriod(&slot.state);
 }
 
 const runtime_container_id_counter: u64 linksection(".data.gig_runtime") = 0;

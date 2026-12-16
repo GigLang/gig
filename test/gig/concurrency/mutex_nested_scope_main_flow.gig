@@ -1,0 +1,63 @@
+// EXPECT-STDOUT: mutex-nested-main-ok
+// ALSO: c-backend
+const std = @import("std");
+
+const Val = struct {
+    n: u32,
+};
+
+const phase: struct {
+    pub unsafe fn unsafeSync() void {}
+    v: u32,
+} = .{ .v = 0 };
+
+fn setPhase(v: u32) void {
+    unsafe {
+        const p: *raw u32 = @ptrCast(@constCast(&phase.v));
+        @atomicStore(u32, p, v, .release);
+    }
+}
+
+fn getPhase() u32 {
+    return unsafe blk: {
+        const p: *raw const u32 = @ptrCast(&phase.v);
+        break :blk @atomicLoad(u32, p, .acquire);
+    };
+}
+
+fn outerHolder(m: &std.sync.Mutex(Val)) void {
+    const tok, const cur = m.acquire();
+    setPhase(1);
+    std.lang.yieldNow();
+    m.release(move tok, .{ .n = cur.n + 10 });
+}
+
+fn waitPhase() void {
+    if (getPhase() != 0) return;
+    std.lang.yieldNow();
+    tail return waitPhase();
+}
+
+fn noop() void {}
+
+pub fn main() void {
+    const m = std.sync.Mutex(Val).init(std.heap.page_allocator, .{ .n = 5 }) catch return;
+    defer m.deinit();
+    scope {
+        const h = spawn outerHolder(&m);
+        waitPhase();
+        // Main flow enters a nested cooperative scope while `outerHolder` holds `m` in the outer scope.
+        scope {
+            const inner = spawn noop();
+            const tok, const cur = m.acquire();
+            std.debug.assert(cur.n == 15);
+            m.release(move tok, .{ .n = cur.n + 7 });
+            join inner;
+        }
+        join h;
+    }
+    const tok, const final_val = m.acquire();
+    std.debug.assert(final_val.n == 22);
+    m.release(move tok, move final_val);
+    std.debug.writeStdout("mutex-nested-main-ok\n");
+}

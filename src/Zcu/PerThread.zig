@@ -1794,10 +1794,24 @@ fn analyzeNavVal(
         break :m try sema.resolveNavPtrModifiers(&block, zir_decl, inst_resolved.inst, nav_ty);
     };
 
+    if (zir_decl.kind == .@"const" and zir_decl.linkage != .@"extern") {
+        try sema.gigValidateGlobalConst(
+            &block,
+            if (zir_decl.type_body != null) ty_src else init_src,
+            nav_ty,
+            final_val,
+        );
+    }
+
     const is_runtime_mutable_section = if (zir_decl.linkage != .@"extern") blk: {
         const sec = modifiers.@"linksection".toSlice(ip) orelse break :blk false;
         break :blk std.mem.eql(u8, sec, ".bss.gig_runtime") or std.mem.eql(u8, sec, ".data.gig_runtime");
     } else false;
+
+    const has_interior_mut = if (zir_decl.kind == .@"const" and zir_decl.linkage != .@"extern")
+        try sema.gigTypeHasInteriorMutability(&block, init_src, nav_ty, 0)
+    else
+        false;
 
     const is_const = is_const: switch (zir_decl.kind) {
         .@"comptime" => unreachable, // this is not a Nav
@@ -1805,7 +1819,7 @@ fn analyzeNavVal(
             assert(nav_ty.zigTypeTag(zcu) == .@"fn");
             break :is_const true;
         },
-        .@"const" => !is_runtime_mutable_section,
+        .@"const" => !is_runtime_mutable_section and !has_interior_mut,
         .@"var" => {
             try sema.validateVarType(
                 &block,
@@ -2167,10 +2181,15 @@ fn analyzeNavType(
         break :blk std.mem.eql(u8, sec, ".bss.gig_runtime") or std.mem.eql(u8, sec, ".data.gig_runtime");
     } else false;
 
+    const has_interior_mut = if (zir_decl.kind == .@"const" and zir_decl.linkage != .@"extern")
+        try sema.gigTypeHasInteriorMutability(&block, ty_src, resolved_ty, 0)
+    else
+        false;
+
     const is_const = switch (zir_decl.kind) {
         .@"comptime" => unreachable,
         .unnamed_test, .@"test", .decltest => true,
-        .@"const" => !is_runtime_mutable_section,
+        .@"const" => !is_runtime_mutable_section and !has_interior_mut,
         .@"var" => false,
     };
 

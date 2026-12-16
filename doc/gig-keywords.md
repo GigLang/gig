@@ -317,7 +317,7 @@ Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
 
 #### Syntax
 
-Block statement or primary expression in `expectScopeBlock` (`src/frontend/Parse.zig`), with an optional `<IoExpr>` argument:
+Block statement or labeled value-producing block expression in `expectScopeBlock` (`src/frontend/Parse.zig`), with an optional `<IoExpr>` argument:
 ```gig
 scope {
     ...
@@ -326,6 +326,11 @@ scope {
 scope(<IoExpr>) {
     ...
 }
+
+const val = scope blk: {
+    ...
+    break :blk result;
+};
 ```
 
 #### Semantics
@@ -333,11 +338,11 @@ scope(<IoExpr>) {
 - **Structured Task Nursery (`AstGen.gigScopeBlockExpr`, `Sema.zirGigScopeBegin`):**
   - Runtime-only (compile error at `comptime`). Every `spawn` expression must be lexically enclosed by a `scope`.
   - **Execution models (`lib/std/lang.gig`):**
-    - `scope { ... }` calls `std.lang.Scope.init()`: defaults to single-threaded **cooperative stackful fibers** (1 MiB guard-page-protected stacks switched via `std.Io.fiber.contextSwitch` at `join`, `std.lang.yieldNow()`, or scope exit), or inherits OS-thread mode if opened inside an already-parallel task.
-    - `scope(io) { ... }` requires `io` to be a `std.Io` handle and calls `std.lang.Scope.initIo(io)`: if `io` is backed by `std.Io.Threaded`, spawns tasks onto OS threads (`clone` + `CLONE_SETTLS` + futexes on Linux, using 256 pooled guarded stacks plus dynamically mapped overflow guarded stacks beyond 256, falling back cooperatively on OS resource exhaustion); also links external `io.requestCancel()` into the scope.
+    - `scope { ... }` calls `std.lang.Scope.init()` and `Scope.enter(&scope)`: defaults to single-threaded **cooperative stackful fibers** (1 MiB guard-page-protected stacks switched via `std.Io.fiber.contextSwitch` at `join`, `std.lang.yieldNow()`, or scope exit), or inherits OS-thread mode if opened inside an already-parallel task.
+    - `scope(io) { ... }` requires `io` to be a `std.Io` handle and calls `std.lang.Scope.initIo(io)` + `Scope.enter(&scope)`: if `io` is backed by `std.Io.Threaded`, spawns tasks onto OS threads (`clone` + `CLONE_SETTLS` + futexes on freestanding Linux, or `pthread_create` when linked with `-lc`, using pooled 256-slot `RangeBlock` guarded stack ranges and falling back cooperatively on OS resource exhaustion); also links external `io.requestCancel()` into the scope.
   - **Unskippable Cancel-and-Drain Barrier:** `AstGen` registers two LIFO scope-exit hooks:
-    1. An early-exit hook (`gig_scope_cancel` -> `Scope.cancel(&scope)`), which atomically marks the scope canceled on **any** early exit that jumps out of the scope (`return`, `break`/`continue` to an outer label, or `try` error unwind). Unstarted tasks that own no destructors/`must_consume` values (`skippable == true`) are skipped; running tasks (and any nested inner `scope`s) observe `error.Canceled` at `std.lang.checkCancel()`. Normal fallthrough at the closing `}` omits `Scope.cancel` and drains remaining tasks to completion.
-    2. An unconditional exit hook (`gig_scope_end` -> `Scope.drain(&scope)`), which runs/waits for **all** spawned tasks to finish and releases their task blocks **before** any outer `defer`, `errdefer`, drop, or `region` cleanup executes.
+    1. An early-exit hook (`gig_scope_cancel` -> `Scope.cancel(&scope)`), which atomically marks the scope canceled on **any** early exit that jumps out past the scope (`return`, `break`/`continue` to an outer label, or `try` error unwind). Unstarted tasks that own no destructors/`must_consume` values (`skippable == true`) are skipped; running tasks (and any nested inner `scope`s on the same flow or inside child tasks) observe `error.Canceled` at `std.lang.checkCancel()`. Normal fallthrough at the closing `}` — or `break :blk value` targeting the `scope`'s own block label `scope blk: { ... }` — omits `Scope.cancel` and drains remaining tasks to completion.
+    2. An unconditional exit hook (`gig_scope_end` -> `Scope.drain(&scope)`), which runs/waits for **all** spawned tasks (running cooperative fallback tasks before blocking on OS threads) and releases their task blocks **before** any outer `defer`, `errdefer`, drop, or `region` cleanup executes.
   - **Checker Invariants (`src/Gig/Check.zig` Pass C & D):** Task handles carry a type-directed `TaskScopeOrigin` (`std.lang.TaskRef`) that propagates through function calls, structs, tuples, arrays, optionals, and error unions so they can never escape their `scope` or be captured inside another `spawn`; borrows returned through `join` inherit the lifetimes/loans of the `spawn` arguments; memory borrowed by spawned tasks must strictly outlive `scope`; and `tail return` is forbidden inside `scope`.
 
 #### Translation into C Code
@@ -393,8 +398,9 @@ Example: `const profile = spawn loadProfile(io, req);`
   - Task handles (`std.lang.TaskWith`) can never be captured inside another `spawn` (even wrapped in structs/optionals).
   - Every parameter passed to the spawned function is checked fail-closed for thread safety (`Send`, and `Sync` behind shared indirections or `frozen`):
     1. **Plain copyable `Send` value** with no unverified raw pointers (scalars, POD structs, `std.Io`);
-    2. **Exclusively owned `unique T` value** transferred by `move` where `T` is `Send` (raw pointers inside `unique T` are rejected unless `T` declares an audited `pub unsafe fn unsafeSend() void`);
-    3. **Deeply immutable `frozen T` or shared borrow `&T`/`[]T`** where `T` is `Sync` (no unfrozen affine state, and no interior raw pointers unless `T` declares an audited `pub unsafe fn unsafeSync() void` such as `std.sync.Mutex(T)` with `SyncRequiresSend = unique T`) and whose backing region or stack allocation **strictly outlives** the enclosing `scope`.
+    2. **Exclusively owned `unique T` value** transferred by `move` where `T` is `Send` (raw pointers inside `unique T` are rejected unless `T` directly declares an audited `pub unsafe fn unsafeSend() void` — aliases to another type's `unsafe fn` are rejected);
+    3. **Deeply immutable `frozen T` or shared borrow `&T`/`[]T`** where `T` is `Sync` (no unfrozen affine state, and no interior raw pointers unless `T` directly declares an audited `pub unsafe fn unsafeSync() void` such as `std.sync.Mutex(T)` with `SyncRequiresSend = unique T`) and whose backing region or stack allocation **strictly outlives** the enclosing `scope`.
+  - Container-level `const` declarations (`static: Sync`) and unnamed `comptime` static references (`.uav`) are checked under the same `Sync` discipline so non-thread-safe state (e.g. `Io.Writer.Fixed`, `Io.Writer.Discarding`) cannot reach spawned threads through globals without `unsafe`; `Sync` types with interior mutability (`interior_mutable` / `unsafeSync`) are placed in writable `.data`/`.bss` and never constant-folded.
   - Non-`frozen` shared borrows of affine data fail with a compile error suggesting `freeze(move ...)`; raw pointers anywhere in a `spawn` argument (or types nested > 128 levels deep) require `unsafe`.
 - **Return Handle, Borrow Origins & Skippability:**
   - Evaluates to `std.lang.TaskWith(ReturnType, must_join)`, an affine handle (`unsafe_init = true`) whose `TaskScopeOrigin` tracks `scope_id` across calls and containers and whose borrow origin records the lifetimes/loans of the `spawn` arguments for `join`. If `ReturnType` is `must_consume`, `must_join` is `true` so leaving the task unjoined is a compile error.
