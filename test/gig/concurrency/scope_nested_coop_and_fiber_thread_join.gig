@@ -1,0 +1,106 @@
+// ALSO: c-backend
+// EXPECT-STDOUT: nested-coop-and-thread-join-ok
+const std = @import("std");
+
+const M = std.sync.Mutex(u32);
+
+fn holder(m: &M) void {
+    const tok, const v = m.acquire();
+    std.lang.yieldNow();
+    std.lang.yieldNow();
+    m.release(move tok, v + 1);
+}
+
+fn taker(m: &M) u32 {
+    const tok, const v = m.acquire();
+    m.release(move tok, v + 10);
+    return v;
+}
+
+fn takerVoid(m: &M) void {
+    _ = taker(m);
+}
+
+fn nestedInsideFiber(m: &M) u32 {
+    return scope outer: {
+        const a = spawn holder(m);
+        std.lang.yieldNow();
+        const saw = scope inner: {
+            const b = spawn taker(m);
+            break :inner join b;
+        };
+        join a;
+        break :outer saw;
+    };
+}
+
+fn joinThreadInFiber(m: &M, th: &std.Io.Threaded) u32 {
+    return scope(th.io()) blk: {
+        const t = spawn taker(m);
+        break :blk join t;
+    };
+}
+
+fn drainThreadInFiber(m: &M, th: &std.Io.Threaded) void {
+    scope(th.io()) {
+        _ = spawn takerVoid(m);
+    }
+}
+
+pub fn main() !void {
+    // 1. Inner fiber waits on outer fiber via `join` on the main flow (`x10`).
+    const m1 = try M.init(std.heap.page_allocator, 0);
+    scope {
+        const a = spawn holder(&m1);
+        std.lang.yieldNow();
+        scope {
+            const b = spawn taker(&m1);
+            std.debug.assert((join b) == 1);
+        }
+        join a;
+    }
+    std.debug.assert(m1.intoInner() == 11);
+
+    // 2. Inner fiber waits on outer fiber via fallthrough `drain` on the main flow (`x11`).
+    const m2 = try M.init(std.heap.page_allocator, 0);
+    scope {
+        _ = spawn holder(&m2);
+        std.lang.yieldNow();
+        scope {
+            _ = spawn takerVoid(&m2);
+        }
+    }
+    std.debug.assert(m2.intoInner() == 11);
+
+    // 3. Nested outer/inner cooperative scopes inside an enclosing fiber task (`x12`).
+    const m3 = try M.init(std.heap.page_allocator, 0);
+    scope {
+        const f = spawn nestedInsideFiber(&m3);
+        std.debug.assert((join f) == 1);
+    }
+    std.debug.assert(m3.intoInner() == 11);
+
+    // 4. Cooperative fiber joins and drains OS-thread tasks while a sibling fiber holds the lock (`x14`).
+    const m4 = try M.init(std.heap.page_allocator, 0);
+    const th = std.Io.Threaded.init();
+    scope {
+        const g = spawn holder(&m4);
+        std.lang.yieldNow();
+        const f = spawn joinThreadInFiber(&m4, &th);
+        std.debug.assert((join f) == 1);
+        join g;
+    }
+    std.debug.assert(m4.intoInner() == 11);
+
+    const m5 = try M.init(std.heap.page_allocator, 0);
+    scope {
+        const g = spawn holder(&m5);
+        std.lang.yieldNow();
+        const f = spawn drainThreadInFiber(&m5, &th);
+        join f;
+        join g;
+    }
+    std.debug.assert(m5.intoInner() == 11);
+
+    std.debug.writeStdout("nested-coop-and-thread-join-ok\n");
+}

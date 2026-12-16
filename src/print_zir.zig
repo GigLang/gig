@@ -577,9 +577,7 @@ const Writer = struct {
             .gig_freeze,
             .gig_join,
             .gig_drop,
-            .gig_region_end,
             .gig_scope_begin,
-            .gig_scope_end,
             .gig_scope_cancel,
             => {
                 const inst_data = self.code.extraData(Zir.Inst.UnNode, extended.operand).data;
@@ -617,6 +615,8 @@ const Writer = struct {
             .c_va_arg,
             .reify_enum_value_slice_ty,
             .gig_unique_update,
+            .gig_region_end,
+            .gig_scope_end,
             .gig_spawn,
             => {
                 const inst_data = self.code.extraData(Zir.Inst.BinNode, extended.operand).data;

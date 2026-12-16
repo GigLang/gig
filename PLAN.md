@@ -48,16 +48,14 @@ fn handle(io: Io, conn: unique Connection) !void {
     const conn1, const raw = try readRequest(io, move conn);
     const req = freeze(move raw);
 
-    const user, const rules = lookup: {
+    const user, const rules = scope lookup: {
         errdefer conn1.close(io);
-        scope {
-            const profile = spawn loadProfile(io, req);
-            const policy = spawn loadPolicy(io, req);
+        const profile = spawn loadProfile(io, req);
+        const policy = spawn loadPolicy(io, req);
 
-            const u = try join profile;
-            const r = try join policy;
-            break :lookup .{ u, r };
-        }
+        const u = try join profile;
+        const r = try join policy;
+        break :lookup .{ u, r };
     };
 
     const conn2 = try respond(io, move conn1, user, rules);

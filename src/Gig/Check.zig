@@ -1081,6 +1081,7 @@ const Checker = struct {
                     if (c.scope_spawns.get(data.pl_op.payload)) |hids| {
                         for (hids.items) |hid| setHolderBit(cur_normal, hid);
                     }
+                    c.markHolderRef(cur_normal, data.pl_op.operand);
                 },
                 .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline, .dbg_stmt, .dbg_empty_stmt => {
                     c.saveLiveAfter(inst, cur_normal, cur_drop);
@@ -1350,7 +1351,7 @@ const Checker = struct {
                 const args: []const Air.Inst.Ref = @ptrCast(c.air.extra.items[extra.end..][0..extra.data.args_len]);
                 for (args) |a| c.markHolderRef(words, a);
             },
-            .wasm_memory_grow, .gig_scope_begin => c.markHolderRef(words, data.pl_op.operand),
+            .wasm_memory_grow, .gig_scope_begin, .gig_region_end => c.markHolderRef(words, data.pl_op.operand),
             else => {},
         }
     }
@@ -1724,6 +1725,33 @@ const Checker = struct {
         }
         if (is_fn_return and !origin.loans.isEmpty()) {
             return c.fail("reference to local stack allocation escapes its enclosing scope", .{});
+        }
+    }
+
+    fn checkOriginValidInState(
+        c: *Checker,
+        state: *const PathState,
+        origin: Origin,
+    ) Sema.CompileError!void {
+        if (!origin.task_scope.isNone()) {
+            if (state.activeScopeDepth(origin.task_scope.scope_id) == null) {
+                return c.fail("task handle cannot escape its enclosing 'scope' block", .{});
+            }
+        }
+        switch (origin.lexical) {
+            .static => {},
+            .local_stack => |alloc_depth| {
+                if (alloc_depth > state.depth) {
+                    return c.fail("reference to local stack allocation escapes its enclosing scope", .{});
+                }
+            },
+            .named_region => |nr| {
+                for (state.region_stack.items) |rf| {
+                    if (rf.region_id == nr.region_id) break;
+                } else {
+                    return c.fail("borrowed value escapes lexical region (dangling reference)", .{});
+                }
+            },
         }
     }
 
@@ -2502,6 +2530,33 @@ const Checker = struct {
                             break;
                         }
                     }
+                    if (data.pl_op.operand != .none) {
+                        const res_ref = data.pl_op.operand;
+                        const res_ty = c.air.typeOf(res_ref, ip);
+                        const res_orig = c.originOf(state, res_ref);
+                        if (!res_orig.task_scope.isNone() or res_ty.containsTaskHandle(zcu) or res_ty.containsBorrow(zcu)) {
+                            try c.checkOriginValidInState(state, res_orig);
+                            if (res_ty.zigTypeTag(zcu) == .pointer) {
+                                try c.checkOriginValidInState(state, try c.pointeeValueOrigin(state, res_ref));
+                            }
+                        }
+                    }
+                    var oit = state.origins.iterator();
+                    while (oit.next()) |kv| {
+                        if (kv.value_ptr.lexical == .named_region and kv.value_ptr.lexical.named_region.region_id == region_id) {
+                            if (c.isLiveAfterNormal(inst, kv.key_ptr.*) or c.isLiveAfterDrop(inst, kv.key_ptr.*)) {
+                                return c.fail("borrowed value escapes lexical region (dangling reference)", .{});
+                            }
+                        }
+                    }
+                    var soit = state.slot_origins.iterator();
+                    while (soit.next()) |kv| {
+                        if (kv.value_ptr.lexical == .named_region and kv.value_ptr.lexical.named_region.region_id == region_id) {
+                            if (c.isLiveAfterNormal(inst, kv.key_ptr.*) or c.isLiveAfterDrop(inst, kv.key_ptr.*)) {
+                                return c.fail("borrowed value escapes lexical region (dangling reference)", .{});
+                            }
+                        }
+                    }
                 },
 
                 .gig_scope_begin => {
@@ -2522,6 +2577,33 @@ const Checker = struct {
                             _ = state.scope_stack.orderedRemove(i);
                             if (state.depth > 1) state.depth -= 1;
                             break;
+                        }
+                    }
+                    if (data.pl_op.operand != .none) {
+                        const res_ref = data.pl_op.operand;
+                        const res_ty = c.air.typeOf(res_ref, ip);
+                        const res_orig = c.originOf(state, res_ref);
+                        if (!res_orig.task_scope.isNone() or res_ty.containsTaskHandle(zcu) or res_ty.containsBorrow(zcu)) {
+                            try c.checkOriginValidInState(state, res_orig);
+                            if (res_ty.zigTypeTag(zcu) == .pointer) {
+                                try c.checkOriginValidInState(state, try c.pointeeValueOrigin(state, res_ref));
+                            }
+                        }
+                    }
+                    var oit = state.origins.iterator();
+                    while (oit.next()) |kv| {
+                        if (!kv.value_ptr.task_scope.isNone() and kv.value_ptr.task_scope.scope_id == scope_id) {
+                            if (c.isLiveAfterNormal(inst, kv.key_ptr.*) or c.isLiveAfterDrop(inst, kv.key_ptr.*)) {
+                                return c.fail("task handle cannot escape its enclosing 'scope' block", .{});
+                            }
+                        }
+                    }
+                    var soit = state.slot_origins.iterator();
+                    while (soit.next()) |kv| {
+                        if (!kv.value_ptr.task_scope.isNone() and kv.value_ptr.task_scope.scope_id == scope_id) {
+                            if (c.isLiveAfterNormal(inst, kv.key_ptr.*) or c.isLiveAfterDrop(inst, kv.key_ptr.*)) {
+                                return c.fail("task handle cannot escape its enclosing 'scope' block", .{});
+                            }
                         }
                     }
                 },
@@ -2623,6 +2705,10 @@ const Checker = struct {
                         try c.checkNotMoved(state, arg_ref);
                         const arg_ty = c.air.typeOf(arg_ref, ip);
                         try c.ensurePointeeLayoutsResolved(arg_ty);
+                        const arg_orig = c.originOf(state, arg_ref);
+                        if (!arg_orig.task_scope.isNone() or arg_ty.containsTaskHandle(zcu) or arg_ty.containsBorrow(zcu)) {
+                            try c.checkOriginValidInState(state, arg_orig);
+                        }
                         if (arg_ty.hasExposedRawPtr(zcu)) {
                             c.has_raw_ops = true;
                         }

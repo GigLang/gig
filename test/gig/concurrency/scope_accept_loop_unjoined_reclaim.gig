@@ -1,0 +1,69 @@
+// ALSO: c-backend
+// EXPECT-STDOUT: accept-loop-reclaim-ok
+const std = @import("std");
+
+const OwnedPayload = struct {
+    buf: unique std.mem.OwnedSlice(u8),
+
+    pub fn deinit(self: unique OwnedPayload) void {
+        std.heap.page_allocator.free(u8, move self.buf);
+    }
+};
+
+fn noopTask(i: usize) void {
+    _ = i;
+}
+
+fn allocTask(pa: std.heap.PageAllocator) unique OwnedPayload {
+    const a = pa.allocator();
+    const s = a.alloc(u8, 32, 7) catch @panic("alloc failed");
+    return .{ .buf = move s };
+}
+
+fn computeSeven() u64 {
+    return 7;
+}
+
+fn conditionalJoin(cond: bool) u64 {
+    return scope blk: {
+        const t = spawn computeSeven();
+        if (cond) {
+            break :blk join move t;
+        }
+        break :blk 99;
+    };
+}
+
+pub fn main() void {
+    // 1. > 16,384 fire-and-forget tasks in a single cooperative scope (`r01`).
+    scope {
+        for (0..20000) |i| {
+            _ = spawn noopTask(i);
+            std.lang.yieldNow();
+        }
+    }
+
+    // 2. > 16,384 fire-and-forget tasks in a single OS-thread scope (`r01t`).
+    const th = std.Io.Threaded.init();
+    scope(th.io()) {
+        for (0..20000) |i| {
+            _ = spawn noopTask(i);
+        }
+    }
+
+    // 3. Unjoined tasks with `deinit` results + `std.heap.PageAllocator` reaped mid-scope without leaking.
+    const pa: std.heap.PageAllocator = .{};
+    scope {
+        for (0..512) |_| {
+            const t = spawn allocTask(pa);
+            _ = &t;
+            std.lang.yieldNow();
+        }
+    }
+
+    // 4. Conditional `join` drop-flag path does not double-free or leak the task block.
+    std.debug.assert(conditionalJoin(true) == 7);
+    std.debug.assert(conditionalJoin(false) == 99);
+
+    std.debug.writeStdout("accept-loop-reclaim-ok\n");
+}

@@ -492,7 +492,7 @@ pub fn updateFile(
     const hex_digest: Cache.HexDigest = d: {
         var h: Cache.HashHelper = .{};
         // Include Gig ZIR magic and compiler version so legacy Zig ZIR caches are never loaded.
-        h.addBytes("gig-zir-v2");
+        h.addBytes("gig-zir-v3");
         // Cached ZIR is only valid for the exact instruction set that produced it: adding or removing a
         // ZIR opcode renumbers the ones after it, so the sizes of the opcode enums are part of the key.
         h.add(@as(u32, @typeInfo(Zir.Inst.Tag).@"enum".field_names.len));
@@ -1795,11 +1795,31 @@ fn analyzeNavVal(
     };
 
     if (zir_decl.kind == .@"const" and zir_decl.linkage != .@"extern") {
+        const is_top_level_unsafe_init = if (zir_decl.value_body) |vb| blk: {
+            if (vb.len == 0) break :blk false;
+            const last_zir = vb[vb.len - 1];
+            const ztags = zir.instructions.items(.tag);
+            const zdatas = zir.instructions.items(.data);
+            if (ztags[@backingInt(last_zir)] != .break_inline) break :blk false;
+            var cur_ref = zdatas[@backingInt(last_zir)].@"break".operand;
+            while (cur_ref.toIndex()) |cidx| {
+                switch (ztags[@backingInt(cidx)]) {
+                    .as_node, .as_shift_operand => {
+                        const bin = zir.extraData(Zir.Inst.Bin, zdatas[@backingInt(cidx)].pl_node.payload_index).data;
+                        cur_ref = bin.rhs;
+                    },
+                    .extended => break :blk zdatas[@backingInt(cidx)].extended.opcode == .gig_unsafe_block,
+                    else => break :blk false,
+                }
+            }
+            break :blk false;
+        } else false;
         try sema.gigValidateGlobalConst(
             &block,
             if (zir_decl.type_body != null) ty_src else init_src,
             nav_ty,
             final_val,
+            is_top_level_unsafe_init,
         );
     }
 

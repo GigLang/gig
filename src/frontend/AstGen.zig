@@ -1251,10 +1251,18 @@ fn emitGigMarkerDefer(
     defer_gen.any_defer_node = node.toOptional();
     defer defer_gen.unstack();
 
-    _ = try defer_gen.addExtendedPayload(opcode, Zir.Inst.UnNode{
-        .node = defer_gen.nodeIndexToRelative(node),
-        .operand = handle_ref,
-    });
+    if (opcode == .gig_region_end or opcode == .gig_scope_end) {
+        _ = try defer_gen.addExtendedPayload(opcode, Zir.Inst.BinNode{
+            .node = defer_gen.nodeIndexToRelative(node),
+            .lhs = handle_ref,
+            .rhs = .void_value,
+        });
+    } else {
+        _ = try defer_gen.addExtendedPayload(opcode, Zir.Inst.UnNode{
+            .node = defer_gen.nodeIndexToRelative(node),
+            .operand = handle_ref,
+        });
+    }
     _ = try defer_gen.addBreak(.break_inline, @fromBackingInt(@intCast(0)), .void_value);
 
     const body = defer_gen.instructionsSlice();
@@ -1396,9 +1404,23 @@ fn gigRegionBlockExpr(
         .id_cat = .@"local constant",
     };
 
-    const res = try expr(gz, &handle_scope.base, ri, block_node);
+    const inner_ri: ResultInfo = if (ri.rl == .discard) .{ .ctx = ri.ctx, .rl = .none } else ri;
+    const res = try expr(gz, &handle_scope.base, inner_ri, block_node);
     if (!gz.refIsNoReturn(res)) {
-        try genDefers(gz, scope, exit_scope, .normal_only);
+        _ = try gz.addExtendedPayload(.gig_region_end, Zir.Inst.BinNode{
+            .node = gz.nodeIndexToRelative(node),
+            .lhs = region_handle,
+            .rhs = res,
+        });
+        if (ri.rl == .discard) {
+            if (!gz.is_comptime and res != .void_value) {
+                _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Zir.Inst.UnNode{
+                    .node = gz.nodeIndexToRelative(node),
+                    .operand = res,
+                });
+            }
+            return rvalue(gz, ri, res, node);
+        }
     }
     return res;
 }
@@ -1436,9 +1458,23 @@ fn gigScopeBlockExpr(
     gz.active_scope = scope_handle;
     defer gz.active_scope = prev_scope;
 
-    const res = try expr(gz, exit_scope, ri, block_node);
+    const inner_ri: ResultInfo = if (ri.rl == .discard) .{ .ctx = ri.ctx, .rl = .none } else ri;
+    const res = try expr(gz, exit_scope, inner_ri, block_node);
     if (!gz.refIsNoReturn(res)) {
-        try genDefers(gz, scope, drain_scope, .normal_only);
+        _ = try gz.addExtendedPayload(.gig_scope_end, Zir.Inst.BinNode{
+            .node = gz.nodeIndexToRelative(node),
+            .lhs = scope_handle,
+            .rhs = res,
+        });
+        if (ri.rl == .discard) {
+            if (!gz.is_comptime and res != .void_value) {
+                _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Zir.Inst.UnNode{
+                    .node = gz.nodeIndexToRelative(node),
+                    .operand = res,
+                });
+            }
+            return rvalue(gz, ri, res, node);
+        }
     }
     return res;
 }
@@ -1524,6 +1560,12 @@ fn gigSpawnExpr(
         .lhs = gz.active_scope,
         .rhs = spawn_call_ref,
     });
+    if (ri.rl == .discard and !gz.is_comptime) {
+        _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Zir.Inst.UnNode{
+            .node = gz.nodeIndexToRelative(node),
+            .operand = result,
+        });
+    }
     return rvalue(gz, ri, result, node);
 }
 
@@ -1540,6 +1582,12 @@ fn gigJoinExpr(
         .node = gz.nodeIndexToRelative(node),
         .operand = task_ref,
     });
+    if (ri.rl == .discard and !gz.is_comptime) {
+        _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Zir.Inst.UnNode{
+            .node = gz.nodeIndexToRelative(node),
+            .operand = result,
+        });
+    }
     return rvalue(gz, ri, result, node);
 }
 

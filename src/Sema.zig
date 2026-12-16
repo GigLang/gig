@@ -155,8 +155,6 @@ gig_deinit_fns: std.AutoHashMapUnmanaged(InternPool.Index, Air.Inst.Ref) = .empt
 gig_drop_projs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 /// True while the `gig_drop` markers of a `tail return` are being analyzed (see `Zir.Inst.Extended.gig_tail_drops`).
 gig_in_tail_drops: bool = false,
-/// True if the declaration currently being analyzed directly entered an `unsafe` block (not inside an inlined callee).
-gig_decl_used_unsafe: bool = false,
 
 /// The largest quota requested by `@setEvalBranchQuota` within the comptime call
 /// currently being analyzed.
@@ -36864,6 +36862,29 @@ const SpawnSafetyEntry = struct {
     is_sync_check: bool,
 };
 
+fn gigIsStatelessSyncAllocatorVal(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    ty: Type,
+    val: Value,
+) CompileError!bool {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    if (val.isUndef(zcu)) return false;
+    const base = ty.unwrapGigQual(zcu);
+    if (base.zigTypeTag(zcu) != .@"struct") return false;
+    if (try sema.gigTypeHasInteriorMutability(block, src, base, 0)) return false;
+    try sema.ensureLayoutResolved(base, src, .init);
+    if (base.structFieldCount(zcu) != 2) return false;
+    const st = ip.loadStructType(base.toIntern());
+    const f0_name = st.nameIndex(ip, try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "ptr", .no_embedded_nulls));
+    const f1_name = st.nameIndex(ip, try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "vtable", .no_embedded_nulls));
+    if (f0_name != 0 or f1_name != 1 or !base.fieldType(1, zcu).isFnOrVTableBorrowPtr(zcu)) return false;
+    const ptr_val = try val.fieldValue(sema.pt, 0);
+    return ip.indexToKey(ptr_val.toIntern()) == .opt and ip.indexToKey(ptr_val.toIntern()).opt.val == .none;
+}
+
 /// Enforces fail-closed `Send` / `Sync` safety for `spawn` arguments:
 /// - Task handles can never be captured in `spawn`.
 /// - Raw pointers are never `Send` or `Sync` unless an audited container opts in via `pub unsafe fn unsafeSend() void` / `unsafeSync() void`.
@@ -37072,12 +37093,12 @@ pub fn gigValidateGlobalConst(
     src: LazySrcLoc,
     ty: Type,
     maybe_val: ?Value,
+    is_top_level_unsafe_init: bool,
 ) CompileError!void {
     const zcu = sema.pt.zcu;
-    const ip = &zcu.intern_pool;
     if (ty.toIntern() == .none or ty.isGenericPoison() or ty.comptimeOnly(zcu)) return;
     if (ty.zigTypeTag(zcu) == .@"fn") return;
-    if (sema.gig_decl_used_unsafe or block.unsafe_ctx) return;
+    if (is_top_level_unsafe_init or block.unsafe_ctx) return;
     if (ty.containsTaskHandle(zcu)) {
         return sema.fail(block, src, "task handle cannot be stored in a global constant", .{});
     }
@@ -37087,21 +37108,7 @@ pub fn gigValidateGlobalConst(
     // Allow aliasing stateless/synchronized global `std.mem.Allocator` handles whose `ptr` context is `null`
     // (such as `std.heap.page_allocator` and spinlock-protected `std.testing.allocator`).
     if (maybe_val) |val| {
-        const base = ty.unwrapGigQual(zcu);
-        if (base.zigTypeTag(zcu) == .@"struct" and !(try sema.gigTypeHasInteriorMutability(block, src, base, 0))) {
-            try sema.ensureLayoutResolved(base, src, .init);
-            if (base.structFieldCount(zcu) == 2) {
-                const st = ip.loadStructType(base.toIntern());
-                const f0_name = st.nameIndex(ip, try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "ptr", .no_embedded_nulls));
-                const f1_name = st.nameIndex(ip, try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "vtable", .no_embedded_nulls));
-                if (f0_name == 0 and f1_name == 1 and base.fieldType(1, zcu).isFnOrVTableBorrowPtr(zcu)) {
-                    const ptr_val = try val.fieldValue(sema.pt, 0);
-                    if (ip.indexToKey(ptr_val.toIntern()) == .opt and ip.indexToKey(ptr_val.toIntern()).opt.val == .none) {
-                        return;
-                    }
-                }
-            }
-        }
+        if (try sema.gigIsStatelessSyncAllocatorVal(block, src, ty, val)) return;
     }
     var visited: [128]SpawnSafetyEntry = undefined;
     const prev_unsafe = block.unsafe_ctx;
@@ -37424,9 +37431,6 @@ fn zirGigUnsafeBlock(
         .type_name_ctx = parent_block.type_name_ctx,
         .type_fqn_ctx = parent_block.type_fqn_ctx,
     };
-    if (parent_block.inlining == null and !parent_block.is_typeof) {
-        sema.gig_decl_used_unsafe = true;
-    }
     defer child_block.instructions.deinit(gpa);
     defer label.merges.deinit(gpa);
 
@@ -37445,6 +37449,7 @@ fn zirGigRegionBegin(
     if (block.isComptime()) {
         return sema.fail(block, src, "'region' blocks are runtime lexical arenas and cannot be evaluated at comptime", .{});
     }
+    if (block.need_debug_scope) |ptr| ptr.* = true;
     sema.next_gig_region_id += 1;
     const region_id = sema.next_gig_region_id;
     const reg_ref = try block.addInst(.{
@@ -37464,17 +37469,23 @@ fn zirGigRegionEnd(
     extended: Zir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     if (block.isComptime() or block.is_typeof) return .void_value;
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
-    const reg_ref = sema.resolveInst(extra.operand);
+    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    const reg_ref = sema.resolveInst(extra.lhs);
     const reg_idx = reg_ref.toIndex() orelse return .void_value;
     const region_id = sema.gig_region_ids.get(reg_idx) orelse return .void_value;
-    _ = try block.addInst(.{
+    const res_ref: Air.Inst.Ref = if (extra.rhs != .none and extra.rhs != .void_value)
+        sema.resolveInst(extra.rhs)
+    else
+        .none;
+    const end_ref = try block.addInst(.{
         .tag = .gig_region_end,
         .data = .{ .pl_op = .{
-            .operand = .none,
+            .operand = if (res_ref != .none and res_ref.toIndex() != null) res_ref else .none,
             .payload = region_id,
         } },
     });
+    try sema.recordGigInstSrc(end_ref, src);
     return .void_value;
 }
 
@@ -37553,6 +37564,7 @@ fn zirGigScopeBegin(
     _ = try block.addBinOp(.store, handle, initial);
     _ = try sema.gigCallScopeFn(block, src, "enter", &.{handle});
 
+    if (block.need_debug_scope) |ptr| ptr.* = true;
     sema.next_gig_scope_id += 1;
     const scope_id = sema.next_gig_scope_id;
     try sema.gig_scope_ids.put(sema.gpa, handle.toIndex().?, scope_id);
@@ -37589,19 +37601,24 @@ fn zirGigScopeEnd(
     extended: Zir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     if (block.isComptime() or block.is_typeof) return .void_value;
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
-    const handle = sema.resolveInst(extra.operand);
+    const handle = sema.resolveInst(extra.lhs);
     const handle_idx = handle.toIndex() orelse return .void_value;
     const scope_id = sema.gig_scope_ids.get(handle_idx) orelse return .void_value;
+    const res_ref: Air.Inst.Ref = if (extra.rhs != .none and extra.rhs != .void_value)
+        sema.resolveInst(extra.rhs)
+    else
+        .none;
     _ = try sema.gigCallScopeFn(block, src, "drain", &.{handle});
-    _ = try block.addInst(.{
+    const end_ref = try block.addInst(.{
         .tag = .gig_scope_end,
         .data = .{ .pl_op = .{
-            .operand = .none,
+            .operand = if (res_ref != .none and res_ref.toIndex() != null) res_ref else .none,
             .payload = scope_id,
         } },
     });
+    try sema.recordGigInstSrc(end_ref, src);
     return .void_value;
 }
 

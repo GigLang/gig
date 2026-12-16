@@ -2236,13 +2236,13 @@ pub const Inst = struct {
         /// `operand` is payload index to `GigRegionBegin`.
         gig_region_begin,
         /// `region name { ... }` exit marker (emitted via LIFO defer on every exit path).
-        /// `operand` is payload index to `UnNode` (`operand` = `gig_region_begin` ref).
+        /// `operand` is payload index to `BinNode` (`lhs` = `gig_region_begin` ref, `rhs` = block result ref or `.none`).
         gig_region_end,
         /// `scope { ... }` / `scope(io) { ... }` entry marker producing the scope handle ref.
         /// `operand` is payload index to `UnNode` (optional io ref or `.none`).
         gig_scope_begin,
         /// `scope { ... }` exit barrier (drains all tasks).
-        /// `operand` is payload index to `UnNode` (`operand` = `gig_scope_begin` ref).
+        /// `operand` is payload index to `BinNode` (`lhs` = `gig_scope_begin` ref, `rhs` = block result ref or `.none`).
         gig_scope_end,
         /// `scope { ... }` early-exit marker: requests cancellation of the scope's unfinished children
         /// before `gig_scope_end` drains them.

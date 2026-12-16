@@ -247,11 +247,16 @@ Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
 
 `region` has **two** distinct grammatical forms (`src/frontend/Parse.zig`):
 
-1. **Named lexical region block** (valid both as a block statement and as a primary value-producing expression):
+1. **Named lexical region block** (valid both as a block statement and as a labeled value-producing expression):
    ```gig
    region <identifier> {
        ...
    }
+
+   const val = region <identifier> blk: {
+       ...
+       break :blk owned_result;
+   };
    ```
 2. **Function return-region annotation** (in `fn` prototypes, after `align`/`addrspace`/`linksection`/`callconv` and before `!`/return type, referencing up to the first 15 parameters):
    ```gig
@@ -264,7 +269,7 @@ Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
 1. **Named Region Block (`region name { ... }`):**
    - Runtime-only (rejected at `comptime`). Binds `<identifier>` as an immutable local constant of type `std.lang.Region` (`lib/std/lang.gig`)—a chunked arena providing `.alloc(T, n)`, `.create(T)`, `.dupe(T, slice)`, `.dupeZ(T, slice)`, and `.allocator()`.
    - `AstGen.gigRegionBlockExpr` registers a LIFO `.gig_region_end` cleanup on **every** exit path out of the block (normal completion, `break :blk val`, early `return`, or `try` error unwind).
-   - **Escape checking (`src/Gig/Check.zig` Pass B):** Every reference/slice allocated from `<identifier>` is tagged with `.named_region = { region_id, depth }`. Returning such a reference from the function or breaking/storing it into an outer scope that outlives `region <identifier>` is a compile error (*"borrowed value escapes lexical region (dangling reference)"*). Performing `tail return` inside an active `region` block is also rejected.
+   - **Escape checking (`src/Gig/Check.zig` Pass B):** Every reference/slice allocated from `<identifier>` is tagged with `.named_region = { region_id, depth }`. Returning such a reference from the function or breaking/storing it into an outer scope that outlives `region <identifier>`—including via a labeled `region r blk: { break :blk ...; }` result—is a compile error (*"borrowed value escapes lexical region (dangling reference)"*). Performing `tail return` inside an active `region` block is also rejected.
    - Outer regions **can** allocate values inside inner blocks and return them outward (e.g., `region conn { const id = parse: { ... break :parse try conn.dupe(u8, hdr); }; }`).
 2. **Function Return-Region Annotation (`region(...)`):**
    - Encoded as `Zir.ReturnRegionDeps` (`direct: u15`, `deref: u15`, `is_explicit: bool`) on `InternPool.Key.FuncType`.
@@ -343,7 +348,7 @@ const val = scope blk: {
   - **Unskippable Cancel-and-Drain Barrier:** `AstGen` registers two LIFO scope-exit hooks:
     1. An early-exit hook (`gig_scope_cancel` -> `Scope.cancel(&scope)`), which atomically marks the scope canceled on **any** early exit that jumps out past the scope (`return`, `break`/`continue` to an outer label, or `try` error unwind). Unstarted tasks that own no destructors/`must_consume` values (`skippable == true`) are skipped; running tasks (and any nested inner `scope`s on the same flow or inside child tasks) observe `error.Canceled` at `std.lang.checkCancel()`. Normal fallthrough at the closing `}` — or `break :blk value` targeting the `scope`'s own block label `scope blk: { ... }` — omits `Scope.cancel` and drains remaining tasks to completion.
     2. An unconditional exit hook (`gig_scope_end` -> `Scope.drain(&scope)`), which runs/waits for **all** spawned tasks (running cooperative fallback tasks before blocking on OS threads) and releases their task blocks **before** any outer `defer`, `errdefer`, drop, or `region` cleanup executes.
-  - **Checker Invariants (`src/Gig/Check.zig` Pass C & D):** Task handles carry a type-directed `TaskScopeOrigin` (`std.lang.TaskRef`) that propagates through function calls, structs, tuples, arrays, optionals, and error unions so they can never escape their `scope` or be captured inside another `spawn`; borrows returned through `join` inherit the lifetimes/loans of the `spawn` arguments; memory borrowed by spawned tasks must strictly outlive `scope`; and `tail return` is forbidden inside `scope`.
+  - **Checker Invariants (`src/Gig/Check.zig` Pass C & D):** Task handles carry a type-directed `TaskScopeOrigin` (`std.lang.TaskRef`) that propagates through function calls, structs, tuples, arrays, optionals, and error unions and is verified at scope exit, block breaks, stores, calls, and returns so handles can never escape their `scope` or be captured inside another `spawn`; borrows returned through `join` inherit the lifetimes/loans of the `spawn` arguments; memory borrowed by spawned tasks must strictly outlive `scope`; and `tail return` is forbidden inside `scope`. Finished fibers immediately return their pooled stack slots, and dropped unjoined `Task` handles mark their task detached (`TaskRef.deinit`) so long-lived scopes reclaim completed task blocks during execution.
 
 #### Translation into C Code
 
