@@ -1,0 +1,26 @@
+// `mem.toBytes` must not expose uninitialized padding bytes (here stale 0xAA stack bytes).
+const std = @import("std");
+const mem = std.mem;
+
+const S = struct { a: u8, b: u64 };
+
+fn dirty(v: u8) u64 {
+    const junk: [64]u8 = @splat(v);
+    const h = mem.toBytes(junk);
+    return h[3];
+}
+
+noinline fn probe(x: u8) [16]u8 {
+    const s: S = .{ .a = x, .b = 2 };
+    return mem.toBytes(s);
+}
+
+pub fn main() void {
+    const rt: u8 = @truncate(@as(u32, @bitCast(std.os.linux.getpid())) & 0);
+    _ = dirty(rt | 0xAA);
+    const bytes = probe(rt | 1);
+    const stale = (bytes[9] == 0xAA and bytes[10] == 0xAA) or (bytes[1] == 0xAA and bytes[2] == 0xAA);
+    if (stale) {
+        std.debug.print("MEMORY-UNSAFE: padding bytes are uninitialized: {any}\n", .{bytes});
+    }
+}

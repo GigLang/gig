@@ -1,0 +1,113 @@
+// EXPECT-STDOUT: parallel-overflow-tls-ok
+const builtin = @import("builtin");
+const std = @import("std");
+
+const Shared = struct {
+    pub unsafe fn unsafeSync() void {}
+
+    active: u32,
+    peak: u32,
+    release: u32,
+    main_tls: usize,
+};
+
+fn readMainTlsBase() usize {
+    return out_blk: {
+        region r {
+            const out_ref = r.create(usize, 0) catch @trap();
+            const v = unsafe blk: {
+                if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+                    // `arch_prctl(ARCH_GET_FS = 0x1003, &out)` safely queries FSBASE even when main has FSBASE == 0.
+                    _ = std.os.linux.syscall2(.arch_prctl, 0x1003, @intFromPtr(out_ref));
+                    break :blk out_ref.*;
+                }
+                if (builtin.cpu.arch == .aarch64) {
+                    break :blk asm volatile ("mrs %[out], tpidr_el0"
+                        : [out] "=r" (-> usize),
+                    );
+                }
+                break :blk 0;
+            };
+            break :out_blk v;
+        }
+    };
+}
+
+fn readWorkerTlsSelf() usize {
+    return unsafe blk: {
+        if (builtin.cpu.arch == .x86_64) {
+            // Directly dereferences `%fs:0` (Variant II TCB self-pointer) — crashes if `CLONE_SETTLS` was missing!
+            break :blk asm volatile ("movq %%fs:0, %[out]"
+                : [out] "=r" (-> usize),
+            );
+        }
+        if (builtin.cpu.arch == .aarch64) {
+            break :blk asm volatile ("mrs %[out], tpidr_el0"
+                : [out] "=r" (-> usize),
+            );
+        }
+        break :blk 1;
+    };
+}
+
+unsafe fn updatePeak(peak_ptr: *raw u32, candidate: u32) void {
+    const cur = @atomicLoad(u32, peak_ptr, .monotonic);
+    if (candidate <= cur) return;
+    if (@cmpxchgWeak(u32, peak_ptr, cur, candidate, .monotonic, .monotonic) == null) return;
+    tail return updatePeak(peak_ptr, candidate);
+}
+
+unsafe fn waitRelease(rel_ptr: *raw const u32, spins: u32) void {
+    if (@atomicLoad(u32, rel_ptr, .acquire) != 0 or spins == 0) return;
+    std.lang.yieldNow();
+    tail return waitRelease(rel_ptr, spins - 1);
+}
+
+fn worker(sh: &Shared) usize {
+    const my_tls = readWorkerTlsSelf();
+    // Every worker thread must have its own isolated non-zero TLS block (`CLONE_SETTLS`), never aliasing main!
+    std.debug.assert(my_tls != 0);
+    std.debug.assert(my_tls != sh.main_tls);
+    unsafe {
+        const s: *raw Shared = @ptrCast(@constCast(sh));
+        const now = @atomicRmw(u32, &s.active, .Add, 1, .acq_rel) + 1;
+        updatePeak(&s.peak, now);
+        if (now >= 270) {
+            @atomicStore(u32, &s.release, 1, .release);
+        } else {
+            waitRelease(&s.release, 200_000);
+        }
+        _ = @atomicRmw(u32, &s.active, .Sub, 1, .acq_rel);
+    }
+    return my_tls;
+}
+
+pub fn main() !void {
+    const th = std.Io.Threaded.init();
+    const io = th.io();
+    const main_tls = readMainTlsBase();
+
+    region r {
+        const sh = try r.create(Shared, .{
+            .active = 0,
+            .peak = 0,
+            .release = 0,
+            .main_tls = main_tls,
+        });
+        // Spawn 280 concurrent tasks (> 256 pooled slots) to verify overflow guarded thread stacks work cleanly!
+        scope(io) {
+            const t1 = spawn worker(sh);
+            const t2 = spawn worker(sh);
+            inline for (0..278) |_| {
+                _ = spawn worker(sh);
+            }
+            const tls1 = join t1;
+            const tls2 = join t2;
+            std.debug.assert(tls1 != tls2);
+        }
+        std.debug.assert(sh.active == 0);
+        std.debug.assert(sh.peak > 1);
+    }
+
+    std.debug.writeStdout("parallel-overflow-tls-ok\n");
+}

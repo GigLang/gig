@@ -2,54 +2,89 @@
 // EXPECT-STDOUT: handler-ok
 const std = @import("std");
 
+const ConnTracker = struct {
+    closes: u32,
+};
+
 const Connection = struct {
+    pub const must_consume = true;
+
     fd: i32,
     bytes_sent: u64,
+    tracker_addr: usize,
 
-    pub fn close(conn: unique Connection, io: u32) void {
+    pub fn close(conn: unique Connection, io: std.Io) void {
         _ = io;
         std.debug.assert(conn.fd == 9);
+        unsafe {
+            const tr: *raw ConnTracker = @ptrFromInt(conn.tracker_addr);
+            _ = @atomicRmw(u32, &tr.closes, .Add, 1, .acq_rel);
+            std.mem.forget(move conn);
+        }
     }
 };
 
 const Request = struct {
     session_id: []u8,
+    fail_profile: bool,
+    early_return: bool,
 };
 
-fn readRequest(io: u32, conn: unique Connection) !struct { unique Connection, unique Request } {
-    _ = io;
+fn readRequest(io: std.Io, conn: unique Connection, fail_profile: bool, early_return: bool) !struct { unique Connection, unique Request } {
+    errdefer conn.close(io);
+    try io.checkCancel();
     const c1 = with(move conn, .{ .bytes_sent = 12 });
-    const r: unique Request = .{ .session_id = "gig-session" };
+    const r: unique Request = .{
+        .session_id = "gig-session",
+        .fail_profile = fail_profile,
+        .early_return = early_return,
+    };
     return .{ move c1, move r };
 }
 
-fn loadProfile(io: u32, req: frozen Request) !u64 {
-    _ = io;
+fn waitUntilCanceled(io: std.Io) !u64 {
+    try io.yield();
+    tail return waitUntilCanceled(io);
+}
+
+fn loadProfile(io: std.Io, req: frozen Request) !u64 {
+    try io.yield();
+    if (req.fail_profile) return error.ProfileUnavailable;
+    if (req.early_return) return 0;
     return req.session_id.len * 2;
 }
 
-fn loadPolicy(io: u32, req: frozen Request) !u64 {
-    _ = io;
+fn loadPolicy(io: std.Io, req: frozen Request) !u64 {
+    if (req.fail_profile or req.early_return) {
+        // Must be canceled when `profile` fails or when `handle` takes an early `return`!
+        return waitUntilCanceled(io);
+    }
+    try io.yield();
     return req.session_id.len + 3;
 }
 
-fn respond(io: u32, conn: unique Connection, user: u64, rules: u64) !unique Connection {
-    _ = io;
+fn respond(io: std.Io, conn: unique Connection, user: u64, rules: u64) !unique Connection {
+    errdefer conn.close(io);
+    try io.checkCancel();
     const total = conn.bytes_sent + user + rules;
     return with(move conn, .{ .bytes_sent = total });
 }
 
-fn handle(io: u32, conn: unique Connection) !u64 {
-    const conn1, const raw_req = try readRequest(io, move conn);
+fn handle(io: std.Io, conn: unique Connection, fail_profile: bool, early_return: bool) !u64 {
+    const conn1, const raw_req = try readRequest(io, move conn, fail_profile, early_return);
     const req = freeze(move raw_req);
 
     const user, const rules = lookup: {
         errdefer conn1.close(io);
-        scope {
+        scope(io) {
             const profile = spawn loadProfile(io, req);
             const policy = spawn loadPolicy(io, req);
 
             const u = try join profile;
+            if (u == 0) {
+                conn1.close(io);
+                return 0;
+            }
             const r = try join policy;
             break :lookup .{ u, r };
         }
@@ -61,10 +96,61 @@ fn handle(io: u32, conn: unique Connection) !u64 {
     return sent;
 }
 
+fn runAllFourCases(io: std.Io, cancel_io: std.Io) !void {
+    region r {
+        // 1. Success path: "gig-session".len == 11 -> 12 + 22 + 14 == 48, closed once.
+        const t1 = try r.create(ConnTracker, .{ .closes = 0 });
+        const a1 = unsafe blk: {
+            break :blk @intFromPtr(t1);
+        };
+        const total = try handle(io, .{ .fd = 9, .bytes_sent = 0, .tracker_addr = a1 }, false, false);
+        std.debug.assert(total == 48);
+        std.debug.assert(t1.closes == 1);
+
+        // 2. `profile` failure: cancels `policy` (which loops until canceled), drains scope, runs `errdefer conn1.close(io)`.
+        const t2 = try r.create(ConnTracker, .{ .closes = 0 });
+        const a2 = unsafe blk: {
+            break :blk @intFromPtr(t2);
+        };
+        if (handle(io, .{ .fd = 9, .bytes_sent = 0, .tracker_addr = a2 }, true, false)) |_| {
+            @panic("expected ProfileUnavailable");
+        } else |err| {
+            std.debug.assert(err == error.ProfileUnavailable);
+        }
+        std.debug.assert(t2.closes == 1);
+
+        // 3. Early `return` out of `scope`: cancels `policy`, drains scope, closes `conn1` once.
+        const t3 = try r.create(ConnTracker, .{ .closes = 0 });
+        const a3 = unsafe blk: {
+            break :blk @intFromPtr(t3);
+        };
+        const early = try handle(io, .{ .fd = 9, .bytes_sent = 0, .tracker_addr = a3 }, false, true);
+        std.debug.assert(early == 0);
+        std.debug.assert(t3.closes == 1);
+
+        // 4. External `io.requestCancel()`: cascades into `scope(cancel_io)` and `io.yield()`, closes `conn` once.
+        const t4 = try r.create(ConnTracker, .{ .closes = 0 });
+        const a4 = unsafe blk: {
+            break :blk @intFromPtr(t4);
+        };
+        cancel_io.requestCancel();
+        if (handle(cancel_io, .{ .fd = 9, .bytes_sent = 0, .tracker_addr = a4 }, false, false)) |_| {
+            @panic("expected Canceled");
+        } else |err| {
+            std.debug.assert(err == error.Canceled);
+        }
+        std.debug.assert(t4.closes == 1);
+    }
+}
+
 pub fn main() !void {
-    const c: unique Connection = .{ .fd = 9, .bytes_sent = 0 };
-    const total = try handle(1, move c);
-    // "gig-session".len == 11, so: 12 + (11*2) + (11+3) = 12 + 22 + 14 = 48
-    std.debug.assert(total == 48);
+    const ev = std.Io.Evented.init();
+    const ev_cancel = std.Io.Evented.init();
+    try runAllFourCases(ev.io(), ev_cancel.io());
+
+    const th = std.Io.Threaded.init();
+    const th_cancel = std.Io.Threaded.init();
+    try runAllFourCases(th.io(), th_cancel.io());
+
     std.debug.writeStdout("handler-ok\n");
 }

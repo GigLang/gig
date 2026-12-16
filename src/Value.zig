@@ -189,12 +189,13 @@ pub fn toUnsignedInt(val: Value, zcu: *const Zcu) u64 {
 /// If the value fits in a u64, return it, otherwise null.
 /// Asserts not undefined.
 pub fn getUnsignedInt(val: Value, zcu: *const Zcu) ?u64 {
-    return switch (val.toIntern()) {
+    const raw = zcu.intern_pool.unwrapGigVal(val.toIntern());
+    return switch (raw) {
         .undef => unreachable,
         .null_value => 0,
         .bool_false => 0,
         .bool_true => 1,
-        else => switch (zcu.intern_pool.indexToKey(val.toIntern())) {
+        else => switch (zcu.intern_pool.indexToKey(raw)) {
             .undef => unreachable,
             .int => |int| switch (int.storage) {
                 .big_int => |big_int| big_int.toInt(u64) catch null,
@@ -224,10 +225,11 @@ pub fn getUnsignedInt(val: Value, zcu: *const Zcu) ?u64 {
 
 /// Asserts the value is an integer and it fits in a i64
 pub fn toSignedInt(val: Value, zcu: *const Zcu) i64 {
-    return switch (val.toIntern()) {
+    const raw = zcu.intern_pool.unwrapGigVal(val.toIntern());
+    return switch (raw) {
         .bool_false => 0,
         .bool_true => 1,
-        else => switch (zcu.intern_pool.indexToKey(val.toIntern())) {
+        else => switch (zcu.intern_pool.indexToKey(raw)) {
             .int => |int| switch (int.storage) {
                 .big_int => |big_int| big_int.toInt(i64) catch unreachable,
                 .i64 => |x| x,

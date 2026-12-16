@@ -577,6 +577,10 @@ const Writer = struct {
             .gig_freeze,
             .gig_join,
             .gig_drop,
+            .gig_region_end,
+            .gig_scope_begin,
+            .gig_scope_end,
+            .gig_scope_cancel,
             => {
                 const inst_data = self.code.extraData(Zir.Inst.UnNode, extended.operand).data;
                 try self.writeInstRef(stream, inst_data.operand);
@@ -584,9 +588,6 @@ const Writer = struct {
                 try self.writeSrcNode(stream, inst_data.node);
             },
 
-            .gig_region_end,
-            .gig_scope_end,
-            .gig_scope_cancel,
             .gig_undef,
             .gig_tail_drops,
             => {
@@ -596,15 +597,7 @@ const Writer = struct {
 
             .gig_region_begin => {
                 const extra = self.code.extraData(Zir.Inst.GigRegionBegin, extended.operand).data;
-                try stream.print("id={d}, name={q})) ", .{ extended.small, self.code.nullTerminatedString(extra.name) });
-                try self.writeSrcNode(stream, extra.node);
-            },
-
-            .gig_scope_begin => {
-                const extra = self.code.extraData(Zir.Inst.UnNode, extended.operand).data;
-                try stream.print("id={d}, io=", .{extended.small});
-                try self.writeInstRef(stream, extra.operand);
-                try stream.writeAll(")) ");
+                try stream.print("name={q})) ", .{self.code.nullTerminatedString(extra.name)});
                 try self.writeSrcNode(stream, extra.node);
             },
 
@@ -617,19 +610,6 @@ const Writer = struct {
                 try self.writeSrcNode(stream, extra.data.node);
             },
 
-            .gig_spawn => {
-                const extra = self.code.extraData(Zir.Inst.GigSpawn, extended.operand);
-                try stream.print("scope={d}, ", .{extended.small});
-                try self.writeInstRef(stream, extra.data.callee);
-                const args = self.code.extra[extra.end..][0..extra.data.args_len];
-                for (args) |arg_raw| {
-                    try stream.writeAll(", ");
-                    try self.writeInstRef(stream, @fromBackingInt(@intCast(arg_raw)));
-                }
-                try stream.writeAll(")) ");
-                try self.writeSrcNode(stream, extra.data.node);
-            },
-
             .builtin_extern,
             .error_cast,
             .wasm_memory_grow,
@@ -637,6 +617,7 @@ const Writer = struct {
             .c_va_arg,
             .reify_enum_value_slice_ty,
             .gig_unique_update,
+            .gig_spawn,
             => {
                 const inst_data = self.code.extraData(Zir.Inst.BinNode, extended.operand).data;
                 try self.writeInstRef(stream, inst_data.lhs);

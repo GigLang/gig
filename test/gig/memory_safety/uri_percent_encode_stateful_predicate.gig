@@ -1,0 +1,31 @@
+// `Uri.Component.percentEncodeAlloc` must not trust that the caller's predicate answers the same way twice: it
+// sizes the buffer with one pass and writes with another. The predicate keeps a call counter in a file.
+const std = @import("std");
+const posix = std.posix;
+
+const N = 4096;
+const counter_path = ".zig-cache/gig-test-tmp/uri-percent-encode-counter";
+
+fn flaky(c: u8) bool {
+    _ = c;
+    const fd = posix.open(counter_path, .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true }, 0o600) catch return true;
+    defer posix.close(fd);
+    _ = posix.write(fd, "x") catch 0;
+    const calls = posix.lseek_CUR_get(fd) catch 0;
+    // the first N calls say "valid", the next 8 say "escape it"
+    return calls <= N or calls > N + 8;
+}
+
+pub fn main() !void {
+    const fd = try posix.open(counter_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    posix.close(fd);
+    const alloc = std.heap.page_allocator;
+    const nb = try alloc.alloc(u8, N, 'N');
+    const text: [N]u8 = @splat('a');
+    const out = try std.Uri.Component.percentEncodeAlloc(alloc, &text, &flaky);
+    if (nb.get(0) != 'N' or nb.get(1) != 'N' or nb.get(2) != 'N') {
+        std.debug.print("MEMORY-UNSAFE: the neighbouring allocation changed to {c}{c}{c}\n", .{ nb.get(0), nb.get(1), nb.get(2) });
+    }
+    alloc.free(u8, move out);
+    alloc.free(u8, move nb);
+}

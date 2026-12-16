@@ -229,7 +229,7 @@ Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
 - **Transitive Deep Immutability (`Sema.projectFrozenType`):** Unlike `const` in Zig or C (which is shallow and stops at the first pointer indirection), `frozen T` (`InternPool.Key.GigQual.frozen`) is **transitively read-only**:
   - Projecting any struct field, array/slice element, optional/error-union payload, or pointer dereference from a `frozen` base automatically wraps any pointer- or `unique`-containing child type in `frozen`, sets `is_const = true` and `gig_flags.is_frozen = true` on derived pointers, and strips `unique` write capability.
   - Neither `move` (for mutation) nor `with` is permitted on projections through `frozen`. Coercing `frozen T` back to `unique T` is forbidden.
-- **Copyable & Concurrency-Safe:** `frozen T` is **not** affine—it can be freely copied and shared across multiple bindings and concurrent `spawn` tasks (`Sema.gigValidateSpawnParamType`) within its backing region lifetime without locks or atomic operations.
+- **Copyable & Concurrency-Safe (`Sync`-Verified):** `frozen T` is **not** affine—it can be freely copied across bindings, and can be shared across concurrent `spawn` tasks (`Sema.gigValidateSpawnParamType`) without locks or atomic operations whenever `T` contains no unverified raw pointers (i.e., `T` is `Sync`). Types holding interior raw pointers require an audited `pub unsafe fn unsafeSync() void` declaration (or an `unsafe` block at `spawn`) to be shared across tasks.
 
 #### Translation into C Code
 
@@ -334,11 +334,11 @@ scope(<IoExpr>) {
   - Runtime-only (compile error at `comptime`). Every `spawn` expression must be lexically enclosed by a `scope`.
   - **Execution models (`lib/std/lang.gig`):**
     - `scope { ... }` calls `std.lang.Scope.init()`: defaults to single-threaded **cooperative stackful fibers** (1 MiB guard-page-protected stacks switched via `std.Io.fiber.contextSwitch` at `join`, `std.lang.yieldNow()`, or scope exit), or inherits OS-thread mode if opened inside an already-parallel task.
-    - `scope(io) { ... }` calls `std.lang.Scope.initIo(io)`: if `io` is backed by `std.Io.Threaded`, spawns each task immediately onto its own OS thread (`clone` + futexes on Linux `x86_64`); also links external `io` cancellation into the scope.
+    - `scope(io) { ... }` requires `io` to be a `std.Io` handle and calls `std.lang.Scope.initIo(io)`: if `io` is backed by `std.Io.Threaded`, spawns tasks onto OS threads (`clone` + `CLONE_SETTLS` + futexes on Linux, using 256 pooled guarded stacks plus dynamically mapped overflow guarded stacks beyond 256, falling back cooperatively on OS resource exhaustion); also links external `io.requestCancel()` into the scope.
   - **Unskippable Cancel-and-Drain Barrier:** `AstGen` registers two LIFO scope-exit hooks:
-    1. An error-exit hook (`gig_scope_cancel` -> `Scope.cancel(&scope)`), which atomically marks the scope canceled on any error-returning exit (`try` failure or explicit error `return`). Unstarted tasks that own no destructors/`must_consume` values (`skippable == true`) are skipped; running tasks (and any nested inner `scope`s) observe `error.Canceled` at `std.lang.checkCancel()`.
+    1. An early-exit hook (`gig_scope_cancel` -> `Scope.cancel(&scope)`), which atomically marks the scope canceled on **any** early exit that jumps out of the scope (`return`, `break`/`continue` to an outer label, or `try` error unwind). Unstarted tasks that own no destructors/`must_consume` values (`skippable == true`) are skipped; running tasks (and any nested inner `scope`s) observe `error.Canceled` at `std.lang.checkCancel()`. Normal fallthrough at the closing `}` omits `Scope.cancel` and drains remaining tasks to completion.
     2. An unconditional exit hook (`gig_scope_end` -> `Scope.drain(&scope)`), which runs/waits for **all** spawned tasks to finish and releases their task blocks **before** any outer `defer`, `errdefer`, drop, or `region` cleanup executes.
-  - **Checker Invariants (`src/Gig/Check.zig` Pass C & D):** Task handles cannot escape their `scope`, memory borrowed by spawned tasks must strictly outlive `scope`, and `tail return` is forbidden inside `scope`.
+  - **Checker Invariants (`src/Gig/Check.zig` Pass C & D):** Task handles carry a type-directed `TaskScopeOrigin` (`std.lang.TaskRef`) that propagates through function calls, structs, tuples, arrays, optionals, and error unions so they can never escape their `scope` or be captured inside another `spawn`; borrows returned through `join` inherit the lifetimes/loans of the `spawn` arguments; memory borrowed by spawned tasks must strictly outlive `scope`; and `tail return` is forbidden inside `scope`.
 
 #### Translation into C Code
 
@@ -387,22 +387,23 @@ Example: `const profile = spawn loadProfile(io, req);`
 #### Semantics
 
 - **Lexical Scope Requirement:** Compile error if used outside an active `scope { ... }` block or at `comptime`.
-- **Callee Rules (`Sema.zirGigSpawn`):** `<CalleeExpr>` must be a `comptime`-known function. Spawning an `unsafe fn` requires an enclosing `unsafe` block or `unsafe fn`.
-- **Strict Capture / Argument Safety (`Sema.gigValidateSpawnParamType` & `Check.zig` Pass C):**
-  - Bare identifier arguments of affine types are implicitly moved (`moveIfBindingIdent`).
-  - Every parameter passed to the spawned function must be one of:
-    1. **Plain copyable value** with no non-frozen data borrows (scalars, POD structs, `std.Io` vtable handles);
-    2. **Exclusively owned `unique` value** transferred by `move` (consumed from parent);
-    3. **Deeply immutable `frozen` value/borrow** (or `&T` where `T` is plain immutable or declares `pub const is_sync = true;` / `is_thread_safe = true;`) whose backing region or stack allocation **strictly outlives** the enclosing `scope`.
-  - Non-`frozen` shared borrows of affine data fail with a compile error suggesting `freeze(move ...)`; raw pointers not owned inside a `unique` wrapper require `unsafe`.
-- **Return Handle & Skippability:**
-  - Evaluates to `std.lang.TaskWith(ReturnType, must_join)`, an affine handle tagged with `.task_handle = scope_id`. If `ReturnType` is `must_consume`, `must_join` is `true` so leaving the task unjoined is a compile error.
+- **Callee Rules (`Sema.zirGigSpawn`):** Supports ordinary, generic (`comptime T: type`), `anytype`, method (`obj.method(...)`), slice-returning, and `noreturn` functions as long as the instantiated callee is `comptime`-known (non-`inline`, non-`extern`). Spawning an `unsafe fn` requires an enclosing `unsafe` block or `unsafe fn`.
+- **Strict Fail-Closed `Send` / `Sync` & Lifetime Safety (`Sema.gigValidateSpawnParamType` & `Check.zig` Pass C):**
+  - Bare identifier arguments of affine types are implicitly moved (`moveIfBindingIdent`), and arguments receive full parameter result-location coercion (e.g. `spawn f(@intCast(x))`).
+  - Task handles (`std.lang.TaskWith`) can never be captured inside another `spawn` (even wrapped in structs/optionals).
+  - Every parameter passed to the spawned function is checked fail-closed for thread safety (`Send`, and `Sync` behind shared indirections or `frozen`):
+    1. **Plain copyable `Send` value** with no unverified raw pointers (scalars, POD structs, `std.Io`);
+    2. **Exclusively owned `unique T` value** transferred by `move` where `T` is `Send` (raw pointers inside `unique T` are rejected unless `T` declares an audited `pub unsafe fn unsafeSend() void`);
+    3. **Deeply immutable `frozen T` or shared borrow `&T`/`[]T`** where `T` is `Sync` (no unfrozen affine state, and no interior raw pointers unless `T` declares an audited `pub unsafe fn unsafeSync() void` such as `std.sync.Mutex(T)` with `SyncRequiresSend = unique T`) and whose backing region or stack allocation **strictly outlives** the enclosing `scope`.
+  - Non-`frozen` shared borrows of affine data fail with a compile error suggesting `freeze(move ...)`; raw pointers anywhere in a `spawn` argument (or types nested > 128 levels deep) require `unsafe`.
+- **Return Handle, Borrow Origins & Skippability:**
+  - Evaluates to `std.lang.TaskWith(ReturnType, must_join)`, an affine handle (`unsafe_init = true`) whose `TaskScopeOrigin` tracks `scope_id` across calls and containers and whose borrow origin records the lifetimes/loans of the `spawn` arguments for `join`. If `ReturnType` is `must_consume`, `must_join` is `true` so leaving the task unjoined is a compile error.
   - `Sema` computes `comptime skippable: bool` (`false` if any argument owns a `deinit` destructor or `must_consume` resource, ensuring owned arguments are never leaked even if the scope cancels before the task starts).
 
 #### Translation into C Code
 
 - `Sema.zirGigSpawn` packs all runtime arguments into a synthesized tuple type `TupleArgs` and emits a monomorphized call to `std.lang.Scope.spawnTask(&scope, callee, skippable, must_join, args_tuple)` (`lib/std/lang.gig`). `Gig/Lower.zig` forwards `gig_spawn` directly to that call's return value.
-- In C, `spawn f(a, b)` compiles to constructing the C tuple struct for `(a, b)` and calling the monomorphized C function `std_lang_Scope_spawnTask__anon_N(&t_scope, tuple_val)`—which `mmap`s a page-aligned `TaskHeader + Args + Result` block, stores `args`, links it onto `t_scope`, and (if `t_scope.parallel` is true) starts an OS thread or (if cooperative) queues it for lazy fiber execution. *(Note: due to the tuple C-codegen limitation mentioned under `unique`, `spawn` calls passing a `unique` argument currently fail to emit the C tuple struct typedef under `-ofmt=c`.)*
+- In C, `spawn f(a, b)` compiles to constructing the C tuple struct for `(a, b)` and calling the monomorphized C function `std_lang_Scope_spawnTask__anon_N(&t_scope, tuple_val)`—which `mmap`s a page-aligned `TaskHeader + Args + Result` block, stores `args`, links it onto `t_scope`, and (if `t_scope.parallel` is true) starts an OS thread or (if cooperative) queues it for lazy fiber execution.
 
 ---
 
@@ -420,9 +421,9 @@ Examples: `const u = try join profile;`, `const sum = (join a) + (join b);`.
 
 - **Affine Single-Consumption Await (`AstGen.gigJoinExpr`, `Sema.zirGigJoin`):**
   - Runtime-only (compile error at `comptime`).
-  - `<PrefixExpr>` must evaluate to a task handle returned by `spawn` (`std.lang.TaskWith(R, ...)`).
+  - `<PrefixExpr>` must evaluate directly to an un-frozen `std.lang.TaskWith(R, ...)` handle returned by `spawn` (`Type.isDirectTaskHandle`), whose owning `scope` is still active at the `join` site (verified via `.gig_join` in `Check.zig`; arbitrary user structs defining a `join` method are rejected).
   - Consumes the task handle by move (inserting an implicit `move` if `<PrefixExpr>` is a bare identifier). Joining the same task twice is rejected at compile time as a use-after-move error.
-  - Evaluates to `R` (the spawned function's return type). When `R` is an error union `!T`, `try join task` unwraps `T` or propagates the error out of `scope` (automatically triggering `Scope.cancel` + `Scope.drain`).
+  - Evaluates to `R` (the spawned function's return type), preserving any borrow origins from the `spawn` arguments. When `R` is an error union `!T`, `try join task` unwraps `T` or propagates the error out of `scope` (automatically triggering `Scope.cancel` + `Scope.drain`).
   - At runtime (`TaskWith.@"join"` in `lib/std/lang.gig`), cooperative fiber tasks are started or driven via `Scope.joinLoop` (switching stacks on `yieldNow()` to run sibling tasks), while OS-thread tasks wait on the child thread's futex, copy out the result `R`, unlink, and unmap the task block.
 
 #### Translation into C Code

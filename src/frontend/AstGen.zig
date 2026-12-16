@@ -71,12 +71,9 @@ ref_table: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index) = .empty,
 /// data should be used to update this hasher. The result is the final source
 /// hash of the enclosing declaration/etc.
 src_hasher: frontend.SrcHasher,
-/// Per-file monotonically increasing region and concurrency-scope IDs.
-next_region_id: u16 = 1,
 /// Set by `tail return` for the one call it emits: the scope-exit drops of the bindings still owned by the
 /// frame are generated right after the last argument has been evaluated and before the call itself.
 pending_tail_drops: ?struct { outer: *Scope, inner: *Scope } = null,
-next_scope_id: u16 = 1,
 
 const InnerError = error{ OutOfMemory, AnalysisFail };
 
@@ -1245,7 +1242,7 @@ fn emitGigMarkerDefer(
     scope: *Scope,
     block_arena: Allocator,
     opcode: Zir.Inst.Extended,
-    marker_id: u16,
+    handle_ref: Zir.Inst.Ref,
     node: Ast.Node.Index,
     scope_tag: Scope.Tag,
 ) InnerError!*Scope {
@@ -1254,13 +1251,9 @@ fn emitGigMarkerDefer(
     defer_gen.any_defer_node = node.toOptional();
     defer defer_gen.unstack();
 
-    _ = try defer_gen.add(.{
-        .tag = .extended,
-        .data = .{ .extended = .{
-            .opcode = opcode,
-            .small = marker_id,
-            .operand = @bitCast(@backingInt(defer_gen.nodeIndexToRelative(node))),
-        } },
+    _ = try defer_gen.addExtendedPayload(opcode, Zir.Inst.UnNode{
+        .node = defer_gen.nodeIndexToRelative(node),
+        .operand = handle_ref,
     });
     _ = try defer_gen.addBreak(.break_inline, @fromBackingInt(@intCast(0)), .void_value);
 
@@ -1382,18 +1375,15 @@ fn gigRegionBlockExpr(
     const ident_name = try astgen.identAsString(name_token);
     const block_node = tree.nodeData(node).node;
 
-    const region_id = astgen.next_region_id;
-    astgen.next_region_id +%= 1;
-
     var region_arena = std.heap.ArenaAllocator.init(astgen.gpa);
     defer region_arena.deinit();
     const ra = region_arena.allocator();
 
-    const region_handle = try gz.addExtendedPayloadSmall(.gig_region_begin, region_id, Zir.Inst.GigRegionBegin{
+    const region_handle = try gz.addExtendedPayload(.gig_region_begin, Zir.Inst.GigRegionBegin{
         .node = gz.nodeIndexToRelative(node),
         .name = ident_name,
     });
-    const exit_scope = try emitGigMarkerDefer(gz, scope, ra, .gig_region_end, region_id, node, .defer_normal);
+    const exit_scope = try emitGigMarkerDefer(gz, scope, ra, .gig_region_end, region_handle, node, .defer_normal);
 
     const handle_scope = try ra.create(Scope.LocalVal);
     handle_scope.* = .{
@@ -1428,30 +1418,27 @@ fn gigScopeBlockExpr(
     else
         .none;
 
-    const scope_id = astgen.next_scope_id;
-    astgen.next_scope_id +%= 1;
-
     var scope_arena = std.heap.ArenaAllocator.init(astgen.gpa);
     defer scope_arena.deinit();
     const sa = scope_arena.allocator();
 
-    _ = try gz.addExtendedPayloadSmall(.gig_scope_begin, scope_id, Zir.Inst.UnNode{
+    const scope_handle = try gz.addExtendedPayload(.gig_scope_begin, Zir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(node),
         .operand = io_ref,
     });
-    // On every way out the scope drains its children (`gig_scope_end`); on an error way out it first
-    // requests their cancellation (`gig_scope_cancel`, an errdefer registered after the drain defer so it
-    // runs before it): unstarted children are then skipped instead of run.
-    const drain_scope = try emitGigMarkerDefer(gz, scope, sa, .gig_scope_end, scope_id, node, .defer_normal);
-    const exit_scope = try emitGigMarkerDefer(gz, drain_scope, sa, .gig_scope_cancel, scope_id, node, .defer_error);
+    // Normal fallthrough drains all spawned tasks to completion (`drain_scope`). Any early exit that jumps
+    // past the scope (`return`, `break`/`continue` to an outer label, or `try` error unwind) first cancels
+    // unfinished children (`exit_scope`, registered inside `drain_scope` so LIFO runs cancel before drain).
+    const drain_scope = try emitGigMarkerDefer(gz, scope, sa, .gig_scope_end, scope_handle, node, .defer_normal);
+    const exit_scope = try emitGigMarkerDefer(gz, drain_scope, sa, .gig_scope_cancel, scope_handle, node, .defer_normal);
 
-    const prev_scope_id = gz.active_scope_id;
-    gz.active_scope_id = scope_id;
-    defer gz.active_scope_id = prev_scope_id;
+    const prev_scope = gz.active_scope;
+    gz.active_scope = scope_handle;
+    defer gz.active_scope = prev_scope;
 
     const res = try expr(gz, exit_scope, ri, block_node);
     if (!gz.refIsNoReturn(res)) {
-        try genDefers(gz, scope, exit_scope, .normal_only);
+        try genDefers(gz, scope, drain_scope, .normal_only);
     }
     return res;
 }
@@ -1522,7 +1509,7 @@ fn gigSpawnExpr(
 ) InnerError!Zir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
-    if (gz.active_scope_id == 0) {
+    if (gz.active_scope == .none) {
         return astgen.failNode(node, "'spawn' must appear inside a lexical 'scope {{ ... }}' block", .{});
     }
     const call_node = tree.nodeData(node).node;
@@ -1531,34 +1518,11 @@ fn gigSpawnExpr(
         return astgen.failNode(call_node, "'spawn' operand must be a function call expression", .{});
     };
 
-    const callee = try expr(gz, scope, .{ .rl = .none }, full_call.ast.fn_expr);
-    const scratch_top = astgen.scratch.items.len;
-    defer astgen.scratch.items.len = scratch_top;
-
-    for (full_call.ast.params) |arg_node| {
-        const arg_ref_raw = try expr(gz, scope, .{ .rl = .none }, arg_node);
-        const arg_ref = try moveIfBindingIdent(gz, arg_ref_raw, arg_node);
-        try astgen.scratch.append(astgen.gpa, @backingInt(arg_ref));
-    }
-
-    try astgen.extra.ensureUnusedCapacity(
-        astgen.gpa,
-        @typeInfo(Zir.Inst.GigSpawn).@"struct".field_names.len + full_call.ast.params.len,
-    );
-    const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.GigSpawn{
+    const spawn_call_ref = try callExprImpl(gz, scope, .{ .rl = .none }, .none, call_node, full_call, .auto, true);
+    const result = try gz.addExtendedPayload(.gig_spawn, Zir.Inst.BinNode{
         .node = gz.nodeIndexToRelative(node),
-        .callee = callee,
-        .args_len = @intCast(full_call.ast.params.len),
-    });
-    astgen.extra.appendSliceAssumeCapacity(astgen.scratch.items[scratch_top..]);
-
-    const result = try gz.add(.{
-        .tag = .extended,
-        .data = .{ .extended = .{
-            .opcode = .gig_spawn,
-            .small = gz.active_scope_id,
-            .operand = payload_index,
-        } },
+        .lhs = gz.active_scope,
+        .rhs = spawn_call_ref,
     });
     return rvalue(gz, ri, result, node);
 }
@@ -1609,7 +1573,7 @@ fn gigTailReturnExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerErro
             try astgen.errNoteNode(any_defer_node, "defer expression here", .{}),
         });
     }
-    if (gz.active_scope_id != 0) {
+    if (gz.active_scope != .none) {
         return astgen.failNode(node, "cannot perform guaranteed tail call ('tail return') inside an active 'scope' block", .{});
     }
     const defer_outer = &astgen.fn_block.?.base;
@@ -10453,6 +10417,19 @@ fn callExprWithModifier(
     call: Ast.full.Call,
     modifier: std.lang.CallModifier,
 ) InnerError!Zir.Inst.Ref {
+    return callExprImpl(gz, scope, ri, override_decl_literal_type, node, call, modifier, false);
+}
+
+fn callExprImpl(
+    gz: *GenZir,
+    scope: *Scope,
+    ri: ResultInfo,
+    override_decl_literal_type: Zir.Inst.Ref,
+    node: Ast.Node.Index,
+    call: Ast.full.Call,
+    modifier: std.lang.CallModifier,
+    is_gig_spawn: bool,
+) InnerError!Zir.Inst.Ref {
     const astgen = gz.astgen;
 
     const callee = try calleeExpr(gz, scope, ri.rl, override_decl_literal_type, call.ast.fn_expr);
@@ -10523,6 +10500,7 @@ fn callExprWithModifier(
                 .flags = .{
                     .pop_error_return_trace = !propagate_error_trace,
                     .packed_modifier = @intCast(@backingInt(modifier)),
+                    .is_gig_spawn = is_gig_spawn,
                     .args_len = @intCast(call.ast.params.len),
                 },
             });
@@ -10544,6 +10522,7 @@ fn callExprWithModifier(
                 .flags = .{
                     .pop_error_return_trace = !propagate_error_trace,
                     .packed_modifier = @intCast(@backingInt(modifier)),
+                    .is_gig_spawn = is_gig_spawn,
                     .args_len = @intCast(call.ast.params.len),
                 },
             });
@@ -11754,8 +11733,8 @@ const GenZir = struct {
     /// be `undefined`.
     continue_result_info: AstGen.ResultInfo = undefined,
 
-    /// Non-zero when inside a structured concurrency `scope { ... }` block.
-    active_scope_id: u16 = 0,
+    /// Non-`.none` when inside a structured concurrency `scope { ... }` block (`gig_scope_begin` ref).
+    active_scope: Zir.Inst.Ref = .none,
     /// Set if this GenZir is a defer.
     cur_defer_node: Ast.Node.OptionalIndex = .none,
     // Set if this GenZir is a defer or it is inside a defer.
@@ -11807,7 +11786,7 @@ const GenZir = struct {
             .decl_line = gz.decl_line,
             .parent = scope,
             .astgen = gz.astgen,
-            .active_scope_id = gz.active_scope_id,
+            .active_scope = gz.active_scope,
             .any_defer_node = gz.any_defer_node,
             .instructions = gz.instructions,
             .instructions_top = gz.instructions.items.len,

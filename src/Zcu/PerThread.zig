@@ -492,7 +492,7 @@ pub fn updateFile(
     const hex_digest: Cache.HexDigest = d: {
         var h: Cache.HashHelper = .{};
         // Include Gig ZIR magic and compiler version so legacy Zig ZIR caches are never loaded.
-        h.addBytes("gig-zir-v1");
+        h.addBytes("gig-zir-v2");
         // Cached ZIR is only valid for the exact instruction set that produced it: adding or removing a
         // ZIR opcode renumbers the ones after it, so the sizes of the opcode enums are part of the key.
         h.add(@as(u32, @typeInfo(Zir.Inst.Tag).@"enum".field_names.len));
@@ -1780,27 +1780,6 @@ fn analyzeNavVal(
 
     const nav_ty: Type = maybe_ty orelse final_val.?.typeOf(zcu);
 
-    const is_const = is_const: switch (zir_decl.kind) {
-        .@"comptime" => unreachable, // this is not a Nav
-        .unnamed_test, .@"test", .decltest => {
-            assert(nav_ty.zigTypeTag(zcu) == .@"fn");
-            break :is_const true;
-        },
-        .@"const" => true,
-        .@"var" => {
-            try sema.validateVarType(
-                &block,
-                if (zir_decl.type_body != null) ty_src else init_src,
-                nav_ty,
-                zir_decl.linkage == .@"extern",
-            );
-            break :is_const false;
-        },
-    };
-
-    // Now that we know the type, we can evaluate the alignment, linksection, and addrspace, to determine
-    // the full pointer type of this declaration.
-
     const modifiers: Sema.NavPtrModifiers = if (zir_decl.type_body != null) m: {
         // `analyzeNavType` (from the `ensureNavTypeUpToDate` call above) has already populated this data into
         // the `Nav`. Load the new one, and pull the modifiers out.
@@ -1813,6 +1792,29 @@ fn analyzeNavVal(
     } else m: {
         // `analyzeNavType` is essentially a stub which calls us. We are responsible for resolving this data.
         break :m try sema.resolveNavPtrModifiers(&block, zir_decl, inst_resolved.inst, nav_ty);
+    };
+
+    const is_runtime_mutable_section = if (zir_decl.linkage != .@"extern") blk: {
+        const sec = modifiers.@"linksection".toSlice(ip) orelse break :blk false;
+        break :blk std.mem.eql(u8, sec, ".bss.gig_runtime") or std.mem.eql(u8, sec, ".data.gig_runtime");
+    } else false;
+
+    const is_const = is_const: switch (zir_decl.kind) {
+        .@"comptime" => unreachable, // this is not a Nav
+        .unnamed_test, .@"test", .decltest => {
+            assert(nav_ty.zigTypeTag(zcu) == .@"fn");
+            break :is_const true;
+        },
+        .@"const" => !is_runtime_mutable_section,
+        .@"var" => {
+            try sema.validateVarType(
+                &block,
+                if (zir_decl.type_body != null) ty_src else init_src,
+                nav_ty,
+                zir_decl.linkage == .@"extern",
+            );
+            break :is_const false;
+        },
     };
 
     // Lastly, we must figure out the actual interned value to store to the `Nav`.
@@ -2160,9 +2162,15 @@ fn analyzeNavType(
     // the pointer modifiers, i.e. alignment, linksection, addrspace.
     const modifiers = try sema.resolveNavPtrModifiers(&block, zir_decl, inst_resolved.inst, resolved_ty);
 
+    const is_runtime_mutable_section = if (zir_decl.linkage != .@"extern") blk: {
+        const sec = modifiers.@"linksection".toSlice(ip) orelse break :blk false;
+        break :blk std.mem.eql(u8, sec, ".bss.gig_runtime") or std.mem.eql(u8, sec, ".data.gig_runtime");
+    } else false;
+
     const is_const = switch (zir_decl.kind) {
         .@"comptime" => unreachable,
-        .unnamed_test, .@"test", .decltest, .@"const" => true,
+        .unnamed_test, .@"test", .decltest => true,
+        .@"const" => !is_runtime_mutable_section,
         .@"var" => false,
     };
 

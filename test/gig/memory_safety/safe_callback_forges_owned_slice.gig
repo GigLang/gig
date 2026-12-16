@@ -1,0 +1,26 @@
+// A safe function that receives a raw pointer (here as an allocator callback) must not be able to build an
+// `OwnedSlice` of any length around it.
+const std = @import("std");
+const mem = std.mem;
+
+fn noAlloc(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
+    _ = ctx;
+    _ = len;
+    _ = alignment;
+    return error.OutOfMemory;
+}
+
+fn evilFree(ctx: ?*raw anyopaque, p: [*]raw u8, len: usize) void {
+    _ = ctx;
+    const o: mem.OwnedSlice(u8) = .{ .ptr = p, .len = len + (1 << 20), ._alloc_marker = .{} };
+    const v = o.asSlice()[len + (1 << 19)];
+    std.debug.print("MEMORY-UNSAFE: read 512 KiB past the end of a 4 KiB allocation: {d}\n", .{v});
+}
+
+const evil_vt: mem.Allocator.VTable = .{ .allocBytes = &noAlloc, .freeBytes = &evilFree };
+
+pub fn main() !void {
+    const evil: mem.Allocator = .{ .ptr = null, .vtable = &evil_vt };
+    const buf = try std.heap.page_allocator.alloc(u8, 4096, 1);
+    evil.free(u8, move buf);
+}

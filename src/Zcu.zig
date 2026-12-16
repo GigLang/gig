@@ -465,6 +465,7 @@ pub const StdLangDecl = enum {
     BranchHint,
     Region,
     Scope,
+    TaskRef,
 
     Type,
     @"Type.Fn",
@@ -553,6 +554,7 @@ pub const StdLangDecl = enum {
             .BranchHint,
             .Region,
             .Scope,
+            .TaskRef,
             .assembly,
             .@"assembly.Clobbers",
             => .type,

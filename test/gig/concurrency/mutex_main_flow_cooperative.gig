@@ -1,0 +1,39 @@
+// ALSO: c-backend
+// EXPECT-STDOUT: mutex-main-coop-ok
+const std = @import("std");
+
+fn holdAcrossYield(m: &std.sync.Mutex(u64), delta: u64) void {
+    const tok, const cur = m.acquire();
+    // Yield while holding the lock in cooperative fiber mode: the main flow's `m.acquire()`
+    // must cooperatively step this fiber until we release instead of spinning forever!
+    std.lang.yieldNow();
+    m.release(move tok, cur + delta);
+}
+
+fn nestedCoopDriver(m: &std.sync.Mutex(u64)) void {
+    scope {
+        const child = spawn holdAcrossYield(m, 30);
+        std.lang.yieldNow(); // starts `child`, which acquires `m` and yields!
+        const tok, const cur = m.acquire();
+        m.release(move tok, cur + 12);
+        join child;
+    }
+}
+
+pub fn main() !void {
+    const m = try std.sync.Mutex(u64).init(std.heap.page_allocator, 10);
+    scope {
+        const t1 = spawn holdAcrossYield(&m, 40);
+        const t2 = spawn nestedCoopDriver(&m);
+        // Step `t1` first so `t1` holds `m` and is suspended at `yieldNow()` BEFORE main calls `m.acquire()`!
+        std.lang.yieldNow();
+        const tok, const v = m.acquire();
+        m.release(move tok, v + 8);
+        join t1;
+        join t2;
+    }
+    const final_val = m.intoInner();
+    // 10 + 40 + 30 + 12 + 8 == 100
+    std.debug.assert(final_val == 100);
+    std.debug.writeStdout("mutex-main-coop-ok\n");
+}

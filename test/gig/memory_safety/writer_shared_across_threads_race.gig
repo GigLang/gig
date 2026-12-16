@@ -1,0 +1,40 @@
+// UNSAFE-MARKER: integer overflow
+// Threads must not mutate one `Writer.Fixed` through shared borrows without synchronization. `fixedWrite` reads
+// `end` twice, so racing writers copy past the buffer and push `end` beyond its capacity, which then shows up
+// as an `integer overflow` panic in `N - end` (the write past the buffer has already happened by then).
+const std = @import("std");
+
+const Writer = std.Io.Writer;
+
+const Holder = struct { f: Writer.Fixed(64), canary: [64]u8 };
+
+fn spam(h: &Holder, k: u32) u32 {
+    if (k == 0) return 0;
+    const w = h.f.writer();
+    w.writeAll("abcdefg") catch h.f.reset();
+    tail return spam(h, k - 1);
+}
+
+fn canaryOk(h: &Holder, i: usize) bool {
+    if (i >= 64) return true;
+    if (h.canary[i] != 0x5a) return false;
+    tail return canaryOk(h, i + 1);
+}
+
+pub fn main() void {
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    const io = th.io();
+    const h = Holder{ .f = Writer.Fixed(64).init(), .canary = @splat(0x5a) };
+    const n: u32 = 300000;
+    scope(io) {
+        const a = spawn spam(&h, n);
+        const b = spawn spam(&h, n);
+        const c = spawn spam(&h, n);
+        const d = spawn spam(&h, n);
+        _ = join a + join b + join c + join d;
+    }
+    if (h.f.end > 64 or !canaryOk(&h, 0)) {
+        std.debug.print("MEMORY-UNSAFE: end = {d}, canary intact = {}\n", .{ h.f.end, canaryOk(&h, 0) });
+    }
+}

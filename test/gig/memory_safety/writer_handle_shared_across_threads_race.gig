@@ -1,0 +1,31 @@
+// UNSAFE-MARKER: integer overflow
+// A `Writer` handle passed by value to two threads must not let them race on its sink: every write of 7 bytes
+// has to land, so the buffer must end up exactly full. Lost updates (a smaller `end`) are the data race; a
+// write past the buffer near the end shows up as an `integer overflow` panic in `N - end`.
+const std = @import("std");
+
+const k: u32 = 50000;
+const N: usize = 2 * 7 * k;
+
+fn spam(w: std.Io.Writer, left: u32) u32 {
+    if (left == 0) return 0;
+    w.writeAll("abcdefg") catch {};
+    tail return spam(w, left - 1);
+}
+
+pub fn main() void {
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    const io = th.io();
+    const f = std.Io.Writer.Fixed(N).init();
+    const w = f.writer();
+    scope(io) {
+        const a = spawn spam(w, k);
+        const b = spawn spam(w, k);
+        _ = join a;
+        _ = join b;
+    }
+    if (f.end != N) {
+        std.debug.print("MEMORY-UNSAFE: two threads wrote {d} bytes, {d} were expected (lost updates)\n", .{ f.end, N });
+    }
+}

@@ -11,15 +11,20 @@ const mem = @import("mem.gig");
 
 pub fn LockToken(comptime T: type) type {
     return struct {
-        _phantom: usize,
+        pub const unsafe_init = true;
         pub const Payload = T;
+
+        _phantom: usize,
     };
 }
 
 pub fn Mutex(comptime T: type) type {
     return struct {
-        pub const is_sync = true;
-        pub const is_thread_safe = true;
+        pub const unsafe_init = true;
+        pub const SyncRequiresSend = unique T;
+        pub unsafe fn unsafeSync() void {}
+        pub const SendRequiresSend = unique T;
+        pub unsafe fn unsafeSend() void {}
 
         alloc: mem.Allocator,
         cell: *raw Cell,
@@ -48,6 +53,19 @@ pub fn Mutex(comptime T: type) type {
                 const raw_bytes: [*]raw u8 = @ptrCast(m.cell);
                 m.alloc.vtable.freeBytes(m.alloc.ptr, raw_bytes, @sizeOf(Cell));
             }
+        }
+
+        /// Consumes the mutex and extracts ownership of the inner `unique T` value.
+        pub fn intoInner(m: unique Self) unique T {
+            return unsafe blk: {
+                const cell = m.cell;
+                const alloc = m.alloc;
+                mem.forget(move m);
+                const val = move cell.value;
+                const raw_bytes: [*]raw u8 = @ptrCast(cell);
+                alloc.vtable.freeBytes(alloc.ptr, raw_bytes, @sizeOf(Cell));
+                break :blk move val;
+            };
         }
 
         /// Acquires exclusive ownership of the protected value and returns an

@@ -247,6 +247,17 @@ fn isVTableStructIndex(struct_idx: InternPool.Index, ip: *const InternPool) bool
     return true;
 }
 
+pub fn isFnOrVTableBorrowPtr(ty: Type, zcu: *const Zcu) bool {
+    if (ty.toIntern() == .none) return false;
+    const ip = &zcu.intern_pool;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| !p.gig_flags.is_raw and !p.gig_flags.is_unique and isFnOrVTablePtr(p, zcu),
+        else => false,
+    };
+}
+
 fn isFnOrVTablePtr(p: InternPool.Key.PtrType, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
     const child_unwrapped = ip.unwrapGigQual(p.child);
@@ -555,6 +566,85 @@ fn hasUnfrozenInteriorRawOrUniqueImpl(ty: Type, zcu: *const Zcu, visited: *Visit
             for (un.field_types.get(ip)) |ft| {
                 if (ft == .none) continue;
                 if (hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Returns true if `ty` is directly an un-frozen `std.lang.TaskWith(...)` handle returned by `spawn`.
+pub fn isDirectTaskHandle(ty: Type, zcu: *const Zcu) bool {
+    if (ty.toIntern() == .none or ty.isFrozen(zcu)) return false;
+    const task_ref_ip = zcu.std_lang_decl_values.get(.TaskRef);
+    if (task_ref_ip == .none) return false;
+    const ip = &zcu.intern_pool;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none or base == task_ref_ip) return false;
+    if (ip.indexToKey(base) != .struct_type) return false;
+    const st = ip.loadStructType(base);
+    const ftypes = st.field_types.get(ip);
+    if (ftypes.len != 2 or ftypes[0] == .none) return false;
+    if (ip.gigQualOf(ftypes[0]) != .unique or ip.unwrapGigQual(ftypes[0]) != task_ref_ip) return false;
+    const st_full = st.zir_index.resolveFull(ip) orelse return false;
+    const tr_full = ip.loadStructType(task_ref_ip).zir_index.resolveFull(ip) orelse return false;
+    return st_full.file == tr_full.file;
+}
+
+/// Returns true if `ty` is or transitively contains (even behind pointers, optionals, error unions,
+/// arrays, tuples, structs, or unions) a structured concurrency task handle (`std.lang.TaskRef`).
+pub fn containsTaskHandle(ty: Type, zcu: *const Zcu) bool {
+    const task_ref_ip = zcu.std_lang_decl_values.get(.TaskRef);
+    if (task_ref_ip == .none) return false;
+    var visited: VisitedTypes = .{};
+    return containsTaskHandleImpl(ty, zcu, task_ref_ip, &visited);
+}
+
+fn containsTaskHandleImpl(ty: Type, zcu: *const Zcu, task_ref_ip: InternPool.Index, visited: *VisitedTypes) bool {
+    if (ty.toIntern() == .none) return false;
+    const ip = &zcu.intern_pool;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    if (base == task_ref_ip) return true;
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| containsTaskHandleImpl(.fromInterned(p.child), zcu, task_ref_ip, visited),
+        .opt_type => |child| containsTaskHandleImpl(.fromInterned(child), zcu, task_ref_ip, visited),
+        .error_union_type => |eu| containsTaskHandleImpl(.fromInterned(eu.payload_type), zcu, task_ref_ip, visited),
+        .array_type => |arr| containsTaskHandleImpl(.fromInterned(arr.child), zcu, task_ref_ip, visited),
+        .vector_type => |vec| containsTaskHandleImpl(.fromInterned(vec.child), zcu, task_ref_ip, visited),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (containsTaskHandleImpl(.fromInterned(ft), zcu, task_ref_ip, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const st = ip.loadStructType(base);
+            for (st.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (containsTaskHandleImpl(.fromInterned(ft), zcu, task_ref_ip, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const un = ip.loadUnionType(base);
+            for (un.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (containsTaskHandleImpl(.fromInterned(ft), zcu, task_ref_ip, visited)) break :blk true;
             }
             break :blk false;
         },

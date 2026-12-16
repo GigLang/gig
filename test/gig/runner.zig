@@ -6,7 +6,15 @@
 //!     and any `// EXPECT-STDOUT: <substring>` lines.
 //! - `compile_errors/*.gig`:
 //!     Runs `gig build-obj -fno-emit-bin` (or `gig ast-check` if `// MODE: ast-check`),
-//!     asserts non-zero exit code and that stderr contains every `// EXPECT-ERROR: <substring>`.
+//!     asserts non-zero exit code and that stderr contains every `// EXPECT-ERROR: <substring>`
+//!     and, for every `// EXPECT-ERROR-ANY: <a> | <b> | ...` line, at least one of its alternatives
+//!     (for a hole that has more than one natural diagnostic).
+//! - `memory_safety/*.gig`:
+//!     Programs written so that they misbehave only through a memory-safety hole. The test passes when
+//!     the program is rejected at compile time, or when it runs and terminates normally (exit code 0 or a
+//!     safety panic) without printing `MEMORY-UNSAFE` (or any `// UNSAFE-MARKER: <substring>`). It fails
+//!     when the process is killed by a signal (SIGSEGV, SIGBUS, ...) or prints a marker. `// FLAGS: ...`
+//!     adds build flags (e.g. `-OReleaseFast`).
 //! - `fmt/*.gig`:
 //!     Runs `gig fmt --stdin` twice and asserts idempotency (and optional `// EXPECT-FMT`).
 //! - `zero_zig_compat/*`:
@@ -90,6 +98,8 @@ pub fn main(init: std.process.Init) !void {
             try runCompileErrorTest(arena, io, gig_exe, lib_dir, rel_path, full_path, source)
         else if (mem.startsWith(u8, rel_path, "fmt/"))
             try runFmtTest(arena, io, gig_exe, rel_path, full_path, source)
+        else if (mem.startsWith(u8, rel_path, "memory_safety/"))
+            try runMemorySafetyTest(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source)
         else
             try runBehaviorTest(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source);
 
@@ -183,10 +193,100 @@ fn runCompileErrorTest(
                 });
                 return false;
             }
+        } else if (mem.cutPrefix(u8, trimmed, "// EXPECT-ERROR-ANY:")) |alts_raw| {
+            var found = false;
+            var alts = mem.splitSequence(u8, alts_raw, " | ");
+            while (alts.next()) |alt_raw| {
+                const alt = mem.trim(u8, alt_raw, " \t");
+                if (alt.len > 0 and mem.indexOf(u8, res.stderr, alt) != null) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                std.debug.print("FAIL [compile_error] {s}: stderr contained none of the alternatives:\n  expected one of: {s}\n  actual stderr:\n{s}\n", .{
+                    rel_path, mem.trim(u8, alts_raw, " \t"), res.stderr,
+                });
+                return false;
+            }
         }
     }
 
     std.debug.print("PASS [compile_error] {s}\n", .{rel_path});
+    return true;
+}
+
+/// See the `memory_safety/*.gig` entry at the top of the file.
+fn runMemorySafetyTest(
+    arena: mem.Allocator,
+    io: Io,
+    gig_exe: []const u8,
+    lib_dir: []const u8,
+    tmp_dir_path: []const u8,
+    rel_path: []const u8,
+    full_path: []const u8,
+    source: []const u8,
+) !bool {
+    const sanitized = try arena.dupe(u8, rel_path);
+    mem.replaceScalar(u8, sanitized, '/', '_');
+    const out_bin = try std.fs.path.join(arena, &.{ tmp_dir_path, sanitized });
+    const emit_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{out_bin});
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ gig_exe, "build-exe", "--zig-lib-dir", lib_dir, emit_flag });
+    var markers: std.ArrayList([]const u8) = .empty;
+    try markers.append(arena, "MEMORY-UNSAFE");
+    var lines = mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |line| {
+        const trimmed = mem.trim(u8, line, " \t\r");
+        if (mem.cutPrefix(u8, trimmed, "// FLAGS:")) |flags_raw| {
+            var flags = mem.tokenizeAny(u8, flags_raw, " \t");
+            while (flags.next()) |flag| try argv.append(arena, flag);
+        } else if (mem.cutPrefix(u8, trimmed, "// UNSAFE-MARKER:")) |marker_raw| {
+            const marker = mem.trim(u8, marker_raw, " \t");
+            if (marker.len > 0) try markers.append(arena, marker);
+        }
+    }
+    try argv.append(arena, full_path);
+
+    const build_res = try std.process.run(arena, io, .{
+        .argv = argv.items,
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    if (!termIsZero(build_res.term)) {
+        // Rejecting the program is a valid fix. Show the diagnostic so that a rejection for an unrelated
+        // reason (a renamed declaration, a typo) is visible in the log.
+        const at = mem.indexOf(u8, build_res.stderr, "error:") orelse 0;
+        const rest = build_res.stderr[at..];
+        const first_line = rest[0 .. mem.indexOfScalar(u8, rest, '\n') orelse rest.len];
+        std.debug.print("PASS [memory_safety] {s} (rejected at compile time: {s})\n", .{ rel_path, first_line });
+        return true;
+    }
+
+    const exec_res = try std.process.run(arena, io, .{
+        .argv = &.{out_bin},
+        .stdout_limit = .limited(1024 * 1024),
+        .stderr_limit = .limited(1024 * 1024),
+    });
+    const exit_code: u32 = switch (exec_res.term) {
+        .exited => |code| code,
+        else => {
+            std.debug.print("FAIL [memory_safety] {s}: killed by {any} (a memory error)\nstdout:\n{s}\nstderr:\n{s}\n", .{
+                rel_path, exec_res.term, exec_res.stdout, exec_res.stderr,
+            });
+            return false;
+        },
+    };
+    for (markers.items) |marker| {
+        if (mem.indexOf(u8, exec_res.stdout, marker) != null or mem.indexOf(u8, exec_res.stderr, marker) != null) {
+            std.debug.print("FAIL [memory_safety] {s}: the program reported \"{s}\"\nstdout:\n{s}\nstderr:\n{s}\n", .{
+                rel_path, marker, exec_res.stdout, exec_res.stderr,
+            });
+            return false;
+        }
+    }
+    std.debug.print("PASS [memory_safety] {s} (exit code {d})\n", .{ rel_path, exit_code });
     return true;
 }
 

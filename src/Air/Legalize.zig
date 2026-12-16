@@ -2513,8 +2513,8 @@ fn safeArithmeticBlockPayload(l: *Legalize, orig_inst: Air.Inst.Index, overflow_
     const zcu = pt.zcu;
     const bin_op = l.air_instructions.items(.data)[@backingInt(orig_inst)].bin_op;
 
-    const operand_ty = l.typeOf(bin_op.lhs);
-    assert(l.typeOf(bin_op.rhs).toIntern() == operand_ty.toIntern());
+    const operand_ty = l.typeOf(bin_op.lhs).unwrapGigQual(zcu);
+    assert(l.typeOf(bin_op.rhs).unwrapGigQual(zcu).toIntern() == operand_ty.toIntern());
     const is_vector = operand_ty.zigTypeTag(zcu) == .vector;
 
     const overflow_tuple_ty = try pt.overflowArithmeticTupleType(operand_ty);
@@ -2609,8 +2609,8 @@ fn divCeilBlockPayload(
     const gpa = zcu.gpa;
 
     const bin_op = l.air_instructions.items(.data)[@backingInt(orig_inst)].bin_op;
-    const operand_ty = l.typeOf(bin_op.lhs);
-    assert(l.typeOf(bin_op.rhs).toIntern() == operand_ty.toIntern());
+    const operand_ty = l.typeOf(bin_op.lhs).unwrapGigQual(zcu);
+    assert(l.typeOf(bin_op.rhs).unwrapGigQual(zcu).toIntern() == operand_ty.toIntern());
 
     const scalar_ty = operand_ty.scalarType(zcu);
     const is_vector = operand_ty.zigTypeTag(zcu) == .vector;
@@ -3537,9 +3537,9 @@ fn addBlockBody(l: *Legalize, body: []const Air.Inst.Index) Error!u32 {
 /// Returns `tag` to remind the caller to `continue :inst` the result.
 /// `inline` to propagate the comptime-known `tag` result.
 inline fn replaceInst(l: *Legalize, inst: Air.Inst.Index, comptime tag: Air.Inst.Tag, data: Air.Inst.Data) Air.Inst.Tag {
-    const orig_ty = if (std.debug.runtime_safety) l.typeOfIndex(inst) else {};
+    const orig_ty = if (std.debug.runtime_safety) l.typeOfIndex(inst).unwrapGigQual(l.pt.zcu) else {};
     l.air_instructions.set(@backingInt(inst), .{ .tag = tag, .data = data });
-    if (std.debug.runtime_safety) assert(l.typeOfIndex(inst).toIntern() == orig_ty.toIntern());
+    if (std.debug.runtime_safety) assert(l.typeOfIndex(inst).unwrapGigQual(l.pt.zcu).toIntern() == orig_ty.toIntern());
     return tag;
 }
 

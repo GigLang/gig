@@ -1,0 +1,36 @@
+// EXPECT-STDOUT: guard-page-traps-ok
+const builtin = @import("builtin");
+const std = @import("std");
+const fiber = std.Io.fiber;
+const linux = std.os.linux;
+
+fn touchGuardPageInChild() void {
+    const pid = unsafe blk: {
+        break :blk linux.fork();
+    };
+    if (pid == 0) {
+        const st = fiber.FiberStack.alloc(fiber.page_size) catch @trap();
+        // Write directly to the bottom guard page (`PROT_NONE`) — must fault with SIGSEGV (11)!
+        unsafe {
+            st.base[0] = 0xaa;
+        }
+        unsafe {
+            linux.exit_group(0);
+        }
+    }
+    region r {
+        const status_ref = r.create(u32, 0) catch @trap();
+        const sig = unsafe blk: {
+            _ = linux.wait4(@intCast(pid), @ptrCast(@constCast(status_ref)), 0, null);
+            break :blk status_ref.* & 0x7f;
+        };
+        // SIGSEGV == 11 (or SIGBUS == 7 on some kernels)
+        std.debug.assert(sig == 11 or sig == 7);
+    }
+}
+
+pub fn main() void {
+    if (builtin.os.tag != .linux) return;
+    touchGuardPageInChild();
+    std.debug.writeStdout("guard-page-traps-ok\n");
+}

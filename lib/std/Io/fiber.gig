@@ -15,12 +15,16 @@ pub const page_size: usize = 4096;
 pub const default_stack_size: usize = 64 * 1024;
 
 pub const Context = extern struct {
+    pub const unsafe_init = true;
+
     sp: usize,
     fp: usize,
     pc: usize,
 };
 
 pub const Switch = extern struct {
+    pub const unsafe_init = true;
+
     old: *raw Context,
     new: *raw Context,
 };
@@ -28,6 +32,8 @@ pub const Switch = extern struct {
 /// Guard-page-protected stack allocation (bottom 4 KiB mapped `PROT_NONE`).
 /// Owned as `unique FiberStack` so stacks cannot be double-freed or aliased.
 pub const FiberStack = struct {
+    pub const unsafe_init = true;
+
     base: [*]raw u8,
     total_bytes: usize,
     usable_top: usize,
@@ -43,7 +49,10 @@ pub const FiberStack = struct {
                 break :blk error.OutOfMemory;
             }
             // Mark lowest page inaccessible (`PROT_NONE = 0`) so stack overflow traps deterministically.
-            _ = mprotectPage(raw_addr, page_size, 0);
+            if (mprotectPage(raw_addr, page_size, 0) != 0) {
+                _ = munmapAnon(raw_addr, total);
+                break :blk error.OutOfMemory;
+            }
             const top = (raw_addr + total) & ~@as(usize, 15);
             break :blk .{
                 .base = @ptrFromInt(raw_addr),
@@ -64,7 +73,7 @@ pub const FiberStack = struct {
 
     /// Initializes a `Context` on top of this stack ready to invoke `trampoline`
     /// on the first `contextSwitch` into it.
-    pub fn prepareContext(stack: &FiberStack, entry_pc: usize) Context {
+    pub unsafe fn prepareContext(stack: &FiberStack, entry_pc: usize) Context {
         return .{
             .sp = stack.usable_top - 16,
             .fp = 0,
@@ -173,28 +182,50 @@ pub const ClaimReason = enum(u32) {
 /// event sources (socket readiness, timer, cancellation) race safely via CAS,
 /// while only ONE event can ever claim and resume the continuation.
 pub const ClaimSlot = struct {
-    pub const is_sync = true;
-    pub const is_thread_safe = true;
+    pub const unsafe_init = true;
+    pub unsafe fn unsafeSync() void {}
 
     state: u32,
+    issued: u32,
     fiber_ctx: Context,
     caller_ctx: Context,
     payload: usize,
 
     pub fn init() ClaimSlot {
-        return .{
-            .state = @backingInt(ClaimReason.unclaimed),
-            .fiber_ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
-            .caller_ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
-            .payload = 0,
+        return unsafe blk: {
+            break :blk .{
+                .state = @backingInt(ClaimReason.unclaimed),
+                .issued = 0,
+                .fiber_ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
+                .caller_ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
+                .payload = 0,
+            };
         };
     }
 
-    /// Safe handle constructor borrowing a region- or stack-pinned `ClaimSlot`.
-    pub fn handle(slot: &ClaimSlot) unique Continuation {
+    /// Atomically takes the single `unique Continuation` handle associated with `slot`,
+    /// returning `null` if the handle has already been issued.
+    pub fn takeHandle(slot: &ClaimSlot) ?unique Continuation {
         return unsafe blk: {
-            const res: unique Continuation = .{ .slot = @ptrCast(@constCast(slot)) };
+            const s: *raw ClaimSlot = @ptrCast(@constCast(slot));
+            if (@cmpxchgStrong(u32, &s.issued, 0, 1, .acq_rel, .acquire) != null) {
+                break :blk null;
+            }
+            const res: unique Continuation = .{ .slot = s, ._slot_marker = .{} };
             break :blk move res;
+        };
+    }
+
+    /// Takes the single `unique Continuation` handle for `slot`; panics if called more than once on the same slot.
+    pub fn handle(slot: &ClaimSlot) unique Continuation {
+        return slot.takeHandle() orelse @panic("ClaimSlot.handle: continuation already taken");
+    }
+
+    /// Safe multi-source atomic CAS claim (`ready` vs `timeout` vs `canceled`); returns `true` for the single winner.
+    pub fn tryClaim(slot: &ClaimSlot, reason: ClaimReason) bool {
+        if (reason == .unclaimed) return false;
+        return unsafe blk: {
+            break :blk tryClaimRaw(@ptrCast(@constCast(slot)), reason);
         };
     }
 
@@ -206,6 +237,7 @@ pub const ClaimSlot = struct {
     }
 
     pub unsafe fn tryClaimRaw(slot: *raw ClaimSlot, reason: ClaimReason) bool {
+        if (reason == .unclaimed) return false;
         const expected: u32 = @backingInt(ClaimReason.unclaimed);
         const desired: u32 = @backingInt(reason);
         return @cmpxchgStrong(u32, &slot.state, expected, desired, .acq_rel, .acquire) == null;
@@ -225,10 +257,13 @@ pub const ClaimSlot = struct {
 /// racing events (I/O readiness, timeout, cancellation) only a single winner
 /// claims the suspended fiber.
 pub const Continuation = struct {
+    pub const unsafe_init = true;
+
     slot: *raw ClaimSlot,
+    _slot_marker: [0]&ClaimSlot,
 
     pub unsafe fn fromSlot(slot: *raw ClaimSlot) unique Continuation {
-        return .{ .slot = slot };
+        return .{ .slot = slot, ._slot_marker = .{} };
     }
 
     unsafe fn forgetCont(cont: unique Continuation) void {
@@ -246,18 +281,20 @@ pub const Continuation = struct {
     }
 
     /// Consumes this one-shot continuation, atomically claims it with `reason`,
-    /// stores `payload`, and context-switches into the suspended fiber if claimed.
+    /// stores `payload`, and context-switches into the suspended fiber if a fiber context is parked.
     pub fn resumeWith(cont: unique Continuation, reason: ClaimReason, payload: usize) bool {
         return unsafe blk: {
             const s = cont.slot;
             forgetCont(move cont);
             if (!s.tryClaimRaw(reason)) break :blk false;
             s.payload = payload;
-            const sw: Switch = .{
-                .old = &s.caller_ctx,
-                .new = &s.fiber_ctx,
-            };
-            _ = contextSwitch(@ptrCast(&sw));
+            if (s.fiber_ctx.sp != 0 and s.fiber_ctx.pc != 0) {
+                const sw: Switch = .{
+                    .old = &s.caller_ctx,
+                    .new = &s.fiber_ctx,
+                };
+                _ = contextSwitch(@ptrCast(&sw));
+            }
             break :blk true;
         };
     }
@@ -272,7 +309,7 @@ pub const Continuation = struct {
     pub fn deinit(cont: unique Continuation) void {
         unsafe {
             if (!cont.slot.tryClaimRaw(.canceled)) return;
-            if (cont.slot.fiber_ctx.sp != 0) {
+            if (cont.slot.fiber_ctx.sp != 0 and cont.slot.fiber_ctx.pc != 0) {
                 const sw: Switch = .{
                     .old = &cont.slot.caller_ctx,
                     .new = &cont.slot.fiber_ctx,

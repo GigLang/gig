@@ -1,0 +1,70 @@
+// ALSO: c-backend
+// EXPECT-STDOUT: spawn-completeness-ok
+const std = @import("std");
+
+fn genericAdd(comptime T: type, a: T, b: T) T {
+    std.lang.yieldNow();
+    return a + b;
+}
+
+fn anytypeDouble(x: anytype) @TypeOf(x) {
+    std.lang.yieldNow();
+    return x * 2;
+}
+
+const Multiplier = struct {
+    factor: u32,
+
+    pub fn scale(self: Multiplier, v: u32) u32 {
+        std.lang.yieldNow();
+        return self.factor * v;
+    }
+};
+
+fn trimSlice(bytes: []u8) []u8 {
+    std.lang.yieldNow();
+    return bytes[2..7];
+}
+
+fn takeU16(v: u16) u32 {
+    return @as(u32, v) + 5;
+}
+
+fn neverReturns() noreturn {
+    @panic("neverReturns should be skipped when scope cancels before starting");
+}
+
+fn skipNoreturnOnCancel() !void {
+    scope {
+        _ = spawn neverReturns();
+        return error.SkipIt;
+    }
+}
+
+pub fn main() !void {
+    const big: u64 = 100;
+    const mul: Multiplier = .{ .factor = 6 };
+
+    region r {
+        const text = try r.dupe(u8, "xxhello!!");
+        scope {
+            const t_gen = spawn genericAdd(u32, 14, 28);
+            const t_any = spawn anytypeDouble(@as(u64, 21));
+            const t_meth = spawn mul.scale(7);
+            const t_slice = spawn trimSlice(text);
+            const t_cast = spawn takeU16(@intCast(big));
+
+            std.debug.assert((join t_gen) == 42);
+            std.debug.assert((join t_any) == 42);
+            std.debug.assert((join t_meth) == 42);
+            std.debug.assert(std.mem.eql(u8, join t_slice, "hello"));
+            std.debug.assert((join t_cast) == 105);
+        }
+    }
+
+    skipNoreturnOnCancel() catch |err| {
+        std.debug.assert(err == error.SkipIt);
+    };
+
+    std.debug.writeStdout("spawn-completeness-ok\n");
+}

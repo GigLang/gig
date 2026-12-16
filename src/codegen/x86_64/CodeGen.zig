@@ -182776,8 +182776,9 @@ fn unalignedSize(cg: *CodeGen, ty: Type) u64 {
     };
 }
 
-fn nonBoolScalarBitSize(cg: *CodeGen, ty: Type) u32 {
+fn nonBoolScalarBitSize(cg: *CodeGen, raw_ty: Type) u32 {
     const zcu = cg.pt.zcu;
+    const ty = raw_ty.unwrapGigQual(zcu);
     return switch (zcu.intern_pool.indexToKey(ty.toIntern())) {
         .vector_type => |vector_type| switch (vector_type.child) {
             .bool_type => vector_type.len,
@@ -182790,7 +182791,7 @@ fn nonBoolScalarBitSize(cg: *CodeGen, ty: Type) u32 {
 fn intInfo(cg: *CodeGen, ty: Type) ?std.lang.Type.Int {
     const zcu = cg.pt.zcu;
     const ip = &zcu.intern_pool;
-    var ty_index = ty.ip_index;
+    var ty_index = ip.unwrapGigQual(ty.ip_index);
     while (true) switch (ip.indexToKey(ty_index)) {
         .int_type => |int_type| return int_type,
         .ptr_type => |ptr_type| return switch (ptr_type.flags.size) {
@@ -182859,7 +182860,8 @@ fn intInfo(cg: *CodeGen, ty: Type) ?std.lang.Type.Int {
     };
 }
 
-fn floatBits(cg: *CodeGen, ty: Type) ?u16 {
+fn floatBits(cg: *CodeGen, raw_ty: Type) ?u16 {
+    const ty = raw_ty.unwrapGigQual(cg.pt.zcu);
     return if (ty.isRuntimeFloat()) ty.floatBits(cg.target) else null;
 }
 

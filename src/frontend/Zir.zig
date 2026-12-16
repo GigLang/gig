@@ -2233,23 +2233,23 @@ pub const Inst = struct {
         /// `operand` is payload index to `GigUnsafeBlock` (trailing: `body_len` instructions).
         gig_unsafe_block,
         /// `region name { ... }` entry marker producing a `RegionHandle`.
-        /// `small` is `region_id: u16`. `operand` is payload index to `GigRegionBegin`.
+        /// `operand` is payload index to `GigRegionBegin`.
         gig_region_begin,
         /// `region name { ... }` exit marker (emitted via LIFO defer on every exit path).
-        /// `small` is `region_id: u16`. `operand` is `src_node: Ast.Node.Offset`.
+        /// `operand` is payload index to `UnNode` (`operand` = `gig_region_begin` ref).
         gig_region_end,
-        /// `scope { ... }` / `scope(io) { ... }` entry marker.
-        /// `small` is `scope_id: u16`. `operand` is payload index to `UnNode` (optional io ref or `.none`).
+        /// `scope { ... }` / `scope(io) { ... }` entry marker producing the scope handle ref.
+        /// `operand` is payload index to `UnNode` (optional io ref or `.none`).
         gig_scope_begin,
-        /// `scope { ... }` exit barrier (cancels unjoined children and drains all tasks).
-        /// `small` is `scope_id: u16`. `operand` is `src_node: Ast.Node.Offset`.
+        /// `scope { ... }` exit barrier (drains all tasks).
+        /// `operand` is payload index to `UnNode` (`operand` = `gig_scope_begin` ref).
         gig_scope_end,
-        /// `scope { ... }` error-exit marker (emitted via an errdefer): requests cancellation of the
-        /// scope's unfinished children before `gig_scope_end` drains them.
-        /// `small` is `scope_id: u16`. `operand` is `src_node: Ast.Node.Offset`.
+        /// `scope { ... }` early-exit marker: requests cancellation of the scope's unfinished children
+        /// before `gig_scope_end` drains them.
+        /// `operand` is payload index to `UnNode` (`operand` = `gig_scope_begin` ref).
         gig_scope_cancel,
         /// `spawn callee(args...)` structured concurrency task launch.
-        /// `small` is `scope_id: u16`. `operand` is payload index to `GigSpawn`.
+        /// `operand` is payload index to `BinNode` (`lhs` = `gig_scope_begin` ref, `rhs` = spawn call ref).
         gig_spawn,
         /// `join task` structured concurrency task join.
         /// `operand` is payload index to `UnNode`.
@@ -3177,12 +3177,13 @@ pub const Inst = struct {
         pub const Flags = packed struct {
             /// std.lang.CallModifier in packed form
             pub const PackedModifier = u3;
-            pub const PackedArgsLen = u27;
+            pub const PackedArgsLen = u26;
 
             packed_modifier: PackedModifier,
             ensure_result_used: bool = false,
             pop_error_return_trace: bool,
             args_len: PackedArgsLen,
+            is_gig_spawn: bool = false,
 
             comptime {
                 if (@sizeOf(Flags) != 4 or @bitSizeOf(Flags) != 32)
@@ -3346,13 +3347,6 @@ pub const Inst = struct {
     pub const GigRegionBegin = struct {
         node: Ast.Node.Offset,
         name: NullTerminatedString,
-    };
-
-    /// Trailing: `args_len` ZIR `Inst.Ref`s.
-    pub const GigSpawn = struct {
-        node: Ast.Node.Offset,
-        callee: Ref,
-        args_len: u32,
     };
 
     pub const ElemPtrImm = struct {

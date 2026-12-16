@@ -12,7 +12,7 @@
 //!   - `gig_scope_end`    -> no-op (stripped after verification); the runtime calls that create, cancel and
 //!                           drain the scope's `std.lang.Scope` are ordinary calls emitted by Sema
 //!   - `gig_spawn`        -> its value is the task handle returned by the preceding `Scope.spawnTask` call
-//!   - `gig_join`         -> (no longer emitted: `join` calls the handle's `join` method)
+//!   - `gig_join`         -> zero-cost forwarding of the preceding `TaskWith.join` call result
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

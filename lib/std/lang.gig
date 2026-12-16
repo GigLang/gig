@@ -1432,12 +1432,17 @@ pub const Region = struct {
     const chunk_bytes: usize = 64 * 1024;
 
     /// A region whose first chunk is a fresh mapping.
-    pub fn init(id: u32) Region {
-        return unsafe blk: {
-            const addr = mmapAnon(chunk_bytes);
-            if (addr == 0 or addr >= @as(usize, @bitCast(@as(isize, -4096)))) @trap();
-            break :blk start(@ptrFromInt(addr), chunk_bytes, id, true);
-        };
+    pub unsafe fn init(id: u32) Region {
+        const addr = mmapAnon(chunk_bytes);
+        if (addr == 0 or addr >= @as(usize, @bitCast(@as(isize, -4096)))) @trap();
+        return start(@ptrFromInt(addr), chunk_bytes, id, true);
+    }
+
+    /// Fallible region constructor returning `error.OutOfMemory` instead of trapping on `mmap` failure.
+    pub unsafe fn tryInit(id: u32) Error!Region {
+        const addr = mmapAnon(chunk_bytes);
+        if (addr == 0 or addr >= @as(usize, @bitCast(@as(isize, -4096)))) return error.OutOfMemory;
+        return start(@ptrFromInt(addr), chunk_bytes, id, true);
     }
 
     /// A region whose first chunk is `buf[0..len]`, memory the caller owns (16-byte aligned, at least 128
@@ -1461,15 +1466,13 @@ pub const Region = struct {
     }
 
     /// Releases every chunk: the region and everything allocated from it is gone.
-    pub fn deinit(self: Region) void {
-        unsafe {
-            const state = self.state;
-            const first_base = @intFromPtr(state);
-            const first_len = state.first_len;
-            const first_is_mapping = state.first_is_mapping;
-            freeChunks(state.chunks);
-            if (first_is_mapping) _ = munmapAnon(first_base, first_len);
-        }
+    pub unsafe fn deinit(self: Region) void {
+        const state = self.state;
+        const first_base = @intFromPtr(state);
+        const first_len = state.first_len;
+        const first_is_mapping = state.first_is_mapping;
+        freeChunks(state.chunks);
+        if (first_is_mapping) _ = munmapAnon(first_base, first_len);
     }
 
     unsafe fn freeChunks(chunk_or_null: ?*raw Chunk) void {
@@ -1524,7 +1527,7 @@ pub const Region = struct {
         };
     }
 
-    pub fn create(self: Region, comptime T: type, val: T) region(self) Error!&T {
+    pub fn create(self: Region, comptime T: type, val: T) region(self, val) Error!&T {
         return unsafe blk: {
             const bytes = try bump(self, @sizeOf(T), @alignOf(T));
             const dst: *raw T = @ptrCast(@alignCast(bytes));
@@ -1593,9 +1596,13 @@ pub const Region = struct {
     }
 };
 
+const runtime_slot_addr: usize linksection(".data.gig_runtime") = 0;
+
 /// Header that starts every task block of a `scope` (see `Scope.spawnTask`). Blocks are page mappings that
 /// also hold the task's arguments and result.
 pub const TaskHeader = struct {
+    pub const unsafe_init = true;
+
     /// Next task spawned in the same scope, oldest first.
     next: ?*raw TaskHeader,
     owner: *raw Scope,
@@ -1605,25 +1612,32 @@ pub const TaskHeader = struct {
     skippable: bool,
     map_base: usize,
     map_len: usize,
-    /// The task's fiber stack, mapped when the task first starts (0 until then; unused for thread tasks).
+    /// The task's fiber or overflow-thread stack, mapped when started (0 when unused or using a pooled slot).
     stack_base: usize,
     stack_len: usize,
-    /// For a task that runs on an OS thread: which thread slot, and the word the kernel clears when the thread
-    /// has exited (`Scope.no_thread` and 0 for a fiber task).
+    /// For a task that runs on an OS thread: which thread slot (`0..255`), `Scope.overflow_thread` for dynamic
+    /// overflow threads (>256 active threads), or `Scope.no_thread` for a fiber task.
     thread_slot: u32,
     tid_word: u32,
+    /// Innermost cooperative `Scope` currently active on this task's fiber (so `yieldNow` steps child fibers).
+    active_coop_scope: ?*raw Scope,
+    /// Overflow thread list link + running-task cell when `thread_slot == Scope.overflow_thread`.
+    ov_next: ?*raw TaskHeader,
+    ov_current: ?*raw TaskHeader,
     /// Where a fiber task continues when it is resumed.
     ctx: std.Io.fiber.Context,
     /// Runs the task's function to completion and stores its result.
     run: &fn (*raw TaskHeader) void,
     /// Drops an unjoined task's result if it ran to completion (`state == 2`).
     drop_result: &fn (*raw TaskHeader) void,
-    /// Where the result lives inside the block.
-    result: *raw anyopaque,
+    /// Address of `result` inside `Block(Args, R)`.
+    result_addr: usize,
 };
 
 /// A pointer to a task block. It is `unique` so that a `Task` handle is affine: joining consumes it.
 pub const TaskRef = struct {
+    pub const unsafe_init = true;
+
     task: *raw TaskHeader,
 };
 
@@ -1639,29 +1653,41 @@ pub fn Task(comptime R: type) type {
 pub fn TaskWith(comptime R: type, comptime must_join: bool) type {
     return struct {
         pub const must_consume = must_join;
+        pub const unsafe_init = true;
 
         header: unique TaskRef,
+        _scope_marker: [0]&Scope,
 
         /// Waits for the task (running it, or letting its siblings run while it is suspended, or blocking
         /// until its thread is done), then hands out its result and releases the block.
-        pub fn @"join"(self: unique @This()) R {
-            return unsafe blk: {
+        pub unsafe fn @"join"(self: unique @This()) R {
+            if (comptime R == noreturn) {
                 const task = self.header.task;
                 std.mem.forget(move self);
                 Scope.joinLoop(task.owner, task);
-                const result_ptr: *raw R = @ptrCast(@alignCast(task.result));
-                const result = result_ptr.*;
-                task.state = 4;
                 Scope.unlink(task.owner, task);
                 Scope.release(task);
-                break :blk result;
+                @trap();
+            }
+            const task = self.header.task;
+            std.mem.forget(move self);
+            Scope.joinLoop(task.owner, task);
+            const result: R = if (comptime @sizeOf(R) == 0)
+                @as(R, undefined)
+            else rblk: {
+                const result_ptr: *raw const R = @ptrFromInt(task.result_addr);
+                break :rblk result_ptr.*;
             };
+            task.state = 4;
+            Scope.unlink(task.owner, task);
+            Scope.release(task);
+            return result;
         }
     };
 }
 
 /// Suspends the running task and lets its scope run other tasks; it continues later. For a task running on its
-/// own thread this is a scheduler hint. Outside a task it is a no-op, so library code can call it freely.
+/// own thread this is a scheduler hint. On a flow driving a cooperative scope it steps queued child fibers.
 pub fn yieldNow() void {
     Scope.suspendCurrent();
 }
@@ -1677,23 +1703,18 @@ pub fn checkCancel() Canceled!void {
 }
 
 /// Runtime of one `scope { ... }` block: the list of its not yet joined tasks and the scheduler that runs them.
-///
-/// A scope runs its tasks in one of two ways. By default it is cooperative and single-threaded: `spawn` only
-/// queues a task; a task starts, on a stack of its own, when the parent `join`s it or when the scope is left,
-/// and runs until it finishes or calls `yieldNow`, whereupon the scope runs its other tasks (oldest first)
-/// until the awaited task is done. A scope opened with a threaded backend (`scope(io)` where `io` comes from
-/// `std.Io.Threaded`) starts every task on an OS thread right away, and `join` blocks until its thread is done.
-///
-/// On a normal exit every remaining task runs to completion. On an error exit the scope is canceled first:
-/// tasks that never started and own nothing needing cleanup are skipped, and the others see
-/// `error.Canceled` at their next `checkCancel` (also when it is a scope enclosing their own that was
-/// canceled). Either way no task outlives the scope.
 pub const Scope = struct {
+    pub const unsafe_init = true;
+
     head: ?*raw TaskHeader,
     last: ?*raw TaskHeader,
     canceled: bool,
     /// Whether tasks run on OS threads instead of as fibers.
     parallel: bool,
+    /// Cooperative scheduler bookkeeping so `yieldNow()` on the parent flow steps runnable child fibers.
+    registered_coop: bool,
+    in_driver: bool,
+    prev_coop: ?*raw Scope,
     /// Optional `std.Io` backend state attached via `scope(io)` so external `io.requestCancel()` cascades into this scope.
     io_state: ?*raw std.Io.BackendState,
     /// The task whose code created this scope (null on the main flow): cancellation reaches through it.
@@ -1705,42 +1726,42 @@ pub const Scope = struct {
     const page: usize = 4096;
     const stack_bytes: usize = 1024 * 1024;
     const no_thread: u32 = 0xffff_ffff;
+    const overflow_thread: u32 = 0xffff_fffe;
 
-    pub fn init() Scope {
-        return unsafe blk: {
-            const enclosing = currentTask();
-            break :blk .{
-                .head = null,
-                .last = null,
-                .canceled = false,
-                // Tasks started from a thread task are thread tasks too: fibers belong to the main thread.
-                .parallel = if (enclosing) |t| t.thread_slot != no_thread else false,
-                .io_state = null,
-                .enclosing = enclosing,
-                .driver = .{ .sp = 0, .fp = 0, .pc = 0 },
-            };
+    pub unsafe fn init() Scope {
+        const enclosing = currentTaskIfInit();
+        return .{
+            .head = null,
+            .last = null,
+            .canceled = false,
+            // Tasks started from a thread task are thread tasks too: fibers belong to the main thread.
+            .parallel = if (enclosing) |t| t.thread_slot != no_thread else false,
+            .registered_coop = false,
+            .in_driver = false,
+            .prev_coop = null,
+            .io_state = null,
+            .enclosing = enclosing,
+            .driver = .{ .sp = 0, .fp = 0, .pc = 0 },
         };
     }
 
     /// `scope(io) { ... }`: like `init`, but a threaded backend (`std.Io.Threaded`) makes the tasks run in
     /// parallel, and external cancellation on `io` cascades into the scope.
-    pub fn initIo(io: anytype) Scope {
-        return unsafe blk: {
-            const enclosing = currentTask();
-            const io_state: ?*raw std.Io.BackendState = if (@TypeOf(io) == std.Io and io.userdata != 0)
-                @ptrFromInt(io.userdata)
-            else
-                null;
-            const requested = if (io_state) |st| @atomicLoad(u32, &st.parallel, .acquire) != 0 else false;
-            break :blk .{
-                .head = null,
-                .last = null,
-                .canceled = false,
-                .parallel = requested or (if (enclosing) |t| t.thread_slot != no_thread else false),
-                .io_state = io_state,
-                .enclosing = enclosing,
-                .driver = .{ .sp = 0, .fp = 0, .pc = 0 },
-            };
+    pub unsafe fn initIo(io: std.Io) Scope {
+        const enclosing = currentTaskIfInit();
+        const io_state: ?*raw std.Io.BackendState = if (io.userdata) |p| @ptrCast(@alignCast(p)) else null;
+        const requested = if (io_state) |st| @atomicLoad(u32, &st.parallel, .acquire) != 0 else false;
+        return .{
+            .head = null,
+            .last = null,
+            .canceled = false,
+            .parallel = requested or (if (enclosing) |t| t.thread_slot != no_thread else false),
+            .registered_coop = false,
+            .in_driver = false,
+            .prev_coop = null,
+            .io_state = io_state,
+            .enclosing = enclosing,
+            .driver = .{ .sp = 0, .fp = 0, .pc = 0 },
         };
     }
 
@@ -1754,6 +1775,32 @@ pub const Scope = struct {
         return false;
     }
 
+    unsafe fn coopScopeSlot() *raw ?*raw Scope {
+        const sl = slot();
+        if (currentCell(sl).*) |t| {
+            return &t.active_coop_scope;
+        }
+        return &sl.main_coop_scope;
+    }
+
+    unsafe fn ensureCoopRegistered(self: *raw Scope) void {
+        if (self.registered_coop) return;
+        const top = coopScopeSlot();
+        self.prev_coop = top.*;
+        top.* = self;
+        self.registered_coop = true;
+    }
+
+    unsafe fn unregisterCoop(self: *raw Scope) void {
+        if (!self.registered_coop) return;
+        const top = coopScopeSlot();
+        if (top.* == self) {
+            top.* = self.prev_coop;
+        }
+        self.prev_coop = null;
+        self.registered_coop = false;
+    }
+
     /// Requests cancellation: pending skippable tasks will not be started, running ones see it at their
     /// next `checkCancel`.
     pub unsafe fn cancel(self: *raw Scope) void {
@@ -1764,10 +1811,14 @@ pub const Scope = struct {
     pub unsafe fn drain(self: *raw Scope) void {
         if (self.parallel) {
             waitAllThreads(self.head);
+            // Any task that fell back to cooperative mode on thread-creation pressure runs here before release.
+            if (scopeCanceled(self)) skipPending(self.head);
+            runRounds(self);
         } else {
             if (scopeCanceled(self)) skipPending(self.head);
             runRounds(self);
         }
+        unregisterCoop(self);
         releaseAll(self);
     }
 
@@ -1798,10 +1849,13 @@ pub const Scope = struct {
                 .stack_len = 0,
                 .thread_slot = no_thread,
                 .tid_word = 0,
+                .active_coop_scope = null,
+                .ov_next = null,
+                .ov_current = null,
                 .ctx = .{ .sp = 0, .fp = 0, .pc = 0 },
                 .run = &Runner(f, B, must_join).run,
                 .drop_result = &Runner(f, B, must_join).dropResult,
-                .result = &task_block.result,
+                .result_addr = @intFromPtr(&task_block.result),
             };
             task_block.args = move args;
             if (self.last) |prev_last| {
@@ -1810,54 +1864,90 @@ pub const Scope = struct {
                 self.head = &task_block.header;
             }
             self.last = &task_block.header;
-            if (self.parallel) startThread(&task_block.header);
-            break :blk .{ .header = .{ .task = &task_block.header } };
+            if (self.parallel) {
+                if (!startThread(&task_block.header)) {
+                    ensureCoopRegistered(self);
+                }
+            } else {
+                ensureCoopRegistered(self);
+            }
+            break :blk .{ .header = .{ .task = &task_block.header }, ._scope_marker = .{} };
         };
     }
 
     // ---- the process-wide "which task is running" slot -------------------------------------------------
     //
-    // Gig has no mutable globals, so this lives in one page that is mapped, once, at a fixed address that
-    // nothing else should occupy. It records the running task of the main thread (`main_current`) and of
-    // each task thread (`current[i]`, thread slot `i`), and which thread slots are in use.
+    // Allocated lazily at an OS-chosen ASLR address and cached in `runtime_slot_addr` (`.data.gig_runtime`),
+    // so `checkCancel` / `isCanceled` / `yieldNow` do zero syscalls and never touch a fixed virtual address.
 
-    const slot_addr: usize = 0x6f60_0000_0000;
-    const slot_magic: u64 = 0x4749_4753_4c4f_5421;
     const thread_slots: usize = 256;
     const thread_span: usize = 1024 * 1024; // per thread: a guard page and its stack
+    const tls_reserve: usize = 512; // per-thread zeroed TLS/TCB area at top of stack (`CLONE_SETTLS`)
 
     const Slot = struct {
-        magic: u64,
         main_current: ?*raw TaskHeader,
-        /// Start of the address range that holds all thread stacks (0 until the first thread is started).
+        main_coop_scope: ?*raw Scope,
+        /// Start of the address range that holds the first 256 thread stacks (0 until the first thread starts).
         thread_base: usize,
         used: [4]u64,
         current: [256]?*raw TaskHeader,
+        /// Spinlock + linked list of dynamically mapped overflow threads when >256 threads run concurrently.
+        overflow_lock: u32,
+        overflow_head: ?*raw TaskHeader,
     };
 
+    unsafe fn slotAddrPtr() *raw usize {
+        return @ptrFromInt(@intFromPtr(&runtime_slot_addr));
+    }
+
+    unsafe fn slotIfInitialized() ?*raw Slot {
+        const addr = @atomicLoad(usize, slotAddrPtr(), .acquire);
+        if (addr == 0) return null;
+        return @ptrFromInt(addr);
+    }
+
     unsafe fn slot() *raw Slot {
-        const result = mmapRaw(slot_addr, page, 3, 0x100022); // PRIVATE | ANONYMOUS | FIXED_NOREPLACE
-        const ptr: *raw Slot = @ptrFromInt(slot_addr);
-        if (result == slot_addr) {
-            ptr.magic = slot_magic;
-            ptr.main_current = null;
-            ptr.thread_base = 0;
-        } else if (result != @as(usize, @bitCast(@as(isize, -17))) or ptr.magic != slot_magic) {
-            // Not "already ours": the address is taken by something else, or the kernel ignores
-            // MAP_FIXED_NOREPLACE.
-            @trap();
+        if (slotIfInitialized()) |s| return s;
+        const len = Region.alignForward(@sizeOf(Slot), page);
+        const addr = mmapRaw(0, len, 3, 0x22); // OS-chosen ASLR address, PRIVATE | ANONYMOUS
+        if (addr == 0 or addr >= @as(usize, @bitCast(@as(isize, -4096)))) @trap();
+        if (@cmpxchgStrong(usize, slotAddrPtr(), 0, addr, .acq_rel, .acquire)) |winner| {
+            _ = fiber.munmapAnon(addr, len);
+            return @ptrFromInt(winner);
         }
-        return ptr;
+        return @ptrFromInt(addr);
+    }
+
+    unsafe fn lockOverflow(sl: *raw Slot) void {
+        if (@cmpxchgStrong(u32, &sl.overflow_lock, 0, 1, .acquire, .monotonic) == null) return;
+        _ = schedYield();
+        tail return lockOverflow(sl);
+    }
+
+    unsafe fn unlockOverflow(sl: *raw Slot) void {
+        @atomicStore(u32, &sl.overflow_lock, 0, .release);
+    }
+
+    unsafe fn findOverflowCell(node: ?*raw TaskHeader, sp: usize) ?*raw ?*raw TaskHeader {
+        const t = node orelse return null;
+        if (sp >= t.stack_base and sp < t.stack_base + t.stack_len) {
+            return &t.ov_current;
+        }
+        tail return findOverflowCell(t.ov_next, sp);
     }
 
     /// The cell that records the running task of the calling thread.
     unsafe fn currentCell(sl: *raw Slot) *raw ?*raw TaskHeader {
+        const sp = stackPointer();
         const base = @atomicLoad(usize, &sl.thread_base, .acquire);
-        if (base != 0) {
-            const sp = stackPointer();
-            if (sp >= base and sp < base + thread_slots * thread_span) {
-                return &sl.current[(sp - base) / thread_span];
-            }
+        if (base != 0 and sp >= base and sp < base + thread_slots * thread_span) {
+            return &sl.current[(sp - base) / thread_span];
+        }
+        if (@atomicLoad(?*raw TaskHeader, &sl.overflow_head, .acquire) != null) {
+            lockOverflow(sl);
+            const found = findOverflowCell(sl.overflow_head, sp);
+            unlockOverflow(sl);
+            if (found) |cell| return cell;
         }
         return &sl.main_current;
     }
@@ -1876,6 +1966,11 @@ pub const Scope = struct {
         @trap();
     }
 
+    unsafe fn currentTaskIfInit() ?*raw TaskHeader {
+        const sl = slotIfInitialized() orelse return null;
+        return currentCell(sl).*;
+    }
+
     unsafe fn currentTask() ?*raw TaskHeader {
         return currentCell(slot()).*;
     }
@@ -1884,19 +1979,45 @@ pub const Scope = struct {
 
     fn suspendCurrent() void {
         unsafe {
-            const task = currentTask() orelse return;
-            if (task.thread_slot != no_thread) {
-                _ = schedYield();
+            const sl = slotIfInitialized() orelse return;
+            const cell = currentCell(sl);
+            if (cell.*) |task| {
+                if (task.thread_slot != no_thread) {
+                    _ = schedYield();
+                    return;
+                }
+                if (task.active_coop_scope) |inner_sc| {
+                    if (!inner_sc.in_driver and anyUnfinished(inner_sc.head)) {
+                        resumeRound(inner_sc, inner_sc.head);
+                    }
+                }
+                const sw: fiber.Switch = .{ .old = &task.ctx, .new = &task.owner.driver };
+                _ = fiber.contextSwitch(@ptrCast(&sw));
                 return;
             }
-            const sw: fiber.Switch = .{ .old = &task.ctx, .new = &task.owner.driver };
-            _ = fiber.contextSwitch(@ptrCast(&sw));
+            if (sl.main_coop_scope) |main_sc| {
+                if (!main_sc.in_driver and anyUnfinished(main_sc.head)) {
+                    resumeRound(main_sc, main_sc.head);
+                }
+            }
         }
+    }
+
+    /// Yields the enclosing task directly to its parent scope's driver (used by `joinLoop` and `runRounds`
+    /// after already stepping `self`'s own children so nested scopes yield outward instead of looping inward).
+    unsafe fn suspendToOwner() void {
+        const task = currentTaskIfInit() orelse return;
+        if (task.thread_slot != no_thread) {
+            _ = schedYield();
+            return;
+        }
+        const sw: fiber.Switch = .{ .old = &task.ctx, .new = &task.owner.driver };
+        _ = fiber.contextSwitch(@ptrCast(&sw));
     }
 
     fn isCanceled() bool {
         return unsafe blk: {
-            const task = currentTask() orelse break :blk false;
+            const task = currentTaskIfInit() orelse break :blk false;
             break :blk taskCanceled(task);
         };
     }
@@ -1913,18 +2034,24 @@ pub const Scope = struct {
     unsafe fn resumeTask(self: *raw Scope, task: *raw TaskHeader) void {
         const cell = currentCell(slot());
         const previous = cell.*;
+        const prev_in_driver = self.in_driver;
+        self.in_driver = true;
         if (task.state == 0) startTask(task);
         cell.* = task;
         const sw: fiber.Switch = .{ .old = &self.driver, .new = &task.ctx };
         _ = fiber.contextSwitch(@ptrCast(&sw));
         cell.* = previous;
+        self.in_driver = prev_in_driver;
     }
 
     unsafe fn startTask(task: *raw TaskHeader) void {
         const total = stack_bytes + page;
         const base = fiber.mmapAnon(total);
         if (base == 0 or base >= @as(usize, @bitCast(@as(isize, -4096)))) @trap();
-        _ = fiber.mprotectPage(base, page, 0); // bottom guard page: a stack overflow traps
+        if (fiber.mprotectPage(base, page, 0) != 0) {
+            _ = fiber.munmapAnon(base, total);
+            @trap();
+        }
         const top = (base + total) & ~@as(usize, 15);
         task.stack_base = base;
         task.stack_len = total;
@@ -1976,65 +2103,166 @@ pub const Scope = struct {
         if (target.state >= 2) return;
         resumeOthers(self, self.head, target);
         // Waiting inside a task must not hold up that task's own scope: let it run other tasks meanwhile.
-        suspendCurrent();
+        suspendToOwner();
         tail return joinLoop(self, target);
     }
 
     unsafe fn resumeOthers(self: *raw Scope, node: ?*raw TaskHeader, target: *raw TaskHeader) void {
         const task = node orelse return;
         const next = task.next;
-        if (task != target and task.state < 2) resumeTask(self, task);
+        if (task != target and task.thread_slot == no_thread and task.state < 2) resumeTask(self, task);
         tail return resumeOthers(self, next, target);
     }
 
     unsafe fn skipPending(node: ?*raw TaskHeader) void {
         const task = node orelse return;
-        if (task.state == 0 and task.skippable) task.state = 3;
+        if (task.thread_slot == no_thread and task.state == 0 and task.skippable) task.state = 3;
         tail return skipPending(task.next);
     }
 
     unsafe fn runRounds(self: *raw Scope) void {
         if (!anyUnfinished(self.head)) return;
         resumeRound(self, self.head);
-        suspendCurrent();
+        suspendToOwner();
         tail return runRounds(self);
     }
 
     unsafe fn anyUnfinished(node: ?*raw TaskHeader) bool {
         const task = node orelse return false;
-        if (task.state < 2) return true;
+        if (task.thread_slot == no_thread and task.state < 2) return true;
         tail return anyUnfinished(task.next);
     }
 
     unsafe fn resumeRound(self: *raw Scope, node: ?*raw TaskHeader) void {
         const task = node orelse return;
         const next = task.next;
-        if (task.state < 2) resumeTask(self, task);
+        if (task.thread_slot == no_thread and task.state < 2) resumeTask(self, task);
         tail return resumeRound(self, next);
     }
 
     // ---- thread tasks ----------------------------------------------------------------------------------
 
-    /// Starts `task` on a new OS thread: its stack is a slot in one reserved address range, so that "which
-    /// task runs on this thread" can be answered from the stack pointer alone.
-    unsafe fn startThread(task: *raw TaskHeader) void {
+    unsafe fn zeroWords(ptr: [*]raw usize, idx: usize, count: usize) void {
+        if (idx >= count) return;
+        ptr[idx] = 0;
+        tail return zeroWords(ptr, idx + 1, count);
+    }
+
+    /// Initializes a clean, isolated per-thread TLS/TCB area in the top `tls_reserve` bytes of `stack_high`
+    /// so `CLONE_SETTLS` never aliases the parent thread's TLS.
+    unsafe fn prepareThreadTls(stack_high: usize) struct { sp_top: usize, tls_ptr: usize } {
+        const tls_low = (stack_high - tls_reserve) & ~@as(usize, 63);
+        const words: [*]raw usize = @ptrFromInt(tls_low);
+        zeroWords(words, 0, tls_reserve / @sizeOf(usize));
+        if (builtin.cpu.arch == .x86_64) {
+            // x86_64 Variant II: `%fs:0` self-pointer sits at `tls_low + 256`, leaving 256 zeroed bytes below
+            // for negative TLS offsets and 256 zeroed bytes at/above for TCB fields (stack_guard, dtv, etc.).
+            const tcb_addr = tls_low + 256;
+            const tcb_self: *raw usize = @ptrFromInt(tcb_addr);
+            tcb_self.* = tcb_addr;
+            return .{ .sp_top = tls_low, .tls_ptr = tcb_addr };
+        }
+        // aarch64 Variant I: `tpidr_el0` points to DTV + 16-byte TCB header followed by zeroed static TLS.
+        return .{ .sp_top = tls_low, .tls_ptr = tls_low };
+    }
+
+    /// Starts `task` on a new OS thread (using one of 256 pooled stack slots, or a dynamically mapped overflow
+    /// stack when >256 threads run simultaneously). Returns `false` if OS resources (`mmap`/`clone`) are
+    /// exhausted so the scope can fall back to cooperative execution instead of crashing with `@trap()`.
+    unsafe fn startThread(task: *raw TaskHeader) bool {
         const sl = slot();
-        const base = threadRange(sl);
-        const index = claimSlot(sl, 0);
-        const stack_low = base + index * thread_span;
-        _ = fiber.mprotectPage(stack_low + page, thread_span - page, 3); // keep the lowest page as a guard
-        const sp = ((stack_low + thread_span) & ~@as(usize, 15)) - 16;
+        const maybe_base = threadRange(sl);
+        const maybe_index = if (maybe_base != 0) claimSlot(sl, 0) else null;
+
+        if (maybe_index) |index| {
+            const stack_low = maybe_base + index * thread_span;
+            if (fiber.mprotectPage(stack_low + page, thread_span - page, 3) != 0) {
+                freeSlot(sl, index);
+                return false;
+            }
+            const tls_info = prepareThreadTls(stack_low + thread_span);
+            const sp = (tls_info.sp_top & ~@as(usize, 15)) - 16;
+            const frame: [*]raw usize = @ptrFromInt(sp);
+            frame[0] = @intFromPtr(&threadMain);
+            frame[1] = @intFromPtr(task);
+            task.thread_slot = @intCast(index);
+            task.state = 1;
+            task.tid_word = 1;
+            sl.current[index] = task;
+            // CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | SETTLS | CHILD_SETTID | CHILD_CLEARTID
+            const flags: usize = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x0008_0000 | 0x0100_0000 | 0x0020_0000;
+            const tid = cloneThread(flags, sp, &task.tid_word, tls_info.tls_ptr);
+            if (tid < 0) {
+                sl.current[index] = null;
+                _ = mmapRaw(stack_low, thread_span, 0, 0x4032);
+                freeSlot(sl, index);
+                task.thread_slot = no_thread;
+                task.state = 0;
+                task.tid_word = 0;
+                return false;
+            }
+            return true;
+        }
+
+        // >256 simultaneous threads (or address-range reservation unavailable): map an independent guarded stack.
+        const stack_low = mmapRaw(0, thread_span, 0, 0x4022); // PROT_NONE; PRIVATE | ANONYMOUS | NORESERVE
+        if (stack_low == 0 or stack_low >= @as(usize, @bitCast(@as(isize, -4096)))) {
+            return false;
+        }
+        if (fiber.mprotectPage(stack_low + page, thread_span - page, 3) != 0) {
+            _ = fiber.munmapAnon(stack_low, thread_span);
+            return false;
+        }
+        const tls_info = prepareThreadTls(stack_low + thread_span);
+        const sp = (tls_info.sp_top & ~@as(usize, 15)) - 16;
         const frame: [*]raw usize = @ptrFromInt(sp);
         frame[0] = @intFromPtr(&threadMain);
         frame[1] = @intFromPtr(task);
-        task.thread_slot = @intCast(index);
+        task.stack_base = stack_low;
+        task.stack_len = thread_span;
+        task.thread_slot = overflow_thread;
         task.state = 1;
         task.tid_word = 1;
-        sl.current[index] = task;
-        // CLONE_VM | FS | FILES | SIGHAND | THREAD | SYSVSEM | CHILD_SETTID | CHILD_CLEARTID
-        const flags: usize = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x0100_0000 | 0x0020_0000;
-        const tid = cloneThread(flags, sp, &task.tid_word);
-        if (tid < 0) @trap();
+        task.ov_current = task;
+        lockOverflow(sl);
+        task.ov_next = sl.overflow_head;
+        @atomicStore(?*raw TaskHeader, &sl.overflow_head, task, .release);
+        unlockOverflow(sl);
+
+        const flags: usize = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x0008_0000 | 0x0100_0000 | 0x0020_0000;
+        const tid = cloneThread(flags, sp, &task.tid_word, tls_info.tls_ptr);
+        if (tid < 0) {
+            unlinkOverflow(sl, task);
+            _ = fiber.munmapAnon(stack_low, thread_span);
+            task.stack_base = 0;
+            task.stack_len = 0;
+            task.thread_slot = no_thread;
+            task.state = 0;
+            task.tid_word = 0;
+            task.ov_current = null;
+            return false;
+        }
+        return true;
+    }
+
+    unsafe fn unlinkOverflowFrom(sl: *raw Slot, prev: ?*raw TaskHeader, cur: ?*raw TaskHeader, target: *raw TaskHeader) void {
+        const node = cur orelse return;
+        if (node == target) {
+            if (prev) |p| {
+                p.ov_next = node.ov_next;
+            } else {
+                @atomicStore(?*raw TaskHeader, &sl.overflow_head, node.ov_next, .release);
+            }
+            node.ov_next = null;
+            return;
+        }
+        tail return unlinkOverflowFrom(sl, node, node.ov_next, target);
+    }
+
+    unsafe fn unlinkOverflow(sl: *raw Slot, target: *raw TaskHeader) void {
+        lockOverflow(sl);
+        unlinkOverflowFrom(sl, null, sl.overflow_head, target);
+        unlockOverflow(sl);
     }
 
     /// What a new thread runs (on its own stack): the task, then the "finished" notification.
@@ -2051,7 +2279,7 @@ pub const Scope = struct {
         if (published != 0) return published;
         const len = thread_slots * thread_span;
         const addr = mmapRaw(0, len, 0, 0x4022); // PROT_NONE; PRIVATE | ANONYMOUS | NORESERVE
-        if (addr == 0 or addr >= @as(usize, @bitCast(@as(isize, -4096)))) @trap();
+        if (addr == 0 or addr >= @as(usize, @bitCast(@as(isize, -4096)))) return 0;
         if (@cmpxchgStrong(usize, &sl.thread_base, 0, addr, .acq_rel, .acquire)) |winner| {
             _ = fiber.munmapAnon(addr, len);
             return winner;
@@ -2059,8 +2287,8 @@ pub const Scope = struct {
         return addr;
     }
 
-    unsafe fn claimSlot(sl: *raw Slot, word: usize) usize {
-        if (word >= 4) @trap(); // more than 256 threads at once
+    unsafe fn claimSlot(sl: *raw Slot, word: usize) ?usize {
+        if (word >= 4) return null; // all 256 pooled slots busy; caller maps an overflow stack
         const cur = @atomicLoad(u64, &sl.used[word], .acquire);
         if (cur == ~@as(u64, 0)) tail return claimSlot(sl, word + 1);
         const bit: u6 = @intCast(@ctz(~cur));
@@ -2129,14 +2357,20 @@ pub const Scope = struct {
         const thread_slot = task.thread_slot;
         const base = task.map_base;
         const len = task.map_len;
-        if (stack != 0) _ = fiber.munmapAnon(stack, stack_len);
-        if (thread_slot != no_thread) {
+        if (thread_slot == overflow_thread) {
+            const sl = slot();
+            unlinkOverflow(sl, task);
+            task.ov_current = null;
+            if (stack != 0) _ = fiber.munmapAnon(stack, stack_len);
+        } else if (thread_slot != no_thread) {
             // Give the thread's stack back (and its memory) and free the slot.
             const sl = slot();
             const low = @atomicLoad(usize, &sl.thread_base, .acquire) + thread_slot * thread_span;
             _ = mmapRaw(low, thread_span, 0, 0x4032); // PROT_NONE; PRIVATE | ANONYMOUS | NORESERVE | FIXED
             sl.current[thread_slot] = null;
             freeSlot(sl, thread_slot);
+        } else {
+            if (stack != 0) _ = fiber.munmapAnon(stack, stack_len);
         }
         _ = fiber.munmapAnon(base, len);
     }
@@ -2217,9 +2451,8 @@ pub const Scope = struct {
         @trap();
     }
 
-    /// Raw `clone`: starts a thread whose stack pointer is `stack` (the entry function and its argument are
-    /// on top of that stack). The child pops them, calls the entry and exits; the parent gets the thread id.
-    unsafe fn cloneThread(flags: usize, stack: usize, ctid: *raw u32) isize {
+    /// Raw `clone`: starts a thread whose stack pointer is `stack` and isolated TLS pointer is `tls_ptr`.
+    unsafe fn cloneThread(flags: usize, stack: usize, ctid: *raw u32, tls_ptr: usize) isize {
         if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
             return asm volatile (
                 \\ syscall
@@ -2239,7 +2472,7 @@ pub const Scope = struct {
                   [stack] "{rsi}" (stack),
                   [ptid] "{rdx}" (@as(usize, 0)),
                   [ctid] "{r10}" (@intFromPtr(ctid)),
-                  [tls] "{r8}" (@as(usize, 0)),
+                  [tls] "{r8}" (tls_ptr),
                 : .{ .rcx = true, .r11 = true, .memory = true });
         }
         if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
@@ -2258,7 +2491,7 @@ pub const Scope = struct {
                   [flags] "{x0}" (flags),
                   [stack] "{x1}" (stack),
                   [ptid] "{x2}" (@as(usize, 0)),
-                  [tls] "{x3}" (@as(usize, 0)),
+                  [tls] "{x3}" (tls_ptr),
                   [ctid] "{x4}" (@intFromPtr(ctid)),
                 : .{ .memory = true });
         }
@@ -2270,11 +2503,16 @@ fn ReturnOf(comptime f: anytype) type {
     return @typeInfo(@TypeOf(f)).@"fn".return_type.?;
 }
 
+fn ResultSlot(comptime R: type) type {
+    if (R == noreturn or @sizeOf(R) == 0) return u8;
+    return R;
+}
+
 fn Block(comptime Args: type, comptime R: type) type {
     return struct {
         header: TaskHeader,
         args: Args,
-        result: R,
+        result: ResultSlot(R),
     };
 }
 
@@ -2284,12 +2522,18 @@ fn Runner(comptime f: anytype, comptime B: type, comptime must_join: bool) type 
         fn run(h: *raw TaskHeader) void {
             unsafe {
                 const blk: *raw B = @fieldParentPtr("header", h);
-                blk.result = @call(.auto, f, blk.args);
+                if (comptime R == noreturn) {
+                    @call(.auto, f, blk.args);
+                } else if (comptime @sizeOf(R) == 0) {
+                    _ = @call(.auto, f, blk.args);
+                } else {
+                    blk.result = @call(.auto, f, blk.args);
+                }
             }
         }
 
         fn dropResult(h: *raw TaskHeader) void {
-            if (comptime must_join) return;
+            if (comptime R == noreturn or @sizeOf(R) == 0 or must_join) return;
             const res_ptr: *raw const R = unsafe blk: {
                 const b: *raw B = @fieldParentPtr("header", h);
                 break :blk &b.result;

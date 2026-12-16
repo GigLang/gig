@@ -1,0 +1,20 @@
+// `fs.path.relativeAlloc` must not write past the buffer it allocated.
+const std = @import("std");
+
+const FBA = std.heap.FixedBufferAllocator;
+
+pub fn main() !void {
+    const outer = try FBA.initCapacity(std.heap.page_allocator, 4096);
+    const oa = outer.allocator();
+    const inner_buf = try oa.alloc(u8, FBA.header_size + 34, 0);
+    const victim = try oa.alloc(u8, 4, 'V');
+    const inner = FBA.init(oa, move inner_buf);
+    const r = try std.fs.path.relativeAlloc(inner.allocator(), "/", "/var/lib", "/var");
+    if (!std.mem.eql(u8, victim.asSlice(), "VVVV")) {
+        std.debug.print("MEMORY-UNSAFE: the neighbouring allocation changed to \"{s}\"\n", .{victim.asSlice()});
+    }
+    inner.allocator().free(u8, move r);
+    inner.deinit();
+    oa.free(u8, move victim);
+    outer.deinit();
+}

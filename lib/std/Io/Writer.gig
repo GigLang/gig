@@ -31,9 +31,12 @@ const Writer = @This();
 const std = @import("../std.gig");
 const Allocator = std.mem.Allocator;
 
+pub const unsafe_init = true;
+
 /// The state of the sink: what `ctx` means is up to the sink that made the handle.
 ctx: usize,
 vtable: &VTable,
+_unsync: [0]*raw u8 = .{},
 
 pub const Error = error{
     /// See the sink for the details.
@@ -50,12 +53,14 @@ pub const VTable = struct {
 
 /// A handle for a custom sink. `ctx` is whatever the vtable functions need to find their state (typically
 /// the address of the sink object, obtained with `@intFromPtr` in `unsafe`).
-pub fn init(ctx: usize, vtable: &VTable) Writer {
+pub unsafe fn init(ctx: usize, vtable: &VTable) Writer {
     return .{ .ctx = ctx, .vtable = vtable };
 }
 
 /// A writer that always fails.
-pub const failing: Writer = .{ .ctx = 0, .vtable = &failing_vtable };
+pub const failing: Writer = unsafe blk: {
+    break :blk .{ .ctx = 0, .vtable = &failing_vtable };
+};
 
 const failing_vtable: VTable = .{ .write = &failingWrite, .flush = &noopFlush };
 
@@ -166,17 +171,24 @@ unsafe fn copyBytes(dst: [*]raw u8, at: usize, src: []u8, n: usize, i: usize) vo
 /// The bytes written so far are `buffered()`.
 pub fn Fixed(comptime N: usize) type {
     return struct {
+        pub const unsafe_init = true;
+
         buf: [N]u8,
         end: usize,
+        _unsync: [0]*raw u8 = .{},
 
         const Self = @This();
 
         pub fn init() Self {
-            return .{ .buf = @splat(0), .end = 0 };
+            return unsafe blk: {
+                break :blk .{ .buf = @splat(0), .end = 0 };
+            };
         }
 
         pub fn writer(self: &Self) Writer {
-            return .{ .ctx = addressOf(self), .vtable = &vtable };
+            return unsafe blk: {
+                break :blk .{ .ctx = addressOf(self), .vtable = &vtable };
+            };
         }
 
         /// The bytes written so far. It is invalidated by the next write.
@@ -210,14 +222,21 @@ pub fn Fixed(comptime N: usize) type {
 
 /// Counts the bytes written to it and drops them.
 pub const Discarding = struct {
+    pub const unsafe_init = true;
+
     total: u64,
+    _unsync: [0]*raw u8 = .{},
 
     pub fn init() Discarding {
-        return .{ .total = 0 };
+        return unsafe blk: {
+            break :blk .{ .total = 0 };
+        };
     }
 
     pub fn writer(self: &Discarding) Writer {
-        return .{ .ctx = addressOf(self), .vtable = &vtable };
+        return unsafe blk: {
+            break :blk .{ .ctx = addressOf(self), .vtable = &vtable };
+        };
     }
 
     /// The number of bytes written so far.
@@ -240,18 +259,25 @@ pub const Discarding = struct {
 /// `flush`; forgetting to `flush` loses the buffered tail.
 pub fn Buffered(comptime N: usize) type {
     return struct {
+        pub const unsafe_init = true;
+
         buf: [N]u8,
         end: usize,
         out: Writer,
+        _unsync: [0]*raw u8 = .{},
 
         const Self = @This();
 
         pub fn init(out: Writer) Self {
-            return .{ .buf = @splat(0), .end = 0, .out = out };
+            return unsafe blk: {
+                break :blk .{ .buf = @splat(0), .end = 0, .out = out };
+            };
         }
 
         pub fn writer(self: &Self) Writer {
-            return .{ .ctx = addressOf(self), .vtable = &vtable };
+            return unsafe blk: {
+                break :blk .{ .ctx = addressOf(self), .vtable = &vtable };
+            };
         }
 
         const vtable: VTable = .{ .write = &bufferedWrite, .flush = &bufferedFlush };
@@ -291,7 +317,9 @@ pub fn Buffered(comptime N: usize) type {
 
 /// Unbuffered `write(2)` to the file descriptor `fd_number`.
 pub fn fd(fd_number: usize) Writer {
-    return .{ .ctx = fd_number, .vtable = &fd_vtable };
+    return unsafe blk: {
+        break :blk .{ .ctx = fd_number, .vtable = &fd_vtable };
+    };
 }
 
 pub fn stdout() Writer {
@@ -2019,10 +2047,9 @@ const LineCounter = struct {
     }
 
     fn writer(self: &LineCounter) Writer {
-        const ctx = unsafe blk: {
-            break :blk @intFromPtr(self);
+        return unsafe blk: {
+            break :blk Writer.init(@intFromPtr(self), &vtable);
         };
-        return Writer.init(ctx, &vtable);
     }
 
     const vtable: VTable = .{ .write = &countWrite, .flush = &noopFlush };

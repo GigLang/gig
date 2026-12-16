@@ -1,0 +1,44 @@
+// EXPECT-STDOUT: continuation-stress-ok
+const std = @import("std");
+const fiber = std.Io.fiber;
+
+fn claimRacer(slot: &fiber.ClaimSlot, reason: fiber.ClaimReason) struct { u32, u32 } {
+    const got_handle: u32 = if (slot.takeHandle()) |cont| blk: {
+        // Exercise claiming via the single `unique Continuation` handle vs direct `tryClaim`.
+        break :blk if (cont.claim(reason)) 11 else 10;
+    } else 0;
+    const won_direct: u32 = if (got_handle == 0 and slot.tryClaim(reason)) 1 else 0;
+    const handles: u32 = if (got_handle >= 10) 1 else 0;
+    const wins: u32 = (if (got_handle == 11) @as(u32, 1) else 0) + won_direct;
+    return .{ handles, wins };
+}
+
+fn stressRounds(io: std.Io, left: u32) !void {
+    if (left == 0) return;
+    region r {
+        const slot = try r.create(fiber.ClaimSlot, fiber.ClaimSlot.init());
+        const total_handles, const total_wins = blk: {
+            scope(io) {
+                const a = spawn claimRacer(slot, .ready);
+                const b = spawn claimRacer(slot, .timeout);
+                const c = spawn claimRacer(slot, .canceled);
+                const d = spawn claimRacer(slot, .ready);
+                const h1, const w1 = join a;
+                const h2, const w2 = join b;
+                const h3, const w3 = join c;
+                const h4, const w4 = join d;
+                break :blk .{ h1 + h2 + h3 + h4, w1 + w2 + w3 + w4 };
+            }
+        };
+        std.debug.assert(total_handles == 1);
+        std.debug.assert(total_wins == 1);
+        std.debug.assert(slot.getReason() != .unclaimed);
+    }
+    tail return stressRounds(io, left - 1);
+}
+
+pub fn main() !void {
+    const th = std.Io.Threaded.init();
+    try stressRounds(th.io(), 150);
+    std.debug.writeStdout("continuation-stress-ok\n");
+}

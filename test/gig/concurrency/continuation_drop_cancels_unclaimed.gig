@@ -4,8 +4,7 @@ const std = @import("std");
 const fiber = std.Io.fiber;
 
 fn raceClaim(slot: &fiber.ClaimSlot, reason: fiber.ClaimReason) u32 {
-    const cont = slot.handle();
-    return if (cont.claim(reason)) 1 else 0;
+    return if (slot.tryClaim(reason)) 1 else 0;
 }
 
 pub fn main() !void {
@@ -15,10 +14,15 @@ pub fn main() !void {
         const slot = try r.create(fiber.ClaimSlot, fiber.ClaimSlot.init());
         {
             const unclaimed = slot.handle();
+            // A second attempt to issue a handle from the same slot returns `null`.
+            std.debug.assert(if (slot.takeHandle()) |dup| blk: {
+                _ = dup;
+                break :blk false;
+            } else true);
             _ = &unclaimed;
             // `unclaimed` goes out of scope here without explicit `claim`/`cancel` -> `deinit` cancels it!
         }
-        std.debug.assert(!slot.handle().claim(.ready));
+        std.debug.assert(!slot.tryClaim(.ready));
         std.debug.assert(slot.getReason() == .canceled);
     }
 
@@ -26,6 +30,7 @@ pub fn main() !void {
     // and concurrent `spawn` racers sharing `&ClaimSlot` produce exactly 1 winner!
     region r2 {
         const slot = try r2.create(fiber.ClaimSlot, fiber.ClaimSlot.init());
+        const cont = slot.handle();
         const winners = blk: {
             scope {
                 const t1 = spawn raceClaim(slot, .ready);
@@ -37,7 +42,7 @@ pub fn main() !void {
         std.debug.assert(winners == 1);
         const winning_reason = slot.getReason();
         {
-            const stale = slot.handle();
+            const stale = move cont;
             _ = &stale;
         }
         std.debug.assert(slot.getReason() == winning_reason);
