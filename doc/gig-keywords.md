@@ -1,4 +1,4 @@
-**Gig New Keywords Reference (vs. Original Zig `0.17.1`)**
+# Gig New Keywords Reference (vs. Original Zig `0.17.1`)
 
 Gig (forked from Zig `0.17.1` in `src/frontend/tokenizer.zig`) introduces **12 new reserved keywords** to enforce compile-time memory safety, affine ownership, deep immutability, lexical arenas, structured stackful concurrency, guaranteed tail calls, and an explicit `unsafe` boundary—without a garbage collector, mutable variables, or lifetime sigils:
 
@@ -17,11 +17,11 @@ Gig (forked from Zig `0.17.1` in `src/frontend/tokenizer.zig`) introduces **12 n
 | `unsafe` | Block & `fn` modifier | Unlocks raw pointers, FFI, inline `asm`, and unchecked casts (`unsafe { ... }`, `unsafe fn`) |
 | `raw` | Pointer modifier | Declares unchecked mutable or `const` raw pointers (`*raw T`, `[*]raw T`, `[]raw T`) |
 
-*(Note: Gig deliberately has **no** `mut` keyword. It also removes 6 original Zig keywords—`var`, `threadlocal`, `anyframe`, `nosuspend`, `resume`, and `suspend`—along with compound assignment operators like `+=` and C pointers `[*c]T`. None of the 12 new keywords may be used as plain identifiers; escape them with `@"..."`, e.g. `@"join"`.)*
+*(Note: Gig deliberately has **no** `mut` keyword. It also removes 6 original Zig keywords—`var`, `threadlocal`, `anyframe`, `nosuspend`, `resume`, and `suspend`—along with compound assignment operators like `+=` and C pointers `[*c]T`. None of the 12 new keywords may be used as plain identifiers; escape them with `@"..."`, e.g. `@"join"`. For the **40 keywords inherited from Zig `0.17.1`**, see [zig-keywords.md](zig-keywords.md).)*
 
 ---
 
-**How Gig Lowers Keywords to C Code**
+## How Gig Lowers Keywords to C Code
 
 Understanding C translation requires looking at Gig's multi-stage pipeline:
 1. **Frontend (`src/frontend/Parse.zig`, `src/frontend/AstGen.zig`):** Parses surface syntax and emits extended `Zir` instructions (`gig_unique_type`, `gig_move`, `gig_region_begin`, `gig_scope_begin`, `gig_spawn`, `gig_drop`, etc.), expanding LIFO scope-exit cleanups onto every control-flow exit edge.
@@ -32,11 +32,11 @@ Understanding C translation requires looking at Gig's multi-stage pipeline:
 
 ---
 
-**1. Ownership, Affine Moves & Functional Updates**
+## 1. Ownership, Affine Moves & Functional Updates
 
-**1.1 `unique`**
+### 1.1 `unique`
 
-**Syntax**
+#### Syntax
 
 Prefix unary type qualifier in `parseTypeExpr` (`src/frontend/Parse.zig`):
 ```gig
@@ -44,7 +44,7 @@ unique <TypeExpr>
 ```
 Examples: `unique Connection`, `unique Buffer`, `!unique Packet`, `?unique Box(u32)`.
 
-**Semantics**
+#### Semantics
 
 - **Affine Exclusive Ownership:** `unique T` represents sole ownership of a `T` value (`InternPool.Key.GigQual.unique`). Any struct, tuple, array, optional, or error union containing a `unique` (or otherwise affine) element becomes **affine** (`Type.isAffine`) and cannot be implicitly copied.
 - **Permitted Operations:**
@@ -55,7 +55,7 @@ Examples: `unique Connection`, `unique Buffer`, `!unique Packet`, `?unique Box(u
   - **Automatic destructors (`deinit`):** If `T` defines `pub fn deinit(self: unique T) void`, `AstGen` and `Sema` schedule an automatic `gig_drop` on every scope-exit path (normal fallthrough, `break`, `return`, `try` error propagation) in strict reverse declaration order, unless the binding was already moved. Structs/tuples without their own `deinit`, optionals, error unions, arrays, and tagged unions recursively drop their owned fields/payloads.
   - **Linear `must_consume` types:** If `T` (or an owned field) declares `pub const must_consume = true;`, silently dropping an unmoved `unique T` at scope exit is a compile error; it must be explicitly consumed (e.g., `conn.close(io)`).
 
-**Translation into C Code**
+#### Translation into C Code
 
 - **Zero-overhead type erasure:** `CType.lowerInner` (`src/codegen/c/type.zig`) and `fieldLocation` (`src/codegen/c.zig`) call `unwrapGigQual(zcu)`. `unique T` generates the **exact same C type and ABI layout** as `T`, and `!unique T` shares the exact same C error-union struct as `!T`. *(Current C-backend limitation: an anonymous tuple type containing a `unique` element currently fails to emit its C `struct` definition.)*
 - **Destructor elaboration:** `Gig/Lower.zig` replaces live `gig_drop` instructions with direct `Air.call`s to `T.deinit` (or `if` / loop guards for composite optionals, error unions, tagged unions, and arrays).
@@ -81,9 +81,9 @@ void example(example_Buf a0) {
 
 ---
 
-**1.2 `move`**
+### 1.2 `move`
 
-**Syntax**
+#### Syntax
 
 Prefix unary operator in `parsePrefixExpr` (`src/frontend/Parse.zig`), with the same precedence as `try` and `&`:
 ```gig
@@ -91,7 +91,7 @@ move <PrefixExpr>
 ```
 *(Implicit `move` sugar: In `src/frontend/AstGen.zig`, `moveIfBindingIdent` automatically wraps a bare identifier in `.gig_move` when used directly as a `return` value, `break` value, `spawn` call argument, or `join` operand, or when passed to an affine function parameter.)*
 
-**Semantics**
+#### Semantics
 
 - **Place State Transition:** Emits `Zir.Inst.Extended.gig_move` -> `Air.Inst.Tag.gig_move` (at `comptime` or inside `@TypeOf`, `move` is a pure identity operation). `Gig/Check.zig` Pass A tracks every allocation/parameter place across `initialized | moved | maybe_moved | empty`:
   - Consuming a place transitions it to `moved` (or marks a parent struct partially moved when moving `move s.field`; disjoint sibling fields like `&s.a` and `move s.b` do not conflict).
@@ -102,7 +102,7 @@ move <PrefixExpr>
   - If a value with a `deinit` destructor is moved in only one arm of an `if` or `switch`, its merged state becomes `maybe_moved`. `Check.zig` allocates a 1-byte runtime drop flag for that binding and requires every consumer of that binding to write an explicit `move`.
   - If a `must_consume` linear value is moved on only some paths without being consumed on the others, compilation fails immediately.
 
-**Translation into C Code**
+#### Translation into C Code
 
 - **Unconditional `move` (zero instructions):** In `Gig/Lower.zig`, `gig_move` maps the instruction's `Air.Inst.Index` directly to its operand in `forward_map` and removes the instruction. In C, **no extra copy, wrapper, or statement is emitted**—the underlying C local or argument variable is passed directly.
 - **Conditional `move` (stack `bool` drop flag):** When `Check.zig` assigns a drop flag (`Lower.zig`), the function prologue allocates `bool flag = false;`, the `move` site becomes `flag = true;`, and the scope-exit drop checks `!flag` before calling `deinit`:
@@ -138,9 +138,9 @@ zig_block_1:;
 
 ---
 
-**1.3 `with`**
+### 1.3 `with`
 
-**Syntax**
+#### Syntax
 
 Primary functional-update expression in `parsePrimaryExpr` (`src/frontend/Parse.zig`), allowing an optional trailing comma:
 ```gig
@@ -149,7 +149,7 @@ with(<TargetExpr>, <UpdatesExpr>,)
 ```
 Example: `const s1 = with(move s0, .{ .count = s0_count + 1, .active = true });`
 
-**Semantics**
+#### Semantics
 
 - **Pure Functional Struct Update:** Because Gig has no `var` or field reassignment (`s.field = val` is illegal outside `unsafe` raw pointers), `with` updates fields of an owned struct by consuming the old value and returning a new `unique` struct (`Sema.zirGigUniqueUpdate` in `src/Sema.zig`).
 - **Type Rules:**
@@ -158,7 +158,7 @@ Example: `const s1 = with(move s0, .{ .count = s0_count + 1, .active = true });`
   - Unmentioned fields are moved/copied directly from `<TargetExpr>` into the result. *(Note: if an unmentioned field or replaced field owns a destructor, be aware that `with` reads unmentioned fields from `<TargetExpr>` and reconstructs `S`.)*
   - If all resulting fields are `comptime`-known, `with` folds to a `comptime` aggregate constant.
 
-**Translation into C Code**
+#### Translation into C Code
 
 - **Field-by-field struct reconstruction:** In-place storage reuse (FBIP) is not yet implemented for `with`. Instead, `Sema.zirGigUniqueUpdate` (`src/Sema.zig`) lowers runtime `with(...)` directly to standard `Air`: an `alloc` of `S`, a `struct_field_ptr` + `store` for each runtime-bit field (selecting the new value from `<UpdatesExpr>` or the old field from `<TargetExpr>`), and a `load` of the new `S`.
 - In `src/codegen/c.zig`, this emits a local C struct variable populated field-by-field:
@@ -185,11 +185,11 @@ State bump(State a0) {
 
 ---
 
-**2. Deep Immutability**
+## 2. Deep Immutability
 
-**2.1 `freeze`**
+### 2.1 `freeze`
 
-**Syntax**
+#### Syntax
 
 Parenthesized prefix keyword expression in `parsePrefixExpr` (`src/frontend/Parse.zig`—parentheses are mandatory):
 ```gig
@@ -197,7 +197,7 @@ freeze(<Expr>)
 ```
 Example: `const req = freeze(move raw_req);`
 
-**Semantics**
+#### Semantics
 
 - **Unique-to-Frozen Sealing (`Sema.zirGigFreeze`):**
   - `<Expr>` **must** have a `unique T` type (passing a non-`unique` type or an already-`frozen` type is a compile error).
@@ -206,7 +206,7 @@ Example: `const req = freeze(move raw_req);`
   - `<Expr>` must be fully `initialized` (not moved or partially moved).
   - There must be **zero active overlapping borrows/loans** (`LoanSet.containsOverlap`) on `<Expr>` or any projection of it at the point of `freeze`. Once sealed, no writable handle to any transitively reachable memory can exist.
 
-**Translation into C Code**
+#### Translation into C Code
 
 - **Zero-cost erasure or C pointer cast (`src/Gig/Lower.zig`):**
   - When freezing a value/aggregate type (`unique Struct` -> `frozen Struct`), `Lower.zig` forwards the operand in `forward_map` and deletes `gig_freeze`—emitting **zero C code**.
@@ -214,9 +214,9 @@ Example: `const req = freeze(move raw_req);`
 
 ---
 
-**2.2 `frozen`**
+### 2.2 `frozen`
 
-**Syntax**
+#### Syntax
 
 Prefix unary type qualifier in `parseTypeExpr` (`src/frontend/Parse.zig`):
 ```gig
@@ -224,14 +224,14 @@ frozen <TypeExpr>
 ```
 Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
 
-**Semantics**
+#### Semantics
 
 - **Transitive Deep Immutability (`Sema.projectFrozenType`):** Unlike `const` in Zig or C (which is shallow and stops at the first pointer indirection), `frozen T` (`InternPool.Key.GigQual.frozen`) is **transitively read-only**:
   - Projecting any struct field, array/slice element, optional/error-union payload, or pointer dereference from a `frozen` base automatically wraps any pointer- or `unique`-containing child type in `frozen`, sets `is_const = true` and `gig_flags.is_frozen = true` on derived pointers, and strips `unique` write capability.
   - Neither `move` (for mutation) nor `with` is permitted on projections through `frozen`. Coercing `frozen T` back to `unique T` is forbidden.
 - **Copyable & Concurrency-Safe:** `frozen T` is **not** affine—it can be freely copied and shared across multiple bindings and concurrent `spawn` tasks (`Sema.gigValidateSpawnParamType`) within its backing region lifetime without locks or atomic operations.
 
-**Translation into C Code**
+#### Translation into C Code
 
 - **Type-erased on values, `const` on pointers (`src/codegen/c/type.zig`):**
   - `CType.lowerInner` strips `frozen` via `unwrapGigQual(zcu)`, so `frozen Request` has the exact same C `struct` typedef as `Request`.
@@ -239,11 +239,11 @@ Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
 
 ---
 
-**3. Lexical Lifetimes & Scoped Arenas**
+## 3. Lexical Lifetimes & Scoped Arenas
 
-**3.1 `region`**
+### 3.1 `region`
 
-**Syntax**
+#### Syntax
 
 `region` has **two** distinct grammatical forms (`src/frontend/Parse.zig`):
 
@@ -259,7 +259,7 @@ Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
    fn <name>(a: []u8, b: &Holder) region(a, b.*) <ReturnType>
    ```
 
-**Semantics**
+#### Semantics
 
 1. **Named Region Block (`region name { ... }`):**
    - Runtime-only (rejected at `comptime`). Binds `<identifier>` as an immutable local constant of type `std.lang.Region` (`lib/std/lang.gig`)—a chunked arena providing `.alloc(T, n)`, `.create(T)`, `.dupe(T, slice)`, `.dupeZ(T, slice)`, and `.allocator()`.
@@ -275,7 +275,7 @@ Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
      - `region()` (empty): The returned borrow may only reference `.static` data, independent of all parameters.
    - Verified both inside the callee body (`Check.checkOriginValidAt`) and at every call site.
 
-**Translation into C Code**
+#### Translation into C Code
 
 1. **Named Region Block -> Stack-First Inline Arena (`src/Gig/Lower.zig` + `lib/std/lang.gig`):**
    - `Lower.zig` rewrites `.gig_region_begin(id)` into a 16-byte-aligned **2,048-byte stack buffer** (`Air.alloc` of `[2048]u8 align(16)`) passed to `std.lang.Region.initInline(id, &buf, 2048)`. Small regions that fit in 2 KiB never invoke `mmap`; larger allocations overflow into `mmap` chunks managed by `Region.State`.
@@ -311,11 +311,11 @@ Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
 
 ---
 
-**4. Structured Concurrency**
+## 4. Structured Concurrency
 
-**4.1 `scope`**
+### 4.1 `scope`
 
-**Syntax**
+#### Syntax
 
 Block statement or primary expression in `expectScopeBlock` (`src/frontend/Parse.zig`), with an optional `<IoExpr>` argument:
 ```gig
@@ -328,7 +328,7 @@ scope(<IoExpr>) {
 }
 ```
 
-**Semantics**
+#### Semantics
 
 - **Structured Task Nursery (`AstGen.gigScopeBlockExpr`, `Sema.zirGigScopeBegin`):**
   - Runtime-only (compile error at `comptime`). Every `spawn` expression must be lexically enclosed by a `scope`.
@@ -340,7 +340,7 @@ scope(<IoExpr>) {
     2. An unconditional exit hook (`gig_scope_end` -> `Scope.drain(&scope)`), which runs/waits for **all** spawned tasks to finish and releases their task blocks **before** any outer `defer`, `errdefer`, drop, or `region` cleanup executes.
   - **Checker Invariants (`src/Gig/Check.zig` Pass C & D):** Task handles cannot escape their `scope`, memory borrowed by spawned tasks must strictly outlive `scope`, and `tail return` is forbidden inside `scope`.
 
-**Translation into C Code**
+#### Translation into C Code
 
 - `Sema.zig` emits ordinary `Air` stack allocation and calls to `std.lang.Scope`, while `Gig/Lower.zig` strips the `gig_scope_begin` / `gig_scope_end` verification markers:
 
@@ -374,9 +374,9 @@ zig_E_u32 runBoth(uint32_t a0) {
 
 ---
 
-**4.2 `spawn`**
+### 4.2 `spawn`
 
-**Syntax**
+#### Syntax
 
 Prefix unary operator applied to a direct function call expression (`src/frontend/Parse.zig`, `src/frontend/AstGen.zig`):
 ```gig
@@ -384,7 +384,7 @@ spawn <CalleeExpr>(<Args...>)
 ```
 Example: `const profile = spawn loadProfile(io, req);`
 
-**Semantics**
+#### Semantics
 
 - **Lexical Scope Requirement:** Compile error if used outside an active `scope { ... }` block or at `comptime`.
 - **Callee Rules (`Sema.zirGigSpawn`):** `<CalleeExpr>` must be a `comptime`-known function. Spawning an `unsafe fn` requires an enclosing `unsafe` block or `unsafe fn`.
@@ -399,16 +399,16 @@ Example: `const profile = spawn loadProfile(io, req);`
   - Evaluates to `std.lang.TaskWith(ReturnType, must_join)`, an affine handle tagged with `.task_handle = scope_id`. If `ReturnType` is `must_consume`, `must_join` is `true` so leaving the task unjoined is a compile error.
   - `Sema` computes `comptime skippable: bool` (`false` if any argument owns a `deinit` destructor or `must_consume` resource, ensuring owned arguments are never leaked even if the scope cancels before the task starts).
 
-**Translation into C Code**
+#### Translation into C Code
 
 - `Sema.zirGigSpawn` packs all runtime arguments into a synthesized tuple type `TupleArgs` and emits a monomorphized call to `std.lang.Scope.spawnTask(&scope, callee, skippable, must_join, args_tuple)` (`lib/std/lang.gig`). `Gig/Lower.zig` forwards `gig_spawn` directly to that call's return value.
 - In C, `spawn f(a, b)` compiles to constructing the C tuple struct for `(a, b)` and calling the monomorphized C function `std_lang_Scope_spawnTask__anon_N(&t_scope, tuple_val)`—which `mmap`s a page-aligned `TaskHeader + Args + Result` block, stores `args`, links it onto `t_scope`, and (if `t_scope.parallel` is true) starts an OS thread or (if cooperative) queues it for lazy fiber execution. *(Note: due to the tuple C-codegen limitation mentioned under `unique`, `spawn` calls passing a `unique` argument currently fail to emit the C tuple struct typedef under `-ofmt=c`.)*
 
 ---
 
-**4.3 `join`**
+### 4.3 `join`
 
-**Syntax**
+#### Syntax
 
 Prefix unary operator in `parsePrefixExpr` (`src/frontend/Parse.zig`):
 ```gig
@@ -416,7 +416,7 @@ join <PrefixExpr>
 ```
 Examples: `const u = try join profile;`, `const sum = (join a) + (join b);`.
 
-**Semantics**
+#### Semantics
 
 - **Affine Single-Consumption Await (`AstGen.gigJoinExpr`, `Sema.zirGigJoin`):**
   - Runtime-only (compile error at `comptime`).
@@ -425,7 +425,7 @@ Examples: `const u = try join profile;`, `const sum = (join a) + (join b);`.
   - Evaluates to `R` (the spawned function's return type). When `R` is an error union `!T`, `try join task` unwraps `T` or propagates the error out of `scope` (automatically triggering `Scope.cancel` + `Scope.drain`).
   - At runtime (`TaskWith.@"join"` in `lib/std/lang.gig`), cooperative fiber tasks are started or driven via `Scope.joinLoop` (switching stacks on `yieldNow()` to run sibling tasks), while OS-thread tasks wait on the child thread's futex, copy out the result `R`, unlink, and unmap the task block.
 
-**Translation into C Code**
+#### Translation into C Code
 
 - `Sema.zirGigJoin` resolves the `"join"` method (`pub fn @"join"(self: unique @This()) R`) in the task handle's struct namespace and emits an ordinary `Air.call`.
 - In `src/codegen/c.zig`, `join task` translates directly into a standard C function call passing the `TaskWith` struct by value:
@@ -435,11 +435,11 @@ Examples: `const u = try join profile;`, `const sum = (join a) + (join b);`.
 
 ---
 
-**5. Guaranteed Tail Calls**
+## 5. Guaranteed Tail Calls
 
-**5.1 `tail`**
+### 5.1 `tail`
 
-**Syntax**
+#### Syntax
 
 Primary return statement/expression in `parsePrimaryExpr` (`src/frontend/Parse.zig`); `tail` **must** be followed immediately by `return` and a direct function call:
 ```gig
@@ -447,7 +447,7 @@ tail return <CalleeExpr>(<Args...>)
 ```
 Example: `tail return sumTail(n - 1, acc + n);`
 
-**Semantics**
+#### Semantics
 
 - **Stateful Loops Without `var`:** Because Gig eliminates mutable variables and `while (cond) : (step)` loop headers, `tail return` is Gig's primary construct for stateful iteration—threading updated scalars and `unique` values as arguments with **guaranteed $O(1)$ stack space**.
 - **Compile-Time Safety Invariants (`AstGen.gigTailReturnExpr`, `Sema`, `Gig/Check.zig` Pass D):**
@@ -457,7 +457,7 @@ Example: `tail return sumTail(n - 1, acc + n);`
   4. **No dangling local borrows:** Rejected if any call argument carries an origin referencing a local stack allocation of the current frame (`.local_stack`).
   5. **Backend support:** Self-tail calls work on **all** backends; tail calls to *other* functions are supported on the **C** and **LLVM** backends (and rejected with a compile error on native `x86_64`/`aarch64`/`wasm` backends).
 
-**Translation into C Code**
+#### Translation into C Code
 
 Gig uses **two distinct C translations** depending on whether the tail call is self-recursive or cross-function:
 
@@ -507,11 +507,11 @@ Gig uses **two distinct C translations** depending on whether the tail call is s
 
 ---
 
-**6. Explicit Unsafety & Raw Pointers**
+## 6. Explicit Unsafety & Raw Pointers
 
-**6.1 `unsafe`**
+### 6.1 `unsafe`
 
-**Syntax**
+#### Syntax
 
 `unsafe` appears in **three** syntactic positions (`src/frontend/Parse.zig`):
 
@@ -536,7 +536,7 @@ Gig uses **two distinct C translations** depending on whether the tail call is s
    const Callback = &unsafe fn (*raw anyopaque) void;
    ```
 
-**Semantics**
+#### Semantics
 
 - **Lexical `unsafe_ctx` Boundary (`src/Sema.zig`):**
   - Entering an `unsafe { ... }` block or the body of an `unsafe fn` sets `Block.unsafe_ctx = true`; nested safe `fn` bodies reset `unsafe_ctx = false`.
@@ -552,7 +552,7 @@ Gig uses **two distinct C translations** depending on whether the tail call is s
   - Raw memory & concurrency builtins: `@memcpy`, `@memmove`, `@memset`, `@atomicLoad`, `@atomicStore`, `@atomicRmw`, `@cmpxchgWeak`, `@cmpxchgStrong`;
   - Low-level/ABI builtins: `@export`, `@extern`, `@setRuntimeSafety(false)`, `@returnAddress`, `@frameAddress`, `@wasmMemorySize`, `@wasmMemoryGrow`, `@cVaStart`/`@cVaArg`/`@cVaCopy`/`@cVaEnd`.
 
-**Translation into C Code**
+#### Translation into C Code
 
 - **`unsafe { ... }` -> Zero-cost C block:** `Sema.zirGigUnsafeBlock` lowers the body as a normal `Air.block`. In `src/codegen/c.zig` (`lowerBlock`), it emits flat C statements followed by a jump target `zig_block_N:;` (if reachable) and assigns to a temporary local if the labeled block yields a value—no runtime check or wrapper function is generated.
 - **`unsafe fn` -> Standard C function:** `CType.lowerInner` and `render_defs.zig` ignore `func_type.is_unsafe`. An `unsafe fn` compiles to an ordinary C function prototype/definition identical to a safe `fn`.
@@ -560,9 +560,9 @@ Gig uses **two distinct C translations** depending on whether the tail call is s
 
 ---
 
-**6.2 `raw`**
+### 6.2 `raw`
 
-**Syntax**
+#### Syntax
 
 Pointer modifier keyword parsed in `parsePtrModifiers` (`src/frontend/Parse.zig`), mandatory on `*` and `[*]` pointers and optional on `[]` slices:
 ```gig
@@ -574,7 +574,7 @@ Pointer modifier keyword parsed in `parsePtrModifiers` (`src/frontend/Parse.zig`
 `raw` can be combined in any order with `align(...)`, `addrspace(...)`, `allowzero`, and `volatile` (e.g., `*raw volatile u32`, `[*]align(16) raw u8`).  
 *(Bare `*T`, `*const T`, `[*]T`, and `[*c]T` are syntax errors in Gig; safe single-item borrows must be spelled `&T`, and safe slices are spelled `[]T` where `[]const T` without `raw` is rejected as redundant.)*
 
-**Semantics**
+#### Semantics
 
 - **Unchecked Raw Pointer Capability (`gig_flags.is_raw = true`):**
   - **Mutability rule (`src/frontend/AstGen.zig:4150`, `src/Sema.zig:18713`):** Unlike safe `&T` and `[]T` (which are **always** deeply/shallowly `const`), `*raw T`, `[*]raw T`, and `[]raw T` are **mutable by default** (`is_const = false`) unless `const` is explicitly written (`*raw const T`, `[*]raw const T`, `[]raw const T`).
@@ -582,7 +582,7 @@ Pointer modifier keyword parsed in `parsePtrModifiers` (`src/frontend/Parse.zig`
   - **No implicit safe/raw coercion (`Sema.coerceInMemoryAllowedPtrs`):** `*raw T` / `*raw const T` never implicitly coerces to or from `&T` (nor `[]raw T` to/from `[]T`); crossing the boundary requires `@ptrCast` inside `unsafe`.
   - **Bypassed borrow/region tracking:** Raw pointers carry no lexical region lifetime in `Gig/Check.zig` and allow arbitrary aliasing and mutation inside `unsafe`.
 
-**Translation into C Code**
+#### Translation into C Code
 
 In `src/codegen/c/type.zig` and `src/codegen/c/type/render_defs.zig`, `CType` lowers `raw` pointers directly to native C pointers and slice structs according to `is_const`, `is_volatile`, and pointer `size`:
 
