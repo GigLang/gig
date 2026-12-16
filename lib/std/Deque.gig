@@ -36,7 +36,9 @@ pub fn Deque(comptime T: type) type {
 
         /// A deque containing no elements.
         pub fn init(allocator: mem.Allocator) unique Self {
-            return .{ .alloc = allocator, .ptr = null, .cap = 0, .head = 0, .len = 0 };
+            return unsafe blk: {
+                break :blk .{ .alloc = allocator, .ptr = null, .cap = 0, .head = 0, .len = 0 };
+            };
         }
 
         /// A deque with room for exactly `n` items.
@@ -46,6 +48,10 @@ pub fn Deque(comptime T: type) type {
 
         /// A deque with `slice` as its (empty) buffer; `slice` came from `allocator`. The capacity is `slice.len`.
         pub fn fromOwnedSlice(allocator: mem.Allocator, slice: unique mem.OwnedSlice(T)) unique Self {
+            const tag = allocator.ownerTag();
+            if (slice.owner_vtable != tag[0] or slice.owner_ptr != tag[1]) {
+                @panic("Deque.fromOwnedSlice: slice was allocated by a different allocator");
+            }
             if (slice.len == 0) {
                 allocator.free(T, move slice);
                 return init(allocator);
@@ -91,7 +97,7 @@ pub fn Deque(comptime T: type) type {
         /// If the capacity is less than `new_capacity`, make it exactly that.
         pub fn ensureTotalCapacityPrecise(deque: unique Self, new_capacity: usize) Error!unique Self {
             if (deque.cap >= new_capacity) return move deque;
-            const new_ptr = unsafe blk: {
+            return unsafe blk: {
                 const bytes = try deque.alloc.vtable.allocBytes(deque.alloc.ptr, Raw.bytesOf(new_capacity), @alignOf(T));
                 const typed: [*]raw T = @ptrCast(@alignCast(bytes));
                 if (deque.ptr) |old| {
@@ -100,10 +106,7 @@ pub fn Deque(comptime T: type) type {
                     }
                     if (deque.cap > 0) deque.alloc.vtable.freeBytes(deque.alloc.ptr, @ptrCast(old), Raw.bytesOf(deque.cap));
                 }
-                break :blk typed;
-            };
-            return unsafe blk: {
-                break :blk with(move deque, .{ .ptr = new_ptr, .cap = new_capacity, .head = 0 });
+                break :blk with(move deque, .{ .ptr = typed, .cap = new_capacity, .head = 0 });
             };
         }
 
@@ -130,11 +133,11 @@ pub fn Deque(comptime T: type) type {
         pub fn pushFrontAssumeCapacity(deque: unique Self, item: T) unique Self {
             if (deque.len >= deque.cap) @panic("Deque.pushFrontAssumeCapacity: no capacity");
             const head = if (deque.head == 0) deque.cap - 1 else deque.head - 1;
-            unsafe {
-                deque.ptr.?[head] = item;
-            }
             const len = deque.len + 1;
-            return with(move deque, .{ .head = head, .len = len });
+            return unsafe blk: {
+                deque.ptr.?[head] = item;
+                break :blk with(move deque, .{ .head = head, .len = len });
+            };
         }
 
         /// Add one item to the back of the deque.
@@ -152,11 +155,11 @@ pub fn Deque(comptime T: type) type {
         /// Add one item to the back; there must be room (panics otherwise).
         pub fn pushBackAssumeCapacity(deque: unique Self, item: T) unique Self {
             if (deque.len >= deque.cap) @panic("Deque.pushBackAssumeCapacity: no capacity");
-            unsafe {
-                deque.ptr.?[physical(deque.head, deque.len, deque.cap)] = item;
-            }
             const len = deque.len + 1;
-            return with(move deque, .{ .len = len });
+            return unsafe blk: {
+                deque.ptr.?[physical(deque.head, deque.len, deque.cap)] = item;
+                break :blk with(move deque, .{ .len = len });
+            };
         }
 
         /// Add `items` to the front, so that `items[0]` becomes the front.
@@ -219,6 +222,11 @@ pub fn Deque(comptime T: type) type {
 
         /// Return the item at `index` (0 is the front). `index` must be less than `len`.
         pub fn at(self: &Self, index: usize) region(self.*) T {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("Deque.at cannot copy a 'unique' element of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (index >= self.len) @panic("Deque.at: index out of bounds");
             return unsafe blk: {
                 break :blk self.ptr.?[physical(self.head, index, self.cap)];
@@ -253,22 +261,28 @@ pub fn Deque(comptime T: type) type {
         /// Remove and return the first item, or `null` if the deque is empty.
         pub fn popFront(deque: unique Self) struct { unique Self, ?T } {
             if (deque.len == 0) return .{ move deque, null };
-            const item = deque.at(0);
             const head = physical(deque.head, 1, deque.cap);
             const len = deque.len - 1;
-            return .{ with(move deque, .{ .head = head, .len = len }), item };
+            return unsafe blk: {
+                const item = deque.ptr.?[deque.head];
+                break :blk .{ with(move deque, .{ .head = head, .len = len }), item };
+            };
         }
 
         /// Remove and return the last item, or `null` if the deque is empty.
         pub fn popBack(deque: unique Self) struct { unique Self, ?T } {
             if (deque.len == 0) return .{ move deque, null };
-            const item = deque.at(deque.len - 1);
             const len = deque.len - 1;
-            return .{ with(move deque, .{ .len = len }), item };
+            return unsafe blk: {
+                const item = deque.ptr.?[physical(deque.head, len, deque.cap)];
+                break :blk .{ with(move deque, .{ .len = len }), item };
+            };
         }
 
         pub fn clearRetainingCapacity(deque: unique Self) unique Self {
-            return with(move deque, .{ .head = 0, .len = 0 });
+            return unsafe blk: {
+                break :blk with(move deque, .{ .head = 0, .len = 0 });
+            };
         }
 
         // ---- iteration ------------------------------------------------------------------------------

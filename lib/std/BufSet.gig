@@ -12,57 +12,61 @@ const BufSet = @This();
 
 const Table = RawHashMap([]u8, void);
 
+pub const unsafe_init = true;
+
 table: Table,
 
 pub const Error = mem.Allocator.Error;
 
 pub fn init(a: mem.Allocator) unique BufSet {
-    return .{ .table = Table.init(a) };
+    return unsafe blk: {
+        break :blk .{ .table = Table.init(a) };
+    };
 }
 
 /// Frees every string and the table.
 pub fn deinit(self: unique BufSet) void {
-    freeAll(&self.table, self.table.alloc, self.table.iterator());
-    self.table.free();
+    unsafe {
+        freeAll(&self.table, self.table.alloc, self.table.iterator());
+        self.table.free();
+    }
 }
 
-fn freeAll(table: &Table, a: mem.Allocator, it: Table.Iterator) void {
+unsafe fn freeAll(table: &Table, a: mem.Allocator, it: Table.Iterator) void {
     const it2, const entry = it.next(table);
     const e = entry orelse return;
-    unsafe {
-        freeRaw(a, e.key);
-    }
+    freeRaw(a, e.key);
     tail return freeAll(table, a, it2);
 }
 
 /// Inserts a copy of `value` unless the set has it already.
 pub fn insert(self: unique BufSet, value: []u8) region(self) Error!unique BufSet {
-    if (self.table.contains(value)) return move self;
-    const copied = unsafe blk: {
-        break :blk try dupeRaw(self.table.alloc, value);
-    };
-    const t = self.table.put(copied, {}) catch |err| {
-        unsafe {
+    return unsafe blk: {
+        if (self.table.contains(value)) break :blk move self;
+        const copied = try dupeRaw(self.table.alloc, value);
+        const t = self.table.put(copied, {}) catch |err| {
             freeRaw(self.table.alloc, copied);
-        }
-        return err;
+            break :blk err;
+        };
+        break :blk with(move self, .{ .table = t });
     };
-    return with(move self, .{ .table = t });
 }
 
 pub fn contains(self: &BufSet, value: []u8) bool {
-    return self.table.contains(value);
+    return unsafe blk: {
+        break :blk self.table.contains(value);
+    };
 }
 
 /// Removes `value` (and frees the copy) if the set has it.
 pub fn remove(self: unique BufSet, value: []u8) region(self) unique BufSet {
-    const t, const entry = self.table.fetchRemove(value);
-    if (entry) |e| {
-        unsafe {
+    return unsafe blk: {
+        const t, const entry = self.table.fetchRemove(value);
+        if (entry) |e| {
             freeRaw(self.table.alloc, e.key);
         }
-    }
-    return with(move self, .{ .table = t });
+        break :blk with(move self, .{ .table = t });
+    };
 }
 
 pub fn count(self: &BufSet) usize {
@@ -73,8 +77,10 @@ pub fn count(self: &BufSet) usize {
 pub const Iterator = struct {
     inner: Table.Iterator,
 
-    pub fn next(it: Iterator, set: &BufSet) struct { Iterator, ?[]u8 } {
-        const inner2, const entry = it.inner.next(&set.table);
+    pub fn next(it: Iterator, set: &BufSet) region(set) struct { Iterator, ?[]u8 } {
+        const inner2, const entry = unsafe blk: {
+            break :blk it.inner.next(&set.table);
+        };
         const e = entry orelse return .{ .{ .inner = inner2 }, null };
         return .{ .{ .inner = inner2 }, e.key };
     }
@@ -95,13 +101,15 @@ pub fn cloneWithAllocator(self: &BufSet, new_allocator: mem.Allocator) region(ne
 }
 
 fn copyInto(dst: unique BufSet, src: &BufSet, it: Table.Iterator) region(dst) Error!unique BufSet {
-    const it2, const entry = it.next(&src.table);
+    const it2, const entry = unsafe blk: {
+        break :blk it.next(&src.table);
+    };
     const e = entry orelse return dst;
     const next = try dst.insert(e.key);
     tail return copyInto(move next, src, it2);
 }
 
-pub fn clone(self: &BufSet) Error!unique BufSet {
+pub fn clone(self: &BufSet) region(self.*) Error!unique BufSet {
     return self.cloneWithAllocator(self.table.alloc);
 }
 

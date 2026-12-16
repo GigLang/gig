@@ -24,6 +24,7 @@ pub fn SinglyLinkedList(comptime T: type) type {
         alloc: mem.Allocator,
         head: ?*raw Node,
         n: usize,
+        id: u64,
         version: usize,
 
         const Self = @This();
@@ -38,11 +39,15 @@ pub fn SinglyLinkedList(comptime T: type) type {
         /// A node of the list, valid until the next structural change.
         pub const Cursor = struct {
             node: *raw Node,
+            id: u64,
             version: usize,
         };
 
         pub fn init(allocator: mem.Allocator) unique Self {
-            return .{ .alloc = allocator, .head = null, .n = 0, .version = 0 };
+            const cid = std.heap.nextContainerId();
+            return unsafe blk: {
+                break :blk .{ .alloc = allocator, .head = null, .n = 0, .id = cid, .version = 0 };
+            };
         }
 
         /// Frees every node.
@@ -72,7 +77,9 @@ pub fn SinglyLinkedList(comptime T: type) type {
         }
 
         fn check(list: &Self, c: Cursor) void {
-            if (c.version != list.version) @panic("SinglyLinkedList: stale cursor (the list changed after it was taken)");
+            if (c.id != list.id or c.version != list.version) {
+                @panic("SinglyLinkedList: stale or foreign cursor");
+            }
         }
 
         // ---- cursors --------------------------------------------------------------------------------
@@ -81,7 +88,7 @@ pub fn SinglyLinkedList(comptime T: type) type {
         pub fn first(list: &Self) ?Cursor {
             return unsafe blk: {
                 const nd = list.head orelse break :blk null;
-                break :blk .{ .node = nd, .version = list.version };
+                break :blk .{ .node = nd, .id = list.id, .version = list.version };
             };
         }
 
@@ -90,7 +97,7 @@ pub fn SinglyLinkedList(comptime T: type) type {
             check(list, c);
             return unsafe blk: {
                 const nd = c.node.next orelse break :blk null;
-                break :blk .{ .node = nd, .version = list.version };
+                break :blk .{ .node = nd, .id = list.id, .version = list.version };
             };
         }
 
@@ -118,7 +125,12 @@ pub fn SinglyLinkedList(comptime T: type) type {
         }
 
         /// The value in the node `c`.
-        pub fn get(list: &Self, c: Cursor) T {
+        pub fn get(list: &Self, c: Cursor) region(list.*, c.*) T {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("SinglyLinkedList.get cannot copy a 'unique' element of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             check(list, c);
             return unsafe blk: {
                 break :blk c.node.data;
@@ -148,12 +160,10 @@ pub fn SinglyLinkedList(comptime T: type) type {
 
         /// Adds a node holding `value` at the head.
         pub fn prepend(list: unique Self, value: T) Error!unique Self {
-            const nd = unsafe blk: {
-                break :blk try newNode(list.alloc, value, list.head);
-            };
             const n = list.n + 1;
             const v = list.version + 1;
             return unsafe blk: {
+                const nd = try newNode(list.alloc, value, list.head);
                 break :blk with(move list, .{ .head = nd, .n = n, .version = v });
             };
         }
@@ -161,13 +171,13 @@ pub fn SinglyLinkedList(comptime T: type) type {
         /// Adds a node holding `value` after the node `c`.
         pub fn insertAfter(list: unique Self, c: Cursor, value: T) Error!unique Self {
             check(&list, c);
-            unsafe {
-                const nd = try newNode(list.alloc, value, c.node.next);
-                c.node.next = nd;
-            }
             const n = list.n + 1;
             const v = list.version + 1;
-            return with(move list, .{ .n = n, .version = v });
+            return unsafe blk: {
+                const nd = try newNode(list.alloc, value, c.node.next);
+                c.node.next = nd;
+                break :blk with(move list, .{ .n = n, .version = v });
+            };
         }
 
         /// Adds a node holding `value` at the end (walks the list).
@@ -209,7 +219,9 @@ pub fn SinglyLinkedList(comptime T: type) type {
             };
             const n = list.n - 1;
             const ver = list.version + 1;
-            return .{ with(move list, .{ .n = n, .version = ver }), value };
+            return unsafe blk: {
+                break :blk .{ with(move list, .{ .n = n, .version = ver }), value };
+            };
         }
 
         /// Removes the node `c` (walks the list to find the node before it) and returns its value.
@@ -223,7 +235,7 @@ pub fn SinglyLinkedList(comptime T: type) type {
                 return .{ move l2, v.? };
             }
             const prev_cur: Cursor = unsafe blk: {
-                break :blk .{ .node = predecessor(list.head.?, c.node), .version = list.version };
+                break :blk .{ .node = predecessor(list.head.?, c.node), .id = list.id, .version = list.version };
             };
             const l2, const v = list.removeNext(prev_cur);
             return .{ move l2, v.? };
@@ -237,22 +249,20 @@ pub fn SinglyLinkedList(comptime T: type) type {
 
         /// Frees every node; the list is empty afterwards.
         pub fn clear(list: unique Self) unique Self {
-            unsafe {
-                freeChain(list.alloc, list.head);
-            }
             const v = list.version + 1;
-            return with(move list, .{ .head = null, .n = 0, .version = v });
+            return unsafe blk: {
+                freeChain(list.alloc, list.head);
+                break :blk with(move list, .{ .head = null, .n = 0, .version = v });
+            };
         }
 
         // ---- reordering -----------------------------------------------------------------------------
 
         /// Reverses the order of the nodes in place.
         pub fn reverse(list: unique Self) unique Self {
-            const new_head = unsafe blk: {
-                break :blk reverseFrom(list.head, null);
-            };
             const v = list.version + 1;
             return unsafe blk: {
+                const new_head = reverseFrom(list.head, null);
                 break :blk with(move list, .{ .head = new_head, .version = v });
             };
         }

@@ -13,6 +13,8 @@ const BufMap = @This();
 
 const Table = RawHashMap([]u8, []u8);
 
+pub const unsafe_init = true;
+
 table: Table,
 
 pub const Error = mem.Allocator.Error;
@@ -20,22 +22,24 @@ pub const Error = mem.Allocator.Error;
 pub const Entry = Table.Entry;
 
 pub fn init(a: mem.Allocator) unique BufMap {
-    return .{ .table = Table.init(a) };
+    return unsafe blk: {
+        break :blk .{ .table = Table.init(a) };
+    };
 }
 
 /// Frees every key and value and the table.
 pub fn deinit(self: unique BufMap) void {
-    freeAll(&self.table, self.table.alloc, self.table.iterator());
-    self.table.free();
+    unsafe {
+        freeAll(&self.table, self.table.alloc, self.table.iterator());
+        self.table.free();
+    }
 }
 
-fn freeAll(table: &Table, a: mem.Allocator, it: Table.Iterator) void {
+unsafe fn freeAll(table: &Table, a: mem.Allocator, it: Table.Iterator) void {
     const it2, const entry = it.next(table);
     const e = entry orelse return;
-    unsafe {
-        freeRaw(a, e.key);
-        freeRaw(a, e.value);
-    }
+    freeRaw(a, e.key);
+    freeRaw(a, e.value);
     tail return freeAll(table, a, it2);
 }
 
@@ -58,6 +62,10 @@ unsafe fn freeRaw(a: mem.Allocator, s: []u8) void {
 /// Same as `put`, but takes ownership of `key` and `value` (allocated from the map's allocator) instead of
 /// copying them. If `key` is in the map already, the old key and value are freed.
 pub fn putMove(self: unique BufMap, key: unique mem.OwnedSlice(u8), value: unique mem.OwnedSlice(u8)) Error!unique BufMap {
+    const tag = self.table.alloc.ownerTag();
+    if (key.owner_vtable != tag[0] or key.owner_ptr != tag[1] or value.owner_vtable != tag[0] or value.owner_ptr != tag[1]) {
+        @panic("BufMap.putMove: key or value was allocated by a different allocator");
+    }
     // `key`/`value` are bare allocations from here on: the map owns them (OwnedSlice has no destructor), so
     // the slices are built from the raw pointers and do not borrow the owned values.
     const k: []u8 = unsafe blk: {
@@ -72,22 +80,20 @@ pub fn putMove(self: unique BufMap, key: unique mem.OwnedSlice(u8), value: uniqu
 }
 
 fn adopt(self: unique BufMap, k: []u8, v: []u8) Error!unique BufMap {
-    const a = self.table.alloc;
-    const t0, const old = self.table.fetchRemove(k);
-    if (old) |e| {
-        unsafe {
+    return unsafe blk: {
+        const a = self.table.alloc;
+        const t0, const old = self.table.fetchRemove(k);
+        if (old) |e| {
             freeRaw(a, e.key);
             freeRaw(a, e.value);
         }
-    }
-    const t1 = t0.put(k, v) catch |err| {
-        unsafe {
+        const t1 = t0.put(k, v) catch |err| {
             freeRaw(a, k);
             freeRaw(a, v);
-        }
-        return err;
+            break :blk err;
+        };
+        break :blk with(move self, .{ .table = t1 });
     };
-    return with(move self, .{ .table = t1 });
 }
 
 /// A string detached from the borrow checker: `put` frees the old value only after the new one is stored.
@@ -106,52 +112,43 @@ unsafe fn freeDetached(a: mem.Allocator, d: Detached) void {
 
 /// Maps a copy of `key` to a copy of `value` (replacing the value of an existing key).
 pub fn put(self: unique BufMap, key: []u8, value: []u8) region(self) Error!unique BufMap {
-    const value_copy = unsafe blk: {
-        break :blk try dupeRaw(self.table.alloc, value);
-    };
-    const existing_entry = self.table.getEntry(key);
-    const old_value: ?Detached = unsafe blk: {
-        const e = existing_entry orelse break :blk null;
-        break :blk detach(e.value);
-    };
-    // an existing key stays as it is stored; only the value changes
-    const key_copy: []u8 = if (existing_entry) |e| e.key else (unsafe blk: {
-        break :blk dupeRaw(self.table.alloc, key);
-    }) catch |err| {
-        unsafe {
+    return unsafe blk: {
+        const value_copy = try dupeRaw(self.table.alloc, value);
+        const existing_entry = self.table.getEntry(key);
+        const old_value: ?Detached = if (existing_entry) |e| detach(e.value) else null;
+        // an existing key stays as it is stored; only the value changes
+        const key_copy: []u8 = if (existing_entry) |e| e.key else dupeRaw(self.table.alloc, key) catch |err| {
             freeRaw(self.table.alloc, value_copy);
-        }
-        return err;
-    };
-    const t = self.table.put(key_copy, value_copy) catch |err| {
-        unsafe {
+            break :blk err;
+        };
+        const t = self.table.put(key_copy, value_copy) catch |err| {
             if (old_value == null) freeRaw(self.table.alloc, key_copy);
             freeRaw(self.table.alloc, value_copy);
-        }
-        return err;
-    };
-    if (old_value) |d| {
-        unsafe {
+            break :blk err;
+        };
+        if (old_value) |d| {
             freeDetached(self.table.alloc, d);
         }
-    }
-    return with(move self, .{ .table = t });
+        break :blk with(move self, .{ .table = t });
+    };
 }
 
-pub fn get(self: &BufMap, key: []u8) ?[]u8 {
-    return self.table.get(key);
+pub fn get(self: &BufMap, key: []u8) region(self) ?[]u8 {
+    return unsafe blk: {
+        break :blk self.table.get(key);
+    };
 }
 
 /// Removes `key` (and frees the copies) if the map has it.
 pub fn remove(self: unique BufMap, key: []u8) unique BufMap {
-    const t, const entry = self.table.fetchRemove(key);
-    if (entry) |e| {
-        unsafe {
+    return unsafe blk: {
+        const t, const entry = self.table.fetchRemove(key);
+        if (entry) |e| {
             freeRaw(self.table.alloc, e.key);
             freeRaw(self.table.alloc, e.value);
         }
-    }
-    return with(move self, .{ .table = t });
+        break :blk with(move self, .{ .table = t });
+    };
 }
 
 pub fn count(self: &BufMap) usize {
@@ -162,8 +159,10 @@ pub fn count(self: &BufMap) usize {
 pub const Iterator = struct {
     inner: Table.Iterator,
 
-    pub fn next(it: Iterator, map: &BufMap) struct { Iterator, ?Entry } {
-        const inner2, const entry = it.inner.next(&map.table);
+    pub fn next(it: Iterator, map: &BufMap) region(map) struct { Iterator, ?Entry } {
+        const inner2, const entry = unsafe blk: {
+            break :blk it.inner.next(&map.table);
+        };
         return .{ .{ .inner = inner2 }, entry };
     }
 };

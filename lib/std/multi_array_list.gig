@@ -87,7 +87,9 @@ pub fn MultiArrayList(comptime T: type) type {
         // ---- lifecycle ------------------------------------------------------------------------------
 
         pub fn init(allocator: mem.Allocator) unique Self {
-            return .{ .alloc = allocator, .bytes = null, .len = 0, .capacity = 0, ._marker = .{} };
+            return unsafe blk: {
+                break :blk .{ .alloc = allocator, .bytes = null, .len = 0, .capacity = 0, ._marker = .{} };
+            };
         }
 
         /// A list with room for `n` elements.
@@ -115,6 +117,11 @@ pub fn MultiArrayList(comptime T: type) type {
 
         /// The element at `index`, assembled from the field arrays.
         pub fn get(self: &Self, index: usize) region(self.*) T {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("MultiArrayList.get cannot copy a 'unique' element of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (index >= self.len) @panic("MultiArrayList.get: index out of bounds");
             return unsafe blk: {
                 break :blk compose(self.bytes.?, self.capacity, index);
@@ -196,15 +203,13 @@ pub fn MultiArrayList(comptime T: type) type {
             if (new_capacity < self.len) @panic("MultiArrayList.setCapacity: smaller than the length");
             if (new_capacity == self.capacity) return move self;
             if (new_capacity == 0) {
-                unsafe {
+                return unsafe blk: {
                     if (self.bytes) |b| self.alloc.vtable.freeBytes(self.alloc.ptr, b, totalBytes(self.capacity));
-                }
-                return with(move self, .{ .bytes = null, .capacity = 0 });
+                    break :blk with(move self, .{ .bytes = null, .capacity = 0 });
+                };
             }
-            const fresh = unsafe blk: {
-                break :blk try relocate(&self, new_capacity);
-            };
             return unsafe blk: {
+                const fresh = try relocate(&self, new_capacity);
                 break :blk with(move self, .{ .bytes = fresh, .capacity = new_capacity });
             };
         }
@@ -230,11 +235,9 @@ pub fn MultiArrayList(comptime T: type) type {
             if (new_len >= cut.capacity) return cut;
             if (new_len == 0) return cut.setCapacity(0) catch unreachable;
             // shrinking needs a smaller block; if there is no memory for it, keep the bigger one
-            const smaller: ?[*]raw u8 = unsafe blk: {
-                break :blk relocate(&cut, new_len) catch break :blk null;
-            };
-            const b = smaller orelse return cut;
             return unsafe blk: {
+                const smaller: ?[*]raw u8 = relocate(&cut, new_len) catch null;
+                const b = smaller orelse break :blk move cut;
                 break :blk with(move cut, .{ .bytes = b, .capacity = new_len });
             };
         }
@@ -242,11 +245,15 @@ pub fn MultiArrayList(comptime T: type) type {
         /// Drops the elements after the first `new_len`.
         pub fn shrinkRetainingCapacity(self: unique Self, new_len: usize) unique Self {
             if (new_len > self.len) @panic("MultiArrayList.shrinkRetainingCapacity: new length is larger");
-            return with(move self, .{ .len = new_len });
+            return unsafe blk: {
+                break :blk with(move self, .{ .len = new_len });
+            };
         }
 
         pub fn clearRetainingCapacity(self: unique Self) unique Self {
-            return with(move self, .{ .len = 0 });
+            return unsafe blk: {
+                break :blk with(move self, .{ .len = 0 });
+            };
         }
 
         pub fn clearAndFree(self: unique Self) unique Self {
@@ -264,11 +271,11 @@ pub fn MultiArrayList(comptime T: type) type {
         /// Appends `elem`; there must be room (panics otherwise).
         pub fn appendAssumeCapacity(self: unique Self, elem: T) unique Self {
             if (self.len >= self.capacity) @panic("MultiArrayList.appendAssumeCapacity: no capacity");
-            unsafe {
-                store(self.bytes.?, self.capacity, self.len, elem);
-            }
             const n = self.len + 1;
-            return with(move self, .{ .len = n });
+            return unsafe blk: {
+                store(self.bytes.?, self.capacity, self.len, elem);
+                break :blk with(move self, .{ .len = n });
+            };
         }
 
         /// Appends `elem`, failing with `error.OutOfMemory` instead of growing.
@@ -281,7 +288,8 @@ pub fn MultiArrayList(comptime T: type) type {
         pub fn insert(self: unique Self, index: usize, elem: T) Error!unique Self {
             if (index > self.len) @panic("MultiArrayList.insert: index out of bounds");
             const room = try self.ensureUnusedCapacity(1);
-            unsafe {
+            const n = room.len + 1;
+            return unsafe blk: {
                 const base = room.bytes.?;
                 inline for (0..nfields) |i| {
                     const p = fieldPtr(base, i, room.capacity);
@@ -291,55 +299,61 @@ pub fn MultiArrayList(comptime T: type) type {
                     }
                 }
                 store(base, room.capacity, index, elem);
-            }
-            const n = room.len + 1;
-            return with(move room, .{ .len = n });
+                break :blk with(move room, .{ .len = n });
+            };
         }
 
         /// Removes and returns the last element, or `null` if the list is empty.
         pub fn pop(self: unique Self) struct { unique Self, ?T } {
             if (self.len == 0) return .{ move self, null };
-            const last = self.get(self.len - 1);
             const n = self.len - 1;
-            return .{ with(move self, .{ .len = n }), last };
+            return unsafe blk: {
+                const last = compose(self.bytes.?, self.capacity, n);
+                break :blk .{ with(move self, .{ .len = n }), last };
+            };
         }
 
         /// Removes the element at `index` by moving the last element into its place, and returns it.
         pub fn swapRemove(self: unique Self, index: usize) struct { unique Self, T } {
             if (index >= self.len) @panic("MultiArrayList.swapRemove: index out of bounds");
-            const removed = self.get(index);
-            unsafe {
+            const n = self.len - 1;
+            return unsafe blk: {
                 const base = self.bytes.?;
+                const removed = compose(base, self.capacity, index);
                 inline for (0..nfields) |i| {
                     const p = fieldPtr(base, i, self.capacity);
-                    p[index] = p[self.len - 1];
+                    p[index] = p[n];
                 }
-            }
-            const n = self.len - 1;
-            return .{ with(move self, .{ .len = n }), removed };
+                break :blk .{ with(move self, .{ .len = n }), removed };
+            };
         }
 
         /// Removes the element at `index`, keeping the order of the others, and returns it.
         pub fn orderedRemove(self: unique Self, index: usize) struct { unique Self, T } {
             if (index >= self.len) @panic("MultiArrayList.orderedRemove: index out of bounds");
-            const removed = self.get(index);
-            unsafe {
+            const n = self.len - 1;
+            return unsafe blk: {
                 const base = self.bytes.?;
+                const removed = compose(base, self.capacity, index);
                 inline for (0..nfields) |i| {
                     const p = fieldPtr(base, i, self.capacity);
                     for (0..self.len - index - 1) |k| {
                         p[index + k] = p[index + k + 1];
                     }
                 }
-            }
-            const n = self.len - 1;
-            return .{ with(move self, .{ .len = n }), removed };
+                break :blk .{ with(move self, .{ .len = n }), removed };
+            };
         }
 
         // ---- copying, views, sorting ----------------------------------------------------------------
 
         /// A copy of the list with its own allocation.
-        pub fn clone(self: &Self) Error!unique Self {
+        pub fn clone(self: &Self) region(self.*) Error!unique Self {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("MultiArrayList.clone cannot duplicate 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (self.len == 0) return init(self.alloc);
             return unsafe blk: {
                 const bytes = try self.alloc.vtable.allocBytes(self.alloc.ptr, totalBytes(self.len), @alignOf(T));
@@ -354,13 +368,14 @@ pub fn MultiArrayList(comptime T: type) type {
             };
         }
 
-        /// A read-only view of the field arrays that does not change when the list does.
+        /// A read-only view of the field arrays borrowed from the list.
         pub const Slice = struct {
             bytes: ?[*]raw u8,
             len: usize,
             capacity: usize,
+            _owner: [0]&Self = .{},
 
-            pub fn items(self: &Slice, comptime field: Field) []FieldType(field) {
+            pub fn items(self: &Slice, comptime field: Field) region(self) []FieldType(field) {
                 const F = FieldType(field);
                 return unsafe blk: {
                     const base = self.bytes orelse break :blk &.{};
@@ -370,9 +385,9 @@ pub fn MultiArrayList(comptime T: type) type {
             }
         };
 
-        pub fn slice(self: &Self) Slice {
+        pub fn slice(self: &Self) region(self) Slice {
             return unsafe blk: {
-                break :blk .{ .bytes = self.bytes, .len = self.len, .capacity = self.capacity };
+                break :blk .{ .bytes = self.bytes, .len = self.len, .capacity = self.capacity, ._owner = .{} };
             };
         }
 

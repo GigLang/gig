@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 pub const unsafe_init = true;
 
 /// The state of the source: what `ctx` means is up to the source that made the handle.
-ctx: usize,
+ctx: ?*raw anyopaque,
 vtable: &VTable,
 _unsync: [0]*raw u8 = .{},
 
@@ -33,13 +33,13 @@ pub const VTable = struct {
     /// Makes at least `n` unread bytes available to `buffered`, reading from the source as needed; `n` is at
     /// most `capacity`. When the stream ends first the bytes that are there stay buffered and the result is
     /// `error.EndOfStream`.
-    fill: &fn (usize, usize) Error!void,
+    fill: &unsafe fn (?*raw anyopaque, usize) Error!void,
     /// The bytes that are buffered and not yet consumed.
-    buffered: &fn (usize) []u8,
+    buffered: &unsafe fn (?*raw anyopaque) []u8,
     /// Consumes `n` buffered bytes.
-    toss: &fn (usize, usize) void,
+    toss: &unsafe fn (?*raw anyopaque, usize) void,
     /// The most bytes that `fill` can make available at once.
-    capacity: &fn (usize) usize,
+    capacity: &unsafe fn (?*raw anyopaque) usize,
 };
 
 pub const Error = error{
@@ -68,13 +68,13 @@ pub const DelimiterError = error{
 };
 
 /// A handle for a custom source: `ctx` is whatever the vtable functions need to find their state.
-pub unsafe fn init(ctx: usize, vtable: &VTable) Reader {
+pub unsafe fn init(ctx: ?*raw anyopaque, vtable: &VTable) Reader {
     return .{ .ctx = ctx, .vtable = vtable };
 }
 
 /// A reader of a stream that has ended.
 pub const ending: Reader = unsafe blk: {
-    break :blk .{ .ctx = 0, .vtable = &ending_vtable };
+    break :blk .{ .ctx = null, .vtable = &ending_vtable };
 };
 
 const ending_vtable: VTable = .{
@@ -84,29 +84,29 @@ const ending_vtable: VTable = .{
     .capacity = &endingCapacity,
 };
 
-fn endingFill(ctx: usize, n: usize) Error!void {
+unsafe fn endingFill(ctx: ?*raw anyopaque, n: usize) Error!void {
     _ = ctx;
     if (n != 0) return error.EndOfStream;
 }
 
-fn endingBuffered(ctx: usize) []u8 {
+unsafe fn endingBuffered(ctx: ?*raw anyopaque) []u8 {
     _ = ctx;
     return &.{};
 }
 
-fn endingToss(ctx: usize, n: usize) void {
+unsafe fn endingToss(ctx: ?*raw anyopaque, n: usize) void {
     _ = ctx;
     std.debug.assert(n == 0);
 }
 
-fn endingCapacity(ctx: usize) usize {
+unsafe fn endingCapacity(ctx: ?*raw anyopaque) usize {
     _ = ctx;
     return 0;
 }
 
 /// A reader of a stream that fails.
 pub const failing: Reader = unsafe blk: {
-    break :blk .{ .ctx = 0, .vtable = &failing_vtable };
+    break :blk .{ .ctx = null, .vtable = &failing_vtable };
 };
 
 const failing_vtable: VTable = .{
@@ -116,16 +116,14 @@ const failing_vtable: VTable = .{
     .capacity = &endingCapacity,
 };
 
-fn failingFill(ctx: usize, n: usize) Error!void {
+unsafe fn failingFill(ctx: ?*raw anyopaque, n: usize) Error!void {
     _ = ctx;
     _ = n;
     return error.ReadFailed;
 }
 
-fn addressOf(source: anytype) usize {
-    return unsafe blk: {
-        break :blk @intFromPtr(source);
-    };
+unsafe fn ptrOf(source: anytype) *raw anyopaque {
+    return @ptrCast(@constCast(source));
 }
 
 // ---- sources ------------------------------------------------------------------------------------------
@@ -144,9 +142,9 @@ pub const Fixed = struct {
         };
     }
 
-    pub fn reader(self: &Fixed) Reader {
+    pub fn reader(self: &Fixed) region(self) Reader {
         return unsafe blk: {
-            break :blk .{ .ctx = addressOf(self), .vtable = &vtable };
+            break :blk .{ .ctx = ptrOf(self), .vtable = &vtable };
         };
     }
 
@@ -162,33 +160,25 @@ pub const Fixed = struct {
         .capacity = &fixedCapacity,
     };
 
-    fn fixedFill(ctx: usize, n: usize) Error!void {
-        return unsafe blk: {
-            const s: *raw Fixed = @ptrFromInt(ctx);
-            if (s.data.len - s.seek < n) break :blk error.EndOfStream;
-        };
+    unsafe fn fixedFill(ctx: ?*raw anyopaque, n: usize) Error!void {
+        const s: *raw Fixed = @ptrCast(@alignCast(ctx.?));
+        if (s.data.len - s.seek < n) return error.EndOfStream;
     }
 
-    fn fixedBuffered(ctx: usize) []u8 {
-        return unsafe blk: {
-            const s: *raw Fixed = @ptrFromInt(ctx);
-            break :blk s.data[s.seek..];
-        };
+    unsafe fn fixedBuffered(ctx: ?*raw anyopaque) []u8 {
+        const s: *raw Fixed = @ptrCast(@alignCast(ctx.?));
+        return s.data[s.seek..];
     }
 
-    fn fixedToss(ctx: usize, n: usize) void {
-        unsafe {
-            const s: *raw Fixed = @ptrFromInt(ctx);
-            std.debug.assert(n <= s.data.len - s.seek);
-            s.seek = s.seek + n;
-        }
+    unsafe fn fixedToss(ctx: ?*raw anyopaque, n: usize) void {
+        const s: *raw Fixed = @ptrCast(@alignCast(ctx.?));
+        std.debug.assert(n <= s.data.len - s.seek);
+        s.seek = s.seek + n;
     }
 
-    fn fixedCapacity(ctx: usize) usize {
-        return unsafe blk: {
-            const s: *raw Fixed = @ptrFromInt(ctx);
-            break :blk s.data.len;
-        };
+    unsafe fn fixedCapacity(ctx: ?*raw anyopaque) usize {
+        const s: *raw Fixed = @ptrCast(@alignCast(ctx.?));
+        return s.data.len;
     }
 };
 
@@ -212,9 +202,9 @@ pub fn Fd(comptime N: usize) type {
             };
         }
 
-        pub fn reader(self: &Self) Reader {
+        pub fn reader(self: &Self) region(self) Reader {
             return unsafe blk: {
-                break :blk .{ .ctx = addressOf(self), .vtable = &vtable };
+                break :blk .{ .ctx = ptrOf(self), .vtable = &vtable };
             };
         }
 
@@ -225,12 +215,10 @@ pub fn Fd(comptime N: usize) type {
             .capacity = &fdCapacity,
         };
 
-        fn fdFill(ctx: usize, n: usize) Error!void {
+        unsafe fn fdFill(ctx: ?*raw anyopaque, n: usize) Error!void {
             std.debug.assert(n <= N);
-            return unsafe blk: {
-                const s: *raw Self = @ptrFromInt(ctx);
-                break :blk fillFrom(s, n);
-            };
+            const s: *raw Self = @ptrCast(@alignCast(ctx.?));
+            return fillFrom(s, n);
         }
 
         unsafe fn fillFrom(s: *raw Self, n: usize) Error!void {
@@ -249,23 +237,19 @@ pub fn Fd(comptime N: usize) type {
             tail return fillFrom(s, n);
         }
 
-        fn fdBuffered(ctx: usize) []u8 {
-            return unsafe blk: {
-                const s: *raw Self = @ptrFromInt(ctx);
-                const ro: [*]raw const u8 = @ptrCast(&s.buf);
-                break :blk ro[s.start..s.end];
-            };
+        unsafe fn fdBuffered(ctx: ?*raw anyopaque) []u8 {
+            const s: *raw Self = @ptrCast(@alignCast(ctx.?));
+            const ro: [*]raw const u8 = @ptrCast(&s.buf);
+            return ro[s.start..s.end];
         }
 
-        fn fdToss(ctx: usize, n: usize) void {
-            unsafe {
-                const s: *raw Self = @ptrFromInt(ctx);
-                std.debug.assert(n <= s.end - s.start);
-                s.start = s.start + n;
-            }
+        unsafe fn fdToss(ctx: ?*raw anyopaque, n: usize) void {
+            const s: *raw Self = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(n <= s.end - s.start);
+            s.start = s.start + n;
         }
 
-        fn fdCapacity(ctx: usize) usize {
+        unsafe fn fdCapacity(ctx: ?*raw anyopaque) usize {
             _ = ctx;
             return N;
         }
@@ -306,12 +290,16 @@ unsafe fn sysRead(fd: usize, buf: [*]raw u8, len: usize) usize {
 
 /// Makes sure `n` unread bytes are buffered. `n` must not exceed the capacity of the source.
 pub fn fill(r: &Reader, n: usize) Error!void {
-    return r.vtable.fill(r.ctx, n);
+    return unsafe blk: {
+        break :blk r.vtable.fill(r.ctx, n);
+    };
 }
 
 /// The unread bytes that are buffered right now.
 pub fn buffered(r: &Reader) []u8 {
-    return r.vtable.buffered(r.ctx);
+    return unsafe blk: {
+        break :blk r.vtable.buffered(r.ctx);
+    };
 }
 
 pub fn bufferedLen(r: &Reader) usize {
@@ -320,12 +308,16 @@ pub fn bufferedLen(r: &Reader) usize {
 
 /// The most bytes that can be buffered at once.
 pub fn capacity(r: &Reader) usize {
-    return r.vtable.capacity(r.ctx);
+    return unsafe blk: {
+        break :blk r.vtable.capacity(r.ctx);
+    };
 }
 
 /// Consumes `n` buffered bytes.
 pub fn toss(r: &Reader, n: usize) void {
-    r.vtable.toss(r.ctx, n);
+    unsafe {
+        r.vtable.toss(r.ctx, n);
+    }
 }
 
 /// Consumes everything that is buffered.

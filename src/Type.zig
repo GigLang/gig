@@ -139,10 +139,13 @@ pub fn isAffine(ty: Type, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
     if (ty.isUnique(zcu)) return true;
     if (ty.isFrozen(zcu)) return false;
-    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
         .opt_type => |child| Type.fromInterned(child).isAffine(zcu),
         .error_union_type => |eu| Type.fromInterned(eu.payload_type).isAffine(zcu),
         .array_type => |arr| Type.fromInterned(arr.child).isAffine(zcu),
+        .vector_type => |vec| Type.fromInterned(vec.child).isAffine(zcu),
         .tuple_type => |tup| blk: {
             for (tup.types.get(ip)) |ft| {
                 if (Type.fromInterned(ft).isAffine(zcu)) break :blk true;
@@ -150,7 +153,7 @@ pub fn isAffine(ty: Type, zcu: *const Zcu) bool {
             break :blk false;
         },
         .struct_type => blk: {
-            const st = ip.loadStructType(ty.toIntern());
+            const st = ip.loadStructType(base);
             for (st.field_types.get(ip)) |ft| {
                 if (ft == .none) continue;
                 if (Type.fromInterned(ft).isAffine(zcu)) break :blk true;
@@ -158,7 +161,7 @@ pub fn isAffine(ty: Type, zcu: *const Zcu) bool {
             break :blk false;
         },
         .union_type => blk: {
-            const un = ip.loadUnionType(ty.toIntern());
+            const un = ip.loadUnionType(base);
             for (un.field_types.get(ip)) |ft| {
                 if (ft == .none) continue;
                 if (Type.fromInterned(ft).isAffine(zcu)) break :blk true;
@@ -180,6 +183,7 @@ pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
         .opt_type => |child| Type.fromInterned(child).containsRawPtr(zcu),
         .error_union_type => |eu| Type.fromInterned(eu.payload_type).containsRawPtr(zcu),
         .array_type => |arr| Type.fromInterned(arr.child).containsRawPtr(zcu),
+        .vector_type => |vec| Type.fromInterned(vec.child).containsRawPtr(zcu),
         .tuple_type => |tup| blk: {
             for (tup.types.get(ip)) |ft| {
                 if (Type.fromInterned(ft).containsRawPtr(zcu)) break :blk true;
@@ -207,7 +211,7 @@ pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
 }
 
 /// Returns true if `ty` directly exposes a raw pointer (`*raw`/`[*]raw`), including through
-/// optionals, error unions, arrays, tuples, or safe references, without crossing into an
+/// optionals, error unions, arrays, vectors, tuples, or safe references, without crossing into an
 /// encapsulating named struct/union handle (such as `mem.Allocator` or `mem.OwnedSlice`).
 pub fn hasExposedRawPtr(ty: Type, zcu: *const Zcu) bool {
     if (ty.toIntern() == .none) return false;
@@ -219,8 +223,29 @@ pub fn hasExposedRawPtr(ty: Type, zcu: *const Zcu) bool {
         .opt_type => |child| Type.fromInterned(child).hasExposedRawPtr(zcu),
         .error_union_type => |eu| Type.fromInterned(eu.payload_type).hasExposedRawPtr(zcu),
         .array_type => |arr| Type.fromInterned(arr.child).hasExposedRawPtr(zcu),
+        .vector_type => |vec| Type.fromInterned(vec.child).hasExposedRawPtr(zcu),
         .tuple_type => |tup| blk: {
             for (tup.types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).hasExposedRawPtr(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+/// Returns true if `ty` is a non-tuple struct that directly declares at least one field exposing a raw pointer.
+/// Constructing or `with(...)`-updating such a struct in safe code could break raw-pointer safety invariants.
+pub fn hasDirectRawPtrField(ty: Type, zcu: *const Zcu) bool {
+    if (ty.toIntern() == .none) return false;
+    const ip = &zcu.intern_pool;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
+        .struct_type => blk: {
+            const st = ip.loadStructType(base);
+            for (st.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
                 if (Type.fromInterned(ft).hasExposedRawPtr(zcu)) break :blk true;
             }
             break :blk false;
@@ -286,6 +311,7 @@ fn containsVTableStructByValueImpl(ty: Type, zcu: *const Zcu, visited: *VisitedT
         .opt_type => |child| containsVTableStructByValueImpl(.fromInterned(child), zcu, visited),
         .error_union_type => |eu| containsVTableStructByValueImpl(.fromInterned(eu.payload_type), zcu, visited),
         .array_type => |arr| containsVTableStructByValueImpl(.fromInterned(arr.child), zcu, visited),
+        .vector_type => |vec| containsVTableStructByValueImpl(.fromInterned(vec.child), zcu, visited),
         .tuple_type => |tup| blk: {
             for (tup.types.get(ip)) |ft| {
                 if (containsVTableStructByValueImpl(.fromInterned(ft), zcu, visited)) break :blk true;
@@ -347,6 +373,7 @@ fn containsBorrowImpl(ty: Type, zcu: *const Zcu, visited: *VisitedTypes) bool {
         .opt_type => |child| containsBorrowImpl(.fromInterned(child), zcu, visited),
         .error_union_type => |eu| containsBorrowImpl(.fromInterned(eu.payload_type), zcu, visited),
         .array_type => |arr| containsBorrowImpl(.fromInterned(arr.child), zcu, visited),
+        .vector_type => |vec| containsBorrowImpl(.fromInterned(vec.child), zcu, visited),
         .tuple_type => |tup| blk: {
             for (tup.types.get(ip)) |ft| {
                 if (containsBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
@@ -354,6 +381,8 @@ fn containsBorrowImpl(ty: Type, zcu: *const Zcu, visited: *VisitedTypes) bool {
             break :blk false;
         },
         .struct_type => blk: {
+            const region_ty = zcu.std_lang_decl_values.get(.Region);
+            if (region_ty != .none and base == region_ty) break :blk true;
             switch (visited.enter(base)) {
                 .seen => break :blk false,
                 .overflow => break :blk true,
@@ -408,6 +437,7 @@ fn containsDataBorrowImpl(ty: Type, zcu: *const Zcu, visited: *VisitedTypes) boo
         .opt_type => |child| containsDataBorrowImpl(.fromInterned(child), zcu, visited),
         .error_union_type => |eu| containsDataBorrowImpl(.fromInterned(eu.payload_type), zcu, visited),
         .array_type => |arr| containsDataBorrowImpl(.fromInterned(arr.child), zcu, visited),
+        .vector_type => |vec| containsDataBorrowImpl(.fromInterned(vec.child), zcu, visited),
         .tuple_type => |tup| blk: {
             for (tup.types.get(ip)) |ft| {
                 if (containsDataBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
@@ -415,6 +445,8 @@ fn containsDataBorrowImpl(ty: Type, zcu: *const Zcu, visited: *VisitedTypes) boo
             break :blk false;
         },
         .struct_type => blk: {
+            const region_ty = zcu.std_lang_decl_values.get(.Region);
+            if (region_ty != .none and base == region_ty) break :blk true;
             switch (visited.enter(base)) {
                 .seen => break :blk false,
                 .overflow => break :blk true,
@@ -467,6 +499,7 @@ fn containsFnOrVTableBorrowImpl(ty: Type, zcu: *const Zcu, visited: *VisitedType
         .opt_type => |child| containsFnOrVTableBorrowImpl(.fromInterned(child), zcu, visited),
         .error_union_type => |eu| containsFnOrVTableBorrowImpl(.fromInterned(eu.payload_type), zcu, visited),
         .array_type => |arr| containsFnOrVTableBorrowImpl(.fromInterned(arr.child), zcu, visited),
+        .vector_type => |vec| containsFnOrVTableBorrowImpl(.fromInterned(vec.child), zcu, visited),
         .tuple_type => |tup| blk: {
             for (tup.types.get(ip)) |ft| {
                 if (containsFnOrVTableBorrowImpl(.fromInterned(ft), zcu, visited)) break :blk true;
@@ -533,6 +566,7 @@ fn hasUnfrozenInteriorRawOrUniqueImpl(ty: Type, zcu: *const Zcu, visited: *Visit
         .opt_type => |child| hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(child), zcu, visited),
         .error_union_type => |eu| hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(eu.payload_type), zcu, visited),
         .array_type => |arr| hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(arr.child), zcu, visited),
+        .vector_type => |vec| hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(vec.child), zcu, visited),
         .tuple_type => |tup| blk: {
             for (tup.types.get(ip)) |ft| {
                 if (hasUnfrozenInteriorRawOrUniqueImpl(.fromInterned(ft), zcu, visited)) break :blk true;

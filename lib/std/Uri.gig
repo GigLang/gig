@@ -102,17 +102,18 @@ pub const Component = union(enum) {
     /// `raw` percent-encoded: each byte for which `isValidChar` is false becomes `%XX` (upper case hex).
     /// The result is an array of capacity `N` and its length. Zig: `percentEncode(writer, @"raw", isValidChar)`.
     pub fn percentEncode(comptime N: usize, raw_text: []u8, isValidChar: &fn (u8) bool) error{NoSpaceLeft}!struct { [N]u8, usize } {
-        const len = encodedLen(raw_text, isValidChar, 0, 0);
-        if (len > N) return error.NoSpaceLeft;
-        const context = EncodeContext{ .text = raw_text, .isValidChar = isValidChar };
-        const result = textbuf.arrayWritten(u8, N, 0, context, &writeEncoded);
-        return .{ result[0], result[1] };
+        const cell: struct { items: [N]u8 } = .{ .items = @splat(runtimeZero()) };
+        const len = unsafe blk: {
+            const dst: [*]raw u8 = @ptrCast(@constCast(&cell.items));
+            break :blk try writeEncodedChecked(raw_text, isValidChar, dst, N, 0, 0);
+        };
+        return .{ cell.items, len };
     }
 
     /// As `percentEncode`, into a buffer that `allocator` provides.
     pub fn percentEncodeAlloc(allocator: Allocator, raw_text: []u8, isValidChar: &fn (u8) bool) Allocator.Error!unique OwnedSlice(u8) {
-        const context = EncodeContext{ .text = raw_text, .isValidChar = isValidChar };
-        return textbuf.ownedWritten(u8, allocator, encodedLen(raw_text, isValidChar, 0, 0), 0, context, &writeEncoded);
+        const initial = try allocator.alloc(u8, raw_text.len, 0);
+        return encodeAllocFrom(allocator, raw_text, isValidChar, 0, move initial, 0);
     }
 };
 
@@ -146,32 +147,55 @@ unsafe fn putBytes(dst: [*]raw u8, di: usize, bytes: []u8, i: usize) usize {
 
 const hex_digits = "0123456789ABCDEF";
 
-/// The length of `raw[i..]` percent-encoded.
-fn encodedLen(raw_text: []u8, isValidChar: &fn (u8) bool, i: usize, len: usize) usize {
-    if (i >= raw_text.len) return len;
-    tail return encodedLen(raw_text, isValidChar, i + 1, len + @as(usize, if (isValidChar(raw_text[i])) 1 else 3));
+fn runtimeZero() u8 {
+    return 0;
 }
 
-const EncodeContext = struct {
-    text: []u8,
-    isValidChar: &fn (u8) bool,
-};
-
-unsafe fn writeEncoded(context: EncodeContext, dst: [*]raw u8) usize {
-    return writeEncodedFrom(context, dst, 0, 0);
-}
-
-unsafe fn writeEncodedFrom(context: EncodeContext, dst: [*]raw u8, i: usize, di: usize) usize {
-    if (i >= context.text.len) return di;
-    const c = context.text[i];
-    if (context.isValidChar(c)) {
+unsafe fn writeEncodedChecked(raw_text: []u8, isValidChar: &fn (u8) bool, dst: [*]raw u8, cap: usize, i: usize, di: usize) error{NoSpaceLeft}!usize {
+    if (i >= raw_text.len) return di;
+    const c = raw_text[i];
+    if (isValidChar(c)) {
+        if (di + 1 > cap) return error.NoSpaceLeft;
         dst[di] = c;
-        tail return writeEncodedFrom(context, dst, i + 1, di + 1);
+        tail return writeEncodedChecked(raw_text, isValidChar, dst, cap, i + 1, di + 1);
     }
+    if (di + 3 > cap) return error.NoSpaceLeft;
     dst[di] = '%';
     dst[di + 1] = hex_digits[c >> 4];
     dst[di + 2] = hex_digits[c & 15];
-    tail return writeEncodedFrom(context, dst, i + 1, di + 3);
+    tail return writeEncodedChecked(raw_text, isValidChar, dst, cap, i + 1, di + 3);
+}
+
+fn encodeAllocFrom(
+    allocator: Allocator,
+    raw_text: []u8,
+    isValidChar: &fn (u8) bool,
+    i: usize,
+    buf: unique OwnedSlice(u8),
+    di: usize,
+) Allocator.Error!unique OwnedSlice(u8) {
+    if (i >= raw_text.len) {
+        if (di == buf.len) return move buf;
+        return allocator.realloc(u8, move buf, di, 0);
+    }
+    const c = raw_text[i];
+    const valid = isValidChar(c);
+    const need: usize = if (valid) 1 else 3;
+    const grown = if (di + need > buf.len) blk: {
+        const doubled = if (buf.len == 0) @as(usize, 16) else buf.len * 2;
+        const new_cap = if (doubled >= di + need) doubled else di + need;
+        break :blk try allocator.realloc(u8, move buf, new_cap, 0);
+    } else move buf;
+    unsafe {
+        if (valid) {
+            grown.ptr[di] = c;
+        } else {
+            grown.ptr[di] = '%';
+            grown.ptr[di + 1] = hex_digits[c >> 4];
+            grown.ptr[di + 2] = hex_digits[c & 15];
+        }
+    }
+    tail return encodeAllocFrom(allocator, raw_text, isValidChar, i + 1, move grown, di + need);
 }
 
 /// The value of the escape `%XX` at `input[i..]`, if it is one.

@@ -37,7 +37,9 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
 
         /// A queue containing no elements.
         pub fn init(allocator: mem.Allocator, context: Context) unique Self {
-            return .{ .alloc = allocator, .ptr = null, .len = 0, .cap = 0, .ctx = .{ .value = context, .pad = 0 } };
+            return unsafe blk: {
+                break :blk .{ .alloc = allocator, .ptr = null, .len = 0, .cap = 0, .ctx = .{ .value = context, .pad = 0 } };
+            };
         }
 
         /// Free memory used by the queue.
@@ -59,10 +61,10 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
 
         /// Insert a new element, maintaining priority.
         pub fn push(self: unique Self, elem: T) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(self.alloc, self.ptr, self.len, self.cap);
+            const r = try unsafe blk: {
+                const view = Raw.of(self.alloc, self.ptr, self.len, self.cap);
+                break :blk view.append(elem);
             };
-            const r = try view.append(elem);
             const q = adopt(move self, r);
             unsafe {
                 siftUp(&q, q.ptr.?, q.len - 1);
@@ -72,20 +74,25 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
 
         /// Add each element in `elems` to the queue.
         pub fn pushSlice(self: unique Self, elems: []T) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(self.alloc, self.ptr, self.len, self.cap);
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("PriorityQueue.pushSlice cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
+            const r = try unsafe blk: {
+                const view = Raw.of(self.alloc, self.ptr, self.len, self.cap);
+                break :blk view.ensureUnusedCapacity(elems.len);
             };
-            const r = try view.ensureUnusedCapacity(elems.len);
             const q = adopt(move self, r);
             return pushEach(move q, elems, 0);
         }
 
         fn pushEach(q: unique Self, elems: []T, i: usize) unique Self {
             if (i >= elems.len) return q;
-            const view = unsafe blk: {
-                break :blk Raw.of(q.alloc, q.ptr, q.len, q.cap);
+            const r = unsafe blk: {
+                const view = Raw.of(q.alloc, q.ptr, q.len, q.cap);
+                break :blk view.appendAssumeCapacity(elems[i]);
             };
-            const r = view.appendAssumeCapacity(elems[i]);
             const q2 = adopt(move q, r);
             unsafe {
                 siftUp(&q2, q2.ptr.?, q2.len - 1);
@@ -140,6 +147,11 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
 
         /// Look at the highest priority element in the queue. Returns `null` if empty.
         pub fn peek(self: &Self) region(self.*) ?T {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("PriorityQueue.peek cannot copy a 'unique' element of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (self.len == 0) return null;
             return unsafe blk: {
                 break :blk self.ptr.?[0];
@@ -158,14 +170,11 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
         pub fn popIndex(self: unique Self, index: usize) struct { unique Self, T } {
             if (index >= self.len) @panic("PriorityQueue.popIndex: index out of bounds");
             const n = self.len - 1;
-            const item = unsafe blk: {
-                const p = self.ptr.?;
-                const taken = p[index];
-                p[index] = p[n];
-                break :blk taken;
-            };
-            const q = with(move self, .{ .len = n });
-            unsafe {
+            return unsafe blk: {
+                const p0 = self.ptr.?;
+                const item = p0[index];
+                p0[index] = p0[n];
+                const q = with(move self, .{ .len = n });
                 if (index == n) {
                     // last element removed, nothing more to do
                 } else if (index == 0) {
@@ -180,8 +189,8 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
                         siftUp(&q, p, index);
                     }
                 }
-            }
-            return .{ move q, item };
+                break :blk .{ move q, item };
+            };
         }
 
         /// Replace an element in the queue with a new element, maintaining priority. If the element being
@@ -237,19 +246,19 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
 
         /// Ensure that the queue can fit at least `new_capacity` items.
         pub fn ensureTotalCapacity(self: unique Self, new_capacity: usize) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(self.alloc, self.ptr, self.len, self.cap);
+            const r = try unsafe blk: {
+                const view = Raw.of(self.alloc, self.ptr, self.len, self.cap);
+                break :blk view.ensureTotalCapacity(new_capacity);
             };
-            const r = try view.ensureTotalCapacity(new_capacity);
             return adopt(move self, r);
         }
 
         /// Modify the array so that it can hold exactly `new_capacity` items (if that is more than now).
         pub fn ensureTotalCapacityPrecise(self: unique Self, new_capacity: usize) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(self.alloc, self.ptr, self.len, self.cap);
+            const r = try unsafe blk: {
+                const view = Raw.of(self.alloc, self.ptr, self.len, self.cap);
+                break :blk view.ensureTotalCapacityPrecise(new_capacity);
             };
-            const r = try view.ensureTotalCapacityPrecise(new_capacity);
             return adopt(move self, r);
         }
 
@@ -262,27 +271,35 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
         pub fn shrinkAndFree(self: unique Self, new_capacity: usize) unique Self {
             if (new_capacity > self.cap) @panic("PriorityQueue.shrinkAndFree: capacity grows");
             if (new_capacity < self.len) @panic("PriorityQueue.shrinkAndFree: cannot shrink below the length");
-            const view = unsafe blk: {
-                break :blk Raw.of(self.alloc, self.ptr, self.len, self.cap);
+            const r = unsafe blk: {
+                const view = Raw.of(self.alloc, self.ptr, self.len, self.cap);
+                break :blk view.shrinkAndFree(new_capacity);
             };
-            return adopt(move self, view.shrinkAndFree(new_capacity));
+            return adopt(move self, r);
         }
 
         /// Remove all elements.
         pub fn clearRetainingCapacity(self: unique Self) unique Self {
-            return with(move self, .{ .len = 0 });
+            return unsafe blk: {
+                break :blk with(move self, .{ .len = 0 });
+            };
         }
 
         /// Remove all elements and free the buffer.
         pub fn clearAndFree(self: unique Self) unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(self.alloc, self.ptr, self.len, self.cap);
+            const r = unsafe blk: {
+                const view = Raw.of(self.alloc, self.ptr, self.len, self.cap);
+                break :blk view.clearAndFree();
             };
-            return adopt(move self, view.clearAndFree());
+            return adopt(move self, r);
         }
 
         /// The queue takes ownership of `slice` (allocated from `allocator`) and makes it a heap.
         pub fn fromOwnedSlice(allocator: mem.Allocator, slice: unique mem.OwnedSlice(T), context: Context) unique Self {
+            const tag = allocator.ownerTag();
+            if (slice.owner_vtable != tag[0] or slice.owner_ptr != tag[1]) {
+                @panic("PriorityQueue.fromOwnedSlice: slice was allocated by a different allocator");
+            }
             if (slice.len == 0) {
                 allocator.free(T, move slice);
                 return init(allocator, context);
@@ -308,7 +325,12 @@ pub fn PriorityQueue(comptime T: type, comptime Context: type, comptime compareF
         pub const Iterator = struct {
             index: usize,
 
-            pub fn next(it: Iterator, queue: &Self) struct { Iterator, ?T } {
+            pub fn next(it: Iterator, queue: &Self) region(queue.*) struct { Iterator, ?T } {
+                comptime {
+                    if (std.meta.isAffine(T)) {
+                        @compileError("PriorityQueue.Iterator.next cannot copy a 'unique' element of type '" ++ @typeName(T) ++ "'");
+                    }
+                }
                 if (it.index >= queue.len) return .{ it, null };
                 const v = unsafe blk: {
                     break :blk queue.ptr.?[it.index];

@@ -58,28 +58,24 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
             found: bool,
         };
 
-        pub fn init(allocator: mem.Allocator) Self {
-            return unsafe blk: {
-                break :blk .{
-                    .alloc = allocator,
-                    .slots = null,
-                    .cap = 0,
-                    .live = 0,
-                    .used = 0,
-                };
+        pub unsafe fn init(allocator: mem.Allocator) Self {
+            return .{
+                .alloc = allocator,
+                .slots = null,
+                .cap = 0,
+                .live = 0,
+                .used = 0,
             };
         }
 
         /// A map with room for `n` entries.
-        pub fn initCapacity(allocator: mem.Allocator, n: usize) Error!Self {
+        pub unsafe fn initCapacity(allocator: mem.Allocator, n: usize) Error!Self {
             return init(allocator).ensureTotalCapacity(n);
         }
 
         /// Frees the table. The map must not be used afterwards.
-        pub fn free(map: Self) void {
-            unsafe {
-                freeTable(&map);
-            }
+        pub unsafe fn free(map: Self) void {
+            freeTable(&map);
         }
 
         fn withCounts(map: Self, live: usize, used: usize) Self {
@@ -109,59 +105,73 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
             return self.cap / 2;
         }
 
-        pub fn get(self: &Self, key: K) region(self.*) ?V {
+        pub unsafe fn get(self: &Self, key: K) region(self.*) ?V {
+            comptime {
+                if (std.meta.isAffine(V)) {
+                    @compileError("RawHashMap.get cannot copy a 'unique' value of type '" ++ @typeName(V) ++ "'");
+                }
+            }
             if (self.cap == 0) return null;
-            return unsafe blk: {
-                const slots = self.slots orelse break :blk null;
-                const p = probe(slots, self.cap - 1, hashKey(key) & (self.cap - 1), 0, key, no_index);
-                if (!p.found) break :blk null;
-                break :blk slots[p.index].value;
-            };
+            const slots = self.slots orelse return null;
+            const p = probe(slots, self.cap - 1, hashKey(key) & (self.cap - 1), 0, key, no_index);
+            if (!p.found) return null;
+            return slots[p.index].value;
         }
 
-        pub fn contains(self: &Self, key: K) bool {
-            return self.get(key) != null;
+        pub unsafe fn contains(self: &Self, key: K) bool {
+            if (self.cap == 0) return false;
+            const slots = self.slots orelse return false;
+            const p = probe(slots, self.cap - 1, hashKey(key) & (self.cap - 1), 0, key, no_index);
+            return p.found;
         }
 
         /// The entry for `key`, if there is one.
-        pub fn getEntry(self: &Self, key: K) region(self.*) ?Entry {
+        pub unsafe fn getEntry(self: &Self, key: K) region(self.*) ?Entry {
+            comptime {
+                if (std.meta.isAffine(K) or std.meta.isAffine(V)) {
+                    @compileError("RawHashMap.getEntry cannot copy 'unique' keys or values");
+                }
+            }
             if (self.cap == 0) return null;
-            return unsafe blk: {
-                const slots = self.slots orelse break :blk null;
-                const p = probe(slots, self.cap - 1, hashKey(key) & (self.cap - 1), 0, key, no_index);
-                if (!p.found) break :blk null;
-                break :blk .{ .key = slots[p.index].key, .value = slots[p.index].value };
-            };
+            const slots = self.slots orelse return null;
+            const p = probe(slots, self.cap - 1, hashKey(key) & (self.cap - 1), 0, key, no_index);
+            if (!p.found) return null;
+            return .{ .key = slots[p.index].key, .value = slots[p.index].value };
         }
 
         // ---- inserting ------------------------------------------------------------------------------
 
         /// Sets `key` to `value`, replacing the value of an existing entry.
-        pub fn put(map: Self, key: K, value: V) Error!Self {
+        pub unsafe fn put(map: Self, key: K, value: V) Error!Self {
             const room = try map.ensureUnusedCapacity(1);
             return insertEntry(move room, key, value).@"0";
         }
 
         /// `put`, but the capacity must already suffice (`ensureUnusedCapacity`); panics otherwise.
-        pub fn putAssumeCapacity(map: Self, key: K, value: V) Self {
+        pub unsafe fn putAssumeCapacity(map: Self, key: K, value: V) Self {
             return insertEntry(map, key, value).@"0";
         }
 
         /// `put` that returns the value the key had before (`null` if it was new).
-        pub fn fetchPut(map: Self, key: K, value: V) Error!struct { Self, ?V } {
+        pub unsafe fn fetchPut(map: Self, key: K, value: V) Error!struct { Self, ?V } {
             const room = try map.ensureUnusedCapacity(1);
             return insertEntry(move room, key, value);
         }
 
         /// Adds `key`; it must not be in the map (panics otherwise).
-        pub fn putNoClobber(map: Self, key: K, value: V) Error!Self {
+        pub unsafe fn putNoClobber(map: Self, key: K, value: V) Error!Self {
             if (map.contains(key)) @panic("putNoClobber: the key is already in the map");
             return map.put(key, value);
         }
 
         /// Looks `key` up; if it is missing, inserts it with `value`. The result says which happened and
         /// holds the value that is in the map now.
-        pub fn getOrPut(map: Self, key: K, value: V) Error!struct { Self, GetOrPutResult } {
+        pub unsafe fn getOrPut(map: Self, key: K, value: V) Error!struct { Self, GetOrPutResult } {
+            comptime {
+                if (std.meta.isAffine(V)) {
+                    @compileError("RawHashMap.getOrPut cannot copy a 'unique' value of type '" ++ @typeName(V) ++ "'");
+                }
+            }
             if (map.get(key)) |existing| {
                 return .{ map, .{ .value = existing, .found_existing = true } };
             }
@@ -170,68 +180,56 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
         }
 
         /// The table has room for one more entry, which is written; returns the previous value of the key.
-        fn insertEntry(map: Self, key: K, value: V) struct { Self, ?V } {
+        unsafe fn insertEntry(map: Self, key: K, value: V) struct { Self, ?V } {
             if (map.cap == 0 or map.used + 1 > map.cap / 2) @panic("HashMap: no capacity (call ensureUnusedCapacity)");
-            const result = unsafe blk: {
-                const slots = map.slots.?;
-                const mask = map.cap - 1;
-                const p = probe(slots, mask, hashKey(key) & mask, 0, key, no_index);
-                if (p.found) {
-                    const old = slots[p.index].value;
-                    slots[p.index].value = value;
-                    break :blk .{ false, false, old };
-                }
-                const was_empty = slots[p.index].state == .empty;
-                slots[p.index] = .{ .state = .occupied, .key = key, .value = value };
-                break :blk .{ true, was_empty, value };
-            };
-            const inserted = result[0];
-            const fresh_slot = result[1];
-            const next_count = if (inserted) map.live + 1 else map.live;
-            const next_used = if (inserted and fresh_slot) map.used + 1 else map.used;
-            const previous: ?V = if (inserted) null else result[2];
-            return .{ map.withCounts(next_count, next_used), previous };
+            const slots = map.slots.?;
+            const mask = map.cap - 1;
+            const p = probe(slots, mask, hashKey(key) & mask, 0, key, no_index);
+            if (p.found) {
+                const old = slots[p.index].value;
+                slots[p.index].value = value;
+                return .{ map, old };
+            }
+            const was_empty = slots[p.index].state == .empty;
+            slots[p.index] = .{ .state = .occupied, .key = key, .value = value };
+            const next_count = map.live + 1;
+            const next_used = if (was_empty) map.used + 1 else map.used;
+            return .{ map.withCounts(next_count, next_used), null };
         }
 
         // ---- removing -------------------------------------------------------------------------------
 
         /// Removes `key` and returns the value it had (`null` if it was not in the map).
-        pub fn remove(map: Self, key: K) region(map) struct { Self, ?V } {
+        pub unsafe fn remove(map: Self, key: K) region(map) struct { Self, ?V } {
             if (map.cap == 0) return .{ map, null };
-            const found = unsafe blk: {
-                const slots = map.slots orelse break :blk null;
-                const p = probe(slots, map.cap - 1, hashKey(key) & (map.cap - 1), 0, key, no_index);
-                if (!p.found) break :blk null;
-                slots[p.index].state = .tombstone;
-                break :blk slots[p.index].value;
-            };
-            if (found) |v| {
-                const next_count = map.live - 1;
-                return .{ map.withCounts(next_count, map.used), v };
-            }
-            return .{ map, null };
+            const slots = map.slots orelse return .{ map, null };
+            const p = probe(slots, map.cap - 1, hashKey(key) & (map.cap - 1), 0, key, no_index);
+            if (!p.found) return .{ map, null };
+            slots[p.index].state = .tombstone;
+            const v = slots[p.index].value;
+            return .{ map.withCounts(map.live - 1, map.used), v };
         }
 
         /// `remove` that also returns the stored key (it equals `key`, but may be a different allocation).
-        pub fn fetchRemove(map: Self, key: K) region(map) struct { Self, ?Entry } {
-            const entry = map.getEntry(key);
-            const next, _ = map.remove(key);
-            return .{ next, entry };
+        pub unsafe fn fetchRemove(map: Self, key: K) region(map) struct { Self, ?Entry } {
+            if (map.cap == 0) return .{ map, null };
+            const slots = map.slots orelse return .{ map, null };
+            const p = probe(slots, map.cap - 1, hashKey(key) & (map.cap - 1), 0, key, no_index);
+            if (!p.found) return .{ map, null };
+            slots[p.index].state = .tombstone;
+            const entry: Entry = .{ .key = slots[p.index].key, .value = slots[p.index].value };
+            return .{ map.withCounts(map.live - 1, map.used), entry };
         }
 
         /// Removes every entry; the table stays allocated.
-        pub fn clearRetainingCapacity(map: Self) Self {
-            unsafe {
-                if (map.slots) |s| clearSlots(s, map.cap);
-            }
+        pub unsafe fn clearRetainingCapacity(map: Self) Self {
+            if (map.slots) |s| clearSlots(s, map.cap);
             return map.withCounts(0, 0);
         }
 
         /// Removes every entry and frees the table.
-        pub fn clearAndFree(map: Self) Self {
-            unsafe {
-                freeTable(&map);
-            }
+        pub unsafe fn clearAndFree(map: Self) Self {
+            freeTable(&map);
             return .{ .alloc = map.alloc, .slots = null, .cap = 0, .live = 0, .used = 0 };
         }
 
@@ -247,13 +245,13 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
         // ---- capacity -------------------------------------------------------------------------------
 
         /// Room for `n` entries in total without further growth.
-        pub fn ensureTotalCapacity(map: Self, n: usize) Error!Self {
+        pub unsafe fn ensureTotalCapacity(map: Self, n: usize) Error!Self {
             if (n <= map.live) return map;
             return map.ensureUnusedCapacity(n - map.live);
         }
 
         /// Room for `n` more entries without further growth (tombstones are cleaned out if that is enough).
-        pub fn ensureUnusedCapacity(map: Self, n: usize) Error!Self {
+        pub unsafe fn ensureUnusedCapacity(map: Self, n: usize) Error!Self {
             if (map.cap != 0 and map.used + n <= map.cap / 2) return map;
             const wanted = pow2AtLeast((map.live + n) * 2, 16);
             const target = if (wanted > map.cap) wanted else map.cap;
@@ -266,27 +264,22 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
         }
 
         /// Moves the live entries into a fresh table of `new_cap` slots.
-        fn rehash(map: Self, new_cap: usize) Error!Self {
-            const new_slots = unsafe blk: {
-                const raw_bytes = try map.alloc.vtable.allocBytes(map.alloc.ptr, new_cap * @sizeOf(Slot), @alignOf(Slot));
-                const typed: [*]raw Slot = @ptrCast(@alignCast(raw_bytes));
-                clearSlots(typed, new_cap);
-                if (map.slots) |old_s| {
-                    const mask = new_cap - 1;
-                    for (0..map.cap) |i| {
-                        if (old_s[i].state == .occupied) {
-                            const p = probe(typed, mask, hashKey(old_s[i].key) & mask, 0, old_s[i].key, no_index);
-                            typed[p.index] = old_s[i];
-                        }
+        unsafe fn rehash(map: Self, new_cap: usize) Error!Self {
+            const raw_bytes = try map.alloc.vtable.allocBytes(map.alloc.ptr, new_cap * @sizeOf(Slot), @alignOf(Slot));
+            const typed: [*]raw Slot = @ptrCast(@alignCast(raw_bytes));
+            clearSlots(typed, new_cap);
+            if (map.slots) |old_s| {
+                const mask = new_cap - 1;
+                for (0..map.cap) |i| {
+                    if (old_s[i].state == .occupied) {
+                        const p = probe(typed, mask, hashKey(old_s[i].key) & mask, 0, old_s[i].key, no_index);
+                        typed[p.index] = old_s[i];
                     }
-                    const old_bytes: [*]raw u8 = @ptrCast(old_s);
-                    map.alloc.vtable.freeBytes(map.alloc.ptr, old_bytes, map.cap * @sizeOf(Slot));
                 }
-                break :blk typed;
-            };
-            return unsafe blk: {
-                break :blk .{ .alloc = map.alloc, .slots = new_slots, .cap = new_cap, .live = map.live, .used = map.live };
-            };
+                const old_bytes: [*]raw u8 = @ptrCast(old_s);
+                map.alloc.vtable.freeBytes(map.alloc.ptr, old_bytes, map.cap * @sizeOf(Slot));
+            }
+            return .{ .alloc = map.alloc, .slots = typed, .cap = new_cap, .live = map.live, .used = map.live };
         }
 
         // ---- iteration and snapshots ----------------------------------------------------------------
@@ -297,13 +290,16 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
 
             /// The next entry and the iterator that follows it; `null` when there are no more. The map must
             /// not change between calls.
-            pub fn next(it: Iterator, map: &Self) region(map.*) struct { Iterator, ?Entry } {
-                return unsafe blk: {
-                    const slots = map.slots orelse break :blk .{ it, null };
-                    const at = nextOccupied(slots, map.cap, it.index);
-                    if (at >= map.cap) break :blk .{ .{ .index = map.cap }, null };
-                    break :blk .{ .{ .index = at + 1 }, .{ .key = slots[at].key, .value = slots[at].value } };
-                };
+            pub unsafe fn next(it: Iterator, map: &Self) region(map.*) struct { Iterator, ?Entry } {
+                comptime {
+                    if (std.meta.isAffine(K) or std.meta.isAffine(V)) {
+                        @compileError("RawHashMap.Iterator.next cannot copy 'unique' keys or values");
+                    }
+                }
+                const slots = map.slots orelse return .{ it, null };
+                const at = nextOccupied(slots, map.cap, it.index);
+                if (at >= map.cap) return .{ .{ .index = map.cap }, null };
+                return .{ .{ .index = at + 1 }, .{ .key = slots[at].key, .value = slots[at].value } };
             }
         };
 
@@ -319,27 +315,35 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
         }
 
         /// All keys, in table order, as an owned slice allocated from `allocator`.
-        pub fn keys(self: &Self, allocator: mem.Allocator) region(self.*, allocator) Error!unique mem.OwnedSlice(K) {
-            return unsafe blk: {
-                const out = try allocator.vtable.allocBytes(allocator.ptr, bytesFor(K, self.live), @alignOf(K));
-                const typed: [*]raw K = @ptrCast(@alignCast(out));
-                if (self.slots) |slots| {
-                    gatherKeys(slots, self.cap, typed, 0, 0);
+        pub unsafe fn keys(self: &Self, allocator: mem.Allocator) region(self.*, allocator) Error!unique mem.OwnedSlice(K) {
+            comptime {
+                if (std.meta.isAffine(K)) {
+                    @compileError("RawHashMap.keys cannot copy 'unique' keys of type '" ++ @typeName(K) ++ "'");
                 }
-                break :blk .{ .ptr = typed, .len = self.live, ._alloc_marker = .{} };
-            };
+            }
+            const tag = allocator.ownerTag();
+            const out = try allocator.vtable.allocBytes(allocator.ptr, bytesFor(K, self.live), @alignOf(K));
+            const typed: [*]raw K = @ptrCast(@alignCast(out));
+            if (self.slots) |slots| {
+                gatherKeys(slots, self.cap, typed, 0, 0);
+            }
+            return .{ .ptr = typed, .len = self.live, .owner_vtable = tag[0], .owner_ptr = tag[1], ._alloc_marker = .{} };
         }
 
         /// All values, in the same order as `keys`, as an owned slice allocated from `allocator`.
-        pub fn values(self: &Self, allocator: mem.Allocator) region(self.*, allocator) Error!unique mem.OwnedSlice(V) {
-            return unsafe blk: {
-                const out = try allocator.vtable.allocBytes(allocator.ptr, bytesFor(V, self.live), @alignOf(V));
-                const typed: [*]raw V = @ptrCast(@alignCast(out));
-                if (self.slots) |slots| {
-                    gatherValues(slots, self.cap, typed, 0, 0);
+        pub unsafe fn values(self: &Self, allocator: mem.Allocator) region(self.*, allocator) Error!unique mem.OwnedSlice(V) {
+            comptime {
+                if (std.meta.isAffine(V)) {
+                    @compileError("RawHashMap.values cannot copy 'unique' values of type '" ++ @typeName(V) ++ "'");
                 }
-                break :blk .{ .ptr = typed, .len = self.live, ._alloc_marker = .{} };
-            };
+            }
+            const tag = allocator.ownerTag();
+            const out = try allocator.vtable.allocBytes(allocator.ptr, bytesFor(V, self.live), @alignOf(V));
+            const typed: [*]raw V = @ptrCast(@alignCast(out));
+            if (self.slots) |slots| {
+                gatherValues(slots, self.cap, typed, 0, 0);
+            }
+            return .{ .ptr = typed, .len = self.live, .owner_vtable = tag[0], .owner_ptr = tag[1], ._alloc_marker = .{} };
         }
 
         fn bytesFor(comptime T: type, n: usize) usize {
@@ -366,17 +370,20 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
         }
 
         /// A copy of the map with its own table.
-        pub fn clone(self: Self) Error!Self {
-            if (self.cap == 0) return init(self.alloc);
-            return unsafe blk: {
-                const raw_bytes = try self.alloc.vtable.allocBytes(self.alloc.ptr, self.cap * @sizeOf(Slot), @alignOf(Slot));
-                const typed: [*]raw Slot = @ptrCast(@alignCast(raw_bytes));
-                const src = self.slots.?;
-                for (0..self.cap) |i| {
-                    typed[i] = src[i];
+        pub unsafe fn clone(self: Self) Error!Self {
+            comptime {
+                if (std.meta.isAffine(K) or std.meta.isAffine(V)) {
+                    @compileError("RawHashMap.clone cannot duplicate 'unique' keys or values");
                 }
-                break :blk .{ .alloc = self.alloc, .slots = typed, .cap = self.cap, .live = self.live, .used = self.used };
-            };
+            }
+            if (self.cap == 0) return init(self.alloc);
+            const raw_bytes = try self.alloc.vtable.allocBytes(self.alloc.ptr, self.cap * @sizeOf(Slot), @alignOf(Slot));
+            const typed: [*]raw Slot = @ptrCast(@alignCast(raw_bytes));
+            const src = self.slots.?;
+            for (0..self.cap) |i| {
+                typed[i] = src[i];
+            }
+            return .{ .alloc = self.alloc, .slots = typed, .cap = self.cap, .live = self.live, .used = self.used };
         }
 
         // ---- the table ------------------------------------------------------------------------------

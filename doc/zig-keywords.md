@@ -1180,8 +1180,8 @@ unreachable
 - **Bottom Type (`noreturn`):** `unreachable` asserts that the current control-flow point can never be reached. Because its type is `noreturn`, it coerces to **any** expected type (including `unique T` and `must_consume` types, e.g., `opt orelse unreachable` or `fallible() catch unreachable`).
 - **Compile-Time & Runtime Behavior (`src/Sema.zig:18189`):**
   - At `comptime`: reaching `unreachable` is an immediate compile error (`"reached unreachable code"`).
-  - At runtime with safety enabled (`Debug` / `ReleaseSafe`): `Sema` emits a panic call (`reached unreachable code`) before emitting `Air.unreach`.
-  - At runtime with safety disabled (`ReleaseFast` / `ReleaseSmall`, or inside `unsafe` after `@setRuntimeSafety(false)`): reaching `unreachable` is undefined behavior, allowing the backend to prune the entire branch.
+  - At runtime (default across all build modes, including `Debug`, `ReleaseSafe`, `ReleaseFast`, and `ReleaseSmall`): `Sema` emits a panic call (`reached unreachable code`) before emitting `Air.unreach`.
+  - At runtime inside `unsafe` after `@setRuntimeSafety(false)`: reaching `unreachable` is undefined behavior, allowing the backend to prune the entire branch.
 - **Divergence in `Gig/Check.zig` (`Check.zig:2791`):** Marks the current branch as diverging so `joinArm` ignores it when merging `if`/`switch` move states.
 
 #### Translation into C Code

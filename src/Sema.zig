@@ -565,22 +565,12 @@ pub const Block = struct {
     }
 
     fn wantSafeTypes(block: *const Block) bool {
-        return block.want_safety orelse switch (block.ownerModule().optimize_mode) {
-            .debug => true,
-            .safe => true,
-            .fast => false,
-            .small => false,
-        };
+        return block.want_safety orelse true;
     }
 
     fn wantSafety(block: *const Block) bool {
         if (block.isComptime()) return false; // runtime safety checks are pointless in comptime blocks
-        return block.want_safety orelse switch (block.ownerModule().optimize_mode) {
-            .debug => true,
-            .safe => true,
-            .fast => false,
-            .small => false,
-        };
+        return block.want_safety orelse true;
     }
 
     pub fn getFileScope(block: *Block, zcu: *Zcu) *Zcu.File {
@@ -2257,8 +2247,6 @@ pub fn setupErrorReturnTrace(sema: *Sema, block: *Block, last_arg_index: usize) 
         .len = err_return_trace_addr_count,
         .child = .usize_type,
     });
-    const addrs_ptr = try err_trace_block.addTy(.alloc, try pt.singleMutPtrType(addr_arr_ty));
-
     // var st: StackTrace = undefined;
     const stack_trace_ty = try sema.getStdLangType(block.nodeOffset(.zero), .StackTrace);
     const st_ptr = try err_trace_block.addTy(.alloc, try pt.singleMutPtrType(stack_trace_ty));
@@ -2266,6 +2254,16 @@ pub fn setupErrorReturnTrace(sema: *Sema, block: *Block, last_arg_index: usize) 
     // st.instruction_addresses = &addrs;
     const instruction_addresses_field_name = try ip.getOrPutString(gpa, io, pt.tid, "instruction_addresses", .no_embedded_nulls);
     const addr_field_ptr = try sema.fieldPtr(&err_trace_block, src, st_ptr, instruction_addresses_field_name, src, true);
+    const addr_field_is_raw = sema.typeOf(addr_field_ptr).childType(pt.zcu).isRawPtr(pt.zcu);
+    const addrs_ptr_ty = try pt.ptrType(.{
+        .child = addr_arr_ty.toIntern(),
+        .flags = .{ .size = .one },
+        .gig_flags = .{ .is_raw = addr_field_is_raw },
+    });
+    const addrs_ptr = try err_trace_block.addTy(.alloc, addrs_ptr_ty);
+    const prev_unsafe = err_trace_block.unsafe_ctx;
+    err_trace_block.unsafe_ctx = true;
+    defer err_trace_block.unsafe_ctx = prev_unsafe;
     try sema.storePtr2(&err_trace_block, src, addr_field_ptr, src, addrs_ptr, src, .store);
 
     // st.index = 0;
@@ -3142,12 +3140,21 @@ fn zirRef(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Ins
 }
 
 fn zirDeref(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+    const zcu = sema.pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const ptr_src = block.src(.{ .node_offset_deref_ptr = inst_data.src_node });
     const operand = sema.resolveInst(inst_data.operand);
+    const operand_ty = sema.typeOf(operand);
 
-    try sema.validateDeref(block, src, operand, sema.typeOf(operand));
+    try sema.validateDeref(block, src, operand, operand_ty);
+    if (!block.isComptime() and !block.is_typeof and !operand_ty.isRawPtr(zcu)) {
+        const child_ty = operand_ty.childType(zcu);
+        try sema.ensureLayoutResolved(child_ty, src, .ptr_access);
+        if (child_ty.isAffine(zcu)) {
+            return sema.fail(block, src, "cannot move or copy unique value of type '{f}' through a shared reference", .{child_ty.fmt(zcu)});
+        }
+    }
 
     return sema.analyzeLoad(block, src, operand, ptr_src);
 }
@@ -9632,6 +9639,9 @@ fn zirBitcast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     const operand_ty = sema.typeOf(operand);
     if (dest_ty.containsPtrOrUnique(zcu) or operand_ty.containsPtrOrUnique(zcu)) {
         try sema.requireUnsafe(block, src, "'@bitCast' involving pointers or 'unique' values");
+    }
+    if (!block.unsafe_ctx and !block.is_typeof and try sema.gigTypeHasUnsafeInit(block, src, dest_ty, 0)) {
+        try sema.requireUnsafe(block, src, "'@bitCast' into a runtime-invariant type");
     }
 
     // Check for pointers before checking `hasBitRepresentation` so we can emit a better message for slices.
@@ -18981,6 +18991,9 @@ fn zirUnionInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     const field_name = try sema.resolveConstStringIntern(block, field_src, extra.field_name, .{ .simple = .union_field_names });
     const field_index = try sema.unionFieldIndex(block, union_ty, field_name, field_src);
     const field_ty: Type = .fromInterned(zcu.typeToUnion(union_ty).?.field_types.get(ip)[field_index]);
+    if (field_ty.hasExposedRawPtr(zcu)) {
+        try sema.requireUnsafe(block, payload_src, "initializing a raw pointer field");
+    }
 
     const payload = try sema.coerce(block, field_ty, sema.resolveInst(extra.init), payload_src);
 
@@ -19104,6 +19117,9 @@ fn zirStructInit(
         const tag_ty = resolved_ty.unionTagTypeHypothetical(zcu);
         const tag_val = try pt.enumValueFieldIndex(tag_ty, field_index);
         const field_ty: Type = .fromInterned(zcu.typeToUnion(resolved_ty).?.field_types.get(ip)[field_index]);
+        if (field_ty.hasExposedRawPtr(zcu)) {
+            try sema.requireUnsafe(block, field_src, "initializing a raw pointer field");
+        }
 
         if (field_ty.classify(zcu) == .no_possible_value) {
             return sema.failWithOwnedErrorMsg(block, msg: {
@@ -23626,6 +23642,10 @@ fn zirSplat(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.I
 
     const operand = sema.resolveInst(extra.rhs);
     const scalar_ty = dest_ty.childType(zcu);
+    try sema.ensureLayoutResolved(scalar_ty, scalar_src, .init);
+    if (scalar_ty.isAffine(zcu)) {
+        return sema.fail(block, scalar_src, "cannot splat 'unique' value of type '{f}'", .{scalar_ty.fmt(zcu)});
+    }
     const scalar = try sema.coerce(block, scalar_ty, operand, scalar_src);
 
     const len = try sema.usizeCast(block, src, dest_ty.arrayLen(zcu));
@@ -29701,8 +29721,11 @@ pub fn coerceInMemoryAllowed(
                 }
                 const dest_base = dest_ty.unwrapGigQual(zcu);
                 const src_base = src_ty.unwrapGigQual(zcu);
+                if (src_qual == .frozen and dest_qual == .none) {
+                    try sema.ensureLayoutResolved(dest_base, dest_src, .coerce);
+                }
                 const allowed = (dest_qual == .unique and src_qual == .none) or
-                    (src_qual == .frozen and dest_qual == .none and !dest_base.isRawPtr(zcu)) or
+                    (src_qual == .frozen and dest_qual == .none and !dest_base.containsRawPtr(zcu) and !dest_base.isAffine(zcu)) or
                     (dest_qual == src_qual);
                 if (!allowed) {
                     return .{ .no_match = .{ .actual = src_ty, .wanted = dest_ty } };
@@ -30216,6 +30239,9 @@ fn coerceInMemoryAllowedPtrs(
         return .{ .no_match = .{ .actual = src_ty, .wanted = dest_ty } };
     }
     if (src_info.gig_flags.is_unique and dest_info.gig_flags.is_frozen) {
+        return .{ .no_match = .{ .actual = src_ty, .wanted = dest_ty } };
+    }
+    if (dest_info.gig_flags.is_unique and !src_info.gig_flags.is_unique) {
         return .{ .no_match = .{ .actual = src_ty, .wanted = dest_ty } };
     }
     if (!dest_info.gig_flags.is_raw and !src_info.gig_flags.is_raw) {
@@ -30822,6 +30848,13 @@ fn checkPtrAttributes(sema: *Sema, dest_ty: Type, inst_ty: Type, in_memory_resul
     const zcu = pt.zcu;
     const dest_info = dest_ty.ptrInfo(zcu);
     const inst_info = inst_ty.ptrInfo(zcu);
+    if (dest_info.gig_flags.is_raw != inst_info.gig_flags.is_raw or
+        (dest_info.gig_flags.is_unique and !inst_info.gig_flags.is_unique) or
+        (dest_info.gig_flags.is_frozen and !inst_info.gig_flags.is_frozen and !dest_info.gig_flags.is_raw))
+    {
+        in_memory_result.* = .{ .no_match = .{ .actual = inst_ty, .wanted = dest_ty } };
+        return false;
+    }
     const len0 = (Type.fromInterned(inst_info.child).zigTypeTag(zcu) == .array and (Type.fromInterned(inst_info.child).arrayLenIncludingSentinel(zcu) == 0 or
         (Type.fromInterned(inst_info.child).arrayLen(zcu) == 0 and dest_info.sentinel == .none and dest_info.flags.size != .c and dest_info.flags.size != .many))) or
         (Type.fromInterned(inst_info.child).isTuple(zcu) and Type.fromInterned(inst_info.child).structFieldCount(zcu) == 0);
@@ -31533,6 +31566,11 @@ fn analyzeNavRefInner(sema: *Sema, block: *Block, src: LazySrcLoc, orig_nav_inde
     };
 
     const nav_resolved = ip.getNav(nav_index).resolved.?;
+    if ((ip.getNav(orig_nav_index).resolved.?.is_extern_decl or nav_resolved.is_extern_decl) and
+        ip.zigTypeTag(nav_resolved.type) != .@"fn")
+    {
+        try sema.requireUnsafe(block, src, "accessing an 'extern' variable or constant");
+    }
 
     const is_runtime: bool = runtime: {
         if (nav_resolved.@"threadlocal") break :runtime true;
@@ -36437,6 +36475,15 @@ fn zirGigUniqueUpdate(
         return sema.fail(block, src, "'with(...)' target must be a 'unique' struct, found '{f}'", .{target_ty.fmt(zcu)});
     }
     try sema.gigRequireSafeContainerInit(block, src, base_ty);
+    if (!block.unsafe_ctx and !block.is_typeof and base_ty.containsRawPtr(zcu)) {
+        const target_st = ip.loadStructType(base_ty.toIntern());
+        const caller_file = if (block.src_baseline.resolve(zcu)) |res| res[0] else null;
+        const owner_file = if (target_st.zir_index.resolveFull(ip)) |rf| rf.file else null;
+        const same_file = caller_file != null and owner_file != null and caller_file.? == owner_file.?;
+        if (!same_file) {
+            try sema.requireUnsafe(block, src, "'with(...)' on an external struct containing raw pointers");
+        }
+    }
 
     const updates_ty = sema.typeOf(updates);
     if (updates_ty.zigTypeTag(zcu) != .@"struct") {
@@ -36616,6 +36663,46 @@ fn gigTypeBoolMarker(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type, comp
         else => {},
     }
     return false;
+}
+
+fn gigTypeHasUnsafeInit(sema: *Sema, block: *Block, src: LazySrcLoc, raw_ty: Type, depth: u8) CompileError!bool {
+    if (depth > 64) return true;
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    if (raw_ty.toIntern() == .none or raw_ty.isGenericPoison()) return false;
+    const ty = raw_ty.unwrapGigQual(zcu);
+    if (ty.toIntern() == .none or ty.isGenericPoison()) return false;
+    return switch (ip.indexToKey(ty.toIntern())) {
+        .opt_type => |child| sema.gigTypeHasUnsafeInit(block, src, .fromInterned(child), depth + 1),
+        .error_union_type => |eu| sema.gigTypeHasUnsafeInit(block, src, .fromInterned(eu.payload_type), depth + 1),
+        .array_type => |arr| sema.gigTypeHasUnsafeInit(block, src, .fromInterned(arr.child), depth + 1),
+        .vector_type => |vec| sema.gigTypeHasUnsafeInit(block, src, .fromInterned(vec.child), depth + 1),
+        .tuple_type => |tup| {
+            for (tup.types.get(ip)) |ft| {
+                if (try sema.gigTypeHasUnsafeInit(block, src, .fromInterned(ft), depth + 1)) return true;
+            }
+            return false;
+        },
+        .struct_type => {
+            try sema.ensureLayoutResolved(ty, src, .init);
+            if (try sema.gigTypeBoolMarker(block, src, ty, "unsafe_init")) return true;
+            const st = ip.loadStructType(ty.toIntern());
+            for (st.field_types.get(ip)) |ft| {
+                if (ft != .none and try sema.gigTypeHasUnsafeInit(block, src, .fromInterned(ft), depth + 1)) return true;
+            }
+            return false;
+        },
+        .union_type => {
+            try sema.ensureLayoutResolved(ty, src, .init);
+            if (try sema.gigTypeBoolMarker(block, src, ty, "unsafe_init")) return true;
+            const un = ip.loadUnionType(ty.toIntern());
+            for (un.field_types.get(ip)) |ft| {
+                if (ft != .none and try sema.gigTypeHasUnsafeInit(block, src, .fromInterned(ft), depth + 1)) return true;
+            }
+            return false;
+        },
+        else => false,
+    };
 }
 
 fn gigRequireSafeContainerInit(sema: *Sema, block: *Block, src: LazySrcLoc, raw_ty: Type) CompileError!void {

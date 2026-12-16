@@ -211,9 +211,18 @@ unsafe fn testFreeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
 
 /// Closes the books on `test_allocator`: how many blocks (and bytes) are still allocated and how many frees were
 /// bad. The leaked blocks are released and the counters reset, so the next test starts clean.
-pub fn checkTestAllocator() TestReport {
+/// `unsafe` because releasing live blocks while caller-owned `OwnedSlice`s still exist would dangle them.
+pub unsafe fn checkTestAllocator() TestReport {
+    return debug_allocator.endPeriod(&testSlot().state);
+}
+
+const runtime_container_id_counter: u64 linksection(".data.gig_runtime") = 0;
+
+/// Returns a unique non-zero process-wide container identity used to bind cursors to their originating container.
+pub fn nextContainerId() u64 {
     return unsafe blk: {
-        break :blk debug_allocator.endPeriod(&testSlot().state);
+        const ctr: *raw u64 = @ptrFromInt(@intFromPtr(&runtime_container_id_counter));
+        break :blk @atomicRmw(u64, ctr, .Add, 1, .monotonic) + 1;
     };
 }
 
@@ -226,7 +235,9 @@ test "test_allocator: clean use leaves nothing behind" {
     const s = try a.alloc(u32, 10, 7);
     try @import("testing.gig").expectEqual(@as(u32, 7), s.get(9));
     a.free(u32, move s);
-    const r = checkTestAllocator();
+    const r = unsafe blk: {
+        break :blk checkTestAllocator();
+    };
     try @import("testing.gig").expectEqual(@as(usize, 0), r.leaked_blocks);
     try @import("testing.gig").expectEqual(@as(usize, 0), r.bad_frees);
 }
@@ -237,10 +248,14 @@ test "test_allocator: a leak is reported once and then cleared" {
     const kept = try a.alloc(u8, 28, 2);
     try @import("testing.gig").expectEqual(@as(u8, 1), leaked.get(99));
     a.free(u8, move kept);
-    const r = checkTestAllocator();
+    const r = unsafe blk: {
+        break :blk checkTestAllocator();
+    };
     try @import("testing.gig").expectEqual(@as(usize, 1), r.leaked_blocks);
     try @import("testing.gig").expectEqual(@as(usize, 100), r.leaked_bytes);
-    const again = checkTestAllocator();
+    const again = unsafe blk: {
+        break :blk checkTestAllocator();
+    };
     try @import("testing.gig").expectEqual(@as(usize, 0), again.leaked_blocks);
 }
 
@@ -250,6 +265,8 @@ test "test_allocator: containers run on it" {
     const list1 = try list0.append(1);
     const list2 = try list1.append(2);
     list2.deinit();
-    const r = checkTestAllocator();
+    const r = unsafe blk: {
+        break :blk checkTestAllocator();
+    };
     try @import("testing.gig").expectEqual(@as(usize, 0), r.leaked_blocks);
 }

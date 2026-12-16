@@ -34,7 +34,7 @@ const Allocator = std.mem.Allocator;
 pub const unsafe_init = true;
 
 /// The state of the sink: what `ctx` means is up to the sink that made the handle.
-ctx: usize,
+ctx: ?*raw anyopaque,
 vtable: &VTable,
 _unsync: [0]*raw u8 = .{},
 
@@ -46,31 +46,30 @@ pub const Error = error{
 pub const VTable = struct {
     /// Takes a prefix of `bytes` and returns its length. For non-empty `bytes` it must return a positive
     /// number or fail: a sink that cannot make progress returns `error.WriteFailed`.
-    write: &fn (usize, []u8) Error!usize,
+    write: &unsafe fn (?*raw anyopaque, []u8) Error!usize,
     /// Pushes everything the sink buffered to its destination.
-    flush: &fn (usize) Error!void,
+    flush: &unsafe fn (?*raw anyopaque) Error!void,
 };
 
-/// A handle for a custom sink. `ctx` is whatever the vtable functions need to find their state (typically
-/// the address of the sink object, obtained with `@intFromPtr` in `unsafe`).
-pub unsafe fn init(ctx: usize, vtable: &VTable) Writer {
+/// A handle for a custom sink. `ctx` is whatever the vtable functions need to find their state.
+pub unsafe fn init(ctx: ?*raw anyopaque, vtable: &VTable) Writer {
     return .{ .ctx = ctx, .vtable = vtable };
 }
 
 /// A writer that always fails.
 pub const failing: Writer = unsafe blk: {
-    break :blk .{ .ctx = 0, .vtable = &failing_vtable };
+    break :blk .{ .ctx = null, .vtable = &failing_vtable };
 };
 
 const failing_vtable: VTable = .{ .write = &failingWrite, .flush = &noopFlush };
 
-fn failingWrite(ctx: usize, bytes: []u8) Error!usize {
+unsafe fn failingWrite(ctx: ?*raw anyopaque, bytes: []u8) Error!usize {
     _ = ctx;
     _ = bytes;
     return error.WriteFailed;
 }
 
-fn noopFlush(ctx: usize) Error!void {
+unsafe fn noopFlush(ctx: ?*raw anyopaque) Error!void {
     _ = ctx;
 }
 
@@ -81,7 +80,9 @@ fn noopFlush(ctx: usize) Error!void {
 /// See also `writeAll`.
 pub fn write(w: &Writer, bytes: []u8) Error!usize {
     if (bytes.len == 0) return 0;
-    const n = try w.vtable.write(w.ctx, bytes);
+    const n = try unsafe blk: {
+        break :blk w.vtable.write(w.ctx, bytes);
+    };
     if (n == 0 or n > bytes.len) return error.WriteFailed;
     return n;
 }
@@ -148,17 +149,16 @@ pub fn writeSplatAll(w: &Writer, data: [][]u8, splat: usize) Error!void {
 
 /// Pushes everything buffered by the sink to its destination.
 pub fn flush(w: &Writer) Error!void {
-    return w.vtable.flush(w.ctx);
+    return unsafe blk: {
+        break :blk w.vtable.flush(w.ctx);
+    };
 }
 
 // ---- sinks --------------------------------------------------------------------------------------------
 
-/// `ctx` of a sink object that holds its own state. The returned number is only ever turned back into a
-/// pointer by that sink's own vtable functions.
-fn addressOf(sink: anytype) usize {
-    return unsafe blk: {
-        break :blk @intFromPtr(sink);
-    };
+/// Raw context pointer for a sink object that holds its own state.
+unsafe fn ptrOf(sink: anytype) *raw anyopaque {
+    return @ptrCast(@constCast(sink));
 }
 
 unsafe fn copyBytes(dst: [*]raw u8, at: usize, src: []u8, n: usize, i: usize) void {
@@ -185,9 +185,9 @@ pub fn Fixed(comptime N: usize) type {
             };
         }
 
-        pub fn writer(self: &Self) Writer {
+        pub fn writer(self: &Self) region(self) Writer {
             return unsafe blk: {
-                break :blk .{ .ctx = addressOf(self), .vtable = &vtable };
+                break :blk .{ .ctx = ptrOf(self), .vtable = &vtable };
             };
         }
 
@@ -199,23 +199,21 @@ pub fn Fixed(comptime N: usize) type {
         /// Forgets what was written.
         pub fn reset(self: &Self) void {
             unsafe {
-                const s: *raw Self = @ptrFromInt(addressOf(self));
+                const s: *raw Self = @ptrCast(@constCast(self));
                 s.end = 0;
             }
         }
 
         const vtable: VTable = .{ .write = &fixedWrite, .flush = &noopFlush };
 
-        fn fixedWrite(ctx: usize, bytes: []u8) Error!usize {
-            return unsafe blk: {
-                const s: *raw Self = @ptrFromInt(ctx);
-                const room = N - s.end;
-                const n = if (bytes.len < room) bytes.len else room;
-                if (n == 0) break :blk error.WriteFailed;
-                copyBytes(@ptrCast(&s.buf), s.end, bytes, n, 0);
-                s.end = s.end + n;
-                break :blk n;
-            };
+        unsafe fn fixedWrite(ctx: ?*raw anyopaque, bytes: []u8) Error!usize {
+            const s: *raw Self = @ptrCast(@alignCast(ctx.?));
+            const room = N - s.end;
+            const n = if (bytes.len < room) bytes.len else room;
+            if (n == 0) return error.WriteFailed;
+            copyBytes(@ptrCast(&s.buf), s.end, bytes, n, 0);
+            s.end = s.end + n;
+            return n;
         }
     };
 }
@@ -233,9 +231,9 @@ pub const Discarding = struct {
         };
     }
 
-    pub fn writer(self: &Discarding) Writer {
+    pub fn writer(self: &Discarding) region(self) Writer {
         return unsafe blk: {
-            break :blk .{ .ctx = addressOf(self), .vtable = &vtable };
+            break :blk .{ .ctx = ptrOf(self), .vtable = &vtable };
         };
     }
 
@@ -246,11 +244,9 @@ pub const Discarding = struct {
 
     const vtable: VTable = .{ .write = &discardWrite, .flush = &noopFlush };
 
-    fn discardWrite(ctx: usize, bytes: []u8) Error!usize {
-        unsafe {
-            const s: *raw Discarding = @ptrFromInt(ctx);
-            s.total = s.total + bytes.len;
-        }
+    unsafe fn discardWrite(ctx: ?*raw anyopaque, bytes: []u8) Error!usize {
+        const s: *raw Discarding = @ptrCast(@alignCast(ctx.?));
+        s.total = s.total + bytes.len;
         return bytes.len;
     }
 };
@@ -274,34 +270,30 @@ pub fn Buffered(comptime N: usize) type {
             };
         }
 
-        pub fn writer(self: &Self) Writer {
+        pub fn writer(self: &Self) region(self) Writer {
             return unsafe blk: {
-                break :blk .{ .ctx = addressOf(self), .vtable = &vtable };
+                break :blk .{ .ctx = ptrOf(self), .vtable = &vtable };
             };
         }
 
         const vtable: VTable = .{ .write = &bufferedWrite, .flush = &bufferedFlush };
 
-        fn bufferedWrite(ctx: usize, bytes: []u8) Error!usize {
-            return unsafe blk: {
-                const s: *raw Self = @ptrFromInt(ctx);
-                if (s.end == N) {
-                    try drainBuffer(s);
-                }
-                const room = N - s.end;
-                const n = if (bytes.len < room) bytes.len else room;
-                copyBytes(@ptrCast(&s.buf), s.end, bytes, n, 0);
-                s.end = s.end + n;
-                break :blk n;
-            };
+        unsafe fn bufferedWrite(ctx: ?*raw anyopaque, bytes: []u8) Error!usize {
+            const s: *raw Self = @ptrCast(@alignCast(ctx.?));
+            if (s.end == N) {
+                try drainBuffer(s);
+            }
+            const room = N - s.end;
+            const n = if (bytes.len < room) bytes.len else room;
+            copyBytes(@ptrCast(&s.buf), s.end, bytes, n, 0);
+            s.end = s.end + n;
+            return n;
         }
 
-        fn bufferedFlush(ctx: usize) Error!void {
-            const out: Writer = unsafe blk: {
-                const s: *raw Self = @ptrFromInt(ctx);
-                try drainBuffer(s);
-                break :blk s.out;
-            };
+        unsafe fn bufferedFlush(ctx: ?*raw anyopaque) Error!void {
+            const s: *raw Self = @ptrCast(@alignCast(ctx.?));
+            try drainBuffer(s);
+            const out: Writer = s.out;
             return out.flush();
         }
 
@@ -318,7 +310,10 @@ pub fn Buffered(comptime N: usize) type {
 /// Unbuffered `write(2)` to the file descriptor `fd_number`.
 pub fn fd(fd_number: usize) Writer {
     return unsafe blk: {
-        break :blk .{ .ctx = fd_number, .vtable = &fd_vtable };
+        break :blk .{
+            .ctx = if (fd_number == 0) null else @ptrFromInt(fd_number),
+            .vtable = &fd_vtable,
+        };
     };
 }
 
@@ -332,8 +327,9 @@ pub fn stderr() Writer {
 
 const fd_vtable: VTable = .{ .write = &fdWrite, .flush = &noopFlush };
 
-fn fdWrite(ctx: usize, bytes: []u8) Error!usize {
-    const n = std.debug.writeFd(ctx, bytes);
+unsafe fn fdWrite(ctx: ?*raw anyopaque, bytes: []u8) Error!usize {
+    const fd_number: usize = if (ctx) |p| @intFromPtr(p) else 0;
+    const n = std.debug.writeFd(fd_number, bytes);
     // A failed system call returns a negated errno, which as an unsigned number is huge.
     if (n == 0 or n > bytes.len) return error.WriteFailed;
     return n;
@@ -368,9 +364,9 @@ pub const Allocating = struct {
         return move a;
     }
 
-    pub fn writer(self: &Allocating) Writer {
+    pub fn writer(self: &Allocating) region(self) Writer {
         return unsafe blk: {
-            break :blk .{ .ctx = addressOf(self.state), .vtable = &vtable };
+            break :blk .{ .ctx = @ptrCast(self.state), .vtable = &vtable };
         };
     }
 
@@ -422,14 +418,12 @@ pub const Allocating = struct {
 
     const vtable: VTable = .{ .write = &allocWrite, .flush = &noopFlush };
 
-    fn allocWrite(ctx: usize, bytes: []u8) Error!usize {
-        return unsafe blk: {
-            const s: *raw State = @ptrFromInt(ctx);
-            growTo(s, s.len + bytes.len) catch break :blk error.WriteFailed;
-            copyBytes(s.ptr.?, s.len, bytes, bytes.len, 0);
-            s.len = s.len + bytes.len;
-            break :blk bytes.len;
-        };
+    unsafe fn allocWrite(ctx: ?*raw anyopaque, bytes: []u8) Error!usize {
+        const s: *raw State = @ptrCast(@alignCast(ctx.?));
+        growTo(s, s.len + bytes.len) catch return error.WriteFailed;
+        copyBytes(s.ptr.?, s.len, bytes, bytes.len, 0);
+        s.len = s.len + bytes.len;
+        return bytes.len;
     }
 
     unsafe fn growTo(s: *raw State, capacity: usize) Allocator.Error!void {
@@ -2046,20 +2040,18 @@ const LineCounter = struct {
         return .{ .lines = 0 };
     }
 
-    fn writer(self: &LineCounter) Writer {
+    fn writer(self: &LineCounter) region(self) Writer {
         return unsafe blk: {
-            break :blk Writer.init(@intFromPtr(self), &vtable);
+            break :blk Writer.init(@ptrCast(@constCast(self)), &vtable);
         };
     }
 
     const vtable: VTable = .{ .write = &countWrite, .flush = &noopFlush };
 
-    fn countWrite(ctx: usize, bytes: []u8) Error!usize {
-        unsafe {
-            const self: *raw LineCounter = @ptrFromInt(ctx);
-            for (bytes) |b| {
-                if (b == '\n') self.lines = self.lines + 1;
-            }
+    unsafe fn countWrite(ctx: ?*raw anyopaque, bytes: []u8) Error!usize {
+        const self: *raw LineCounter = @ptrCast(@alignCast(ctx.?));
+        for (bytes) |b| {
+            if (b == '\n') self.lines = self.lines + 1;
         }
         return bytes.len;
     }

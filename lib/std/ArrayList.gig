@@ -42,12 +42,18 @@ pub fn ArrayList(comptime T: type) type {
 
         /// A list with room for `n` items.
         pub fn initCapacity(allocator: mem.Allocator, n: usize) Error!unique Self {
-            const r = try Raw.initCapacity(allocator, n);
+            const r = try unsafe blk: {
+                break :blk Raw.initCapacity(allocator, n);
+            };
             return fromRaw(r);
         }
 
         /// A list that owns the memory of `slice` (which came from `allocator`).
         pub fn fromOwnedSlice(allocator: mem.Allocator, slice: unique mem.OwnedSlice(T)) unique Self {
+            const tag = allocator.ownerTag();
+            if (slice.owner_vtable != tag[0] or slice.owner_ptr != tag[1]) {
+                @panic("ArrayList.fromOwnedSlice: slice was allocated by a different allocator");
+            }
             if (slice.len == 0) {
                 allocator.free(T, move slice);
                 return init(allocator);
@@ -95,6 +101,11 @@ pub fn ArrayList(comptime T: type) type {
         }
 
         pub fn get(self: &Self, index: usize) region(self.*) T {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("ArrayList.get cannot copy a 'unique' element of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (index >= self.len) @panic("ArrayList index out of bounds");
             return unsafe blk: {
                 break :blk self.ptr.?[index];
@@ -132,69 +143,91 @@ pub fn ArrayList(comptime T: type) type {
 
         /// Swaps the items at `i` and `j`.
         pub fn swap(list: unique Self, i: usize, j: usize) unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            const r = unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.swap(i, j);
             };
-            return adopt(move list, view.swap(i, j));
+            return adopt(move list, r);
         }
 
         // ---- adding ---------------------------------------------------------------------------------
 
         pub fn append(list: unique Self, item: T) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            const r = try unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.append(item);
             };
-            const r = try view.append(item);
             return adopt(move list, r);
         }
 
         pub fn appendSlice(list: unique Self, source: []T) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("ArrayList.appendSlice cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
+            const r = try unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.appendSlice(source);
             };
-            const r = try view.appendSlice(source);
             return adopt(move list, r);
         }
 
         pub fn appendNTimes(list: unique Self, value: T, n: usize) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("ArrayList.appendNTimes cannot duplicate 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
+            const r = try unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.appendNTimes(value, n);
             };
-            const r = try view.appendNTimes(value, n);
             return adopt(move list, r);
         }
 
         /// Appends `item`; the capacity must already be enough (panics otherwise).
         pub fn appendAssumeCapacity(list: unique Self, item: T) unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            const r = unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.appendAssumeCapacity(item);
             };
-            return adopt(move list, view.appendAssumeCapacity(item));
+            return adopt(move list, r);
         }
 
         /// Inserts `item` before the item that is at `index` now (`index <= len`); later items move up.
         pub fn insert(list: unique Self, index: usize, item: T) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            const r = try unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.insert(index, item);
             };
-            const r = try view.insert(index, item);
             return adopt(move list, r);
         }
 
         pub fn insertSlice(list: unique Self, index: usize, source: []T) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("ArrayList.insertSlice cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
+            const r = try unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.insertSlice(index, source);
             };
-            const r = try view.insertSlice(index, source);
             return adopt(move list, r);
         }
 
         /// Replaces the `len` items at `start` by `new_items` (more or fewer).
         pub fn replaceRange(list: unique Self, start: usize, len: usize, new_items: []T) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("ArrayList.replaceRange cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
+            const r = try unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.replaceRange(start, len, new_items);
             };
-            const r = try view.replaceRange(start, len, new_items);
             return adopt(move list, r);
         }
 
@@ -204,67 +237,69 @@ pub fn ArrayList(comptime T: type) type {
         pub fn pop(list: unique Self) struct { unique Self, ?T } {
             if (list.len == 0) return .{ move list, null };
             const last_idx = list.len - 1;
-            const val = unsafe blk: {
-                break :blk list.ptr.?[last_idx];
+            return unsafe blk: {
+                const val = list.ptr.?[last_idx];
+                break :blk .{ with(move list, .{ .len = last_idx }), val };
             };
-            const next_list = unsafe blk: {
-                break :blk with(move list, .{ .len = last_idx });
-            };
-            return .{ move next_list, val };
         }
 
         pub const popOrNull = pop;
 
         /// Removes the item at `index`, keeping the order of the others, and returns it.
         pub fn orderedRemove(list: unique Self, index: usize) struct { unique Self, T } {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            const r, const v = unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.orderedRemove(index);
             };
-            const r, const v = view.orderedRemove(index);
             return .{ adopt(move list, r), v };
         }
 
         /// Removes the item at `index` by moving the last item into its place, and returns it.
         pub fn swapRemove(list: unique Self, index: usize) struct { unique Self, T } {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            const r, const v = unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.swapRemove(index);
             };
-            const r, const v = view.swapRemove(index);
             return .{ adopt(move list, r), v };
         }
 
         // ---- size and capacity ----------------------------------------------------------------------
 
         pub fn ensureTotalCapacity(list: unique Self, n: usize) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            const r = try unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.ensureTotalCapacity(n);
             };
-            const r = try view.ensureTotalCapacity(n);
             return adopt(move list, r);
         }
 
         pub fn ensureTotalCapacityPrecise(list: unique Self, n: usize) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            const r = try unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.ensureTotalCapacityPrecise(n);
             };
-            const r = try view.ensureTotalCapacityPrecise(n);
             return adopt(move list, r);
         }
 
         pub fn ensureUnusedCapacity(list: unique Self, n: usize) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            const r = try unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.ensureUnusedCapacity(n);
             };
-            const r = try view.ensureUnusedCapacity(n);
             return adopt(move list, r);
         }
 
         /// Sets the length to `new_len`; new items are `fill`.
         pub fn resize(list: unique Self, new_len: usize, fill: T) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("ArrayList.resize cannot duplicate 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
+            const r = try unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.resize(new_len, fill);
             };
-            const r = try view.resize(new_len, fill);
             return adopt(move list, r);
         }
 
@@ -279,11 +314,11 @@ pub fn ArrayList(comptime T: type) type {
         /// Cuts the list to `new_len` items and gives the unused memory back.
         pub fn shrinkAndFree(list: unique Self, new_len: usize) unique Self {
             if (new_len > list.len) @panic("ArrayList.shrinkAndFree: new length is larger");
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            const r = unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                const cut = view.shrinkRetainingCapacity(new_len);
+                break :blk cut.shrinkAndFree(new_len);
             };
-            const cut = view.shrinkRetainingCapacity(new_len);
-            const r = cut.shrinkAndFree(new_len);
             return adopt(move list, r);
         }
 
@@ -295,33 +330,37 @@ pub fn ArrayList(comptime T: type) type {
 
         /// Empties the list and frees its buffer.
         pub fn clearAndFree(list: unique Self) unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
+            const r = unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                break :blk view.clearAndFree();
             };
-            return adopt(move list, view.clearAndFree());
+            return adopt(move list, r);
         }
 
         // ---- ownership transfer ---------------------------------------------------------------------
 
         /// A copy of the list with its own buffer.
-        pub fn clone(self: &Self) Error!unique Self {
-            const view = unsafe blk: {
-                break :blk Raw.of(self.alloc, self.ptr, self.len, self.cap);
+        pub fn clone(self: &Self) region(self.*) Error!unique Self {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("ArrayList.clone cannot duplicate 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
+            const r = try unsafe blk: {
+                const view = Raw.of(self.alloc, self.ptr, self.len, self.cap);
+                break :blk view.clone();
             };
-            const r = try view.clone();
             return fromRaw(r);
         }
 
         /// The items as an owned slice of exactly `len` items (free it with `allocator.free(T, move slice)`);
         /// the list is consumed.
         pub fn toOwnedSlice(list: unique Self) Error!unique mem.OwnedSlice(T) {
-            const view = unsafe blk: {
-                break :blk Raw.of(list.alloc, list.ptr, list.len, list.cap);
-            };
-            const s = try view.toOwnedSlice();
             return unsafe blk: {
+                const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
+                const s = try view.toOwnedSlice();
                 mem.forget(move list);
-                break :blk .{ .ptr = s.ptr, .len = s.len, ._alloc_marker = .{} };
+                break :blk .{ .ptr = s.ptr, .len = s.len, .owner_vtable = s.owner_vtable, .owner_ptr = s.owner_ptr, ._alloc_marker = .{} };
             };
         }
     };

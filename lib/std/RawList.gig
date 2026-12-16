@@ -33,23 +33,19 @@ pub fn RawList(comptime T: type) type {
             };
         }
 
-        pub fn init(allocator: mem.Allocator) Self {
-            return unsafe blk: {
-                break :blk .{ .alloc = allocator, .ptr = null, .len = 0, .cap = 0 };
-            };
+        pub unsafe fn init(allocator: mem.Allocator) Self {
+            return .{ .alloc = allocator, .ptr = null, .len = 0, .cap = 0 };
         }
 
         /// A list with room for `n` items.
-        pub fn initCapacity(allocator: mem.Allocator, n: usize) Error!Self {
+        pub unsafe fn initCapacity(allocator: mem.Allocator, n: usize) Error!Self {
             return init(allocator).ensureTotalCapacityPrecise(n);
         }
 
         /// Frees the buffer. The list must not be used afterwards.
-        pub fn free(self: Self) void {
-            unsafe {
-                if (self.ptr) |p| {
-                    if (self.cap > 0) self.alloc.vtable.freeBytes(self.alloc.ptr, @ptrCast(p), bytesOf(self.cap));
-                }
+        pub unsafe fn free(self: Self) void {
+            if (self.ptr) |p| {
+                if (self.cap > 0) self.alloc.vtable.freeBytes(self.alloc.ptr, @ptrCast(p), bytesOf(self.cap));
             }
         }
 
@@ -60,23 +56,24 @@ pub fn RawList(comptime T: type) type {
 
         // ---- reading --------------------------------------------------------------------------------
 
-        pub fn items(self: &Self) []T {
-            return unsafe blk: {
-                const p = self.ptr orelse break :blk &.{};
-                const ro: [*]raw const T = p;
-                break :blk ro[0..self.len];
-            };
+        pub unsafe fn items(self: &Self) []T {
+            const p = self.ptr orelse return &.{};
+            const ro: [*]raw const T = p;
+            return ro[0..self.len];
         }
 
-        pub fn get(self: &Self, index: usize) region(self.*) T {
+        pub unsafe fn get(self: &Self, index: usize) region(self.*) T {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("RawList.get cannot copy a 'unique' element of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (index >= self.len) @panic("index out of bounds");
-            return unsafe blk: {
-                break :blk self.ptr.?[index];
-            };
+            return self.ptr.?[index];
         }
 
         /// The last item, or `null` if the list is empty.
-        pub fn last(self: &Self) region(self.*) ?T {
+        pub unsafe fn last(self: &Self) region(self.*) ?T {
             if (self.len == 0) return null;
             return self.get(self.len - 1);
         }
@@ -88,7 +85,7 @@ pub fn RawList(comptime T: type) type {
         // ---- capacity -------------------------------------------------------------------------------
 
         /// Room for at least `n` items in total (grows by about 1.5x, as Zig's `ArrayList` does).
-        pub fn ensureTotalCapacity(self: Self, n: usize) Error!Self {
+        pub unsafe fn ensureTotalCapacity(self: Self, n: usize) Error!Self {
             if (n <= self.cap) return self;
             return self.ensureTotalCapacityPrecise(growCapacity(self.cap, n));
         }
@@ -99,33 +96,31 @@ pub fn RawList(comptime T: type) type {
         }
 
         /// Room for exactly `n` items in total, if `n` is more than the capacity now.
-        pub fn ensureTotalCapacityPrecise(self: Self, n: usize) Error!Self {
+        pub unsafe fn ensureTotalCapacityPrecise(self: Self, n: usize) Error!Self {
             if (n <= self.cap) return self;
             return self.reallocate(n);
         }
 
-        pub fn ensureUnusedCapacity(self: Self, n: usize) Error!Self {
+        pub unsafe fn ensureUnusedCapacity(self: Self, n: usize) Error!Self {
             return self.ensureTotalCapacity(self.len + n);
         }
 
         /// Moves the items into a buffer of exactly `new_cap` items (at least `len`).
-        fn reallocate(self: Self, new_cap: usize) Error!Self {
-            return unsafe blk: {
-                const bytes = try self.alloc.vtable.allocBytes(self.alloc.ptr, bytesOf(new_cap), @alignOf(T));
-                const typed: [*]raw T = @ptrCast(@alignCast(bytes));
-                if (self.ptr) |old| {
-                    for (0..self.len) |i| {
-                        typed[i] = old[i];
-                    }
-                    if (self.cap > 0) self.alloc.vtable.freeBytes(self.alloc.ptr, @ptrCast(old), bytesOf(self.cap));
+        unsafe fn reallocate(self: Self, new_cap: usize) Error!Self {
+            const bytes = try self.alloc.vtable.allocBytes(self.alloc.ptr, bytesOf(new_cap), @alignOf(T));
+            const typed: [*]raw T = @ptrCast(@alignCast(bytes));
+            if (self.ptr) |old| {
+                for (0..self.len) |i| {
+                    typed[i] = old[i];
                 }
-                break :blk .{ .alloc = self.alloc, .ptr = typed, .len = self.len, .cap = new_cap };
-            };
+                if (self.cap > 0) self.alloc.vtable.freeBytes(self.alloc.ptr, @ptrCast(old), bytesOf(self.cap));
+            }
+            return .{ .alloc = self.alloc, .ptr = typed, .len = self.len, .cap = new_cap };
         }
 
         /// Gives memory back so that the capacity is `n` (at least the length). Keeps the old buffer if
         /// the smaller one cannot be allocated.
-        pub fn shrinkAndFree(self: Self, n: usize) Self {
+        pub unsafe fn shrinkAndFree(self: Self, n: usize) Self {
             const target = if (n < self.len) self.len else n;
             if (target >= self.cap) return self;
             if (target == 0) {
@@ -137,105 +132,113 @@ pub fn RawList(comptime T: type) type {
 
         // ---- adding ---------------------------------------------------------------------------------
 
-        pub fn append(self: Self, item: T) Error!Self {
+        pub unsafe fn append(self: Self, item: T) Error!Self {
             const grown = try self.ensureTotalCapacity(self.len + 1);
             return grown.appendAssumeCapacity(item);
         }
 
         /// Appends `item`; the capacity must already be enough.
-        pub fn appendAssumeCapacity(self: Self, item: T) Self {
+        pub unsafe fn appendAssumeCapacity(self: Self, item: T) Self {
             if (self.len >= self.cap) @panic("appendAssumeCapacity: no capacity");
-            unsafe {
-                self.ptr.?[self.len] = item;
-            }
+            self.ptr.?[self.len] = item;
             return withLen(self, self.len + 1);
         }
 
-        pub fn appendSlice(self: Self, source: []T) Error!Self {
+        pub unsafe fn appendSlice(self: Self, source: []T) Error!Self {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("RawList.appendSlice cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             const grown = try self.ensureTotalCapacity(self.len + source.len);
-            unsafe {
-                if (source.len > 0) {
-                    const dst = grown.ptr.?;
-                    for (0..source.len) |i| {
-                        dst[grown.len + i] = source[i];
-                    }
+            if (source.len > 0) {
+                const dst = grown.ptr.?;
+                for (0..source.len) |i| {
+                    dst[grown.len + i] = source[i];
                 }
             }
             return withLen(grown, grown.len + source.len);
         }
 
-        pub fn appendNTimes(self: Self, value: T, n: usize) Error!Self {
+        pub unsafe fn appendNTimes(self: Self, value: T, n: usize) Error!Self {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("RawList.appendNTimes cannot duplicate 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             const grown = try self.ensureTotalCapacity(self.len + n);
-            unsafe {
-                if (n > 0) {
-                    const dst = grown.ptr.?;
-                    for (0..n) |i| {
-                        dst[grown.len + i] = value;
-                    }
+            if (n > 0) {
+                const dst = grown.ptr.?;
+                for (0..n) |i| {
+                    dst[grown.len + i] = value;
                 }
             }
             return withLen(grown, grown.len + n);
         }
 
         /// Inserts `item` before the item that is at `index` now; later items move up. `index <= len`.
-        pub fn insert(self: Self, index: usize, item: T) Error!Self {
+        pub unsafe fn insert(self: Self, index: usize, item: T) Error!Self {
             if (index > self.len) @panic("insert: index out of bounds");
             const grown = try self.ensureTotalCapacity(self.len + 1);
-            unsafe {
-                const p = grown.ptr.?;
-                for (0..grown.len - index) |k| {
-                    const i = grown.len - 1 - k;
-                    p[i + 1] = p[i];
-                }
-                p[index] = item;
+            const p = grown.ptr.?;
+            for (0..grown.len - index) |k| {
+                const i = grown.len - 1 - k;
+                p[i + 1] = p[i];
             }
+            p[index] = item;
             return withLen(grown, grown.len + 1);
         }
 
         /// Inserts the items of `source` before the item at `index`. `index <= len`.
-        pub fn insertSlice(self: Self, index: usize, source: []T) Error!Self {
+        pub unsafe fn insertSlice(self: Self, index: usize, source: []T) Error!Self {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("RawList.insertSlice cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (index > self.len) @panic("insertSlice: index out of bounds");
             const grown = try self.ensureTotalCapacity(self.len + source.len);
-            unsafe {
-                const n = source.len;
-                if (n > 0) {
-                    const p = grown.ptr.?;
-                    for (0..grown.len - index) |k| {
-                        const i = grown.len - 1 - k;
-                        p[i + n] = p[i];
-                    }
-                    for (0..n) |i| {
-                        p[index + i] = source[i];
-                    }
+            const n = source.len;
+            if (n > 0) {
+                const p = grown.ptr.?;
+                for (0..grown.len - index) |k| {
+                    const i = grown.len - 1 - k;
+                    p[i + n] = p[i];
+                }
+                for (0..n) |i| {
+                    p[index + i] = source[i];
                 }
             }
             return withLen(grown, grown.len + source.len);
         }
 
         /// Replaces the `len` items starting at `start` by the items of `new_items` (which may be more or fewer).
-        pub fn replaceRange(self: Self, start: usize, len: usize, new_items: []T) Error!Self {
+        pub unsafe fn replaceRange(self: Self, start: usize, len: usize, new_items: []T) Error!Self {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("RawList.replaceRange cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (start > self.len or len > self.len - start) @panic("replaceRange: range out of bounds");
             const after = start + len;
             const new_len = self.len - len + new_items.len;
             const grown = try self.ensureTotalCapacity(new_len);
-            unsafe {
-                const p = grown.ptr.?;
-                const tail_len = grown.len - after;
-                if (new_items.len > len) {
-                    const shift = new_items.len - len;
-                    for (0..tail_len) |k| {
-                        const i = grown.len - 1 - k;
-                        p[i + shift] = p[i];
-                    }
-                } else if (new_items.len < len) {
-                    const shift = len - new_items.len;
-                    for (0..tail_len) |k| {
-                        p[after - shift + k] = p[after + k];
-                    }
+            const p = grown.ptr.?;
+            const tail_len = grown.len - after;
+            if (new_items.len > len) {
+                const shift = new_items.len - len;
+                for (0..tail_len) |k| {
+                    const i = grown.len - 1 - k;
+                    p[i + shift] = p[i];
                 }
-                for (0..new_items.len) |i| {
-                    p[start + i] = new_items[i];
+            } else if (new_items.len < len) {
+                const shift = len - new_items.len;
+                for (0..tail_len) |k| {
+                    p[after - shift + k] = p[after + k];
                 }
+            }
+            for (0..new_items.len) |i| {
+                p[start + i] = new_items[i];
             }
             return withLen(grown, new_len);
         }
@@ -243,82 +246,75 @@ pub fn RawList(comptime T: type) type {
         // ---- removing -------------------------------------------------------------------------------
 
         /// Removes and returns the last item, if any.
-        pub fn pop(self: Self) struct { Self, ?T } {
+        pub unsafe fn pop(self: Self) struct { Self, ?T } {
             if (self.len == 0) return .{ self, null };
-            const v = unsafe blk: {
-                break :blk self.ptr.?[self.len - 1];
-            };
+            const v = self.ptr.?[self.len - 1];
             return .{ withLen(self, self.len - 1), v };
         }
 
         /// Removes the item at `index`, keeping the order of the others (they move down), and returns it.
-        pub fn orderedRemove(self: Self, index: usize) struct { Self, T } {
+        pub unsafe fn orderedRemove(self: Self, index: usize) struct { Self, T } {
             if (index >= self.len) @panic("orderedRemove: index out of bounds");
-            const v = unsafe blk: {
-                const p = self.ptr.?;
-                const removed = p[index];
-                for (0..self.len - index - 1) |k| {
-                    p[index + k] = p[index + k + 1];
-                }
-                break :blk removed;
-            };
-            return .{ withLen(self, self.len - 1), v };
+            const p = self.ptr.?;
+            const removed = p[index];
+            for (0..self.len - index - 1) |k| {
+                p[index + k] = p[index + k + 1];
+            }
+            return .{ withLen(self, self.len - 1), removed };
         }
 
         /// Removes the item at `index` by moving the last item into its place (O(1), reorders), and returns it.
-        pub fn swapRemove(self: Self, index: usize) struct { Self, T } {
+        pub unsafe fn swapRemove(self: Self, index: usize) struct { Self, T } {
             if (index >= self.len) @panic("swapRemove: index out of bounds");
-            const v = unsafe blk: {
-                const p = self.ptr.?;
-                const removed = p[index];
-                p[index] = p[self.len - 1];
-                break :blk removed;
-            };
-            return .{ withLen(self, self.len - 1), v };
+            const p = self.ptr.?;
+            const removed = p[index];
+            p[index] = p[self.len - 1];
+            return .{ withLen(self, self.len - 1), removed };
         }
 
         // ---- changing -------------------------------------------------------------------------------
 
         /// Overwrites the item at `index` (in place).
-        pub fn set(self: Self, index: usize, value: T) Self {
+        pub unsafe fn set(self: Self, index: usize, value: T) Self {
             if (index >= self.len) @panic("index out of bounds");
-            unsafe {
-                self.ptr.?[index] = value;
-            }
+            self.ptr.?[index] = value;
             return self;
         }
 
         /// Swaps the items at `i` and `j` (in place).
-        pub fn swap(self: Self, i: usize, j: usize) Self {
+        pub unsafe fn swap(self: Self, i: usize, j: usize) Self {
             if (i >= self.len or j >= self.len) @panic("swap: index out of bounds");
-            unsafe {
-                const p = self.ptr.?;
-                const t = p[i];
-                p[i] = p[j];
-                p[j] = t;
-            }
+            const p = self.ptr.?;
+            const t = p[i];
+            p[i] = p[j];
+            p[j] = t;
             return self;
         }
 
         /// Makes the length `new_len`; new items (if `new_len > len`) are `fill`.
-        pub fn resize(self: Self, new_len: usize, fill: T) Error!Self {
+        pub unsafe fn resize(self: Self, new_len: usize, fill: T) Error!Self {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("RawList.resize cannot duplicate 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (new_len <= self.len) return self.shrinkRetainingCapacity(new_len);
             const grown = try self.ensureTotalCapacity(new_len);
             return grown.appendNTimes(fill, new_len - grown.len);
         }
 
         /// Cuts the list to `new_len` items (at most the length) without giving memory back.
-        pub fn shrinkRetainingCapacity(self: Self, new_len: usize) Self {
+        pub unsafe fn shrinkRetainingCapacity(self: Self, new_len: usize) Self {
             if (new_len > self.len) @panic("shrinkRetainingCapacity: new length is larger");
             return withLen(self, new_len);
         }
 
-        pub fn clearRetainingCapacity(self: Self) Self {
+        pub unsafe fn clearRetainingCapacity(self: Self) Self {
             return self.shrinkRetainingCapacity(0);
         }
 
         /// Empties the list and frees the buffer.
-        pub fn clearAndFree(self: Self) Self {
+        pub unsafe fn clearAndFree(self: Self) Self {
             self.free();
             return init(self.alloc);
         }
@@ -326,15 +322,18 @@ pub fn RawList(comptime T: type) type {
         // ---- ownership transfer ---------------------------------------------------------------------
 
         /// A copy with its own buffer.
-        pub fn clone(self: Self) Error!Self {
+        pub unsafe fn clone(self: Self) Error!Self {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("RawList.clone cannot duplicate 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             const fresh = try initCapacity(self.alloc, self.len);
-            unsafe {
-                if (self.len > 0) {
-                    const src = self.ptr.?;
-                    const dst = fresh.ptr.?;
-                    for (0..self.len) |i| {
-                        dst[i] = src[i];
-                    }
+            if (self.len > 0) {
+                const src = self.ptr.?;
+                const dst = fresh.ptr.?;
+                for (0..self.len) |i| {
+                    dst[i] = src[i];
                 }
             }
             return withLen(fresh, self.len);
@@ -342,33 +341,32 @@ pub fn RawList(comptime T: type) type {
 
         /// The items as an owned slice (exactly `len` of them); the list is gone. The slice is freed with the
         /// same allocator's `free(T, move slice)`.
-        pub fn toOwnedSlice(self: Self) Error!mem.OwnedSlice(T) {
+        pub unsafe fn toOwnedSlice(self: Self) Error!mem.OwnedSlice(T) {
             const fitted = if (self.len == self.cap and self.len > 0) self else try self.fit();
-            return unsafe blk: {
-                break :blk .{ .ptr = fitted.ptr.?, .len = fitted.len, ._alloc_marker = .{} };
-            };
+            const tag = self.alloc.ownerTag();
+            return .{ .ptr = fitted.ptr.?, .len = fitted.len, .owner_vtable = tag[0], .owner_ptr = tag[1], ._alloc_marker = .{} };
         }
 
         /// A buffer with capacity exactly `len` (one byte if `len` is 0, as `Allocator.alloc` hands out).
-        fn fit(self: Self) Error!Self {
+        unsafe fn fit(self: Self) Error!Self {
             if (self.len > 0) return self.reallocate(self.len);
-            return unsafe blk: {
-                const bytes = try self.alloc.vtable.allocBytes(self.alloc.ptr, 1, @alignOf(T));
-                const typed: [*]raw T = @ptrCast(@alignCast(bytes));
-                self.free();
-                break :blk .{ .alloc = self.alloc, .ptr = typed, .len = 0, .cap = 0 };
-            };
+            const bytes = try self.alloc.vtable.allocBytes(self.alloc.ptr, 1, @alignOf(T));
+            const typed: [*]raw T = @ptrCast(@alignCast(bytes));
+            self.free();
+            return .{ .alloc = self.alloc, .ptr = typed, .len = 0, .cap = 0 };
         }
 
         /// A list that owns the memory of `slice` (taken from `allocator`).
-        pub fn fromOwnedSlice(allocator: mem.Allocator, slice: mem.OwnedSlice(T)) Self {
+        pub unsafe fn fromOwnedSlice(allocator: mem.Allocator, slice: mem.OwnedSlice(T)) Self {
+            const tag = allocator.ownerTag();
+            if (slice.owner_vtable != tag[0] or slice.owner_ptr != tag[1]) {
+                @panic("RawList.fromOwnedSlice: slice was allocated by a different allocator");
+            }
             if (slice.len == 0) {
                 allocator.free(T, slice);
                 return init(allocator);
             }
-            return unsafe blk: {
-                break :blk .{ .alloc = allocator, .ptr = slice.ptr, .len = slice.len, .cap = slice.len };
-            };
+            return .{ .alloc = allocator, .ptr = slice.ptr, .len = slice.len, .cap = slice.len };
         }
     };
 }
@@ -376,77 +374,87 @@ pub fn RawList(comptime T: type) type {
 const List = RawList(u32);
 
 test "RawList: append, get, pop" {
-    const l0 = List.init(std.heap.page_allocator);
-    const l1 = try l0.append(10);
-    const l2 = try l1.append(20);
-    const l3 = try l2.append(30);
-    try std.testing.expectEqual(@as(usize, 3), l3.len);
-    try std.testing.expectEqual(@as(u32, 20), l3.get(1));
-    try std.testing.expectEqual(@as(?u32, 30), l3.last());
-    const l4, const v = l3.pop();
-    try std.testing.expectEqual(@as(?u32, 30), v);
-    try std.testing.expectEqual(@as(usize, 2), l4.len);
-    l4.free();
+    unsafe {
+        const l0 = List.init(std.heap.page_allocator);
+        const l1 = try l0.append(10);
+        const l2 = try l1.append(20);
+        const l3 = try l2.append(30);
+        try std.testing.expectEqual(@as(usize, 3), l3.len);
+        try std.testing.expectEqual(@as(u32, 20), l3.get(1));
+        try std.testing.expectEqual(@as(?u32, 30), l3.last());
+        const l4, const v = l3.pop();
+        try std.testing.expectEqual(@as(?u32, 30), v);
+        try std.testing.expectEqual(@as(usize, 2), l4.len);
+        l4.free();
+    }
 }
 
 test "RawList: insert, orderedRemove, swapRemove" {
-    const l0 = List.init(std.heap.page_allocator);
-    const l1 = try l0.appendSlice(&.{ 1, 2, 3, 4, 5 });
-    const l2 = try l1.insert(2, 99);
-    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 99, 3, 4, 5 }, l2.items());
-    const l3, const r1 = l2.orderedRemove(1);
-    try std.testing.expectEqual(@as(u32, 2), r1);
-    try std.testing.expectEqualSlices(u32, &.{ 1, 99, 3, 4, 5 }, l3.items());
-    const l4, const r2 = l3.swapRemove(0);
-    try std.testing.expectEqual(@as(u32, 1), r2);
-    try std.testing.expectEqualSlices(u32, &.{ 5, 99, 3, 4 }, l4.items());
-    l4.free();
+    unsafe {
+        const l0 = List.init(std.heap.page_allocator);
+        const l1 = try l0.appendSlice(&.{ 1, 2, 3, 4, 5 });
+        const l2 = try l1.insert(2, 99);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 2, 99, 3, 4, 5 }, l2.items());
+        const l3, const r1 = l2.orderedRemove(1);
+        try std.testing.expectEqual(@as(u32, 2), r1);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 99, 3, 4, 5 }, l3.items());
+        const l4, const r2 = l3.swapRemove(0);
+        try std.testing.expectEqual(@as(u32, 1), r2);
+        try std.testing.expectEqualSlices(u32, &.{ 5, 99, 3, 4 }, l4.items());
+        l4.free();
+    }
 }
 
 test "RawList: replaceRange and insertSlice" {
-    const l0 = List.init(std.heap.page_allocator);
-    const l1 = try l0.appendSlice(&.{ 1, 2, 3, 4, 5 });
-    const l2 = try l1.replaceRange(1, 3, &.{ 7, 8 });
-    try std.testing.expectEqualSlices(u32, &.{ 1, 7, 8, 5 }, l2.items());
-    const l3 = try l2.replaceRange(1, 1, &.{ 9, 9, 9 });
-    try std.testing.expectEqualSlices(u32, &.{ 1, 9, 9, 9, 8, 5 }, l3.items());
-    const l4 = try l3.insertSlice(6, &.{ 6, 6 });
-    try std.testing.expectEqualSlices(u32, &.{ 1, 9, 9, 9, 8, 5, 6, 6 }, l4.items());
-    l4.free();
+    unsafe {
+        const l0 = List.init(std.heap.page_allocator);
+        const l1 = try l0.appendSlice(&.{ 1, 2, 3, 4, 5 });
+        const l2 = try l1.replaceRange(1, 3, &.{ 7, 8 });
+        try std.testing.expectEqualSlices(u32, &.{ 1, 7, 8, 5 }, l2.items());
+        const l3 = try l2.replaceRange(1, 1, &.{ 9, 9, 9 });
+        try std.testing.expectEqualSlices(u32, &.{ 1, 9, 9, 9, 8, 5 }, l3.items());
+        const l4 = try l3.insertSlice(6, &.{ 6, 6 });
+        try std.testing.expectEqualSlices(u32, &.{ 1, 9, 9, 9, 8, 5, 6, 6 }, l4.items());
+        l4.free();
+    }
 }
 
 test "RawList: capacity, shrink, toOwnedSlice, fromOwnedSlice" {
-    const a = std.heap.page_allocator;
-    const l0 = try List.initCapacity(a, 100);
-    try std.testing.expect(l0.capacity() >= 100);
-    const l1 = try l0.appendNTimes(7, 5);
-    const l2 = l1.shrinkAndFree(0);
-    try std.testing.expectEqual(@as(usize, 5), l2.cap);
-    const s = try l2.toOwnedSlice();
-    try std.testing.expectEqual(@as(usize, 5), s.len);
-    try std.testing.expectEqual(@as(u32, 7), s.get(4));
-    const l3 = List.fromOwnedSlice(a, move s);
-    try std.testing.expectEqual(@as(usize, 5), l3.len);
-    const l4 = l3.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(usize, 0), l4.len);
-    try std.testing.expectEqual(@as(usize, 5), l4.cap);
-    const l5 = l4.clearAndFree();
-    try std.testing.expectEqual(@as(usize, 0), l5.cap);
-    const e = try l5.toOwnedSlice();
-    try std.testing.expectEqual(@as(usize, 0), e.len);
-    a.free(u32, move e);
+    unsafe {
+        const a = std.heap.page_allocator;
+        const l0 = try List.initCapacity(a, 100);
+        try std.testing.expect(l0.capacity() >= 100);
+        const l1 = try l0.appendNTimes(7, 5);
+        const l2 = l1.shrinkAndFree(0);
+        try std.testing.expectEqual(@as(usize, 5), l2.cap);
+        const s = try l2.toOwnedSlice();
+        try std.testing.expectEqual(@as(usize, 5), s.len);
+        try std.testing.expectEqual(@as(u32, 7), s.get(4));
+        const l3 = List.fromOwnedSlice(a, move s);
+        try std.testing.expectEqual(@as(usize, 5), l3.len);
+        const l4 = l3.clearRetainingCapacity();
+        try std.testing.expectEqual(@as(usize, 0), l4.len);
+        try std.testing.expectEqual(@as(usize, 5), l4.cap);
+        const l5 = l4.clearAndFree();
+        try std.testing.expectEqual(@as(usize, 0), l5.cap);
+        const e = try l5.toOwnedSlice();
+        try std.testing.expectEqual(@as(usize, 0), e.len);
+        a.free(u32, move e);
+    }
 }
 
 test "RawList: resize, swap, set, clone" {
-    const l0 = List.init(std.heap.page_allocator);
-    const l1 = try l0.resize(4, 3);
-    try std.testing.expectEqualSlices(u32, &.{ 3, 3, 3, 3 }, l1.items());
-    const l2 = l1.set(0, 1).set(3, 4).swap(0, 3);
-    try std.testing.expectEqualSlices(u32, &.{ 4, 3, 3, 1 }, l2.items());
-    const c = try l2.clone();
-    try std.testing.expectEqualSlices(u32, &.{ 4, 3, 3, 1 }, c.items());
-    const l3 = try l2.resize(2, 0);
-    try std.testing.expectEqual(@as(usize, 2), l3.len);
-    l3.free();
-    c.free();
+    unsafe {
+        const l0 = List.init(std.heap.page_allocator);
+        const l1 = try l0.resize(4, 3);
+        try std.testing.expectEqualSlices(u32, &.{ 3, 3, 3, 3 }, l1.items());
+        const l2 = l1.set(0, 1).set(3, 4).swap(0, 3);
+        try std.testing.expectEqualSlices(u32, &.{ 4, 3, 3, 1 }, l2.items());
+        const c = try l2.clone();
+        try std.testing.expectEqualSlices(u32, &.{ 4, 3, 3, 1 }, c.items());
+        const l3 = try l2.resize(2, 0);
+        try std.testing.expectEqual(@as(usize, 2), l3.len);
+        l3.free();
+        c.free();
+    }
 }

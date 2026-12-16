@@ -31,6 +31,7 @@ pub fn MemoryPool(comptime Item: type) type {
 
         const item_size: usize = if (@sizeOf(Item) > @sizeOf(Node)) @sizeOf(Item) else @sizeOf(Node);
         const item_align: usize = if (@alignOf(Item) > @alignOf(Node)) @alignOf(Item) else @alignOf(Node);
+        const pool_owner_tag: u8 = 0;
 
         /// An empty pool whose cells come from `child`.
         pub fn init(child: mem.Allocator) mem.Allocator.Error!unique Self {
@@ -82,17 +83,19 @@ pub fn MemoryPool(comptime Item: type) type {
         pub fn create(self: &Self, value: Item) region(self, value) mem.Allocator.Error!unique mem.OwnedBox(Item) {
             return unsafe blk: {
                 const st = self.state;
+                const otag = @intFromPtr(&pool_owner_tag);
+                const optr = @intFromPtr(st);
                 if (st.free_list) |node| {
                     st.free_list = node.next;
                     const item: *raw Item = @ptrCast(@alignCast(node));
                     item.* = value;
-                    break :blk .{ .ptr = item, ._alloc_marker = .{} };
+                    break :blk .{ .ptr = item, .owner_vtable = otag, .owner_ptr = optr, ._alloc_marker = .{} };
                 }
                 const a = Arena.stateAllocator(st.arena);
                 const bytes = try a.vtable.allocBytes(a.ptr, item_size, item_align);
                 const item: *raw Item = @ptrCast(@alignCast(bytes));
                 item.* = value;
-                break :blk .{ .ptr = item, ._alloc_marker = .{} };
+                break :blk .{ .ptr = item, .owner_vtable = otag, .owner_ptr = optr, ._alloc_marker = .{} };
             };
         }
 
@@ -100,6 +103,9 @@ pub fn MemoryPool(comptime Item: type) type {
         pub fn destroy(self: &Self, box: unique mem.OwnedBox(Item)) void {
             unsafe {
                 const st = self.state;
+                if (box.owner_vtable != @intFromPtr(&pool_owner_tag) or box.owner_ptr != @intFromPtr(st)) {
+                    @panic("MemoryPool.destroy: box was not allocated by this MemoryPool");
+                }
                 const node: *raw Node = @ptrCast(@alignCast(box.ptr));
                 node.next = st.free_list;
                 st.free_list = node;

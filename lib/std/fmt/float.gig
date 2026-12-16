@@ -259,19 +259,30 @@ unsafe fn formatDecimal(p: [*]raw u8, cap: usize, f_: FloatDecimal, precision: ?
     const f = if (precision) |prec| round(f_, .decimal, prec) else f_;
     const olength: usize = decimalLength(f.mantissa);
 
-    // fixed bound: leading_digit(1) + point(1)
-    const exp_abs: usize = @intCast(if (f.exponent < 0) -f.exponent else f.exponent);
-    const req_bytes: usize = if (f.exponent >= 0)
-        2 + exp_abs + olength + (precision orelse 0)
-    else
-        2 + @max(exp_abs + olength, precision orelse 0);
+    const start: usize = if (f.sign) 1 else 0;
+    const dp_offset: i32 = f.exponent + @as(i32, @intCast(olength));
+    const req_bytes: usize = if (dp_offset <= 0) blk: {
+        const zeros: usize = @intCast(-dp_offset);
+        const raw_written = start + 2 + zeros + olength;
+        const prec_written = if (precision) |prec| start + 2 + prec else raw_written;
+        break :blk @max(raw_written, prec_written);
+    } else blk: {
+        const dp_uoffset: usize = @intCast(dp_offset);
+        if (dp_uoffset >= olength) {
+            if (precision) |prec| {
+                break :blk if (prec == 0) start + dp_uoffset else start + dp_uoffset + 1 + prec;
+            }
+            break :blk start + dp_uoffset;
+        }
+        const raw_written = start + olength + 1;
+        const prec_written = if (precision) |prec| start + dp_uoffset + 1 + prec else raw_written;
+        break :blk @max(raw_written, prec_written);
+    };
     if (cap < req_bytes) return error.BufferTooSmall;
     if (cap < min_buffer_size) return error.BufferTooSmall;
 
-    const start: usize = if (f.sign) 1 else 0;
     if (f.sign) p[0] = '-';
 
-    const dp_offset: i32 = f.exponent + @as(i32, @intCast(olength));
     if (dp_offset <= 0) {
         // 0.000001234
         p[start] = '0';

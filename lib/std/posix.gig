@@ -1176,6 +1176,8 @@ pub const MMapError = error{
     OutOfMemory,
     /// Using FIXED_NOREPLACE flag and the process has already mapped memory at the given address
     MappingAlreadyExists,
+    /// Invalid mapping length, unaligned offset, or requested range extends past end of file.
+    InvalidArgument,
 } || UnexpectedError;
 
 /// Map files or devices into memory. `length` does not need to be aligned. Returns the address of the
@@ -1274,6 +1276,11 @@ pub const Mapping = struct {
 /// Maps `length` bytes of the file `fd`, from byte `offset` (a multiple of the page size). The mapping is
 /// private: writes (if `writable`) are not carried to the file.
 pub fn mapFile(fd: fd_t, length: usize, offset: u64, writable: bool) MMapError!unique Mapping {
+    if (length == 0 or (offset & 4095) != 0) return error.InvalidArgument;
+    const st = fstat(fd) catch return error.AccessDenied;
+    if (st.size < 0) return error.InvalidArgument;
+    const file_size: u64 = @intCast(st.size);
+    if (offset > file_size or @as(u64, length) > file_size - offset) return error.InvalidArgument;
     return unsafe blk: {
         const ptr = try mmap(null, length, .{ .READ = true, .WRITE = writable }, .{ .TYPE = .PRIVATE }, fd, offset);
         break :blk .{ .ptr = ptr, .len = length, .writable = writable };
@@ -1282,6 +1289,7 @@ pub fn mapFile(fd: fd_t, length: usize, offset: u64, writable: bool) MMapError!u
 
 /// Maps `length` bytes of zero-filled, writable memory that is not backed by a file.
 pub fn mapAnonymous(length: usize) MMapError!unique Mapping {
+    if (length == 0) return error.InvalidArgument;
     return unsafe blk: {
         const ptr = try mmap(null, length, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
         break :blk .{ .ptr = ptr, .len = length, .writable = true };

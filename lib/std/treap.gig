@@ -44,21 +44,24 @@ pub fn Treap(comptime Key: type, comptime compareFn: anytype) type {
             /// The state of the xorshift generator that makes priorities (0 until the first insert).
             prng: usize,
             n: usize,
+            id: u64,
             version: usize,
         };
 
         /// A node of the treap, valid until a key is removed.
         pub const Cursor = struct {
             node: *raw Node,
+            id: u64,
             version: usize,
         };
 
         /// An empty treap (allocates its small header).
         pub fn init(allocator: mem.Allocator) Error!unique Self {
+            const cid = std.heap.nextContainerId();
             return unsafe blk: {
                 const bytes = try allocator.vtable.allocBytes(allocator.ptr, @sizeOf(Header), @alignOf(Header));
                 const h: *raw Header = @ptrCast(@alignCast(bytes));
-                h.* = .{ .root = null, .prng = 0, .n = 0, .version = 0 };
+                h.* = .{ .root = null, .prng = 0, .n = 0, .id = cid, .version = 0 };
                 break :blk .{ .alloc = allocator, .h = h };
             };
         }
@@ -86,12 +89,14 @@ pub fn Treap(comptime Key: type, comptime compareFn: anytype) type {
         }
 
         unsafe fn cursorFor(self: &Self, node: *raw Node) Cursor {
-            return .{ .node = node, .version = self.h.version };
+            return .{ .node = node, .id = self.h.id, .version = self.h.version };
         }
 
         fn check(self: &Self, c: Cursor) void {
             unsafe {
-                if (c.version != self.h.version) @panic("Treap: stale cursor (a key was removed after it was taken)");
+                if (c.id != self.h.id or c.version != self.h.version) {
+                    @panic("Treap: stale or foreign cursor");
+                }
             }
         }
 
@@ -151,7 +156,12 @@ pub fn Treap(comptime Key: type, comptime compareFn: anytype) type {
         }
 
         /// The key stored in the node `c`.
-        pub fn key(self: &Self, c: Cursor) Key {
+        pub fn key(self: &Self, c: Cursor) region(self.*, c.*) Key {
+            comptime {
+                if (std.meta.isAffine(Key)) {
+                    @compileError("Treap.key cannot copy a 'unique' key of type '" ++ @typeName(Key) ++ "'");
+                }
+            }
             self.check(c);
             return unsafe blk: {
                 break :blk c.node.key;

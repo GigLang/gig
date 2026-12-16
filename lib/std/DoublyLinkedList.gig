@@ -17,6 +17,7 @@ pub fn DoublyLinkedList(comptime T: type) type {
         head: ?*raw Node,
         back_node: ?*raw Node,
         n: usize,
+        id: u64,
         version: usize,
 
         const Self = @This();
@@ -32,11 +33,15 @@ pub fn DoublyLinkedList(comptime T: type) type {
         /// A node of the list, valid until the next structural change.
         pub const Cursor = struct {
             node: *raw Node,
+            id: u64,
             version: usize,
         };
 
         pub fn init(allocator: mem.Allocator) unique Self {
-            return .{ .alloc = allocator, .head = null, .back_node = null, .n = 0, .version = 0 };
+            const cid = std.heap.nextContainerId();
+            return unsafe blk: {
+                break :blk .{ .alloc = allocator, .head = null, .back_node = null, .n = 0, .id = cid, .version = 0 };
+            };
         }
 
         /// Frees every node.
@@ -66,7 +71,9 @@ pub fn DoublyLinkedList(comptime T: type) type {
         }
 
         fn check(list: &Self, c: Cursor) void {
-            if (c.version != list.version) @panic("DoublyLinkedList: stale cursor (the list changed after it was taken)");
+            if (c.id != list.id or c.version != list.version) {
+                @panic("DoublyLinkedList: stale or foreign cursor");
+            }
         }
 
         // ---- cursors --------------------------------------------------------------------------------
@@ -74,14 +81,14 @@ pub fn DoublyLinkedList(comptime T: type) type {
         pub fn first(list: &Self) ?Cursor {
             return unsafe blk: {
                 const nd = list.head orelse break :blk null;
-                break :blk .{ .node = nd, .version = list.version };
+                break :blk .{ .node = nd, .id = list.id, .version = list.version };
             };
         }
 
         pub fn last(list: &Self) ?Cursor {
             return unsafe blk: {
                 const nd = list.back_node orelse break :blk null;
-                break :blk .{ .node = nd, .version = list.version };
+                break :blk .{ .node = nd, .id = list.id, .version = list.version };
             };
         }
 
@@ -90,7 +97,7 @@ pub fn DoublyLinkedList(comptime T: type) type {
             check(list, c);
             return unsafe blk: {
                 const nd = c.node.next orelse break :blk null;
-                break :blk .{ .node = nd, .version = list.version };
+                break :blk .{ .node = nd, .id = list.id, .version = list.version };
             };
         }
 
@@ -99,7 +106,7 @@ pub fn DoublyLinkedList(comptime T: type) type {
             check(list, c);
             return unsafe blk: {
                 const nd = c.node.prev orelse break :blk null;
-                break :blk .{ .node = nd, .version = list.version };
+                break :blk .{ .node = nd, .id = list.id, .version = list.version };
             };
         }
 
@@ -115,7 +122,12 @@ pub fn DoublyLinkedList(comptime T: type) type {
             tail return advance(list, nx, steps - 1);
         }
 
-        pub fn get(list: &Self, c: Cursor) T {
+        pub fn get(list: &Self, c: Cursor) region(list.*, c.*) T {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("DoublyLinkedList.get cannot copy a 'unique' element of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             check(list, c);
             return unsafe blk: {
                 break :blk c.node.data;
@@ -182,11 +194,9 @@ pub fn DoublyLinkedList(comptime T: type) type {
         /// Adds a node holding `value` at the front.
         pub fn prepend(list: unique Self, value: T) Error!unique Self {
             const h = list.first() orelse {
-                const nd = unsafe blk: {
-                    break :blk try newNode(list.alloc, value, null, null);
-                };
                 const v = list.version + 1;
                 return unsafe blk: {
+                    const nd = try newNode(list.alloc, value, null, null);
                     break :blk with(move list, .{ .head = nd, .back_node = nd, .n = 1, .version = v });
                 };
             };
@@ -237,10 +247,9 @@ pub fn DoublyLinkedList(comptime T: type) type {
             };
             const n = list.n - 1;
             const ver = list.version + 1;
-            const next_list = unsafe blk: {
-                break :blk with(move list, .{ .head = new_head, .back_node = new_tail, .n = n, .version = ver });
+            return unsafe blk: {
+                break :blk .{ with(move list, .{ .head = new_head, .back_node = new_tail, .n = n, .version = ver }), value };
             };
-            return .{ move next_list, value };
         }
 
         /// Removes the last node and returns its value.
@@ -261,11 +270,11 @@ pub fn DoublyLinkedList(comptime T: type) type {
 
         /// Frees every node; the list is empty afterwards.
         pub fn clear(list: unique Self) unique Self {
-            unsafe {
-                freeChain(list.alloc, list.head);
-            }
             const v = list.version + 1;
-            return with(move list, .{ .head = null, .back_node = null, .n = 0, .version = v });
+            return unsafe blk: {
+                freeChain(list.alloc, list.head);
+                break :blk with(move list, .{ .head = null, .back_node = null, .n = 0, .version = v });
+            };
         }
 
         // ---- iteration ------------------------------------------------------------------------------

@@ -338,6 +338,12 @@ free_type_references: std.ArrayList(u32) = .empty,
 /// Populated by analysis of `AnalUnit.wrap(.{ .memoized_state = s })`, where `s` depends on the element.
 std_lang_decl_values: StdLangDecl.Memoized = .initFill(.none),
 
+/// Interprocedural return-region summary inferred by `Gig/Check.zig` for each checked function body.
+/// Used at direct call sites of functions without an explicit `region(...)` annotation so getters like
+/// `fn slice(self: &View) []u8 { return self.items; }` preserve exact `direct` vs `deref` provenance
+/// while wrappers like `fn grab(a: &Arena)` preserve direct loans on `a`.
+gig_return_summaries: std.AutoHashMapUnmanaged(InternPool.Index, GigReturnSummary) = .empty,
+
 incremental_debug_state: if (build_options.enable_debug_extensions) IncrementalDebugState else void =
     if (build_options.enable_debug_extensions) .init else {},
 
@@ -351,6 +357,17 @@ generation: u32 = 0,
 
 /// Only access from the Sema thread.
 anon_name_counter: u32,
+
+pub const GigReturnSummary = struct {
+    /// Bit `i` set if return value may borrow runtime parameter `i` directly.
+    direct_mask: u64 = 0,
+    /// Bit `i` set if return value may contain borrows copied out of `param[i].*`.
+    deref_mask: u64 = 0,
+    /// Bit `i` set if return value may carry a task handle originating from runtime parameter `i`.
+    task_mask: u64 = 0,
+    /// True if any parameter dependency had runtime index >= 64 (callers treat >= 64 conservatively).
+    overflow: bool = false,
+};
 
 pub const DependencyReason = struct {
     src: LazySrcLoc,
@@ -2942,6 +2959,7 @@ pub fn deinit(zcu: *Zcu) void {
         zcu.retryable_failures.deinit(gpa);
 
         zcu.test_functions.deinit(gpa);
+        zcu.gig_return_summaries.deinit(gpa);
 
         for (zcu.global_assembly.values()) |s| {
             gpa.free(s);
@@ -3798,6 +3816,10 @@ pub const ImportResult = struct {
 /// Re-analysis of the `AnalUnit` will cause appropriate references to be recreated.
 pub fn resetUnit(zcu: *Zcu, unit: AnalUnit) void {
     const gpa = zcu.comp.gpa;
+
+    if (unit.unwrap() == .func) {
+        _ = zcu.gig_return_summaries.remove(unit.unwrap().func);
+    }
 
     if (!dev.env.supports(.incremental)) {
         // This is the first time `unit` is being analyzed, so there is no stale data to clear.

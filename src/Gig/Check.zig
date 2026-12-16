@@ -104,6 +104,13 @@ const LoanSet = struct {
     fn overlapsU15(self: LoanSet, mask: u15) bool {
         return (self.inline_bits & @as(u64, mask)) != 0;
     }
+
+    fn hasBitGe64(self: LoanSet) bool {
+        for (self.extra) |w| {
+            if (w != 0) return true;
+        }
+        return false;
+    }
 };
 
 const LexicalOrigin = union(enum) {
@@ -116,6 +123,19 @@ const LexicalOrigin = union(enum) {
         region_id: u32,
         depth: u32,
     },
+    fn eql(a: LexicalOrigin, b: LexicalOrigin) bool {
+        return switch (a) {
+            .static => b == .static,
+            .local_stack => |da| switch (b) {
+                .local_stack => |db| da == db,
+                else => false,
+            },
+            .named_region => |ra| switch (b) {
+                .named_region => |rb| ra.region_id == rb.region_id and ra.depth == rb.depth,
+                else => false,
+            },
+        };
+    }
 
     /// Combines two lexical origins conservatively by selecting the shortest-lived (innermost) lifetime.
     fn merge(a: LexicalOrigin, b: LexicalOrigin) LexicalOrigin {
@@ -158,23 +178,47 @@ const Origin = struct {
     param_mask: LoanSet = .{},
     /// Borrowed from safe references/slices copied out of a parameter's pointee (`region(param.*)`).
     deref_param_mask: LoanSet = .{},
+    /// Runtime parameters whose task-handle provenance may flow into this value.
+    task_param_mask: LoanSet = .{},
     /// Affine places (roots or field projections) borrowed by this value.
     loans: LoanSet = .{},
 
     const static: Origin = .{};
 
     fn isStatic(self: Origin) bool {
-        return self.lexical == .static and self.task_scope.isNone() and self.param_mask.isEmpty() and self.deref_param_mask.isEmpty() and self.loans.isEmpty();
+        return self.lexical == .static and self.task_scope.isNone() and self.param_mask.isEmpty() and self.deref_param_mask.isEmpty() and self.task_param_mask.isEmpty() and self.loans.isEmpty();
     }
 
-    fn withoutTaskScope(self: Origin) Origin {
+    fn hasTask(self: Origin) bool {
+        return !self.task_scope.isNone() or !self.task_param_mask.isEmpty();
+    }
+
+    fn withoutTask(self: Origin) Origin {
         return .{
             .lexical = self.lexical,
             .task_scope = .{},
             .param_mask = self.param_mask,
             .deref_param_mask = self.deref_param_mask,
+            .task_param_mask = .{},
             .loans = self.loans,
         };
+    }
+
+    fn onlyTask(self: Origin) Origin {
+        return .{
+            .task_scope = self.task_scope,
+            .task_param_mask = self.task_param_mask,
+        };
+    }
+
+    fn eql(a: Origin, b: Origin) bool {
+        return LexicalOrigin.eql(a.lexical, b.lexical) and
+            a.task_scope.scope_id == b.task_scope.scope_id and
+            a.task_scope.depth == b.task_scope.depth and
+            LoanSet.eql(a.param_mask, b.param_mask) and
+            LoanSet.eql(a.deref_param_mask, b.deref_param_mask) and
+            LoanSet.eql(a.task_param_mask, b.task_param_mask) and
+            LoanSet.eql(a.loans, b.loans);
     }
 
     fn promoteDirectParamsToDeref(self: Origin, arena: Allocator) Allocator.Error!Origin {
@@ -183,6 +227,7 @@ const Origin = struct {
             .task_scope = self.task_scope,
             .param_mask = .{},
             .deref_param_mask = try LoanSet.merge(arena, self.deref_param_mask, self.param_mask),
+            .task_param_mask = self.task_param_mask,
             .loans = self.loans,
         };
     }
@@ -193,6 +238,7 @@ const Origin = struct {
             .task_scope = TaskScopeOrigin.merge(a.task_scope, b.task_scope),
             .param_mask = try LoanSet.merge(arena, a.param_mask, b.param_mask),
             .deref_param_mask = try LoanSet.merge(arena, a.deref_param_mask, b.deref_param_mask),
+            .task_param_mask = try LoanSet.merge(arena, a.task_param_mask, b.task_param_mask),
             .loans = try LoanSet.merge(arena, a.loans, b.loans),
         };
     }
@@ -336,6 +382,61 @@ const PathState = struct {
         try self.mergeOrigins(gpa, arena, other);
     }
 
+    /// Merges `other` into `self` and returns true if any place state or origin grew.
+    fn mergeChanged(self: *PathState, gpa: Allocator, arena: Allocator, other: *const PathState) Allocator.Error!bool {
+        var changed = false;
+        var pit = self.places.iterator();
+        while (pit.next()) |kv| {
+            if (other.places.get(kv.key_ptr.*)) |ps| {
+                const joined = kv.value_ptr.*.join(ps);
+                if (joined != kv.value_ptr.*) {
+                    kv.value_ptr.* = joined;
+                    changed = true;
+                }
+            }
+        }
+        var oit = other.origins.iterator();
+        while (oit.next()) |kv| {
+            if (self.origins.getPtr(kv.key_ptr.*)) |existing| {
+                const merged = try Origin.merge(arena, existing.*, kv.value_ptr.*);
+                if (!Origin.eql(existing.*, merged)) {
+                    existing.* = merged;
+                    changed = true;
+                }
+            } else if (!kv.value_ptr.*.isStatic()) {
+                try self.origins.put(gpa, kv.key_ptr.*, kv.value_ptr.*);
+                changed = true;
+            }
+        }
+        var soit = other.slot_origins.iterator();
+        while (soit.next()) |kv| {
+            if (self.slot_origins.getPtr(kv.key_ptr.*)) |existing| {
+                const merged = try Origin.merge(arena, existing.*, kv.value_ptr.*);
+                if (!Origin.eql(existing.*, merged)) {
+                    existing.* = merged;
+                    changed = true;
+                }
+            } else if (!kv.value_ptr.*.isStatic()) {
+                try self.slot_origins.put(gpa, kv.key_ptr.*, kv.value_ptr.*);
+                changed = true;
+            }
+        }
+        var poit = other.pointee_origins.iterator();
+        while (poit.next()) |kv| {
+            if (self.pointee_origins.getPtr(kv.key_ptr.*)) |existing| {
+                const merged = try Origin.merge(arena, existing.*, kv.value_ptr.*);
+                if (!Origin.eql(existing.*, merged)) {
+                    existing.* = merged;
+                    changed = true;
+                }
+            } else if (!kv.value_ptr.*.isStatic()) {
+                try self.pointee_origins.put(gpa, kv.key_ptr.*, kv.value_ptr.*);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     fn resolveRoot(self: *const PathState, start: Air.Inst.Index) Air.Inst.Index {
         var cur = start;
         var steps: usize = 0;
@@ -409,6 +510,7 @@ const LoopTarget = struct {
     loop_inst: Air.Inst.Index,
     active_scopes_at_entry: []const u32,
     repeat_state: ?PathState = null,
+    dispatch_origin: Origin = .static,
 };
 
 const ConcurrentArgs = struct {
@@ -460,6 +562,15 @@ const Checker = struct {
     inst_depth: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
     /// `.alloc` instructions and their `make_ptr_const` containers (not standalone user borrows of themselves).
     binding_ptrs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+    /// Owned local storage slots (`.alloc`, `.ret_ptr`, `make_ptr_const`, and direct field/payload
+    /// projections of owned local slots) from which moving/loading a `unique` value is permitted.
+    owned_slot_ptrs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+    /// Merged origin of every value returned by this function (used to infer `Zcu.GigReturnSummary`).
+    return_origin: Origin = .static,
+    /// True if the function touches a raw pointer, atomic, asm, or bulk memory operation, in which case
+    /// SSA borrow dataflow alone cannot prove an argument's borrows were not converted or stored behind
+    /// a raw pointer, so no narrowed `GigReturnSummary` is published.
+    has_raw_ops: bool = false,
     block_targets: std.ArrayListUnmanaged(BlockTarget) = .empty,
     loop_targets: std.ArrayListUnmanaged(LoopTarget) = .empty,
     /// Runtime parameter index of each `.arg` instruction.
@@ -1255,6 +1366,7 @@ const Checker = struct {
                     .task_scope = o.task_scope,
                     .param_mask = o.param_mask,
                     .deref_param_mask = o.deref_param_mask,
+                    .task_param_mask = o.task_param_mask,
                     .loans = o.loans,
                 };
             }
@@ -1290,6 +1402,7 @@ const Checker = struct {
             .opt_type => |child| hasBackingRawPtrDepth(.fromInterned(child), zcu, depth + 1),
             .error_union_type => |eu| hasBackingRawPtrDepth(.fromInterned(eu.payload_type), zcu, depth + 1),
             .array_type => |arr| hasBackingRawPtrDepth(.fromInterned(arr.child), zcu, depth + 1),
+            .vector_type => |vec| hasBackingRawPtrDepth(.fromInterned(vec.child), zcu, depth + 1),
             .tuple_type => |tup| blk: {
                 for (tup.types.get(ip)) |ft| {
                     if (hasBackingRawPtrDepth(.fromInterned(ft), zcu, depth + 1)) break :blk true;
@@ -1329,6 +1442,7 @@ const Checker = struct {
             .opt_type => |child| try c.ensurePointeeLayoutsResolved(.fromInterned(child)),
             .error_union_type => |eu| try c.ensurePointeeLayoutsResolved(.fromInterned(eu.payload_type)),
             .array_type => |arr| try c.ensurePointeeLayoutsResolved(.fromInterned(arr.child)),
+            .vector_type => |vec| try c.ensurePointeeLayoutsResolved(.fromInterned(vec.child)),
             .tuple_type => |tup| {
                 for (tup.types.get(ip)) |ft| {
                     try c.ensurePointeeLayoutsResolved(.fromInterned(ft));
@@ -1607,13 +1721,68 @@ const Checker = struct {
         }
     }
 
+    fn recordReturnOrigin(c: *Checker, origin: Origin, ty: Type) Allocator.Error!void {
+        const zcu = c.pt.zcu;
+        const effective = if (ty.containsTaskHandle(zcu)) origin else origin.withoutTask();
+        if (!effective.isStatic()) {
+            c.return_origin = try Origin.merge(c.arena, c.return_origin, effective);
+        }
+    }
+
+    fn resolveCalleeSummary(
+        c: *Checker,
+        inst: Air.Inst.Index,
+        callee_ref: Air.Inst.Ref,
+    ) Sema.CompileError!?Zcu.GigReturnSummary {
+        const zcu = c.pt.zcu;
+        const ip = &zcu.intern_pool;
+        const callee_ip = callee_ref.toInterned() orelse return null;
+        const fn_ip: InternPool.Index = switch (ip.indexToKey(callee_ip)) {
+            .func => ip.unwrapCoercedFunc(callee_ip),
+            .ptr => |ptr| blk: {
+                if (ptr.base_addr != .nav) return null;
+                const nav = ip.getNav(ptr.base_addr.nav);
+                const resolved = nav.resolved orelse return null;
+                if (resolved.value == .none or !ip.isFuncBody(resolved.value)) return null;
+                break :blk ip.unwrapCoercedFunc(resolved.value);
+            },
+            else => return null,
+        };
+        if (!ip.isFuncBody(fn_ip)) return null;
+        if (zcu.gig_return_summaries.get(fn_ip)) |summary| return summary;
+
+        const fn_info = zcu.funcInfo(fn_ip);
+        if (fn_info.ty != fn_info.uncoerced_ty) return null;
+        if (!Type.fromInterned(fn_info.ty).fnHasRuntimeBits(zcu)) return null;
+
+        const unit: InternPool.AnalUnit = .wrap(.{ .func = fn_ip });
+        if (zcu.analysis_in_progress.contains(unit) or
+            zcu.failed_analysis.contains(unit) or
+            zcu.transitive_failed_analysis.contains(unit))
+        {
+            return null;
+        }
+
+        const reason: Zcu.DependencyReason = .{
+            .src = c.sema.gig_inst_src.get(inst) orelse c.srcLoc(),
+            .type_layout_reason = undefined,
+        };
+        c.pt.ensureFuncBodyUpToDate(fn_ip, &reason) catch |err| switch (err) {
+            error.AnalysisFail, error.Canceled => return null,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return zcu.gig_return_summaries.get(fn_ip);
+    }
+
     fn computeCallReturnOrigin(
         c: *Checker,
+        inst: Air.Inst.Index,
         state: *const PathState,
+        callee_ref: Air.Inst.Ref,
         callee_ty: Type,
         ret_ty: Type,
         args: []const Air.Inst.Ref,
-    ) Allocator.Error!Origin {
+    ) Sema.CompileError!Origin {
         const zcu = c.pt.zcu;
         const ip = &zcu.intern_pool;
         const ret_has_task = ret_ty.containsTaskHandle(zcu);
@@ -1621,6 +1790,10 @@ const Checker = struct {
         if (!ret_has_task and !ret_has_borrow) return .static;
 
         const explicit_deps = callee_ty.fnReturnRegionDeps(zcu);
+        const inferred_summary: ?Zcu.GigReturnSummary = if (!explicit_deps.hasAnnotation())
+            try c.resolveCalleeSummary(inst, callee_ref)
+        else
+            null;
         const ret_payload_ty = unwrapErrOpt(ret_ty, zcu);
         const vtable_only_unique_ret = ret_payload_ty.isUnique(zcu) and !ret_ty.containsDataBorrow(zcu) and !ret_has_task;
 
@@ -1629,8 +1802,19 @@ const Checker = struct {
             const arg_ty = c.air.typeOf(arg_ref, ip);
             // A task handle's owning scope can NEVER be erased by omitting a parameter from `region(...)`.
             if (ret_has_task and arg_ty.containsTaskHandle(zcu)) {
-                ret_origin.task_scope = TaskScopeOrigin.merge(ret_origin.task_scope, c.originOf(state, arg_ref).task_scope);
+                const arg_task_contributes: bool = if (inferred_summary) |sum|
+                    if (arg_i >= 64) sum.overflow else (sum.task_mask & (@as(u64, 1) << @intCast(arg_i))) != 0
+                else
+                    true;
+                if (arg_task_contributes) {
+                    const task_part = c.originOf(state, arg_ref).onlyTask();
+                    if (!task_part.isStatic()) {
+                        ret_origin = try Origin.merge(c.arena, ret_origin, task_part);
+                    }
+                }
             }
+
+            if (!ret_has_borrow) continue;
 
             const arg_mode: enum { none, direct, deref } = if (explicit_deps.hasAnnotation()) blk: {
                 if (arg_i >= 15) break :blk .none;
@@ -1638,6 +1822,13 @@ const Checker = struct {
                 const mask: u15 = @as(u15, 1) << bit;
                 if ((explicit_deps.direct & mask) != 0) break :blk .direct;
                 if ((explicit_deps.deref & mask) != 0) break :blk .deref;
+                break :blk .none;
+            } else if (inferred_summary) |sum| blk: {
+                if (arg_i >= 64) break :blk if (sum.overflow) .direct else .none;
+                const bit: u6 = @intCast(arg_i);
+                const mask: u64 = @as(u64, 1) << bit;
+                if ((sum.direct_mask & mask) != 0) break :blk .direct;
+                if ((sum.deref_mask & mask) != 0) break :blk .deref;
                 break :blk .none;
             } else .direct;
 
@@ -1652,40 +1843,38 @@ const Checker = struct {
                     }
                 }
                 const ao: Origin = if (arg_mode == .deref)
-                    try c.pointeeValueOrigin(state, arg_ref)
+                    (try c.pointeeValueOrigin(state, arg_ref)).withoutTask()
+                else if (inferred_summary != null or explicit_deps.hasAnnotation())
+                    c.originOf(state, arg_ref).withoutTask()
                 else if (vtable_only_unique_ret) blk: {
                     if (arg_ty.zigTypeTag(zcu) == .pointer) {
                         const child_ty = arg_ty.childType(zcu);
-                        if (child_ty.containsVTableStructByValue(zcu)) {
-                            break :blk try Origin.merge(
+                        if (child_ty.containsRawPtr(zcu) or child_ty.containsFnOrVTableBorrow(zcu) or child_ty.containsVTableStructByValue(zcu)) {
+                            break :blk (try Origin.merge(
                                 c.arena,
                                 c.originOf(state, arg_ref),
                                 try c.pointeeValueOrigin(state, arg_ref),
-                            );
-                        }
-                        if (child_ty.containsFnOrVTableBorrow(zcu) or child_ty.containsTaskHandle(zcu)) {
-                            break :blk try c.pointeeValueOrigin(state, arg_ref);
+                            )).withoutTask();
                         }
                         break :blk .static;
                     }
-                    if (arg_ty.containsFnOrVTableBorrow(zcu) or arg_ty.containsTaskHandle(zcu)) {
-                        break :blk c.originOf(state, arg_ref);
+                    if (arg_ty.containsFnOrVTableBorrow(zcu) or arg_ty.containsRawPtr(zcu)) {
+                        break :blk c.originOf(state, arg_ref).withoutTask();
                     }
                     break :blk .static;
-                } else c.originOf(state, arg_ref);
+                } else c.originOf(state, arg_ref).withoutTask();
 
-                const filtered_ao = if (ret_has_task) ao else ao.withoutTaskScope();
-                if (!filtered_ao.isStatic()) {
-                    ret_origin = try Origin.merge(c.arena, ret_origin, filtered_ao);
+                if (!ao.isStatic()) {
+                    ret_origin = try Origin.merge(c.arena, ret_origin, ao);
                 }
             }
         }
 
         if (!ret_has_borrow) {
-            return .{ .task_scope = ret_origin.task_scope };
+            return ret_origin.onlyTask();
         }
         if (!ret_has_task) {
-            ret_origin.task_scope = .{};
+            return ret_origin.withoutTask();
         }
         return ret_origin;
     }
@@ -1961,6 +2150,9 @@ const Checker = struct {
             if (c.sema.gig_inst_src.get(inst)) |exact_src| {
                 c.cur_src = exact_src;
             }
+            if (c.air.typeOfIndex(inst, ip).hasExposedRawPtr(zcu)) {
+                c.has_raw_ops = true;
+            }
             switch (tag) {
                 .arg => {
                     const func = zcu.funcInfo(c.func_index);
@@ -1979,11 +2171,20 @@ const Checker = struct {
                     if (ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
                     }
-                    if (ty.containsBorrow(zcu)) {
+                    if (ty.containsBorrow(zcu) or ty.containsTaskHandle(zcu)) {
                         const pset = try LoanSet.singleton(c.arena, rt_pi);
-                        try state.origins.put(c.gpa, inst, .{ .param_mask = pset });
-                        if (ty.zigTypeTag(zcu) == .pointer) {
-                            try state.pointee_origins.put(c.gpa, inst, .{ .deref_param_mask = pset });
+                        var arg_orig: Origin = .{};
+                        if (ty.containsBorrow(zcu)) {
+                            arg_orig.param_mask = pset;
+                            if (ty.zigTypeTag(zcu) == .pointer) {
+                                try state.pointee_origins.put(c.gpa, inst, .{ .deref_param_mask = pset });
+                            }
+                        }
+                        if (ty.containsTaskHandle(zcu)) {
+                            arg_orig.task_param_mask = pset;
+                        }
+                        if (!arg_orig.isStatic()) {
+                            try state.origins.put(c.gpa, inst, arg_orig);
                         }
                     }
                 },
@@ -1991,6 +2192,7 @@ const Checker = struct {
                 .alloc => {
                     try c.local_slot_root.put(c.gpa, inst, inst);
                     try c.binding_ptrs.put(c.gpa, inst, {});
+                    try c.owned_slot_ptrs.put(c.gpa, inst, {});
                     if (!c.slot_env.contains(inst)) {
                         const active_r = try c.arena.alloc(u32, state.region_stack.items.len);
                         for (state.region_stack.items, 0..) |rf, ri| active_r[ri] = rf.region_id;
@@ -2015,6 +2217,7 @@ const Checker = struct {
                     // Caller-supplied destination storage outlives the function.
                     try c.local_slot_root.put(c.gpa, inst, inst);
                     try c.binding_ptrs.put(c.gpa, inst, {});
+                    try c.owned_slot_ptrs.put(c.gpa, inst, {});
                     if (!c.slot_env.contains(inst)) {
                         try c.slot_env.put(c.arena, inst, .{
                             .is_ret_ptr = true,
@@ -2029,6 +2232,9 @@ const Checker = struct {
                 .store, .store_safe => {
                     const dst_ptr = data.bin_op.lhs;
                     const val_ref = data.bin_op.rhs;
+                    if (c.air.typeOf(dst_ptr, ip).isRawPtr(zcu)) {
+                        c.has_raw_ops = true;
+                    }
                     // When AstGen/Sema spills an immutable `const` SSA value into a fresh local `alloc`
                     // (e.g. so `val.method()` or `&val.field` can take its address), treat the alloc as
                     // an alias of the original SSA value rather than consuming it as a move.
@@ -2060,6 +2266,9 @@ const Checker = struct {
                         const val_origin = c.originOf(state, val_ref);
                         const slot_root = c.localSlotRoot(dst_idx) orelse dst_idx;
                         if (c.slot_env.get(slot_root)) |senv| {
+                            if (senv.is_ret_ptr) {
+                                try c.recordReturnOrigin(val_origin, val_ty);
+                            }
                             if (!val_origin.task_scope.isNone() or val_ty.containsTaskHandle(zcu) or val_ty.containsBorrow(zcu)) {
                                 try c.checkOriginValidAt(
                                     val_origin,
@@ -2118,7 +2327,20 @@ const Checker = struct {
                 .load => {
                     const ptr_ref = data.ty_op.operand;
                     const res_ty = data.ty_op.ty;
+                    const ptr_ty = c.air.typeOf(ptr_ref, ip);
+                    if (ptr_ty.isRawPtr(zcu)) {
+                        c.has_raw_ops = true;
+                    }
                     try c.checkNotMoved(state, ptr_ref);
+                    if (res_ty.isAffine(zcu) and !ptr_ty.isRawPtr(zcu)) {
+                        const is_owned_slot = if (ptr_ref.toIndex()) |p_idx|
+                            c.owned_slot_ptrs.contains(p_idx)
+                        else
+                            !res_ty.hasRuntimeBits(zcu);
+                        if (!is_owned_slot) {
+                            return c.fail("cannot move or copy unique value of type '{f}' through a shared reference", .{res_ty.fmt(zcu)});
+                        }
+                    }
                     if (ptr_ref.toIndex()) |ptr_idx| {
                         const root = state.resolveRoot(ptr_idx);
                         if (res_ty.isAffine(zcu)) {
@@ -2143,6 +2365,10 @@ const Checker = struct {
                         else
                             c.originOf(state, ptr_ref);
 
+                        if (!res_ty.containsTaskHandle(zcu)) {
+                            loaded_origin = loaded_origin.withoutTask();
+                        }
+
                         if (!loaded_origin.isStatic() and c.localSlotRoot(ptr_idx) == null and !hasBackingRawPtr(res_ty, zcu)) {
                             loaded_origin = try loaded_origin.promoteDirectParamsToDeref(c.arena);
                         }
@@ -2161,8 +2387,9 @@ const Checker = struct {
                         try state.places.put(c.gpa, inst, .initialized);
                     }
                     const orig = c.originOf(state, src_ref);
-                    if (!orig.isStatic() and (res_ty.containsBorrow(zcu) or !orig.task_scope.isNone() or res_ty.containsTaskHandle(zcu))) {
-                        try state.origins.put(c.gpa, inst, orig);
+                    const eff = if (res_ty.containsTaskHandle(zcu)) orig else orig.withoutTask();
+                    if (!eff.isStatic() and (res_ty.containsBorrow(zcu) or eff.hasTask() or res_ty.containsTaskHandle(zcu))) {
+                        try state.origins.put(c.gpa, inst, eff);
                     }
                 },
 
@@ -2171,8 +2398,9 @@ const Checker = struct {
                     const res_ty = data.ty_op.ty;
                     try c.consumeIfAffine(state, src_ref, inst, null, "freeze");
                     const orig = c.originOf(state, src_ref);
-                    if (!orig.isStatic() and (res_ty.containsBorrow(zcu) or !orig.task_scope.isNone())) {
-                        try state.origins.put(c.gpa, inst, orig);
+                    const eff = if (res_ty.containsTaskHandle(zcu)) orig else orig.withoutTask();
+                    if (!eff.isStatic() and (res_ty.containsBorrow(zcu) or eff.hasTask())) {
+                        try state.origins.put(c.gpa, inst, eff);
                     }
                 },
 
@@ -2305,7 +2533,7 @@ const Checker = struct {
                     for (args) |arg_ref| {
                         const arg_ty = c.air.typeOf(arg_ref, ip);
                         const arg_origin = c.originOf(state, arg_ref);
-                        if (!arg_origin.task_scope.isNone() or arg_ty.containsTaskHandle(zcu)) {
+                        if (arg_origin.hasTask() or arg_ty.containsTaskHandle(zcu)) {
                             return c.fail("cannot capture a task handle inside another 'spawn'", .{});
                         }
                         if (arg_ty.containsBorrow(zcu)) {
@@ -2328,7 +2556,7 @@ const Checker = struct {
                     const callee_ty = c.air.typeOf(extra.data.callee, ip);
                     const spawned_ret_ty: Type = .fromInterned(zcu.typeToFunc(callee_ty).?.return_type);
                     try c.ensurePointeeLayoutsResolved(spawned_ret_ty);
-                    var spawn_orig = try c.computeCallReturnOrigin(state, callee_ty, spawned_ret_ty, args);
+                    var spawn_orig = try c.computeCallReturnOrigin(inst, state, extra.data.callee, callee_ty, spawned_ret_ty, args);
                     spawn_orig.task_scope = TaskScopeOrigin.merge(spawn_orig.task_scope, .{
                         .scope_id = scope_id,
                         .depth = scope_depth,
@@ -2354,9 +2582,9 @@ const Checker = struct {
                     }
                     var res_orig = c.originOf(state, call_res_ref);
                     if (!res_ty.containsTaskHandle(zcu)) {
-                        res_orig = res_orig.withoutTaskScope();
+                        res_orig = res_orig.withoutTask();
                     }
-                    if (!res_orig.isStatic() and (res_ty.containsBorrow(zcu) or !res_orig.task_scope.isNone())) {
+                    if (!res_orig.isStatic() and (res_ty.containsBorrow(zcu) or res_orig.hasTask())) {
                         try state.origins.put(c.gpa, inst, res_orig);
                     }
                 },
@@ -2389,17 +2617,20 @@ const Checker = struct {
                         try c.checkNotMoved(state, arg_ref);
                         const arg_ty = c.air.typeOf(arg_ref, ip);
                         try c.ensurePointeeLayoutsResolved(arg_ty);
+                        if (arg_ty.hasExposedRawPtr(zcu)) {
+                            c.has_raw_ops = true;
+                        }
                         if (arg_ty.isAffine(zcu)) {
                             try c.consumeIfAffine(state, arg_ref, inst, .{ .slice = args, .self_idx = arg_i }, "move");
                         }
                     }
 
-                    const ret_origin = try c.computeCallReturnOrigin(state, callee_ty, ret_ty, args);
+                    const ret_origin = try c.computeCallReturnOrigin(inst, state, callee_ref, callee_ty, ret_ty, args);
 
                     if (ret_ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
                     }
-                    if (!ret_origin.isStatic() and (ret_ty.containsBorrow(zcu) or !ret_origin.task_scope.isNone())) {
+                    if (!ret_origin.isStatic() and (ret_ty.containsBorrow(zcu) or ret_origin.hasTask())) {
                         try state.origins.put(c.gpa, inst, ret_origin);
                     }
                 },
@@ -2419,8 +2650,11 @@ const Checker = struct {
                         try c.checkNotMovedProjection(state, parent_ref);
                     }
 
-                    var orig = c.originOf(state, parent_ref);
+                    var orig = if (res_ty.containsTaskHandle(zcu)) c.originOf(state, parent_ref) else c.originOf(state, parent_ref).withoutTask();
                     if (parent_ref.toIndex()) |p_idx| {
+                        if (c.owned_slot_ptrs.contains(p_idx)) {
+                            try c.owned_slot_ptrs.put(c.gpa, inst, {});
+                        }
                         const parent_place = c.placeOf(state, p_idx);
                         const field_index: u32 = switch (tag) {
                             .struct_field_ptr => c.air.extraData(Air.StructField, data.ty_pl.payload).data.field_index,
@@ -2459,7 +2693,7 @@ const Checker = struct {
                             }
                         }
                     }
-                    if (!orig.isStatic() and res_ty.containsBorrow(zcu)) {
+                    if (!orig.isStatic() and (res_ty.containsBorrow(zcu) or orig.hasTask())) {
                         try state.origins.put(c.gpa, inst, orig);
                     }
                 },
@@ -2471,8 +2705,9 @@ const Checker = struct {
                         try c.checkNotMovedProjection(state, sf.struct_operand);
                     }
                     const orig = c.originOf(state, sf.struct_operand);
-                    if (!orig.isStatic() and (res_ty.containsBorrow(zcu) or !orig.task_scope.isNone())) {
-                        try state.origins.put(c.gpa, inst, orig);
+                    const eff_orig = if (res_ty.containsTaskHandle(zcu)) orig else orig.withoutTask();
+                    if (!eff_orig.isStatic() and (res_ty.containsBorrow(zcu) or eff_orig.hasTask())) {
+                        try state.origins.put(c.gpa, inst, eff_orig);
                     }
                     if (res_ty.isAffine(zcu)) {
                         if (sf.struct_operand.toIndex()) |agg_idx| {
@@ -2527,6 +2762,14 @@ const Checker = struct {
                             op_ty.childType(zcu).eql(res_ty.childType(zcu));
                         if (is_make_ptr_const) {
                             try c.binding_ptrs.put(c.gpa, inst, {});
+                            if (c.owned_slot_ptrs.contains(op_idx)) {
+                                try c.owned_slot_ptrs.put(c.gpa, inst, {});
+                            }
+                        } else if ((tag == .optional_payload_ptr or tag == .optional_payload_ptr_set or
+                            tag == .unwrap_errunion_payload_ptr or tag == .errunion_payload_ptr_set) and
+                            c.owned_slot_ptrs.contains(op_idx))
+                        {
+                            try c.owned_slot_ptrs.put(c.gpa, inst, {});
                         }
                         if (op_ty.zigTypeTag(zcu) == .pointer and res_ty.zigTypeTag(zcu) == .pointer) {
                             if (c.localSlotRoot(op_idx)) |sr| {
@@ -2553,8 +2796,9 @@ const Checker = struct {
                             try state.aliases.put(c.gpa, inst, root);
                         }
                     }
-                    if (!orig.isStatic() and (res_ty.containsBorrow(zcu) or !orig.task_scope.isNone())) {
-                        try state.origins.put(c.gpa, inst, orig);
+                    const eff_orig = if (res_ty.containsTaskHandle(zcu)) orig else orig.withoutTask();
+                    if (!eff_orig.isStatic() and (res_ty.containsBorrow(zcu) or eff_orig.hasTask())) {
+                        try state.origins.put(c.gpa, inst, eff_orig);
                     }
                 },
 
@@ -2563,21 +2807,21 @@ const Checker = struct {
                     const res_ty = data.ty_pl.ty;
                     try c.checkNotMoved(state, bin.lhs);
                     try c.checkNotMoved(state, bin.rhs);
-                    var orig = c.originOf(state, bin.lhs);
+                    var orig = c.originOf(state, bin.lhs).withoutTask();
                     if (bin.lhs.toIndex()) |lhs_idx| {
                         if (tag == .ptr_elem_ptr) {
                             if (c.localSlotRoot(lhs_idx)) |sr| {
                                 try c.local_slot_root.put(c.gpa, inst, sr);
                                 if (state.slot_origins.get(sr)) |so| {
                                     try state.pointee_origins.put(c.gpa, inst, so);
-                                    orig = try Origin.merge(c.arena, orig, so);
+                                    orig = try Origin.merge(c.arena, orig, so.withoutTask());
                                 }
                             } else if (state.pointee_origins.get(lhs_idx)) |po| {
                                 try state.pointee_origins.put(c.gpa, inst, po);
                             }
                         } else if (c.localSlotRoot(lhs_idx)) |sr| {
                             if (state.slot_origins.get(sr)) |so| {
-                                orig = try Origin.merge(c.arena, orig, so);
+                                orig = try Origin.merge(c.arena, orig, so.withoutTask());
                             }
                         } else if (state.pointee_origins.get(lhs_idx)) |po| {
                             try state.pointee_origins.put(c.gpa, inst, po);
@@ -2644,8 +2888,9 @@ const Checker = struct {
                     if (ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
                     }
-                    if (!merged_orig.isStatic() and (ty.containsBorrow(zcu) or !merged_orig.task_scope.isNone())) {
-                        try state.origins.put(c.gpa, inst, merged_orig);
+                    const eff_merged = if (ty.containsTaskHandle(zcu)) merged_orig else merged_orig.withoutTask();
+                    if (!eff_merged.isStatic() and (ty.containsBorrow(zcu) or eff_merged.hasTask())) {
+                        try state.origins.put(c.gpa, inst, eff_merged);
                     }
                 },
 
@@ -2658,8 +2903,9 @@ const Checker = struct {
                     if (ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
                     }
-                    if (!orig.isStatic() and (ty.containsBorrow(zcu) or !orig.task_scope.isNone())) {
-                        try state.origins.put(c.gpa, inst, orig);
+                    const eff_orig = if (ty.containsTaskHandle(zcu)) orig else orig.withoutTask();
+                    if (!eff_orig.isStatic() and (ty.containsBorrow(zcu) or eff_orig.hasTask())) {
+                        try state.origins.put(c.gpa, inst, eff_orig);
                     }
                 },
 
@@ -2718,16 +2964,18 @@ const Checker = struct {
                     try c.consumeIfAffine(state, op_ref, inst, null, "move");
                     const op_ty = c.air.typeOf(op_ref, ip);
                     const op_orig = c.originOf(state, op_ref);
-                    if (!op_orig.task_scope.isNone() or op_ty.containsTaskHandle(zcu) or op_ty.containsBorrow(zcu)) {
+                    if (op_orig.hasTask() or op_ty.containsTaskHandle(zcu) or op_ty.containsBorrow(zcu)) {
                         for (c.block_targets.items) |*bt| {
                             if (bt.block_inst == data.br.block_inst) {
-                                try c.checkOriginValidAt(
-                                    op_orig,
-                                    bt.target_depth,
-                                    bt.active_regions_at_entry,
-                                    bt.active_scopes_at_entry,
-                                    false,
-                                );
+                                if (!op_orig.task_scope.isNone() or op_ty.containsTaskHandle(zcu) or op_ty.containsBorrow(zcu)) {
+                                    try c.checkOriginValidAt(
+                                        op_orig,
+                                        bt.target_depth,
+                                        bt.active_regions_at_entry,
+                                        bt.active_scopes_at_entry,
+                                        false,
+                                    );
+                                }
                                 bt.merged_origin = try Origin.merge(c.arena, bt.merged_origin, op_orig);
                                 if (op_ty.zigTypeTag(zcu) == .pointer) {
                                     bt.merged_pointee_origin = try Origin.merge(c.arena, bt.merged_pointee_origin, try c.pointeeValueOrigin(state, op_ref));
@@ -2782,6 +3030,7 @@ const Checker = struct {
                         if (state.slot_origins.get(root)) |so| break :blk so;
                         break :blk c.originOf(state, op_ref);
                     } else c.originOf(state, op_ref);
+                    try c.recordReturnOrigin(op_orig, op_ty);
                     if (!op_orig.task_scope.isNone() or op_ty.containsTaskHandle(zcu) or op_ty.containsBorrow(zcu)) {
                         try c.checkOriginValidAt(op_orig, 0, &.{}, &.{}, true);
                     }
@@ -2840,8 +3089,9 @@ const Checker = struct {
                         try c.consumeIfAffine(state, eu_ref, inst, null, "move");
                     }
                     const orig = c.originOf(state, eu_ref);
-                    if (!orig.isStatic() and (payload_ty.containsBorrow(zcu) or !orig.task_scope.isNone())) {
-                        try state.origins.put(c.gpa, inst, orig);
+                    const eff_orig = if (payload_ty.containsTaskHandle(zcu)) orig else orig.withoutTask();
+                    if (!eff_orig.isStatic() and (payload_ty.containsBorrow(zcu) or eff_orig.hasTask())) {
+                        try state.origins.put(c.gpa, inst, eff_orig);
                     }
                     if (payload_ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
@@ -2858,12 +3108,15 @@ const Checker = struct {
                     defer err_state.deinit(c.gpa);
                     _ = try c.checkBody(err_body, &err_state);
 
-                    var orig = c.originOf(state, extra.data.ptr);
+                    var orig = c.originOf(state, extra.data.ptr).withoutTask();
                     if (extra.data.ptr.toIndex()) |ptr_idx| {
+                        if (c.owned_slot_ptrs.contains(ptr_idx)) {
+                            try c.owned_slot_ptrs.put(c.gpa, inst, {});
+                        }
                         if (c.localSlotRoot(ptr_idx)) |sr| {
                             try c.local_slot_root.put(c.gpa, inst, sr);
                             if (state.slot_origins.get(sr)) |so| {
-                                orig = try Origin.merge(c.arena, orig, so);
+                                orig = try Origin.merge(c.arena, orig, so.withoutTask());
                             }
                         }
                         if (res_ty.containsBorrow(zcu)) {
@@ -2879,7 +3132,7 @@ const Checker = struct {
                     }
                 },
 
-                .switch_br, .loop_switch_br => {
+                .switch_br => {
                     const sb = c.air.unwrapSwitch(inst);
                     try c.checkNotMoved(state, sb.operand);
                     var it = sb.iterateCases();
@@ -2904,6 +3157,127 @@ const Checker = struct {
                         }
                     }
                     return all_div;
+                },
+
+                .loop_switch_br => {
+                    const sb = c.air.unwrapSwitch(inst);
+                    try c.checkNotMoved(state, sb.operand);
+
+                    const active_s = try c.arena.alloc(u32, state.scope_stack.items.len);
+                    for (state.scope_stack.items, 0..) |sf, si| active_s[si] = sf.scope_id;
+
+                    var entry_state = try state.clone(c.gpa);
+                    defer entry_state.deinit(c.gpa);
+
+                    var all_div = true;
+                    var final_out = try state.clone(c.gpa);
+                    defer final_out.deinit(c.gpa);
+
+                    // Fixed-point loop over `switch_dispatch` back-edges so moves and borrows
+                    // flowing from one prong to another via `continue :sw ...` are checked soundly.
+                    var iter: usize = 0;
+                    while (iter < 16) : (iter += 1) {
+                        try c.loop_targets.append(c.gpa, .{
+                            .loop_inst = inst,
+                            .active_scopes_at_entry = active_s,
+                        });
+                        all_div = true;
+                        var pass_out = try entry_state.clone(c.gpa);
+                        defer pass_out.deinit(c.gpa);
+
+                        var it = sb.iterateCases();
+                        while (it.next()) |case| {
+                            var case_state = try entry_state.clone(c.gpa);
+                            defer case_state.deinit(c.gpa);
+                            const div = try c.checkBody(case.body, &case_state);
+                            if (!div) {
+                                try c.joinArm(&pass_out, &case_state, all_div);
+                                all_div = false;
+                            }
+                        }
+                        const else_body = it.elseBody();
+                        {
+                            var else_state = try entry_state.clone(c.gpa);
+                            defer else_state.deinit(c.gpa);
+                            const div = try c.checkBody(else_body, &else_state);
+                            if (!div) {
+                                try c.joinArm(&pass_out, &else_state, all_div);
+                                all_div = false;
+                            }
+                        }
+
+                        var lt = c.loop_targets.pop().?;
+                        defer if (lt.repeat_state) |*rs| rs.deinit(c.gpa);
+
+                        var changed = false;
+                        if (lt.repeat_state) |*rs| {
+                            if (try entry_state.mergeChanged(c.gpa, c.arena, rs)) {
+                                changed = true;
+                            }
+                            if (sb.operand.toIndex()) |op_idx| {
+                                if (!lt.dispatch_origin.isStatic()) {
+                                    if (entry_state.origins.getPtr(op_idx)) |existing| {
+                                        const merged = try Origin.merge(c.arena, existing.*, lt.dispatch_origin);
+                                        if (!Origin.eql(existing.*, merged)) {
+                                            existing.* = merged;
+                                            changed = true;
+                                        }
+                                    } else {
+                                        try entry_state.origins.put(c.gpa, op_idx, lt.dispatch_origin);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!changed) {
+                            if (!all_div) {
+                                final_out.adoptPlaces(&pass_out);
+                                try final_out.adoptOrigins(c.gpa, &pass_out);
+                            }
+                            break;
+                        }
+                    }
+
+                    if (!all_div) {
+                        state.adoptPlaces(&final_out);
+                        try state.adoptOrigins(c.gpa, &final_out);
+                    }
+                    return all_div;
+                },
+
+                .switch_dispatch => {
+                    const target_switch = data.br.block_inst;
+                    const op_ref = data.br.operand;
+                    try c.checkNotMoved(state, op_ref);
+                    try c.consumeIfAffine(state, op_ref, inst, null, "move");
+                    const op_orig = c.originOf(state, op_ref);
+                    for (c.loop_targets.items) |*lt| {
+                        if (lt.loop_inst == target_switch) {
+                            for (state.scope_stack.items) |sf| {
+                                var was_active = false;
+                                for (lt.active_scopes_at_entry) |asid| {
+                                    if (asid == sf.scope_id) {
+                                        was_active = true;
+                                        break;
+                                    }
+                                }
+                                if (!was_active) {
+                                    return c.fail("control flow repeats labeled switch without draining active 'scope' block", .{});
+                                }
+                            }
+                            if (!op_orig.isStatic()) {
+                                lt.dispatch_origin = try Origin.merge(c.arena, lt.dispatch_origin, op_orig);
+                            }
+                            if (lt.repeat_state) |*rs| {
+                                try rs.mergeFrom(c.gpa, c.arena, state);
+                            } else {
+                                lt.repeat_state = try state.clone(c.gpa);
+                            }
+                            break;
+                        }
+                    }
+                    return true;
                 },
 
                 .loop => {
@@ -2960,9 +3334,13 @@ const Checker = struct {
                 .unreach, .trap => return true,
 
                 else => {
+                    switch (tag) {
+                        .memcpy, .memmove, .memset, .memset_safe, .atomic_rmw, .cmpxchg_strong, .cmpxchg_weak, .atomic_store_unordered, .atomic_store_monotonic, .atomic_store_release, .atomic_store_seq_cst, .assembly => c.has_raw_ops = true,
+                        else => {},
+                    }
                     const res_ty = c.air.typeOfIndex(inst, ip);
                     if (res_ty.containsBorrow(zcu)) {
-                        const orig = try c.conservativeOperandOrigin(state, inst);
+                        const orig = (try c.conservativeOperandOrigin(state, inst)).withoutTask();
                         if (!orig.isStatic()) {
                             try state.origins.put(c.gpa, inst, orig);
                         }
@@ -3004,6 +3382,7 @@ pub fn run(
     };
     defer checker.local_slot_root.deinit(gpa);
     defer checker.binding_ptrs.deinit(gpa);
+    defer checker.owned_slot_ptrs.deinit(gpa);
     defer checker.block_targets.deinit(gpa);
     defer checker.loop_targets.deinit(gpa);
     defer checker.ptr_place.deinit(gpa);
@@ -3043,5 +3422,17 @@ pub fn run(
             }
             try flags.moves.put(gpa, consumer, flag);
         }
+    }
+
+    if (!checker.has_raw_ops) {
+        const summary: Zcu.GigReturnSummary = .{
+            .direct_mask = checker.return_origin.param_mask.inline_bits,
+            .deref_mask = checker.return_origin.deref_param_mask.inline_bits,
+            .task_mask = checker.return_origin.task_param_mask.inline_bits,
+            .overflow = checker.return_origin.param_mask.hasBitGe64() or
+                checker.return_origin.deref_param_mask.hasBitGe64() or
+                checker.return_origin.task_param_mask.hasBitGe64(),
+        };
+        try zcu.gig_return_summaries.put(gpa, func_index, summary);
     }
 }

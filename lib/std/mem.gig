@@ -1905,20 +1905,69 @@ fn AsBytesReturnType(comptime P: type) type {
 }
 
 /// Given a reference to a value, returns a reference to the bytes that represent the value.
+/// Compile error if `T` may contain uninitialized padding bytes.
 pub fn asBytes(ptr: anytype) AsBytesReturnType(@TypeOf(ptr)) {
+    const T = @typeInfo(@TypeOf(ptr)).pointer.child;
+    if (comptime !hasNoPadding(T)) {
+        @compileError("asBytes: type '" ++ @typeName(T) ++ "' may contain uninitialized padding bytes");
+    }
     return unsafe blk: {
         break :blk @ptrCast(ptr);
     };
 }
 
-/// Given a value, returns the bytes that represent it. Padding bytes are not meaningful.
+/// Given a value, returns the bytes that represent it.
+/// Compile error if `T` may contain uninitialized padding bytes.
 pub fn toBytes(value: anytype) [@sizeOf(@TypeOf(value))]u8 {
     const T = @TypeOf(value);
+    if (comptime !hasNoPadding(T)) {
+        @compileError("toBytes: type '" ++ @typeName(T) ++ "' may contain uninitialized padding bytes");
+    }
     const cell: struct { v: T } = .{ .v = value };
     return unsafe blk: {
         const bytes: *raw [@sizeOf(T)]u8 = @ptrCast(@constCast(&cell.v));
         break :blk bytes.*;
     };
+}
+
+fn hasNoPadding(comptime T: type) bool {
+    if (std.meta.isAffine(T)) return false;
+    return switch (@typeInfo(T)) {
+        .void, .bool, .float => true,
+        .int => |info| @sizeOf(T) * 8 == info.bits,
+        .@"enum" => |info| hasNoPadding(info.tag_type),
+        .pointer => true,
+        .array => |info| hasNoPadding(info.child),
+        .vector => |info| hasNoPadding(info.child) and @sizeOf(T) == info.len * @sizeOf(info.child),
+        .@"struct" => |info| switch (info.layout) {
+            .@"packed" => @sizeOf(T) * 8 == @bitSizeOf(T),
+            .auto, .@"extern" => allFieldsNoPadding(info.field_attrs, info.field_types, 0) and
+                @sizeOf(T) == sumNoPaddingFieldSizes(info.field_attrs, info.field_types, 0),
+        },
+        .@"union" => |info| switch (info.layout) {
+            .@"packed" => @sizeOf(T) * 8 == @bitSizeOf(T),
+            .auto, .@"extern" => info.tag_type == null and allUnionFieldsNoPadding(T, info.field_types, 0),
+        },
+        else => false,
+    };
+}
+
+fn allFieldsNoPadding(comptime attrs: []std.lang.Type.Struct.FieldAttributes, comptime types: []type, comptime i: usize) bool {
+    if (i == types.len) return true;
+    if (!attrs[i].@"comptime" and !hasNoPadding(types[i])) return false;
+    return allFieldsNoPadding(attrs, types, i + 1);
+}
+
+fn sumNoPaddingFieldSizes(comptime attrs: []std.lang.Type.Struct.FieldAttributes, comptime types: []type, comptime i: usize) usize {
+    if (i == types.len) return 0;
+    const own = if (attrs[i].@"comptime") 0 else @sizeOf(types[i]);
+    return own + sumNoPaddingFieldSizes(attrs, types, i + 1);
+}
+
+fn allUnionFieldsNoPadding(comptime U: type, comptime types: []type, comptime i: usize) bool {
+    if (i == types.len) return true;
+    if (@sizeOf(types[i]) != @sizeOf(U) or !hasNoPadding(types[i])) return false;
+    return allUnionFieldsNoPadding(U, types, i + 1);
 }
 
 /// The value whose bytes are `bytes`: the inverse of `toBytes`. The caller promises that every byte pattern is a
@@ -1948,7 +1997,9 @@ fn anyBitPatternIsValid(comptime T: type) bool {
         .float => true,
         .array => |info| anyBitPatternIsValid(info.child),
         .vector => |info| anyBitPatternIsValid(info.child),
-        .@"struct" => |info| info.layout == .@"extern" and allFieldsAnyBitPattern(info.field_types, 0),
+        .@"struct" => |info| info.layout == .@"extern" and
+            (!@hasDecl(T, "unsafe_init") or !T.unsafe_init) and
+            allFieldsAnyBitPattern(info.field_types, 0),
         else => false,
     };
 }
@@ -1961,6 +2012,9 @@ fn allFieldsAnyBitPattern(comptime types: []type, comptime i: usize) bool {
 
 /// Returns a view of the bytes of `slice`.
 pub fn sliceAsBytes(comptime T: type, slice: []T) []u8 {
+    if (comptime !hasNoPadding(T)) {
+        @compileError("sliceAsBytes: type '" ++ @typeName(T) ++ "' may contain uninitialized padding bytes");
+    }
     return unsafe blk: {
         const bytes: [*]raw const u8 = @ptrCast(slice.ptr);
         break :blk bytes[0 .. slice.len * @sizeOf(T)];
@@ -1968,12 +2022,15 @@ pub fn sliceAsBytes(comptime T: type, slice: []T) []u8 {
 }
 
 /// Returns a view of `bytes` as a slice of `T`. The length of `bytes` must be a multiple of `@sizeOf(T)` and
-/// its address must be aligned for `T`.
+/// its address must be aligned for `T`. Only valid for types where every byte pattern is valid.
 pub fn bytesAsSlice(comptime T: type, bytes: []u8) []T {
-    std.debug.assert(@sizeOf(T) != 0);
-    std.debug.assert(bytes.len % @sizeOf(T) == 0);
+    if (comptime !anyBitPatternIsValid(T)) {
+        @compileError("bytesAsSlice: not every byte pattern is a valid " ++ @typeName(T));
+    }
+    if (@sizeOf(T) == 0) @panic("bytesAsSlice: element size is zero");
+    if (bytes.len % @sizeOf(T) != 0) @panic("bytesAsSlice: byte slice length is not a multiple of element size");
     return unsafe blk: {
-        std.debug.assert(isAligned(@intFromPtr(bytes.ptr), @alignOf(T)));
+        if (!isAligned(@intFromPtr(bytes.ptr), @alignOf(T))) @panic("bytesAsSlice: byte slice is not properly aligned");
         const items: [*]raw const T = @ptrCast(@alignCast(bytes.ptr));
         break :blk items[0 .. bytes.len / @sizeOf(T)];
     };
@@ -2103,13 +2160,32 @@ fn lenSliceTo(ptr: anytype, comptime end: std.meta.Elem(@TypeOf(ptr))) usize {
     return findScalar(Element, items, end) orelse items.len;
 }
 
-/// Takes a sentinel-terminated slice and returns the slice that includes the sentinel.
+/// Takes a sentinel-terminated slice or reference to a sentinel-terminated array and returns the slice/array
+/// reference that includes the sentinel. Compile error if the input has no sentinel.
 pub fn absorbSentinel(slice: anytype) std.meta.AbsorbSentinel(@TypeOf(slice)) {
-    const info = @typeInfo(@TypeOf(slice)).pointer;
-    return unsafe blk: {
-        const items: [*]raw const info.child = @ptrCast(slice.ptr);
-        break :blk items[0 .. slice.len + 1];
-    };
+    const P = @TypeOf(slice);
+    const info = @typeInfo(P).pointer;
+    switch (info.size) {
+        .slice => {
+            if (comptime info.sentinel() == null) {
+                @compileError("absorbSentinel: expected a sentinel-terminated slice, found '" ++ @typeName(P) ++ "'");
+            }
+            return unsafe blk: {
+                const items: [*]raw const info.child = @ptrCast(slice.ptr);
+                break :blk items[0 .. slice.len + 1];
+            };
+        },
+        .one => {
+            const child_info = @typeInfo(info.child).array;
+            if (comptime child_info.sentinel() == null) {
+                @compileError("absorbSentinel: expected a sentinel-terminated array reference, found '" ++ @typeName(P) ++ "'");
+            }
+            return unsafe blk: {
+                break :blk @ptrCast(slice);
+            };
+        },
+        else => @compileError("absorbSentinel: expected a sentinel-terminated slice or array reference, found '" ++ @typeName(P) ++ "'"),
+    }
 }
 
 test findSentinel {
@@ -2795,11 +2871,18 @@ pub fn OwnedBox(comptime T: type) type {
         pub unsafe fn unsafeSync() void {}
 
         ptr: *raw T,
+        owner_vtable: usize,
+        owner_ptr: usize,
         _alloc_marker: [0]&Allocator.VTable,
 
         const Self = @This();
 
         pub fn get(self: &Self) region(self.*) T {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("OwnedBox.get cannot copy a 'unique' value of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             return unsafe blk: {
                 break :blk self.ptr.*;
             };
@@ -2826,6 +2909,8 @@ pub fn OwnedSlice(comptime T: type) type {
 
         ptr: [*]raw T,
         len: usize,
+        owner_vtable: usize,
+        owner_ptr: usize,
         _alloc_marker: [0]&Allocator.VTable,
 
         const Self = @This();
@@ -2838,6 +2923,11 @@ pub fn OwnedSlice(comptime T: type) type {
         }
 
         pub fn get(self: &Self, index: usize) region(self.*) T {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("OwnedSlice.get cannot copy a 'unique' value of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (index >= self.len) @panic("OwnedSlice index out of bounds");
             return unsafe blk: {
                 break :blk self.ptr[index];
@@ -2879,16 +2969,27 @@ pub const Allocator = struct {
         freeBytes: &unsafe fn (?*raw anyopaque, [*]raw u8, usize) void,
     };
 
+    pub fn ownerTag(self: Allocator) struct { usize, usize } {
+        return unsafe blk: {
+            break :blk .{ @intFromPtr(self.vtable), if (self.ptr) |p| @intFromPtr(p) else 0 };
+        };
+    }
+
     pub fn create(self: Allocator, comptime T: type, value: T) Error!unique OwnedBox(T) {
+        const tag = self.ownerTag();
         return unsafe blk: {
             const raw_bytes = try self.vtable.allocBytes(self.ptr, @sizeOf(T), @alignOf(T));
             const typed: *raw T = @ptrCast(@alignCast(raw_bytes));
             typed.* = value;
-            break :blk .{ .ptr = typed, ._alloc_marker = .{} };
+            break :blk .{ .ptr = typed, .owner_vtable = tag[0], .owner_ptr = tag[1], ._alloc_marker = .{} };
         };
     }
 
     pub fn destroy(self: Allocator, comptime T: type, box: unique OwnedBox(T)) void {
+        const tag = self.ownerTag();
+        if (box.owner_vtable != tag[0] or box.owner_ptr != tag[1]) {
+            @panic("mem.Allocator.destroy: box was allocated by a different allocator or pool");
+        }
         unsafe {
             const raw_bytes: [*]raw u8 = @ptrCast(box.ptr);
             self.vtable.freeBytes(self.ptr, raw_bytes, @sizeOf(T));
@@ -2896,26 +2997,42 @@ pub const Allocator = struct {
     }
 
     pub fn alloc(self: Allocator, comptime T: type, n: usize, fill: T) Error!unique OwnedSlice(T) {
+        comptime {
+            if (std.meta.isAffine(T)) {
+                @compileError("Allocator.alloc cannot fill a slice with a 'unique' value of type '" ++ @typeName(T) ++ "'");
+            }
+        }
+        const tag = self.ownerTag();
         return unsafe blk: {
-            const byte_len = n * @sizeOf(T);
+            const mul_res = @mulWithOverflow(n, @sizeOf(T));
+            if (mul_res[1] != 0) break :blk error.OutOfMemory;
+            const byte_len = mul_res[0];
             const raw_bytes = try self.vtable.allocBytes(self.ptr, if (byte_len == 0) 1 else byte_len, @alignOf(T));
             const typed: [*]raw T = @ptrCast(@alignCast(raw_bytes));
             fillLoop(T, typed, fill, 0, n);
-            break :blk .{ .ptr = typed, .len = n, ._alloc_marker = .{} };
+            break :blk .{ .ptr = typed, .len = n, .owner_vtable = tag[0], .owner_ptr = tag[1], ._alloc_marker = .{} };
         };
     }
 
     /// Like `alloc`, but the contents of the new buffer are not initialized: the caller promises to write every
     /// element before reading it (`OwnedSlice.get` and `asSlice` would otherwise read garbage).
     pub unsafe fn allocUninit(self: Allocator, comptime T: type, n: usize) Error!unique OwnedSlice(T) {
-        const byte_len = n * @sizeOf(T);
+        const tag = self.ownerTag();
+        const mul_res = @mulWithOverflow(n, @sizeOf(T));
+        if (mul_res[1] != 0) return error.OutOfMemory;
+        const byte_len = mul_res[0];
         const raw_bytes = try self.vtable.allocBytes(self.ptr, if (byte_len == 0) 1 else byte_len, @alignOf(T));
         const typed: [*]raw T = @ptrCast(@alignCast(raw_bytes));
-        return .{ .ptr = typed, .len = n, ._alloc_marker = .{} };
+        return .{ .ptr = typed, .len = n, .owner_vtable = tag[0], .owner_ptr = tag[1], ._alloc_marker = .{} };
     }
 
     /// A new buffer with a copy of `m`. The caller owns it and gives it back with `free`.
     pub fn dupe(self: Allocator, comptime T: type, m: []T) region(self) Error!unique OwnedSlice(T) {
+        comptime {
+            if (std.meta.isAffine(T)) {
+                @compileError("Allocator.dupe cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
+            }
+        }
         return unsafe blk: {
             const buf = try self.allocUninit(T, m.len);
             const source: [*]raw const T = @ptrCast(m.ptr);
@@ -2925,6 +3042,10 @@ pub const Allocator = struct {
     }
 
     pub fn free(self: Allocator, comptime T: type, slice: unique OwnedSlice(T)) void {
+        const tag = self.ownerTag();
+        if (slice.owner_vtable != tag[0] or slice.owner_ptr != tag[1]) {
+            @panic("mem.Allocator.free: slice was allocated by a different allocator");
+        }
         unsafe {
             const byte_len = slice.len * @sizeOf(T);
             const raw_bytes: [*]raw u8 = @ptrCast(slice.ptr);
@@ -2933,8 +3054,19 @@ pub const Allocator = struct {
     }
 
     pub fn realloc(self: Allocator, comptime T: type, old: unique OwnedSlice(T), new_len: usize, fill: T) Error!unique OwnedSlice(T) {
+        comptime {
+            if (std.meta.isAffine(T)) {
+                @compileError("Allocator.realloc cannot fill with 'unique' values of type '" ++ @typeName(T) ++ "'");
+            }
+        }
+        const tag = self.ownerTag();
+        if (old.owner_vtable != tag[0] or old.owner_ptr != tag[1]) {
+            @panic("mem.Allocator.realloc: slice was allocated by a different allocator");
+        }
         return unsafe blk: {
-            const new_bytes = new_len * @sizeOf(T);
+            const mul_res = @mulWithOverflow(new_len, @sizeOf(T));
+            if (mul_res[1] != 0) break :blk error.OutOfMemory;
+            const new_bytes = mul_res[0];
             const raw_new = try self.vtable.allocBytes(self.ptr, if (new_bytes == 0) 1 else new_bytes, @alignOf(T));
             const typed_new: [*]raw T = @ptrCast(@alignCast(raw_new));
             const copy_n = if (old.len < new_len) old.len else new_len;
@@ -2945,7 +3077,7 @@ pub const Allocator = struct {
             const old_bytes = old.len * @sizeOf(T);
             const raw_old: [*]raw u8 = @ptrCast(old.ptr);
             self.vtable.freeBytes(self.ptr, raw_old, if (old_bytes == 0) 1 else old_bytes);
-            break :blk .{ .ptr = typed_new, .len = new_len, ._alloc_marker = .{} };
+            break :blk .{ .ptr = typed_new, .len = new_len, .owner_vtable = tag[0], .owner_ptr = tag[1], ._alloc_marker = .{} };
         };
     }
 

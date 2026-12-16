@@ -1506,9 +1506,43 @@ pub const Region = struct {
         tail return bump(self, size, align_bytes);
     }
 
+    fn isZeroInitSafe(comptime T: type) bool {
+        if (unique T == T) return false;
+        return switch (@typeInfo(T)) {
+            .int, .float, .bool, .void => true,
+            .array => |a| isZeroInitSafe(a.child),
+            .vector => |v| isZeroInitSafe(v.child),
+            .optional => true,
+            .@"struct" => |s| blk: {
+                if (@hasDecl(T, "unsafe_init") and T.unsafe_init) break :blk false;
+                inline for (s.fields) |f| {
+                    if (!isZeroInitSafe(f.type)) break :blk false;
+                }
+                break :blk true;
+            },
+            else => false,
+        };
+    }
+
+    unsafe fn zeroBytes(dst: [*]raw u8, idx: usize, len: usize) void {
+        if (idx >= len) return;
+        const vp: [*]raw volatile u8 = @ptrCast(dst);
+        vp[idx] = 0;
+        tail return zeroBytes(dst, idx + 1, len);
+    }
+
     pub fn alloc(self: Region, comptime T: type, count: usize) region(self) Error![]T {
+        comptime {
+            if (!isZeroInitSafe(T)) {
+                @compileError("Region.alloc requires a zero-initializable non-pointer, non-unique type");
+            }
+        }
         return unsafe blk: {
-            const bytes = try bump(self, count * @sizeOf(T), @alignOf(T));
+            const mul_res = @mulWithOverflow(count, @sizeOf(T));
+            if (mul_res[1] != 0) break :blk error.OutOfMemory;
+            const total = mul_res[0];
+            const bytes = try bump(self, total, @alignOf(T));
+            zeroBytes(bytes, 0, total);
             const ptr: [*]raw const T = @ptrCast(@alignCast(bytes));
             break :blk ptr[0..count];
         };
