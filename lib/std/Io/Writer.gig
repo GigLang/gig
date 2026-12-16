@@ -257,15 +257,11 @@ pub fn Buffered(comptime N: usize) type {
         const vtable: VTable = .{ .write = &bufferedWrite, .flush = &bufferedFlush };
 
         fn bufferedWrite(ctx: usize, bytes: []u8) Error!usize {
-            const s: *raw Self = unsafe blk: {
-                break :blk @ptrFromInt(ctx);
-            };
-            if (unsafe blk: {
-                break :blk s.end == N;
-            }) {
-                try drainBuffer(s);
-            }
             return unsafe blk: {
+                const s: *raw Self = @ptrFromInt(ctx);
+                if (s.end == N) {
+                    try drainBuffer(s);
+                }
                 const room = N - s.end;
                 const n = if (bytes.len < room) bytes.len else room;
                 copyBytes(@ptrCast(&s.buf), s.end, bytes, n, 0);
@@ -275,28 +271,20 @@ pub fn Buffered(comptime N: usize) type {
         }
 
         fn bufferedFlush(ctx: usize) Error!void {
-            const s: *raw Self = unsafe blk: {
-                break :blk @ptrFromInt(ctx);
-            };
-            try drainBuffer(s);
             const out: Writer = unsafe blk: {
+                const s: *raw Self = @ptrFromInt(ctx);
+                try drainBuffer(s);
                 break :blk s.out;
             };
             return out.flush();
         }
 
-        fn drainBuffer(s: *raw Self) Error!void {
-            const out: Writer = unsafe blk: {
-                break :blk s.out;
-            };
-            const pending: []u8 = unsafe blk: {
-                const ro: [*]raw const u8 = @ptrCast(&s.buf);
-                break :blk ro[0..s.end];
-            };
+        unsafe fn drainBuffer(s: *raw Self) Error!void {
+            const out: Writer = s.out;
+            const ro: [*]raw const u8 = @ptrCast(&s.buf);
+            const pending: []u8 = ro[0..s.end];
             try out.writeAll(pending);
-            unsafe {
-                s.end = 0;
-            }
+            s.end = 0;
         }
     };
 }
@@ -353,7 +341,9 @@ pub const Allocating = struct {
     }
 
     pub fn writer(self: &Allocating) Writer {
-        return .{ .ctx = addressOf(self.state), .vtable = &vtable };
+        return unsafe blk: {
+            break :blk .{ .ctx = addressOf(self.state), .vtable = &vtable };
+        };
     }
 
     /// The bytes written so far. It is invalidated by the next write.
@@ -382,7 +372,9 @@ pub const Allocating = struct {
     /// The bytes written, in a block of exactly their length, which the caller frees with
     /// `allocator.free(u8, move bytes)`.
     pub fn toOwnedSlice(self: unique Allocating) Allocator.Error!unique std.mem.OwnedSlice(u8) {
-        const allocator = self.state.allocator;
+        const allocator = unsafe blk: {
+            break :blk self.state.allocator;
+        };
         const result = try allocator.alloc(u8, self.written().len, 0);
         const filled = copyInto(result, self.written(), 0);
         return move filled;
@@ -601,17 +593,19 @@ pub fn print(w: &Writer, comptime fmt: []u8, args: anytype) Error!void {
                 .number => |v| v,
                 .named => |name| @field(args, name),
             };
-            try w.printValue(
-                ph.specifier_arg,
-                .{
-                    .fill = ph.fill,
-                    .alignment = ph.alignment,
-                    .width = width,
-                    .precision = precision,
-                },
-                @field(args, field_names[piece.arg_index]),
-                std.fmt.default_max_depth,
-            );
+            unsafe {
+                try w.printValue(
+                    ph.specifier_arg,
+                    .{
+                        .fill = ph.fill,
+                        .alignment = ph.alignment,
+                        .width = width,
+                        .precision = precision,
+                    },
+                    @field(args, field_names[piece.arg_index]),
+                    std.fmt.default_max_depth,
+                );
+            }
         }
     }
 }
@@ -695,12 +689,16 @@ pub fn printValue(
     const T = @TypeOf(value);
 
     if (comptime isPlainReference(T) and !(fmt.len == 1 and fmt[0] == '*')) {
-        return w.printValue(fmt, options, value.*, max_depth);
+        return unsafe blk: {
+            break :blk w.printValue(fmt, options, value.*, max_depth);
+        };
     }
 
     switch (fmt.len) {
         1 => switch (fmt[0]) {
-            '*' => return w.printAddress(value),
+            '*' => return unsafe blk: {
+                break :blk w.printAddress(value);
+            },
             'f' => return value.format(w),
             'd' => switch (@typeInfo(T)) {
                 .float, .comptime_float => return w.printFloat(value, options.toNumber(.decimal, .lower)),
@@ -738,7 +736,9 @@ pub fn printValue(
                         return w.printHex(slice, .lower);
                     },
                     .many, .c => {
-                        const slice: []u8 = spanSentinel(value);
+                        const slice: []u8 = unsafe blk: {
+                            break :blk spanSentinel(value);
+                        };
                         optionsForbidden(options);
                         return w.printHex(slice, .lower);
                     },
@@ -764,7 +764,9 @@ pub fn printValue(
                         return w.printHex(slice, .upper);
                     },
                     .many, .c => {
-                        const slice: []u8 = spanSentinel(value);
+                        const slice: []u8 = unsafe blk: {
+                            break :blk spanSentinel(value);
+                        };
                         optionsForbidden(options);
                         return w.printHex(slice, .upper);
                     },
@@ -785,7 +787,9 @@ pub fn printValue(
                         return w.alignBufferOptions(slice, options);
                     },
                     .many, .c => {
-                        const slice: []u8 = spanSentinel(value);
+                        const slice: []u8 = unsafe blk: {
+                            break :blk spanSentinel(value);
+                        };
                         return w.alignBufferOptions(slice, options);
                     },
                     .one => invalidFmtError(fmt, value),
@@ -799,7 +803,9 @@ pub fn printValue(
             'q' => switch (@typeInfo(T)) {
                 .pointer => |info| switch (info.size) {
                     .slice => return w.printStringEscaped(value),
-                    .many, .c => return w.printStringEscaped(spanSentinel(value)),
+                    .many, .c => return w.printStringEscaped(unsafe blk: {
+                        break :blk spanSentinel(value);
+                    }),
                     .one => invalidFmtError(fmt, value),
                 },
                 .array => {
@@ -849,7 +855,9 @@ pub fn printValue(
                     return w.printBase64(slice);
                 },
                 .many, .c => {
-                    const slice: []u8 = spanSentinel(value);
+                    const slice: []u8 = unsafe blk: {
+                        break :blk spanSentinel(value);
+                    };
                     optionsForbidden(options);
                     return w.printBase64(slice);
                 },
@@ -893,7 +901,9 @@ pub fn printValue(
             else
                 @compileError("cannot print optional without a specifier (i.e. {?} or {any})");
             if (value) |payload| {
-                return w.printValue(remaining_fmt, options, payload, max_depth);
+                return unsafe blk: {
+                    break :blk w.printValue(remaining_fmt, options, payload, max_depth);
+                };
             } else {
                 return w.alignBufferOptions("null", options);
             }
@@ -906,7 +916,9 @@ pub fn printValue(
             else
                 @compileError("cannot print error union without a specifier (i.e. {!} or {any})");
             if (value) |payload| {
-                return w.printValue(remaining_fmt, options, payload, max_depth);
+                return unsafe blk: {
+                    break :blk w.printValue(remaining_fmt, options, payload, max_depth);
+                };
             } else |err| {
                 return w.printValue("", options, err, max_depth);
             }
@@ -940,7 +952,9 @@ pub fn printValue(
                     try w.writeAll(".{ .");
                     try w.writeAll(@tagName(tag));
                     try w.writeAll(" = ");
-                    try w.printValue(ANY, options, payload, max_depth - 1);
+                    unsafe {
+                        try w.printValue(ANY, options, payload, max_depth - 1);
+                    }
                     try w.writeAll(" }");
                 },
             }
@@ -972,7 +986,9 @@ pub fn printValue(
                     try w.writeAll(f_name);
                     try w.writeAll(" = ");
                 }
-                try w.printValue(ANY, options, @field(value, f_name), max_depth - 1);
+                unsafe {
+                    try w.printValue(ANY, options, @field(value, f_name), max_depth - 1);
+                }
             }
             try w.writeAll(" }");
         },
@@ -988,7 +1004,9 @@ pub fn printValue(
             .many, .c => {
                 if (!is_any) @compileError("cannot format pointer without a specifier (i.e. {s} or {*})");
                 optionsForbidden(options);
-                try w.printAddress(value);
+                unsafe {
+                    try w.printAddress(value);
+                }
             },
             .slice => {
                 if (!is_any)
@@ -996,7 +1014,9 @@ pub fn printValue(
                 if (max_depth == 0) return w.writeAll("{ ... }");
                 try w.writeAll("{ ");
                 for (value, 0..) |elem, i| {
-                    try w.printValue(fmt, options, elem, max_depth - 1);
+                    unsafe {
+                        try w.printValue(fmt, options, elem, max_depth - 1);
+                    }
                     if (i != value.len - 1) {
                         try w.writeAll(", ");
                     }
@@ -1053,13 +1073,11 @@ pub fn invalidFmtError(comptime fmt: []u8, value: anytype) noreturn {
 }
 
 /// The bytes of a sentinel-terminated many-item pointer, up to the sentinel.
-fn spanSentinel(ptr: anytype) []u8 {
+unsafe fn spanSentinel(ptr: anytype) []u8 {
     const info = @typeInfo(@TypeOf(ptr)).pointer;
     const sentinel = info.sentinel() orelse @compileError("expected a sentinel-terminated pointer");
-    return unsafe blk: {
-        const p: [*]raw const u8 = @ptrCast(ptr);
-        break :blk p[0..sentinelIndex(p, sentinel, 0)];
-    };
+    const p: [*]raw const u8 = @ptrCast(ptr);
+    return p[0..sentinelIndex(p, sentinel, 0)];
 }
 
 unsafe fn sentinelIndex(p: [*]raw const u8, sentinel: u8, i: usize) usize {
@@ -1105,7 +1123,9 @@ pub fn printArray(
     if (max_depth == 0) return w.writeAll("{ ... }");
     try w.writeAll("{ ");
     for (items, 0..) |elem, i| {
-        try w.printValue(fmt, options, elem, max_depth - 1);
+        unsafe {
+            try w.printValue(fmt, options, elem, max_depth - 1);
+        }
         if (i < items.len - 1) {
             try w.writeAll(", ");
         }

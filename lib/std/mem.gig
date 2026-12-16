@@ -2030,10 +2030,8 @@ test "sliceAsBytes and bytesAsSlice" {
 
 /// Returns the index of the sentinel value in a sentinel-terminated pointer.
 /// Linear search through memory until the sentinel is found.
-pub fn findSentinel(comptime T: type, comptime s: T, p: [*:s]raw T) usize {
-    return unsafe blk: {
-        break :blk findSentinelFrom(T, s, p, 0);
-    };
+pub unsafe fn findSentinel(comptime T: type, comptime s: T, p: [*:s]raw T) usize {
+    return findSentinelFrom(T, s, p, 0);
 }
 
 unsafe fn findSentinelFrom(comptime T: type, comptime s: T, p: [*:s]raw T, i: usize) usize {
@@ -2051,7 +2049,9 @@ pub fn len(value: anytype) usize {
             .many => {
                 const s = info.sentinel() orelse
                     @compileError("invalid type given to std.mem.len: " ++ @typeName(@TypeOf(value)));
-                return findSentinel(info.child, s, value);
+                return unsafe blk: {
+                    break :blk findSentinel(info.child, s, value);
+                };
             },
             .slice, .one => return value.len,
             else => @compileError("invalid type given to std.mem.len: " ++ @typeName(@TypeOf(value))),
@@ -2071,14 +2071,12 @@ fn SpanOf(comptime T: type) type {
 
 /// Takes a sentinel-terminated pointer and returns a slice, iterating over the
 /// memory to find the sentinel and determine the length.
-pub fn span(ptr: anytype) SpanOf(@TypeOf(ptr)) {
+pub unsafe fn span(ptr: anytype) SpanOf(@TypeOf(ptr)) {
     const info = @typeInfo(@TypeOf(ptr)).pointer;
     const s = info.sentinel().?;
     const length = len(ptr);
-    return unsafe blk: {
-        const items: [*]raw const info.child = @ptrCast(ptr);
-        break :blk items[0..length :s];
-    };
+    const items: [*]raw const info.child = @ptrCast(ptr);
+    return items[0..length :s];
 }
 
 fn SliceToOf(comptime T: type, comptime end: std.meta.Elem(T)) type {
@@ -2120,10 +2118,12 @@ test findSentinel {
         const q: [*:0]raw u16 = @ptrCast(@constCast(&array));
         break :blk q;
     };
-    try std.testing.expectEqual(@as(usize, 5), findSentinel(u16, 0, sentinel_ptr));
-    try std.testing.expectEqual(@as(usize, 5), indexOfSentinel(u16, 0, sentinel_ptr));
-    try std.testing.expectEqual(@as(usize, 5), len(sentinel_ptr));
-    try std.testing.expectEqualSlices(u16, &[_]u16{ 1, 2, 3, 4, 5 }, span(sentinel_ptr));
+    unsafe {
+        try std.testing.expectEqual(@as(usize, 5), findSentinel(u16, 0, sentinel_ptr));
+        try std.testing.expectEqual(@as(usize, 5), indexOfSentinel(u16, 0, sentinel_ptr));
+        try std.testing.expectEqual(@as(usize, 5), len(sentinel_ptr));
+        try std.testing.expectEqualSlices(u16, &[_]u16{ 1, 2, 3, 4, 5 }, span(sentinel_ptr));
+    }
     try std.testing.expect(@TypeOf(span(sentinel_ptr)) == [:0]u16);
 }
 
@@ -2863,8 +2863,8 @@ pub const Allocator = struct {
     pub const Error = error{OutOfMemory};
 
     pub const VTable = struct {
-        allocBytes: &fn (?*raw anyopaque, usize, usize) Error![*]raw u8,
-        freeBytes: &fn (?*raw anyopaque, [*]raw u8, usize) void,
+        allocBytes: &unsafe fn (?*raw anyopaque, usize, usize) Error![*]raw u8,
+        freeBytes: &unsafe fn (?*raw anyopaque, [*]raw u8, usize) void,
     };
 
     pub fn create(self: Allocator, comptime T: type, value: T) Error!unique OwnedBox(T) {

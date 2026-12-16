@@ -1467,9 +1467,10 @@ fn gigUnsafeBlockExpr(
     const body_node = astgen.tree.nodeData(node).node;
 
     // Must compute `resultType` on `gz` BEFORE creating `sub_gz` (shared `astgen.scratch` stack!).
+    const maybe_res_ty = try ri.rl.resultType(gz, node);
     const ty_only_ri: ResultInfo = .{
         .ctx = ri.ctx,
-        .rl = if (try ri.rl.resultType(gz, node)) |res_ty|
+        .rl = if (maybe_res_ty) |res_ty|
             .{ .coerced_ty = res_ty }
         else
             .none,
@@ -1506,7 +1507,11 @@ fn gigUnsafeBlockExpr(
         astgen.instructions.items(.data)[@backingInt(unsafe_inst)].extended.operand = payload_index;
     }
 
-    return rvalue(gz, ri, unsafe_inst.toRef(), node);
+    const post_ri: ResultInfo = switch (ri.rl) {
+        .coerced_ty => |res_ty| .{ .ctx = ri.ctx, .rl = .{ .ty = res_ty } },
+        else => ri,
+    };
+    return rvalue(gz, post_ri, unsafe_inst.toRef(), node);
 }
 
 fn gigSpawnExpr(

@@ -330,7 +330,9 @@ pub const BufPrintError = error{
 pub fn bufPrint(comptime N: usize, comptime fmt: []u8, args: anytype) BufPrintError!struct { [N]u8, usize } {
     const fx = Writer.Fixed(N).init();
     const w = fx.writer();
-    w.print(fmt, args) catch return error.NoSpaceLeft;
+    unsafe {
+        w.print(fmt, args) catch return error.NoSpaceLeft;
+    }
     return .{ fx.buf, fx.end };
 }
 
@@ -338,7 +340,9 @@ pub fn bufPrint(comptime N: usize, comptime fmt: []u8, args: anytype) BufPrintEr
 pub fn count(comptime fmt: []u8, args: anytype) u64 {
     const d = Writer.Discarding.init();
     const w = d.writer();
-    w.print(fmt, args) catch unreachable;
+    unsafe {
+        w.print(fmt, args) catch unreachable;
+    }
     return d.count();
 }
 
@@ -347,7 +351,9 @@ pub fn count(comptime fmt: []u8, args: anytype) u64 {
 pub fn allocPrint(allocator: Allocator, comptime fmt: []u8, args: anytype) Allocator.Error!unique std.mem.OwnedSlice(u8) {
     const aw = try Writer.Allocating.init(allocator);
     const w = aw.writer();
-    w.print(fmt, args) catch return error.OutOfMemory;
+    unsafe {
+        w.print(fmt, args) catch return error.OutOfMemory;
+    }
     return aw.toOwnedSlice();
 }
 
@@ -1440,12 +1446,22 @@ test "references and raw pointers" {
     const s: [*:0]raw u8 = unsafe blk: {
         break :blk @ptrCast(@constCast("c string"));
     };
-    try expectFmt("c string", "{s}", .{s});
-    try expectFmt("6320737472696e67", "{x}", .{s});
+    const s_str = unsafe blk: {
+        break :blk try allocPrint(testing.allocator, "{s}", .{s});
+    };
+    try testing.expectEqualStrings("c string", s_str.asSlice());
+    testing.allocator.free(u8, move s_str);
+    const s_hex = unsafe blk: {
+        break :blk try allocPrint(testing.allocator, "{x}", .{s});
+    };
+    try testing.expectEqualStrings("6320737472696e67", s_hex.asSlice());
+    testing.allocator.free(u8, move s_hex);
     const rp: *raw const Point = unsafe blk: {
         break :blk @ptrCast(&p);
     };
-    const text = try allocPrint(testing.allocator, "{*}", .{rp});
+    const text = unsafe blk: {
+        break :blk try allocPrint(testing.allocator, "{*}", .{rp});
+    };
     try testing.expect(std.mem.startsWith(u8, text.asSlice(), "fmt.Point@"));
     testing.allocator.free(u8, move text);
 }

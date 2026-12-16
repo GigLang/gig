@@ -108,14 +108,14 @@ fn body(verify: *Verify, body_insts: []const Air.Inst.Index) Error!void {
             },
             .ret, .ret_safe => {
                 const operand = data[@backingInt(inst)].un_op;
-                if (air.typeOf(operand, ip).toIntern() != verify.ret_ty.toIntern()) return verify.fail("bad return type");
+                if (air.typeOf(operand, ip).unwrapGigQual(zcu).toIntern() != verify.ret_ty.unwrapGigQual(zcu).toIntern()) return verify.fail("bad return type");
             },
             .ret_load => {
                 const operand = data[@backingInt(inst)].un_op;
                 const ptr_ty = air.typeOf(operand, ip);
                 if (ptr_ty.zigTypeTag(zcu) != .pointer) return verify.fail("operand is not a pointer");
                 if (ptr_ty.ptrSize(zcu) != .one) return verify.fail("pointer size is not '.one'");
-                if (ptr_ty.childType(zcu).toIntern() != verify.ret_ty.toIntern()) return verify.fail("bad return type");
+                if (ptr_ty.childType(zcu).unwrapGigQual(zcu).toIntern() != verify.ret_ty.unwrapGigQual(zcu).toIntern()) return verify.fail("bad return type");
             },
 
             .bit_cast, .bit_cast_safe => {
@@ -183,7 +183,7 @@ fn body(verify: *Verify, body_insts: []const Air.Inst.Index) Error!void {
                         if (result_ty.zigTypeTag(zcu) != .error_union) {
                             return verify.fail("operand is error union, but result is not");
                         }
-                        if (operand_ty.errorUnionPayload(zcu).toIntern() != result_ty.errorUnionPayload(zcu).toIntern()) {
+                        if (operand_ty.errorUnionPayload(zcu).unwrapGigQual(zcu).toIntern() != result_ty.errorUnionPayload(zcu).unwrapGigQual(zcu).toIntern()) {
                             return verify.fail("error union payload type differs");
                         }
                     },

@@ -7003,6 +7003,30 @@ fn analyzeCall(
         break :ret_ty full_ty;
     };
     try sema.ensureLayoutResolved(resolved_ret_ty, func_ret_ty_src, .return_type);
+    if (!block.unsafe_ctx and !block.is_typeof) {
+        var sig_has_raw_ptr = resolved_ret_ty.hasExposedRawPtr(zcu);
+        if (!sig_has_raw_ptr) {
+            for (func_ty_info.param_types.get(ip)) |param_ty_ip| {
+                const pty: Type = .fromInterned(param_ty_ip);
+                if (!pty.isGenericPoison() and pty.hasExposedRawPtr(zcu)) {
+                    sig_has_raw_ptr = true;
+                    break;
+                }
+            }
+        }
+        if (!sig_has_raw_ptr) {
+            for (args) |arg_ref| {
+                const aty = sema.typeOf(arg_ref);
+                if (!aty.isGenericPoison() and aty.hasExposedRawPtr(zcu)) {
+                    sig_has_raw_ptr = true;
+                    break;
+                }
+            }
+        }
+        if (sig_has_raw_ptr) {
+            try sema.requireUnsafe(block, call_src, "calling a function with a raw pointer parameter or return type");
+        }
+    }
 
     // If we've discovered after evaluating arguments that a generic function instantiation is
     // comptime-only, then we can mark the block as comptime *now*.
@@ -15280,6 +15304,9 @@ fn analyzeArithmetic(
             switch (lhs_ty.ptrSize(zcu)) {
                 .one, .slice => {},
                 .many, .c => {
+                    if (lhs_ty.isRawPtr(zcu) or lhs_ty.ptrSize(zcu) == .many or lhs_ty.ptrSize(zcu) == .c) {
+                        try sema.requireUnsafe(block, src, "pointer arithmetic on a raw pointer");
+                    }
                     const air_tag: Air.Inst.Tag = switch (zir_tag) {
                         .add => .ptr_add,
                         .sub => .ptr_sub,
@@ -26514,6 +26541,9 @@ fn fieldVal(
             }
         },
         .pointer => {
+            if (is_pointer_to and object_ty.isRawPtr(zcu)) {
+                try sema.requireUnsafe(block, src, "dereferencing a raw pointer");
+            }
             const ptr_info = inner_ty.ptrInfo(zcu);
             if (ptr_info.flags.size == .slice) {
                 if (field_name.eqlSlice("ptr", ip)) {
@@ -26614,20 +26644,42 @@ fn fieldVal(
             }
         },
         .@"struct" => if (is_pointer_to) {
+            if (object_ty.isRawPtr(zcu)) {
+                try sema.requireUnsafe(block, src, "dereferencing a raw pointer");
+            }
             // Avoid loading the entire struct by fetching a pointer and loading that
             try sema.ensureLayoutResolved(inner_ty, src, .ptr_access);
             const field_ptr = try sema.structFieldPtr(block, src, object, field_name, field_name_src, inner_ty);
-            return sema.analyzeLoad(block, src, field_ptr, object_src);
+            const loaded = try sema.analyzeLoad(block, src, field_ptr, object_src);
+            if (sema.typeOf(loaded).hasExposedRawPtr(zcu)) {
+                try sema.requireUnsafe(block, src, "reading a raw pointer field");
+            }
+            return loaded;
         } else {
-            return sema.structFieldVal(block, object, field_name, field_name_src, inner_ty);
+            const val = try sema.structFieldVal(block, object, field_name, field_name_src, inner_ty);
+            if (sema.typeOf(val).hasExposedRawPtr(zcu)) {
+                try sema.requireUnsafe(block, src, "reading a raw pointer field");
+            }
+            return val;
         },
         .@"union" => if (is_pointer_to) {
+            if (object_ty.isRawPtr(zcu)) {
+                try sema.requireUnsafe(block, src, "dereferencing a raw pointer");
+            }
             // Avoid loading the entire union by fetching a pointer and loading that
             try sema.ensureLayoutResolved(inner_ty, src, .ptr_access);
             const field_ptr = try sema.unionFieldPtr(block, src, object, field_name, field_name_src, inner_ty, false);
-            return sema.analyzeLoad(block, src, field_ptr, object_src);
+            const loaded = try sema.analyzeLoad(block, src, field_ptr, object_src);
+            if (sema.typeOf(loaded).hasExposedRawPtr(zcu)) {
+                try sema.requireUnsafe(block, src, "reading a raw pointer field");
+            }
+            return loaded;
         } else {
-            return sema.unionFieldVal(block, src, object, field_name, field_name_src, inner_ty);
+            const val = try sema.unionFieldVal(block, src, object, field_name, field_name_src, inner_ty);
+            if (sema.typeOf(val).hasExposedRawPtr(zcu)) {
+                try sema.requireUnsafe(block, src, "reading a raw pointer field");
+            }
+            return val;
         },
         .spirv => if (inner_ty.isSpirvRuntimeArray(zcu) and field_name.eqlSlice("len", ip)) {
             if (!is_pointer_to) {
@@ -26932,22 +26984,34 @@ fn fieldPtr(
             }
         },
         .@"struct" => {
+            if ((object_ptr_ty.isRawPtr(zcu) and !initializing) or (is_pointer_to and object_ty.isRawPtr(zcu))) {
+                try sema.requireUnsafe(block, src, "dereferencing a raw pointer");
+            }
             const inner_ptr = if (is_pointer_to)
                 try sema.analyzeLoad(block, src, object_ptr, object_ptr_src)
             else
                 object_ptr;
             try sema.ensureLayoutResolved(inner_ty, src, .ptr_access);
             const field_ptr = try sema.structFieldPtr(block, src, inner_ptr, field_name, field_name_src, inner_ty);
+            if (!initializing and sema.typeOf(field_ptr).childType(zcu).hasExposedRawPtr(zcu)) {
+                try sema.requireUnsafe(block, src, "accessing a raw pointer field");
+            }
             try sema.checkKnownAllocPtr(block, inner_ptr, field_ptr);
             return field_ptr;
         },
         .@"union" => {
+            if ((object_ptr_ty.isRawPtr(zcu) and !initializing) or (is_pointer_to and object_ty.isRawPtr(zcu))) {
+                try sema.requireUnsafe(block, src, "dereferencing a raw pointer");
+            }
             const inner_ptr = if (is_pointer_to)
                 try sema.analyzeLoad(block, src, object_ptr, object_ptr_src)
             else
                 object_ptr;
             try sema.ensureLayoutResolved(inner_ty, src, .ptr_access);
             const field_ptr = try sema.unionFieldPtr(block, src, inner_ptr, field_name, field_name_src, inner_ty, initializing);
+            if (!initializing and sema.typeOf(field_ptr).childType(zcu).hasExposedRawPtr(zcu)) {
+                try sema.requireUnsafe(block, src, "accessing a raw pointer field");
+            }
             try sema.checkKnownAllocPtr(block, inner_ptr, field_ptr);
             return field_ptr;
         },
@@ -26989,6 +27053,9 @@ fn fieldCallBind(
 
     // Optionally dereference a second pointer to get the concrete type.
     const is_double_ptr = inner_ty.zigTypeTag(zcu) == .pointer and inner_ty.ptrSize(zcu) == .one;
+    if (raw_ptr_ty.isRawPtr(zcu) or (is_double_ptr and inner_ty.isRawPtr(zcu))) {
+        try sema.requireUnsafe(block, src, "dereferencing a raw pointer");
+    }
     const concrete_ty = if (is_double_ptr) inner_ty.childType(zcu) else inner_ty;
     try sema.ensureLayoutResolved(concrete_ty, src, .ptr_access);
     const ptr_ty = if (is_double_ptr) inner_ty else raw_ptr_ty;
@@ -27139,6 +27206,9 @@ fn finishFieldCallBind(
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ptr_field_ty = try ptr_ty.fieldPtrType(field_index, pt);
+    if (ptr_field_ty.childType(zcu).hasExposedRawPtr(zcu)) {
+        try sema.requireUnsafe(block, src, "reading a raw pointer field");
+    }
 
     const container_ty = ptr_ty.childType(zcu);
     if (container_ty.zigTypeTag(zcu) == .@"struct") {
@@ -27648,6 +27718,9 @@ fn elemPtrOneLayerOnly(
 
     assert(indexable_ty.isIndexable(zcu));
     assert(indexable_ty.zigTypeTag(zcu) == .pointer);
+    if (indexable_ty.isRawPtr(zcu) or indexable_ty.ptrSize(zcu) == .many or indexable_ty.ptrSize(zcu) == .c) {
+        try sema.requireUnsafe(block, src, "indexing through a raw pointer");
+    }
     const child_ty = indexable_ty.childType(zcu);
     child_ty.assertHasLayout(zcu);
 
@@ -27712,6 +27785,9 @@ fn elemVal(
 
     switch (indexable_ty.zigTypeTag(zcu)) {
         .pointer => {
+            if (indexable_ty.isRawPtr(zcu) or indexable_ty.ptrSize(zcu) == .many or indexable_ty.ptrSize(zcu) == .c) {
+                try sema.requireUnsafe(block, src, "indexing through a raw pointer");
+            }
             const child_ty = indexable_ty.childType(zcu);
             try sema.ensureLayoutResolved(child_ty, src, .ptr_access);
             switch (indexable_ty.ptrSize(zcu)) {
@@ -31839,6 +31915,12 @@ fn analyzeSlice(
         .pointer => ptr_ptr_ty.childType(zcu),
         else => return sema.fail(block, ptr_src, "expected pointer, found '{f}'", .{ptr_ptr_ty.fmt(zcu)}),
     };
+    if (ptr_ptr_ty.isRawPtr(zcu) or ptr_ptr_child_ty.isRawPtr(zcu) or
+        (ptr_ptr_child_ty.zigTypeTag(zcu) == .pointer and
+            (ptr_ptr_child_ty.ptrSize(zcu) == .many or ptr_ptr_child_ty.ptrSize(zcu) == .c)))
+    {
+        try sema.requireUnsafe(block, src, "slicing a raw pointer");
+    }
 
     var array_ty = ptr_ptr_child_ty;
     var slice_ty = ptr_ptr_ty;
@@ -36738,6 +36820,9 @@ fn gigCallScopeFn(
     const decl_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, name, .no_embedded_nulls);
     const fn_ref = (try sema.namespaceLookupVal(block, src, ns, decl_name)) orelse
         return sema.fail(block, src, "'std.lang.Scope' has no declaration '{s}'", .{name});
+    const prev_unsafe = block.unsafe_ctx;
+    block.unsafe_ctx = true;
+    defer block.unsafe_ctx = prev_unsafe;
     return sema.analyzeCall(block, fn_ref, sema.typeOf(fn_ref), src, src, .auto, false, .{ .resolved = .{ .src = src, .args = args } }, null, .call);
 }
 

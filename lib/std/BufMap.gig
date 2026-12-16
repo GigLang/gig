@@ -7,7 +7,6 @@
 
 const mem = @import("mem.gig");
 const RawHashMap = @import("RawHashMap.gig").RawHashMap;
-const buf_set = @import("BufSet.gig");
 const std = @import("std.gig");
 
 const BufMap = @This();
@@ -33,9 +32,27 @@ pub fn deinit(self: unique BufMap) void {
 fn freeAll(table: &Table, a: mem.Allocator, it: Table.Iterator) void {
     const it2, const entry = it.next(table);
     const e = entry orelse return;
-    buf_set.freeString(a, e.key);
-    buf_set.freeString(a, e.value);
+    unsafe {
+        freeRaw(a, e.key);
+        freeRaw(a, e.value);
+    }
     tail return freeAll(table, a, it2);
+}
+
+unsafe fn dupeRaw(a: mem.Allocator, s: []u8) region(a) Error![]u8 {
+    const n = if (s.len == 0) 1 else s.len;
+    const bytes = try a.vtable.allocBytes(a.ptr, n, 1);
+    for (0..s.len) |i| {
+        bytes[i] = s[i];
+    }
+    const ro: [*]raw const u8 = bytes;
+    return ro[0..s.len];
+}
+
+unsafe fn freeRaw(a: mem.Allocator, s: []u8) void {
+    const n = if (s.len == 0) 1 else s.len;
+    const p: [*]raw u8 = @ptrCast(@constCast(s.ptr));
+    a.vtable.freeBytes(a.ptr, p, n);
 }
 
 /// Same as `put`, but takes ownership of `key` and `value` (allocated from the map's allocator) instead of
@@ -58,12 +75,16 @@ fn adopt(self: unique BufMap, k: []u8, v: []u8) Error!unique BufMap {
     const a = self.table.alloc;
     const t0, const old = self.table.fetchRemove(k);
     if (old) |e| {
-        buf_set.freeString(a, e.key);
-        buf_set.freeString(a, e.value);
+        unsafe {
+            freeRaw(a, e.key);
+            freeRaw(a, e.value);
+        }
     }
     const t1 = t0.put(k, v) catch |err| {
-        buf_set.freeString(a, k);
-        buf_set.freeString(a, v);
+        unsafe {
+            freeRaw(a, k);
+            freeRaw(a, v);
+        }
         return err;
     };
     return with(move self, .{ .table = t1 });
@@ -85,20 +106,28 @@ unsafe fn freeDetached(a: mem.Allocator, d: Detached) void {
 
 /// Maps a copy of `key` to a copy of `value` (replacing the value of an existing key).
 pub fn put(self: unique BufMap, key: []u8, value: []u8) region(self) Error!unique BufMap {
-    const value_copy = try buf_set.dupeString(self.table.alloc, value);
+    const value_copy = unsafe blk: {
+        break :blk try dupeRaw(self.table.alloc, value);
+    };
     const existing_entry = self.table.getEntry(key);
     const old_value: ?Detached = unsafe blk: {
         const e = existing_entry orelse break :blk null;
         break :blk detach(e.value);
     };
     // an existing key stays as it is stored; only the value changes
-    const key_copy: []u8 = if (existing_entry) |e| e.key else buf_set.dupeString(self.table.alloc, key) catch |err| {
-        buf_set.freeString(self.table.alloc, value_copy);
+    const key_copy: []u8 = if (existing_entry) |e| e.key else (unsafe blk: {
+        break :blk dupeRaw(self.table.alloc, key);
+    }) catch |err| {
+        unsafe {
+            freeRaw(self.table.alloc, value_copy);
+        }
         return err;
     };
     const t = self.table.put(key_copy, value_copy) catch |err| {
-        if (old_value == null) buf_set.freeString(self.table.alloc, key_copy);
-        buf_set.freeString(self.table.alloc, value_copy);
+        unsafe {
+            if (old_value == null) freeRaw(self.table.alloc, key_copy);
+            freeRaw(self.table.alloc, value_copy);
+        }
         return err;
     };
     if (old_value) |d| {
@@ -117,8 +146,10 @@ pub fn get(self: &BufMap, key: []u8) ?[]u8 {
 pub fn remove(self: unique BufMap, key: []u8) unique BufMap {
     const t, const entry = self.table.fetchRemove(key);
     if (entry) |e| {
-        buf_set.freeString(self.table.alloc, e.key);
-        buf_set.freeString(self.table.alloc, e.value);
+        unsafe {
+            freeRaw(self.table.alloc, e.key);
+            freeRaw(self.table.alloc, e.value);
+        }
     }
     return with(move self, .{ .table = t });
 }

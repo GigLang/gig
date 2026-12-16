@@ -173,7 +173,9 @@ pub fn isAffine(ty: Type, zcu: *const Zcu) bool {
 pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
     if (ty.toIntern() == .none) return false;
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
         .ptr_type => |p| p.gig_flags.is_raw,
         .opt_type => |child| Type.fromInterned(child).containsRawPtr(zcu),
         .error_union_type => |eu| Type.fromInterned(eu.payload_type).containsRawPtr(zcu),
@@ -185,7 +187,7 @@ pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
             break :blk false;
         },
         .struct_type => blk: {
-            const st = ip.loadStructType(ty.toIntern());
+            const st = ip.loadStructType(base);
             for (st.field_types.get(ip)) |ft| {
                 if (ft == .none) continue;
                 if (Type.fromInterned(ft).containsRawPtr(zcu)) break :blk true;
@@ -193,7 +195,7 @@ pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
             break :blk false;
         },
         .union_type => blk: {
-            const un = ip.loadUnionType(ty.toIntern());
+            const un = ip.loadUnionType(base);
             for (un.field_types.get(ip)) |ft| {
                 if (ft == .none) continue;
                 if (Type.fromInterned(ft).containsRawPtr(zcu)) break :blk true;
@@ -204,32 +206,114 @@ pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
     };
 }
 
+/// Returns true if `ty` directly exposes a raw pointer (`*raw`/`[*]raw`), including through
+/// optionals, error unions, arrays, tuples, or safe references, without crossing into an
+/// encapsulating named struct/union handle (such as `mem.Allocator` or `mem.OwnedSlice`).
+pub fn hasExposedRawPtr(ty: Type, zcu: *const Zcu) bool {
+    if (ty.toIntern() == .none) return false;
+    const ip = &zcu.intern_pool;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| p.gig_flags.is_raw or Type.fromInterned(p.child).hasExposedRawPtr(zcu),
+        .opt_type => |child| Type.fromInterned(child).hasExposedRawPtr(zcu),
+        .error_union_type => |eu| Type.fromInterned(eu.payload_type).hasExposedRawPtr(zcu),
+        .array_type => |arr| Type.fromInterned(arr.child).hasExposedRawPtr(zcu),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).hasExposedRawPtr(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+fn isVTableStructIndex(struct_idx: InternPool.Index, ip: *const InternPool) bool {
+    const st = ip.loadStructType(struct_idx);
+    const fields = st.field_types.get(ip);
+    if (fields.len == 0) return false;
+    for (fields) |ft| {
+        const uft = ip.unwrapGigQual(ft);
+        if (uft == .none) return false;
+        switch (ip.indexToKey(uft)) {
+            .ptr_type => |fp| {
+                const fpc = ip.unwrapGigQual(fp.child);
+                if (fpc == .none or ip.indexToKey(fpc) != .func_type) return false;
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
 fn isFnOrVTablePtr(p: InternPool.Key.PtrType, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
     const child_unwrapped = ip.unwrapGigQual(p.child);
     if (child_unwrapped == .none) return false;
-    switch (ip.indexToKey(child_unwrapped)) {
-        .func_type => return true,
-        .struct_type => {
-            if (p.flags.size != .one) return false;
-            const st = ip.loadStructType(child_unwrapped);
-            const fields = st.field_types.get(ip);
-            if (fields.len == 0) return false;
-            for (fields) |ft| {
-                const uft = ip.unwrapGigQual(ft);
-                if (uft == .none) return false;
-                switch (ip.indexToKey(uft)) {
-                    .ptr_type => |fp| {
-                        const fpc = ip.unwrapGigQual(fp.child);
-                        if (fpc == .none or ip.indexToKey(fpc) != .func_type) return false;
-                    },
-                    else => return false,
-                }
+    return switch (ip.indexToKey(child_unwrapped)) {
+        .func_type => true,
+        .struct_type => p.flags.size == .one and isVTableStructIndex(child_unwrapped, ip),
+        else => false,
+    };
+}
+
+/// Returns true if `ty` is (or transitively contains by value, without crossing pointer indirection)
+/// a function-pointer vtable struct, so `&ty` could yield a `&VTable` pointing into `*arg` itself.
+pub fn containsVTableStructByValue(ty: Type, zcu: *const Zcu) bool {
+    var visited: VisitedTypes = .{};
+    return containsVTableStructByValueImpl(ty, zcu, &visited);
+}
+
+fn containsVTableStructByValueImpl(ty: Type, zcu: *const Zcu, visited: *VisitedTypes) bool {
+    if (ty.toIntern() == .none) return false;
+    const ip = &zcu.intern_pool;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => false,
+        .opt_type => |child| containsVTableStructByValueImpl(.fromInterned(child), zcu, visited),
+        .error_union_type => |eu| containsVTableStructByValueImpl(.fromInterned(eu.payload_type), zcu, visited),
+        .array_type => |arr| containsVTableStructByValueImpl(.fromInterned(arr.child), zcu, visited),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (containsVTableStructByValueImpl(.fromInterned(ft), zcu, visited)) break :blk true;
             }
-            return true;
+            break :blk false;
         },
-        else => return false,
-    }
+        .struct_type => blk: {
+            if (isVTableStructIndex(base, ip)) break :blk true;
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const st = ip.loadStructType(base);
+            for (st.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (containsVTableStructByValueImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            switch (visited.enter(base)) {
+                .seen => break :blk false,
+                .overflow => break :blk true,
+                .ok => {},
+            }
+            const prev_len = visited.len;
+            defer visited.len = prev_len - 1;
+            const un = ip.loadUnionType(base);
+            for (un.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (containsVTableStructByValueImpl(.fromInterned(ft), zcu, visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
 }
 
 /// Returns true if `ty` is a borrowed reference/slice (or transitively contains one, including

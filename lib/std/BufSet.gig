@@ -29,16 +29,22 @@ pub fn deinit(self: unique BufSet) void {
 fn freeAll(table: &Table, a: mem.Allocator, it: Table.Iterator) void {
     const it2, const entry = it.next(table);
     const e = entry orelse return;
-    freeString(a, e.key);
+    unsafe {
+        freeRaw(a, e.key);
+    }
     tail return freeAll(table, a, it2);
 }
 
 /// Inserts a copy of `value` unless the set has it already.
 pub fn insert(self: unique BufSet, value: []u8) region(self) Error!unique BufSet {
     if (self.table.contains(value)) return move self;
-    const copied = try dupeString(self.table.alloc, value);
+    const copied = unsafe blk: {
+        break :blk try dupeRaw(self.table.alloc, value);
+    };
     const t = self.table.put(copied, {}) catch |err| {
-        freeString(self.table.alloc, copied);
+        unsafe {
+            freeRaw(self.table.alloc, copied);
+        }
         return err;
     };
     return with(move self, .{ .table = t });
@@ -51,7 +57,11 @@ pub fn contains(self: &BufSet, value: []u8) bool {
 /// Removes `value` (and frees the copy) if the set has it.
 pub fn remove(self: unique BufSet, value: []u8) region(self) unique BufSet {
     const t, const entry = self.table.fetchRemove(value);
-    if (entry) |e| freeString(self.table.alloc, e.key);
+    if (entry) |e| {
+        unsafe {
+            freeRaw(self.table.alloc, e.key);
+        }
+    }
     return with(move self, .{ .table = t });
 }
 
@@ -96,25 +106,29 @@ pub fn clone(self: &BufSet) Error!unique BufSet {
 }
 
 /// A heap copy of `s` (allocated from `a`). Free it with `freeString`.
-pub fn dupeString(a: mem.Allocator, s: []u8) region(a) Error![]u8 {
-    return unsafe blk: {
-        const n = if (s.len == 0) 1 else s.len;
-        const bytes = try a.vtable.allocBytes(a.ptr, n, 1);
-        for (0..s.len) |i| {
-            bytes[i] = s[i];
-        }
-        const ro: [*]raw const u8 = bytes;
-        break :blk ro[0..s.len];
-    };
+pub fn dupeString(a: mem.Allocator, s: []u8) region(a) Error!unique mem.OwnedSlice(u8) {
+    return a.dupe(u8, s);
 }
 
 /// Frees a string made by `dupeString` with the same allocator.
-pub fn freeString(a: mem.Allocator, s: []u8) void {
-    unsafe {
-        const n = if (s.len == 0) 1 else s.len;
-        const p: [*]raw u8 = @ptrCast(@constCast(s.ptr));
-        a.vtable.freeBytes(a.ptr, p, n);
+pub fn freeString(a: mem.Allocator, s: unique mem.OwnedSlice(u8)) void {
+    a.free(u8, move s);
+}
+
+unsafe fn dupeRaw(a: mem.Allocator, s: []u8) region(a) Error![]u8 {
+    const n = if (s.len == 0) 1 else s.len;
+    const bytes = try a.vtable.allocBytes(a.ptr, n, 1);
+    for (0..s.len) |i| {
+        bytes[i] = s[i];
     }
+    const ro: [*]raw const u8 = bytes;
+    return ro[0..s.len];
+}
+
+unsafe fn freeRaw(a: mem.Allocator, s: []u8) void {
+    const n = if (s.len == 0) 1 else s.len;
+    const p: [*]raw u8 = @ptrCast(@constCast(s.ptr));
+    a.vtable.freeBytes(a.ptr, p, n);
 }
 
 test BufSet {
