@@ -1,0 +1,67 @@
+// FLAGS: -lc
+// With libc linked, thread tasks start through `pthread_create` on the runtime's own guarded stacks (glibc keeps
+// its TCB/TLS at the top of each stack). Nested parallel scopes, cancellation, more than 256 live threads and
+// detached tasks must all work; a wrong result means the per-thread state was corrupted.
+const std = @import("std");
+
+fn sum(lo: u64, hi: u64) u64 {
+    if (lo >= hi) return 0;
+    return lo + sum(lo + 1, hi);
+}
+
+fn nested(base: u64) u64 {
+    return scope blk: {
+        const a = spawn sum(base, base + 1000);
+        const b = spawn sum(base + 1000, base + 2000);
+        break :blk join a + join b;
+    };
+}
+
+fn cancelMe() !void {
+    std.lang.yieldNow();
+    try std.lang.checkCancel();
+}
+
+fn boom() !void {
+    return error.Boom;
+}
+
+fn cancelCase(io: std.Io) !void {
+    scope(io) {
+        const c = spawn cancelMe();
+        const f = spawn boom();
+        try join f;
+        try join c;
+    }
+}
+
+fn idle(i: usize) usize {
+    std.lang.yieldNow();
+    if (std.lang.isCanceled()) return 0;
+    return i;
+}
+
+pub fn main() void {
+    const th = std.Io.Threaded.init();
+    const io = th.io();
+    const total = scope(io) blk: {
+        const t1 = spawn nested(0);
+        const t2 = spawn nested(2000);
+        const t3 = spawn nested(4000);
+        break :blk join t1 + join t2 + join t3;
+    };
+    if (total != sum(0, 6000)) std.debug.writeStdout("MEMORY-UNSAFE: wrong result from pthread-backed tasks\n");
+
+    if (cancelCase(io)) |_| {
+        std.debug.writeStdout("MEMORY-UNSAFE: error from a pthread-backed task was lost\n");
+    } else |err| {
+        if (err != error.Boom) std.debug.writeStdout("MEMORY-UNSAFE: wrong error from a pthread-backed task\n");
+    }
+
+    scope(io) {
+        for (0..600) |i| {
+            _ = spawn idle(i);
+        }
+    }
+    std.debug.writeStdout("libc-pthread-tasks-ok\n");
+}

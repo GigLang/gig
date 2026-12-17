@@ -1,0 +1,47 @@
+// EXPECT-STDOUT: thread-guard-page-ok
+// Unbounded recursion in an OS-thread task must fault on its stack slot's guard page (SIGSEGV), not run into a
+// neighbouring thread's stack or TLS area. Runs in a forked child and checks the signal it died from.
+const std = @import("std");
+const linux = std.os.linux;
+
+fn deep(n: u64) u64 {
+    const pad: [64]u64 = @splat(n);
+    if (n == 0) return pad[3];
+    return deep(n - 1) + pad[n % 64];
+}
+
+fn neighbour() u64 {
+    std.lang.yieldNow();
+    return 5;
+}
+
+fn overflowInChild() void {
+    const th = std.Io.Threaded.init();
+    scope(th.io()) {
+        const v = spawn neighbour();
+        const d = spawn deep(std.process.args().count() * 10_000_000);
+        std.debug.print("{d} {d}\n", .{ join v, join d });
+    }
+}
+
+pub fn main() void {
+    const pid = unsafe blk: {
+        break :blk linux.fork();
+    };
+    if (pid == 0) {
+        overflowInChild();
+        unsafe {
+            linux.exit_group(0);
+        }
+    }
+    region r {
+        const status_ref = r.create(u32, 0) catch @trap();
+        const sig = unsafe blk: {
+            _ = linux.wait4(@intCast(pid), @ptrCast(@constCast(status_ref)), 0, null);
+            break :blk status_ref.* & 0x7f;
+        };
+        // SIGSEGV == 11 (or SIGBUS == 7 on some kernels)
+        std.debug.assert(sig == 11 or sig == 7);
+    }
+    std.debug.writeStdout("thread-guard-page-ok\n");
+}

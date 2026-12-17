@@ -1,0 +1,51 @@
+// ALSO: c-backend
+// EXPECT-STDOUT: inner-break-outer-ok
+// `break :outer v` from inside a nested scope is an early exit for the inner scope (its unstarted tasks are
+// canceled and skipped) but a normal exit for the labeled outer scope (its tasks are drained).
+const std = @import("std");
+
+const Counter = struct {
+    pub unsafe fn unsafeSync() void {}
+
+    val: u32,
+
+    pub fn add(self: &Counter) void {
+        unsafe {
+            const p: *raw u32 = @ptrCast(@constCast(&self.val));
+            _ = @atomicRmw(u32, p, .Add, 1, .acq_rel);
+        }
+    }
+
+    pub fn get(self: &Counter) u32 {
+        return unsafe blk: {
+            const p: *raw const u32 = @ptrCast(&self.val);
+            break :blk @atomicLoad(u32, p, .acquire);
+        };
+    }
+};
+
+const outer_ran: Counter = .{ .val = 0 };
+const inner_ran: Counter = .{ .val = 0 };
+
+fn outerTask() void {
+    outer_ran.add();
+}
+
+fn innerTask() void {
+    inner_ran.add();
+}
+
+pub fn main() void {
+    const v = scope outer: {
+        _ = spawn outerTask();
+        scope {
+            _ = spawn innerTask();
+            break :outer @as(u32, 7);
+        }
+        break :outer @as(u32, 0);
+    };
+    std.debug.assert(v == 7);
+    std.debug.assert(outer_ran.get() == 1); // outer scope drained its task
+    std.debug.assert(inner_ran.get() == 0); // inner scope canceled and skipped its unstarted task
+    std.debug.writeStdout("inner-break-outer-ok\n");
+}

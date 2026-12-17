@@ -1,0 +1,46 @@
+// ALSO: c-backend
+// EXPECT-STDOUT: detached-suspended-ok
+// Dropping the handle of a fiber that is suspended mid-run detaches it; the scope must still run it to completion
+// (reclaiming only finished tasks) instead of releasing its block or stack while it is parked.
+const std = @import("std");
+
+const Counter = struct {
+    pub unsafe fn unsafeSync() void {}
+
+    val: u32,
+
+    pub fn add(self: &Counter) void {
+        unsafe {
+            const p: *raw u32 = @ptrCast(@constCast(&self.val));
+            _ = @atomicRmw(u32, p, .Add, 1, .acq_rel);
+        }
+    }
+
+    pub fn get(self: &Counter) u32 {
+        return unsafe blk: {
+            const p: *raw const u32 = @ptrCast(&self.val);
+            break :blk @atomicLoad(u32, p, .acquire);
+        };
+    }
+};
+
+const finished: Counter = .{ .val = 0 };
+
+fn work(i: usize) void {
+    _ = i;
+    std.lang.yieldNow();
+    std.lang.yieldNow();
+    finished.add();
+}
+
+pub fn main() void {
+    scope {
+        for (0..1000) |i| {
+            const t = spawn work(i);
+            std.lang.yieldNow(); // starts the task; it parks at its first yield
+            _ = t; // drop the handle of the parked fiber
+        }
+    }
+    std.debug.assert(finished.get() == 1000);
+    std.debug.writeStdout("detached-suspended-ok\n");
+}

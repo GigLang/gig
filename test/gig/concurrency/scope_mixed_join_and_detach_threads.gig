@@ -1,0 +1,37 @@
+// EXPECT-STDOUT: mixed-join-detach-ok
+// Joined and detached (dropped) OS-thread tasks interleaved in nested parallel scopes: reclaiming detached tasks
+// must never release a task whose handle can still be joined.
+const std = @import("std");
+
+fn work(i: usize) usize {
+    std.lang.yieldNow();
+    return i;
+}
+
+fn round(io: std.Io, base: usize) usize {
+    return scope(io) blk: {
+        _ = spawn work(base);
+        const a = spawn work(base + 1);
+        _ = spawn work(base + 2);
+        const b = spawn work(base + 3);
+        _ = spawn work(base + 4);
+        break :blk join a + join b;
+    };
+}
+
+fn sumRounds(io: std.Io, base: usize, n: usize) usize {
+    if (n == 0) return 0;
+    return round(io, base + n * 10) + sumRounds(io, base, n - 1);
+}
+
+pub fn main() void {
+    const th = std.Io.Threaded.init();
+    const io = th.io();
+    const total = scope(io) blk: {
+        const t1 = spawn sumRounds(io, 0, 400);
+        const t2 = spawn sumRounds(io, 10000, 400);
+        break :blk join t1 + join t2;
+    };
+    std.debug.assert(total == 11211200);
+    std.debug.writeStdout("mixed-join-detach-ok\n");
+}
