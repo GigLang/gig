@@ -1,0 +1,29 @@
+// ALSO: c-backend
+// ALSO: release
+// EXPECT-STDOUT: rollback|commit|42
+const std = @import("std");
+const Counter = struct { n: u32 };
+const Mutex = std.sync.Mutex(Counter);
+
+fn check(commit: bool) error{Rollback}!void {
+    if (!commit) return error.Rollback;
+}
+
+fn update(m: &Mutex, commit: bool) error{Rollback}!void {
+    // Both exits must consume the linear lock token and return the protected value.
+    const token, const old = m.acquire();
+    errdefer m.release(move token, move old);
+    try check(commit);
+    const n = old.n + 1;
+    m.release(move token, with(move old, .{ .n = n }));
+}
+
+pub fn main() !void {
+    const m = try Mutex.init(std.heap.page_allocator, .{ .n = 41 });
+    update(&m, false) catch std.debug.writeStdout("rollback|");
+    try update(&m, true);
+    std.debug.writeStdout("commit|");
+    const result = m.intoInner();
+    if (result.n != 42) return error.WrongValue;
+    std.debug.writeStdout("42\n");
+}

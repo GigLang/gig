@@ -55,7 +55,9 @@ function's stack frame, is a compile error. Functions can say which input region
 ### Destructors and linear types
 
 `pub fn deinit(self: unique T) void` is called when a binding that owns a `T` goes out of scope, on every exit
-path (normal, `try`, early `return`/`break`, `tail return`). `pub const must_consume = true;` turns a type
+path (normal, `try`, early `return`/`break`). A `tail return` must transfer the owner or finish its cleanup
+before the call. The compiler recursively drops owned fields of aggregates without a destructor and handles
+by-value `if`, `while` and `switch` payloads. `pub const must_consume = true;` turns a type
 into a linear one: dropping it silently is an error, it has to be moved into a function that consumes it.
 
 ### Structured concurrency
@@ -163,20 +165,20 @@ tail call into a branch back to the function entry, so the stack is O(1) on ever
 ### Back ends
 
 The Zig back ends are reused. In this build only the self-hosted x86_64 back end can produce executables (no
-LLVM is linked), so the test suite runs on it, and 15 behavior tests are also built through the C back end.
+LLVM is linked), so the test suite runs on it. Cases marked `// ALSO: c-backend` also run via C when `cc` is available.
 On the native back ends a tail call to another function is rejected with a diagnostic; this is future work.
 
 ### Tests
 
 `zig build test-gig -Dno-lib` runs `test/gig/runner.zig` over `.gig` files in `behavior`, `compile_errors`,
-`concurrency`, `regions`, `tailcalls`, `fmt` and `zero_zig_compat`. Each file states its expectation in a
-comment (`EXPECT-STDOUT`, `EXPECT-ERROR`, `ALSO: c-backend`). A behavior test fails if the AIR verifier prints
-anything.
+`concurrency`, `regions`, `tailcalls`, `stdlib`, `memory_safety`, `fmt` and `zero_zig_compat`. A native behavior
+test fails if the AIR verifier reports errors. `// ALSO: release` repeats its runtime checks in ReleaseSafe,
+ReleaseFast and ReleaseSmall. See the [memory-safety review](audit/astra6.3ultra-memory_safety-2026.12.17.md) for how to
+interpret the different test outcomes.
 
 ## 3. What is not there yet
 
-In-place reuse for `with`; drops for `while`/`for`/`switch`/`catch` captures and for fields of aggregates
-without their own `deinit`; native-backend tail calls to other functions; running the LLVM back end and its
-Gig-specific attributes; thread tasks beyond Linux x86_64 (aarch64 compiles but has not been run); most of
-the standard library (`fmt`, `fs`, `posix`, ...); the build runner and tools; the language reference; and the
-port of the compiler itself to Gig.
+Open work includes in-place reuse for `with`, native-backend tail calls to other functions, running the LLVM
+back end and its Gig-specific attributes, and thread tasks beyond Linux x86_64 (aarch64 compiles but has
+not been run). See the [standard library port](stdlib-port.md) and [roadmap](../PLAN.md) for remaining
+library, tooling, language reference and self-hosting work.

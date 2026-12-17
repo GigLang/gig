@@ -1,0 +1,39 @@
+// ALSO: c-backend
+// ALSO: release
+// EXPECT-STDOUT: child:fiber|parent:fiber
+// EXPECT-STDOUT: child:thread|parent:thread
+const std = @import("std");
+
+const Message = struct {
+    text: []u8,
+};
+
+fn readLater(msg: &Message) void {
+    std.lang.yieldNow();
+    std.debug.writeStdout("child:");
+    std.debug.writeStdout(msg.text);
+}
+
+fn run(io: std.Io, text: []u8) !void {
+    region r {
+        const msg: unique Message = .{ .text = try r.dupe(u8, text) };
+        scope(io) {
+            _ = spawn readLater(&msg);
+        }
+        // Implicit draining finishes the reader and ends its borrow before freeze.
+        const snapshot = freeze(move msg);
+        std.debug.writeStdout("|parent:");
+        std.debug.writeStdout(snapshot.text);
+        std.debug.writeStdout("\n");
+    }
+}
+
+pub fn main() !void {
+    const evented = std.Io.Evented.init();
+    defer evented.deinit();
+    try run(evented.io(), "fiber");
+
+    const threaded = std.Io.Threaded.init();
+    defer threaded.deinit();
+    try run(threaded.io(), "thread");
+}

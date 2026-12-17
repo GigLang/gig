@@ -3,10 +3,11 @@
 //! Discovers and runs tests under `test/gig/`:
 //! - `behavior/*.gig`, `regions/*.gig`, `concurrency/*.gig`, `tailcalls/*.gig`:
 //!     Compiles with `gig build-exe`, executes the binary, checks exit code 0
-//!     and any `// EXPECT-STDOUT: <substring>` lines.
+//!     and any `// EXPECT-STDOUT: <substring>` lines. `// ALSO: release` repeats
+//!     these checks in ReleaseSafe, ReleaseFast and ReleaseSmall.
 //! - `compile_errors/*.gig`:
-//!     Runs `gig build-obj -fno-emit-bin` (or `gig ast-check` if `// MODE: ast-check`),
-//!     asserts non-zero exit code and that stderr contains every `// EXPECT-ERROR: <substring>`
+//!     Runs `gig build-exe -fno-emit-bin` (or `gig ast-check` if `// MODE: ast-check`),
+//!     requires a normal rejection and an error diagnostic matching every `// EXPECT-ERROR: <substring>`
 //!     and, for every `// EXPECT-ERROR-ANY: <a> | <b> | ...` line, at least one of its alternatives
 //!     (for a hole that has more than one natural diagnostic).
 //! - `memory_safety/*.gig`:
@@ -135,7 +136,7 @@ fn runCompileErrorTest(
         check_path = try std.fs.path.join(arena, &.{ tmp_dir_path, sanitized });
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = check_path, .data = source });
     } else if (!use_ast_check) {
-        // Force full Sema + Gig/Check.zig verification of every `pub fn` in the file
+        // Force full Sema + Gig/Check.zig verification of `bad` and `entry`
         // by appending a tiny comptime/runtime reference harness to a temp copy.
         const tmp_dir_path = ".zig-cache/gig-test-tmp";
         const sanitized = try arena.dupe(u8, rel_path);
@@ -173,32 +174,31 @@ fn runCompileErrorTest(
         .stderr_limit = .limited(1024 * 1024),
     });
 
-    const exited_ok = switch (res.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (exited_ok) {
-        std.debug.print("FAIL [compile_error] {s}: expected compilation failure, but succeeded!\n", .{rel_path});
+    if (res.term != .exited or res.term.exited != 1 or mem.indexOf(u8, res.stderr, "air_verify") != null) {
+        std.debug.print("FAIL [compile_error] {s}: expected a compiler rejection, got {any}\n{s}\n", .{ rel_path, res.term, res.stderr });
         return false;
     }
 
+    var has_expectation = false;
     var lines = mem.splitScalar(u8, source, '\n');
     while (lines.next()) |line| {
         const trimmed = mem.trim(u8, line, " \t\r");
         if (mem.cutPrefix(u8, trimmed, "// EXPECT-ERROR:")) |want_raw| {
+            has_expectation = true;
             const want = mem.trim(u8, want_raw, " \t");
-            if (mem.indexOf(u8, res.stderr, want) == null) {
-                std.debug.print("FAIL [compile_error] {s}: stderr did not contain expected substring:\n  expected: {s}\n  actual stderr:\n{s}\n", .{
+            if (!hasErrorDiagnostic(res.stderr, want)) {
+                std.debug.print("FAIL [compile_error] {s}: no matching error diagnostic:\n  expected: {s}\n  actual stderr:\n{s}\n", .{
                     rel_path, want, res.stderr,
                 });
                 return false;
             }
         } else if (mem.cutPrefix(u8, trimmed, "// EXPECT-ERROR-ANY:")) |alts_raw| {
+            has_expectation = true;
             var found = false;
             var alts = mem.splitSequence(u8, alts_raw, " | ");
             while (alts.next()) |alt_raw| {
                 const alt = mem.trim(u8, alt_raw, " \t");
-                if (alt.len > 0 and mem.indexOf(u8, res.stderr, alt) != null) {
+                if (hasErrorDiagnostic(res.stderr, alt)) {
                     found = true;
                     break;
                 }
@@ -212,8 +212,51 @@ fn runCompileErrorTest(
         }
     }
 
+    if (!has_expectation) {
+        std.debug.print("FAIL [compile_error] {s}: missing EXPECT-ERROR or EXPECT-ERROR-ANY\n", .{rel_path});
+        return false;
+    }
     std.debug.print("PASS [compile_error] {s}\n", .{rel_path});
     return true;
+}
+
+// A source excerpt, note or file name can contain the expected text too.
+// Keep support for expectations that include a line and column.
+fn hasErrorDiagnostic(stderr: []const u8, want: []const u8) bool {
+    if (want.len == 0) return false;
+    var lines = mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |line| {
+        if (mem.startsWith(u8, line, "error: ")) {
+            if (mem.indexOf(u8, line, want) != null) return true;
+            continue;
+        }
+        const pos = mem.indexOf(u8, line, ": error: ") orelse continue;
+        var location = mem.splitBackwardsScalar(u8, line[0..pos], ':');
+        _ = std.fmt.parseInt(u32, location.first(), 10) catch continue;
+        _ = std.fmt.parseInt(u32, location.next() orelse continue, 10) catch continue;
+        const file = location.rest();
+        if (file.len == 0 or std.ascii.isWhitespace(file[0])) continue;
+        if (mem.indexOf(u8, line[file.len..], want) != null) return true;
+    }
+    return false;
+}
+
+test "compile error expectations match diagnostics, including optional locations" {
+    const stderr =
+        \\wrong.gig:8:20: error: use of moved unique value
+        \\    const expected = item;
+        \\    // example.gig:1:2: error: expected
+        \\wrong.gig:2:4: note: declared here
+        \\wrong.gig:3:4: note: error: expected
+        \\error: unsupported input
+    ;
+    try std.testing.expect(hasErrorDiagnostic(stderr, "use of moved unique value"));
+    try std.testing.expect(hasErrorDiagnostic(stderr, ":8:20: error: use of moved"));
+    try std.testing.expect(hasErrorDiagnostic(stderr, "unsupported input"));
+    try std.testing.expect(!hasErrorDiagnostic(stderr, "expected"));
+    try std.testing.expect(!hasErrorDiagnostic(stderr, "wrong.gig"));
+    try std.testing.expect(!hasErrorDiagnostic(stderr, "declared here"));
+    try std.testing.expect(!hasErrorDiagnostic(stderr, ""));
 }
 
 /// See the `memory_safety/*.gig` entry at the top of the file.
@@ -409,13 +452,40 @@ fn runBehaviorTest(
         return true;
     }
 
+    const modes = [_][]const u8{ "-ODebug", "-OReleaseSafe", "-OReleaseFast", "-OReleaseSmall" };
+    const all_modes = mem.indexOf(u8, source, "// ALSO: release") != null;
+    for (modes[0..if (all_modes) modes.len else 1]) |mode| {
+        if (!try runNativePass(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source, mode)) {
+            std.debug.print("  native mode: {s}\n", .{mode});
+            return false;
+        }
+    }
+    if (mem.indexOf(u8, source, "// ALSO: c-backend") != null) {
+        if (!try runCBackendPass(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source)) return false;
+    }
+
+    std.debug.print("PASS [behavior] {s}{s}\n", .{ rel_path, if (all_modes) " (all native modes)" else "" });
+    return true;
+}
+
+fn runNativePass(
+    arena: mem.Allocator,
+    io: Io,
+    gig_exe: []const u8,
+    lib_dir: []const u8,
+    tmp_dir_path: []const u8,
+    rel_path: []const u8,
+    full_path: []const u8,
+    source: []const u8,
+    mode: []const u8,
+) !bool {
     const sanitized = try arena.dupe(u8, rel_path);
     mem.replaceScalar(u8, sanitized, '/', '_');
     const out_bin = try std.fs.path.join(arena, &.{ tmp_dir_path, sanitized });
     const emit_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{out_bin});
 
     const build_res = try std.process.run(arena, io, .{
-        .argv = &.{ gig_exe, "build-exe", "--zig-lib-dir", lib_dir, emit_flag, full_path },
+        .argv = &.{ gig_exe, "build-exe", mode, "--zig-lib-dir", lib_dir, emit_flag, full_path },
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     });
@@ -456,11 +526,6 @@ fn runBehaviorTest(
         }
     }
 
-    if (mem.indexOf(u8, source, "// ALSO: c-backend") != null) {
-        if (!try runCBackendPass(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source)) return false;
-    }
-
-    std.debug.print("PASS [behavior] {s}\n", .{rel_path});
     return true;
 }
 
