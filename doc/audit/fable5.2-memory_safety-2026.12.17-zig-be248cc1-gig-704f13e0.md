@@ -3,11 +3,13 @@
 Date: 17 December 2026. Auditor: Claude Fable 5.2.
 
 Code audited: commit `704f13e0`. The compiler (`src/`) and the standard library (`lib/`) are the same in this
-commit as in `279ac22e`. The working tree contained uncommitted changes from another session during the audit
-(`src/Sema.zig`, `src/main.zig`, `lib/std/lang.gig`); they were not audited, and every result below was
-produced with a compiler built from the committed sources.
+commit as in `279ac22e`. Every result below was produced with a compiler built from these sources.
 
-Line numbers refer to commit `704f13e0`.
+Line numbers refer to commit `704f13e0`. Commit `c464f588`, made while the audit was running, changes
+comments, the `-O` help text and `Optimize.runtimeSafety` in `src/Sema.zig`, `src/main.zig` and
+`lib/std/lang.gig`. It does not touch the code discussed here, but it moves the line numbers: add 1 to the
+numbers in `src/Sema.zig`, and subtract 3 from the one in `lib/std/lang.gig`. `src/Gig/Check.zig` and the
+other library files are unchanged.
 
 ## Summary
 
@@ -33,7 +35,7 @@ Problems 1, 2 and 3 are the most serious. Problem 1 gives safe code an arbitrary
 and 3 appear in ordinary code: `if (c) consume(move s.field);` and `const x: T = maybe orelse .{ ... };`.
 
 The audit added 29 tests to `test/gig/`. All of them fail now and should pass when the problems are fixed.
-The 390 tests that were already in the repository pass.
+All other tests of the repository pass (390 at commit `704f13e0`, 391 at `c464f588`).
 
 Part 1 describes the problems. Part 2 is the design of the fixes. Part 3 lists the tests.
 
@@ -111,15 +113,14 @@ fn f(cond: bool, a: unique A) void {
 }
 ```
 
-The second move is accepted. Even without it the program is wrong: when `a` goes out of scope, `a.x` is
-destroyed again. With `P.deinit` printing its id, `f(true, ...)` prints `eat 1, deinit 1, deinit 1`. With an
-`OwnedSlice` this is a double free; `memory_safety/field_moved_in_branch_double_free.gig` ends with SIGSEGV
-because the second free unmaps a block that is in use.
+The second move is accepted. Even without it the program is wrong: `a.x` is destroyed inside `eat` and a
+second time when `a` goes out of scope. With a destructor that prints, a run shows the same id destroyed
+twice. With an `OwnedSlice` this is a double free; `memory_safety/field_moved_in_branch_double_free.gig` ends
+with SIGSEGV because the second free unmaps a block that is in use.
 
 The same happens when the move is in the `else` branch, in both branches, in a `switch` prong, in a loop body
-that is left with `break`, and for a field of a field. It happens when the struct is a parameter, the result
-of a call, or a value loaded from memory. It does not happen for a local that was built field by field with a
-struct literal.
+that is left with `break`, and for a field of a field. It happens when the struct is a parameter or the
+result of a call. It does not happen for a local that was built field by field with a struct literal.
 
 **Cause.** The checker keeps the state of each place (initialized, moved, maybe moved) in a map, and it adds
 a place to the map the first time the place is used (`src/Gig/Check.zig`, lines 2384–2388 for a load and
@@ -205,12 +206,14 @@ library itself copy from the freed block.
 `clearRetainingCapacity` take `&Allocating` (`lib/std/Io/Writer.gig`, lines 370–397). `written()` (line 377)
 returns a slice into the current block. For the checker a call with `&a` is a read. It cannot conflict with
 the borrow `view`, so nothing stops the block from being freed while `view` is alive. The type is not marked
-`interior_mutable`, and that marker would not help here: it is only used for the thread checks.
+`interior_mutable`, and that marker would not help here: today it is used for the thread checks and to keep
+such values out of read-only memory, not for borrows.
 
 This is a general gap, not only a bug in one type. Any type that changes through a shared reference and also
-hands out borrows of what it changes has it. `Writer.Fixed(N).buffered()` and `Reader.Fixed.remaining()` are
-the other two cases in the library. They do not free memory, so the result there is a slice whose contents
-change, not a use after free.
+hands out borrows of what it changes has it. The other cases in the library are `Writer.Fixed(N).buffered()`,
+`Reader.Fixed.remaining()` and the `Reader` functions that return a slice of the read buffer (`buffered`,
+`peek`, `take` and the delimiter functions). I found no path in them that frees or reallocates the buffer
+through a shared reference, so the result there is a slice whose contents change, not a use after free.
 
 **Tests:** `compile_errors/writer_allocating_written_then_grow.gig`,
 `writer_allocating_self_append.gig`, `writer_allocating_ensure_capacity_frees_view.gig`.
@@ -234,8 +237,10 @@ When the element type holds a borrow, the copy holds the same borrows, and the a
 
 The checker cannot find such a mistake. Inside the library the elements are copied through raw pointers, and
 a value loaded through a raw pointer has no lifetime. So every `region(...)` annotation on a function with
-`unsafe` code is accepted as written. I read all 81 annotations in `lib/std`. These two and `Mutex.init`
-(problem 7) are the wrong ones.
+`unsafe` code is accepted as written. I went through the signatures of all 81 annotations in `lib/std`. These
+two and `Mutex.init` (problem 7) leave out a parameter whose borrows end up in the result. The other
+functions that leave out a borrowed parameter (the hash map lookups, `BufMap.put`) either return stored
+values or copy the parameter; I read the body of `BufMap.put`, but not all of the others.
 
 **Tests:** `compile_errors/allocator_dupe_of_borrows_outlives_owner.gig`,
 `compile_errors/region_dupe_of_borrows_outlives_owner.gig`.
@@ -289,9 +294,8 @@ The program prints `eat 1, deinit 1, eat 1, deinit 1`.
 `consumeIfAffine` skips it (`src/Gig/Check.zig`, line 1650).
 
 I found no way to make a compile-time `unique` value own run-time memory in safe code, so this is a broken
-ownership rule and not a memory error by itself. Together with problem 1 it is one: a forged `OwnedSlice`
-can be freed any number of times. Globals of `unique` type are already rejected, and a `unique` local that is
-written as a struct literal is tracked correctly.
+ownership rule and not a memory error by itself. Globals of `unique` type are already rejected, and a
+`unique` local that is written as a struct literal is tracked correctly.
 
 **Test:** `compile_errors/comptime_known_unique_used_twice.gig`.
 
@@ -315,10 +319,10 @@ escapes its enclosing scope").
 into the next round but does not check it against the depth of the switch, as `.br` does for a block
 (lines 3078–3090).
 
-With both back ends that can be used today (x86_64 and C) the program reads the right value, because a stack
-slot is not reused inside one call. I could not make it read wrong data. It is a violation of the language
-rule, and it becomes a real error as soon as a back end reuses stack slots. A borrow of an owned value that
-the prong frees is rejected correctly.
+With both back ends that can be used today (x86_64, and C compiled with `cc -O0`, `-O2` and `-O3`) the
+program reads the right value, apparently because a stack slot is not reused inside one call. I could not
+make it read wrong data. It is a violation of the language rule, and it becomes a real error as soon as a
+back end reuses stack slots. A borrow of an owned value that the prong frees is rejected correctly.
 
 **Test:** `compile_errors/labeled_switch_continue_carries_local_ref.gig`.
 
@@ -333,19 +337,23 @@ const n: N = .{ .inner = .{ .a = make(1), .b = make(2) }, .tag = 7 };
 ```
 
 The program is correct. The error appears at the end of the scope, where `n.inner.a` and `n.inner.b` are
-destroyed one after the other. The pointer to `n.inner` that the compiler makes for this is used for both
-fields, and the checker counts it as a borrow that is still alive while the first field is destroyed. The
-same struct returned from a function is accepted.
+destroyed one after the other. The likely cause is that the pointer to `n.inner` which the compiler makes
+for this is used for both fields, and the checker counts it as a borrow that is still alive while the first
+field is destroyed. I could not confirm this in the AIR, because the AIR of a rejected function is not
+printed. What supports it: the literal is accepted when the inner struct has only one owned field, and when
+the outer struct has two inner structs with one owned field each. The same struct returned from a function is
+also accepted.
 
 **Test:** `behavior/nested_struct_literal_with_owned_fields.gig`.
 
 ## What was checked and found correct
 
-- All 390 tests of `test/gig/` at commit `704f13e0` pass with the committed compiler.
+- All 390 tests that `test/gig/` had at commit `704f13e0` pass with the compiler built from that commit.
 - Borrows: an owner cannot be freed while a value that borrows it is alive, also when the borrow is kept in
   a struct that is 64 levels deep, in a struct that would hold both the owner and a slice of it, in an
-  `ArrayList([]u8)`, or as a key of a `StringHashMap`. A slice from `items()` blocks `append`. A list built
-  on an arena cannot leave the function that owns the arena. Both forms of field access were tried.
+  `ArrayList([]u8)`, or as a key of a `StringHashMap`. The deep struct was read both by value and through
+  a reference to its innermost field. A slice from `items()` blocks `append`. A list built on an arena
+  cannot leave the function that owns the arena.
 - Moves: moving the same value twice is rejected through tuples, arrays, `inline for`, `@call`, struct
   literals and a comptime struct with a `unique` field.
 - Destructors run exactly once for `switch` captures, `opt.?`, `orelse return`, `catch return`, tuple
@@ -357,10 +365,11 @@ same struct returned from a function is accepted.
   cannot be returned. A global of `unique` type is rejected.
 - Stack: a function with a 4 MiB frame, called in a fiber with a 1 MiB stack, touches every page from the
   top down before it uses the frame, in Debug, ReleaseFast and ReleaseSmall. It stops at the guard page.
-- Library: `ArrayList.fromOwnedSlice` with memory of another allocator panics. Iterators of the hash maps,
-  `Deque` and the priority queues check their index against the container on every call, so a forged index
-  does nothing. In `os/linux.gig`, 68 of the 106 public functions are `unsafe fn`, and the safe ones take file
-  descriptors, not addresses. `test_allocator` is locked, and the `Io` back ends use atomic operations.
+- Library: `ArrayList.fromOwnedSlice` with memory of another allocator panics. The iterators of the hash
+  maps and of `Deque` check their index against the container on every call, so a forged index does
+  nothing. In `os/linux.gig`, 68 of the 106 public functions are `unsafe fn`; the safe ones whose signatures I
+  looked at take file descriptors, not addresses. `test_allocator` is locked, and the `Io` back ends use
+  atomic operations.
 - A self tail call with swapped arguments (`tail return f(n - 1, b, a)`) passes the right values.
 
 Two things that are leaks and not memory errors: `with(move s, .{ .a = new })` does not destroy the old
@@ -427,8 +436,10 @@ there. A join must use this rule for both sides.
 
 - `joinPlaces(self, other)`: for every place in `self`, join with `other.places.get(k) orelse .initialized`.
   Then, for every place in `other` that is not in `self`, insert `join(.initialized, other_state)`.
-- `adoptPlaces(self, other)`: copy every place of `other` into `self`. It is used when `other` is the only
-  path that continues, and `other` was cloned from `self`, so it has all places of `self`.
+- `adoptPlaces(self, other)`: replace the map of `self` by a copy of the map of `other`, as `adoptOrigins`
+  already does for origins. It is used when `other` is the only path that continues. A place that only
+  `self` knew was touched on a path that ended, so by the rule above it is initialized again, which is what
+  leaving it out of the map means.
 - `mergeChanged`: the same union as `joinPlaces`. It reports a change when it inserts a place whose state is
   not `.initialized`.
 
@@ -519,10 +530,14 @@ prints. The checker must know them, and it must stop borrows of their contents f
 
 **Definitions** for the checker, with `P` a place (or a parameter) whose type is interior-mutable:
 
-- A *content borrow* of `P` is a live value whose type contains a data borrow (`containsDataBorrow`) and whose
-  origin has a loan on `P` (for a parameter: has `P` in its parameter masks). `a.written()` is one.
-- A *handle* of `P` is a value whose origin has a loan on `P` and whose type contains no data borrow. `&a`
-  is one, and so is the `Writer` returned by `a.writer()`: it holds a raw pointer and a table of functions.
+- A *handle* of `P` is a reference to `P` itself (`&a`, a pointer whose pointee type is the interior-mutable
+  type), or a value whose origin has a loan on `P` and whose type contains no data borrow. The `Writer`
+  returned by `a.writer()` is of the second kind: it holds a raw pointer and a table of functions.
+- A *content borrow* of `P` is any other live value whose origin has a loan on `P` and whose type contains a
+  data borrow (`containsDataBorrow`). `a.written()` is one.
+
+For a parameter of type `&X` with an interior-mutable `X`, "has a loan on `P`" means "has the parameter in
+its parameter masks".
 
 **Rule.** At a call that receives a handle of `P` as an argument, no content borrow of `P` may be alive after
 the call, and none may be another argument of the same call. Otherwise report: "cannot call a function that
@@ -538,7 +553,7 @@ the existing `ConcurrentArgs`.
 - `const view = a.written(); try w.splatByteAll(...); use(view);` is rejected at the write.
 - `w.writeAll(a.written())` is rejected: the handle and the content borrow are arguments of one call.
 - `try testing.expectEqualStrings("x", fixed.buffered());` stays valid: the borrow is not used after a later
-  call. This is the common use in the library's own tests.
+  call. This is the common use: 41 of the 49 calls of `buffered()` in `lib/std` are written this way.
 - A function `fn f(w: Writer, s: []u8)` that writes `s` to `w` is checked at its call sites, where the
   loans are known.
 
@@ -547,8 +562,9 @@ turns out to be a burden, a method can be given a way to declare that it does no
 add that before it is needed.
 
 **Simpler alternative.** Forbid safe methods of interior-mutable types from returning data borrows at all
-(an error at the declaration of `written`, `buffered` and `remaining`). This needs no change in the checker,
-but it changes an API that hundreds of test lines use, so the rule above is preferred.
+(an error at the declaration of `written`, `buffered`, `remaining` and the `Reader` functions named in
+problem 5). This needs no change in the checker, but it removes an API that `lib/std` alone uses in more than
+50 places, so the rule above is preferred.
 
 **Tests:** the three `compile_errors/writer_allocating_*` tests. They accept the message above, or the
 messages that the simpler alternative would produce.
@@ -635,9 +651,10 @@ with `@typeInfo`, in the same way: a pointer that is neither `raw` nor `unique` 
 looks into raw and unique pointers, optionals, error unions, arrays, structs and unions.
 
 All uses of `Mutex` in the library and in the tests protect plain data (`u32`, `u64`, counters), so nothing
-existing is affected. `Mutex` is the only type in `lib/std` that stores caller data through `&Self`. A type
-added later (a channel, a cell) needs the same guard; add this to the rule for library code from the previous
-audit.
+existing is affected. `Mutex` is the only type I found in `lib/std` whose safe API stores a caller's value
+through `&Self` without returning something that carries its lifetime. (`MemoryPool.create` returns a box
+that does, and `spawn` has its own rule.) A type added later (a channel, a cell) needs the same guard; add
+this to the rule for library code from the previous audit.
 
 **Tests:** `compile_errors/mutex_release_stashes_short_borrow.gig` and
 `mutex_init_value_borrow_outlives_owner.gig`. They accept "must not contain borrow" or, if only F.1 is done,
@@ -649,7 +666,7 @@ The checker tracks instructions. A compile-time value is not one. The fix gives 
 instruction.
 
 **Change in AstGen.** For `const x = init;`, emit a new extended instruction `gig_own(init)` and bind `x` to
-it. AstGen already emits a `gig_drop` for every such binding, so the place is known.
+it. AstGen already emits a `gig_drop` for every such binding, so this adds one more marker of the same kind.
 
 **Change in Sema.** `zirGigOwn`: when the block is a run-time block, the type of the operand is affine
 (`isAffine`) and the operand is known at compile time, emit `gig_move` with the constant as operand and
@@ -683,6 +700,10 @@ skips the "moved" check for them (lines 2741 and 2796).
 `gig_drop_projs`, also put it into `binding_ptrs`. `checkNoLiveBorrow` skips holders in `binding_ptrs`
 (line 1619), so the pointer to `n.inner` no longer blocks the destructor of `n.inner.a`.
 
+The cause of this problem is not confirmed (see problem 10). Start by printing the AIR of the test before
+the checker runs. If the pointer that blocks the destructor is not in `gig_drop_projs`, Sema has to record it
+there first.
+
 **Test:** `behavior/nested_struct_literal_with_owned_fields.gig`. It also checks the order and number of the
 destructor calls.
 
@@ -696,8 +717,8 @@ No failing program is known for these three places. Each gives up silently, and 
 - **Loops.** `.loop` checks the body exactly twice (lines 3394–3416). Repeat until the state at the back edge
   stops changing, with the same limit and the same error. The previous fix document asked for this as well.
 - **Chains.** `resolveRoot` and `markHolderRef` follow at most 32 steps (lines 443 and 785). The chains are
-  finite, so remove the limit. Deep chains were tested up to 64 levels and are handled correctly today,
-  because other loans cover them, but the limit is not what makes them correct.
+  finite, so remove the limit. Field chains of up to 64 levels were tested and are handled correctly today.
+  I did not find out which part of the checker covers them, so the limit should not be relied on.
 
 ## Order of work
 
@@ -715,7 +736,7 @@ No failing program is known for these three places. Each gives up silently, and 
 
 After each step run the tests of that step, for example
 `zig build test-gig -Dno-lib -Dtest-filter=typeof_`, and then the whole suite. When the 29 new tests pass and
-the 390 existing tests still pass, every problem in this report is fixed.
+the other tests still pass, every problem in this report is fixed.
 
 # Part 3. Tests
 
@@ -747,4 +768,5 @@ that always fails the run. Each scenario runs once on the path that moves the va
 keeps it, so the tests also fail if a fix stops destroying a value that was not moved.
 
 At commit `704f13e0`, with the compiler built from the committed sources: the 29 new tests fail, each for the
-reason described in Part 1, and the 390 existing tests pass.
+reason described in Part 1, and the 390 existing tests pass. The whole suite was run again with the compiler
+built from commit `c464f588`: the same 29 tests fail and the 391 other tests pass.
