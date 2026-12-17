@@ -708,7 +708,18 @@
          i += 1;
      }
  }
-@@ -3466,6 +3470,11 @@
+@@ -3405,7 +3409,9 @@
+ 
+     if (small.has_type) {
+         try sema.ensureLayoutResolved(var_ty, var_src, if (small.is_const) .constant else .variable);
+-        if (block.isComptime() or small.is_comptime or var_ty.comptimeOnly(zcu)) {
++        // Gig: an owned `const` with a `comptime` initializer gets a run-time slot (see `zirAllocComptime`).
++        const gig_owned_const = small.is_const and !block.isComptime() and !block.is_typeof and var_ty.isAffine(zcu);
++        if (block.isComptime() or (small.is_comptime and !gig_owned_const) or var_ty.comptimeOnly(zcu)) {
+             return sema.analyzeComptimeAlloc(block, var_src, var_ty, alignment);
+         }
+         if (!small.is_const) {
+@@ -3466,6 +3472,11 @@
      const var_src = block.nodeOffset(inst_data.src_node);
      const var_ty = try sema.resolveType(block, ty_src, inst_data.operand);
      try sema.ensureLayoutResolved(var_ty, var_src, .variable);
@@ -720,7 +731,7 @@
      return sema.analyzeComptimeAlloc(block, var_src, var_ty, .none);
  }
  
-@@ -4915,6 +4924,25 @@
+@@ -4915,6 +4926,25 @@
      switch (sema.air_instructions.items(.tag)[@backingInt(ptr_inst)]) {
          .inferred_alloc_comptime => {
              const iac = &air_datas[@backingInt(ptr_inst)].inferred_alloc_comptime;
@@ -746,7 +757,7 @@
              return sema.storeToInferredAllocComptime(block, src, operand, iac);
          },
          .inferred_alloc => {
-@@ -6955,6 +6983,15 @@
+@@ -6955,6 +6985,15 @@
          if (arg_ty.classify(zcu) == .no_possible_value) {
              return arg.*; // terminate analysis here
          }
@@ -762,7 +773,7 @@
  
          if (any_generic_types) {
              // We need to put the argument into `generic_inst_map` so that other parameters can refer to it.
-@@ -7054,7 +7091,7 @@
+@@ -7054,7 +7093,7 @@
          break :ret_ty full_ty;
      };
      try sema.ensureLayoutResolved(resolved_ret_ty, func_ret_ty_src, .return_type);
@@ -771,7 +782,7 @@
          var sig_has_raw_ptr = resolved_ret_ty.hasExposedRawPtr(zcu);
          if (!sig_has_raw_ptr) {
              for (func_ty_info.param_types.get(ip)) |param_ty_ip| {
-@@ -9214,7 +9251,10 @@
+@@ -9214,7 +9253,10 @@
              .param_index = @intCast(i),
          } });
          if (param_is_comptime) {
@@ -783,7 +794,7 @@
          }
          try sema.checkParamType(
              block,
-@@ -9527,7 +9567,7 @@
+@@ -9527,7 +9569,7 @@
          .@"struct", .@"union" => {
              try sema.gigRequireSafeContainerInit(block, src, struct_ty);
              const fptr = try sema.fieldPtr(block, src, object_ptr, field_name, field_name_src, true);
@@ -792,7 +803,7 @@
                  const fty = sema.typeOf(fptr).childType(zcu);
                  if (fty.zigTypeTag(zcu) != .optional and fty.hasExposedRawPtr(zcu)) {
                      try sema.requireUnsafe(block, src, "initializing a struct field with a raw pointer");
-@@ -9645,7 +9685,7 @@
+@@ -9645,7 +9687,7 @@
      if (dest_ty.containsPtrOrUnique(zcu) or operand_ty.containsPtrOrUnique(zcu)) {
          try sema.requireUnsafe(block, src, "'@bitCast' involving pointers or 'unique' values");
      }
@@ -801,7 +812,7 @@
          try sema.requireUnsafe(block, src, "'@bitCast' into a runtime-invariant type");
      }
  
-@@ -9943,7 +9983,9 @@
+@@ -9943,7 +9985,9 @@
      const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
      const array = sema.resolveInst(extra.lhs);
      const elem_index = sema.resolveInst(extra.rhs);
@@ -812,7 +823,7 @@
  }
  
  fn zirElemPtrLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
-@@ -9957,19 +9999,25 @@
+@@ -9957,19 +10001,25 @@
          const array_ptr_ty = sema.typeOf(array_ptr);
          if (try sema.pointerDeref(block, src, array_ptr_val, array_ptr_ty)) |array_val| {
              const array: Air.Inst.Ref = .fromValue(array_val);
@@ -841,7 +852,46 @@
  }
  
  fn zirElemPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
-@@ -13031,6 +13079,75 @@
+@@ -12098,6 +12148,14 @@
+         /// unions, this is the enum tag value.
+         init_cond: Air.Inst.Ref,
+     },
++
++    /// Gig: true if the operand is read through a pointer (a prong captures by pointer).
++    fn isRef(operand: SwitchOperand) bool {
++        return switch (operand) {
++            .simple => |s| s.by_ref != .none,
++            .loop => |l| l.operand_is_ref,
++        };
++    }
+ };
+ 
+ fn analyzeSwitchOperandLoad(
+@@ -12192,6 +12250,12 @@
+         prong_items,
+         else_err_ty,
+     );
++    // Gig: a capture does not pass `analyzeBodyInner`. When one prong captures by pointer, the operand of
++    // `switch (p.*)` is read through `p` here and not by a `.*` instruction. With a `p` that was made at
++    // compile time, a capture by value is then a read of an owned value out of compile-time memory.
++    if (capture == .by_val and operand.isRef()) {
++        try sema.gigRejectOwnedComptimeRead(child_block, capture_src, analyzed_captures.payload_ref);
++    }
+ 
+     const payload_inst = if (capture != .none) inst: {
+         const payload_inst = zir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
+@@ -12280,6 +12344,10 @@
+         prong_items,
+         else_err_ty,
+     );
++    // Gig: see `resolveSwitchProng`.
++    if (capture == .by_val and operand.isRef()) {
++        try sema.gigRejectOwnedComptimeRead(case_block, capture_src, analyzed_captures.payload_ref);
++    }
+ 
+     const payload_inst = if (capture != .none) inst: {
+         const payload_inst = zir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
+@@ -13031,6 +13099,84 @@
      unreachable;
  }
  
@@ -864,7 +914,14 @@
 +            }
 +            return ref;
 +        },
-+        else => return ref,
++        else => {
++            // The type also holds something that exists only at compile time (a `type`, a
++            // `comptime_int`), so a value of it is known at compile time everywhere, like the case
++            // above. Its owned part would get a new owner at every use.
++            const val = sema.resolveValue(ref) orelse return ref;
++            if (val.isUndef(zcu)) return ref;
++            return sema.fail(block, sema.gigZirInstSrc(block, zir_inst), "a value of the owned type '{f}' also holds compile-time-only data, so its ownership cannot be tracked at run time; keep the owned part in a value of its own", .{ty.fmt(zcu)});
++        },
 +    }
 +    const val = sema.resolveValue(ref) orelse return ref;
 +    if (val.isUndef(zcu)) return ref;
@@ -889,7 +946,7 @@
 +fn gigZirInstSrc(sema: *Sema, block: *Block, zir_inst: Zir.Inst.Index) LazySrcLoc {
 +    const tag = sema.code.instructions.items(.tag)[@backingInt(zir_inst)];
 +    const data = sema.code.instructions.items(.data)[@backingInt(zir_inst)];
-+    return switch (Zir.Inst.Tag.data_tags[@intFromEnum(tag)]) {
++    return switch (Zir.Inst.Tag.data_tags[@backingInt(tag)]) {
 +        .pl_node => block.nodeOffset(data.pl_node.src_node),
 +        .un_node => block.nodeOffset(data.un_node.src_node),
 +        .pl_tok => block.tokenOffset(data.pl_tok.src_tok),
@@ -910,14 +967,16 @@
 +    const zcu = sema.pt.zcu;
 +    const res_ty = sema.typeOf(result);
 +    if (!res_ty.isAffine(zcu)) return;
-+    if (res_ty.classify(zcu) != .runtime) return;
++    // A type with a single possible value that holds no owner (`unique void`, an empty array) has nothing
++    // to duplicate. Every other owned type is refused, also one that is partly known only at compile time.
++    if (res_ty.classify(zcu) == .one_possible_value and !sema.gigHoldsUntrackableOwner(res_ty)) return;
 +    return sema.fail(block, src, "cannot move or copy unique value of type '{f}' through a shared reference", .{res_ty.fmt(zcu)});
 +}
 +
  fn maybeErrorUnwrapCondbr(sema: *Sema, block: *Block, body: []const Zir.Inst.Index, cond: Zir.Inst.Ref, cond_src: LazySrcLoc) !void {
      const pt = sema.pt;
      const zcu = pt.zcu;
-@@ -15582,7 +15699,11 @@
+@@ -15582,7 +15728,11 @@
      const src = block.nodeOffset(inst_data.src_node);
      const ptr_src = src; // TODO better source location
      const ptr = sema.resolveInst(inst_data.operand);
@@ -930,7 +989,7 @@
  }
  
  fn zirAsm(
-@@ -17620,6 +17741,7 @@
+@@ -17620,6 +17770,7 @@
          .inlining = block.inlining,
          .comptime_reason = null,
          .is_typeof = true,
@@ -938,7 +997,7 @@
          .want_safety = false,
          .error_return_trace_index = block.error_return_trace_index,
          .src_baseline = block.src_baseline,
-@@ -17686,6 +17808,7 @@
+@@ -17686,6 +17837,7 @@
          .inlining = block.inlining,
          .comptime_reason = null,
          .is_typeof = true,
@@ -946,7 +1005,7 @@
          .runtime_cond = block.runtime_cond,
          .runtime_loop = block.runtime_loop,
          .runtime_index = block.runtime_index,
-@@ -19223,7 +19346,7 @@
+@@ -19223,7 +19375,7 @@
                          .init_node_offset = init_src.offset.node_offset.x,
                          .elem_index = @intCast(i),
                      } });
@@ -955,7 +1014,7 @@
                          try sema.requireUnsafe(block, field_src, "initializing a tuple element with a raw pointer");
                      }
                      const field_ty: Type = .fromInterned(tuple.types.get(ip)[i]);
-@@ -19254,7 +19377,7 @@
+@@ -19254,7 +19406,7 @@
                          .init_node_offset = init_src.offset.node_offset.x,
                          .elem_index = @intCast(i),
                      } });
@@ -964,7 +1023,7 @@
                          try sema.requireUnsafe(block, field_src, "initializing a struct field with a raw pointer");
                      }
                      const field_ty: Type = .fromInterned(struct_type.field_types.get(ip)[i]);
-@@ -19435,7 +19558,7 @@
+@@ -19435,7 +19587,7 @@
  
              const init = sema.resolveInst(item.data.init);
              field_ty.* = sema.typeOf(init).toIntern();
@@ -973,7 +1032,7 @@
                  try sema.requireUnsafe(block, src, "initializing a struct with a raw pointer field");
              }
              if (Type.fromInterned(field_ty.*).zigTypeTag(zcu) == .@"opaque") {
-@@ -19468,7 +19591,11 @@
+@@ -19468,7 +19620,11 @@
      const values_no_comptime = if (!any_values) values else blk: {
          const new_values = try sema.arena.alloc(InternPool.Index, types.len);
          for (values, new_values) |val, *new_val| {
@@ -986,7 +1045,7 @@
                  new_val.* = .none;
              } else new_val.* = val;
          }
-@@ -19763,7 +19890,7 @@
+@@ -19763,7 +19919,7 @@
              } });
              const elem = sema.resolveInst(operand);
              types[i] = sema.typeOf(elem).toIntern();
@@ -995,7 +1054,7 @@
                  try sema.requireUnsafe(block, operand_src, "initializing a tuple with a raw pointer element");
              }
              if (Type.fromInterned(types[i]).zigTypeTag(zcu) == .@"opaque") {
-@@ -19792,7 +19919,11 @@
+@@ -19792,7 +19948,11 @@
      const values_no_comptime = if (!any_comptime) values else blk: {
          const new_values = try sema.arena.alloc(InternPool.Index, operands.len);
          for (values, new_values) |val, *new_val| {
@@ -1008,7 +1067,7 @@
                  new_val.* = .none;
              } else new_val.* = val;
          }
-@@ -26610,14 +26741,20 @@
+@@ -26610,14 +26770,20 @@
          return fieldVal(sema, block, src, object, field_name, field_name_src);
      }
  
@@ -1031,7 +1090,7 @@
  }
  
  fn fieldVal(
-@@ -27280,6 +27417,8 @@
+@@ -27280,6 +27446,8 @@
                  } };
              } else if (first_param_type.eql(concrete_ty)) {
                  const deref = try sema.analyzeLoad(block, src, object_ptr, src);
@@ -1040,7 +1099,7 @@
                  return .{ .method = .{
                      .func_inst = decl_val,
                      .arg0_inst = deref,
-@@ -27288,6 +27427,8 @@
+@@ -27288,6 +27456,8 @@
                  const child = first_param_type.optionalChild(zcu);
                  if (child.eql(concrete_ty)) {
                      const deref = try sema.analyzeLoad(block, src, object_ptr, src);
@@ -1049,7 +1108,7 @@
                      return .{ .method = .{
                          .func_inst = decl_val,
                          .arg0_inst = deref,
-@@ -27305,6 +27446,8 @@
+@@ -27305,6 +27475,8 @@
                  first_param_type.errorUnionPayload(zcu).eql(concrete_ty))
              {
                  const deref = try sema.analyzeLoad(block, src, object_ptr, src);
@@ -1058,7 +1117,29 @@
                  return .{ .method = .{
                      .func_inst = decl_val,
                      .arg0_inst = deref,
-@@ -29295,6 +29438,8 @@
+@@ -28565,10 +28737,18 @@
+ 
+                 // null to ?T
+                 if (val.toIntern() == .null_value) {
+-                    return Air.internedToRef((try pt.intern(.{ .opt = .{
+-                        .ty = dest_ty.toIntern(),
++                    // Gig: a value of a qualified type (`unique ?T`) is the value of the plain type
++                    // inside a wrapper.
++                    const plain_ty = dest_ty.unwrapGigQual(zcu);
++                    const null_val = try pt.intern(.{ .opt = .{
++                        .ty = plain_ty.toIntern(),
+                         .val = .none,
+-                    } })));
++                    } });
++                    if (plain_ty.toIntern() == dest_ty.toIntern()) return Air.internedToRef(null_val);
++                    return Air.internedToRef(try pt.intern(.{ .gig_val = .{
++                        .ty = dest_ty.toIntern(),
++                        .val = null_val,
++                    } }));
+                 }
+             }
+ 
+@@ -29295,6 +29475,8 @@
      fn_var_args: bool,
      /// true if wanted is generic
      fn_generic: bool,
@@ -1067,7 +1148,7 @@
      fn_param_count: IntPair,
      fn_param_noalias: IntPair,
      fn_param_comptime: ComptimeParam,
-@@ -29507,6 +29652,10 @@
+@@ -29507,6 +29689,10 @@
                  }
                  break;
              },
@@ -1078,7 +1159,7 @@
              .fn_generic => |wanted_generic| {
                  if (wanted_generic) {
                      try sema.errNote(src, msg, "non-generic function cannot cast into a generic function", .{});
-@@ -30106,6 +30255,23 @@
+@@ -30106,6 +30292,23 @@
                  .wanted = .fromInterned(dest_info.return_type),
              } };
          }
@@ -1102,7 +1183,7 @@
      }
  
      const params_len = params_len: {
-@@ -31705,6 +31871,9 @@
+@@ -31705,6 +31908,9 @@
          },
      });
      const alloc = try block.addTy(.alloc, mut_ptr_type);
@@ -1112,7 +1193,7 @@
  
      // In a comptime context, the store would fail, since the operand is runtime-known. But that's
      // okay; we don't actually need this store to succeed, since we're creating a runtime value in a
-@@ -36361,7 +36530,7 @@
+@@ -36361,7 +36567,7 @@
  const GigQualifierKind = enum { unique, frozen };
  
  fn requireUnsafe(sema: *Sema, block: *Block, src: LazySrcLoc, comptime reason: []const u8) CompileError!void {
@@ -1121,7 +1202,7 @@
      return sema.fail(block, src, "{s} requires an 'unsafe' block or 'unsafe fn'", .{reason});
  }
  
-@@ -36499,7 +36668,7 @@
+@@ -36499,7 +36705,7 @@
          return sema.fail(block, src, "'with(...)' target must be a 'unique' struct, found '{f}'", .{target_ty.fmt(zcu)});
      }
      try sema.gigRequireSafeContainerInit(block, src, base_ty);
@@ -1130,7 +1211,7 @@
          const target_st = ip.loadStructType(base_ty.toIntern());
          const caller_file = if (block.src_baseline.resolve(zcu)) |res| res[0] else null;
          const owner_file = if (target_st.zir_index.resolveFull(ip)) |rf| rf.file else null;
-@@ -36536,7 +36705,7 @@
+@@ -36536,7 +36742,7 @@
          const fty: Type = .fromInterned(field_types[fi]);
          if (update_struct.nameIndex(ip, fname) != null) {
              const raw_val = try sema.structFieldVal(block, updates, fname, src, updates_ty);
@@ -1139,7 +1220,7 @@
                  try sema.requireUnsafe(block, src, "updating a struct field with a raw pointer");
              }
              result_fields[fi] = try sema.coerce(block, fty, raw_val, src);
-@@ -36730,7 +36899,7 @@
+@@ -36730,7 +36936,7 @@
  }
  
  fn gigRequireSafeContainerInit(sema: *Sema, block: *Block, src: LazySrcLoc, raw_ty: Type) CompileError!void {
@@ -1192,6 +1273,18 @@
              if (fn_info.return_type == .generic_poison_type) {
                  try writer.writeAll("anytype");
              } else {
+--- a/src/Value.zig
++++ b/src/Value.zig
+@@ -854,7 +854,8 @@
+ 
+ pub fn fieldValue(val: Value, pt: Zcu.PerThread, index: usize) !Value {
+     const zcu = pt.zcu;
+-    return switch (zcu.intern_pool.indexToKey(val.toIntern())) {
++    // Gig: a value of a qualified type (`unique S`) is the value of the plain type inside a wrapper.
++    return switch (zcu.intern_pool.indexToKey(zcu.intern_pool.unwrapGigVal(val.toIntern()))) {
+         .undef => |ty| Value.fromInterned(try pt.intern(.{
+             .undef = Type.fromInterned(ty).fieldType(index, zcu).toIntern(),
+         })),
 --- a/src/Zcu/PerThread.zig
 +++ b/src/Zcu/PerThread.zig
 @@ -3619,6 +3619,7 @@
@@ -1202,6 +1295,105 @@
      }
      return .{
          .instructions = sema.air_instructions.slice(),
+--- a/src/frontend/AstGen.zig
++++ b/src/frontend/AstGen.zig
+@@ -1695,6 +1695,45 @@
+     return fnProtoExprInner(gz, scope, ri, node, fn_proto, false);
+ }
+ 
++/// Gig: the `region(...)` clause of a function prototype as the bit sets that ZIR stores. Zero when the
++/// prototype has no clause. Used for a function declaration and for a function type expression.
++fn fnProtoReturnRegionDeps(astgen: *AstGen, fn_proto: Ast.full.FnProto) InnerError!u32 {
++    const tree = astgen.tree;
++    const region_tok = fn_proto.region_token orelse return 0;
++    var deps: Zir.ReturnRegionDeps = .{ .is_explicit = true };
++    var tok = region_tok + 2; // skip `region` and `(`
++    while (tree.tokenTag(tok) != .r_paren) : (tok += 1) {
++        if (tree.tokenTag(tok) != .identifier) continue;
++        const is_deref = tree.tokenTag(tok + 1) == .period_asterisk;
++        const dep_name = try astgen.identAsString(tok);
++        var matched = false;
++        var pi: usize = 0;
++        var pit = fn_proto.iterate(tree);
++        while (pit.next()) |param| : (pi += 1) {
++            if (param.name_token) |pname_tok| {
++                const pname = try astgen.identAsString(pname_tok);
++                if (pname == dep_name) {
++                    if (pi >= 15) {
++                        return astgen.failTok(tok, "region return annotations support the first 15 parameters", .{});
++                    }
++                    const bit: u15 = @as(u15, 1) << @intCast(pi);
++                    if (is_deref) {
++                        deps.deref |= bit;
++                    } else {
++                        deps.direct |= bit;
++                    }
++                    matched = true;
++                    break;
++                }
++            }
++        }
++        if (!matched) {
++            return astgen.failTok(tok, "unknown parameter '{s}' in return region annotation", .{tree.tokenSlice(tok)});
++        }
++    }
++    return deps.toU32();
++}
++
+ fn fnProtoExprInner(
+     gz: *GenZir,
+     scope: *Scope,
+@@ -1803,6 +1842,7 @@
+         .is_noinline = false,
+         .noalias_bits = noalias_bits,
+         .is_unsafe = fn_proto.unsafe_token != null,
++        .return_region_deps = try fnProtoReturnRegionDeps(astgen, fn_proto),
+ 
+         .proto_hash = undefined, // ignored for `body_gz == null`
+     });
+@@ -4713,41 +4753,7 @@
+     }
+ 
+     const is_unsafe_fn = fn_proto.unsafe_token != null;
+-    const return_region_deps: u32 = rrd: {
+-        const region_tok = fn_proto.region_token orelse break :rrd 0;
+-        var deps: Zir.ReturnRegionDeps = .{ .is_explicit = true };
+-        var tok = region_tok + 2; // skip `region` and `(`
+-        while (tree.tokenTag(tok) != .r_paren) : (tok += 1) {
+-            if (tree.tokenTag(tok) != .identifier) continue;
+-            const is_deref = tree.tokenTag(tok + 1) == .period_asterisk;
+-            const dep_name = try astgen.identAsString(tok);
+-            var matched = false;
+-            var pi: usize = 0;
+-            var pit = fn_proto.iterate(tree);
+-            while (pit.next()) |param| : (pi += 1) {
+-                if (param.name_token) |pname_tok| {
+-                    const pname = try astgen.identAsString(pname_tok);
+-                    if (pname == dep_name) {
+-                        if (pi >= 15) {
+-                            return astgen.failTok(tok, "region return annotations support the first 15 parameters", .{});
+-                        }
+-                        const bit: u15 = @as(u15, 1) << @intCast(pi);
+-                        if (is_deref) {
+-                            deps.deref |= bit;
+-                        } else {
+-                            deps.direct |= bit;
+-                        }
+-                        matched = true;
+-                        break;
+-                    }
+-                }
+-            }
+-            if (!matched) {
+-                return astgen.failTok(tok, "unknown parameter '{s}' in return region annotation", .{tree.tokenSlice(tok)});
+-            }
+-        }
+-        break :rrd deps.toU32();
+-    };
++    const return_region_deps = try fnProtoReturnRegionDeps(astgen, fn_proto);
+ 
+     const func_inst = try decl_gz.addFunc(.{
+         .src_node = decl_node,
 --- a/lib/std/Io/Writer.gig
 +++ b/lib/std/Io/Writer.gig
 @@ -349,13 +349,24 @@
@@ -1336,19 +1528,18 @@
                  @compileError("Allocator.dupe cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
 --- a/lib/std/meta.gig
 +++ b/lib/std/meta.gig
-@@ -976,6 +976,39 @@
+@@ -976,6 +976,53 @@
      };
  }
  
 +/// Returns true if a value of type `T` can hold a borrow: a reference or a slice that is neither `*raw`
 +/// nor `unique`, or a `Region` handle. It looks through raw and unique pointers, as the compiler does.
 +pub fn containsBorrow(comptime T: type) bool {
-+    return containsBorrowDepth(T, 0);
++    return containsBorrowSeen(T, &.{});
 +}
 +
-+fn containsBorrowDepth(comptime T: type, comptime depth: usize) bool {
-+    // A type that refers to itself: give the safe answer.
-+    if (depth > 16) return true;
++/// `seen` holds the structs and unions that are being looked at on the way to `T`.
++fn containsBorrowSeen(comptime T: type, comptime seen: []type) bool {
 +    // A region handle holds only a raw pointer, but the memory behind it ends with the region. The
 +    // qualified forms are types of their own, so each is named here.
 +    if (T == std.lang.Region or T == unique std.lang.Region or T == frozen std.lang.Region) return true;
@@ -1356,21 +1547,36 @@
 +        .pointer => |info| if (!info.attrs.is_raw and !info.attrs.is_unique)
 +            true
 +        else
-+            containsBorrowDepth(info.child, depth + 1),
-+        .optional => |info| containsBorrowDepth(info.child, depth + 1),
-+        .error_union => |info| containsBorrowDepth(info.payload, depth + 1),
-+        .array => |info| containsBorrowDepth(info.child, depth + 1),
-+        .vector => |info| containsBorrowDepth(info.child, depth + 1),
-+        .@"struct" => |info| typesContainBorrow(info.field_types, 0, depth + 1),
-+        .@"union" => |info| typesContainBorrow(info.field_types, 0, depth + 1),
++            containsBorrowSeen(info.child, seen),
++        .optional => |info| containsBorrowSeen(info.child, seen),
++        .error_union => |info| containsBorrowSeen(info.payload, seen),
++        .array => |info| containsBorrowSeen(info.child, seen),
++        .vector => |info| containsBorrowSeen(info.child, seen),
++        .@"struct" => |info| fieldsContainBorrow(T, info.field_types, seen),
++        .@"union" => |info| fieldsContainBorrow(T, info.field_types, seen),
 +        else => false,
 +    };
 +}
 +
-+fn typesContainBorrow(comptime types: []type, comptime i: usize, comptime depth: usize) bool {
++fn fieldsContainBorrow(comptime T: type, comptime field_types: []type, comptime seen: []type) bool {
++    // A type that refers to itself (a list node with a raw pointer to the next node): its fields are
++    // being looked at already, and a borrow in them is found there.
++    if (typeIsIn(seen, T, 0)) return false;
++    // Nested very deeply: give the safe answer.
++    if (seen.len >= 64) return true;
++    return typesContainBorrow(field_types, 0, seen ++ &[1]type{T});
++}
++
++fn typeIsIn(comptime types: []type, comptime T: type, comptime i: usize) bool {
 +    if (i == types.len) return false;
-+    if (containsBorrowDepth(types[i], depth)) return true;
-+    return typesContainBorrow(types, i + 1, depth);
++    if (types[i] == T) return true;
++    return typeIsIn(types, T, i + 1);
++}
++
++fn typesContainBorrow(comptime types: []type, comptime i: usize, comptime seen: []type) bool {
++    if (i == types.len) return false;
++    if (containsBorrowSeen(types[i], seen)) return true;
++    return typesContainBorrow(types, i + 1, seen);
 +}
 +
  fn typesContainAffine(comptime types: []type, comptime i: usize) bool {
@@ -1410,10 +1616,10 @@
 +- **Owned Values Are Tracked As Instructions (`src/Sema.zig` `gigOwnComptimeValue`):** `Check.zig` tracks AIR instructions, so every owned value in run-time code has to be one.
 +  - An owned value that is known at compile time (`const t: unique Token = .{ .id = 1 };`) is wrapped in a `gig_move` where it enters run-time code. It then has one owner like any other value: a second use is *"use of moved unique value"* and its destructor runs once.
 +  - An owned value cannot be passed to a `comptime` parameter and cannot be the value of a `comptime` field: every read of such a parameter or field would be another owner of the same value.
-+  - An owned value cannot be read out of memory that is known at compile time. `s[0]`, `p[1]` or `p.field` through a slice or a pointer that was made at compile time is rejected like the same read at run time (*"cannot move or copy unique value … through a shared reference"*); Sema would fold the read, and every read would be a new owner. Fields that are not owned can be read through such a pointer.
++  - An owned value cannot be read out of memory that is known at compile time. `s[0]`, `p[1]` or `p.field` through a slice or a pointer that was made at compile time is rejected like the same read at run time (*"cannot move or copy unique value … through a shared reference"*); Sema would fold the read, and every read would be a new owner. A capture by value in a `switch` on such memory (`switch (p.*) { .a => |v| …, .b => |*r| … }`) is the same read and is rejected in the same way. Fields that are not owned can be read through such a pointer, and a payload can be captured by pointer.
 +  - The slot of an owned `const` is a run-time slot, also when its initializer is a `comptime` expression: `const a, const b = comptime .{ make(1), make(2) };` gives two run-time constants, each with one owner.
 +  - A default value of a field with an owned type is evaluated once, at compile time. Each struct literal that leaves the field out gets its own copy and owns it, as if the initializer were written in the literal.
-+  - A `unique` struct, union or enum must have a size at run time. A value of an owned type without fields, or with only zero-bit fields, is rejected (*"has no size at run time, so its ownership cannot be tracked; give the type a field"*), so a token type needs one field such as `pad: u8 = 0`. An array of such values (`[1]unique Token`) is rejected in the same way. `unique void` and `[0]unique T` have nothing to track and stay valid.
++  - A `unique` struct, union or enum must have a size at run time. A value of an owned type without fields, or with only zero-bit fields, is rejected (*"has no size at run time, so its ownership cannot be tracked; give the type a field"*), so a token type needs one field such as `pad: u8 = 0`. An array of such values (`[1]unique Token`) is rejected in the same way. `unique void` and `[0]unique T` have nothing to track and stay valid. For the same reason an owned value cannot share a struct or a tuple with compile-time-only data: a value of `struct { p: unique P, T: type }` is known at compile time everywhere, and it is rejected where it enters run-time code (*"also holds compile-time-only data, so its ownership cannot be tracked at run time"*). Keep the owned part in a value of its own. A tuple literal such as `.{ make(1), u32 }` is not affected (its `type` element is a `comptime` field), and such a struct can still be looked at through a pointer that was made at compile time.
  
  #### Translation into C Code
  
@@ -1453,7 +1659,7 @@
 +     - `b.*` (`deref` bit): The returned borrow is copied out of `b`'s pointee (`pointeeValueOrigin`), decoupling its lifetime from a short-lived `&Holder` pointer `b` itself while keeping it tied to the lifetime of the data stored inside `b.*`. It stands for the borrows stored in `b.*`, never for a pointer into `b`'s own memory (that is `b`), and it adds nothing when the pointee type holds no borrow: `Allocator.dupe(T, m)` is `region(self, m.*)`, so a copy of bytes depends on the allocator only and a copy of slices also on what those slices borrow.
       - `region()` (empty): The returned borrow may only reference `.static` data, independent of all parameters.
     - Verified both inside the callee body (`Check.checkOriginValidAt`) and at every call site.
-+   - **Function pointers (`Sema.coerceInMemoryAllowedFns`):** The clause is part of a function's type, and a pointer to the function carries it (`&pickA`, `&@TypeOf(pickA)`). When the return type can hold a borrow, a function coerces to a pointer type that carries a clause only if it declares one itself and that clause lists no more than the pointer type's (a `.*` entry is also covered by a direct one). A pointer type without a clause accepts every function, and a call through it ties the result to all borrowed arguments. Two function pointers with different clauses have no common type, so `if (c) &pickA else &pickB` needs a result type. *(A clause written in a function type expression is parsed but not recorded: `&fn (a: []u8, b: []u8) region(a) []u8` is the type `&fn ([]u8, []u8) []u8`.)*
++   - **Function pointers (`Sema.coerceInMemoryAllowedFns`):** The clause is part of a function's type, and a pointer to the function carries it (`&pickA`, `&@TypeOf(pickA)`). When the return type can hold a borrow, a function coerces to a pointer type that carries a clause only if it declares one itself and that clause lists no more than the pointer type's (a `.*` entry is also covered by a direct one). A pointer type without a clause accepts every function, and a call through it ties the result to all borrowed arguments. Two function pointers with different clauses have no common type, so `if (c) &pickA else &pickB` needs a result type. A function type expression carries its clause in the same way: `&fn (a: []u8, b: []u8) region(a) []u8` is the type of `&pickA`, and `region()` there accepts only functions whose result borrows from no argument. The clause names parameters, so the parameters of such a type need names (*"unknown parameter 'a' in return region annotation"*).
  
  #### Translation into C Code
  
@@ -1510,8 +1716,8 @@
 +markers exist only so the checker can see them. An owned value that is known at compile time becomes a
 +`gig_move` instruction when it enters run-time code, so the checker sees one owner for it. For the same reason
 +an owned value cannot be a `comptime` field or a `comptime` argument, an owned struct, union or enum must
-+have a size at run time, and an owned value cannot be read out of compile-time memory through a pointer or a
-+slice. Reflection (`std.lang.Type`) exposes the Gig attributes.
++have a size at run time and cannot hold compile-time-only data (a `type` field), and an owned value cannot be
++read out of compile-time memory through a pointer or a slice, also not by a capture of a `switch`. Reflection (`std.lang.Type`) exposes the Gig attributes.
  
  ### The checker (`src/Gig/Check.zig`)
  
@@ -1703,7 +1909,7 @@
 -  - If `S` has **no** `deinit`, individual `unique` fields *can* be moved out (`const f = move s.field;`), transitioning `s` to partially moved; disjoint sibling fields remain usable and any remaining unmoved owned fields are dropped individually at scope exit.
 +  - If `S` has **no** `deinit`, individual `unique` fields *can* be moved out (`const f = move s.field;`), transitioning `s` to partially moved; disjoint sibling fields remain usable and any remaining unmoved owned fields are dropped individually at scope exit. A field that is moved on some paths only gets its own drop flag.
    - If `S` (or a field) sets `pub const must_consume = true;`, `unique S` must be explicitly consumed as a whole on every path.
-+  - An owned struct must have a size at run time: a value of type `unique S` where `S` has no fields, or only zero-bit fields, is rejected, because the compiler knows such a value completely and cannot track its owner (give a token type one field, e.g. `pad: u8 = 0`). A `comptime` field cannot have an owned type. A default value of an owned field is evaluated once at compile time; each literal that uses it gets its own copy and owns it.
++  - An owned struct must have a size at run time: a value of type `unique S` where `S` has no fields, or only zero-bit fields, is rejected, because the compiler knows such a value completely and cannot track its owner (give a token type one field, e.g. `pad: u8 = 0`). For the same reason a struct or a tuple type cannot hold an owned value together with compile-time-only data such as a `type` field; a value of it is rejected in run-time code. A `comptime` field cannot have an owned type. A default value of an owned field is evaluated once at compile time; each literal that uses it gets its own copy and owns it.
  - **Layout Modes:**
    - Plain `struct`: compiler-chosen field order and padding; zero-bit (`comptime` / `void`) fields take 0 bytes at runtime.
    - `extern struct`: C ABI field order and alignment (`extern` structs cannot be tuples or contain `comptime` fields).
@@ -1747,7 +1953,7 @@
    - **Runtime-only Gig constructs banned at `comptime` (`src/Sema.zig:36698-36947`):** `region` blocks (`"lexical arenas and cannot be evaluated at comptime"`), `scope` blocks, `spawn`, and `join` are strictly runtime constructs and fail compilation if evaluated at `comptime`.
    - **Pure functional `comptime` tables:** Because Gig has no `var` locals even at `comptime` (and raw-pointer `unsafe` helpers like `std.mem.arrayGenerate` are runtime-only), compile-time lookup tables in Gig are constructed via pure recursion and array concatenation (`++`) or `with(...)`.
    - **`move` and `freeze` at `comptime`:** Treated as pure value-level operations in `Sema` when folded at compile time.
-+  - **Owned values and `comptime` positions:** A `comptime` parameter cannot take a value of an owned type and a `comptime` field cannot have one (each read would be another owner of the same value). Inside a `comptime` block owned values are used freely; a value that leaves it into run-time code gets exactly one owner there, and it cannot be read out of compile-time memory through a pointer or a slice (see [`unique`](gig-keywords.md#11-unique)). A `comptime` parameter must be one of the first 32 parameters.
++  - **Owned values and `comptime` positions:** A `comptime` parameter cannot take a value of an owned type and a `comptime` field cannot have one (each read would be another owner of the same value). Inside a `comptime` block owned values are used freely; a value that leaves it into run-time code gets exactly one owner there, and it cannot be read out of compile-time memory through a pointer or a slice, also not by a capture by value of a `switch` (see [`unique`](gig-keywords.md#11-unique)). A `comptime` parameter must be one of the first 32 parameters.
  
  #### Translation into C Code
  
@@ -1789,7 +1995,7 @@
 -In Gig, `std.sync.Mutex(T)` **owns** `unique T`. `mtx.acquire()` returns both an affine `unique LockToken(T)` and the `unique T` value moved out of the cell; `mtx.release(move tok, move updated)` consumes both back to unlock. Because `Mutex(T)` declares `pub const is_sync = true;`, `&mtx` can be passed directly into concurrent `spawn` tasks!
 +In Gig, `std.sync.Mutex(T)` **owns** `unique T`. `mtx.acquire()` returns both an affine `unique LockToken(T)` and the `unique T` value moved out of the cell; `mtx.release(move tok, move updated)` consumes both back to unlock. Because `Mutex(T)` declares itself `Sync` (`pub unsafe fn unsafeSync() void`, with `SyncRequiresSend = unique T`), `&mtx` can be passed directly into concurrent `spawn` tasks!
 +
-+`T` must not contain borrows: `release` stores the value in the mutex, which can outlive what the value borrows. The limit is checked at compile time (`std.meta.containsBorrow`) and it is wide: besides `&U` and `[]U` fields it excludes `OwnedSlice`, `ArrayList` and every other type that carries an allocator. Protect plain data, as in the example below.
++`T` must not contain borrows: `release` stores the value in the mutex, which can outlive what the value borrows. The limit is checked at compile time (`std.meta.containsBorrow`) and it is wide: besides `&U` and `[]U` fields it excludes `OwnedSlice`, `ArrayList` and every other type that carries an allocator. Raw pointers are not borrows, so a type that refers to itself through them (a list node with `next: ?*raw Node`) is accepted. Protect plain data, as in the example below.
  
  **Zig:**
  ```zig

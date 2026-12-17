@@ -1,0 +1,53 @@
+// EXPECT-STDOUT: 1|static|hello he|fn ([]u8, []u8) region(#0) []u8|same|done
+// A correct program: function types that are written out with a `region(...)` clause. A call through such a
+// pointer ties the result to the listed arguments only, so the other buffer can be freed first.
+const std = @import("std");
+
+fn pickA(a: []u8, b: []u8) region(a) []u8 {
+    _ = b;
+    return a;
+}
+fn fixed(a: []u8) region() []u8 {
+    _ = a;
+    return "static";
+}
+fn firstN(s: &[]u8, n: usize) region(s.*) []u8 {
+    return s.*[0..n];
+}
+
+const PickFirst = fn (a: []u8, b: []u8) region(a) []u8;
+const Table = struct {
+    pick: &fn (a: []u8, b: []u8) region(a, b) []u8,
+    first: &fn (s: &[]u8, n: usize) region(s.*) []u8,
+};
+
+noinline fn call(f: &PickFirst, a: []u8, b: []u8) region(a) []u8 {
+    return f(a, b);
+}
+noinline fn callFixed(f: &fn (a: []u8) region() []u8, a: []u8) region() []u8 {
+    return f(a);
+}
+
+pub fn main() !void {
+    const alloc = std.heap.page_allocator;
+    const keep = try alloc.alloc(u8, 4096, '1');
+    const gone = try alloc.alloc(u8, 4096, '7');
+    const s = call(&pickA, keep.asSlice(), gone.asSlice());
+    const t = callFixed(&fixed, gone.asSlice());
+    alloc.free(u8, move gone);
+    std.debug.writeStdout(s[0..1]);
+    std.debug.writeStdout("|");
+    std.debug.writeStdout(t);
+    std.debug.writeStdout("|");
+    alloc.free(u8, move keep);
+
+    const table: Table = .{ .pick = &pickA, .first = &firstN };
+    const text: []u8 = "hello";
+    std.debug.writeStdout(table.pick(text, "x"));
+    std.debug.writeStdout(" ");
+    std.debug.writeStdout(table.first(&text, 2));
+    std.debug.writeStdout("|");
+    std.debug.writeStdout(@typeName(PickFirst));
+    std.debug.writeStdout(if (PickFirst == @TypeOf(pickA)) "|same" else "|different");
+    std.debug.writeStdout("|done\n");
+}

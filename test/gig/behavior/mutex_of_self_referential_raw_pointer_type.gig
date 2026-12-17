@@ -1,0 +1,50 @@
+// EXPECT-STDOUT: 7|none none none|borrow borrow borrow borrow none|done
+// A correct program: types that refer to themselves through raw pointers hold no borrow and can be protected
+// by a mutex. `std.meta.containsBorrow` follows such types and still finds a borrow or a region handle.
+const std = @import("std");
+
+const Node = struct { next: ?*raw Node, val: usize };
+const Tree = union(enum) { leaf: u32, pair: struct { l: ?*raw Tree, r: ?*raw Tree } };
+const A = struct { b: ?*raw B, n: u8 };
+const B = struct { a: ?*raw A, m: u8 };
+
+const WithRef = struct { next: ?*raw WithRef, r: &u8 };
+const ViaOther = struct { other: ?*raw WithRef, n: u8 };
+const Deep = struct { x: struct { y: struct { z: [2]?struct { w: union { p: *raw WithRef, q: u8 } } } } };
+const Handle = struct { handle: unique std.lang.Region, next: ?*raw Handle };
+
+fn say(comptime T: type) void {
+    std.debug.writeStdout(if (std.meta.containsBorrow(T)) "borrow" else "none");
+}
+
+pub fn main() !void {
+    const alloc = std.heap.page_allocator;
+    const first: Node = unsafe blk: {
+        break :blk .{ .next = null, .val = 7 };
+    };
+    const m = try std.sync.Mutex(Node).init(alloc, first);
+    const tok, const v = m.acquire();
+    const digits = "0123456789";
+    std.debug.writeStdout(digits[v.val .. v.val + 1]);
+    m.release(move tok, move v);
+    const t = try std.sync.Mutex(Tree).init(alloc, .{ .leaf = 1 });
+    _ = &t;
+
+    std.debug.writeStdout("|");
+    say(Node);
+    std.debug.writeStdout(" ");
+    say(Tree);
+    std.debug.writeStdout(" ");
+    say(A);
+    std.debug.writeStdout("|");
+    say(WithRef);
+    std.debug.writeStdout(" ");
+    say(ViaOther);
+    std.debug.writeStdout(" ");
+    say(Deep);
+    std.debug.writeStdout(" ");
+    say(Handle);
+    std.debug.writeStdout(" ");
+    say(struct { a: u8, b: [4]?*raw u8 });
+    std.debug.writeStdout("|done\n");
+}
