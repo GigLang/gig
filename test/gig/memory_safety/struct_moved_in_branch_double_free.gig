@@ -1,0 +1,42 @@
+// EXPECT-STDOUT: ok
+// The same hole with real memory. `consume` frees both buffers of the pair on one path. If a buffer is freed
+// again when `p` goes out of scope, the second free unmaps a block that `drain` has allocated since.
+const std = @import("std");
+
+const Buf = struct {
+    data: unique std.mem.OwnedSlice(u8),
+    pub fn deinit(self: unique Buf) void {
+        std.heap.page_allocator.free(u8, move self.data);
+    }
+};
+const Pair = struct { first: unique Buf, second: unique Buf };
+const Blocks = struct { x: unique std.mem.OwnedSlice(u8), y: unique std.mem.OwnedSlice(u8) };
+
+noinline fn makeBuf() !unique Buf {
+    return .{ .data = try std.heap.page_allocator.alloc(u8, 4096, 7) };
+}
+noinline fn makePair() !Pair {
+    const first = try makeBuf();
+    const second = try makeBuf();
+    return .{ .first = move first, .second = move second };
+}
+fn consume(p: unique Pair) void {
+    _ = p;
+}
+
+noinline fn drain(early: bool) !Blocks {
+    const p = try makePair();
+    if (early) consume(move p);
+    // The pages of both buffers are free again, so these two blocks take their place.
+    const x = try std.heap.page_allocator.alloc(u8, 4096, 0x55);
+    const y = try std.heap.page_allocator.alloc(u8, 4096, 0x66);
+    return .{ .x = move x, .y = move y };
+}
+
+pub fn main() !void {
+    const blocks = try drain(true);
+    if (blocks.x.get(0) != 0x55 or blocks.x.get(4095) != 0x55 or blocks.y.get(0) != 0x66 or blocks.y.get(4095) != 0x66) {
+        std.debug.writeStdout("MEMORY-UNSAFE: a live block changed\n");
+    }
+    std.debug.writeStdout("ok\n");
+}

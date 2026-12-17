@@ -1,0 +1,1027 @@
+--- a/src/Gig/Check.zig
++++ b/src/Gig/Check.zig
+@@ -290,10 +290,14 @@
+     scope_stack: std.ArrayListUnmanaged(ScopeFrame) = .empty,
+     /// Current lexical block depth (1 = function root).
+     depth: u32 = 1,
++    /// Places whose value was destroyed by a `gig_drop` on some path that reaches this point (and not
++    /// handed on by a move). A drop sets no drop flag, so such a place must not need one later.
++    dropped: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+ 
+     fn clone(self: *const PathState, gpa: Allocator) Allocator.Error!PathState {
+         var copy: PathState = .{ .depth = self.depth };
+         errdefer copy.deinit(gpa);
++        copy.dropped = try self.dropped.clone(gpa);
+         copy.places = try self.places.clone(gpa);
+         copy.aliases = try self.aliases.clone(gpa);
+         copy.origins = try self.origins.clone(gpa);
+@@ -305,6 +309,7 @@
+     }
+ 
+     fn deinit(self: *PathState, gpa: Allocator) void {
++        self.dropped.deinit(gpa);
+         self.places.deinit(gpa);
+         self.aliases.deinit(gpa);
+         self.origins.deinit(gpa);
+@@ -314,21 +319,53 @@
+         self.scope_stack.deinit(gpa);
+     }
+ 
+-    /// Takes over the place states of `other` for every place both states know about
+-    /// (used when `other` is the only path that reaches the merge point).
+-    fn adoptPlaces(self: *PathState, other: *const PathState) void {
+-        var it = self.places.iterator();
++    /// Takes over the place states of `other` (used when `other` is the only path that reaches the
++    /// merge point). A place that only `self` knew was touched on a path that ended.
++    fn adoptPlaces(self: *PathState, gpa: Allocator, other: *const PathState) Allocator.Error!void {
++        self.places.clearRetainingCapacity();
++        var it = other.places.iterator();
+         while (it.next()) |kv| {
+-            if (other.places.get(kv.key_ptr.*)) |ps| kv.value_ptr.* = ps;
++            try self.places.put(gpa, kv.key_ptr.*, kv.value_ptr.*);
+         }
++        self.dropped.clearRetainingCapacity();
++        var dit = other.dropped.keyIterator();
++        while (dit.next()) |k| try self.dropped.put(gpa, k.*, {});
+     }
+ 
+-    /// Joins the place states of a second incoming path into `self`.
+-    fn joinPlaces(self: *PathState, other: *const PathState) void {
++    /// Joins the place states of a second incoming path into `self`. Every place that either path knows
++    /// is joined, and each side contributes its effective state (a field of a moved value is moved).
++    /// Returns true if a state in `self` changed.
++    fn joinPlaces(self: *PathState, c: *const Checker, gpa: Allocator, other: *const PathState) Allocator.Error!bool {
++        const Update = struct { place: Air.Inst.Index, ps: PlaceState };
++        var updates: std.ArrayListUnmanaged(Update) = .empty;
++        defer updates.deinit(gpa);
+         var it = self.places.iterator();
+         while (it.next()) |kv| {
+-            if (other.places.get(kv.key_ptr.*)) |ps| kv.value_ptr.* = kv.value_ptr.*.join(ps);
++            const k = kv.key_ptr.*;
++            const joined = c.effectiveState(self, k).join(c.effectiveState(other, k));
++            if (joined != kv.value_ptr.*) try updates.append(gpa, .{ .place = k, .ps = joined });
++        }
++        var oit = other.places.iterator();
++        while (oit.next()) |kv| {
++            const k = kv.key_ptr.*;
++            if (self.places.contains(k)) continue;
++            const joined = c.effectiveState(self, k).join(c.effectiveState(other, k));
++            try updates.append(gpa, .{ .place = k, .ps = joined });
+         }
++        var changed = false;
++        for (updates.items) |u| {
++            const gop = try self.places.getOrPut(gpa, u.place);
++            if (!gop.found_existing) {
++                if (u.ps != .initialized) changed = true;
++            } else if (gop.value_ptr.* != u.ps) changed = true;
++            gop.value_ptr.* = u.ps;
++        }
++        var dit = other.dropped.keyIterator();
++        while (dit.next()) |k| {
++            const gop = try self.dropped.getOrPut(gpa, k.*);
++            if (!gop.found_existing) changed = true;
++        }
++        return changed;
+     }
+ 
+     fn adoptOrigins(self: *PathState, gpa: Allocator, other: *const PathState) Allocator.Error!void {
+@@ -377,24 +414,14 @@
+     }
+ 
+     /// Merges a path that joins a state which already holds the other paths' effects.
+-    fn mergeFrom(self: *PathState, gpa: Allocator, arena: Allocator, other: *const PathState) Allocator.Error!void {
+-        self.joinPlaces(other);
++    fn mergeFrom(self: *PathState, c: *const Checker, gpa: Allocator, arena: Allocator, other: *const PathState) Allocator.Error!void {
++        _ = try self.joinPlaces(c, gpa, other);
+         try self.mergeOrigins(gpa, arena, other);
+     }
+ 
+     /// Merges `other` into `self` and returns true if any place state or origin grew.
+-    fn mergeChanged(self: *PathState, gpa: Allocator, arena: Allocator, other: *const PathState) Allocator.Error!bool {
+-        var changed = false;
+-        var pit = self.places.iterator();
+-        while (pit.next()) |kv| {
+-            if (other.places.get(kv.key_ptr.*)) |ps| {
+-                const joined = kv.value_ptr.*.join(ps);
+-                if (joined != kv.value_ptr.*) {
+-                    kv.value_ptr.* = joined;
+-                    changed = true;
+-                }
+-            }
+-        }
++    fn mergeChanged(self: *PathState, c: *const Checker, gpa: Allocator, arena: Allocator, other: *const PathState) Allocator.Error!bool {
++        var changed = try self.joinPlaces(c, gpa, other);
+         var oit = other.origins.iterator();
+         while (oit.next()) |kv| {
+             if (self.origins.getPtr(kv.key_ptr.*)) |existing| {
+@@ -483,10 +510,13 @@
+ pub const Flags = struct {
+     /// Number of flags (each guards one place that is moved on some paths only).
+     count: u32 = 0,
+-    /// `gig_move` marker -> index of the flag it must set.
+-    moves: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
++    /// `gig_move` marker -> the flags it must set: one for every flagged place that the move takes with it
++    /// (the place itself, or a field of the value that is moved as a whole).
++    moves: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(u32)) = .empty,
+ 
+     pub fn deinit(f: *Flags, gpa: Allocator) void {
++        var it = f.moves.valueIterator();
++        while (it.next()) |list| list.deinit(gpa);
+         f.moves.deinit(gpa);
+     }
+ };
+@@ -509,6 +539,10 @@
+ const LoopTarget = struct {
+     loop_inst: Air.Inst.Index,
+     active_scopes_at_entry: []const u32,
++    /// Lexical depth and active regions at the labeled switch (for `continue :sw` escape checks).
++    target_depth: u32 = 0,
++    active_regions_at_entry: []const u32 = &.{},
++    has_target_env: bool = false,
+     repeat_state: ?PathState = null,
+     dispatch_origin: Origin = .static,
+ };
+@@ -579,6 +613,8 @@
+     consumers: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Air.Inst.Index)) = .empty,
+     /// Places that need a runtime drop flag -> flag index.
+     flag_of_place: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
++    /// `gig_drop` instructions that run a destructor on some path.
++    drops_run: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+     /// The type of each flagged place, for diagnostics.
+     flag_place_ty: std.ArrayListUnmanaged(Type) = .empty,
+     flags: *Flags,
+@@ -1511,6 +1547,44 @@
+         return first_inst;
+     }
+ 
++    /// The state of `place` on this path, taking the enclosing places into account: a field of a moved
++    /// value is moved (and a field of a value that is moved on some paths is at least maybe moved),
++    /// whatever was last recorded for the field itself.
++    fn effectiveState(c: *const Checker, state: *const PathState, place: Air.Inst.Index) PlaceState {
++        var result: PlaceState = state.places.get(place) orelse .initialized;
++        if (result == .moved or result == .empty) return result;
++        var cur = place;
++        while (c.place_parent.get(cur)) |parent| {
++            cur = parent;
++            if (state.places.get(cur)) |ps| switch (ps) {
++                .moved, .empty => return ps,
++                .maybe_moved => result = .maybe_moved,
++                .initialized => {},
++            };
++        }
++        return result;
++    }
++
++    /// True if `place`, or a value that contains it, was destroyed by a drop on a path that reaches here.
++    fn wasDropped(c: *const Checker, state: *const PathState, place: Air.Inst.Index) bool {
++        var cur = place;
++        while (true) {
++            if (state.dropped.contains(cur)) return true;
++            cur = c.place_parent.get(cur) orelse return false;
++        }
++    }
++
++    /// Forgets what is recorded for the fields of `place`: the instruction that defines `place` runs
++    /// again (a later round of a loop), so it is a new value and its fields are whole again.
++    fn forgetDescendants(c: *const Checker, state: *PathState, place: Air.Inst.Index) void {
++        const kids = c.place_children.get(place) orelse return;
++        for (kids.items) |kid| {
++            _ = state.places.remove(kid);
++            _ = state.dropped.remove(kid);
++            c.forgetDescendants(state, kid);
++        }
++    }
++
+     fn isMoved(state: *const PathState, place: Air.Inst.Index) bool {
+         if (state.places.get(place)) |ps| return ps == .moved or ps == .maybe_moved;
+         return false;
+@@ -1866,6 +1940,11 @@
+                 break :blk .none;
+             } else .direct;
+ 
++            // `region(p.*)`: the result takes the borrows that are stored in what `p` points to. When the
++            // pointee type cannot hold a borrow there is nothing to take.
++            if (arg_mode == .deref and arg_ty.zigTypeTag(zcu) == .pointer and
++                !arg_ty.childType(zcu).containsBorrow(zcu)) continue;
++
+             if (arg_mode != .none) {
+                 if (arg_ref.toIndex()) |arg_idx| {
+                     if (state.activeRegionForHandle(arg_idx)) |rf| {
+@@ -1917,10 +1996,10 @@
+     /// pre-branch place and origin states, later arms join with them.
+     fn joinArm(c: *Checker, state: *PathState, arm: *const PathState, first: bool) Allocator.Error!void {
+         if (first) {
+-            state.adoptPlaces(arm);
++            try state.adoptPlaces(c.gpa, arm);
+             try state.adoptOrigins(c.gpa, arm);
+         } else {
+-            state.joinPlaces(arm);
++            _ = try state.joinPlaces(c, c.gpa, arm);
+             try state.mergeOrigins(c.gpa, c.arena, arm);
+         }
+     }
+@@ -2171,6 +2250,10 @@
+ 
+         for (body) |inst| {
+             _ = try c.inst_depth.getOrPutValue(c.arena, inst, state.depth);
++            if (!c.place_parent.contains(inst)) {
++                _ = state.dropped.remove(inst);
++                if (c.place_children.contains(inst)) c.forgetDescendants(state, inst);
++            }
+             const tag = tags[@backingInt(inst)];
+             const data = datas[@backingInt(inst)];
+             if (tag == .dbg_stmt) {
+@@ -2276,6 +2359,7 @@
+                         const d_idx = dst_ptr.toIndex() orelse break :blk false;
+                         const v_idx = val_ref.toIndex() orelse break :blk false;
+                         if (tags[@backingInt(d_idx)] != .alloc) break :blk false;
++                        if (!c.sema.gig_spill_allocs.contains(d_idx)) break :blk false;
+                         const v_tag = tags[@backingInt(v_idx)];
+                         if (v_tag == .gig_move or v_tag == .gig_freeze) break :blk false;
+                         break :blk true;
+@@ -2455,30 +2539,28 @@
+                         }
+                         return c.fail("cannot move a field out of a value of type '{f}': it has a destructor ('deinit') that needs the whole value", .{ty.fmt(zcu)});
+                     }
+-                    var place_state: PlaceState = .initialized;
+-                    var flag_target = place;
+-                    {
+-                        var cur = place;
+-                        while (true) {
+-                            if (state.places.get(cur)) |ps| {
+-                                if (ps == .moved or ps == .empty) {
+-                                    place_state = ps;
+-                                    break;
+-                                }
+-                                if (ps == .maybe_moved) {
+-                                    place_state = .maybe_moved;
+-                                    flag_target = cur;
+-                                }
+-                            }
+-                            cur = c.place_parent.get(cur) orelse break;
+-                        }
+-                    }
++                    // One flag for each place that is dropped under a condition. Every move that takes the
++                    // place with it (a move of the place or of a value that contains it) sets the flag.
++                    const place_state = c.effectiveState(state, place);
++                    const flag_target = place;
+                     switch (place_state) {
+-                        .moved, .empty => c.eraseMarker(inst),
++                        .moved, .empty => {
++                            // The same drop in a later round of a loop: the value was created outside the
++                            // loop and this drop destroyed it in an earlier round.
++                            if (place_state == .moved and c.drops_run.contains(inst) and c.wasDropped(state, place)) {
++                                return c.fail("a value of type '{f}' that was created outside the loop is destroyed inside it, because it is bound to another name there; write 'move' where it is bound", .{ty.fmt(zcu)});
++                            }
++                            c.eraseMarker(inst);
++                        },
+                         .maybe_moved => {
+                             if (is_must) {
+                                 return c.fail("unique value of type '{f}' is moved on some control-flow paths but not on others; a 'must_consume' value has to be consumed on every path", .{ty.fmt(zcu)});
+                             }
++                            // A drop does not set a drop flag. A value that an inner block destroyed
++                            // through another name (a capture, `const b = a`) would be destroyed again.
++                            if (c.wasDropped(state, place)) {
++                                return c.fail("a value of type '{f}' is destroyed on some control-flow paths before its scope ends, because it is bound to another name in an inner block (a capture or a second 'const'); write 'move' where it is bound so that the compiler can track it", .{ty.fmt(zcu)});
++                            }
+                             // A value with a destructor that is moved on some paths only is dropped under a
+                             // runtime flag that the explicit moves set (see `Flags`).
+                             try c.checkNoLiveBorrow(state, place, inst, null, "drop");
+@@ -2491,6 +2573,8 @@
+                             c.sema.air_extra.items[data.pl_op.payload + @typeInfo(Air.GigDrop).@"struct".field_names.len - 1] = gop.value_ptr.*;
+                             c.sema.air_extra.items[data.pl_op.payload] = Air.GigDrop.conditional;
+                             try state.places.put(c.gpa, place, .moved);
++                            try state.dropped.put(c.gpa, place, {});
++                            try c.drops_run.put(c.gpa, inst, {});
+                         },
+                         .initialized => {
+                             if (is_must) {
+@@ -2501,6 +2585,8 @@
+                             }
+                             try c.checkNoLiveBorrow(state, place, inst, null, "drop");
+                             try state.places.put(c.gpa, place, .moved);
++                            try state.dropped.put(c.gpa, place, {});
++                            try c.drops_run.put(c.gpa, inst, {});
+                         },
+                     }
+                 },
+@@ -2785,7 +2871,9 @@
+                             }
+                         }
+                     }
+-                    if (!orig.isStatic() and (res_ty.containsBorrow(zcu) or orig.hasTask())) {
++                    // A projection that Sema made only to run a destructor is not a borrow: it cannot
++                    // escape, and it must not block the destructors of the sibling fields.
++                    if (!orig.isStatic() and (res_ty.containsBorrow(zcu) or orig.hasTask()) and !c.sema.gig_drop_projs.contains(inst)) {
+                         try state.origins.put(c.gpa, inst, orig);
+                     }
+                 },
+@@ -3048,10 +3136,10 @@
+                         // Paths leaving through `br` are the only ones reaching the block's end if the
+                         // body itself diverged; otherwise the fallthrough path joins them.
+                         if (body_div) {
+-                            state.adoptPlaces(es);
++                            try state.adoptPlaces(c.gpa, es);
+                             try state.adoptOrigins(c.gpa, es);
+                         } else {
+-                            state.joinPlaces(es);
++                            _ = try state.joinPlaces(c, c.gpa, es);
+                             try state.mergeOrigins(c.gpa, c.arena, es);
+                         }
+                     } else if (body_div) {
+@@ -3111,7 +3199,7 @@
+                                 }
+                             }
+                             if (bt.exit_state) |*es| {
+-                                try es.mergeFrom(c.gpa, c.arena, state);
++                                try es.mergeFrom(c, c.gpa, c.arena, state);
+                             } else {
+                                 bt.exit_state = try state.clone(c.gpa);
+                             }
+@@ -3171,6 +3259,8 @@
+                         }
+                     }
+ 
++                    then_state.depth += 1;
++                    else_state.depth += 1;
+                     const then_div = try c.checkBody(then_body, &then_state);
+                     const else_div = try c.checkBody(else_body, &else_state);
+ 
+@@ -3251,6 +3341,9 @@
+                     while (it.next()) |case| {
+                         var case_state = try state.clone(c.gpa);
+                         defer case_state.deinit(c.gpa);
++                        // Sema leaves out the block of a prong that nothing breaks to. The variables of the
++                        // prong still end with the prong.
++                        case_state.depth += 1;
+                         const div = try c.checkBody(case.body, &case_state);
+                         if (!div) {
+                             try c.joinArm(state, &case_state, all_div);
+@@ -3261,6 +3354,7 @@
+                     {
+                         var else_state = try state.clone(c.gpa);
+                         defer else_state.deinit(c.gpa);
++                        else_state.depth += 1;
+                         const div = try c.checkBody(else_body, &else_state);
+                         if (!div) {
+                             try c.joinArm(state, &else_state, all_div);
+@@ -3286,11 +3380,16 @@
+ 
+                     // Fixed-point loop over `switch_dispatch` back-edges so moves and borrows
+                     // flowing from one prong to another via `continue :sw ...` are checked soundly.
++                    const active_r_sw = try c.arena.alloc(u32, state.region_stack.items.len);
++                    for (state.region_stack.items, 0..) |rf, ri| active_r_sw[ri] = rf.region_id;
+                     var iter: usize = 0;
+                     while (iter < 16) : (iter += 1) {
+                         try c.loop_targets.append(c.gpa, .{
+                             .loop_inst = inst,
+                             .active_scopes_at_entry = active_s,
++                            .target_depth = state.depth,
++                            .active_regions_at_entry = active_r_sw,
++                            .has_target_env = true,
+                         });
+                         all_div = true;
+                         var pass_out = try entry_state.clone(c.gpa);
+@@ -3300,6 +3399,8 @@
+                         while (it.next()) |case| {
+                             var case_state = try entry_state.clone(c.gpa);
+                             defer case_state.deinit(c.gpa);
++                            // A prong is its own scope: what it declares ends at `continue :sw`.
++                            case_state.depth += 1;
+                             const div = try c.checkBody(case.body, &case_state);
+                             if (!div) {
+                                 try c.joinArm(&pass_out, &case_state, all_div);
+@@ -3310,6 +3411,7 @@
+                         {
+                             var else_state = try entry_state.clone(c.gpa);
+                             defer else_state.deinit(c.gpa);
++                            else_state.depth += 1;
+                             const div = try c.checkBody(else_body, &else_state);
+                             if (!div) {
+                                 try c.joinArm(&pass_out, &else_state, all_div);
+@@ -3322,7 +3424,7 @@
+ 
+                         var changed = false;
+                         if (lt.repeat_state) |*rs| {
+-                            if (try entry_state.mergeChanged(c.gpa, c.arena, rs)) {
++                            if (try entry_state.mergeChanged(c, c.gpa, c.arena, rs)) {
+                                 changed = true;
+                             }
+                             if (sb.operand.toIndex()) |op_idx| {
+@@ -3343,7 +3445,7 @@
+ 
+                         if (!changed) {
+                             if (!all_div) {
+-                                final_out.adoptPlaces(&pass_out);
++                                try final_out.adoptPlaces(c.gpa, &pass_out);
+                                 try final_out.adoptOrigins(c.gpa, &pass_out);
+                             }
+                             break;
+@@ -3351,7 +3453,7 @@
+                     }
+ 
+                     if (!all_div) {
+-                        state.adoptPlaces(&final_out);
++                        try state.adoptPlaces(c.gpa, &final_out);
+                         try state.adoptOrigins(c.gpa, &final_out);
+                     }
+                     return all_div;
+@@ -3377,11 +3479,20 @@
+                                     return c.fail("control flow repeats labeled switch without draining active 'scope' block", .{});
+                                 }
+                             }
++                            if (lt.has_target_env) {
++                                const op_ty = c.air.typeOf(op_ref, ip);
++                                if (!op_orig.task_scope.isNone() or op_ty.containsTaskHandle(zcu) or op_ty.containsBorrow(zcu)) {
++                                    try c.checkOriginValidAt(op_orig, lt.target_depth, lt.active_regions_at_entry, lt.active_scopes_at_entry, false);
++                                    if (op_ty.zigTypeTag(zcu) == .pointer) {
++                                        try c.checkOriginValidAt(try c.pointeeValueOrigin(state, op_ref), lt.target_depth, lt.active_regions_at_entry, lt.active_scopes_at_entry, false);
++                                    }
++                                }
++                            }
+                             if (!op_orig.isStatic()) {
+                                 lt.dispatch_origin = try Origin.merge(c.arena, lt.dispatch_origin, op_orig);
+                             }
+                             if (lt.repeat_state) |*rs| {
+-                                try rs.mergeFrom(c.gpa, c.arena, state);
++                                try rs.mergeFrom(c, c.gpa, c.arena, state);
+                             } else {
+                                 lt.repeat_state = try state.clone(c.gpa);
+                             }
+@@ -3432,7 +3543,7 @@
+                                 }
+                             }
+                             if (lt.repeat_state) |*rs| {
+-                                try rs.mergeFrom(c.gpa, c.arena, state);
++                                try rs.mergeFrom(c, c.gpa, c.arena, state);
+                             } else {
+                                 lt.repeat_state = try state.clone(c.gpa);
+                             }
+@@ -3503,6 +3614,7 @@
+         checker.consumers.deinit(gpa);
+     }
+     defer checker.flag_of_place.deinit(gpa);
++    defer checker.drops_run.deinit(gpa);
+     defer checker.flag_place_ty.deinit(gpa);
+     defer checker.field_canon.deinit(gpa);
+     defer checker.place_parent.deinit(gpa);
+@@ -3527,11 +3639,21 @@
+         const place = kv.key_ptr.*;
+         const flag = kv.value_ptr.*;
+         const tags = air.instructions.items(.tag);
+-        for (checker.consumers.get(place).?.items) |consumer| {
+-            if (tags[@backingInt(consumer)] != .gig_move) {
+-                return checker.failAt(consumer, "a value of type '{f}' is moved on some control-flow paths but not on others, and one of its moves is not an explicit 'move': write 'move x' wherever it is handed on so that the compiler can track it", .{checker.flag_place_ty.items[flag].fmt(zcu)});
++        var cur = place;
++        while (true) {
++            if (checker.consumers.get(cur)) |list| {
++                for (list.items) |consumer| {
++                    if (tags[@backingInt(consumer)] != .gig_move) {
++                        return checker.failAt(consumer, "a value of type '{f}' is moved on some control-flow paths but not on others, and one of its moves is not an explicit 'move': write 'move x' wherever it is handed on so that the compiler can track it", .{checker.flag_place_ty.items[flag].fmt(zcu)});
++                    }
++                    const gop = try flags.moves.getOrPut(gpa, consumer);
++                    if (!gop.found_existing) gop.value_ptr.* = .empty;
++                    for (gop.value_ptr.items) |known| {
++                        if (known == flag) break;
++                    } else try gop.value_ptr.append(gpa, flag);
++                }
+             }
+-            try flags.moves.put(gpa, consumer, flag);
++            cur = checker.place_parent.get(cur) orelse break;
+         }
+     }
+ 
+--- a/src/Gig/Lower.zig
++++ b/src/Gig/Lower.zig
+@@ -325,13 +325,35 @@
+                 .gig_move => {
+                     const op = l.remapRef(data.ty_op.operand);
+                     try l.forward_map.put(l.gpa, inst, op);
+-                    if (l.flags.moves.get(inst)) |flag_index| {
++                    if (l.flags.moves.get(inst)) |flag_list| {
+                         // This move hands a flagged value on: the marker's slot becomes `flag = true`
+-                        // (the value itself keeps flowing through `forward_map`).
+-                        l.sema.air_instructions.set(@backingInt(inst), .{
+-                            .tag = .store,
+-                            .data = .{ .bin_op = .{ .lhs = l.flag_allocs[flag_index].toRef(), .rhs = .bool_true } },
+-                        });
++                        // (the value itself keeps flowing through `forward_map`). A move of a whole value
++                        // sets the flag of each of its flagged fields: the slot becomes a block of stores.
++                        if (flag_list.items.len == 1) {
++                            l.sema.air_instructions.set(@backingInt(inst), .{
++                                .tag = .store,
++                                .data = .{ .bin_op = .{ .lhs = l.flag_allocs[flag_list.items[0]].toRef(), .rhs = .bool_true } },
++                            });
++                        } else {
++                            var stores: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
++                            defer stores.deinit(l.gpa);
++                            for (flag_list.items) |flag_index| {
++                                const st = try l.appendAirInst(.{
++                                    .tag = .store,
++                                    .data = .{ .bin_op = .{ .lhs = l.flag_allocs[flag_index].toRef(), .rhs = .bool_true } },
++                                });
++                                try stores.append(l.gpa, st);
++                            }
++                            const end_br = try l.appendAirInst(.{ .tag = .br, .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } } });
++                            try stores.append(l.gpa, end_br);
++                            try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Block).@"struct".field_names.len + stores.items.len);
++                            const blk_payload = l.sema.addExtraAssumeCapacity(Air.Block{ .body_len = @intCast(stores.items.len) });
++                            for (stores.items) |si| l.sema.air_extra.appendAssumeCapacity(@backingInt(si));
++                            l.sema.air_instructions.set(@backingInt(inst), .{
++                                .tag = .block,
++                                .data = .{ .ty_pl = .{ .ty = .void, .payload = blk_payload } },
++                            });
++                        }
+                         kept.appendAssumeCapacity(inst);
+                     }
+                 },
+--- a/src/Sema/type_resolution.zig
++++ b/src/Sema/type_resolution.zig
+@@ -399,6 +399,10 @@
+         align_out.* = field_align;
+         if (struct_obj.field_is_comptime_bits.get(ip, field_idx)) {
+             assert(struct_obj.layout == .auto); // comptime fields not allowed in extern or packed structs
++            // Gig: every read of a `comptime` field produces its value again, so the value cannot be owned.
++            if (field_ty.isAffine(zcu)) {
++                return sema.fail(&block, block.src(.{ .container_field_type = @intCast(field_idx) }), "a 'comptime' field cannot have the owned type '{f}'", .{field_ty.fmt(zcu)});
++            }
+             struct_obj.field_runtime_order.get(ip)[field_idx] = .omitted; // comptime fields are not in the runtime order
+             any_comptime_fields = true;
+             continue; // `comptime` fields do not contribute to the struct layout
+--- a/src/Sema.zig
++++ b/src/Sema.zig
+@@ -153,6 +153,9 @@
+ gig_deinit_fns: std.AutoHashMapUnmanaged(InternPool.Index, Air.Inst.Ref) = .empty,
+ /// Compiler-synthesized `struct_field_ptr` instructions emitted solely for implicit per-field drops.
+ gig_drop_projs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
++/// `alloc` instructions that only exist to take the address of a value (`&value`, a method call on a value).
++/// The safety checker treats such a slot as another name of the value; a store into any other slot moves.
++gig_spill_allocs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+ /// True while the `gig_drop` markers of a `tail return` are being analyzed (see `Zir.Inst.Extended.gig_tail_drops`).
+ gig_in_tail_drops: bool = false,
+ 
+@@ -1006,6 +1009,7 @@
+     sema.gig_inst_src.deinit(gpa);
+     sema.gig_deinit_fns.deinit(gpa);
+     sema.gig_drop_projs.deinit(gpa);
++    sema.gig_spill_allocs.deinit(gpa);
+     sema.air_instructions.deinit(gpa);
+     sema.air_extra.deinit(gpa);
+     sema.inst_map.deinit(gpa);
+@@ -2017,7 +2021,7 @@
+             .runtime => {},
+         };
+ 
+-        map.putAssumeCapacity(inst, air_ref);
++        map.putAssumeCapacity(inst, if (is_inferred_alloc) air_ref else try sema.gigOwnComptimeValue(block, air_ref));
+         i += 1;
+     }
+ }
+@@ -6955,6 +6959,14 @@
+         if (arg_ty.classify(zcu) == .no_possible_value) {
+             return arg.*; // terminate analysis here
+         }
++        // Gig: inside the function a `comptime` parameter is a compile-time value, which can be read any
++        // number of times. An owned value must not be passed this way.
++        if (arg_ty.isAffine(zcu)) {
++            const gig_declared_comptime = if (std.math.cast(u5, arg_idx)) |ci| func_ty_info.paramIsComptime(ci) else false;
++            if (gig_declared_comptime) {
++                return sema.fail(block, args_info.argSrc(block, arg_idx), "a 'comptime' parameter cannot take a value of the owned type '{f}'", .{arg_ty.fmt(zcu)});
++            }
++        }
+ 
+         if (any_generic_types) {
+             // We need to put the argument into `generic_inst_map` so that other parameters can refer to it.
+@@ -7054,7 +7066,7 @@
+         break :ret_ty full_ty;
+     };
+     try sema.ensureLayoutResolved(resolved_ret_ty, func_ret_ty_src, .return_type);
+-    if (!block.unsafe_ctx and !block.is_typeof) {
++    if (!block.unsafe_ctx) {
+         var sig_has_raw_ptr = resolved_ret_ty.hasExposedRawPtr(zcu);
+         if (!sig_has_raw_ptr) {
+             for (func_ty_info.param_types.get(ip)) |param_ty_ip| {
+@@ -9527,7 +9539,7 @@
+         .@"struct", .@"union" => {
+             try sema.gigRequireSafeContainerInit(block, src, struct_ty);
+             const fptr = try sema.fieldPtr(block, src, object_ptr, field_name, field_name_src, true);
+-            if (!block.unsafe_ctx and !block.is_typeof) {
++            if (!block.unsafe_ctx) {
+                 const fty = sema.typeOf(fptr).childType(zcu);
+                 if (fty.zigTypeTag(zcu) != .optional and fty.hasExposedRawPtr(zcu)) {
+                     try sema.requireUnsafe(block, src, "initializing a struct field with a raw pointer");
+@@ -9645,7 +9657,7 @@
+     if (dest_ty.containsPtrOrUnique(zcu) or operand_ty.containsPtrOrUnique(zcu)) {
+         try sema.requireUnsafe(block, src, "'@bitCast' involving pointers or 'unique' values");
+     }
+-    if (!block.unsafe_ctx and !block.is_typeof and try sema.gigTypeHasUnsafeInit(block, src, dest_ty, 0)) {
++    if (!block.unsafe_ctx and try sema.gigTypeHasUnsafeInit(block, src, dest_ty, 0)) {
+         try sema.requireUnsafe(block, src, "'@bitCast' into a runtime-invariant type");
+     }
+ 
+@@ -13031,6 +13043,32 @@
+     unreachable;
+ }
+ 
++/// Gig: an owned value that is known at compile time gets an instruction of its own where it enters
++/// run-time code. The safety checker tracks instructions; without one, the value could be handed on
++/// or destroyed more than once.
++fn gigOwnComptimeValue(sema: *Sema, block: *Block, ref: Air.Inst.Ref) CompileError!Air.Inst.Ref {
++    if (block.isComptime() or block.is_typeof) return ref;
++    if (ref.toIndex() != null) return ref;
++    const zcu = sema.pt.zcu;
++    const ty = sema.typeOf(ref);
++    if (!ty.isAffine(zcu)) return ref;
++    switch (ty.classify(zcu)) {
++        .runtime => {},
++        .one_possible_value => {
++            // A value of a type with a single possible value is known at compile time everywhere, so
++            // it never becomes an instruction and its ownership cannot be tracked.
++            switch (ty.unwrapGigQual(zcu).zigTypeTag(zcu)) {
++                .@"struct", .@"union", .@"enum" => return sema.fail(block, block.nodeOffset(.zero), "a value of the owned type '{f}' has no size at run time, so its ownership cannot be tracked; give the type a field", .{ty.fmt(zcu)}),
++                else => return ref,
++            }
++        },
++        else => return ref,
++    }
++    const val = sema.resolveValue(ref) orelse return ref;
++    if (val.isUndef(zcu)) return ref;
++    return block.addTyOp(.gig_move, ty, ref);
++}
++
+ fn maybeErrorUnwrapCondbr(sema: *Sema, block: *Block, body: []const Zir.Inst.Index, cond: Zir.Inst.Ref, cond_src: LazySrcLoc) !void {
+     const pt = sema.pt;
+     const zcu = pt.zcu;
+@@ -17620,6 +17658,7 @@
+         .inlining = block.inlining,
+         .comptime_reason = null,
+         .is_typeof = true,
++        .unsafe_ctx = block.unsafe_ctx,
+         .want_safety = false,
+         .error_return_trace_index = block.error_return_trace_index,
+         .src_baseline = block.src_baseline,
+@@ -17686,6 +17725,7 @@
+         .inlining = block.inlining,
+         .comptime_reason = null,
+         .is_typeof = true,
++        .unsafe_ctx = block.unsafe_ctx,
+         .runtime_cond = block.runtime_cond,
+         .runtime_loop = block.runtime_loop,
+         .runtime_index = block.runtime_index,
+@@ -19223,7 +19263,7 @@
+                         .init_node_offset = init_src.offset.node_offset.x,
+                         .elem_index = @intCast(i),
+                     } });
+-                    if (!block.unsafe_ctx and !block.is_typeof and sema.typeOf(field_inits[i]).hasExposedRawPtr(zcu)) {
++                    if (!block.unsafe_ctx and sema.typeOf(field_inits[i]).hasExposedRawPtr(zcu)) {
+                         try sema.requireUnsafe(block, field_src, "initializing a tuple element with a raw pointer");
+                     }
+                     const field_ty: Type = .fromInterned(tuple.types.get(ip)[i]);
+@@ -19254,7 +19294,7 @@
+                         .init_node_offset = init_src.offset.node_offset.x,
+                         .elem_index = @intCast(i),
+                     } });
+-                    if (!block.unsafe_ctx and !block.is_typeof and sema.typeOf(field_inits[i]).hasExposedRawPtr(zcu)) {
++                    if (!block.unsafe_ctx and sema.typeOf(field_inits[i]).hasExposedRawPtr(zcu)) {
+                         try sema.requireUnsafe(block, field_src, "initializing a struct field with a raw pointer");
+                     }
+                     const field_ty: Type = .fromInterned(struct_type.field_types.get(ip)[i]);
+@@ -19435,7 +19475,7 @@
+ 
+             const init = sema.resolveInst(item.data.init);
+             field_ty.* = sema.typeOf(init).toIntern();
+-            if (!block.unsafe_ctx and !block.is_typeof and Type.fromInterned(field_ty.*).hasExposedRawPtr(zcu)) {
++            if (!block.unsafe_ctx and Type.fromInterned(field_ty.*).hasExposedRawPtr(zcu)) {
+                 try sema.requireUnsafe(block, src, "initializing a struct with a raw pointer field");
+             }
+             if (Type.fromInterned(field_ty.*).zigTypeTag(zcu) == .@"opaque") {
+@@ -19468,7 +19508,11 @@
+     const values_no_comptime = if (!any_values) values else blk: {
+         const new_values = try sema.arena.alloc(InternPool.Index, types.len);
+         for (values, new_values) |val, *new_val| {
+-            if (val != .none and Value.fromInterned(val).canMutateComptimeVarState(zcu)) {
++            if (val != .none and (Value.fromInterned(val).canMutateComptimeVarState(zcu) or
++                Value.fromInterned(val).typeOf(zcu).isAffine(zcu)))
++            {
++                // Gig: an owned value is never a `comptime` field. Every read of such a field would
++                // produce the value again.
+                 new_val.* = .none;
+             } else new_val.* = val;
+         }
+@@ -19763,7 +19807,7 @@
+             } });
+             const elem = sema.resolveInst(operand);
+             types[i] = sema.typeOf(elem).toIntern();
+-            if (!block.unsafe_ctx and !block.is_typeof and Type.fromInterned(types[i]).hasExposedRawPtr(zcu)) {
++            if (!block.unsafe_ctx and Type.fromInterned(types[i]).hasExposedRawPtr(zcu)) {
+                 try sema.requireUnsafe(block, operand_src, "initializing a tuple with a raw pointer element");
+             }
+             if (Type.fromInterned(types[i]).zigTypeTag(zcu) == .@"opaque") {
+@@ -19792,7 +19836,11 @@
+     const values_no_comptime = if (!any_comptime) values else blk: {
+         const new_values = try sema.arena.alloc(InternPool.Index, operands.len);
+         for (values, new_values) |val, *new_val| {
+-            if (val != .none and Value.fromInterned(val).canMutateComptimeVarState(zcu)) {
++            if (val != .none and (Value.fromInterned(val).canMutateComptimeVarState(zcu) or
++                Value.fromInterned(val).typeOf(zcu).isAffine(zcu)))
++            {
++                // Gig: an owned value is never a `comptime` field. Every read of such a field would
++                // produce the value again.
+                 new_val.* = .none;
+             } else new_val.* = val;
+         }
+@@ -29295,6 +29343,8 @@
+     fn_var_args: bool,
+     /// true if wanted is generic
+     fn_generic: bool,
++    /// The wanted function type promises 'region(...)' that the actual function does not declare.
++    fn_region_deps,
+     fn_param_count: IntPair,
+     fn_param_noalias: IntPair,
+     fn_param_comptime: ComptimeParam,
+@@ -29507,6 +29557,10 @@
+                 }
+                 break;
+             },
++            .fn_region_deps => {
++                try sema.errNote(src, msg, "the function pointer type promises 'region(...)' that the function does not declare", .{});
++                break;
++            },
+             .fn_generic => |wanted_generic| {
+                 if (wanted_generic) {
+                     try sema.errNote(src, msg, "non-generic function cannot cast into a generic function", .{});
+@@ -30106,6 +30160,23 @@
+                 .wanted = .fromInterned(dest_info.return_type),
+             } };
+         }
++
++        // Gig: at a call through a function pointer the safety checker trusts the 'region(...)' of the
++        // pointer type. That type must not promise more than the function declares.
++        if (dest_info.return_type != .generic_poison_type and
++            Type.fromInterned(dest_info.return_type).containsBorrow(zcu))
++        {
++            const d = Zir.ReturnRegionDeps.fromU32(dest_info.return_region_deps);
++            const s = Zir.ReturnRegionDeps.fromU32(src_info.return_region_deps);
++            if (d.hasAnnotation()) {
++                if (!s.hasAnnotation()) return .fn_region_deps;
++                if ((s.direct & ~d.direct) != 0) return .fn_region_deps;
++                if ((s.deref & ~(d.direct | d.deref)) != 0) return .fn_region_deps;
++                if (dest_is_mut and (s.direct != d.direct or s.deref != d.deref)) return .fn_region_deps;
++            } else if (dest_is_mut and s.hasAnnotation()) {
++                return .fn_region_deps;
++            }
++        }
+     }
+ 
+     const params_len = params_len: {
+@@ -31705,6 +31776,9 @@
+         },
+     });
+     const alloc = try block.addTy(.alloc, mut_ptr_type);
++    if (alloc.toIndex()) |alloc_idx| {
++        try sema.gig_spill_allocs.put(sema.gpa, alloc_idx, {});
++    }
+ 
+     // In a comptime context, the store would fail, since the operand is runtime-known. But that's
+     // okay; we don't actually need this store to succeed, since we're creating a runtime value in a
+@@ -36361,7 +36435,7 @@
+ const GigQualifierKind = enum { unique, frozen };
+ 
+ fn requireUnsafe(sema: *Sema, block: *Block, src: LazySrcLoc, comptime reason: []const u8) CompileError!void {
+-    if (block.unsafe_ctx or block.is_typeof) return;
++    if (block.unsafe_ctx) return;
+     return sema.fail(block, src, "{s} requires an 'unsafe' block or 'unsafe fn'", .{reason});
+ }
+ 
+@@ -36499,7 +36573,7 @@
+         return sema.fail(block, src, "'with(...)' target must be a 'unique' struct, found '{f}'", .{target_ty.fmt(zcu)});
+     }
+     try sema.gigRequireSafeContainerInit(block, src, base_ty);
+-    if (!block.unsafe_ctx and !block.is_typeof and base_ty.containsRawPtr(zcu)) {
++    if (!block.unsafe_ctx and base_ty.containsRawPtr(zcu)) {
+         const target_st = ip.loadStructType(base_ty.toIntern());
+         const caller_file = if (block.src_baseline.resolve(zcu)) |res| res[0] else null;
+         const owner_file = if (target_st.zir_index.resolveFull(ip)) |rf| rf.file else null;
+@@ -36536,7 +36610,7 @@
+         const fty: Type = .fromInterned(field_types[fi]);
+         if (update_struct.nameIndex(ip, fname) != null) {
+             const raw_val = try sema.structFieldVal(block, updates, fname, src, updates_ty);
+-            if (!block.unsafe_ctx and !block.is_typeof and sema.typeOf(raw_val).hasExposedRawPtr(zcu)) {
++            if (!block.unsafe_ctx and sema.typeOf(raw_val).hasExposedRawPtr(zcu)) {
+                 try sema.requireUnsafe(block, src, "updating a struct field with a raw pointer");
+             }
+             result_fields[fi] = try sema.coerce(block, fty, raw_val, src);
+@@ -36730,7 +36804,7 @@
+ }
+ 
+ fn gigRequireSafeContainerInit(sema: *Sema, block: *Block, src: LazySrcLoc, raw_ty: Type) CompileError!void {
+-    if (block.unsafe_ctx or block.is_typeof) return;
++    if (block.unsafe_ctx) return;
+     const zcu = sema.pt.zcu;
+     const ip = &zcu.intern_pool;
+     if (raw_ty.toIntern() == .none or raw_ty.isGenericPoison()) return;
+--- a/src/Zcu/PerThread.zig
++++ b/src/Zcu/PerThread.zig
+@@ -3619,6 +3619,7 @@
+         sema.gig_inst_src.clearRetainingCapacity();
+         sema.gig_deinit_fns.clearRetainingCapacity();
+         sema.gig_drop_projs.clearRetainingCapacity();
++        sema.gig_spill_allocs.clearRetainingCapacity();
+     }
+     return .{
+         .instructions = sema.air_instructions.slice(),
+--- a/lib/std/Io/Writer.gig
++++ b/lib/std/Io/Writer.gig
+@@ -349,13 +349,24 @@
+         ptr: ?[*]raw u8,
+         len: usize,
+         cap: usize,
++        /// True when `written` has handed out a view of the current block.
++        viewed: bool,
++        /// Blocks that were replaced while a view of them could be alive. A view borrows the `Allocating`,
++        /// so these blocks are kept until the `Allocating` ends.
++        retired: ?*raw Retired,
++    };
++
++    const Retired = struct {
++        next: ?*raw Retired,
++        ptr: [*]raw u8,
++        cap: usize,
+     };
+ 
+     pub fn init(allocator: Allocator) Allocator.Error!unique Allocating {
+         return unsafe blk: {
+             const raw_bytes = try allocator.vtable.allocBytes(allocator.ptr, @sizeOf(State), @alignOf(State));
+             const s: *raw State = @ptrCast(@alignCast(raw_bytes));
+-            s.* = .{ .allocator = allocator, .ptr = null, .len = 0, .cap = 0 };
++            s.* = .{ .allocator = allocator, .ptr = null, .len = 0, .cap = 0, .viewed = false, .retired = null };
+             break :blk .{ .state = s };
+         };
+     }
+@@ -373,10 +384,12 @@
+         };
+     }
+ 
+-    /// The bytes written so far. It is invalidated by the next write.
++    /// The bytes written so far. The slice stays valid as long as the `Allocating` lives. A later write does
++    /// not change these bytes; `clearRetainingCapacity` followed by a write may.
+     pub fn written(self: &Allocating) []u8 {
+         return unsafe blk: {
+             const p = self.state.ptr orelse break :blk &.{};
++            self.state.viewed = true;
+             const ro: [*]raw const u8 = p;
+             break :blk ro[0..self.state.len];
+         };
+@@ -413,6 +426,7 @@
+             if (s.ptr) |p| {
+                 if (s.cap > 0) s.allocator.vtable.freeBytes(s.allocator.ptr, p, s.cap);
+             }
++            freeRetired(s.allocator, s.retired);
+             const allocator = s.allocator;
+             const raw_bytes: [*]raw u8 = @ptrCast(s);
+             allocator.vtable.freeBytes(allocator.ptr, raw_bytes, @sizeOf(State));
+@@ -433,13 +447,40 @@
+         if (capacity <= s.cap) return;
+         const doubled = s.cap * 2;
+         const new_cap = if (doubled > capacity and doubled >= 64) doubled else if (capacity < 64) 64 else capacity;
+-        const raw_bytes = try s.allocator.vtable.allocBytes(s.allocator.ptr, new_cap, 1);
++        // A view of the old block may be alive. It borrows the `Allocating`, not the block, so the checker
++        // cannot stop this call. Keep the old block until the `Allocating` ends.
++        const node: ?*raw Retired = if (s.ptr != null and s.viewed) blk: {
++            const node_bytes = try s.allocator.vtable.allocBytes(s.allocator.ptr, @sizeOf(Retired), @alignOf(Retired));
++            break :blk @ptrCast(@alignCast(node_bytes));
++        } else null;
++        const raw_bytes = s.allocator.vtable.allocBytes(s.allocator.ptr, new_cap, 1) catch |err| {
++            if (node) |n| {
++                const node_bytes: [*]raw u8 = @ptrCast(n);
++                s.allocator.vtable.freeBytes(s.allocator.ptr, node_bytes, @sizeOf(Retired));
++            }
++            return err;
++        };
+         if (s.ptr) |old| {
+             copyRaw(raw_bytes, old, s.len, 0);
+-            s.allocator.vtable.freeBytes(s.allocator.ptr, old, s.cap);
++            if (node) |n| {
++                n.* = .{ .next = s.retired, .ptr = old, .cap = s.cap };
++                s.retired = n;
++            } else {
++                s.allocator.vtable.freeBytes(s.allocator.ptr, old, s.cap);
++            }
+         }
+         s.ptr = raw_bytes;
+         s.cap = new_cap;
++        s.viewed = false;
++    }
++
++    unsafe fn freeRetired(allocator: Allocator, first: ?*raw Retired) void {
++        const node = first orelse return;
++        const next = node.next;
++        allocator.vtable.freeBytes(allocator.ptr, node.ptr, node.cap);
++        const node_bytes: [*]raw u8 = @ptrCast(node);
++        allocator.vtable.freeBytes(allocator.ptr, node_bytes, @sizeOf(Retired));
++        tail return freeRetired(allocator, next);
+     }
+ 
+     unsafe fn copyRaw(dst: [*]raw u8, src: [*]raw u8, n: usize, i: usize) void {
+--- a/lib/std/lang.gig
++++ b/lib/std/lang.gig
+@@ -1545,7 +1545,12 @@
+         };
+     }
+ 
+-    pub fn dupe(self: Region, comptime T: type, items: []T) region(self) Error![]T {
++    pub fn dupe(self: Region, comptime T: type, items: []T) region(self, items.*) Error![]T {
++        comptime {
++            if (std.meta.isAffine(T)) {
++                @compileError("Region.dupe cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
++            }
++        }
+         return unsafe blk: {
+             const bytes = try bump(self, items.len * @sizeOf(T), @alignOf(T));
+             const dst: [*]raw T = @ptrCast(@alignCast(bytes));
+--- a/lib/std/mem.gig
++++ b/lib/std/mem.gig
+@@ -2199,8 +2199,8 @@
+         try std.testing.expectEqual(@as(usize, 5), indexOfSentinel(u16, 0, sentinel_ptr));
+         try std.testing.expectEqual(@as(usize, 5), len(sentinel_ptr));
+         try std.testing.expectEqualSlices(u16, &[_]u16{ 1, 2, 3, 4, 5 }, span(sentinel_ptr));
++        try std.testing.expect(@TypeOf(span(sentinel_ptr)) == [:0]u16);
+     }
+-    try std.testing.expect(@TypeOf(span(sentinel_ptr)) == [:0]u16);
+ }
+ 
+ test sliceTo {
+@@ -3027,7 +3027,7 @@
+     }
+ 
+     /// A new buffer with a copy of `m`. The caller owns it and gives it back with `free`.
+-    pub fn dupe(self: Allocator, comptime T: type, m: []T) region(self) Error!unique OwnedSlice(T) {
++    pub fn dupe(self: Allocator, comptime T: type, m: []T) region(self, m.*) Error!unique OwnedSlice(T) {
+         comptime {
+             if (std.meta.isAffine(T)) {
+                 @compileError("Allocator.dupe cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
+--- a/lib/std/meta.gig
++++ b/lib/std/meta.gig
+@@ -976,6 +976,37 @@
+     };
+ }
+ 
++/// Returns true if a value of type `T` can hold a borrow: a reference or a slice that is neither `*raw`
++/// nor `unique`, or a `Region` handle. It looks through raw and unique pointers, as the compiler does.
++pub fn containsBorrow(comptime T: type) bool {
++    return containsBorrowDepth(T, 0);
++}
++
++fn containsBorrowDepth(comptime T: type, comptime depth: usize) bool {
++    // A type that refers to itself: give the safe answer.
++    if (depth > 16) return true;
++    if (T == std.lang.Region) return true;
++    return switch (@typeInfo(T)) {
++        .pointer => |info| if (!info.attrs.is_raw and !info.attrs.is_unique)
++            true
++        else
++            containsBorrowDepth(info.child, depth + 1),
++        .optional => |info| containsBorrowDepth(info.child, depth + 1),
++        .error_union => |info| containsBorrowDepth(info.payload, depth + 1),
++        .array => |info| containsBorrowDepth(info.child, depth + 1),
++        .vector => |info| containsBorrowDepth(info.child, depth + 1),
++        .@"struct" => |info| typesContainBorrow(info.field_types, 0, depth + 1),
++        .@"union" => |info| typesContainBorrow(info.field_types, 0, depth + 1),
++        else => false,
++    };
++}
++
++fn typesContainBorrow(comptime types: []type, comptime i: usize, comptime depth: usize) bool {
++    if (i == types.len) return false;
++    if (containsBorrowDepth(types[i], depth)) return true;
++    return typesContainBorrow(types, i + 1, depth);
++}
++
+ fn typesContainAffine(comptime types: []type, comptime i: usize) bool {
+     if (i == types.len) return false;
+     if (isAffine(types[i])) return true;
+--- a/lib/std/sync.gig
++++ b/lib/std/sync.gig
+@@ -27,6 +27,13 @@
+         pub const SyncRequiresSend = unique T;
+         pub unsafe fn unsafeSync() void {}
+ 
++        comptime {
++            // `release` stores its argument through `&Self`, and no result carries the lifetime of what is stored.
++            if (std.meta.containsBorrow(T)) {
++                @compileError("Mutex(T): the protected type '" ++ @typeName(T) ++ "' must not contain borrows; store an owned value");
++            }
++        }
++
+         alloc: mem.Allocator,
+         cell: *raw Cell,
+         _alloc_marker: [0]&mem.Allocator.VTable = .{},
+@@ -38,7 +45,7 @@
+             value: unique T,
+         };
+ 
+-        pub fn init(allocator: mem.Allocator, initial: unique T) region(allocator) mem.Allocator.Error!unique Self {
++        pub fn init(allocator: mem.Allocator, initial: unique T) region(allocator, initial) mem.Allocator.Error!unique Self {
+             return unsafe blk: {
+                 const raw_bytes = try allocator.vtable.allocBytes(allocator.ptr, @sizeOf(Cell), @alignOf(Cell));
+                 const cell: *raw Cell = @ptrCast(@alignCast(raw_bytes));

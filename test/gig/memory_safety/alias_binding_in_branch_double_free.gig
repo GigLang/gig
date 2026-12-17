@@ -1,0 +1,39 @@
+// EXPECT-ERROR: so that the compiler can track it
+// The hole of `compile_errors/alias_binding_in_branch_destroys_value_twice.gig` with real memory: the buffer
+// is freed at the end of the inner block and a second time at the end of `drain`. The second free unmaps the
+// block that `drain` returns.
+const std = @import("std");
+
+const Buf = struct {
+    data: unique std.mem.OwnedSlice(u8),
+    pub fn deinit(self: unique Buf) void {
+        std.heap.page_allocator.free(u8, move self.data);
+    }
+};
+
+noinline fn makeBuf() !unique Buf {
+    return .{ .data = try std.heap.page_allocator.alloc(u8, 4096, 7) };
+}
+fn release(b: unique Buf) void {
+    _ = b;
+}
+
+noinline fn drain(c1: bool, c2: bool) !unique std.mem.OwnedSlice(u8) {
+    const a = try makeBuf();
+    if (c1) {
+        release(move a);
+    } else if (c2) {
+        const b = a;
+        _ = b;
+    }
+    return std.heap.page_allocator.alloc(u8, 4096, 0x55);
+}
+
+pub fn main() !void {
+    const other = try drain(false, true);
+    if (other.get(0) != 0x55 or other.get(4095) != 0x55) {
+        std.debug.writeStdout("MEMORY-UNSAFE: a live block changed\n");
+    }
+    std.heap.page_allocator.free(u8, move other);
+    std.debug.writeStdout("ok\n");
+}
