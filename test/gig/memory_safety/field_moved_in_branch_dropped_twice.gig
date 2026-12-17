@@ -1,0 +1,90 @@
+// EXPECT-STDOUT: if:D;/D;|else:D;/D;|switch:D;/D;|loop:D;/D;|nested:D;/D;|param:D;/D;|done
+// UNSAFE-MARKER: D;D;
+// A field that has a destructor is moved out of a `unique` struct on one path only. It must be destroyed
+// exactly once: by the function it was moved into, and not a second time when the struct's scope ends.
+// Every scenario runs twice, first on the path that moves the field and then on the path that keeps it.
+const std = @import("std");
+
+const P = struct {
+    id: u32,
+    pub fn deinit(self: unique P) void {
+        _ = self;
+        std.debug.writeStdout("D;");
+    }
+};
+const A = struct { x: unique P, tag: u32 };
+const N = struct { inner: A, tag: u32 };
+
+noinline fn makeA() A {
+    return .{ .x = .{ .id = 1 }, .tag = 0 };
+}
+noinline fn makeN() N {
+    return .{ .inner = makeA(), .tag = 0 };
+}
+fn take(p: unique P) void {
+    _ = p;
+}
+
+fn viaIf(c: bool) void {
+    const a = makeA();
+    if (c) take(move a.x);
+}
+fn viaElse(c: bool) void {
+    const a = makeA();
+    if (c) {
+        std.debug.writeStdout("");
+    } else {
+        take(move a.x);
+    }
+}
+fn viaSwitch(k: u8) void {
+    const a = makeA();
+    switch (k) {
+        0 => take(move a.x),
+        else => {},
+    }
+}
+fn viaLoop(k: usize) void {
+    const a = makeA();
+    for (0..2) |i| {
+        if (i == k) {
+            take(move a.x);
+            break;
+        }
+    }
+}
+fn viaNested(c: bool) void {
+    const n = makeN();
+    if (c) take(move n.inner.x);
+}
+fn viaParam(c: bool, a: unique A) void {
+    if (c) take(move a.x);
+}
+
+pub fn main() void {
+    std.debug.writeStdout("if:");
+    viaIf(true);
+    std.debug.writeStdout("/");
+    viaIf(false);
+    std.debug.writeStdout("|else:");
+    viaElse(false);
+    std.debug.writeStdout("/");
+    viaElse(true);
+    std.debug.writeStdout("|switch:");
+    viaSwitch(0);
+    std.debug.writeStdout("/");
+    viaSwitch(1);
+    std.debug.writeStdout("|loop:");
+    viaLoop(1);
+    std.debug.writeStdout("/");
+    viaLoop(7);
+    std.debug.writeStdout("|nested:");
+    viaNested(true);
+    std.debug.writeStdout("/");
+    viaNested(false);
+    std.debug.writeStdout("|param:");
+    viaParam(true, makeA());
+    std.debug.writeStdout("/");
+    viaParam(false, makeA());
+    std.debug.writeStdout("|done\n");
+}

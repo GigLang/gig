@@ -1,23 +1,27 @@
-# Gig memory-safety conformance review and implementation plan
+# Gig memory-safety conformance review
 
-17 December 2026 · Revision `5c57e4bd` with the stricter test expectations in this review
+17 December 2026 · Linux x86_64
+
+Gig revision `704f13e011bda4988f834a2ea285bee06327e73c` plus the runtime-safety
+reporting fix and acceptance test described below. The Zig revision in the filename
+identifies [Gig's upstream Zig 0.17.1 snapshot](../../PLAN.md),
+`be248cc1fdc3cc654f9ec8ba68514bcb93b204fe`. The host compiler reported Zig 0.17.1.
 
 ## TL;DR
 
-**Gig passed the tested memory-safety requirements on Linux x86_64. Its public safety-reporting API failed.**
-All 390 project fixtures passed, including the regression cases for all 32 items in the
-[16 December report](2026-12-16-memory-safety.md). ReleaseFast and ReleaseSmall performed the
-tested bounds checks even though `std.lang.Optimize.runtimeSafety()` reported checks off.
-That discrepancy fails a separate API acceptance test. The results establish the behavior of
-these programs on the tested targets. They cannot establish safety for every possible program
-or thread interleaving.
+**Gig passed all tested memory-safety requirements on Linux x86_64, including its public
+runtime-safety API.** All 391 project fixtures passed, including the regressions for all
+32 items in the [16 December report](2026-12-16-memory-safety.md).
+`std.lang.Optimize.runtimeSafety()` now reports the compiler's default correctly in all
+four optimization modes. This conformance review found no additional memory-safety
+issues in the programs and thread schedules it tested.
 
 ## Verification results
 
 The [runner](../../test/gig/runner.zig) previously accepted any build failure or any normal
 exit without a failure marker in `memory_safety/`. Each of its 47 fixtures now requires
-one explicit outcome. The original project suite and the stricter suite both reported 390
-passes. Only the stricter results count as evidence below.
+one explicit outcome. The regular suite also includes the
+[optimization-mode acceptance test](../../test/gig/behavior/optimize_runtime_safety.gig).
 
 | Required outcome | Passed | What the runner verified |
 |---|---:|---|
@@ -106,40 +110,34 @@ by-value `if`, `while` and `switch` payloads. `emitGigDropImpl` in Sema and
 The new loop test concerns a binding created **inside** the body. It makes no claim about
 ownership of a `for` element capture. A `catch` capture binds an error.
 
-## Remaining fix for the public safety policy
+## Runtime safety across optimization modes
 
-**Observed discrepancy.** [`Optimize.runtimeSafety()`](../../lib/std/lang.gig) returned
-`true` for `.debug` and `.safe`, and `false` for `.fast` and `.small`. Its enum comments
-also describe checks as disabled in the last two modes. In [Sema](../../src/Sema.zig),
+The previous revision failed the public reporting requirement. It passed 390 fixtures
+while the separate acceptance test failed because `.fast` and `.small` reported checks off.
+The corrected [`Optimize.runtimeSafety()`](../../lib/std/lang.gig) returns `true` for
+every mode. The compiler's existing enforcement is unchanged. In [Sema](../../src/Sema.zig),
 `Block.wantSafety` for ordinary runtime code and `Block.wantSafeTypes` default to
 `block.want_safety orelse true`. `zirSetRuntimeSafety` requires `unsafe` to disable checks.
-The release-mode runtime tests above exercised the actual check. As a separate check,
-the C back end emitted a length comparison and an `outOfBounds` branch before a dynamic
-slice read in all four modes. A noinline function reading indices 0 and 1 of `"xy"`
-returned the expected bytes in each C executable.
+The method reports the mode default, which is independent of a local override.
 
-1. Keep the compiler's default enabled in every mode. Keep the existing enum tags, aliases
-   and method signature. Make the public method report that default for all four tags and
-   update the comments in `lib/std/lang.gig`. Define it as a query about the **default**,
-   since an optimization mode cannot tell a caller the local setting in an `unsafe` block.
-2. Correct the stale build-mode comment on `Block.want_safety` in `src/Sema.zig`. Preserve
-   explicit local settings and the distinction between runtime code and compile-time evaluation.
-   Keep this policy independent of the host Zig compiler's own optimization mode.
-3. Move the [standalone acceptance test](optimize_runtime_safety.gig) into
-   `test/gig/behavior/` with the implementation. It reports all four values and fails
-   with `TestUnexpectedResult` on this revision. It lives beside this proposal so the
-   expected failure is separate from the 390 project fixtures. Building the test in
-   each mode reproduced the same two incorrect answers.
+The acceptance test enumerates every tag of `std.lang.Optimize`. It failed with
+`TestUnexpectedResult` before the fix and passed in the regular suite afterward.
+It also passed when compiled separately in each of Debug, ReleaseSafe, ReleaseFast and
+ReleaseSmall. The shared `-O` help for `build-exe`, `build-obj`, `build-lib`, `test` and
+`run` now states the same default.
+
+The ReleaseFast and ReleaseSmall runtime regressions in item 1 checked execution
+independently of the API. The `disable_runtime_safety` fixture also verified the compiler
+diagnostic for an unauthorized override. In the earlier C back-end check, all four modes
+emitted a length comparison and an `outOfBounds` branch before a dynamic slice read.
+
+To reproduce the separate four-mode run, build Gig as described below, then run the loop.
 
 ```sh
 for mode in Debug ReleaseSafe ReleaseFast ReleaseSmall; do
-  ./zig-out/bin/gig test -O"$mode" --zig-lib-dir ./lib doc/audit/optimize_runtime_safety.gig
+  ./zig-out/bin/gig test -O"$mode" --zig-lib-dir ./lib test/gig/behavior/optimize_runtime_safety.gig || exit 1
 done
 ```
-
-The change is complete when the query agrees in all four modes, `disable_runtime_safety`
-still produces its specific diagnostic and the multi-mode examples below retain their
-observable behavior. This fixes the public contract independently of any code generation work.
 
 ## Reproducing the conformance run
 
@@ -147,14 +145,21 @@ Host Zig 0.17.1, Gig 0.1.0-dev, Linux x86_64, GCC 15.2.0. Run from the repositor
 
 ```sh
 zig build -Dno-lib
+zig build test -Dno-lib
 zig test test/gig/runner.zig
 zig build test-gig -Dno-lib
+./zig-out/bin/gig test --zig-lib-dir ./lib lib/std/std.gig
 ```
 
-All three runner unit tests passed. The 390 fixtures comprise 28 behavior, 170 compile-error,
+All 27 compiler unit tests and all three runner unit tests passed. The compiler formatting
+check also passed. The 391 Gig fixtures comprise 29 behavior, 170 compile-error,
 39 concurrency, 5 region, 2 tail-call, 47 memory-safety, 90 standard-library, 1 formatter and
 8 compatibility cases. Each fixture counts once even when it contains several test blocks or
 runs on multiple back ends.
+
+The unfiltered standard-library run also passed. Its four allocator diagnostics are
+expected output from the [DebugAllocator tests](../../lib/std/heap/debug_allocator.gig)
+for a leak, a double free, an invalid address and a size mismatch.
 
 Thirteen fixtures marked `// ALSO: release` ran in Debug, ReleaseSafe, ReleaseFast and
 ReleaseSmall. They cover conditional and composite cleanup, ownership transfer, region

@@ -406,7 +406,8 @@ pub const Block = struct {
     /// pop the error trace upon block exit.
     error_return_trace_index: Air.Inst.Ref = .none,
 
-    /// when null, it is determined by the owner modules build mode, changed by @setRuntimeSafety
+    /// A null override enables runtime checks in every Gig optimization mode.
+    /// Disabling them with @setRuntimeSafety(false) requires an unsafe context.
     want_safety: ?bool = null,
 
     /// True inside `unsafe { ... }` blocks or `unsafe fn` bodies.

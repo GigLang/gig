@@ -23,6 +23,7 @@ This note is a short orientation. [README.md](../README.md) says what is impleme
 | Concurrency | `std.Io` plus whatever you build | `scope { spawn f(x); join t }`: no task outlives its scope |
 | Loops with state | `var` and `while` | `tail return f(...)`, guaranteed to use O(1) stack |
 | Unsafe operations | allowed everywhere | gated behind `unsafe { }` or `unsafe fn` |
+| Runtime safety checks | on by default in `debug` and `safe` | on by default in all four modes |
 
 The sections below take the main differences one at a time.
 
@@ -91,6 +92,10 @@ C back end.
 Raw pointers, inline `asm`, pointer casts, `@ptrFromInt`/`@intFromPtr`, non-POD `@bitCast`, `undefined`,
 untagged unions, `@export`/`@extern` and calls to `unsafe fn` are only allowed inside `unsafe { }` or an
 `unsafe fn`. The runtime itself (fibers, threads, the region arena) is written in Gig with `unsafe` blocks.
+
+`std.lang.Optimize.runtimeSafety()` reports the default for an optimization mode. It returns `true`
+for `.debug`, `.safe`, `.fast` and `.small`. A local `@setRuntimeSafety(false)` requires an `unsafe`
+context and leaves the reported default unchanged.
 
 ### Smaller syntax changes
 
@@ -173,7 +178,7 @@ On the native back ends a tail call to another function is rejected with a diagn
 `zig build test-gig -Dno-lib` runs `test/gig/runner.zig` over `.gig` files in `behavior`, `compile_errors`,
 `concurrency`, `regions`, `tailcalls`, `stdlib`, `memory_safety`, `fmt` and `zero_zig_compat`. A native behavior
 test fails if the AIR verifier reports errors. `// ALSO: release` repeats its runtime checks in ReleaseSafe,
-ReleaseFast and ReleaseSmall. See the [memory-safety review](audit/astra6.3ultra-memory_safety-2026.12.17.md) for how to
+ReleaseFast and ReleaseSmall. See the [memory-safety review](audit/astra6.3ultra-memory_safety-2026.12.17-zig-be248cc1-gig-704f13e0.md) for how to
 interpret the different test outcomes.
 
 ## 3. What is not there yet

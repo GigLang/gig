@@ -17,7 +17,7 @@ It's early. The compiler is still written in Zig.
 
 **Gig** is a native, memory-safe systems programming language with **no garbage collector, no virtual machine, no mandatory scheduler, no mutable variables (`var`), and no mutable borrows (`mut`/`&mut`)**.
 
-Gig's memory-safety and data-race guarantees apply to safe code. The compiler checks ownership and borrowing statically. Some checks, including dynamic bounds and allocator identity, happen at runtime. Safe callers also depend on the compiler, back ends and the implementations of `unsafe` operations, including those inside the standard library.
+Gig's memory-safety and data-race guarantees apply to safe code. The compiler checks ownership and borrowing statically. Some checks, including dynamic bounds and allocator identity, happen at runtime. All four optimization modes enable runtime safety checks by default. Safe callers also depend on the compiler, back ends and the implementations of `unsafe` operations, including those inside the standard library.
 
 - **Zero Mutable Variables:** Every binding is immutable (`const` only). `var`, compound assignments (`+=`, `-=`, etc.), and `&mut` do not exist.
 - **Pure Affine Uniqueness (`unique T` & `move`):** Uniquely owned values transfer ownership by `move` (use-after-move is a compile error). Functional updates (`with(move s, .{ .field = v })` and consume-and-return APIs) consume the old value and produce the new one; reusing the old storage in place is future work.
@@ -32,7 +32,7 @@ Gig's memory-safety and data-race guarantees apply to safe code. The compiler ch
 
 Gig is early. The stage-0 compiler is written in Zig and is built by a host Zig 0.17.1 toolchain; `build.zig`, `build.zig.zon`, `src/` and the test harness `test/gig/runner.zig` are the only Zig files in the repository, and they stay until self-hosting (PLAN.md, Phase 9).
 
-A first implementation pass of PLAN.md Phases 0-8 is in place. Run the end-to-end cases in `test/gig/` with `zig build test-gig -Dno-lib`. See the [roadmap](PLAN.md), [language overview](doc/gig-vs-zig.md) and [memory-safety conformance review](doc/audit/astra6.3ultra-memory_safety-2026.12.17.md) for the guarantees tested and the limits of that evidence.
+A first implementation pass of PLAN.md Phases 0-8 is in place. Run the end-to-end cases in `test/gig/` with `zig build test-gig -Dno-lib`. See the [roadmap](PLAN.md), [language overview](doc/gig-vs-zig.md) and [memory-safety conformance review](doc/audit/astra6.3ultra-memory_safety-2026.12.17-zig-be248cc1-gig-704f13e0.md) for the guarantees tested and the limits of that evidence.
 
 - `with(move s, .{ ... })` rebuilds the struct field by field. Guaranteed in-place storage reuse, stack elimination of implicit regions and the zero-copy IR tests of Phase 6 are future work. Named regions are a chunked arena (`std.lang.Region`) whose first chunk lives in the caller's stack frame.
 - Values are dropped when their binding's scope ends (`pub fn deinit(self: unique T) void`) and `pub const must_consume = true;` types must be consumed. Conditional moves use runtime drop flags. The compiler also schedules cleanup for owned `if`, `while` and `switch` payloads and recursively drops owned fields of aggregates without their own destructor.

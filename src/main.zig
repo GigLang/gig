@@ -587,11 +587,11 @@ const compile_usage =
     \\Per-Module Compile Options:
     \\  --dep [[import=]name]     Add an entry to the next module's import table
     \\  -target [name]            <arch><sub>-<os>-<abi> see the targets command
-    \\  -O [mode]                 Choose what to optimize for
+    \\  -O [mode]                 All modes enable runtime safety checks by default
     \\    debug (default)         Prioritize bug detection, accurate debug info, compilation speed
-    \\    fast                    Prioritize runtime performance. Safety checks off.
-    \\    safe                    Enable both safety checks and machine code optimizations
-    \\    small                   Prioritize small binary size. Safety checks off.
+    \\    fast                    Prioritize runtime performance
+    \\    safe                    Enable machine code optimizations
+    \\    small                   Prioritize small binary size
     \\  -ofmt=[fmt]               Override target object format
     \\    elf                     Executable and Linking Format
     \\    c                       C source code

@@ -1,0 +1,36 @@
+// EXPECT-STDOUT: ok
+// The same hole with real memory. `drain` frees the buffer of `h.buf` on one path. If the buffer is
+// destroyed again when `h` goes out of scope, the second free unmaps the block that `drain` returns.
+const std = @import("std");
+
+const Buf = struct {
+    data: unique std.mem.OwnedSlice(u8),
+    pub fn deinit(self: unique Buf) void {
+        std.heap.page_allocator.free(u8, move self.data);
+    }
+};
+const Holder = struct { buf: unique Buf, tag: u32 };
+
+noinline fn makeHolder() !Holder {
+    return .{ .buf = .{ .data = try std.heap.page_allocator.alloc(u8, 4096, 7) }, .tag = 0 };
+}
+
+fn release(b: unique Buf) void {
+    _ = b;
+}
+
+noinline fn drain(early: bool) !unique std.mem.OwnedSlice(u8) {
+    const h = try makeHolder();
+    if (early) release(move h.buf);
+    // The pages of `h.buf` are free again, so this block takes their place.
+    return std.heap.page_allocator.alloc(u8, 4096, 0x55);
+}
+
+pub fn main() !void {
+    const other = try drain(true);
+    if (other.get(0) != 0x55 or other.get(4095) != 0x55) {
+        std.debug.writeStdout("MEMORY-UNSAFE: a live block changed\n");
+    }
+    std.heap.page_allocator.free(u8, move other);
+    std.debug.writeStdout("ok\n");
+}
