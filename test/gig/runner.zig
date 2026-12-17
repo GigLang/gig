@@ -631,6 +631,15 @@ fn runCBackendPass(
     full_path: []const u8,
     source: []const u8,
 ) !bool {
+    _ = std.process.run(arena, io, .{
+        .argv = &.{ "cc", "-v" },
+        .stdout_limit = .limited(64 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    }) catch {
+        std.debug.print("SKIP [c-backend] {s}: no C compiler (`cc`) available\n", .{rel_path});
+        return true;
+    };
+
     const sanitized = try arena.dupe(u8, rel_path);
     mem.replaceScalar(u8, sanitized, '/', '_');
     const c_path = try std.fmt.allocPrint(arena, "{s}/{s}.c", .{ tmp_dir_path, sanitized });
@@ -638,7 +647,7 @@ fn runCBackendPass(
     const emit_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{c_path});
 
     const gen = try std.process.run(arena, io, .{
-        .argv = &.{ gig_exe, "build-exe", "-ofmt=c", "--zig-lib-dir", lib_dir, emit_flag, full_path },
+        .argv = &.{ gig_exe, "build-exe", "-lc", "-ofmt=c", "--zig-lib-dir", lib_dir, emit_flag, full_path },
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     });
@@ -646,9 +655,13 @@ fn runCBackendPass(
         std.debug.print("FAIL [c-backend] {s}: generating C failed:\n{s}\n", .{ rel_path, gen.stderr });
         return false;
     }
+    if (mem.indexOf(u8, gen.stderr, "air_verify") != null) {
+        std.debug.print("FAIL [c-backend] {s}: the AIR verifier reported errors:\n{s}\n", .{ rel_path, gen.stderr });
+        return false;
+    }
     const include_flag = try std.fmt.allocPrint(arena, "-I{s}", .{lib_dir});
     const cc = std.process.run(arena, io, .{
-        .argv = &.{ "cc", "-w", "-O2", include_flag, "-nostartfiles", "-static", "-fno-stack-protector", "-fno-strict-aliasing", "-o", bin_path, c_path },
+        .argv = &.{ "cc", "-w", "-O2", include_flag, "-pthread", "-fno-strict-aliasing", "-o", bin_path, c_path },
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     }) catch {
@@ -665,7 +678,9 @@ fn runCBackendPass(
         .stderr_limit = .limited(1024 * 1024),
     });
     if (!termIsZero(exec.term)) {
-        std.debug.print("FAIL [c-backend] {s}: exited with {any}\nstdout:\n{s}\n", .{ rel_path, exec.term, exec.stdout });
+        std.debug.print("FAIL [c-backend] {s}: exited with {any}\nstdout:\n{s}\nstderr:\n{s}\n", .{
+            rel_path, exec.term, exec.stdout, exec.stderr,
+        });
         return false;
     }
     var lines = mem.splitScalar(u8, source, '\n');
