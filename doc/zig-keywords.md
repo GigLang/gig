@@ -156,7 +156,7 @@ pub [unsafe] [extern ["lib"] | export | inline | noinline] [unsafe] fn <ident>(.
 - **Special `pub` Protocol Declarations in Gig:** Several language features inspect `pub` declarations on types:
   - `pub fn deinit(self: unique Self) void`: Recognized by `Sema` as the automatic scope-exit destructor for `unique Self`.
   - `pub const must_consume = true;`: Marks `unique Self` as a linear type that cannot be implicitly dropped.
-  - `pub const is_sync = true;` / `pub const is_thread_safe = true;`: Allows `&Self` borrows to be captured across `spawn` tasks.
+  - `pub unsafe fn unsafeSync() void` / `pub unsafe fn unsafeSend() void`: Audited declarations that let `&Self` borrows (`Sync`) or owned values with raw pointers (`Send`) be captured across `spawn` tasks (see [`spawn`](gig-keywords.md#42-spawn)). A marker constant such as `pub const is_sync = true;` has no effect.
   - `pub fn main(...)`: Entry point discovered by `lib/std/start.gig`.
 
 #### Translation into C Code
@@ -201,6 +201,7 @@ pub [unsafe] [extern ["lib"] | export | inline | noinline] [unsafe] fn <ident>(.
 - **Generic Functions:** Any `fn` with a `comptime` parameter, an `anytype` parameter, or a `comptime`-only parameter/return type (such as `type`) is monomorphized per distinct compile-time argument tuple in `Sema` (`ip.getFuncInstance`), remapping `region(...)` parameter indices onto the surviving runtime parameters.
 - **Safety & Lifetime Integration:**
   - `unsafe fn` requires `unsafe` at call/`spawn` sites; safe `&fn` coerces to `&unsafe fn`, never the reverse.
+  - A `region(...)` clause is part of the function's type and of a pointer to the function (`&f`, `&@TypeOf(f)`). When the return type can hold a borrow, a function coerces to a pointer type that carries a clause only if its own clause lists no more; a pointer type without a clause accepts every function, and calls through it are checked conservatively. A clause written in a function **type** expression (form 2 above) is parsed but not recorded (see [`region`](gig-keywords.md#31-region)).
   - Unmoved affine parameters (such as `b: unique Buf`) are automatically dropped at the end of the callee body (or trigger a compile error if `must_consume`).
 
 #### Translation into C Code
@@ -284,8 +285,9 @@ Container type expression (`expectContainerDeclAuto` in `src/frontend/Parse.zig`
 - **No In-Place Field Mutation:** Because bindings and safe references (`&S`) are immutable, `s.field = v` is illegal in safe Gig. Functional updates on `unique S` use `with(move s, .{ .field = v })` (`Sema.zirGigUniqueUpdate`), and `extern`/`raw` struct memory can be mutated through `*raw S` inside `unsafe`.
 - **Destructors, Linear Obligations & Partial Moves (`src/Gig/Check.zig`):**
   - If `S` defines `pub fn deinit(self: unique S) void`, `unique S` runs `S.deinit` automatically when going out of scope. Moving an individual field out of a struct that defines `deinit` is rejected (`"cannot move a field out ... it has a destructor ('deinit') that needs the whole value"`).
-  - If `S` has **no** `deinit`, individual `unique` fields *can* be moved out (`const f = move s.field;`), transitioning `s` to partially moved; disjoint sibling fields remain usable and any remaining unmoved owned fields are dropped individually at scope exit.
+  - If `S` has **no** `deinit`, individual `unique` fields *can* be moved out (`const f = move s.field;`), transitioning `s` to partially moved; disjoint sibling fields remain usable and any remaining unmoved owned fields are dropped individually at scope exit. A field that is moved on some paths only gets its own drop flag.
   - If `S` (or a field) sets `pub const must_consume = true;`, `unique S` must be explicitly consumed as a whole on every path.
+  - An owned struct must have a size at run time: a value of type `unique S` where `S` has no fields, or only zero-bit fields, is rejected, because the compiler knows such a value completely and cannot track its owner (give a token type one field, e.g. `pad: u8 = 0`). For the same reason a struct or a tuple type cannot hold an owned value together with compile-time-only data such as a `type` field; a value of it is rejected in run-time code. A `comptime` field cannot have an owned type. A default value of an owned field is evaluated once at compile time; each literal that uses it gets its own copy and owns it.
 - **Layout Modes:**
   - Plain `struct`: compiler-chosen field order and padding; zero-bit (`comptime` / `void`) fields take 0 bytes at runtime.
   - `extern struct`: C ABI field order and alignment (`extern` structs cannot be tuples or contain `comptime` fields).
@@ -512,10 +514,10 @@ if (<ErrorUnionExpr>) |[*]<ident>| <ThenBody> else |<err_ident>| <ElseBody>
 
 - **Strict Condition Types:** `<BoolExpr>` must have type `bool` (no C-style integer/pointer truthiness). When a payload `|v|` is written, the condition must be an optional `?T` or error union `E!T` (and an error union with `if` **must** have an `else` branch handling or propagating the error).
 - **Ownership, Borrows & Drop Flags Across Branches (`src/Gig/Check.zig`):**
-  - **Value capture (`|v|`):** If `x` has type `?unique T` or `!unique T`, `if (move x) |v|` moves the payload into `v` and schedules `captureDropScope` so `v` is automatically dropped at the end of `<ThenBody>` (or fails compilation if `T` is `must_consume` and `v` goes unconsumed).
+  - **Value capture (`|v|`):** If `x` has type `?unique T` or `!unique T`, `if (move x) |v|` moves the payload into `v` and schedules `captureDropScope` so `v` is automatically dropped at the end of `<ThenBody>` (or fails compilation if `T` is `must_consume` and `v` goes unconsumed). Without `move`, `v` is a second name for the payload, which is then destroyed at the end of `<ThenBody>`: that is accepted when the `if` stands directly in the block that declares `x` and the payload is a single owned value, and rejected when the `if` itself runs on some paths only or inside a loop, or when the payload is a struct with owned fields (see [`move`](gig-keywords.md#12-move)).
   - **Pointer/borrow capture (`|*v|`):** Borrows the payload in place (`&T` on safe values, `*raw T` when unwrapping through a mutable raw pointer inside `unsafe`, or `&frozen T` on `frozen` optionals via `Sema.analyzeOptionalPayloadPtr`). `|*_|` is rejected (`"pointer modifier invalid on discard"`).
   - **Null / Error State Refinement (`Check.markEmpty`):** When branching on `if (x) |...|` where `x` holds an optional or error union of an affine type, `Check.zig` refines `x`'s state to `.empty` on the null/error branch so its destructor is elided on that path.
-  - **Conditional Moves (`PlaceState.join`):** If an outer `unique` binding with `deinit` is moved in `<ThenBody>` but not `<ElseBody>`, `Check.zig` joins its state to `maybe_moved` and allocates a runtime `bool` drop flag; if it is `must_consume`, asymmetric consumption across branches is a hard compile error.
+  - **Conditional Moves (`PlaceState.join`):** If an outer `unique` binding with `deinit` is moved in `<ThenBody>` but not `<ElseBody>`, `Check.zig` joins its state to `maybe_moved` and allocates a runtime `bool` drop flag (one for each place that is dropped on its own, so a partly moved struct has one per owned field); if it is `must_consume`, asymmetric consumption across branches is a hard compile error.
 - **Comptime Fold:** If the condition is `comptime`-known, `Sema` analyzes **only** the taken branch (enabling platform/type-specific branches in generic code).
 
 #### Translation into C Code
@@ -591,10 +593,10 @@ where `<ItemOrRange>` is a `comptime` value expression or inclusive range `<LoEx
 
 - **Exhaustiveness:** Every possible value of `<TargetExpr>` (integers, `bool`, enums, tagged unions, error sets, types at `comptime`) must be handled exactly once; missing or duplicate cases fail compilation.
 - **Tagged Union & Error Unwrapping:**
-  - Switching on a `union(enum)` unwraps the active variant's payload via `|v|` (moving `unique` payloads with automatic prong-end drop via `captureDropScope`) or `|*v|` (borrowing as `&FieldT`, or `*raw FieldT` through a mutable raw pointer in `unsafe`). Optional second capture `|v, tag|` binds the active enum tag, and `inline` on a prong unrolls that prong per matched tag so `tag` and `@FieldType` are `comptime`-known!
+  - Switching on a `union(enum)` unwraps the active variant's payload via `|v|` (moving `unique` payloads with automatic prong-end drop via `captureDropScope`) or `|*v|` (borrowing as `&FieldT`, or `*raw FieldT` through a mutable raw pointer in `unsafe`). Optional second capture `|v, tag|` binds the active enum tag, and `inline` on a prong unrolls that prong per matched tag so `tag` and `@FieldType` are `comptime`-known! When only some prongs capture an owned payload, write `switch (move u)`: with a plain `switch (u)` the payload is destroyed in those prongs while `u` is still alive after the others, which is rejected.
   - `expr catch |err| switch (err) { ... }` is specially fused in `AstGen.zig:955` into an error-handling switch (`_ =>` is disallowed when switching on errors; use `else =>`).
-- **Labeled State-Machine `switch` (`lbl: switch`):** Combining `<label>: switch (init_state) { ... }` with `continue :lbl next_state` inside prongs creates a zero-overhead finite state machine without needing mutable `var` state!
-- **Ownership Join (`src/Gig/Check.zig`):** `Check.zig` clones `PathState` into every `switch_br` prong and joins all non-diverging prongs (`joinArm`), synthesizing conditional drop flags if an affine local is moved in some prongs and kept in others.
+- **Labeled State-Machine `switch` (`lbl: switch`):** Combining `<label>: switch (init_state) { ... }` with `continue :lbl next_state` inside prongs creates a zero-overhead finite state machine without needing mutable `var` state! The operand of `continue :lbl` must not hold a reference to a variable declared in the prong that it leaves; it is checked like the operand of `break`.
+- **Ownership Join (`src/Gig/Check.zig`):** `Check.zig` clones `PathState` into every `switch_br` prong and joins all non-diverging prongs (`joinArm`), synthesizing conditional drop flags if an affine local is moved in some prongs and kept in others. Each prong is a scope of its own for the escape check.
 
 #### Translation into C Code
 
@@ -763,7 +765,7 @@ continue :<switch_label> <Expr>
 #### Semantics
 
 - **In `while` / `for` Loops:** Runs all normal `defer`, `gig_scope_end`, `gig_region_end`, and `gig_drop` cleanups registered *inside* the loop body up to the target loop boundary, advances the hidden `for` index (if `for`), and starts the next iteration.
-- **In Labeled `switch` (`lbl: switch`):** Evaluates `<Expr>` coerced to the switch operand's type, cleans up any resources local to the current switch prong, and re-dispatches the switch on the new value.
+- **In Labeled `switch` (`lbl: switch`):** Evaluates `<Expr>` coerced to the switch operand's type, cleans up any resources local to the current switch prong, and re-dispatches the switch on the new value. `<Expr>` must not hold a reference to a variable of the current prong (*"reference to local stack allocation escapes its enclosing scope"*): that variable ends with the prong.
 
 #### Translation into C Code
 
@@ -1001,6 +1003,7 @@ comptime <TypeExpr>
   - **Runtime-only Gig constructs banned at `comptime` (`src/Sema.zig:36698-36947`):** `region` blocks (`"lexical arenas and cannot be evaluated at comptime"`), `scope` blocks, `spawn`, and `join` are strictly runtime constructs and fail compilation if evaluated at `comptime`.
   - **Pure functional `comptime` tables:** Because Gig has no `var` locals even at `comptime` (and raw-pointer `unsafe` helpers like `std.mem.arrayGenerate` are runtime-only), compile-time lookup tables in Gig are constructed via pure recursion and array concatenation (`++`) or `with(...)`.
   - **`move` and `freeze` at `comptime`:** Treated as pure value-level operations in `Sema` when folded at compile time.
+  - **Owned values and `comptime` positions:** A `comptime` parameter cannot take a value of an owned type and a `comptime` field cannot have one (each read would be another owner of the same value). Inside a `comptime` block owned values are used freely; a value that leaves it into run-time code gets exactly one owner there, and it cannot be read out of compile-time memory through a pointer or a slice, also not by a capture by value of a `switch` (see [`unique`](gig-keywords.md#11-unique)). A `comptime` parameter must be one of the first 32 parameters.
 
 #### Translation into C Code
 

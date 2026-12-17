@@ -325,13 +325,35 @@ const Lowerer = struct {
                 .gig_move => {
                     const op = l.remapRef(data.ty_op.operand);
                     try l.forward_map.put(l.gpa, inst, op);
-                    if (l.flags.moves.get(inst)) |flag_index| {
+                    if (l.flags.moves.get(inst)) |flag_list| {
                         // This move hands a flagged value on: the marker's slot becomes `flag = true`
-                        // (the value itself keeps flowing through `forward_map`).
-                        l.sema.air_instructions.set(@backingInt(inst), .{
-                            .tag = .store,
-                            .data = .{ .bin_op = .{ .lhs = l.flag_allocs[flag_index].toRef(), .rhs = .bool_true } },
-                        });
+                        // (the value itself keeps flowing through `forward_map`). A move of a whole value
+                        // sets the flag of each of its flagged fields: the slot becomes a block of stores.
+                        if (flag_list.items.len == 1) {
+                            l.sema.air_instructions.set(@backingInt(inst), .{
+                                .tag = .store,
+                                .data = .{ .bin_op = .{ .lhs = l.flag_allocs[flag_list.items[0]].toRef(), .rhs = .bool_true } },
+                            });
+                        } else {
+                            var stores: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                            defer stores.deinit(l.gpa);
+                            for (flag_list.items) |flag_index| {
+                                const st = try l.appendAirInst(.{
+                                    .tag = .store,
+                                    .data = .{ .bin_op = .{ .lhs = l.flag_allocs[flag_index].toRef(), .rhs = .bool_true } },
+                                });
+                                try stores.append(l.gpa, st);
+                            }
+                            const end_br = try l.appendAirInst(.{ .tag = .br, .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } } });
+                            try stores.append(l.gpa, end_br);
+                            try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Block).@"struct".field_names.len + stores.items.len);
+                            const blk_payload = l.sema.addExtraAssumeCapacity(Air.Block{ .body_len = @intCast(stores.items.len) });
+                            for (stores.items) |si| l.sema.air_extra.appendAssumeCapacity(@backingInt(si));
+                            l.sema.air_instructions.set(@backingInt(inst), .{
+                                .tag = .block,
+                                .data = .{ .ty_pl = .{ .ty = .void, .payload = blk_payload } },
+                            });
+                        }
                         kept.appendAssumeCapacity(inst);
                     }
                 },

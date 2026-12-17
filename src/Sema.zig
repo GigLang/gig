@@ -153,6 +153,9 @@ gig_inst_src: std.AutoHashMapUnmanaged(Air.Inst.Index, LazySrcLoc) = .empty,
 gig_deinit_fns: std.AutoHashMapUnmanaged(InternPool.Index, Air.Inst.Ref) = .empty,
 /// Compiler-synthesized `struct_field_ptr` instructions emitted solely for implicit per-field drops.
 gig_drop_projs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+/// `alloc` instructions that only exist to take the address of a value (`&value`, a method call on a value).
+/// The safety checker treats such a slot as another name of the value; a store into any other slot moves.
+gig_spill_allocs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 /// True while the `gig_drop` markers of a `tail return` are being analyzed (see `Zir.Inst.Extended.gig_tail_drops`).
 gig_in_tail_drops: bool = false,
 
@@ -1006,6 +1009,7 @@ pub fn deinit(sema: *Sema) void {
     sema.gig_inst_src.deinit(gpa);
     sema.gig_deinit_fns.deinit(gpa);
     sema.gig_drop_projs.deinit(gpa);
+    sema.gig_spill_allocs.deinit(gpa);
     sema.air_instructions.deinit(gpa);
     sema.air_extra.deinit(gpa);
     sema.inst_map.deinit(gpa);
@@ -2017,7 +2021,7 @@ fn analyzeBodyInner(
             .runtime => {},
         };
 
-        map.putAssumeCapacity(inst, air_ref);
+        map.putAssumeCapacity(inst, if (is_inferred_alloc) air_ref else try sema.gigOwnComptimeValue(block, inst, air_ref));
         i += 1;
     }
 }
@@ -3405,7 +3409,9 @@ fn zirAllocExtended(
 
     if (small.has_type) {
         try sema.ensureLayoutResolved(var_ty, var_src, if (small.is_const) .constant else .variable);
-        if (block.isComptime() or small.is_comptime or var_ty.comptimeOnly(zcu)) {
+        // Gig: an owned `const` with a `comptime` initializer gets a run-time slot (see `zirAllocComptime`).
+        const gig_owned_const = small.is_const and !block.isComptime() and !block.is_typeof and var_ty.isAffine(zcu);
+        if (block.isComptime() or (small.is_comptime and !gig_owned_const) or var_ty.comptimeOnly(zcu)) {
             return sema.analyzeComptimeAlloc(block, var_src, var_ty, alignment);
         }
         if (!small.is_const) {
@@ -3466,6 +3472,11 @@ fn zirAllocComptime(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
     const var_src = block.nodeOffset(inst_data.src_node);
     const var_ty = try sema.resolveType(block, ty_src, inst_data.operand);
     try sema.ensureLayoutResolved(var_ty, var_src, .variable);
+    // Gig: a typed `const` of a destructuring with a `comptime` initializer. An owned value is a run-time
+    // value in run-time code (see `gigOwnComptimeValue`), so its slot is an ordinary run-time slot.
+    if (!block.isComptime() and !block.is_typeof and var_ty.isAffine(sema.pt.zcu)) {
+        return sema.zirAlloc(block, inst);
+    }
     return sema.analyzeComptimeAlloc(block, var_src, var_ty, .none);
 }
 
@@ -4915,6 +4926,25 @@ fn zirStoreToInferredPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compi
     switch (sema.air_instructions.items(.tag)[@backingInt(ptr_inst)]) {
         .inferred_alloc_comptime => {
             const iac = &air_datas[@backingInt(ptr_inst)].inferred_alloc_comptime;
+            // Gig: a `const` gets a compile-time slot when its initializer is a `comptime` expression. An
+            // owned value is a run-time value from the point where it enters run-time code (see
+            // `gigOwnComptimeValue`), so the slot of an owned `const` becomes an ordinary run-time slot.
+            if (iac.is_const and !block.isComptime() and !block.is_typeof and
+                sema.resolveValue(operand) == null and sema.typeOf(operand).isAffine(sema.pt.zcu))
+            {
+                const gpa = sema.gpa;
+                const alignment = iac.alignment;
+                sema.air_instructions.set(@backingInt(ptr_inst), .{
+                    .tag = .inferred_alloc,
+                    .data = .{ .inferred_alloc = .{ .alignment = alignment, .is_const = true } },
+                });
+                try block.instructions.append(gpa, ptr_inst);
+                try sema.unresolved_inferred_allocs.putNoClobber(gpa, ptr_inst, .{});
+                try sema.maybe_comptime_allocs.put(gpa, ptr_inst, .{ .runtime_index = block.runtime_index });
+                try sema.base_allocs.put(gpa, ptr_inst, ptr_inst);
+                const ia = sema.unresolved_inferred_allocs.getPtr(ptr_inst).?;
+                return sema.storeToInferredAlloc(block, src, ptr, operand, ia);
+            }
             return sema.storeToInferredAllocComptime(block, src, operand, iac);
         },
         .inferred_alloc => {
@@ -6955,6 +6985,15 @@ fn analyzeCallImpl(
         if (arg_ty.classify(zcu) == .no_possible_value) {
             return arg.*; // terminate analysis here
         }
+        // Gig: inside the function a `comptime` parameter is a compile-time value, which can be read any
+        // number of times. An owned value must not be passed this way.
+        if (arg_ty.isAffine(zcu)) {
+            // A `comptime` parameter is always one of the first 32 parameters (see `funcCommon`).
+            const gig_declared_comptime = if (std.math.cast(u5, arg_idx)) |ci| func_ty_info.paramIsComptime(ci) else false;
+            if (gig_declared_comptime) {
+                return sema.fail(block, args_info.argSrc(block, arg_idx), "a 'comptime' parameter cannot take a value of the owned type '{f}'", .{arg_ty.fmt(zcu)});
+            }
+        }
 
         if (any_generic_types) {
             // We need to put the argument into `generic_inst_map` so that other parameters can refer to it.
@@ -7054,7 +7093,7 @@ fn analyzeCallImpl(
         break :ret_ty full_ty;
     };
     try sema.ensureLayoutResolved(resolved_ret_ty, func_ret_ty_src, .return_type);
-    if (!block.unsafe_ctx and !block.is_typeof) {
+    if (!block.unsafe_ctx) {
         var sig_has_raw_ptr = resolved_ret_ty.hasExposedRawPtr(zcu);
         if (!sig_has_raw_ptr) {
             for (func_ty_info.param_types.get(ip)) |param_ty_ip| {
@@ -9214,7 +9253,10 @@ fn funcCommon(
             .param_index = @intCast(i),
         } });
         if (param_is_comptime) {
-            comptime_bits |= @as(u32, 1) << @intCast(i); // TODO: handle cast error
+            // Gig: the function type records `comptime` parameters in 32 bits. The check for owned
+            // `comptime` arguments in the call analysis relies on this limit.
+            const bit = std.math.cast(u5, i) orelse return sema.fail(block, param_src, "a 'comptime' parameter must be one of the first 32 parameters", .{});
+            comptime_bits |= @as(u32, 1) << bit;
         }
         try sema.checkParamType(
             block,
@@ -9527,7 +9569,7 @@ fn zirStructInitFieldPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compi
         .@"struct", .@"union" => {
             try sema.gigRequireSafeContainerInit(block, src, struct_ty);
             const fptr = try sema.fieldPtr(block, src, object_ptr, field_name, field_name_src, true);
-            if (!block.unsafe_ctx and !block.is_typeof) {
+            if (!block.unsafe_ctx) {
                 const fty = sema.typeOf(fptr).childType(zcu);
                 if (fty.zigTypeTag(zcu) != .optional and fty.hasExposedRawPtr(zcu)) {
                     try sema.requireUnsafe(block, src, "initializing a struct field with a raw pointer");
@@ -9645,7 +9687,7 @@ fn zirBitcast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     if (dest_ty.containsPtrOrUnique(zcu) or operand_ty.containsPtrOrUnique(zcu)) {
         try sema.requireUnsafe(block, src, "'@bitCast' involving pointers or 'unique' values");
     }
-    if (!block.unsafe_ctx and !block.is_typeof and try sema.gigTypeHasUnsafeInit(block, src, dest_ty, 0)) {
+    if (!block.unsafe_ctx and try sema.gigTypeHasUnsafeInit(block, src, dest_ty, 0)) {
         try sema.requireUnsafe(block, src, "'@bitCast' into a runtime-invariant type");
     }
 
@@ -9943,7 +9985,9 @@ fn zirElemVal(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
     const array = sema.resolveInst(extra.lhs);
     const elem_index = sema.resolveInst(extra.rhs);
-    return sema.elemVal(block, src, array, elem_index, src, false);
+    const elem = try sema.elemVal(block, src, array, elem_index, src, false);
+    try sema.gigRejectOwnedComptimeRead(block, src, elem);
+    return elem;
 }
 
 fn zirElemPtrLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
@@ -9957,19 +10001,25 @@ fn zirElemPtrLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
         const array_ptr_ty = sema.typeOf(array_ptr);
         if (try sema.pointerDeref(block, src, array_ptr_val, array_ptr_ty)) |array_val| {
             const array: Air.Inst.Ref = .fromValue(array_val);
-            return elemVal(sema, block, src, array, uncoerced_elem_index, elem_index_src, true);
+            const folded = try elemVal(sema, block, src, array, uncoerced_elem_index, elem_index_src, true);
+            try sema.gigRejectOwnedComptimeRead(block, src, folded);
+            return folded;
         }
     }
     const elem_index = try sema.coerce(block, .usize, uncoerced_elem_index, elem_index_src);
     const elem_ptr = try elemPtr(sema, block, src, array_ptr, elem_index, elem_index_src, false, true);
-    return analyzeLoad(sema, block, src, elem_ptr, elem_index_src);
+    const loaded = try analyzeLoad(sema, block, src, elem_ptr, elem_index_src);
+    try sema.gigRejectOwnedComptimeRead(block, src, loaded);
+    return loaded;
 }
 
 fn zirElemValImm(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].elem_val_imm;
     const array = sema.resolveInst(inst_data.operand);
     const elem_index = try sema.pt.intRef(.usize, inst_data.idx);
-    return sema.elemVal(block, LazySrcLoc.unneeded, array, elem_index, LazySrcLoc.unneeded, false);
+    const elem = try sema.elemVal(block, LazySrcLoc.unneeded, array, elem_index, LazySrcLoc.unneeded, false);
+    try sema.gigRejectOwnedComptimeRead(block, block.nodeOffset(.zero), elem);
+    return elem;
 }
 
 fn zirElemPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
@@ -12098,6 +12148,14 @@ const SwitchOperand = union(enum) {
         /// unions, this is the enum tag value.
         init_cond: Air.Inst.Ref,
     },
+
+    /// Gig: true if the operand is read through a pointer (a prong captures by pointer).
+    fn isRef(operand: SwitchOperand) bool {
+        return switch (operand) {
+            .simple => |s| s.by_ref != .none,
+            .loop => |l| l.operand_is_ref,
+        };
+    }
 };
 
 fn analyzeSwitchOperandLoad(
@@ -12192,6 +12250,12 @@ fn resolveSwitchProng(
         prong_items,
         else_err_ty,
     );
+    // Gig: a capture does not pass `analyzeBodyInner`. When one prong captures by pointer, the operand of
+    // `switch (p.*)` is read through `p` here and not by a `.*` instruction. With a `p` that was made at
+    // compile time, a capture by value is then a read of an owned value out of compile-time memory.
+    if (capture == .by_val and operand.isRef()) {
+        try sema.gigRejectOwnedComptimeRead(child_block, capture_src, analyzed_captures.payload_ref);
+    }
 
     const payload_inst = if (capture != .none) inst: {
         const payload_inst = zir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
@@ -12280,6 +12344,10 @@ fn analyzeSwitchProng(
         prong_items,
         else_err_ty,
     );
+    // Gig: see `resolveSwitchProng`.
+    if (capture == .by_val and operand.isRef()) {
+        try sema.gigRejectOwnedComptimeRead(case_block, capture_src, analyzed_captures.payload_ref);
+    }
 
     const payload_inst = if (capture != .none) inst: {
         const payload_inst = zir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
@@ -13029,6 +13097,84 @@ fn maybeErrorUnwrap(
         sema.inst_map.putAssumeCapacity(inst, air_inst);
     }
     unreachable;
+}
+
+/// Gig: an owned value that is known at compile time gets an instruction of its own where it enters
+/// run-time code. The safety checker tracks instructions; without one, the value could be handed on
+/// or destroyed more than once.
+fn gigOwnComptimeValue(sema: *Sema, block: *Block, zir_inst: Zir.Inst.Index, ref: Air.Inst.Ref) CompileError!Air.Inst.Ref {
+    if (block.isComptime() or block.is_typeof) return ref;
+    if (ref.toIndex() != null) return ref;
+    const zcu = sema.pt.zcu;
+    const ty = sema.typeOf(ref);
+    if (!ty.isAffine(zcu)) return ref;
+    switch (ty.classify(zcu)) {
+        .runtime => {},
+        .one_possible_value => {
+            // A value of a type with a single possible value is known at compile time everywhere, so
+            // it never becomes an instruction and its ownership cannot be tracked.
+            if (sema.gigHoldsUntrackableOwner(ty)) {
+                return sema.fail(block, sema.gigZirInstSrc(block, zir_inst), "a value of the owned type '{f}' has no size at run time, so its ownership cannot be tracked; give the type a field", .{ty.fmt(zcu)});
+            }
+            return ref;
+        },
+        else => {
+            // The type also holds something that exists only at compile time (a `type`, a
+            // `comptime_int`), so a value of it is known at compile time everywhere, like the case
+            // above. Its owned part would get a new owner at every use.
+            const val = sema.resolveValue(ref) orelse return ref;
+            if (val.isUndef(zcu)) return ref;
+            return sema.fail(block, sema.gigZirInstSrc(block, zir_inst), "a value of the owned type '{f}' also holds compile-time-only data, so its ownership cannot be tracked at run time; keep the owned part in a value of its own", .{ty.fmt(zcu)});
+        },
+    }
+    const val = sema.resolveValue(ref) orelse return ref;
+    if (val.isUndef(zcu)) return ref;
+    return block.addTyOp(.gig_move, ty, ref);
+}
+
+/// Gig: true if a value of the type `ty`, which has a single possible value, contains a struct, union or
+/// enum. Only those can declare a destructor or `must_consume`; `unique void` or an array of length zero
+/// holds nothing that needs an owner. An array is looked into: `[1]unique Token` holds a token.
+fn gigHoldsUntrackableOwner(sema: *Sema, ty: Type) bool {
+    const zcu = sema.pt.zcu;
+    const plain = ty.unwrapGigQual(zcu);
+    return switch (plain.zigTypeTag(zcu)) {
+        .@"struct", .@"union", .@"enum" => true,
+        .array => plain.arrayLen(zcu) != 0 and sema.gigHoldsUntrackableOwner(plain.childType(zcu)),
+        else => false,
+    };
+}
+
+/// Gig: the source location of a ZIR instruction, for an error that is found after the instruction was
+/// analyzed. Falls back to the start of the function for instructions that carry no location.
+fn gigZirInstSrc(sema: *Sema, block: *Block, zir_inst: Zir.Inst.Index) LazySrcLoc {
+    const tag = sema.code.instructions.items(.tag)[@backingInt(zir_inst)];
+    const data = sema.code.instructions.items(.data)[@backingInt(zir_inst)];
+    return switch (Zir.Inst.Tag.data_tags[@backingInt(tag)]) {
+        .pl_node => block.nodeOffset(data.pl_node.src_node),
+        .un_node => block.nodeOffset(data.un_node.src_node),
+        .pl_tok => block.tokenOffset(data.pl_tok.src_tok),
+        .un_tok => block.tokenOffset(data.un_tok.src_tok),
+        .str_tok => block.tokenOffset(data.str_tok.src_tok),
+        .node => block.nodeOffset(data.node),
+        else => block.nodeOffset(.zero),
+    };
+}
+
+/// Gig: an owned value was read out of memory that is known at compile time, in run-time code: through a
+/// pointer or a slice that was made at compile time. Sema folds such a read, so the safety checker never
+/// sees it, and every read would give a new owner of the same value. A run-time read through a shared
+/// pointer is rejected by the checker in the same way.
+fn gigRejectOwnedComptimeRead(sema: *Sema, block: *Block, src: LazySrcLoc, result: Air.Inst.Ref) CompileError!void {
+    if (block.isComptime() or block.is_typeof) return;
+    if (result.toIndex() != null) return;
+    const zcu = sema.pt.zcu;
+    const res_ty = sema.typeOf(result);
+    if (!res_ty.isAffine(zcu)) return;
+    // A type with a single possible value that holds no owner (`unique void`, an empty array) has nothing
+    // to duplicate. Every other owned type is refused, also one that is partly known only at compile time.
+    if (res_ty.classify(zcu) == .one_possible_value and !sema.gigHoldsUntrackableOwner(res_ty)) return;
+    return sema.fail(block, src, "cannot move or copy unique value of type '{f}' through a shared reference", .{res_ty.fmt(zcu)});
 }
 
 fn maybeErrorUnwrapCondbr(sema: *Sema, block: *Block, body: []const Zir.Inst.Index, cond: Zir.Inst.Ref, cond_src: LazySrcLoc) !void {
@@ -15582,7 +15728,11 @@ fn zirLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.In
     const src = block.nodeOffset(inst_data.src_node);
     const ptr_src = src; // TODO better source location
     const ptr = sema.resolveInst(inst_data.operand);
-    return sema.analyzeLoad(block, src, ptr, ptr_src);
+    const loaded = try sema.analyzeLoad(block, src, ptr, ptr_src);
+    // Gig: the slot of an owned `const` is a run-time slot, so a load that folds to an owned value reads
+    // compile-time memory.
+    try sema.gigRejectOwnedComptimeRead(block, src, loaded);
+    return loaded;
 }
 
 fn zirAsm(
@@ -17620,6 +17770,7 @@ fn zirTypeofBuiltin(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
         .inlining = block.inlining,
         .comptime_reason = null,
         .is_typeof = true,
+        .unsafe_ctx = block.unsafe_ctx,
         .want_safety = false,
         .error_return_trace_index = block.error_return_trace_index,
         .src_baseline = block.src_baseline,
@@ -17686,6 +17837,7 @@ fn zirTypeofPeer(
         .inlining = block.inlining,
         .comptime_reason = null,
         .is_typeof = true,
+        .unsafe_ctx = block.unsafe_ctx,
         .runtime_cond = block.runtime_cond,
         .runtime_loop = block.runtime_loop,
         .runtime_index = block.runtime_index,
@@ -19223,7 +19375,7 @@ fn finishStructInit(
                         .init_node_offset = init_src.offset.node_offset.x,
                         .elem_index = @intCast(i),
                     } });
-                    if (!block.unsafe_ctx and !block.is_typeof and sema.typeOf(field_inits[i]).hasExposedRawPtr(zcu)) {
+                    if (!block.unsafe_ctx and sema.typeOf(field_inits[i]).hasExposedRawPtr(zcu)) {
                         try sema.requireUnsafe(block, field_src, "initializing a tuple element with a raw pointer");
                     }
                     const field_ty: Type = .fromInterned(tuple.types.get(ip)[i]);
@@ -19254,7 +19406,7 @@ fn finishStructInit(
                         .init_node_offset = init_src.offset.node_offset.x,
                         .elem_index = @intCast(i),
                     } });
-                    if (!block.unsafe_ctx and !block.is_typeof and sema.typeOf(field_inits[i]).hasExposedRawPtr(zcu)) {
+                    if (!block.unsafe_ctx and sema.typeOf(field_inits[i]).hasExposedRawPtr(zcu)) {
                         try sema.requireUnsafe(block, field_src, "initializing a struct field with a raw pointer");
                     }
                     const field_ty: Type = .fromInterned(struct_type.field_types.get(ip)[i]);
@@ -19435,7 +19587,7 @@ fn structInitAnon(
 
             const init = sema.resolveInst(item.data.init);
             field_ty.* = sema.typeOf(init).toIntern();
-            if (!block.unsafe_ctx and !block.is_typeof and Type.fromInterned(field_ty.*).hasExposedRawPtr(zcu)) {
+            if (!block.unsafe_ctx and Type.fromInterned(field_ty.*).hasExposedRawPtr(zcu)) {
                 try sema.requireUnsafe(block, src, "initializing a struct with a raw pointer field");
             }
             if (Type.fromInterned(field_ty.*).zigTypeTag(zcu) == .@"opaque") {
@@ -19468,7 +19620,11 @@ fn structInitAnon(
     const values_no_comptime = if (!any_values) values else blk: {
         const new_values = try sema.arena.alloc(InternPool.Index, types.len);
         for (values, new_values) |val, *new_val| {
-            if (val != .none and Value.fromInterned(val).canMutateComptimeVarState(zcu)) {
+            if (val != .none and (Value.fromInterned(val).canMutateComptimeVarState(zcu) or
+                Value.fromInterned(val).typeOf(zcu).isAffine(zcu)))
+            {
+                // Gig: an owned value is never a `comptime` field. Every read of such a field would
+                // produce the value again.
                 new_val.* = .none;
             } else new_val.* = val;
         }
@@ -19763,7 +19919,7 @@ fn arrayInitAnon(
             } });
             const elem = sema.resolveInst(operand);
             types[i] = sema.typeOf(elem).toIntern();
-            if (!block.unsafe_ctx and !block.is_typeof and Type.fromInterned(types[i]).hasExposedRawPtr(zcu)) {
+            if (!block.unsafe_ctx and Type.fromInterned(types[i]).hasExposedRawPtr(zcu)) {
                 try sema.requireUnsafe(block, operand_src, "initializing a tuple with a raw pointer element");
             }
             if (Type.fromInterned(types[i]).zigTypeTag(zcu) == .@"opaque") {
@@ -19792,7 +19948,11 @@ fn arrayInitAnon(
     const values_no_comptime = if (!any_comptime) values else blk: {
         const new_values = try sema.arena.alloc(InternPool.Index, operands.len);
         for (values, new_values) |val, *new_val| {
-            if (val != .none and Value.fromInterned(val).canMutateComptimeVarState(zcu)) {
+            if (val != .none and (Value.fromInterned(val).canMutateComptimeVarState(zcu) or
+                Value.fromInterned(val).typeOf(zcu).isAffine(zcu)))
+            {
+                // Gig: an owned value is never a `comptime` field. Every read of such a field would
+                // produce the value again.
                 new_val.* = .none;
             } else new_val.* = val;
         }
@@ -26610,14 +26770,20 @@ fn fieldPtrLoad(
         return fieldVal(sema, block, src, object, field_name, field_name_src);
     }
 
+    // Gig: a declaration that is looked up in a type is not a read of memory.
+    const gig_is_decl_lookup = pointee_ty.zigTypeTag(zcu) == .type;
     if (try sema.resolveDefinedValue(block, src, object_ptr)) |object_ptr_val| {
         if (try sema.pointerDeref(block, src, object_ptr_val, object_ptr_ty)) |object_val| {
             const object: Air.Inst.Ref = .fromValue(object_val);
-            return fieldVal(sema, block, src, object, field_name, field_name_src);
+            const folded = try fieldVal(sema, block, src, object, field_name, field_name_src);
+            if (!gig_is_decl_lookup) try sema.gigRejectOwnedComptimeRead(block, src, folded);
+            return folded;
         }
     }
     const field_ptr = try sema.fieldPtr(block, src, object_ptr, field_name, field_name_src, false);
-    return analyzeLoad(sema, block, src, field_ptr, field_name_src);
+    const loaded = try analyzeLoad(sema, block, src, field_ptr, field_name_src);
+    if (!gig_is_decl_lookup) try sema.gigRejectOwnedComptimeRead(block, src, loaded);
+    return loaded;
 }
 
 fn fieldVal(
@@ -27280,6 +27446,8 @@ fn fieldCallBind(
                 } };
             } else if (first_param_type.eql(concrete_ty)) {
                 const deref = try sema.analyzeLoad(block, src, object_ptr, src);
+                // Gig: a receiver that is taken by value is a read of the object (see `gigRejectOwnedComptimeRead`).
+                try sema.gigRejectOwnedComptimeRead(block, src, deref);
                 return .{ .method = .{
                     .func_inst = decl_val,
                     .arg0_inst = deref,
@@ -27288,6 +27456,8 @@ fn fieldCallBind(
                 const child = first_param_type.optionalChild(zcu);
                 if (child.eql(concrete_ty)) {
                     const deref = try sema.analyzeLoad(block, src, object_ptr, src);
+                    // Gig: a receiver that is taken by value is a read of the object (see `gigRejectOwnedComptimeRead`).
+                    try sema.gigRejectOwnedComptimeRead(block, src, deref);
                     return .{ .method = .{
                         .func_inst = decl_val,
                         .arg0_inst = deref,
@@ -27305,6 +27475,8 @@ fn fieldCallBind(
                 first_param_type.errorUnionPayload(zcu).eql(concrete_ty))
             {
                 const deref = try sema.analyzeLoad(block, src, object_ptr, src);
+                // Gig: a receiver that is taken by value is a read of the object (see `gigRejectOwnedComptimeRead`).
+                try sema.gigRejectOwnedComptimeRead(block, src, deref);
                 return .{ .method = .{
                     .func_inst = decl_val,
                     .arg0_inst = deref,
@@ -28565,10 +28737,18 @@ fn coerceExtra(
 
                 // null to ?T
                 if (val.toIntern() == .null_value) {
-                    return Air.internedToRef((try pt.intern(.{ .opt = .{
-                        .ty = dest_ty.toIntern(),
+                    // Gig: a value of a qualified type (`unique ?T`) is the value of the plain type
+                    // inside a wrapper.
+                    const plain_ty = dest_ty.unwrapGigQual(zcu);
+                    const null_val = try pt.intern(.{ .opt = .{
+                        .ty = plain_ty.toIntern(),
                         .val = .none,
-                    } })));
+                    } });
+                    if (plain_ty.toIntern() == dest_ty.toIntern()) return Air.internedToRef(null_val);
+                    return Air.internedToRef(try pt.intern(.{ .gig_val = .{
+                        .ty = dest_ty.toIntern(),
+                        .val = null_val,
+                    } }));
                 }
             }
 
@@ -29295,6 +29475,8 @@ const InMemoryCoercionResult = union(enum) {
     fn_var_args: bool,
     /// true if wanted is generic
     fn_generic: bool,
+    /// The wanted function type promises 'region(...)' that the actual function does not declare.
+    fn_region_deps,
     fn_param_count: IntPair,
     fn_param_noalias: IntPair,
     fn_param_comptime: ComptimeParam,
@@ -29505,6 +29687,10 @@ const InMemoryCoercionResult = union(enum) {
                 } else {
                     try sema.errNote(src, msg, "variadic function cannot cast into a non-variadic function", .{});
                 }
+                break;
+            },
+            .fn_region_deps => {
+                try sema.errNote(src, msg, "the function pointer type promises 'region(...)' that the function does not declare", .{});
                 break;
             },
             .fn_generic => |wanted_generic| {
@@ -30105,6 +30291,23 @@ fn coerceInMemoryAllowedFns(
                 .actual = .fromInterned(src_info.return_type),
                 .wanted = .fromInterned(dest_info.return_type),
             } };
+        }
+
+        // Gig: at a call through a function pointer the safety checker trusts the 'region(...)' of the
+        // pointer type. That type must not promise more than the function declares.
+        if (dest_info.return_type != .generic_poison_type and
+            Type.fromInterned(dest_info.return_type).containsBorrow(zcu))
+        {
+            const d = Zir.ReturnRegionDeps.fromU32(dest_info.return_region_deps);
+            const s = Zir.ReturnRegionDeps.fromU32(src_info.return_region_deps);
+            if (d.hasAnnotation()) {
+                if (!s.hasAnnotation()) return .fn_region_deps;
+                if ((s.direct & ~d.direct) != 0) return .fn_region_deps;
+                if ((s.deref & ~(d.direct | d.deref)) != 0) return .fn_region_deps;
+                if (dest_is_mut and (s.direct != d.direct or s.deref != d.deref)) return .fn_region_deps;
+            } else if (dest_is_mut and s.hasAnnotation()) {
+                return .fn_region_deps;
+            }
         }
     }
 
@@ -31705,6 +31908,9 @@ fn analyzeRef(
         },
     });
     const alloc = try block.addTy(.alloc, mut_ptr_type);
+    if (alloc.toIndex()) |alloc_idx| {
+        try sema.gig_spill_allocs.put(sema.gpa, alloc_idx, {});
+    }
 
     // In a comptime context, the store would fail, since the operand is runtime-known. But that's
     // okay; we don't actually need this store to succeed, since we're creating a runtime value in a
@@ -36361,7 +36567,7 @@ pub fn failTransitive(sema: *Sema, reason: Zcu.TransitiveFailureReason) SemaErro
 const GigQualifierKind = enum { unique, frozen };
 
 fn requireUnsafe(sema: *Sema, block: *Block, src: LazySrcLoc, comptime reason: []const u8) CompileError!void {
-    if (block.unsafe_ctx or block.is_typeof) return;
+    if (block.unsafe_ctx) return;
     return sema.fail(block, src, "{s} requires an 'unsafe' block or 'unsafe fn'", .{reason});
 }
 
@@ -36499,7 +36705,7 @@ fn zirGigUniqueUpdate(
         return sema.fail(block, src, "'with(...)' target must be a 'unique' struct, found '{f}'", .{target_ty.fmt(zcu)});
     }
     try sema.gigRequireSafeContainerInit(block, src, base_ty);
-    if (!block.unsafe_ctx and !block.is_typeof and base_ty.containsRawPtr(zcu)) {
+    if (!block.unsafe_ctx and base_ty.containsRawPtr(zcu)) {
         const target_st = ip.loadStructType(base_ty.toIntern());
         const caller_file = if (block.src_baseline.resolve(zcu)) |res| res[0] else null;
         const owner_file = if (target_st.zir_index.resolveFull(ip)) |rf| rf.file else null;
@@ -36536,7 +36742,7 @@ fn zirGigUniqueUpdate(
         const fty: Type = .fromInterned(field_types[fi]);
         if (update_struct.nameIndex(ip, fname) != null) {
             const raw_val = try sema.structFieldVal(block, updates, fname, src, updates_ty);
-            if (!block.unsafe_ctx and !block.is_typeof and sema.typeOf(raw_val).hasExposedRawPtr(zcu)) {
+            if (!block.unsafe_ctx and sema.typeOf(raw_val).hasExposedRawPtr(zcu)) {
                 try sema.requireUnsafe(block, src, "updating a struct field with a raw pointer");
             }
             result_fields[fi] = try sema.coerce(block, fty, raw_val, src);
@@ -36730,7 +36936,7 @@ fn gigTypeHasUnsafeInit(sema: *Sema, block: *Block, src: LazySrcLoc, raw_ty: Typ
 }
 
 fn gigRequireSafeContainerInit(sema: *Sema, block: *Block, src: LazySrcLoc, raw_ty: Type) CompileError!void {
-    if (block.unsafe_ctx or block.is_typeof) return;
+    if (block.unsafe_ctx) return;
     const zcu = sema.pt.zcu;
     const ip = &zcu.intern_pool;
     if (raw_ty.toIntern() == .none or raw_ty.isGenericPoison()) return;

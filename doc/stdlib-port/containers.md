@@ -117,15 +117,16 @@ Minimal programs; every one was observed with `gig test` on the built compiler.
        pub fn bump(self: unique @This()) unique @This() { const n = self.n + 1; return with(move self, .{ .n = n }); } }; }
    test "void field with" { const s: unique S(void) = .{ .n = 1, .context = {} }; const s2 = s.bump(); _ = s2; }
    ```
-2. **A borrow stored in a struct field is not tracked** (soundness gap; WALL-LANGUAGE). The list can be consumed
-   while an iterator holding `&list` is alive, so iterators cannot be made safe by holding the borrow; the
-   containers use version-checked cursors instead.
+2. **A borrow stored in a struct field was not tracked** (a soundness gap at the time of the port; closed
+   since). The list could be consumed while an iterator holding `&list` was alive, so the containers use
+   version-checked cursors instead of iterators that hold the borrow. The compiler now rejects the program
+   below at `l.bump()`: "cannot move unique value while a shared borrow is still active".
    ```gig
    const L = struct { n: usize, pub const It = struct { list: &L, i: usize };
        pub fn iter(self: &L) It { return .{ .list = self, .i = 0 }; }
        pub fn bump(l: unique L) unique L { const n = l.n + 1; return with(move l, .{ .n = n }); }
        pub fn deinit(l: unique L) void { _ = l; } };
-   test "x" { const l: unique L = .{ .n = 0 }; const it = l.iter(); const l2 = l.bump(); _ = it.i; _ = l2; }   // compiles
+   test "x" { const l: unique L = .{ .n = 0 }; const it = l.iter(); const l2 = l.bump(); _ = it.i; _ = l2; }   // was accepted; is rejected now
    ```
 3. **A value that merely contains an `Allocator` counts as a borrow of what it was copied from** (checker
    over-approximation, because `Allocator.vtable` is a `&VTable`): `const a = map.alloc; ...; with(move map, ...)`

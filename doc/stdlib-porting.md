@@ -120,7 +120,6 @@ reproductions, is in [stdlib-port.md](stdlib-port.md) and the notes under `stdli
 | a scratch array initialised with `@splat(0)` and written through `@constCast` | the writes are silently lost (constant folding) | initialise scratch from a run-time value |
 | a `void` value in a `with`, `alloc(void, ..)`, or a `void` context through a generic `tail return` | x86_64 backend `store: (none)` | do not use `void` fields/arguments in such code |
 | self `tail return` with a zero-size argument (`[0]T`, `void`) | x86_64 backend crash | branch before the call |
-| `@typeInfo(@TypeOf(x))` for `x: unique S` | compiler crash in `zirTypeInfo` | take the type from a non-`unique` parameter |
 | comptime recursion deeper than a few hundred calls | compiler segfault | `inline for`, or restructure |
 | `**` (array repetition) | does not parse/compile | `++` |
 | `unique anytype` | rejected | plain `anytype` carries a `unique` value correctly |
@@ -129,11 +128,11 @@ reproductions, is in [stdlib-port.md](stdlib-port.md) and the notes under `stdli
 | aarch64: executables, `@splat` of arrays > 16 or vectors, >8 argument registers | the backend crashes or `start.gig` fails | aarch64 code is compile-checked only |
 | f80 arithmetic and formatting | no support | none |
 | `std.c`, libc, `@cImport` | not available | raw syscalls (`std.os.linux`, `std.posix`) |
-| a borrow stored in a struct field | not tracked (soundness hole) | do not rely on the checker for such code |
 
 Things that *were* on this list and now work: `@memcpy`/`@memmove` (exported by `lib/compiler_rt/mem.gig`), 128-
 and 256-bit `/` and `%`, `f128` arithmetic, `@sin`/`@cos`/`@exp`/`@log`/`@pow`/`@rem` on floats, `std.Io.Writer`,
-`std.Io.Reader`, `std.fmt`, `std.debug.print`.
+`std.Io.Reader`, `std.fmt`, `std.debug.print`, `@typeInfo(@TypeOf(x))` for `x: unique S`, and the tracking of a
+borrow that is stored in a struct field (a value cannot be moved while a struct that holds `&value` is in use).
 
 Write `// WALL:` comments where a limitation shaped the code, and list every limitation in your notes file with
 a minimal reproduction.
@@ -142,6 +141,17 @@ a minimal reproduction.
 
 * Keep Zig's names, argument order and doc comments. State deviations in the doc comment of the function.
 * Prefer the safe shape: no `unsafe` in a public signature; `unsafe` inside, justified by a comment.
+* `unsafe` inside a safe function makes promises that the compiler does not check. Three of them have gone
+  wrong before:
+  * A `region(...)` clause must name every argument whose memory or borrows the result can hold. A copy of a
+    slice is `region(self, m.*)`: `m.*` stands for the borrows stored in the elements.
+  * A method that takes `&Self` must not free or move memory that a borrow returned by another method can
+    point into. `Writer.Allocating` keeps a block that `written()` handed out until `deinit`.
+  * A type whose method stores a caller's value through `&Self`, without returning something that carries the
+    lifetime of the value, must reject a `T` that contains borrows
+    (`if (std.meta.containsBorrow(T)) @compileError(...)`, as `sync.Mutex(T)` does). A function that copies
+    elements bit by bit must reject an affine `T` (`std.meta.isAffine`), as `Allocator.dupe` and
+    `Region.dupe` do.
 * One module per file in `lib/std/` (or a directory with a root file): `lib/std/hash/fnv.gig` is exported as
   `std.hash.Fnv1a_32` through `lib/std/hash.gig`, as in Zig.
 * Port the original `test` blocks next to the code and add tests for every deviation. A ported module with

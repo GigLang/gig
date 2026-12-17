@@ -71,11 +71,13 @@ const out = std.Io.Writer.Buffered(4096).init(std.Io.Writer.stdout());  // flush
 ```
 
 Sinks (`Fixed(N)`, `Discarding`, `Buffered(N)`) keep their state inline: create them with `init()` into a
-`const`, call `writer()`, and do not move the sink while the writer is in use. The compiler cannot see that the
-writer aliases the sink (`region(self)` on `writer()` is accepted but, as `Writer` has no reference field, never
-enforced), so a writer outliving its sink is not caught: that is the one soft spot of the design, and it is the
-same as handing out `@intFromPtr`. `Allocating` keeps its state in a heap block precisely so that its handle
-can move. The `const x = Sink.init()` must be a local constant initialised by a call (not a literal, and not a
+`const` and call `writer()`. The writer borrows the sink: `writer()` is declared `region(self)` and `Writer`
+holds a reference (`vtable: &VTable`), so the compiler rejects a writer that leaves the scope of its sink
+("reference to local stack allocation escapes its enclosing scope") and a move of an owned value that holds
+the sink while the writer is in use. `Allocating` keeps its state in a heap block so that its handle can
+move. A slice from `Allocating.written()` stays valid as long as the `Allocating` lives: a block that such a
+slice points into is kept until `deinit` (its bytes change only when `clearRetainingCapacity` is followed by
+a write). The `const x = Sink.init()` must be a local constant initialised by a call (not a literal, and not a
 container-level declaration, which is evaluated at comptime): a comptime-known aggregate may be placed in
 read-only memory, and the sink writes to itself.
 
@@ -129,18 +131,18 @@ A custom sink (a hasher, a checksum, a line counter) is a struct that owns its s
 
 | Operation | Symptom | Instead |
 |---|---|---|
-| `@typeInfo(T)` where `T` is `unique S` or `frozen S` and `S` a struct | compiler crash: `reached unreachable code` in `Sema.zirTypeInfo` (struct branch, `else => unreachable`) | `testing.isPrintable` checks `@typeName(T)` for a `unique `/`frozen ` prefix first. Repro below |
+| `@typeInfo(T)` where `T` is `unique S` or `frozen S` and `S` a struct | was a compiler crash (`reached unreachable code` in `Sema.zirTypeInfo`); works now | `testing.isPrintable` still checks `@typeName(T)` for a `unique `/`frozen ` prefix first. Repro below |
 | comptime recursion deeper than about 500 calls (`tail return` included: at comptime it nests) | the compiler segfaults (stack overflow in Sema), no diagnostic | comptime scanners are `for` loops; `comptimePrint` recurses on halves. Repro below |
 | raw-pointer writes (`@constCast`, `[*]raw`) at comptime | `unable to evaluate comptime expression ... operation is runtime due to this operand` | no `Writer` at comptime, so `comptimePrint` is separate code made of `++`; `std.fmt.hex` and the `mem.array*` builders are runtime-only |
 | `"ab" ** 3` (array repetition) | `binary operator '*' has whitespace on one side, but not the other` | write the `++` chain |
 | taking `&f` of a generic (`anytype`) function and calling it through a value | `generic function being called must be comptime-known` | give the helper a concrete parameter type, or pass the function itself (not its address) |
 | runtime `a ++ b` of arrays | `undefined symbol: memcpy` | avoid, or compare the parts separately |
 | a comptime-known aggregate bound with `const` and mutated through `@constCast` | may be placed in read-only memory | create sinks with a call (`Fixed(N).init()`), whose result is stack storage |
-| `region(self)` on a function returning a struct that holds no reference | accepted, not enforced | none; see "Using it" |
+| `region(self)` on a function returning a struct that holds no reference | accepted, not enforced | give the struct a reference field: `Writer` has `vtable: &VTable`, so `writer()` is enforced; see "Using it" |
 | `u128`/`i128` `*`, `+`, `-`, shifts, comparisons, `@truncate` | work at runtime (division/modulo are not needed: wide printing divides 32-bit limbs) | |
 | `@floatFromInt(u64)`, `f64` `/` and `*` | work | |
 
-Repro for the `@typeInfo` crash:
+Repro for the former `@typeInfo` crash (the test passes now):
 
 ```gig
 const std = @import("std");

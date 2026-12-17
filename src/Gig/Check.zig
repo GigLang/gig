@@ -290,10 +290,18 @@ const PathState = struct {
     scope_stack: std.ArrayListUnmanaged(ScopeFrame) = .empty,
     /// Current lexical block depth (1 = function root).
     depth: u32 = 1,
+    /// Places whose value was destroyed by a `gig_drop` on some path that reaches this point (and not
+    /// handed on by a move). A drop sets no drop flag, so such a place must not need one later.
+    dropped: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+    /// Places that lost a part on some path that reaches this point: a place inside them was moved out or
+    /// destroyed while they were alive. A drop of such a place would destroy that part a second time.
+    parted: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 
     fn clone(self: *const PathState, gpa: Allocator) Allocator.Error!PathState {
         var copy: PathState = .{ .depth = self.depth };
         errdefer copy.deinit(gpa);
+        copy.dropped = try self.dropped.clone(gpa);
+        copy.parted = try self.parted.clone(gpa);
         copy.places = try self.places.clone(gpa);
         copy.aliases = try self.aliases.clone(gpa);
         copy.origins = try self.origins.clone(gpa);
@@ -305,6 +313,8 @@ const PathState = struct {
     }
 
     fn deinit(self: *PathState, gpa: Allocator) void {
+        self.dropped.deinit(gpa);
+        self.parted.deinit(gpa);
         self.places.deinit(gpa);
         self.aliases.deinit(gpa);
         self.origins.deinit(gpa);
@@ -314,21 +324,61 @@ const PathState = struct {
         self.scope_stack.deinit(gpa);
     }
 
-    /// Takes over the place states of `other` for every place both states know about
-    /// (used when `other` is the only path that reaches the merge point).
-    fn adoptPlaces(self: *PathState, other: *const PathState) void {
-        var it = self.places.iterator();
+    /// Takes over the place states of `other` (used when `other` is the only path that reaches the
+    /// merge point). A place that only `self` knew was touched on a path that ended.
+    fn adoptPlaces(self: *PathState, gpa: Allocator, other: *const PathState) Allocator.Error!void {
+        self.places.clearRetainingCapacity();
+        var it = other.places.iterator();
         while (it.next()) |kv| {
-            if (other.places.get(kv.key_ptr.*)) |ps| kv.value_ptr.* = ps;
+            try self.places.put(gpa, kv.key_ptr.*, kv.value_ptr.*);
         }
+        self.dropped.clearRetainingCapacity();
+        var dit = other.dropped.keyIterator();
+        while (dit.next()) |k| try self.dropped.put(gpa, k.*, {});
+        self.parted.clearRetainingCapacity();
+        var pit = other.parted.keyIterator();
+        while (pit.next()) |k| try self.parted.put(gpa, k.*, {});
     }
 
-    /// Joins the place states of a second incoming path into `self`.
-    fn joinPlaces(self: *PathState, other: *const PathState) void {
+    /// Joins the place states of a second incoming path into `self`. Every place that either path knows
+    /// is joined, and each side contributes its effective state (a field of a moved value is moved).
+    /// Returns true if a state in `self` changed.
+    fn joinPlaces(self: *PathState, c: *const Checker, gpa: Allocator, other: *const PathState) Allocator.Error!bool {
+        const Update = struct { place: Air.Inst.Index, ps: PlaceState };
+        var updates: std.ArrayListUnmanaged(Update) = .empty;
+        defer updates.deinit(gpa);
         var it = self.places.iterator();
         while (it.next()) |kv| {
-            if (other.places.get(kv.key_ptr.*)) |ps| kv.value_ptr.* = kv.value_ptr.*.join(ps);
+            const k = kv.key_ptr.*;
+            const joined = c.effectiveState(self, k).join(c.effectiveState(other, k));
+            if (joined != kv.value_ptr.*) try updates.append(gpa, .{ .place = k, .ps = joined });
         }
+        var oit = other.places.iterator();
+        while (oit.next()) |kv| {
+            const k = kv.key_ptr.*;
+            if (self.places.contains(k)) continue;
+            const joined = c.effectiveState(self, k).join(c.effectiveState(other, k));
+            try updates.append(gpa, .{ .place = k, .ps = joined });
+        }
+        var changed = false;
+        for (updates.items) |u| {
+            const gop = try self.places.getOrPut(gpa, u.place);
+            if (!gop.found_existing) {
+                if (u.ps != .initialized) changed = true;
+            } else if (gop.value_ptr.* != u.ps) changed = true;
+            gop.value_ptr.* = u.ps;
+        }
+        var dit = other.dropped.keyIterator();
+        while (dit.next()) |k| {
+            const gop = try self.dropped.getOrPut(gpa, k.*);
+            if (!gop.found_existing) changed = true;
+        }
+        var pit = other.parted.keyIterator();
+        while (pit.next()) |k| {
+            const gop = try self.parted.getOrPut(gpa, k.*);
+            if (!gop.found_existing) changed = true;
+        }
+        return changed;
     }
 
     fn adoptOrigins(self: *PathState, gpa: Allocator, other: *const PathState) Allocator.Error!void {
@@ -377,24 +427,14 @@ const PathState = struct {
     }
 
     /// Merges a path that joins a state which already holds the other paths' effects.
-    fn mergeFrom(self: *PathState, gpa: Allocator, arena: Allocator, other: *const PathState) Allocator.Error!void {
-        self.joinPlaces(other);
+    fn mergeFrom(self: *PathState, c: *const Checker, gpa: Allocator, arena: Allocator, other: *const PathState) Allocator.Error!void {
+        _ = try self.joinPlaces(c, gpa, other);
         try self.mergeOrigins(gpa, arena, other);
     }
 
     /// Merges `other` into `self` and returns true if any place state or origin grew.
-    fn mergeChanged(self: *PathState, gpa: Allocator, arena: Allocator, other: *const PathState) Allocator.Error!bool {
-        var changed = false;
-        var pit = self.places.iterator();
-        while (pit.next()) |kv| {
-            if (other.places.get(kv.key_ptr.*)) |ps| {
-                const joined = kv.value_ptr.*.join(ps);
-                if (joined != kv.value_ptr.*) {
-                    kv.value_ptr.* = joined;
-                    changed = true;
-                }
-            }
-        }
+    fn mergeChanged(self: *PathState, c: *const Checker, gpa: Allocator, arena: Allocator, other: *const PathState) Allocator.Error!bool {
+        var changed = try self.joinPlaces(c, gpa, other);
         var oit = other.origins.iterator();
         while (oit.next()) |kv| {
             if (self.origins.getPtr(kv.key_ptr.*)) |existing| {
@@ -483,10 +523,13 @@ const PathState = struct {
 pub const Flags = struct {
     /// Number of flags (each guards one place that is moved on some paths only).
     count: u32 = 0,
-    /// `gig_move` marker -> index of the flag it must set.
-    moves: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+    /// `gig_move` marker -> the flags it must set: one for every flagged place that the move takes with it
+    /// (the place itself, or a field of the value that is moved as a whole).
+    moves: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(u32)) = .empty,
 
     pub fn deinit(f: *Flags, gpa: Allocator) void {
+        var it = f.moves.valueIterator();
+        while (it.next()) |list| list.deinit(gpa);
         f.moves.deinit(gpa);
     }
 };
@@ -509,6 +552,10 @@ const BlockTarget = struct {
 const LoopTarget = struct {
     loop_inst: Air.Inst.Index,
     active_scopes_at_entry: []const u32,
+    /// Lexical depth and active regions at the labeled switch (for `continue :sw` escape checks).
+    target_depth: u32 = 0,
+    active_regions_at_entry: []const u32 = &.{},
+    has_target_env: bool = false,
     repeat_state: ?PathState = null,
     dispatch_origin: Origin = .static,
 };
@@ -546,6 +593,8 @@ const Checker = struct {
     words_per_set: usize = 0,
     live_after_normal: []u64 = &.{},
     live_after_drop: []u64 = &.{},
+    /// Holders that a destructor projection reads (see `analyzeLivenessBackward`), as a bit set.
+    drop_proj_operands: []u64 = &.{},
     scope_spawns: std.AutoHashMapUnmanaged(u32, std.ArrayListUnmanaged(u32)) = .empty,
     block_exit_normal: std.AutoHashMapUnmanaged(Air.Inst.Index, []u64) = .empty,
     block_exit_drop: std.AutoHashMapUnmanaged(Air.Inst.Index, []u64) = .empty,
@@ -579,6 +628,8 @@ const Checker = struct {
     consumers: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(Air.Inst.Index)) = .empty,
     /// Places that need a runtime drop flag -> flag index.
     flag_of_place: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+    /// `gig_drop` instructions that run a destructor on some path.
+    drops_run: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
     /// The type of each flagged place, for diagnostics.
     flag_place_ty: std.ArrayListUnmanaged(Type) = .empty,
     flags: *Flags,
@@ -751,6 +802,8 @@ const Checker = struct {
         @memset(c.live_after_normal, 0);
         c.live_after_drop = try c.arena.alloc(u64, total_words);
         @memset(c.live_after_drop, 0);
+        c.drop_proj_operands = try c.arena.alloc(u64, w);
+        @memset(c.drop_proj_operands, 0);
 
         const zeros = try c.arena.alloc(u64, w);
         @memset(zeros, 0);
@@ -1089,7 +1142,14 @@ const Checker = struct {
                 else => {
                     c.saveLiveAfter(inst, cur_normal, cur_drop);
                     c.clearHolderInst(cur_normal, cur_drop, inst);
-                    c.markInstOperands(cur_normal, inst);
+                    // A projection that Sema made only to feed a destructor uses its operand like the
+                    // drop itself does: the use counts only if that drop still runs.
+                    if (c.sema.gig_drop_projs.contains(inst)) {
+                        c.markInstOperands(cur_drop, inst);
+                        c.markInstOperands(c.drop_proj_operands, inst);
+                    } else {
+                        c.markInstOperands(cur_normal, inst);
+                    }
                 },
             }
         }
@@ -1511,6 +1571,70 @@ const Checker = struct {
         return first_inst;
     }
 
+    /// The state of `place` on this path, taking the enclosing places into account: a field of a moved
+    /// value is moved (and a field of a value that is moved on some paths is at least maybe moved),
+    /// whatever was last recorded for the field itself.
+    fn effectiveState(c: *const Checker, state: *const PathState, place: Air.Inst.Index) PlaceState {
+        var result: PlaceState = state.places.get(place) orelse .initialized;
+        if (result == .moved or result == .empty) return result;
+        var cur = place;
+        while (c.place_parent.get(cur)) |parent| {
+            cur = parent;
+            if (state.places.get(cur)) |ps| switch (ps) {
+                .moved, .empty => return ps,
+                .maybe_moved => result = .maybe_moved,
+                .initialized => {},
+            };
+        }
+        return result;
+    }
+
+    /// True if `place`, or a value that contains it, was destroyed by a drop on a path that reaches here.
+    fn wasDropped(c: *const Checker, state: *const PathState, place: Air.Inst.Index) bool {
+        var cur = place;
+        while (true) {
+            if (state.dropped.contains(cur)) return true;
+            cur = c.place_parent.get(cur) orelse return false;
+        }
+    }
+
+    /// Forgets what is recorded for the fields of `place`: the instruction that defines `place` runs
+    /// again (a later round of a loop), so it is a new value and its fields are whole again.
+    fn forgetDescendants(c: *const Checker, state: *PathState, place: Air.Inst.Index) void {
+        const kids = c.place_children.get(place) orelse return;
+        for (kids.items) |kid| {
+            _ = state.places.remove(kid);
+            _ = state.dropped.remove(kid);
+            _ = state.parted.remove(kid);
+            c.forgetDescendants(state, kid);
+        }
+    }
+
+    /// `place` holds a new value: what was recorded for the old value and for its parts no longer applies.
+    fn placeRedefined(c: *const Checker, state: *PathState, place: Air.Inst.Index) void {
+        _ = state.dropped.remove(place);
+        _ = state.parted.remove(place);
+        c.forgetDescendants(state, place);
+    }
+
+    /// `place` was moved out or destroyed on its own: every value that contains it has lost a part.
+    fn noteParted(c: *const Checker, state: *PathState, place: Air.Inst.Index) Allocator.Error!void {
+        var cur = place;
+        while (c.place_parent.get(cur)) |parent| {
+            try state.parted.put(c.gpa, parent, {});
+            cur = parent;
+        }
+    }
+
+    /// True if a place inside `place` was destroyed by a drop on a path that reaches here.
+    fn hasDroppedDescendant(c: *const Checker, state: *const PathState, place: Air.Inst.Index) bool {
+        const kids = c.place_children.get(place) orelse return false;
+        for (kids.items) |kid| {
+            if (state.dropped.contains(kid) or c.hasDroppedDescendant(state, kid)) return true;
+        }
+        return false;
+    }
+
     fn isMoved(state: *const PathState, place: Air.Inst.Index) bool {
         if (state.places.get(place)) |ps| return ps == .moved or ps == .maybe_moved;
         return false;
@@ -1588,10 +1712,15 @@ const Checker = struct {
 
     fn holderDropStillActive(c: *const Checker, state: *const PathState, holder: Air.Inst.Index) bool {
         const place = c.placeOf(state, holder);
-        if (state.places.get(place)) |ps| {
-            return ps == .initialized or ps == .maybe_moved;
+        if (!state.places.contains(place)) {
+            // Nothing is recorded for the holder. If destructors of its fields read it, assume that
+            // they still run.
+            const hid = c.holder_index.get(holder) orelse return false;
+            return (c.drop_proj_operands[hid / 64] & (@as(u64, 1) << @intCast(hid % 64))) != 0;
         }
-        return false;
+        // A holder inside a value that was moved away is gone with it: its destructor will not run here.
+        const ps = c.effectiveState(state, place);
+        return ps == .initialized or ps == .maybe_moved;
     }
 
     fn checkNoLiveBorrow(
@@ -1656,6 +1785,7 @@ const Checker = struct {
         const root = c.placeOf(state, idx);
         try c.checkNoLiveBorrow(state, root, cur_inst, concurrent, action);
         try state.places.put(c.gpa, root, .moved);
+        try c.noteParted(state, root);
         const gop = try c.consumers.getOrPut(c.gpa, root);
         if (!gop.found_existing) gop.value_ptr.* = .empty;
         for (gop.value_ptr.items) |known| {
@@ -1866,6 +1996,11 @@ const Checker = struct {
                 break :blk .none;
             } else .direct;
 
+            // `region(p.*)`: the result takes the borrows that are stored in what `p` points to. When the
+            // pointee type cannot hold a borrow there is nothing to take.
+            if (arg_mode == .deref and arg_ty.zigTypeTag(zcu) == .pointer and
+                !arg_ty.childType(zcu).containsBorrow(zcu)) continue;
+
             if (arg_mode != .none) {
                 if (arg_ref.toIndex()) |arg_idx| {
                     if (state.activeRegionForHandle(arg_idx)) |rf| {
@@ -1917,10 +2052,10 @@ const Checker = struct {
     /// pre-branch place and origin states, later arms join with them.
     fn joinArm(c: *Checker, state: *PathState, arm: *const PathState, first: bool) Allocator.Error!void {
         if (first) {
-            state.adoptPlaces(arm);
+            try state.adoptPlaces(c.gpa, arm);
             try state.adoptOrigins(c.gpa, arm);
         } else {
-            state.joinPlaces(arm);
+            _ = try state.joinPlaces(c, c.gpa, arm);
             try state.mergeOrigins(c.gpa, c.arena, arm);
         }
     }
@@ -2171,6 +2306,9 @@ const Checker = struct {
 
         for (body) |inst| {
             _ = try c.inst_depth.getOrPutValue(c.arena, inst, state.depth);
+            if (!c.place_parent.contains(inst)) {
+                c.placeRedefined(state, inst);
+            }
             const tag = tags[@backingInt(inst)];
             const data = datas[@backingInt(inst)];
             if (tag == .dbg_stmt) {
@@ -2276,6 +2414,7 @@ const Checker = struct {
                         const d_idx = dst_ptr.toIndex() orelse break :blk false;
                         const v_idx = val_ref.toIndex() orelse break :blk false;
                         if (tags[@backingInt(d_idx)] != .alloc) break :blk false;
+                        if (!c.sema.gig_spill_allocs.contains(d_idx)) break :blk false;
                         const v_tag = tags[@backingInt(v_idx)];
                         if (v_tag == .gig_move or v_tag == .gig_freeze) break :blk false;
                         break :blk true;
@@ -2352,6 +2491,9 @@ const Checker = struct {
                         }
                         if (val_ref.toIndex() != null) {
                             if (!is_const_spill and c.air.typeOf(val_ref, ip).isAffine(zcu)) {
+                                // The slot holds a new value (the operand slot of a labeled switch is
+                                // stored again by `continue :sw`): its parts are whole again.
+                                c.placeRedefined(state, dst_idx);
                                 try state.places.put(c.gpa, dst_idx, .initialized);
                             }
                         }
@@ -2449,35 +2591,43 @@ const Checker = struct {
                         continue;
                     };
                     const place = c.placeOf(state, idx);
-                    if (!isMoved(state, place) and c.hasMovedDescendant(state, place)) {
+                    // One flag for each place that is dropped under a condition. Every move that takes the
+                    // place with it (a move of the place or of a value that contains it) sets the flag.
+                    const place_state = c.effectiveState(state, place);
+                    // This drop destroys the whole value. On a path where a part of it was already moved
+                    // out or destroyed, that part would be destroyed twice. The recorded states cannot
+                    // tell this after a join (a part also counts as moved where the whole was moved), so
+                    // the fact is kept per path in `parted`.
+                    if (place_state != .moved and place_state != .empty and state.parted.contains(place)) {
                         if (is_must) {
                             return c.fail("unique value of type '{f}' must be consumed as a whole, but a field of it was moved out", .{ty.fmt(zcu)});
                         }
-                        return c.fail("cannot move a field out of a value of type '{f}': it has a destructor ('deinit') that needs the whole value", .{ty.fmt(zcu)});
-                    }
-                    var place_state: PlaceState = .initialized;
-                    var flag_target = place;
-                    {
-                        var cur = place;
-                        while (true) {
-                            if (state.places.get(cur)) |ps| {
-                                if (ps == .moved or ps == .empty) {
-                                    place_state = ps;
-                                    break;
-                                }
-                                if (ps == .maybe_moved) {
-                                    place_state = .maybe_moved;
-                                    flag_target = cur;
-                                }
-                            }
-                            cur = c.place_parent.get(cur) orelse break;
+                        if (c.hasDroppedDescendant(state, place)) {
+                            return c.fail("a part of a value of type '{f}' is destroyed on some control-flow paths before the value itself, because it is bound to another name in an inner block (a capture or a second 'const'); write 'move' where it is bound so that the compiler can track it", .{ty.fmt(zcu)});
                         }
+                        if (ty.unwrapGigQual(zcu).zigTypeTag(zcu) == .@"struct") {
+                            return c.fail("cannot move a field out of a value of type '{f}': it has a destructor ('deinit') that needs the whole value", .{ty.fmt(zcu)});
+                        }
+                        return c.fail("cannot move a part out of a value of type '{f}': the value is destroyed as a whole; move the whole value instead", .{ty.fmt(zcu)});
                     }
+                    const flag_target = place;
                     switch (place_state) {
-                        .moved, .empty => c.eraseMarker(inst),
+                        .moved, .empty => {
+                            // The same drop in a later round of a loop: the value was created outside the
+                            // loop and this drop destroyed it in an earlier round.
+                            if (place_state == .moved and c.drops_run.contains(inst) and c.wasDropped(state, place)) {
+                                return c.fail("a value of type '{f}' that was created outside the loop is destroyed inside it, because it is bound to another name there; write 'move' where it is bound", .{ty.fmt(zcu)});
+                            }
+                            c.eraseMarker(inst);
+                        },
                         .maybe_moved => {
                             if (is_must) {
                                 return c.fail("unique value of type '{f}' is moved on some control-flow paths but not on others; a 'must_consume' value has to be consumed on every path", .{ty.fmt(zcu)});
+                            }
+                            // A drop does not set a drop flag. A value that an inner block destroyed
+                            // through another name (a capture, `const b = a`) would be destroyed again.
+                            if (c.wasDropped(state, place)) {
+                                return c.fail("a value of type '{f}' is destroyed on some control-flow paths before its scope ends, because it is bound to another name in an inner block (a capture or a second 'const'); write 'move' where it is bound so that the compiler can track it", .{ty.fmt(zcu)});
                             }
                             // A value with a destructor that is moved on some paths only is dropped under a
                             // runtime flag that the explicit moves set (see `Flags`).
@@ -2491,6 +2641,9 @@ const Checker = struct {
                             c.sema.air_extra.items[data.pl_op.payload + @typeInfo(Air.GigDrop).@"struct".field_names.len - 1] = gop.value_ptr.*;
                             c.sema.air_extra.items[data.pl_op.payload] = Air.GigDrop.conditional;
                             try state.places.put(c.gpa, place, .moved);
+                            try state.dropped.put(c.gpa, place, {});
+                            try c.noteParted(state, place);
+                            try c.drops_run.put(c.gpa, inst, {});
                         },
                         .initialized => {
                             if (is_must) {
@@ -2501,6 +2654,9 @@ const Checker = struct {
                             }
                             try c.checkNoLiveBorrow(state, place, inst, null, "drop");
                             try state.places.put(c.gpa, place, .moved);
+                            try state.dropped.put(c.gpa, place, {});
+                            try c.noteParted(state, place);
+                            try c.drops_run.put(c.gpa, inst, {});
                         },
                     }
                 },
@@ -2785,7 +2941,9 @@ const Checker = struct {
                             }
                         }
                     }
-                    if (!orig.isStatic() and (res_ty.containsBorrow(zcu) or orig.hasTask())) {
+                    // A projection that Sema made only to run a destructor is not a borrow: it cannot
+                    // escape, and it must not block the destructors of the sibling fields.
+                    if (!orig.isStatic() and (res_ty.containsBorrow(zcu) or orig.hasTask()) and !c.sema.gig_drop_projs.contains(inst)) {
                         try state.origins.put(c.gpa, inst, orig);
                     }
                 },
@@ -3048,10 +3206,10 @@ const Checker = struct {
                         // Paths leaving through `br` are the only ones reaching the block's end if the
                         // body itself diverged; otherwise the fallthrough path joins them.
                         if (body_div) {
-                            state.adoptPlaces(es);
+                            try state.adoptPlaces(c.gpa, es);
                             try state.adoptOrigins(c.gpa, es);
                         } else {
-                            state.joinPlaces(es);
+                            _ = try state.joinPlaces(c, c.gpa, es);
                             try state.mergeOrigins(c.gpa, c.arena, es);
                         }
                     } else if (body_div) {
@@ -3111,7 +3269,7 @@ const Checker = struct {
                                 }
                             }
                             if (bt.exit_state) |*es| {
-                                try es.mergeFrom(c.gpa, c.arena, state);
+                                try es.mergeFrom(c, c.gpa, c.arena, state);
                             } else {
                                 bt.exit_state = try state.clone(c.gpa);
                             }
@@ -3171,6 +3329,8 @@ const Checker = struct {
                         }
                     }
 
+                    then_state.depth += 1;
+                    else_state.depth += 1;
                     const then_div = try c.checkBody(then_body, &then_state);
                     const else_div = try c.checkBody(else_body, &else_state);
 
@@ -3251,6 +3411,9 @@ const Checker = struct {
                     while (it.next()) |case| {
                         var case_state = try state.clone(c.gpa);
                         defer case_state.deinit(c.gpa);
+                        // Sema leaves out the block of a prong that nothing breaks to. The variables of the
+                        // prong still end with the prong.
+                        case_state.depth += 1;
                         const div = try c.checkBody(case.body, &case_state);
                         if (!div) {
                             try c.joinArm(state, &case_state, all_div);
@@ -3261,6 +3424,7 @@ const Checker = struct {
                     {
                         var else_state = try state.clone(c.gpa);
                         defer else_state.deinit(c.gpa);
+                        else_state.depth += 1;
                         const div = try c.checkBody(else_body, &else_state);
                         if (!div) {
                             try c.joinArm(state, &else_state, all_div);
@@ -3286,11 +3450,16 @@ const Checker = struct {
 
                     // Fixed-point loop over `switch_dispatch` back-edges so moves and borrows
                     // flowing from one prong to another via `continue :sw ...` are checked soundly.
+                    const active_r_sw = try c.arena.alloc(u32, state.region_stack.items.len);
+                    for (state.region_stack.items, 0..) |rf, ri| active_r_sw[ri] = rf.region_id;
                     var iter: usize = 0;
                     while (iter < 16) : (iter += 1) {
                         try c.loop_targets.append(c.gpa, .{
                             .loop_inst = inst,
                             .active_scopes_at_entry = active_s,
+                            .target_depth = state.depth,
+                            .active_regions_at_entry = active_r_sw,
+                            .has_target_env = true,
                         });
                         all_div = true;
                         var pass_out = try entry_state.clone(c.gpa);
@@ -3300,6 +3469,8 @@ const Checker = struct {
                         while (it.next()) |case| {
                             var case_state = try entry_state.clone(c.gpa);
                             defer case_state.deinit(c.gpa);
+                            // A prong is its own scope: what it declares ends at `continue :sw`.
+                            case_state.depth += 1;
                             const div = try c.checkBody(case.body, &case_state);
                             if (!div) {
                                 try c.joinArm(&pass_out, &case_state, all_div);
@@ -3310,6 +3481,7 @@ const Checker = struct {
                         {
                             var else_state = try entry_state.clone(c.gpa);
                             defer else_state.deinit(c.gpa);
+                            else_state.depth += 1;
                             const div = try c.checkBody(else_body, &else_state);
                             if (!div) {
                                 try c.joinArm(&pass_out, &else_state, all_div);
@@ -3322,7 +3494,7 @@ const Checker = struct {
 
                         var changed = false;
                         if (lt.repeat_state) |*rs| {
-                            if (try entry_state.mergeChanged(c.gpa, c.arena, rs)) {
+                            if (try entry_state.mergeChanged(c, c.gpa, c.arena, rs)) {
                                 changed = true;
                             }
                             if (sb.operand.toIndex()) |op_idx| {
@@ -3343,7 +3515,7 @@ const Checker = struct {
 
                         if (!changed) {
                             if (!all_div) {
-                                final_out.adoptPlaces(&pass_out);
+                                try final_out.adoptPlaces(c.gpa, &pass_out);
                                 try final_out.adoptOrigins(c.gpa, &pass_out);
                             }
                             break;
@@ -3351,7 +3523,7 @@ const Checker = struct {
                     }
 
                     if (!all_div) {
-                        state.adoptPlaces(&final_out);
+                        try state.adoptPlaces(c.gpa, &final_out);
                         try state.adoptOrigins(c.gpa, &final_out);
                     }
                     return all_div;
@@ -3377,11 +3549,20 @@ const Checker = struct {
                                     return c.fail("control flow repeats labeled switch without draining active 'scope' block", .{});
                                 }
                             }
+                            if (lt.has_target_env) {
+                                const op_ty = c.air.typeOf(op_ref, ip);
+                                if (!op_orig.task_scope.isNone() or op_ty.containsTaskHandle(zcu) or op_ty.containsBorrow(zcu)) {
+                                    try c.checkOriginValidAt(op_orig, lt.target_depth, lt.active_regions_at_entry, lt.active_scopes_at_entry, false);
+                                    if (op_ty.zigTypeTag(zcu) == .pointer) {
+                                        try c.checkOriginValidAt(try c.pointeeValueOrigin(state, op_ref), lt.target_depth, lt.active_regions_at_entry, lt.active_scopes_at_entry, false);
+                                    }
+                                }
+                            }
                             if (!op_orig.isStatic()) {
                                 lt.dispatch_origin = try Origin.merge(c.arena, lt.dispatch_origin, op_orig);
                             }
                             if (lt.repeat_state) |*rs| {
-                                try rs.mergeFrom(c.gpa, c.arena, state);
+                                try rs.mergeFrom(c, c.gpa, c.arena, state);
                             } else {
                                 lt.repeat_state = try state.clone(c.gpa);
                             }
@@ -3432,7 +3613,7 @@ const Checker = struct {
                                 }
                             }
                             if (lt.repeat_state) |*rs| {
-                                try rs.mergeFrom(c.gpa, c.arena, state);
+                                try rs.mergeFrom(c, c.gpa, c.arena, state);
                             } else {
                                 lt.repeat_state = try state.clone(c.gpa);
                             }
@@ -3503,6 +3684,7 @@ pub fn run(
         checker.consumers.deinit(gpa);
     }
     defer checker.flag_of_place.deinit(gpa);
+    defer checker.drops_run.deinit(gpa);
     defer checker.flag_place_ty.deinit(gpa);
     defer checker.field_canon.deinit(gpa);
     defer checker.place_parent.deinit(gpa);
@@ -3527,11 +3709,21 @@ pub fn run(
         const place = kv.key_ptr.*;
         const flag = kv.value_ptr.*;
         const tags = air.instructions.items(.tag);
-        for (checker.consumers.get(place).?.items) |consumer| {
-            if (tags[@backingInt(consumer)] != .gig_move) {
-                return checker.failAt(consumer, "a value of type '{f}' is moved on some control-flow paths but not on others, and one of its moves is not an explicit 'move': write 'move x' wherever it is handed on so that the compiler can track it", .{checker.flag_place_ty.items[flag].fmt(zcu)});
+        var cur = place;
+        while (true) {
+            if (checker.consumers.get(cur)) |list| {
+                for (list.items) |consumer| {
+                    if (tags[@backingInt(consumer)] != .gig_move) {
+                        return checker.failAt(consumer, "a value of type '{f}' is moved on some control-flow paths but not on others, and one of its moves is not an explicit 'move': write 'move x' wherever it is handed on so that the compiler can track it", .{checker.flag_place_ty.items[flag].fmt(zcu)});
+                    }
+                    const gop = try flags.moves.getOrPut(gpa, consumer);
+                    if (!gop.found_existing) gop.value_ptr.* = .empty;
+                    for (gop.value_ptr.items) |known| {
+                        if (known == flag) break;
+                    } else try gop.value_ptr.append(gpa, flag);
+                }
             }
-            try flags.moves.put(gpa, consumer, flag);
+            cur = checker.place_parent.get(cur) orelse break;
         }
     }
 

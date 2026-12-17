@@ -1695,6 +1695,45 @@ fn fnProtoExpr(
     return fnProtoExprInner(gz, scope, ri, node, fn_proto, false);
 }
 
+/// Gig: the `region(...)` clause of a function prototype as the bit sets that ZIR stores. Zero when the
+/// prototype has no clause. Used for a function declaration and for a function type expression.
+fn fnProtoReturnRegionDeps(astgen: *AstGen, fn_proto: Ast.full.FnProto) InnerError!u32 {
+    const tree = astgen.tree;
+    const region_tok = fn_proto.region_token orelse return 0;
+    var deps: Zir.ReturnRegionDeps = .{ .is_explicit = true };
+    var tok = region_tok + 2; // skip `region` and `(`
+    while (tree.tokenTag(tok) != .r_paren) : (tok += 1) {
+        if (tree.tokenTag(tok) != .identifier) continue;
+        const is_deref = tree.tokenTag(tok + 1) == .period_asterisk;
+        const dep_name = try astgen.identAsString(tok);
+        var matched = false;
+        var pi: usize = 0;
+        var pit = fn_proto.iterate(tree);
+        while (pit.next()) |param| : (pi += 1) {
+            if (param.name_token) |pname_tok| {
+                const pname = try astgen.identAsString(pname_tok);
+                if (pname == dep_name) {
+                    if (pi >= 15) {
+                        return astgen.failTok(tok, "region return annotations support the first 15 parameters", .{});
+                    }
+                    const bit: u15 = @as(u15, 1) << @intCast(pi);
+                    if (is_deref) {
+                        deps.deref |= bit;
+                    } else {
+                        deps.direct |= bit;
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if (!matched) {
+            return astgen.failTok(tok, "unknown parameter '{s}' in return region annotation", .{tree.tokenSlice(tok)});
+        }
+    }
+    return deps.toU32();
+}
+
 fn fnProtoExprInner(
     gz: *GenZir,
     scope: *Scope,
@@ -1803,6 +1842,7 @@ fn fnProtoExprInner(
         .is_noinline = false,
         .noalias_bits = noalias_bits,
         .is_unsafe = fn_proto.unsafe_token != null,
+        .return_region_deps = try fnProtoReturnRegionDeps(astgen, fn_proto),
 
         .proto_hash = undefined, // ignored for `body_gz == null`
     });
@@ -4713,41 +4753,7 @@ fn fnDeclInner(
     }
 
     const is_unsafe_fn = fn_proto.unsafe_token != null;
-    const return_region_deps: u32 = rrd: {
-        const region_tok = fn_proto.region_token orelse break :rrd 0;
-        var deps: Zir.ReturnRegionDeps = .{ .is_explicit = true };
-        var tok = region_tok + 2; // skip `region` and `(`
-        while (tree.tokenTag(tok) != .r_paren) : (tok += 1) {
-            if (tree.tokenTag(tok) != .identifier) continue;
-            const is_deref = tree.tokenTag(tok + 1) == .period_asterisk;
-            const dep_name = try astgen.identAsString(tok);
-            var matched = false;
-            var pi: usize = 0;
-            var pit = fn_proto.iterate(tree);
-            while (pit.next()) |param| : (pi += 1) {
-                if (param.name_token) |pname_tok| {
-                    const pname = try astgen.identAsString(pname_tok);
-                    if (pname == dep_name) {
-                        if (pi >= 15) {
-                            return astgen.failTok(tok, "region return annotations support the first 15 parameters", .{});
-                        }
-                        const bit: u15 = @as(u15, 1) << @intCast(pi);
-                        if (is_deref) {
-                            deps.deref |= bit;
-                        } else {
-                            deps.direct |= bit;
-                        }
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-            if (!matched) {
-                return astgen.failTok(tok, "unknown parameter '{s}' in return region annotation", .{tree.tokenSlice(tok)});
-            }
-        }
-        break :rrd deps.toU32();
-    };
+    const return_region_deps = try fnProtoReturnRegionDeps(astgen, fn_proto);
 
     const func_inst = try decl_gz.addFunc(.{
         .src_node = decl_node,

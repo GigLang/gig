@@ -3619,6 +3619,7 @@ fn analyzeFuncBodyInner(
         sema.gig_inst_src.clearRetainingCapacity();
         sema.gig_deinit_fns.clearRetainingCapacity();
         sema.gig_drop_projs.clearRetainingCapacity();
+        sema.gig_spill_allocs.clearRetainingCapacity();
     }
     return .{
         .instructions = sema.air_instructions.slice(),

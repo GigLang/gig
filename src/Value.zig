@@ -854,7 +854,8 @@ pub fn elemValue(val: Value, pt: Zcu.PerThread, index: usize) Allocator.Error!Va
 
 pub fn fieldValue(val: Value, pt: Zcu.PerThread, index: usize) !Value {
     const zcu = pt.zcu;
-    return switch (zcu.intern_pool.indexToKey(val.toIntern())) {
+    // Gig: a value of a qualified type (`unique S`) is the value of the plain type inside a wrapper.
+    return switch (zcu.intern_pool.indexToKey(zcu.intern_pool.unwrapGigVal(val.toIntern()))) {
         .undef => |ty| Value.fromInterned(try pt.intern(.{
             .undef = Type.fromInterned(ty).fieldType(index, zcu).toIntern(),
         })),

@@ -976,6 +976,53 @@ pub fn isAffine(comptime T: type) bool {
     };
 }
 
+/// Returns true if a value of type `T` can hold a borrow: a reference or a slice that is neither `*raw`
+/// nor `unique`, or a `Region` handle. It looks through raw and unique pointers, as the compiler does.
+pub fn containsBorrow(comptime T: type) bool {
+    return containsBorrowSeen(T, &.{});
+}
+
+/// `seen` holds the structs and unions that are being looked at on the way to `T`.
+fn containsBorrowSeen(comptime T: type, comptime seen: []type) bool {
+    // A region handle holds only a raw pointer, but the memory behind it ends with the region. The
+    // qualified forms are types of their own, so each is named here.
+    if (T == std.lang.Region or T == unique std.lang.Region or T == frozen std.lang.Region) return true;
+    return switch (@typeInfo(T)) {
+        .pointer => |info| if (!info.attrs.is_raw and !info.attrs.is_unique)
+            true
+        else
+            containsBorrowSeen(info.child, seen),
+        .optional => |info| containsBorrowSeen(info.child, seen),
+        .error_union => |info| containsBorrowSeen(info.payload, seen),
+        .array => |info| containsBorrowSeen(info.child, seen),
+        .vector => |info| containsBorrowSeen(info.child, seen),
+        .@"struct" => |info| fieldsContainBorrow(T, info.field_types, seen),
+        .@"union" => |info| fieldsContainBorrow(T, info.field_types, seen),
+        else => false,
+    };
+}
+
+fn fieldsContainBorrow(comptime T: type, comptime field_types: []type, comptime seen: []type) bool {
+    // A type that refers to itself (a list node with a raw pointer to the next node): its fields are
+    // being looked at already, and a borrow in them is found there.
+    if (typeIsIn(seen, T, 0)) return false;
+    // Nested very deeply: give the safe answer.
+    if (seen.len >= 64) return true;
+    return typesContainBorrow(field_types, 0, seen ++ &[1]type{T});
+}
+
+fn typeIsIn(comptime types: []type, comptime T: type, comptime i: usize) bool {
+    if (i == types.len) return false;
+    if (types[i] == T) return true;
+    return typeIsIn(types, T, i + 1);
+}
+
+fn typesContainBorrow(comptime types: []type, comptime i: usize, comptime seen: []type) bool {
+    if (i == types.len) return false;
+    if (containsBorrowSeen(types[i], seen)) return true;
+    return typesContainBorrow(types, i + 1, seen);
+}
+
 fn typesContainAffine(comptime types: []type, comptime i: usize) bool {
     if (i == types.len) return false;
     if (isAffine(types[i])) return true;

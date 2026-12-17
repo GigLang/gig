@@ -399,6 +399,10 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
         align_out.* = field_align;
         if (struct_obj.field_is_comptime_bits.get(ip, field_idx)) {
             assert(struct_obj.layout == .auto); // comptime fields not allowed in extern or packed structs
+            // Gig: every read of a `comptime` field produces its value again, so the value cannot be owned.
+            if (field_ty.isAffine(zcu)) {
+                return sema.fail(&block, block.src(.{ .container_field_type = @intCast(field_idx) }), "a 'comptime' field cannot have the owned type '{f}'", .{field_ty.fmt(zcu)});
+            }
             struct_obj.field_runtime_order.get(ip)[field_idx] = .omitted; // comptime fields are not in the runtime order
             any_comptime_fields = true;
             continue; // `comptime` fields do not contribute to the struct layout

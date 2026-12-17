@@ -91,13 +91,13 @@ blocks it, **OUT-OF-SCOPE**. The per-item tables are in the batch notes.
   of a `@Vector`, and 128-bit `@mulWithOverflow`/`@popCount`/`@byteSwap` crash or are rejected; `start.gig` fails
   with `invalid constraint: 'X'`, so **no aarch64 executable can be built**. All aarch64 code in the port is
   compile-checked and disassembled only.
-* **Sema/comptime**: `@typeInfo(@TypeOf(x))` with `x: unique S` crashes (`zirTypeInfo`); `@Pointer(...)` aborts
-  with "std.lang is corrupt"; comptime recursion deeper than a few hundred (tail calls) or about 4000 calls
-  aborts the compiler; `unsafe` code, in particular raw-pointer writes, cannot be evaluated at comptime, so
-  comptime tables are built by `++` recursion and `arrayGenerate` is run-time only.
-* **Soundness and checker**: a borrow stored in a struct field is not tracked (a hole); a copied `Allocator`
-  counts as a live borrow of its source and a scalar read from `&self` before `try f(move x)` is reported as live
-  (both false positives).
+* **Sema/comptime**: `@Pointer(...)` aborts with "std.lang is corrupt"; comptime recursion deeper than a few
+  hundred (tail calls) or about 4000 calls aborts the compiler; `unsafe` code, in particular raw-pointer
+  writes, cannot be evaluated at comptime, so comptime tables are built by `++` recursion and `arrayGenerate`
+  is run-time only. (`@typeInfo(@TypeOf(x))` with `x: unique S` crashed during the port; it works now.)
+* **Checker**: a copied `Allocator` counts as a live borrow of its source and a scalar read from `&self` before
+  `try f(move x)` is reported as live (both false positives). (During the port a borrow stored in a struct
+  field was not tracked, which was a hole; the program in the container notes is rejected now.)
 * **Toolchain**: `Target.Cpu.Arch.endian()` is missing, so `std.lang.Endian.native` does not compile
   (`mem.native_endian` is the workaround); `**` array repetition is rejected; `@bitCast` to an extern struct is
   rejected; `--test-filter` with no match, and tests in files nothing references, are silently ignored; the test

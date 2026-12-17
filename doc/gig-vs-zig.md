@@ -41,7 +41,11 @@ const l1 = push(move l0, 1);   // l0 is moved; using it again is an error
 ```
 
 Moves can be partial (a field of a `unique` struct) and per path: a value moved on one branch only is
-tracked as "maybe moved" and its destructor is guarded by a runtime drop flag.
+tracked as "maybe moved" and its destructor is guarded by a runtime drop flag; a field that is destroyed on
+its own has its own flag. Every transfer of such a value is written with `move`, including a copy into a
+result (`if (c) .{ ... } else move b`). A second name in a block that runs on some paths only, or in a loop,
+is such a transfer too (`const b = move a;`, `if (move opt) |v|`, `switch (move u)`): without `move` the
+value would be destroyed under the second name, and a destructor sets no flag.
 
 ### Borrows, `freeze` and regions
 
@@ -51,7 +55,9 @@ is rejected if any borrow is still alive. A `frozen T` can be shared freely, inc
 
 `region name { ... }` is a lexical arena (`name.dupe(u8, ...)`). A reference that escapes the region, or a
 function's stack frame, is a compile error. Functions can say which input regions a result borrows from
-(`return_regions` in `std.lang.Type.Fn.Attributes`).
+(`return_regions` in `std.lang.Type.Fn.Attributes`). The annotation is part of the function's type: a
+function coerces to a function pointer type that carries an annotation only if it promises no more than that
+type does.
 
 ### Destructors and linear types
 
@@ -91,7 +97,9 @@ C back end.
 
 Raw pointers, inline `asm`, pointer casts, `@ptrFromInt`/`@intFromPtr`, non-POD `@bitCast`, `undefined`,
 untagged unions, `@export`/`@extern` and calls to `unsafe fn` are only allowed inside `unsafe { }` or an
-`unsafe fn`. The runtime itself (fibers, threads, the region arena) is written in Gig with `unsafe` blocks.
+`unsafe fn`. The check applies wherever code is evaluated, also in the operand of `@TypeOf` and in a
+function that is called at compile time. The runtime itself (fibers, threads, the region arena) is written in
+Gig with `unsafe` blocks.
 
 `std.lang.Optimize.runtimeSafety()` reports the default for an optimization mode. It returns `true`
 for `.debug`, `.safe`, `.fast` and `.small`. A local `@setRuntimeSafety(false)` requires an `unsafe`
@@ -135,7 +143,11 @@ operations. The ZIR cache key includes the size of the instruction enums so an o
 `must_consume` and `deinit`, and emits marker instructions into AIR: `gig_move`, `gig_freeze`,
 `gig_region_begin/end`, `gig_scope_begin/end`, `gig_spawn` and `gig_drop`. A `scope`, `spawn` or `join` is
 turned into ordinary calls of `std.lang.Scope.init/initIo/cancel/drain/spawnTask` and the handle's `join`; the
-markers exist only so the checker can see them. Reflection (`std.lang.Type`) exposes the Gig attributes.
+markers exist only so the checker can see them. An owned value that is known at compile time becomes a
+`gig_move` instruction when it enters run-time code, so the checker sees one owner for it. For the same reason
+an owned value cannot be a `comptime` field or a `comptime` argument, an owned struct, union or enum must
+have a size at run time and cannot hold compile-time-only data (a `type` field), and an owned value cannot be
+read out of compile-time memory through a pointer or a slice, also not by a capture of a `switch`. Reflection (`std.lang.Type`) exposes the Gig attributes.
 
 ### The checker (`src/Gig/Check.zig`)
 
@@ -143,17 +155,25 @@ A pass over AIR after Sema. It tracks *places* (an allocation or SSA value and i
 `initialized | moved | maybe_moved | empty`, joining at control-flow merges and refining on null and error checks
 (`if (x) |v|`). From that it reports use after move, partial-move conflicts, conflicting
 shared borrows, `freeze` with a live borrow, references escaping a region or frame, task handles escaping
-their scope, borrowed memory outliving a task, unsafe tail calls, and leaked `must_consume` values. For a
-destructor type that is moved on only some paths it allocates a drop flag instead of failing, and it requires
-every consumer of a flagged value to be an explicit `move`.
+their scope, borrowed memory outliving a task, unsafe tail calls, and leaked `must_consume` values. A store of
+an owned value is a move, unless Sema marked the destination as a slot that it made only to take an address.
+For a destructor type that is moved on only some paths it allocates a drop flag instead of failing, one for
+each place that is destroyed on its own (so a field can have its own flag), and it requires every consumer of
+a flagged value to be an explicit `move`. A destructor sets no flag: a value that was destroyed under a second
+name on some paths only, or in a loop, is an error at the next point where it would be destroyed. The same
+holds for a value that is destroyed as a whole (a struct with `deinit`, an optional, a union) after a part of
+it was moved out or destroyed on some path; the checker keeps that fact per path, because the place states
+cannot tell it after a join.
 
 ### Lowering (`src/Gig/Lower.zig`)
 
 Rewrites function bodies in place, keeping instruction counts fixed except where a marker is wrapped into a
 block. It turns `gig_drop` into a `deinit` call, or for a flagged value into
 `{ moved = load flag; flag = false; if (!moved) deinit }`; turns `gig_move` of a flagged value into a flag
-store; turns an `initInline` region into a block that reserves 2 KiB in the caller's frame; and turns a self
-tail call into a branch back to the function entry, so the stack is O(1) on every back end.
+store, or into a block of stores when the move covers several flagged places (`move p` sets the flags of
+`p.first` and `p.second`); turns an `initInline` region into a block that reserves 2 KiB in the caller's
+frame; and turns a self tail call into a branch back to the function entry, so the stack is O(1) on every
+back end.
 
 ### Runtime (written in Gig, in `lib/std/`)
 

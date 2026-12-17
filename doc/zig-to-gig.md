@@ -115,7 +115,9 @@ _ = seen;
 
 **Disjoint field moves and conditional moves:**
 - You can borrow one field (`const by = &pair.y;`) while moving a sibling field (`consume(move pair.x);`), provided `pair`'s type does not define a custom `deinit` destructor.
-- If a `unique` value with a `deinit` destructor is moved in only one branch of an `if`/`switch`, the compiler synthesizes a 1-byte stack drop flag so the other path still cleans it up; every move of that binding must be written with an explicit `move`.
+- If a `unique` value with a `deinit` destructor is moved in only one branch of an `if`/`switch`, the compiler synthesizes a 1-byte stack drop flag so the other path still cleans it up; every move of that binding must be written with an explicit `move`. A copy into a result is such a move: write `const x: unique T = if (c) .{ ... } else move b;`.
+- A second name does not move a value: after `const b = a;`, or in `if (opt) |v|`, the value is destroyed where the second name ends. Inside a branch or a loop body that would destroy it on some paths only, which the compiler rejects; say `move` there (`const b = move a;`, `if (move opt) |v|`, `switch (move u)`, `const x, const y = move pair;`).
+- A struct with `deinit`, an optional, a union and an error union are destroyed as a whole, so no part of them may be moved out or destroyed on its own while the value stays. Take the whole value first: `if (move opt) |pair| consume(move pair.x);`.
 
 ### 1.3 Updating Arrays and Filling Output Buffers
 
@@ -407,6 +409,8 @@ Gig never requires Rust-style lifetime type parameters on structs. When a functi
 - `region(self.*)` — returned borrow comes from data stored *inside* `self`'s pointee rather than the short-lived `&Self` borrow itself (used on container getters like `ArrayList.get`).
 - `region()` — returned borrow references only static memory.
 
+A pointer to a function keeps the function's clause (`const f = &pickFirst;`), and a function converts to a pointer type that carries a clause only if it promises no more than that type. A pointer type without a clause, such as `&fn ([]u8, []u8) []u8`, accepts every function with that signature and is checked conservatively: the result is tied to all borrowed arguments.
+
 **Gig:**
 ```gig
 fn pickFirst(a: []u8, b: []u8) region(a) []u8 {
@@ -531,7 +535,7 @@ Zig's old `async`/`suspend`/`resume`/`nosuspend`/`anyframe` keywords are removed
 - **No `async` function coloring:** tasks are stackful coroutines (1 MiB guard-paged fibers by default), so any ordinary function can yield via `std.lang.yieldNow()` or `try io.yield()`.
 - **Same code runs on OS threads:** pass `io` from `std.Io.Threaded` into `scope(io)` and each `spawn` runs in parallel on its own OS thread (Linux `x86_64`).
 - `join task` consumes the affine task handle once (double-`join` and escaping task handles are compile errors).
-- Any memory borrowed by a spawned task must outlive the `scope` and be safe to share (`frozen T`, plain immutable data, or `&T` where `T` declares `pub const is_sync = true;`).
+- Any memory borrowed by a spawned task must outlive the `scope` and be safe to share (`frozen T`, plain immutable data, or `&T` where `T` is `Sync`: plain data, or a type that declares an audited `pub unsafe fn unsafeSync() void`, such as `std.sync.Mutex(T)`).
 
 **Zig:**
 ```zig
@@ -590,7 +594,9 @@ fn worker(io: std.Io, step_id: u64) !u64 {
 
 In Zig, `std.Thread.Mutex` protects nothing in the type system: nothing stops reading or mutating the guarded variable without holding the lock.
 
-In Gig, `std.sync.Mutex(T)` **owns** `unique T`. `mtx.acquire()` returns both an affine `unique LockToken(T)` and the `unique T` value moved out of the cell; `mtx.release(move tok, move updated)` consumes both back to unlock. Because `Mutex(T)` declares `pub const is_sync = true;`, `&mtx` can be passed directly into concurrent `spawn` tasks!
+In Gig, `std.sync.Mutex(T)` **owns** `unique T`. `mtx.acquire()` returns both an affine `unique LockToken(T)` and the `unique T` value moved out of the cell; `mtx.release(move tok, move updated)` consumes both back to unlock. Because `Mutex(T)` declares itself `Sync` (`pub unsafe fn unsafeSync() void`, with `SyncRequiresSend = unique T`), `&mtx` can be passed directly into concurrent `spawn` tasks!
+
+`T` must not contain borrows: `release` stores the value in the mutex, which can outlive what the value borrows. The limit is checked at compile time (`std.meta.containsBorrow`) and it is wide: besides `&U` and `[]U` fields it excludes `OwnedSlice`, `ArrayList` and every other type that carries an allocator. Raw pointers are not borrows, so a type that refers to itself through them (a list node with `next: ?*raw Node`) is accepted. Protect plain data, as in the example below.
 
 **Zig:**
 ```zig

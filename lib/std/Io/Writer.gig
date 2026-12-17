@@ -349,13 +349,24 @@ pub const Allocating = struct {
         ptr: ?[*]raw u8,
         len: usize,
         cap: usize,
+        /// True when `written` has handed out a view of the current block.
+        viewed: bool,
+        /// Blocks that were replaced while a view of them could be alive. A view borrows the `Allocating`,
+        /// so these blocks are kept until the `Allocating` ends.
+        retired: ?*raw Retired,
+    };
+
+    const Retired = struct {
+        next: ?*raw Retired,
+        ptr: [*]raw u8,
+        cap: usize,
     };
 
     pub fn init(allocator: Allocator) Allocator.Error!unique Allocating {
         return unsafe blk: {
             const raw_bytes = try allocator.vtable.allocBytes(allocator.ptr, @sizeOf(State), @alignOf(State));
             const s: *raw State = @ptrCast(@alignCast(raw_bytes));
-            s.* = .{ .allocator = allocator, .ptr = null, .len = 0, .cap = 0 };
+            s.* = .{ .allocator = allocator, .ptr = null, .len = 0, .cap = 0, .viewed = false, .retired = null };
             break :blk .{ .state = s };
         };
     }
@@ -373,10 +384,14 @@ pub const Allocating = struct {
         };
     }
 
-    /// The bytes written so far. It is invalidated by the next write.
+    /// The bytes written so far. The slice stays valid as long as the `Allocating` lives. A later write does
+    /// not change these bytes; `clearRetainingCapacity` followed by a write may.
     pub fn written(self: &Allocating) []u8 {
         return unsafe blk: {
             const p = self.state.ptr orelse break :blk &.{};
+            // An empty view reads nothing, so the block need not be kept for it.
+            if (self.state.len == 0) break :blk &.{};
+            self.state.viewed = true;
             const ro: [*]raw const u8 = p;
             break :blk ro[0..self.state.len];
         };
@@ -413,6 +428,7 @@ pub const Allocating = struct {
             if (s.ptr) |p| {
                 if (s.cap > 0) s.allocator.vtable.freeBytes(s.allocator.ptr, p, s.cap);
             }
+            freeRetired(s.allocator, s.retired);
             const allocator = s.allocator;
             const raw_bytes: [*]raw u8 = @ptrCast(s);
             allocator.vtable.freeBytes(allocator.ptr, raw_bytes, @sizeOf(State));
@@ -433,13 +449,40 @@ pub const Allocating = struct {
         if (capacity <= s.cap) return;
         const doubled = s.cap * 2;
         const new_cap = if (doubled > capacity and doubled >= 64) doubled else if (capacity < 64) 64 else capacity;
-        const raw_bytes = try s.allocator.vtable.allocBytes(s.allocator.ptr, new_cap, 1);
+        // A view of the old block may be alive. It borrows the `Allocating`, not the block, so the checker
+        // cannot stop this call. Keep the old block until the `Allocating` ends.
+        const node: ?*raw Retired = if (s.ptr != null and s.viewed) blk: {
+            const node_bytes = try s.allocator.vtable.allocBytes(s.allocator.ptr, @sizeOf(Retired), @alignOf(Retired));
+            break :blk @ptrCast(@alignCast(node_bytes));
+        } else null;
+        const raw_bytes = s.allocator.vtable.allocBytes(s.allocator.ptr, new_cap, 1) catch |err| {
+            if (node) |n| {
+                const node_bytes: [*]raw u8 = @ptrCast(n);
+                s.allocator.vtable.freeBytes(s.allocator.ptr, node_bytes, @sizeOf(Retired));
+            }
+            return err;
+        };
         if (s.ptr) |old| {
             copyRaw(raw_bytes, old, s.len, 0);
-            s.allocator.vtable.freeBytes(s.allocator.ptr, old, s.cap);
+            if (node) |n| {
+                n.* = .{ .next = s.retired, .ptr = old, .cap = s.cap };
+                s.retired = n;
+            } else {
+                s.allocator.vtable.freeBytes(s.allocator.ptr, old, s.cap);
+            }
         }
         s.ptr = raw_bytes;
         s.cap = new_cap;
+        s.viewed = false;
+    }
+
+    unsafe fn freeRetired(allocator: Allocator, first: ?*raw Retired) void {
+        const node = first orelse return;
+        const next = node.next;
+        allocator.vtable.freeBytes(allocator.ptr, node.ptr, node.cap);
+        const node_bytes: [*]raw u8 = @ptrCast(node);
+        allocator.vtable.freeBytes(allocator.ptr, node_bytes, @sizeOf(Retired));
+        tail return freeRetired(allocator, next);
     }
 
     unsafe fn copyRaw(dst: [*]raw u8, src: [*]raw u8, n: usize, i: usize) void {

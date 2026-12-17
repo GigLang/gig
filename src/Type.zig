@@ -1352,6 +1352,11 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
             if (fn_info.is_noinline) {
                 try writer.writeAll("noinline ");
             }
+            // Gig: `unsafe` and `region(...)` are part of the type; two types that differ only in them
+            // must not print the same.
+            if (fn_info.is_unsafe) {
+                try writer.writeAll("unsafe ");
+            }
             try writer.writeAll("fn (");
             const param_types = fn_info.param_types.get(&zcu.intern_pool);
             for (param_types, 0..) |param_ty, i| {
@@ -1389,6 +1394,29 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
                         frontend.fmtId(@tagName(fn_info.cc)),
                     }),
                     else => try writer.print("callconv({any}) ", .{fn_info.cc}),
+                }
+            }
+            {
+                // A function type has no parameter names: `#1` is the second parameter.
+                const deps = frontend.Zir.ReturnRegionDeps.fromU32(fn_info.return_region_deps);
+                if (deps.hasAnnotation()) {
+                    try writer.writeAll("region(");
+                    var first = true;
+                    var i: u4 = 0;
+                    while (i < 15) : (i += 1) {
+                        const bit = @as(u15, 1) << i;
+                        if (deps.direct & bit != 0) {
+                            if (!first) try writer.writeAll(", ");
+                            first = false;
+                            try writer.print("#{d}", .{i});
+                        }
+                        if (deps.deref & bit != 0) {
+                            if (!first) try writer.writeAll(", ");
+                            first = false;
+                            try writer.print("#{d}.*", .{i});
+                        }
+                    }
+                    try writer.writeAll(") ");
                 }
             }
             if (fn_info.return_type == .generic_poison_type) {
