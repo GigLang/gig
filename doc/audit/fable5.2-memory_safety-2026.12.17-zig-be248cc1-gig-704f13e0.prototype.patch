@@ -1025,3 +1025,386 @@
              return unsafe blk: {
                  const raw_bytes = try allocator.vtable.allocBytes(allocator.ptr, @sizeOf(Cell), @alignOf(Cell));
                  const cell: *raw Cell = @ptrCast(@alignCast(raw_bytes));
+--- a/doc/gig-keywords.md
++++ b/doc/gig-keywords.md
+@@ -54,6 +54,10 @@
+ - **Deterministic Scope-Exit Drops & Linear Types (`src/Sema.zig`):**
+   - **Automatic destructors (`deinit`):** If `T` defines `pub fn deinit(self: unique T) void`, `AstGen` and `Sema` schedule an automatic `gig_drop` on every scope-exit path (normal fallthrough, `break`, `return`, `try` error propagation) in strict reverse declaration order, unless the binding was already moved. Structs/tuples without their own `deinit`, optionals, error unions, arrays, and tagged unions recursively drop their owned fields/payloads.
+   - **Linear `must_consume` types:** If `T` (or an owned field) declares `pub const must_consume = true;`, silently dropping an unmoved `unique T` at scope exit is a compile error; it must be explicitly consumed (e.g., `conn.close(io)`).
++- **Owned Values Are Tracked As Instructions (`src/Sema.zig` `gigOwnComptimeValue`):** `Check.zig` tracks AIR instructions, so every owned value in run-time code has to be one.
++  - An owned value that is known at compile time (`const t: unique Token = .{ .id = 1 };`) is wrapped in a `gig_move` where it enters run-time code. It then has one owner like any other value: a second use is *"use of moved unique value"* and its destructor runs once.
++  - An owned value cannot be passed to a `comptime` parameter and cannot be the value of a `comptime` field: every read of such a parameter or field would be another owner of the same value.
++  - A `unique` struct, union or enum must have a size at run time. A value of an owned type without fields, or with only zero-bit fields, is rejected (*"has no size at run time, so its ownership cannot be tracked; give the type a field"*), so a token type needs one field such as `pad: u8 = 0`. `unique void` and `[0]unique T` have nothing to track and stay valid.
+ 
+ #### Translation into C Code
+ 
+@@ -99,13 +103,15 @@
+   - Moving a place while **any** overlapping shared borrow (`&T` or `[]T`) is still live is a compile error.
+   - Moving an outer affine binding inside a `while`/`for` loop body is rejected on the loop back-edge check (*"value moved in previous iteration"*).
+ - **Conditional Moves & Drop Flags:**
+-  - If a value with a `deinit` destructor is moved in only one arm of an `if` or `switch`, its merged state becomes `maybe_moved`. `Check.zig` allocates a 1-byte runtime drop flag for that binding and requires every consumer of that binding to write an explicit `move`.
++  - If a value with a `deinit` destructor is moved in only one arm of an `if` or `switch`, its merged state becomes `maybe_moved`. `Check.zig` allocates a 1-byte runtime drop flag for each place that is dropped on its own (the binding, or each owned field of a struct without `deinit`) and requires every consumer of a flagged place, and of a place that encloses it, to write an explicit `move`.
++  - **A store is a consumer.** Storing an owned value into a result location moves it: in `const x: unique T = if (c) .{ ... } else b;` the `else` arm copies `b` into `x`, so `b` is moved on one path only and the arm must be written `else move b`. (`Sema` records the slots that it creates only to take an address in `gig_spill_allocs`; a store into such a slot stays an alias.)
++  - **A second name is not a move, and a destructor sets no flag.** `const b = a;`, a by-value capture (`if (opt) |v|`, `switch (u) { .x => |v| ... }`) and destructuring (`const x, const y = pair;`) give the value a second name; it is destroyed when the block of that name ends. That is fine when it happens on every path, as with a second name in the block of the first one, or with `if (opt) |v|` directly in that block (on the other path `opt` is `null`). It is a compile error when the value is destroyed under the second name on some paths and is still alive on others (*"…is destroyed on some control-flow paths before its scope ends, because it is bound to another name in an inner block…"*), or in a loop that it was created outside of (*"…created outside the loop is destroyed inside it…"*). Typical cases are a second name inside an `if` or a loop body, and a `switch` on a union in which only some prongs capture an owned payload. Write the transfer instead: `const b = move a;`, `const v = move h.buf;`, `if (move opt) |v|`, `switch (move u)`, `const x, const y = move pair;`.
+   - If a `must_consume` linear value is moved on only some paths without being consumed on the others, compilation fails immediately.
+ 
+ #### Translation into C Code
+ 
+ - **Unconditional `move` (zero instructions):** In `Gig/Lower.zig`, `gig_move` maps the instruction's `Air.Inst.Index` directly to its operand in `forward_map` and removes the instruction. In C, **no extra copy, wrapper, or statement is emitted**—the underlying C local or argument variable is passed directly.
+-- **Conditional `move` (stack `bool` drop flag):** When `Check.zig` assigns a drop flag (`Lower.zig`), the function prologue allocates `bool flag = false;`, the `move` site becomes `flag = true;`, and the scope-exit drop checks `!flag` before calling `deinit`:
++- **Conditional `move` (stack `bool` drop flag):** When `Check.zig` assigns a drop flag (`Lower.zig`), the function prologue allocates `bool flag = false;`, the `move` site becomes `flag = true;` (one store for each flag when the `move` covers several flagged fields), and the scope-exit drop checks `!flag` before calling `deinit`:
+ 
+ ```gig
+ // Gig
+@@ -267,7 +273,7 @@
+ #### Semantics
+ 
+ 1. **Named Region Block (`region name { ... }`):**
+-   - Runtime-only (rejected at `comptime`). Binds `<identifier>` as an immutable local constant of type `std.lang.Region` (`lib/std/lang.gig`)—a chunked arena providing `.alloc(T, n)`, `.create(T)`, `.dupe(T, slice)`, `.dupeZ(T, slice)`, and `.allocator()`.
++   - Runtime-only (rejected at `comptime`). Binds `<identifier>` as an immutable local constant of type `std.lang.Region` (`lib/std/lang.gig`)—a chunked arena providing `.alloc(T, n)`, `.create(T)`, `.dupe(T, slice)`, `.dupeZ(T, slice)`, and `.allocator()`. `dupe` copies the elements bit by bit, so it rejects an affine `T` at compile time (as `Allocator.dupe` does), and a copy of elements that are borrows keeps borrowing what they borrow.
+    - `AstGen.gigRegionBlockExpr` registers a LIFO `.gig_region_end` cleanup on **every** exit path out of the block (normal completion, `break :blk val`, early `return`, or `try` error unwind).
+    - **Escape checking (`src/Gig/Check.zig` Pass B):** Every reference/slice allocated from `<identifier>` is tagged with `.named_region = { region_id, depth }`. Returning such a reference from the function or breaking/storing it into an outer scope that outlives `region <identifier>`—including via a labeled `region r blk: { break :blk ...; }` result—is a compile error (*"borrowed value escapes lexical region (dangling reference)"*). Performing `tail return` inside an active `region` block is also rejected.
+    - Outer regions **can** allocate values inside inner blocks and return them outward (e.g., `region conn { const id = parse: { ... break :parse try conn.dupe(u8, hdr); }; }`).
+@@ -276,9 +282,10 @@
+    - **Without `region(...)`:** If a function returns a borrowed type (`&T`, `[]T`, or a struct containing borrows), callers conservatively tie the result's lifetime to the **shortest** lifetime among all borrowed arguments.
+    - **With `region(a, b.*)`:**
+      - `a` (`direct` bit): The returned borrow may directly alias/slice parameter `a` (or allocate from `a` if `a` is a `std.lang.Region` handle).
+-     - `b.*` (`deref` bit): The returned borrow is copied out of `b`'s pointee (`pointeeValueOrigin`), decoupling its lifetime from a short-lived `&Holder` pointer `b` itself while keeping it tied to the lifetime of the data stored inside `b.*`.
++     - `b.*` (`deref` bit): The returned borrow is copied out of `b`'s pointee (`pointeeValueOrigin`), decoupling its lifetime from a short-lived `&Holder` pointer `b` itself while keeping it tied to the lifetime of the data stored inside `b.*`. It stands for the borrows stored in `b.*`, never for a pointer into `b`'s own memory (that is `b`), and it adds nothing when the pointee type holds no borrow: `Allocator.dupe(T, m)` is `region(self, m.*)`, so a copy of bytes depends on the allocator only and a copy of slices also on what those slices borrow.
+      - `region()` (empty): The returned borrow may only reference `.static` data, independent of all parameters.
+    - Verified both inside the callee body (`Check.checkOriginValidAt`) and at every call site.
++   - **Function pointers (`Sema.coerceInMemoryAllowedFns`):** The clause is part of a function's type, and a pointer to the function carries it (`&pickA`, `&@TypeOf(pickA)`). When the return type can hold a borrow, a function coerces to a pointer type that carries a clause only if it declares one itself and that clause lists no more than the pointer type's (a `.*` entry is also covered by a direct one). A pointer type without a clause accepts every function, and a call through it ties the result to all borrowed arguments. Two function pointers with different clauses have no common type, so `if (c) &pickA else &pickB` needs a result type. *(A clause written in a function type expression is parsed but not recorded: `&fn (a: []u8, b: []u8) region(a) []u8` is the type `&fn ([]u8, []u8) []u8`.)*
+ 
+ #### Translation into C Code
+ 
+@@ -554,6 +561,7 @@
+   - Entering an `unsafe { ... }` block or the body of an `unsafe fn` sets `Block.unsafe_ctx = true`; nested safe `fn` bodies reset `unsafe_ctx = false`.
+   - `unsafe fn` sets `is_unsafe = true` on `InternPool.Key.FuncType`. A safe `fn` coerces to an `unsafe fn` pointer, **never** `unsafe fn` to safe `fn` (`Sema.coerceInMemoryAllowedFns`).
+   - **Implicit drops disabled:** Inside an `unsafe` context (`Sema.zirGigDrop`), automatic scope-exit `deinit` drops and `must_consume` drop checks are suppressed—`unsafe` code manages resource lifetimes manually (though affine move/borrow rules on safe types still run in `Check.zig`).
++  - **No exemption for `@TypeOf`:** The operand of `@TypeOf` is analyzed with the `unsafe_ctx` of the code around it. An operation from the list below needs `unsafe` there as well, and so does everything the operand evaluates (a function it calls at `comptime`, a generic type it instantiates). The parameter types and the return type of an `unsafe fn` are outside the function's `unsafe` context, so `unsafe fn get(p: *raw const T) @TypeOf(p.*)` is rejected; name the type instead.
+ - **Operations Gated by `sema.requireUnsafe`:**
+   - Calling or `spawn`ing an `unsafe fn` or `extern` function;
+   - Dereferencing (`p.*`), writing through (`p.* = val`), indexing (`p[i]`), slicing (`p[a..b]`), or performing pointer arithmetic (`p + i`, `p - i`) on raw pointers (`*raw T`, `[*]raw T`, `[]raw T`), and capturing non-`unique` raw pointers in `spawn`;
+--- a/doc/gig-vs-zig.md
++++ b/doc/gig-vs-zig.md
+@@ -41,7 +41,11 @@
+ ```
+ 
+ Moves can be partial (a field of a `unique` struct) and per path: a value moved on one branch only is
+-tracked as "maybe moved" and its destructor is guarded by a runtime drop flag.
++tracked as "maybe moved" and its destructor is guarded by a runtime drop flag; a field that is destroyed on
++its own has its own flag. Every transfer of such a value is written with `move`, including a copy into a
++result (`if (c) .{ ... } else move b`). A second name in a block that runs on some paths only, or in a loop,
++is such a transfer too (`const b = move a;`, `if (move opt) |v|`, `switch (move u)`): without `move` the
++value would be destroyed under the second name, and a destructor sets no flag.
+ 
+ ### Borrows, `freeze` and regions
+ 
+@@ -51,7 +55,9 @@
+ 
+ `region name { ... }` is a lexical arena (`name.dupe(u8, ...)`). A reference that escapes the region, or a
+ function's stack frame, is a compile error. Functions can say which input regions a result borrows from
+-(`return_regions` in `std.lang.Type.Fn.Attributes`).
++(`return_regions` in `std.lang.Type.Fn.Attributes`). The annotation is part of the function's type: a
++function coerces to a function pointer type that carries an annotation only if it promises no more than that
++type does.
+ 
+ ### Destructors and linear types
+ 
+@@ -91,7 +97,9 @@
+ 
+ Raw pointers, inline `asm`, pointer casts, `@ptrFromInt`/`@intFromPtr`, non-POD `@bitCast`, `undefined`,
+ untagged unions, `@export`/`@extern` and calls to `unsafe fn` are only allowed inside `unsafe { }` or an
+-`unsafe fn`. The runtime itself (fibers, threads, the region arena) is written in Gig with `unsafe` blocks.
++`unsafe fn`. The check applies wherever code is evaluated, also in the operand of `@TypeOf` and in a
++function that is called at compile time. The runtime itself (fibers, threads, the region arena) is written in
++Gig with `unsafe` blocks.
+ 
+ `std.lang.Optimize.runtimeSafety()` reports the default for an optimization mode. It returns `true`
+ for `.debug`, `.safe`, `.fast` and `.small`. A local `@setRuntimeSafety(false)` requires an `unsafe`
+@@ -135,7 +143,10 @@
+ `must_consume` and `deinit`, and emits marker instructions into AIR: `gig_move`, `gig_freeze`,
+ `gig_region_begin/end`, `gig_scope_begin/end`, `gig_spawn` and `gig_drop`. A `scope`, `spawn` or `join` is
+ turned into ordinary calls of `std.lang.Scope.init/initIo/cancel/drain/spawnTask` and the handle's `join`; the
+-markers exist only so the checker can see them. Reflection (`std.lang.Type`) exposes the Gig attributes.
++markers exist only so the checker can see them. An owned value that is known at compile time becomes a
++`gig_move` instruction when it enters run-time code, so the checker sees one owner for it. For the same reason
++an owned value cannot be a `comptime` field or a `comptime` argument, and an owned struct, union or enum must
++have a size at run time. Reflection (`std.lang.Type`) exposes the Gig attributes.
+ 
+ ### The checker (`src/Gig/Check.zig`)
+ 
+@@ -143,17 +154,22 @@
+ `initialized | moved | maybe_moved | empty`, joining at control-flow merges and refining on null and error checks
+ (`if (x) |v|`). From that it reports use after move, partial-move conflicts, conflicting
+ shared borrows, `freeze` with a live borrow, references escaping a region or frame, task handles escaping
+-their scope, borrowed memory outliving a task, unsafe tail calls, and leaked `must_consume` values. For a
+-destructor type that is moved on only some paths it allocates a drop flag instead of failing, and it requires
+-every consumer of a flagged value to be an explicit `move`.
++their scope, borrowed memory outliving a task, unsafe tail calls, and leaked `must_consume` values. A store of
++an owned value is a move, unless Sema marked the destination as a slot that it made only to take an address.
++For a destructor type that is moved on only some paths it allocates a drop flag instead of failing, one for
++each place that is destroyed on its own (so a field can have its own flag), and it requires every consumer of
++a flagged value to be an explicit `move`. A destructor sets no flag: a value that was destroyed under a second
++name on some paths only, or in a loop, is an error at the next point where it would be destroyed.
+ 
+ ### Lowering (`src/Gig/Lower.zig`)
+ 
+ Rewrites function bodies in place, keeping instruction counts fixed except where a marker is wrapped into a
+ block. It turns `gig_drop` into a `deinit` call, or for a flagged value into
+ `{ moved = load flag; flag = false; if (!moved) deinit }`; turns `gig_move` of a flagged value into a flag
+-store; turns an `initInline` region into a block that reserves 2 KiB in the caller's frame; and turns a self
+-tail call into a branch back to the function entry, so the stack is O(1) on every back end.
++store, or into a block of stores when the move covers several flagged places (`move p` sets the flags of
++`p.first` and `p.second`); turns an `initInline` region into a block that reserves 2 KiB in the caller's
++frame; and turns a self tail call into a branch back to the function entry, so the stack is O(1) on every
++back end.
+ 
+ ### Runtime (written in Gig, in `lib/std/`)
+ 
+--- a/doc/stdlib-port.md
++++ b/doc/stdlib-port.md
+@@ -91,13 +91,13 @@
+   of a `@Vector`, and 128-bit `@mulWithOverflow`/`@popCount`/`@byteSwap` crash or are rejected; `start.gig` fails
+   with `invalid constraint: 'X'`, so **no aarch64 executable can be built**. All aarch64 code in the port is
+   compile-checked and disassembled only.
+-* **Sema/comptime**: `@typeInfo(@TypeOf(x))` with `x: unique S` crashes (`zirTypeInfo`); `@Pointer(...)` aborts
+-  with "std.lang is corrupt"; comptime recursion deeper than a few hundred (tail calls) or about 4000 calls
+-  aborts the compiler; `unsafe` code, in particular raw-pointer writes, cannot be evaluated at comptime, so
+-  comptime tables are built by `++` recursion and `arrayGenerate` is run-time only.
+-* **Soundness and checker**: a borrow stored in a struct field is not tracked (a hole); a copied `Allocator`
+-  counts as a live borrow of its source and a scalar read from `&self` before `try f(move x)` is reported as live
+-  (both false positives).
++* **Sema/comptime**: `@Pointer(...)` aborts with "std.lang is corrupt"; comptime recursion deeper than a few
++  hundred (tail calls) or about 4000 calls aborts the compiler; `unsafe` code, in particular raw-pointer
++  writes, cannot be evaluated at comptime, so comptime tables are built by `++` recursion and `arrayGenerate`
++  is run-time only. (`@typeInfo(@TypeOf(x))` with `x: unique S` crashed during the port; it works now.)
++* **Checker**: a copied `Allocator` counts as a live borrow of its source and a scalar read from `&self` before
++  `try f(move x)` is reported as live (both false positives). (During the port a borrow stored in a struct
++  field was not tracked, which was a hole; the program in the container notes is rejected now.)
+ * **Toolchain**: `Target.Cpu.Arch.endian()` is missing, so `std.lang.Endian.native` does not compile
+   (`mem.native_endian` is the workaround); `**` array repetition is rejected; `@bitCast` to an extern struct is
+   rejected; `--test-filter` with no match, and tests in files nothing references, are silently ignored; the test
+--- a/doc/stdlib-port/containers.md
++++ b/doc/stdlib-port/containers.md
+@@ -117,15 +117,16 @@
+        pub fn bump(self: unique @This()) unique @This() { const n = self.n + 1; return with(move self, .{ .n = n }); } }; }
+    test "void field with" { const s: unique S(void) = .{ .n = 1, .context = {} }; const s2 = s.bump(); _ = s2; }
+    ```
+-2. **A borrow stored in a struct field is not tracked** (soundness gap; WALL-LANGUAGE). The list can be consumed
+-   while an iterator holding `&list` is alive, so iterators cannot be made safe by holding the borrow; the
+-   containers use version-checked cursors instead.
++2. **A borrow stored in a struct field was not tracked** (a soundness gap at the time of the port; closed
++   since). The list could be consumed while an iterator holding `&list` was alive, so the containers use
++   version-checked cursors instead of iterators that hold the borrow. The compiler now rejects the program
++   below at `l.bump()`: "cannot move unique value while a shared borrow is still active".
+    ```gig
+    const L = struct { n: usize, pub const It = struct { list: &L, i: usize };
+        pub fn iter(self: &L) It { return .{ .list = self, .i = 0 }; }
+        pub fn bump(l: unique L) unique L { const n = l.n + 1; return with(move l, .{ .n = n }); }
+        pub fn deinit(l: unique L) void { _ = l; } };
+-   test "x" { const l: unique L = .{ .n = 0 }; const it = l.iter(); const l2 = l.bump(); _ = it.i; _ = l2; }   // compiles
++   test "x" { const l: unique L = .{ .n = 0 }; const it = l.iter(); const l2 = l.bump(); _ = it.i; _ = l2; }   // was accepted; is rejected now
+    ```
+ 3. **A value that merely contains an `Allocator` counts as a borrow of what it was copied from** (checker
+    over-approximation, because `Allocator.vtable` is a `&VTable`): `const a = map.alloc; ...; with(move map, ...)`
+--- a/doc/stdlib-port/fmt-io.md
++++ b/doc/stdlib-port/fmt-io.md
+@@ -71,11 +71,13 @@
+ ```
+ 
+ Sinks (`Fixed(N)`, `Discarding`, `Buffered(N)`) keep their state inline: create them with `init()` into a
+-`const`, call `writer()`, and do not move the sink while the writer is in use. The compiler cannot see that the
+-writer aliases the sink (`region(self)` on `writer()` is accepted but, as `Writer` has no reference field, never
+-enforced), so a writer outliving its sink is not caught: that is the one soft spot of the design, and it is the
+-same as handing out `@intFromPtr`. `Allocating` keeps its state in a heap block precisely so that its handle
+-can move. The `const x = Sink.init()` must be a local constant initialised by a call (not a literal, and not a
++`const` and call `writer()`. The writer borrows the sink: `writer()` is declared `region(self)` and `Writer`
++holds a reference (`vtable: &VTable`), so the compiler rejects a writer that leaves the scope of its sink
++("reference to local stack allocation escapes its enclosing scope") and a move of an owned value that holds
++the sink while the writer is in use. `Allocating` keeps its state in a heap block so that its handle can
++move. A slice from `Allocating.written()` stays valid as long as the `Allocating` lives: a block that such a
++slice points into is kept until `deinit` (its bytes change only when `clearRetainingCapacity` is followed by
++a write). The `const x = Sink.init()` must be a local constant initialised by a call (not a literal, and not a
+ container-level declaration, which is evaluated at comptime): a comptime-known aggregate may be placed in
+ read-only memory, and the sink writes to itself.
+ 
+@@ -129,18 +131,18 @@
+ 
+ | Operation | Symptom | Instead |
+ |---|---|---|
+-| `@typeInfo(T)` where `T` is `unique S` or `frozen S` and `S` a struct | compiler crash: `reached unreachable code` in `Sema.zirTypeInfo` (struct branch, `else => unreachable`) | `testing.isPrintable` checks `@typeName(T)` for a `unique `/`frozen ` prefix first. Repro below |
++| `@typeInfo(T)` where `T` is `unique S` or `frozen S` and `S` a struct | was a compiler crash (`reached unreachable code` in `Sema.zirTypeInfo`); works now | `testing.isPrintable` still checks `@typeName(T)` for a `unique `/`frozen ` prefix first. Repro below |
+ | comptime recursion deeper than about 500 calls (`tail return` included: at comptime it nests) | the compiler segfaults (stack overflow in Sema), no diagnostic | comptime scanners are `for` loops; `comptimePrint` recurses on halves. Repro below |
+ | raw-pointer writes (`@constCast`, `[*]raw`) at comptime | `unable to evaluate comptime expression ... operation is runtime due to this operand` | no `Writer` at comptime, so `comptimePrint` is separate code made of `++`; `std.fmt.hex` and the `mem.array*` builders are runtime-only |
+ | `"ab" ** 3` (array repetition) | `binary operator '*' has whitespace on one side, but not the other` | write the `++` chain |
+ | taking `&f` of a generic (`anytype`) function and calling it through a value | `generic function being called must be comptime-known` | give the helper a concrete parameter type, or pass the function itself (not its address) |
+ | runtime `a ++ b` of arrays | `undefined symbol: memcpy` | avoid, or compare the parts separately |
+ | a comptime-known aggregate bound with `const` and mutated through `@constCast` | may be placed in read-only memory | create sinks with a call (`Fixed(N).init()`), whose result is stack storage |
+-| `region(self)` on a function returning a struct that holds no reference | accepted, not enforced | none; see "Using it" |
++| `region(self)` on a function returning a struct that holds no reference | accepted, not enforced | give the struct a reference field: `Writer` has `vtable: &VTable`, so `writer()` is enforced; see "Using it" |
+ | `u128`/`i128` `*`, `+`, `-`, shifts, comparisons, `@truncate` | work at runtime (division/modulo are not needed: wide printing divides 32-bit limbs) | |
+ | `@floatFromInt(u64)`, `f64` `/` and `*` | work | |
+ 
+-Repro for the `@typeInfo` crash:
++Repro for the former `@typeInfo` crash (the test passes now):
+ 
+ ```gig
+ const std = @import("std");
+--- a/doc/stdlib-porting.md
++++ b/doc/stdlib-porting.md
+@@ -120,7 +120,6 @@
+ | a scratch array initialised with `@splat(0)` and written through `@constCast` | the writes are silently lost (constant folding) | initialise scratch from a run-time value |
+ | a `void` value in a `with`, `alloc(void, ..)`, or a `void` context through a generic `tail return` | x86_64 backend `store: (none)` | do not use `void` fields/arguments in such code |
+ | self `tail return` with a zero-size argument (`[0]T`, `void`) | x86_64 backend crash | branch before the call |
+-| `@typeInfo(@TypeOf(x))` for `x: unique S` | compiler crash in `zirTypeInfo` | take the type from a non-`unique` parameter |
+ | comptime recursion deeper than a few hundred calls | compiler segfault | `inline for`, or restructure |
+ | `**` (array repetition) | does not parse/compile | `++` |
+ | `unique anytype` | rejected | plain `anytype` carries a `unique` value correctly |
+@@ -129,11 +128,11 @@
+ | aarch64: executables, `@splat` of arrays > 16 or vectors, >8 argument registers | the backend crashes or `start.gig` fails | aarch64 code is compile-checked only |
+ | f80 arithmetic and formatting | no support | none |
+ | `std.c`, libc, `@cImport` | not available | raw syscalls (`std.os.linux`, `std.posix`) |
+-| a borrow stored in a struct field | not tracked (soundness hole) | do not rely on the checker for such code |
+ 
+ Things that *were* on this list and now work: `@memcpy`/`@memmove` (exported by `lib/compiler_rt/mem.gig`), 128-
+ and 256-bit `/` and `%`, `f128` arithmetic, `@sin`/`@cos`/`@exp`/`@log`/`@pow`/`@rem` on floats, `std.Io.Writer`,
+-`std.Io.Reader`, `std.fmt`, `std.debug.print`.
++`std.Io.Reader`, `std.fmt`, `std.debug.print`, `@typeInfo(@TypeOf(x))` for `x: unique S`, and the tracking of a
++borrow that is stored in a struct field (a value cannot be moved while a struct that holds `&value` is in use).
+ 
+ Write `// WALL:` comments where a limitation shaped the code, and list every limitation in your notes file with
+ a minimal reproduction.
+@@ -142,6 +141,17 @@
+ 
+ * Keep Zig's names, argument order and doc comments. State deviations in the doc comment of the function.
+ * Prefer the safe shape: no `unsafe` in a public signature; `unsafe` inside, justified by a comment.
++* `unsafe` inside a safe function makes promises that the compiler does not check. Three of them have gone
++  wrong before:
++  * A `region(...)` clause must name every argument whose memory or borrows the result can hold. A copy of a
++    slice is `region(self, m.*)`: `m.*` stands for the borrows stored in the elements.
++  * A method that takes `&Self` must not free or move memory that a borrow returned by another method can
++    point into. `Writer.Allocating` keeps a block that `written()` handed out until `deinit`.
++  * A type whose method stores a caller's value through `&Self`, without returning something that carries the
++    lifetime of the value, must reject a `T` that contains borrows
++    (`if (std.meta.containsBorrow(T)) @compileError(...)`, as `sync.Mutex(T)` does). A function that copies
++    elements bit by bit must reject an affine `T` (`std.meta.isAffine`), as `Allocator.dupe` and
++    `Region.dupe` do.
+ * One module per file in `lib/std/` (or a directory with a root file): `lib/std/hash/fnv.gig` is exported as
+   `std.hash.Fnv1a_32` through `lib/std/hash.gig`, as in Zig.
+ * Port the original `test` blocks next to the code and add tests for every deviation. A ported module with
+--- a/doc/zig-keywords.md
++++ b/doc/zig-keywords.md
+@@ -156,7 +156,7 @@
+ - **Special `pub` Protocol Declarations in Gig:** Several language features inspect `pub` declarations on types:
+   - `pub fn deinit(self: unique Self) void`: Recognized by `Sema` as the automatic scope-exit destructor for `unique Self`.
+   - `pub const must_consume = true;`: Marks `unique Self` as a linear type that cannot be implicitly dropped.
+-  - `pub const is_sync = true;` / `pub const is_thread_safe = true;`: Allows `&Self` borrows to be captured across `spawn` tasks.
++  - `pub unsafe fn unsafeSync() void` / `pub unsafe fn unsafeSend() void`: Audited declarations that let `&Self` borrows (`Sync`) or owned values with raw pointers (`Send`) be captured across `spawn` tasks (see [`spawn`](gig-keywords.md#42-spawn)). A marker constant such as `pub const is_sync = true;` has no effect.
+   - `pub fn main(...)`: Entry point discovered by `lib/std/start.gig`.
+ 
+ #### Translation into C Code
+@@ -201,6 +201,7 @@
+ - **Generic Functions:** Any `fn` with a `comptime` parameter, an `anytype` parameter, or a `comptime`-only parameter/return type (such as `type`) is monomorphized per distinct compile-time argument tuple in `Sema` (`ip.getFuncInstance`), remapping `region(...)` parameter indices onto the surviving runtime parameters.
+ - **Safety & Lifetime Integration:**
+   - `unsafe fn` requires `unsafe` at call/`spawn` sites; safe `&fn` coerces to `&unsafe fn`, never the reverse.
++  - A `region(...)` clause is part of the function's type and of a pointer to the function (`&f`, `&@TypeOf(f)`). When the return type can hold a borrow, a function coerces to a pointer type that carries a clause only if its own clause lists no more; a pointer type without a clause accepts every function, and calls through it are checked conservatively. A clause written in a function **type** expression (form 2 above) is parsed but not recorded (see [`region`](gig-keywords.md#31-region)).
+   - Unmoved affine parameters (such as `b: unique Buf`) are automatically dropped at the end of the callee body (or trigger a compile error if `must_consume`).
+ 
+ #### Translation into C Code
+@@ -284,8 +285,9 @@
+ - **No In-Place Field Mutation:** Because bindings and safe references (`&S`) are immutable, `s.field = v` is illegal in safe Gig. Functional updates on `unique S` use `with(move s, .{ .field = v })` (`Sema.zirGigUniqueUpdate`), and `extern`/`raw` struct memory can be mutated through `*raw S` inside `unsafe`.
+ - **Destructors, Linear Obligations & Partial Moves (`src/Gig/Check.zig`):**
+   - If `S` defines `pub fn deinit(self: unique S) void`, `unique S` runs `S.deinit` automatically when going out of scope. Moving an individual field out of a struct that defines `deinit` is rejected (`"cannot move a field out ... it has a destructor ('deinit') that needs the whole value"`).
+-  - If `S` has **no** `deinit`, individual `unique` fields *can* be moved out (`const f = move s.field;`), transitioning `s` to partially moved; disjoint sibling fields remain usable and any remaining unmoved owned fields are dropped individually at scope exit.
++  - If `S` has **no** `deinit`, individual `unique` fields *can* be moved out (`const f = move s.field;`), transitioning `s` to partially moved; disjoint sibling fields remain usable and any remaining unmoved owned fields are dropped individually at scope exit. A field that is moved on some paths only gets its own drop flag.
+   - If `S` (or a field) sets `pub const must_consume = true;`, `unique S` must be explicitly consumed as a whole on every path.
++  - An owned struct must have a size at run time: a value of type `unique S` where `S` has no fields, or only zero-bit fields, is rejected, because the compiler knows such a value completely and cannot track its owner (give a token type one field, e.g. `pad: u8 = 0`). A `comptime` field cannot have an owned type.
+ - **Layout Modes:**
+   - Plain `struct`: compiler-chosen field order and padding; zero-bit (`comptime` / `void`) fields take 0 bytes at runtime.
+   - `extern struct`: C ABI field order and alignment (`extern` structs cannot be tuples or contain `comptime` fields).
+@@ -512,10 +514,10 @@
+ 
+ - **Strict Condition Types:** `<BoolExpr>` must have type `bool` (no C-style integer/pointer truthiness). When a payload `|v|` is written, the condition must be an optional `?T` or error union `E!T` (and an error union with `if` **must** have an `else` branch handling or propagating the error).
+ - **Ownership, Borrows & Drop Flags Across Branches (`src/Gig/Check.zig`):**
+-  - **Value capture (`|v|`):** If `x` has type `?unique T` or `!unique T`, `if (move x) |v|` moves the payload into `v` and schedules `captureDropScope` so `v` is automatically dropped at the end of `<ThenBody>` (or fails compilation if `T` is `must_consume` and `v` goes unconsumed).
++  - **Value capture (`|v|`):** If `x` has type `?unique T` or `!unique T`, `if (move x) |v|` moves the payload into `v` and schedules `captureDropScope` so `v` is automatically dropped at the end of `<ThenBody>` (or fails compilation if `T` is `must_consume` and `v` goes unconsumed). Without `move`, `v` is a second name for the payload, which is then destroyed at the end of `<ThenBody>`: that is accepted when the `if` stands directly in the block that declares `x`, and rejected when the `if` itself runs on some paths only or inside a loop (see [`move`](gig-keywords.md#12-move)).
+   - **Pointer/borrow capture (`|*v|`):** Borrows the payload in place (`&T` on safe values, `*raw T` when unwrapping through a mutable raw pointer inside `unsafe`, or `&frozen T` on `frozen` optionals via `Sema.analyzeOptionalPayloadPtr`). `|*_|` is rejected (`"pointer modifier invalid on discard"`).
+   - **Null / Error State Refinement (`Check.markEmpty`):** When branching on `if (x) |...|` where `x` holds an optional or error union of an affine type, `Check.zig` refines `x`'s state to `.empty` on the null/error branch so its destructor is elided on that path.
+-  - **Conditional Moves (`PlaceState.join`):** If an outer `unique` binding with `deinit` is moved in `<ThenBody>` but not `<ElseBody>`, `Check.zig` joins its state to `maybe_moved` and allocates a runtime `bool` drop flag; if it is `must_consume`, asymmetric consumption across branches is a hard compile error.
++  - **Conditional Moves (`PlaceState.join`):** If an outer `unique` binding with `deinit` is moved in `<ThenBody>` but not `<ElseBody>`, `Check.zig` joins its state to `maybe_moved` and allocates a runtime `bool` drop flag (one for each place that is dropped on its own, so a partly moved struct has one per owned field); if it is `must_consume`, asymmetric consumption across branches is a hard compile error.
+ - **Comptime Fold:** If the condition is `comptime`-known, `Sema` analyzes **only** the taken branch (enabling platform/type-specific branches in generic code).
+ 
+ #### Translation into C Code
+@@ -591,10 +593,10 @@
+ 
+ - **Exhaustiveness:** Every possible value of `<TargetExpr>` (integers, `bool`, enums, tagged unions, error sets, types at `comptime`) must be handled exactly once; missing or duplicate cases fail compilation.
+ - **Tagged Union & Error Unwrapping:**
+-  - Switching on a `union(enum)` unwraps the active variant's payload via `|v|` (moving `unique` payloads with automatic prong-end drop via `captureDropScope`) or `|*v|` (borrowing as `&FieldT`, or `*raw FieldT` through a mutable raw pointer in `unsafe`). Optional second capture `|v, tag|` binds the active enum tag, and `inline` on a prong unrolls that prong per matched tag so `tag` and `@FieldType` are `comptime`-known!
++  - Switching on a `union(enum)` unwraps the active variant's payload via `|v|` (moving `unique` payloads with automatic prong-end drop via `captureDropScope`) or `|*v|` (borrowing as `&FieldT`, or `*raw FieldT` through a mutable raw pointer in `unsafe`). Optional second capture `|v, tag|` binds the active enum tag, and `inline` on a prong unrolls that prong per matched tag so `tag` and `@FieldType` are `comptime`-known! When only some prongs capture an owned payload, write `switch (move u)`: with a plain `switch (u)` the payload is destroyed in those prongs while `u` is still alive after the others, which is rejected.
+   - `expr catch |err| switch (err) { ... }` is specially fused in `AstGen.zig:955` into an error-handling switch (`_ =>` is disallowed when switching on errors; use `else =>`).
+-- **Labeled State-Machine `switch` (`lbl: switch`):** Combining `<label>: switch (init_state) { ... }` with `continue :lbl next_state` inside prongs creates a zero-overhead finite state machine without needing mutable `var` state!
+-- **Ownership Join (`src/Gig/Check.zig`):** `Check.zig` clones `PathState` into every `switch_br` prong and joins all non-diverging prongs (`joinArm`), synthesizing conditional drop flags if an affine local is moved in some prongs and kept in others.
++- **Labeled State-Machine `switch` (`lbl: switch`):** Combining `<label>: switch (init_state) { ... }` with `continue :lbl next_state` inside prongs creates a zero-overhead finite state machine without needing mutable `var` state! The operand of `continue :lbl` must not hold a reference to a variable declared in the prong that it leaves; it is checked like the operand of `break`.
++- **Ownership Join (`src/Gig/Check.zig`):** `Check.zig` clones `PathState` into every `switch_br` prong and joins all non-diverging prongs (`joinArm`), synthesizing conditional drop flags if an affine local is moved in some prongs and kept in others. Each prong is a scope of its own for the escape check.
+ 
+ #### Translation into C Code
+ 
+@@ -763,7 +765,7 @@
+ #### Semantics
+ 
+ - **In `while` / `for` Loops:** Runs all normal `defer`, `gig_scope_end`, `gig_region_end`, and `gig_drop` cleanups registered *inside* the loop body up to the target loop boundary, advances the hidden `for` index (if `for`), and starts the next iteration.
+-- **In Labeled `switch` (`lbl: switch`):** Evaluates `<Expr>` coerced to the switch operand's type, cleans up any resources local to the current switch prong, and re-dispatches the switch on the new value.
++- **In Labeled `switch` (`lbl: switch`):** Evaluates `<Expr>` coerced to the switch operand's type, cleans up any resources local to the current switch prong, and re-dispatches the switch on the new value. `<Expr>` must not hold a reference to a variable of the current prong (*"reference to local stack allocation escapes its enclosing scope"*): that variable ends with the prong.
+ 
+ #### Translation into C Code
+ 
+@@ -1001,6 +1003,7 @@
+   - **Runtime-only Gig constructs banned at `comptime` (`src/Sema.zig:36698-36947`):** `region` blocks (`"lexical arenas and cannot be evaluated at comptime"`), `scope` blocks, `spawn`, and `join` are strictly runtime constructs and fail compilation if evaluated at `comptime`.
+   - **Pure functional `comptime` tables:** Because Gig has no `var` locals even at `comptime` (and raw-pointer `unsafe` helpers like `std.mem.arrayGenerate` are runtime-only), compile-time lookup tables in Gig are constructed via pure recursion and array concatenation (`++`) or `with(...)`.
+   - **`move` and `freeze` at `comptime`:** Treated as pure value-level operations in `Sema` when folded at compile time.
++  - **Owned values and `comptime` positions:** A `comptime` parameter cannot take a value of an owned type and a `comptime` field cannot have one (each read would be another owner of the same value). Inside a `comptime` block owned values are used freely; a value that leaves it into run-time code gets exactly one owner there.
+ 
+ #### Translation into C Code
+ 
+--- a/doc/zig-to-gig.md
++++ b/doc/zig-to-gig.md
+@@ -115,7 +115,8 @@
+ 
+ **Disjoint field moves and conditional moves:**
+ - You can borrow one field (`const by = &pair.y;`) while moving a sibling field (`consume(move pair.x);`), provided `pair`'s type does not define a custom `deinit` destructor.
+-- If a `unique` value with a `deinit` destructor is moved in only one branch of an `if`/`switch`, the compiler synthesizes a 1-byte stack drop flag so the other path still cleans it up; every move of that binding must be written with an explicit `move`.
++- If a `unique` value with a `deinit` destructor is moved in only one branch of an `if`/`switch`, the compiler synthesizes a 1-byte stack drop flag so the other path still cleans it up; every move of that binding must be written with an explicit `move`. A copy into a result is such a move: write `const x: unique T = if (c) .{ ... } else move b;`.
++- A second name does not move a value: after `const b = a;`, or in `if (opt) |v|`, the value is destroyed where the second name ends. Inside a branch or a loop body that would destroy it on some paths only, which the compiler rejects; say `move` there (`const b = move a;`, `if (move opt) |v|`, `switch (move u)`, `const x, const y = move pair;`).
+ 
+ ### 1.3 Updating Arrays and Filling Output Buffers
+ 
+@@ -407,6 +408,8 @@
+ - `region(self.*)` — returned borrow comes from data stored *inside* `self`'s pointee rather than the short-lived `&Self` borrow itself (used on container getters like `ArrayList.get`).
+ - `region()` — returned borrow references only static memory.
+ 
++A pointer to a function keeps the function's clause (`const f = &pickFirst;`), and a function converts to a pointer type that carries a clause only if it promises no more than that type. A pointer type without a clause, such as `&fn ([]u8, []u8) []u8`, accepts every function with that signature and is checked conservatively: the result is tied to all borrowed arguments.
++
+ **Gig:**
+ ```gig
+ fn pickFirst(a: []u8, b: []u8) region(a) []u8 {
+@@ -531,7 +534,7 @@
+ - **No `async` function coloring:** tasks are stackful coroutines (1 MiB guard-paged fibers by default), so any ordinary function can yield via `std.lang.yieldNow()` or `try io.yield()`.
+ - **Same code runs on OS threads:** pass `io` from `std.Io.Threaded` into `scope(io)` and each `spawn` runs in parallel on its own OS thread (Linux `x86_64`).
+ - `join task` consumes the affine task handle once (double-`join` and escaping task handles are compile errors).
+-- Any memory borrowed by a spawned task must outlive the `scope` and be safe to share (`frozen T`, plain immutable data, or `&T` where `T` declares `pub const is_sync = true;`).
++- Any memory borrowed by a spawned task must outlive the `scope` and be safe to share (`frozen T`, plain immutable data, or `&T` where `T` is `Sync`: plain data, or a type that declares an audited `pub unsafe fn unsafeSync() void`, such as `std.sync.Mutex(T)`).
+ 
+ **Zig:**
+ ```zig
+@@ -590,7 +593,9 @@
+ 
+ In Zig, `std.Thread.Mutex` protects nothing in the type system: nothing stops reading or mutating the guarded variable without holding the lock.
+ 
+-In Gig, `std.sync.Mutex(T)` **owns** `unique T`. `mtx.acquire()` returns both an affine `unique LockToken(T)` and the `unique T` value moved out of the cell; `mtx.release(move tok, move updated)` consumes both back to unlock. Because `Mutex(T)` declares `pub const is_sync = true;`, `&mtx` can be passed directly into concurrent `spawn` tasks!
++In Gig, `std.sync.Mutex(T)` **owns** `unique T`. `mtx.acquire()` returns both an affine `unique LockToken(T)` and the `unique T` value moved out of the cell; `mtx.release(move tok, move updated)` consumes both back to unlock. Because `Mutex(T)` declares itself `Sync` (`pub unsafe fn unsafeSync() void`, with `SyncRequiresSend = unique T`), `&mtx` can be passed directly into concurrent `spawn` tasks!
++
++`T` must not contain borrows: `release` stores the value in the mutex, which can outlive what the value borrows. The limit is checked at compile time (`std.meta.containsBorrow`) and it is wide: besides `&U` and `[]U` fields it excludes `OwnedSlice`, `ArrayList` and every other type that carries an allocator. Protect plain data, as in the example below.
+ 
+ **Zig:**
+ ```zig

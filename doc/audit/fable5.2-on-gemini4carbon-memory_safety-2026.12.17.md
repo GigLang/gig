@@ -14,6 +14,8 @@ private copy of the compiler (the prototype) to test the designs. This version c
 - a prototype of fixes A to J as a patch. With it, all 449 tests of the repository and the tests of the
   standard library pass;
 - 29 more tests, and the three tests for problem 5 rewritten.
+- added after the first issue of this version: the changes to the documentation that the fixes need, in the
+  same patch (see "Documentation changes in the patch").
 
 Part 4 lists every point of the review with what I found.
 
@@ -705,8 +707,9 @@ and so is a method that changes its object through `&Self`.
 
 The patch
 [`fable5.2-memory_safety-2026.12.17-zig-be248cc1-gig-704f13e0.prototype.patch`](fable5.2-memory_safety-2026.12.17-zig-be248cc1-gig-704f13e0.prototype.patch)
-contains fixes A to J. `git apply` applies it to commit `24225d11`. It is a reference for the implementation,
-not a finished change.
+contains fixes A to J and the changes to the documentation that these fixes need. `git apply` applies it to
+commit `24225d11` and to commit `0ac38717`, which has the same compiler, library and documentation. It is a
+reference for the implementation, not a finished change.
 
 | Fix | Files and places |
 |---|---|
@@ -720,6 +723,7 @@ not a finished change.
 | H | `src/Sema.zig`: `gigOwnComptimeValue` and its call in `analyzeBodyInner`, `structInitAnon`, `arrayInitAnon`, the argument check in the call analysis. `src/Sema/type_resolution.zig`: comptime fields |
 | I | `src/Gig/Check.zig`: `LoopTarget`, the `.loop_switch_br`, `.switch_dispatch`, `.switch_br` and `.cond_br` cases |
 | J | `src/Gig/Check.zig`: the field pointer case |
+| Documentation | eight files in `doc/`; see "Documentation changes in the patch" |
 
 **What was run with it.**
 
@@ -731,11 +735,14 @@ not a finished change.
 - The suite was also run in full at four earlier steps: with fix A alone; with A, B, I and J; with C added;
   and with D, F, G.1 and H added. The library tests were run at the same steps. At every step, the only
   tests that failed were tests of this audit for problems that were not fixed yet.
+- After the documentation changes were added, the whole patch was applied to commit `0ac38717` in a new copy
+  and the compiler was built from that copy. The suite: 449 passed, 0 failed. The tests of the standard
+  library: passed, with the same output as with the unchanged compiler.
 
 **What the prototype leaves open.**
 
 - K, F.3, G.2 and E.2 are not in it.
-- The messages are drafts.
+- The messages are drafts. The documentation in the patch quotes parts of them.
 - H: the value that the hook creates has no source location of its own, and the error for a type without
   fields is reported at the function, not at the expression.
 - H: destructuring a `comptime` tuple of owned values is rejected with the general message "unable to resolve
@@ -944,6 +951,14 @@ the function does not declare".
 the second route of problem 4. The user can write the type of the pointer without an annotation. The review
 proposes to compute the common annotation instead (`direct = d1 | d2`, `deref = (r1 | r2) & ~direct`); this
 is a convenience and can be added later.
+
+**A clause in a function type expression is not kept.** I found this while writing the documentation.
+`fn (a: []u8, b: []u8) region(a) []u8` is the same type as `fn ([]u8, []u8) []u8`: the parser accepts the
+clause, and the type does not record it. Only the type of a function declaration carries a clause, so
+`&@TypeOf(pickA)` is the only way to write a pointer type that has one. This is sound: a pointer type without
+a clause accepts every function, and a call through it ties the result to all arguments. But the syntax
+promises something else. Record the clause in the type, or reject it in a type expression. The patch does not
+change this; its documentation says how it is.
 
 **Also needed.** Print the annotation in the name of a function type. Without it the message for the peer
 case reads "incompatible types: '&fn ([]u8, []u8) []u8' and '&fn ([]u8, []u8) []u8'".
@@ -1218,8 +1233,9 @@ The other way to fix 8b is to make Sema treat such values as run-time values of 
 change in Sema and in the back ends, and I did not try it.
 
 **Effect on existing code.** None in the tests or in `lib/std`. A `unique` value that entered run-time code
-is no longer known at compile time, so it cannot be used in a later `comptime` expression of the same
-function.
+is not known at compile time, so it cannot be used in a later `comptime` expression of the same function. I
+know no program that this breaks: in the three forms I tried (`comptime p.id`, `[p.id]u8` and
+`if (p.id != 3) @compileError(...)`), today's compiler does not treat the value as known either.
 
 **Tests:** the ten `compile_errors` tests of problem 8 and 8b and
 `behavior/comptime_known_unique_destroyed_once.gig`.
@@ -1288,9 +1304,74 @@ No failing program is known for these three places. Each gives up silently, and 
 Also from the review: `LoanSet.merge` allocates a new set even when the second set is a subset of the first.
 Return the first set in that case. It matters when a loop is checked many times.
 
+## What the fixes change for users
+
+Most of what the fixes reject is a hole itself: a program that compiles today and then destroys a value twice
+or reads freed memory. For example, after C.1 the arm in `if (c) .{ ... } else b` must be written `move b`.
+
+Four changes go further or are visible in ordinary code. Each follows from a fix in this document; none is a
+separate proposal. They are not equally necessary.
+
+| Change | Fix | Problem | Is it needed for memory safety? |
+|---|---|---|---|
+| A second name for an owned value in an inner block (`const b = a`, a capture, destructuring) is an error when the value is destroyed there on some paths and not on others, or in a loop. The user writes `move`. | C.2 | 3b: value destroyed twice | Yes. The rule rejects nothing else: each program it rejects stops the compiler today or destroys a value twice on one of its paths. The only other way to close the hole is to make these forms move the value without the word `move` (the optional change in C.2). That changes the language more. |
+| An owned value cannot be a `comptime` parameter or a `comptime` field. A `unique` struct, union or enum without fields is rejected. | H.2, H.3, H.4 | 8, 8b: value used twice | Not with today's library: no way is known to corrupt memory through problems 8 and 8b. It is needed for the ownership rule itself. A safe API that relies on a `unique` token being used once, around `unsafe` code of its own, is not sound without it. The bans also reject correct programs, such as a token type without fields that is used once; the remedy is one field. Tracking such values instead of banning them needs a deep change in Sema (H.4). |
+| `Mutex(T)` rejects a `T` that contains a borrow. This is a limit of a library type, not of the language. | G.1 | 7: use after free | Yes, in this form or as G.2. `release` stores a value that can outlive what it borrows, and only G.1 or G.2 stops that. G.1 is wider than the hole: it also rejects containers and a `T` that holds only static data. G.2 removes that. |
+| `@TypeOf` with a raw-pointer operation is rejected in the signature of an `unsafe fn`. | A | 1: arbitrary read and write | Fix A is needed. This effect is not: it goes away when the signature of an `unsafe fn` is evaluated as `unsafe` code (see fix A). |
+
+## Documentation changes in the patch
+
+The patch changes eight files in `doc/`. `README.md` and `PLAN.md` are not changed: what they say about drop
+flags, regions and `Mutex(T)` stays true at their level of detail. `doc/langref.html.in` still describes Zig,
+as `README.md` says, and contains none of these rules. The comments in the code change with the code, for
+example the comment of `Allocating.written()`.
+
+**Changes that follow from the fixes.**
+
+| Fix | Where | What the documentation says after the patch |
+|---|---|---|
+| B | `doc/gig-vs-zig.md` (ownership, checker, lowering); `doc/gig-keywords.md` (`move`); `doc/zig-keywords.md` (`struct`, `if`) | Each place that is destroyed on its own has a drop flag, so a field can have one. A `move` sets the flag of every flagged place that it moves, with one store or with a block of stores. |
+| C.1, C.2 | `doc/gig-vs-zig.md` (ownership, checker); `doc/gig-keywords.md` (`move`); `doc/zig-keywords.md` (`if`, `switch`); `doc/zig-to-gig.md` (§1.2) | A store of an owned value into a result is a move and is written `move`. A second name is not a move. When the value would be destroyed under the second name on some paths only, or in a loop, that is an error; the forms with `move` are listed. |
+| A | `doc/gig-vs-zig.md` (the `unsafe` boundary); `doc/gig-keywords.md` (`unsafe`) | The operand of `@TypeOf` is checked like other code. The signature of an `unsafe fn` is outside its `unsafe` context. |
+| D | `doc/gig-vs-zig.md` (regions); `doc/gig-keywords.md` (`region`); `doc/zig-keywords.md` (`fn`); `doc/zig-to-gig.md` (§3.3) | The rule for the coercion of a function to a function pointer type that carries a clause. Two pointers with different clauses have no common type. A clause in a function type expression is not kept (see fix D). |
+| F.1, F.2 | `doc/gig-keywords.md` (`region`); `doc/stdlib-porting.md` (conventions) | `Region.dupe` rejects an owned element type. A `.*` entry stands for the borrows stored in the pointee and is empty for plain data. A clause on a function with `unsafe` code must be complete. |
+| G.1 | `doc/zig-to-gig.md` (§5.3); `doc/stdlib-porting.md` (conventions) | `Mutex(T)` accepts only a `T` without borrows. A new type that stores a caller's value through `&Self` needs the same guard. |
+| H | `doc/gig-vs-zig.md` (types and Sema); `doc/gig-keywords.md` (`unique`); `doc/zig-keywords.md` (`struct`, `comptime`) | An owned value that is known at compile time gets one owner in run-time code. A `comptime` parameter or field cannot hold an owned value. An owned struct, union or enum needs a size at run time. |
+| I | `doc/zig-keywords.md` (`switch`, `continue`) | The operand of `continue :sw` is checked like the operand of `break`. |
+| E.1 | `doc/stdlib-port/fmt-io.md`; `doc/stdlib-porting.md` (conventions) | A slice from `Allocating.written()` stays valid as long as the `Allocating` lives. A method that takes `&Self` must not free memory that a borrow can point into. |
+| J | none | The fix removes a wrong error, and no document describes that error. |
+
+**Corrections of passages that were out of date.** These do not depend on the fixes. They are in the patch
+because they stand in the paragraphs that the fixes change, or repeat a claim that stands there. Three of the
+four describe a hole or a crash that no longer exists.
+
+- "`@typeInfo` of a `unique` or `frozen` type crashes the compiler": `doc/stdlib-port.md`,
+  `doc/stdlib-porting.md`, `doc/stdlib-port/fmt-io.md`. It works, and the test in `fmt-io.md` passes.
+- "A borrow stored in a struct field is not tracked": `doc/stdlib-port.md`, `doc/stdlib-porting.md`,
+  `doc/stdlib-port/containers.md`. The program in `containers.md` and two stronger forms of it are rejected:
+  "cannot move unique value while a shared borrow is still active".
+- "A writer outliving its sink is not caught": `doc/stdlib-port/fmt-io.md`. `Writer` has a reference field
+  today (`vtable: &VTable`), and `region(self)` on `writer()` is enforced. Eleven programs in which a `Writer`
+  or `Reader` handle leaves the scope of its sink, or the sink is moved while the handle is in use, are
+  rejected.
+- "`pub const is_sync = true;` lets `&Self` cross `spawn`": `doc/zig-to-gig.md` (two places) and
+  `doc/zig-keywords.md`. The compiler does not look for this name. It looks for `unsafeSend`, `unsafeSync` and
+  `SyncRequiresSend` (`src/Sema.zig`, lines 36970, 37063 and 37064). `Mutex(T)` declares the last two.
+
+**How the text was checked.** I wrote 71 small programs for the forms that the new text calls valid or
+invalid, and for the corrected passages. Each was compiled with the patched compiler and with the compiler of
+commit `24225d11`, and the valid ones were run. The patched compiler gives what the text says. For the
+corrected passages both compilers give the same result.
+
+**Seen and not changed.** `doc/gig-keywords.md` (line 270) and `doc/zig-to-gig.md` (line 372) list `dupeZ` and
+`allocator()` among the methods of a region, and give `create(T)` and `alloc(T, n, fill)`. `std.lang.Region`
+has `alloc(T, count)`, `dupe(T, items)` and `create(T, val)`. This has nothing to do with memory safety, so
+the patch leaves it.
+
 ## Order of work
 
-The prototype can be split by fix with the table in "The prototype".
+The prototype can be split by fix with the table in "The prototype". With each step, take the parts of the
+documentation changes that "Documentation changes in the patch" lists for its fixes.
 
 1. **A.** It closes the arbitrary read and write. Then build `lib/std`.
 2. **B and J.** Both are in the place and borrow handling of the checker, and B needs the change in
