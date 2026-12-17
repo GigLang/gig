@@ -1,0 +1,76 @@
+// EXPECT-STDOUT: D2;D1;/D1;D2;/D2;D1;|D2;D1;/D2;D1;|O(D3;)|done
+// A correct program: an optional of a struct with owned fields is moved as a whole on one path. On another
+// path its payload is taken with `if (move opt)`, which makes the capture the owner; a field of the capture
+// may then be moved out. A part that is moved on a path that never reaches the destructor does no harm.
+const std = @import("std");
+
+const P = struct {
+    id: usize,
+    pub fn deinit(self: unique P) void {
+        const digits = "0123456789";
+        std.debug.writeStdout("D");
+        std.debug.writeStdout(digits[self.id .. self.id + 1]);
+        std.debug.writeStdout(";");
+    }
+};
+noinline fn make(id: usize) unique P {
+    return .{ .id = id };
+}
+fn take(p: unique P) void {
+    _ = p;
+}
+const Pair = struct { a: unique P, b: unique P };
+noinline fn makeOptPair() ?Pair {
+    return .{ .a = make(1), .b = make(2) };
+}
+fn takeOpt(o: ?Pair) void {
+    _ = o;
+}
+const Outer = struct {
+    p: unique P,
+    pub fn deinit(self: unique Outer) void {
+        std.debug.writeStdout("O(");
+        take(move self.p);
+        std.debug.writeStdout(")");
+    }
+};
+noinline fn makeOuter() unique Outer {
+    return .{ .p = make(3) };
+}
+
+noinline fn movedCapture(c1: bool, c2: bool) void {
+    const opt: ?Pair = makeOptPair();
+    if (c1) {
+        takeOpt(move opt);
+    } else if (c2) {
+        if (move opt) |pair| {
+            take(move pair.a);
+        }
+    }
+}
+noinline fn wholeOnOnePath(c: bool) void {
+    const opt: ?Pair = makeOptPair();
+    if (c) takeOpt(move opt);
+}
+noinline fn partMovedBeforePanic(bad: bool) void {
+    const o = makeOuter();
+    if (bad) {
+        take(move o.p);
+        @panic("not reached in this test");
+    }
+}
+
+pub fn main() void {
+    movedCapture(true, false);
+    std.debug.writeStdout("/");
+    movedCapture(false, true);
+    std.debug.writeStdout("/");
+    movedCapture(false, false);
+    std.debug.writeStdout("|");
+    wholeOnOnePath(true);
+    std.debug.writeStdout("/");
+    wholeOnOnePath(false);
+    std.debug.writeStdout("|");
+    partMovedBeforePanic(false);
+    std.debug.writeStdout("|done\n");
+}

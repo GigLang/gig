@@ -1,0 +1,84 @@
+// EXPECT-STDOUT: D1;D2;D3;D4;D3;D4;=7|D2;D1;D4;D3;=8|D5;D6;D8;D7;=9|done
+// A correct program: three state machines written as a labeled `switch`. The state holds owned values in a
+// struct. A prong takes the payload apart or lets it end, and `continue :sw` stores a new state. Every value
+// is destroyed once.
+const std = @import("std");
+
+const P = struct {
+    id: usize,
+    pub fn deinit(self: unique P) void {
+        const digits = "0123456789";
+        std.debug.writeStdout("D");
+        std.debug.writeStdout(digits[self.id .. self.id + 1]);
+        std.debug.writeStdout(";");
+    }
+};
+noinline fn make(id: usize) unique P {
+    return .{ .id = id };
+}
+fn take(p: unique P) void {
+    _ = p;
+}
+const Pair = struct { a: unique P, b: unique P };
+noinline fn makePair(n: usize) Pair {
+    return .{ .a = make(n), .b = make(n + 1) };
+}
+
+const Step = struct { pair: Pair, left: u32 };
+const St = union(enum) { step: Step, done: u32 };
+
+/// A field of the payload is moved out; the rest ends with the prong.
+noinline fn fieldMoved(n: u32) u32 {
+    sw: switch (St{ .step = .{ .pair = makePair(1), .left = n } }) {
+        .step => |s| {
+            take(move s.pair.a);
+            if (s.left == 0) continue :sw .{ .done = 7 };
+            continue :sw .{ .step = .{ .pair = makePair(3), .left = s.left - 1 } };
+        },
+        .done => |v| return v,
+    }
+}
+
+/// The whole payload ends with the prong.
+noinline fn captureEnds(n: u32) u32 {
+    sw: switch (St{ .step = .{ .pair = makePair(1), .left = n } }) {
+        .step => |s| {
+            if (s.left == 0) continue :sw .{ .done = 8 };
+            continue :sw .{ .step = .{ .pair = makePair(3), .left = s.left - 1 } };
+        },
+        .done => |v| return v,
+    }
+}
+
+const St2 = union(enum) { first: Pair, second: Pair, done: u32 };
+
+/// Two prongs with a payload each.
+noinline fn twoProngs() u32 {
+    sw: switch (St2{ .first = makePair(5) }) {
+        .first => |pair| {
+            take(move pair.a);
+            continue :sw .{ .second = makePair(7) };
+        },
+        .second => |pair| {
+            take(move pair.b);
+            continue :sw .{ .done = 9 };
+        },
+        .done => |v| return v,
+    }
+}
+
+pub fn main() void {
+    const digits = "0123456789";
+    const r1 = fieldMoved(2);
+    std.debug.writeStdout("=");
+    std.debug.writeStdout(digits[r1 .. r1 + 1]);
+    std.debug.writeStdout("|");
+    const r2 = captureEnds(1);
+    std.debug.writeStdout("=");
+    std.debug.writeStdout(digits[r2 .. r2 + 1]);
+    std.debug.writeStdout("|");
+    const r3 = twoProngs();
+    std.debug.writeStdout("=");
+    std.debug.writeStdout(digits[r3 .. r3 + 1]);
+    std.debug.writeStdout("|done\n");
+}

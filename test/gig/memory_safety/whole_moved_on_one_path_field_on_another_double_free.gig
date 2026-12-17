@@ -1,0 +1,41 @@
+// EXPECT-ERROR: needs the whole value
+// The hole of `compile_errors/whole_moved_on_one_path_field_on_another.gig` with real memory: the buffer is
+// freed by `release` and a second time by the destructor of `Outer` at the end of `drain`. The second free
+// unmaps the block that `drain` returns.
+const std = @import("std");
+
+const Outer = struct {
+    data: unique std.mem.OwnedSlice(u8),
+    pub fn deinit(self: unique Outer) void {
+        std.heap.page_allocator.free(u8, move self.data);
+    }
+};
+
+noinline fn makeOuter() !unique Outer {
+    return .{ .data = try std.heap.page_allocator.alloc(u8, 4096, 7) };
+}
+fn takeOuter(o: unique Outer) void {
+    _ = o;
+}
+fn release(s: unique std.mem.OwnedSlice(u8)) void {
+    std.heap.page_allocator.free(u8, move s);
+}
+
+noinline fn drain(c: bool) !unique std.mem.OwnedSlice(u8) {
+    const o = try makeOuter();
+    if (c) {
+        takeOuter(move o);
+    } else {
+        release(move o.data);
+    }
+    return std.heap.page_allocator.alloc(u8, 4096, 0x55);
+}
+
+pub fn main() !void {
+    const other = try drain(false);
+    if (other.get(0) != 0x55 or other.get(4095) != 0x55) {
+        std.debug.writeStdout("MEMORY-UNSAFE: a live block changed\n");
+    }
+    std.heap.page_allocator.free(u8, move other);
+    std.debug.writeStdout("ok\n");
+}
