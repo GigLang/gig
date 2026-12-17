@@ -11,11 +11,10 @@
 //!     and, for every `// EXPECT-ERROR-ANY: <a> | <b> | ...` line, at least one of its alternatives
 //!     (for a hole that has more than one natural diagnostic).
 //! - `memory_safety/*.gig`:
-//!     Programs written so that they misbehave only through a memory-safety hole. The test passes when
-//!     the program is rejected at compile time, or when it runs and terminates normally (exit code 0 or a
-//!     safety panic) without printing `MEMORY-UNSAFE` (or any `// UNSAFE-MARKER: <substring>`). It fails
-//!     when the process is killed by a signal (SIGSEGV, SIGBUS, ...) or prints a marker. `// FLAGS: ...`
-//!     adds build flags (e.g. `-OReleaseFast`).
+//!     Requires exactly one outcome: `// EXPECT-ERROR: <diagnostic substring>`, `// EXPECT-PANIC: <message>`
+//!     (exit 1), or `// EXPECT-STDOUT: <completion line>` (exit 0). The runtime messages must match
+//!     exactly. `MEMORY-UNSAFE` and any `// UNSAFE-MARKER: <substring>` always fail a run.
+//!     `// FLAGS: ...` adds build flags (e.g. `-OReleaseFast`).
 //! - `fmt/*.gig`:
 //!     Runs `gig fmt --stdin` twice and asserts idempotency (and optional `// EXPECT-FMT`).
 //! - `zero_zig_compat/*`:
@@ -174,7 +173,7 @@ fn runCompileErrorTest(
         .stderr_limit = .limited(1024 * 1024),
     });
 
-    if (res.term != .exited or res.term.exited != 1 or mem.indexOf(u8, res.stderr, "air_verify") != null) {
+    if (!isCompilerRejection(res.term, res.stderr)) {
         std.debug.print("FAIL [compile_error] {s}: expected a compiler rejection, got {any}\n{s}\n", .{ rel_path, res.term, res.stderr });
         return false;
     }
@@ -220,6 +219,10 @@ fn runCompileErrorTest(
     return true;
 }
 
+fn isCompilerRejection(term: std.process.Child.Term, stderr: []const u8) bool {
+    return term == .exited and term.exited == 1 and mem.indexOf(u8, stderr, "air_verify") == null;
+}
+
 // A source excerpt, note or file name can contain the expected text too.
 // Keep support for expectations that include a line and column.
 fn hasErrorDiagnostic(stderr: []const u8, want: []const u8) bool {
@@ -259,6 +262,83 @@ test "compile error expectations match diagnostics, including optional locations
     try std.testing.expect(!hasErrorDiagnostic(stderr, ""));
 }
 
+const SafetyExpectation = union(enum) {
+    rejection: []const u8,
+    panic: []const u8,
+    success: []const u8,
+
+    fn parse(source: []const u8) ?SafetyExpectation {
+        var result: ?SafetyExpectation = null;
+        var lines = mem.splitScalar(u8, source, '\n');
+        while (lines.next()) |line| {
+            const trimmed = mem.trim(u8, line, " \t\r");
+            const expectation = mem.cutPrefix(u8, trimmed, "// EXPECT-") orelse continue;
+            const directive, const value = mem.cutScalar(u8, expectation, ':') orelse return null;
+            const text = mem.trim(u8, value, " \t");
+            const next: SafetyExpectation = if (mem.eql(u8, directive, "ERROR"))
+                .{ .rejection = text }
+            else if (mem.eql(u8, directive, "PANIC"))
+                .{ .panic = text }
+            else if (mem.eql(u8, directive, "STDOUT"))
+                .{ .success = text }
+            else
+                return null;
+            if (result != null or text.len == 0) return null;
+            result = next;
+        }
+        return result;
+    }
+
+    fn matches(self: SafetyExpectation, term: std.process.Child.Term, stdout: []const u8, stderr: []const u8) bool {
+        if (term != .exited) return false;
+        switch (self) {
+            .rejection => |want| return isCompilerRejection(term, stderr) and hasErrorDiagnostic(stderr, want),
+            .panic => |want| {
+                const message = mem.cutPrefix(u8, stderr, "panic: ") orelse return false;
+                return term.exited == 1 and stdout.len == 0 and mem.eql(u8, mem.trimEnd(u8, message, "\r\n"), want);
+            },
+            .success => |want| return term.exited == 0 and stderr.len == 0 and mem.eql(u8, mem.trimEnd(u8, stdout, "\r\n"), want),
+        }
+    }
+};
+
+test "safety fixtures must specify one nonempty outcome" {
+    const parse = SafetyExpectation.parse;
+    try std.testing.expect(parse("// FLAGS: -OReleaseFast") == null);
+    try std.testing.expect(parse("// EXPECT-ERROR:  ") == null);
+    try std.testing.expect(parse("// EXPECT-PANIC: first\n// EXPECT-STDOUT: second") == null);
+    try std.testing.expect(parse("// EXPECT-ERROR: one\n// EXPECT-ERROR: two") == null);
+    try std.testing.expect(parse("// EXPECT-PANCI: failed\n// EXPECT-STDOUT: done") == null);
+    const expected = parse("// FLAGS: -OReleaseFast\r\n// EXPECT-PANIC: case: detail\r\n").?;
+    try std.testing.expectEqualStrings("case: detail", expected.panic);
+}
+
+test "only the expected diagnosis, panic or successful completion passes" {
+    const ok: std.process.Child.Term = .{ .exited = 0 };
+    const failure: std.process.Child.Term = .{ .exited = 1 };
+    const signal: std.process.Child.Term = .{ .signal = .ABRT };
+    const reject = SafetyExpectation.parse("// EXPECT-ERROR: ownership rule").?;
+    const diagnostic = "sample.gig:1:1: error: ownership rule\n";
+    try std.testing.expect(reject.matches(failure, "", diagnostic));
+    try std.testing.expect(!reject.matches(ok, "", diagnostic));
+    try std.testing.expect(!reject.matches(signal, "", diagnostic));
+    try std.testing.expect(!reject.matches(failure, "", diagnostic ++ "air_verify\n"));
+    try std.testing.expect(!reject.matches(failure, "", "error: missing file"));
+    const trap = SafetyExpectation.parse("// EXPECT-PANIC: checked operation").?;
+    const message = "panic: checked operation\n";
+    try std.testing.expect(trap.matches(failure, "", message));
+    try std.testing.expect(!trap.matches(signal, "", message));
+    try std.testing.expect(!trap.matches(ok, "", message));
+    try std.testing.expect(!trap.matches(failure, "unexpected output", message));
+    try std.testing.expect(!trap.matches(failure, "", "panic: unrelated\n"));
+    try std.testing.expect(!trap.matches(failure, "", "error: checked operation\n"));
+    const run = SafetyExpectation.parse("// EXPECT-STDOUT: done").?;
+    try std.testing.expect(run.matches(ok, "done\n", ""));
+    try std.testing.expect(!run.matches(ok, "", ""));
+    try std.testing.expect(!run.matches(ok, "done\n", message));
+    try std.testing.expect(!run.matches(.{ .exited = 2 }, "done\n", ""));
+}
+
 /// See the `memory_safety/*.gig` entry at the top of the file.
 fn runMemorySafetyTest(
     arena: mem.Allocator,
@@ -270,6 +350,10 @@ fn runMemorySafetyTest(
     full_path: []const u8,
     source: []const u8,
 ) !bool {
+    const expected = SafetyExpectation.parse(source) orelse {
+        std.debug.print("FAIL [memory_safety] {s}: specify one EXPECT-ERROR, EXPECT-PANIC or EXPECT-STDOUT\n", .{rel_path});
+        return false;
+    };
     const sanitized = try arena.dupe(u8, rel_path);
     mem.replaceScalar(u8, sanitized, '/', '_');
     const out_bin = try std.fs.path.join(arena, &.{ tmp_dir_path, sanitized });
@@ -297,14 +381,22 @@ fn runMemorySafetyTest(
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     });
-    if (!termIsZero(build_res.term)) {
-        // Rejecting the program is a valid fix. Show the diagnostic so that a rejection for an unrelated
-        // reason (a renamed declaration, a typo) is visible in the log.
-        const at = mem.indexOf(u8, build_res.stderr, "error:") orelse 0;
-        const rest = build_res.stderr[at..];
-        const first_line = rest[0 .. mem.indexOfScalar(u8, rest, '\n') orelse rest.len];
-        std.debug.print("PASS [memory_safety] {s} (rejected at compile time: {s})\n", .{ rel_path, first_line });
+    // Never execute a fixture that is required to fail compilation.
+    if (expected == .rejection) {
+        if (!expected.matches(build_res.term, build_res.stdout, build_res.stderr)) {
+            std.debug.print("FAIL [memory_safety] {s}: expected compiler error '{s}', got {any}\n{s}\n", .{
+                rel_path, expected.rejection, build_res.term, build_res.stderr,
+            });
+            return false;
+        }
+        std.debug.print("PASS [memory_safety] {s} (rejection: {s})\n", .{ rel_path, expected.rejection });
         return true;
+    }
+    if (!termIsZero(build_res.term) or mem.indexOf(u8, build_res.stderr, "air_verify") != null) {
+        std.debug.print("FAIL [memory_safety] {s}: expected a clean build, got {any}\n{s}\n", .{
+            rel_path, build_res.term, build_res.stderr,
+        });
+        return false;
     }
 
     const exec_res = try std.process.run(arena, io, .{
@@ -312,15 +404,6 @@ fn runMemorySafetyTest(
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     });
-    const exit_code: u32 = switch (exec_res.term) {
-        .exited => |code| code,
-        else => {
-            std.debug.print("FAIL [memory_safety] {s}: killed by {any} (a memory error)\nstdout:\n{s}\nstderr:\n{s}\n", .{
-                rel_path, exec_res.term, exec_res.stdout, exec_res.stderr,
-            });
-            return false;
-        },
-    };
     for (markers.items) |marker| {
         if (mem.indexOf(u8, exec_res.stdout, marker) != null or mem.indexOf(u8, exec_res.stderr, marker) != null) {
             std.debug.print("FAIL [memory_safety] {s}: the program reported \"{s}\"\nstdout:\n{s}\nstderr:\n{s}\n", .{
@@ -329,7 +412,14 @@ fn runMemorySafetyTest(
             return false;
         }
     }
-    std.debug.print("PASS [memory_safety] {s} (exit code {d})\n", .{ rel_path, exit_code });
+    const message = if (expected == .panic) expected.panic else expected.success;
+    if (!expected.matches(exec_res.term, exec_res.stdout, exec_res.stderr)) {
+        std.debug.print("FAIL [memory_safety] {s}: expected {s} '{s}', got {any}\nstdout:\n{s}\nstderr:\n{s}\n", .{
+            rel_path, @tagName(expected), message, exec_res.term, exec_res.stdout, exec_res.stderr,
+        });
+        return false;
+    }
+    std.debug.print("PASS [memory_safety] {s} ({s}: {s})\n", .{ rel_path, @tagName(expected), message });
     return true;
 }
 

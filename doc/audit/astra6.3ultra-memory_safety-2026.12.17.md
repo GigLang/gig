@@ -1,24 +1,70 @@
 # Gig memory-safety conformance review and implementation plan
 
-17 December 2026 · Source revision `279ac22e` plus the tests and runner changes in this review
-
-**The selected tests support Gig's ownership, lifetime and cleanup rules on Linux x86_64.**
-All 343 selected fixtures passed. One public API gives the wrong account of the compiler's
-runtime-check defaults. The historical safety tests also accept some outcomes that give
-too little information to establish which guarantee held. Both issues have a design below.
-
-This review compares [Gig's promises](../../README.md) and [implementation plan](../../PLAN.md)
-with compiler policy, documented examples and conformance tests. It does not establish that
-arbitrary safe programs are memory-safe or data-race free. It did not search for new
-vulnerabilities. The [16 December report](2026-12-16-memory-safety.md) and its
-[proposed fixes](2026-12-16-memory-safety-fixes.md) predate `805e0ee7`, which reports
-addressing all 32 items. This review did not independently revalidate those 32 fixes.
+17 December 2026 · Revision `5c57e4bd` with the stricter test expectations in this review
 
 ## TL;DR
 
-**Gig demonstrates substantial but unverified conformance to its memory-safety promise.**
+**Gig passed the tested memory-safety requirements on Linux x86_64. Its public safety-reporting API failed.**
+All 390 project fixtures passed, including the regression cases for all 32 items in the
+[16 December report](2026-12-16-memory-safety.md). ReleaseFast and ReleaseSmall performed the
+tested bounds checks even though `std.lang.Optimize.runtimeSafety()` reported checks off.
+That discrepancy fails a separate API acceptance test. The results establish the behavior of
+these programs on the tested targets. They cannot establish safety for every possible program
+or thread interleaving.
 
-All 343 selected tests passed, providing evidence that ownership, borrowing, lifetime enforcement, deterministic cleanup, and structured concurrency work as intended in the tested scenarios. However, the public safety-reporting API contradicts the compiler’s actual defaults, 47 historical safety tests have overly permissive acceptance criteria, and the previous audit’s 32 findings remain independently unverified. No new memory-safety violation was established by this review. Gig’s memory-safety promise is therefore credible as a design goal and partially demonstrated in implementation, but full conformance cannot yet be certified.
+## Verification results
+
+The [runner](../../test/gig/runner.zig) previously accepted any build failure or any normal
+exit without a failure marker in `memory_safety/`. Each of its 47 fixtures now requires
+one explicit outcome. The original project suite and the stricter suite both reported 390
+passes. Only the stricter results count as evidence below.
+
+| Required outcome | Passed | What the runner verified |
+|---|---:|---|
+| Compiler rejection | 25 | Compiler exit 1 and the required error diagnostic. For 17 cases with shared diagnostic text, the line and column must also match. An unexpected successful build fails the test before execution. |
+| Safety panic | 16 | Successful build, exit 1, the expected `panic: ` message on stderr and empty stdout. A signal, unrelated error or different panic fails. |
+| Normal completion | 6 | Successful build, checked result, exit 0, exact completion message and empty stderr. |
+
+All three outcomes reject AIR verifier errors. Runtime failure markers remain additional
+failure conditions. The six normal completions check region initialization, relative paths,
+URI encoding, float formatting, file mapping and pthread tasks. The formatting and mapping
+cases require the specific API errors `BufferTooSmall` and `InvalidArgument` before returning
+success. The runner's own tests check missing or conflicting expectations, unrelated diagnostics,
+compiler signals, unexpected exit codes, wrong panic messages and absent completion output.
+
+### Traceability to the 16 December report
+
+The original 74 regression fixtures comprise 26 [compile-error cases](../../test/gig/compile_errors),
+45 [memory-safety cases](../../test/gig/memory_safety) and three [valid programs](../../test/gig/behavior).
+The other two fixtures in `memory_safety/` cover a missing `main` and libc-backed tasks.
+The table records the observed outcome for each numbered group. A rejection verifies the
+compiler boundary reached by that fixture. It gives no runtime evidence about code after it.
+
+| Item | Requirement | Verified outcome |
+|---|---|---|
+| 1 | Runtime checks in optimized builds | 7 ReleaseFast panics and 1 ReleaseSmall panic matched their specific diagnostics |
+| 2 | Shared access preserves ownership | 6 rejections |
+| 3–4 | Affine replication and frozen conversions | 1 rejection each |
+| 5–6 | Protected updates and construction | 2 and 1 rejections respectively |
+| 7–8 | External data access and ownership across control flow | 2 and 3 rejections respectively |
+| 9–10 | Borrow tracking in vectors and unique views | 2 and 3 rejections respectively |
+| 11–13 | Region handles, allocator wrappers and task lifetimes | 2, 2 and 3 rejections respectively |
+| 14–16 | I/O construction, thread sharing and continuations | 4, 2 and 2 rejections respectively |
+| 17 | List and tree cursor validity | 4 collection-specific panics |
+| 18 | Lifetime of a multi-array view | 1 rejection |
+| 19 | Pool lifetime and allocation identity | 2 rejections and 1 pool identity panic |
+| 20–21 | Container access and affine elements | 2 and 3 rejections respectively |
+| 22 | Allocator identity | 2 allocator-specific panics |
+| 23 | Test allocator access | 1 rejection |
+| 24 | Region lifecycle and initialization | 2 rejections and 1 successful zero-initialization check |
+| 25–27 | Valid byte conversions, sentinel types and padding | 1 rejection each |
+| 28 | Hash state validation | 1 buffer length panic |
+| 29–32 | Path, URI, formatting and mapping contracts | 4 successful result checks |
+
+The three previously rejected valid programs also passed. They exercise a getter returning
+a stored slice, a copied local value containing a slice and a copied list element whose
+backing storage outlives the list. These positive controls check that the compiler still
+accepts ordinary use of the APIs.
 
 ## What the compiler and runtime are responsible for
 
@@ -60,17 +106,17 @@ by-value `if`, `while` and `switch` payloads. `emitGigDropImpl` in Sema and
 The new loop test concerns a binding created **inside** the body. It makes no claim about
 ownership of a `for` element capture. A `catch` capture binds an error.
 
-## Next implementation
-
-### 1. Make the public safety policy match compilation
+## Remaining fix for the public safety policy
 
 **Observed discrepancy.** [`Optimize.runtimeSafety()`](../../lib/std/lang.gig) returned
 `true` for `.debug` and `.safe`, and `false` for `.fast` and `.small`. Its enum comments
 also describe checks as disabled in the last two modes. In [Sema](../../src/Sema.zig),
 `Block.wantSafety` for ordinary runtime code and `Block.wantSafeTypes` default to
 `block.want_safety orelse true`. `zirSetRuntimeSafety` requires `unsafe` to disable checks.
-The discrepancy concerns reporting. The query does not demonstrate that a generated
-program omitted a check.
+The release-mode runtime tests above exercised the actual check. As a separate check,
+the C back end emitted a length comparison and an `outOfBounds` branch before a dynamic
+slice read in all four modes. A noinline function reading indices 0 and 1 of `"xy"`
+returned the expected bytes in each C executable.
 
 1. Keep the compiler's default enabled in every mode. Keep the existing enum tags, aliases
    and method signature. Make the public method report that default for all four tags and
@@ -82,82 +128,41 @@ program omitted a check.
 3. Move the [standalone acceptance test](optimize_runtime_safety.gig) into
    `test/gig/behavior/` with the implementation. It reports all four values and fails
    with `TestUnexpectedResult` on this revision. It lives beside this proposal so the
-   expected failure is separate from the 343 passing conformance fixtures.
+   expected failure is separate from the 390 project fixtures. Building the test in
+   each mode reproduced the same two incorrect answers.
 
 ```sh
-./zig-out/bin/gig test --zig-lib-dir ./lib doc/audit/optimize_runtime_safety.gig
+for mode in Debug ReleaseSafe ReleaseFast ReleaseSmall; do
+  ./zig-out/bin/gig test -O"$mode" --zig-lib-dir ./lib doc/audit/optimize_runtime_safety.gig
+done
 ```
 
 The change is complete when the query agrees in all four modes, `disable_runtime_safety`
-still produces its specific diagnostic and the six multi-mode examples below retain their
+still produces its specific diagnostic and the multi-mode examples below retain their
 observable behavior. This fixes the public contract independently of any code generation work.
-
-### 2. Require a specific result for every historical regression
-
-The [runner](../../test/gig/runner.zig) now requires a compiler exit code of 1, a nonempty
-expectation and a matching error diagnostic for `compile_errors/` and `zero_zig_compat/`.
-The standalone unit test distinguishes diagnostics from filenames, source snippets and notes.
-
-The separate `runMemorySafetyTest` path still accepts **any** unsuccessful build. If the
-program builds, it accepts **any** normal exit code provided no failure marker is printed.
-For example, a stale API name or an unrelated error exit can count as success. This is a
-test-quality issue. The 47 fixtures using this path are excluded from the results here.
-
-Migrate those fixtures by expected outcome, retaining existing flags and marker checks.
-
-| Intended outcome | Required evidence |
-|---|---|
-| Compiler rejection | Reuse the diagnostic matcher. Require the intended rule and a normal compiler rejection. |
-| Successful execution | Require a clean build, exit zero and an assertion on the result or an expected completion message. |
-| Safety panic | Require a clean build and the specific panic text and exit status. Gig's [default panic handler](../../lib/std/debug.gig) prints `panic: ` and exits with status 1. |
-
-Use a single outcome per fixture unless the language explicitly permits two outcomes.
-Record each allowed result separately in that case. Reject missing expectations, compiler
-crashes, AIR verifier diagnostics, signals, unrelated errors and unexpected exit codes.
-Keep the existing markers as additional failure conditions. Test the classifier with
-synthetic process results before migrating fixtures. Report the count of each outcome and
-any skipped backend separately. Finish when every historical fixture has an explicit
-expectation and the permissive fallback can be removed.
-
-### 3. Maintain coverage across the compiler and library boundary
-
-Use the existing [remediation plan](2026-12-16-memory-safety-fixes.md) for historical
-item numbers. Track each group by the invariant that future changes must preserve.
-
-| Historical items | Where to maintain the invariant | Acceptance evidence |
-|---|---|---|
-| 1 | Sema defaults and `std.lang.Optimize` | Public policy and runtime expectations agree across optimization modes. |
-| 2–4, 8, 10, 21 | Type checking, move analysis, drop lowering and collection element APIs | Legal transfers work and every owned resource has exactly one final disposition on each path. |
-| 5–7, 14, 16, 20, 24, 28 | Sema's `unsafe` checks and library constructors | Trusted construction stays explicit. Supported public constructors and normal cleanup have positive examples. |
-| 9, 11–13, 17–19 | Borrowed-result summaries, regions, view types and task captures | The lifetime of each returned view follows its backing owner through calls. Owned copies remain usable independently. |
-| 15 | Thread-sharing rules and scheduler | Both task back ends preserve cleanup order. Shared mutable state uses the declared synchronization protocol. |
-| 22–23 | Allocator identity and test allocation accounting | Each allocation has a matching release. Test accounting distinguishes success, a leak and an invalid release. |
-| 25–27, 29–32 | Byte conversions, initialized lengths and library output sizing | Public conversion and sizing contracts specify valid input, returned length and errors. Tests assert the resulting bytes or the declared failure. |
-
-For each supported target, record the compiler revision, target, backend, optimization mode
-and outcomes. Keep native execution, generated C, compile-only checks and skipped tests
-separate. LLVM execution, aarch64 execution and race-detector evidence remain outside this
-run. Require target-specific evidence before extending the claims to those configurations.
 
 ## Reproducing the conformance run
 
 Host Zig 0.17.1, Gig 0.1.0-dev, Linux x86_64, GCC 15.2.0. Run from the repository root.
 
 ```sh
+zig build -Dno-lib
 zig test test/gig/runner.zig
-zig build test-gig -Dno-lib \
-  -Dtest-filter=behavior/ -Dtest-filter=compile_errors/ \
-  -Dtest-filter=concurrency/ -Dtest-filter=regions/ -Dtest-filter=tailcalls/ \
-  -Dtest-filter=stdlib/ -Dtest-filter=fmt/ -Dtest-filter=zero_zig_compat/
+zig build test-gig -Dno-lib
 ```
 
-The runner unit test passed. The 343 fixtures comprise 28 behavior, 170 compile-error,
-39 concurrency, 5 region, 2 tail-call, 90 standard-library, 1 formatter and 8 compatibility
-cases. The count includes 12 new fixtures. Each fixture counts once even when it contains
-several test blocks or runs on multiple back ends.
+All three runner unit tests passed. The 390 fixtures comprise 28 behavior, 170 compile-error,
+39 concurrency, 5 region, 2 tail-call, 47 memory-safety, 90 standard-library, 1 formatter and
+8 compatibility cases. Each fixture counts once even when it contains several test blocks or
+runs on multiple back ends.
 
-The six fixtures marked `// ALSO: release` are `drop_loop_exits`, `drop_try_existing_owners`,
-`must_consume_mutex_branches`, `scope_borrow_then_freeze`, `return_region_two_sources` and
-`caller_borrow_and_owner`. Each ran in Debug, ReleaseSafe, ReleaseFast and ReleaseSmall.
-They also ran as part of the 42 cases marked `// ALSO: c-backend` with the host C compiler
-at `-O2`. No C cases were skipped.
+Thirteen fixtures marked `// ALSO: release` ran in Debug, ReleaseSafe, ReleaseFast and
+ReleaseSmall. They cover conditional and composite cleanup, ownership transfer, region
+borrows, freezing, task completion, cancellation, continuation claims and tail calls.
+The 42 fixtures marked `// ALSO: c-backend` also ran with the host C compiler at `-O2`.
+No C cases were skipped.
+
+The conclusions apply to the [documented language rules](../../README.md) and
+[existing regression suite](../../test/gig). LLVM execution, aarch64 execution and
+race-detector runs remain outside this verification. The [original remediation
+plan](2026-12-16-memory-safety-fixes.md) records the design behind the historical cases.
