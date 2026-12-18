@@ -1,0 +1,121 @@
+// ALSO: release
+// EXPECT-STDOUT: error_cast_owned_single_drop: ok
+// A coercion of an owned error union to another error set (`error_cast`) keeps one owner: every value
+// below is destroyed once, also when the coercion runs again in a loop.
+const std = @import("std");
+
+const Log = struct {
+    alive: [64]bool,
+    next: u32,
+    twice: u32,
+};
+
+const LogRef = struct {
+    p: *raw Log,
+
+    pub fn create(self: LogRef) u32 {
+        unsafe {
+            const id = self.p.next;
+            self.p.next += 1;
+            self.p.alive[id] = true;
+            return id;
+        }
+    }
+
+    pub fn destroy(self: LogRef, id: u32) void {
+        unsafe {
+            if (!self.p.alive[id]) {
+                self.p.twice += 1;
+            } else {
+                self.p.alive[id] = false;
+            }
+        }
+    }
+};
+
+const Buf = struct {
+    id: u32,
+    log: LogRef,
+
+    pub fn init(log: LogRef) unique Buf {
+        return .{ .id = log.create(), .log = log };
+    }
+
+    pub fn deinit(self: unique Buf) void {
+        self.log.destroy(self.id);
+    }
+};
+
+const Holder = struct {
+    v: anyerror!unique Buf,
+};
+
+noinline fn make(log: LogRef, fail: bool) error{Fail}!unique Buf {
+    if (fail) return error.Fail;
+    return Buf.init(log);
+}
+
+fn takeWide(v: anyerror!unique Buf) void {
+    if (move v) |b| {
+        b.deinit();
+    } else |_| {}
+}
+
+fn widenAndReturn(log: LogRef) anyerror!unique Buf {
+    const t = make(log, false);
+    const w: anyerror!unique Buf = t;
+    return w;
+}
+
+fn scenario(log: LogRef) void {
+    // a second `const`, `@as`, `@errorCast`, a field of a literal
+    {
+        const t = make(log, false);
+        const w: anyerror!unique Buf = t;
+        _ = &w;
+    }
+    {
+        const t = make(log, false);
+        const w = @as(anyerror!unique Buf, t);
+        _ = &w;
+    }
+    {
+        const t: anyerror!unique Buf = make(log, false);
+        const n: error{Fail}!unique Buf = @errorCast(t);
+        _ = &n;
+    }
+    {
+        const t = make(log, false);
+        const h: Holder = .{ .v = t };
+        _ = &h;
+    }
+    // the value leaves the function under its wider type
+    takeWide(widenAndReturn(log));
+    // an assignment to a variable, and the same in a loop
+    var e: anyerror!unique Buf = error.Fail;
+    const first = make(log, false);
+    e = first;
+    var i: u32 = 0;
+    while (i < 3) : (i += 1) {
+        e = make(log, i == 1);
+        takeWide(make(log, false));
+    }
+}
+
+pub fn main() void {
+    var log: Log = .{ .alive = @splat(false), .next = 0, .twice = 0 };
+    const lp: LogRef = unsafe blk: {
+        break :blk .{ .p = @ptrCast(&log) };
+    };
+    scenario(lp);
+    var leaks: u32 = 0;
+    var k: usize = 0;
+    while (k < log.next) : (k += 1) {
+        if (log.alive[k]) leaks += 1;
+    }
+    // 4 blocks + 1 returned + `first` + 2 successful assignments in the loop + 3 temporaries
+    std.debug.assert(log.next == 11);
+    std.debug.assert(log.twice == 0);
+    std.debug.assert(leaks == 0);
+    std.debug.writeStdout("error_cast_owned_single_drop: ok\n");
+}

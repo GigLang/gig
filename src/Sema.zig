@@ -7020,8 +7020,8 @@ fn analyzeCallImpl(
             return arg.*; // terminate analysis here
         }
         // Gig: inside the function a `comptime` parameter is a compile-time value, which can be read any
-        // number of times. An owned value must not be passed this way.
-        if (arg_ty.isAffine(zcu)) {
+        // number of times. An owned value must not be passed this way. A variadic argument has no parameter.
+        if (param_ty != null and arg_ty.isAffine(zcu)) {
             // A `comptime` parameter is always one of the first 32 parameters (see `funcCommon`).
             const gig_declared_comptime = if (std.math.cast(u5, arg_idx)) |ci| func_ty_info.paramIsComptime(ci) else false;
             if (gig_declared_comptime) {
@@ -7204,7 +7204,9 @@ fn analyzeCallImpl(
         }
         for (args, 0..) |arg, arg_idx| {
             const arg_src = args_info.argSrc(block, arg_idx);
-            const is_comptime_param = (if (std.math.cast(u5, arg_idx)) |i| func_ty_info.paramIsComptime(i) else false) or
+            // A variadic argument has no parameter, so it has no `comptime` bit.
+            const param_idx: ?u5 = if (arg_idx < func_ty_info.param_types.len) std.math.cast(u5, arg_idx) else null;
+            const is_comptime_param = (if (param_idx) |i| func_ty_info.paramIsComptime(i) else false) or
                 sema.typeOf(arg).comptimeOnly(zcu);
             try sema.validateRuntimeValueEx(block, arg_src, arg, !is_comptime_param);
         }
@@ -38359,21 +38361,23 @@ fn girGigPlaceCheckIdx(
     switch (base_ty.zigTypeTag(zcu)) {
         .array => {
             try sema.ensureLayoutResolved(base_ty, src, .ptr_access);
-            const array_sent = base_ty.sentinel(zcu) != null;
+            // P2: the sentinel is not an element of the place. An assignment to it would break what the
+            // type `[N:s]T` promises to every reader of the array, in safe and in `unsafe` code.
             const array_len = base_ty.arrayLen(zcu);
-            const array_len_s = array_len + @intFromBool(array_sent);
-            if (array_len_s == 0) {
+            if (array_len == 0) {
                 return sema.fail(block, src, "cannot index into empty array", .{});
             }
             if (try sema.resolveDefinedValue(block, src, index)) |index_val| {
                 const idx_u64 = index_val.toUnsignedInt(zcu);
-                if (idx_u64 >= array_len_s) {
-                    return sema.fail(block, src, "index {d} outside array of length {d}", .{ idx_u64, array_len_s });
+                if (idx_u64 == array_len and base_ty.sentinel(zcu) != null) {
+                    return sema.fail(block, src, "cannot assign to the sentinel of '{f}'", .{cur_ty.fmt(zcu)});
+                }
+                if (idx_u64 >= array_len) {
+                    return sema.fail(block, src, "index {d} outside array of length {d}", .{ idx_u64, array_len });
                 }
             } else if (block.wantSafety()) {
                 const len_inst = try pt.intRef(.usize, array_len);
-                const cmp_op: Air.Inst.Tag = if (array_sent) .cmp_lte else .cmp_lt;
-                try sema.addSafetyCheckIndexOob(block, src, index, len_inst, cmp_op);
+                try sema.addSafetyCheckIndexOob(block, src, index, len_inst, .cmp_lt);
             }
             return index;
         },

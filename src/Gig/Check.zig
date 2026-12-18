@@ -2572,15 +2572,14 @@ const Checker = struct {
                     }
                     // When AstGen/Sema spills an immutable `const` SSA value into a fresh local `alloc`
                     // (e.g. so `val.method()` or `&val.field` can take its address), treat the alloc as
-                    // an alias of the original SSA value rather than consuming it as a move.
+                    // an alias of the original SSA value rather than consuming it as a move. The result of
+                    // `move` is such a value too: `const b = move x;` is a place of its own. A store that
+                    // consumed it would leave `b` moved: never destroyed, and rejected by a later `move b`.
                     const is_const_spill = blk: {
                         const d_idx = dst_ptr.toIndex() orelse break :blk false;
-                        const v_idx = val_ref.toIndex() orelse break :blk false;
+                        if (val_ref.toIndex() == null) break :blk false;
                         if (tags[@backingInt(d_idx)] != .alloc) break :blk false;
-                        if (!c.sema.gig_spill_allocs.contains(d_idx)) break :blk false;
-                        const v_tag = tags[@backingInt(v_idx)];
-                        if (v_tag == .gig_move or v_tag == .gig_freeze) break :blk false;
-                        break :blk true;
+                        break :blk c.sema.gig_spill_allocs.contains(d_idx);
                     };
                     if (is_const_spill) {
                         const d_idx = dst_ptr.toIndex().?;
@@ -3185,6 +3184,7 @@ const Checker = struct {
                 .bit_cast_safe,
                 .ptr_cast,
                 .addrspace_cast,
+                .error_cast,
                 .optional_payload,
                 .optional_payload_ptr,
                 .optional_payload_ptr_set,
@@ -3902,6 +3902,24 @@ const Checker = struct {
                         else => {},
                     }
                     const res_ty = c.air.typeOfIndex(inst, ip);
+                    // I1: an owned value must come from an instruction that links it to the place of its
+                    // operand or makes a new place. An instruction without a handler does neither: if it
+                    // passed an owned operand through, the value would be owned twice. So each instruction
+                    // that may yield an owned value with parts is named here, with the reason it is sound.
+                    // A scalar or a vector has no parts, and an instruction that yields one computes it.
+                    if (res_ty.isAffine(zcu)) switch (res_ty.unwrapGigQual(zcu).zigTypeTag(zcu)) {
+                        .@"struct", .@"union", .optional, .error_union, .array => switch (tag) {
+                            // No owned operand.
+                            .wrap_errunion_err, .union_from_enum => {},
+                            // A number and the overflow bit, computed from the operands.
+                            .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {},
+                            // Sema allows these only in `unsafe` code, which answers for the value as it
+                            // does for a load through a raw pointer.
+                            .atomic_load, .atomic_rmw, .cmpxchg_weak, .cmpxchg_strong, .assembly, .c_va_arg => {},
+                            else => @panic("internal compiler error: unhandled instruction yields an owned value (I1)"),
+                        },
+                        else => {},
+                    };
                     if (res_ty.containsBorrow(zcu)) {
                         const orig = (try c.conservativeOperandOrigin(state, inst)).withoutTask();
                         if (!orig.isStatic()) {

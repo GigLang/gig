@@ -1,0 +1,146 @@
+// ALSO: release
+// EXPECT-STDOUT: move_to_const_then_borrow_single_drop: ok
+// A `const` that is initialized with `move` is a place of its own, also after a reference to it was
+// taken: it is destroyed once at the end of its scope, and it can be moved on.
+const std = @import("std");
+
+const Log = struct {
+    alive: [64]bool,
+    next: u32,
+    twice: u32,
+};
+
+const LogRef = struct {
+    p: *raw Log,
+
+    pub fn create(self: LogRef) u32 {
+        unsafe {
+            const id = self.p.next;
+            self.p.next += 1;
+            self.p.alive[id] = true;
+            return id;
+        }
+    }
+
+    pub fn destroy(self: LogRef, id: u32) void {
+        unsafe {
+            if (!self.p.alive[id]) {
+                self.p.twice += 1;
+            } else {
+                self.p.alive[id] = false;
+            }
+        }
+    }
+};
+
+const Buf = struct {
+    id: u32,
+    log: LogRef,
+
+    pub fn init(log: LogRef) unique Buf {
+        return .{ .id = log.create(), .log = log };
+    }
+
+    pub fn deinit(self: unique Buf) void {
+        self.log.destroy(self.id);
+    }
+
+    pub fn get(self: &Buf) u32 {
+        return self.id;
+    }
+};
+
+const Pair = struct {
+    a: unique Buf,
+    n: u32,
+};
+
+fn inspect(b: &Buf) u32 {
+    return b.id;
+}
+
+fn consume(b: unique Buf) void {
+    b.deinit();
+}
+
+fn next(b: unique Buf) unique Buf {
+    const log = b.log;
+    b.deinit();
+    return Buf.init(log);
+}
+
+fn fromParam(x: unique Buf) u32 {
+    const b = move x;
+    return b.get();
+}
+
+fn scenario(log: LogRef) u32 {
+    var sum: u32 = 0;
+    // borrowed, then destroyed at the end of the block
+    {
+        const x = Buf.init(log);
+        const b = move x;
+        sum += inspect(&b);
+    }
+    // borrowed, then moved on
+    {
+        const x = Buf.init(log);
+        const b = move x;
+        sum += inspect(&b);
+        consume(move b);
+    }
+    // a method call and a field read take a reference as well
+    {
+        const x = Buf.init(log);
+        const b = move x;
+        sum += b.get() + b.id;
+    }
+    // out of a field, out of a parameter, out of a capture
+    {
+        const p: Pair = .{ .a = Buf.init(log), .n = 0 };
+        const b = move p.a;
+        sum += b.get() + p.n;
+    }
+    sum += fromParam(Buf.init(log));
+    {
+        const o: ?unique Buf = Buf.init(log);
+        if (move o) |v| {
+            const b = move v;
+            sum += b.get();
+        }
+    }
+    // take a variable, look at the value, put the next one back: straight and in a loop
+    var x: unique Buf = Buf.init(log);
+    {
+        const b = move x;
+        sum += inspect(&b);
+        x = Buf.init(log);
+    }
+    var i: u32 = 0;
+    while (i < 3) : (i += 1) {
+        const b = move x;
+        sum += inspect(&b);
+        x = next(move b);
+    }
+    return sum;
+}
+
+pub fn main() void {
+    var log: Log = .{ .alive = @splat(false), .next = 0, .twice = 0 };
+    const lp: LogRef = unsafe blk: {
+        break :blk .{ .p = @ptrCast(&log) };
+    };
+    const sum = scenario(lp);
+    var leaks: u32 = 0;
+    var k: usize = 0;
+    while (k < log.next) : (k += 1) {
+        if (log.alive[k]) leaks += 1;
+    }
+    // 6 blocks and calls, the variable, its replacement, and 3 values made in the loop
+    std.debug.assert(log.next == 11);
+    std.debug.assert(log.twice == 0);
+    std.debug.assert(leaks == 0);
+    // ids 0, 1, 2 + 2, 3, 4, 5, then 6 for the variable, and 7, 8, 9 in the loop
+    std.debug.assert(sum == 0 + 1 + 2 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9);
+    std.debug.writeStdout("move_to_const_then_borrow_single_drop: ok\n");
+}
