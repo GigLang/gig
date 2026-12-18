@@ -62,7 +62,7 @@ Run Gig CLI commands:
 
 ## Architecture Overview
 
-- `src/frontend/` — Decoupled Gig lexer (`tokenizer.zig`), parser (`Parse.zig`), AST (`Ast.zig`), canonical formatter (`Ast/Render.zig`), RLS annotator (`AstRlAnnotate.zig`), and ZIR generator (`AstGen.zig`, `Zir.zig`).
+- `src/frontend/` — Decoupled Gig lexer (`tokenizer.zig`), parser (`Parse.zig`), AST (`Ast.zig`), canonical formatter (`Ast/Render.zig`), RLS annotator (`AstRlAnnotate.zig`), and GIR generator (`AstGen.zig`, `Gir.zig`).
 - `src/InternPool.zig`, `src/Type.zig`, `src/Sema.zig` — First-class `unique T` / `frozen T` / `&T` / `*raw T` / `unsafe fn` / `region(...)` typing, `Block.unsafe_ctx` enforcement, and `comptime` reflection (`std.lang.Type`).
 - `src/Gig/Check.zig` — Post-Sema Annotated AIR verifier (affine moves, transitive shared-borrow exclusivity, lexical region & stack escape checking, structured concurrency lifetime & task-handle checking, guaranteed tail-call safety).
 - `src/Gig/Lower.zig` — Post-verification AIR lowering (zero-cost `move`/`freeze`, `std.lang.Region.init`/`deinit`, structured `spawn`/`join`, and guaranteed $O(1)$ stack self-tail-recursion loop lowering).

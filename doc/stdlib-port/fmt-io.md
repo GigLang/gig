@@ -131,7 +131,7 @@ A custom sink (a hasher, a checksum, a line counter) is a struct that owns its s
 
 | Operation | Symptom | Instead |
 |---|---|---|
-| `@typeInfo(T)` where `T` is `unique S` or `frozen S` and `S` a struct | was a compiler crash (`reached unreachable code` in `Sema.zirTypeInfo`); works now | `testing.isPrintable` still checks `@typeName(T)` for a `unique `/`frozen ` prefix first. Repro below |
+| `@typeInfo(T)` where `T` is `unique S` or `frozen S` and `S` a struct | was a compiler crash (`reached unreachable code` in `Sema.girTypeInfo`); works now | `testing.isPrintable` still checks `@typeName(T)` for a `unique `/`frozen ` prefix first. Repro below |
 | comptime recursion deeper than about 500 calls (`tail return` included: at comptime it nests) | the compiler segfaults (stack overflow in Sema), no diagnostic | comptime scanners are `for` loops; `comptimePrint` recurses on halves. Repro below |
 | raw-pointer writes (`@constCast`, `[*]raw`) at comptime | `unable to evaluate comptime expression ... operation is runtime due to this operand` | no `Writer` at comptime, so `comptimePrint` is separate code made of `++`; `std.fmt.hex` and the `mem.array*` builders are runtime-only |
 | `"ab" ** 3` (array repetition) | `binary operator '*' has whitespace on one side, but not the other` | write the `++` chain |

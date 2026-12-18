@@ -34,7 +34,7 @@ pub const AnalyzeBody = if (enabled) struct {
     parent: ?*AnalyzeBody,
     sema: *Sema,
     block: *Sema.Block,
-    body: []const Zir.Inst.Index,
+    body: []const Gir.Inst.Index,
     body_index: usize,
 
     threadlocal var current: ?*AnalyzeBody = null;
@@ -43,7 +43,7 @@ pub const AnalyzeBody = if (enabled) struct {
         ab.body_index = index;
     }
 
-    pub fn push(ab: *AnalyzeBody, sema: *Sema, block: *Sema.Block, body: []const Zir.Inst.Index) void {
+    pub fn push(ab: *AnalyzeBody, sema: *Sema, block: *Sema.Block, body: []const Gir.Inst.Index) void {
         ab.* = .{
             .parent = current,
             .sema = sema,
@@ -60,7 +60,7 @@ pub const AnalyzeBody = if (enabled) struct {
 } else struct {
     const current: ?noreturn = null;
     // Dummy implementation, with functions marked `inline` to avoid interfering with tail calls.
-    pub inline fn push(_: AnalyzeBody, _: *Sema, _: *Sema.Block, _: []const Zir.Inst.Index) void {}
+    pub inline fn push(_: AnalyzeBody, _: *Sema, _: *Sema.Block, _: []const Gir.Inst.Index) void {}
     pub inline fn pop(_: AnalyzeBody) void {}
     pub inline fn setBodyIndex(_: @This(), _: usize) void {}
 };
@@ -106,7 +106,7 @@ fn dumpCrashContext() Io.Writer.Error!void {
     const S = struct {
         /// In the case of recursive panics or segfaults, don't print the context for a second time.
         threadlocal var already_dumped = false;
-        /// TODO: make this unnecessary. It exists because `print_zir` currently needs an allocator,
+        /// TODO: make this unnecessary. It exists because `print_gir` currently needs an allocator,
         /// but that shouldn't be necessary---it's already only used in one place.
         threadlocal var crash_heap: [64 * 1024]u8 = undefined;
     };
@@ -158,7 +158,7 @@ fn dumpCrashContextSema(anal: *AnalyzeBody, stderr: *Io.Writer, crash_heap: []u8
 
     try stderr.print("Analyzing '{f}'\n", .{file.path.fmt(comp)});
 
-    print_zir.renderInstructionContext(
+    print_gir.renderInstructionContext(
         fba.allocator(),
         anal.body,
         anal.body_index,
@@ -167,7 +167,7 @@ fn dumpCrashContextSema(anal: *AnalyzeBody, stderr: *Io.Writer, crash_heap: []u8
         6, // indent
         stderr,
     ) catch |err| switch (err) {
-        error.OutOfMemory => try stderr.writeAll("  <out of memory dumping zir>\n"),
+        error.OutOfMemory => try stderr.writeAll("  <out of memory dumping gir>\n"),
         else => |e| return e,
     };
     try stderr.print(
@@ -188,7 +188,7 @@ fn dumpCrashContextSema(anal: *AnalyzeBody, stderr: *Io.Writer, crash_heap: []u8
             continue;
         };
         try stderr.writeAll("    > ");
-        print_zir.renderSingleInstruction(
+        print_gir.renderSingleInstruction(
             fba.allocator(),
             curr.body[curr.body_index],
             cur_block_file,
@@ -196,7 +196,7 @@ fn dumpCrashContextSema(anal: *AnalyzeBody, stderr: *Io.Writer, crash_heap: []u8
             6, // indent
             stderr,
         ) catch |err| switch (err) {
-            error.OutOfMemory => try stderr.writeAll("  <out of memory dumping zir>\n"),
+            error.OutOfMemory => try stderr.writeAll("  <out of memory dumping gir>\n"),
             else => |e| return e,
         };
         try stderr.writeAll("\n");
@@ -210,12 +210,12 @@ fn dumpCrashContextSema(anal: *AnalyzeBody, stderr: *Io.Writer, crash_heap: []u8
 const std = @import("std");
 const frontend = @import("frontend.zig");
 const Io = std.Io;
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 
 const Sema = @import("Sema.zig");
 const Zcu = @import("Zcu.zig");
 const link = @import("link.zig");
 const InternPool = @import("InternPool.zig");
-const print_zir = @import("print_zir.zig");
+const print_gir = @import("print_gir.zig");
 
 const build_options = @import("build_options");

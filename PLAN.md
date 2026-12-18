@@ -12,7 +12,7 @@ Status of the roadmap in section 4, as verified by `zig build test-gig -Dno-lib`
 | Phase | Status | Evidence | Still open |
 |---|---|---|---|
 | 0. Rebrand, prune, decouple | Done | `zig build` yields `gig`; `.zig` inputs are rejected; `test-gig` harness; frontend lives in `src/frontend/` | `CMakeLists.txt`, `cmake/` and `ci/` still describe the removed Zig bootstrap |
-| 1. Lexer, grammar, AST, formatter, RLS, ZIR | Done | `fmt/canonical_examples`, 8 `zero_zig_compat` cases | `dump-zir` on the canonical examples is not covered by a test |
+| 1. Lexer, grammar, AST, formatter, RLS, GIR | Done | `fmt/canonical_examples`, 8 `zero_zig_compat` cases | `dump-gir` on the canonical examples is not covered by a test |
 | 2. `unsafe` boundary | Done | `unsafe_*` compile-error cases, `unsafe_boundary_ok`, `maybe_uninit`, `maybe_uninit_assume_init_needs_unsafe`, `comptime_call_unsafe_fn`, `comptime_unsafe_boundary`, `disable_runtime_safety`, `optimize_runtime_safety` | The comptime pair covers calls to `unsafe fn`. See the [conformance review](doc/audit/astra6.3ultra-memory_safety-2026.12.17-zig-be248cc1-gig-704f13e0.md) for the results across optimization modes and the limits of the verification. |
 | 3. `unique` / `frozen` types | Done | `frozen_*`, `freeze_non_unique`, `reflect_gig_attributes` (`return_regions`, pointer `capability()`) | No dedicated `Type.task` / `continuation` / `region_handle` variants (they are ordinary library structs); `Pointer.Size.c` is still in `std.lang` |
 | 4. Safety checker (moves, borrows, freeze, regions) | Done | `use_after_move*`, `partial_move_*`, `field_*`, `move_*`, `freeze_*`, `region_*`, `return_region_two_sources`, `local_stack_escape_return`, `drop_*`, `discard_drops_temporary`, `must_consume_*`, `capture_*`, `container_pointee_borrows_and_frozen_drops` | Tests cover runtime drop flags, composite drops and owned `if`, `while` and `switch` payloads. Specify the ownership rules for `for` elements and distinguish them from `catch` error captures in the language reference. |
@@ -80,7 +80,7 @@ region connection {
 
 ## 2. Target Compiler Architecture
 
-Starting from Zig 0.17.1's actual pipeline (`src/Zcu/PerThread.zig`), Gig introduces a decoupled frontend, explicit ownership/immutability types, structured safety markers through ZIR/AIR, and a dedicated post-Sema safety checker + lowering stage before backend codegen:
+Starting from Zig 0.17.1's actual pipeline (`src/Zcu/PerThread.zig`), Gig introduces a decoupled frontend, explicit ownership/immutability types, structured safety markers through GIR/AIR, and a dedicated post-Sema safety checker + lowering stage before backend codegen:
 
 ```text
 Source (.gig)
@@ -91,7 +91,7 @@ src/frontend/ (decoupled from host std.zig)
   ├─ Parse.zig / Ast.zig  (unique, frozen, move, freeze, region, scope, spawn, join, unsafe; `const`-only bindings)
   ├─ Ast/Render.zig       (canonical `gig fmt`)
   ├─ AstRlAnnotate.zig    (destination-passing / RLS tracking through new nodes & destructuring)
-  └─ AstGen.zig -> Zir    (Zir.Inst.Extended opcodes for regions, scopes, unsafe, moves, shared borrows, freeze)
+  └─ AstGen.zig -> Gir    (Gir.Inst.Extended opcodes for regions, scopes, unsafe, moves, shared borrows, freeze)
   │
   ▼
 src/Sema.zig + src/InternPool.zig + src/Type.zig
@@ -129,7 +129,7 @@ src/Air/Verify.zig (extended with Gig invariants) -> src/Air/Liveness.zig -> Cod
 ### 3.1 Solving the Bootstrap / `std.zig` Coupling Trap
 In Zig 0.17.1 (`build.zig:895-917`, `src/Zcu.zig:22-45`), the compiler binary compiles `src/main.zig` against the **host** compiler's `std` (importing `std.zig.Ast`, `std.zig.AstGen`, `std.zig.Zir`, `std.zig.BuiltinFn`), while shipping the repo's `lib/std/` for target programs. If Gig modifies `lib/std/zig/` or rewrites `lib/std/` into non-backward-compatible Gig code before decoupling, building the compiler with host Zig `0.17.1` breaks immediately.
 
-**Decision:** In **Phase 0**, move/fork the entire frontend (`tokenizer.zig`, `Parse.zig`, `Ast.zig`, `Ast/Render.zig`, `AstRlAnnotate.zig`, `AstGen.zig`, `Zir.zig`, `Zoir.zig`, `ZonGen.zig`, `BuiltinFn.zig`, `ErrorBundle.zig`, `primitives.zig`, `number_literal.zig`, `string_literal.zig`) into **`src/frontend/`**, compiled by host Zig 0.17.1 using host Zig's `std`. This completely isolates:
+**Decision:** In **Phase 0**, move/fork the entire frontend (`tokenizer.zig`, `Parse.zig`, `Ast.zig`, `Ast/Render.zig`, `AstRlAnnotate.zig`, `AstGen.zig`, `Gir.zig`, `Zoir.zig`, `ZonGen.zig`, `BuiltinFn.zig`, `ErrorBundle.zig`, `primitives.zig`, `number_literal.zig`, `string_literal.zig`) into **`src/frontend/`**, compiled by host Zig 0.17.1 using host Zig's `std`. This completely isolates:
 - **Stage 0 compiler source (`src/`):** written in Zig 0.17.1 until Phase 9 self-hosting.
 - **Target standard library (`lib/std/`):** written 100% in pure Gig from Phase 1 onward, never compiled by Zig.
 
@@ -142,11 +142,11 @@ In `src/InternPool.zig`, types are globally interned and deduplicated across the
 
 ### 3.3 Why Safety Checking Runs Post-Sema on Annotated AIR
 Inspecting `AstGen.zig`, `Sema.zig`, and `Air/Liveness.zig` revealed three decisive facts:
-1. ZIR is **not** the real control-flow graph: `Sema` evaluates `comptime` conditions, prunes dead branches, unrolls `inline for`/`inline while`, and monomorphizes generics. Checking before `Sema` produces false errors on dead branches and cannot resolve generic field types.
+1. GIR is **not** the real control-flow graph: `Sema` evaluates `comptime` conditions, prunes dead branches, unrolls `inline for`/`inline while`, and monomorphizes generics. Checking before `Sema` produces false errors on dead branches and cannot resolve generic field types.
 2. `AstGen` expands `defer` and `errdefer` onto each exit path (`AstGen.zig:2999-3071`). Under pure consume-and-return ownership, this gives exact per-exit verification: an `errdefer conn1.close(io)` scoped to the block where `conn1` is owned is verified on every error exit edge (confirming `conn1` is still `Initialized`, catching any premature `move conn1`, and catching any exit path that drops a `must_consume` linear handle without closing or transferring it!).
 3. Raw Zig 0.17.1 `Air` erases lexical scopes (`dbg_var_*` are only debug hints) and `Air/Liveness.zig` tracks SSA `Air.Inst.Index` values rather than memory places (`alloc` + field/index projections).
 
-**Decision:** Preserve structured markers (`region_begin`/`end`, `scope_begin`/`end`, `spawn`, `join`, `borrow_shared`, `move`, `unique_update`, `freeze`) through `Zir.Inst.Extended` -> `Sema` -> pre-legalization `Air`, run `src/Gig/Check.zig` per monomorphized runtime function immediately after `Sema.analyzeFnBody` (reusing `Air/Liveness.zig`'s structured two-pass CFG walker for `block`/`loop`/`repeat`/`cond_br`/`switch_br`/`try`), then perform FBIP reuse lowering and strip those markers in `src/Gig/Lower.zig` before `Air.Liveness` and backend codegen.
+**Decision:** Preserve structured markers (`region_begin`/`end`, `scope_begin`/`end`, `spawn`, `join`, `borrow_shared`, `move`, `unique_update`, `freeze`) through `Gir.Inst.Extended` -> `Sema` -> pre-legalization `Air`, run `src/Gig/Check.zig` per monomorphized runtime function immediately after `Sema.analyzeFnBody` (reusing `Air/Liveness.zig`'s structured two-pass CFG walker for `block`/`loop`/`repeat`/`cond_br`/`switch_br`/`try`), then perform FBIP reuse lowering and strip those markers in `src/Gig/Lower.zig` before `Air.Liveness` and backend codegen.
 
 ### 3.4 Zero Backward Compatibility Matrix (Legacy Zig Removal)
 Gig will **never** support compiling traditional Zig code:
@@ -175,14 +175,14 @@ Gig will **never** support compiling traditional Zig code:
 
 **Concrete Changes:**
 1. **Decouple frontend into `src/frontend/`:**
-   - Move/copy `lib/std/zig/{tokenizer,Parse,Ast,Ast/Render,AstRlAnnotate,AstGen,Zir,Zoir,ZonGen,BuiltinFn,ErrorBundle,primitives,number_literal,string_literal}.zig` into `src/frontend/`.
-   - Update imports across `src/Zcu.zig`, `src/Zcu/PerThread.zig`, `src/Sema.zig`, `src/Compilation.zig`, `src/main.zig`, `src/fmt.zig`, `src/print_zir.zig`, `src/print_zoir.zig`, and `src/Module.zig` from `std.zig.*` to `@import("frontend/...")`.
-   - Maintain the comptime enum alignment check in `src/Zcu.zig:47-57` against the decoupled `frontend/Zir.zig`.
+   - Move/copy `lib/std/zig/{tokenizer,Parse,Ast,Ast/Render,AstRlAnnotate,AstGen,Zir,Zoir,ZonGen,BuiltinFn,ErrorBundle,primitives,number_literal,string_literal}.zig` into `src/frontend/` (renaming `Zir.zig` -> `Gir.zig`).
+   - Update imports across `src/Zcu.zig`, `src/Zcu/PerThread.zig`, `src/Sema.zig`, `src/Compilation.zig`, `src/main.zig`, `src/fmt.zig`, `src/print_gir.zig`, `src/print_zoir.zig`, and `src/Module.zig` from `std.zig.*` to `@import("frontend/...")`.
+   - Maintain the comptime enum alignment check in `src/Zcu.zig:47-57` against the decoupled `frontend/Gir.zig`.
 2. **Rebrand CLI, file extensions, and build graph:**
    - `build.zig`: rename executable `"zig"` -> `"gig"` (`addCompilerStep` `:910`), install subdir `"lib/gig"`, set Gig version (`0.1.0-dev`), remove `update-zig1` (`:878-884`).
    - `build.zig.zon`: rename `.name = .gig`.
    - `src/main.zig`: rebrand usage/commands (`gig build`, `gig build-exe`, `gig test`, `gig run`, `gig fmt`, `gig ast-check`), remove `zen` and Zig-emitting `translate-c`.
-   - `src/Zcu.zig`, `src/Module.zig`, `src/Compilation.zig`: accept **only** `.gig` (and `.zon`/`.gig.zon`) source files; reject `.zig` files with a clear diagnostic. Bump/replace ZIR cache magic header in `src/Zcu.zig` so Zig ZIR caches are never loaded.
+   - `src/Zcu.zig`, `src/Module.zig`, `src/Compilation.zig`: accept **only** `.gig` (and `.zon`/`.gig.zon`) source files; reject `.zig` files with a clear diagnostic. Bump/replace GIR cache magic header in `src/Zcu.zig` so Zig ZIR caches are never loaded.
    - Rename `lib/zig.h` -> `lib/gig.h` (`src/codegen/c.zig`).
 3. **Remove obsolete Zig bootstrap/CI/backend clutter:**
    - Remove `stage1/zig1.wasm`, `bootstrap.c` (until Gig self-hosting in Phase 9), and `.forgejo/` Zig CI workflows.
@@ -196,8 +196,8 @@ Gig will **never** support compiling traditional Zig code:
 
 ---
 
-### Phase 1: Gig Lexer, Grammar, AST, Formatter, RLS & ZIR
-**Goal:** Implement Gig's complete pure-uniqueness surface syntax, canonical formatter (`gig fmt`), result-location propagation, and ZIR lowering—while physically deleting `var`, compound assignments, and legacy unsafe Zig syntax (with zero `mut` keyword anywhere).
+### Phase 1: Gig Lexer, Grammar, AST, Formatter, RLS & GIR
+**Goal:** Implement Gig's complete pure-uniqueness surface syntax, canonical formatter (`gig fmt`), result-location propagation, and GIR lowering—while physically deleting `var`, compound assignments, and legacy unsafe Zig syntax (with zero `mut` keyword anywhere).
 
 **Concrete Changes:**
 1. **Tokenizer (`src/frontend/tokenizer.zig`):**
@@ -232,15 +232,15 @@ Gig will **never** support compiling traditional Zig code:
 4. **Result Location Annotation (`src/frontend/AstRlAnnotate.zig`):**
    - Add `expr()` (`:130-755`) cases for `move` (consumes/propagates result ptr directly for zero-copy destination passing!), `unique_update`, `freeze`, `region_block`, `scope_block`, `unsafe_block`, `spawn`, `join`.
    - Ensure `const a, const b = ...` destructuring and `break :label expr` out of a labeled block inside a `region` propagate destination pointers cleanly.
-5. **AstGen & ZIR (`src/frontend/AstGen.zig`, `src/frontend/Zir.zig`, `src/print_zir.zig`):**
+5. **AstGen & GIR (`src/frontend/AstGen.zig`, `src/frontend/Gir.zig`, `src/print_gir.zig`):**
    - In `AstGen.varDecl` (`:3107-3250`), delete the `.keyword_var` branch (and user-facing `Scope.LocalPtr` / `alloc_comptime_mut` / mutable variable lowering); every binding lowers through the immutable `.keyword_const` path (`Scope.LocalVal` or one-time RLS `.alloc` + `make_ptr_const`).
    - Add `Scope` variants (`AstGen.zig:11121`): `region`, `conc_scope`, `unsafe_block`, updating all exhaustive `find_scope` loops (`:2250, 2361, 2476, 4718, 8308, 12901, 13194`).
    - Hook `genDefers` (`:2999`) so exiting a `region` or `scope` via block end, `break`, `continue`, `return`, or `try` emits structured exit markers **in strict LIFO order** (inner `scope_exit` before outer `defer`/`errdefer` before outer `region_exit`!).
-   - Because `Zir.Inst.Tag` (`enum(u8)`) is nearly full, add new Gig instructions as **`Zir.Inst.Extended` (`enum(u16)`, `Zir.zig:1924`)** opcodes:
+   - Because `Gir.Inst.Tag` (`enum(u8)`) is nearly full, add new Gig instructions as **`Gir.Inst.Extended` (`enum(u16)`, `Gir.zig:1924`)** opcodes:
      `unsafe_block`, `region_begin`, `region_end`, `scope_begin`, `scope_end`, `spawn`, `join`, `move`, `unique_update`, `freeze`, `unique_type`, `frozen_type`, `raw_ptr_type`.
-   - Update exhaustive switches in `Zir.zig` (`:1100-1700`) and `src/print_zir.zig`.
+   - Update exhaustive switches in `Gir.zig` (`:1100-1700`) and `src/print_gir.zig`.
 
-**Exit Criteria:** Both pure-Gig examples from Section 1 parse, format idempotently via `gig fmt`, pass `AstRlAnnotate`, and emit clean readable ZIR via `gig dump-zir`. `var`, `comptime var`, `+=`, `[*c]T`, `suspend`, `resume`, `nosuspend`, and `anyframe` all fail immediately with syntax errors.
+**Exit Criteria:** Both pure-Gig examples from Section 1 parse, format idempotently via `gig fmt`, pass `AstRlAnnotate`, and emit clean readable GIR via `gig dump-gir`. `var`, `comptime var`, `+=`, `[*c]T`, `suspend`, `resume`, `nosuspend`, and `anyframe` all fail immediately with syntax errors.
 
 ---
 
@@ -254,14 +254,14 @@ Gig will **never** support compiling traditional Zig code:
    - Add `is_unsafe: bool` to `InternPool.Key.FuncType` (`src/InternPool.zig:2173`); prevent implicit coercion from `unsafe fn` pointers to safe `fn` pointers.
    - Implement `sema.requireUnsafe(block, src, operation_desc)` emitting a targeted compile error with note explaining how to wrap the boundary.
 2. **Gate every unsafe Sema handler (`src/Sema.zig`, `src/Sema/reinterpret.zig`, `src/frontend/BuiltinFn.zig`):**
-   - **Pointer casts & provenance:** `ptrCastFull` (`:21807`, covering `@ptrCast`, `@constCast`, `@volatileCast`, `@alignCast`, `@addrSpaceCast`), `zirPtrFromInt` (`:21459`), `zirFieldParentPtr` (`:24037`), `zirIntFromPtr` (`:9190` — consider whether address inspection requires `unsafe` or only `ptrFromInt`; recommend gating `ptrFromInt` and raw pointer deref strictly).
+   - **Pointer casts & provenance:** `ptrCastFull` (`:21807`, covering `@ptrCast`, `@constCast`, `@volatileCast`, `@alignCast`, `@addrSpaceCast`), `girPtrFromInt` (`:21459`), `girFieldParentPtr` (`:24037`), `girIntFromPtr` (`:9190` — consider whether address inspection requires `unsafe` or only `ptrFromInt`; recommend gating `ptrFromInt` and raw pointer deref strictly).
    - **Memory reinterpretation:** `bitCastUnchecked` / `bitCastVal` (`:30195`, `:30221`, `Sema/reinterpret.zig`): allow safe `@bitCast` **only** between plain-old-data (POD) types containing no pointers, references, `unique`, `frozen`, `Task`, `Continuation`, or padding-exposed invalid bit patterns; require `unsafe` otherwise.
    - **Raw pointers, raw stores & arithmetic:** constructing/dereferencing `*raw T` / `*raw const T` / `[*]raw T`, raw-pointer stores (`raw_ptr.* = val` in `storePtr` `:29973`; any `.assign` statement outside `unsafe` is a compile error since safe Gig has no mutable bindings!), pointer arithmetic in `analyzeArithmetic` (`:15055`), `allowzero`, `is_volatile`.
-   - **Uninitialized memory:** reject `undefined` in safe contexts (`Sema.zig:2340` and `zirUndefined`); expose `std.mem.MaybeUninit(T)` whose `assumeInit` is `unsafe`.
+   - **Uninitialized memory:** reject `undefined` in safe contexts (`Sema.zig:2340` and `girUndefined`); expose `std.mem.MaybeUninit(T)` whose `assumeInit` is `unsafe`.
    - **Unions:** reject direct access to untagged/extern union fields (`unionFieldPtr` `:27224`, `unionFieldVal` `:27323`) outside `unsafe`; require tagged `switch` capture in safe code (removing reliance on runtime-only `addSafetyCheckInactiveUnionField` `:26124`).
-   - **FFI, linkage & inline asm:** `zirExport` (`:5606`), `zirBuiltinExtern` (`:25319`, e.g. `@extern(*raw T, ...)` for C global symbols), `extern fn` declarations (`:35091`), `zirAsm` (`:15337`), `zirFrameAddress` (`:16026`), `zirRetAddr` (`:16011`), `zirWasmMemoryGrow` (`:25136`), `zirPrefetch` (`:25199`), C varargs (`c_va_*`).
-   - **Runtime safety & unchecked traps:** gate `zirSetRuntimeSafety` (`:5768`), `@disableInstrumentation`, `@disableIntrinsics`, `zirUnreachable` (`:18043` — require `unsafe` for unchecked `unreachable`, keep `panic`/`@trap` safe!). *(Module-level mutable globals and `threadlocal var` are already eliminated with `var`; shared runtime state uses safe `std.atomic.Value(T)` / `Mutex(T)` backed by audited `unsafe` primitives.)*
-   - **Memory intrinsics & atomics:** gate raw `zirMemcpy` (`:24627`), `zirMemset` (`:24890`), `zirMemmove`, and raw-pointer `zirAtomic*` / `zirCmpxchg` (`:23226-23855`) behind `unsafe`; expose safe `unique`-consuming slice copy/fill helpers in `std.mem` (taking `unique OwnedSlice(T)` by move, updating in place, returning `unique OwnedSlice(T)`) and safe `std.atomic.Value(T)` wrappers.
+   - **FFI, linkage & inline asm:** `girExport` (`:5606`), `girBuiltinExtern` (`:25319`, e.g. `@extern(*raw T, ...)` for C global symbols), `extern fn` declarations (`:35091`), `girAsm` (`:15337`), `girFrameAddress` (`:16026`), `girRetAddr` (`:16011`), `girWasmMemoryGrow` (`:25136`), `girPrefetch` (`:25199`), C varargs (`c_va_*`).
+   - **Runtime safety & unchecked traps:** gate `girSetRuntimeSafety` (`:5768`), `@disableInstrumentation`, `@disableIntrinsics`, `girUnreachable` (`:18043` — require `unsafe` for unchecked `unreachable`, keep `panic`/`@trap` safe!). *(Module-level mutable globals and `threadlocal var` are already eliminated with `var`; shared runtime state uses safe `std.atomic.Value(T)` / `Mutex(T)` backed by audited `unsafe` primitives.)*
+   - **Memory intrinsics & atomics:** gate raw `girMemcpy` (`:24627`), `girMemset` (`:24890`), `girMemmove`, and raw-pointer `girAtomic*` / `girCmpxchg` (`:23226-23855`) behind `unsafe`; expose safe `unique`-consuming slice copy/fill helpers in `std.mem` (taking `unique OwnedSlice(T)` by move, updating in place, returning `unique OwnedSlice(T)`) and safe `std.atomic.Value(T)` wrappers.
    - **Comptime evaluation:** Comptime code uses immutable `const` bindings and comptime recursion/folds (no `comptime var`). Enforce `unsafe_ctx` at `comptime` too for memory reinterpretation (`Sema/reinterpret.zig`, `Sema/comptime_ptr_access.zig`) so comptime cannot forge invalid references or violate deep immutability.
 
 **Exit Criteria:** Comprehensive `test/gig/compile_errors/unsafe_*.gig` suite proves every legacy unsafe Zig operation fails outside `unsafe` and succeeds inside explicit `unsafe { ... }` / `unsafe fn` boundaries.
@@ -288,7 +288,7 @@ Gig will **never** support compiling traditional Zig code:
      - `unique T`, `Task(T)`, `Continuation(T)`, and any struct/union/array/optional/error-union containing an affine field are **affine** (move-only).
      - Primitives, plain structs of non-affine fields, `&T`, `[]T`, and `frozen` views are strictly immutable and copyable within their region.
    - **Deep Immutability projection (`frozen T`):**
-     - In `zirStructFieldPtr`, `zirStructFieldVal`, `zirElemPtr`, `zirSlice`, and `zirDeref`: any field, slice element, or pointer dereference reached through a `frozen` base automatically yields a deeply-immutable (`frozen` / `&frozen`) type—even if the struct definition contains `unique` buffers or handles!
+     - In `girStructFieldPtr`, `girStructFieldVal`, `girElemPtr`, `girSlice`, and `girDeref`: any field, slice element, or pointer dereference reached through a `frozen` base automatically yields a deeply-immutable (`frozen` / `&frozen`) type—even if the struct definition contains `unique` buffers or handles!
      - Prohibit `move` or `unique_update` on any projection reached through a `frozen` or shared `&` base in `Sema` (hard type error).
    - **Coercion rules (`coerceExtra`, `coerceInMemoryAllowed` `:28830`):**
      - `unique T` may be immutably borrowed via `&x`, consumed/transferred via `move x`, updated in place via `unique_update`, or permanently frozen via `freeze(move x)` -> `frozen T`.
@@ -299,7 +299,7 @@ Gig will **never** support compiling traditional Zig code:
      - Remove `frame`, `anyframe`, and `Pointer.Size.c`.
      - Extend `Type.Pointer.Attributes` (`:711`) with `capability` (`shared`, `frozen`, `raw_const`, `raw_write`).
      - Add `Type.unique`, `Type.frozen`, `Type.task`, `Type.continuation`, `Type.region_handle`, and `Type.Fn.is_unsafe` + `Type.Fn.return_regions`.
-   - Keep `Sema.zirTypeInfo` (`:16145`), `zirReifyPointer` (`:20049`), and `zirReifyFn` (`:20138`) strictly in sync with `std.lang.Type` and `src/Builtin.zig`.
+   - Keep `Sema.girTypeInfo` (`:16145`), `girReifyPointer` (`:20049`), and `girReifyFn` (`:20138`) strictly in sync with `std.lang.Type` and `src/Builtin.zig`.
 
 **Exit Criteria:** Type-checking, coercions, deep-immutability projections, and `@typeInfo`/`@Pointer`/`@Fn` comptime reflection work across all Gig types.
 

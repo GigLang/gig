@@ -1,4 +1,4 @@
-//! Ingests an AST and produces ZIR code.
+//! Ingests an AST and produces GIR code.
 const AstGen = @This();
 
 const std = @import("std");
@@ -13,7 +13,7 @@ const StringIndexContext = std.hash_map.StringIndexContext;
 
 const isPrimitive = frontend.primitives.isPrimitive;
 
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 const BuiltinFn = frontend.BuiltinFn;
 const AstRlAnnotate = frontend.AstRlAnnotate;
 
@@ -22,11 +22,11 @@ tree: *const Ast,
 /// The set of nodes which, given the choice, must expose a result pointer to
 /// sub-expressions. See `AstRlAnnotate` for details.
 nodes_need_rl: *const AstRlAnnotate.RlNeededSet,
-instructions: std.MultiArrayList(Zir.Inst) = .{},
+instructions: std.MultiArrayList(Gir.Inst) = .{},
 extra: ArrayList(u32) = .empty,
 string_bytes: ArrayList(u8) = .empty,
 /// Tracks the current byte offset within the source file.
-/// Used to populate line deltas in the ZIR. AstGen maintains
+/// Used to populate line deltas in the GIR. AstGen maintains
 /// this "cursor" throughout the entire AST lowering process in order
 /// to avoid starting over the line/column scan for every declaration, which
 /// would be O(N^2).
@@ -38,22 +38,22 @@ source_line: u32 = 0,
 /// This value is absolute.
 source_column: u32 = 0,
 /// Used for temporary allocations; freed after AstGen is complete.
-/// The resulting ZIR code has no references to anything in this arena.
+/// The resulting GIR code has no references to anything in this arena.
 arena: Allocator,
 string_table: std.HashMapUnmanaged(u32, void, StringIndexContext, std.hash_map.default_max_load_percentage) = .empty,
-compile_errors: ArrayList(Zir.Inst.CompileErrors.Item) = .empty,
+compile_errors: ArrayList(Gir.Inst.CompileErrors.Item) = .empty,
 /// The topmost block of the current function.
-fn_block: ?*GenZir = null,
+fn_block: ?*GenGir = null,
 fn_var_args: bool = false,
 /// Whether we are somewhere within a function. If `true`, any container decls may be
 /// generic and thus must be tunneled through closure.
 within_fn: bool = false,
 /// The return type of the current function. This may be a trivial `Ref`, or
 /// otherwise it refers to a `ret_type` instruction.
-fn_ret_ty: Zir.Inst.Ref = .none,
-/// Maps string table indexes to the first `@import` ZIR instruction
+fn_ret_ty: Gir.Inst.Ref = .none,
+/// Maps string table indexes to the first `@import` GIR instruction
 /// that uses this string as the operand.
-imports: std.array_hash_map.Auto(Zir.NullTerminatedString, Ast.TokenIndex) = .empty,
+imports: std.array_hash_map.Auto(Gir.NullTerminatedString, Ast.TokenIndex) = .empty,
 /// Used for temporary storage when building payloads.
 scratch: std.ArrayList(u32) = .empty,
 /// Whenever a `ref` instruction is needed, it is created and saved in this
@@ -64,9 +64,9 @@ scratch: std.ArrayList(u32) = .empty,
 /// 1. All pointers to the same locals return the same address. This is required
 ///    to be compliant with the language specification.
 /// 2. `ref` instructions will dominate their uses. This is a required property
-///    of ZIR.
+///    of GIR.
 /// The key is the ref operand; the value is the ref instruction.
-ref_table: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index) = .empty,
+ref_table: std.AutoHashMapUnmanaged(Gir.Inst.Index, Gir.Inst.Index) = .empty,
 /// Any information which should trigger invalidation of incremental compilation
 /// data should be used to update this hasher. The result is the final source
 /// hash of the enclosing declaration/etc.
@@ -98,11 +98,11 @@ fn setExtra(astgen: *AstGen, index: usize, extra: anytype) void {
         astgen.extra.items[i] = switch (field_type) {
             u32 => @field(extra, field_name),
 
-            Zir.Inst.Ref,
-            Zir.Inst.Index,
-            Zir.Inst.Declaration.Name,
+            Gir.Inst.Ref,
+            Gir.Inst.Index,
+            Gir.Inst.Declaration.Name,
             frontend.SimpleComptimeReason,
-            Zir.NullTerminatedString,
+            Gir.NullTerminatedString,
             // Ast.TokenIndex is missing because it is a u32.
             Ast.OptionalTokenIndex,
             Ast.Node.Index,
@@ -116,12 +116,12 @@ fn setExtra(astgen: *AstGen, index: usize, extra: anytype) void {
             => @bitCast(@backingInt(@field(extra, field_name))),
 
             i32,
-            Zir.Inst.Call.Flags,
-            Zir.Inst.BuiltinCall.Flags,
-            Zir.Inst.SwitchBlock.Bits,
-            Zir.Inst.FuncFancy.Bits,
-            Zir.Inst.Param.Type,
-            Zir.Inst.Func.RetTy,
+            Gir.Inst.Call.Flags,
+            Gir.Inst.BuiltinCall.Flags,
+            Gir.Inst.SwitchBlock.Bits,
+            Gir.Inst.FuncFancy.Bits,
+            Gir.Inst.Param.Type,
+            Gir.Inst.Func.RetTy,
             => @bitCast(@field(extra, field_name)),
 
             else => @compileError("bad field type"),
@@ -136,15 +136,15 @@ fn reserveExtra(astgen: *AstGen, size: usize) Allocator.Error!u32 {
     return extra_index;
 }
 
-fn appendRefs(astgen: *AstGen, refs: []const Zir.Inst.Ref) !void {
+fn appendRefs(astgen: *AstGen, refs: []const Gir.Inst.Ref) !void {
     return astgen.extra.appendSlice(astgen.gpa, @ptrCast(refs));
 }
 
-fn appendRefsAssumeCapacity(astgen: *AstGen, refs: []const Zir.Inst.Ref) void {
+fn appendRefsAssumeCapacity(astgen: *AstGen, refs: []const Gir.Inst.Ref) void {
     astgen.extra.appendSliceAssumeCapacity(@ptrCast(refs));
 }
 
-pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
+pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Gir {
     assert(tree.mode == .zig);
 
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -165,19 +165,19 @@ pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
     // String table index 0 is reserved for `NullTerminatedString.empty`.
     try astgen.string_bytes.append(gpa, 0);
 
-    // We expect at least as many ZIR instructions and extra data items
+    // We expect at least as many GIR instructions and extra data items
     // as AST nodes.
     try astgen.instructions.ensureTotalCapacity(gpa, tree.nodes.len);
 
     // First few indexes of extra are reserved and set at the end.
-    const reserved_count = @typeInfo(Zir.ExtraIndex).@"enum".field_names.len;
+    const reserved_count = @typeInfo(Gir.ExtraIndex).@"enum".field_names.len;
     try astgen.extra.ensureTotalCapacity(gpa, tree.nodes.len + reserved_count);
     astgen.extra.items.len += reserved_count;
 
     var top_scope: Scope.Top = .{};
 
-    var gz_instructions: std.ArrayList(Zir.Inst.Index) = .empty;
-    var gen_scope: GenZir = .{
+    var gz_instructions: std.ArrayList(Gir.Inst.Index) = .empty;
+    var gen_scope: GenGir = .{
         .is_comptime = true,
         .parent = &top_scope.base,
         .src_baseline = .root,
@@ -188,8 +188,8 @@ pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
     };
     defer gz_instructions.deinit(gpa);
 
-    // The AST -> ZIR lowering process assumes an AST that does not have any parse errors.
-    // Parse errors, or AstGen errors in the root struct, are considered "fatal", so we emit no ZIR.
+    // The AST -> GIR lowering process assumes an AST that does not have any parse errors.
+    // Parse errors, or AstGen errors in the root struct, are considered "fatal", so we emit no GIR.
     const fatal = if (tree.errors.len == 0) fatal: {
         if (AstGen.structDeclInner(
             &gen_scope,
@@ -211,14 +211,14 @@ pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
         break :fatal true;
     };
 
-    const err_index = @backingInt(Zir.ExtraIndex.compile_errors);
+    const err_index = @backingInt(Gir.ExtraIndex.compile_errors);
     if (astgen.compile_errors.items.len == 0) {
         astgen.extra.items[err_index] = 0;
     } else {
         try astgen.extra.ensureUnusedCapacity(gpa, 1 + astgen.compile_errors.items.len *
-            @typeInfo(Zir.Inst.CompileErrors.Item).@"struct".field_names.len);
+            @typeInfo(Gir.Inst.CompileErrors.Item).@"struct".field_names.len);
 
-        astgen.extra.items[err_index] = astgen.addExtraAssumeCapacity(Zir.Inst.CompileErrors{
+        astgen.extra.items[err_index] = astgen.addExtraAssumeCapacity(Gir.Inst.CompileErrors{
             .items_len = @intCast(astgen.compile_errors.items.len),
         });
 
@@ -227,20 +227,20 @@ pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Zir {
         }
     }
 
-    const imports_index = @backingInt(Zir.ExtraIndex.imports);
+    const imports_index = @backingInt(Gir.ExtraIndex.imports);
     if (astgen.imports.count() == 0) {
         astgen.extra.items[imports_index] = 0;
     } else {
-        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.Imports).@"struct".field_names.len +
-            astgen.imports.count() * @typeInfo(Zir.Inst.Imports.Item).@"struct".field_names.len);
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.Imports).@"struct".field_names.len +
+            astgen.imports.count() * @typeInfo(Gir.Inst.Imports.Item).@"struct".field_names.len);
 
-        astgen.extra.items[imports_index] = astgen.addExtraAssumeCapacity(Zir.Inst.Imports{
+        astgen.extra.items[imports_index] = astgen.addExtraAssumeCapacity(Gir.Inst.Imports{
             .imports_len = @intCast(astgen.imports.count()),
         });
 
         var it = astgen.imports.iterator();
         while (it.next()) |entry| {
-            _ = astgen.addExtraAssumeCapacity(Zir.Inst.Imports.Item{
+            _ = astgen.addExtraAssumeCapacity(Gir.Inst.Imports.Item{
                 .name = entry.key_ptr.*,
                 .token = entry.value_ptr.*,
             });
@@ -287,7 +287,7 @@ const ResultInfo = struct {
         };
     }
 
-    fn zirTag(ri: ResultInfo) Zir.Inst.Tag {
+    fn girTag(ri: ResultInfo) Gir.Inst.Tag {
         switch (ri.rl) {
             .ty => return switch (ri.ctx) {
                 .shift_op => .as_shift_operand,
@@ -305,16 +305,16 @@ const ResultInfo = struct {
         /// The expression has an inferred type, and it will be evaluated as an rvalue.
         none,
         /// The expression will be coerced into this type, but it will be evaluated as an rvalue.
-        ty: Zir.Inst.Ref,
+        ty: Gir.Inst.Ref,
         /// Same as `ty` but it is guaranteed that Sema will additionally perform the coercion,
         /// so no `as` instruction needs to be emitted.
-        coerced_ty: Zir.Inst.Ref,
+        coerced_ty: Gir.Inst.Ref,
         /// The expression must generate a pointer rather than a value. For example, the left hand side
         /// of an assignment uses this kind of result location.
         ref,
         /// The expression must generate a pointer rather than a value, and the pointer will be coerced
         /// by other code to this type, which is guaranteed by earlier instructions to be a pointer type.
-        ref_coerced_ty: Zir.Inst.Ref,
+        ref_coerced_ty: Gir.Inst.Ref,
         /// Like `ref`, but the pointer will never be stored to, so local variables should not be
         /// marked as possibly being mutated.
         ref_const,
@@ -324,7 +324,7 @@ const ResultInfo = struct {
         /// The expression must store its result into this allocation, which has an inferred type.
         /// The result instruction from the expression must be ignored.
         /// Always an instruction with tag `alloc_inferred`.
-        inferred_ptr: Zir.Inst.Ref,
+        inferred_ptr: Gir.Inst.Ref,
         /// The expression has a sequence of pointers to store its results into due to a destructure
         /// operation. Each of these pointers may or may not have an inferred type.
         destructure: struct {
@@ -336,18 +336,18 @@ const ResultInfo = struct {
 
         const DestructureComponent = union(enum) {
             typed_ptr: PtrResultLoc,
-            inferred_ptr: Zir.Inst.Ref,
+            inferred_ptr: Gir.Inst.Ref,
             discard,
         };
 
         const PtrResultLoc = struct {
-            inst: Zir.Inst.Ref,
+            inst: Gir.Inst.Ref,
             src_node: ?Ast.Node.Index = null,
         };
 
         /// Find the result type for a cast builtin given the result location.
         /// If the location does not have a known result type, returns `null`.
-        fn resultType(rl: Loc, gz: *GenZir, node: Ast.Node.Index) !?Zir.Inst.Ref {
+        fn resultType(rl: Loc, gz: *GenGir, node: Ast.Node.Index) !?Gir.Inst.Ref {
             return switch (rl) {
                 .discard, .none, .ref, .ref_const, .inferred_ptr, .destructure => null,
                 .ty, .coerced_ty => |ty_ref| ty_ref,
@@ -362,7 +362,7 @@ const ResultInfo = struct {
         /// Find the result type for a cast builtin given the result location.
         /// If the location does not have a known result type, emits an error on
         /// the given node.
-        fn resultTypeForCast(rl: Loc, gz: *GenZir, node: Ast.Node.Index, builtin_name: []const u8) !Zir.Inst.Ref {
+        fn resultTypeForCast(rl: Loc, gz: *GenGir, node: Ast.Node.Index, builtin_name: []const u8) !Gir.Inst.Ref {
             const astgen = gz.astgen;
             if (try rl.resultType(gz, node)) |ty| return ty;
             switch (rl) {
@@ -402,7 +402,7 @@ const coerced_linksection_ri: ResultInfo = .{ .rl = .{ .coerced_ty = .slice_cons
 const coerced_type_ri: ResultInfo = .{ .rl = .{ .coerced_ty = .type_type } };
 const coerced_bool_ri: ResultInfo = .{ .rl = .{ .coerced_ty = .bool_type } };
 
-fn typeExpr(gz: *GenZir, scope: *Scope, type_node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+fn typeExpr(gz: *GenGir, scope: *Scope, type_node: Ast.Node.Index) InnerError!Gir.Inst.Ref {
     if (gz.astgen.tree.nodeTag(type_node) == .address_of) {
         return gigSharedRefType(gz, scope, coerced_type_ri, type_node);
     }
@@ -410,34 +410,34 @@ fn typeExpr(gz: *GenZir, scope: *Scope, type_node: Ast.Node.Index) InnerError!Zi
 }
 
 fn reachableTypeExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     type_node: Ast.Node.Index,
     reachable_node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     return reachableExprComptime(gz, scope, coerced_type_ri, type_node, reachable_node, .type);
 }
 
 /// Same as `expr` but fails with a compile error if the result type is `noreturn`.
 fn reachableExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     reachable_node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     return reachableExprComptime(gz, scope, ri, node, reachable_node, null);
 }
 
 fn reachableExprComptime(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     reachable_node: Ast.Node.Index,
     /// If `null`, the expression is not evaluated in a comptime context.
     comptime_reason: ?frontend.SimpleComptimeReason,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const result_inst = if (comptime_reason) |r|
         try comptimeExpr(gz, scope, ri, node, r)
     else
@@ -451,7 +451,7 @@ fn reachableExprComptime(
     return result_inst;
 }
 
-fn lvalExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+fn lvalExpr(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
     switch (tree.nodeTag(node)) {
@@ -629,11 +629,11 @@ fn lvalExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Ins
     return expr(gz, scope, .{ .rl = .ref }, node);
 }
 
-/// Turn Zig AST into untyped ZIR instructions.
+/// Turn Zig AST into untyped GIR instructions.
 /// When `rl` is discard, ptr, inferred_ptr, or inferred_ptr, the
 /// result instruction can be used to inspect whether it is isNoReturn() but that is it,
 /// it must otherwise not be used.
-fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+fn expr(gz: *GenGir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -704,7 +704,7 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
         .array_cat        => return simpleBinOp(gz, scope, ri, node, .array_cat),
 
         .error_union, .merge_error_sets => |tag| {
-            const inst_tag: Zir.Inst.Tag = switch (tag) {
+            const inst_tag: Gir.Inst.Tag = switch (tag) {
                 .error_union => .error_union_type,
                 .merge_error_sets => .merge_error_sets,
                 else => unreachable,
@@ -712,7 +712,7 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
             const lhs_node, const rhs_node = tree.nodeData(node).node_and_node;
             const lhs = try reachableTypeExpr(gz, scope, lhs_node, node);
             const rhs = try reachableTypeExpr(gz, scope, rhs_node, node);
-            const result = try gz.addPlNode(inst_tag, node, Zir.Inst.Bin{ .lhs = lhs, .rhs = rhs });
+            const result = try gz.addPlNode(inst_tag, node, Gir.Inst.Bin{ .lhs = lhs, .rhs = rhs });
             return rvalue(gz, ri, result, node);
         },
 
@@ -764,7 +764,7 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
                     .src_node = gz.nodeIndexToRelative(node),
                 } },
             });
-            return Zir.Inst.Ref.unreachable_value;
+            return Gir.Inst.Ref.unreachable_value;
         },
         .@"return" => return ret(gz, scope, node),
         .field_access => return fieldAccess(gz, scope, ri, node),
@@ -812,7 +812,7 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
                     break :s try expr(gz, scope, .{ .rl = .{ .coerced_ty = sentinel_ty } }, sentinel);
                 } else .none;
                 try emitDbgStmt(gz, cursor);
-                const result = try gz.addPlNode(.slice_length, node, Zir.Inst.SliceLength{
+                const result = try gz.addPlNode(.slice_length, node, Gir.Inst.SliceLength{
                     .lhs = lhs,
                     .start = start,
                     .len = len,
@@ -832,7 +832,7 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
             } else .none;
             try emitDbgStmt(gz, cursor);
             if (sentinel != .none) {
-                const result = try gz.addPlNode(.slice_sentinel, node, Zir.Inst.SliceSentinel{
+                const result = try gz.addPlNode(.slice_sentinel, node, Gir.Inst.SliceSentinel{
                     .lhs = lhs,
                     .start = start,
                     .end = end,
@@ -840,14 +840,14 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
                 });
                 return rvalue(gz, ri, result, node);
             } else if (end != .none) {
-                const result = try gz.addPlNode(.slice_end, node, Zir.Inst.SliceEnd{
+                const result = try gz.addPlNode(.slice_end, node, Gir.Inst.SliceEnd{
                     .lhs = lhs,
                     .start = start,
                     .end = end,
                 });
                 return rvalue(gz, ri, result, node);
             } else {
-                const result = try gz.addPlNode(.slice_start, node, Zir.Inst.SliceStart{
+                const result = try gz.addPlNode(.slice_start, node, Gir.Inst.SliceStart{
                     .lhs = lhs,
                     .start = start,
                 });
@@ -926,7 +926,7 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
         },
         .enum_literal => if (try ri.rl.resultType(gz, node)) |res_ty| {
             const str_index = try astgen.identAsString(tree.nodeMainToken(node));
-            const res = try gz.addPlNode(.decl_literal, node, Zir.Inst.Field{
+            const res = try gz.addPlNode(.decl_literal, node, Gir.Inst.Field{
                 .lhs = res_ty,
                 .field_name_start = str_index,
             });
@@ -1090,12 +1090,12 @@ fn expr(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
 /// does consume a name strategy; the expression has been evaluated like `expr`, but using the given
 /// name strategy.
 fn nameStratExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-    name_strat: Zir.Inst.NameStrategy,
-) InnerError!?Zir.Inst.Ref {
+    name_strat: Gir.Inst.NameStrategy,
+) InnerError!?Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
     switch (tree.nodeTag(node)) {
@@ -1137,15 +1137,15 @@ fn nameStratExpr(
 }
 
 fn gigQualifierType(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-    opcode: Zir.Inst.Extended,
-) InnerError!Zir.Inst.Ref {
+    opcode: Gir.Inst.Extended,
+) InnerError!Gir.Inst.Ref {
     const child_node = gz.astgen.tree.nodeData(node).node;
     const child_ty = try typeExpr(gz, scope, child_node);
-    const result = try gz.addExtendedPayload(opcode, Zir.Inst.UnNode{
+    const result = try gz.addExtendedPayload(opcode, Gir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(node),
         .operand = child_ty,
     });
@@ -1153,22 +1153,22 @@ fn gigQualifierType(
 }
 
 fn gigSharedRefType(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const child_node = gz.astgen.tree.nodeData(node).node;
     const elem_type = try typeExpr(gz, scope, child_node);
     const gpa = gz.astgen.gpa;
     try gz.instructions.ensureUnusedCapacity(gpa, 1);
     try gz.astgen.instructions.ensureUnusedCapacity(gpa, 1);
-    try gz.astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.PtrType).@"struct".field_names.len);
-    const payload_index = gz.astgen.addExtraAssumeCapacity(Zir.Inst.PtrType{
+    try gz.astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.PtrType).@"struct".field_names.len);
+    const payload_index = gz.astgen.addExtraAssumeCapacity(Gir.Inst.PtrType{
         .elem_type = elem_type,
         .src_node = gz.nodeIndexToRelative(node),
     });
-    const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+    const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
     gz.astgen.instructions.appendAssumeCapacity(.{
         .tag = .ptr_type,
         .data = .{ .ptr_type = .{
@@ -1191,14 +1191,14 @@ fn gigSharedRefType(
 }
 
 fn gigMoveExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const operand_node = gz.astgen.tree.nodeData(node).node;
     const operand = try expr(gz, scope, .{ .rl = .none }, operand_node);
-    const result = try gz.addExtendedPayload(.gig_move, Zir.Inst.UnNode{
+    const result = try gz.addExtendedPayload(.gig_move, Gir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(node),
         .operand = operand,
     });
@@ -1206,14 +1206,14 @@ fn gigMoveExpr(
 }
 
 fn gigFreezeExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const operand_node = gz.astgen.tree.nodeData(node).node;
     const operand = try expr(gz, scope, .{ .rl = .none }, operand_node);
-    const result = try gz.addExtendedPayload(.gig_freeze, Zir.Inst.UnNode{
+    const result = try gz.addExtendedPayload(.gig_freeze, Gir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(node),
         .operand = operand,
     });
@@ -1221,15 +1221,15 @@ fn gigFreezeExpr(
 }
 
 fn gigUniqueUpdateExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const target_node, const updates_node = gz.astgen.tree.nodeData(node).node_and_node;
     const target = try expr(gz, scope, .{ .rl = .none }, target_node);
     const updates = try expr(gz, scope, .{ .rl = .none }, updates_node);
-    const result = try gz.addExtendedPayload(.gig_unique_update, Zir.Inst.BinNode{
+    const result = try gz.addExtendedPayload(.gig_unique_update, Gir.Inst.BinNode{
         .node = gz.nodeIndexToRelative(node),
         .lhs = target,
         .rhs = updates,
@@ -1238,11 +1238,11 @@ fn gigUniqueUpdateExpr(
 }
 
 fn emitGigMarkerDefer(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     block_arena: Allocator,
-    opcode: Zir.Inst.Extended,
-    handle_ref: Zir.Inst.Ref,
+    opcode: Gir.Inst.Extended,
+    handle_ref: Gir.Inst.Ref,
     node: Ast.Node.Index,
     scope_tag: Scope.Tag,
 ) InnerError!*Scope {
@@ -1252,13 +1252,13 @@ fn emitGigMarkerDefer(
     defer defer_gen.unstack();
 
     if (opcode == .gig_region_end or opcode == .gig_scope_end) {
-        _ = try defer_gen.addExtendedPayload(opcode, Zir.Inst.BinNode{
+        _ = try defer_gen.addExtendedPayload(opcode, Gir.Inst.BinNode{
             .node = defer_gen.nodeIndexToRelative(node),
             .lhs = handle_ref,
             .rhs = .void_value,
         });
     } else {
-        _ = try defer_gen.addExtendedPayload(opcode, Zir.Inst.UnNode{
+        _ = try defer_gen.addExtendedPayload(opcode, Gir.Inst.UnNode{
             .node = defer_gen.nodeIndexToRelative(node),
             .operand = handle_ref,
         });
@@ -1283,12 +1283,12 @@ fn emitGigMarkerDefer(
 
 /// Registers an implicit drop of `ref` (a binding's value, or a pointer to it if `is_ptr`) that runs on
 /// every exit edge out of the binding's scope, in reverse declaration order (like a `defer`).
-/// Sema decides whether anything has to happen at all (see `Zir.Inst.Extended.gig_drop`).
+/// Sema decides whether anything has to happen at all (see `Gir.Inst.Extended.gig_drop`).
 fn emitGigDropDefer(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     block_arena: Allocator,
-    ref: Zir.Inst.Ref,
+    ref: Gir.Inst.Ref,
     is_ptr: bool,
     node: Ast.Node.Index,
 ) InnerError!*Scope {
@@ -1297,7 +1297,7 @@ fn emitGigDropDefer(
     defer_gen.any_defer_node = node.toOptional();
     defer defer_gen.unstack();
 
-    _ = try defer_gen.addExtendedPayloadSmall(.gig_drop, @intFromBool(is_ptr), Zir.Inst.UnNode{
+    _ = try defer_gen.addExtendedPayloadSmall(.gig_drop, @intFromBool(is_ptr), Gir.Inst.UnNode{
         .node = defer_gen.nodeIndexToRelative(node),
         .operand = ref,
     });
@@ -1320,7 +1320,7 @@ fn emitGigDropDefer(
     return &defer_scope.base;
 }
 
-/// False for bindings that obviously hold a plain scalar or literal, to keep ZIR small.
+/// False for bindings that obviously hold a plain scalar or literal, to keep GIR small.
 fn bindingMayOwnValue(tree: *const Ast, type_node: Ast.Node.OptionalIndex, init_node: Ast.Node.Index) bool {
     switch (tree.nodeTag(init_node)) {
         .number_literal,
@@ -1341,12 +1341,12 @@ fn bindingMayOwnValue(tree: *const Ast, type_node: Ast.Node.OptionalIndex, init_
 
 /// A bare identifier operand of `return`/`break` consumes the binding it names; make that explicit
 /// (an implicit `move`) so the binding's scope-exit drop sees it as moved.
-fn moveIfBindingIdent(gz: *GenZir, operand: Zir.Inst.Ref, operand_node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+fn moveIfBindingIdent(gz: *GenGir, operand: Gir.Inst.Ref, operand_node: Ast.Node.Index) InnerError!Gir.Inst.Ref {
     const tree = gz.astgen.tree;
     if (gz.is_comptime or tree.nodeTag(operand_node) != .identifier) return operand;
     const name = tree.tokenSlice(tree.nodeMainToken(operand_node));
     if (mem.eql(u8, name, "_") or primitive_instrs.get(name) != null) return operand;
-    return gz.addExtendedPayload(.gig_move, Zir.Inst.UnNode{
+    return gz.addExtendedPayload(.gig_move, Gir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(operand_node),
         .operand = operand,
     });
@@ -1354,13 +1354,13 @@ fn moveIfBindingIdent(gz: *GenZir, operand: Zir.Inst.Ref, operand_node: Ast.Node
 
 /// The scope-exit drops of a `tail return`, tagged (via `gig_tail_drops`) so that Sema marks them as being
 /// on a tail-call edge: a binding that is still owned there would have to be dropped after the callee returned.
-fn genTailDrops(gz: *GenZir, outer: *Scope, inner: *Scope, node: Ast.Node.Index) InnerError!void {
+fn genTailDrops(gz: *GenGir, outer: *Scope, inner: *Scope, node: Ast.Node.Index) InnerError!void {
     try addTailDropsMarker(gz, node, true);
     try genDefers(gz, outer, inner, .normal_only);
     try addTailDropsMarker(gz, node, false);
 }
 
-fn addTailDropsMarker(gz: *GenZir, node: Ast.Node.Index, start: bool) InnerError!void {
+fn addTailDropsMarker(gz: *GenGir, node: Ast.Node.Index, start: bool) InnerError!void {
     _ = try gz.add(.{
         .tag = .extended,
         .data = .{ .extended = .{
@@ -1372,11 +1372,11 @@ fn addTailDropsMarker(gz: *GenZir, node: Ast.Node.Index, start: bool) InnerError
 }
 
 fn gigRegionBlockExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
     const name_token = tree.nodeMainToken(node) + 1;
@@ -1387,7 +1387,7 @@ fn gigRegionBlockExpr(
     defer region_arena.deinit();
     const ra = region_arena.allocator();
 
-    const region_handle = try gz.addExtendedPayload(.gig_region_begin, Zir.Inst.GigRegionBegin{
+    const region_handle = try gz.addExtendedPayload(.gig_region_begin, Gir.Inst.GigRegionBegin{
         .node = gz.nodeIndexToRelative(node),
         .name = ident_name,
     });
@@ -1396,7 +1396,7 @@ fn gigRegionBlockExpr(
     const handle_scope = try ra.create(Scope.LocalVal);
     handle_scope.* = .{
         .parent = exit_scope,
-        .gen_zir = gz,
+        .gen_gir = gz,
         .name = ident_name,
         .inst = region_handle,
         .token_src = name_token,
@@ -1407,14 +1407,14 @@ fn gigRegionBlockExpr(
     const inner_ri: ResultInfo = if (ri.rl == .discard) .{ .ctx = ri.ctx, .rl = .none } else ri;
     const res = try expr(gz, &handle_scope.base, inner_ri, block_node);
     if (!gz.refIsNoReturn(res)) {
-        _ = try gz.addExtendedPayload(.gig_region_end, Zir.Inst.BinNode{
+        _ = try gz.addExtendedPayload(.gig_region_end, Gir.Inst.BinNode{
             .node = gz.nodeIndexToRelative(node),
             .lhs = region_handle,
             .rhs = res,
         });
         if (ri.rl == .discard) {
             if (!gz.is_comptime and res != .void_value) {
-                _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Zir.Inst.UnNode{
+                _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Gir.Inst.UnNode{
                     .node = gz.nodeIndexToRelative(node),
                     .operand = res,
                 });
@@ -1426,16 +1426,16 @@ fn gigRegionBlockExpr(
 }
 
 fn gigScopeBlockExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
     const opt_io_node, const block_node = tree.nodeData(node).opt_node_and_node;
 
-    const io_ref: Zir.Inst.Ref = if (opt_io_node.unwrap()) |io_node|
+    const io_ref: Gir.Inst.Ref = if (opt_io_node.unwrap()) |io_node|
         try expr(gz, scope, .{ .rl = .none }, io_node)
     else
         .none;
@@ -1444,7 +1444,7 @@ fn gigScopeBlockExpr(
     defer scope_arena.deinit();
     const sa = scope_arena.allocator();
 
-    const scope_handle = try gz.addExtendedPayload(.gig_scope_begin, Zir.Inst.UnNode{
+    const scope_handle = try gz.addExtendedPayload(.gig_scope_begin, Gir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(node),
         .operand = io_ref,
     });
@@ -1461,14 +1461,14 @@ fn gigScopeBlockExpr(
     const inner_ri: ResultInfo = if (ri.rl == .discard) .{ .ctx = ri.ctx, .rl = .none } else ri;
     const res = try expr(gz, exit_scope, inner_ri, block_node);
     if (!gz.refIsNoReturn(res)) {
-        _ = try gz.addExtendedPayload(.gig_scope_end, Zir.Inst.BinNode{
+        _ = try gz.addExtendedPayload(.gig_scope_end, Gir.Inst.BinNode{
             .node = gz.nodeIndexToRelative(node),
             .lhs = scope_handle,
             .rhs = res,
         });
         if (ri.rl == .discard) {
             if (!gz.is_comptime and res != .void_value) {
-                _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Zir.Inst.UnNode{
+                _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Gir.Inst.UnNode{
                     .node = gz.nodeIndexToRelative(node),
                     .operand = res,
                 });
@@ -1480,11 +1480,11 @@ fn gigScopeBlockExpr(
 }
 
 fn gigUnsafeBlockExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const gpa = astgen.gpa;
     const body_node = astgen.tree.nodeData(node).node;
@@ -1499,7 +1499,7 @@ fn gigUnsafeBlockExpr(
             .none,
     };
 
-    const unsafe_inst: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+    const unsafe_inst: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
     try astgen.instructions.append(gpa, .{
         .tag = .extended,
         .data = .{ .extended = .{
@@ -1521,8 +1521,8 @@ fn gigUnsafeBlockExpr(
 
         const body = sub_gz.instructionsSlice();
         const body_len = astgen.countBodyLenAfterFixups(body);
-        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.GigUnsafeBlock).@"struct".field_names.len + body_len);
-        const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.GigUnsafeBlock{
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.GigUnsafeBlock).@"struct".field_names.len + body_len);
+        const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.GigUnsafeBlock{
             .node = gz.nodeIndexToRelative(node),
             .body_len = body_len,
         });
@@ -1538,11 +1538,11 @@ fn gigUnsafeBlockExpr(
 }
 
 fn gigSpawnExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
     if (gz.active_scope == .none) {
@@ -1555,13 +1555,13 @@ fn gigSpawnExpr(
     };
 
     const spawn_call_ref = try callExprImpl(gz, scope, .{ .rl = .none }, .none, call_node, full_call, .auto, true);
-    const result = try gz.addExtendedPayload(.gig_spawn, Zir.Inst.BinNode{
+    const result = try gz.addExtendedPayload(.gig_spawn, Gir.Inst.BinNode{
         .node = gz.nodeIndexToRelative(node),
         .lhs = gz.active_scope,
         .rhs = spawn_call_ref,
     });
     if (ri.rl == .discard and !gz.is_comptime) {
-        _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Zir.Inst.UnNode{
+        _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Gir.Inst.UnNode{
             .node = gz.nodeIndexToRelative(node),
             .operand = result,
         });
@@ -1570,20 +1570,20 @@ fn gigSpawnExpr(
 }
 
 fn gigJoinExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const task_node = gz.astgen.tree.nodeData(node).node;
     const task_ref_raw = try expr(gz, scope, .{ .rl = .none }, task_node);
     const task_ref = try moveIfBindingIdent(gz, task_ref_raw, task_node);
-    const result = try gz.addExtendedPayload(.gig_join, Zir.Inst.UnNode{
+    const result = try gz.addExtendedPayload(.gig_join, Gir.Inst.UnNode{
         .node = gz.nodeIndexToRelative(node),
         .operand = task_ref,
     });
     if (ri.rl == .discard and !gz.is_comptime) {
-        _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Zir.Inst.UnNode{
+        _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Gir.Inst.UnNode{
             .node = gz.nodeIndexToRelative(node),
             .operand = result,
         });
@@ -1595,7 +1595,7 @@ fn anyActiveDefers(outer_scope: *Scope, inner_scope: *Scope) bool {
     var s = inner_scope;
     while (s != outer_scope) {
         switch (s.unwrap()) {
-            .gen_zir => |gz_s| s = gz_s.parent,
+            .gen_gir => |gz_s| s = gz_s.parent,
             .local_val => |lv| s = lv.parent,
             .local_ptr => |lp| s = lp.parent,
             // Scope-exit drops of bindings do not block a tail call: the checker proves that every
@@ -1610,7 +1610,7 @@ fn anyActiveDefers(outer_scope: *Scope, inner_scope: *Scope) bool {
     return false;
 }
 
-fn gigTailReturnExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+fn gigTailReturnExpr(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
     if (astgen.fn_block == null) {
@@ -1654,12 +1654,12 @@ fn gigTailReturnExpr(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerErro
 }
 
 fn fnProtoExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     fn_proto: Ast.full.FnProto,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -1695,12 +1695,12 @@ fn fnProtoExpr(
     return fnProtoExprInner(gz, scope, ri, node, fn_proto, false);
 }
 
-/// Gig: the `region(...)` clause of a function prototype as the bit sets that ZIR stores. Zero when the
+/// Gig: the `region(...)` clause of a function prototype as the bit sets that GIR stores. Zero when the
 /// prototype has no clause. Used for a function declaration and for a function type expression.
 fn fnProtoReturnRegionDeps(astgen: *AstGen, fn_proto: Ast.full.FnProto) InnerError!u32 {
     const tree = astgen.tree;
     const region_tok = fn_proto.region_token orelse return 0;
-    var deps: Zir.ReturnRegionDeps = .{ .is_explicit = true };
+    var deps: Gir.ReturnRegionDeps = .{ .is_explicit = true };
     var tok = region_tok + 2; // skip `region` and `(`
     while (tree.tokenTag(tok) != .r_paren) : (tok += 1) {
         if (tree.tokenTag(tok) != .identifier) continue;
@@ -1735,13 +1735,13 @@ fn fnProtoReturnRegionDeps(astgen: *AstGen, fn_proto: Ast.full.FnProto) InnerErr
 }
 
 fn fnProtoExprInner(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     fn_proto: Ast.full.FnProto,
     implicit_ccc: bool,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -1783,7 +1783,7 @@ fn fnProtoExprInner(
             if (is_anytype) {
                 const name_token = param.name_token orelse param.anytype_ellipsis3.?;
 
-                const tag: Zir.Inst.Tag = if (is_comptime)
+                const tag: Gir.Inst.Tag = if (is_comptime)
                     .param_anytype_comptime
                 else
                     .param_anytype;
@@ -1794,10 +1794,10 @@ fn fnProtoExprInner(
                 defer param_gz.unstack();
                 param_gz.is_comptime = true;
                 const param_type = try fullBodyExpr(&param_gz, scope, coerced_type_ri, param_type_node, .normal);
-                const param_inst_expected: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len + 1));
+                const param_inst_expected: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len + 1));
                 _ = try param_gz.addBreakWithSrcNode(.break_inline, param_inst_expected, param_type, param_type_node);
                 const name_token = param.name_token orelse tree.nodeMainToken(param_type_node);
-                const tag: Zir.Inst.Tag = if (is_comptime) .param_comptime else .param;
+                const tag: Gir.Inst.Tag = if (is_comptime) .param_comptime else .param;
                 // We pass `prev_param_insts` as `&.{}` here because a function prototype can't refer to previous
                 // arguments (we haven't set up scopes here).
                 const param_inst = try block_scope.addParam(&param_gz, &.{}, false, tag, name_token, param_name);
@@ -1807,7 +1807,7 @@ fn fnProtoExprInner(
         break :is_var_args false;
     };
 
-    const cc: Zir.Inst.Ref = if (fn_proto.ast.callconv_expr.unwrap()) |callconv_expr|
+    const cc: Gir.Inst.Ref = if (fn_proto.ast.callconv_expr.unwrap()) |callconv_expr|
         try comptimeExpr(
             &block_scope,
             scope,
@@ -1855,18 +1855,18 @@ fn fnProtoExprInner(
 }
 
 fn arrayInitExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     array_init: Ast.full.ArrayInit,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
     assert(array_init.ast.elements.len != 0); // Otherwise it would be struct init.
 
-    const array_ty: Zir.Inst.Ref, const elem_ty: Zir.Inst.Ref = inst: {
+    const array_ty: Gir.Inst.Ref, const elem_ty: Gir.Inst.Ref = inst: {
         const type_expr = array_init.ast.type_expr.unwrap() orelse break :inst .{ .none, .none };
 
         infer: {
@@ -1879,7 +1879,7 @@ fn arrayInitExpr(
                 const saved_cursor = astgen.saveSourceCursor();
                 const elem_type = try typeExpr(gz, scope, array_type.ast.elem_type);
                 if (array_type.ast.sentinel == .none) {
-                    const array_type_inst = try gz.addPlNode(.array_type, type_expr, Zir.Inst.Bin{
+                    const array_type_inst = try gz.addPlNode(.array_type, type_expr, Gir.Inst.Bin{
                         .lhs = len_inst,
                         .rhs = elem_type,
                     });
@@ -1891,7 +1891,7 @@ fn arrayInitExpr(
                     const array_type_inst = try gz.addPlNode(
                         .array_type_sentinel,
                         type_expr,
-                        Zir.Inst.ArrayTypeSentinel{
+                        Gir.Inst.ArrayTypeSentinel{
                             .len = len_inst,
                             .elem_type = elem_type,
                             .sentinel = sentinel,
@@ -1902,7 +1902,7 @@ fn arrayInitExpr(
             }
         }
         const array_type_inst = try typeExpr(gz, scope, type_expr);
-        _ = try gz.addPlNode(.validate_array_init_ty, node, Zir.Inst.ArrayInit{
+        _ = try gz.addPlNode(.validate_array_init_ty, node, Gir.Inst.ArrayInit{
             .ty = array_type_inst,
             .init_count = @intCast(array_init.ast.elements.len),
         });
@@ -1946,21 +1946,21 @@ fn arrayInitExpr(
             for (array_init.ast.elements) |elem_init| {
                 _ = try expr(gz, scope, .{ .rl = .discard }, elem_init);
             }
-            return Zir.Inst.Ref.void_value;
+            return Gir.Inst.Ref.void_value;
         },
         .ref, .ref_const => {
             const result = try arrayInitExprAnon(gz, scope, node, array_init.ast.elements);
             return gz.addUnTok(.ref, result, tree.firstToken(node));
         },
         .ref_coerced_ty => |ptr_ty_inst| {
-            const dest_arr_ty_inst = try gz.addPlNode(.validate_array_init_ref_ty, node, Zir.Inst.ArrayInitRefTy{
+            const dest_arr_ty_inst = try gz.addPlNode(.validate_array_init_ref_ty, node, Gir.Inst.ArrayInitRefTy{
                 .ptr_ty = ptr_ty_inst,
                 .elem_count = @intCast(array_init.ast.elements.len),
             });
             return arrayInitExprTyped(gz, scope, node, array_init.ast.elements, dest_arr_ty_inst, .none, true);
         },
         .ty, .coerced_ty => |result_ty_inst| {
-            _ = try gz.addPlNode(.validate_array_init_result_ty, node, Zir.Inst.ArrayInit{
+            _ = try gz.addPlNode(.validate_array_init_result_ty, node, Gir.Inst.ArrayInit{
                 .ty = result_ty_inst,
                 .init_count = @intCast(array_init.ast.elements.len),
             });
@@ -2002,14 +2002,14 @@ fn arrayInitExpr(
 
 /// An array initialization expression using an `array_init_anon` instruction.
 fn arrayInitExprAnon(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     elements: []const Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
 
-    const payload_index = try addExtra(astgen, Zir.Inst.MultiOp{
+    const payload_index = try addExtra(astgen, Gir.Inst.MultiOp{
         .operands_len = @intCast(elements.len),
     });
     var extra_index = try reserveExtra(astgen, elements.len);
@@ -2024,18 +2024,18 @@ fn arrayInitExprAnon(
 
 /// An array initialization expression using an `array_init` or `array_init_ref` instruction.
 fn arrayInitExprTyped(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     elements: []const Ast.Node.Index,
-    ty_inst: Zir.Inst.Ref,
-    maybe_elem_ty_inst: Zir.Inst.Ref,
+    ty_inst: Gir.Inst.Ref,
+    maybe_elem_ty_inst: Gir.Inst.Ref,
     is_ref: bool,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
 
     const len = elements.len + 1; // +1 for type
-    const payload_index = try addExtra(astgen, Zir.Inst.MultiOp{
+    const payload_index = try addExtra(astgen, Gir.Inst.MultiOp{
         .operands_len = @intCast(len),
     });
     var extra_index = try reserveExtra(astgen, len);
@@ -2065,29 +2065,29 @@ fn arrayInitExprTyped(
         }
     }
 
-    const tag: Zir.Inst.Tag = if (is_ref) .array_init_ref else .array_init;
+    const tag: Gir.Inst.Tag = if (is_ref) .array_init_ref else .array_init;
     return try gz.addPlNodePayloadIndex(tag, node, payload_index);
 }
 
 /// An array initialization expression using element pointers.
 fn arrayInitExprPtr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     elements: []const Ast.Node.Index,
-    ptr_inst: Zir.Inst.Ref,
+    ptr_inst: Gir.Inst.Ref,
 ) InnerError!void {
     const astgen = gz.astgen;
 
     const array_ptr_inst = try gz.addUnNode(.opt_eu_base_ptr_init, ptr_inst, node);
 
-    const payload_index = try addExtra(astgen, Zir.Inst.Block{
+    const payload_index = try addExtra(astgen, Gir.Inst.Block{
         .body_len = @intCast(elements.len),
     });
     var extra_index = try reserveExtra(astgen, elements.len);
 
     for (elements, 0..) |elem_init, i| {
-        const elem_ptr_inst = try gz.addPlNode(.array_init_elem_ptr, elem_init, Zir.Inst.ElemPtrImm{
+        const elem_ptr_inst = try gz.addPlNode(.array_init_elem_ptr, elem_init, Gir.Inst.ElemPtrImm{
             .ptr = array_ptr_inst,
             .index = @intCast(i),
         });
@@ -2100,12 +2100,12 @@ fn arrayInitExprPtr(
 }
 
 fn structInitExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     struct_init: Ast.full.StructInit,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -2150,7 +2150,7 @@ fn structInitExpr(
                 const saved_cursor = astgen.saveSourceCursor();
                 const elem_type = try typeExpr(gz, scope, array_type.ast.elem_type);
                 const array_type_inst = if (array_type.ast.sentinel == .none) blk: {
-                    break :blk try gz.addPlNode(.array_type, type_expr, Zir.Inst.Bin{
+                    break :blk try gz.addPlNode(.array_type, type_expr, Gir.Inst.Bin{
                         .lhs = .zero_usize,
                         .rhs = elem_type,
                     });
@@ -2161,7 +2161,7 @@ fn structInitExpr(
                     break :blk try gz.addPlNode(
                         .array_type_sentinel,
                         type_expr,
-                        Zir.Inst.ArrayTypeSentinel{
+                        Gir.Inst.ArrayTypeSentinel{
                             .len = .zero_usize,
                             .elem_type = elem_type,
                             .sentinel = sentinel,
@@ -2188,7 +2188,7 @@ fn structInitExpr(
         var bfa_state: std.heap.BufferFirstAllocator = .init(&bfa_buf, astgen.arena);
         const bfa = bfa_state.allocator();
 
-        var duplicate_names: std.array_hash_map.Auto(Zir.NullTerminatedString, ArrayList(Ast.TokenIndex)) = .empty;
+        var duplicate_names: std.array_hash_map.Auto(Gir.NullTerminatedString, ArrayList(Ast.TokenIndex)) = .empty;
         try duplicate_names.ensureTotalCapacity(bfa, @intCast(struct_init.ast.fields.len));
 
         // When there aren't errors, use this to avoid a second iteration.
@@ -2294,27 +2294,27 @@ fn structInitExpr(
 
 /// A struct initialization expression using a `struct_init_anon` instruction.
 fn structInitExprAnon(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     struct_init: Ast.full.StructInit,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
-    const payload_index = try addExtra(astgen, Zir.Inst.StructInitAnon{
+    const payload_index = try addExtra(astgen, Gir.Inst.StructInitAnon{
         .abs_node = node,
         .src_line = astgen.source_line,
         .src_column = astgen.source_column,
         .fields_len = @intCast(struct_init.ast.fields.len),
     });
-    const field_size = @typeInfo(Zir.Inst.StructInitAnon.Item).@"struct".field_names.len;
+    const field_size = @typeInfo(Gir.Inst.StructInitAnon.Item).@"struct".field_names.len;
     var extra_index: usize = try reserveExtra(astgen, struct_init.ast.fields.len * field_size);
 
     for (struct_init.ast.fields) |field_init| {
         const name_token = tree.firstToken(field_init) - 2;
         const str_index = try astgen.identAsString(name_token);
-        setExtra(astgen, extra_index, Zir.Inst.StructInitAnon.Item{
+        setExtra(astgen, extra_index, Gir.Inst.StructInitAnon.Item{
             .field_name = str_index,
             .init = try expr(gz, scope, .{ .rl = .none }, field_init),
         });
@@ -2326,57 +2326,57 @@ fn structInitExprAnon(
 
 /// A struct initialization expression using a `struct_init` or `struct_init_ref` instruction.
 fn structInitExprTyped(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     struct_init: Ast.full.StructInit,
-    ty_inst: Zir.Inst.Ref,
+    ty_inst: Gir.Inst.Ref,
     is_ref: bool,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
-    const payload_index = try addExtra(astgen, Zir.Inst.StructInit{
+    const payload_index = try addExtra(astgen, Gir.Inst.StructInit{
         .abs_node = node,
         .src_line = astgen.source_line,
         .src_column = astgen.source_column,
         .fields_len = @intCast(struct_init.ast.fields.len),
     });
-    const field_size = @typeInfo(Zir.Inst.StructInit.Item).@"struct".field_names.len;
+    const field_size = @typeInfo(Gir.Inst.StructInit.Item).@"struct".field_names.len;
     var extra_index: usize = try reserveExtra(astgen, struct_init.ast.fields.len * field_size);
 
     for (struct_init.ast.fields) |field_init| {
         const name_token = tree.firstToken(field_init) - 2;
         const str_index = try astgen.identAsString(name_token);
-        const field_ty_inst = try gz.addPlNode(.struct_init_field_type, field_init, Zir.Inst.FieldType{
+        const field_ty_inst = try gz.addPlNode(.struct_init_field_type, field_init, Gir.Inst.FieldType{
             .container_type = ty_inst,
             .name_start = str_index,
         });
-        setExtra(astgen, extra_index, Zir.Inst.StructInit.Item{
+        setExtra(astgen, extra_index, Gir.Inst.StructInit.Item{
             .field_type = field_ty_inst.toIndex().?,
             .init = try expr(gz, scope, .{ .rl = .{ .coerced_ty = field_ty_inst } }, field_init),
         });
         extra_index += field_size;
     }
 
-    const tag: Zir.Inst.Tag = if (is_ref) .struct_init_ref else .struct_init;
+    const tag: Gir.Inst.Tag = if (is_ref) .struct_init_ref else .struct_init;
     return gz.addPlNodePayloadIndex(tag, node, payload_index);
 }
 
 /// A struct initialization expression using field pointers.
 fn structInitExprPtr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     struct_init: Ast.full.StructInit,
-    ptr_inst: Zir.Inst.Ref,
+    ptr_inst: Gir.Inst.Ref,
 ) InnerError!void {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
     const struct_ptr_inst = try gz.addUnNode(.opt_eu_base_ptr_init, ptr_inst, node);
 
-    const payload_index = try addExtra(astgen, Zir.Inst.Block{
+    const payload_index = try addExtra(astgen, Gir.Inst.Block{
         .body_len = @intCast(struct_init.ast.fields.len),
     });
     var extra_index = try reserveExtra(astgen, struct_init.ast.fields.len);
@@ -2384,7 +2384,7 @@ fn structInitExprPtr(
     for (struct_init.ast.fields) |field_init| {
         const name_token = tree.firstToken(field_init) - 2;
         const str_index = try astgen.identAsString(name_token);
-        const field_ptr = try gz.addPlNode(.struct_init_field_ptr, field_init, Zir.Inst.Field{
+        const field_ptr = try gz.addPlNode(.struct_init_field_ptr, field_init, Gir.Inst.Field{
             .lhs = struct_ptr_inst,
             .field_name_start = str_index,
         });
@@ -2401,25 +2401,25 @@ fn structInitExprPtr(
 /// such as a type.
 /// The function corresponding to `comptime` expression syntax is `comptimeExprAst`.
 fn comptimeExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     reason: frontend.SimpleComptimeReason,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     return comptimeExpr2(gz, scope, ri, node, node, reason);
 }
 
 /// Like `comptimeExpr`, but draws a distinction between `node`, the expression to evaluate at comptime,
 /// and `src_node`, the node to attach to the `block_comptime`.
 fn comptimeExpr2(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     src_node: Ast.Node.Index,
     reason: frontend.SimpleComptimeReason,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     if (gz.is_comptime) {
         // No need to change anything!
         return expr(gz, scope, ri, node);
@@ -2427,7 +2427,7 @@ fn comptimeExpr2(
 
     // There's an optimization here: if the body will be evaluated at comptime regardless, there's
     // no need to wrap it in a block. This is hard to determine in general, but we can identify a
-    // common subset of trivially comptime expressions to take down the size of the ZIR a bit.
+    // common subset of trivially comptime expressions to take down the size of the GIR a bit.
     const tree = gz.astgen.tree;
     switch (tree.nodeTag(node)) {
         .identifier => {
@@ -2536,11 +2536,11 @@ fn comptimeExpr2(
 /// the scope is already known to be comptime-evaluated.
 /// See `comptimeExpr` for the helper function for calling expr in a comptime scope.
 fn comptimeExprAst(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
     if (gz.is_comptime) {
@@ -2553,11 +2553,11 @@ fn comptimeExprAst(
 /// Restore the error return trace index. Performs the restore only if the result is a non-error or
 /// if the result location is a non-error-handling expression.
 fn restoreErrRetIndex(
-    gz: *GenZir,
-    bt: GenZir.BranchTarget,
+    gz: *GenGir,
+    bt: GenGir.BranchTarget,
     ri: ResultInfo,
     node: Ast.Node.Index,
-    result: Zir.Inst.Ref,
+    result: Gir.Inst.Ref,
 ) !void {
     const op = switch (nodeMayEvalToError(gz.astgen.tree, node)) {
         .always => return, // never restore/pop
@@ -2581,17 +2581,17 @@ fn restoreErrRetIndex(
     _ = try gz.addRestoreErrRetIndex(bt, .{ .if_non_error = op }, node);
 }
 
-fn breakExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+fn breakExpr(parent_gz: *GenGir, parent_scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Inst.Ref {
     const astgen = parent_gz.astgen;
     const tree = astgen.tree;
     const opt_break_label, const opt_rhs = tree.nodeData(node).opt_token_and_opt_node;
 
     // Look for the label in the scope.
     find_scope: switch (parent_scope.unwrap()) {
-        .gen_zir => |gen_zir| {
-            const scope = &gen_zir.base;
+        .gen_gir => |gen_gir| {
+            const scope = &gen_gir.base;
 
-            if (gen_zir.cur_defer_node.unwrap()) |cur_defer_node| {
+            if (gen_gir.cur_defer_node.unwrap()) |cur_defer_node| {
                 // We are breaking out of a `defer` block.
                 return astgen.failNodeNotes(node, "cannot break out of defer expression", .{}, &.{
                     try astgen.errNoteNode(
@@ -2603,60 +2603,60 @@ fn breakExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) Inn
             }
 
             if (opt_break_label.unwrap()) |break_label| labeled: {
-                if (gen_zir.label) |*label| {
+                if (gen_gir.label) |*label| {
                     if (try astgen.tokenIdentEql(label.token, break_label)) {
                         label.used = true;
                         break :labeled;
                     }
                 }
                 // gz without or with different label, continue to parent scopes.
-                continue :find_scope gen_zir.parent.unwrap();
-            } else if (!gen_zir.allow_unlabeled_control_flow) {
+                continue :find_scope gen_gir.parent.unwrap();
+            } else if (!gen_gir.allow_unlabeled_control_flow) {
                 // This `break` is unlabeled and the gz we've found doesn't allow
                 // unlabeled control flow. Continue to parent scopes.
-                continue :find_scope gen_zir.parent.unwrap();
+                continue :find_scope gen_gir.parent.unwrap();
             }
 
-            const break_tag: Zir.Inst.Tag = if (gen_zir.is_inline)
+            const break_tag: Gir.Inst.Tag = if (gen_gir.is_inline)
                 .break_inline
             else
                 .@"break";
 
             if (opt_rhs.unwrap()) |rhs| {
                 // We have a `break` operand.
-                const operand_raw = try reachableExpr(parent_gz, parent_scope, gen_zir.break_result_info, rhs, node);
-                const operand = if (gen_zir.break_result_info.rl == .ptr) operand_raw else try moveIfBindingIdent(parent_gz, operand_raw, rhs);
+                const operand_raw = try reachableExpr(parent_gz, parent_scope, gen_gir.break_result_info, rhs, node);
+                const operand = if (gen_gir.break_result_info.rl == .ptr) operand_raw else try moveIfBindingIdent(parent_gz, operand_raw, rhs);
 
                 try genDefers(parent_gz, scope, parent_scope, .normal_only);
 
                 // As our last action before the break, "pop" the error trace if needed
-                if (!gen_zir.is_comptime) {
-                    try restoreErrRetIndex(parent_gz, .{ .block = gen_zir.break_target }, gen_zir.break_result_info, rhs, operand);
+                if (!gen_gir.is_comptime) {
+                    try restoreErrRetIndex(parent_gz, .{ .block = gen_gir.break_target }, gen_gir.break_result_info, rhs, operand);
                 }
-                switch (gen_zir.break_result_info.rl) {
+                switch (gen_gir.break_result_info.rl) {
                     .ptr => {
                         // In this case we don't have any mechanism to intercept it;
                         // we assume the result location is written, and we break with void.
-                        _ = try parent_gz.addBreak(break_tag, gen_zir.break_target, .void_value);
+                        _ = try parent_gz.addBreak(break_tag, gen_gir.break_target, .void_value);
                     },
                     .discard => {
-                        _ = try parent_gz.addBreak(break_tag, gen_zir.break_target, .void_value);
+                        _ = try parent_gz.addBreak(break_tag, gen_gir.break_target, .void_value);
                     },
                     else => {
-                        _ = try parent_gz.addBreakWithSrcNode(break_tag, gen_zir.break_target, operand, rhs);
+                        _ = try parent_gz.addBreakWithSrcNode(break_tag, gen_gir.break_target, operand, rhs);
                     },
                 }
                 return .unreachable_value;
             } else {
-                _ = try rvalue(parent_gz, gen_zir.break_result_info, .void_value, node);
+                _ = try rvalue(parent_gz, gen_gir.break_result_info, .void_value, node);
 
                 try genDefers(parent_gz, scope, parent_scope, .normal_only);
 
                 // As our last action before the break, "pop" the error trace if needed
-                if (!gen_zir.is_comptime)
-                    _ = try parent_gz.addRestoreErrRetIndex(.{ .block = gen_zir.break_target }, .always, node);
+                if (!gen_gir.is_comptime)
+                    _ = try parent_gz.addRestoreErrRetIndex(.{ .block = gen_gir.break_target }, .always, node);
 
-                _ = try parent_gz.addBreak(break_tag, gen_zir.break_target, .void_value);
+                _ = try parent_gz.addBreak(break_tag, gen_gir.break_target, .void_value);
                 return .unreachable_value;
             }
         },
@@ -2675,7 +2675,7 @@ fn breakExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) Inn
     }
 }
 
-fn continueExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+fn continueExpr(parent_gz: *GenGir, parent_scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Inst.Ref {
     const astgen = parent_gz.astgen;
     const tree = astgen.tree;
     const opt_break_label, const opt_rhs = tree.nodeData(node).opt_token_and_opt_node;
@@ -2686,10 +2686,10 @@ fn continueExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) 
 
     // Look for the label in the scope.
     find_scope: switch (parent_scope.unwrap()) {
-        .gen_zir => |gen_zir| {
-            const scope = &gen_zir.base;
+        .gen_gir => |gen_gir| {
+            const scope = &gen_gir.base;
 
-            if (gen_zir.cur_defer_node.unwrap()) |cur_defer_node| {
+            if (gen_gir.cur_defer_node.unwrap()) |cur_defer_node| {
                 return astgen.failNodeNotes(node, "cannot continue out of defer expression", .{}, &.{
                     try astgen.errNoteNode(
                         cur_defer_node,
@@ -2700,9 +2700,9 @@ fn continueExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) 
             }
 
             if (opt_break_label.unwrap()) |break_label| labeled: {
-                if (gen_zir.label) |*label| {
+                if (gen_gir.label) |*label| {
                     if (try astgen.tokenIdentEql(label.token, break_label)) {
-                        switch (gen_zir.continue_target) {
+                        switch (gen_gir.continue_target) {
                             .none => {
                                 return astgen.failNode(node, "continue outside of loop or labeled switch expression", .{});
                             },
@@ -2719,29 +2719,29 @@ fn continueExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) 
                     }
                 }
                 // gz without or with different label, continue to parent scopes.
-                continue :find_scope gen_zir.parent.unwrap();
-            } else if (gen_zir.allow_unlabeled_control_flow) {
+                continue :find_scope gen_gir.parent.unwrap();
+            } else if (gen_gir.allow_unlabeled_control_flow) {
                 // This `continue` is unlabeled. If the gz we've found doesn't
                 // provide a `continue` target or corresponds to a labeled
                 // `switch`, ignore it and continue to parent scopes.
-                switch (gen_zir.continue_target) {
+                switch (gen_gir.continue_target) {
                     .none, .switch_continue => {
-                        continue :find_scope gen_zir.parent.unwrap();
+                        continue :find_scope gen_gir.parent.unwrap();
                     },
                     .@"break" => {},
                 }
             } else {
                 // We don't have a break label and the gz we found doesn't allow
                 // unlabeled control flow, so we continue to its parent scopes.
-                continue :find_scope gen_zir.parent.unwrap();
+                continue :find_scope gen_gir.parent.unwrap();
             }
 
-            switch (gen_zir.continue_target) {
+            switch (gen_gir.continue_target) {
                 .none => unreachable, // should have failed or continued to parent scopes by now
                 .@"break" => |block| {
                     try genDefers(parent_gz, scope, parent_scope, .normal_only);
 
-                    const break_tag: Zir.Inst.Tag = if (gen_zir.is_inline)
+                    const break_tag: Gir.Inst.Tag = if (gen_gir.is_inline)
                         .break_inline
                     else
                         .@"break";
@@ -2750,7 +2750,7 @@ fn continueExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) 
                     }
 
                     // As our last action before the continue, "pop" the error trace if needed
-                    if (!gen_zir.is_comptime) {
+                    if (!gen_gir.is_comptime) {
                         _ = try parent_gz.addRestoreErrRetIndex(.{ .block = block }, .always, node);
                     }
                     _ = try parent_gz.addBreak(break_tag, block, .void_value);
@@ -2758,12 +2758,12 @@ fn continueExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) 
                 },
                 .switch_continue => |switch_block| {
                     const rhs = opt_rhs.unwrap().?; // checked above
-                    const operand = try reachableExpr(parent_gz, parent_scope, gen_zir.continue_result_info, rhs, node);
+                    const operand = try reachableExpr(parent_gz, parent_scope, gen_gir.continue_result_info, rhs, node);
 
                     try genDefers(parent_gz, scope, parent_scope, .normal_only);
 
                     // As our last action before the continue, "pop" the error trace if needed
-                    if (!gen_zir.is_comptime) {
+                    if (!gen_gir.is_comptime) {
                         _ = try parent_gz.addRestoreErrRetIndex(.{ .block = switch_block }, .always, node);
                     }
                     _ = try parent_gz.addBreakWithSrcNode(.switch_continue, switch_block, operand, rhs);
@@ -2791,12 +2791,12 @@ fn continueExpr(parent_gz: *GenZir, parent_scope: *Scope, node: Ast.Node.Index) 
 /// root expression is an unlabeled block, does not emit an actual block.
 /// Instead, the block contents are emitted directly into `gz`.
 fn fullBodyExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     block_kind: BlockKind,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const tree = gz.astgen.tree;
 
     var stmt_buf: [2]Ast.Node.Index = undefined;
@@ -2821,13 +2821,13 @@ fn fullBodyExpr(
 const BlockKind = enum { normal, allow_branch_hint };
 
 fn blockExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     block_node: Ast.Node.Index,
     statements: []const Ast.Node.Index,
     kind: BlockKind,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -2841,7 +2841,7 @@ fn blockExpr(
         // can *almost* get away with inlining the block here. However, we actually need
         // to preserve the .block for Sema, to properly pop the error return trace.
 
-        const block_tag: Zir.Inst.Tag = .block;
+        const block_tag: Gir.Inst.Tag = .block;
         const block_inst = try gz.makeBlockInst(block_tag, block_node);
         try gz.instructions.append(astgen.gpa, block_inst);
 
@@ -2869,8 +2869,8 @@ fn blockExpr(
 fn checkLabelRedefinition(astgen: *AstGen, parent_scope: *Scope, label: Ast.TokenIndex) !void {
     // Look for the label in the scope.
     find_scope: switch (parent_scope.unwrap()) {
-        .gen_zir => |gen_zir| {
-            if (gen_zir.label) |prev_label| {
+        .gen_gir => |gen_gir| {
+            if (gen_gir.label) |prev_label| {
                 if (try astgen.tokenIdentEql(label, prev_label.token)) {
                     const label_name = try astgen.identifierTokenString(label);
                     return astgen.failTokNotes(label, "redefinition of label '{s}'", .{
@@ -2884,7 +2884,7 @@ fn checkLabelRedefinition(astgen: *AstGen, parent_scope: *Scope, label: Ast.Toke
                     });
                 }
             }
-            continue :find_scope gen_zir.parent.unwrap();
+            continue :find_scope gen_gir.parent.unwrap();
         },
         .local_val => |local_val| continue :find_scope local_val.parent.unwrap(),
         .local_ptr => |local_ptr| continue :find_scope local_ptr.parent.unwrap(),
@@ -2895,14 +2895,14 @@ fn checkLabelRedefinition(astgen: *AstGen, parent_scope: *Scope, label: Ast.Toke
 }
 
 fn labeledBlockExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     parent_scope: *Scope,
     ri: ResultInfo,
     block_node: Ast.Node.Index,
     statements: []const Ast.Node.Index,
     force_comptime: bool,
     block_kind: BlockKind,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -2926,7 +2926,7 @@ fn labeledBlockExpr(
     const LocTag = @typeInfo(ResultInfo.Loc).@"union".tag_type.?;
     const need_result_rvalue = @as(LocTag, block_ri.rl) != @as(LocTag, ri.rl);
 
-    // Reserve the Block ZIR instruction index so that we can put it into the GenZir struct
+    // Reserve the Block GIR instruction index so that we can put it into the GenGir struct
     // so that break statements can reference it.
     const block_inst = try gz.makeBlockInst(if (force_comptime) .block_comptime else .block, block_node);
     try gz.instructions.append(astgen.gpa, block_inst);
@@ -2944,7 +2944,7 @@ fn labeledBlockExpr(
         // As our last action before the return, "pop" the error trace if needed
         _ = try gz.addRestoreErrRetIndex(.{ .block = block_inst }, .always, block_node);
         const result = try rvalue(gz, block_scope.break_result_info, .void_value, block_node);
-        const break_tag: Zir.Inst.Tag = if (force_comptime) .break_inline else .@"break";
+        const break_tag: Gir.Inst.Tag = if (force_comptime) .break_inline else .@"break";
         _ = try block_scope.addBreak(break_tag, block_inst, result);
     }
 
@@ -2965,7 +2965,7 @@ fn labeledBlockExpr(
     }
 }
 
-fn blockExprStmts(gz: *GenZir, parent_scope: *Scope, statements: []const Ast.Node.Index, block_kind: BlockKind) !void {
+fn blockExprStmts(gz: *GenGir, parent_scope: *Scope, statements: []const Ast.Node.Index, block_kind: BlockKind) !void {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -3053,43 +3053,43 @@ fn blockExprStmts(gz: *GenZir, parent_scope: *Scope, statements: []const Ast.Nod
 
 /// Returns AST source node of the thing that is noreturn if the statement is
 /// definitely `noreturn`. Otherwise returns .none.
-fn unusedResultExpr(gz: *GenZir, scope: *Scope, statement: Ast.Node.Index) InnerError!Ast.Node.OptionalIndex {
+fn unusedResultExpr(gz: *GenGir, scope: *Scope, statement: Ast.Node.Index) InnerError!Ast.Node.OptionalIndex {
     try emitDbgNode(gz, statement);
     // We need to emit an error if the result is not `noreturn` or `void`, but
-    // we want to avoid adding the ZIR instruction if possible for performance.
+    // we want to avoid adding the GIR instruction if possible for performance.
     const maybe_unused_result = try expr(gz, scope, .{ .rl = .none }, statement);
     return addEnsureResult(gz, maybe_unused_result, statement);
 }
 
-fn addEnsureResult(gz: *GenZir, maybe_unused_result: Zir.Inst.Ref, statement: Ast.Node.Index) InnerError!Ast.Node.OptionalIndex {
+fn addEnsureResult(gz: *GenGir, maybe_unused_result: Gir.Inst.Ref, statement: Ast.Node.Index) InnerError!Ast.Node.OptionalIndex {
     var noreturn_src_node: Ast.Node.OptionalIndex = .none;
     const elide_check = if (maybe_unused_result.toIndex()) |inst| b: {
         // Note that this array becomes invalid after appending more items to it
         // in the above while loop.
-        const zir_tags = gz.astgen.instructions.items(.tag);
-        switch (zir_tags[@backingInt(inst)]) {
-            // For some instructions, modify the zir data
+        const gir_tags = gz.astgen.instructions.items(.tag);
+        switch (gir_tags[@backingInt(inst)]) {
+            // For some instructions, modify the gir data
             // so we can avoid a separate ensure_result_used instruction.
             .call, .field_call => {
                 const break_extra = gz.astgen.instructions.items(.data)[@backingInt(inst)].pl_node.payload_index;
-                comptime assert(std.meta.fieldIndex(Zir.Inst.Call, "flags") ==
-                    std.meta.fieldIndex(Zir.Inst.FieldCall, "flags"));
-                const flags: *Zir.Inst.Call.Flags = @ptrCast(&gz.astgen.extra.items[
-                    break_extra + std.meta.fieldIndex(Zir.Inst.Call, "flags").?
+                comptime assert(std.meta.fieldIndex(Gir.Inst.Call, "flags") ==
+                    std.meta.fieldIndex(Gir.Inst.FieldCall, "flags"));
+                const flags: *Gir.Inst.Call.Flags = @ptrCast(&gz.astgen.extra.items[
+                    break_extra + std.meta.fieldIndex(Gir.Inst.Call, "flags").?
                 ]);
                 flags.ensure_result_used = true;
                 break :b true;
             },
             .builtin_call => {
                 const break_extra = gz.astgen.instructions.items(.data)[@backingInt(inst)].pl_node.payload_index;
-                const flags: *Zir.Inst.BuiltinCall.Flags = @ptrCast(&gz.astgen.extra.items[
-                    break_extra + std.meta.fieldIndex(Zir.Inst.BuiltinCall, "flags").?
+                const flags: *Gir.Inst.BuiltinCall.Flags = @ptrCast(&gz.astgen.extra.items[
+                    break_extra + std.meta.fieldIndex(Gir.Inst.BuiltinCall, "flags").?
                 ]);
                 flags.ensure_result_used = true;
                 break :b true;
             },
 
-            // ZIR instructions that might be a type other than `noreturn` or `void`.
+            // GIR instructions that might be a type other than `noreturn` or `void`.
             .add,
             .addwrap,
             .add_sat,
@@ -3313,7 +3313,7 @@ fn addEnsureResult(gz: *GenZir, maybe_unused_result: Zir.Inst.Ref, statement: As
                 else => break :b false,
             },
 
-            // ZIR instructions that are always `noreturn`.
+            // GIR instructions that are always `noreturn`.
             .@"break",
             .break_inline,
             .condbr,
@@ -3335,7 +3335,7 @@ fn addEnsureResult(gz: *GenZir, maybe_unused_result: Zir.Inst.Ref, statement: As
                 break :b true;
             },
 
-            // ZIR instructions that are always `void`.
+            // GIR instructions that are always `void`.
             .dbg_stmt,
             .dbg_var_ptr,
             .dbg_var_val,
@@ -3390,7 +3390,7 @@ fn anyErrdefers(outer_scope: *Scope, inner_scope: *Scope) bool {
     var scope = inner_scope;
     while (scope != outer_scope) {
         switch (scope.unwrap()) {
-            .gen_zir => |gen_zir| scope = gen_zir.parent,
+            .gen_gir => |gen_gir| scope = gen_gir.parent,
             .local_val => |local_val| scope = local_val.parent,
             .local_ptr => |local_ptr| scope = local_ptr.parent,
             .defer_normal => |defer_normal| scope = defer_normal.parent,
@@ -3403,7 +3403,7 @@ fn anyErrdefers(outer_scope: *Scope, inner_scope: *Scope) bool {
 }
 
 fn genDefers(
-    gz: *GenZir,
+    gz: *GenGir,
     outer_scope: *Scope,
     inner_scope: *Scope,
     which_ones: enum { normal_only, normal_and_error },
@@ -3411,7 +3411,7 @@ fn genDefers(
     var scope = inner_scope;
     while (scope != outer_scope) {
         switch (scope.unwrap()) {
-            .gen_zir => |gen_zir| scope = gen_zir.parent,
+            .gen_gir => |gen_gir| scope = gen_gir.parent,
             .local_val => |local_val| scope = local_val.parent,
             .local_ptr => |local_ptr| scope = local_ptr.parent,
             .defer_normal => |defer_scope| {
@@ -3433,13 +3433,13 @@ fn genDefers(
     }
 }
 
-fn checkUsed(gz: *GenZir, outer_scope: *Scope, inner_scope: *Scope) InnerError!void {
+fn checkUsed(gz: *GenGir, outer_scope: *Scope, inner_scope: *Scope) InnerError!void {
     const astgen = gz.astgen;
 
     var scope = inner_scope;
     while (scope != outer_scope) {
         switch (scope.unwrap()) {
-            .gen_zir => |gen_zir| scope = gen_zir.parent,
+            .gen_gir => |gen_gir| scope = gen_gir.parent,
             .local_val => |s| {
                 if (s.used == .none and s.discarded == .none) {
                     try astgen.appendErrorTok(s.token_src, "unused {s}", .{@tagName(s.id_cat)});
@@ -3475,7 +3475,7 @@ fn checkUsed(gz: *GenZir, outer_scope: *Scope, inner_scope: *Scope) InnerError!v
 }
 
 fn deferStmt(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     block_arena: Allocator,
@@ -3511,7 +3511,7 @@ fn deferStmt(
 }
 
 fn varDecl(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     block_arena: Allocator,
@@ -3548,12 +3548,12 @@ fn varDecl(
         return astgen.failTok(tree.nodeMainToken(section_node), "cannot set section of local variable '{s}'", .{ident_name_raw});
     }
 
-    const type_inst: Zir.Inst.Ref = if (var_decl.ast.type_node.unwrap()) |type_node|
+    const type_inst: Gir.Inst.Ref = if (var_decl.ast.type_node.unwrap()) |type_node|
         try typeExpr(gz, scope, type_node)
     else
         .none;
 
-    const align_inst: Zir.Inst.Ref = if (var_decl.ast.align_node.unwrap()) |align_node|
+    const align_inst: Gir.Inst.Ref = if (var_decl.ast.align_node.unwrap()) |align_node|
         try comptimeExpr(gz, scope, coerced_align_ri, align_node, .@"align")
     else
         .none;
@@ -3577,7 +3577,7 @@ fn varDecl(
                     .rl = .{ .ty = type_inst },
                     .ctx = .const_init,
                 } else .{ .rl = .none, .ctx = .const_init };
-                const init_inst: Zir.Inst.Ref = try nameStratExpr(gz, scope, result_info, init_node, .dbg_var) orelse
+                const init_inst: Gir.Inst.Ref = try nameStratExpr(gz, scope, result_info, init_node, .dbg_var) orelse
                     try reachableExprComptime(gz, scope, result_info, init_node, node, if (force_comptime) .comptime_keyword else null);
 
                 _ = try gz.addUnNode(.validate_const, init_inst, init_node);
@@ -3591,7 +3591,7 @@ fn varDecl(
                 const sub_scope = try block_arena.create(Scope.LocalVal);
                 sub_scope.* = .{
                     .parent = scope,
-                    .gen_zir = gz,
+                    .gen_gir = gz,
                     .name = ident_name,
                     .inst = init_inst,
                     .token_src = name_token,
@@ -3618,7 +3618,7 @@ fn varDecl(
                 }
             } else init_rl: {
                 const alloc_inst = if (align_inst == .none) ptr: {
-                    const tag: Zir.Inst.Tag = if (is_comptime)
+                    const tag: Gir.Inst.Tag = if (is_comptime)
                         .alloc_inferred_comptime
                     else
                         .alloc_inferred;
@@ -3634,14 +3634,14 @@ fn varDecl(
                 };
                 break :init_rl .{ .inferred_ptr = alloc_inst };
             };
-            const var_ptr: Zir.Inst.Ref, const resolve_inferred: bool = switch (init_rl) {
+            const var_ptr: Gir.Inst.Ref, const resolve_inferred: bool = switch (init_rl) {
                 .ptr => |ptr| .{ ptr.inst, false },
                 .inferred_ptr => |inst| .{ inst, true },
                 else => unreachable,
             };
             const init_result_info: ResultInfo = .{ .rl = init_rl, .ctx = .const_init };
 
-            const init_inst: Zir.Inst.Ref = try nameStratExpr(gz, scope, init_result_info, init_node, .dbg_var) orelse
+            const init_inst: Gir.Inst.Ref = try nameStratExpr(gz, scope, init_result_info, init_node, .dbg_var) orelse
                 try reachableExprComptime(gz, scope, init_result_info, init_node, node, if (force_comptime) .comptime_keyword else null);
 
             // The const init expression may have modified the error return trace, so signal
@@ -3659,7 +3659,7 @@ fn varDecl(
             const sub_scope = try block_arena.create(Scope.LocalPtr);
             sub_scope.* = .{
                 .parent = scope,
-                .gen_zir = gz,
+                .gen_gir = gz,
                 .name = ident_name,
                 .ptr = const_ptr,
                 .token_src = name_token,
@@ -3673,10 +3673,10 @@ fn varDecl(
     }
 }
 
-fn emitDbgNode(gz: *GenZir, node: Ast.Node.Index) !void {
+fn emitDbgNode(gz: *GenGir, node: Ast.Node.Index) !void {
     // The instruction emitted here is for debugging runtime code.
     // If the current block will be evaluated only during semantic analysis
-    // then no dbg_stmt ZIR instruction is needed.
+    // then no dbg_stmt GIR instruction is needed.
     if (gz.is_comptime) return;
     const astgen = gz.astgen;
     astgen.advanceSourceCursorToNode(node);
@@ -3694,7 +3694,7 @@ fn isCallTemporary(tree: *const Ast, node: Ast.Node.Index) bool {
     };
 }
 
-fn assign(gz: *GenZir, scope: *Scope, infix_node: Ast.Node.Index) InnerError!void {
+fn assign(gz: *GenGir, scope: *Scope, infix_node: Ast.Node.Index) InnerError!void {
     try emitDbgNode(gz, infix_node);
     const astgen = gz.astgen;
     const tree = astgen.tree;
@@ -3708,7 +3708,7 @@ fn assign(gz: *GenZir, scope: *Scope, infix_node: Ast.Node.Index) InnerError!voi
                 // `_ = f();` discards a temporary that nobody else owns: it is dropped on the spot (or
                 // rejected, if it is `must_consume`). Discarding a *binding* (`_ = x;`) is just a use.
                 const value = try expr(gz, scope, .{ .rl = .none, .ctx = .assignment }, rhs);
-                _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Zir.Inst.UnNode{
+                _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Gir.Inst.UnNode{
                     .node = gz.nodeIndexToRelative(rhs),
                     .operand = value,
                 });
@@ -3726,7 +3726,7 @@ fn assign(gz: *GenZir, scope: *Scope, infix_node: Ast.Node.Index) InnerError!voi
 }
 
 /// Handles destructure assignments where no LHS is a `const` or `var` decl.
-fn assignDestructure(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!void {
+fn assignDestructure(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerError!void {
     try emitDbgNode(gz, node);
     const astgen = gz.astgen;
     const tree = astgen.tree;
@@ -3737,7 +3737,7 @@ fn assignDestructure(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerErro
     }
 
     // If this expression is marked comptime, we must wrap the whole thing in a comptime block.
-    var gz_buf: GenZir = undefined;
+    var gz_buf: GenGir = undefined;
     const inner_gz = if (full.comptime_token) |_| bs: {
         gz_buf = gz.makeSubBlock(scope);
         gz_buf.is_comptime = true;
@@ -3778,7 +3778,7 @@ fn assignDestructure(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerErro
 
 /// Handles destructure assignments where the LHS may contain `const` or `var` decls.
 fn assignDestructureMaybeDecls(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     block_arena: Allocator,
@@ -3849,7 +3849,7 @@ fn assignDestructureMaybeDecls(
                 else
                     .none;
 
-                const align_inst: Zir.Inst.Ref = if (full_var_decl.ast.align_node.unwrap()) |align_node|
+                const align_inst: Gir.Inst.Ref = if (full_var_decl.ast.align_node.unwrap()) |align_node|
                     try comptimeExpr(gz, scope, coerced_align_ri, align_node, .@"align")
                 else
                     .none;
@@ -3857,7 +3857,7 @@ fn assignDestructureMaybeDecls(
                 if (type_inst != .none) {
                     // Typed alloc
                     const ptr = if (align_inst == .none) ptr: {
-                        const tag: Zir.Inst.Tag = if (this_variable_comptime)
+                        const tag: Gir.Inst.Tag = if (this_variable_comptime)
                             .alloc_comptime_mut
                         else if (is_const)
                             .alloc
@@ -3875,7 +3875,7 @@ fn assignDestructureMaybeDecls(
                 } else {
                     // Inferred alloc
                     const ptr = if (align_inst == .none) ptr: {
-                        const tag: Zir.Inst.Tag = if (is_const) tag: {
+                        const tag: Gir.Inst.Tag = if (is_const) tag: {
                             break :tag if (this_variable_comptime) .alloc_inferred_comptime else .alloc_inferred;
                         } else tag: {
                             break :tag if (this_variable_comptime) .alloc_inferred_comptime_mut else .alloc_inferred_mut;
@@ -3911,7 +3911,7 @@ fn assignDestructureMaybeDecls(
     }
 
     // If this expression is marked comptime, we must wrap it in a comptime block.
-    var gz_buf: GenZir = undefined;
+    var gz_buf: GenGir = undefined;
     const inner_gz = if (full.comptime_token) |_| bs: {
         gz_buf = gz.makeSubBlock(scope);
         gz_buf.is_comptime = true;
@@ -3992,7 +3992,7 @@ fn assignDestructureMaybeDecls(
         const sub_scope = try block_arena.create(Scope.LocalPtr);
         sub_scope.* = .{
             .parent = cur_scope,
-            .gen_zir = gz,
+            .gen_gir = gz,
             .name = ident_name,
             .ptr = final_ptr,
             .token_src = name_token,
@@ -4009,10 +4009,10 @@ fn assignDestructureMaybeDecls(
 }
 
 fn assignOp(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     infix_node: Ast.Node.Index,
-    op_inst_tag: Zir.Inst.Tag,
+    op_inst_tag: Gir.Inst.Tag,
 ) InnerError!void {
     try emitDbgNode(gz, infix_node);
     const astgen = gz.astgen;
@@ -4034,7 +4034,7 @@ fn assignOp(
             .tag = .extended,
             .data = .{ .extended = .{
                 .opcode = .inplace_arith_result_ty,
-                .small = @backingInt(@as(Zir.Inst.InplaceOp, switch (op_inst_tag) {
+                .small = @backingInt(@as(Gir.Inst.InplaceOp, switch (op_inst_tag) {
                     .add => .add_eq,
                     .sub => .sub_eq,
                     else => unreachable,
@@ -4053,21 +4053,21 @@ fn assignOp(
         },
         else => {},
     }
-    const result = try gz.addPlNode(op_inst_tag, infix_node, Zir.Inst.Bin{
+    const result = try gz.addPlNode(op_inst_tag, infix_node, Gir.Inst.Bin{
         .lhs = lhs,
         .rhs = rhs,
     });
-    _ = try gz.addPlNode(.store_node, infix_node, Zir.Inst.Bin{
+    _ = try gz.addPlNode(.store_node, infix_node, Gir.Inst.Bin{
         .lhs = lhs_ptr,
         .rhs = result,
     });
 }
 
 fn assignShift(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     infix_node: Ast.Node.Index,
-    op_inst_tag: Zir.Inst.Tag,
+    op_inst_tag: Gir.Inst.Tag,
 ) InnerError!void {
     try emitDbgNode(gz, infix_node);
     const astgen = gz.astgen;
@@ -4079,17 +4079,17 @@ fn assignShift(
     const rhs_type = try gz.addUnNode(.typeof_log2_int_type, lhs, infix_node);
     const rhs = try expr(gz, scope, .{ .rl = .{ .ty = rhs_type } }, rhs_node);
 
-    const result = try gz.addPlNode(op_inst_tag, infix_node, Zir.Inst.Bin{
+    const result = try gz.addPlNode(op_inst_tag, infix_node, Gir.Inst.Bin{
         .lhs = lhs,
         .rhs = rhs,
     });
-    _ = try gz.addPlNode(.store_node, infix_node, Zir.Inst.Bin{
+    _ = try gz.addPlNode(.store_node, infix_node, Gir.Inst.Bin{
         .lhs = lhs_ptr,
         .rhs = result,
     });
 }
 
-fn assignShiftSat(gz: *GenZir, scope: *Scope, infix_node: Ast.Node.Index) InnerError!void {
+fn assignShiftSat(gz: *GenGir, scope: *Scope, infix_node: Ast.Node.Index) InnerError!void {
     try emitDbgNode(gz, infix_node);
     const astgen = gz.astgen;
     const tree = astgen.tree;
@@ -4100,23 +4100,23 @@ fn assignShiftSat(gz: *GenZir, scope: *Scope, infix_node: Ast.Node.Index) InnerE
     // Saturating shift-left allows any integer type for both the LHS and RHS.
     const rhs = try expr(gz, scope, .{ .rl = .none }, rhs_node);
 
-    const result = try gz.addPlNode(.shl_sat, infix_node, Zir.Inst.Bin{
+    const result = try gz.addPlNode(.shl_sat, infix_node, Gir.Inst.Bin{
         .lhs = lhs,
         .rhs = rhs,
     });
-    _ = try gz.addPlNode(.store_node, infix_node, Zir.Inst.Bin{
+    _ = try gz.addPlNode(.store_node, infix_node, Gir.Inst.Bin{
         .lhs = lhs_ptr,
         .rhs = result,
     });
 }
 
 fn ptrType(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     ptr_info: Ast.full.PtrType,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     if (ptr_info.size == .c and ptr_info.allowzero_token != null) {
         return gz.astgen.failTok(ptr_info.allowzero_token.?, "C pointers always allow address zero", .{});
     }
@@ -4129,11 +4129,11 @@ fn ptrType(
     const source_column = gz.astgen.source_column;
     const elem_type = try typeExpr(gz, scope, ptr_info.ast.child_type);
 
-    var sentinel_ref: Zir.Inst.Ref = .none;
-    var align_ref: Zir.Inst.Ref = .none;
-    var addrspace_ref: Zir.Inst.Ref = .none;
-    var bit_start_ref: Zir.Inst.Ref = .none;
-    var bit_end_ref: Zir.Inst.Ref = .none;
+    var sentinel_ref: Gir.Inst.Ref = .none;
+    var align_ref: Gir.Inst.Ref = .none;
+    var addrspace_ref: Gir.Inst.Ref = .none;
+    var bit_start_ref: Gir.Inst.Ref = .none;
+    var bit_end_ref: Gir.Inst.Ref = .none;
     var trailing_count: u32 = 0;
 
     if (ptr_info.ast.sentinel.unwrap()) |sentinel| {
@@ -4182,10 +4182,10 @@ fn ptrType(
     const gpa = gz.astgen.gpa;
     try gz.instructions.ensureUnusedCapacity(gpa, 1);
     try gz.astgen.instructions.ensureUnusedCapacity(gpa, 1);
-    try gz.astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.PtrType).@"struct".field_names.len +
+    try gz.astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.PtrType).@"struct".field_names.len +
         trailing_count);
 
-    const payload_index = gz.astgen.addExtraAssumeCapacity(Zir.Inst.PtrType{
+    const payload_index = gz.astgen.addExtraAssumeCapacity(Gir.Inst.PtrType{
         .elem_type = elem_type,
         .src_node = gz.nodeIndexToRelative(node),
     });
@@ -4205,7 +4205,7 @@ fn ptrType(
 
     const is_raw = ptr_info.raw_token != null;
     const is_mutable = if (is_raw) ptr_info.const_token == null else false;
-    const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+    const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
     const result = new_index.toRef();
     gz.astgen.instructions.appendAssumeCapacity(.{ .tag = .ptr_type, .data = .{
         .ptr_type = .{
@@ -4228,7 +4228,7 @@ fn ptrType(
     return rvalue(gz, ri, result, node);
 }
 
-fn arrayType(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) !Zir.Inst.Ref {
+fn arrayType(gz: *GenGir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) !Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -4241,14 +4241,14 @@ fn arrayType(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) !
     const len = try reachableExprComptime(gz, scope, .{ .rl = .{ .coerced_ty = .usize_type } }, len_node, node, .type);
     const elem_type = try typeExpr(gz, scope, elem_type_node);
 
-    const result = try gz.addPlNode(.array_type, node, Zir.Inst.Bin{
+    const result = try gz.addPlNode(.array_type, node, Gir.Inst.Bin{
         .lhs = len,
         .rhs = elem_type,
     });
     return rvalue(gz, ri, result, node);
 }
 
-fn arrayTypeSentinel(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) !Zir.Inst.Ref {
+fn arrayTypeSentinel(gz: *GenGir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) !Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -4266,7 +4266,7 @@ fn arrayTypeSentinel(gz: *GenZir, scope: *Scope, ri: ResultInfo, node: Ast.Node.
     astgen.restoreSourceCursor(saved_cursor);
     const sentinel = try reachableExprComptime(gz, scope, .{ .rl = .{ .coerced_ty = elem_type } }, extra.sentinel, node, .array_sentinel);
 
-    const result = try gz.addPlNode(.array_type_sentinel, node, Zir.Inst.ArrayTypeSentinel{
+    const result = try gz.addPlNode(.array_type_sentinel, node, Gir.Inst.ArrayTypeSentinel{
         .len = len,
         .elem_type = elem_type,
         .sentinel = sentinel,
@@ -4296,7 +4296,7 @@ const Scratch = struct {
         if (!present) return null;
         return try addSlice(s, len);
     }
-    fn appendBodyWithFixups(s: *Scratch, body: []const Zir.Inst.Index) Allocator.Error!u32 {
+    fn appendBodyWithFixups(s: *Scratch, body: []const Gir.Inst.Index) Allocator.Error!u32 {
         const len = countBodyLenAfterFixups(s.astgen, body);
         try s.astgen.scratch.ensureUnusedCapacity(s.astgen.gpa, len);
         appendBodyWithFixupsArrayList(s.astgen, &s.astgen.scratch, body);
@@ -4332,7 +4332,7 @@ const WipDecls = struct {
         assert(wip.index == wip.slice.len);
         wip.* = undefined;
     }
-    fn nextDecl(wip: *WipDecls, decl_inst: Zir.Inst.Index) void {
+    fn nextDecl(wip: *WipDecls, decl_inst: Gir.Inst.Index) void {
         wip.slice.get(wip.astgen)[wip.index] = @backingInt(decl_inst);
         wip.index += 1;
     }
@@ -4340,7 +4340,7 @@ const WipDecls = struct {
 
 fn fnDecl(
     astgen: *AstGen,
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     wip_decls: *WipDecls,
     decl_node: Ast.Node.Index,
@@ -4420,7 +4420,7 @@ fn fnDecl(
 
     wip_decls.nextDecl(decl_inst);
 
-    var type_gz: GenZir = .{
+    var type_gz: GenGir = .{
         .is_comptime = true,
         .src_baseline = fn_proto.ast.proto_node,
         .decl_line = astgen.source_line,
@@ -4499,9 +4499,9 @@ fn fnDecl(
 
 fn fnDeclInner(
     astgen: *AstGen,
-    decl_gz: *GenZir,
+    decl_gz: *GenGir,
     scope: *Scope,
-    decl_inst: Zir.Inst.Index,
+    decl_inst: Gir.Inst.Index,
     decl_node: Ast.Node.Index,
     body_node: Ast.Node.Index,
     fn_proto: Ast.full.FnProto,
@@ -4522,9 +4522,9 @@ fn fnDeclInner(
     const is_inferred_error = tree.tokenTag(maybe_bang) == .bang;
 
     // Note that the capacity here may not be sufficient, as this does not include `anytype` parameters.
-    var param_insts: std.ArrayList(Zir.Inst.Index) = try .initCapacity(astgen.arena, fn_proto.ast.params.len);
+    var param_insts: std.ArrayList(Gir.Inst.Index) = try .initCapacity(astgen.arena, fn_proto.ast.params.len);
     // Runtime parameters whose values the function owns: dropped on every exit (see `emitGigDropDefer`).
-    var drop_params: std.ArrayList(Zir.Inst.Ref) = .empty;
+    var drop_params: std.ArrayList(Gir.Inst.Ref) = .empty;
 
     // We use this as `is_used_or_discarded` to figure out if parameters / return types are generic.
     var any_param_used = false;
@@ -4553,7 +4553,7 @@ fn fnDeclInner(
                 }
             } else false;
 
-            const param_name: Zir.NullTerminatedString = if (param.name_token) |name_token| blk: {
+            const param_name: Gir.NullTerminatedString = if (param.name_token) |name_token| blk: {
                 const name_bytes = tree.tokenSlice(name_token);
                 if (mem.eql(u8, "_", name_bytes))
                     break :blk .empty;
@@ -4595,7 +4595,7 @@ fn fnDeclInner(
 
             const param_inst = if (is_anytype) param: {
                 const name_token = param.name_token orelse param.anytype_ellipsis3.?;
-                const tag: Zir.Inst.Tag = if (is_comptime)
+                const tag: Gir.Inst.Tag = if (is_comptime)
                     .param_anytype_comptime
                 else
                     .param_anytype;
@@ -4606,12 +4606,12 @@ fn fnDeclInner(
                 var param_gz = decl_gz.makeSubBlock(scope);
                 defer param_gz.unstack();
                 const param_type = try fullBodyExpr(&param_gz, params_scope, coerced_type_ri, param_type_node, .normal);
-                const param_inst_expected: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len + 1));
+                const param_inst_expected: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len + 1));
                 _ = try param_gz.addBreakWithSrcNode(.break_inline, param_inst_expected, param_type, param_type_node);
                 const param_type_is_generic = any_param_used;
 
                 const name_token = param.name_token orelse tree.nodeMainToken(param_type_node);
-                const tag: Zir.Inst.Tag = if (is_comptime) .param_comptime else .param;
+                const tag: Gir.Inst.Tag = if (is_comptime) .param_comptime else .param;
                 const param_inst = try decl_gz.addParam(&param_gz, param_insts.items, param_type_is_generic, tag, name_token, param_name);
                 assert(param_inst_expected == param_inst);
                 break :param param_inst.toRef();
@@ -4622,7 +4622,7 @@ fn fnDeclInner(
             const sub_scope = try astgen.arena.create(Scope.LocalVal);
             sub_scope.* = .{
                 .parent = params_scope,
-                .gen_zir = decl_gz,
+                .gen_gir = decl_gz,
                 .name = param_name,
                 .inst = param_inst,
                 .token_src = param.name_token.?,
@@ -4636,13 +4636,13 @@ fn fnDeclInner(
         break :is_var_args false;
     };
 
-    // After creating the function ZIR instruction, it will need to update the break
+    // After creating the function GIR instruction, it will need to update the break
     // instructions inside the expression blocks for cc and ret_ty to use the function
     // instruction as the body to break from.
 
     var cc_gz = decl_gz.makeSubBlock(scope);
     defer cc_gz.unstack();
-    const cc_ref: Zir.Inst.Ref = blk: {
+    const cc_ref: Gir.Inst.Ref = blk: {
         if (fn_proto.ast.callconv_expr.unwrap()) |callconv_expr| {
             const inst = try expr(
                 &cc_gz,
@@ -4668,7 +4668,7 @@ fn fnDeclInner(
     var ret_gz = decl_gz.makeSubBlock(params_scope);
     defer ret_gz.unstack();
     any_param_used = false; // we will check this later
-    const ret_ref: Zir.Inst.Ref = inst: {
+    const ret_ref: Gir.Inst.Ref = inst: {
         // Parameters are in scope for the return type, so we use `params_scope` here.
         // The calling convention will not have parameters in scope, so we'll just use `scope`.
         // See #22263 for a proposal to solve the inconsistency here.
@@ -4683,7 +4683,7 @@ fn fnDeclInner(
     const ret_body_param_refs = try astgen.fetchRemoveRefEntries(param_insts.items);
     const ret_ty_is_generic = any_param_used;
 
-    var body_gz: GenZir = .{
+    var body_gz: GenGir = .{
         .is_comptime = false,
         .src_baseline = fn_proto.ast.proto_node,
         .decl_line = decl_gz.decl_line,
@@ -4781,7 +4781,7 @@ fn fnDeclInner(
 
 fn globalVarDecl(
     astgen: *AstGen,
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     wip_decls: *WipDecls,
     node: Ast.Node.Index,
@@ -4850,7 +4850,7 @@ fn globalVarDecl(
 
     assert(var_decl.comptime_token == null); // handled by parser
 
-    var type_gz: GenZir = .{
+    var type_gz: GenGir = .{
         .parent = scope,
         .src_baseline = node,
         .decl_line = astgen.source_line,
@@ -4898,7 +4898,7 @@ fn globalVarDecl(
         const init_ri: ResultInfo = if (var_decl.ast.type_node != .none) .{
             .rl = .{ .coerced_ty = decl_inst.toRef() },
         } else .{ .rl = .none };
-        const init_inst: Zir.Inst.Ref = try nameStratExpr(&init_gz, &init_gz.base, init_ri, init_node, .parent) orelse init: {
+        const init_inst: Gir.Inst.Ref = try nameStratExpr(&init_gz, &init_gz.base, init_ri, init_node, .parent) orelse init: {
             break :init try expr(&init_gz, &init_gz.base, init_ri, init_node);
         };
         _ = try init_gz.addBreakWithSrcNode(.break_inline, decl_inst, init_inst, node);
@@ -4928,7 +4928,7 @@ fn globalVarDecl(
 
 fn comptimeDecl(
     astgen: *AstGen,
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     wip_decls: *WipDecls,
     node: Ast.Node.Index,
@@ -4942,7 +4942,7 @@ fn comptimeDecl(
     astgen.src_hasher.update(tree.getNodeSource(node));
     astgen.src_hasher.update(std.mem.asBytes(&astgen.source_column));
 
-    // Up top so the ZIR instruction index marks the start range of this
+    // Up top so the GIR instruction index marks the start range of this
     // top-level declaration.
     const decl_inst = try gz.makeDeclaration(node);
     wip_decls.nextDecl(decl_inst);
@@ -4952,7 +4952,7 @@ fn comptimeDecl(
     var dummy_gz = gz.makeSubBlock(scope);
     defer dummy_gz.unstack();
 
-    var comptime_gz: GenZir = .{
+    var comptime_gz: GenGir = .{
         .is_comptime = true,
         .src_baseline = node,
         .decl_line = astgen.source_line,
@@ -4991,7 +4991,7 @@ fn comptimeDecl(
 
 fn testDecl(
     astgen: *AstGen,
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     wip_decls: *WipDecls,
     node: Ast.Node.Index,
@@ -5005,7 +5005,7 @@ fn testDecl(
     astgen.src_hasher.update(tree.getNodeSource(node));
     astgen.src_hasher.update(std.mem.asBytes(&astgen.source_column));
 
-    // Up top so the ZIR instruction index marks the start range of this
+    // Up top so the GIR instruction index marks the start range of this
     // top-level declaration.
     const decl_inst = try gz.makeDeclaration(node);
 
@@ -5013,10 +5013,10 @@ fn testDecl(
     astgen.advanceSourceCursorToNode(node);
 
     // This is just needed for the `setDeclaration` call.
-    var dummy_gz: GenZir = gz.makeSubBlock(scope);
+    var dummy_gz: GenGir = gz.makeSubBlock(scope);
     defer dummy_gz.unstack();
 
-    var decl_block: GenZir = .{
+    var decl_block: GenGir = .{
         .is_comptime = true,
         .src_baseline = node,
         .decl_line = astgen.source_line,
@@ -5032,7 +5032,7 @@ fn testDecl(
     const test_token = tree.nodeMainToken(node);
 
     const test_name_token = test_token + 1;
-    const test_name: Zir.NullTerminatedString = switch (tree.tokenTag(test_name_token)) {
+    const test_name: Gir.NullTerminatedString = switch (tree.tokenTag(test_name_token)) {
         else => .empty,
         .string_literal => name: {
             const name = try astgen.strLitAsString(test_name_token);
@@ -5086,7 +5086,7 @@ fn testDecl(
                     }
                     continue :find_scope local_ptr.parent.unwrap();
                 },
-                .gen_zir => |gen_zir| continue :find_scope gen_zir.parent.unwrap(),
+                .gen_gir => |gen_gir| continue :find_scope gen_gir.parent.unwrap(),
                 .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
                 .namespace => |ns| {
                     if (ns.decls.get(name_str_index)) |i| {
@@ -5114,7 +5114,7 @@ fn testDecl(
         },
     };
 
-    var fn_block: GenZir = .{
+    var fn_block: GenGir = .{
         .is_comptime = false,
         .src_baseline = node,
         .decl_line = decl_block.decl_line,
@@ -5204,14 +5204,14 @@ fn testDecl(
 }
 
 fn structDeclInner(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     container_decl: Ast.full.ContainerDecl,
     layout: std.lang.Type.ContainerLayout,
     maybe_backing_int_node: Ast.Node.OptionalIndex,
-    name_strat: Zir.Inst.NameStrategy,
-) InnerError!Zir.Inst.Ref {
+    name_strat: Gir.Inst.NameStrategy,
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const gpa = astgen.gpa;
     const tree = astgen.tree;
@@ -5270,7 +5270,7 @@ fn structDeclInner(
     // The struct_decl instruction introduces a scope in which the decls of the struct
     // are in scope, so that field types, alignments, and default value expressions
     // can refer to decls within the struct itself.
-    var block_scope: GenZir = .{
+    var block_scope: GenGir = .{
         .parent = &namespace.base,
         .src_baseline = node,
         .decl_line = gz.decl_line,
@@ -5286,7 +5286,7 @@ fn structDeclInner(
     var scratch: Scratch = .init(astgen);
     defer scratch.reset();
 
-    // Replicate the structure of the ZIR trailing data in `scratch`
+    // Replicate the structure of the GIR trailing data in `scratch`
     var wip_decls: WipDecls = try .init(&scratch, scan_result.decls_len);
     const field_names = try scratch.addSlice(scan_result.fields_len);
     const field_type_body_lens = try scratch.addSlice(scan_result.fields_len);
@@ -5429,13 +5429,13 @@ fn structDeclInner(
 }
 
 fn tupleDecl(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     container_decl: Ast.full.ContainerDecl,
     layout: std.lang.Type.ContainerLayout,
     backing_int_node: Ast.Node.OptionalIndex,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const gpa = astgen.gpa;
     const tree = astgen.tree;
@@ -5499,7 +5499,7 @@ fn tupleDecl(
             const field_init_ref = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = field_type_ref } }, value_expr, .tuple_field_default_value);
             astgen.scratch.appendAssumeCapacity(@backingInt(field_init_ref));
         } else {
-            astgen.scratch.appendAssumeCapacity(@backingInt(Zir.Inst.Ref.none));
+            astgen.scratch.appendAssumeCapacity(@backingInt(Gir.Inst.Ref.none));
         }
     }
 
@@ -5509,8 +5509,8 @@ fn tupleDecl(
 
     const extra_trail = astgen.scratch.items[fields_start..];
     assert(extra_trail.len == fields_len * 2);
-    try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.TupleDecl).@"struct".field_names.len + extra_trail.len);
-    const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.TupleDecl{
+    try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.TupleDecl).@"struct".field_names.len + extra_trail.len);
+    const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.TupleDecl{
         .src_node = gz.nodeIndexToRelative(node),
     });
     astgen.extra.appendSliceAssumeCapacity(extra_trail);
@@ -5526,15 +5526,15 @@ fn tupleDecl(
 }
 
 fn unionDeclInner(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     node: Ast.Node.Index,
     members: []const Ast.Node.Index,
     layout: std.lang.Type.ContainerLayout,
     opt_arg_node: Ast.Node.OptionalIndex,
     auto_enum_tok: ?Ast.TokenIndex,
-    name_strat: Zir.Inst.NameStrategy,
-) InnerError!Zir.Inst.Ref {
+    name_strat: Gir.Inst.NameStrategy,
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const gpa = astgen.gpa;
 
@@ -5572,7 +5572,7 @@ fn unionDeclInner(
     // The union_decl instruction introduces a scope in which the decls of the union
     // are in scope, so that field types, alignments, and default value expressions
     // can refer to decls within the union itself.
-    var block_scope: GenZir = .{
+    var block_scope: GenGir = .{
         .parent = &namespace.base,
         .src_baseline = node,
         .decl_line = gz.decl_line,
@@ -5588,7 +5588,7 @@ fn unionDeclInner(
     var scratch: Scratch = .init(astgen);
     defer scratch.reset();
 
-    // Replicate the structure of the ZIR trailing data in `scratch`
+    // Replicate the structure of the GIR trailing data in `scratch`
     var wip_decls: WipDecls = try .init(&scratch, scan_result.decls_len);
     const field_names = try scratch.addSlice(scan_result.fields_len);
     const field_type_body_lens = try scratch.addSlice(scan_result.fields_len);
@@ -5733,13 +5733,13 @@ fn unionDeclInner(
 }
 
 fn containerDecl(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     container_decl: Ast.full.ContainerDecl,
-    name_strat: Zir.Inst.NameStrategy,
-) InnerError!Zir.Inst.Ref {
+    name_strat: Gir.Inst.NameStrategy,
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const gpa = astgen.gpa;
     const tree = astgen.tree;
@@ -5749,7 +5749,7 @@ fn containerDecl(
     defer astgen.fn_block = prev_fn_block;
 
     // We must not create any types until Sema. Here the goal is only to generate
-    // ZIR for all the field types, alignments, and default value expressions.
+    // GIR for all the field types, alignments, and default value expressions.
 
     switch (tree.tokenTag(container_decl.ast.main_token)) {
         .keyword_struct => {
@@ -5794,7 +5794,7 @@ fn containerDecl(
 
             // The enum_decl instruction introduces a scope in which the decls of the enum
             // are in scope, so that tag values can refer to decls within the enum itself.
-            var block_scope: GenZir = .{
+            var block_scope: GenGir = .{
                 .parent = &namespace.base,
                 .src_baseline = node,
                 .decl_line = gz.decl_line,
@@ -5812,7 +5812,7 @@ fn containerDecl(
             var scratch: Scratch = .init(astgen);
             defer scratch.reset();
 
-            // Replicate the structure of the ZIR trailing data in `scratch`
+            // Replicate the structure of the GIR trailing data in `scratch`
             var wip_decls: WipDecls = try .init(&scratch, scan_result.decls_len);
             const field_names = try scratch.addSlice(fields_len);
             const field_value_body_lens = try scratch.addOptionalSlice(scan_result.any_field_values, fields_len);
@@ -5954,7 +5954,7 @@ fn containerDecl(
             };
             defer namespace.deinit(gpa);
 
-            var block_scope: GenZir = .{
+            var block_scope: GenGir = .{
                 .parent = &namespace.base,
                 .src_baseline = node,
                 .decl_line = gz.decl_line,
@@ -6005,7 +6005,7 @@ fn containerDecl(
 const ContainerMemberResult = union(enum) { decl, field: Ast.full.ContainerField };
 
 fn containerMember(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     wip_decls: *WipDecls,
     member_node: Ast.Node.Index,
@@ -6114,15 +6114,15 @@ fn containerMember(
     return .decl;
 }
 
-fn errorSetDecl(gz: *GenZir, ri: ResultInfo, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+fn errorSetDecl(gz: *GenGir, ri: ResultInfo, node: Ast.Node.Index) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const gpa = astgen.gpa;
     const tree = astgen.tree;
 
-    const payload_index = try reserveExtra(astgen, @typeInfo(Zir.Inst.ErrorSetDecl).@"struct".field_names.len);
+    const payload_index = try reserveExtra(astgen, @typeInfo(Gir.Inst.ErrorSetDecl).@"struct".field_names.len);
     var fields_len: usize = 0;
     {
-        var idents: std.AutoHashMapUnmanaged(Zir.NullTerminatedString, Ast.TokenIndex) = .empty;
+        var idents: std.AutoHashMapUnmanaged(Gir.NullTerminatedString, Ast.TokenIndex) = .empty;
         defer idents.deinit(gpa);
 
         const lbrace, const rbrace = tree.nodeData(node).token_and_token;
@@ -6159,7 +6159,7 @@ fn errorSetDecl(gz: *GenZir, ri: ResultInfo, node: Ast.Node.Index) InnerError!Zi
         }
     }
 
-    setExtra(astgen, payload_index, Zir.Inst.ErrorSetDecl{
+    setExtra(astgen, payload_index, Gir.Inst.ErrorSetDecl{
         .fields_len = @intCast(fields_len),
     });
     const result = try gz.addPlNodePayloadIndex(.error_set_decl, node, payload_index);
@@ -6167,12 +6167,12 @@ fn errorSetDecl(gz: *GenZir, ri: ResultInfo, node: Ast.Node.Index) InnerError!Zi
 }
 
 fn tryExpr(
-    parent_gz: *GenZir,
+    parent_gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     operand_node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = parent_gz.astgen;
 
     const fn_block = astgen.fn_block orelse {
@@ -6198,7 +6198,7 @@ fn tryExpr(
     }
     const try_lc: LineColumn = .{ astgen.source_line - parent_gz.decl_line, astgen.source_column };
 
-    const operand_rl: ResultInfo.Loc, const block_tag: Zir.Inst.Tag = switch (ri.rl) {
+    const operand_rl: ResultInfo.Loc, const block_tag: Gir.Inst.Tag = switch (ri.rl) {
         .ref, .ref_coerced_ty => .{ .ref, .try_ptr },
         .ref_const => .{ .ref_const, .try_ptr },
         else => .{ .none, .@"try" },
@@ -6210,7 +6210,7 @@ fn tryExpr(
         // This is a decl literal form, even though we don't propagate a result type through `try`.
         var buf: [1]Ast.Node.Index = undefined;
         if (astgen.tree.fullCall(&buf, operand_node)) |full_call| {
-            const res_ty: Zir.Inst.Ref = try ri.rl.resultType(parent_gz, operand_node) orelse .none;
+            const res_ty: Gir.Inst.Ref = try ri.rl.resultType(parent_gz, operand_node) orelse .none;
             break :operand try callExpr(parent_gz, scope, operand_ri, res_ty, operand_node, full_call);
         }
 
@@ -6225,8 +6225,8 @@ fn tryExpr(
     defer else_scope.unstack();
 
     const err_tag = switch (ri.rl) {
-        .ref, .ref_const, .ref_coerced_ty => Zir.Inst.Tag.err_union_code_ptr,
-        else => Zir.Inst.Tag.err_union_code,
+        .ref, .ref_const, .ref_coerced_ty => Gir.Inst.Tag.err_union_code_ptr,
+        else => Gir.Inst.Tag.err_union_code,
     };
     const err_code = try else_scope.addUnNode(err_tag, operand, node);
     try genDefers(&else_scope, &fn_block.base, scope, .normal_and_error);
@@ -6242,15 +6242,15 @@ fn tryExpr(
 }
 
 fn orelseCatchExpr(
-    parent_gz: *GenZir,
+    parent_gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-    cond_op: Zir.Inst.Tag,
-    unwrap_op: Zir.Inst.Tag,
-    unwrap_code_op: Zir.Inst.Tag,
+    cond_op: Gir.Inst.Tag,
+    unwrap_op: Gir.Inst.Tag,
+    unwrap_code_op: Gir.Inst.Tag,
     payload_token: ?Ast.TokenIndex,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = parent_gz.astgen;
     const tree = astgen.tree;
 
@@ -6327,7 +6327,7 @@ fn orelseCatchExpr(
 
         err_val_scope = .{
             .parent = &else_scope.base,
-            .gen_zir = &else_scope,
+            .gen_gir = &else_scope,
             .name = err_name,
             .inst = try else_scope.addUnNode(unwrap_code_op, operand, node),
             .token_src = payload,
@@ -6389,11 +6389,11 @@ fn tokenIdentEql(astgen: *AstGen, token1: Ast.TokenIndex, token2: Ast.TokenIndex
 }
 
 fn fieldAccess(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     switch (ri.rl) {
         .ref, .ref_coerced_ty => return addFieldAccess(.field_ptr, gz, scope, .{ .rl = .ref }, node),
         .ref_const => return addFieldAccess(.field_ptr, gz, scope, .{ .rl = .ref_const }, node),
@@ -6405,12 +6405,12 @@ fn fieldAccess(
 }
 
 fn addFieldAccess(
-    tag: Zir.Inst.Tag,
-    gz: *GenZir,
+    tag: Gir.Inst.Tag,
+    gz: *GenGir,
     scope: *Scope,
     lhs_ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -6421,18 +6421,18 @@ fn addFieldAccess(
     const cursor = maybeAdvanceSourceCursorToMainToken(gz, node);
     try emitDbgStmt(gz, cursor);
 
-    return gz.addPlNode(tag, node, Zir.Inst.Field{
+    return gz.addPlNode(tag, node, Gir.Inst.Field{
         .lhs = lhs,
         .field_name_start = str_index,
     });
 }
 
 fn arrayAccess(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const tree = gz.astgen.tree;
     switch (ri.rl) {
         .ref, .ref_coerced_ty => {
@@ -6444,7 +6444,7 @@ fn arrayAccess(
             const rhs = try expr(gz, scope, .{ .rl = .{ .coerced_ty = .usize_type } }, rhs_node);
             try emitDbgStmt(gz, cursor);
 
-            return gz.addPlNode(.elem_ptr_node, node, Zir.Inst.Bin{ .lhs = lhs, .rhs = rhs });
+            return gz.addPlNode(.elem_ptr_node, node, Gir.Inst.Bin{ .lhs = lhs, .rhs = rhs });
         },
         .ref_const => {
             const lhs_node, const rhs_node = tree.nodeData(node).node_and_node;
@@ -6455,7 +6455,7 @@ fn arrayAccess(
             const rhs = try expr(gz, scope, .{ .rl = .{ .coerced_ty = .usize_type } }, rhs_node);
             try emitDbgStmt(gz, cursor);
 
-            return gz.addPlNode(.elem_ptr_node, node, Zir.Inst.Bin{ .lhs = lhs, .rhs = rhs });
+            return gz.addPlNode(.elem_ptr_node, node, Gir.Inst.Bin{ .lhs = lhs, .rhs = rhs });
         },
         else => {
             const lhs_node, const rhs_node = tree.nodeData(node).node_and_node;
@@ -6466,18 +6466,18 @@ fn arrayAccess(
             const rhs = try expr(gz, scope, .{ .rl = .{ .coerced_ty = .usize_type } }, rhs_node);
             try emitDbgStmt(gz, cursor);
 
-            return rvalue(gz, ri, try gz.addPlNode(.elem_ptr_load, node, Zir.Inst.Bin{ .lhs = lhs, .rhs = rhs }), node);
+            return rvalue(gz, ri, try gz.addPlNode(.elem_ptr_load, node, Gir.Inst.Bin{ .lhs = lhs, .rhs = rhs }), node);
         },
     }
 }
 
 fn simpleBinOp(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-    op_inst_tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    op_inst_tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -6503,17 +6503,17 @@ fn simpleBinOp(
         },
         else => {},
     }
-    const result = try gz.addPlNode(op_inst_tag, node, Zir.Inst.Bin{ .lhs = lhs, .rhs = rhs });
+    const result = try gz.addPlNode(op_inst_tag, node, Gir.Inst.Bin{ .lhs = lhs, .rhs = rhs });
     return rvalue(gz, ri, result, node);
 }
 
 fn simpleStrTok(
-    gz: *GenZir,
+    gz: *GenGir,
     ri: ResultInfo,
     ident_token: Ast.TokenIndex,
     node: Ast.Node.Index,
-    op_inst_tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    op_inst_tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const str_index = try astgen.identAsString(ident_token);
     const result = try gz.addStrTok(op_inst_tag, str_index, ident_token);
@@ -6521,18 +6521,18 @@ fn simpleStrTok(
 }
 
 fn boolBinOp(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-    zir_tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    gir_tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
     const lhs_node, const rhs_node = tree.nodeData(node).node_and_node;
     const lhs = try expr(gz, scope, coerced_bool_ri, lhs_node);
-    const bool_br = (try gz.addPlNodePayloadIndex(zir_tag, node, undefined)).toIndex().?;
+    const bool_br = (try gz.addPlNodePayloadIndex(gir_tag, node, undefined)).toIndex().?;
 
     var rhs_scope = gz.makeSubBlock(scope);
     defer rhs_scope.unstack();
@@ -6548,9 +6548,9 @@ fn boolBinOp(
 
 /// The scope of a by-value capture (`if (x) |v|`): a scope-exit drop of the captured payload follows it.
 fn captureDropScope(
-    gz: *GenZir,
+    gz: *GenGir,
     capture_scope: *Scope,
-    payload_inst: Zir.Inst.Ref,
+    payload_inst: Gir.Inst.Ref,
     payload_is_ref: bool,
     node: Ast.Node.Index,
 ) InnerError!*Scope {
@@ -6559,12 +6559,12 @@ fn captureDropScope(
 }
 
 fn ifExpr(
-    parent_gz: *GenZir,
+    parent_gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     if_full: Ast.full.If,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = parent_gz.astgen;
     const tree = astgen.tree;
 
@@ -6595,13 +6595,13 @@ fn ifExpr(
 
     try emitDbgNode(parent_gz, if_full.ast.cond_expr);
     const cond: struct {
-        inst: Zir.Inst.Ref,
-        bool_bit: Zir.Inst.Ref,
+        inst: Gir.Inst.Ref,
+        bool_bit: Gir.Inst.Ref,
     } = c: {
         if (if_full.error_token) |_| {
             const cond_ri: ResultInfo = .{ .rl = if (payload_is_ref) .ref else .none, .ctx = .error_handling_expr };
             const err_union = try expr(&block_scope, &block_scope.base, cond_ri, if_full.ast.cond_expr);
-            const tag: Zir.Inst.Tag = if (payload_is_ref) .is_non_err_ptr else .is_non_err;
+            const tag: Gir.Inst.Tag = if (payload_is_ref) .is_non_err_ptr else .is_non_err;
             break :c .{
                 .inst = err_union,
                 .bool_bit = try block_scope.addUnNode(tag, err_union, if_full.ast.cond_expr),
@@ -6609,7 +6609,7 @@ fn ifExpr(
         } else if (if_full.payload_token) |_| {
             const cond_ri: ResultInfo = .{ .rl = if (payload_is_ref) .ref else .none };
             const optional = try expr(&block_scope, &block_scope.base, cond_ri, if_full.ast.cond_expr);
-            const tag: Zir.Inst.Tag = if (payload_is_ref) .is_non_null_ptr else .is_non_null;
+            const tag: Gir.Inst.Tag = if (payload_is_ref) .is_non_null_ptr else .is_non_null;
             break :c .{
                 .inst = optional,
                 .bool_bit = try block_scope.addUnNode(tag, optional, if_full.ast.cond_expr),
@@ -6639,7 +6639,7 @@ fn ifExpr(
     const then_sub_scope = s: {
         if (if_full.error_token != null) {
             if (if_full.payload_token) |payload_token| {
-                const tag: Zir.Inst.Tag = if (payload_is_ref)
+                const tag: Gir.Inst.Tag = if (payload_is_ref)
                     .err_union_payload_unsafe_ptr
                 else
                     .err_union_payload_unsafe;
@@ -6654,7 +6654,7 @@ fn ifExpr(
                 try astgen.detectLocalShadowing(&then_scope.base, ident_name, token_name_index, token_name_str, .capture);
                 payload_val_scope = .{
                     .parent = &then_scope.base,
-                    .gen_zir = &then_scope,
+                    .gen_gir = &then_scope,
                     .name = ident_name,
                     .inst = payload_inst,
                     .token_src = token_name_index,
@@ -6668,7 +6668,7 @@ fn ifExpr(
             }
         } else if (if_full.payload_token) |payload_token| {
             const ident_token = payload_token + @intFromBool(payload_is_ref);
-            const tag: Zir.Inst.Tag = if (payload_is_ref)
+            const tag: Gir.Inst.Tag = if (payload_is_ref)
                 .optional_payload_unsafe_ptr
             else
                 .optional_payload_unsafe;
@@ -6682,7 +6682,7 @@ fn ifExpr(
             try astgen.detectLocalShadowing(&then_scope.base, ident_name, ident_token, ident_bytes, .capture);
             payload_val_scope = .{
                 .parent = &then_scope.base,
-                .gen_zir = &then_scope,
+                .gen_gir = &then_scope,
                 .name = ident_name,
                 .inst = payload_inst,
                 .token_src = ident_token,
@@ -6715,7 +6715,7 @@ fn ifExpr(
     if (if_full.ast.else_expr.unwrap()) |else_node| {
         const sub_scope = s: {
             if (if_full.error_token) |error_token| {
-                const tag: Zir.Inst.Tag = if (payload_is_ref)
+                const tag: Gir.Inst.Tag = if (payload_is_ref)
                     .err_union_code_ptr
                 else
                     .err_union_code;
@@ -6727,7 +6727,7 @@ fn ifExpr(
                 try astgen.detectLocalShadowing(&else_scope.base, ident_name, error_token, error_token_str, .capture);
                 payload_val_scope = .{
                     .parent = &else_scope.base,
-                    .gen_zir = &else_scope,
+                    .gen_gir = &else_scope,
                     .name = ident_name,
                     .inst = payload_inst,
                     .token_src = error_token,
@@ -6782,10 +6782,10 @@ fn ifExpr(
 
 /// Supports `else_scope` stacked on `then_scope`. Unstacks `else_scope` then `then_scope`.
 fn setCondBrPayload(
-    condbr: Zir.Inst.Index,
-    cond: Zir.Inst.Ref,
-    then_scope: *GenZir,
-    else_scope: *GenZir,
+    condbr: Gir.Inst.Index,
+    cond: Gir.Inst.Ref,
+    then_scope: *GenGir,
+    else_scope: *GenGir,
 ) !void {
     defer then_scope.unstack();
     defer else_scope.unstack();
@@ -6796,11 +6796,11 @@ fn setCondBrPayload(
     const else_body_len = astgen.countBodyLenAfterFixups(else_body);
     try astgen.extra.ensureUnusedCapacity(
         astgen.gpa,
-        @typeInfo(Zir.Inst.CondBr).@"struct".field_names.len + then_body_len + else_body_len,
+        @typeInfo(Gir.Inst.CondBr).@"struct".field_names.len + then_body_len + else_body_len,
     );
 
-    const zir_datas = astgen.instructions.items(.data);
-    zir_datas[@backingInt(condbr)].pl_node.payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.CondBr{
+    const gir_datas = astgen.instructions.items(.data);
+    gir_datas[@backingInt(condbr)].pl_node.payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.CondBr{
         .condition = cond,
         .then_body_len = then_body_len,
         .else_body_len = else_body_len,
@@ -6810,13 +6810,13 @@ fn setCondBrPayload(
 }
 
 fn whileExpr(
-    parent_gz: *GenZir,
+    parent_gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     while_full: Ast.full.While,
     is_statement: bool,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = parent_gz.astgen;
     const tree = astgen.tree;
 
@@ -6842,7 +6842,7 @@ fn whileExpr(
     if (parent_gz.is_comptime and is_inline) {
         try astgen.appendErrorTok(while_full.inline_token.?, "redundant inline keyword in comptime scope", .{});
     }
-    const loop_tag: Zir.Inst.Tag = if (is_inline) .block_inline else .loop;
+    const loop_tag: Gir.Inst.Tag = if (is_inline) .block_inline else .loop;
     const loop_block = try parent_gz.makeBlockInst(loop_tag, node);
     try parent_gz.instructions.append(astgen.gpa, loop_block);
 
@@ -6860,13 +6860,13 @@ fn whileExpr(
 
     try emitDbgNode(parent_gz, while_full.ast.cond_expr);
     const cond: struct {
-        inst: Zir.Inst.Ref,
-        bool_bit: Zir.Inst.Ref,
+        inst: Gir.Inst.Ref,
+        bool_bit: Gir.Inst.Ref,
     } = c: {
         if (while_full.error_token) |_| {
             const cond_ri: ResultInfo = .{ .rl = if (payload_is_ref) .ref else .none };
             const err_union = try fullBodyExpr(&cond_scope, &cond_scope.base, cond_ri, while_full.ast.cond_expr, .normal);
-            const tag: Zir.Inst.Tag = if (payload_is_ref) .is_non_err_ptr else .is_non_err;
+            const tag: Gir.Inst.Tag = if (payload_is_ref) .is_non_err_ptr else .is_non_err;
             break :c .{
                 .inst = err_union,
                 .bool_bit = try cond_scope.addUnNode(tag, err_union, while_full.ast.cond_expr),
@@ -6874,7 +6874,7 @@ fn whileExpr(
         } else if (while_full.payload_token) |_| {
             const cond_ri: ResultInfo = .{ .rl = if (payload_is_ref) .ref else .none };
             const optional = try fullBodyExpr(&cond_scope, &cond_scope.base, cond_ri, while_full.ast.cond_expr, .normal);
-            const tag: Zir.Inst.Tag = if (payload_is_ref) .is_non_null_ptr else .is_non_null;
+            const tag: Gir.Inst.Tag = if (payload_is_ref) .is_non_null_ptr else .is_non_null;
             break :c .{
                 .inst = optional,
                 .bool_bit = try cond_scope.addUnNode(tag, optional, while_full.ast.cond_expr),
@@ -6888,9 +6888,9 @@ fn whileExpr(
         }
     };
 
-    const condbr_tag: Zir.Inst.Tag = if (is_inline) .condbr_inline else .condbr;
+    const condbr_tag: Gir.Inst.Tag = if (is_inline) .condbr_inline else .condbr;
     const condbr = try cond_scope.addCondBr(condbr_tag, node);
-    const block_tag: Zir.Inst.Tag = if (is_inline) .block_inline else .block;
+    const block_tag: Gir.Inst.Tag = if (is_inline) .block_inline else .block;
     const cond_block = try loop_scope.makeBlockInst(block_tag, node);
     try cond_scope.setBlockBody(cond_block);
     // cond_scope unstacked now, can add new instructions to loop_scope
@@ -6899,17 +6899,17 @@ fn whileExpr(
     // make scope now but don't stack on parent_gz until loop_scope
     // gets unstacked after cont_expr is emitted and added below
     var then_scope = parent_gz.makeSubBlock(&cond_scope.base);
-    then_scope.instructions_top = GenZir.unstacked_top;
+    then_scope.instructions_top = GenGir.unstacked_top;
     defer then_scope.unstack();
 
-    var dbg_var_name: Zir.NullTerminatedString = .empty;
-    var dbg_var_inst: Zir.Inst.Ref = undefined;
-    var opt_payload_inst: Zir.Inst.OptionalIndex = .none;
+    var dbg_var_name: Gir.NullTerminatedString = .empty;
+    var dbg_var_inst: Gir.Inst.Ref = undefined;
+    var opt_payload_inst: Gir.Inst.OptionalIndex = .none;
     var payload_val_scope: Scope.LocalVal = undefined;
     const then_sub_scope = s: {
         if (while_full.error_token != null) {
             if (while_full.payload_token) |payload_token| {
-                const tag: Zir.Inst.Tag = if (payload_is_ref)
+                const tag: Gir.Inst.Tag = if (payload_is_ref)
                     .err_union_payload_unsafe_ptr
                 else
                     .err_union_payload_unsafe;
@@ -6926,7 +6926,7 @@ fn whileExpr(
                 try astgen.detectLocalShadowing(&then_scope.base, ident_name, ident_token, ident_bytes, .capture);
                 payload_val_scope = .{
                     .parent = &then_scope.base,
-                    .gen_zir = &then_scope,
+                    .gen_gir = &then_scope,
                     .name = ident_name,
                     .inst = payload_inst.toRef(),
                     .token_src = ident_token,
@@ -6940,7 +6940,7 @@ fn whileExpr(
                 break :s &then_scope.base;
             }
         } else if (while_full.payload_token) |payload_token| {
-            const tag: Zir.Inst.Tag = if (payload_is_ref)
+            const tag: Gir.Inst.Tag = if (payload_is_ref)
                 .optional_payload_unsafe_ptr
             else
                 .optional_payload_unsafe;
@@ -6957,7 +6957,7 @@ fn whileExpr(
             try astgen.detectLocalShadowing(&then_scope.base, ident_name, ident_token, ident_bytes, .capture);
             payload_val_scope = .{
                 .parent = &then_scope.base,
-                .gen_zir = &then_scope,
+                .gen_gir = &then_scope,
                 .name = ident_name,
                 .inst = payload_inst.toRef(),
                 .token_src = ident_token,
@@ -6972,11 +6972,11 @@ fn whileExpr(
     };
 
     var continue_scope = parent_gz.makeSubBlock(then_sub_scope);
-    continue_scope.instructions_top = GenZir.unstacked_top;
+    continue_scope.instructions_top = GenGir.unstacked_top;
     defer continue_scope.unstack();
     const continue_block = try then_scope.makeBlockInst(block_tag, node);
 
-    const repeat_tag: Zir.Inst.Tag = if (is_inline) .repeat_inline else .repeat;
+    const repeat_tag: Gir.Inst.Tag = if (is_inline) .repeat_inline else .repeat;
     _ = try loop_scope.addNode(repeat_tag, node);
 
     try loop_scope.setBlockBody(loop_block);
@@ -7017,7 +7017,7 @@ fn whileExpr(
         _ = try addEnsureResult(&continue_scope, unused_result, then_node);
     }
     try checkUsed(parent_gz, &then_scope.base, while_body_sub_scope);
-    const break_tag: Zir.Inst.Tag = if (is_inline) .break_inline else .@"break";
+    const break_tag: Gir.Inst.Tag = if (is_inline) .break_inline else .@"break";
     if (!continue_scope.endsWithNoReturn()) {
         astgen.advanceSourceCursor(tree.tokenStart(tree.lastToken(then_node)));
         try emitDbgStmt(parent_gz, .{ astgen.source_line - parent_gz.decl_line, astgen.source_column });
@@ -7050,7 +7050,7 @@ fn whileExpr(
     if (while_full.ast.else_expr.unwrap()) |else_node| {
         const sub_scope = s: {
             if (while_full.error_token) |error_token| {
-                const tag: Zir.Inst.Tag = if (payload_is_ref)
+                const tag: Gir.Inst.Tag = if (payload_is_ref)
                     .err_union_code_ptr
                 else
                     .err_union_code;
@@ -7062,7 +7062,7 @@ fn whileExpr(
                 try astgen.detectLocalShadowing(&else_scope.base, ident_name, error_token, ident_bytes, .capture);
                 payload_val_scope = .{
                     .parent = &else_scope.base,
-                    .gen_zir = &else_scope,
+                    .gen_gir = &else_scope,
                     .name = ident_name,
                     .inst = else_payload_inst,
                     .token_src = error_token,
@@ -7117,13 +7117,13 @@ fn whileExpr(
 }
 
 fn forExpr(
-    parent_gz: *GenZir,
+    parent_gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     for_full: Ast.full.For,
     is_statement: bool,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = parent_gz.astgen;
 
     if (for_full.label_token) |label_token| {
@@ -7155,18 +7155,18 @@ fn forExpr(
     // pointer that can be used with elem_ptr and similar instructions.
     // Special value `none` means that this is a counter and its start value is
     // zero, indicating that the main index counter can be used directly.
-    const indexables = try gpa.alloc(Zir.Inst.Ref, for_full.ast.inputs.len);
+    const indexables = try gpa.alloc(Gir.Inst.Ref, for_full.ast.inputs.len);
     defer gpa.free(indexables);
     // elements of this array can be `none`, indicating no length check.
-    const lens = try gpa.alloc([2]Zir.Inst.Ref, for_full.ast.inputs.len);
+    const lens = try gpa.alloc([2]Gir.Inst.Ref, for_full.ast.inputs.len);
     defer gpa.free(lens);
 
     // We will use a single zero-based counter no matter how many indexables there are.
     const index_ptr = blk: {
-        const alloc_tag: Zir.Inst.Tag = if (is_inline) .alloc_comptime_mut else .alloc;
+        const alloc_tag: Gir.Inst.Tag = if (is_inline) .alloc_comptime_mut else .alloc;
         const index_ptr = try parent_gz.addUnNode(alloc_tag, .usize_type, node);
         // initialize to zero
-        _ = try parent_gz.addPlNode(.store_node, node, Zir.Inst.Bin{
+        _ = try parent_gz.addPlNode(.store_node, node, Gir.Inst.Bin{
             .lhs = index_ptr,
             .rhs = .zero_usize,
         });
@@ -7235,20 +7235,20 @@ fn forExpr(
         return astgen.failNode(node, "unbounded for loop", .{});
     }
 
-    // We use a dedicated ZIR instruction to assert the lengths to assist with
-    // nicer error reporting as well as fewer ZIR bytes emitted.
-    const len: Zir.Inst.Ref = len: {
-        const all_lens = @as([*]Zir.Inst.Ref, @ptrCast(lens))[0 .. lens.len * 2];
+    // We use a dedicated GIR instruction to assert the lengths to assist with
+    // nicer error reporting as well as fewer GIR bytes emitted.
+    const len: Gir.Inst.Ref = len: {
+        const all_lens = @as([*]Gir.Inst.Ref, @ptrCast(lens))[0 .. lens.len * 2];
         const lens_len: u32 = @intCast(all_lens.len);
-        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.MultiOp).@"struct".field_names.len + lens_len);
-        const len = try parent_gz.addPlNode(.for_len, node, Zir.Inst.MultiOp{
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.MultiOp).@"struct".field_names.len + lens_len);
+        const len = try parent_gz.addPlNode(.for_len, node, Gir.Inst.MultiOp{
             .operands_len = lens_len,
         });
         appendRefsAssumeCapacity(astgen, all_lens);
         break :len len;
     };
 
-    const loop_tag: Zir.Inst.Tag = if (is_inline) .block_inline else .loop;
+    const loop_tag: Gir.Inst.Tag = if (is_inline) .block_inline else .loop;
     const loop_block = try parent_gz.makeBlockInst(loop_tag, node);
     try parent_gz.instructions.append(gpa, loop_block);
 
@@ -7266,14 +7266,14 @@ fn forExpr(
     defer cond_scope.unstack();
 
     // Check the condition.
-    const cond = try cond_scope.addPlNode(.cmp_lt, node, Zir.Inst.Bin{
+    const cond = try cond_scope.addPlNode(.cmp_lt, node, Gir.Inst.Bin{
         .lhs = index,
         .rhs = len,
     });
 
-    const condbr_tag: Zir.Inst.Tag = if (is_inline) .condbr_inline else .condbr;
+    const condbr_tag: Gir.Inst.Tag = if (is_inline) .condbr_inline else .condbr;
     const condbr = try cond_scope.addCondBr(condbr_tag, node);
-    const block_tag: Zir.Inst.Tag = if (is_inline) .block_inline else .block;
+    const block_tag: Gir.Inst.Tag = if (is_inline) .block_inline else .block;
     const cond_block = try loop_scope.makeBlockInst(block_tag, node);
     try cond_scope.setBlockBody(cond_block);
 
@@ -7319,15 +7319,15 @@ fn forExpr(
                 // For counters, we add the index variable to the start value; for
                 // indexables, we use it as an element index. This is so similar
                 // that they can share the same code paths, branching only on the
-                // ZIR tag.
+                // GIR tag.
                 const switch_cond = (@as(u2, @intFromBool(capture_is_ref)) << 1) | @intFromBool(is_counter);
-                const tag: Zir.Inst.Tag = switch (switch_cond) {
+                const tag: Gir.Inst.Tag = switch (switch_cond) {
                     0b00 => .elem_val,
                     0b01 => .add,
                     0b10 => .elem_ptr,
                     0b11 => unreachable, // compile error emitted already
                 };
-                break :inst try then_scope.addPlNode(tag, input, Zir.Inst.Bin{
+                break :inst try then_scope.addPlNode(tag, input, Gir.Inst.Bin{
                     .lhs = indexable_ref,
                     .rhs = index,
                 });
@@ -7335,7 +7335,7 @@ fn forExpr(
 
             capture_scope.* = .{
                 .parent = capture_sub_scope,
-                .gen_zir = &then_scope,
+                .gen_gir = &then_scope,
                 .name = name_str_index,
                 .inst = capture_inst,
                 .token_src = ident_tok,
@@ -7365,7 +7365,7 @@ fn forExpr(
         } },
     });
 
-    const break_tag: Zir.Inst.Tag = if (is_inline) .break_inline else .@"break";
+    const break_tag: Gir.Inst.Tag = if (is_inline) .break_inline else .@"break";
     if (!then_scope.is_comptime) {
         _ = try then_scope.addRestoreErrRetIndex(.{ .block = cond_block }, .always, then_node);
     }
@@ -7410,16 +7410,16 @@ fn forExpr(
         try loop_scope.instructions.appendSlice(gpa, &.{ index.toIndex().?, cond_block });
 
         // Increment the index variable.
-        const index_plus_one = try loop_scope.addPlNode(.add_unsafe, node, Zir.Inst.Bin{
+        const index_plus_one = try loop_scope.addPlNode(.add_unsafe, node, Gir.Inst.Bin{
             .lhs = index,
             .rhs = .one_usize,
         });
-        _ = try loop_scope.addPlNode(.store_node, node, Zir.Inst.Bin{
+        _ = try loop_scope.addPlNode(.store_node, node, Gir.Inst.Bin{
             .lhs = index_ptr,
             .rhs = index_plus_one,
         });
 
-        const repeat_tag: Zir.Inst.Tag = if (is_inline) .repeat_inline else .repeat;
+        const repeat_tag: Gir.Inst.Tag = if (is_inline) .repeat_inline else .repeat;
         _ = try loop_scope.addNode(repeat_tag, node);
 
         try loop_scope.setBlockBody(loop_block);
@@ -7459,20 +7459,20 @@ const SwitchNonErr = union(enum) {
     /// Exists to avoid a rather complex special case of `switch_block_err_union`.
     peer_break_target: struct {
         /// Refers to the enclosing block of the entire switch-on-err expression.
-        block_inst: Zir.Inst.Index,
+        block_inst: Gir.Inst.Index,
         /// Belongs to `block_inst`.
         block_ri: ResultInfo,
     },
 };
 
 fn switchExpr(
-    parent_gz: *GenZir,
+    parent_gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     switch_full: Ast.full.Switch,
     non_err: SwitchNonErr,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = parent_gz.astgen;
     const gpa = astgen.gpa;
     const tree = astgen.tree;
@@ -7535,7 +7535,7 @@ fn switchExpr(
         try astgen.checkLabelRedefinition(scope, label_token);
     }
 
-    const err_capture_name: Zir.NullTerminatedString = if (needs_non_err_handling) blk: {
+    const err_capture_name: Gir.NullTerminatedString = if (needs_non_err_handling) blk: {
         const err_str = tree.tokenSlice(err_token);
         if (mem.eql(u8, err_str, "_")) {
             // This is fatal because we already know we're switching on the captured error.
@@ -7709,12 +7709,12 @@ fn switchExpr(
 
     var non_err_prong_body_start: u32 = undefined;
     var else_prong_body_start: u32 = undefined;
-    var non_err_info: Zir.Inst.SwitchBlock.ProngInfo.NonErr = undefined;
-    var else_info: Zir.Inst.SwitchBlock.ProngInfo.Else = undefined;
+    var non_err_info: Gir.Inst.SwitchBlock.ProngInfo.NonErr = undefined;
+    var else_info: Gir.Inst.SwitchBlock.ProngInfo.Else = undefined;
 
     var block_scope = parent_gz.makeSubBlock(scope);
     // block_scope not used for collecting instructions
-    block_scope.instructions_top = GenZir.unstacked_top;
+    block_scope.instructions_top = GenGir.unstacked_top;
 
     const operand_ri: ResultInfo = .{
         .rl = loc: {
@@ -7729,7 +7729,7 @@ fn switchExpr(
     astgen.advanceSourceCursorToNode(operand_node);
     const operand_lc: LineColumn = .{ astgen.source_line - parent_gz.decl_line, astgen.source_column };
 
-    const raw_operand: Zir.Inst.Ref = if (needs_non_err_handling)
+    const raw_operand: Gir.Inst.Ref = if (needs_non_err_handling)
         try reachableExpr(parent_gz, scope, operand_ri, operand_node, switch_node)
     else
         try expr(parent_gz, scope, operand_ri, operand_node);
@@ -7737,7 +7737,7 @@ fn switchExpr(
     // Sema expects a dbg_stmt immediately before any kind of switch_block inst.
     try emitDbgStmtForceCurrentIndex(parent_gz, operand_lc);
     // This gets added to the parent block later, after the item expressions.
-    const switch_tag: Zir.Inst.Tag = switch (non_err) {
+    const switch_tag: Gir.Inst.Tag = switch (non_err) {
         .none, .peer_break_target => if (any_payload_is_ref) .switch_block_ref else .switch_block,
         .@"if", .@"catch" => .switch_block_err_union,
     };
@@ -7803,7 +7803,7 @@ fn switchExpr(
     // - We can't know whether there are any `continue`s before analyzing all
     //   prong bodies. At that point we already need a result location. We do
     //   know whether there even *could* be any though by looking for a label.
-    // - Sema wants a result location in `zirSwitchContinue`. If that's the
+    // - Sema wants a result location in `girSwitchContinue`. If that's the
     //   switch inst itself, there's no need to look at the switch inst data.
     // Some conclusions:
     // - We should use the switch inst as the continue result location if needed.
@@ -7855,9 +7855,9 @@ fn switchExpr(
         break :inst .{ try astgen.appendPlaceholder(), true };
     };
 
-    var prong_body_extra_insts_buf: [3]Zir.Inst.Index = undefined;
-    const prong_body_extra_insts: []const Zir.Inst.Index = extra_insts: {
-        var extra_insts: std.ArrayList(Zir.Inst.Index) = .initBuffer(&prong_body_extra_insts_buf);
+    var prong_body_extra_insts_buf: [3]Gir.Inst.Index = undefined;
+    const prong_body_extra_insts: []const Gir.Inst.Index = extra_insts: {
+        var extra_insts: std.ArrayList(Gir.Inst.Index) = .initBuffer(&prong_body_extra_insts_buf);
         if (switch_block_inst_is_occupied) extra_insts.appendAssumeCapacity(switch_block);
         if (payload_capture_inst_is_placeholder) extra_insts.appendAssumeCapacity(payload_capture_inst);
         if (tag_capture_inst_is_placeholder) extra_insts.appendAssumeCapacity(tag_capture_inst);
@@ -7871,7 +7871,7 @@ fn switchExpr(
 
     // We re-use this same scope for all case items and contents.
     var scratch_scope = parent_gz.makeSubBlock(&block_scope.base);
-    scratch_scope.instructions_top = GenZir.unstacked_top;
+    scratch_scope.instructions_top = GenGir.unstacked_top;
 
     // We have to take care of the non-error body first if there is one.
     non_err_body: {
@@ -7883,7 +7883,7 @@ fn switchExpr(
         // It's always ok to use the switch block inst to refer to the error union
         // payload as the actual switch statement isn't even in scope yet.
         const non_err_payload_inst = switch_block;
-        var non_err_capture: Zir.Inst.SwitchBlock.ProngInfo.Capture = .none;
+        var non_err_capture: Gir.Inst.SwitchBlock.ProngInfo.Capture = .none;
 
         switch (non_err) {
             .none, .peer_break_target => unreachable,
@@ -7925,7 +7925,7 @@ fn switchExpr(
                         try astgen.detectLocalShadowing(&scratch_scope.base, ident_name, ident_token, ident_name_str, .capture);
                         payload_val_scope = .{
                             .parent = &scratch_scope.base,
-                            .gen_zir = &scratch_scope,
+                            .gen_gir = &scratch_scope,
                             .name = ident_name,
                             .inst = non_err_payload_inst.toRef(),
                             .token_src = ident_token,
@@ -7992,7 +7992,7 @@ fn switchExpr(
                 // manually to save space since they are very commonly used as
                 // switch case items.
                 const body_start: u32 = @intCast(payloads.items.len);
-                const item_info: Zir.Inst.SwitchBlock.ItemInfo = blk: switch (tree.nodeTag(item)) {
+                const item_info: Gir.Inst.SwitchBlock.ItemInfo = blk: switch (tree.nodeTag(item)) {
                     .enum_literal => {
                         const str_index = try astgen.identAsString(tree.nodeMainToken(item));
                         break :blk .wrap(.{ .enum_literal = str_index });
@@ -8047,16 +8047,16 @@ fn switchExpr(
 
         // Capture and prong body
 
-        var dbg_var_payload_name: Zir.NullTerminatedString = .empty;
-        var dbg_var_payload_inst: Zir.Inst.Ref = undefined;
-        var dbg_var_tag_name: Zir.NullTerminatedString = .empty;
-        var dbg_var_tag_inst: Zir.Inst.Ref = undefined;
+        var dbg_var_payload_name: Gir.NullTerminatedString = .empty;
+        var dbg_var_payload_inst: Gir.Inst.Ref = undefined;
+        var dbg_var_tag_name: Gir.NullTerminatedString = .empty;
+        var dbg_var_tag_inst: Gir.Inst.Ref = undefined;
         var has_tag_capture = false;
         var err_capture_scope: Scope.LocalVal = undefined;
         var payload_capture_scope: Scope.LocalVal = undefined;
         var tag_capture_scope: Scope.LocalVal = undefined;
 
-        var capture: Zir.Inst.SwitchBlock.ProngInfo.Capture = .none;
+        var capture: Gir.Inst.SwitchBlock.ProngInfo.Capture = .none;
 
         // Check all captures and make them available to the prong body.
         // Potential captures are:
@@ -8067,7 +8067,7 @@ fn switchExpr(
                 // We want to have the captured error we're switching on in scope!
                 err_capture_scope = .{
                     .parent = &scratch_scope.base,
-                    .gen_zir = &scratch_scope,
+                    .gen_gir = &scratch_scope,
                     .name = err_capture_name,
                     .inst = switch_operand,
                     .token_src = err_token,
@@ -8096,7 +8096,7 @@ fn switchExpr(
                 try astgen.detectLocalShadowing(switch_scope, capture_name, ident, ident_slice, .capture);
                 payload_capture_scope = .{
                     .parent = switch_scope,
-                    .gen_zir = &scratch_scope,
+                    .gen_gir = &scratch_scope,
                     .name = capture_name,
                     .inst = payload_capture_inst.toRef(),
                     .token_src = ident,
@@ -8135,7 +8135,7 @@ fn switchExpr(
 
             tag_capture_scope = .{
                 .parent = payload_sub_scope,
-                .gen_zir = &scratch_scope,
+                .gen_gir = &scratch_scope,
                 .name = tag_name,
                 .inst = tag_capture_inst.toRef(),
                 .token_src = tag_token,
@@ -8246,7 +8246,7 @@ fn switchExpr(
                 break :comptime_unreach tree.nodeTag(comptime_node) == .unreachable_literal;
             };
 
-            const prong_info: Zir.Inst.SwitchBlock.ProngInfo = .{
+            const prong_info: Gir.Inst.SwitchBlock.ProngInfo = .{
                 .body_len = @intCast(body_len),
                 .capture = capture,
                 .is_inline = case.inline_token != null,
@@ -8281,9 +8281,9 @@ fn switchExpr(
 
     // We've collected all of the data we need! Now we just have to finalize it
     // by copying our bodies from `payloads` to `extra`, this time in the order
-    // expected by ZIR consumers.
+    // expected by GIR consumers.
 
-    try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.SwitchBlock).@"struct".field_names.len +
+    try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.SwitchBlock).@"struct".field_names.len +
         @intFromBool(multi_cases_len > 0) + // multi_cases_len
         @intFromBool(payload_capture_inst_is_placeholder) + // payload_capture_placeholder
         @intFromBool(tag_capture_inst_is_placeholder) + // tag_capture_placeholder
@@ -8293,7 +8293,7 @@ fn switchExpr(
         payloads.items.len - body_table_end); // item infos and bodies
 
     // singular pieces of data
-    const zir_payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.SwitchBlock{
+    const gir_payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.SwitchBlock{
         .raw_operand = raw_operand,
         .bits = .{
             .has_multi_cases = multi_cases_len > 0,
@@ -8307,7 +8307,7 @@ fn switchExpr(
             .scalar_cases_len = @intCast(scalar_cases_len),
         },
     });
-    astgen.instructions.items(.data)[@backingInt(switch_block)].pl_node.payload_index = zir_payload_index;
+    astgen.instructions.items(.data)[@backingInt(switch_block)].pl_node.payload_index = gir_payload_index;
 
     if (multi_cases_len > 0) astgen.extra.appendAssumeCapacity(multi_cases_len);
     if (payload_capture_inst_is_placeholder) astgen.extra.appendAssumeCapacity(@backingInt(payload_capture_inst));
@@ -8334,10 +8334,10 @@ fn switchExpr(
         astgen.extra.appendSliceAssumeCapacity(body);
     }
     for (0..scalar_cases_len) |scalar_i| {
-        const item_info: Zir.Inst.SwitchBlock.ItemInfo = @bitCast(payloads.items[scalar_item_infos_start + scalar_i]);
+        const item_info: Gir.Inst.SwitchBlock.ItemInfo = @bitCast(payloads.items[scalar_item_infos_start + scalar_i]);
         const item_body_start = payloads.items[scalar_body_table + scalar_i];
         const item_body = payloads.items[item_body_start..][0 .. item_info.bodyLen() orelse 0];
-        const prong_info: Zir.Inst.SwitchBlock.ProngInfo = @bitCast(payloads.items[scalar_prong_infos_start + scalar_i]);
+        const prong_info: Gir.Inst.SwitchBlock.ProngInfo = @bitCast(payloads.items[scalar_prong_infos_start + scalar_i]);
         const prong_body_start = item_body_start + item_body.len;
         const prong_body = payloads.items[prong_body_start..][0..prong_info.body_len];
         astgen.extra.appendSliceAssumeCapacity(prong_body);
@@ -8346,7 +8346,7 @@ fn switchExpr(
     var multi_item_i: usize = 0;
     for (0..multi_cases_len) |multi_i| {
         const prong_body_start = payloads.items[multi_prong_body_table + multi_i];
-        const prong_info: Zir.Inst.SwitchBlock.ProngInfo = @bitCast(payloads.items[multi_prong_infos_start + multi_i]);
+        const prong_info: Gir.Inst.SwitchBlock.ProngInfo = @bitCast(payloads.items[multi_prong_infos_start + multi_i]);
         const prong_body = payloads.items[prong_body_start..][0..prong_info.body_len];
         astgen.extra.appendSliceAssumeCapacity(prong_body);
 
@@ -8357,7 +8357,7 @@ fn switchExpr(
         // The table entries and body lens are already in the correct order so we
         // don't have to differentiate between items and ranges here.
         for (0..items_len + 2 * ranges_len) |_| {
-            const item_info: Zir.Inst.SwitchBlock.ItemInfo = @bitCast(payloads.items[multi_items_infos_start + multi_item_i]);
+            const item_info: Gir.Inst.SwitchBlock.ItemInfo = @bitCast(payloads.items[multi_items_infos_start + multi_item_i]);
             if (item_info.bodyLen()) |body_len| {
                 const body_start = payloads.items[multi_item_body_table + multi_item_i];
                 const body = payloads.items[body_start..][0..body_len];
@@ -8378,7 +8378,7 @@ fn switchExpr(
     }
 }
 
-fn ret(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+fn ret(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -8415,7 +8415,7 @@ fn ret(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref
         _ = try gz.addRestoreErrRetIndex(.ret, .always, node);
 
         _ = try gz.addUnNode(.ret_node, .void_value, node);
-        return Zir.Inst.Ref.unreachable_value;
+        return Gir.Inst.Ref.unreachable_value;
     };
 
     if (tree.nodeTag(operand_node) == .error_value) {
@@ -8436,7 +8436,7 @@ fn ret(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref
         .rl = .{ .coerced_ty = astgen.fn_ret_ty },
         .ctx = .@"return",
     };
-    const operand_raw: Zir.Inst.Ref = try nameStratExpr(gz, scope, ri, operand_node, .func) orelse
+    const operand_raw: Gir.Inst.Ref = try nameStratExpr(gz, scope, ri, operand_node, .func) orelse
         try reachableExpr(gz, scope, ri, operand_node, node);
     const operand = if (ri.rl == .ptr) operand_raw else try moveIfBindingIdent(gz, operand_raw, operand_node);
 
@@ -8450,14 +8450,14 @@ fn ret(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref
 
             try emitDbgStmt(gz, ret_lc);
             try gz.addRet(ri, operand, node);
-            return Zir.Inst.Ref.unreachable_value;
+            return Gir.Inst.Ref.unreachable_value;
         },
         .always => {
             // Value is always an error. Emit both error defers and regular defers.
             try genDefers(gz, defer_outer, scope, .normal_and_error);
             try emitDbgStmt(gz, ret_lc);
             try gz.addRet(ri, operand, node);
-            return Zir.Inst.Ref.unreachable_value;
+            return Gir.Inst.Ref.unreachable_value;
         },
         .maybe => {
             if (!anyErrdefers(defer_outer, scope)) {
@@ -8470,7 +8470,7 @@ fn ret(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref
                 _ = try gz.addRestoreErrRetIndex(.ret, .{ .if_non_error = result }, node);
 
                 try gz.addRet(ri, operand, node);
-                return Zir.Inst.Ref.unreachable_value;
+                return Gir.Inst.Ref.unreachable_value;
             }
 
             // Emit conditional branch for generating errdefers.
@@ -8498,7 +8498,7 @@ fn ret(gz: *GenZir, scope: *Scope, node: Ast.Node.Index) InnerError!Zir.Inst.Ref
 
             try setCondBrPayload(condbr, is_non_err, &then_scope, &else_scope);
 
-            return Zir.Inst.Ref.unreachable_value;
+            return Gir.Inst.Ref.unreachable_value;
         },
     }
 }
@@ -8530,12 +8530,12 @@ const ComptimeBlockInfo = struct {
 };
 
 fn identifier(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     ident: Ast.Node.Index,
     force_comptime: ?ComptimeBlockInfo,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -8547,8 +8547,8 @@ fn identifier(
 
     // if not @"" syntax, just use raw token slice
     if (ident_name_raw[0] != '@') {
-        if (primitive_instrs.get(ident_name_raw)) |zir_const_ref| {
-            if (zir_const_ref == .undef) {
+        if (primitive_instrs.get(ident_name_raw)) |gir_const_ref| {
+            if (gir_const_ref == .undef) {
                 const undef_inst = try gz.add(.{
                     .tag = .extended,
                     .data = .{ .extended = .{
@@ -8559,7 +8559,7 @@ fn identifier(
                 });
                 return rvalue(gz, ri, undef_inst, ident);
             }
-            return rvalue(gz, ri, zir_const_ref, ident);
+            return rvalue(gz, ri, gir_const_ref, ident);
         }
 
         int_type: {
@@ -8629,12 +8629,12 @@ fn identifier(
 }
 
 fn localVarRef(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     ident: Ast.Node.Index,
     ident_token: Ast.TokenIndex,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const name_str_index = try astgen.identAsString(ident_token);
     var found_already: ?Ast.Node.Index = null; // we have found a decl with the same name already
@@ -8723,7 +8723,7 @@ fn localVarRef(
             }
             continue :find_scope local_ptr.parent.unwrap();
         },
-        .gen_zir => |gen_zir| continue :find_scope gen_zir.parent.unwrap(),
+        .gen_gir => |gen_gir| continue :find_scope gen_gir.parent.unwrap(),
         .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
         .namespace => |ns| {
             if (ns.decls.get(name_str_index)) |i| {
@@ -8749,8 +8749,8 @@ fn localVarRef(
         return astgen.failNode(ident, "use of undeclared identifier '{s}'", .{ident_name});
     }
 
-    // Decl references happen by name rather than ZIR index so that when unrelated
-    // decls are modified, ZIR code containing references to them can be unmodified.
+    // Decl references happen by name rather than GIR index so that when unrelated
+    // decls are modified, GIR code containing references to them can be unmodified.
 
     if (found_namespaces_out > 0 and found_needs_tunnel) {
         switch (ri.rl) {
@@ -8785,29 +8785,29 @@ fn localVarRef(
     }
 }
 
-/// Access a ZIR instruction through closure. May tunnel through arbitrarily
+/// Access a GIR instruction through closure. May tunnel through arbitrarily
 /// many namespaces, adding closure captures as required.
 /// Returns the index of the `closure_get` instruction added to `gz`.
 fn tunnelThroughClosure(
-    gz: *GenZir,
+    gz: *GenGir,
     /// The node which references the value to be captured.
     inner_ref_node: Ast.Node.Index,
     /// The number of namespaces being tunnelled through. At least 1.
     num_tunnels: u32,
     /// The value being captured.
     value: union(enum) {
-        ref: Zir.Inst.Ref,
-        ref_load: Zir.Inst.Ref,
-        decl_val: Zir.NullTerminatedString,
-        decl_ref: Zir.NullTerminatedString,
+        ref: Gir.Inst.Ref,
+        ref_load: Gir.Inst.Ref,
+        decl_val: Gir.NullTerminatedString,
+        decl_ref: Gir.NullTerminatedString,
     },
     /// The location of the value's declaration.
     decl_src: union(enum) {
         token: Ast.TokenIndex,
         node: Ast.Node.Index,
     },
-    name_str_index: Zir.NullTerminatedString,
-) !Zir.Inst.Ref {
+    name_str_index: Gir.NullTerminatedString,
+) !Gir.Inst.Ref {
     switch (value) {
         .ref => |v| if (v.toIndex() == null) return v, // trivial value; do not need tunnel
         .ref_load => |v| assert(v.toIndex() != null), // there are no constant pointer refs
@@ -8842,7 +8842,7 @@ fn tunnelThroughClosure(
 
     // Now that we know the scopes we're tunneling through, begin adding
     // captures as required, starting with the outermost namespace.
-    const root_capture: Zir.Inst.Capture = .wrap(switch (value) {
+    const root_capture: Gir.Inst.Capture = .wrap(switch (value) {
         .ref => |v| .{ .instruction = v.toIndex().? },
         .ref_load => |v| .{ .instruction_load = v.toIndex().? },
         .decl_val => |str| .{ .decl_val = str },
@@ -8890,10 +8890,10 @@ fn tunnelThroughClosure(
 }
 
 fn stringLiteral(
-    gz: *GenZir,
+    gz: *GenGir,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
     const str_lit_token = tree.nodeMainToken(node);
@@ -8909,10 +8909,10 @@ fn stringLiteral(
 }
 
 fn multilineStringLiteral(
-    gz: *GenZir,
+    gz: *GenGir,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const str = try astgen.strLitNodeAsString(node);
     const result = try gz.add(.{
@@ -8925,7 +8925,7 @@ fn multilineStringLiteral(
     return rvalue(gz, ri, result, node);
 }
 
-fn charLiteral(gz: *GenZir, ri: ResultInfo, node: Ast.Node.Index) InnerError!Zir.Inst.Ref {
+fn charLiteral(gz: *GenGir, ri: ResultInfo, node: Ast.Node.Index) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
     const main_token = tree.nodeMainToken(node);
@@ -8942,13 +8942,13 @@ fn charLiteral(gz: *GenZir, ri: ResultInfo, node: Ast.Node.Index) InnerError!Zir
 
 const Sign = enum { negative, positive };
 
-fn numberLiteral(gz: *GenZir, ri: ResultInfo, node: Ast.Node.Index, source_node: Ast.Node.Index, sign: Sign) InnerError!Zir.Inst.Ref {
+fn numberLiteral(gz: *GenGir, ri: ResultInfo, node: Ast.Node.Index, source_node: Ast.Node.Index, sign: Sign) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
     const num_token = tree.nodeMainToken(node);
     const bytes = tree.tokenSlice(num_token);
 
-    const result: Zir.Inst.Ref = switch (frontend.parseNumberLiteral(bytes)) {
+    const result: Gir.Inst.Ref = switch (frontend.parseNumberLiteral(bytes)) {
         .int => |num| switch (num) {
             0 => if (sign == .positive) .zero else return astgen.failTokNotes(
                 num_token,
@@ -8961,7 +8961,7 @@ fn numberLiteral(gz: *GenZir, ri: ResultInfo, node: Ast.Node.Index, source_node:
             ),
             1 => {
                 // Handle the negation here!
-                const result: Zir.Inst.Ref = switch (sign) {
+                const result: Gir.Inst.Ref = switch (sign) {
                     .positive => .one,
                     .negative => .negative_one,
                 };
@@ -9003,7 +9003,7 @@ fn numberLiteral(gz: *GenZir, ri: ResultInfo, node: Ast.Node.Index, source_node:
             // We need to use 128 bits. Break the float into 4 u32 values so we can
             // put it into the `extra` array.
             const int_bits: u128 = @bitCast(float_number);
-            const result = try gz.addPlNode(.float128, node, Zir.Inst.Float128{
+            const result = try gz.addPlNode(.float128, node, Gir.Inst.Float128{
                 .piece0 = @truncate(int_bits),
                 .piece1 = @truncate(int_bits >> 32),
                 .piece2 = @truncate(int_bits >> 64),
@@ -9055,16 +9055,16 @@ fn failWithNumberError(astgen: *AstGen, err: frontend.number_literal.Error, toke
 }
 
 fn asmExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     full: Ast.full.Asm,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
-    const TagAndTmpl = struct { tag: Zir.Inst.Extended, tmpl: Zir.NullTerminatedString };
+    const TagAndTmpl = struct { tag: Gir.Inst.Extended, tmpl: Gir.NullTerminatedString };
     const tag_and_tmpl: TagAndTmpl = switch (tree.nodeTag(full.ast.template)) {
         .string_literal => .{
             .tag = .@"asm",
@@ -9097,7 +9097,7 @@ fn asmExpr(
     if (full.outputs.len >= 16) {
         return astgen.failNode(full.outputs[16], "too many asm outputs", .{});
     }
-    var outputs_buffer: [15]Zir.Inst.Asm.Output = undefined;
+    var outputs_buffer: [15]Gir.Inst.Asm.Output = undefined;
     const outputs = outputs_buffer[0..full.outputs.len];
 
     var output_type_bits: u32 = 0;
@@ -9136,7 +9136,7 @@ fn asmExpr(
     if (full.inputs.len >= 32) {
         return astgen.failNode(full.inputs[32], "too many asm inputs", .{});
     }
-    var inputs_buffer: [31]Zir.Inst.Asm.Input = undefined;
+    var inputs_buffer: [31]Gir.Inst.Asm.Input = undefined;
     const inputs = inputs_buffer[0..full.inputs.len];
 
     for (full.inputs, 0..) |input_node, i| {
@@ -9152,7 +9152,7 @@ fn asmExpr(
         };
     }
 
-    const clobbers: Zir.Inst.Ref = if (full.ast.clobbers.unwrap()) |clobbers_node|
+    const clobbers: Gir.Inst.Ref = if (full.ast.clobbers.unwrap()) |clobbers_node|
         try comptimeExpr(gz, scope, .{ .rl = .{
             .coerced_ty = try gz.addStdLangValue(clobbers_node, .clobbers),
         } }, clobbers_node, .clobber)
@@ -9173,33 +9173,33 @@ fn asmExpr(
 }
 
 fn as(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     lhs: Ast.Node.Index,
     rhs: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const dest_type = try typeExpr(gz, scope, lhs);
     const result = try reachableExpr(gz, scope, .{ .rl = .{ .ty = dest_type } }, rhs, node);
     return rvalue(gz, ri, result, node);
 }
 
 fn unionInit(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     params: []const Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const union_type = try typeExpr(gz, scope, params[0]);
     const field_name = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, params[1], .union_field_names);
-    const field_type = try gz.addPlNode(.field_type_ref, node, Zir.Inst.FieldTypeRef{
+    const field_type = try gz.addPlNode(.field_type_ref, node, Gir.Inst.FieldTypeRef{
         .container_type = union_type,
         .field_name = field_name,
     });
     const init = try reachableExpr(gz, scope, .{ .rl = .{ .ty = field_type } }, params[2], node);
-    const result = try gz.addPlNode(.union_init, node, Zir.Inst.UnionInit{
+    const result = try gz.addPlNode(.union_init, node, Gir.Inst.UnionInit{
         .union_type = union_type,
         .init = init,
         .field_name = field_name,
@@ -9208,18 +9208,18 @@ fn unionInit(
 }
 
 fn bitCast(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     operand_node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const cursor = maybeAdvanceSourceCursorToMainToken(gz, node);
     const dest_type = try ri.rl.resultTypeForCast(gz, node, "@bitCast");
     const operand = try reachableExpr(gz, scope, .{ .rl = .none }, operand_node, node);
 
     try emitDbgStmt(gz, cursor);
-    const result = try gz.addPlNode(.bitcast, node, Zir.Inst.Bin{
+    const result = try gz.addPlNode(.bitcast, node, Gir.Inst.Bin{
         .lhs = dest_type,
         .rhs = operand,
     });
@@ -9236,16 +9236,16 @@ fn bitCast(
 /// for sequences like `@ptrCast(@alignCast(ptr))` to work correctly despite the
 /// intermediate result type being unknown.
 fn ptrCast(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     root_node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
-    const FlagsInt = @typeInfo(Zir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
-    var flags: Zir.Inst.FullPtrCastFlags = .{};
+    const FlagsInt = @typeInfo(Gir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
+    var flags: Gir.Inst.FullPtrCastFlags = .{};
 
     // Note that all pointer cast builtins have one parameter, so we only need
     // to handle `builtin_call_two`.
@@ -9304,7 +9304,7 @@ fn ptrCast(
                     const field_name = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, args[0], .field_name);
                     const field_ptr = try expr(gz, scope, .{ .rl = .none }, args[1]);
                     try emitDbgStmt(gz, cursor);
-                    const result = try gz.addExtendedPayloadSmall(.field_parent_ptr, flags_int, Zir.Inst.FieldParentPtr{
+                    const result = try gz.addExtendedPayloadSmall(.field_parent_ptr, flags_int, Gir.Inst.FieldParentPtr{
                         .src_node = gz.nodeIndexToRelative(node),
                         .parent_ptr_type = parent_ptr_type,
                         .field_name = field_name,
@@ -9319,13 +9319,13 @@ fn ptrCast(
     const flags_int: FlagsInt = @bitCast(flags);
     assert(flags_int != 0);
 
-    const ptr_only: Zir.Inst.FullPtrCastFlags = .{ .ptr_cast = true };
+    const ptr_only: Gir.Inst.FullPtrCastFlags = .{ .ptr_cast = true };
     if (flags_int == @as(FlagsInt, @bitCast(ptr_only))) {
         // Special case: simpler representation
         return typeCast(gz, scope, ri, root_node, node, .ptr_cast, "@ptrCast");
     }
 
-    const no_result_ty_flags: Zir.Inst.FullPtrCastFlags = .{
+    const no_result_ty_flags: Gir.Inst.FullPtrCastFlags = .{
         .const_cast = true,
         .volatile_cast = true,
     };
@@ -9334,7 +9334,7 @@ fn ptrCast(
         const cursor = maybeAdvanceSourceCursorToMainToken(gz, root_node);
         const operand = try expr(gz, scope, .{ .rl = .none }, node);
         try emitDbgStmt(gz, cursor);
-        const result = try gz.addExtendedPayloadSmall(.ptr_cast_no_dest, flags_int, Zir.Inst.UnNode{
+        const result = try gz.addExtendedPayloadSmall(.ptr_cast_no_dest, flags_int, Gir.Inst.UnNode{
             .node = gz.nodeIndexToRelative(root_node),
             .operand = operand,
         });
@@ -9347,7 +9347,7 @@ fn ptrCast(
     const result_type = try ri.rl.resultTypeForCast(gz, root_node, flags.needResultTypeBuiltinName());
     const operand = try expr(gz, scope, .{ .rl = .none }, node);
     try emitDbgStmt(gz, cursor);
-    const result = try gz.addExtendedPayloadSmall(.ptr_cast_full, flags_int, Zir.Inst.BinNode{
+    const result = try gz.addExtendedPayloadSmall(.ptr_cast_full, flags_int, Gir.Inst.BinNode{
         .node = gz.nodeIndexToRelative(root_node),
         .lhs = result_type,
         .rhs = operand,
@@ -9356,12 +9356,12 @@ fn ptrCast(
 }
 
 fn typeOf(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     args: []const Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     if (args.len < 1) {
         return astgen.failNode(node, "expected at least 1 argument, found 0", .{});
@@ -9385,7 +9385,7 @@ fn typeOf(
         try gz.instructions.append(gpa, typeof_inst);
         return rvalue(gz, ri, typeof_inst.toRef(), node);
     }
-    const payload_size: u32 = @typeInfo(Zir.Inst.TypeOfPeer).@"struct".field_names.len;
+    const payload_size: u32 = @typeInfo(Gir.Inst.TypeOfPeer).@"struct".field_names.len;
     const payload_index = try reserveExtra(astgen, payload_size + args.len);
     const args_index = payload_index + payload_size;
 
@@ -9402,7 +9402,7 @@ fn typeOf(
 
     const body = typeof_scope.instructionsSlice();
     const body_len = astgen.countBodyLenAfterFixups(body);
-    astgen.setExtra(payload_index, Zir.Inst.TypeOfPeer{
+    astgen.setExtra(payload_index, Gir.Inst.TypeOfPeer{
         .body_len = @intCast(body_len),
         .body_index = @intCast(astgen.extra.items.len),
         .src_node = gz.nodeIndexToRelative(node),
@@ -9415,31 +9415,31 @@ fn typeOf(
 }
 
 fn minMax(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     args: []const Ast.Node.Index,
     comptime op: enum { min, max },
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     if (args.len < 2) {
         return astgen.failNode(node, "expected at least 2 arguments, found {}", .{args.len});
     }
     if (args.len == 2) {
-        const tag: Zir.Inst.Tag = switch (op) {
+        const tag: Gir.Inst.Tag = switch (op) {
             .min => .min,
             .max => .max,
         };
         const a = try expr(gz, scope, .{ .rl = .none }, args[0]);
         const b = try expr(gz, scope, .{ .rl = .none }, args[1]);
-        const result = try gz.addPlNode(tag, node, Zir.Inst.Bin{
+        const result = try gz.addPlNode(tag, node, Gir.Inst.Bin{
             .lhs = a,
             .rhs = b,
         });
         return rvalue(gz, ri, result, node);
     }
-    const payload_index = try addExtra(astgen, Zir.Inst.NodeMultiOp{
+    const payload_index = try addExtra(astgen, Gir.Inst.NodeMultiOp{
         .src_node = gz.nodeIndexToRelative(node),
     });
     var extra_index = try reserveExtra(gz.astgen, args.len);
@@ -9448,7 +9448,7 @@ fn minMax(
         astgen.extra.items[extra_index] = @backingInt(arg_ref);
         extra_index += 1;
     }
-    const tag: Zir.Inst.Extended = switch (op) {
+    const tag: Gir.Inst.Extended = switch (op) {
         .min => .min_multi,
         .max => .max_multi,
     };
@@ -9457,14 +9457,14 @@ fn minMax(
 }
 
 fn builtinCall(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     params: []const Ast.Node.Index,
     allow_branch_hint: bool,
-    reify_name_strat: Zir.Inst.NameStrategy,
-) InnerError!Zir.Inst.Ref {
+    reify_name_strat: Gir.Inst.NameStrategy,
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -9501,7 +9501,7 @@ fn builtinCall(
             }
             const hint_ty = try gz.addStdLangValue(node, .branch_hint);
             const hint_val = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = hint_ty } }, params[0], .operand_branchHint);
-            _ = try gz.addExtendedPayload(.branch_hint, Zir.Inst.UnNode{
+            _ = try gz.addExtendedPayload(.branch_hint, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
                 .operand = hint_val,
             });
@@ -9523,7 +9523,7 @@ fn builtinCall(
                 return astgen.failTok(str_lit_token, "import path cannot be empty", .{});
             }
             const res_ty = try ri.rl.resultType(gz, node) orelse .none;
-            const payload_index = try addExtra(gz.astgen, Zir.Inst.Import{
+            const payload_index = try addExtra(gz.astgen, Gir.Inst.Import{
                 .res_ty = res_ty,
                 .path = str.index,
             });
@@ -9541,7 +9541,7 @@ fn builtinCall(
             return rvalue(gz, ri, result, node);
         },
         .compile_log => {
-            const payload_index = try addExtra(gz.astgen, Zir.Inst.NodeMultiOp{
+            const payload_index = try addExtra(gz.astgen, Gir.Inst.NodeMultiOp{
                 .src_node = gz.nodeIndexToRelative(node),
             });
             var extra_index = try reserveExtra(gz.astgen, params.len);
@@ -9556,19 +9556,19 @@ fn builtinCall(
         .field => {
             switch (ri.rl) {
                 .ref, .ref_coerced_ty => {
-                    return gz.addPlNode(.field_ptr_named, node, Zir.Inst.FieldNamed{
+                    return gz.addPlNode(.field_ptr_named, node, Gir.Inst.FieldNamed{
                         .lhs = try expr(gz, scope, .{ .rl = .ref }, params[0]),
                         .field_name = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, params[1], .field_name),
                     });
                 },
                 .ref_const => {
-                    return gz.addPlNode(.field_ptr_named, node, Zir.Inst.FieldNamed{
+                    return gz.addPlNode(.field_ptr_named, node, Gir.Inst.FieldNamed{
                         .lhs = try expr(gz, scope, .{ .rl = .ref_const }, params[0]),
                         .field_name = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, params[1], .field_name),
                     });
                 },
                 else => {
-                    const result = try gz.addPlNode(.field_ptr_named_load, node, Zir.Inst.FieldNamed{
+                    const result = try gz.addPlNode(.field_ptr_named_load, node, Gir.Inst.FieldNamed{
                         .lhs = try expr(gz, scope, .{ .rl = .ref_const }, params[0]),
                         .field_name = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, params[1], .field_name),
                     });
@@ -9579,7 +9579,7 @@ fn builtinCall(
         .FieldType => {
             const ty_inst = try typeExpr(gz, scope, params[0]);
             const name_inst = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, params[1], .field_name);
-            const result = try gz.addPlNode(.field_type_ref, node, Zir.Inst.FieldTypeRef{
+            const result = try gz.addPlNode(.field_type_ref, node, Gir.Inst.FieldTypeRef{
                 .container_type = ty_inst,
                 .field_name = name_inst,
             });
@@ -9599,7 +9599,7 @@ fn builtinCall(
             const exported = try expr(gz, scope, .{ .rl = .none }, params[0]);
             const export_options_ty = try gz.addStdLangValue(node, .export_options);
             const options = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = export_options_ty } }, params[1], .export_options);
-            _ = try gz.addPlNode(.@"export", node, Zir.Inst.Export{
+            _ = try gz.addPlNode(.@"export", node, Gir.Inst.Export{
                 .exported = exported,
                 .options = options,
             });
@@ -9609,7 +9609,7 @@ fn builtinCall(
             const type_inst = try typeExpr(gz, scope, params[0]);
             const extern_options_ty = try gz.addStdLangValue(node, .extern_options);
             const options = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = extern_options_ty } }, params[1], .extern_options);
-            const result = try gz.addExtendedPayload(.builtin_extern, Zir.Inst.BinNode{
+            const result = try gz.addExtendedPayload(.builtin_extern, Gir.Inst.BinNode{
                 .node = gz.nodeIndexToRelative(node),
                 .lhs = type_inst,
                 .rhs = options,
@@ -9619,7 +9619,7 @@ fn builtinCall(
         .set_float_mode => {
             const float_mode_ty = try gz.addStdLangValue(node, .float_mode);
             const order = try expr(gz, scope, .{ .rl = .{ .coerced_ty = float_mode_ty } }, params[0]);
-            _ = try gz.addExtendedPayload(.set_float_mode, Zir.Inst.UnNode{
+            _ = try gz.addExtendedPayload(.set_float_mode, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
                 .operand = order,
             });
@@ -9636,7 +9636,7 @@ fn builtinCall(
 
             const node_start = tree.tokenStart(tree.firstToken(node));
             astgen.advanceSourceCursor(node_start);
-            const result = try gz.addExtendedPayload(.builtin_src, Zir.Inst.Src{
+            const result = try gz.addExtendedPayload(.builtin_src, Gir.Inst.Src{
                 .node = gz.nodeIndexToRelative(node),
                 .line = astgen.source_line,
                 .column = astgen.source_column,
@@ -9703,7 +9703,7 @@ fn builtinCall(
             const operand = try expr(gz, scope, .{ .rl = .{ .coerced_ty = backing_int_ty } }, params[0]);
 
             try emitDbgStmt(gz, cursor);
-            const result = try gz.addPlNode(.from_backing_int, node, Zir.Inst.Bin{
+            const result = try gz.addPlNode(.from_backing_int, node, Gir.Inst.Bin{
                 .lhs = result_ty,
                 .rhs = operand,
             });
@@ -9719,14 +9719,14 @@ fn builtinCall(
         .EnumLiteral => return rvalue(gz, ri, .enum_literal_type, node),
         .Int => {
             const signedness_ty = try gz.addStdLangValue(node, .signedness);
-            const result = try gz.addPlNode(.reify_int, node, Zir.Inst.Bin{
+            const result = try gz.addPlNode(.reify_int, node, Gir.Inst.Bin{
                 .lhs = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = signedness_ty } }, params[0], .int_signedness),
                 .rhs = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .u16_type } }, params[1], .int_bit_width),
             });
             return rvalue(gz, ri, result, node);
         },
         .Tuple => {
-            const result = try gz.addExtendedPayload(.reify_tuple, Zir.Inst.UnNode{
+            const result = try gz.addExtendedPayload(.reify_tuple, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
                 .operand = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_type_type } }, params[0], .tuple_field_types),
             });
@@ -9738,12 +9738,12 @@ fn builtinCall(
             const size = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = ptr_size_ty } }, params[0], .pointer_size);
             const attrs = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = ptr_attrs_ty } }, params[1], .pointer_attrs);
             const elem_ty = try typeExpr(gz, scope, params[2]);
-            const sentinel_ty = try gz.addExtendedPayload(.reify_pointer_sentinel_ty, Zir.Inst.UnNode{
+            const sentinel_ty = try gz.addExtendedPayload(.reify_pointer_sentinel_ty, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(params[2]),
                 .operand = elem_ty,
             });
             const sentinel = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = sentinel_ty } }, params[3], .pointer_sentinel);
-            const result = try gz.addExtendedPayload(.reify_pointer, Zir.Inst.ReifyPointer{
+            const result = try gz.addExtendedPayload(.reify_pointer, Gir.Inst.ReifyPointer{
                 .node = gz.nodeIndexToRelative(node),
                 .size = size,
                 .attrs = attrs,
@@ -9757,13 +9757,13 @@ fn builtinCall(
             const param_types = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_type_type } }, params[0], .fn_param_types);
             const param_attrs_ty = try gz.addExtendedPayloadSmall(
                 .reify_slice_arg_ty,
-                @backingInt(Zir.Inst.ReifySliceArgInfo.type_to_fn_param_attrs),
-                Zir.Inst.UnNode{ .node = gz.nodeIndexToRelative(params[0]), .operand = param_types },
+                @backingInt(Gir.Inst.ReifySliceArgInfo.type_to_fn_param_attrs),
+                Gir.Inst.UnNode{ .node = gz.nodeIndexToRelative(params[0]), .operand = param_types },
             );
             const param_attrs = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = param_attrs_ty } }, params[1], .fn_param_attrs);
             const ret_ty = try comptimeExpr(gz, scope, coerced_type_ri, params[2], .fn_ret_ty);
             const fn_attrs = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = fn_attrs_ty } }, params[3], .fn_attrs);
-            const result = try gz.addExtendedPayload(.reify_fn, Zir.Inst.ReifyFn{
+            const result = try gz.addExtendedPayload(.reify_fn, Gir.Inst.ReifyFn{
                 .node = gz.nodeIndexToRelative(node),
                 .param_types = param_types,
                 .param_attrs = param_attrs,
@@ -9779,17 +9779,17 @@ fn builtinCall(
             const field_names = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_slice_const_u8_type } }, params[2], .struct_field_names);
             const field_types_ty = try gz.addExtendedPayloadSmall(
                 .reify_slice_arg_ty,
-                @backingInt(Zir.Inst.ReifySliceArgInfo.string_to_struct_field_type),
-                Zir.Inst.UnNode{ .node = gz.nodeIndexToRelative(params[2]), .operand = field_names },
+                @backingInt(Gir.Inst.ReifySliceArgInfo.string_to_struct_field_type),
+                Gir.Inst.UnNode{ .node = gz.nodeIndexToRelative(params[2]), .operand = field_names },
             );
             const field_attrs_ty = try gz.addExtendedPayloadSmall(
                 .reify_slice_arg_ty,
-                @backingInt(Zir.Inst.ReifySliceArgInfo.string_to_struct_field_attrs),
-                Zir.Inst.UnNode{ .node = gz.nodeIndexToRelative(params[2]), .operand = field_names },
+                @backingInt(Gir.Inst.ReifySliceArgInfo.string_to_struct_field_attrs),
+                Gir.Inst.UnNode{ .node = gz.nodeIndexToRelative(params[2]), .operand = field_names },
             );
             const field_types = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = field_types_ty } }, params[3], .struct_field_types);
             const field_attrs = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = field_attrs_ty } }, params[4], .struct_field_attrs);
-            const result = try gz.addExtendedPayloadSmall(.reify_struct, @backingInt(reify_name_strat), Zir.Inst.ReifyStruct{
+            const result = try gz.addExtendedPayloadSmall(.reify_struct, @backingInt(reify_name_strat), Gir.Inst.ReifyStruct{
                 .src_line = gz.astgen.source_line,
                 .src_column = gz.astgen.source_column,
                 .node = node,
@@ -9808,17 +9808,17 @@ fn builtinCall(
             const field_names = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_slice_const_u8_type } }, params[2], .union_field_names);
             const field_types_ty = try gz.addExtendedPayloadSmall(
                 .reify_slice_arg_ty,
-                @backingInt(Zir.Inst.ReifySliceArgInfo.string_to_union_field_type),
-                Zir.Inst.UnNode{ .node = gz.nodeIndexToRelative(params[2]), .operand = field_names },
+                @backingInt(Gir.Inst.ReifySliceArgInfo.string_to_union_field_type),
+                Gir.Inst.UnNode{ .node = gz.nodeIndexToRelative(params[2]), .operand = field_names },
             );
             const field_attrs_ty = try gz.addExtendedPayloadSmall(
                 .reify_slice_arg_ty,
-                @backingInt(Zir.Inst.ReifySliceArgInfo.string_to_union_field_attrs),
-                Zir.Inst.UnNode{ .node = gz.nodeIndexToRelative(params[2]), .operand = field_names },
+                @backingInt(Gir.Inst.ReifySliceArgInfo.string_to_union_field_attrs),
+                Gir.Inst.UnNode{ .node = gz.nodeIndexToRelative(params[2]), .operand = field_names },
             );
             const field_types = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = field_types_ty } }, params[3], .union_field_types);
             const field_attrs = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = field_attrs_ty } }, params[4], .union_field_attrs);
-            const result = try gz.addExtendedPayloadSmall(.reify_union, @backingInt(reify_name_strat), Zir.Inst.ReifyUnion{
+            const result = try gz.addExtendedPayloadSmall(.reify_union, @backingInt(reify_name_strat), Gir.Inst.ReifyUnion{
                 .src_line = gz.astgen.source_line,
                 .src_column = gz.astgen.source_column,
                 .node = node,
@@ -9835,13 +9835,13 @@ fn builtinCall(
             const tag_ty = try typeExpr(gz, scope, params[0]);
             const mode = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = enum_mode_ty } }, params[1], .type);
             const field_names = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_slice_const_u8_type } }, params[2], .enum_field_names);
-            const field_values_ty = try gz.addExtendedPayload(.reify_enum_value_slice_ty, Zir.Inst.BinNode{
+            const field_values_ty = try gz.addExtendedPayload(.reify_enum_value_slice_ty, Gir.Inst.BinNode{
                 .node = gz.nodeIndexToRelative(node),
                 .lhs = tag_ty,
                 .rhs = field_names,
             });
             const field_values = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = field_values_ty } }, params[3], .enum_field_values);
-            const result = try gz.addExtendedPayloadSmall(.reify_enum, @backingInt(reify_name_strat), Zir.Inst.ReifyEnum{
+            const result = try gz.addExtendedPayloadSmall(.reify_enum, @backingInt(reify_name_strat), Gir.Inst.ReifyEnum{
                 .src_line = gz.astgen.source_line,
                 .src_column = gz.astgen.source_column,
                 .node = node,
@@ -9855,7 +9855,7 @@ fn builtinCall(
         .SpirvType => {
             const spirv_type_options_ty = try gz.addStdLangValue(node, .spirv_type_options);
             const operand = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = spirv_type_options_ty } }, params[0], .type);
-            const result = try gz.addExtendedPayload(.reify_spirv_type, Zir.Inst.ReifySpirvType{
+            const result = try gz.addExtendedPayload(.reify_spirv_type, Gir.Inst.ReifySpirvType{
                 .src_line = gz.astgen.source_line,
                 .src_column = gz.astgen.source_column,
                 .node = node,
@@ -9875,7 +9875,7 @@ fn builtinCall(
         },
         .int_from_error => {
             const operand = try expr(gz, scope, .{ .rl = .none }, params[0]);
-            const result = try gz.addExtendedPayload(.int_from_error, Zir.Inst.UnNode{
+            const result = try gz.addExtendedPayload(.int_from_error, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
                 .operand = operand,
             });
@@ -9883,7 +9883,7 @@ fn builtinCall(
         },
         .error_from_int => {
             const operand = try expr(gz, scope, .{ .rl = .none }, params[0]);
-            const result = try gz.addExtendedPayload(.error_from_int, Zir.Inst.UnNode{
+            const result = try gz.addExtendedPayload(.error_from_int, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
                 .operand = operand,
             });
@@ -9892,7 +9892,7 @@ fn builtinCall(
         .error_cast => {
             try emitDbgNode(gz, node);
 
-            const result = try gz.addExtendedPayload(.error_cast, Zir.Inst.BinNode{
+            const result = try gz.addExtendedPayload(.error_cast, Gir.Inst.BinNode{
                 .lhs = try ri.rl.resultTypeForCast(gz, node, builtin_name),
                 .rhs = try expr(gz, scope, .{ .rl = .none }, params[0]),
                 .node = gz.nodeIndexToRelative(node),
@@ -9935,7 +9935,7 @@ fn builtinCall(
 
         .wasm_memory_size => {
             const operand = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .u32_type } }, params[0], .wasm_memory_index);
-            const result = try gz.addExtendedPayload(.wasm_memory_size, Zir.Inst.UnNode{
+            const result = try gz.addExtendedPayload(.wasm_memory_size, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
                 .operand = operand,
             });
@@ -9944,7 +9944,7 @@ fn builtinCall(
         .wasm_memory_grow => {
             const index_arg = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .u32_type } }, params[0], .wasm_memory_index);
             const delta_arg = try expr(gz, scope, .{ .rl = .{ .coerced_ty = .usize_type } }, params[1]);
-            const result = try gz.addExtendedPayload(.wasm_memory_grow, Zir.Inst.BinNode{
+            const result = try gz.addExtendedPayload(.wasm_memory_grow, Gir.Inst.BinNode{
                 .node = gz.nodeIndexToRelative(node),
                 .lhs = index_arg,
                 .rhs = delta_arg,
@@ -9955,7 +9955,7 @@ fn builtinCall(
             const result_type = try ri.rl.resultTypeForCast(gz, node, builtin_name);
             const elem_type = try gz.addUnNode(.splat_op_result_ty, result_type, node);
             const scalar = try expr(gz, scope, .{ .rl = .{ .ty = elem_type } }, params[0]);
-            const result = try gz.addPlNode(.splat, node, Zir.Inst.Bin{
+            const result = try gz.addPlNode(.splat, node, Gir.Inst.Bin{
                 .lhs = result_type,
                 .rhs = scalar,
             });
@@ -9965,7 +9965,7 @@ fn builtinCall(
             const reduce_op_ty = try gz.addStdLangValue(node, .reduce_op);
             const op = try expr(gz, scope, .{ .rl = .{ .coerced_ty = reduce_op_ty } }, params[0]);
             const scalar = try expr(gz, scope, .{ .rl = .none }, params[1]);
-            const result = try gz.addPlNode(.reduce, node, Zir.Inst.Bin{
+            const result = try gz.addPlNode(.reduce, node, Gir.Inst.Bin{
                 .lhs = op,
                 .rhs = scalar,
             });
@@ -9979,7 +9979,7 @@ fn builtinCall(
 
         .atomic_load => {
             const atomic_order_type = try gz.addStdLangValue(node, .atomic_order);
-            const result = try gz.addPlNode(.atomic_load, node, Zir.Inst.AtomicLoad{
+            const result = try gz.addPlNode(.atomic_load, node, Gir.Inst.AtomicLoad{
                 // zig fmt: off
                 .elem_type = try typeExpr(gz, scope,                                                  params[0]),
                 .ptr       = try expr    (gz, scope, .{ .rl = .none },                                params[1]),
@@ -9992,7 +9992,7 @@ fn builtinCall(
             const atomic_order_type = try gz.addStdLangValue(node, .atomic_order);
             const atomic_rmw_op_type = try gz.addStdLangValue(node, .atomic_rmw_op);
             const int_type = try typeExpr(gz, scope, params[0]);
-            const result = try gz.addPlNode(.atomic_rmw, node, Zir.Inst.AtomicRmw{
+            const result = try gz.addPlNode(.atomic_rmw, node, Gir.Inst.AtomicRmw{
                 // zig fmt: off
                 .ptr       = try expr(gz, scope, .{ .rl = .none },                                 params[1]),
                 .operation = try expr(gz, scope, .{ .rl = .{ .coerced_ty = atomic_rmw_op_type } }, params[2]),
@@ -10005,7 +10005,7 @@ fn builtinCall(
         .atomic_store => {
             const atomic_order_type = try gz.addStdLangValue(node, .atomic_order);
             const int_type = try typeExpr(gz, scope, params[0]);
-            _ = try gz.addPlNode(.atomic_store, node, Zir.Inst.AtomicStore{
+            _ = try gz.addPlNode(.atomic_store, node, Gir.Inst.AtomicStore{
                 // zig fmt: off
                 .ptr      = try expr(gz, scope, .{ .rl = .none },                                params[1]),
                 .operand  = try expr(gz, scope, .{ .rl = .{ .ty = int_type } },                  params[2]),
@@ -10019,7 +10019,7 @@ fn builtinCall(
             const mulend1 = try expr(gz, scope, .{ .rl = .{ .coerced_ty = float_type } }, params[1]);
             const mulend2 = try expr(gz, scope, .{ .rl = .{ .coerced_ty = float_type } }, params[2]);
             const addend = try expr(gz, scope, .{ .rl = .{ .ty = float_type } }, params[3]);
-            const result = try gz.addPlNode(.mul_add, node, Zir.Inst.MulAdd{
+            const result = try gz.addPlNode(.mul_add, node, Gir.Inst.MulAdd{
                 .mulend1 = mulend1,
                 .mulend2 = mulend2,
                 .addend = addend,
@@ -10031,7 +10031,7 @@ fn builtinCall(
             const modifier = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = call_modifier_ty } }, params[0], .call_modifier);
             const callee = try expr(gz, scope, .{ .rl = .none }, params[1]);
             const args = try expr(gz, scope, .{ .rl = .none }, params[2]);
-            const result = try gz.addPlNode(.builtin_call, node, Zir.Inst.BuiltinCall{
+            const result = try gz.addPlNode(.builtin_call, node, Gir.Inst.BuiltinCall{
                 .modifier = modifier,
                 .callee = callee,
                 .args = args,
@@ -10045,7 +10045,7 @@ fn builtinCall(
         .field_parent_ptr => {
             const parent_ptr_type = try ri.rl.resultTypeForCast(gz, node, builtin_name);
             const field_name = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, params[0], .field_name);
-            const result = try gz.addExtendedPayloadSmall(.field_parent_ptr, 0, Zir.Inst.FieldParentPtr{
+            const result = try gz.addExtendedPayloadSmall(.field_parent_ptr, 0, Gir.Inst.FieldParentPtr{
                 .src_node = gz.nodeIndexToRelative(node),
                 .parent_ptr_type = parent_ptr_type,
                 .field_name = field_name,
@@ -10054,7 +10054,7 @@ fn builtinCall(
             return rvalue(gz, ri, result, node);
         },
         .memcpy => {
-            _ = try gz.addPlNode(.memcpy, node, Zir.Inst.Bin{
+            _ = try gz.addPlNode(.memcpy, node, Gir.Inst.Bin{
                 .lhs = try expr(gz, scope, .{ .rl = .none }, params[0]),
                 .rhs = try expr(gz, scope, .{ .rl = .none }, params[1]),
             });
@@ -10064,21 +10064,21 @@ fn builtinCall(
             const lhs = try expr(gz, scope, .{ .rl = .none }, params[0]);
             const lhs_ty = try gz.addUnNode(.typeof, lhs, params[0]);
             const elem_ty = try gz.addUnNode(.indexable_ptr_elem_type, lhs_ty, params[0]);
-            _ = try gz.addPlNode(.memset, node, Zir.Inst.Bin{
+            _ = try gz.addPlNode(.memset, node, Gir.Inst.Bin{
                 .lhs = lhs,
                 .rhs = try expr(gz, scope, .{ .rl = .{ .coerced_ty = elem_ty } }, params[1]),
             });
             return rvalue(gz, ri, .void_value, node);
         },
         .memmove => {
-            _ = try gz.addPlNode(.memmove, node, Zir.Inst.Bin{
+            _ = try gz.addPlNode(.memmove, node, Gir.Inst.Bin{
                 .lhs = try expr(gz, scope, .{ .rl = .none }, params[0]),
                 .rhs = try expr(gz, scope, .{ .rl = .none }, params[1]),
             });
             return rvalue(gz, ri, .void_value, node);
         },
         .shuffle => {
-            const result = try gz.addPlNode(.shuffle, node, Zir.Inst.Shuffle{
+            const result = try gz.addPlNode(.shuffle, node, Gir.Inst.Shuffle{
                 .elem_type = try typeExpr(gz, scope, params[0]),
                 .a = try expr(gz, scope, .{ .rl = .none }, params[1]),
                 .b = try expr(gz, scope, .{ .rl = .none }, params[2]),
@@ -10087,7 +10087,7 @@ fn builtinCall(
             return rvalue(gz, ri, result, node);
         },
         .select => {
-            const result = try gz.addExtendedPayload(.select, Zir.Inst.Select{
+            const result = try gz.addExtendedPayload(.select, Gir.Inst.Select{
                 .node = gz.nodeIndexToRelative(node),
                 .elem_type = try typeExpr(gz, scope, params[0]),
                 .pred = try expr(gz, scope, .{ .rl = .none }, params[1]),
@@ -10097,7 +10097,7 @@ fn builtinCall(
             return rvalue(gz, ri, result, node);
         },
         .Vector => {
-            const result = try gz.addPlNode(.vector_type, node, Zir.Inst.Bin{
+            const result = try gz.addPlNode(.vector_type, node, Gir.Inst.Bin{
                 .lhs = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .u32_type } }, params[0], .type),
                 .rhs = try typeExpr(gz, scope, params[1]),
             });
@@ -10107,7 +10107,7 @@ fn builtinCall(
             const prefetch_options_ty = try gz.addStdLangValue(node, .prefetch_options);
             const ptr = try expr(gz, scope, .{ .rl = .none }, params[0]);
             const options = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = prefetch_options_ty } }, params[1], .prefetch_options);
-            _ = try gz.addExtendedPayload(.prefetch, Zir.Inst.BinNode{
+            _ = try gz.addExtendedPayload(.prefetch, Gir.Inst.BinNode{
                 .node = gz.nodeIndexToRelative(node),
                 .lhs = ptr,
                 .rhs = options,
@@ -10115,7 +10115,7 @@ fn builtinCall(
             return rvalue(gz, ri, .void_value, node);
         },
         .c_va_arg => {
-            const result = try gz.addExtendedPayload(.c_va_arg, Zir.Inst.BinNode{
+            const result = try gz.addExtendedPayload(.c_va_arg, Gir.Inst.BinNode{
                 .node = gz.nodeIndexToRelative(node),
                 .lhs = try expr(gz, scope, .{ .rl = .none }, params[0]),
                 .rhs = try typeExpr(gz, scope, params[1]),
@@ -10123,14 +10123,14 @@ fn builtinCall(
             return rvalue(gz, ri, result, node);
         },
         .c_va_copy => {
-            const result = try gz.addExtendedPayload(.c_va_copy, Zir.Inst.UnNode{
+            const result = try gz.addExtendedPayload(.c_va_copy, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
                 .operand = try expr(gz, scope, .{ .rl = .none }, params[0]),
             });
             return rvalue(gz, ri, result, node);
         },
         .c_va_end => {
-            const result = try gz.addExtendedPayload(.c_va_end, Zir.Inst.UnNode{
+            const result = try gz.addExtendedPayload(.c_va_end, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
                 .operand = try expr(gz, scope, .{ .rl = .none }, params[0]),
             });
@@ -10145,7 +10145,7 @@ fn builtinCall(
 
         .work_item_id => {
             const operand = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .u32_type } }, params[0], .work_group_dim_index);
-            const result = try gz.addExtendedPayload(.work_item_id, Zir.Inst.UnNode{
+            const result = try gz.addExtendedPayload(.work_item_id, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
                 .operand = operand,
             });
@@ -10153,7 +10153,7 @@ fn builtinCall(
         },
         .work_group_size => {
             const operand = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .u32_type } }, params[0], .work_group_dim_index);
-            const result = try gz.addExtendedPayload(.work_group_size, Zir.Inst.UnNode{
+            const result = try gz.addExtendedPayload(.work_group_size, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
                 .operand = operand,
             });
@@ -10161,7 +10161,7 @@ fn builtinCall(
         },
         .work_group_id => {
             const operand = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .u32_type } }, params[0], .work_group_dim_index);
-            const result = try gz.addExtendedPayload(.work_group_id, Zir.Inst.UnNode{
+            const result = try gz.addExtendedPayload(.work_group_id, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
                 .operand = operand,
             });
@@ -10171,14 +10171,14 @@ fn builtinCall(
 }
 
 fn hasDeclOrField(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     lhs_node: Ast.Node.Index,
     rhs_node: Ast.Node.Index,
-    tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     const container_type = try typeExpr(gz, scope, lhs_node);
     const name = try comptimeExpr(
         gz,
@@ -10187,7 +10187,7 @@ fn hasDeclOrField(
         rhs_node,
         if (tag == .has_decl) .decl_name else .field_name,
     );
-    const result = try gz.addPlNode(tag, node, Zir.Inst.Bin{
+    const result = try gz.addPlNode(tag, node, Gir.Inst.Bin{
         .lhs = container_type,
         .rhs = name,
     });
@@ -10195,20 +10195,20 @@ fn hasDeclOrField(
 }
 
 fn typeCast(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     operand_node: Ast.Node.Index,
-    tag: Zir.Inst.Tag,
+    tag: Gir.Inst.Tag,
     builtin_name: []const u8,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const cursor = maybeAdvanceSourceCursorToMainToken(gz, node);
     const result_type = try ri.rl.resultTypeForCast(gz, node, builtin_name);
     const operand = try expr(gz, scope, .{ .rl = .none }, operand_node);
 
     try emitDbgStmt(gz, cursor);
-    const result = try gz.addPlNode(tag, node, Zir.Inst.Bin{
+    const result = try gz.addPlNode(tag, node, Gir.Inst.Bin{
         .lhs = result_type,
         .rhs = operand,
     });
@@ -10216,27 +10216,27 @@ fn typeCast(
 }
 
 fn simpleUnOpType(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     operand_node: Ast.Node.Index,
-    tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     const operand = try typeExpr(gz, scope, operand_node);
     const result = try gz.addUnNode(tag, operand, node);
     return rvalue(gz, ri, result, node);
 }
 
 fn simpleUnOp(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     operand_ri: ResultInfo,
     operand_node: Ast.Node.Index,
-    tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     const cursor = maybeAdvanceSourceCursorToMainToken(gz, node);
     const operand = if (tag == .compile_error)
         try comptimeExpr(gz, scope, operand_ri, operand_node, .compile_error_string)
@@ -10251,17 +10251,17 @@ fn simpleUnOp(
 }
 
 fn floatRoundOp(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     operand_node: Ast.Node.Index,
-    float_tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    float_tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     if (try ri.rl.resultType(gz, node)) |dest_type| {
         const cursor = maybeAdvanceSourceCursorToMainToken(gz, node);
 
-        const operand_ty_inst = try gz.addExtendedPayload(.round_op_ty, Zir.Inst.UnNode{
+        const operand_ty_inst = try gz.addExtendedPayload(.round_op_ty, Gir.Inst.UnNode{
             .node = gz.nodeIndexToRelative(node),
             .operand = dest_type,
         });
@@ -10269,14 +10269,14 @@ fn floatRoundOp(
         const operand = try expr(gz, scope, .{ .rl = .{ .coerced_ty = operand_ty_inst } }, operand_node);
 
         try emitDbgStmt(gz, cursor);
-        const round_op: Zir.Inst.RoundOp = switch (float_tag) {
+        const round_op: Gir.Inst.RoundOp = switch (float_tag) {
             .round => .round,
             .floor => .floor,
             .ceil => .ceil,
             .trunc => .trunc,
             else => unreachable,
         };
-        const result = try gz.addExtendedPayloadSmall(.round_op, @backingInt(round_op), Zir.Inst.BinNode{
+        const result = try gz.addExtendedPayloadSmall(.round_op, @backingInt(round_op), Gir.Inst.BinNode{
             .node = gz.nodeIndexToRelative(node),
             .lhs = dest_type,
             .rhs = operand,
@@ -10288,16 +10288,16 @@ fn floatRoundOp(
 }
 
 fn floatUnOp(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     operand_node: Ast.Node.Index,
-    tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     const result_type = try ri.rl.resultType(gz, node);
     const operand_ri: ResultInfo.Loc = if (result_type) |rt| .{
-        .ty = try gz.addExtendedPayload(.float_op_result_ty, Zir.Inst.UnNode{
+        .ty = try gz.addExtendedPayload(.float_op_result_ty, Gir.Inst.UnNode{
             .node = gz.nodeIndexToRelative(node),
             .operand = rt,
         }),
@@ -10308,11 +10308,11 @@ fn floatUnOp(
 }
 
 fn negation(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const tree = astgen.tree;
 
@@ -10329,16 +10329,16 @@ fn negation(
 }
 
 fn cmpxchg(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     params: []const Ast.Node.Index,
     small: u16,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const int_type = try typeExpr(gz, scope, params[0]);
     const atomic_order_type = try gz.addStdLangValue(node, .atomic_order);
-    const result = try gz.addExtendedPayloadSmall(.cmpxchg, small, Zir.Inst.Cmpxchg{
+    const result = try gz.addExtendedPayloadSmall(.cmpxchg, small, Gir.Inst.Cmpxchg{
         // zig fmt: off
         .node           = gz.nodeIndexToRelative(node),
         .ptr            = try expr(gz, scope, .{ .rl = .none },                                params[1]),
@@ -10352,48 +10352,48 @@ fn cmpxchg(
 }
 
 fn bitBuiltin(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     operand_node: Ast.Node.Index,
-    tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     const operand = try expr(gz, scope, .{ .rl = .none }, operand_node);
     const result = try gz.addUnNode(tag, operand, node);
     return rvalue(gz, ri, result, node);
 }
 
 fn divBuiltin(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     lhs_node: Ast.Node.Index,
     rhs_node: Ast.Node.Index,
-    tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     const cursor = maybeAdvanceSourceCursorToMainToken(gz, node);
     const lhs = try expr(gz, scope, .{ .rl = .none }, lhs_node);
     const rhs = try expr(gz, scope, .{ .rl = .none }, rhs_node);
 
     try emitDbgStmt(gz, cursor);
-    const result = try gz.addPlNode(tag, node, Zir.Inst.Bin{ .lhs = lhs, .rhs = rhs });
+    const result = try gz.addPlNode(tag, node, Gir.Inst.Bin{ .lhs = lhs, .rhs = rhs });
     return rvalue(gz, ri, result, node);
 }
 
 fn offsetOf(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     lhs_node: Ast.Node.Index,
     rhs_node: Ast.Node.Index,
-    tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     const type_inst = try typeExpr(gz, scope, lhs_node);
     const field_name = try comptimeExpr(gz, scope, .{ .rl = .{ .coerced_ty = .slice_const_u8_type } }, rhs_node, .field_name);
-    const result = try gz.addPlNode(tag, node, Zir.Inst.Bin{
+    const result = try gz.addPlNode(tag, node, Gir.Inst.Bin{
         .lhs = type_inst,
         .rhs = field_name,
     });
@@ -10401,14 +10401,14 @@ fn offsetOf(
 }
 
 fn shiftOp(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     lhs_node: Ast.Node.Index,
     rhs_node: Ast.Node.Index,
-    tag: Zir.Inst.Tag,
-) InnerError!Zir.Inst.Ref {
+    tag: Gir.Inst.Tag,
+) InnerError!Gir.Inst.Ref {
     const lhs = try expr(gz, scope, .{ .rl = .none }, lhs_node);
 
     const cursor = switch (gz.astgen.tree.nodeTag(node)) {
@@ -10424,7 +10424,7 @@ fn shiftOp(
         else => undefined,
     }
 
-    const result = try gz.addPlNode(tag, node, Zir.Inst.Bin{
+    const result = try gz.addPlNode(tag, node, Gir.Inst.Bin{
         .lhs = lhs,
         .rhs = rhs,
     });
@@ -10432,16 +10432,16 @@ fn shiftOp(
 }
 
 fn overflowArithmetic(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     node: Ast.Node.Index,
     params: []const Ast.Node.Index,
-    tag: Zir.Inst.Extended,
-) InnerError!Zir.Inst.Ref {
+    tag: Gir.Inst.Extended,
+) InnerError!Gir.Inst.Ref {
     const lhs = try expr(gz, scope, .{ .rl = .none }, params[0]);
     const rhs = try expr(gz, scope, .{ .rl = .none }, params[1]);
-    const result = try gz.addExtendedPayload(tag, Zir.Inst.BinNode{
+    const result = try gz.addExtendedPayload(tag, Gir.Inst.BinNode{
         .node = gz.nodeIndexToRelative(node),
         .lhs = lhs,
         .rhs = rhs,
@@ -10450,40 +10450,40 @@ fn overflowArithmetic(
 }
 
 fn callExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
     /// If this is not `.none` and this call is a decl literal form (`.foo(...)`), then this
     /// type is used as the decl literal result type instead of the result type from `ri.rl`.
-    override_decl_literal_type: Zir.Inst.Ref,
+    override_decl_literal_type: Gir.Inst.Ref,
     node: Ast.Node.Index,
     call: Ast.full.Call,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     return callExprWithModifier(gz, scope, ri, override_decl_literal_type, node, call, .auto);
 }
 
 fn callExprWithModifier(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
-    override_decl_literal_type: Zir.Inst.Ref,
+    override_decl_literal_type: Gir.Inst.Ref,
     node: Ast.Node.Index,
     call: Ast.full.Call,
     modifier: std.lang.CallModifier,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     return callExprImpl(gz, scope, ri, override_decl_literal_type, node, call, modifier, false);
 }
 
 fn callExprImpl(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     ri: ResultInfo,
-    override_decl_literal_type: Zir.Inst.Ref,
+    override_decl_literal_type: Gir.Inst.Ref,
     node: Ast.Node.Index,
     call: Ast.full.Call,
     modifier: std.lang.CallModifier,
     is_gig_spawn: bool,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
 
     const callee = try calleeExpr(gz, scope, ri.rl, override_decl_literal_type, call.ast.fn_expr);
@@ -10507,7 +10507,7 @@ fn callExprImpl(
         .field => |field| assert(field.obj_ptr != .none),
     }
 
-    const call_index: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+    const call_index: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
     const call_inst = call_index.toRef();
     try gz.astgen.instructions.append(astgen.gpa, undefined);
     try gz.instructions.append(astgen.gpa, call_index);
@@ -10549,7 +10549,7 @@ fn callExprImpl(
 
     switch (callee) {
         .direct => |callee_obj| {
-            const payload_index = try addExtra(astgen, Zir.Inst.Call{
+            const payload_index = try addExtra(astgen, Gir.Inst.Call{
                 .callee = callee_obj,
                 .flags = .{
                     .pop_error_return_trace = !propagate_error_trace,
@@ -10570,7 +10570,7 @@ fn callExprImpl(
             });
         },
         .field => |callee_field| {
-            const payload_index = try addExtra(astgen, Zir.Inst.FieldCall{
+            const payload_index = try addExtra(astgen, Gir.Inst.FieldCall{
                 .obj_ptr = callee_field.obj_ptr,
                 .field_name_start = callee_field.field_name_start,
                 .flags = .{
@@ -10599,11 +10599,11 @@ const Callee = union(enum) {
     field: struct {
         /// A *pointer* to the object the field is fetched on, so that we can
         /// promote the lvalue to an address if the first parameter requires it.
-        obj_ptr: Zir.Inst.Ref,
+        obj_ptr: Gir.Inst.Ref,
         /// Offset into `string_bytes`.
-        field_name_start: Zir.NullTerminatedString,
+        field_name_start: Gir.NullTerminatedString,
     },
-    direct: Zir.Inst.Ref,
+    direct: Gir.Inst.Ref,
 };
 
 /// calleeExpr generates the function part of a call expression (f in f(x)), but
@@ -10612,12 +10612,12 @@ const Callee = union(enum) {
 /// the lhs is a field access, we return using the `field` union field;
 /// otherwise, we use the `direct` union field.
 fn calleeExpr(
-    gz: *GenZir,
+    gz: *GenGir,
     scope: *Scope,
     call_rl: ResultInfo.Loc,
     /// If this is not `.none` and this call is a decl literal form (`.foo(...)`), then this
     /// type is used as the decl literal result type instead of the result type from `call_rl`.
-    override_decl_literal_type: Zir.Inst.Ref,
+    override_decl_literal_type: Gir.Inst.Ref,
     node: Ast.Node.Index,
 ) InnerError!Callee {
     const astgen = gz.astgen;
@@ -10652,7 +10652,7 @@ fn calleeExpr(
             // `const foo: T = .init();`
             // Look up `init` in `T`, but don't try and coerce it.
             const str_index = try astgen.identAsString(tree.nodeMainToken(node));
-            const callee = try gz.addPlNode(.decl_literal_no_coerce, node, Zir.Inst.Field{
+            const callee = try gz.addPlNode(.decl_literal_no_coerce, node, Gir.Inst.Field{
                 .lhs = res_ty,
                 .field_name_start = str_index,
             });
@@ -10662,7 +10662,7 @@ fn calleeExpr(
     }
 }
 
-const primitive_instrs = std.StaticStringMap(Zir.Inst.Ref).initComptime(.{
+const primitive_instrs = std.StaticStringMap(Gir.Inst.Ref).initComptime(.{
     .{ "anyerror", .anyerror_type },
     .{ "anyopaque", .anyopaque_type },
     .{ "bool", .bool_type },
@@ -10712,16 +10712,16 @@ const primitive_instrs = std.StaticStringMap(Zir.Inst.Ref).initComptime(.{
 });
 
 comptime {
-    // These checks ensure that frontend.primitives stays in sync with the primitive->Zir map.
+    // These checks ensure that frontend.primitives stays in sync with the primitive->Gir map.
     const primitives = frontend.primitives;
     for (primitive_instrs.keys(), primitive_instrs.values()) |key, value| {
         if (!primitives.isPrimitive(key)) {
-            @compileError("frontend.isPrimitive() is not aware of Zir instr '" ++ @tagName(value) ++ "'");
+            @compileError("frontend.isPrimitive() is not aware of Gir instr '" ++ @tagName(value) ++ "'");
         }
     }
     for (primitives.names.keys()) |key| {
         if (primitive_instrs.get(key) == null) {
-            @compileError("frontend.primitives entry '" ++ key ++ "' does not have a corresponding Zir instr");
+            @compileError("frontend.primitives entry '" ++ key ++ "' does not have a corresponding Gir instr");
         }
     }
 }
@@ -10973,11 +10973,11 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
 /// If `ri.rl` is `.ty`, it will coerce the result to the type.
 /// Assumes nothing stacked on `gz`.
 fn rvalue(
-    gz: *GenZir,
+    gz: *GenGir,
     ri: ResultInfo,
-    raw_result: Zir.Inst.Ref,
+    raw_result: Gir.Inst.Ref,
     src_node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     return rvalueInner(gz, ri, raw_result, src_node, true);
 }
 
@@ -10986,27 +10986,27 @@ fn rvalue(
 /// not have `alloc`s, because we want variables to have consistent addresses,
 /// i.e. we want them to act like lvalues.
 fn rvalueNoCoercePreRef(
-    gz: *GenZir,
+    gz: *GenGir,
     ri: ResultInfo,
-    raw_result: Zir.Inst.Ref,
+    raw_result: Gir.Inst.Ref,
     src_node: Ast.Node.Index,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     return rvalueInner(gz, ri, raw_result, src_node, false);
 }
 
 fn rvalueInner(
-    gz: *GenZir,
+    gz: *GenGir,
     ri: ResultInfo,
-    raw_result: Zir.Inst.Ref,
+    raw_result: Gir.Inst.Ref,
     src_node: Ast.Node.Index,
     allow_coerce_pre_ref: bool,
-) InnerError!Zir.Inst.Ref {
+) InnerError!Gir.Inst.Ref {
     const result = r: {
         if (raw_result.toIndex()) |result_index| {
-            const zir_tags = gz.astgen.instructions.items(.tag);
+            const gir_tags = gz.astgen.instructions.items(.tag);
             const data = gz.astgen.instructions.items(.data)[@backingInt(result_index)];
-            if (zir_tags[@backingInt(result_index)].isAlwaysVoid(data)) {
-                break :r Zir.Inst.Ref.void_value;
+            if (gir_tags[@backingInt(result_index)].isAlwaysVoid(data)) {
+                break :r Gir.Inst.Ref.void_value;
             }
         }
         break :r raw_result;
@@ -11022,7 +11022,7 @@ fn rvalueInner(
         .ref, .ref_const, .ref_coerced_ty => {
             const coerced_result = if (allow_coerce_pre_ref and ri.rl == .ref_coerced_ty) res: {
                 const ptr_ty = ri.rl.ref_coerced_ty;
-                break :res try gz.addPlNode(.coerce_ptr_elem_ty, src_node, Zir.Inst.Bin{
+                break :res try gz.addPlNode(.coerce_ptr_elem_ty, src_node, Gir.Inst.Bin{
                     .lhs = ptr_ty,
                     .rhs = result,
                 });
@@ -11044,125 +11044,125 @@ fn rvalueInner(
         },
         .ty => |ty_inst| {
             // Quickly eliminate some common, unnecessary type coercion.
-            const as_ty = @as(u64, @backingInt(Zir.Inst.Ref.type_type)) << 32;
-            const as_bool = @as(u64, @backingInt(Zir.Inst.Ref.bool_type)) << 32;
-            const as_void = @as(u64, @backingInt(Zir.Inst.Ref.void_type)) << 32;
-            const as_comptime_int = @as(u64, @backingInt(Zir.Inst.Ref.comptime_int_type)) << 32;
-            const as_usize = @as(u64, @backingInt(Zir.Inst.Ref.usize_type)) << 32;
-            const as_u1 = @as(u64, @backingInt(Zir.Inst.Ref.u1_type)) << 32;
-            const as_u8 = @as(u64, @backingInt(Zir.Inst.Ref.u8_type)) << 32;
+            const as_ty = @as(u64, @backingInt(Gir.Inst.Ref.type_type)) << 32;
+            const as_bool = @as(u64, @backingInt(Gir.Inst.Ref.bool_type)) << 32;
+            const as_void = @as(u64, @backingInt(Gir.Inst.Ref.void_type)) << 32;
+            const as_comptime_int = @as(u64, @backingInt(Gir.Inst.Ref.comptime_int_type)) << 32;
+            const as_usize = @as(u64, @backingInt(Gir.Inst.Ref.usize_type)) << 32;
+            const as_u1 = @as(u64, @backingInt(Gir.Inst.Ref.u1_type)) << 32;
+            const as_u8 = @as(u64, @backingInt(Gir.Inst.Ref.u8_type)) << 32;
             switch ((@as(u64, @backingInt(ty_inst)) << 32) | @as(u64, @backingInt(result))) {
-                as_ty | @backingInt(Zir.Inst.Ref.u1_type),
-                as_ty | @backingInt(Zir.Inst.Ref.u8_type),
-                as_ty | @backingInt(Zir.Inst.Ref.i8_type),
-                as_ty | @backingInt(Zir.Inst.Ref.u16_type),
-                as_ty | @backingInt(Zir.Inst.Ref.u29_type),
-                as_ty | @backingInt(Zir.Inst.Ref.i16_type),
-                as_ty | @backingInt(Zir.Inst.Ref.u32_type),
-                as_ty | @backingInt(Zir.Inst.Ref.i32_type),
-                as_ty | @backingInt(Zir.Inst.Ref.u64_type),
-                as_ty | @backingInt(Zir.Inst.Ref.i64_type),
-                as_ty | @backingInt(Zir.Inst.Ref.u128_type),
-                as_ty | @backingInt(Zir.Inst.Ref.i128_type),
-                as_ty | @backingInt(Zir.Inst.Ref.usize_type),
-                as_ty | @backingInt(Zir.Inst.Ref.isize_type),
-                as_ty | @backingInt(Zir.Inst.Ref.c_char_type),
-                as_ty | @backingInt(Zir.Inst.Ref.c_short_type),
-                as_ty | @backingInt(Zir.Inst.Ref.c_ushort_type),
-                as_ty | @backingInt(Zir.Inst.Ref.c_int_type),
-                as_ty | @backingInt(Zir.Inst.Ref.c_uint_type),
-                as_ty | @backingInt(Zir.Inst.Ref.c_long_type),
-                as_ty | @backingInt(Zir.Inst.Ref.c_ulong_type),
-                as_ty | @backingInt(Zir.Inst.Ref.c_longlong_type),
-                as_ty | @backingInt(Zir.Inst.Ref.c_ulonglong_type),
-                as_ty | @backingInt(Zir.Inst.Ref.c_longdouble_type),
-                as_ty | @backingInt(Zir.Inst.Ref.f16_type),
-                as_ty | @backingInt(Zir.Inst.Ref.f32_type),
-                as_ty | @backingInt(Zir.Inst.Ref.f64_type),
-                as_ty | @backingInt(Zir.Inst.Ref.f80_type),
-                as_ty | @backingInt(Zir.Inst.Ref.f128_type),
-                as_ty | @backingInt(Zir.Inst.Ref.anyopaque_type),
-                as_ty | @backingInt(Zir.Inst.Ref.bool_type),
-                as_ty | @backingInt(Zir.Inst.Ref.void_type),
-                as_ty | @backingInt(Zir.Inst.Ref.type_type),
-                as_ty | @backingInt(Zir.Inst.Ref.anyerror_type),
-                as_ty | @backingInt(Zir.Inst.Ref.comptime_int_type),
-                as_ty | @backingInt(Zir.Inst.Ref.comptime_float_type),
-                as_ty | @backingInt(Zir.Inst.Ref.noreturn_type),
-                as_ty | @backingInt(Zir.Inst.Ref.anyframe_type),
-                as_ty | @backingInt(Zir.Inst.Ref.null_type),
-                as_ty | @backingInt(Zir.Inst.Ref.undefined_type),
-                as_ty | @backingInt(Zir.Inst.Ref.enum_literal_type),
-                as_ty | @backingInt(Zir.Inst.Ref.ptr_usize_type),
-                as_ty | @backingInt(Zir.Inst.Ref.ptr_const_comptime_int_type),
-                as_ty | @backingInt(Zir.Inst.Ref.manyptr_u8_type),
-                as_ty | @backingInt(Zir.Inst.Ref.manyptr_const_u8_type),
-                as_ty | @backingInt(Zir.Inst.Ref.manyptr_const_u8_sentinel_0_type),
-                as_ty | @backingInt(Zir.Inst.Ref.slice_const_u8_type),
-                as_ty | @backingInt(Zir.Inst.Ref.slice_const_u8_sentinel_0_type),
-                as_ty | @backingInt(Zir.Inst.Ref.anyerror_void_error_union_type),
-                as_ty | @backingInt(Zir.Inst.Ref.generic_poison_type),
-                as_ty | @backingInt(Zir.Inst.Ref.empty_tuple_type),
-                as_comptime_int | @backingInt(Zir.Inst.Ref.zero),
-                as_comptime_int | @backingInt(Zir.Inst.Ref.one),
-                as_comptime_int | @backingInt(Zir.Inst.Ref.negative_one),
-                as_usize | @backingInt(Zir.Inst.Ref.undef_usize),
-                as_usize | @backingInt(Zir.Inst.Ref.zero_usize),
-                as_usize | @backingInt(Zir.Inst.Ref.one_usize),
-                as_u1 | @backingInt(Zir.Inst.Ref.undef_u1),
-                as_u1 | @backingInt(Zir.Inst.Ref.zero_u1),
-                as_u1 | @backingInt(Zir.Inst.Ref.one_u1),
-                as_u8 | @backingInt(Zir.Inst.Ref.zero_u8),
-                as_u8 | @backingInt(Zir.Inst.Ref.one_u8),
-                as_u8 | @backingInt(Zir.Inst.Ref.four_u8),
-                as_bool | @backingInt(Zir.Inst.Ref.undef_bool),
-                as_bool | @backingInt(Zir.Inst.Ref.bool_true),
-                as_bool | @backingInt(Zir.Inst.Ref.bool_false),
-                as_void | @backingInt(Zir.Inst.Ref.void_value),
+                as_ty | @backingInt(Gir.Inst.Ref.u1_type),
+                as_ty | @backingInt(Gir.Inst.Ref.u8_type),
+                as_ty | @backingInt(Gir.Inst.Ref.i8_type),
+                as_ty | @backingInt(Gir.Inst.Ref.u16_type),
+                as_ty | @backingInt(Gir.Inst.Ref.u29_type),
+                as_ty | @backingInt(Gir.Inst.Ref.i16_type),
+                as_ty | @backingInt(Gir.Inst.Ref.u32_type),
+                as_ty | @backingInt(Gir.Inst.Ref.i32_type),
+                as_ty | @backingInt(Gir.Inst.Ref.u64_type),
+                as_ty | @backingInt(Gir.Inst.Ref.i64_type),
+                as_ty | @backingInt(Gir.Inst.Ref.u128_type),
+                as_ty | @backingInt(Gir.Inst.Ref.i128_type),
+                as_ty | @backingInt(Gir.Inst.Ref.usize_type),
+                as_ty | @backingInt(Gir.Inst.Ref.isize_type),
+                as_ty | @backingInt(Gir.Inst.Ref.c_char_type),
+                as_ty | @backingInt(Gir.Inst.Ref.c_short_type),
+                as_ty | @backingInt(Gir.Inst.Ref.c_ushort_type),
+                as_ty | @backingInt(Gir.Inst.Ref.c_int_type),
+                as_ty | @backingInt(Gir.Inst.Ref.c_uint_type),
+                as_ty | @backingInt(Gir.Inst.Ref.c_long_type),
+                as_ty | @backingInt(Gir.Inst.Ref.c_ulong_type),
+                as_ty | @backingInt(Gir.Inst.Ref.c_longlong_type),
+                as_ty | @backingInt(Gir.Inst.Ref.c_ulonglong_type),
+                as_ty | @backingInt(Gir.Inst.Ref.c_longdouble_type),
+                as_ty | @backingInt(Gir.Inst.Ref.f16_type),
+                as_ty | @backingInt(Gir.Inst.Ref.f32_type),
+                as_ty | @backingInt(Gir.Inst.Ref.f64_type),
+                as_ty | @backingInt(Gir.Inst.Ref.f80_type),
+                as_ty | @backingInt(Gir.Inst.Ref.f128_type),
+                as_ty | @backingInt(Gir.Inst.Ref.anyopaque_type),
+                as_ty | @backingInt(Gir.Inst.Ref.bool_type),
+                as_ty | @backingInt(Gir.Inst.Ref.void_type),
+                as_ty | @backingInt(Gir.Inst.Ref.type_type),
+                as_ty | @backingInt(Gir.Inst.Ref.anyerror_type),
+                as_ty | @backingInt(Gir.Inst.Ref.comptime_int_type),
+                as_ty | @backingInt(Gir.Inst.Ref.comptime_float_type),
+                as_ty | @backingInt(Gir.Inst.Ref.noreturn_type),
+                as_ty | @backingInt(Gir.Inst.Ref.anyframe_type),
+                as_ty | @backingInt(Gir.Inst.Ref.null_type),
+                as_ty | @backingInt(Gir.Inst.Ref.undefined_type),
+                as_ty | @backingInt(Gir.Inst.Ref.enum_literal_type),
+                as_ty | @backingInt(Gir.Inst.Ref.ptr_usize_type),
+                as_ty | @backingInt(Gir.Inst.Ref.ptr_const_comptime_int_type),
+                as_ty | @backingInt(Gir.Inst.Ref.manyptr_u8_type),
+                as_ty | @backingInt(Gir.Inst.Ref.manyptr_const_u8_type),
+                as_ty | @backingInt(Gir.Inst.Ref.manyptr_const_u8_sentinel_0_type),
+                as_ty | @backingInt(Gir.Inst.Ref.slice_const_u8_type),
+                as_ty | @backingInt(Gir.Inst.Ref.slice_const_u8_sentinel_0_type),
+                as_ty | @backingInt(Gir.Inst.Ref.anyerror_void_error_union_type),
+                as_ty | @backingInt(Gir.Inst.Ref.generic_poison_type),
+                as_ty | @backingInt(Gir.Inst.Ref.empty_tuple_type),
+                as_comptime_int | @backingInt(Gir.Inst.Ref.zero),
+                as_comptime_int | @backingInt(Gir.Inst.Ref.one),
+                as_comptime_int | @backingInt(Gir.Inst.Ref.negative_one),
+                as_usize | @backingInt(Gir.Inst.Ref.undef_usize),
+                as_usize | @backingInt(Gir.Inst.Ref.zero_usize),
+                as_usize | @backingInt(Gir.Inst.Ref.one_usize),
+                as_u1 | @backingInt(Gir.Inst.Ref.undef_u1),
+                as_u1 | @backingInt(Gir.Inst.Ref.zero_u1),
+                as_u1 | @backingInt(Gir.Inst.Ref.one_u1),
+                as_u8 | @backingInt(Gir.Inst.Ref.zero_u8),
+                as_u8 | @backingInt(Gir.Inst.Ref.one_u8),
+                as_u8 | @backingInt(Gir.Inst.Ref.four_u8),
+                as_bool | @backingInt(Gir.Inst.Ref.undef_bool),
+                as_bool | @backingInt(Gir.Inst.Ref.bool_true),
+                as_bool | @backingInt(Gir.Inst.Ref.bool_false),
+                as_void | @backingInt(Gir.Inst.Ref.void_value),
                 => return result, // type of result is already correct
 
-                as_bool | @backingInt(Zir.Inst.Ref.undef) => return .undef_bool,
-                as_usize | @backingInt(Zir.Inst.Ref.undef) => return .undef_usize,
-                as_usize | @backingInt(Zir.Inst.Ref.undef_u1) => return .undef_usize,
-                as_u1 | @backingInt(Zir.Inst.Ref.undef) => return .undef_u1,
+                as_bool | @backingInt(Gir.Inst.Ref.undef) => return .undef_bool,
+                as_usize | @backingInt(Gir.Inst.Ref.undef) => return .undef_usize,
+                as_usize | @backingInt(Gir.Inst.Ref.undef_u1) => return .undef_usize,
+                as_u1 | @backingInt(Gir.Inst.Ref.undef) => return .undef_u1,
 
-                as_usize | @backingInt(Zir.Inst.Ref.zero) => return .zero_usize,
-                as_u1 | @backingInt(Zir.Inst.Ref.zero) => return .zero_u1,
-                as_u8 | @backingInt(Zir.Inst.Ref.zero) => return .zero_u8,
-                as_usize | @backingInt(Zir.Inst.Ref.one) => return .one_usize,
-                as_u1 | @backingInt(Zir.Inst.Ref.one) => return .one_u1,
-                as_u8 | @backingInt(Zir.Inst.Ref.one) => return .one_u8,
-                as_comptime_int | @backingInt(Zir.Inst.Ref.zero_usize) => return .zero,
-                as_u1 | @backingInt(Zir.Inst.Ref.zero_usize) => return .zero_u1,
-                as_u8 | @backingInt(Zir.Inst.Ref.zero_usize) => return .zero_u8,
-                as_comptime_int | @backingInt(Zir.Inst.Ref.one_usize) => return .one,
-                as_u1 | @backingInt(Zir.Inst.Ref.one_usize) => return .one_u1,
-                as_u8 | @backingInt(Zir.Inst.Ref.one_usize) => return .one_u8,
-                as_comptime_int | @backingInt(Zir.Inst.Ref.zero_u1) => return .zero,
-                as_comptime_int | @backingInt(Zir.Inst.Ref.zero_u8) => return .zero,
-                as_usize | @backingInt(Zir.Inst.Ref.zero_u1) => return .zero_usize,
-                as_usize | @backingInt(Zir.Inst.Ref.zero_u8) => return .zero_usize,
-                as_comptime_int | @backingInt(Zir.Inst.Ref.one_u1) => return .one,
-                as_comptime_int | @backingInt(Zir.Inst.Ref.one_u8) => return .one,
-                as_usize | @backingInt(Zir.Inst.Ref.one_u1) => return .one_usize,
-                as_usize | @backingInt(Zir.Inst.Ref.one_u8) => return .one_usize,
+                as_usize | @backingInt(Gir.Inst.Ref.zero) => return .zero_usize,
+                as_u1 | @backingInt(Gir.Inst.Ref.zero) => return .zero_u1,
+                as_u8 | @backingInt(Gir.Inst.Ref.zero) => return .zero_u8,
+                as_usize | @backingInt(Gir.Inst.Ref.one) => return .one_usize,
+                as_u1 | @backingInt(Gir.Inst.Ref.one) => return .one_u1,
+                as_u8 | @backingInt(Gir.Inst.Ref.one) => return .one_u8,
+                as_comptime_int | @backingInt(Gir.Inst.Ref.zero_usize) => return .zero,
+                as_u1 | @backingInt(Gir.Inst.Ref.zero_usize) => return .zero_u1,
+                as_u8 | @backingInt(Gir.Inst.Ref.zero_usize) => return .zero_u8,
+                as_comptime_int | @backingInt(Gir.Inst.Ref.one_usize) => return .one,
+                as_u1 | @backingInt(Gir.Inst.Ref.one_usize) => return .one_u1,
+                as_u8 | @backingInt(Gir.Inst.Ref.one_usize) => return .one_u8,
+                as_comptime_int | @backingInt(Gir.Inst.Ref.zero_u1) => return .zero,
+                as_comptime_int | @backingInt(Gir.Inst.Ref.zero_u8) => return .zero,
+                as_usize | @backingInt(Gir.Inst.Ref.zero_u1) => return .zero_usize,
+                as_usize | @backingInt(Gir.Inst.Ref.zero_u8) => return .zero_usize,
+                as_comptime_int | @backingInt(Gir.Inst.Ref.one_u1) => return .one,
+                as_comptime_int | @backingInt(Gir.Inst.Ref.one_u8) => return .one,
+                as_usize | @backingInt(Gir.Inst.Ref.one_u1) => return .one_usize,
+                as_usize | @backingInt(Gir.Inst.Ref.one_u8) => return .one_usize,
 
                 // Need an explicit type coercion instruction.
-                else => return gz.addPlNode(ri.zirTag(), src_node, Zir.Inst.As{
+                else => return gz.addPlNode(ri.girTag(), src_node, Gir.Inst.As{
                     .dest_type = ty_inst,
                     .operand = result,
                 }),
             }
         },
         .ptr => |ptr_res| {
-            _ = try gz.addPlNode(.store_node, ptr_res.src_node orelse src_node, Zir.Inst.Bin{
+            _ = try gz.addPlNode(.store_node, ptr_res.src_node orelse src_node, Gir.Inst.Bin{
                 .lhs = ptr_res.inst,
                 .rhs = result,
             });
             return .void_value;
         },
         .inferred_ptr => |alloc| {
-            _ = try gz.addPlNode(.store_to_inferred_ptr, src_node, Zir.Inst.Bin{
+            _ = try gz.addPlNode(.store_to_inferred_ptr, src_node, Gir.Inst.Bin{
                 .lhs = alloc,
                 .rhs = result,
             });
@@ -11170,7 +11170,7 @@ fn rvalueInner(
         },
         .destructure => |destructure| {
             const components = destructure.components;
-            _ = try gz.addPlNode(.validate_destructure, src_node, Zir.Inst.ValidateDestructure{
+            _ = try gz.addPlNode(.validate_destructure, src_node, Gir.Inst.ValidateDestructure{
                 .operand = result,
                 .destructure_node = gz.nodeIndexToRelative(destructure.src_node),
                 .expect_len = @intCast(components.len),
@@ -11186,13 +11186,13 @@ fn rvalueInner(
                 });
                 switch (component) {
                     .typed_ptr => |ptr_res| {
-                        _ = try gz.addPlNode(.store_node, ptr_res.src_node orelse src_node, Zir.Inst.Bin{
+                        _ = try gz.addPlNode(.store_node, ptr_res.src_node orelse src_node, Gir.Inst.Bin{
                             .lhs = ptr_res.inst,
                             .rhs = elem_val,
                         });
                     },
                     .inferred_ptr => |ptr_inst| {
-                        _ = try gz.addPlNode(.store_to_inferred_ptr, src_node, Zir.Inst.Bin{
+                        _ = try gz.addPlNode(.store_to_inferred_ptr, src_node, Gir.Inst.Bin{
                             .lhs = ptr_inst,
                             .rhs = elem_val,
                         });
@@ -11315,7 +11315,7 @@ fn appendErrorNodeNotes(
     @branchHint(.cold);
     const gpa = astgen.gpa;
     const string_bytes = &astgen.string_bytes;
-    const msg: Zir.NullTerminatedString = @fromBackingInt(@intCast(string_bytes.items.len));
+    const msg: Gir.NullTerminatedString = @fromBackingInt(@intCast(string_bytes.items.len));
     try string_bytes.print(gpa, format ++ "\x00", args);
     const notes_index: u32 = if (notes.len != 0) blk: {
         const notes_start = astgen.extra.items.len;
@@ -11407,7 +11407,7 @@ fn appendErrorTokNotesOff(
     @branchHint(.cold);
     const gpa = astgen.gpa;
     const string_bytes = &astgen.string_bytes;
-    const msg: Zir.NullTerminatedString = @fromBackingInt(@intCast(string_bytes.items.len));
+    const msg: Gir.NullTerminatedString = @fromBackingInt(@intCast(string_bytes.items.len));
     try string_bytes.print(gpa, format ++ "\x00", args);
     const notes_index: u32 = if (notes.len != 0) blk: {
         const notes_start = astgen.extra.items.len;
@@ -11443,9 +11443,9 @@ fn errNoteTokOff(
 ) Allocator.Error!u32 {
     @branchHint(.cold);
     const string_bytes = &astgen.string_bytes;
-    const msg: Zir.NullTerminatedString = @fromBackingInt(@intCast(string_bytes.items.len));
+    const msg: Gir.NullTerminatedString = @fromBackingInt(@intCast(string_bytes.items.len));
     try string_bytes.print(astgen.gpa, format ++ "\x00", args);
-    return astgen.addExtra(Zir.Inst.CompileErrors.Item{
+    return astgen.addExtra(Gir.Inst.CompileErrors.Item{
         .msg = msg,
         .node = .none,
         .token = .fromToken(token),
@@ -11462,9 +11462,9 @@ fn errNoteNode(
 ) Allocator.Error!u32 {
     @branchHint(.cold);
     const string_bytes = &astgen.string_bytes;
-    const msg: Zir.NullTerminatedString = @fromBackingInt(@intCast(string_bytes.items.len));
+    const msg: Gir.NullTerminatedString = @fromBackingInt(@intCast(string_bytes.items.len));
     try string_bytes.print(astgen.gpa, format ++ "\x00", args);
-    return astgen.addExtra(Zir.Inst.CompileErrors.Item{
+    return astgen.addExtra(Gir.Inst.CompileErrors.Item{
         .msg = msg,
         .node = node.toOptional(),
         .token = .none,
@@ -11473,7 +11473,7 @@ fn errNoteNode(
     });
 }
 
-fn identAsString(astgen: *AstGen, ident_token: Ast.TokenIndex) !Zir.NullTerminatedString {
+fn identAsString(astgen: *AstGen, ident_token: Ast.TokenIndex) !Gir.NullTerminatedString {
     const gpa = astgen.gpa;
     const string_bytes = &astgen.string_bytes;
     const str_index: u32 = @intCast(string_bytes.items.len);
@@ -11494,7 +11494,7 @@ fn identAsString(astgen: *AstGen, ident_token: Ast.TokenIndex) !Zir.NullTerminat
     }
 }
 
-const IndexSlice = struct { index: Zir.NullTerminatedString, len: u32 };
+const IndexSlice = struct { index: Gir.NullTerminatedString, len: u32 };
 
 fn strLitAsString(astgen: *AstGen, str_lit_token: Ast.TokenIndex) !IndexSlice {
     const gpa = astgen.gpa;
@@ -11588,7 +11588,7 @@ const Scope = struct {
 
     fn parent(base: *Scope) ?*Scope {
         return switch (base.tag) {
-            .gen_zir => base.cast(GenZir).?.parent,
+            .gen_gir => base.cast(GenGir).?.parent,
             .local_val => base.cast(LocalVal).?.parent,
             .local_ptr => base.cast(LocalPtr).?.parent,
             .defer_normal, .defer_error => base.cast(Defer).?.parent,
@@ -11608,7 +11608,7 @@ const Scope = struct {
     }
 
     const Unwrapped = union(Tag) {
-        gen_zir: *GenZir,
+        gen_gir: *GenGir,
         local_val: *LocalVal,
         local_ptr: *LocalPtr,
         defer_normal: *Defer,
@@ -11618,7 +11618,7 @@ const Scope = struct {
     };
 
     const Tag = enum {
-        gen_zir,
+        gen_gir,
         local_val,
         local_ptr,
         defer_normal,
@@ -11642,10 +11642,10 @@ const Scope = struct {
     const LocalVal = struct {
         const base_tag: Tag = .local_val;
         base: Scope = Scope{ .tag = base_tag },
-        /// Parents can be: `LocalVal`, `LocalPtr`, `GenZir`, `Defer`, `Namespace`.
+        /// Parents can be: `LocalVal`, `LocalPtr`, `GenGir`, `Defer`, `Namespace`.
         parent: *Scope,
-        gen_zir: *GenZir,
-        inst: Zir.Inst.Ref,
+        gen_gir: *GenGir,
+        inst: Gir.Inst.Ref,
         /// Source location of the corresponding variable declaration.
         token_src: Ast.TokenIndex,
         /// Track the first identifier where it is referenced.
@@ -11656,7 +11656,7 @@ const Scope = struct {
         discarded: Ast.OptionalTokenIndex = .none,
         is_used_or_discarded: ?*bool = null,
         /// String table index.
-        name: Zir.NullTerminatedString,
+        name: Gir.NullTerminatedString,
         id_cat: IdCat,
     };
 
@@ -11666,10 +11666,10 @@ const Scope = struct {
     const LocalPtr = struct {
         const base_tag: Tag = .local_ptr;
         base: Scope = Scope{ .tag = base_tag },
-        /// Parents can be: `LocalVal`, `LocalPtr`, `GenZir`, `Defer`, `Namespace`.
+        /// Parents can be: `LocalVal`, `LocalPtr`, `GenGir`, `Defer`, `Namespace`.
         parent: *Scope,
-        gen_zir: *GenZir,
-        ptr: Zir.Inst.Ref,
+        gen_gir: *GenGir,
+        ptr: Gir.Inst.Ref,
         /// Source location of the corresponding variable declaration.
         token_src: Ast.TokenIndex,
         /// Track the first identifier where it is referenced.
@@ -11682,7 +11682,7 @@ const Scope = struct {
         /// If not, we know it can be `const`, so will emit a compile error if it is `var`.
         used_as_lvalue: bool = false,
         /// String table index.
-        name: Zir.NullTerminatedString,
+        name: Gir.NullTerminatedString,
         id_cat: IdCat,
         /// true means we find out during Sema whether the value is comptime.
         /// false means it is already known at AstGen the value is runtime-known.
@@ -11691,7 +11691,7 @@ const Scope = struct {
 
     const Defer = struct {
         base: Scope,
-        /// Parents can be: `LocalVal`, `LocalPtr`, `GenZir`, `Defer`, `Namespace`.
+        /// Parents can be: `LocalVal`, `LocalPtr`, `GenGir`, `Defer`, `Namespace`.
         parent: *Scope,
         index: u32,
         len: u32,
@@ -11705,21 +11705,21 @@ const Scope = struct {
         const base_tag: Tag = .namespace;
         base: Scope = Scope{ .tag = base_tag },
 
-        /// Parents can be: `LocalVal`, `LocalPtr`, `GenZir`, `Defer`, `Namespace`.
+        /// Parents can be: `LocalVal`, `LocalPtr`, `GenGir`, `Defer`, `Namespace`.
         parent: *Scope,
         /// Maps string table index to the source location of declaration,
         /// for the purposes of reporting name shadowing compile errors.
-        decls: std.AutoHashMapUnmanaged(Zir.NullTerminatedString, Ast.Node.Index) = .empty,
+        decls: std.AutoHashMapUnmanaged(Gir.NullTerminatedString, Ast.Node.Index) = .empty,
         node: Ast.Node.Index,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
         maybe_generic: bool,
 
         /// The astgen scope containing this namespace.
         /// Only valid during astgen.
-        declaring_gz: ?*GenZir,
+        declaring_gz: ?*GenGir,
 
         /// Set of captures used by this namespace.
-        captures: std.array_hash_map.Auto(Zir.Inst.Capture, Zir.NullTerminatedString) = .empty,
+        captures: std.array_hash_map.Auto(Gir.Inst.Capture, Gir.NullTerminatedString) = .empty,
 
         fn deinit(self: *Namespace, gpa: Allocator) void {
             self.decls.deinit(gpa);
@@ -11735,9 +11735,9 @@ const Scope = struct {
 };
 
 /// This is a temporary structure; references to it are valid only
-/// while constructing a `Zir`.
-const GenZir = struct {
-    const base_tag: Scope.Tag = .gen_zir;
+/// while constructing a `Gir`.
+const GenGir = struct {
+    const base_tag: Scope.Tag = .gen_gir;
     base: Scope = Scope{ .tag = base_tag },
     /// Whether we're already in a scope known to be comptime. This is set
     /// whenever we know Sema will analyze the current block with `is_comptime`,
@@ -11746,40 +11746,40 @@ const GenZir = struct {
     /// Whether we're in an expression within a `@TypeOf` operand. In this case,
     /// closure of runtime variables is permitted where it is usually not.
     is_typeof: bool = false,
-    /// This is set to true for a `GenZir` of a `block_inline`, indicating that
+    /// This is set to true for a `GenGir` of a `block_inline`, indicating that
     /// exits from this block should use `break_inline` rather than `break`.
     is_inline: bool = false,
     /// The containing decl AST node.
     src_baseline: Ast.Node.Index,
     /// The containing decl line index, absolute.
     decl_line: u32,
-    /// Parents can be: `LocalVal`, `LocalPtr`, `GenZir`, `Defer`, `Namespace`.
+    /// Parents can be: `LocalVal`, `LocalPtr`, `GenGir`, `Defer`, `Namespace`.
     parent: *Scope,
-    /// All `GenZir` scopes for the same ZIR share this.
+    /// All `GenGir` scopes for the same GIR share this.
     astgen: *AstGen,
     /// Keeps track of the list of instructions in this scope. Possibly shared.
     /// Indexes to instructions in `astgen`.
-    instructions: *ArrayList(Zir.Inst.Index),
-    /// A sub-block may share its instructions ArrayList with containing GenZir,
+    instructions: *ArrayList(Gir.Inst.Index),
+    /// A sub-block may share its instructions ArrayList with containing GenGir,
     /// if use is strictly nested. This saves prior size of list for unstacking.
     instructions_top: usize,
     label: ?Label = null,
-    /// If `true`, unlabeled `break` and `continue` exprs can target this `GenZir`.
+    /// If `true`, unlabeled `break` and `continue` exprs can target this `GenGir`.
     allow_unlabeled_control_flow: bool = false,
     /// If `label` is `null` and `unlabeled_control_flow_target` is `false`,
     /// this is unused and may be `undefined`.
     /// Otherwise, this is the target for a `break` instruction when a `break`
-    /// targets this `GenZir`.
-    break_target: Zir.Inst.Index = undefined,
+    /// targets this `GenGir`.
+    break_target: Gir.Inst.Index = undefined,
     /// If `label` is `null` and `unlabeled_control_flow_target` is `false`,
     /// this is unused and may be `undefined`.
     continue_target: union(enum) {
-        /// A `continue` cannot target this `GenZir`; emit an error.
+        /// A `continue` cannot target this `GenGir`; emit an error.
         none,
         /// Emit a `break` instruction targeting this block.
-        @"break": Zir.Inst.Index,
+        @"break": Gir.Inst.Index,
         /// Emit a `switch_continue` instruction targeting this `switch_block`.
-        switch_continue: Zir.Inst.Index,
+        switch_continue: Gir.Inst.Index,
     } = undefined,
     /// Only valid when setBreakResultInfo is called.
     break_result_info: AstGen.ResultInfo = undefined,
@@ -11788,43 +11788,43 @@ const GenZir = struct {
     continue_result_info: AstGen.ResultInfo = undefined,
 
     /// Non-`.none` when inside a structured concurrency `scope { ... }` block (`gig_scope_begin` ref).
-    active_scope: Zir.Inst.Ref = .none,
-    /// Set if this GenZir is a defer.
+    active_scope: Gir.Inst.Ref = .none,
+    /// Set if this GenGir is a defer.
     cur_defer_node: Ast.Node.OptionalIndex = .none,
-    // Set if this GenZir is a defer or it is inside a defer.
+    // Set if this GenGir is a defer or it is inside a defer.
     any_defer_node: Ast.Node.OptionalIndex = .none,
 
     const unstacked_top = std.math.maxInt(usize);
-    /// Call unstack before adding any new instructions to containing GenZir.
-    fn unstack(self: *GenZir) void {
+    /// Call unstack before adding any new instructions to containing GenGir.
+    fn unstack(self: *GenGir) void {
         if (self.instructions_top != unstacked_top) {
             self.instructions.items.len = self.instructions_top;
             self.instructions_top = unstacked_top;
         }
     }
 
-    fn isEmpty(self: *const GenZir) bool {
+    fn isEmpty(self: *const GenGir) bool {
         return (self.instructions_top == unstacked_top) or
             (self.instructions.items.len == self.instructions_top);
     }
 
-    fn instructionsSlice(self: *const GenZir) []Zir.Inst.Index {
+    fn instructionsSlice(self: *const GenGir) []Gir.Inst.Index {
         return if (self.instructions_top == unstacked_top)
-            &[0]Zir.Inst.Index{}
+            &[0]Gir.Inst.Index{}
         else
             self.instructions.items[self.instructions_top..];
     }
 
-    fn instructionsSliceUpto(self: *const GenZir, stacked_gz: *GenZir) []Zir.Inst.Index {
+    fn instructionsSliceUpto(self: *const GenGir, stacked_gz: *GenGir) []Gir.Inst.Index {
         return if (self.instructions_top == unstacked_top)
-            &[0]Zir.Inst.Index{}
+            &[0]Gir.Inst.Index{}
         else if (self.instructions == stacked_gz.instructions and stacked_gz.instructions_top != unstacked_top)
             self.instructions.items[self.instructions_top..stacked_gz.instructions_top]
         else
             self.instructions.items[self.instructions_top..];
     }
 
-    fn instructionsSliceUptoOpt(gz: *const GenZir, maybe_stacked_gz: ?*GenZir) []Zir.Inst.Index {
+    fn instructionsSliceUptoOpt(gz: *const GenGir, maybe_stacked_gz: ?*GenGir) []Gir.Inst.Index {
         if (maybe_stacked_gz) |stacked_gz| {
             return gz.instructionsSliceUpto(stacked_gz);
         } else {
@@ -11832,7 +11832,7 @@ const GenZir = struct {
         }
     }
 
-    fn makeSubBlock(gz: *GenZir, scope: *Scope) GenZir {
+    fn makeSubBlock(gz: *GenGir, scope: *Scope) GenGir {
         return .{
             .is_comptime = gz.is_comptime,
             .is_typeof = gz.is_typeof,
@@ -11854,7 +11854,7 @@ const GenZir = struct {
     };
 
     /// Assumes nothing stacked on `gz`.
-    fn endsWithNoReturn(gz: GenZir) bool {
+    fn endsWithNoReturn(gz: GenGir) bool {
         if (gz.isEmpty()) return false;
         const tags = gz.astgen.instructions.items(.tag);
         const last_inst = gz.instructions.items[gz.instructions.items.len - 1];
@@ -11862,7 +11862,7 @@ const GenZir = struct {
     }
 
     /// TODO all uses of this should be replaced with uses of `endsWithNoReturn`.
-    fn refIsNoReturn(gz: GenZir, inst_ref: Zir.Inst.Ref) bool {
+    fn refIsNoReturn(gz: GenGir, inst_ref: Gir.Inst.Ref) bool {
         if (inst_ref == .unreachable_value) return true;
         if (inst_ref.toIndex()) |inst_index| {
             return gz.astgen.instructions.items(.tag)[@backingInt(inst_index)].isNoReturn();
@@ -11870,17 +11870,17 @@ const GenZir = struct {
         return false;
     }
 
-    fn nodeIndexToRelative(gz: GenZir, node_index: Ast.Node.Index) Ast.Node.Offset {
+    fn nodeIndexToRelative(gz: GenGir, node_index: Ast.Node.Index) Ast.Node.Offset {
         return gz.src_baseline.toOffset(node_index);
     }
 
-    fn tokenIndexToRelative(gz: GenZir, token: Ast.TokenIndex) Ast.TokenOffset {
+    fn tokenIndexToRelative(gz: GenGir, token: Ast.TokenIndex) Ast.TokenOffset {
         return .init(gz.astgen.tree.firstToken(gz.src_baseline), token);
     }
 
-    fn setBreakResultInfo(gz: *GenZir, parent_ri: AstGen.ResultInfo) void {
+    fn setBreakResultInfo(gz: *GenGir, parent_ri: AstGen.ResultInfo) void {
         // Depending on whether the result location is a pointer or value, different
-        // ZIR needs to be generated. In the former case we rely on storing to the
+        // GIR needs to be generated. In the former case we rely on storing to the
         // pointer to communicate the result, and use breakvoid; in the latter case
         // the block break instructions will have the result values.
         switch (parent_ri.rl) {
@@ -11902,17 +11902,17 @@ const GenZir = struct {
     }
 
     /// Assumes nothing stacked on `gz`. Unstacks `gz`.
-    fn setBoolBrBody(gz: *GenZir, bool_br: Zir.Inst.Index, bool_br_lhs: Zir.Inst.Ref) !void {
+    fn setBoolBrBody(gz: *GenGir, bool_br: Gir.Inst.Index, bool_br_lhs: Gir.Inst.Ref) !void {
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
         const body = gz.instructionsSlice();
         const body_len = astgen.countBodyLenAfterFixups(body);
         try astgen.extra.ensureUnusedCapacity(
             gpa,
-            @typeInfo(Zir.Inst.BoolBr).@"struct".field_names.len + body_len,
+            @typeInfo(Gir.Inst.BoolBr).@"struct".field_names.len + body_len,
         );
-        const zir_datas = astgen.instructions.items(.data);
-        zir_datas[@backingInt(bool_br)].pl_node.payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.BoolBr{
+        const gir_datas = astgen.instructions.items(.data);
+        gir_datas[@backingInt(bool_br)].pl_node.payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.BoolBr{
             .lhs = bool_br_lhs,
             .body_len = body_len,
         });
@@ -11922,22 +11922,22 @@ const GenZir = struct {
 
     /// Assumes nothing stacked on `gz`. Unstacks `gz`.
     /// Asserts `inst` is not a `block_comptime`.
-    fn setBlockBody(gz: *GenZir, inst: Zir.Inst.Index) !void {
+    fn setBlockBody(gz: *GenGir, inst: Gir.Inst.Index) !void {
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
         const body = gz.instructionsSlice();
         const body_len = astgen.countBodyLenAfterFixups(body);
 
-        const zir_tags = astgen.instructions.items(.tag);
-        assert(zir_tags[@backingInt(inst)] != .block_comptime); // use `setComptimeBlockBody` instead
+        const gir_tags = astgen.instructions.items(.tag);
+        assert(gir_tags[@backingInt(inst)] != .block_comptime); // use `setComptimeBlockBody` instead
 
         try astgen.extra.ensureUnusedCapacity(
             gpa,
-            @typeInfo(Zir.Inst.Block).@"struct".field_names.len + body_len,
+            @typeInfo(Gir.Inst.Block).@"struct".field_names.len + body_len,
         );
-        const zir_datas = astgen.instructions.items(.data);
-        zir_datas[@backingInt(inst)].pl_node.payload_index = astgen.addExtraAssumeCapacity(
-            Zir.Inst.Block{ .body_len = body_len },
+        const gir_datas = astgen.instructions.items(.data);
+        gir_datas[@backingInt(inst)].pl_node.payload_index = astgen.addExtraAssumeCapacity(
+            Gir.Inst.Block{ .body_len = body_len },
         );
         astgen.appendBodyWithFixups(body);
         gz.unstack();
@@ -11945,22 +11945,22 @@ const GenZir = struct {
 
     /// Assumes nothing stacked on `gz`. Unstacks `gz`.
     /// Asserts `inst` is a `block_comptime`.
-    fn setBlockComptimeBody(gz: *GenZir, inst: Zir.Inst.Index, comptime_reason: frontend.SimpleComptimeReason) !void {
+    fn setBlockComptimeBody(gz: *GenGir, inst: Gir.Inst.Index, comptime_reason: frontend.SimpleComptimeReason) !void {
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
         const body = gz.instructionsSlice();
         const body_len = astgen.countBodyLenAfterFixups(body);
 
-        const zir_tags = astgen.instructions.items(.tag);
-        assert(zir_tags[@backingInt(inst)] == .block_comptime); // use `setBlockBody` instead
+        const gir_tags = astgen.instructions.items(.tag);
+        assert(gir_tags[@backingInt(inst)] == .block_comptime); // use `setBlockBody` instead
 
         try astgen.extra.ensureUnusedCapacity(
             gpa,
-            @typeInfo(Zir.Inst.BlockComptime).@"struct".field_names.len + body_len,
+            @typeInfo(Gir.Inst.BlockComptime).@"struct".field_names.len + body_len,
         );
-        const zir_datas = astgen.instructions.items(.data);
-        zir_datas[@backingInt(inst)].pl_node.payload_index = astgen.addExtraAssumeCapacity(
-            Zir.Inst.BlockComptime{
+        const gir_datas = astgen.instructions.items(.data);
+        gir_datas[@backingInt(inst)].pl_node.payload_index = astgen.addExtraAssumeCapacity(
+            Gir.Inst.BlockComptime{
                 .reason = comptime_reason,
                 .body_len = body_len,
             },
@@ -11970,18 +11970,18 @@ const GenZir = struct {
     }
 
     /// Assumes nothing stacked on `gz`. Unstacks `gz`.
-    fn setTryBody(gz: *GenZir, inst: Zir.Inst.Index, operand: Zir.Inst.Ref) !void {
+    fn setTryBody(gz: *GenGir, inst: Gir.Inst.Index, operand: Gir.Inst.Ref) !void {
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
         const body = gz.instructionsSlice();
         const body_len = astgen.countBodyLenAfterFixups(body);
         try astgen.extra.ensureUnusedCapacity(
             gpa,
-            @typeInfo(Zir.Inst.Try).@"struct".field_names.len + body_len,
+            @typeInfo(Gir.Inst.Try).@"struct".field_names.len + body_len,
         );
-        const zir_datas = astgen.instructions.items(.data);
-        zir_datas[@backingInt(inst)].pl_node.payload_index = astgen.addExtraAssumeCapacity(
-            Zir.Inst.Try{
+        const gir_datas = astgen.instructions.items(.data);
+        gir_datas[@backingInt(inst)].pl_node.payload_index = astgen.addExtraAssumeCapacity(
+            Gir.Inst.Try{
                 .operand = operand,
                 .body_len = body_len,
             },
@@ -11997,23 +11997,23 @@ const GenZir = struct {
     ///  * body_gz (top)
     /// Unstacks all of those except for `gz`.
     fn addFunc(
-        gz: *GenZir,
+        gz: *GenGir,
         args: struct {
             src_node: Ast.Node.Index,
             lbrace_line: u32 = 0,
             lbrace_column: u32 = 0,
-            param_block: Zir.Inst.Index,
+            param_block: Gir.Inst.Index,
 
-            ret_gz: ?*GenZir,
-            body_gz: ?*GenZir,
-            cc_gz: ?*GenZir,
+            ret_gz: ?*GenGir,
+            body_gz: ?*GenGir,
+            cc_gz: ?*GenGir,
 
-            ret_param_refs: []Zir.Inst.Index,
-            param_insts: []Zir.Inst.Index, // refs to params in `body_gz` should still be in `astgen.ref_table`
+            ret_param_refs: []Gir.Inst.Index,
+            param_insts: []Gir.Inst.Index, // refs to params in `body_gz` should still be in `astgen.ref_table`
             ret_ty_is_generic: bool,
 
-            cc_ref: Zir.Inst.Ref,
-            ret_ref: Zir.Inst.Ref,
+            cc_ref: Gir.Inst.Ref,
+            ret_ref: Gir.Inst.Ref,
 
             noalias_bits: u32,
             is_var_args: bool,
@@ -12025,29 +12025,29 @@ const GenZir = struct {
             /// Ignored if `body_gz == null`.
             proto_hash: frontend.SrcHash,
         },
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         assert(args.src_node != .root);
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
         const ret_ref = if (args.ret_ref == .void_type) .none else args.ret_ref;
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
 
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
         try astgen.instructions.ensureUnusedCapacity(gpa, 1);
 
         const body, const cc_body, const ret_body = bodies: {
-            var stacked_gz: ?*GenZir = null;
-            const body: []const Zir.Inst.Index = if (args.body_gz) |body_gz| body: {
+            var stacked_gz: ?*GenGir = null;
+            const body: []const Gir.Inst.Index = if (args.body_gz) |body_gz| body: {
                 const body = body_gz.instructionsSliceUptoOpt(stacked_gz);
                 stacked_gz = body_gz;
                 break :body body;
             } else &.{};
-            const ret_body: []const Zir.Inst.Index = if (args.ret_gz) |ret_gz| body: {
+            const ret_body: []const Gir.Inst.Index = if (args.ret_gz) |ret_gz| body: {
                 const ret_body = ret_gz.instructionsSliceUptoOpt(stacked_gz);
                 stacked_gz = ret_gz;
                 break :body ret_body;
             } else &.{};
-            const cc_body: []const Zir.Inst.Index = if (args.cc_gz) |cc_gz| body: {
+            const cc_body: []const Gir.Inst.Index = if (args.cc_gz) |cc_gz| body: {
                 const cc_body = cc_gz.instructionsSliceUptoOpt(stacked_gz);
                 stacked_gz = cc_gz;
                 break :body cc_body;
@@ -12087,20 +12087,20 @@ const GenZir = struct {
 
         const body_len = astgen.countBodyLenAfterFixupsExtraRefs(body, args.param_insts);
 
-        const tag: Zir.Inst.Tag, const payload_index: u32 = if (args.cc_ref != .none or
+        const tag: Gir.Inst.Tag, const payload_index: u32 = if (args.cc_ref != .none or
             args.is_var_args or args.noalias_bits != 0 or args.is_noinline or
             args.is_unsafe or args.return_region_deps != 0)
         inst_info: {
             try astgen.extra.ensureUnusedCapacity(
                 gpa,
-                @typeInfo(Zir.Inst.FuncFancy).@"struct".field_names.len +
+                @typeInfo(Gir.Inst.FuncFancy).@"struct".field_names.len +
                     fancyFnExprExtraLen(astgen, &.{}, cc_body, args.cc_ref) +
                     fancyFnExprExtraLen(astgen, args.ret_param_refs, ret_body, ret_ref) +
                     body_len + src_locs_and_hash.len +
                     @intFromBool(args.noalias_bits != 0) +
                     @intFromBool(args.return_region_deps != 0),
             );
-            const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.FuncFancy{
+            const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.FuncFancy{
                 .param_block = args.param_block,
                 .body_len = body_len,
                 .bits = .{
@@ -12121,12 +12121,12 @@ const GenZir = struct {
                 },
             });
 
-            const zir_datas = astgen.instructions.items(.data);
+            const gir_datas = astgen.instructions.items(.data);
             if (cc_body.len != 0) {
                 astgen.extra.appendAssumeCapacity(astgen.countBodyLenAfterFixups(cc_body));
                 astgen.appendBodyWithFixups(cc_body);
-                const break_extra = zir_datas[@backingInt(cc_body[cc_body.len - 1])].@"break".payload_index;
-                astgen.extra.items[break_extra + std.meta.fieldIndex(Zir.Inst.Break, "block_inst").?] =
+                const break_extra = gir_datas[@backingInt(cc_body[cc_body.len - 1])].@"break".payload_index;
+                astgen.extra.items[break_extra + std.meta.fieldIndex(Gir.Inst.Break, "block_inst").?] =
                     @backingInt(new_index);
             } else if (args.cc_ref != .none) {
                 astgen.extra.appendAssumeCapacity(@backingInt(args.cc_ref));
@@ -12138,8 +12138,8 @@ const GenZir = struct {
                 );
                 astgen.appendBodyWithFixups(args.ret_param_refs);
                 astgen.appendBodyWithFixups(ret_body);
-                const break_extra = zir_datas[@backingInt(ret_body[ret_body.len - 1])].@"break".payload_index;
-                astgen.extra.items[break_extra + std.meta.fieldIndex(Zir.Inst.Break, "block_inst").?] =
+                const break_extra = gir_datas[@backingInt(ret_body[ret_body.len - 1])].@"break".payload_index;
+                astgen.extra.items[break_extra + std.meta.fieldIndex(Gir.Inst.Break, "block_inst").?] =
                     @backingInt(new_index);
             } else if (ret_ref != .none) {
                 astgen.extra.appendAssumeCapacity(@backingInt(ret_ref));
@@ -12159,7 +12159,7 @@ const GenZir = struct {
         } else inst_info: {
             try astgen.extra.ensureUnusedCapacity(
                 gpa,
-                @typeInfo(Zir.Inst.Func).@"struct".field_names.len + 1 +
+                @typeInfo(Gir.Inst.Func).@"struct".field_names.len + 1 +
                     fancyFnExprExtraLen(astgen, args.ret_param_refs, ret_body, ret_ref) +
                     body_len + src_locs_and_hash.len,
             );
@@ -12169,7 +12169,7 @@ const GenZir = struct {
             else
                 @intFromBool(ret_ref != .none);
 
-            const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.Func{
+            const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.Func{
                 .param_block = args.param_block,
                 .ret_ty = .{
                     .body_len = @intCast(ret_body_len),
@@ -12177,13 +12177,13 @@ const GenZir = struct {
                 },
                 .body_len = body_len,
             });
-            const zir_datas = astgen.instructions.items(.data);
+            const gir_datas = astgen.instructions.items(.data);
             if (ret_body.len != 0) {
                 astgen.appendBodyWithFixups(args.ret_param_refs);
                 astgen.appendBodyWithFixups(ret_body);
 
-                const break_extra = zir_datas[@backingInt(ret_body[ret_body.len - 1])].@"break".payload_index;
-                astgen.extra.items[break_extra + std.meta.fieldIndex(Zir.Inst.Break, "block_inst").?] =
+                const break_extra = gir_datas[@backingInt(ret_body[ret_body.len - 1])].@"break".payload_index;
+                astgen.extra.items[break_extra + std.meta.fieldIndex(Gir.Inst.Break, "block_inst").?] =
                     @backingInt(new_index);
             } else if (ret_ref != .none) {
                 astgen.extra.appendAssumeCapacity(@backingInt(ret_ref));
@@ -12213,28 +12213,28 @@ const GenZir = struct {
         return new_index.toRef();
     }
 
-    fn fancyFnExprExtraLen(astgen: *AstGen, param_refs_body: []const Zir.Inst.Index, main_body: []const Zir.Inst.Index, ref: Zir.Inst.Ref) u32 {
+    fn fancyFnExprExtraLen(astgen: *AstGen, param_refs_body: []const Gir.Inst.Index, main_body: []const Gir.Inst.Index, ref: Gir.Inst.Ref) u32 {
         return countBodyLenAfterFixups(astgen, param_refs_body) +
             countBodyLenAfterFixups(astgen, main_body) +
             // If there is a body, we need an element for its length; otherwise, if there is a ref, we need to include that.
             @intFromBool(main_body.len > 0 or ref != .none);
     }
 
-    fn addInt(gz: *GenZir, integer: u64) !Zir.Inst.Ref {
+    fn addInt(gz: *GenGir, integer: u64) !Gir.Inst.Ref {
         return gz.add(.{
             .tag = .int,
             .data = .{ .int = integer },
         });
     }
 
-    fn addIntBig(gz: *GenZir, limbs: []const std.math.big.Limb) !Zir.Inst.Ref {
+    fn addIntBig(gz: *GenGir, limbs: []const std.math.big.Limb) !Gir.Inst.Ref {
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
         try astgen.instructions.ensureUnusedCapacity(gpa, 1);
         try astgen.string_bytes.ensureUnusedCapacity(gpa, @sizeOf(std.math.big.Limb) * limbs.len);
 
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
         astgen.instructions.appendAssumeCapacity(.{
             .tag = .int_big,
             .data = .{ .str = .{
@@ -12247,7 +12247,7 @@ const GenZir = struct {
         return new_index.toRef();
     }
 
-    fn addFloat(gz: *GenZir, number: f64) !Zir.Inst.Ref {
+    fn addFloat(gz: *GenGir, number: f64) !Gir.Inst.Ref {
         return gz.add(.{
             .tag = .float,
             .data = .{ .float = number },
@@ -12255,12 +12255,12 @@ const GenZir = struct {
     }
 
     fn addUnNode(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        operand: Zir.Inst.Ref,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        operand: Gir.Inst.Ref,
         /// Absolute node index. This function does the conversion to offset from Decl.
         src_node: Ast.Node.Index,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         assert(operand != .none);
         return gz.add(.{
             .tag = tag,
@@ -12272,14 +12272,14 @@ const GenZir = struct {
     }
 
     fn makeUnNode(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        operand: Zir.Inst.Ref,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        operand: Gir.Inst.Ref,
         /// Absolute node index. This function does the conversion to offset from Decl.
         src_node: Ast.Node.Index,
-    ) !Zir.Inst.Index {
+    ) !Gir.Inst.Index {
         assert(operand != .none);
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
         try gz.astgen.instructions.append(gz.astgen.gpa, .{
             .tag = tag,
             .data = .{ .un_node = .{
@@ -12291,18 +12291,18 @@ const GenZir = struct {
     }
 
     fn addPlNode(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
         /// Absolute node index. This function does the conversion to offset from Decl.
         src_node: Ast.Node.Index,
         extra: anytype,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         const gpa = gz.astgen.gpa;
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
         try gz.astgen.instructions.ensureUnusedCapacity(gpa, 1);
 
         const payload_index = try gz.astgen.addExtra(extra);
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
         gz.astgen.instructions.appendAssumeCapacity(.{
             .tag = tag,
             .data = .{ .pl_node = .{
@@ -12315,12 +12315,12 @@ const GenZir = struct {
     }
 
     fn addPlNodePayloadIndex(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
         /// Absolute node index. This function does the conversion to offset from Decl.
         src_node: Ast.Node.Index,
         payload_index: u32,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         return try gz.add(.{
             .tag = tag,
             .data = .{ .pl_node = .{
@@ -12332,24 +12332,24 @@ const GenZir = struct {
 
     /// Supports `param_gz` stacked on `gz`. Assumes nothing stacked on `param_gz`. Unstacks `param_gz`.
     fn addParam(
-        gz: *GenZir,
-        param_gz: *GenZir,
+        gz: *GenGir,
+        param_gz: *GenGir,
         /// Previous parameters, which might be referenced in `param_gz` (the new parameter type).
         /// `ref`s of these instructions will be put into this param's type body, and removed from `AstGen.ref_table`.
-        prev_param_insts: []const Zir.Inst.Index,
+        prev_param_insts: []const Gir.Inst.Index,
         ty_is_generic: bool,
-        tag: Zir.Inst.Tag,
+        tag: Gir.Inst.Tag,
         /// Absolute token index. This function does the conversion to Decl offset.
         abs_tok_index: Ast.TokenIndex,
-        name: Zir.NullTerminatedString,
-    ) !Zir.Inst.Index {
+        name: Gir.NullTerminatedString,
+    ) !Gir.Inst.Index {
         const gpa = gz.astgen.gpa;
         const param_body = param_gz.instructionsSlice();
         const body_len = gz.astgen.countBodyLenAfterFixupsExtraRefs(param_body, prev_param_insts);
         try gz.astgen.instructions.ensureUnusedCapacity(gpa, 1);
-        try gz.astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.Param).@"struct".field_names.len + body_len);
+        try gz.astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.Param).@"struct".field_names.len + body_len);
 
-        const payload_index = gz.astgen.addExtraAssumeCapacity(Zir.Inst.Param{
+        const payload_index = gz.astgen.addExtraAssumeCapacity(Gir.Inst.Param{
             .name = name,
             .type = .{
                 .body_len = @intCast(body_len),
@@ -12359,7 +12359,7 @@ const GenZir = struct {
         gz.astgen.appendBodyWithFixupsExtraRefsArrayList(&gz.astgen.extra, param_body, prev_param_insts);
         param_gz.unstack();
 
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
         gz.astgen.instructions.appendAssumeCapacity(.{
             .tag = tag,
             .data = .{ .pl_tok = .{
@@ -12371,27 +12371,27 @@ const GenZir = struct {
         return new_index;
     }
 
-    fn addStdLangValue(gz: *GenZir, src_node: Ast.Node.Index, val: Zir.Inst.StdLangValue) !Zir.Inst.Ref {
+    fn addStdLangValue(gz: *GenGir, src_node: Ast.Node.Index, val: Gir.Inst.StdLangValue) !Gir.Inst.Ref {
         return addExtendedNodeSmall(gz, .std_lang_value, src_node, @backingInt(val));
     }
 
-    fn addExtendedPayload(gz: *GenZir, opcode: Zir.Inst.Extended, extra: anytype) !Zir.Inst.Ref {
+    fn addExtendedPayload(gz: *GenGir, opcode: Gir.Inst.Extended, extra: anytype) !Gir.Inst.Ref {
         return addExtendedPayloadSmall(gz, opcode, undefined, extra);
     }
 
     fn addExtendedPayloadSmall(
-        gz: *GenZir,
-        opcode: Zir.Inst.Extended,
+        gz: *GenGir,
+        opcode: Gir.Inst.Extended,
         small: u16,
         extra: anytype,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         const gpa = gz.astgen.gpa;
 
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
         try gz.astgen.instructions.ensureUnusedCapacity(gpa, 1);
 
         const payload_index = try gz.astgen.addExtra(extra);
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
         gz.astgen.instructions.appendAssumeCapacity(.{
             .tag = .extended,
             .data = .{ .extended = .{
@@ -12405,11 +12405,11 @@ const GenZir = struct {
     }
 
     fn addExtendedMultiOp(
-        gz: *GenZir,
-        opcode: Zir.Inst.Extended,
+        gz: *GenGir,
+        opcode: Gir.Inst.Extended,
         node: Ast.Node.Index,
-        operands: []const Zir.Inst.Ref,
-    ) !Zir.Inst.Ref {
+        operands: []const Gir.Inst.Ref,
+    ) !Gir.Inst.Ref {
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
 
@@ -12417,13 +12417,13 @@ const GenZir = struct {
         try astgen.instructions.ensureUnusedCapacity(gpa, 1);
         try astgen.extra.ensureUnusedCapacity(
             gpa,
-            @typeInfo(Zir.Inst.NodeMultiOp).@"struct".field_names.len + operands.len,
+            @typeInfo(Gir.Inst.NodeMultiOp).@"struct".field_names.len + operands.len,
         );
 
-        const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.NodeMultiOp{
+        const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.NodeMultiOp{
             .src_node = gz.nodeIndexToRelative(node),
         });
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
         astgen.instructions.appendAssumeCapacity(.{
             .tag = .extended,
             .data = .{ .extended = .{
@@ -12438,17 +12438,17 @@ const GenZir = struct {
     }
 
     fn addExtendedMultiOpPayloadIndex(
-        gz: *GenZir,
-        opcode: Zir.Inst.Extended,
+        gz: *GenGir,
+        opcode: Gir.Inst.Extended,
         payload_index: u32,
         trailing_len: usize,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
 
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
         try astgen.instructions.ensureUnusedCapacity(gpa, 1);
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
         astgen.instructions.appendAssumeCapacity(.{
             .tag = .extended,
             .data = .{ .extended = .{
@@ -12462,17 +12462,17 @@ const GenZir = struct {
     }
 
     fn addExtendedNodeSmall(
-        gz: *GenZir,
-        opcode: Zir.Inst.Extended,
+        gz: *GenGir,
+        opcode: Gir.Inst.Extended,
         src_node: Ast.Node.Index,
         small: u16,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
 
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
         try astgen.instructions.ensureUnusedCapacity(gpa, 1);
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
         astgen.instructions.appendAssumeCapacity(.{
             .tag = .extended,
             .data = .{ .extended = .{
@@ -12486,12 +12486,12 @@ const GenZir = struct {
     }
 
     fn addUnTok(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        operand: Zir.Inst.Ref,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        operand: Gir.Inst.Ref,
         /// Absolute token index. This function does the conversion to Decl offset.
         abs_tok_index: Ast.TokenIndex,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         assert(operand != .none);
         return gz.add(.{
             .tag = tag,
@@ -12503,14 +12503,14 @@ const GenZir = struct {
     }
 
     fn makeUnTok(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        operand: Zir.Inst.Ref,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        operand: Gir.Inst.Ref,
         /// Absolute token index. This function does the conversion to Decl offset.
         abs_tok_index: Ast.TokenIndex,
-    ) !Zir.Inst.Index {
+    ) !Gir.Inst.Index {
         const astgen = gz.astgen;
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
         assert(operand != .none);
         try astgen.instructions.append(astgen.gpa, .{
             .tag = tag,
@@ -12523,12 +12523,12 @@ const GenZir = struct {
     }
 
     fn addStrTok(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        str_index: Zir.NullTerminatedString,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        str_index: Gir.NullTerminatedString,
         /// Absolute token index. This function does the conversion to Decl offset.
         abs_tok_index: Ast.TokenIndex,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         return gz.add(.{
             .tag = tag,
             .data = .{ .str_tok = .{
@@ -12539,12 +12539,12 @@ const GenZir = struct {
     }
 
     fn addSaveErrRetIndex(
-        gz: *GenZir,
+        gz: *GenGir,
         cond: union(enum) {
             always: void,
-            if_of_error_type: Zir.Inst.Ref,
+            if_of_error_type: Gir.Inst.Ref,
         },
-    ) !Zir.Inst.Index {
+    ) !Gir.Inst.Index {
         return gz.addAsIndex(.{
             .tag = .save_err_ret_index,
             .data = .{ .save_err_ret_index = .{
@@ -12558,18 +12558,18 @@ const GenZir = struct {
 
     const BranchTarget = union(enum) {
         ret,
-        block: Zir.Inst.Index,
+        block: Gir.Inst.Index,
     };
 
     fn addRestoreErrRetIndex(
-        gz: *GenZir,
+        gz: *GenGir,
         bt: BranchTarget,
         cond: union(enum) {
             always: void,
-            if_non_error: Zir.Inst.Ref,
+            if_non_error: Gir.Inst.Ref,
         },
         src_node: Ast.Node.Index,
-    ) !Zir.Inst.Index {
+    ) !Gir.Inst.Index {
         switch (cond) {
             .always => return gz.addAsIndex(.{
                 .tag = .restore_err_ret_index_unconditional,
@@ -12591,7 +12591,7 @@ const GenZir = struct {
                 }),
                 .block => |block| return (try gz.addExtendedPayload(
                     .restore_err_ret_index,
-                    Zir.Inst.RestoreErrRetIndex{
+                    Gir.Inst.RestoreErrRetIndex{
                         .src_node = gz.nodeIndexToRelative(src_node),
                         .block = block.toRef(),
                         .operand = operand,
@@ -12602,11 +12602,11 @@ const GenZir = struct {
     }
 
     fn addBreak(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        block_inst: Zir.Inst.Index,
-        operand: Zir.Inst.Ref,
-    ) !Zir.Inst.Index {
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        block_inst: Gir.Inst.Index,
+        operand: Gir.Inst.Ref,
+    ) !Gir.Inst.Index {
         const gpa = gz.astgen.gpa;
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
 
@@ -12616,21 +12616,21 @@ const GenZir = struct {
     }
 
     fn makeBreak(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        block_inst: Zir.Inst.Index,
-        operand: Zir.Inst.Ref,
-    ) !Zir.Inst.Index {
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        block_inst: Gir.Inst.Index,
+        operand: Gir.Inst.Ref,
+    ) !Gir.Inst.Index {
         return gz.makeBreakCommon(tag, block_inst, operand, null);
     }
 
     fn addBreakWithSrcNode(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        block_inst: Zir.Inst.Index,
-        operand: Zir.Inst.Ref,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        block_inst: Gir.Inst.Index,
+        operand: Gir.Inst.Ref,
         operand_src_node: Ast.Node.Index,
-    ) !Zir.Inst.Index {
+    ) !Gir.Inst.Index {
         const gpa = gz.astgen.gpa;
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
 
@@ -12640,32 +12640,32 @@ const GenZir = struct {
     }
 
     fn makeBreakWithSrcNode(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        block_inst: Zir.Inst.Index,
-        operand: Zir.Inst.Ref,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        block_inst: Gir.Inst.Index,
+        operand: Gir.Inst.Ref,
         operand_src_node: Ast.Node.Index,
-    ) !Zir.Inst.Index {
+    ) !Gir.Inst.Index {
         return gz.makeBreakCommon(tag, block_inst, operand, operand_src_node);
     }
 
     fn makeBreakCommon(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        block_inst: Zir.Inst.Index,
-        operand: Zir.Inst.Ref,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        block_inst: Gir.Inst.Index,
+        operand: Gir.Inst.Ref,
         operand_src_node: ?Ast.Node.Index,
-    ) !Zir.Inst.Index {
+    ) !Gir.Inst.Index {
         const gpa = gz.astgen.gpa;
         try gz.astgen.instructions.ensureUnusedCapacity(gpa, 1);
-        try gz.astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.Break).@"struct".field_names.len);
+        try gz.astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.Break).@"struct".field_names.len);
 
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
         gz.astgen.instructions.appendAssumeCapacity(.{
             .tag = tag,
             .data = .{ .@"break" = .{
                 .operand = operand,
-                .payload_index = gz.astgen.addExtraAssumeCapacity(Zir.Inst.Break{
+                .payload_index = gz.astgen.addExtraAssumeCapacity(Gir.Inst.Break{
                     .operand_src_node = if (operand_src_node) |src_node|
                         gz.nodeIndexToRelative(src_node).toOptional()
                     else
@@ -12678,11 +12678,11 @@ const GenZir = struct {
     }
 
     fn addBin(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        lhs: Zir.Inst.Ref,
-        rhs: Zir.Inst.Ref,
-    ) !Zir.Inst.Ref {
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        lhs: Gir.Inst.Ref,
+        rhs: Gir.Inst.Ref,
+    ) !Gir.Inst.Ref {
         assert(lhs != .none);
         assert(rhs != .none);
         return gz.add(.{
@@ -12694,7 +12694,7 @@ const GenZir = struct {
         });
     }
 
-    fn addDefer(gz: *GenZir, index: u32, len: u32) !void {
+    fn addDefer(gz: *GenGir, index: u32, len: u32) !void {
         _ = try gz.add(.{
             .tag = .@"defer",
             .data = .{ .@"defer" = .{
@@ -12705,11 +12705,11 @@ const GenZir = struct {
     }
 
     fn addDecl(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
         decl_index: u32,
         src_node: Ast.Node.Index,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         return gz.add(.{
             .tag = tag,
             .data = .{ .pl_node = .{
@@ -12720,11 +12720,11 @@ const GenZir = struct {
     }
 
     fn addNode(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
         /// Absolute node index. This function does the conversion to offset from Decl.
         src_node: Ast.Node.Index,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         return gz.add(.{
             .tag = tag,
             .data = .{ .node = gz.nodeIndexToRelative(src_node) },
@@ -12732,12 +12732,12 @@ const GenZir = struct {
     }
 
     fn addInstNode(
-        gz: *GenZir,
-        tag: Zir.Inst.Tag,
-        inst: Zir.Inst.Index,
+        gz: *GenGir,
+        tag: Gir.Inst.Tag,
+        inst: Gir.Inst.Index,
         /// Absolute node index. This function does the conversion to offset from Decl.
         src_node: Ast.Node.Index,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         return gz.add(.{
             .tag = tag,
             .data = .{ .inst_node = .{
@@ -12748,11 +12748,11 @@ const GenZir = struct {
     }
 
     fn addNodeExtended(
-        gz: *GenZir,
-        opcode: Zir.Inst.Extended,
+        gz: *GenGir,
+        opcode: Gir.Inst.Extended,
         /// Absolute node index. This function does the conversion to offset from Decl.
         src_node: Ast.Node.Index,
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         return gz.add(.{
             .tag = .extended,
             .data = .{ .extended = .{
@@ -12764,16 +12764,16 @@ const GenZir = struct {
     }
 
     fn addAllocExtended(
-        gz: *GenZir,
+        gz: *GenGir,
         args: struct {
             /// Absolute node index. This function does the conversion to offset from Decl.
             node: Ast.Node.Index,
-            type_inst: Zir.Inst.Ref,
-            align_inst: Zir.Inst.Ref,
+            type_inst: Gir.Inst.Ref,
+            align_inst: Gir.Inst.Ref,
             is_const: bool,
             is_comptime: bool,
         },
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
 
@@ -12781,11 +12781,11 @@ const GenZir = struct {
         try astgen.instructions.ensureUnusedCapacity(gpa, 1);
         try astgen.extra.ensureUnusedCapacity(
             gpa,
-            @typeInfo(Zir.Inst.AllocExtended).@"struct".field_names.len +
+            @typeInfo(Gir.Inst.AllocExtended).@"struct".field_names.len +
                 @intFromBool(args.type_inst != .none) +
                 @intFromBool(args.align_inst != .none),
         );
-        const payload_index = gz.astgen.addExtraAssumeCapacity(Zir.Inst.AllocExtended{
+        const payload_index = gz.astgen.addExtraAssumeCapacity(Gir.Inst.AllocExtended{
             .src_node = gz.nodeIndexToRelative(args.node),
         });
         if (args.type_inst != .none) {
@@ -12801,7 +12801,7 @@ const GenZir = struct {
         const is_comptime: u4 = @intFromBool(args.is_comptime);
         const small: u16 = has_type | (has_align << 1) | (is_const << 2) | (is_comptime << 3);
 
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
         astgen.instructions.appendAssumeCapacity(.{
             .tag = .extended,
             .data = .{ .extended = .{
@@ -12815,29 +12815,29 @@ const GenZir = struct {
     }
 
     fn addAsm(
-        gz: *GenZir,
+        gz: *GenGir,
         args: struct {
-            tag: Zir.Inst.Extended,
+            tag: Gir.Inst.Extended,
             /// Absolute node index. This function does the conversion to offset from Decl.
             node: Ast.Node.Index,
-            asm_source: Zir.NullTerminatedString,
+            asm_source: Gir.NullTerminatedString,
             output_type_bits: u32,
             is_volatile: bool,
-            outputs: []const Zir.Inst.Asm.Output,
-            inputs: []const Zir.Inst.Asm.Input,
-            clobbers: Zir.Inst.Ref,
+            outputs: []const Gir.Inst.Asm.Output,
+            inputs: []const Gir.Inst.Asm.Input,
+            clobbers: Gir.Inst.Ref,
         },
-    ) !Zir.Inst.Ref {
+    ) !Gir.Inst.Ref {
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
 
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
         try astgen.instructions.ensureUnusedCapacity(gpa, 1);
-        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.Asm).@"struct".field_names.len +
-            args.outputs.len * @typeInfo(Zir.Inst.Asm.Output).@"struct".field_names.len +
-            args.inputs.len * @typeInfo(Zir.Inst.Asm.Input).@"struct".field_names.len);
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.Asm).@"struct".field_names.len +
+            args.outputs.len * @typeInfo(Gir.Inst.Asm.Output).@"struct".field_names.len +
+            args.inputs.len * @typeInfo(Gir.Inst.Asm.Input).@"struct".field_names.len);
 
-        const payload_index = gz.astgen.addExtraAssumeCapacity(Zir.Inst.Asm{
+        const payload_index = gz.astgen.addExtraAssumeCapacity(Gir.Inst.Asm{
             .src_node = gz.nodeIndexToRelative(args.node),
             .asm_source = args.asm_source,
             .output_type_bits = args.output_type_bits,
@@ -12850,13 +12850,13 @@ const GenZir = struct {
             _ = gz.astgen.addExtraAssumeCapacity(input);
         }
 
-        const small: Zir.Inst.Asm.Small = .{
+        const small: Gir.Inst.Asm.Small = .{
             .is_volatile = args.is_volatile,
             .outputs_len = @intCast(args.outputs.len),
             .inputs_len = @intCast(args.inputs.len),
         };
 
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
         astgen.instructions.appendAssumeCapacity(.{
             .tag = .extended,
             .data = .{ .extended = .{
@@ -12869,11 +12869,11 @@ const GenZir = struct {
         return new_index.toRef();
     }
 
-    /// Note that this returns a `Zir.Inst.Index` not a ref.
+    /// Note that this returns a `Gir.Inst.Index` not a ref.
     /// Does *not* append the block instruction to the scope.
     /// Leaves the `payload_index` field undefined.
-    fn makeBlockInst(gz: *GenZir, tag: Zir.Inst.Tag, node: Ast.Node.Index) !Zir.Inst.Index {
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+    fn makeBlockInst(gz: *GenGir, tag: Gir.Inst.Tag, node: Ast.Node.Index) !Gir.Inst.Index {
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
         const gpa = gz.astgen.gpa;
         try gz.astgen.instructions.append(gpa, .{
             .tag = tag,
@@ -12885,11 +12885,11 @@ const GenZir = struct {
         return new_index;
     }
 
-    /// Note that this returns a `Zir.Inst.Index` not a ref.
+    /// Note that this returns a `Gir.Inst.Index` not a ref.
     /// Does *not* append the block instruction to the scope.
     /// Leaves the `payload_index` field undefined. Use `setDeclaration` to finalize.
-    fn makeDeclaration(gz: *GenZir, node: Ast.Node.Index) !Zir.Inst.Index {
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+    fn makeDeclaration(gz: *GenGir, node: Ast.Node.Index) !Gir.Inst.Index {
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
         try gz.astgen.instructions.append(gz.astgen.gpa, .{
             .tag = .declaration,
             .data = .{ .declaration = .{
@@ -12900,12 +12900,12 @@ const GenZir = struct {
         return new_index;
     }
 
-    /// Note that this returns a `Zir.Inst.Index` not a ref.
+    /// Note that this returns a `Gir.Inst.Index` not a ref.
     /// Leaves the `payload_index` field undefined.
-    fn addCondBr(gz: *GenZir, tag: Zir.Inst.Tag, node: Ast.Node.Index) !Zir.Inst.Index {
+    fn addCondBr(gz: *GenGir, tag: Gir.Inst.Tag, node: Ast.Node.Index) !Gir.Inst.Index {
         const gpa = gz.astgen.gpa;
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
         try gz.astgen.instructions.append(gpa, .{
             .tag = tag,
             .data = .{ .pl_node = .{
@@ -12917,11 +12917,11 @@ const GenZir = struct {
         return new_index;
     }
 
-    fn setStruct(gz: *GenZir, inst: Zir.Inst.Index, args: struct {
+    fn setStruct(gz: *GenGir, inst: Gir.Inst.Index, args: struct {
         src_line: u32,
         src_column: u32,
         src_node: Ast.Node.Index,
-        name_strat: Zir.Inst.NameStrategy,
+        name_strat: Gir.Inst.NameStrategy,
         arg_baseline_src_node: Ast.Node.OptionalIndex,
         fields_baseline_src_node: Ast.Node.OptionalIndex,
         layout: std.lang.Type.ContainerLayout,
@@ -12932,8 +12932,8 @@ const GenZir = struct {
         any_field_defaults: bool,
         any_comptime_fields: bool,
         fields_hash: frontend.SrcHash,
-        captures: []const Zir.Inst.Capture,
-        capture_names: []const Zir.NullTerminatedString,
+        captures: []const Gir.Inst.Capture,
+        capture_names: []const Gir.NullTerminatedString,
         /// The trailing declaration list, field information, and body instructions.
         remaining: []const u32,
     }) !void {
@@ -12948,14 +12948,14 @@ const GenZir = struct {
 
         const fields_hash_arr: [4]u32 = @bitCast(args.fields_hash);
 
-        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.StructDecl).@"struct".field_names.len +
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.StructDecl).@"struct".field_names.len +
             3 + // `captures_len`, `decls_len`, `fields_len`
             2 + // `arg_baseline_src_node`, `fields_baseline_src_node`
             1 + // `backing_int_type_body_len`
             captures_len * 2 + // `capture`, `capture_name`
             args.remaining.len);
 
-        const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.StructDecl{
+        const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.StructDecl{
             .fields_hash_0 = fields_hash_arr[0],
             .fields_hash_1 = fields_hash_arr[1],
             .fields_hash_2 = fields_hash_arr[2],
@@ -12983,7 +12983,7 @@ const GenZir = struct {
             .tag = .extended,
             .data = .{ .extended = .{
                 .opcode = .struct_decl,
-                .small = @bitCast(Zir.Inst.StructDecl.Small{
+                .small = @bitCast(Gir.Inst.StructDecl.Small{
                     .has_captures_len = captures_len != 0,
                     .has_decls_len = args.decls_len != 0,
                     .has_fields_len = args.fields_len != 0,
@@ -12999,22 +12999,22 @@ const GenZir = struct {
         });
     }
 
-    fn setUnion(gz: *GenZir, inst: Zir.Inst.Index, args: struct {
+    fn setUnion(gz: *GenGir, inst: Gir.Inst.Index, args: struct {
         src_line: u32,
         src_column: u32,
         src_node: Ast.Node.Index,
-        name_strat: Zir.Inst.NameStrategy,
+        name_strat: Gir.Inst.NameStrategy,
         arg_baseline_src_node: Ast.Node.OptionalIndex,
         fields_baseline_src_node: Ast.Node.OptionalIndex,
-        kind: Zir.Inst.UnionDecl.Kind,
+        kind: Gir.Inst.UnionDecl.Kind,
         arg_type_body_len: ?u32,
         decls_len: u32,
         fields_len: u32,
         any_field_aligns: bool,
         any_field_values: bool,
         fields_hash: frontend.SrcHash,
-        captures: []const Zir.Inst.Capture,
-        capture_names: []const Zir.NullTerminatedString,
+        captures: []const Gir.Inst.Capture,
+        capture_names: []const Gir.NullTerminatedString,
         /// The trailing declaration list, field information, and body instructions.
         remaining: []const u32,
     }) !void {
@@ -13028,14 +13028,14 @@ const GenZir = struct {
 
         const fields_hash_arr: [4]u32 = @bitCast(args.fields_hash);
 
-        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.UnionDecl).@"struct".field_names.len +
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.UnionDecl).@"struct".field_names.len +
             3 + // `captures_len`, `decls_len`, `fields_len`
             2 + // `arg_baseline_src_node`, `fields_baseline_src_node`
             1 + // `arg_type_body_len`
             captures_len * 2 + // `capture`, `capture_name`
             args.remaining.len);
 
-        const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.UnionDecl{
+        const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.UnionDecl{
             .fields_hash_0 = fields_hash_arr[0],
             .fields_hash_1 = fields_hash_arr[1],
             .fields_hash_2 = fields_hash_arr[2],
@@ -13067,7 +13067,7 @@ const GenZir = struct {
             .tag = .extended,
             .data = .{ .extended = .{
                 .opcode = .union_decl,
-                .small = @bitCast(Zir.Inst.UnionDecl.Small{
+                .small = @bitCast(Gir.Inst.UnionDecl.Small{
                     .has_captures_len = captures_len != 0,
                     .has_decls_len = args.decls_len != 0,
                     .has_fields_len = args.fields_len != 0,
@@ -13081,11 +13081,11 @@ const GenZir = struct {
         });
     }
 
-    fn setEnum(gz: *GenZir, inst: Zir.Inst.Index, args: struct {
+    fn setEnum(gz: *GenGir, inst: Gir.Inst.Index, args: struct {
         src_line: u32,
         src_column: u32,
         src_node: Ast.Node.Index,
-        name_strat: Zir.Inst.NameStrategy,
+        name_strat: Gir.Inst.NameStrategy,
         arg_baseline_src_node: Ast.Node.OptionalIndex,
         fields_baseline_src_node: Ast.Node.OptionalIndex,
         tag_type_body_len: ?u32,
@@ -13094,8 +13094,8 @@ const GenZir = struct {
         fields_len: u32,
         any_field_values: bool,
         fields_hash: frontend.SrcHash,
-        captures: []const Zir.Inst.Capture,
-        capture_names: []const Zir.NullTerminatedString,
+        captures: []const Gir.Inst.Capture,
+        capture_names: []const Gir.NullTerminatedString,
         /// The trailing declaration list, field information, and body instructions.
         remaining: []const u32,
     }) !void {
@@ -13109,14 +13109,14 @@ const GenZir = struct {
 
         const fields_hash_arr: [4]u32 = @bitCast(args.fields_hash);
 
-        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.EnumDecl).@"struct".field_names.len +
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.EnumDecl).@"struct".field_names.len +
             3 + // `captures_len`, `decls_len`, `fields_len`
             2 + // `arg_baseline_src_node`, `fields_baseline_src_node`
             1 + // `tag_type_body_len`
             captures_len * 2 + // `capture`, `capture_name`
             args.remaining.len);
 
-        const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.EnumDecl{
+        const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.EnumDecl{
             .fields_hash_0 = fields_hash_arr[0],
             .fields_hash_1 = fields_hash_arr[1],
             .fields_hash_2 = fields_hash_arr[2],
@@ -13144,7 +13144,7 @@ const GenZir = struct {
             .tag = .extended,
             .data = .{ .extended = .{
                 .opcode = .enum_decl,
-                .small = @bitCast(Zir.Inst.EnumDecl.Small{
+                .small = @bitCast(Gir.Inst.EnumDecl.Small{
                     .has_captures_len = captures_len != 0,
                     .has_decls_len = args.decls_len != 0,
                     .has_fields_len = args.fields_len != 0,
@@ -13158,15 +13158,15 @@ const GenZir = struct {
         });
     }
 
-    fn setOpaque(gz: *GenZir, inst: Zir.Inst.Index, args: struct {
+    fn setOpaque(gz: *GenGir, inst: Gir.Inst.Index, args: struct {
         src_line: u32,
         src_column: u32,
         src_node: Ast.Node.Index,
-        name_strat: Zir.Inst.NameStrategy,
+        name_strat: Gir.Inst.NameStrategy,
         decls_len: u32,
-        captures: []const Zir.Inst.Capture,
-        capture_names: []const Zir.NullTerminatedString,
-        decls: []const Zir.Inst.Index,
+        captures: []const Gir.Inst.Capture,
+        capture_names: []const Gir.NullTerminatedString,
+        decls: []const Gir.Inst.Index,
     }) !void {
         const astgen = gz.astgen;
         const gpa = astgen.gpa;
@@ -13176,12 +13176,12 @@ const GenZir = struct {
         const captures_len: u32 = @intCast(args.captures.len);
         assert(args.capture_names.len == captures_len);
 
-        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Zir.Inst.OpaqueDecl).@"struct".field_names.len +
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.OpaqueDecl).@"struct".field_names.len +
             2 + // `captures_len`, `decls_len`
             captures_len * 2 + // `capture`, `capture_name`
             args.decls.len);
 
-        const payload_index = astgen.addExtraAssumeCapacity(Zir.Inst.OpaqueDecl{
+        const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.OpaqueDecl{
             .src_line = args.src_line,
             .src_column = args.src_column,
             .src_node = args.src_node,
@@ -13196,7 +13196,7 @@ const GenZir = struct {
             .tag = .extended,
             .data = .{ .extended = .{
                 .opcode = .opaque_decl,
-                .small = @bitCast(Zir.Inst.OpaqueDecl.Small{
+                .small = @bitCast(Gir.Inst.OpaqueDecl.Small{
                     .has_captures_len = captures_len != 0,
                     .has_decls_len = args.decls_len != 0,
                     .name_strategy = args.name_strat,
@@ -13206,33 +13206,33 @@ const GenZir = struct {
         });
     }
 
-    fn add(gz: *GenZir, inst: Zir.Inst) !Zir.Inst.Ref {
+    fn add(gz: *GenGir, inst: Gir.Inst) !Gir.Inst.Ref {
         return (try gz.addAsIndex(inst)).toRef();
     }
 
-    fn addAsIndex(gz: *GenZir, inst: Zir.Inst) !Zir.Inst.Index {
+    fn addAsIndex(gz: *GenGir, inst: Gir.Inst) !Gir.Inst.Index {
         const gpa = gz.astgen.gpa;
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
         try gz.astgen.instructions.ensureUnusedCapacity(gpa, 1);
 
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
         gz.astgen.instructions.appendAssumeCapacity(inst);
         gz.instructions.appendAssumeCapacity(new_index);
         return new_index;
     }
 
-    fn reserveInstructionIndex(gz: *GenZir) !Zir.Inst.Index {
+    fn reserveInstructionIndex(gz: *GenGir) !Gir.Inst.Index {
         const gpa = gz.astgen.gpa;
         try gz.instructions.ensureUnusedCapacity(gpa, 1);
         try gz.astgen.instructions.ensureUnusedCapacity(gpa, 1);
 
-        const new_index: Zir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
+        const new_index: Gir.Inst.Index = @fromBackingInt(@intCast(gz.astgen.instructions.len));
         gz.astgen.instructions.len += 1;
         gz.instructions.appendAssumeCapacity(new_index);
         return new_index;
     }
 
-    fn addRet(gz: *GenZir, ri: ResultInfo, operand: Zir.Inst.Ref, node: Ast.Node.Index) !void {
+    fn addRet(gz: *GenGir, ri: ResultInfo, operand: Gir.Inst.Ref, node: Ast.Node.Index) !void {
         switch (ri.rl) {
             .ptr => |ptr_res| _ = try gz.addUnNode(.ret_load, ptr_res.inst, node),
             .coerced_ty => _ = try gz.addUnNode(.ret_node, operand, node),
@@ -13240,7 +13240,7 @@ const GenZir = struct {
         }
     }
 
-    fn addDbgVar(gz: *GenZir, tag: Zir.Inst.Tag, name: Zir.NullTerminatedString, inst: Zir.Inst.Ref) !void {
+    fn addDbgVar(gz: *GenGir, tag: Gir.Inst.Tag, name: Gir.NullTerminatedString, inst: Gir.Inst.Ref) !void {
         if (gz.is_comptime) return;
 
         _ = try gz.add(.{ .tag = tag, .data = .{
@@ -13254,7 +13254,7 @@ const GenZir = struct {
 
 /// This can only be for short-lived references; the memory becomes invalidated
 /// when another string is added.
-fn nullTerminatedString(astgen: AstGen, index: Zir.NullTerminatedString) [*:0]const u8 {
+fn nullTerminatedString(astgen: AstGen, index: Gir.NullTerminatedString) [*:0]const u8 {
     return @ptrCast(astgen.string_bytes.items[@backingInt(index)..]);
 }
 
@@ -13262,7 +13262,7 @@ fn nullTerminatedString(astgen: AstGen, index: Zir.NullTerminatedString) [*:0]co
 fn detectLocalShadowing(
     astgen: *AstGen,
     scope: *Scope,
-    ident_name: Zir.NullTerminatedString,
+    ident_name: Gir.NullTerminatedString,
     name_token: Ast.TokenIndex,
     ident_name_raw: []const u8,
     id_cat: Scope.IdCat,
@@ -13350,9 +13350,9 @@ fn detectLocalShadowing(
                 try astgen.errNoteNode(decl_node, "declared here", .{}),
             });
         },
-        .gen_zir => |gen_zir| {
+        .gen_gir => |gen_gir| {
             outer_scope = true;
-            continue :find_scope gen_zir.parent.unwrap();
+            continue :find_scope gen_gir.parent.unwrap();
         },
         .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
         .top => break :find_scope,
@@ -13363,7 +13363,7 @@ const LineColumn = struct { u32, u32 };
 
 /// Advances the source cursor to the main token of `node` if not in comptime scope.
 /// Usually paired with `emitDbgStmt`.
-fn maybeAdvanceSourceCursorToMainToken(gz: *GenZir, node: Ast.Node.Index) LineColumn {
+fn maybeAdvanceSourceCursorToMainToken(gz: *GenGir, node: Ast.Node.Index) LineColumn {
     if (gz.is_comptime) return .{ gz.astgen.source_line - gz.decl_line, gz.astgen.source_column };
 
     const tree = gz.astgen.tree;
@@ -13458,9 +13458,9 @@ fn scanContainer(
     var bfa_state: std.heap.BufferFirstAllocator = .init(&bfa_buf, astgen.gpa);
     const bfa = bfa_state.allocator();
 
-    var names: std.array_hash_map.Auto(Zir.NullTerminatedString, NameEntry) = .empty;
-    var test_names: std.array_hash_map.Auto(Zir.NullTerminatedString, NameEntry) = .empty;
-    var decltest_names: std.array_hash_map.Auto(Zir.NullTerminatedString, NameEntry) = .empty;
+    var names: std.array_hash_map.Auto(Gir.NullTerminatedString, NameEntry) = .empty;
+    var test_names: std.array_hash_map.Auto(Gir.NullTerminatedString, NameEntry) = .empty;
+    var decltest_names: std.array_hash_map.Auto(Gir.NullTerminatedString, NameEntry) = .empty;
     defer {
         names.deinit(bfa);
         test_names.deinit(bfa);
@@ -13646,7 +13646,7 @@ fn scanContainer(
                 continue :find_scope local_ptr.parent.unwrap();
             },
             .namespace => |ns| continue :find_scope ns.parent.unwrap(),
-            .gen_zir => |gen_zir| continue :find_scope gen_zir.parent.unwrap(),
+            .gen_gir => |gen_gir| continue :find_scope gen_gir.parent.unwrap(),
             .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
             .top => break :find_scope,
         }
@@ -13707,8 +13707,8 @@ fn scanContainer(
     return error.AnalysisFail;
 }
 
-fn appendPlaceholder(astgen: *AstGen) Allocator.Error!Zir.Inst.Index {
-    const inst: Zir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+fn appendPlaceholder(astgen: *AstGen) Allocator.Error!Gir.Inst.Index {
+    const inst: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
     try astgen.instructions.append(astgen.gpa, .{
         .tag = .extended,
         .data = .{ .extended = .{
@@ -13722,14 +13722,14 @@ fn appendPlaceholder(astgen: *AstGen) Allocator.Error!Zir.Inst.Index {
 
 /// Assumes capacity for body has already been added. Needed capacity taking into
 /// account fixups can be found with `countBodyLenAfterFixups`.
-fn appendBodyWithFixups(astgen: *AstGen, body: []const Zir.Inst.Index) void {
+fn appendBodyWithFixups(astgen: *AstGen, body: []const Gir.Inst.Index) void {
     return appendBodyWithFixupsArrayList(astgen, &astgen.extra, body);
 }
 
 fn appendBodyWithFixupsArrayList(
     astgen: *AstGen,
     list: *std.ArrayList(u32),
-    body: []const Zir.Inst.Index,
+    body: []const Gir.Inst.Index,
 ) void {
     astgen.appendBodyWithFixupsExtraRefsArrayList(list, body, &.{});
 }
@@ -13737,8 +13737,8 @@ fn appendBodyWithFixupsArrayList(
 fn appendBodyWithFixupsExtraRefsArrayList(
     astgen: *AstGen,
     list: *std.ArrayList(u32),
-    body: []const Zir.Inst.Index,
-    extra_refs: []const Zir.Inst.Index,
+    body: []const Gir.Inst.Index,
+    extra_refs: []const Gir.Inst.Index,
 ) void {
     for (extra_refs) |extra_inst| {
         if (astgen.ref_table.fetchRemove(extra_inst)) |kv| {
@@ -13753,7 +13753,7 @@ fn appendBodyWithFixupsExtraRefsArrayList(
 fn appendPossiblyRefdBodyInst(
     astgen: *AstGen,
     list: *std.ArrayList(u32),
-    body_inst: Zir.Inst.Index,
+    body_inst: Gir.Inst.Index,
 ) void {
     list.appendAssumeCapacity(@backingInt(body_inst));
     const kv = astgen.ref_table.fetchRemove(body_inst) orelse return;
@@ -13761,7 +13761,7 @@ fn appendPossiblyRefdBodyInst(
     return appendPossiblyRefdBodyInst(astgen, list, ref_inst);
 }
 
-fn countBodyLenAfterFixups(astgen: *AstGen, body: []const Zir.Inst.Index) u32 {
+fn countBodyLenAfterFixups(astgen: *AstGen, body: []const Gir.Inst.Index) u32 {
     return astgen.countBodyLenAfterFixupsExtraRefs(body, &.{});
 }
 
@@ -13769,7 +13769,7 @@ fn countBodyLenAfterFixups(astgen: *AstGen, body: []const Zir.Inst.Index) u32 {
 /// As well as all instructions in `body`, we also prepend `ref`s of any instruction in `extra_refs`.
 /// For instance, if an index has been reserved with a special meaning to a child block, it must be
 /// passed to `extra_refs` to ensure `ref`s of that index are added correctly.
-fn countBodyLenAfterFixupsExtraRefs(astgen: *AstGen, body: []const Zir.Inst.Index, extra_refs: []const Zir.Inst.Index) u32 {
+fn countBodyLenAfterFixupsExtraRefs(astgen: *AstGen, body: []const Gir.Inst.Index, extra_refs: []const Gir.Inst.Index) u32 {
     var count = body.len;
     for (body) |body_inst| {
         var check_inst = body_inst;
@@ -13788,7 +13788,7 @@ fn countBodyLenAfterFixupsExtraRefs(astgen: *AstGen, body: []const Zir.Inst.Inde
     return @intCast(count);
 }
 
-fn emitDbgStmt(gz: *GenZir, lc: LineColumn) !void {
+fn emitDbgStmt(gz: *GenGir, lc: LineColumn) !void {
     if (gz.is_comptime) return;
     if (gz.instructions.items.len > gz.instructions_top) {
         const astgen = gz.astgen;
@@ -13814,7 +13814,7 @@ fn emitDbgStmt(gz: *GenZir, lc: LineColumn) !void {
 /// *index* directly preceding the next instruction (e.g. if a call is %10, it
 /// expects a dbg_stmt at %9). TODO: this logic may allow redundant dbg_stmt
 /// instructions; fix up Sema so we don't need it!
-fn emitDbgStmtForceCurrentIndex(gz: *GenZir, lc: LineColumn) !void {
+fn emitDbgStmtForceCurrentIndex(gz: *GenGir, lc: LineColumn) !void {
     const astgen = gz.astgen;
     if (gz.instructions.items.len > gz.instructions_top and
         @backingInt(gz.instructions.items[gz.instructions.items.len - 1]) == astgen.instructions.len - 1)
@@ -13918,9 +13918,9 @@ const DeclarationName = union(enum) {
 
 fn addFailedDeclaration(
     wip_decls: *WipDecls,
-    gz: *GenZir,
-    kind: Zir.Inst.Declaration.Unwrapped.Kind,
-    name: Zir.NullTerminatedString,
+    gz: *GenGir,
+    kind: Gir.Inst.Declaration.Unwrapped.Kind,
+    name: Gir.NullTerminatedString,
     src_node: Ast.Node.Index,
     is_pub: bool,
 ) !void {
@@ -13959,28 +13959,28 @@ fn addFailedDeclaration(
 /// Sets all extra data for a `declaration` instruction.
 /// Unstacks `type_gz`, `align_gz`, `linksection_gz`, `addrspace_gz`, and `value_gz`.
 fn setDeclaration(
-    decl_inst: Zir.Inst.Index,
+    decl_inst: Gir.Inst.Index,
     args: struct {
         src_hash: frontend.SrcHash,
         src_line: u32,
         src_column: u32,
 
-        kind: Zir.Inst.Declaration.Unwrapped.Kind,
-        name: Zir.NullTerminatedString,
+        kind: Gir.Inst.Declaration.Unwrapped.Kind,
+        name: Gir.NullTerminatedString,
         is_pub: bool,
         is_threadlocal: bool,
-        linkage: Zir.Inst.Declaration.Unwrapped.Linkage,
-        lib_name: Zir.NullTerminatedString = .empty,
+        linkage: Gir.Inst.Declaration.Unwrapped.Linkage,
+        lib_name: Gir.NullTerminatedString = .empty,
 
-        type_gz: *GenZir,
+        type_gz: *GenGir,
         /// Must be stacked on `type_gz`.
-        align_gz: *GenZir,
+        align_gz: *GenGir,
         /// Must be stacked on `align_gz`.
-        addrspace_gz: *GenZir,
+        addrspace_gz: *GenGir,
         /// Must be stacked on `addrspace_gz`.
-        linksection_gz: *GenZir,
+        linksection_gz: *GenGir,
         /// Must be stacked on `linksection_gz` and have nothing stacked on top of it.
-        value_gz: *GenZir,
+        value_gz: *GenGir,
     },
 ) !void {
     const astgen = args.value_gz.astgen;
@@ -13998,7 +13998,7 @@ fn setDeclaration(
     const has_special_body = align_body.len != 0 or linksection_body.len != 0 or addrspace_body.len != 0;
     const has_value_body = value_body.len != 0;
 
-    const id: Zir.Inst.Declaration.Flags.Id = switch (args.kind) {
+    const id: Gir.Inst.Declaration.Flags.Id = switch (args.kind) {
         .unnamed_test => .unnamed_test,
         .@"test" => .@"test",
         .decltest => .decltest,
@@ -14069,7 +14069,7 @@ fn setDeclaration(
     const value_len = astgen.countBodyLenAfterFixups(value_body);
 
     const src_hash_arr: [4]u32 = @bitCast(args.src_hash);
-    const flags: Zir.Inst.Declaration.Flags = .{
+    const flags: Gir.Inst.Declaration.Flags = .{
         .src_line = @intCast(args.src_line),
         .src_column = @intCast(args.src_column),
         .id = id,
@@ -14077,7 +14077,7 @@ fn setDeclaration(
     const flags_arr: [2]u32 = @bitCast(flags);
 
     const need_extra: usize =
-        @typeInfo(Zir.Inst.Declaration).@"struct".field_names.len +
+        @typeInfo(Gir.Inst.Declaration).@"struct".field_names.len +
         @as(usize, @intFromBool(id.hasName())) +
         @as(usize, @intFromBool(id.hasLibName())) +
         @as(usize, @intFromBool(id.hasTypeBody())) +
@@ -14087,7 +14087,7 @@ fn setDeclaration(
 
     try astgen.extra.ensureUnusedCapacity(gpa, need_extra);
 
-    const extra: Zir.Inst.Declaration = .{
+    const extra: Gir.Inst.Declaration = .{
         .src_hash_0 = src_hash_arr[0],
         .src_hash_1 = src_hash_arr[1],
         .src_hash_2 = src_hash_arr[2],
@@ -14139,10 +14139,10 @@ fn setDeclaration(
 /// This is used when lowering functions. Very rarely, the callconv expression, align expression, etc may reference
 /// function parameters via `&param`; in this case, we need to lower to a `ref` instruction in the callconv/align/etc
 /// body, rather than in the declaration body. However, we don't append these bodies to `extra` until we've evaluated
-/// *all* of the bodies into a big `GenZir` stack. Therefore, we use this function to pull out these per-body `ref`
+/// *all* of the bodies into a big `GenGir` stack. Therefore, we use this function to pull out these per-body `ref`
 /// instructions which must be emitted.
-fn fetchRemoveRefEntries(astgen: *AstGen, param_insts: []const Zir.Inst.Index) ![]Zir.Inst.Index {
-    var refs: std.ArrayList(Zir.Inst.Index) = .empty;
+fn fetchRemoveRefEntries(astgen: *AstGen, param_insts: []const Gir.Inst.Index) ![]Gir.Inst.Index {
+    var refs: std.ArrayList(Gir.Inst.Index) = .empty;
     for (param_insts) |param_inst| {
         if (astgen.ref_table.fetchRemove(param_inst)) |kv| {
             try refs.append(astgen.arena, kv.value);

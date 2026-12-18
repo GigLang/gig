@@ -15,7 +15,7 @@ const BigIntMutable = std.math.big.int.Mutable;
 const Cache = std.Build.Cache;
 const Limb = std.math.big.Limb;
 const Hash = std.hash.Wyhash;
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 
 const Zcu = @import("Zcu.zig");
 const ZigType = @import("Type.zig");
@@ -37,7 +37,7 @@ tid_shift_31: if (single_threaded) u0 else std.math.Log2Int(u32),
 /// Cached shift amount to put a `tid` in the top bits of a 32-bit value.
 tid_shift_32: if (single_threaded) u0 else std.math.Log2Int(u32),
 
-/// Dependencies on the source code hash associated with a ZIR instruction.
+/// Dependencies on the source code hash associated with a GIR instruction.
 /// * For a `declaration`, this is the entire declaration body.
 /// * For a `struct_decl`, `union_decl`, etc, this is the source of the fields (but not declarations).
 /// * For a `func`, this is the source of the full function signature.
@@ -71,7 +71,7 @@ source_file_deps: std.array_hash_map.Auto(FileIndex, DepEntry.Index),
 /// Introduced by `@embedFile`; invalidated when the file changes.
 /// Value is index into `dep_entries` of the first dependency on this `Zcu.EmbedFile`.
 embed_file_deps: std.array_hash_map.Auto(Zcu.EmbedFile.Index, DepEntry.Index),
-/// Dependencies on the full set of names in a ZIR namespace.
+/// Dependencies on the full set of names in a GIR namespace.
 /// Key refers to a `struct_decl`, `union_decl`, etc.
 /// Value is index into `dep_entries` of the first dependency on this namespace.
 namespace_deps: std.array_hash_map.Auto(TrackedInst.Index, DepEntry.Index),
@@ -132,38 +132,38 @@ pub const empty: InternPool = .{
     .free_dep_entries = .empty,
 };
 
-/// A `TrackedInst.Index` provides a single, unchanging reference to a ZIR instruction across a whole
+/// A `TrackedInst.Index` provides a single, unchanging reference to a GIR instruction across a whole
 /// compilation. From this index, you can acquire a `TrackedInst`, which containss a reference to both
 /// the file which the instruction lives in, and the instruction index itself, which is updated on
-/// incremental updates by `Zcu.updateZirRefs`.
+/// incremental updates by `Zcu.updateGirRefs`.
 pub const TrackedInst = extern struct {
     file: FileIndex,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 
-    /// It is possible on an incremental update that we "lose" a ZIR instruction: some tracked `%x` in
-    /// the old ZIR failed to map to any `%y` in the new ZIR. For this reason, we actually store values
-    /// of type `MaybeLost`, which uses `ZirIndex.lost` to represent this case. `Index.resolve` etc
+    /// It is possible on an incremental update that we "lose" a GIR instruction: some tracked `%x` in
+    /// the old GIR failed to map to any `%y` in the new GIR. For this reason, we actually store values
+    /// of type `MaybeLost`, which uses `GirIndex.lost` to represent this case. `Index.resolve` etc
     /// return `null` when the `TrackedInst` being resolved has been lost.
     pub const MaybeLost = extern struct {
         file: FileIndex,
-        inst: ZirIndex,
-        pub const ZirIndex = enum(u32) {
-            /// Tracking failed for this ZIR instruction. Uses of it should fail.
+        inst: GirIndex,
+        pub const GirIndex = enum(u32) {
+            /// Tracking failed for this GIR instruction. Uses of it should fail.
             lost = std.math.maxInt(u32),
             _,
-            pub fn unwrap(inst: ZirIndex) ?Zir.Inst.Index {
+            pub fn unwrap(inst: GirIndex) ?Gir.Inst.Index {
                 return switch (inst) {
                     .lost => null,
                     _ => @fromBackingInt(@intCast(@backingInt(inst))),
                 };
             }
-            pub fn wrap(inst: Zir.Inst.Index) ZirIndex {
+            pub fn wrap(inst: Gir.Inst.Index) GirIndex {
                 return @fromBackingInt(@intCast(@backingInt(inst)));
             }
         };
         comptime {
             // The fields should be tightly packed. See also serialiation logic in `Compilation.saveState`.
-            assert(@sizeOf(@This()) == @sizeOf(FileIndex) + @sizeOf(ZirIndex));
+            assert(@sizeOf(@This()) == @sizeOf(FileIndex) + @sizeOf(GirIndex));
         }
     };
 
@@ -184,7 +184,7 @@ pub const TrackedInst = extern struct {
             const maybe_lost = tracked_insts.view().items(.@"0")[tracked_inst_unwrapped.index];
             return maybe_lost.file;
         }
-        pub fn resolve(i: TrackedInst.Index, ip: *const InternPool) ?Zir.Inst.Index {
+        pub fn resolve(i: TrackedInst.Index, ip: *const InternPool) ?Gir.Inst.Index {
             return (i.resolveFull(ip) orelse return null).inst;
         }
 
@@ -226,7 +226,7 @@ pub const TrackedInst = extern struct {
     };
 };
 
-pub fn trackZir(
+pub fn trackGir(
     ip: *InternPool,
     gpa: Allocator,
     io: Io,
@@ -235,7 +235,7 @@ pub fn trackZir(
 ) Allocator.Error!TrackedInst.Index {
     const maybe_lost_key: TrackedInst.MaybeLost = .{
         .file = key.file,
-        .inst = TrackedInst.MaybeLost.ZirIndex.wrap(key.inst),
+        .inst = TrackedInst.MaybeLost.GirIndex.wrap(key.inst),
     };
     const full_hash = Hash.hash(0, std.mem.asBytes(&maybe_lost_key));
     const hash: u32 = @truncate(full_hash >> 32);
@@ -328,7 +328,7 @@ pub fn trackZir(
 }
 
 /// At the start of an incremental update, we update every entry in `tracked_insts` to include
-/// the new ZIR index. Once this is done, we must update the hashmap metadata so that lookups
+/// the new GIR index. Once this is done, we must update the hashmap metadata so that lookups
 /// return correct entries where they already exist.
 pub fn rehashTrackedInsts(
     ip: *InternPool,
@@ -366,7 +366,7 @@ pub fn rehashTrackedInsts(
     for (ip.shards) |*shard| {
         const want_capacity = if (shard.mutate.tracked_inst_map.len == 0) 0 else cap: {
             // We need to return a capacity of at least 2 to make sure we don't have the `Map(...).empty` value.
-            // For this reason, note the `+ 1` in the below expression. This matches the behavior of `trackZir`.
+            // For this reason, note the `+ 1` in the below expression. This matches the behavior of `trackGir`.
             break :cap std.math.ceilPowerOfTwo(u32, shard.mutate.tracked_inst_map.len * 5 / 3 + 1) catch unreachable;
         };
         const have_capacity = shard.shared.tracked_inst_map.header().capacity; // no acquire because we hold the mutex
@@ -498,7 +498,7 @@ pub const MemoizedStateStage = enum(u32) {
 };
 
 pub const ComptimeUnit = extern struct {
-    zir_index: TrackedInst.Index,
+    gir_index: TrackedInst.Index,
     namespace: NamespaceIndex,
 
     comptime {
@@ -532,7 +532,7 @@ pub const ComptimeUnit = extern struct {
 /// generated, and the type (and hence address) may be comptime-only. A `Nav` whose type has runtime
 /// bits is sent to the linker to be emitted to the binary.
 ///
-/// * Every ZIR `declaration` which is not a `comptime` declaration has a `Nav` (post-instantiation)
+/// * Every GIR `declaration` which is not a `comptime` declaration has a `Nav` (post-instantiation)
 ///   which stores the declaration's resolved value.
 /// * Generic instances have a `Nav` corresponding to the instantiated function.
 /// * `@extern` calls create a `Nav` whose value is a `.@"extern"`.
@@ -553,7 +553,7 @@ pub const Nav = struct {
     /// If this is `null`, then `resolved` is *not* `null`.
     analysis: ?struct {
         namespace: NamespaceIndex,
-        zir_index: TrackedInst.Index,
+        gir_index: TrackedInst.Index,
         /// Initially `false`. Set to `true` by `setWantNavAnalysis`.
         wanted: bool,
     },
@@ -608,11 +608,11 @@ pub const Nav = struct {
         };
     }
 
-    /// Get the ZIR instruction corresponding to this `Nav`, used to resolve source locations.
+    /// Get the GIR instruction corresponding to this `Nav`, used to resolve source locations.
     /// This is a `declaration`.
     pub fn srcInst(nav: Nav, ip: *const InternPool) TrackedInst.Index {
         if (nav.analysis) |a| {
-            return a.zir_index;
+            return a.gir_index;
         }
         // A `Nav` which does not undergo analysis always has a resolved value.
         return switch (ip.indexToKey(nav.resolved.?.value)) {
@@ -620,9 +620,9 @@ pub const Nav = struct {
                 // Since `analysis` was not populated, this must be an instantiation.
                 // Go up to the generic owner and consult *its* `analysis` field.
                 const go_nav = ip.getNav(ip.indexToKey(func.generic_owner).func.owner_nav);
-                return go_nav.analysis.?.zir_index;
+                return go_nav.analysis.?.gir_index;
             },
-            .@"extern" => |@"extern"| @"extern".zir_index, // extern / @extern
+            .@"extern" => |@"extern"| @"extern".gir_index, // extern / @extern
             else => unreachable,
         };
     }
@@ -672,7 +672,7 @@ pub const Nav = struct {
         fqn: NullTerminatedString,
         // The following 2 fields are either both populated, or both `.none`.
         analysis_namespace: OptionalNamespaceIndex,
-        analysis_zir_index: TrackedInst.Index.Optional,
+        analysis_gir_index: TrackedInst.Index.Optional,
         type: InternPool.Index,
         value: InternPool.Index,
         @"linksection": OptionalNullTerminatedString,
@@ -694,10 +694,10 @@ pub const Nav = struct {
                 .fqn = repr.fqn,
                 .analysis = if (repr.analysis_namespace.unwrap()) |namespace| .{
                     .namespace = namespace,
-                    .zir_index = repr.analysis_zir_index.unwrap().?,
+                    .gir_index = repr.analysis_gir_index.unwrap().?,
                     .wanted = repr.bits.want_analysis,
                 } else a: {
-                    assert(repr.analysis_zir_index == .none);
+                    assert(repr.analysis_gir_index == .none);
                     break :a null;
                 },
                 .resolved = if (repr.type == .none) null else .{
@@ -722,7 +722,7 @@ pub const Nav = struct {
             .name = nav.name,
             .fqn = nav.fqn,
             .analysis_namespace = if (nav.analysis) |a| a.namespace.toOptional() else .none,
-            .analysis_zir_index = if (nav.analysis) |a| a.zir_index.toOptional() else .none,
+            .analysis_gir_index = if (nav.analysis) |a| a.gir_index.toOptional() else .none,
             .type = if (nav.resolved) |r| r.type else .none,
             .value = if (nav.resolved) |r| r.value else .none,
             .@"linksection" = if (nav.resolved) |r| r.@"linksection" else .none,
@@ -1355,7 +1355,7 @@ const Local = struct {
         };
     }
 
-    /// An index into `tracked_insts` gives a reference to a single ZIR instruction which
+    /// An index into `tracked_insts` gives a reference to a single GIR instruction which
     /// persists across incremental updates.
     pub fn getMutableTrackedInsts(local: *Local, gpa: Allocator, io: Io) TrackedInsts.Mutable {
         return .{
@@ -2155,15 +2155,15 @@ pub const Key = union(enum) {
     /// * `loadOpaqueType`
     pub const ContainerType = union(enum) {
         /// This type corresponds to an actual source declaration, e.g. `struct { ... }`.
-        /// It is hashed based on its ZIR instruction index and set of captures.
+        /// It is hashed based on its GIR instruction index and set of captures.
         declared: Declared,
         /// This type originates from a reification via `@Enum`, `@Struct`, `@Union` or from an anonymous initialization.
-        /// It is hashed based on its ZIR instruction index and fields, attributes, etc.
+        /// It is hashed based on its GIR instruction index and fields, attributes, etc.
         /// To avoid making this key overly complex, the type-specific data is hashed by Sema.
         reified: struct {
             /// A `reify`, `struct_init`, `struct_init_ref`, or `struct_init_anon` instruction.
             /// Alternatively, this is `main_struct_inst` of a ZON file.
-            zir_index: TrackedInst.Index,
+            gir_index: TrackedInst.Index,
             /// A hash of this type's attributes, fields, etc, generated by Sema.
             type_hash: u64,
         },
@@ -2173,7 +2173,7 @@ pub const Key = union(enum) {
 
         pub const Declared = struct {
             /// A `struct_decl`, `union_decl`, `enum_decl`, or `opaque_decl` instruction.
-            zir_index: TrackedInst.Index,
+            gir_index: TrackedInst.Index,
             /// The captured values of this type. These values must be fully resolved per the language spec.
             captures: union(enum) {
                 owned: CaptureValue.Slice,
@@ -2276,9 +2276,9 @@ pub const Key = union(enum) {
         is_const: bool,
         alignment: Alignment,
         @"addrspace": std.lang.AddressSpace,
-        /// The ZIR instruction which created this extern; used only for source locations.
+        /// The GIR instruction which created this extern; used only for source locations.
         /// This is a `declaration`.
-        zir_index: TrackedInst.Index,
+        gir_index: TrackedInst.Index,
         /// The `Nav` corresponding to this extern symbol.
         /// This is ignored by hashing and equality.
         owner_nav: Nav.Index,
@@ -2300,9 +2300,9 @@ pub const Key = union(enum) {
         /// Index into extra array of the `FuncAnalysis` corresponding to this function.
         /// Used for mutating that data.
         analysis_extra_index: u32,
-        /// Index into extra array of the `zir_body_inst` corresponding to this function.
+        /// Index into extra array of the `gir_body_inst` corresponding to this function.
         /// Used for mutating that data.
-        zir_body_inst_extra_index: u32,
+        gir_body_inst_extra_index: u32,
         /// Index into extra array of the resolved inferred error set for this function.
         /// Used for mutating that data.
         /// 0 when the function does not have an inferred error set.
@@ -2315,11 +2315,11 @@ pub const Key = union(enum) {
         /// This will be 0 when the function is not a generic function instantiation.
         branch_quota_extra_index: u32,
         owner_nav: Nav.Index,
-        /// The ZIR instruction that is a function instruction. Use this to find
-        /// the body. We store this rather than the body directly so that when ZIR
+        /// The GIR instruction that is a function instruction. Use this to find
+        /// the body. We store this rather than the body directly so that when GIR
         /// is regenerated on update(), we can map this to the new corresponding
-        /// ZIR instruction.
-        zir_body_inst: TrackedInst.Index,
+        /// GIR instruction.
+        gir_body_inst: TrackedInst.Index,
         /// Relative to owner Decl.
         lbrace_line: u32,
         /// Relative to owner Decl.
@@ -2361,13 +2361,13 @@ pub const Key = union(enum) {
         }
 
         /// Returns a pointer that becomes invalid after any additions to the `InternPool`.
-        fn zirBodyInstPtr(func: Func, ip: *const InternPool) *TrackedInst.Index {
+        fn girBodyInstPtr(func: Func, ip: *const InternPool) *TrackedInst.Index {
             const extra = ip.getLocalShared(func.tid).extra.acquire();
-            return @ptrCast(&extra.view().items(.@"0")[func.zir_body_inst_extra_index]);
+            return @ptrCast(&extra.view().items(.@"0")[func.gir_body_inst_extra_index]);
         }
 
-        pub fn zirBodyInstUnordered(func: Func, ip: *const InternPool) TrackedInst.Index {
-            return @atomicLoad(TrackedInst.Index, func.zirBodyInstPtr(ip), .unordered);
+        pub fn girBodyInstUnordered(func: Func, ip: *const InternPool) TrackedInst.Index {
+            return @atomicLoad(TrackedInst.Index, func.girBodyInstPtr(ip), .unordered);
         }
 
         /// Returns a pointer that becomes invalid after any additions to the `InternPool`.
@@ -2689,7 +2689,7 @@ pub const Key = union(enum) {
                 std.hash.autoHash(&hasher, std.meta.activeTag(namespace_type));
                 switch (namespace_type) {
                     .declared => |declared| {
-                        std.hash.autoHash(&hasher, declared.zir_index);
+                        std.hash.autoHash(&hasher, declared.gir_index);
                         const captures = switch (declared.captures) {
                             .owned => |cvs| cvs.get(ip),
                             .external => |cvs| cvs,
@@ -2699,7 +2699,7 @@ pub const Key = union(enum) {
                         }
                     },
                     .reified => |reified| {
-                        std.hash.autoHash(&hasher, reified.zir_index);
+                        std.hash.autoHash(&hasher, reified.gir_index);
                         std.hash.autoHash(&hasher, reified.type_hash);
                     },
                     .generated_union_tag => |union_type| {
@@ -2873,7 +2873,7 @@ pub const Key = union(enum) {
                 asBytes(&e.is_threadlocal) ++ asBytes(&e.is_dll_import) ++
                 asBytes(&e.relocation) ++
                 asBytes(&e.is_const) ++ asBytes(&e.alignment) ++ asBytes(&e.@"addrspace") ++
-                asBytes(&e.zir_index) ++ &[1]u8{@backingInt(e.source)}),
+                asBytes(&e.gir_index) ++ &[1]u8{@backingInt(e.source)}),
 
             .bitpack => |bitpack| Hash.hash(seed, asBytes(&bitpack.ty) ++ asBytes(&bitpack.backing_int_val)),
         };
@@ -2979,7 +2979,7 @@ pub const Key = union(enum) {
                     a_info.is_const == b_info.is_const and
                     a_info.alignment == b_info.alignment and
                     a_info.@"addrspace" == b_info.@"addrspace" and
-                    a_info.zir_index == b_info.zir_index and
+                    a_info.gir_index == b_info.gir_index and
                     a_info.source == b_info.source;
             },
             .func => |a_info| {
@@ -3105,7 +3105,7 @@ pub const Key = union(enum) {
                 switch (a_info) {
                     .declared => |a_d| {
                         const b_d = b_info.declared;
-                        if (a_d.zir_index != b_d.zir_index) return false;
+                        if (a_d.gir_index != b_d.gir_index) return false;
                         const a_captures = switch (a_d.captures) {
                             .owned => |s| s.get(ip),
                             .external => |cvs| cvs,
@@ -3118,7 +3118,7 @@ pub const Key = union(enum) {
                     },
                     .reified => |a_r| {
                         const b_r = b_info.reified;
-                        return a_r.zir_index == b_r.zir_index and
+                        return a_r.gir_index == b_r.gir_index and
                             a_r.type_hash == b_r.type_hash;
                     },
                     .generated_union_tag => |a_union_ty| return a_union_ty == b_info.generated_union_tag,
@@ -3255,8 +3255,8 @@ pub const Key = union(enum) {
 };
 
 pub const LoadedStructType = struct {
-    /// Index of the `struct_decl` or `reify` ZIR instruction.
-    zir_index: TrackedInst.Index,
+    /// Index of the `struct_decl` or `reify` GIR instruction.
+    gir_index: TrackedInst.Index,
     captures: CaptureValue.Slice,
     is_reified: bool,
 
@@ -3439,8 +3439,8 @@ pub const LoadedStructType = struct {
 /// minimal hashmap key, this type is a convenience type that contains info
 /// needed by semantic analysis.
 pub const LoadedUnionType = struct {
-    /// Index of the `union_decl` or `reify` ZIR instruction.
-    zir_index: TrackedInst.Index,
+    /// Index of the `union_decl` or `reify` GIR instruction.
+    gir_index: TrackedInst.Index,
     captures: CaptureValue.Slice,
     is_reified: bool,
 
@@ -3505,10 +3505,10 @@ pub const LoadedUnionType = struct {
 
 pub const LoadedEnumType = struct {
     /// This is `none` iff this is a generated tag type.
-    /// Otherwise, index of the `enum_decl` or `reify` ZIR instruction.
-    zir_index: TrackedInst.Index.Optional,
+    /// Otherwise, index of the `enum_decl` or `reify` GIR instruction.
+    gir_index: TrackedInst.Index.Optional,
     captures: CaptureValue.Slice,
-    /// If `zir_index` is `.none`, this is the union type for which this enum is the tag type.
+    /// If `gir_index` is `.none`, this is the union type for which this enum is the tag type.
     owner_union: Index,
     is_reified: bool,
 
@@ -3572,7 +3572,7 @@ pub const LoadedEnumType = struct {
 
 pub const LoadedOpaqueType = struct {
     /// Index of the `opaque_decl` instruction.
-    zir_index: TrackedInst.Index,
+    gir_index: TrackedInst.Index,
     captures: CaptureValue.Slice,
 
     /// The name of this opaque type.
@@ -3660,7 +3660,7 @@ pub fn loadStructType(ip: *const InternPool, index: Index) LoadedStructType {
             extra_index += field_offsets.len;
 
             return .{
-                .zir_index = extra.data.zir_index,
+                .gir_index = extra.data.gir_index,
                 .captures = captures,
                 .is_reified = extra.data.flags.any_captures == .reified,
                 .name = extra.data.name,
@@ -3724,7 +3724,7 @@ pub fn loadStructType(ip: *const InternPool, index: Index) LoadedStructType {
     } else .empty;
     extra_index += field_defaults.len;
     return .{
-        .zir_index = extra.data.zir_index,
+        .gir_index = extra.data.gir_index,
         .captures = captures,
         .is_reified = extra.data.bits.captures_len == .reified,
         .name = extra.data.name,
@@ -3800,7 +3800,7 @@ pub fn loadUnionType(ip: *const InternPool, index: Index) LoadedUnionType {
             extra_index += @divCeil(field_aligns.len, 4);
 
             return .{
-                .zir_index = extra.data.zir_index,
+                .gir_index = extra.data.gir_index,
                 .captures = captures,
                 .is_reified = extra.data.flags.any_captures == .reified,
                 .name = extra.data.name,
@@ -3856,7 +3856,7 @@ pub fn loadUnionType(ip: *const InternPool, index: Index) LoadedUnionType {
     };
     extra_index += field_types.len;
     return .{
-        .zir_index = extra.data.zir_index,
+        .gir_index = extra.data.gir_index,
         .captures = captures,
         .is_reified = extra.data.bits.captures_len == .reified,
         .name = extra.data.name,
@@ -3894,12 +3894,12 @@ pub fn loadEnumType(ip: *const InternPool, index: Index) LoadedEnumType {
     };
     const extra = extraDataTrail(extra_list, Tag.TypeEnum, item.data);
     var extra_index: u32 = @intCast(extra.end);
-    const zir_index: TrackedInst.Index.Optional, const captures: CaptureValue.Slice, const owner_union: Index = switch (extra.data.bits.captures_len) {
+    const gir_index: TrackedInst.Index.Optional, const captures: CaptureValue.Slice, const owner_union: Index = switch (extra.data.bits.captures_len) {
         .reified => info: {
-            const zir_index: TrackedInst.Index = @fromBackingInt(@intCast(extra_items[extra_index]));
+            const gir_index: TrackedInst.Index = @fromBackingInt(@intCast(extra_items[extra_index]));
             extra_index += 1;
             extra_index += 2; // type_hash: PackedU64
-            break :info .{ zir_index.toOptional(), .empty, .none };
+            break :info .{ gir_index.toOptional(), .empty, .none };
         },
         .generated_union_tag => info: {
             const owner_union: Index = @fromBackingInt(@intCast(extra_items[extra_index]));
@@ -3907,7 +3907,7 @@ pub fn loadEnumType(ip: *const InternPool, index: Index) LoadedEnumType {
             break :info .{ .none, ip.loadUnionType(owner_union).captures, owner_union };
         },
         _ => |n| info: {
-            const zir_index: TrackedInst.Index = @fromBackingInt(@intCast(extra_items[extra_index]));
+            const gir_index: TrackedInst.Index = @fromBackingInt(@intCast(extra_items[extra_index]));
             extra_index += 1;
             const captures: CaptureValue.Slice = .{
                 .tid = unwrapped_index.tid,
@@ -3915,7 +3915,7 @@ pub fn loadEnumType(ip: *const InternPool, index: Index) LoadedEnumType {
                 .len = @backingInt(n),
             };
             extra_index += captures.len;
-            break :info .{ zir_index.toOptional(), captures, .none };
+            break :info .{ gir_index.toOptional(), captures, .none };
         },
     };
     const field_value_map: OptionalMapIndex = if (explicit_int_tag) m: {
@@ -3936,7 +3936,7 @@ pub fn loadEnumType(ip: *const InternPool, index: Index) LoadedEnumType {
     } else .empty;
     extra_index += field_values.len;
     return .{
-        .zir_index = zir_index,
+        .gir_index = gir_index,
         .captures = captures,
         .is_reified = extra.data.bits.captures_len == .reified,
         .owner_union = owner_union,
@@ -3961,7 +3961,7 @@ pub fn loadOpaqueType(ip: *const InternPool, index: Index) LoadedOpaqueType {
     assert(item.tag == .type_opaque);
     const extra = extraDataTrail(unwrapped_index.getExtra(ip), Tag.TypeOpaque, item.data);
     return .{
-        .zir_index = extra.data.zir_index,
+        .gir_index = extra.data.gir_index,
         .captures = .{
             .tid = unwrapped_index.tid,
             .start = extra.end,
@@ -4837,7 +4837,7 @@ pub const static_keys: [static_len]Key = .{
 /// This is specified with an integer literal and a corresponding comptime
 /// assert below to break an unfortunate and arguably incorrect dependency loop
 /// when compiling.
-pub const static_len = Zir.Inst.Ref.static_len;
+pub const static_len = Gir.Inst.Ref.static_len;
 
 pub const Tag = enum(u8) {
     /// This special tag represents a value which was removed from this pool via
@@ -5197,7 +5197,7 @@ pub const Tag = enum(u8) {
         .payload = TypeEnum,
         .trailing = struct {
             owner_union: ?Index,
-            zir_index: ?TrackedInst.Index,
+            gir_index: ?TrackedInst.Index,
             type_hash: ?u64,
             captures: ?[]CaptureValue,
             field_value_map: MapIndex,
@@ -5206,7 +5206,7 @@ pub const Tag = enum(u8) {
         },
         .config = .{
             .@"trailing.owner_union.?" = .@"payload.bits.captures_len == .generated_union_tag",
-            .@"trailing.zir_index.?" = .@"payload.bits.captures_len != .generated_union_tag",
+            .@"trailing.gir_index.?" = .@"payload.bits.captures_len != .generated_union_tag",
             .@"trailing.type_hash.?" = .@"payload.bits.captures_len == .reified",
             .@"trailing.captures.?" = .@"payload.bits.captures_len != .reified and payload.bits.captures_len != .generated_union_tag",
             .@"trailing.captures.?.len" = .@"@intFromEnum(payload.bits.captures_len)",
@@ -5342,14 +5342,14 @@ pub const Tag = enum(u8) {
             .payload = TypeEnum,
             .trailing = struct {
                 owner_union: ?Index,
-                zir_index: ?TrackedInst.Index,
+                gir_index: ?TrackedInst.Index,
                 type_hash: ?u64,
                 captures: ?[]CaptureValue,
                 field_names: []NullTerminatedString,
             },
             .config = .{
                 .@"trailing.owner_union.?" = .@"payload.bits.captures_len == .generated_union_tag",
-                .@"trailing.zir_index.?" = .@"payload.bits.captures_len != .generated_union_tag",
+                .@"trailing.gir_index.?" = .@"payload.bits.captures_len != .generated_union_tag",
                 .@"trailing.type_hash.?" = .@"payload.bits.captures_len == .reified",
                 .@"trailing.captures.?" = .@"payload.bits.captures_len != .reified and payload.bits.captures_len != .generated_union_tag",
                 .@"trailing.captures.?.len" = .@"@intFromEnum(payload.bits.captures_len)",
@@ -5489,7 +5489,7 @@ pub const Tag = enum(u8) {
         lib_name: OptionalNullTerminatedString,
         flags: Flags,
         owner_nav: Nav.Index,
-        zir_index: TrackedInst.Index,
+        gir_index: TrackedInst.Index,
         location_or_descriptor_set: u32,
         descriptor_binding: u32,
 
@@ -5532,7 +5532,7 @@ pub const Tag = enum(u8) {
         analysis: FuncAnalysis,
         owner_nav: Nav.Index,
         ty: Index,
-        zir_body_inst: TrackedInst.Index,
+        gir_body_inst: TrackedInst.Index,
         lbrace_line: u32,
         rbrace_line: u32,
         lbrace_column: u32,
@@ -5614,7 +5614,7 @@ pub const Tag = enum(u8) {
     /// 8. field_runtime_order: RuntimeOrder // if `layout == .auto`; for each `fields_len`
     /// 9. field_offset: u32                 // for each `fields_len`
     pub const TypeStruct = struct {
-        zir_index: TrackedInst.Index,
+        gir_index: TrackedInst.Index,
 
         name: NullTerminatedString,
         fqn: NullTerminatedString,
@@ -5656,7 +5656,7 @@ pub const Tag = enum(u8) {
     /// 3. field_type: Index                // for each `fields_len`
     /// 4. field_default: Index             // if item tag implies field defaults; for each `fields_len`
     pub const TypeStructPacked = struct {
-        zir_index: TrackedInst.Index,
+        gir_index: TrackedInst.Index,
         bits: Bits,
 
         name: NullTerminatedString,
@@ -5682,7 +5682,7 @@ pub const Tag = enum(u8) {
     /// For declared unions, field names are intentionally omitted because they are available in
     /// `enum_tag_type`. However, reified unions do store field names, because they are needed by
     /// type resolution to create or validate the enum tag type (type resolution for declared unions
-    /// instead fetches field names from ZIR).
+    /// instead fetches field names from GIR).
     ///
     /// Trailing:
     /// 0. type_hash: PackedU64   // if `any_captures == .reified`
@@ -5692,7 +5692,7 @@ pub const Tag = enum(u8) {
     /// 4. field_type: Index      // for each `fields_len`
     /// 5. field_align: Alignment // for each `fields_len` if `any_field_aligns`
     pub const TypeUnion = struct {
-        zir_index: TrackedInst.Index,
+        gir_index: TrackedInst.Index,
 
         name: NullTerminatedString,
         fqn: NullTerminatedString,
@@ -5743,7 +5743,7 @@ pub const Tag = enum(u8) {
     /// For declared unions, field names are intentionally omitted because they are available in
     /// `enum_tag_type`. However, reified unions do store field names, because they are needed by
     /// type resolution to create or validate the enum tag type (type resolution for declared unions
-    /// instead fetches field names from ZIR).
+    /// instead fetches field names from GIR).
     ///
     /// Trailing:
     /// 0. type_hash: PackedU64  // if `captures_len == .reified`
@@ -5751,7 +5751,7 @@ pub const Tag = enum(u8) {
     /// 2. reified_field_name: NullTerminatedString // if `captures_len == .reified`; for each `fields_len`
     /// 3. field_type: Index     // for each `fields_len`
     pub const TypeUnionPacked = struct {
-        zir_index: TrackedInst.Index,
+        gir_index: TrackedInst.Index,
         bits: Bits,
 
         name: NullTerminatedString,
@@ -5781,7 +5781,7 @@ pub const Tag = enum(u8) {
 
     /// Trailing:
     /// 0. owner_union: Index               // if `captures_len == .generated_union_tag`
-    /// 1. zir_index: TrackedInst.Index     // if `captures_len != .generated_union_tag`
+    /// 1. gir_index: TrackedInst.Index     // if `captures_len != .generated_union_tag`
     /// 2. type_hash: PackedU64             // if `captures_len == .reified`
     /// 3. capture: CaptureValue            // if `captures_len` is not a named tag; for each `captures_len`
     /// 4. field_value_map: MapIndex        // if tag is not `.type_enum_auto`
@@ -5815,7 +5815,7 @@ pub const Tag = enum(u8) {
     /// Trailing:
     /// 0. capture: CaptureValue // for each `captures_len`
     pub const TypeOpaque = struct {
-        zir_index: TrackedInst.Index,
+        gir_index: TrackedInst.Index,
         captures_len: u32,
 
         name: NullTerminatedString,
@@ -6598,15 +6598,15 @@ pub fn indexToKey(ip: *const InternPool, index: Index) Key {
             const extra = extraDataTrail(extra_list, Tag.TypeStruct, data);
             break :ns switch (extra.data.flags.any_captures) {
                 .reified => .{ .reified = .{
-                    .zir_index = extra.data.zir_index,
+                    .gir_index = extra.data.gir_index,
                     .type_hash = extraData(extra_list, PackedU64, extra.end).get(),
                 } },
                 .false => .{ .declared = .{
-                    .zir_index = extra.data.zir_index,
+                    .gir_index = extra.data.gir_index,
                     .captures = .{ .owned = .empty },
                 } },
                 .true => .{ .declared = .{
-                    .zir_index = extra.data.zir_index,
+                    .gir_index = extra.data.gir_index,
                     .captures = .{ .owned = .{
                         .tid = unwrapped_index.tid,
                         .start = extra.end + 1,
@@ -6624,11 +6624,11 @@ pub fn indexToKey(ip: *const InternPool, index: Index) Key {
             const extra = extraDataTrail(extra_list, Tag.TypeStructPacked, data);
             break :ns switch (extra.data.bits.captures_len) {
                 .reified => .{ .reified = .{
-                    .zir_index = extra.data.zir_index,
+                    .gir_index = extra.data.gir_index,
                     .type_hash = extraData(extra_list, PackedU64, extra.end).get(),
                 } },
                 _ => |len| .{ .declared = .{
-                    .zir_index = extra.data.zir_index,
+                    .gir_index = extra.data.gir_index,
                     .captures = .{ .owned = .{
                         .tid = unwrapped_index.tid,
                         .start = extra.end,
@@ -6642,15 +6642,15 @@ pub fn indexToKey(ip: *const InternPool, index: Index) Key {
             const extra = extraDataTrail(extra_list, Tag.TypeUnion, data);
             break :ns switch (extra.data.flags.any_captures) {
                 .reified => .{ .reified = .{
-                    .zir_index = extra.data.zir_index,
+                    .gir_index = extra.data.gir_index,
                     .type_hash = extraData(extra_list, PackedU64, extra.end).get(),
                 } },
                 .false => .{ .declared = .{
-                    .zir_index = extra.data.zir_index,
+                    .gir_index = extra.data.gir_index,
                     .captures = .{ .owned = .empty },
                 } },
                 .true => .{ .declared = .{
-                    .zir_index = extra.data.zir_index,
+                    .gir_index = extra.data.gir_index,
                     .captures = .{ .owned = .{
                         .tid = unwrapped_index.tid,
                         .start = extra.end + 1,
@@ -6664,11 +6664,11 @@ pub fn indexToKey(ip: *const InternPool, index: Index) Key {
             const extra = extraDataTrail(extra_list, Tag.TypeUnionPacked, data);
             break :ns switch (extra.data.bits.captures_len) {
                 .reified => .{ .reified = .{
-                    .zir_index = extra.data.zir_index,
+                    .gir_index = extra.data.gir_index,
                     .type_hash = extraData(extra_list, PackedU64, extra.end).get(),
                 } },
                 _ => |len| .{ .declared = .{
-                    .zir_index = extra.data.zir_index,
+                    .gir_index = extra.data.gir_index,
                     .captures = .{ .owned = .{
                         .tid = unwrapped_index.tid,
                         .start = extra.end,
@@ -6682,14 +6682,14 @@ pub fn indexToKey(ip: *const InternPool, index: Index) Key {
             const extra = extraDataTrail(extra_list, Tag.TypeEnum, data);
             break :ns switch (extra.data.bits.captures_len) {
                 .reified => .{ .reified = .{
-                    .zir_index = @fromBackingInt(@intCast(extra_list.view().items(.@"0")[extra.end])),
+                    .gir_index = @fromBackingInt(@intCast(extra_list.view().items(.@"0")[extra.end])),
                     .type_hash = extraData(extra_list, PackedU64, extra.end + 1).get(),
                 } },
                 .generated_union_tag => .{ .generated_union_tag = owner_union: {
                     break :owner_union @fromBackingInt(@intCast(extra_list.view().items(.@"0")[extra.end]));
                 } },
                 _ => |len| .{ .declared = .{
-                    .zir_index = @fromBackingInt(@intCast(extra_list.view().items(.@"0")[extra.end])),
+                    .gir_index = @fromBackingInt(@intCast(extra_list.view().items(.@"0")[extra.end])),
                     .captures = .{ .owned = .{
                         .tid = unwrapped_index.tid,
                         .start = extra.end + 1,
@@ -6708,7 +6708,7 @@ pub fn indexToKey(ip: *const InternPool, index: Index) Key {
         .type_opaque => .{ .opaque_type = ns: {
             const extra = extraDataTrail(unwrapped_index.getExtra(ip), Tag.TypeOpaque, data);
             break :ns .{ .declared = .{
-                .zir_index = extra.data.zir_index,
+                .gir_index = extra.data.gir_index,
                 .captures = .{ .owned = .{
                     .tid = unwrapped_index.tid,
                     .start = extra.end,
@@ -6890,7 +6890,7 @@ pub fn indexToKey(ip: *const InternPool, index: Index) Key {
                 .is_const = nav.resolved.?.@"const",
                 .alignment = nav.resolved.?.@"align",
                 .@"addrspace" = nav.resolved.?.@"addrspace",
-                .zir_index = extra.zir_index,
+                .gir_index = extra.gir_index,
                 .owner_nav = extra.owner_nav,
                 .source = extra.flags.source,
             } };
@@ -7084,11 +7084,11 @@ fn extraFuncDecl(tid: Zcu.PerThread.Id, extra: Local.Extra, extra_index: u32) Ke
         .ty = func_decl.data.ty,
         .uncoerced_ty = func_decl.data.ty,
         .analysis_extra_index = extra_index + std.meta.fieldIndex(P, "analysis").?,
-        .zir_body_inst_extra_index = extra_index + std.meta.fieldIndex(P, "zir_body_inst").?,
+        .gir_body_inst_extra_index = extra_index + std.meta.fieldIndex(P, "gir_body_inst").?,
         .resolved_error_set_extra_index = if (func_decl.data.analysis.inferred_error_set) func_decl.end else 0,
         .branch_quota_extra_index = 0,
         .owner_nav = func_decl.data.owner_nav,
-        .zir_body_inst = func_decl.data.zir_body_inst,
+        .gir_body_inst = func_decl.data.gir_body_inst,
         .lbrace_line = func_decl.data.lbrace_line,
         .rbrace_line = func_decl.data.rbrace_line,
         .lbrace_column = func_decl.data.lbrace_column,
@@ -7112,11 +7112,11 @@ fn extraFuncInstance(ip: *const InternPool, tid: Zcu.PerThread.Id, extra: Local.
         .ty = ty,
         .uncoerced_ty = ty,
         .analysis_extra_index = analysis_extra_index,
-        .zir_body_inst_extra_index = func_decl.zir_body_inst_extra_index,
+        .gir_body_inst_extra_index = func_decl.gir_body_inst_extra_index,
         .resolved_error_set_extra_index = if (analysis.inferred_error_set) end_extra_index else 0,
         .branch_quota_extra_index = extra_index + std.meta.fieldIndex(Tag.FuncInstance, "branch_quota").?,
         .owner_nav = owner_nav,
-        .zir_body_inst = func_decl.zir_body_inst,
+        .gir_body_inst = func_decl.gir_body_inst,
         .lbrace_line = func_decl.lbrace_line,
         .rbrace_line = func_decl.rbrace_line,
         .lbrace_column = func_decl.lbrace_column,
@@ -8123,12 +8123,12 @@ pub fn getDeclaredStructType(
     io: Io,
     tid: Zcu.PerThread.Id,
     ini: struct {
-        zir_index: TrackedInst.Index,
+        gir_index: TrackedInst.Index,
         captures: []const CaptureValue,
 
         // If the value of any of the following fields would change on an incremental update, then logic
-        // in `Zcu.mapOldZirToNew` must detect that (these properties are all trivially known from ZIR)
-        // and refuse to map the type declaration. This causes `zir_index` to change so that a new type
+        // in `Zcu.mapOldGirToNew` must detect that (these properties are all trivially known from GIR)
+        // and refuse to map the type declaration. This causes `gir_index` to change so that a new type
         // will be interned at a fresh index.
         //
         // In the future, it would be good to remove all of those fields from `ini`, and in fact just
@@ -8145,7 +8145,7 @@ pub fn getDeclaredStructType(
     },
 ) Allocator.Error!WipContainerType.Result {
     var gop = try ip.getOrPutKey(gpa, io, tid, .{ .struct_type = .{ .declared = .{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .captures = .{ .external = ini.captures },
     } } });
     defer gop.deinit();
@@ -8170,7 +8170,7 @@ pub fn getDeclaredStructType(
                 (if (ini.any_field_defaults) ini.fields_len else 0)); // field_default
 
             const extra_index = addExtraAssumeCapacity(extra, Tag.TypeStructPacked{
-                .zir_index = ini.zir_index,
+                .gir_index = ini.gir_index,
                 .bits = .{
                     .captures_len = @fromBackingInt(@intCast(ini.captures.len)),
                     .want_layout = false,
@@ -8224,7 +8224,7 @@ pub fn getDeclaredStructType(
         ini.fields_len); // field_offset
 
     const extra_index = addExtraAssumeCapacity(extra, Tag.TypeStruct{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
@@ -8282,7 +8282,7 @@ pub fn getDeclaredStructType(
 }
 
 pub fn getReifiedStructType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, ini: struct {
-    zir_index: TrackedInst.Index,
+    gir_index: TrackedInst.Index,
     type_hash: u64,
     fields_len: u32,
     layout: std.lang.Type.ContainerLayout,
@@ -8293,7 +8293,7 @@ pub fn getReifiedStructType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Pe
     packed_backing_int_type: Index,
 }) Allocator.Error!WipContainerType.Result {
     var gop = try ip.getOrPutKey(gpa, io, tid, .{ .struct_type = .{ .reified = .{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .type_hash = ini.type_hash,
     } } });
     defer gop.deinit();
@@ -8318,7 +8318,7 @@ pub fn getReifiedStructType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Pe
                 (if (ini.any_field_defaults) ini.fields_len else 0)); // field_default
 
             const extra_index = addExtraAssumeCapacity(extra, Tag.TypeStructPacked{
-                .zir_index = ini.zir_index,
+                .gir_index = ini.gir_index,
                 .bits = .{
                     .captures_len = .reified,
                     .want_layout = false,
@@ -8377,7 +8377,7 @@ pub fn getReifiedStructType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Pe
         ini.fields_len); // field_offset
 
     const extra_index = addExtraAssumeCapacity(extra, Tag.TypeStruct{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
@@ -8451,12 +8451,12 @@ pub fn getDeclaredUnionType(
     io: Io,
     tid: Zcu.PerThread.Id,
     ini: struct {
-        zir_index: TrackedInst.Index,
+        gir_index: TrackedInst.Index,
         captures: []const CaptureValue,
 
         // If the value of any of the following fields would change on an incremental update, then logic
-        // in `Zcu.mapOldZirToNew` must detect that (these properties are all trivially known from ZIR)
-        // and refuse to map the type declaration. This causes `zir_index` to change so that a new type
+        // in `Zcu.mapOldGirToNew` must detect that (these properties are all trivially known from GIR)
+        // and refuse to map the type declaration. This causes `gir_index` to change so that a new type
         // will be interned at a fresh index.
         //
         // In the future, it would be good to remove all of those fields from `ini`, and in fact just
@@ -8473,7 +8473,7 @@ pub fn getDeclaredUnionType(
     },
 ) Allocator.Error!WipContainerType.Result {
     var gop = try ip.getOrPutKey(gpa, io, tid, .{ .union_type = .{ .declared = .{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .captures = .{ .external = ini.captures },
     } } });
     defer gop.deinit();
@@ -8493,7 +8493,7 @@ pub fn getDeclaredUnionType(
                 ini.fields_len); // field_type
 
             const extra_index = addExtraAssumeCapacity(extra, Tag.TypeUnionPacked{
-                .zir_index = ini.zir_index,
+                .gir_index = ini.gir_index,
                 .bits = .{
                     .captures_len = @fromBackingInt(@intCast(ini.captures.len)),
                     .want_layout = false,
@@ -8538,7 +8538,7 @@ pub fn getDeclaredUnionType(
         (if (ini.any_field_aligns) (ini.fields_len + 3) / 4 else 0)); // field_align
 
     const extra_index = addExtraAssumeCapacity(extra, Tag.TypeUnion{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
@@ -8587,7 +8587,7 @@ pub fn getDeclaredUnionType(
 }
 
 pub fn getReifiedUnionType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, ini: struct {
-    zir_index: TrackedInst.Index,
+    gir_index: TrackedInst.Index,
     type_hash: u64,
     fields_len: u32,
     layout: std.lang.Type.ContainerLayout,
@@ -8599,7 +8599,7 @@ pub fn getReifiedUnionType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Per
     packed_backing_int_type: Index,
 }) Allocator.Error!WipContainerType.Result {
     var gop = try ip.getOrPutKey(gpa, io, tid, .{ .union_type = .{ .reified = .{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .type_hash = ini.type_hash,
     } } });
     defer gop.deinit();
@@ -8620,7 +8620,7 @@ pub fn getReifiedUnionType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Per
                 ini.fields_len); // field_type
 
             const extra_index = addExtraAssumeCapacity(extra, Tag.TypeUnionPacked{
-                .zir_index = ini.zir_index,
+                .gir_index = ini.gir_index,
                 .bits = .{
                     .captures_len = .reified,
                     .want_layout = false,
@@ -8668,7 +8668,7 @@ pub fn getReifiedUnionType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.Per
         (if (ini.any_field_aligns) (ini.fields_len + 3) / 4 else 0)); // field_align
 
     const extra_index = addExtraAssumeCapacity(extra, Tag.TypeUnion{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
         .name_nav = undefined, // set by `finish`
@@ -8726,12 +8726,12 @@ pub fn getDeclaredEnumType(
     io: Io,
     tid: Zcu.PerThread.Id,
     ini: struct {
-        zir_index: TrackedInst.Index,
+        gir_index: TrackedInst.Index,
         captures: []const CaptureValue,
 
         // If the value of any of the following fields would change on an incremental update, then logic
-        // in `Zcu.mapOldZirToNew` must detect that (these properties are all trivially known from ZIR)
-        // and refuse to map the type declaration. This causes `zir_index` to change so that a new type
+        // in `Zcu.mapOldGirToNew` must detect that (these properties are all trivially known from GIR)
+        // and refuse to map the type declaration. This causes `gir_index` to change so that a new type
         // will be interned at a fresh index.
         //
         // In the future, it would be good to remove all of those fields from `ini`, and in fact just
@@ -8746,7 +8746,7 @@ pub fn getDeclaredEnumType(
     },
 ) Allocator.Error!WipContainerType.Result {
     var gop = try ip.getOrPutKey(gpa, io, tid, .{ .enum_type = .{ .declared = .{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .captures = .{ .external = ini.captures },
     } } });
     defer gop.deinit();
@@ -8771,7 +8771,7 @@ pub fn getDeclaredEnumType(
     errdefer local.mutate.maps.len -= @intFromBool(have_values);
 
     try extra.ensureUnusedCapacity(@typeInfo(Tag.TypeEnum).@"struct".field_names.len +
-        1 + // zir_index
+        1 + // gir_index
         ini.captures.len + // capture
         @intFromBool(have_values) + // field_value_map
         ini.fields_len + // field_name
@@ -8790,7 +8790,7 @@ pub fn getDeclaredEnumType(
         .fields_len = ini.fields_len,
         .field_name_map = field_name_map,
     });
-    extra.appendAssumeCapacity(.{@backingInt(ini.zir_index)}); // zir_index
+    extra.appendAssumeCapacity(.{@backingInt(ini.gir_index)}); // gir_index
     extra.appendSliceAssumeCapacity(.{@ptrCast(ini.captures)}); // capture
     if (have_values) extra.appendAssumeCapacity(.{@backingInt(field_value_map)}); // field_value_map
     extra.appendNTimesAssumeCapacity(.{@backingInt(NullTerminatedString.empty)}, ini.fields_len); // field_name
@@ -8815,7 +8815,7 @@ pub fn getDeclaredEnumType(
 }
 
 pub fn getReifiedEnumType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, ini: struct {
-    zir_index: TrackedInst.Index,
+    gir_index: TrackedInst.Index,
     type_hash: u64,
     fields_len: u32,
     nonexhaustive: bool,
@@ -8823,7 +8823,7 @@ pub fn getReifiedEnumType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerT
     int_tag_type: Index,
 }) Allocator.Error!WipContainerType.Result {
     var gop = try ip.getOrPutKey(gpa, io, tid, .{ .enum_type = .{ .reified = .{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .type_hash = ini.type_hash,
     } } });
     defer gop.deinit();
@@ -8848,7 +8848,7 @@ pub fn getReifiedEnumType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerT
     errdefer local.mutate.maps.len -= @intFromBool(have_values);
 
     try extra.ensureUnusedCapacity(@typeInfo(Tag.TypeEnum).@"struct".field_names.len +
-        1 + // zir_index
+        1 + // gir_index
         2 + // type_hash
         @intFromBool(have_values) + // field_value_map
         ini.fields_len + // field_name
@@ -8867,7 +8867,7 @@ pub fn getReifiedEnumType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerT
         .fields_len = ini.fields_len,
         .field_name_map = field_name_map,
     });
-    extra.appendAssumeCapacity(.{@backingInt(ini.zir_index)}); // zir_index
+    extra.appendAssumeCapacity(.{@backingInt(ini.gir_index)}); // gir_index
     _ = addExtraAssumeCapacity(extra, PackedU64.init(ini.type_hash)); // type_hash
     if (have_values) extra.appendAssumeCapacity(.{@backingInt(field_value_map)}); // field_value_map
     const field_names_start = extra.mutate.len;
@@ -8995,11 +8995,11 @@ pub fn getGeneratedEnumTagType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu
 }
 
 pub fn getDeclaredOpaqueType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.PerThread.Id, ini: struct {
-    zir_index: TrackedInst.Index,
+    gir_index: TrackedInst.Index,
     captures: []const CaptureValue,
 }) Allocator.Error!WipContainerType.Result {
     var gop = try ip.getOrPutKey(gpa, io, tid, .{ .opaque_type = .{ .declared = .{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .captures = .{ .external = ini.captures },
     } } });
     defer gop.deinit();
@@ -9012,7 +9012,7 @@ pub fn getDeclaredOpaqueType(ip: *InternPool, gpa: Allocator, io: Io, tid: Zcu.P
 
     try extra.ensureUnusedCapacity(@typeInfo(Tag.TypeOpaque).@"struct".field_names.len + ini.captures.len);
     const extra_index = addExtraAssumeCapacity(extra, Tag.TypeOpaque{
-        .zir_index = ini.zir_index,
+        .gir_index = ini.gir_index,
         .captures_len = @intCast(ini.captures.len),
         .name = undefined, // set by `finish`
         .fqn = undefined, // set by `finish`
@@ -9050,7 +9050,7 @@ pub const WipContainerType = struct {
     // These fields are only populated when creating reified types, because reified types populate
     // field information immediately, with type resolution only handling validation. This is in
     // contrast to declared types, where field information is populated by the type resolution
-    // process evaluating ZIR expressions.
+    // process evaluating GIR expressions.
     field_names: NullTerminatedString.Slice,
     field_types: Index.Slice,
     field_values: Index.Slice,
@@ -9329,7 +9329,7 @@ pub fn getExtern(
             .decoration_type = decoration_type,
             .source = key.source,
         },
-        .zir_index = key.zir_index,
+        .gir_index = key.gir_index,
         .owner_nav = owner_nav,
     });
     items.appendAssumeCapacity(.{
@@ -9347,7 +9347,7 @@ pub fn getExtern(
 pub const GetFuncDeclKey = struct {
     owner_nav: Nav.Index,
     ty: Index,
-    zir_body_inst: TrackedInst.Index,
+    gir_body_inst: TrackedInst.Index,
     lbrace_line: u32,
     rbrace_line: u32,
     lbrace_column: u32,
@@ -9387,7 +9387,7 @@ pub fn getFuncDecl(
         },
         .owner_nav = key.owner_nav,
         .ty = key.ty,
-        .zir_body_inst = key.zir_body_inst,
+        .gir_body_inst = key.gir_body_inst,
         .lbrace_line = key.lbrace_line,
         .rbrace_line = key.rbrace_line,
         .lbrace_column = key.lbrace_column,
@@ -9402,13 +9402,13 @@ pub fn getFuncDecl(
     if (gop == .existing) {
         extra.mutate.len = prev_extra_len;
 
-        const zir_body_inst_ptr = ip.funcDeclInfo(gop.existing).zirBodyInstPtr(ip);
-        if (zir_body_inst_ptr.* != key.zir_body_inst) {
+        const gir_body_inst_ptr = ip.funcDeclInfo(gop.existing).girBodyInstPtr(ip);
+        if (gir_body_inst_ptr.* != key.gir_body_inst) {
             // Since this function's `owner_nav` matches `key`, this *is* the function we're talking
-            // about. The only way it could have a different ZIR `func` instruction is if the old
+            // about. The only way it could have a different GIR `func` instruction is if the old
             // instruction has been lost and replaced with a new `TrackedInst.Index`.
-            assert(zir_body_inst_ptr.resolve(ip) == null);
-            zir_body_inst_ptr.* = key.zir_body_inst;
+            assert(gir_body_inst_ptr.resolve(ip) == null);
+            gir_body_inst_ptr.* = key.gir_body_inst;
         }
 
         return gop.existing;
@@ -9433,7 +9433,7 @@ pub const GetFuncDeclIesKey = struct {
     is_noinline: bool,
     is_unsafe: bool = false,
     return_region_deps: u32 = 0,
-    zir_body_inst: TrackedInst.Index,
+    gir_body_inst: TrackedInst.Index,
     lbrace_line: u32,
     rbrace_line: u32,
     lbrace_column: u32,
@@ -9500,7 +9500,7 @@ pub fn getFuncDeclIes(
         },
         .owner_nav = key.owner_nav,
         .ty = func_ty,
-        .zir_body_inst = key.zir_body_inst,
+        .gir_body_inst = key.gir_body_inst,
         .lbrace_line = key.lbrace_line,
         .rbrace_line = key.rbrace_line,
         .lbrace_column = key.lbrace_column,
@@ -9557,13 +9557,13 @@ pub fn getFuncDeclIes(
         items.mutate.len -= 4;
         extra.mutate.len = prev_extra_len;
 
-        const zir_body_inst_ptr = ip.funcDeclInfo(func_gop.existing).zirBodyInstPtr(ip);
-        if (zir_body_inst_ptr.* != key.zir_body_inst) {
+        const gir_body_inst_ptr = ip.funcDeclInfo(func_gop.existing).girBodyInstPtr(ip);
+        if (gir_body_inst_ptr.* != key.gir_body_inst) {
             // Since this function's `owner_nav` matches `key`, this *is* the function we're talking
-            // about. The only way it could have a different ZIR `func` instruction is if the old
+            // about. The only way it could have a different GIR `func` instruction is if the old
             // instruction has been lost and replaced with a new `TrackedInst.Index`.
-            assert(zir_body_inst_ptr.resolve(ip) == null);
-            zir_body_inst_ptr.* = key.zir_body_inst;
+            assert(gir_body_inst_ptr.resolve(ip) == null);
+            gir_body_inst_ptr.* = key.gir_body_inst;
         }
 
         return func_gop.existing;
@@ -10970,11 +10970,11 @@ fn dumpStatsFallible(ip: *const InternPool, w: *Io.Writer, arena: Allocator) !vo
                     switch (extra.bits.captures_len) {
                         .generated_union_tag => n += 1, // owner_union: Index
                         .reified => {
-                            n += 1; // zir_index: TrackedInst.Index,
+                            n += 1; // gir_index: TrackedInst.Index,
                             n += 2; // type_hash: PackedU64
                         },
                         _ => |len| {
-                            n += 1; // zir_index: TrackedInst.Index,
+                            n += 1; // gir_index: TrackedInst.Index,
                             n += @backingInt(len); // capture: CaptureValue
                         },
                     }
@@ -10987,11 +10987,11 @@ fn dumpStatsFallible(ip: *const InternPool, w: *Io.Writer, arena: Allocator) !vo
                     switch (extra.bits.captures_len) {
                         .generated_union_tag => n += 1, // owner_union: Index
                         .reified => {
-                            n += 1; // zir_index: TrackedInst.Index,
+                            n += 1; // gir_index: TrackedInst.Index,
                             n += 2; // type_hash: PackedU64
                         },
                         _ => |len| {
-                            n += 1; // zir_index: TrackedInst.Index,
+                            n += 1; // gir_index: TrackedInst.Index,
                             n += @backingInt(len); // capture: CaptureValue
                         },
                     }
@@ -11282,7 +11282,7 @@ pub fn getNav(ip: *const InternPool, index: Nav.Index) Nav {
         .name = view.items(.name)[unwrapped.index],
         .fqn = view.items(.fqn)[unwrapped.index],
         .analysis_namespace = view.items(.analysis_namespace)[unwrapped.index],
-        .analysis_zir_index = view.items(.analysis_zir_index)[unwrapped.index],
+        .analysis_gir_index = view.items(.analysis_gir_index)[unwrapped.index],
         // The last few fields are populated by `resolveNav` so must be loaded atomically.
         .type = @atomicLoad(InternPool.Index, &view.items(.type)[unwrapped.index], .monotonic),
         .value = @atomicLoad(InternPool.Index, &view.items(.value)[unwrapped.index], .monotonic),
@@ -11305,7 +11305,7 @@ pub fn createComptimeUnit(
     gpa: Allocator,
     io: Io,
     tid: Zcu.PerThread.Id,
-    zir_index: TrackedInst.Index,
+    gir_index: TrackedInst.Index,
     namespace: NamespaceIndex,
 ) Allocator.Error!ComptimeUnit.Id {
     const comptime_units = ip.getLocal(tid).getMutableComptimeUnits(gpa, io);
@@ -11314,7 +11314,7 @@ pub fn createComptimeUnit(
         .index = comptime_units.mutate.len,
     };
     try comptime_units.append(.{.{
-        .zir_index = zir_index,
+        .gir_index = gir_index,
         .namespace = namespace,
     }});
     return id_unwrapped.wrap(ip);
@@ -11360,7 +11360,7 @@ pub fn createDeclNav(
     tid: Zcu.PerThread.Id,
     name: NullTerminatedString,
     fqn: NullTerminatedString,
-    zir_index: TrackedInst.Index,
+    gir_index: TrackedInst.Index,
     namespace: NamespaceIndex,
 ) Allocator.Error!Nav.Index {
     const navs = ip.getLocal(tid).getMutableNavs(gpa, io);
@@ -11377,7 +11377,7 @@ pub fn createDeclNav(
         .fqn = fqn,
         .analysis = .{
             .namespace = namespace,
-            .zir_index = zir_index,
+            .gir_index = gir_index,
             .wanted = false,
         },
         .resolved = null,
@@ -11403,14 +11403,14 @@ pub fn resolveNav(
     const navs = local.shared.navs.view();
 
     const nav_analysis_namespace = navs.items(.analysis_namespace);
-    const nav_analysis_zir_index = navs.items(.analysis_zir_index);
+    const nav_analysis_gir_index = navs.items(.analysis_gir_index);
     const nav_types = navs.items(.type);
     const nav_values = navs.items(.value);
     const nav_linksections = navs.items(.@"linksection");
     const nav_bits = navs.items(.bits);
 
     assert(nav_analysis_namespace[unwrapped.index] != .none);
-    assert(nav_analysis_zir_index[unwrapped.index] != .none);
+    assert(nav_analysis_gir_index[unwrapped.index] != .none);
 
     @atomicStore(
         OptionalNullTerminatedString,
@@ -12460,13 +12460,13 @@ pub fn funcSetDisableIntrinsics(ip: *InternPool, io: Io, func: Index) void {
     @atomicStore(FuncAnalysis, analysis_ptr, analysis, .release);
 }
 
-pub fn funcZirBodyInst(ip: *const InternPool, func: Index) TrackedInst.Index {
+pub fn funcGirBodyInst(ip: *const InternPool, func: Index) TrackedInst.Index {
     const unwrapped_func = func.unwrap(ip);
     const item = unwrapped_func.getItem(ip);
     const item_extra = unwrapped_func.getExtra(ip);
-    const zir_body_inst_field_index = std.meta.fieldIndex(Tag.FuncDecl, "zir_body_inst").?;
+    const gir_body_inst_field_index = std.meta.fieldIndex(Tag.FuncDecl, "gir_body_inst").?;
     switch (item.tag) {
-        .func_decl => return @fromBackingInt(@intCast(item_extra.view().items(.@"0")[item.data + zir_body_inst_field_index])),
+        .func_decl => return @fromBackingInt(@intCast(item_extra.view().items(.@"0")[item.data + gir_body_inst_field_index])),
         .func_instance => {
             const generic_owner_field_index = std.meta.fieldIndex(Tag.FuncInstance, "generic_owner").?;
             const func_decl_index: Index = @fromBackingInt(@intCast(item_extra.view().items(.@"0")[item.data + generic_owner_field_index]));
@@ -12474,13 +12474,13 @@ pub fn funcZirBodyInst(ip: *const InternPool, func: Index) TrackedInst.Index {
             const func_decl_item = unwrapped_func_decl.getItem(ip);
             const func_decl_extra = unwrapped_func_decl.getExtra(ip);
             assert(func_decl_item.tag == .func_decl);
-            return @fromBackingInt(@intCast(func_decl_extra.view().items(.@"0")[func_decl_item.data + zir_body_inst_field_index]));
+            return @fromBackingInt(@intCast(func_decl_extra.view().items(.@"0")[func_decl_item.data + gir_body_inst_field_index]));
         },
         .func_coerced => {
             const uncoerced_func_index: Index = @fromBackingInt(@intCast(item_extra.view().items(.@"0")[
                 item.data + std.meta.fieldIndex(Tag.FuncCoerced, "func").?
             ]));
-            return ip.funcZirBodyInst(uncoerced_func_index);
+            return ip.funcGirBodyInst(uncoerced_func_index);
         },
         else => unreachable,
     }

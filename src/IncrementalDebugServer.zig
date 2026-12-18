@@ -300,7 +300,7 @@ fn handleCommand(zcu: *Zcu, w: *Io.Writer, cmd_str: []const u8, arg_str: []const
             switch (reason) {
                 .astgen_error => try w.writeAll("analysis result: transitive failure (astgen error)\n"),
                 .dependency_loop => try w.writeAll("analysis result: transitive failure (dependency loop)\n"),
-                .lost_tracking => try w.writeAll("analysis result: transitive failure (lost tracking for zir inst)\n"),
+                .lost_tracking => try w.writeAll("analysis result: transitive failure (lost tracking for gir inst)\n"),
                 .failed_unit => |other_unit| {
                     var buf: [32]u8 = undefined;
                     try w.print("analysis result: transitive failure (failed unit: {s})\n", .{printAnalUnit(other_unit, &buf)});

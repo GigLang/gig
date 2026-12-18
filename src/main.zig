@@ -119,8 +119,8 @@ const debug_usage = normal_usage ++
     \\
     \\Debug Commands:
     \\
-    \\  changelist       Compute mappings from old ZIR to new ZIR
-    \\  dump-zir         Dump a file containing cached ZIR
+    \\  changelist       Compute mappings from old GIR to new GIR
+    \\  dump-gir         Dump a file containing cached GIR
     \\
 ;
 
@@ -269,7 +269,7 @@ const Cmd = enum {
     @"--help",
 
     changelist,
-    @"dump-zir",
+    @"dump-gir",
 };
 
 fn mainArgs(
@@ -490,9 +490,9 @@ fn mainArgs(
             dev.check(.changelist_command);
             return cmdChangelist(arena, io, cmd_args, environ_map);
         },
-        .@"dump-zir" => {
-            dev.check(.dump_zir_command);
-            return cmdDumpZir(arena, io, cmd_args);
+        .@"dump-gir" => {
+            dev.check(.dump_gir_command);
+            return cmdDumpGir(arena, io, cmd_args);
         },
     }
 }
@@ -4552,8 +4552,8 @@ fn serveUpdateResults(s: *Server, comp: *Compilation) !void {
         for (tr.decl_sema_info.keys(), tr.decl_sema_info.values()) |tracked_inst, sema_info| {
             const resolved = tracked_inst.resolveFull(&comp.zcu.?.intern_pool) orelse continue;
             const file = comp.zcu.?.fileByIndex(resolved.file);
-            const zir = file.zir orelse continue;
-            const decl_name = zir.nullTerminatedString(zir.getDeclaration(resolved.inst).name);
+            const gir = file.gir orelse continue;
+            const decl_name = gir.nullTerminatedString(gir.getDeclaration(resolved.inst).name);
 
             const gop = try files.getOrPut(gpa, resolved.file);
             if (!gop.found_existing) try file_name_bytes.print(gpa, "{f}\x00", .{file.path.fmt(comp)});
@@ -5575,13 +5575,13 @@ const usage_ast_check =
     \\  -h, --help            Print this help and exit
     \\  --color [auto|off|on] Enable or disable colored error messages
     \\  --zon                 Treat the input file as ZON, regardless of file extension
-    \\  -t                    (debug option) Output ZIR in text form to stdout
+    \\  -t                    (debug option) Output GIR in text form to stdout
     \\
     \\
 ;
 
 fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: *const std.process.Environ.Map) !void {
-    const Zir = frontend.Zir;
+    const Gir = frontend.Gir;
 
     var color: Color = Color.settingFromEnvironment(environ_map);
     var want_output_text = false;
@@ -5651,20 +5651,20 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
     const stdout_bw = &stdout_writer.interface;
     switch (mode) {
         .zig => {
-            const zir = try AstGen.generate(arena, tree);
+            const gir = try AstGen.generate(arena, tree);
 
-            if (zir.hasCompileErrors()) {
+            if (gir.hasCompileErrors()) {
                 var wip_errors: std.zig.ErrorBundle.Wip = try .init(arena);
-                try frontend.addZirErrorMessages(&wip_errors, zir, tree, source, display_path);
+                try frontend.addGirErrorMessages(&wip_errors, gir, tree, source, display_path);
                 var error_bundle = try wip_errors.toOwnedBundle("");
                 try error_bundle.renderToStderr(io, .{}, color);
-                if (zir.loweringFailed()) {
+                if (gir.loweringFailed()) {
                     process.exit(1);
                 }
             }
 
             if (!want_output_text) {
-                if (zir.hasCompileErrors()) {
+                if (gir.hasCompileErrors()) {
                     process.exit(1);
                 } else {
                     return cleanExit(io);
@@ -5683,19 +5683,19 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
                         // Here we don't use @sizeOf(Ast.Node.Data) because it would include
                         // the debug safety tag but we want to measure release size.
                         8);
-                const instruction_bytes = zir.instructions.len *
-                    // Here we don't use @sizeOf(Zir.Inst.Data) because it would include
+                const instruction_bytes = gir.instructions.len *
+                    // Here we don't use @sizeOf(Gir.Inst.Data) because it would include
                     // the debug safety tag but we want to measure release size.
-                    (@sizeOf(Zir.Inst.Tag) + 8);
-                const extra_bytes = zir.extra.len * @sizeOf(u32);
-                const total_bytes = @sizeOf(Zir) + instruction_bytes + extra_bytes +
-                    zir.string_bytes.len * @sizeOf(u8);
+                    (@sizeOf(Gir.Inst.Tag) + 8);
+                const extra_bytes = gir.extra.len * @sizeOf(u32);
+                const total_bytes = @sizeOf(Gir) + instruction_bytes + extra_bytes +
+                    gir.string_bytes.len * @sizeOf(u8);
                 // zig fmt: off
                 try stdout_bw.print(
                     \\# Source bytes:       {Bi}
                     \\# Tokens:             {} ({Bi})
                     \\# AST Nodes:          {} ({Bi})
-                    \\# Total ZIR bytes:    {Bi}
+                    \\# Total GIR bytes:    {Bi}
                     \\# Instructions:       {d} ({Bi})
                     \\# String Table Bytes: {}
                     \\# Extra Data Items:   {d} ({Bi})
@@ -5705,17 +5705,17 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
                     tree.tokens.len, token_bytes,
                     tree.nodes.len, tree_bytes,
                     total_bytes,
-                    zir.instructions.len, instruction_bytes,
-                    zir.string_bytes.len,
-                    zir.extra.len, extra_bytes,
+                    gir.instructions.len, instruction_bytes,
+                    gir.string_bytes.len,
+                    gir.extra.len, extra_bytes,
                 });
                 // zig fmt: on
             }
 
-            try @import("print_zir.zig").renderAsText(arena, tree, zir, stdout_bw);
+            try @import("print_gir.zig").renderAsText(arena, tree, gir, stdout_bw);
             try stdout_bw.flush();
 
-            if (zir.hasCompileErrors()) {
+            if (gir.hasCompileErrors()) {
                 process.exit(1);
             } else {
                 return cleanExit(io);
@@ -5747,51 +5747,51 @@ fn cmdAstCheck(arena: Allocator, io: Io, args: []const []const u8, environ_map: 
 }
 
 /// This is only enabled for debug builds.
-fn cmdDumpZir(arena: Allocator, io: Io, args: []const []const u8) !void {
-    const Zir = frontend.Zir;
+fn cmdDumpGir(arena: Allocator, io: Io, args: []const []const u8) !void {
+    const Gir = frontend.Gir;
 
     const cache_file = args[0];
 
     var f = Io.Dir.cwd().openFile(io, cache_file, .{}) catch |err| {
-        fatal("unable to open zir cache file for dumping {q}: {t}", .{ cache_file, err });
+        fatal("unable to open gir cache file for dumping {q}: {t}", .{ cache_file, err });
     };
     defer f.close(io);
 
-    const zir = try Zcu.loadZirCache(arena, io, f);
+    const gir = try Zcu.loadGirCache(arena, io, f);
     var stdout_writer = Io.File.stdout().writerStreaming(io, &stdout_buffer);
     const stdout_bw = &stdout_writer.interface;
     {
-        const instruction_bytes = zir.instructions.len *
-            // Here we don't use @sizeOf(Zir.Inst.Data) because it would include
+        const instruction_bytes = gir.instructions.len *
+            // Here we don't use @sizeOf(Gir.Inst.Data) because it would include
             // the debug safety tag but we want to measure release size.
-            (@sizeOf(Zir.Inst.Tag) + 8);
-        const extra_bytes = zir.extra.len * @sizeOf(u32);
-        const total_bytes = @sizeOf(Zir) + instruction_bytes + extra_bytes +
-            zir.string_bytes.len * @sizeOf(u8);
+            (@sizeOf(Gir.Inst.Tag) + 8);
+        const extra_bytes = gir.extra.len * @sizeOf(u32);
+        const total_bytes = @sizeOf(Gir) + instruction_bytes + extra_bytes +
+            gir.string_bytes.len * @sizeOf(u8);
         // zig fmt: off
         try stdout_bw.print(
-            \\# Total ZIR bytes:    {Bi}
+            \\# Total GIR bytes:    {Bi}
             \\# Instructions:       {d} ({Bi})
             \\# String Table Bytes: {Bi}
             \\# Extra Data Items:   {d} ({Bi})
             \\
         , .{
             total_bytes,
-            zir.instructions.len, instruction_bytes,
-            zir.string_bytes.len,
-            zir.extra.len, extra_bytes,
+            gir.instructions.len, instruction_bytes,
+            gir.string_bytes.len,
+            gir.extra.len, extra_bytes,
         });
         // zig fmt: on
     }
 
-    try @import("print_zir.zig").renderAsText(arena, null, zir, stdout_bw);
+    try @import("print_gir.zig").renderAsText(arena, null, gir, stdout_bw);
     try stdout_bw.flush();
 }
 
 /// This is only enabled for debug builds.
 fn cmdChangelist(arena: Allocator, io: Io, args: []const []const u8, environ_map: *const std.process.Environ.Map) !void {
     const color: Color = Color.settingFromEnvironment(environ_map);
-    const Zir = frontend.Zir;
+    const Gir = frontend.Gir;
 
     const old_source_path = args[0];
     const new_source_path = args[1];
@@ -5814,29 +5814,29 @@ fn cmdChangelist(arena: Allocator, io: Io, args: []const []const u8, environ_map
     };
 
     const old_tree = try Ast.parse(arena, old_source, .{});
-    const old_zir = try AstGen.generate(arena, old_tree);
+    const old_gir = try AstGen.generate(arena, old_tree);
 
-    if (old_zir.loweringFailed()) {
+    if (old_gir.loweringFailed()) {
         var wip_errors: std.zig.ErrorBundle.Wip = try .init(arena);
-        try frontend.addZirErrorMessages(&wip_errors, old_zir, old_tree, old_source, old_source_path);
+        try frontend.addGirErrorMessages(&wip_errors, old_gir, old_tree, old_source, old_source_path);
         var error_bundle = try wip_errors.toOwnedBundle("");
         error_bundle.renderToStderr(io, .{}, color) catch {};
         process.exit(1);
     }
 
     const new_tree = try Ast.parse(arena, new_source, .{});
-    const new_zir = try AstGen.generate(arena, new_tree);
+    const new_gir = try AstGen.generate(arena, new_tree);
 
-    if (new_zir.loweringFailed()) {
+    if (new_gir.loweringFailed()) {
         var wip_errors: std.zig.ErrorBundle.Wip = try .init(arena);
-        try frontend.addZirErrorMessages(&wip_errors, new_zir, new_tree, new_source, new_source_path);
+        try frontend.addGirErrorMessages(&wip_errors, new_gir, new_tree, new_source, new_source_path);
         var error_bundle = try wip_errors.toOwnedBundle("");
         error_bundle.renderToStderr(io, .{}, color) catch {};
         process.exit(1);
     }
 
-    var inst_map: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index) = .empty;
-    try Zcu.mapOldZirToNew(arena, &old_zir, &new_zir, &inst_map);
+    var inst_map: std.AutoHashMapUnmanaged(Gir.Inst.Index, Gir.Inst.Index) = .empty;
+    try Zcu.mapOldGirToNew(arena, &old_gir, &new_gir, &inst_map);
 
     var stdout_writer = Io.File.stdout().writerStreaming(io, &stdout_buffer);
     const stdout_bw = &stdout_writer.interface;

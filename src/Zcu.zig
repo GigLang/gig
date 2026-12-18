@@ -29,7 +29,7 @@ pub const Type = @import("Type.zig");
 const Module = @import("Module.zig");
 const link = @import("link.zig");
 const Air = @import("Air.zig");
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 const tracy = @import("tracy.zig");
 const AstGen = frontend.AstGen;
 const Sema = @import("Sema.zig");
@@ -48,11 +48,11 @@ const ZonGen = frontend.ZonGen;
 comptime {
     @setEvalBranchQuota(4000);
     for (
-        @typeInfo(Zir.Inst.Ref).@"enum".field_names,
+        @typeInfo(Gir.Inst.Ref).@"enum".field_names,
         @typeInfo(Air.Inst.Ref).@"enum".field_names,
         @typeInfo(InternPool.Index).@"enum".field_names,
-    ) |zir_field_name, air_field_name, ip_field_name| {
-        assert(mem.eql(u8, zir_field_name, ip_field_name));
+    ) |gir_field_name, air_field_name, ip_field_name| {
+        assert(mem.eql(u8, gir_field_name, ip_field_name));
         assert(mem.eql(u8, air_field_name, ip_field_name));
     }
 }
@@ -83,10 +83,10 @@ pending_codegen_jobs: std.atomic.Value(u32) = .init(0),
 /// Eventually, when we thread semantic analysis, we will want one of these per thread.
 cur_sema_prog_node: std.Progress.Node = .none,
 
-/// Used by AstGen worker to load and store ZIR cache.
-global_zir_cache: Cache.Directory,
-/// Used by AstGen worker to load and store ZIR cache.
-local_zir_cache: Cache.Directory,
+/// Used by AstGen worker to load and store GIR cache.
+global_gir_cache: Cache.Directory,
+/// Used by AstGen worker to load and store GIR cache.
+local_gir_cache: Cache.Directory,
 
 /// This is where all `Export` values are stored. Not all values here are necessarily valid exports;
 /// to enumerate all exports, `single_exports` and `multi_exports` must be consulted.
@@ -224,10 +224,10 @@ compile_logs: std.array_hash_map.Auto(AnalUnit, struct {
 }) = .empty,
 compile_log_lines: std.ArrayList(CompileLogLine) = .empty,
 free_compile_log_lines: std.ArrayList(CompileLogLine.Index) = .empty,
-/// This tracks files which triggered errors when generating AST/ZIR/ZOIR.
+/// This tracks files which triggered errors when generating AST/GIR/ZOIR.
 /// If not `null`, the value is a retryable error (the file status is guaranteed
 /// to be `.retryable_failure`). Otherwise, the file status is `.astgen_failure`
-/// or `.success`, and there are ZIR/ZOIR errors which should be printed.
+/// or `.success`, and there are GIR/ZOIR errors which should be printed.
 /// We just store a `[]u8` instead of a full `*ErrorMsg`, because the source
 /// location is always the entire file. The `[]u8` memory is owned by the map
 /// and allocated into `gpa`.
@@ -255,7 +255,7 @@ failed_files: std.array_hash_map.Auto(File.Index, ?[]u8) = .empty,
 /// Allocated into gpa.
 failed_imports: std.ArrayList(struct {
     file_index: File.Index,
-    import_string: Zir.NullTerminatedString,
+    import_string: Gir.NullTerminatedString,
     import_token: Ast.TokenIndex,
     kind: enum { file_outside_module_root, illegal_zig_import },
 }) = .empty,
@@ -984,12 +984,12 @@ pub const File = struct {
         never_loaded,
         /// A filesystem access failed. It should be retried on the next update.
         /// There is guaranteed to be a `failed_files` entry with at least one message.
-        /// ZIR/ZOIR errors should not be emitted as `zir`/`zoir` is not up-to-date.
+        /// GIR/ZOIR errors should not be emitted as `gir`/`zoir` is not up-to-date.
         /// `stat` is not populated and may be `undefined`.
         retryable_failure,
         /// This file has failed parsing, AstGen, or ZonGen.
         /// There is guaranteed to be a `failed_files` entry, which may or may not have messages.
-        /// ZIR/ZOIR errors *should* be emitted as `zir`/`zoir` is up-to-date.
+        /// GIR/ZOIR errors *should* be emitted as `gir`/`zoir` is up-to-date.
         /// `stat` is populated.
         astgen_failure,
         /// Parsing and AstGen/ZonGen of this file has succeeded.
@@ -1015,7 +1015,7 @@ pub const File = struct {
     /// Populated only when emitting error messages; see `getTree`.
     tree: ?Ast,
 
-    zir: ?Zir,
+    gir: ?Gir,
     zoir: ?Zoir,
 
     /// Module that this file is a part of, managed externally.
@@ -1032,27 +1032,27 @@ pub const File = struct {
     sub_file_path: []const u8,
 
     /// If this file's module identity changes on an incremental update, this flag is set to signal
-    /// to `Zcu.updateZirRefs` that all references to this file must be invalidated. This matters
+    /// to `Zcu.updateGirRefs` that all references to this file must be invalidated. This matters
     /// because changing your module changes things like your optimization mode and codegen flags,
-    /// so everything needs to be re-done. `updateZirRefs` is responsible for resetting this flag.
+    /// so everything needs to be re-done. `updateGirRefs` is responsible for resetting this flag.
     module_changed: bool,
 
-    /// The ZIR for this file from the last update with no file failures. As such, this ZIR is never
+    /// The GIR for this file from the last update with no file failures. As such, this GIR is never
     /// failed (although it may have compile errors).
     ///
-    /// Because updates with file failures do not perform ZIR mapping or semantic analysis, we keep
-    /// this around so we have the "old" ZIR to map when an update is ready to do so. Once such an
+    /// Because updates with file failures do not perform GIR mapping or semantic analysis, we keep
+    /// this around so we have the "old" GIR to map when an update is ready to do so. Once such an
     /// update occurs, this field is unloaded, since it is no longer necessary.
     ///
-    /// In other words, if `TrackedInst`s are tied to ZIR other than what's in the `zir` field, this
-    /// field is populated with that old ZIR.
-    prev_zir: ?*Zir,
+    /// In other words, if `TrackedInst`s are tied to GIR other than what's in the `gir` field, this
+    /// field is populated with that old GIR.
+    prev_gir: ?*Gir,
 
-    /// This field serves a similar purpose to `prev_zir`, but for ZOIR. However, since we do not
+    /// This field serves a similar purpose to `prev_gir`, but for ZOIR. However, since we do not
     /// need to map old ZOIR to new ZOIR -- instead only invalidating dependencies if the ZOIR
     /// changed -- this field is just a simple boolean.
     ///
-    /// When `zoir` is updated, this field is set to `true`. In `updateZirRefs`, if this is `true`,
+    /// When `zoir` is updated, this field is set to `true`. In `updateGirRefs`, if this is `true`,
     /// we invalidate the corresponding `source_file` dependency, and reset it to `false`.
     zoir_invalidated: bool,
 
@@ -1097,7 +1097,7 @@ pub const File = struct {
         if (file.zoir) |zoir| zoir.deinit(gpa);
         file.unloadTree(gpa);
         file.unloadSource(gpa);
-        file.unloadZir(gpa);
+        file.unloadGir(gpa);
     }
 
     pub fn unloadTree(file: *File, gpa: Allocator) void {
@@ -1114,10 +1114,10 @@ pub const File = struct {
         }
     }
 
-    pub fn unloadZir(file: *File, gpa: Allocator) void {
-        if (file.zir) |*zir| {
-            zir.deinit(gpa);
-            file.zir = null;
+    pub fn unloadGir(file: *File, gpa: Allocator) void {
+        if (file.gir) |*gir| {
+            gir.deinit(gpa);
+            file.gir = null;
         }
     }
 
@@ -2216,7 +2216,7 @@ pub const SrcLoc = struct {
                 const case: Ast.full.SwitchCase = case: for (case_nodes) |case_node| {
                     const case = tree.fullSwitchCase(case_node).?;
                     if (case.ast.values.len == 0) {
-                        if (want_case_idx == Zir.UnwrappedSwitchBlock.Case.Index.@"else") {
+                        if (want_case_idx == Gir.UnwrappedSwitchBlock.Case.Index.@"else") {
                             break :case case;
                         }
                         continue :case;
@@ -2244,7 +2244,7 @@ pub const SrcLoc = struct {
                     .switch_case_item_range_first,
                     .switch_case_item_range_last,
                     => |x| item_idx: {
-                        assert(want_case_idx != Zir.UnwrappedSwitchBlock.Case.Index.@"else");
+                        assert(want_case_idx != Gir.UnwrappedSwitchBlock.Case.Index.@"else");
                         break :item_idx x.item_idx;
                     },
                     .switch_capture, .switch_tag_capture => {
@@ -2342,29 +2342,29 @@ pub const LazySrcLoc = struct {
     pub const Baseline = struct {
         inst: InternPool.TrackedInst.Index,
         node: enum {
-            /// `inst` refers to any trackable instruction (see `Zir.assertTrackable`).
+            /// `inst` refers to any trackable instruction (see `Gir.assertTrackable`).
             ///
             /// The baseline node is its main source node.
             main,
             /// `inst` refers to a `.struct_decl`, `.union_decl`, or `.enum_decl`.
             ///
-            /// The baseline node is the `Zir.Unwrapped[Type]Decl.fields_baseline_src_node`.
+            /// The baseline node is the `Gir.Unwrapped[Type]Decl.fields_baseline_src_node`.
             type_decl_fields,
             /// `inst` refers to a `.struct_decl`, `.union_decl`, or `.enum_decl`.
             ///
-            /// The baseline node is the `Zir.Unwrapped[Type]Decl.arg_baseline_src_node`.
+            /// The baseline node is the `Gir.Unwrapped[Type]Decl.arg_baseline_src_node`.
             type_decl_arg,
         },
 
-        /// Returns `null` if the ZIR instruction has been lost across incremental updates.
+        /// Returns `null` if the GIR instruction has been lost across incremental updates.
         pub fn resolve(b: Baseline, zcu: *Zcu) ?struct { File.Index, Ast.Node.Index } {
             const ip = &zcu.intern_pool;
             const resolved_ti = b.inst.resolveFull(ip) orelse return null;
             const file = zcu.fileByIndex(resolved_ti.file);
-            const zir = switch (file.getMode()) {
-                .zig => &file.zir.?,
+            const gir = switch (file.getMode()) {
+                .zig => &file.gir.?,
                 .zon => {
-                    // ZON files don't have ZIR. Instead they will always set their baseline to a
+                    // ZON files don't have GIR. Instead they will always set their baseline to a
                     // specific dummy value which must resolve to the file's root node.
                     assert(resolved_ti.inst == .main_struct_inst);
                     assert(b.node == .main);
@@ -2372,40 +2372,40 @@ pub const LazySrcLoc = struct {
                 },
             };
 
-            comptime assert(Zir.inst_tracking_version == 0);
-            const inst = zir.instructions.get(@backingInt(resolved_ti.inst));
+            comptime assert(Gir.inst_tracking_version == 0);
+            const inst = gir.instructions.get(@backingInt(resolved_ti.inst));
             return .{
                 resolved_ti.file,
                 switch (b.node) {
                     .main => switch (inst.tag) {
                         .declaration => inst.data.declaration.src_node,
-                        .struct_init, .struct_init_ref => zir.extraData(
-                            Zir.Inst.StructInit,
+                        .struct_init, .struct_init_ref => gir.extraData(
+                            Gir.Inst.StructInit,
                             inst.data.pl_node.payload_index,
                         ).data.abs_node,
-                        .struct_init_anon => zir.extraData(
-                            Zir.Inst.StructInitAnon,
+                        .struct_init_anon => gir.extraData(
+                            Gir.Inst.StructInitAnon,
                             inst.data.pl_node.payload_index,
                         ).data.abs_node,
                         .extended => switch (inst.data.extended.opcode) {
-                            .struct_decl => zir.getStructDecl(resolved_ti.inst).src_node,
-                            .union_decl => zir.getUnionDecl(resolved_ti.inst).src_node,
-                            .enum_decl => zir.getEnumDecl(resolved_ti.inst).src_node,
-                            .opaque_decl => zir.getOpaqueDecl(resolved_ti.inst).src_node,
-                            .reify_enum => zir.extraData(
-                                Zir.Inst.ReifyEnum,
+                            .struct_decl => gir.getStructDecl(resolved_ti.inst).src_node,
+                            .union_decl => gir.getUnionDecl(resolved_ti.inst).src_node,
+                            .enum_decl => gir.getEnumDecl(resolved_ti.inst).src_node,
+                            .opaque_decl => gir.getOpaqueDecl(resolved_ti.inst).src_node,
+                            .reify_enum => gir.extraData(
+                                Gir.Inst.ReifyEnum,
                                 inst.data.extended.operand,
                             ).data.node,
-                            .reify_struct => zir.extraData(
-                                Zir.Inst.ReifyStruct,
+                            .reify_struct => gir.extraData(
+                                Gir.Inst.ReifyStruct,
                                 inst.data.extended.operand,
                             ).data.node,
-                            .reify_union => zir.extraData(
-                                Zir.Inst.ReifyUnion,
+                            .reify_union => gir.extraData(
+                                Gir.Inst.ReifyUnion,
                                 inst.data.extended.operand,
                             ).data.node,
-                            .reify_spirv_type => zir.extraData(
-                                Zir.Inst.ReifySpirvType,
+                            .reify_spirv_type => gir.extraData(
+                                Gir.Inst.ReifySpirvType,
                                 inst.data.extended.operand,
                             ).data.node,
                             else => unreachable,
@@ -2413,16 +2413,16 @@ pub const LazySrcLoc = struct {
                         else => unreachable,
                     },
                     .type_decl_fields => switch (inst.data.extended.opcode) {
-                        .struct_decl => zir.getStructDecl(resolved_ti.inst).fields_baseline_src_node,
-                        .union_decl => zir.getUnionDecl(resolved_ti.inst).fields_baseline_src_node,
-                        .enum_decl => zir.getEnumDecl(resolved_ti.inst).fields_baseline_src_node,
+                        .struct_decl => gir.getStructDecl(resolved_ti.inst).fields_baseline_src_node,
+                        .union_decl => gir.getUnionDecl(resolved_ti.inst).fields_baseline_src_node,
+                        .enum_decl => gir.getEnumDecl(resolved_ti.inst).fields_baseline_src_node,
                         .opaque_decl => unreachable, // opaque type decls do not have fields
                         else => unreachable,
                     },
                     .type_decl_arg => switch (inst.data.extended.opcode) {
-                        .struct_decl => zir.getStructDecl(resolved_ti.inst).arg_baseline_src_node,
-                        .union_decl => zir.getUnionDecl(resolved_ti.inst).arg_baseline_src_node,
-                        .enum_decl => zir.getEnumDecl(resolved_ti.inst).arg_baseline_src_node,
+                        .struct_decl => gir.getStructDecl(resolved_ti.inst).arg_baseline_src_node,
+                        .union_decl => gir.getUnionDecl(resolved_ti.inst).arg_baseline_src_node,
+                        .enum_decl => gir.getEnumDecl(resolved_ti.inst).arg_baseline_src_node,
                         .opaque_decl => unreachable, // opaque type decls do not accept an argument ('opaque(...)')
                         else => unreachable,
                     },
@@ -2762,7 +2762,7 @@ pub const LazySrcLoc = struct {
             /// The offset of the switch AST node.
             switch_node_offset: Ast.Node.Offset,
             /// The index of the case to point to within this switch.
-            case_idx: Zir.UnwrappedSwitchBlock.Case.Index,
+            case_idx: Gir.UnwrappedSwitchBlock.Case.Index,
             /// The index of the item to point to within this case.
             item_idx: SwitchItem.Index,
 
@@ -2776,7 +2776,7 @@ pub const LazySrcLoc = struct {
             /// The offset of the switch AST node.
             switch_node_offset: Ast.Node.Offset,
             /// The index of the case whose capture to point to.
-            case_idx: Zir.UnwrappedSwitchBlock.Case.Index,
+            case_idx: Gir.UnwrappedSwitchBlock.Case.Index,
         };
 
         pub const ArrayCat = struct {
@@ -2913,8 +2913,8 @@ pub fn deinit(zcu: *Zcu) void {
         }
         zcu.embed_table.deinit(gpa);
 
-        zcu.local_zir_cache.handle.close(io);
-        zcu.global_zir_cache.handle.close(io);
+        zcu.local_gir_cache.handle.close(io);
+        zcu.global_gir_cache.handle.close(io);
 
         for (zcu.failed_analysis.values()) |value| value.destroy(gpa);
         for (zcu.failed_codegen.values()) |value| value.destroy(gpa);
@@ -2992,9 +2992,9 @@ fn deinitFile(zcu: *Zcu, file_index: Zcu.File.Index) void {
     log.debug("deinit File {f}", .{file.path.fmt(zcu.comp)});
     file.path.deinit(gpa);
     file.unload(gpa);
-    if (file.prev_zir) |prev_zir| {
-        prev_zir.deinit(gpa);
-        gpa.destroy(prev_zir);
+    if (file.prev_gir) |prev_gir| {
+        prev_gir.deinit(gpa);
+        gpa.destroy(prev_gir);
     }
     file.* = undefined;
 }
@@ -3015,45 +3015,45 @@ pub fn namespacePtrUnwrap(zcu: *Zcu, index: Namespace.OptionalIndex) ?*Namespace
 }
 
 // TODO https://github.com/ziglang/zig/issues/8643
-pub const data_has_safety_tag = @sizeOf(Zir.Inst.Data) != 8;
+pub const data_has_safety_tag = @sizeOf(Gir.Inst.Data) != 8;
 pub const HackDataLayout = extern struct {
-    data: [8]u8 align(@alignOf(Zir.Inst.Data)),
+    data: [8]u8 align(@alignOf(Gir.Inst.Data)),
     safety_tag: u8,
 };
 comptime {
     if (data_has_safety_tag) {
-        assert(@sizeOf(HackDataLayout) == @sizeOf(Zir.Inst.Data));
+        assert(@sizeOf(HackDataLayout) == @sizeOf(Gir.Inst.Data));
     }
 }
 
-pub fn loadZirCache(gpa: Allocator, io: Io, cache_file: Io.File) !Zir {
+pub fn loadGirCache(gpa: Allocator, io: Io, cache_file: Io.File) !Gir {
     var buffer: [2000]u8 = undefined;
     var file_reader = cache_file.reader(io, &buffer);
     return result: {
-        const header = file_reader.interface.takeStructPointer(Zir.Header) catch |err| break :result err;
-        break :result loadZirCacheBody(gpa, header.*, &file_reader.interface);
+        const header = file_reader.interface.takeStructPointer(Gir.Header) catch |err| break :result err;
+        break :result loadGirCacheBody(gpa, header.*, &file_reader.interface);
     } catch |err| switch (err) {
         error.ReadFailed => return file_reader.err.?,
         else => |e| return e,
     };
 }
 
-pub fn loadZirCacheBody(gpa: Allocator, header: Zir.Header, cache_br: *Io.Reader) !Zir {
-    var instructions: std.MultiArrayList(Zir.Inst) = .{};
+pub fn loadGirCacheBody(gpa: Allocator, header: Gir.Header, cache_br: *Io.Reader) !Gir {
+    var instructions: std.MultiArrayList(Gir.Inst) = .{};
     errdefer instructions.deinit(gpa);
 
     try instructions.setCapacity(gpa, header.instructions_len);
     instructions.len = header.instructions_len;
 
-    var zir: Zir = .{
+    var gir: Gir = .{
         .instructions = instructions.toOwnedSlice(),
         .string_bytes = &.{},
         .extra = &.{},
     };
-    errdefer zir.deinit(gpa);
+    errdefer gir.deinit(gpa);
 
-    zir.string_bytes = try gpa.alloc(u8, header.string_bytes_len);
-    zir.extra = try gpa.alloc(u32, header.extra_len);
+    gir.string_bytes = try gpa.alloc(u8, header.string_bytes_len);
+    gir.extra = try gpa.alloc(u32, header.extra_len);
 
     const safety_buffer = if (data_has_safety_tag)
         try gpa.alloc([8]u8, header.instructions_len)
@@ -3062,19 +3062,19 @@ pub fn loadZirCacheBody(gpa: Allocator, header: Zir.Header, cache_br: *Io.Reader
     defer if (data_has_safety_tag) gpa.free(safety_buffer);
 
     var vecs = [_][]u8{
-        @ptrCast(zir.instructions.items(.tag)),
+        @ptrCast(gir.instructions.items(.tag)),
         if (data_has_safety_tag)
             @ptrCast(safety_buffer)
         else
-            @ptrCast(zir.instructions.items(.data)),
-        zir.string_bytes,
-        @ptrCast(zir.extra),
+            @ptrCast(gir.instructions.items(.data)),
+        gir.string_bytes,
+        @ptrCast(gir.extra),
     };
     try cache_br.readVecAll(&vecs);
     if (data_has_safety_tag) {
-        const tags = zir.instructions.items(.tag);
-        for (zir.instructions.items(.data), 0..) |*data, i| {
-            const union_tag = Zir.Inst.Tag.data_tags[@backingInt(tags[i])];
+        const tags = gir.instructions.items(.tag);
+        for (gir.instructions.items(.data), 0..) |*data, i| {
+            const union_tag = Gir.Inst.Tag.data_tags[@backingInt(tags[i])];
             const as_struct = @as(*HackDataLayout, @ptrCast(data));
             as_struct.* = .{
                 .safety_tag = @backingInt(union_tag),
@@ -3082,33 +3082,33 @@ pub fn loadZirCacheBody(gpa: Allocator, header: Zir.Header, cache_br: *Io.Reader
             };
         }
     }
-    return zir;
+    return gir;
 }
 
-pub fn saveZirCache(
+pub fn saveGirCache(
     gpa: Allocator,
     cache_file_writer: *Io.File.Writer,
     stat: Io.File.Stat,
-    zir: *const Zir,
+    gir: *const Gir,
 ) (Io.File.Writer.Error || Allocator.Error)!void {
     const safety_buffer = if (data_has_safety_tag)
-        try gpa.alloc([8]u8, zir.instructions.len)
+        try gpa.alloc([8]u8, gir.instructions.len)
     else
         undefined;
     defer if (data_has_safety_tag) gpa.free(safety_buffer);
 
     if (data_has_safety_tag) {
         // The `Data` union has a safety tag but in the file format we store it without.
-        for (zir.instructions.items(.data), 0..) |*data, i| {
+        for (gir.instructions.items(.data), 0..) |*data, i| {
             const as_struct: *const HackDataLayout = @ptrCast(data);
             safety_buffer[i] = as_struct.data;
         }
     }
 
-    const header: Zir.Header = .{
-        .instructions_len = @intCast(zir.instructions.len),
-        .string_bytes_len = @intCast(zir.string_bytes.len),
-        .extra_len = @intCast(zir.extra.len),
+    const header: Gir.Header = .{
+        .instructions_len = @intCast(gir.instructions.len),
+        .string_bytes_len = @intCast(gir.string_bytes.len),
+        .extra_len = @intCast(gir.extra.len),
 
         .stat_size = stat.size,
         .stat_inode = stat.inode,
@@ -3116,13 +3116,13 @@ pub fn saveZirCache(
     };
     var vecs = [_][]const u8{
         @ptrCast((&header)[0..1]),
-        @ptrCast(zir.instructions.items(.tag)),
+        @ptrCast(gir.instructions.items(.tag)),
         if (data_has_safety_tag)
             @ptrCast(safety_buffer)
         else
-            @ptrCast(zir.instructions.items(.data)),
-        zir.string_bytes,
-        @ptrCast(zir.extra),
+            @ptrCast(gir.instructions.items(.data)),
+        gir.string_bytes,
+        @ptrCast(gir.extra),
     };
     cache_file_writer.interface.writeVecAll(&vecs) catch |err| switch (err) {
         error.WriteFailed => return cache_file_writer.err.?,
@@ -3200,7 +3200,7 @@ pub fn loadZoirCacheBody(gpa: Allocator, header: Zoir.Header, cache_br: *Io.Read
 
 pub fn markDependeeOutdated(
     zcu: *Zcu,
-    /// When we are diffing ZIR and marking things as outdated, we won't yet have marked the dependencies as PO.
+    /// When we are diffing GIR and marking things as outdated, we won't yet have marked the dependencies as PO.
     /// However, when we discover during analysis that something was outdated, the `Dependee` was already
     /// marked as PO, so we need to decrement the PO dep count for each depender.
     marked_po: enum { not_marked_po, marked_po },
@@ -3441,25 +3441,25 @@ pub fn flushRetryableFailures(zcu: *Zcu) !void {
     zcu.updateTracyOutdatedPlots();
 }
 
-pub fn mapOldZirToNew(
+pub fn mapOldGirToNew(
     gpa: Allocator,
-    old_zir: *const Zir,
-    new_zir: *const Zir,
-    inst_map: *std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index),
+    old_gir: *const Gir,
+    new_gir: *const Gir,
+    inst_map: *std.AutoHashMapUnmanaged(Gir.Inst.Index, Gir.Inst.Index),
 ) Allocator.Error!void {
-    // Contain ZIR indexes of namespace declaration instructions, e.g. struct_decl, union_decl, etc.
+    // Contain GIR indexes of namespace declaration instructions, e.g. struct_decl, union_decl, etc.
     // Not `declaration`, as this does not create a namespace.
-    const MatchedZirDecl = struct {
-        old_inst: Zir.Inst.Index,
-        new_inst: Zir.Inst.Index,
+    const MatchedGirDecl = struct {
+        old_inst: Gir.Inst.Index,
+        new_inst: Gir.Inst.Index,
     };
-    var pending_matched_type_decls: std.ArrayList(MatchedZirDecl) = .empty;
+    var pending_matched_type_decls: std.ArrayList(MatchedGirDecl) = .empty;
     defer pending_matched_type_decls.deinit(gpa);
 
     // Used as temporary buffers for namespace declaration instructions
-    var old_contents: Zir.DeclContents = .init;
+    var old_contents: Gir.DeclContents = .init;
     defer old_contents.deinit(gpa);
-    var new_contents: Zir.DeclContents = .init;
+    var new_contents: Gir.DeclContents = .init;
     defer new_contents.deinit(gpa);
 
     // Map the main struct inst to start off with.
@@ -3473,13 +3473,13 @@ pub fn mapOldZirToNew(
         // updates. If they have, we need to ignore this mapping. These properties are essentially
         // everything passed into `InternPool.getDeclaredStructType` (likewise for unions, enums,
         // and opaques).
-        const old_tag = old_zir.instructions.items(.data)[@backingInt(match_item.old_inst)].extended.opcode;
-        const new_tag = new_zir.instructions.items(.data)[@backingInt(match_item.new_inst)].extended.opcode;
+        const old_tag = old_gir.instructions.items(.data)[@backingInt(match_item.old_inst)].extended.opcode;
+        const new_tag = new_gir.instructions.items(.data)[@backingInt(match_item.new_inst)].extended.opcode;
         if (old_tag != new_tag) continue;
         switch (old_tag) {
             .struct_decl => {
-                const old = old_zir.getStructDecl(match_item.old_inst);
-                const new = new_zir.getStructDecl(match_item.new_inst);
+                const old = old_gir.getStructDecl(match_item.old_inst);
+                const new = new_gir.getStructDecl(match_item.new_inst);
                 if (old.captures.len != new.captures.len) continue;
                 if (old.field_names.len != new.field_names.len) continue;
                 if (old.layout != new.layout) continue;
@@ -3497,8 +3497,8 @@ pub fn mapOldZirToNew(
                 if (old_explicit_backing_int != new_explicit_backing_int) continue;
             },
             .union_decl => {
-                const old = old_zir.getUnionDecl(match_item.old_inst);
-                const new = new_zir.getUnionDecl(match_item.new_inst);
+                const old = old_gir.getUnionDecl(match_item.old_inst);
+                const new = new_gir.getUnionDecl(match_item.new_inst);
                 if (old.captures.len != new.captures.len) continue;
                 if (old.field_names.len != new.field_names.len) continue;
                 if (old.kind != new.kind) continue;
@@ -3507,8 +3507,8 @@ pub fn mapOldZirToNew(
                 if (old_any_field_aligns != new_any_field_aligns) continue;
             },
             .enum_decl => {
-                const old = old_zir.getEnumDecl(match_item.old_inst);
-                const new = new_zir.getEnumDecl(match_item.new_inst);
+                const old = old_gir.getEnumDecl(match_item.old_inst);
+                const new = new_gir.getEnumDecl(match_item.new_inst);
                 if (old.captures.len != new.captures.len) continue;
                 if (old.field_names.len != new.field_names.len) continue;
                 if (old.nonexhaustive != new.nonexhaustive) continue;
@@ -3517,8 +3517,8 @@ pub fn mapOldZirToNew(
                 if (old_explicit_tag_type != new_explicit_tag_type) continue;
             },
             .opaque_decl => {
-                const old = old_zir.getOpaqueDecl(match_item.old_inst);
-                const new = new_zir.getOpaqueDecl(match_item.new_inst);
+                const old = old_gir.getOpaqueDecl(match_item.old_inst);
+                const new = new_gir.getOpaqueDecl(match_item.new_inst);
                 if (old.captures.len != new.captures.len) continue;
             },
             else => unreachable,
@@ -3529,8 +3529,8 @@ pub fn mapOldZirToNew(
 
         {
             // First, map the fields...
-            try old_zir.findTrackableFields(gpa, &old_contents, match_item.old_inst);
-            try new_zir.findTrackableFields(gpa, &new_contents, match_item.new_inst);
+            try old_gir.findTrackableFields(gpa, &old_contents, match_item.old_inst);
+            try new_gir.findTrackableFields(gpa, &new_contents, match_item.new_inst);
 
             // This isn't a `.declaration`, so we shouldn't see a function declaration.
             assert(old_contents.func_decl == null);
@@ -3558,8 +3558,8 @@ pub fn mapOldZirToNew(
 
                 // But first: a mapping must not change an instruction's tag, so ignore any
                 // candidates which would.
-                const old_inst = old_zir.instructions.get(@backingInt(old_inst_index));
-                const new_inst = new_zir.instructions.get(@backingInt(new_inst_index));
+                const old_inst = old_gir.instructions.get(@backingInt(old_inst_index));
+                const new_inst = new_gir.instructions.get(@backingInt(new_inst_index));
                 if (old_inst.tag != new_inst.tag) {
                     continue;
                 }
@@ -3574,38 +3574,38 @@ pub fn mapOldZirToNew(
         }
 
         // Maps decl name to `declaration` instruction.
-        var named_decls: std.StringHashMapUnmanaged(Zir.Inst.Index) = .empty;
+        var named_decls: std.StringHashMapUnmanaged(Gir.Inst.Index) = .empty;
         defer named_decls.deinit(gpa);
         // Maps test name to `declaration` instruction.
-        var named_tests: std.StringHashMapUnmanaged(Zir.Inst.Index) = .empty;
+        var named_tests: std.StringHashMapUnmanaged(Gir.Inst.Index) = .empty;
         defer named_tests.deinit(gpa);
         // Maps test name to `declaration` instruction.
-        var named_decltests: std.StringHashMapUnmanaged(Zir.Inst.Index) = .empty;
+        var named_decltests: std.StringHashMapUnmanaged(Gir.Inst.Index) = .empty;
         defer named_decltests.deinit(gpa);
         // All unnamed tests, in order, for a best-effort match.
-        var unnamed_tests: std.ArrayList(Zir.Inst.Index) = .empty;
+        var unnamed_tests: std.ArrayList(Gir.Inst.Index) = .empty;
         defer unnamed_tests.deinit(gpa);
         // All comptime declarations, in order, for a best-effort match.
-        var comptime_decls: std.ArrayList(Zir.Inst.Index) = .empty;
+        var comptime_decls: std.ArrayList(Gir.Inst.Index) = .empty;
         defer comptime_decls.deinit(gpa);
 
-        for (old_zir.typeDecls(match_item.old_inst)) |old_decl_inst| {
-            const old_decl = old_zir.getDeclaration(old_decl_inst);
+        for (old_gir.typeDecls(match_item.old_inst)) |old_decl_inst| {
+            const old_decl = old_gir.getDeclaration(old_decl_inst);
             switch (old_decl.kind) {
                 .@"comptime" => try comptime_decls.append(gpa, old_decl_inst),
                 .unnamed_test => try unnamed_tests.append(gpa, old_decl_inst),
-                .@"test" => try named_tests.put(gpa, old_zir.nullTerminatedString(old_decl.name), old_decl_inst),
-                .decltest => try named_decltests.put(gpa, old_zir.nullTerminatedString(old_decl.name), old_decl_inst),
-                .@"const", .@"var" => try named_decls.put(gpa, old_zir.nullTerminatedString(old_decl.name), old_decl_inst),
+                .@"test" => try named_tests.put(gpa, old_gir.nullTerminatedString(old_decl.name), old_decl_inst),
+                .decltest => try named_decltests.put(gpa, old_gir.nullTerminatedString(old_decl.name), old_decl_inst),
+                .@"const", .@"var" => try named_decls.put(gpa, old_gir.nullTerminatedString(old_decl.name), old_decl_inst),
             }
         }
 
         var unnamed_test_idx: u32 = 0;
         var comptime_decl_idx: u32 = 0;
 
-        for (new_zir.typeDecls(match_item.new_inst)) |new_decl_inst| {
-            const new_decl = new_zir.getDeclaration(new_decl_inst);
-            // Attempt to match this to a declaration in the old ZIR:
+        for (new_gir.typeDecls(match_item.new_inst)) |new_decl_inst| {
+            const new_decl = new_gir.getDeclaration(new_decl_inst);
+            // Attempt to match this to a declaration in the old GIR:
             // * For named declarations (`const`/`var`/`fn`), we match based on name.
             // * For named tests (`test "foo"`) and decltests (`test foo`), we also match based on name.
             // * For unnamed tests, we match based on order.
@@ -3623,15 +3623,15 @@ pub fn mapOldZirToNew(
                     break :inst unnamed_tests.items[unnamed_test_idx];
                 },
                 .@"test" => inst: {
-                    const name = new_zir.nullTerminatedString(new_decl.name);
+                    const name = new_gir.nullTerminatedString(new_decl.name);
                     break :inst named_tests.get(name) orelse continue;
                 },
                 .decltest => inst: {
-                    const name = new_zir.nullTerminatedString(new_decl.name);
+                    const name = new_gir.nullTerminatedString(new_decl.name);
                     break :inst named_decltests.get(name) orelse continue;
                 },
                 .@"const", .@"var" => inst: {
-                    const name = new_zir.nullTerminatedString(new_decl.name);
+                    const name = new_gir.nullTerminatedString(new_decl.name);
                     break :inst named_decls.get(name) orelse continue;
                 },
             };
@@ -3640,8 +3640,8 @@ pub fn mapOldZirToNew(
             try inst_map.put(gpa, old_decl_inst, new_decl_inst);
 
             // Find trackable instructions within this declaration
-            try old_zir.findTrackable(gpa, &old_contents, old_decl_inst);
-            try new_zir.findTrackable(gpa, &new_contents, new_decl_inst);
+            try old_gir.findTrackable(gpa, &old_contents, old_decl_inst);
+            try new_gir.findTrackable(gpa, &new_contents, new_decl_inst);
 
             // We don't have any smart way of matching up these instructions, so we correlate them based on source order
             // in their respective arrays.
@@ -3665,8 +3665,8 @@ pub fn mapOldZirToNew(
 
                 // But first: a mapping must not change an instruction's tag, so ignore any
                 // candidates which would.
-                const old_inst = old_zir.instructions.get(@backingInt(old_inst_index));
-                const new_inst = new_zir.instructions.get(@backingInt(new_inst_index));
+                const old_inst = old_gir.instructions.get(@backingInt(old_inst_index));
+                const new_inst = new_gir.instructions.get(@backingInt(new_inst_index));
                 if (old_inst.tag != new_inst.tag) {
                     continue;
                 }
@@ -4328,7 +4328,7 @@ fn resolveReferencesInner(zcu: *Zcu) Allocator.Error!std.array_hash_map.Auto(Ana
                 if (!gop.found_existing) {
                     refs_log.debug("type '{f}': ref comptime %{}", .{
                         Type.fromInterned(ty).containerTypeName(ip).fqn.fmt(ip),
-                        @backingInt(ip.getComptimeUnit(cu).zir_index.resolve(ip) orelse continue),
+                        @backingInt(ip.getComptimeUnit(cu).gir_index.resolve(ip) orelse continue),
                     });
                     gop.value_ptr.* = referencer;
                 }
@@ -4336,9 +4336,9 @@ fn resolveReferencesInner(zcu: *Zcu) Allocator.Error!std.array_hash_map.Auto(Ana
             for (zcu.namespacePtr(ns).test_decls.items) |nav_id| {
                 const nav = ip.getNav(nav_id);
                 // `test` declarations are analyzed depending on the test filter.
-                const inst_info = nav.analysis.?.zir_index.resolveFull(ip) orelse continue;
+                const inst_info = nav.analysis.?.gir_index.resolveFull(ip) orelse continue;
                 const file = zcu.fileByIndex(inst_info.file);
-                const decl = file.zir.?.getDeclaration(inst_info.inst);
+                const decl = file.gir.?.getDeclaration(inst_info.inst);
 
                 if (!comp.config.is_test or file.mod != zcu.main_mod) continue;
 
@@ -4376,9 +4376,9 @@ fn resolveReferencesInner(zcu: *Zcu) Allocator.Error!std.array_hash_map.Auto(Ana
             }
             for (zcu.namespacePtr(ns).pub_decls.keys()) |nav| {
                 // These are named declarations. They are analyzed only if marked `export`.
-                const inst_info = ip.getNav(nav).analysis.?.zir_index.resolveFull(ip) orelse continue;
+                const inst_info = ip.getNav(nav).analysis.?.gir_index.resolveFull(ip) orelse continue;
                 const file = zcu.fileByIndex(inst_info.file);
-                const decl = file.zir.?.getDeclaration(inst_info.inst);
+                const decl = file.gir.?.getDeclaration(inst_info.inst);
                 if (decl.linkage == .@"export") {
                     const unit: AnalUnit = .wrap(.{ .nav_val = nav });
                     const gop = try units.getOrPut(gpa, unit);
@@ -4393,9 +4393,9 @@ fn resolveReferencesInner(zcu: *Zcu) Allocator.Error!std.array_hash_map.Auto(Ana
             }
             for (zcu.namespacePtr(ns).priv_decls.keys()) |nav| {
                 // These are named declarations. They are analyzed only if marked `export`.
-                const inst_info = ip.getNav(nav).analysis.?.zir_index.resolveFull(ip) orelse continue;
+                const inst_info = ip.getNav(nav).analysis.?.gir_index.resolveFull(ip) orelse continue;
                 const file = zcu.fileByIndex(inst_info.file);
-                const decl = file.zir.?.getDeclaration(inst_info.inst);
+                const decl = file.gir.?.getDeclaration(inst_info.inst);
                 if (decl.linkage == .@"export") {
                     const unit: AnalUnit = .wrap(.{ .nav_val = nav });
                     const gop = try units.getOrPut(gpa, unit);
@@ -4530,8 +4530,8 @@ pub fn typeFileScope(zcu: *Zcu, ty_index: InternPool.Index) *File {
 pub fn navSrcLine(zcu: *Zcu, nav_index: InternPool.Nav.Index) u32 {
     const ip = &zcu.intern_pool;
     const inst_info = ip.getNav(nav_index).srcInst(ip).resolveFull(ip).?;
-    const zir = zcu.fileByIndex(inst_info.file).zir;
-    return zir.?.getDeclaration(inst_info.inst).src_line;
+    const gir = zcu.fileByIndex(inst_info.file).gir;
+    return gir.?.getDeclaration(inst_info.inst).src_line;
 }
 
 pub fn navValue(zcu: *const Zcu, nav_index: InternPool.Nav.Index) Value {
@@ -4569,7 +4569,7 @@ fn formatAnalUnit(data: FormatAnalUnit, writer: *Io.Writer) Io.Writer.Error!void
     switch (data.unit.unwrap()) {
         .@"comptime" => |cu_id| {
             const cu = ip.getComptimeUnit(cu_id);
-            if (cu.zir_index.resolveFull(ip)) |resolved| {
+            if (cu.gir_index.resolveFull(ip)) |resolved| {
                 const file_path = zcu.fileByIndex(resolved.file).path;
                 return writer.print("comptime(inst=('{f}', %{}) [{}])", .{ file_path.fmt(zcu.comp), @backingInt(resolved.inst), @backingInt(cu_id) });
             } else {
@@ -5311,11 +5311,11 @@ const TrackedUnitSema = struct {
         }
         report_time: {
             const sema_ns = zcu.cur_analysis_timer.?.finish(io) orelse break :report_time;
-            const zir_decl = tus.analysis_timer_decl orelse break :report_time;
+            const gir_decl = tus.analysis_timer_decl orelse break :report_time;
             comp.mutex.lockUncancelable(io);
             defer comp.mutex.unlock(io);
             comp.time_report.?.stats.cpu_ns_sema += sema_ns;
-            const gop = comp.time_report.?.decl_sema_info.getOrPut(comp.gpa, zir_decl) catch |err| switch (err) {
+            const gop = comp.time_report.?.decl_sema_info.getOrPut(comp.gpa, gir_decl) catch |err| switch (err) {
                 error.OutOfMemory => {
                     comp.setAllocFailure();
                     break :report_time;
@@ -5329,7 +5329,7 @@ const TrackedUnitSema = struct {
         if (zcu.cur_analysis_timer) |*t| t.@"resume"(io);
     }
 };
-pub fn trackUnitSema(zcu: *Zcu, name: []const u8, zir_inst: ?InternPool.TrackedInst.Index) TrackedUnitSema {
+pub fn trackUnitSema(zcu: *Zcu, name: []const u8, gir_inst: ?InternPool.TrackedInst.Index) TrackedUnitSema {
     const comp = zcu.comp;
     const io = comp.io;
     if (zcu.cur_analysis_timer) |*t| t.pause(io);
@@ -5347,7 +5347,7 @@ pub fn trackUnitSema(zcu: *Zcu, name: []const u8, zir_inst: ?InternPool.TrackedI
     return .{
         .old_name = old_name,
         .old_analysis_timer = old_analysis_timer,
-        .analysis_timer_decl = zir_inst,
+        .analysis_timer_decl = gir_inst,
     };
 }
 

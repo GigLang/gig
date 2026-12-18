@@ -19,7 +19,7 @@ const Zcu = @import("Zcu.zig");
 
 const Type = @import("Type.zig");
 const Value = @import("Value.zig");
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 const Alignment = InternPool.Alignment;
 const dev = @import("dev.zig");
 

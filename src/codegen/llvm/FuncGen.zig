@@ -4938,14 +4938,14 @@ fn airArg(self: *FuncGen, inst: Air.Inst.Index) Allocator.Error!Builder.Value {
     const inst_ty = self.typeOfIndex(inst);
 
     const func = zcu.funcInfo(zcu.navValue(self.nav_index).toIntern());
-    const func_zir = func.zir_body_inst.resolveFull(&zcu.intern_pool).?;
-    const file = zcu.fileByIndex(func_zir.file);
+    const func_gir = func.gir_body_inst.resolveFull(&zcu.intern_pool).?;
+    const file = zcu.fileByIndex(func_gir.file);
 
     const mod = file.mod.?;
     if (mod.strip) return arg_val;
     const arg = self.air.instructions.items(.data)[@backingInt(inst)].arg;
-    const zir = &file.zir.?;
-    const name = zir.nullTerminatedString(zir.getParamName(zir.getParamBody(func_zir.inst)[arg.zir_param_index]).?);
+    const gir = &file.gir.?;
+    const name = gir.nullTerminatedString(gir.getParamName(gir.getParamBody(func_gir.inst)[arg.gir_param_index]).?);
 
     const lbrace_line = zcu.navSrcLine(func.owner_nav) + func.lbrace_line + 1;
     const lbrace_col = func.lbrace_column + 1;

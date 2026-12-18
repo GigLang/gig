@@ -26,7 +26,7 @@ pub const isPrimitive = primitives.isPrimitive;
 pub const Ast = @import("frontend/Ast.zig");
 pub const Parse = @import("frontend/Parse.zig");
 pub const AstGen = @import("frontend/AstGen.zig");
-pub const Zir = @import("frontend/Zir.zig");
+pub const Gir = @import("frontend/Gir.zig");
 pub const Zoir = @import("frontend/Zoir.zig");
 pub const ZonGen = @import("frontend/ZonGen.zig");
 pub const BuiltinFn = @import("frontend/BuiltinFn.zig");
@@ -268,21 +268,21 @@ pub const SimpleComptimeReason = enum(u32) {
     }
 };
 
-pub fn addZirErrorMessages(
+pub fn addGirErrorMessages(
     eb: *ErrorBundle.Wip,
-    zir: Zir,
+    gir: Gir,
     tree: Ast,
     source: [:0]const u8,
     src_path: []const u8,
 ) !void {
-    const payload_index = zir.extra[@backingInt(Zir.ExtraIndex.compile_errors)];
+    const payload_index = gir.extra[@backingInt(Gir.ExtraIndex.compile_errors)];
     assert(payload_index != 0);
 
-    const header = zir.extraData(Zir.Inst.CompileErrors, payload_index);
+    const header = gir.extraData(Gir.Inst.CompileErrors, payload_index);
     const items_len = header.data.items_len;
     var extra_index = header.end;
     for (0..items_len) |_| {
-        const item = zir.extraData(Zir.Inst.CompileErrors.Item, extra_index);
+        const item = gir.extraData(Gir.Inst.CompileErrors.Item, extra_index);
         extra_index = item.end;
         const err_span = blk: {
             if (item.data.node.unwrap()) |node| {
@@ -296,7 +296,7 @@ pub fn addZirErrorMessages(
         const err_loc = findLineColumn(source, err_span.main);
 
         {
-            const msg = zir.nullTerminatedString(item.data.msg);
+            const msg = gir.nullTerminatedString(item.data.msg);
             try eb.addRootErrorMessage(.{
                 .msg = try eb.addString(msg),
                 .src_loc = try eb.addSourceLocation(.{
@@ -308,17 +308,17 @@ pub fn addZirErrorMessages(
                     .column = @intCast(err_loc.column),
                     .source_line = try eb.addString(err_loc.source_line),
                 }),
-                .notes_len = item.data.notesLen(zir),
+                .notes_len = item.data.notesLen(gir),
             });
         }
 
         if (item.data.notes != 0) {
-            const notes_start = try eb.reserveNotes(item.data.notesLen(zir));
-            const block = zir.extraData(Zir.Inst.Block, item.data.notes);
-            const body = zir.extra[block.end..][0..block.data.body_len];
+            const notes_start = try eb.reserveNotes(item.data.notesLen(gir));
+            const block = gir.extraData(Gir.Inst.Block, item.data.notes);
+            const body = gir.extra[block.end..][0..block.data.body_len];
             for (notes_start.., body) |note_i, body_elem| {
-                const note_item = zir.extraData(Zir.Inst.CompileErrors.Item, body_elem);
-                const msg = zir.nullTerminatedString(note_item.data.msg);
+                const note_item = gir.extraData(Gir.Inst.CompileErrors.Item, body_elem);
+                const msg = gir.nullTerminatedString(note_item.data.msg);
                 const span = blk: {
                     if (note_item.data.node.unwrap()) |node| {
                         break :blk tree.nodeToSpan(node);
@@ -443,10 +443,10 @@ pub fn putAstErrorsIntoBundle(
 ) Allocator.Error!void {
     switch (tree.mode) {
         .zig => {
-            var zir = try AstGen.generate(gpa, tree);
-            defer zir.deinit(gpa);
+            var gir = try AstGen.generate(gpa, tree);
+            defer gir.deinit(gpa);
 
-            try addZirErrorMessages(wip_errors, zir, tree, tree.source, path);
+            try addGirErrorMessages(wip_errors, gir, tree, tree.source, path);
         },
         .zon => {
             var zoir = try ZonGen.generate(gpa, tree, .{});

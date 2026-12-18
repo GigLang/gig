@@ -59,7 +59,7 @@ Gig (forked from Zig `0.17.1` in `src/frontend/tokenizer.zig`) has **52 reserved
 ## Overview of the Gig-to-C Pipeline for Retained Keywords
 
 When compiling with `-ofmt=c`, every retained Zig keyword passes through five stages:
-1. **`src/frontend/Parse.zig` & `src/frontend/AstGen.zig`:** Enforces Gig's surface syntax (e.g., `const`-only bindings, no `while` continue clause, `&fn` pointers) and lowers AST control flow (`if`, `while`, `for`, `switch`, `try`, `catch`, `orelse`, `and`, `or`, `defer`, `errdefer`) into `Zir` blocks, loops, conditional branches, and LIFO cleanup chains interleaved with `gig_drop`.
+1. **`src/frontend/Parse.zig` & `src/frontend/AstGen.zig`:** Enforces Gig's surface syntax (e.g., `const`-only bindings, no `while` continue clause, `&fn` pointers) and lowers AST control flow (`if`, `while`, `for`, `switch`, `try`, `catch`, `orelse`, `and`, `or`, `defer`, `errdefer`) into `Gir` blocks, loops, conditional branches, and LIFO cleanup chains interleaved with `gig_drop`.
 2. **`src/Sema.zig`:** Evaluates `comptime` code, monomorphizes `anytype` and `comptime` generics, unrolls `inline for` / `inline while` / `inline fn`, enforces `unsafe` gates (`extern fn` calls, `asm`, untagged/extern `union` access), and emits typed `Air`.
 3. **`src/Gig/Check.zig` & `src/Gig/Lower.zig`:** Verifies affine moves, loans, lexical regions, and tail calls across `Air` control-flow joins (`cond_br`, `switch_br`, `loop`, `try_ptr`), synthesizes `bool` drop flags where branches disagree on moves, and elaborates `gig_drop` into `deinit` calls.
 4. **`src/codegen/c/type.zig` & `src/codegen/c/type/render_defs.zig`:** Lowers runtime `Air` types to C11 typedefs and struct/union definitions (erasing `unique`/`frozen`/`pub`/`comptime`, turning `enum` and `packed` containers into integer typedefs, and wrapping slices, arrays, optionals, error unions, and auto-layout unions in C structs).
@@ -282,7 +282,7 @@ Container type expression (`expectContainerDeclAuto` in `src/frontend/Parse.zig`
 #### Semantics
 
 - **Value Semantics & Affine Propagation:** Plain structs (without `unique` or affine fields) are freely copyable values passed by value or read-only borrow (`&S`). If **any** field is `unique` or otherwise affine (`Type.isAffine`), the struct itself becomes affine.
-- **No In-Place Field Mutation:** Because bindings and safe references (`&S`) are immutable, `s.field = v` is illegal in safe Gig. Functional updates on `unique S` use `with(move s, .{ .field = v })` (`Sema.zirGigUniqueUpdate`), and `extern`/`raw` struct memory can be mutated through `*raw S` inside `unsafe`.
+- **No In-Place Field Mutation:** Because bindings and safe references (`&S`) are immutable, `s.field = v` is illegal in safe Gig. Functional updates on `unique S` use `with(move s, .{ .field = v })` (`Sema.girGigUniqueUpdate`), and `extern`/`raw` struct memory can be mutated through `*raw S` inside `unsafe`.
 - **Destructors, Linear Obligations & Partial Moves (`src/Gig/Check.zig`):**
   - If `S` defines `pub fn deinit(self: unique S) void`, `unique S` runs `S.deinit` automatically when going out of scope. Moving an individual field out of a struct that defines `deinit` is rejected (`"cannot move a field out ... it has a destructor ('deinit') that needs the whole value"`).
   - If `S` has **no** `deinit`, individual `unique` fields *can* be moved out (`const f = move s.field;`), transitioning `s` to partially moved; disjoint sibling fields remain usable and any remaining unmoved owned fields are dropped individually at scope exit. A field that is moved on some paths only gets its own drop flag.
@@ -935,7 +935,7 @@ Examples: `defer unsafe { closeFd(fd); };`, `defer { step1(); step2(); }`. *(Val
 
 #### Translation into C Code
 
-- **Inlined at Every Exit Edge Before Codegen:** C has no `defer` construct (and Gig does not rely on GNU `__attribute__((cleanup))`). Instead, `AstGen.genDefers` duplicates/inlines the `defer` body ZIR onto every normal, `break`, `continue`, `return`, and error-exit path of the enclosing block. By the time `src/codegen/c.zig` runs, `defer` statements are plain sequential C statements emitted right before each `goto` or `return`.
+- **Inlined at Every Exit Edge Before Codegen:** C has no `defer` construct (and Gig does not rely on GNU `__attribute__((cleanup))`). Instead, `AstGen.genDefers` duplicates/inlines the `defer` body GIR onto every normal, `break`, `continue`, `return`, and error-exit path of the enclosing block. By the time `src/codegen/c.zig` runs, `defer` statements are plain sequential C statements emitted right before each `goto` or `return`.
 
 ---
 

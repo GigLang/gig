@@ -5,7 +5,7 @@ const frontend = @import("../frontend.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const DW = std.dwarf;
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 const assert = std.debug.assert;
 const log = std.log.scoped(.dwarf);
 const Writer = std.Io.Writer;
@@ -2209,7 +2209,7 @@ pub const WipNav = struct {
         },
         nav: *const InternPool.Nav,
         file: Zcu.File.Index,
-        decl: *const frontend.Zir.Inst.Declaration.Unwrapped,
+        decl: *const frontend.Gir.Inst.Declaration.Unwrapped,
     ) (UpdateError || Writer.Error)!void {
         const zcu = wip_nav.pt.zcu;
         const ip = &zcu.intern_pool;
@@ -2220,7 +2220,7 @@ pub const WipNav = struct {
         defer wip_nav.entry = orig_entry;
         const parent_type, const is_specification = if (nav.analysis) |analysis| parent_info: {
             const parent_type: Type = .fromInterned(zcu.namespacePtr(analysis.namespace).owner_type);
-            const decl_gop = try dwarf.decls.getOrPut(dwarf.gpa, analysis.zir_index);
+            const decl_gop = try dwarf.decls.getOrPut(dwarf.gpa, analysis.gir_index);
             errdefer _ = if (!decl_gop.found_existing) dwarf.decls.pop();
             const was_specification = decl_gop.found_existing and
                 switch (try dwarf.debug_info.declAbbrevCode(wip_nav.unit, decl_gop.value_ptr.*)) {
@@ -2606,7 +2606,7 @@ fn initWipNavInner(
     const nav = ip.getNav(nav_index);
     const inst_info = nav.srcInst(ip).resolveFull(ip).?;
     const file = zcu.fileByIndex(inst_info.file);
-    const decl = file.zir.?.getDeclaration(inst_info.inst);
+    const decl = file.gir.?.getDeclaration(inst_info.inst);
     log.debug("initWipNav({s}:{d}:{d} %{d} = {f})", .{
         file.sub_file_path,
         decl.src_line + 1,
@@ -3025,7 +3025,7 @@ fn updateComptimeNavInner(dwarf: *Dwarf, pt: Zcu.PerThread, nav_index: InternPoo
     const inst_info = nav.srcInst(ip).resolveFull(ip).?;
     const nav_val: Value = .fromInterned(nav.resolved.?.value);
     const file = zcu.fileByIndex(inst_info.file);
-    const decl = file.zir.?.getDeclaration(inst_info.inst);
+    const decl = file.gir.?.getDeclaration(inst_info.inst);
     log.debug("updateComptimeNav({s}:{d}:{d} %{d} = {f})", .{
         file.sub_file_path,
         decl.src_line + 1,
@@ -3315,8 +3315,8 @@ fn addConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, index: link.ConstPool.Index, 
             if (name_nav.unwrap()) |nav| {
                 break :entry try dwarf.getNavEntry(nav);
             } else {
-                const zir_index = Type.fromInterned(val).typeDeclInstAllowGeneratedTag(zcu).?;
-                const unit = try dwarf.getUnit(zcu.fileByIndex(zir_index.resolveFile(ip)).mod.?);
+                const gir_index = Type.fromInterned(val).typeDeclInstAllowGeneratedTag(zcu).?;
+                const unit = try dwarf.getUnit(zcu.fileByIndex(gir_index.resolveFile(ip)).mod.?);
                 break :entry .{ unit, try dwarf.addCommonEntry(unit) };
             }
         },
@@ -3382,7 +3382,7 @@ fn updateConstIncompleteInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_inde
         // Container types still need to be valid namespaces.
         .struct_type => {
             const loaded_struct = ip.loadStructType(value_index);
-            const root_of_file: ?Zcu.File.Index = if (loaded_struct.zir_index.resolveFull(ip)) |r| f: {
+            const root_of_file: ?Zcu.File.Index = if (loaded_struct.gir_index.resolveFull(ip)) |r| f: {
                 if (r.inst != .main_struct_inst) break :f null;
                 break :f r.file;
             } else null;
@@ -3395,7 +3395,7 @@ fn updateConstIncompleteInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_inde
             } else {
                 try dwarf.emitIncompleteContainerType(
                     &wip_nav,
-                    loaded_struct.zir_index,
+                    loaded_struct.gir_index,
                     loaded_struct.fqn,
                     loaded_struct.name_nav,
                 );
@@ -3405,17 +3405,17 @@ fn updateConstIncompleteInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_inde
             const loaded_union = ip.loadUnionType(value_index);
             try dwarf.emitIncompleteContainerType(
                 &wip_nav,
-                loaded_union.zir_index,
+                loaded_union.gir_index,
                 loaded_union.fqn,
                 loaded_union.name_nav,
             );
         },
         .enum_type => {
             const loaded_enum = ip.loadEnumType(value_index);
-            if (loaded_enum.zir_index.unwrap()) |zir_index| {
+            if (loaded_enum.gir_index.unwrap()) |gir_index| {
                 try dwarf.emitIncompleteContainerType(
                     &wip_nav,
-                    zir_index,
+                    gir_index,
                     loaded_enum.fqn,
                     loaded_enum.name_nav,
                 );
@@ -3429,7 +3429,7 @@ fn updateConstIncompleteInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_inde
             const loaded_opaque = ip.loadOpaqueType(value_index);
             try dwarf.emitIncompleteContainerType(
                 &wip_nav,
-                loaded_opaque.zir_index,
+                loaded_opaque.gir_index,
                 loaded_opaque.fqn,
                 loaded_opaque.name_nav,
             );
@@ -3454,17 +3454,17 @@ fn updateConstIncompleteInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_inde
 fn emitIncompleteContainerType(
     dwarf: *Dwarf,
     wip_nav: *WipNav,
-    zir_index: InternPool.TrackedInst.Index,
+    gir_index: InternPool.TrackedInst.Index,
     fqn: InternPool.NullTerminatedString,
     name_nav: InternPool.Nav.Index.Optional,
 ) !void {
     const zcu = wip_nav.pt.zcu;
     const ip = &zcu.intern_pool;
-    const file = zir_index.resolveFile(ip);
+    const file = gir_index.resolveFile(ip);
     if (name_nav.unwrap()) |nav_index| {
         const nav = ip.getNav(nav_index);
         const decl_inst = nav.srcInst(ip).resolve(ip).?;
-        const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
+        const decl = zcu.fileByIndex(file).gir.?.getDeclaration(decl_inst);
         try wip_nav.declCommon(.{
             .decl = .decl_namespace_struct,
             .decl_specification = .decl_specification_const,
@@ -3874,17 +3874,17 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
         .struct_type => {
             const loaded_struct = ip.loadStructType(value_index);
             const ty = val.toType();
-            const file = loaded_struct.zir_index.resolveFile(ip);
+            const file = loaded_struct.gir_index.resolveFile(ip);
             switch (loaded_struct.layout) {
                 .auto, .@"extern" => {
-                    const struct_is_file: bool = if (loaded_struct.zir_index.resolve(ip)) |inst| f: {
+                    const struct_is_file: bool = if (loaded_struct.gir_index.resolve(ip)) |inst| f: {
                         break :f inst == .main_struct_inst;
                     } else false;
                     if (loaded_struct.name_nav.unwrap()) |nav_index| {
                         assert(!struct_is_file);
                         const nav = ip.getNav(nav_index);
                         const decl_inst = nav.srcInst(ip).resolve(ip).?;
-                        const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
+                        const decl = zcu.fileByIndex(file).gir.?.getDeclaration(decl_inst);
                         try wip_nav.declCommon(if (loaded_struct.field_types.len == 0) .{
                             .decl = .decl_namespace_struct,
                             .decl_specification = .decl_specification_const,
@@ -3963,7 +3963,7 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
                     const need_terminator: bool = if (loaded_struct.name_nav.unwrap()) |nav_index| t: {
                         const nav = ip.getNav(nav_index);
                         const decl_inst = nav.srcInst(ip).resolve(ip).?;
-                        const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
+                        const decl = zcu.fileByIndex(file).gir.?.getDeclaration(decl_inst);
                         try wip_nav.declCommon(.{
                             .decl = .decl_packed_struct,
                             .decl_specification = .decl_specification_const,
@@ -3993,14 +3993,14 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
         },
         .union_type => {
             const loaded_union = ip.loadUnionType(value_index);
-            const file = loaded_union.zir_index.resolveFile(ip);
+            const file = loaded_union.gir_index.resolveFile(ip);
             const loaded_tag = ip.loadEnumType(loaded_union.enum_tag_type);
             switch (loaded_union.layout) {
                 .auto, .@"extern" => {
                     const need_terminator: bool = if (loaded_union.name_nav.unwrap()) |nav_index| t: {
                         const nav = ip.getNav(nav_index);
                         const decl_inst = nav.srcInst(ip).resolve(ip).?;
-                        const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
+                        const decl = zcu.fileByIndex(file).gir.?.getDeclaration(decl_inst);
                         try wip_nav.declCommon(.{
                             .decl = .decl_union,
                             .decl_specification = .decl_specification_const,
@@ -4062,7 +4062,7 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
                     const need_terminator: bool = if (loaded_union.name_nav.unwrap()) |nav_index| t: {
                         const nav = ip.getNav(nav_index);
                         const decl_inst = nav.srcInst(ip).resolve(ip).?;
-                        const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
+                        const decl = zcu.fileByIndex(file).gir.?.getDeclaration(decl_inst);
                         try wip_nav.declCommon(.{
                             .decl = .decl_packed_union,
                             .decl_specification = .decl_specification_const,
@@ -4089,13 +4089,13 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
         },
         .enum_type => {
             const loaded_enum = ip.loadEnumType(value_index);
-            if (loaded_enum.zir_index.unwrap()) |zir_index| {
+            if (loaded_enum.gir_index.unwrap()) |gir_index| {
                 assert(loaded_enum.owner_union == .none);
-                const file = zir_index.resolveFile(ip);
+                const file = gir_index.resolveFile(ip);
                 if (loaded_enum.name_nav.unwrap()) |nav_index| {
                     const nav = ip.getNav(nav_index);
                     const decl_inst = nav.srcInst(ip).resolve(ip).?;
-                    const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
+                    const decl = zcu.fileByIndex(file).gir.?.getDeclaration(decl_inst);
                     try wip_nav.declCommon(if (loaded_enum.field_names.len > 0) .{
                         .decl = .decl_enum,
                         .decl_specification = .decl_specification_const,
@@ -4133,11 +4133,11 @@ fn updateConstInner(dwarf: *Dwarf, pt: Zcu.PerThread, debug_const_index: link.Co
         },
         .opaque_type => {
             const loaded_opaque = ip.loadOpaqueType(value_index);
-            const file = loaded_opaque.zir_index.resolveFile(ip);
+            const file = loaded_opaque.gir_index.resolveFile(ip);
             if (loaded_opaque.name_nav.unwrap()) |nav_index| {
                 const nav = ip.getNav(nav_index);
                 const decl_inst = nav.srcInst(ip).resolve(ip).?;
-                const decl = zcu.fileByIndex(file).zir.?.getDeclaration(decl_inst);
+                const decl = zcu.fileByIndex(file).gir.?.getDeclaration(decl_inst);
                 try wip_nav.declCommon(.{
                     .decl = .decl_namespace_struct,
                     .decl_specification = .decl_specification_const,
@@ -4652,12 +4652,12 @@ fn optRepr(opt_child_type: Type, zcu: *const Zcu) enum { unpacked, opv_null, err
     };
 }
 
-pub fn updateLineNumber(dwarf: *Dwarf, zcu: *Zcu, zir_index: InternPool.TrackedInst.Index, line: u32) UpdateError!void {
+pub fn updateLineNumber(dwarf: *Dwarf, zcu: *Zcu, gir_index: InternPool.TrackedInst.Index, line: u32) UpdateError!void {
     const comp = dwarf.bin_file.comp;
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const inst_info = zir_index.resolveFull(ip).?;
+    const inst_info = gir_index.resolveFull(ip).?;
     if (inst_info.inst == .main_struct_inst) return;
     const file = zcu.fileByIndex(inst_info.file);
 
@@ -4665,7 +4665,7 @@ pub fn updateLineNumber(dwarf: *Dwarf, zcu: *Zcu, zir_index: InternPool.TrackedI
     std.mem.writeInt(u32, &line_buf, line + 1, dwarf.endian);
 
     const unit = dwarf.debug_info.section.getUnit(dwarf.getUnitIfExists(file.mod.?) orelse return);
-    const entry = unit.getEntry(dwarf.decls.get(zir_index) orelse return);
+    const entry = unit.getEntry(dwarf.decls.get(gir_index) orelse return);
     try dwarf.getFile().?.writePositionalAll(io, &line_buf, dwarf.debug_info.section.off(dwarf) + unit.off + unit.header_len + entry.off + DebugInfo.declEntryLineOff(dwarf));
 }
 

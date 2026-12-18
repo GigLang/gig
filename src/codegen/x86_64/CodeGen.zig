@@ -998,8 +998,8 @@ pub fn generate(
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
     const func = zcu.funcInfo(func_index);
-    const func_zir = func.zir_body_inst.resolveFull(ip).?;
-    const file = zcu.fileByIndex(func_zir.file);
+    const func_gir = func.gir_body_inst.resolveFull(ip).?;
+    const file = zcu.fileByIndex(func_gir.file);
     const fn_type: Type = .fromInterned(func.ty);
     const mod = file.mod.?;
 
@@ -1100,7 +1100,7 @@ pub fn generate(
         );
     }
 
-    function.gen(&file.zir.?, func_zir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
+    function.gen(&file.gir.?, func_gir.inst, &func, call_info.air_arg_count) catch |err| switch (err) {
         error.OutOfRegisters => return function.fail("ran out of registers (Zig compiler bug)", .{}),
         else => |e| return e,
     };
@@ -2086,8 +2086,8 @@ fn asmMemoryRegisterImmediate(
 
 fn gen(
     self: *CodeGen,
-    zir: *const frontend.Zir,
-    func_zir_inst: frontend.Zir.Inst.Index,
+    gir: *const frontend.Gir,
+    func_gir_inst: frontend.Gir.Inst.Index,
     func: *const InternPool.Key.Func,
     air_arg_count: u32,
 ) InnerError!void {
@@ -2174,7 +2174,7 @@ fn gen(
 
         if (!self.mod.strip) try self.asmPseudo(.pseudo_dbg_prologue_end_none);
 
-        try self.genMainBody(zir, func_zir_inst, func.comptime_args, air_arg_count);
+        try self.genMainBody(gir, func_gir_inst, func.comptime_args, air_arg_count);
 
         const epilogue = if (self.epilogue_relocs.items.len > 0) epilogue: {
             var last_inst: Mir.Inst.Index = @intCast(self.mir_instructions.len - 1);
@@ -2314,13 +2314,13 @@ fn gen(
                 .data = .{ .reg_list = frame_layout.save_reg_list },
             });
         }
-    } else try self.genMainBody(zir, func_zir_inst, func.comptime_args, air_arg_count);
+    } else try self.genMainBody(gir, func_gir_inst, func.comptime_args, air_arg_count);
 }
 
 fn genMainBody(
     cg: *CodeGen,
-    zir: *const frontend.Zir,
-    func_zir_inst: frontend.Zir.Inst.Index,
+    gir: *const frontend.Gir,
+    func_gir_inst: frontend.Gir.Inst.Index,
     comptime_args: InternPool.Index.Slice,
     air_arg_count: u32,
 ) InnerError!void {
@@ -2336,16 +2336,16 @@ fn genMainBody(
         var air_arg_index: usize = 0;
         const fn_info = zcu.typeToFunc(cg.fn_type).?;
         var fn_param_index: usize = 0;
-        var zir_param_index: usize = 0;
-        for (zir.getParamBody(func_zir_inst)) |zir_param_inst| {
-            const name = switch (zir.getParamName(zir_param_inst) orelse break) {
+        var gir_param_index: usize = 0;
+        for (gir.getParamBody(func_gir_inst)) |gir_param_inst| {
+            const name = switch (gir.getParamName(gir_param_inst) orelse break) {
                 .empty => .none,
-                else => |zir_name| try cg.addString(zir.nullTerminatedString(zir_name)),
+                else => |gir_name| try cg.addString(gir.nullTerminatedString(gir_name)),
             };
-            defer zir_param_index += 1;
+            defer gir_param_index += 1;
 
             const arg_ty: Type, const arg_val: ?Value = arg: switch (if (comptime_args.len > 0)
-                comptime_args.get(ip)[zir_param_index]
+                comptime_args.get(ip)[gir_param_index]
             else
                 .none) {
                 else => |arg_val| .{ .fromInterned(ip.typeOf(arg_val)), .fromInterned(arg_val) },
@@ -2368,7 +2368,7 @@ fn genMainBody(
             const air_arg_inst = air_args_body[air_arg_index];
             const air_arg_data = cg.air.instructions.items(.data)[air_arg_index].arg;
             air_arg_index += 1;
-            assert(air_arg_data.zir_param_index == zir_param_index);
+            assert(air_arg_data.gir_param_index == gir_param_index);
             try cg.genLocalDebugInfo(.arg, arg_ty, cg.getResolvedInstValue(air_arg_inst).short);
         }
         if (fn_info.is_var_args) try cg.asmPseudo(.pseudo_dbg_var_args_none);

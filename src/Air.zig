@@ -1,7 +1,7 @@
 //! Analyzed Intermediate Representation.
 //!
 //! This data is produced by Sema and consumed by codegen.
-//! Unlike ZIR where there is one instance for an entire source file, each function
+//! Unlike GIR where there is one instance for an entire source file, each function
 //! gets its own `Air` instance.
 
 const std = @import("std");
@@ -1337,7 +1337,7 @@ pub const Inst = struct {
         ty: Type,
         arg: struct {
             ty: Type,
-            zir_param_index: u32,
+            gir_param_index: u32,
         },
         ty_op: struct {
             ty: Type,

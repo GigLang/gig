@@ -120,21 +120,21 @@ in Zig and built with a host Zig 0.17.1; porting it to Gig has not started.
 
 ```
 source (.gig)
-  -> src/frontend/   Tokenizer, Parse, Ast, Render (formatter), AstRlAnnotate, AstGen -> ZIR
-  -> src/Sema.zig    ZIR -> AIR, with unique/frozen/&/raw types and the unsafe check
+  -> src/frontend/   Tokenizer, Parse, Ast, Render (formatter), AstRlAnnotate, AstGen -> GIR
+  -> src/Sema.zig    GIR -> AIR, with unique/frozen/&/raw types and the unsafe check
   -> src/Gig/Check.zig   safety checker over AIR (moves, borrows, regions, tasks, tail calls)
   -> src/Gig/Lower.zig   removes the Gig markers, expands drops, lowers regions and tail calls
   -> code generation   self-hosted x86_64 (runnable here), C, LLVM (not linked here), others
 ```
 
-### Frontend and ZIR
+### Frontend and GIR
 
 The parser accepts the Gig grammar and refuses removed Zig syntax. `AstGen` makes the ownership rules
-explicit in ZIR: a `unique` binding gets a synthetic *drop scope* (a defer that emits a `gig_drop`
+explicit in GIR: a `unique` binding gets a synthetic *drop scope* (a defer that emits a `gig_drop`
 instruction), a bare identifier used as a `return`, `break` or call argument becomes an implicit `move`, and
-`tail return` gets its drops generated between the last argument and the call (`gig_tail_drops`). New ZIR
+`tail return` gets its drops generated between the last argument and the call (`gig_tail_drops`). New GIR
 extended instructions carry `gig_drop`, `gig_scope_cancel` and the scope/spawn/join/region/move/freeze
-operations. The ZIR cache key includes the size of the instruction enums so an old cache is never reused.
+operations. The GIR cache key includes the size of the instruction enums so an old cache is never reused.
 
 ### Types and Sema
 

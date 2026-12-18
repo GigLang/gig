@@ -43,7 +43,7 @@ pub fn isUnsafeFn(ty: Type, zcu: *const Zcu) bool {
     };
 }
 
-pub fn fnReturnRegionDeps(ty: Type, zcu: *const Zcu) frontend.Zir.ReturnRegionDeps {
+pub fn fnReturnRegionDeps(ty: Type, zcu: *const Zcu) frontend.Gir.ReturnRegionDeps {
     const ip = &zcu.intern_pool;
     const raw: u32 = switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         .func_type => |f| f.return_region_deps,
@@ -53,7 +53,7 @@ pub fn fnReturnRegionDeps(ty: Type, zcu: *const Zcu) frontend.Zir.ReturnRegionDe
         },
         else => 0,
     };
-    return frontend.Zir.ReturnRegionDeps.fromU32(raw);
+    return frontend.Gir.ReturnRegionDeps.fromU32(raw);
 }
 
 const VisitedTypes = struct {
@@ -620,8 +620,8 @@ pub fn isDirectTaskHandle(ty: Type, zcu: *const Zcu) bool {
     const ftypes = st.field_types.get(ip);
     if (ftypes.len != 2 or ftypes[0] == .none) return false;
     if (ip.gigQualOf(ftypes[0]) != .unique or ip.unwrapGigQual(ftypes[0]) != task_ref_ip) return false;
-    const st_full = st.zir_index.resolveFull(ip) orelse return false;
-    const tr_full = ip.loadStructType(task_ref_ip).zir_index.resolveFull(ip) orelse return false;
+    const st_full = st.gir_index.resolveFull(ip) orelse return false;
+    const tr_full = ip.loadStructType(task_ref_ip).gir_index.resolveFull(ip) orelse return false;
     return st_full.file == tr_full.file;
 }
 
@@ -698,7 +698,7 @@ const log = std.log.scoped(.Type);
 const target_util = @import("target.zig");
 const InternPool = @import("InternPool.zig");
 const Alignment = InternPool.Alignment;
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 const Type = @This();
 
 ip_index: InternPool.Index,
@@ -1398,7 +1398,7 @@ pub fn print(ty: Type, writer: *std.Io.Writer, zcu: *Zcu, ctx: ?*Comparison) std
             }
             {
                 // A function type has no parameter names: `#1` is the second parameter.
-                const deps = frontend.Zir.ReturnRegionDeps.fromU32(fn_info.return_region_deps);
+                const deps = frontend.Gir.ReturnRegionDeps.fromU32(fn_info.return_region_deps);
                 if (deps.hasAnnotation()) {
                     try writer.writeAll("region(");
                     var first = true;
@@ -3340,9 +3340,9 @@ pub fn srcLocOrNull(ty: Type, zcu: *Zcu) ?Zcu.LazySrcLoc {
         .baseline = .{
             .inst = switch (ip.indexToKey(ty.toIntern())) {
                 .struct_type, .union_type, .opaque_type, .enum_type => |info| switch (info) {
-                    .declared => |d| d.zir_index,
-                    .reified => |r| r.zir_index,
-                    .generated_union_tag => |union_ty| ip.loadUnionType(union_ty).zir_index,
+                    .declared => |d| d.gir_index,
+                    .reified => |r| r.gir_index,
+                    .generated_union_tag => |union_ty| ip.loadUnionType(union_ty).gir_index,
                 },
                 else => return null,
             },
@@ -3403,10 +3403,10 @@ pub fn toUnsigned(ty: Type, pt: Zcu.PerThread) !Type {
 pub fn typeDeclInst(ty: Type, zcu: *const Zcu) ?InternPool.TrackedInst.Index {
     const ip = &zcu.intern_pool;
     return switch (ip.indexToKey(ty.toIntern())) {
-        .struct_type => ip.loadStructType(ty.toIntern()).zir_index,
-        .union_type => ip.loadUnionType(ty.toIntern()).zir_index,
-        .enum_type => ip.loadEnumType(ty.toIntern()).zir_index.unwrap(),
-        .opaque_type => ip.loadOpaqueType(ty.toIntern()).zir_index,
+        .struct_type => ip.loadStructType(ty.toIntern()).gir_index,
+        .union_type => ip.loadUnionType(ty.toIntern()).gir_index,
+        .enum_type => ip.loadEnumType(ty.toIntern()).gir_index.unwrap(),
+        .opaque_type => ip.loadOpaqueType(ty.toIntern()).gir_index,
         else => null,
     };
 }
@@ -3414,49 +3414,49 @@ pub fn typeDeclInst(ty: Type, zcu: *const Zcu) ?InternPool.TrackedInst.Index {
 pub fn typeDeclInstAllowGeneratedTag(ty: Type, zcu: *const Zcu) ?InternPool.TrackedInst.Index {
     const ip = &zcu.intern_pool;
     return switch (ip.indexToKey(ty.toIntern())) {
-        .struct_type => ip.loadStructType(ty.toIntern()).zir_index,
-        .union_type => ip.loadUnionType(ty.toIntern()).zir_index,
+        .struct_type => ip.loadStructType(ty.toIntern()).gir_index,
+        .union_type => ip.loadUnionType(ty.toIntern()).gir_index,
         .enum_type => |e| switch (e) {
-            .declared, .reified => ip.loadEnumType(ty.toIntern()).zir_index.unwrap().?,
-            .generated_union_tag => |union_ty| ip.loadUnionType(union_ty).zir_index,
+            .declared, .reified => ip.loadEnumType(ty.toIntern()).gir_index.unwrap().?,
+            .generated_union_tag => |union_ty| ip.loadUnionType(union_ty).gir_index,
         },
-        .opaque_type => ip.loadOpaqueType(ty.toIntern()).zir_index,
+        .opaque_type => ip.loadOpaqueType(ty.toIntern()).gir_index,
         else => null,
     };
 }
 
 pub fn typeDeclSrcLine(ty: Type, zcu: *Zcu) ?u32 {
-    // Note that changes to ZIR instruction tracking only need to update this code
-    // if a newly-tracked instruction can be a type's owner `zir_index`.
-    comptime assert(Zir.inst_tracking_version == 0);
+    // Note that changes to GIR instruction tracking only need to update this code
+    // if a newly-tracked instruction can be a type's owner `gir_index`.
+    comptime assert(Gir.inst_tracking_version == 0);
 
     const ip = &zcu.intern_pool;
     const tracked = switch (ip.indexToKey(ty.toIntern())) {
         .struct_type, .union_type, .opaque_type, .enum_type => |info| switch (info) {
-            .declared => |d| d.zir_index,
-            .reified => |r| r.zir_index,
-            .generated_union_tag => |union_ty| ip.loadUnionType(union_ty).zir_index,
+            .declared => |d| d.gir_index,
+            .reified => |r| r.gir_index,
+            .generated_union_tag => |union_ty| ip.loadUnionType(union_ty).gir_index,
         },
         else => return null,
     };
     const info = tracked.resolveFull(&zcu.intern_pool) orelse return null;
     const file = zcu.fileByIndex(info.file);
-    const zir = switch (file.getMode()) {
-        .zig => file.zir.?,
+    const gir = switch (file.getMode()) {
+        .zig => file.gir.?,
         .zon => return 0,
     };
-    const inst = zir.instructions.get(@backingInt(info.inst));
+    const inst = gir.instructions.get(@backingInt(info.inst));
     return switch (inst.tag) {
-        .struct_init, .struct_init_ref => zir.extraData(Zir.Inst.StructInit, inst.data.pl_node.payload_index).data.src_line,
-        .struct_init_anon => zir.extraData(Zir.Inst.StructInitAnon, inst.data.pl_node.payload_index).data.src_line,
+        .struct_init, .struct_init_ref => gir.extraData(Gir.Inst.StructInit, inst.data.pl_node.payload_index).data.src_line,
+        .struct_init_anon => gir.extraData(Gir.Inst.StructInitAnon, inst.data.pl_node.payload_index).data.src_line,
         .extended => switch (inst.data.extended.opcode) {
-            .struct_decl => zir.getStructDecl(info.inst).src_line,
-            .union_decl => zir.getUnionDecl(info.inst).src_line,
-            .enum_decl => zir.getEnumDecl(info.inst).src_line,
-            .opaque_decl => zir.getOpaqueDecl(info.inst).src_line,
-            .reify_enum => zir.extraData(Zir.Inst.ReifyEnum, inst.data.extended.operand).data.src_line,
-            .reify_struct => zir.extraData(Zir.Inst.ReifyStruct, inst.data.extended.operand).data.src_line,
-            .reify_union => zir.extraData(Zir.Inst.ReifyUnion, inst.data.extended.operand).data.src_line,
+            .struct_decl => gir.getStructDecl(info.inst).src_line,
+            .union_decl => gir.getUnionDecl(info.inst).src_line,
+            .enum_decl => gir.getEnumDecl(info.inst).src_line,
+            .opaque_decl => gir.getOpaqueDecl(info.inst).src_line,
+            .reify_enum => gir.extraData(Gir.Inst.ReifyEnum, inst.data.extended.operand).data.src_line,
+            .reify_struct => gir.extraData(Gir.Inst.ReifyStruct, inst.data.extended.operand).data.src_line,
+            .reify_union => gir.extraData(Gir.Inst.ReifyUnion, inst.data.extended.operand).data.src_line,
             else => unreachable,
         },
         else => unreachable,

@@ -1801,7 +1801,7 @@ const Checker = struct {
         active_scopes: []const u32,
         is_fn_return: bool,
     ) Sema.CompileError!void {
-        const rdeps = frontend.Zir.ReturnRegionDeps.fromU32(c.return_region_deps);
+        const rdeps = frontend.Gir.ReturnRegionDeps.fromU32(c.return_region_deps);
         if (is_fn_return and rdeps.hasAnnotation()) {
             const allowed_direct: u15 = rdeps.direct;
             const allowed_deref: u15 = rdeps.direct | rdeps.deref;
@@ -2328,15 +2328,15 @@ const Checker = struct {
             switch (tag) {
                 .arg => {
                     const func = zcu.funcInfo(c.func_index);
-                    const zir_pi = data.arg.zir_param_index;
+                    const gir_pi = data.arg.gir_param_index;
                     const rt_pi: u32 = if (func.comptime_args.len != 0) blk: {
                         var count: u32 = 0;
                         const ct_args = func.comptime_args.get(ip);
-                        for (ct_args[0..@min(zir_pi, ct_args.len)]) |ca| {
+                        for (ct_args[0..@min(gir_pi, ct_args.len)]) |ca| {
                             if (ca == .none) count += 1;
                         }
                         break :blk count;
-                    } else zir_pi;
+                    } else gir_pi;
                     try c.param_indices.put(c.arena, inst, rt_pi);
                     const ty = data.arg.ty;
                     try c.ensurePointeeLayoutsResolved(ty);
@@ -3171,7 +3171,7 @@ const Checker = struct {
                         if (ip.isFuncBody(sub.func)) {
                             const fn_nav = ip.getNav(zcu.funcInfo(sub.func).owner_nav);
                             if (fn_nav.analysis) |an| {
-                                c.cur_baseline = .{ .inst = an.zir_index, .node = .main };
+                                c.cur_baseline = .{ .inst = an.gir_index, .node = .main };
                                 c.cur_src = null;
                                 c.cur_dbg = null;
                             }

@@ -453,7 +453,7 @@ set(ZIG_STAGE2_SOURCES
     src/print_env.zig
     src/print_targets.zig
     src/print_value.zig
-    src/print_zir.zig
+    src/print_gir.zig
     src/register_manager.zig
     src/target.zig
     src/tracy.zig

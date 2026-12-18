@@ -1788,7 +1788,7 @@ pub const Object = struct {
 
                 const struct_type = zcu.typeToStruct(ty).?;
 
-                const file = try o.getDebugFile(struct_type.zir_index.resolveFile(ip));
+                const file = try o.getDebugFile(struct_type.gir_index.resolveFile(ip));
                 const scope = if (ty.getParentNamespace(zcu).unwrap()) |parent_namespace|
                     try o.namespaceToDebugScope(pt, parent_namespace)
                 else
@@ -1855,7 +1855,7 @@ pub const Object = struct {
             .@"union" => {
                 const union_type = ip.loadUnionType(ty.toIntern());
 
-                const file = try o.getDebugFile(union_type.zir_index.resolveFile(ip));
+                const file = try o.getDebugFile(union_type.gir_index.resolveFile(ip));
                 const scope = if (ty.getParentNamespace(zcu).unwrap()) |parent_namespace|
                     try o.namespaceToDebugScope(pt, parent_namespace)
                 else

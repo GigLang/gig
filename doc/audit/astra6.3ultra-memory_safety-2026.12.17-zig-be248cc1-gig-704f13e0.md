@@ -117,7 +117,7 @@ while the separate acceptance test failed because `.fast` and `.small` reported 
 The corrected [`Optimize.runtimeSafety()`](../../lib/std/lang.gig) returns `true` for
 every mode. The compiler's existing enforcement is unchanged. In [Sema](../../src/Sema.zig),
 `Block.wantSafety` for ordinary runtime code and `Block.wantSafeTypes` default to
-`block.want_safety orelse true`. `zirSetRuntimeSafety` requires `unsafe` to disable checks.
+`block.want_safety orelse true`. `girSetRuntimeSafety` requires `unsafe` to disable checks.
 The method reports the mode default, which is independent of a local override.
 
 The acceptance test enumerates every tag of `std.lang.Optimize`. It failed with

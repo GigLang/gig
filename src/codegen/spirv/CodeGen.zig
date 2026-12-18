@@ -1008,7 +1008,7 @@ fn resolvePtr(cg: *CodeGen, ref: Air.Inst.Ref) !Ptr {
 
 /// Start a new SPIR-V block, Emits the label of the new block, and stores which
 /// block we are currently generating.
-/// Note that there is no such thing as nested blocks like in ZIR or AIR, so we don't need to
+/// Note that there is no such thing as nested blocks like in GIR or AIR, so we don't need to
 /// keep track of the previous block.
 fn beginSpvBlock(cg: *CodeGen, label: Id) !void {
     try cg.body.emit(cg.gpa, .OpLabel, .{ .id_result = label });

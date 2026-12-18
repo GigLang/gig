@@ -276,7 +276,7 @@ pub fn populateFile(opts: @This(), gpa: Allocator, file: *File) Allocator.Error!
     assert(file.status == .never_loaded);
     assert(file.source == null);
     assert(file.tree == null);
-    assert(file.zir == null);
+    assert(file.gir == null);
 
     file.source = try opts.generate(gpa);
 
@@ -285,8 +285,8 @@ pub fn populateFile(opts: @This(), gpa: Allocator, file: *File) Allocator.Error!
     file.tree = try frontend.Ast.parse(gpa, file.source.?, .{});
     assert(file.tree.?.errors.len == 0); // builtin.zig must parse
 
-    file.zir = try AstGen.generate(gpa, file.tree.?);
-    assert(!file.zir.?.hasCompileErrors()); // builtin.zig must not have astgen errors
+    file.gir = try AstGen.generate(gpa, file.tree.?);
+    assert(!file.gir.?.hasCompileErrors()); // builtin.zig must not have astgen errors
     file.status = .success;
 }
 

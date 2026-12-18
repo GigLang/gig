@@ -1,7 +1,7 @@
-//! Semantic analysis of ZIR instructions.
+//! Semantic analysis of GIR instructions.
 //! Shared to every Block. Stored on the stack.
-//! State used for compiling a ZIR into AIR.
-//! Transforms untyped ZIR instructions into semantically-analyzed AIR instructions.
+//! State used for compiling a GIR into AIR.
+//! Transforms untyped GIR instructions into semantically-analyzed AIR instructions.
 //! Does type checking, comptime control flow, and safety-check generation.
 //! This is the the heart of the Zig compiler.
 
@@ -18,7 +18,7 @@ const Value = @import("Value.zig");
 const MutableValue = @import("mutable_value.zig").MutableValue;
 const Type = @import("Type.zig");
 const Air = @import("Air.zig");
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 const Zcu = @import("Zcu.zig");
 const Namespace = Zcu.Namespace;
 pub const CompileError = Zcu.CompileError;
@@ -44,17 +44,17 @@ gpa: Allocator,
 /// Points to the temporary arena allocator of the Sema.
 /// This arena will be cleared when the sema is destroyed.
 arena: Allocator,
-code: Zir,
+code: Gir,
 air_instructions: std.MultiArrayList(Air.Inst) = .{},
 air_extra: std.ArrayList(u32) = .empty,
-/// Maps ZIR to AIR.
+/// Maps GIR to AIR.
 inst_map: InstMap = .{},
 /// The "owner" of a `Sema` represents the root "thing" that is being analyzed.
 /// This does not change throughout the entire lifetime of a `Sema`. For instance,
 /// when analyzing a runtime function body, this is always `func` of that function,
 /// even if an inline/comptime function call is being analyzed.
 owner: AnalUnit,
-/// The function this ZIR code is the body of, according to the source code.
+/// The function this GIR code is the body of, according to the source code.
 /// This starts out the same as `sema.owner.func` if applicable, and then diverges
 /// in the case of an inline or comptime function call.
 /// This could be `none`, a `func_decl`, or a `func_instance`.
@@ -78,7 +78,7 @@ branch_quota: u32 = default_branch_quota,
 branch_count: u32 = 0,
 /// Populated when returning `error.ComptimeBreak`. Used to communicate the
 /// break instruction up the stack to find the corresponding Block.
-comptime_break_inst: Zir.Inst.Index = undefined,
+comptime_break_inst: Gir.Inst.Index = undefined,
 /// These are lazily created runtime blocks from block_inline instructions.
 /// They are created when an break_inline passes through a runtime condition, because
 /// Sema must convert comptime control flow to runtime control flow, which means
@@ -93,7 +93,7 @@ unresolved_inferred_allocs: std.array_hash_map.Auto(Air.Inst.Index, InferredAllo
 
 /// Links every pointer derived from a base `alloc` back to that `alloc`. Used
 /// to detect comptime-known `const`s.
-/// TODO: ZIR liveness analysis would allow us to remove elements from this map.
+/// TODO: GIR liveness analysis would allow us to remove elements from this map.
 base_allocs: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty,
 
 /// Runtime `alloc`s are placed in this map to track all comptime-known writes
@@ -156,7 +156,7 @@ gig_drop_projs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 /// `alloc` instructions that only exist to take the address of a value (`&value`, a method call on a value).
 /// The safety checker treats such a slot as another name of the value; a store into any other slot moves.
 gig_spill_allocs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
-/// True while the `gig_drop` markers of a `tail return` are being analyzed (see `Zir.Inst.Extended.gig_tail_drops`).
+/// True while the `gig_drop` markers of a `tail return` are being analyzed (see `Gir.Inst.Extended.gig_tail_drops`).
 gig_in_tail_drops: bool = false,
 
 /// The largest quota requested by `@setEvalBranchQuota` within the comptime call
@@ -274,30 +274,30 @@ pub const InferredErrorSet = struct {
     }
 };
 
-/// Stores the mapping from `Zir.Inst.Index -> Air.Inst.Ref`, which is used by sema to resolve
+/// Stores the mapping from `Gir.Inst.Index -> Air.Inst.Ref`, which is used by sema to resolve
 /// instructions during analysis.
 /// Instead of a hash table approach, InstMap is simply a slice that is indexed into using the
-/// zir instruction index and a start offset. An index is not present in the map if the value
+/// gir instruction index and a start offset. An index is not present in the map if the value
 /// at the index is `Air.Inst.Ref.none`.
 /// `ensureSpaceForInstructions` can be called to force InstMap to have a mapped range that
 /// includes all instructions in a slice. After calling this function, `putAssumeCapacity*` can
 /// be called safely for any of the instructions passed in.
 pub const InstMap = struct {
     items: []Air.Inst.Ref = &[_]Air.Inst.Ref{},
-    start: Zir.Inst.Index = @fromBackingInt(@intCast(0)),
+    start: Gir.Inst.Index = @fromBackingInt(@intCast(0)),
 
     pub fn deinit(map: InstMap, allocator: mem.Allocator) void {
         allocator.free(map.items);
     }
 
-    pub fn get(map: InstMap, key: Zir.Inst.Index) ?Air.Inst.Ref {
+    pub fn get(map: InstMap, key: Gir.Inst.Index) ?Air.Inst.Ref {
         if (!map.contains(key)) return null;
         return map.items[@backingInt(key) - @backingInt(map.start)];
     }
 
     pub fn putAssumeCapacity(
         map: *InstMap,
-        key: Zir.Inst.Index,
+        key: Gir.Inst.Index,
         ref: Air.Inst.Ref,
     ) void {
         map.items[@backingInt(key) - @backingInt(map.start)] = ref;
@@ -305,7 +305,7 @@ pub const InstMap = struct {
 
     pub fn putAssumeCapacityNoClobber(
         map: *InstMap,
-        key: Zir.Inst.Index,
+        key: Gir.Inst.Index,
         ref: Air.Inst.Ref,
     ) void {
         assert(!map.contains(key));
@@ -319,7 +319,7 @@ pub const InstMap = struct {
 
     pub fn getOrPutAssumeCapacity(
         map: *InstMap,
-        key: Zir.Inst.Index,
+        key: Gir.Inst.Index,
     ) GetOrPutResult {
         const index = @backingInt(key) - @backingInt(map.start);
         return GetOrPutResult{
@@ -328,20 +328,20 @@ pub const InstMap = struct {
         };
     }
 
-    pub fn remove(map: InstMap, key: Zir.Inst.Index) bool {
+    pub fn remove(map: InstMap, key: Gir.Inst.Index) bool {
         if (!map.contains(key)) return false;
         map.items[@backingInt(key) - @backingInt(map.start)] = .none;
         return true;
     }
 
-    pub fn contains(map: InstMap, key: Zir.Inst.Index) bool {
+    pub fn contains(map: InstMap, key: Gir.Inst.Index) bool {
         return map.items[@backingInt(key) - @backingInt(map.start)] != .none;
     }
 
     pub fn ensureSpaceForInstructions(
         map: *InstMap,
         allocator: mem.Allocator,
-        insts: []const Zir.Inst.Index,
+        insts: []const Gir.Inst.Index,
     ) !void {
         const start, const end = mem.minMax(u32, @ptrCast(insts));
         const map_start = @backingInt(map.start);
@@ -371,7 +371,7 @@ pub const InstMap = struct {
     }
 };
 
-/// This is the context needed to semantically analyze ZIR instructions and
+/// This is the context needed to semantically analyze GIR instructions and
 /// produce AIR instructions.
 /// This is a temporary structure stored on the stack; references to it are valid only
 /// during semantic analysis of the block.
@@ -400,7 +400,7 @@ pub const Block = struct {
     /// Non zero if a non-inline loop or a runtime conditional have been encountered.
     /// Stores to comptime variables are only allowed when var.runtime_index <= runtime_index.
     runtime_index: RuntimeIndex = .zero,
-    inline_block: Zir.Inst.OptionalIndex = .none,
+    inline_block: Gir.Inst.OptionalIndex = .none,
 
     comptime_reason: ?BlockComptimeReason = null,
     is_typeof: bool = false,
@@ -430,7 +430,7 @@ pub const Block = struct {
     src_baseline: Zcu.LazySrcLoc.Baseline,
 
     /// The name of the current "context" for naming namespace types.
-    /// The interpretation of this depends on the name strategy in ZIR, but the name
+    /// The interpretation of this depends on the name strategy in GIR, but the name
     /// is always incorporated into the type name somehow.
     /// See `Sema.setTypeName`.
     type_name_ctx: InternPool.NullTerminatedString,
@@ -468,13 +468,13 @@ pub const Block = struct {
         /// `none` means `anytype`.
         ty: InternPool.Index,
         is_comptime: bool,
-        name: Zir.NullTerminatedString,
+        name: Gir.NullTerminatedString,
     };
 
-    /// This `Block` maps a block ZIR instruction to the corresponding
+    /// This `Block` maps a block GIR instruction to the corresponding
     /// AIR instruction for break instruction analysis.
     pub const Label = struct {
-        zir_block: Zir.Inst.Index,
+        gir_block: Gir.Inst.Index,
         merges: Merges,
     };
 
@@ -529,7 +529,7 @@ pub const Block = struct {
         /// Most blocks do not utilize this field. When it is used, its use is
         /// contextual. The possible uses are as follows:
         /// * for a `switch_block[_ref]`, this refers to dummy `br` instructions
-        ///   which correspond to `switch_continue` ZIR. The switch logic will
+        ///   which correspond to `switch_continue` GIR. The switch logic will
         ///   rewrite these to appropriate AIR switch dispatches.
         extra_insts: std.ArrayList(Air.Inst.Index) = .empty,
         /// Same indexes, capacity, length as `extra_insts`.
@@ -860,11 +860,11 @@ pub const Block = struct {
         return zcu.namespacePtr(block.namespace).fileScope(zcu).mod.?;
     }
 
-    fn trackZir(block: *Block, inst: Zir.Inst.Index) Allocator.Error!InternPool.TrackedInst.Index {
+    fn trackGir(block: *Block, inst: Gir.Inst.Index) Allocator.Error!InternPool.TrackedInst.Index {
         const pt = block.sema.pt;
         const comp = pt.zcu.comp;
         block.sema.code.assertTrackable(inst);
-        return pt.zcu.intern_pool.trackZir(comp.gpa, comp.io, pt.tid, .{
+        return pt.zcu.intern_pool.trackGir(comp.gpa, comp.io, pt.tid, .{
             .file = block.getFileScopeIndex(pt.zcu),
             .inst = inst,
         });
@@ -1032,20 +1032,20 @@ pub fn deinit(sema: *Sema) void {
     sema.* = undefined;
 }
 
-/// Performs semantic analysis of a ZIR body which is behind a runtime condition. If comptime
+/// Performs semantic analysis of a GIR body which is behind a runtime condition. If comptime
 /// control flow happens here, Sema will convert it to runtime control flow by introducing post-hoc
 /// blocks where necessary.
 /// Returns the branch hint for this branch.
-fn analyzeBodyRuntimeBreak(sema: *Sema, block: *Block, body: []const Zir.Inst.Index) !std.lang.BranchHint {
+fn analyzeBodyRuntimeBreak(sema: *Sema, block: *Block, body: []const Gir.Inst.Index) !std.lang.BranchHint {
     const parent_hint = sema.branch_hint;
     defer sema.branch_hint = parent_hint;
     sema.branch_hint = null;
 
     sema.analyzeBodyInner(block, body) catch |err| switch (err) {
         error.ComptimeBreak => {
-            const zir_datas = sema.code.instructions.items(.data);
-            const break_data = zir_datas[@backingInt(sema.comptime_break_inst)].@"break";
-            const extra = sema.code.extraData(Zir.Inst.Break, break_data.payload_index).data;
+            const gir_datas = sema.code.instructions.items(.data);
+            const break_data = gir_datas[@backingInt(sema.comptime_break_inst)].@"break";
+            const extra = sema.code.extraData(Gir.Inst.Break, break_data.payload_index).data;
             try sema.addRuntimeBreak(block, extra.block_inst, break_data.operand);
         },
         else => |e| return e,
@@ -1054,12 +1054,12 @@ fn analyzeBodyRuntimeBreak(sema: *Sema, block: *Block, body: []const Zir.Inst.In
     return sema.branch_hint orelse .none;
 }
 
-/// Semantically analyze a ZIR function body. It is guaranteed by AstGen that such a body cannot
+/// Semantically analyze a GIR function body. It is guaranteed by AstGen that such a body cannot
 /// trigger comptime control flow to move above the function body.
 pub fn analyzeFnBody(
     sema: *Sema,
     block: *Block,
-    body: []const Zir.Inst.Index,
+    body: []const Gir.Inst.Index,
 ) !void {
     try sema.ensureMemoizedStateResolved(block.nodeOffset(.zero), .main);
     sema.analyzeBodyInner(block, body) catch |err| switch (err) {
@@ -1068,7 +1068,7 @@ pub fn analyzeFnBody(
     };
 }
 
-/// Given a ZIR body which can be exited via a `break_inline` instruction, or a non-inline body which
+/// Given a GIR body which can be exited via a `break_inline` instruction, or a non-inline body which
 /// we are evaluating at comptime, semantically analyze the body and return the result from it.
 /// Returns `null` if control flow did not break from this block, but instead terminated with some
 /// other runtime noreturn instruction. Compile-time breaks to blocks further up the stack still
@@ -1076,9 +1076,9 @@ pub fn analyzeFnBody(
 fn analyzeInlineBody(
     sema: *Sema,
     block: *Block,
-    body: []const Zir.Inst.Index,
+    body: []const Gir.Inst.Index,
     /// The index which a break instruction can target to break from this body.
-    break_target: Zir.Inst.Index,
+    break_target: Gir.Inst.Index,
 ) CompileError!?Air.Inst.Ref {
     if (sema.analyzeBodyInner(block, body)) {
         return null;
@@ -1095,7 +1095,7 @@ fn analyzeInlineBody(
         .break_inline, .@"break" => {},
         else => unreachable,
     }
-    const extra = sema.code.extraData(Zir.Inst.Break, break_inst.data.@"break".payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Break, break_inst.data.@"break".payload_index).data;
     if (extra.block_inst != break_target) {
         // This control flow goes further up the stack.
         return error.ComptimeBreak;
@@ -1109,14 +1109,14 @@ fn analyzeInlineBody(
 pub fn resolveInlineBody(
     sema: *Sema,
     block: *Block,
-    body: []const Zir.Inst.Index,
+    body: []const Gir.Inst.Index,
     /// The index which a break instruction can target to break from this body.
-    break_target: Zir.Inst.Index,
+    break_target: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     return (try sema.analyzeInlineBody(block, body, break_target)) orelse .unreachable_value;
 }
 
-/// This function is the main loop of `Sema`. It analyzes a single body of ZIR instructions.
+/// This function is the main loop of `Sema`. It analyzes a single body of GIR instructions.
 ///
 /// If this function returns normally, the merges of `block` were populated with all possible
 /// (runtime) results of this block. Peer type resolution should be performed on the result,
@@ -1139,7 +1139,7 @@ pub fn resolveInlineBody(
 fn analyzeBodyInner(
     sema: *Sema,
     block: *Block,
-    body: []const Zir.Inst.Index,
+    body: []const Gir.Inst.Index,
 ) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -1167,230 +1167,230 @@ fn analyzeBodyInner(
         // This log is a bit expensive, and LLVM fails to optimize it away.
         if (build_options.enable_logging) {
             const path = zcu.namespacePtr(block.namespace).fileScope(zcu).path;
-            std.log.scoped(.sema_zir).debug("sema ZIR {f} %{d}", .{ path.fmt(comp), inst });
+            std.log.scoped(.sema_gir).debug("sema GIR {f} %{d}", .{ path.fmt(comp), inst });
         }
 
         const air_ref: Air.Inst.Ref = inst: switch (tags[@backingInt(inst)]) {
             // zig fmt: off
-            .alloc                        => try sema.zirAlloc(block, inst),
-            .alloc_inferred               => try sema.zirAllocInferred(block, true),
-            .alloc_inferred_mut           => try sema.zirAllocInferred(block, false),
-            .alloc_inferred_comptime      => try sema.zirAllocInferredComptime(true),
-            .alloc_inferred_comptime_mut  => try sema.zirAllocInferredComptime(false),
-            .resolve_inferred_alloc       => try sema.zirResolveInferredAlloc(block, inst),
-            .alloc_mut                    => try sema.zirAllocMut(block, inst),
-            .alloc_comptime_mut           => try sema.zirAllocComptime(block, inst),
-            .make_ptr_const               => try sema.zirMakePtrConst(block, inst),
-            .anyframe_type                => try sema.zirAnyframeType(block, inst),
-            .array_cat                    => try sema.zirArrayCat(block, inst),
-            .array_type                   => try sema.zirArrayType(block, inst),
-            .array_type_sentinel          => try sema.zirArrayTypeSentinel(block, inst),
-            .reify_int                    => try sema.zirReifyInt(block, inst),
-            .vector_type                  => try sema.zirVectorType(block, inst),
-            .as_node                      => try sema.zirAsNode(block, inst),
-            .as_shift_operand             => try sema.zirAsShiftOperand(block, inst),
-            .bit_and                      => try sema.zirBitwise(block, inst, .bit_and),
-            .bit_not                      => try sema.zirBitNot(block, inst),
-            .bit_or                       => try sema.zirBitwise(block, inst, .bit_or),
-            .bitcast                      => try sema.zirBitcast(block, inst),
-            .suspend_block                => try sema.zirSuspendBlock(block, inst),
-            .bool_not                     => try sema.zirBoolNot(block, inst),
-            .bool_br_and                  => try sema.zirBoolBr(block, inst, false),
-            .bool_br_or                   => try sema.zirBoolBr(block, inst, true),
-            .call                         => try sema.zirCall(block, inst, .direct),
-            .field_call                   => try sema.zirCall(block, inst, .field),
-            .cmp_lt                       => try sema.zirCmp(block, inst, .lt),
-            .cmp_lte                      => try sema.zirCmp(block, inst, .lte),
-            .cmp_eq                       => try sema.zirCmpEq(block, inst, .eq, Air.Inst.Tag.fromCmpOp(.eq, block.float_mode == .optimized)),
-            .cmp_gte                      => try sema.zirCmp(block, inst, .gte),
-            .cmp_gt                       => try sema.zirCmp(block, inst, .gt),
-            .cmp_neq                      => try sema.zirCmpEq(block, inst, .neq, Air.Inst.Tag.fromCmpOp(.neq, block.float_mode == .optimized)),
-            .decl_ref                     => try sema.zirDeclRef(block, inst),
-            .decl_val                     => try sema.zirDeclVal(block, inst),
-            .load                         => try sema.zirLoad(block, inst),
-            .elem_ptr                     => try sema.zirElemPtr(block, inst),
-            .elem_ptr_node                => try sema.zirElemPtrNode(block, inst),
-            .elem_val                     => try sema.zirElemVal(block, inst),
-            .elem_ptr_load                => try sema.zirElemPtrLoad(block, inst),
-            .elem_val_imm                 => try sema.zirElemValImm(block, inst),
-            .elem_type                    => try sema.zirElemType(block, inst),
-            .indexable_ptr_elem_type      => try sema.zirIndexablePtrElemType(block, inst),
-            .splat_op_result_ty           => try sema.zirSplatOpResultType(block, inst),
-            .from_backing_int_arg_ty      => try sema.zirFromBackingIntArgTy(block, inst),
-            .enum_literal                 => try sema.zirEnumLiteral(block, inst),
-            .decl_literal                 => try sema.zirDeclLiteral(block, inst, true),
-            .decl_literal_no_coerce       => try sema.zirDeclLiteral(block, inst, false),
-            .int_from_enum                => try sema.zirIntFromEnum(block, inst),
-            .enum_from_int                => try sema.zirEnumFromInt(block, inst),
-            .backing_int                  => try sema.zirBackingInt(block, inst),
-            .from_backing_int             => try sema.zirFromBackingInt(block, inst),
-            .err_union_code               => try sema.zirErrUnionCode(block, inst),
-            .err_union_code_ptr           => try sema.zirErrUnionCodePtr(block, inst),
-            .err_union_payload_unsafe     => try sema.zirErrUnionPayload(block, inst),
-            .err_union_payload_unsafe_ptr => try sema.zirErrUnionPayloadPtr(block, inst),
-            .error_union_type             => try sema.zirErrorUnionType(block, inst),
-            .error_value                  => try sema.zirErrorValue(block, inst),
-            .field_ptr                    => try sema.zirFieldPtr(block, inst),
-            .field_ptr_named              => try sema.zirFieldPtrNamed(block, inst),
-            .field_ptr_load               => try sema.zirFieldPtrLoad(block, inst),
-            .field_ptr_named_load         => try sema.zirFieldPtrNamedLoad(block, inst),
-            .func                         => try sema.zirFunc(block, inst, false),
-            .func_inferred                => try sema.zirFunc(block, inst, true),
-            .func_fancy                   => try sema.zirFuncFancy(block, inst),
-            .import                       => try sema.zirImport(block, inst),
-            .indexable_ptr_len            => try sema.zirIndexablePtrLen(block, inst),
-            .int                          => try sema.zirInt(block, inst),
-            .int_big                      => try sema.zirIntBig(block, inst),
-            .float                        => try sema.zirFloat(block, inst),
-            .float128                     => try sema.zirFloat128(block, inst),
-            .int_type                     => try sema.zirIntType(inst),
-            .is_non_err                   => try sema.zirIsNonErr(block, inst),
-            .is_non_err_ptr               => try sema.zirIsNonErrPtr(block, inst),
-            .ret_is_non_err               => try sema.zirRetIsNonErr(block, inst),
-            .is_non_null                  => try sema.zirIsNonNull(block, inst),
-            .is_non_null_ptr              => try sema.zirIsNonNullPtr(block, inst),
-            .merge_error_sets             => try sema.zirMergeErrorSets(block, inst),
-            .negate                       => try sema.zirNegate(block, inst),
-            .negate_wrap                  => try sema.zirNegateWrap(block, inst),
-            .optional_payload_safe        => try sema.zirOptionalPayload(block, inst, true),
-            .optional_payload_safe_ptr    => try sema.zirOptionalPayloadPtr(block, inst, true),
-            .optional_payload_unsafe      => try sema.zirOptionalPayload(block, inst, false),
-            .optional_payload_unsafe_ptr  => try sema.zirOptionalPayloadPtr(block, inst, false),
-            .optional_type                => try sema.zirOptionalType(block, inst),
-            .ptr_type                     => try sema.zirPtrType(block, inst),
-            .ref                          => try sema.zirRef(block, inst),
-            .deref                        => try sema.zirDeref(block, inst),
-            .ref_deref                    => try sema.zirRefDeref(block, inst),
-            .shr                          => try sema.zirShr(block, inst, false),
-            .shr_exact                    => try sema.zirShr(block, inst, true),
-            .slice_end                    => try sema.zirSliceEnd(block, inst),
-            .slice_sentinel               => try sema.zirSliceSentinel(block, inst),
-            .slice_start                  => try sema.zirSliceStart(block, inst),
-            .slice_length                 => try sema.zirSliceLength(block, inst),
-            .slice_sentinel_ty            => try sema.zirSliceSentinelTy(block, inst),
-            .str                          => try sema.zirStr(inst),
-            .switch_block                 => try sema.zirSwitchBlock(block, inst, false),
-            .switch_block_ref             => try sema.zirSwitchBlock(block, inst, true),
-            .switch_block_err_union       => try sema.zirSwitchBlockErrUnion(block, inst),
-            .type_info                    => try sema.zirTypeInfo(block, inst),
-            .size_of                      => try sema.zirSizeOf(block, inst),
-            .bit_size_of                  => try sema.zirBitSizeOf(block, inst),
-            .typeof                       => try sema.zirTypeof(block, inst),
-            .typeof_builtin               => try sema.zirTypeofBuiltin(block, inst),
-            .typeof_log2_int_type         => try sema.zirTypeofLog2IntType(block, inst),
-            .xor                          => try sema.zirBitwise(block, inst, .xor),
-            .struct_init_empty            => try sema.zirStructInitEmpty(block, inst),
-            .struct_init_empty_result     => try sema.zirStructInitEmptyResult(block, inst, false),
-            .struct_init_empty_ref_result => try sema.zirStructInitEmptyResult(block, inst, true),
-            .struct_init_anon             => try sema.zirStructInitAnon(block, inst),
-            .struct_init                  => try sema.zirStructInit(block, inst, false),
-            .struct_init_ref              => try sema.zirStructInit(block, inst, true),
-            .struct_init_field_type       => try sema.zirStructInitFieldType(block, inst),
-            .struct_init_field_ptr        => try sema.zirStructInitFieldPtr(block, inst),
-            .array_init_anon              => try sema.zirArrayInitAnon(block, inst),
-            .array_init                   => try sema.zirArrayInit(block, inst, false),
-            .array_init_ref               => try sema.zirArrayInit(block, inst, true),
-            .array_init_elem_type         => try sema.zirArrayInitElemType(block, inst),
-            .array_init_elem_ptr          => try sema.zirArrayInitElemPtr(block, inst),
-            .union_init                   => try sema.zirUnionInit(block, inst),
-            .field_type_ref               => try sema.zirFieldTypeRef(block, inst),
-            .int_from_ptr                 => try sema.zirIntFromPtr(block, inst),
-            .align_of                     => try sema.zirAlignOf(block, inst),
-            .int_from_bool                => try sema.zirIntFromBool(block, inst),
-            .embed_file                   => try sema.zirEmbedFile(block, inst),
-            .error_name                   => try sema.zirErrorName(block, inst),
-            .tag_name                     => try sema.zirTagName(block, inst),
-            .type_name                    => try sema.zirTypeName(block, inst),
-            .frame_type                   => try sema.zirFrameType(block, inst),
-            .int_from_float               => try sema.zirIntFromFloat(block, inst),
-            .float_from_int               => try sema.zirFloatFromInt(block, inst),
-            .ptr_from_int                 => try sema.zirPtrFromInt(block, inst),
-            .float_cast                   => try sema.zirFloatCast(block, inst),
-            .int_cast                     => try sema.zirIntCast(block, inst),
-            .ptr_cast                     => try sema.zirPtrCast(block, inst),
-            .truncate                     => try sema.zirTruncate(block, inst),
-            .has_decl                     => try sema.zirHasDecl(block, inst),
-            .has_field                    => try sema.zirHasField(block, inst),
-            .byte_swap                    => try sema.zirByteSwap(block, inst),
-            .bit_reverse                  => try sema.zirBitReverse(block, inst),
-            .bit_offset_of                => try sema.zirBitOffsetOf(block, inst),
-            .offset_of                    => try sema.zirOffsetOf(block, inst),
-            .splat                        => try sema.zirSplat(block, inst),
-            .reduce                       => try sema.zirReduce(block, inst),
-            .shuffle                      => try sema.zirShuffle(block, inst),
-            .atomic_load                  => try sema.zirAtomicLoad(block, inst),
-            .atomic_rmw                   => try sema.zirAtomicRmw(block, inst),
-            .mul_add                      => try sema.zirMulAdd(block, inst),
-            .builtin_call                 => try sema.zirBuiltinCall(block, inst),
-            .@"resume"                    => try sema.zirResume(block, inst),
-            .for_len                      => try sema.zirForLen(block, inst),
-            .validate_array_init_ref_ty   => try sema.zirValidateArrayInitRefTy(block, inst),
-            .opt_eu_base_ptr_init         => try sema.zirOptEuBasePtrInit(block, inst),
-            .coerce_ptr_elem_ty           => try sema.zirCoercePtrElemTy(block, inst),
+            .alloc                        => try sema.girAlloc(block, inst),
+            .alloc_inferred               => try sema.girAllocInferred(block, true),
+            .alloc_inferred_mut           => try sema.girAllocInferred(block, false),
+            .alloc_inferred_comptime      => try sema.girAllocInferredComptime(true),
+            .alloc_inferred_comptime_mut  => try sema.girAllocInferredComptime(false),
+            .resolve_inferred_alloc       => try sema.girResolveInferredAlloc(block, inst),
+            .alloc_mut                    => try sema.girAllocMut(block, inst),
+            .alloc_comptime_mut           => try sema.girAllocComptime(block, inst),
+            .make_ptr_const               => try sema.girMakePtrConst(block, inst),
+            .anyframe_type                => try sema.girAnyframeType(block, inst),
+            .array_cat                    => try sema.girArrayCat(block, inst),
+            .array_type                   => try sema.girArrayType(block, inst),
+            .array_type_sentinel          => try sema.girArrayTypeSentinel(block, inst),
+            .reify_int                    => try sema.girReifyInt(block, inst),
+            .vector_type                  => try sema.girVectorType(block, inst),
+            .as_node                      => try sema.girAsNode(block, inst),
+            .as_shift_operand             => try sema.girAsShiftOperand(block, inst),
+            .bit_and                      => try sema.girBitwise(block, inst, .bit_and),
+            .bit_not                      => try sema.girBitNot(block, inst),
+            .bit_or                       => try sema.girBitwise(block, inst, .bit_or),
+            .bitcast                      => try sema.girBitcast(block, inst),
+            .suspend_block                => try sema.girSuspendBlock(block, inst),
+            .bool_not                     => try sema.girBoolNot(block, inst),
+            .bool_br_and                  => try sema.girBoolBr(block, inst, false),
+            .bool_br_or                   => try sema.girBoolBr(block, inst, true),
+            .call                         => try sema.girCall(block, inst, .direct),
+            .field_call                   => try sema.girCall(block, inst, .field),
+            .cmp_lt                       => try sema.girCmp(block, inst, .lt),
+            .cmp_lte                      => try sema.girCmp(block, inst, .lte),
+            .cmp_eq                       => try sema.girCmpEq(block, inst, .eq, Air.Inst.Tag.fromCmpOp(.eq, block.float_mode == .optimized)),
+            .cmp_gte                      => try sema.girCmp(block, inst, .gte),
+            .cmp_gt                       => try sema.girCmp(block, inst, .gt),
+            .cmp_neq                      => try sema.girCmpEq(block, inst, .neq, Air.Inst.Tag.fromCmpOp(.neq, block.float_mode == .optimized)),
+            .decl_ref                     => try sema.girDeclRef(block, inst),
+            .decl_val                     => try sema.girDeclVal(block, inst),
+            .load                         => try sema.girLoad(block, inst),
+            .elem_ptr                     => try sema.girElemPtr(block, inst),
+            .elem_ptr_node                => try sema.girElemPtrNode(block, inst),
+            .elem_val                     => try sema.girElemVal(block, inst),
+            .elem_ptr_load                => try sema.girElemPtrLoad(block, inst),
+            .elem_val_imm                 => try sema.girElemValImm(block, inst),
+            .elem_type                    => try sema.girElemType(block, inst),
+            .indexable_ptr_elem_type      => try sema.girIndexablePtrElemType(block, inst),
+            .splat_op_result_ty           => try sema.girSplatOpResultType(block, inst),
+            .from_backing_int_arg_ty      => try sema.girFromBackingIntArgTy(block, inst),
+            .enum_literal                 => try sema.girEnumLiteral(block, inst),
+            .decl_literal                 => try sema.girDeclLiteral(block, inst, true),
+            .decl_literal_no_coerce       => try sema.girDeclLiteral(block, inst, false),
+            .int_from_enum                => try sema.girIntFromEnum(block, inst),
+            .enum_from_int                => try sema.girEnumFromInt(block, inst),
+            .backing_int                  => try sema.girBackingInt(block, inst),
+            .from_backing_int             => try sema.girFromBackingInt(block, inst),
+            .err_union_code               => try sema.girErrUnionCode(block, inst),
+            .err_union_code_ptr           => try sema.girErrUnionCodePtr(block, inst),
+            .err_union_payload_unsafe     => try sema.girErrUnionPayload(block, inst),
+            .err_union_payload_unsafe_ptr => try sema.girErrUnionPayloadPtr(block, inst),
+            .error_union_type             => try sema.girErrorUnionType(block, inst),
+            .error_value                  => try sema.girErrorValue(block, inst),
+            .field_ptr                    => try sema.girFieldPtr(block, inst),
+            .field_ptr_named              => try sema.girFieldPtrNamed(block, inst),
+            .field_ptr_load               => try sema.girFieldPtrLoad(block, inst),
+            .field_ptr_named_load         => try sema.girFieldPtrNamedLoad(block, inst),
+            .func                         => try sema.girFunc(block, inst, false),
+            .func_inferred                => try sema.girFunc(block, inst, true),
+            .func_fancy                   => try sema.girFuncFancy(block, inst),
+            .import                       => try sema.girImport(block, inst),
+            .indexable_ptr_len            => try sema.girIndexablePtrLen(block, inst),
+            .int                          => try sema.girInt(block, inst),
+            .int_big                      => try sema.girIntBig(block, inst),
+            .float                        => try sema.girFloat(block, inst),
+            .float128                     => try sema.girFloat128(block, inst),
+            .int_type                     => try sema.girIntType(inst),
+            .is_non_err                   => try sema.girIsNonErr(block, inst),
+            .is_non_err_ptr               => try sema.girIsNonErrPtr(block, inst),
+            .ret_is_non_err               => try sema.girRetIsNonErr(block, inst),
+            .is_non_null                  => try sema.girIsNonNull(block, inst),
+            .is_non_null_ptr              => try sema.girIsNonNullPtr(block, inst),
+            .merge_error_sets             => try sema.girMergeErrorSets(block, inst),
+            .negate                       => try sema.girNegate(block, inst),
+            .negate_wrap                  => try sema.girNegateWrap(block, inst),
+            .optional_payload_safe        => try sema.girOptionalPayload(block, inst, true),
+            .optional_payload_safe_ptr    => try sema.girOptionalPayloadPtr(block, inst, true),
+            .optional_payload_unsafe      => try sema.girOptionalPayload(block, inst, false),
+            .optional_payload_unsafe_ptr  => try sema.girOptionalPayloadPtr(block, inst, false),
+            .optional_type                => try sema.girOptionalType(block, inst),
+            .ptr_type                     => try sema.girPtrType(block, inst),
+            .ref                          => try sema.girRef(block, inst),
+            .deref                        => try sema.girDeref(block, inst),
+            .ref_deref                    => try sema.girRefDeref(block, inst),
+            .shr                          => try sema.girShr(block, inst, false),
+            .shr_exact                    => try sema.girShr(block, inst, true),
+            .slice_end                    => try sema.girSliceEnd(block, inst),
+            .slice_sentinel               => try sema.girSliceSentinel(block, inst),
+            .slice_start                  => try sema.girSliceStart(block, inst),
+            .slice_length                 => try sema.girSliceLength(block, inst),
+            .slice_sentinel_ty            => try sema.girSliceSentinelTy(block, inst),
+            .str                          => try sema.girStr(inst),
+            .switch_block                 => try sema.girSwitchBlock(block, inst, false),
+            .switch_block_ref             => try sema.girSwitchBlock(block, inst, true),
+            .switch_block_err_union       => try sema.girSwitchBlockErrUnion(block, inst),
+            .type_info                    => try sema.girTypeInfo(block, inst),
+            .size_of                      => try sema.girSizeOf(block, inst),
+            .bit_size_of                  => try sema.girBitSizeOf(block, inst),
+            .typeof                       => try sema.girTypeof(block, inst),
+            .typeof_builtin               => try sema.girTypeofBuiltin(block, inst),
+            .typeof_log2_int_type         => try sema.girTypeofLog2IntType(block, inst),
+            .xor                          => try sema.girBitwise(block, inst, .xor),
+            .struct_init_empty            => try sema.girStructInitEmpty(block, inst),
+            .struct_init_empty_result     => try sema.girStructInitEmptyResult(block, inst, false),
+            .struct_init_empty_ref_result => try sema.girStructInitEmptyResult(block, inst, true),
+            .struct_init_anon             => try sema.girStructInitAnon(block, inst),
+            .struct_init                  => try sema.girStructInit(block, inst, false),
+            .struct_init_ref              => try sema.girStructInit(block, inst, true),
+            .struct_init_field_type       => try sema.girStructInitFieldType(block, inst),
+            .struct_init_field_ptr        => try sema.girStructInitFieldPtr(block, inst),
+            .array_init_anon              => try sema.girArrayInitAnon(block, inst),
+            .array_init                   => try sema.girArrayInit(block, inst, false),
+            .array_init_ref               => try sema.girArrayInit(block, inst, true),
+            .array_init_elem_type         => try sema.girArrayInitElemType(block, inst),
+            .array_init_elem_ptr          => try sema.girArrayInitElemPtr(block, inst),
+            .union_init                   => try sema.girUnionInit(block, inst),
+            .field_type_ref               => try sema.girFieldTypeRef(block, inst),
+            .int_from_ptr                 => try sema.girIntFromPtr(block, inst),
+            .align_of                     => try sema.girAlignOf(block, inst),
+            .int_from_bool                => try sema.girIntFromBool(block, inst),
+            .embed_file                   => try sema.girEmbedFile(block, inst),
+            .error_name                   => try sema.girErrorName(block, inst),
+            .tag_name                     => try sema.girTagName(block, inst),
+            .type_name                    => try sema.girTypeName(block, inst),
+            .frame_type                   => try sema.girFrameType(block, inst),
+            .int_from_float               => try sema.girIntFromFloat(block, inst),
+            .float_from_int               => try sema.girFloatFromInt(block, inst),
+            .ptr_from_int                 => try sema.girPtrFromInt(block, inst),
+            .float_cast                   => try sema.girFloatCast(block, inst),
+            .int_cast                     => try sema.girIntCast(block, inst),
+            .ptr_cast                     => try sema.girPtrCast(block, inst),
+            .truncate                     => try sema.girTruncate(block, inst),
+            .has_decl                     => try sema.girHasDecl(block, inst),
+            .has_field                    => try sema.girHasField(block, inst),
+            .byte_swap                    => try sema.girByteSwap(block, inst),
+            .bit_reverse                  => try sema.girBitReverse(block, inst),
+            .bit_offset_of                => try sema.girBitOffsetOf(block, inst),
+            .offset_of                    => try sema.girOffsetOf(block, inst),
+            .splat                        => try sema.girSplat(block, inst),
+            .reduce                       => try sema.girReduce(block, inst),
+            .shuffle                      => try sema.girShuffle(block, inst),
+            .atomic_load                  => try sema.girAtomicLoad(block, inst),
+            .atomic_rmw                   => try sema.girAtomicRmw(block, inst),
+            .mul_add                      => try sema.girMulAdd(block, inst),
+            .builtin_call                 => try sema.girBuiltinCall(block, inst),
+            .@"resume"                    => try sema.girResume(block, inst),
+            .for_len                      => try sema.girForLen(block, inst),
+            .validate_array_init_ref_ty   => try sema.girValidateArrayInitRefTy(block, inst),
+            .opt_eu_base_ptr_init         => try sema.girOptEuBasePtrInit(block, inst),
+            .coerce_ptr_elem_ty           => try sema.girCoercePtrElemTy(block, inst),
 
-            .clz       => try sema.zirBitCount(block, inst, .clz,      Value.clz),
-            .ctz       => try sema.zirBitCount(block, inst, .ctz,      Value.ctz),
-            .pop_count => try sema.zirBitCount(block, inst, .popcount, Value.popCount),
-            .abs       => try sema.zirAbs(block, inst),
+            .clz       => try sema.girBitCount(block, inst, .clz,      Value.clz),
+            .ctz       => try sema.girBitCount(block, inst, .ctz,      Value.ctz),
+            .pop_count => try sema.girBitCount(block, inst, .popcount, Value.popCount),
+            .abs       => try sema.girAbs(block, inst),
 
-            .sqrt  => try sema.zirUnaryMath(block, inst, .sqrt, Value.sqrt),
-            .sin   => try sema.zirUnaryMath(block, inst, .sin, Value.sin),
-            .cos   => try sema.zirUnaryMath(block, inst, .cos, Value.cos),
-            .tan   => try sema.zirUnaryMath(block, inst, .tan, Value.tan),
-            .exp   => try sema.zirUnaryMath(block, inst, .exp, Value.exp),
-            .exp2  => try sema.zirUnaryMath(block, inst, .exp2, Value.exp2),
-            .log   => try sema.zirUnaryMath(block, inst, .log, Value.log),
-            .log2  => try sema.zirUnaryMath(block, inst, .log2, Value.log2),
-            .log10 => try sema.zirUnaryMath(block, inst, .log10, Value.log10),
-            .floor => try sema.zirUnaryMath(block, inst, .floor, Value.floor),
-            .ceil  => try sema.zirUnaryMath(block, inst, .ceil, Value.ceil),
-            .round => try sema.zirUnaryMath(block, inst, .round, Value.round),
-            .trunc => try sema.zirUnaryMath(block, inst, .trunc_float, Value.trunc),
+            .sqrt  => try sema.girUnaryMath(block, inst, .sqrt, Value.sqrt),
+            .sin   => try sema.girUnaryMath(block, inst, .sin, Value.sin),
+            .cos   => try sema.girUnaryMath(block, inst, .cos, Value.cos),
+            .tan   => try sema.girUnaryMath(block, inst, .tan, Value.tan),
+            .exp   => try sema.girUnaryMath(block, inst, .exp, Value.exp),
+            .exp2  => try sema.girUnaryMath(block, inst, .exp2, Value.exp2),
+            .log   => try sema.girUnaryMath(block, inst, .log, Value.log),
+            .log2  => try sema.girUnaryMath(block, inst, .log2, Value.log2),
+            .log10 => try sema.girUnaryMath(block, inst, .log10, Value.log10),
+            .floor => try sema.girUnaryMath(block, inst, .floor, Value.floor),
+            .ceil  => try sema.girUnaryMath(block, inst, .ceil, Value.ceil),
+            .round => try sema.girUnaryMath(block, inst, .round, Value.round),
+            .trunc => try sema.girUnaryMath(block, inst, .trunc_float, Value.trunc),
 
-            .error_set_decl => try sema.zirErrorSetDecl(inst),
+            .error_set_decl => try sema.girErrorSetDecl(inst),
 
-            .add        => try sema.zirArithmetic(block, inst, .add,        true),
-            .addwrap    => try sema.zirArithmetic(block, inst, .addwrap,    true),
-            .add_sat    => try sema.zirArithmetic(block, inst, .add_sat,    true),
-            .add_unsafe => try sema.zirArithmetic(block, inst, .add_unsafe, false),
-            .mul        => try sema.zirArithmetic(block, inst, .mul,        true),
-            .mulwrap    => try sema.zirArithmetic(block, inst, .mulwrap,    true),
-            .mul_sat    => try sema.zirArithmetic(block, inst, .mul_sat,    true),
-            .sub        => try sema.zirArithmetic(block, inst, .sub,        true),
-            .subwrap    => try sema.zirArithmetic(block, inst, .subwrap,    true),
-            .sub_sat    => try sema.zirArithmetic(block, inst, .sub_sat,    true),
+            .add        => try sema.girArithmetic(block, inst, .add,        true),
+            .addwrap    => try sema.girArithmetic(block, inst, .addwrap,    true),
+            .add_sat    => try sema.girArithmetic(block, inst, .add_sat,    true),
+            .add_unsafe => try sema.girArithmetic(block, inst, .add_unsafe, false),
+            .mul        => try sema.girArithmetic(block, inst, .mul,        true),
+            .mulwrap    => try sema.girArithmetic(block, inst, .mulwrap,    true),
+            .mul_sat    => try sema.girArithmetic(block, inst, .mul_sat,    true),
+            .sub        => try sema.girArithmetic(block, inst, .sub,        true),
+            .subwrap    => try sema.girArithmetic(block, inst, .subwrap,    true),
+            .sub_sat    => try sema.girArithmetic(block, inst, .sub_sat,    true),
 
-            .div       => try sema.zirDiv(block, inst),
-            .div_exact => try sema.zirDivExact(block, inst),
-            .div_floor => try sema.zirDivFloor(block, inst),
-            .div_ceil  => try sema.zirDivCeil(block, inst),
-            .div_trunc => try sema.zirDivTrunc(block, inst),
+            .div       => try sema.girDiv(block, inst),
+            .div_exact => try sema.girDivExact(block, inst),
+            .div_floor => try sema.girDivFloor(block, inst),
+            .div_ceil  => try sema.girDivCeil(block, inst),
+            .div_trunc => try sema.girDivTrunc(block, inst),
 
-            .mod_rem => try sema.zirModRem(block, inst),
-            .mod     => try sema.zirMod(block, inst),
-            .rem     => try sema.zirRem(block, inst),
+            .mod_rem => try sema.girModRem(block, inst),
+            .mod     => try sema.girMod(block, inst),
+            .rem     => try sema.girRem(block, inst),
 
-            .max => try sema.zirMinMax(block, inst, .max),
-            .min => try sema.zirMinMax(block, inst, .min),
+            .max => try sema.girMinMax(block, inst, .max),
+            .min => try sema.girMinMax(block, inst, .min),
 
-            .shl       => try sema.zirShl(block, inst, .shl),
-            .shl_exact => try sema.zirShl(block, inst, .shl_exact),
-            .shl_sat   => try sema.zirShl(block, inst, .shl_sat),
+            .shl       => try sema.girShl(block, inst, .shl),
+            .shl_exact => try sema.girShl(block, inst, .shl_exact),
+            .shl_sat   => try sema.girShl(block, inst, .shl_sat),
 
-            .ret_ptr  => try sema.zirRetPtr(block, inst),
+            .ret_ptr  => try sema.girRetPtr(block, inst),
             .ret_type => Air.internedToRef(sema.fn_ret_ty.toIntern()),
 
             // Instructions that we know to *always* be noreturn based solely on their tag.
             // These functions match the return type of analyzeBody so that we can
             // tail call them here.
-            .compile_error  => break try sema.zirCompileError(block, inst),
-            .ret_implicit   => break try sema.zirRetImplicit(block, inst),
-            .ret_node       => break try sema.zirRetNode(block, inst),
-            .ret_load       => break try sema.zirRetLoad(block, inst),
-            .ret_err_value  => break try sema.zirRetErrValue(block, inst),
-            .@"unreachable" => break try sema.zirUnreachable(block, inst),
-            .panic          => break try sema.zirPanic(block, inst),
-            .trap           => break try sema.zirTrap(block, inst),
+            .compile_error  => break try sema.girCompileError(block, inst),
+            .ret_implicit   => break try sema.girRetImplicit(block, inst),
+            .ret_node       => break try sema.girRetNode(block, inst),
+            .ret_load       => break try sema.girRetLoad(block, inst),
+            .ret_err_value  => break try sema.girRetErrValue(block, inst),
+            .@"unreachable" => break try sema.girUnreachable(block, inst),
+            .panic          => break try sema.girPanic(block, inst),
+            .trap           => break try sema.girTrap(block, inst),
             // zig fmt: on
 
             // This instruction never exists in an analyzed body. It exists only in the declaration
@@ -1401,119 +1401,119 @@ fn analyzeBodyInner(
                 const extended = datas[@backingInt(inst)].extended;
                 break :ext switch (extended.opcode) {
                     // zig fmt: off
-                    .struct_decl        => try sema.zirStructDecl(        block, inst),
-                    .enum_decl          => try sema.zirEnumDecl(          block, inst),
-                    .union_decl         => try sema.zirUnionDecl(         block, inst),
-                    .opaque_decl        => try sema.zirOpaqueDecl(        block, inst),
-                    .tuple_decl         => try sema.zirTupleDecl(         block, extended),
-                    .this               => try sema.zirThis(              block, extended),
-                    .ret_addr           => try sema.zirRetAddr(           block, extended),
-                    .builtin_src        => try sema.zirBuiltinSrc(        block, extended),
-                    .error_return_trace => try sema.zirErrorReturnTrace(  block),
-                    .frame              => try sema.zirFrame(             block, extended),
-                    .frame_address      => try sema.zirFrameAddress(      block, extended),
-                    .alloc              => try sema.zirAllocExtended(     block, extended),
-                    .builtin_extern     => try sema.zirBuiltinExtern(     block, extended),
-                    .@"asm"             => try sema.zirAsm(               block, extended, false),
-                    .asm_expr           => try sema.zirAsm(               block, extended, true),
-                    .typeof_peer        => try sema.zirTypeofPeer(        block, extended, inst),
-                    .round_op           => try sema.zirRoundCast(         block, extended),
-                    .round_op_ty        => try sema.zirRoundOpType(       block, extended),
-                    .compile_log        => try sema.zirCompileLog(        block, extended),
-                    .min_multi          => try sema.zirMinMaxMulti(       block, extended, .min),
-                    .max_multi          => try sema.zirMinMaxMulti(       block, extended, .max),
-                    .add_with_overflow  => try sema.zirOverflowArithmetic(block, extended, extended.opcode),
-                    .sub_with_overflow  => try sema.zirOverflowArithmetic(block, extended, extended.opcode),
-                    .mul_with_overflow  => try sema.zirOverflowArithmetic(block, extended, extended.opcode),
-                    .shl_with_overflow  => try sema.zirOverflowArithmetic(block, extended, extended.opcode),
-                    .wasm_memory_size   => try sema.zirWasmMemorySize(    block, extended),
-                    .wasm_memory_grow   => try sema.zirWasmMemoryGrow(    block, extended),
-                    .prefetch           => try sema.zirPrefetch(          block, extended),
-                    .error_cast         => try sema.zirErrorCast(         block, extended),
-                    .select             => try sema.zirSelect(            block, extended),
-                    .int_from_error     => try sema.zirIntFromError(      block, extended),
-                    .error_from_int     => try sema.zirErrorFromInt(      block, extended),
-                    .cmpxchg            => try sema.zirCmpxchg(           block, extended),
-                    .c_va_arg           => try sema.zirCVaArg(            block, extended),
-                    .c_va_copy          => try sema.zirCVaCopy(           block, extended),
-                    .c_va_end           => try sema.zirCVaEnd(            block, extended),
-                    .c_va_start         => try sema.zirCVaStart(          block, extended),
-                    .ptr_cast_full      => try sema.zirPtrCastFull(       block, extended),
-                    .ptr_cast_no_dest   => try sema.zirPtrCastNoDest(     block, extended),
-                    .work_item_id       => try sema.zirWorkItem(          block, extended, extended.opcode),
-                    .work_group_size    => try sema.zirWorkItem(          block, extended, extended.opcode),
-                    .work_group_id      => try sema.zirWorkItem(          block, extended, extended.opcode),
-                    .in_comptime        => try sema.zirInComptime(        block),
-                    .closure_get        => try sema.zirClosureGet(        block, extended),
+                    .struct_decl        => try sema.girStructDecl(        block, inst),
+                    .enum_decl          => try sema.girEnumDecl(          block, inst),
+                    .union_decl         => try sema.girUnionDecl(         block, inst),
+                    .opaque_decl        => try sema.girOpaqueDecl(        block, inst),
+                    .tuple_decl         => try sema.girTupleDecl(         block, extended),
+                    .this               => try sema.girThis(              block, extended),
+                    .ret_addr           => try sema.girRetAddr(           block, extended),
+                    .builtin_src        => try sema.girBuiltinSrc(        block, extended),
+                    .error_return_trace => try sema.girErrorReturnTrace(  block),
+                    .frame              => try sema.girFrame(             block, extended),
+                    .frame_address      => try sema.girFrameAddress(      block, extended),
+                    .alloc              => try sema.girAllocExtended(     block, extended),
+                    .builtin_extern     => try sema.girBuiltinExtern(     block, extended),
+                    .@"asm"             => try sema.girAsm(               block, extended, false),
+                    .asm_expr           => try sema.girAsm(               block, extended, true),
+                    .typeof_peer        => try sema.girTypeofPeer(        block, extended, inst),
+                    .round_op           => try sema.girRoundCast(         block, extended),
+                    .round_op_ty        => try sema.girRoundOpType(       block, extended),
+                    .compile_log        => try sema.girCompileLog(        block, extended),
+                    .min_multi          => try sema.girMinMaxMulti(       block, extended, .min),
+                    .max_multi          => try sema.girMinMaxMulti(       block, extended, .max),
+                    .add_with_overflow  => try sema.girOverflowArithmetic(block, extended, extended.opcode),
+                    .sub_with_overflow  => try sema.girOverflowArithmetic(block, extended, extended.opcode),
+                    .mul_with_overflow  => try sema.girOverflowArithmetic(block, extended, extended.opcode),
+                    .shl_with_overflow  => try sema.girOverflowArithmetic(block, extended, extended.opcode),
+                    .wasm_memory_size   => try sema.girWasmMemorySize(    block, extended),
+                    .wasm_memory_grow   => try sema.girWasmMemoryGrow(    block, extended),
+                    .prefetch           => try sema.girPrefetch(          block, extended),
+                    .error_cast         => try sema.girErrorCast(         block, extended),
+                    .select             => try sema.girSelect(            block, extended),
+                    .int_from_error     => try sema.girIntFromError(      block, extended),
+                    .error_from_int     => try sema.girErrorFromInt(      block, extended),
+                    .cmpxchg            => try sema.girCmpxchg(           block, extended),
+                    .c_va_arg           => try sema.girCVaArg(            block, extended),
+                    .c_va_copy          => try sema.girCVaCopy(           block, extended),
+                    .c_va_end           => try sema.girCVaEnd(            block, extended),
+                    .c_va_start         => try sema.girCVaStart(          block, extended),
+                    .ptr_cast_full      => try sema.girPtrCastFull(       block, extended),
+                    .ptr_cast_no_dest   => try sema.girPtrCastNoDest(     block, extended),
+                    .work_item_id       => try sema.girWorkItem(          block, extended, extended.opcode),
+                    .work_group_size    => try sema.girWorkItem(          block, extended, extended.opcode),
+                    .work_group_id      => try sema.girWorkItem(          block, extended, extended.opcode),
+                    .in_comptime        => try sema.girInComptime(        block),
+                    .closure_get        => try sema.girClosureGet(        block, extended),
 
-                    .reify_slice_arg_ty        => try sema.zirReifySliceArgTy(      block, extended),
-                    .reify_enum_value_slice_ty => try sema.zirReifyEnumValueSliceTy(block, extended),
-                    .reify_pointer_sentinel_ty => try sema.zirReifyPointerSentinelTy(block, extended),
-                    .reify_tuple               => try sema.zirReifyTuple(           block, extended),
-                    .reify_pointer             => try sema.zirReifyPointer(         block, extended),
-                    .reify_fn                  => try sema.zirReifyFn(              block, extended),
-                    .reify_struct              => try sema.zirReifyStruct(          block, extended, inst),
-                    .reify_union               => try sema.zirReifyUnion(           block, extended, inst),
-                    .reify_enum                => try sema.zirReifyEnum(            block, extended, inst),
-                    .reify_spirv_type          => try sema.zirReifySpirvType(       block, extended, inst),
+                    .reify_slice_arg_ty        => try sema.girReifySliceArgTy(      block, extended),
+                    .reify_enum_value_slice_ty => try sema.girReifyEnumValueSliceTy(block, extended),
+                    .reify_pointer_sentinel_ty => try sema.girReifyPointerSentinelTy(block, extended),
+                    .reify_tuple               => try sema.girReifyTuple(           block, extended),
+                    .reify_pointer             => try sema.girReifyPointer(         block, extended),
+                    .reify_fn                  => try sema.girReifyFn(              block, extended),
+                    .reify_struct              => try sema.girReifyStruct(          block, extended, inst),
+                    .reify_union               => try sema.girReifyUnion(           block, extended, inst),
+                    .reify_enum                => try sema.girReifyEnum(            block, extended, inst),
+                    .reify_spirv_type          => try sema.girReifySpirvType(       block, extended, inst),
                     // zig fmt: on
 
                     .set_float_mode => {
-                        try sema.zirSetFloatMode(block, extended);
+                        try sema.girSetFloatMode(block, extended);
                         i += 1;
                         continue;
                     },
                     .breakpoint => {
-                        try sema.zirBreakpoint(block, extended);
+                        try sema.girBreakpoint(block, extended);
                         i += 1;
                         continue;
                     },
                     .disable_instrumentation => {
-                        try sema.zirDisableInstrumentation();
+                        try sema.girDisableInstrumentation();
                         i += 1;
                         continue;
                     },
                     .disable_intrinsics => {
-                        try sema.zirDisableIntrinsics();
+                        try sema.girDisableIntrinsics();
                         i += 1;
                         continue;
                     },
                     .restore_err_ret_index => {
-                        try sema.zirRestoreErrRetIndex(block, extended);
+                        try sema.girRestoreErrRetIndex(block, extended);
                         i += 1;
                         continue;
                     },
                     .branch_hint => {
-                        try sema.zirBranchHint(block, extended);
+                        try sema.girBranchHint(block, extended);
                         i += 1;
                         continue;
                     },
                     .value_placeholder => unreachable, // never appears in a body
-                    .field_parent_ptr => try sema.zirFieldParentPtr(block, extended),
-                    .std_lang_value => try sema.zirStdLangValue(block, extended),
-                    .inplace_arith_result_ty => try sema.zirInplaceArithResultTy(extended),
+                    .field_parent_ptr => try sema.girFieldParentPtr(block, extended),
+                    .std_lang_value => try sema.girStdLangValue(block, extended),
+                    .inplace_arith_result_ty => try sema.girInplaceArithResultTy(extended),
                     .dbg_empty_stmt => {
-                        try sema.zirDbgEmptyStmt(block, inst);
+                        try sema.girDbgEmptyStmt(block, inst);
                         i += 1;
                         continue;
                     },
                     .astgen_error => return sema.failTransitive(.astgen_error),
-                    .float_op_result_ty => try sema.zirFloatOpResultType(block, extended),
-                    .gig_unique_type => try sema.zirGigQualifierType(block, extended, .unique),
-                    .gig_frozen_type => try sema.zirGigQualifierType(block, extended, .frozen),
-                    .gig_move => try sema.zirGigMove(block, extended),
-                    .gig_freeze => try sema.zirGigFreeze(block, extended),
-                    .gig_unique_update => try sema.zirGigUniqueUpdate(block, extended),
-                    .gig_unsafe_block => try sema.zirGigUnsafeBlock(block, inst, extended),
-                    .gig_region_begin => try sema.zirGigRegionBegin(block, extended),
-                    .gig_region_end => try sema.zirGigRegionEnd(block, extended),
-                    .gig_scope_begin => try sema.zirGigScopeBegin(block, extended),
-                    .gig_scope_end => try sema.zirGigScopeEnd(block, extended),
-                    .gig_scope_cancel => try sema.zirGigScopeCancel(block, extended),
-                    .gig_spawn => try sema.zirGigSpawn(block, extended),
-                    .gig_join => try sema.zirGigJoin(block, extended),
-                    .gig_undef => try sema.zirGigUndef(block, extended),
-                    .gig_drop => try sema.zirGigDrop(block, extended),
+                    .float_op_result_ty => try sema.girFloatOpResultType(block, extended),
+                    .gig_unique_type => try sema.girGigQualifierType(block, extended, .unique),
+                    .gig_frozen_type => try sema.girGigQualifierType(block, extended, .frozen),
+                    .gig_move => try sema.girGigMove(block, extended),
+                    .gig_freeze => try sema.girGigFreeze(block, extended),
+                    .gig_unique_update => try sema.girGigUniqueUpdate(block, extended),
+                    .gig_unsafe_block => try sema.girGigUnsafeBlock(block, inst, extended),
+                    .gig_region_begin => try sema.girGigRegionBegin(block, extended),
+                    .gig_region_end => try sema.girGigRegionEnd(block, extended),
+                    .gig_scope_begin => try sema.girGigScopeBegin(block, extended),
+                    .gig_scope_end => try sema.girGigScopeEnd(block, extended),
+                    .gig_scope_cancel => try sema.girGigScopeCancel(block, extended),
+                    .gig_spawn => try sema.girGigSpawn(block, extended),
+                    .gig_join => try sema.girGigJoin(block, extended),
+                    .gig_undef => try sema.girGigUndef(block, extended),
+                    .gig_drop => try sema.girGigDrop(block, extended),
                     .gig_tail_drops => blk: {
                         sema.gig_in_tail_drops = extended.small == 1;
                         break :blk .void_value;
@@ -1527,142 +1527,142 @@ fn analyzeBodyInner(
             // We also know that they cannot be referenced later, so we avoid
             // putting them into the map.
             .dbg_stmt => {
-                try sema.zirDbgStmt(block, inst);
+                try sema.girDbgStmt(block, inst);
                 i += 1;
                 continue;
             },
             .dbg_var_ptr => {
-                try sema.zirDbgVar(block, inst, .dbg_var_ptr);
+                try sema.girDbgVar(block, inst, .dbg_var_ptr);
                 i += 1;
                 continue;
             },
             .dbg_var_val => {
-                try sema.zirDbgVar(block, inst, .dbg_var_val);
+                try sema.girDbgVar(block, inst, .dbg_var_val);
                 i += 1;
                 continue;
             },
             .ensure_err_union_payload_void => {
-                try sema.zirEnsureErrUnionPayloadVoid(block, inst);
+                try sema.girEnsureErrUnionPayloadVoid(block, inst);
                 i += 1;
                 continue;
             },
             .ensure_result_non_error => {
-                try sema.zirEnsureResultNonError(block, inst);
+                try sema.girEnsureResultNonError(block, inst);
                 i += 1;
                 continue;
             },
             .ensure_result_used => {
-                try sema.zirEnsureResultUsed(block, inst);
+                try sema.girEnsureResultUsed(block, inst);
                 i += 1;
                 continue;
             },
             .set_eval_branch_quota => {
-                try sema.zirSetEvalBranchQuota(block, inst);
+                try sema.girSetEvalBranchQuota(block, inst);
                 i += 1;
                 continue;
             },
             .atomic_store => {
-                try sema.zirAtomicStore(block, inst);
+                try sema.girAtomicStore(block, inst);
                 i += 1;
                 continue;
             },
             .store_node => {
-                try sema.zirStoreNode(block, inst);
+                try sema.girStoreNode(block, inst);
                 i += 1;
                 continue;
             },
             .store_to_inferred_ptr => {
-                try sema.zirStoreToInferredPtr(block, inst);
+                try sema.girStoreToInferredPtr(block, inst);
                 i += 1;
                 continue;
             },
             .validate_struct_init_ty => {
-                try sema.zirValidateStructInitTy(block, inst, false);
+                try sema.girValidateStructInitTy(block, inst, false);
                 i += 1;
                 continue;
             },
             .validate_struct_init_result_ty => {
-                try sema.zirValidateStructInitTy(block, inst, true);
+                try sema.girValidateStructInitTy(block, inst, true);
                 i += 1;
                 continue;
             },
             .validate_array_init_ty => {
-                try sema.zirValidateArrayInitTy(block, inst, false);
+                try sema.girValidateArrayInitTy(block, inst, false);
                 i += 1;
                 continue;
             },
             .validate_array_init_result_ty => {
-                try sema.zirValidateArrayInitTy(block, inst, true);
+                try sema.girValidateArrayInitTy(block, inst, true);
                 i += 1;
                 continue;
             },
             .validate_ptr_struct_init => {
-                try sema.zirValidatePtrStructInit(block, inst);
+                try sema.girValidatePtrStructInit(block, inst);
                 i += 1;
                 continue;
             },
             .validate_ptr_array_init => {
-                try sema.zirValidatePtrArrayInit(block, inst);
+                try sema.girValidatePtrArrayInit(block, inst);
                 i += 1;
                 continue;
             },
             .validate_destructure => {
-                try sema.zirValidateDestructure(block, inst);
+                try sema.girValidateDestructure(block, inst);
                 i += 1;
                 continue;
             },
             .validate_ref_ty => {
-                try sema.zirValidateRefTy(block, inst);
+                try sema.girValidateRefTy(block, inst);
                 i += 1;
                 continue;
             },
             .validate_const => {
-                try sema.zirValidateConst(block, inst);
+                try sema.girValidateConst(block, inst);
                 i += 1;
                 continue;
             },
             .@"export" => {
-                try sema.zirExport(block, inst);
+                try sema.girExport(block, inst);
                 i += 1;
                 continue;
             },
             .set_runtime_safety => {
-                try sema.zirSetRuntimeSafety(block, inst);
+                try sema.girSetRuntimeSafety(block, inst);
                 i += 1;
                 continue;
             },
             .param => {
-                try sema.zirParam(block, inst, false);
+                try sema.girParam(block, inst, false);
                 i += 1;
                 continue;
             },
             .param_comptime => {
-                try sema.zirParam(block, inst, true);
+                try sema.girParam(block, inst, true);
                 i += 1;
                 continue;
             },
             .param_anytype => {
-                try sema.zirParamAnytype(block, inst, false);
+                try sema.girParamAnytype(block, inst, false);
                 i += 1;
                 continue;
             },
             .param_anytype_comptime => {
-                try sema.zirParamAnytype(block, inst, true);
+                try sema.girParamAnytype(block, inst, true);
                 i += 1;
                 continue;
             },
             .memcpy => {
-                try sema.zirMemcpy(block, inst, .memcpy, true);
+                try sema.girMemcpy(block, inst, .memcpy, true);
                 i += 1;
                 continue;
             },
             .memmove => {
-                try sema.zirMemcpy(block, inst, .memmove, false);
+                try sema.girMemcpy(block, inst, .memmove, false);
                 i += 1;
                 continue;
             },
             .memset => {
-                try sema.zirMemset(block, inst);
+                try sema.girMemset(block, inst);
                 i += 1;
                 continue;
             },
@@ -1695,7 +1695,7 @@ fn analyzeBodyInner(
                 continue;
             },
             .save_err_ret_index => {
-                try sema.zirSaveErrRetIndex(block, inst);
+                try sema.girSaveErrRetIndex(block, inst);
                 i += 1;
                 continue;
             },
@@ -1718,7 +1718,7 @@ fn analyzeBodyInner(
                     sema.comptime_break_inst = inst;
                     return error.ComptimeBreak;
                 } else {
-                    try sema.zirBreak(block, inst);
+                    try sema.girBreak(block, inst);
                     break;
                 }
             },
@@ -1734,10 +1734,10 @@ fn analyzeBodyInner(
                     i = 0;
                     continue;
                 } else {
-                    // We are definitely called by `zirLoop`, which will treat the
+                    // We are definitely called by `girLoop`, which will treat the
                     // fact that this body does not terminate `noreturn` as an
                     // implicit repeat.
-                    // TODO: since AIR has `repeat` now, we could change ZIR to generate
+                    // TODO: since AIR has `repeat` now, we could change GIR to generate
                     // more optimal code utilizing `repeat` instructions across blocks!
                     break;
                 }
@@ -1753,22 +1753,22 @@ fn analyzeBodyInner(
                 sema.comptime_break_inst = inst;
                 return error.ComptimeBreak;
             } else {
-                try sema.zirSwitchContinue(block, inst);
+                try sema.girSwitchContinue(block, inst);
                 break;
             },
 
             .loop => if (block.isComptime()) {
                 continue :inst .block_inline;
-            } else try sema.zirLoop(block, inst),
+            } else try sema.girLoop(block, inst),
 
             .block => if (block.isComptime()) {
                 continue :inst .block_inline;
-            } else try sema.zirBlock(block, inst),
+            } else try sema.girBlock(block, inst),
 
             .block_comptime => {
                 const pl_node = datas[@backingInt(inst)].pl_node;
                 const src = block.nodeOffset(pl_node.src_node);
-                const extra = sema.code.extraData(Zir.Inst.BlockComptime, pl_node.payload_index);
+                const extra = sema.code.extraData(Gir.Inst.BlockComptime, pl_node.payload_index);
                 const block_body = sema.code.bodySlice(extra.end, extra.data.body_len);
 
                 var child_block = block.makeSubBlock();
@@ -1777,7 +1777,7 @@ fn analyzeBodyInner(
                 // We won't have any merges, but we must ensure this block is properly labeled for
                 // any `.restore_err_ret_index_*` instructions.
                 var label: Block.Label = .{
-                    .zir_block = inst,
+                    .gir_block = inst,
                     .merges = undefined,
                 };
                 child_block.label = &label;
@@ -1805,12 +1805,12 @@ fn analyzeBodyInner(
                 // a block, so we remember the block index here just in case.
                 const block_index = block.instructions.items.len;
                 const inst_data = datas[@backingInt(inst)].pl_node;
-                const extra = sema.code.extraData(Zir.Inst.Block, inst_data.payload_index);
+                const extra = sema.code.extraData(Gir.Inst.Block, inst_data.payload_index);
                 const inline_body = sema.code.bodySlice(extra.end, extra.data.body_len);
 
                 const BreakResult = struct {
-                    block_inst: Zir.Inst.Index,
-                    operand: Zir.Inst.Ref,
+                    block_inst: Gir.Inst.Index,
+                    operand: Gir.Inst.Ref,
                 };
 
                 const opt_break_data: ?BreakResult, const need_debug_scope = b: {
@@ -1830,7 +1830,7 @@ fn analyzeBodyInner(
                         inst).toOptional();
 
                     var label: Block.Label = .{
-                        .zir_block = inst,
+                        .gir_block = inst,
                         .merges = undefined,
                     };
                     child_block.label = &label;
@@ -1845,7 +1845,7 @@ fn analyzeBodyInner(
                         error.ComptimeBreak => brk_res: {
                             const break_inst = sema.comptime_break_inst;
                             const break_data = sema.code.instructions.items(.data)[@backingInt(break_inst)].@"break";
-                            const break_extra = sema.code.extraData(Zir.Inst.Break, break_data.payload_index).data;
+                            const break_extra = sema.code.extraData(Gir.Inst.Break, break_data.payload_index).data;
                             break :brk_res .{
                                 .block_inst = break_extra.block_inst,
                                 .operand = break_data.operand,
@@ -1908,13 +1908,13 @@ fn analyzeBodyInner(
             .condbr => if (block.isComptime()) {
                 continue :inst .condbr_inline;
             } else {
-                try sema.zirCondbr(block, inst);
+                try sema.girCondbr(block, inst);
                 break;
             },
             .condbr_inline => {
                 const inst_data = datas[@backingInt(inst)].pl_node;
                 const cond_src = block.src(.{ .node_offset_if_cond = inst_data.src_node });
-                const extra = sema.code.extraData(Zir.Inst.CondBr, inst_data.payload_index);
+                const extra = sema.code.extraData(Gir.Inst.CondBr, inst_data.payload_index);
                 const then_body = sema.code.bodySlice(extra.end, extra.data.then_body_len);
                 const else_body = sema.code.bodySlice(
                     extra.end + then_body.len,
@@ -1940,11 +1940,11 @@ fn analyzeBodyInner(
                 break :inst result;
             },
             .@"try" => blk: {
-                if (!block.isComptime()) break :blk try sema.zirTry(block, inst);
+                if (!block.isComptime()) break :blk try sema.girTry(block, inst);
                 const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
                 const src = block.nodeOffset(inst_data.src_node);
                 const operand_src = block.src(.{ .node_offset_try_operand = inst_data.src_node });
-                const extra = sema.code.extraData(Zir.Inst.Try, inst_data.payload_index);
+                const extra = sema.code.extraData(Gir.Inst.Try, inst_data.payload_index);
                 const inline_body = sema.code.bodySlice(extra.end, extra.data.body_len);
                 const err_union = sema.resolveInst(extra.data.operand);
                 const err_union_ty = sema.typeOf(err_union);
@@ -1966,11 +1966,11 @@ fn analyzeBodyInner(
                 break :blk result;
             },
             .try_ptr => blk: {
-                if (!block.isComptime()) break :blk try sema.zirTryPtr(block, inst);
+                if (!block.isComptime()) break :blk try sema.girTryPtr(block, inst);
                 const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
                 const src = block.nodeOffset(inst_data.src_node);
                 const operand_src = block.src(.{ .node_offset_try_operand = inst_data.src_node });
-                const extra = sema.code.extraData(Zir.Inst.Try, inst_data.payload_index);
+                const extra = sema.code.extraData(Gir.Inst.Try, inst_data.payload_index);
                 const inline_body = sema.code.bodySlice(extra.end, extra.data.body_len);
                 const operand = sema.resolveInst(extra.data.operand);
                 const err_union = try sema.analyzeLoad(block, src, operand, operand_src);
@@ -2026,32 +2026,32 @@ fn analyzeBodyInner(
     }
 }
 
-fn resolveInstAllowNone(sema: *Sema, zir_ref: Zir.Inst.Ref) Air.Inst.Ref {
-    if (zir_ref == .none) {
+fn resolveInstAllowNone(sema: *Sema, gir_ref: Gir.Inst.Ref) Air.Inst.Ref {
+    if (gir_ref == .none) {
         return .none;
     } else {
-        return resolveInst(sema, zir_ref);
+        return resolveInst(sema, gir_ref);
     }
 }
 
-fn resolveInst(sema: *Sema, zir_ref: Zir.Inst.Ref) Air.Inst.Ref {
-    assert(zir_ref != .none);
-    if (zir_ref.toIndex()) |i| {
+fn resolveInst(sema: *Sema, gir_ref: Gir.Inst.Ref) Air.Inst.Ref {
+    assert(gir_ref != .none);
+    if (gir_ref.toIndex()) |i| {
         return sema.inst_map.get(i).?;
     }
     // First section of indexes correspond to a set number of constant values.
-    // We intentionally map the same indexes to the same values between ZIR and AIR.
-    return @fromBackingInt(@intCast(@backingInt(zir_ref)));
+    // We intentionally map the same indexes to the same values between GIR and AIR.
+    return @fromBackingInt(@intCast(@backingInt(gir_ref)));
 }
 
 fn resolveConstBool(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
     reason: ComptimeReason,
 ) !bool {
-    const air_inst = sema.resolveInst(zir_ref);
+    const air_inst = sema.resolveInst(gir_ref);
     const wanted_type: Type = .bool;
     const coerced_inst = try sema.coerce(block, wanted_type, air_inst, src);
     const val = try sema.resolveConstDefinedValue(block, src, coerced_inst, reason);
@@ -2062,12 +2062,12 @@ fn resolveConstString(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
     /// `null` may be passed only if `block.isComptime()`. It indicates that the reason for the value
     /// being comptime-resolved is that the block is being comptime-evaluated.
     reason: ?ComptimeReason,
 ) ![]u8 {
-    const air_inst = sema.resolveInst(zir_ref);
+    const air_inst = sema.resolveInst(gir_ref);
     return sema.toConstString(block, src, air_inst, reason);
 }
 
@@ -2091,32 +2091,32 @@ pub fn resolveConstStringIntern(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
     reason: ComptimeReason,
 ) !InternPool.NullTerminatedString {
-    const air_inst = sema.resolveInst(zir_ref);
+    const air_inst = sema.resolveInst(gir_ref);
     const wanted_type: Type = .slice_const_u8;
     const coerced_inst = try sema.coerce(block, wanted_type, air_inst, src);
     const val = try sema.resolveConstDefinedValue(block, src, coerced_inst, reason);
     return sema.sliceToIpString(block, src, val, reason);
 }
 
-fn resolveTypeOrPoison(sema: *Sema, block: *Block, src: LazySrcLoc, zir_ref: Zir.Inst.Ref) !?Type {
-    const air_inst = sema.resolveInst(zir_ref);
+fn resolveTypeOrPoison(sema: *Sema, block: *Block, src: LazySrcLoc, gir_ref: Gir.Inst.Ref) !?Type {
+    const air_inst = sema.resolveInst(gir_ref);
     const ty = try sema.analyzeAsType(block, src, .type, air_inst);
     if (ty.isGenericPoison()) return null;
     return ty;
 }
 
-pub fn resolveType(sema: *Sema, block: *Block, src: LazySrcLoc, zir_ref: Zir.Inst.Ref) !Type {
-    return (try sema.resolveTypeOrPoison(block, src, zir_ref)).?;
+pub fn resolveType(sema: *Sema, block: *Block, src: LazySrcLoc, gir_ref: Gir.Inst.Ref) !Type {
+    return (try sema.resolveTypeOrPoison(block, src, gir_ref)).?;
 }
 
 fn resolveDestType(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
     strat: enum { remove_eu_opt, remove_eu, remove_opt },
     builtin_name: []const u8,
 ) !Type {
@@ -2131,13 +2131,13 @@ fn resolveDestType(
         .remove_eu => false,
     };
 
-    const raw_ty = try sema.resolveTypeOrPoison(block, src, zir_ref) orelse {
+    const raw_ty = try sema.resolveTypeOrPoison(block, src, gir_ref) orelse {
         // Cast builtins use their result type as the destination type, but
         // it could be an anytype argument, which we can't catch in AstGen.
         const msg = msg: {
             const msg = try sema.errMsg(src, "{s} must have a known result type", .{builtin_name});
             errdefer msg.destroy(sema.gpa);
-            switch (sema.genericPoisonReason(block, zir_ref)) {
+            switch (sema.genericPoisonReason(block, gir_ref)) {
                 .anytype_param => |call_src| try sema.errNote(call_src, msg, "result type is unknown due to anytype parameter", .{}),
                 .anyopaque_ptr => |ptr_src| try sema.errNote(ptr_src, msg, "result type is unknown due to opaque pointer type", .{}),
                 .unknown => {},
@@ -2167,16 +2167,16 @@ const GenericPoisonReason = union(enum) {
     unknown,
 };
 
-/// Backtracks through ZIR instructions to determine the reason a generic poison
+/// Backtracks through GIR instructions to determine the reason a generic poison
 /// type was created. Used for error reporting.
-fn genericPoisonReason(sema: *Sema, block: *Block, ref: Zir.Inst.Ref) GenericPoisonReason {
+fn genericPoisonReason(sema: *Sema, block: *Block, ref: Gir.Inst.Ref) GenericPoisonReason {
     var cur = ref;
     while (true) {
         const inst = cur.toIndex() orelse return .unknown;
         switch (sema.code.instructions.items(.tag)[@backingInt(inst)]) {
             .validate_array_init_ref_ty => {
                 const pl_node = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-                const extra = sema.code.extraData(Zir.Inst.ArrayInitRefTy, pl_node.payload_index).data;
+                const extra = sema.code.extraData(Gir.Inst.ArrayInitRefTy, pl_node.payload_index).data;
                 cur = extra.ptr_ty;
             },
             .array_init_elem_type => {
@@ -2189,7 +2189,7 @@ fn genericPoisonReason(sema: *Sema, block: *Block, ref: Zir.Inst.Ref) GenericPoi
             },
             .struct_init_field_type => {
                 const pl_node = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-                const extra = sema.code.extraData(Zir.Inst.FieldType, pl_node.payload_index).data;
+                const extra = sema.code.extraData(Gir.Inst.FieldType, pl_node.payload_index).data;
                 cur = extra.container_type;
             },
             .elem_type => {
@@ -2567,7 +2567,7 @@ fn failWithInvalidComptimeFieldStore(sema: *Sema, block: *Block, init_src: LazyS
 
         const struct_type = zcu.typeToStruct(container_ty) orelse break :msg msg;
         try sema.errNote(.{
-            .baseline = .{ .inst = struct_type.zir_index, .node = .main },
+            .baseline = .{ .inst = struct_type.gir_index, .node = .main },
             .offset = .{ .container_field_value = @intCast(field_index) },
         }, msg, "default value set here", .{});
         break :msg msg;
@@ -2852,9 +2852,9 @@ fn resolveAlign(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
 ) !Alignment {
-    const air_ref = sema.resolveInst(zir_ref);
+    const air_ref = sema.resolveInst(gir_ref);
     return sema.analyzeAsAlign(block, src, air_ref);
 }
 
@@ -2862,11 +2862,11 @@ fn resolveInt(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
     dest_ty: Type,
     reason: ComptimeReason,
 ) !u64 {
-    const air_ref = sema.resolveInst(zir_ref);
+    const air_ref = sema.resolveInst(gir_ref);
     return sema.analyzeAsInt(block, src, air_ref, dest_ty, reason);
 }
 
@@ -2917,10 +2917,10 @@ fn uninterpretStdLangType(
     };
 }
 
-fn zirTupleDecl(
+fn girTupleDecl(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -2929,16 +2929,16 @@ fn zirTupleDecl(
     const io = comp.io;
 
     const fields_len = extended.small;
-    const extra = sema.code.extraData(Zir.Inst.TupleDecl, extended.operand);
+    const extra = sema.code.extraData(Gir.Inst.TupleDecl, extended.operand);
     var extra_index = extra.end;
 
     const types = try sema.arena.alloc(InternPool.Index, fields_len);
     const inits = try sema.arena.alloc(InternPool.Index, fields_len);
 
-    const extra_as_refs: []const Zir.Inst.Ref = @ptrCast(sema.code.extra);
+    const extra_as_refs: []const Gir.Inst.Ref = @ptrCast(sema.code.extra);
 
     for (types, inits, 0..) |*field_ty, *field_init, field_index| {
-        const zir_field_ty, const zir_field_init = extra_as_refs[extra_index..][0..2].*;
+        const gir_field_ty, const gir_field_init = extra_as_refs[extra_index..][0..2].*;
         extra_index += 2;
 
         const type_src = block.src(.{ .tuple_field_type = .{
@@ -2950,13 +2950,13 @@ fn zirTupleDecl(
             .elem_index = @intCast(field_index),
         } });
 
-        const field_type = try sema.resolveType(block, type_src, zir_field_ty);
+        const field_type = try sema.resolveType(block, type_src, gir_field_ty);
         try sema.validateTupleFieldType(block, field_type, type_src);
 
         field_ty.* = field_type.toIntern();
         field_init.* = init: {
-            if (zir_field_init != .none) {
-                const uncoerced_field_init = sema.resolveInst(zir_field_init);
+            if (gir_field_init != .none) {
+                const uncoerced_field_init = sema.resolveInst(gir_field_init);
                 const coerced_field_init = try sema.coerce(block, field_type, uncoerced_field_init, init_src);
                 const field_init_val = try sema.resolveConstDefinedValue(block, init_src, coerced_field_init, .{ .simple = .tuple_field_default_value });
                 if (field_init_val.canMutateComptimeVarState(zcu)) {
@@ -3003,14 +3003,14 @@ fn validateTupleFieldType(
     }
 }
 
-/// Given a ZIR extra index which points to a list of `Zir.Inst.Capture`,
+/// Given a GIR extra index which points to a list of `Gir.Inst.Capture`,
 /// resolves this into a list of `InternPool.CaptureValue` allocated by `arena`.
 fn getCaptures(
     sema: *Sema,
     block: *Block,
     type_src: LazySrcLoc,
-    zir_captures: []const Zir.Inst.Capture,
-    zir_capture_names: []const Zir.NullTerminatedString,
+    gir_captures: []const Gir.Inst.Capture,
+    gir_capture_names: []const Gir.NullTerminatedString,
 ) ![]InternPool.CaptureValue {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -3022,11 +3022,11 @@ fn getCaptures(
     const parent_ty: Type = .fromInterned(zcu.namespacePtr(block.namespace).owner_type);
     const parent_captures: InternPool.CaptureValue.Slice = parent_ty.getCaptures(zcu);
 
-    const captures = try sema.arena.alloc(InternPool.CaptureValue, zir_captures.len);
+    const captures = try sema.arena.alloc(InternPool.CaptureValue, gir_captures.len);
 
-    for (zir_captures, zir_capture_names, captures) |zir_capture, zir_name, *capture| {
-        const zir_name_slice = sema.code.nullTerminatedString(zir_name);
-        capture.* = switch (zir_capture.unwrap()) {
+    for (gir_captures, gir_capture_names, captures) |gir_capture, gir_name, *capture| {
+        const gir_name_slice = sema.code.nullTerminatedString(gir_name);
+        capture.* = switch (gir_capture.unwrap()) {
             .nested => |parent_idx| parent_captures.get(ip)[parent_idx],
             .instruction_load => |ptr_inst| capture: {
                 const ptr_ref = sema.resolveInst(ptr_inst.toRef());
@@ -3038,7 +3038,7 @@ fn getCaptures(
                     break :capture .wrap(.{ .runtime = sema.typeOf(ptr_ref).childType(zcu).toIntern() });
                 };
                 if (loaded_val.canMutateComptimeVarState(zcu)) {
-                    const field_name = try ip.getOrPutString(gpa, io, pt.tid, zir_name_slice, .no_embedded_nulls);
+                    const field_name = try ip.getOrPutString(gpa, io, pt.tid, gir_name_slice, .no_embedded_nulls);
                     return sema.failWithContainsReferenceToComptimeVar(block, type_src, field_name, "captured value", loaded_val);
                 }
                 break :capture .wrap(.{ .@"comptime" = loaded_val.toIntern() });
@@ -3047,7 +3047,7 @@ fn getCaptures(
                 const air_ref = sema.resolveInst(inst.toRef());
                 if (sema.resolveValue(air_ref)) |val| {
                     if (val.canMutateComptimeVarState(zcu)) {
-                        const field_name = try ip.getOrPutString(gpa, io, pt.tid, zir_name_slice, .no_embedded_nulls);
+                        const field_name = try ip.getOrPutString(gpa, io, pt.tid, gir_name_slice, .no_embedded_nulls);
                         return sema.failWithContainsReferenceToComptimeVar(block, type_src, field_name, "captured value", val);
                     }
                     break :capture .wrap(.{ .@"comptime" = val.toIntern() });
@@ -3082,9 +3082,9 @@ fn getCaptures(
     return captures;
 }
 
-fn zirErrorSetDecl(
+fn girErrorSetDecl(
     sema: *Sema,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -3093,7 +3093,7 @@ fn zirErrorSetDecl(
     const io = comp.io;
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.ErrorSetDecl, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.ErrorSetDecl, inst_data.payload_index);
 
     var names: InferredErrorSet.NameMap = .{};
     try names.ensureUnusedCapacity(sema.arena, extra.data.fields_len);
@@ -3101,7 +3101,7 @@ fn zirErrorSetDecl(
     var extra_index: u32 = @intCast(extra.end);
     const extra_index_end = extra_index + extra.data.fields_len;
     while (extra_index < extra_index_end) : (extra_index += 1) {
-        const name_index: Zir.NullTerminatedString = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
+        const name_index: Gir.NullTerminatedString = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
         const name = sema.code.nullTerminatedString(name_index);
         const name_ip = try zcu.intern_pool.getOrPutString(gpa, io, pt.tid, name, .no_embedded_nulls);
         _ = try pt.getErrorValue(name_ip);
@@ -3112,7 +3112,7 @@ fn zirErrorSetDecl(
     return Air.internedToRef((try pt.errorSetFromUnsortedNames(names.keys())).toIntern());
 }
 
-fn zirRetPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girRetPtr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
@@ -3138,13 +3138,13 @@ fn zirRetPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     return block.addTy(.ret_ptr, ptr_type);
 }
 
-fn zirRef(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girRef(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_tok;
     const operand = sema.resolveInst(inst_data.operand);
     return sema.analyzeRef(block, block.tokenOffset(inst_data.src_tok), operand, .none);
 }
 
-fn zirDeref(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girDeref(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const zcu = sema.pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
@@ -3164,7 +3164,7 @@ fn zirDeref(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.I
     return sema.analyzeLoad(block, src, operand, ptr_src);
 }
 
-fn zirRefDeref(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girRefDeref(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -3242,7 +3242,7 @@ fn validateDeref(
     }
 }
 
-fn zirEnsureResultUsed(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girEnsureResultUsed(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const operand = sema.resolveInst(inst_data.operand);
     const src = block.nodeOffset(inst_data.src_node);
@@ -3285,7 +3285,7 @@ fn ensureResultUsed(
     }
 }
 
-fn zirEnsureResultNonError(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girEnsureResultNonError(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -3307,7 +3307,7 @@ fn zirEnsureResultNonError(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Com
     }
 }
 
-fn zirEnsureErrUnionPayloadVoid(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girEnsureErrUnionPayloadVoid(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -3331,7 +3331,7 @@ fn zirEnsureErrUnionPayloadVoid(sema: *Sema, block: *Block, inst: Zir.Inst.Index
     }
 }
 
-fn zirIndexablePtrLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girIndexablePtrLen(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const object = sema.resolveInst(inst_data.operand);
@@ -3379,37 +3379,37 @@ fn indexablePtrLenOrNone(
     return sema.fieldVal(block, src, operand, field_name, src);
 }
 
-fn zirAllocExtended(
+fn girAllocExtended(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const gpa = sema.gpa;
-    const extra = sema.code.extraData(Zir.Inst.AllocExtended, extended.operand);
+    const extra = sema.code.extraData(Gir.Inst.AllocExtended, extended.operand);
     const var_src = block.nodeOffset(extra.data.src_node);
     const ty_src = block.src(.{ .node_offset_var_decl_ty = extra.data.src_node });
     const align_src = block.src(.{ .node_offset_var_decl_align = extra.data.src_node });
-    const small: Zir.Inst.AllocExtended.Small = @bitCast(extended.small);
+    const small: Gir.Inst.AllocExtended.Small = @bitCast(extended.small);
 
     var extra_index: usize = extra.end;
 
     const var_ty: Type = if (small.has_type) blk: {
-        const type_ref: Zir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
+        const type_ref: Gir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
         extra_index += 1;
         break :blk try sema.resolveType(block, ty_src, type_ref);
     } else undefined;
 
     const alignment = if (small.has_align) blk: {
-        const align_ref: Zir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
+        const align_ref: Gir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
         extra_index += 1;
         break :blk try sema.resolveAlign(block, align_src, align_ref);
     } else .none;
 
     if (small.has_type) {
         try sema.ensureLayoutResolved(var_ty, var_src, if (small.is_const) .constant else .variable);
-        // Gig: an owned `const` with a `comptime` initializer gets a run-time slot (see `zirAllocComptime`).
+        // Gig: an owned `const` with a `comptime` initializer gets a run-time slot (see `girAllocComptime`).
         const gig_owned_const = small.is_const and !block.isComptime() and !block.is_typeof and var_ty.isAffine(zcu);
         if (block.isComptime() or (small.is_comptime and !gig_owned_const) or var_ty.comptimeOnly(zcu)) {
             return sema.analyzeComptimeAlloc(block, var_src, var_ty, alignment);
@@ -3466,7 +3466,7 @@ fn zirAllocExtended(
     return result_index.toRef();
 }
 
-fn zirAllocComptime(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girAllocComptime(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const ty_src = block.src(.{ .node_offset_var_decl_ty = inst_data.src_node });
     const var_src = block.nodeOffset(inst_data.src_node);
@@ -3475,12 +3475,12 @@ fn zirAllocComptime(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
     // Gig: a typed `const` of a destructuring with a `comptime` initializer. An owned value is a run-time
     // value in run-time code (see `gigOwnComptimeValue`), so its slot is an ordinary run-time slot.
     if (!block.isComptime() and !block.is_typeof and var_ty.isAffine(sema.pt.zcu)) {
-        return sema.zirAlloc(block, inst);
+        return sema.girAlloc(block, inst);
     }
     return sema.analyzeComptimeAlloc(block, var_src, var_ty, .none);
 }
 
-fn zirMakePtrConst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girMakePtrConst(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -3889,7 +3889,7 @@ fn makePtrConst(sema: *Sema, block: *Block, alloc: Air.Inst.Ref) CompileError!Ai
     return block.addTyOp(.ptr_cast, const_ptr_ty, alloc);
 }
 
-fn zirAllocInferredComptime(
+fn girAllocInferredComptime(
     sema: *Sema,
     is_const: bool,
 ) CompileError!Air.Inst.Ref {
@@ -3906,7 +3906,7 @@ fn zirAllocInferredComptime(
     return @as(Air.Inst.Index, @fromBackingInt(@intCast(sema.air_instructions.len - 1))).toRef();
 }
 
-fn zirAlloc(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girAlloc(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
@@ -3935,7 +3935,7 @@ fn zirAlloc(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.I
     return ptr;
 }
 
-fn zirAllocMut(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girAllocMut(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
@@ -3961,7 +3961,7 @@ fn zirAllocMut(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return block.addTy(.alloc, ptr_type);
 }
 
-fn zirAllocInferred(
+fn girAllocInferred(
     sema: *Sema,
     block: *Block,
     is_const: bool,
@@ -3995,7 +3995,7 @@ fn zirAllocInferred(
     return result_index.toRef();
 }
 
-fn zirResolveInferredAlloc(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girResolveInferredAlloc(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const gpa = sema.gpa;
@@ -4132,7 +4132,7 @@ fn zirResolveInferredAlloc(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Com
     }
 }
 
-fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girForLen(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -4141,9 +4141,9 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     const ip = &zcu.intern_pool;
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.MultiOp, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.MultiOp, inst_data.payload_index);
     const all_args = sema.code.refSlice(extra.end, extra.data.operands_len);
-    const arg_pairs: []const [2]Zir.Inst.Ref = @as([*]const [2]Zir.Inst.Ref, @ptrCast(all_args))[0..@divExact(all_args.len, 2)];
+    const arg_pairs: []const [2]Gir.Inst.Ref = @as([*]const [2]Gir.Inst.Ref, @ptrCast(all_args))[0..@divExact(all_args.len, 2)];
     const src = block.nodeOffset(inst_data.src_node);
 
     var len: Air.Inst.Ref = .none;
@@ -4155,19 +4155,19 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     defer gpa.free(runtime_arg_lens);
 
     // First pass to look for comptime values.
-    for (arg_pairs, 0..) |zir_arg_pair, i_usize| {
+    for (arg_pairs, 0..) |gir_arg_pair, i_usize| {
         const i: u32 = @intCast(i_usize);
         runtime_arg_lens[i] = .none;
-        if (zir_arg_pair[0] == .none) continue;
+        if (gir_arg_pair[0] == .none) continue;
 
         const arg_src = block.src(.{ .for_input = .{
             .for_node_offset = inst_data.src_node,
             .input_index = i,
         } });
 
-        const arg_len_uncoerced = if (zir_arg_pair[1] == .none) l: {
+        const arg_len_uncoerced = if (gir_arg_pair[1] == .none) l: {
             // This argument is an indexable.
-            const object = sema.resolveInst(zir_arg_pair[0]);
+            const object = sema.resolveInst(gir_arg_pair[0]);
             const object_ty = sema.typeOf(object);
             if (!object_ty.isIndexable(zcu)) {
                 // Instead of using checkIndexable we customize this error.
@@ -4188,8 +4188,8 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
             break :l try sema.fieldVal(block, arg_src, object, try ip.getOrPutString(gpa, io, pt.tid, "len", .no_embedded_nulls), arg_src);
         } else l: {
             // This argument is a range.
-            const range_start = sema.resolveInst(zir_arg_pair[0]);
-            const range_end = sema.resolveInst(zir_arg_pair[1]);
+            const range_start = sema.resolveInst(gir_arg_pair[0]);
+            const range_end = sema.resolveInst(gir_arg_pair[1]);
             if (try sema.resolveDefinedValue(block, arg_src, range_start)) |start| {
                 if (try sema.valuesEqual(start, .zero_usize, .usize)) break :l range_end;
             }
@@ -4235,11 +4235,11 @@ fn zirForLen(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
         const msg = msg: {
             const msg = try sema.errMsg(src, "unbounded for loop", .{});
             errdefer msg.destroy(gpa);
-            for (arg_pairs, 0..) |zir_arg_pair, i_usize| {
+            for (arg_pairs, 0..) |gir_arg_pair, i_usize| {
                 const i: u32 = @intCast(i_usize);
-                if (zir_arg_pair[0] == .none) continue;
-                if (zir_arg_pair[1] != .none) continue;
-                const object = sema.resolveInst(zir_arg_pair[0]);
+                if (gir_arg_pair[0] == .none) continue;
+                if (gir_arg_pair[1] != .none) continue;
+                const object = sema.resolveInst(gir_arg_pair[0]);
                 const object_ty = sema.typeOf(object);
                 const arg_src = block.src(.{ .for_input = .{
                     .for_node_offset = inst_data.src_node,
@@ -4292,7 +4292,7 @@ fn optEuBasePtrInit(sema: *Sema, block: *Block, ptr: Air.Inst.Ref, src: LazySrcL
     return base_ptr;
 }
 
-fn zirOptEuBasePtrInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girOptEuBasePtrInit(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const un_node = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const ptr = sema.resolveInst(un_node.operand);
     const src = block.nodeOffset(un_node.src_node);
@@ -4300,12 +4300,12 @@ fn zirOptEuBasePtrInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compile
     return sema.optEuBasePtrInit(block, ptr, src);
 }
 
-fn zirCoercePtrElemTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girCoercePtrElemTy(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const pl_node = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(pl_node.src_node);
-    const extra = sema.code.extraData(Zir.Inst.Bin, pl_node.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, pl_node.payload_index).data;
     const uncoerced_val = sema.resolveInst(extra.rhs);
     const maybe_wrapped_ptr_ty = try sema.resolveTypeOrPoison(block, LazySrcLoc.unneeded, extra.lhs) orelse return uncoerced_val;
     const ptr_ty = maybe_wrapped_ptr_ty.optEuBaseType(zcu);
@@ -4349,7 +4349,7 @@ fn zirCoercePtrElemTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileE
     }
 }
 
-fn zirTryOperandTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index, is_ref: bool) CompileError!Air.Inst.Ref {
+fn girTryOperandTy(sema: *Sema, block: *Block, inst: Gir.Inst.Index, is_ref: bool) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -4399,7 +4399,7 @@ fn zirTryOperandTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index, is_ref: boo
     }
 }
 
-fn zirValidateRefTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girValidateRefTy(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const un_tok = sema.code.instructions.items(.data)[@backingInt(inst)].un_tok;
@@ -4417,7 +4417,7 @@ fn zirValidateRefTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
     }
 }
 
-fn zirValidateConst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girValidateConst(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     if (!block.isComptime()) return;
 
     const un_node = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -4428,16 +4428,16 @@ fn zirValidateConst(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
     }
 }
 
-fn zirValidateArrayInitRefTy(
+fn girValidateArrayInitRefTy(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const pl_node = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(pl_node.src_node);
-    const extra = sema.code.extraData(Zir.Inst.ArrayInitRefTy, pl_node.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.ArrayInitRefTy, pl_node.payload_index).data;
     const maybe_wrapped_ptr_ty = try sema.resolveTypeOrPoison(block, LazySrcLoc.unneeded, extra.ptr_ty) orelse return .generic_poison_type;
     const ptr_ty = maybe_wrapped_ptr_ty.optEuBaseType(zcu);
     assert(ptr_ty.zigTypeTag(zcu) == .pointer); // validated by a previous instruction
@@ -4467,10 +4467,10 @@ fn zirValidateArrayInitRefTy(
     return Air.internedToRef(ret_ty.toIntern());
 }
 
-fn zirValidateArrayInitTy(
+fn girValidateArrayInitTy(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     is_result_ty: bool,
 ) CompileError!void {
     const pt = sema.pt;
@@ -4478,7 +4478,7 @@ fn zirValidateArrayInitTy(
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const ty_src: LazySrcLoc = if (is_result_ty) src else block.src(.{ .node_offset_init_ty = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.ArrayInit, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.ArrayInit, inst_data.payload_index).data;
     // It's okay for the type to be poison: this will result in an anonymous array init.
     const ty = try sema.resolveTypeOrPoison(block, ty_src, extra.ty) orelse return;
     const arr_ty = if (is_result_ty) ty.optEuBaseType(zcu) else ty;
@@ -4528,10 +4528,10 @@ fn validateArrayInitTy(
     return sema.failWithArrayInitNotSupported(block, ty_src, ty);
 }
 
-fn zirValidateStructInitTy(
+fn girValidateStructInitTy(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     is_result_ty: bool,
 ) CompileError!void {
     const pt = sema.pt;
@@ -4549,19 +4549,19 @@ fn zirValidateStructInitTy(
     return sema.failWithStructInitNotSupported(block, src, struct_ty);
 }
 
-fn zirValidatePtrStructInit(
+fn girValidatePtrStructInit(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const validate_inst = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const init_src = block.nodeOffset(validate_inst.src_node);
-    const validate_extra = sema.code.extraData(Zir.Inst.Block, validate_inst.payload_index);
+    const validate_extra = sema.code.extraData(Gir.Inst.Block, validate_inst.payload_index);
     const instrs = sema.code.bodySlice(validate_extra.end, validate_extra.data.body_len);
     const field_ptr_data = sema.code.instructions.items(.data)[@backingInt(instrs[0])].pl_node;
-    const field_ptr_extra = sema.code.extraData(Zir.Inst.Field, field_ptr_data.payload_index).data;
+    const field_ptr_extra = sema.code.extraData(Gir.Inst.Field, field_ptr_data.payload_index).data;
     const object_ptr = sema.resolveInst(field_ptr_extra.lhs);
     const agg_ty = sema.typeOf(object_ptr).childType(zcu).optEuBaseType(zcu);
     switch (agg_ty.zigTypeTag(zcu)) {
@@ -4587,7 +4587,7 @@ fn validateUnionInit(
     block: *Block,
     union_ty: Type,
     init_src: LazySrcLoc,
-    instrs: []const Zir.Inst.Index,
+    instrs: []const Gir.Inst.Index,
 ) CompileError!void {
     if (instrs.len == 1) {
         // Trvial validation done, and the union tag was already set by machinery in `unionFieldPtr`.
@@ -4617,7 +4617,7 @@ fn validateStructInit(
     block: *Block,
     struct_ty: Type,
     init_src: LazySrcLoc,
-    instrs: []const Zir.Inst.Index,
+    instrs: []const Gir.Inst.Index,
     struct_ptr: Air.Inst.Ref,
 ) CompileError!void {
     const pt = sema.pt;
@@ -4635,7 +4635,7 @@ fn validateStructInit(
     for (instrs) |field_ptr| {
         const field_ptr_data = sema.code.instructions.items(.data)[@backingInt(field_ptr)].pl_node;
         const field_src = block.src(.{ .node_offset_initializer = field_ptr_data.src_node });
-        const field_ptr_extra = sema.code.extraData(Zir.Inst.Field, field_ptr_data.payload_index).data;
+        const field_ptr_extra = sema.code.extraData(Gir.Inst.Field, field_ptr_data.payload_index).data;
         const field_name = try ip.getOrPutString(
             gpa,
             io,
@@ -4715,19 +4715,19 @@ fn validateStructInit(
     }
 }
 
-fn zirValidatePtrArrayInit(
+fn girValidatePtrArrayInit(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const validate_inst = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const init_src = block.nodeOffset(validate_inst.src_node);
-    const validate_extra = sema.code.extraData(Zir.Inst.Block, validate_inst.payload_index);
+    const validate_extra = sema.code.extraData(Gir.Inst.Block, validate_inst.payload_index);
     const instrs = sema.code.bodySlice(validate_extra.end, validate_extra.data.body_len);
     const first_elem_ptr_data = sema.code.instructions.items(.data)[@backingInt(instrs[0])].pl_node;
-    const elem_ptr_extra = sema.code.extraData(Zir.Inst.ElemPtrImm, first_elem_ptr_data.payload_index).data;
+    const elem_ptr_extra = sema.code.extraData(Gir.Inst.ElemPtrImm, first_elem_ptr_data.payload_index).data;
     const array_ptr = sema.resolveInst(elem_ptr_extra.ptr);
     const array_ty = sema.typeOf(array_ptr).childType(zcu).optEuBaseType(zcu);
     const array_len = array_ty.arrayLen(zcu);
@@ -4783,11 +4783,11 @@ fn zirValidatePtrArrayInit(
     }
 }
 
-fn zirValidateDestructure(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girValidateDestructure(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.ValidateDestructure, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.ValidateDestructure, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
     const destructure_src = block.nodeOffset(extra.destructure_node);
     const operand = sema.resolveInst(extra.operand);
@@ -4914,10 +4914,10 @@ pub fn addDeclaredHereNote(sema: *Sema, parent: *Zcu.ErrorMsg, decl_ty: Type) Al
     try sema.errNote(src_loc, parent, "{s} declared here", .{category});
 }
 
-fn zirStoreToInferredPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girStoreToInferredPtr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const pl_node = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(pl_node.src_node);
-    const bin = sema.code.extraData(Zir.Inst.Bin, pl_node.payload_index).data;
+    const bin = sema.code.extraData(Gir.Inst.Bin, pl_node.payload_index).data;
     const ptr = sema.resolveInst(bin.lhs);
     const operand = sema.resolveInst(bin.rhs);
     const ptr_inst = ptr.toIndex().?;
@@ -5016,7 +5016,7 @@ fn storeToInferredAllocComptime(
     }
 }
 
-fn zirSetEvalBranchQuota(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girSetEvalBranchQuota(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const quota: u32 = @intCast(try sema.resolveInt(block, src, inst_data.operand, .u32, .{ .simple = .operand_setEvalBranchQuota }));
@@ -5024,17 +5024,17 @@ fn zirSetEvalBranchQuota(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compi
     sema.quota_request = @max(sema.quota_request, quota);
 }
 
-fn zirStoreNode(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
-    const zir_tags = sema.code.instructions.items(.tag);
-    const zir_datas = sema.code.instructions.items(.data);
-    const inst_data = zir_datas[@backingInt(inst)].pl_node;
+fn girStoreNode(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
+    const gir_tags = sema.code.instructions.items(.tag);
+    const gir_datas = sema.code.instructions.items(.data);
+    const inst_data = gir_datas[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const ptr = sema.resolveInst(extra.lhs);
     const operand = sema.resolveInst(extra.rhs);
 
     const is_ret = if (extra.lhs.toIndex()) |ptr_index|
-        zir_tags[@backingInt(ptr_index)] == .ret_ptr
+        gir_tags[@backingInt(ptr_index)] == .ret_ptr
     else
         false;
 
@@ -5049,7 +5049,7 @@ fn zirStoreNode(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!v
     return sema.storePtr2(block, src, ptr, ptr_src, operand, operand_src, air_tag);
 }
 
-fn zirStr(sema: *Sema, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girStr(sema: *Sema, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -5085,14 +5085,14 @@ fn uavRef(sema: *Sema, val: Value) CompileError!Air.Inst.Ref {
     return .fromValue(try sema.pt.uavValue(val));
 }
 
-fn zirInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girInt(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     _ = block;
 
     const int = sema.code.instructions.items(.data)[@backingInt(inst)].int;
     return sema.pt.intRef(.comptime_int, int);
 }
 
-fn zirIntBig(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girIntBig(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     _ = block;
 
     const int = sema.code.instructions.items(.data)[@backingInt(inst)].str;
@@ -5100,7 +5100,7 @@ fn zirIntBig(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     const limb_bytes = sema.code.string_bytes[@backingInt(int.start)..][0..byte_count];
 
     // TODO: this allocation and copy is only needed because the limbs may be unaligned.
-    // If ZIR is adjusted so that big int limbs are guaranteed to be aligned, these
+    // If GIR is adjusted so that big int limbs are guaranteed to be aligned, these
     // two lines can be removed.
     const limbs = try sema.arena.alloc(std.math.big.Limb, int.len);
     @memcpy(mem.sliceAsBytes(limbs), limb_bytes);
@@ -5111,7 +5111,7 @@ fn zirIntBig(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     })).toIntern());
 }
 
-fn zirFloat(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFloat(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     _ = block;
     const number = sema.code.instructions.items(.data)[@backingInt(inst)].float;
     return Air.internedToRef((try sema.pt.floatValue(
@@ -5120,15 +5120,15 @@ fn zirFloat(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.I
     )).toIntern());
 }
 
-fn zirFloat128(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFloat128(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     _ = block;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Float128, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Float128, inst_data.payload_index).data;
     const number = extra.get();
     return Air.internedToRef((try sema.pt.floatValue(.comptime_float, number)).toIntern());
 }
 
-fn zirCompileError(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girCompileError(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
@@ -5136,10 +5136,10 @@ fn zirCompileError(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErro
     return sema.fail(block, src, "{s}", .{msg});
 }
 
-fn zirCompileLog(
+fn girCompileLog(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -5151,7 +5151,7 @@ fn zirCompileLog(
     defer aw.deinit();
     const writer = &aw.writer;
 
-    const extra = sema.code.extraData(Zir.Inst.NodeMultiOp, extended.operand);
+    const extra = sema.code.extraData(Gir.Inst.NodeMultiOp, extended.operand);
     const src_node = extra.data.src_node;
     const args = sema.code.refSlice(extra.end, extended.small);
 
@@ -5202,7 +5202,7 @@ fn zirCompileLog(
     return .void_value;
 }
 
-fn zirPanic(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girPanic(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
@@ -5247,7 +5247,7 @@ fn zirPanic(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void 
     );
 }
 
-fn zirTrap(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girTrap(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const src_node = sema.code.instructions.items(.data)[@backingInt(inst)].node;
     const src = block.nodeOffset(src_node);
     if (block.isComptime())
@@ -5255,7 +5255,7 @@ fn zirTrap(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
     _ = try block.addNoOp(.trap);
 }
 
-fn zirBreakpoint(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!void {
+fn girBreakpoint(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!void {
     const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
     if (block.isComptime())
@@ -5263,12 +5263,12 @@ fn zirBreakpoint(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDat
     _ = try block.addNoOp(.breakpoint);
 }
 
-fn zirLoop(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girLoop(sema: *Sema, parent_block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = parent_block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.Block, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.Block, inst_data.payload_index);
     const body = sema.code.bodySlice(extra.end, extra.data.body_len);
     const gpa = sema.gpa;
 
@@ -5291,7 +5291,7 @@ fn zirLoop(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileError
         } },
     });
     var label: Block.Label = .{
-        .zir_block = inst,
+        .gir_block = inst,
         .merges = .{
             .src_locs = .empty,
             .results = .empty,
@@ -5315,7 +5315,7 @@ fn zirLoop(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileError
     // Use `analyzeBodyInner` directly to push any comptime control flow up the stack.
     try sema.analyzeBodyInner(&loop_block, body);
 
-    // TODO: since AIR has `repeat` now, we could change ZIR to generate
+    // TODO: since AIR has `repeat` now, we could change GIR to generate
     // more optimal code utilizing `repeat` instructions across blocks!
     // For now, if the generated loop body does not terminate `noreturn`,
     // then `analyzeBodyInner` is signalling that it ended with `repeat`.
@@ -5345,16 +5345,16 @@ fn zirLoop(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileError
     return sema.resolveAnalyzedBlock(parent_block, src, &child_block, merges, false);
 }
 
-fn zirSuspendBlock(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girSuspendBlock(sema: *Sema, parent_block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = parent_block.nodeOffset(inst_data.src_node);
     return sema.failWithUseOfAsync(parent_block, src);
 }
 
-fn zirBlock(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girBlock(sema: *Sema, parent_block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pl_node = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = parent_block.nodeOffset(pl_node.src_node);
-    const extra = sema.code.extraData(Zir.Inst.Block, pl_node.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.Block, pl_node.payload_index);
     const body = sema.code.bodySlice(extra.end, extra.data.body_len);
     const gpa = sema.gpa;
 
@@ -5368,7 +5368,7 @@ fn zirBlock(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileErro
     });
 
     var label: Block.Label = .{
-        .zir_block = inst,
+        .gir_block = inst,
         .merges = .{
             .src_locs = .empty,
             .results = .empty,
@@ -5404,7 +5404,7 @@ fn zirBlock(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileErro
     return sema.resolveBlockBody(parent_block, src, &child_block, body, inst, &label.merges);
 }
 
-/// Semantically analyze the given ZIR body, emitting any resulting runtime code into the AIR block
+/// Semantically analyze the given GIR body, emitting any resulting runtime code into the AIR block
 /// specified by `child_block` if necessary (and emitting this block into `parent_block`).
 /// TODO: `merges` is known from `child_block`, remove this parameter.
 fn resolveBlockBody(
@@ -5412,10 +5412,10 @@ fn resolveBlockBody(
     parent_block: *Block,
     src: LazySrcLoc,
     child_block: *Block,
-    body: []const Zir.Inst.Index,
+    body: []const Gir.Inst.Index,
     /// This is the instruction that a break instruction within `body` can
     /// use to return from the body.
-    body_inst: Zir.Inst.Index,
+    body_inst: Gir.Inst.Index,
     merges: *Block.Merges,
 ) CompileError!Air.Inst.Ref {
     if (child_block.isComptime()) {
@@ -5430,7 +5430,7 @@ fn resolveBlockBody(
             error.ComptimeBreak => {
                 const break_inst = sema.comptime_break_inst;
                 const break_data = sema.code.instructions.items(.data)[@backingInt(break_inst)].@"break";
-                const extra = sema.code.extraData(Zir.Inst.Break, break_data.payload_index).data;
+                const extra = sema.code.extraData(Gir.Inst.Break, break_data.payload_index).data;
                 const breaks_to_body = extra.block_inst == body_inst;
 
                 // Comptime control flow is happening, however child_block may still contain
@@ -5457,8 +5457,8 @@ fn resolveBlockBody(
                     // the operand such that an enclosing scope which resolves
                     // it picks up the block result rather than the internal
                     // block instruction.
-                    if (break_data.operand.toIndex()) |operand_zir| {
-                        sema.inst_map.putAssumeCapacity(operand_zir, merges.block_inst.toRef());
+                    if (break_data.operand.toIndex()) |operand_gir| {
+                        sema.inst_map.putAssumeCapacity(operand_gir, merges.block_inst.toRef());
                     }
                     if (breaks_to_body) {
                         return merges.block_inst.toRef();
@@ -5707,12 +5707,12 @@ fn resolveAnalyzedBlock(
     return merges.block_inst.toRef();
 }
 
-fn zirExport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girExport(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Export, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Export, inst_data.payload_index).data;
 
     const src = block.nodeOffset(inst_data.src_node);
     try sema.requireUnsafe(block, src, "'@export'");
@@ -5826,7 +5826,7 @@ pub fn analyzeExportSelfNav(
     });
 }
 
-fn zirDisableInstrumentation(sema: *Sema) CompileError!void {
+fn girDisableInstrumentation(sema: *Sema) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const io = zcu.comp.io;
@@ -5845,7 +5845,7 @@ fn zirDisableInstrumentation(sema: *Sema) CompileError!void {
     sema.allow_memoize = false;
 }
 
-fn zirDisableIntrinsics(sema: *Sema) CompileError!void {
+fn girDisableIntrinsics(sema: *Sema) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const io = zcu.comp.io;
@@ -5864,13 +5864,13 @@ fn zirDisableIntrinsics(sema: *Sema) CompileError!void {
     sema.allow_memoize = false;
 }
 
-fn zirSetFloatMode(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!void {
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+fn girSetFloatMode(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!void {
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.builtinCallArgSrc(extra.node, 0);
     block.float_mode = try sema.resolveStdLangEnum(block, src, extra.operand, .FloatMode, .{ .simple = .operand_setFloatMode });
 }
 
-fn zirSetRuntimeSafety(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girSetRuntimeSafety(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const want = try sema.resolveConstBool(block, operand_src, inst_data.operand, .{ .simple = .operand_setRuntimeSafety });
@@ -5880,16 +5880,16 @@ fn zirSetRuntimeSafety(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compile
     block.want_safety = want;
 }
 
-fn zirBreak(sema: *Sema, start_block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girBreak(sema: *Sema, start_block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].@"break";
-    const extra = sema.code.extraData(Zir.Inst.Break, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Break, inst_data.payload_index).data;
     const operand = sema.resolveInst(inst_data.operand);
-    const zir_block = extra.block_inst;
+    const gir_block = extra.block_inst;
 
     var block = start_block;
     while (true) {
         if (block.label) |label| {
-            if (label.zir_block == zir_block) {
+            if (label.gir_block == gir_block) {
                 const br_ref = try start_block.addBr(label.merges.block_inst, operand);
                 const src_loc = if (extra.operand_src_node.unwrap()) |operand_src_node|
                     start_block.nodeOffset(operand_src_node)
@@ -5910,9 +5910,9 @@ fn zirBreak(sema: *Sema, start_block: *Block, inst: Zir.Inst.Index) CompileError
     }
 }
 
-fn zirSwitchContinue(sema: *Sema, start_block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girSwitchContinue(sema: *Sema, start_block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].@"break";
-    const extra = sema.code.extraData(Zir.Inst.Break, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Break, inst_data.payload_index).data;
     const operand_src = start_block.nodeOffset(extra.operand_src_node.unwrap().?);
     const uncoerced_operand = sema.resolveInst(inst_data.operand);
     const switch_inst = extra.block_inst;
@@ -5937,7 +5937,7 @@ fn zirSwitchContinue(sema: *Sema, start_block: *Block, inst: Zir.Inst.Index) Com
     var block = start_block;
     while (true) : (block = block.parent.?) {
         if (block.label) |label| {
-            if (label.zir_block == switch_inst) {
+            if (label.gir_block == switch_inst) {
                 const br_ref = try start_block.addBr(label.merges.block_inst, operand);
                 try label.merges.extra_insts.append(sema.gpa, br_ref.toIndex().?);
                 try label.merges.extra_src_locs.append(sema.gpa, operand_src);
@@ -5952,7 +5952,7 @@ fn zirSwitchContinue(sema: *Sema, start_block: *Block, inst: Zir.Inst.Index) Com
     }
 }
 
-fn zirDbgStmt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girDbgStmt(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     if (block.isComptime() or block.ownerModule().strip) return;
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].dbg_stmt;
@@ -5978,15 +5978,15 @@ fn zirDbgStmt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!voi
     });
 }
 
-fn zirDbgEmptyStmt(_: *Sema, block: *Block, _: Zir.Inst.Index) CompileError!void {
+fn girDbgEmptyStmt(_: *Sema, block: *Block, _: Gir.Inst.Index) CompileError!void {
     if (block.isComptime() or block.ownerModule().strip) return;
     _ = try block.addNoOp(.dbg_empty_stmt);
 }
 
-fn zirDbgVar(
+fn girDbgVar(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     air_tag: Air.Inst.Tag,
 ) CompileError!void {
     const str_op = sema.code.instructions.items(.data)[@backingInt(inst)].str_op;
@@ -6050,7 +6050,7 @@ pub fn appendAirString(sema: *Sema, str: []const u8) Allocator.Error!Air.NullTer
     return nts;
 }
 
-fn zirDeclRef(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girDeclRef(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -6070,7 +6070,7 @@ fn zirDeclRef(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     return sema.analyzeNavRef(block, src, nav_index);
 }
 
-fn zirDeclVal(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girDeclVal(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -6118,7 +6118,7 @@ fn lookupInNamespace(
     const zcu = pt.zcu;
 
     pt.ensureNamespaceUpToDate(namespace_index) catch |err| switch (err) {
-        error.LostZirContainerDecl => {
+        error.LostGirContainerDecl => {
             const namespace = zcu.namespacePtr(namespace_index);
             const ns_ty: Type = .fromInterned(namespace.owner_type);
             return sema.failTransitive(.{ .lost_tracking = ns_ty.typeDeclInstAllowGeneratedTag(zcu).? });
@@ -6300,10 +6300,10 @@ fn popErrorReturnTrace(
     }
 }
 
-fn zirCall(
+fn girCall(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     comptime kind: enum { direct, field },
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
@@ -6316,8 +6316,8 @@ fn zirCall(
     const callee_src = block.src(.{ .node_offset_call_func = inst_data.src_node });
     const call_src = block.nodeOffset(inst_data.src_node);
     const ExtraType = switch (kind) {
-        .direct => Zir.Inst.Call,
-        .field => Zir.Inst.FieldCall,
+        .direct => Gir.Inst.Call,
+        .field => Gir.Inst.FieldCall,
     };
     const extra = sema.code.extraData(ExtraType, inst_data.payload_index);
     const args_len = extra.data.flags.args_len;
@@ -6361,7 +6361,7 @@ fn zirCall(
     // error trace potentially dirty).
     var input_is_error = false;
 
-    const args_info: CallArgsInfo = .{ .zir_call = .{
+    const args_info: CallArgsInfo = .{ .gir_call = .{
         .bound_arg = switch (callee) {
             .direct => .none,
             .method => |method| method.arg0_inst,
@@ -6375,7 +6375,7 @@ fn zirCall(
     } };
 
     // AstGen ensures that a call instruction is always preceded by a dbg_stmt instruction.
-    const call_dbg_node: Zir.Inst.Index = @fromBackingInt(@intCast(@backingInt(inst) - 1));
+    const call_dbg_node: Gir.Inst.Index = @fromBackingInt(@intCast(@backingInt(inst) - 1));
     const call_inst = try sema.analyzeCallImpl(block, func, func_ty, callee_src, call_src, modifier, ensure_result_used, args_info, call_dbg_node, .call, is_gig_spawn);
     if (is_gig_spawn) return call_inst;
 
@@ -6565,26 +6565,26 @@ const CallArgsInfo = union(enum) {
         args: []const Air.Inst.Ref,
     },
 
-    /// This call corresponds to a ZIR call instruction. The arguments have not yet been
+    /// This call corresponds to a GIR call instruction. The arguments have not yet been
     /// resolved. They must be resolved by `analyzeCall` so that argument resolution and
     /// generic instantiation may be interleaved. This is required for RLS to work on
     /// generic parameters.
-    zir_call: struct {
+    gir_call: struct {
         /// This may be `none`, in which case it is ignored. Otherwise, it is the
         /// already-resolved value of the first argument, from method call syntax.
         bound_arg: Air.Inst.Ref,
         /// The source location of `bound_arg` if it is not `null`. Otherwise `undefined`.
         bound_arg_src: LazySrcLoc,
-        /// The ZIR call instruction. The parameter type is placed at this index while
+        /// The GIR call instruction. The parameter type is placed at this index while
         /// analyzing arguments.
-        call_inst: Zir.Inst.Index,
+        call_inst: Gir.Inst.Index,
         /// The node offset of `call_inst`.
         call_node_offset: frontend.Ast.Node.Offset,
         /// The number of arguments to this call, not including `bound_arg`.
         num_args: u32,
-        /// The ZIR corresponding to all function arguments (other than `bound_arg`, if it
-        /// is not `none`). Format is precisely the same as trailing data of ZIR `call`.
-        args_body: []const Zir.Inst.Index,
+        /// The GIR corresponding to all function arguments (other than `bound_arg`, if it
+        /// is not `none`). Format is precisely the same as trailing data of GIR `call`.
+        args_body: []const Gir.Inst.Index,
         /// This bool will be set to true if any argument evaluated turns out to have an error set or error union type.
         /// This is used by the caller to restore the error return trace when necessary.
         any_arg_is_error: *bool,
@@ -6593,7 +6593,7 @@ const CallArgsInfo = union(enum) {
     fn count(cai: CallArgsInfo) usize {
         return switch (cai) {
             inline .resolved, .call_builtin => |resolved| resolved.args.len,
-            .zir_call => |zir_call| zir_call.num_args + @intFromBool(zir_call.bound_arg != .none),
+            .gir_call => |gir_call| gir_call.num_args + @intFromBool(gir_call.bound_arg != .none),
         };
     }
 
@@ -6604,11 +6604,11 @@ const CallArgsInfo = union(enum) {
                 .call_node_offset = call_builtin.call_node_offset,
                 .arg_index = @intCast(arg_index),
             } }),
-            .zir_call => |zir_call| if (arg_index == 0 and zir_call.bound_arg != .none) {
-                return zir_call.bound_arg_src;
+            .gir_call => |gir_call| if (arg_index == 0 and gir_call.bound_arg != .none) {
+                return gir_call.bound_arg_src;
             } else block.src(.{ .call_arg = .{
-                .call_node_offset = zir_call.call_node_offset,
-                .arg_index = @intCast(arg_index - @intFromBool(zir_call.bound_arg != .none)),
+                .call_node_offset = gir_call.call_node_offset,
+                .arg_index = @intCast(arg_index - @intFromBool(gir_call.bound_arg != .none)),
             } }),
         };
     }
@@ -6633,7 +6633,7 @@ const CallArgsInfo = union(enum) {
         const param_count = func_ty_info.param_types.len;
         const uncoerced_arg: Air.Inst.Ref = switch (cai) {
             inline .resolved, .call_builtin => |resolved| resolved.args[arg_index],
-            .zir_call => |zir_call| arg_val: {
+            .gir_call => |gir_call| arg_val: {
                 // Generate args to comptime params in comptime block
                 const parent_comptime = block.comptime_reason;
                 defer block.comptime_reason = parent_comptime;
@@ -6656,25 +6656,25 @@ const CallArgsInfo = union(enum) {
                     }
                 }
 
-                const has_bound_arg = zir_call.bound_arg != .none;
-                const uncoerced_arg = if (arg_index == 0 and has_bound_arg) zir_call.bound_arg else arg: {
+                const has_bound_arg = gir_call.bound_arg != .none;
+                const uncoerced_arg = if (arg_index == 0 and has_bound_arg) gir_call.bound_arg else arg: {
                     const real_arg_idx = arg_index - @intFromBool(has_bound_arg);
 
                     const arg_body = if (real_arg_idx == 0) blk: {
-                        const start = zir_call.num_args;
-                        const end = @backingInt(zir_call.args_body[0]);
-                        break :blk zir_call.args_body[start..end];
+                        const start = gir_call.num_args;
+                        const end = @backingInt(gir_call.args_body[0]);
+                        break :blk gir_call.args_body[start..end];
                     } else blk: {
-                        const start = @backingInt(zir_call.args_body[real_arg_idx - 1]);
-                        const end = @backingInt(zir_call.args_body[real_arg_idx]);
-                        break :blk zir_call.args_body[start..end];
+                        const start = @backingInt(gir_call.args_body[real_arg_idx - 1]);
+                        const end = @backingInt(gir_call.args_body[real_arg_idx]);
+                        break :blk gir_call.args_body[start..end];
                     };
 
                     // Give the arg its result type
                     const provide_param_ty: Type = maybe_param_ty orelse .generic_poison;
-                    sema.inst_map.putAssumeCapacity(zir_call.call_inst, Air.internedToRef(provide_param_ty.toIntern()));
+                    sema.inst_map.putAssumeCapacity(gir_call.call_inst, Air.internedToRef(provide_param_ty.toIntern()));
                     // Resolve the arg!
-                    break :arg try sema.resolveInlineBody(block, arg_body, zir_call.call_inst);
+                    break :arg try sema.resolveInlineBody(block, arg_body, gir_call.call_inst);
                 };
 
                 if (block.isComptime() and !try sema.isComptimeKnown(uncoerced_arg)) {
@@ -6688,7 +6688,7 @@ const CallArgsInfo = union(enum) {
                 }
 
                 if (sema.typeOf(uncoerced_arg).isError(zcu)) {
-                    zir_call.any_arg_is_error.* = true;
+                    gir_call.any_arg_is_error.* = true;
                 }
 
                 break :arg_val uncoerced_arg;
@@ -6726,7 +6726,7 @@ fn analyzeCall(
     modifier: std.lang.CallModifier,
     ensure_result_used: bool,
     args_info: CallArgsInfo,
-    call_dbg_node: ?Zir.Inst.Index,
+    call_dbg_node: ?Gir.Inst.Index,
     operation: CallOperation,
 ) CompileError!Air.Inst.Ref {
     return sema.analyzeCallImpl(block, callee, func_ty, func_src, call_src, modifier, ensure_result_used, args_info, call_dbg_node, operation, false);
@@ -6742,7 +6742,7 @@ fn analyzeCallImpl(
     modifier: std.lang.CallModifier,
     ensure_result_used: bool,
     args_info: CallArgsInfo,
-    call_dbg_node: ?Zir.Inst.Index,
+    call_dbg_node: ?Gir.Inst.Index,
     operation: CallOperation,
     is_gig_spawn: bool,
 ) CompileError!Air.Inst.Ref {
@@ -6880,22 +6880,22 @@ fn analyzeCallImpl(
     const early_known_inline = inline_requested or block.isComptime();
 
     // These values are undefined if `func_val == null`.
-    const fn_nav: InternPool.Nav, const fn_zir: Zir, const fn_tracked_inst: InternPool.TrackedInst.Index, const fn_zir_inst: Zir.Inst.Index, const fn_zir_info: Zir.FnInfo = if (func_val) |f| b: {
+    const fn_nav: InternPool.Nav, const fn_gir: Gir, const fn_tracked_inst: InternPool.TrackedInst.Index, const fn_gir_inst: Gir.Inst.Index, const fn_gir_info: Gir.FnInfo = if (func_val) |f| b: {
         const info = ip.indexToKey(f.toIntern()).func;
         const nav = ip.getNav(info.owner_nav);
-        const resolved_func_inst = info.zir_body_inst.resolveFull(ip) orelse {
-            return sema.failTransitive(.{ .lost_tracking = info.zir_body_inst });
+        const resolved_func_inst = info.gir_body_inst.resolveFull(ip) orelse {
+            return sema.failTransitive(.{ .lost_tracking = info.gir_body_inst });
         };
         const file = zcu.fileByIndex(resolved_func_inst.file);
-        const zir_info = file.zir.?.getFnInfo(resolved_func_inst.inst);
-        break :b .{ nav, file.zir.?, info.zir_body_inst, resolved_func_inst.inst, zir_info };
+        const gir_info = file.gir.?.getFnInfo(resolved_func_inst.inst);
+        break :b .{ nav, file.gir.?, info.gir_body_inst, resolved_func_inst.inst, gir_info };
     } else .{ undefined, undefined, undefined, undefined, undefined };
 
     // This is the `inst_map` used when evaluating generic parameters and return types.
     var generic_inst_map: InstMap = .{};
     defer generic_inst_map.deinit(gpa);
     if (any_generic_types) {
-        try generic_inst_map.ensureSpaceForInstructions(gpa, fn_zir_info.param_body);
+        try generic_inst_map.ensureSpaceForInstructions(gpa, fn_gir_info.param_body);
     }
 
     // This exists so that `generic_block` below can include a "called from here" note back to this
@@ -6919,7 +6919,7 @@ fn analyzeCallImpl(
         .namespace = fn_nav.analysis.?.namespace,
         .instructions = .empty,
         .inlining = &generic_inlining,
-        .src_baseline = .{ .inst = fn_nav.analysis.?.zir_index, .node = .main },
+        .src_baseline = .{ .inst = fn_nav.analysis.?.gir_index, .node = .main },
         .type_name_ctx = fn_nav.name,
         .type_fqn_ctx = fn_nav.fqn,
     } else undefined;
@@ -6938,8 +6938,8 @@ fn analyzeCallImpl(
 
             // We must discover the generic parameter type.
             assert(any_generic_types);
-            const param_inst_idx = fn_zir_info.param_body[arg_idx];
-            const param_inst = fn_zir.instructions.get(@backingInt(param_inst_idx));
+            const param_inst_idx = fn_gir_info.param_body[arg_idx];
+            const param_inst = fn_gir.instructions.get(@backingInt(param_inst_idx));
             switch (param_inst.tag) {
                 .param_anytype, .param_anytype_comptime => break :ty .generic_poison,
                 .param, .param_comptime => {},
@@ -6955,10 +6955,10 @@ fn analyzeCallImpl(
                 sema.code = old_code;
                 sema.inst_map = old_inst_map;
             }
-            sema.code = fn_zir;
+            sema.code = fn_gir;
             sema.inst_map = generic_inst_map;
 
-            const extra = sema.code.extraData(Zir.Inst.Param, param_inst.data.pl_tok.payload_index);
+            const extra = sema.code.extraData(Gir.Inst.Param, param_inst.data.pl_tok.payload_index);
             const param_src = generic_block.tokenOffset(param_inst.data.pl_tok.src_tok);
             const body = sema.code.bodySlice(extra.end, extra.data.type.body_len);
 
@@ -6997,7 +6997,7 @@ fn analyzeCallImpl(
 
         if (any_generic_types) {
             // We need to put the argument into `generic_inst_map` so that other parameters can refer to it.
-            const param_inst_idx = fn_zir_info.param_body[arg_idx];
+            const param_inst_idx = fn_gir_info.param_body[arg_idx];
             const declared_comptime = if (std.math.cast(u5, arg_idx)) |i| func_ty_info.paramIsComptime(i) else false;
             const param_is_comptime = declared_comptime or arg_ty.comptimeOnly(zcu);
             // We allow comptime-known arguments to propagate to generic types not only for comptime
@@ -7042,7 +7042,7 @@ fn analyzeCallImpl(
     const resolved_ret_ty: Type = ret_ty: {
         if (!any_generic_types) break :ret_ty .fromInterned(func_ty_info.return_type);
 
-        const maybe_poison_bare = if (fn_zir_info.inferred_error_set) maybe_poison: {
+        const maybe_poison_bare = if (fn_gir_info.inferred_error_set) maybe_poison: {
             break :maybe_poison ip.errorUnionPayload(func_ty_info.return_type);
         } else func_ty_info.return_type;
 
@@ -7059,7 +7059,7 @@ fn analyzeCallImpl(
             sema.code = old_code;
             sema.inst_map = old_inst_map;
         }
-        sema.code = fn_zir;
+        sema.code = fn_gir;
         sema.inst_map = generic_inst_map;
 
         generic_block.comptime_reason = .{ .reason = .{
@@ -7067,17 +7067,17 @@ fn analyzeCallImpl(
             .src = func_ret_ty_src,
         } };
 
-        const bare_ty = if (fn_zir_info.ret_ty_ref != .none) bare: {
-            assert(fn_zir_info.ret_ty_body.len == 0);
-            break :bare try sema.resolveType(&generic_block, func_ret_ty_src, fn_zir_info.ret_ty_ref);
+        const bare_ty = if (fn_gir_info.ret_ty_ref != .none) bare: {
+            assert(fn_gir_info.ret_ty_body.len == 0);
+            break :bare try sema.resolveType(&generic_block, func_ret_ty_src, fn_gir_info.ret_ty_ref);
         } else bare: {
-            assert(fn_zir_info.ret_ty_body.len != 0);
-            const ty_ref = try sema.resolveInlineBody(&generic_block, fn_zir_info.ret_ty_body, fn_zir_inst);
+            assert(fn_gir_info.ret_ty_body.len != 0);
+            const ty_ref = try sema.resolveInlineBody(&generic_block, fn_gir_info.ret_ty_body, fn_gir_inst);
             break :bare try sema.analyzeAsType(&generic_block, func_ret_ty_src, .fn_ret_ty, ty_ref);
         };
         assert(bare_ty.toIntern() != .generic_poison_type);
 
-        const full_ty = if (fn_zir_info.inferred_error_set) full: {
+        const full_ty = if (fn_gir_info.inferred_error_set) full: {
             try sema.validateErrorUnionPayloadType(block, bare_ty, func_ret_ty_src);
             const set = ip.errorUnionSet(func_ty_info.return_type);
             break :full try pt.errorUnionType(.fromInterned(set), bare_ty);
@@ -7138,7 +7138,7 @@ fn analyzeCallImpl(
         };
     }
 
-    if (call_dbg_node) |some| try sema.zirDbgStmt(block, some);
+    if (call_dbg_node) |some| try sema.girDbgStmt(block, some);
 
     const is_inline_call = block.isComptime() or inline_requested;
 
@@ -7215,15 +7215,15 @@ fn analyzeCallImpl(
                 }
             }
 
-            const bare_ret_ty = if (fn_zir_info.inferred_error_set) t: {
+            const bare_ret_ty = if (fn_gir_info.inferred_error_set) t: {
                 break :t resolved_ret_ty.errorUnionPayload(zcu);
             } else resolved_ret_ty;
 
             // Remap generic `region(...)` parameter-index bits onto runtime parameter indices.
             var runtime_region_deps: u32 = 0;
-            const orig_deps = Zir.ReturnRegionDeps.fromU32(func_ty_info.return_region_deps);
+            const orig_deps = Gir.ReturnRegionDeps.fromU32(func_ty_info.return_region_deps);
             if (orig_deps.hasAnnotation()) {
-                var rt_deps: Zir.ReturnRegionDeps = .{ .is_explicit = true };
+                var rt_deps: Gir.ReturnRegionDeps = .{ .is_explicit = true };
                 var rt_idx: usize = 0;
                 for (comptime_args, 0..) |ca, orig_i| {
                     if (ca == .none) {
@@ -7251,7 +7251,7 @@ fn analyzeCallImpl(
                 .is_noinline = func_ty_info.is_noinline,
                 .is_unsafe = func_ty_info.is_unsafe,
                 .return_region_deps = runtime_region_deps,
-                .inferred_error_set = fn_zir_info.inferred_error_set,
+                .inferred_error_set = fn_gir_info.inferred_error_set,
                 .generic_owner = func_val.?.toIntern(),
                 .comptime_args = comptime_args,
                 .anon_name_counter = &zcu.anon_name_counter,
@@ -7428,7 +7428,7 @@ fn analyzeCallImpl(
     }
 
     // For an inline call, we depend on the source code of the whole function definition.
-    try sema.declareDependency(.{ .src_hash = fn_nav.analysis.?.zir_index });
+    try sema.declareDependency(.{ .src_hash = fn_nav.analysis.?.gir_index });
 
     try sema.emitBackwardBranch(block, call_src);
 
@@ -7493,17 +7493,17 @@ fn analyzeCallImpl(
         sema.error_return_trace_index_on_fn_entry = old_error_return_trace_index_on_fn_entry;
     }
     sema.inst_map = .{};
-    sema.code = fn_zir;
+    sema.code = fn_gir;
     sema.func_index = func_val.?.toIntern();
-    sema.fn_ret_ty = if (fn_zir_info.inferred_error_set) try pt.errorUnionType(
+    sema.fn_ret_ty = if (fn_gir_info.inferred_error_set) try pt.errorUnionType(
         .fromInterned(.adhoc_inferred_error_set_type),
         resolved_ret_ty.errorUnionPayload(zcu),
     ) else resolved_ret_ty;
-    sema.fn_ret_ty_ies = if (fn_zir_info.inferred_error_set) &new_ies else null;
+    sema.fn_ret_ty_ies = if (fn_gir_info.inferred_error_set) &new_ies else null;
 
-    try sema.inst_map.ensureSpaceForInstructions(gpa, fn_zir_info.param_body);
+    try sema.inst_map.ensureSpaceForInstructions(gpa, fn_gir_info.param_body);
     for (args, 0..) |arg, arg_idx| {
-        sema.inst_map.putAssumeCapacityNoClobber(fn_zir_info.param_body[arg_idx], arg);
+        sema.inst_map.putAssumeCapacityNoClobber(fn_gir_info.param_body[arg_idx], arg);
     }
 
     const need_debug_scope = !block.isComptime() and !block.is_typeof and !block.ownerModule().strip;
@@ -7542,7 +7542,7 @@ fn analyzeCallImpl(
         .runtime_cond = block.runtime_cond,
         .runtime_loop = block.runtime_loop,
         .runtime_index = block.runtime_index,
-        .src_baseline = .{ .inst = fn_nav.analysis.?.zir_index, .node = .main },
+        .src_baseline = .{ .inst = fn_nav.analysis.?.gir_index, .node = .main },
         .type_name_ctx = fn_nav.name,
         .type_fqn_ctx = fn_nav.fqn,
     };
@@ -7564,17 +7564,17 @@ fn analyzeCallImpl(
     }
 
     if (!block.isComptime() and !block.is_typeof) {
-        const zir_tags = sema.code.instructions.items(.tag);
-        const zir_datas = sema.code.instructions.items(.data);
-        for (fn_zir_info.param_body) |inst| switch (zir_tags[@backingInt(inst)]) {
+        const gir_tags = sema.code.instructions.items(.tag);
+        const gir_datas = sema.code.instructions.items(.data);
+        for (fn_gir_info.param_body) |inst| switch (gir_tags[@backingInt(inst)]) {
             .param, .param_comptime => {
-                const extra = sema.code.extraData(Zir.Inst.Param, zir_datas[@backingInt(inst)].pl_tok.payload_index);
+                const extra = sema.code.extraData(Gir.Inst.Param, gir_datas[@backingInt(inst)].pl_tok.payload_index);
                 const param_name = sema.code.nullTerminatedString(extra.data.name);
                 const air_inst = sema.inst_map.get(inst).?;
                 try sema.addDbgVar(&child_block, air_inst, .dbg_arg_inline, param_name);
             },
             .param_anytype, .param_anytype_comptime => {
-                const param_name = zir_datas[@backingInt(inst)].str_tok.get(sema.code);
+                const param_name = gir_datas[@backingInt(inst)].str_tok.get(sema.code);
                 const air_inst = sema.inst_map.get(inst).?;
                 try sema.addDbgVar(&child_block, air_inst, .dbg_arg_inline, param_name);
             },
@@ -7605,7 +7605,7 @@ fn analyzeCallImpl(
     const old_branch_count = sema.branch_count;
 
     const result_raw: Air.Inst.Ref = result: {
-        sema.analyzeFnBody(&child_block, fn_zir_info.body) catch |err| switch (err) {
+        sema.analyzeFnBody(&child_block, fn_gir_info.body) catch |err| switch (err) {
             error.ComptimeReturn => break :result inlining.comptime_result,
             else => |e| return e,
         };
@@ -7667,13 +7667,13 @@ fn handleTailCall(sema: *Sema, block: *Block, call_src: LazySrcLoc, func_ty: Typ
     return .unreachable_value;
 }
 
-fn zirIntType(sema: *Sema, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girIntType(sema: *Sema, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const int_type = sema.code.instructions.items(.data)[@backingInt(inst)].int_type;
     const ty = try sema.pt.intType(int_type.signedness, int_type.bit_count);
     return Air.internedToRef(ty.toIntern());
 }
 
-fn zirOptionalType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girOptionalType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -7689,7 +7689,7 @@ fn zirOptionalType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErro
     return Air.internedToRef(opt_type.toIntern());
 }
 
-fn zirArrayInitElemType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girArrayInitElemType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const bin = sema.code.instructions.items(.data)[@backingInt(inst)].bin;
@@ -7703,7 +7703,7 @@ fn zirArrayInitElemType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compil
     return .fromType(elem_ty);
 }
 
-fn zirElemType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girElemType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const un_node = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -7719,7 +7719,7 @@ fn zirElemType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return Air.internedToRef(ptr_ty.childType(zcu).toIntern());
 }
 
-fn zirIndexablePtrElemType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girIndexablePtrElemType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const un_node = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -7733,7 +7733,7 @@ fn zirIndexablePtrElemType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Com
     return Air.internedToRef(elem_ty.toIntern());
 }
 
-fn zirSplatOpResultType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girSplatOpResultType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const un_node = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -7748,11 +7748,11 @@ fn zirSplatOpResultType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compil
     return Air.internedToRef(vec_ty.childType(zcu).toIntern());
 }
 
-fn zirVectorType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girVectorType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const len_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const elem_type_src = block.builtinCallArgSrc(inst_data.src_node, 1);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const len: u32 = @intCast(try sema.resolveInt(block, len_src, extra.lhs, .u32, .{ .simple = .vector_length }));
     const elem_type = try sema.resolveType(block, elem_type_src, extra.rhs);
     try sema.checkVectorElemType(block, elem_type_src, elem_type);
@@ -7763,9 +7763,9 @@ fn zirVectorType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     return Air.internedToRef(vector_type.toIntern());
 }
 
-fn zirArrayType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girArrayType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const len_src = block.src(.{ .node_offset_array_type_len = inst_data.src_node });
     const elem_src = block.src(.{ .node_offset_array_type_elem = inst_data.src_node });
     const len = try sema.resolveInt(block, len_src, extra.lhs, .usize, .{ .simple = .array_length });
@@ -7779,7 +7779,7 @@ fn zirArrayType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     return Air.internedToRef(array_ty.toIntern());
 }
 
-fn zirArrayTypeSentinel(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girArrayTypeSentinel(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -7788,7 +7788,7 @@ fn zirArrayTypeSentinel(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compil
     const ip = &zcu.intern_pool;
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.ArrayTypeSentinel, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.ArrayTypeSentinel, inst_data.payload_index).data;
     const len_src = block.src(.{ .node_offset_array_type_len = inst_data.src_node });
     const sentinel_src = block.src(.{ .node_offset_array_type_sentinel = inst_data.src_node });
     const elem_src = block.src(.{ .node_offset_array_type_elem = inst_data.src_node });
@@ -7822,7 +7822,7 @@ fn validateArrayElemType(sema: *Sema, block: *Block, elem_type: Type, elem_src: 
     }
 }
 
-fn zirAnyframeType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girAnyframeType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     if (true) {
         return sema.failWithUseOfAsync(block, block.nodeOffset(inst_data.src_node));
@@ -7835,11 +7835,11 @@ fn zirAnyframeType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErro
     return Air.internedToRef(anyframe_type.toIntern());
 }
 
-fn zirErrorUnionType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girErrorUnionType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs_src = block.src(.{ .node_offset_bin_lhs = inst_data.src_node });
     const rhs_src = block.src(.{ .node_offset_bin_rhs = inst_data.src_node });
     const error_set = try sema.resolveType(block, lhs_src, extra.lhs);
@@ -7869,7 +7869,7 @@ fn validateErrorUnionPayloadType(sema: *Sema, block: *Block, payload_ty: Type, p
     }
 }
 
-fn zirErrorValue(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girErrorValue(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     _ = block;
 
     const pt = sema.pt;
@@ -7895,11 +7895,11 @@ fn zirErrorValue(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     } })));
 }
 
-fn zirIntFromError(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girIntFromError(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const operand_src = block.builtinCallArgSrc(extra.node, 0);
     const uncasted_operand = sema.resolveInst(extra.operand);
@@ -7934,13 +7934,13 @@ fn zirIntFromError(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstD
     return block.addTyOp(.int_from_error, err_int_ty, operand);
 }
 
-fn zirErrorFromInt(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girErrorFromInt(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const io = zcu.comp.io;
     const ip = &zcu.intern_pool;
 
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const operand_src = block.builtinCallArgSrc(extra.node, 0);
     const uncasted_operand = sema.resolveInst(extra.operand);
@@ -7972,12 +7972,12 @@ fn zirErrorFromInt(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstD
     return block.addTyOp(.error_from_int, .anyerror, operand);
 }
 
-fn zirMergeErrorSets(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girMergeErrorSets(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const lhs_src = block.src(.{ .node_offset_bin_lhs = inst_data.src_node });
     const rhs_src = block.src(.{ .node_offset_bin_rhs = inst_data.src_node });
@@ -8025,7 +8025,7 @@ fn zirMergeErrorSets(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileEr
     return Air.internedToRef(err_set_ty.toIntern());
 }
 
-fn zirEnumLiteral(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girEnumLiteral(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     _ = block;
 
     const pt = sema.pt;
@@ -8041,7 +8041,7 @@ fn zirEnumLiteral(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     })));
 }
 
-fn zirDeclLiteral(sema: *Sema, block: *Block, inst: Zir.Inst.Index, do_coerce: bool) CompileError!Air.Inst.Ref {
+fn girDeclLiteral(sema: *Sema, block: *Block, inst: Gir.Inst.Index, do_coerce: bool) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -8050,7 +8050,7 @@ fn zirDeclLiteral(sema: *Sema, block: *Block, inst: Zir.Inst.Index, do_coerce: b
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.Field, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Field, inst_data.payload_index).data;
     const name = try zcu.intern_pool.getOrPutString(
         gpa,
         io,
@@ -8106,7 +8106,7 @@ fn analyzeDeclLiteral(
     }
 }
 
-fn zirIntFromEnum(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girIntFromEnum(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -8148,11 +8148,11 @@ fn zirIntFromEnum(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     return block.addTyOp(.bit_cast, int_tag_ty, enum_tag);
 }
 
-fn zirEnumFromInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girEnumFromInt(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const dest_ty = try sema.resolveDestType(block, src, extra.lhs, .remove_eu_opt, "@enumFromInt");
@@ -8206,10 +8206,10 @@ fn zirEnumFromInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
 }
 
 /// Pointer in, pointer out.
-fn zirOptionalPayloadPtr(
+fn girOptionalPayloadPtr(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     safety_check: bool,
 ) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -8302,10 +8302,10 @@ fn analyzeOptionalPayloadPtr(
 }
 
 /// Value in, value out.
-fn zirOptionalPayload(
+fn girOptionalPayload(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     safety_check: bool,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
@@ -8356,10 +8356,10 @@ fn zirOptionalPayload(
 }
 
 /// Value in, value out
-fn zirErrUnionPayload(
+fn girErrUnionPayload(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -8414,10 +8414,10 @@ fn analyzeErrUnionPayload(
 }
 
 /// Pointer in, pointer out.
-fn zirErrUnionPayloadPtr(
+fn girErrUnionPayloadPtr(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const operand = sema.resolveInst(inst_data.operand);
@@ -8517,7 +8517,7 @@ fn analyzeErrUnionPayloadPtr(
 }
 
 /// Value in, value out
-fn zirErrUnionCode(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girErrUnionCode(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const operand = sema.resolveInst(inst_data.operand);
@@ -8550,7 +8550,7 @@ fn analyzeErrUnionCode(sema: *Sema, block: *Block, src: LazySrcLoc, operand: Air
 }
 
 /// Pointer in, value out
-fn zirErrUnionCodePtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girErrUnionCodePtr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const operand = sema.resolveInst(inst_data.operand);
@@ -8585,10 +8585,10 @@ fn analyzeErrUnionCodePtr(sema: *Sema, block: *Block, src: LazySrcLoc, operand: 
     return block.addTyOp(.unwrap_errunion_err_ptr, result_ty, operand);
 }
 
-fn zirFunc(
+fn girFunc(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     inferred_error_set: bool,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
@@ -8599,7 +8599,7 @@ fn zirFunc(
     const ip = &zcu.intern_pool;
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Func, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.Func, inst_data.payload_index);
     const target = zcu.getTarget();
     const ret_ty_src = block.src(.{ .node_offset_fn_type_ret_ty = inst_data.src_node });
     const src = block.nodeOffset(inst_data.src_node);
@@ -8611,7 +8611,7 @@ fn zirFunc(
     else switch (extra.data.ret_ty.body_len) {
         0 => .void,
         1 => blk: {
-            const ret_ty_ref: Zir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
+            const ret_ty_ref: Gir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
             extra_index += 1;
             break :blk try sema.resolveType(block, ret_ty_src, ret_ty_ref);
         },
@@ -8624,11 +8624,11 @@ fn zirFunc(
         },
     };
 
-    var src_locs: Zir.Inst.Func.SrcLocs = undefined;
+    var src_locs: Gir.Inst.Func.SrcLocs = undefined;
     const has_body = extra.data.body_len != 0;
     if (has_body) {
         extra_index += extra.data.body_len;
-        src_locs = sema.code.extraData(Zir.Inst.Func.SrcLocs, extra_index).data;
+        src_locs = sema.code.extraData(Gir.Inst.Func.SrcLocs, extra_index).data;
     }
 
     // If this instruction has a body, then it's a function declaration, and we decide
@@ -8637,12 +8637,12 @@ fn zirFunc(
     const cc: std.lang.CallingConvention = if (has_body) cc: {
         const func_decl_nav = sema.owner.unwrap().nav_val;
         const fn_is_exported = exported: {
-            const decl_ti = ip.getNav(func_decl_nav).analysis.?.zir_index;
+            const decl_ti = ip.getNav(func_decl_nav).analysis.?.gir_index;
             const decl_inst = decl_ti.resolve(ip) orelse {
                 return sema.failTransitive(.{ .lost_tracking = decl_ti });
             };
-            const zir_decl = sema.code.getDeclaration(decl_inst);
-            break :exported zir_decl.linkage == .@"export";
+            const gir_decl = sema.code.getDeclaration(decl_inst);
+            break :exported gir_decl.linkage == .@"export";
         };
         if (fn_is_exported) {
             break :cc target.cCallingConvention() orelse {
@@ -8686,8 +8686,8 @@ fn resolveGenericBody(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    body: []const Zir.Inst.Index,
-    func_inst: Zir.Inst.Index,
+    body: []const Gir.Inst.Index,
+    func_inst: Gir.Inst.Index,
     dest_ty: Type,
     reason: ComptimeReason,
 ) !Value {
@@ -9217,14 +9217,14 @@ fn funcCommon(
     sema: *Sema,
     block: *Block,
     src_node_offset: frontend.Ast.Node.Offset,
-    func_inst: Zir.Inst.Index,
+    func_inst: Gir.Inst.Index,
     cc: std.lang.CallingConvention,
     /// this might be Type.generic_poison
     bare_return_type: Type,
     var_args: bool,
     inferred_error_set: bool,
     has_body: bool,
-    src_locs: Zir.Inst.Func.SrcLocs,
+    src_locs: Gir.Inst.Func.SrcLocs,
     noalias_bits: u32,
     is_noinline: bool,
     is_unsafe: bool,
@@ -9320,7 +9320,7 @@ fn funcCommon(
             .is_unsafe = is_unsafe,
             .return_region_deps = return_region_deps,
 
-            .zir_body_inst = try block.trackZir(func_inst),
+            .gir_body_inst = try block.trackGir(func_inst),
             .lbrace_line = src_locs.lbrace_line,
             .rbrace_line = src_locs.rbrace_line,
             .lbrace_column = @as(u16, @truncate(src_locs.columns)),
@@ -9346,7 +9346,7 @@ fn funcCommon(
             .ty = func_ty,
             .cc = cc,
             .is_noinline = is_noinline,
-            .zir_body_inst = try block.trackZir(func_inst),
+            .gir_body_inst = try block.trackGir(func_inst),
             .lbrace_line = src_locs.lbrace_line,
             .rbrace_line = src_locs.rbrace_line,
             .lbrace_column = @as(u16, @truncate(src_locs.columns)),
@@ -9357,16 +9357,16 @@ fn funcCommon(
     return .fromIntern(func_ty);
 }
 
-fn zirParam(
+fn girParam(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     comptime_syntax: bool,
 ) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_tok;
     const src = block.tokenOffset(inst_data.src_tok);
-    const extra = sema.code.extraData(Zir.Inst.Param, inst_data.payload_index);
-    const param_name: Zir.NullTerminatedString = extra.data.name;
+    const extra = sema.code.extraData(Gir.Inst.Param, inst_data.payload_index);
+    const param_name: Gir.NullTerminatedString = extra.data.name;
     const body = sema.code.bodySlice(extra.end, extra.data.type.body_len);
 
     const param_ty: Type = if (extra.data.type.is_generic) .generic_poison else ty: {
@@ -9388,14 +9388,14 @@ fn zirParam(
     });
 }
 
-fn zirParamAnytype(
+fn girParamAnytype(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     comptime_syntax: bool,
 ) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].str_tok;
-    const param_name: Zir.NullTerminatedString = inst_data.start;
+    const param_name: Gir.NullTerminatedString = inst_data.start;
 
     try block.params.append(sema.arena, .{
         .ty = .generic_poison_type,
@@ -9404,17 +9404,17 @@ fn zirParamAnytype(
     });
 }
 
-fn zirAsNode(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girAsNode(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.As, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.As, inst_data.payload_index).data;
     return sema.analyzeAs(block, src, extra.dest_type, extra.operand, false);
 }
 
-fn zirAsShiftOperand(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girAsShiftOperand(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.As, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.As, inst_data.payload_index).data;
     return sema.analyzeAs(block, src, extra.dest_type, extra.operand, true);
 }
 
@@ -9422,21 +9422,21 @@ fn analyzeAs(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_dest_type: Zir.Inst.Ref,
-    zir_operand: Zir.Inst.Ref,
+    gir_dest_type: Gir.Inst.Ref,
+    gir_operand: Gir.Inst.Ref,
     no_cast_to_comptime_int: bool,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
-    const operand = sema.resolveInst(zir_operand);
-    const dest_ty = try sema.resolveTypeOrPoison(block, src, zir_dest_type) orelse return operand;
+    const operand = sema.resolveInst(gir_operand);
+    const dest_ty = try sema.resolveTypeOrPoison(block, src, gir_dest_type) orelse return operand;
     switch (dest_ty.zigTypeTag(zcu)) {
         .@"opaque" => return sema.fail(block, src, "cannot cast to opaque type '{f}'", .{dest_ty.fmt(zcu)}),
         .noreturn => return sema.fail(block, src, "cannot cast to noreturn", .{}),
         else => {},
     }
 
-    const is_ret = if (zir_dest_type.toIndex()) |ptr_index|
+    const is_ret = if (gir_dest_type.toIndex()) |ptr_index|
         sema.code.instructions.items(.tag)[@backingInt(ptr_index)] == .ret_type
     else
         false;
@@ -9446,7 +9446,7 @@ fn analyzeAs(
     };
 }
 
-fn zirIntFromPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girIntFromPtr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -9501,7 +9501,7 @@ fn zirIntFromPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     return block.addTyOp(.int_from_ptr, dest_ty, operand);
 }
 
-fn zirFieldPtrLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFieldPtrLoad(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -9511,7 +9511,7 @@ fn zirFieldPtrLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErro
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const field_name_src = block.src(.{ .node_offset_field_name = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.Field, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Field, inst_data.payload_index).data;
     const field_name = try zcu.intern_pool.getOrPutString(
         gpa,
         io,
@@ -9523,7 +9523,7 @@ fn zirFieldPtrLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErro
     return fieldPtrLoad(sema, block, src, object_ptr, field_name, field_name_src);
 }
 
-fn zirFieldPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFieldPtr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -9533,7 +9533,7 @@ fn zirFieldPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const field_name_src = block.src(.{ .node_offset_field_name = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.Field, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Field, inst_data.payload_index).data;
     const field_name = try zcu.intern_pool.getOrPutString(
         gpa,
         io,
@@ -9545,7 +9545,7 @@ fn zirFieldPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return sema.fieldPtr(block, src, object_ptr, field_name, field_name_src, false);
 }
 
-fn zirStructInitFieldPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girStructInitFieldPtr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -9555,7 +9555,7 @@ fn zirStructInitFieldPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compi
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const field_name_src = block.src(.{ .node_offset_field_name_init = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.Field, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Field, inst_data.payload_index).data;
     const field_name = try zcu.intern_pool.getOrPutString(
         gpa,
         io,
@@ -9583,31 +9583,31 @@ fn zirStructInitFieldPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compi
     }
 }
 
-fn zirFieldPtrNamedLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFieldPtrNamedLoad(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const field_name_src = block.builtinCallArgSrc(inst_data.src_node, 1);
-    const extra = sema.code.extraData(Zir.Inst.FieldNamed, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.FieldNamed, inst_data.payload_index).data;
     const object_ptr = sema.resolveInst(extra.lhs);
     const field_name = try sema.resolveConstStringIntern(block, field_name_src, extra.field_name, .{ .simple = .field_name });
     return fieldPtrLoad(sema, block, src, object_ptr, field_name, field_name_src);
 }
 
-fn zirFieldPtrNamed(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFieldPtrNamed(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const field_name_src = block.builtinCallArgSrc(inst_data.src_node, 1);
-    const extra = sema.code.extraData(Zir.Inst.FieldNamed, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.FieldNamed, inst_data.payload_index).data;
     const object_ptr = sema.resolveInst(extra.lhs);
     const field_name = try sema.resolveConstStringIntern(block, field_name_src, extra.field_name, .{ .simple = .field_name });
     return sema.fieldPtr(block, src, object_ptr, field_name, field_name_src, false);
 }
 
-fn zirIntCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girIntCast(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
 
     const dest_ty = try sema.resolveDestType(block, src, extra.lhs, .remove_eu_opt, "@intCast");
     const operand = sema.resolveInst(extra.rhs);
@@ -9673,13 +9673,13 @@ fn intCast(
     return block.addTyOp(.int_cast, dest_ty, operand);
 }
 
-fn zirBitcast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girBitcast(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
 
     const dest_ty = try sema.resolveDestType(block, src, extra.lhs, .remove_eu_opt, "@bitCast");
     const operand = sema.resolveInst(extra.rhs);
@@ -9778,7 +9778,7 @@ fn zirBitcast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     return block.addTyOp(.bit_cast, dest_ty, operand);
 }
 
-fn zirBackingInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girBackingInt(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const gpa = zcu.comp.gpa;
@@ -9836,7 +9836,7 @@ fn zirBackingInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     return block.addTyOp(.bit_cast, backing_int_ty, int_backed_ref);
 }
 
-fn zirFromBackingIntArgTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFromBackingIntArgTy(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -9862,17 +9862,17 @@ fn zirFromBackingIntArgTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Comp
     return .fromType(dest_ty.backingIntType(zcu));
 }
 
-fn zirFromBackingInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFromBackingInt(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
 
-    // Type has already been validated and layout-resolved by `zirFromBackingIntArgTy`.
+    // Type has already been validated and layout-resolved by `girFromBackingIntArgTy`.
     const dest_ty = try sema.resolveDestType(block, .unneeded, extra.lhs, .remove_eu_opt, undefined);
     dest_ty.assertHasLayout(zcu);
 
@@ -9914,13 +9914,13 @@ fn zirFromBackingInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileEr
     return block.addTyOp(.bit_cast, dest_ty, backing_int_ref);
 }
 
-fn zirFloatCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFloatCast(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
 
     const dest_ty = try sema.resolveDestType(block, src, extra.lhs, .remove_eu_opt, "@floatCast");
     const dest_scalar_ty = dest_ty.scalarType(zcu);
@@ -9979,10 +9979,10 @@ fn zirFloatCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     return block.addTyOp(.fptrunc, dest_ty, operand);
 }
 
-fn zirElemVal(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girElemVal(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const array = sema.resolveInst(extra.lhs);
     const elem_index = sema.resolveInst(extra.rhs);
     const elem = try sema.elemVal(block, src, array, elem_index, src, false);
@@ -9990,11 +9990,11 @@ fn zirElemVal(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     return elem;
 }
 
-fn zirElemPtrLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girElemPtrLoad(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const elem_index_src = block.src(.{ .node_offset_array_access_index = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const array_ptr = sema.resolveInst(extra.lhs);
     const uncoerced_elem_index = sema.resolveInst(extra.rhs);
     if (try sema.resolveDefinedValue(block, src, array_ptr)) |array_ptr_val| {
@@ -10013,7 +10013,7 @@ fn zirElemPtrLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     return loaded;
 }
 
-fn zirElemValImm(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girElemValImm(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].elem_val_imm;
     const array = sema.resolveInst(inst_data.operand);
     const elem_index = try sema.pt.intRef(.usize, inst_data.idx);
@@ -10022,12 +10022,12 @@ fn zirElemValImm(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     return elem;
 }
 
-fn zirElemPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girElemPtr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const array_ptr = sema.resolveInst(extra.lhs);
     const elem_index = sema.resolveInst(extra.rhs);
     const indexable_ty = sema.typeOf(array_ptr);
@@ -10050,23 +10050,23 @@ fn zirElemPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     return sema.elemPtrOneLayerOnly(block, src, array_ptr, elem_index, src, false, false);
 }
 
-fn zirElemPtrNode(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girElemPtrNode(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const elem_index_src = block.src(.{ .node_offset_array_access_index = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const array_ptr = sema.resolveInst(extra.lhs);
     const uncoerced_elem_index = sema.resolveInst(extra.rhs);
     const elem_index = try sema.coerce(block, .usize, uncoerced_elem_index, elem_index_src);
     return sema.elemPtr(block, src, array_ptr, elem_index, elem_index_src, false, true);
 }
 
-fn zirArrayInitElemPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girArrayInitElemPtr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.ElemPtrImm, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.ElemPtrImm, inst_data.payload_index).data;
     const array_ptr = sema.resolveInst(extra.ptr);
     const elem_index = try pt.intRef(.usize, extra.index);
     const array_ty = sema.typeOf(array_ptr).childType(zcu);
@@ -10080,10 +10080,10 @@ fn zirArrayInitElemPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Compile
     return sema.elemPtr(block, src, array_ptr, elem_index, src, true, true);
 }
 
-fn zirSliceStart(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girSliceStart(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.SliceStart, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.SliceStart, inst_data.payload_index).data;
     const array_ptr = sema.resolveInst(extra.lhs);
     const start = sema.resolveInst(extra.start);
     const ptr_src = block.src(.{ .node_offset_slice_ptr = inst_data.src_node });
@@ -10093,10 +10093,10 @@ fn zirSliceStart(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     return sema.analyzeSlice(block, src, array_ptr, start, .none, .none, LazySrcLoc.unneeded, ptr_src, start_src, end_src, false);
 }
 
-fn zirSliceEnd(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girSliceEnd(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.SliceEnd, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.SliceEnd, inst_data.payload_index).data;
     const array_ptr = sema.resolveInst(extra.lhs);
     const start = sema.resolveInst(extra.start);
     const end = sema.resolveInst(extra.end);
@@ -10107,11 +10107,11 @@ fn zirSliceEnd(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return sema.analyzeSlice(block, src, array_ptr, start, end, .none, LazySrcLoc.unneeded, ptr_src, start_src, end_src, false);
 }
 
-fn zirSliceSentinel(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girSliceSentinel(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const sentinel_src = block.src(.{ .node_offset_slice_sentinel = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.SliceSentinel, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.SliceSentinel, inst_data.payload_index).data;
     const array_ptr = sema.resolveInst(extra.lhs);
     const start = sema.resolveInst(extra.start);
     const end: Air.Inst.Ref = if (extra.end == .none) .none else sema.resolveInst(extra.end);
@@ -10123,10 +10123,10 @@ fn zirSliceSentinel(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
     return sema.analyzeSlice(block, src, array_ptr, start, end, sentinel, sentinel_src, ptr_src, start_src, end_src, false);
 }
 
-fn zirSliceLength(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girSliceLength(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.SliceLength, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.SliceLength, inst_data.payload_index).data;
     const array_ptr = sema.resolveInst(extra.lhs);
     const start = sema.resolveInst(extra.start);
     const len = sema.resolveInst(extra.len);
@@ -10142,7 +10142,7 @@ fn zirSliceLength(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     return sema.analyzeSlice(block, src, array_ptr, start, len, sentinel, sentinel_src, ptr_src, start_src, end_src, true);
 }
 
-fn zirSliceSentinelTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girSliceSentinelTy(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
@@ -10179,17 +10179,17 @@ fn zirSliceSentinelTy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileE
     return Air.internedToRef(sentinel_ty.toIntern());
 }
 
-fn zirSwitchBlockErrUnion(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girSwitchBlockErrUnion(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const gpa = sema.gpa;
 
-    const zir_switch = sema.code.getSwitchBlock(inst);
-    const src_node_offset = zir_switch.catch_or_if_src_node_offset.unwrap().?;
+    const gir_switch = sema.code.getSwitchBlock(inst);
+    const src_node_offset = gir_switch.catch_or_if_src_node_offset.unwrap().?;
     const src = block.src(.{ .node_offset_main_token = src_node_offset });
     const operand_src = block.src(.{ .node_offset_if_cond = src_node_offset });
 
-    assert(!zir_switch.has_continue); // wrong codepath!
+    assert(!gir_switch.has_continue); // wrong codepath!
 
     const block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
     try sema.air_instructions.append(gpa, .{
@@ -10197,7 +10197,7 @@ fn zirSwitchBlockErrUnion(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Comp
         .data = undefined,
     });
     var label: Block.Label = .{
-        .zir_block = inst,
+        .gir_block = inst,
         .merges = .{
             .src_locs = .empty,
             .results = .empty,
@@ -10211,7 +10211,7 @@ fn zirSwitchBlockErrUnion(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Comp
     defer child_block.instructions.deinit(gpa);
     defer merges.deinit(gpa);
 
-    const non_err_case = zir_switch.non_err_case.?;
+    const non_err_case = gir_switch.non_err_case.?;
 
     var non_err_block: Block = child_block.makeSubBlock();
     non_err_block.runtime_loop = null;
@@ -10232,7 +10232,7 @@ fn zirSwitchBlockErrUnion(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Comp
     // Lastly, we analyze the error prong(s) as a regular switch.
 
     const raw_switch_operand, const non_err_cond, const non_err_hint = non_err: {
-        const eu_maybe_ptr = sema.resolveInst(zir_switch.main_operand);
+        const eu_maybe_ptr = sema.resolveInst(gir_switch.main_operand);
         const err_union_ty: Type = err_union_ty: {
             const raw_operand_ty = sema.typeOf(eu_maybe_ptr);
             if (!non_err_case.operand_is_ref) break :err_union_ty raw_operand_ty;
@@ -10286,18 +10286,18 @@ fn zirSwitchBlockErrUnion(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Comp
         };
     };
 
-    const validated_switch = try sema.validateSwitchBlock(block, raw_switch_operand, false, inst, &zir_switch);
+    const validated_switch = try sema.validateSwitchBlock(block, raw_switch_operand, false, inst, &gir_switch);
 
     const maybe_switch_ref: ?Air.Inst.Ref = ref: {
         // make err capture (i.e. switch operand) available to switch prong bodies
         sema.inst_map.putAssumeCapacity(inst, raw_switch_operand);
         defer assert(sema.inst_map.remove(inst));
-        break :ref try sema.analyzeSwitchBlock(block, &switch_block, raw_switch_operand, false, merges, inst, &zir_switch, &validated_switch);
+        break :ref try sema.analyzeSwitchBlock(block, &switch_block, raw_switch_operand, false, merges, inst, &gir_switch, &validated_switch);
     };
 
     if (non_err_cond == .bool_false) {
         return maybe_switch_ref orelse {
-            const switch_src = block.nodeOffset(zir_switch.switch_src_node_offset);
+            const switch_src = block.nodeOffset(gir_switch.switch_src_node_offset);
             return sema.resolveAnalyzedBlock(block, switch_src, &switch_block, merges, false);
         };
     }
@@ -10337,13 +10337,13 @@ fn zirSwitchBlockErrUnion(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Comp
     return sema.resolveAnalyzedBlock(block, src, &child_block, merges, false);
 }
 
-fn zirSwitchBlock(
+fn girSwitchBlock(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     operand_is_ref: bool,
 ) CompileError!Air.Inst.Ref {
-    const zir_switch = sema.code.getSwitchBlock(inst);
+    const gir_switch = sema.code.getSwitchBlock(inst);
 
     const block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
     try sema.air_instructions.append(sema.gpa, .{
@@ -10351,7 +10351,7 @@ fn zirSwitchBlock(
         .data = undefined,
     });
     var label: Block.Label = .{
-        .zir_block = inst,
+        .gir_block = inst,
         .merges = .{
             .src_locs = .empty,
             .results = .empty,
@@ -10365,11 +10365,11 @@ fn zirSwitchBlock(
     defer child_block.instructions.deinit(sema.gpa);
     defer merges.deinit(sema.gpa);
 
-    const raw_operand = sema.resolveInst(zir_switch.main_operand);
-    const validated_switch = try sema.validateSwitchBlock(block, raw_operand, operand_is_ref, inst, &zir_switch);
-    const maybe_ref = try sema.analyzeSwitchBlock(block, &child_block, raw_operand, operand_is_ref, merges, inst, &zir_switch, &validated_switch);
+    const raw_operand = sema.resolveInst(gir_switch.main_operand);
+    const validated_switch = try sema.validateSwitchBlock(block, raw_operand, operand_is_ref, inst, &gir_switch);
+    const maybe_ref = try sema.analyzeSwitchBlock(block, &child_block, raw_operand, operand_is_ref, merges, inst, &gir_switch, &validated_switch);
     return maybe_ref orelse {
-        const src = block.nodeOffset(zir_switch.switch_src_node_offset);
+        const src = block.nodeOffset(gir_switch.switch_src_node_offset);
         return sema.resolveAnalyzedBlock(block, src, &child_block, merges, false);
     };
 }
@@ -10384,19 +10384,19 @@ fn analyzeSwitchBlock(
     raw_operand: Air.Inst.Ref,
     operand_is_ref: bool,
     merges: *Block.Merges,
-    switch_inst: Zir.Inst.Index,
-    zir_switch: *const Zir.UnwrappedSwitchBlock,
+    switch_inst: Gir.Inst.Index,
+    gir_switch: *const Gir.UnwrappedSwitchBlock,
     validated_switch: *const ValidatedSwitchBlock,
 ) CompileError!?Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const gpa = sema.gpa;
 
-    const src_node_offset = zir_switch.switch_src_node_offset;
+    const src_node_offset = gir_switch.switch_src_node_offset;
     const src = block.nodeOffset(src_node_offset);
     const operand_src = block.src(.{ .node_offset_switch_operand = src_node_offset });
 
-    const has_else = zir_switch.else_case != null;
+    const has_else = gir_switch.else_case != null;
     const else_case = validated_switch.else_case;
 
     const operand: SwitchOperand, const operand_ty: Type, const maybe_operand_opv: ?Value, const item_ty: Type = operand: {
@@ -10422,8 +10422,8 @@ fn analyzeSwitchBlock(
         };
         item_ty.assertHasLayout(zcu);
 
-        if (zir_switch.has_continue and !block.isComptime()) {
-            const operand_alloc: Air.Inst.Ref = if (zir_switch.any_maybe_runtime_capture and
+        if (gir_switch.has_continue and !block.isComptime()) {
+            const operand_alloc: Air.Inst.Ref = if (gir_switch.any_maybe_runtime_capture and
                 maybe_operand_opv == null)
             alloc: {
                 const operand_ptr_ty = try pt.singleMutPtrType(sema.typeOf(raw_operand));
@@ -10454,7 +10454,7 @@ fn analyzeSwitchBlock(
     const err_set = operand_ty.zigTypeTag(zcu) == .error_set;
 
     // TODO audit the `err_set` special case (https://github.com/ziglang/zig/issues/15909)
-    if (!err_set) assert(validated_switch.case_vals.len != 0 or has_else or zir_switch.has_under); // NPV types cannot be instantiated
+    if (!err_set) assert(validated_switch.case_vals.len != 0 or has_else or gir_switch.has_under); // NPV types cannot be instantiated
 
     const cond_ref = switch (operand) {
         .simple => |s| s.cond,
@@ -10479,7 +10479,7 @@ fn analyzeSwitchBlock(
                 cur_cond_val,
                 merges,
                 switch_inst,
-                zir_switch,
+                gir_switch,
                 validated_switch,
             )) |result| {
                 return result;
@@ -10487,7 +10487,7 @@ fn analyzeSwitchBlock(
                 error.ComptimeBreak => {
                     const break_inst = sema.code.instructions.get(@backingInt(sema.comptime_break_inst));
                     if (break_inst.tag != .switch_continue) return error.ComptimeBreak;
-                    const extra = sema.code.extraData(Zir.Inst.Break, break_inst.data.@"break".payload_index).data;
+                    const extra = sema.code.extraData(Gir.Inst.Break, break_inst.data.@"break".payload_index).data;
                     if (extra.block_inst != switch_inst) return error.ComptimeBreak;
                     // This is a `switch_continue` targeting this block. Change the operand and start over.
                     const new_operand_src = child_block.nodeOffset(extra.operand_src_node.unwrap().?);
@@ -10534,7 +10534,7 @@ fn analyzeSwitchBlock(
                 operand_is_ref,
                 merges,
                 switch_inst,
-                zir_switch,
+                gir_switch,
                 validated_switch,
             );
             break :switch_ref .{ air_ref, false };
@@ -10556,8 +10556,8 @@ fn analyzeSwitchBlock(
 
         const case_idx, const body, const capture, const has_tag_capture = find_prong: {
             var case_val_idx: usize = 0;
-            var case_it = zir_switch.iterateCases();
-            var extra_index = zir_switch.end;
+            var case_it = gir_switch.iterateCases();
+            var extra_index = gir_switch.end;
             while (case_it.next()) |case| {
                 const prong_info = case.prong_info;
                 const prong_body = sema.code.bodySlice(extra_index, prong_info.body_len);
@@ -10594,7 +10594,7 @@ fn analyzeSwitchBlock(
             try sema.maybeErrorUnwrap(&case_block, body, cond_ref, operand_src, true)))
         {
             const payload_inst = if (capture != .none) inst: {
-                const payload_inst = zir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
+                const payload_inst = gir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
                 const payload_ref: Air.Inst.Ref = payload_ref: {
                     const captured_opv: Value = captured_opv: {
                         if (!tagged_union_originally) {
@@ -10603,7 +10603,7 @@ fn analyzeSwitchBlock(
                         if (maybe_operand_opv) |operand_opv| {
                             break :captured_opv .fromInterned(zcu.intern_pool.indexToKey(operand_opv.toIntern()).un.val);
                         }
-                        assert(zir_switch.any_maybe_runtime_capture); // there's a payload capture
+                        assert(gir_switch.any_maybe_runtime_capture); // there's a payload capture
                         const loaded_operand = try sema.analyzeSwitchOperandLoad(&case_block, operand, operand_src, capture == .by_ref);
                         break :payload_ref try sema.resolveSwitchPayloadCaptureTaggedUnion(
                             &case_block,
@@ -10625,8 +10625,8 @@ fn analyzeSwitchBlock(
             } else undefined;
             defer if (capture != .none) assert(sema.inst_map.remove(payload_inst));
 
-            const tag_inst: Zir.Inst.Index = if (has_tag_capture) inst: {
-                const tag_inst = zir_switch.tag_capture_placeholder.unwrap() orelse switch_inst;
+            const tag_inst: Gir.Inst.Index = if (has_tag_capture) inst: {
+                const tag_inst = gir_switch.tag_capture_placeholder.unwrap() orelse switch_inst;
                 if (!tagged_union_originally) {
                     const tag_capture_src = block.src(.{ .switch_tag_capture = .{
                         .switch_node_offset = src_node_offset,
@@ -10639,8 +10639,8 @@ fn analyzeSwitchBlock(
             } else undefined;
             defer if (has_tag_capture) assert(sema.inst_map.remove(tag_inst));
 
-            if (zir_switch.has_continue) sema.inst_map.putAssumeCapacity(switch_inst, .fromType(raw_operand_ty));
-            defer if (zir_switch.has_continue) assert(sema.inst_map.remove(switch_inst));
+            if (gir_switch.has_continue) sema.inst_map.putAssumeCapacity(switch_inst, .fromType(raw_operand_ty));
+            defer if (gir_switch.has_continue) assert(sema.inst_map.remove(switch_inst));
 
             _ = try sema.analyzeBodyRuntimeBreak(&case_block, body);
         }
@@ -10679,7 +10679,7 @@ fn analyzeSwitchBlock(
     }
 
     // We're done with analyzing the switch statement! Now all we have to do is
-    // replace the placeholder `br` insts inserted by `zirSwitchContinue`s with
+    // replace the placeholder `br` insts inserted by `girSwitchContinue`s with
     // their respective finalized inst pointing back at `switch_ref`.
 
     for (merges.extra_insts.items, merges.extra_src_locs.items) |placeholder_inst, dispatch_src| {
@@ -10689,7 +10689,7 @@ fn analyzeSwitchBlock(
         assert(sema.air_instructions.items(.tag)[@backingInt(placeholder_inst)] == .br);
         const new_operand_maybe_ref = sema.air_instructions.items(.data)[@backingInt(placeholder_inst)].br.operand;
 
-        if (zir_switch.any_maybe_runtime_capture and !item_has_opv) {
+        if (gir_switch.any_maybe_runtime_capture and !item_has_opv) {
             _ = try replacement_block.addBinOp(.store, operand.loop.operand_alloc, new_operand_maybe_ref);
         }
 
@@ -10761,8 +10761,8 @@ fn finishSwitchBr(
     raw_operand_ty: Type,
     operand_is_ref: bool,
     merges: *Block.Merges,
-    switch_inst: Zir.Inst.Index,
-    zir_switch: *const Zir.UnwrappedSwitchBlock,
+    switch_inst: Gir.Inst.Index,
+    gir_switch: *const Gir.UnwrappedSwitchBlock,
     validated_switch: *const ValidatedSwitchBlock,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
@@ -10770,17 +10770,17 @@ fn finishSwitchBr(
     const ip = &zcu.intern_pool;
     const gpa = sema.gpa;
 
-    const src_node_offset = zir_switch.switch_src_node_offset;
+    const src_node_offset = gir_switch.switch_src_node_offset;
     const src = block.nodeOffset(src_node_offset);
     const operand_src = block.src(.{ .node_offset_switch_operand = src_node_offset });
 
-    const has_else = zir_switch.else_case != null;
-    const has_under = zir_switch.has_under;
+    const has_else = gir_switch.else_case != null;
+    const has_under = gir_switch.has_under;
 
     const else_case = validated_switch.else_case;
 
-    const scalar_cases_len = zir_switch.scalarCasesLen();
-    const multi_cases_len = zir_switch.multiCasesLen();
+    const scalar_cases_len = gir_switch.scalarCasesLen();
+    const multi_cases_len = gir_switch.multiCasesLen();
 
     const operand_ty = if (operand_is_ref)
         raw_operand_ty.childType(zcu)
@@ -10794,7 +10794,7 @@ fn finishSwitchBr(
 
     // AstGen guarantees that the instruction immediately preceding
     // switch_block[_ref]/switch_block_err_union is a dbg_stmt.
-    const cond_dbg_node_index: Zir.Inst.Index = @fromBackingInt(@intCast(@backingInt(switch_inst) - 1));
+    const cond_dbg_node_index: Gir.Inst.Index = @fromBackingInt(@intCast(@backingInt(switch_inst) - 1));
 
     const else_is_named_only = has_else and has_under;
 
@@ -10852,13 +10852,13 @@ fn finishSwitchBr(
 
     const case_vals = validated_switch.case_vals;
     var case_val_idx: usize = 0;
-    var case_it = zir_switch.iterateCases();
-    var extra_index = zir_switch.end;
+    var case_it = gir_switch.iterateCases();
+    var extra_index = gir_switch.end;
 
     var under_prong: ?struct {
-        index: Zir.UnwrappedSwitchBlock.Case.Index,
-        body: []const Zir.Inst.Index,
-        capture: Zir.Inst.SwitchBlock.ProngInfo.Capture,
+        index: Gir.UnwrappedSwitchBlock.Case.Index,
+        body: []const Gir.Inst.Index,
+        capture: Gir.Inst.SwitchBlock.ProngInfo.Capture,
         has_tag_capture: bool,
     } = null;
 
@@ -10922,7 +10922,7 @@ fn finishSwitchBr(
                         .{ .@"inline" = item_ref },
                         validated_switch.else_err_ty,
                         switch_inst,
-                        zir_switch,
+                        gir_switch,
                     );
                     _ = try case_block.addNoOp(.unreach);
                     break :hint .cold; // unreachable branches are cold
@@ -10997,7 +10997,7 @@ fn finishSwitchBr(
                         .{ .@"inline" = item_ref },
                         validated_switch.else_err_ty,
                         switch_inst,
-                        zir_switch,
+                        gir_switch,
                     );
                     try branch_hints.append(gpa, prong_hint);
 
@@ -11050,7 +11050,7 @@ fn finishSwitchBr(
                 if (range_refs.len > 0) .has_ranges else .{ .item_refs = item_refs },
                 validated_switch.else_err_ty,
                 switch_inst,
-                zir_switch,
+                gir_switch,
             );
             _ = try case_block.addNoOp(.unreach);
             break :hint .cold; // unreachable branches are cold
@@ -11137,7 +11137,7 @@ fn finishSwitchBr(
                         .{ .@"inline" = item_ref },
                         validated_switch.else_err_ty,
                         switch_inst,
-                        zir_switch,
+                        gir_switch,
                     );
                     _ = try case_block.addNoOp(.unreach);
                     break :hint .cold; // unreachable branches are cold
@@ -11165,7 +11165,7 @@ fn finishSwitchBr(
             item_ty.zigTypeTag(zcu) == .@"enum" and
             (!operand_ty.isNonexhaustiveEnum(zcu) or tagged_union_originally))
         {
-            try sema.zirDbgStmt(&case_block, cond_dbg_node_index);
+            try sema.girDbgStmt(&case_block, cond_dbg_node_index);
             const ok = try case_block.addUnOp(.is_named_enum_value, cond_ref);
             try sema.addSafetyCheck(&case_block, src, ok, .corrupt_switch);
         }
@@ -11197,7 +11197,7 @@ fn finishSwitchBr(
                     .special,
                     validated_switch.else_err_ty,
                     switch_inst,
-                    zir_switch,
+                    gir_switch,
                 );
                 _ = try case_block.addNoOp(.unreach);
                 break :hint .cold; // unreachable branches are cold
@@ -11205,7 +11205,7 @@ fn finishSwitchBr(
             try branch_hints.append(gpa, prong_hint);
 
             try cases_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.SwitchBr.Case).@"struct".field_names.len +
-                (validated_switch.seen.enum_fields.len + 1 - zir_switch.totalItemsLen()) + // +1 because totalItemsLen includes the _
+                (validated_switch.seen.enum_fields.len + 1 - gir_switch.totalItemsLen()) + // +1 because totalItemsLen includes the _
                 case_block.instructions.items.len);
             const extra_case = cases_extra.addManyAsArrayAssumeCapacity(
                 @typeInfo(Air.SwitchBr.Case).@"struct".field_names.len,
@@ -11282,13 +11282,13 @@ fn finishSwitchBr(
                     .special,
                     validated_switch.else_err_ty,
                     switch_inst,
-                    zir_switch,
+                    gir_switch,
                 );
             }
             // We still need a terminator in this block, but we have proven
             // that it is unreachable.
             if (case_block.wantSafety()) {
-                try sema.zirDbgStmt(&case_block, cond_dbg_node_index);
+                try sema.girDbgStmt(&case_block, cond_dbg_node_index);
                 try sema.safetyPanic(&case_block, src, .corrupt_switch);
             } else {
                 _ = try case_block.addNoOp(.unreach);
@@ -11330,7 +11330,7 @@ fn finishSwitchBr(
 const ValidatedSwitchBlock = struct {
     seen: Seen,
     case_vals: []const Air.Inst.Ref,
-    else_case: Zir.UnwrappedSwitchBlock.Case.Else,
+    else_case: Gir.UnwrappedSwitchBlock.Case.Else,
     else_err_ty: ?Type,
 
     const Seen = struct {
@@ -11452,15 +11452,15 @@ const ValidatedSwitchBlock = struct {
 
 /// Validates operand type and `else`/`_` prong usage, resolves all prong items
 /// and checks them for duplicates/invalid ranges. Does not emit into `block`.
-/// Reserves inst map space for all placeholders associated with `zir_switch`.
+/// Reserves inst map space for all placeholders associated with `gir_switch`.
 /// Contents of returned `ValidatedSwitchBlock` belong to `sema.arena`.
 fn validateSwitchBlock(
     sema: *Sema,
     block: *Block,
     raw_operand: Air.Inst.Ref,
     operand_is_ref: bool,
-    switch_inst: Zir.Inst.Index,
-    zir_switch: *const Zir.UnwrappedSwitchBlock,
+    switch_inst: Gir.Inst.Index,
+    gir_switch: *const Gir.UnwrappedSwitchBlock,
 ) CompileError!ValidatedSwitchBlock {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -11468,19 +11468,19 @@ fn validateSwitchBlock(
     const gpa = sema.gpa;
     const arena = sema.arena;
 
-    const src_node_offset = zir_switch.switch_src_node_offset;
+    const src_node_offset = gir_switch.switch_src_node_offset;
     const src = block.nodeOffset(src_node_offset);
     const operand_src = block.src(.{ .node_offset_switch_operand = src_node_offset });
     const else_prong_src = block.src(.{ .node_offset_switch_else_prong = src_node_offset });
-    var extra_index = zir_switch.end;
+    var extra_index = gir_switch.end;
 
     // We want to map values to our placeholders later on.
-    if (zir_switch.payload_capture_placeholder.unwrap()) |payload_capture_inst| {
-        assert(payload_capture_inst != switch_inst); // malformed zir
+    if (gir_switch.payload_capture_placeholder.unwrap()) |payload_capture_inst| {
+        assert(payload_capture_inst != switch_inst); // malformed gir
         try sema.inst_map.ensureSpaceForInstructions(gpa, &.{payload_capture_inst});
     }
-    if (zir_switch.tag_capture_placeholder.unwrap()) |tag_capture_inst| {
-        assert(tag_capture_inst != switch_inst); // malformed zir
+    if (gir_switch.tag_capture_placeholder.unwrap()) |tag_capture_inst| {
+        assert(tag_capture_inst != switch_inst); // malformed gir
         try sema.inst_map.ensureSpaceForInstructions(gpa, &.{tag_capture_inst});
     }
 
@@ -11573,7 +11573,7 @@ fn validateSwitchBlock(
         return sema.fail(block, operand_src, "switch on type '{f}'", .{operand_ty.fmt(zcu)});
     };
 
-    if (zir_switch.has_continue and !block.isComptime()) {
+    if (gir_switch.has_continue and !block.isComptime()) {
         if (operand_ty.comptimeOnly(zcu)) {
             // Even if the operand is comptime-known, this `switch` is runtime.
             return sema.failWithOwnedErrorMsg(block, msg: {
@@ -11587,10 +11587,10 @@ fn validateSwitchBlock(
         try sema.validateRuntimeValue(block, operand_src, raw_operand);
     }
 
-    const has_else = zir_switch.else_case != null;
-    const has_under = zir_switch.has_under;
+    const has_else = gir_switch.else_case != null;
+    const has_under = gir_switch.has_under;
 
-    var case_vals: std.ArrayList(Air.Inst.Ref) = try .initCapacity(arena, zir_switch.item_infos.len);
+    var case_vals: std.ArrayList(Air.Inst.Ref) = try .initCapacity(arena, gir_switch.item_infos.len);
 
     // Duplicate checking variables later also used for `inline else`.
     var seen: ValidatedSwitchBlock.Seen = .{
@@ -11605,7 +11605,7 @@ fn validateSwitchBlock(
 
     var else_err_ty: ?Type = null;
 
-    const else_case = zir_switch.else_case orelse undefined;
+    const else_case = gir_switch.else_case orelse undefined;
 
     switch (item_ty.zigTypeTag(zcu)) {
         .@"enum" => {
@@ -11616,13 +11616,13 @@ fn validateSwitchBlock(
             // demand in `validateSwitchItem`.
         },
         .error_set => {
-            try seen.errors.ensureUnusedCapacity(arena, zir_switch.totalItemsLen());
+            try seen.errors.ensureUnusedCapacity(arena, gir_switch.totalItemsLen());
         },
         .int, .comptime_int, .@"union", .@"struct" => {
-            try seen.ranges.ensureUnusedCapacity(arena, zir_switch.totalItemsLen());
+            try seen.ranges.ensureUnusedCapacity(arena, gir_switch.totalItemsLen());
         },
         .enum_literal, .@"fn", .pointer, .type => {
-            try seen.sparse_values.ensureUnusedCapacity(arena, zir_switch.totalItemsLen());
+            try seen.sparse_values.ensureUnusedCapacity(arena, gir_switch.totalItemsLen());
         },
         .bool, .void => {},
 
@@ -11630,7 +11630,7 @@ fn validateSwitchBlock(
     }
 
     // Validate for duplicate items and invalid ranges.
-    var case_it = zir_switch.iterateCases();
+    var case_it = gir_switch.iterateCases();
     while (case_it.next()) |case| {
         const prong_info = case.prong_info;
         extra_index += prong_info.body_len;
@@ -11687,7 +11687,7 @@ fn validateSwitchBlock(
 
     switch (item_ty.zigTypeTag(zcu)) {
         .int, .comptime_int => {},
-        else => if (zir_switch.anyRanges()) {
+        else => if (gir_switch.anyRanges()) {
             const range_src = block.src(.{ .node_offset_switch_range = src_node_offset });
             const msg = msg: {
                 const msg = try sema.errMsg(
@@ -11927,14 +11927,14 @@ fn resolveSwitchBlock(
     raw_operand_ty: Type,
     cond_val: Value,
     merges: *Block.Merges,
-    switch_inst: Zir.Inst.Index,
-    zir_switch: *const Zir.UnwrappedSwitchBlock,
+    switch_inst: Gir.Inst.Index,
+    gir_switch: *const Gir.UnwrappedSwitchBlock,
     validated_switch: *const ValidatedSwitchBlock,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
-    const switch_node_offset = zir_switch.switch_src_node_offset;
+    const switch_node_offset = gir_switch.switch_src_node_offset;
 
     const operand_ty = sema.typeOf(operand.simple.by_val);
 
@@ -11951,12 +11951,12 @@ fn resolveSwitchBlock(
 
     const case_vals = validated_switch.case_vals;
     var case_val_idx: usize = 0;
-    var extra_index = zir_switch.end;
-    var case_it = zir_switch.iterateCases();
+    var extra_index = gir_switch.end;
+    var case_it = gir_switch.iterateCases();
     var under_prong: ?struct {
-        index: Zir.UnwrappedSwitchBlock.Case.Index,
-        body: []const Zir.Inst.Index,
-        capture: Zir.Inst.SwitchBlock.ProngInfo.Capture,
+        index: Gir.UnwrappedSwitchBlock.Case.Index,
+        body: []const Gir.Inst.Index,
+        capture: Gir.Inst.SwitchBlock.ProngInfo.Capture,
         has_tag_capture: bool,
     } = null;
     while (case_it.next()) |case| {
@@ -12013,7 +12013,7 @@ fn resolveSwitchBlock(
                     validated_switch.else_err_ty,
                     merges,
                     switch_inst,
-                    zir_switch,
+                    gir_switch,
                 );
             }
         }
@@ -12043,16 +12043,16 @@ fn resolveSwitchBlock(
                     validated_switch.else_err_ty,
                     merges,
                     switch_inst,
-                    zir_switch,
+                    gir_switch,
                 );
             }
         }
     }
 
-    assert(zir_switch.else_case != null or under_prong != null); // switch exhaustion check wrong
+    assert(gir_switch.else_case != null or under_prong != null); // switch exhaustion check wrong
 
     const else_case = validated_switch.else_case;
-    const else_is_named_only = zir_switch.else_case != null and under_prong != null;
+    const else_is_named_only = gir_switch.else_case != null and under_prong != null;
 
     // named-only prong
 
@@ -12078,7 +12078,7 @@ fn resolveSwitchBlock(
             validated_switch.else_err_ty,
             merges,
             switch_inst,
-            zir_switch,
+            gir_switch,
         );
     }
 
@@ -12118,7 +12118,7 @@ fn resolveSwitchBlock(
         validated_switch.else_err_ty,
         merges,
         switch_inst,
-        zir_switch,
+        gir_switch,
     );
 }
 
@@ -12219,18 +12219,18 @@ fn resolveSwitchProng(
     child_block: *Block,
     operand: SwitchOperand,
     raw_operand_ty: Type,
-    prong_body: []const Zir.Inst.Index,
+    prong_body: []const Gir.Inst.Index,
     /// Must use the `switch_capture` field in `offset`.
     capture_src: LazySrcLoc,
-    capture: Zir.Inst.SwitchBlock.ProngInfo.Capture,
+    capture: Gir.Inst.SwitchBlock.ProngInfo.Capture,
     has_tag_capture: bool,
     prong_items: SwitchProngItems,
     else_err_ty: ?Type,
     merges: *Block.Merges,
-    switch_inst: Zir.Inst.Index,
-    zir_switch: *const Zir.UnwrappedSwitchBlock,
+    switch_inst: Gir.Inst.Index,
+    gir_switch: *const Gir.UnwrappedSwitchBlock,
 ) CompileError!Air.Inst.Ref {
-    const src_node_offset = zir_switch.switch_src_node_offset;
+    const src_node_offset = gir_switch.switch_src_node_offset;
     const src = block.nodeOffset(src_node_offset);
     const operand_src = block.src(.{ .node_offset_switch_operand = src_node_offset });
 
@@ -12258,21 +12258,21 @@ fn resolveSwitchProng(
     }
 
     const payload_inst = if (capture != .none) inst: {
-        const payload_inst = zir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
+        const payload_inst = gir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
         sema.inst_map.putAssumeCapacity(payload_inst, analyzed_captures.payload_ref);
         break :inst payload_inst;
     } else undefined;
     defer if (capture != .none) assert(sema.inst_map.remove(payload_inst));
 
-    const tag_inst: Zir.Inst.Index = if (has_tag_capture) inst: {
-        const tag_inst = zir_switch.tag_capture_placeholder.unwrap() orelse switch_inst;
+    const tag_inst: Gir.Inst.Index = if (has_tag_capture) inst: {
+        const tag_inst = gir_switch.tag_capture_placeholder.unwrap() orelse switch_inst;
         sema.inst_map.putAssumeCapacity(tag_inst, analyzed_captures.tag_ref);
         break :inst tag_inst;
     } else undefined;
     defer if (has_tag_capture) assert(sema.inst_map.remove(tag_inst));
 
-    if (zir_switch.has_continue) sema.inst_map.putAssumeCapacity(switch_inst, .fromType(raw_operand_ty));
-    defer if (zir_switch.has_continue) assert(sema.inst_map.remove(switch_inst));
+    if (gir_switch.has_continue) sema.inst_map.putAssumeCapacity(switch_inst, .fromType(raw_operand_ty));
+    defer if (gir_switch.has_continue) assert(sema.inst_map.remove(switch_inst));
 
     return sema.resolveBlockBody(block, src, child_block, prong_body, switch_inst, merges);
 }
@@ -12307,20 +12307,20 @@ fn analyzeSwitchProng(
     operand: SwitchOperand,
     operand_ty: Type,
     raw_operand_ty: Type,
-    prong_body: []const Zir.Inst.Index,
+    prong_body: []const Gir.Inst.Index,
     /// Must use the `switch_capture` field in `offset`.
     capture_src: LazySrcLoc,
-    capture: Zir.Inst.SwitchBlock.ProngInfo.Capture,
+    capture: Gir.Inst.SwitchBlock.ProngInfo.Capture,
     has_tag_capture: bool,
     prong_items: SwitchProngItems,
     else_err_ty: ?Type,
-    switch_inst: Zir.Inst.Index,
-    zir_switch: *const Zir.UnwrappedSwitchBlock,
+    switch_inst: Gir.Inst.Index,
+    gir_switch: *const Gir.UnwrappedSwitchBlock,
 ) CompileError!std.lang.BranchHint {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
-    const operand_src = case_block.src(.{ .node_offset_switch_operand = zir_switch.switch_src_node_offset });
+    const operand_src = case_block.src(.{ .node_offset_switch_operand = gir_switch.switch_src_node_offset });
 
     if (operand_ty.zigTypeTag(zcu) == .error_set) {
         const cond_ref = switch (operand) {
@@ -12350,21 +12350,21 @@ fn analyzeSwitchProng(
     }
 
     const payload_inst = if (capture != .none) inst: {
-        const payload_inst = zir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
+        const payload_inst = gir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
         sema.inst_map.putAssumeCapacity(payload_inst, analyzed_captures.payload_ref);
         break :inst payload_inst;
     } else undefined;
     defer if (capture != .none) assert(sema.inst_map.remove(payload_inst));
 
-    const tag_inst: Zir.Inst.Index = if (has_tag_capture) inst: {
-        const tag_inst = zir_switch.tag_capture_placeholder.unwrap() orelse switch_inst;
+    const tag_inst: Gir.Inst.Index = if (has_tag_capture) inst: {
+        const tag_inst = gir_switch.tag_capture_placeholder.unwrap() orelse switch_inst;
         sema.inst_map.putAssumeCapacity(tag_inst, analyzed_captures.tag_ref);
         break :inst tag_inst;
     } else undefined;
     defer if (has_tag_capture) assert(sema.inst_map.remove(tag_inst));
 
-    if (zir_switch.has_continue) sema.inst_map.putAssumeCapacity(switch_inst, .fromType(raw_operand_ty));
-    defer if (zir_switch.has_continue) assert(sema.inst_map.remove(switch_inst));
+    if (gir_switch.has_continue) sema.inst_map.putAssumeCapacity(switch_inst, .fromType(raw_operand_ty));
+    defer if (gir_switch.has_continue) assert(sema.inst_map.remove(switch_inst));
 
     return sema.analyzeBodyRuntimeBreak(case_block, prong_body);
 }
@@ -12376,7 +12376,7 @@ fn analyzeSwitchCaptures(
     operand_src: LazySrcLoc,
     operand_ty: Type,
     capture_src: LazySrcLoc,
-    capture: Zir.Inst.SwitchBlock.ProngInfo.Capture,
+    capture: Gir.Inst.SwitchBlock.ProngInfo.Capture,
     has_tag_capture: bool,
     prong_items: SwitchProngItems,
     else_err_ty: ?Type,
@@ -12830,9 +12830,9 @@ fn resolveSwitchItem(
     block: *Block,
     item_src: LazySrcLoc,
     item_ty: Type,
-    item_info: Zir.Inst.SwitchBlock.ItemInfo,
+    item_info: Gir.Inst.SwitchBlock.ItemInfo,
     extra_index: usize,
-    switch_inst: Zir.Inst.Index,
+    switch_inst: Gir.Inst.Index,
     prong_is_comptime_unreach: bool,
 ) CompileError!ResolvedSwitchItemAndExtraIndex {
     const pt = sema.pt;
@@ -12846,14 +12846,14 @@ fn resolveSwitchItem(
     const uncoerced: Air.Inst.Ref, const uncoerced_ty: Type = uncoerced: switch (item_info.unwrap()) {
         .under => unreachable, // caller must check this before calling us
         .enum_literal => |str_index| {
-            const zir_str = sema.code.nullTerminatedString(str_index);
-            const name = try ip.getOrPutString(gpa, io, pt.tid, zir_str, .no_embedded_nulls);
+            const gir_str = sema.code.nullTerminatedString(str_index);
+            const name = try ip.getOrPutString(gpa, io, pt.tid, gir_str, .no_embedded_nulls);
             const uncoerced = try sema.analyzeDeclLiteral(block, item_src, name, item_ty, false);
             break :uncoerced .{ uncoerced, .enum_literal };
         },
         .error_value => |str_index| {
-            const zir_str = sema.code.nullTerminatedString(str_index);
-            const name = try ip.getOrPutString(gpa, io, pt.tid, zir_str, .no_embedded_nulls);
+            const gir_str = sema.code.nullTerminatedString(str_index);
+            const name = try ip.getOrPutString(gpa, io, pt.tid, gir_str, .no_embedded_nulls);
             // Make sure there's an error integer value associated with `name`.
             _ = try pt.getErrorValue(name);
             const err_set_ty = try pt.singleErrorSetType(name);
@@ -13041,7 +13041,7 @@ fn validateSwitchItemOrRange(
 fn maybeErrorUnwrap(
     sema: *Sema,
     block: *Block,
-    body: []const Zir.Inst.Index,
+    body: []const Gir.Inst.Index,
     operand: Air.Inst.Ref,
     operand_src: LazySrcLoc,
     allow_err_code_inst: bool,
@@ -13068,15 +13068,15 @@ fn maybeErrorUnwrap(
         const air_inst = switch (tags[@backingInt(inst)]) {
             .err_union_code => continue,
             .dbg_stmt => {
-                try sema.zirDbgStmt(block, inst);
+                try sema.girDbgStmt(block, inst);
                 continue;
             },
             .save_err_ret_index => {
-                try sema.zirSaveErrRetIndex(block, inst);
+                try sema.girSaveErrRetIndex(block, inst);
                 continue;
             },
-            .str => try sema.zirStr(inst),
-            .as_node => try sema.zirAsNode(block, inst),
+            .str => try sema.girStr(inst),
+            .as_node => try sema.girAsNode(block, inst),
             .@"unreachable" => {
                 try safetyPanicUnwrapError(sema, block, operand_src, operand);
                 return true;
@@ -13102,7 +13102,7 @@ fn maybeErrorUnwrap(
 /// Gig: an owned value that is known at compile time gets an instruction of its own where it enters
 /// run-time code. The safety checker tracks instructions; without one, the value could be handed on
 /// or destroyed more than once.
-fn gigOwnComptimeValue(sema: *Sema, block: *Block, zir_inst: Zir.Inst.Index, ref: Air.Inst.Ref) CompileError!Air.Inst.Ref {
+fn gigOwnComptimeValue(sema: *Sema, block: *Block, gir_inst: Gir.Inst.Index, ref: Air.Inst.Ref) CompileError!Air.Inst.Ref {
     if (block.isComptime() or block.is_typeof) return ref;
     if (ref.toIndex() != null) return ref;
     const zcu = sema.pt.zcu;
@@ -13114,7 +13114,7 @@ fn gigOwnComptimeValue(sema: *Sema, block: *Block, zir_inst: Zir.Inst.Index, ref
             // A value of a type with a single possible value is known at compile time everywhere, so
             // it never becomes an instruction and its ownership cannot be tracked.
             if (sema.gigHoldsUntrackableOwner(ty)) {
-                return sema.fail(block, sema.gigZirInstSrc(block, zir_inst), "a value of the owned type '{f}' has no size at run time, so its ownership cannot be tracked; give the type a field", .{ty.fmt(zcu)});
+                return sema.fail(block, sema.gigGirInstSrc(block, gir_inst), "a value of the owned type '{f}' has no size at run time, so its ownership cannot be tracked; give the type a field", .{ty.fmt(zcu)});
             }
             return ref;
         },
@@ -13124,7 +13124,7 @@ fn gigOwnComptimeValue(sema: *Sema, block: *Block, zir_inst: Zir.Inst.Index, ref
             // above. Its owned part would get a new owner at every use.
             const val = sema.resolveValue(ref) orelse return ref;
             if (val.isUndef(zcu)) return ref;
-            return sema.fail(block, sema.gigZirInstSrc(block, zir_inst), "a value of the owned type '{f}' also holds compile-time-only data, so its ownership cannot be tracked at run time; keep the owned part in a value of its own", .{ty.fmt(zcu)});
+            return sema.fail(block, sema.gigGirInstSrc(block, gir_inst), "a value of the owned type '{f}' also holds compile-time-only data, so its ownership cannot be tracked at run time; keep the owned part in a value of its own", .{ty.fmt(zcu)});
         },
     }
     const val = sema.resolveValue(ref) orelse return ref;
@@ -13145,12 +13145,12 @@ fn gigHoldsUntrackableOwner(sema: *Sema, ty: Type) bool {
     };
 }
 
-/// Gig: the source location of a ZIR instruction, for an error that is found after the instruction was
+/// Gig: the source location of a GIR instruction, for an error that is found after the instruction was
 /// analyzed. Falls back to the start of the function for instructions that carry no location.
-fn gigZirInstSrc(sema: *Sema, block: *Block, zir_inst: Zir.Inst.Index) LazySrcLoc {
-    const tag = sema.code.instructions.items(.tag)[@backingInt(zir_inst)];
-    const data = sema.code.instructions.items(.data)[@backingInt(zir_inst)];
-    return switch (Zir.Inst.Tag.data_tags[@backingInt(tag)]) {
+fn gigGirInstSrc(sema: *Sema, block: *Block, gir_inst: Gir.Inst.Index) LazySrcLoc {
+    const tag = sema.code.instructions.items(.tag)[@backingInt(gir_inst)];
+    const data = sema.code.instructions.items(.data)[@backingInt(gir_inst)];
+    return switch (Gir.Inst.Tag.data_tags[@backingInt(tag)]) {
         .pl_node => block.nodeOffset(data.pl_node.src_node),
         .un_node => block.nodeOffset(data.un_node.src_node),
         .pl_tok => block.tokenOffset(data.pl_tok.src_tok),
@@ -13177,7 +13177,7 @@ fn gigRejectOwnedComptimeRead(sema: *Sema, block: *Block, src: LazySrcLoc, resul
     return sema.fail(block, src, "cannot move or copy unique value of type '{f}' through a shared reference", .{res_ty.fmt(zcu)});
 }
 
-fn maybeErrorUnwrapCondbr(sema: *Sema, block: *Block, body: []const Zir.Inst.Index, cond: Zir.Inst.Ref, cond_src: LazySrcLoc) !void {
+fn maybeErrorUnwrapCondbr(sema: *Sema, block: *Block, body: []const Gir.Inst.Index, cond: Gir.Inst.Ref, cond_src: LazySrcLoc) !void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const index = cond.toIndex() orelse return;
@@ -13197,7 +13197,7 @@ fn maybeErrorUnwrapCondbr(sema: *Sema, block: *Block, body: []const Zir.Inst.Ind
     }
 }
 
-fn maybeErrorUnwrapComptime(sema: *Sema, block: *Block, body: []const Zir.Inst.Index, operand: Air.Inst.Ref) !void {
+fn maybeErrorUnwrapComptime(sema: *Sema, block: *Block, body: []const Gir.Inst.Index, operand: Air.Inst.Ref) !void {
     const tags = sema.code.instructions.items(.tag);
     const inst = for (body) |inst| {
         switch (tags[@backingInt(inst)]) {
@@ -13218,11 +13218,11 @@ fn maybeErrorUnwrapComptime(sema: *Sema, block: *Block, body: []const Zir.Inst.I
     }
 }
 
-fn zirHasField(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girHasField(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const ty_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const name_src = block.builtinCallArgSrc(inst_data.src_node, 1);
     const ty = try sema.resolveType(block, ty_src, extra.lhs);
@@ -13265,11 +13265,11 @@ fn zirHasField(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return if (has_field) .bool_true else .bool_false;
 }
 
-fn zirHasDecl(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girHasDecl(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const rhs_src = block.builtinCallArgSrc(inst_data.src_node, 1);
     const container_type = try sema.resolveType(block, lhs_src, extra.lhs);
@@ -13286,11 +13286,11 @@ fn zirHasDecl(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     return .bool_false;
 }
 
-fn zirImport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girImport(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_tok;
-    const extra = sema.code.extraData(Zir.Inst.Import, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Import, inst_data.payload_index).data;
     const operand_src = block.tokenOffset(inst_data.src_tok);
     const operand = sema.code.nullTerminatedString(extra.path);
 
@@ -13334,7 +13334,7 @@ fn zirImport(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     }
 }
 
-fn zirEmbedFile(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girEmbedFile(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
@@ -13363,16 +13363,16 @@ fn zirEmbedFile(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     return Air.internedToRef(result.val);
 }
 
-fn zirShl(
+fn girShl(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     air_tag: Air.Inst.Tag,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -13554,16 +13554,16 @@ fn zirShl(
     return block.addBinOp(air_tag, lhs, rt_rhs);
 }
 
-fn zirShr(
+fn girShr(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     exact: bool,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -13678,10 +13678,10 @@ fn zirShr(
     return result;
 }
 
-fn zirBitwise(
+fn girBitwise(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     air_tag: Air.Inst.Tag,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
@@ -13690,7 +13690,7 @@ fn zirBitwise(
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const lhs_src = block.src(.{ .node_offset_bin_lhs = inst_data.src_node });
     const rhs_src = block.src(.{ .node_offset_bin_rhs = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -13741,7 +13741,7 @@ fn zirBitwise(
     return block.addBinOp(air_tag, casted_lhs, casted_rhs);
 }
 
-fn zirBitNot(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girBitNot(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -13867,11 +13867,11 @@ fn analyzeTupleCat(
     return block.addAggregateInit(tuple_ty, element_refs);
 }
 
-fn zirArrayCat(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girArrayCat(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -14307,7 +14307,7 @@ fn analyzeTupleMul(
     return block.addAggregateInit(tuple_ty, element_refs);
 }
 
-fn zirNegate(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girNegate(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -14340,7 +14340,7 @@ fn zirNegate(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     return sema.analyzeArithmetic(block, .sub, lhs, rhs, src, lhs_src, rhs_src, true);
 }
 
-fn zirNegateWrap(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girNegateWrap(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -14361,32 +14361,32 @@ fn zirNegateWrap(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     return sema.analyzeArithmetic(block, .subwrap, lhs, rhs, src, lhs_src, rhs_src, true);
 }
 
-fn zirArithmetic(
+fn girArithmetic(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
-    zir_tag: Zir.Inst.Tag,
+    inst: Gir.Inst.Index,
+    gir_tag: Gir.Inst.Tag,
     safety: bool,
 ) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const lhs_src = block.src(.{ .node_offset_bin_lhs = inst_data.src_node });
     const rhs_src = block.src(.{ .node_offset_bin_rhs = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
 
-    return sema.analyzeArithmetic(block, zir_tag, lhs, rhs, src, lhs_src, rhs_src, safety);
+    return sema.analyzeArithmetic(block, gir_tag, lhs, rhs, src, lhs_src, rhs_src, safety);
 }
 
-fn zirDiv(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girDiv(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const lhs_src = block.src(.{ .node_offset_bin_lhs = inst_data.src_node });
     const rhs_src = block.src(.{ .node_offset_bin_rhs = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -14491,14 +14491,14 @@ fn zirDiv(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Ins
     return block.addBinOp(air_tag, casted_lhs, casted_rhs);
 }
 
-fn zirDivExact(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girDivExact(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const lhs_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const rhs_src = block.builtinCallArgSrc(inst_data.src_node, 1);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -14590,14 +14590,14 @@ fn zirDivExact(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return block.addBinOp(airTag(block, is_int, .div_exact, .div_exact_optimized), casted_lhs, casted_rhs);
 }
 
-fn zirDivFloor(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girDivFloor(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const lhs_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const rhs_src = block.builtinCallArgSrc(inst_data.src_node, 1);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -14658,14 +14658,14 @@ fn zirDivFloor(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return block.addBinOp(airTag(block, is_int, .div_floor, .div_floor_optimized), casted_lhs, casted_rhs);
 }
 
-fn zirDivCeil(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girDivCeil(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const lhs_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const rhs_src = block.builtinCallArgSrc(inst_data.src_node, 1);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -14726,14 +14726,14 @@ fn zirDivCeil(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     return block.addBinOp(airTag(block, is_int, .div_ceil, .div_ceil_optimized), casted_lhs, casted_rhs);
 }
 
-fn zirDivTrunc(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girDivTrunc(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const lhs_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const rhs_src = block.builtinCallArgSrc(inst_data.src_node, 1);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -14940,14 +14940,14 @@ fn airTag(block: *Block, is_int: bool, normal: Air.Inst.Tag, optimized: Air.Inst
     };
 }
 
-fn zirModRem(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girModRem(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const lhs_src = block.src(.{ .node_offset_bin_lhs = inst_data.src_node });
     const rhs_src = block.src(.{ .node_offset_bin_rhs = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -15044,14 +15044,14 @@ fn zirModRem(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     return block.addBinOp(air_tag, casted_lhs, casted_rhs);
 }
 
-fn zirMod(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girMod(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const lhs_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const rhs_src = block.builtinCallArgSrc(inst_data.src_node, 1);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -15111,14 +15111,14 @@ fn zirMod(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Ins
     return block.addBinOp(air_tag, casted_lhs, casted_rhs);
 }
 
-fn zirRem(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girRem(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const lhs_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const rhs_src = block.builtinCallArgSrc(inst_data.src_node, 1);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const lhs = sema.resolveInst(extra.lhs);
     const rhs = sema.resolveInst(extra.rhs);
     const lhs_ty = sema.typeOf(lhs);
@@ -15178,13 +15178,13 @@ fn zirRem(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Ins
     return block.addBinOp(air_tag, casted_lhs, casted_rhs);
 }
 
-fn zirOverflowArithmetic(
+fn girOverflowArithmetic(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
-    zir_tag: Zir.Inst.Extended,
+    extended: Gir.Inst.Extended.InstData,
+    gir_tag: Gir.Inst.Extended,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
 
     const lhs_src = block.builtinCallArgSrc(extra.node, 0);
@@ -15201,7 +15201,7 @@ fn zirOverflowArithmetic(
 
     try sema.checkVectorizableBinaryOperands(block, src, lhs_ty, rhs_ty, lhs_src, rhs_src);
 
-    const dest_ty = if (zir_tag == .shl_with_overflow)
+    const dest_ty = if (gir_tag == .shl_with_overflow)
         lhs_ty
     else
         try sema.resolvePeerTypes(
@@ -15211,7 +15211,7 @@ fn zirOverflowArithmetic(
             .{ .override = &.{ lhs_src, rhs_src } },
         );
 
-    const rhs_dest_ty = if (zir_tag == .shl_with_overflow)
+    const rhs_dest_ty = if (gir_tag == .shl_with_overflow)
         try sema.log2IntType(block, lhs_ty, src)
     else
         dest_ty;
@@ -15234,7 +15234,7 @@ fn zirOverflowArithmetic(
         wrapped: Value = Value.@"unreachable",
         overflow_bit: Value,
     } = result: {
-        switch (zir_tag) {
+        switch (gir_tag) {
             .add_with_overflow => {
                 // If either of the arguments is zero, `false` is returned and the other is stored
                 // to the result, even if it is undefined..
@@ -15385,7 +15385,7 @@ fn zirOverflowArithmetic(
             else => unreachable,
         }
 
-        const air_tag: Air.Inst.Tag = switch (zir_tag) {
+        const air_tag: Air.Inst.Tag = switch (gir_tag) {
             .add_with_overflow => .add_with_overflow,
             .mul_with_overflow => .mul_with_overflow,
             .sub_with_overflow => .sub_with_overflow,
@@ -15434,7 +15434,7 @@ fn splat(sema: *Sema, ty: Type, val: Value) !Value {
 fn analyzeArithmetic(
     sema: *Sema,
     block: *Block,
-    zir_tag: Zir.Inst.Tag,
+    gir_tag: Gir.Inst.Tag,
     lhs: Air.Inst.Ref,
     rhs: Air.Inst.Ref,
     src: LazySrcLoc,
@@ -15453,7 +15453,7 @@ fn analyzeArithmetic(
     if (lhs_zig_ty_tag == .pointer) {
         if (rhs_zig_ty_tag == .pointer) {
             if (lhs_ty.ptrSize(zcu) != .slice and rhs_ty.ptrSize(zcu) != .slice) {
-                if (zir_tag != .sub) {
+                if (gir_tag != .sub) {
                     return sema.failWithInvalidPtrArithmetic(block, src, "pointer-pointer", "subtraction");
                 }
 
@@ -15534,7 +15534,7 @@ fn analyzeArithmetic(
                     if (lhs_ty.isRawPtr(zcu) or lhs_ty.ptrSize(zcu) == .many or lhs_ty.ptrSize(zcu) == .c) {
                         try sema.requireUnsafe(block, src, "pointer arithmetic on a raw pointer");
                     }
-                    const air_tag: Air.Inst.Tag = switch (zir_tag) {
+                    const air_tag: Air.Inst.Tag = switch (gir_tag) {
                         .add => .ptr_add,
                         .sub => .ptr_sub,
                         else => return sema.failWithInvalidPtrArithmetic(block, src, "pointer-integer", "addition and subtraction"),
@@ -15575,7 +15575,7 @@ fn analyzeArithmetic(
     const scalar_type = resolved_type.scalarType(zcu);
     const scalar_tag = scalar_type.zigTypeTag(zcu);
 
-    try sema.checkArithmeticOp(block, src, scalar_tag, lhs_zig_ty_tag, rhs_zig_ty_tag, zir_tag);
+    try sema.checkArithmeticOp(block, src, scalar_tag, lhs_zig_ty_tag, rhs_zig_ty_tag, gir_tag);
 
     // The rules we'll implement below are as follows:
     //
@@ -15599,7 +15599,7 @@ fn analyzeArithmetic(
 
     if (maybe_lhs_val) |lhs_val| {
         if (maybe_rhs_val) |rhs_val| {
-            const result_val = switch (zir_tag) {
+            const result_val = switch (gir_tag) {
                 .add, .add_unsafe => try arith.add(sema, block, resolved_type, lhs_val, rhs_val, src, lhs_src, rhs_src),
                 .addwrap => try arith.addWrap(sema, resolved_type, lhs_val, rhs_val),
                 .add_sat => try arith.addSat(sema, resolved_type, lhs_val, rhs_val),
@@ -15615,7 +15615,7 @@ fn analyzeArithmetic(
         }
     }
 
-    const air_tag: Air.Inst.Tag, const air_tag_safe: Air.Inst.Tag, const allow_undef: bool = switch (zir_tag) {
+    const air_tag: Air.Inst.Tag, const air_tag_safe: Air.Inst.Tag, const allow_undef: bool = switch (gir_tag) {
         .add, .add_unsafe => .{ if (block.float_mode == .optimized) .add_optimized else .add, .add_safe, !is_int },
         .addwrap => .{ .add_wrap, .add_wrap, true },
         .add_sat => .{ .add_sat, .add_sat, true },
@@ -15723,7 +15723,7 @@ fn analyzePtrArithmetic(
     });
 }
 
-fn zirLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girLoad(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const ptr_src = src; // TODO better source location
@@ -15735,10 +15735,10 @@ fn zirLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.In
     return loaded;
 }
 
-fn zirAsm(
+fn girAsm(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
     tmpl_is_expr: bool,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
@@ -15748,18 +15748,18 @@ fn zirAsm(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const extra = sema.code.extraData(Zir.Inst.Asm, extended.operand);
+    const extra = sema.code.extraData(Gir.Inst.Asm, extended.operand);
     const src = block.nodeOffset(extra.data.src_node);
     try sema.requireUnsafe(block, src, "inline assembly");
     const ret_ty_src = block.src(.{ .node_offset_asm_ret_ty = extra.data.src_node });
-    const small: Zir.Inst.Asm.Small = @bitCast(extended.small);
+    const small: Gir.Inst.Asm.Small = @bitCast(extended.small);
     const outputs_len = small.outputs_len;
     const inputs_len = small.inputs_len;
     const is_volatile = small.is_volatile;
     const is_global_assembly = sema.func_index == .none;
 
     const asm_source: []const u8 = if (tmpl_is_expr) s: {
-        const tmpl: Zir.Inst.Ref = @fromBackingInt(@intCast(@backingInt(extra.data.asm_source)));
+        const tmpl: Gir.Inst.Ref = @fromBackingInt(@intCast(@backingInt(extra.data.asm_source)));
         break :s try sema.resolveConstString(block, src, tmpl, .{ .simple = .inline_assembly_code });
     } else sema.code.nullTerminatedString(extra.data.asm_source);
 
@@ -15785,7 +15785,7 @@ fn zirAsm(
     var expr_ty: Type = .void;
 
     for (out_args, 0..) |*arg, out_i| {
-        const output = sema.code.extraData(Zir.Inst.Asm.Output, extra_i);
+        const output = sema.code.extraData(Gir.Inst.Asm.Output, extra_i);
         const output_src = block.src(.{ .asm_output = .{
             .offset = src.offset.node_offset.x,
             .output_index = @intCast(out_i),
@@ -15904,7 +15904,7 @@ fn zirAsm(
     const inputs = try sema.arena.alloc(ConstraintName, inputs_len);
 
     for (args, 0..) |*arg, arg_i| {
-        const input = sema.code.extraData(Zir.Inst.Asm.Input, extra_i);
+        const input = sema.code.extraData(Gir.Inst.Asm.Input, extra_i);
         const input_src = block.src(.{ .asm_input = .{
             .offset = src.offset.node_offset.x,
             .input_index = @intCast(arg_i),
@@ -16003,18 +16003,18 @@ fn zirAsm(
     return asm_air;
 }
 
-/// Only called for equality operators. See also `zirCmp`.
-fn zirCmpEq(
+/// Only called for equality operators. See also `girCmp`.
+fn girCmpEq(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     op: std.math.CompareOperator,
     air_tag: Air.Inst.Tag,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const src: LazySrcLoc = block.nodeOffset(inst_data.src_node);
     const lhs_src = block.src(.{ .node_offset_bin_lhs = inst_data.src_node });
     const rhs_src = block.src(.{ .node_offset_bin_rhs = inst_data.src_node });
@@ -16117,15 +16117,15 @@ fn analyzeCmpUnionTag(
     return sema.cmpSelf(block, src, coerced_union, coerced_tag, op, un_src, tag_src);
 }
 
-/// Only called for non-equality operators. See also `zirCmpEq`.
-fn zirCmp(
+/// Only called for non-equality operators. See also `girCmpEq`.
+fn girCmp(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     op: std.math.CompareOperator,
 ) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const src: LazySrcLoc = block.nodeOffset(inst_data.src_node);
     const lhs_src = block.src(.{ .node_offset_bin_lhs = inst_data.src_node });
     const rhs_src = block.src(.{ .node_offset_bin_rhs = inst_data.src_node });
@@ -16281,7 +16281,7 @@ fn runtimeBoolCmp(
     }
 }
 
-fn zirSizeOf(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girSizeOf(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -16305,7 +16305,7 @@ fn zirSizeOf(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     }
 }
 
-fn zirBitSizeOf(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girBitSizeOf(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -16323,16 +16323,16 @@ fn zirBitSizeOf(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     return .fromValue(try pt.intValue(.comptime_int, operand_ty.bitSize(zcu)));
 }
 
-fn zirThis(
+fn girThis(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     _ = extended;
     return .fromIntern(sema.pt.zcu.namespacePtr(block.namespace).owner_type);
 }
 
-fn zirClosureGet(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girClosureGet(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
@@ -16353,7 +16353,7 @@ fn zirClosureGet(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDat
     if (!block.is_typeof and sema.func_index == .none) {
         const msg = msg: {
             const name = name: {
-                // TODO: we should probably store this name in the ZIR to avoid this complexity.
+                // TODO: we should probably store this name in the GIR to avoid this complexity.
                 const file, const src_base_node = block.src_baseline.resolve(zcu).?;
                 const tree = zcu.fileByIndex(file).getTree(zcu) catch |err| {
                     // In this case we emit a warning + a less precise source location.
@@ -16410,10 +16410,10 @@ fn zirClosureGet(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDat
     return block.addTy(.alloc, .fromInterned(capture_ty));
 }
 
-fn zirRetAddr(
+fn girRetAddr(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     try sema.requireUnsafe(block, block.nodeOffset(src_node), "'@returnAddress'");
@@ -16425,10 +16425,10 @@ fn zirRetAddr(
     }
 }
 
-fn zirFrameAddress(
+fn girFrameAddress(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
@@ -16437,10 +16437,10 @@ fn zirFrameAddress(
     return try block.addNoOp(.frame_addr);
 }
 
-fn zirBuiltinSrc(
+fn girBuiltinSrc(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -16449,7 +16449,7 @@ fn zirBuiltinSrc(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const extra = sema.code.extraData(Zir.Inst.Src, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.Src, extended.operand).data;
     const fn_name = ip.getNav(zcu.funcInfo(sema.func_index).owner_nav).name;
     const file_scope = block.getFileScope(zcu);
 
@@ -16545,7 +16545,7 @@ fn zirBuiltinSrc(
     return Air.internedToRef((try pt.aggregateValue(src_loc_ty, &fields)).toIntern());
 }
 
-fn zirTypeInfo(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girTypeInfo(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -16713,7 +16713,7 @@ fn zirTypeInfo(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
                 // is_unsafe: bool = false,
                 Value.makeBool(func_ty_info.is_unsafe).toIntern(),
                 // return_regions: u32 = 0,
-                (try pt.intValue(.u32, @as(u32, Zir.ReturnRegionDeps.fromU32(func_ty_info.return_region_deps).direct))).toIntern(),
+                (try pt.intValue(.u32, @as(u32, Gir.ReturnRegionDeps.fromU32(func_ty_info.return_region_deps).direct))).toIntern(),
             };
 
             const field_values = .{
@@ -17702,7 +17702,7 @@ fn typeInfoNamespaceDecls(
 
     const namespace_index = opt_namespace_index.unwrap() orelse return;
     pt.ensureNamespaceUpToDate(namespace_index) catch |err| switch (err) {
-        error.LostZirContainerDecl => {
+        error.LostGirContainerDecl => {
             const namespace = zcu.namespacePtr(namespace_index);
             const ns_ty: Type = .fromInterned(namespace.owner_type);
             return sema.failTransitive(.{ .lost_tracking = ns_ty.typeDeclInstAllowGeneratedTag(zcu).? });
@@ -17748,18 +17748,18 @@ fn typeInfoNamespaceDecls(
     }
 }
 
-fn zirTypeof(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girTypeof(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     _ = block;
-    const zir_datas = sema.code.instructions.items(.data);
-    const inst_data = zir_datas[@backingInt(inst)].un_node;
+    const gir_datas = sema.code.instructions.items(.data);
+    const inst_data = gir_datas[@backingInt(inst)].un_node;
     const operand = sema.resolveInst(inst_data.operand);
     const operand_ty = sema.typeOf(operand);
     return Air.internedToRef(operand_ty.toIntern());
 }
 
-fn zirTypeofBuiltin(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girTypeofBuiltin(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pl_node = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Block, pl_node.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.Block, pl_node.payload_index);
     const body = sema.code.bodySlice(extra.end, extra.data.body_len);
 
     var child_block: Block = .{
@@ -17783,7 +17783,7 @@ fn zirTypeofBuiltin(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErr
     return Air.internedToRef(sema.typeOf(operand).toIntern());
 }
 
-fn zirTypeofLog2IntType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girTypeofLog2IntType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const operand = sema.resolveInst(inst_data.operand);
@@ -17819,13 +17819,13 @@ fn log2IntType(sema: *Sema, block: *Block, operand: Type, src: LazySrcLoc) Compi
     );
 }
 
-fn zirTypeofPeer(
+fn girTypeofPeer(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
-    inst: Zir.Inst.Index,
+    extended: Gir.Inst.Extended.InstData,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.TypeOfPeer, extended.operand);
+    const extra = sema.code.extraData(Gir.Inst.TypeOfPeer, extended.operand);
     const src = block.nodeOffset(extra.data.src_node);
     const body = sema.code.bodySlice(extra.data.body_index, extra.data.body_len);
 
@@ -17867,7 +17867,7 @@ fn zirTypeofPeer(
     return Air.internedToRef(result_type.toIntern());
 }
 
-fn zirBoolNot(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girBoolNot(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -17891,10 +17891,10 @@ fn zirBoolNot(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     return block.addTyOp(.not, .bool, operand);
 }
 
-fn zirBoolBr(
+fn girBoolBr(
     sema: *Sema,
     parent_block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     is_bool_or: bool,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
@@ -17903,7 +17903,7 @@ fn zirBoolBr(
 
     const datas = sema.code.instructions.items(.data);
     const inst_data = datas[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.BoolBr, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.BoolBr, inst_data.payload_index);
 
     const uncoerced_lhs = sema.resolveInst(extra.data.lhs);
     const body = sema.code.bodySlice(extra.end, extra.data.body_len);
@@ -18058,10 +18058,10 @@ fn checkSentinelType(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type) !voi
     }
 }
 
-fn zirIsNonNull(
+fn girIsNonNull(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
@@ -18070,10 +18070,10 @@ fn zirIsNonNull(
     return sema.analyzeIsNull(block, src, operand, true);
 }
 
-fn zirIsNonNullPtr(
+fn girIsNonNullPtr(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -18111,7 +18111,7 @@ fn checkErrorType(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type) !void {
     }
 }
 
-fn zirIsNonErr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girIsNonErr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const operand = sema.resolveInst(inst_data.operand);
@@ -18119,7 +18119,7 @@ fn zirIsNonErr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return sema.analyzeIsNonErr(block, src, operand);
 }
 
-fn zirIsNonErrPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girIsNonErrPtr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -18133,23 +18133,23 @@ fn zirIsNonErrPtr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     return sema.analyzeIsNonErr(block, src, loaded);
 }
 
-fn zirRetIsNonErr(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girRetIsNonErr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const operand = sema.resolveInst(inst_data.operand);
     return sema.analyzeIsNonErr(block, src, operand);
 }
 
-fn zirCondbr(
+fn girCondbr(
     sema: *Sema,
     parent_block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const cond_src = parent_block.src(.{ .node_offset_if_cond = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.CondBr, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.CondBr, inst_data.payload_index);
 
     const then_body = sema.code.bodySlice(extra.end, extra.data.then_body_len);
     const else_body = sema.code.bodySlice(extra.end + then_body.len, extra.data.else_body_len);
@@ -18232,11 +18232,11 @@ fn zirCondbr(
     sema.air_extra.appendSliceAssumeCapacity(@ptrCast(sub_block.instructions.items));
 }
 
-fn zirTry(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girTry(sema: *Sema, parent_block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = parent_block.nodeOffset(inst_data.src_node);
     const operand_src = parent_block.src(.{ .node_offset_try_operand = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.Try, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.Try, inst_data.payload_index);
     const body = sema.code.bodySlice(extra.end, extra.data.body_len);
     const err_union = sema.resolveInst(extra.data.operand);
     const err_union_ty = sema.typeOf(err_union);
@@ -18299,11 +18299,11 @@ fn zirTry(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileError!
     return try_inst;
 }
 
-fn zirTryPtr(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girTryPtr(sema: *Sema, parent_block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = parent_block.nodeOffset(inst_data.src_node);
     const operand_src = parent_block.src(.{ .node_offset_try_operand = inst_data.src_node });
-    const extra = sema.code.extraData(Zir.Inst.Try, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.Try, inst_data.payload_index);
     const body = sema.code.bodySlice(extra.end, extra.data.body_len);
     const operand = sema.resolveInst(extra.data.operand);
     const err_union = try sema.analyzeLoad(parent_block, src, operand, operand_src);
@@ -18369,7 +18369,7 @@ fn zirTryPtr(sema: *Sema, parent_block: *Block, inst: Zir.Inst.Index) CompileErr
     return try_inst;
 }
 
-fn ensurePostHoc(sema: *Sema, block: *Block, dest_block: Zir.Inst.Index) !*LabeledBlock {
+fn ensurePostHoc(sema: *Sema, block: *Block, dest_block: Gir.Inst.Index) !*LabeledBlock {
     const gop = sema.inst_map.getOrPutAssumeCapacity(dest_block);
     if (gop.found_existing) existing: {
         // This may be a *result* from an earlier iteration of an inline loop.
@@ -18390,7 +18390,7 @@ fn ensurePostHoc(sema: *Sema, block: *Block, dest_block: Zir.Inst.Index) !*Label
     const labeled_block = try sema.gpa.create(LabeledBlock);
     labeled_block.* = .{
         .label = .{
-            .zir_block = dest_block,
+            .gir_block = dest_block,
             .merges = .{
                 .src_locs = .empty,
                 .results = .empty,
@@ -18418,14 +18418,14 @@ fn ensurePostHoc(sema: *Sema, block: *Block, dest_block: Zir.Inst.Index) !*Label
 /// A `break` statement is inside a runtime condition, but trying to
 /// break from an inline loop. In such case we must convert it to
 /// a runtime break.
-fn addRuntimeBreak(sema: *Sema, child_block: *Block, block_inst: Zir.Inst.Index, break_operand: Zir.Inst.Ref) !void {
+fn addRuntimeBreak(sema: *Sema, child_block: *Block, block_inst: Gir.Inst.Index, break_operand: Gir.Inst.Ref) !void {
     const operand = sema.resolveInst(break_operand);
 
     var target_block: ?*Block = child_block;
     while (target_block) |candidate| : (target_block = candidate.parent) {
         const label = candidate.label orelse continue;
-        if (label.zir_block != block_inst) continue;
-        switch (sema.code.instructions.items(.tag)[@backingInt(label.zir_block)]) {
+        if (label.gir_block != block_inst) continue;
+        switch (sema.code.instructions.items(.tag)[@backingInt(label.gir_block)]) {
             .block_inline, .block_comptime => continue,
             else => {},
         }
@@ -18456,7 +18456,7 @@ fn addRuntimeBreakToBlock(
     }
 }
 
-fn zirUnreachable(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girUnreachable(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].@"unreachable";
     const src = block.nodeOffset(inst_data.src_node);
 
@@ -18476,10 +18476,10 @@ fn zirUnreachable(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     };
 }
 
-fn zirRetErrValue(
+fn girRetErrValue(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -18506,10 +18506,10 @@ fn zirRetErrValue(
     return sema.analyzeRet(block, result_inst, src, src);
 }
 
-fn zirRetImplicit(
+fn girRetImplicit(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -18554,7 +18554,7 @@ fn zirRetImplicit(
     return sema.analyzeRet(block, operand, r_brace_src, r_brace_src);
 }
 
-fn zirRetNode(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girRetNode(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const operand = sema.resolveInst(inst_data.operand);
     const src = block.nodeOffset(inst_data.src_node);
@@ -18562,7 +18562,7 @@ fn zirRetNode(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!voi
     return sema.analyzeRet(block, operand, src, block.src(.{ .node_offset_return_operand = inst_data.src_node }));
 }
 
-fn zirRetLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girRetLoad(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const ret_ptr = sema.resolveInst(inst_data.operand);
@@ -18678,7 +18678,7 @@ fn wantErrorReturnTracing(sema: *Sema) bool {
     return sema.fn_ret_ty.isError(zcu) and zcu.comp.config.any_error_tracing;
 }
 
-fn zirSaveErrRetIndex(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girSaveErrRetIndex(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].save_err_ret_index;
@@ -18698,23 +18698,23 @@ fn zirSaveErrRetIndex(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileE
         block.error_return_trace_index = try sema.analyzeSaveErrRetIndex(block);
 }
 
-fn zirRestoreErrRetIndex(sema: *Sema, start_block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!void {
-    const extra = sema.code.extraData(Zir.Inst.RestoreErrRetIndex, extended.operand).data;
+fn girRestoreErrRetIndex(sema: *Sema, start_block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!void {
+    const extra = sema.code.extraData(Gir.Inst.RestoreErrRetIndex, extended.operand).data;
     return sema.restoreErrRetIndex(start_block, start_block.nodeOffset(extra.src_node), extra.block, extra.operand);
 }
 
 /// If `operand` is non-error (or is `none`), restores the error return trace to
 /// its state at the point `block` was reached (or, if `block` is `none`, the
 /// point this function began execution).
-fn restoreErrRetIndex(sema: *Sema, start_block: *Block, src: LazySrcLoc, target_block: Zir.Inst.Ref, operand_zir: Zir.Inst.Ref) CompileError!void {
+fn restoreErrRetIndex(sema: *Sema, start_block: *Block, src: LazySrcLoc, target_block: Gir.Inst.Ref, operand_gir: Gir.Inst.Ref) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
-    const saved_index = if (target_block.toIndexAllowNone()) |zir_block| b: {
+    const saved_index = if (target_block.toIndexAllowNone()) |gir_block| b: {
         var block = start_block;
         while (true) {
             if (block.label) |label| {
-                if (label.zir_block == zir_block) {
+                if (label.gir_block == gir_block) {
                     const target_trace_index = if (block.parent) |parent_block|
                         parent_block.error_return_trace_index
                     else
@@ -18735,7 +18735,7 @@ fn restoreErrRetIndex(sema: *Sema, start_block: *Block, src: LazySrcLoc, target_
         return; // No need to restore
     };
 
-    const operand = sema.resolveInstAllowNone(operand_zir);
+    const operand = sema.resolveInstAllowNone(operand_gir);
 
     if (start_block.isComptime() or start_block.is_typeof) {
         const is_non_error = if (operand != .none) blk: {
@@ -18859,7 +18859,7 @@ fn analyzeRet(
     }
 }
 
-fn floatOpAllowed(tag: Zir.Inst.Tag) bool {
+fn floatOpAllowed(tag: Gir.Inst.Tag) bool {
     // extend this swich as additional operators are implemented
     return switch (tag) {
         .add, .sub, .mul, .div, .div_exact, .div_trunc, .div_floor, .div_ceil, .mod, .rem, .mod_rem => true,
@@ -18867,7 +18867,7 @@ fn floatOpAllowed(tag: Zir.Inst.Tag) bool {
     };
 }
 
-fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girPtrType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -18876,7 +18876,7 @@ fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     const ip = &zcu.intern_pool;
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].ptr_type;
-    const extra = sema.code.extraData(Zir.Inst.PtrType, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.PtrType, inst_data.payload_index);
     const elem_ty_src = block.src(.{ .node_offset_ptr_elem = extra.data.src_node });
     const sentinel_src = block.src(.{ .node_offset_ptr_sentinel = extra.data.src_node });
     const align_src = block.src(.{ .node_offset_ptr_align = extra.data.src_node });
@@ -18909,7 +18909,7 @@ fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     var extra_i = extra.end;
 
     const sentinel = if (inst_data.flags.has_sentinel) blk: {
-        const ref: Zir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_i]));
+        const ref: Gir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_i]));
         extra_i += 1;
         const coerced = try sema.coerce(block, elem_ty, sema.resolveInst(ref), sentinel_src);
         const val = try sema.resolveConstDefinedValue(block, sentinel_src, coerced, .{ .simple = .pointer_sentinel });
@@ -18922,7 +18922,7 @@ fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     } else .none;
 
     const abi_align: Alignment = if (inst_data.flags.has_align) blk: {
-        const ref: Zir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_i]));
+        const ref: Gir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_i]));
         extra_i += 1;
         const coerced = try sema.coerce(block, align_ty, sema.resolveInst(ref), align_src);
         const val = try sema.resolveConstDefinedValue(block, align_src, coerced, .{ .simple = .@"align" });
@@ -18931,20 +18931,20 @@ fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     } else .none;
 
     const address_space: std.lang.AddressSpace = if (inst_data.flags.has_addrspace) blk: {
-        const ref: Zir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_i]));
+        const ref: Gir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_i]));
         extra_i += 1;
         break :blk try sema.resolveAddressSpace(block, addrspace_src, ref, .pointer);
     } else if (elem_ty.zigTypeTag(zcu) == .@"fn" and target.cpu.arch == .avr) .flash else .generic;
 
     const bit_offset: u16 = if (inst_data.flags.has_bit_range) blk: {
-        const ref: Zir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_i]));
+        const ref: Gir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_i]));
         extra_i += 1;
         const bit_offset = try sema.resolveInt(block, bitoffset_src, ref, .u16, .{ .simple = .type });
         break :blk @intCast(bit_offset);
     } else 0;
 
     const host_size: u16 = if (inst_data.flags.has_bit_range) blk: {
-        const ref: Zir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_i]));
+        const ref: Gir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_i]));
         extra_i += 1;
         const host_size = try sema.resolveInt(block, hostsize_src, ref, .u16, .{ .simple = .type });
         break :blk @intCast(host_size);
@@ -19001,7 +19001,7 @@ fn zirPtrType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     return Air.internedToRef(ty.toIntern());
 }
 
-fn zirStructInitEmpty(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girStructInitEmpty(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     const ty_src = block.src(.{ .node_offset_init_ty = inst_data.src_node });
@@ -19019,7 +19019,7 @@ fn zirStructInitEmpty(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileE
     }
 }
 
-fn zirStructInitEmptyResult(sema: *Sema, block: *Block, inst: Zir.Inst.Index, is_byref: bool) CompileError!Air.Inst.Ref {
+fn girStructInitEmptyResult(sema: *Sema, block: *Block, inst: Gir.Inst.Index, is_byref: bool) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -19100,7 +19100,7 @@ fn structInitEmpty(
     const pt = sema.pt;
     const zcu = pt.zcu;
     const gpa = sema.gpa;
-    // This logic must be synchronized with that in `zirStructInit`.
+    // This logic must be synchronized with that in `girStructInit`.
     struct_ty.assertHasLayout(zcu);
 
     // The init values to use for the struct instance.
@@ -19130,7 +19130,7 @@ fn arrayInitEmpty(sema: *Sema, block: *Block, src: LazySrcLoc, obj_ty: Type) Com
     return .fromValue(try pt.aggregateValue(obj_ty, &.{}));
 }
 
-fn zirUnionInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girUnionInit(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
@@ -19138,7 +19138,7 @@ fn zirUnionInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     const ty_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const field_src = block.builtinCallArgSrc(inst_data.src_node, 1);
     const payload_src = block.builtinCallArgSrc(inst_data.src_node, 2);
-    const extra = sema.code.extraData(Zir.Inst.UnionInit, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.UnionInit, inst_data.payload_index).data;
     const union_ty = try sema.resolveType(block, ty_src, extra.union_type);
     if (union_ty.zigTypeTag(pt.zcu) != .@"union") {
         return sema.fail(block, ty_src, "expected union type, found '{f}'", .{union_ty.fmt(zcu)});
@@ -19168,10 +19168,10 @@ fn zirUnionInit(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     return block.addUnionInit(union_ty, field_index, payload);
 }
 
-fn zirStructInit(
+fn girStructInit(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     is_ref: bool,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
@@ -19181,14 +19181,14 @@ fn zirStructInit(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const zir_datas = sema.code.instructions.items(.data);
-    const inst_data = zir_datas[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.StructInit, inst_data.payload_index);
+    const gir_datas = sema.code.instructions.items(.data);
+    const inst_data = gir_datas[@backingInt(inst)].pl_node;
+    const extra = sema.code.extraData(Gir.Inst.StructInit, inst_data.payload_index);
     const src = block.nodeOffset(inst_data.src_node);
 
-    const first_item = sema.code.extraData(Zir.Inst.StructInit.Item, extra.end).data;
-    const first_field_type_data = zir_datas[@backingInt(first_item.field_type)].pl_node;
-    const first_field_type_extra = sema.code.extraData(Zir.Inst.FieldType, first_field_type_data.payload_index).data;
+    const first_item = sema.code.extraData(Gir.Inst.StructInit.Item, extra.end).data;
+    const first_field_type_data = gir_datas[@backingInt(first_item.field_type)].pl_node;
+    const first_field_type_extra = sema.code.extraData(Gir.Inst.FieldType, first_field_type_data.payload_index).data;
     const result_ty = try sema.resolveTypeOrPoison(block, src, first_field_type_extra.container_type) orelse {
         // The type wasn't actually known, so treat this as an anon struct init.
         return sema.structInitAnon(block, src, inst, .typed_init, extra.data, extra.end, is_ref);
@@ -19197,11 +19197,11 @@ fn zirStructInit(
     const resolved_ty = result_ty.optEuBaseType(zcu);
 
     if (resolved_ty.zigTypeTag(zcu) == .@"struct") {
-        // This logic must be synchronized with that in `zirStructInitEmpty`.
+        // This logic must be synchronized with that in `girStructInitEmpty`.
 
         // Maps field index to field_type index of where it was already initialized.
         // For making sure all fields are accounted for and no fields are duplicated.
-        const found_fields = try gpa.alloc(Zir.Inst.Index, resolved_ty.structFieldCount(zcu));
+        const found_fields = try gpa.alloc(Gir.Inst.Index, resolved_ty.structFieldCount(zcu));
         defer gpa.free(found_fields);
 
         // The init values to use for the struct instance.
@@ -19218,12 +19218,12 @@ fn zirStructInit(
         var extra_index = extra.end;
 
         while (field_i < extra.data.fields_len) : (field_i += 1) {
-            const item = sema.code.extraData(Zir.Inst.StructInit.Item, extra_index);
+            const item = sema.code.extraData(Gir.Inst.StructInit.Item, extra_index);
             extra_index = item.end;
 
-            const field_type_data = zir_datas[@backingInt(item.data.field_type)].pl_node;
+            const field_type_data = gir_datas[@backingInt(item.data.field_type)].pl_node;
             const field_src = block.src(.{ .node_offset_initializer = field_type_data.src_node });
-            const field_type_extra = sema.code.extraData(Zir.Inst.FieldType, field_type_data.payload_index).data;
+            const field_type_extra = sema.code.extraData(Gir.Inst.FieldType, field_type_data.payload_index).data;
             const field_name = try ip.getOrPutString(
                 gpa,
                 io,
@@ -19258,11 +19258,11 @@ fn zirStructInit(
             return sema.fail(block, src, "union initialization expects exactly one field", .{});
         }
 
-        const item = sema.code.extraData(Zir.Inst.StructInit.Item, extra.end);
+        const item = sema.code.extraData(Gir.Inst.StructInit.Item, extra.end);
 
-        const field_type_data = zir_datas[@backingInt(item.data.field_type)].pl_node;
+        const field_type_data = gir_datas[@backingInt(item.data.field_type)].pl_node;
         const field_src = block.src(.{ .node_offset_initializer = field_type_data.src_node });
-        const field_type_extra = sema.code.extraData(Zir.Inst.FieldType, field_type_data.payload_index).data;
+        const field_type_extra = sema.code.extraData(Gir.Inst.FieldType, field_type_data.payload_index).data;
         const field_name = try ip.getOrPutString(
             gpa,
             io,
@@ -19521,14 +19521,14 @@ fn finishStructInit(
     return sema.coerce(block, result_ty, struct_val, init_src);
 }
 
-fn zirStructInitAnon(
+fn girStructInitAnon(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.StructInitAnon, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.StructInitAnon, inst_data.payload_index);
     return sema.structInitAnon(block, src, inst, .anon_init, extra.data, extra.end, false);
 }
 
@@ -19536,13 +19536,13 @@ fn structInitAnon(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     /// It is possible for a typed struct_init to be downgraded to an anonymous init due to a
     /// generic poison type. In this case, we need to know to interpret the extra data differently.
     comptime kind: enum { anon_init, typed_init },
     extra_data: switch (kind) {
-        .anon_init => Zir.Inst.StructInitAnon,
-        .typed_init => Zir.Inst.StructInit,
+        .anon_init => Gir.Inst.StructInitAnon,
+        .typed_init => Gir.Inst.StructInit,
     },
     extra_end: usize,
     is_ref: bool,
@@ -19554,7 +19554,7 @@ fn structInitAnon(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const zir_datas = sema.code.instructions.items(.data);
+    const gir_datas = sema.code.instructions.items(.data);
 
     const types = try sema.arena.alloc(InternPool.Index, extra_data.fields_len);
     const values = try sema.arena.alloc(InternPool.Index, types.len);
@@ -19568,8 +19568,8 @@ fn structInitAnon(
         var extra_index = extra_end;
         for (types, values, names, 0..) |*field_ty, *field_val, *field_name, i_usize| {
             const item = switch (kind) {
-                .anon_init => sema.code.extraData(Zir.Inst.StructInitAnon.Item, extra_index),
-                .typed_init => sema.code.extraData(Zir.Inst.StructInit.Item, extra_index),
+                .anon_init => sema.code.extraData(Gir.Inst.StructInitAnon.Item, extra_index),
+                .typed_init => sema.code.extraData(Gir.Inst.StructInit.Item, extra_index),
             };
             extra_index = item.end;
 
@@ -19577,8 +19577,8 @@ fn structInitAnon(
                 .anon_init => sema.code.nullTerminatedString(item.data.field_name),
                 .typed_init => name: {
                     // `item.data.field_type` references a `field_type` instruction
-                    const field_type_data = zir_datas[@backingInt(item.data.field_type)].pl_node;
-                    const field_type_extra = sema.code.extraData(Zir.Inst.FieldType, field_type_data.payload_index);
+                    const field_type_data = gir_datas[@backingInt(item.data.field_type)].pl_node;
+                    const field_type_extra = sema.code.extraData(Gir.Inst.FieldType, field_type_data.payload_index);
                     break :name sema.code.nullTerminatedString(field_type_extra.data.name_start);
                 },
             };
@@ -19643,9 +19643,9 @@ fn structInitAnon(
         hasher.update(std.mem.sliceAsBytes(names));
         break :hash hasher.final();
     };
-    const tracked_inst = try block.trackZir(inst);
+    const tracked_inst = try block.trackGir(inst);
     const struct_ty: Type = switch (try ip.getReifiedStructType(gpa, io, pt.tid, .{
-        .zir_index = tracked_inst,
+        .gir_index = tracked_inst,
         .type_hash = type_hash,
         .fields_len = extra_data.fields_len,
         .layout = .auto,
@@ -19713,8 +19713,8 @@ fn structInitAnon(
         for (types, 0..) |field_ty, i_usize| {
             const i: u32 = @intCast(i_usize);
             const item = switch (kind) {
-                .anon_init => sema.code.extraData(Zir.Inst.StructInitAnon.Item, extra_index),
-                .typed_init => sema.code.extraData(Zir.Inst.StructInit.Item, extra_index),
+                .anon_init => sema.code.extraData(Gir.Inst.StructInitAnon.Item, extra_index),
+                .typed_init => sema.code.extraData(Gir.Inst.StructInit.Item, extra_index),
             };
             extra_index = item.end;
 
@@ -19736,8 +19736,8 @@ fn structInitAnon(
     var extra_index = extra_end;
     for (types, 0..) |_, i| {
         const item = switch (kind) {
-            .anon_init => sema.code.extraData(Zir.Inst.StructInitAnon.Item, extra_index),
-            .typed_init => sema.code.extraData(Zir.Inst.StructInit.Item, extra_index),
+            .anon_init => sema.code.extraData(Gir.Inst.StructInitAnon.Item, extra_index),
+            .typed_init => sema.code.extraData(Gir.Inst.StructInit.Item, extra_index),
         };
         extra_index = item.end;
         element_refs[i] = sema.resolveInst(item.data.init);
@@ -19746,10 +19746,10 @@ fn structInitAnon(
     return block.addAggregateInit(struct_ty, element_refs);
 }
 
-fn zirArrayInit(
+fn girArrayInit(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     is_ref: bool,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
@@ -19758,7 +19758,7 @@ fn zirArrayInit(
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
 
-    const extra = sema.code.extraData(Zir.Inst.MultiOp, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.MultiOp, inst_data.payload_index);
     const args = sema.code.refSlice(extra.end, extra.data.operands_len);
     assert(args.len >= 2); // array_ty + at least one element
 
@@ -19880,14 +19880,14 @@ fn zirArrayInit(
     return sema.coerce(block, result_ty, arr_ref, src);
 }
 
-fn zirArrayInitAnon(
+fn girArrayInitAnon(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.MultiOp, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.MultiOp, inst_data.payload_index);
     const operands = sema.code.refSlice(extra.end, extra.data.operands_len);
     return sema.arrayInitAnon(block, src, operands, false);
 }
@@ -19896,7 +19896,7 @@ fn arrayInitAnon(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    operands: []const Zir.Inst.Ref,
+    operands: []const Gir.Inst.Ref,
     is_ref: bool,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
@@ -20011,9 +20011,9 @@ fn addConstantMaybeRef(sema: *Sema, val: Value, is_ref: bool) !Air.Inst.Ref {
     return if (is_ref) sema.uavRef(val) else .fromValue(val);
 }
 
-fn zirFieldTypeRef(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFieldTypeRef(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.FieldTypeRef, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.FieldTypeRef, inst_data.payload_index).data;
     const ty_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const field_src = block.builtinCallArgSrc(inst_data.src_node, 1);
     const aggregate_ty = try sema.resolveType(block, ty_src, extra.container_type);
@@ -20022,7 +20022,7 @@ fn zirFieldTypeRef(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErro
     return sema.fieldType(block, aggregate_ty, field_name, field_src, ty_src);
 }
 
-fn zirStructInitFieldType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girStructInitFieldType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -20031,13 +20031,13 @@ fn zirStructInitFieldType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) Comp
     const ip = &zcu.intern_pool;
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.FieldType, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.FieldType, inst_data.payload_index).data;
     const ty_src = block.nodeOffset(inst_data.src_node);
     const field_name_src = block.src(.{ .node_offset_field_name_init = inst_data.src_node });
     const wrapped_aggregate_ty = try sema.resolveTypeOrPoison(block, ty_src, extra.container_type) orelse return .generic_poison_type;
     const aggregate_ty = wrapped_aggregate_ty.optEuBaseType(zcu);
-    const zir_field_name = sema.code.nullTerminatedString(extra.name_start);
-    const field_name = try ip.getOrPutString(gpa, io, pt.tid, zir_field_name, .no_embedded_nulls);
+    const gir_field_name = sema.code.nullTerminatedString(extra.name_start);
+    const field_name = try ip.getOrPutString(gpa, io, pt.tid, gir_field_name, .no_embedded_nulls);
     try sema.ensureLayoutResolved(aggregate_ty, ty_src, .init);
     return sema.fieldType(block, aggregate_ty, field_name, field_name_src, ty_src);
 }
@@ -20099,7 +20099,7 @@ fn fieldType(
     }
 }
 
-fn zirErrorReturnTrace(sema: *Sema, block: *Block) CompileError!Air.Inst.Ref {
+fn girErrorReturnTrace(sema: *Sema, block: *Block) CompileError!Air.Inst.Ref {
     return sema.getErrorReturnTrace(block);
 }
 
@@ -20130,17 +20130,17 @@ fn getErrorReturnTrace(sema: *Sema, block: *Block) CompileError!Air.Inst.Ref {
     } }));
 }
 
-fn zirFrame(
+fn girFrame(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
     return sema.failWithUseOfAsync(block, src);
 }
 
-fn zirAlignOf(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girAlignOf(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -20153,7 +20153,7 @@ fn zirAlignOf(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     return .fromValue(try pt.intValue(.comptime_int, ty.abiAlignment(zcu).toByteUnits().?));
 }
 
-fn zirIntFromBool(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girIntFromBool(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -20187,7 +20187,7 @@ fn zirIntFromBool(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     return block.addTyOp(.bit_cast, dest_ty, operand);
 }
 
-fn zirErrorName(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girErrorName(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const uncoerced_operand = sema.resolveInst(inst_data.operand);
@@ -20198,15 +20198,15 @@ fn zirErrorName(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
         return sema.addNullTerminatedStrLit(err_name);
     }
 
-    // Similar to zirTagName, we have special AIR instruction for the error name in case an optimimzation pass
+    // Similar to girTagName, we have special AIR instruction for the error name in case an optimimzation pass
     // might be able to resolve the result at compile time.
     return block.addUnOp(.error_name, operand);
 }
 
-fn zirAbs(
+fn girAbs(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -20294,10 +20294,10 @@ fn unaryMath(
     };
 }
 
-fn zirUnaryMath(
+fn girUnaryMath(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     air_tag: Air.Inst.Tag,
     comptime eval: fn (Value, Type, Allocator, Zcu.PerThread) Allocator.Error!Value,
 ) CompileError!Air.Inst.Ref {
@@ -20308,7 +20308,7 @@ fn zirUnaryMath(
     return sema.unaryMath(block, operand_src, operand, air_tag, eval);
 }
 
-fn zirTagName(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girTagName(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const src = block.nodeOffset(inst_data.src_node);
@@ -20358,11 +20358,11 @@ fn zirTagName(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
     return block.addUnOp(.tag_name, casted_operand);
 }
 
-fn zirReifyInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girReifyInt(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const signedness_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const bits_src = block.builtinCallArgSrc(inst_data.src_node, 1);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const signedness = try sema.resolveStdLangEnum(block, signedness_src, extra.lhs, .Signedness, .{ .simple = .int_signedness });
     const bits: u16 = @intCast(try sema.resolveInt(block, bits_src, extra.rhs, .u16, .{ .simple = .int_bit_width }));
     if (bits == 0 and signedness == .signed) {
@@ -20371,16 +20371,16 @@ fn zirReifyInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return .fromType(try sema.pt.intType(signedness, bits));
 }
 
-fn zirReifySliceArgTy(
+fn girReifySliceArgTy(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
-    const info: Zir.Inst.ReifySliceArgInfo = @fromBackingInt(@intCast(extended.small));
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+    const info: Gir.Inst.ReifySliceArgInfo = @fromBackingInt(@intCast(extended.small));
 
     const src = block.nodeOffset(extra.node);
 
@@ -20412,15 +20412,15 @@ fn zirReifySliceArgTy(
     })));
 }
 
-fn zirReifyEnumValueSliceTy(
+fn girReifyEnumValueSliceTy(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
 
     const int_tag_ty_src = block.builtinCallArgSrc(extra.node, 0);
     const field_names_src = block.builtinCallArgSrc(extra.node, 2);
@@ -20440,14 +20440,14 @@ fn zirReifyEnumValueSliceTy(
     })));
 }
 
-fn zirReifyPointerSentinelTy(
+fn girReifyPointerSentinelTy(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const elem_ty = try sema.resolveType(block, src, extra.operand);
     return .fromType(switch (elem_ty.zigTypeTag(zcu)) {
@@ -20458,10 +20458,10 @@ fn zirReifyPointerSentinelTy(
     });
 }
 
-fn zirReifyTuple(
+fn girReifyTuple(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -20469,7 +20469,7 @@ fn zirReifyTuple(
     const gpa = comp.gpa;
     const io = comp.io;
 
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const operand_src = block.builtinCallArgSrc(extra.node, 0);
 
     const types_uncoerced = sema.resolveInst(extra.operand);
@@ -20497,10 +20497,10 @@ fn zirReifyTuple(
     }));
 }
 
-fn zirReifyPointer(
+fn girReifyPointer(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -20509,7 +20509,7 @@ fn zirReifyPointer(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const extra = sema.code.extraData(Zir.Inst.ReifyPointer, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.ReifyPointer, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const size_src = block.builtinCallArgSrc(extra.node, 0);
     const attrs_src = block.builtinCallArgSrc(extra.node, 1);
@@ -20586,10 +20586,10 @@ fn zirReifyPointer(
     }));
 }
 
-fn zirReifyFn(
+fn girReifyFn(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -20598,7 +20598,7 @@ fn zirReifyFn(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const extra = sema.code.extraData(Zir.Inst.ReifyFn, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.ReifyFn, extended.operand).data;
     const param_types_src = block.builtinCallArgSrc(extra.node, 0);
     const param_attrs_src = block.builtinCallArgSrc(extra.node, 1);
     const ret_ty_src = block.builtinCallArgSrc(extra.node, 2);
@@ -20684,11 +20684,11 @@ fn zirReifyFn(
     }));
 }
 
-fn zirReifyStruct(
+fn girReifyStruct(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
-    inst: Zir.Inst.Index,
+    extended: Gir.Inst.Extended.InstData,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -20697,9 +20697,9 @@ fn zirReifyStruct(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const name_strategy: Zir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
-    const extra = sema.code.extraData(Zir.Inst.ReifyStruct, extended.operand).data;
-    const tracked_inst = try block.trackZir(inst);
+    const name_strategy: Gir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
+    const extra = sema.code.extraData(Gir.Inst.ReifyStruct, extended.operand).data;
+    const tracked_inst = try block.trackGir(inst);
 
     const src: LazySrcLoc = .{
         .baseline = .{ .inst = tracked_inst, .node = .main },
@@ -20885,7 +20885,7 @@ fn zirReifyStruct(
     }
 
     switch (try ip.getReifiedStructType(gpa, io, pt.tid, .{
-        .zir_index = tracked_inst,
+        .gir_index = tracked_inst,
         .type_hash = hasher.final(),
         .fields_len = @intCast(fields_len),
         .layout = layout,
@@ -20965,11 +20965,11 @@ fn zirReifyStruct(
     }
 }
 
-fn zirReifyUnion(
+fn girReifyUnion(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
-    inst: Zir.Inst.Index,
+    extended: Gir.Inst.Extended.InstData,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -20978,9 +20978,9 @@ fn zirReifyUnion(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const name_strategy: Zir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
-    const extra = sema.code.extraData(Zir.Inst.ReifyUnion, extended.operand).data;
-    const tracked_inst = try block.trackZir(inst);
+    const name_strategy: Gir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
+    const extra = sema.code.extraData(Gir.Inst.ReifyUnion, extended.operand).data;
+    const tracked_inst = try block.trackGir(inst);
     const src: LazySrcLoc = .{
         .baseline = .{ .inst = tracked_inst, .node = .main },
         .offset = .nodeOffset(.zero),
@@ -21125,7 +21125,7 @@ fn zirReifyUnion(
     }
 
     switch (try ip.getReifiedUnionType(gpa, io, pt.tid, .{
-        .zir_index = tracked_inst,
+        .gir_index = tracked_inst,
         .type_hash = hasher.final(),
         .fields_len = @intCast(fields_len),
         .layout = layout,
@@ -21186,11 +21186,11 @@ fn zirReifyUnion(
     }
 }
 
-fn zirReifyEnum(
+fn girReifyEnum(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
-    inst: Zir.Inst.Index,
+    extended: Gir.Inst.Extended.InstData,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -21199,9 +21199,9 @@ fn zirReifyEnum(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const name_strategy: Zir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
-    const extra = sema.code.extraData(Zir.Inst.ReifyEnum, extended.operand).data;
-    const tracked_inst = try block.trackZir(inst);
+    const name_strategy: Gir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
+    const extra = sema.code.extraData(Gir.Inst.ReifyEnum, extended.operand).data;
+    const tracked_inst = try block.trackGir(inst);
     const src: LazySrcLoc = .{
         .baseline = .{ .inst = tracked_inst, .node = .main },
         .offset = .nodeOffset(.zero),
@@ -21297,7 +21297,7 @@ fn zirReifyEnum(
     }
 
     switch (try ip.getReifiedEnumType(gpa, io, pt.tid, .{
-        .zir_index = tracked_inst,
+        .gir_index = tracked_inst,
         .type_hash = hasher.final(),
         .fields_len = @intCast(fields_len),
         .nonexhaustive = nonexhaustive,
@@ -21338,11 +21338,11 @@ fn zirReifyEnum(
     }
 }
 
-fn zirReifySpirvType(
+fn girReifySpirvType(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
-    inst: Zir.Inst.Index,
+    extended: Gir.Inst.Extended.InstData,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -21352,8 +21352,8 @@ fn zirReifySpirvType(
     const ip = &zcu.intern_pool;
     const target = zcu.getTarget();
 
-    const extra = sema.code.extraData(Zir.Inst.ReifySpirvType, extended.operand).data;
-    const tracked_inst = try block.trackZir(inst);
+    const extra = sema.code.extraData(Gir.Inst.ReifySpirvType, extended.operand).data;
+    const tracked_inst = try block.trackGir(inst);
     const src: LazySrcLoc = .{
         .baseline = .{ .inst = tracked_inst, .node = .main },
         .offset = .nodeOffset(.zero),
@@ -21588,18 +21588,18 @@ fn zirReifySpirvType(
     return .fromIntern(try ip.getReifiedSpirvType(gpa, io, pt.tid, ip_data));
 }
 
-fn resolveVaListRef(sema: *Sema, block: *Block, src: LazySrcLoc, zir_ref: Zir.Inst.Ref) CompileError!Air.Inst.Ref {
+fn resolveVaListRef(sema: *Sema, block: *Block, src: LazySrcLoc, gir_ref: Gir.Inst.Ref) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const va_list_ty = try sema.getStdLangType(src, .VaList);
     const va_list_ptr = try pt.singleMutPtrType(va_list_ty);
 
-    const inst = sema.resolveInst(zir_ref);
+    const inst = sema.resolveInst(gir_ref);
     return sema.coerce(block, va_list_ptr, inst, src);
 }
 
-fn zirCVaArg(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girCVaArg(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const zcu = sema.pt.zcu;
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const va_list_src = block.builtinCallArgSrc(extra.node, 0);
     const ty_src = block.builtinCallArgSrc(extra.node, 1);
@@ -21624,8 +21624,8 @@ fn zirCVaArg(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
     return block.addTyOp(.c_va_arg, arg_ty, va_list_ref);
 }
 
-fn zirCVaCopy(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+fn girCVaCopy(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const va_list_src = block.builtinCallArgSrc(extra.node, 0);
 
@@ -21636,8 +21636,8 @@ fn zirCVaCopy(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) 
     return block.addTyOp(.c_va_copy, va_list_ty, va_list_ref);
 }
 
-fn zirCVaEnd(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+fn girCVaEnd(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const va_list_src = block.builtinCallArgSrc(extra.node, 0);
 
@@ -21648,7 +21648,7 @@ fn zirCVaEnd(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
     return .void_value;
 }
 
-fn zirCVaStart(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girCVaStart(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
 
@@ -21660,7 +21660,7 @@ fn zirCVaStart(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData)
     });
 }
 
-fn zirTypeName(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girTypeName(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -21676,18 +21676,18 @@ fn zirTypeName(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return sema.addNullTerminatedStrLit(type_name);
 }
 
-fn zirFrameType(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFrameType(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     return sema.failWithUseOfAsync(block, src);
 }
 
-fn zirIntFromFloat(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girIntFromFloat(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const dest_ty = try sema.resolveDestType(block, src, extra.lhs, .remove_eu_opt, "@intFromFloat");
     const operand = sema.resolveInst(extra.rhs);
@@ -21738,20 +21738,20 @@ fn zirIntFromFloat(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErro
     }, dest_ty, operand);
 }
 
-fn zirRoundCast(
+fn girRoundCast(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const operand_src = block.builtinCallArgSrc(extra.node, 0);
 
     const operand = sema.resolveInst(extra.rhs);
 
-    const round_op: Zir.Inst.RoundOp = @fromBackingInt(@intCast(extended.small));
+    const round_op: Gir.Inst.RoundOp = @fromBackingInt(@intCast(extended.small));
     const mode: IntFromFloatMode = switch (round_op) {
         .round => .round,
         .floor => .floor,
@@ -21862,12 +21862,12 @@ fn zirRoundCast(
     return block.addTyOp(air_cast_tag, dest_ty, uncasted_result);
 }
 
-fn zirFloatFromInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFloatFromInt(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const dest_ty = try sema.resolveDestType(block, src, extra.lhs, .remove_eu_opt, "@floatFromInt");
     const operand = sema.resolveInst(extra.rhs);
@@ -21907,14 +21907,14 @@ fn zirFloatFromInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileErro
     return block.addTyOp(.float_from_int, dest_ty, operand);
 }
 
-fn zirPtrFromInt(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girPtrFromInt(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     try sema.requireUnsafe(block, src, "'@ptrFromInt'");
 
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
 
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const operand_res = sema.resolveInst(extra.rhs);
@@ -22036,11 +22036,11 @@ fn ptrFromIntVal(
     };
 }
 
-fn zirErrorCast(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girErrorCast(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const operand_src = block.builtinCallArgSrc(extra.node, 0);
     const dest_ty = try sema.resolveDestType(block, src, extra.lhs, .remove_opt, "@errorCast");
@@ -22218,10 +22218,10 @@ fn zirErrorCast(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData
     }
 }
 
-fn zirPtrCastFull(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
-    const FlagsInt = @typeInfo(Zir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
-    const flags: Zir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+fn girPtrCastFull(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+    const FlagsInt = @typeInfo(Gir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
+    const flags: Gir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const operand_src = block.src(.{ .node_offset_ptrcast_operand = extra.node });
     const operand = sema.resolveInst(extra.rhs);
@@ -22237,11 +22237,11 @@ fn zirPtrCastFull(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDa
     );
 }
 
-fn zirPtrCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girPtrCast(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const dest_ty = try sema.resolveDestType(block, src, extra.lhs, .remove_eu, "@ptrCast");
     const operand = sema.resolveInst(extra.rhs);
 
@@ -22259,7 +22259,7 @@ fn zirPtrCast(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air
 fn ptrCastFull(
     sema: *Sema,
     block: *Block,
-    flags: Zir.Inst.FullPtrCastFlags,
+    flags: Gir.Inst.FullPtrCastFlags,
     src: LazySrcLoc,
     operand: Air.Inst.Ref,
     operand_src: LazySrcLoc,
@@ -22876,12 +22876,12 @@ fn ptrCastFull(
     }
 }
 
-fn zirPtrCastNoDest(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girPtrCastNoDest(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
-    const FlagsInt = @typeInfo(Zir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
-    const flags: Zir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const FlagsInt = @typeInfo(Gir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
+    const flags: Gir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const operand_src = block.src(.{ .node_offset_ptrcast_operand = extra.node });
     const operand = sema.resolveInst(extra.operand);
@@ -22910,13 +22910,13 @@ fn zirPtrCastNoDest(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.Inst
     return new_ptr;
 }
 
-fn zirTruncate(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girTruncate(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.nodeOffset(inst_data.src_node);
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const dest_ty = try sema.resolveDestType(block, src, extra.lhs, .remove_eu_opt, "@truncate");
     const dest_scalar_ty = try sema.checkIntOrVectorAllowComptime(block, dest_ty, src);
     const operand = sema.resolveInst(extra.rhs);
@@ -22959,10 +22959,10 @@ fn zirTruncate(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return block.addTyOp(.trunc, dest_ty, operand);
 }
 
-fn zirBitCount(
+fn girBitCount(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     air_tag: Air.Inst.Tag,
     comptime comptimeOp: fn (val: Value, ty: Type, zcu: *Zcu) u64,
 ) CompileError!Air.Inst.Ref {
@@ -23013,7 +23013,7 @@ fn zirBitCount(
     }
 }
 
-fn zirByteSwap(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girByteSwap(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
@@ -23036,7 +23036,7 @@ fn zirByteSwap(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Ai
     return block.addTyOp(.byte_swap, operand_ty, operand);
 }
 
-fn zirBitReverse(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girBitReverse(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const operand = sema.resolveInst(inst_data.operand);
@@ -23049,23 +23049,23 @@ fn zirBitReverse(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     return block.addTyOp(.bit_reverse, operand_ty, operand);
 }
 
-fn zirBitOffsetOf(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girBitOffsetOf(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const offset = try sema.bitOffsetOf(block, inst);
     return sema.pt.intRef(.comptime_int, offset);
 }
 
-fn zirOffsetOf(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girOffsetOf(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const offset = try sema.bitOffsetOf(block, inst);
     // TODO reminder to make this a compile error for packed structs
     return sema.pt.intRef(.comptime_int, offset / 8);
 }
 
-fn bitOffsetOf(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!u64 {
+fn bitOffsetOf(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!u64 {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const src = block.src(.{ .node_offset_bin_op = inst_data.src_node });
     const ty_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const field_name_src = block.builtinCallArgSrc(inst_data.src_node, 1);
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
 
     const ty = try sema.resolveType(block, ty_src, extra.lhs);
     const field_name = try sema.resolveConstStringIntern(block, field_name_src, extra.rhs, .{ .simple = .field_name });
@@ -23151,12 +23151,12 @@ fn checkArithmeticOp(
     scalar_tag: std.lang.TypeId,
     lhs_zig_ty_tag: std.lang.TypeId,
     rhs_zig_ty_tag: std.lang.TypeId,
-    zir_tag: Zir.Inst.Tag,
+    gir_tag: Gir.Inst.Tag,
 ) CompileError!void {
     const is_int = scalar_tag == .int or scalar_tag == .comptime_int;
     const is_float = scalar_tag == .float or scalar_tag == .comptime_float;
 
-    if (!is_int and !(is_float and floatOpAllowed(zir_tag))) {
+    if (!is_int and !(is_float and floatOpAllowed(gir_tag))) {
         return sema.fail(block, src, "invalid operands to binary expression: '{s}' and '{s}'", .{
             @tagName(lhs_zig_ty_tag), @tagName(rhs_zig_ty_tag),
         });
@@ -23610,7 +23610,7 @@ fn resolveExportOptions(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
 ) CompileError!Zcu.Export.Options {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -23620,7 +23620,7 @@ fn resolveExportOptions(
     const ip = &zcu.intern_pool;
 
     const export_options_ty = try sema.getStdLangType(src, .ExportOptions);
-    const air_ref = sema.resolveInst(zir_ref);
+    const air_ref = sema.resolveInst(gir_ref);
     const options = try sema.coerce(block, export_options_ty, air_ref, src);
 
     const name_src = block.src(.{ .init_field_name = src.offset.node_offset_builtin_call_arg.builtin_call_node });
@@ -23662,12 +23662,12 @@ fn resolveStdLangEnum(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
     comptime name: Zcu.StdLangDecl,
     reason: ComptimeReason,
 ) CompileError!@field(std.lang, @tagName(name)) {
     const ty = try sema.getStdLangType(src, name);
-    const air_ref = sema.resolveInst(zir_ref);
+    const air_ref = sema.resolveInst(gir_ref);
     const coerced = try sema.coerce(block, ty, air_ref, src);
     const val = try sema.resolveConstDefinedValue(block, src, coerced, reason);
     return sema.interpretStdLangType(block, src, val, @field(std.lang, @tagName(name)));
@@ -23677,29 +23677,29 @@ fn resolveAtomicOrder(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
     reason: ComptimeReason,
 ) CompileError!std.lang.AtomicOrder {
-    return sema.resolveStdLangEnum(block, src, zir_ref, .AtomicOrder, reason);
+    return sema.resolveStdLangEnum(block, src, gir_ref, .AtomicOrder, reason);
 }
 
 fn resolveAtomicRmwOp(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
 ) CompileError!std.lang.AtomicRmwOp {
-    return sema.resolveStdLangEnum(block, src, zir_ref, .AtomicRmwOp, .{ .simple = .operand_atomicRmw_operation });
+    return sema.resolveStdLangEnum(block, src, gir_ref, .AtomicRmwOp, .{ .simple = .operand_atomicRmw_operation });
 }
 
-fn zirCmpxchg(
+fn girCmpxchg(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
-    const extra = sema.code.extraData(Zir.Inst.Cmpxchg, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.Cmpxchg, extended.operand).data;
     const air_tag: Air.Inst.Tag = switch (extended.small) {
         0 => .cmpxchg_weak,
         1 => .cmpxchg_strong,
@@ -23791,11 +23791,11 @@ fn zirCmpxchg(
     });
 }
 
-fn zirSplat(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girSplat(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
     const scalar_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const dest_ty = try sema.resolveDestType(block, src, extra.lhs, .remove_eu_opt, "@splat");
@@ -23843,9 +23843,9 @@ fn zirSplat(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.I
     }
 }
 
-fn zirReduce(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girReduce(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const op_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const operand_src = block.builtinCallArgSrc(inst_data.src_node, 1);
     const operation = try sema.resolveStdLangEnum(block, op_src, extra.lhs, .ReduceOp, .{ .simple = .operand_reduce_operation });
@@ -23909,11 +23909,11 @@ fn zirReduce(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     return block.addReduce(operand, operation);
 }
 
-fn zirShuffle(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girShuffle(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Shuffle, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Shuffle, inst_data.payload_index).data;
     const elem_ty_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const mask_src = block.builtinCallArgSrc(inst_data.src_node, 3);
 
@@ -24106,10 +24106,10 @@ fn analyzeShuffle(
     }
 }
 
-fn zirSelect(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girSelect(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
-    const extra = sema.code.extraData(Zir.Inst.Select, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.Select, extended.operand).data;
 
     const src = block.nodeOffset(extra.node);
     const elem_ty_src = block.builtinCallArgSrc(extra.node, 0);
@@ -24198,10 +24198,10 @@ fn zirSelect(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) C
     });
 }
 
-fn zirAtomicLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girAtomicLoad(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     try sema.requireUnsafe(block, block.nodeOffset(inst_data.src_node), "'@atomicLoad'");
-    const extra = sema.code.extraData(Zir.Inst.AtomicLoad, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.AtomicLoad, inst_data.payload_index).data;
     // zig fmt: off
     const elem_ty_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const ptr_src     = block.builtinCallArgSrc(inst_data.src_node, 1);
@@ -24244,11 +24244,11 @@ fn zirAtomicLoad(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!
     });
 }
 
-fn zirAtomicRmw(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girAtomicRmw(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.AtomicRmw, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.AtomicRmw, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
     try sema.requireUnsafe(block, src, "'@atomicRmw'");
     // zig fmt: off
@@ -24328,9 +24328,9 @@ fn zirAtomicRmw(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     });
 }
 
-fn zirAtomicStore(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girAtomicStore(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.AtomicStore, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.AtomicStore, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
     try sema.requireUnsafe(block, src, "'@atomicStore'");
     // zig fmt: off
@@ -24363,9 +24363,9 @@ fn zirAtomicStore(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     return sema.storePtr2(block, src, ptr, ptr_src, operand, operand_src, air_tag);
 }
 
-fn zirMulAdd(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girMulAdd(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.MulAdd, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.MulAdd, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
 
     const mulend1_src = block.builtinCallArgSrc(inst_data.src_node, 1);
@@ -24428,7 +24428,7 @@ fn zirMulAdd(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.
     });
 }
 
-fn zirBuiltinCall(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girBuiltinCall(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
@@ -24437,7 +24437,7 @@ fn zirBuiltinCall(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     const args_src = block.builtinCallArgSrc(inst_data.src_node, 2);
     const call_src = block.nodeOffset(inst_data.src_node);
 
-    const extra = sema.code.extraData(Zir.Inst.BuiltinCall, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.BuiltinCall, inst_data.payload_index).data;
     const func = sema.resolveInst(extra.callee);
 
     const modifier_ty = try sema.getStdLangType(call_src, .CallModifier);
@@ -24511,14 +24511,14 @@ fn zirBuiltinCall(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError
     );
 }
 
-fn zirFieldParentPtr(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girFieldParentPtr(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
 
-    const extra = sema.code.extraData(Zir.Inst.FieldParentPtr, extended.operand).data;
-    const FlagsInt = @typeInfo(Zir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
-    const flags: Zir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
+    const extra = sema.code.extraData(Gir.Inst.FieldParentPtr, extended.operand).data;
+    const FlagsInt = @typeInfo(Gir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
+    const flags: Gir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
     assert(!flags.ptr_cast);
     const inst_src = block.nodeOffset(extra.src_node);
     try sema.requireUnsafe(block, inst_src, "'@fieldParentPtr'");
@@ -24714,14 +24714,14 @@ fn ptrSubtract(sema: *Sema, block: *Block, src: LazySrcLoc, ptr_val: Value, byte
     } }));
 }
 
-fn zirMinMax(
+fn girMinMax(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     comptime air_tag: Air.Inst.Tag,
 ) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
     const lhs_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const rhs_src = block.builtinCallArgSrc(inst_data.src_node, 1);
@@ -24730,13 +24730,13 @@ fn zirMinMax(
     return sema.analyzeMinMax(block, src, air_tag, &.{ lhs, rhs }, &.{ lhs_src, rhs_src });
 }
 
-fn zirMinMaxMulti(
+fn girMinMaxMulti(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
     comptime air_tag: Air.Inst.Tag,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.NodeMultiOp, extended.operand);
+    const extra = sema.code.extraData(Gir.Inst.NodeMultiOp, extended.operand);
     const src_node = extra.data.src_node;
     const src = block.nodeOffset(src_node);
     const operands = sema.code.refSlice(extra.end, extended.small);
@@ -24744,9 +24744,9 @@ fn zirMinMaxMulti(
     const air_refs = try sema.arena.alloc(Air.Inst.Ref, operands.len);
     const operand_srcs = try sema.arena.alloc(LazySrcLoc, operands.len);
 
-    for (operands, air_refs, operand_srcs, 0..) |zir_ref, *air_ref, *op_src, i| {
+    for (operands, air_refs, operand_srcs, 0..) |gir_ref, *air_ref, *op_src, i| {
         op_src.* = block.builtinCallArgSrc(src_node, @intCast(i));
-        air_ref.* = sema.resolveInst(zir_ref);
+        air_ref.* = sema.resolveInst(gir_ref);
     }
 
     return sema.analyzeMinMax(block, src, air_tag, air_refs, operand_srcs);
@@ -25102,15 +25102,15 @@ fn upgradeToArrayPtr(sema: *Sema, block: *Block, ptr: Air.Inst.Ref, len: u64) !A
     return block.addTyOp(.ptr_cast, new_ty, non_slice_ptr);
 }
 
-fn zirMemcpy(
+fn girMemcpy(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     air_tag: Air.Inst.Tag,
     check_aliasing: bool,
 ) CompileError!void {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
     const dest_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const src_src = block.builtinCallArgSrc(inst_data.src_node, 1);
@@ -25365,7 +25365,7 @@ fn zirMemcpy(
     });
 }
 
-fn zirMemset(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void {
+fn girMemset(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -25374,7 +25374,7 @@ fn zirMemset(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void
     const ip = &zcu.intern_pool;
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
     const dest_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const value_src = block.builtinCallArgSrc(inst_data.src_node, 1);
@@ -25468,13 +25468,13 @@ fn zirMemset(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!void
     });
 }
 
-fn zirResume(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girResume(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(inst_data.src_node);
     return sema.failWithUseOfAsync(block, src);
 }
 
-fn zirFuncFancy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!Air.Inst.Ref {
+fn girFuncFancy(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -25483,7 +25483,7 @@ fn zirFuncFancy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     const ip = &zcu.intern_pool;
 
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-    const extra = sema.code.extraData(Zir.Inst.FuncFancy, inst_data.payload_index);
+    const extra = sema.code.extraData(Gir.Inst.FuncFancy, inst_data.payload_index);
     const target = zcu.getTarget();
 
     const cc_src = block.src(.{ .node_offset_fn_type_cc = inst_data.src_node });
@@ -25502,7 +25502,7 @@ fn zirFuncFancy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
         const val = try sema.resolveGenericBody(block, cc_src, body, inst, cc_ty, .{ .simple = .@"callconv" });
         break :blk try sema.analyzeValueAsCallconv(block, cc_src, val);
     } else if (extra.data.bits.has_cc_ref) blk: {
-        const cc_ref: Zir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
+        const cc_ref: Gir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
         extra_index += 1;
         const cc_ty = try sema.getStdLangType(cc_src, .CallingConvention);
         const uncoerced_cc = sema.resolveInst(cc_ref);
@@ -25512,12 +25512,12 @@ fn zirFuncFancy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     } else cc: {
         if (has_body) {
             const func_decl_nav = sema.owner.unwrap().nav_val;
-            const func_decl_ti = ip.getNav(func_decl_nav).analysis.?.zir_index;
+            const func_decl_ti = ip.getNav(func_decl_nav).analysis.?.gir_index;
             const func_decl_inst = func_decl_ti.resolve(&zcu.intern_pool) orelse {
                 return sema.failTransitive(.{ .lost_tracking = func_decl_ti });
             };
-            const zir_decl = sema.code.getDeclaration(func_decl_inst);
-            if (zir_decl.linkage == .@"export") {
+            const gir_decl = sema.code.getDeclaration(func_decl_inst);
+            if (gir_decl.linkage == .@"export") {
                 break :cc target.cCallingConvention() orelse {
                     // This target has no default C calling convention. We sometimes trigger a similar
                     // error by trying to evaluate `std.lang.CallingConvention.c`, so for consistency,
@@ -25549,7 +25549,7 @@ fn zirFuncFancy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
         const ty = val.toType();
         break :blk ty;
     } else if (extra.data.bits.has_ret_ty_ref) blk: {
-        const ret_ty_ref: Zir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
+        const ret_ty_ref: Gir.Inst.Ref = @fromBackingInt(@intCast(sema.code.extra[extra_index]));
         extra_index += 1;
         if (extra.data.bits.ret_ty_is_generic) break :blk .generic_poison;
 
@@ -25567,10 +25567,10 @@ fn zirFuncFancy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
         break :blk x;
     } else 0;
 
-    var src_locs: Zir.Inst.Func.SrcLocs = undefined;
+    var src_locs: Gir.Inst.Func.SrcLocs = undefined;
     if (has_body) {
         extra_index += extra.data.body_len;
-        src_locs = sema.code.extraData(Zir.Inst.Func.SrcLocs, extra_index).data;
+        src_locs = sema.code.extraData(Gir.Inst.Func.SrcLocs, extra_index).data;
     }
 
     const is_var_args = extra.data.bits.is_var_args;
@@ -25595,12 +25595,12 @@ fn zirFuncFancy(sema: *Sema, block: *Block, inst: Zir.Inst.Index) CompileError!A
     );
 }
 
-fn zirWasmMemorySize(
+fn girWasmMemorySize(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const index_src = block.builtinCallArgSrc(extra.node, 0);
     const builtin_src = block.nodeOffset(extra.node);
     try sema.requireUnsafe(block, builtin_src, "'@wasmMemorySize'");
@@ -25620,12 +25620,12 @@ fn zirWasmMemorySize(
     });
 }
 
-fn zirWasmMemoryGrow(
+fn girWasmMemoryGrow(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const builtin_src = block.nodeOffset(extra.node);
     try sema.requireUnsafe(block, builtin_src, "'@wasmMemoryGrow'");
     const index_src = block.builtinCallArgSrc(extra.node, 0);
@@ -25652,7 +25652,7 @@ fn resolvePrefetchOptions(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
 ) CompileError!std.lang.PrefetchOptions {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -25662,7 +25662,7 @@ fn resolvePrefetchOptions(
     const ip = &zcu.intern_pool;
 
     const options_ty = try sema.getStdLangType(src, .PrefetchOptions);
-    const options = try sema.coerce(block, options_ty, sema.resolveInst(zir_ref), src);
+    const options = try sema.coerce(block, options_ty, sema.resolveInst(gir_ref), src);
 
     const rw_src = block.src(.{ .init_field_rw = src.offset.node_offset_builtin_call_arg.builtin_call_node });
     const locality_src = block.src(.{ .init_field_locality = src.offset.node_offset_builtin_call_arg.builtin_call_node });
@@ -25684,12 +25684,12 @@ fn resolvePrefetchOptions(
     };
 }
 
-fn zirPrefetch(
+fn girPrefetch(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     try sema.requireUnsafe(block, block.nodeOffset(extra.node), "'@prefetch'");
     const ptr_src = block.builtinCallArgSrc(extra.node, 0);
     const opts_src = block.builtinCallArgSrc(extra.node, 1);
@@ -25717,7 +25717,7 @@ fn resolveExternOptions(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
 ) CompileError!struct {
     name: InternPool.NullTerminatedString,
     library_name: InternPool.OptionalNullTerminatedString,
@@ -25735,7 +25735,7 @@ fn resolveExternOptions(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const options_inst = sema.resolveInst(zir_ref);
+    const options_inst = sema.resolveInst(gir_ref);
     const extern_options_ty = try sema.getStdLangType(src, .ExternOptions);
     const options = try sema.coerce(block, extern_options_ty, options_inst, src);
 
@@ -25805,15 +25805,15 @@ fn resolveExternOptions(
     };
 }
 
-fn zirBuiltinExtern(
+fn girBuiltinExtern(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     try sema.requireUnsafe(block, src, "'@extern'");
     const ty_src = block.builtinCallArgSrc(extra.node, 0);
@@ -25910,17 +25910,17 @@ fn zirBuiltinExtern(
         // This instruction is just for source locations.
         // `builtin_extern` doesn't provide enough information, and isn't currently tracked.
         // So, for now, just use our containing `declaration`.
-        .zir_index = switch (sema.owner.unwrap()) {
-            .@"comptime" => |cu| ip.getComptimeUnit(cu).zir_index,
+        .gir_index = switch (sema.owner.unwrap()) {
+            .@"comptime" => |cu| ip.getComptimeUnit(cu).gir_index,
             .type_layout, .struct_defaults => |owner_ty| Type.fromInterned(owner_ty).typeDeclInstAllowGeneratedTag(zcu).?,
             .memoized_state => unreachable,
-            .nav_ty, .nav_val => |nav| ip.getNav(nav).analysis.?.zir_index,
-            .func => |func| zir_index: {
+            .nav_ty, .nav_val => |nav| ip.getNav(nav).analysis.?.gir_index,
+            .func => |func| gir_index: {
                 const func_info = zcu.funcInfo(func);
                 const owner_func_info = if (func_info.generic_owner != .none) owner: {
                     break :owner zcu.funcInfo(func_info.generic_owner);
                 } else func_info;
-                break :zir_index ip.getNav(owner_func_info.owner_nav).analysis.?.zir_index;
+                break :gir_index ip.getNav(owner_func_info.owner_nav).analysis.?.gir_index;
             },
         },
         .owner_nav = undefined, // ignored by `getExtern`
@@ -25941,13 +25941,13 @@ fn zirBuiltinExtern(
     }
 }
 
-fn zirWorkItem(
+fn girWorkItem(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
-    zir_tag: Zir.Inst.Extended,
+    extended: Gir.Inst.Extended.InstData,
+    gir_tag: Gir.Inst.Extended,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const dimension_src = block.builtinCallArgSrc(extra.node, 0);
     const builtin_src = block.nodeOffset(extra.node);
     const target = sema.pt.zcu.getTarget();
@@ -25964,7 +25964,7 @@ fn zirWorkItem(
     try sema.requireRuntimeBlock(block, builtin_src, null);
 
     return block.addInst(.{
-        .tag = switch (zir_tag) {
+        .tag = switch (gir_tag) {
             .work_item_id => .work_item_id,
             .work_group_size => .work_group_size,
             .work_group_id => .work_group_id,
@@ -25977,7 +25977,7 @@ fn zirWorkItem(
     });
 }
 
-fn zirInComptime(
+fn girInComptime(
     sema: *Sema,
     block: *Block,
 ) CompileError!Air.Inst.Ref {
@@ -25985,7 +25985,7 @@ fn zirInComptime(
     return if (block.isComptime()) .bool_true else .bool_false;
 }
 
-fn zirStdLangValue(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girStdLangValue(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -25995,7 +25995,7 @@ fn zirStdLangValue(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstD
 
     const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
-    const value: Zir.Inst.StdLangValue = @fromBackingInt(@intCast(extended.small));
+    const value: Gir.Inst.StdLangValue = @fromBackingInt(@intCast(extended.small));
 
     const std_lang_type: Zcu.StdLangDecl = switch (value) {
         // zig fmt: off
@@ -26046,14 +26046,14 @@ fn zirStdLangValue(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstD
     return .fromType(try sema.getStdLangType(src, std_lang_type));
 }
 
-fn zirInplaceArithResultTy(sema: *Sema, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girInplaceArithResultTy(sema: *Sema, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
 
     const lhs = sema.resolveInst(@fromBackingInt(@intCast(extended.operand)));
     const lhs_ty = sema.typeOf(lhs);
 
-    const op: Zir.Inst.InplaceOp = @fromBackingInt(@intCast(extended.small));
+    const op: Gir.Inst.InplaceOp = @fromBackingInt(@intCast(extended.small));
     const ty: Type = switch (op) {
         .add_eq => ty: {
             const ptr_size = lhs_ty.ptrSizeOrNull(zcu) orelse break :ty lhs_ty;
@@ -26073,8 +26073,8 @@ fn zirInplaceArithResultTy(sema: *Sema, extended: Zir.Inst.Extended.InstData) Co
     return Air.internedToRef(ty.toIntern());
 }
 
-fn zirBranchHint(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!void {
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+fn girBranchHint(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!void {
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const uncoerced_hint = sema.resolveInst(extra.operand);
     const operand_src = block.builtinCallArgSrc(extra.node, 0);
 
@@ -26089,10 +26089,10 @@ fn zirBranchHint(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstDat
     }
 }
 
-fn zirFloatOpResultType(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girFloatOpResultType(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const operand_src = block.builtinCallArgSrc(extra.node, 0);
 
     const raw_ty = try sema.resolveTypeOrPoison(block, operand_src, extra.operand) orelse return .generic_poison_type;
@@ -26111,10 +26111,10 @@ fn zirFloatOpResultType(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.
     return .fromType(float_ty);
 }
 
-fn zirRoundOpType(sema: *Sema, block: *Block, extended: Zir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
+fn girRoundOpType(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const operand_src = block.builtinCallArgSrc(extra.node, 0);
 
     const dest_ty = try sema.resolveTypeOrPoison(block, operand_src, extra.operand) orelse {
@@ -26240,7 +26240,7 @@ fn explainWhyTypeIsComptime(
                 const field_ty: Type = .fromInterned(struct_type.field_types.get(ip)[i]);
                 if (!field_ty.comptimeOnly(zcu)) continue;
                 const field_src: LazySrcLoc = .{
-                    .baseline = .{ .inst = struct_type.zir_index, .node = .main },
+                    .baseline = .{ .inst = struct_type.gir_index, .node = .main },
                     .offset = .{ .container_field_type = @intCast(i) },
                 };
                 try sema.errNote(field_src, msg, "struct requires comptime because of this field", .{});
@@ -26265,7 +26265,7 @@ fn explainWhyTypeIsComptime(
                 const field_ty: Type = .fromInterned(union_obj.field_types.get(ip)[i]);
                 if (!field_ty.comptimeOnly(zcu)) continue;
                 const field_src: LazySrcLoc = .{
-                    .baseline = .{ .inst = union_obj.zir_index, .node = .main },
+                    .baseline = .{ .inst = union_obj.gir_index, .node = .main },
                     .offset = .{ .container_field_type = @intCast(i) },
                 };
                 try sema.errNote(field_src, msg, "union requires comptime because of this field", .{});
@@ -30298,8 +30298,8 @@ fn coerceInMemoryAllowedFns(
         if (dest_info.return_type != .generic_poison_type and
             Type.fromInterned(dest_info.return_type).containsBorrow(zcu))
         {
-            const d = Zir.ReturnRegionDeps.fromU32(dest_info.return_region_deps);
-            const s = Zir.ReturnRegionDeps.fromU32(src_info.return_region_deps);
+            const d = Gir.ReturnRegionDeps.fromU32(dest_info.return_region_deps);
+            const s = Gir.ReturnRegionDeps.fromU32(src_info.return_region_deps);
             if (d.hasAnnotation()) {
                 if (!s.hasAnnotation()) return .fn_region_deps;
                 if ((s.direct & ~d.direct) != 0) return .fn_region_deps;
@@ -35079,10 +35079,10 @@ fn resolveAddressSpace(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    zir_ref: Zir.Inst.Ref,
+    gir_ref: Gir.Inst.Ref,
     ctx: std.Target.AddressSpaceContext,
 ) !std.lang.AddressSpace {
-    const air_ref = sema.resolveInst(zir_ref);
+    const air_ref = sema.resolveInst(gir_ref);
     return sema.analyzeAsAddressSpace(block, src, air_ref, ctx);
 }
 
@@ -35823,8 +35823,8 @@ pub const NavPtrModifiers = struct {
 pub fn resolveNavPtrModifiers(
     sema: *Sema,
     block: *Block,
-    zir_decl: Zir.Inst.Declaration.Unwrapped,
-    decl_inst: Zir.Inst.Index,
+    gir_decl: Gir.Inst.Declaration.Unwrapped,
+    decl_inst: Gir.Inst.Index,
     nav_ty: Type,
 ) CompileError!NavPtrModifiers {
     const pt = sema.pt;
@@ -35840,13 +35840,13 @@ pub fn resolveNavPtrModifiers(
     const addrspace_src = block.src(.{ .node_offset_var_decl_addrspace = .zero });
 
     const @"align": InternPool.Alignment = a: {
-        const align_body = zir_decl.align_body orelse break :a .none;
+        const align_body = gir_decl.align_body orelse break :a .none;
         const align_ref = try sema.resolveInlineBody(block, align_body, decl_inst);
         break :a try sema.analyzeAsAlign(block, align_src, align_ref);
     };
 
     const @"linksection": InternPool.OptionalNullTerminatedString = ls: {
-        const linksection_body = zir_decl.linksection_body orelse break :ls .none;
+        const linksection_body = gir_decl.linksection_body orelse break :ls .none;
         const linksection_ref = try sema.resolveInlineBody(block, linksection_body, decl_inst);
         const bytes = try sema.toConstString(block, section_src, linksection_ref, .{ .simple = .@"linksection" });
         if (std.mem.findScalar(u8, bytes, 0) != null) {
@@ -35858,15 +35858,15 @@ pub fn resolveNavPtrModifiers(
     };
 
     const @"addrspace": std.lang.AddressSpace = as: {
-        const addrspace_ctx: std.Target.AddressSpaceContext = switch (zir_decl.kind) {
+        const addrspace_ctx: std.Target.AddressSpaceContext = switch (gir_decl.kind) {
             .@"var" => .variable,
             else => switch (nav_ty.zigTypeTag(zcu)) {
                 .@"fn" => .function,
                 else => .constant,
             },
         };
-        const addrspace_body = zir_decl.addrspace_body orelse {
-            if (zir_decl.linkage == .@"extern" and
+        const addrspace_body = gir_decl.addrspace_body orelse {
+            if (gir_decl.linkage == .@"extern" and
                 target.cpu.arch.isSpirV() and
                 nav_ty.zigTypeTag(zcu) != .@"fn")
             {
@@ -35889,7 +35889,7 @@ pub fn resolveNavPtrModifiers(
     };
 
     if (target.cpu.arch.isSpirV()) {
-        if (zir_decl.kind == .@"var" and zir_decl.linkage != .@"extern" and !zir_decl.is_threadlocal) {
+        if (gir_decl.kind == .@"var" and gir_decl.linkage != .@"extern" and !gir_decl.is_threadlocal) {
             return sema.failWithOwnedErrorMsg(block, msg: {
                 const decl_src = block.nodeOffset(.zero);
                 const msg = try sema.errMsg(decl_src, "SPIR-V target does not support global variables", .{});
@@ -35898,7 +35898,7 @@ pub fn resolveNavPtrModifiers(
                 break :msg msg;
             });
         }
-        if (zir_decl.is_threadlocal and @"addrspace" != .private and target.os.tag == .vulkan) {
+        if (gir_decl.is_threadlocal and @"addrspace" != .private and target.os.tag == .vulkan) {
             return sema.fail(block, addrspace_src, "threadlocal variables with address space '{t}' are not supported on {t}", .{ @"addrspace", target.os.tag });
         }
     }
@@ -36144,9 +36144,9 @@ pub fn setTypeName(
     sema: *Sema,
     block: *Block,
     wip: *const InternPool.WipContainerType,
-    name_strategy: Zir.Inst.NameStrategy,
+    name_strategy: Gir.Inst.NameStrategy,
     anon_prefix: []const u8,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!void {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -36183,10 +36183,10 @@ pub fn setTypeName(
         },
         .parent => wip.setName(ip, block.type_name_ctx, block.type_fqn_ctx, sema.owner.unwrap().nav_val.toOptional()),
         .func => {
-            const fn_info = sema.code.getFnInfo(ip.funcZirBodyInst(sema.func_index).resolve(ip) orelse {
-                return sema.failTransitive(.{ .lost_tracking = ip.funcZirBodyInst(sema.func_index) });
+            const fn_info = sema.code.getFnInfo(ip.funcGirBodyInst(sema.func_index).resolve(ip) orelse {
+                return sema.failTransitive(.{ .lost_tracking = ip.funcGirBodyInst(sema.func_index) });
             });
-            const zir_tags = sema.code.instructions.items(.tag);
+            const gir_tags = sema.code.instructions.items(.tag);
 
             var aw: std.Io.Writer.Allocating = .init(gpa);
             defer aw.deinit();
@@ -36194,9 +36194,9 @@ pub fn setTypeName(
             w.writeByte('(') catch return error.OutOfMemory;
 
             var arg_i: usize = 0;
-            for (fn_info.param_body) |zir_inst| switch (zir_tags[@backingInt(zir_inst)]) {
+            for (fn_info.param_body) |gir_inst| switch (gir_tags[@backingInt(gir_inst)]) {
                 .param, .param_comptime, .param_anytype, .param_anytype_comptime => {
-                    const arg = sema.inst_map.get(zir_inst).?;
+                    const arg = sema.inst_map.get(gir_inst).?;
                     // If this is being called in a generic function then analyzeCall will
                     // have already resolved the args and this will work.
                     // If not then this is a struct type being returned from a non-generic
@@ -36237,11 +36237,11 @@ pub fn setTypeName(
         .dbg_var => {
             // TODO: this logic is questionable. We ideally should be traversing the `Block` rather than relying on the order of AstGen instructions.
             const ref = inst.toRef();
-            const zir_tags = sema.code.instructions.items(.tag);
-            const zir_data = sema.code.instructions.items(.data);
-            const var_name = for (@backingInt(inst)..zir_tags.len) |i| switch (zir_tags[i]) {
-                .dbg_var_ptr, .dbg_var_val => if (zir_data[i].str_op.operand == ref) {
-                    break zir_data[i].str_op.getStr(sema.code);
+            const gir_tags = sema.code.instructions.items(.tag);
+            const gir_data = sema.code.instructions.items(.data);
+            const var_name = for (@backingInt(inst)..gir_tags.len) |i| switch (gir_tags[i]) {
+                .dbg_var_ptr, .dbg_var_val => if (gir_data[i].str_op.operand == ref) {
+                    break gir_data[i].str_op.getStr(sema.code);
                 },
                 else => {},
             } else {
@@ -36257,10 +36257,10 @@ pub fn setTypeName(
     }
 }
 
-fn zirStructDecl(
+fn girStructDecl(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -36269,7 +36269,7 @@ fn zirStructDecl(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const tracked_inst = try block.trackZir(inst);
+    const tracked_inst = try block.trackGir(inst);
 
     const src: LazySrcLoc = .{
         .baseline = .{ .inst = tracked_inst, .node = .main },
@@ -36281,7 +36281,7 @@ fn zirStructDecl(
     const captures = try sema.getCaptures(block, src, struct_decl.captures, struct_decl.capture_names);
 
     const ty: Type = switch (try ip.getDeclaredStructType(gpa, io, pt.tid, .{
-        .zir_index = tracked_inst,
+        .gir_index = tracked_inst,
         .captures = captures,
         .fields_len = @intCast(struct_decl.field_names.len),
         .layout = struct_decl.layout,
@@ -36309,16 +36309,16 @@ fn zirStructDecl(
 
     try sema.addTypeReferenceEntry(src, ty);
     pt.ensureNamespaceUpToDate(ty.getNamespaceIndex(zcu)) catch |err| switch (err) {
-        error.LostZirContainerDecl => unreachable, // we literally just tracked it
+        error.LostGirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,
     };
 
     return .fromType(ty);
 }
-fn zirUnionDecl(
+fn girUnionDecl(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -36327,7 +36327,7 @@ fn zirUnionDecl(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const tracked_inst = try block.trackZir(inst);
+    const tracked_inst = try block.trackGir(inst);
 
     const src: LazySrcLoc = .{
         .baseline = .{ .inst = tracked_inst, .node = .main },
@@ -36339,7 +36339,7 @@ fn zirUnionDecl(
     const captures = try sema.getCaptures(block, src, union_decl.captures, union_decl.capture_names);
 
     const ty: Type = switch (try ip.getDeclaredUnionType(gpa, io, pt.tid, .{
-        .zir_index = tracked_inst,
+        .gir_index = tracked_inst,
         .captures = captures,
         .fields_len = @intCast(union_decl.field_names.len),
         .layout = union_decl.kind.layout(),
@@ -36385,16 +36385,16 @@ fn zirUnionDecl(
 
     try sema.addTypeReferenceEntry(src, ty);
     pt.ensureNamespaceUpToDate(ty.getNamespaceIndex(zcu)) catch |err| switch (err) {
-        error.LostZirContainerDecl => unreachable, // we literally just tracked it
+        error.LostGirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,
     };
 
     return .fromType(ty);
 }
-fn zirEnumDecl(
+fn girEnumDecl(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -36403,7 +36403,7 @@ fn zirEnumDecl(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const tracked_inst = try block.trackZir(inst);
+    const tracked_inst = try block.trackGir(inst);
 
     const src: LazySrcLoc = .{
         .baseline = .{ .inst = tracked_inst, .node = .main },
@@ -36415,7 +36415,7 @@ fn zirEnumDecl(
     const captures = try sema.getCaptures(block, src, enum_decl.captures, enum_decl.capture_names);
 
     const ty: Type = switch (try ip.getDeclaredEnumType(gpa, io, pt.tid, .{
-        .zir_index = tracked_inst,
+        .gir_index = tracked_inst,
         .captures = captures,
         .fields_len = @intCast(enum_decl.field_names.len),
         .nonexhaustive = enum_decl.nonexhaustive,
@@ -36440,16 +36440,16 @@ fn zirEnumDecl(
 
     try sema.addTypeReferenceEntry(src, ty);
     pt.ensureNamespaceUpToDate(ty.getNamespaceIndex(zcu)) catch |err| switch (err) {
-        error.LostZirContainerDecl => unreachable, // we literally just tracked it
+        error.LostGirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,
     };
 
     return .fromType(ty);
 }
-fn zirOpaqueDecl(
+fn girOpaqueDecl(
     sema: *Sema,
     block: *Block,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -36458,7 +36458,7 @@ fn zirOpaqueDecl(
     const io = comp.io;
     const ip = &zcu.intern_pool;
 
-    const tracked_inst = try block.trackZir(inst);
+    const tracked_inst = try block.trackGir(inst);
 
     const src: LazySrcLoc = .{
         .baseline = .{ .inst = tracked_inst, .node = .main },
@@ -36470,7 +36470,7 @@ fn zirOpaqueDecl(
     const captures = try sema.getCaptures(block, src, opaque_decl.captures, opaque_decl.capture_names);
 
     const ty: Type = switch (try ip.getDeclaredOpaqueType(gpa, io, pt.tid, .{
-        .zir_index = tracked_inst,
+        .gir_index = tracked_inst,
         .captures = captures,
     })) {
         .existing => |ty| .fromInterned(ty),
@@ -36492,7 +36492,7 @@ fn zirOpaqueDecl(
 
     try sema.addTypeReferenceEntry(src, ty);
     pt.ensureNamespaceUpToDate(ty.getNamespaceIndex(zcu)) catch |err| switch (err) {
-        error.LostZirContainerDecl => unreachable, // we literally just tracked it
+        error.LostGirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,
     };
 
@@ -36571,10 +36571,10 @@ fn requireUnsafe(sema: *Sema, block: *Block, src: LazySrcLoc, comptime reason: [
     return sema.fail(block, src, "{s} requires an 'unsafe' block or 'unsafe fn'", .{reason});
 }
 
-fn zirGigUndef(
+fn girGigUndef(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const src_node: frontend.Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
     const src = block.nodeOffset(src_node);
@@ -36582,16 +36582,16 @@ fn zirGigUndef(
     return .undef;
 }
 
-fn zirGigQualifierType(
+fn girGigQualifierType(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
     kind: GigQualifierKind,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const child_ty = try sema.resolveType(block, src, extra.operand);
     const ip_kind: InternPool.Key.GigQual = switch (kind) {
@@ -36627,12 +36627,12 @@ fn projectFrozenType(sema: *Sema, parent_ty: Type, child_ty: Type) Allocator.Err
     return sema.projectFrozenTypeImpl(child_ty);
 }
 
-fn zirGigMove(
+fn girGigMove(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const operand = sema.resolveInst(extra.operand);
     const operand_ty = sema.typeOf(operand);
@@ -36644,15 +36644,15 @@ fn zirGigMove(
     return res;
 }
 
-fn zirGigFreeze(
+fn girGigFreeze(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const operand = sema.resolveInst(extra.operand);
     const operand_ty = sema.typeOf(operand);
@@ -36683,15 +36683,15 @@ fn zirGigFreeze(
     return res;
 }
 
-fn zirGigUniqueUpdate(
+fn girGigUniqueUpdate(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const target = sema.resolveInst(extra.lhs);
     const updates = sema.resolveInst(extra.rhs);
@@ -36708,7 +36708,7 @@ fn zirGigUniqueUpdate(
     if (!block.unsafe_ctx and base_ty.containsRawPtr(zcu)) {
         const target_st = ip.loadStructType(base_ty.toIntern());
         const caller_file = if (block.src_baseline.resolve(zcu)) |res| res[0] else null;
-        const owner_file = if (target_st.zir_index.resolveFull(ip)) |rf| rf.file else null;
+        const owner_file = if (target_st.gir_index.resolveFull(ip)) |rf| rf.file else null;
         const same_file = caller_file != null and owner_file != null and caller_file.? == owner_file.?;
         if (!same_file) {
             try sema.requireUnsafe(block, src, "'with(...)' on an external struct containing raw pointers");
@@ -36957,7 +36957,7 @@ fn gigRequireSafeContainerInit(sema: *Sema, block: *Block, src: LazySrcLoc, raw_
                 return sema.requireUnsafe(block, src, "constructing runtime handle type via struct literal");
             }
             const st = ip.loadStructType(ty.toIntern());
-            const owner_file = if (st.zir_index.resolveFull(ip)) |rf| rf.file else null;
+            const owner_file = if (st.gir_index.resolveFull(ip)) |rf| rf.file else null;
             const same_file = caller_file != null and owner_file != null and caller_file.? == owner_file.?;
             if (!same_file) {
                 for (st.field_types.get(ip)) |ft| {
@@ -36973,7 +36973,7 @@ fn gigRequireSafeContainerInit(sema: *Sema, block: *Block, src: LazySrcLoc, raw_
                 return sema.requireUnsafe(block, src, "constructing runtime handle type via union literal");
             }
             const un = ip.loadUnionType(ty.toIntern());
-            const owner_file = if (un.zir_index.resolveFull(ip)) |rf| rf.file else null;
+            const owner_file = if (un.gir_index.resolveFull(ip)) |rf| rf.file else null;
             const same_file = caller_file != null and owner_file != null and caller_file.? == owner_file.?;
             if (!same_file) {
                 for (un.field_types.get(ip)) |ft| {
@@ -37474,14 +37474,14 @@ fn gigQueueLeafDeinits(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type, de
     }
 }
 
-/// Implicit scope-exit drop (see `Zir.Inst.Extended.gig_drop`). Emits `Air.gig_drop` marker(s)
+/// Implicit scope-exit drop (see `Gir.Inst.Extended.gig_drop`). Emits `Air.gig_drop` marker(s)
 /// for owned runtime values whose type (or owned fields/payloads) has a destructor or is `must_consume`.
-fn zirGigDrop(
+fn girGigDrop(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     // `unsafe` code manages ownership itself and is allowed to leak.
     if (block.isComptime() or block.is_typeof or block.unsafe_ctx) return .void_value;
@@ -37591,13 +37591,13 @@ fn emitGigDropImpl(
     try sema.recordGigInstSrc(drop_ref, src);
 }
 
-fn zirGigUnsafeBlock(
+fn girGigUnsafeBlock(
     sema: *Sema,
     parent_block: *Block,
-    inst: Zir.Inst.Index,
-    extended: Zir.Inst.Extended.InstData,
+    inst: Gir.Inst.Index,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.GigUnsafeBlock, extended.operand);
+    const extra = sema.code.extraData(Gir.Inst.GigUnsafeBlock, extended.operand);
     const body = sema.code.bodySlice(extra.end, extra.data.body_len);
     const src = parent_block.nodeOffset(extra.data.node);
     const gpa = sema.gpa;
@@ -37609,7 +37609,7 @@ fn zirGigUnsafeBlock(
     });
 
     var label: Block.Label = .{
-        .zir_block = inst,
+        .gir_block = inst,
         .merges = .{
             .src_locs = .empty,
             .results = .empty,
@@ -37644,12 +37644,12 @@ fn zirGigUnsafeBlock(
     return sema.resolveBlockBody(parent_block, src, &child_block, body, inst, &label.merges);
 }
 
-fn zirGigRegionBegin(
+fn girGigRegionBegin(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
-    const extra = sema.code.extraData(Zir.Inst.GigRegionBegin, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.GigRegionBegin, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const region_ty = try sema.getStdLangType(src, .Region);
     try sema.ensureLayoutResolved(region_ty, src, .init);
@@ -37670,13 +37670,13 @@ fn zirGigRegionBegin(
     return reg_ref;
 }
 
-fn zirGigRegionEnd(
+fn girGigRegionEnd(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     if (block.isComptime() or block.is_typeof) return .void_value;
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const reg_ref = sema.resolveInst(extra.lhs);
     const reg_idx = reg_ref.toIndex() orelse return .void_value;
@@ -37717,15 +37717,15 @@ fn gigCallScopeFn(
     return sema.analyzeCall(block, fn_ref, sema.typeOf(fn_ref), src, src, .auto, false, .{ .resolved = .{ .src = src, .args = args } }, null, .call);
 }
 
-fn zirGigScopeBegin(
+fn girGigScopeBegin(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     if (block.isComptime()) {
         return sema.fail(block, src, "'scope' blocks cannot be evaluated at comptime", .{});
@@ -37787,13 +37787,13 @@ fn zirGigScopeBegin(
 }
 
 /// Early exit out of a `scope`: requests cancellation before the children are drained.
-fn zirGigScopeCancel(
+fn girGigScopeCancel(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     if (block.isComptime() or block.is_typeof) return .void_value;
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const handle = sema.resolveInst(extra.operand);
     if (handle == .none or handle.toIndex() == null) return .void_value;
@@ -37802,13 +37802,13 @@ fn zirGigScopeCancel(
 }
 
 /// Every exit of a `scope`: no child outlives the block (run or, if canceled, skipped, then released).
-fn zirGigScopeEnd(
+fn girGigScopeEnd(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     if (block.isComptime() or block.is_typeof) return .void_value;
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     const handle = sema.resolveInst(extra.lhs);
     const handle_idx = handle.toIndex() orelse return .void_value;
@@ -37829,15 +37829,15 @@ fn zirGigScopeEnd(
     return .void_value;
 }
 
-fn zirGigSpawn(
+fn girGigSpawn(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    const extra = sema.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     if (block.isComptime()) {
         return sema.fail(block, src, "'spawn' cannot be evaluated at comptime", .{});
@@ -37926,14 +37926,14 @@ fn zirGigSpawn(
     return spawn_ref;
 }
 
-fn zirGigJoin(
+fn girGigJoin(
     sema: *Sema,
     block: *Block,
-    extended: Zir.Inst.Extended.InstData,
+    extended: Gir.Inst.Extended.InstData,
 ) CompileError!Air.Inst.Ref {
     const zcu = sema.pt.zcu;
     const ip = &zcu.intern_pool;
-    const extra = sema.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
     if (block.isComptime()) {
         return sema.fail(block, src, "'join' cannot be evaluated at comptime", .{});

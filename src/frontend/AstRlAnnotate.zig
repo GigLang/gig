@@ -3,7 +3,7 @@
 //!
 //! In some cases, AstGen can choose whether to provide a result pointer or to
 //! just use standard `break` instructions from a block. The latter choice can
-//! result in more efficient ZIR and runtime code, but does not allow for RLS to
+//! result in more efficient GIR and runtime code, but does not allow for RLS to
 //! occur. Thus, we want to provide a real result pointer (from an alloc) only
 //! when necessary.
 //!

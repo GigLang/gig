@@ -38,7 +38,7 @@ const InternPool = @import("InternPool.zig");
 const Cache = std.Build.Cache;
 const c_codegen = @import("codegen/c.zig");
 const libtsan = @import("libs/libtsan.zig");
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 const Air = @import("Air.zig");
 const Builtin = @import("Builtin.zig");
 const LlvmObject = @import("codegen/llvm.zig").Object;
@@ -760,7 +760,7 @@ pub const TimeReport = struct {
     /// the pass timer names at the time of writing.
     llvm_pass_timings: []u8,
 
-    /// Key is a ZIR `declaration` instruction; value is the number of nanoseconds spent analyzing
+    /// Key is a GIR `declaration` instruction; value is the number of nanoseconds spent analyzing
     /// it. This is the total across all instances of the generic parent namespace, and (if this is
     /// a function) all generic instances of this function. It also includes time spent analyzing
     /// function bodies if this is a function (generic or otherwise).
@@ -770,14 +770,14 @@ pub const TimeReport = struct {
         count: u32,
     }),
 
-    /// Key is a ZIR `declaration` instruction which is a function or test; value is the number of
+    /// Key is a GIR `declaration` instruction which is a function or test; value is the number of
     /// nanoseconds spent running codegen on it. As above, this is the total across all generic
     /// instances, both of this function itself and of its parent namespace.
     /// An entry not existing means the declaration has not been codegenned (so far).
     /// Every key in `decl_codegen_ns` is also in `decl_sema_ns`.
     decl_codegen_ns: std.array_hash_map.Auto(InternPool.TrackedInst.Index, u64),
 
-    /// Key is a ZIR `declaration` instruction which is anything other than a `comptime` decl; value
+    /// Key is a GIR `declaration` instruction which is anything other than a `comptime` decl; value
     /// is the number of nanoseconds spent linking it into the binary. As above, this is the total
     /// across all generic instances.
     /// An entry not existing means the declaration has not been linked (so far).
@@ -2024,24 +2024,24 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
 
         const comp = try arena.create(Compilation);
         const opt_zcu: ?*Zcu = if (have_zcu) blk: {
-            // Pre-open the directory handles for cached Gig ZIR code (separate from Zig's "z" cache).
-            const zir_sub_dir = "gz";
+            // Pre-open the directory handles for cached Gig GIR code (separate from Zig's "z" cache).
+            const gir_sub_dir = "g";
 
-            var local_zir_dir = options.dirs.local_cache.handle.createDirPathOpen(io, zir_sub_dir, .{}) catch |err| {
-                return diag.fail(.{ .create_cache_path = .{ .which = .local, .sub = zir_sub_dir, .err = err } });
+            var local_gir_dir = options.dirs.local_cache.handle.createDirPathOpen(io, gir_sub_dir, .{}) catch |err| {
+                return diag.fail(.{ .create_cache_path = .{ .which = .local, .sub = gir_sub_dir, .err = err } });
             };
-            errdefer local_zir_dir.close(io);
-            const local_zir_cache: Cache.Directory = .{
-                .handle = local_zir_dir,
-                .path = try options.dirs.local_cache.join(arena, &.{zir_sub_dir}),
+            errdefer local_gir_dir.close(io);
+            const local_gir_cache: Cache.Directory = .{
+                .handle = local_gir_dir,
+                .path = try options.dirs.local_cache.join(arena, &.{gir_sub_dir}),
             };
-            var global_zir_dir = options.dirs.global_cache.handle.createDirPathOpen(io, zir_sub_dir, .{}) catch |err| {
-                return diag.fail(.{ .create_cache_path = .{ .which = .global, .sub = zir_sub_dir, .err = err } });
+            var global_gir_dir = options.dirs.global_cache.handle.createDirPathOpen(io, gir_sub_dir, .{}) catch |err| {
+                return diag.fail(.{ .create_cache_path = .{ .which = .global, .sub = gir_sub_dir, .err = err } });
             };
-            errdefer global_zir_dir.close(io);
-            const global_zir_cache: Cache.Directory = .{
-                .handle = global_zir_dir,
-                .path = try options.dirs.global_cache.join(arena, &.{zir_sub_dir}),
+            errdefer global_gir_dir.close(io);
+            const global_gir_cache: Cache.Directory = .{
+                .handle = global_gir_dir,
+                .path = try options.dirs.global_cache.join(arena, &.{gir_sub_dir}),
             };
 
             const std_mod = options.std_mod orelse Module.create(arena, .{
@@ -2078,8 +2078,8 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 .main_mod = main_mod,
                 .root_mod = options.root_mod,
                 .std_mod = std_mod,
-                .global_zir_cache = global_zir_cache,
-                .local_zir_cache = local_zir_cache,
+                .global_gir_cache = global_gir_cache,
+                .local_gir_cache = local_gir_cache,
                 .error_limit = error_limit,
                 .llvm_object = null,
                 .analysis_roots_buffer = undefined,
@@ -3955,12 +3955,12 @@ pub fn getAllErrorsAlloc(comp: *Compilation) error{OutOfMemory}!ErrorBundle {
                 };
                 const path = try std.fmt.allocPrint(gpa, "{f}", .{file.path.fmt(comp)});
                 defer gpa.free(path);
-                if (file.zir != null) {
-                    try frontend.addZirErrorMessages(&bundle, file.zir.?, file.tree.?, file.source.?, path);
+                if (file.gir != null) {
+                    try frontend.addGirErrorMessages(&bundle, file.gir.?, file.tree.?, file.source.?, path);
                 } else if (file.zoir != null) {
                     try frontend.addZoirErrorMessages(&bundle, file.zoir.?, file.tree.?, file.source.?, path);
                 } else {
-                    // Either Zir or Zoir must have been loaded.
+                    // Either Gir or Zoir must have been loaded.
                     unreachable;
                 }
             }

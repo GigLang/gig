@@ -52,7 +52,7 @@ the code (like Zig's) and run with
 Each was hit while porting. "Minimal repro" is a complete test file (`gig test file.gig`).
 
 1. **`@Pointer(...)` aborts the compiler** (`WALL-COMPILER`). Any call, even with default attributes, ends in
-   `thread panic: std.lang is corrupt` from `Sema.zirReifyPointer` / `Value.interpret`
+   `thread panic: std.lang is corrupt` from `Sema.girReifyPointer` / `Value.interpret`
    (`ty.structFieldCount != @"struct".field_names.len` for `std.lang.Type.Pointer.Attributes`).
    `meta.Sentinel`, `meta.Slice` and `meta.AbsorbSentinel` write the result type out instead.
    ```gig

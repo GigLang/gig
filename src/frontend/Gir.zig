@@ -1,8 +1,8 @@
-//! Zig Intermediate Representation.
+//! Gig Intermediate Representation.
 //!
 //! Astgen.zig converts AST nodes to these untyped IR instructions. Next,
 //! Sema.zig processes these into AIR.
-//! The minimum amount of information needed to represent a list of ZIR instructions.
+//! The minimum amount of information needed to represent a list of GIR instructions.
 //! Once this structure is completed, it can be used to generate AIR, followed by
 //! machine code, without any memory access into the AST tree token list, node list,
 //! or source bytes. Exceptions include:
@@ -11,7 +11,7 @@
 //!  * In the future, possibly inline assembly, which needs to get parsed and
 //!    handled by the codegen backend, and errors reported there. However for now,
 //!    inline assembly is not an exception.
-const Zir = @This();
+const Gir = @This();
 const builtin = @import("builtin");
 
 const std = @import("std");
@@ -36,7 +36,7 @@ string_bytes: []u8,
 /// The first few indexes are reserved. See `ExtraIndex` for the values.
 extra: []u32,
 
-/// The data stored at byte offset 0 when ZIR is stored in a file.
+/// The data stored at byte offset 0 when GIR is stored in a file.
 pub const Header = extern struct {
     instructions_len: u32,
     string_bytes_len: u32,
@@ -95,7 +95,7 @@ fn ExtraData(comptime T: type) type {
 
 /// Returns the requested data, as well as the new index which is at the start of the
 /// trailers for the object.
-pub fn extraData(code: Zir, comptime T: type, index: usize) ExtraData(T) {
+pub fn extraData(code: Gir, comptime T: type, index: usize) ExtraData(T) {
     const info = @typeInfo(T).@"struct";
     var i: usize = index;
     var result: T = undefined;
@@ -145,20 +145,20 @@ pub const NullTerminatedString = enum(u32) {
 };
 
 /// Given an index into `string_bytes` returns the null-terminated string found there.
-pub fn nullTerminatedString(code: Zir, index: NullTerminatedString) [:0]const u8 {
+pub fn nullTerminatedString(code: Gir, index: NullTerminatedString) [:0]const u8 {
     const slice = code.string_bytes[@backingInt(index)..];
     return slice[0..std.mem.findScalar(u8, slice, 0).? :0];
 }
 
-pub fn refSlice(code: Zir, start: usize, len: usize) []Inst.Ref {
+pub fn refSlice(code: Gir, start: usize, len: usize) []Inst.Ref {
     return @ptrCast(code.extra[start..][0..len]);
 }
 
-pub fn bodySlice(zir: Zir, start: usize, len: usize) []Inst.Index {
-    return @ptrCast(zir.extra[start..][0..len]);
+pub fn bodySlice(gir: Gir, start: usize, len: usize) []Inst.Index {
+    return @ptrCast(gir.extra[start..][0..len]);
 }
 
-pub fn hasCompileErrors(code: Zir) bool {
+pub fn hasCompileErrors(code: Gir) bool {
     if (code.extra[@backingInt(ExtraIndex.compile_errors)] != 0) {
         return true;
     } else {
@@ -167,7 +167,7 @@ pub fn hasCompileErrors(code: Zir) bool {
     }
 }
 
-pub fn loweringFailed(code: Zir) bool {
+pub fn loweringFailed(code: Gir) bool {
     if (code.instructions.len == 0) {
         assert(code.hasCompileErrors());
         return true;
@@ -176,7 +176,7 @@ pub fn loweringFailed(code: Zir) bool {
     }
 }
 
-pub fn deinit(code: *Zir, gpa: Allocator) void {
+pub fn deinit(code: *Gir, gpa: Allocator) void {
     code.instructions.deinit(gpa);
     gpa.free(code.string_bytes);
     gpa.free(code.extra);
@@ -185,7 +185,7 @@ pub fn deinit(code: *Zir, gpa: Allocator) void {
 
 /// These are untyped instructions generated from an Abstract Syntax Tree.
 /// The data here is immutable because it is possible to have multiple
-/// analyses on the same ZIR happening at the same time.
+/// analyses on the same GIR happening at the same time.
 pub const Inst = struct {
     tag: Tag,
     data: Data,
@@ -581,7 +581,7 @@ pub const Inst = struct {
         /// A labeled block of code that loops forever. At the end of the body will have either
         /// a `repeat` instruction or a `repeat_inline` instruction.
         /// Uses the `pl_node` field. The AST node is either a for loop or while loop.
-        /// This ZIR instruction is needed because AIR does not (yet?) match ZIR, and Sema
+        /// This GIR instruction is needed because AIR does not (yet?) match GIR, and Sema
         /// needs to emit more than 1 AIR block for this instruction.
         /// The payload is `Block`.
         loop,
@@ -815,7 +815,7 @@ pub const Inst = struct {
         /// Uses the `pl_node` field. Payload is `StructInit`.
         struct_init,
         /// Struct initialization syntax, make the result a pointer. Equivalent to `struct_init`
-        /// followed by `ref` - this ZIR tag exists as an optimization for a common pattern.
+        /// followed by `ref` - this GIR tag exists as an optimization for a common pattern.
         /// Uses the `pl_node` field. Payload is `StructInit`.
         struct_init_ref,
         /// Checks that the type supports struct init syntax. Always returns void.
@@ -851,7 +851,7 @@ pub const Inst = struct {
         /// Uses the `pl_node` field. Payload is `MultiOp`, where the first operand is the type.
         array_init,
         /// Array initialization syntax, make the result a pointer. Equivalent to `array_init`
-        /// followed by `ref`- this ZIR tag exists as an optimization for a common pattern.
+        /// followed by `ref`- this GIR tag exists as an optimization for a common pattern.
         /// Uses the `pl_node` field. Payload is `MultiOp`, where the first operand is the type.
         array_init_ref,
         /// Checks that the type supports array init syntax. Always returns void.
@@ -1125,7 +1125,7 @@ pub const Inst = struct {
         /// Uses the `un_node` field.
         restore_err_ret_index_fn_entry,
 
-        /// The ZIR instruction tag is one of the `Extended` ones.
+        /// The GIR instruction tag is one of the `Extended` ones.
         /// Uses the `extended` union field.
         extended,
 
@@ -1943,24 +1943,24 @@ pub const Inst = struct {
 
         // Uncomment to view how many tag slots are available.
         //comptime {
-        //    @compileLog("ZIR tags left: ", 256 - @typeInfo(Tag).@"enum".field_names.len);
+        //    @compileLog("GIR tags left: ", 256 - @typeInfo(Tag).@"enum".field_names.len);
         //}
     };
 
     /// Rarer instructions are here; ones that do not fit in the 8-bit `Tag` enum.
     /// `noreturn` instructions may not go here; they must be part of the main `Tag` enum.
     pub const Extended = enum(u16) {
-        /// A struct type definition. Contains references to ZIR instructions for
+        /// A struct type definition. Contains references to GIR instructions for
         /// the field types, defaults, and alignments.
         /// `operand` is payload index to `StructDecl`.
         /// `small` is `StructDecl.Small`.
         struct_decl,
-        /// An enum type definition. Contains references to ZIR instructions for
+        /// An enum type definition. Contains references to GIR instructions for
         /// the field value expressions and optional type tag expression.
         /// `operand` is payload index to `EnumDecl`.
         /// `small` is `EnumDecl.Small`.
         enum_decl,
-        /// A union type definition. Contains references to ZIR instructions for
+        /// A union type definition. Contains references to GIR instructions for
         /// the field types and optional type tag expression.
         /// `operand` is payload index to `UnionDecl`.
         /// `small` is `UnionDecl.Small`.
@@ -2197,16 +2197,16 @@ pub const Inst = struct {
         /// `small` is unused.
         branch_hint,
         /// Compute the result type for in-place arithmetic, e.g. `+=`.
-        /// `operand` is `Zir.Inst.Ref` of the loaded LHS (*not* its type).
+        /// `operand` is `Gir.Inst.Ref` of the loaded LHS (*not* its type).
         /// `small` is an `Inst.InplaceOp`.
         inplace_arith_result_ty,
         /// Marks a statement that can be stepped to but produces no code.
         /// `operand` and `small` are ignored.
         dbg_empty_stmt,
-        /// At this point, AstGen encountered a fatal error which terminated ZIR lowering for this body.
+        /// At this point, AstGen encountered a fatal error which terminated GIR lowering for this body.
         /// A file-level error has been reported. Sema should terminate semantic analysis.
         /// `operand` and `small` are ignored.
-        /// This instruction is always `noreturn`, however, it is not considered as such by ZIR-level queries. This allows AstGen to assume that
+        /// This instruction is always `noreturn`, however, it is not considered as such by GIR-level queries. This allows AstGen to assume that
         /// any code may have gone here, avoiding false-positive "unreachable code" errors.
         astgen_error,
         /// Given a type, strips away any error unions or optionals stacked
@@ -2275,9 +2275,9 @@ pub const Inst = struct {
         };
     };
 
-    /// The position of a ZIR instruction within the `Zir` instructions array.
+    /// The position of a GIR instruction within the `Gir` instructions array.
     pub const Index = enum(u32) {
-        /// ZIR is structured so that the outermost "main" struct of any file
+        /// GIR is structured so that the outermost "main" struct of any file
         /// is always at index 0.
         main_struct_inst = 0,
         _,
@@ -2292,7 +2292,7 @@ pub const Inst = struct {
     };
 
     pub const OptionalIndex = enum(u32) {
-        /// ZIR is structured so that the outermost "main" struct of any file
+        /// GIR is structured so that the outermost "main" struct of any file
         /// is always at index 0.
         main_struct_inst = 0,
         none = std.math.maxInt(u32),
@@ -2303,10 +2303,10 @@ pub const Inst = struct {
         }
     };
 
-    /// A reference to ZIR instruction, or to an InternPool index, or neither.
+    /// A reference to GIR instruction, or to an InternPool index, or neither.
     ///
     /// If the integer tag value is < InternPool.static_len, then it
-    /// corresponds to an InternPool index. Otherwise, this refers to a ZIR
+    /// corresponds to an InternPool index. Otherwise, this refers to a GIR
     /// instruction.
     ///
     /// The tag type is specified so that it is safe to bitcast between `[]u32`
@@ -2441,7 +2441,7 @@ pub const Inst = struct {
         bool_false,
         empty_tuple,
 
-        /// This Ref does not correspond to any ZIR instruction or constant
+        /// This Ref does not correspond to any GIR instruction or constant
         /// value and may instead be used as a sentinel to indicate null.
         none = std.math.maxInt(u32),
 
@@ -2509,7 +2509,7 @@ pub const Inst = struct {
             /// Number of bytes in the string.
             len: u32,
 
-            pub fn get(self: @This(), code: Zir) []const u8 {
+            pub fn get(self: @This(), code: Gir) []const u8 {
                 return code.string_bytes[@backingInt(self.start)..][0..self.len];
             }
         },
@@ -2519,7 +2519,7 @@ pub const Inst = struct {
             /// Offset from Decl AST token index.
             src_tok: Ast.TokenOffset,
 
-            pub fn get(self: @This(), code: Zir) [:0]const u8 {
+            pub fn get(self: @This(), code: Gir) [:0]const u8 {
                 return code.nullTerminatedString(self.start);
             }
         },
@@ -2575,8 +2575,8 @@ pub const Inst = struct {
             str: NullTerminatedString,
             operand: Ref,
 
-            pub fn getStr(self: @This(), zir: Zir) [:0]const u8 {
-                return zir.nullTerminatedString(self.str);
+            pub fn getStr(self: @This(), gir: Gir) [:0]const u8 {
+                return gir.nullTerminatedString(self.str);
             }
         },
         @"defer": struct {
@@ -2803,19 +2803,19 @@ pub const Inst = struct {
     /// 4. linksection_body_len: u32       // if `flags.id.hasSpecialBodies()`
     /// 5. addrspace_body_len: u32         // if `flags.id.hasSpecialBodies()`
     /// 6. value_body_len: u32             // if `flags.id.hasValueBody()`
-    /// 7. type_body_inst: Zir.Inst.Index
+    /// 7. type_body_inst: Gir.Inst.Index
     ///    - for each `type_body_len`
     ///    - body to be exited via `break_inline` to this `declaration` instruction
-    /// 8. align_body_inst: Zir.Inst.Index
+    /// 8. align_body_inst: Gir.Inst.Index
     ///    - for each `align_body_len`
     ///    - body to be exited via `break_inline` to this `declaration` instruction
-    /// 9. linksection_body_inst: Zir.Inst.Index
+    /// 9. linksection_body_inst: Gir.Inst.Index
     ///    - for each `linksection_body_len`
     ///    - body to be exited via `break_inline` to this `declaration` instruction
-    /// 10. addrspace_body_inst: Zir.Inst.Index
+    /// 10. addrspace_body_inst: Gir.Inst.Index
     ///    - for each `addrspace_body_len`
     ///    - body to be exited via `break_inline` to this `declaration` instruction
-    /// 11. value_body_inst: Zir.Inst.Index
+    /// 11. value_body_inst: Gir.Inst.Index
     ///    - for each `value_body_len`
     ///    - body to be exited via `break_inline` to this `declaration` instruction
     ///    - within this body, the `declaration` instruction refers to the resolved type from the type body
@@ -3089,19 +3089,19 @@ pub const Inst = struct {
             /// test, and the actual name begins at the following byte.
             _,
 
-            pub fn isNamedTest(name: Name, zir: Zir) bool {
+            pub fn isNamedTest(name: Name, gir: Gir) bool {
                 return switch (name) {
                     .@"comptime", .unnamed_test => false,
-                    _ => zir.string_bytes[@backingInt(name)] == 0,
+                    _ => gir.string_bytes[@backingInt(name)] == 0,
                 };
             }
-            pub fn toString(name: Name, zir: Zir) ?NullTerminatedString {
+            pub fn toString(name: Name, gir: Gir) ?NullTerminatedString {
                 switch (name) {
                     .@"comptime", .unnamed_test => return null,
                     _ => {},
                 }
                 const idx: u32 = @backingInt(name);
-                if (zir.string_bytes[idx] == 0) {
+                if (gir.string_bytes[idx] == 0) {
                     // Named test
                     return @fromBackingInt(@intCast(idx + 1));
                 }
@@ -3117,12 +3117,12 @@ pub const Inst = struct {
             value_body: ?[]const Index,
         };
 
-        pub fn getBodies(declaration: Declaration, extra_end: u32, zir: Zir) Bodies {
+        pub fn getBodies(declaration: Declaration, extra_end: u32, gir: Gir) Bodies {
             var extra_index: u32 = extra_end;
             const value_body_len = declaration.value_body_len;
             const type_body_len: u32 = len: {
                 if (!declaration.flags().kind.hasTypeBody()) break :len 0;
-                const len = zir.extra[extra_index];
+                const len = gir.extra[extra_index];
                 extra_index += 1;
                 break :len len;
             };
@@ -3130,33 +3130,33 @@ pub const Inst = struct {
                 if (!declaration.flags.kind.hasSpecialBodies()) {
                     break :lens .{ 0, 0, 0 };
                 }
-                const lens = zir.extra[extra_index..][0..3].*;
+                const lens = gir.extra[extra_index..][0..3].*;
                 extra_index += 3;
                 break :lens lens;
             };
             return .{
                 .type_body = if (type_body_len == 0) null else b: {
-                    const b = zir.bodySlice(extra_index, type_body_len);
+                    const b = gir.bodySlice(extra_index, type_body_len);
                     extra_index += type_body_len;
                     break :b b;
                 },
                 .align_body = if (align_body_len == 0) null else b: {
-                    const b = zir.bodySlice(extra_index, align_body_len);
+                    const b = gir.bodySlice(extra_index, align_body_len);
                     extra_index += align_body_len;
                     break :b b;
                 },
                 .linksection_body = if (linksection_body_len == 0) null else b: {
-                    const b = zir.bodySlice(extra_index, linksection_body_len);
+                    const b = gir.bodySlice(extra_index, linksection_body_len);
                     extra_index += linksection_body_len;
                     break :b b;
                 },
                 .addrspace_body = if (addrspace_body_len == 0) null else b: {
-                    const b = zir.bodySlice(extra_index, addrspace_body_len);
+                    const b = gir.bodySlice(extra_index, addrspace_body_len);
                     extra_index += addrspace_body_len;
                     break :b b;
                 },
                 .value_body = if (value_body_len == 0) null else b: {
-                    const b = zir.bodySlice(extra_index, value_body_len);
+                    const b = gir.bodySlice(extra_index, value_body_len);
                     extra_index += value_body_len;
                     break :b b;
                 },
@@ -3338,7 +3338,7 @@ pub const Inst = struct {
         operand: Ref,
     };
 
-    /// Trailing: `body_len` ZIR `Inst.Index`es.
+    /// Trailing: `body_len` GIR `Inst.Index`es.
     pub const GigUnsafeBlock = struct {
         node: Ast.Node.Offset,
         body_len: u32,
@@ -3532,8 +3532,8 @@ pub const Inst = struct {
             };
 
             pub const Unwrapped = union(ItemInfo.Kind) {
-                enum_literal: Zir.NullTerminatedString,
-                error_value: Zir.NullTerminatedString,
+                enum_literal: Gir.NullTerminatedString,
+                error_value: Gir.NullTerminatedString,
                 body_len: u32,
                 under,
             };
@@ -3634,9 +3634,9 @@ pub const Inst = struct {
         tag: enum(u3) {
             /// `data` is a `u16` index into the parent closure.
             nested,
-            /// `data` is a `Zir.Inst.Index` to an instruction whose value is being captured.
+            /// `data` is a `Gir.Inst.Index` to an instruction whose value is being captured.
             instruction,
-            /// `data` is a `Zir.Inst.Index` to an instruction representing an alloc whose contents is being captured.
+            /// `data` is a `Gir.Inst.Index` to an instruction representing an alloc whose contents is being captured.
             instruction_load,
             /// `data` is a `NullTerminatedString` to a decl name.
             decl_val,
@@ -3646,8 +3646,8 @@ pub const Inst = struct {
         data: u29,
         pub const Unwrapped = union(enum) {
             nested: u16,
-            instruction: Zir.Inst.Index,
-            instruction_load: Zir.Inst.Index,
+            instruction: Gir.Inst.Index,
+            instruction_load: Gir.Inst.Index,
             decl_val: NullTerminatedString,
             decl_ref: NullTerminatedString,
         };
@@ -3913,7 +3913,7 @@ pub const Inst = struct {
         fields_len: u32,
 
         pub const Item = struct {
-            /// The `struct_init_field_type` ZIR instruction for this field init.
+            /// The `struct_init_field_type` GIR instruction for this field init.
             field_type: Index,
             /// The field init expression to be used as the field value. This value will be coerced
             /// to the field type if not already.
@@ -4065,9 +4065,9 @@ pub const Inst = struct {
             /// index of another `Item`.
             notes: u32,
 
-            pub fn notesLen(item: Item, zir: Zir) u32 {
+            pub fn notesLen(item: Item, gir: Gir) u32 {
                 if (item.notes == 0) return 0;
-                const block = zir.extraData(Block, item.notes);
+                const block = gir.extraData(Block, item.notes);
                 return block.data.body_len;
             }
         };
@@ -4127,10 +4127,10 @@ pub const Inst = struct {
 };
 
 /// `DeclContents` contains all "interesting" instructions found within a declaration by `findTrackable`.
-/// These instructions are partitioned into a few different sets, since this makes ZIR instruction mapping
+/// These instructions are partitioned into a few different sets, since this makes GIR instruction mapping
 /// more effective.
 pub const DeclContents = struct {
-    /// This is a simple optional because ZIR guarantees that a `func`/`func_inferred`/`func_fancy` instruction
+    /// This is a simple optional because GIR guarantees that a `func`/`func_inferred`/`func_fancy` instruction
     /// can only occur once per `declaration`.
     func_decl: ?Inst.Index,
     type_decls: std.ArrayList(Inst.Index),
@@ -4154,66 +4154,66 @@ pub const DeclContents = struct {
     }
 };
 
-/// Find all tracked ZIR instructions, recursively, within a `declaration` instruction. Does not recurse through
+/// Find all tracked GIR instructions, recursively, within a `declaration` instruction. Does not recurse through
 /// nested declarations; to find all declarations, call this function recursively on the type declarations discovered
 /// in `contents.type_decls`.
 ///
 /// This populates an `ArrayList` because an iterator would need to allocate memory anyway.
-pub fn findTrackable(zir: Zir, gpa: Allocator, contents: *DeclContents, decl_inst: Zir.Inst.Index) !void {
+pub fn findTrackable(gir: Gir, gpa: Allocator, contents: *DeclContents, decl_inst: Gir.Inst.Index) !void {
     contents.clear();
 
-    const decl = zir.getDeclaration(decl_inst);
+    const decl = gir.getDeclaration(decl_inst);
 
     // `defer` instructions duplicate the same body arbitrarily many times, but we only want to traverse
     // their contents once per defer. So, we store the extra index of the body here to deduplicate.
     var found_defers: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer found_defers.deinit(gpa);
 
-    if (decl.type_body) |b| try zir.findTrackableBody(gpa, contents, &found_defers, b);
-    if (decl.align_body) |b| try zir.findTrackableBody(gpa, contents, &found_defers, b);
-    if (decl.linksection_body) |b| try zir.findTrackableBody(gpa, contents, &found_defers, b);
-    if (decl.addrspace_body) |b| try zir.findTrackableBody(gpa, contents, &found_defers, b);
-    if (decl.value_body) |b| try zir.findTrackableBody(gpa, contents, &found_defers, b);
+    if (decl.type_body) |b| try gir.findTrackableBody(gpa, contents, &found_defers, b);
+    if (decl.align_body) |b| try gir.findTrackableBody(gpa, contents, &found_defers, b);
+    if (decl.linksection_body) |b| try gir.findTrackableBody(gpa, contents, &found_defers, b);
+    if (decl.addrspace_body) |b| try gir.findTrackableBody(gpa, contents, &found_defers, b);
+    if (decl.value_body) |b| try gir.findTrackableBody(gpa, contents, &found_defers, b);
 }
 
 /// `findTrackable` does not recurse into field expressions in a type. Instead, this function will
-/// scan specifically field expressions in a given type declaration for trackable ZIR instructions.
+/// scan specifically field expressions in a given type declaration for trackable GIR instructions.
 pub fn findTrackableFields(
-    zir: *const Zir,
+    gir: *const Gir,
     gpa: Allocator,
     contents: *DeclContents,
-    type_decl_inst: Zir.Inst.Index,
+    type_decl_inst: Gir.Inst.Index,
 ) Allocator.Error!void {
     contents.clear();
 
     var found_defers: std.AutoHashMapUnmanaged(u32, void) = .empty;
     defer found_defers.deinit(gpa);
 
-    assert(zir.instructions.items(.tag)[@backingInt(type_decl_inst)] == .extended);
-    switch (zir.instructions.items(.data)[@backingInt(type_decl_inst)].extended.opcode) {
+    assert(gir.instructions.items(.tag)[@backingInt(type_decl_inst)] == .extended);
+    switch (gir.instructions.items(.data)[@backingInt(type_decl_inst)].extended.opcode) {
         .struct_decl => {
-            const struct_decl = zir.getStructDecl(type_decl_inst);
+            const struct_decl = gir.getStructDecl(type_decl_inst);
             var it = struct_decl.iterateFields();
             while (it.next()) |field| {
-                try zir.findTrackableBody(gpa, contents, &found_defers, field.type_body);
-                if (field.align_body) |b| try zir.findTrackableBody(gpa, contents, &found_defers, b);
-                if (field.default_body) |b| try zir.findTrackableBody(gpa, contents, &found_defers, b);
+                try gir.findTrackableBody(gpa, contents, &found_defers, field.type_body);
+                if (field.align_body) |b| try gir.findTrackableBody(gpa, contents, &found_defers, b);
+                if (field.default_body) |b| try gir.findTrackableBody(gpa, contents, &found_defers, b);
             }
         },
         .union_decl => {
-            const union_decl = zir.getUnionDecl(type_decl_inst);
+            const union_decl = gir.getUnionDecl(type_decl_inst);
             var it = union_decl.iterateFields();
             while (it.next()) |field| {
-                if (field.type_body) |b| try zir.findTrackableBody(gpa, contents, &found_defers, b);
-                if (field.align_body) |b| try zir.findTrackableBody(gpa, contents, &found_defers, b);
-                if (field.value_body) |b| try zir.findTrackableBody(gpa, contents, &found_defers, b);
+                if (field.type_body) |b| try gir.findTrackableBody(gpa, contents, &found_defers, b);
+                if (field.align_body) |b| try gir.findTrackableBody(gpa, contents, &found_defers, b);
+                if (field.value_body) |b| try gir.findTrackableBody(gpa, contents, &found_defers, b);
             }
         },
         .enum_decl => {
-            const enum_decl = zir.getEnumDecl(type_decl_inst);
+            const enum_decl = gir.getEnumDecl(type_decl_inst);
             var it = enum_decl.iterateFields();
             while (it.next()) |field| {
-                if (field.value_body) |b| try zir.findTrackableBody(gpa, contents, &found_defers, b);
+                if (field.value_body) |b| try gir.findTrackableBody(gpa, contents, &found_defers, b);
             }
         },
         .opaque_decl => {},
@@ -4222,16 +4222,16 @@ pub fn findTrackableFields(
 }
 
 fn findTrackableInner(
-    zir: Zir,
+    gir: Gir,
     gpa: Allocator,
     contents: *DeclContents,
     defers: *std.AutoHashMapUnmanaged(u32, void),
     inst: Inst.Index,
 ) Allocator.Error!void {
-    comptime assert(Zir.inst_tracking_version == 0);
+    comptime assert(Gir.inst_tracking_version == 0);
 
-    const tags = zir.instructions.items(.tag);
-    const datas = zir.instructions.items(.data);
+    const tags = gir.instructions.items(.tag);
+    const datas = gir.instructions.items(.data);
 
     switch (tags[@backingInt(inst)]) {
         .declaration => unreachable,
@@ -4554,16 +4554,16 @@ fn findTrackableInner(
                 => return,
 
                 .gig_unsafe_block => {
-                    const extra = zir.extraData(Zir.Inst.GigUnsafeBlock, extended.operand);
-                    const body = zir.bodySlice(extra.end, extra.data.body_len);
-                    try zir.findTrackableBody(gpa, contents, defers, body);
+                    const extra = gir.extraData(Gir.Inst.GigUnsafeBlock, extended.operand);
+                    const body = gir.bodySlice(extra.end, extra.data.body_len);
+                    try gir.findTrackableBody(gpa, contents, defers, body);
                 },
 
                 // `@TypeOf` has a body.
                 .typeof_peer => {
-                    const extra = zir.extraData(Zir.Inst.TypeOfPeer, extended.operand);
-                    const body = zir.bodySlice(extra.data.body_index, extra.data.body_len);
-                    try zir.findTrackableBody(gpa, contents, defers, body);
+                    const extra = gir.extraData(Gir.Inst.TypeOfPeer, extended.operand);
+                    const body = gir.bodySlice(extra.data.body_index, extra.data.body_len);
+                    try gir.findTrackableBody(gpa, contents, defers, body);
                 },
 
                 // Reifications need tracking.
@@ -4587,7 +4587,7 @@ fn findTrackableInner(
         .func_inferred,
         => {
             const inst_data = datas[@backingInt(inst)].pl_node;
-            const extra = zir.extraData(Inst.Func, inst_data.payload_index);
+            const extra = gir.extraData(Inst.Func, inst_data.payload_index);
 
             if (extra.data.body_len == 0) {
                 // This is just a prototype. No need to track.
@@ -4603,17 +4603,17 @@ fn findTrackableInner(
                 0 => {},
                 1 => extra_index += 1,
                 else => {
-                    const body = zir.bodySlice(extra_index, extra.data.ret_ty.body_len);
+                    const body = gir.bodySlice(extra_index, extra.data.ret_ty.body_len);
                     extra_index += body.len;
-                    try zir.findTrackableBody(gpa, contents, defers, body);
+                    try gir.findTrackableBody(gpa, contents, defers, body);
                 },
             }
-            const body = zir.bodySlice(extra_index, extra.data.body_len);
-            return zir.findTrackableBody(gpa, contents, defers, body);
+            const body = gir.bodySlice(extra_index, extra.data.body_len);
+            return gir.findTrackableBody(gpa, contents, defers, body);
         },
         .func_fancy => {
             const inst_data = datas[@backingInt(inst)].pl_node;
-            const extra = zir.extraData(Inst.FuncFancy, inst_data.payload_index);
+            const extra = gir.extraData(Inst.FuncFancy, inst_data.payload_index);
 
             if (extra.data.body_len == 0) {
                 // This is just a prototype. No need to track.
@@ -4628,20 +4628,20 @@ fn findTrackableInner(
             var extra_index: usize = extra.end;
 
             if (extra.data.bits.has_cc_body) {
-                const body_len = zir.extra[extra_index];
+                const body_len = gir.extra[extra_index];
                 extra_index += 1;
-                const body = zir.bodySlice(extra_index, body_len);
-                try zir.findTrackableBody(gpa, contents, defers, body);
+                const body = gir.bodySlice(extra_index, body_len);
+                try gir.findTrackableBody(gpa, contents, defers, body);
                 extra_index += body.len;
             } else if (extra.data.bits.has_cc_ref) {
                 extra_index += 1;
             }
 
             if (extra.data.bits.has_ret_ty_body) {
-                const body_len = zir.extra[extra_index];
+                const body_len = gir.extra[extra_index];
                 extra_index += 1;
-                const body = zir.bodySlice(extra_index, body_len);
-                try zir.findTrackableBody(gpa, contents, defers, body);
+                const body = gir.bodySlice(extra_index, body_len);
+                try gir.findTrackableBody(gpa, contents, defers, body);
                 extra_index += body.len;
             } else if (extra.data.bits.has_ret_ty_ref) {
                 extra_index += 1;
@@ -4650,8 +4650,8 @@ fn findTrackableInner(
             extra_index += @intFromBool(extra.data.bits.has_any_noalias);
             extra_index += @intFromBool(extra.data.bits.has_return_region_deps);
 
-            const body = zir.bodySlice(extra_index, extra.data.body_len);
-            return zir.findTrackableBody(gpa, contents, defers, body);
+            const body = gir.bodySlice(extra_index, extra.data.body_len);
+            return gir.findTrackableBody(gpa, contents, defers, body);
         },
 
         // Block instructions, recurse over the bodies.
@@ -4662,65 +4662,65 @@ fn findTrackableInner(
         .loop,
         => {
             const inst_data = datas[@backingInt(inst)].pl_node;
-            const extra = zir.extraData(Inst.Block, inst_data.payload_index);
-            const body = zir.bodySlice(extra.end, extra.data.body_len);
-            return zir.findTrackableBody(gpa, contents, defers, body);
+            const extra = gir.extraData(Inst.Block, inst_data.payload_index);
+            const body = gir.bodySlice(extra.end, extra.data.body_len);
+            return gir.findTrackableBody(gpa, contents, defers, body);
         },
         .block_comptime => {
             const inst_data = datas[@backingInt(inst)].pl_node;
-            const extra = zir.extraData(Inst.BlockComptime, inst_data.payload_index);
-            const body = zir.bodySlice(extra.end, extra.data.body_len);
-            return zir.findTrackableBody(gpa, contents, defers, body);
+            const extra = gir.extraData(Inst.BlockComptime, inst_data.payload_index);
+            const body = gir.bodySlice(extra.end, extra.data.body_len);
+            return gir.findTrackableBody(gpa, contents, defers, body);
         },
         .condbr, .condbr_inline => {
             const inst_data = datas[@backingInt(inst)].pl_node;
-            const extra = zir.extraData(Inst.CondBr, inst_data.payload_index);
-            const then_body = zir.bodySlice(extra.end, extra.data.then_body_len);
-            const else_body = zir.bodySlice(extra.end + then_body.len, extra.data.else_body_len);
-            try zir.findTrackableBody(gpa, contents, defers, then_body);
-            try zir.findTrackableBody(gpa, contents, defers, else_body);
+            const extra = gir.extraData(Inst.CondBr, inst_data.payload_index);
+            const then_body = gir.bodySlice(extra.end, extra.data.then_body_len);
+            const else_body = gir.bodySlice(extra.end + then_body.len, extra.data.else_body_len);
+            try gir.findTrackableBody(gpa, contents, defers, then_body);
+            try gir.findTrackableBody(gpa, contents, defers, else_body);
         },
         .@"try", .try_ptr => {
             const inst_data = datas[@backingInt(inst)].pl_node;
-            const extra = zir.extraData(Inst.Try, inst_data.payload_index);
-            const body = zir.bodySlice(extra.end, extra.data.body_len);
-            try zir.findTrackableBody(gpa, contents, defers, body);
+            const extra = gir.extraData(Inst.Try, inst_data.payload_index);
+            const body = gir.bodySlice(extra.end, extra.data.body_len);
+            try gir.findTrackableBody(gpa, contents, defers, body);
         },
 
         .switch_block,
         .switch_block_ref,
         .switch_block_err_union,
         => {
-            const zir_switch = zir.getSwitchBlock(inst);
-            if (zir_switch.non_err_case) |non_err_case| {
-                try zir.findTrackableBody(gpa, contents, defers, non_err_case.body);
+            const gir_switch = gir.getSwitchBlock(inst);
+            if (gir_switch.non_err_case) |non_err_case| {
+                try gir.findTrackableBody(gpa, contents, defers, non_err_case.body);
             }
-            if (zir_switch.else_case) |else_case| {
-                try zir.findTrackableBody(gpa, contents, defers, else_case.body);
+            if (gir_switch.else_case) |else_case| {
+                try gir.findTrackableBody(gpa, contents, defers, else_case.body);
             }
-            var extra_index = zir_switch.end;
-            var case_it = zir_switch.iterateCases();
+            var extra_index = gir_switch.end;
+            var case_it = gir_switch.iterateCases();
             while (case_it.next()) |case| {
-                const prong_body = zir.bodySlice(extra_index, case.prong_info.body_len);
+                const prong_body = gir.bodySlice(extra_index, case.prong_info.body_len);
                 extra_index += prong_body.len;
-                try zir.findTrackableBody(gpa, contents, defers, prong_body);
+                try gir.findTrackableBody(gpa, contents, defers, prong_body);
                 for (case.item_infos) |item_info| {
                     if (item_info.bodyLen()) |body_len| {
-                        const item_body = zir.bodySlice(extra_index, body_len);
+                        const item_body = gir.bodySlice(extra_index, body_len);
                         extra_index += item_body.len;
-                        try zir.findTrackableBody(gpa, contents, defers, item_body);
+                        try gir.findTrackableBody(gpa, contents, defers, item_body);
                     }
                 }
                 for (case.range_infos) |range_info| {
                     if (range_info[0].bodyLen()) |body_len| {
-                        const first_body = zir.bodySlice(extra_index, body_len);
+                        const first_body = gir.bodySlice(extra_index, body_len);
                         extra_index += first_body.len;
-                        try zir.findTrackableBody(gpa, contents, defers, first_body);
+                        try gir.findTrackableBody(gpa, contents, defers, first_body);
                     }
                     if (range_info[1].bodyLen()) |body_len| {
-                        const last_body = zir.bodySlice(extra_index, body_len);
+                        const last_body = gir.bodySlice(extra_index, body_len);
                         extra_index += last_body.len;
-                        try zir.findTrackableBody(gpa, contents, defers, last_body);
+                        try gir.findTrackableBody(gpa, contents, defers, last_body);
                     }
                 }
             }
@@ -4730,14 +4730,14 @@ fn findTrackableInner(
 
         .param, .param_comptime => {
             const inst_data = datas[@backingInt(inst)].pl_tok;
-            const extra = zir.extraData(Inst.Param, inst_data.payload_index);
-            const body = zir.bodySlice(extra.end, extra.data.type.body_len);
-            try zir.findTrackableBody(gpa, contents, defers, body);
+            const extra = gir.extraData(Inst.Param, inst_data.payload_index);
+            const body = gir.bodySlice(extra.end, extra.data.type.body_len);
+            try gir.findTrackableBody(gpa, contents, defers, body);
         },
 
         inline .call, .field_call => |tag| {
             const inst_data = datas[@backingInt(inst)].pl_node;
-            const extra = zir.extraData(switch (tag) {
+            const extra = gir.extraData(switch (tag) {
                 .call => Inst.Call,
                 .field_call => Inst.FieldCall,
                 else => unreachable,
@@ -4746,31 +4746,31 @@ fn findTrackableInner(
             const args_len = extra.data.flags.args_len;
             if (args_len > 0) {
                 const first_arg_start_off = args_len;
-                const final_arg_end_off = zir.extra[extra.end + args_len - 1];
-                const args_body = zir.bodySlice(extra.end + first_arg_start_off, final_arg_end_off - first_arg_start_off);
-                try zir.findTrackableBody(gpa, contents, defers, args_body);
+                const final_arg_end_off = gir.extra[extra.end + args_len - 1];
+                const args_body = gir.bodySlice(extra.end + first_arg_start_off, final_arg_end_off - first_arg_start_off);
+                try gir.findTrackableBody(gpa, contents, defers, args_body);
             }
         },
         .@"defer" => {
             const inst_data = datas[@backingInt(inst)].@"defer";
             const gop = try defers.getOrPut(gpa, inst_data.index);
             if (!gop.found_existing) {
-                const body = zir.bodySlice(inst_data.index, inst_data.len);
-                try zir.findTrackableBody(gpa, contents, defers, body);
+                const body = gir.bodySlice(inst_data.index, inst_data.len);
+                try gir.findTrackableBody(gpa, contents, defers, body);
             }
         },
     }
 }
 
 fn findTrackableBody(
-    zir: Zir,
+    gir: Gir,
     gpa: Allocator,
     contents: *DeclContents,
     defers: *std.AutoHashMapUnmanaged(u32, void),
     body: []const Inst.Index,
 ) Allocator.Error!void {
     for (body) |member| {
-        try zir.findTrackableInner(gpa, contents, defers, member);
+        try gir.findTrackableInner(gpa, contents, defers, member);
     }
 }
 
@@ -4779,24 +4779,24 @@ pub const FnInfo = struct {
     param_body_inst: Inst.Index,
     ret_ty_body: []const Inst.Index,
     body: []const Inst.Index,
-    ret_ty_ref: Zir.Inst.Ref,
+    ret_ty_ref: Gir.Inst.Ref,
     ret_ty_is_generic: bool,
     total_params_len: u32,
     inferred_error_set: bool,
 };
 
-pub fn getParamBody(zir: Zir, fn_inst: Inst.Index) []const Zir.Inst.Index {
-    const tags = zir.instructions.items(.tag);
-    const datas = zir.instructions.items(.data);
+pub fn getParamBody(gir: Gir, fn_inst: Inst.Index) []const Gir.Inst.Index {
+    const tags = gir.instructions.items(.tag);
+    const datas = gir.instructions.items(.data);
     const inst_data = datas[@backingInt(fn_inst)].pl_node;
 
     const param_block_index = switch (tags[@backingInt(fn_inst)]) {
         .func, .func_inferred => blk: {
-            const extra = zir.extraData(Inst.Func, inst_data.payload_index);
+            const extra = gir.extraData(Inst.Func, inst_data.payload_index);
             break :blk extra.data.param_block;
         },
         .func_fancy => blk: {
-            const extra = zir.extraData(Inst.FuncFancy, inst_data.payload_index);
+            const extra = gir.extraData(Inst.FuncFancy, inst_data.payload_index);
             break :blk extra.data.param_block;
         },
         else => unreachable,
@@ -4804,28 +4804,28 @@ pub fn getParamBody(zir: Zir, fn_inst: Inst.Index) []const Zir.Inst.Index {
 
     switch (tags[@backingInt(param_block_index)]) {
         .block, .block_comptime, .block_inline => {
-            const param_block = zir.extraData(Inst.Block, datas[@backingInt(param_block_index)].pl_node.payload_index);
-            return zir.bodySlice(param_block.end, param_block.data.body_len);
+            const param_block = gir.extraData(Inst.Block, datas[@backingInt(param_block_index)].pl_node.payload_index);
+            return gir.bodySlice(param_block.end, param_block.data.body_len);
         },
         .declaration => {
-            return zir.getDeclaration(param_block_index).value_body.?;
+            return gir.getDeclaration(param_block_index).value_body.?;
         },
         else => unreachable,
     }
 }
 
-pub fn getParamName(zir: Zir, param_inst: Inst.Index) ?NullTerminatedString {
-    const inst = zir.instructions.get(@backingInt(param_inst));
+pub fn getParamName(gir: Gir, param_inst: Inst.Index) ?NullTerminatedString {
+    const inst = gir.instructions.get(@backingInt(param_inst));
     return switch (inst.tag) {
-        .param, .param_comptime => zir.extraData(Inst.Param, inst.data.pl_tok.payload_index).data.name,
+        .param, .param_comptime => gir.extraData(Inst.Param, inst.data.pl_tok.payload_index).data.name,
         .param_anytype, .param_anytype_comptime => inst.data.str_tok.start,
         else => null,
     };
 }
 
-pub fn getFnInfo(zir: Zir, fn_inst: Inst.Index) FnInfo {
-    const tags = zir.instructions.items(.tag);
-    const datas = zir.instructions.items(.data);
+pub fn getFnInfo(gir: Gir, fn_inst: Inst.Index) FnInfo {
+    const tags = gir.instructions.items(.tag);
+    const datas = gir.instructions.items(.data);
     const info: struct {
         param_block: Inst.Index,
         body: []const Inst.Index,
@@ -4836,7 +4836,7 @@ pub fn getFnInfo(zir: Zir, fn_inst: Inst.Index) FnInfo {
     } = switch (tags[@backingInt(fn_inst)]) {
         .func, .func_inferred => |tag| blk: {
             const inst_data = datas[@backingInt(fn_inst)].pl_node;
-            const extra = zir.extraData(Inst.Func, inst_data.payload_index);
+            const extra = gir.extraData(Inst.Func, inst_data.payload_index);
 
             var extra_index: usize = extra.end;
             var ret_ty_ref: Inst.Ref = .none;
@@ -4847,16 +4847,16 @@ pub fn getFnInfo(zir: Zir, fn_inst: Inst.Index) FnInfo {
                     ret_ty_ref = .void_type;
                 },
                 1 => {
-                    ret_ty_ref = @fromBackingInt(@intCast(zir.extra[extra_index]));
+                    ret_ty_ref = @fromBackingInt(@intCast(gir.extra[extra_index]));
                     extra_index += 1;
                 },
                 else => {
-                    ret_ty_body = zir.bodySlice(extra_index, extra.data.ret_ty.body_len);
+                    ret_ty_body = gir.bodySlice(extra_index, extra.data.ret_ty.body_len);
                     extra_index += ret_ty_body.len;
                 },
             }
 
-            const body = zir.bodySlice(extra_index, extra.data.body_len);
+            const body = gir.bodySlice(extra_index, extra.data.body_len);
             extra_index += body.len;
 
             break :blk .{
@@ -4870,24 +4870,24 @@ pub fn getFnInfo(zir: Zir, fn_inst: Inst.Index) FnInfo {
         },
         .func_fancy => blk: {
             const inst_data = datas[@backingInt(fn_inst)].pl_node;
-            const extra = zir.extraData(Inst.FuncFancy, inst_data.payload_index);
+            const extra = gir.extraData(Inst.FuncFancy, inst_data.payload_index);
 
             var extra_index: usize = extra.end;
             var ret_ty_ref: Inst.Ref = .none;
             var ret_ty_body: []const Inst.Index = &.{};
 
             if (extra.data.bits.has_cc_body) {
-                extra_index += zir.extra[extra_index] + 1;
+                extra_index += gir.extra[extra_index] + 1;
             } else if (extra.data.bits.has_cc_ref) {
                 extra_index += 1;
             }
             if (extra.data.bits.has_ret_ty_body) {
-                const body_len = zir.extra[extra_index];
+                const body_len = gir.extra[extra_index];
                 extra_index += 1;
-                ret_ty_body = zir.bodySlice(extra_index, body_len);
+                ret_ty_body = gir.bodySlice(extra_index, body_len);
                 extra_index += ret_ty_body.len;
             } else if (extra.data.bits.has_ret_ty_ref) {
-                ret_ty_ref = @fromBackingInt(@intCast(zir.extra[extra_index]));
+                ret_ty_ref = @fromBackingInt(@intCast(gir.extra[extra_index]));
                 extra_index += 1;
             } else {
                 ret_ty_ref = .void_type;
@@ -4896,7 +4896,7 @@ pub fn getFnInfo(zir: Zir, fn_inst: Inst.Index) FnInfo {
             extra_index += @intFromBool(extra.data.bits.has_any_noalias);
             extra_index += @intFromBool(extra.data.bits.has_return_region_deps);
 
-            const body = zir.bodySlice(extra_index, extra.data.body_len);
+            const body = gir.bodySlice(extra_index, extra.data.body_len);
             extra_index += body.len;
             break :blk .{
                 .param_block = extra.data.param_block,
@@ -4909,7 +4909,7 @@ pub fn getFnInfo(zir: Zir, fn_inst: Inst.Index) FnInfo {
         },
         else => unreachable,
     };
-    const param_body = zir.getParamBody(fn_inst);
+    const param_body = gir.getParamBody(fn_inst);
     var total_params_len: u32 = 0;
     for (param_body) |inst| {
         switch (tags[@backingInt(inst)]) {
@@ -4931,10 +4931,10 @@ pub fn getFnInfo(zir: Zir, fn_inst: Inst.Index) FnInfo {
     };
 }
 
-pub fn getDeclaration(zir: Zir, inst: Zir.Inst.Index) Inst.Declaration.Unwrapped {
-    assert(zir.instructions.items(.tag)[@backingInt(inst)] == .declaration);
-    const pl_node = zir.instructions.items(.data)[@backingInt(inst)].declaration;
-    const extra = zir.extraData(Inst.Declaration, pl_node.payload_index);
+pub fn getDeclaration(gir: Gir, inst: Gir.Inst.Index) Inst.Declaration.Unwrapped {
+    assert(gir.instructions.items(.tag)[@backingInt(inst)] == .declaration);
+    const pl_node = gir.instructions.items(.data)[@backingInt(inst)].declaration;
+    const extra = gir.extraData(Inst.Declaration, pl_node.payload_index);
 
     const flags_vals: [2]u32 = .{ extra.data.flags_0, extra.data.flags_1 };
     const flags: Inst.Declaration.Flags = @bitCast(flags_vals);
@@ -4942,43 +4942,43 @@ pub fn getDeclaration(zir: Zir, inst: Zir.Inst.Index) Inst.Declaration.Unwrapped
     var extra_index = extra.end;
 
     const name: NullTerminatedString = if (flags.id.hasName()) name: {
-        const name = zir.extra[extra_index];
+        const name = gir.extra[extra_index];
         extra_index += 1;
         break :name @fromBackingInt(@intCast(name));
     } else .empty;
 
     const lib_name: NullTerminatedString = if (flags.id.hasLibName()) lib_name: {
-        const lib_name = zir.extra[extra_index];
+        const lib_name = gir.extra[extra_index];
         extra_index += 1;
         break :lib_name @fromBackingInt(@intCast(lib_name));
     } else .empty;
 
     const type_body_len: u32 = if (flags.id.hasTypeBody()) len: {
-        const len = zir.extra[extra_index];
+        const len = gir.extra[extra_index];
         extra_index += 1;
         break :len len;
     } else 0;
     const align_body_len: u32, const linksection_body_len: u32, const addrspace_body_len: u32 = lens: {
         if (!flags.id.hasSpecialBodies()) break :lens .{ 0, 0, 0 };
-        const lens = zir.extra[extra_index..][0..3].*;
+        const lens = gir.extra[extra_index..][0..3].*;
         extra_index += 3;
         break :lens lens;
     };
     const value_body_len: u32 = if (flags.id.hasValueBody()) len: {
-        const len = zir.extra[extra_index];
+        const len = gir.extra[extra_index];
         extra_index += 1;
         break :len len;
     } else 0;
 
-    const type_body = zir.bodySlice(extra_index, type_body_len);
+    const type_body = gir.bodySlice(extra_index, type_body_len);
     extra_index += type_body_len;
-    const align_body = zir.bodySlice(extra_index, align_body_len);
+    const align_body = gir.bodySlice(extra_index, align_body_len);
     extra_index += align_body_len;
-    const linksection_body = zir.bodySlice(extra_index, linksection_body_len);
+    const linksection_body = gir.bodySlice(extra_index, linksection_body_len);
     extra_index += linksection_body_len;
-    const addrspace_body = zir.bodySlice(extra_index, addrspace_body_len);
+    const addrspace_body = gir.bodySlice(extra_index, addrspace_body_len);
     extra_index += addrspace_body_len;
-    const value_body = zir.bodySlice(extra_index, value_body_len);
+    const value_body = gir.bodySlice(extra_index, value_body_len);
     extra_index += value_body_len;
 
     return .{
@@ -5002,13 +5002,13 @@ pub fn getDeclaration(zir: Zir, inst: Zir.Inst.Index) Inst.Declaration.Unwrapped
     };
 }
 
-pub fn getAssociatedSrcHash(zir: Zir, inst: Zir.Inst.Index) ?frontend.SrcHash {
-    const tag = zir.instructions.items(.tag);
-    const data = zir.instructions.items(.data);
+pub fn getAssociatedSrcHash(gir: Gir, inst: Gir.Inst.Index) ?frontend.SrcHash {
+    const tag = gir.instructions.items(.tag);
+    const data = gir.instructions.items(.data);
     switch (tag[@backingInt(inst)]) {
         .declaration => {
             const declaration = data[@backingInt(inst)].declaration;
-            const extra = zir.extraData(Inst.Declaration, declaration.payload_index);
+            const extra = gir.extraData(Inst.Declaration, declaration.payload_index);
             return @bitCast([4]u32{
                 extra.data.src_hash_0,
                 extra.data.src_hash_1,
@@ -5018,7 +5018,7 @@ pub fn getAssociatedSrcHash(zir: Zir, inst: Zir.Inst.Index) ?frontend.SrcHash {
         },
         .func, .func_inferred => {
             const pl_node = data[@backingInt(inst)].pl_node;
-            const extra = zir.extraData(Inst.Func, pl_node.payload_index);
+            const extra = gir.extraData(Inst.Func, pl_node.payload_index);
             if (extra.data.body_len == 0) {
                 // Function type or extern fn - no associated hash
                 return null;
@@ -5028,15 +5028,15 @@ pub fn getAssociatedSrcHash(zir: Zir, inst: Zir.Inst.Index) ?frontend.SrcHash {
                 extra.data.body_len +
                 @typeInfo(Inst.Func.SrcLocs).@"struct".field_names.len;
             return @bitCast([4]u32{
-                zir.extra[extra_index + 0],
-                zir.extra[extra_index + 1],
-                zir.extra[extra_index + 2],
-                zir.extra[extra_index + 3],
+                gir.extra[extra_index + 0],
+                gir.extra[extra_index + 1],
+                gir.extra[extra_index + 2],
+                gir.extra[extra_index + 3],
             });
         },
         .func_fancy => {
             const pl_node = data[@backingInt(inst)].pl_node;
-            const extra = zir.extraData(Inst.FuncFancy, pl_node.payload_index);
+            const extra = gir.extraData(Inst.FuncFancy, pl_node.payload_index);
             if (extra.data.body_len == 0) {
                 // Function type or extern fn - no associated hash
                 return null;
@@ -5044,22 +5044,22 @@ pub fn getAssociatedSrcHash(zir: Zir, inst: Zir.Inst.Index) ?frontend.SrcHash {
             const bits = extra.data.bits;
             var extra_index = extra.end;
             if (bits.has_cc_body) {
-                const body_len = zir.extra[extra_index];
+                const body_len = gir.extra[extra_index];
                 extra_index += 1 + body_len;
             } else extra_index += @intFromBool(bits.has_cc_ref);
             if (bits.has_ret_ty_body) {
-                const body_len = zir.extra[extra_index];
+                const body_len = gir.extra[extra_index];
                 extra_index += 1 + body_len;
             } else extra_index += @intFromBool(bits.has_ret_ty_ref);
             extra_index += @intFromBool(bits.has_any_noalias);
             extra_index += @intFromBool(bits.has_return_region_deps);
             extra_index += extra.data.body_len;
-            extra_index += @typeInfo(Zir.Inst.Func.SrcLocs).@"struct".field_names.len;
+            extra_index += @typeInfo(Gir.Inst.Func.SrcLocs).@"struct".field_names.len;
             return @bitCast([4]u32{
-                zir.extra[extra_index + 0],
-                zir.extra[extra_index + 1],
-                zir.extra[extra_index + 2],
-                zir.extra[extra_index + 3],
+                gir.extra[extra_index + 0],
+                gir.extra[extra_index + 1],
+                gir.extra[extra_index + 2],
+                gir.extra[extra_index + 3],
             });
         },
         .extended => {},
@@ -5068,7 +5068,7 @@ pub fn getAssociatedSrcHash(zir: Zir, inst: Zir.Inst.Index) ?frontend.SrcHash {
     const extended = data[@backingInt(inst)].extended;
     switch (extended.opcode) {
         .struct_decl => {
-            const extra = zir.extraData(Inst.StructDecl, extended.operand).data;
+            const extra = gir.extraData(Inst.StructDecl, extended.operand).data;
             return @bitCast([4]u32{
                 extra.fields_hash_0,
                 extra.fields_hash_1,
@@ -5077,7 +5077,7 @@ pub fn getAssociatedSrcHash(zir: Zir, inst: Zir.Inst.Index) ?frontend.SrcHash {
             });
         },
         .union_decl => {
-            const extra = zir.extraData(Inst.UnionDecl, extended.operand).data;
+            const extra = gir.extraData(Inst.UnionDecl, extended.operand).data;
             return @bitCast([4]u32{
                 extra.fields_hash_0,
                 extra.fields_hash_1,
@@ -5086,7 +5086,7 @@ pub fn getAssociatedSrcHash(zir: Zir, inst: Zir.Inst.Index) ?frontend.SrcHash {
             });
         },
         .enum_decl => {
-            const extra = zir.extraData(Inst.EnumDecl, extended.operand).data;
+            const extra = gir.extraData(Inst.EnumDecl, extended.operand).data;
             return @bitCast([4]u32{
                 extra.fields_hash_0,
                 extra.fields_hash_1,
@@ -5098,54 +5098,54 @@ pub fn getAssociatedSrcHash(zir: Zir, inst: Zir.Inst.Index) ?frontend.SrcHash {
     }
 }
 
-pub fn getSwitchBlock(zir: *const Zir, switch_inst: Inst.Index) UnwrappedSwitchBlock {
-    const has_non_err = switch (zir.instructions.items(.tag)[@backingInt(switch_inst)]) {
+pub fn getSwitchBlock(gir: *const Gir, switch_inst: Inst.Index) UnwrappedSwitchBlock {
+    const has_non_err = switch (gir.instructions.items(.tag)[@backingInt(switch_inst)]) {
         .switch_block, .switch_block_ref => false,
         .switch_block_err_union => true,
         else => unreachable,
     };
-    const inst_data = zir.instructions.items(.data)[@backingInt(switch_inst)].pl_node;
-    const extra = zir.extraData(Inst.SwitchBlock, inst_data.payload_index);
+    const inst_data = gir.instructions.items(.data)[@backingInt(switch_inst)].pl_node;
+    const extra = gir.extraData(Inst.SwitchBlock, inst_data.payload_index);
     const bits = extra.data.bits;
     var extra_index = extra.end;
     const multi_cases_len = if (bits.has_multi_cases) len: {
-        const multi_cases_len = zir.extra[extra_index];
+        const multi_cases_len = gir.extra[extra_index];
         extra_index += 1;
         break :len multi_cases_len;
     } else 0;
     const payload_capture_placeholder: Inst.OptionalIndex = if (bits.payload_capture_inst_is_placeholder) inst: {
-        const inst: Inst.Index = @fromBackingInt(@intCast(zir.extra[extra_index]));
+        const inst: Inst.Index = @fromBackingInt(@intCast(gir.extra[extra_index]));
         extra_index += 1;
         break :inst inst.toOptional();
     } else .none;
     const tag_capture_placeholder: Inst.OptionalIndex = if (bits.tag_capture_inst_is_placeholder) inst: {
-        const inst: Inst.Index = @fromBackingInt(@intCast(zir.extra[extra_index]));
+        const inst: Inst.Index = @fromBackingInt(@intCast(gir.extra[extra_index]));
         extra_index += 1;
         break :inst inst.toOptional();
     } else .none;
     const catch_or_if_src_node_offset: Ast.Node.OptionalOffset = if (has_non_err) node_offset: {
-        const node_offset: Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(zir.extra[extra_index]))));
+        const node_offset: Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(gir.extra[extra_index]))));
         extra_index += 1;
         break :node_offset node_offset.toOptional();
     } else .none;
     const non_err_info: Inst.SwitchBlock.ProngInfo.NonErr = if (has_non_err) non_err_info: {
-        const non_err_info: Inst.SwitchBlock.ProngInfo.NonErr = @bitCast(zir.extra[extra_index]);
+        const non_err_info: Inst.SwitchBlock.ProngInfo.NonErr = @bitCast(gir.extra[extra_index]);
         extra_index += 1;
         break :non_err_info non_err_info;
     } else undefined;
     const else_info: Inst.SwitchBlock.ProngInfo.Else = if (bits.has_else) else_info: {
-        const else_info: Inst.SwitchBlock.ProngInfo.Else = @bitCast(zir.extra[extra_index]);
+        const else_info: Inst.SwitchBlock.ProngInfo.Else = @bitCast(gir.extra[extra_index]);
         extra_index += 1;
         break :else_info else_info;
     } else undefined;
     const scalar_cases_len: u32 = bits.scalar_cases_len;
     const prong_infos: []const Inst.SwitchBlock.ProngInfo =
-        @ptrCast(zir.extra[extra_index..][0 .. scalar_cases_len + multi_cases_len]);
+        @ptrCast(gir.extra[extra_index..][0 .. scalar_cases_len + multi_cases_len]);
     extra_index += prong_infos.len;
-    const multi_case_items_lens = zir.extra[extra_index..][0..multi_cases_len];
+    const multi_case_items_lens = gir.extra[extra_index..][0..multi_cases_len];
     extra_index += multi_case_items_lens.len;
     const multi_case_ranges_lens: ?[]const u32 = if (bits.any_ranges) lens: {
-        const multi_case_ranges_lens = zir.extra[extra_index..][0..multi_cases_len];
+        const multi_case_ranges_lens = gir.extra[extra_index..][0..multi_cases_len];
         extra_index += multi_case_ranges_lens.len;
         break :lens multi_case_ranges_lens;
     } else null;
@@ -5157,10 +5157,10 @@ pub fn getSwitchBlock(zir: *const Zir, switch_inst: Inst.Index) UnwrappedSwitchB
         total_items_len += 2 * ranges_len;
     };
     const item_infos: []const Inst.SwitchBlock.ItemInfo =
-        @ptrCast(zir.extra[extra_index..][0..total_items_len]);
+        @ptrCast(gir.extra[extra_index..][0..total_items_len]);
     extra_index += item_infos.len;
     const non_err_case: ?UnwrappedSwitchBlock.Case.NonErr = if (has_non_err) non_err_case: {
-        const body = zir.bodySlice(extra_index, non_err_info.body_len);
+        const body = gir.bodySlice(extra_index, non_err_info.body_len);
         extra_index += body.len;
         break :non_err_case .{
             .body = body,
@@ -5169,7 +5169,7 @@ pub fn getSwitchBlock(zir: *const Zir, switch_inst: Inst.Index) UnwrappedSwitchB
         };
     } else null;
     const else_case: ?UnwrappedSwitchBlock.Case.Else = if (bits.has_else) else_case: {
-        const body = zir.bodySlice(extra_index, else_info.body_len);
+        const body = gir.bodySlice(extra_index, else_info.body_len);
         extra_index += body.len;
         break :else_case .{
             .index = .@"else",
@@ -5333,15 +5333,15 @@ pub const UnwrappedSwitchBlock = struct {
     }
 };
 
-/// When the ZIR update tracking logic must be modified to consider new instructions,
+/// When the GIR update tracking logic must be modified to consider new instructions,
 /// change this constant to trigger compile errors at all relevant locations.
 pub const inst_tracking_version = 0;
 
-/// Asserts that a ZIR instruction is tracked across incremental updates, and
+/// Asserts that a GIR instruction is tracked across incremental updates, and
 /// thus may be given an `InternPool.TrackedInst`.
-pub fn assertTrackable(zir: Zir, inst_idx: Zir.Inst.Index) void {
-    comptime assert(Zir.inst_tracking_version == 0);
-    const inst = zir.instructions.get(@backingInt(inst_idx));
+pub fn assertTrackable(gir: Gir, inst_idx: Gir.Inst.Index) void {
+    comptime assert(Gir.inst_tracking_version == 0);
+    const inst = gir.instructions.get(@backingInt(inst_idx));
     switch (inst.tag) {
         .struct_init,
         .struct_init_ref,
@@ -5349,12 +5349,12 @@ pub fn assertTrackable(zir: Zir, inst_idx: Zir.Inst.Index) void {
         => {}, // tracked in order, as the owner instructions of anonymous struct types
         .func, .func_inferred => {
             // These are tracked if they are actual function declarations rather than prototypes.
-            const extra = zir.extraData(Inst.Func, inst.data.pl_node.payload_index);
+            const extra = gir.extraData(Inst.Func, inst.data.pl_node.payload_index);
             assert(extra.data.body_len != 0);
         },
         .func_fancy => {
             // These are tracked if they are actual function declarations rather than prototypes.
-            const extra = zir.extraData(Inst.FuncFancy, inst.data.pl_node.payload_index);
+            const extra = gir.extraData(Inst.FuncFancy, inst.data.pl_node.payload_index);
             assert(extra.data.body_len != 0);
         },
         .declaration => {}, // tracked by correlating names in the namespace of the parent container
@@ -5374,85 +5374,85 @@ pub fn assertTrackable(zir: Zir, inst_idx: Zir.Inst.Index) void {
     }
 }
 
-pub fn typeDecls(zir: Zir, type_decl: Inst.Index) []const Zir.Inst.Index {
-    const inst = zir.instructions.get(@backingInt(type_decl));
+pub fn typeDecls(gir: Gir, type_decl: Inst.Index) []const Gir.Inst.Index {
+    const inst = gir.instructions.get(@backingInt(type_decl));
     assert(inst.tag == .extended);
     return switch (inst.data.extended.opcode) {
-        .struct_decl => zir.getStructDecl(type_decl).decls,
-        .union_decl => zir.getUnionDecl(type_decl).decls,
-        .enum_decl => zir.getEnumDecl(type_decl).decls,
-        .opaque_decl => zir.getOpaqueDecl(type_decl).decls,
+        .struct_decl => gir.getStructDecl(type_decl).decls,
+        .union_decl => gir.getUnionDecl(type_decl).decls,
+        .enum_decl => gir.getEnumDecl(type_decl).decls,
+        .opaque_decl => gir.getOpaqueDecl(type_decl).decls,
         else => unreachable,
     };
 }
 
-pub fn getStructDecl(zir: *const Zir, struct_decl: Inst.Index) UnwrappedStructDecl {
-    const inst_data = zir.instructions.get(@backingInt(struct_decl));
+pub fn getStructDecl(gir: *const Gir, struct_decl: Inst.Index) UnwrappedStructDecl {
+    const inst_data = gir.instructions.get(@backingInt(struct_decl));
     assert(inst_data.tag == .extended);
     assert(inst_data.data.extended.opcode == .struct_decl);
     const small: Inst.StructDecl.Small = @bitCast(inst_data.data.extended.small);
-    const extra = zir.extraData(Inst.StructDecl, inst_data.data.extended.operand);
+    const extra = gir.extraData(Inst.StructDecl, inst_data.data.extended.operand);
     var extra_index = extra.end;
     const captures_len: u32 = if (small.has_captures_len) blk: {
-        const captures_len = zir.extra[extra_index];
+        const captures_len = gir.extra[extra_index];
         extra_index += 1;
         break :blk captures_len;
     } else 0;
     const decls_len: u32 = if (small.has_decls_len) blk: {
-        const decls_len = zir.extra[extra_index];
+        const decls_len = gir.extra[extra_index];
         extra_index += 1;
         break :blk decls_len;
     } else 0;
     const fields_len: u32 = if (small.has_fields_len) blk: {
-        const fields_len = zir.extra[extra_index];
+        const fields_len = gir.extra[extra_index];
         extra_index += 1;
         break :blk fields_len;
     } else 0;
     const arg_baseline_src_node: Ast.Node.Index = if (small.has_backing_int_type) node: {
         defer extra_index += 1;
-        break :node @fromBackingInt(zir.extra[extra_index]);
+        break :node @fromBackingInt(gir.extra[extra_index]);
     } else extra.data.src_node;
     const fields_baseline_src_node: Ast.Node.Index = if (small.has_fields_len) node: {
         defer extra_index += 1;
-        break :node @fromBackingInt(zir.extra[extra_index]);
+        break :node @fromBackingInt(gir.extra[extra_index]);
     } else extra.data.src_node;
     const backing_int_type_body_len: u32 = if (small.has_backing_int_type) len: {
-        const body_len = zir.extra[extra_index];
+        const body_len = gir.extra[extra_index];
         extra_index += 1;
         break :len body_len;
     } else 0;
-    const captures: []const Inst.Capture = @ptrCast(zir.extra[extra_index..][0..captures_len]);
+    const captures: []const Inst.Capture = @ptrCast(gir.extra[extra_index..][0..captures_len]);
     extra_index += captures_len;
-    const capture_names: []const NullTerminatedString = @ptrCast(zir.extra[extra_index..][0..captures_len]);
+    const capture_names: []const NullTerminatedString = @ptrCast(gir.extra[extra_index..][0..captures_len]);
     extra_index += captures_len;
-    const decls: []const Inst.Index = @ptrCast(zir.extra[extra_index..][0..decls_len]);
+    const decls: []const Inst.Index = @ptrCast(gir.extra[extra_index..][0..decls_len]);
     extra_index += decls_len;
-    const field_names: []const NullTerminatedString = @ptrCast(zir.extra[extra_index..][0..fields_len]);
+    const field_names: []const NullTerminatedString = @ptrCast(gir.extra[extra_index..][0..fields_len]);
     extra_index += fields_len;
-    const field_type_body_lens: []const u32 = @ptrCast(zir.extra[extra_index..][0..fields_len]);
+    const field_type_body_lens: []const u32 = @ptrCast(gir.extra[extra_index..][0..fields_len]);
     extra_index += fields_len;
     const field_align_body_lens: ?[]const u32 = if (small.any_field_aligns) lens: {
-        const lens = zir.extra[extra_index..][0..fields_len];
+        const lens = gir.extra[extra_index..][0..fields_len];
         extra_index += fields_len;
         break :lens @ptrCast(lens);
     } else null;
     const field_default_body_lens: ?[]const u32 = if (small.any_field_defaults) lens: {
-        const lens = zir.extra[extra_index..][0..fields_len];
+        const lens = gir.extra[extra_index..][0..fields_len];
         extra_index += fields_len;
         break :lens @ptrCast(lens);
     } else null;
     const field_comptime_bits: ?[]const u32 = if (small.any_comptime_fields) bits: {
         const bits_len = @divCeil(fields_len, 32);
-        const bits = zir.extra[extra_index..][0..bits_len];
+        const bits = gir.extra[extra_index..][0..bits_len];
         extra_index += bits_len;
         break :bits bits;
     } else null;
-    const backing_int_type_body: ?[]const Zir.Inst.Index = switch (backing_int_type_body_len) {
+    const backing_int_type_body: ?[]const Gir.Inst.Index = switch (backing_int_type_body_len) {
         0 => null,
-        else => |n| zir.bodySlice(extra_index, n),
+        else => |n| gir.bodySlice(extra_index, n),
     };
     extra_index += backing_int_type_body_len;
-    const field_bodies_overlong: []const Inst.Index = @ptrCast(zir.extra[extra_index..]);
+    const field_bodies_overlong: []const Inst.Index = @ptrCast(gir.extra[extra_index..]);
     return .{
         .src_line = extra.data.src_line,
         .src_column = extra.data.src_column,
@@ -5552,67 +5552,67 @@ pub const UnwrappedStructDecl = struct {
     };
 };
 
-pub fn getUnionDecl(zir: *const Zir, union_decl: Inst.Index) UnwrappedUnionDecl {
-    const inst_data = zir.instructions.get(@backingInt(union_decl));
+pub fn getUnionDecl(gir: *const Gir, union_decl: Inst.Index) UnwrappedUnionDecl {
+    const inst_data = gir.instructions.get(@backingInt(union_decl));
     assert(inst_data.tag == .extended);
     assert(inst_data.data.extended.opcode == .union_decl);
     const small: Inst.UnionDecl.Small = @bitCast(inst_data.data.extended.small);
-    const extra = zir.extraData(Inst.UnionDecl, inst_data.data.extended.operand);
+    const extra = gir.extraData(Inst.UnionDecl, inst_data.data.extended.operand);
     var extra_index = extra.end;
     const captures_len: u32 = if (small.has_captures_len) blk: {
-        const captures_len = zir.extra[extra_index];
+        const captures_len = gir.extra[extra_index];
         extra_index += 1;
         break :blk captures_len;
     } else 0;
     const decls_len: u32 = if (small.has_decls_len) blk: {
-        const decls_len = zir.extra[extra_index];
+        const decls_len = gir.extra[extra_index];
         extra_index += 1;
         break :blk decls_len;
     } else 0;
     const fields_len: u32 = if (small.has_fields_len) blk: {
-        const fields_len = zir.extra[extra_index];
+        const fields_len = gir.extra[extra_index];
         extra_index += 1;
         break :blk fields_len;
     } else 0;
     const arg_baseline_src_node: Ast.Node.Index = if (small.kind.hasArgType()) node: {
         defer extra_index += 1;
-        break :node @fromBackingInt(zir.extra[extra_index]);
+        break :node @fromBackingInt(gir.extra[extra_index]);
     } else extra.data.src_node;
     const fields_baseline_src_node: Ast.Node.Index = if (small.has_fields_len) node: {
         defer extra_index += 1;
-        break :node @fromBackingInt(zir.extra[extra_index]);
+        break :node @fromBackingInt(gir.extra[extra_index]);
     } else extra.data.src_node;
     const arg_type_body_len: u32 = if (small.kind.hasArgType()) len: {
-        const body_len = zir.extra[extra_index];
+        const body_len = gir.extra[extra_index];
         extra_index += 1;
         break :len body_len;
     } else 0;
-    const captures: []const Inst.Capture = @ptrCast(zir.extra[extra_index..][0..captures_len]);
+    const captures: []const Inst.Capture = @ptrCast(gir.extra[extra_index..][0..captures_len]);
     extra_index += captures_len;
-    const capture_names: []const NullTerminatedString = @ptrCast(zir.extra[extra_index..][0..captures_len]);
+    const capture_names: []const NullTerminatedString = @ptrCast(gir.extra[extra_index..][0..captures_len]);
     extra_index += captures_len;
-    const decls: []const Inst.Index = @ptrCast(zir.extra[extra_index..][0..decls_len]);
+    const decls: []const Inst.Index = @ptrCast(gir.extra[extra_index..][0..decls_len]);
     extra_index += decls_len;
-    const field_names: []const NullTerminatedString = @ptrCast(zir.extra[extra_index..][0..fields_len]);
+    const field_names: []const NullTerminatedString = @ptrCast(gir.extra[extra_index..][0..fields_len]);
     extra_index += fields_len;
-    const field_type_body_lens: []const u32 = @ptrCast(zir.extra[extra_index..][0..fields_len]);
+    const field_type_body_lens: []const u32 = @ptrCast(gir.extra[extra_index..][0..fields_len]);
     extra_index += fields_len;
     const field_align_body_lens: ?[]const u32 = if (small.any_field_aligns) lens: {
-        const lens = zir.extra[extra_index..][0..fields_len];
+        const lens = gir.extra[extra_index..][0..fields_len];
         extra_index += fields_len;
         break :lens @ptrCast(lens);
     } else null;
     const field_value_body_lens: ?[]const u32 = if (small.any_field_values) lens: {
-        const lens = zir.extra[extra_index..][0..fields_len];
+        const lens = gir.extra[extra_index..][0..fields_len];
         extra_index += fields_len;
         break :lens @ptrCast(lens);
     } else null;
-    const arg_type_body: ?[]const Zir.Inst.Index = switch (arg_type_body_len) {
+    const arg_type_body: ?[]const Gir.Inst.Index = switch (arg_type_body_len) {
         0 => null,
-        else => |n| zir.bodySlice(extra_index, n),
+        else => |n| gir.bodySlice(extra_index, n),
     };
     extra_index += arg_type_body_len;
-    const field_bodies_overlong: []const Inst.Index = @ptrCast(zir.extra[extra_index..]);
+    const field_bodies_overlong: []const Inst.Index = @ptrCast(gir.extra[extra_index..]);
     return .{
         .src_line = extra.data.src_line,
         .src_column = extra.data.src_column,
@@ -5701,60 +5701,60 @@ pub const UnwrappedUnionDecl = struct {
     };
 };
 
-pub fn getEnumDecl(zir: *const Zir, enum_decl: Inst.Index) UnwrappedEnumDecl {
-    const inst_data = zir.instructions.get(@backingInt(enum_decl));
+pub fn getEnumDecl(gir: *const Gir, enum_decl: Inst.Index) UnwrappedEnumDecl {
+    const inst_data = gir.instructions.get(@backingInt(enum_decl));
     assert(inst_data.tag == .extended);
     assert(inst_data.data.extended.opcode == .enum_decl);
     const small: Inst.EnumDecl.Small = @bitCast(inst_data.data.extended.small);
-    const extra = zir.extraData(Inst.EnumDecl, inst_data.data.extended.operand);
+    const extra = gir.extraData(Inst.EnumDecl, inst_data.data.extended.operand);
     var extra_index = extra.end;
     const captures_len: u32 = if (small.has_captures_len) blk: {
-        const captures_len = zir.extra[extra_index];
+        const captures_len = gir.extra[extra_index];
         extra_index += 1;
         break :blk captures_len;
     } else 0;
     const decls_len: u32 = if (small.has_decls_len) blk: {
-        const decls_len = zir.extra[extra_index];
+        const decls_len = gir.extra[extra_index];
         extra_index += 1;
         break :blk decls_len;
     } else 0;
     const fields_len: u32 = if (small.has_fields_len) blk: {
-        const fields_len = zir.extra[extra_index];
+        const fields_len = gir.extra[extra_index];
         extra_index += 1;
         break :blk fields_len;
     } else 0;
     const arg_baseline_src_node: Ast.Node.Index = if (small.has_tag_type) node: {
         defer extra_index += 1;
-        break :node @fromBackingInt(zir.extra[extra_index]);
+        break :node @fromBackingInt(gir.extra[extra_index]);
     } else extra.data.src_node;
     const fields_baseline_src_node: Ast.Node.Index = if (small.has_fields_len) node: {
         defer extra_index += 1;
-        break :node @fromBackingInt(zir.extra[extra_index]);
+        break :node @fromBackingInt(gir.extra[extra_index]);
     } else extra.data.src_node;
     const tag_type_body_len: u32 = if (small.has_tag_type) len: {
-        const body_len = zir.extra[extra_index];
+        const body_len = gir.extra[extra_index];
         extra_index += 1;
         break :len body_len;
     } else 0;
-    const captures: []const Inst.Capture = @ptrCast(zir.extra[extra_index..][0..captures_len]);
+    const captures: []const Inst.Capture = @ptrCast(gir.extra[extra_index..][0..captures_len]);
     extra_index += captures_len;
-    const capture_names: []const NullTerminatedString = @ptrCast(zir.extra[extra_index..][0..captures_len]);
+    const capture_names: []const NullTerminatedString = @ptrCast(gir.extra[extra_index..][0..captures_len]);
     extra_index += captures_len;
-    const decls: []const Inst.Index = @ptrCast(zir.extra[extra_index..][0..decls_len]);
+    const decls: []const Inst.Index = @ptrCast(gir.extra[extra_index..][0..decls_len]);
     extra_index += decls_len;
-    const field_names: []const NullTerminatedString = @ptrCast(zir.extra[extra_index..][0..fields_len]);
+    const field_names: []const NullTerminatedString = @ptrCast(gir.extra[extra_index..][0..fields_len]);
     extra_index += fields_len;
     const field_value_body_lens: ?[]const u32 = if (small.any_field_values) lens: {
-        const lens = zir.extra[extra_index..][0..fields_len];
+        const lens = gir.extra[extra_index..][0..fields_len];
         extra_index += fields_len;
         break :lens @ptrCast(lens);
     } else null;
-    const tag_type_body: ?[]const Zir.Inst.Index = switch (tag_type_body_len) {
+    const tag_type_body: ?[]const Gir.Inst.Index = switch (tag_type_body_len) {
         0 => null,
-        else => |n| zir.bodySlice(extra_index, n),
+        else => |n| gir.bodySlice(extra_index, n),
     };
     extra_index += tag_type_body_len;
-    const field_bodies_overlong: []const Inst.Index = @ptrCast(zir.extra[extra_index..]);
+    const field_bodies_overlong: []const Inst.Index = @ptrCast(gir.extra[extra_index..]);
     return .{
         .src_line = extra.data.src_line,
         .src_column = extra.data.src_column,
@@ -5831,28 +5831,28 @@ pub const UnwrappedEnumDecl = struct {
     };
 };
 
-pub fn getOpaqueDecl(zir: *const Zir, opaque_decl: Inst.Index) UnwrappedOpaqueDecl {
-    const inst_data = zir.instructions.get(@backingInt(opaque_decl));
+pub fn getOpaqueDecl(gir: *const Gir, opaque_decl: Inst.Index) UnwrappedOpaqueDecl {
+    const inst_data = gir.instructions.get(@backingInt(opaque_decl));
     assert(inst_data.tag == .extended);
     assert(inst_data.data.extended.opcode == .opaque_decl);
     const small: Inst.OpaqueDecl.Small = @bitCast(inst_data.data.extended.small);
-    const extra = zir.extraData(Inst.OpaqueDecl, inst_data.data.extended.operand);
+    const extra = gir.extraData(Inst.OpaqueDecl, inst_data.data.extended.operand);
     var extra_index = extra.end;
     const captures_len: u32 = if (small.has_captures_len) blk: {
-        const captures_len = zir.extra[extra_index];
+        const captures_len = gir.extra[extra_index];
         extra_index += 1;
         break :blk captures_len;
     } else 0;
     const decls_len: u32 = if (small.has_decls_len) blk: {
-        const decls_len = zir.extra[extra_index];
+        const decls_len = gir.extra[extra_index];
         extra_index += 1;
         break :blk decls_len;
     } else 0;
-    const captures: []const Inst.Capture = @ptrCast(zir.extra[extra_index..][0..captures_len]);
+    const captures: []const Inst.Capture = @ptrCast(gir.extra[extra_index..][0..captures_len]);
     extra_index += captures_len;
-    const capture_names: []const NullTerminatedString = @ptrCast(zir.extra[extra_index..][0..captures_len]);
+    const capture_names: []const NullTerminatedString = @ptrCast(gir.extra[extra_index..][0..captures_len]);
     extra_index += captures_len;
-    const decls: []const Inst.Index = @ptrCast(zir.extra[extra_index..][0..decls_len]);
+    const decls: []const Inst.Index = @ptrCast(gir.extra[extra_index..][0..decls_len]);
     extra_index += decls_len;
     return .{
         .src_line = extra.data.src_line,

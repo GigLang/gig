@@ -197,8 +197,8 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
 
     const struct_obj = ip.loadStructType(struct_ty.toIntern());
     assert(struct_obj.want_layout);
-    const zir_index = struct_obj.zir_index.resolve(ip) orelse {
-        return sema.failTransitive(.{ .lost_tracking = struct_obj.zir_index });
+    const gir_index = struct_obj.gir_index.resolve(ip) orelse {
+        return sema.failTransitive(.{ .lost_tracking = struct_obj.gir_index });
     };
 
     var block: Block = .{
@@ -209,7 +209,7 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
         .inlining = null,
         .comptime_reason = undefined, // always set before using `block`
         .src_baseline = .{
-            .inst = struct_obj.zir_index,
+            .inst = struct_obj.gir_index,
             .node = .main,
         },
         .type_name_ctx = struct_obj.name,
@@ -241,31 +241,31 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
         // * field types
         // * field aligns
         // It's our job to populate these now.
-        try sema.declareDependency(.{ .src_hash = struct_obj.zir_index });
+        try sema.declareDependency(.{ .src_hash = struct_obj.gir_index });
 
         // Likewise, comptime bits may be set. We clear them all first because it avoids needing
         // "unset bit with AND" logic below (instead we only need the "set bit with OR" case).
         @memset(struct_obj.field_is_comptime_bits.getAll(ip), 0);
 
-        const zir_struct = sema.code.getStructDecl(zir_index);
-        var field_it = zir_struct.iterateFields();
+        const gir_struct = sema.code.getStructDecl(gir_index);
+        var field_it = gir_struct.iterateFields();
         var any_comptime_fields = false;
-        while (field_it.next()) |zir_field| {
+        while (field_it.next()) |gir_field| {
             {
-                const name_slice = sema.code.nullTerminatedString(zir_field.name);
+                const name_slice = sema.code.nullTerminatedString(gir_field.name);
                 const name = try ip.getOrPutString(gpa, io, pt.tid, name_slice, .no_embedded_nulls);
                 assert(ip.addFieldName(struct_obj.field_names, struct_obj.field_name_map, name) == null); // AstGen validated this for us
             }
 
-            if (zir_field.is_comptime) {
-                const bit_bag_index = zir_field.idx / 32;
-                const mask = @as(u32, 1) << @intCast(zir_field.idx % 32);
+            if (gir_field.is_comptime) {
+                const bit_bag_index = gir_field.idx / 32;
+                const mask = @as(u32, 1) << @intCast(gir_field.idx % 32);
                 struct_obj.field_is_comptime_bits.getAll(ip)[bit_bag_index] |= mask;
                 any_comptime_fields = true;
             }
 
             {
-                const field_ty_src = block.src(.{ .container_field_type = zir_field.idx });
+                const field_ty_src = block.src(.{ .container_field_type = gir_field.idx });
                 const field_ty: Type = field_ty: {
                     block.src_baseline.node = .type_decl_fields;
                     defer block.src_baseline.node = .main;
@@ -273,16 +273,16 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
                         .src = field_ty_src,
                         .r = .{ .simple = .struct_field_types },
                     } };
-                    const type_ref = try sema.resolveInlineBody(&block, zir_field.type_body, zir_index);
+                    const type_ref = try sema.resolveInlineBody(&block, gir_field.type_body, gir_index);
                     break :field_ty try sema.analyzeAsType(&block, field_ty_src, .struct_field_types, type_ref);
                 };
-                struct_obj.field_types.get(ip)[zir_field.idx] = field_ty.toIntern();
+                struct_obj.field_types.get(ip)[gir_field.idx] = field_ty.toIntern();
             }
 
             if (struct_obj.field_aligns.len == 0) {
-                assert(zir_field.align_body == null);
+                assert(gir_field.align_body == null);
             } else {
-                const field_align_src = block.src(.{ .container_field_align = zir_field.idx });
+                const field_align_src = block.src(.{ .container_field_align = gir_field.idx });
                 const field_align: Alignment = a: {
                     block.src_baseline.node = .type_decl_fields;
                     defer block.src_baseline.node = .main;
@@ -290,17 +290,17 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
                         .src = field_align_src,
                         .r = .{ .simple = .struct_field_attrs },
                     } };
-                    const align_body = zir_field.align_body orelse break :a .none;
-                    const align_ref = try sema.resolveInlineBody(&block, align_body, zir_index);
+                    const align_body = gir_field.align_body orelse break :a .none;
+                    const align_ref = try sema.resolveInlineBody(&block, align_body, gir_index);
                     break :a try sema.analyzeAsAlign(&block, field_align_src, align_ref);
                 };
-                struct_obj.field_aligns.get(ip)[zir_field.idx] = field_align;
+                struct_obj.field_aligns.get(ip)[gir_field.idx] = field_align;
             }
         }
 
         // We also resolve the default values of any `comptime` fields now. This is not necessary in
         // the case of a reified struct because the the default values were already poulated and
-        // validated by `Sema.zirReifyStruct`.
+        // validated by `Sema.girReifyStruct`.
         if (any_comptime_fields) {
             try resolveStructDefaultsInner(sema, &block, &struct_obj, .comptime_fields);
         }
@@ -560,9 +560,9 @@ fn resolvePackedStructLayout(
             .auto => null,
         };
     } else ty: {
-        const zir_index = struct_obj.zir_index.resolve(ip).?;
-        const zir_struct = sema.code.getStructDecl(zir_index);
-        const backing_int_type_body = zir_struct.backing_int_type_body orelse {
+        const gir_index = struct_obj.gir_index.resolve(ip).?;
+        const gir_struct = sema.code.getStructDecl(gir_index);
+        const backing_int_type_body = gir_struct.backing_int_type_body orelse {
             break :ty null; // inferred backing type
         };
         // Explicitly specified, so evaluate the backing int type expression.
@@ -572,7 +572,7 @@ fn resolvePackedStructLayout(
             .src = backing_int_ty_src,
             .r = .{ .simple = .packed_struct_backing_int_type },
         } };
-        const type_ref = try sema.resolveInlineBody(block, backing_int_type_body, zir_index);
+        const type_ref = try sema.resolveInlineBody(block, backing_int_type_body, gir_index);
         break :ty try sema.analyzeAsType(block, backing_int_ty_src, .packed_struct_backing_int_type, type_ref);
     };
 
@@ -650,12 +650,12 @@ pub fn resolveStructDefaults(sema: *Sema, struct_ty: Type) CompileError!void {
     assert(struct_obj.want_layout);
 
     if (struct_obj.is_reified) {
-        // `Sema.zirReifyStruct` has already populated the default field values *and* (by loading
+        // `Sema.girReifyStruct` has already populated the default field values *and* (by loading
         // the default values from pointers) validated their types, so we have nothing to do.
         return;
     }
 
-    try sema.declareDependency(.{ .src_hash = struct_obj.zir_index });
+    try sema.declareDependency(.{ .src_hash = struct_obj.gir_index });
 
     if (struct_obj.field_defaults.len == 0) {
         // The struct has no default field values, so the slice has been omitted.
@@ -670,7 +670,7 @@ pub fn resolveStructDefaults(sema: *Sema, struct_ty: Type) CompileError!void {
         .inlining = null,
         .comptime_reason = undefined, // always set before using `block`
         .src_baseline = .{
-            .inst = struct_obj.zir_index,
+            .inst = struct_obj.gir_index,
             .node = .main,
         },
         .type_name_ctx = struct_obj.name,
@@ -698,46 +698,46 @@ fn resolveStructDefaultsInner(
     assert(block.src_baseline.node == .main);
 
     // We'll need to map the struct decl instruction to provide result types
-    const zir_index = struct_obj.zir_index.resolve(ip) orelse {
-        return sema.failTransitive(.{ .lost_tracking = struct_obj.zir_index });
+    const gir_index = struct_obj.gir_index.resolve(ip) orelse {
+        return sema.failTransitive(.{ .lost_tracking = struct_obj.gir_index });
     };
-    try sema.inst_map.ensureSpaceForInstructions(gpa, &.{zir_index});
+    try sema.inst_map.ensureSpaceForInstructions(gpa, &.{gir_index});
 
     const field_types = struct_obj.field_types.get(ip);
 
-    const zir_struct = sema.code.getStructDecl(zir_index);
-    var field_it = zir_struct.iterateFields();
-    while (field_it.next()) |zir_field| {
+    const gir_struct = sema.code.getStructDecl(gir_index);
+    var field_it = gir_struct.iterateFields();
+    while (field_it.next()) |gir_field| {
         switch (mode) {
-            .comptime_fields => if (!zir_field.is_comptime) continue,
-            .normal_fields => if (zir_field.is_comptime) continue,
+            .comptime_fields => if (!gir_field.is_comptime) continue,
+            .normal_fields => if (gir_field.is_comptime) continue,
         }
 
-        const default_val_src = block.src(.{ .container_field_value = zir_field.idx });
+        const default_val_src = block.src(.{ .container_field_value = gir_field.idx });
         block.src_baseline.node = .type_decl_fields;
         defer block.src_baseline.node = .main;
         block.comptime_reason = .{ .reason = .{
             .src = default_val_src,
             .r = .{ .simple = .struct_field_default_value },
         } };
-        const default_body = zir_field.default_body orelse {
-            struct_obj.field_defaults.get(ip)[zir_field.idx] = .none;
+        const default_body = gir_field.default_body orelse {
+            struct_obj.field_defaults.get(ip)[gir_field.idx] = .none;
             continue;
         };
-        const field_ty: Type = .fromInterned(field_types[zir_field.idx]);
+        const field_ty: Type = .fromInterned(field_types[gir_field.idx]);
         const uncoerced = ref: {
             // Provide the result type
-            sema.inst_map.putAssumeCapacity(zir_index, .fromIntern(field_ty.toIntern()));
-            defer assert(sema.inst_map.remove(zir_index));
-            break :ref try sema.resolveInlineBody(block, default_body, zir_index);
+            sema.inst_map.putAssumeCapacity(gir_index, .fromIntern(field_ty.toIntern()));
+            defer assert(sema.inst_map.remove(gir_index));
+            break :ref try sema.resolveInlineBody(block, default_body, gir_index);
         };
         const coerced = try sema.coerce(block, field_ty, uncoerced, default_val_src);
         const default_val = try sema.resolveConstValue(block, default_val_src, coerced, null);
         if (default_val.canMutateComptimeVarState(zcu)) {
-            const field_name = struct_obj.field_names.get(ip)[zir_field.idx];
+            const field_name = struct_obj.field_names.get(ip)[gir_field.idx];
             return sema.failWithContainsReferenceToComptimeVar(block, default_val_src, field_name, "field default value", default_val);
         }
-        struct_obj.field_defaults.get(ip)[zir_field.idx] = default_val.toIntern();
+        struct_obj.field_defaults.get(ip)[gir_field.idx] = default_val.toIntern();
     }
 }
 
@@ -759,8 +759,8 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
 
     const union_obj = ip.loadUnionType(union_ty.toIntern());
     assert(union_obj.want_layout);
-    const zir_index = union_obj.zir_index.resolve(ip) orelse {
-        return sema.failTransitive(.{ .lost_tracking = union_obj.zir_index });
+    const gir_index = union_obj.gir_index.resolve(ip) orelse {
+        return sema.failTransitive(.{ .lost_tracking = union_obj.gir_index });
     };
 
     var block: Block = .{
@@ -771,7 +771,7 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
         .inlining = null,
         .comptime_reason = undefined, // always set before using `block`
         .src_baseline = .{
-            .inst = union_obj.zir_index,
+            .inst = union_obj.gir_index,
             .node = .main,
         },
         .type_name_ctx = union_obj.name,
@@ -786,9 +786,9 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
             const tag_ty: Type = switch (union_obj.is_reified) {
                 true => .fromInterned(union_obj.enum_tag_type),
                 false => tag_ty: {
-                    const zir_union = sema.code.getUnionDecl(zir_index);
-                    assert(zir_union.kind == .tagged_explicit); // `Zcu.mapOldZirToNew` guarantees that the ZIR mapping preserves `kind`
-                    const tag_type_body = zir_union.arg_type_body.?;
+                    const gir_union = sema.code.getUnionDecl(gir_index);
+                    assert(gir_union.kind == .tagged_explicit); // `Zcu.mapOldGirToNew` guarantees that the GIR mapping preserves `kind`
+                    const tag_type_body = gir_union.arg_type_body.?;
                     const tag_type_src = block.src(.container_arg);
                     block.src_baseline.node = .type_decl_fields;
                     defer block.src_baseline.node = .main;
@@ -796,7 +796,7 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
                         .src = tag_type_src,
                         .r = .{ .simple = .union_enum_tag_type },
                     } };
-                    const type_ref = try sema.resolveInlineBody(&block, tag_type_body, zir_index);
+                    const type_ref = try sema.resolveInlineBody(&block, tag_type_body, gir_index);
                     break :tag_ty try sema.analyzeAsType(&block, tag_type_src, .union_enum_tag_type, type_ref);
                 },
             };
@@ -815,7 +815,7 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
             // The int tag for this enum is usually inferred---the exception is `union(enum(T))`.
             .int_tag_mode = switch (union_obj.is_reified) {
                 true => .auto,
-                false => switch (sema.code.getUnionDecl(zir_index).kind) {
+                false => switch (sema.code.getUnionDecl(gir_index).kind) {
                     .tagged_enum_explicit => .explicit,
                     else => .auto,
                 },
@@ -871,23 +871,23 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
             // ...but if they don't, reporting a nice error is a little more involved. If some field
             // is present in the enum but not the union, or vice versa, we will report that instead
             // of a generic "field order mismatch" error. Of course, this error is impossible for a
-            // generated tag type, because we populated that from the union ZIR!
+            // generated tag type, because we populated that from the union GIR!
             assert(enum_obj.owner_union != union_ty.toIntern());
             return failUnionFieldMismatch(sema, &block, union_field_names, enum_tag_ty, &enum_obj);
         }
     } else {
         // Declared unions do not have field types or aligns populated yet.
         // We also need to check the field names match the backing enum.
-        try sema.declareDependency(.{ .src_hash = union_obj.zir_index });
-        const zir_union = sema.code.getUnionDecl(zir_index);
+        try sema.declareDependency(.{ .src_hash = union_obj.gir_index });
+        const gir_union = sema.code.getUnionDecl(gir_index);
 
         // We'll first check the field names against the backing enum, and only analyze the types
         // once we know the fields match one-to-one.
         match_fields: {
             // We can efficiently *check* if the fields match...
-            if (zir_union.field_names.len == enum_obj.field_names.len) {
-                for (zir_union.field_names, enum_obj.field_names.get(ip)) |union_field_name_zir, enum_field_name| {
-                    const union_field_name_slice = sema.code.nullTerminatedString(union_field_name_zir);
+            if (gir_union.field_names.len == enum_obj.field_names.len) {
+                for (gir_union.field_names, enum_obj.field_names.get(ip)) |union_field_name_gir, enum_field_name| {
+                    const union_field_name_slice = sema.code.nullTerminatedString(union_field_name_gir);
                     if (!std.mem.eql(u8, union_field_name_slice, enum_field_name.toSlice(ip))) break;
                 } else {
                     break :match_fields;
@@ -896,19 +896,19 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
             // ...but if they don't, reporting a nice error is a little more involved. If some field
             // is present in the enum but not the union, or vice versa, we will report that instead
             // of a generic "field order mismatch" error. Of course, this error is impossible for a
-            // generated tag type, because we populated that from the union ZIR!
+            // generated tag type, because we populated that from the union GIR!
             assert(enum_obj.owner_union != union_ty.toIntern());
-            const union_field_names = try sema.arena.alloc(InternPool.NullTerminatedString, zir_union.field_names.len);
-            for (zir_union.field_names, union_field_names) |name_zir, *name| {
-                name.* = try ip.getOrPutString(gpa, io, pt.tid, sema.code.nullTerminatedString(name_zir), .no_embedded_nulls);
+            const union_field_names = try sema.arena.alloc(InternPool.NullTerminatedString, gir_union.field_names.len);
+            for (gir_union.field_names, union_field_names) |name_gir, *name| {
+                name.* = try ip.getOrPutString(gpa, io, pt.tid, sema.code.nullTerminatedString(name_gir), .no_embedded_nulls);
             }
             return failUnionFieldMismatch(sema, &block, union_field_names, enum_tag_ty, &enum_obj);
         }
 
         // Field names okay; populate types and aligns.
-        var field_it = zir_union.iterateFields();
-        while (field_it.next()) |zir_field| {
-            const field_ty_src = block.src(.{ .container_field_type = zir_field.idx });
+        var field_it = gir_union.iterateFields();
+        while (field_it.next()) |gir_field| {
+            const field_ty_src = block.src(.{ .container_field_type = gir_field.idx });
             const field_ty: Type = field_ty: {
                 block.src_baseline.node = .type_decl_fields;
                 defer block.src_baseline.node = .main;
@@ -916,13 +916,13 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
                     .src = field_ty_src,
                     .r = .{ .simple = .union_field_types },
                 } };
-                const type_body = zir_field.type_body orelse break :field_ty .void;
-                const type_ref = try sema.resolveInlineBody(&block, type_body, zir_index);
+                const type_body = gir_field.type_body orelse break :field_ty .void;
+                const type_ref = try sema.resolveInlineBody(&block, type_body, gir_index);
                 break :field_ty try sema.analyzeAsType(&block, field_ty_src, .union_field_types, type_ref);
             };
-            union_obj.field_types.get(ip)[zir_field.idx] = field_ty.toIntern();
+            union_obj.field_types.get(ip)[gir_field.idx] = field_ty.toIntern();
 
-            const field_align_src = block.src(.{ .container_field_align = zir_field.idx });
+            const field_align_src = block.src(.{ .container_field_align = gir_field.idx });
             const explicit_field_align: Alignment = a: {
                 block.src_baseline.node = .type_decl_fields;
                 defer block.src_baseline.node = .main;
@@ -930,12 +930,12 @@ pub fn resolveUnionLayout(sema: *Sema, union_ty: Type) CompileError!void {
                     .src = field_align_src,
                     .r = .{ .simple = .union_field_attrs },
                 } };
-                const align_body = zir_field.align_body orelse break :a .none;
-                const align_ref = try sema.resolveInlineBody(&block, align_body, zir_index);
+                const align_body = gir_field.align_body orelse break :a .none;
+                const align_ref = try sema.resolveInlineBody(&block, align_body, gir_index);
                 break :a try sema.analyzeAsAlign(&block, field_align_src, align_ref);
             };
             if (union_obj.field_aligns.len != 0) {
-                union_obj.field_aligns.get(ip)[zir_field.idx] = explicit_field_align;
+                union_obj.field_aligns.get(ip)[gir_field.idx] = explicit_field_align;
             } else {
                 assert(explicit_field_align == .none);
             }
@@ -1184,9 +1184,9 @@ fn resolvePackedUnionLayout(
             .auto => break :ty null,
         }
     } else ty: {
-        const zir_index = union_obj.zir_index.resolve(ip).?;
-        const zir_union = sema.code.getUnionDecl(zir_index);
-        const backing_int_type_body = zir_union.arg_type_body orelse {
+        const gir_index = union_obj.gir_index.resolve(ip).?;
+        const gir_union = sema.code.getUnionDecl(gir_index);
+        const backing_int_type_body = gir_union.arg_type_body orelse {
             break :ty null; // inferred backing type
         };
         // Explicitly specified, so evaluate the backing int type expression.
@@ -1196,7 +1196,7 @@ fn resolvePackedUnionLayout(
             .src = backing_int_ty_src,
             .r = .{ .simple = .packed_union_backing_int_type },
         } };
-        const type_ref = try sema.resolveInlineBody(block, backing_int_type_body, zir_index);
+        const type_ref = try sema.resolveInlineBody(block, backing_int_type_body, gir_index);
         break :ty try sema.analyzeAsType(block, backing_int_ty_src, .packed_union_backing_int_type, type_ref);
     };
 
@@ -1285,8 +1285,8 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
         break :un ip.loadUnionType(enum_obj.owner_union);
     };
 
-    const tracked_inst = enum_obj.zir_index.unwrap() orelse maybe_parent_union_obj.?.zir_index;
-    const zir_index = tracked_inst.resolve(ip) orelse {
+    const tracked_inst = enum_obj.gir_index.unwrap() orelse maybe_parent_union_obj.?.gir_index;
+    const gir_index = tracked_inst.resolve(ip) orelse {
         return sema.failTransitive(.{ .lost_tracking = tracked_inst });
     };
 
@@ -1330,10 +1330,10 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
         } else {
             // Generated tag enums for declared unions do not yet have field names populated. It is
             // our job to populate them now.
-            try sema.declareDependency(.{ .src_hash = union_obj.zir_index });
-            const zir_union = sema.code.getUnionDecl(zir_index);
-            for (zir_union.field_names) |zir_field_name| {
-                const name_slice = sema.code.nullTerminatedString(zir_field_name);
+            try sema.declareDependency(.{ .src_hash = union_obj.gir_index });
+            const gir_union = sema.code.getUnionDecl(gir_index);
+            for (gir_union.field_names) |gir_field_name| {
+                const name_slice = sema.code.nullTerminatedString(gir_field_name);
                 const name = try ip.getOrPutString(gpa, io, pt.tid, name_slice, .no_embedded_nulls);
                 assert(ip.addFieldName(enum_obj.field_names, enum_obj.field_name_map, name) == null); // AstGen validated this for us
             }
@@ -1355,10 +1355,10 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
             }
         } else {
             // Declared enums do not yet have field names populated. It is our job to populate them now.
-            try sema.declareDependency(.{ .src_hash = enum_obj.zir_index.unwrap().? });
-            const zir_enum = sema.code.getEnumDecl(zir_index);
-            for (zir_enum.field_names) |zir_field_name| {
-                const name_slice = sema.code.nullTerminatedString(zir_field_name);
+            try sema.declareDependency(.{ .src_hash = enum_obj.gir_index.unwrap().? });
+            const gir_enum = sema.code.getEnumDecl(gir_index);
+            for (gir_enum.field_names) |gir_field_name| {
+                const name_slice = sema.code.nullTerminatedString(gir_field_name);
                 const name = try ip.getOrPutString(gpa, io, pt.tid, name_slice, .no_embedded_nulls);
                 assert(ip.addFieldName(enum_obj.field_names, enum_obj.field_name_map, name) == null); // AstGen validated this for us
             }
@@ -1378,12 +1378,12 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
             // Reification has no equivalent of 'union(enum(T))'.
             break :ty null;
         }
-        const zir_union = sema.code.getUnionDecl(zir_index);
-        if (zir_union.kind != .tagged_enum_explicit) {
+        const gir_union = sema.code.getUnionDecl(gir_index);
+        if (gir_union.kind != .tagged_enum_explicit) {
             break :ty null; // int tag type will be inferred
         }
         // Explicitly specified, so evaluate the int tag type expression.
-        const tag_type_body = zir_union.arg_type_body.?;
+        const tag_type_body = gir_union.arg_type_body.?;
         const tag_type_src = block.src(.container_arg);
         block.src_baseline.node = .type_decl_arg;
         defer block.src_baseline.node = .main;
@@ -1391,11 +1391,11 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
             .src = tag_type_src,
             .r = .{ .simple = .enum_int_tag_type },
         } };
-        const type_ref = try sema.resolveInlineBody(&block, tag_type_body, zir_index);
+        const type_ref = try sema.resolveInlineBody(&block, tag_type_body, gir_index);
         break :ty try sema.analyzeAsType(&block, tag_type_src, .enum_int_tag_type, type_ref);
     } else ty: {
-        const zir_enum = sema.code.getEnumDecl(zir_index);
-        const tag_type_body = zir_enum.tag_type_body orelse {
+        const gir_enum = sema.code.getEnumDecl(gir_index);
+        const tag_type_body = gir_enum.tag_type_body orelse {
             break :ty null; // int tag type will be inferred
         };
         // Explicitly specified, so evaluate the int tag type expression.
@@ -1406,7 +1406,7 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
             .src = tag_type_src,
             .r = .{ .simple = .enum_int_tag_type },
         } };
-        const type_ref = try sema.resolveInlineBody(&block, tag_type_body, zir_index);
+        const type_ref = try sema.resolveInlineBody(&block, tag_type_body, gir_index);
         break :ty try sema.analyzeAsType(&block, tag_type_src, .enum_int_tag_type, type_ref);
     };
     const empty_exhaustive = enum_obj.field_names.len == 0 and !enum_obj.nonexhaustive;
@@ -1457,60 +1457,60 @@ pub fn resolveEnumLayout(sema: *Sema, enum_ty: Type) CompileError!void {
     field_value_map.get(ip).clearRetainingCapacity();
 
     // Map the enum (or union) decl instruction to provide the tag type as the result type
-    try sema.inst_map.ensureSpaceForInstructions(gpa, &.{zir_index});
-    sema.inst_map.putAssumeCapacity(zir_index, .fromIntern(int_tag_ty.toIntern()));
-    defer assert(sema.inst_map.remove(zir_index));
+    try sema.inst_map.ensureSpaceForInstructions(gpa, &.{gir_index});
+    sema.inst_map.putAssumeCapacity(gir_index, .fromIntern(int_tag_ty.toIntern()));
+    defer assert(sema.inst_map.remove(gir_index));
 
     // First, populate any explicitly provided values. This is the part that actually depends on
-    // the ZIR, and hence depends on whether this is a declared or generated enum. If any explicit
+    // the GIR, and hence depends on whether this is a declared or generated enum. If any explicit
     // value is straight-up invalid, we'll emit an error here.
     if (maybe_parent_union_obj) |union_obj| {
         if (union_obj.is_reified) {
             // Generated tag type for reified union; values already populated.
         } else {
             // Generated tag type for declared union; evaluate the expressions given in the union declaration.
-            const zir_union = sema.code.getUnionDecl(zir_index);
-            var field_it = zir_union.iterateFields();
-            while (field_it.next()) |zir_field| {
-                const field_val_src = block.src(.{ .container_field_value = zir_field.idx });
+            const gir_union = sema.code.getUnionDecl(gir_index);
+            var field_it = gir_union.iterateFields();
+            while (field_it.next()) |gir_field| {
+                const field_val_src = block.src(.{ .container_field_value = gir_field.idx });
                 block.src_baseline.node = .type_decl_fields;
                 defer block.src_baseline.node = .main;
                 block.comptime_reason = .{ .reason = .{
                     .src = field_val_src,
                     .r = .{ .simple = .enum_field_values },
                 } };
-                const value_body = zir_field.value_body orelse {
-                    enum_obj.field_values.get(ip)[zir_field.idx] = .none;
+                const value_body = gir_field.value_body orelse {
+                    enum_obj.field_values.get(ip)[gir_field.idx] = .none;
                     continue;
                 };
-                const uncoerced = try sema.resolveInlineBody(&block, value_body, zir_index);
+                const uncoerced = try sema.resolveInlineBody(&block, value_body, gir_index);
                 const coerced = try sema.coerce(&block, int_tag_ty, uncoerced, field_val_src);
                 const val = try sema.resolveConstDefinedValue(&block, field_val_src, coerced, null);
-                enum_obj.field_values.get(ip)[zir_field.idx] = val.toIntern();
+                enum_obj.field_values.get(ip)[gir_field.idx] = val.toIntern();
             }
         }
     } else if (enum_obj.is_reified) {
         // Reified enum; values already populated.
     } else {
         // Declared enum; evaluate the expressions given in the enum declaration.
-        const zir_enum = sema.code.getEnumDecl(zir_index);
-        var field_it = zir_enum.iterateFields();
-        while (field_it.next()) |zir_field| {
-            const field_val_src = block.src(.{ .container_field_value = zir_field.idx });
+        const gir_enum = sema.code.getEnumDecl(gir_index);
+        var field_it = gir_enum.iterateFields();
+        while (field_it.next()) |gir_field| {
+            const field_val_src = block.src(.{ .container_field_value = gir_field.idx });
             block.src_baseline.node = .type_decl_fields;
             defer block.src_baseline.node = .main;
             block.comptime_reason = .{ .reason = .{
                 .src = field_val_src,
                 .r = .{ .simple = .enum_field_values },
             } };
-            const value_body = zir_field.value_body orelse {
-                enum_obj.field_values.get(ip)[zir_field.idx] = .none;
+            const value_body = gir_field.value_body orelse {
+                enum_obj.field_values.get(ip)[gir_field.idx] = .none;
                 continue;
             };
-            const uncoerced = try sema.resolveInlineBody(&block, value_body, zir_index);
+            const uncoerced = try sema.resolveInlineBody(&block, value_body, gir_index);
             const coerced = try sema.coerce(&block, int_tag_ty, uncoerced, field_val_src);
             const val = try sema.resolveConstDefinedValue(&block, field_val_src, coerced, null);
-            enum_obj.field_values.get(ip)[zir_field.idx] = val.toIntern();
+            enum_obj.field_values.get(ip)[gir_field.idx] = val.toIntern();
         }
     }
 

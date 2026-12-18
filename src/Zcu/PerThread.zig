@@ -12,7 +12,7 @@ const BigIntMutable = std.math.big.int.Mutable;
 const Cache = std.Build.Cache;
 const log = std.log.scoped(.zcu);
 const mem = std.mem;
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 const Zoir = frontend.Zoir;
 const ZonGen = frontend.ZonGen;
 const Io = std.Io;
@@ -154,8 +154,8 @@ pub fn update(
         const tracy_trace = traceNamed(@src(), "astgen");
         defer tracy_trace.end();
 
-        const zir_prog_node = main_progress_node.start("AST Lowering", 0);
-        defer zir_prog_node.end();
+        const gir_prog_node = main_progress_node.start("AST Lowering", 0);
+        defer gir_prog_node.end();
 
         var timer = comp.startTimer();
         defer if (timer.finish(io)) |ns| {
@@ -198,7 +198,7 @@ pub fn update(
         // Now that we're not going to touch `zcu.import_table` again, we can spawn `workerUpdateFile` jobs.
         for (astgen_work_items.items(.file_index), astgen_work_items.items(.file)) |file_index, file| {
             astgen_group.async(io, workerUpdateFile, .{
-                comp, file, file_index, zir_prog_node, &astgen_group,
+                comp, file, file_index, gir_prog_node, &astgen_group,
             });
         }
 
@@ -264,7 +264,7 @@ pub fn update(
         zcu.failed_imports.items.len > 0 or
         comp.alloc_failure_occurred)
     {
-        // We give up right now! No updating of ZIR refs, no nothing. The idea is that this prevents
+        // We give up right now! No updating of GIR refs, no nothing. The idea is that this prevents
         // us from invalidating lots of incremental dependencies due to files with e.g. parse errors.
         // However, this means our analysis data is invalid, so we want to omit all analysis errors.
         zcu.skip_analysis_this_update = true;
@@ -274,9 +274,9 @@ pub fn update(
     try comp.link_queue.enqueueZcu(comp, pt.tid, .files_ready);
 
     if (comp.config.incremental) {
-        const update_zir_refs_node = main_progress_node.start("Update ZIR References", 0);
-        defer update_zir_refs_node.end();
-        try pt.updateZirRefs();
+        const update_gir_refs_node = main_progress_node.start("Update GIR References", 0);
+        defer update_gir_refs_node.end();
+        try pt.updateGirRefs();
     }
 
     try zcu.flushRetryableFailures();
@@ -393,18 +393,18 @@ fn workerUpdateFile(
     // Discover all imports in the file. Imports of modules we ignore for now since we don't
     // know which module we're in, but imports of file paths might need us to queue up other
     // AstGen jobs.
-    const zir = &file.zir.?;
-    const imports_index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
+    const gir = &file.gir.?;
+    const imports_index = gir.extra[@backingInt(Gir.ExtraIndex.imports)];
     if (imports_index != 0) {
-        const extra = zir.extraData(Zir.Inst.Imports, imports_index);
+        const extra = gir.extraData(Gir.Inst.Imports, imports_index);
         var import_i: u32 = 0;
         var extra_index = extra.end;
 
         while (import_i < extra.data.imports_len) : (import_i += 1) {
-            const item = zir.extraData(Zir.Inst.Imports.Item, extra_index);
+            const item = gir.extraData(Gir.Inst.Imports.Item, extra_index);
             extra_index = item.end;
 
-            const import_path = zir.nullTerminatedString(item.data.name);
+            const import_path = gir.nullTerminatedString(item.data.name);
 
             if (active.pt.discoverImport(file.path, import_path)) |res| switch (res) {
                 .module, .existing_file => {},
@@ -457,7 +457,7 @@ fn detectEmbedFileUpdate(comp: *Compilation, tid: Zcu.PerThread.Id, ef_index: Zc
     try zcu.markDependeeOutdated(.not_marked_po, .{ .embed_file = ef_index });
 }
 
-/// Ensures that `file` has up-to-date ZIR. If not, loads the ZIR cache or runs
+/// Ensures that `file` has up-to-date GIR. If not, loads the GIR cache or runs
 /// AstGen as needed. Also updates `file.status`. Does not assume that `file.mod`
 /// is populated. Returns success even if the file has AstGen errors.
 pub fn updateFile(
@@ -491,25 +491,25 @@ pub fn updateFile(
 
     const hex_digest: Cache.HexDigest = d: {
         var h: Cache.HashHelper = .{};
-        // Include Gig ZIR magic and compiler version so legacy Zig ZIR caches are never loaded.
-        h.addBytes("gig-zir-v3");
-        // Cached ZIR is only valid for the exact instruction set that produced it: adding or removing a
-        // ZIR opcode renumbers the ones after it, so the sizes of the opcode enums are part of the key.
-        h.add(@as(u32, @typeInfo(Zir.Inst.Tag).@"enum".field_names.len));
-        h.add(@as(u32, @typeInfo(Zir.Inst.Extended).@"enum".field_names.len));
+        // Include Gig GIR magic and compiler version so legacy Zig ZIR caches are never loaded.
+        h.addBytes("gig-gir-v1");
+        // Cached GIR is only valid for the exact instruction set that produced it: adding or removing a
+        // GIR opcode renumbers the ones after it, so the sizes of the opcode enums are part of the key.
+        h.add(@as(u32, @typeInfo(Gir.Inst.Tag).@"enum".field_names.len));
+        h.add(@as(u32, @typeInfo(Gir.Inst.Extended).@"enum".field_names.len));
         file.path.addToHasher(&h.hasher);
         h.addBytes(build_options.version);
         h.add(builtin.zig_backend);
         break :d h.final();
     };
 
-    const cache_directory = if (want_local_cache) zcu.local_zir_cache else zcu.global_zir_cache;
-    const zir_dir = cache_directory.handle;
+    const cache_directory = if (want_local_cache) zcu.local_gir_cache else zcu.global_gir_cache;
+    const gir_dir = cache_directory.handle;
 
     // Determine whether we need to reload the file from disk and redo parsing and AstGen.
     var lock: Io.File.Lock = switch (file.status) {
         .never_loaded, .retryable_failure => lock: {
-            // First, load the cached ZIR code, if any.
+            // First, load the cached GIR code, if any.
             log.debug("AstGen checking cache: {f} (local={}, digest={s})", .{
                 file.path.fmt(comp), want_local_cache, &hex_digest,
             });
@@ -536,22 +536,22 @@ pub fn updateFile(
     // The old compile error, if any, is no longer relevant.
     pt.lockAndClearFileCompileError(file_index, file);
 
-    // If `zir` is not null, and `prev_zir` is null, then `TrackedInst`s are associated with `zir`.
+    // If `gir` is not null, and `prev_gir` is null, then `TrackedInst`s are associated with `gir`.
     // We need to keep it around!
-    // As an optimization, also check `loweringFailed`; if true, but `prev_zir == null`, then this
-    // file has never passed AstGen, so we actually need not cache the old ZIR.
-    if (file.zir != null and file.prev_zir == null and !file.zir.?.loweringFailed()) {
-        assert(file.prev_zir == null);
-        const prev_zir_ptr = try gpa.create(Zir);
-        file.prev_zir = prev_zir_ptr;
-        prev_zir_ptr.* = file.zir.?;
-        file.zir = null;
+    // As an optimization, also check `loweringFailed`; if true, but `prev_gir == null`, then this
+    // file has never passed AstGen, so we actually need not cache the old GIR.
+    if (file.gir != null and file.prev_gir == null and !file.gir.?.loweringFailed()) {
+        assert(file.prev_gir == null);
+        const prev_gir_ptr = try gpa.create(Gir);
+        file.prev_gir = prev_gir_ptr;
+        prev_gir_ptr.* = file.gir.?;
+        file.gir = null;
     }
 
     // If ZOIR is changing, then we need to invalidate dependencies on it
     if (file.zoir != null) file.zoir_invalidated = true;
 
-    // We're going to re-load everything, so unload source, AST, ZIR, ZOIR.
+    // We're going to re-load everything, so unload source, AST, GIR, ZOIR.
     file.unload(gpa);
 
     // We ask for a lock in order to coordinate with other zig processes.
@@ -559,7 +559,7 @@ pub fn updateFile(
     // version. Likewise if we're working on AstGen and another process asks for
     // the cached file, they'll get it.
     const cache_file = while (true) {
-        break zir_dir.createFile(io, &hex_digest, .{
+        break gir_dir.createFile(io, &hex_digest, .{
             .read = true,
             .truncate = false,
             .lock = lock,
@@ -585,7 +585,7 @@ pub fn updateFile(
                         cache_directory,
                     });
                 }
-                break zir_dir.createFile(io, &hex_digest, .{
+                break gir_dir.createFile(io, &hex_digest, .{
                     .read = true,
                     .truncate = false,
                     .lock = lock,
@@ -611,7 +611,7 @@ pub fn updateFile(
 
     const need_update = while (true) {
         const result = switch (file.getMode()) {
-            inline else => |mode| try loadZirZoirCache(zcu, cache_file, stat, file, mode),
+            inline else => |mode| try loadGirZoirCache(zcu, cache_file, stat, file, mode),
         };
         switch (result) {
             .success => if (!ignore_hit) {
@@ -619,7 +619,7 @@ pub fn updateFile(
                 break false;
             },
             .invalid => {},
-            .truncated => log.warn("unexpected EOF reading cached ZIR for {f}", .{file.path.fmt(comp)}),
+            .truncated => log.warn("unexpected EOF reading cached GIR for {f}", .{file.path.fmt(comp)}),
             .stale => log.debug("AstGen cache stale: {f}", .{file.path.fmt(comp)}),
         }
 
@@ -650,7 +650,7 @@ pub fn updateFile(
         file.source = source;
 
         var timer = comp.startTimer();
-        // Any potential AST errors are converted to ZIR errors when we run AstGen/ZonGen.
+        // Any potential AST errors are converted to GIR errors when we run AstGen/ZonGen.
         file.tree = try Ast.parse(gpa, source, .{ .mode = file.getMode() });
         if (timer.finish(io)) |ns_parse| {
             comp.mutex.lockUncancelable(io);
@@ -661,10 +661,10 @@ pub fn updateFile(
         timer = comp.startTimer();
         switch (file.getMode()) {
             .zig => {
-                file.zir = try AstGen.generate(gpa, file.tree.?);
-                Zcu.saveZirCache(gpa, &cache_file_writer, stat, &file.zir.?) catch |err| switch (err) {
+                file.gir = try AstGen.generate(gpa, file.tree.?);
+                Zcu.saveGirCache(gpa, &cache_file_writer, stat, &file.gir.?) catch |err| switch (err) {
                     error.OutOfMemory => |e| return e,
-                    else => log.warn("unable to write cached ZIR code for {f} to {f}{s}: {t}", .{
+                    else => log.warn("unable to write cached GIR code for {f} to {f}{s}: {t}", .{
                         file.path.fmt(comp), cache_directory, &hex_digest, err,
                     }),
                 };
@@ -699,18 +699,18 @@ pub fn updateFile(
         .mtime = stat.mtime,
     };
 
-    // Now, `zir` or `zoir` is definitely populated and up-to-date.
+    // Now, `gir` or `zoir` is definitely populated and up-to-date.
     // Mark file successes/failures as needed.
 
     switch (file.getMode()) {
         .zig => {
-            const zir = &file.zir.?;
-            if (zir.hasCompileErrors()) {
+            const gir = &file.gir.?;
+            if (gir.hasCompileErrors()) {
                 comp.mutex.lockUncancelable(io);
                 defer comp.mutex.unlock(io);
                 try zcu.failed_files.putNoClobber(gpa, file_index, null);
             }
-            if (zir.loweringFailed()) {
+            if (gir.loweringFailed()) {
                 file.status = .astgen_failure;
             } else {
                 file.status = .success;
@@ -735,7 +735,7 @@ pub fn updateFile(
     }
 }
 
-fn loadZirZoirCache(
+fn loadGirZoirCache(
     zcu: *Zcu,
     cache_file: Io.File,
     stat: Io.File.Stat,
@@ -748,7 +748,7 @@ fn loadZirZoirCache(
     const io = zcu.comp.io;
 
     const Header = switch (mode) {
-        .zig => Zir.Header,
+        .zig => Gir.Header,
         .zon => Zoir.Header,
     };
 
@@ -776,7 +776,7 @@ fn loadZirZoirCache(
     }
 
     switch (mode) {
-        .zig => file.zir = Zcu.loadZirCacheBody(gpa, header, cache_br) catch |err| switch (err) {
+        .zig => file.gir = Zcu.loadGirCacheBody(gpa, header, cache_br) catch |err| switch (err) {
             error.ReadFailed => return cache_fr.err.?,
             error.EndOfStream => return .truncated,
             else => |e| return e,
@@ -793,7 +793,7 @@ fn loadZirZoirCache(
 
 const UpdatedFile = struct {
     file: *Zcu.File,
-    inst_map: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index),
+    inst_map: std.AutoHashMapUnmanaged(Gir.Inst.Index, Gir.Inst.Index),
 };
 
 fn cleanupUpdatedFiles(gpa: Allocator, updated_files: *std.array_hash_map.Auto(Zcu.File.Index, UpdatedFile)) void {
@@ -801,7 +801,7 @@ fn cleanupUpdatedFiles(gpa: Allocator, updated_files: *std.array_hash_map.Auto(Z
     updated_files.deinit(gpa);
 }
 
-fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
+fn updateGirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
     assert(pt.tid == .main);
     const zcu = pt.zcu;
     const comp = zcu.comp;
@@ -839,15 +839,15 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
                 continue;
             },
         }
-        const old_zir = file.prev_zir orelse continue;
-        const new_zir = &file.zir.?;
+        const old_gir = file.prev_gir orelse continue;
+        const new_gir = &file.gir.?;
         const gop = try updated_files.getOrPut(gpa, file_index);
         assert(!gop.found_existing);
         gop.value_ptr.* = .{
             .file = file,
             .inst_map = .{},
         };
-        try Zcu.mapOldZirToNew(gpa, old_zir, new_zir, &gop.value_ptr.inst_map);
+        try Zcu.mapOldGirToNew(gpa, old_gir, new_gir, &gop.value_ptr.inst_map);
     }
 
     if (updated_files.count() == 0)
@@ -867,7 +867,7 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
                 .index = @intCast(tracked_inst_unwrapped_index),
             }).wrap(ip);
             const new_inst = updated_file.inst_map.get(old_inst) orelse {
-                // Tracking failed for this instruction due to changes in the ZIR.
+                // Tracking failed for this instruction due to changes in the GIR.
                 // Invalidate associated `src_hash` deps.
                 log.debug("tracking failed for %{d}", .{old_inst});
                 tracked_inst.inst = .lost;
@@ -877,47 +877,47 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
             };
             tracked_inst.inst = .wrap(new_inst);
 
-            const old_zir = file.prev_zir.?.*;
-            const old_tag = old_zir.instructions.items(.tag)[@backingInt(old_inst)];
-            const old_data = old_zir.instructions.items(.data)[@backingInt(old_inst)];
+            const old_gir = file.prev_gir.?.*;
+            const old_tag = old_gir.instructions.items(.tag)[@backingInt(old_inst)];
+            const old_data = old_gir.instructions.items(.data)[@backingInt(old_inst)];
 
-            const new_zir = &file.zir.?;
-            const new_data = new_zir.instructions.items(.data)[@backingInt(new_inst)];
+            const new_gir = &file.gir.?;
+            const new_data = new_gir.instructions.items(.data)[@backingInt(new_inst)];
 
             debug_update_line_number: {
                 const old_line, const new_line = switch (old_tag) {
                     .declaration => .{
-                        old_zir.getDeclaration(old_inst).src_line,
-                        new_zir.getDeclaration(new_inst).src_line,
+                        old_gir.getDeclaration(old_inst).src_line,
+                        new_gir.getDeclaration(new_inst).src_line,
                     },
                     .extended => switch (old_data.extended.opcode) {
                         .struct_decl => .{
-                            old_zir.getStructDecl(old_inst).src_line,
-                            new_zir.getStructDecl(new_inst).src_line,
+                            old_gir.getStructDecl(old_inst).src_line,
+                            new_gir.getStructDecl(new_inst).src_line,
                         },
                         .union_decl => .{
-                            old_zir.getUnionDecl(old_inst).src_line,
-                            new_zir.getUnionDecl(new_inst).src_line,
+                            old_gir.getUnionDecl(old_inst).src_line,
+                            new_gir.getUnionDecl(new_inst).src_line,
                         },
                         .enum_decl => .{
-                            old_zir.getEnumDecl(old_inst).src_line,
-                            new_zir.getEnumDecl(new_inst).src_line,
+                            old_gir.getEnumDecl(old_inst).src_line,
+                            new_gir.getEnumDecl(new_inst).src_line,
                         },
                         .opaque_decl => .{
-                            old_zir.getOpaqueDecl(old_inst).src_line,
-                            new_zir.getOpaqueDecl(new_inst).src_line,
+                            old_gir.getOpaqueDecl(old_inst).src_line,
+                            new_gir.getOpaqueDecl(new_inst).src_line,
                         },
                         .reify_enum => .{
-                            old_zir.extraData(Zir.Inst.ReifyEnum, old_data.extended.operand).data.src_line,
-                            new_zir.extraData(Zir.Inst.ReifyEnum, new_data.extended.operand).data.src_line,
+                            old_gir.extraData(Gir.Inst.ReifyEnum, old_data.extended.operand).data.src_line,
+                            new_gir.extraData(Gir.Inst.ReifyEnum, new_data.extended.operand).data.src_line,
                         },
                         .reify_struct => .{
-                            old_zir.extraData(Zir.Inst.ReifyStruct, old_data.extended.operand).data.src_line,
-                            new_zir.extraData(Zir.Inst.ReifyStruct, new_data.extended.operand).data.src_line,
+                            old_gir.extraData(Gir.Inst.ReifyStruct, old_data.extended.operand).data.src_line,
+                            new_gir.extraData(Gir.Inst.ReifyStruct, new_data.extended.operand).data.src_line,
                         },
                         .reify_union => .{
-                            old_zir.extraData(Zir.Inst.ReifyUnion, old_data.extended.operand).data.src_line,
-                            new_zir.extraData(Zir.Inst.ReifyUnion, new_data.extended.operand).data.src_line,
+                            old_gir.extraData(Gir.Inst.ReifyUnion, old_data.extended.operand).data.src_line,
+                            new_gir.extraData(Gir.Inst.ReifyUnion, new_data.extended.operand).data.src_line,
                         },
                         else => break :debug_update_line_number,
                     },
@@ -931,8 +931,8 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
                 } });
             }
 
-            if (old_zir.getAssociatedSrcHash(old_inst)) |old_hash| hash_changed: {
-                if (new_zir.getAssociatedSrcHash(new_inst)) |new_hash| {
+            if (old_gir.getAssociatedSrcHash(old_inst)) |old_hash| hash_changed: {
+                if (new_gir.getAssociatedSrcHash(new_inst)) |new_hash| {
                     if (std.zig.srcHashEql(old_hash, new_hash)) {
                         break :hash_changed;
                     }
@@ -957,27 +957,27 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
             // Value is whether the declaration is `pub`.
             var old_names: std.array_hash_map.Auto(InternPool.NullTerminatedString, bool) = .empty;
             defer old_names.deinit(zcu.gpa);
-            for (old_zir.typeDecls(old_inst)) |decl_inst| {
-                const old_decl = old_zir.getDeclaration(decl_inst);
+            for (old_gir.typeDecls(old_inst)) |decl_inst| {
+                const old_decl = old_gir.getDeclaration(decl_inst);
                 if (old_decl.name == .empty) continue;
                 const name_ip = try zcu.intern_pool.getOrPutString(
                     zcu.gpa,
                     io,
                     pt.tid,
-                    old_zir.nullTerminatedString(old_decl.name),
+                    old_gir.nullTerminatedString(old_decl.name),
                     .no_embedded_nulls,
                 );
                 try old_names.put(zcu.gpa, name_ip, old_decl.is_pub);
             }
             var any_change = false;
-            for (new_zir.typeDecls(new_inst)) |decl_inst| {
-                const new_decl = new_zir.getDeclaration(decl_inst);
+            for (new_gir.typeDecls(new_inst)) |decl_inst| {
+                const new_decl = new_gir.getDeclaration(decl_inst);
                 if (new_decl.name == .empty) continue;
                 const name_ip = try zcu.intern_pool.getOrPutString(
                     zcu.gpa,
                     io,
                     pt.tid,
-                    new_zir.nullTerminatedString(new_decl.name),
+                    new_gir.nullTerminatedString(new_decl.name),
                     .no_embedded_nulls,
                 );
                 if (old_names.fetchSwapRemove(name_ip)) |kv| {
@@ -1010,10 +1010,10 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
     for (updated_files.keys(), updated_files.values()) |file_index, updated_file| {
         const file = updated_file.file;
 
-        if (file.prev_zir) |prev_zir| {
-            prev_zir.deinit(gpa);
-            gpa.destroy(prev_zir);
-            file.prev_zir = null;
+        if (file.prev_gir) |prev_gir| {
+            prev_gir.deinit(gpa);
+            gpa.destroy(prev_gir);
+            file.prev_gir = null;
         }
         file.module_changed = false;
 
@@ -1021,7 +1021,7 @@ fn updateZirRefs(pt: Zcu.PerThread) (Io.Cancelable || Allocator.Error)!void {
         // These types are special-cased because they don't have an enclosing declaration which will
         // be re-analyzed (causing the struct's namespace to be re-scanned). It's fine to do this
         // now because this work is fast (no actual Sema work is happening, we're just updating the
-        // namespace contents). We must do this after updating ZIR refs above, since `scanNamespace`
+        // namespace contents). We must do this after updating GIR refs above, since `scanNamespace`
         // calls will track some instructions.
         try pt.updateFileRootStructType(file_index);
     }
@@ -1051,13 +1051,13 @@ pub fn ensureFilePopulated(pt: Zcu.PerThread, file_index: Zcu.File.Index) (Alloc
 
     const file = zcu.fileByIndex(file_index);
     assert(file.getMode() == .zig);
-    const struct_decl = file.zir.?.getStructDecl(.main_struct_inst);
-    const tracked_inst = try ip.trackZir(gpa, io, pt.tid, .{
+    const struct_decl = file.gir.?.getStructDecl(.main_struct_inst);
+    const tracked_inst = try ip.trackGir(gpa, io, pt.tid, .{
         .file = file_index,
         .inst = .main_struct_inst,
     });
     const wip: InternPool.WipContainerType = switch (try ip.getDeclaredStructType(gpa, io, pt.tid, .{
-        .zir_index = tracked_inst,
+        .gir_index = tracked_inst,
         .captures = &.{},
         .fields_len = @intCast(struct_decl.field_names.len),
         .layout = struct_decl.layout,
@@ -1240,7 +1240,7 @@ pub fn ensureComptimeUnitUpToDate(pt: Zcu.PerThread, cu_id: InternPool.ComptimeU
 
     const unit_tracking = zcu.trackUnitSema(
         "comptime",
-        zcu.intern_pool.getComptimeUnit(cu_id).zir_index,
+        zcu.intern_pool.getComptimeUnit(cu_id).gir_index,
     );
     defer unit_tracking.end(zcu);
 
@@ -1280,16 +1280,16 @@ fn analyzeComptimeUnit(pt: Zcu.PerThread, cu_id: InternPool.ComptimeUnit.Id) Zcu
     defer tracy_trace.end();
     tracy_trace.addTextFmt("cu_id={d}", .{cu_id});
 
-    const inst_resolved = comptime_unit.zir_index.resolveFull(ip) orelse {
+    const inst_resolved = comptime_unit.gir_index.resolveFull(ip) orelse {
         try zcu.transitive_failed_analysis.putNoClobber(
             gpa,
             anal_unit,
-            if (build_options.enable_debug_extensions) .{ .lost_tracking = comptime_unit.zir_index },
+            if (build_options.enable_debug_extensions) .{ .lost_tracking = comptime_unit.gir_index },
         );
         return error.AlreadyReported;
     };
     const file = zcu.fileByIndex(inst_resolved.file);
-    const zir = file.zir.?;
+    const gir = file.gir.?;
 
     try zcu.analysis_in_progress.putNoClobber(gpa, anal_unit, null);
     defer assert(zcu.analysis_in_progress.swapRemove(anal_unit));
@@ -1304,7 +1304,7 @@ fn analyzeComptimeUnit(pt: Zcu.PerThread, cu_id: InternPool.ComptimeUnit.Id) Zcu
         .pt = pt,
         .gpa = gpa,
         .arena = analysis_arena.allocator(),
-        .code = zir,
+        .code = gir,
         .owner = anal_unit,
         .func_index = .none,
         .func_is_naked = false,
@@ -1315,7 +1315,7 @@ fn analyzeComptimeUnit(pt: Zcu.PerThread, cu_id: InternPool.ComptimeUnit.Id) Zcu
     defer sema.deinit();
 
     // The comptime unit declares on the source of the corresponding `comptime` declaration.
-    try sema.declareDependency(.{ .src_hash = comptime_unit.zir_index });
+    try sema.declareDependency(.{ .src_hash = comptime_unit.gir_index });
 
     const parent_ns = Type.fromInterned(zcu.namespacePtr(comptime_unit.namespace).owner_type).containerTypeName(ip);
     var block: Sema.Block = .{
@@ -1326,13 +1326,13 @@ fn analyzeComptimeUnit(pt: Zcu.PerThread, cu_id: InternPool.ComptimeUnit.Id) Zcu
         .inlining = null,
         .comptime_reason = .{ .reason = .{
             .src = .{
-                .baseline = .{ .inst = comptime_unit.zir_index, .node = .main },
+                .baseline = .{ .inst = comptime_unit.gir_index, .node = .main },
                 .offset = .{ .token_offset = .zero },
             },
             .r = .{ .simple = .comptime_keyword },
         } },
         .src_baseline = .{
-            .inst = comptime_unit.zir_index,
+            .inst = comptime_unit.gir_index,
             .node = .main,
         },
         .type_name_ctx = try ip.getOrPutStringFmt(gpa, io, pt.tid, "{f}.comptime", .{
@@ -1344,13 +1344,13 @@ fn analyzeComptimeUnit(pt: Zcu.PerThread, cu_id: InternPool.ComptimeUnit.Id) Zcu
     };
     defer block.instructions.deinit(gpa);
 
-    const zir_decl = zir.getDeclaration(inst_resolved.inst);
-    assert(zir_decl.kind == .@"comptime");
-    assert(zir_decl.type_body == null);
-    assert(zir_decl.align_body == null);
-    assert(zir_decl.linksection_body == null);
-    assert(zir_decl.addrspace_body == null);
-    const value_body = zir_decl.value_body.?;
+    const gir_decl = gir.getDeclaration(inst_resolved.inst);
+    assert(gir_decl.kind == .@"comptime");
+    assert(gir_decl.type_body == null);
+    assert(gir_decl.align_body == null);
+    assert(gir_decl.linksection_body == null);
+    assert(gir_decl.addrspace_body == null);
+    const value_body = gir_decl.value_body.?;
 
     const result_ref = try sema.resolveInlineBody(&block, value_body, inst_resolved.inst);
     assert(result_ref == .void_value); // AstGen should always uphold this
@@ -1433,7 +1433,7 @@ pub fn ensureTypeLayoutUpToDate(
         .pt = pt,
         .gpa = gpa,
         .arena = analysis_arena.allocator(),
-        .code = file.zir.?,
+        .code = file.gir.?,
         .owner = anal_unit,
         .func_index = .none,
         .func_is_naked = false,
@@ -1545,7 +1545,7 @@ pub fn ensureStructDefaultsUpToDate(
         .pt = pt,
         .gpa = gpa,
         .arena = analysis_arena.allocator(),
-        .code = file.zir.?,
+        .code = file.gir.?,
         .owner = anal_unit,
         .func_index = .none,
         .func_is_naked = false,
@@ -1686,17 +1686,17 @@ fn analyzeNavVal(
     tracy_trace.addText(old_nav.fqn.toSlice(ip));
     tracy_trace.addTextFmt("nav_id={d}", .{nav_id});
 
-    const inst_resolved = old_nav.analysis.?.zir_index.resolveFull(ip) orelse {
+    const inst_resolved = old_nav.analysis.?.gir_index.resolveFull(ip) orelse {
         try zcu.transitive_failed_analysis.putNoClobber(
             gpa,
             anal_unit,
-            if (build_options.enable_debug_extensions) .{ .lost_tracking = old_nav.analysis.?.zir_index },
+            if (build_options.enable_debug_extensions) .{ .lost_tracking = old_nav.analysis.?.gir_index },
         );
         return error.AlreadyReported;
     };
     const file = zcu.fileByIndex(inst_resolved.file);
-    const zir = file.zir.?;
-    const zir_decl = zir.getDeclaration(inst_resolved.inst);
+    const gir = file.gir.?;
+    const gir_decl = gir.getDeclaration(inst_resolved.inst);
 
     try zcu.analysis_in_progress.putNoClobber(gpa, anal_unit, reason);
     defer assert(zcu.analysis_in_progress.swapRemove(anal_unit));
@@ -1711,7 +1711,7 @@ fn analyzeNavVal(
         .pt = pt,
         .gpa = gpa,
         .arena = analysis_arena.allocator(),
-        .code = zir,
+        .code = gir,
         .owner = anal_unit,
         .func_index = .none,
         .func_is_naked = false,
@@ -1722,7 +1722,7 @@ fn analyzeNavVal(
     defer sema.deinit();
 
     // Every `Nav` declares a dependency on the source of the corresponding declaration.
-    try sema.declareDependency(.{ .src_hash = old_nav.analysis.?.zir_index });
+    try sema.declareDependency(.{ .src_hash = old_nav.analysis.?.gir_index });
 
     // In theory, we would also add a reference to the corresponding `nav_val` unit here: there are
     // always references in both directions between a `nav_val` and `nav_ty`. However, to save memory,
@@ -1736,7 +1736,7 @@ fn analyzeNavVal(
         .inlining = null,
         .comptime_reason = undefined, // set below
         .src_baseline = .{
-            .inst = old_nav.analysis.?.zir_index,
+            .inst = old_nav.analysis.?.gir_index,
             .node = .main,
         },
         .type_name_ctx = old_nav.name,
@@ -1755,13 +1755,13 @@ fn analyzeNavVal(
         .r = .{ .simple = .container_var_init },
     } };
 
-    const maybe_ty: ?Type = if (zir_decl.type_body != null) ty: {
+    const maybe_ty: ?Type = if (gir_decl.type_body != null) ty: {
         // Since we have a type body, the type is resolved separately!
         try sema.ensureNavResolved(&block, init_src, nav_id, .type);
         break :ty .fromInterned(ip.getNav(nav_id).resolved.?.type);
     } else null;
 
-    const final_val: ?Value = if (zir_decl.value_body) |value_body| val: {
+    const final_val: ?Value = if (gir_decl.value_body) |value_body| val: {
         if (maybe_ty) |ty| {
             // Put the resolved type into `inst_map` to be used as the result type of the init.
             try sema.inst_map.ensureSpaceForInstructions(gpa, &.{inst_resolved.inst});
@@ -1780,7 +1780,7 @@ fn analyzeNavVal(
 
     const nav_ty: Type = maybe_ty orelse final_val.?.typeOf(zcu);
 
-    const modifiers: Sema.NavPtrModifiers = if (zir_decl.type_body != null) m: {
+    const modifiers: Sema.NavPtrModifiers = if (gir_decl.type_body != null) m: {
         // `analyzeNavType` (from the `ensureNavTypeUpToDate` call above) has already populated this data into
         // the `Nav`. Load the new one, and pull the modifiers out.
         const r = ip.getNav(nav_id).resolved.?;
@@ -1791,21 +1791,21 @@ fn analyzeNavVal(
         };
     } else m: {
         // `analyzeNavType` is essentially a stub which calls us. We are responsible for resolving this data.
-        break :m try sema.resolveNavPtrModifiers(&block, zir_decl, inst_resolved.inst, nav_ty);
+        break :m try sema.resolveNavPtrModifiers(&block, gir_decl, inst_resolved.inst, nav_ty);
     };
 
-    if (zir_decl.kind == .@"const" and zir_decl.linkage != .@"extern") {
-        const is_top_level_unsafe_init = if (zir_decl.value_body) |vb| blk: {
+    if (gir_decl.kind == .@"const" and gir_decl.linkage != .@"extern") {
+        const is_top_level_unsafe_init = if (gir_decl.value_body) |vb| blk: {
             if (vb.len == 0) break :blk false;
-            const last_zir = vb[vb.len - 1];
-            const ztags = zir.instructions.items(.tag);
-            const zdatas = zir.instructions.items(.data);
-            if (ztags[@backingInt(last_zir)] != .break_inline) break :blk false;
-            var cur_ref = zdatas[@backingInt(last_zir)].@"break".operand;
+            const last_gir = vb[vb.len - 1];
+            const ztags = gir.instructions.items(.tag);
+            const zdatas = gir.instructions.items(.data);
+            if (ztags[@backingInt(last_gir)] != .break_inline) break :blk false;
+            var cur_ref = zdatas[@backingInt(last_gir)].@"break".operand;
             while (cur_ref.toIndex()) |cidx| {
                 switch (ztags[@backingInt(cidx)]) {
                     .as_node, .as_shift_operand => {
-                        const bin = zir.extraData(Zir.Inst.Bin, zdatas[@backingInt(cidx)].pl_node.payload_index).data;
+                        const bin = gir.extraData(Gir.Inst.Bin, zdatas[@backingInt(cidx)].pl_node.payload_index).data;
                         cur_ref = bin.rhs;
                     },
                     .extended => break :blk zdatas[@backingInt(cidx)].extended.opcode == .gig_unsafe_block,
@@ -1816,24 +1816,24 @@ fn analyzeNavVal(
         } else false;
         try sema.gigValidateGlobalConst(
             &block,
-            if (zir_decl.type_body != null) ty_src else init_src,
+            if (gir_decl.type_body != null) ty_src else init_src,
             nav_ty,
             final_val,
             is_top_level_unsafe_init,
         );
     }
 
-    const is_runtime_mutable_section = if (zir_decl.linkage != .@"extern") blk: {
+    const is_runtime_mutable_section = if (gir_decl.linkage != .@"extern") blk: {
         const sec = modifiers.@"linksection".toSlice(ip) orelse break :blk false;
         break :blk std.mem.eql(u8, sec, ".bss.gig_runtime") or std.mem.eql(u8, sec, ".data.gig_runtime");
     } else false;
 
-    const has_interior_mut = if (zir_decl.kind == .@"const" and zir_decl.linkage != .@"extern")
+    const has_interior_mut = if (gir_decl.kind == .@"const" and gir_decl.linkage != .@"extern")
         try sema.gigTypeHasInteriorMutability(&block, init_src, nav_ty, 0)
     else
         false;
 
-    const is_const = is_const: switch (zir_decl.kind) {
+    const is_const = is_const: switch (gir_decl.kind) {
         .@"comptime" => unreachable, // this is not a Nav
         .unnamed_test, .@"test", .decltest => {
             assert(nav_ty.zigTypeTag(zcu) == .@"fn");
@@ -1843,9 +1843,9 @@ fn analyzeNavVal(
         .@"var" => {
             try sema.validateVarType(
                 &block,
-                if (zir_decl.type_body != null) ty_src else init_src,
+                if (gir_decl.type_body != null) ty_src else init_src,
                 nav_ty,
-                zir_decl.linkage == .@"extern",
+                gir_decl.linkage == .@"extern",
             );
             break :is_const false;
         },
@@ -1854,12 +1854,12 @@ fn analyzeNavVal(
     // Lastly, we must figure out the actual interned value to store to the `Nav`.
     // This isn't necessarily the same as `final_val`!
 
-    const nav_val: Value = switch (zir_decl.linkage) {
+    const nav_val: Value = switch (gir_decl.linkage) {
         .normal, .@"export" => final_val.?,
         .@"extern" => val: {
             assert(final_val == null); // extern decls do not have a value body
-            const lib_name: ?[]const u8 = if (zir_decl.lib_name != .empty) l: {
-                break :l zir.nullTerminatedString(zir_decl.lib_name);
+            const lib_name: ?[]const u8 = if (gir_decl.lib_name != .empty) l: {
+                break :l gir.nullTerminatedString(gir_decl.lib_name);
             } else null;
             if (lib_name) |l| {
                 const lib_name_src = block.src(.{ .node_offset_lib_name = .zero });
@@ -1869,7 +1869,7 @@ fn analyzeNavVal(
                 .name = old_nav.name,
                 .ty = nav_ty.toIntern(),
                 .lib_name = try ip.getOrPutStringOpt(gpa, io, pt.tid, lib_name, .no_embedded_nulls),
-                .is_threadlocal = zir_decl.is_threadlocal,
+                .is_threadlocal = gir_decl.is_threadlocal,
                 .linkage = .strong,
                 .visibility = .default,
                 .is_dll_import = false,
@@ -1878,7 +1878,7 @@ fn analyzeNavVal(
                 .is_const = is_const,
                 .alignment = modifiers.@"align",
                 .@"addrspace" = modifiers.@"addrspace",
-                .zir_index = old_nav.analysis.?.zir_index, // `declaration` instruction
+                .gir_index = old_nav.analysis.?.gir_index, // `declaration` instruction
                 .owner_nav = undefined, // ignored by `getExtern`
                 .source = .syntax,
             }));
@@ -1892,18 +1892,18 @@ fn analyzeNavVal(
 
     // This resolves the type of the resolved value, not that value itself. If `nav_val` is a struct type,
     // this resolves the type `type` (which needs no resolution), not the struct itself.
-    try sema.ensureLayoutResolved(nav_ty, block.nodeOffset(.zero), if (zir_decl.kind == .@"var") .variable else .constant);
+    try sema.ensureLayoutResolved(nav_ty, block.nodeOffset(.zero), if (gir_decl.kind == .@"var") .variable else .constant);
 
     const queue_linker_work, const is_owned_fn = switch (ip.indexToKey(nav_val.toIntern())) {
         .func => |f| .{ true, f.owner_nav == nav_id }, // note that this lets function aliases reach codegen
-        .@"extern" => .{ false, nav_ty.zigTypeTag(zcu) == .@"fn" and zir_decl.linkage == .@"extern" },
+        .@"extern" => .{ false, nav_ty.zigTypeTag(zcu) == .@"fn" and gir_decl.linkage == .@"extern" },
         else => .{ true, false },
     };
 
     if (is_owned_fn) {
         // linksection etc are legal, except some targets do not support function alignment
         // greater than 1. `align(1)` is a no-op, so it is allowed even on those targets.
-        if (zir_decl.align_body != null and
+        if (gir_decl.align_body != null and
             modifiers.@"align" != .@"1" and
             !target_util.supportsFunctionAlignment(zcu.getTarget()))
         {
@@ -1915,13 +1915,13 @@ fn analyzeNavVal(
             .func => "function alias", // slightly clearer message, since you *can* specify these on function *declarations*
             else => "comptime-only type",
         };
-        if (zir_decl.align_body != null) {
+        if (gir_decl.align_body != null) {
             return sema.fail(&block, align_src, "cannot specify alignment of {s}", .{cannot_align_reason});
         }
-        if (zir_decl.linksection_body != null) {
+        if (gir_decl.linksection_body != null) {
             return sema.fail(&block, section_src, "cannot specify linksection of {s}", .{cannot_align_reason});
         }
-        if (zir_decl.addrspace_body != null) {
+        if (gir_decl.addrspace_body != null) {
             return sema.fail(&block, addrspace_src, "cannot specify addrspace of {s}", .{cannot_align_reason});
         }
     }
@@ -1931,7 +1931,7 @@ fn analyzeNavVal(
     // incorrectly think it was unchanged when eventually analyzed. To avoid this, we need to detect
     // that case and invalidate the dependee right now.
     if (zcu.clearOutdatedState(.wrap(.{ .nav_ty = nav_id }))) {
-        assert(zir_decl.type_body == null); // otherwise we already resolved it with `Sema.ensureNavResolved`
+        assert(gir_decl.type_body == null); // otherwise we already resolved it with `Sema.ensureNavResolved`
         const type_unit: AnalUnit = .wrap(.{ .nav_ty = nav_id });
         const prev_type_failed = zcu.failed_analysis.contains(type_unit) or
             zcu.transitive_failed_analysis.contains(type_unit);
@@ -1959,14 +1959,14 @@ fn analyzeNavVal(
         .@"linksection" = modifiers.@"linksection",
         .@"addrspace" = modifiers.@"addrspace",
         .@"const" = is_const,
-        .@"threadlocal" = zir_decl.is_threadlocal,
-        .is_extern_decl = zir_decl.linkage == .@"extern",
+        .@"threadlocal" = gir_decl.is_threadlocal,
+        .is_extern_decl = gir_decl.linkage == .@"extern",
         .value = nav_val.toIntern(),
     });
 
-    if (zir_decl.linkage == .@"export") {
-        const export_src = block.src(.{ .token_offset = @fromBackingInt(@intCast(@intFromBool(zir_decl.is_pub))) });
-        const name_slice = zir.nullTerminatedString(zir_decl.name);
+    if (gir_decl.linkage == .@"export") {
+        const export_src = block.src(.{ .token_offset = @fromBackingInt(@intCast(@intFromBool(gir_decl.is_pub))) });
+        const name_slice = gir.nullTerminatedString(gir_decl.name);
         const name_ip = try ip.getOrPutString(gpa, io, pt.tid, name_slice, .no_embedded_nulls);
         try sema.analyzeExportSelfNav(&block, export_src, name_ip);
     }
@@ -2098,21 +2098,21 @@ fn analyzeNavType(
     tracy_trace.addText(old_nav.fqn.toSlice(ip));
     tracy_trace.addTextFmt("nav_id={d}", .{nav_id});
 
-    const inst_resolved = old_nav.analysis.?.zir_index.resolveFull(ip) orelse {
+    const inst_resolved = old_nav.analysis.?.gir_index.resolveFull(ip) orelse {
         try zcu.transitive_failed_analysis.putNoClobber(
             gpa,
             anal_unit,
-            if (build_options.enable_debug_extensions) .{ .lost_tracking = old_nav.analysis.?.zir_index },
+            if (build_options.enable_debug_extensions) .{ .lost_tracking = old_nav.analysis.?.gir_index },
         );
         return error.AlreadyReported;
     };
     const file = zcu.fileByIndex(inst_resolved.file);
-    const zir = file.zir.?;
+    const gir = file.gir.?;
 
     try zcu.analysis_in_progress.putNoClobber(gpa, anal_unit, reason);
     defer assert(zcu.analysis_in_progress.swapRemove(anal_unit));
 
-    const zir_decl = zir.getDeclaration(inst_resolved.inst);
+    const gir_decl = gir.getDeclaration(inst_resolved.inst);
 
     var analysis_arena: std.heap.ArenaAllocator = .init(gpa);
     defer analysis_arena.deinit();
@@ -2124,7 +2124,7 @@ fn analyzeNavType(
         .pt = pt,
         .gpa = gpa,
         .arena = analysis_arena.allocator(),
-        .code = zir,
+        .code = gir,
         .owner = anal_unit,
         .func_index = .none,
         .func_is_naked = false,
@@ -2135,7 +2135,7 @@ fn analyzeNavType(
     defer sema.deinit();
 
     // Every `Nav` declares a dependency on the source of the corresponding declaration.
-    try sema.declareDependency(.{ .src_hash = old_nav.analysis.?.zir_index });
+    try sema.declareDependency(.{ .src_hash = old_nav.analysis.?.gir_index });
 
     // In theory, we would also add a reference to the corresponding `nav_val` unit here: there are
     // always references in both directions between a `nav_val` and `nav_ty`. However, to save memory,
@@ -2149,7 +2149,7 @@ fn analyzeNavType(
         .inlining = null,
         .comptime_reason = undefined, // set below
         .src_baseline = .{
-            .inst = old_nav.analysis.?.zir_index,
+            .inst = old_nav.analysis.?.gir_index,
             .node = .main,
         },
         .type_name_ctx = old_nav.name,
@@ -2160,7 +2160,7 @@ fn analyzeNavType(
     const ty_src = block.src(.{ .node_offset_var_decl_ty = .zero });
     const init_src = block.src(.{ .node_offset_var_decl_init = .zero });
 
-    const type_body = zir_decl.type_body orelse {
+    const type_body = gir_decl.type_body orelse {
         // There is no type annotation, so we just need to use the declaration's value.
         // If the value had already been re-analyzed, it would have resolved the `nav_ty` unit as
         // either outdated or up-to-date. So we know that `old_nav` does contain information from
@@ -2190,30 +2190,30 @@ fn analyzeNavType(
         break :ty .fromInterned(type_ref.toInterned().?);
     };
 
-    try sema.ensureLayoutResolved(resolved_ty, block.nodeOffset(.zero), if (zir_decl.kind == .@"var") .variable else .constant);
+    try sema.ensureLayoutResolved(resolved_ty, block.nodeOffset(.zero), if (gir_decl.kind == .@"var") .variable else .constant);
 
     // In the case where the type is specified, this function is also responsible for resolving
     // the pointer modifiers, i.e. alignment, linksection, addrspace.
-    const modifiers = try sema.resolveNavPtrModifiers(&block, zir_decl, inst_resolved.inst, resolved_ty);
+    const modifiers = try sema.resolveNavPtrModifiers(&block, gir_decl, inst_resolved.inst, resolved_ty);
 
-    const is_runtime_mutable_section = if (zir_decl.linkage != .@"extern") blk: {
+    const is_runtime_mutable_section = if (gir_decl.linkage != .@"extern") blk: {
         const sec = modifiers.@"linksection".toSlice(ip) orelse break :blk false;
         break :blk std.mem.eql(u8, sec, ".bss.gig_runtime") or std.mem.eql(u8, sec, ".data.gig_runtime");
     } else false;
 
-    const has_interior_mut = if (zir_decl.kind == .@"const" and zir_decl.linkage != .@"extern")
+    const has_interior_mut = if (gir_decl.kind == .@"const" and gir_decl.linkage != .@"extern")
         try sema.gigTypeHasInteriorMutability(&block, ty_src, resolved_ty, 0)
     else
         false;
 
-    const is_const = switch (zir_decl.kind) {
+    const is_const = switch (gir_decl.kind) {
         .@"comptime" => unreachable,
         .unnamed_test, .@"test", .decltest => true,
         .@"const" => !is_runtime_mutable_section and !has_interior_mut,
         .@"var" => false,
     };
 
-    const is_extern_decl = zir_decl.linkage == .@"extern";
+    const is_extern_decl = gir_decl.linkage == .@"extern";
 
     // Now for the question of the day: are the type and modifiers the same as before? If they are,
     // then we should actually avoid calling `ip.resolveNav`. This is because `analyzeNavVal` will
@@ -2228,7 +2228,7 @@ fn analyzeNavType(
             old.@"linksection" != modifiers.@"linksection" or
             old.@"addrspace" != modifiers.@"addrspace" or
             old.@"const" != is_const or
-            old.@"threadlocal" != zir_decl.is_threadlocal or
+            old.@"threadlocal" != gir_decl.is_threadlocal or
             old.is_extern_decl != is_extern_decl;
     } else true;
 
@@ -2240,7 +2240,7 @@ fn analyzeNavType(
         .@"linksection" = modifiers.@"linksection",
         .@"addrspace" = modifiers.@"addrspace",
         .@"const" = is_const,
-        .@"threadlocal" = zir_decl.is_threadlocal,
+        .@"threadlocal" = gir_decl.is_threadlocal,
         .is_extern_decl = is_extern_decl,
         .value = .none,
     });
@@ -2389,9 +2389,9 @@ fn analyzeFuncBody(
 /// struct type, either re-scan its namespace, or clear it and invalidate dependencies if the
 /// type is no longer valid. See comments in body for more details.
 ///
-/// Called by `updateZirRefs` for all updated Zig source files before the main update loop.
+/// Called by `updateGirRefs` for all updated Zig source files before the main update loop.
 ///
-/// Asserts that the file has successfully populated ZIR.
+/// Asserts that the file has successfully populated GIR.
 fn updateFileRootStructType(pt: Zcu.PerThread, file_index: Zcu.File.Index) Allocator.Error!void {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
@@ -2412,7 +2412,7 @@ fn updateFileRootStructType(pt: Zcu.PerThread, file_index: Zcu.File.Index) Alloc
         file.sub_file_path,
     });
 
-    if (loaded_struct.zir_index.resolve(ip) == null) {
+    if (loaded_struct.gir_index.resolve(ip) == null) {
         // The file's root struct decl has been lost, so a new struct type must be interned at a new
         // `InternPool.Index`. Clear the file's root type so that `ensureFilePopulated` will do that
         // work, and invalidate dependencies on this file to force re-analysis of `@import` sites.
@@ -2421,10 +2421,10 @@ fn updateFileRootStructType(pt: Zcu.PerThread, file_index: Zcu.File.Index) Alloc
     } else {
         // The existing struct type is valid, but the namespace contents might have changed. For
         // most struct types, that would cause the surrounding declaration to be invalidated which
-        // causes `Sema.zirStructType` (or whatever) to call `ensureNamespaceUpToDate`. However,
+        // causes `Sema.girStructType` (or whatever) to call `ensureNamespaceUpToDate`. However,
         // there is no "surrounding declaration" for the root struct type of a Zig source file, so
         // update this namespace now.
-        const decls = file.zir.?.getStructDecl(.main_struct_inst).decls;
+        const decls = file.gir.?.getStructDecl(.main_struct_inst).decls;
         try pt.scanNamespace(loaded_struct.namespace, decls);
         zcu.namespacePtr(loaded_struct.namespace).generation = zcu.generation;
     }
@@ -2489,12 +2489,12 @@ pub fn discoverImport(
         .is_builtin = false,
         .source = null,
         .tree = null,
-        .zir = null,
+        .gir = null,
         .zoir = null,
         .mod = null,
         .sub_file_path = undefined,
         .module_changed = false,
-        .prev_zir = null,
+        .prev_gir = null,
         .zoir_invalidated = false,
     };
 
@@ -2635,19 +2635,19 @@ pub fn populateModuleRootTable(pt: Zcu.PerThread) error{
             .is_builtin = false,
             .source = null,
             .tree = null,
-            .zir = null,
+            .gir = null,
             .zoir = null,
             .mod = null,
             .sub_file_path = undefined,
             .module_changed = false,
-            .prev_zir = null,
+            .prev_gir = null,
             .zoir_invalidated = false,
         };
     }
 }
 
 /// Clears and re-populates `pt.zcu.alive_files`, and determines the module identity of every alive
-/// file. If a file's module changes, its `module_changed` flag is set for `updateZirRefs` to see.
+/// file. If a file's module changes, its `module_changed` flag is set for `updateGirRefs` to see.
 /// Also clears and re-populates `failed_imports` and `multi_module_err` based on the set of alive
 /// files.
 ///
@@ -2709,18 +2709,18 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
             .zon => continue, // ZON can't import anything
         }
 
-        if (file.status != .success) continue; // ZIR not valid if there was a file failure
+        if (file.status != .success) continue; // GIR not valid if there was a file failure
 
-        const zir = &file.zir.?;
-        const imports_index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
+        const gir = &file.gir.?;
+        const imports_index = gir.extra[@backingInt(Gir.ExtraIndex.imports)];
         if (imports_index == 0) continue; // this Zig file has no imports
-        const extra = zir.extraData(Zir.Inst.Imports, imports_index);
+        const extra = gir.extraData(Gir.Inst.Imports, imports_index);
         var extra_index = extra.end;
         try zcu.alive_files.ensureUnusedCapacity(gpa, extra.data.imports_len);
         for (0..extra.data.imports_len) |_| {
-            const item = zir.extraData(Zir.Inst.Imports.Item, extra_index);
+            const item = gir.extraData(Gir.Inst.Imports.Item, extra_index);
             extra_index = item.end;
-            const import_path = zir.nullTerminatedString(item.data.name);
+            const import_path = gir.nullTerminatedString(item.data.name);
 
             if (std.mem.eql(u8, import_path, "builtin")) {
                 // We've not necessarily generated builtin modules yet, so `doImport` could fail. Instead,
@@ -2803,7 +2803,7 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
             switch (imported_file.path.isNested(imported_mod.root)) {
                 .yes => |sub_path| {
                     if (imported_file.mod != null) {
-                        // There was a module from a previous update; instruct `updateZirRefs` to
+                        // There was a module from a previous update; instruct `updateGirRefs` to
                         // invalidate everything.
                         imported_file.module_changed = true;
                     }
@@ -2829,7 +2829,7 @@ fn computeAliveFiles(pt: Zcu.PerThread) Allocator.Error!bool {
 /// Ensures that the `@import("builtin")` module corresponding to `opts` is available in
 /// `builtin_modules`, and that its file is populated. Also ensures the file on disk is
 /// up-to-date, setting a misc failure if updating it fails.
-/// Asserts that the imported `builtin.zig` has no ZIR errors, and that it has only one
+/// Asserts that the imported `builtin.zig` has no GIR errors, and that it has only one
 /// import, which is 'std'.
 fn updateBuiltinModule(pt: Zcu.PerThread, opts: Builtin) Allocator.Error!struct {
     file: Zcu.File.Index,
@@ -2871,12 +2871,12 @@ fn updateBuiltinModule(pt: Zcu.PerThread, opts: Builtin) Allocator.Error!struct 
         .is_builtin = true,
         .source = null,
         .tree = null,
-        .zir = null,
+        .gir = null,
         .zoir = null,
         .mod = mod,
         .sub_file_path = "builtin.gig",
         .module_changed = false,
-        .prev_zir = null,
+        .prev_gir = null,
         .zoir_invalidated = false,
     };
 
@@ -2892,16 +2892,16 @@ fn updateBuiltinModule(pt: Zcu.PerThread, opts: Builtin) Allocator.Error!struct 
     try opts.populateFile(gpa, file);
 
     assert(file.status == .success);
-    const zir = &file.zir.?;
-    assert(!zir.hasCompileErrors());
+    const gir = &file.gir.?;
+    assert(!gir.hasCompileErrors());
     {
         // Check that it has only one import, which is 'std'.
-        const imports_idx = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
+        const imports_idx = gir.extra[@backingInt(Gir.ExtraIndex.imports)];
         assert(imports_idx != 0); // there is an import
-        const extra = zir.extraData(Zir.Inst.Imports, imports_idx);
+        const extra = gir.extraData(Gir.Inst.Imports, imports_idx);
         assert(extra.data.imports_len == 1); // there is exactly one import
-        const item = zir.extraData(Zir.Inst.Imports.Item, extra.end);
-        const import_path = zir.nullTerminatedString(item.data.name);
+        const item = gir.extraData(Gir.Inst.Imports.Item, extra.end);
+        const import_path = gir.nullTerminatedString(item.data.name);
         assert(mem.eql(u8, import_path, "std")); // the single import is of 'std'
     }
 
@@ -3108,7 +3108,7 @@ fn newEmbedFile(pt: Zcu.PerThread, path: Compilation.Path) EmbedFileError!*Zcu.E
 pub fn scanNamespace(
     pt: Zcu.PerThread,
     namespace_index: Zcu.Namespace.Index,
-    decls: []const Zir.Inst.Index,
+    decls: []const Gir.Inst.Index,
 ) Allocator.Error!void {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
@@ -3126,7 +3126,7 @@ pub fn scanNamespace(
     );
     defer tracked_unit.end(zcu);
 
-    // For incremental updates, `scanDecl` wants to look up existing decls by their ZIR index rather
+    // For incremental updates, `scanDecl` wants to look up existing decls by their GIR index rather
     // than their name. We'll build an efficient mapping now, then discard the current `decls`.
     // We map to the `AnalUnit`, since not every declaration has a `Nav`.
     var existing_by_inst: std.AutoHashMapUnmanaged(InternPool.TrackedInst.Index, InternPool.AnalUnit) = .empty;
@@ -3139,20 +3139,20 @@ pub fn scanNamespace(
     ));
 
     for (namespace.pub_decls.keys()) |nav| {
-        const zir_index = ip.getNav(nav).analysis.?.zir_index;
-        existing_by_inst.putAssumeCapacityNoClobber(zir_index, .wrap(.{ .nav_val = nav }));
+        const gir_index = ip.getNav(nav).analysis.?.gir_index;
+        existing_by_inst.putAssumeCapacityNoClobber(gir_index, .wrap(.{ .nav_val = nav }));
     }
     for (namespace.priv_decls.keys()) |nav| {
-        const zir_index = ip.getNav(nav).analysis.?.zir_index;
-        existing_by_inst.putAssumeCapacityNoClobber(zir_index, .wrap(.{ .nav_val = nav }));
+        const gir_index = ip.getNav(nav).analysis.?.gir_index;
+        existing_by_inst.putAssumeCapacityNoClobber(gir_index, .wrap(.{ .nav_val = nav }));
     }
     for (namespace.comptime_decls.items) |cu| {
-        const zir_index = ip.getComptimeUnit(cu).zir_index;
-        existing_by_inst.putAssumeCapacityNoClobber(zir_index, .wrap(.{ .@"comptime" = cu }));
+        const gir_index = ip.getComptimeUnit(cu).gir_index;
+        existing_by_inst.putAssumeCapacityNoClobber(gir_index, .wrap(.{ .@"comptime" = cu }));
     }
     for (namespace.test_decls.items) |nav| {
-        const zir_index = ip.getNav(nav).analysis.?.zir_index;
-        existing_by_inst.putAssumeCapacityNoClobber(zir_index, .wrap(.{ .nav_val = nav }));
+        const gir_index = ip.getNav(nav).analysis.?.gir_index;
+        existing_by_inst.putAssumeCapacityNoClobber(gir_index, .wrap(.{ .nav_val = nav }));
         // This test will be re-added to `test_functions` later on if it's still alive. Remove it for now.
         _ = zcu.test_functions.swapRemove(nav);
     }
@@ -3208,7 +3208,7 @@ const ScanDeclIter = struct {
         return name;
     }
 
-    fn scanDecl(iter: *ScanDeclIter, decl_inst: Zir.Inst.Index) Allocator.Error!void {
+    fn scanDecl(iter: *ScanDeclIter, decl_inst: Gir.Inst.Index) Allocator.Error!void {
         const tracy_trace = trace(@src());
         defer tracy_trace.end();
 
@@ -3220,10 +3220,10 @@ const ScanDeclIter = struct {
         const gpa = comp.gpa;
         const io = comp.io;
         const file = namespace.fileScope(zcu);
-        const zir = &file.zir.?;
+        const gir = &file.gir.?;
         const ip = &zcu.intern_pool;
 
-        const decl = zir.getDeclaration(decl_inst);
+        const decl = gir.getDeclaration(decl_inst);
 
         const maybe_name: InternPool.OptionalNullTerminatedString = switch (decl.kind) {
             .@"comptime" => name: {
@@ -3240,7 +3240,7 @@ const ScanDeclIter = struct {
                 // We consider these to be unnamed since the decl name can be adjusted to avoid conflicts if necessary.
                 if (iter.pass != .unnamed) return;
                 const prefix = @tagName(kind);
-                break :name (try iter.avoidNameConflict("{s}.{s}", .{ prefix, zir.nullTerminatedString(decl.name) })).toOptional();
+                break :name (try iter.avoidNameConflict("{s}.{s}", .{ prefix, gir.nullTerminatedString(decl.name) })).toOptional();
             },
             .@"const", .@"var" => name: {
                 if (iter.pass != .named) return;
@@ -3248,7 +3248,7 @@ const ScanDeclIter = struct {
                     gpa,
                     io,
                     pt.tid,
-                    zir.nullTerminatedString(decl.name),
+                    gir.nullTerminatedString(decl.name),
                     .no_embedded_nulls,
                 );
                 try iter.seen_decls.putNoClobber(gpa, name, {});
@@ -3256,7 +3256,7 @@ const ScanDeclIter = struct {
             },
         };
 
-        const tracked_inst = try ip.trackZir(gpa, io, pt.tid, .{
+        const tracked_inst = try ip.trackGir(gpa, io, pt.tid, .{
             .file = namespace.file_scope,
             .inst = decl_inst,
         });
@@ -3346,8 +3346,8 @@ fn analyzeFuncBodyInner(
     else
         ip.getNav(zcu.funcInfo(func.generic_owner).owner_nav).analysis.?;
 
-    const file = zcu.fileByIndex(decl_analysis.zir_index.resolveFile(ip));
-    const zir = file.zir.?;
+    const file = zcu.fileByIndex(decl_analysis.gir_index.resolveFile(ip));
+    const gir = file.gir.?;
 
     try zcu.analysis_in_progress.putNoClobber(gpa, anal_unit, reason);
     defer assert(zcu.analysis_in_progress.swapRemove(anal_unit));
@@ -3378,7 +3378,7 @@ fn analyzeFuncBodyInner(
         .pt = pt,
         .gpa = gpa,
         .arena = analysis_arena.allocator(),
-        .code = zir,
+        .code = gir,
         .owner = anal_unit,
         .func_index = func_index,
         .func_is_naked = fn_ty_info.cc == .naked,
@@ -3390,7 +3390,7 @@ fn analyzeFuncBodyInner(
     defer sema.deinit();
 
     // Every runtime function has a dependency on the source of the Decl it originates from.
-    try sema.declareDependency(.{ .src_hash = decl_analysis.zir_index });
+    try sema.declareDependency(.{ .src_hash = decl_analysis.gir_index });
 
     // Make sure that the declaration `Nav` still refers to this function (or its generic owner).
     // This will not be the case if the incremental update has changed a function type or turned a
@@ -3398,7 +3398,7 @@ fn analyzeFuncBodyInner(
     // will not be referenced this update, and trying to generate it could be problematic since we
     // assume the owner NAV actually, um, owns us.
     //
-    // If we *are* still owned by the right NAV, this analysis updates `zir_body_inst` if necessary.
+    // If we *are* still owned by the right NAV, this analysis updates `gir_body_inst` if necessary.
 
     if (func.generic_owner == .none) {
         try sema.declareDependency(.{ .nav_val = func.owner_nav });
@@ -3443,7 +3443,7 @@ fn analyzeFuncBodyInner(
         .inlining = null,
         .comptime_reason = null,
         .src_baseline = .{
-            .inst = decl_analysis.zir_index,
+            .inst = decl_analysis.gir_index,
             .node = .main,
         },
         .type_name_ctx = func_nav.name,
@@ -3451,12 +3451,12 @@ fn analyzeFuncBodyInner(
     };
     defer inner_block.instructions.deinit(gpa);
 
-    const fn_info = sema.code.getFnInfo(func.zirBodyInstUnordered(ip).resolve(ip) orelse {
-        return sema.failTransitive(.{ .lost_tracking = func.zirBodyInstUnordered(ip) });
+    const fn_info = sema.code.getFnInfo(func.girBodyInstUnordered(ip).resolve(ip) orelse {
+        return sema.failTransitive(.{ .lost_tracking = func.girBodyInstUnordered(ip) });
     });
 
     // Here we are performing "runtime semantic analysis" for a function body, which means
-    // we must map the parameter ZIR instructions to `arg` AIR instructions.
+    // we must map the parameter GIR instructions to `arg` AIR instructions.
     // AIR requires the `arg` parameters to be the first N instructions.
     // This could be a generic function instantiation, however, in which case we need to
     // map the comptime parameters to constant values and only emit arg AIR instructions
@@ -3483,7 +3483,7 @@ fn analyzeFuncBodyInner(
         runtime_params_len;
 
     var runtime_param_index: usize = 0;
-    for (fn_info.param_body[0..src_params_len], 0..) |inst, zir_param_index| {
+    for (fn_info.param_body[0..src_params_len], 0..) |inst, gir_param_index| {
         const gop = sema.inst_map.getOrPutAssumeCapacity(inst);
         if (gop.found_existing) continue; // provided above by comptime arg
 
@@ -3497,7 +3497,7 @@ fn analyzeFuncBodyInner(
             continue;
         }
 
-        const param_ty_src = inner_block.src(.{ .func_decl_param_ty = @intCast(zir_param_index) });
+        const param_ty_src = inner_block.src(.{ .func_decl_param_ty = @intCast(gir_param_index) });
 
         try sema.ensureLayoutResolved(param_ty, param_ty_src, .parameter);
         if (try param_ty.onePossibleValue(pt)) |opv| {
@@ -3511,7 +3511,7 @@ fn analyzeFuncBodyInner(
             .tag = .arg,
             .data = .{ .arg = .{
                 .ty = param_ty,
-                .zir_param_index = @intCast(zir_param_index),
+                .gir_param_index = @intCast(gir_param_index),
             } },
         });
     }
@@ -3671,7 +3671,7 @@ pub fn sliceToArrayPtr(pt: Zcu.PerThread, slice: InternPool.Key.Slice) Allocator
 }
 
 /// Removes any entry from `Zcu.failed_files` associated with `file`. Acquires `Compilation.mutex` as needed.
-/// `file.zir` must be unchanged from the last update, as it is used to determine if there is such an entry.
+/// `file.gir` must be unchanged from the last update, as it is used to determine if there is such an entry.
 fn lockAndClearFileCompileError(pt: Zcu.PerThread, file_index: Zcu.File.Index, file: *Zcu.File) void {
     const maybe_has_error = switch (file.status) {
         .never_loaded => false,
@@ -3679,8 +3679,8 @@ fn lockAndClearFileCompileError(pt: Zcu.PerThread, file_index: Zcu.File.Index, f
         .astgen_failure => true,
         .success => switch (file.getMode()) {
             .zig => has_error: {
-                const zir = &(file.zir orelse break :has_error false);
-                break :has_error zir.hasCompileErrors();
+                const gir = &(file.gir orelse break :has_error false);
+                break :has_error gir.hasCompileErrors();
             },
             .zon => has_error: {
                 const zoir = &(file.zoir orelse break :has_error false);
@@ -3998,7 +3998,7 @@ pub fn getCoerced(pt: Zcu.PerThread, val: Value, new_ty: Type) Allocator.Error!V
                 .decoration = @"extern".decoration,
                 .alignment = @"extern".alignment,
                 .@"addrspace" = @"extern".@"addrspace",
-                .zir_index = @"extern".zir_index,
+                .gir_index = @"extern".gir_index,
                 .owner_nav = undefined, // ignored by `getExtern`.
                 .source = @"extern".source,
             }) catch |err| switch (err) {
@@ -4435,14 +4435,14 @@ pub fn getExtern(pt: Zcu.PerThread, key: InternPool.Key.Extern) (Io.Cancelable |
 }
 
 const UpdateNamespaceError = Allocator.Error || Io.Cancelable || error{
-    /// This namespace refers to a ZIR container declaration which no longer exists, so any code
+    /// This namespace refers to a GIR container declaration which no longer exists, so any code
     /// referencing it is guaranteed to be unreferenced on this update.
-    LostZirContainerDecl,
+    LostGirContainerDecl,
 };
 
 /// Given a namespace, re-scan its declarations from the type definition if they have not
 /// yet been re-scanned on this update.
-/// If the type declaration instruction has been lost, returns `error.LostZirContainerDecl`.
+/// If the type declaration instruction has been lost, returns `error.LostGirContainerDecl`.
 /// This will effectively short-circuit the caller, which will be semantic analysis of a
 /// guaranteed-unreferenced `AnalUnit`, to trigger a transitive analysis error.
 pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace.Index) UpdateNamespaceError!void {
@@ -4472,15 +4472,15 @@ pub fn ensureNamespaceUpToDate(pt: Zcu.PerThread, namespace_index: Zcu.Namespace
 
     // Namespace outdated -- re-scan the type if necessary.
 
-    const inst_info = key.zir_index.resolveFull(ip) orelse return error.LostZirContainerDecl;
+    const inst_info = key.gir_index.resolveFull(ip) orelse return error.LostGirContainerDecl;
     const file = zcu.fileByIndex(inst_info.file);
-    const zir = &file.zir.?;
+    const gir = &file.gir.?;
 
     const decls = switch (container) {
-        .@"struct" => zir.getStructDecl(inst_info.inst).decls,
-        .@"union" => zir.getUnionDecl(inst_info.inst).decls,
-        .@"enum" => zir.getEnumDecl(inst_info.inst).decls,
-        .@"opaque" => zir.getOpaqueDecl(inst_info.inst).decls,
+        .@"struct" => gir.getStructDecl(inst_info.inst).decls,
+        .@"union" => gir.getUnionDecl(inst_info.inst).decls,
+        .@"enum" => gir.getEnumDecl(inst_info.inst).decls,
+        .@"opaque" => gir.getOpaqueDecl(inst_info.inst).decls,
     };
 
     try pt.scanNamespace(namespace_index, decls);
@@ -4541,12 +4541,12 @@ pub fn runCodegen(pt: Zcu.PerThread, func_index: InternPool.Index, air: *Air) Ru
     if (timer.finish(io)) |ns_codegen| report_time: {
         const ip = &zcu.intern_pool;
         const nav = ip.indexToKey(func_index).func.owner_nav;
-        const zir_decl = ip.getNav(nav).srcInst(ip);
+        const gir_decl = ip.getNav(nav).srcInst(ip);
         comp.mutex.lockUncancelable(io);
         defer comp.mutex.unlock(io);
         const tr = &zcu.comp.time_report.?;
         tr.stats.cpu_ns_codegen += ns_codegen;
-        const gop = tr.decl_codegen_ns.getOrPut(comp.gpa, zir_decl) catch |err| switch (err) {
+        const gop = tr.decl_codegen_ns.getOrPut(comp.gpa, gir_decl) catch |err| switch (err) {
             error.OutOfMemory => {
                 comp.setAllocFailure();
                 break :report_time;

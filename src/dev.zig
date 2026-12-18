@@ -18,7 +18,7 @@ pub const Env = enum {
 
     /// - `zig ast-check`
     /// - `zig changelist`
-    /// - `zig dump-zir`
+    /// - `zig dump-gir`
     ast_gen,
 
     /// - ast_gen
@@ -151,7 +151,7 @@ pub const Env = enum {
                 .ast_check_command,
                 .detect_cpu_command,
                 .changelist_command,
-                .dump_zir_command,
+                .dump_gir_command,
                 .llvm_ints_command,
                 .docs_emit,
                 // Avoid dragging networking into zig2.c because it adds dependencies on some
@@ -171,7 +171,7 @@ pub const Env = enum {
             .ast_gen => switch (feature) {
                 .ast_check_command,
                 .changelist_command,
-                .dump_zir_command,
+                .dump_gir_command,
                 .make_executable,
                 .make_writable,
                 .incremental,
@@ -316,7 +316,7 @@ pub const Feature = enum {
     ast_check_command,
     detect_cpu_command,
     changelist_command,
-    dump_zir_command,
+    dump_gir_command,
     llvm_ints_command,
 
     docs_emit,

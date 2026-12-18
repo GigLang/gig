@@ -127,13 +127,13 @@ pub fn run(gpa: Allocator, arena: Allocator, io: Io, args: []const []const u8) !
 
         if (check_ast_flag) {
             if (!force_zon) {
-                var zir = try frontend.AstGen.generate(gpa, tree);
-                defer zir.deinit(gpa);
+                var gir = try frontend.AstGen.generate(gpa, tree);
+                defer gir.deinit(gpa);
 
-                if (zir.hasCompileErrors()) {
+                if (gir.hasCompileErrors()) {
                     var wip_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
                     defer wip_errors.deinit();
-                    try frontend.addZirErrorMessages(&wip_errors, zir, tree, source_code, "<stdin>");
+                    try frontend.addGirErrorMessages(&wip_errors, gir, tree, source_code, "<stdin>");
                     var error_bundle = try wip_errors.toOwnedBundle("");
                     defer error_bundle.deinit(gpa);
                     error_bundle.renderToStderr(io, .{}, color) catch {};
@@ -333,13 +333,13 @@ fn fmtPathFile(
 
         switch (mode) {
             .zig => {
-                var zir = try frontend.AstGen.generate(gpa, tree);
-                defer zir.deinit(gpa);
+                var gir = try frontend.AstGen.generate(gpa, tree);
+                defer gir.deinit(gpa);
 
-                if (zir.hasCompileErrors()) {
+                if (gir.hasCompileErrors()) {
                     var wip_errors: std.zig.ErrorBundle.Wip = try .init(gpa);
                     defer wip_errors.deinit();
-                    try frontend.addZirErrorMessages(&wip_errors, zir, tree, source_code, file_path);
+                    try frontend.addGirErrorMessages(&wip_errors, gir, tree, source_code, file_path);
                     var error_bundle = try wip_errors.toOwnedBundle("");
                     defer error_bundle.deinit(gpa);
                     try error_bundle.renderToStderr(io, .{}, fmt.color);

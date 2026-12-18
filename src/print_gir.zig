@@ -6,12 +6,12 @@ const assert = std.debug.assert;
 const Ast = frontend.Ast;
 const InternPool = @import("InternPool.zig");
 
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 const Zcu = @import("Zcu.zig");
 const LazySrcLoc = Zcu.LazySrcLoc;
 
-/// Write human-readable, debug formatted ZIR code.
-pub fn renderAsText(gpa: Allocator, tree: ?Ast, zir: Zir, bw: *std.Io.Writer) !void {
+/// Write human-readable, debug formatted GIR code.
+pub fn renderAsText(gpa: Allocator, tree: ?Ast, gir: Gir, bw: *std.Io.Writer) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
 
@@ -19,29 +19,29 @@ pub fn renderAsText(gpa: Allocator, tree: ?Ast, zir: Zir, bw: *std.Io.Writer) !v
         .gpa = gpa,
         .arena = arena.allocator(),
         .tree = tree,
-        .code = zir,
+        .code = gir,
         .indent = 0,
         .parent_decl_node = .root,
         .recurse_decls = true,
         .recurse_blocks = true,
     };
 
-    const main_struct_inst: Zir.Inst.Index = .main_struct_inst;
+    const main_struct_inst: Gir.Inst.Index = .main_struct_inst;
     try bw.print("%{d} ", .{@backingInt(main_struct_inst)});
     try writer.writeInstToStream(bw, main_struct_inst);
     try bw.writeAll("\n");
-    const imports_index = zir.extra[@backingInt(Zir.ExtraIndex.imports)];
+    const imports_index = gir.extra[@backingInt(Gir.ExtraIndex.imports)];
     if (imports_index != 0) {
         try bw.writeAll("Imports:\n");
 
-        const extra = zir.extraData(Zir.Inst.Imports, imports_index);
+        const extra = gir.extraData(Gir.Inst.Imports, imports_index);
         var extra_index = extra.end;
 
         for (0..extra.data.imports_len) |_| {
-            const item = zir.extraData(Zir.Inst.Imports.Item, extra_index);
+            const item = gir.extraData(Gir.Inst.Imports.Item, extra_index);
             extra_index = item.end;
 
-            const import_path = zir.nullTerminatedString(item.data.name);
+            const import_path = gir.nullTerminatedString(item.data.name);
             try bw.print("  @import(\"{f}\") ", .{
                 std.zig.fmtString(import_path),
             });
@@ -53,7 +53,7 @@ pub fn renderAsText(gpa: Allocator, tree: ?Ast, zir: Zir, bw: *std.Io.Writer) !v
 
 pub fn renderInstructionContext(
     gpa: Allocator,
-    block: []const Zir.Inst.Index,
+    block: []const Gir.Inst.Index,
     block_index: usize,
     scope_file: *Zcu.File,
     parent_decl_node: Ast.Node.Index,
@@ -67,7 +67,7 @@ pub fn renderInstructionContext(
         .gpa = gpa,
         .arena = arena.allocator(),
         .tree = scope_file.tree,
-        .code = scope_file.zir.?,
+        .code = scope_file.gir.?,
         .indent = if (indent < 2) 2 else indent,
         .parent_decl_node = parent_decl_node,
         .recurse_decls = false,
@@ -86,7 +86,7 @@ pub fn renderInstructionContext(
 
 pub fn renderSingleInstruction(
     gpa: Allocator,
-    inst: Zir.Inst.Index,
+    inst: Gir.Inst.Index,
     scope_file: *Zcu.File,
     parent_decl_node: Ast.Node.Index,
     indent: u32,
@@ -99,7 +99,7 @@ pub fn renderSingleInstruction(
         .gpa = gpa,
         .arena = arena.allocator(),
         .tree = scope_file.tree,
-        .code = scope_file.zir.?,
+        .code = scope_file.gir.?,
         .indent = indent,
         .parent_decl_node = parent_decl_node,
         .recurse_decls = false,
@@ -114,14 +114,14 @@ const Writer = struct {
     gpa: Allocator,
     arena: Allocator,
     tree: ?Ast,
-    code: Zir,
+    code: Gir,
     indent: u32,
     parent_decl_node: Ast.Node.Index,
     recurse_decls: bool,
     recurse_blocks: bool,
 
-    /// Using `std.zig.findLineColumn` whenever we need to resolve a source location makes ZIR
-    /// printing O(N^2), which can have drastic effects - taking a ZIR dump from a few seconds to
+    /// Using `std.zig.findLineColumn` whenever we need to resolve a source location makes GIR
+    /// printing O(N^2), which can have drastic effects - taking a GIR dump from a few seconds to
     /// many minutes. Since we're usually resolving source locations close to one another,
     /// preserving state across source location resolutions speeds things up a lot.
     line_col_cursor: struct {
@@ -182,7 +182,7 @@ const Writer = struct {
     fn writeInstToStream(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) Error!void {
         const tags = self.code.instructions.items(.tag);
         const tag = tags[@backingInt(inst)];
@@ -510,7 +510,7 @@ const Writer = struct {
         }
     }
 
-    fn writeExtended(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeExtended(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const extended = self.code.instructions.items(.data)[@backingInt(inst)].extended;
         try stream.print("{s}(", .{@tagName(extended.opcode)});
         switch (extended.opcode) {
@@ -529,7 +529,7 @@ const Writer = struct {
 
             .builtin_src => {
                 try stream.writeAll("))");
-                const inst_data = self.code.extraData(Zir.Inst.LineColumn, extended.operand).data;
+                const inst_data = self.code.extraData(Gir.Inst.LineColumn, extended.operand).data;
                 try stream.print(":{d}:{d}", .{ inst_data.line + 1, inst_data.column + 1 });
             },
 
@@ -580,7 +580,7 @@ const Writer = struct {
             .gig_scope_begin,
             .gig_scope_cancel,
             => {
-                const inst_data = self.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+                const inst_data = self.code.extraData(Gir.Inst.UnNode, extended.operand).data;
                 try self.writeInstRef(stream, inst_data.operand);
                 try stream.writeAll(")) ");
                 try self.writeSrcNode(stream, inst_data.node);
@@ -594,13 +594,13 @@ const Writer = struct {
             },
 
             .gig_region_begin => {
-                const extra = self.code.extraData(Zir.Inst.GigRegionBegin, extended.operand).data;
+                const extra = self.code.extraData(Gir.Inst.GigRegionBegin, extended.operand).data;
                 try stream.print("name={q})) ", .{self.code.nullTerminatedString(extra.name)});
                 try self.writeSrcNode(stream, extra.node);
             },
 
             .gig_unsafe_block => {
-                const extra = self.code.extraData(Zir.Inst.GigUnsafeBlock, extended.operand);
+                const extra = self.code.extraData(Gir.Inst.GigUnsafeBlock, extended.operand);
                 const body = self.code.bodySlice(extra.end, extra.data.body_len);
                 try stream.writeAll("{\n");
                 try self.writeBracedBody(stream, body);
@@ -619,7 +619,7 @@ const Writer = struct {
             .gig_scope_end,
             .gig_spawn,
             => {
-                const inst_data = self.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+                const inst_data = self.code.extraData(Gir.Inst.BinNode, extended.operand).data;
                 try self.writeInstRef(stream, inst_data.lhs);
                 try stream.writeAll(", ");
                 try self.writeInstRef(stream, inst_data.rhs);
@@ -628,8 +628,8 @@ const Writer = struct {
             },
 
             .round_op => {
-                const round_op: Zir.Inst.RoundOp = @fromBackingInt(@intCast(extended.small));
-                const inst_data = self.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+                const round_op: Gir.Inst.RoundOp = @fromBackingInt(@intCast(extended.small));
+                const inst_data = self.code.extraData(Gir.Inst.BinNode, extended.operand).data;
                 try stream.print("{s}, ", .{@tagName(round_op)});
                 try self.writeInstRef(stream, inst_data.lhs);
                 try stream.writeAll(", ");
@@ -639,8 +639,8 @@ const Writer = struct {
             },
 
             .reify_slice_arg_ty => {
-                const reify_slice_arg_info: Zir.Inst.ReifySliceArgInfo = @fromBackingInt(@intCast(extended.small));
-                const extra = self.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+                const reify_slice_arg_info: Gir.Inst.ReifySliceArgInfo = @fromBackingInt(@intCast(extended.small));
+                const extra = self.code.extraData(Gir.Inst.UnNode, extended.operand).data;
                 try stream.print("{t}, ", .{reify_slice_arg_info});
                 try self.writeInstRef(stream, extra.operand);
                 try stream.writeAll(")) ");
@@ -648,7 +648,7 @@ const Writer = struct {
             },
 
             .reify_pointer => {
-                const extra = self.code.extraData(Zir.Inst.ReifyPointer, extended.operand).data;
+                const extra = self.code.extraData(Gir.Inst.ReifyPointer, extended.operand).data;
                 try self.writeInstRef(stream, extra.size);
                 try stream.writeAll(", ");
                 try self.writeInstRef(stream, extra.attrs);
@@ -660,7 +660,7 @@ const Writer = struct {
                 try self.writeSrcNode(stream, extra.node);
             },
             .reify_fn => {
-                const extra = self.code.extraData(Zir.Inst.ReifyFn, extended.operand).data;
+                const extra = self.code.extraData(Gir.Inst.ReifyFn, extended.operand).data;
                 try self.writeInstRef(stream, extra.param_types);
                 try stream.writeAll(", ");
                 try self.writeInstRef(stream, extra.param_attrs);
@@ -672,8 +672,8 @@ const Writer = struct {
                 try self.writeSrcNode(stream, extra.node);
             },
             .reify_struct => {
-                const extra = self.code.extraData(Zir.Inst.ReifyStruct, extended.operand).data;
-                const name_strat: Zir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
+                const extra = self.code.extraData(Gir.Inst.ReifyStruct, extended.operand).data;
+                const name_strat: Gir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
                 try stream.print("line({d}), {t}, ", .{ extra.src_line, name_strat });
                 try self.writeInstRef(stream, extra.layout);
                 try stream.writeAll(", ");
@@ -691,8 +691,8 @@ const Writer = struct {
                 try self.writeSrcNode(stream, .zero);
             },
             .reify_union => {
-                const extra = self.code.extraData(Zir.Inst.ReifyUnion, extended.operand).data;
-                const name_strat: Zir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
+                const extra = self.code.extraData(Gir.Inst.ReifyUnion, extended.operand).data;
+                const name_strat: Gir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
                 try stream.print("line({d}), {t}, ", .{ extra.src_line, name_strat });
                 try self.writeInstRef(stream, extra.layout);
                 try stream.writeAll(", ");
@@ -710,8 +710,8 @@ const Writer = struct {
                 try self.writeSrcNode(stream, .zero);
             },
             .reify_enum => {
-                const extra = self.code.extraData(Zir.Inst.ReifyEnum, extended.operand).data;
-                const name_strat: Zir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
+                const extra = self.code.extraData(Gir.Inst.ReifyEnum, extended.operand).data;
+                const name_strat: Gir.Inst.NameStrategy = @fromBackingInt(@intCast(extended.small));
                 try stream.print("line({d}), {t}, ", .{ extra.src_line, name_strat });
                 try self.writeInstRef(stream, extra.tag_ty);
                 try stream.writeAll(", ");
@@ -727,7 +727,7 @@ const Writer = struct {
                 try self.writeSrcNode(stream, .zero);
             },
             .reify_spirv_type => {
-                const extra = self.code.extraData(Zir.Inst.ReifySpirvType, extended.operand).data;
+                const extra = self.code.extraData(Gir.Inst.ReifySpirvType, extended.operand).data;
                 try stream.print("line({d}), ", .{extra.src_line});
                 try self.writeInstRef(stream, extra.operand);
                 try stream.writeAll(")) ");
@@ -752,13 +752,13 @@ const Writer = struct {
         }
     }
 
-    fn writeExtNode(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
+    fn writeExtNode(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
         try stream.writeAll(")) ");
         const src_node: Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
         try self.writeSrcNode(stream, src_node);
     }
 
-    fn writeArrayInitElemType(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeArrayInitElemType(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].bin;
         try self.writeInstRef(stream, inst_data.lhs);
         try stream.print(", {d})", .{@backingInt(inst_data.rhs)});
@@ -767,7 +767,7 @@ const Writer = struct {
     fn writeUnNode(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) Error!void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].un_node;
         try self.writeInstRef(stream, inst_data.operand);
@@ -778,7 +778,7 @@ const Writer = struct {
     fn writeUnTok(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) Error!void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].un_tok;
         try self.writeInstRef(stream, inst_data.operand);
@@ -789,10 +789,10 @@ const Writer = struct {
     fn writeValidateDestructure(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) Error!void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.ValidateDestructure, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.ValidateDestructure, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.operand);
         try stream.print(", {d}) (destructure=", .{extra.expect_len});
         try self.writeSrcNode(stream, extra.destructure_node);
@@ -803,10 +803,10 @@ const Writer = struct {
     fn writeValidateArrayInitTy(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) Error!void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.ArrayInit, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.ArrayInit, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.ty);
         try stream.print(", {d}) ", .{extra.init_count});
         try self.writeSrcNode(stream, inst_data.src_node);
@@ -815,10 +815,10 @@ const Writer = struct {
     fn writeArrayTypeSentinel(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) Error!void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.ArrayTypeSentinel, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.ArrayTypeSentinel, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.len);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.sentinel);
@@ -831,7 +831,7 @@ const Writer = struct {
     fn writePtrType(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) Error!void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].ptr_type;
         const str_raw = if (inst_data.flags.is_raw) "raw, " else "";
@@ -839,7 +839,7 @@ const Writer = struct {
         const str_const = if (!inst_data.flags.is_mutable) "const, " else "";
         const str_volatile = if (inst_data.flags.is_volatile) "volatile, " else "";
         _ = str_raw;
-        const extra = self.code.extraData(Zir.Inst.PtrType, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.PtrType, inst_data.payload_index);
         try self.writeInstRef(stream, extra.data.elem_type);
         try stream.print(", {s}{s}{s}{s}", .{
             str_allowzero,
@@ -850,37 +850,37 @@ const Writer = struct {
         var extra_index = extra.end;
         if (inst_data.flags.has_sentinel) {
             try stream.writeAll(", ");
-            try self.writeInstRef(stream, @as(Zir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index]))));
+            try self.writeInstRef(stream, @as(Gir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index]))));
             extra_index += 1;
         }
         if (inst_data.flags.has_align) {
             try stream.writeAll(", align(");
-            try self.writeInstRef(stream, @as(Zir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index]))));
+            try self.writeInstRef(stream, @as(Gir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index]))));
             extra_index += 1;
             if (inst_data.flags.has_bit_range) {
                 const bit_start = extra_index + @intFromBool(inst_data.flags.has_addrspace);
                 try stream.writeAll(":");
-                try self.writeInstRef(stream, @as(Zir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[bit_start]))));
+                try self.writeInstRef(stream, @as(Gir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[bit_start]))));
                 try stream.writeAll(":");
-                try self.writeInstRef(stream, @as(Zir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[bit_start + 1]))));
+                try self.writeInstRef(stream, @as(Gir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[bit_start + 1]))));
             }
             try stream.writeAll(")");
         }
         if (inst_data.flags.has_addrspace) {
             try stream.writeAll(", addrspace(");
-            try self.writeInstRef(stream, @as(Zir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index]))));
+            try self.writeInstRef(stream, @as(Gir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index]))));
             try stream.writeAll(")");
         }
         try stream.writeAll(") ");
         try self.writeSrcNode(stream, extra.data.src_node);
     }
 
-    fn writeInt(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeInt(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].int;
         try stream.print("{d})", .{inst_data});
     }
 
-    fn writeIntBig(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeIntBig(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].str;
         const byte_count = inst_data.len * @sizeOf(std.math.big.Limb);
         const limb_bytes = self.code.string_bytes[@backingInt(inst_data.start)..][0..byte_count];
@@ -899,14 +899,14 @@ const Writer = struct {
         try stream.print("{s})", .{as_string});
     }
 
-    fn writeFloat(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeFloat(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const number = self.code.instructions.items(.data)[@backingInt(inst)].float;
         try stream.print("{d})", .{number});
     }
 
-    fn writeFloat128(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeFloat128(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.Float128, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.Float128, inst_data.payload_index).data;
         const number = extra.get();
         // TODO improve std.format to be able to print f128 values
         try stream.print("{d}) ", .{@as(f64, @floatCast(number))});
@@ -916,16 +916,16 @@ const Writer = struct {
     fn writeStr(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) Error!void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].str;
         const str = inst_data.get(self.code);
         try stream.print("\"{f}\")", .{std.zig.fmtString(str)});
     }
 
-    fn writeSliceStart(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeSliceStart(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.SliceStart, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.SliceStart, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.lhs);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.start);
@@ -933,9 +933,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeSliceEnd(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeSliceEnd(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.SliceEnd, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.SliceEnd, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.lhs);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.start);
@@ -945,9 +945,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeSliceSentinel(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeSliceSentinel(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.SliceSentinel, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.SliceSentinel, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.lhs);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.start);
@@ -959,9 +959,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeSliceLength(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeSliceLength(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.SliceLength, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.SliceLength, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.lhs);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.start);
@@ -975,9 +975,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeUnionInit(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeUnionInit(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.UnionInit, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.UnionInit, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.union_type);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.field_name);
@@ -987,9 +987,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeShuffle(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeShuffle(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.Shuffle, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.Shuffle, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.elem_type);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.a);
@@ -1001,8 +1001,8 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeSelect(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const extra = self.code.extraData(Zir.Inst.Select, extended.operand).data;
+    fn writeSelect(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const extra = self.code.extraData(Gir.Inst.Select, extended.operand).data;
         try self.writeInstRef(stream, extra.elem_type);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.pred);
@@ -1014,9 +1014,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, extra.node);
     }
 
-    fn writeMulAdd(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeMulAdd(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.MulAdd, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.MulAdd, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.mulend1);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.mulend2);
@@ -1026,9 +1026,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeFromBackingInt(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeFromBackingInt(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.FromBackingInt, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.FromBackingInt, inst_data.payload_index);
         try self.writeInstRef(stream, extra.data.result_type);
         try stream.writeAll(", ");
         try self.writeBracedBody(stream, self.code.bodySlice(extra.end, extra.data.body_len));
@@ -1036,9 +1036,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeBuiltinCall(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeBuiltinCall(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.BuiltinCall, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.BuiltinCall, inst_data.payload_index).data;
 
         try self.writeFlag(stream, "nodiscard ", extra.flags.ensure_result_used);
         try self.writeFlag(stream, "nosuspend ", extra.flags.is_nosuspend);
@@ -1052,10 +1052,10 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeFieldParentPtr(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const extra = self.code.extraData(Zir.Inst.FieldParentPtr, extended.operand).data;
-        const FlagsInt = @typeInfo(Zir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
-        const flags: Zir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
+    fn writeFieldParentPtr(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const extra = self.code.extraData(Gir.Inst.FieldParentPtr, extended.operand).data;
+        const FlagsInt = @typeInfo(Gir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
+        const flags: Gir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
         if (flags.align_cast) try stream.writeAll("align_cast, ");
         if (flags.addrspace_cast) try stream.writeAll("addrspace_cast, ");
         if (flags.const_cast) try stream.writeAll("const_cast, ");
@@ -1069,9 +1069,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, extra.src_node);
     }
 
-    fn writeParam(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeParam(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_tok;
-        const extra = self.code.extraData(Zir.Inst.Param, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.Param, inst_data.payload_index);
         const body = self.code.bodySlice(extra.end, extra.data.type.body_len);
         try stream.print("\"{f}\", ", .{
             std.zig.fmtString(self.code.nullTerminatedString(extra.data.name)),
@@ -1084,9 +1084,9 @@ const Writer = struct {
         try self.writeSrcTok(stream, inst_data.src_tok);
     }
 
-    fn writePlNodeBin(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writePlNodeBin(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.Bin, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.lhs);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.rhs);
@@ -1094,9 +1094,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writePlNodeMultiOp(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writePlNodeMultiOp(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.MultiOp, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.MultiOp, inst_data.payload_index);
         const args = self.code.refSlice(extra.end, extra.data.operands_len);
         try stream.writeAll("{");
         for (args, 0..) |arg, i| {
@@ -1107,24 +1107,24 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeElemValImm(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeElemValImm(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].elem_val_imm;
         try self.writeInstRef(stream, inst_data.operand);
         try stream.print(", {d})", .{inst_data.idx});
     }
 
-    fn writeArrayInitElemPtr(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeArrayInitElemPtr(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.ElemPtrImm, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.ElemPtrImm, inst_data.payload_index).data;
 
         try self.writeInstRef(stream, extra.ptr);
         try stream.print(", {d}) ", .{extra.index});
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writePlNodeExport(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writePlNodeExport(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.Export, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.Export, inst_data.payload_index).data;
 
         try self.writeInstRef(stream, extra.exported);
         try stream.writeAll(", ");
@@ -1133,9 +1133,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeValidateArrayInitRefTy(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeValidateArrayInitRefTy(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.ArrayInitRefTy, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.ArrayInitRefTy, inst_data.payload_index).data;
 
         try self.writeInstRef(stream, extra.ptr_ty);
         try stream.writeAll(", ");
@@ -1143,14 +1143,14 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeStructInit(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeStructInit(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.StructInit, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.StructInit, inst_data.payload_index);
         var field_i: u32 = 0;
         var extra_index = extra.end;
 
         while (field_i < extra.data.fields_len) : (field_i += 1) {
-            const item = self.code.extraData(Zir.Inst.StructInit.Item, extra_index);
+            const item = self.code.extraData(Gir.Inst.StructInit.Item, extra_index);
             extra_index = item.end;
 
             if (field_i != 0) {
@@ -1167,8 +1167,8 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeCmpxchg(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const extra = self.code.extraData(Zir.Inst.Cmpxchg, extended.operand).data;
+    fn writeCmpxchg(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const extra = self.code.extraData(Gir.Inst.Cmpxchg, extended.operand).data;
 
         try self.writeInstRef(stream, extra.ptr);
         try stream.writeAll(", ");
@@ -1183,10 +1183,10 @@ const Writer = struct {
         try self.writeSrcNode(stream, extra.node);
     }
 
-    fn writePtrCastFull(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const FlagsInt = @typeInfo(Zir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
-        const flags: Zir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
-        const extra = self.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    fn writePtrCastFull(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const FlagsInt = @typeInfo(Gir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
+        const flags: Gir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
+        const extra = self.code.extraData(Gir.Inst.BinNode, extended.operand).data;
         if (flags.ptr_cast) try stream.writeAll("ptr_cast, ");
         if (flags.align_cast) try stream.writeAll("align_cast, ");
         if (flags.addrspace_cast) try stream.writeAll("addrspace_cast, ");
@@ -1199,10 +1199,10 @@ const Writer = struct {
         try self.writeSrcNode(stream, extra.node);
     }
 
-    fn writePtrCastNoDest(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const FlagsInt = @typeInfo(Zir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
-        const flags: Zir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
-        const extra = self.code.extraData(Zir.Inst.UnNode, extended.operand).data;
+    fn writePtrCastNoDest(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const FlagsInt = @typeInfo(Gir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
+        const flags: Gir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
+        const extra = self.code.extraData(Gir.Inst.UnNode, extended.operand).data;
         if (flags.const_cast) try stream.writeAll("const_cast, ");
         if (flags.volatile_cast) try stream.writeAll("volatile_cast, ");
         try self.writeInstRef(stream, extra.operand);
@@ -1210,9 +1210,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, extra.node);
     }
 
-    fn writeAtomicLoad(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeAtomicLoad(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.AtomicLoad, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.AtomicLoad, inst_data.payload_index).data;
 
         try self.writeInstRef(stream, extra.elem_type);
         try stream.writeAll(", ");
@@ -1223,9 +1223,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeAtomicStore(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeAtomicStore(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.AtomicStore, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.AtomicStore, inst_data.payload_index).data;
 
         try self.writeInstRef(stream, extra.ptr);
         try stream.writeAll(", ");
@@ -1236,9 +1236,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeAtomicRmw(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeAtomicRmw(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.AtomicRmw, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.AtomicRmw, inst_data.payload_index).data;
 
         try self.writeInstRef(stream, extra.ptr);
         try stream.writeAll(", ");
@@ -1251,14 +1251,14 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeStructInitAnon(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeStructInitAnon(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.StructInitAnon, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.StructInitAnon, inst_data.payload_index);
         var field_i: u32 = 0;
         var extra_index = extra.end;
 
         while (field_i < extra.data.fields_len) : (field_i += 1) {
-            const item = self.code.extraData(Zir.Inst.StructInitAnon.Item, extra_index);
+            const item = self.code.extraData(Gir.Inst.StructInitAnon.Item, extra_index);
             extra_index = item.end;
 
             const field_name = self.code.nullTerminatedString(item.data.field_name);
@@ -1272,18 +1272,18 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeStructInitFieldType(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeStructInitFieldType(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.FieldType, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.FieldType, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.container_type);
         const field_name = self.code.nullTerminatedString(extra.name_start);
         try stream.print(", {s}) ", .{field_name});
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeFieldTypeRef(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeFieldTypeRef(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.FieldTypeRef, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.FieldTypeRef, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.container_type);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.field_name);
@@ -1291,8 +1291,8 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeNodeMultiOp(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const extra = self.code.extraData(Zir.Inst.NodeMultiOp, extended.operand);
+    fn writeNodeMultiOp(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const extra = self.code.extraData(Gir.Inst.NodeMultiOp, extended.operand);
         const operands = self.code.refSlice(extra.end, extended.small);
 
         for (operands, 0..) |operand, i| {
@@ -1306,7 +1306,7 @@ const Writer = struct {
     fn writeInstNode(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) Error!void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].inst_node;
         try self.writeInstIndex(stream, inst_data.inst);
@@ -1317,11 +1317,11 @@ const Writer = struct {
     fn writeAsm(
         self: *Writer,
         stream: *std.Io.Writer,
-        extended: Zir.Inst.Extended.InstData,
+        extended: Gir.Inst.Extended.InstData,
         tmpl_is_expr: bool,
     ) !void {
-        const extra = self.code.extraData(Zir.Inst.Asm, extended.operand);
-        const small: Zir.Inst.Asm.Small = @bitCast(extended.small);
+        const extra = self.code.extraData(Gir.Inst.Asm, extended.operand);
+        const small: Gir.Inst.Asm.Small = @bitCast(extended.small);
 
         try self.writeFlag(stream, "volatile, ", small.is_volatile);
         if (tmpl_is_expr) {
@@ -1337,7 +1337,7 @@ const Writer = struct {
         {
             var i: usize = 0;
             while (i < small.outputs_len) : (i += 1) {
-                const output = self.code.extraData(Zir.Inst.Asm.Output, extra_i);
+                const output = self.code.extraData(Gir.Inst.Asm.Output, extra_i);
                 extra_i = output.end;
 
                 const is_type = @as(u1, @truncate(output_type_bits)) != 0;
@@ -1356,7 +1356,7 @@ const Writer = struct {
         {
             var i: usize = 0;
             while (i < small.inputs_len) : (i += 1) {
-                const input = self.code.extraData(Zir.Inst.Asm.Input, extra_i);
+                const input = self.code.extraData(Gir.Inst.Asm.Input, extra_i);
                 extra_i = input.end;
 
                 const name = self.code.nullTerminatedString(input.data.name);
@@ -1375,8 +1375,8 @@ const Writer = struct {
         try self.writeSrcNode(stream, extra.data.src_node);
     }
 
-    fn writeOverflowArithmetic(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const extra = self.code.extraData(Zir.Inst.BinNode, extended.operand).data;
+    fn writeOverflowArithmetic(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const extra = self.code.extraData(Gir.Inst.BinNode, extended.operand).data;
 
         try self.writeInstRef(stream, extra.lhs);
         try stream.writeAll(", ");
@@ -1388,13 +1388,13 @@ const Writer = struct {
     fn writeCall(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
         comptime kind: enum { direct, field },
     ) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
         const ExtraType = switch (kind) {
-            .direct => Zir.Inst.Call,
-            .field => Zir.Inst.FieldCall,
+            .direct => Gir.Inst.Call,
+            .field => Gir.Inst.FieldCall,
         };
         const extra = self.code.extraData(ExtraType, inst_data.payload_index);
         const args_len = extra.data.flags.args_len;
@@ -1438,18 +1438,18 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeBlock(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeBlock(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.Block, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.Block, inst_data.payload_index);
         const body = self.code.bodySlice(extra.end, extra.data.body_len);
         try self.writeBracedBody(stream, body);
         try stream.writeAll(") ");
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeBlockComptime(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeBlockComptime(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.BlockComptime, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.BlockComptime, inst_data.payload_index);
         const body = self.code.bodySlice(extra.end, extra.data.body_len);
         try stream.print("reason={s}, ", .{@tagName(extra.data.reason)});
         try self.writeBracedBody(stream, body);
@@ -1457,9 +1457,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeCondBr(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeCondBr(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.CondBr, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.CondBr, inst_data.payload_index);
         const then_body = self.code.bodySlice(extra.end, extra.data.then_body_len);
         const else_body = self.code.bodySlice(extra.end + then_body.len, extra.data.else_body_len);
         try self.writeInstRef(stream, extra.data.condition);
@@ -1471,9 +1471,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeTry(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeTry(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.Try, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.Try, inst_data.payload_index);
         const body = self.code.bodySlice(extra.end, extra.data.body_len);
         try self.writeInstRef(stream, extra.data.operand);
         try stream.writeAll(", ");
@@ -1482,7 +1482,7 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeStructDecl(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeStructDecl(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const struct_decl = self.code.getStructDecl(inst);
 
         const prev_parent_decl_node = self.parent_decl_node;
@@ -1546,7 +1546,7 @@ const Writer = struct {
         try self.writeSrcNode(stream, .zero);
     }
 
-    fn writeUnionDecl(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeUnionDecl(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const union_decl = self.code.getUnionDecl(inst);
 
         const prev_parent_decl_node = self.parent_decl_node;
@@ -1624,7 +1624,7 @@ const Writer = struct {
         try self.writeSrcNode(stream, .zero);
     }
 
-    fn writeEnumDecl(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeEnumDecl(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const enum_decl = self.code.getEnumDecl(inst);
 
         const prev_parent_decl_node = self.parent_decl_node;
@@ -1673,7 +1673,7 @@ const Writer = struct {
         try self.writeSrcNode(stream, .zero);
     }
 
-    fn writeOpaqueDecl(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeOpaqueDecl(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const opaque_decl = self.code.getOpaqueDecl(inst);
 
         const prev_parent_decl_node = self.parent_decl_node;
@@ -1690,10 +1690,10 @@ const Writer = struct {
         try self.writeSrcNode(stream, .zero);
     }
 
-    fn writeTupleDecl(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
+    fn writeTupleDecl(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
         const fields_len = extended.small;
         assert(fields_len != 0);
-        const extra = self.code.extraData(Zir.Inst.TupleDecl, extended.operand);
+        const extra = self.code.extraData(Gir.Inst.TupleDecl, extended.operand);
 
         var extra_index = extra.end;
 
@@ -1719,10 +1719,10 @@ const Writer = struct {
     fn writeErrorSetDecl(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.ErrorSetDecl, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.ErrorSetDecl, inst_data.payload_index);
 
         try stream.writeAll("{\n");
         self.indent += 2;
@@ -1730,7 +1730,7 @@ const Writer = struct {
         var extra_index = @as(u32, @intCast(extra.end));
         const extra_index_end = extra_index + extra.data.fields_len;
         while (extra_index < extra_index_end) : (extra_index += 1) {
-            const name_index: Zir.NullTerminatedString = @fromBackingInt(@intCast(self.code.extra[extra_index]));
+            const name_index: Gir.NullTerminatedString = @fromBackingInt(@intCast(self.code.extra[extra_index]));
             const name = self.code.nullTerminatedString(name_index);
             try stream.splatByteAll(' ', self.indent);
             try stream.print("{f},\n", .{frontend.fmtIdP(name)});
@@ -1746,46 +1746,46 @@ const Writer = struct {
     fn writeSwitchBlock(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) !void {
-        const zir_switch = self.code.getSwitchBlock(inst);
-        var extra_index = zir_switch.end;
+        const gir_switch = self.code.getSwitchBlock(inst);
+        var extra_index = gir_switch.end;
 
-        try self.writeInstRef(stream, zir_switch.main_operand);
+        try self.writeInstRef(stream, gir_switch.main_operand);
 
         self.indent += 2;
 
-        if (zir_switch.non_err_case) |non_err_case| {
+        if (gir_switch.non_err_case) |non_err_case| {
             if (non_err_case.operand_is_ref) try stream.writeAll(" ref");
 
             try stream.writeAll(",\n");
             try stream.splatByteAll(' ', self.indent);
 
-            try self.writeSwitchCaptures(stream, non_err_case.capture, false, inst, &zir_switch);
+            try self.writeSwitchCaptures(stream, non_err_case.capture, false, inst, &gir_switch);
 
             try stream.writeAll("non_err => ");
             try self.writeBracedBody(stream, non_err_case.body);
             try stream.writeAll(" ");
-            try self.writeSrcNode(stream, zir_switch.catch_or_if_src_node_offset.unwrap().?);
+            try self.writeSrcNode(stream, gir_switch.catch_or_if_src_node_offset.unwrap().?);
         }
-        if (zir_switch.else_case) |else_case| {
+        if (gir_switch.else_case) |else_case| {
             try stream.writeAll(",\n");
             try stream.splatByteAll(' ', self.indent);
 
-            try self.writeSwitchCaptures(stream, else_case.capture, else_case.has_tag_capture, inst, &zir_switch);
+            try self.writeSwitchCaptures(stream, else_case.capture, else_case.has_tag_capture, inst, &gir_switch);
             if (else_case.is_inline) try stream.writeAll("inline ");
 
             try stream.writeAll("else => ");
             try self.writeBracedBody(stream, else_case.body);
         }
 
-        var case_it = zir_switch.iterateCases();
+        var case_it = gir_switch.iterateCases();
         while (case_it.next()) |case| {
             try stream.writeAll(",\n");
             try stream.splatByteAll(' ', self.indent);
 
             const prong_info = case.prong_info;
-            try self.writeSwitchCaptures(stream, prong_info.capture, prong_info.has_tag_capture, inst, &zir_switch);
+            try self.writeSwitchCaptures(stream, prong_info.capture, prong_info.has_tag_capture, inst, &gir_switch);
             if (prong_info.is_inline) try stream.writeAll("inline ");
 
             const prong_body = self.code.bodySlice(extra_index, prong_info.body_len);
@@ -1854,43 +1854,43 @@ const Writer = struct {
         self.indent -= 2;
 
         try stream.writeAll(") ");
-        try self.writeSrcNode(stream, zir_switch.switch_src_node_offset);
+        try self.writeSrcNode(stream, gir_switch.switch_src_node_offset);
     }
 
     fn writeSwitchCaptures(
         self: *Writer,
         stream: *std.Io.Writer,
-        capture: Zir.Inst.SwitchBlock.ProngInfo.Capture,
+        capture: Gir.Inst.SwitchBlock.ProngInfo.Capture,
         has_tag_capture: bool,
-        switch_inst: Zir.Inst.Index,
-        zir_switch: *const Zir.UnwrappedSwitchBlock,
+        switch_inst: Gir.Inst.Index,
+        gir_switch: *const Gir.UnwrappedSwitchBlock,
     ) !void {
         if (capture != .none) {
             try stream.print("{t}=", .{capture});
-            const capture_inst = zir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
+            const capture_inst = gir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
             try self.writeInstIndex(stream, capture_inst);
             try stream.writeAll(" ");
         }
         if (has_tag_capture) {
             try stream.writeAll("tag=");
-            const capture_inst = zir_switch.tag_capture_placeholder.unwrap() orelse switch_inst;
+            const capture_inst = gir_switch.tag_capture_placeholder.unwrap() orelse switch_inst;
             try self.writeInstIndex(stream, capture_inst);
             try stream.writeAll(" ");
         }
     }
 
-    fn writePlNodeField(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writePlNodeField(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.Field, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.Field, inst_data.payload_index).data;
         const name = self.code.nullTerminatedString(extra.field_name_start);
         try self.writeInstRef(stream, extra.lhs);
         try stream.print(", \"{f}\") ", .{std.zig.fmtString(name)});
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writePlNodeFieldNamed(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writePlNodeFieldNamed(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.FieldNamed, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.FieldNamed, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.lhs);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.field_name);
@@ -1898,9 +1898,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeAs(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeAs(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.As, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.As, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.dest_type);
         try stream.writeAll(", ");
         try self.writeInstRef(stream, extra.operand);
@@ -1911,7 +1911,7 @@ const Writer = struct {
     fn writeNode(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) Error!void {
         const src_node = self.code.instructions.items(.data)[@backingInt(inst)].node;
         try stream.writeAll(") ");
@@ -1921,7 +1921,7 @@ const Writer = struct {
     fn writeStrTok(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
     ) Error!void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].str_tok;
         const str = inst_data.get(self.code);
@@ -1929,7 +1929,7 @@ const Writer = struct {
         try self.writeSrcTok(stream, inst_data.src_tok);
     }
 
-    fn writeStrOp(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeStrOp(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].str_op;
         const str = inst_data.getStr(self.code);
         try self.writeInstRef(stream, inst_data.operand);
@@ -1939,22 +1939,22 @@ const Writer = struct {
     fn writeFunc(
         self: *Writer,
         stream: *std.Io.Writer,
-        inst: Zir.Inst.Index,
+        inst: Gir.Inst.Index,
         inferred_error_set: bool,
     ) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.Func, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.Func, inst_data.payload_index);
 
         var extra_index = extra.end;
-        var ret_ty_ref: Zir.Inst.Ref = .none;
-        var ret_ty_body: []const Zir.Inst.Index = &.{};
+        var ret_ty_ref: Gir.Inst.Ref = .none;
+        var ret_ty_body: []const Gir.Inst.Index = &.{};
 
         switch (extra.data.ret_ty.body_len) {
             0 => {
                 ret_ty_ref = .void_type;
             },
             1 => {
-                ret_ty_ref = @as(Zir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index])));
+                ret_ty_ref = @as(Gir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index])));
                 extra_index += 1;
             },
             else => {
@@ -1966,9 +1966,9 @@ const Writer = struct {
         const body = self.code.bodySlice(extra_index, extra.data.body_len);
         extra_index += body.len;
 
-        var src_locs: Zir.Inst.Func.SrcLocs = undefined;
+        var src_locs: Gir.Inst.Func.SrcLocs = undefined;
         if (body.len != 0) {
-            src_locs = self.code.extraData(Zir.Inst.Func.SrcLocs, extra_index).data;
+            src_locs = self.code.extraData(Gir.Inst.Func.SrcLocs, extra_index).data;
         }
         return self.writeFuncCommon(
             stream,
@@ -1989,15 +1989,15 @@ const Writer = struct {
         );
     }
 
-    fn writeFuncFancy(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeFuncFancy(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.FuncFancy, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.FuncFancy, inst_data.payload_index);
 
         var extra_index: usize = extra.end;
-        var cc_ref: Zir.Inst.Ref = .none;
-        var cc_body: []const Zir.Inst.Index = &.{};
-        var ret_ty_ref: Zir.Inst.Ref = .none;
-        var ret_ty_body: []const Zir.Inst.Index = &.{};
+        var cc_ref: Gir.Inst.Ref = .none;
+        var cc_body: []const Gir.Inst.Index = &.{};
+        var ret_ty_ref: Gir.Inst.Ref = .none;
+        var ret_ty_body: []const Gir.Inst.Index = &.{};
 
         if (extra.data.bits.has_cc_body) {
             const body_len = self.code.extra[extra_index];
@@ -2005,7 +2005,7 @@ const Writer = struct {
             cc_body = self.code.bodySlice(extra_index, body_len);
             extra_index += cc_body.len;
         } else if (extra.data.bits.has_cc_ref) {
-            cc_ref = @as(Zir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index])));
+            cc_ref = @as(Gir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index])));
             extra_index += 1;
         }
         if (extra.data.bits.has_ret_ty_body) {
@@ -2014,7 +2014,7 @@ const Writer = struct {
             ret_ty_body = self.code.bodySlice(extra_index, body_len);
             extra_index += ret_ty_body.len;
         } else if (extra.data.bits.has_ret_ty_ref) {
-            ret_ty_ref = @as(Zir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index])));
+            ret_ty_ref = @as(Gir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index])));
             extra_index += 1;
         }
 
@@ -2030,9 +2030,9 @@ const Writer = struct {
         const body = self.code.bodySlice(extra_index, extra.data.body_len);
         extra_index += body.len;
 
-        var src_locs: Zir.Inst.Func.SrcLocs = undefined;
+        var src_locs: Gir.Inst.Func.SrcLocs = undefined;
         if (body.len != 0) {
-            src_locs = self.code.extraData(Zir.Inst.Func.SrcLocs, extra_index).data;
+            src_locs = self.code.extraData(Gir.Inst.Func.SrcLocs, extra_index).data;
         }
         return self.writeFuncCommon(
             stream,
@@ -2051,18 +2051,18 @@ const Writer = struct {
         );
     }
 
-    fn writeAllocExtended(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const extra = self.code.extraData(Zir.Inst.AllocExtended, extended.operand);
-        const small = @as(Zir.Inst.AllocExtended.Small, @bitCast(extended.small));
+    fn writeAllocExtended(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const extra = self.code.extraData(Gir.Inst.AllocExtended, extended.operand);
+        const small = @as(Gir.Inst.AllocExtended.Small, @bitCast(extended.small));
 
         var extra_index: usize = extra.end;
-        const type_inst: Zir.Inst.Ref = if (!small.has_type) .none else blk: {
-            const type_inst = @as(Zir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index])));
+        const type_inst: Gir.Inst.Ref = if (!small.has_type) .none else blk: {
+            const type_inst = @as(Gir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index])));
             extra_index += 1;
             break :blk type_inst;
         };
-        const align_inst: Zir.Inst.Ref = if (!small.has_align) .none else blk: {
-            const align_inst = @as(Zir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index])));
+        const align_inst: Gir.Inst.Ref = if (!small.has_align) .none else blk: {
+            const align_inst = @as(Gir.Inst.Ref, @fromBackingInt(@intCast(self.code.extra[extra_index])));
             extra_index += 1;
             break :blk align_inst;
         };
@@ -2074,8 +2074,8 @@ const Writer = struct {
         try self.writeSrcNode(stream, extra.data.src_node);
     }
 
-    fn writeTypeofPeer(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const extra = self.code.extraData(Zir.Inst.TypeOfPeer, extended.operand);
+    fn writeTypeofPeer(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const extra = self.code.extraData(Gir.Inst.TypeOfPeer, extended.operand);
         const body = self.code.bodySlice(extra.data.body_index, extra.data.body_len);
         try self.writeBracedBody(stream, body);
         try stream.writeAll(",[");
@@ -2087,9 +2087,9 @@ const Writer = struct {
         try stream.writeAll("])");
     }
 
-    fn writeBoolBr(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeBoolBr(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
-        const extra = self.code.extraData(Zir.Inst.BoolBr, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.BoolBr, inst_data.payload_index);
         const body = self.code.bodySlice(extra.end, extra.data.body_len);
         try self.writeInstRef(stream, extra.data.lhs);
         try stream.writeAll(", ");
@@ -2098,7 +2098,7 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeIntType(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeIntType(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const int_type = self.code.instructions.items(.data)[@backingInt(inst)].int_type;
         const prefix: u8 = switch (int_type.signedness) {
             .signed => 'i',
@@ -2108,7 +2108,7 @@ const Writer = struct {
         try self.writeSrcNode(stream, int_type.src_node);
     }
 
-    fn writeSaveErrRetIndex(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeSaveErrRetIndex(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].save_err_ret_index;
 
         try self.writeInstRef(stream, inst_data.operand);
@@ -2116,8 +2116,8 @@ const Writer = struct {
         try stream.writeAll(")");
     }
 
-    fn writeRestoreErrRetIndex(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const extra = self.code.extraData(Zir.Inst.RestoreErrRetIndex, extended.operand).data;
+    fn writeRestoreErrRetIndex(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const extra = self.code.extraData(Gir.Inst.RestoreErrRetIndex, extended.operand).data;
 
         try self.writeInstRef(stream, extra.block);
         try self.writeInstRef(stream, extra.operand);
@@ -2126,9 +2126,9 @@ const Writer = struct {
         try self.writeSrcNode(stream, extra.src_node);
     }
 
-    fn writeBreak(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeBreak(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].@"break";
-        const extra = self.code.extraData(Zir.Inst.Break, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.Break, inst_data.payload_index).data;
 
         try self.writeInstIndex(stream, extra.block_inst);
         try stream.writeAll(", ");
@@ -2136,10 +2136,10 @@ const Writer = struct {
         try stream.writeAll(")");
     }
 
-    fn writeArrayInit(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeArrayInit(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
 
-        const extra = self.code.extraData(Zir.Inst.MultiOp, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.MultiOp, inst_data.payload_index);
         const args = self.code.refSlice(extra.end, extra.data.operands_len);
 
         try self.writeInstRef(stream, args[0]);
@@ -2152,10 +2152,10 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeArrayInitAnon(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeArrayInitAnon(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
 
-        const extra = self.code.extraData(Zir.Inst.MultiOp, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.MultiOp, inst_data.payload_index);
         const args = self.code.refSlice(extra.end, extra.data.operands_len);
 
         try stream.writeAll("{");
@@ -2167,10 +2167,10 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeArrayInitSent(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeArrayInitSent(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_node;
 
-        const extra = self.code.extraData(Zir.Inst.MultiOp, inst_data.payload_index);
+        const extra = self.code.extraData(Gir.Inst.MultiOp, inst_data.payload_index);
         const args = self.code.refSlice(extra.end, extra.data.operands_len);
         const sent = args[args.len - 1];
         const elems = args[0 .. args.len - 1];
@@ -2187,7 +2187,7 @@ const Writer = struct {
         try self.writeSrcNode(stream, inst_data.src_node);
     }
 
-    fn writeUnreachable(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeUnreachable(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].@"unreachable";
         try stream.writeAll(") ");
         try self.writeSrcNode(stream, inst_data.src_node);
@@ -2199,14 +2199,14 @@ const Writer = struct {
         inferred_error_set: bool,
         var_args: bool,
         is_noinline: bool,
-        cc_ref: Zir.Inst.Ref,
-        cc_body: []const Zir.Inst.Index,
-        ret_ty_ref: Zir.Inst.Ref,
-        ret_ty_body: []const Zir.Inst.Index,
+        cc_ref: Gir.Inst.Ref,
+        cc_body: []const Gir.Inst.Index,
+        ret_ty_ref: Gir.Inst.Ref,
+        ret_ty_body: []const Gir.Inst.Index,
         ret_ty_is_generic: bool,
-        body: []const Zir.Inst.Index,
+        body: []const Gir.Inst.Index,
         src_node: Ast.Node.Offset,
-        src_locs: Zir.Inst.Func.SrcLocs,
+        src_locs: Gir.Inst.Func.SrcLocs,
         noalias_bits: u32,
     ) !void {
         try self.writeOptionalInstRefOrBody(stream, "cc=", cc_ref, cc_body);
@@ -2232,19 +2232,19 @@ const Writer = struct {
         try self.writeSrcNode(stream, src_node);
     }
 
-    fn writeDbgStmt(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeDbgStmt(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].dbg_stmt;
         try stream.print("{d}, {d})", .{ inst_data.line + 1, inst_data.column + 1 });
     }
 
-    fn writeDefer(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeDefer(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].@"defer";
         const body = self.code.bodySlice(inst_data.index, inst_data.len);
         try self.writeBracedBody(stream, body);
         try stream.writeByte(')');
     }
 
-    fn writeDeclaration(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeDeclaration(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const decl = self.code.getDeclaration(inst);
 
         const prev_parent_decl_node = self.parent_decl_node;
@@ -2301,26 +2301,26 @@ const Writer = struct {
         try self.writeSrcNode(stream, .zero);
     }
 
-    fn writeClosureGet(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
+    fn writeClosureGet(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
         try stream.print("{d})) ", .{extended.small});
         const src_node: Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
         try self.writeSrcNode(stream, src_node);
     }
 
-    fn writeStdLangValue(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const val: Zir.Inst.StdLangValue = @fromBackingInt(@intCast(extended.small));
+    fn writeStdLangValue(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const val: Gir.Inst.StdLangValue = @fromBackingInt(@intCast(extended.small));
         try stream.print("{s})) ", .{@tagName(val)});
         const src_node: Ast.Node.Offset = @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand))));
         try self.writeSrcNode(stream, src_node);
     }
 
-    fn writeInplaceArithResultTy(self: *Writer, stream: *std.Io.Writer, extended: Zir.Inst.Extended.InstData) !void {
-        const op: Zir.Inst.InplaceOp = @fromBackingInt(@intCast(extended.small));
+    fn writeInplaceArithResultTy(self: *Writer, stream: *std.Io.Writer, extended: Gir.Inst.Extended.InstData) !void {
+        const op: Gir.Inst.InplaceOp = @fromBackingInt(@intCast(extended.small));
         try self.writeInstRef(stream, @fromBackingInt(@intCast(extended.operand)));
         try stream.print(", {s}))", .{@tagName(op)});
     }
 
-    fn writeInstRef(self: *Writer, stream: *std.Io.Writer, ref: Zir.Inst.Ref) !void {
+    fn writeInstRef(self: *Writer, stream: *std.Io.Writer, ref: Gir.Inst.Ref) !void {
         if (ref == .none) {
             return stream.writeAll(".none");
         } else if (ref.toIndex()) |i| {
@@ -2331,12 +2331,12 @@ const Writer = struct {
         }
     }
 
-    fn writeInstIndex(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeInstIndex(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         _ = self;
         return stream.print("%{d}", .{@backingInt(inst)});
     }
 
-    fn writeCaptures(self: *Writer, stream: *std.Io.Writer, captures: []const Zir.Inst.Capture, capture_names: []const Zir.NullTerminatedString) !void {
+    fn writeCaptures(self: *Writer, stream: *std.Io.Writer, captures: []const Gir.Inst.Capture, capture_names: []const Gir.NullTerminatedString) !void {
         if (captures.len == 0) {
             assert(capture_names.len == 0);
             return stream.writeAll("{}");
@@ -2351,7 +2351,7 @@ const Writer = struct {
         }
     }
 
-    fn writeCapture(self: *Writer, stream: *std.Io.Writer, capture: Zir.Inst.Capture) !void {
+    fn writeCapture(self: *Writer, stream: *std.Io.Writer, capture: Gir.Inst.Capture) !void {
         switch (capture.unwrap()) {
             .nested => |i| return stream.print("[{d}]", .{i}),
             .instruction => |inst| return self.writeInstIndex(stream, inst),
@@ -2372,7 +2372,7 @@ const Writer = struct {
         self: *Writer,
         stream: *std.Io.Writer,
         prefix: []const u8,
-        inst: Zir.Inst.Ref,
+        inst: Gir.Inst.Ref,
     ) !void {
         if (inst == .none) return;
         try stream.writeAll(prefix);
@@ -2383,8 +2383,8 @@ const Writer = struct {
         self: *Writer,
         stream: *std.Io.Writer,
         prefix: []const u8,
-        ref: Zir.Inst.Ref,
-        body: []const Zir.Inst.Index,
+        ref: Gir.Inst.Ref,
+        body: []const Gir.Inst.Index,
     ) !void {
         if (body.len != 0) {
             try stream.writeAll(prefix);
@@ -2445,14 +2445,14 @@ const Writer = struct {
         });
     }
 
-    fn writeBracedDecl(self: *Writer, stream: *std.Io.Writer, body: []const Zir.Inst.Index) !void {
+    fn writeBracedDecl(self: *Writer, stream: *std.Io.Writer, body: []const Gir.Inst.Index) !void {
         try self.writeBracedBodyConditional(stream, body, self.recurse_decls);
     }
 
     fn writeBracedDeclWithBaseline(
         self: *Writer,
         stream: *std.Io.Writer,
-        body: []const Zir.Inst.Index,
+        body: []const Gir.Inst.Index,
         src_baseline: Ast.Node.Index,
     ) !void {
         const prev_parent_decl_node = self.parent_decl_node;
@@ -2461,11 +2461,11 @@ const Writer = struct {
         try self.writeBracedDecl(stream, body);
     }
 
-    fn writeBracedBody(self: *Writer, stream: *std.Io.Writer, body: []const Zir.Inst.Index) !void {
+    fn writeBracedBody(self: *Writer, stream: *std.Io.Writer, body: []const Gir.Inst.Index) !void {
         try self.writeBracedBodyConditional(stream, body, self.recurse_blocks);
     }
 
-    fn writeBracedBodyConditional(self: *Writer, stream: *std.Io.Writer, body: []const Zir.Inst.Index, enabled: bool) !void {
+    fn writeBracedBodyConditional(self: *Writer, stream: *std.Io.Writer, body: []const Gir.Inst.Index, enabled: bool) !void {
         if (body.len == 0) {
             try stream.writeAll("{}");
         } else if (enabled) {
@@ -2494,7 +2494,7 @@ const Writer = struct {
         }
     }
 
-    fn writeBody(self: *Writer, stream: *std.Io.Writer, body: []const Zir.Inst.Index) !void {
+    fn writeBody(self: *Writer, stream: *std.Io.Writer, body: []const Gir.Inst.Index) !void {
         for (body) |inst| {
             try stream.splatByteAll(' ', self.indent);
             try stream.print("%{d} ", .{@backingInt(inst)});
@@ -2503,9 +2503,9 @@ const Writer = struct {
         }
     }
 
-    fn writeImport(self: *Writer, stream: *std.Io.Writer, inst: Zir.Inst.Index) !void {
+    fn writeImport(self: *Writer, stream: *std.Io.Writer, inst: Gir.Inst.Index) !void {
         const inst_data = self.code.instructions.items(.data)[@backingInt(inst)].pl_tok;
-        const extra = self.code.extraData(Zir.Inst.Import, inst_data.payload_index).data;
+        const extra = self.code.extraData(Gir.Inst.Import, inst_data.payload_index).data;
         try self.writeInstRef(stream, extra.res_ty);
         const import_path = self.code.nullTerminatedString(extra.path);
         try stream.print(", \"{f}\") ", .{std.zig.fmtString(import_path)});

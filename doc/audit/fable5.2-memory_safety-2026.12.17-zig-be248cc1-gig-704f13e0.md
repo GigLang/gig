@@ -289,7 +289,7 @@ eat(p);                        // accepted
 
 The program prints `eat 1, deinit 1, eat 1, deinit 1`.
 
-**Cause.** `zirGigMove` returns its operand unchanged when the operand is known at compile time
+**Cause.** `girGigMove` returns its operand unchanged when the operand is known at compile time
 (`src/Sema.zig`, line 36432). The checker tracks instructions; a compile-time value is not an instruction, and
 `consumeIfAffine` skips it (`src/Gig/Check.zig`, line 1650).
 
@@ -668,10 +668,10 @@ instruction.
 **Change in AstGen.** For `const x = init;`, emit a new extended instruction `gig_own(init)` and bind `x` to
 it. AstGen already emits a `gig_drop` for every such binding, so this adds one more marker of the same kind.
 
-**Change in Sema.** `zirGigOwn`: when the block is a run-time block, the type of the operand is affine
+**Change in Sema.** `girGigOwn`: when the block is a run-time block, the type of the operand is affine
 (`isAffine`) and the operand is known at compile time, emit `gig_move` with the constant as operand and
 return that instruction. In every other case return the operand, so nothing changes for other values.
-In `zirGigMove` (line 36432) keep the shortcut for compile-time operands only when the type is not affine.
+In `girGigMove` (line 36432) keep the shortcut for compile-time operands only when the type is not affine.
 
 The checker then sees an instruction with its own place (the `.gig_move` case at line 2416 already does
 `state.places.put(inst, .initialized)`), and the second use is "use of moved unique value". `Lower.zig`

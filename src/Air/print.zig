@@ -428,7 +428,7 @@ const Writer = struct {
     fn writeArg(w: *Writer, s: *std.Io.Writer, inst: Air.Inst.Index) Error!void {
         const arg = w.air.instructions.items(.data)[@backingInt(inst)].arg;
         try w.writeType(s, arg.ty);
-        try s.print(", {d}", .{arg.zir_param_index});
+        try s.print(", {d}", .{arg.gir_param_index});
     }
 
     fn writeTyOp(w: *Writer, s: *std.Io.Writer, inst: Air.Inst.Index) Error!void {

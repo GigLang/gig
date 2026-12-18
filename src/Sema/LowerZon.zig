@@ -6,7 +6,7 @@ const Air = @import("../Air.zig");
 const InternPool = @import("../InternPool.zig");
 const Type = @import("../Type.zig");
 const Value = @import("../Value.zig");
-const Zir = frontend.Zir;
+const Gir = frontend.Gir;
 const AstGen = frontend.AstGen;
 const CompileError = Zcu.CompileError;
 const Ast = frontend.Ast;
@@ -14,7 +14,7 @@ const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 const File = Zcu.File;
 const LazySrcLoc = Zcu.LazySrcLoc;
-const Ref = frontend.Zir.Inst.Ref;
+const Ref = frontend.Gir.Inst.Ref;
 const NullTerminatedString = InternPool.NullTerminatedString;
 const NumberLiteralError = frontend.number_literal.Error;
 const NodeIndex = frontend.Ast.Node.Index;
@@ -47,7 +47,7 @@ pub fn run(
     var lower_zon: LowerZon = .{
         .sema = sema,
         .block = block,
-        .tracked_inst = try zcu.intern_pool.trackZir(gpa, io, pt.tid, .{
+        .tracked_inst = try zcu.intern_pool.trackGir(gpa, io, pt.tid, .{
             .file = file_index,
             .inst = .main_struct_inst, // this is the only trackable instruction in a ZON file
         }),
@@ -129,7 +129,7 @@ fn lowerExprAnonResTy(self: *LowerZon, node: Zoir.Node.Index) CompileError!Inter
                 elems[i] = try self.lowerExprAnonResTy(init.vals.at(@intCast(i)));
             }
             const struct_ty: Type = switch (try ip.getReifiedStructType(gpa, io, pt.tid, .{
-                .zir_index = self.tracked_inst,
+                .gir_index = self.tracked_inst,
                 .type_hash = hash: {
                     var hasher: std.hash.Wyhash = .init(0);
                     hasher.update(std.mem.asBytes(&node));

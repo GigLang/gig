@@ -24,7 +24,7 @@ Gig (forked from Zig `0.17.1` in `src/frontend/tokenizer.zig`) introduces **12 n
 ## How Gig Lowers Keywords to C Code
 
 Understanding C translation requires looking at Gig's multi-stage pipeline:
-1. **Frontend (`src/frontend/Parse.zig`, `src/frontend/AstGen.zig`):** Parses surface syntax and emits extended `Zir` instructions (`gig_unique_type`, `gig_move`, `gig_region_begin`, `gig_scope_begin`, `gig_spawn`, `gig_drop`, etc.), expanding LIFO scope-exit cleanups onto every control-flow exit edge.
+1. **Frontend (`src/frontend/Parse.zig`, `src/frontend/AstGen.zig`):** Parses surface syntax and emits extended `Gir` instructions (`gig_unique_type`, `gig_move`, `gig_region_begin`, `gig_scope_begin`, `gig_spawn`, `gig_drop`, etc.), expanding LIFO scope-exit cleanups onto every control-flow exit edge.
 2. **Type System & `Sema` (`src/Sema.zig`, `src/InternPool.zig`):** Resolves `unique`/`frozen`/`raw`/`unsafe` types, enforces `Block.unsafe_ctx`, expands `with(...)`, and emits runtime calls to `std.lang.Scope` / `Task` alongside annotated `Air` safety markers.
 3. **Post-`Sema` Safety Checker (`src/Gig/Check.zig`):** Verifies affine moves, partial moves, shared-borrow exclusivity, `freeze` alias freedom, lexical `region` escapes, `scope`/`spawn`/`join` lifetimes, and `tail return` safety, and allocates runtime drop flags for conditionally moved values.
 4. **Post-Check Lowering (`src/Gig/Lower.zig`):** Strips compile-time markers, rewrites `gig_drop` into `deinit` calls (with optional `bool` drop-flag guards), lowers `region` blocks to inline stack-first arenas, and rewrites self-tail-recursive `tail return` calls into `Air.loop` + `Air.repeat`.
@@ -100,7 +100,7 @@ move <PrefixExpr>
 
 #### Semantics
 
-- **Place State Transition:** Emits `Zir.Inst.Extended.gig_move` -> `Air.Inst.Tag.gig_move` (at `comptime` or inside `@TypeOf`, `move` is a pure identity operation). `Gig/Check.zig` Pass A tracks every allocation/parameter place across `initialized | moved | maybe_moved | empty`:
+- **Place State Transition:** Emits `Gir.Inst.Extended.gig_move` -> `Air.Inst.Tag.gig_move` (at `comptime` or inside `@TypeOf`, `move` is a pure identity operation). `Gig/Check.zig` Pass A tracks every allocation/parameter place across `initialized | moved | maybe_moved | empty`:
   - Consuming a place transitions it to `moved` (or marks a parent struct partially moved when moving `move s.field`; disjoint sibling fields like `&s.a` and `move s.b` do not conflict).
   - Reading, borrowing, or moving an already `moved` or `maybe_moved` place is a compile error.
   - Moving a place while **any** overlapping shared borrow (`&T` or `[]T`) is still live is a compile error.
@@ -161,7 +161,7 @@ Example: `const s1 = with(move s0, .{ .count = s0_count + 1, .active = true });`
 
 #### Semantics
 
-- **Pure Functional Struct Update:** Because Gig has no `var` or field reassignment (`s.field = val` is illegal outside `unsafe` raw pointers), `with` updates fields of an owned struct by consuming the old value and returning a new `unique` struct (`Sema.zirGigUniqueUpdate` in `src/Sema.zig`).
+- **Pure Functional Struct Update:** Because Gig has no `var` or field reassignment (`s.field = val` is illegal outside `unsafe` raw pointers), `with` updates fields of an owned struct by consuming the old value and returning a new `unique` struct (`Sema.girGigUniqueUpdate` in `src/Sema.zig`).
 - **Type Rules:**
   - `<TargetExpr>` must have type `unique S` where `S` is a non-tuple `struct` (consumed as an affine move by `Check.zig`).
   - `<UpdatesExpr>` must evaluate to a struct/anonymous-struct literal `.{ .field = val, ... }` whose field names all exist on `S`; each updated field is coerced to `S`'s declared field type.
@@ -170,7 +170,7 @@ Example: `const s1 = with(move s0, .{ .count = s0_count + 1, .active = true });`
 
 #### Translation into C Code
 
-- **Field-by-field struct reconstruction:** In-place storage reuse (FBIP) is not yet implemented for `with`. Instead, `Sema.zirGigUniqueUpdate` (`src/Sema.zig`) lowers runtime `with(...)` directly to standard `Air`: an `alloc` of `S`, a `struct_field_ptr` + `store` for each runtime-bit field (selecting the new value from `<UpdatesExpr>` or the old field from `<TargetExpr>`), and a `load` of the new `S`.
+- **Field-by-field struct reconstruction:** In-place storage reuse (FBIP) is not yet implemented for `with`. Instead, `Sema.girGigUniqueUpdate` (`src/Sema.zig`) lowers runtime `with(...)` directly to standard `Air`: an `alloc` of `S`, a `struct_field_ptr` + `store` for each runtime-bit field (selecting the new value from `<UpdatesExpr>` or the old field from `<TargetExpr>`), and a `load` of the new `S`.
 - In `src/codegen/c.zig`, this emits a local C struct variable populated field-by-field:
 
 ```gig
@@ -209,7 +209,7 @@ Example: `const req = freeze(move raw_req);`
 
 #### Semantics
 
-- **Unique-to-Frozen Sealing (`Sema.zirGigFreeze`):**
+- **Unique-to-Frozen Sealing (`Sema.girGigFreeze`):**
   - `<Expr>` **must** have a `unique T` type (passing a non-`unique` type or an already-`frozen` type is a compile error).
   - Consumes `<Expr>` (transitioning its source place to `moved`) and yields a value of type `frozen T`.
 - **Zero-Alias Verification (`src/Gig/Check.zig`):**
@@ -282,7 +282,7 @@ Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
    - **Escape checking (`src/Gig/Check.zig` Pass B):** Every reference/slice allocated from `<identifier>` is tagged with `.named_region = { region_id, depth }`. Returning such a reference from the function or breaking/storing it into an outer scope that outlives `region <identifier>`—including via a labeled `region r blk: { break :blk ...; }` result—is a compile error (*"borrowed value escapes lexical region (dangling reference)"*). Performing `tail return` inside an active `region` block is also rejected.
    - Outer regions **can** allocate values inside inner blocks and return them outward (e.g., `region conn { const id = parse: { ... break :parse try conn.dupe(u8, hdr); }; }`).
 2. **Function Return-Region Annotation (`region(...)`):**
-   - Encoded as `Zir.ReturnRegionDeps` (`direct: u15`, `deref: u15`, `is_explicit: bool`) on `InternPool.Key.FuncType`.
+   - Encoded as `Gir.ReturnRegionDeps` (`direct: u15`, `deref: u15`, `is_explicit: bool`) on `InternPool.Key.FuncType`.
    - **Without `region(...)`:** If a function returns a borrowed type (`&T`, `[]T`, or a struct containing borrows), callers conservatively tie the result's lifetime to the **shortest** lifetime among all borrowed arguments.
    - **With `region(a, b.*)`:**
      - `a` (`direct` bit): The returned borrow may directly alias/slice parameter `a` (or allocate from `a` if `a` is a `std.lang.Region` handle).
@@ -351,7 +351,7 @@ const val = scope blk: {
 
 #### Semantics
 
-- **Structured Task Nursery (`AstGen.gigScopeBlockExpr`, `Sema.zirGigScopeBegin`):**
+- **Structured Task Nursery (`AstGen.gigScopeBlockExpr`, `Sema.girGigScopeBegin`):**
   - Runtime-only (compile error at `comptime`). Every `spawn` expression must be lexically enclosed by a `scope`.
   - **Execution models (`lib/std/lang.gig`):**
     - `scope { ... }` calls `std.lang.Scope.init()` and `Scope.enter(&scope)`: defaults to single-threaded **cooperative stackful fibers** (1 MiB guard-page-protected stacks switched via `std.Io.fiber.contextSwitch` at `join`, `std.lang.yieldNow()`, or scope exit), or inherits OS-thread mode if opened inside an already-parallel task.
@@ -408,7 +408,7 @@ Example: `const profile = spawn loadProfile(io, req);`
 #### Semantics
 
 - **Lexical Scope Requirement:** Compile error if used outside an active `scope { ... }` block or at `comptime`.
-- **Callee Rules (`Sema.zirGigSpawn`):** Supports ordinary, generic (`comptime T: type`), `anytype`, method (`obj.method(...)`), slice-returning, and `noreturn` functions as long as the instantiated callee is `comptime`-known (non-`inline`, non-`extern`). Spawning an `unsafe fn` requires an enclosing `unsafe` block or `unsafe fn`.
+- **Callee Rules (`Sema.girGigSpawn`):** Supports ordinary, generic (`comptime T: type`), `anytype`, method (`obj.method(...)`), slice-returning, and `noreturn` functions as long as the instantiated callee is `comptime`-known (non-`inline`, non-`extern`). Spawning an `unsafe fn` requires an enclosing `unsafe` block or `unsafe fn`.
 - **Strict Fail-Closed `Send` / `Sync` & Lifetime Safety (`Sema.gigValidateSpawnParamType` & `Check.zig` Pass C):**
   - Bare identifier arguments of affine types are implicitly moved (`moveIfBindingIdent`), and arguments receive full parameter result-location coercion (e.g. `spawn f(@intCast(x))`).
   - Task handles (`std.lang.TaskWith`) can never be captured inside another `spawn` (even wrapped in structs/optionals).
@@ -424,7 +424,7 @@ Example: `const profile = spawn loadProfile(io, req);`
 
 #### Translation into C Code
 
-- `Sema.zirGigSpawn` packs all runtime arguments into a synthesized tuple type `TupleArgs` and emits a monomorphized call to `std.lang.Scope.spawnTask(&scope, callee, skippable, must_join, args_tuple)` (`lib/std/lang.gig`). `Gig/Lower.zig` forwards `gig_spawn` directly to that call's return value.
+- `Sema.girGigSpawn` packs all runtime arguments into a synthesized tuple type `TupleArgs` and emits a monomorphized call to `std.lang.Scope.spawnTask(&scope, callee, skippable, must_join, args_tuple)` (`lib/std/lang.gig`). `Gig/Lower.zig` forwards `gig_spawn` directly to that call's return value.
 - In C, `spawn f(a, b)` compiles to constructing the C tuple struct for `(a, b)` and calling the monomorphized C function `std_lang_Scope_spawnTask__anon_N(&t_scope, tuple_val)`—which `mmap`s a page-aligned `TaskHeader + Args + Result` block, stores `args`, links it onto `t_scope`, and (if `t_scope.parallel` is true) starts an OS thread or (if cooperative) queues it for lazy fiber execution.
 
 ---
@@ -441,7 +441,7 @@ Examples: `const u = try join profile;`, `const sum = (join a) + (join b);`.
 
 #### Semantics
 
-- **Affine Single-Consumption Await (`AstGen.gigJoinExpr`, `Sema.zirGigJoin`):**
+- **Affine Single-Consumption Await (`AstGen.gigJoinExpr`, `Sema.girGigJoin`):**
   - Runtime-only (compile error at `comptime`).
   - `<PrefixExpr>` must evaluate directly to an un-frozen `std.lang.TaskWith(R, ...)` handle returned by `spawn` (`Type.isDirectTaskHandle`), whose owning `scope` is still active at the `join` site (verified via `.gig_join` in `Check.zig`; arbitrary user structs defining a `join` method are rejected).
   - Consumes the task handle by move (inserting an implicit `move` if `<PrefixExpr>` is a bare identifier). Joining the same task twice is rejected at compile time as a use-after-move error.
@@ -450,7 +450,7 @@ Examples: `const u = try join profile;`, `const sum = (join a) + (join b);`.
 
 #### Translation into C Code
 
-- `Sema.zirGigJoin` resolves the `"join"` method (`pub fn @"join"(self: unique @This()) R`) in the task handle's struct namespace and emits an ordinary `Air.call`.
+- `Sema.girGigJoin` resolves the `"join"` method (`pub fn @"join"(self: unique @This()) R`) in the task handle's struct namespace and emits an ordinary `Air.call`.
 - In `src/codegen/c.zig`, `join task` translates directly into a standard C function call passing the `TaskWith` struct by value:
   ```c
   t_res = std_lang_TaskWith__anon_N_join(t_task);
@@ -564,7 +564,7 @@ Gig uses **two distinct C translations** depending on whether the tail call is s
 - **Lexical `unsafe_ctx` Boundary (`src/Sema.zig`):**
   - Entering an `unsafe { ... }` block or the body of an `unsafe fn` sets `Block.unsafe_ctx = true`; nested safe `fn` bodies reset `unsafe_ctx = false`.
   - `unsafe fn` sets `is_unsafe = true` on `InternPool.Key.FuncType`. A safe `fn` coerces to an `unsafe fn` pointer, **never** `unsafe fn` to safe `fn` (`Sema.coerceInMemoryAllowedFns`).
-  - **Implicit drops disabled:** Inside an `unsafe` context (`Sema.zirGigDrop`), automatic scope-exit `deinit` drops and `must_consume` drop checks are suppressed—`unsafe` code manages resource lifetimes manually (though affine move/borrow rules on safe types still run in `Check.zig`).
+  - **Implicit drops disabled:** Inside an `unsafe` context (`Sema.girGigDrop`), automatic scope-exit `deinit` drops and `must_consume` drop checks are suppressed—`unsafe` code manages resource lifetimes manually (though affine move/borrow rules on safe types still run in `Check.zig`).
   - **No exemption for `@TypeOf`:** The operand of `@TypeOf` is analyzed with the `unsafe_ctx` of the code around it. An operation from the list below needs `unsafe` there as well, and so does everything the operand evaluates (a function it calls at `comptime`, a generic type it instantiates). The parameter types and the return type of an `unsafe fn` are outside the function's `unsafe` context, so `unsafe fn get(p: *raw const T) @TypeOf(p.*)` is rejected; name the type instead.
 - **Operations Gated by `sema.requireUnsafe`:**
   - Calling or `spawn`ing an `unsafe fn` or `extern` function;
@@ -578,7 +578,7 @@ Gig uses **two distinct C translations** depending on whether the tail call is s
 
 #### Translation into C Code
 
-- **`unsafe { ... }` -> Zero-cost C block:** `Sema.zirGigUnsafeBlock` lowers the body as a normal `Air.block`. In `src/codegen/c.zig` (`lowerBlock`), it emits flat C statements followed by a jump target `zig_block_N:;` (if reachable) and assigns to a temporary local if the labeled block yields a value—no runtime check or wrapper function is generated.
+- **`unsafe { ... }` -> Zero-cost C block:** `Sema.girGigUnsafeBlock` lowers the body as a normal `Air.block`. In `src/codegen/c.zig` (`lowerBlock`), it emits flat C statements followed by a jump target `zig_block_N:;` (if reachable) and assigns to a temporary local if the labeled block yields a value—no runtime check or wrapper function is generated.
 - **`unsafe fn` -> Standard C function:** `CType.lowerInner` and `render_defs.zig` ignore `func_type.is_unsafe`. An `unsafe fn` compiles to an ordinary C function prototype/definition identical to a safe `fn`.
 - **Guarded operations -> Direct C equivalents:** Raw pointer stores (`p.* = 7;`) emit `*a0 = 7u;`, pointer casts emit `(TargetType *)p`, and inline `asm` emits GCC/Clang `__asm`.
 

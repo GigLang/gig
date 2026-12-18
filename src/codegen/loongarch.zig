@@ -40,9 +40,9 @@ pub fn generate(
     const gpa = zcu.gpa;
     const ip = &zcu.intern_pool;
     const func = zcu.funcInfo(func_index);
-    const func_zir = func.zir_body_inst.resolveFull(ip).?;
-    const file = zcu.fileByIndex(func_zir.file);
-    const named_params_len = file.zir.?.getParamBody(func_zir.inst).len;
+    const func_gir = func.gir_body_inst.resolveFull(ip).?;
+    const file = zcu.fileByIndex(func_gir.file);
+    const named_params_len = file.gir.?.getParamBody(func_gir.inst).len;
     const func_type = ip.indexToKey(func.ty).func_type;
     assert(liveness.* == null);
 
@@ -93,7 +93,7 @@ pub fn generate(
         if (air.instructions.items(.tag)[@backingInt(air_inst_index)] != .arg) break;
         const arg = air.instructions.items(.data)[@backingInt(air_inst_index)].arg;
         const param_ty = arg.ty;
-        if (arg.zir_param_index >= named_params_len)
+        if (arg.gir_param_index >= named_params_len)
             assert(func_type.is_var_args);
         const param_vi1 = try cc_it1.resolve(param_ty, false) orelse unreachable;
         const param_vi2 = try cc_it2.resolve(param_ty, false) orelse unreachable;

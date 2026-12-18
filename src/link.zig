@@ -872,14 +872,14 @@ pub const File = struct {
     }
 
     /// On an incremental update, fixup the line number of all `Nav`s at the given `TrackedInst`, because
-    /// its line number has changed. The ZIR instruction `ti_id` has tag `.declaration`.
+    /// its line number has changed. The GIR instruction `ti_id` has tag `.declaration`.
     /// Never called when LLVM is codegenning the ZCU.
     fn updateLineNumber(base: *File, pt: Zcu.PerThread, ti_id: InternPool.TrackedInst.Index, line: u32) Error!void {
         assert(pt.zcu.llvm_object == null);
         {
             const ti = ti_id.resolveFull(&pt.zcu.intern_pool).?;
             const file = pt.zcu.fileByIndex(ti.file);
-            const inst = file.zir.?.instructions.get(@backingInt(ti.inst));
+            const inst = file.gir.?.instructions.get(@backingInt(ti.inst));
             switch (inst.tag) {
                 .declaration => {},
                 .extended => switch (inst.data.extended.opcode) {
@@ -1898,8 +1898,8 @@ pub fn doZcuTask(comp: *Compilation, tid: Zcu.PerThread.Id, task: ZcuTask) void 
         const tr = &zcu.comp.time_report.?;
         tr.stats.cpu_ns_link += ns_link;
         if (maybe_nav) |nav| {
-            const zir_decl = ip.getNav(nav).srcInst(ip);
-            const gop = tr.decl_link_ns.getOrPut(zcu.gpa, zir_decl) catch |err| switch (err) {
+            const gir_decl = ip.getNav(nav).srcInst(ip);
+            const gop = tr.decl_link_ns.getOrPut(zcu.gpa, gir_decl) catch |err| switch (err) {
                 error.OutOfMemory => {
                     zcu.comp.setAllocFailure();
                     break :report_time;

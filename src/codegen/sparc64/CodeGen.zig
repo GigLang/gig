@@ -994,12 +994,12 @@ fn airArg(self: *Self, inst: Air.Inst.Index) InnerError!void {
         }
     };
 
-    const func_zir = zcu.funcInfo(self.func_index).zir_body_inst.resolveFull(&zcu.intern_pool).?;
-    const file = zcu.fileByIndex(func_zir.file);
+    const func_gir = zcu.funcInfo(self.func_index).gir_body_inst.resolveFull(&zcu.intern_pool).?;
+    const file = zcu.fileByIndex(func_gir.file);
     if (!file.mod.?.strip) {
         const arg = self.air.instructions.items(.data)[@backingInt(inst)].arg;
-        const zir = &file.zir.?;
-        const name = zir.nullTerminatedString(zir.getParamName(zir.getParamBody(func_zir.inst)[arg.zir_param_index]).?);
+        const gir = &file.gir.?;
+        const name = gir.nullTerminatedString(gir.getParamName(gir.getParamBody(func_gir.inst)[arg.gir_param_index]).?);
 
         self.genArgDbgInfo(name, ty, mcv) catch |err|
             return self.fail("failed to generate debug info for parameter: {s}", .{@errorName(err)});
