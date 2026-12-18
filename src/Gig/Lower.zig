@@ -305,7 +305,12 @@ const Lowerer = struct {
         return cur;
     }
 
-    fn rewriteBody(l: *Lowerer, body_offset: u32, body_len: u32) Sema.CompileError!void {
+    fn rewriteSlice(
+        l: *Lowerer,
+        body_offset: u32,
+        body_len: u32,
+        kept: *std.ArrayListUnmanaged(Air.Inst.Index),
+    ) Sema.CompileError!void {
         const zcu = l.pt.zcu;
         const ip = &zcu.intern_pool;
 
@@ -314,11 +319,21 @@ const Lowerer = struct {
         defer l.gpa.free(insts_copy);
         @memcpy(insts_copy, @as([]const Air.Inst.Index, @ptrCast(l.sema.air_extra.items[body_offset..][0..body_len])));
 
-        var kept: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
-        defer kept.deinit(l.gpa);
         try kept.ensureTotalCapacity(l.gpa, body_len);
 
         for (insts_copy) |inst| {
+            if (l.flags.resets.get(inst)) |reset_list| {
+                for (reset_list.items) |flag_index| {
+                    const st = try l.appendAirInst(.{
+                        .tag = .store,
+                        .data = .{ .bin_op = .{
+                            .lhs = l.flag_allocs[flag_index].toRef(),
+                            .rhs = .bool_false,
+                        } },
+                    });
+                    try kept.append(l.gpa, st);
+                }
+            }
             const tag = l.sema.air_instructions.items(.tag)[@backingInt(inst)];
             const data = l.sema.air_instructions.items(.data)[@backingInt(inst)];
             switch (tag) {
@@ -354,7 +369,7 @@ const Lowerer = struct {
                                 .data = .{ .ty_pl = .{ .ty = .void, .payload = blk_payload } },
                             });
                         }
-                        kept.appendAssumeCapacity(inst);
+                        try kept.append(l.gpa, inst);
                     }
                 },
 
@@ -373,7 +388,7 @@ const Lowerer = struct {
                                 .operand = op,
                             } },
                         });
-                        kept.appendAssumeCapacity(inst);
+                        try kept.append(l.gpa, inst);
                     } else {
                         // `unique T` and `frozen T` share identical ABI layout; zero-cost forward!
                         try l.forward_map.put(l.gpa, inst, op);
@@ -445,7 +460,7 @@ const Lowerer = struct {
                             .tag = .block,
                             .data = .{ .ty_pl = .{ .ty = .void, .payload = blk_payload } },
                         });
-                        kept.appendAssumeCapacity(inst);
+                        try kept.append(l.gpa, inst);
                         continue;
                     }
 
@@ -483,7 +498,7 @@ const Lowerer = struct {
                             .data = .{ .ty_pl = .{ .ty = .void, .payload = blk_payload } },
                         });
                     }
-                    kept.appendAssumeCapacity(inst);
+                    try kept.append(l.gpa, inst);
                 },
 
                 .gig_region_begin => {
@@ -539,7 +554,7 @@ const Lowerer = struct {
                         .data = .{ .ty_pl = .{ .ty = data.ty_pl.ty, .payload = blk_payload } },
                     });
                     try l.region_handles.put(l.gpa, region_id, inst);
-                    kept.appendAssumeCapacity(inst);
+                    try kept.append(l.gpa, inst);
                 },
 
                 .gig_region_end => {
@@ -557,7 +572,7 @@ const Lowerer = struct {
                                 .payload = payload,
                             } },
                         });
-                        kept.appendAssumeCapacity(inst);
+                        try kept.append(l.gpa, inst);
                     }
                 },
 
@@ -589,7 +604,7 @@ const Lowerer = struct {
                         try l.forward_map.put(l.gpa, inst, op);
                     } else {
                         l.sema.air_instructions.items(.data)[@backingInt(inst)].ty_op.operand = op;
-                        kept.appendAssumeCapacity(inst);
+                        try kept.append(l.gpa, inst);
                     }
                 },
 
@@ -641,88 +656,279 @@ const Lowerer = struct {
                                 .payload = blk_payload,
                             } },
                         });
-                        kept.appendAssumeCapacity(inst);
+                        try kept.append(l.gpa, inst);
                         // Stop emitting unreachable instructions (like the trailing `ret` after `call_always_tail`) in this body!
                         break;
                     }
 
                     try l.remapOperands(inst);
-                    kept.appendAssumeCapacity(inst);
+                    try kept.append(l.gpa, inst);
 
                     // Recurse into nested control-flow bodies.
                     const cur_data = l.sema.air_instructions.items(.data)[@backingInt(inst)];
                     switch (tag) {
                         .block, .loop => {
-                            const sub_payload = cur_data.ty_pl.payload;
-                            const sub_len = l.sema.air_extra.items[sub_payload];
-                            try l.rewriteBody(sub_payload + 1, sub_len);
+                            const new_payload = try l.rewriteBlockPayload(cur_data.ty_pl.payload, 0);
+                            l.sema.air_instructions.items(.data)[@backingInt(inst)].ty_pl.payload = new_payload;
                         },
                         .dbg_inline_block => {
                             const sub_payload = cur_data.ty_pl.payload;
+                            const func_ip: InternPool.Index = @fromBackingInt(l.sema.air_extra.items[sub_payload]);
                             const sub_len = l.sema.air_extra.items[sub_payload + 1];
-                            try l.rewriteBody(sub_payload + 2, sub_len);
+                            var sub_kept: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                            defer sub_kept.deinit(l.gpa);
+                            try l.rewriteSlice(sub_payload + 2, sub_len, &sub_kept);
+                            if (sub_kept.items.len <= sub_len) {
+                                try l.writeBackInPlace(sub_payload + 2, sub_len, sub_kept.items);
+                            } else {
+                                try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.DbgInlineBlock).@"struct".field_names.len + sub_kept.items.len);
+                                const new_payload = l.sema.addExtraAssumeCapacity(Air.DbgInlineBlock{
+                                    .func = func_ip,
+                                    .body_len = @intCast(sub_kept.items.len),
+                                });
+                                l.sema.air_extra.appendSliceAssumeCapacity(@ptrCast(sub_kept.items));
+                                l.sema.air_instructions.items(.data)[@backingInt(inst)].ty_pl.payload = new_payload;
+                            }
                         },
                         .cond_br => {
                             const cb_payload = cur_data.pl_op.payload;
-                            const then_len = l.sema.air_extra.items[cb_payload];
-                            const else_len = l.sema.air_extra.items[cb_payload + 1];
-                            const then_start: u32 = cb_payload + @as(u32, @intCast(@typeInfo(Air.CondBr).@"struct".field_names.len));
-                            try l.rewriteBody(then_start, then_len);
-                            try l.rewriteBody(then_start + then_len, else_len);
+                            const air_before: Air = .{
+                                .instructions = l.sema.air_instructions.slice(),
+                                .extra = l.sema.air_extra,
+                            };
+                            const cb_extra = air_before.extraData(Air.CondBr, cb_payload);
+                            const then_len = cb_extra.data.then_body_len;
+                            const else_len = cb_extra.data.else_body_len;
+                            const hints = cb_extra.data.branch_hints;
+                            const then_start: u32 = @intCast(cb_extra.end);
+
+                            var then_kept: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                            defer then_kept.deinit(l.gpa);
+                            var else_kept: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                            defer else_kept.deinit(l.gpa);
+                            try l.rewriteSlice(then_start, then_len, &then_kept);
+                            try l.rewriteSlice(then_start + then_len, else_len, &else_kept);
+
+                            if (then_kept.items.len <= then_len and else_kept.items.len <= else_len) {
+                                try l.writeBackInPlace(then_start, then_len, then_kept.items);
+                                try l.writeBackInPlace(then_start + then_len, else_len, else_kept.items);
+                            } else {
+                                try l.sema.air_extra.ensureUnusedCapacity(
+                                    l.gpa,
+                                    @typeInfo(Air.CondBr).@"struct".field_names.len + then_kept.items.len + else_kept.items.len,
+                                );
+                                const new_cb = l.sema.addExtraAssumeCapacity(Air.CondBr{
+                                    .then_body_len = @intCast(then_kept.items.len),
+                                    .else_body_len = @intCast(else_kept.items.len),
+                                    .branch_hints = hints,
+                                });
+                                l.sema.air_extra.appendSliceAssumeCapacity(@ptrCast(then_kept.items));
+                                l.sema.air_extra.appendSliceAssumeCapacity(@ptrCast(else_kept.items));
+                                l.sema.air_instructions.items(.data)[@backingInt(inst)].pl_op.payload = new_cb;
+                            }
                         },
                         .@"try", .try_cold => {
                             const tr_payload = cur_data.pl_op.payload;
                             const err_len = l.sema.air_extra.items[tr_payload];
-                            try l.rewriteBody(tr_payload + 1, err_len);
+                            var err_kept: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                            defer err_kept.deinit(l.gpa);
+                            try l.rewriteSlice(tr_payload + 1, err_len, &err_kept);
+                            if (err_kept.items.len <= err_len) {
+                                try l.writeBackInPlace(tr_payload + 1, err_len, err_kept.items);
+                            } else {
+                                try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Try).@"struct".field_names.len + err_kept.items.len);
+                                const new_tr = l.sema.addExtraAssumeCapacity(Air.Try{
+                                    .body_len = @intCast(err_kept.items.len),
+                                });
+                                l.sema.air_extra.appendSliceAssumeCapacity(@ptrCast(err_kept.items));
+                                l.sema.air_instructions.items(.data)[@backingInt(inst)].pl_op.payload = new_tr;
+                            }
                         },
                         .try_ptr, .try_ptr_cold => {
                             const tp_payload = cur_data.ty_pl.payload;
+                            const ptr_raw: Air.Inst.Ref = @fromBackingInt(l.sema.air_extra.items[tp_payload]);
                             const err_len = l.sema.air_extra.items[tp_payload + 1];
-                            try l.rewriteBody(tp_payload + 2, err_len);
+                            var err_kept: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                            defer err_kept.deinit(l.gpa);
+                            try l.rewriteSlice(tp_payload + 2, err_len, &err_kept);
+                            if (err_kept.items.len <= err_len) {
+                                try l.writeBackInPlace(tp_payload + 2, err_len, err_kept.items);
+                            } else {
+                                try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.TryPtr).@"struct".field_names.len + err_kept.items.len);
+                                const new_tp = l.sema.addExtraAssumeCapacity(Air.TryPtr{
+                                    .ptr = ptr_raw,
+                                    .body_len = @intCast(err_kept.items.len),
+                                });
+                                l.sema.air_extra.appendSliceAssumeCapacity(@ptrCast(err_kept.items));
+                                l.sema.air_instructions.items(.data)[@backingInt(inst)].ty_pl.payload = new_tp;
+                            }
                         },
                         .switch_br, .loop_switch_br => {
-                            const air_view: Air = .{
-                                .instructions = l.sema.air_instructions.slice(),
-                                .extra = l.sema.air_extra,
-                            };
-                            const sb = air_view.unwrapSwitch(inst);
-                            var it = sb.iterateCases();
-                            while (it.next()) |case| {
-                                const case_offset: u32 = @intCast((@intFromPtr(case.body.ptr) - @intFromPtr(l.sema.air_extra.items.ptr)) / @sizeOf(u32));
-                                try l.rewriteBody(case_offset, @intCast(case.body.len));
-                            }
-                            const eb = it.elseBody();
-                            if (eb.len > 0) {
-                                const eb_offset: u32 = @intCast((@intFromPtr(eb.ptr) - @intFromPtr(l.sema.air_extra.items.ptr)) / @sizeOf(u32));
-                                try l.rewriteBody(eb_offset, @intCast(eb.len));
-                            }
+                            try l.rewriteSwitchBodies(inst);
                         },
                         else => {},
                     }
                 },
             }
         }
+    }
 
-        // Write compacted body back; if the body shrunk (e.g., stripped markers or self-tail-call),
-        // truncate `body_len` or pad trailing non-divergent slots cleanly.
-        if (kept.items.len == body_len) {
-            @memcpy(@as([]Air.Inst.Index, @ptrCast(l.sema.air_extra.items[body_offset..][0..body_len])), kept.items);
+    fn rewriteSwitchBodies(l: *Lowerer, inst: Air.Inst.Index) Sema.CompileError!void {
+        const CaseMeta = struct {
+            items_offset: u32,
+            items_len: u32,
+            ranges_offset: u32,
+            ranges_len: u32,
+            body_offset: u32,
+            body_len: u32,
+            kept: std.ArrayListUnmanaged(Air.Inst.Index) = .empty,
+        };
+        const air_view: Air = .{
+            .instructions = l.sema.air_instructions.slice(),
+            .extra = l.sema.air_extra,
+        };
+        const sb = air_view.unwrapSwitch(inst);
+        const hint_bag_count: u32 = @divCeil(sb.cases_len + 1, 10);
+        const hints_offset = sb.branch_hints_start;
+
+        const cases_meta = try l.gpa.alloc(CaseMeta, sb.cases_len);
+        defer {
+            for (cases_meta) |*cm| cm.kept.deinit(l.gpa);
+            l.gpa.free(cases_meta);
+        }
+        @memset(cases_meta, .{
+            .items_offset = 0,
+            .items_len = 0,
+            .ranges_offset = 0,
+            .ranges_len = 0,
+            .body_offset = 0,
+            .body_len = 0,
+        });
+
+        var it = sb.iterateCases();
+        while (it.next()) |case| {
+            const items_offset: u32 = @intCast((@intFromPtr(case.items.ptr) - @intFromPtr(l.sema.air_extra.items.ptr)) / @sizeOf(u32));
+            const ranges_offset: u32 = @intCast((@intFromPtr(case.ranges.ptr) - @intFromPtr(l.sema.air_extra.items.ptr)) / @sizeOf(u32));
+            const body_offset: u32 = @intCast((@intFromPtr(case.body.ptr) - @intFromPtr(l.sema.air_extra.items.ptr)) / @sizeOf(u32));
+            cases_meta[case.idx] = .{
+                .items_offset = items_offset,
+                .items_len = @intCast(case.items.len),
+                .ranges_offset = ranges_offset,
+                .ranges_len = @intCast(case.ranges.len),
+                .body_offset = body_offset,
+                .body_len = @intCast(case.body.len),
+            };
+        }
+        const eb = it.elseBody();
+        const else_offset: u32 = if (eb.len > 0)
+            @intCast((@intFromPtr(eb.ptr) - @intFromPtr(l.sema.air_extra.items.ptr)) / @sizeOf(u32))
+        else
+            0;
+        const else_len: u32 = @intCast(eb.len);
+
+        var any_grew = false;
+        for (cases_meta) |*cm| {
+            try l.rewriteSlice(cm.body_offset, cm.body_len, &cm.kept);
+            if (cm.kept.items.len > cm.body_len) any_grew = true;
+        }
+        var else_kept: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+        defer else_kept.deinit(l.gpa);
+        if (else_len > 0) {
+            try l.rewriteSlice(else_offset, else_len, &else_kept);
+            if (else_kept.items.len > else_len) any_grew = true;
+        }
+
+        if (!any_grew) {
+            for (cases_meta) |*cm| {
+                try l.writeBackInPlace(cm.body_offset, cm.body_len, cm.kept.items);
+            }
+            if (else_len > 0) {
+                try l.writeBackInPlace(else_offset, else_len, else_kept.items);
+            }
+            return;
+        }
+
+        var total_words: usize = @typeInfo(Air.SwitchBr).@"struct".field_names.len + hint_bag_count + else_kept.items.len;
+        for (cases_meta) |*cm| {
+            total_words += @typeInfo(Air.SwitchBr.Case).@"struct".field_names.len + cm.items_len + cm.ranges_len * 2 + cm.kept.items.len;
+        }
+        try l.sema.air_extra.ensureUnusedCapacity(l.gpa, total_words);
+
+        const new_sw = l.sema.addExtraAssumeCapacity(Air.SwitchBr{
+            .cases_len = sb.cases_len,
+            .else_body_len = @intCast(else_kept.items.len),
+        });
+        for (0..hint_bag_count) |hi| {
+            l.sema.air_extra.appendAssumeCapacity(l.sema.air_extra.items[hints_offset + hi]);
+        }
+        for (cases_meta) |*cm| {
+            _ = l.sema.addExtraAssumeCapacity(Air.SwitchBr.Case{
+                .items_len = cm.items_len,
+                .ranges_len = cm.ranges_len,
+                .body_len = @intCast(cm.kept.items.len),
+            });
+            for (0..cm.items_len) |ii| {
+                l.sema.air_extra.appendAssumeCapacity(l.sema.air_extra.items[cm.items_offset + ii]);
+            }
+            for (0..(cm.ranges_len * 2)) |ri| {
+                l.sema.air_extra.appendAssumeCapacity(l.sema.air_extra.items[cm.ranges_offset + ri]);
+            }
+            l.sema.air_extra.appendSliceAssumeCapacity(@ptrCast(cm.kept.items));
+        }
+        l.sema.air_extra.appendSliceAssumeCapacity(@ptrCast(else_kept.items));
+        l.sema.air_instructions.items(.data)[@backingInt(inst)].pl_op.payload = new_sw;
+    }
+
+    fn rewriteBlockPayload(l: *Lowerer, payload: u32, skip_prefix: u32) Sema.CompileError!u32 {
+        const total_len = l.sema.air_extra.items[payload];
+        const body_offset = payload + 1 + skip_prefix;
+        const body_len = total_len - skip_prefix;
+
+        var kept: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+        defer kept.deinit(l.gpa);
+        try l.rewriteSlice(body_offset, body_len, &kept);
+        if (kept.items.len <= body_len) {
+            try l.writeBackInPlace(body_offset, body_len, kept.items);
+            return payload;
+        }
+
+        const new_total = skip_prefix + @as(u32, @intCast(kept.items.len));
+        try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Block).@"struct".field_names.len + new_total);
+        const new_payload = l.sema.addExtraAssumeCapacity(Air.Block{ .body_len = new_total });
+        for (0..skip_prefix) |pi| {
+            l.sema.air_extra.appendAssumeCapacity(l.sema.air_extra.items[payload + 1 + pi]);
+        }
+        l.sema.air_extra.appendSliceAssumeCapacity(@ptrCast(kept.items));
+        return new_payload;
+    }
+
+    fn writeBackInPlace(
+        l: *Lowerer,
+        body_offset: u32,
+        body_len: u32,
+        kept_items: []const Air.Inst.Index,
+    ) Allocator.Error!void {
+        const zcu = l.pt.zcu;
+        const ip = &zcu.intern_pool;
+
+        if (kept_items.len == body_len) {
+            @memcpy(@as([]Air.Inst.Index, @ptrCast(l.sema.air_extra.items[body_offset..][0..body_len])), kept_items);
         } else {
             // Check if the last kept instruction is noreturn (e.g. lowered self-tail `block(noreturn)`):
             // We must NOT append `dbg_empty_stmt` after a `noreturn` terminator!
-            const last_is_noreturn = if (kept.items.len > 0) blk: {
+            const last_is_noreturn = if (kept_items.len > 0) blk: {
                 const air_view: Air = .{
                     .instructions = l.sema.air_instructions.slice(),
                     .extra = l.sema.air_extra,
                 };
-                break :blk air_view.typeOfIndex(kept.items[kept.items.len - 1], ip).isNoReturn(zcu);
+                break :blk air_view.typeOfIndex(kept_items[kept_items.len - 1], ip).isNoReturn(zcu);
             } else false;
 
             if (last_is_noreturn) {
                 // Put `dbg_empty_stmt` BEFORE the noreturn terminator so the terminator stays the final instruction!
-                const pad_count = body_len - kept.items.len;
+                const pad_count = body_len - kept_items.len;
                 var write_i: usize = 0;
-                for (kept.items[0 .. kept.items.len - 1]) |k| {
+                for (kept_items[0 .. kept_items.len - 1]) |k| {
                     l.sema.air_extra.items[body_offset + write_i] = @backingInt(k);
                     write_i += 1;
                 }
@@ -735,10 +941,10 @@ const Lowerer = struct {
                     l.sema.air_extra.items[body_offset + write_i] = @backingInt(nop_idx);
                     write_i += 1;
                 }
-                l.sema.air_extra.items[body_offset + write_i] = @backingInt(kept.items[kept.items.len - 1]);
+                l.sema.air_extra.items[body_offset + write_i] = @backingInt(kept_items[kept_items.len - 1]);
             } else {
                 var write_i: usize = 0;
-                for (kept.items) |k| {
+                for (kept_items) |k| {
                     l.sema.air_extra.items[body_offset + write_i] = @backingInt(k);
                     write_i += 1;
                 }
@@ -831,6 +1037,17 @@ const Lowerer = struct {
             });
             try loop_body.append(l.gpa, load_idx);
             try l.forward_map.put(l.gpa, arg_inst, load_idx.toRef());
+        }
+        for (l.flags.param_flags.items) |flag_index| {
+            const reset_idx: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+            try l.sema.air_instructions.append(l.gpa, .{
+                .tag = .store,
+                .data = .{ .bin_op = .{
+                    .lhs = l.flag_allocs[flag_index].toRef(),
+                    .rhs = .bool_false,
+                } },
+            });
+            try loop_body.append(l.gpa, reset_idx);
         }
 
         try loop_body.appendSlice(l.gpa, orig_main[rest_start..]);
@@ -1188,15 +1405,16 @@ pub fn run(
     if (has_self_tail) {
         const orig_main_idx = sema.air_extra.items[@backingInt(Air.ExtraIndex.main_block)];
         try lowerer.setupSelfTailLoop(orig_main_idx);
-        const loop_payload = sema.air_instructions.items(.data)[@backingInt(lowerer.tail_loop_inst.?)].ty_pl.payload;
-        const loop_len = sema.air_extra.items[loop_payload];
-        // Rewrite only the body inside the loop (skipping the leading parameter `load`s)!
-        const skip_loads: u32 = @intCast(lowerer.tail_param_slots.len);
-        try lowerer.rewriteBody(loop_payload + 1 + skip_loads, loop_len - skip_loads);
+        const loop_inst = lowerer.tail_loop_inst.?;
+        const loop_payload = sema.air_instructions.items(.data)[@backingInt(loop_inst)].ty_pl.payload;
+        // Rewrite only the body inside the loop (skipping the leading parameter `load`s and parameter flag resets)!
+        const skip_prefix: u32 = @intCast(lowerer.tail_param_slots.len + flags.param_flags.items.len);
+        const new_loop_payload = try lowerer.rewriteBlockPayload(loop_payload, skip_prefix);
+        sema.air_instructions.items(.data)[@backingInt(loop_inst)].ty_pl.payload = new_loop_payload;
     } else {
         const main_block_index = sema.air_extra.items[@backingInt(Air.ExtraIndex.main_block)];
-        const main_len = sema.air_extra.items[main_block_index];
-        try lowerer.rewriteBody(main_block_index + 1, main_len);
+        const new_main_payload = try lowerer.rewriteBlockPayload(main_block_index, 0);
+        sema.air_extra.items[@backingInt(Air.ExtraIndex.main_block)] = new_main_payload;
     }
 
     if (prologue.items.len > 0) {

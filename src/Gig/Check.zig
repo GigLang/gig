@@ -526,12 +526,27 @@ pub const Flags = struct {
     /// `gig_move` marker -> the flags it must set: one for every flagged place that the move takes with it
     /// (the place itself, or a field of the value that is moved as a whole).
     moves: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(u32)) = .empty,
+    /// Root/redefinition instruction -> the flags it must clear when the place becomes new (O2).
+    resets: std.AutoHashMapUnmanaged(Air.Inst.Index, std.ArrayListUnmanaged(u32)) = .empty,
+    /// Flags of parameters (and their field projections), cleared at each iteration of a self-tail loop.
+    param_flags: std.ArrayListUnmanaged(u32) = .empty,
 
     pub fn deinit(f: *Flags, gpa: Allocator) void {
         var it = f.moves.valueIterator();
         while (it.next()) |list| list.deinit(gpa);
         f.moves.deinit(gpa);
+        var rit = f.resets.valueIterator();
+        while (rit.next()) |list| list.deinit(gpa);
+        f.resets.deinit(gpa);
+        f.param_flags.deinit(gpa);
     }
+};
+
+const DropRecord = struct {
+    place: ?Air.Inst.Index,
+    ty: Type,
+    state: PlaceState,
+    payload: u32,
 };
 
 const FieldKey = struct {
@@ -630,6 +645,10 @@ const Checker = struct {
     flag_of_place: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
     /// `gig_drop` instructions that run a destructor on some path.
     drops_run: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+    /// Joined `PlaceState` observed at each reachable `gig_drop` marker across fixed-point rounds (L3).
+    drop_records: std.AutoArrayHashMapUnmanaged(Air.Inst.Index, DropRecord) = .empty,
+    /// Instructions where a place becomes new -> the place whose subtree flags must be cleared there (O2).
+    place_reset_sites: std.AutoArrayHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty,
     /// The type of each flagged place, for diagnostics.
     flag_place_ty: std.ArrayListUnmanaged(Type) = .empty,
     flags: *Flags,
@@ -1553,10 +1572,34 @@ const Checker = struct {
         }
     }
 
-    /// Canonical place of `ref`: the canonical field place for field pointers, else the alias root.
+    /// Canonical place of `ref`: the canonical field place for field pointers, else the alias root
+    /// (resolved again through `ptr_place` so a link chain ending on `.agg_field_val` reaches the field id).
     fn placeOf(c: *const Checker, state: *const PathState, idx: Air.Inst.Index) Air.Inst.Index {
         if (c.ptr_place.get(idx)) |p| return p;
-        return state.resolveRoot(idx);
+        const root = state.resolveRoot(idx);
+        return c.ptr_place.get(root) orelse root;
+    }
+
+    fn putAlias(c: *const Checker, state: *PathState, inst: Air.Inst.Index, target: Air.Inst.Index) Allocator.Error!void {
+        if (c.ptr_place.get(target)) |canon| {
+            if (canon != target) {
+                @panic("internal compiler error: alias target is a non-canonical field projection (I1b)");
+            }
+        }
+        try state.aliases.put(c.gpa, inst, target);
+    }
+
+    fn collectSubtreeFlags(c: *const Checker, gpa: Allocator, place: Air.Inst.Index, out: *std.ArrayListUnmanaged(u32)) Allocator.Error!void {
+        if (c.flag_of_place.get(place)) |flag| {
+            for (out.items) |existing| {
+                if (existing == flag) break;
+            } else try out.append(gpa, flag);
+        }
+        if (c.place_children.get(place)) |kids| {
+            for (kids.items) |kid| {
+                try c.collectSubtreeFlags(gpa, kid, out);
+            }
+        }
     }
 
     /// Returns the canonical place for field `index` of `parent`, registering it on first use.
@@ -2306,10 +2349,13 @@ const Checker = struct {
 
         for (body) |inst| {
             _ = try c.inst_depth.getOrPutValue(c.arena, inst, state.depth);
+            const tag = tags[@backingInt(inst)];
             if (!c.place_parent.contains(inst)) {
                 c.placeRedefined(state, inst);
+                if (tag != .arg and tag != .store and tag != .store_safe) {
+                    try c.place_reset_sites.put(c.gpa, inst, inst);
+                }
             }
-            const tag = tags[@backingInt(inst)];
             const data = datas[@backingInt(inst)];
             if (tag == .dbg_stmt) {
                 c.cur_src = null;
@@ -2423,8 +2469,8 @@ const Checker = struct {
                         const d_idx = dst_ptr.toIndex().?;
                         const v_idx = val_ref.toIndex().?;
                         try c.checkNotMoved(state, val_ref);
-                        const v_root = state.resolveRoot(v_idx);
-                        try state.aliases.put(c.gpa, d_idx, v_root);
+                        const v_root = c.placeOf(state, v_idx);
+                        try c.putAlias(state, d_idx, v_root);
                         if (c.inst_depth.get(v_root)) |vd| {
                             try state.origins.put(c.gpa, d_idx, .{ .lexical = .{ .local_stack = vd } });
                         }
@@ -2489,13 +2535,14 @@ const Checker = struct {
                                 }
                             }
                         }
-                        if (val_ref.toIndex() != null) {
-                            if (!is_const_spill and c.air.typeOf(val_ref, ip).isAffine(zcu)) {
-                                // The slot holds a new value (the operand slot of a labeled switch is
-                                // stored again by `continue :sw`): its parts are whole again.
-                                c.placeRedefined(state, dst_idx);
-                                try state.places.put(c.gpa, dst_idx, .initialized);
-                            }
+                        if (!is_const_spill and !c.air.typeOf(dst_ptr, ip).isRawPtr(zcu) and val_ty.isAffine(zcu)) {
+                            // The slot holds a new value (the operand slot of a labeled switch is
+                            // stored again by `continue :sw`, including when the stored value is an
+                            // interned constant): the place and its parts are whole again (O2).
+                            const dst_place = c.placeOf(state, dst_idx);
+                            c.placeRedefined(state, dst_place);
+                            try state.places.put(c.gpa, dst_place, .initialized);
+                            try c.place_reset_sites.put(c.gpa, inst, dst_place);
                         }
                     }
                 },
@@ -2518,19 +2565,24 @@ const Checker = struct {
                         }
                     }
                     if (ptr_ref.toIndex()) |ptr_idx| {
-                        const root = state.resolveRoot(ptr_idx);
                         if (res_ty.isAffine(zcu)) {
+                            if (!ptr_ty.isRawPtr(zcu)) {
+                                const p_tag = tags[@backingInt(ptr_idx)];
+                                const is_slot_or_param = p_tag == .alloc or p_tag == .ret_ptr or p_tag == .arg;
+                                if (!is_slot_or_param and !state.aliases.contains(ptr_idx) and !c.ptr_place.contains(ptr_idx)) {
+                                    @panic("internal compiler error: load of owned value through unlinked pointer (I1a)");
+                                }
+                            }
                             // Destructured tuple/struct fields get independent affine places so
                             // moving one field (e.g. `raw_req`) does not falsely conflict with
                             // sibling fields (e.g. `conn1`).
-                            const place_id = c.ptr_place.get(ptr_idx) orelse root;
-                            try state.aliases.put(c.gpa, inst, place_id);
+                            const place_id = c.placeOf(state, ptr_idx);
+                            try c.putAlias(state, inst, place_id);
                             if (!state.places.contains(place_id)) {
                                 try state.places.put(c.gpa, place_id, .initialized);
                             }
-                        }
-                        if (state.activeRegionForHandle(ptr_idx)) |rf| {
-                            try state.aliases.put(c.gpa, inst, rf.handle_inst);
+                        } else if (state.activeRegionForHandle(ptr_idx)) |rf| {
+                            try c.putAlias(state, inst, rf.handle_inst);
                         }
                         var loaded_origin: Origin = if (state.activeRegionForHandle(ptr_idx)) |rf|
                             .{ .lexical = .{ .named_region = .{ .region_id = rf.region_id, .depth = rf.depth } } }
@@ -2587,7 +2639,12 @@ const Checker = struct {
                     const raw_ty = c.air.typeOf(operand_ref, ip);
                     const ty = if (extra.operand_is_ptr != 0) raw_ty.childType(zcu) else raw_ty;
                     const idx = operand_ref.toIndex() orelse {
-                        c.eraseMarker(inst);
+                        try c.drop_records.put(c.gpa, inst, .{
+                            .place = null,
+                            .ty = ty,
+                            .state = .moved,
+                            .payload = data.pl_op.payload,
+                        });
                         continue;
                     };
                     const place = c.placeOf(state, idx);
@@ -2610,7 +2667,6 @@ const Checker = struct {
                         }
                         return c.fail("cannot move a part out of a value of type '{f}': the value is destroyed as a whole; move the whole value instead", .{ty.fmt(zcu)});
                     }
-                    const flag_target = place;
                     switch (place_state) {
                         .moved, .empty => {
                             // The same drop in a later round of a loop: the value was created outside the
@@ -2618,28 +2674,20 @@ const Checker = struct {
                             if (place_state == .moved and c.drops_run.contains(inst) and c.wasDropped(state, place)) {
                                 return c.fail("a value of type '{f}' that was created outside the loop is destroyed inside it, because it is bound to another name there; write 'move' where it is bound", .{ty.fmt(zcu)});
                             }
-                            c.eraseMarker(inst);
                         },
                         .maybe_moved => {
                             if (is_must) {
                                 return c.fail("unique value of type '{f}' is moved on some control-flow paths but not on others; a 'must_consume' value has to be consumed on every path", .{ty.fmt(zcu)});
+                            }
+                            if (extra.in_tail != 0) {
+                                return c.fail("cannot 'tail return' while a value of type '{f}' is still owned by this frame: its destructor would have to run after the call; move it into the call or end its scope first", .{ty.fmt(zcu)});
                             }
                             // A drop does not set a drop flag. A value that an inner block destroyed
                             // through another name (a capture, `const b = a`) would be destroyed again.
                             if (c.wasDropped(state, place)) {
                                 return c.fail("a value of type '{f}' is destroyed on some control-flow paths before its scope ends, because it is bound to another name in an inner block (a capture or a second 'const'); write 'move' where it is bound so that the compiler can track it", .{ty.fmt(zcu)});
                             }
-                            // A value with a destructor that is moved on some paths only is dropped under a
-                            // runtime flag that the explicit moves set (see `Flags`).
                             try c.checkNoLiveBorrow(state, place, inst, null, "drop");
-                            const gop = try c.flag_of_place.getOrPut(c.gpa, flag_target);
-                            if (!gop.found_existing) {
-                                gop.value_ptr.* = c.flags.count;
-                                c.flags.count += 1;
-                                try c.flag_place_ty.append(c.gpa, ty);
-                            }
-                            c.sema.air_extra.items[data.pl_op.payload + @typeInfo(Air.GigDrop).@"struct".field_names.len - 1] = gop.value_ptr.*;
-                            c.sema.air_extra.items[data.pl_op.payload] = Air.GigDrop.conditional;
                             try state.places.put(c.gpa, place, .moved);
                             try state.dropped.put(c.gpa, place, {});
                             try c.noteParted(state, place);
@@ -2658,6 +2706,17 @@ const Checker = struct {
                             try c.noteParted(state, place);
                             try c.drops_run.put(c.gpa, inst, {});
                         },
+                    }
+                    const rec_gop = try c.drop_records.getOrPut(c.gpa, inst);
+                    if (rec_gop.found_existing) {
+                        rec_gop.value_ptr.state = rec_gop.value_ptr.state.join(place_state);
+                    } else {
+                        rec_gop.value_ptr.* = .{
+                            .place = place,
+                            .ty = ty,
+                            .state = place_state,
+                            .payload = data.pl_op.payload,
+                        };
                     }
                 },
 
@@ -2964,7 +3023,7 @@ const Checker = struct {
                             const agg_ty = c.air.typeOf(sf.struct_operand, ip);
                             const parent_place = c.placeOf(state, agg_idx);
                             if (agg_ty.zigTypeTag(zcu) == .@"union") {
-                                try state.aliases.put(c.gpa, inst, parent_place);
+                                try c.putAlias(state, inst, parent_place);
                             } else {
                                 if (!state.places.contains(parent_place) and agg_ty.isAffine(zcu)) {
                                     try state.places.put(c.gpa, parent_place, .initialized);
@@ -3002,13 +3061,14 @@ const Checker = struct {
                     try c.checkNotMoved(state, op_ref);
                     var orig = c.originOf(state, op_ref);
                     if (op_ref.toIndex()) |op_idx| {
-                        const root = state.resolveRoot(op_idx);
+                        const root = c.placeOf(state, op_idx);
                         const op_ty = c.air.typeOf(op_ref, ip);
                         // Do not treat a binding's canonical const container (`makePtrConst` or `AstGen.ref_table`
                         // spill `*T -> &T` with identical child type) as a standalone user borrow of itself;
                         // borrows derived from it still inherit `orig.loans` through calls, fields, and aggregates.
                         const is_make_ptr_const = tag == .ptr_cast and tags[@backingInt(op_idx)] == .alloc and
                             op_ty.zigTypeTag(zcu) == .pointer and res_ty.zigTypeTag(zcu) == .pointer and
+                            res_ty.isConstPtr(zcu) and !res_ty.isRawPtr(zcu) and
                             op_ty.childType(zcu).eql(res_ty.childType(zcu));
                         if (is_make_ptr_const) {
                             try c.binding_ptrs.put(c.gpa, inst, {});
@@ -3042,8 +3102,13 @@ const Checker = struct {
                                 orig.loans = try LoanSet.merge(c.arena, orig.loans, try LoanSet.singleton(c.arena, pid));
                             }
                         }
-                        if (is_make_ptr_const or res_ty.isAffine(zcu)) {
-                            try state.aliases.put(c.gpa, inst, root);
+                        const is_linked_safe_ptr = (tag == .ptr_cast or tag == .addrspace_cast or
+                            tag == .optional_payload_ptr or tag == .optional_payload_ptr_set or
+                            tag == .unwrap_errunion_payload_ptr or tag == .errunion_payload_ptr_set) and
+                            op_ty.zigTypeTag(zcu) == .pointer and res_ty.zigTypeTag(zcu) == .pointer and
+                            !res_ty.isRawPtr(zcu);
+                        if (is_make_ptr_const or is_linked_safe_ptr or res_ty.isAffine(zcu)) {
+                            try c.putAlias(state, inst, root);
                         }
                     }
                     const eff_orig = if (res_ty.containsTaskHandle(zcu)) orig else orig.withoutTask();
@@ -3381,19 +3446,25 @@ const Checker = struct {
 
                     var orig = c.originOf(state, extra.data.ptr).withoutTask();
                     if (extra.data.ptr.toIndex()) |ptr_idx| {
+                        const root = c.placeOf(state, ptr_idx);
                         if (c.owned_slot_ptrs.contains(ptr_idx)) {
                             try c.owned_slot_ptrs.put(c.gpa, inst, {});
                         }
+                        if (!res_ty.isRawPtr(zcu)) {
+                            try c.putAlias(state, inst, root);
+                        }
                         if (c.localSlotRoot(ptr_idx)) |sr| {
                             try c.local_slot_root.put(c.gpa, inst, sr);
-                            if (state.slot_origins.get(sr)) |so| {
+                            if (state.slot_origins.get(ptr_idx) orelse state.slot_origins.get(sr)) |so| {
+                                try state.pointee_origins.put(c.gpa, inst, so);
                                 orig = try Origin.merge(c.arena, orig, so.withoutTask());
                             }
+                        } else if (state.pointee_origins.get(ptr_idx)) |po| {
+                            try state.pointee_origins.put(c.gpa, inst, po);
                         }
                         if (res_ty.containsBorrow(zcu)) {
-                            const place = c.placeOf(state, ptr_idx);
-                            if (c.isTrackedPlace(state, place)) {
-                                const pid = try c.getOrCreatePlaceId(place);
+                            if (c.isTrackedPlace(state, root)) {
+                                const pid = try c.getOrCreatePlaceId(root);
                                 orig.loans = try LoanSet.merge(c.arena, orig.loans, try LoanSet.singleton(c.arena, pid));
                             }
                         }
@@ -3452,8 +3523,10 @@ const Checker = struct {
                     // flowing from one prong to another via `continue :sw ...` are checked soundly.
                     const active_r_sw = try c.arena.alloc(u32, state.region_stack.items.len);
                     for (state.region_stack.items, 0..) |rf, ri| active_r_sw[ri] = rf.region_id;
+                    const max_loop_iters: usize = 1024;
+                    var converged = false;
                     var iter: usize = 0;
-                    while (iter < 16) : (iter += 1) {
+                    while (iter < max_loop_iters) : (iter += 1) {
                         try c.loop_targets.append(c.gpa, .{
                             .loop_inst = inst,
                             .active_scopes_at_entry = active_s,
@@ -3514,12 +3587,16 @@ const Checker = struct {
                         }
 
                         if (!changed) {
+                            converged = true;
                             if (!all_div) {
                                 try final_out.adoptPlaces(c.gpa, &pass_out);
                                 try final_out.adoptOrigins(c.gpa, &pass_out);
                             }
                             break;
                         }
+                    }
+                    if (!converged) {
+                        return c.fail("labeled switch borrow/ownership analysis did not converge within {d} iterations", .{max_loop_iters});
                     }
 
                     if (!all_div) {
@@ -3547,6 +3624,18 @@ const Checker = struct {
                                 }
                                 if (!was_active) {
                                     return c.fail("control flow repeats labeled switch without draining active 'scope' block", .{});
+                                }
+                            }
+                            for (state.region_stack.items) |rf| {
+                                var was_active = false;
+                                for (lt.active_regions_at_entry) |arid| {
+                                    if (arid == rf.region_id) {
+                                        was_active = true;
+                                        break;
+                                    }
+                                }
+                                if (!was_active) {
+                                    return c.fail("control flow repeats labeled switch without closing active 'region' block", .{});
                                 }
                             }
                             if (lt.has_target_env) {
@@ -3578,21 +3667,43 @@ const Checker = struct {
 
                     const active_s = try c.arena.alloc(u32, state.scope_stack.items.len);
                     for (state.scope_stack.items, 0..) |sf, si| active_s[si] = sf.scope_id;
+                    const active_r = try c.arena.alloc(u32, state.region_stack.items.len);
+                    for (state.region_stack.items, 0..) |rf, ri| active_r[ri] = rf.region_id;
 
-                    try c.loop_targets.append(c.gpa, .{ .loop_inst = inst, .active_scopes_at_entry = active_s });
-                    state.depth += 1;
-                    _ = try c.checkBody(sub_body, state);
-                    var lt = c.loop_targets.pop().?;
-                    defer if (lt.repeat_state) |*rs| rs.deinit(c.gpa);
-                    // If any path inside the loop hit `repeat`, re-run the loop body with
-                    // the merged back-edge state to catch moving an outer unique value across iterations!
-                    if (lt.repeat_state) |*rs| {
-                        try c.loop_targets.append(c.gpa, .{ .loop_inst = inst, .active_scopes_at_entry = active_s });
-                        _ = try c.checkBody(sub_body, rs);
-                        var lt2 = c.loop_targets.pop().?;
-                        if (lt2.repeat_state) |*rs2| rs2.deinit(c.gpa);
+                    var head_state = try state.clone(c.gpa);
+                    defer head_state.deinit(c.gpa);
+                    head_state.depth += 1;
+
+                    const max_loop_iters: usize = 1024;
+                    var converged = false;
+                    var iter: usize = 0;
+                    while (iter < max_loop_iters) : (iter += 1) {
+                        var iter_state = try head_state.clone(c.gpa);
+                        defer iter_state.deinit(c.gpa);
+
+                        try c.loop_targets.append(c.gpa, .{
+                            .loop_inst = inst,
+                            .active_scopes_at_entry = active_s,
+                            .active_regions_at_entry = active_r,
+                        });
+                        _ = try c.checkBody(sub_body, &iter_state);
+                        var lt = c.loop_targets.pop().?;
+                        defer if (lt.repeat_state) |*rs| rs.deinit(c.gpa);
+
+                        var changed = false;
+                        if (lt.repeat_state) |*rs| {
+                            if (try head_state.mergeChanged(c, c.gpa, c.arena, rs)) {
+                                changed = true;
+                            }
+                        }
+                        if (!changed) {
+                            converged = true;
+                            break;
+                        }
                     }
-                    state.depth -= 1;
+                    if (!converged) {
+                        return c.fail("loop borrow/ownership analysis did not converge within {d} iterations", .{max_loop_iters});
+                    }
                     return true;
                 },
 
@@ -3610,6 +3721,18 @@ const Checker = struct {
                                 }
                                 if (!was_active) {
                                     return c.fail("control flow repeats loop without draining active 'scope' block", .{});
+                                }
+                            }
+                            for (state.region_stack.items) |rf| {
+                                var was_active = false;
+                                for (lt.active_regions_at_entry) |arid| {
+                                    if (arid == rf.region_id) {
+                                        was_active = true;
+                                        break;
+                                    }
+                                }
+                                if (!was_active) {
+                                    return c.fail("control flow repeats loop without closing active 'region' block", .{});
                                 }
                             }
                             if (lt.repeat_state) |*rs| {
@@ -3685,6 +3808,8 @@ pub fn run(
     }
     defer checker.flag_of_place.deinit(gpa);
     defer checker.drops_run.deinit(gpa);
+    defer checker.drop_records.deinit(gpa);
+    defer checker.place_reset_sites.deinit(gpa);
     defer checker.flag_place_ty.deinit(gpa);
     defer checker.field_canon.deinit(gpa);
     defer checker.place_parent.deinit(gpa);
@@ -3701,6 +3826,25 @@ pub fn run(
     defer state.deinit(gpa);
 
     _ = try checker.checkBody(main_body, &state);
+
+    // Apply `gig_drop` rewrites and flag allocation once, from the converged joined states (L3).
+    for (checker.drop_records.keys(), checker.drop_records.values()) |drop_inst, rec| {
+        switch (rec.state) {
+            .moved, .empty => checker.eraseMarker(drop_inst),
+            .maybe_moved => {
+                const place = rec.place.?;
+                const gop = try checker.flag_of_place.getOrPut(gpa, place);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = flags.count;
+                    flags.count += 1;
+                    try checker.flag_place_ty.append(gpa, rec.ty);
+                }
+                sema.air_extra.items[rec.payload + @typeInfo(Air.GigDrop).@"struct".field_names.len - 1] = gop.value_ptr.*;
+                sema.air_extra.items[rec.payload] = Air.GigDrop.conditional;
+            },
+            .initialized => {},
+        }
+    }
 
     // Every move of a flagged place has to be an explicit `move`: that is the marker lowering turns into
     // the flag update.
@@ -3724,6 +3868,25 @@ pub fn run(
                 }
             }
             cur = checker.place_parent.get(cur) orelse break;
+        }
+    }
+
+    // Populate O2 drop-flag reset sites (root instructions and re-initializing stores) and parameter flags.
+    if (flags.count > 0) {
+        for (checker.place_reset_sites.keys(), checker.place_reset_sites.values()) |reset_inst, target_place| {
+            if (reset_inst == target_place and checker.place_parent.contains(target_place)) continue;
+            var reset_list: std.ArrayListUnmanaged(u32) = .empty;
+            errdefer reset_list.deinit(gpa);
+            try checker.collectSubtreeFlags(gpa, target_place, &reset_list);
+            if (reset_list.items.len > 0) {
+                try flags.resets.put(gpa, reset_inst, reset_list);
+            } else {
+                reset_list.deinit(gpa);
+            }
+        }
+        var pit = checker.param_indices.keyIterator();
+        while (pit.next()) |arg_inst_ptr| {
+            try checker.collectSubtreeFlags(gpa, arg_inst_ptr.*, &flags.param_flags);
         }
     }
 

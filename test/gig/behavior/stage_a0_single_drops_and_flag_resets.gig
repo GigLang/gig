@@ -1,0 +1,214 @@
+// ALSO: release
+// EXPECT-STDOUT: opt_recv:D(1);|eu_recv:D(2);|field_recv:D(3);D(4);|tuple_destr:D(5);D(6);|inline_for:D(7);D(8);|loop_local:D(a);D(b);D(c);|loop_rebound:D(d);D(e);D(f);|loop_field:D(x);D(y);D(z);|tail_param:D(p0);D(p1);D(s0);D(s1);|sw_continue:D(u1);D(u2);D(u3);|done
+const std = @import("std");
+
+const Buf = struct {
+    tag: []u8,
+    pub fn deinit(self: unique Buf) void {
+        std.debug.writeStdout("D(");
+        std.debug.writeStdout(self.tag);
+        std.debug.writeStdout(");");
+    }
+    pub fn append(self: unique Buf, x: u32) unique Buf {
+        _ = x;
+        return self;
+    }
+};
+
+const Holder = struct {
+    opt: ?unique Buf,
+    eu: error{Fail}!unique Buf,
+};
+
+const PairItem = struct {
+    a: unique Buf,
+    b: u32,
+};
+
+const U = union(enum) {
+    a: unique Buf,
+    b: unique Buf,
+    done,
+};
+
+noinline fn makeOpt(tag: []u8) ?unique Buf {
+    return .{ .tag = tag };
+}
+noinline fn makeEu(tag: []u8) error{Fail}!unique Buf {
+    return .{ .tag = tag };
+}
+noinline fn consume(b: unique Buf) void {
+    _ = b;
+}
+noinline fn inspectBuf(b: &unique Buf) void {
+    _ = b;
+}
+noinline fn inspectOpt(b: &?unique Buf) void {
+    _ = b;
+}
+noinline fn inspectEu(b: &(error{Fail}!unique Buf)) void {
+    _ = b;
+}
+noinline fn falseCond() bool {
+    return false;
+}
+
+noinline fn testOptAndEuReceivers() !void {
+    std.debug.writeStdout("opt_recv:");
+    {
+        const opt = makeOpt("1");
+        const b2 = opt.?.append(1);
+        _ = b2;
+    }
+    std.debug.writeStdout("|eu_recv:");
+    {
+        const eu = makeEu("2");
+        const b2 = (try eu).append(1);
+        _ = b2;
+    }
+    std.debug.writeStdout("|field_recv:");
+    {
+        const h: Holder = .{ .opt = .{ .tag = "3" }, .eu = .{ .tag = "4" } };
+        inspectOpt(&h.opt);
+        inspectEu(&h.eu);
+        const b3 = h.opt.?.append(1);
+        const b4 = (try h.eu).append(1);
+        consume(move b3);
+        consume(move b4);
+    }
+}
+
+noinline fn destructureBuf(pair: struct { unique Buf, u32 }) unique Buf {
+    inspectBuf(&pair[0]);
+    const buf, _ = pair;
+    return buf.append(1);
+}
+
+noinline fn destructureOpt(pair: struct { ?unique Buf, u32 }) void {
+    inspectOpt(&pair[0]);
+    const opt, _ = pair;
+    if (opt) |v| {
+        consume(move v);
+    }
+}
+
+noinline fn testTupleAndInlineFor() void {
+    std.debug.writeStdout("|tuple_destr:");
+    {
+        const out = destructureBuf(.{ .{ .tag = "5" }, 0 });
+        consume(move out);
+        destructureOpt(.{ .{ .tag = "6" }, 0 });
+    }
+    std.debug.writeStdout("|inline_for:");
+    {
+        const pair: struct { unique Buf, u32 } = .{ .{ .tag = "7" }, 0 };
+        inspectBuf(&pair[0]);
+        inline for (pair, 0..) |elem, i| {
+            if (i == 0) {
+                const b2 = elem.append(1);
+                consume(move b2);
+            }
+        }
+    }
+    {
+        const pair_opt: struct { ?unique Buf, u32 } = .{ .{ .tag = "8" }, 0 };
+        inspectOpt(&pair_opt[0]);
+        inline for (pair_opt, 0..) |elem, i| {
+            if (i == 0) {
+                if (elem) |v| {
+                    consume(move v);
+                }
+            }
+        }
+    }
+}
+
+noinline fn tailDirect(step: usize, p: unique Buf) void {
+    if (step == 0) {
+        consume(move p);
+        tail return tailDirect(1, .{ .tag = "p1" });
+    }
+    if (falseCond()) consume(move p);
+}
+
+noinline fn tailStructField(step: usize, s: PairItem) void {
+    if (step == 0) {
+        consume(move s.a);
+        tail return tailStructField(1, .{ .a = .{ .tag = "s1" }, .b = 0 });
+    }
+    if (falseCond()) consume(move s.a);
+}
+
+noinline fn firstU(tag: []u8) U {
+    return .{ .a = .{ .tag = tag } };
+}
+noinline fn secondU(tag: []u8) U {
+    return .{ .b = .{ .tag = tag } };
+}
+
+noinline fn testLoopAndSwitchResets() void {
+    std.debug.writeStdout("|loop_local:");
+    for (0..3) |i| {
+        const item: unique Buf = .{ .tag = "abc"[i..][0..1] };
+        if (i == 0) {
+            consume(move item);
+            continue;
+        }
+        if (falseCond()) consume(move item);
+    }
+
+    std.debug.writeStdout("|loop_rebound:");
+    for (0..3) |i| {
+        const raw_item: unique Buf = .{ .tag = "def"[i..][0..1] };
+        const item = move raw_item;
+        if (i == 0) {
+            consume(move item);
+            continue;
+        }
+        if (falseCond()) consume(move item);
+    }
+
+    std.debug.writeStdout("|loop_field:");
+    for (0..3) |i| {
+        const holder: PairItem = .{ .a = .{ .tag = "xyz"[i..][0..1] }, .b = 0 };
+        if (i == 0) {
+            consume(move holder.a);
+            continue;
+        }
+        if (falseCond()) consume(move holder.a);
+    }
+
+    std.debug.writeStdout("|tail_param:");
+    tailDirect(0, .{ .tag = "p0" });
+    tailStructField(0, .{ .a = .{ .tag = "s0" }, .b = 0 });
+
+    std.debug.writeStdout("|sw_continue:");
+    const c = falseCond();
+    sw1: switch (firstU("u1")) {
+        .a => |p| {
+            consume(move p);
+            continue :sw1 secondU("u2");
+        },
+        .b => |q| {
+            if (c) consume(move q);
+            continue :sw1 .done;
+        },
+        .done => {},
+    }
+    const done_tag = .done;
+    sw2: switch (firstU("u3")) {
+        .a => |v| {
+            consume(move v);
+            continue :sw2 done_tag;
+        },
+        .b => |w| consume(move w),
+        .done => {},
+    }
+}
+
+pub fn main() !void {
+    try testOptAndEuReceivers();
+    testTupleAndInlineFor();
+    testLoopAndSwitchResets();
+    std.debug.writeStdout("|done\n");
+}

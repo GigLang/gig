@@ -590,6 +590,9 @@ pub const Block = struct {
         tag: Air.Inst.Tag,
         ty: Type,
     ) error{OutOfMemory}!Air.Inst.Ref {
+        if (tag == .alloc and !block.isComptime() and !block.is_typeof) {
+            if (block.need_debug_scope) |ptr| ptr.* = true;
+        }
         return block.addInst(.{
             .tag = tag,
             .data = .{ .ty = ty },
@@ -4079,6 +4082,7 @@ fn girResolveInferredAlloc(sema: *Sema, block: *Block, inst: Gir.Inst.Index) Com
                 return sema.fail(block, mut_src, "local variable in naked function", .{});
             }
             // Change it to a normal alloc.
+            if (block.need_debug_scope) |ns| ns.* = true;
             sema.air_instructions.set(@backingInt(ptr_inst), .{
                 .tag = .alloc,
                 .data = .{ .ty = final_ptr_ty },
@@ -6002,7 +6006,11 @@ fn addDbgVar(
     air_tag: Air.Inst.Tag,
     name: []const u8,
 ) CompileError!void {
-    if (block.isComptime() or block.ownerModule().strip) return;
+    if (block.isComptime()) return;
+    if (air_tag == .dbg_var_ptr or air_tag == .dbg_var_val) {
+        if (block.need_debug_scope) |ptr| ptr.* = true;
+    }
+    if (block.ownerModule().strip) return;
 
     const pt = sema.pt;
     const zcu = pt.zcu;
@@ -7506,7 +7514,8 @@ fn analyzeCallImpl(
         sema.inst_map.putAssumeCapacityNoClobber(fn_gir_info.param_body[arg_idx], arg);
     }
 
-    const need_debug_scope = !block.isComptime() and !block.is_typeof and !block.ownerModule().strip;
+    const is_runtime_inline = !block.isComptime() and !block.is_typeof;
+    const need_debug_scope = is_runtime_inline and !block.ownerModule().strip;
     const block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
     try sema.air_instructions.append(gpa, .{
         .tag = if (need_debug_scope) .dbg_inline_block else .block,
@@ -7609,7 +7618,7 @@ fn analyzeCallImpl(
             error.ComptimeReturn => break :result inlining.comptime_result,
             else => |e| return e,
         };
-        break :result try sema.resolveAnalyzedBlock(block, call_src, &child_block, &inlining.merges, need_debug_scope);
+        break :result try sema.resolveAnalyzedBlock(block, call_src, &child_block, &inlining.merges, is_runtime_inline);
     };
 
     if (sema.typeOf(result_raw).isNoReturn(zcu)) {
@@ -21601,6 +21610,7 @@ fn girCVaArg(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) C
     const zcu = sema.pt.zcu;
     const extra = sema.code.extraData(Gir.Inst.BinNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
+    try sema.requireUnsafe(block, src, "'@cVaArg'");
     const va_list_src = block.builtinCallArgSrc(extra.node, 0);
     const ty_src = block.builtinCallArgSrc(extra.node, 1);
 
@@ -21627,6 +21637,7 @@ fn girCVaArg(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) C
 fn girCVaCopy(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
+    try sema.requireUnsafe(block, src, "'@cVaCopy'");
     const va_list_src = block.builtinCallArgSrc(extra.node, 0);
 
     const va_list_ref = try sema.resolveVaListRef(block, va_list_src, extra.operand);
@@ -21639,6 +21650,7 @@ fn girCVaCopy(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) 
 fn girCVaEnd(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.InstData) CompileError!Air.Inst.Ref {
     const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
     const src = block.nodeOffset(extra.node);
+    try sema.requireUnsafe(block, src, "'@cVaEnd'");
     const va_list_src = block.builtinCallArgSrc(extra.node, 0);
 
     const va_list_ref = try sema.resolveVaListRef(block, va_list_src, extra.operand);
@@ -22280,6 +22292,9 @@ fn ptrCastFull(
 
     const src_info = operand_ty.ptrInfo(zcu);
     const dest_info = dest_ty.ptrInfo(zcu);
+    if (!dest_info.gig_flags.is_raw and !dest_info.flags.is_const) {
+        return sema.fail(block, src, "cannot cast to mutable non-raw pointer type '{f}'", .{dest_ty.fmt(zcu)});
+    }
 
     try sema.ensureLayoutResolved(.fromInterned(src_info.child), operand_src, .align_check);
     try sema.ensureLayoutResolved(.fromInterned(dest_info.child), src, .align_check);
@@ -22886,10 +22901,16 @@ fn girPtrCastNoDest(sema: *Sema, block: *Block, extended: Gir.Inst.Extended.Inst
     const operand_src = block.src(.{ .node_offset_ptrcast_operand = extra.node });
     const operand = sema.resolveInst(extra.operand);
     const operand_ty = sema.typeOf(operand);
+    try sema.requireUnsafe(block, src, "pointer cast ('@ptrCast'/'@constCast'/'@volatileCast'/'@alignCast'/'@addrSpaceCast')");
     try sema.checkPtrOperand(block, operand_src, operand_ty);
 
     var ptr_info = operand_ty.ptrInfo(zcu);
-    if (flags.const_cast) ptr_info.flags.is_const = false;
+    if (flags.const_cast) {
+        if (!ptr_info.gig_flags.is_raw) {
+            return sema.fail(block, src, "cannot '@constCast' safe reference type '{f}'; cast to a 'raw' pointer type with '@ptrCast(@constCast(...))' instead", .{operand_ty.fmt(zcu)});
+        }
+        ptr_info.flags.is_const = false;
+    }
     if (flags.volatile_cast) ptr_info.flags.is_volatile = false;
 
     const dest_ty = blk: {
@@ -25112,6 +25133,11 @@ fn girMemcpy(
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
+    if (air_tag == .memmove) {
+        try sema.requireUnsafe(block, src, "'@memmove'");
+    } else {
+        try sema.requireUnsafe(block, src, "'@memcpy'");
+    }
     const dest_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const src_src = block.builtinCallArgSrc(inst_data.src_node, 1);
     const dest_ptr = sema.resolveInst(extra.lhs);
@@ -25376,6 +25402,7 @@ fn girMemset(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
     const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
     const src = block.nodeOffset(inst_data.src_node);
+    try sema.requireUnsafe(block, src, "'@memset'");
     const dest_src = block.builtinCallArgSrc(inst_data.src_node, 0);
     const value_src = block.builtinCallArgSrc(inst_data.src_node, 1);
     const dest_ptr = sema.resolveInst(extra.lhs);

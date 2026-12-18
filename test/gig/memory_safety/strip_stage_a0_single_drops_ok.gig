@@ -1,0 +1,77 @@
+// FLAGS: -fstrip
+// EXPECT-STDOUT: D(1);D(2);D(a);D(b);D(c);D(u1);D(u2);done
+const std = @import("std");
+
+const Buf = struct {
+    tag: []u8,
+    pub fn deinit(self: unique Buf) void {
+        std.debug.writeStdout("D(");
+        std.debug.writeStdout(self.tag);
+        std.debug.writeStdout(");");
+    }
+    pub fn append(self: unique Buf, x: u32) unique Buf {
+        _ = x;
+        return self;
+    }
+};
+
+const U = union(enum) {
+    a: unique Buf,
+    b: unique Buf,
+    done,
+};
+
+noinline fn makeOpt(tag: []u8) ?unique Buf {
+    return .{ .tag = tag };
+}
+noinline fn makeEu(tag: []u8) error{Fail}!unique Buf {
+    return .{ .tag = tag };
+}
+noinline fn consume(b: unique Buf) void {
+    _ = b;
+}
+noinline fn falseCond() bool {
+    return false;
+}
+noinline fn firstU(tag: []u8) U {
+    return .{ .a = .{ .tag = tag } };
+}
+noinline fn secondU(tag: []u8) U {
+    return .{ .b = .{ .tag = tag } };
+}
+
+pub fn main() void {
+    {
+        const opt = makeOpt("1");
+        const b1 = opt.?.append(1);
+        consume(move b1);
+    }
+    {
+        const eu = makeEu("2");
+        if (eu) |v| {
+            const b2 = v.append(1);
+            consume(move b2);
+        } else |_| {}
+    }
+    for (0..3) |i| {
+        const item: unique Buf = .{ .tag = "abc"[i..][0..1] };
+        if (i == 0) {
+            consume(move item);
+            continue;
+        }
+        if (falseCond()) consume(move item);
+    }
+    const c = falseCond();
+    sw: switch (firstU("u1")) {
+        .a => |p| {
+            consume(move p);
+            continue :sw secondU("u2");
+        },
+        .b => |q| {
+            if (c) consume(move q);
+            continue :sw .done;
+        },
+        .done => {},
+    }
+    std.debug.writeStdout("done\n");
+}
