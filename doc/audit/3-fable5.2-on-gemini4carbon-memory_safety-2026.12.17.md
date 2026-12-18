@@ -56,7 +56,7 @@ Compared with the patch that the review examined:
 | File | Change |
 |---|---|
 | `src/Gig/Check.zig` | `PathState.parted`; `noteParted`, `placeRedefined`, `hasDroppedDescendant`; the whole-value check in the `gig_drop` case; a store gives its destination a new value; destructor projections count as drop uses in the liveness pass; `holderDropStillActive` looks at enclosing places |
-| `src/Sema.zig` | `gigRejectOwnedComptimeRead` and its calls in `fieldPtrLoad`, `zirElemVal`, `zirElemPtrLoad`, `zirElemValImm`, `zirLoad` and `fieldCallBind`; `gigHoldsUntrackableOwner`; `gigZirInstSrc`; the slot of an owned `const` is a run-time slot (`zirStoreToInferredPtr`, `zirAllocComptime`); an error for a `comptime` parameter after the 32nd (`funcCommon`) |
+| `src/Sema.zig` | `gigRejectOwnedComptimeRead` and its calls in `fieldPtrLoad`, `girElemVal`, `girElemPtrLoad`, `girElemValImm`, `girLoad` and `fieldCallBind`; `gigHoldsUntrackableOwner`; `gigGirInstSrc`; the slot of an owned `const` is a run-time slot (`girStoreToInferredPtr`, `girAllocComptime`); an error for a `comptime` parameter after the 32nd (`funcCommon`) |
 | `src/Type.zig` (new in the patch) | The name of a function type shows `unsafe` and `region(...)` |
 | `lib/std/meta.gig` | `containsBorrow` names the qualified forms of `std.lang.Region` |
 | `lib/std/Io/Writer.gig` | `written()` does not mark the block for an empty view |
@@ -170,7 +170,7 @@ Today's compiler accepts the program: it is problem 7 of document 1 with a regio
 | `fn twice(comptime ptr: &unique P) void { eat(ptr.*); eat(ptr.*); }` | rejected | rejected |
 | `const s: []unique P = comptime &.{make(1)}; eat(s[0]); eat(s[0]);` | accepted, destroys the value twice | the same |
 
-The first two are rejected because `zirDeref` refuses `ptr.*` for an owned type in run-time code, whether the
+The first two are rejected because `girDeref` refuses `ptr.*` for an owned type in run-time code, whether the
 pointer is known at compile time or not ("cannot move or copy unique value ... through a shared reference").
 The review says that the load is folded; it is not reached.
 
@@ -196,8 +196,8 @@ applied where Sema would fold the read:
 
 - A new function `gigRejectOwnedComptimeRead(block, src, result)`: in run-time code, a result that is known
   at compile time and has an owned type is an error, with the message of the checker.
-- It is called where a value is read out of memory: `fieldPtrLoad`, `zirElemVal`, `zirElemPtrLoad`,
-  `zirElemValImm`, `zirLoad`, and the three places in `fieldCallBind` where a method receives its object by
+- It is called where a value is read out of memory: `fieldPtrLoad`, `girElemVal`, `girElemPtrLoad`,
+  `girElemValImm`, `girLoad`, and the three places in `fieldCallBind` where a method receives its object by
   value. A declaration that is looked up in a type (`T.decl`) is not a read of memory and is left out.
 
 Fields that are not owned can still be read through such a pointer
@@ -314,9 +314,9 @@ the initializer is a `comptime` expression. I did not do that: AstGen does not k
 that are not owned the names must stay known at compile time (`const n, const m = comptime ...; [n + m]u8`).
 The type is known in Sema:
 
-- `zirStoreToInferredPtr`: when a run-time value of an owned type is stored into the compile-time slot of a
+- `girStoreToInferredPtr`: when a run-time value of an owned type is stored into the compile-time slot of a
   `const`, the slot becomes an ordinary run-time slot.
-- `zirAllocComptime`: a typed slot of an owned type in run-time code is a run-time slot. This is the form
+- `girAllocComptime`: a typed slot of an owned type in run-time code is a run-time slot. This is the form
   `const a: unique P, const b: unique P = comptime ...`, which the review does not mention and which failed in
   the same way.
 
@@ -330,7 +330,7 @@ owned).
 
 Document 1 listed all three as open.
 
-- **The error of H.4 was reported at the start of the function.** Done: `gigZirInstSrc` gives the location of
+- **The error of H.4 was reported at the start of the function.** Done: `gigGirInstSrc` gives the location of
   the instruction.
 - **The name of a function type did not show `unsafe` and `region(...)`.** Done in `Type.print`. A function
   type has no parameter names, so positions are printed: "incompatible types: '&fn ([]u8, []u8) region(#0)

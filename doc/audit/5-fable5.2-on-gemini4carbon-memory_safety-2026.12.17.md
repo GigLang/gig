@@ -38,7 +38,7 @@ that guards against a rule that is too wide.
 ## What was applied
 
 **Point 1.** When one prong captures by pointer, AstGen passes the operand of `switch (p.*)` as a pointer,
-and Sema loads it inside the `switch`. No `.*` instruction is analyzed, so the check in `zirDeref` does not
+and Sema loads it inside the `switch`. No `.*` instruction is analyzed, so the check in `girDeref` does not
 run, and a capture does not pass `analyzeBodyInner`. The patch now calls `gigRejectOwnedComptimeRead` for
 every capture by value of a `switch` whose operand is read through a pointer (in `resolveSwitchProng` and
 `analyzeSwitchProng`, after `analyzeSwitchCaptures`). This also covers the forms that I found while
@@ -71,7 +71,7 @@ field; a test covers it. Such a struct can still be looked at through a pointer 
 answer "cannot store comptime-only type 'Box' at runtime". With the new rule the error comes earlier, at the
 `const`.
 
-**Point 3.** `zirAllocExtended` gives an owned `const` a run-time slot, as `zirAllocComptime` does. A `const`
+**Point 3.** `girAllocExtended` gives an owned `const` a run-time slot, as `girAllocComptime` does. A `const`
 with `align(...)` and without a type worked already.
 
 **Point 5.1.** `fnProtoExprInner` now records the clause. The parser of the clause is one function,

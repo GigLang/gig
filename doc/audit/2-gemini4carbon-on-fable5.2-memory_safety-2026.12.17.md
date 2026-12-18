@@ -21,7 +21,7 @@ However, static verification of every hunk in `.prototype.patch` against `src/` 
 
 **Where Claude Validated & Extended Our Findings**
 
-- **Issue 1 (`Fix A`)**: Confirmed our generic-type memoization escape (`Forged(0).ref`), empirically reproduced `@TypeOf(p.*)` failing *inside* `unsafe { ... }` without `.unsafe_ctx = block.unsafe_ctx` on `zirTypeofBuiltin`/`zirTypeofPeer`, and confirmed that `lib/std/mem.gig:2203` is the sole affected line across `lib/std`.
+- **Issue 1 (`Fix A`)**: Confirmed our generic-type memoization escape (`Forged(0).ref`), empirically reproduced `@TypeOf(p.*)` failing *inside* `unsafe { ... }` without `.unsafe_ctx = block.unsafe_ctx` on `girTypeofBuiltin`/`girTypeofPeer`, and confirmed that `lib/std/mem.gig:2203` is the sole affected line across `lib/std`.
 - **Issue 2 (`Fix B`)**: Confirmed our mixed whole/field move + shared drop-flag bug, proved it already causes `SIGSEGV` double-frees on today's compiler (`Problems 2b` and `2c`), adopted `effectiveState` + symmetric join + leaf-keyed drop flags + multi-flag `.block` lowering in `Lower.zig`, and added **`Rule 3` (`forgetDescendants`)**, which our sketch missed for loops.
 - **Issue 3 (`Fix C`)**: Confirmed the `Scope.LocalVal` inner-rebind compiler panic and silent runtime double-free (`Problem 3b`), expanding it to captures, destructuring, field values, `opt.?`, `@as`, and loops, and enforcing it at `gig_drop` (`C.2`) rather than scattering markers across `AstGen`.
 - **Issue 4 (`Fix D`)**: Adopted `dest_ret_ty.containsBorrow(zcu)`, confirmed peer-type resolution (`if (c) &pickA else &pickB`) is a live UAF vector today, and verified `@Fn` / `@typeInfo` drop `is_unsafe` and `return_region_deps` (noting `@Fn` currently aborts in `interpretStdLangType` anyway).
@@ -141,7 +141,7 @@ region r_outer {
   eat(ptr.*); // gig_move #2 -> eat 1, deinit 1 (accepted!)
   ```
   The same bypass works via `const s: []unique P = comptime &.{ make(1) }; eat(s[0]); eat(s[0]);` (which also bypasses `Check.zig`'s ban on indexing `[]unique P`!) and `fn twice(comptime ptr: &unique P) void { eat(ptr.*); eat(ptr.*); }`.
-- **Fix**: Define a recursive `Type.containsAffine(zcu)` predicate (looking through non-`frozen` pointers/slices, matching `gigValidateSyncImpl` at `src/Sema.zig:37038`), reject `comptime` parameters (at any `arg_idx` via `fn_zir_info` as well as `func_ty_info`) and comptime-evaluated rvalues entering runtime blocks when their type `containsAffine(zcu)` (`!ty.isAffine(zcu)`), or block `.uav` creation on `operand_ty.isAffine(zcu)` even in `block.isComptime()` unless inside `@TypeOf`.
+- **Fix**: Define a recursive `Type.containsAffine(zcu)` predicate (looking through non-`frozen` pointers/slices, matching `gigValidateSyncImpl` at `src/Sema.zig:37038`), reject `comptime` parameters (at any `arg_idx` via `fn_gir_info` as well as `func_ty_info`) and comptime-evaluated rvalues entering runtime blocks when their type `containsAffine(zcu)` (`!ty.isAffine(zcu)`), or block `.uav` creation on `operand_ty.isAffine(zcu)` even in `block.isComptime()` unless inside `@TypeOf`.
 
 ---
 
@@ -205,7 +205,7 @@ region r_outer {
 4. **Clear loop drop flags on place definition (`src/Gig/Lower.zig`)**:
    Include the 3-line `Lower.zig` fix noted in Claude's Part 1 (`lines 653–667`): emit `store(flag, false)` when the flagged place is defined so an early `continue` after `move h` in iteration `0` cannot leave `flag == true` and skip iteration `1`'s destructor.
 5. **Diagnostics, `unsafe fn` signatures, and liveness bitsets**:
-   - Pass `zir_inst` (or `block.src(.{ .node_offset_... })`) into `gigOwnComptimeValue` in `analyzeBodyInner` (`src/Sema.zig:2020`) instead of `block.nodeOffset(.zero)`.
+   - Pass `gir_inst` (or `block.src(.{ .node_offset_... })`) into `gigOwnComptimeValue` in `analyzeBodyInner` (`src/Sema.zig:2020`) instead of `block.nodeOffset(.zero)`.
    - Set `.unsafe_ctx = is_unsafe` when evaluating parameter and return types of an `unsafe fn` so `unsafe fn get(p: *raw const T) @TypeOf(p.*)` continues to compile.
    - Print `unsafe ` and `region(...)` in `Type.print` (`src/Type.zig:1351–1399`), and consider synthesizing the `ReturnRegionDeps` lattice join (`d1 | d2`, `(r1 | r2) & ~(d1 | d2)`) in `resolvePeerTypes`.
    - Skip `c.sema.gig_drop_projs.contains(inst)` in `collectHoldersAndScopes` (`src/Gig/Check.zig:675`) to shrink the `O(N_insts * words_per_set)` liveness bitsets on nested structs, and implement `Fix K` so `.loop` and `.loop_switch_br` iterate to fixed point instead of cutting off at `2` / `16` passes.

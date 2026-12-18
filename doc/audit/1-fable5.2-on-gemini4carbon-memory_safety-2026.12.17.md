@@ -499,7 +499,7 @@ inline for (comptime .{make(1)}) |p| { eat(p); eat(p); }                // inlin
 const p = comptime make(1); const q = p;  eat(p); eat(q);               // second name
 ```
 
-**Cause.** `zirGigMove` returns its operand unchanged when the operand is known at compile time
+**Cause.** `girGigMove` returns its operand unchanged when the operand is known at compile time
 (`src/Sema.zig`, line 36433). The checker tracks instructions; a compile-time value is not an instruction, and
 `consumeIfAffine` skips it (`src/Gig/Check.zig`, line 1650). `emitGigDropImpl` (`src/Sema.zig`, line 37288)
 emits no destructor call for a compile-time value.
@@ -713,7 +713,7 @@ reference for the implementation, not a finished change.
 
 | Fix | Files and places |
 |---|---|
-| A | `src/Sema.zig`: eleven conditions, the child blocks of `zirTypeofBuiltin` and `zirTypeofPeer`. `lib/std/mem.gig`: one test line |
+| A | `src/Sema.zig`: eleven conditions, the child blocks of `girTypeofBuiltin` and `girTypeofPeer`. `lib/std/mem.gig`: one test line |
 | B | `src/Gig/Check.zig`: `effectiveState`, `forgetDescendants`, `adoptPlaces`, `joinPlaces`, `mergeFrom`, `mergeChanged`, the `gig_drop` case, the end of `run`, `Flags.moves`. `src/Gig/Lower.zig`: the `gig_move` case |
 | C | `src/Sema.zig`: `gig_spill_allocs`, `analyzeRef`. `src/Zcu/PerThread.zig`: clearing the table. `src/Gig/Check.zig`: the store rule, `PathState.dropped`, `drops_run`, `wasDropped`, two checks in the `gig_drop` case |
 | D | `src/Sema.zig`: `coerceInMemoryAllowedFns`, the result `fn_region_deps` and its note |
@@ -760,8 +760,8 @@ needed.
    (line 36733) the same, and the conditions of the form `!block.unsafe_ctx and !block.is_typeof` at lines
    7057, 9530, 9648, 19226, 19257, 19438, 19766, 36502 and 36539 lose their second half.
 2. Give the block that `@TypeOf` creates the `unsafe` context of the code around it: add
-   `.unsafe_ctx = block.unsafe_ctx` to the `child_block` of `zirTypeofBuiltin` (line 17610) and of
-   `zirTypeofPeer` (line 17671). A new block starts with `unsafe_ctx = false`. Without this line,
+   `.unsafe_ctx = block.unsafe_ctx` to the `child_block` of `girTypeofBuiltin` (line 17610) and of
+   `girTypeofPeer` (line 17671). A new block starts with `unsafe_ctx = false`. Without this line,
    `@TypeOf(p.*)` is rejected inside `unsafe { ... }` and inside an `unsafe fn` as well. I built part 1 alone
    and saw exactly this error.
 3. In `lib/std/mem.gig`, move line 2203 (`try std.testing.expect(@TypeOf(span(sentinel_ptr)) == [:0]u16);`)
@@ -963,7 +963,7 @@ change this; its documentation says how it is.
 **Also needed.** Print the annotation in the name of a function type. Without it the message for the peer
 case reads "incompatible types: '&fn ([]u8, []u8) []u8' and '&fn ([]u8, []u8) []u8'".
 
-**`@Fn` and `@typeInfo`.** The review points out that `zirReifyFn` (line 20429) passes neither `is_unsafe`
+**`@Fn` and `@typeInfo`.** The review points out that `girReifyFn` (line 20429) passes neither `is_unsafe`
 nor the annotation, and that `@typeInfo` reports only the `direct` part. Both are true. Today this is not a
 hole, because `@Fn` stops the compiler (see the end of Part 1). When `@Fn` is repaired, it must carry both
 attributes, or a type made with `@Fn` would be a way around this fix and around `unsafe fn`.
@@ -1186,7 +1186,7 @@ where the source binds a name.
 
 ### H.1 One hook where Sema records the result of an instruction
 
-`analyzeBodyInner` (`src/Sema.zig`, line 1135) stores the result of every ZIR instruction in `inst_map`
+`analyzeBodyInner` (`src/Sema.zig`, line 1135) stores the result of every GIR instruction in `inst_map`
 (line 2020). At that point, a new function `gigOwnComptimeValue(block, result)` replaces the result when all
 of this holds:
 
@@ -1194,7 +1194,7 @@ of this holds:
 - the result is known at compile time and is not `undefined`;
 - its type is affine (`isAffine`, which excludes `frozen`).
 
-The replacement is a `gig_move` instruction with the constant as operand. Every later use of the ZIR
+The replacement is a `gig_move` instruction with the constant as operand. Every later use of the GIR
 instruction then refers to this one AIR instruction, so the checker sees a single place: the second use is
 "use of moved unique value", and the drop at the end of the scope destroys the value once. `Lower.zig`
 removes the marker and forwards the constant, so the generated code does not change.
@@ -1516,7 +1516,7 @@ in detail:
 - Peer types: today `if (c) &pickA else &pickB` takes the type of the first operand, and the program reads
   freed memory. So this is first of all a second route into problem 4. With fix D it is rejected. Computing
   the common annotation is optional.
-- `@Fn`: `zirReifyFn` drops both attributes, as the review says, but `@Fn` cannot be used today.
+- `@Fn`: `girReifyFn` drops both attributes, as the review says, but `@Fn` cannot be used today.
 - The review quotes a sentence about an "unconditional" rule from fix D. That sentence was not in the first
   version. The first version had no condition at all, so the amendment was needed anyway.
 
