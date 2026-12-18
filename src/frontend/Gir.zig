@@ -3798,6 +3798,7 @@ pub const Inst = struct {
         container_layout,
         enum_mode,
         spirv_type_options,
+        va_list_raw_ptr,
         // Values
         calling_convention_c,
         calling_convention_inline,

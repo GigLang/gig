@@ -1120,16 +1120,16 @@ fn builtinCall(astrl: *AstRlAnnotate, block: ?*Block, ri: ResultInfo, node: Ast.
             return false;
         },
         .c_va_arg => {
-            _ = try astrl.expr(args[0], block, ResultInfo.none);
+            _ = try astrl.expr(args[0], block, ResultInfo.type_only);
             _ = try astrl.expr(args[1], block, ResultInfo.type_only);
             return false;
         },
         .c_va_copy => {
-            _ = try astrl.expr(args[0], block, ResultInfo.none);
+            _ = try astrl.expr(args[0], block, ResultInfo.type_only);
             return false;
         },
         .c_va_end => {
-            _ = try astrl.expr(args[0], block, ResultInfo.none);
+            _ = try astrl.expr(args[0], block, ResultInfo.type_only);
             return false;
         },
         .cmpxchg_strong, .cmpxchg_weak => {

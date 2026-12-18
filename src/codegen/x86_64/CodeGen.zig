@@ -174130,9 +174130,10 @@ fn genLazy(cg: *CodeGen, lazy_sym: link.File.LazySymbol) InnerError!void {
     const pt = cg.pt;
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    switch (ip.indexToKey(lazy_sym.ty)) {
+    const sym_ty = ip.unwrapGigQual(lazy_sym.ty);
+    switch (ip.indexToKey(sym_ty)) {
         .enum_type => {
-            const enum_ty: Type = .fromInterned(lazy_sym.ty);
+            const enum_ty: Type = .fromInterned(sym_ty);
             wip_mir_log.debug("{f}.@tagName:", .{enum_ty.fmt(zcu)});
 
             const ret_regs = abi.getCAbiIntReturnRegs(.auto)[0..2].*;

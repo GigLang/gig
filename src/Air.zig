@@ -1940,7 +1940,8 @@ pub fn typeOfIndex(air: *const Air, inst: Air.Inst.Index, ip: *const InternPool)
 
         .@"try", .try_cold => {
             const err_union_ty = air.typeOf(datas[@backingInt(inst)].pl_op.operand, ip);
-            return .fromInterned(ip.indexToKey(err_union_ty.ip_index).error_union_type.payload_type);
+            const base_eu = ip.unwrapGigQual(err_union_ty.ip_index);
+            return .fromInterned(ip.indexToKey(base_eu).error_union_type.payload_type);
         },
 
         .runtime_nav_ptr => return datas[@backingInt(inst)].ty_nav.ty,

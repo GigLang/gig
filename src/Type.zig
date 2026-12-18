@@ -2384,10 +2384,11 @@ pub fn containerLayout(ty: Type, zcu: *const Zcu) std.lang.Type.ContainerLayout 
 /// Asserts that the type is either an enum or a bitpack.
 pub fn backingIntType(ty: Type, zcu: *const Zcu) Type {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
-        .enum_type => .fromInterned(ip.loadEnumType(ty.toIntern()).int_tag_type),
-        .struct_type => .fromInterned(ip.loadStructType(ty.toIntern()).packed_backing_int_type),
-        .union_type => .fromInterned(ip.loadUnionType(ty.toIntern()).packed_backing_int_type),
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .enum_type => .fromInterned(ip.loadEnumType(base).int_tag_type),
+        .struct_type => .fromInterned(ip.loadStructType(base).packed_backing_int_type),
+        .union_type => .fromInterned(ip.loadUnionType(base).packed_backing_int_type),
         else => unreachable,
     };
 }
@@ -2395,10 +2396,11 @@ pub fn backingIntType(ty: Type, zcu: *const Zcu) Type {
 /// For unions, returns the *backing int* mode, not the *enum tag* mode.
 pub fn backingIntMode(ty: Type, zcu: *const Zcu) InternPool.BackingTypeMode {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
-        .enum_type => ip.loadEnumType(ty.toIntern()).int_tag_mode,
-        .struct_type => ip.loadStructType(ty.toIntern()).packed_backing_mode,
-        .union_type => ip.loadUnionType(ty.toIntern()).packed_backing_mode,
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .enum_type => ip.loadEnumType(base).int_tag_mode,
+        .struct_type => ip.loadStructType(base).packed_backing_mode,
+        .union_type => ip.loadUnionType(base).packed_backing_mode,
         else => unreachable,
     };
 }
@@ -3088,8 +3090,9 @@ pub fn maxIntScalar(ty: Type, pt: Zcu.PerThread, dest_ty: Type) !Value {
 
 pub fn isNonexhaustiveEnum(ty: Type, zcu: *const Zcu) bool {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
-        .enum_type => ip.loadEnumType(ty.toIntern()).nonexhaustive,
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .enum_type => ip.loadEnumType(base).nonexhaustive,
         else => false,
     };
 }
@@ -3111,24 +3114,26 @@ pub fn errorSetNames(ty: Type, zcu: *const Zcu) InternPool.NullTerminatedString.
 
 pub fn enumFields(ty: Type, zcu: *const Zcu) InternPool.NullTerminatedString.Slice {
     assertHasLayout(ty, zcu);
-    return zcu.intern_pool.loadEnumType(ty.toIntern()).field_names;
+    const ip = &zcu.intern_pool;
+    return ip.loadEnumType(ip.unwrapGigQual(ty.toIntern())).field_names;
 }
 
 pub fn enumFieldCount(ty: Type, zcu: *const Zcu) usize {
     assertHasLayout(ty, zcu);
-    return zcu.intern_pool.loadEnumType(ty.toIntern()).field_names.len;
+    const ip = &zcu.intern_pool;
+    return ip.loadEnumType(ip.unwrapGigQual(ty.toIntern())).field_names.len;
 }
 
 pub fn enumFieldName(ty: Type, field_index: usize, zcu: *const Zcu) InternPool.NullTerminatedString {
     assertHasLayout(ty, zcu);
     const ip = &zcu.intern_pool;
-    return ip.loadEnumType(ty.toIntern()).field_names.get(ip)[field_index];
+    return ip.loadEnumType(ip.unwrapGigQual(ty.toIntern())).field_names.get(ip)[field_index];
 }
 
 pub fn enumFieldIndex(ty: Type, field_name: InternPool.NullTerminatedString, zcu: *const Zcu) ?u32 {
     assertHasLayout(ty, zcu);
     const ip = &zcu.intern_pool;
-    const enum_type = ip.loadEnumType(ty.toIntern());
+    const enum_type = ip.loadEnumType(ip.unwrapGigQual(ty.toIntern()));
     return enum_type.nameIndex(ip, field_name);
 }
 
@@ -3138,9 +3143,9 @@ pub fn enumFieldIndex(ty: Type, field_name: InternPool.NullTerminatedString, zcu
 pub fn enumTagFieldIndex(ty: Type, enum_tag: Value, zcu: *const Zcu) ?u32 {
     assertHasLayout(ty, zcu);
     const ip = &zcu.intern_pool;
-    const enum_type = ip.loadEnumType(ty.toIntern());
-    const int_tag = switch (ip.indexToKey(enum_tag.toIntern())) {
-        .int => enum_tag.toIntern(),
+    const enum_type = ip.loadEnumType(ip.unwrapGigQual(ty.toIntern()));
+    const int_tag = switch (ip.indexToKey(ip.unwrapGigVal(enum_tag.toIntern()))) {
+        .int => ip.unwrapGigVal(enum_tag.toIntern()),
         .enum_tag => |info| info.int,
         else => unreachable,
     };
@@ -3334,11 +3339,11 @@ pub fn structFieldOffset(ty: Type, index: usize, zcu: *const Zcu) u64 {
     }
 }
 
-pub fn srcLocOrNull(ty: Type, zcu: *Zcu) ?Zcu.LazySrcLoc {
+pub fn srcLocOrNull(ty: Type, zcu: *const Zcu) ?Zcu.LazySrcLoc {
     const ip = &zcu.intern_pool;
     return .{
         .baseline = .{
-            .inst = switch (ip.indexToKey(ty.toIntern())) {
+            .inst = switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
                 .struct_type, .union_type, .opaque_type, .enum_type => |info| switch (info) {
                     .declared => |d| d.gir_index,
                     .reified => |r| r.gir_index,
@@ -3352,7 +3357,7 @@ pub fn srcLocOrNull(ty: Type, zcu: *Zcu) ?Zcu.LazySrcLoc {
     };
 }
 
-pub fn srcLoc(ty: Type, zcu: *Zcu) Zcu.LazySrcLoc {
+pub fn srcLoc(ty: Type, zcu: *const Zcu) Zcu.LazySrcLoc {
     return ty.srcLocOrNull(zcu).?;
 }
 
@@ -3402,25 +3407,27 @@ pub fn toUnsigned(ty: Type, pt: Zcu.PerThread) !Type {
 
 pub fn typeDeclInst(ty: Type, zcu: *const Zcu) ?InternPool.TrackedInst.Index {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
-        .struct_type => ip.loadStructType(ty.toIntern()).gir_index,
-        .union_type => ip.loadUnionType(ty.toIntern()).gir_index,
-        .enum_type => ip.loadEnumType(ty.toIntern()).gir_index.unwrap(),
-        .opaque_type => ip.loadOpaqueType(ty.toIntern()).gir_index,
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .struct_type => ip.loadStructType(base).gir_index,
+        .union_type => ip.loadUnionType(base).gir_index,
+        .enum_type => ip.loadEnumType(base).gir_index.unwrap(),
+        .opaque_type => ip.loadOpaqueType(base).gir_index,
         else => null,
     };
 }
 
 pub fn typeDeclInstAllowGeneratedTag(ty: Type, zcu: *const Zcu) ?InternPool.TrackedInst.Index {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
-        .struct_type => ip.loadStructType(ty.toIntern()).gir_index,
-        .union_type => ip.loadUnionType(ty.toIntern()).gir_index,
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .struct_type => ip.loadStructType(base).gir_index,
+        .union_type => ip.loadUnionType(base).gir_index,
         .enum_type => |e| switch (e) {
-            .declared, .reified => ip.loadEnumType(ty.toIntern()).gir_index.unwrap().?,
+            .declared, .reified => ip.loadEnumType(base).gir_index.unwrap().?,
             .generated_union_tag => |union_ty| ip.loadUnionType(union_ty).gir_index,
         },
-        .opaque_type => ip.loadOpaqueType(ty.toIntern()).gir_index,
+        .opaque_type => ip.loadOpaqueType(base).gir_index,
         else => null,
     };
 }
@@ -3466,11 +3473,12 @@ pub fn typeDeclSrcLine(ty: Type, zcu: *Zcu) ?u32 {
 /// Given a namespace type, returns its list of captured values.
 pub fn getCaptures(ty: Type, zcu: *const Zcu) InternPool.CaptureValue.Slice {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
-        .struct_type => ip.loadStructType(ty.toIntern()).captures,
-        .union_type => ip.loadUnionType(ty.toIntern()).captures,
-        .enum_type => ip.loadEnumType(ty.toIntern()).captures,
-        .opaque_type => ip.loadOpaqueType(ty.toIntern()).captures,
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .struct_type => ip.loadStructType(base).captures,
+        .union_type => ip.loadUnionType(base).captures,
+        .enum_type => ip.loadEnumType(base).captures,
+        .opaque_type => ip.loadOpaqueType(base).captures,
         else => unreachable,
     };
 }
@@ -3973,7 +3981,7 @@ pub fn validateExtern(ty: Type, position: ExternPosition, zcu: *const Zcu) bool 
             return validateExternCallconv(ty.fnCallingConvention(zcu));
         },
         .@"enum" => {
-            const enum_obj = zcu.intern_pool.loadEnumType(ty.toIntern());
+            const enum_obj = zcu.intern_pool.loadEnumType(zcu.intern_pool.unwrapGigQual(ty.toIntern()));
             return switch (enum_obj.int_tag_mode) {
                 .auto => false,
                 .explicit => Type.fromInterned(enum_obj.int_tag_type).validateExtern(position, zcu),
@@ -3981,7 +3989,7 @@ pub fn validateExtern(ty: Type, position: ExternPosition, zcu: *const Zcu) bool 
         },
         .@"struct" => {
             if (ty.isTuple(zcu)) return false;
-            const struct_obj = zcu.intern_pool.loadStructType(ty.toIntern());
+            const struct_obj = zcu.intern_pool.loadStructType(zcu.intern_pool.unwrapGigQual(ty.toIntern()));
             return switch (struct_obj.layout) {
                 .auto => false,
                 .@"extern" => true,
@@ -3992,7 +4000,7 @@ pub fn validateExtern(ty: Type, position: ExternPosition, zcu: *const Zcu) bool 
             };
         },
         .@"union" => {
-            const union_obj = zcu.intern_pool.loadUnionType(ty.toIntern());
+            const union_obj = zcu.intern_pool.loadUnionType(zcu.intern_pool.unwrapGigQual(ty.toIntern()));
             return switch (union_obj.layout) {
                 .auto => false,
                 .@"extern" => true,
@@ -4052,7 +4060,7 @@ pub fn hasBitRepresentation(ty: Type, zcu: *const Zcu) bool {
         => true,
 
         .@"enum" => {
-            const enum_obj = zcu.intern_pool.loadEnumType(ty.toIntern());
+            const enum_obj = zcu.intern_pool.loadEnumType(zcu.intern_pool.unwrapGigQual(ty.toIntern()));
             return enum_obj.int_tag_mode == .explicit and
                 enum_obj.int_tag_type != .noreturn_type;
         },

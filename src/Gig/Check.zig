@@ -306,9 +306,11 @@ const PathState = struct {
     scope_stack: std.ArrayListUnmanaged(ScopeFrame) = .empty,
     /// Current lexical block depth (1 = function root).
     depth: u32 = 1,
+    /// Current AIR SSA body nesting depth (1 = `main_body`).
+    body_depth: u32 = 1,
     /// Places whose value was destroyed by a `gig_drop` on some path that reaches this point (and not
-    /// handed on by a move). A drop sets no drop flag, so such a place must not need one later.
-    dropped: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+    /// handed on by a move) -> the `gig_drop` instruction that destroyed it.
+    dropped: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Index) = .empty,
     /// Places that lost a part on some path that reaches this point: a place inside them was moved out or
     /// destroyed while they were alive. A drop of such a place would destroy that part a second time.
     parted: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
@@ -316,7 +318,7 @@ const PathState = struct {
     inited_vars: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 
     fn clone(self: *const PathState, gpa: Allocator) Allocator.Error!PathState {
-        var copy: PathState = .{ .depth = self.depth };
+        var copy: PathState = .{ .depth = self.depth, .body_depth = self.body_depth };
         errdefer copy.deinit(gpa);
         copy.dropped = try self.dropped.clone(gpa);
         copy.parted = try self.parted.clone(gpa);
@@ -353,8 +355,8 @@ const PathState = struct {
             try self.places.put(gpa, kv.key_ptr.*, kv.value_ptr.*);
         }
         self.dropped.clearRetainingCapacity();
-        var dit = other.dropped.keyIterator();
-        while (dit.next()) |k| try self.dropped.put(gpa, k.*, {});
+        var dit = other.dropped.iterator();
+        while (dit.next()) |kv| try self.dropped.put(gpa, kv.key_ptr.*, kv.value_ptr.*);
         self.parted.clearRetainingCapacity();
         var pit = other.parted.keyIterator();
         while (pit.next()) |k| try self.parted.put(gpa, k.*, {});
@@ -391,10 +393,13 @@ const PathState = struct {
             } else if (gop.value_ptr.* != u.ps) changed = true;
             gop.value_ptr.* = u.ps;
         }
-        var dit = other.dropped.keyIterator();
-        while (dit.next()) |k| {
-            const gop = try self.dropped.getOrPut(gpa, k.*);
-            if (!gop.found_existing) changed = true;
+        var dit = other.dropped.iterator();
+        while (dit.next()) |kv| {
+            const gop = try self.dropped.getOrPut(gpa, kv.key_ptr.*);
+            if (!gop.found_existing) {
+                gop.value_ptr.* = kv.value_ptr.*;
+                changed = true;
+            }
         }
         var pit = other.parted.keyIterator();
         while (pit.next()) |k| {
@@ -585,6 +590,7 @@ const FieldKey = struct {
 const BlockTarget = struct {
     block_inst: Air.Inst.Index,
     target_depth: u32,
+    target_body_depth: u32,
     active_regions_at_entry: []const u32,
     active_scopes_at_entry: []const u32,
     merged_origin: Origin = .static,
@@ -597,6 +603,7 @@ const LoopTarget = struct {
     active_scopes_at_entry: []const u32,
     /// Lexical depth and active regions at the labeled switch (for `continue :sw` escape checks).
     target_depth: u32 = 0,
+    target_body_depth: u32 = 0,
     active_regions_at_entry: []const u32 = &.{},
     has_target_env: bool = false,
     repeat_state: ?PathState = null,
@@ -652,6 +659,14 @@ const Checker = struct {
     slot_env: std.AutoHashMapUnmanaged(Air.Inst.Index, SlotEnv) = .empty,
     /// Lexical depth at which each SSA instruction was defined.
     inst_depth: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+    /// AIR SSA body depth at which each instruction was defined.
+    inst_body_depth: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+    /// Resolved diagnostic source location recorded when visiting each instruction.
+    inst_src: std.AutoHashMapUnmanaged(Air.Inst.Index, Zcu.LazySrcLoc) = .empty,
+    /// Root owned SSA temporaries created in safe code without a binding/discard drop marker (F5).
+    temp_places: std.AutoArrayHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+    /// Non-zero while checking the synthetic error-unwind body of `.@"try"` / `.try_ptr`.
+    in_try_err_body: u32 = 0,
     /// `.alloc` instructions and their `make_ptr_const` containers (not standalone user borrows of themselves).
     binding_ptrs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
     /// Owned local storage slots (`.alloc`, `.ret_ptr`, `make_ptr_const`, and direct field/payload
@@ -743,7 +758,7 @@ const Checker = struct {
     }
 
     fn failAt(c: *Checker, inst: Air.Inst.Index, comptime fmt: []const u8, args: anytype) Sema.CompileError {
-        const loc = c.sema.gig_inst_src.get(inst) orelse c.srcLoc();
+        const loc = c.sema.gig_inst_src.get(inst) orelse c.inst_src.get(inst) orelse c.srcLoc();
         return c.sema.fail(c.root_block, loc, fmt, args);
     }
 
@@ -1660,12 +1675,13 @@ const Checker = struct {
         return result;
     }
 
-    /// True if `place`, or a value that contains it, was destroyed by a drop on a path that reaches here.
-    fn wasDropped(c: *const Checker, state: *const PathState, place: Air.Inst.Index) bool {
+    /// If `place`, or a value that contains it, was destroyed by a drop on a path that reaches here,
+    /// returns that `gig_drop` instruction.
+    fn wasDropped(c: *const Checker, state: *const PathState, place: Air.Inst.Index) ?Air.Inst.Index {
         var cur = place;
         while (true) {
-            if (state.dropped.contains(cur)) return true;
-            cur = c.place_parent.get(cur) orelse return false;
+            if (state.dropped.get(cur)) |drop_inst| return drop_inst;
+            cur = c.place_parent.get(cur) orelse return null;
         }
     }
 
@@ -1697,13 +1713,83 @@ const Checker = struct {
         }
     }
 
-    /// True if a place inside `place` was destroyed by a drop on a path that reaches here.
-    fn hasDroppedDescendant(c: *const Checker, state: *const PathState, place: Air.Inst.Index) bool {
-        const kids = c.place_children.get(place) orelse return false;
+    /// If a place inside `place` was destroyed by a drop on a path that reaches here, returns that `gig_drop`.
+    fn hasDroppedDescendant(c: *const Checker, state: *const PathState, place: Air.Inst.Index) ?Air.Inst.Index {
+        const kids = c.place_children.get(place) orelse return null;
         for (kids.items) |kid| {
-            if (state.dropped.contains(kid) or c.hasDroppedDescendant(state, kid)) return true;
+            if (state.dropped.get(kid)) |drop_inst| return drop_inst;
+            if (c.hasDroppedDescendant(state, kid)) |drop_inst| return drop_inst;
         }
-        return false;
+        return null;
+    }
+
+    fn registerOwnedTemp(c: *Checker, state: *const PathState, inst: Air.Inst.Index) Allocator.Error!void {
+        if (c.sema.gig_unsafe_insts.contains(inst)) return;
+        if (c.sema.gig_bound_drops.contains(inst)) return;
+        if (c.place_parent.contains(inst)) return;
+        if (c.placeOf(state, inst) != inst) return;
+        try c.temp_places.put(c.arena, inst, {});
+    }
+
+    fn isTempFullyConsumed(c: *const Checker, state: *const PathState, place: Air.Inst.Index) bool {
+        const zcu = c.pt.zcu;
+        const ip = &zcu.intern_pool;
+        if (c.sema.gig_bound_drops.contains(place)) return true;
+        const ps = state.places.get(place) orelse return true;
+        if (ps == .moved or ps == .empty) return true;
+        if (ps == .maybe_moved) return false;
+
+        // An unqualified struct or tuple without its own destructor (including inside a non-`unique`
+        // optional or error union, e.g. `if (move opt) |pair|` or `const a, const n = try mkTuple()`)
+        // is consumed when every affine field of it has been consumed or bound.
+        var inner = c.air.typeOfIndex(place, ip);
+        while (true) {
+            if (inner.isUnique(zcu)) return false;
+            const b = inner.unwrapGigQual(zcu);
+            switch (b.zigTypeTag(zcu)) {
+                .optional => inner = b.optionalChild(zcu),
+                .error_union => inner = b.errorUnionPayload(zcu),
+                else => break,
+            }
+        }
+        const base = inner.unwrapGigQual(zcu);
+        if (base.zigTypeTag(zcu) != .@"struct") return false;
+        const field_count = base.structFieldCount(zcu);
+        var any_affine = false;
+        for (0..field_count) |fi| {
+            const fty = base.fieldType(fi, zcu);
+            if (!fty.isAffine(zcu)) continue;
+            any_affine = true;
+            const fp = c.field_canon.get(.{ .parent = place, .index = @intCast(fi) }) orelse return false;
+            if (!c.isTempFullyConsumed(state, fp)) return false;
+        }
+        return any_affine;
+    }
+
+    fn checkExitedTemps(c: *Checker, state: *PathState, min_body_depth: u32) Sema.CompileError!void {
+        const zcu = c.pt.zcu;
+        const ip = &zcu.intern_pool;
+        for (c.temp_places.keys()) |tmp| {
+            const d = c.inst_body_depth.get(tmp) orelse continue;
+            if (d < min_body_depth or d > state.body_depth) continue;
+            if (!state.places.contains(tmp)) continue;
+            if (!c.isTempFullyConsumed(state, tmp)) {
+                const ty = c.air.typeOfIndex(tmp, ip);
+                return c.failAt(
+                    tmp,
+                    "an owned temporary of type '{f}' is only borrowed and would never be destroyed; bind it to a 'const'",
+                    .{ty.fmt(zcu)},
+                );
+            }
+        }
+        for (c.temp_places.keys()) |tmp| {
+            const d = c.inst_body_depth.get(tmp) orelse continue;
+            if (d < min_body_depth) continue;
+            _ = state.places.remove(tmp);
+            _ = state.dropped.remove(tmp);
+            _ = state.parted.remove(tmp);
+            c.forgetDescendants(state, tmp);
+        }
     }
 
     fn isMoved(state: *const PathState, place: Air.Inst.Index) bool {
@@ -1918,6 +2004,11 @@ const Checker = struct {
         for (gop.value_ptr.items) |known| {
             if (known == cur_inst) break;
         } else try gop.value_ptr.append(c.gpa, cur_inst);
+        if (!c.sema.gig_inst_src.contains(cur_inst)) {
+            if (c.sema.gig_inst_src.get(idx)) |ref_src| {
+                try c.inst_src.put(c.arena, cur_inst, ref_src);
+            }
+        }
     }
 
     fn checkOriginValidAt(
@@ -2190,8 +2281,8 @@ const Checker = struct {
     /// Records that the optional / error union `ref` is known to hold no payload on this path.
     fn markEmpty(c: *Checker, state: *PathState, ref: Air.Inst.Ref) Allocator.Error!void {
         const idx = ref.toIndex() orelse return;
-        if (!c.air.typeOf(ref, &c.pt.zcu.intern_pool).isAffine(c.pt.zcu)) return;
         const place = c.placeOf(state, idx);
+        if (!c.air.typeOfIndex(place, &c.pt.zcu.intern_pool).isAffine(c.pt.zcu)) return;
         if (state.places.getPtr(place)) |ps| {
             if (ps.* == .initialized) ps.* = .empty;
         }
@@ -2434,6 +2525,7 @@ const Checker = struct {
 
         for (body) |inst| {
             _ = try c.inst_depth.getOrPutValue(c.arena, inst, state.depth);
+            _ = try c.inst_body_depth.getOrPutValue(c.arena, inst, state.body_depth);
             const tag = tags[@backingInt(inst)];
             if (!c.place_parent.contains(inst)) {
                 c.placeRedefined(state, inst);
@@ -2450,8 +2542,9 @@ const Checker = struct {
                 };
                 continue;
             }
-            if (c.sema.gig_inst_src.get(inst)) |exact_src| {
-                c.cur_src = exact_src;
+            c.cur_src = c.sema.gig_inst_src.get(inst);
+            if (!c.inst_src.contains(inst)) {
+                try c.inst_src.put(c.arena, inst, c.srcLoc());
             }
             if (c.air.typeOfIndex(inst, ip).hasExposedRawPtr(zcu)) {
                 c.has_raw_ops = true;
@@ -2704,6 +2797,38 @@ const Checker = struct {
                             if (!state.places.contains(place_id)) {
                                 try state.places.put(c.gpa, place_id, .initialized);
                             }
+                            if (c.sema.gig_bound_drops.contains(inst)) {
+                                try c.sema.gig_bound_drops.put(c.sema.gpa, place_id, {});
+                            }
+                            if (c.sema.gig_with_targets.get(inst)) |with_target| {
+                                if (with_target.toIndex()) |wt_idx| {
+                                    const wt_ty = c.air.typeOf(with_target, ip);
+                                    if (wt_ty.isAffine(zcu)) {
+                                        const wt_root = c.placeOf(state, wt_idx);
+                                        if (!state.parted.contains(wt_root)) {
+                                            try c.checkNotMoved(state, with_target);
+                                        } else if (state.places.get(wt_root)) |ps| {
+                                            if (ps == .moved or ps == .maybe_moved) {
+                                                return c.fail("use of moved value of type '{f}'", .{wt_ty.fmt(zcu)});
+                                            }
+                                        }
+                                        try c.checkNoLiveBorrow(state, wt_root, inst, null, "move");
+                                        try state.places.put(c.gpa, wt_root, .moved);
+                                        try c.noteParted(state, wt_root);
+                                        const gop = try c.consumers.getOrPut(c.gpa, wt_root);
+                                        if (!gop.found_existing) gop.value_ptr.* = .empty;
+                                        for (gop.value_ptr.items) |known| {
+                                            if (known == inst) break;
+                                        } else try gop.value_ptr.append(c.gpa, inst);
+                                        if (!c.sema.gig_inst_src.contains(inst)) {
+                                            if (c.sema.gig_inst_src.get(wt_idx)) |ref_src| {
+                                                try c.inst_src.put(c.arena, inst, ref_src);
+                                            }
+                                        }
+                                    }
+                                }
+                                try c.registerOwnedTemp(state, place_id);
+                            }
                         } else if (state.activeRegionForHandle(ptr_idx)) |rf| {
                             try c.putAlias(state, inst, rf.handle_inst);
                         }
@@ -2736,6 +2861,7 @@ const Checker = struct {
                     const res_ty = data.ty_op.ty;
                     if (res_ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
+                        try c.registerOwnedTemp(state, inst);
                     }
                     const orig = c.originOf(state, src_ref);
                     const eff = if (res_ty.containsTaskHandle(zcu)) orig else orig.withoutTask();
@@ -2782,8 +2908,8 @@ const Checker = struct {
                         if (is_must) {
                             return c.fail("unique value of type '{f}' must be consumed as a whole, but a field of it was moved out", .{ty.fmt(zcu)});
                         }
-                        if (c.hasDroppedDescendant(state, place)) {
-                            return c.fail("a part of a value of type '{f}' is destroyed on some control-flow paths before the value itself, because it is bound to another name in an inner block (a capture or a second 'const'); write 'move' where it is bound so that the compiler can track it", .{ty.fmt(zcu)});
+                        if (c.hasDroppedDescendant(state, place)) |prev_drop| {
+                            return c.failAt(prev_drop, "a part of a value of type '{f}' is destroyed on some control-flow paths before the value itself, because it is bound to another name in an inner block (a capture or a second 'const'); write 'move' where it is bound so that the compiler can track it", .{ty.fmt(zcu)});
                         }
                         if (ty.unwrapGigQual(zcu).zigTypeTag(zcu) == .@"struct") {
                             return c.fail("cannot move a field out of a value of type '{f}': it has a destructor ('deinit') that needs the whole value", .{ty.fmt(zcu)});
@@ -2794,8 +2920,10 @@ const Checker = struct {
                         .moved, .empty => {
                             // The same drop in a later round of a loop: the value was created outside the
                             // loop and this drop destroyed it in an earlier round.
-                            if (place_state == .moved and c.drops_run.contains(inst) and c.wasDropped(state, place)) {
-                                return c.fail("a value of type '{f}' that was created outside the loop is destroyed inside it, because it is bound to another name there; write 'move' where it is bound", .{ty.fmt(zcu)});
+                            if (place_state == .moved and c.drops_run.contains(inst)) {
+                                if (c.wasDropped(state, place)) |prev_drop| {
+                                    return c.failAt(prev_drop, "a value of type '{f}' that was created outside the loop is destroyed inside it, because it is bound to another name there; write 'move' where it is bound", .{ty.fmt(zcu)});
+                                }
                             }
                         },
                         .maybe_moved => {
@@ -2807,12 +2935,12 @@ const Checker = struct {
                             }
                             // A drop does not set a drop flag. A value that an inner block destroyed
                             // through another name (a capture, `const b = a`) would be destroyed again.
-                            if (c.wasDropped(state, place)) {
-                                return c.fail("a value of type '{f}' is destroyed on some control-flow paths before its scope ends, because it is bound to another name in an inner block (a capture or a second 'const'); write 'move' where it is bound so that the compiler can track it", .{ty.fmt(zcu)});
+                            if (c.wasDropped(state, place)) |prev_drop| {
+                                return c.failAt(prev_drop, "a value of type '{f}' is destroyed on some control-flow paths before its scope ends, because it is bound to another name in an inner block (a capture or a second 'const'); write 'move' where it is bound so that the compiler can track it", .{ty.fmt(zcu)});
                             }
                             try c.checkNoLiveBorrow(state, place, inst, null, "drop");
                             try state.places.put(c.gpa, place, .moved);
-                            try state.dropped.put(c.gpa, place, {});
+                            try state.dropped.put(c.gpa, place, inst);
                             try c.noteParted(state, place);
                             try c.drops_run.put(c.gpa, inst, {});
                         },
@@ -2825,7 +2953,7 @@ const Checker = struct {
                             }
                             try c.checkNoLiveBorrow(state, place, inst, null, "drop");
                             try state.places.put(c.gpa, place, .moved);
-                            try state.dropped.put(c.gpa, place, {});
+                            try state.dropped.put(c.gpa, place, inst);
                             try c.noteParted(state, place);
                             try c.drops_run.put(c.gpa, inst, {});
                         },
@@ -3005,6 +3133,7 @@ const Checker = struct {
 
                     try c.consumeIfAffine(state, extra.data.handle, inst, null, "move");
                     try state.places.put(c.gpa, inst, .initialized);
+                    try c.registerOwnedTemp(state, inst);
                     try state.origins.put(c.gpa, inst, spawn_orig);
                 },
 
@@ -3020,6 +3149,7 @@ const Checker = struct {
                     try c.consumeIfAffine(state, call_res_ref, inst, null, "join");
                     if (res_ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
+                        try c.registerOwnedTemp(state, inst);
                     }
                     var res_orig = c.originOf(state, call_res_ref);
                     if (!res_ty.containsTaskHandle(zcu)) {
@@ -3074,6 +3204,7 @@ const Checker = struct {
 
                     if (ret_ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
+                        try c.registerOwnedTemp(state, inst);
                     }
                     if (!ret_origin.isStatic() and (ret_ty.containsBorrow(zcu) or ret_origin.hasTask())) {
                         try state.origins.put(c.gpa, inst, ret_origin);
@@ -3255,7 +3386,9 @@ const Checker = struct {
                             tag == .unwrap_errunion_payload_ptr or tag == .errunion_payload_ptr_set) and
                             op_ty.zigTypeTag(zcu) == .pointer and res_ty.zigTypeTag(zcu) == .pointer and
                             !res_ty.isRawPtr(zcu);
-                        if (is_make_ptr_const or is_linked_safe_ptr or res_ty.isAffine(zcu)) {
+                        const is_qual_unwrap_bitcast = tag == .bit_cast and op_ty.isAffine(zcu) and
+                            op_ty.unwrapGigQual(zcu).eql(res_ty.unwrapGigQual(zcu));
+                        if (is_make_ptr_const or is_linked_safe_ptr or res_ty.isAffine(zcu) or is_qual_unwrap_bitcast) {
                             try c.putAlias(state, inst, root);
                         }
                     }
@@ -3350,6 +3483,7 @@ const Checker = struct {
                     }
                     if (ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
+                        try c.registerOwnedTemp(state, inst);
                     }
                     const eff_merged = if (ty.containsTaskHandle(zcu)) merged_orig else merged_orig.withoutTask();
                     if (!eff_merged.isStatic() and (ty.containsBorrow(zcu) or eff_merged.hasTask())) {
@@ -3365,6 +3499,7 @@ const Checker = struct {
                     const orig = c.originOf(state, ui.init);
                     if (ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
+                        try c.registerOwnedTemp(state, inst);
                     }
                     const eff_orig = if (ty.containsTaskHandle(zcu)) orig else orig.withoutTask();
                     if (!eff_orig.isStatic() and (ty.containsBorrow(zcu) or eff_orig.hasTask())) {
@@ -3405,12 +3540,18 @@ const Checker = struct {
                     try c.block_targets.append(c.gpa, .{
                         .block_inst = inst,
                         .target_depth = state.depth,
+                        .target_body_depth = state.body_depth,
                         .active_regions_at_entry = active_r,
                         .active_scopes_at_entry = active_s,
                     });
 
                     state.depth += 1;
+                    state.body_depth += 1;
                     const body_div = try c.checkBody(sub_body, state);
+                    if (!body_div and c.in_try_err_body == 0) {
+                        try c.checkExitedTemps(state, state.body_depth);
+                    }
+                    state.body_depth -= 1;
                     state.depth -= 1;
 
                     var bt = c.block_targets.pop().?;
@@ -3437,6 +3578,7 @@ const Checker = struct {
                     }
                     if (data.ty_pl.ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
+                        try c.registerOwnedTemp(state, inst);
                     }
                 },
 
@@ -3481,6 +3623,9 @@ const Checker = struct {
                                     return c.fail("control flow exits 'scope' block without draining spawned tasks", .{});
                                 }
                             }
+                            if (c.in_try_err_body == 0) {
+                                try c.checkExitedTemps(state, bt.target_body_depth + 1);
+                            }
                             if (bt.exit_state) |*es| {
                                 try es.mergeFrom(c, c.gpa, c.arena, state);
                             } else {
@@ -3500,6 +3645,9 @@ const Checker = struct {
                     try c.checkNotMoved(state, op_ref);
                     if (tag != .ret_load) {
                         try c.consumeIfAffine(state, op_ref, inst, null, "move");
+                    }
+                    if (c.in_try_err_body == 0) {
+                        try c.checkExitedTemps(state, 1);
                     }
                     const op_ty = if (tag == .ret_load) c.air.typeOf(op_ref, ip).childType(zcu) else c.air.typeOf(op_ref, ip);
                     const op_orig: Origin = if (tag == .ret_load) blk: {
@@ -3543,9 +3691,17 @@ const Checker = struct {
                     }
 
                     then_state.depth += 1;
+                    then_state.body_depth += 1;
                     else_state.depth += 1;
+                    else_state.body_depth += 1;
                     const then_div = try c.checkBody(then_body, &then_state);
+                    if (!then_div and c.in_try_err_body == 0) {
+                        try c.checkExitedTemps(&then_state, then_state.body_depth);
+                    }
                     const else_div = try c.checkBody(else_body, &else_state);
+                    if (!else_div and c.in_try_err_body == 0) {
+                        try c.checkExitedTemps(&else_state, else_state.body_depth);
+                    }
 
                     if (!then_div and !else_div) {
                         try c.joinArm(state, &then_state, true);
@@ -3566,10 +3722,15 @@ const Checker = struct {
 
                     var err_state = try state.clone(c.gpa);
                     defer err_state.deinit(c.gpa);
-                    _ = try c.checkBody(err_body, &err_state);
+                    {
+                        c.in_try_err_body += 1;
+                        defer c.in_try_err_body -= 1;
+                        _ = try c.checkBody(err_body, &err_state);
+                    }
 
+                    const eu_ty = c.air.typeOf(eu_ref, ip);
                     const payload_ty = c.air.typeOfIndex(inst, ip);
-                    if (payload_ty.isAffine(zcu)) {
+                    if (payload_ty.isAffine(zcu) or eu_ty.isAffine(zcu)) {
                         try c.consumeIfAffine(state, eu_ref, inst, null, "move");
                     }
                     const orig = c.originOf(state, eu_ref);
@@ -3577,8 +3738,9 @@ const Checker = struct {
                     if (!eff_orig.isStatic() and (payload_ty.containsBorrow(zcu) or eff_orig.hasTask())) {
                         try state.origins.put(c.gpa, inst, eff_orig);
                     }
-                    if (payload_ty.isAffine(zcu)) {
+                    if (payload_ty.isAffine(zcu) or eu_ty.isAffine(zcu)) {
                         try state.places.put(c.gpa, inst, .initialized);
+                        try c.registerOwnedTemp(state, inst);
                     }
                 },
 
@@ -3590,7 +3752,11 @@ const Checker = struct {
 
                     var err_state = try state.clone(c.gpa);
                     defer err_state.deinit(c.gpa);
-                    _ = try c.checkBody(err_body, &err_state);
+                    {
+                        c.in_try_err_body += 1;
+                        defer c.in_try_err_body -= 1;
+                        _ = try c.checkBody(err_body, &err_state);
+                    }
 
                     var orig = c.originOf(state, extra.data.ptr).withoutTask();
                     if (extra.data.ptr.toIndex()) |ptr_idx| {
@@ -3633,8 +3799,12 @@ const Checker = struct {
                         // Sema leaves out the block of a prong that nothing breaks to. The variables of the
                         // prong still end with the prong.
                         case_state.depth += 1;
+                        case_state.body_depth += 1;
                         const div = try c.checkBody(case.body, &case_state);
                         if (!div) {
+                            if (c.in_try_err_body == 0) {
+                                try c.checkExitedTemps(&case_state, case_state.body_depth);
+                            }
                             try c.joinArm(state, &case_state, all_div);
                             all_div = false;
                         }
@@ -3644,8 +3814,12 @@ const Checker = struct {
                         var else_state = try state.clone(c.gpa);
                         defer else_state.deinit(c.gpa);
                         else_state.depth += 1;
+                        else_state.body_depth += 1;
                         const div = try c.checkBody(else_body, &else_state);
                         if (!div) {
+                            if (c.in_try_err_body == 0) {
+                                try c.checkExitedTemps(&else_state, else_state.body_depth);
+                            }
                             try c.joinArm(state, &else_state, all_div);
                             all_div = false;
                         }
@@ -3679,6 +3853,7 @@ const Checker = struct {
                             .loop_inst = inst,
                             .active_scopes_at_entry = active_s,
                             .target_depth = state.depth,
+                            .target_body_depth = state.body_depth,
                             .active_regions_at_entry = active_r_sw,
                             .has_target_env = true,
                         });
@@ -3692,8 +3867,12 @@ const Checker = struct {
                             defer case_state.deinit(c.gpa);
                             // A prong is its own scope: what it declares ends at `continue :sw`.
                             case_state.depth += 1;
+                            case_state.body_depth += 1;
                             const div = try c.checkBody(case.body, &case_state);
                             if (!div) {
+                                if (c.in_try_err_body == 0) {
+                                    try c.checkExitedTemps(&case_state, case_state.body_depth);
+                                }
                                 try c.joinArm(&pass_out, &case_state, all_div);
                                 all_div = false;
                             }
@@ -3703,8 +3882,12 @@ const Checker = struct {
                             var else_state = try entry_state.clone(c.gpa);
                             defer else_state.deinit(c.gpa);
                             else_state.depth += 1;
+                            else_state.body_depth += 1;
                             const div = try c.checkBody(else_body, &else_state);
                             if (!div) {
+                                if (c.in_try_err_body == 0) {
+                                    try c.checkExitedTemps(&else_state, else_state.body_depth);
+                                }
                                 try c.joinArm(&pass_out, &else_state, all_div);
                                 all_div = false;
                             }
@@ -3798,6 +3981,9 @@ const Checker = struct {
                             if (!op_orig.isStatic()) {
                                 lt.dispatch_origin = try Origin.merge(c.arena, lt.dispatch_origin, op_orig);
                             }
+                            if (c.in_try_err_body == 0) {
+                                try c.checkExitedTemps(state, lt.target_body_depth + 1);
+                            }
                             if (lt.repeat_state) |*rs| {
                                 try rs.mergeFrom(c, c.gpa, c.arena, state);
                             } else {
@@ -3821,6 +4007,7 @@ const Checker = struct {
                     var head_state = try state.clone(c.gpa);
                     defer head_state.deinit(c.gpa);
                     head_state.depth += 1;
+                    head_state.body_depth += 1;
 
                     const max_loop_iters: usize = 1024;
                     var converged = false;
@@ -3831,6 +4018,7 @@ const Checker = struct {
 
                         try c.loop_targets.append(c.gpa, .{
                             .loop_inst = inst,
+                            .target_body_depth = head_state.body_depth,
                             .active_scopes_at_entry = active_s,
                             .active_regions_at_entry = active_r,
                         });
@@ -3883,6 +4071,9 @@ const Checker = struct {
                                     return c.fail("control flow repeats loop without closing active 'region' block", .{});
                                 }
                             }
+                            if (c.in_try_err_body == 0) {
+                                try c.checkExitedTemps(state, lt.target_body_depth);
+                            }
                             if (lt.repeat_state) |*rs| {
                                 try rs.mergeFrom(c, c.gpa, c.arena, state);
                             } else {
@@ -3899,6 +4090,12 @@ const Checker = struct {
                 else => {
                     switch (tag) {
                         .memcpy, .memmove, .memset, .memset_safe, .atomic_rmw, .cmpxchg_strong, .cmpxchg_weak, .atomic_store_unordered, .atomic_store_monotonic, .atomic_store_release, .atomic_store_seq_cst, .assembly => c.has_raw_ops = true,
+                        .atomic_load => {
+                            try c.checkNotMoved(state, data.atomic_load.ptr);
+                            if (c.air.typeOf(data.atomic_load.ptr, ip).isRawPtr(zcu)) {
+                                c.has_raw_ops = true;
+                            }
+                        },
                         else => {},
                     }
                     const res_ty = c.air.typeOfIndex(inst, ip);
@@ -3991,7 +4188,10 @@ pub fn run(
     var state: PathState = .{};
     defer state.deinit(gpa);
 
-    _ = try checker.checkBody(main_body, &state);
+    const main_div = try checker.checkBody(main_body, &state);
+    if (!main_div) {
+        try checker.checkExitedTemps(&state, 1);
+    }
 
     // Apply `gig_drop` rewrites and flag allocation once, from the converged joined states (L3).
     for (checker.drop_records.keys(), checker.drop_records.values()) |drop_inst, rec| {

@@ -1290,7 +1290,7 @@ fn genLazy(func: *Func, lazy_sym: link.File.LazySymbol) InnerError!void {
     const ip = &zcu.intern_pool;
     switch (Type.fromInterned(lazy_sym.ty).zigTypeTag(zcu)) {
         .@"enum" => {
-            const enum_ty = Type.fromInterned(lazy_sym.ty);
+            const enum_ty: Type = .fromInterned(ip.unwrapGigQual(lazy_sym.ty));
             wip_mir_log.debug("{f}.@tagName:", .{enum_ty.fmt(zcu)});
 
             const param_regs = abi.Registers.Integer.function_arg_regs;

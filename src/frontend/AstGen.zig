@@ -1412,8 +1412,8 @@ fn bindingMayOwnValue(tree: *const Ast, type_node: Ast.Node.OptionalIndex, init_
         .string_literal,
         .multiline_string_literal,
         .char_literal,
-        .enum_literal,
         => return false,
+        .enum_literal => if (type_node == .none) return false,
         else => {},
     }
     if (type_node.unwrap()) |type_node_idx| {
@@ -2073,6 +2073,14 @@ fn arrayInitExpr(
                 });
             }
             for (array_init.ast.elements, destructure.components) |elem_init, ds_comp| {
+                if (ds_comp == .discard and !gz.is_comptime and isCallTemporary(tree, elem_init)) {
+                    const value = try expr(gz, scope, .{ .rl = .none }, elem_init);
+                    _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Gir.Inst.UnNode{
+                        .node = gz.nodeIndexToRelative(elem_init),
+                        .operand = value,
+                    });
+                    continue;
+                }
                 const elem_ri: ResultInfo = .{ .rl = switch (ds_comp) {
                     .typed_ptr => |ptr_rl| .{ .ptr = ptr_rl },
                     .inferred_ptr => |ptr_inst| .{ .inferred_ptr = ptr_inst },
@@ -3869,6 +3877,8 @@ fn emitDbgNode(gz: *GenGir, node: Ast.Node.Index) !void {
 fn isCallTemporary(tree: *const Ast, node: Ast.Node.Index) bool {
     return switch (tree.nodeTag(node)) {
         .call, .call_comma, .call_one, .call_one_comma => true,
+        .move, .unique_update => true,
+        .grouped_expression => isCallTemporary(tree, tree.nodeData(node).node_and_token[0]),
         .@"try" => isCallTemporary(tree, tree.nodeData(node).node),
         else => false,
     };
@@ -10896,24 +10906,27 @@ fn builtinCall(
             return rvalue(gz, ri, .void_value, node);
         },
         .c_va_arg => {
+            const va_list_ptr_ty = try gz.addStdLangValue(node, .va_list_raw_ptr);
             const result = try gz.addExtendedPayload(.c_va_arg, Gir.Inst.BinNode{
                 .node = gz.nodeIndexToRelative(node),
-                .lhs = try expr(gz, scope, .{ .rl = .none }, params[0]),
+                .lhs = try expr(gz, scope, .{ .rl = .{ .coerced_ty = va_list_ptr_ty } }, params[0]),
                 .rhs = try typeExpr(gz, scope, params[1]),
             });
             return rvalue(gz, ri, result, node);
         },
         .c_va_copy => {
+            const va_list_ptr_ty = try gz.addStdLangValue(node, .va_list_raw_ptr);
             const result = try gz.addExtendedPayload(.c_va_copy, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
-                .operand = try expr(gz, scope, .{ .rl = .none }, params[0]),
+                .operand = try expr(gz, scope, .{ .rl = .{ .coerced_ty = va_list_ptr_ty } }, params[0]),
             });
             return rvalue(gz, ri, result, node);
         },
         .c_va_end => {
+            const va_list_ptr_ty = try gz.addStdLangValue(node, .va_list_raw_ptr);
             const result = try gz.addExtendedPayload(.c_va_end, Gir.Inst.UnNode{
                 .node = gz.nodeIndexToRelative(node),
-                .operand = try expr(gz, scope, .{ .rl = .none }, params[0]),
+                .operand = try expr(gz, scope, .{ .rl = .{ .coerced_ty = va_list_ptr_ty } }, params[0]),
             });
             return rvalue(gz, ri, result, node);
         },
@@ -11974,7 +11987,22 @@ fn rvalueInner(
                 .expect_len = @intCast(components.len),
             });
             for (components, 0..) |component, i| {
-                if (component == .discard) continue;
+                if (component == .discard) {
+                    if (!gz.is_comptime and isCallTemporary(gz.astgen.tree, src_node)) {
+                        const discarded_val = try gz.add(.{
+                            .tag = .elem_val_imm,
+                            .data = .{ .elem_val_imm = .{
+                                .operand = result,
+                                .idx = @intCast(i),
+                            } },
+                        });
+                        _ = try gz.addExtendedPayloadSmall(.gig_drop, 0, Gir.Inst.UnNode{
+                            .node = gz.nodeIndexToRelative(src_node),
+                            .operand = discarded_val,
+                        });
+                    }
+                    continue;
+                }
                 const elem_val = try gz.add(.{
                     .tag = .elem_val_imm,
                     .data = .{ .elem_val_imm = .{

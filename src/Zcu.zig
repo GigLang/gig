@@ -4552,9 +4552,7 @@ pub fn navSrcLoc(zcu: *const Zcu, nav_index: InternPool.Nav.Index) LazySrcLoc {
 }
 
 pub fn typeSrcLoc(zcu: *const Zcu, ty_index: InternPool.Index) LazySrcLoc {
-    _ = zcu;
-    _ = ty_index;
-    @panic("TODO");
+    return Type.fromInterned(ty_index).srcLocOrNull(zcu) orelse .unneeded;
 }
 
 pub fn typeFileScope(zcu: *Zcu, ty_index: InternPool.Index) *File {

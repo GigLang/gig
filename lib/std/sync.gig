@@ -21,10 +21,14 @@ pub fn LockToken(comptime T: type) type {
 }
 
 pub fn Mutex(comptime T: type) type {
+    const Value = switch (@typeInfo(T)) {
+        .int, .comptime_int, .float, .comptime_float, .bool, .vector => T,
+        else => unique T,
+    };
     return struct {
         pub const unsafe_init = true;
         pub const interior_mutable = true;
-        pub const SyncRequiresSend = unique T;
+        pub const SyncRequiresSend = Value;
         pub unsafe fn unsafeSync() void {}
 
         comptime {
@@ -42,10 +46,10 @@ pub fn Mutex(comptime T: type) type {
 
         const Cell = struct {
             locked: u32,
-            value: unique T,
+            value: Value,
         };
 
-        pub fn init(allocator: mem.Allocator, initial: unique T) region(allocator, initial) mem.Allocator.Error!unique Self {
+        pub fn init(allocator: mem.Allocator, initial: Value) region(allocator, initial) mem.Allocator.Error!unique Self {
             return unsafe blk: {
                 const raw_bytes = try allocator.vtable.allocBytes(allocator.ptr, @sizeOf(Cell), @alignOf(Cell));
                 const cell: *raw Cell = @ptrCast(@alignCast(raw_bytes));
@@ -69,8 +73,8 @@ pub fn Mutex(comptime T: type) type {
             }
         }
 
-        /// Consumes the mutex and extracts ownership of the inner `unique T` value.
-        pub fn intoInner(m: unique Self) unique T {
+        /// Consumes the mutex and extracts ownership of the inner `Value`.
+        pub fn intoInner(m: unique Self) Value {
             return unsafe blk: {
                 const cell = m.cell;
                 if (@cmpxchgStrong(u32, &cell.locked, 0, 1, .acq_rel, .acquire) != null) {
@@ -86,8 +90,8 @@ pub fn Mutex(comptime T: type) type {
         }
 
         /// Acquires exclusive ownership of the protected value and returns a
-        /// linear `(unique LockToken(T), unique T)` pair tied to `&Mutex`'s lifetime.
-        pub fn acquire(m: &Self) region(m) struct { unique LockToken(T), unique T } {
+        /// linear `(unique LockToken(T), Value)` pair tied to `&Mutex`'s lifetime.
+        pub fn acquire(m: &Self) region(m) struct { unique LockToken(T), Value } {
             unsafe {
                 spinLock(&m.cell.locked);
                 const tok: unique LockToken(T) = .{ ._phantom = @intFromPtr(m.cell), ._mutex_marker = .{} };
@@ -95,9 +99,9 @@ pub fn Mutex(comptime T: type) type {
             }
         }
 
-        /// Consumes both `unique LockToken(T)` and the updated `unique T`,
+        /// Consumes both `unique LockToken(T)` and the updated `Value`,
         /// writing the new value back and releasing the lock atomically.
-        pub fn release(m: &Self, tok: unique LockToken(T), updated: unique T) void {
+        pub fn release(m: &Self, tok: unique LockToken(T), updated: Value) void {
             unsafe {
                 const phantom = tok._phantom;
                 mem.forget(move tok);

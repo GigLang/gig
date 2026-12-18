@@ -295,7 +295,7 @@ pub fn generateLazySymbol(
         }
     } else if (Type.fromInterned(lazy_sym.ty).zigTypeTag(zcu) == .@"enum") {
         alignment.* = .@"1";
-        const enum_ty = Type.fromInterned(lazy_sym.ty);
+        const enum_ty: Type = .fromInterned(ip.unwrapGigQual(lazy_sym.ty));
         const tag_names = enum_ty.enumFields(zcu);
         for (0..tag_names.len) |tag_index| {
             const tag_name = tag_names.get(ip)[tag_index].toSlice(ip);
