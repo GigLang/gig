@@ -581,6 +581,7 @@ fn genBody(self: *FuncGen, body: []const Air.Inst.Index, coverage_point: Air.Cov
             .gig_drop,
             .gig_scope_begin,
             .gig_scope_end,
+            .gig_var_init,
             .gig_spawn,
             .gig_join,
             => unreachable,

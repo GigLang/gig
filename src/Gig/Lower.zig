@@ -576,8 +576,8 @@ const Lowerer = struct {
                     }
                 },
 
-                .gig_scope_begin, .gig_scope_end => {
-                    // Scope cancellation barriers are verified by `Gig/Check.zig`;
+                .gig_scope_begin, .gig_scope_end, .gig_var_init => {
+                    // Scope cancellation barriers and local var init markers are verified by `Gig/Check.zig`;
                     // strip marker instructions so backends see pure AIR.
                 },
 
@@ -1358,6 +1358,7 @@ pub fn run(
             .gig_region_end,
             .gig_scope_begin,
             .gig_scope_end,
+            .gig_var_init,
             .gig_spawn,
             .gig_join,
             => has_gig = true,

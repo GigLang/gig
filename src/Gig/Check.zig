@@ -93,6 +93,22 @@ const LoanSet = struct {
         return false;
     }
 
+    fn containsVarSlot(self: LoanSet, c: *const Checker) bool {
+        var bits = self.inline_bits;
+        while (bits != 0) : (bits &= bits - 1) {
+            const id: usize = @ctz(bits);
+            if (c.isVarPlace(c.id_to_place.items[id])) return true;
+        }
+        for (self.extra, 0..) |w, wi| {
+            var wbits = w;
+            while (wbits != 0) : (wbits &= wbits - 1) {
+                const id: usize = (wi + 1) * 64 + @ctz(wbits);
+                if (c.isVarPlace(c.id_to_place.items[id])) return true;
+            }
+        }
+        return false;
+    }
+
     fn isSubsetOfU15(self: LoanSet, allowed: u15) bool {
         if ((self.inline_bits & ~@as(u64, allowed)) != 0) return false;
         for (self.extra) |w| {
@@ -296,12 +312,15 @@ const PathState = struct {
     /// Places that lost a part on some path that reaches this point: a place inside them was moved out or
     /// destroyed while they were alive. A drop of such a place would destroy that part a second time.
     parted: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+    /// Local `var` `alloc` slots whose initialization has completed (`.gig_var_init` seen on this path).
+    inited_vars: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 
     fn clone(self: *const PathState, gpa: Allocator) Allocator.Error!PathState {
         var copy: PathState = .{ .depth = self.depth };
         errdefer copy.deinit(gpa);
         copy.dropped = try self.dropped.clone(gpa);
         copy.parted = try self.parted.clone(gpa);
+        copy.inited_vars = try self.inited_vars.clone(gpa);
         copy.places = try self.places.clone(gpa);
         copy.aliases = try self.aliases.clone(gpa);
         copy.origins = try self.origins.clone(gpa);
@@ -315,6 +334,7 @@ const PathState = struct {
     fn deinit(self: *PathState, gpa: Allocator) void {
         self.dropped.deinit(gpa);
         self.parted.deinit(gpa);
+        self.inited_vars.deinit(gpa);
         self.places.deinit(gpa);
         self.aliases.deinit(gpa);
         self.origins.deinit(gpa);
@@ -338,6 +358,9 @@ const PathState = struct {
         self.parted.clearRetainingCapacity();
         var pit = other.parted.keyIterator();
         while (pit.next()) |k| try self.parted.put(gpa, k.*, {});
+        self.inited_vars.clearRetainingCapacity();
+        var ivit = other.inited_vars.keyIterator();
+        while (ivit.next()) |k| try self.inited_vars.put(gpa, k.*, {});
     }
 
     /// Joins the place states of a second incoming path into `self`. Every place that either path knows
@@ -376,6 +399,11 @@ const PathState = struct {
         var pit = other.parted.keyIterator();
         while (pit.next()) |k| {
             const gop = try self.parted.getOrPut(gpa, k.*);
+            if (!gop.found_existing) changed = true;
+        }
+        var ivit = other.inited_vars.keyIterator();
+        while (ivit.next()) |k| {
+            const gop = try self.inited_vars.getOrPut(gpa, k.*);
             if (!gop.found_existing) changed = true;
         }
         return changed;
@@ -742,7 +770,7 @@ const Checker = struct {
             const data = datas[@backingInt(inst)];
             const inst_ty = c.air.typeOfIndex(inst, ip);
             try c.ensurePointeeLayoutsResolved(inst_ty);
-            if (tag == .alloc or tag == .ret_ptr or inst_ty.containsBorrow(zcu) or inst_ty.containsTaskHandle(zcu)) {
+            if (tag == .alloc or tag == .ret_ptr or inst_ty.containsBorrow(zcu) or inst_ty.containsTaskHandle(zcu) or inst_ty.isAffine(zcu)) {
                 const gop = try c.holder_index.getOrPut(c.arena, inst);
                 if (!gop.found_existing) {
                     gop.value_ptr.* = c.num_holders;
@@ -1766,6 +1794,21 @@ const Checker = struct {
         return ps == .initialized or ps == .maybe_moved;
     }
 
+    fn isVarPlace(c: *const Checker, place: Air.Inst.Index) bool {
+        var cur = place;
+        while (true) {
+            if (c.sema.gig_var_slots.contains(cur)) return true;
+            cur = c.place_parent.get(cur) orelse return false;
+        }
+    }
+
+    fn failLiveBorrow(c: *Checker, cur_inst: Air.Inst.Index, comptime action: []const u8) Sema.CompileError {
+        if (comptime std.mem.eql(u8, action, "assign")) {
+            return c.failAt(cur_inst, "cannot assign to variable while a shared borrow is still active", .{});
+        }
+        return c.failAt(cur_inst, "cannot {s} unique value while a shared borrow is still active", .{action});
+    }
+
     fn checkNoLiveBorrow(
         c: *Checker,
         state: *const PathState,
@@ -1779,7 +1822,7 @@ const Checker = struct {
                 if (oi == conc.self_idx) continue;
                 const other_orig = c.originOf(state, other_ref);
                 if (other_orig.loans.containsOverlap(c, root)) {
-                    return c.failAt(cur_inst, "cannot {s} unique value while a shared borrow is still active", .{action});
+                    return c.failLiveBorrow(cur_inst, action);
                 }
             }
         }
@@ -1794,7 +1837,7 @@ const Checker = struct {
             if (c.isLiveAfterNormal(cur_inst, holder) or
                 (c.isLiveAfterDrop(cur_inst, holder) and c.holderDropStillActive(state, holder)))
             {
-                return c.failAt(cur_inst, "cannot {s} unique value while a shared borrow is still active", .{action});
+                return c.failLiveBorrow(cur_inst, action);
             }
         }
 
@@ -1806,8 +1849,49 @@ const Checker = struct {
             if (c.isLiveAfterNormal(cur_inst, holder) or
                 (c.isLiveAfterDrop(cur_inst, holder) and c.holderDropStillActive(state, holder)))
             {
-                return c.failAt(cur_inst, "cannot {s} unique value while a shared borrow is still active", .{action});
+                return c.failLiveBorrow(cur_inst, action);
             }
+        }
+    }
+
+    /// X3c: at a commit to `target_place` of the variable with slot `var_slot`, reject if any
+    /// second name (`aliases` or `ptr_place`) overlapping `target_place` is still live after the
+    /// commit (in normal use or by a drop marker).
+    fn checkNoLiveSecondName(
+        c: *Checker,
+        state: *const PathState,
+        target_place: Air.Inst.Index,
+        var_slot: Air.Inst.Index,
+        cur_inst: Air.Inst.Index,
+    ) Sema.CompileError!void {
+        var ait = state.aliases.iterator();
+        while (ait.next()) |kv| {
+            try c.checkSecondNameCandidate(state, kv.key_ptr.*, target_place, var_slot, cur_inst);
+        }
+        var pit = c.ptr_place.iterator();
+        while (pit.next()) |kv| {
+            try c.checkSecondNameCandidate(state, kv.key_ptr.*, target_place, var_slot, cur_inst);
+        }
+    }
+
+    fn checkSecondNameCandidate(
+        c: *Checker,
+        state: *const PathState,
+        cand: Air.Inst.Index,
+        target_place: Air.Inst.Index,
+        var_slot: Air.Inst.Index,
+        cur_inst: Air.Inst.Index,
+    ) Sema.CompileError!void {
+        if (cand == var_slot) return;
+        // Pointers into `var_slot` not exempted from X3a are checked by X3a (I2).
+        if (c.localSlotRoot(cand) == var_slot and !c.binding_ptrs.contains(cand)) return;
+        const cand_place = c.placeOf(state, cand);
+        if (!c.placesOverlap(cand_place, target_place)) return;
+        if (!c.holder_index.contains(cand)) {
+            @panic("internal compiler error: instruction naming a variable place is not tracked by liveness (X3c)");
+        }
+        if (c.isLiveAfterNormal(cur_inst, cand) or c.isLiveAfterDrop(cur_inst, cand)) {
+            return c.failAt(cur_inst, "cannot assign to variable while another binding or capture still refers to its old value; use 'move' where that binding is created or end its scope first", .{});
         }
     }
 
@@ -2146,6 +2230,7 @@ const Checker = struct {
             .work_group_size,
             .work_group_id,
             .wrap_errunion_err,
+            .gig_var_init,
             => {},
 
             .is_null,
@@ -2426,9 +2511,10 @@ const Checker = struct {
                     try state.origins.put(c.gpa, inst, .{ .lexical = .{ .local_stack = state.depth } });
                     const elem_ty = data.ty.childType(zcu);
                     try c.ensurePointeeLayoutsResolved(elem_ty);
-                    if (elem_ty.isAffine(zcu)) {
+                    if (elem_ty.isAffine(zcu) or c.sema.gig_var_slots.contains(inst)) {
                         try state.places.put(c.gpa, inst, .initialized);
                     }
+                    _ = state.inited_vars.remove(inst);
                 },
 
                 .ret_ptr => {
@@ -2450,8 +2536,39 @@ const Checker = struct {
                 .store, .store_safe => {
                     const dst_ptr = data.bin_op.lhs;
                     const val_ref = data.bin_op.rhs;
-                    if (c.air.typeOf(dst_ptr, ip).isRawPtr(zcu)) {
+                    const dst_is_raw = c.air.typeOf(dst_ptr, ip).isRawPtr(zcu);
+                    if (dst_is_raw) {
                         c.has_raw_ops = true;
+                    }
+                    if (!dst_is_raw) {
+                        if (dst_ptr.toIndex()) |dst_idx| {
+                            const slot_root = c.localSlotRoot(dst_idx) orelse dst_idx;
+                            if (c.sema.gig_commit_stores.get(inst)) |commit| {
+                                const target_place = c.placeOf(state, commit.place_ptr);
+                                // O4: assigning to a part of a moved variable is rejected.
+                                if (commit.is_partial) {
+                                    try c.checkNotMovedProjection(state, commit.place_ptr.toRef());
+                                }
+                                // X3a: no live borrow overlapping the committed place.
+                                try c.checkNoLiveBorrow(state, target_place, inst, null, "assign");
+                                // X3b: the assigned value must not carry a loan overlapping the committed place.
+                                const rhs_orig = c.originOf(state, val_ref);
+                                if (rhs_orig.loans.containsOverlap(c, target_place)) {
+                                    return c.failAt(inst, "cannot assign value that borrows from the assigned variable", .{});
+                                }
+                                if (val_ref.toIndex()) |v_idx| {
+                                    if (state.pointee_origins.get(v_idx)) |po| {
+                                        if (po.loans.containsOverlap(c, target_place)) {
+                                            return c.failAt(inst, "cannot assign value that borrows from the assigned variable", .{});
+                                        }
+                                    }
+                                }
+                                // X3c: no live second name (alias / capture / projection) overlapping the committed place.
+                                try c.checkNoLiveSecondName(state, target_place, commit.slot, inst);
+                            } else if (c.sema.gig_var_slots.contains(slot_root) and state.inited_vars.contains(slot_root)) {
+                                @panic("internal compiler error: unrecorded store into local variable slot after initialization");
+                            }
+                        }
                     }
                     // When AstGen/Sema spills an immutable `const` SSA value into a fresh local `alloc`
                     // (e.g. so `val.method()` or `&val.field` can take its address), treat the alloc as
@@ -2500,7 +2617,14 @@ const Checker = struct {
                         }
                         // Record the origin of the VALUE stored inside `slot_root` (and `dst_idx`)
                         // separately from `slot_root`'s own `.local_stack` address origin.
-                        if (!val_origin.isStatic()) {
+                        const is_whole_var_commit = if (c.sema.gig_commit_stores.get(inst)) |cm| !cm.is_partial else false;
+                        if (is_whole_var_commit) {
+                            if (val_origin.isStatic()) {
+                                _ = state.slot_origins.remove(slot_root);
+                            } else {
+                                try state.slot_origins.put(c.gpa, slot_root, val_origin);
+                            }
+                        } else if (!val_origin.isStatic()) {
                             if (state.slot_origins.getPtr(slot_root)) |existing| {
                                 existing.* = try Origin.merge(c.arena, existing.*, val_origin);
                             } else {
@@ -2823,6 +2947,12 @@ const Checker = struct {
                     }
                 },
 
+                .gig_var_init => {
+                    if (data.un_op.toIndex()) |slot_idx| {
+                        try state.inited_vars.put(c.gpa, slot_idx, {});
+                    }
+                },
+
                 .gig_spawn => {
                     // The task was queued by an ordinary call of `std.lang.Scope.spawnTask` just before this
                     // marker: affine arguments were consumed when they were packed into its argument tuple.
@@ -2838,6 +2968,15 @@ const Checker = struct {
                         const arg_origin = c.originOf(state, arg_ref);
                         if (arg_origin.hasTask() or arg_ty.containsTaskHandle(zcu)) {
                             return c.fail("cannot capture a task handle inside another 'spawn'", .{});
+                        }
+                        // C1: an argument of `spawn` must not carry a loan on a mutable local `var`.
+                        const borrows_var = arg_origin.loans.containsVarSlot(c) or
+                            if (arg_ref.toIndex()) |ai|
+                                (if (state.pointee_origins.get(ai)) |po| po.loans.containsVarSlot(c) else false)
+                            else
+                                false;
+                        if (borrows_var) {
+                            return c.failAt(inst, "spawned task cannot borrow a mutable local 'var'; pass a copy, move it, or borrow a 'const' or 'frozen' value instead", .{});
                         }
                         if (arg_ty.containsBorrow(zcu)) {
                             // Central Concurrency-Lifetime Rule: any borrowed capture must strictly outlive the scope!
@@ -3058,20 +3197,29 @@ const Checker = struct {
                 => {
                     const op_ref = data.ty_op.operand;
                     const res_ty = data.ty_op.ty;
-                    try c.checkNotMoved(state, op_ref);
+                    const is_var_ref = c.sema.gig_var_refs.contains(inst);
+                    if (is_var_ref) {
+                        try c.checkNotMovedProjection(state, op_ref);
+                    } else {
+                        try c.checkNotMoved(state, op_ref);
+                    }
                     var orig = c.originOf(state, op_ref);
                     if (op_ref.toIndex()) |op_idx| {
                         const root = c.placeOf(state, op_idx);
                         const op_ty = c.air.typeOf(op_ref, ip);
-                        // Do not treat a binding's canonical const container (`makePtrConst` or `AstGen.ref_table`
+                        // Do not treat a `const` binding's canonical container (`makePtrConst` or `AstGen.ref_table`
                         // spill `*T -> &T` with identical child type) as a standalone user borrow of itself;
                         // borrows derived from it still inherit `orig.loans` through calls, fields, and aggregates.
-                        const is_make_ptr_const = tag == .ptr_cast and tags[@backingInt(op_idx)] == .alloc and
+                        // X2: references produced by `gig_var_ref` are NOT exempt (`binding_ptrs`) so every
+                        // borrow of a local `var` is checked by X3a and C1.
+                        const is_make_ptr_const = !is_var_ref and tag == .ptr_cast and tags[@backingInt(op_idx)] == .alloc and
                             op_ty.zigTypeTag(zcu) == .pointer and res_ty.zigTypeTag(zcu) == .pointer and
                             res_ty.isConstPtr(zcu) and !res_ty.isRawPtr(zcu) and
                             op_ty.childType(zcu).eql(res_ty.childType(zcu));
-                        if (is_make_ptr_const) {
-                            try c.binding_ptrs.put(c.gpa, inst, {});
+                        if (is_make_ptr_const or is_var_ref) {
+                            if (is_make_ptr_const) {
+                                try c.binding_ptrs.put(c.gpa, inst, {});
+                            }
                             if (c.owned_slot_ptrs.contains(op_idx)) {
                                 try c.owned_slot_ptrs.put(c.gpa, inst, {});
                             }
@@ -3086,7 +3234,7 @@ const Checker = struct {
                                 try c.local_slot_root.put(c.gpa, inst, sr);
                                 if (state.slot_origins.get(op_idx) orelse state.slot_origins.get(sr)) |so| {
                                     try state.pointee_origins.put(c.gpa, inst, so);
-                                    if (is_make_ptr_const) {
+                                    if (is_make_ptr_const or is_var_ref) {
                                         try state.slot_origins.put(c.gpa, inst, so);
                                     }
                                     orig = try Origin.merge(c.arena, orig, so);

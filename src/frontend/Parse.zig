@@ -380,6 +380,7 @@ fn parseContainerMembers(p: *Parse) Error!Members {
             .keyword_pub,
             .keyword_unsafe,
             .keyword_const,
+            .keyword_var,
             .keyword_export,
             .keyword_extern,
             .keyword_inline,
@@ -413,7 +414,7 @@ fn parseContainerMembers(p: *Parse) Error!Members {
                     }
                     try p.scratch.append(p.gpa, top_level_decl);
                 }
-                trailing = p.tokenTag(p.tok_i - 1) == .semicolon;
+                trailing = p.tok_i > 0 and p.tokenTag(p.tok_i - 1) == .semicolon;
             },
             .eof, .r_brace => {
                 if (doc_comment) |tok| {
@@ -532,6 +533,7 @@ fn findNextContainerMember(p: *Parse) void {
             .keyword_inline,
             .keyword_noinline,
             .keyword_const,
+            .keyword_var,
             .keyword_fn,
             => {
                 if (level == 0) {
@@ -820,9 +822,8 @@ fn setVarDeclInitExpr(p: *Parse, var_decl: Node.Index, init_expr: Node.OptionalI
 }
 
 /// Returns a `*_var_decl` node with its rhs (init expression) initialized to .none.
-/// Gig has immutable `const` bindings only — `var` does not exist.
 fn parseVarDeclProto(p: *Parse) !?Node.Index {
-    const mut_token = p.eatToken(.keyword_const) orelse return null;
+    const mut_token = p.eatToken(.keyword_const) orelse p.eatToken(.keyword_var) orelse return null;
 
     _ = try p.expectToken(.identifier);
     const opt_type_node = if (p.eatToken(.colon) == null) null else try p.expectTypeExpr();
@@ -890,6 +891,13 @@ fn parseVarDeclProto(p: *Parse) !?Node.Index {
 }
 
 fn parseGlobalVarDecl(p: *Parse) !?Node.Index {
+    if (p.eatToken(.keyword_var)) |var_tok| {
+        try p.warnMsg(.{
+            .tag = .global_var_removed_in_gig,
+            .token = var_tok,
+        });
+        return error.ParseError;
+    }
     const var_decl = try p.parseVarDeclProto() orelse return null;
 
     const init_node: ?Node.Index = switch (p.tokenTag(p.tok_i)) {
@@ -1449,6 +1457,23 @@ fn finishAssignExpr(p: *Parse, lhs: Node.Index) !Node.Index {
 
 fn assignOpNode(tok: Token.Tag) ?Node.Tag {
     return switch (tok) {
+        .asterisk_equal => .assign_mul,
+        .slash_equal => .assign_div,
+        .percent_equal => .assign_mod,
+        .plus_equal => .assign_add,
+        .minus_equal => .assign_sub,
+        .angle_bracket_angle_bracket_left_equal => .assign_shl,
+        .angle_bracket_angle_bracket_left_pipe_equal => .assign_shl_sat,
+        .angle_bracket_angle_bracket_right_equal => .assign_shr,
+        .ampersand_equal => .assign_bit_and,
+        .caret_equal => .assign_bit_xor,
+        .pipe_equal => .assign_bit_or,
+        .asterisk_percent_equal => .assign_mul_wrap,
+        .plus_percent_equal => .assign_add_wrap,
+        .minus_percent_equal => .assign_sub_wrap,
+        .asterisk_pipe_equal => .assign_mul_sat,
+        .plus_pipe_equal => .assign_add_sat,
+        .minus_pipe_equal => .assign_sub_sat,
         .equal => .assign,
         else => null,
     };
@@ -2713,10 +2738,11 @@ fn expectFieldInit(p: *Parse) !Node.Index {
 }
 
 fn parseWhileContinueExpr(p: *Parse) !?Node.Index {
-    if (p.tokenTag(p.tok_i) == .colon) {
-        return p.fail(.while_continue_expr_removed);
-    }
-    return null;
+    _ = p.eatToken(.colon) orelse return null;
+    _ = try p.expectToken(.l_paren);
+    const expr = try p.expectAssignExpr();
+    _ = try p.expectToken(.r_paren);
+    return expr;
 }
 
 fn expectRegionBlock(p: *Parse) Error!Node.Index {

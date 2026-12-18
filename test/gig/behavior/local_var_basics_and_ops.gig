@@ -1,0 +1,306 @@
+// ALSO: release
+// ALSO: c-backend
+// EXPECT-STDOUT: local_var_basics_and_ops: ok
+const std = @import("std");
+
+const Point = struct {
+    x: i32,
+    y: i32,
+
+    pub fn sum(self: &Point) i32 {
+        return self.x + self.y;
+    }
+
+    pub fn refX(self: &Point) &i32 {
+        return &self.x;
+    }
+};
+
+const Matrix = struct {
+    rows: [2]Point,
+    tag: u32,
+};
+
+const PackedFlags = packed struct {
+    a: u4,
+    b: u4,
+};
+
+const ExternPair = extern struct {
+    first: u32,
+    second: u32,
+};
+
+const STATIC_VAL: u32 = 777;
+
+fn getPair(a: u32, b: u32) struct { u32, u32 } {
+    return .{ a + 10, b + 20 };
+}
+
+fn mayFail(fail: bool, val: u32) !u32 {
+    if (fail) return error.Boom;
+    return val;
+}
+
+fn testComptimeVar() u32 {
+    comptime var acc: u32 = 0;
+    comptime var i: u32 = 1;
+    inline while (i <= 5) : (i += 1) {
+        acc += i;
+    }
+    return acc;
+}
+
+const COMPTIME_SUM: u32 = blk: {
+    var total: u32 = 0;
+    var k: u32 = 1;
+    while (k <= 6) : (k += 1) {
+        total += k * k;
+    }
+    break :blk total;
+};
+
+fn testAllCompoundOps() void {
+    var a: i32 = 10;
+    a += 5;
+    std.debug.assert(a == 15);
+    a -= 3;
+    std.debug.assert(a == 12);
+    a *= 4;
+    std.debug.assert(a == 48);
+
+    var u: u32 = 48;
+    u /= 6;
+    std.debug.assert(u == 8);
+    u = 25;
+    u %= 7;
+    std.debug.assert(u == 4);
+    u |= 0b1010;
+    std.debug.assert(u == 0b1110);
+    u &= 0b1100;
+    std.debug.assert(u == 0b1100);
+    u ^= 0b0101;
+    std.debug.assert(u == 0b1001);
+    u <<= 2;
+    std.debug.assert(u == 0b100100);
+    u >>= 1;
+    std.debug.assert(u == 0b10010);
+
+    var b: u8 = 250;
+    b +%= 10;
+    std.debug.assert(b == 4);
+    b -%= 10;
+    std.debug.assert(b == 250);
+    b *%= 2;
+    std.debug.assert(b == 244);
+
+    var s: u8 = 250;
+    s +|= 20;
+    std.debug.assert(s == 255);
+    s -|= 250;
+    std.debug.assert(s == 5);
+    s *|= 100;
+    std.debug.assert(s == 255);
+    s = 64;
+    s <<|= 3;
+    std.debug.assert(s == 255);
+
+    var f: f64 = 1.5;
+    f += 2.5;
+    f *= 2.0;
+    f -= 1.0;
+    f /= 3.5;
+    std.debug.assert(f == 2.0);
+}
+
+fn testWhileContinue() void {
+    var sum: u32 = 0;
+    var i: u32 = 0;
+    while (i < 10) : (i += 1) {
+        if (i == 3) continue; // continue MUST run i += 1
+        if (i == 7) break; // break MUST NOT run i += 1
+        sum += i;
+    }
+    std.debug.assert(i == 7);
+    // 0 + 1 + 2 + 4 + 5 + 6 = 18
+    std.debug.assert(sum == 18);
+
+    // Optional while with continue expr
+    var rem: ?u32 = 3;
+    var count: u32 = 0;
+    while (rem) |v| : (rem = if (v > 1) v - 1 else null) {
+        count += v;
+    }
+    std.debug.assert(count == 6);
+}
+
+fn testPlacesAndDisjointBorrows() void {
+    // Struct, nested struct, array, tuple, vector, packed struct, extern struct
+    var m: Matrix = .{
+        .rows = .{
+            .{ .x = 1, .y = 2 },
+            .{ .x = 3, .y = 4 },
+        },
+        .tag = 99,
+    };
+
+    // P5: sibling field borrow is disjoint from sibling field mutation
+    const rx = &m.rows[0].x;
+    m.tag += 1;
+    std.debug.assert(rx.* == 1);
+    std.debug.assert(m.tag == 100);
+
+    var pt: Point = .{ .x = 10, .y = 20 };
+    const px = &pt.x;
+    pt.y += 5;
+    std.debug.assert(px.* == 10);
+    std.debug.assert(pt.y == 25);
+
+    // Method borrow dies before mutation
+    const sm = pt.sum();
+    pt.x = sm;
+    std.debug.assert(pt.x == 35);
+
+    const view_x = pt.refX();
+    const copied = view_x.*;
+    pt.x = copied + 1;
+    std.debug.assert(pt.x == 36);
+
+    // Tuple places
+    var tup: struct { u32, u32 } = .{ 1, 2 };
+    tup.@"0" += 10;
+    tup[1] = 22;
+    std.debug.assert(tup.@"0" == 11 and tup[1] == 22);
+
+    // Vector place
+    var vec: @Vector(4, u32) = .{ 1, 2, 3, 4 };
+    vec[2] += 10;
+    std.debug.assert(vec[2] == 13);
+
+    // Packed and extern structs
+    var pf: PackedFlags = .{ .a = 2, .b = 3 };
+    pf.a += 5;
+    pf.b = 9;
+    std.debug.assert(pf.a == 7 and pf.b == 9);
+
+    var ep: ExternPair = .{ .first = 4, .second = 8 };
+    ep.second *= 3;
+    std.debug.assert(ep.first == 4 and ep.second == 24);
+
+    // Aligned local var
+    var aligned_x: u32 align(16) = 5;
+    aligned_x += 7;
+    std.debug.assert(aligned_x == 12);
+    const addr = unsafe blk: {
+        break :blk @intFromPtr(&aligned_x);
+    };
+    std.debug.assert(addr % 16 == 0);
+}
+
+fn testDestructureAndSwap() void {
+    var a: u32 = 1;
+    var b: u32 = 2;
+    a, b = .{ b, a };
+    std.debug.assert(a == 2 and b == 1);
+
+    a, b = getPair(a, b);
+    std.debug.assert(a == 12 and b == 21);
+
+    a, _ = getPair(100, 200);
+    std.debug.assert(a == 110);
+
+    var c: u32, const d: u32 = .{ 3, 4 };
+    c += d;
+    std.debug.assert(c == 7);
+
+    a, var e: u32 = .{ 5, 6 };
+    e += a;
+    std.debug.assert(a == 5 and e == 11);
+}
+
+fn testBorrowRepointing() void {
+    var a: u32 = 1;
+    var b: u32 = 2;
+    var p: &u32 = &a;
+    std.debug.assert(p.* == 1);
+    p = &b;
+    // `a` is no longer borrowed by `p`
+    a = 10;
+    std.debug.assert(p.* == 2);
+    p = &STATIC_VAL;
+    // `b` is no longer borrowed by `p`
+    b = 20;
+    std.debug.assert(p.* == 777);
+    std.debug.assert(a == 10 and b == 20);
+}
+
+fn failDestructureHelper(out_x: *raw u32, out_y: *raw u32) !void {
+    var x: u32 = 42;
+    var y: u32 = 99;
+    defer {
+        unsafe {
+            out_x.* = x;
+            out_y.* = y;
+        }
+    }
+    x, y = .{ try mayFail(false, 1), try mayFail(true, 2) };
+}
+
+fn testA1A2EvalOrder() void {
+    // A2: index expression evaluated once and before RHS
+    var arr: [4]u32 = .{ 10, 20, 30, 40 };
+    var idx_calls: u32 = 0;
+    var order: [4]u32 = .{ 0, 0, 0, 0 };
+    var step: usize = 0;
+
+    arr[blk: {
+        idx_calls += 1;
+        order[step] = 1;
+        step += 1;
+        break :blk @as(usize, 2);
+    }] += blk: {
+        order[step] = 2;
+        step += 1;
+        break :blk @as(u32, 5);
+    };
+    std.debug.assert(idx_calls == 1);
+    std.debug.assert(arr[2] == 35);
+    std.debug.assert(order[0] == 1 and order[1] == 2);
+
+    // A2: read of LHS happens BEFORE RHS (`x += blk: { x = 5; break :blk 1; }` -> old 10 + 1 = 11)
+    var rx: u32 = 10;
+    rx += blk: {
+        rx = 5;
+        break :blk @as(u32, 1);
+    };
+    std.debug.assert(rx == 11);
+
+    // A1: swap via self-fields and dead borrow
+    var pt: Point = .{ .x = 3, .y = 9 };
+    pt = .{ .x = pt.y, .y = pt.x };
+    std.debug.assert(pt.x == 9 and pt.y == 3);
+    const q = &pt;
+    pt = .{ .x = q.y, .y = q.x };
+    std.debug.assert(pt.x == 3 and pt.y == 9);
+
+    // A1: failed `try` leaves LHS unchanged
+    var observed_x: u32 = 0;
+    var observed_y: u32 = 0;
+    const res = unsafe blk: {
+        break :blk failDestructureHelper(@ptrCast(&observed_x), @ptrCast(&observed_y));
+    };
+    std.debug.assert(res == error.Boom);
+    std.debug.assert(observed_x == 42 and observed_y == 99);
+}
+
+pub fn main() void {
+    std.debug.assert(testComptimeVar() == 15);
+    std.debug.assert(COMPTIME_SUM == 91);
+    testAllCompoundOps();
+    testWhileContinue();
+    testPlacesAndDisjointBorrows();
+    testDestructureAndSwap();
+    testBorrowRepointing();
+    testA1A2EvalOrder();
+    std.debug.writeStdout("local_var_basics_and_ops: ok\n");
+}

@@ -158,6 +158,12 @@ gig_drop_projs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 gig_spill_allocs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 /// True while the `gig_drop` markers of a `tail return` are being analyzed (see `Gir.Inst.Extended.gig_tail_drops`).
 gig_in_tail_drops: bool = false,
+/// Runtime `alloc` slots of local `var` bindings (X1, C1).
+gig_var_slots: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+/// Safe `&T` references emitted by `gig_var_ref` for local `var` bindings (X2).
+gig_var_refs: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+/// Commit `.store`/`.store_safe` instructions emitted by `gig_place_commit` (X3, O4, P5).
+gig_commit_stores: std.AutoHashMapUnmanaged(Air.Inst.Index, GigCommitInfo) = .empty,
 
 /// The largest quota requested by `@setEvalBranchQuota` within the comptime call
 /// currently being analyzed.
@@ -1004,6 +1010,16 @@ const InferredAlloc = struct {
     prongs: std.ArrayList(Air.Inst.Index) = .empty,
 };
 
+pub const GigCommitInfo = struct {
+    /// The variable's `alloc` slot (`S`).
+    slot: Air.Inst.Index,
+    /// The AIR instruction representing the P5 place (`slot` if 0 leading field steps,
+    /// or the `struct_field_ptr*` at the end of the leading field steps).
+    place_ptr: Air.Inst.Index,
+    /// True if assigning to a part (`steps.len > 0`), false if replacing the whole variable.
+    is_partial: bool,
+};
+
 pub fn deinit(sema: *Sema) void {
     const gpa = sema.gpa;
     sema.gig_region_ids.deinit(gpa);
@@ -1013,6 +1029,9 @@ pub fn deinit(sema: *Sema) void {
     sema.gig_deinit_fns.deinit(gpa);
     sema.gig_drop_projs.deinit(gpa);
     sema.gig_spill_allocs.deinit(gpa);
+    sema.gig_var_slots.deinit(gpa);
+    sema.gig_var_refs.deinit(gpa);
+    sema.gig_commit_stores.deinit(gpa);
     sema.air_instructions.deinit(gpa);
     sema.air_extra.deinit(gpa);
     sema.inst_map.deinit(gpa);
@@ -1521,6 +1540,13 @@ fn analyzeBodyInner(
                         sema.gig_in_tail_drops = extended.small == 1;
                         break :blk .void_value;
                     },
+                    .gig_var_init => try sema.girGigVarInit(block, extended),
+                    .gig_var_ref => try sema.girGigVarRef(block, extended),
+                    .gig_place_check_idx => try sema.girGigPlaceCheckIdx(block, extended),
+                    .gig_place_type => try sema.girGigPlaceType(block, extended),
+                    .gig_place_read => try sema.girGigPlaceRead(block, extended),
+                    .gig_place_commit => try sema.girGigPlaceCommit(block, extended),
+                    .gig_var_ptr_cast => try sema.girGigVarPtrCast(block, extended),
                 };
             },
 
@@ -30750,6 +30776,19 @@ fn storePtr2(
     operand_src: LazySrcLoc,
     air_tag: Air.Inst.Tag,
 ) CompileError!void {
+    _ = try sema.storePtr2ReturningInst(block, src, ptr, ptr_src, uncasted_operand, operand_src, air_tag);
+}
+
+fn storePtr2ReturningInst(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    ptr: Air.Inst.Ref,
+    ptr_src: LazySrcLoc,
+    uncasted_operand: Air.Inst.Ref,
+    operand_src: LazySrcLoc,
+    air_tag: Air.Inst.Tag,
+) CompileError!?Air.Inst.Index {
     const pt = sema.pt;
     const zcu = pt.zcu;
     const ptr_ty = sema.typeOf(ptr);
@@ -30771,7 +30810,7 @@ fn storePtr2(
 
     const comptime_only = switch (elem_ty.classify(zcu)) {
         .no_possible_value => unreachable, // the coercion should have failed
-        .one_possible_value => return, // no actual store operation is necessary
+        .one_possible_value => return null, // no actual store operation is necessary
         .runtime => false,
         .partially_comptime, .fully_comptime => true,
     };
@@ -30780,7 +30819,8 @@ fn storePtr2(
         const ptr_val = try sema.resolveDefinedValue(block, ptr_src, ptr) orelse break :rs ptr_src;
         if (!sema.isComptimeMutablePtr(ptr_val)) break :rs ptr_src;
         const operand_val = maybe_operand_val orelse return sema.fail(block, ptr_src, "cannot store runtime value in compile time variable", .{});
-        return sema.storePtrVal(block, src, ptr_val, operand_val, elem_ty);
+        try sema.storePtrVal(block, src, ptr_val, operand_val, elem_ty);
+        return null;
     };
 
     // We're performing the store at runtime, so the pointee type must not be comptime-only.
@@ -30800,7 +30840,7 @@ fn storePtr2(
 
     try sema.checkComptimeKnownStore(block, store_inst, operand_src);
 
-    return;
+    return store_inst.toIndex();
 }
 
 /// Given an AIR store instruction, checks whether we are performing a
@@ -36732,15 +36772,7 @@ fn girGigUniqueUpdate(
         return sema.fail(block, src, "'with(...)' target must be a 'unique' struct, found '{f}'", .{target_ty.fmt(zcu)});
     }
     try sema.gigRequireSafeContainerInit(block, src, base_ty);
-    if (!block.unsafe_ctx and base_ty.containsRawPtr(zcu)) {
-        const target_st = ip.loadStructType(base_ty.toIntern());
-        const caller_file = if (block.src_baseline.resolve(zcu)) |res| res[0] else null;
-        const owner_file = if (target_st.gir_index.resolveFull(ip)) |rf| rf.file else null;
-        const same_file = caller_file != null and owner_file != null and caller_file.? == owner_file.?;
-        if (!same_file) {
-            try sema.requireUnsafe(block, src, "'with(...)' on an external struct containing raw pointers");
-        }
-    }
+    try sema.gigRequireSafeStructChange(block, src, base_ty, "'with(...)' on");
 
     const updates_ty = sema.typeOf(updates);
     if (updates_ty.zigTypeTag(zcu) != .@"struct") {
@@ -37987,4 +38019,656 @@ fn girGigJoin(
     try sema.recordGigInstSrc(join_ref, src);
     if (call_ref.toInterned() != null) return call_ref;
     return join_ref;
+}
+
+/// Shared *Change* invariant check (P3 / D1): modifying a field of an owned struct that contains
+/// raw pointers (directly or inside encapsulated handles like `mem.Allocator`) is allowed in safe
+/// code only inside the file that defines the struct; from any other file it requires `unsafe`.
+fn gigRequireSafeStructChange(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    base_ty: Type,
+    comptime operation: []const u8,
+) CompileError!void {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    if (block.unsafe_ctx) return;
+    if (!base_ty.containsRawPtr(zcu)) return;
+    if (base_ty.zigTypeTag(zcu) != .@"struct" or base_ty.isTuple(zcu)) return;
+    const target_st = ip.loadStructType(base_ty.toIntern());
+    const caller_file = if (block.src_baseline.resolve(zcu)) |res| res[0] else null;
+    const owner_file = if (target_st.gir_index.resolveFull(ip)) |rf| rf.file else null;
+    const same_file = caller_file != null and owner_file != null and caller_file.? == owner_file.?;
+    if (!same_file) {
+        try sema.requireUnsafe(block, src, operation ++ " an external struct containing raw pointers");
+    }
+}
+
+fn girGigVarInit(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    const slot = sema.resolveInst(extra.operand);
+    if (block.isComptime()) return .void_value;
+    if (slot.toIndex()) |slot_idx| {
+        try sema.gig_var_slots.put(sema.gpa, slot_idx, {});
+        const init_ref = try block.addInst(.{
+            .tag = .gig_var_init,
+            .data = .{ .un_op = slot },
+        });
+        try sema.recordGigInstSrc(init_ref, src);
+    }
+    return .void_value;
+}
+
+fn girGigVarRef(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    const slot = sema.resolveInst(extra.operand);
+    const ref_inst = try sema.makePtrConst(block, slot);
+    if (ref_inst.toIndex()) |ref_idx| {
+        try sema.gig_var_refs.put(sema.gpa, ref_idx, {});
+        try sema.recordGigInstSrc(ref_inst, src);
+    }
+    return ref_inst;
+}
+
+fn gigReadPlaceSteps(sema: *Sema, start_extra: usize, steps_len: u32) Allocator.Error![]Gir.Inst.GigPlaceStep {
+    const steps = try sema.arena.alloc(Gir.Inst.GigPlaceStep, steps_len);
+    var cur = start_extra;
+    for (steps) |*s| {
+        const res = sema.code.extraData(Gir.Inst.GigPlaceStep, cur);
+        s.* = res.data;
+        cur = res.end;
+    }
+    return steps;
+}
+
+fn gigPlaceFieldIndex(
+    sema: *Sema,
+    block: *Block,
+    base_ty: Type,
+    name_gir: Gir.NullTerminatedString,
+    step_src: LazySrcLoc,
+) CompileError!u32 {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const name_bytes = sema.code.nullTerminatedString(name_gir);
+    const field_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, pt.tid, name_bytes, .no_embedded_nulls);
+    if (base_ty.isTuple(zcu)) {
+        if (field_name.eqlSlice("len", ip)) {
+            return sema.fail(block, step_src, "cannot assign to tuple length '.len'", .{});
+        }
+        return sema.tupleFieldIndex(block, base_ty, field_name, step_src);
+    }
+    const struct_type = ip.loadStructType(base_ty.toIntern());
+    const field_idx = struct_type.nameIndex(ip, field_name) orelse
+        return sema.failWithBadStructFieldAccess(block, base_ty, struct_type, step_src, field_name);
+    if (struct_type.field_is_comptime_bits.get(ip, field_idx)) {
+        return sema.fail(block, step_src, "cannot assign to comptime field '{f}' of '{f}'", .{
+            field_name.fmt(ip), base_ty.fmt(zcu),
+        });
+    }
+    return field_idx;
+}
+
+fn gigFailInvalidPlaceStep(
+    sema: *Sema,
+    block: *Block,
+    cur_ty: Type,
+    step: Gir.Inst.GigPlaceStep,
+    step_src: LazySrcLoc,
+) CompileError {
+    const zcu = sema.pt.zcu;
+    if (cur_ty.isFrozen(zcu)) {
+        return sema.fail(block, step_src, "cannot assign through 'frozen' type '{f}'; replace the whole variable instead", .{cur_ty.fmt(zcu)});
+    }
+    const base_ty = cur_ty.unwrapGigQual(zcu);
+    switch (base_ty.zigTypeTag(zcu)) {
+        .@"union" => {
+            return sema.fail(block, step_src, "cannot assign to a field of union '{f}'; assign the whole union variable instead", .{cur_ty.fmt(zcu)});
+        },
+        .pointer => {
+            const pinfo = base_ty.ptrInfo(zcu);
+            if (pinfo.flags.size == .slice and !pinfo.gig_flags.is_raw) {
+                if (step.kind == Gir.Inst.GigPlaceStep.field) {
+                    const name_bytes = sema.code.nullTerminatedString(@fromBackingInt(step.payload));
+                    return sema.fail(block, step_src, "cannot assign to field '{s}' of slice '{f}'; assign the whole slice variable instead", .{ name_bytes, cur_ty.fmt(zcu) });
+                }
+                return sema.fail(block, step_src, "cannot assign to an element of immutable slice '{f}'; assign the whole slice variable instead", .{cur_ty.fmt(zcu)});
+            }
+            if (!pinfo.gig_flags.is_raw) {
+                return sema.fail(block, step_src, "cannot assign through shared reference '{f}'; shared references are immutable", .{cur_ty.fmt(zcu)});
+            }
+            if (pinfo.flags.is_const) {
+                return sema.fail(block, step_src, "cannot assign through const raw pointer '{f}'", .{cur_ty.fmt(zcu)});
+            }
+            return sema.fail(block, step_src, "cannot project through pointer type '{f}'", .{cur_ty.fmt(zcu)});
+        },
+        .array, .vector => {
+            const name_bytes = sema.code.nullTerminatedString(@fromBackingInt(step.payload));
+            return sema.fail(block, step_src, "cannot assign to field '{s}' of '{f}'", .{ name_bytes, cur_ty.fmt(zcu) });
+        },
+        .@"struct" => {
+            return sema.fail(block, step_src, "cannot index struct type '{f}'", .{cur_ty.fmt(zcu)});
+        },
+        else => {
+            return sema.fail(block, step_src, "type '{f}' does not support this assignment projection", .{cur_ty.fmt(zcu)});
+        },
+    }
+}
+
+/// Pure P2 place-path validity check used by U1 (`@ptrCast(&place)`).
+/// Returns `true` iff every step is a valid P2 step (struct/tuple field or array/vector element,
+/// never stepping through `frozen`, union, slice, or pointer).
+fn gigPlacePathIsValidP2(
+    sema: *Sema,
+    src: LazySrcLoc,
+    root_ty: Type,
+    steps: []const Gir.Inst.GigPlaceStep,
+) CompileError!bool {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    var cur_ty = root_ty;
+    for (steps) |step| {
+        if (cur_ty.isFrozen(zcu)) return false;
+        const base_ty = cur_ty.unwrapGigQual(zcu);
+        switch (base_ty.zigTypeTag(zcu)) {
+            .@"struct" => {
+                try sema.ensureLayoutResolved(base_ty, src, .ptr_access);
+                if (step.kind == Gir.Inst.GigPlaceStep.field) {
+                    const name_bytes = sema.code.nullTerminatedString(@fromBackingInt(step.payload));
+                    const field_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, pt.tid, name_bytes, .no_embedded_nulls);
+                    if (base_ty.isTuple(zcu)) {
+                        if (field_name.eqlSlice("len", ip)) return false;
+                        const field_idx = field_name.toUnsigned(ip) orelse return false;
+                        if (field_idx >= base_ty.structFieldCount(zcu)) return false;
+                        cur_ty = base_ty.fieldType(@intCast(field_idx), zcu);
+                    } else {
+                        const struct_type = ip.loadStructType(base_ty.toIntern());
+                        const field_idx = struct_type.nameIndex(ip, field_name) orelse return false;
+                        if (struct_type.field_is_comptime_bits.get(ip, field_idx)) return false;
+                        cur_ty = .fromInterned(struct_type.field_types.get(ip)[field_idx]);
+                    }
+                } else {
+                    // Tuple indexing `pair[i]`: valid only if tuple with comptime-known index;
+                    // for U1 `payload` is `.none`, so check if all tuple fields are uniform or reject.
+                    // In practice `&pair[0]` is a tuple step; if it is a tuple we cannot know which
+                    // element type if there are further steps after it, unless it is the last step.
+                    if (!base_ty.isTuple(zcu)) return false;
+                    // Tuple element is valid as a P2 step (its exact index was already validated when
+                    // lowering the `&place` operand); only reject if further steps would need the field type.
+                    if (steps.len > 1) {
+                        // Conservative: if all fields have the same type we can continue, else false.
+                        const n = base_ty.structFieldCount(zcu);
+                        if (n == 0) return false;
+                        const first_ty = base_ty.fieldType(0, zcu);
+                        for (1..n) |fi| {
+                            if (!base_ty.fieldType(@intCast(fi), zcu).eql(first_ty)) return false;
+                        }
+                        cur_ty = first_ty;
+                    }
+                }
+            },
+            .array, .vector => {
+                if (step.kind != Gir.Inst.GigPlaceStep.elem) return false;
+                try sema.ensureLayoutResolved(base_ty, src, .ptr_access);
+                cur_ty = base_ty.childType(zcu);
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
+/// Walks the types of `steps` starting from `slot`'s pointee type.
+/// If a mutable raw pointer step is encountered (allowed inside `unsafe`), switches into raw-pointer
+/// traversal for the remainder of the path and returns `through_raw_ptr = true`.
+fn gigWalkPlaceType(
+    sema: *Sema,
+    block: *Block,
+    slot_ty: Type,
+    steps: []const Gir.Inst.GigPlaceStep,
+    fallback_src: LazySrcLoc,
+) CompileError!struct { ty: Type, through_raw_ptr: bool } {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+
+    var cur_ty = slot_ty.childType(zcu);
+    var through_raw = false;
+    for (steps) |step| {
+        const step_src = block.nodeOffset(step.node);
+        if (!through_raw and cur_ty.isFrozen(zcu)) {
+            return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+        }
+        const base_ty = cur_ty.unwrapGigQual(zcu);
+        switch (base_ty.zigTypeTag(zcu)) {
+            .@"struct" => {
+                try sema.ensureLayoutResolved(base_ty, step_src, .ptr_access);
+                if (step.kind == Gir.Inst.GigPlaceStep.field) {
+                    const field_idx = try sema.gigPlaceFieldIndex(block, base_ty, @fromBackingInt(step.payload), step_src);
+                    cur_ty = base_ty.fieldType(field_idx, zcu);
+                } else if (base_ty.isTuple(zcu)) {
+                    const idx_ref = sema.resolveInst(@fromBackingInt(step.payload));
+                    const idx_val = try sema.resolveDefinedValue(block, step_src, idx_ref) orelse
+                        return sema.fail(block, step_src, "tuple index must be comptime-known", .{});
+                    const field_idx = idx_val.toUnsignedInt(zcu);
+                    if (field_idx >= base_ty.structFieldCount(zcu)) {
+                        return sema.fail(block, step_src, "index {d} outside tuple of length {d}", .{ field_idx, base_ty.structFieldCount(zcu) });
+                    }
+                    cur_ty = base_ty.fieldType(@intCast(field_idx), zcu);
+                } else {
+                    return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+                }
+            },
+            .array, .vector => {
+                if (step.kind != Gir.Inst.GigPlaceStep.elem) {
+                    return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+                }
+                try sema.ensureLayoutResolved(base_ty, step_src, .ptr_access);
+                cur_ty = base_ty.childType(zcu);
+            },
+            .pointer => {
+                const pinfo = base_ty.ptrInfo(zcu);
+                if (pinfo.gig_flags.is_raw and !pinfo.flags.is_const) {
+                    try sema.requireUnsafe(block, step_src, "writing through a raw pointer");
+                    through_raw = true;
+                    const child_ty: Type = .fromInterned(pinfo.child);
+                    if (step.kind == Gir.Inst.GigPlaceStep.elem and (pinfo.flags.size == .many or pinfo.flags.size == .slice or pinfo.flags.size == .c)) {
+                        cur_ty = child_ty;
+                    } else if (step.kind == Gir.Inst.GigPlaceStep.elem and pinfo.flags.size == .one and (child_ty.zigTypeTag(zcu) == .array or child_ty.zigTypeTag(zcu) == .vector)) {
+                        cur_ty = child_ty.childType(zcu);
+                    } else if (step.kind == Gir.Inst.GigPlaceStep.field and pinfo.flags.size == .one and child_ty.zigTypeTag(zcu) == .@"struct") {
+                        const cbase = child_ty.unwrapGigQual(zcu);
+                        try sema.ensureLayoutResolved(cbase, step_src, .ptr_access);
+                        const field_idx = try sema.gigPlaceFieldIndex(block, cbase, @fromBackingInt(step.payload), step_src);
+                        cur_ty = cbase.fieldType(field_idx, zcu);
+                    } else if (step.kind == Gir.Inst.GigPlaceStep.field and pinfo.flags.size == .slice) {
+                        const name_bytes = sema.code.nullTerminatedString(@fromBackingInt(step.payload));
+                        const field_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, pt.tid, name_bytes, .no_embedded_nulls);
+                        if (field_name.eqlSlice("len", ip)) {
+                            cur_ty = .usize;
+                        } else if (field_name.eqlSlice("ptr", ip)) {
+                            cur_ty = base_ty.slicePtrFieldType(zcu);
+                        } else {
+                            return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+                        }
+                    } else {
+                        return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+                    }
+                } else {
+                    return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+                }
+            },
+            .@"union" => {
+                if (through_raw and step.kind == Gir.Inst.GigPlaceStep.field) {
+                    try sema.ensureLayoutResolved(base_ty, step_src, .ptr_access);
+                    const name_bytes = sema.code.nullTerminatedString(@fromBackingInt(step.payload));
+                    const field_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, pt.tid, name_bytes, .no_embedded_nulls);
+                    const field_idx = try sema.unionFieldIndex(block, base_ty, field_name, step_src);
+                    cur_ty = base_ty.fieldType(field_idx, zcu);
+                } else {
+                    return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+                }
+            },
+            else => return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src),
+        }
+    }
+    _ = fallback_src;
+    return .{ .ty = cur_ty, .through_raw_ptr = through_raw };
+}
+
+fn girGigPlaceCheckIdx(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const extra_res = sema.code.extraData(Gir.Inst.GigPlaceCheckIdx, extended.operand);
+    const extra = extra_res.data;
+    const src = block.nodeOffset(extra.node);
+    const slot = sema.resolveInst(extra.slot);
+    const raw_index = sema.resolveInst(extra.index);
+    const steps = try sema.gigReadPlaceSteps(extra_res.end, extra.steps_len);
+
+    const walked = try sema.gigWalkPlaceType(block, sema.typeOf(slot), steps, src);
+    const cur_ty = walked.ty;
+    if (!walked.through_raw_ptr and cur_ty.isFrozen(zcu)) {
+        return sema.gigFailInvalidPlaceStep(block, cur_ty, .{
+            .kind = Gir.Inst.GigPlaceStep.elem,
+            .payload = 0,
+            .node = extra.node,
+        }, src);
+    }
+
+    const index = try sema.coerce(block, .usize, raw_index, src);
+    const base_ty = cur_ty.unwrapGigQual(zcu);
+
+    switch (base_ty.zigTypeTag(zcu)) {
+        .array => {
+            try sema.ensureLayoutResolved(base_ty, src, .ptr_access);
+            const array_sent = base_ty.sentinel(zcu) != null;
+            const array_len = base_ty.arrayLen(zcu);
+            const array_len_s = array_len + @intFromBool(array_sent);
+            if (array_len_s == 0) {
+                return sema.fail(block, src, "cannot index into empty array", .{});
+            }
+            if (try sema.resolveDefinedValue(block, src, index)) |index_val| {
+                const idx_u64 = index_val.toUnsignedInt(zcu);
+                if (idx_u64 >= array_len_s) {
+                    return sema.fail(block, src, "index {d} outside array of length {d}", .{ idx_u64, array_len_s });
+                }
+            } else if (block.wantSafety()) {
+                const len_inst = try pt.intRef(.usize, array_len);
+                const cmp_op: Air.Inst.Tag = if (array_sent) .cmp_lte else .cmp_lt;
+                try sema.addSafetyCheckIndexOob(block, src, index, len_inst, cmp_op);
+            }
+            return index;
+        },
+        .vector => {
+            try sema.ensureLayoutResolved(base_ty, src, .ptr_access);
+            const vector_len = base_ty.vectorLen(zcu);
+            if (vector_len == 0) {
+                return sema.fail(block, src, "cannot index into empty vector", .{});
+            }
+            const index_val = try sema.resolveDefinedValue(block, src, index) orelse
+                return sema.fail(block, src, "vector index not comptime known", .{});
+            const idx_u64 = index_val.toUnsignedInt(zcu);
+            if (idx_u64 >= vector_len) {
+                return sema.fail(block, src, "index {d} outside vector of length {d}", .{ idx_u64, vector_len });
+            }
+            return index;
+        },
+        .@"struct" => {
+            if (!base_ty.isTuple(zcu)) {
+                return sema.gigFailInvalidPlaceStep(block, cur_ty, .{
+                    .kind = Gir.Inst.GigPlaceStep.elem,
+                    .payload = 0,
+                    .node = extra.node,
+                }, src);
+            }
+            try sema.ensureLayoutResolved(base_ty, src, .ptr_access);
+            const index_val = try sema.resolveDefinedValue(block, src, index) orelse
+                return sema.fail(block, src, "tuple index must be comptime-known", .{});
+            const idx_u64 = index_val.toUnsignedInt(zcu);
+            if (idx_u64 >= base_ty.structFieldCount(zcu)) {
+                return sema.fail(block, src, "index {d} outside tuple of length {d}", .{ idx_u64, base_ty.structFieldCount(zcu) });
+            }
+            return index;
+        },
+        .pointer => {
+            const pinfo = base_ty.ptrInfo(zcu);
+            if (pinfo.gig_flags.is_raw and !pinfo.flags.is_const) {
+                try sema.requireUnsafe(block, src, "indexing through a raw pointer");
+                return index;
+            }
+            return sema.gigFailInvalidPlaceStep(block, cur_ty, .{
+                .kind = Gir.Inst.GigPlaceStep.elem,
+                .payload = 0,
+                .node = extra.node,
+            }, src);
+        },
+        else => return sema.gigFailInvalidPlaceStep(block, cur_ty, .{
+            .kind = Gir.Inst.GigPlaceStep.elem,
+            .payload = 0,
+            .node = extra.node,
+        }, src),
+    }
+}
+
+fn girGigPlaceType(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const extra_res = sema.code.extraData(Gir.Inst.GigPlace, extended.operand);
+    const extra = extra_res.data;
+    const src = block.nodeOffset(extra.node);
+    const slot = sema.resolveInst(extra.slot);
+    const steps = try sema.gigReadPlaceSteps(extra_res.end, extra.steps_len);
+
+    const walked = try sema.gigWalkPlaceType(block, sema.typeOf(slot), steps, src);
+    return Air.internedToRef(walked.ty.toIntern());
+}
+
+const GigWalkPtrResult = struct {
+    ptr: Air.Inst.Ref,
+    place_ptr: Air.Inst.Ref,
+    through_raw_ptr: bool,
+    stepped_through_struct: bool,
+};
+
+fn gigWalkPlacePtr(
+    sema: *Sema,
+    block: *Block,
+    slot: Air.Inst.Ref,
+    steps: []const Gir.Inst.GigPlaceStep,
+    check_p3: bool,
+) CompileError!GigWalkPtrResult {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+
+    var cur_ptr = slot;
+    var place_ptr = slot;
+    var seen_indexed_step = false;
+    var through_raw = false;
+    var stepped_through_struct = false;
+
+    for (steps) |step| {
+        const step_src = block.nodeOffset(step.node);
+        if (through_raw) {
+            if (step.kind == Gir.Inst.GigPlaceStep.field) {
+                const name_bytes = sema.code.nullTerminatedString(@fromBackingInt(step.payload));
+                const field_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, pt.tid, name_bytes, .no_embedded_nulls);
+                cur_ptr = try sema.fieldPtr(block, step_src, cur_ptr, field_name, step_src, false);
+            } else {
+                const idx_ref = sema.resolveInst(@fromBackingInt(step.payload));
+                cur_ptr = try sema.elemPtr(block, step_src, cur_ptr, idx_ref, step_src, false, true);
+            }
+            continue;
+        }
+
+        const cur_ty = sema.typeOf(cur_ptr).childType(zcu);
+        if (cur_ty.isFrozen(zcu)) {
+            return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+        }
+        const base_ty = cur_ty.unwrapGigQual(zcu);
+        switch (base_ty.zigTypeTag(zcu)) {
+            .@"struct" => {
+                try sema.ensureLayoutResolved(base_ty, step_src, .ptr_access);
+                const field_idx: u32 = if (step.kind == Gir.Inst.GigPlaceStep.field)
+                    try sema.gigPlaceFieldIndex(block, base_ty, @fromBackingInt(step.payload), step_src)
+                else if (base_ty.isTuple(zcu)) blk: {
+                    const idx_ref = sema.resolveInst(@fromBackingInt(step.payload));
+                    const idx_val = try sema.resolveDefinedValue(block, step_src, idx_ref) orelse
+                        return sema.fail(block, step_src, "tuple index must be comptime-known", .{});
+                    const fi = idx_val.toUnsignedInt(zcu);
+                    if (fi >= base_ty.structFieldCount(zcu)) {
+                        return sema.fail(block, step_src, "index {d} outside tuple of length {d}", .{ fi, base_ty.structFieldCount(zcu) });
+                    }
+                    break :blk @intCast(fi);
+                } else {
+                    return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+                };
+
+                if (check_p3) {
+                    // P3 Build: every struct stepped through must pass container-init safety.
+                    try sema.gigRequireSafeContainerInit(block, step_src, base_ty);
+                    // P3 Change: every owned struct stepped through must also pass `with(...)` safety.
+                    if (cur_ty.isAffine(zcu)) {
+                        try sema.gigRequireSafeStructChange(block, step_src, base_ty, "assigning to a field of");
+                    }
+                    stepped_through_struct = true;
+                }
+
+                cur_ptr = try sema.structFieldPtrByIndex(block, step_src, cur_ptr, field_idx, base_ty);
+                if (!seen_indexed_step) {
+                    place_ptr = cur_ptr;
+                }
+            },
+            .array => {
+                if (step.kind != Gir.Inst.GigPlaceStep.elem) {
+                    return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+                }
+                try sema.ensureLayoutResolved(base_ty, step_src, .ptr_access);
+                seen_indexed_step = true;
+                const idx_ref = sema.resolveInst(@fromBackingInt(step.payload));
+                // Bounds check was already performed in Step 1 (`gig_place_check_idx`).
+                cur_ptr = try sema.elemPtrArray(block, step_src, step_src, cur_ptr, step_src, idx_ref, false, false);
+            },
+            .vector => {
+                if (step.kind != Gir.Inst.GigPlaceStep.elem) {
+                    return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+                }
+                try sema.ensureLayoutResolved(base_ty, step_src, .ptr_access);
+                seen_indexed_step = true;
+                const idx_ref = sema.resolveInst(@fromBackingInt(step.payload));
+                cur_ptr = try sema.elemPtrVector(block, step_src, cur_ptr, step_src, idx_ref, false);
+            },
+            .pointer => {
+                const pinfo = base_ty.ptrInfo(zcu);
+                if (pinfo.gig_flags.is_raw and !pinfo.flags.is_const) {
+                    try sema.requireUnsafe(block, step_src, "writing through a raw pointer");
+                    through_raw = true;
+                    if (step.kind == Gir.Inst.GigPlaceStep.field) {
+                        const name_bytes = sema.code.nullTerminatedString(@fromBackingInt(step.payload));
+                        const field_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, pt.tid, name_bytes, .no_embedded_nulls);
+                        cur_ptr = try sema.fieldPtr(block, step_src, cur_ptr, field_name, step_src, false);
+                    } else {
+                        const idx_ref = sema.resolveInst(@fromBackingInt(step.payload));
+                        const raw_ptr = try sema.analyzeLoad(block, step_src, cur_ptr, step_src);
+                        try sema.ensureLayoutResolved(sema.typeOf(raw_ptr).childType(zcu), step_src, .ptr_access);
+                        cur_ptr = try sema.elemPtrOneLayerOnly(block, step_src, raw_ptr, idx_ref, step_src, false, true);
+                    }
+                } else {
+                    return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src);
+                }
+            },
+            else => return sema.gigFailInvalidPlaceStep(block, cur_ty, step, step_src),
+        }
+    }
+
+    return .{
+        .ptr = cur_ptr,
+        .place_ptr = place_ptr,
+        .through_raw_ptr = through_raw,
+        .stepped_through_struct = stepped_through_struct,
+    };
+}
+
+fn girGigPlaceRead(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const extra_res = sema.code.extraData(Gir.Inst.GigPlace, extended.operand);
+    const extra = extra_res.data;
+    const src = block.nodeOffset(extra.node);
+    const slot = sema.resolveInst(extra.slot);
+    const steps = try sema.gigReadPlaceSteps(extra_res.end, extra.steps_len);
+
+    const walked = try sema.gigWalkPlacePtr(block, slot, steps, false);
+    return sema.analyzeLoad(block, src, walked.ptr, src);
+}
+
+fn girGigPlaceCommit(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const zcu = sema.pt.zcu;
+    const extra_res = sema.code.extraData(Gir.Inst.GigPlaceCommit, extended.operand);
+    const extra = extra_res.data;
+    const src = block.nodeOffset(extra.node);
+    const slot = sema.resolveInst(extra.slot);
+    const value = sema.resolveInst(extra.value);
+    const steps = try sema.gigReadPlaceSteps(extra_res.end, extra.steps_len);
+
+    const walked = try sema.gigWalkPlacePtr(block, slot, steps, true);
+    const target_ty = sema.typeOf(walked.ptr).childType(zcu);
+
+    // P4 (Stage A): assigning to a part of an owned type is deferred to Stage B; replace the whole variable.
+    if (!walked.through_raw_ptr and steps.len > 0 and target_ty.isAffine(zcu)) {
+        return sema.fail(block, src, "cannot assign to a part of owned type '{f}'; replace the whole variable instead", .{target_ty.fmt(zcu)});
+    }
+
+    if (!walked.through_raw_ptr and walked.stepped_through_struct and !block.unsafe_ctx and sema.typeOf(value).hasExposedRawPtr(zcu)) {
+        try sema.requireUnsafe(block, src, "assigning a raw pointer to a struct field");
+    }
+
+    const ptr_src = block.src(.{ .node_offset_store_ptr = extra.node });
+    const operand_src = block.src(.{ .node_offset_store_operand = extra.node });
+    const air_tag: Air.Inst.Tag = if (block.wantSafety()) .store_safe else .store;
+
+    const maybe_store_idx = try sema.storePtr2ReturningInst(block, src, walked.ptr, ptr_src, value, operand_src, air_tag);
+    if (!walked.through_raw_ptr) {
+        if (maybe_store_idx) |store_idx| {
+            if (slot.toIndex()) |slot_idx| {
+                const place_idx = walked.place_ptr.toIndex() orelse slot_idx;
+                try sema.gig_commit_stores.put(sema.gpa, store_idx, .{
+                    .slot = slot_idx,
+                    .place_ptr = place_idx,
+                    .is_partial = steps.len > 0,
+                });
+                try sema.recordGigInstSrc(store_idx.toRef(), src);
+            }
+        }
+    }
+    return .void_value;
+}
+
+fn girGigVarPtrCast(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const zcu = sema.pt.zcu;
+    const FlagsInt = @typeInfo(Gir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
+    const flags: Gir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
+    const extra_res = sema.code.extraData(Gir.Inst.GigVarPtrCast, extended.operand);
+    const extra = extra_res.data;
+    const src = block.nodeOffset(extra.node);
+    const operand_src = block.builtinCallArgSrc(extra.node, 0);
+    const dest_ty = try sema.resolveType(block, src, extra.dest_type);
+    const operand = sema.resolveInst(extra.operand);
+    const slot = sema.resolveInst(extra.slot);
+    const steps = try sema.gigReadPlaceSteps(extra_res.end, extra.steps_len);
+
+    var eff_flags = flags;
+    if (!eff_flags.const_cast) {
+        const is_ptr = dest_ty.zigTypeTag(zcu) == .pointer or
+            (dest_ty.zigTypeTag(zcu) == .optional and dest_ty.optionalChild(zcu).zigTypeTag(zcu) == .pointer);
+        if (is_ptr) {
+            const dest_info = dest_ty.ptrInfo(zcu);
+            if (dest_info.gig_flags.is_raw and !dest_info.flags.is_const) {
+                const slot_elem_ty = sema.typeOf(slot).childType(zcu);
+                if (try sema.gigPlacePathIsValidP2(src, slot_elem_ty, steps)) {
+                    eff_flags.const_cast = true;
+                }
+            }
+        }
+    }
+
+    return sema.ptrCastFull(
+        block,
+        eff_flags,
+        src,
+        operand,
+        operand_src,
+        dest_ty,
+        flags.needResultTypeBuiltinName(),
+    );
 }

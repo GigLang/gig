@@ -579,6 +579,8 @@ const Writer = struct {
             .gig_drop,
             .gig_scope_begin,
             .gig_scope_cancel,
+            .gig_var_init,
+            .gig_var_ref,
             => {
                 const inst_data = self.code.extraData(Gir.Inst.UnNode, extended.operand).data;
                 try self.writeInstRef(stream, inst_data.operand);
@@ -591,6 +593,42 @@ const Writer = struct {
             => {
                 try stream.print("id={d})) ", .{extended.small});
                 try self.writeSrcNode(stream, @fromBackingInt(@intCast(@as(i32, @bitCast(extended.operand)))));
+            },
+
+            .gig_place_type,
+            .gig_place_read,
+            => {
+                const extra = self.code.extraData(Gir.Inst.GigPlace, extended.operand);
+                try self.writeInstRef(stream, extra.data.slot);
+                try stream.print(", steps={d})) ", .{extra.data.steps_len});
+                try self.writeSrcNode(stream, extra.data.node);
+            },
+
+            .gig_place_check_idx => {
+                const extra = self.code.extraData(Gir.Inst.GigPlaceCheckIdx, extended.operand);
+                try self.writeInstRef(stream, extra.data.slot);
+                try stream.writeAll(", idx=");
+                try self.writeInstRef(stream, extra.data.index);
+                try stream.print(", steps={d})) ", .{extra.data.steps_len});
+                try self.writeSrcNode(stream, extra.data.node);
+            },
+
+            .gig_place_commit => {
+                const extra = self.code.extraData(Gir.Inst.GigPlaceCommit, extended.operand);
+                try self.writeInstRef(stream, extra.data.slot);
+                try stream.writeAll(", val=");
+                try self.writeInstRef(stream, extra.data.value);
+                try stream.print(", steps={d})) ", .{extra.data.steps_len});
+                try self.writeSrcNode(stream, extra.data.node);
+            },
+
+            .gig_var_ptr_cast => {
+                const extra = self.code.extraData(Gir.Inst.GigVarPtrCast, extended.operand);
+                try self.writeInstRef(stream, extra.data.dest_type);
+                try stream.writeAll(", ");
+                try self.writeInstRef(stream, extra.data.operand);
+                try stream.print(", steps={d})) ", .{extra.data.steps_len});
+                try self.writeSrcNode(stream, extra.data.node);
             },
 
             .gig_region_begin => {

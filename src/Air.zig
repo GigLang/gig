@@ -1062,6 +1062,9 @@ pub const Inst = struct {
         /// Structured concurrency scope exit barrier (cancels unjoined children and drains all).
         /// Uses `pl_op` (`operand` = `.none`, `payload` = `scope_id: u32`).
         gig_scope_end,
+        /// Marks the end of initialization of a local `var` slot (`un_op` = slot `alloc`).
+        /// Stripped by `Gig/Lower.zig` after `Gig/Check.zig`.
+        gig_var_init,
         /// Structured concurrency task spawn (`spawn callee(args...)`). A checker marker that follows the
         /// ordinary call of `std.lang.Scope.spawnTask` which queued the task; its value is that call's
         /// result, the affine task handle.
@@ -1892,6 +1895,7 @@ pub fn typeOfIndex(air: *const Air, inst: Air.Inst.Index, ip: *const InternPool)
         .gig_drop,
         .gig_scope_begin,
         .gig_scope_end,
+        .gig_var_init,
         => return .void,
 
         .slice_len,
@@ -2120,6 +2124,7 @@ pub fn mustLower(air: Air, inst: Air.Inst.Index, ip: *const InternPool) bool {
         .gig_drop,
         .gig_scope_begin,
         .gig_scope_end,
+        .gig_var_init,
         .gig_spawn,
         .gig_join,
         .ret_ptr,

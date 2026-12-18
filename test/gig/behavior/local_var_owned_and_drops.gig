@@ -1,0 +1,314 @@
+// ALSO: release
+// ALSO: c-backend
+// EXPECT-STDOUT: local_var_owned_and_drops: ok
+const std = @import("std");
+
+const Log = struct {
+    events: [32]u32,
+    len: usize,
+};
+
+const LogRef = struct {
+    p: *raw Log,
+
+    pub fn push(self: LogRef, ev: u32) void {
+        unsafe {
+            self.p.events[self.p.len] = ev;
+            self.p.len += 1;
+        }
+    }
+};
+
+const Buf = struct {
+    id: u32,
+    log: LogRef,
+
+    pub fn init(id: u32, log: LogRef) unique Buf {
+        log.push(id * 10 + 1); // 1 = create
+        return .{ .id = id, .log = log };
+    }
+
+    pub fn deinit(self: unique Buf) void {
+        self.log.push(self.id * 10 + 9); // 9 = drop
+    }
+
+    pub fn bump(self: unique Buf, delta: u32) unique Buf {
+        const log = self.log;
+        const next_id = self.id + delta;
+        self.deinit();
+        return Buf.init(next_id, log);
+    }
+
+    pub fn bumpFallible(self: unique Buf, delta: u32, fail: bool) !unique Buf {
+        if (fail) return error.Failed;
+        return self.bump(delta);
+    }
+};
+
+const MustTok = struct {
+    pub const must_consume = true;
+    id: u32,
+    log: LogRef,
+
+    pub fn open(id: u32, log: LogRef) unique MustTok {
+        return .{ .id = id, .log = log };
+    }
+
+    pub fn step(self: unique MustTok) unique MustTok {
+        const id = self.id + 1;
+        const log = self.log;
+        log.push(self.id);
+        unsafe {
+            std.mem.forget(move self);
+        }
+        return .{ .id = id, .log = log };
+    }
+
+    pub fn close(self: unique MustTok) void {
+        self.log.push(self.id * 100);
+        unsafe {
+            std.mem.forget(move self);
+        }
+    }
+};
+
+const SameFileRaw = struct {
+    ptr: *raw u8,
+    count: u32,
+};
+
+const Pair = struct {
+    a: unique Buf,
+    b: unique Buf,
+};
+
+const Mixed = struct {
+    buf: unique Buf,
+    count: u32,
+};
+
+fn consumeBuf(b: unique Buf) void {
+    b.deinit();
+}
+
+fn makeBufFallible(id: u32, log: LogRef, fail: bool) !unique Buf {
+    if (fail) return error.Failed;
+    return Buf.init(id, log);
+}
+
+fn makePair(a_id: u32, b_id: u32, log: LogRef) struct { unique Buf, unique Buf } {
+    return .{ Buf.init(a_id, log), Buf.init(b_id, log) };
+}
+
+fn testReplaceOrderAndMove() void {
+    var log: Log = .{ .events = @splat(0), .len = 0 };
+    const lp: LogRef = unsafe blk: {
+        break :blk .{ .p = @ptrCast(&log) };
+    };
+
+    {
+        var x: unique Buf = Buf.init(1, lp); // ev 11
+        // A1 + O1: RHS (Buf.init(2)) runs BEFORE old x (1) is dropped!
+        x = Buf.init(2, lp); // ev 21, then ev 19
+        // Move in RHS: old x (2) is moved into bump -> ev 29, then ev 51; commit does NOT double-drop!
+        x = x.bump(3);
+        std.debug.assert(x.id == 5);
+    } // scope exit drops 5 -> ev 59
+
+    std.debug.assert(log.len == 6);
+    std.debug.assert(log.events[0] == 11);
+    std.debug.assert(log.events[1] == 21);
+    std.debug.assert(log.events[2] == 19);
+    std.debug.assert(log.events[3] == 29);
+    std.debug.assert(log.events[4] == 51);
+    std.debug.assert(log.events[5] == 59);
+}
+
+fn testMoveThenReassignAndDropFlags(cond: bool) void {
+    var log: Log = .{ .events = @splat(0), .len = 0 };
+    const lp: LogRef = unsafe blk: {
+        break :blk .{ .p = @ptrCast(&log) };
+    };
+
+    // O2: unconditional move then reassign
+    {
+        var x: unique Buf = Buf.init(1, lp); // 11
+        consumeBuf(move x); // 19
+        x = Buf.init(2, lp); // 21 (old x already moved, no drop!)
+        std.debug.assert(x.id == 2);
+    } // 29
+
+    // O2: conditional move then reassign (drop flag checked at reassign, reset after store)
+    {
+        var y: unique Buf = Buf.init(3, lp); // 31
+        if (cond) {
+            consumeBuf(move y); // 39 if cond
+        }
+        y = Buf.init(4, lp); // 41, then 39 if !cond
+        std.debug.assert(y.id == 4);
+    } // 49
+
+    std.debug.assert(log.len == 8);
+    if (cond) {
+        std.debug.assert(log.events[4] == 31);
+        std.debug.assert(log.events[5] == 39);
+        std.debug.assert(log.events[6] == 41);
+        std.debug.assert(log.events[7] == 49);
+    } else {
+        std.debug.assert(log.events[4] == 31);
+        std.debug.assert(log.events[5] == 41);
+        std.debug.assert(log.events[6] == 39);
+        std.debug.assert(log.events[7] == 49);
+    }
+}
+
+fn testLoopReassignAndConditionalMove() void {
+    var log: Log = .{ .events = @splat(0), .len = 0 };
+    const lp: LogRef = unsafe blk: {
+        break :blk .{ .p = @ptrCast(&log) };
+    };
+
+    {
+        var x: unique Buf = Buf.init(1, lp);
+        var i: u32 = 2;
+        while (i <= 4) : (i += 1) {
+            if (i == 3) {
+                consumeBuf(move x);
+            }
+            x = Buf.init(i, lp);
+        }
+        std.debug.assert(x.id == 4);
+    }
+
+    // Created 1,2,3,4 (4 creates) and dropped 1,2,3,4 (4 drops) = 8 events total!
+    std.debug.assert(log.len == 8);
+    var creates: u32 = 0;
+    var drops: u32 = 0;
+    var k: usize = 0;
+    while (k < log.len) : (k += 1) {
+        if (log.events[k] % 10 == 1) creates += 1;
+        if (log.events[k] % 10 == 9) drops += 1;
+    }
+    std.debug.assert(creates == 4 and drops == 4);
+}
+
+fn testPartialMoveAndO4() void {
+    var log: Log = .{ .events = @splat(0), .len = 0 };
+    const lp: LogRef = unsafe blk: {
+        break :blk .{ .p = @ptrCast(&log) };
+    };
+
+    // O2: composite struct without deinit — move one field, replace whole struct
+    {
+        var p: Pair = .{ .a = Buf.init(1, lp), .b = Buf.init(2, lp) };
+        consumeBuf(move p.a);
+        p = .{ .a = Buf.init(3, lp), .b = Buf.init(4, lp) };
+        std.debug.assert(p.a.id == 3 and p.b.id == 4);
+    }
+    // 4 creates + 4 drops = 8 events
+    std.debug.assert(log.len == 8);
+
+    // O4: partially moved struct — assigning to a different still-live plain field is allowed
+    {
+        var m: Mixed = .{ .buf = Buf.init(5, lp), .count = 1 };
+        consumeBuf(move m.buf);
+        m.count = 42;
+        std.debug.assert(m.count == 42);
+    }
+    std.debug.assert(log.len == 10);
+}
+
+fn failOwnedDestructure(lp: LogRef) !void {
+    var a: unique Buf = Buf.init(1, lp);
+    var b: unique Buf = Buf.init(2, lp);
+    a, b = .{ try makeBufFallible(7, lp, false), try makeBufFallible(8, lp, true) };
+}
+
+fn testOptAndEuPayloadReassign(lp: LogRef) !void {
+    // §13: `opt = try opt.?.bumpFallible(...)` and `eu = try (try eu).bumpFallible(...)`
+    var opt: ?unique Buf = Buf.init(1, lp);
+    opt = try opt.?.bumpFallible(4, false);
+    std.debug.assert(opt.?.id == 5);
+
+    var eu: anyerror!unique Buf = Buf.init(2, lp);
+    eu = try (try eu).bumpFallible(6, false);
+    std.debug.assert((try eu).id == 8);
+}
+
+fn testMustConsumeSwapAndTry() void {
+    var log: Log = .{ .events = @splat(0), .len = 0 };
+    const lp: LogRef = unsafe blk: {
+        break :blk .{ .p = @ptrCast(&log) };
+    };
+
+    // O1: must_consume variable updated via move in RHS
+    var tok: unique MustTok = MustTok.open(1, lp);
+    tok = tok.step(); // logs 1, now id=2
+    tok = tok.step(); // logs 2, now id=3
+    tok.close(); // logs 300
+    std.debug.assert(log.len == 3 and log.events[0] == 1 and log.events[1] == 2 and log.events[2] == 300);
+
+    // Swap of owned vars + non-literal destructure + discard
+    log.len = 0;
+    {
+        var a: unique Buf = Buf.init(1, lp);
+        var b: unique Buf = Buf.init(2, lp);
+        a, b = .{ move b, move a };
+        std.debug.assert(a.id == 2 and b.id == 1);
+
+        a, b = makePair(3, 4, lp);
+        std.debug.assert(a.id == 3 and b.id == 4);
+
+        a, _ = makePair(5, 6, lp);
+        std.debug.assert(a.id == 5);
+    }
+    // 6 creates + 6 drops = 12 events
+    std.debug.assert(log.len == 12);
+
+    // A1: early try exit in destructure drops already-evaluated RHS temporary and preserves old vars
+    log.len = 0;
+    const r = failOwnedDestructure(lp);
+    std.debug.assert(r == error.Failed);
+    // Created 1, 2, 7; dropped 7 (on try unwind), 2, 1 => 6 events
+    std.debug.assert(log.len == 6);
+    std.debug.assert(log.events[3] == 79);
+
+    // T3: move opt in if capture allows reassigning opt
+    log.len = 0;
+    {
+        var opt: ?unique Buf = Buf.init(1, lp);
+        if (move opt) |v| {
+            opt = Buf.init(2, lp);
+            std.debug.assert(v.id == 1);
+            consumeBuf(move v);
+        } else {
+            opt = null;
+        }
+        std.debug.assert(opt != null);
+    }
+    std.debug.assert(log.len == 4);
+
+    // §13: opt = try opt.?.append(...) and eu = try (try eu).append(...)
+    log.len = 0;
+    testOptAndEuPayloadReassign(lp) catch unreachable;
+    // Created 1, 5, 2, 8 and dropped 1, 5, 2, 8 => 8 events
+    std.debug.assert(log.len == 8);
+
+    // P3: same-file struct with raw pointer allows safe field assignment
+    var byte: u8 = 7;
+    var sfr: SameFileRaw = unsafe blk: {
+        break :blk .{ .ptr = @ptrCast(&byte), .count = 1 };
+    };
+    sfr.count += 2;
+    std.debug.assert(sfr.count == 3);
+}
+
+pub fn main() void {
+    testReplaceOrderAndMove();
+    testMoveThenReassignAndDropFlags(true);
+    testMoveThenReassignAndDropFlags(false);
+    testLoopReassignAndConditionalMove();
+    testPartialMoveAndO4();
+    testMustConsumeSwapAndTry();
+    std.debug.writeStdout("local_var_owned_and_drops: ok\n");
+}

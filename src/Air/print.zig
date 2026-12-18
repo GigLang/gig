@@ -393,6 +393,7 @@ const Writer = struct {
                 try s.print(", scope={d}, ", .{extra.data.scope_id});
                 try w.writeOperand(s, inst, 0, extra.data.callee);
             },
+            .gig_var_init => try w.writeUnOp(s, inst),
         }
         try s.writeByte(')');
     }

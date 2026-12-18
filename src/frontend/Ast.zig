@@ -488,8 +488,8 @@ pub fn renderError(tree: Ast, parse_error: Error, w: *Writer) Writer.Error!void 
         .redundant_const_on_slice => {
             return w.writeAll("safe slices '[]T' are always immutable in Gig; write '[]T' instead of '[]const T'");
         },
-        .while_continue_expr_removed => {
-            return w.writeAll("'while (...) : (continue_expr)' is removed in Gig because there are no mutable variables; use tail recursion ('tail return')");
+        .global_var_removed_in_gig => {
+            return w.writeAll("container-level 'var' is not allowed in Gig; 'var' is only allowed for local variables inside function, 'test', and 'comptime' blocks");
         },
         .same_line_doc_comment => {
             return w.writeAll("same line documentation comment");
@@ -670,6 +670,23 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
         .greater_than,
         .less_or_equal,
         .greater_or_equal,
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shl_sat,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
         .assign,
         .merge_error_sets,
         .mul,
@@ -905,6 +922,23 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
         .greater_than,
         .less_or_equal,
         .greater_or_equal,
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shl_sat,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
         .assign,
         .merge_error_sets,
         .mul,
@@ -2910,7 +2944,7 @@ pub const Error = struct {
         expected_raw_pointer,
         c_pointer_removed_in_gig,
         redundant_const_on_slice,
-        while_continue_expr_removed,
+        global_var_removed_in_gig,
         same_line_doc_comment,
         unattached_doc_comment,
         test_doc_comment,
@@ -3137,6 +3171,40 @@ pub const Node = struct {
         less_or_equal,
         /// `lhs >= rhs`. The `main_token` field is the `>=` token.
         greater_or_equal,
+        /// `lhs *= rhs`. The `main_token` field is the `*=` token.
+        assign_mul,
+        /// `lhs /= rhs`. The `main_token` field is the `/=` token.
+        assign_div,
+        /// `lhs %= rhs`. The `main_token` field is the `%=` token.
+        assign_mod,
+        /// `lhs += rhs`. The `main_token` field is the `+=` token.
+        assign_add,
+        /// `lhs -= rhs`. The `main_token` field is the `-=` token.
+        assign_sub,
+        /// `lhs <<= rhs`. The `main_token` field is the `<<=` token.
+        assign_shl,
+        /// `lhs <<|= rhs`. The `main_token` field is the `<<|=` token.
+        assign_shl_sat,
+        /// `lhs >>= rhs`. The `main_token` field is the `>>=` token.
+        assign_shr,
+        /// `lhs &= rhs`. The `main_token` field is the `&=` token.
+        assign_bit_and,
+        /// `lhs ^= rhs`. The `main_token` field is the `^=` token.
+        assign_bit_xor,
+        /// `lhs |= rhs`. The `main_token` field is the `|=` token.
+        assign_bit_or,
+        /// `lhs *%= rhs`. The `main_token` field is the `*%=` token.
+        assign_mul_wrap,
+        /// `lhs +%= rhs`. The `main_token` field is the `+%=` token.
+        assign_add_wrap,
+        /// `lhs -%= rhs`. The `main_token` field is the `-%=` token.
+        assign_sub_wrap,
+        /// `lhs *|= rhs`. The `main_token` field is the `*|` token.
+        assign_mul_sat,
+        /// `lhs +|= rhs`. The `main_token` field is the `+|=` token.
+        assign_add_sat,
+        /// `lhs -|= rhs`. The `main_token` field is the `-|=` token.
+        assign_sub_sat,
         /// `lhs = rhs`. The `main_token` field is the `=` token.
         assign,
         /// `a, b, ... = rhs`.

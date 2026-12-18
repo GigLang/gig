@@ -2267,6 +2267,23 @@ pub const Inst = struct {
         /// Brackets the `gig_drop` markers generated for a `tail return` (between its last argument and the
         /// call). `small` is 1 for the start and 0 for the end; `operand` is `src_node: Ast.Node.Offset`.
         gig_tail_drops,
+        /// Marks the end of initialization of a local `var` slot (`UnNode`: `operand` = slot `alloc`).
+        gig_var_init,
+        /// Produces a safe `&T` reference to a local `var` slot (`UnNode`: `operand` = slot `alloc`).
+        /// Used for X2 so the checker treats it as a real loan rather than an exempt `const` binding pointer.
+        gig_var_ref,
+        /// Bounds-checks an index expression in a local `var` place path before RHS evaluation (`GigPlaceCheckIdx`).
+        /// Returns the coerced `usize` index.
+        gig_place_check_idx,
+        /// Returns the type of a local `var` place (`GigPlace`), enforcing P2 without evaluating indices.
+        gig_place_type,
+        /// Reads the current value of a local `var` place using pre-evaluated indices (`GigPlace`), for `op=`.
+        gig_place_read,
+        /// Commits a value to a local `var` place using pre-evaluated indices (`GigPlaceCommit`), enforcing P2-P4.
+        gig_place_commit,
+        /// Pointer cast chain containing `@ptrCast` on `&place` where `place` is rooted at a local `var` (U1).
+        /// `small` is `FullPtrCastFlags`; `operand` is payload index to `GigVarPtrCast`.
+        gig_var_ptr_cast,
 
         pub const InstData = struct {
             opcode: Extended,
@@ -3347,6 +3364,51 @@ pub const Inst = struct {
     pub const GigRegionBegin = struct {
         node: Ast.Node.Offset,
         name: NullTerminatedString,
+    };
+
+    /// One step in a local variable place path (`p.f` or `p[i]`), stored trailing in `extra`.
+    pub const GigPlaceStep = struct {
+        /// `field` (0): `payload` is `NullTerminatedString` index into `string_bytes`.
+        /// `elem`  (1): `payload` is `Gir.Inst.Ref` of the evaluated index (or `.none` for type-only walks).
+        kind: u32,
+        payload: u32,
+        node: Ast.Node.Offset,
+
+        pub const field: u32 = 0;
+        pub const elem: u32 = 1;
+    };
+
+    /// Trailing: `steps_len` `GigPlaceStep` structs.
+    pub const GigPlace = struct {
+        node: Ast.Node.Offset,
+        slot: Ref,
+        steps_len: u32,
+    };
+
+    /// Trailing: `steps_len` `GigPlaceStep` structs leading up to the indexed container.
+    pub const GigPlaceCheckIdx = struct {
+        node: Ast.Node.Offset,
+        slot: Ref,
+        index: Ref,
+        steps_len: u32,
+    };
+
+    /// Trailing: `steps_len` `GigPlaceStep` structs.
+    pub const GigPlaceCommit = struct {
+        node: Ast.Node.Offset,
+        slot: Ref,
+        value: Ref,
+        steps_len: u32,
+    };
+
+    /// Trailing: `steps_len` `GigPlaceStep` structs (`payload` is `.none` for `.elem`).
+    /// `extended.small` holds `FullPtrCastFlags`.
+    pub const GigVarPtrCast = struct {
+        node: Ast.Node.Offset,
+        dest_type: Ref,
+        operand: Ref,
+        slot: Ref,
+        steps_len: u32,
     };
 
     pub const ElemPtrImm = struct {
@@ -4551,6 +4613,13 @@ fn findTrackableInner(
                 .gig_undef,
                 .gig_drop,
                 .gig_tail_drops,
+                .gig_var_init,
+                .gig_var_ref,
+                .gig_place_check_idx,
+                .gig_place_type,
+                .gig_place_read,
+                .gig_place_commit,
+                .gig_var_ptr_cast,
                 => return,
 
                 .gig_unsafe_block => {

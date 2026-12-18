@@ -1,0 +1,79 @@
+// ALSO: release
+// ALSO: c-backend
+// EXPECT-STDOUT: local_var_unsafe_raw_door: ok
+const std = @import("std");
+
+const Box = struct {
+    x: u32,
+    y: u32,
+};
+
+const Own = struct {
+    v: u32,
+    pub fn deinit(self: unique Own) void {
+        // Must never be called on `undefined`
+        std.debug.assert(self.v == 42);
+    }
+};
+
+pub fn main() void {
+    // U1: @ptrCast(&var) to mutable raw pointer without @constCast
+    var words: [4]u32 = .{ 0, 0, 0, 0 };
+    unsafe {
+        const raw_bytes: [*]raw u8 = @ptrCast(&words);
+        raw_bytes[0] = 0x34;
+        raw_bytes[1] = 0x12;
+    }
+    std.debug.assert(words[0] != 0);
+
+    // U1: @ptrCast(&place) on struct field and array element, plus @alignCast(@ptrCast(...))
+    var box: Box = .{ .x = 1, .y = 2 };
+    unsafe {
+        const px: *raw u32 = @ptrCast(&box.x);
+        px.* = 100;
+    }
+    std.debug.assert(box.x == 100 and box.y == 2);
+
+    var bytes: [8]u8 align(4) = .{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    unsafe {
+        const p32: *raw u32 = @alignCast(@ptrCast(&bytes[0]));
+        p32.* = 0x01020304;
+    }
+    std.debug.assert(bytes[0] != 0 or bytes[3] != 0);
+
+    // V3: taking mutable raw pointer through @ptrCast(&v) counts as mutating `v`
+    var v: u32 = 0;
+    unsafe {
+        const pv: *raw u32 = @ptrCast(&v);
+        pv.* = 77;
+    }
+    std.debug.assert(v == 77);
+
+    // Writing through a mutable raw pointer / raw slice stored in a `var` inside `unsafe`
+    var raw_p: [*]raw u32 = unsafe blk: {
+        break :blk @ptrCast(&words);
+    };
+    unsafe {
+        raw_p[2] = 55;
+        raw_p[2] += 5;
+    }
+    std.debug.assert(words[2] == 60);
+
+    var raw_box: *raw Box = unsafe blk: {
+        break :blk @ptrCast(&box);
+    };
+    unsafe {
+        raw_box.y = 88;
+        raw_box.y += 12;
+    }
+    std.debug.assert(box.y == 100);
+
+    // `undefined` initializer in `unsafe` followed by assignment does not drop `undefined`
+    unsafe {
+        var o: unique Own = undefined;
+        o = .{ .v = 42 };
+        o.deinit();
+    }
+
+    std.debug.writeStdout("local_var_unsafe_raw_door: ok\n");
+}

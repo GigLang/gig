@@ -188,6 +188,10 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
                     }
                     return false;
                 },
+                .keyword_var => {
+                    _ = try astrl.expr(init_node, block, init_ri);
+                    return false;
+                },
                 else => unreachable,
             }
         },
@@ -204,6 +208,34 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
             const lhs, const rhs = tree.nodeData(node).node_and_node;
             _ = try astrl.expr(lhs, block, ResultInfo.none);
             _ = try astrl.expr(rhs, block, ResultInfo.typed_ptr);
+            return false;
+        },
+        .assign_shl_sat => {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            _ = try astrl.expr(lhs, block, ResultInfo.none);
+            _ = try astrl.expr(rhs, block, ResultInfo.none);
+            return false;
+        },
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
+        => {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            _ = try astrl.expr(lhs, block, ResultInfo.none);
+            _ = try astrl.expr(rhs, block, ResultInfo.type_only);
             return false;
         },
         .shl, .shr => {

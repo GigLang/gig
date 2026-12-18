@@ -61,6 +61,7 @@ fn verifyBody(self: *Verify, body: []const Air.Inst.Index) Error!void {
             .gig_drop,
             .gig_scope_begin,
             .gig_scope_end,
+            .gig_var_init,
             .gig_spawn,
             .gig_join,
             .ret_ptr,

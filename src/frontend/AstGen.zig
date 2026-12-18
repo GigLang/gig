@@ -471,6 +471,23 @@ fn lvalExpr(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Ins
         .asm_output => unreachable,
         .asm_input => unreachable,
 
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shl_sat,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
         .assign,
         .assign_destructure,
         .add,
@@ -665,6 +682,74 @@ fn expr(gz: *GenGir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
 
         .assign => {
             try assign(gz, scope, node);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_mul => {
+            try assignOp(gz, scope, node, .mul);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_div => {
+            try assignOp(gz, scope, node, .div);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_mod => {
+            try assignOp(gz, scope, node, .mod_rem);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_add => {
+            try assignOp(gz, scope, node, .add);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_sub => {
+            try assignOp(gz, scope, node, .sub);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_shl => {
+            try assignShift(gz, scope, node, .shl);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_shl_sat => {
+            try assignShiftSat(gz, scope, node);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_shr => {
+            try assignShift(gz, scope, node, .shr);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_bit_and => {
+            try assignOp(gz, scope, node, .bit_and);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_bit_xor => {
+            try assignOp(gz, scope, node, .xor);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_bit_or => {
+            try assignOp(gz, scope, node, .bit_or);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_mul_wrap => {
+            try assignOp(gz, scope, node, .mulwrap);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_add_wrap => {
+            try assignOp(gz, scope, node, .addwrap);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_sub_wrap => {
+            try assignOp(gz, scope, node, .subwrap);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_mul_sat => {
+            try assignOp(gz, scope, node, .mul_sat);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_add_sat => {
+            try assignOp(gz, scope, node, .add_sat);
+            return rvalue(gz, ri, .void_value, node);
+        },
+        .assign_sub_sat => {
+            try assignOp(gz, scope, node, .sub_sat);
             return rvalue(gz, ri, .void_value, node);
         },
 
@@ -3010,7 +3095,24 @@ fn blockExprStmts(gz: *GenGir, parent_scope: *Scope, statements: []const Ast.Nod
                 .@"defer"    => scope = try deferStmt(gz, scope, statement, block_arena_allocator, .defer_normal),
                 .@"errdefer" => scope = try deferStmt(gz, scope, statement, block_arena_allocator, .defer_error),
 
-                .assign => try assign(gz, scope, statement),
+                .assign          => try assign(gz, scope, statement),
+                .assign_mul      => try assignOp(gz, scope, statement, .mul),
+                .assign_div      => try assignOp(gz, scope, statement, .div),
+                .assign_mod      => try assignOp(gz, scope, statement, .mod_rem),
+                .assign_add      => try assignOp(gz, scope, statement, .add),
+                .assign_sub      => try assignOp(gz, scope, statement, .sub),
+                .assign_shl      => try assignShift(gz, scope, statement, .shl),
+                .assign_shl_sat  => try assignShiftSat(gz, scope, statement),
+                .assign_shr      => try assignShift(gz, scope, statement, .shr),
+                .assign_bit_and  => try assignOp(gz, scope, statement, .bit_and),
+                .assign_bit_xor  => try assignOp(gz, scope, statement, .xor),
+                .assign_bit_or   => try assignOp(gz, scope, statement, .bit_or),
+                .assign_mul_wrap => try assignOp(gz, scope, statement, .mulwrap),
+                .assign_add_wrap => try assignOp(gz, scope, statement, .addwrap),
+                .assign_sub_wrap => try assignOp(gz, scope, statement, .subwrap),
+                .assign_mul_sat  => try assignOp(gz, scope, statement, .mul_sat),
+                .assign_add_sat  => try assignOp(gz, scope, statement, .add_sat),
+                .assign_sub_sat  => try assignOp(gz, scope, statement, .sub_sat),
 
                 .grouped_expression => {
                     inner_node = tree.nodeData(inner_node).node_and_token[0];
@@ -3669,6 +3771,84 @@ fn varDecl(
             if (gz.is_comptime or !bindingMayOwnValue(tree, var_decl.ast.type_node, init_node)) return &sub_scope.base;
             return emitGigDropDefer(gz, &sub_scope.base, block_arena, const_ptr, true, node);
         },
+        .keyword_var => {
+            const is_comptime = gz.is_comptime or var_decl.comptime_token != null;
+            if (var_decl.comptime_token) |comptime_token| {
+                if (gz.is_comptime) {
+                    try astgen.appendErrorTok(comptime_token, "redundant comptime keyword in already comptime scope", .{});
+                }
+            }
+
+            const init_rl: ResultInfo.Loc = if (type_inst != .none) init_rl: {
+                if (align_inst == .none) {
+                    const tag: Gir.Inst.Tag = if (is_comptime) .alloc_comptime_mut else .alloc_mut;
+                    break :init_rl .{ .ptr = .{ .inst = try gz.addUnNode(tag, type_inst, node) } };
+                } else {
+                    break :init_rl .{ .ptr = .{ .inst = try gz.addAllocExtended(.{
+                        .node = node,
+                        .type_inst = type_inst,
+                        .align_inst = align_inst,
+                        .is_const = false,
+                        .is_comptime = is_comptime,
+                    }) } };
+                }
+            } else init_rl: {
+                if (align_inst == .none) {
+                    const tag: Gir.Inst.Tag = if (is_comptime)
+                        .alloc_inferred_comptime_mut
+                    else
+                        .alloc_inferred_mut;
+                    break :init_rl .{ .inferred_ptr = try gz.addNode(tag, node) };
+                } else {
+                    break :init_rl .{ .inferred_ptr = try gz.addAllocExtended(.{
+                        .node = node,
+                        .type_inst = .none,
+                        .align_inst = align_inst,
+                        .is_const = false,
+                        .is_comptime = is_comptime,
+                    }) };
+                }
+            };
+            const var_ptr: Gir.Inst.Ref, const resolve_inferred: bool = switch (init_rl) {
+                .ptr => |ptr| .{ ptr.inst, false },
+                .inferred_ptr => |inst| .{ inst, true },
+                else => unreachable,
+            };
+            const init_result_info: ResultInfo = .{ .rl = init_rl, .ctx = .none };
+
+            const init_inst: Gir.Inst.Ref = try nameStratExpr(gz, scope, init_result_info, init_node, .dbg_var) orelse
+                try reachableExprComptime(gz, scope, init_result_info, init_node, node, if (var_decl.comptime_token != null and !gz.is_comptime) .comptime_keyword else null);
+
+            if (nodeMayAppendToErrorTrace(tree, init_node))
+                _ = try gz.addSaveErrRetIndex(.{ .if_of_error_type = init_inst });
+
+            const final_ptr = if (resolve_inferred)
+                try gz.addUnNode(.resolve_inferred_alloc, var_ptr, node)
+            else
+                var_ptr;
+
+            if (!is_comptime) {
+                _ = try gz.addExtendedPayload(.gig_var_init, Gir.Inst.UnNode{
+                    .node = gz.nodeIndexToRelative(node),
+                    .operand = final_ptr,
+                });
+            }
+
+            try gz.addDbgVar(.dbg_var_ptr, ident_name, final_ptr);
+
+            const sub_scope = try block_arena.create(Scope.LocalPtr);
+            sub_scope.* = .{
+                .parent = scope,
+                .gen_gir = gz,
+                .name = ident_name,
+                .ptr = final_ptr,
+                .token_src = name_token,
+                .maybe_comptime = is_comptime,
+                .id_cat = .@"local variable",
+            };
+            if (is_comptime) return &sub_scope.base;
+            return emitGigDropDefer(gz, &sub_scope.base, block_arena, final_ptr, true, node);
+        },
         else => unreachable,
     }
 }
@@ -3692,6 +3872,256 @@ fn isCallTemporary(tree: *const Ast, node: Ast.Node.Index) bool {
         .@"try" => isCallTemporary(tree, tree.nodeData(node).node),
         else => false,
     };
+}
+
+const AstPlaceStep = union(enum) {
+    field: struct {
+        name: Gir.NullTerminatedString,
+        node: Ast.Node.Index,
+    },
+    elem: struct {
+        idx_node: Ast.Node.Index,
+        node: Ast.Node.Index,
+    },
+};
+
+const VarPlace = struct {
+    local_ptr: *Scope.LocalPtr,
+    root_node: Ast.Node.Index,
+    ident_token: Ast.TokenIndex,
+    num_namespaces_out: u32,
+    capturing_namespace: ?*Scope.Namespace,
+    steps: []const AstPlaceStep,
+};
+
+const PreparedVarPlace = struct {
+    slot: Gir.Inst.Ref,
+    place_ty: Gir.Inst.Ref,
+    gir_steps: []const Gir.Inst.GigPlaceStep,
+    is_comptime: bool,
+};
+
+fn addGigPlaceInst(
+    gz: *GenGir,
+    opcode: Gir.Inst.Extended,
+    small: u16,
+    header: anytype,
+    steps: []const Gir.Inst.GigPlaceStep,
+) Allocator.Error!Gir.Inst.Ref {
+    const astgen = gz.astgen;
+    const header_len = @typeInfo(@TypeOf(header)).@"struct".field_names.len;
+    const step_len = @typeInfo(Gir.Inst.GigPlaceStep).@"struct".field_names.len;
+    try astgen.extra.ensureUnusedCapacity(astgen.gpa, header_len + steps.len * step_len);
+    const payload_index = astgen.addExtraAssumeCapacity(header);
+    for (steps) |s| {
+        _ = astgen.addExtraAssumeCapacity(s);
+    }
+    return gz.add(.{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = opcode,
+            .small = small,
+            .operand = payload_index,
+        } },
+    });
+}
+
+/// Checks whether `raw_node` is a place syntax rooted at a local `var` (`x`, `p.f`, `p[i]`,
+/// arbitrarily nested, ignoring grouping parentheses). Returns `null` if the root is not a
+/// local `var` or if an unsupported projection (such as `.*` or `.?`) appears in the chain.
+fn findVarPlace(gz: *GenGir, scope: *Scope, raw_node: Ast.Node.Index) InnerError!?VarPlace {
+    const astgen = gz.astgen;
+    const tree = astgen.tree;
+
+    var steps_rev: std.ArrayList(AstPlaceStep) = .empty;
+    defer steps_rev.deinit(astgen.gpa);
+
+    var cur = raw_node;
+    while (true) {
+        switch (tree.nodeTag(cur)) {
+            .grouped_expression => {
+                cur = tree.nodeData(cur).node_and_token[0];
+            },
+            .field_access => {
+                const lhs, const field_tok = tree.nodeData(cur).node_and_token;
+                const field_name = try astgen.identAsString(field_tok);
+                try steps_rev.append(astgen.gpa, .{ .field = .{
+                    .name = field_name,
+                    .node = cur,
+                } });
+                cur = lhs;
+            },
+            .array_access => {
+                const lhs, const idx_node = tree.nodeData(cur).node_and_node;
+                try steps_rev.append(astgen.gpa, .{ .elem = .{
+                    .idx_node = idx_node,
+                    .node = cur,
+                } });
+                cur = lhs;
+            },
+            .identifier => break,
+            else => return null,
+        }
+    }
+
+    const ident_token = tree.nodeMainToken(cur);
+    const raw_name = tree.tokenSlice(ident_token);
+    if (mem.eql(u8, raw_name, "_")) return null;
+    if (primitive_instrs.get(raw_name) != null) return null;
+
+    const name_str_index = try astgen.identAsString(ident_token);
+    var num_namespaces_out: u32 = 0;
+    var capturing_namespace: ?*Scope.Namespace = null;
+
+    find_scope: switch (scope.unwrap()) {
+        .local_val => |local_val| {
+            if (local_val.name == name_str_index) return null;
+            continue :find_scope local_val.parent.unwrap();
+        },
+        .local_ptr => |local_ptr| {
+            if (local_ptr.name == name_str_index) {
+                if (local_ptr.id_cat != .@"local variable") return null;
+                const steps = try astgen.arena.alloc(AstPlaceStep, steps_rev.items.len);
+                for (steps_rev.items, 0..) |step, idx| {
+                    steps[steps_rev.items.len - 1 - idx] = step;
+                }
+                return .{
+                    .local_ptr = local_ptr,
+                    .root_node = cur,
+                    .ident_token = ident_token,
+                    .num_namespaces_out = num_namespaces_out,
+                    .capturing_namespace = capturing_namespace,
+                    .steps = steps,
+                };
+            }
+            continue :find_scope local_ptr.parent.unwrap();
+        },
+        .gen_gir => |gen_gir| continue :find_scope gen_gir.parent.unwrap(),
+        .defer_normal, .defer_error => |defer_scope| continue :find_scope defer_scope.parent.unwrap(),
+        .namespace => |ns| {
+            num_namespaces_out += 1;
+            capturing_namespace = ns;
+            continue :find_scope ns.parent.unwrap();
+        },
+        .top => return null,
+    }
+}
+
+fn varPlaceSlot(gz: *GenGir, vp: VarPlace) InnerError!Gir.Inst.Ref {
+    const astgen = gz.astgen;
+    vp.local_ptr.used = .fromToken(vp.ident_token);
+    vp.local_ptr.used_as_lvalue = true;
+    if (!vp.local_ptr.maybe_comptime and !gz.is_typeof) {
+        if (vp.num_namespaces_out != 0) {
+            const ident_name = try astgen.identifierTokenString(vp.ident_token);
+            return astgen.failNodeNotes(vp.root_node, "mutable '{s}' not accessible from here", .{ident_name}, &.{
+                try astgen.errNoteTok(vp.local_ptr.token_src, "declared mutable here", .{}),
+                try astgen.errNoteNode(vp.capturing_namespace.?.node, "crosses namespace boundary here", .{}),
+            });
+        }
+    }
+    if (vp.num_namespaces_out != 0) {
+        return tunnelThroughClosure(
+            gz,
+            vp.root_node,
+            vp.num_namespaces_out,
+            .{ .ref = vp.local_ptr.ptr },
+            .{ .token = vp.local_ptr.token_src },
+            vp.local_ptr.name,
+        );
+    }
+    return vp.local_ptr.ptr;
+}
+
+/// Step 1 of A1: evaluate every index expression in `vp` left to right, each once,
+/// bounds-checking it before RHS evaluation, and compute the place's type.
+fn prepareVarPlace(
+    gz: *GenGir,
+    scope: *Scope,
+    vp: VarPlace,
+    assign_node: Ast.Node.Index,
+) InnerError!PreparedVarPlace {
+    const astgen = gz.astgen;
+    const slot = try varPlaceSlot(gz, vp);
+    const gir_steps = try astgen.arena.alloc(Gir.Inst.GigPlaceStep, vp.steps.len);
+
+    for (vp.steps, 0..) |step, i| {
+        switch (step) {
+            .field => |f| {
+                gir_steps[i] = .{
+                    .kind = Gir.Inst.GigPlaceStep.field,
+                    .payload = @backingInt(f.name),
+                    .node = gz.nodeIndexToRelative(f.node),
+                };
+            },
+            .elem => |e| {
+                const raw_idx = try expr(gz, scope, .{ .rl = .{ .coerced_ty = .usize_type } }, e.idx_node);
+                const checked_idx = try addGigPlaceInst(gz, .gig_place_check_idx, 0, Gir.Inst.GigPlaceCheckIdx{
+                    .node = gz.nodeIndexToRelative(e.node),
+                    .slot = slot,
+                    .index = raw_idx,
+                    .steps_len = @intCast(i),
+                }, gir_steps[0..i]);
+                gir_steps[i] = .{
+                    .kind = Gir.Inst.GigPlaceStep.elem,
+                    .payload = @backingInt(checked_idx),
+                    .node = gz.nodeIndexToRelative(e.node),
+                };
+            },
+        }
+    }
+
+    const place_ty = try addGigPlaceInst(gz, .gig_place_type, 0, Gir.Inst.GigPlace{
+        .node = gz.nodeIndexToRelative(assign_node),
+        .slot = slot,
+        .steps_len = @intCast(gir_steps.len),
+    }, gir_steps);
+
+    return .{
+        .slot = slot,
+        .place_ty = place_ty,
+        .gir_steps = gir_steps,
+        .is_comptime = gz.is_comptime or vp.local_ptr.maybe_comptime,
+    };
+}
+
+/// Step 3 of A1: for a whole runtime variable, drop its previous value (O1) right before
+/// committing `value` to `prep`.
+fn commitVarPlace(
+    gz: *GenGir,
+    prep: PreparedVarPlace,
+    value: Gir.Inst.Ref,
+    assign_node: Ast.Node.Index,
+) InnerError!void {
+    if (prep.gir_steps.len == 0 and !prep.is_comptime) {
+        _ = try gz.addExtendedPayloadSmall(.gig_drop, 1, Gir.Inst.UnNode{
+            .node = gz.nodeIndexToRelative(assign_node),
+            .operand = prep.slot,
+        });
+    }
+    _ = try addGigPlaceInst(gz, .gig_place_commit, 0, Gir.Inst.GigPlaceCommit{
+        .node = gz.nodeIndexToRelative(assign_node),
+        .slot = prep.slot,
+        .value = value,
+        .steps_len = @intCast(prep.gir_steps.len),
+    }, prep.gir_steps);
+}
+
+/// Gives clear Gig diagnostics for non-place assignment targets rooted at a local `var`,
+/// such as `opt.? = v`.
+fn checkInvalidNonVarLval(gz: *GenGir, scope: *Scope, raw_lhs: Ast.Node.Index) InnerError!void {
+    const astgen = gz.astgen;
+    const tree = astgen.tree;
+    var cur = raw_lhs;
+    while (tree.nodeTag(cur) == .grouped_expression) {
+        cur = tree.nodeData(cur).node_and_token[0];
+    }
+    if (tree.nodeTag(cur) == .unwrap_optional) {
+        const inner = tree.nodeData(cur).node_and_token[0];
+        if (try findVarPlace(gz, scope, inner) != null) {
+            return astgen.failNode(cur, "cannot assign to optional payload '.?'; assign the whole optional variable instead", .{});
+        }
+    }
 }
 
 fn assign(gz: *GenGir, scope: *Scope, infix_node: Ast.Node.Index) InnerError!void {
@@ -3718,11 +4148,175 @@ fn assign(gz: *GenGir, scope: *Scope, infix_node: Ast.Node.Index) InnerError!voi
             return;
         }
     }
+    if (try findVarPlace(gz, scope, lhs)) |vp| {
+        const prep = try prepareVarPlace(gz, scope, vp, infix_node);
+        // Step 2 of A1: evaluate RHS to a value with the place's type as result type,
+        // NEVER writing directly into the variable's slot during RHS evaluation.
+        const value = try expr(gz, scope, .{ .rl = .{ .ty = prep.place_ty }, .ctx = .assignment }, rhs);
+        try commitVarPlace(gz, prep, value, infix_node);
+        return;
+    }
+    try checkInvalidNonVarLval(gz, scope, lhs);
     const lvalue = try lvalExpr(gz, scope, lhs);
     _ = try expr(gz, scope, .{ .rl = .{ .ptr = .{
         .inst = lvalue,
         .src_node = infix_node,
     } } }, rhs);
+}
+
+const DestructureTarget = union(enum) {
+    discard,
+    var_place: PreparedVarPlace,
+    decl_typed: Gir.Inst.Ref,
+    decl_inferred: Gir.Inst.Ref,
+    other_lval: struct {
+        ptr: Gir.Inst.Ref,
+        src_node: Ast.Node.Index,
+    },
+};
+
+fn isDirectTupleLiteral(tree: *const Ast, node: Ast.Node.Index) bool {
+    return switch (tree.nodeTag(node)) {
+        .array_init_dot,
+        .array_init_dot_comma,
+        .array_init_dot_two,
+        .array_init_dot_two_comma,
+        => true,
+        else => false,
+    };
+}
+
+/// Evaluates `value_expr` and commits left-to-right to `targets` under A1 order.
+fn evalAndCommitDestructureTargets(
+    inner_gz: *GenGir,
+    scope: *Scope,
+    node: Ast.Node.Index,
+    value_expr: Ast.Node.Index,
+    targets: []const DestructureTarget,
+) InnerError!void {
+    const astgen = inner_gz.astgen;
+    const tree = astgen.tree;
+    const vals = try astgen.arena.alloc(Gir.Inst.Ref, targets.len);
+
+    if (isDirectTupleLiteral(tree, value_expr)) {
+        var buf: [2]Ast.Node.Index = undefined;
+        const full_arr = tree.fullArrayInit(&buf, value_expr).?;
+        const elem_nodes = full_arr.ast.elements;
+        if (elem_nodes.len != targets.len) {
+            return astgen.failNode(node, "destructure length mismatch: expected {d} elements, found {d}", .{
+                targets.len,
+                elem_nodes.len,
+            });
+        }
+        var eval_scope = scope;
+        for (targets, elem_nodes, 0..) |target, elem_node, i| {
+            switch (target) {
+                .discard => {
+                    if (!inner_gz.is_comptime and isCallTemporary(tree, elem_node)) {
+                        const value = try expr(inner_gz, eval_scope, .{ .rl = .none, .ctx = .assignment }, elem_node);
+                        _ = try inner_gz.addExtendedPayloadSmall(.gig_drop, 0, Gir.Inst.UnNode{
+                            .node = inner_gz.nodeIndexToRelative(elem_node),
+                            .operand = value,
+                        });
+                    } else {
+                        _ = try expr(inner_gz, eval_scope, .{ .rl = .discard, .ctx = .assignment }, elem_node);
+                    }
+                    vals[i] = .none;
+                },
+                .var_place => |prep| {
+                    const val = try expr(inner_gz, eval_scope, .{ .rl = .{ .ty = prep.place_ty }, .ctx = .assignment }, elem_node);
+                    vals[i] = val;
+                    if (!inner_gz.is_comptime and !prep.is_comptime) {
+                        eval_scope = try emitGigDropDefer(inner_gz, eval_scope, astgen.arena, val, false, elem_node);
+                    }
+                },
+                .decl_typed => |ptr| {
+                    const ptr_ty = try inner_gz.addUnNode(.typeof, ptr, elem_node);
+                    const elem_ty = try inner_gz.addUnNode(.elem_type, ptr_ty, elem_node);
+                    const val = try expr(inner_gz, eval_scope, .{ .rl = .{ .ty = elem_ty } }, elem_node);
+                    vals[i] = val;
+                    if (!inner_gz.is_comptime) {
+                        eval_scope = try emitGigDropDefer(inner_gz, eval_scope, astgen.arena, val, false, elem_node);
+                    }
+                },
+                .decl_inferred => {
+                    const val = try expr(inner_gz, eval_scope, .{ .rl = .none }, elem_node);
+                    vals[i] = val;
+                    if (!inner_gz.is_comptime) {
+                        eval_scope = try emitGigDropDefer(inner_gz, eval_scope, astgen.arena, val, false, elem_node);
+                    }
+                },
+                .other_lval => |ol| {
+                    const ptr_ty = try inner_gz.addUnNode(.typeof, ol.ptr, elem_node);
+                    const elem_ty = try inner_gz.addUnNode(.elem_type, ptr_ty, elem_node);
+                    const val = try expr(inner_gz, eval_scope, .{ .rl = .{ .ty = elem_ty }, .ctx = .assignment }, elem_node);
+                    vals[i] = val;
+                    if (!inner_gz.is_comptime) {
+                        eval_scope = try emitGigDropDefer(inner_gz, eval_scope, astgen.arena, val, false, elem_node);
+                    }
+                },
+            }
+        }
+    } else {
+        const rhs_val = try reachableExpr(inner_gz, scope, .{ .rl = .none }, value_expr, node);
+        _ = try inner_gz.addPlNode(.validate_destructure, value_expr, Gir.Inst.ValidateDestructure{
+            .operand = rhs_val,
+            .destructure_node = inner_gz.nodeIndexToRelative(node),
+            .expect_len = @intCast(targets.len),
+        });
+        for (targets, 0..) |target, i| {
+            if (target == .discard) {
+                if (!inner_gz.is_comptime and isCallTemporary(tree, value_expr)) {
+                    const discarded_val = try inner_gz.add(.{
+                        .tag = .elem_val_imm,
+                        .data = .{ .elem_val_imm = .{
+                            .operand = rhs_val,
+                            .idx = @intCast(i),
+                        } },
+                    });
+                    _ = try inner_gz.addExtendedPayloadSmall(.gig_drop, 0, Gir.Inst.UnNode{
+                        .node = inner_gz.nodeIndexToRelative(value_expr),
+                        .operand = discarded_val,
+                    });
+                }
+                vals[i] = .none;
+            } else {
+                vals[i] = try inner_gz.add(.{
+                    .tag = .elem_val_imm,
+                    .data = .{ .elem_val_imm = .{
+                        .operand = rhs_val,
+                        .idx = @intCast(i),
+                    } },
+                });
+            }
+        }
+    }
+
+    // Step 3 of A1: commit left to right.
+    for (targets, vals) |target, val| {
+        switch (target) {
+            .discard => {},
+            .var_place => |prep| try commitVarPlace(inner_gz, prep, val, node),
+            .decl_typed => |ptr| {
+                _ = try inner_gz.addPlNode(.store_node, node, Gir.Inst.Bin{
+                    .lhs = ptr,
+                    .rhs = val,
+                });
+            },
+            .decl_inferred => |ptr| {
+                _ = try inner_gz.addPlNode(.store_to_inferred_ptr, node, Gir.Inst.Bin{
+                    .lhs = ptr,
+                    .rhs = val,
+                });
+            },
+            .other_lval => |ol| {
+                _ = try inner_gz.addPlNode(.store_node, ol.src_node, Gir.Inst.Bin{
+                    .lhs = ol.ptr,
+                    .rhs = val,
+                });
+            },
+        }
+    }
 }
 
 /// Handles destructure assignments where no LHS is a `const` or `var` decl.
@@ -3745,28 +4339,58 @@ fn assignDestructure(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerErro
     } else gz;
     defer if (full.comptime_token) |_| inner_gz.unstack();
 
-    const rl_components = try astgen.arena.alloc(ResultInfo.Loc.DestructureComponent, full.ast.variables.len);
-    for (rl_components, full.ast.variables) |*variable_rl, variable_node| {
-        if (tree.nodeTag(variable_node) == .identifier) {
-            // This intentionally does not support `@"_"` syntax.
-            const ident_name = tree.tokenSlice(tree.nodeMainToken(variable_node));
-            if (mem.eql(u8, ident_name, "_")) {
-                variable_rl.* = .discard;
-                continue;
-            }
+    var any_var_place = false;
+    const var_places = try astgen.arena.alloc(?VarPlace, full.ast.variables.len);
+    for (var_places, full.ast.variables) |*vp_slot, variable_node| {
+        if (tree.nodeTag(variable_node) == .identifier and mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(variable_node)), "_")) {
+            vp_slot.* = null;
+            continue;
         }
-        variable_rl.* = .{ .typed_ptr = .{
-            .inst = try lvalExpr(inner_gz, scope, variable_node),
-            .src_node = variable_node,
-        } };
+        vp_slot.* = try findVarPlace(inner_gz, scope, variable_node);
+        if (vp_slot.* != null) any_var_place = true;
     }
 
-    const ri: ResultInfo = .{ .rl = .{ .destructure = .{
-        .src_node = node,
-        .components = rl_components,
-    } } };
+    if (any_var_place) {
+        const targets = try astgen.arena.alloc(DestructureTarget, full.ast.variables.len);
+        for (targets, var_places, full.ast.variables) |*target, maybe_vp, variable_node| {
+            if (tree.nodeTag(variable_node) == .identifier and mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(variable_node)), "_")) {
+                target.* = .discard;
+            } else if (maybe_vp) |vp| {
+                target.* = .{ .var_place = try prepareVarPlace(inner_gz, scope, vp, node) };
+            } else {
+                try checkInvalidNonVarLval(inner_gz, scope, variable_node);
+                target.* = .{ .other_lval = .{
+                    .ptr = try lvalExpr(inner_gz, scope, variable_node),
+                    .src_node = variable_node,
+                } };
+            }
+        }
+        try evalAndCommitDestructureTargets(inner_gz, scope, node, full.ast.value_expr, targets);
+    } else {
+        const rl_components = try astgen.arena.alloc(ResultInfo.Loc.DestructureComponent, full.ast.variables.len);
+        for (rl_components, full.ast.variables) |*variable_rl, variable_node| {
+            if (tree.nodeTag(variable_node) == .identifier) {
+                // This intentionally does not support `@"_"` syntax.
+                const ident_name = tree.tokenSlice(tree.nodeMainToken(variable_node));
+                if (mem.eql(u8, ident_name, "_")) {
+                    variable_rl.* = .discard;
+                    continue;
+                }
+            }
+            try checkInvalidNonVarLval(inner_gz, scope, variable_node);
+            variable_rl.* = .{ .typed_ptr = .{
+                .inst = try lvalExpr(inner_gz, scope, variable_node),
+                .src_node = variable_node,
+            } };
+        }
 
-    _ = try expr(inner_gz, scope, ri, full.ast.value_expr);
+        const ri: ResultInfo = .{ .rl = .{ .destructure = .{
+            .src_node = node,
+            .components = rl_components,
+        } } };
+
+        _ = try expr(inner_gz, scope, ri, full.ast.value_expr);
+    }
 
     if (full.comptime_token) |_| {
         const comptime_block_inst = try gz.makeBlockInst(.block_comptime, node);
@@ -3837,6 +4461,7 @@ fn assignDestructureMaybeDecls(
 
                 const is_const = switch (tree.tokenTag(full_var_decl.ast.mut_token)) {
                     .keyword_const => true,
+                    .keyword_var => false,
                     else => unreachable,
                 };
                 if (!is_const) any_non_const_variables = true;
@@ -3919,26 +4544,70 @@ fn assignDestructureMaybeDecls(
     } else gz;
     defer if (full.comptime_token) |_| inner_gz.unstack();
 
+    var any_var_place = false;
+    const var_places = try block_arena.alloc(?VarPlace, full.ast.variables.len);
+    @memset(var_places, null);
     if (any_lvalue_expr) {
-        // At least one variable was an lvalue expr. Iterate again in order to
-        // evaluate the lvalues from within the possible block_comptime.
-        astgen.restoreSourceCursor(saved_cursor);
-        for (rl_components, full.ast.variables) |*variable_rl, variable_node| {
-            if (variable_rl.* != .typed_ptr) continue;
+        for (var_places, rl_components, full.ast.variables) |*vp_slot, variable_rl, variable_node| {
+            if (variable_rl != .typed_ptr) continue;
             switch (tree.nodeTag(variable_node)) {
                 .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => continue,
                 else => {},
             }
-            variable_rl.typed_ptr.inst = try lvalExpr(inner_gz, scope, variable_node);
+            vp_slot.* = try findVarPlace(inner_gz, scope, variable_node);
+            if (vp_slot.* != null) any_var_place = true;
         }
     }
 
-    // We can't give a reasonable anon name strategy for destructured inits, so
-    // leave it at its default of `.anon`.
-    _ = try reachableExpr(inner_gz, scope, .{ .rl = .{ .destructure = .{
-        .src_node = node,
-        .components = rl_components,
-    } } }, full.ast.value_expr, node);
+    if (any_var_place) {
+        astgen.restoreSourceCursor(saved_cursor);
+        const targets = try block_arena.alloc(DestructureTarget, full.ast.variables.len);
+        for (targets, var_places, rl_components, full.ast.variables) |*target, maybe_vp, variable_rl, variable_node| {
+            switch (variable_rl) {
+                .discard => target.* = .discard,
+                .inferred_ptr => |ptr| target.* = .{ .decl_inferred = ptr },
+                .typed_ptr => |tp| switch (tree.nodeTag(variable_node)) {
+                    .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => {
+                        target.* = .{ .decl_typed = tp.inst };
+                    },
+                    else => {
+                        if (maybe_vp) |vp| {
+                            target.* = .{ .var_place = try prepareVarPlace(inner_gz, scope, vp, node) };
+                        } else {
+                            try checkInvalidNonVarLval(inner_gz, scope, variable_node);
+                            target.* = .{ .other_lval = .{
+                                .ptr = try lvalExpr(inner_gz, scope, variable_node),
+                                .src_node = variable_node,
+                            } };
+                        }
+                    },
+                },
+            }
+        }
+        try evalAndCommitDestructureTargets(inner_gz, scope, node, full.ast.value_expr, targets);
+    } else {
+        if (any_lvalue_expr) {
+            // At least one variable was an lvalue expr. Iterate again in order to
+            // evaluate the lvalues from within the possible block_comptime.
+            astgen.restoreSourceCursor(saved_cursor);
+            for (rl_components, full.ast.variables) |*variable_rl, variable_node| {
+                if (variable_rl.* != .typed_ptr) continue;
+                switch (tree.nodeTag(variable_node)) {
+                    .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => continue,
+                    else => {},
+                }
+                try checkInvalidNonVarLval(inner_gz, scope, variable_node);
+                variable_rl.typed_ptr.inst = try lvalExpr(inner_gz, scope, variable_node);
+            }
+        }
+
+        // We can't give a reasonable anon name strategy for destructured inits, so
+        // leave it at its default of `.anon`.
+        _ = try reachableExpr(inner_gz, scope, .{ .rl = .{ .destructure = .{
+            .src_node = node,
+            .components = rl_components,
+        } } }, full.ast.value_expr, node);
+    }
 
     if (full.comptime_token) |_| {
         // Finish the block_comptime. Inferred alloc resolution etc will occur
@@ -3966,6 +4635,7 @@ fn assignDestructureMaybeDecls(
         };
         const is_const = switch (tree.tokenTag(full_var_decl.ast.mut_token)) {
             .keyword_const => true,
+            .keyword_var => false,
             else => unreachable,
         };
 
@@ -3976,6 +4646,13 @@ fn assignDestructureMaybeDecls(
             try gz.addUnNode(.make_ptr_const, raw_ptr, node)
         else
             raw_ptr;
+
+        if (!is_const and !gz.is_comptime and !is_comptime) {
+            _ = try gz.addExtendedPayload(.gig_var_init, Gir.Inst.UnNode{
+                .node = gz.nodeIndexToRelative(variable_node),
+                .operand = final_ptr,
+            });
+        }
 
         const name_token = full_var_decl.ast.mut_token + 1;
         const ident_name_raw = tree.tokenSlice(name_token);
@@ -4019,13 +4696,27 @@ fn assignOp(
     const tree = astgen.tree;
 
     const lhs_node, const rhs_node = tree.nodeData(infix_node).node_and_node;
-    const lhs_ptr = try lvalExpr(gz, scope, lhs_node);
+    const maybe_prep: ?PreparedVarPlace = if (try findVarPlace(gz, scope, lhs_node)) |vp|
+        try prepareVarPlace(gz, scope, vp, infix_node)
+    else
+        null;
+    const lhs_ptr: Gir.Inst.Ref = if (maybe_prep == null) blk: {
+        try checkInvalidNonVarLval(gz, scope, lhs_node);
+        break :blk try lvalExpr(gz, scope, lhs_node);
+    } else .none;
 
     const cursor = switch (op_inst_tag) {
         .add, .sub, .mul, .div, .mod_rem => maybeAdvanceSourceCursorToMainToken(gz, infix_node),
         else => undefined,
     };
-    const lhs = try gz.addUnNode(.load, lhs_ptr, infix_node);
+    const lhs = if (maybe_prep) |prep|
+        try addGigPlaceInst(gz, .gig_place_read, 0, Gir.Inst.GigPlace{
+            .node = gz.nodeIndexToRelative(infix_node),
+            .slot = prep.slot,
+            .steps_len = @intCast(prep.gir_steps.len),
+        }, prep.gir_steps)
+    else
+        try gz.addUnNode(.load, lhs_ptr, infix_node);
 
     const rhs_res_ty = switch (op_inst_tag) {
         .add,
@@ -4057,10 +4748,14 @@ fn assignOp(
         .lhs = lhs,
         .rhs = rhs,
     });
-    _ = try gz.addPlNode(.store_node, infix_node, Gir.Inst.Bin{
-        .lhs = lhs_ptr,
-        .rhs = result,
-    });
+    if (maybe_prep) |prep| {
+        try commitVarPlace(gz, prep, result, infix_node);
+    } else {
+        _ = try gz.addPlNode(.store_node, infix_node, Gir.Inst.Bin{
+            .lhs = lhs_ptr,
+            .rhs = result,
+        });
+    }
 }
 
 fn assignShift(
@@ -4074,8 +4769,22 @@ fn assignShift(
     const tree = astgen.tree;
 
     const lhs_node, const rhs_node = tree.nodeData(infix_node).node_and_node;
-    const lhs_ptr = try lvalExpr(gz, scope, lhs_node);
-    const lhs = try gz.addUnNode(.load, lhs_ptr, infix_node);
+    const maybe_prep: ?PreparedVarPlace = if (try findVarPlace(gz, scope, lhs_node)) |vp|
+        try prepareVarPlace(gz, scope, vp, infix_node)
+    else
+        null;
+    const lhs_ptr: Gir.Inst.Ref = if (maybe_prep == null) blk: {
+        try checkInvalidNonVarLval(gz, scope, lhs_node);
+        break :blk try lvalExpr(gz, scope, lhs_node);
+    } else .none;
+    const lhs = if (maybe_prep) |prep|
+        try addGigPlaceInst(gz, .gig_place_read, 0, Gir.Inst.GigPlace{
+            .node = gz.nodeIndexToRelative(infix_node),
+            .slot = prep.slot,
+            .steps_len = @intCast(prep.gir_steps.len),
+        }, prep.gir_steps)
+    else
+        try gz.addUnNode(.load, lhs_ptr, infix_node);
     const rhs_type = try gz.addUnNode(.typeof_log2_int_type, lhs, infix_node);
     const rhs = try expr(gz, scope, .{ .rl = .{ .ty = rhs_type } }, rhs_node);
 
@@ -4083,10 +4792,14 @@ fn assignShift(
         .lhs = lhs,
         .rhs = rhs,
     });
-    _ = try gz.addPlNode(.store_node, infix_node, Gir.Inst.Bin{
-        .lhs = lhs_ptr,
-        .rhs = result,
-    });
+    if (maybe_prep) |prep| {
+        try commitVarPlace(gz, prep, result, infix_node);
+    } else {
+        _ = try gz.addPlNode(.store_node, infix_node, Gir.Inst.Bin{
+            .lhs = lhs_ptr,
+            .rhs = result,
+        });
+    }
 }
 
 fn assignShiftSat(gz: *GenGir, scope: *Scope, infix_node: Ast.Node.Index) InnerError!void {
@@ -4095,8 +4808,22 @@ fn assignShiftSat(gz: *GenGir, scope: *Scope, infix_node: Ast.Node.Index) InnerE
     const tree = astgen.tree;
 
     const lhs_node, const rhs_node = tree.nodeData(infix_node).node_and_node;
-    const lhs_ptr = try lvalExpr(gz, scope, lhs_node);
-    const lhs = try gz.addUnNode(.load, lhs_ptr, infix_node);
+    const maybe_prep: ?PreparedVarPlace = if (try findVarPlace(gz, scope, lhs_node)) |vp|
+        try prepareVarPlace(gz, scope, vp, infix_node)
+    else
+        null;
+    const lhs_ptr: Gir.Inst.Ref = if (maybe_prep == null) blk: {
+        try checkInvalidNonVarLval(gz, scope, lhs_node);
+        break :blk try lvalExpr(gz, scope, lhs_node);
+    } else .none;
+    const lhs = if (maybe_prep) |prep|
+        try addGigPlaceInst(gz, .gig_place_read, 0, Gir.Inst.GigPlace{
+            .node = gz.nodeIndexToRelative(infix_node),
+            .slot = prep.slot,
+            .steps_len = @intCast(prep.gir_steps.len),
+        }, prep.gir_steps)
+    else
+        try gz.addUnNode(.load, lhs_ptr, infix_node);
     // Saturating shift-left allows any integer type for both the LHS and RHS.
     const rhs = try expr(gz, scope, .{ .rl = .none }, rhs_node);
 
@@ -4104,10 +4831,14 @@ fn assignShiftSat(gz: *GenGir, scope: *Scope, infix_node: Ast.Node.Index) InnerE
         .lhs = lhs,
         .rhs = rhs,
     });
-    _ = try gz.addPlNode(.store_node, infix_node, Gir.Inst.Bin{
-        .lhs = lhs_ptr,
-        .rhs = result,
-    });
+    if (maybe_prep) |prep| {
+        try commitVarPlace(gz, prep, result, infix_node);
+    } else {
+        _ = try gz.addPlNode(.store_node, infix_node, Gir.Inst.Bin{
+            .lhs = lhs_ptr,
+            .rhs = result,
+        });
+    }
 }
 
 fn ptrType(
@@ -8705,6 +9436,14 @@ fn localVarRef(
                             .{ .token = local_ptr.token_src },
                             name_str_index,
                         ) else local_ptr.ptr;
+                        if (local_ptr.id_cat == .@"local variable") {
+                            // X2 & V3: taking a reference to a local `var` yields a safe `&T`
+                            // (via `gig_var_ref`) and does not count as assigning to the variable.
+                            return gz.addExtendedPayload(.gig_var_ref, Gir.Inst.UnNode{
+                                .node = gz.nodeIndexToRelative(ident),
+                                .operand = ptr_inst,
+                            });
+                        }
                         if (ri.rl != .ref_const) local_ptr.used_as_lvalue = true;
                         return ptr_inst;
                     },
@@ -9318,6 +10057,48 @@ fn ptrCast(
 
     const flags_int: FlagsInt = @bitCast(flags);
     assert(flags_int != 0);
+
+    // U1 (raw door): a cast chain containing `@ptrCast` on `&place` where `place` is rooted at
+    // a local `var` attaches the path so Sema can omit `@constCast` for mutable raw destinations.
+    if (flags.ptr_cast) {
+        var inner = node;
+        while (tree.nodeTag(inner) == .grouped_expression) {
+            inner = tree.nodeData(inner).node_and_token[0];
+        }
+        if (tree.nodeTag(inner) == .address_of) {
+            const place_node = tree.nodeData(inner).node;
+            if (try findVarPlace(gz, scope, place_node)) |vp| {
+                const cursor = maybeAdvanceSourceCursorToMainToken(gz, root_node);
+                const result_type = try ri.rl.resultTypeForCast(gz, root_node, flags.needResultTypeBuiltinName());
+                const slot = try varPlaceSlot(gz, vp);
+                const operand = try expr(gz, scope, .{ .rl = .none }, node);
+                const gir_steps = try astgen.arena.alloc(Gir.Inst.GigPlaceStep, vp.steps.len);
+                for (vp.steps, 0..) |step, i| {
+                    gir_steps[i] = switch (step) {
+                        .field => |f| .{
+                            .kind = Gir.Inst.GigPlaceStep.field,
+                            .payload = @backingInt(f.name),
+                            .node = gz.nodeIndexToRelative(f.node),
+                        },
+                        .elem => |e| .{
+                            .kind = Gir.Inst.GigPlaceStep.elem,
+                            .payload = @backingInt(Gir.Inst.Ref.none),
+                            .node = gz.nodeIndexToRelative(e.node),
+                        },
+                    };
+                }
+                try emitDbgStmt(gz, cursor);
+                const result = try addGigPlaceInst(gz, .gig_var_ptr_cast, flags_int, Gir.Inst.GigVarPtrCast{
+                    .node = gz.nodeIndexToRelative(root_node),
+                    .dest_type = result_type,
+                    .operand = operand,
+                    .slot = slot,
+                    .steps_len = @intCast(gir_steps.len),
+                }, gir_steps);
+                return rvalue(gz, ri, result, root_node);
+            }
+        }
+    }
 
     const ptr_only: Gir.Inst.FullPtrCastFlags = .{ .ptr_cast = true };
     if (flags_int == @as(FlagsInt, @bitCast(ptr_only))) {
@@ -10864,6 +11645,23 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             .add_wrap,
             .add_sat,
             .array_cat,
+            .assign_mul,
+            .assign_div,
+            .assign_mod,
+            .assign_add,
+            .assign_sub,
+            .assign_shl,
+            .assign_shl_sat,
+            .assign_shr,
+            .assign_bit_and,
+            .assign_bit_xor,
+            .assign_bit_or,
+            .assign_mul_wrap,
+            .assign_add_wrap,
+            .assign_sub_wrap,
+            .assign_mul_sat,
+            .assign_add_sat,
+            .assign_sub_sat,
             .assign,
             .assign_destructure,
             .bang_equal,
