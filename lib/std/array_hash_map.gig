@@ -21,6 +21,11 @@ const RawList = @import("RawList.gig").RawList;
 const std = @import("std.gig");
 
 pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
+    comptime {
+        if (std.meta.isAffine(K) or std.meta.isMustConsume(K)) {
+            @compileError("ArrayHashMap cannot store owned ('unique' / 'must_consume') keys of type '" ++ @typeName(K) ++ "'");
+        }
+    }
     return struct(.unsafe_init) {
         ks: RawList(K),
         vs: RawList(V),
@@ -76,11 +81,24 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
 
         pub fn deinit(map: unique Self) void {
             unsafe {
+                if (map.vs.ptr) |vp| {
+                    if (comptime std.meta.needsDrop(V)) {
+                        dropValues(vp, 0, map.vs.len);
+                    }
+                }
                 map.ks.free();
                 map.vs.free();
                 map.hs.free();
                 freeIndex(map.ks.alloc, map.index, map.index_cap);
             }
+        }
+
+        unsafe fn dropValues(ptr: [*]raw V, from: usize, end_idx: usize) void {
+            if (end_idx <= from) return;
+            const idx = end_idx - 1;
+            const v = move ptr[idx];
+            std.meta.dropValue(V, move v);
+            tail return dropValues(ptr, from, idx);
         }
 
         unsafe fn freeIndex(a: mem.Allocator, index: ?[*]raw u32, cap: usize) void {
@@ -280,10 +298,13 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         }
 
         fn setValue(map: unique Self, i: usize, value: V) unique Self {
-            return unsafe blk: {
+            const old, const updated = unsafe blk: {
+                const prev = move map.vs.ptr.?[i];
                 const vs = map.vs.set(i, value);
-                break :blk with(move map, .{ .vs = vs });
+                break :blk .{ move prev, with(move map, .{ .vs = vs }) };
             };
+            std.meta.dropValue(V, move old);
+            return move updated;
         }
 
         /// Looks `key` up; if it is missing, adds it with `value` at the end. The result has the value that is in
@@ -445,6 +466,11 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         pub fn shrinkRetainingCapacity(map: unique Self, new_len: usize) unique Self {
             if (new_len > map.ks.len) @panic("ArrayHashMap.shrinkRetainingCapacity: new length is larger");
             const m = unsafe blk: {
+                if (map.vs.ptr) |vp| {
+                    if (comptime std.meta.needsDrop(V)) {
+                        dropValues(vp, new_len, map.vs.len);
+                    }
+                }
                 const ks = map.ks.shrinkRetainingCapacity(new_len);
                 const vs = map.vs.shrinkRetainingCapacity(new_len);
                 const hs = map.hs.shrinkRetainingCapacity(new_len);
@@ -470,6 +496,11 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
 
         pub fn clearAndFree(map: unique Self) unique Self {
             return unsafe blk: {
+                if (map.vs.ptr) |vp| {
+                    if (comptime std.meta.needsDrop(V)) {
+                        dropValues(vp, 0, map.vs.len);
+                    }
+                }
                 const ks = map.ks.clearAndFree();
                 const vs = map.vs.clearAndFree();
                 const hs = map.hs.clearAndFree();

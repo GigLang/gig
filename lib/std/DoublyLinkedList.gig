@@ -54,6 +54,10 @@ pub fn DoublyLinkedList(comptime T: type) type {
         unsafe fn freeChain(a: mem.Allocator, node: ?*raw Node) void {
             const nd = node orelse return;
             const following = nd.next;
+            if (comptime std.meta.needsDrop(T)) {
+                const elem = move nd.data;
+                std.meta.dropValue(T, move elem);
+            }
             a.vtable.freeBytes(a.ptr, @ptrCast(nd), @sizeOf(Node));
             tail return freeChain(a, following);
         }
@@ -137,9 +141,12 @@ pub fn DoublyLinkedList(comptime T: type) type {
         /// Overwrites the value in the node `c`. Cursors stay valid.
         pub fn set(list: unique Self, c: Cursor, value: T) unique Self {
             check(&list, c);
-            unsafe {
+            const old = unsafe blk: {
+                const prev_val = move c.node.data;
                 c.node.data = value;
-            }
+                break :blk move prev_val;
+            };
+            std.meta.dropValue(T, move old);
             return move list;
         }
 
@@ -206,6 +213,11 @@ pub fn DoublyLinkedList(comptime T: type) type {
         /// Moves every node of `list2` to the end of `list1`. Returns `list1` (extended) and `list2`
         /// (empty, still usable). Both lists must use the same allocator.
         pub fn concatByMoving(list1: unique Self, list2: unique Self) struct { unique Self, unique Self } {
+            const tag1 = list1.alloc.ownerTag();
+            const tag2 = list2.alloc.ownerTag();
+            if (tag1[0] != tag2[0] or tag1[1] != tag2[1]) {
+                @panic("DoublyLinkedList.concatByMoving: lists were initialized with different allocators");
+            }
             const is_empty2 = unsafe blk: {
                 break :blk list2.head == null;
             };

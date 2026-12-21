@@ -1,0 +1,79 @@
+// EXPECT-STDOUT: scope-skip-pending-and-sync-ok
+// ALSO: c-backend
+const std = @import("std");
+
+const LinearTicket = struct(.must_consume) {
+    code: u32,
+
+    pub fn redeem(self: unique LinearTicket) u32 {
+        const c = self.code;
+        unsafe {
+            std.mem.forget(move self);
+        }
+        return c;
+    }
+};
+
+fn passRef(r: &u64) &u64 {
+    return r;
+}
+
+fn neverRuns(flag: &std.sync.Mutex(u32)) void {
+    const tok, const v = flag.acquire();
+    flag.release(move tok, v + 1);
+}
+
+fn threadDriver(th: &std.Io.Threaded, slot: &std.Io.fiber.ClaimSlot) void {
+    th.io().yield() catch {};
+    if (slot.takeHandle()) |cont| {
+        _ = cont.resumeWith(.ready, 0x1234);
+    }
+}
+
+fn threadObserver(th: &std.Io.Threaded, slot: &std.Io.fiber.ClaimSlot) usize {
+    const yc: usize = @intCast(th.state.yield_count);
+    return yc +% slot.getPayload();
+}
+
+pub fn main() !void {
+    // 1. Joined task in a canceled cooperative scope must NOT be skipped with uninitialized/zeroed result.
+    const ev = std.Io.Evented.init();
+    const io = ev.io();
+    const x: u64 = 42;
+    const ran = try std.sync.Mutex(u32).init(std.heap.page_allocator, 0);
+    defer ran.deinit();
+
+    scope(io) {
+        const t = spawn passRef(&x);
+        _ = spawn neverRuns(&ran); // detached: eligible to be skipped on cancel before start
+        io.requestCancel();
+        std.lang.yieldNow();
+        const got_ref: &u64 = join t;
+        std.debug.assert(got_ref.* == 42);
+    }
+    {
+        const tok, const count = ran.acquire();
+        std.debug.assert(count == 0);
+        ran.release(move tok, count);
+    }
+
+    // 2. Concurrent scalar field reads on `.unsafe_sync` types lower to atomic loads without data races.
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    const slot = std.Io.fiber.ClaimSlot.init();
+    scope(th.io()) {
+        const a = spawn threadDriver(&th, &slot);
+        const b = spawn threadObserver(&th, &slot);
+        join a;
+        _ = join b;
+    }
+    std.debug.assert(slot.getReason() == .ready);
+    std.debug.assert(slot.getPayload() == 0x1234);
+
+    // 3. `Mutex(Linear)` carries `.must_consume` and can be consumed via `intoInner()`.
+    const lm = try std.sync.Mutex(LinearTicket).init(std.heap.page_allocator, .{ .code = 77 });
+    const ticket = lm.intoInner();
+    std.debug.assert(ticket.redeem() == 77);
+
+    std.debug.writeStdout("scope-skip-pending-and-sync-ok\n");
+}

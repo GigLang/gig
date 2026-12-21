@@ -66,12 +66,23 @@ pub fn ArrayList(comptime T: type) type {
         pub fn deinit(list: unique Self) void {
             unsafe {
                 if (list.ptr) |p| {
+                    if (comptime std.meta.needsDrop(T)) {
+                        dropRange(p, 0, list.len);
+                    }
                     if (list.cap > 0) {
                         const raw_bytes: [*]raw u8 = @ptrCast(p);
                         list.alloc.vtable.freeBytes(list.alloc.ptr, raw_bytes, Raw.bytesOf(list.cap));
                     }
                 }
             }
+        }
+
+        unsafe fn dropRange(ptr: [*]raw T, from: usize, end_idx: usize) void {
+            if (end_idx <= from) return;
+            const idx = end_idx - 1;
+            const elem = move ptr[idx];
+            std.meta.dropValue(T, move elem);
+            tail return dropRange(ptr, from, idx);
         }
 
         fn fromRaw(r: Raw) unique Self {
@@ -135,9 +146,12 @@ pub fn ArrayList(comptime T: type) type {
 
         pub fn set(list: unique Self, index: usize, value: T) unique Self {
             if (index >= list.len) @panic("ArrayList index out of bounds");
-            unsafe {
+            const old = unsafe blk: {
+                const prev = move list.ptr.?[index];
                 list.ptr.?[index] = value;
-            }
+                break :blk move prev;
+            };
+            std.meta.dropValue(T, move old);
             return move list;
         }
 
@@ -307,6 +321,9 @@ pub fn ArrayList(comptime T: type) type {
         pub fn shrinkRetainingCapacity(list: unique Self, new_len: usize) unique Self {
             if (new_len > list.len) @panic("ArrayList.shrinkRetainingCapacity: new length is larger");
             return unsafe blk: {
+                if (list.ptr) |p| {
+                    if (comptime std.meta.needsDrop(T)) dropRange(p, new_len, list.len);
+                }
                 break :blk with(move list, .{ .len = new_len });
             };
         }
@@ -315,6 +332,9 @@ pub fn ArrayList(comptime T: type) type {
         pub fn shrinkAndFree(list: unique Self, new_len: usize) unique Self {
             if (new_len > list.len) @panic("ArrayList.shrinkAndFree: new length is larger");
             const r = unsafe blk: {
+                if (list.ptr) |p| {
+                    if (comptime std.meta.needsDrop(T)) dropRange(p, new_len, list.len);
+                }
                 const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
                 const cut = view.shrinkRetainingCapacity(new_len);
                 break :blk cut.shrinkAndFree(new_len);
@@ -324,6 +344,9 @@ pub fn ArrayList(comptime T: type) type {
 
         pub fn clearRetainingCapacity(list: unique Self) unique Self {
             return unsafe blk: {
+                if (list.ptr) |p| {
+                    if (comptime std.meta.needsDrop(T)) dropRange(p, 0, list.len);
+                }
                 break :blk with(move list, .{ .len = 0 });
             };
         }
@@ -331,6 +354,9 @@ pub fn ArrayList(comptime T: type) type {
         /// Empties the list and frees its buffer.
         pub fn clearAndFree(list: unique Self) unique Self {
             const r = unsafe blk: {
+                if (list.ptr) |p| {
+                    if (comptime std.meta.needsDrop(T)) dropRange(p, 0, list.len);
+                }
                 const view = Raw.of(list.alloc, list.ptr, list.len, list.cap);
                 break :blk view.clearAndFree();
             };

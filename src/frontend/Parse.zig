@@ -702,11 +702,11 @@ fn expectTopLevelDecl(p: *Parse) !?Node.Index {
             _ = p.eatToken(.string_literal);
             is_extern = true;
             expect_var_or_fn = true;
-            expect_fn = false;
+            expect_fn = has_unsafe_prefix;
         },
         .keyword_export => {
             expect_var_or_fn = true;
-            expect_fn = false;
+            expect_fn = has_unsafe_prefix;
         },
         .keyword_inline, .keyword_noinline => expect_fn = true,
         else => p.tok_i -= 1,
@@ -1870,8 +1870,12 @@ fn parseTypeExpr(p: *Parse) Error!?Node.Index {
                 _ = try p.expectToken(.r_bracket);
                 if (len_expr == null) {
                     const mods = try p.parsePtrModifiers(.byte_align);
-                    if (!mods.has_raw and mods.const_token != null) {
-                        try p.warnMsg(.{ .tag = .redundant_const_on_slice, .token = mods.const_token.? });
+                    if (!mods.has_raw) {
+                        if (mods.const_token) |tok| {
+                            try p.warnMsg(.{ .tag = .redundant_const_on_slice, .token = tok });
+                        } else if (mods.raw_only_mod_token) |tok| {
+                            try p.warnMsg(.{ .tag = .raw_required_on_slice_modifier, .token = tok });
+                        }
                     }
                     const elem_type = try p.expectTypeExpr();
                     if (sentinel == null and mods.addrspace_node == .none) {
@@ -3199,6 +3203,7 @@ const PtrModifiers = struct {
     bit_range_end: Node.OptionalIndex,
     has_raw: bool = false,
     const_token: ?TokenIndex = null,
+    raw_only_mod_token: ?TokenIndex = null,
 };
 
 fn parsePtrModifiers(p: *Parse, align_type: enum { bit_align, byte_align }) !PtrModifiers {
@@ -3230,6 +3235,7 @@ fn parsePtrModifiers(p: *Parse, align_type: enum { bit_align, byte_align }) !Ptr
                 _ = try p.expectToken(.r_paren);
             },
             .keyword_addrspace => {
+                if (result.raw_only_mod_token == null) result.raw_only_mod_token = p.tok_i;
                 if (result.addrspace_node != .none) {
                     try p.warn(.extra_addrspace_qualifier);
                 }
@@ -3245,7 +3251,10 @@ fn parsePtrModifiers(p: *Parse, align_type: enum { bit_align, byte_align }) !Ptr
             },
             .keyword_allowzero,
             .keyword_volatile,
-            => p.tok_i += 1,
+            => {
+                if (result.raw_only_mod_token == null) result.raw_only_mod_token = p.tok_i;
+                p.tok_i += 1;
+            },
             else => return result,
         }
     }

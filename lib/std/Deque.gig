@@ -65,9 +65,20 @@ pub fn Deque(comptime T: type) type {
         pub fn deinit(deque: unique Self) void {
             unsafe {
                 if (deque.ptr) |p| {
+                    if (comptime std.meta.needsDrop(T)) {
+                        dropPhysicalRange(p, deque.head, deque.cap, deque.len);
+                    }
                     if (deque.cap > 0) deque.alloc.vtable.freeBytes(deque.alloc.ptr, @ptrCast(p), Raw.bytesOf(deque.cap));
                 }
             }
+        }
+
+        unsafe fn dropPhysicalRange(ptr: [*]raw T, head: usize, cap: usize, rem: usize) void {
+            if (rem == 0) return;
+            const idx = rem - 1;
+            const elem = move ptr[physical(head, idx, cap)];
+            std.meta.dropValue(T, move elem);
+            tail return dropPhysicalRange(ptr, head, cap, idx);
         }
 
         /// How many items fit before the buffer has to grow.
@@ -101,13 +112,17 @@ pub fn Deque(comptime T: type) type {
                 const bytes = try deque.alloc.vtable.allocBytes(deque.alloc.ptr, Raw.bytesOf(new_capacity), @alignOf(T));
                 const typed: [*]raw T = @ptrCast(@alignCast(bytes));
                 if (deque.ptr) |old| {
-                    for (0..deque.len) |i| {
-                        typed[i] = old[physical(deque.head, i, deque.cap)];
-                    }
+                    movePhysical(typed, old, deque.head, deque.cap, 0, deque.len);
                     if (deque.cap > 0) deque.alloc.vtable.freeBytes(deque.alloc.ptr, @ptrCast(old), Raw.bytesOf(deque.cap));
                 }
                 break :blk with(move deque, .{ .ptr = typed, .cap = new_capacity, .head = 0 });
             };
+        }
+
+        unsafe fn movePhysical(dst: [*]raw T, src: [*]raw T, head: usize, cap: usize, idx: usize, n: usize) void {
+            if (idx >= n) return;
+            dst[idx] = move src[physical(head, idx, cap)];
+            tail return movePhysical(dst, src, head, cap, idx + 1, n);
         }
 
         /// Room for `additional_count` **more** items.
@@ -174,6 +189,11 @@ pub fn Deque(comptime T: type) type {
         }
 
         pub fn pushFrontSliceAssumeCapacity(deque: unique Self, items: []T) unique Self {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("Deque.pushFrontSlice cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (deque.cap - deque.len < items.len) @panic("Deque.pushFrontSliceAssumeCapacity: no capacity");
             return pushFrontFrom(move deque, items, items.len);
         }
@@ -196,6 +216,11 @@ pub fn Deque(comptime T: type) type {
         }
 
         pub fn pushBackSliceAssumeCapacity(deque: unique Self, items: []T) unique Self {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("Deque.pushBackSlice cannot copy 'unique' elements of type '" ++ @typeName(T) ++ "'");
+                }
+            }
             if (deque.cap - deque.len < items.len) @panic("Deque.pushBackSliceAssumeCapacity: no capacity");
             return pushBackFrom(move deque, items, 0);
         }
@@ -236,9 +261,13 @@ pub fn Deque(comptime T: type) type {
         /// Overwrite the item at `index`.
         pub fn set(deque: unique Self, index: usize, value: T) unique Self {
             if (index >= deque.len) @panic("Deque.set: index out of bounds");
-            unsafe {
-                deque.ptr.?[physical(deque.head, index, deque.cap)] = value;
-            }
+            const old = unsafe blk: {
+                const pos = physical(deque.head, index, deque.cap);
+                const prev = move deque.ptr.?[pos];
+                deque.ptr.?[pos] = value;
+                break :blk move prev;
+            };
+            std.meta.dropValue(T, move old);
             return move deque;
         }
 
@@ -281,6 +310,11 @@ pub fn Deque(comptime T: type) type {
 
         pub fn clearRetainingCapacity(deque: unique Self) unique Self {
             return unsafe blk: {
+                if (deque.ptr) |p| {
+                    if (comptime std.meta.needsDrop(T)) {
+                        dropPhysicalRange(p, deque.head, deque.cap, deque.len);
+                    }
+                }
                 break :blk with(move deque, .{ .head = 0, .len = 0 });
             };
         }

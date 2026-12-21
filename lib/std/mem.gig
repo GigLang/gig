@@ -1908,6 +1908,9 @@ fn AsBytesReturnType(comptime P: type) type {
 /// Compile error if `T` may contain uninitialized padding bytes.
 pub fn asBytes(ptr: anytype) AsBytesReturnType(@TypeOf(ptr)) {
     const T = @typeInfo(@TypeOf(ptr)).pointer.child;
+    if (comptime std.meta.hasInteriorMutability(T)) {
+        @compileError("asBytes: type '" ++ @typeName(T) ++ "' has interior mutability");
+    }
     if (comptime !hasNoPadding(T)) {
         @compileError("asBytes: type '" ++ @typeName(T) ++ "' may contain uninitialized padding bytes");
     }
@@ -2104,6 +2107,9 @@ pub fn len(value: anytype) usize {
     switch (@typeInfo(@TypeOf(value))) {
         .pointer => |info| switch (info.size) {
             .many => {
+                if (comptime info.attrs.is_raw) {
+                    @compileError("std.mem.len cannot dereference raw sentinel pointer '" ++ @typeName(@TypeOf(value)) ++ "' in safe code; use std.mem.findSentinel or std.mem.span inside 'unsafe'");
+                }
                 const s = info.sentinel() orelse
                     @compileError("invalid type given to std.mem.len: " ++ @typeName(@TypeOf(value)));
                 return unsafe blk: {
@@ -2131,7 +2137,7 @@ fn SpanOf(comptime T: type) type {
 pub unsafe fn span(ptr: anytype) SpanOf(@TypeOf(ptr)) {
     const info = @typeInfo(@TypeOf(ptr)).pointer;
     const s = info.sentinel().?;
-    const length = len(ptr);
+    const length = findSentinel(info.child, s, @constCast(ptr));
     const items: [*]raw const info.child = @ptrCast(ptr);
     return items[0..length :s];
 }
@@ -2197,7 +2203,7 @@ test findSentinel {
     unsafe {
         try std.testing.expectEqual(@as(usize, 5), findSentinel(u16, 0, sentinel_ptr));
         try std.testing.expectEqual(@as(usize, 5), indexOfSentinel(u16, 0, sentinel_ptr));
-        try std.testing.expectEqual(@as(usize, 5), len(sentinel_ptr));
+        try std.testing.expectEqual(@as(usize, 5), len(&array));
         try std.testing.expectEqualSlices(u16, &[_]u16{ 1, 2, 3, 4, 5 }, span(sentinel_ptr));
         try std.testing.expect(@TypeOf(span(sentinel_ptr)) == [:0]u16);
     }
@@ -2476,6 +2482,8 @@ pub fn zeroes(comptime T: type) T {
             return null;
         },
         .@"struct" => |struct_info| {
+            if (comptime (struct_info.options.unsafe_init or struct_info.options.must_consume))
+                @compileError("zeroes: cannot zero-initialize handle or must_consume type '" ++ @typeName(T) ++ "'");
             if (@sizeOf(T) == 0) return unsafe blk: {
                 break :blk undefined;
             };
@@ -2519,7 +2527,7 @@ fn zeroBytesAreZero(comptime T: type) bool {
         .int, .float, .bool => true,
         .array => |info| zeroBytesAreZero(info.child),
         .vector => |info| zeroBytesAreZero(info.child),
-        .@"struct" => |info| allFieldsZeroBytes(info.field_types, 0),
+        .@"struct" => |info| !info.options.unsafe_init and !info.options.must_consume and allFieldsZeroBytes(info.field_types, 0),
         else => false,
     };
 }
@@ -2853,9 +2861,12 @@ pub fn OwnedBox(comptime T: type) type {
         }
 
         pub fn set(box: unique Self, val: T) unique Self {
-            unsafe {
+            const old = unsafe blk: {
+                const prev = move box.ptr.*;
                 box.ptr.* = val;
-            }
+                break :blk move prev;
+            };
+            std.meta.dropValue(T, move old);
             return move box;
         }
     };
@@ -2896,9 +2907,12 @@ pub fn OwnedSlice(comptime T: type) type {
         /// alias count is statically proven to be 1, so we overwrite in place!
         pub fn set(slice: unique Self, index: usize, value: T) unique Self {
             if (index >= slice.len) @panic("OwnedSlice index out of bounds");
-            unsafe {
+            const old = unsafe blk: {
+                const prev = move slice.ptr[index];
                 slice.ptr[index] = value;
-            }
+                break :blk move prev;
+            };
+            std.meta.dropValue(T, move old);
             return move slice;
         }
 
@@ -2967,10 +2981,13 @@ pub const Allocator = struct {
         if (box.owner_vtable != tag[0] or box.owner_ptr != tag[1]) {
             @panic("mem.Allocator.destroy: box was allocated by a different allocator or pool");
         }
-        unsafe {
+        const old = unsafe blk: {
+            const v = move box.ptr.*;
             const raw_bytes: [*]raw u8 = @ptrCast(box.ptr);
             self.vtable.freeBytes(self.ptr, raw_bytes, @sizeOf(T));
-        }
+            break :blk move v;
+        };
+        std.meta.dropValue(T, move old);
     }
 
     pub fn alloc(self: Allocator, comptime T: type, n: usize, fill: T) Error!unique OwnedSlice(T) {
@@ -3024,6 +3041,9 @@ pub const Allocator = struct {
             @panic("mem.Allocator.free: slice was allocated by a different allocator");
         }
         unsafe {
+            if (comptime std.meta.needsDrop(T)) {
+                dropSliceRange(T, slice.ptr, 0, slice.len);
+            }
             const byte_len = slice.len * @sizeOf(T);
             const raw_bytes: [*]raw u8 = @ptrCast(slice.ptr);
             self.vtable.freeBytes(self.ptr, raw_bytes, if (byte_len == 0) 1 else byte_len);
@@ -3050,12 +3070,22 @@ pub const Allocator = struct {
             copyLoop(T, typed_new, old.ptr, 0, copy_n);
             if (new_len > copy_n) {
                 fillLoop(T, typed_new, fill, copy_n, new_len);
+            } else if (old.len > copy_n and comptime std.meta.needsDrop(T)) {
+                dropSliceRange(T, old.ptr, copy_n, old.len);
             }
             const old_bytes = old.len * @sizeOf(T);
             const raw_old: [*]raw u8 = @ptrCast(old.ptr);
             self.vtable.freeBytes(self.ptr, raw_old, if (old_bytes == 0) 1 else old_bytes);
             break :blk .{ .ptr = typed_new, .len = new_len, .owner_vtable = tag[0], .owner_ptr = tag[1], ._alloc_marker = .{} };
         };
+    }
+
+    unsafe fn dropSliceRange(comptime T: type, ptr: [*]raw T, from: usize, end_idx: usize) void {
+        if (end_idx <= from) return;
+        const idx = end_idx - 1;
+        const elem = move ptr[idx];
+        std.meta.dropValue(T, move elem);
+        tail return dropSliceRange(T, ptr, from, idx);
     }
 
     unsafe fn fillLoop(comptime T: type, dst: [*]raw T, value: T, idx: usize, n: usize) void {

@@ -375,8 +375,8 @@ pub const Allocating = struct {
         };
     }
 
-    /// The bytes written so far. The slice stays valid as long as the `Allocating` lives. A later write does
-    /// not change these bytes; `clearRetainingCapacity` followed by a write may.
+    /// The bytes written so far. The slice stays valid as long as the `Allocating` lives; neither later writes
+    /// nor `clearRetainingCapacity` mutate a previously returned slice.
     pub fn written(self: &Allocating) []u8 {
         return unsafe blk: {
             const p = self.state.ptr orelse break :blk &.{};
@@ -388,10 +388,23 @@ pub const Allocating = struct {
         };
     }
 
-    /// Forgets what was written but keeps the memory.
+    /// Forgets what was written, retiring the current buffer if an active `written()` slice still views it.
     pub fn clearRetainingCapacity(self: &Allocating) void {
         unsafe {
-            self.state.len = 0;
+            const s = self.state;
+            if (s.ptr) |old| {
+                if (s.viewed and s.len > 0) {
+                    const node_bytes = s.allocator.vtable.allocBytes(s.allocator.ptr, @sizeOf(Retired), @alignOf(Retired)) catch
+                        @panic("Writer.Allocating.clearRetainingCapacity: out of memory retiring viewed buffer");
+                    const node: *raw Retired = @ptrCast(@alignCast(node_bytes));
+                    node.* = .{ .next = s.retired, .ptr = old, .cap = s.cap };
+                    s.retired = node;
+                    s.ptr = null;
+                    s.cap = 0;
+                    s.viewed = false;
+                }
+            }
+            s.len = 0;
         }
     }
 

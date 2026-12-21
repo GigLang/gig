@@ -89,19 +89,37 @@ const Lowerer = struct {
         return idx;
     }
 
-    fn typeNeedsRuntimeDrop(l: *const Lowerer, ty: Type) bool {
+    fn projectChildQual(l: *Lowerer, parent_ty: Type, child_ty: Type) Allocator.Error!Type {
         const zcu = l.pt.zcu;
         const ip = &zcu.intern_pool;
-        if (!ty.isAffine(zcu)) return false;
+        if (!parent_ty.isUnique(zcu) or child_ty.isUnique(zcu) or child_ty.isFrozen(zcu)) return child_ty;
+        return switch (child_ty.unwrapGigQual(zcu).zigTypeTag(zcu)) {
+            .@"struct", .@"union", .@"enum", .@"opaque", .array, .optional, .error_union => .fromInterned(
+                try ip.getGigQualType(l.gpa, zcu.comp.io, l.pt.tid, .unique, child_ty.toIntern()),
+            ),
+            else => child_ty,
+        };
+    }
+
+    fn typeNeedsRuntimeDrop(l: *const Lowerer, ty: Type) bool {
+        return l.typeNeedsRuntimeDropImpl(ty, ty.isUnique(l.pt.zcu));
+    }
+
+    fn typeNeedsRuntimeDropImpl(l: *const Lowerer, ty: Type, inherited_unique: bool) bool {
+        const zcu = l.pt.zcu;
+        const ip = &zcu.intern_pool;
+        if (ty.isFrozen(zcu)) return false;
+        const is_uniq = inherited_unique or ty.isUnique(zcu);
+        if (!is_uniq and !ty.isAffine(zcu)) return false;
         const base = ty.unwrapGigQual(zcu);
-        if (l.sema.gig_deinit_fns.contains(base.toIntern())) return true;
+        if (is_uniq and l.sema.gig_deinit_fns.contains(base.toIntern())) return true;
         return switch (base.zigTypeTag(zcu)) {
-            .optional => l.typeNeedsRuntimeDrop(base.optionalChild(zcu)),
-            .error_union => l.typeNeedsRuntimeDrop(base.errorUnionPayload(zcu)),
-            .array => base.arrayLen(zcu) > 0 and l.typeNeedsRuntimeDrop(base.childType(zcu)),
+            .optional => l.typeNeedsRuntimeDropImpl(base.optionalChild(zcu), is_uniq),
+            .error_union => l.typeNeedsRuntimeDropImpl(base.errorUnionPayload(zcu), is_uniq),
+            .array => base.arrayLen(zcu) > 0 and l.typeNeedsRuntimeDropImpl(base.childType(zcu), is_uniq),
             .@"struct" => blk: {
                 for (0..base.structFieldCount(zcu)) |fi| {
-                    if (l.typeNeedsRuntimeDrop(base.fieldType(fi, zcu))) break :blk true;
+                    if (l.typeNeedsRuntimeDropImpl(base.fieldType(fi, zcu), is_uniq)) break :blk true;
                 }
                 break :blk false;
             },
@@ -109,7 +127,7 @@ const Lowerer = struct {
                 if (base.unionTagType(zcu) == null) break :blk false;
                 const uo = zcu.typeToUnion(base).?;
                 for (uo.field_types.get(ip)) |ft| {
-                    if (l.typeNeedsRuntimeDrop(.fromInterned(ft))) break :blk true;
+                    if (l.typeNeedsRuntimeDropImpl(.fromInterned(ft), is_uniq)) break :blk true;
                 }
                 break :blk false;
             },
@@ -375,7 +393,8 @@ const Lowerer = struct {
 
         switch (base.zigTypeTag(zcu)) {
             .optional => {
-                const child_ty = base.optionalChild(zcu);
+                const raw_child_ty = base.optionalChild(zcu);
+                const child_ty = try l.projectChildQual(val_ty, raw_child_ty);
                 if (!l.typeNeedsRuntimeDrop(child_ty)) return;
                 const is_nn = try l.appendAirInst(.{ .tag = .is_non_null, .data = .{ .un_op = val_ref } });
                 try out_insts.append(l.gpa, is_nn);
@@ -390,7 +409,8 @@ const Lowerer = struct {
                 try l.emitGuardedSubBody(out_insts, is_nn.toRef(), then_insts.items);
             },
             .error_union => {
-                const pl_ty = base.errorUnionPayload(zcu);
+                const raw_pl_ty = base.errorUnionPayload(zcu);
+                const pl_ty = try l.projectChildQual(val_ty, raw_pl_ty);
                 if (!l.typeNeedsRuntimeDrop(pl_ty)) return;
                 const is_ok = try l.appendAirInst(.{ .tag = .is_non_err, .data = .{ .un_op = val_ref } });
                 try out_insts.append(l.gpa, is_ok);
@@ -405,7 +425,8 @@ const Lowerer = struct {
                 try l.emitGuardedSubBody(out_insts, is_ok.toRef(), then_insts.items);
             },
             .array => {
-                const elem_ty = base.childType(zcu);
+                const raw_elem_ty = base.childType(zcu);
+                const elem_ty = try l.projectChildQual(val_ty, raw_elem_ty);
                 const len = base.arrayLen(zcu);
                 if (len == 0 or !l.typeNeedsRuntimeDrop(elem_ty)) return;
                 var i: u64 = len;
@@ -424,7 +445,8 @@ const Lowerer = struct {
                 var fi: usize = base.structFieldCount(zcu);
                 while (fi > 0) {
                     fi -= 1;
-                    const fty = base.fieldType(fi, zcu);
+                    const raw_fty = base.fieldType(fi, zcu);
+                    const fty = try l.projectChildQual(val_ty, raw_fty);
                     if (!l.typeNeedsRuntimeDrop(fty)) continue;
                     try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.StructField).@"struct".field_names.len);
                     const sf_payload = l.sema.addExtraAssumeCapacity(Air.StructField{
@@ -449,7 +471,8 @@ const Lowerer = struct {
                 });
                 try out_insts.append(l.gpa, tag_idx);
                 for (ftypes, 0..) |ft_ip, fi| {
-                    const fty: Type = .fromInterned(ft_ip);
+                    const raw_fty: Type = .fromInterned(ft_ip);
+                    const fty = try l.projectChildQual(val_ty, raw_fty);
                     if (!l.typeNeedsRuntimeDrop(fty)) continue;
                     const want_tag = try l.pt.enumValueFieldIndex(tag_ty, @intCast(fi));
                     const eq_idx = try l.appendAirInst(.{

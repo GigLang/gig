@@ -59,6 +59,11 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
         };
 
         pub unsafe fn init(allocator: mem.Allocator) Self {
+            comptime {
+                if (std.meta.isAffine(K) or std.meta.isMustConsume(K)) {
+                    @compileError("HashMap cannot store owned ('unique' / 'must_consume') keys of type '" ++ @typeName(K) ++ "'");
+                }
+            }
             return .{
                 .alloc = allocator,
                 .slots = null,
@@ -144,12 +149,24 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
         /// Sets `key` to `value`, replacing the value of an existing entry.
         pub unsafe fn put(map: Self, key: K, value: V) Error!Self {
             const room = try map.ensureUnusedCapacity(1);
-            return insertEntry(move room, key, value).@"0";
+            const res = insertEntry(move room, key, value);
+            if (comptime std.meta.needsDrop(V)) {
+                if (res.@"1") |old_v| {
+                    std.meta.dropValue(V, move old_v);
+                }
+            }
+            return res.@"0";
         }
 
         /// `put`, but the capacity must already suffice (`ensureUnusedCapacity`); panics otherwise.
         pub unsafe fn putAssumeCapacity(map: Self, key: K, value: V) Self {
-            return insertEntry(map, key, value).@"0";
+            const res = insertEntry(map, key, value);
+            if (comptime std.meta.needsDrop(V)) {
+                if (res.@"1") |old_v| {
+                    std.meta.dropValue(V, move old_v);
+                }
+            }
+            return res.@"0";
         }
 
         /// `put` that returns the value the key had before (`null` if it was new).
@@ -223,7 +240,12 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
 
         /// Removes every entry; the table stays allocated.
         pub unsafe fn clearRetainingCapacity(map: Self) Self {
-            if (map.slots) |s| clearSlots(s, map.cap);
+            if (map.slots) |s| {
+                if (comptime std.meta.needsDrop(V)) {
+                    dropOccupiedSlots(s, 0, map.cap);
+                }
+                clearSlots(s, map.cap);
+            }
             return map.withCounts(0, 0);
         }
 
@@ -235,11 +257,23 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
 
         unsafe fn freeTable(map: &Self) void {
             if (map.slots) |s| {
+                if (comptime std.meta.needsDrop(V)) {
+                    dropOccupiedSlots(s, 0, map.cap);
+                }
                 if (map.cap > 0) {
                     const raw_bytes: [*]raw u8 = @ptrCast(s);
                     map.alloc.vtable.freeBytes(map.alloc.ptr, raw_bytes, map.cap * @sizeOf(Slot));
                 }
             }
+        }
+
+        unsafe fn dropOccupiedSlots(slots: [*]raw Slot, idx: usize, cap: usize) void {
+            if (idx >= cap) return;
+            if (slots[idx].state == .occupied) {
+                const v = move slots[idx].value;
+                std.meta.dropValue(V, move v);
+            }
+            tail return dropOccupiedSlots(slots, idx + 1, cap);
         }
 
         // ---- capacity -------------------------------------------------------------------------------
@@ -269,17 +303,21 @@ pub fn RawHashMap(comptime K: type, comptime V: type) type {
             const typed: [*]raw Slot = @ptrCast(@alignCast(raw_bytes));
             clearSlots(typed, new_cap);
             if (map.slots) |old_s| {
-                const mask = new_cap - 1;
-                for (0..map.cap) |i| {
-                    if (old_s[i].state == .occupied) {
-                        const p = probe(typed, mask, hashKey(old_s[i].key) & mask, 0, old_s[i].key, no_index);
-                        typed[p.index] = old_s[i];
-                    }
-                }
+                rehashSlots(typed, new_cap - 1, old_s, 0, map.cap);
                 const old_bytes: [*]raw u8 = @ptrCast(old_s);
                 map.alloc.vtable.freeBytes(map.alloc.ptr, old_bytes, map.cap * @sizeOf(Slot));
             }
             return .{ .alloc = map.alloc, .slots = typed, .cap = new_cap, .live = map.live, .used = map.live };
+        }
+
+        unsafe fn rehashSlots(dst: [*]raw Slot, mask: usize, old_s: [*]raw Slot, idx: usize, cap: usize) void {
+            if (idx >= cap) return;
+            if (old_s[idx].state == .occupied) {
+                const k = old_s[idx].key;
+                const p = probe(dst, mask, hashKey(k) & mask, 0, k, no_index);
+                dst[p.index] = move old_s[idx];
+            }
+            tail return rehashSlots(dst, mask, old_s, idx + 1, cap);
         }
 
         // ---- iteration and snapshots ----------------------------------------------------------------

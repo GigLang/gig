@@ -73,15 +73,15 @@ pub fn close(self: unique Dir) void {
 }
 
 /// Takes ownership of an open directory descriptor.
-pub fn fromHandle(fd: Handle) unique Dir {
-    return unsafe blk: {
-        break :blk .{ .fd = fd };
-    };
+pub unsafe fn fromHandle(fd: Handle) unique Dir {
+    return .{ .fd = fd };
 }
 
 /// A copy of the descriptor that does not own it: for use while `self` is open.
-pub fn unowned(self: &Dir) Unowned {
-    return .{ .fd = self.fd };
+pub fn unowned(self: &Dir) region(self) Unowned {
+    return unsafe blk: {
+        break :blk .{ .fd = self.fd, ._owner_marker = .{} };
+    };
 }
 
 pub fn openFile(self: &Dir, sub_path: []u8, flags: File.OpenFlags) File.OpenError!unique File {
@@ -171,8 +171,13 @@ pub const DeleteTreeError = Iterator.Error || Allocator.Error || OpenError || De
 
 /// A directory descriptor that is not owned by this value: the operations of `Dir`. Nothing here closes it.
 /// `fd` may be `AT.FDCWD` (the working directory).
-pub const Unowned = struct {
+pub const Unowned = struct(.unsafe_init) {
     fd: Handle,
+    _owner_marker: [0]&u8 = .{},
+
+    pub unsafe fn fromRawFd(fd: Handle) Unowned {
+        return .{ .fd = fd, ._owner_marker = .{} };
+    }
 
     /// Opens an existing file, relative to this directory. The caller closes it.
     pub fn openFile(self: Unowned, sub_path: []u8, flags: File.OpenFlags) File.OpenError!unique File {
@@ -208,7 +213,10 @@ pub const Unowned = struct {
 
     /// The `Stat` of the directory itself.
     pub fn stat(self: Unowned) File.StatError!File.Stat {
-        return (File.Unowned{ .handle = self.fd }).stat();
+        const f = unsafe blk: {
+            break :blk File.Unowned.fromRawHandle(self.fd);
+        };
+        return f.stat();
     }
 
     /// Creates a directory (`error.PathAlreadyExists` if it exists).

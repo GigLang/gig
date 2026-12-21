@@ -1342,14 +1342,23 @@ fn gigUniqueUpdateExpr(
     ri: ResultInfo,
     node: Ast.Node.Index,
 ) InnerError!Gir.Inst.Ref {
-    const target_node, const updates_node = gz.astgen.tree.nodeData(node).node_and_node;
+    const astgen = gz.astgen;
+    const target_node, const updates_node = astgen.tree.nodeData(node).node_and_node;
     // F7 (U1-U4): evaluate update expressions left to right first, then consume the target.
+    // Save/restore source cursor across out-of-order evaluation so calls/debug nodes in both
+    // `updates` and `target` never violate monotonic `advanceSourceCursor`.
+    const start_cursor = astgen.saveSourceCursor();
     const updates = try expr(gz, scope, .{ .rl = .none }, updates_node);
+    const end_cursor = astgen.saveSourceCursor();
+    astgen.restoreSourceCursor(start_cursor);
     const target_scope = if (!gz.is_comptime)
-        try emitGigDropDefer(gz, scope, gz.astgen.arena, updates, false, updates_node)
+        try emitGigDropDefer(gz, scope, astgen.arena, updates, false, updates_node)
     else
         scope;
     const target = try expr(gz, target_scope, .{ .rl = .none }, target_node);
+    if (astgen.source_offset < end_cursor.offset) {
+        astgen.restoreSourceCursor(end_cursor);
+    }
     const result = try gz.addExtendedPayload(.gig_unique_update, Gir.Inst.BinNode{
         .node = gz.nodeIndexToRelative(node),
         .lhs = target,
@@ -1770,6 +1779,11 @@ fn gigSpawnExpr(
     const tree = astgen.tree;
     if (gz.active_scope == .none) {
         return astgen.failNode(node, "'spawn' must appear inside a lexical 'scope {{ ... }}' block", .{});
+    }
+    if (gz.any_defer_node.unwrap()) |any_defer_node| {
+        return astgen.failNodeNotes(node, "cannot 'spawn' inside a 'defer' or 'errdefer' expression", .{}, &.{
+            try astgen.errNoteNode(any_defer_node, "defer expression here", .{}),
+        });
     }
     const call_node = tree.nodeData(node).node;
     var call_buf: [1]Ast.Node.Index = undefined;
@@ -2451,6 +2465,10 @@ fn exprHasExplicitMoveOrFresh(
                 const bname = tree.tokenSlice(tree.nodeMainToken(cur));
                 if (mem.eql(u8, bname, "@as") and params.len == 2) {
                     cur = params[1];
+                    continue;
+                }
+                if (mem.eql(u8, bname, "@unionInit") and params.len == 3) {
+                    cur = params[2];
                     continue;
                 }
                 return true;
@@ -6140,7 +6158,10 @@ fn fnDeclInner(
                 break :param param_inst.toRef();
             };
 
-            if (param_name == .empty) continue;
+            if (param_name == .empty) {
+                if (!is_comptime) try drop_params.append(astgen.arena, param_inst);
+                continue;
+            }
 
             const sub_scope = try astgen.arena.create(Scope.LocalVal);
             sub_scope.* = .{
@@ -7391,11 +7412,15 @@ fn containerDecl(
     // evaluated and captured as distinct container instantiations.
     const opt_val_refs = try gpa.alloc(Gir.Inst.Ref, container_decl.ast.options.len);
     defer gpa.free(opt_val_refs);
-    for (container_decl.ast.options, opt_val_refs) |opt_node, *out_ref| {
-        if (tree.nodeData(opt_node).opt_node.unwrap()) |val_node| {
-            out_ref.* = try comptimeExpr(gz, scope, .{ .rl = .none }, val_node, .type);
-        } else {
-            out_ref.* = .none;
+    {
+        const saved_cursor = astgen.saveSourceCursor();
+        defer astgen.restoreSourceCursor(saved_cursor);
+        for (container_decl.ast.options, opt_val_refs) |opt_node, *out_ref| {
+            if (tree.nodeData(opt_node).opt_node.unwrap()) |val_node| {
+                out_ref.* = try comptimeExpr(gz, scope, .{ .rl = .none }, val_node, .type);
+            } else {
+                out_ref.* = .none;
+            }
         }
     }
 
@@ -12743,10 +12768,11 @@ fn callExprImpl(
 ) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
 
-    const callee = try calleeExpr(gz, scope, ri.rl, override_decl_literal_type, call.ast.fn_expr);
-
     const tail_drops = astgen.pending_tail_drops;
     astgen.pending_tail_drops = null;
+
+    const callee = try calleeExpr(gz, scope, ri.rl, override_decl_literal_type, call.ast.fn_expr);
+
     if (tail_drops) |td| {
         if (call.ast.params.len == 0) try genTailDrops(gz, td.outer, td.inner, node);
     }
@@ -12769,6 +12795,12 @@ fn callExprImpl(
     try gz.astgen.instructions.append(astgen.gpa, undefined);
     try gz.instructions.append(astgen.gpa, call_index);
 
+    const need_arg_unwind = !gz.is_comptime and (call.ast.params.len > 1 or (callee == .field and call.ast.params.len >= 1));
+    const arg_unwind_scope: *Scope = if (need_arg_unwind)
+        try emitGigMarkerDefer(gz, scope, astgen.arena, .gig_unwind_drops, call_inst, node, .defer_normal)
+    else
+        scope;
+
     const scratch_top = astgen.scratch.items.len;
     defer astgen.scratch.items.len = scratch_top;
 
@@ -12776,7 +12808,8 @@ fn callExprImpl(
     try astgen.scratch.resize(astgen.gpa, scratch_top + call.ast.params.len);
 
     for (call.ast.params, 0..) |param_node, param_i| {
-        var arg_block = gz.makeSubBlock(scope);
+        const cur_arg_scope = if (need_arg_unwind and (param_i > 0 or callee == .field)) arg_unwind_scope else scope;
+        var arg_block = gz.makeSubBlock(cur_arg_scope);
         defer arg_block.unstack();
 
         // `call_inst` is reused to provide the param type.

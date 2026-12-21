@@ -1,0 +1,174 @@
+// EXPECT-STDOUT: unique-composites-and-unwind-ok
+// ALSO: c-backend
+const std = @import("std");
+
+const Counter = struct(.unsafe_sync) {
+    drops: u32,
+    sum: u32,
+
+    fn record(self: &Counter, id: u32) void {
+        unsafe {
+            const dp: *raw u32 = @ptrCast(@constCast(&self.drops));
+            const sp: *raw u32 = @ptrCast(@constCast(&self.sum));
+            _ = @atomicRmw(u32, dp, .Add, 1, .acq_rel);
+            _ = @atomicRmw(u32, sp, .Add, id, .acq_rel);
+        }
+    }
+
+    fn reset(self: &Counter) void {
+        unsafe {
+            const dp: *raw u32 = @ptrCast(@constCast(&self.drops));
+            const sp: *raw u32 = @ptrCast(@constCast(&self.sum));
+            @atomicStore(u32, dp, 0, .release);
+            @atomicStore(u32, sp, 0, .release);
+        }
+    }
+};
+
+const g_counter: Counter = .{ .drops = 0, .sum = 0 };
+
+const Tracked = struct {
+    id: u32,
+
+    pub fn deinit(self: unique Tracked) void {
+        g_counter.record(self.id);
+    }
+};
+
+const Choice = union(enum) {
+    tracked: Tracked,
+    plain: u32,
+};
+
+noinline fn makeTracked(id: u32) unique Tracked {
+    return .{ .id = id };
+}
+
+noinline fn dropUnnamed(_: unique Tracked) void {}
+
+noinline fn failSecond() error{Boom}!u32 {
+    return error.Boom;
+}
+
+noinline fn takeTwo(a: unique Tracked, b: u32) void {
+    _ = a.id + b;
+}
+
+fn testCallArgUnwind() !void {
+    takeTwo(makeTracked(10), try failSecond());
+}
+
+fn sinkTail(r: unique Tracked) u32 {
+    return r.id;
+}
+
+fn pickTailCallee() @TypeOf(&sinkTail) {
+    return &sinkTail;
+}
+
+fn forwardTail(n: u32, r: unique Tracked) u32 {
+    if (n == 0) return pickTailCallee()(move r);
+    const updated = with(move r, .{ .id = blk: {
+        const zero = makeTracked(0);
+        break :blk zero.id + 40;
+    } });
+    tail return forwardTail(n - 1, move updated);
+}
+
+fn borrowRegion(x: &u32) region(x) &u32 {
+    return x;
+}
+
+pub fn main() !void {
+    // 1. `unique` composite types (optional, error union, array, tuple, tagged union) run destructors.
+    g_counter.reset();
+    {
+        const opt_some: unique ?Tracked = .{ .id = 1 };
+        const opt_none: unique ?Tracked = null;
+        const eu_ok: unique (error{Oops}!Tracked) = .{ .id = 2 };
+        const arr: unique [2]Tracked = .{ .{ .id = 3 }, .{ .id = 4 } };
+        const tup: unique struct { Tracked, Tracked } = .{ .{ .id = 5 }, .{ .id = 6 } };
+        const uni: unique Choice = .{ .tracked = .{ .id = 7 } };
+        _ = opt_some;
+        _ = opt_none;
+        _ = eu_ok catch {};
+        _ = arr;
+        _ = tup;
+        _ = uni;
+    }
+    std.debug.assert(g_counter.drops == 7);
+    std.debug.assert(g_counter.sum == 1 + 2 + 3 + 4 + 5 + 6 + 7);
+
+    // 2. Unnamed parameter drops owned argument.
+    g_counter.reset();
+    dropUnnamed(makeTracked(11));
+    std.debug.assert(g_counter.drops == 1 and g_counter.sum == 11);
+
+    // 3. Early exit (`try`) during later call argument drops already-evaluated earlier owned argument.
+    g_counter.reset();
+    testCallArgUnwind() catch {};
+    std.debug.assert(g_counter.drops == 1 and g_counter.sum == 10);
+
+    // 4. Out-of-order `with(...)` and tail-return drop tracking drop `r` once (plus the temporary `0`).
+    g_counter.reset();
+    std.debug.assert(forwardTail(1, makeTracked(9)) == 40);
+    std.debug.assert(g_counter.drops == 2 and g_counter.sum == 40);
+
+    // 5. `@Fn` reification round-trips `Attributes` (`is_unsafe` and `return_regions`).
+    const fn_info = @typeInfo(@TypeOf(borrowRegion)).@"fn";
+    const ReifiedBorrow = @Fn(&.{fn_info.param_types[0].?}, &.{fn_info.param_attrs[0]}, fn_info.return_type.?, fn_info.attrs);
+    std.debug.assert(@typeInfo(ReifiedBorrow).@"fn".attrs.return_regions == fn_info.attrs.return_regions);
+
+    // 6. Standard-library containers, `OwnedBox`/`OwnedSlice`, `Mutex`, and `Writer.Allocating`.
+    const a = std.heap.page_allocator;
+    g_counter.reset();
+    {
+        const m = try std.sync.Mutex(Tracked).init(a, .{ .id = 1 });
+        m.deinit();
+
+        const box = try a.create(unique Tracked, makeTracked(2));
+        const box2 = box.set(makeTracked(3));
+        a.destroy(unique Tracked, move box2);
+
+        const list0 = try std.ArrayList(unique Tracked).init(a).append(makeTracked(4));
+        const list1 = list0.set(0, makeTracked(5));
+        const list2 = try list1.append(makeTracked(6));
+        const list3 = list2.shrinkRetainingCapacity(1);
+        list3.deinit();
+
+        const dll = try std.DoublyLinkedList(unique Tracked).init(a).append(makeTracked(7));
+        dll.deinit();
+
+        const sll = try std.SinglyLinkedList(unique Tracked).init(a).prepend(makeTracked(8));
+        sll.deinit();
+
+        const dq = try std.Deque(unique Tracked).init(a).pushBack(makeTracked(9));
+        dq.deinit();
+
+        const hm = try std.HashMap(u32, unique Tracked).init(a).put(1, makeTracked(10));
+        const hm2 = try hm.put(1, makeTracked(11));
+        hm2.deinit();
+
+        const ahm = try std.ArrayHashMap(u32, unique Tracked).init(a).put(1, makeTracked(12));
+        const ahm2 = try ahm.put(1, makeTracked(13));
+        ahm2.deinit();
+
+        const Row = struct { t: unique Tracked, k: u32 };
+        const mal = try std.MultiArrayList(Row).init(a).append(.{ .t = makeTracked(14), .k = 1 });
+        mal.deinit();
+    }
+    std.debug.assert(g_counter.drops == 14);
+    std.debug.assert(g_counter.sum == 105);
+
+    const aw = try std.Io.Writer.Allocating.init(a);
+    defer aw.deinit();
+    const w = aw.writer();
+    try w.writeAll("immutable");
+    const snap = aw.written();
+    aw.clearRetainingCapacity();
+    try w.writeAll("CHANGED!!");
+    std.debug.assert(std.mem.eql(u8, snap, "immutable"));
+    std.debug.assert(std.mem.eql(u8, aw.written(), "CHANGED!!"));
+
+    std.debug.writeStdout("unique-composites-and-unwind-ok\n");
+}

@@ -1033,6 +1033,132 @@ fn typesContainAffine(comptime types: []type, comptime i: usize) bool {
     return typesContainAffine(types, i + 1);
 }
 
+/// Returns true if `T` (or any value owned inside it) is marked `.must_consume` (and is not `frozen`).
+pub fn isMustConsume(comptime T: type) bool {
+    if (frozen T == T) return false;
+    return isMustConsumeSeen(T, &.{});
+}
+
+fn isMustConsumeSeen(comptime T: type, comptime seen: []type) bool {
+    if (frozen T == T) return false;
+    return switch (@typeInfo(T)) {
+        .optional => |info| isMustConsumeSeen(info.child, seen),
+        .error_union => |info| isMustConsumeSeen(info.payload, seen),
+        .array => |info| isMustConsumeSeen(info.child, seen),
+        .@"struct" => |info| info.options.must_consume or fieldsMustConsume(T, info.field_types, seen),
+        .@"union" => |info| info.options.must_consume or fieldsMustConsume(T, info.field_types, seen),
+        .@"enum" => |info| info.options.must_consume,
+        else => false,
+    };
+}
+
+fn fieldsMustConsume(comptime T: type, comptime field_types: []type, comptime seen: []type) bool {
+    if (typeIsIn(seen, T, 0)) return false;
+    if (seen.len >= 64) return true;
+    return typesMustConsume(field_types, 0, seen ++ &[1]type{T});
+}
+
+fn typesMustConsume(comptime types: []type, comptime i: usize, comptime seen: []type) bool {
+    if (i == types.len) return false;
+    if (isMustConsumeSeen(types[i], seen)) return true;
+    return typesMustConsume(types, i + 1, seen);
+}
+
+/// Returns true if `T` (or any inline field/payload inside it) carries `.interior_mutable` or `.unsafe_sync`.
+pub fn hasInteriorMutability(comptime T: type) bool {
+    return hasInteriorMutabilitySeen(T, &.{});
+}
+
+fn hasInteriorMutabilitySeen(comptime T: type, comptime seen: []type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer, .@"fn" => false,
+        .optional => |info| hasInteriorMutabilitySeen(info.child, seen),
+        .error_union => |info| hasInteriorMutabilitySeen(info.payload, seen),
+        .array => |info| info.len > 0 and hasInteriorMutabilitySeen(info.child, seen),
+        .@"struct" => |info| info.options.interior_mutable or info.options.unsafe_sync or
+            info.options.unsafe_sync_if_sync != null or info.options.unsafe_sync_if_send != null or
+            fieldsHaveInteriorMutability(T, info.field_attrs, info.field_types, seen),
+        .@"union" => |info| info.options.interior_mutable or info.options.unsafe_sync or
+            info.options.unsafe_sync_if_sync != null or info.options.unsafe_sync_if_send != null or
+            unionFieldsHaveInteriorMutability(T, info.field_types, seen),
+        else => false,
+    };
+}
+
+fn fieldsHaveInteriorMutability(
+    comptime T: type,
+    comptime attrs: []Type.Struct.FieldAttributes,
+    comptime field_types: []type,
+    comptime seen: []type,
+) bool {
+    if (typeIsIn(seen, T, 0)) return false;
+    if (seen.len >= 64) return true;
+    return structTypesHaveInteriorMutability(attrs, field_types, 0, seen ++ &[1]type{T});
+}
+
+fn structTypesHaveInteriorMutability(
+    comptime attrs: []Type.Struct.FieldAttributes,
+    comptime types: []type,
+    comptime i: usize,
+    comptime seen: []type,
+) bool {
+    if (i == types.len) return false;
+    if (!attrs[i].@"comptime" and hasInteriorMutabilitySeen(types[i], seen)) return true;
+    return structTypesHaveInteriorMutability(attrs, types, i + 1, seen);
+}
+
+fn unionFieldsHaveInteriorMutability(comptime T: type, comptime field_types: []type, comptime seen: []type) bool {
+    if (typeIsIn(seen, T, 0)) return false;
+    if (seen.len >= 64) return true;
+    return unionTypesHaveInteriorMutability(field_types, 0, seen ++ &[1]type{T});
+}
+
+fn unionTypesHaveInteriorMutability(comptime types: []type, comptime i: usize, comptime seen: []type) bool {
+    if (i == types.len) return false;
+    if (hasInteriorMutabilitySeen(types[i], seen)) return true;
+    return unionTypesHaveInteriorMutability(types, i + 1, seen);
+}
+
+/// Drops `value` under Gig's safe ownership rules: runs `deinit` on owned resources, wipes `.wipe_on_drop`
+/// storage, and fails at compile time if `T` is linear (`.must_consume`).
+pub fn dropValue(comptime T: type, value: T) void {
+    _ = value;
+}
+
+/// Returns true if `T` (or any inline field/payload inside it) carries `.wipe_on_drop`.
+pub fn hasWipeOnDrop(comptime T: type) bool {
+    return hasWipeOnDropSeen(T, &.{});
+}
+
+fn hasWipeOnDropSeen(comptime T: type, comptime seen: []type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer, .@"fn" => false,
+        .optional => |info| hasWipeOnDropSeen(info.child, seen),
+        .error_union => |info| hasWipeOnDropSeen(info.payload, seen),
+        .array => |info| info.len > 0 and hasWipeOnDropSeen(info.child, seen),
+        .@"struct" => |info| info.options.wipe_on_drop or fieldsHaveWipeOnDrop(T, info.field_types, seen),
+        .@"union" => |info| info.options.wipe_on_drop or fieldsHaveWipeOnDrop(T, info.field_types, seen),
+        else => false,
+    };
+}
+
+fn fieldsHaveWipeOnDrop(comptime T: type, comptime field_types: []type, comptime seen: []type) bool {
+    if (typeIsIn(seen, T, 0)) return false;
+    if (seen.len >= 64) return true;
+    return typesHaveWipeOnDrop(field_types, 0, seen ++ &[1]type{T});
+}
+
+fn typesHaveWipeOnDrop(comptime types: []type, comptime i: usize, comptime seen: []type) bool {
+    if (i == types.len) return false;
+    if (hasWipeOnDropSeen(types[i], seen)) return true;
+    return typesHaveWipeOnDrop(types, i + 1, seen);
+}
+
+/// Returns true if dropping a `T` may run a destructor, wipe secret bytes, or enforce `.must_consume`.
+pub fn needsDrop(comptime T: type) bool {
+    return isAffine(T) or isMustConsume(T) or hasWipeOnDrop(T);
+}
+
 /// True if every value of the type `T` has a unique bit pattern representing it.
 /// In other words, `T` has no unused bits and no padding.
 /// Result is always comptime-known.

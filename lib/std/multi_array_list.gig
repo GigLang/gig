@@ -99,8 +99,21 @@ pub fn MultiArrayList(comptime T: type) type {
 
         pub fn deinit(self: unique Self) void {
             unsafe {
-                if (self.bytes) |b| self.alloc.vtable.freeBytes(self.alloc.ptr, b, totalBytes(self.capacity));
+                if (self.bytes) |b| {
+                    if (comptime std.meta.needsDrop(T)) {
+                        dropRange(b, self.capacity, 0, self.len);
+                    }
+                    self.alloc.vtable.freeBytes(self.alloc.ptr, b, totalBytes(self.capacity));
+                }
             }
+        }
+
+        unsafe fn dropRange(base: [*]raw u8, cap: usize, from: usize, end_idx: usize) void {
+            if (end_idx <= from) return;
+            const idx = end_idx - 1;
+            const elem = compose(base, cap, idx);
+            std.meta.dropValue(T, move elem);
+            tail return dropRange(base, cap, from, idx);
         }
 
         // ---- reading --------------------------------------------------------------------------------
@@ -128,39 +141,44 @@ pub fn MultiArrayList(comptime T: type) type {
             };
         }
 
-        /// Builds a `T` from element `index` of every field array. The scratch cell at the start of the
-        /// allocation seeds a real stack value (its contents are overwritten field by field).
+        /// Builds a `T` from element `index` of every field array using the scratch cell at `base`.
         unsafe fn compose(base: [*]raw u8, cap: usize, index: usize) region(base.*) T {
-            const seed: *raw T = @ptrCast(@alignCast(base));
-            const cell: struct { v: T } = .{ .v = seed.* };
-            const out: *raw T = @ptrCast(@constCast(&cell.v));
+            const scratch: *raw T = @ptrCast(@alignCast(base));
             inline for (names, 0..) |name, i| {
-                @field(out.*, name) = fieldPtr(base, i, cap)[index];
+                @field(scratch.*, name) = move fieldPtr(base, i, cap)[index];
             }
-            return cell.v;
+            return move scratch.*;
         }
 
         /// Stores the fields of `elem` at `index` of the field arrays.
         unsafe fn store(base: [*]raw u8, cap: usize, index: usize, elem: T) void {
             inline for (names, 0..) |name, i| {
-                fieldPtr(base, i, cap)[index] = @field(elem, name);
+                fieldPtr(base, i, cap)[index] = move @field(elem, name);
             }
         }
 
         pub fn setField(self: unique Self, comptime field: Field, index: usize, value: FieldType(field)) unique Self {
+            const F = FieldType(field);
             if (index >= self.len) @panic("MultiArrayList.setField: index out of bounds");
-            unsafe {
-                fieldPtr(self.bytes.?, @backingInt(field), self.capacity)[index] = value;
-            }
+            const old = unsafe blk: {
+                const p = fieldPtr(self.bytes.?, @backingInt(field), self.capacity);
+                const prev_val = move p[index];
+                p[index] = value;
+                break :blk move prev_val;
+            };
+            std.meta.dropValue(F, move old);
             return move self;
         }
 
         /// Overwrites the element at `index`.
         pub fn set(self: unique Self, index: usize, elem: T) unique Self {
             if (index >= self.len) @panic("MultiArrayList.set: index out of bounds");
-            unsafe {
+            const old = unsafe blk: {
+                const prev_elem = compose(self.bytes.?, self.capacity, index);
                 store(self.bytes.?, self.capacity, index, elem);
-            }
+                break :blk move prev_elem;
+            };
+            std.meta.dropValue(T, move old);
             return move self;
         }
 
@@ -189,13 +207,17 @@ pub fn MultiArrayList(comptime T: type) type {
                 inline for (0..nfields) |i| {
                     const src = fieldPtr(old, i, self.capacity);
                     const dst = fieldPtr(new_bytes, i, new_capacity);
-                    for (0..self.len) |j| {
-                        dst[j] = src[j];
-                    }
+                    moveFieldRange(types[i], dst, src, 0, self.len);
                 }
                 self.alloc.vtable.freeBytes(self.alloc.ptr, old, totalBytes(self.capacity));
             }
             return new_bytes;
+        }
+
+        unsafe fn moveFieldRange(comptime F: type, dst: [*]raw F, src: [*]raw F, idx: usize, n: usize) void {
+            if (idx >= n) return;
+            dst[idx] = move src[idx];
+            tail return moveFieldRange(F, dst, src, idx + 1, n);
         }
 
         /// Moves the elements into an allocation for exactly `new_capacity` elements (at least `len`).
@@ -246,14 +268,17 @@ pub fn MultiArrayList(comptime T: type) type {
         pub fn shrinkRetainingCapacity(self: unique Self, new_len: usize) unique Self {
             if (new_len > self.len) @panic("MultiArrayList.shrinkRetainingCapacity: new length is larger");
             return unsafe blk: {
+                if (self.bytes) |b| {
+                    if (comptime std.meta.needsDrop(T)) {
+                        dropRange(b, self.capacity, new_len, self.len);
+                    }
+                }
                 break :blk with(move self, .{ .len = new_len });
             };
         }
 
         pub fn clearRetainingCapacity(self: unique Self) unique Self {
-            return unsafe blk: {
-                break :blk with(move self, .{ .len = 0 });
-            };
+            return self.shrinkRetainingCapacity(0);
         }
 
         pub fn clearAndFree(self: unique Self) unique Self {

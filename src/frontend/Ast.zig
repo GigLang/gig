@@ -488,6 +488,9 @@ pub fn renderError(tree: Ast, parse_error: Error, w: *Writer) Writer.Error!void 
         .redundant_const_on_slice => {
             return w.writeAll("safe slices '[]T' are always immutable in Gig; write '[]T' instead of '[]const T'");
         },
+        .raw_required_on_slice_modifier => {
+            return w.writeAll("slice modifiers 'allowzero', 'volatile', and 'addrspace' require 'raw' (e.g. '[]raw volatile T') inside 'unsafe'");
+        },
         .global_var_removed_in_gig => {
             return w.writeAll("container-level 'var' is not allowed in Gig; 'var' is only allowed for local variables inside function, 'test', and 'comptime' blocks");
         },
@@ -3070,6 +3073,7 @@ pub const Error = struct {
         expected_raw_pointer,
         c_pointer_removed_in_gig,
         redundant_const_on_slice,
+        raw_required_on_slice_modifier,
         global_var_removed_in_gig,
         same_line_doc_comment,
         unattached_doc_comment,

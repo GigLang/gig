@@ -23,7 +23,7 @@ pub fn Mutex(comptime T: type) type {
         .int, .comptime_int, .float, .comptime_float, .bool, .vector => T,
         else => unique T,
     };
-    return struct(.unsafe_init, .interior_mutable, .unsafe_sync_if_send = Value) {
+    return struct(.unsafe_init, .interior_mutable, .must_consume = std.meta.isMustConsume(Value), .unsafe_sync_if_send = Value) {
         comptime {
             // `release` stores its argument through `&Self`, and no result carries the lifetime of what is stored.
             if (std.meta.containsBorrow(T)) {
@@ -55,15 +55,19 @@ pub fn Mutex(comptime T: type) type {
         }
 
         pub fn deinit(m: unique Self) void {
-            unsafe {
+            const val = unsafe blk: {
                 if (@cmpxchgStrong(u32, &m.cell.locked, 0, 1, .acq_rel, .acquire) != null) {
                     @panic("Mutex.deinit: mutex is currently locked");
                 }
-                const val = move m.cell.value;
-                _ = val;
-                const raw_bytes: [*]raw u8 = @ptrCast(m.cell);
-                m.alloc.vtable.freeBytes(m.alloc.ptr, raw_bytes, @sizeOf(Cell));
-            }
+                const cell = m.cell;
+                const alloc = m.alloc;
+                mem.forget(move m);
+                const v = move cell.value;
+                const raw_bytes: [*]raw u8 = @ptrCast(cell);
+                alloc.vtable.freeBytes(alloc.ptr, raw_bytes, @sizeOf(Cell));
+                break :blk move v;
+            };
+            std.meta.dropValue(Value, move val);
         }
 
         /// Consumes the mutex and extracts ownership of the inner `Value`.
