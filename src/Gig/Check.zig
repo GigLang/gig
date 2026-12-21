@@ -2209,28 +2209,34 @@ const Checker = struct {
 
             if (!ret_has_borrow) continue;
 
-            const arg_mode: enum { none, direct, deref } = if (explicit_deps.hasAnnotation()) blk: {
-                if (arg_i >= 15) break :blk .none;
-                const bit: u4 = @intCast(arg_i);
-                const mask: u15 = @as(u15, 1) << bit;
-                if ((explicit_deps.direct & mask) != 0) break :blk .direct;
-                if ((explicit_deps.deref & mask) != 0) break :blk .deref;
-                break :blk .none;
-            } else if (inferred_summary) |sum| blk: {
-                if (arg_i >= 64) break :blk if (sum.overflow) .direct else .none;
-                const bit: u6 = @intCast(arg_i);
-                const mask: u64 = @as(u64, 1) << bit;
-                if ((sum.direct_mask & mask) != 0) break :blk .direct;
-                if ((sum.deref_mask & mask) != 0) break :blk .deref;
-                break :blk .none;
-            } else if (arg_ty.canCarryOrigin(zcu)) .direct else .none;
+            var has_direct = false;
+            var has_deref = false;
+            if (explicit_deps.hasAnnotation()) {
+                if (arg_i < 15) {
+                    const bit: u4 = @intCast(arg_i);
+                    const mask: u15 = @as(u15, 1) << bit;
+                    has_direct = (explicit_deps.direct & mask) != 0;
+                    has_deref = (explicit_deps.deref & mask) != 0;
+                }
+            } else if (inferred_summary) |sum| {
+                if (arg_i >= 64) {
+                    has_direct = sum.overflow;
+                } else {
+                    const bit: u6 = @intCast(arg_i);
+                    const mask: u64 = @as(u64, 1) << bit;
+                    has_direct = (sum.direct_mask & mask) != 0;
+                    has_deref = (sum.deref_mask & mask) != 0;
+                }
+            } else if (arg_ty.canCarryOrigin(zcu)) {
+                has_direct = true;
+            }
 
             // `region(p.*)`: the result takes the borrows that are stored in what `p` points to. When the
             // pointee type cannot hold a borrow there is nothing to take.
-            if (arg_mode == .deref and arg_ty.zigTypeTag(zcu) == .pointer and
+            if (has_deref and !has_direct and arg_ty.zigTypeTag(zcu) == .pointer and
                 !arg_ty.childType(zcu).containsBorrow(zcu)) continue;
 
-            if (arg_mode != .none) {
+            if (has_direct or has_deref) {
                 if (arg_ref.toIndex()) |arg_idx| {
                     if (state.activeRegionForHandle(arg_idx)) |rf| {
                         ret_origin = try Origin.merge(c.arena, ret_origin, .{ .lexical = .{ .named_region = .{
@@ -2240,11 +2246,23 @@ const Checker = struct {
                         continue;
                     }
                 }
-                const ao: Origin = if (arg_mode == .deref)
+                const ao: Origin = if (has_direct and has_deref)
+                    (try Origin.merge(
+                        c.arena,
+                        c.originOf(state, arg_ref),
+                        try c.pointeeValueOrigin(state, arg_ref),
+                    )).withoutTask()
+                else if (has_deref)
                     (try c.pointeeValueOrigin(state, arg_ref)).withoutTask()
-                else if (inferred_summary != null or explicit_deps.hasAnnotation())
-                    c.originOf(state, arg_ref).withoutTask()
-                else if (vtable_only_unique_ret) blk: {
+                else if (inferred_summary != null or explicit_deps.hasAnnotation()) blk: {
+                    var o = c.originOf(state, arg_ref);
+                    if (explicit_deps.hasAnnotation() and arg_ty.zigTypeTag(zcu) == .pointer and
+                        arg_ty.childType(zcu).containsBorrow(zcu))
+                    {
+                        o = try Origin.merge(c.arena, o, try c.pointeeValueOrigin(state, arg_ref));
+                    }
+                    break :blk o.withoutTask();
+                } else if (vtable_only_unique_ret) blk: {
                     if (arg_ty.zigTypeTag(zcu) == .pointer) {
                         const child_ty = arg_ty.childType(zcu);
                         if (child_ty.containsRawPtr(zcu) or child_ty.containsFnOrVTableBorrow(zcu) or child_ty.containsVTableStructByValue(zcu)) {
@@ -2615,7 +2633,7 @@ const Checker = struct {
                     try state.origins.put(c.gpa, inst, .{ .lexical = .{ .local_stack = state.depth } });
                     const elem_ty = data.ty.childType(zcu);
                     try c.ensurePointeeLayoutsResolved(elem_ty);
-                    if (elem_ty.isAffine(zcu) or c.sema.gig_var_slots.contains(inst)) {
+                    if (elem_ty.isAffine(zcu) or zcu.gigTypeHasWipeOnDrop(elem_ty, 0) or c.sema.gig_var_slots.contains(inst)) {
                         try state.places.put(c.gpa, inst, .initialized);
                     }
                     _ = state.inited_vars.remove(inst);
@@ -2762,7 +2780,7 @@ const Checker = struct {
                                 }
                             }
                         }
-                        if (!is_const_spill and !c.air.typeOf(dst_ptr, ip).isRawPtr(zcu) and val_ty.isAffine(zcu)) {
+                        if (!is_const_spill and !c.air.typeOf(dst_ptr, ip).isRawPtr(zcu) and (val_ty.isAffine(zcu) or zcu.gigTypeHasWipeOnDrop(val_ty, 0))) {
                             // The slot holds a new value (the operand slot of a labeled switch is
                             // stored again by `continue :sw`, including when the stored value is an
                             // interned constant): the place and its parts are whole again (O2).
@@ -2775,7 +2793,9 @@ const Checker = struct {
                             } else {
                                 c.placeRedefined(state, dst_place);
                                 try state.places.put(c.gpa, dst_place, .initialized);
-                                try c.place_reset_sites.put(c.gpa, inst, dst_place);
+                                if (val_ty.isAffine(zcu)) {
+                                    try c.place_reset_sites.put(c.gpa, inst, dst_place);
+                                }
                             }
                         }
                     }

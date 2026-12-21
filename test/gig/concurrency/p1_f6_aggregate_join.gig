@@ -1,4 +1,5 @@
-// EXPECT-OUTPUT: tup=11,22|arr=10,20,30|catch_drain=1|try_cancel=1
+// ALSO: c-backend
+// EXPECT-STDOUT: tup=11,22|arr=10,20,30|catch_drain=1:0|try_skip=0:0|try_cancel=1:0
 const std = @import("std");
 
 const Flag = struct(.unsafe_sync) {
@@ -19,6 +20,11 @@ fn add(a: u32, b: u32) u32 {
 }
 
 fn failFirst() error{Boom}!u32 {
+    return error.Boom;
+}
+
+fn failAfterYield(io: std.Io) error{Boom}!u32 {
+    _ = io.yield() catch {};
     return error.Boom;
 }
 
@@ -57,20 +63,44 @@ pub fn main() !void {
         _ = res;
     }
 
-    // 3. `try` on aggregate `join` exits the scope early and cancels the sibling task.
+    // 3a. `try` on aggregate `join` when sibling has not started yet skips the unstarted skippable task.
+    const c_skip = Flag{ .v = 0 };
+    const f_skip = Flag{ .v = 0 };
+    runSkipUnstartedCase(io, &c_skip, &f_skip) catch {};
+
+    // 3b. `try` on aggregate `join` when sibling is suspended in `io.yield()` delivers cancellation to it.
     const c_try = Flag{ .v = 0 };
     const f_try = Flag{ .v = 0 };
-    runCancelCase(io, &c_try, &f_try) catch {};
+    runCancelRunningCase(io, &c_try, &f_try) catch {};
 
-    std.debug.print("tup={d},{d}|arr={d},{d},{d}|catch_drain={d}|try_cancel={d}\n", .{
-        a, b, arr[0], arr[1], arr[2], f_catch.get(), c_try.get(),
+    try std.Io.Writer.stdout().print("tup={d},{d}|arr={d},{d},{d}|catch_drain={d}:{d}|try_skip={d}:{d}|try_cancel={d}:{d}\n", .{
+        a,
+        b,
+        arr[0],
+        arr[1],
+        arr[2],
+        f_catch.get(),
+        c_catch.get(),
+        c_skip.get(),
+        f_skip.get(),
+        c_try.get(),
+        f_try.get(),
     });
 }
 
-fn runCancelCase(io: std.Io, c_try: &Flag, f_try: &Flag) error{Boom}!void {
+fn runSkipUnstartedCase(io: std.Io, c_skip: &Flag, f_skip: &Flag) error{Boom}!void {
     scope(io) {
         _ = try join .{
             spawn failFirst(),
+            spawn secondWaitAndRecord(io, c_skip, f_skip),
+        };
+    }
+}
+
+fn runCancelRunningCase(io: std.Io, c_try: &Flag, f_try: &Flag) error{Boom}!void {
+    scope(io) {
+        _ = try join .{
+            spawn failAfterYield(io),
             spawn secondWaitAndRecord(io, c_try, f_try),
         };
     }

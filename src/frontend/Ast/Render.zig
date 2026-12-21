@@ -155,6 +155,22 @@ fn renderMember(
     if (r.fixups.omit_nodes.contains(decl)) return;
     try renderDocComments(r, tree.firstToken(decl));
     switch (tree.nodeTag(decl)) {
+        .root_container_options => {
+            const struct_tok = tree.nodeMainToken(decl);
+            try renderToken(r, struct_tok, .none); // struct
+            try renderToken(r, struct_tok + 1, .none); // (
+            const opts = tree.extraDataSlice(tree.nodeData(decl).extra_range, Ast.Node.Index);
+            for (opts, 0..) |opt_node, oi| {
+                if (oi != 0) {
+                    const comma_tok = tree.firstToken(opt_node) - 1;
+                    try renderToken(r, comma_tok, .space);
+                }
+                try renderExpression(r, opt_node, .none);
+            }
+            const semi_tok = tree.lastToken(decl);
+            try renderToken(r, semi_tok - 1, .none); // )
+            return renderToken(r, semi_tok, space); // ;
+        },
         .fn_decl => {
             // Some examples:
             // pub extern "foo" fn ...
@@ -1030,6 +1046,7 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
         .container_field_init => unreachable,
         .container_field_align => unreachable,
         .root => unreachable,
+        .root_container_options => unreachable,
         .global_var_decl => unreachable,
         .local_var_decl => unreachable,
         .simple_var_decl => unreachable,

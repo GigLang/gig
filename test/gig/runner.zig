@@ -160,15 +160,21 @@ fn runCompileErrorTest(
         , .{source});
         try Io.Dir.cwd().writeFile(io, .{ .sub_path = check_path, .data = wrapped });
     }
-    const argv: []const []const u8 = if (use_ast_check)
-        &.{ gig_exe, "ast-check", check_path }
-    else if (is_zig_file)
-        &.{ gig_exe, "build-obj", "-fno-emit-bin", "--zig-lib-dir", lib_dir, check_path }
-    else
-        &.{ gig_exe, "build-exe", "-fno-emit-bin", "--zig-lib-dir", lib_dir, check_path };
+    var argv_list: std.ArrayList([]const u8) = .empty;
+    if (use_ast_check) {
+        try argv_list.appendSlice(arena, &.{ gig_exe, "ast-check", check_path });
+    } else if (is_zig_file) {
+        try argv_list.appendSlice(arena, &.{ gig_exe, "build-obj", "-fno-emit-bin", "--zig-lib-dir", lib_dir });
+        try appendSourceFlags(arena, &argv_list, source);
+        try argv_list.append(arena, check_path);
+    } else {
+        try argv_list.appendSlice(arena, &.{ gig_exe, "build-exe", "-fno-emit-bin", "--zig-lib-dir", lib_dir });
+        try appendSourceFlags(arena, &argv_list, source);
+        try argv_list.append(arena, check_path);
+    }
 
     const res = try std.process.run(arena, io, .{
-        .argv = argv,
+        .argv = argv_list.items,
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     });
@@ -242,6 +248,53 @@ fn hasErrorDiagnostic(stderr: []const u8, want: []const u8) bool {
         if (mem.indexOf(u8, line[file.len..], want) != null) return true;
     }
     return false;
+}
+
+fn hasWarningDiagnostic(stderr: []const u8, want: []const u8) bool {
+    if (want.len == 0) return false;
+    var lines = mem.splitScalar(u8, stderr, '\n');
+    while (lines.next()) |line| {
+        if (mem.startsWith(u8, line, "warning: ")) {
+            if (mem.indexOf(u8, line, want) != null) return true;
+            continue;
+        }
+        const pos = mem.indexOf(u8, line, ": warning: ") orelse continue;
+        var location = mem.splitBackwardsScalar(u8, line[0..pos], ':');
+        _ = std.fmt.parseInt(u32, location.first(), 10) catch continue;
+        _ = std.fmt.parseInt(u32, location.next() orelse continue, 10) catch continue;
+        const file = location.rest();
+        if (file.len == 0 or std.ascii.isWhitespace(file[0])) continue;
+        if (mem.indexOf(u8, line[file.len..], want) != null) return true;
+    }
+    return false;
+}
+
+fn appendSourceFlags(arena: mem.Allocator, argv: *std.ArrayList([]const u8), source: []const u8) !void {
+    var lines = mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |line| {
+        const trimmed = mem.trim(u8, line, " \t\r");
+        if (mem.cutPrefix(u8, trimmed, "// FLAGS:")) |flags_raw| {
+            var flags = mem.tokenizeAny(u8, flags_raw, " \t");
+            while (flags.next()) |flag| try argv.append(arena, flag);
+        }
+    }
+}
+
+fn validateBehaviorDirectives(rel_path: []const u8, source: []const u8) bool {
+    var lines = mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |line| {
+        const trimmed = mem.trim(u8, line, " \t\r");
+        if (mem.startsWith(u8, trimmed, "// EXPECT-")) {
+            if (mem.startsWith(u8, trimmed, "// EXPECT-STDOUT:") or
+                mem.startsWith(u8, trimmed, "// EXPECT-WARNING:"))
+            {
+                continue;
+            }
+            std.debug.print("FAIL [directive] {s}: unsupported expectation directive: {s}\n", .{ rel_path, trimmed });
+            return false;
+        }
+    }
+    return true;
 }
 
 test "compile error expectations match diagnostics, including optional locations" {
@@ -470,6 +523,11 @@ fn runBehaviorTest(
     full_path: []const u8,
     source: []const u8,
 ) !bool {
+    if (!validateBehaviorDirectives(rel_path, source)) return false;
+
+    const allow_warnings = mem.indexOf(u8, source, "// ALLOW-WARNINGS") != null or
+        mem.indexOf(u8, source, "// EXPECT-WARNING:") != null;
+
     const is_ast_only = mem.indexOf(u8, source, "// MODE: ast-check") != null;
     if (is_ast_only) {
         const res = try std.process.run(arena, io, .{
@@ -487,8 +545,13 @@ fn runBehaviorTest(
 
     const is_obj_only = mem.indexOf(u8, source, "// MODE: build-obj") != null;
     if (is_obj_only) {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ gig_exe, "build-obj", "-fno-emit-bin", "--zig-lib-dir", lib_dir });
+        if (!allow_warnings) try argv.append(arena, "-Werror");
+        try appendSourceFlags(arena, &argv, source);
+        try argv.append(arena, full_path);
         const res = try std.process.run(arena, io, .{
-            .argv = &.{ gig_exe, "build-obj", "-fno-emit-bin", "--zig-lib-dir", lib_dir, full_path },
+            .argv = argv.items,
             .stdout_limit = .limited(1024 * 1024),
             .stderr_limit = .limited(1024 * 1024),
         });
@@ -507,8 +570,13 @@ fn runBehaviorTest(
         const filter = mem.trim(u8, rest[0 .. mem.indexOfScalar(u8, rest, '\n') orelse rest.len], " \t\r");
         const std_root = try std.fmt.allocPrint(arena, "{s}/std/std.gig", .{lib_dir});
         const test_cache = try std.fmt.allocPrint(arena, "{s}/test-cache-{s}", .{ tmp_dir_path, std.fs.path.basename(rel_path) });
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ gig_exe, "test", "--test-filter", filter, "--zig-lib-dir", lib_dir, "--cache-dir", test_cache });
+        if (!allow_warnings) try argv.append(arena, "-Werror");
+        try appendSourceFlags(arena, &argv, source);
+        try argv.append(arena, std_root);
         const res = try std.process.run(arena, io, .{
-            .argv = &.{ gig_exe, "test", "--test-filter", filter, "--zig-lib-dir", lib_dir, "--cache-dir", test_cache, std_root },
+            .argv = argv.items,
             .stdout_limit = .limited(1024 * 1024),
             .stderr_limit = .limited(1024 * 1024),
         });
@@ -526,8 +594,13 @@ fn runBehaviorTest(
     const wants_test_fail = mem.indexOf(u8, source, "// MODE: test-fail") != null;
     if (wants_test_pass or wants_test_fail) {
         const test_cache = try std.fmt.allocPrint(arena, "{s}/test-cache-{s}", .{ tmp_dir_path, std.fs.path.basename(rel_path) });
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(arena, &.{ gig_exe, "test", "--zig-lib-dir", lib_dir, "--cache-dir", test_cache });
+        if (!allow_warnings) try argv.append(arena, "-Werror");
+        try appendSourceFlags(arena, &argv, source);
+        try argv.append(arena, full_path);
         const res = try std.process.run(arena, io, .{
-            .argv = &.{ gig_exe, "test", "--zig-lib-dir", lib_dir, "--cache-dir", test_cache, full_path },
+            .argv = argv.items,
             .stdout_limit = .limited(1024 * 1024),
             .stderr_limit = .limited(1024 * 1024),
         });
@@ -545,13 +618,13 @@ fn runBehaviorTest(
     const modes = [_][]const u8{ "-ODebug", "-OReleaseSafe", "-OReleaseFast", "-OReleaseSmall" };
     const all_modes = mem.indexOf(u8, source, "// ALSO: release") != null;
     for (modes[0..if (all_modes) modes.len else 1]) |mode| {
-        if (!try runNativePass(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source, mode)) {
+        if (!try runNativePass(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source, mode, allow_warnings)) {
             std.debug.print("  native mode: {s}\n", .{mode});
             return false;
         }
     }
     if (mem.indexOf(u8, source, "// ALSO: c-backend") != null) {
-        if (!try runCBackendPass(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source)) return false;
+        if (!try runCBackendPass(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source, allow_warnings)) return false;
     }
 
     std.debug.print("PASS [behavior] {s}{s}\n", .{ rel_path, if (all_modes) " (all native modes)" else "" });
@@ -568,14 +641,21 @@ fn runNativePass(
     full_path: []const u8,
     source: []const u8,
     mode: []const u8,
+    allow_warnings: bool,
 ) !bool {
     const sanitized = try arena.dupe(u8, rel_path);
     mem.replaceScalar(u8, sanitized, '/', '_');
     const out_bin = try std.fs.path.join(arena, &.{ tmp_dir_path, sanitized });
     const emit_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{out_bin});
 
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ gig_exe, "build-exe", mode, "--zig-lib-dir", lib_dir, emit_flag });
+    if (!allow_warnings) try argv.append(arena, "-Werror");
+    try appendSourceFlags(arena, &argv, source);
+    try argv.append(arena, full_path);
+
     const build_res = try std.process.run(arena, io, .{
-        .argv = &.{ gig_exe, "build-exe", mode, "--zig-lib-dir", lib_dir, emit_flag, full_path },
+        .argv = argv.items,
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     });
@@ -613,6 +693,14 @@ fn runNativePass(
                 });
                 return false;
             }
+        } else if (mem.cutPrefix(u8, trimmed, "// EXPECT-WARNING:")) |want_raw| {
+            const want = mem.trim(u8, want_raw, " \t");
+            if (!hasWarningDiagnostic(build_res.stderr, want)) {
+                std.debug.print("FAIL [warning] {s}:\n  expected warning: {s}\n  actual stderr:\n{s}\n", .{
+                    rel_path, want, build_res.stderr,
+                });
+                return false;
+            }
         }
     }
 
@@ -630,6 +718,7 @@ fn runCBackendPass(
     rel_path: []const u8,
     full_path: []const u8,
     source: []const u8,
+    allow_warnings: bool,
 ) !bool {
     _ = std.process.run(arena, io, .{
         .argv = &.{ "cc", "-v" },
@@ -646,8 +735,14 @@ fn runCBackendPass(
     const bin_path = try std.fmt.allocPrint(arena, "{s}/{s}.cbin", .{ tmp_dir_path, sanitized });
     const emit_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{c_path});
 
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ gig_exe, "build-exe", "-lc", "-ofmt=c", "--zig-lib-dir", lib_dir, emit_flag });
+    if (!allow_warnings) try argv.append(arena, "-Werror");
+    try appendSourceFlags(arena, &argv, source);
+    try argv.append(arena, full_path);
+
     const gen = try std.process.run(arena, io, .{
-        .argv = &.{ gig_exe, "build-exe", "-lc", "-ofmt=c", "--zig-lib-dir", lib_dir, emit_flag, full_path },
+        .argv = argv.items,
         .stdout_limit = .limited(1024 * 1024),
         .stderr_limit = .limited(1024 * 1024),
     });

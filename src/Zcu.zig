@@ -345,6 +345,8 @@ std_lang_decl_values: StdLangDecl.Memoized = .initFill(.none),
 gig_return_summaries: std.AutoHashMapUnmanaged(InternPool.Index, GigReturnSummary) = .empty,
 /// F14 / F11: resolved header options for declared struct, union, and enum types.
 gig_type_options: std.AutoHashMapUnmanaged(InternPool.Index, GigTypeOptions) = .empty,
+/// File-root struct types whose `Gir.ExtraIndex.root_options` have been validated/evaluated by `Sema`.
+gig_root_opts_resolved: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty,
 /// F14 (H4b): non-fatal compiler warnings accumulated during compilation.
 warnings: std.ArrayListUnmanaged(Warning) = .empty,
 warning_dedup: std.StringHashMapUnmanaged(void) = .empty,
@@ -594,6 +596,7 @@ pub const StdLangDecl = enum {
     AddressSpace,
     CallingConvention,
     returnError,
+    __compatUnsafeMarker,
     StackTrace,
     SourceLocation,
     CallModifier,
@@ -678,7 +681,7 @@ pub const StdLangDecl = enum {
     /// Determines what kind of validation will be done to the decl's value.
     pub fn kind(decl: StdLangDecl) enum { type, func, string } {
         return switch (decl) {
-            .returnError => .func,
+            .returnError, .__compatUnsafeMarker => .func,
 
             .StackTrace,
             .CallingConvention,
@@ -3128,6 +3131,7 @@ pub fn deinit(zcu: *Zcu) void {
         zcu.test_functions.deinit(gpa);
         zcu.gig_return_summaries.deinit(gpa);
         zcu.gig_type_options.deinit(gpa);
+        zcu.gig_root_opts_resolved.deinit(gpa);
         zcu.clearWarnings();
         zcu.warnings.deinit(gpa);
         zcu.warning_dedup.deinit(gpa);

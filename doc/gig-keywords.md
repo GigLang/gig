@@ -350,6 +350,8 @@ const val = scope(io) blk: {
 ```
 *(Value-producing scopes: `break :blk value` targeting the `scope`'s own block label `scope(io) blk: { ... }` is a normal exit and **drains** remaining tasks without canceling. A `break :outer value` targeting a label outside the `scope`, a `return`, or an unhandled `try` error is an early exit that **cancels and then drains** the scope.)*
 
+*(Ownership of `for` captures vs `catch` captures: across statement `for`, array-producing `for`, and fold `for`, capturing an owned (`unique` / `must_consume`) element by value requires moving a fixed-size array input (`for (move arr) |x| ...`), destructuring `arr` once and dropping unconsumed elements on iteration exit or early unwind; slices and references cannot yield owned elements by value — use `|*x|` in statement/fold `for` or index `&arr[i]` in array-producing `for`. By contrast, `catch |err|` binds only the plain error tag when no payload exists, carrying no ownership or borrow origin.)*
+
 #### Semantics
 
 - **Structured Task Nursery (`AstGen.gigScopeBlockExpr`, `Sema.girGigScopeBegin`):**

@@ -769,7 +769,8 @@ fn loadGirZoirCache(
     const unchanged_metadata =
         stat.size == header.stat_size and
         stat.mtime.nanoseconds == header.stat_mtime and
-        stat.inode == header.stat_inode;
+        stat.inode == header.stat_inode and
+        (mode != .zig or header.unused == Gir.Header.format_version);
 
     if (!unchanged_metadata) {
         return .stale;
@@ -1086,7 +1087,42 @@ pub fn ensureFilePopulated(pt: Zcu.PerThread, file_index: Zcu.File.Index) (Alloc
     errdefer pt.destroyNamespace(new_namespace_index);
     try pt.scanNamespace(new_namespace_index, struct_decl.decls);
     if (zcu.comp.debugIncremental()) try zcu.incremental_debug_state.newType(zcu, wip.index);
-    zcu.setFileRootType(file_index, wip.finish(ip, new_namespace_index));
+    const root_ty = wip.finish(ip, new_namespace_index);
+    zcu.setFileRootType(file_index, root_ty);
+    try pt.populateSimpleFileRootOptions(file, root_ty);
+}
+
+fn populateSimpleFileRootOptions(pt: Zcu.PerThread, file: *Zcu.File, root_ty: InternPool.Index) Allocator.Error!void {
+    const zcu = pt.zcu;
+    const gir = file.gir orelse return;
+    const root_opts_idx = gir.extra[@backingInt(Gir.ExtraIndex.root_options)];
+    if (root_opts_idx == 0) {
+        _ = zcu.gig_type_options.remove(root_ty);
+        return;
+    }
+    const header = gir.extraData(Gir.Inst.GigRootOptions, root_opts_idx);
+    var opts: Zcu.GigTypeOptions = .{};
+    var extra_idx = header.end;
+    for (0..header.data.options_len) |_| {
+        const item = gir.extraData(Gir.Inst.GigRootOption, extra_idx);
+        extra_idx = item.end + item.data.body_len;
+        if (item.data.body_len != 0) continue;
+        const name = gir.nullTerminatedString(item.data.name);
+        if (mem.eql(u8, name, "must_consume")) {
+            opts.must_consume = true;
+        } else if (mem.eql(u8, name, "interior_mutable")) {
+            opts.interior_mutable = true;
+        } else if (mem.eql(u8, name, "unsafe_init")) {
+            opts.unsafe_init = true;
+        } else if (mem.eql(u8, name, "unsafe_send")) {
+            opts.unsafe_send = true;
+        } else if (mem.eql(u8, name, "unsafe_sync")) {
+            opts.unsafe_sync = true;
+        } else if (mem.eql(u8, name, "wipe_on_drop")) {
+            opts.wipe_on_drop = true;
+        }
+    }
+    try zcu.gig_type_options.put(zcu.gpa, root_ty, opts);
 }
 
 const UpdateUnitError = Allocator.Error || Io.Cancelable || error{
@@ -2427,6 +2463,9 @@ fn updateFileRootStructType(pt: Zcu.PerThread, file_index: Zcu.File.Index) Alloc
         const decls = file.gir.?.getStructDecl(.main_struct_inst).decls;
         try pt.scanNamespace(loaded_struct.namespace, decls);
         zcu.namespacePtr(loaded_struct.namespace).generation = zcu.generation;
+        const root_ty = zcu.fileRootType(file_index);
+        _ = zcu.gig_root_opts_resolved.remove(root_ty);
+        try pt.populateSimpleFileRootOptions(file, root_ty);
     }
 }
 
@@ -3630,6 +3669,7 @@ fn analyzeFuncBodyInner(
         sema.gig_active_unwind_drops.clearRetainingCapacity();
         sema.gig_fold_slot_loads.clearRetainingCapacity();
         sema.gig_fold_slot_stores.clearRetainingCapacity();
+        sema.gig_wipe_const_slots.clearRetainingCapacity();
     }
     return .{
         .instructions = sema.air_instructions.slice(),

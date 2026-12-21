@@ -1,4 +1,6 @@
-// EXPECT-OUTPUT: plain_wiped=0|unique_field_drop_then_wipe=D7;0|moved_no_wipe=99;D9;0
+// ALSO: release
+// ALSO: c-backend
+// EXPECT-STDOUT: plain=0|rt=0|var=0:0|copy=187:0:0|union=0:77|comp=0:0:0|udrop=D7;0|moved=D9;99;D9;0
 const std = @import("std");
 
 const Secret = struct(.wipe_on_drop) {
@@ -8,7 +10,7 @@ const Secret = struct(.wipe_on_drop) {
 const Child = struct {
     id: u32,
     pub fn deinit(self: unique Child) void {
-        std.debug.print("D{d};", .{self.id});
+        std.Io.Writer.stdout().print("D{d};", .{self.id}) catch {};
     }
 };
 
@@ -17,11 +19,24 @@ const WrappedSecret = struct(.wipe_on_drop) {
     key: [8]u8,
 };
 
-fn testPlainWipe() u8 {
-    const slot_addr: usize = unsafe blk: {
+const PaddedPayload = struct {
+    pad: u64,
+    sec: Secret,
+};
+
+const SecretUnion = union(enum) {
+    secret: PaddedPayload,
+    plain: u64,
+};
+
+noinline fn makeSecret(byte: u8) Secret {
+    return .{ .bytes = @splat(byte) };
+}
+
+noinline fn testPlainComptimeConstWipe() u8 {
+    const slot_addr: usize = blk: {
         const s: Secret = .{ .bytes = @splat(0xaa) };
-        const p: *raw const Secret = @ptrCast(&s);
-        break :blk @intFromPtr(p);
+        break :blk unsafe(@intFromPtr(@as(*raw const Secret, @ptrCast(&s))));
     };
     return unsafe blk: {
         const p: *raw volatile [16]u8 = @ptrFromInt(slot_addr);
@@ -29,11 +44,120 @@ fn testPlainWipe() u8 {
     };
 }
 
-fn testFieldDropThenWipe() u8 {
-    const slot_addr: usize = unsafe blk: {
+noinline fn testPlainRuntimeConstWipe() u8 {
+    const slot_addr: usize = blk: {
+        const s = makeSecret(0xcc);
+        break :blk unsafe(@intFromPtr(@as(*raw const Secret, @ptrCast(&s))));
+    };
+    return unsafe blk: {
+        const p: *raw volatile [16]u8 = @ptrFromInt(slot_addr);
+        break :blk p.*[0] | p.*[15];
+    };
+}
+
+noinline fn testVarOverwriteAndScopeWipe() [2]u8 {
+    var mid_byte: u8 = 0xff;
+    const slot_addr: usize = blk: {
+        var s = makeSecret(0xdd);
+        const addr = unsafe(@intFromPtr(@as(*raw const Secret, @ptrCast(&s))));
+        s = makeSecret(0xee);
+        mid_byte = s.bytes[0];
+        break :blk addr;
+    };
+    const end_byte: u8 = unsafe blk: {
+        const p: *raw volatile [16]u8 = @ptrFromInt(slot_addr);
+        break :blk p.*[0] | p.*[15];
+    };
+    return .{ mid_byte ^ 0xee, end_byte };
+}
+
+noinline fn testCopyDoesNotWipeLiveSource() [3]u8 {
+    var live_after_inner: u8 = 0;
+    var addr_a: usize = 0;
+    var addr_b: usize = 0;
+    {
+        const a = makeSecret(0xbb);
+        addr_a = unsafe(@intFromPtr(@as(*raw const Secret, @ptrCast(&a))));
+        {
+            const b = a;
+            addr_b = unsafe(@intFromPtr(@as(*raw const Secret, @ptrCast(&b))));
+            std.debug.assert(b.bytes[0] == 0xbb);
+        }
+        // `b` dropped and wiped its own slot, leaving `a` intact!
+        live_after_inner = a.bytes[0];
+    }
+    const wiped_a: u8 = unsafe blk: {
+        const pa: *raw volatile [16]u8 = @ptrFromInt(addr_a);
+        break :blk pa.*[0] | pa.*[15];
+    };
+    const wiped_b: u8 = unsafe blk: {
+        const pb: *raw volatile [16]u8 = @ptrFromInt(addr_b);
+        break :blk pb.*[0] | pb.*[15];
+    };
+    return .{ live_after_inner, wiped_a, wiped_b };
+}
+
+noinline fn testUnionWipe() [2]u64 {
+    var sec_offset: usize = 0;
+    const u_addr: usize = blk: {
+        const u: SecretUnion = .{ .secret = .{ .pad = 0x1122334455667788, .sec = makeSecret(0x77) } };
+        const au = unsafe(@intFromPtr(@as(*raw const SecretUnion, @ptrCast(&u))));
+        const as = unsafe(@intFromPtr(@as(*raw const Secret, @ptrCast(&u.secret.sec))));
+        sec_offset = as - au;
+        break :blk au;
+    };
+    const wiped_sec: u64 = unsafe blk: {
+        const p: *raw volatile [16]u8 = @ptrFromInt(u_addr + sec_offset);
+        break :blk p.*[0] | p.*[15];
+    };
+    const plain_val: u64 = blk: {
+        const u_plain: SecretUnion = .{ .plain = 77 };
+        break :blk switch (u_plain) {
+            .plain => |v| v,
+            .secret => 0,
+        };
+    };
+    return .{ wiped_sec, plain_val };
+}
+
+noinline fn testCompositesWipe() [3]u8 {
+    var opt_pl_addr: usize = 0;
+    {
+        const o: ?Secret = makeSecret(0x31);
+        if (o) |*pl| {
+            opt_pl_addr = unsafe(@intFromPtr(@as(*raw const Secret, @ptrCast(pl))));
+        }
+    }
+    var eu_pl_addr: usize = 0;
+    {
+        const e: error{Fail}!Secret = makeSecret(0x32);
+        if (e) |*pl| {
+            eu_pl_addr = unsafe(@intFromPtr(@as(*raw const Secret, @ptrCast(pl))));
+        } else |_| {}
+    }
+    const arr_addr: usize = blk: {
+        const ar: [2]Secret = .{ makeSecret(0x33), makeSecret(0x34) };
+        break :blk unsafe(@intFromPtr(@as(*raw const [2]Secret, @ptrCast(&ar))));
+    };
+    const w1: u8 = unsafe blk: {
+        const p: *raw volatile [16]u8 = @ptrFromInt(opt_pl_addr);
+        break :blk p.*[0] | p.*[15];
+    };
+    const w2: u8 = unsafe blk: {
+        const p: *raw volatile [16]u8 = @ptrFromInt(eu_pl_addr);
+        break :blk p.*[0] | p.*[15];
+    };
+    const w3: u8 = unsafe blk: {
+        const p: *raw volatile [32]u8 = @ptrFromInt(arr_addr);
+        break :blk p.*[0] | p.*[31];
+    };
+    return .{ w1, w2, w3 };
+}
+
+noinline fn testFieldDropThenWipe() u8 {
+    const slot_addr: usize = blk: {
         const w: unique WrappedSecret = .{ .child = .{ .id = 7 }, .key = @splat(0x55) };
-        const p: *raw const WrappedSecret = @ptrCast(&w);
-        break :blk @intFromPtr(p);
+        break :blk unsafe(@intFromPtr(@as(*raw const WrappedSecret, @ptrCast(&w))));
     };
     return unsafe blk: {
         const p: *raw volatile [8]u8 = @ptrFromInt(slot_addr + @offsetOf(WrappedSecret, "key"));
@@ -41,24 +165,41 @@ fn testFieldDropThenWipe() u8 {
     };
 }
 
-fn testMovedOutDoesNotWipeBeforeDrop(cond: bool) u8 {
+noinline fn testMovedOutDoesNotWipeBeforeDrop(cond: bool) u8 {
     const kept: ?unique WrappedSecret = blk: {
         const w: unique WrappedSecret = .{ .child = .{ .id = 9 }, .key = @splat(99) };
         if (cond) break :blk move w;
         break :blk null;
     };
-    const b = if (kept) |k| k.key[0] else 0;
-    return b;
+    return if (move kept) |k| k.key[0] else 0;
 }
 
-pub fn main() void {
-    const r1 = testPlainWipe();
-    std.debug.print("plain_wiped={d}|unique_field_drop_then_wipe=", .{r1});
-    const r2 = testFieldDropThenWipe();
-    std.debug.print("{d}|moved_no_wipe=", .{r2});
-    const r3 = testMovedOutDoesNotWipeBeforeDrop(true);
-    std.debug.print("{d};", .{r3});
-    // Also verify non-moved path destroys & wipes cleanly.
-    const r4 = testMovedOutDoesNotWipeBeforeDrop(false);
-    std.debug.print("{d}\n", .{r4});
+pub fn main() !void {
+    const out = std.Io.Writer.stdout();
+    const r_plain = testPlainComptimeConstWipe();
+    const r_rt = testPlainRuntimeConstWipe();
+    const r_var = testVarOverwriteAndScopeWipe();
+    const r_copy = testCopyDoesNotWipeLiveSource();
+    const r_union = testUnionWipe();
+    const r_comp = testCompositesWipe();
+    try out.print("plain={d}|rt={d}|var={d}:{d}|copy={d}:{d}:{d}|union={d}:{d}|comp={d}:{d}:{d}|udrop=", .{
+        r_plain,
+        r_rt,
+        r_var[0],
+        r_var[1],
+        r_copy[0],
+        r_copy[1],
+        r_copy[2],
+        r_union[0],
+        r_union[1],
+        r_comp[0],
+        r_comp[1],
+        r_comp[2],
+    });
+    const r_udrop = testFieldDropThenWipe();
+    try out.print("{d}|moved=", .{r_udrop});
+    const m1 = testMovedOutDoesNotWipeBeforeDrop(true);
+    try out.print("{d};", .{m1});
+    const m2 = testMovedOutDoesNotWipeBeforeDrop(false);
+    try out.print("{d}\n", .{m2});
 }

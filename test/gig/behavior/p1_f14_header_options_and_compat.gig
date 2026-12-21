@@ -1,4 +1,9 @@
-// EXPECT-OUTPUT: f14_ok
+// ALSO: c-backend
+// EXPECT-WARNING: deprecated type marker 'must_consume'
+// EXPECT-WARNING: deprecated type marker 'SendRequiresSend'
+// EXPECT-WARNING: deprecated marker query 'unsafe_init'
+// EXPECT-WARNING: deprecated marker query 'unsafeSend'
+// EXPECT-STDOUT: f14_ok
 const std = @import("std");
 
 const HeaderType = struct(.must_consume, .unsafe_init, .interior_mutable, .unsafe_send_if_send = u32, .unsafe_sync_if_sync = u64) {
@@ -17,17 +22,27 @@ const BothSpellings = struct(.must_consume = false, .unsafe_init) {
     x: u32,
 };
 
-pub fn main() void {
+// H4a: dual Send requirement spellings merge into both requirements in `@typeInfo`.
+const DualSendReq = struct(.unsafe_send_if_send = u32) {
+    pub const SendRequiresSend = u64;
+    x: u32,
+};
+
+pub fn main() !void {
     comptime {
         const hi = @typeInfo(HeaderType).@"struct".options;
         if (!hi.must_consume or !hi.unsafe_init or !hi.interior_mutable) @compileError("header bools");
         if (!hi.unsafe_send or hi.unsafe_send_if_send.? != u32) @compileError("header send");
         if (!hi.unsafe_sync or hi.unsafe_sync_if_sync.? != u64) @compileError("header sync");
 
-        // H5: `@hasDecl` and field compat answer from options on header-spelled type.
+        // H5: `@hasDecl` and field compat answer from options on header-spelled type (including `T.unsafeSend`/`T.unsafeSync`).
         if (!@hasDecl(HeaderType, "unsafe_init") or !HeaderType.unsafe_init) @compileError("compat unsafe_init");
         if (!@hasDecl(HeaderType, "must_consume") or !HeaderType.must_consume) @compileError("compat must_consume");
         if (!@hasDecl(HeaderType, "unsafeSend") or !@hasDecl(HeaderType, "unsafeSync")) @compileError("compat send/sync");
+        const send_fn = &HeaderType.unsafeSend;
+        const sync_fn = &HeaderType.unsafeSync;
+        _ = send_fn;
+        _ = sync_fn;
 
         // H4 + H5: legacy-marker type populates `@typeInfo` options.
         const li = @typeInfo(LegacyType).@"struct".options;
@@ -36,6 +51,15 @@ pub fn main() void {
         // H4a: both spellings merged conservatively.
         const bi = @typeInfo(BothSpellings).@"struct".options;
         if (!bi.must_consume or !bi.unsafe_init) @compileError("both spellings merge");
+
+        const di = @typeInfo(DualSendReq).@"struct".options;
+        if (!di.unsafe_send or di.unsafe_send_if_send.? != (u32, u64)) @compileError("dual send req merge");
+
+        // File-root struct header options in stdlib.
+        const io_opts = @typeInfo(std.Io).@"struct".options;
+        if (!io_opts.unsafe_init or !io_opts.unsafe_send or !io_opts.unsafe_sync) @compileError("Io root options");
+        const file_opts = @typeInfo(std.fs.File).@"struct".options;
+        if (!file_opts.must_consume or !file_opts.unsafe_init) @compileError("File root options");
     }
-    std.debug.print("f14_ok\n", .{});
+    try std.Io.Writer.stdout().writeAll("f14_ok\n");
 }

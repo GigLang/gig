@@ -197,6 +197,7 @@ fn expr(zg: *ZonGen, node: Ast.Node.Index, dest_node: Zoir.Node.Index) Allocator
         .container_decl_options,
         .container_decl_options_trailing,
         .container_option,
+        .root_container_options,
         .tagged_union,
         .tagged_union_trailing,
         .tagged_union_enum_tag,

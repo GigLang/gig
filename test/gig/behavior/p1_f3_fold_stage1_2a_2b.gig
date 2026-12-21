@@ -1,10 +1,12 @@
-// EXPECT-OUTPUT: s1=10:15:3,6:nf|s2a=4950:4950|s2b=sum=10;D10;|D10;D12;D15;rep=19;D19;|brk=3;D3;|D3;err
+// ALSO: release
+// ALSO: c-backend
+// EXPECT-STDOUT: s1=10:15:6,6:nf|s2a=4950:4950|s65=2145;D2145;|disc=D301;D302;2|s2b=sum=10;D10;|D10;D11;D13;D16;rep=20;D20;|brk=3;D3;|D3;err
 const std = @import("std");
 
 const Buf = struct {
     n: u32,
     pub fn deinit(self: unique Buf) void {
-        std.debug.print("D{d};", .{self.n});
+        std.Io.Writer.stdout().print("D{d};", .{self.n}) catch {};
     }
 };
 
@@ -40,7 +42,9 @@ fn rtRange(n: usize) usize {
     return for (acc: usize = 0; 0..n) |i| acc + i;
 }
 
-pub fn main() void {
+pub fn main() !void {
+    const out = std.Io.Writer.stdout();
+
     // Stage 1: comptime fold, single & multi-state, break + else.
     const ct_sum = comptime for (acc: u32 = 0; 1..5) |x| acc + @as(u32, @intCast(x));
     comptime {
@@ -52,7 +56,7 @@ pub fn main() void {
         if (x == 9) break x;
         break :blk seen;
     } else null;
-    std.debug.print("s1={d}:{d}:{d},{d}:{s}|", .{
+    try out.print("s1={d}:{d}:{d},{d}:{s}|", .{
         ct_sum,
         rt_s1,
         s_pair.@"0",
@@ -63,29 +67,48 @@ pub fn main() void {
     // Stage 2a: unrolled vs loop (N = 100 > 64) give identical result.
     const ct_100 = comptime for (acc: usize = 0; 0..100) |i| acc + i;
     const rt_100 = rtRange(100);
-    std.debug.print("s2a={d}:{d}|s2b=", .{ ct_100, rt_100 });
+    try out.print("s2a={d}:{d}|s65=", .{ ct_100, rt_100 });
+
+    // Moved owned input array with N = 65 (> 64) unrolls cleanly up to 256 (A7 / Stage 1-2 parity).
+    {
+        const arr65: [65]unique Buf = for (1..66) |i| Buf{ .n = @intCast(i) };
+        const folded65 = for (acc: unique Buf = .{ .n = 0 }; move arr65) |item| blk: {
+            const iv = item.n;
+            unsafe(std.mem.forget(move item));
+            break :blk addBuf(move acc, iv);
+        };
+        try out.print("{d};", .{folded65.n});
+    }
+
+    // Discard capture `|_|` on moved owned input array in fold drops each element cleanly.
+    try out.writeAll("|disc=");
+    {
+        const arr2: [2]unique Buf = .{ .{ .n = 301 }, .{ .n = 302 } };
+        const cnt = for (c: u32 = 0; move arr2) |_| c + 1;
+        try out.print("{d}|s2b=", .{cnt});
+    }
 
     // Stage 2b: runtime slice with owned state across move, replace, break, and early-exit return.
     const vals = [_]u32{ 1, 2, 3, 4 };
     {
         const b = stepMove(vals[0..]);
-        std.debug.print("sum={d};", .{b.n});
+        try out.print("sum={d};", .{b.n});
     }
-    std.debug.print("|", .{});
+    try out.writeAll("|");
     {
         const b = stepReplace(vals[0..]);
-        std.debug.print("rep={d};", .{b.n});
+        try out.print("rep={d};", .{b.n});
     }
-    std.debug.print("|", .{});
+    try out.writeAll("|");
     {
         const b = stepBreak(vals[0..]);
-        std.debug.print("brk={d};", .{b.n});
+        try out.print("brk={d};", .{b.n});
     }
-    std.debug.print("|", .{});
+    try out.writeAll("|");
     const try_out = stepTry(vals[0..]);
     if (move try_out) |b| {
-        std.debug.print("ok:{d}\n", .{b.n});
+        try out.print("ok:{d}\n", .{b.n});
     } else |_| {
-        std.debug.print("err\n", .{});
+        try out.writeAll("err\n");
     }
 }

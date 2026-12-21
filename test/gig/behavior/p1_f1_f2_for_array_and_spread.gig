@@ -1,10 +1,12 @@
-// EXPECT-OUTPUT: ct=1,4,9|map=11,12;D12;D11;|unwind=D2;D1;|in_unwind=D102;D101;D200;|spread=1,2,3,0,0,9|scan=1,3,6,10:10
+// ALSO: release
+// ALSO: c-backend
+// EXPECT-STDOUT: ct=1,4,9|map=11,12;D12;D11;|disc=D201;D202;7,7;|unwind=D2;D1;|in_unwind=D101;D200;D102;|s2a_ct=42|s2a_div=err|spread=1,2,3,0,0,9|scan=1,3,6,10:10
 const std = @import("std");
 
 const Res = struct {
     id: u32,
     pub fn deinit(self: unique Res) void {
-        std.debug.print("D{d};", .{self.id});
+        std.Io.Writer.stdout().print("D{d};", .{self.id}) catch {};
     }
 };
 
@@ -31,12 +33,18 @@ fn testOwnedInputEarlyExit() error{Boom}!void {
     _ = dst;
 }
 
-pub fn main() void {
+noinline fn testStage2aDiverge(flag: bool) error{ A, B }!u32 {
+    const arr: [100]u32 = for (0..100) |_| (if (flag) return error.A else return error.B);
+    return arr[0];
+}
+
+pub fn main() !void {
+    const out = std.Io.Writer.stdout();
     const ct = comptime for (1..4) |i| i * i;
     comptime {
         if (ct[0] != 1 or ct[1] != 4 or ct[2] != 9) @compileError("ct F1");
     }
-    std.debug.print("ct={d},{d},{d}|map=", .{ ct[0], ct[1], ct[2] });
+    try out.print("ct={d},{d},{d}|map=", .{ ct[0], ct[1], ct[2] });
 
     {
         const a: [2]unique Res = .{ .{ .id = 1 }, .{ .id = 2 } };
@@ -45,18 +53,34 @@ pub fn main() void {
             unsafe(std.mem.forget(move r));
             break :blk @as(unique Res, .{ .id = id });
         };
-        std.debug.print("{d},{d};", .{ b[0].id, b[1].id });
+        try out.print("{d},{d};", .{ b[0].id, b[1].id });
     }
 
-    std.debug.print("|unwind=", .{});
+    // Discard capture `|_|` on moved owned array drops every element cleanly (including N=0).
+    try out.writeAll("|disc=");
+    {
+        const empty: [0]unique Res = .{};
+        const ez: [0]u32 = for (move empty) |_| 7;
+        _ = ez;
+        const a2: [2]unique Res = .{ .{ .id = 201 }, .{ .id = 202 } };
+        const d2: [2]u32 = for (move a2) |_| 7;
+        try out.print("{d},{d};", .{ d2[0], d2[1] });
+    }
+
+    try out.writeAll("|unwind=");
     testEarlyExit() catch {};
 
-    std.debug.print("|in_unwind=", .{});
+    try out.writeAll("|in_unwind=");
     testOwnedInputEarlyExit() catch {};
+
+    // Stage 2a with comptime_int body (`N = 100 > 64`) falls back cleanly without AIR crash.
+    const s2a_ct = for (0..100) |_| 42;
+    const s2a_div_str = if (testStage2aDiverge(true)) |_| "ok" else |_| "err";
+    try out.print("|s2a_ct={d}|s2a_div={s}", .{ s2a_ct[99], s2a_div_str });
 
     const tail_arr = [_]u32{ 2, 3 };
     const sp: [6]u32 = .{ 1, ..tail_arr, ..@splat(0), 9 };
-    std.debug.print("|spread={d},{d},{d},{d},{d},{d}", .{ sp[0], sp[1], sp[2], sp[3], sp[4], sp[5] });
+    try out.print("|spread={d},{d},{d},{d},{d},{d}", .{ sp[0], sp[1], sp[2], sp[3], sp[4], sp[5] });
 
     // P3 + P6: F1 body mutates an outer `var` in source order (scan pattern).
     var carry: u32 = 0;
@@ -64,5 +88,5 @@ pub fn main() void {
         carry += x;
         break :step carry;
     };
-    std.debug.print("|scan={d},{d},{d},{d}:{d}\n", .{ prefix[0], prefix[1], prefix[2], prefix[3], carry });
+    try out.print("|scan={d},{d},{d},{d}:{d}\n", .{ prefix[0], prefix[1], prefix[2], prefix[3], carry });
 }

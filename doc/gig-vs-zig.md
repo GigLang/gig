@@ -70,21 +70,31 @@ into a linear one: dropping it silently is an error, it has to be moved into a f
 ### Structured concurrency
 
 ```gig
-const total = blk: {
-    scope {
-        const a = spawn load(x);
-        const b = spawn load(y);
-        break :blk (join a) + (join b);
-    }
+const total = scope blk: {
+    const a = spawn load(x);
+    const b = spawn load(y);
+    break :blk (join a) + (join b);
 };
 ```
 
 `spawn` returns an affine `Task(R)`; `join` consumes it and yields `R`. The handle cannot leave its `scope`,
-and a task cannot borrow memory that dies before the scope does. On an error exit the scope is canceled and
-every task is still finished before the scope is left.
+and a task cannot borrow memory that dies before the scope does. Reaching the end of the `scope`'s block, or
+`break :blk v` targeting the `scope`'s own label (`scope blk: { ... }`), drains remaining tasks without
+canceling. Any exit past the `scope` (an unhandled `try` error, `return`, or `break` to a label *outside* the
+`scope`) cancels unfinished tasks first and still waits for every task to finish before leaving the scope.
 
 By default tasks are cooperative fibers (`std.lang.yieldNow()` and `checkCancel()` are the suspension and
 cancellation points). `scope(io)` with `std.Io.Threaded` runs each task on its own OS thread.
+
+### `for` capture ownership vs `catch` captures
+
+By-value captures of owned (`unique` / `must_consume`) elements in `for` (statement `for`, array-producing
+`for`, and fold `for`) require passing an array value with explicit `move` (`for (move arr) |x| ...`), which
+destructures `arr` once into independent per-element owners and drops any un-moved element at iteration exit or
+early unwind. Capturing owned elements by value from a slice or reference (`for (slice) |x|` or `for (&arr) |x|`)
+is a compile error; borrow elements via `|*x|` (or index `&arr[i]` in array-producing `for`). By contrast,
+`expr catch |err| ...` captures only the plain `error` tag after an owned payload was never produced, so `err`
+is always a copyable value with no ownership transfer.
 
 ### Tail calls instead of loops with state
 

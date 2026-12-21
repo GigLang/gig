@@ -45,10 +45,12 @@ pub const Header = extern struct {
     /// we read and write undefined bytes to the file system. This is harmless, but
     /// it's essentially free to have a zero field here and makes the warning go away,
     /// making it more likely that following Valgrind warnings will be taken seriously.
-    unused: u32 = 0,
+    unused: u32 = format_version,
     stat_inode: Io.File.INode,
     stat_size: u64,
     stat_mtime: i128,
+
+    pub const format_version: u32 = 2;
 };
 
 pub const ExtraIndex = enum(u32) {
@@ -58,6 +60,9 @@ pub const ExtraIndex = enum(u32) {
     /// If this is 0, this file contains no imports. Otherwise there is a `Imports`
     /// payload at this index.
     imports,
+    /// If this is 0, this file has no top-level `struct(...);` header options.
+    /// Otherwise there is a `GigRootOptions` payload at this index.
+    root_options,
 
     _,
 };
@@ -1430,7 +1435,6 @@ pub const Inst = struct {
                 .validate_array_init_result_ty,
                 .validate_ptr_array_init,
                 .validate_ref_ty,
-                .validate_const,
                 => true,
 
                 .param,
@@ -1658,6 +1662,7 @@ pub const Inst = struct {
                 .validate_array_init_ref_ty,
                 .array_init_elem_type,
                 .array_init_elem_ptr,
+                .validate_const,
                 => false,
 
                 .extended => switch (data.extended.opcode) {
@@ -2246,6 +2251,9 @@ pub const Inst = struct {
         gig_for_array,
         /// F3 fold `for (states; inputs) |caps| body [else else_body]` (`GigForFold`).
         gig_for_fold,
+        /// Enforces Proposal 1 explicit `move` (`G5`/`S2`/`A4`/`B1`) when `UnNode.operand` resolves to an owned type.
+        /// `small` encodes the syntactic position kind for diagnostics.
+        gig_require_explicit_move,
         /// F14 / F11 container header options (`struct(.must_consume, ...)`).
         gig_container_options,
         /// `unsafe { ... }` explicit unsafe boundary block.
@@ -3448,6 +3456,8 @@ pub const Inst = struct {
         body_len: u32,
         else_body_len: u32,
         has_else: u32,
+        body_fresh_lo: u32,
+        body_fresh_hi: u32,
     };
 
     pub const GigContainerOption = struct {
@@ -3460,6 +3470,18 @@ pub const Inst = struct {
     pub const GigContainerOptions = struct {
         node: Ast.Node.Offset,
         target_type: Ref,
+        options_len: u32,
+    };
+
+    pub const GigRootOption = struct {
+        name: NullTerminatedString,
+        body_len: u32,
+        node: Ast.Node.Offset,
+    };
+
+    /// Trailing: `options_len` (`GigRootOption` followed by `body_len` `Inst.Index` words).
+    pub const GigRootOptions = struct {
+        node: Ast.Node.Offset,
         options_len: u32,
     };
 
@@ -4723,6 +4745,7 @@ fn findTrackableInner(
                 .gig_place_read,
                 .gig_place_commit,
                 .gig_var_ptr_cast,
+                .gig_require_explicit_move,
                 => return,
 
                 .gig_unsafe_block => {

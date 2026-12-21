@@ -217,6 +217,12 @@ pub fn resolveStructLayout(sema: *Sema, struct_ty: Type) CompileError!void {
     };
     defer block.instructions.deinit(gpa);
 
+    if (gir_index == .main_struct_inst) {
+        block.comptime_reason = .{ .reason = .{ .src = block.nodeOffset(.zero), .r = .{ .simple = .type } } };
+        try sema.ensureFileRootOptionsResolved(&block, block.nodeOffset(.zero), struct_ty);
+        try sema.gigCheckDeprecatedBodyMarkers(&block, block.nodeOffset(.zero), struct_ty);
+    }
+
     // There may be old field names in here from a previous update.
     struct_obj.field_name_map.get(ip).clearRetainingCapacity();
 

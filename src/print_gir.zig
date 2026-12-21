@@ -689,6 +689,13 @@ const Writer = struct {
                 try stream.print("states={d}, inputs={d}, body={d})) ", .{ inst_data.states_len, inst_data.inputs_len, inst_data.body_len });
                 try self.writeSrcNode(stream, inst_data.node);
             },
+            .gig_require_explicit_move => {
+                const inst_data = self.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+                try stream.print("kind={d}, ", .{extended.small});
+                try self.writeInstRef(stream, inst_data.operand);
+                try stream.writeAll(")) ");
+                try self.writeSrcNode(stream, inst_data.node);
+            },
             .gig_container_options => {
                 const inst_data = self.code.extraData(Gir.Inst.GigContainerOptions, extended.operand).data;
                 try stream.print("options={d})) ", .{inst_data.options_len});

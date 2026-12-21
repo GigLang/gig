@@ -623,6 +623,7 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
         .container_decl_options,
         .container_decl_options_trailing,
         .container_option,
+        .root_container_options,
         .container_decl,
         .container_decl_trailing,
         .container_decl_arg,

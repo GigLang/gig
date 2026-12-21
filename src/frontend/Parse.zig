@@ -282,6 +282,60 @@ fn parseContainerMembers(p: *Parse) Error!Members {
     // Skip container doc comments.
     while (p.eatToken(.container_doc_comment)) |_| {}
 
+    // F14: allow `struct(.opt1, .opt2 = expr);` header options at the top of a file-root struct.
+    if (p.nodes.len == 1 and p.tokenTag(p.tok_i) == .keyword_struct and p.tokenTag(p.tok_i + 1) == .l_paren) {
+        const struct_tok = p.nextToken(); // struct
+        _ = p.nextToken(); // (
+        const opts_top = p.scratch.items.len;
+        var ok = true;
+        while (true) {
+            if (p.eatToken(.r_paren) != null) break;
+            if (p.tokenTag(p.tok_i) == .period and p.tokenTag(p.tok_i + 1) == .identifier) {
+                _ = p.nextToken(); // .
+                const opt_name_tok = p.nextToken(); // identifier
+                const opt_val: Node.OptionalIndex = if (p.eatToken(.equal) != null) blk: {
+                    const v = p.expectExpr() catch |err| switch (err) {
+                        error.OutOfMemory => |e| return e,
+                        error.ParseError => {
+                            ok = false;
+                            break :blk .none;
+                        },
+                    };
+                    break :blk v.toOptional();
+                } else .none;
+                const opt_node = try p.addNode(.{
+                    .tag = .container_option,
+                    .main_token = opt_name_tok,
+                    .data = .{ .opt_node = opt_val },
+                });
+                try p.scratch.append(p.gpa, opt_node);
+            } else {
+                try p.warnExpected(.period);
+                ok = false;
+                break;
+            }
+            if (p.eatToken(.comma) != null) continue;
+            if (p.eatToken(.r_paren) != null) break;
+            try p.warnExpected(.r_paren);
+            ok = false;
+            break;
+        }
+        if (ok) {
+            try p.expectSemicolon(.expected_semi_after_decl, false);
+            const opts_span = try p.listToSpan(p.scratch.items[opts_top..]);
+            p.scratch.shrinkRetainingCapacity(opts_top);
+            const root_opts_node = try p.addNode(.{
+                .tag = .root_container_options,
+                .main_token = struct_tok,
+                .data = .{ .extra_range = opts_span },
+            });
+            try p.scratch.append(p.gpa, root_opts_node);
+        } else {
+            p.scratch.shrinkRetainingCapacity(opts_top);
+            p.findNextContainerMember();
+        }
+    }
+
     var trailing = false;
     while (true) {
         const doc_comment = try p.eatDocComments();

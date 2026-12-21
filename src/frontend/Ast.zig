@@ -655,6 +655,7 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
         .array_type,
         .array_type_sentinel,
         .error_value,
+        .root_container_options,
         => return tree.nodeMainToken(n) - end_offset,
 
         .array_init_dot,
@@ -1356,6 +1357,17 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
             const extra = tree.extraData(extra_index, Node.ContainerDeclOptions);
             return extra.rbrace_token + end_offset;
         },
+        .root_container_options => {
+            const range = tree.nodeData(n).extra_range;
+            if (range.start == range.end) {
+                return tree.nodeMainToken(n) + 3 + end_offset;
+            }
+            const last_opt: Node.Index = @fromBackingInt(tree.extra_data[@backingInt(range.end) - 1]);
+            var tok = tree.lastToken(last_opt) + 1;
+            if (tree.tokenTag(tok) == .comma) tok += 1;
+            if (tree.tokenTag(tok) == .r_paren) tok += 1;
+            return tok + end_offset;
+        },
         .array_type_sentinel => {
             _, const extra_index = tree.nodeData(n).node_and_extra;
             const extra = tree.extraData(extra_index, Node.ArrayTypeSentinel);
@@ -1863,12 +1875,26 @@ pub fn containerDeclOptions(tree: Ast, node: Node.Index) full.ContainerDecl {
 }
 
 pub fn containerDeclRoot(tree: Ast) full.ContainerDecl {
+    const decls = tree.rootDecls();
+    if (decls.len > 0 and tree.nodeTag(decls[0]) == .root_container_options) {
+        const opts_range = tree.nodeData(decls[0]).extra_range;
+        return .{
+            .layout_token = null,
+            .ast = .{
+                .main_token = tree.nodeMainToken(decls[0]),
+                .enum_token = null,
+                .members = decls[1..],
+                .arg = .none,
+                .options = tree.extraDataSlice(opts_range, Node.Index),
+            },
+        };
+    }
     return .{
         .layout_token = null,
         .ast = .{
             .main_token = 0,
             .enum_token = null,
-            .members = tree.rootDecls(),
+            .members = decls,
             .arg = .none,
         },
     };
@@ -3974,6 +4000,9 @@ pub const Node = struct {
         /// `struct/union/enum(..., .opt, ...) { members, }` (trailing comma on last member).
         /// `data` is `.extra_and_opt_node` (`Node.ContainerDeclOptions`, optional backing/tag arg).
         container_decl_options_trailing,
+        /// `struct(.opt1, .opt2 = expr);` at the root of a `.gig` file (F14).
+        /// `data` is `.extra_range` (`Node.Index` of `.container_option`). `main_token` is `struct`.
+        root_container_options,
         /// `tail return expr` guaranteed tail-call return expression.
         /// `data` is `.node` (call expr). `main_token` is `tail`, `main_token + 1` is `return`.
         tail_return,

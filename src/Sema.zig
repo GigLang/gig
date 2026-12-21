@@ -178,6 +178,8 @@ gig_active_unwind_drops: std.AutoHashMapUnmanaged(Gir.Inst.Index, []const Air.In
 gig_fold_slot_loads: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 /// Stage 2b fold slot `.store`/`.store_safe` instructions (L1/L2: stores into empty slot without drop flag).
 gig_fold_slot_stores: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+/// F11 (W1): `.load` of a `const` `.wipe_on_drop` binding's dedicated stack slot -> its canonical `const_ptr`.
+gig_wipe_const_slots: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Ref) = .empty,
 
 /// The largest quota requested by `@setEvalBranchQuota` within the comptime call
 /// currently being analyzed.
@@ -1069,6 +1071,7 @@ pub fn deinit(sema: *Sema) void {
     sema.gig_active_unwind_drops.deinit(gpa);
     sema.gig_fold_slot_loads.deinit(gpa);
     sema.gig_fold_slot_stores.deinit(gpa);
+    sema.gig_wipe_const_slots.deinit(gpa);
     sema.air_instructions.deinit(gpa);
     sema.air_extra.deinit(gpa);
     sema.inst_map.deinit(gpa);
@@ -1572,6 +1575,7 @@ fn analyzeBodyInner(
                     },
                     .gig_for_array => try sema.girGigForArray(block, inst, extended),
                     .gig_for_fold => try sema.girGigForFold(block, inst, extended),
+                    .gig_require_explicit_move => try sema.girGigRequireExplicitMove(block, extended),
                     .gig_container_options => try sema.girGigContainerOptions(block, extended),
                     .gig_unsafe_block => try sema.girGigUnsafeBlock(block, inst, extended),
                     .gig_region_begin => try sema.girGigRegionBegin(block, extended),
@@ -1596,6 +1600,7 @@ fn analyzeBodyInner(
                     .gig_var_ptr_cast => try sema.girGigVarPtrCast(block, extended),
                 };
             },
+            .validate_const => try sema.girValidateConst(block, inst),
 
             // Instructions that we know can *never* be noreturn based solely on
             // their tag. We avoid needlessly checking if they are noreturn and
@@ -1689,11 +1694,6 @@ fn analyzeBodyInner(
             },
             .validate_ref_ty => {
                 try sema.girValidateRefTy(block, inst);
-                i += 1;
-                continue;
-            },
-            .validate_const => {
-                try sema.girValidateConst(block, inst);
                 i += 1;
                 continue;
             },
@@ -3485,8 +3485,9 @@ fn girAllocExtended(
 
     if (small.has_type) {
         try sema.ensureLayoutResolved(var_ty, var_src, if (small.is_const) .constant else .variable);
-        // Gig: an owned `const` with a `comptime` initializer gets a run-time slot (see `girAllocComptime`).
-        const gig_owned_const = small.is_const and !block.isComptime() and !block.is_typeof and var_ty.isAffine(zcu);
+        // Gig: an owned or `.wipe_on_drop` `const` with a `comptime` initializer gets a run-time slot (see `girAllocComptime`).
+        const gig_owned_const = small.is_const and !block.isComptime() and !block.is_typeof and
+            (var_ty.isAffine(zcu) or (var_ty.classify(zcu) == .runtime and zcu.gigTypeHasWipeOnDrop(var_ty, 0)));
         if (block.isComptime() or (small.is_comptime and !gig_owned_const) or var_ty.comptimeOnly(zcu)) {
             return sema.analyzeComptimeAlloc(block, var_src, var_ty, alignment);
         }
@@ -3548,9 +3549,11 @@ fn girAllocComptime(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileErr
     const var_src = block.nodeOffset(inst_data.src_node);
     const var_ty = try sema.resolveType(block, ty_src, inst_data.operand);
     try sema.ensureLayoutResolved(var_ty, var_src, .variable);
-    // Gig: a typed `const` of a destructuring with a `comptime` initializer. An owned value is a run-time
-    // value in run-time code (see `gigOwnComptimeValue`), so its slot is an ordinary run-time slot.
-    if (!block.isComptime() and !block.is_typeof and var_ty.isAffine(sema.pt.zcu)) {
+    // Gig: a typed `const` of a destructuring with a `comptime` initializer. An owned or `.wipe_on_drop`
+    // value needs a run-time slot so its ownership/wipe is tracked in run-time code.
+    if (!block.isComptime() and !block.is_typeof and
+        (var_ty.isAffine(sema.pt.zcu) or (var_ty.classify(sema.pt.zcu) == .runtime and sema.pt.zcu.gigTypeHasWipeOnDrop(var_ty, 0))))
+    {
         return sema.girAlloc(block, inst);
     }
     return sema.analyzeComptimeAlloc(block, var_src, var_ty, .none);
@@ -3641,10 +3644,10 @@ fn resolveComptimeKnownAllocPtr(sema: *Sema, block: *Block, alloc: Air.Inst.Ref,
     elem_ty.assertHasLayout(zcu);
 
     const alloc_inst = alloc.toIndex() orelse return null;
-    // Affine (`unique`) or interior-mutable bindings in runtime blocks have per-call identity/state and
-    // must not be constant-folded into read-only static `.uav` globals.
+    // Affine (`unique`), `.wipe_on_drop`, or interior-mutable bindings in runtime blocks have per-call
+    // identity/state and must not be constant-folded into read-only static `.uav` globals.
     if (!block.isComptime() and !block.is_typeof and
-        (elem_ty.isAffine(zcu) or (try sema.gigTypeHasInteriorMutability(block, block.nodeOffset(.zero), elem_ty, 0))))
+        (elem_ty.isAffine(zcu) or zcu.gigTypeHasWipeOnDrop(elem_ty, 0) or (try sema.gigTypeHasInteriorMutability(block, block.nodeOffset(.zero), elem_ty, 0))))
     {
         try sema.markMaybeComptimeAllocRuntime(block, alloc_inst);
         return null;
@@ -4494,15 +4497,39 @@ fn girValidateRefTy(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileErr
     }
 }
 
-fn girValidateConst(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!void {
-    if (!block.isComptime()) return;
-
+fn girValidateConst(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const un_node = sema.code.instructions.items(.data)[@backingInt(inst)].un_node;
     const src = block.nodeOffset(un_node.src_node);
     const init_ref = sema.resolveInst(un_node.operand);
-    if (!try sema.isComptimeKnown(init_ref)) {
-        return sema.failWithNeededComptime(block, src, null);
+    if (block.isComptime()) {
+        if (!try sema.isComptimeKnown(init_ref)) {
+            return sema.failWithNeededComptime(block, src, null);
+        }
+        return init_ref;
     }
+    if (block.is_typeof or block.unsafe_ctx) return init_ref;
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ty = sema.typeOf(init_ref);
+    if (ty.isGenericPoison() or ty.classify(zcu) != .runtime) return init_ref;
+    if (!zcu.gigTypeHasWipeOnDrop(ty, 0)) return init_ref;
+    if (ty.isAffine(zcu)) {
+        if (init_ref.toIndex()) |ir_idx| {
+            if (sema.air_instructions.items(.tag)[@backingInt(ir_idx)] == .load) {
+                return init_ref;
+            }
+        }
+    }
+    try sema.ensureLayoutResolved(ty, src, .constant);
+    const mut_ptr_ty = try pt.singleMutPtrType(ty);
+    const slot = try block.addTy(.alloc, mut_ptr_ty);
+    _ = try block.addBinOp(.store, slot, init_ref);
+    const const_ptr = try sema.makePtrConst(block, slot);
+    const loaded = try block.addTyOp(.load, ty, const_ptr);
+    if (loaded.toIndex()) |ld_idx| {
+        try sema.gig_wipe_const_slots.put(sema.gpa, ld_idx, const_ptr);
+    }
+    return loaded;
 }
 
 fn girValidateArrayInitRefTy(
@@ -5007,7 +5034,8 @@ fn girStoreToInferredPtr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) Compi
             // owned value is a run-time value from the point where it enters run-time code (see
             // `gigOwnComptimeValue`), so the slot of an owned `const` becomes an ordinary run-time slot.
             if (iac.is_const and !block.isComptime() and !block.is_typeof and
-                sema.resolveValue(operand) == null and sema.typeOf(operand).isAffine(sema.pt.zcu))
+                ((sema.resolveValue(operand) == null and sema.typeOf(operand).isAffine(sema.pt.zcu)) or
+                    (sema.typeOf(operand).classify(sema.pt.zcu) == .runtime and sema.pt.zcu.gigTypeHasWipeOnDrop(sema.typeOf(operand), 0))))
             {
                 const gpa = sema.gpa;
                 const alignment = iac.alignment;
@@ -27599,6 +27627,9 @@ fn fieldPtr(
                     if (try sema.namespaceLookupRef(block, src, child_type.getNamespaceIndex(zcu), field_name)) |inst| {
                         return inst;
                     }
+                    if (try sema.gigHeaderOptionCompatVal(block, src, child_type, field_name, false)) |compat_ref| {
+                        return sema.analyzeRef(block, src, compat_ref, .none);
+                    }
                     try sema.ensureLayoutResolved(child_type, src, .field_used);
                     if (child_type.unionTagType(zcu)) |enum_ty| {
                         if (enum_ty.enumFieldIndex(field_name, zcu)) |field_index| {
@@ -27613,6 +27644,9 @@ fn fieldPtr(
                     if (try sema.namespaceLookupRef(block, src, child_type.getNamespaceIndex(zcu), field_name)) |inst| {
                         return inst;
                     }
+                    if (try sema.gigHeaderOptionCompatVal(block, src, child_type, field_name, false)) |compat_ref| {
+                        return sema.analyzeRef(block, src, compat_ref, .none);
+                    }
                     try sema.ensureLayoutResolved(child_type, src, .field_used);
                     const field_index = child_type.enumFieldIndex(field_name, zcu) orelse {
                         return sema.failWithBadMemberAccess(block, child_type, field_name_src, field_name);
@@ -27624,6 +27658,9 @@ fn fieldPtr(
                 .@"struct", .@"opaque" => {
                     if (try sema.namespaceLookupRef(block, src, child_type.getNamespaceIndex(zcu), field_name)) |inst| {
                         return inst;
+                    }
+                    if (try sema.gigHeaderOptionCompatVal(block, src, child_type, field_name, false)) |compat_ref| {
+                        return sema.analyzeRef(block, src, compat_ref, .none);
                     }
                     return sema.failWithBadMemberAccess(block, child_type, field_name_src, field_name);
                 },
@@ -30645,12 +30682,11 @@ fn coerceInMemoryAllowedFns(
                     if (dest_info.param_types.len != src_info.param_types.len) return .fn_region_deps;
                     var origin_param_idx: ?usize = null;
                     var origin_param_ty: Type = undefined;
+                    var visited_layouts: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty;
+                    defer visited_layouts.deinit(sema.gpa);
                     for (src_info.param_types.get(ip), 0..) |p_ip, pi| {
                         const p_ty: Type = .fromInterned(p_ip);
-                        const p_base = p_ty.unwrapGigQual(zcu);
-                        if (p_base.zigTypeTag(zcu) == .@"struct" or p_base.zigTypeTag(zcu) == .@"union") {
-                            try sema.ensureLayoutResolved(p_base, src_src, .init);
-                        }
+                        try sema.gigEnsureOriginParamLayoutsResolved(p_ty, src_src, &visited_layouts);
                         if (p_ty.canCarryOrigin(zcu)) {
                             if (origin_param_idx != null) return .fn_region_deps;
                             origin_param_idx = pi;
@@ -30661,15 +30697,10 @@ fn coerceInMemoryAllowedFns(
                     if (pi >= 15) return .fn_region_deps;
                     const bit: u15 = @as(u15, 1) << @intCast(pi);
                     if ((d.direct & bit) == 0) return .fn_region_deps;
-                    if (origin_param_ty.zigTypeTag(zcu) == .pointer) {
-                        const child_ty = origin_param_ty.childType(zcu);
-                        const child_base = child_ty.unwrapGigQual(zcu);
-                        if (child_base.zigTypeTag(zcu) == .@"struct" or child_base.zigTypeTag(zcu) == .@"union") {
-                            try sema.ensureLayoutResolved(child_base, src_src, .init);
-                        }
-                        if (child_ty.containsBorrow(zcu) and (d.deref & bit) == 0) {
-                            return .fn_region_deps;
-                        }
+                    var visited_deref: std.AutoHashMapUnmanaged(InternPool.Index, void) = .empty;
+                    defer visited_deref.deinit(sema.gpa);
+                    if ((try sema.gigParamNeedsDeref(origin_param_ty, &visited_deref)) and (d.deref & bit) == 0) {
+                        return .fn_region_deps;
                     }
                 } else {
                     if ((s.direct & ~d.direct) != 0) return .fn_region_deps;
@@ -30735,6 +30766,105 @@ fn coerceInMemoryAllowedFns(
     }
 
     return .{ .ok = .none };
+}
+
+fn gigEnsureOriginParamLayoutsResolved(
+    sema: *Sema,
+    ty: Type,
+    src: LazySrcLoc,
+    visited: *std.AutoHashMapUnmanaged(InternPool.Index, void),
+) !void {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    if (ty.isGenericPoison()) return;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    const gop = try visited.getOrPut(sema.gpa, base);
+    if (gop.found_existing) return;
+    switch (ip.indexToKey(base)) {
+        .ptr_type => |p| try sema.gigEnsureOriginParamLayoutsResolved(.fromInterned(p.child), src, visited),
+        .opt_type => |child| try sema.gigEnsureOriginParamLayoutsResolved(.fromInterned(child), src, visited),
+        .error_union_type => |eu| try sema.gigEnsureOriginParamLayoutsResolved(.fromInterned(eu.payload_type), src, visited),
+        .array_type => |arr| try sema.gigEnsureOriginParamLayoutsResolved(.fromInterned(arr.child), src, visited),
+        .vector_type => |vec| try sema.gigEnsureOriginParamLayoutsResolved(.fromInterned(vec.child), src, visited),
+        .tuple_type => |tup| {
+            for (tup.types.get(ip)) |ft| {
+                try sema.gigEnsureOriginParamLayoutsResolved(.fromInterned(ft), src, visited);
+            }
+        },
+        .struct_type => {
+            if (!zcu.analysis_in_progress.contains(.wrap(.{ .type_layout = base }))) {
+                try sema.ensureLayoutResolved(.fromInterned(base), src, .init);
+            }
+            const st = ip.loadStructType(base);
+            for (st.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                try sema.gigEnsureOriginParamLayoutsResolved(.fromInterned(ft), src, visited);
+            }
+        },
+        .union_type => {
+            if (!zcu.analysis_in_progress.contains(.wrap(.{ .type_layout = base }))) {
+                try sema.ensureLayoutResolved(.fromInterned(base), src, .init);
+            }
+            const un = ip.loadUnionType(base);
+            for (un.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                try sema.gigEnsureOriginParamLayoutsResolved(.fromInterned(ft), src, visited);
+            }
+        },
+        else => {},
+    }
+}
+
+/// F12 (R3): returns true if dereferencing a reference inside `ty` can extract a nested borrow
+/// (e.g. `&Wrap`, `?&Wrap`, `Error!&Wrap`, `[N]&Wrap`, `(u32, &Wrap)`, or a struct/union containing `&Wrap`).
+fn gigParamNeedsDeref(
+    sema: *Sema,
+    ty: Type,
+    visited: *std.AutoHashMapUnmanaged(InternPool.Index, void),
+) Allocator.Error!bool {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    if (ty.isGenericPoison()) return false;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    const gop = try visited.getOrPut(sema.gpa, base);
+    if (gop.found_existing) return false;
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| blk: {
+            const child_ty: Type = .fromInterned(p.child);
+            if (!p.gig_flags.is_unique and !p.gig_flags.is_raw) {
+                break :blk child_ty.containsBorrow(zcu) or child_ty.containsRawPtr(zcu);
+            }
+            if (child_ty.containsBorrow(zcu)) break :blk true;
+            break :blk try sema.gigParamNeedsDeref(child_ty, visited);
+        },
+        .opt_type => |child| sema.gigParamNeedsDeref(.fromInterned(child), visited),
+        .error_union_type => |eu| sema.gigParamNeedsDeref(.fromInterned(eu.payload_type), visited),
+        .array_type => |arr| sema.gigParamNeedsDeref(.fromInterned(arr.child), visited),
+        .vector_type => |vec| sema.gigParamNeedsDeref(.fromInterned(vec.child), visited),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (try sema.gigParamNeedsDeref(.fromInterned(ft), visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            const st = ip.loadStructType(base);
+            for (st.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (try sema.gigParamNeedsDeref(.fromInterned(ft), visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            const un = ip.loadUnionType(base);
+            for (un.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (try sema.gigParamNeedsDeref(.fromInterned(ft), visited)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
 }
 
 fn callconvCoerceAllowed(
@@ -32262,9 +32392,20 @@ fn analyzeRef(
         },
     });
 
+    if (!block.isComptime() and !block.is_typeof) {
+        if (operand.toIndex()) |op_idx| {
+            if (sema.gig_wipe_const_slots.get(op_idx)) |const_ptr| {
+                const natural_align = operand_ty.abiAlignment(zcu);
+                if (alignment == .none or alignment.compare(.lte, natural_align)) {
+                    return block.addTyOp(.ptr_cast, ptr_type, const_ptr);
+                }
+            }
+        }
+    }
+
     if (sema.resolveValue(operand)) |val| {
         const allow_static_uav = block.isComptime() or block.is_typeof or
-            (!operand_ty.isAffine(zcu) and !(try sema.gigTypeHasInteriorMutability(block, src, operand_ty, 0)));
+            (!operand_ty.isAffine(zcu) and !zcu.gigTypeHasWipeOnDrop(operand_ty, 0) and !(try sema.gigTypeHasInteriorMutability(block, src, operand_ty, 0)));
         if (allow_static_uav) {
             switch (zcu.intern_pool.indexToKey(val.toIntern())) {
                 .@"extern" => |e| return sema.analyzeNavRef(block, src, e.owner_nav),
@@ -36405,6 +36546,11 @@ fn getExpectedBuiltinFnType(sema: *Sema, decl: Zcu.StdLangDecl) CompileError!Typ
             .return_type = .void_type,
             .is_noinline = true,
         }),
+        .__compatUnsafeMarker => try pt.funcType(.{
+            .param_types = &.{},
+            .return_type = .void_type,
+            .is_unsafe = true,
+        }),
 
         // `fn ([]const u8, ?usize) noreturn`
         .@"panic.call" => try pt.funcType(.{
@@ -36698,6 +36844,7 @@ fn girStructDecl(
         error.LostGirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,
     };
+    try sema.gigCheckDeprecatedBodyMarkers(block, src, ty);
 
     return .fromType(ty);
 }
@@ -36774,6 +36921,7 @@ fn girUnionDecl(
         error.LostGirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,
     };
+    try sema.gigCheckDeprecatedBodyMarkers(block, src, ty);
 
     return .fromType(ty);
 }
@@ -36829,6 +36977,7 @@ fn girEnumDecl(
         error.LostGirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,
     };
+    try sema.gigCheckDeprecatedBodyMarkers(block, src, ty);
 
     return .fromType(ty);
 }
@@ -36881,6 +37030,7 @@ fn girOpaqueDecl(
         error.LostGirContainerDecl => unreachable, // we literally just tracked it
         else => |e| return e,
     };
+    try sema.gigCheckDeprecatedBodyMarkers(block, src, ty);
 
     return .fromType(ty);
 }
@@ -37316,6 +37466,34 @@ fn girGigUnwindDrops(
     }
 }
 
+fn gigRefIsNoReturn(sema: *Sema, ref: Air.Inst.Ref) bool {
+    return ref == .unreachable_value or sema.typeOf(ref).isNoReturn(sema.pt.zcu);
+}
+
+fn girGigRequireExplicitMove(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    const operand = sema.resolveInst(extra.operand);
+    const ty = sema.typeOf(operand);
+    if (!ty.isGenericPoison() and ty.isAffine(sema.pt.zcu)) {
+        const ctx_desc: []const u8 = switch (extended.small) {
+            0 => "initial state value in fold 'for'",
+            1 => "next-state value in fold 'for'",
+            2 => "'else' value in fold 'for'",
+            3 => "'break' value in fold 'for'",
+            4 => "element value in array-producing 'for'",
+            5 => "element value in spread array literal",
+            else => "value",
+        };
+        return sema.fail(block, src, "moving owned {s} of type '{f}' requires explicit 'move'", .{ ctx_desc, ty.fmt(sema.pt.zcu) });
+    }
+    return operand;
+}
+
 fn gigResolveBodyInSubBlock(
     sema: *Sema,
     parent_block: *Block,
@@ -37465,24 +37643,29 @@ fn girGigForArray(
                 else => return sema.fail(block, inp_src, "array-producing 'for' input must be an array, reference to an array, or comptime range, found '{f}'", .{arr_ty.fmt(zcu)}),
             };
             const is_affine = elem_ty.isAffine(zcu);
-            if (is_affine and !is_discard) {
+            var is_affine_elem = false;
+            if (is_affine) {
                 if (is_ref_arr) {
-                    return sema.fail(
-                        block,
-                        inp_src,
-                        "cannot capture owned element type '{f}' by value from a reference in array-producing 'for'; iterate a range and borrow '&arr[i]' instead",
-                        .{elem_ty.fmt(zcu)},
-                    );
+                    if (!is_discard) {
+                        return sema.fail(
+                            block,
+                            inp_src,
+                            "cannot capture owned element type '{f}' by value from a reference in array-producing 'for'; iterate a range and borrow '&arr[i]' instead",
+                            .{elem_ty.fmt(zcu)},
+                        );
+                    }
+                } else {
+                    if (!is_moved_or_fresh) {
+                        return sema.fail(
+                            block,
+                            inp_src,
+                            "by-value capture of owned element type '{f}' in array-producing 'for' requires 'move' on the input array",
+                            .{elem_ty.fmt(zcu)},
+                        );
+                    }
+                    any_affine_input = true;
+                    is_affine_elem = true;
                 }
-                if (!is_moved_or_fresh) {
-                    return sema.fail(
-                        block,
-                        inp_src,
-                        "by-value capture of owned element type '{f}' in array-producing 'for' requires 'move' on the input array",
-                        .{elem_ty.fmt(zcu)},
-                    );
-                }
-                any_affine_input = true;
             }
             if (common_len) |cl| {
                 if (cl != inp_len) {
@@ -37494,7 +37677,7 @@ fn girGigForArray(
             ri.* = .{
                 .is_range = false,
                 .is_discard = is_discard,
-                .is_affine_elem = is_affine and !is_discard,
+                .is_affine_elem = is_affine_elem,
                 .start_val = 0,
                 .arr_ref = arr_ref,
                 .elem_ty = elem_ty,
@@ -37514,6 +37697,13 @@ fn girGigForArray(
 
     // Zero-length case: determine element type and return `[0]E{}`.
     if (n == 0) {
+        if (!block.isComptime() and !block.is_typeof and !block.unsafe_ctx) {
+            for (resolved_inputs) |ri| {
+                if (ri.is_affine_elem) {
+                    try sema.emitGigDropImpl(block, ri.src, ri.arr_ref, 0);
+                }
+            }
+        }
         const elem_ty: Type = if (target_array_ty) |tat|
             tat.unwrapGigQual(zcu).childType(zcu)
         else blk: {
@@ -37591,8 +37781,13 @@ fn girGigForArray(
         };
 
         const elem_res = try sema.gigResolveBodyInSubBlock(&then_blk, src, body, data.body_break_target);
-        if (elem_res == .unreachable_value) {
-            return sema.fail(block, src, "body of array-producing 'for' cannot unconditionally diverge", .{});
+        if (sema.gigRefIsNoReturn(elem_res)) {
+            // Iteration 0 unconditionally diverges (`n > 64 > 0`): emit iteration 0 directly without loop/load.
+            try block.instructions.append(gpa, cur_idx.toIndex().?);
+            try block.instructions.appendSlice(gpa, then_blk.instructions.items);
+            sema.air_instructions.set(@backingInt(exit_block_inst), .{ .tag = .unreach, .data = .{ .no_op = {} } });
+            sema.air_instructions.set(@backingInt(loop_inst), .{ .tag = .unreach, .data = .{ .no_op = {} } });
+            return .unreachable_value;
         }
         const elem_ty: Type = if (target_array_ty) |tat|
             tat.unwrapGigQual(zcu).childType(zcu)
@@ -37602,7 +37797,9 @@ fn girGigForArray(
             return sema.fail(block, src, "body of array-producing 'for' cannot have type 'void'", .{});
         }
 
-        const is_plain = !elem_ty.isAffine(zcu) and !elem_ty.containsBorrow(zcu) and !elem_ty.containsTaskHandle(zcu);
+        const is_plain = !elem_ty.comptimeOnly(zcu) and elem_ty.hasRuntimeBits(zcu) and
+            !elem_ty.isAffine(zcu) and !zcu.gigTypeHasWipeOnDrop(elem_ty, 0) and
+            !elem_ty.containsBorrow(zcu) and !elem_ty.containsTaskHandle(zcu);
         if (!is_plain) {
             if (n > unroll_limit) {
                 return sema.fail(
@@ -37612,9 +37809,11 @@ fn girGigForArray(
                     .{ elem_ty.fmt(zcu), unroll_limit, n },
                 );
             }
-            // Fall back to Stage 1 unrolled form (note: discard unused idx_ptr/loop placeholders; idx_ptr is dead).
+            // Fall back to Stage 1 unrolled form (discard unused idx_ptr/loop placeholders).
             _ = block.instructions.pop(); // store
             _ = block.instructions.pop(); // alloc
+            sema.air_instructions.set(@backingInt(exit_block_inst), .{ .tag = .unreach, .data = .{ .no_op = {} } });
+            sema.air_instructions.set(@backingInt(loop_inst), .{ .tag = .unreach, .data = .{ .no_op = {} } });
             break :stage2a;
         }
 
@@ -37723,15 +37922,19 @@ fn girGigForArray(
     for (0..n) |k| {
         var unwind_list: std.ArrayListUnmanaged(Air.Inst.Ref) = .empty;
         defer unwind_list.deinit(gpa);
-        // Unwind order (dropped in reverse): earlier produced elems first (dropped last -> k-1..0), then remaining input tail, then current iter owned captures.
-        for (0..k) |prev| try unwind_list.append(gpa, elem_refs[prev]);
+        // Unwind order (dropped in reverse): unconsumed input tail (bound first in rewrite) dropped last,
+        // earlier produced elems `e_(k-1)..e_0` dropped before tail, current iter owned captures dropped first.
         for (pre_elems) |opt_pe| {
             if (opt_pe) |pe| {
                 for (k + 1..n) |rem| try unwind_list.append(gpa, pe[rem]);
             }
         }
+        for (0..k) |prev| try unwind_list.append(gpa, elem_refs[prev]);
         for (resolved_inputs, pre_elems) |ri, opt_pe| {
-            if (ri.is_discard) continue;
+            if (ri.is_discard) {
+                if (opt_pe) |pe| try unwind_list.append(gpa, pe[k]);
+                continue;
+            }
             const cap_ref: Air.Inst.Ref = if (ri.is_range)
                 try pt.intRef(.usize, ri.start_val + k)
             else if (opt_pe) |pe| blk: {
@@ -37758,7 +37961,7 @@ fn girGigForArray(
         }
 
         const elem_res = try sema.gigResolveBodyInSubBlock(emit_blk, src, body, data.body_break_target);
-        if (elem_res == .unreachable_value) {
+        if (sema.gigRefIsNoReturn(elem_res)) {
             break;
         }
         // Drop any un-moved owned capture from iteration `k`.
@@ -37783,6 +37986,7 @@ fn girGigForArray(
 
     if (produced < n) {
         if (need_runtime_block) {
+            sema.air_instructions.set(@backingInt(arr_block_inst), .{ .tag = .unreach, .data = .{ .no_op = {} } });
             try block.instructions.appendSlice(gpa, arr_body.instructions.items);
         }
         return .unreachable_value;
@@ -37811,11 +38015,23 @@ fn girGigForArray(
     }
 
     if (all_comptime and !base_res_array_ty.isAffine(zcu) and (!need_runtime_block or arr_body.instructions.items.len == 0)) {
+        if (need_runtime_block) {
+            sema.air_instructions.set(@backingInt(arr_block_inst), .{ .tag = .unreach, .data = .{ .no_op = {} } });
+        }
         const len_with_sent = n + @intFromBool(res_sentinel != .none);
         const vals = try sema.arena.alloc(InternPool.Index, len_with_sent);
         for (elem_refs, 0..) |er, idx| vals[idx] = sema.resolveValue(er).?.toIntern();
         if (res_sentinel != .none) vals[n] = res_sentinel;
         return Air.internedToRef((try pt.aggregateValue(base_res_array_ty, vals)).toIntern());
+    }
+
+    if (res_elem_ty.comptimeOnly(zcu) and need_runtime_block) {
+        return sema.fail(
+            block,
+            src,
+            "array-producing 'for' with runtime side effects cannot have comptime-only element type '{f}'; specify an explicit result type",
+            .{res_elem_ty.fmt(zcu)},
+        );
     }
 
     const agg = try emit_blk.addAggregateInit(base_res_array_ty, elem_refs);
@@ -37838,12 +38054,14 @@ fn extractFoldNextStates(
     sema: *Sema,
     block: *Block,
     src: LazySrcLoc,
-    states_count: usize,
+    states: []const Gir.Inst.GigForFoldState,
+    body_fresh_mask: u64,
     target_tys: []const ?Type,
     next_val: Air.Inst.Ref,
     out_next: []Air.Inst.Ref,
 ) CompileError!void {
     const zcu = sema.pt.zcu;
+    const states_count = states.len;
     if (states_count == 1) {
         out_next[0] = if (target_tys[0]) |tty|
             try sema.coerce(block, tty, next_val, src)
@@ -37865,6 +38083,11 @@ fn extractFoldNextStates(
             try sema.coerce(block, tty, elem, src)
         else
             elem;
+        const nsty = sema.typeOf(out_next[j]);
+        if (!nsty.isGenericPoison() and nsty.isAffine(zcu) and j < 64 and (body_fresh_mask & (@as(u64, 1) << @intCast(j))) == 0) {
+            const st_name = sema.code.nullTerminatedString(states[j].name);
+            return sema.fail(block, src, "moving owned next-state value for fold state '{s}' of type '{f}' requires explicit 'move'", .{ st_name, nsty.fmt(zcu) });
+        }
     }
 }
 
@@ -37983,6 +38206,8 @@ fn girGigForFold(
     var comptime_len: ?usize = null;
     var runtime_len_ref: Air.Inst.Ref = .none;
     var any_runtime_len = false;
+    var any_affine_input = false;
+    const body_fresh_mask: u64 = @as(u64, data.body_fresh_lo) | (@as(u64, data.body_fresh_hi) << 32);
     const len_str = try ip.getOrPutString(zcu.comp.gpa, zcu.comp.io, pt.tid, "len", .no_embedded_nulls);
 
     for (inputs, fold_inputs) |inp, *fi| {
@@ -38053,13 +38278,45 @@ fn girGigForFold(
                 }
             }
             const elem_ty = arr_ty.indexableElem(zcu);
-            const is_affine = elem_ty.isAffine(zcu) and !is_discard and !is_ref_capture;
+            const is_array_val = arr_ty.unwrapGigQual(zcu).zigTypeTag(zcu) == .array;
+            var is_affine_elem = false;
+            if (elem_ty.isAffine(zcu)) {
+                if (!is_array_val) {
+                    if (!is_ref_capture and !is_discard) {
+                        return sema.fail(
+                            block,
+                            inp_src,
+                            "cannot capture owned element type '{f}' by value from '{f}' in fold 'for'; use '|*x|' to borrow or pass an owned array with 'move'",
+                            .{ elem_ty.fmt(zcu), arr_ty.fmt(zcu) },
+                        );
+                    }
+                } else {
+                    if (is_ref_capture) {
+                        return sema.fail(
+                            block,
+                            inp_src,
+                            "cannot capture by pointer from a by-value owned array of element type '{f}' in fold 'for'; pass '&...' to borrow the array",
+                            .{elem_ty.fmt(zcu)},
+                        );
+                    }
+                    if (!is_moved_or_fresh) {
+                        return sema.fail(
+                            block,
+                            inp_src,
+                            "by-value capture of owned element type '{f}' in fold 'for' requires 'move' on the input array",
+                            .{elem_ty.fmt(zcu)},
+                        );
+                    }
+                    any_affine_input = true;
+                    is_affine_elem = true;
+                }
+            }
             fi.* = .{
                 .is_range = false,
                 .is_discard = is_discard,
                 .is_ref_capture = is_ref_capture,
                 .is_moved_or_fresh = is_moved_or_fresh,
-                .is_affine_elem = is_affine,
+                .is_affine_elem = is_affine_elem,
                 .start_ref = .none,
                 .arr_ref = arr_ref,
                 .cap_inst = inp.cap_inst,
@@ -38078,7 +38335,27 @@ fn girGigForFold(
     }
 
     const fold_unroll_limit: usize = 64;
-    const use_stage1_unroll = (comptime_len != null and !any_runtime_len) and (block.isComptime() or comptime_len.? <= fold_unroll_limit);
+    const max_unroll_limit: usize = 256;
+    const eff_unroll_limit: usize = if (any_affine_input) max_unroll_limit else fold_unroll_limit;
+    const use_stage1_unroll = (comptime_len != null and !any_runtime_len) and
+        (block.isComptime() or block.is_typeof or comptime_len.? <= eff_unroll_limit);
+
+    if (!use_stage1_unroll and any_affine_input) {
+        if (comptime_len != null and !any_runtime_len) {
+            return sema.fail(
+                block,
+                src,
+                "fold 'for' moving an owned input array of length {d} exceeds the unrolling limit of {d}",
+                .{ comptime_len.?, max_unroll_limit },
+            );
+        }
+        return sema.fail(
+            block,
+            src,
+            "fold 'for' moving an owned input array requires compile-time-known length on all inputs",
+            .{},
+        );
+    }
 
     if (use_stage1_unroll) {
         const n = comptime_len.?;
@@ -38119,7 +38396,7 @@ fn girGigForFold(
                     else => |e| return e,
                 };
                 const next_states = try sema.arena.alloc(Air.Inst.Ref, m);
-                try sema.extractFoldNextStates(block, src, m, explicit_tys, next_val, next_states);
+                try sema.extractFoldNextStates(block, src, states, body_fresh_mask, explicit_tys, next_val, next_states);
                 @memcpy(cur_states, next_states);
             }
             if (data.has_else != 0) {
@@ -38153,6 +38430,9 @@ fn girGigForFold(
         const pre_elems = try sema.arena.alloc(?[]Air.Inst.Ref, fold_inputs.len);
         for (fold_inputs, pre_elems) |fi, *pe| {
             if (fi.is_affine_elem and fi.is_moved_or_fresh and sema.typeOf(fi.arr_ref).unwrapGigQual(zcu).zigTypeTag(zcu) == .array) {
+                if (n == 0 and !fold_blk.unsafe_ctx) {
+                    try sema.emitGigDropImpl(&fold_blk, fi.src, fi.arr_ref, 0);
+                }
                 const arr = try sema.arena.alloc(Air.Inst.Ref, n);
                 for (0..n) |k| {
                     const idx_ref = try pt.intRef(.usize, k);
@@ -38186,7 +38466,10 @@ fn girGigForFold(
             };
 
             for (fold_inputs, pre_elems) |fi, opt_pe| {
-                if (fi.is_discard) continue;
+                if (fi.is_discard) {
+                    if (opt_pe) |pe| try unwind_list.append(gpa, pe[k]);
+                    continue;
+                }
                 const idx_ref = try pt.intRef(.usize, k);
                 const cap_ref: Air.Inst.Ref = if (fi.is_range)
                     try sema.analyzeArithmetic(&fold_blk, .add, fi.start_ref, idx_ref, fi.src, fi.src, fi.src, true)
@@ -38213,7 +38496,7 @@ fn girGigForFold(
             }
 
             const next_val = try sema.gigResolveBodyInSubBlock(&fold_blk, src, body, data.body_break_target);
-            if (next_val == .unreachable_value) {
+            if (sema.gigRefIsNoReturn(next_val)) {
                 diverged = true;
                 break;
             }
@@ -38231,7 +38514,7 @@ fn girGigForFold(
                 }
             }
             const next_states = try sema.arena.alloc(Air.Inst.Ref, m);
-            try sema.extractFoldNextStates(&fold_blk, src, m, explicit_tys, next_val, next_states);
+            try sema.extractFoldNextStates(&fold_blk, src, states, body_fresh_mask, explicit_tys, next_val, next_states);
             for (next_states, 0..) |ns, j| {
                 const nsty = sema.typeOf(ns);
                 if (nsty.containsBorrow(zcu) or nsty.containsTaskHandle(zcu)) {
@@ -38258,7 +38541,7 @@ fn girGigForFold(
                     }
                 }
                 const er = try sema.gigResolveBodyInSubBlock(&fold_blk, src, else_body, data.else_break_target);
-                if (er == .unreachable_value) {
+                if (sema.gigRefIsNoReturn(er)) {
                     diverged = true;
                     break :blk .unreachable_value;
                 }
@@ -38389,7 +38672,7 @@ fn girGigForFold(
         }
 
         const next_val = try sema.gigResolveBodyInSubBlock(&then_blk, src, body, data.body_break_target);
-        if (next_val != .unreachable_value) {
+        if (!sema.gigRefIsNoReturn(next_val)) {
             // Drop any un-moved owned iteration state bindings BEFORE storing next states (S5/L2/L3).
             if (!then_blk.unsafe_ctx) {
                 var sj = m;
@@ -38399,7 +38682,7 @@ fn girGigForFold(
                 }
             }
             const next_states = try sema.arena.alloc(Air.Inst.Ref, m);
-            try sema.extractFoldNextStates(&then_blk, src, m, slot_target_tys, next_val, next_states);
+            try sema.extractFoldNextStates(&then_blk, src, states, body_fresh_mask, slot_target_tys, next_val, next_states);
             for (0..m) |j| {
                 const st_ref = try then_blk.addBinOp(.store, slots[j], next_states[j]);
                 if (state_tys[j].isAffine(zcu)) {
@@ -38437,7 +38720,7 @@ fn girGigForFold(
                 }
             }
             const er = try sema.gigResolveBodyInSubBlock(&else_blk, src, else_body, data.else_break_target);
-            if (er == .unreachable_value) break :blk .unreachable_value;
+            if (sema.gigRefIsNoReturn(er)) break :blk .unreachable_value;
             if (!else_blk.unsafe_ctx) {
                 var sj = m;
                 while (sj > 0) {
@@ -38448,7 +38731,7 @@ fn girGigForFold(
             break :blk er;
         } else try sema.buildFoldFinalTuple(&else_blk, final_states);
 
-        if (final_res != .unreachable_value) {
+        if (!sema.gigRefIsNoReturn(final_res)) {
             const br_ref = try else_blk.addBr(fold_block_inst, final_res);
             try fold_label.merges.results.append(gpa, final_res);
             try fold_label.merges.br_list.append(gpa, br_ref.toIndex().?);
@@ -38715,14 +38998,213 @@ fn gigTypeHasDeinit(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type, depth
     return false;
 }
 
-fn gigIsFileRootStruct(zcu: *const Zcu, base: Type) bool {
+pub fn ensureFileRootOptionsResolved(
+    sema: *Sema,
+    caller_block: *Block,
+    caller_src: LazySrcLoc,
+    ty: Type,
+) CompileError!void {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
-    if (base.typeDeclInst(zcu)) |inst| {
-        if (inst.resolve(ip)) |inst_index| {
-            return inst_index == .main_struct_inst;
+    const base = ty.unwrapGigQual(zcu);
+    if (base.toIntern() == .none or base.isGenericPoison()) return;
+    if (ip.indexToKey(base.toIntern()) != .struct_type) return;
+    const st = ip.loadStructType(base.toIntern());
+    const resolved_full = st.gir_index.resolveFull(ip) orelse return;
+    if (resolved_full.inst != .main_struct_inst) return;
+    if (zcu.gig_root_opts_resolved.contains(base.toIntern())) return;
+    try zcu.gig_root_opts_resolved.put(zcu.gpa, base.toIntern(), {});
+
+    const file = zcu.fileByIndex(resolved_full.file);
+    const gir = file.gir orelse return;
+    const root_opts_idx = gir.extra[@backingInt(Gir.ExtraIndex.root_options)];
+    if (root_opts_idx == 0) return;
+
+    const prev_code = sema.code;
+    sema.code = gir;
+    defer sema.code = prev_code;
+
+    var root_block: Block = .{
+        .parent = null,
+        .sema = sema,
+        .namespace = st.namespace,
+        .instructions = .empty,
+        .inlining = null,
+        .comptime_reason = .{ .reason = .{ .src = caller_src, .r = .{ .simple = .type } } },
+        .src_baseline = .{
+            .inst = st.gir_index,
+            .node = .main,
+        },
+        .type_name_ctx = st.name,
+        .type_fqn_ctx = st.fqn,
+    };
+    defer root_block.instructions.deinit(sema.gpa);
+    _ = caller_block;
+
+    const header = gir.extraData(Gir.Inst.GigRootOptions, root_opts_idx);
+    const src = root_block.nodeOffset(header.data.node);
+
+    var opts: Zcu.GigTypeOptions = .{};
+    var seen_must_consume = false;
+    var seen_interior_mutable = false;
+    var seen_unsafe_init = false;
+    var seen_unsafe_send = false;
+    var seen_unsafe_send_if_send = false;
+    var seen_unsafe_sync = false;
+    var seen_unsafe_sync_if_sync = false;
+    var seen_unsafe_sync_if_send = false;
+    var seen_wipe_on_drop = false;
+
+    var extra_idx = header.end;
+    for (0..header.data.options_len) |_| {
+        const item = gir.extraData(Gir.Inst.GigRootOption, extra_idx);
+        const body = gir.bodySlice(item.end, item.data.body_len);
+        extra_idx = item.end + item.data.body_len;
+        const opt = item.data;
+        const opt_src = root_block.nodeOffset(opt.node);
+        const name = gir.nullTerminatedString(opt.name);
+
+        const is_bool_opt = mem.eql(u8, name, "must_consume") or
+            mem.eql(u8, name, "interior_mutable") or
+            mem.eql(u8, name, "unsafe_init") or
+            mem.eql(u8, name, "unsafe_send") or
+            mem.eql(u8, name, "unsafe_sync") or
+            mem.eql(u8, name, "wipe_on_drop");
+        const is_type_opt = mem.eql(u8, name, "unsafe_send_if_send") or
+            mem.eql(u8, name, "unsafe_sync_if_sync") or
+            mem.eql(u8, name, "unsafe_sync_if_send");
+
+        if (!is_bool_opt and !is_type_opt) {
+            return sema.fail(&root_block, opt_src, "unknown type option '.{s}'", .{name});
+        }
+
+        if (is_bool_opt) {
+            const bval: bool = if (opt.body_len == 0) true else blk: {
+                const vref = try sema.resolveInlineBody(&root_block, body, .main_struct_inst);
+                const coerced = try sema.coerce(&root_block, .bool, vref, opt_src);
+                const cv = try sema.resolveConstDefinedValue(&root_block, opt_src, coerced, .{ .simple = .type });
+                break :blk cv.toBool();
+            };
+            if (mem.eql(u8, name, "must_consume")) {
+                if (seen_must_consume) return sema.fail(&root_block, opt_src, "duplicate type option '.must_consume'", .{});
+                seen_must_consume = true;
+                opts.must_consume = bval;
+            } else if (mem.eql(u8, name, "interior_mutable")) {
+                if (seen_interior_mutable) return sema.fail(&root_block, opt_src, "duplicate type option '.interior_mutable'", .{});
+                seen_interior_mutable = true;
+                opts.interior_mutable = bval;
+            } else if (mem.eql(u8, name, "unsafe_init")) {
+                if (seen_unsafe_init) return sema.fail(&root_block, opt_src, "duplicate type option '.unsafe_init'", .{});
+                seen_unsafe_init = true;
+                opts.unsafe_init = bval;
+            } else if (mem.eql(u8, name, "unsafe_send")) {
+                if (seen_unsafe_send) return sema.fail(&root_block, opt_src, "duplicate type option '.unsafe_send'", .{});
+                seen_unsafe_send = true;
+                opts.unsafe_send = bval;
+            } else if (mem.eql(u8, name, "unsafe_sync")) {
+                if (seen_unsafe_sync) return sema.fail(&root_block, opt_src, "duplicate type option '.unsafe_sync'", .{});
+                seen_unsafe_sync = true;
+                opts.unsafe_sync = bval;
+            } else if (mem.eql(u8, name, "wipe_on_drop")) {
+                if (seen_wipe_on_drop) return sema.fail(&root_block, opt_src, "duplicate type option '.wipe_on_drop'", .{});
+                seen_wipe_on_drop = true;
+                opts.wipe_on_drop = bval;
+            }
+        } else {
+            if (opt.body_len == 0) {
+                return sema.fail(&root_block, opt_src, "type option '.{s}' requires a type argument ('.{s} = T')", .{ name, name });
+            }
+            const vref = try sema.resolveInlineBody(&root_block, body, .main_struct_inst);
+            const param_ty = try sema.analyzeAsType(&root_block, opt_src, .type, vref);
+            if (mem.eql(u8, name, "unsafe_send_if_send")) {
+                if (seen_unsafe_send_if_send) return sema.fail(&root_block, opt_src, "duplicate type option '.unsafe_send_if_send'", .{});
+                seen_unsafe_send_if_send = true;
+                opts.unsafe_send_if_send = param_ty.toIntern();
+            } else if (mem.eql(u8, name, "unsafe_sync_if_sync")) {
+                if (seen_unsafe_sync_if_sync) return sema.fail(&root_block, opt_src, "duplicate type option '.unsafe_sync_if_sync'", .{});
+                seen_unsafe_sync_if_sync = true;
+                opts.unsafe_sync_if_sync = param_ty.toIntern();
+            } else if (mem.eql(u8, name, "unsafe_sync_if_send")) {
+                if (seen_unsafe_sync_if_send) return sema.fail(&root_block, opt_src, "duplicate type option '.unsafe_sync_if_send'", .{});
+                seen_unsafe_sync_if_send = true;
+                opts.unsafe_sync_if_send = param_ty.toIntern();
+            }
         }
     }
-    return false;
+
+    if (seen_unsafe_send and seen_unsafe_send_if_send) {
+        return sema.fail(&root_block, src, "cannot combine '.unsafe_send' and '.unsafe_send_if_send' on the same type", .{});
+    }
+    if (seen_unsafe_sync and (seen_unsafe_sync_if_sync or seen_unsafe_sync_if_send)) {
+        return sema.fail(&root_block, src, "cannot combine '.unsafe_sync' with '.unsafe_sync_if_sync' or '.unsafe_sync_if_send' on the same type", .{});
+    }
+    if (opts.unsafe_send_if_send != .none) opts.unsafe_send = true;
+    if (opts.unsafe_sync_if_sync != .none or opts.unsafe_sync_if_send != .none) opts.unsafe_sync = true;
+
+    if (opts.wipe_on_drop) {
+        const deinit_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, pt.tid, "deinit", .no_embedded_nulls);
+        if (try sema.lookupInNamespace(&root_block, st.namespace, deinit_name) != null) {
+            return sema.fail(
+                &root_block,
+                src,
+                "a '.wipe_on_drop' type cannot declare 'deinit'; fields are destroyed before the place is wiped",
+                .{},
+            );
+        }
+    }
+
+    try zcu.gig_type_options.put(zcu.gpa, base.toIntern(), opts);
+}
+
+pub fn gigCheckDeprecatedBodyMarkers(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    ty: Type,
+) CompileError!void {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const base = ty.unwrapGigQual(zcu);
+    if (base.toIntern() == .none or base.isGenericPoison() or base.isTuple(zcu)) return;
+    const ns_idx = base.getNamespace(zcu).unwrap() orelse return;
+    const ns = zcu.namespacePtr(ns_idx);
+    if (ns.pub_decls.count() == 0 and ns.priv_decls.count() == 0) return;
+
+    const hasDeclFast = struct {
+        fn check(s: *Sema, z: *Zcu, n: *const Zcu.Namespace, comptime name: []const u8) Allocator.Error!bool {
+            const str = try z.intern_pool.getOrPutString(s.gpa, z.comp.io, s.pt.tid, name, .no_embedded_nulls);
+            const adapter: Zcu.Namespace.NameAdapter = .{ .zcu = z };
+            return n.pub_decls.containsAdapted(str, adapter) or
+                n.priv_decls.containsAdapted(str, adapter);
+        }
+    }.check;
+
+    inline for (.{ "must_consume", "interior_mutable", "unsafe_init" }) |mname| {
+        if (try hasDeclFast(sema, zcu, ns, mname)) {
+            const mstr = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, mname, .no_embedded_nulls);
+            if (try sema.lookupInNamespace(block, ns_idx, mstr)) |lookup| {
+                if (lookup.accessible == .public) {
+                    const ref = try sema.analyzeNavVal(block, src, lookup.nav);
+                    if (sema.resolveValue(ref)) |v| {
+                        if (v.typeOf(zcu).zigTypeTag(zcu) == .bool) {
+                            try sema.gigWarnDeprecatedMarker(block, zcu.navSrcLoc(lookup.nav), base, mname, "." ++ mname);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    inline for (.{ "unsafeSend", "unsafeSync" }) |fname| {
+        if (try hasDeclFast(sema, zcu, ns, fname)) {
+            _ = try sema.gigHasUnsafeTraitFn(block, src, base, fname);
+        }
+    }
+    inline for (.{ "SendRequiresSend", "SyncRequiresSync", "SyncRequiresSend" }) |aname| {
+        if (try hasDeclFast(sema, zcu, ns, aname)) {
+            _ = try sema.gigLookupTraitAssocType(block, src, base, aname);
+        }
+    }
 }
 
 fn gigHeaderOptionCompatVal(
@@ -38736,6 +39218,7 @@ fn gigHeaderOptionCompatVal(
     const zcu = sema.pt.zcu;
     const ip = &zcu.intern_pool;
     const base = ty.unwrapGigQual(zcu);
+    try sema.ensureFileRootOptionsResolved(block, src, base);
     const opts = zcu.gig_type_options.get(base.toIntern()) orelse return null;
     const res: ?Air.Inst.Ref, const old_name: []const u8, const new_opt: []const u8 = if (field_name.eqlSlice("must_consume", ip))
         .{ if (opts.must_consume) .bool_true else null, "must_consume", "@typeInfo(T).*.options.must_consume" }
@@ -38744,9 +39227,23 @@ fn gigHeaderOptionCompatVal(
     else if (field_name.eqlSlice("unsafe_init", ip))
         .{ if (opts.unsafe_init) .bool_true else null, "unsafe_init", "@typeInfo(T).*.options.unsafe_init" }
     else if (field_name.eqlSlice("unsafeSend", ip))
-        .{ if (opts.unsafe_send and is_has_decl) .bool_true else null, "unsafeSend", "@typeInfo(T).*.options.unsafe_send" }
+        .{
+            if (opts.unsafe_send)
+                (if (is_has_decl) .bool_true else Air.internedToRef(try sema.getStdLangValue(src, .__compatUnsafeMarker)))
+            else
+                null,
+            "unsafeSend",
+            "@typeInfo(T).*.options.unsafe_send",
+        }
     else if (field_name.eqlSlice("unsafeSync", ip))
-        .{ if (opts.unsafe_sync and is_has_decl) .bool_true else null, "unsafeSync", "@typeInfo(T).*.options.unsafe_sync" }
+        .{
+            if (opts.unsafe_sync)
+                (if (is_has_decl) .bool_true else Air.internedToRef(try sema.getStdLangValue(src, .__compatUnsafeMarker)))
+            else
+                null,
+            "unsafeSync",
+            "@typeInfo(T).*.options.unsafe_sync",
+        }
     else if (field_name.eqlSlice("SendRequiresSend", ip))
         .{ if (opts.unsafe_send_if_send != .none) Air.internedToRef(opts.unsafe_send_if_send) else null, "SendRequiresSend", "@typeInfo(T).*.options.unsafe_send_if_send" }
     else if (field_name.eqlSlice("SyncRequiresSync", ip))
@@ -38784,7 +39281,6 @@ fn gigWarnDeprecatedMarker(
     new_opt: []const u8,
 ) CompileError!void {
     const zcu = sema.pt.zcu;
-    if (gigIsFileRootStruct(zcu, ty.unwrapGigQual(zcu))) return;
     if (zcu.comp.warnings_as_errors) {
         return sema.fail(
             block,
@@ -38946,6 +39442,18 @@ fn girGigContainerOptions(
     return target_ref;
 }
 
+fn gigMergeReqTypes(pt: Zcu.PerThread, a: InternPool.Index, b: InternPool.Index) Allocator.Error!InternPool.Index {
+    if (a == .none) return b;
+    if (b == .none or a == b) return a;
+    const types = [2]InternPool.Index{ a, b };
+    const vals = [2]InternPool.Index{ .none, .none };
+    const zcu = pt.zcu;
+    return zcu.intern_pool.getTupleType(zcu.comp.gpa, zcu.comp.io, pt.tid, .{
+        .types = &types,
+        .values = &vals,
+    });
+}
+
 fn typeInfoGigTypeOptions(
     sema: *Sema,
     block: *Block,
@@ -38955,28 +39463,33 @@ fn typeInfoGigTypeOptions(
     const pt = sema.pt;
     const zcu = pt.zcu;
     const base = ty.unwrapGigQual(zcu);
+    try sema.ensureFileRootOptionsResolved(block, src, base);
     const opts_ty = try sema.getStdLangType(src, .@"Type.TypeOptions");
     const opt_type_ty = try pt.optionalType(.type_type);
 
     var opts: Zcu.GigTypeOptions = zcu.gig_type_options.get(base.toIntern()) orelse .{};
-    // H5: populate `@typeInfo(T).*.options` for legacy-marker types too.
+    // H5 / H4a: populate and merge `@typeInfo(T).*.options` for legacy and dual-spelled types.
     if (!base.isTuple(zcu)) {
-        if (!opts.must_consume and try sema.gigTypeBoolMarker(block, src, base, "must_consume")) opts.must_consume = true;
-        if (!opts.interior_mutable and try sema.gigTypeBoolMarker(block, src, base, "interior_mutable")) opts.interior_mutable = true;
-        if (!opts.unsafe_init and try sema.gigTypeBoolMarker(block, src, base, "unsafe_init")) opts.unsafe_init = true;
-        if (!opts.unsafe_send and try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSend")) {
+        if (try sema.gigTypeBoolMarker(block, src, base, "must_consume")) opts.must_consume = true;
+        if (try sema.gigTypeBoolMarker(block, src, base, "interior_mutable")) opts.interior_mutable = true;
+        if (try sema.gigTypeBoolMarker(block, src, base, "unsafe_init")) opts.unsafe_init = true;
+        if (try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSend")) {
             opts.unsafe_send = true;
+        }
+        if (opts.unsafe_send) {
             if (try sema.gigLookupTraitAssocType(block, src, base, "SendRequiresSend")) |rt| {
-                opts.unsafe_send_if_send = rt.toIntern();
+                opts.unsafe_send_if_send = try gigMergeReqTypes(pt, opts.unsafe_send_if_send, rt.toIntern());
             }
         }
-        if (!opts.unsafe_sync and try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSync")) {
+        if (try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSync")) {
             opts.unsafe_sync = true;
+        }
+        if (opts.unsafe_sync) {
             if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSync")) |rt| {
-                opts.unsafe_sync_if_sync = rt.toIntern();
+                opts.unsafe_sync_if_sync = try gigMergeReqTypes(pt, opts.unsafe_sync_if_sync, rt.toIntern());
             }
             if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSend")) |rt| {
-                opts.unsafe_sync_if_send = rt.toIntern();
+                opts.unsafe_sync_if_send = try gigMergeReqTypes(pt, opts.unsafe_sync_if_send, rt.toIntern());
             }
         }
     }
@@ -39008,6 +39521,7 @@ fn gigTypeBoolMarker(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type, comp
     const zcu = sema.pt.zcu;
     const ip = &zcu.intern_pool;
     const base = ty.unwrapGigQual(zcu);
+    try sema.ensureFileRootOptionsResolved(block, src, base);
     var result = false;
     if (zcu.gig_type_options.get(base.toIntern())) |opts| {
         if (comptime mem.eql(u8, marker_name, "must_consume")) result = opts.must_consume;
@@ -39232,11 +39746,21 @@ fn gigLookupTraitAssocType(
     const zcu = sema.pt.zcu;
     const ip = &zcu.intern_pool;
     const base = ty.unwrapGigQual(zcu);
+    if (base.zigTypeTag(zcu) != .@"opaque") try sema.ensureLayoutResolved(base, src, .init);
     const ns = base.getNamespace(zcu).unwrap() orelse return null;
     const decl_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, assoc_name, .no_embedded_nulls);
-    const ref = (try sema.namespaceLookupVal(block, src, ns, decl_name)) orelse return null;
+    const lookup = (try sema.lookupInNamespace(block, ns, decl_name)) orelse return null;
+    if (lookup.accessible != .public) return null;
+    const ref = try sema.analyzeNavVal(block, src, lookup.nav);
     const val = sema.resolveValue(ref) orelse return null;
     if (val.typeOf(zcu).zigTypeTag(zcu) != .type) return null;
+    const new_opt: []const u8 = if (comptime mem.eql(u8, assoc_name, "SendRequiresSend"))
+        ".unsafe_send_if_send = T"
+    else if (comptime mem.eql(u8, assoc_name, "SyncRequiresSync"))
+        ".unsafe_sync_if_sync = T"
+    else
+        ".unsafe_sync_if_send = T";
+    try sema.gigWarnDeprecatedMarker(block, zcu.navSrcLoc(lookup.nav), base, assoc_name, new_opt);
     return val.toType();
 }
 
@@ -39349,6 +39873,7 @@ fn gigValidateSend(
             }
             visited[visited_len] = .{ .ty = base.toIntern(), .is_sync_check = false };
             try sema.ensureLayoutResolved(base, src, .init);
+            try sema.ensureFileRootOptionsResolved(block, src, base);
             const header_opts = zcu.gig_type_options.get(base.toIntern());
             const old_send = try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSend");
             const header_send = if (header_opts) |ho| ho.unsafe_send else false;
@@ -39358,10 +39883,8 @@ fn gigValidateSend(
                         try sema.gigValidateSend(block, src, .fromInterned(ho.unsafe_send_if_send), visited, visited_len + 1);
                     }
                 }
-                if (old_send) {
-                    if (try sema.gigLookupTraitAssocType(block, src, base, "SendRequiresSend")) |req_ty| {
-                        try sema.gigValidateSend(block, src, req_ty, visited, visited_len + 1);
-                    }
+                if (try sema.gigLookupTraitAssocType(block, src, base, "SendRequiresSend")) |req_ty| {
+                    try sema.gigValidateSend(block, src, req_ty, visited, visited_len + 1);
                 }
                 return;
             }
@@ -39452,6 +39975,7 @@ fn gigValidateSyncImpl(
             }
             visited[visited_len] = .{ .ty = base.toIntern(), .is_sync_check = true };
             try sema.ensureLayoutResolved(base, src, .init);
+            try sema.ensureFileRootOptionsResolved(block, src, base);
             const header_opts = zcu.gig_type_options.get(base.toIntern());
             const old_sync = try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSync");
             const header_sync = if (header_opts) |ho| ho.unsafe_sync else false;
@@ -39464,13 +39988,11 @@ fn gigValidateSyncImpl(
                         try sema.gigValidateSyncImpl(block, src, .fromInterned(ho.unsafe_sync_if_sync), visited, visited_len + 1, is_global_const);
                     }
                 }
-                if (old_sync) {
-                    if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSend")) |req_send| {
-                        try sema.gigValidateSend(block, src, req_send, visited, visited_len + 1);
-                    }
-                    if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSync")) |req_sync| {
-                        try sema.gigValidateSyncImpl(block, src, req_sync, visited, visited_len + 1, is_global_const);
-                    }
+                if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSend")) |req_send| {
+                    try sema.gigValidateSend(block, src, req_send, visited, visited_len + 1);
+                }
+                if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSync")) |req_sync| {
+                    try sema.gigValidateSyncImpl(block, src, req_sync, visited, visited_len + 1, is_global_const);
                 }
                 return;
             }
@@ -39693,6 +40215,15 @@ fn girGigDrop(
     }
     // `unsafe` code manages ownership itself and is allowed to leak.
     if (block.unsafe_ctx) return .void_value;
+
+    if (extended.small == 0) {
+        if (operand.toIndex()) |op_idx| {
+            if (sema.gig_wipe_const_slots.get(op_idx)) |const_ptr| {
+                try sema.emitGigDropImpl(block, src, const_ptr, 1);
+                return .void_value;
+            }
+        }
+    }
 
     try sema.emitGigDropImpl(block, src, operand, extended.small);
     return .void_value;

@@ -173,6 +173,7 @@ pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Gir {
     const reserved_count = @typeInfo(Gir.ExtraIndex).@"enum".field_names.len;
     try astgen.extra.ensureTotalCapacity(gpa, tree.nodes.len + reserved_count);
     astgen.extra.items.len += reserved_count;
+    @memset(astgen.extra.items[0..reserved_count], 0);
 
     var top_scope: Scope.Top = .{};
 
@@ -616,6 +617,7 @@ fn lvalExpr(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Ins
         .container_decl_options,
         .container_decl_options_trailing,
         .container_option,
+        .root_container_options,
         .container_decl_arg,
         .container_decl_arg_trailing,
         .tagged_union,
@@ -896,6 +898,7 @@ fn expr(gz: *GenGir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
         .for_simple, .@"for" => return forExpr(gz, scope, ri.br(), node, tree.fullFor(node).?, false),
         .for_fold => return forFoldExpr(gz, scope, ri.br(), node, tree.fullForFold(node).?, false),
         .container_option => unreachable,
+        .root_container_options => unreachable,
         .for_fold_init => unreachable,
 
         .slice_open,
@@ -2348,17 +2351,110 @@ fn arrayInitExprPtr(
     _ = try gz.addPlNodePayloadIndex(.validate_ptr_array_init, node, payload_index);
 }
 
-fn isSpreadOwnedExpr(tree: *const Ast, raw_node: Ast.Node.Index) bool {
+fn exprHasExplicitMoveOrFresh(
+    astgen: *AstGen,
+    raw_node: Ast.Node.Index,
+    local_fresh: ?*const std.AutoHashMapUnmanaged(Gir.NullTerminatedString, bool),
+) InnerError!bool {
+    const tree = astgen.tree;
     var cur = raw_node;
     while (true) {
         switch (tree.nodeTag(cur)) {
             .grouped_expression, .unsafe_expr => cur = tree.nodeData(cur).node_and_token[0],
-            .@"try", .@"comptime" => cur = tree.nodeData(cur).node,
-            .move,
-            .call,
-            .call_comma,
-            .call_one,
-            .call_one_comma,
+            .@"try", .@"comptime", .region_block, .unsafe_block => cur = tree.nodeData(cur).node,
+            .scope_block => cur = tree.nodeData(cur).opt_node_and_node[1],
+            .move => return true,
+            .@"return", .@"break", .@"continue", .unreachable_literal => return true,
+            .@"catch", .@"orelse" => {
+                const lhs, const rhs = tree.nodeData(cur).node_and_node;
+                return (try exprHasExplicitMoveOrFresh(astgen, lhs, local_fresh)) and
+                    (try exprHasExplicitMoveOrFresh(astgen, rhs, local_fresh));
+            },
+            .if_simple, .@"if" => {
+                const full_if = tree.fullIf(cur).?;
+                const cond_fresh = try exprHasExplicitMoveOrFresh(astgen, full_if.ast.cond_expr, local_fresh);
+                var child_map: std.AutoHashMapUnmanaged(Gir.NullTerminatedString, bool) = .empty;
+                defer child_map.deinit(astgen.gpa);
+                const sub_map: ?*const std.AutoHashMapUnmanaged(Gir.NullTerminatedString, bool) = if (full_if.payload_token) |ptok| blk: {
+                    if (local_fresh) |lf| child_map = try lf.clone(astgen.gpa);
+                    const ident_tok = if (tree.tokenTag(ptok) == .asterisk) ptok + 1 else ptok;
+                    if (tree.tokenTag(ident_tok) == .identifier and !mem.eql(u8, tree.tokenSlice(ident_tok), "_")) {
+                        const pstr = try astgen.identAsString(ident_tok);
+                        try child_map.put(astgen.gpa, pstr, cond_fresh and tree.tokenTag(ptok) != .asterisk);
+                    }
+                    break :blk &child_map;
+                } else local_fresh;
+                if (!(try exprHasExplicitMoveOrFresh(astgen, full_if.ast.then_expr, sub_map))) return false;
+                if (full_if.ast.else_expr.unwrap()) |else_node| {
+                    if (!(try exprHasExplicitMoveOrFresh(astgen, else_node, local_fresh))) return false;
+                }
+                return true;
+            },
+            .@"switch", .switch_comma => {
+                const full_sw = tree.switchFull(cur);
+                const cond_fresh = try exprHasExplicitMoveOrFresh(astgen, full_sw.ast.condition, local_fresh);
+                for (full_sw.ast.cases) |case_node| {
+                    const full_case = tree.fullSwitchCase(case_node) orelse continue;
+                    var child_map: std.AutoHashMapUnmanaged(Gir.NullTerminatedString, bool) = .empty;
+                    defer child_map.deinit(astgen.gpa);
+                    const sub_map: ?*const std.AutoHashMapUnmanaged(Gir.NullTerminatedString, bool) = if (full_case.payload_token) |ptok| blk: {
+                        if (local_fresh) |lf| child_map = try lf.clone(astgen.gpa);
+                        const ident_tok = if (tree.tokenTag(ptok) == .asterisk) ptok + 1 else ptok;
+                        if (tree.tokenTag(ident_tok) == .identifier and !mem.eql(u8, tree.tokenSlice(ident_tok), "_")) {
+                            const pstr = try astgen.identAsString(ident_tok);
+                            try child_map.put(astgen.gpa, pstr, cond_fresh and tree.tokenTag(ptok) != .asterisk);
+                        }
+                        break :blk &child_map;
+                    } else local_fresh;
+                    if (!(try exprHasExplicitMoveOrFresh(astgen, full_case.ast.target_expr, sub_map))) return false;
+                }
+                return true;
+            },
+            .block_two, .block_two_semicolon, .block, .block_semicolon => {
+                var stmt_buf: [2]Ast.Node.Index = undefined;
+                const stmts = tree.blockStatements(&stmt_buf, cur).?;
+                const lbrace = tree.nodeMainToken(cur);
+                const has_label = tree.isTokenPrecededByTags(lbrace, &.{ .identifier, .colon });
+                var blk_map: std.AutoHashMapUnmanaged(Gir.NullTerminatedString, bool) = .empty;
+                defer blk_map.deinit(astgen.gpa);
+                if (local_fresh) |lf| blk_map = try lf.clone(astgen.gpa);
+                for (stmts) |stmt| {
+                    if (tree.fullVarDecl(stmt)) |vd| {
+                        const name_tok = vd.ast.mut_token + 1;
+                        if (tree.tokenTag(name_tok) == .identifier and !mem.eql(u8, tree.tokenSlice(name_tok), "_")) {
+                            const nstr = try astgen.identAsString(name_tok);
+                            const init_fresh = if (vd.ast.init_node.unwrap()) |in_node|
+                                try exprHasExplicitMoveOrFresh(astgen, in_node, &blk_map)
+                            else
+                                false;
+                            try blk_map.put(astgen.gpa, nstr, init_fresh);
+                        }
+                    }
+                }
+                if (!has_label) {
+                    if (stmts.len == 0) return false;
+                    const last = stmts[stmts.len - 1];
+                    return switch (tree.nodeTag(last)) {
+                        .@"return", .@"break", .@"continue", .unreachable_literal => true,
+                        else => false,
+                    };
+                }
+                const lbl_tok = lbrace - 2;
+                for (stmts) |stmt| {
+                    if (!(try blockStmtBreaksFresh(astgen, lbl_tok, stmt, &blk_map))) return false;
+                }
+                return true;
+            },
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
+                var bbuf: [2]Ast.Node.Index = undefined;
+                const params = tree.builtinCallParams(&bbuf, cur).?;
+                const bname = tree.tokenSlice(tree.nodeMainToken(cur));
+                if (mem.eql(u8, bname, "@as") and params.len == 2) {
+                    cur = params[1];
+                    continue;
+                }
+                return true;
+            },
             .array_init_one,
             .array_init_one_comma,
             .array_init_dot_two,
@@ -2367,6 +2463,34 @@ fn isSpreadOwnedExpr(tree: *const Ast, raw_node: Ast.Node.Index) bool {
             .array_init_dot_comma,
             .array_init,
             .array_init_comma,
+            => {
+                var abuf: [2]Ast.Node.Index = undefined;
+                const ai = tree.fullArrayInit(&abuf, cur).?;
+                for (ai.ast.elements) |el| {
+                    if (tree.nodeTag(el) == .array_spread) {
+                        const inner = tree.nodeData(el).node;
+                        if (extractSpreadSplatArg(tree, inner) != null) continue;
+                        if (!(try exprHasExplicitMoveOrFresh(astgen, inner, local_fresh))) return false;
+                    } else {
+                        if (!(try exprHasExplicitMoveOrFresh(astgen, el, local_fresh))) return false;
+                    }
+                }
+                return true;
+            },
+            .identifier => {
+                const ident_tok = tree.nodeMainToken(cur);
+                const slice = tree.tokenSlice(ident_tok);
+                if (mem.eql(u8, slice, "null") or mem.eql(u8, slice, "undefined")) return true;
+                if (local_fresh) |lf| {
+                    const nstr = try astgen.identAsString(ident_tok);
+                    if (lf.get(nstr)) |v| return v;
+                }
+                return false;
+            },
+            .call,
+            .call_comma,
+            .call_one,
+            .call_one_comma,
             .struct_init_one,
             .struct_init_one_comma,
             .struct_init_dot_two,
@@ -2378,22 +2502,294 @@ fn isSpreadOwnedExpr(tree: *const Ast, raw_node: Ast.Node.Index) bool {
             .for_simple,
             .@"for",
             .for_fold,
-            .block_two,
-            .block_two_semicolon,
-            .block,
-            .block_semicolon,
-            .if_simple,
-            .@"if",
-            .@"switch",
-            .switch_comma,
             .unique_update,
             .join,
-            .region_block,
-            .scope_block,
-            .unsafe_block,
+            .spawn,
+            .error_value,
+            .enum_literal,
+            .number_literal,
+            .char_literal,
+            .string_literal,
+            .multiline_string_literal,
             => return true,
             else => return false,
         }
+    }
+}
+
+fn blockStmtBreaksFresh(
+    astgen: *AstGen,
+    lbl_tok: Ast.TokenIndex,
+    node: Ast.Node.Index,
+    local_fresh: *const std.AutoHashMapUnmanaged(Gir.NullTerminatedString, bool),
+) InnerError!bool {
+    const tree = astgen.tree;
+    switch (tree.nodeTag(node)) {
+        .@"break" => {
+            const opt_lbl, const opt_rhs = tree.nodeData(node).opt_token_and_opt_node;
+            if (opt_lbl.unwrap()) |bl| {
+                if (try astgen.tokenIdentEql(lbl_tok, bl)) {
+                    if (opt_rhs.unwrap()) |rhs| {
+                        return exprHasExplicitMoveOrFresh(astgen, rhs, local_fresh);
+                    }
+                }
+            }
+            return true;
+        },
+        .grouped_expression, .unsafe_expr => return blockStmtBreaksFresh(astgen, lbl_tok, tree.nodeData(node).node_and_token[0], local_fresh),
+        .@"try", .@"comptime", .region_block, .unsafe_block => return blockStmtBreaksFresh(astgen, lbl_tok, tree.nodeData(node).node, local_fresh),
+        .scope_block => return blockStmtBreaksFresh(astgen, lbl_tok, tree.nodeData(node).opt_node_and_node[1], local_fresh),
+        .@"catch", .@"orelse", .assign => {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            return (try blockStmtBreaksFresh(astgen, lbl_tok, lhs, local_fresh)) and
+                (try blockStmtBreaksFresh(astgen, lbl_tok, rhs, local_fresh));
+        },
+        .if_simple, .@"if" => {
+            const full_if = tree.fullIf(node).?;
+            if (!(try blockStmtBreaksFresh(astgen, lbl_tok, full_if.ast.cond_expr, local_fresh))) return false;
+            if (!(try blockStmtBreaksFresh(astgen, lbl_tok, full_if.ast.then_expr, local_fresh))) return false;
+            if (full_if.ast.else_expr.unwrap()) |en| {
+                if (!(try blockStmtBreaksFresh(astgen, lbl_tok, en, local_fresh))) return false;
+            }
+            return true;
+        },
+        .@"switch", .switch_comma => {
+            const full_sw = tree.switchFull(node);
+            if (!(try blockStmtBreaksFresh(astgen, lbl_tok, full_sw.ast.condition, local_fresh))) return false;
+            for (full_sw.ast.cases) |cn| {
+                const fc = tree.fullSwitchCase(cn) orelse continue;
+                if (!(try blockStmtBreaksFresh(astgen, lbl_tok, fc.ast.target_expr, local_fresh))) return false;
+            }
+            return true;
+        },
+        .while_simple, .while_cont, .@"while" => {
+            const fw = tree.fullWhile(node).?;
+            if (!(try blockStmtBreaksFresh(astgen, lbl_tok, fw.ast.cond_expr, local_fresh))) return false;
+            if (!(try blockStmtBreaksFresh(astgen, lbl_tok, fw.ast.then_expr, local_fresh))) return false;
+            if (fw.ast.else_expr.unwrap()) |en| {
+                if (!(try blockStmtBreaksFresh(astgen, lbl_tok, en, local_fresh))) return false;
+            }
+            return true;
+        },
+        .for_simple, .@"for", .for_fold => {
+            const ff = tree.fullFor(node).?;
+            if (!(try blockStmtBreaksFresh(astgen, lbl_tok, ff.ast.then_expr, local_fresh))) return false;
+            if (ff.ast.else_expr.unwrap()) |en| {
+                if (!(try blockStmtBreaksFresh(astgen, lbl_tok, en, local_fresh))) return false;
+            }
+            return true;
+        },
+        .block_two, .block_two_semicolon, .block, .block_semicolon => {
+            var sbuf: [2]Ast.Node.Index = undefined;
+            const stmts = tree.blockStatements(&sbuf, node).?;
+            var sub_map = try local_fresh.clone(astgen.gpa);
+            defer sub_map.deinit(astgen.gpa);
+            for (stmts) |st| {
+                if (tree.fullVarDecl(st)) |vd| {
+                    if (vd.ast.init_node.unwrap()) |in_node| {
+                        if (!(try blockStmtBreaksFresh(astgen, lbl_tok, in_node, &sub_map))) return false;
+                    }
+                    const name_tok = vd.ast.mut_token + 1;
+                    if (tree.tokenTag(name_tok) == .identifier and !mem.eql(u8, tree.tokenSlice(name_tok), "_")) {
+                        const nstr = try astgen.identAsString(name_tok);
+                        const init_fresh = if (vd.ast.init_node.unwrap()) |in_node|
+                            try exprHasExplicitMoveOrFresh(astgen, in_node, &sub_map)
+                        else
+                            false;
+                        try sub_map.put(astgen.gpa, nstr, init_fresh);
+                    }
+                } else {
+                    if (!(try blockStmtBreaksFresh(astgen, lbl_tok, st, &sub_map))) return false;
+                }
+            }
+            return true;
+        },
+        else => {
+            if (tree.fullVarDecl(node)) |vd| {
+                if (vd.ast.init_node.unwrap()) |in_node| {
+                    return blockStmtBreaksFresh(astgen, lbl_tok, in_node, local_fresh);
+                }
+            }
+            return true;
+        },
+    }
+}
+
+fn foldBodyFreshMask(
+    astgen: *AstGen,
+    raw_node: Ast.Node.Index,
+    states_len: usize,
+    local_fresh: ?*const std.AutoHashMapUnmanaged(Gir.NullTerminatedString, bool),
+) InnerError!u64 {
+    if (states_len <= 1) {
+        return if (try exprHasExplicitMoveOrFresh(astgen, raw_node, local_fresh)) 1 else 0;
+    }
+    const tree = astgen.tree;
+    var cur = raw_node;
+    while (true) {
+        switch (tree.nodeTag(cur)) {
+            .grouped_expression, .unsafe_expr => cur = tree.nodeData(cur).node_and_token[0],
+            .@"try", .@"comptime", .region_block, .unsafe_block => cur = tree.nodeData(cur).node,
+            .scope_block => cur = tree.nodeData(cur).opt_node_and_node[1],
+            .@"return", .@"break", .@"continue", .unreachable_literal, .move => return ~@as(u64, 0),
+            .@"catch", .@"orelse" => {
+                const lhs, const rhs = tree.nodeData(cur).node_and_node;
+                return (try foldBodyFreshMask(astgen, lhs, states_len, local_fresh)) &
+                    (try foldBodyFreshMask(astgen, rhs, states_len, local_fresh));
+            },
+            .if_simple, .@"if" => {
+                const full_if = tree.fullIf(cur).?;
+                var m = try foldBodyFreshMask(astgen, full_if.ast.then_expr, states_len, local_fresh);
+                if (full_if.ast.else_expr.unwrap()) |en| {
+                    m &= try foldBodyFreshMask(astgen, en, states_len, local_fresh);
+                }
+                return m;
+            },
+            .@"switch", .switch_comma => {
+                const full_sw = tree.switchFull(cur);
+                var m: u64 = ~@as(u64, 0);
+                for (full_sw.ast.cases) |cn| {
+                    const fc = tree.fullSwitchCase(cn) orelse continue;
+                    m &= try foldBodyFreshMask(astgen, fc.ast.target_expr, states_len, local_fresh);
+                }
+                return m;
+            },
+            .block_two, .block_two_semicolon, .block, .block_semicolon => {
+                var stmt_buf: [2]Ast.Node.Index = undefined;
+                const stmts = tree.blockStatements(&stmt_buf, cur).?;
+                const lbrace = tree.nodeMainToken(cur);
+                const has_label = tree.isTokenPrecededByTags(lbrace, &.{ .identifier, .colon });
+                if (!has_label) {
+                    if (stmts.len > 0) {
+                        const last = stmts[stmts.len - 1];
+                        if (switch (tree.nodeTag(last)) {
+                            .@"return", .@"break", .@"continue", .unreachable_literal => true,
+                            else => false,
+                        }) return ~@as(u64, 0);
+                    }
+                    return 0;
+                }
+                var blk_map: std.AutoHashMapUnmanaged(Gir.NullTerminatedString, bool) = .empty;
+                defer blk_map.deinit(astgen.gpa);
+                if (local_fresh) |lf| blk_map = try lf.clone(astgen.gpa);
+                for (stmts) |stmt| {
+                    if (tree.fullVarDecl(stmt)) |vd| {
+                        const name_tok = vd.ast.mut_token + 1;
+                        if (tree.tokenTag(name_tok) == .identifier and !mem.eql(u8, tree.tokenSlice(name_tok), "_")) {
+                            const nstr = try astgen.identAsString(name_tok);
+                            const init_fresh = if (vd.ast.init_node.unwrap()) |in_node|
+                                try exprHasExplicitMoveOrFresh(astgen, in_node, &blk_map)
+                            else
+                                false;
+                            try blk_map.put(astgen.gpa, nstr, init_fresh);
+                        }
+                    }
+                }
+                const lbl_tok = lbrace - 2;
+                var m: u64 = ~@as(u64, 0);
+                for (stmts) |stmt| {
+                    m &= try blockStmtBreaksFreshMask(astgen, lbl_tok, stmt, states_len, &blk_map);
+                }
+                return m;
+            },
+            .array_init_dot_two,
+            .array_init_dot_two_comma,
+            .array_init_dot,
+            .array_init_dot_comma,
+            => {
+                var abuf: [2]Ast.Node.Index = undefined;
+                const ai = tree.fullArrayInit(&abuf, cur).?;
+                if (ai.ast.elements.len == states_len) {
+                    var m: u64 = 0;
+                    for (ai.ast.elements, 0..) |el, j| {
+                        if (j >= 64) break;
+                        if (try exprHasExplicitMoveOrFresh(astgen, el, local_fresh)) {
+                            m |= @as(u64, 1) << @intCast(j);
+                        }
+                    }
+                    return m;
+                }
+                return if (try exprHasExplicitMoveOrFresh(astgen, cur, local_fresh)) ~@as(u64, 0) else 0;
+            },
+            else => return if (try exprHasExplicitMoveOrFresh(astgen, cur, local_fresh)) ~@as(u64, 0) else 0,
+        }
+    }
+}
+
+fn blockStmtBreaksFreshMask(
+    astgen: *AstGen,
+    lbl_tok: Ast.TokenIndex,
+    node: Ast.Node.Index,
+    states_len: usize,
+    local_fresh: *const std.AutoHashMapUnmanaged(Gir.NullTerminatedString, bool),
+) InnerError!u64 {
+    const tree = astgen.tree;
+    switch (tree.nodeTag(node)) {
+        .@"break" => {
+            const opt_lbl, const opt_rhs = tree.nodeData(node).opt_token_and_opt_node;
+            if (opt_lbl.unwrap()) |bl| {
+                if (try astgen.tokenIdentEql(lbl_tok, bl)) {
+                    if (opt_rhs.unwrap()) |rhs| {
+                        return foldBodyFreshMask(astgen, rhs, states_len, local_fresh);
+                    }
+                    return 0;
+                }
+            }
+            return ~@as(u64, 0);
+        },
+        .grouped_expression, .unsafe_expr => return blockStmtBreaksFreshMask(astgen, lbl_tok, tree.nodeData(node).node_and_token[0], states_len, local_fresh),
+        .@"try", .@"comptime", .region_block, .unsafe_block => return blockStmtBreaksFreshMask(astgen, lbl_tok, tree.nodeData(node).node, states_len, local_fresh),
+        .scope_block => return blockStmtBreaksFreshMask(astgen, lbl_tok, tree.nodeData(node).opt_node_and_node[1], states_len, local_fresh),
+        .@"catch", .@"orelse", .assign => {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            return (try blockStmtBreaksFreshMask(astgen, lbl_tok, lhs, states_len, local_fresh)) &
+                (try blockStmtBreaksFreshMask(astgen, lbl_tok, rhs, states_len, local_fresh));
+        },
+        .if_simple, .@"if" => {
+            const full_if = tree.fullIf(node).?;
+            var m = try blockStmtBreaksFreshMask(astgen, lbl_tok, full_if.ast.cond_expr, states_len, local_fresh);
+            m &= try blockStmtBreaksFreshMask(astgen, lbl_tok, full_if.ast.then_expr, states_len, local_fresh);
+            if (full_if.ast.else_expr.unwrap()) |en| {
+                m &= try blockStmtBreaksFreshMask(astgen, lbl_tok, en, states_len, local_fresh);
+            }
+            return m;
+        },
+        .@"switch", .switch_comma => {
+            const full_sw = tree.switchFull(node);
+            var m = try blockStmtBreaksFreshMask(astgen, lbl_tok, full_sw.ast.condition, states_len, local_fresh);
+            for (full_sw.ast.cases) |cn| {
+                const fc = tree.fullSwitchCase(cn) orelse continue;
+                m &= try blockStmtBreaksFreshMask(astgen, lbl_tok, fc.ast.target_expr, states_len, local_fresh);
+            }
+            return m;
+        },
+        .block_two, .block_two_semicolon, .block, .block_semicolon => {
+            var sbuf: [2]Ast.Node.Index = undefined;
+            const stmts = tree.blockStatements(&sbuf, node).?;
+            var sub_map = try local_fresh.clone(astgen.gpa);
+            defer sub_map.deinit(astgen.gpa);
+            var m: u64 = ~@as(u64, 0);
+            for (stmts) |st| {
+                if (tree.fullVarDecl(st)) |vd| {
+                    if (vd.ast.init_node.unwrap()) |in_node| {
+                        m &= try blockStmtBreaksFreshMask(astgen, lbl_tok, in_node, states_len, &sub_map);
+                    }
+                    const name_tok = vd.ast.mut_token + 1;
+                    if (tree.tokenTag(name_tok) == .identifier and !mem.eql(u8, tree.tokenSlice(name_tok), "_")) {
+                        const nstr = try astgen.identAsString(name_tok);
+                        const init_fresh = if (vd.ast.init_node.unwrap()) |in_node|
+                            try exprHasExplicitMoveOrFresh(astgen, in_node, &sub_map)
+                        else
+                            false;
+                        try sub_map.put(astgen.gpa, nstr, init_fresh);
+                    }
+                } else {
+                    m &= try blockStmtBreaksFreshMask(astgen, lbl_tok, st, states_len, &sub_map);
+                }
+            }
+            return m;
+        },
+        else => return ~@as(u64, 0),
     }
 }
 
@@ -2480,7 +2876,7 @@ fn arraySpreadInitExpr(
                 }
             } else {
                 const val_ref = try expr(gz, cur_scope, .{ .rl = .none }, inner_node);
-                const is_owned = isSpreadOwnedExpr(tree, inner_node);
+                const is_owned = try exprHasExplicitMoveOrFresh(astgen, inner_node, null);
                 out_item.* = .{
                     .kind = if (is_owned)
                         Gir.Inst.GigArraySpreadItem.spread_owned
@@ -2494,7 +2890,13 @@ fn arraySpreadInitExpr(
                 }
             }
         } else {
-            const val_ref = try expr(gz, cur_scope, elem_ri, elem_node);
+            var val_ref = try expr(gz, cur_scope, elem_ri, elem_node);
+            if (!(try exprHasExplicitMoveOrFresh(astgen, elem_node, null))) {
+                val_ref = try gz.addExtendedPayloadSmall(.gig_require_explicit_move, 5, Gir.Inst.UnNode{
+                    .node = gz.nodeIndexToRelative(elem_node),
+                    .operand = val_ref,
+                });
+            }
             out_item.* = .{
                 .kind = Gir.Inst.GigArraySpreadItem.elem,
                 .value = val_ref,
@@ -3055,6 +3457,9 @@ fn breakExpr(parent_gz: *GenGir, parent_scope: *Scope, node: Ast.Node.Index) Inn
             if (opt_break_label.unwrap()) |break_label| labeled: {
                 if (gen_gir.label) |*label| {
                     if (try astgen.tokenIdentEql(label.token, break_label)) {
+                        if (gen_gir.forbid_unlabeled_break) {
+                            return astgen.failNode(node, "'break' targeting array-producing 'for' is not allowed", .{});
+                        }
                         label.used = true;
                         break :labeled;
                     }
@@ -3077,7 +3482,16 @@ fn breakExpr(parent_gz: *GenGir, parent_scope: *Scope, node: Ast.Node.Index) Inn
             if (opt_rhs.unwrap()) |rhs| {
                 // We have a `break` operand.
                 const operand_raw = try reachableExpr(parent_gz, parent_scope, gen_gir.break_result_info, rhs, node);
-                const operand = if (gen_gir.break_result_info.rl == .ptr) operand_raw else try moveIfBindingIdent(parent_gz, operand_raw, rhs);
+                var operand = if (gen_gir.break_result_info.rl == .ptr or gen_gir.require_explicit_move_on_break)
+                    operand_raw
+                else
+                    try moveIfBindingIdent(parent_gz, operand_raw, rhs);
+                if (gen_gir.require_explicit_move_on_break and !(try exprHasExplicitMoveOrFresh(astgen, rhs, null))) {
+                    operand = try parent_gz.addExtendedPayloadSmall(.gig_require_explicit_move, 3, Gir.Inst.UnNode{
+                        .node = parent_gz.nodeIndexToRelative(rhs),
+                        .operand = operand,
+                    });
+                }
 
                 try genDefers(parent_gz, scope, parent_scope, .normal_only);
 
@@ -3154,6 +3568,9 @@ fn continueExpr(parent_gz: *GenGir, parent_scope: *Scope, node: Ast.Node.Index) 
             if (opt_break_label.unwrap()) |break_label| labeled: {
                 if (gen_gir.label) |*label| {
                     if (try astgen.tokenIdentEql(label.token, break_label)) {
+                        if (gen_gir.forbid_unlabeled_continue) {
+                            return astgen.failNode(node, "'continue' is not allowed in this 'for' expression", .{});
+                        }
                         switch (gen_gir.continue_target) {
                             .none => {
                                 return astgen.failNode(node, "continue outside of loop or labeled switch expression", .{});
@@ -3836,8 +4253,10 @@ fn addEnsureResult(gz: *GenGir, maybe_unused_result: Gir.Inst.Ref, statement: As
             .validate_array_init_result_ty,
             .validate_ptr_array_init,
             .validate_ref_ty,
-            .validate_const,
             => break :b true,
+
+            .validate_const,
+            => break :b false,
 
             .@"defer" => unreachable,
         }
@@ -4053,8 +4472,8 @@ fn varDecl(
                 const init_inst: Gir.Inst.Ref = try nameStratExpr(gz, scope, result_info, init_node, .dbg_var) orelse
                     try reachableExprComptime(gz, scope, result_info, init_node, node, if (force_comptime) .comptime_keyword else null);
 
-                _ = try gz.addUnNode(.validate_const, init_inst, init_node);
-                try gz.addDbgVar(.dbg_var_val, ident_name, init_inst);
+                const bound_inst = try gz.addUnNode(.validate_const, init_inst, init_node);
+                try gz.addDbgVar(.dbg_var_val, ident_name, bound_inst);
 
                 // The const init expression may have modified the error return trace, so signal
                 // to Sema that it should save the new index for restoring later.
@@ -4066,12 +4485,12 @@ fn varDecl(
                     .parent = scope,
                     .gen_gir = gz,
                     .name = ident_name,
-                    .inst = init_inst,
+                    .inst = bound_inst,
                     .token_src = name_token,
                     .id_cat = .@"local constant",
                 };
                 if (gz.is_comptime or !bindingMayOwnValue(tree, var_decl.ast.type_node, init_node)) return &sub_scope.base;
-                return emitGigDropDefer(gz, &sub_scope.base, block_arena, init_inst, false, node);
+                return emitGigDropDefer(gz, &sub_scope.base, block_arena, bound_inst, false, node);
             }
 
             const is_comptime = gz.is_comptime or
@@ -6407,6 +6826,47 @@ fn structDeclInner(
     defer astgen.src_hasher = old_hasher;
     astgen.src_hasher = .init(.{});
 
+    if (node == .root and container_decl.ast.options.len > 0) {
+        const root_opts_node = tree.rootDecls()[0];
+        astgen.src_hasher.update(tree.getNodeSource(root_opts_node));
+        var opt_entries: std.ArrayListUnmanaged(u32) = .empty;
+        defer opt_entries.deinit(gpa);
+        for (container_decl.ast.options) |opt_node| {
+            const name_tok = tree.nodeMainToken(opt_node);
+            const name_str = try astgen.identAsString(name_tok);
+            const rel_opt = block_scope.nodeIndexToRelative(opt_node);
+            if (tree.nodeData(opt_node).opt_node.unwrap()) |val_node| {
+                var opt_gz = block_scope.makeSubBlock(&namespace.base);
+                opt_gz.is_inline = true;
+                opt_gz.break_target = .main_struct_inst;
+                defer opt_gz.unstack();
+                const vref = try comptimeExpr(&opt_gz, &namespace.base, .{ .rl = .none }, val_node, .type);
+                _ = try opt_gz.addBreakWithSrcNode(.break_inline, .main_struct_inst, vref, val_node);
+                const raw_slice = opt_gz.instructionsSlice();
+                const blen = astgen.countBodyLenAfterFixups(raw_slice);
+                try opt_entries.ensureUnusedCapacity(gpa, 3 + blen);
+                opt_entries.appendAssumeCapacity(@backingInt(name_str));
+                opt_entries.appendAssumeCapacity(blen);
+                opt_entries.appendAssumeCapacity(@bitCast(@as(i32, @backingInt(rel_opt))));
+                astgen.appendBodyWithFixupsExtraRefsArrayList(&opt_entries, raw_slice, &.{});
+            } else {
+                try opt_entries.appendSlice(gpa, &.{
+                    @backingInt(name_str),
+                    0,
+                    @bitCast(@as(i32, @backingInt(rel_opt))),
+                });
+            }
+        }
+        const header_words = @typeInfo(Gir.Inst.GigRootOptions).@"struct".field_names.len;
+        try astgen.extra.ensureUnusedCapacity(gpa, header_words + opt_entries.items.len);
+        const root_opts_pl = astgen.addExtraAssumeCapacity(Gir.Inst.GigRootOptions{
+            .node = block_scope.nodeIndexToRelative(root_opts_node),
+            .options_len = @intCast(container_decl.ast.options.len),
+        });
+        astgen.extra.appendSliceAssumeCapacity(opt_entries.items);
+        astgen.extra.items[@backingInt(Gir.ExtraIndex.root_options)] = root_opts_pl;
+    }
+
     // Before any field bodies comes the backing int type, if specified.
     const backing_int_type_body_len: ?u32 = if (maybe_backing_int_node.unwrap()) |backing_int_node| len: {
         block_scope.src_baseline = backing_int_node;
@@ -8709,7 +9169,7 @@ fn forArrayExpr(
                 };
             } else {
                 any_bounded = true;
-                if (isSpreadOwnedExpr(tree, input)) {
+                if (try exprHasExplicitMoveOrFresh(astgen, input, null)) {
                     flags |= Gir.Inst.GigForInput.flag_moved_or_fresh;
                 }
                 const indexable = try expr(parent_gz, cur_scope, .{ .rl = .none }, input);
@@ -8765,6 +9225,10 @@ fn forArrayExpr(
             scope;
 
         var body_gz = parent_gz.makeSubBlock(unwind_scope);
+        if (for_full.label_token) |label_token| {
+            body_gz.label = .{ .token = label_token };
+        }
+        body_gz.continue_target = .none;
         body_gz.forbid_unlabeled_break = true;
         body_gz.forbid_unlabeled_continue = true;
         defer body_gz.unstack();
@@ -8793,10 +9257,21 @@ fn forArrayExpr(
             cap_sub_scope = &cs.base;
         }
 
-        const body_result = try fullBodyExpr(&body_gz, cap_sub_scope, body_elem_ri, for_full.ast.then_expr, .allow_branch_hint);
+        var body_result = try fullBodyExpr(&body_gz, cap_sub_scope, body_elem_ri, for_full.ast.then_expr, .allow_branch_hint);
         try checkUsed(parent_gz, &body_gz.base, cap_sub_scope);
         if (!body_gz.refIsNoReturn(body_result)) {
+            if (!(try exprHasExplicitMoveOrFresh(astgen, for_full.ast.then_expr, null))) {
+                body_result = try body_gz.addExtendedPayloadSmall(.gig_require_explicit_move, 4, Gir.Inst.UnNode{
+                    .node = body_gz.nodeIndexToRelative(for_full.ast.then_expr),
+                    .operand = body_result,
+                });
+            }
             _ = try body_gz.addBreakWithSrcNode(.@"break", body_break_target, body_result, for_full.ast.then_expr);
+        }
+        if (body_gz.label) |some| {
+            if (!some.used) {
+                try astgen.appendErrorTok(some.token, "unused for loop label", .{});
+            }
         }
 
         const body_slice = body_gz.instructionsSlice();
@@ -8866,7 +9341,13 @@ fn forFoldExpr(
             .{ .rl = .{ .coerced_ty = explicit_ty } }
         else
             .{ .rl = .none };
-        const init_val = try expr(parent_gz, cur_scope, init_ri, init_node);
+        var init_val = try expr(parent_gz, cur_scope, init_ri, init_node);
+        if (!(try exprHasExplicitMoveOrFresh(astgen, init_node, null))) {
+            init_val = try parent_gz.addExtendedPayloadSmall(.gig_require_explicit_move, 0, Gir.Inst.UnNode{
+                .node = parent_gz.nodeIndexToRelative(init_node),
+                .operand = init_val,
+            });
+        }
         if (!parent_gz.is_comptime) {
             cur_scope = try emitGigDropDefer(parent_gz, cur_scope, astgen.arena, init_val, false, init_node);
         }
@@ -8924,7 +9405,7 @@ fn forFoldExpr(
                 };
             } else {
                 any_bounded = true;
-                if (isSpreadOwnedExpr(tree, input)) {
+                if (try exprHasExplicitMoveOrFresh(astgen, input, null)) {
                     flags |= Gir.Inst.GigForInput.flag_moved_or_fresh;
                 }
                 const indexable = try expr(parent_gz, cur_scope, .{ .rl = .none }, input);
@@ -8949,6 +9430,12 @@ fn forFoldExpr(
         return astgen.failNode(node, "unbounded for loop", .{});
     }
 
+    const fold_result_ty: Gir.Inst.Ref = (try ri.rl.resultType(parent_gz, node)) orelse .none;
+    const fold_break_ri: ResultInfo = if (fold_result_ty != .none)
+        .{ .rl = .{ .coerced_ty = fold_result_ty } }
+    else
+        .{ .rl = .none };
+
     const fold_inst: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
     try astgen.instructions.append(gpa, .{
         .tag = .extended,
@@ -8962,6 +9449,8 @@ fn forFoldExpr(
     const else_break_target = try addGigLoopValPlaceholder(astgen);
     try parent_gz.instructions.append(gpa, fold_inst);
 
+    const body_fresh_mask = try foldBodyFreshMask(astgen, for_full.ast.then_expr, states.len, null);
+
     // Compile iteration body and optional `else` body in a nested scope so `fold_gz.unstack()`
     // completes before `rvalue(parent_gz, ...)` appends to `parent_gz.instructions`.
     var body_insts: std.ArrayListUnmanaged(u32) = .empty;
@@ -8974,10 +9463,12 @@ fn forFoldExpr(
         if (for_full.label_token) |label_token| {
             fold_gz.label = .{ .token = label_token };
         }
+        fold_gz.continue_target = .none;
         fold_gz.allow_unlabeled_control_flow = true;
         fold_gz.forbid_unlabeled_continue = true;
+        fold_gz.require_explicit_move_on_break = true;
         fold_gz.break_target = fold_inst;
-        fold_gz.break_result_info = .{ .rl = .none };
+        fold_gz.break_result_info = fold_break_ri;
         defer fold_gz.unstack();
 
         // Compile iteration body with state bindings + capture bindings in scope.
@@ -9034,9 +9525,19 @@ fn forFoldExpr(
                 sub_scope = &cs.base;
             }
 
-            const body_result = try fullBodyExpr(&body_gz, sub_scope, .{ .rl = .none }, for_full.ast.then_expr, .allow_branch_hint);
+            const body_ri: ResultInfo = if (states.len == 1 and states[0].explicit_ty != .none)
+                .{ .rl = .{ .coerced_ty = states[0].explicit_ty } }
+            else
+                .{ .rl = .none };
+            var body_result = try fullBodyExpr(&body_gz, sub_scope, body_ri, for_full.ast.then_expr, .allow_branch_hint);
             try checkUsed(parent_gz, &body_gz.base, sub_scope);
             if (!body_gz.refIsNoReturn(body_result)) {
+                if (states.len == 1 and (body_fresh_mask & 1) == 0) {
+                    body_result = try body_gz.addExtendedPayloadSmall(.gig_require_explicit_move, 1, Gir.Inst.UnNode{
+                        .node = body_gz.nodeIndexToRelative(for_full.ast.then_expr),
+                        .operand = body_result,
+                    });
+                }
                 _ = try body_gz.addBreakWithSrcNode(.@"break", body_break_target, body_result, for_full.ast.then_expr);
             }
 
@@ -9082,9 +9583,15 @@ fn forFoldExpr(
                 sub_scope = &ss.base;
             }
 
-            const else_result = try fullBodyExpr(&else_gz, sub_scope, .{ .rl = .none }, else_node, .allow_branch_hint);
+            var else_result = try fullBodyExpr(&else_gz, sub_scope, fold_break_ri, else_node, .allow_branch_hint);
             try checkUsed(parent_gz, &else_gz.base, sub_scope);
             if (!else_gz.refIsNoReturn(else_result)) {
+                if (!(try exprHasExplicitMoveOrFresh(astgen, else_node, null))) {
+                    else_result = try else_gz.addExtendedPayloadSmall(.gig_require_explicit_move, 2, Gir.Inst.UnNode{
+                        .node = else_gz.nodeIndexToRelative(else_node),
+                        .operand = else_result,
+                    });
+                }
                 _ = try else_gz.addBreakWithSrcNode(.@"break", else_break_target, else_result, else_node);
             }
 
@@ -9117,6 +9624,8 @@ fn forFoldExpr(
         .body_len = @intCast(body_insts.items.len),
         .else_body_len = @intCast(else_insts.items.len),
         .has_else = @intFromBool(has_else),
+        .body_fresh_lo = @truncate(body_fresh_mask),
+        .body_fresh_hi = @truncate(body_fresh_mask >> 32),
     });
     for (states) |st| _ = astgen.addExtraAssumeCapacity(st);
     for (inputs) |inp| _ = astgen.addExtraAssumeCapacity(inp);
@@ -12609,6 +13118,7 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             .container_decl_options,
             .container_decl_options_trailing,
             .container_option,
+            .root_container_options,
             .container_decl_arg,
             .container_decl_arg_trailing,
             .tagged_union,
@@ -13562,6 +14072,8 @@ const GenGir = struct {
     forbid_unlabeled_break: bool = false,
     /// If `true`, an unlabeled `continue` whose nearest loop is this `GenGir` is a compile error (F1 A2, F3 S4).
     forbid_unlabeled_continue: bool = false,
+    /// If `true`, `break val` targeting this `GenGir` does not synthesize an implicit `move` and requires explicit `move` for owned values (F3 G5/S6).
+    require_explicit_move_on_break: bool = false,
     /// If `label` is `null` and `unlabeled_control_flow_target` is `false`,
     /// this is unused and may be `undefined`.
     /// Otherwise, this is the target for a `break` instruction when a `break`
