@@ -7096,7 +7096,7 @@ fn airAggregateInit(f: *Function, inst: Air.Inst.Index) !CValue {
             }
         },
         .struct_type => {
-            const loaded_struct = ip.loadStructType(inst_ty.toIntern());
+            const loaded_struct = ip.loadStructType(ip.unwrapGigQual(inst_ty.toIntern()));
             switch (loaded_struct.layout) {
                 .auto, .@"extern" => {
                     var field_it = loaded_struct.iterateRuntimeOrder(ip);
@@ -7140,7 +7140,7 @@ fn airUnionInit(f: *Function, inst: Air.Inst.Index) !CValue {
     const field_index = extra.field_index;
 
     const union_ty = f.typeOfIndex(inst);
-    const loaded_union = ip.loadUnionType(union_ty.toIntern());
+    const loaded_union = ip.loadUnionType(ip.unwrapGigQual(union_ty.toIntern()));
     const loaded_enum = ip.loadEnumType(loaded_union.enum_tag_type);
 
     const payload = try f.resolveInst(extra.init);

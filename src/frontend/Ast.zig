@@ -623,6 +623,9 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
         .region_block,
         .scope_block,
         .unsafe_block,
+        .unsafe_expr,
+        .array_spread,
+        .for_fold_init,
         .tail_return,
         .optional_type,
         .@"switch",
@@ -639,6 +642,8 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
         .string_literal,
         .multiline_string_literal,
         .grouped_expression,
+        .tuple_type,
+        .tuple_type_comma,
         .builtin_call_two,
         .builtin_call_two_comma,
         .builtin_call,
@@ -661,6 +666,7 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
         .struct_init_dot_two,
         .struct_init_dot_two_comma,
         .enum_literal,
+        .container_option,
         => return tree.nodeMainToken(n) - 1 - end_offset,
 
         .@"catch",
@@ -692,6 +698,7 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
         .mul,
         .div,
         .mod,
+        .array_mult,
         .mul_wrap,
         .mul_sat,
         .add,
@@ -819,6 +826,8 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
         .container_decl_two_trailing,
         .container_decl_arg,
         .container_decl_arg_trailing,
+        .container_decl_options,
+        .container_decl_options_trailing,
         .tagged_union,
         .tagged_union_trailing,
         .tagged_union_two,
@@ -865,6 +874,7 @@ pub fn firstToken(tree: Ast, node: Node.Index) TokenIndex {
         .@"while",
         .for_simple,
         .@"for",
+        .for_fold,
         => {
             // Look for a label and inline.
             const main_token = tree.nodeMainToken(n);
@@ -944,6 +954,7 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
         .mul,
         .div,
         .mod,
+        .array_mult,
         .mul_wrap,
         .mul_sat,
         .add,
@@ -972,9 +983,10 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
         => n = tree.nodeData(n).node_and_node[1],
 
         .test_decl => n = tree.nodeData(n).opt_token_and_node[1],
-        .@"defer", .@"errdefer" => n = tree.nodeData(n).node,
+        .@"defer", .@"errdefer", .array_spread => n = tree.nodeData(n).node,
 
         .scope_block,
+        .for_fold_init,
         .switch_case_one,
         .switch_case_inline_one,
         .ptr_type_aligned,
@@ -1004,7 +1016,7 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
         .unwrap_optional,
         .asm_simple,
         => return tree.nodeData(n).node_and_token[1] + end_offset,
-        .grouped_expression, .asm_input => return tree.nodeData(n).node_and_token[1] + end_offset,
+        .grouped_expression, .unsafe_expr, .asm_input => return tree.nodeData(n).node_and_token[1] + end_offset,
         .multiline_string_literal, .error_set_decl => return tree.nodeData(n).token_and_token[1] + end_offset,
         .asm_output => return tree.nodeData(n).opt_node_and_token[1] + end_offset,
         .error_value => return tree.nodeMainToken(n) + 2 + end_offset,
@@ -1100,6 +1112,7 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
         },
         .array_init_dot,
         .struct_init_dot,
+        .tuple_type,
         .block,
         .container_decl,
         .tagged_union,
@@ -1112,6 +1125,7 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
         },
         .array_init_dot_comma,
         .struct_init_dot_comma,
+        .tuple_type_comma,
         .block_semicolon,
         .container_decl_trailing,
         .tagged_union_trailing,
@@ -1322,6 +1336,25 @@ pub fn lastToken(tree: Ast, node: Node.Index) TokenIndex {
             const extra_index, const extra = tree.nodeData(n).@"for";
             const index = @backingInt(extra_index) + extra.inputs + @intFromBool(extra.has_else);
             n = @fromBackingInt(@intCast(tree.extra_data[index]));
+        },
+        .for_fold => {
+            const then_expr, const extra_index = tree.nodeData(n).node_and_extra;
+            const extra = tree.extraData(extra_index, Node.ForFold);
+            n = extra.else_expr.unwrap() orelse then_expr;
+        },
+        .container_option => {
+            if (tree.nodeData(n).opt_node.unwrap()) |v| {
+                n = v;
+            } else {
+                return tree.nodeMainToken(n) + end_offset;
+            }
+        },
+        .container_decl_options,
+        .container_decl_options_trailing,
+        => {
+            const extra_index = tree.nodeData(n).extra_and_opt_node[0];
+            const extra = tree.extraData(extra_index, Node.ContainerDeclOptions);
+            return extra.rbrace_token + end_offset;
         },
         .array_type_sentinel => {
             _, const extra_index = tree.nodeData(n).node_and_extra;
@@ -1810,6 +1843,22 @@ pub fn containerDeclArg(tree: Ast, node: Node.Index) full.ContainerDecl {
         .enum_token = null,
         .members = members,
         .arg = arg.toOptional(),
+    });
+}
+
+pub fn containerDeclOptions(tree: Ast, node: Node.Index) full.ContainerDecl {
+    assert(tree.nodeTag(node) == .container_decl_options or
+        tree.nodeTag(node) == .container_decl_options_trailing);
+    const extra_index, const opt_arg = tree.nodeData(node).extra_and_opt_node;
+    const extra = tree.extraData(extra_index, Node.ContainerDeclOptions);
+    const options = tree.extraDataSlice(.{ .start = extra.options_start, .end = extra.options_end }, Node.Index);
+    const members = tree.extraDataSlice(.{ .start = extra.members_start, .end = extra.members_end }, Node.Index);
+    return tree.fullContainerDeclComponents(.{
+        .main_token = tree.nodeMainToken(node),
+        .enum_token = extra.enum_token.unwrap(),
+        .members = members,
+        .arg = opt_arg,
+        .options = options,
     });
 }
 
@@ -2382,6 +2431,39 @@ pub fn fullFor(tree: Ast, node: Node.Index) ?full.For {
     };
 }
 
+pub fn fullForFold(tree: Ast, node: Node.Index) ?full.ForFold {
+    if (tree.nodeTag(node) != .for_fold) return null;
+    const for_token = tree.nodeMainToken(node);
+    const then_expr, const extra_index = tree.nodeData(node).node_and_extra;
+    const extra = tree.extraData(extra_index, Node.ForFold);
+    var first_tok = for_token;
+    const inline_token: ?TokenIndex = if (tree.isTokenPrecededByTags(first_tok, &.{.keyword_inline})) blk: {
+        first_tok -= 1;
+        break :blk first_tok;
+    } else null;
+    const label_token: ?TokenIndex = if (tree.isTokenPrecededByTags(first_tok, &.{ .identifier, .colon })) blk: {
+        first_tok -= 2;
+        break :blk first_tok;
+    } else null;
+    const else_token: ?TokenIndex = if (extra.else_expr.unwrap()) |else_node|
+        tree.firstToken(else_node) - 1
+    else
+        null;
+    return .{
+        .ast = .{
+            .for_token = for_token,
+            .states = tree.extraDataSlice(.{ .start = extra.states_start, .end = extra.states_end }, Node.Index),
+            .inputs = tree.extraDataSlice(.{ .start = extra.inputs_start, .end = extra.inputs_end }, Node.Index),
+            .then_expr = then_expr,
+            .else_expr = extra.else_expr,
+        },
+        .inline_token = inline_token,
+        .label_token = label_token,
+        .payload_token = extra.payload_token,
+        .else_token = else_token,
+    };
+}
+
 pub fn fullContainerField(tree: Ast, node: Node.Index) ?full.ContainerField {
     return switch (tree.nodeTag(node)) {
         .container_field_init => tree.containerFieldInit(node),
@@ -2455,6 +2537,7 @@ pub fn fullContainerDecl(tree: Ast, buffer: *[2]Ast.Node.Index, node: Node.Index
         .container_decl, .container_decl_trailing => tree.containerDecl(node),
         .container_decl_arg, .container_decl_arg_trailing => tree.containerDeclArg(node),
         .container_decl_two, .container_decl_two_trailing => tree.containerDeclTwo(buffer, node),
+        .container_decl_options, .container_decl_options_trailing => tree.containerDeclOptions(node),
         .tagged_union, .tagged_union_trailing => tree.taggedUnion(node),
         .tagged_union_enum_tag, .tagged_union_enum_tag_trailing => tree.taggedUnionEnumTag(node),
         .tagged_union_two, .tagged_union_two_trailing => tree.taggedUnionTwo(buffer, node),
@@ -2594,6 +2677,22 @@ pub const full = struct {
 
         pub const Components = struct {
             for_token: TokenIndex,
+            inputs: []const Node.Index,
+            then_expr: Node.Index,
+            else_expr: Node.OptionalIndex,
+        };
+    };
+
+    pub const ForFold = struct {
+        ast: Components,
+        inline_token: ?TokenIndex,
+        label_token: ?TokenIndex,
+        payload_token: TokenIndex,
+        else_token: ?TokenIndex,
+
+        pub const Components = struct {
+            for_token: TokenIndex,
+            states: []const Node.Index,
             inputs: []const Node.Index,
             then_expr: Node.Index,
             else_expr: Node.OptionalIndex,
@@ -2841,6 +2940,7 @@ pub const full = struct {
             enum_token: ?TokenIndex,
             members: []const Node.Index,
             arg: Node.OptionalIndex,
+            options: []const Node.Index = &.{},
         };
     };
 
@@ -3243,6 +3343,8 @@ pub const Node = struct {
         div,
         /// `lhs % rhs`. The `main_token` field is the `%` token.
         mod,
+        /// `lhs ** rhs`. The `main_token` field is the `**` token.
+        array_mult,
         /// `lhs *% rhs`. The `main_token` field is the `*%` token.
         mul_wrap,
         /// `lhs *| rhs`. The `main_token` field is the `*|` token.
@@ -3845,6 +3947,33 @@ pub const Node = struct {
         /// `unsafe { ... }` explicit unsafe boundary block.
         /// `data` is `.node` (block). `main_token` is `unsafe`.
         unsafe_block,
+        /// `unsafe(expr)` parenthesized unsafe boundary expression.
+        /// `data` is `.node_and_token` (inner expr, rparen). `main_token` is `unsafe`.
+        unsafe_expr,
+        /// `(A, B)` parenthesized tuple type sugar (no trailing comma).
+        /// `data` is `.extra_range` (element type expressions). `main_token` is `(`.
+        tuple_type,
+        /// `(A, B,)` or `(A,)` parenthesized tuple type sugar (with trailing comma).
+        /// `data` is `.extra_range` (element type expressions). `main_token` is `(`.
+        tuple_type_comma,
+        /// `..expr` array literal spread element.
+        /// `data` is `.node` (inner expression). `main_token` is `..`.
+        array_spread,
+        /// `name [: T] = init` state entry inside a fold `for` header.
+        /// `data` is `.opt_node_and_node` (optional type, init expr). `main_token` is `name`.
+        for_fold_init,
+        /// `for (states; inputs) |captures| body [else else_body]`.
+        /// `data` is `.node_and_extra` (then_expr, `Node.ForFold`). `main_token` is `for`.
+        for_fold,
+        /// `.name` or `.name = expr` option inside a container header (F14).
+        /// `data` is `.opt_node` (optional value expr). `main_token` is `name`.
+        container_option,
+        /// `struct/union/enum(..., .opt, ...) { members }` (no trailing comma on last member).
+        /// `data` is `.extra_and_opt_node` (`Node.ContainerDeclOptions`, optional backing/tag arg).
+        container_decl_options,
+        /// `struct/union/enum(..., .opt, ...) { members, }` (trailing comma on last member).
+        /// `data` is `.extra_and_opt_node` (`Node.ContainerDeclOptions`, optional backing/tag arg).
+        container_decl_options_trailing,
         /// `tail return expr` guaranteed tail-call return expression.
         /// `data` is `.node` (call expr). `main_token` is `tail`, `main_token + 1` is `return`.
         tail_return,
@@ -4021,6 +4150,24 @@ pub const Node = struct {
     pub const For = packed struct(u32) {
         inputs: u31,
         has_else: bool,
+    };
+
+    pub const ForFold = struct {
+        states_start: ExtraIndex,
+        states_end: ExtraIndex,
+        inputs_start: ExtraIndex,
+        inputs_end: ExtraIndex,
+        else_expr: OptionalIndex,
+        payload_token: TokenIndex,
+    };
+
+    pub const ContainerDeclOptions = struct {
+        options_start: ExtraIndex,
+        options_end: ExtraIndex,
+        members_start: ExtraIndex,
+        members_end: ExtraIndex,
+        enum_token: OptionalTokenIndex,
+        rbrace_token: TokenIndex,
     };
 
     pub const FnProtoOne = struct {

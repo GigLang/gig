@@ -210,6 +210,12 @@ pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
     };
 }
 
+/// Shared predicate (F12 R1): true iff a value of type `ty` can carry any lifetime, borrow, region,
+/// task-handle, or raw-pointer origin. Shared between `Sema` (fn-pointer coercion) and `Gig/Check`.
+pub fn canCarryOrigin(ty: Type, zcu: *const Zcu) bool {
+    return ty.containsBorrow(zcu) or ty.containsTaskHandle(zcu) or ty.containsRawPtr(zcu);
+}
+
 /// Returns true if `ty` directly exposes a raw pointer (`*raw`/`[*]raw`), including through
 /// optionals, error unions, arrays, vectors, tuples, or safe references, without crossing into an
 /// encapsulating named struct/union handle (such as `mem.Allocator` or `mem.OwnedSlice`).
@@ -2248,14 +2254,14 @@ pub fn nullablePtrElem(ty: Type, zcu: *const Zcu) Type {
 /// * `*@SpirvType(.{ .runtime_array = T })`
 pub fn indexableElem(ty: Type, zcu: *const Zcu) Type {
     const ip = &zcu.intern_pool;
-    return switch (ip.indexToKey(ty.toIntern())) {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
         inline .array_type, .vector_type => |arr| .fromInterned(arr.child),
         .spirv_type => ty.childType(zcu),
         .ptr_type => |ptr_type| switch (ptr_type.flags.size) {
             .many, .slice, .c => .fromInterned(ptr_type.child),
-            .one => switch (ip.indexToKey(ptr_type.child)) {
+            .one => switch (ip.indexToKey(ip.unwrapGigQual(ptr_type.child))) {
                 inline .array_type, .vector_type => |arr| .fromInterned(arr.child),
-                .spirv_type => Type.fromInterned(ptr_type.child).childType(zcu),
+                .spirv_type => Type.fromInterned(ip.unwrapGigQual(ptr_type.child)).childType(zcu),
                 else => unreachable,
             },
         },

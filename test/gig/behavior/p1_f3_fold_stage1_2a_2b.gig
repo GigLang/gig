@@ -1,0 +1,91 @@
+// EXPECT-OUTPUT: s1=10:15:3,6:nf|s2a=4950:4950|s2b=sum=10;D10;|D10;D12;D15;rep=19;D19;|brk=3;D3;|D3;err
+const std = @import("std");
+
+const Buf = struct {
+    n: u32,
+    pub fn deinit(self: unique Buf) void {
+        std.debug.print("D{d};", .{self.n});
+    }
+};
+
+fn addBuf(b: unique Buf, delta: u32) unique Buf {
+    const n = b.n + delta;
+    unsafe(std.mem.forget(move b));
+    return .{ .n = n };
+}
+
+fn stepMove(xs: []u32) unique Buf {
+    return for (b: unique Buf = .{ .n = 0 }; xs) |x| addBuf(move b, x);
+}
+
+fn stepReplace(xs: []u32) unique Buf {
+    return for (b: unique Buf = .{ .n = 10 }; xs) |x| Buf{ .n = b.n + x };
+}
+
+fn stepBreak(xs: []u32) unique Buf {
+    return for (b: unique Buf = .{ .n = 0 }; xs) |x| blk: {
+        if (x == 3) break move b;
+        break :blk addBuf(move b, x);
+    };
+}
+
+fn stepTry(xs: []u32) error{Boom}!unique Buf {
+    return for (b: unique Buf = .{ .n = 0 }; xs) |x| blk: {
+        if (x == 3) return error.Boom;
+        break :blk addBuf(move b, x);
+    };
+}
+
+fn rtRange(n: usize) usize {
+    return for (acc: usize = 0; 0..n) |i| acc + i;
+}
+
+pub fn main() void {
+    // Stage 1: comptime fold, single & multi-state, break + else.
+    const ct_sum = comptime for (acc: u32 = 0; 1..5) |x| acc + @as(u32, @intCast(x));
+    comptime {
+        if (ct_sum != 10) @compileError("ct fold");
+    }
+    const rt_s1 = for (acc: u32 = 0; 1..6) |x| acc + @as(u32, @intCast(x));
+    const s_pair = for (s: u32 = 0, p: u32 = 1; [_]u32{ 1, 2, 3 }) |x| .{ s + x, p * x };
+    const found: ?u32 = for (seen: bool = false; [_]u32{ 1, 2, 3 }) |x| blk: {
+        if (x == 9) break x;
+        break :blk seen;
+    } else null;
+    std.debug.print("s1={d}:{d}:{d},{d}:{s}|", .{
+        ct_sum,
+        rt_s1,
+        s_pair.@"0",
+        s_pair.@"1",
+        if (found == null) "nf" else "f",
+    });
+
+    // Stage 2a: unrolled vs loop (N = 100 > 64) give identical result.
+    const ct_100 = comptime for (acc: usize = 0; 0..100) |i| acc + i;
+    const rt_100 = rtRange(100);
+    std.debug.print("s2a={d}:{d}|s2b=", .{ ct_100, rt_100 });
+
+    // Stage 2b: runtime slice with owned state across move, replace, break, and early-exit return.
+    const vals = [_]u32{ 1, 2, 3, 4 };
+    {
+        const b = stepMove(vals[0..]);
+        std.debug.print("sum={d};", .{b.n});
+    }
+    std.debug.print("|", .{});
+    {
+        const b = stepReplace(vals[0..]);
+        std.debug.print("rep={d};", .{b.n});
+    }
+    std.debug.print("|", .{});
+    {
+        const b = stepBreak(vals[0..]);
+        std.debug.print("brk={d};", .{b.n});
+    }
+    std.debug.print("|", .{});
+    const try_out = stepTry(vals[0..]);
+    if (move try_out) |b| {
+        std.debug.print("ok:{d}\n", .{b.n});
+    } else |_| {
+        std.debug.print("err\n", .{});
+    }
+}

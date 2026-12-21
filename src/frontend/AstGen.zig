@@ -199,6 +199,7 @@ pub fn generate(gpa: Allocator, tree: Ast) Allocator.Error!Gir {
             .auto,
             .none,
             .parent,
+            &.{},
         )) |struct_decl_ref| {
             assert(struct_decl_ref.toIndex().? == .main_struct_inst);
             break :fatal false;
@@ -514,6 +515,7 @@ fn lvalExpr(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Ins
         .less_than,
         .less_or_equal,
         .array_cat,
+        .array_mult,
         .bool_and,
         .bool_or,
         .@"asm",
@@ -562,6 +564,8 @@ fn lvalExpr(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Ins
         .unique_type,
         .frozen_type,
         .shared_ref_type,
+        .tuple_type,
+        .tuple_type_comma,
         .move,
         .freeze,
         .unique_update,
@@ -570,6 +574,8 @@ fn lvalExpr(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Ins
         .region_block,
         .scope_block,
         .unsafe_block,
+        .unsafe_expr,
+        .array_spread,
         .tail_return,
         .slice,
         .slice_open,
@@ -594,6 +600,8 @@ fn lvalExpr(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Ins
         .switch_comma,
         .@"for",
         .for_simple,
+        .for_fold,
+        .for_fold_init,
         .@"continue",
         .fn_proto_simple,
         .fn_proto_multi,
@@ -605,6 +613,9 @@ fn lvalExpr(gz: *GenGir, scope: *Scope, node: Ast.Node.Index) InnerError!Gir.Ins
         .container_decl_trailing,
         .container_decl_two,
         .container_decl_two_trailing,
+        .container_decl_options,
+        .container_decl_options_trailing,
+        .container_option,
         .container_decl_arg,
         .container_decl_arg_trailing,
         .tagged_union,
@@ -787,6 +798,13 @@ fn expr(gz: *GenGir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
         .less_than        => return simpleBinOp(gz, scope, ri, node, .cmp_lt),
         .less_or_equal    => return simpleBinOp(gz, scope, ri, node, .cmp_lte),
         .array_cat        => return simpleBinOp(gz, scope, ri, node, .array_cat),
+        .array_mult       => {
+            const lhs_node, const rhs_node = tree.nodeData(node).node_and_node;
+            const lhs = try reachableExpr(gz, scope, .{ .rl = .none }, lhs_node, node);
+            const rhs = try reachableExprComptime(gz, scope, .{ .rl = .{ .coerced_ty = .usize_type } }, rhs_node, node, .array_mul_factor);
+            const result = try gz.addPlNode(.array_mul, node, Gir.Inst.Bin{ .lhs = lhs, .rhs = rhs });
+            return rvalue(gz, ri, result, node);
+        },
 
         .error_union, .merge_error_sets => |tag| {
             const inst_tag: Gir.Inst.Tag = switch (tag) {
@@ -876,6 +894,9 @@ fn expr(gz: *GenGir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
         => return whileExpr(gz, scope, ri.br(), node, tree.fullWhile(node).?, false),
 
         .for_simple, .@"for" => return forExpr(gz, scope, ri.br(), node, tree.fullFor(node).?, false),
+        .for_fold => return forFoldExpr(gz, scope, ri.br(), node, tree.fullForFold(node).?, false),
+        .container_option => unreachable,
+        .for_fold_init => unreachable,
 
         .slice_open,
         .slice,
@@ -1094,6 +1115,8 @@ fn expr(gz: *GenGir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
         .container_decl_arg_trailing,
         .container_decl_two,
         .container_decl_two_trailing,
+        .container_decl_options,
+        .container_decl_options_trailing,
         .tagged_union,
         .tagged_union_trailing,
         .tagged_union_enum_tag,
@@ -1119,12 +1142,15 @@ fn expr(gz: *GenGir, scope: *Scope, ri: ResultInfo, node: Ast.Node.Index) InnerE
         .unique_type => return gigQualifierType(gz, scope, ri, node, .gig_unique_type),
         .frozen_type => return gigQualifierType(gz, scope, ri, node, .gig_frozen_type),
         .shared_ref_type => return gigSharedRefType(gz, scope, ri, node),
+        .tuple_type, .tuple_type_comma => return tupleTypeExpr(gz, scope, ri, node),
         .move => return gigMoveExpr(gz, scope, ri, node),
         .freeze => return gigFreezeExpr(gz, scope, ri, node),
         .unique_update => return gigUniqueUpdateExpr(gz, scope, ri, node),
         .region_block => return gigRegionBlockExpr(gz, scope, ri, node),
         .scope_block => return gigScopeBlockExpr(gz, scope, ri, node),
         .unsafe_block => return gigUnsafeBlockExpr(gz, scope, ri, node),
+        .unsafe_expr => return gigUnsafeExpr(gz, scope, ri, node),
+        .array_spread => return astgen.failNode(node, "array spread '..' is only allowed inside an array literal", .{}),
         .spawn => return gigSpawnExpr(gz, scope, ri, node),
         .join => return gigJoinExpr(gz, scope, ri, node),
         .tail_return => return gigTailReturnExpr(gz, scope, node),
@@ -1188,6 +1214,8 @@ fn nameStratExpr(
         .container_decl_trailing,
         .container_decl_two,
         .container_decl_two_trailing,
+        .container_decl_options,
+        .container_decl_options_trailing,
         .container_decl_arg,
         .container_decl_arg_trailing,
         .tagged_union,
@@ -1312,8 +1340,13 @@ fn gigUniqueUpdateExpr(
     node: Ast.Node.Index,
 ) InnerError!Gir.Inst.Ref {
     const target_node, const updates_node = gz.astgen.tree.nodeData(node).node_and_node;
-    const target = try expr(gz, scope, .{ .rl = .none }, target_node);
+    // F7 (U1-U4): evaluate update expressions left to right first, then consume the target.
     const updates = try expr(gz, scope, .{ .rl = .none }, updates_node);
+    const target_scope = if (!gz.is_comptime)
+        try emitGigDropDefer(gz, scope, gz.astgen.arena, updates, false, updates_node)
+    else
+        scope;
+    const target = try expr(gz, target_scope, .{ .rl = .none }, target_node);
     const result = try gz.addExtendedPayload(.gig_unique_update, Gir.Inst.BinNode{
         .node = gz.nodeIndexToRelative(node),
         .lhs = target,
@@ -1620,6 +1653,108 @@ fn gigUnsafeBlockExpr(
         else => ri,
     };
     return rvalue(gz, post_ri, unsafe_inst.toRef(), node);
+}
+
+fn gigUnsafeExpr(
+    gz: *GenGir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+) InnerError!Gir.Inst.Ref {
+    const astgen = gz.astgen;
+    const gpa = astgen.gpa;
+    const inner_node, _ = astgen.tree.nodeData(node).node_and_token;
+
+    // Must compute `resultType` on `gz` BEFORE creating `sub_gz` (shared `astgen.scratch` stack!).
+    const maybe_res_ty = try ri.rl.resultType(gz, node);
+    const ty_only_ri: ResultInfo = .{
+        .ctx = ri.ctx,
+        .rl = if (maybe_res_ty) |res_ty|
+            .{ .coerced_ty = res_ty }
+        else
+            .none,
+    };
+
+    const unsafe_inst: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+    try astgen.instructions.append(gpa, .{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = .gig_unsafe_block,
+            .small = 0,
+            .operand = 0,
+        } },
+    });
+    try gz.instructions.append(gpa, unsafe_inst);
+
+    {
+        var sub_gz = gz.makeSubBlock(scope);
+        defer sub_gz.unstack();
+
+        const inner_result = try expr(&sub_gz, scope, ty_only_ri, inner_node);
+        if (!sub_gz.refIsNoReturn(inner_result)) {
+            _ = try sub_gz.addBreak(.@"break", unsafe_inst, inner_result);
+        }
+
+        const body = sub_gz.instructionsSlice();
+        const body_len = astgen.countBodyLenAfterFixups(body);
+        try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.GigUnsafeBlock).@"struct".field_names.len + body_len);
+        const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.GigUnsafeBlock{
+            .node = gz.nodeIndexToRelative(node),
+            .body_len = body_len,
+        });
+        astgen.appendBodyWithFixups(body);
+        astgen.instructions.items(.data)[@backingInt(unsafe_inst)].extended.operand = payload_index;
+    }
+
+    const post_ri: ResultInfo = switch (ri.rl) {
+        .coerced_ty => |res_ty| .{ .ctx = ri.ctx, .rl = .{ .ty = res_ty } },
+        else => ri,
+    };
+    return rvalue(gz, post_ri, unsafe_inst.toRef(), node);
+}
+
+fn tupleTypeExpr(
+    gz: *GenGir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+) InnerError!Gir.Inst.Ref {
+    const astgen = gz.astgen;
+    const gpa = astgen.gpa;
+    const tree = astgen.tree;
+    const elems = tree.extraDataSlice(tree.nodeData(node).extra_range, Ast.Node.Index);
+
+    const fields_start = astgen.scratch.items.len;
+    defer astgen.scratch.items.len = fields_start;
+
+    try astgen.scratch.ensureUnusedCapacity(gpa, elems.len * 2);
+    for (elems) |elem_node| {
+        const field_type_ref = try typeExpr(gz, scope, elem_node);
+        astgen.scratch.appendAssumeCapacity(@backingInt(field_type_ref));
+        astgen.scratch.appendAssumeCapacity(@backingInt(Gir.Inst.Ref.none));
+    }
+
+    const fields_len = std.math.cast(u16, elems.len) orelse {
+        return astgen.failNode(node, "this compiler implementation only supports 65535 tuple fields", .{});
+    };
+
+    const extra_trail = astgen.scratch.items[fields_start..];
+    assert(extra_trail.len == fields_len * 2);
+    try astgen.extra.ensureUnusedCapacity(gpa, @typeInfo(Gir.Inst.TupleDecl).@"struct".field_names.len + extra_trail.len);
+    const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.TupleDecl{
+        .src_node = gz.nodeIndexToRelative(node),
+    });
+    astgen.extra.appendSliceAssumeCapacity(extra_trail);
+
+    const result = try gz.add(.{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = .tuple_decl,
+            .small = fields_len,
+            .operand = payload_index,
+        } },
+    });
+    return rvalue(gz, ri, result, node);
 }
 
 fn gigSpawnExpr(
@@ -1951,6 +2086,12 @@ fn arrayInitExpr(
 
     assert(array_init.ast.elements.len != 0); // Otherwise it would be struct init.
 
+    for (array_init.ast.elements) |elem_node| {
+        if (tree.nodeTag(elem_node) == .array_spread) {
+            return arraySpreadInitExpr(gz, scope, ri, node, array_init);
+        }
+    }
+
     const array_ty: Gir.Inst.Ref, const elem_ty: Gir.Inst.Ref = inst: {
         const type_expr = array_init.ast.type_expr.unwrap() orelse break :inst .{ .none, .none };
 
@@ -2107,10 +2248,14 @@ fn arrayInitExprAnon(
     });
     var extra_index = try reserveExtra(astgen, elements.len);
 
-    for (elements) |elem_init| {
-        const elem_ref = try expr(gz, scope, .{ .rl = .none }, elem_init);
+    var cur_scope = scope;
+    for (elements, 0..) |elem_init, i| {
+        const elem_ref = try expr(gz, cur_scope, .{ .rl = .none }, elem_init);
         astgen.extra.items[extra_index] = @backingInt(elem_ref);
         extra_index += 1;
+        if (!gz.is_comptime and i + 1 < elements.len) {
+            cur_scope = try emitGigDropDefer(gz, cur_scope, astgen.arena, elem_ref, false, elem_init);
+        }
     }
     return try gz.addPlNodePayloadIndex(.array_init_anon, node, payload_index);
 }
@@ -2135,12 +2280,16 @@ fn arrayInitExprTyped(
     astgen.extra.items[extra_index] = @backingInt(ty_inst);
     extra_index += 1;
 
+    var cur_scope = scope;
     if (maybe_elem_ty_inst != .none) {
         const elem_ri: ResultInfo = .{ .rl = .{ .coerced_ty = maybe_elem_ty_inst } };
-        for (elements) |elem_init| {
-            const elem_inst = try expr(gz, scope, elem_ri, elem_init);
+        for (elements, 0..) |elem_init, i| {
+            const elem_inst = try expr(gz, cur_scope, elem_ri, elem_init);
             astgen.extra.items[extra_index] = @backingInt(elem_inst);
             extra_index += 1;
+            if (!gz.is_comptime and i + 1 < elements.len) {
+                cur_scope = try emitGigDropDefer(gz, cur_scope, astgen.arena, elem_inst, false, elem_init);
+            }
         }
     } else {
         for (elements, 0..) |elem_init, i| {
@@ -2152,9 +2301,12 @@ fn arrayInitExprTyped(
                 } },
             }) } };
 
-            const elem_inst = try expr(gz, scope, ri, elem_init);
+            const elem_inst = try expr(gz, cur_scope, ri, elem_init);
             astgen.extra.items[extra_index] = @backingInt(elem_inst);
             extra_index += 1;
+            if (!gz.is_comptime and i + 1 < elements.len) {
+                cur_scope = try emitGigDropDefer(gz, cur_scope, astgen.arena, elem_inst, false, elem_init);
+            }
         }
     }
 
@@ -2179,6 +2331,7 @@ fn arrayInitExprPtr(
     });
     var extra_index = try reserveExtra(astgen, elements.len);
 
+    var cur_scope = scope;
     for (elements, 0..) |elem_init, i| {
         const elem_ptr_inst = try gz.addPlNode(.array_init_elem_ptr, elem_init, Gir.Inst.ElemPtrImm{
             .ptr = array_ptr_inst,
@@ -2186,10 +2339,196 @@ fn arrayInitExprPtr(
         });
         astgen.extra.items[extra_index] = @backingInt(elem_ptr_inst.toIndex().?);
         extra_index += 1;
-        _ = try expr(gz, scope, .{ .rl = .{ .ptr = .{ .inst = elem_ptr_inst } } }, elem_init);
+        _ = try expr(gz, cur_scope, .{ .rl = .{ .ptr = .{ .inst = elem_ptr_inst } } }, elem_init);
+        if (!gz.is_comptime and i + 1 < elements.len) {
+            cur_scope = try emitGigDropDefer(gz, cur_scope, astgen.arena, elem_ptr_inst, true, elem_init);
+        }
     }
 
     _ = try gz.addPlNodePayloadIndex(.validate_ptr_array_init, node, payload_index);
+}
+
+fn isSpreadOwnedExpr(tree: *const Ast, raw_node: Ast.Node.Index) bool {
+    var cur = raw_node;
+    while (true) {
+        switch (tree.nodeTag(cur)) {
+            .grouped_expression, .unsafe_expr => cur = tree.nodeData(cur).node_and_token[0],
+            .@"try", .@"comptime" => cur = tree.nodeData(cur).node,
+            .move,
+            .call,
+            .call_comma,
+            .call_one,
+            .call_one_comma,
+            .array_init_one,
+            .array_init_one_comma,
+            .array_init_dot_two,
+            .array_init_dot_two_comma,
+            .array_init_dot,
+            .array_init_dot_comma,
+            .array_init,
+            .array_init_comma,
+            .struct_init_one,
+            .struct_init_one_comma,
+            .struct_init_dot_two,
+            .struct_init_dot_two_comma,
+            .struct_init_dot,
+            .struct_init_dot_comma,
+            .struct_init,
+            .struct_init_comma,
+            .for_simple,
+            .@"for",
+            .for_fold,
+            .block_two,
+            .block_two_semicolon,
+            .block,
+            .block_semicolon,
+            .if_simple,
+            .@"if",
+            .@"switch",
+            .switch_comma,
+            .unique_update,
+            .join,
+            .region_block,
+            .scope_block,
+            .unsafe_block,
+            => return true,
+            else => return false,
+        }
+    }
+}
+
+fn extractSpreadSplatArg(tree: *const Ast, raw_node: Ast.Node.Index) ?Ast.Node.Index {
+    var cur = raw_node;
+    while (tree.nodeTag(cur) == .grouped_expression) {
+        cur = tree.nodeData(cur).node_and_token[0];
+    }
+    var buf: [2]Ast.Node.Index = undefined;
+    const params = tree.builtinCallParams(&buf, cur) orelse return null;
+    if (params.len != 1) return null;
+    const name = tree.tokenSlice(tree.nodeMainToken(cur));
+    if (!mem.eql(u8, name, "@splat")) return null;
+    return params[0];
+}
+
+fn arraySpreadInitExpr(
+    gz: *GenGir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    array_init: Ast.full.ArrayInit,
+) InnerError!Gir.Inst.Ref {
+    const astgen = gz.astgen;
+    const tree = astgen.tree;
+    const gpa = astgen.gpa;
+
+    var explicit_ty: Gir.Inst.Ref = .none;
+    var inferred_elem_ty: Gir.Inst.Ref = .none;
+    var inferred_sentinel: Gir.Inst.Ref = .none;
+
+    if (array_init.ast.type_expr.unwrap()) |type_expr| {
+        const is_inferred_len = blk: {
+            const array_type = tree.fullArrayType(type_expr) orelse break :blk false;
+            if (tree.nodeTag(array_type.ast.elem_count) == .identifier and
+                mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(array_type.ast.elem_count)), "_"))
+            {
+                const saved_cursor = astgen.saveSourceCursor();
+                inferred_elem_ty = try typeExpr(gz, scope, array_type.ast.elem_type);
+                if (array_type.ast.sentinel.unwrap()) |sentinel_node| {
+                    astgen.restoreSourceCursor(saved_cursor);
+                    inferred_sentinel = try comptimeExpr(gz, scope, .{ .rl = .{ .ty = inferred_elem_ty } }, sentinel_node, .array_sentinel);
+                }
+                break :blk true;
+            }
+            break :blk false;
+        };
+        if (!is_inferred_len) {
+            explicit_ty = try typeExpr(gz, scope, type_expr);
+        }
+    }
+
+    const result_ty: Gir.Inst.Ref = if (explicit_ty == .none)
+        (try ri.rl.resultType(gz, node)) orelse .none
+    else
+        .none;
+
+    const items = try gpa.alloc(Gir.Inst.GigArraySpreadItem, array_init.ast.elements.len);
+    defer gpa.free(items);
+
+    const elem_ri: ResultInfo = if (inferred_elem_ty != .none)
+        .{ .rl = .{ .coerced_ty = inferred_elem_ty } }
+    else if (explicit_ty != .none)
+        .{ .rl = .{ .coerced_ty = try gz.addUnNode(.splat_op_result_ty, explicit_ty, node) } }
+    else if (result_ty != .none)
+        .{ .rl = .{ .coerced_ty = try gz.addUnNode(.splat_op_result_ty, result_ty, node) } }
+    else
+        .{ .rl = .none };
+
+    var cur_scope = scope;
+    for (array_init.ast.elements, items, 0..) |elem_node, *out_item, i| {
+        const is_last = i + 1 == array_init.ast.elements.len;
+        if (tree.nodeTag(elem_node) == .array_spread) {
+            const inner_node = tree.nodeData(elem_node).node;
+            if (extractSpreadSplatArg(tree, inner_node)) |splat_arg| {
+                const val_ref = try expr(gz, cur_scope, elem_ri, splat_arg);
+                out_item.* = .{
+                    .kind = Gir.Inst.GigArraySpreadItem.spread_splat,
+                    .value = val_ref,
+                    .node = gz.nodeIndexToRelative(elem_node),
+                };
+                if (!gz.is_comptime and !is_last) {
+                    cur_scope = try emitGigDropDefer(gz, cur_scope, astgen.arena, val_ref, false, splat_arg);
+                }
+            } else {
+                const val_ref = try expr(gz, cur_scope, .{ .rl = .none }, inner_node);
+                const is_owned = isSpreadOwnedExpr(tree, inner_node);
+                out_item.* = .{
+                    .kind = if (is_owned)
+                        Gir.Inst.GigArraySpreadItem.spread_owned
+                    else
+                        Gir.Inst.GigArraySpreadItem.spread_borrowed,
+                    .value = val_ref,
+                    .node = gz.nodeIndexToRelative(elem_node),
+                };
+                if (!gz.is_comptime and !is_last) {
+                    cur_scope = try emitGigDropDefer(gz, cur_scope, astgen.arena, val_ref, false, inner_node);
+                }
+            }
+        } else {
+            const val_ref = try expr(gz, cur_scope, elem_ri, elem_node);
+            out_item.* = .{
+                .kind = Gir.Inst.GigArraySpreadItem.elem,
+                .value = val_ref,
+                .node = gz.nodeIndexToRelative(elem_node),
+            };
+            if (!gz.is_comptime and !is_last) {
+                cur_scope = try emitGigDropDefer(gz, cur_scope, astgen.arena, val_ref, false, elem_node);
+            }
+        }
+    }
+
+    const item_words = @typeInfo(Gir.Inst.GigArraySpreadItem).@"struct".field_names.len;
+    const header_words = @typeInfo(Gir.Inst.GigArraySpreadInit).@"struct".field_names.len;
+    try astgen.extra.ensureUnusedCapacity(gpa, header_words + items.len * item_words);
+    const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.GigArraySpreadInit{
+        .node = gz.nodeIndexToRelative(node),
+        .explicit_ty = explicit_ty,
+        .inferred_elem_ty = inferred_elem_ty,
+        .inferred_sentinel = inferred_sentinel,
+        .result_ty = result_ty,
+        .items_len = @intCast(items.len),
+    });
+    for (items) |it| {
+        _ = astgen.addExtraAssumeCapacity(it);
+    }
+    const inst = try gz.add(.{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = .gig_array_spread_init,
+            .small = 0,
+            .operand = payload_index,
+        } },
+    });
+    return rvalue(gz, ri, inst, node);
 }
 
 fn structInitExpr(
@@ -2404,14 +2743,19 @@ fn structInitExprAnon(
     const field_size = @typeInfo(Gir.Inst.StructInitAnon.Item).@"struct".field_names.len;
     var extra_index: usize = try reserveExtra(astgen, struct_init.ast.fields.len * field_size);
 
-    for (struct_init.ast.fields) |field_init| {
+    var cur_scope = scope;
+    for (struct_init.ast.fields, 0..) |field_init, i| {
         const name_token = tree.firstToken(field_init) - 2;
         const str_index = try astgen.identAsString(name_token);
+        const init_ref = try expr(gz, cur_scope, .{ .rl = .none }, field_init);
         setExtra(astgen, extra_index, Gir.Inst.StructInitAnon.Item{
             .field_name = str_index,
-            .init = try expr(gz, scope, .{ .rl = .none }, field_init),
+            .init = init_ref,
         });
         extra_index += field_size;
+        if (!gz.is_comptime and i + 1 < struct_init.ast.fields.len) {
+            cur_scope = try emitGigDropDefer(gz, cur_scope, astgen.arena, init_ref, false, field_init);
+        }
     }
 
     return gz.addPlNodePayloadIndex(.struct_init_anon, node, payload_index);
@@ -2438,18 +2782,23 @@ fn structInitExprTyped(
     const field_size = @typeInfo(Gir.Inst.StructInit.Item).@"struct".field_names.len;
     var extra_index: usize = try reserveExtra(astgen, struct_init.ast.fields.len * field_size);
 
-    for (struct_init.ast.fields) |field_init| {
+    var cur_scope = scope;
+    for (struct_init.ast.fields, 0..) |field_init, i| {
         const name_token = tree.firstToken(field_init) - 2;
         const str_index = try astgen.identAsString(name_token);
         const field_ty_inst = try gz.addPlNode(.struct_init_field_type, field_init, Gir.Inst.FieldType{
             .container_type = ty_inst,
             .name_start = str_index,
         });
+        const init_ref = try expr(gz, cur_scope, .{ .rl = .{ .coerced_ty = field_ty_inst } }, field_init);
         setExtra(astgen, extra_index, Gir.Inst.StructInit.Item{
             .field_type = field_ty_inst.toIndex().?,
-            .init = try expr(gz, scope, .{ .rl = .{ .coerced_ty = field_ty_inst } }, field_init),
+            .init = init_ref,
         });
         extra_index += field_size;
+        if (!gz.is_comptime and i + 1 < struct_init.ast.fields.len) {
+            cur_scope = try emitGigDropDefer(gz, cur_scope, astgen.arena, init_ref, false, field_init);
+        }
     }
 
     const tag: Gir.Inst.Tag = if (is_ref) .struct_init_ref else .struct_init;
@@ -2474,7 +2823,8 @@ fn structInitExprPtr(
     });
     var extra_index = try reserveExtra(astgen, struct_init.ast.fields.len);
 
-    for (struct_init.ast.fields) |field_init| {
+    var cur_scope = scope;
+    for (struct_init.ast.fields, 0..) |field_init, i| {
         const name_token = tree.firstToken(field_init) - 2;
         const str_index = try astgen.identAsString(name_token);
         const field_ptr = try gz.addPlNode(.struct_init_field_ptr, field_init, Gir.Inst.Field{
@@ -2483,7 +2833,10 @@ fn structInitExprPtr(
         });
         astgen.extra.items[extra_index] = @backingInt(field_ptr.toIndex().?);
         extra_index += 1;
-        _ = try expr(gz, scope, .{ .rl = .{ .ptr = .{ .inst = field_ptr } } }, field_init);
+        _ = try expr(gz, cur_scope, .{ .rl = .{ .ptr = .{ .inst = field_ptr } } }, field_init);
+        if (!gz.is_comptime and i + 1 < struct_init.ast.fields.len) {
+            cur_scope = try emitGigDropDefer(gz, cur_scope, astgen.arena, field_ptr, true, field_init);
+        }
     }
 
     _ = try gz.addPlNodePayloadIndex(.validate_ptr_struct_init, node, payload_index);
@@ -2545,6 +2898,8 @@ fn comptimeExpr2(
         .unique_type,
         .frozen_type,
         .shared_ref_type,
+        .tuple_type,
+        .tuple_type_comma,
         .ptr_type_aligned,
         .ptr_type_sentinel,
         .ptr_type,
@@ -2561,6 +2916,8 @@ fn comptimeExpr2(
         .container_decl_arg_trailing,
         .container_decl_two,
         .container_decl_two_trailing,
+        .container_decl_options,
+        .container_decl_options_trailing,
         .tagged_union,
         .tagged_union_trailing,
         .tagged_union_enum_tag,
@@ -2704,6 +3061,8 @@ fn breakExpr(parent_gz: *GenGir, parent_scope: *Scope, node: Ast.Node.Index) Inn
                 }
                 // gz without or with different label, continue to parent scopes.
                 continue :find_scope gen_gir.parent.unwrap();
+            } else if (gen_gir.forbid_unlabeled_break) {
+                return astgen.failNode(node, "unlabeled 'break' is not allowed in array-producing 'for'", .{});
             } else if (!gen_gir.allow_unlabeled_control_flow) {
                 // This `break` is unlabeled and the gz we've found doesn't allow
                 // unlabeled control flow. Continue to parent scopes.
@@ -2813,6 +3172,8 @@ fn continueExpr(parent_gz: *GenGir, parent_scope: *Scope, node: Ast.Node.Index) 
                 }
                 // gz without or with different label, continue to parent scopes.
                 continue :find_scope gen_gir.parent.unwrap();
+            } else if (gen_gir.forbid_unlabeled_continue) {
+                return astgen.failNode(node, "unlabeled 'continue' is not allowed in this 'for' expression", .{});
             } else if (gen_gir.allow_unlabeled_control_flow) {
                 // This `continue` is unlabeled. If the gz we've found doesn't
                 // provide a `continue` target or corresponds to a labeled
@@ -3133,6 +3494,7 @@ fn blockExprStmts(gz: *GenGir, parent_scope: *Scope, statements: []const Ast.Nod
 
                 .for_simple,
                 .@"for", => _ = try forExpr(gz, scope, .{ .rl = .none }, inner_node, tree.fullFor(inner_node).?, true),
+                .for_fold, => _ = try forFoldExpr(gz, scope, .{ .rl = .none }, inner_node, tree.fullForFold(inner_node).?, true),
                 // zig fmt: on
 
                 // These cases are here to allow branch hints.
@@ -3217,6 +3579,7 @@ fn addEnsureResult(gz: *GenGir, maybe_unused_result: Gir.Inst.Ref, statement: As
             .alloc_inferred_comptime_mut,
             .make_ptr_const,
             .array_cat,
+            .array_mul,
             .array_type,
             .array_type_sentinel,
             .elem_type,
@@ -3878,7 +4241,7 @@ fn isCallTemporary(tree: *const Ast, node: Ast.Node.Index) bool {
     return switch (tree.nodeTag(node)) {
         .call, .call_comma, .call_one, .call_one_comma => true,
         .move, .unique_update => true,
-        .grouped_expression => isCallTemporary(tree, tree.nodeData(node).node_and_token[0]),
+        .grouped_expression, .unsafe_expr => isCallTemporary(tree, tree.nodeData(node).node_and_token[0]),
         .@"try" => isCallTemporary(tree, tree.nodeData(node).node),
         else => false,
     };
@@ -5952,6 +6315,7 @@ fn structDeclInner(
     layout: std.lang.Type.ContainerLayout,
     maybe_backing_int_node: Ast.Node.OptionalIndex,
     name_strat: Gir.Inst.NameStrategy,
+    opt_val_refs: []const Gir.Inst.Ref,
 ) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const gpa = astgen.gpa;
@@ -5976,7 +6340,7 @@ fn structDeclInner(
     const src_line = astgen.source_line;
     const src_column = astgen.source_column;
 
-    if (container_decl.ast.members.len == 0 and maybe_backing_int_node == .none) {
+    if (container_decl.ast.members.len == 0 and maybe_backing_int_node == .none and container_decl.ast.options.len == 0) {
         try gz.setStruct(decl_inst, .{
             .src_line = src_line,
             .src_column = src_column,
@@ -6145,6 +6509,7 @@ fn structDeclInner(
     var fields_hash: frontend.SrcHash = undefined;
     astgen.src_hasher.final(&fields_hash);
 
+    try captureHeaderOptionValues(astgen, &namespace, opt_val_refs);
     try gz.setStruct(decl_inst, .{
         .src_line = src_line,
         .src_column = src_column,
@@ -6275,6 +6640,7 @@ fn unionDeclInner(
     opt_arg_node: Ast.Node.OptionalIndex,
     auto_enum_tok: ?Ast.TokenIndex,
     name_strat: Gir.Inst.NameStrategy,
+    opt_val_refs: []const Gir.Inst.Ref,
 ) InnerError!Gir.Inst.Ref {
     const astgen = gz.astgen;
     const gpa = astgen.gpa;
@@ -6442,6 +6808,7 @@ fn unionDeclInner(
     var fields_hash: frontend.SrcHash = undefined;
     astgen.src_hasher.final(&fields_hash);
 
+    try captureHeaderOptionValues(astgen, &namespace, opt_val_refs);
     try gz.setUnion(decl_inst, .{
         .src_line = src_line,
         .src_column = src_column,
@@ -6473,6 +6840,76 @@ fn unionDeclInner(
     return decl_inst.toRef();
 }
 
+fn captureHeaderOptionValues(
+    astgen: *AstGen,
+    namespace: *Scope.Namespace,
+    opt_val_refs: []const Gir.Inst.Ref,
+) Allocator.Error!void {
+    const gpa = astgen.gpa;
+    const string_bytes = &astgen.string_bytes;
+    for (opt_val_refs, 0..) |vref, i| {
+        if (vref == .none) continue;
+        if (vref.toIndex() == null) continue;
+        var name_buf: [24]u8 = undefined;
+        const cap_name = std.fmt.bufPrint(&name_buf, "$gig_opt_{d}", .{i}) catch unreachable;
+        const str_index: u32 = @intCast(string_bytes.items.len);
+        try string_bytes.appendSlice(gpa, cap_name);
+        const key: []const u8 = string_bytes.items[str_index..];
+        const gop = try astgen.string_table.getOrPutContextAdapted(gpa, key, StringIndexAdapter{
+            .bytes = string_bytes,
+        }, StringIndexContext{
+            .bytes = string_bytes,
+        });
+        const name_str: Gir.NullTerminatedString = if (gop.found_existing) blk: {
+            string_bytes.shrinkRetainingCapacity(str_index);
+            break :blk @fromBackingInt(@intCast(gop.key_ptr.*));
+        } else blk: {
+            gop.key_ptr.* = str_index;
+            try string_bytes.append(gpa, 0);
+            break :blk @fromBackingInt(@intCast(str_index));
+        };
+        _ = try namespace.captures.getOrPutValue(gpa, .wrap(.{ .instruction = vref.toIndex().? }), name_str);
+    }
+}
+
+fn emitContainerOptions(
+    gz: *GenGir,
+    node: Ast.Node.Index,
+    target_type: Gir.Inst.Ref,
+    option_nodes: []const Ast.Node.Index,
+    opt_val_refs: []const Gir.Inst.Ref,
+) InnerError!Gir.Inst.Ref {
+    if (option_nodes.len == 0) return target_type;
+    const astgen = gz.astgen;
+    const tree = astgen.tree;
+    const gpa = astgen.gpa;
+    const header_words = @typeInfo(Gir.Inst.GigContainerOptions).@"struct".field_names.len;
+    const item_words = @typeInfo(Gir.Inst.GigContainerOption).@"struct".field_names.len;
+    try astgen.extra.ensureUnusedCapacity(gpa, header_words + option_nodes.len * item_words);
+    const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.GigContainerOptions{
+        .node = gz.nodeIndexToRelative(node),
+        .target_type = target_type,
+        .options_len = @intCast(option_nodes.len),
+    });
+    for (option_nodes, opt_val_refs) |opt_node, vref| {
+        const name_tok = tree.nodeMainToken(opt_node);
+        const name_str = try astgen.identAsString(name_tok);
+        _ = astgen.addExtraAssumeCapacity(Gir.Inst.GigContainerOption{
+            .name = name_str,
+            .value = vref,
+            .node = gz.nodeIndexToRelative(opt_node),
+        });
+    }
+    return gz.add(.{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = .gig_container_options,
+            .small = 0,
+            .operand = payload_index,
+        } },
+    });
+}
+
 fn containerDecl(
     gz: *GenGir,
     scope: *Scope,
@@ -6489,6 +6926,19 @@ fn containerDecl(
     astgen.fn_block = null;
     defer astgen.fn_block = prev_fn_block;
 
+    // Evaluate any F14 header option value expressions in the enclosing scope so generic
+    // parameters (e.g. `struct(.must_consume = must_join, .unsafe_send_if_send = T)`) are
+    // evaluated and captured as distinct container instantiations.
+    const opt_val_refs = try gpa.alloc(Gir.Inst.Ref, container_decl.ast.options.len);
+    defer gpa.free(opt_val_refs);
+    for (container_decl.ast.options, opt_val_refs) |opt_node, *out_ref| {
+        if (tree.nodeData(opt_node).opt_node.unwrap()) |val_node| {
+            out_ref.* = try comptimeExpr(gz, scope, .{ .rl = .none }, val_node, .type);
+        } else {
+            out_ref.* = .none;
+        }
+    }
+
     // We must not create any types until Sema. Here the goal is only to generate
     // GIR for all the field types, alignments, and default value expressions.
 
@@ -6500,7 +6950,8 @@ fn containerDecl(
                 else => unreachable,
             } else .auto;
 
-            const result = try structDeclInner(gz, scope, node, container_decl, layout, container_decl.ast.arg, name_strat);
+            const raw = try structDeclInner(gz, scope, node, container_decl, layout, container_decl.ast.arg, name_strat, opt_val_refs);
+            const result = try emitContainerOptions(gz, node, raw, container_decl.ast.options, opt_val_refs);
             return rvalue(gz, ri, result, node);
         },
         .keyword_union => {
@@ -6510,7 +6961,8 @@ fn containerDecl(
                 else => unreachable,
             } else .auto;
 
-            const result = try unionDeclInner(gz, scope, node, container_decl.ast.members, layout, container_decl.ast.arg, container_decl.ast.enum_token, name_strat);
+            const raw = try unionDeclInner(gz, scope, node, container_decl.ast.members, layout, container_decl.ast.arg, container_decl.ast.enum_token, name_strat, opt_val_refs);
+            const result = try emitContainerOptions(gz, node, raw, container_decl.ast.options, opt_val_refs);
             return rvalue(gz, ri, result, node);
         },
         .keyword_enum => {
@@ -6656,6 +7108,7 @@ fn containerDecl(
             var fields_hash: frontend.SrcHash = undefined;
             astgen.src_hasher.final(&fields_hash);
 
+            try captureHeaderOptionValues(astgen, &namespace, opt_val_refs);
             try gz.setEnum(decl_inst, .{
                 .src_line = src_line,
                 .src_column = src_column,
@@ -6675,7 +7128,8 @@ fn containerDecl(
             });
 
             block_scope.unstack();
-            return rvalue(gz, ri, decl_inst.toRef(), node);
+            const result = try emitContainerOptions(gz, node, decl_inst.toRef(), container_decl.ast.options, opt_val_refs);
+            return rvalue(gz, ri, result, node);
         },
         .keyword_opaque => {
             assert(container_decl.ast.arg == .none);
@@ -7889,6 +8343,9 @@ fn forExpr(
     if (parent_gz.is_comptime and is_inline) {
         try astgen.appendErrorTok(for_full.inline_token.?, "redundant inline keyword in comptime scope", .{});
     }
+    if (!is_statement and !is_inline and for_full.ast.else_expr == .none) {
+        return forArrayExpr(parent_gz, scope, ri, node, for_full);
+    }
     const tree = astgen.tree;
     const gpa = astgen.gpa;
 
@@ -8171,6 +8628,503 @@ fn forExpr(
     else
         loop_block.toRef();
 
+    if (is_statement) {
+        _ = try parent_gz.addUnNode(.ensure_result_used, result, node);
+    }
+    return result;
+}
+
+fn addGigLoopValPlaceholder(astgen: *AstGen) Allocator.Error!Gir.Inst.Index {
+    const idx: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+    try astgen.instructions.append(astgen.gpa, .{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = .gig_loop_val,
+            .small = 0,
+            .operand = 0,
+        } },
+    });
+    return idx;
+}
+
+fn forArrayExpr(
+    parent_gz: *GenGir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    for_full: Ast.full.For,
+) InnerError!Gir.Inst.Ref {
+    const astgen = parent_gz.astgen;
+    const tree = astgen.tree;
+    const gpa = astgen.gpa;
+
+    if (for_full.label_token) |label_token| {
+        try astgen.checkLabelRedefinition(scope, label_token);
+    }
+
+    const result_ty: Gir.Inst.Ref = (try ri.rl.resultType(parent_gz, node)) orelse .none;
+
+    const inputs = try gpa.alloc(Gir.Inst.GigForInput, for_full.ast.inputs.len);
+    defer gpa.free(inputs);
+
+    var cur_scope = scope;
+    var any_bounded = false;
+    {
+        var capture_token = for_full.payload_token;
+        for (for_full.ast.inputs, inputs, 0..) |input, *out_inp, idx| {
+            const capture_is_ref = tree.tokenTag(capture_token) == .asterisk;
+            const ident_tok = capture_token + @intFromBool(capture_is_ref);
+            if (tree.tokenTag(ident_tok) != .identifier) {
+                return astgen.failNode(input, "for input is not captured", .{});
+            }
+            if (capture_is_ref) {
+                return astgen.failTok(capture_token, "pointer capture '|*x|' is not allowed in array-producing 'for'", .{});
+            }
+            const is_discard = mem.eql(u8, tree.tokenSlice(ident_tok), "_");
+            capture_token = ident_tok + 2;
+
+            try emitDbgNode(parent_gz, input);
+            var flags: u32 = 0;
+            if (is_discard) flags |= Gir.Inst.GigForInput.flag_discard;
+
+            const cap_inst = try addGigLoopValPlaceholder(astgen);
+            if (tree.nodeTag(input) == .for_range) {
+                flags |= Gir.Inst.GigForInput.flag_range;
+                const start_node, const end_node = tree.nodeData(input).node_and_opt_node;
+                const start_val = try expr(parent_gz, cur_scope, .{ .rl = .{ .ty = .usize_type } }, start_node);
+                const end_val = if (end_node.unwrap()) |end|
+                    try expr(parent_gz, cur_scope, .{ .rl = .{ .ty = .usize_type } }, end)
+                else
+                    .none;
+                if (end_val == .none and is_discard) {
+                    try astgen.appendErrorTok(ident_tok, "discard of unbounded counter", .{});
+                }
+                if (end_val != .none) any_bounded = true;
+                out_inp.* = .{
+                    .flags = flags,
+                    .a = start_val,
+                    .b = end_val,
+                    .cap_inst = cap_inst,
+                    .node = parent_gz.nodeIndexToRelative(input),
+                };
+            } else {
+                any_bounded = true;
+                if (isSpreadOwnedExpr(tree, input)) {
+                    flags |= Gir.Inst.GigForInput.flag_moved_or_fresh;
+                }
+                const indexable = try expr(parent_gz, cur_scope, .{ .rl = .none }, input);
+                if (!parent_gz.is_comptime and idx + 1 < for_full.ast.inputs.len) {
+                    cur_scope = try emitGigDropDefer(parent_gz, cur_scope, astgen.arena, indexable, false, input);
+                }
+                out_inp.* = .{
+                    .flags = flags,
+                    .a = indexable,
+                    .b = .none,
+                    .cap_inst = cap_inst,
+                    .node = parent_gz.nodeIndexToRelative(input),
+                };
+            }
+        }
+        if (tree.tokenTag(capture_token) != .pipe and tree.tokenTag(capture_token - 1) != .pipe) {
+            return astgen.failTok(capture_token, "extra capture in for loop", .{});
+        }
+    }
+
+    if (!any_bounded) {
+        return astgen.failNode(node, "unbounded for loop", .{});
+    }
+
+    const for_inst: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+    try astgen.instructions.append(gpa, .{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = .gig_for_array,
+            .small = 0,
+            .operand = 0,
+        } },
+    });
+    const body_break_target = try addGigLoopValPlaceholder(astgen);
+    try parent_gz.instructions.append(gpa, for_inst);
+
+    const body_elem_ri: ResultInfo = if (result_ty != .none)
+        .{ .rl = .{ .coerced_ty = try parent_gz.addUnNode(.splat_op_result_ty, result_ty, node) } }
+    else
+        .{ .rl = .none };
+
+    {
+        // Note: if `splat_op_result_ty` was emitted above, ensure it executes BEFORE `for_inst`!
+        if (result_ty != .none) {
+            const splat_inst = parent_gz.instructions.pop().?;
+            parent_gz.instructions.items[parent_gz.instructions.items.len - 1] = splat_inst;
+            try parent_gz.instructions.append(gpa, for_inst);
+        }
+
+        const unwind_scope = if (!parent_gz.is_comptime)
+            try emitGigMarkerDefer(parent_gz, scope, astgen.arena, .gig_unwind_drops, for_inst.toRef(), node, .defer_normal)
+        else
+            scope;
+
+        var body_gz = parent_gz.makeSubBlock(unwind_scope);
+        body_gz.forbid_unlabeled_break = true;
+        body_gz.forbid_unlabeled_continue = true;
+        defer body_gz.unstack();
+
+        const capture_scopes = try gpa.alloc(Scope.LocalVal, for_full.ast.inputs.len);
+        defer gpa.free(capture_scopes);
+
+        var cap_sub_scope: *Scope = &body_gz.base;
+        var capture_token = for_full.payload_token;
+        for (for_full.ast.inputs, inputs, capture_scopes) |_, inp, *cs| {
+            const ident_tok = capture_token;
+            const capture_name = tree.tokenSlice(ident_tok);
+            capture_token = ident_tok + 2;
+            if (mem.eql(u8, capture_name, "_")) continue;
+            const name_str_index = try astgen.identAsString(ident_tok);
+            try astgen.detectLocalShadowing(cap_sub_scope, name_str_index, ident_tok, capture_name, .capture);
+            cs.* = .{
+                .parent = cap_sub_scope,
+                .gen_gir = &body_gz,
+                .name = name_str_index,
+                .inst = inp.cap_inst.toRef(),
+                .token_src = ident_tok,
+                .id_cat = .capture,
+            };
+            try body_gz.addDbgVar(.dbg_var_val, name_str_index, inp.cap_inst.toRef());
+            cap_sub_scope = &cs.base;
+        }
+
+        const body_result = try fullBodyExpr(&body_gz, cap_sub_scope, body_elem_ri, for_full.ast.then_expr, .allow_branch_hint);
+        try checkUsed(parent_gz, &body_gz.base, cap_sub_scope);
+        if (!body_gz.refIsNoReturn(body_result)) {
+            _ = try body_gz.addBreakWithSrcNode(.@"break", body_break_target, body_result, for_full.ast.then_expr);
+        }
+
+        const body_slice = body_gz.instructionsSlice();
+        const extra_refs = try gpa.alloc(Gir.Inst.Index, inputs.len);
+        defer gpa.free(extra_refs);
+        for (inputs, extra_refs) |inp, *er| er.* = inp.cap_inst;
+        const body_len = astgen.countBodyLenAfterFixupsExtraRefs(body_slice, extra_refs);
+        const header_words = @typeInfo(Gir.Inst.GigForArray).@"struct".field_names.len;
+        const input_words = @typeInfo(Gir.Inst.GigForInput).@"struct".field_names.len;
+        try astgen.extra.ensureUnusedCapacity(gpa, header_words + inputs.len * input_words + body_len);
+        const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.GigForArray{
+            .node = parent_gz.nodeIndexToRelative(node),
+            .result_ty = result_ty,
+            .body_break_target = body_break_target,
+            .inputs_len = @intCast(inputs.len),
+            .body_len = body_len,
+        });
+        for (inputs) |inp| {
+            _ = astgen.addExtraAssumeCapacity(inp);
+        }
+        astgen.appendBodyWithFixupsExtraRefsArrayList(&astgen.extra, body_slice, extra_refs);
+        astgen.instructions.items(.data)[@backingInt(for_inst)].extended.operand = payload_index;
+    }
+
+    return rvalue(parent_gz, ri, for_inst.toRef(), node);
+}
+
+fn forFoldExpr(
+    parent_gz: *GenGir,
+    scope: *Scope,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    for_full: Ast.full.ForFold,
+    is_statement: bool,
+) InnerError!Gir.Inst.Ref {
+    const astgen = parent_gz.astgen;
+    const tree = astgen.tree;
+    const gpa = astgen.gpa;
+
+    if (for_full.inline_token) |inl| {
+        return astgen.failTok(inl, "'inline' is not supported on fold 'for' loops", .{});
+    }
+    if (for_full.label_token) |label_token| {
+        try astgen.checkLabelRedefinition(scope, label_token);
+    }
+
+    const states = try gpa.alloc(Gir.Inst.GigForFoldState, for_full.ast.states.len);
+    defer gpa.free(states);
+    const inputs = try gpa.alloc(Gir.Inst.GigForInput, for_full.ast.inputs.len);
+    defer gpa.free(inputs);
+
+    // S2: evaluate initial state values left to right BEFORE inputs and with state names NOT in scope (S9).
+    var cur_scope = scope;
+    for (for_full.ast.states, states) |st_node, *out_st| {
+        const name_tok = tree.nodeMainToken(st_node);
+        const name_slice = tree.tokenSlice(name_tok);
+        if (mem.eql(u8, name_slice, "_")) {
+            return astgen.failTok(name_tok, "fold state variable name cannot be '_'", .{});
+        }
+        const name_str_index = try astgen.identAsString(name_tok);
+        const opt_ty_node, const init_node = tree.nodeData(st_node).opt_node_and_node;
+        const explicit_ty: Gir.Inst.Ref = if (opt_ty_node.unwrap()) |ty_node|
+            try typeExpr(parent_gz, scope, ty_node)
+        else
+            .none;
+        const init_ri: ResultInfo = if (explicit_ty != .none)
+            .{ .rl = .{ .coerced_ty = explicit_ty } }
+        else
+            .{ .rl = .none };
+        const init_val = try expr(parent_gz, cur_scope, init_ri, init_node);
+        if (!parent_gz.is_comptime) {
+            cur_scope = try emitGigDropDefer(parent_gz, cur_scope, astgen.arena, init_val, false, init_node);
+        }
+        out_st.* = .{
+            .name = name_str_index,
+            .explicit_ty = explicit_ty,
+            .init_val = init_val,
+            .state_inst = try addGigLoopValPlaceholder(astgen),
+            .node = parent_gz.nodeIndexToRelative(st_node),
+        };
+    }
+
+    var any_bounded = false;
+    {
+        var capture_token = for_full.payload_token;
+        for (for_full.ast.inputs, inputs, 0..) |input, *out_inp, idx| {
+            const capture_is_ref = tree.tokenTag(capture_token) == .asterisk;
+            const ident_tok = capture_token + @intFromBool(capture_is_ref);
+            if (tree.tokenTag(ident_tok) != .identifier) {
+                return astgen.failNode(input, "for input is not captured", .{});
+            }
+            const is_discard = mem.eql(u8, tree.tokenSlice(ident_tok), "_");
+            if (is_discard and capture_is_ref) {
+                return astgen.failTok(capture_token, "pointer modifier invalid on discard", .{});
+            }
+            capture_token = ident_tok + 2;
+
+            try emitDbgNode(parent_gz, input);
+            var flags: u32 = 0;
+            if (is_discard) flags |= Gir.Inst.GigForInput.flag_discard;
+            if (capture_is_ref) flags |= Gir.Inst.GigForInput.flag_ref_capture;
+
+            const cap_inst = try addGigLoopValPlaceholder(astgen);
+            if (tree.nodeTag(input) == .for_range) {
+                if (capture_is_ref) {
+                    return astgen.failTok(ident_tok, "cannot capture reference to range", .{});
+                }
+                flags |= Gir.Inst.GigForInput.flag_range;
+                const start_node, const end_node = tree.nodeData(input).node_and_opt_node;
+                const start_val = try expr(parent_gz, cur_scope, .{ .rl = .{ .ty = .usize_type } }, start_node);
+                const end_val = if (end_node.unwrap()) |end|
+                    try expr(parent_gz, cur_scope, .{ .rl = .{ .ty = .usize_type } }, end)
+                else
+                    .none;
+                if (end_val == .none and is_discard) {
+                    try astgen.appendErrorTok(ident_tok, "discard of unbounded counter", .{});
+                }
+                if (end_val != .none) any_bounded = true;
+                out_inp.* = .{
+                    .flags = flags,
+                    .a = start_val,
+                    .b = end_val,
+                    .cap_inst = cap_inst,
+                    .node = parent_gz.nodeIndexToRelative(input),
+                };
+            } else {
+                any_bounded = true;
+                if (isSpreadOwnedExpr(tree, input)) {
+                    flags |= Gir.Inst.GigForInput.flag_moved_or_fresh;
+                }
+                const indexable = try expr(parent_gz, cur_scope, .{ .rl = .none }, input);
+                if (!parent_gz.is_comptime and idx + 1 < for_full.ast.inputs.len) {
+                    cur_scope = try emitGigDropDefer(parent_gz, cur_scope, astgen.arena, indexable, false, input);
+                }
+                out_inp.* = .{
+                    .flags = flags,
+                    .a = indexable,
+                    .b = .none,
+                    .cap_inst = cap_inst,
+                    .node = parent_gz.nodeIndexToRelative(input),
+                };
+            }
+        }
+        if (tree.tokenTag(capture_token) != .pipe and tree.tokenTag(capture_token - 1) != .pipe) {
+            return astgen.failTok(capture_token, "extra capture in for loop", .{});
+        }
+    }
+
+    if (!any_bounded) {
+        return astgen.failNode(node, "unbounded for loop", .{});
+    }
+
+    const fold_inst: Gir.Inst.Index = @fromBackingInt(@intCast(astgen.instructions.len));
+    try astgen.instructions.append(gpa, .{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = .gig_for_fold,
+            .small = 0,
+            .operand = 0,
+        } },
+    });
+    const body_break_target = try addGigLoopValPlaceholder(astgen);
+    const else_break_target = try addGigLoopValPlaceholder(astgen);
+    try parent_gz.instructions.append(gpa, fold_inst);
+
+    // Compile iteration body and optional `else` body in a nested scope so `fold_gz.unstack()`
+    // completes before `rvalue(parent_gz, ...)` appends to `parent_gz.instructions`.
+    var body_insts: std.ArrayListUnmanaged(u32) = .empty;
+    defer body_insts.deinit(gpa);
+    var else_insts: std.ArrayListUnmanaged(u32) = .empty;
+    defer else_insts.deinit(gpa);
+    const has_else = for_full.ast.else_expr != .none;
+    {
+        var fold_gz = parent_gz.makeSubBlock(scope);
+        if (for_full.label_token) |label_token| {
+            fold_gz.label = .{ .token = label_token };
+        }
+        fold_gz.allow_unlabeled_control_flow = true;
+        fold_gz.forbid_unlabeled_continue = true;
+        fold_gz.break_target = fold_inst;
+        fold_gz.break_result_info = .{ .rl = .none };
+        defer fold_gz.unstack();
+
+        // Compile iteration body with state bindings + capture bindings in scope.
+        {
+            const unwind_scope = if (!parent_gz.is_comptime)
+                try emitGigMarkerDefer(&fold_gz, &fold_gz.base, astgen.arena, .gig_unwind_drops, fold_inst.toRef(), node, .defer_normal)
+            else
+                &fold_gz.base;
+
+            var body_gz = parent_gz.makeSubBlock(unwind_scope);
+            body_gz.forbid_unlabeled_continue = true;
+            defer body_gz.unstack();
+
+            const state_scopes = try gpa.alloc(Scope.LocalVal, for_full.ast.states.len);
+            defer gpa.free(state_scopes);
+            var sub_scope: *Scope = &body_gz.base;
+            for (for_full.ast.states, states, state_scopes) |st_node, st, *ss| {
+                const name_tok = tree.nodeMainToken(st_node);
+                const name_slice = tree.tokenSlice(name_tok);
+                try astgen.detectLocalShadowing(sub_scope, st.name, name_tok, name_slice, .capture);
+                ss.* = .{
+                    .parent = sub_scope,
+                    .gen_gir = &body_gz,
+                    .name = st.name,
+                    .inst = st.state_inst.toRef(),
+                    .token_src = name_tok,
+                    .id_cat = .capture,
+                    .used = .fromToken(name_tok),
+                };
+                try body_gz.addDbgVar(.dbg_var_val, st.name, st.state_inst.toRef());
+                sub_scope = &ss.base;
+            }
+
+            const capture_scopes = try gpa.alloc(Scope.LocalVal, for_full.ast.inputs.len);
+            defer gpa.free(capture_scopes);
+            var capture_token = for_full.payload_token;
+            for (for_full.ast.inputs, inputs, capture_scopes) |_, inp, *cs| {
+                const capture_is_ref = tree.tokenTag(capture_token) == .asterisk;
+                const ident_tok = capture_token + @intFromBool(capture_is_ref);
+                const capture_name = tree.tokenSlice(ident_tok);
+                capture_token = ident_tok + 2;
+                if (mem.eql(u8, capture_name, "_")) continue;
+                const name_str_index = try astgen.identAsString(ident_tok);
+                try astgen.detectLocalShadowing(sub_scope, name_str_index, ident_tok, capture_name, .capture);
+                cs.* = .{
+                    .parent = sub_scope,
+                    .gen_gir = &body_gz,
+                    .name = name_str_index,
+                    .inst = inp.cap_inst.toRef(),
+                    .token_src = ident_tok,
+                    .id_cat = .capture,
+                };
+                try body_gz.addDbgVar(.dbg_var_val, name_str_index, inp.cap_inst.toRef());
+                sub_scope = &cs.base;
+            }
+
+            const body_result = try fullBodyExpr(&body_gz, sub_scope, .{ .rl = .none }, for_full.ast.then_expr, .allow_branch_hint);
+            try checkUsed(parent_gz, &body_gz.base, sub_scope);
+            if (!body_gz.refIsNoReturn(body_result)) {
+                _ = try body_gz.addBreakWithSrcNode(.@"break", body_break_target, body_result, for_full.ast.then_expr);
+            }
+
+            const raw_body = body_gz.instructionsSlice();
+            const body_extra_refs = try gpa.alloc(Gir.Inst.Index, states.len + inputs.len);
+            defer gpa.free(body_extra_refs);
+            for (states, 0..) |st, si| body_extra_refs[si] = st.state_inst;
+            for (inputs, 0..) |inp, ii| body_extra_refs[states.len + ii] = inp.cap_inst;
+            const body_len = astgen.countBodyLenAfterFixupsExtraRefs(raw_body, body_extra_refs);
+            try body_insts.ensureTotalCapacity(gpa, body_len);
+            astgen.appendBodyWithFixupsExtraRefsArrayList(&body_insts, raw_body, body_extra_refs);
+        }
+
+        // Compile optional `else` body with state bindings in scope (S3).
+        if (for_full.ast.else_expr.unwrap()) |else_node| {
+            fold_gz.allow_unlabeled_control_flow = false;
+            fold_gz.forbid_unlabeled_continue = false;
+            const unwind_scope = if (!parent_gz.is_comptime)
+                try emitGigMarkerDefer(&fold_gz, scope, astgen.arena, .gig_unwind_drops, fold_inst.toRef(), else_node, .defer_normal)
+            else
+                scope;
+
+            var else_gz = parent_gz.makeSubBlock(unwind_scope);
+            defer else_gz.unstack();
+
+            const state_scopes = try gpa.alloc(Scope.LocalVal, for_full.ast.states.len);
+            defer gpa.free(state_scopes);
+            var sub_scope: *Scope = &else_gz.base;
+            for (for_full.ast.states, states, state_scopes) |st_node, st, *ss| {
+                const name_tok = tree.nodeMainToken(st_node);
+                const name_slice = tree.tokenSlice(name_tok);
+                try astgen.detectLocalShadowing(sub_scope, st.name, name_tok, name_slice, .capture);
+                ss.* = .{
+                    .parent = sub_scope,
+                    .gen_gir = &else_gz,
+                    .name = st.name,
+                    .inst = st.state_inst.toRef(),
+                    .token_src = name_tok,
+                    .id_cat = .capture,
+                    .used = .fromToken(name_tok),
+                };
+                try else_gz.addDbgVar(.dbg_var_val, st.name, st.state_inst.toRef());
+                sub_scope = &ss.base;
+            }
+
+            const else_result = try fullBodyExpr(&else_gz, sub_scope, .{ .rl = .none }, else_node, .allow_branch_hint);
+            try checkUsed(parent_gz, &else_gz.base, sub_scope);
+            if (!else_gz.refIsNoReturn(else_result)) {
+                _ = try else_gz.addBreakWithSrcNode(.@"break", else_break_target, else_result, else_node);
+            }
+
+            const raw_else = else_gz.instructionsSlice();
+            const else_extra_refs = try gpa.alloc(Gir.Inst.Index, states.len);
+            defer gpa.free(else_extra_refs);
+            for (states, 0..) |st, si| else_extra_refs[si] = st.state_inst;
+            const else_len = astgen.countBodyLenAfterFixupsExtraRefs(raw_else, else_extra_refs);
+            try else_insts.ensureTotalCapacity(gpa, else_len);
+            astgen.appendBodyWithFixupsExtraRefsArrayList(&else_insts, raw_else, else_extra_refs);
+        }
+
+        if (fold_gz.label) |some| {
+            if (!some.used) {
+                try astgen.appendErrorTok(some.token, "unused for loop label", .{});
+            }
+        }
+    }
+
+    const header_words = @typeInfo(Gir.Inst.GigForFold).@"struct".field_names.len;
+    const state_words = @typeInfo(Gir.Inst.GigForFoldState).@"struct".field_names.len;
+    const input_words = @typeInfo(Gir.Inst.GigForInput).@"struct".field_names.len;
+    try astgen.extra.ensureUnusedCapacity(gpa, header_words + states.len * state_words + inputs.len * input_words + body_insts.items.len + else_insts.items.len);
+    const payload_index = astgen.addExtraAssumeCapacity(Gir.Inst.GigForFold{
+        .node = parent_gz.nodeIndexToRelative(node),
+        .body_break_target = body_break_target,
+        .else_break_target = else_break_target,
+        .states_len = @intCast(states.len),
+        .inputs_len = @intCast(inputs.len),
+        .body_len = @intCast(body_insts.items.len),
+        .else_body_len = @intCast(else_insts.items.len),
+        .has_else = @intFromBool(has_else),
+    });
+    for (states) |st| _ = astgen.addExtraAssumeCapacity(st);
+    for (inputs) |inp| _ = astgen.addExtraAssumeCapacity(inp);
+    astgen.extra.appendSliceAssumeCapacity(body_insts.items);
+    astgen.extra.appendSliceAssumeCapacity(else_insts.items);
+    astgen.instructions.items(.data)[@backingInt(fold_inst)].extended.operand = payload_index;
+
+    const result = try rvalue(parent_gz, ri, fold_inst.toRef(), node);
     if (is_statement) {
         _ = try parent_gz.addUnNode(.ensure_result_used, result, node);
     }
@@ -11553,9 +12507,11 @@ fn nodeMayAppendToErrorTrace(tree: *const Ast, start_node: Ast.Node.Index) bool 
             .join,
             .region_block,
             .unsafe_block,
+            .array_spread,
             => node = tree.nodeData(node).node,
             .scope_block => node = tree.nodeData(node).opt_node_and_node[1],
             .grouped_expression,
+            .unsafe_expr,
             .unwrap_optional,
             => node = tree.nodeData(node).node_and_token[0],
 
@@ -11596,8 +12552,10 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             .for_simple,
             .if_simple,
             .@"while",
-            .@"if",
             .@"for",
+            .@"if",
+            .for_fold,
+            .for_fold_init,
             .@"switch",
             .switch_comma,
             .call_one,
@@ -11622,6 +12580,8 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             .unique_type,
             .frozen_type,
             .shared_ref_type,
+            .tuple_type,
+            .tuple_type_comma,
             .negation,
             .negation_wrap,
             .array_type,
@@ -11646,6 +12606,9 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             .container_decl_trailing,
             .container_decl_two,
             .container_decl_two_trailing,
+            .container_decl_options,
+            .container_decl_options_trailing,
+            .container_option,
             .container_decl_arg,
             .container_decl_arg_trailing,
             .tagged_union,
@@ -11658,6 +12621,7 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             .add_wrap,
             .add_sat,
             .array_cat,
+            .array_mult,
             .assign_mul,
             .assign_div,
             .assign_mod,
@@ -11731,6 +12695,7 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             .freeze,
             .region_block,
             .unsafe_block,
+            .array_spread,
             .tail_return,
             => node = tree.nodeData(node).node,
             .scope_block => node = tree.nodeData(node).opt_node_and_node[1],
@@ -11739,6 +12704,7 @@ fn nodeMayEvalToError(tree: *const Ast, start_node: Ast.Node.Index) BuiltinFn.Ev
             .unique_update,
             => return .maybe,
             .grouped_expression,
+            .unsafe_expr,
             .unwrap_optional,
             => node = tree.nodeData(node).node_and_token[0],
 
@@ -12592,6 +13558,10 @@ const GenGir = struct {
     label: ?Label = null,
     /// If `true`, unlabeled `break` and `continue` exprs can target this `GenGir`.
     allow_unlabeled_control_flow: bool = false,
+    /// If `true`, an unlabeled `break` whose nearest loop is this `GenGir` is a compile error (F1 A2).
+    forbid_unlabeled_break: bool = false,
+    /// If `true`, an unlabeled `continue` whose nearest loop is this `GenGir` is a compile error (F1 A2, F3 S4).
+    forbid_unlabeled_continue: bool = false,
     /// If `label` is `null` and `unlabeled_control_flow_target` is `false`,
     /// this is unused and may be `undefined`.
     /// Otherwise, this is the target for a `break` instruction when a `break`

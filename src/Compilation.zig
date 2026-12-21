@@ -94,6 +94,7 @@ windows_libs_num_done: u32,
 version: ?std.SemanticVersion,
 libc_installation: ?*const LibCInstallation,
 skip_linker_dependencies: bool,
+warnings_as_errors: bool,
 function_sections: bool,
 data_sections: bool,
 link_eh_frame_hdr: bool,
@@ -1568,6 +1569,7 @@ pub const CreateOptions = struct {
     /// building such dependencies themselves, this flag must be set to avoid
     /// infinite recursion.
     skip_linker_dependencies: bool = false,
+    warnings_as_errors: bool = false,
     hash_style: link.File.Lld.Elf.HashStyle = .both,
     entry: Entry = .default,
     force_undefined_symbols: std.array_hash_map.String(void) = .empty,
@@ -2148,6 +2150,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
             .framework_dirs = options.framework_directories,
             .llvm_opt_bisect_limit = options.llvm_opt_bisect_limit,
             .skip_linker_dependencies = options.skip_linker_dependencies,
+            .warnings_as_errors = options.warnings_as_errors,
             .queued_jobs = .{},
             .function_sections = options.function_sections,
             .data_sections = options.data_sections,
@@ -2290,6 +2293,7 @@ pub fn create(gpa: Allocator, arena: Allocator, io: Io, diag: *CreateDiagnostic,
                 hash.add(options.config.is_test);
                 hash.addListOfBytes(options.test_filters);
                 hash.add(options.skip_linker_dependencies);
+                hash.add(options.warnings_as_errors);
                 hash.add(options.emit_h != .no);
                 hash.add(error_limit);
 
@@ -3367,6 +3371,7 @@ fn addNonIncrementalStuffToCacheManifest(comp: *Compilation, man: *Cache.Manifes
         // Synchronize with other matching comments: ZigOnlyHashStuff
         man.hash.addListOfBytes(comp.test_filters);
         man.hash.add(comp.skip_linker_dependencies);
+        man.hash.add(comp.warnings_as_errors);
         //man.hash.add(zcu.emit_h != .no);
         man.hash.add(zcu.error_limit);
     } else {

@@ -1,0 +1,64 @@
+// EXPECT-OUTPUT: plain_wiped=0|unique_field_drop_then_wipe=D7;0|moved_no_wipe=99;D9;0
+const std = @import("std");
+
+const Secret = struct(.wipe_on_drop) {
+    bytes: [16]u8,
+};
+
+const Child = struct {
+    id: u32,
+    pub fn deinit(self: unique Child) void {
+        std.debug.print("D{d};", .{self.id});
+    }
+};
+
+const WrappedSecret = struct(.wipe_on_drop) {
+    child: unique Child,
+    key: [8]u8,
+};
+
+fn testPlainWipe() u8 {
+    const slot_addr: usize = unsafe blk: {
+        const s: Secret = .{ .bytes = @splat(0xaa) };
+        const p: *raw const Secret = @ptrCast(&s);
+        break :blk @intFromPtr(p);
+    };
+    return unsafe blk: {
+        const p: *raw volatile [16]u8 = @ptrFromInt(slot_addr);
+        break :blk p.*[0] | p.*[15];
+    };
+}
+
+fn testFieldDropThenWipe() u8 {
+    const slot_addr: usize = unsafe blk: {
+        const w: unique WrappedSecret = .{ .child = .{ .id = 7 }, .key = @splat(0x55) };
+        const p: *raw const WrappedSecret = @ptrCast(&w);
+        break :blk @intFromPtr(p);
+    };
+    return unsafe blk: {
+        const p: *raw volatile [8]u8 = @ptrFromInt(slot_addr + @offsetOf(WrappedSecret, "key"));
+        break :blk p.*[0] | p.*[7];
+    };
+}
+
+fn testMovedOutDoesNotWipeBeforeDrop(cond: bool) u8 {
+    const kept: ?unique WrappedSecret = blk: {
+        const w: unique WrappedSecret = .{ .child = .{ .id = 9 }, .key = @splat(99) };
+        if (cond) break :blk move w;
+        break :blk null;
+    };
+    const b = if (kept) |k| k.key[0] else 0;
+    return b;
+}
+
+pub fn main() void {
+    const r1 = testPlainWipe();
+    std.debug.print("plain_wiped={d}|unique_field_drop_then_wipe=", .{r1});
+    const r2 = testFieldDropThenWipe();
+    std.debug.print("{d}|moved_no_wipe=", .{r2});
+    const r3 = testMovedOutDoesNotWipeBeforeDrop(true);
+    std.debug.print("{d};", .{r3});
+    // Also verify non-moved path destroys & wipes cleanly.
+    const r4 = testMovedOutDoesNotWipeBeforeDrop(false);
+    std.debug.print("{d}\n", .{r4});
+}

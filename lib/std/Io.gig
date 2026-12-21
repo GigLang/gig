@@ -23,9 +23,7 @@ pub const IoError = error{
     Unexpected,
 };
 
-pub const VTable = struct {
-    pub const unsafe_init = true;
-
+pub const VTable = struct(.unsafe_init) {
     checkCancel: &unsafe fn (?*raw anyopaque) Cancelable!void,
     requestCancel: &unsafe fn (?*raw anyopaque) void,
     isCanceled: &unsafe fn (?*raw anyopaque) bool,
@@ -90,10 +88,7 @@ pub fn write(io: Io, fd: usize, bytes: []u8) IoError!usize {
 /// Shared runtime state for structured concurrency scopes and backends.
 /// All internal atomic state transitions live inside `unsafe` blocks so user
 /// code remains 100% safe and free of `var`/`mut`.
-pub const BackendState = struct {
-    pub const unsafe_init = true;
-    pub const interior_mutable = true;
-
+pub const BackendState = struct(.unsafe_init, .interior_mutable) {
     canceled: u32,
     protection: u32,
     yield_count: u64,
@@ -104,11 +99,7 @@ pub const BackendState = struct {
 };
 
 /// Synchronous OS-thread `std.Io` backend (blocking syscalls occupy OS thread).
-pub const Threaded = struct {
-    pub const unsafe_init = true;
-    pub const interior_mutable = true;
-    pub unsafe fn unsafeSync() void {}
-
+pub const Threaded = struct(.unsafe_init, .interior_mutable, .unsafe_sync) {
     state: BackendState,
 
     pub fn initChecked() error{OutOfMemory}!unique Threaded {
@@ -201,11 +192,7 @@ pub const Threaded = struct {
 };
 
 /// Stackful cooperative fiber `std.Io` backend with one-shot continuation claims.
-pub const FiberBackend = struct {
-    pub const unsafe_init = true;
-    pub const interior_mutable = true;
-    pub unsafe fn unsafeSync() void {}
-
+pub const FiberBackend = struct(.unsafe_init, .interior_mutable, .unsafe_sync) {
     state: BackendState,
 
     pub fn initChecked() error{OutOfMemory}!unique FiberBackend {
@@ -252,3 +239,36 @@ pub const Evented = FiberBackend;
 pub const Writer = @import("Io/Writer.gig");
 
 pub const Reader = @import("Io/Reader.gig");
+
+/// Runs `worker(io, context, i)` for `i` in `0..count` in bounded concurrent waves of at most
+/// `wave_width` tasks, folding wave results into `initial` with `combine(acc, item)`.
+pub fn reduceWaves(
+    comptime Acc: type,
+    comptime wave_width: usize,
+    io: Io,
+    count: usize,
+    initial: Acc,
+    context: anytype,
+    comptime worker: anytype,
+    comptime combine: anytype,
+) !Acc {
+    comptime {
+        if (wave_width == 0 or wave_width > 16) {
+            @compileError("Io.reduceWaves requires 1 <= wave_width <= 16");
+        }
+    }
+    if (count == 0) return initial;
+    return scope(io) total: {
+        break :total for (acc: Acc = initial; 0..(count + wave_width - 1) / wave_width) |n| wave: {
+            const base = n * wave_width;
+            switch (@min(wave_width, count - base)) {
+                inline 1...wave_width => |w| {
+                    const results = try join (for (0..w) |k|
+                        spawn worker(io, context, base + k));
+                    break :wave for (sum: Acc = acc; results) |r| combine(sum, r);
+                },
+                else => @panic("reduceWaves: invalid wave size"),
+            }
+        };
+    };
+}

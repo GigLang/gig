@@ -962,6 +962,7 @@ fn buildOutputType(
     var linker_compress_debug_sections: ?std.zig.CompressDebugSections = null;
     var linker_allow_shlib_undefined: ?bool = null;
     var allow_so_scripts: bool = false;
+    var warnings_as_errors: bool = false;
     var linker_bind_global_refs_locally: ?bool = null;
     var linker_import_symbols: bool = false;
     var linker_import_table: bool = false;
@@ -1722,6 +1723,10 @@ fn buildOutputType(
                         allow_so_scripts = true;
                     } else if (mem.eql(u8, arg, "-fno-allow-so-scripts")) {
                         allow_so_scripts = false;
+                    } else if (mem.eql(u8, arg, "-Werror") or mem.eql(u8, arg, "-fwarnings-as-errors")) {
+                        warnings_as_errors = true;
+                    } else if (mem.eql(u8, arg, "-Wno-error") or mem.eql(u8, arg, "-fno-warnings-as-errors")) {
+                        warnings_as_errors = false;
                     } else if (mem.eql(u8, arg, "-z")) {
                         const z_arg = args_iter.nextOrFatal();
                         if (mem.eql(u8, z_arg, "nodelete")) {
@@ -3737,6 +3742,7 @@ fn buildOutputType(
         .subsystem = subsystem,
         .debug_compile_errors = debug_compile_errors,
         .debug_incremental = debug_incremental,
+        .warnings_as_errors = warnings_as_errors,
         .enable_link_snapshots = enable_link_snapshots,
         .install_name = install_name,
         .entitlements = if (entitlements) |p| .initCwd(p) else null,
@@ -4861,7 +4867,29 @@ const UpdateModuleError = Compilation.UpdateError || error{
     PrintingErrorsFailed,
 };
 fn updateModule(comp: *Compilation, color: Color, prog_node: std.Progress.Node) UpdateModuleError!void {
+    if (comp.zcu) |zcu| zcu.clearWarnings();
     try comp.update(prog_node);
+
+    if (comp.zcu) |zcu| {
+        if (zcu.warnings.items.len > 0) {
+            const io = comp.io;
+            var stderr_buf: [1024]u8 = undefined;
+            var stderr_w = Io.File.stderr().writer(io, &stderr_buf);
+            const w = &stderr_w.interface;
+            for (zcu.warnings.items) |warn_item| {
+                w.print("{s}:{d}:{d}: warning: {s}\n", .{
+                    warn_item.src_path,
+                    warn_item.line + 1,
+                    warn_item.col + 1,
+                    warn_item.msg,
+                }) catch {};
+                if (warn_item.source_line.len > 0) {
+                    w.print("{s}\n", .{warn_item.source_line}) catch {};
+                }
+            }
+            w.flush() catch {};
+        }
+    }
 
     var errors = try comp.getAllErrorsAlloc();
     defer errors.deinit(comp.gpa);

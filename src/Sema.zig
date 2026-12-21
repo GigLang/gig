@@ -170,6 +170,14 @@ gig_bound_drops: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 gig_unsafe_insts: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 /// Result `.load` instruction of `with(target, updates)` -> consumed `target` operand.
 gig_with_targets: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Ref) = .empty,
+/// Destructuring element projections (`girElemValImm`) -> constant element index.
+gig_destructure_elems: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+/// Active unwind drop lists for F1/F3 loop bodies (`gig_for_array`/`gig_for_fold` GIR inst -> AIR refs to drop on early exit).
+gig_active_unwind_drops: std.AutoHashMapUnmanaged(Gir.Inst.Index, []const Air.Inst.Ref) = .empty,
+/// Stage 2b fold slot `.load` instructions (L1/L3: moves slot into an independent iteration binding).
+gig_fold_slot_loads: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+/// Stage 2b fold slot `.store`/`.store_safe` instructions (L1/L2: stores into empty slot without drop flag).
+gig_fold_slot_stores: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 
 /// The largest quota requested by `@setEvalBranchQuota` within the comptime call
 /// currently being analyzed.
@@ -313,6 +321,16 @@ pub const InstMap = struct {
         ref: Air.Inst.Ref,
     ) void {
         map.items[@backingInt(key) - @backingInt(map.start)] = ref;
+    }
+
+    pub fn put(
+        map: *InstMap,
+        allocator: mem.Allocator,
+        key: Gir.Inst.Index,
+        ref: Air.Inst.Ref,
+    ) !void {
+        try map.ensureSpaceForInstructions(allocator, &.{key});
+        map.putAssumeCapacity(key, ref);
     }
 
     pub fn putAssumeCapacityNoClobber(
@@ -1047,6 +1065,10 @@ pub fn deinit(sema: *Sema) void {
     sema.gig_bound_drops.deinit(gpa);
     sema.gig_unsafe_insts.deinit(gpa);
     sema.gig_with_targets.deinit(gpa);
+    sema.gig_destructure_elems.deinit(gpa);
+    sema.gig_active_unwind_drops.deinit(gpa);
+    sema.gig_fold_slot_loads.deinit(gpa);
+    sema.gig_fold_slot_stores.deinit(gpa);
     sema.air_instructions.deinit(gpa);
     sema.air_extra.deinit(gpa);
     sema.inst_map.deinit(gpa);
@@ -1220,6 +1242,7 @@ fn analyzeBodyInner(
             .make_ptr_const               => try sema.girMakePtrConst(block, inst),
             .anyframe_type                => try sema.girAnyframeType(block, inst),
             .array_cat                    => try sema.girArrayCat(block, inst),
+            .array_mul                    => try sema.girArrayMul(block, inst),
             .array_type                   => try sema.girArrayType(block, inst),
             .array_type_sentinel          => try sema.girArrayTypeSentinel(block, inst),
             .reify_int                    => try sema.girReifyInt(block, inst),
@@ -1541,6 +1564,15 @@ fn analyzeBodyInner(
                     .gig_move => try sema.girGigMove(block, extended),
                     .gig_freeze => try sema.girGigFreeze(block, extended),
                     .gig_unique_update => try sema.girGigUniqueUpdate(block, extended),
+                    .gig_array_spread_init => try sema.girGigArraySpreadInit(block, extended),
+                    .gig_loop_val => unreachable,
+                    .gig_unwind_drops => blk: {
+                        try sema.girGigUnwindDrops(block, extended);
+                        break :blk .void_value;
+                    },
+                    .gig_for_array => try sema.girGigForArray(block, inst, extended),
+                    .gig_for_fold => try sema.girGigForFold(block, inst, extended),
+                    .gig_container_options => try sema.girGigContainerOptions(block, extended),
                     .gig_unsafe_block => try sema.girGigUnsafeBlock(block, inst, extended),
                     .gig_region_begin => try sema.girGigRegionBegin(block, extended),
                     .gig_region_end => try sema.girGigRegionEnd(block, extended),
@@ -10071,6 +10103,9 @@ fn girElemValImm(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!
     const elem_index = try sema.pt.intRef(.usize, inst_data.idx);
     const elem = try sema.elemVal(block, LazySrcLoc.unneeded, array, elem_index, LazySrcLoc.unneeded, false);
     try sema.gigRejectOwnedComptimeRead(block, block.nodeOffset(.zero), elem);
+    if (elem.toIndex()) |elem_idx| {
+        try sema.gig_destructure_elems.put(sema.gpa, elem_idx, inst_data.idx);
+    }
     return elem;
 }
 
@@ -13335,6 +13370,9 @@ fn girHasDecl(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air
             return .bool_true;
         }
     }
+    if (try sema.gigHeaderOptionCompatVal(block, lhs_src, container_type, decl_name, true) != null) {
+        return .bool_true;
+    }
     return .bool_false;
 }
 
@@ -14227,6 +14265,157 @@ fn girArrayCat(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Ai
         }
     }
 
+    return block.addAggregateInit(result_ty, element_refs);
+}
+
+fn girArrayMul(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].pl_node;
+    const extra = sema.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
+    const lhs = sema.resolveInst(extra.lhs);
+    const rhs = sema.resolveInst(extra.rhs);
+    const lhs_ty = sema.typeOf(lhs);
+    const src = block.nodeOffset(inst_data.src_node);
+    const lhs_src = block.src(.{ .node_offset_bin_lhs = inst_data.src_node });
+    const rhs_src = block.src(.{ .node_offset_bin_rhs = inst_data.src_node });
+
+    const rhs_usize = try sema.coerce(block, .usize, rhs, rhs_src);
+    const factor_val = try sema.resolveConstDefinedValue(block, rhs_src, rhs_usize, .{ .simple = .array_mul_factor });
+    const factor = try sema.usizeCast(block, rhs_src, factor_val.toUnsignedInt(zcu));
+
+    if (lhs_ty.isAffine(zcu)) {
+        return sema.fail(block, lhs_src, "cannot repeat owned value of type '{f}' with '**'", .{lhs_ty.fmt(zcu)});
+    }
+    if (lhs_ty.isTuple(zcu)) {
+        return sema.analyzeTupleMul(block, inst_data.src_node, lhs, factor);
+    }
+
+    const lhs_info = try sema.getArrayCatInfo(block, lhs_src, lhs, lhs_ty) orelse {
+        return sema.fail(block, lhs_src, "expected indexable; found '{f}'", .{lhs_ty.fmt(zcu)});
+    };
+    if (lhs_info.elem_type.isAffine(zcu)) {
+        return sema.fail(block, lhs_src, "cannot repeat array of owned element type '{f}' with '**'", .{lhs_info.elem_type.fmt(zcu)});
+    }
+
+    const lhs_len = try sema.usizeCast(block, lhs_src, lhs_info.len);
+    const result_len, const result_len_with_sent = blk: {
+        if (std.math.mul(usize, lhs_len, factor)) |result_len| {
+            const sent_len = @intFromBool(lhs_info.sentinel != null);
+            if (std.math.add(usize, result_len, sent_len)) |with_sent| {
+                break :blk .{ result_len, with_sent };
+            } else |err| switch (err) {
+                error.Overflow => {},
+            }
+        } else |err| switch (err) {
+            error.Overflow => {},
+        }
+        return sema.fail(
+            block,
+            src,
+            "repeating array of length {d} by {d} produces an array too large for this compiler implementation to handle",
+            .{ lhs_len, factor },
+        );
+    };
+
+    const result_ty = try pt.arrayType(.{
+        .len = result_len,
+        .sentinel = if (lhs_info.sentinel) |v| v.toIntern() else .none,
+        .child = lhs_info.elem_type.toIntern(),
+    });
+    const ptr_addrspace: ?std.lang.AddressSpace = if (lhs_ty.zigTypeTag(zcu) == .pointer)
+        lhs_ty.ptrAddressSpace(zcu)
+    else
+        null;
+
+    const runtime_src = if (switch (lhs_ty.zigTypeTag(zcu)) {
+        .array, .@"struct" => sema.resolveValue(lhs),
+        .pointer => try sema.resolveDefinedValue(block, lhs_src, lhs),
+        else => unreachable,
+    }) |lhs_val| rs: {
+        const lhs_sub_val = if (lhs_ty.isSinglePointer(zcu))
+            try sema.pointerDeref(block, lhs_src, lhs_val, lhs_ty) orelse break :rs lhs_src
+        else if (lhs_ty.isSlice(zcu))
+            try sema.maybeDerefSliceAsArray(block, lhs_src, lhs_val) orelse break :rs lhs_src
+        else
+            lhs_val;
+
+        const element_vals = try sema.arena.alloc(InternPool.Index, result_len_with_sent);
+        if (factor > 0 and lhs_len > 0) {
+            for (0..lhs_len) |i| {
+                const elem_val = if (lhs_sub_val.isUndef(zcu))
+                    try pt.undefValue(lhs_info.elem_type)
+                else
+                    try lhs_sub_val.elemValue(pt, i);
+                element_vals[i] = elem_val.toIntern();
+            }
+            for (1..factor) |rep| {
+                @memcpy(element_vals[rep * lhs_len ..][0..lhs_len], element_vals[0..lhs_len]);
+            }
+        }
+        if (lhs_info.sentinel) |v| {
+            element_vals[result_len] = v.toIntern();
+        }
+        return sema.addConstantMaybeRef(
+            try pt.aggregateValue(result_ty, element_vals),
+            ptr_addrspace != null,
+        );
+    } else lhs_src;
+
+    try sema.requireRuntimeBlock(block, src, runtime_src);
+
+    if (ptr_addrspace) |ptr_as| {
+        const constant_alloc_ty = try pt.ptrType(.{
+            .child = result_ty.toIntern(),
+            .flags = .{ .address_space = ptr_as, .is_const = true },
+        });
+        const alloc_ty = try pt.ptrType(.{
+            .child = result_ty.toIntern(),
+            .flags = .{ .address_space = ptr_as },
+        });
+        const elem_ptr_ty = try pt.ptrType(.{
+            .child = lhs_info.elem_type.toIntern(),
+            .flags = .{ .address_space = ptr_as },
+        });
+        const mutable_alloc = try block.addTy(.alloc, alloc_ty);
+        if (lhs_len > 0 and factor > 0) {
+            for (0..lhs_len) |i| {
+                const src_idx = try pt.intRef(.usize, i);
+                const operand_src = block.src(.{ .array_cat_lhs = .{
+                    .array_cat_offset = inst_data.src_node,
+                    .elem_index = @intCast(i),
+                } });
+                const elem = try sema.elemVal(block, operand_src, lhs, src_idx, src, true);
+                for (0..factor) |rep| {
+                    const dst_idx = try pt.intRef(.usize, rep * lhs_len + i);
+                    const elem_ptr = try block.addPtrElemPtr(mutable_alloc, dst_idx, elem_ptr_ty);
+                    try sema.storePtr2(block, src, elem_ptr, src, elem, operand_src, .store);
+                }
+            }
+        }
+        if (lhs_info.sentinel) |sent_val| {
+            const elem_index = try pt.intRef(.usize, result_len);
+            const elem_ptr = try block.addPtrElemPtr(mutable_alloc, elem_index, elem_ptr_ty);
+            const init = Air.internedToRef((try pt.getCoerced(sent_val, lhs_info.elem_type)).toIntern());
+            try sema.storePtr2(block, src, elem_ptr, src, init, lhs_src, .store);
+        }
+        return block.addTyOp(.ptr_cast, constant_alloc_ty, mutable_alloc);
+    }
+
+    const element_refs = try sema.arena.alloc(Air.Inst.Ref, result_len);
+    if (lhs_len > 0 and factor > 0) {
+        for (0..lhs_len) |i| {
+            const src_idx = try pt.intRef(.usize, i);
+            const operand_src = block.src(.{ .array_cat_lhs = .{
+                .array_cat_offset = inst_data.src_node,
+                .elem_index = @intCast(i),
+            } });
+            element_refs[i] = try sema.elemVal(block, operand_src, lhs, src_idx, src, true);
+        }
+        for (1..factor) |rep| {
+            @memcpy(element_refs[rep * lhs_len ..][0..lhs_len], element_refs[0..lhs_len]);
+        }
+    }
     return block.addAggregateInit(result_ty, element_refs);
 }
 
@@ -17147,6 +17336,7 @@ fn girTypeInfo(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Ai
             };
 
             const decl_names_val = try sema.typeInfoDecls(ip.loadEnumType(ty.toIntern()).namespace.toOptional());
+            const options_val = try sema.typeInfoGigTypeOptions(block, src, ty);
 
             const type_enum_ty = try sema.getStdLangType(src, .@"Type.Enum");
 
@@ -17163,6 +17353,8 @@ fn girTypeInfo(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Ai
 
                 // decl_names: []const [:0]const u8,
                 decl_names_val,
+                // options: TypeOptions,
+                options_val,
             };
             return Air.internedToRef((try pt.internUnion(.{
                 .ty = type_info_ty.toIntern(),
@@ -17344,6 +17536,8 @@ fn girTypeInfo(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Ai
                 } else .none,
             } });
 
+            const options_val = try sema.typeInfoGigTypeOptions(block, src, ty);
+
             const field_values = .{
                 // layout: ContainerLayout,
                 (try pt.enumValueFieldIndex(container_layout_ty, @backingInt(layout))).toIntern(),
@@ -17362,6 +17556,8 @@ fn girTypeInfo(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Ai
 
                 // decl_names: []const [:0]const u8,
                 decl_names_val,
+                // options: TypeOptions,
+                options_val,
             };
             return Air.internedToRef((try pt.internUnion(.{
                 .ty = type_info_ty.toIntern(),
@@ -17618,6 +17814,7 @@ fn girTypeInfo(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Ai
             const container_layout_ty = try sema.getStdLangType(src, .@"Type.ContainerLayout");
 
             const layout = ty.containerLayout(zcu);
+            const options_val = try sema.typeInfoGigTypeOptions(block, src, ty);
 
             const field_values = [_]InternPool.Index{
                 // is_tuple: bool,
@@ -17636,6 +17833,8 @@ fn girTypeInfo(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Ai
 
                 // decl_names: []const [:0]const u8,
                 decl_names_val,
+                // options: TypeOptions,
+                options_val,
             };
             return Air.internedToRef((try pt.internUnion(.{
                 .ty = type_info_ty.toIntern(),
@@ -27039,6 +27238,9 @@ fn fieldVal(
                     if (try sema.namespaceLookupVal(block, src, child_type.getNamespaceIndex(zcu), field_name)) |inst| {
                         return inst;
                     }
+                    if (try sema.gigHeaderOptionCompatVal(block, src, child_type, field_name, false)) |compat_ref| {
+                        return compat_ref;
+                    }
                     try sema.ensureLayoutResolved(child_type, src, .field_used);
                     if (child_type.unionTagType(zcu)) |enum_ty| {
                         if (enum_ty.enumFieldIndex(field_name, zcu)) |field_index_usize| {
@@ -27052,6 +27254,9 @@ fn fieldVal(
                     if (try sema.namespaceLookupVal(block, src, child_type.getNamespaceIndex(zcu), field_name)) |inst| {
                         return inst;
                     }
+                    if (try sema.gigHeaderOptionCompatVal(block, src, child_type, field_name, false)) |compat_ref| {
+                        return compat_ref;
+                    }
                     try sema.ensureLayoutResolved(child_type, src, .field_used);
                     const field_index_usize = child_type.enumFieldIndex(field_name, zcu) orelse
                         return sema.failWithBadMemberAccess(block, child_type, field_name_src, field_name);
@@ -27063,6 +27268,9 @@ fn fieldVal(
                     if (!child_type.isTuple(zcu) and child_type.toIntern() != .anyopaque_type) {
                         if (try sema.namespaceLookupVal(block, src, child_type.getNamespaceIndex(zcu), field_name)) |inst| {
                             return inst;
+                        }
+                        if (try sema.gigHeaderOptionCompatVal(block, src, child_type, field_name, false)) |compat_ref| {
+                            return compat_ref;
                         }
                     }
                     return sema.failWithBadMemberAccess(block, child_type, src, field_name);
@@ -30428,10 +30636,46 @@ fn coerceInMemoryAllowedFns(
             const d = Gir.ReturnRegionDeps.fromU32(dest_info.return_region_deps);
             const s = Gir.ReturnRegionDeps.fromU32(src_info.return_region_deps);
             if (d.hasAnnotation()) {
-                if (!s.hasAnnotation()) return .fn_region_deps;
-                if ((s.direct & ~d.direct) != 0) return .fn_region_deps;
-                if ((s.deref & ~(d.direct | d.deref)) != 0) return .fn_region_deps;
-                if (dest_is_mut and (s.direct != d.direct or s.deref != d.deref)) return .fn_region_deps;
+                if (!s.hasAnnotation()) {
+                    // F12 (R1-R3): unannotated fn coerces to annotated fn ptr iff:
+                    // R1: exactly one parameter `p` can carry an origin (or raw pointer);
+                    // R2: target names `p` directly in `region(...)`;
+                    // R3: pointee of `p` cannot hold a borrow, or target also names `p.*`.
+                    if (dest_is_mut) return .fn_region_deps;
+                    if (dest_info.param_types.len != src_info.param_types.len) return .fn_region_deps;
+                    var origin_param_idx: ?usize = null;
+                    var origin_param_ty: Type = undefined;
+                    for (src_info.param_types.get(ip), 0..) |p_ip, pi| {
+                        const p_ty: Type = .fromInterned(p_ip);
+                        const p_base = p_ty.unwrapGigQual(zcu);
+                        if (p_base.zigTypeTag(zcu) == .@"struct" or p_base.zigTypeTag(zcu) == .@"union") {
+                            try sema.ensureLayoutResolved(p_base, src_src, .init);
+                        }
+                        if (p_ty.canCarryOrigin(zcu)) {
+                            if (origin_param_idx != null) return .fn_region_deps;
+                            origin_param_idx = pi;
+                            origin_param_ty = p_ty;
+                        }
+                    }
+                    const pi = origin_param_idx orelse return .fn_region_deps;
+                    if (pi >= 15) return .fn_region_deps;
+                    const bit: u15 = @as(u15, 1) << @intCast(pi);
+                    if ((d.direct & bit) == 0) return .fn_region_deps;
+                    if (origin_param_ty.zigTypeTag(zcu) == .pointer) {
+                        const child_ty = origin_param_ty.childType(zcu);
+                        const child_base = child_ty.unwrapGigQual(zcu);
+                        if (child_base.zigTypeTag(zcu) == .@"struct" or child_base.zigTypeTag(zcu) == .@"union") {
+                            try sema.ensureLayoutResolved(child_base, src_src, .init);
+                        }
+                        if (child_ty.containsBorrow(zcu) and (d.deref & bit) == 0) {
+                            return .fn_region_deps;
+                        }
+                    }
+                } else {
+                    if ((s.direct & ~d.direct) != 0) return .fn_region_deps;
+                    if ((s.deref & ~(d.direct | d.deref)) != 0) return .fn_region_deps;
+                    if (dest_is_mut and (s.direct != d.direct or s.deref != d.deref)) return .fn_region_deps;
+                }
             } else if (dest_is_mut and s.hasAnnotation()) {
                 return .fn_region_deps;
             }
@@ -36268,6 +36512,7 @@ fn getExpectedBuiltinFnType(sema: *Sema, decl: Zcu.StdLangDecl) CompileError!Typ
         .@"Type.Struct",
         .@"Type.Struct.FieldAttributes",
         .@"Type.ContainerLayout",
+        .@"Type.TypeOptions",
         .@"Type.Opaque",
         .@"Type.Spirv",
         .@"Type.Spirv.Image",
@@ -36812,6 +37057,1426 @@ fn girGigMove(
     return res;
 }
 
+fn girGigArraySpreadInit(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const gpa = sema.gpa;
+    const header = sema.code.extraData(Gir.Inst.GigArraySpreadInit, extended.operand);
+    const data = header.data;
+    const src = block.nodeOffset(data.node);
+
+    const items = try sema.arena.alloc(Gir.Inst.GigArraySpreadItem, data.items_len);
+    var extra_idx = header.end;
+    for (items) |*it| {
+        const next = sema.code.extraData(Gir.Inst.GigArraySpreadItem, extra_idx);
+        it.* = next.data;
+        extra_idx = next.end;
+    }
+
+    const explicit_ty: ?Type = if (data.explicit_ty != .none)
+        try sema.resolveType(block, src, data.explicit_ty)
+    else
+        null;
+    const inferred_elem_ty: ?Type = if (data.inferred_elem_ty != .none)
+        try sema.resolveType(block, src, data.inferred_elem_ty)
+    else
+        null;
+    const result_ty: ?Type = if (data.result_ty != .none)
+        try sema.resolveTypeOrPoison(block, src, data.result_ty)
+    else
+        null;
+
+    // Target array type (if explicit `[N]T` or RLS `[N]T` is known).
+    const target_array_ty: ?Type = blk: {
+        if (explicit_ty) |et| {
+            const base = et.unwrapGigQual(zcu);
+            if (base.zigTypeTag(zcu) != .array) {
+                return sema.fail(block, src, "array spread '..' requires an array type, found '{f}'", .{et.fmt(zcu)});
+            }
+            break :blk et;
+        }
+        if (result_ty) |rt| {
+            var cur = rt;
+            while (true) {
+                const b = cur.unwrapGigQual(zcu);
+                switch (b.zigTypeTag(zcu)) {
+                    .optional => cur = b.optionalChild(zcu),
+                    .error_union => cur = b.errorUnionPayload(zcu),
+                    .array => break :blk cur,
+                    else => break :blk null,
+                }
+            }
+        }
+        break :blk null;
+    };
+
+    var fixed_len: usize = 0;
+    var splat_count: usize = 0;
+    var peer_types: std.ArrayListUnmanaged(Type) = .empty;
+    defer peer_types.deinit(gpa);
+    var peer_srcs: std.ArrayListUnmanaged(?LazySrcLoc) = .empty;
+    defer peer_srcs.deinit(gpa);
+
+    const resolved_vals = try sema.arena.alloc(Air.Inst.Ref, items.len);
+    const spread_lens = try sema.arena.alloc(usize, items.len);
+
+    for (items, resolved_vals, spread_lens) |it, *rval, *slen| {
+        const item_src = block.nodeOffset(it.node);
+        const val = sema.resolveInst(it.value);
+        rval.* = val;
+        const val_ty = sema.typeOf(val);
+        switch (it.kind) {
+            Gir.Inst.GigArraySpreadItem.elem => {
+                fixed_len += 1;
+                slen.* = 1;
+                try peer_types.append(gpa, val_ty);
+                try peer_srcs.append(gpa, item_src);
+            },
+            Gir.Inst.GigArraySpreadItem.spread_borrowed,
+            Gir.Inst.GigArraySpreadItem.spread_owned,
+            => {
+                const base = val_ty.unwrapGigQual(zcu);
+                if (base.zigTypeTag(zcu) != .array) {
+                    return sema.fail(block, item_src, "spread '..' expects an array '[M]T', found '{f}'", .{val_ty.fmt(zcu)});
+                }
+                const elem_ty = base.childType(zcu);
+                if (elem_ty.isAffine(zcu) and it.kind == Gir.Inst.GigArraySpreadItem.spread_borrowed) {
+                    return sema.fail(
+                        block,
+                        item_src,
+                        "cannot spread owned array of type '{f}' without 'move'; write '..move ...'",
+                        .{val_ty.fmt(zcu)},
+                    );
+                }
+                const m: usize = @intCast(base.arrayLen(zcu));
+                fixed_len += m;
+                slen.* = m;
+                try peer_types.append(gpa, elem_ty);
+                try peer_srcs.append(gpa, item_src);
+            },
+            Gir.Inst.GigArraySpreadItem.spread_splat => {
+                splat_count += 1;
+                if (splat_count > 1) {
+                    return sema.fail(block, item_src, "at most one '..@splat' is allowed in an array literal", .{});
+                }
+                if (val_ty.isAffine(zcu)) {
+                    return sema.fail(block, item_src, "cannot use '..@splat' with owned value of type '{f}'", .{val_ty.fmt(zcu)});
+                }
+                slen.* = 0;
+                try peer_types.append(gpa, val_ty);
+                try peer_srcs.append(gpa, item_src);
+            },
+            else => unreachable,
+        }
+    }
+
+    var splat_len: usize = 0;
+    const total_len: usize = if (splat_count == 1) blk: {
+        const tat = target_array_ty orelse {
+            return sema.fail(block, src, "cannot infer length of '..@splat' without a known target array length", .{});
+        };
+        const target_len: usize = @intCast(tat.unwrapGigQual(zcu).arrayLen(zcu));
+        if (fixed_len > target_len) {
+            return sema.fail(
+                block,
+                src,
+                "array literal has {d} explicit element(s), exceeding target array length {d}",
+                .{ fixed_len, target_len },
+            );
+        }
+        splat_len = target_len - fixed_len;
+        break :blk target_len;
+    } else blk: {
+        if (target_array_ty) |tat| {
+            const target_len: usize = @intCast(tat.unwrapGigQual(zcu).arrayLen(zcu));
+            if (fixed_len != target_len) {
+                return sema.fail(
+                    block,
+                    src,
+                    "expected {d} array element(s) for type '{f}', found {d}",
+                    .{ target_len, tat.fmt(zcu), fixed_len },
+                );
+            }
+        }
+        break :blk fixed_len;
+    };
+
+    const res_elem_ty: Type = if (inferred_elem_ty) |iet|
+        iet
+    else if (target_array_ty) |tat|
+        tat.unwrapGigQual(zcu).childType(zcu)
+    else
+        try sema.resolvePeerTypes(block, src, .{ .types = peer_types.items }, .{ .override = peer_srcs.items });
+
+    const res_sentinel: InternPool.Index = if (data.inferred_sentinel != .none) blk: {
+        const s_ref = sema.resolveInst(data.inferred_sentinel);
+        const s_coerced = try sema.coerce(block, res_elem_ty, s_ref, src);
+        const s_val = try sema.resolveConstDefinedValue(block, src, s_coerced, .{ .simple = .array_sentinel });
+        break :blk s_val.toIntern();
+    } else if (target_array_ty) |tat|
+        if (tat.unwrapGigQual(zcu).sentinel(zcu)) |s| s.toIntern() else .none
+    else
+        .none;
+
+    const base_res_array_ty = try pt.arrayType(.{
+        .len = total_len,
+        .sentinel = res_sentinel,
+        .child = res_elem_ty.toIntern(),
+    });
+    const res_array_ty: Type = if (explicit_ty) |et| et else base_res_array_ty;
+
+    const elem_refs = try sema.arena.alloc(Air.Inst.Ref, total_len);
+    var out_i: usize = 0;
+    var all_comptime = true;
+
+    for (items, resolved_vals, spread_lens) |it, val, slen| {
+        const item_src = block.nodeOffset(it.node);
+        switch (it.kind) {
+            Gir.Inst.GigArraySpreadItem.elem => {
+                const coerced = try sema.coerce(block, res_elem_ty, val, item_src);
+                if (sema.resolveValue(coerced) == null) all_comptime = false;
+                elem_refs[out_i] = coerced;
+                out_i += 1;
+            },
+            Gir.Inst.GigArraySpreadItem.spread_borrowed,
+            Gir.Inst.GigArraySpreadItem.spread_owned,
+            => {
+                const src_arr_ty = sema.typeOf(val).unwrapGigQual(zcu);
+                const src_elem_ty = src_arr_ty.childType(zcu);
+                for (0..slen) |k| {
+                    const idx_ref = try pt.intRef(.usize, k);
+                    const extracted = try sema.elemVal(block, item_src, val, idx_ref, src, false);
+                    if (src_elem_ty.isAffine(zcu)) {
+                        if (extracted.toIndex()) |e_idx| {
+                            try sema.gig_destructure_elems.put(gpa, e_idx, @intCast(k));
+                        }
+                    }
+                    const coerced = try sema.coerce(block, res_elem_ty, extracted, item_src);
+                    if (sema.resolveValue(coerced) == null) all_comptime = false;
+                    elem_refs[out_i] = coerced;
+                    out_i += 1;
+                }
+            },
+            Gir.Inst.GigArraySpreadItem.spread_splat => {
+                if (res_elem_ty.isAffine(zcu)) {
+                    return sema.fail(block, item_src, "cannot use '..@splat' with owned element type '{f}'", .{res_elem_ty.fmt(zcu)});
+                }
+                const coerced = try sema.coerce(block, res_elem_ty, val, item_src);
+                if (splat_len > 0 and sema.resolveValue(coerced) == null) all_comptime = false;
+                for (0..splat_len) |_| {
+                    elem_refs[out_i] = coerced;
+                    out_i += 1;
+                }
+            },
+            else => unreachable,
+        }
+    }
+    assert(out_i == total_len);
+
+    if (all_comptime and !res_array_ty.isAffine(zcu)) {
+        const len_with_sent = total_len + @intFromBool(res_sentinel != .none);
+        const vals = try sema.arena.alloc(InternPool.Index, len_with_sent);
+        for (elem_refs, 0..) |er, idx| {
+            vals[idx] = sema.resolveValue(er).?.toIntern();
+        }
+        if (res_sentinel != .none) {
+            vals[total_len] = res_sentinel;
+        }
+        const agg_val = try pt.aggregateValue(base_res_array_ty, vals);
+        const coerced_val = try pt.getCoerced(agg_val, res_array_ty);
+        return Air.internedToRef(coerced_val.toIntern());
+    }
+
+    try sema.requireRuntimeBlock(block, src, null);
+    const agg_ref = try block.addAggregateInit(base_res_array_ty, elem_refs);
+    if (res_array_ty.toIntern() != base_res_array_ty.toIntern()) {
+        return sema.coerce(block, res_array_ty, agg_ref, src);
+    }
+    return agg_ref;
+}
+
+fn girGigUnwindDrops(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!void {
+    if (block.isComptime() or block.is_typeof or block.unsafe_ctx) return;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    const loop_gir_inst = extra.operand.toIndex() orelse return;
+    const refs = sema.gig_active_unwind_drops.get(loop_gir_inst) orelse return;
+    var i = refs.len;
+    while (i > 0) {
+        i -= 1;
+        try sema.emitGigDropImpl(block, src, refs[i], 0);
+    }
+}
+
+fn gigResolveBodyInSubBlock(
+    sema: *Sema,
+    parent_block: *Block,
+    src: LazySrcLoc,
+    body: []const Gir.Inst.Index,
+    body_break_target: Gir.Inst.Index,
+) CompileError!Air.Inst.Ref {
+    const gpa = sema.gpa;
+    if (parent_block.isComptime()) {
+        var child_block = parent_block.makeSubBlock();
+        defer child_block.instructions.deinit(gpa);
+        var label: Block.Label = .{
+            .gir_block = body_break_target,
+            .merges = undefined,
+        };
+        child_block.label = &label;
+        return sema.resolveInlineBody(&child_block, body, body_break_target);
+    }
+    const block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
+    try sema.air_instructions.append(gpa, .{
+        .tag = .block,
+        .data = undefined,
+    });
+    var label: Block.Label = .{
+        .gir_block = body_break_target,
+        .merges = .{
+            .src_locs = .empty,
+            .results = .empty,
+            .br_list = .empty,
+            .block_inst = block_inst,
+        },
+    };
+    var child_block = parent_block.makeSubBlock();
+    child_block.label = &label;
+    defer child_block.instructions.deinit(gpa);
+    defer label.merges.deinit(gpa);
+    return sema.resolveBlockBody(parent_block, src, &child_block, body, body_break_target, &label.merges);
+}
+
+fn girGigForArray(
+    sema: *Sema,
+    block: *Block,
+    for_inst: Gir.Inst.Index,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const gpa = sema.gpa;
+    const header = sema.code.extraData(Gir.Inst.GigForArray, extended.operand);
+    const data = header.data;
+    const src = block.nodeOffset(data.node);
+
+    const inputs = try sema.arena.alloc(Gir.Inst.GigForInput, data.inputs_len);
+    var extra_idx = header.end;
+    for (inputs) |*inp| {
+        const next = sema.code.extraData(Gir.Inst.GigForInput, extra_idx);
+        inp.* = next.data;
+        extra_idx = next.end;
+    }
+    const body = sema.code.bodySlice(extra_idx, data.body_len);
+
+    const result_ty: ?Type = if (data.result_ty != .none)
+        try sema.resolveTypeOrPoison(block, src, data.result_ty)
+    else
+        null;
+    const target_array_ty: ?Type = blk: {
+        const rt = result_ty orelse break :blk null;
+        var cur = rt;
+        while (true) {
+            const b = cur.unwrapGigQual(zcu);
+            switch (b.zigTypeTag(zcu)) {
+                .optional => cur = b.optionalChild(zcu),
+                .error_union => cur = b.errorUnionPayload(zcu),
+                .array => break :blk cur,
+                else => break :blk null,
+            }
+        }
+    };
+
+    const ResolvedInput = struct {
+        is_range: bool,
+        is_discard: bool,
+        is_affine_elem: bool,
+        start_val: usize,
+        arr_ref: Air.Inst.Ref,
+        elem_ty: Type,
+        cap_inst: Gir.Inst.Index,
+        src: LazySrcLoc,
+    };
+    const resolved_inputs = try sema.arena.alloc(ResolvedInput, inputs.len);
+
+    var common_len: ?usize = null;
+    var any_affine_input = false;
+
+    for (inputs, resolved_inputs) |inp, *ri| {
+        const inp_src = block.nodeOffset(inp.node);
+        const is_range = (inp.flags & Gir.Inst.GigForInput.flag_range) != 0;
+        const is_discard = (inp.flags & Gir.Inst.GigForInput.flag_discard) != 0;
+        const is_moved_or_fresh = (inp.flags & Gir.Inst.GigForInput.flag_moved_or_fresh) != 0;
+
+        if (is_range) {
+            const start_ref = sema.resolveInst(inp.a);
+            const start_v = try sema.resolveConstDefinedValue(block, inp_src, start_ref, .{ .simple = .array_length });
+            const start_u = try sema.usizeCast(block, inp_src, start_v.toUnsignedInt(zcu));
+            if (inp.b != .none) {
+                const end_ref = sema.resolveInst(inp.b);
+                const end_v = try sema.resolveConstDefinedValue(block, inp_src, end_ref, .{ .simple = .array_length });
+                const end_u = try sema.usizeCast(block, inp_src, end_v.toUnsignedInt(zcu));
+                if (end_u < start_u) {
+                    return sema.fail(block, inp_src, "range end ({d}) is less than start ({d}) in array-producing 'for'", .{ end_u, start_u });
+                }
+                const inp_len = end_u - start_u;
+                if (common_len) |cl| {
+                    if (cl != inp_len) {
+                        return sema.fail(block, inp_src, "non-matching lengths in array-producing 'for': expected {d}, found {d}", .{ cl, inp_len });
+                    }
+                } else {
+                    common_len = inp_len;
+                }
+            }
+            ri.* = .{
+                .is_range = true,
+                .is_discard = is_discard,
+                .is_affine_elem = false,
+                .start_val = start_u,
+                .arr_ref = .none,
+                .elem_ty = .usize,
+                .cap_inst = inp.cap_inst,
+                .src = inp_src,
+            };
+        } else {
+            const arr_ref = sema.resolveInst(inp.a);
+            const arr_ty = sema.typeOf(arr_ref);
+            const base = arr_ty.unwrapGigQual(zcu);
+            const inp_len: usize, const elem_ty: Type, const is_ref_arr: bool = switch (base.zigTypeTag(zcu)) {
+                .array => .{ @intCast(base.arrayLen(zcu)), base.childType(zcu), false },
+                .pointer => ptr_blk: {
+                    if (base.isSinglePointer(zcu) and base.childType(zcu).unwrapGigQual(zcu).zigTypeTag(zcu) == .array) {
+                        const child_arr = base.childType(zcu).unwrapGigQual(zcu);
+                        break :ptr_blk .{ @intCast(child_arr.arrayLen(zcu)), child_arr.childType(zcu), true };
+                    }
+                    if (base.isSlice(zcu)) {
+                        return sema.fail(block, inp_src, "array-producing 'for' requires compile-time-known length; slice '{f}' has runtime length", .{arr_ty.fmt(zcu)});
+                    }
+                    return sema.fail(block, inp_src, "array-producing 'for' input must be an array, reference to an array, or comptime range, found '{f}'", .{arr_ty.fmt(zcu)});
+                },
+                else => return sema.fail(block, inp_src, "array-producing 'for' input must be an array, reference to an array, or comptime range, found '{f}'", .{arr_ty.fmt(zcu)}),
+            };
+            const is_affine = elem_ty.isAffine(zcu);
+            if (is_affine and !is_discard) {
+                if (is_ref_arr) {
+                    return sema.fail(
+                        block,
+                        inp_src,
+                        "cannot capture owned element type '{f}' by value from a reference in array-producing 'for'; iterate a range and borrow '&arr[i]' instead",
+                        .{elem_ty.fmt(zcu)},
+                    );
+                }
+                if (!is_moved_or_fresh) {
+                    return sema.fail(
+                        block,
+                        inp_src,
+                        "by-value capture of owned element type '{f}' in array-producing 'for' requires 'move' on the input array",
+                        .{elem_ty.fmt(zcu)},
+                    );
+                }
+                any_affine_input = true;
+            }
+            if (common_len) |cl| {
+                if (cl != inp_len) {
+                    return sema.fail(block, inp_src, "non-matching lengths in array-producing 'for': expected {d}, found {d}", .{ cl, inp_len });
+                }
+            } else {
+                common_len = inp_len;
+            }
+            ri.* = .{
+                .is_range = false,
+                .is_discard = is_discard,
+                .is_affine_elem = is_affine and !is_discard,
+                .start_val = 0,
+                .arr_ref = arr_ref,
+                .elem_ty = elem_ty,
+                .cap_inst = inp.cap_inst,
+                .src = inp_src,
+            };
+        }
+    }
+
+    const n = common_len orelse return sema.fail(block, src, "unbounded array-producing 'for'", .{});
+    if (target_array_ty) |tat| {
+        const target_len: usize = @intCast(tat.unwrapGigQual(zcu).arrayLen(zcu));
+        if (target_len != n) {
+            return sema.fail(block, src, "array-producing 'for' has length {d}, expected {d} for type '{f}'", .{ n, target_len, tat.fmt(zcu) });
+        }
+    }
+
+    // Zero-length case: determine element type and return `[0]E{}`.
+    if (n == 0) {
+        const elem_ty: Type = if (target_array_ty) |tat|
+            tat.unwrapGigQual(zcu).childType(zcu)
+        else blk: {
+            var typeof_blk = block.makeSubBlock();
+            typeof_blk.is_typeof = true;
+            typeof_blk.comptime_reason = .{ .reason = .{ .src = src, .r = .{ .simple = .type } } };
+            defer typeof_blk.instructions.deinit(gpa);
+            for (resolved_inputs) |ri| {
+                if (ri.is_discard) continue;
+                const dummy = if (ri.is_range)
+                    try pt.intRef(.usize, ri.start_val)
+                else
+                    Air.internedToRef((try pt.undefValue(ri.elem_ty)).toIntern());
+                try sema.inst_map.put(gpa, ri.cap_inst, dummy);
+            }
+            defer for (resolved_inputs) |ri| {
+                if (!ri.is_discard) _ = sema.inst_map.remove(ri.cap_inst);
+            };
+            const probe_res = try sema.gigResolveBodyInSubBlock(&typeof_blk, src, body, data.body_break_target);
+            break :blk sema.typeOf(probe_res);
+        };
+        if (elem_ty.zigTypeTag(zcu) == .void) {
+            return sema.fail(block, src, "body of array-producing 'for' cannot have type 'void'", .{});
+        }
+        const empty_ty = try pt.arrayType(.{
+            .len = 0,
+            .sentinel = if (target_array_ty) |tat| (if (tat.unwrapGigQual(zcu).sentinel(zcu)) |s| s.toIntern() else .none) else .none,
+            .child = elem_ty.toIntern(),
+        });
+        return Air.internedToRef((try pt.aggregateValue(empty_ty, &.{})).toIntern());
+    }
+
+    const unroll_limit: usize = 256;
+    const stage2a_threshold: usize = 64;
+
+    // Stage 2a: emit a runtime loop when N > stage2a_threshold, !comptime, no affine inputs, and element type is plain data (A7).
+    if (!block.isComptime() and !block.is_typeof and n > stage2a_threshold and !any_affine_input) stage2a: {
+        const idx_ptr_ty = try pt.singleMutPtrType(.usize);
+        const idx_ptr = try block.addTy(.alloc, idx_ptr_ty);
+        _ = try block.addBinOp(.store, idx_ptr, .zero_usize);
+
+        const exit_block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
+        const loop_inst: Air.Inst.Index = @fromBackingInt(@intCast(@backingInt(exit_block_inst) + 1));
+        try sema.air_instructions.ensureUnusedCapacity(gpa, 2);
+        sema.air_instructions.appendAssumeCapacity(.{ .tag = .block, .data = undefined });
+        sema.air_instructions.appendAssumeCapacity(.{ .tag = .loop, .data = .{ .ty_pl = .{ .ty = .noreturn, .payload = undefined } } });
+
+        var loop_body = block.makeSubBlock();
+        loop_body.runtime_cond = null;
+        loop_body.runtime_loop = src;
+        loop_body.runtime_index.increment();
+        defer loop_body.instructions.deinit(gpa);
+
+        const cur_idx = try loop_body.addTyOp(.load, .usize, idx_ptr);
+        const n_ref = try pt.intRef(.usize, n);
+        const cond = try loop_body.addBinOp(.cmp_lt, cur_idx, n_ref);
+
+        var then_blk = loop_body.makeSubBlock();
+        defer then_blk.instructions.deinit(gpa);
+        var else_blk = loop_body.makeSubBlock();
+        defer else_blk.instructions.deinit(gpa);
+
+        // Bind runtime captures for index `cur_idx`.
+        for (resolved_inputs) |ri| {
+            if (ri.is_discard) continue;
+            const cap_ref: Air.Inst.Ref = if (ri.is_range) blk: {
+                if (ri.start_val == 0) break :blk cur_idx;
+                const start_ref = try pt.intRef(.usize, ri.start_val);
+                break :blk try then_blk.addBinOp(.add, cur_idx, start_ref);
+            } else try sema.elemVal(&then_blk, ri.src, ri.arr_ref, cur_idx, src, false);
+            try sema.inst_map.put(gpa, ri.cap_inst, cap_ref);
+        }
+        defer for (resolved_inputs) |ri| {
+            if (!ri.is_discard) _ = sema.inst_map.remove(ri.cap_inst);
+        };
+
+        const elem_res = try sema.gigResolveBodyInSubBlock(&then_blk, src, body, data.body_break_target);
+        if (elem_res == .unreachable_value) {
+            return sema.fail(block, src, "body of array-producing 'for' cannot unconditionally diverge", .{});
+        }
+        const elem_ty: Type = if (target_array_ty) |tat|
+            tat.unwrapGigQual(zcu).childType(zcu)
+        else
+            sema.typeOf(elem_res);
+        if (elem_ty.zigTypeTag(zcu) == .void) {
+            return sema.fail(block, src, "body of array-producing 'for' cannot have type 'void'", .{});
+        }
+
+        const is_plain = !elem_ty.isAffine(zcu) and !elem_ty.containsBorrow(zcu) and !elem_ty.containsTaskHandle(zcu);
+        if (!is_plain) {
+            if (n > unroll_limit) {
+                return sema.fail(
+                    block,
+                    src,
+                    "array-producing 'for' with non-plain element type '{f}' exceeds the unrolling limit of {d} (length is {d})",
+                    .{ elem_ty.fmt(zcu), unroll_limit, n },
+                );
+            }
+            // Fall back to Stage 1 unrolled form (note: discard unused idx_ptr/loop placeholders; idx_ptr is dead).
+            _ = block.instructions.pop(); // store
+            _ = block.instructions.pop(); // alloc
+            break :stage2a;
+        }
+
+        const coerced_elem = try sema.coerce(&then_blk, elem_ty, elem_res, src);
+        const res_sentinel: InternPool.Index = if (target_array_ty) |tat|
+            if (tat.unwrapGigQual(zcu).sentinel(zcu)) |s| s.toIntern() else .none
+        else
+            .none;
+        const arr_ty = try pt.arrayType(.{
+            .len = n,
+            .sentinel = res_sentinel,
+            .child = elem_ty.toIntern(),
+        });
+        const arr_ptr_ty = try pt.singleMutPtrType(arr_ty);
+        const elem_ptr_ty = try pt.singleMutPtrType(elem_ty);
+        const out_ptr = try block.addTy(.alloc, arr_ptr_ty);
+        const elem_ptr = try then_blk.addPtrElemPtr(out_ptr, cur_idx, elem_ptr_ty);
+        _ = try then_blk.addBinOp(.store, elem_ptr, coerced_elem);
+        if (res_sentinel != .none) {
+            // Write sentinel once after the loop below.
+        }
+        const next_idx = try then_blk.addBinOp(.add, cur_idx, .one_usize);
+        _ = try then_blk.addBinOp(.store, idx_ptr, next_idx);
+        _ = try then_blk.addInst(.{ .tag = .repeat, .data = .{ .repeat = .{ .loop_inst = loop_inst } } });
+
+        _ = try else_blk.addBr(exit_block_inst, .void_value);
+
+        try sema.air_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.CondBr).@"struct".field_names.len +
+            then_blk.instructions.items.len + else_blk.instructions.items.len);
+        const cond_br_payload = sema.addExtraAssumeCapacity(Air.CondBr{
+            .then_body_len = @intCast(then_blk.instructions.items.len),
+            .else_body_len = @intCast(else_blk.instructions.items.len),
+            .branch_hints = .{ .true = .likely, .false = .unlikely, .then_cov = .none, .else_cov = .none },
+        });
+        sema.air_extra.appendSliceAssumeCapacity(@ptrCast(then_blk.instructions.items));
+        sema.air_extra.appendSliceAssumeCapacity(@ptrCast(else_blk.instructions.items));
+        _ = try loop_body.addInst(.{ .tag = .cond_br, .data = .{ .pl_op = .{ .operand = cond, .payload = cond_br_payload } } });
+
+        try sema.air_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.Block).@"struct".field_names.len + loop_body.instructions.items.len);
+        sema.air_instructions.items(.data)[@backingInt(loop_inst)].ty_pl.payload = sema.addExtraAssumeCapacity(Air.Block{
+            .body_len = @intCast(loop_body.instructions.items.len),
+        });
+        sema.air_extra.appendSliceAssumeCapacity(@ptrCast(loop_body.instructions.items));
+
+        try sema.air_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.Block).@"struct".field_names.len + 1);
+        const exit_payload = sema.addExtraAssumeCapacity(Air.Block{ .body_len = 1 });
+        sema.air_extra.appendAssumeCapacity(@backingInt(loop_inst));
+        sema.air_instructions.set(@backingInt(exit_block_inst), .{
+            .tag = .block,
+            .data = .{ .ty_pl = .{ .ty = .void, .payload = exit_payload } },
+        });
+        try block.instructions.append(gpa, exit_block_inst);
+
+        if (res_sentinel != .none) {
+            const sent_ptr = try block.addPtrElemPtr(out_ptr, n_ref, elem_ptr_ty);
+            _ = try block.addBinOp(.store, sent_ptr, Air.internedToRef(res_sentinel));
+        }
+        return block.addTyOp(.load, arr_ty, out_ptr);
+    }
+
+    if (!block.isComptime() and n > unroll_limit) {
+        return sema.fail(
+            block,
+            src,
+            "array-producing 'for' with length {d} exceeds the unrolling limit of {d}",
+            .{ n, unroll_limit },
+        );
+    }
+
+    // Stage 1: unrolled rewrite inside a lexical AIR block (enforces A3, A4, A6, A8).
+    const need_runtime_block = !block.isComptime() and !block.is_typeof;
+    var arr_block_inst: Air.Inst.Index = undefined;
+    var arr_body = block.makeSubBlock();
+    defer arr_body.instructions.deinit(gpa);
+    var emit_blk: *Block = block;
+    if (need_runtime_block) {
+        arr_block_inst = @fromBackingInt(@intCast(sema.air_instructions.len));
+        try sema.air_instructions.append(gpa, .{ .tag = .block, .data = undefined });
+        emit_blk = &arr_body;
+    }
+
+    // Pre-destructure any owned input arrays (A4) so unconsumed tail elements drop on early exit.
+    const pre_elems = try sema.arena.alloc(?[]Air.Inst.Ref, resolved_inputs.len);
+    for (resolved_inputs, pre_elems) |ri, *pe| {
+        if (ri.is_affine_elem) {
+            const arr = try sema.arena.alloc(Air.Inst.Ref, n);
+            for (0..n) |k| {
+                const idx_ref = try pt.intRef(.usize, k);
+                const extracted = try sema.elemVal(emit_blk, ri.src, ri.arr_ref, idx_ref, src, false);
+                if (extracted.toIndex()) |e_idx| {
+                    try sema.gig_destructure_elems.put(gpa, e_idx, @intCast(k));
+                }
+                arr[k] = extracted;
+            }
+            pe.* = arr;
+        } else {
+            pe.* = null;
+        }
+    }
+
+    const elem_refs = try sema.arena.alloc(Air.Inst.Ref, n);
+    var peer_types = try sema.arena.alloc(Type, n);
+    var peer_srcs = try sema.arena.alloc(?LazySrcLoc, n);
+    var produced: usize = 0;
+
+    for (0..n) |k| {
+        var unwind_list: std.ArrayListUnmanaged(Air.Inst.Ref) = .empty;
+        defer unwind_list.deinit(gpa);
+        // Unwind order (dropped in reverse): earlier produced elems first (dropped last -> k-1..0), then remaining input tail, then current iter owned captures.
+        for (0..k) |prev| try unwind_list.append(gpa, elem_refs[prev]);
+        for (pre_elems) |opt_pe| {
+            if (opt_pe) |pe| {
+                for (k + 1..n) |rem| try unwind_list.append(gpa, pe[rem]);
+            }
+        }
+        for (resolved_inputs, pre_elems) |ri, opt_pe| {
+            if (ri.is_discard) continue;
+            const cap_ref: Air.Inst.Ref = if (ri.is_range)
+                try pt.intRef(.usize, ri.start_val + k)
+            else if (opt_pe) |pe| blk: {
+                try unwind_list.append(gpa, pe[k]);
+                break :blk pe[k];
+            } else blk: {
+                const idx_ref = try pt.intRef(.usize, k);
+                break :blk try sema.elemVal(emit_blk, ri.src, ri.arr_ref, idx_ref, src, false);
+            };
+            try sema.inst_map.put(gpa, ri.cap_inst, cap_ref);
+        }
+        defer for (resolved_inputs) |ri| {
+            if (!ri.is_discard) _ = sema.inst_map.remove(ri.cap_inst);
+        };
+
+        const prev_unwind = sema.gig_active_unwind_drops.get(for_inst);
+        try sema.gig_active_unwind_drops.put(gpa, for_inst, unwind_list.items);
+        defer {
+            if (prev_unwind) |pu| {
+                sema.gig_active_unwind_drops.putAssumeCapacity(for_inst, pu);
+            } else {
+                _ = sema.gig_active_unwind_drops.remove(for_inst);
+            }
+        }
+
+        const elem_res = try sema.gigResolveBodyInSubBlock(emit_blk, src, body, data.body_break_target);
+        if (elem_res == .unreachable_value) {
+            break;
+        }
+        // Drop any un-moved owned capture from iteration `k`.
+        if (!emit_blk.isComptime() and !emit_blk.is_typeof and !emit_blk.unsafe_ctx) {
+            var ci = resolved_inputs.len;
+            while (ci > 0) {
+                ci -= 1;
+                if (pre_elems[ci]) |pe| {
+                    try sema.emitGigDropImpl(emit_blk, resolved_inputs[ci].src, pe[k], 0);
+                }
+            }
+        }
+        const ety = sema.typeOf(elem_res);
+        if (ety.zigTypeTag(zcu) == .void) {
+            return sema.fail(emit_blk, src, "body of array-producing 'for' cannot have type 'void'", .{});
+        }
+        elem_refs[k] = elem_res;
+        peer_types[k] = ety;
+        peer_srcs[k] = src;
+        produced += 1;
+    }
+
+    if (produced < n) {
+        if (need_runtime_block) {
+            try block.instructions.appendSlice(gpa, arr_body.instructions.items);
+        }
+        return .unreachable_value;
+    }
+
+    const res_elem_ty: Type = if (target_array_ty) |tat|
+        tat.unwrapGigQual(zcu).childType(zcu)
+    else
+        try sema.resolvePeerTypes(emit_blk, src, .{ .types = peer_types }, .{ .override = peer_srcs });
+
+    const res_sentinel: InternPool.Index = if (target_array_ty) |tat|
+        if (tat.unwrapGigQual(zcu).sentinel(zcu)) |s| s.toIntern() else .none
+    else
+        .none;
+
+    const base_res_array_ty = try pt.arrayType(.{
+        .len = n,
+        .sentinel = res_sentinel,
+        .child = res_elem_ty.toIntern(),
+    });
+
+    var all_comptime = true;
+    for (elem_refs) |*er| {
+        er.* = try sema.coerce(emit_blk, res_elem_ty, er.*, src);
+        if (sema.resolveValue(er.*) == null) all_comptime = false;
+    }
+
+    if (all_comptime and !base_res_array_ty.isAffine(zcu) and (!need_runtime_block or arr_body.instructions.items.len == 0)) {
+        const len_with_sent = n + @intFromBool(res_sentinel != .none);
+        const vals = try sema.arena.alloc(InternPool.Index, len_with_sent);
+        for (elem_refs, 0..) |er, idx| vals[idx] = sema.resolveValue(er).?.toIntern();
+        if (res_sentinel != .none) vals[n] = res_sentinel;
+        return Air.internedToRef((try pt.aggregateValue(base_res_array_ty, vals)).toIntern());
+    }
+
+    const agg = try emit_blk.addAggregateInit(base_res_array_ty, elem_refs);
+    if (!need_runtime_block) return agg;
+
+    _ = try arr_body.addBr(arr_block_inst, agg);
+    try sema.air_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.Block).@"struct".field_names.len + arr_body.instructions.items.len);
+    const blk_payload = sema.addExtraAssumeCapacity(Air.Block{ .body_len = @intCast(arr_body.instructions.items.len) });
+    sema.air_extra.appendSliceAssumeCapacity(@ptrCast(arr_body.instructions.items));
+    sema.air_instructions.set(@backingInt(arr_block_inst), .{
+        .tag = .block,
+        .data = .{ .ty_pl = .{ .ty = base_res_array_ty, .payload = blk_payload } },
+    });
+    try block.instructions.append(gpa, arr_block_inst);
+    try sema.recordGigInstSrc(arr_block_inst.toRef(), src);
+    return arr_block_inst.toRef();
+}
+
+fn extractFoldNextStates(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    states_count: usize,
+    target_tys: []const ?Type,
+    next_val: Air.Inst.Ref,
+    out_next: []Air.Inst.Ref,
+) CompileError!void {
+    const zcu = sema.pt.zcu;
+    if (states_count == 1) {
+        out_next[0] = if (target_tys[0]) |tty|
+            try sema.coerce(block, tty, next_val, src)
+        else
+            next_val;
+        return;
+    }
+    const nv_ty = sema.typeOf(next_val);
+    const base = nv_ty.unwrapGigQual(zcu);
+    if (base.zigTypeTag(zcu) != .@"struct" or !base.isTuple(zcu)) {
+        return sema.fail(block, src, "fold with {d} state variables requires body to yield a {d}-tuple, found '{f}'", .{ states_count, states_count, nv_ty.fmt(zcu) });
+    }
+    if (base.structFieldCount(zcu) != states_count) {
+        return sema.fail(block, src, "fold with {d} state variables requires body to yield a {d}-tuple, found tuple of length {d}", .{ states_count, states_count, base.structFieldCount(zcu) });
+    }
+    for (0..states_count) |j| {
+        const elem = try sema.tupleFieldValByIndex(block, next_val, @intCast(j), base);
+        out_next[j] = if (target_tys[j]) |tty|
+            try sema.coerce(block, tty, elem, src)
+        else
+            elem;
+    }
+}
+
+fn buildFoldFinalTuple(
+    sema: *Sema,
+    block: *Block,
+    cur_states: []const Air.Inst.Ref,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    if (cur_states.len == 1) return cur_states[0];
+    const f_types = try sema.arena.alloc(InternPool.Index, cur_states.len);
+    const f_vals = try sema.arena.alloc(InternPool.Index, cur_states.len);
+    var all_comptime = true;
+    for (cur_states, 0..) |st, j| {
+        const sty = sema.typeOf(st);
+        f_types[j] = sty.toIntern();
+        if (sema.resolveValue(st)) |v| {
+            try sema.ensureLayoutResolved(sty, LazySrcLoc.unneeded, .constant);
+            f_vals[j] = if (sty.comptimeOnly(zcu)) v.toIntern() else .none;
+        } else {
+            f_vals[j] = .none;
+            all_comptime = false;
+        }
+    }
+    const tup_ty: Type = .fromInterned(try ip.getTupleType(zcu.comp.gpa, zcu.comp.io, pt.tid, .{
+        .types = f_types,
+        .values = f_vals,
+    }));
+    if (all_comptime and !tup_ty.isAffine(zcu)) {
+        const vals = try sema.arena.alloc(InternPool.Index, cur_states.len);
+        for (cur_states, 0..) |st, j| vals[j] = sema.resolveValue(st).?.toIntern();
+        return Air.internedToRef((try pt.aggregateValue(tup_ty, vals)).toIntern());
+    }
+    return block.addAggregateInit(tup_ty, cur_states);
+}
+
+fn girGigForFold(
+    sema: *Sema,
+    block: *Block,
+    fold_inst: Gir.Inst.Index,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const gpa = sema.gpa;
+    const header = sema.code.extraData(Gir.Inst.GigForFold, extended.operand);
+    const data = header.data;
+    const src = block.nodeOffset(data.node);
+
+    const states = try sema.arena.alloc(Gir.Inst.GigForFoldState, data.states_len);
+    var extra_idx = header.end;
+    for (states) |*st| {
+        const next = sema.code.extraData(Gir.Inst.GigForFoldState, extra_idx);
+        st.* = next.data;
+        extra_idx = next.end;
+    }
+    const inputs = try sema.arena.alloc(Gir.Inst.GigForInput, data.inputs_len);
+    for (inputs) |*inp| {
+        const next = sema.code.extraData(Gir.Inst.GigForInput, extra_idx);
+        inp.* = next.data;
+        extra_idx = next.end;
+    }
+    const body = sema.code.bodySlice(extra_idx, data.body_len);
+    const else_body = if (data.has_else != 0)
+        sema.code.bodySlice(extra_idx + data.body_len, data.else_body_len)
+    else
+        &.{};
+
+    const m = states.len;
+    const init_vals = try sema.arena.alloc(Air.Inst.Ref, m);
+    const explicit_tys = try sema.arena.alloc(?Type, m);
+    const state_tys = try sema.arena.alloc(Type, m);
+
+    for (states, 0..) |st, j| {
+        const st_src = block.nodeOffset(st.node);
+        const st_name = sema.code.nullTerminatedString(st.name);
+        const raw_init = sema.resolveInst(st.init_val);
+        if (st.explicit_ty != .none) {
+            const ety = try sema.resolveType(block, st_src, st.explicit_ty);
+            explicit_tys[j] = ety;
+            init_vals[j] = try sema.coerce(block, ety, raw_init, st_src);
+            state_tys[j] = ety;
+        } else {
+            explicit_tys[j] = null;
+            init_vals[j] = raw_init;
+            state_tys[j] = sema.typeOf(raw_init);
+        }
+        // S1: state carries no origin (no borrow, no region handle, no task handle).
+        if (state_tys[j].containsBorrow(zcu) or state_tys[j].containsTaskHandle(zcu)) {
+            return sema.fail(
+                block,
+                st_src,
+                "fold state variable '{s}' of type '{f}' cannot carry a borrow, region handle, or task handle",
+                .{ st_name, state_tys[j].fmt(zcu) },
+            );
+        }
+    }
+
+    // Analyze inputs and compute loop length (comptime if all bounded inputs are comptime-known, else runtime).
+    const FoldInput = struct {
+        is_range: bool,
+        is_discard: bool,
+        is_ref_capture: bool,
+        is_moved_or_fresh: bool,
+        is_affine_elem: bool,
+        start_ref: Air.Inst.Ref,
+        arr_ref: Air.Inst.Ref,
+        cap_inst: Gir.Inst.Index,
+        src: LazySrcLoc,
+    };
+    const fold_inputs = try sema.arena.alloc(FoldInput, inputs.len);
+
+    var comptime_len: ?usize = null;
+    var runtime_len_ref: Air.Inst.Ref = .none;
+    var any_runtime_len = false;
+    const len_str = try ip.getOrPutString(zcu.comp.gpa, zcu.comp.io, pt.tid, "len", .no_embedded_nulls);
+
+    for (inputs, fold_inputs) |inp, *fi| {
+        const inp_src = block.nodeOffset(inp.node);
+        const is_range = (inp.flags & Gir.Inst.GigForInput.flag_range) != 0;
+        const is_discard = (inp.flags & Gir.Inst.GigForInput.flag_discard) != 0;
+        const is_ref_capture = (inp.flags & Gir.Inst.GigForInput.flag_ref_capture) != 0;
+        const is_moved_or_fresh = (inp.flags & Gir.Inst.GigForInput.flag_moved_or_fresh) != 0;
+
+        if (is_range) {
+            const start_ref = try sema.coerce(block, .usize, sema.resolveInst(inp.a), inp_src);
+            if (inp.b != .none) {
+                const end_ref = try sema.coerce(block, .usize, sema.resolveInst(inp.b), inp_src);
+                const arg_len = if (try sema.resolveDefinedValue(block, inp_src, start_ref)) |sv| blk: {
+                    if (try sema.valuesEqual(sv, .zero_usize, .usize)) break :blk end_ref;
+                    break :blk try sema.analyzeArithmetic(block, .sub, end_ref, start_ref, inp_src, inp_src, inp_src, true);
+                } else try sema.analyzeArithmetic(block, .sub, end_ref, start_ref, inp_src, inp_src, inp_src, true);
+                const arg_len_usize = try sema.coerce(block, .usize, arg_len, inp_src);
+                if (try sema.resolveDefinedValue(block, inp_src, arg_len_usize)) |lv| {
+                    const lu = try sema.usizeCast(block, inp_src, lv.toUnsignedInt(zcu));
+                    if (comptime_len) |cl| {
+                        if (cl != lu) return sema.fail(block, inp_src, "non-matching for loop lengths: expected {d}, found {d}", .{ cl, lu });
+                    } else comptime_len = lu;
+                    if (runtime_len_ref == .none) runtime_len_ref = arg_len_usize;
+                } else {
+                    any_runtime_len = true;
+                    if (runtime_len_ref == .none) {
+                        runtime_len_ref = arg_len_usize;
+                    } else if (block.wantSafety()) {
+                        const eq = try block.addBinOp(.cmp_eq, runtime_len_ref, arg_len_usize);
+                        try sema.addSafetyCheck(block, inp_src, eq, .for_len_mismatch);
+                    }
+                }
+            }
+            fi.* = .{
+                .is_range = true,
+                .is_discard = is_discard,
+                .is_ref_capture = false,
+                .is_moved_or_fresh = false,
+                .is_affine_elem = false,
+                .start_ref = start_ref,
+                .arr_ref = .none,
+                .cap_inst = inp.cap_inst,
+                .src = inp_src,
+            };
+        } else {
+            const arr_ref = sema.resolveInst(inp.a);
+            const arr_ty = sema.typeOf(arr_ref);
+            if (!arr_ty.isIndexable(zcu)) {
+                return sema.fail(block, inp_src, "type '{f}' is not indexable and not a range", .{arr_ty.fmt(zcu)});
+            }
+            if (arr_ty.indexableHasLen(zcu)) {
+                const arg_len = try sema.coerce(block, .usize, try sema.fieldVal(block, inp_src, arr_ref, len_str, inp_src), inp_src);
+                if (try sema.resolveDefinedValue(block, inp_src, arg_len)) |lv| {
+                    const lu = try sema.usizeCast(block, inp_src, lv.toUnsignedInt(zcu));
+                    if (comptime_len) |cl| {
+                        if (cl != lu) return sema.fail(block, inp_src, "non-matching for loop lengths: expected {d}, found {d}", .{ cl, lu });
+                    } else comptime_len = lu;
+                    if (runtime_len_ref == .none) runtime_len_ref = arg_len;
+                } else {
+                    any_runtime_len = true;
+                    if (runtime_len_ref == .none) {
+                        runtime_len_ref = arg_len;
+                    } else if (block.wantSafety()) {
+                        const eq = try block.addBinOp(.cmp_eq, runtime_len_ref, arg_len);
+                        try sema.addSafetyCheck(block, inp_src, eq, .for_len_mismatch);
+                    }
+                }
+            }
+            const elem_ty = arr_ty.indexableElem(zcu);
+            const is_affine = elem_ty.isAffine(zcu) and !is_discard and !is_ref_capture;
+            fi.* = .{
+                .is_range = false,
+                .is_discard = is_discard,
+                .is_ref_capture = is_ref_capture,
+                .is_moved_or_fresh = is_moved_or_fresh,
+                .is_affine_elem = is_affine,
+                .start_ref = .none,
+                .arr_ref = arr_ref,
+                .cap_inst = inp.cap_inst,
+                .src = inp_src,
+            };
+        }
+    }
+
+    if (comptime_len == null and runtime_len_ref == .none) {
+        return sema.fail(block, src, "unbounded for loop", .{});
+    }
+    if (comptime_len != null and any_runtime_len and block.wantSafety()) {
+        const cl_ref = try pt.intRef(.usize, comptime_len.?);
+        const eq = try block.addBinOp(.cmp_eq, runtime_len_ref, cl_ref);
+        try sema.addSafetyCheck(block, src, eq, .for_len_mismatch);
+    }
+
+    const fold_unroll_limit: usize = 64;
+    const use_stage1_unroll = (comptime_len != null and !any_runtime_len) and (block.isComptime() or comptime_len.? <= fold_unroll_limit);
+
+    if (use_stage1_unroll) {
+        const n = comptime_len.?;
+
+        if (block.isComptime()) {
+            const cur_states = try sema.arena.alloc(Air.Inst.Ref, m);
+            @memcpy(cur_states, init_vals);
+            for (0..n) |k| {
+                for (states, cur_states) |st, cs| try sema.inst_map.put(gpa, st.state_inst, cs);
+                defer for (states) |st| {
+                    _ = sema.inst_map.remove(st.state_inst);
+                };
+                for (fold_inputs) |fi| {
+                    if (fi.is_discard) continue;
+                    const idx_ref = try pt.intRef(.usize, k);
+                    const cap_ref: Air.Inst.Ref = if (fi.is_range)
+                        try sema.analyzeArithmetic(block, .add, fi.start_ref, idx_ref, fi.src, fi.src, fi.src, true)
+                    else if (fi.is_ref_capture)
+                        try sema.elemPtr(block, fi.src, fi.arr_ref, idx_ref, fi.src, false, false)
+                    else
+                        try sema.elemVal(block, fi.src, fi.arr_ref, idx_ref, src, false);
+                    try sema.inst_map.put(gpa, fi.cap_inst, cap_ref);
+                }
+                defer for (fold_inputs) |fi| {
+                    if (!fi.is_discard) _ = sema.inst_map.remove(fi.cap_inst);
+                };
+
+                const next_val = sema.gigResolveBodyInSubBlock(block, src, body, data.body_break_target) catch |err| switch (err) {
+                    error.ComptimeBreak => {
+                        const br_inst = sema.comptime_break_inst;
+                        const br_data = sema.code.instructions.items(.data)[@backingInt(br_inst)].@"break";
+                        const br_extra = sema.code.extraData(Gir.Inst.Break, br_data.payload_index).data;
+                        if (br_extra.block_inst == fold_inst) {
+                            return sema.resolveInst(br_data.operand);
+                        }
+                        return error.ComptimeBreak;
+                    },
+                    else => |e| return e,
+                };
+                const next_states = try sema.arena.alloc(Air.Inst.Ref, m);
+                try sema.extractFoldNextStates(block, src, m, explicit_tys, next_val, next_states);
+                @memcpy(cur_states, next_states);
+            }
+            if (data.has_else != 0) {
+                for (states, cur_states) |st, cs| try sema.inst_map.put(gpa, st.state_inst, cs);
+                defer for (states) |st| {
+                    _ = sema.inst_map.remove(st.state_inst);
+                };
+                return sema.gigResolveBodyInSubBlock(block, src, else_body, data.else_break_target);
+            }
+            return sema.buildFoldFinalTuple(block, cur_states);
+        }
+
+        // Runtime Stage 1 unrolled inside an AIR `.block` `fold_block` (so `break v` merges cleanly).
+        const fold_block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
+        try sema.air_instructions.append(gpa, .{ .tag = .block, .data = undefined });
+        var fold_label: Block.Label = .{
+            .gir_block = fold_inst,
+            .merges = .{
+                .src_locs = .empty,
+                .results = .empty,
+                .br_list = .empty,
+                .block_inst = fold_block_inst,
+            },
+        };
+        var fold_blk = block.makeSubBlock();
+        fold_blk.label = &fold_label;
+        defer fold_blk.instructions.deinit(gpa);
+        defer fold_label.merges.deinit(gpa);
+
+        // Pre-destructure owned array inputs (A4) if any.
+        const pre_elems = try sema.arena.alloc(?[]Air.Inst.Ref, fold_inputs.len);
+        for (fold_inputs, pre_elems) |fi, *pe| {
+            if (fi.is_affine_elem and fi.is_moved_or_fresh and sema.typeOf(fi.arr_ref).unwrapGigQual(zcu).zigTypeTag(zcu) == .array) {
+                const arr = try sema.arena.alloc(Air.Inst.Ref, n);
+                for (0..n) |k| {
+                    const idx_ref = try pt.intRef(.usize, k);
+                    const extracted = try sema.elemVal(&fold_blk, fi.src, fi.arr_ref, idx_ref, src, false);
+                    if (extracted.toIndex()) |e_idx| try sema.gig_destructure_elems.put(gpa, e_idx, @intCast(k));
+                    arr[k] = extracted;
+                }
+                pe.* = arr;
+            } else {
+                pe.* = null;
+            }
+        }
+
+        const cur_states = try sema.arena.alloc(Air.Inst.Ref, m);
+        @memcpy(cur_states, init_vals);
+        var diverged = false;
+
+        for (0..n) |k| {
+            var unwind_list: std.ArrayListUnmanaged(Air.Inst.Ref) = .empty;
+            defer unwind_list.deinit(gpa);
+            for (pre_elems) |opt_pe| {
+                if (opt_pe) |pe| {
+                    for (k + 1..n) |rem| try unwind_list.append(gpa, pe[rem]);
+                }
+            }
+            for (cur_states) |cs| try unwind_list.append(gpa, cs);
+
+            for (states, cur_states) |st, cs| try sema.inst_map.put(gpa, st.state_inst, cs);
+            defer for (states) |st| {
+                _ = sema.inst_map.remove(st.state_inst);
+            };
+
+            for (fold_inputs, pre_elems) |fi, opt_pe| {
+                if (fi.is_discard) continue;
+                const idx_ref = try pt.intRef(.usize, k);
+                const cap_ref: Air.Inst.Ref = if (fi.is_range)
+                    try sema.analyzeArithmetic(&fold_blk, .add, fi.start_ref, idx_ref, fi.src, fi.src, fi.src, true)
+                else if (fi.is_ref_capture)
+                    try sema.elemPtr(&fold_blk, fi.src, fi.arr_ref, idx_ref, fi.src, false, false)
+                else if (opt_pe) |pe| blk: {
+                    try unwind_list.append(gpa, pe[k]);
+                    break :blk pe[k];
+                } else try sema.elemVal(&fold_blk, fi.src, fi.arr_ref, idx_ref, src, false);
+                try sema.inst_map.put(gpa, fi.cap_inst, cap_ref);
+            }
+            defer for (fold_inputs) |fi| {
+                if (!fi.is_discard) _ = sema.inst_map.remove(fi.cap_inst);
+            };
+
+            const prev_unwind = sema.gig_active_unwind_drops.get(fold_inst);
+            try sema.gig_active_unwind_drops.put(gpa, fold_inst, unwind_list.items);
+            defer {
+                if (prev_unwind) |pu| {
+                    sema.gig_active_unwind_drops.putAssumeCapacity(fold_inst, pu);
+                } else {
+                    _ = sema.gig_active_unwind_drops.remove(fold_inst);
+                }
+            }
+
+            const next_val = try sema.gigResolveBodyInSubBlock(&fold_blk, src, body, data.body_break_target);
+            if (next_val == .unreachable_value) {
+                diverged = true;
+                break;
+            }
+            // Drop any un-moved owned capture and state bindings from iteration `k` (S5/S6).
+            if (!fold_blk.unsafe_ctx) {
+                var ci = fold_inputs.len;
+                while (ci > 0) {
+                    ci -= 1;
+                    if (pre_elems[ci]) |pe| try sema.emitGigDropImpl(&fold_blk, fold_inputs[ci].src, pe[k], 0);
+                }
+                var sj = m;
+                while (sj > 0) {
+                    sj -= 1;
+                    try sema.emitGigDropImpl(&fold_blk, src, cur_states[sj], 0);
+                }
+            }
+            const next_states = try sema.arena.alloc(Air.Inst.Ref, m);
+            try sema.extractFoldNextStates(&fold_blk, src, m, explicit_tys, next_val, next_states);
+            for (next_states, 0..) |ns, j| {
+                const nsty = sema.typeOf(ns);
+                if (nsty.containsBorrow(zcu) or nsty.containsTaskHandle(zcu)) {
+                    const st_name = sema.code.nullTerminatedString(states[j].name);
+                    return sema.fail(&fold_blk, src, "fold state variable '{s}' of type '{f}' cannot carry a borrow, region handle, or task handle", .{ st_name, nsty.fmt(zcu) });
+                }
+            }
+            @memcpy(cur_states, next_states);
+        }
+
+        if (!diverged) {
+            const final_res: Air.Inst.Ref = if (data.has_else != 0) blk: {
+                for (states, cur_states) |st, cs| try sema.inst_map.put(gpa, st.state_inst, cs);
+                defer for (states) |st| {
+                    _ = sema.inst_map.remove(st.state_inst);
+                };
+                const prev_unwind = sema.gig_active_unwind_drops.get(fold_inst);
+                try sema.gig_active_unwind_drops.put(gpa, fold_inst, cur_states);
+                defer {
+                    if (prev_unwind) |pu| {
+                        sema.gig_active_unwind_drops.putAssumeCapacity(fold_inst, pu);
+                    } else {
+                        _ = sema.gig_active_unwind_drops.remove(fold_inst);
+                    }
+                }
+                const er = try sema.gigResolveBodyInSubBlock(&fold_blk, src, else_body, data.else_break_target);
+                if (er == .unreachable_value) {
+                    diverged = true;
+                    break :blk .unreachable_value;
+                }
+                if (!fold_blk.unsafe_ctx) {
+                    var sj = m;
+                    while (sj > 0) {
+                        sj -= 1;
+                        try sema.emitGigDropImpl(&fold_blk, src, cur_states[sj], 0);
+                    }
+                }
+                break :blk er;
+            } else try sema.buildFoldFinalTuple(&fold_blk, cur_states);
+
+            if (!diverged) {
+                const br_ref = try fold_blk.addBr(fold_block_inst, final_res);
+                try fold_label.merges.results.append(gpa, final_res);
+                try fold_label.merges.br_list.append(gpa, br_ref.toIndex().?);
+                try fold_label.merges.src_locs.append(gpa, src);
+            }
+        }
+        return sema.resolveAnalyzedBlock(block, src, &fold_blk, &fold_label.merges, true);
+    }
+
+    // Stage 2a (plain state) & Stage 2b (owned state): runtime loop with hidden state slots.
+    if (block.isComptime()) {
+        return sema.fail(block, src, "fold loop length must be comptime-known at comptime", .{});
+    }
+    const slot_target_tys = try sema.arena.alloc(?Type, m);
+    for (states, 0..) |st, j| {
+        const st_src = block.nodeOffset(st.node);
+        const st_name = sema.code.nullTerminatedString(st.name);
+        try sema.ensureLayoutResolved(state_tys[j], st_src, .constant);
+        if (state_tys[j].comptimeOnly(zcu)) {
+            return sema.fail(
+                block,
+                st_src,
+                "fold state variable '{s}' has comptime-only initial type '{f}' in a runtime loop; specify an explicit type annotation",
+                .{ st_name, state_tys[j].fmt(zcu) },
+            );
+        }
+        slot_target_tys[j] = state_tys[j];
+    }
+
+    // Allocate and initialize state slots (L1: initialized at loop entry) and loop index.
+    const slots = try sema.arena.alloc(Air.Inst.Ref, m);
+    for (0..m) |j| {
+        const slot_ptr_ty = try pt.singleMutPtrType(state_tys[j]);
+        const slot = try block.addTy(.alloc, slot_ptr_ty);
+        _ = try block.addBinOp(.store, slot, init_vals[j]);
+        slots[j] = slot;
+    }
+    const idx_ptr_ty = try pt.singleMutPtrType(.usize);
+    const idx_ptr = try block.addTy(.alloc, idx_ptr_ty);
+    _ = try block.addBinOp(.store, idx_ptr, .zero_usize);
+
+    const fold_block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
+    const loop_inst: Air.Inst.Index = @fromBackingInt(@intCast(@backingInt(fold_block_inst) + 1));
+    try sema.air_instructions.ensureUnusedCapacity(gpa, 2);
+    sema.air_instructions.appendAssumeCapacity(.{ .tag = .block, .data = undefined });
+    sema.air_instructions.appendAssumeCapacity(.{ .tag = .loop, .data = .{ .ty_pl = .{ .ty = .noreturn, .payload = undefined } } });
+
+    var fold_label: Block.Label = .{
+        .gir_block = fold_inst,
+        .merges = .{
+            .src_locs = .empty,
+            .results = .empty,
+            .br_list = .empty,
+            .block_inst = fold_block_inst,
+        },
+    };
+    var fold_blk = block.makeSubBlock();
+    fold_blk.label = &fold_label;
+    fold_blk.runtime_cond = null;
+    fold_blk.runtime_loop = src;
+    fold_blk.runtime_index.increment();
+    defer fold_blk.instructions.deinit(gpa);
+    defer fold_label.merges.deinit(gpa);
+
+    var loop_body = fold_blk.makeSubBlock();
+    defer loop_body.instructions.deinit(gpa);
+
+    const cur_idx = try loop_body.addTyOp(.load, .usize, idx_ptr);
+    const len_ref: Air.Inst.Ref = if (comptime_len) |cl| try pt.intRef(.usize, cl) else runtime_len_ref;
+    const cond = try loop_body.addBinOp(.cmp_lt, cur_idx, len_ref);
+
+    var then_blk = loop_body.makeSubBlock();
+    defer then_blk.instructions.deinit(gpa);
+    var else_blk = loop_body.makeSubBlock();
+    defer else_blk.instructions.deinit(gpa);
+
+    // Loop iteration (`then_blk`): move every slot into an immutable binding (L1/L3).
+    {
+        const iter_states = try sema.arena.alloc(Air.Inst.Ref, m);
+        for (0..m) |j| {
+            const ld = try then_blk.addTyOp(.load, state_tys[j], slots[j]);
+            if (state_tys[j].isAffine(zcu)) {
+                try sema.gig_fold_slot_loads.put(gpa, ld.toIndex().?, {});
+            }
+            iter_states[j] = ld;
+            try sema.inst_map.put(gpa, states[j].state_inst, ld);
+        }
+        defer for (states) |st| {
+            _ = sema.inst_map.remove(st.state_inst);
+        };
+
+        for (fold_inputs) |fi| {
+            if (fi.is_discard) continue;
+            const cap_ref: Air.Inst.Ref = if (fi.is_range)
+                try sema.analyzeArithmetic(&then_blk, .add, fi.start_ref, cur_idx, fi.src, fi.src, fi.src, true)
+            else if (fi.is_ref_capture)
+                try sema.elemPtr(&then_blk, fi.src, fi.arr_ref, cur_idx, fi.src, false, false)
+            else
+                try sema.elemVal(&then_blk, fi.src, fi.arr_ref, cur_idx, src, false);
+            try sema.inst_map.put(gpa, fi.cap_inst, cap_ref);
+        }
+        defer for (fold_inputs) |fi| {
+            if (!fi.is_discard) _ = sema.inst_map.remove(fi.cap_inst);
+        };
+
+        const prev_unwind = sema.gig_active_unwind_drops.get(fold_inst);
+        try sema.gig_active_unwind_drops.put(gpa, fold_inst, iter_states);
+        defer {
+            if (prev_unwind) |pu| {
+                sema.gig_active_unwind_drops.putAssumeCapacity(fold_inst, pu);
+            } else {
+                _ = sema.gig_active_unwind_drops.remove(fold_inst);
+            }
+        }
+
+        const next_val = try sema.gigResolveBodyInSubBlock(&then_blk, src, body, data.body_break_target);
+        if (next_val != .unreachable_value) {
+            // Drop any un-moved owned iteration state bindings BEFORE storing next states (S5/L2/L3).
+            if (!then_blk.unsafe_ctx) {
+                var sj = m;
+                while (sj > 0) {
+                    sj -= 1;
+                    try sema.emitGigDropImpl(&then_blk, src, iter_states[sj], 0);
+                }
+            }
+            const next_states = try sema.arena.alloc(Air.Inst.Ref, m);
+            try sema.extractFoldNextStates(&then_blk, src, m, slot_target_tys, next_val, next_states);
+            for (0..m) |j| {
+                const st_ref = try then_blk.addBinOp(.store, slots[j], next_states[j]);
+                if (state_tys[j].isAffine(zcu)) {
+                    try sema.gig_fold_slot_stores.put(gpa, st_ref.toIndex().?, {});
+                }
+            }
+            const next_idx = try then_blk.addBinOp(.add, cur_idx, .one_usize);
+            _ = try then_blk.addBinOp(.store, idx_ptr, next_idx);
+            _ = try then_blk.addInst(.{ .tag = .repeat, .data = .{ .repeat = .{ .loop_inst = loop_inst } } });
+        }
+    }
+
+    // Normal loop completion (`else_blk`): move slots into final bindings (L1/L3).
+    {
+        const final_states = try sema.arena.alloc(Air.Inst.Ref, m);
+        for (0..m) |j| {
+            const ld = try else_blk.addTyOp(.load, state_tys[j], slots[j]);
+            if (state_tys[j].isAffine(zcu)) {
+                try sema.gig_fold_slot_loads.put(gpa, ld.toIndex().?, {});
+            }
+            final_states[j] = ld;
+        }
+        const final_res: Air.Inst.Ref = if (data.has_else != 0) blk: {
+            for (states, final_states) |st, fs| try sema.inst_map.put(gpa, st.state_inst, fs);
+            defer for (states) |st| {
+                _ = sema.inst_map.remove(st.state_inst);
+            };
+            const prev_unwind = sema.gig_active_unwind_drops.get(fold_inst);
+            try sema.gig_active_unwind_drops.put(gpa, fold_inst, final_states);
+            defer {
+                if (prev_unwind) |pu| {
+                    sema.gig_active_unwind_drops.putAssumeCapacity(fold_inst, pu);
+                } else {
+                    _ = sema.gig_active_unwind_drops.remove(fold_inst);
+                }
+            }
+            const er = try sema.gigResolveBodyInSubBlock(&else_blk, src, else_body, data.else_break_target);
+            if (er == .unreachable_value) break :blk .unreachable_value;
+            if (!else_blk.unsafe_ctx) {
+                var sj = m;
+                while (sj > 0) {
+                    sj -= 1;
+                    try sema.emitGigDropImpl(&else_blk, src, final_states[sj], 0);
+                }
+            }
+            break :blk er;
+        } else try sema.buildFoldFinalTuple(&else_blk, final_states);
+
+        if (final_res != .unreachable_value) {
+            const br_ref = try else_blk.addBr(fold_block_inst, final_res);
+            try fold_label.merges.results.append(gpa, final_res);
+            try fold_label.merges.br_list.append(gpa, br_ref.toIndex().?);
+            try fold_label.merges.src_locs.append(gpa, src);
+        }
+    }
+
+    try sema.air_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.CondBr).@"struct".field_names.len +
+        then_blk.instructions.items.len + else_blk.instructions.items.len);
+    const cond_br_payload = sema.addExtraAssumeCapacity(Air.CondBr{
+        .then_body_len = @intCast(then_blk.instructions.items.len),
+        .else_body_len = @intCast(else_blk.instructions.items.len),
+        .branch_hints = .{ .true = .likely, .false = .unlikely, .then_cov = .none, .else_cov = .none },
+    });
+    sema.air_extra.appendSliceAssumeCapacity(@ptrCast(then_blk.instructions.items));
+    sema.air_extra.appendSliceAssumeCapacity(@ptrCast(else_blk.instructions.items));
+    _ = try loop_body.addInst(.{ .tag = .cond_br, .data = .{ .pl_op = .{ .operand = cond, .payload = cond_br_payload } } });
+
+    try sema.air_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.Block).@"struct".field_names.len + loop_body.instructions.items.len);
+    sema.air_instructions.items(.data)[@backingInt(loop_inst)].ty_pl.payload = sema.addExtraAssumeCapacity(Air.Block{
+        .body_len = @intCast(loop_body.instructions.items.len),
+    });
+    sema.air_extra.appendSliceAssumeCapacity(@ptrCast(loop_body.instructions.items));
+    try fold_blk.instructions.append(gpa, loop_inst);
+
+    return sema.resolveAnalyzedBlock(block, src, &fold_blk, &fold_label.merges, true);
+}
+
 fn girGigFreeze(
     sema: *Sema,
     block: *Block,
@@ -36970,15 +38635,7 @@ fn gigTypeIsMustConsume(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type, d
     const base = ty.unwrapGigQual(zcu);
     switch (base.zigTypeTag(zcu)) {
         .@"struct", .@"union", .@"enum", .@"opaque" => {
-            if (base.zigTypeTag(zcu) != .@"opaque") try sema.ensureLayoutResolved(base, src, .init);
-            const marker = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "must_consume", .no_embedded_nulls);
-            if (base.getNamespace(zcu).unwrap()) |ns| {
-                if (try sema.namespaceLookupVal(block, src, ns, marker)) |ref| {
-                    if (sema.resolveValue(ref)) |v| {
-                        if (v.typeOf(zcu).zigTypeTag(zcu) == .bool and v.toBool()) return true;
-                    }
-                }
-            }
+            if (try sema.gigTypeBoolMarker(block, src, base, "must_consume")) return true;
         },
         else => {},
     }
@@ -37058,25 +38715,327 @@ fn gigTypeHasDeinit(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type, depth
     return false;
 }
 
+fn gigIsFileRootStruct(zcu: *const Zcu, base: Type) bool {
+    const ip = &zcu.intern_pool;
+    if (base.typeDeclInst(zcu)) |inst| {
+        if (inst.resolve(ip)) |inst_index| {
+            return inst_index == .main_struct_inst;
+        }
+    }
+    return false;
+}
+
+fn gigHeaderOptionCompatVal(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    ty: Type,
+    field_name: InternPool.NullTerminatedString,
+    is_has_decl: bool,
+) CompileError!?Air.Inst.Ref {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const base = ty.unwrapGigQual(zcu);
+    const opts = zcu.gig_type_options.get(base.toIntern()) orelse return null;
+    const res: ?Air.Inst.Ref, const old_name: []const u8, const new_opt: []const u8 = if (field_name.eqlSlice("must_consume", ip))
+        .{ if (opts.must_consume) .bool_true else null, "must_consume", "@typeInfo(T).*.options.must_consume" }
+    else if (field_name.eqlSlice("interior_mutable", ip))
+        .{ if (opts.interior_mutable) .bool_true else null, "interior_mutable", "@typeInfo(T).*.options.interior_mutable" }
+    else if (field_name.eqlSlice("unsafe_init", ip))
+        .{ if (opts.unsafe_init) .bool_true else null, "unsafe_init", "@typeInfo(T).*.options.unsafe_init" }
+    else if (field_name.eqlSlice("unsafeSend", ip))
+        .{ if (opts.unsafe_send and is_has_decl) .bool_true else null, "unsafeSend", "@typeInfo(T).*.options.unsafe_send" }
+    else if (field_name.eqlSlice("unsafeSync", ip))
+        .{ if (opts.unsafe_sync and is_has_decl) .bool_true else null, "unsafeSync", "@typeInfo(T).*.options.unsafe_sync" }
+    else if (field_name.eqlSlice("SendRequiresSend", ip))
+        .{ if (opts.unsafe_send_if_send != .none) Air.internedToRef(opts.unsafe_send_if_send) else null, "SendRequiresSend", "@typeInfo(T).*.options.unsafe_send_if_send" }
+    else if (field_name.eqlSlice("SyncRequiresSync", ip))
+        .{ if (opts.unsafe_sync_if_sync != .none) Air.internedToRef(opts.unsafe_sync_if_sync) else null, "SyncRequiresSync", "@typeInfo(T).*.options.unsafe_sync_if_sync" }
+    else if (field_name.eqlSlice("SyncRequiresSend", ip))
+        .{ if (opts.unsafe_sync_if_send != .none) Air.internedToRef(opts.unsafe_sync_if_send) else null, "SyncRequiresSend", "@typeInfo(T).*.options.unsafe_sync_if_send" }
+    else
+        return null;
+    if (res) |r| {
+        // H5: warn when reflection queries an old marker name on a header-option type.
+        if (zcu.comp.warnings_as_errors) {
+            return sema.fail(
+                block,
+                src,
+                "deprecated marker query '{s}' on '{f}'; inspect '{s}' instead",
+                .{ old_name, base.fmt(zcu), new_opt },
+            );
+        }
+        try zcu.addWarning(
+            src,
+            "deprecated marker query '{s}' on '{f}'; inspect '{s}' instead",
+            .{ old_name, base.fmt(zcu), new_opt },
+        );
+        return r;
+    }
+    return null;
+}
+
+fn gigWarnDeprecatedMarker(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    ty: Type,
+    old_name: []const u8,
+    new_opt: []const u8,
+) CompileError!void {
+    const zcu = sema.pt.zcu;
+    if (gigIsFileRootStruct(zcu, ty.unwrapGigQual(zcu))) return;
+    if (zcu.comp.warnings_as_errors) {
+        return sema.fail(
+            block,
+            src,
+            "deprecated type marker '{s}' on '{f}'; use '{s}' in the type header instead",
+            .{ old_name, ty.fmt(zcu), new_opt },
+        );
+    }
+    try zcu.addWarning(
+        src,
+        "deprecated type marker '{s}' on '{f}'; use '{s}' in the type header instead",
+        .{ old_name, ty.fmt(zcu), new_opt },
+    );
+}
+
+fn girGigContainerOptions(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const header = sema.code.extraData(Gir.Inst.GigContainerOptions, extended.operand);
+    const data = header.data;
+    const src = block.nodeOffset(data.node);
+
+    const target_ref = sema.resolveInst(data.target_type);
+    const target_ty = try sema.analyzeAsType(block, src, .type, target_ref);
+    if (target_ty.isGenericPoison()) return target_ref;
+    const base_ip = target_ty.unwrapGigQual(zcu).toIntern();
+
+    var opts: Zcu.GigTypeOptions = .{};
+    var seen_must_consume = false;
+    var seen_interior_mutable = false;
+    var seen_unsafe_init = false;
+    var seen_unsafe_send = false;
+    var seen_unsafe_send_if_send = false;
+    var seen_unsafe_sync = false;
+    var seen_unsafe_sync_if_sync = false;
+    var seen_unsafe_sync_if_send = false;
+    var seen_wipe_on_drop = false;
+
+    var extra_idx = header.end;
+    for (0..data.options_len) |_| {
+        const item = sema.code.extraData(Gir.Inst.GigContainerOption, extra_idx);
+        extra_idx = item.end;
+        const opt = item.data;
+        const opt_src = block.nodeOffset(opt.node);
+        const name = sema.code.nullTerminatedString(opt.name);
+
+        const is_bool_opt = mem.eql(u8, name, "must_consume") or
+            mem.eql(u8, name, "interior_mutable") or
+            mem.eql(u8, name, "unsafe_init") or
+            mem.eql(u8, name, "unsafe_send") or
+            mem.eql(u8, name, "unsafe_sync") or
+            mem.eql(u8, name, "wipe_on_drop");
+        const is_type_opt = mem.eql(u8, name, "unsafe_send_if_send") or
+            mem.eql(u8, name, "unsafe_sync_if_sync") or
+            mem.eql(u8, name, "unsafe_sync_if_send");
+
+        if (!is_bool_opt and !is_type_opt) {
+            return sema.fail(block, opt_src, "unknown type option '.{s}'", .{name});
+        }
+        // H2: reject options on a kind of type where they have no meaning (only `.must_consume` applies to `enum`).
+        if (target_ty.unwrapGigQual(zcu).zigTypeTag(zcu) == .@"enum" and !mem.eql(u8, name, "must_consume")) {
+            return sema.fail(block, opt_src, "type option '.{s}' is not valid on an enum type", .{name});
+        }
+
+        if (is_bool_opt) {
+            const bval: bool = if (opt.value == .none) true else blk: {
+                const vref = sema.resolveInst(opt.value);
+                const coerced = try sema.coerce(block, .bool, vref, opt_src);
+                const cv = try sema.resolveConstDefinedValue(block, opt_src, coerced, .{ .simple = .type });
+                break :blk cv.toBool();
+            };
+            if (mem.eql(u8, name, "must_consume")) {
+                if (seen_must_consume) return sema.fail(block, opt_src, "duplicate type option '.must_consume'", .{});
+                seen_must_consume = true;
+                opts.must_consume = bval;
+            } else if (mem.eql(u8, name, "interior_mutable")) {
+                if (seen_interior_mutable) return sema.fail(block, opt_src, "duplicate type option '.interior_mutable'", .{});
+                seen_interior_mutable = true;
+                opts.interior_mutable = bval;
+            } else if (mem.eql(u8, name, "unsafe_init")) {
+                if (seen_unsafe_init) return sema.fail(block, opt_src, "duplicate type option '.unsafe_init'", .{});
+                seen_unsafe_init = true;
+                opts.unsafe_init = bval;
+            } else if (mem.eql(u8, name, "unsafe_send")) {
+                if (seen_unsafe_send) return sema.fail(block, opt_src, "duplicate type option '.unsafe_send'", .{});
+                seen_unsafe_send = true;
+                opts.unsafe_send = bval;
+            } else if (mem.eql(u8, name, "unsafe_sync")) {
+                if (seen_unsafe_sync) return sema.fail(block, opt_src, "duplicate type option '.unsafe_sync'", .{});
+                seen_unsafe_sync = true;
+                opts.unsafe_sync = bval;
+            } else if (mem.eql(u8, name, "wipe_on_drop")) {
+                if (seen_wipe_on_drop) return sema.fail(block, opt_src, "duplicate type option '.wipe_on_drop'", .{});
+                seen_wipe_on_drop = true;
+                if (bval) {
+                    const is_packed = switch (ip.indexToKey(base_ip)) {
+                        .struct_type => ip.loadStructType(base_ip).layout == .@"packed",
+                        .union_type => ip.loadUnionType(base_ip).layout == .@"packed",
+                        else => false,
+                    };
+                    if (is_packed) {
+                        return sema.fail(block, opt_src, "'.wipe_on_drop' cannot be used on a 'packed' type", .{});
+                    }
+                }
+                opts.wipe_on_drop = bval;
+            }
+        } else {
+            if (opt.value == .none) {
+                return sema.fail(block, opt_src, "type option '.{s}' requires a type argument ('=.{s} = T')", .{ name, name });
+            }
+            const vref = sema.resolveInst(opt.value);
+            const param_ty = try sema.analyzeAsType(block, opt_src, .type, vref);
+            if (mem.eql(u8, name, "unsafe_send_if_send")) {
+                if (seen_unsafe_send_if_send) return sema.fail(block, opt_src, "duplicate type option '.unsafe_send_if_send'", .{});
+                seen_unsafe_send_if_send = true;
+                opts.unsafe_send_if_send = param_ty.toIntern();
+            } else if (mem.eql(u8, name, "unsafe_sync_if_sync")) {
+                if (seen_unsafe_sync_if_sync) return sema.fail(block, opt_src, "duplicate type option '.unsafe_sync_if_sync'", .{});
+                seen_unsafe_sync_if_sync = true;
+                opts.unsafe_sync_if_sync = param_ty.toIntern();
+            } else if (mem.eql(u8, name, "unsafe_sync_if_send")) {
+                if (seen_unsafe_sync_if_send) return sema.fail(block, opt_src, "duplicate type option '.unsafe_sync_if_send'", .{});
+                seen_unsafe_sync_if_send = true;
+                opts.unsafe_sync_if_send = param_ty.toIntern();
+            }
+        }
+    }
+
+    // H3: reject contradictory combinations.
+    if (seen_unsafe_send and seen_unsafe_send_if_send) {
+        return sema.fail(block, src, "cannot combine '.unsafe_send' and '.unsafe_send_if_send' on the same type", .{});
+    }
+    if (seen_unsafe_sync and (seen_unsafe_sync_if_sync or seen_unsafe_sync_if_send)) {
+        return sema.fail(block, src, "cannot combine '.unsafe_sync' with '.unsafe_sync_if_sync' or '.unsafe_sync_if_send' on the same type", .{});
+    }
+    if (opts.unsafe_send_if_send != .none) opts.unsafe_send = true;
+    if (opts.unsafe_sync_if_sync != .none or opts.unsafe_sync_if_send != .none) opts.unsafe_sync = true;
+
+    // F11 (W2): a `.wipe_on_drop` type must not declare `deinit`.
+    if (opts.wipe_on_drop) {
+        if (target_ty.unwrapGigQual(zcu).getNamespace(zcu).unwrap()) |ns| {
+            const deinit_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "deinit", .no_embedded_nulls);
+            if (try sema.lookupInNamespace(block, ns, deinit_name) != null) {
+                return sema.fail(
+                    block,
+                    src,
+                    "a '.wipe_on_drop' type cannot declare 'deinit'; fields are destroyed before the place is wiped",
+                    .{},
+                );
+            }
+        }
+    }
+
+    try zcu.gig_type_options.put(zcu.gpa, base_ip, opts);
+    return target_ref;
+}
+
+fn typeInfoGigTypeOptions(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    ty: Type,
+) CompileError!InternPool.Index {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const base = ty.unwrapGigQual(zcu);
+    const opts_ty = try sema.getStdLangType(src, .@"Type.TypeOptions");
+    const opt_type_ty = try pt.optionalType(.type_type);
+
+    var opts: Zcu.GigTypeOptions = zcu.gig_type_options.get(base.toIntern()) orelse .{};
+    // H5: populate `@typeInfo(T).*.options` for legacy-marker types too.
+    if (!base.isTuple(zcu)) {
+        if (!opts.must_consume and try sema.gigTypeBoolMarker(block, src, base, "must_consume")) opts.must_consume = true;
+        if (!opts.interior_mutable and try sema.gigTypeBoolMarker(block, src, base, "interior_mutable")) opts.interior_mutable = true;
+        if (!opts.unsafe_init and try sema.gigTypeBoolMarker(block, src, base, "unsafe_init")) opts.unsafe_init = true;
+        if (!opts.unsafe_send and try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSend")) {
+            opts.unsafe_send = true;
+            if (try sema.gigLookupTraitAssocType(block, src, base, "SendRequiresSend")) |rt| {
+                opts.unsafe_send_if_send = rt.toIntern();
+            }
+        }
+        if (!opts.unsafe_sync and try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSync")) {
+            opts.unsafe_sync = true;
+            if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSync")) |rt| {
+                opts.unsafe_sync_if_sync = rt.toIntern();
+            }
+            if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSend")) |rt| {
+                opts.unsafe_sync_if_send = rt.toIntern();
+            }
+        }
+    }
+
+    const optTypeVal = struct {
+        fn make(p: Zcu.PerThread, ot: Type, ip_idx: InternPool.Index) Allocator.Error!InternPool.Index {
+            return p.intern(.{ .opt = .{
+                .ty = ot.toIntern(),
+                .val = ip_idx,
+            } });
+        }
+    }.make;
+
+    const field_vals = [_]InternPool.Index{
+        Value.makeBool(opts.must_consume).toIntern(),
+        Value.makeBool(opts.interior_mutable).toIntern(),
+        Value.makeBool(opts.unsafe_init).toIntern(),
+        Value.makeBool(opts.unsafe_send).toIntern(),
+        try optTypeVal(pt, opt_type_ty, opts.unsafe_send_if_send),
+        Value.makeBool(opts.unsafe_sync).toIntern(),
+        try optTypeVal(pt, opt_type_ty, opts.unsafe_sync_if_sync),
+        try optTypeVal(pt, opt_type_ty, opts.unsafe_sync_if_send),
+        Value.makeBool(opts.wipe_on_drop).toIntern(),
+    };
+    return (try pt.aggregateValue(opts_ty, &field_vals)).toIntern();
+}
+
 fn gigTypeBoolMarker(sema: *Sema, block: *Block, src: LazySrcLoc, ty: Type, comptime marker_name: []const u8) CompileError!bool {
     const zcu = sema.pt.zcu;
     const ip = &zcu.intern_pool;
     const base = ty.unwrapGigQual(zcu);
+    var result = false;
+    if (zcu.gig_type_options.get(base.toIntern())) |opts| {
+        if (comptime mem.eql(u8, marker_name, "must_consume")) result = opts.must_consume;
+        if (comptime mem.eql(u8, marker_name, "interior_mutable")) result = opts.interior_mutable;
+        if (comptime mem.eql(u8, marker_name, "unsafe_init")) result = opts.unsafe_init;
+    }
     switch (base.zigTypeTag(zcu)) {
         .@"struct", .@"union", .@"enum", .@"opaque" => {
             if (base.zigTypeTag(zcu) != .@"opaque") try sema.ensureLayoutResolved(base, src, .init);
             const marker = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, marker_name, .no_embedded_nulls);
             if (base.getNamespace(zcu).unwrap()) |ns| {
-                if (try sema.namespaceLookupVal(block, src, ns, marker)) |ref| {
-                    if (sema.resolveValue(ref)) |v| {
-                        if (v.typeOf(zcu).zigTypeTag(zcu) == .bool and v.toBool()) return true;
+                if (try sema.lookupInNamespace(block, ns, marker)) |lookup| {
+                    if (lookup.accessible == .public) {
+                        const ref = try sema.analyzeNavVal(block, src, lookup.nav);
+                        if (sema.resolveValue(ref)) |v| {
+                            if (v.typeOf(zcu).zigTypeTag(zcu) == .bool) {
+                                // H4b: deprecated body marker warning (H4a: merge conservatively: true wins).
+                                try sema.gigWarnDeprecatedMarker(block, zcu.navSrcLoc(lookup.nav), base, marker_name, "." ++ marker_name);
+                                if (v.toBool()) result = true;
+                            }
+                        }
                     }
                 }
             }
         },
         else => {},
     }
-    return false;
+    return result;
 }
 
 fn gigTypeHasUnsafeInit(sema: *Sema, block: *Block, src: LazySrcLoc, raw_ty: Type, depth: u8) CompileError!bool {
@@ -37255,6 +39214,8 @@ fn gigHasUnsafeTraitFn(
                     fn_name, base.fmt(zcu),
                 });
             }
+            const new_opt = if (comptime mem.eql(u8, fn_name, "unsafeSend")) ".unsafe_send" else ".unsafe_sync";
+            try sema.gigWarnDeprecatedMarker(block, zcu.navSrcLoc(lookup.nav), base, fn_name, new_opt);
             return true;
         },
         else => return false,
@@ -37388,9 +39349,19 @@ fn gigValidateSend(
             }
             visited[visited_len] = .{ .ty = base.toIntern(), .is_sync_check = false };
             try sema.ensureLayoutResolved(base, src, .init);
-            if (try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSend")) {
-                if (try sema.gigLookupTraitAssocType(block, src, base, "SendRequiresSend")) |req_ty| {
-                    try sema.gigValidateSend(block, src, req_ty, visited, visited_len + 1);
+            const header_opts = zcu.gig_type_options.get(base.toIntern());
+            const old_send = try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSend");
+            const header_send = if (header_opts) |ho| ho.unsafe_send else false;
+            if (header_send or old_send) {
+                if (header_opts) |ho| {
+                    if (ho.unsafe_send_if_send != .none) {
+                        try sema.gigValidateSend(block, src, .fromInterned(ho.unsafe_send_if_send), visited, visited_len + 1);
+                    }
+                }
+                if (old_send) {
+                    if (try sema.gigLookupTraitAssocType(block, src, base, "SendRequiresSend")) |req_ty| {
+                        try sema.gigValidateSend(block, src, req_ty, visited, visited_len + 1);
+                    }
                 }
                 return;
             }
@@ -37481,12 +39452,25 @@ fn gigValidateSyncImpl(
             }
             visited[visited_len] = .{ .ty = base.toIntern(), .is_sync_check = true };
             try sema.ensureLayoutResolved(base, src, .init);
-            if (try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSync")) {
-                if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSend")) |req_send| {
-                    try sema.gigValidateSend(block, src, req_send, visited, visited_len + 1);
+            const header_opts = zcu.gig_type_options.get(base.toIntern());
+            const old_sync = try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSync");
+            const header_sync = if (header_opts) |ho| ho.unsafe_sync else false;
+            if (header_sync or old_sync) {
+                if (header_opts) |ho| {
+                    if (ho.unsafe_sync_if_send != .none) {
+                        try sema.gigValidateSend(block, src, .fromInterned(ho.unsafe_sync_if_send), visited, visited_len + 1);
+                    }
+                    if (ho.unsafe_sync_if_sync != .none) {
+                        try sema.gigValidateSyncImpl(block, src, .fromInterned(ho.unsafe_sync_if_sync), visited, visited_len + 1, is_global_const);
+                    }
                 }
-                if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSync")) |req_sync| {
-                    try sema.gigValidateSyncImpl(block, src, req_sync, visited, visited_len + 1, is_global_const);
+                if (old_sync) {
+                    if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSend")) |req_send| {
+                        try sema.gigValidateSend(block, src, req_send, visited, visited_len + 1);
+                    }
+                    if (try sema.gigLookupTraitAssocType(block, src, base, "SyncRequiresSync")) |req_sync| {
+                        try sema.gigValidateSyncImpl(block, src, req_sync, visited, visited_len + 1, is_global_const);
+                    }
                 }
                 return;
             }
@@ -37629,6 +39613,9 @@ pub fn gigTypeHasInteriorMutability(
         .struct_type, .union_type => {
             try sema.ensureLayoutResolved(base, src, .init);
             if (try sema.gigTypeBoolMarker(block, src, base, "interior_mutable")) return true;
+            if (zcu.gig_type_options.get(base.toIntern())) |opts| {
+                if (opts.unsafe_sync) return true;
+            }
             if (base.getNamespace(zcu).unwrap()) |ns| {
                 const sync_name = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "unsafeSync", .no_embedded_nulls);
                 if ((try sema.lookupInNamespace(block, ns, sync_name)) != null) return true;
@@ -37731,13 +39718,17 @@ fn emitGigDropImpl(
         .@"struct", .@"union", .@"enum", .optional, .error_union, .array => {},
         else => return,
     }
-    if (!value_ty.isAffine(zcu)) return;
+    const has_wipe = zcu.gigTypeHasWipeOnDrop(value_ty, 0);
+    if (!value_ty.isAffine(zcu) and !has_wipe) return;
     try sema.ensureLayoutResolved(value_ty, src, .init);
 
-    var must_consume = try sema.gigTypeBoolMarker(block, src, value_ty, "must_consume");
+    var must_consume = if (value_ty.isAffine(zcu))
+        try sema.gigTypeBoolMarker(block, src, value_ty, "must_consume")
+    else
+        false;
     var deinit_fn: Air.Inst.Ref = .none;
     if (!must_consume) {
-        if (try sema.gigLookupDeinit(block, src, value_ty)) |fn_ref| {
+        if (if (value_ty.isAffine(zcu)) try sema.gigLookupDeinit(block, src, value_ty) else null) |fn_ref| {
             // A destructor must not drop its own `self` again.
             if (sema.owner.unwrap() == .func) {
                 if (fn_ref.toInterned()) |fn_ip| {
@@ -37756,18 +39747,20 @@ fn emitGigDropImpl(
             deinit_fn = fn_ref;
         } else {
             const base = value_ty.unwrapGigQual(zcu);
-            const has_deinit = try sema.gigTypeHasDeinit(block, src, value_ty, 0);
-            const has_must_consume = try sema.gigTypeIsMustConsume(block, src, value_ty, 0);
-            if (!has_deinit and !has_must_consume) return;
-            if (base.zigTypeTag(zcu) == .@"struct") {
-                // Struct or tuple without its own `deinit` or direct `must_consume`: emit per-field drops in
-                // reverse declaration order so partial moves of sibling fields (e.g. `move acq.@"0"`) work!
+            const has_deinit = if (value_ty.isAffine(zcu)) try sema.gigTypeHasDeinit(block, src, value_ty, 0) else false;
+            const has_must_consume = if (value_ty.isAffine(zcu)) try sema.gigTypeIsMustConsume(block, src, value_ty, 0) else false;
+            if (!has_deinit and !has_must_consume and !has_wipe) return;
+            if (base.zigTypeTag(zcu) == .@"struct" and !zcu.gigTypeIsWipeOnDrop(base)) {
+                // Struct or tuple without its own `deinit`, direct `must_consume`, or direct `.wipe_on_drop`:
+                // emit per-field drops in reverse declaration order so partial moves of sibling fields work!
                 var fi: usize = base.structFieldCount(zcu);
                 while (fi > 0) {
                     fi -= 1;
                     const fty = base.fieldType(fi, zcu);
-                    if (!fty.isAffine(zcu)) continue;
-                    if (!(try sema.gigTypeHasDeinit(block, src, fty, 0)) and
+                    const f_wipe = zcu.gigTypeHasWipeOnDrop(fty, 0);
+                    if (!fty.isAffine(zcu) and !f_wipe) continue;
+                    if (!f_wipe and
+                        !(try sema.gigTypeHasDeinit(block, src, fty, 0)) and
                         !(try sema.gigTypeIsMustConsume(block, src, fty, 0))) continue;
                     if (operand_is_ptr == 1) {
                         const field_ptr = try sema.structFieldPtrByIndex(block, src, operand, @intCast(fi), base);
@@ -37788,10 +39781,12 @@ fn emitGigDropImpl(
             if (has_must_consume) {
                 must_consume = true;
             } else {
-                // Optional, error union, array, or tagged union owning a `deinit` type:
+                // Optional, error union, array, tagged union, or direct `.wipe_on_drop` struct:
                 // queue all leaf destructors and emit a composite `gig_drop` (`deinit_fn = .none`).
-                if (base.zigTypeTag(zcu) == .@"union" and base.unionTagType(zcu) == null) return;
-                try sema.gigQueueLeafDeinits(block, src, value_ty, 0);
+                if (base.zigTypeTag(zcu) == .@"union" and base.unionTagType(zcu) == null and !zcu.gigTypeIsWipeOnDrop(base)) return;
+                if (value_ty.isAffine(zcu)) {
+                    try sema.gigQueueLeafDeinits(block, src, value_ty, 0);
+                }
             }
         }
     }
@@ -38146,24 +40141,15 @@ fn girGigSpawn(
     return spawn_ref;
 }
 
-fn girGigJoin(
+fn emitSingleGigJoin(
     sema: *Sema,
     block: *Block,
-    extended: Gir.Inst.Extended.InstData,
+    src: LazySrcLoc,
+    task_ref: Air.Inst.Ref,
 ) CompileError!Air.Inst.Ref {
     const zcu = sema.pt.zcu;
     const ip = &zcu.intern_pool;
-    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
-    const src = block.nodeOffset(extra.node);
-    if (block.isComptime()) {
-        return sema.fail(block, src, "'join' cannot be evaluated at comptime", .{});
-    }
-    _ = try sema.getStdLangType(src, .TaskRef);
-    const task_ref = sema.resolveInst(extra.operand);
     const task_ty = sema.typeOf(task_ref);
-    if (!task_ty.isDirectTaskHandle(zcu)) {
-        return sema.fail(block, src, "'join' expects a task handle (the result of 'spawn'), found '{f}'", .{task_ty.fmt(zcu)});
-    }
     const base_ty = task_ty.unwrapGigQual(zcu);
     const ns = base_ty.getNamespace(zcu).unwrap() orelse
         return sema.fail(block, src, "'join' expects a task handle (the result of 'spawn'), found '{f}'", .{task_ty.fmt(zcu)});
@@ -38180,6 +40166,280 @@ fn girGigJoin(
     try sema.recordGigInstSrc(join_ref, src);
     if (call_ref.toInterned() != null) return call_ref;
     return join_ref;
+}
+
+fn gigTaskJoinReturnType(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    task_ty: Type,
+) CompileError!Type {
+    const zcu = sema.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const base_ty = task_ty.unwrapGigQual(zcu);
+    const ns = base_ty.getNamespace(zcu).unwrap() orelse
+        return sema.fail(block, src, "'join' expects a task handle (the result of 'spawn'), found '{f}'", .{task_ty.fmt(zcu)});
+    const name = try ip.getOrPutString(sema.gpa, zcu.comp.io, sema.pt.tid, "join", .no_embedded_nulls);
+    const join_fn = (try sema.namespaceLookupVal(block, src, ns, name)) orelse
+        return sema.fail(block, src, "'join' expects a task handle (the result of 'spawn'), found '{f}'", .{task_ty.fmt(zcu)});
+    return sema.typeOf(join_fn).fnReturnType(zcu);
+}
+
+fn emitAggregateJoinStep(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    jn_block_inst: Air.Inst.Index,
+    handles: []const Air.Inst.Ref,
+    results: []Air.Inst.Ref,
+    idx: usize,
+    agg_payload_ty: Type,
+    result_ty: Type,
+    merged_err_ty: Type,
+) CompileError!void {
+    const zcu = sema.pt.zcu;
+    const gpa = sema.gpa;
+    if (idx == handles.len) {
+        const agg = try block.addAggregateInit(agg_payload_ty, results);
+        const wrapped = try block.addTyOp(.wrap_errunion_payload, result_ty, agg);
+        _ = try block.addBr(jn_block_inst, wrapped);
+        return;
+    }
+
+    const join_ref = try sema.emitSingleGigJoin(block, src, handles[idx]);
+    if (join_ref == .unreachable_value) {
+        _ = try block.addNoOp(.unreach);
+        return;
+    }
+    const join_ty = sema.typeOf(join_ref);
+    if (join_ty.zigTypeTag(zcu) != .error_union) {
+        results[idx] = join_ref;
+        try sema.emitAggregateJoinStep(block, src, jn_block_inst, handles, results, idx + 1, agg_payload_ty, result_ty, merged_err_ty);
+        return;
+    }
+
+    const is_ok = try block.addUnOp(.is_non_err, join_ref);
+
+    var then_block = block.makeSubBlock();
+    defer then_block.instructions.deinit(gpa);
+    var else_block = block.makeSubBlock();
+    defer else_block.instructions.deinit(gpa);
+
+    // Error branch: drop already-taken results and unjoined handles in reverse order, never cancel scope (J1, J2).
+    if (!else_block.unsafe_ctx) {
+        var r_i = idx;
+        while (r_i > 0) {
+            r_i -= 1;
+            try sema.emitGigDropImpl(&else_block, src, results[r_i], 0);
+        }
+        var h_i = handles.len;
+        while (h_i > idx + 1) {
+            h_i -= 1;
+            try sema.emitGigDropImpl(&else_block, src, handles[h_i], 0);
+        }
+    }
+    const err_code = try else_block.addTyOp(.unwrap_errunion_err, join_ty.errorUnionSet(zcu), join_ref);
+    const err_coerced = try sema.coerce(&else_block, merged_err_ty, err_code, src);
+    const wrapped_err = try else_block.addTyOp(.wrap_errunion_err, result_ty, err_coerced);
+    _ = try else_block.addBr(jn_block_inst, wrapped_err);
+
+    // Ok branch: unwrap payload and proceed to the next handle.
+    const pay = try sema.analyzeErrUnionPayload(&then_block, src, join_ty, join_ref, src, false);
+    results[idx] = pay;
+    try sema.emitAggregateJoinStep(&then_block, src, jn_block_inst, handles, results, idx + 1, agg_payload_ty, result_ty, merged_err_ty);
+
+    try sema.air_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.CondBr).@"struct".field_names.len +
+        then_block.instructions.items.len + else_block.instructions.items.len);
+    const cond_br_payload = sema.addExtraAssumeCapacity(Air.CondBr{
+        .then_body_len = @intCast(then_block.instructions.items.len),
+        .else_body_len = @intCast(else_block.instructions.items.len),
+        .branch_hints = .{
+            .true = .likely,
+            .false = .unlikely,
+            .then_cov = .none,
+            .else_cov = .none,
+        },
+    });
+    sema.air_extra.appendSliceAssumeCapacity(@ptrCast(then_block.instructions.items));
+    sema.air_extra.appendSliceAssumeCapacity(@ptrCast(else_block.instructions.items));
+    _ = try block.addInst(.{ .tag = .cond_br, .data = .{ .pl_op = .{
+        .operand = is_ok,
+        .payload = cond_br_payload,
+    } } });
+}
+
+fn girGigJoin(
+    sema: *Sema,
+    block: *Block,
+    extended: Gir.Inst.Extended.InstData,
+) CompileError!Air.Inst.Ref {
+    const pt = sema.pt;
+    const zcu = pt.zcu;
+    const ip = &zcu.intern_pool;
+    const gpa = sema.gpa;
+    const extra = sema.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+    const src = block.nodeOffset(extra.node);
+    if (block.isComptime()) {
+        return sema.fail(block, src, "'join' cannot be evaluated at comptime", .{});
+    }
+    _ = try sema.getStdLangType(src, .TaskRef);
+    const task_ref = sema.resolveInst(extra.operand);
+    const task_ty = sema.typeOf(task_ref);
+    if (task_ty.isDirectTaskHandle(zcu)) {
+        return sema.emitSingleGigJoin(block, src, task_ref);
+    }
+
+    // F6: `join` of a tuple or array of task handles.
+    const base_ty = task_ty.unwrapGigQual(zcu);
+    const is_tuple = base_ty.zigTypeTag(zcu) == .@"struct" and base_ty.isTuple(zcu);
+    const is_array = base_ty.zigTypeTag(zcu) == .array;
+    if (!is_tuple and !is_array) {
+        return sema.fail(block, src, "'join' expects a task handle (the result of 'spawn') or a tuple/array of task handles, found '{f}'", .{task_ty.fmt(zcu)});
+    }
+    const len: usize = if (is_tuple) base_ty.structFieldCount(zcu) else @intCast(base_ty.arrayLen(zcu));
+    if (len > 256) {
+        return sema.fail(block, src, "'join' on an aggregate of {d} task handles exceeds the implementation limit of 256", .{len});
+    }
+    if (len == 0) {
+        if (is_tuple) return .empty_tuple;
+        const elem_task_ty = base_ty.childType(zcu);
+        if (!elem_task_ty.isDirectTaskHandle(zcu)) {
+            return sema.fail(block, src, "'join' expects an array of task handles, found '{f}'", .{task_ty.fmt(zcu)});
+        }
+        const ret_ty = try sema.gigTaskJoinReturnType(block, src, elem_task_ty);
+        const payload_ty = if (ret_ty.zigTypeTag(zcu) == .error_union) ret_ty.errorUnionPayload(zcu) else ret_ty;
+        const empty_arr_ty = try pt.arrayType(.{ .len = 0, .sentinel = .none, .child = payload_ty.toIntern() });
+        return Air.internedToRef((try pt.aggregateValue(empty_arr_ty, &.{})).toIntern());
+    }
+
+    const handle_tys = try sema.arena.alloc(Type, len);
+    const ret_tys = try sema.arena.alloc(Type, len);
+    const payload_tys = try sema.arena.alloc(Type, len);
+    var any_err_union = false;
+    var first_fallible: usize = len;
+    var last_fallible: usize = 0;
+    var merged_err_ty: ?Type = null;
+
+    for (0..len) |i| {
+        const h_ty = if (is_tuple) base_ty.fieldType(i, zcu) else base_ty.childType(zcu);
+        if (!h_ty.isDirectTaskHandle(zcu)) {
+            return sema.fail(block, src, "'join' aggregate element {d} must be a task handle, found '{f}'", .{ i, h_ty.fmt(zcu) });
+        }
+        handle_tys[i] = h_ty;
+        const r_ty = try sema.gigTaskJoinReturnType(block, src, h_ty);
+        ret_tys[i] = r_ty;
+        if (r_ty.zigTypeTag(zcu) == .error_union) {
+            if (!any_err_union) first_fallible = i;
+            any_err_union = true;
+            last_fallible = i;
+            payload_tys[i] = r_ty.errorUnionPayload(zcu);
+            const es = r_ty.errorUnionSet(zcu);
+            switch (ip.indexToKey(es.toIntern())) {
+                .inferred_error_set_type => |func_index| try sema.ensureFuncIesResolved(block, src, func_index),
+                else => {},
+            }
+            merged_err_ty = if (merged_err_ty) |prev|
+                if (prev.toIntern() == .anyerror_type or es.toIntern() == .anyerror_type)
+                    .anyerror
+                else
+                    try sema.errorSetMerge(prev, es)
+            else
+                es;
+        } else {
+            payload_tys[i] = r_ty;
+        }
+    }
+
+    // J3: reject dropping a `must_consume` handle or result on another element's error edge.
+    if (any_err_union and !block.unsafe_ctx) {
+        for (0..len) |k| {
+            if (k > first_fallible and try sema.gigTypeIsMustConsume(block, src, handle_tys[k], 0)) {
+                return sema.fail(
+                    block,
+                    src,
+                    "cannot drop 'must_consume' task handle at index {d} if an earlier handle in 'join' fails; join handles one by one",
+                    .{k},
+                );
+            }
+            if (k < last_fallible and try sema.gigTypeIsMustConsume(block, src, payload_tys[k], 0)) {
+                return sema.fail(
+                    block,
+                    src,
+                    "cannot drop 'must_consume' result of type '{f}' at index {d} if a later handle in 'join' fails; join handles one by one",
+                    .{ payload_tys[k].fmt(zcu), k },
+                );
+            }
+        }
+    }
+
+    // Destructure all handles first (operand was already evaluated, so every task is spawned).
+    const handles = try sema.arena.alloc(Air.Inst.Ref, len);
+    for (0..len) |i| {
+        if (is_tuple) {
+            handles[i] = try sema.tupleFieldValByIndex(block, task_ref, @intCast(i), base_ty);
+        } else {
+            const idx_ref = try pt.intRef(.usize, i);
+            const h = try sema.elemVal(block, src, task_ref, idx_ref, src, false);
+            if (h.toIndex()) |h_idx| {
+                try sema.gig_destructure_elems.put(gpa, h_idx, @intCast(i));
+            }
+            handles[i] = h;
+        }
+    }
+
+    const agg_payload_ty: Type = if (is_tuple) blk: {
+        const field_types = try sema.arena.alloc(InternPool.Index, len);
+        const field_vals = try sema.arena.alloc(InternPool.Index, len);
+        for (0..len) |i| {
+            field_types[i] = payload_tys[i].toIntern();
+            field_vals[i] = .none;
+        }
+        break :blk .fromInterned(try ip.getTupleType(zcu.comp.gpa, zcu.comp.io, pt.tid, .{
+            .types = field_types,
+            .values = field_vals,
+        }));
+    } else try pt.arrayType(.{
+        .len = len,
+        .sentinel = .none,
+        .child = payload_tys[0].toIntern(),
+    });
+
+    const results = try sema.arena.alloc(Air.Inst.Ref, len);
+    if (!any_err_union) {
+        for (0..len) |i| {
+            const r = try sema.emitSingleGigJoin(block, src, handles[i]);
+            if (r == .unreachable_value) return .unreachable_value;
+            results[i] = r;
+        }
+        return block.addAggregateInit(agg_payload_ty, results);
+    }
+
+    const result_ty = try pt.errorUnionType(merged_err_ty.?, agg_payload_ty);
+    const jn_block_inst: Air.Inst.Index = @fromBackingInt(@intCast(sema.air_instructions.len));
+    try sema.air_instructions.append(gpa, .{
+        .tag = .block,
+        .data = undefined,
+    });
+    var jn_body = block.makeSubBlock();
+    defer jn_body.instructions.deinit(gpa);
+
+    try sema.emitAggregateJoinStep(&jn_body, src, jn_block_inst, handles, results, 0, agg_payload_ty, result_ty, merged_err_ty.?);
+
+    try sema.air_extra.ensureUnusedCapacity(gpa, @typeInfo(Air.Block).@"struct".field_names.len + jn_body.instructions.items.len);
+    const blk_payload = sema.addExtraAssumeCapacity(Air.Block{
+        .body_len = @intCast(jn_body.instructions.items.len),
+    });
+    sema.air_extra.appendSliceAssumeCapacity(@ptrCast(jn_body.instructions.items));
+    sema.air_instructions.set(@backingInt(jn_block_inst), .{
+        .tag = .block,
+        .data = .{ .ty_pl = .{
+            .ty = result_ty,
+            .payload = blk_payload,
+        } },
+    });
+    try block.instructions.append(gpa, jn_block_inst);
+    try sema.recordGigInstSrc(jn_block_inst.toRef(), src);
+    return jn_block_inst.toRef();
 }
 
 /// Shared *Change* invariant check (P3 / D1): modifying a field of an owned struct that contains

@@ -772,6 +772,21 @@ pub const Type = union(enum) {
         @"packed",
     };
 
+    /// Type header options (F14 / F11), populated for both header-option and legacy-marker types.
+    /// This data structure is used by the Gig language code generation and
+    /// therefore must be kept in sync with the compiler implementation.
+    pub const TypeOptions = struct {
+        must_consume: bool = false,
+        interior_mutable: bool = false,
+        unsafe_init: bool = false,
+        unsafe_send: bool = false,
+        unsafe_send_if_send: ?type = null,
+        unsafe_sync: bool = false,
+        unsafe_sync_if_sync: ?type = null,
+        unsafe_sync_if_send: ?type = null,
+        wipe_on_drop: bool = false,
+    };
+
     /// This data structure is used by the Zig language code generation and
     /// therefore must be kept in sync with the compiler implementation.
     pub const Struct = struct {
@@ -787,6 +802,7 @@ pub const Type = union(enum) {
         field_attrs: []FieldAttributes,
 
         decl_names: [][:0]u8,
+        options: TypeOptions = .{},
 
         pub const FieldAttributes = struct {
             @"comptime": bool = false,
@@ -842,6 +858,7 @@ pub const Type = union(enum) {
         field_values: []comptime_int,
 
         decl_names: [][:0]u8,
+        options: TypeOptions = .{},
 
         /// This data structure is used by the Zig language code generation and
         /// therefore must be kept in sync with the compiler implementation.
@@ -863,6 +880,7 @@ pub const Type = union(enum) {
         field_attrs: []FieldAttributes,
 
         decl_names: [][:0]u8,
+        options: TypeOptions = .{},
 
         pub const FieldAttributes = struct {
             /// `null` means the field alignment is not explicitly specified. The field will still
@@ -1515,7 +1533,7 @@ pub const Region = struct {
             .array => |a| isZeroInitSafe(a.child),
             .optional => true,
             .@"struct" => |s| blk: {
-                if (@hasDecl(T, "unsafe_init") and T.unsafe_init) break :blk false;
+                if (s.options.unsafe_init) break :blk false;
                 inline for (s.fields) |f| {
                     if (!isZeroInitSafe(f.type)) break :blk false;
                 }
@@ -1638,9 +1656,7 @@ pub const Region = struct {
 
 /// Header that starts every task block of a `scope` (see `Scope.spawnTask`). Blocks are page mappings that
 /// also hold the task's arguments and result.
-pub const TaskHeader = struct {
-    pub const unsafe_init = true;
-
+pub const TaskHeader = struct(.unsafe_init) {
     /// Next task spawned in the same scope, oldest first.
     next: ?*raw TaskHeader,
     owner: *raw Scope,
@@ -1673,9 +1689,7 @@ pub const TaskHeader = struct {
 };
 
 /// A pointer to a task block. It is `unique` so that a `Task` handle is affine: joining consumes it.
-pub const TaskRef = struct {
-    pub const unsafe_init = true;
-
+pub const TaskRef = struct(.unsafe_init) {
     task: *raw TaskHeader,
 
     pub fn deinit(self: unique TaskRef) void {
@@ -1697,10 +1711,7 @@ pub fn Task(comptime R: type) type {
 
 /// Affine handle returned by `spawn f(args)`; linear (`must_consume`) when `R` itself is `must_consume`.
 pub fn TaskWith(comptime R: type, comptime must_join: bool) type {
-    return struct {
-        pub const must_consume = must_join;
-        pub const unsafe_init = true;
-
+    return struct(.must_consume = must_join, .unsafe_init) {
         header: unique TaskRef,
         _scope_marker: [0]&Scope,
 
@@ -1749,9 +1760,7 @@ pub fn checkCancel() Canceled!void {
 }
 
 /// Runtime of one `scope { ... }` block: the list of its not yet joined tasks and the scheduler that runs them.
-pub const Scope = struct {
-    pub const unsafe_init = true;
-
+pub const Scope = struct(.unsafe_init) {
     head: ?*raw TaskHeader,
     last: ?*raw TaskHeader,
     unreaped_spawns: u32,
@@ -1811,8 +1820,7 @@ pub const Scope = struct {
     };
 
     const LibcPthread = struct {
-        const Attr = extern struct {
-            pub const interior_mutable = true;
+        const Attr = extern struct(.interior_mutable) {
             words: [16]usize,
         };
 

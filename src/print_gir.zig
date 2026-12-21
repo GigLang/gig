@@ -357,6 +357,7 @@ const Writer = struct {
             .add_sat,
             .add_unsafe,
             .array_cat,
+            .array_mul,
             .mul,
             .mulwrap,
             .mul_sat,
@@ -662,6 +663,35 @@ const Writer = struct {
                 try stream.writeAll(", ");
                 try self.writeInstRef(stream, inst_data.rhs);
                 try stream.writeAll(")) ");
+                try self.writeSrcNode(stream, inst_data.node);
+            },
+            .gig_array_spread_init => {
+                const inst_data = self.code.extraData(Gir.Inst.GigArraySpreadInit, extended.operand).data;
+                try stream.print("items={d})) ", .{inst_data.items_len});
+                try self.writeSrcNode(stream, inst_data.node);
+            },
+            .gig_loop_val => {
+                try stream.writeAll("))");
+            },
+            .gig_unwind_drops => {
+                const inst_data = self.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+                try self.writeInstRef(stream, inst_data.operand);
+                try stream.writeAll(")) ");
+                try self.writeSrcNode(stream, inst_data.node);
+            },
+            .gig_for_array => {
+                const inst_data = self.code.extraData(Gir.Inst.GigForArray, extended.operand).data;
+                try stream.print("inputs={d}, body={d})) ", .{ inst_data.inputs_len, inst_data.body_len });
+                try self.writeSrcNode(stream, inst_data.node);
+            },
+            .gig_for_fold => {
+                const inst_data = self.code.extraData(Gir.Inst.GigForFold, extended.operand).data;
+                try stream.print("states={d}, inputs={d}, body={d})) ", .{ inst_data.states_len, inst_data.inputs_len, inst_data.body_len });
+                try self.writeSrcNode(stream, inst_data.node);
+            },
+            .gig_container_options => {
+                const inst_data = self.code.extraData(Gir.Inst.GigContainerOptions, extended.operand).data;
+                try stream.print("options={d})) ", .{inst_data.options_len});
                 try self.writeSrcNode(stream, inst_data.node);
             },
 

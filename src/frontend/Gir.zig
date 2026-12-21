@@ -281,6 +281,9 @@ pub const Inst = struct {
         /// Array concatenation. `a ++ b`
         /// Uses the `pl_node` union field. Payload is `Bin`.
         array_cat,
+        /// Array multiplication. `a ** b`
+        /// Uses the `pl_node` union field. Payload is `Bin`.
+        array_mul,
         /// `[N]T` syntax. No source location provided.
         /// Uses the `pl_node` union field. Payload is `Bin`. lhs is length, rhs is element type.
         array_type,
@@ -1150,6 +1153,7 @@ pub const Inst = struct {
                 .alloc_inferred_comptime_mut,
                 .make_ptr_const,
                 .array_cat,
+                .array_mul,
                 .array_type,
                 .array_type_sentinel,
                 .reify_int,
@@ -1447,6 +1451,7 @@ pub const Inst = struct {
                 .resolve_inferred_alloc,
                 .make_ptr_const,
                 .array_cat,
+                .array_mul,
                 .array_type,
                 .array_type_sentinel,
                 .reify_int,
@@ -1686,6 +1691,7 @@ pub const Inst = struct {
                 .param_anytype = .str_tok,
                 .param_anytype_comptime = .str_tok,
                 .array_cat = .pl_node,
+                .array_mul = .pl_node,
                 .array_type = .pl_node,
                 .array_type_sentinel = .pl_node,
                 .reify_int = .pl_node,
@@ -2229,6 +2235,19 @@ pub const Inst = struct {
         /// `with(target, updates)` pure functional unique value update expression (FBIP).
         /// `operand` is payload index to `BinNode` (`lhs` = target, `rhs` = updates).
         gig_unique_update,
+        /// Array literal containing one or more `..x` or `..@splat(v)` spread elements.
+        /// `operand` is payload index to `GigArraySpreadInit`.
+        gig_array_spread_init,
+        /// Placeholder value injected into `Sema.inst_map` for F1/F3 loop captures and fold states.
+        gig_loop_val,
+        /// Early-exit drop hook emitted via `Scope.Defer` inside F1/F3 loop bodies (`UnNode` -> loop inst).
+        gig_unwind_drops,
+        /// F1 array-producing `for` expression (`GigForArray`).
+        gig_for_array,
+        /// F3 fold `for (states; inputs) |caps| body [else else_body]` (`GigForFold`).
+        gig_for_fold,
+        /// F14 / F11 container header options (`struct(.must_consume, ...)`).
+        gig_container_options,
         /// `unsafe { ... }` explicit unsafe boundary block.
         /// `operand` is payload index to `GigUnsafeBlock` (trailing: `body_len` instructions).
         gig_unsafe_block,
@@ -3366,6 +3385,84 @@ pub const Inst = struct {
         name: NullTerminatedString,
     };
 
+    pub const GigArraySpreadItem = struct {
+        kind: u32,
+        value: Ref,
+        node: Ast.Node.Offset,
+
+        pub const elem: u32 = 0;
+        pub const spread_borrowed: u32 = 1;
+        pub const spread_owned: u32 = 2;
+        pub const spread_splat: u32 = 3;
+    };
+
+    /// Trailing: `items_len` `GigArraySpreadItem` structs.
+    pub const GigArraySpreadInit = struct {
+        node: Ast.Node.Offset,
+        explicit_ty: Ref,
+        inferred_elem_ty: Ref,
+        inferred_sentinel: Ref,
+        result_ty: Ref,
+        items_len: u32,
+    };
+
+    pub const GigForInput = struct {
+        /// bit 0: is_range, bit 1: is_moved_or_fresh, bit 2: is_discard, bit 3: is_ref_capture
+        flags: u32,
+        a: Ref,
+        b: Ref,
+        cap_inst: Inst.Index,
+        node: Ast.Node.Offset,
+
+        pub const flag_range: u32 = 1 << 0;
+        pub const flag_moved_or_fresh: u32 = 1 << 1;
+        pub const flag_discard: u32 = 1 << 2;
+        pub const flag_ref_capture: u32 = 1 << 3;
+    };
+
+    /// Trailing: `inputs_len` `GigForInput` structs, then `body_len` GIR `Inst.Index`es.
+    pub const GigForArray = struct {
+        node: Ast.Node.Offset,
+        result_ty: Ref,
+        body_break_target: Inst.Index,
+        inputs_len: u32,
+        body_len: u32,
+    };
+
+    pub const GigForFoldState = struct {
+        name: NullTerminatedString,
+        explicit_ty: Ref,
+        init_val: Ref,
+        state_inst: Inst.Index,
+        node: Ast.Node.Offset,
+    };
+
+    /// Trailing: `states_len` `GigForFoldState` structs, `inputs_len` `GigForInput` structs,
+    /// `body_len` GIR `Inst.Index`es, and `else_body_len` GIR `Inst.Index`es.
+    pub const GigForFold = struct {
+        node: Ast.Node.Offset,
+        body_break_target: Inst.Index,
+        else_break_target: Inst.Index,
+        states_len: u32,
+        inputs_len: u32,
+        body_len: u32,
+        else_body_len: u32,
+        has_else: u32,
+    };
+
+    pub const GigContainerOption = struct {
+        name: NullTerminatedString,
+        value: Ref,
+        node: Ast.Node.Offset,
+    };
+
+    /// Trailing: `options_len` `GigContainerOption` structs.
+    pub const GigContainerOptions = struct {
+        node: Ast.Node.Offset,
+        target_type: Ref,
+        options_len: u32,
+    };
+
     /// One step in a local variable place path (`p.f` or `p[i]`), stored trailing in `extra`.
     pub const GigPlaceStep = struct {
         /// `field` (0): `payload` is `NullTerminatedString` index into `string_bytes`.
@@ -4325,6 +4422,7 @@ fn findTrackableInner(
         .param_anytype,
         .param_anytype_comptime,
         .array_cat,
+        .array_mul,
         .array_type,
         .array_type_sentinel,
         .reify_int,
@@ -4604,6 +4702,10 @@ fn findTrackableInner(
                 .gig_move,
                 .gig_freeze,
                 .gig_unique_update,
+                .gig_array_spread_init,
+                .gig_loop_val,
+                .gig_unwind_drops,
+                .gig_container_options,
                 .gig_region_begin,
                 .gig_region_end,
                 .gig_scope_begin,
@@ -4627,6 +4729,25 @@ fn findTrackableInner(
                     const extra = gir.extraData(Gir.Inst.GigUnsafeBlock, extended.operand);
                     const body = gir.bodySlice(extra.end, extra.data.body_len);
                     try gir.findTrackableBody(gpa, contents, defers, body);
+                },
+                .gig_for_array => {
+                    const extra = gir.extraData(Gir.Inst.GigForArray, extended.operand);
+                    const input_words = @typeInfo(Gir.Inst.GigForInput).@"struct".field_names.len;
+                    const body_start = extra.end + extra.data.inputs_len * input_words;
+                    const body = gir.bodySlice(body_start, extra.data.body_len);
+                    try gir.findTrackableBody(gpa, contents, defers, body);
+                },
+                .gig_for_fold => {
+                    const extra = gir.extraData(Gir.Inst.GigForFold, extended.operand);
+                    const state_words = @typeInfo(Gir.Inst.GigForFoldState).@"struct".field_names.len;
+                    const input_words = @typeInfo(Gir.Inst.GigForInput).@"struct".field_names.len;
+                    const body_start = extra.end + extra.data.states_len * state_words + extra.data.inputs_len * input_words;
+                    const body = gir.bodySlice(body_start, extra.data.body_len);
+                    try gir.findTrackableBody(gpa, contents, defers, body);
+                    if (extra.data.has_else != 0) {
+                        const else_body = gir.bodySlice(body_start + extra.data.body_len, extra.data.else_body_len);
+                        try gir.findTrackableBody(gpa, contents, defers, else_body);
+                    }
                 },
 
                 // `@TypeOf` has a body.

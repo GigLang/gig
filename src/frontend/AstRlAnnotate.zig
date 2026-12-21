@@ -266,6 +266,7 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
         .less_than,
         .less_or_equal,
         .array_cat,
+        .array_mult,
         => {
             const lhs, const rhs = tree.nodeData(node).node_and_node;
             _ = try astrl.expr(lhs, block, ResultInfo.none);
@@ -438,6 +439,52 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
             }
         },
 
+        .for_fold => {
+            const full = tree.fullForFold(node).?;
+            const label: ?[]const u8 = if (full.label_token) |label_token| label: {
+                break :label try astrl.identString(label_token);
+            } else null;
+            for (full.ast.states) |st| {
+                const opt_ty, const init_expr = tree.nodeData(st).opt_node_and_node;
+                if (opt_ty.unwrap()) |ty_node| {
+                    _ = try astrl.expr(ty_node, block, ResultInfo.type_only);
+                    _ = try astrl.expr(init_expr, block, ResultInfo.type_only);
+                } else {
+                    _ = try astrl.expr(init_expr, block, ResultInfo.none);
+                }
+            }
+            for (full.ast.inputs) |input| {
+                if (tree.nodeTag(input) == .for_range) {
+                    const lhs, const opt_rhs = tree.nodeData(input).node_and_opt_node;
+                    _ = try astrl.expr(lhs, block, ResultInfo.type_only);
+                    if (opt_rhs.unwrap()) |rhs| {
+                        _ = try astrl.expr(rhs, block, ResultInfo.type_only);
+                    }
+                } else {
+                    _ = try astrl.expr(input, block, ResultInfo.none);
+                }
+            }
+            var new_block: Block = .{
+                .parent = block,
+                .label = label,
+                .is_loop = true,
+                .ri = ri,
+                .consumes_res_ptr = false,
+            };
+            _ = try astrl.expr(full.ast.then_expr, &new_block, ResultInfo.none);
+            const else_consumes_rl = if (full.ast.else_expr.unwrap()) |else_expr| else_rl: {
+                break :else_rl try astrl.expr(else_expr, block, ri);
+            } else false;
+            if (new_block.consumes_res_ptr or else_consumes_rl) {
+                try astrl.nodes_need_rl.putNoClobber(astrl.gpa, node, {});
+                return true;
+            } else {
+                return false;
+            }
+        },
+
+        .for_fold_init => return false,
+
         .slice_open => {
             const sliced, const start = tree.nodeData(node).node_and_node;
             _ = try astrl.expr(sliced, block, ResultInfo.none);
@@ -485,6 +532,21 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
         => return astrl.expr(tree.nodeData(node).node, block, ri),
         .unsafe_block => {
             _ = try astrl.expr(tree.nodeData(node).node, block, ResultInfo.none);
+            return false;
+        },
+        .unsafe_expr => {
+            _ = try astrl.expr(tree.nodeData(node).node_and_token[0], block, ResultInfo.none);
+            return false;
+        },
+        .array_spread => {
+            _ = try astrl.expr(tree.nodeData(node).node, block, ResultInfo.none);
+            return false;
+        },
+        .tuple_type, .tuple_type_comma => {
+            const elems = tree.extraDataSlice(tree.nodeData(node).extra_range, Ast.Node.Index);
+            for (elems) |elem| {
+                _ = try astrl.expr(elem, block, ResultInfo.type_only);
+            }
             return false;
         },
         .scope_block => {
@@ -558,6 +620,9 @@ fn expr(astrl: *AstRlAnnotate, node: Ast.Node.Index, block: ?*Block, ri: ResultI
             return false;
         },
 
+        .container_decl_options,
+        .container_decl_options_trailing,
+        .container_option,
         .container_decl,
         .container_decl_trailing,
         .container_decl_arg,

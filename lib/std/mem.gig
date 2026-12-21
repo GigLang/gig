@@ -1998,7 +1998,7 @@ fn anyBitPatternIsValid(comptime T: type) bool {
         .array => |info| anyBitPatternIsValid(info.child),
         .vector => |info| anyBitPatternIsValid(info.child),
         .@"struct" => |info| info.layout == .@"extern" and
-            (!@hasDecl(T, "unsafe_init") or !T.unsafe_init) and
+            !info.options.unsafe_init and
             allFieldsAnyBitPattern(info.field_types, 0),
         else => false,
     };
@@ -2790,86 +2790,51 @@ test sort {
 // value, so that it is real stack storage rather than a compile-time constant. The helpers below are that
 // scratch step; the library's own array-building code goes through them.
 
-fn Scratch(comptime T: type, comptime N: usize) type {
-    return struct { items: [N]T };
-}
-
 /// A copy of `a` in which element `i` is replaced by `value`.
 pub fn arrayWith(comptime T: type, comptime N: usize, a: [N]T, i: usize, value: T) [N]T {
+    comptime {
+        if (std.meta.isAffine(T)) {
+            @compileError("arrayWith does not support owned element type '" ++ @typeName(T) ++ "'");
+        }
+    }
     if (i >= N) @panic("arrayWith: index out of bounds");
-    const cell: Scratch(T, N) = .{ .items = a };
-    return unsafe blk: {
-        const items: [*]raw T = @ptrCast(@constCast(&cell.items));
-        items[i] = value;
-        const whole: *raw [N]T = @ptrCast(items);
-        break :blk whole.*;
-    };
+    return for (0..N) |k| if (k == i) value else a[k];
 }
 
 /// An array whose element `i` is `f(i)`.
 pub fn arrayGenerate(comptime T: type, comptime N: usize, f: anytype) [N]T {
-    if (N == 0) return .{};
-    const cell: Scratch(T, N) = .{ .items = @splat(f(0)) };
-    return unsafe blk: {
-        const items: [*]raw T = @ptrCast(@constCast(&cell.items));
-        generateLoopPlain(T, N, f, items, 1);
-        const whole: *raw [N]T = @ptrCast(items);
-        break :blk whole.*;
-    };
-}
-
-unsafe fn generateLoopPlain(comptime T: type, comptime N: usize, f: anytype, items: [*]raw T, i: usize) void {
-    if (i >= N) return;
-    items[i] = f(i);
-    tail return generateLoopPlain(T, N, f, items, i + 1);
+    comptime {
+        if (std.meta.isAffine(T)) {
+            @compileError("arrayGenerate does not support owned element type '" ++ @typeName(T) ++ "'");
+        }
+    }
+    return for (0..N) |k| f(k);
 }
 
 /// An array whose element `i` is `f(context, i)`. Gig has no closures: what `f` needs travels as `context`.
 pub fn arrayGenerateCtx(comptime T: type, comptime N: usize, context: anytype, f: anytype) [N]T {
-    if (N == 0) return .{};
-    const cell: Scratch(T, N) = .{ .items = @splat(f(context, 0)) };
-    return unsafe blk: {
-        const items: [*]raw T = @ptrCast(@constCast(&cell.items));
-        generateLoop(T, N, context, f, items, 1);
-        const whole: *raw [N]T = @ptrCast(items);
-        break :blk whole.*;
-    };
-}
-
-unsafe fn generateLoop(comptime T: type, comptime N: usize, context: anytype, f: anytype, items: [*]raw T, i: usize) void {
-    if (i >= N) return;
-    items[i] = f(context, i);
-    tail return generateLoop(T, N, context, f, items, i + 1);
+    comptime {
+        if (std.meta.isAffine(T)) {
+            @compileError("arrayGenerateCtx does not support owned element type '" ++ @typeName(T) ++ "'");
+        }
+    }
+    return for (0..N) |k| f(context, k);
 }
 
 /// The first `N` elements of `source` as an array. `source.len` must be at least `N`.
 pub fn arrayFromSlice(comptime T: type, comptime N: usize, source: []T) [N]T {
+    comptime {
+        if (std.meta.isAffine(T)) {
+            @compileError("arrayFromSlice does not support owned element type '" ++ @typeName(T) ++ "'");
+        }
+    }
     if (source.len < N) @panic("arrayFromSlice: slice is shorter than the array");
-    if (N == 0) return .{};
-    const cell: Scratch(T, N) = .{ .items = @splat(source[0]) };
-    return unsafe blk: {
-        const items: [*]raw T = @ptrCast(@constCast(&cell.items));
-        copyLoopPub(T, items, @ptrCast(source.ptr), 1, N);
-        const whole: *raw [N]T = @ptrCast(items);
-        break :blk whole.*;
-    };
-}
-
-unsafe fn copyLoopPub(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, n: usize) void {
-    if (idx >= n) return;
-    dst[idx] = src[idx];
-    tail return copyLoopPub(T, dst, src, idx + 1, n);
+    return for (0..N) |k| source[k];
 }
 
 /// Affine heap-allocated single value. Must be freed via `alloc.destroy(move box)`.
 pub fn OwnedBox(comptime T: type) type {
-    return struct {
-        pub const unsafe_init = true;
-        pub const SendRequiresSend = T;
-        pub unsafe fn unsafeSend() void {}
-        pub const SyncRequiresSync = T;
-        pub unsafe fn unsafeSync() void {}
-
+    return struct(.unsafe_init, .unsafe_send_if_send = T, .unsafe_sync_if_sync = T) {
         ptr: *raw T,
         owner_vtable: usize,
         owner_ptr: usize,
@@ -2900,13 +2865,7 @@ pub fn OwnedBox(comptime T: type) type {
 /// Affine heap-allocated contiguous slice.
 /// Consumed on `free`, `realloc`, or `set`, eliminating UAF and stale aliases.
 pub fn OwnedSlice(comptime T: type) type {
-    return struct {
-        pub const unsafe_init = true;
-        pub const SendRequiresSend = T;
-        pub unsafe fn unsafeSend() void {}
-        pub const SyncRequiresSync = T;
-        pub unsafe fn unsafeSync() void {}
-
+    return struct(.unsafe_init, .unsafe_send_if_send = T, .unsafe_sync_if_sync = T) {
         ptr: [*]raw T,
         len: usize,
         owner_vtable: usize,
@@ -2951,6 +2910,25 @@ pub fn OwnedSlice(comptime T: type) type {
                 const tmp = slice.ptr[i];
                 slice.ptr[i] = slice.ptr[j];
                 slice.ptr[j] = tmp;
+            }
+            return move slice;
+        }
+
+        /// Overwrites `vals.len` elements starting at `offset` in place.
+        /// Available only for non-owned element types; panics if out of bounds.
+        pub fn setSlice(slice: unique Self, offset: usize, vals: []T) unique Self {
+            comptime {
+                if (std.meta.isAffine(T)) {
+                    @compileError("OwnedSlice.setSlice does not support owned element type '" ++ @typeName(T) ++ "'");
+                }
+            }
+            if (offset > slice.len or vals.len > slice.len - offset) {
+                @panic("OwnedSlice.setSlice: index out of bounds");
+            }
+            unsafe {
+                for (vals, 0..) |v, k| {
+                    slice.ptr[offset + k] = v;
+                }
             }
             return move slice;
         }

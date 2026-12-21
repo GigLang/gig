@@ -114,6 +114,7 @@ pub const Token = struct {
         minus_pipe,
         minus_pipe_equal,
         asterisk,
+        asterisk_asterisk,
         asterisk_equal,
         asterisk_percent,
         asterisk_percent_equal,
@@ -246,6 +247,7 @@ pub const Token = struct {
                 .minus_pipe => "-|",
                 .minus_pipe_equal => "-|=",
                 .asterisk => "*",
+                .asterisk_asterisk => "**",
                 .asterisk_equal => "*=",
                 .asterisk_percent => "*%",
                 .asterisk_percent_equal => "*%=",
@@ -583,6 +585,10 @@ pub const Tokenizer = struct {
                 switch (self.buffer[self.index]) {
                     '=' => {
                         result.tag = .asterisk_equal;
+                        self.index += 1;
+                    },
+                    '*' => {
+                        result.tag = .asterisk_asterisk;
                         self.index += 1;
                     },
                     '%' => continue :state .asterisk_percent,

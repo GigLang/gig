@@ -64,7 +64,7 @@ Examples: `unique Connection`, `unique Buffer`, `!unique Packet`, `?unique Box(u
 
 #### Translation into C Code
 
-- **Zero-overhead type erasure:** `CType.lowerInner` (`src/codegen/c/type.zig`) and `fieldLocation` (`src/codegen/c.zig`) call `unwrapGigQual(zcu)`. `unique T` generates the **exact same C type and ABI layout** as `T`, and `!unique T` shares the exact same C error-union struct as `!T`. *(Current C-backend limitation: an anonymous tuple type containing a `unique` element currently fails to emit its C `struct` definition.)*
+- **Zero-overhead type erasure:** `CType.lowerInner` (`src/codegen/c/type.zig`) and `fieldLocation` (`src/codegen/c.zig`) call `unwrapGigQual(zcu)`. `unique T` generates the **exact same C type and ABI layout** as `T`, and `!unique T` shares the exact same C error-union struct as `!T` (including tuples containing `unique` elements).
 - **Destructor elaboration:** `Gig/Lower.zig` replaces live `gig_drop` instructions with direct `Air.call`s to `T.deinit` (or `if` / loop guards for composite optionals, error unions, tagged unions, and arrays).
 
 ```gig
@@ -343,11 +343,12 @@ scope(<IoExpr>) {
     ...
 }
 
-const val = scope blk: {
-    ...
-    break :blk result;
+const val = scope(io) blk: {
+    const t = spawn work(io);
+    break :blk try join t; // targets the scope's own label: drains without canceling
 };
 ```
+*(Value-producing scopes: `break :blk value` targeting the `scope`'s own block label `scope(io) blk: { ... }` is a normal exit and **drains** remaining tasks without canceling. A `break :outer value` targeting a label outside the `scope`, a `return`, or an unhandled `try` error is an early exit that **cancels and then drains** the scope.)*
 
 #### Semantics
 

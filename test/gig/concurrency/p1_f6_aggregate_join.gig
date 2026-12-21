@@ -1,0 +1,77 @@
+// EXPECT-OUTPUT: tup=11,22|arr=10,20,30|catch_drain=1|try_cancel=1
+const std = @import("std");
+
+const Flag = struct(.unsafe_sync) {
+    v: u32,
+    fn set(self: &Flag) void {
+        unsafe {
+            const p: *raw u32 = @ptrCast(@constCast(@as(*raw const u32, @ptrCast(&self.v))));
+            @atomicStore(u32, p, 1, .release);
+        }
+    }
+    fn get(self: &Flag) u32 {
+        return unsafe(@atomicLoad(u32, &self.v, .acquire));
+    }
+};
+
+fn add(a: u32, b: u32) u32 {
+    return a + b;
+}
+
+fn failFirst() error{Boom}!u32 {
+    return error.Boom;
+}
+
+fn secondWaitAndRecord(io: std.Io, canceled_out: &Flag, finished_out: &Flag) void {
+    _ = io.yield() catch {
+        canceled_out.set();
+        return;
+    };
+    if (io.isCanceled()) {
+        canceled_out.set();
+        return;
+    }
+    finished_out.set();
+}
+
+pub fn main() !void {
+    const fb = std.Io.FiberBackend.init();
+    const io = fb.io();
+
+    // 1. Tuple and array aggregate joins
+    const a, const b = scope(io) blk: {
+        break :blk join .{ spawn add(10, 1), spawn add(20, 2) };
+    };
+    const arr = scope(io) blk: {
+        break :blk join (for (1..4) |k| spawn add(@intCast(k * 10), 0));
+    };
+
+    // 2. `catch` on aggregate `join` does NOT cancel the scope (J2): second task runs to completion on drain.
+    const c_catch = Flag{ .v = 0 };
+    const f_catch = Flag{ .v = 0 };
+    scope(io) {
+        const res = join .{
+            spawn failFirst(),
+            spawn secondWaitAndRecord(io, &c_catch, &f_catch),
+        } catch null;
+        _ = res;
+    }
+
+    // 3. `try` on aggregate `join` exits the scope early and cancels the sibling task.
+    const c_try = Flag{ .v = 0 };
+    const f_try = Flag{ .v = 0 };
+    runCancelCase(io, &c_try, &f_try) catch {};
+
+    std.debug.print("tup={d},{d}|arr={d},{d},{d}|catch_drain={d}|try_cancel={d}\n", .{
+        a, b, arr[0], arr[1], arr[2], f_catch.get(), c_try.get(),
+    });
+}
+
+fn runCancelCase(io: std.Io, c_try: &Flag, f_try: &Flag) error{Boom}!void {
+    scope(io) {
+        _ = try join .{
+            spawn failFirst(),
+            spawn secondWaitAndRecord(io, c_try, f_try),
+        };
+    }
+}

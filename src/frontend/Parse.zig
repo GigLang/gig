@@ -991,7 +991,7 @@ fn expectStatement(p: *Parse, is_block_level: bool) Error!Node.Index {
     switch (p.tokenTag(p.tok_i)) {
         .keyword_region => return try p.expectRegionBlock(),
         .keyword_scope => return try p.expectScopeBlock(),
-        .keyword_unsafe => return try p.expectUnsafeBlock(),
+        .keyword_unsafe => if (p.tokenTag(p.tok_i + 1) != .l_paren) return try p.expectUnsafeBlock(),
         .keyword_defer => if (is_block_level) return p.addNode(.{
             .tag = .@"defer",
             .main_token = p.nextToken(),
@@ -1254,6 +1254,10 @@ fn parseLoopStatement(p: *Parse) !?Node.Index {
 
 fn parseForStatement(p: *Parse) !?Node.Index {
     const for_token = p.eatToken(.keyword_for) orelse return null;
+
+    if (p.forHeaderHasStateList()) {
+        return try p.parseForFoldBody(for_token, true);
+    }
 
     const scratch_top = p.scratch.items.len;
     defer p.scratch.shrinkRetainingCapacity(scratch_top);
@@ -1576,6 +1580,7 @@ const operTable = std.enums.directEnumArrayDefault(Token.Tag, OperInfo, .{ .prec
     .asterisk = .{ .prec = 70, .tag = .mul },
     .slash = .{ .prec = 70, .tag = .div },
     .percent = .{ .prec = 70, .tag = .mod },
+    .asterisk_asterisk = .{ .prec = 70, .tag = .array_mult },
     .asterisk_percent = .{ .prec = 70, .tag = .mul_wrap },
     .asterisk_pipe = .{ .prec = 70, .tag = .mul_sat },
 });
@@ -1925,9 +1930,8 @@ fn parsePrimaryExpr(p: *Parse) !?Node.Index {
         .keyword_region => return try p.expectRegionBlock(),
         .keyword_scope => return try p.expectScopeBlock(),
         .keyword_unsafe => {
-            if (p.tokenTag(p.tok_i + 1) == .keyword_fn) {
-                p.tok_i += 1;
-                return (try p.parseFnProto()).?;
+            if (p.tokenTag(p.tok_i + 1) == .keyword_fn or p.tokenTag(p.tok_i + 1) == .l_paren) {
+                return try p.parseCurlySuffixExpr();
             }
             return try p.expectUnsafeBlock();
         },
@@ -2029,6 +2033,169 @@ fn parseBlock(p: *Parse) !?Node.Index {
             .data = .{ .extra_range = try p.listToSpan(statements) },
         });
     }
+}
+
+fn forHeaderHasStateList(p: *const Parse) bool {
+    if (p.tokenTag(p.tok_i) != .l_paren) return false;
+    var i: TokenIndex = p.tok_i + 1;
+    var depth: usize = 0;
+    while (i < p.tokens.len) : (i += 1) {
+        switch (p.tokenTag(i)) {
+            .l_paren, .l_bracket, .l_brace => depth += 1,
+            .r_paren => {
+                if (depth == 0) return false;
+                depth -= 1;
+            },
+            .r_bracket, .r_brace => {
+                if (depth > 0) depth -= 1;
+            },
+            .semicolon => if (depth == 0) return true,
+            .eof => return false,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn parseForFoldPrefix(p: *Parse, states_range: *Node.SubRange, inputs_range: *Node.SubRange) Error!TokenIndex {
+    _ = try p.expectToken(.l_paren);
+
+    {
+        const states_top = p.scratch.items.len;
+        defer p.scratch.shrinkRetainingCapacity(states_top);
+
+        while (true) {
+            if (p.tokenTag(p.tok_i) == .semicolon) break;
+            const name_tok = try p.expectToken(.identifier);
+            const opt_ty: Node.OptionalIndex = if (p.eatToken(.colon) != null)
+                (try p.expectTypeExpr()).toOptional()
+            else
+                .none;
+            _ = try p.expectToken(.equal);
+            const init_expr = try p.expectExpr();
+            const state_node = try p.addNode(.{
+                .tag = .for_fold_init,
+                .main_token = name_tok,
+                .data = .{ .opt_node_and_node = .{ opt_ty, init_expr } },
+            });
+            try p.scratch.append(p.gpa, state_node);
+            switch (p.tokenTag(p.tok_i)) {
+                .comma => p.tok_i += 1,
+                .semicolon => break,
+                else => return p.failExpected(.semicolon),
+            }
+        }
+        if (p.scratch.items.len == states_top) {
+            return p.failExpected(.identifier);
+        }
+        states_range.* = try p.listToSpan(p.scratch.items[states_top..]);
+    }
+    _ = try p.expectToken(.semicolon);
+
+    {
+        const inputs_top = p.scratch.items.len;
+        defer p.scratch.shrinkRetainingCapacity(inputs_top);
+
+        while (true) {
+            var input = try p.expectExpr();
+            if (p.eatToken(.ellipsis2)) |ellipsis| {
+                input = try p.addNode(.{
+                    .tag = .for_range,
+                    .main_token = ellipsis,
+                    .data = .{ .node_and_opt_node = .{
+                        input,
+                        .fromOptional(try p.parseExpr()),
+                    } },
+                });
+            }
+            try p.scratch.append(p.gpa, input);
+            switch (p.tokenTag(p.tok_i)) {
+                .comma => p.tok_i += 1,
+                .r_paren => {
+                    p.tok_i += 1;
+                    break;
+                },
+                .colon, .r_brace, .r_bracket => return p.failExpected(.r_paren),
+                else => try p.warn(.expected_comma_after_for_operand),
+            }
+            if (p.eatToken(.r_paren)) |_| break;
+        }
+        inputs_range.* = try p.listToSpan(p.scratch.items[inputs_top..]);
+    }
+
+    const first_pipe = p.eatToken(.pipe) orelse {
+        try p.warn(.expected_loop_payload);
+        return p.tok_i;
+    };
+    const payload_tok = first_pipe + 1;
+
+    while (true) {
+        _ = p.eatToken(.asterisk);
+        _ = try p.expectToken(.identifier);
+        switch (p.tokenTag(p.tok_i)) {
+            .comma => p.tok_i += 1,
+            .pipe => {
+                p.tok_i += 1;
+                break;
+            },
+            else => try p.warn(.expected_comma_after_capture),
+        }
+        if (p.eatToken(.pipe)) |_| break;
+    }
+
+    return payload_tok;
+}
+
+fn parseForFoldBody(p: *Parse, for_token: TokenIndex, is_statement: bool) Error!Node.Index {
+    var states_range: Node.SubRange = undefined;
+    var inputs_range: Node.SubRange = undefined;
+    const payload_tok = try p.parseForFoldPrefix(&states_range, &inputs_range);
+
+    var else_expr: Node.OptionalIndex = .none;
+    var then_expr: Node.Index = undefined;
+    if (is_statement) {
+        var else_required = false;
+        var seen_semicolon = false;
+        then_expr = blk: {
+            const block_expr = try p.parseBlockExpr();
+            if (block_expr) |block| break :blk block;
+            const assign_expr = try p.parseAssignExpr() orelse {
+                return p.fail(.expected_block_or_assignment);
+            };
+            if (p.eatToken(.semicolon)) |_| {
+                seen_semicolon = true;
+                break :blk assign_expr;
+            }
+            else_required = true;
+            break :blk assign_expr;
+        };
+        if (!seen_semicolon and p.eatToken(.keyword_else) != null) {
+            else_expr = (try p.expectStatement(false)).toOptional();
+        } else if (else_required) {
+            try p.warn(.expected_semi_or_else);
+        }
+    } else {
+        then_expr = try p.expectExpr();
+        if (p.eatToken(.keyword_else) != null) {
+            else_expr = (try p.expectExpr()).toOptional();
+        }
+    }
+
+    return try p.addNode(.{
+        .tag = .for_fold,
+        .main_token = for_token,
+        .data = .{ .node_and_extra = .{
+            then_expr,
+            try p.addExtra(Node.ForFold{
+                .states_start = states_range.start,
+                .states_end = states_range.end,
+                .inputs_start = inputs_range.start,
+                .inputs_end = inputs_range.end,
+                .else_expr = else_expr,
+                .payload_token = payload_tok,
+            }),
+        } },
+    });
 }
 
 fn forPrefix(p: *Parse) Error!usize {
@@ -2188,7 +2355,14 @@ fn parseCurlySuffixExpr(p: *Parse) !?Node.Index {
 
     while (true) {
         if (p.eatToken(.r_brace)) |_| break;
-        const elem_init = try p.expectExpr();
+        const elem_init = if (p.eatToken(.ellipsis2)) |ellipsis|
+            try p.addNode(.{
+                .tag = .array_spread,
+                .main_token = ellipsis,
+                .data = .{ .node = try p.expectExpr() },
+            })
+        else
+            try p.expectExpr();
         try p.scratch.append(p.gpa, elem_init);
         switch (p.tokenTag(p.tok_i)) {
             .comma => p.tok_i += 1,
@@ -2283,6 +2457,17 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
             if (p.tokenTag(p.tok_i + 1) == .keyword_fn) {
                 p.tok_i += 1;
                 return (try p.parseFnProto()).?;
+            }
+            if (p.tokenTag(p.tok_i + 1) == .l_paren) {
+                const unsafe_tok = p.nextToken();
+                _ = p.assertToken(.l_paren);
+                const inner = try p.expectExpr();
+                const rparen = try p.expectToken(.r_paren);
+                return try p.addNode(.{
+                    .tag = .unsafe_expr,
+                    .main_token = unsafe_tok,
+                    .data = .{ .node_and_token = .{ inner, rparen } },
+                });
             }
             return try p.expectUnsafeBlock();
         },
@@ -2429,7 +2614,14 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
 
                 while (true) {
                     if (p.eatToken(.r_brace)) |_| break;
-                    const elem_init = try p.expectExpr();
+                    const elem_init = if (p.eatToken(.ellipsis2)) |ellipsis|
+                        try p.addNode(.{
+                            .tag = .array_spread,
+                            .main_token = ellipsis,
+                            .data = .{ .node = try p.expectExpr() },
+                        })
+                    else
+                        try p.expectExpr();
                     try p.scratch.append(p.gpa, elem_init);
                     switch (p.tokenTag(p.tok_i)) {
                         .comma => p.tok_i += 1,
@@ -2506,14 +2698,47 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                 });
             },
         },
-        .l_paren => return try p.addNode(.{
-            .tag = .grouped_expression,
-            .main_token = p.nextToken(),
-            .data = .{ .node_and_token = .{
-                try p.expectExpr(),
-                try p.expectToken(.r_paren),
-            } },
-        }),
+        .l_paren => {
+            const lparen = p.nextToken();
+            const first = try p.expectExpr();
+            if (p.eatToken(.comma) != null) {
+                // Convert leading `&T` parsed as `.address_of` in expression mode to `.shared_ref_type`.
+                var cur = first;
+                while (p.nodeTag(cur) == .address_of) {
+                    p.nodes.items(.tag)[@backingInt(cur)] = .shared_ref_type;
+                    cur = p.nodeData(cur).node;
+                }
+                const scratch_top = p.scratch.items.len;
+                defer p.scratch.shrinkRetainingCapacity(scratch_top);
+                try p.scratch.append(p.gpa, first);
+                var trailing_comma = true;
+                while (p.tokenTag(p.tok_i) != .r_paren) {
+                    const elem = try p.expectTypeExpr();
+                    try p.scratch.append(p.gpa, elem);
+                    if (p.eatToken(.comma) != null) {
+                        trailing_comma = true;
+                    } else {
+                        trailing_comma = false;
+                        break;
+                    }
+                }
+                _ = try p.expectToken(.r_paren);
+                const elems = p.scratch.items[scratch_top..];
+                return try p.addNode(.{
+                    .tag = if (trailing_comma) .tuple_type_comma else .tuple_type,
+                    .main_token = lparen,
+                    .data = .{ .extra_range = try p.listToSpan(elems) },
+                });
+            }
+            return try p.addNode(.{
+                .tag = .grouped_expression,
+                .main_token = lparen,
+                .data = .{ .node_and_token = .{
+                    first,
+                    try p.expectToken(.r_paren),
+                } },
+            });
+        },
         else => return null,
     }
 }
@@ -3108,84 +3333,115 @@ fn parseSuffixOp(p: *Parse, lhs: Node.Index) !?Node.Index {
 /// Caller must have already verified the first token.
 fn expectContainerDeclAuto(p: *Parse) !Node.Index {
     const main_token = p.nextToken();
-    const arg_expr = switch (p.tokenTag(main_token)) {
-        .keyword_opaque => null,
-        .keyword_struct, .keyword_enum => blk: {
-            if (p.eatToken(.l_paren)) |_| {
-                const expr = try p.expectExpr();
-                _ = try p.expectToken(.r_paren);
-                break :blk expr;
-            } else {
-                break :blk null;
-            }
-        },
-        .keyword_union => blk: {
-            if (p.eatToken(.l_paren)) |_| {
-                if (p.eatToken(.keyword_enum)) |_| {
-                    if (p.eatToken(.l_paren)) |_| {
-                        const enum_tag_expr = try p.expectExpr();
-                        _ = try p.expectToken(.r_paren);
-                        _ = try p.expectToken(.r_paren);
+    const main_tag = p.tokenTag(main_token);
+    if (main_tag != .keyword_opaque and main_tag != .keyword_struct and main_tag != .keyword_enum and main_tag != .keyword_union) {
+        p.tok_i -= 1;
+        return p.fail(.expected_container);
+    }
 
-                        _ = try p.expectToken(.l_brace);
-                        const members = try p.parseContainerMembers();
-                        const members_span = try members.toSpan(p);
-                        _ = try p.expectToken(.r_brace);
-                        return try p.addNode(.{
-                            .tag = switch (members.trailing) {
-                                true => .tagged_union_enum_tag_trailing,
-                                false => .tagged_union_enum_tag,
-                            },
-                            .main_token = main_token,
-                            .data = .{ .node_and_extra = .{
-                                enum_tag_expr,
-                                try p.addExtra(members_span),
-                            } },
-                        });
-                    } else {
-                        _ = try p.expectToken(.r_paren);
+    var arg_expr: ?Node.Index = null;
+    var enum_token: ?TokenIndex = null;
+    const opts_scratch_top = p.scratch.items.len;
+    defer p.scratch.shrinkRetainingCapacity(opts_scratch_top);
 
-                        _ = try p.expectToken(.l_brace);
-                        const members = try p.parseContainerMembers();
-                        _ = try p.expectToken(.r_brace);
-                        if (members.len <= 2) {
-                            return try p.addNode(.{
-                                .tag = switch (members.trailing) {
-                                    true => .tagged_union_two_trailing,
-                                    false => .tagged_union_two,
-                                },
-                                .main_token = main_token,
-                                .data = members.data,
-                            });
-                        } else {
-                            const span = try members.toSpan(p);
-                            return try p.addNode(.{
-                                .tag = switch (members.trailing) {
-                                    true => .tagged_union_trailing,
-                                    false => .tagged_union,
-                                },
-                                .main_token = main_token,
-                                .data = .{ .extra_range = span },
-                            });
-                        }
-                    }
-                } else {
-                    const expr = try p.expectExpr();
+    if (main_tag != .keyword_opaque and p.eatToken(.l_paren) != null) {
+        while (true) {
+            if (p.eatToken(.r_paren) != null) break;
+            if (p.tokenTag(p.tok_i) == .period and p.tokenTag(p.tok_i + 1) == .identifier) {
+                _ = p.nextToken(); // .
+                const opt_name_tok = p.nextToken(); // identifier
+                const opt_val: Node.OptionalIndex = if (p.eatToken(.equal) != null)
+                    (try p.expectExpr()).toOptional()
+                else
+                    .none;
+                const opt_node = try p.addNode(.{
+                    .tag = .container_option,
+                    .main_token = opt_name_tok,
+                    .data = .{ .opt_node = opt_val },
+                });
+                try p.scratch.append(p.gpa, opt_node);
+            } else if (main_tag == .keyword_union and enum_token == null and arg_expr == null and p.tokenTag(p.tok_i) == .keyword_enum) {
+                enum_token = p.nextToken();
+                if (p.eatToken(.l_paren) != null) {
+                    arg_expr = try p.expectExpr();
                     _ = try p.expectToken(.r_paren);
-                    break :blk expr;
                 }
+            } else if (arg_expr == null and enum_token == null) {
+                arg_expr = try p.expectExpr();
             } else {
-                break :blk null;
+                return p.failExpected(.r_paren);
             }
-        },
-        else => {
-            p.tok_i -= 1;
-            return p.fail(.expected_container);
-        },
-    };
+            if (p.eatToken(.comma) != null) {
+                continue;
+            }
+            _ = try p.expectToken(.r_paren);
+            break;
+        }
+    }
+
+    const opts_len = p.scratch.items.len - opts_scratch_top;
+    if (opts_len > 0) {
+        const options_span = try p.listToSpan(p.scratch.items[opts_scratch_top..]);
+        p.scratch.shrinkRetainingCapacity(opts_scratch_top);
+        _ = try p.expectToken(.l_brace);
+        const members = try p.parseContainerMembers();
+        const members_span = try members.toSpan(p);
+        const rbrace_token = try p.expectToken(.r_brace);
+        return try p.addNode(.{
+            .tag = if (members.trailing) .container_decl_options_trailing else .container_decl_options,
+            .main_token = main_token,
+            .data = .{ .extra_and_opt_node = .{
+                try p.addExtra(Node.ContainerDeclOptions{
+                    .options_start = options_span.start,
+                    .options_end = options_span.end,
+                    .members_start = members_span.start,
+                    .members_end = members_span.end,
+                    .enum_token = .fromOptional(enum_token),
+                    .rbrace_token = rbrace_token,
+                }),
+                .fromOptional(arg_expr),
+            } },
+        });
+    }
+
     _ = try p.expectToken(.l_brace);
     const members = try p.parseContainerMembers();
     _ = try p.expectToken(.r_brace);
+    if (enum_token != null) {
+        if (arg_expr) |enum_tag_expr| {
+            const members_span = try members.toSpan(p);
+            return try p.addNode(.{
+                .tag = switch (members.trailing) {
+                    true => .tagged_union_enum_tag_trailing,
+                    false => .tagged_union_enum_tag,
+                },
+                .main_token = main_token,
+                .data = .{ .node_and_extra = .{
+                    enum_tag_expr,
+                    try p.addExtra(members_span),
+                } },
+            });
+        } else if (members.len <= 2) {
+            return try p.addNode(.{
+                .tag = switch (members.trailing) {
+                    true => .tagged_union_two_trailing,
+                    false => .tagged_union_two,
+                },
+                .main_token = main_token,
+                .data = members.data,
+            });
+        } else {
+            const span = try members.toSpan(p);
+            return try p.addNode(.{
+                .tag = switch (members.trailing) {
+                    true => .tagged_union_trailing,
+                    false => .tagged_union,
+                },
+                .main_token = main_token,
+                .data = .{ .extra_range = span },
+            });
+        }
+    }
     if (arg_expr == null) {
         if (members.len <= 2) {
             return try p.addNode(.{
@@ -3406,6 +3662,32 @@ fn expectIf(p: *Parse, comptime bodyParseFn: fn (p: *Parse) Error!Node.Index) !N
 
 fn expectFor(p: *Parse, comptime bodyParseFn: fn (p: *Parse) Error!Node.Index) !Node.Index {
     const for_token = p.assertToken(.keyword_for);
+
+    if (p.forHeaderHasStateList()) {
+        var states_range: Node.SubRange = undefined;
+        var inputs_range: Node.SubRange = undefined;
+        const payload_tok = try p.parseForFoldPrefix(&states_range, &inputs_range);
+        const then_expr = try bodyParseFn(p);
+        const else_expr: Node.OptionalIndex = if (p.eatToken(.keyword_else) != null)
+            (try bodyParseFn(p)).toOptional()
+        else
+            .none;
+        return try p.addNode(.{
+            .tag = .for_fold,
+            .main_token = for_token,
+            .data = .{ .node_and_extra = .{
+                then_expr,
+                try p.addExtra(Node.ForFold{
+                    .states_start = states_range.start,
+                    .states_end = states_range.end,
+                    .inputs_start = inputs_range.start,
+                    .inputs_end = inputs_range.end,
+                    .else_expr = else_expr,
+                    .payload_token = payload_tok,
+                }),
+            } },
+        });
+    }
 
     const scratch_top = p.scratch.items.len;
     defer p.scratch.shrinkRetainingCapacity(scratch_top);

@@ -566,6 +566,7 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
         .add_wrap,
         .add_sat,
         .array_cat,
+        .array_mult,
         .bang_equal,
         .bit_and,
         .bit_or,
@@ -768,12 +769,49 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
             return renderToken(r, rparen, space);
         },
 
+        .unsafe_expr => {
+            const inner, const rparen = tree.nodeData(node).node_and_token;
+            const unsafe_tok = tree.nodeMainToken(node);
+            try renderToken(r, unsafe_tok, .none);
+            try ais.pushIndent(.normal);
+            try renderToken(r, unsafe_tok + 1, .none); // lparen
+            try renderExpression(r, inner, .none);
+            ais.popIndent();
+            return renderToken(r, rparen, space);
+        },
+
+        .array_spread => {
+            try renderToken(r, tree.nodeMainToken(node), .none);
+            return renderExpression(r, tree.nodeData(node).node, space);
+        },
+
+        .tuple_type, .tuple_type_comma => {
+            const lparen = tree.nodeMainToken(node);
+            const elems = tree.extraDataSlice(tree.nodeData(node).extra_range, Ast.Node.Index);
+            const rparen = tree.lastToken(node);
+            const trailing_comma = tree.nodeTag(node) == .tuple_type_comma;
+            try ais.pushIndent(.normal);
+            try renderToken(r, lparen, .none);
+            for (elems, 0..) |elem, i| {
+                const is_last = i + 1 == elems.len;
+                const elem_space: Space = if (is_last) .none else .comma_space;
+                try renderExpression(r, elem, elem_space);
+                if (is_last and trailing_comma and elems.len == 1) {
+                    try renderToken(r, tree.lastToken(elem) + 1, .none);
+                }
+            }
+            ais.popIndent();
+            return renderToken(r, rparen, space);
+        },
+
         .container_decl,
         .container_decl_trailing,
         .container_decl_arg,
         .container_decl_arg_trailing,
         .container_decl_two,
         .container_decl_two_trailing,
+        .container_decl_options,
+        .container_decl_options_trailing,
         .tagged_union,
         .tagged_union_trailing,
         .tagged_union_enum_tag,
@@ -957,6 +995,22 @@ fn renderExpression(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
         .for_simple,
         .@"for",
         => return renderFor(r, tree.fullFor(node).?, space),
+
+        .for_fold => return renderForFold(r, tree.fullForFold(node).?, space),
+
+        .for_fold_init => return renderForFoldInit(r, node, space),
+
+        .container_option => {
+            const name_tok = tree.nodeMainToken(node);
+            try renderToken(r, name_tok - 1, .none); // .
+            if (tree.nodeData(node).opt_node.unwrap()) |val_node| {
+                try renderToken(r, name_tok, .space);
+                try renderToken(r, name_tok + 1, .space); // =
+                return renderExpression(r, val_node, space);
+            } else {
+                return renderToken(r, name_tok, space);
+            }
+        },
 
         .if_simple,
         .@"if",
@@ -1575,6 +1629,91 @@ fn renderFor(r: *Render, for_node: Ast.full.For, space: Space) Error!void {
 
     const lparen = for_node.ast.for_token + 1;
     try renderParamList(r, lparen, for_node.ast.inputs, .space);
+
+    var cur = for_node.payload_token;
+    const pipe = std.mem.findScalarPos(Token.Tag, token_tags, cur, .pipe).?;
+    const capture_trailing_comma = token_tags[@intCast(pipe - 1)] == .comma;
+
+    if (capture_trailing_comma)
+        try ais.pushIndent(.normal);
+    try renderToken(r, cur - 1, if (capture_trailing_comma) .newline else .none); // |
+    while (true) {
+        if (token_tags[cur] == .asterisk) {
+            try renderToken(r, cur, .none); // *
+            cur += 1;
+        }
+        try renderIdentifier(r, cur, .none, .preserve_when_shadowing); // identifier
+        cur += 1;
+        if (token_tags[cur] == .comma) {
+            try renderToken(r, cur, if (capture_trailing_comma) .newline else .space); // ,
+            cur += 1;
+        }
+        if (token_tags[cur] == .pipe) {
+            break;
+        }
+    }
+    if (capture_trailing_comma)
+        ais.popIndent();
+
+    try renderThenElse(
+        r,
+        cur,
+        for_node.ast.then_expr,
+        for_node.else_token,
+        null,
+        for_node.ast.else_expr,
+        space,
+    );
+}
+
+fn renderForFoldInit(r: *Render, node: Ast.Node.Index, space: Space) Error!void {
+    const tree = r.tree;
+    const name_tok = tree.nodeMainToken(node);
+    const opt_ty, const init_expr = tree.nodeData(node).opt_node_and_node;
+    if (opt_ty.unwrap()) |ty_node| {
+        try renderIdentifier(r, name_tok, .none, .preserve_when_shadowing);
+        try renderToken(r, name_tok + 1, .space); // :
+        try renderExpression(r, ty_node, .space);
+        const eq_tok = tree.lastToken(ty_node) + 1;
+        try renderToken(r, eq_tok, .space); // =
+    } else {
+        try renderIdentifier(r, name_tok, .space, .preserve_when_shadowing);
+        try renderToken(r, name_tok + 1, .space); // =
+    }
+    try renderExpression(r, init_expr, space);
+}
+
+fn renderForFold(r: *Render, for_node: Ast.full.ForFold, space: Space) Error!void {
+    const tree = r.tree;
+    const ais = r.ais;
+    const token_tags = tree.tokens.items(.tag);
+
+    if (for_node.label_token) |label| {
+        try renderIdentifier(r, label, .none, .eagerly_unquote); // label
+        try renderToken(r, label + 1, .space); // :
+    }
+
+    if (for_node.inline_token) |inline_token| {
+        try renderToken(r, inline_token, .space); // inline
+    }
+
+    try renderToken(r, for_node.ast.for_token, .space); // for
+    const lparen = for_node.ast.for_token + 1;
+    try renderToken(r, lparen, .none); // (
+    for (for_node.ast.states, 0..) |st, i| {
+        const is_last = i + 1 == for_node.ast.states.len;
+        try renderForFoldInit(r, st, if (is_last) .none else .comma_space);
+    }
+    const last_state_tok = tree.lastToken(for_node.ast.states[for_node.ast.states.len - 1]);
+    const semi_tok = if (token_tags[last_state_tok + 1] == .comma) last_state_tok + 2 else last_state_tok + 1;
+    try renderToken(r, semi_tok, .space); // ;
+    for (for_node.ast.inputs, 0..) |inp, i| {
+        const is_last = i + 1 == for_node.ast.inputs.len;
+        try renderExpression(r, inp, if (is_last) .none else .comma_space);
+    }
+    const last_inp_tok = tree.lastToken(for_node.ast.inputs[for_node.ast.inputs.len - 1]);
+    const rparen = if (token_tags[last_inp_tok + 1] == .comma) last_inp_tok + 2 else last_inp_tok + 1;
+    try renderToken(r, rparen, .space); // )
 
     var cur = for_node.payload_token;
     const pipe = std.mem.findScalarPos(Token.Tag, token_tags, cur, .pipe).?;
@@ -2604,7 +2743,36 @@ fn renderContainerDecl(
     };
 
     var lbrace: Ast.TokenIndex = undefined;
-    if (container_decl.ast.enum_token) |enum_token| {
+    if (container_decl.ast.options.len > 0) {
+        try renderToken(r, container_decl.ast.main_token, .none); // struct/union/enum
+        const lparen = container_decl.ast.main_token + 1;
+        try renderToken(r, lparen, .none); // (
+        var has_prev = false;
+        if (container_decl.ast.enum_token) |enum_token| {
+            try renderToken(r, enum_token, .none); // enum
+            if (container_decl.ast.arg.unwrap()) |arg| {
+                try renderToken(r, enum_token + 1, .none); // (
+                try renderExpression(r, arg, .none);
+                try renderToken(r, tree.lastToken(arg) + 1, .none); // )
+            }
+            has_prev = true;
+        } else if (container_decl.ast.arg.unwrap()) |arg| {
+            try renderExpression(r, arg, .none);
+            has_prev = true;
+        }
+        for (container_decl.ast.options) |opt_node| {
+            if (has_prev) {
+                const comma_tok = tree.firstToken(opt_node) - 1;
+                try renderToken(r, comma_tok, .space);
+            }
+            try renderExpression(r, opt_node, .none);
+            has_prev = true;
+        }
+        const last_opt_tok = tree.lastToken(container_decl.ast.options[container_decl.ast.options.len - 1]);
+        const rparen = if (tree.tokenTag(last_opt_tok + 1) == .comma) last_opt_tok + 2 else last_opt_tok + 1;
+        try renderToken(r, rparen, .space); // )
+        lbrace = rparen + 1;
+    } else if (container_decl.ast.enum_token) |enum_token| {
         try renderToken(r, container_decl.ast.main_token, .none); // union
         try renderToken(r, enum_token - 1, .none); // lparen
         try renderToken(r, enum_token, .none); // enum
@@ -3463,6 +3631,7 @@ fn nodeIsIfForWhileSwitch(tag: Ast.Node.Tag) bool {
         .if_simple,
         .@"for",
         .for_simple,
+        .for_fold,
         .@"while",
         .while_simple,
         .while_cont,
@@ -3480,6 +3649,7 @@ fn nodeCausesSliceOpSpace(tag: Ast.Node.Tag) bool {
         .add_wrap,
         .add_sat,
         .array_cat,
+        .array_mult,
         .assign,
         .assign_add,
         .assign_add_wrap,

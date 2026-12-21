@@ -343,6 +343,11 @@ std_lang_decl_values: StdLangDecl.Memoized = .initFill(.none),
 /// `fn slice(self: &View) []u8 { return self.items; }` preserve exact `direct` vs `deref` provenance
 /// while wrappers like `fn grab(a: &Arena)` preserve direct loans on `a`.
 gig_return_summaries: std.AutoHashMapUnmanaged(InternPool.Index, GigReturnSummary) = .empty,
+/// F14 / F11: resolved header options for declared struct, union, and enum types.
+gig_type_options: std.AutoHashMapUnmanaged(InternPool.Index, GigTypeOptions) = .empty,
+/// F14 (H4b): non-fatal compiler warnings accumulated during compilation.
+warnings: std.ArrayListUnmanaged(Warning) = .empty,
+warning_dedup: std.StringHashMapUnmanaged(void) = .empty,
 
 incremental_debug_state: if (build_options.enable_debug_extensions) IncrementalDebugState else void =
     if (build_options.enable_debug_extensions) .init else {},
@@ -379,6 +384,126 @@ pub const DependencyReason = struct {
 /// store these in `Zcu.transitive_failed_analysis` and surface them in the incremental debug server
 /// (see `src/IncrementalDebugServer.zig`) because they are a useful debugging aid for bugs in
 /// incremental compilation.
+pub const GigTypeOptions = struct {
+    must_consume: bool = false,
+    interior_mutable: bool = false,
+    unsafe_init: bool = false,
+    unsafe_send: bool = false,
+    unsafe_send_if_send: InternPool.Index = .none,
+    unsafe_sync: bool = false,
+    unsafe_sync_if_sync: InternPool.Index = .none,
+    unsafe_sync_if_send: InternPool.Index = .none,
+    wipe_on_drop: bool = false,
+};
+
+pub const Warning = struct {
+    src_path: []u8,
+    line: u32,
+    col: u32,
+    source_line: []u8,
+    msg: []u8,
+};
+
+pub fn clearWarnings(zcu: *Zcu) void {
+    const gpa = zcu.gpa;
+    for (zcu.warnings.items) |w| {
+        gpa.free(w.src_path);
+        gpa.free(w.source_line);
+        gpa.free(w.msg);
+    }
+    zcu.warnings.clearRetainingCapacity();
+    var dit = zcu.warning_dedup.keyIterator();
+    while (dit.next()) |k| gpa.free(k.*);
+    zcu.warning_dedup.clearRetainingCapacity();
+}
+
+pub fn addWarning(zcu: *Zcu, src_loc: LazySrcLoc, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+    const gpa = zcu.gpa;
+    const msg = try std.fmt.allocPrint(gpa, fmt, args);
+    errdefer gpa.free(msg);
+
+    var src_path: []u8 = undefined;
+    var source_line: []u8 = undefined;
+    var line: u32 = 0;
+    var col: u32 = 0;
+
+    const resolved = src_loc.upgrade(zcu);
+    if (resolved.file_scope.getSource(zcu)) |source| {
+        const span = resolved.span(zcu) catch Ast.Span{ .start = 0, .end = 0, .main = 0 };
+        const lc = std.zig.findLineColumn(source, span.main);
+        line = @intCast(lc.line);
+        col = @intCast(lc.column);
+        src_path = try std.fmt.allocPrint(gpa, "{f}", .{resolved.file_scope.path.fmt(zcu.comp)});
+        source_line = try gpa.dupe(u8, lc.source_line);
+    } else |_| {
+        src_path = try gpa.dupe(u8, "<unknown>");
+        source_line = try gpa.dupe(u8, "");
+    }
+    errdefer gpa.free(src_path);
+    errdefer gpa.free(source_line);
+
+    const key = try std.fmt.allocPrint(gpa, "{s}:{d}:{d}:{s}", .{ src_path, line, col, msg });
+    const gop = try zcu.warning_dedup.getOrPut(gpa, key);
+    if (gop.found_existing) {
+        gpa.free(key);
+        gpa.free(src_path);
+        gpa.free(source_line);
+        gpa.free(msg);
+        return;
+    }
+    try zcu.warnings.append(gpa, .{
+        .src_path = src_path,
+        .line = line,
+        .col = col,
+        .source_line = source_line,
+        .msg = msg,
+    });
+}
+
+pub fn gigTypeIsWipeOnDrop(zcu: *const Zcu, ty: Type) bool {
+    const base = ty.unwrapGigQual(zcu);
+    if (zcu.gig_type_options.get(base.toIntern())) |opts| {
+        return opts.wipe_on_drop;
+    }
+    return false;
+}
+
+pub fn gigTypeHasWipeOnDrop(zcu: *const Zcu, ty: Type, depth: u8) bool {
+    if (depth > 64 or ty.toIntern() == .none or ty.isGenericPoison()) return false;
+    const ip = &zcu.intern_pool;
+    const base = ty.unwrapGigQual(zcu);
+    if (zcu.gigTypeIsWipeOnDrop(base)) return true;
+    return switch (ip.indexToKey(base.toIntern())) {
+        .opt_type => |child| zcu.gigTypeHasWipeOnDrop(.fromInterned(child), depth + 1),
+        .error_union_type => |eu| zcu.gigTypeHasWipeOnDrop(.fromInterned(eu.payload_type), depth + 1),
+        .array_type => |arr| arr.len > 0 and zcu.gigTypeHasWipeOnDrop(.fromInterned(arr.child), depth + 1),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (zcu.gigTypeHasWipeOnDrop(.fromInterned(ft), depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            const st = ip.loadStructType(base.toIntern());
+            if (st.layout == .@"packed") break :blk false;
+            for (st.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (zcu.gigTypeHasWipeOnDrop(.fromInterned(ft), depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            const un = ip.loadUnionType(base.toIntern());
+            for (un.field_types.get(ip)) |ft| {
+                if (ft == .none) continue;
+                if (zcu.gigTypeHasWipeOnDrop(.fromInterned(ft), depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
 pub const TransitiveFailureReason = union(enum) {
     astgen_error,
     dependency_loop,
@@ -505,6 +630,7 @@ pub const StdLangDecl = enum {
     @"Type.Struct",
     @"Type.Struct.FieldAttributes",
     @"Type.ContainerLayout",
+    @"Type.TypeOptions",
     @"Type.Opaque",
     @"Type.Spirv",
     @"Type.Spirv.Image",
@@ -597,6 +723,7 @@ pub const StdLangDecl = enum {
             .@"Type.Struct",
             .@"Type.Struct.FieldAttributes",
             .@"Type.ContainerLayout",
+            .@"Type.TypeOptions",
             .@"Type.Opaque",
             .@"Type.Spirv",
             .@"Type.Spirv.Image",
@@ -2148,6 +2275,10 @@ pub const SrcLoc = struct {
             .tuple_field_type, .tuple_field_init => |field_info| {
                 const tree = try src_loc.file_scope.getTree(zcu);
                 const node = field_info.tuple_decl_node_offset.toAbsolute(src_loc.base_node);
+                if (tree.nodeTag(node) == .tuple_type or tree.nodeTag(node) == .tuple_type_comma) {
+                    const elems = tree.extraDataSlice(tree.nodeData(node).extra_range, Ast.Node.Index);
+                    return tree.nodeToSpan(elems[field_info.elem_index]);
+                }
                 var buf: [2]Ast.Node.Index = undefined;
                 const container_decl = tree.fullContainerDecl(&buf, node) orelse
                     return tree.nodeToSpan(node);
@@ -2996,6 +3127,10 @@ pub fn deinit(zcu: *Zcu) void {
 
         zcu.test_functions.deinit(gpa);
         zcu.gig_return_summaries.deinit(gpa);
+        zcu.gig_type_options.deinit(gpa);
+        zcu.clearWarnings();
+        zcu.warnings.deinit(gpa);
+        zcu.warning_dedup.deinit(gpa);
 
         for (zcu.global_assembly.values()) |s| {
             gpa.free(s);

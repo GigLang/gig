@@ -1737,11 +1737,11 @@ const Checker = struct {
         if (c.sema.gig_bound_drops.contains(place)) return true;
         const ps = state.places.get(place) orelse return true;
         if (ps == .moved or ps == .empty) return true;
-        if (ps == .maybe_moved) return false;
 
-        // An unqualified struct or tuple without its own destructor (including inside a non-`unique`
+        // An unqualified struct, tuple, or array without its own destructor (including inside a non-`unique`
         // optional or error union, e.g. `if (move opt) |pair|` or `const a, const n = try mkTuple()`)
-        // is consumed when every affine field of it has been consumed or bound.
+        // is consumed when every affine field or element has been consumed or bound (even if one branch
+        // consumed the aggregate whole and another consumed each affine child, leaving `place` as `.maybe_moved`).
         var inner = c.air.typeOfIndex(place, ip);
         while (true) {
             if (inner.isUnique(zcu)) return false;
@@ -1753,6 +1753,17 @@ const Checker = struct {
             }
         }
         const base = inner.unwrapGigQual(zcu);
+        if (base.zigTypeTag(zcu) == .array) {
+            const elem_ty = base.childType(zcu);
+            if (!elem_ty.isAffine(zcu)) return false;
+            const len: usize = @intCast(base.arrayLen(zcu));
+            if (len == 0) return true;
+            for (0..len) |ei| {
+                const ep = c.field_canon.get(.{ .parent = place, .index = @intCast(ei) }) orelse return false;
+                if (!c.isTempFullyConsumed(state, ep)) return false;
+            }
+            return true;
+        }
         if (base.zigTypeTag(zcu) != .@"struct") return false;
         const field_count = base.structFieldCount(zcu);
         var any_affine = false;
@@ -2212,7 +2223,7 @@ const Checker = struct {
                 if ((sum.direct_mask & mask) != 0) break :blk .direct;
                 if ((sum.deref_mask & mask) != 0) break :blk .deref;
                 break :blk .none;
-            } else .direct;
+            } else if (arg_ty.canCarryOrigin(zcu)) .direct else .none;
 
             // `region(p.*)`: the result takes the borrows that are stored in what `p` points to. When the
             // pointee type cannot hold a borrow there is nothing to take.
@@ -2756,9 +2767,16 @@ const Checker = struct {
                             // stored again by `continue :sw`, including when the stored value is an
                             // interned constant): the place and its parts are whole again (O2).
                             const dst_place = c.placeOf(state, dst_idx);
-                            c.placeRedefined(state, dst_place);
-                            try state.places.put(c.gpa, dst_place, .initialized);
-                            try c.place_reset_sites.put(c.gpa, inst, dst_place);
+                            if (c.sema.gig_fold_slot_stores.contains(inst)) {
+                                // Stage 2b (L1/L2): store is always into an empty fold slot; no drop flag needed.
+                                std.debug.assert(state.places.get(dst_place) == .moved);
+                                c.placeRedefined(state, dst_place);
+                                try state.places.put(c.gpa, dst_place, .initialized);
+                            } else {
+                                c.placeRedefined(state, dst_place);
+                                try state.places.put(c.gpa, dst_place, .initialized);
+                                try c.place_reset_sites.put(c.gpa, inst, dst_place);
+                            }
                         }
                     }
                 },
@@ -2789,45 +2807,52 @@ const Checker = struct {
                                     @panic("internal compiler error: load of owned value through unlinked pointer (I1a)");
                                 }
                             }
-                            // Destructured tuple/struct fields get independent affine places so
-                            // moving one field (e.g. `raw_req`) does not falsely conflict with
-                            // sibling fields (e.g. `conn1`).
-                            const place_id = c.placeOf(state, ptr_idx);
-                            try c.putAlias(state, inst, place_id);
-                            if (!state.places.contains(place_id)) {
-                                try state.places.put(c.gpa, place_id, .initialized);
-                            }
-                            if (c.sema.gig_bound_drops.contains(inst)) {
-                                try c.sema.gig_bound_drops.put(c.sema.gpa, place_id, {});
-                            }
-                            if (c.sema.gig_with_targets.get(inst)) |with_target| {
-                                if (with_target.toIndex()) |wt_idx| {
-                                    const wt_ty = c.air.typeOf(with_target, ip);
-                                    if (wt_ty.isAffine(zcu)) {
-                                        const wt_root = c.placeOf(state, wt_idx);
-                                        if (!state.parted.contains(wt_root)) {
-                                            try c.checkNotMoved(state, with_target);
-                                        } else if (state.places.get(wt_root)) |ps| {
-                                            if (ps == .moved or ps == .maybe_moved) {
-                                                return c.fail("use of moved value of type '{f}'", .{wt_ty.fmt(zcu)});
+                            if (c.sema.gig_fold_slot_loads.contains(inst)) {
+                                // Stage 2b (L1/L3): move the fold slot into an independent immutable iteration binding.
+                                const slot_place = c.placeOf(state, ptr_idx);
+                                try state.places.put(c.gpa, slot_place, .moved);
+                                try state.places.put(c.gpa, inst, .initialized);
+                            } else {
+                                // Destructured tuple/struct fields get independent affine places so
+                                // moving one field (e.g. `raw_req`) does not falsely conflict with
+                                // sibling fields (e.g. `conn1`).
+                                const place_id = c.placeOf(state, ptr_idx);
+                                try c.putAlias(state, inst, place_id);
+                                if (!state.places.contains(place_id)) {
+                                    try state.places.put(c.gpa, place_id, .initialized);
+                                }
+                                if (c.sema.gig_bound_drops.contains(inst)) {
+                                    try c.sema.gig_bound_drops.put(c.sema.gpa, place_id, {});
+                                }
+                                if (c.sema.gig_with_targets.get(inst)) |with_target| {
+                                    if (with_target.toIndex()) |wt_idx| {
+                                        const wt_ty = c.air.typeOf(with_target, ip);
+                                        if (wt_ty.isAffine(zcu)) {
+                                            const wt_root = c.placeOf(state, wt_idx);
+                                            if (!state.parted.contains(wt_root)) {
+                                                try c.checkNotMoved(state, with_target);
+                                            } else if (state.places.get(wt_root)) |ps| {
+                                                if (ps == .moved or ps == .maybe_moved) {
+                                                    return c.fail("use of moved value of type '{f}'", .{wt_ty.fmt(zcu)});
+                                                }
                                             }
-                                        }
-                                        try c.checkNoLiveBorrow(state, wt_root, inst, null, "move");
-                                        try state.places.put(c.gpa, wt_root, .moved);
-                                        try c.noteParted(state, wt_root);
-                                        const gop = try c.consumers.getOrPut(c.gpa, wt_root);
-                                        if (!gop.found_existing) gop.value_ptr.* = .empty;
-                                        for (gop.value_ptr.items) |known| {
-                                            if (known == inst) break;
-                                        } else try gop.value_ptr.append(c.gpa, inst);
-                                        if (!c.sema.gig_inst_src.contains(inst)) {
-                                            if (c.sema.gig_inst_src.get(wt_idx)) |ref_src| {
-                                                try c.inst_src.put(c.arena, inst, ref_src);
+                                            try c.checkNoLiveBorrow(state, wt_root, inst, null, "move");
+                                            try state.places.put(c.gpa, wt_root, .moved);
+                                            try c.noteParted(state, wt_root);
+                                            const gop = try c.consumers.getOrPut(c.gpa, wt_root);
+                                            if (!gop.found_existing) gop.value_ptr.* = .empty;
+                                            for (gop.value_ptr.items) |known| {
+                                                if (known == inst) break;
+                                            } else try gop.value_ptr.append(c.gpa, inst);
+                                            if (!c.sema.gig_inst_src.contains(inst)) {
+                                                if (c.sema.gig_inst_src.get(wt_idx)) |ref_src| {
+                                                    try c.inst_src.put(c.arena, inst, ref_src);
+                                                }
                                             }
                                         }
                                     }
+                                    try c.registerOwnedTemp(state, place_id);
                                 }
-                                try c.registerOwnedTemp(state, place_id);
                             }
                         } else if (state.activeRegionForHandle(ptr_idx)) |rf| {
                             try c.putAlias(state, inst, rf.handle_inst);
@@ -3388,8 +3413,14 @@ const Checker = struct {
                             !res_ty.isRawPtr(zcu);
                         const is_qual_unwrap_bitcast = tag == .bit_cast and op_ty.isAffine(zcu) and
                             op_ty.unwrapGigQual(zcu).eql(res_ty.unwrapGigQual(zcu));
-                        if (is_make_ptr_const or is_linked_safe_ptr or res_ty.isAffine(zcu) or is_qual_unwrap_bitcast) {
+                        if (is_make_ptr_const or is_linked_safe_ptr or is_qual_unwrap_bitcast) {
                             try c.putAlias(state, inst, root);
+                        } else if (res_ty.isAffine(zcu)) {
+                            if (op_ty.isAffine(zcu) or state.places.contains(root)) {
+                                try c.putAlias(state, inst, root);
+                            } else {
+                                try state.places.put(c.gpa, inst, .initialized);
+                            }
                         }
                     }
                     const eff_orig = if (res_ty.containsTaskHandle(zcu)) orig else orig.withoutTask();
@@ -3436,18 +3467,40 @@ const Checker = struct {
                 },
 
                 .slice_elem_val, .ptr_elem_val, .array_elem_val => {
-                    try c.checkNotMoved(state, data.bin_op.lhs);
+                    const destructure_idx = if (tag == .array_elem_val) c.sema.gig_destructure_elems.get(inst) else null;
+                    if (destructure_idx != null) {
+                        try c.checkNotMovedProjection(state, data.bin_op.lhs);
+                    } else {
+                        try c.checkNotMoved(state, data.bin_op.lhs);
+                    }
                     try c.checkNotMoved(state, data.bin_op.rhs);
                     const res_ty = c.air.typeOfIndex(inst, ip);
                     if (res_ty.isAffine(zcu)) {
-                        const lhs_ty = c.air.typeOf(data.bin_op.lhs, ip);
-                        const is_raw_indexing = tag == .ptr_elem_val and lhs_ty.isRawPtr(zcu);
-                        if (!is_raw_indexing) {
-                            return c.fail("cannot move or copy unique value of type '{f}' out of array or slice by index; borrow the element with '&' instead", .{res_ty.fmt(zcu)});
+                        if (destructure_idx) |elem_idx| {
+                            if (data.bin_op.lhs.toIndex()) |lhs_idx| {
+                                const lhs_ty = c.air.typeOf(data.bin_op.lhs, ip);
+                                const parent_place = c.placeOf(state, lhs_idx);
+                                if (!state.places.contains(parent_place) and lhs_ty.isAffine(zcu)) {
+                                    try state.places.put(c.gpa, parent_place, .initialized);
+                                }
+                                const elem_place = try c.fieldPlace(parent_place, elem_idx, inst);
+                                try c.ptr_place.put(c.gpa, inst, elem_place);
+                                if (!state.places.contains(elem_place)) {
+                                    try state.places.put(c.gpa, elem_place, .initialized);
+                                }
+                            } else {
+                                try state.places.put(c.gpa, inst, .initialized);
+                            }
+                        } else {
+                            const lhs_ty = c.air.typeOf(data.bin_op.lhs, ip);
+                            const is_raw_indexing = tag == .ptr_elem_val and lhs_ty.isRawPtr(zcu);
+                            if (!is_raw_indexing) {
+                                return c.fail("cannot move or copy unique value of type '{f}' out of array or slice by index; borrow the element with '&' instead", .{res_ty.fmt(zcu)});
+                            }
+                            try state.places.put(c.gpa, inst, .initialized);
                         }
-                        try state.places.put(c.gpa, inst, .initialized);
                     }
-                    if (res_ty.containsBorrow(zcu)) {
+                    if (res_ty.containsBorrow(zcu) or res_ty.containsTaskHandle(zcu)) {
                         var is_local_slot = false;
                         var orig: Origin = if (tag == .ptr_elem_val) blk: {
                             if (data.bin_op.lhs.toIndex()) |lhs_idx| {
@@ -3461,8 +3514,9 @@ const Checker = struct {
                         if (!orig.isStatic() and !is_local_slot and tag != .array_elem_val and !hasBackingRawPtr(res_ty, zcu)) {
                             orig = try orig.promoteDirectParamsToDeref(c.arena);
                         }
-                        if (!orig.isStatic()) {
-                            try state.origins.put(c.gpa, inst, orig);
+                        const eff_orig = if (res_ty.containsTaskHandle(zcu)) orig else orig.withoutTask();
+                        if (!eff_orig.isStatic() and (res_ty.containsBorrow(zcu) or eff_orig.hasTask())) {
+                            try state.origins.put(c.gpa, inst, eff_orig);
                         }
                     }
                 },

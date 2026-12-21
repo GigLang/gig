@@ -158,6 +158,158 @@ const Lowerer = struct {
         });
     }
 
+    fn emitWipePlace(
+        l: *Lowerer,
+        out_insts: *std.ArrayListUnmanaged(Air.Inst.Index),
+        operand: Air.Inst.Ref,
+        operand_is_ptr: bool,
+        val_ty: Type,
+    ) Sema.CompileError!void {
+        const zcu = l.pt.zcu;
+        const ip = &zcu.intern_pool;
+        const place_ptr: Air.Inst.Ref = if (operand_is_ptr)
+            operand
+        else if (operand.toIndex()) |op_idx| blk: {
+            const op_tag = l.sema.air_instructions.items(.tag)[@backingInt(op_idx)];
+            if (op_tag == .load) {
+                const ptr = l.sema.air_instructions.items(.data)[@backingInt(op_idx)].ty_op.operand;
+                if (ptr.toIndex()) |pidx| {
+                    const ptag = l.sema.air_instructions.items(.tag)[@backingInt(pidx)];
+                    if (ptag == .alloc or ptag == .ptr_cast) break :blk ptr;
+                }
+            }
+            return;
+        } else return;
+
+        const base = val_ty.unwrapGigQual(zcu);
+        if (zcu.gigTypeIsWipeOnDrop(base)) {
+            const abi_size = base.abiSize(zcu);
+            if (abi_size == 0) return;
+            const byte_arr_ty = try l.pt.arrayType(.{ .len = abi_size, .child = .u8_type });
+            const vol_ptr_ty = try l.pt.ptrType(.{
+                .child = byte_arr_ty.toIntern(),
+                .flags = .{ .size = .one, .is_volatile = true },
+                .gig_flags = .{ .is_raw = true },
+            });
+            const cast_idx = try l.appendAirInst(.{
+                .tag = .ptr_cast,
+                .data = .{ .ty_op = .{ .ty = vol_ptr_ty, .operand = place_ptr } },
+            });
+            try out_insts.append(l.gpa, cast_idx);
+            const memset_idx = try l.appendAirInst(.{
+                .tag = .memset,
+                .data = .{ .bin_op = .{ .lhs = cast_idx.toRef(), .rhs = .zero_u8 } },
+            });
+            try out_insts.append(l.gpa, memset_idx);
+            return;
+        }
+
+        switch (base.zigTypeTag(zcu)) {
+            .optional => {
+                const child_ty = base.optionalChild(zcu);
+                if (!zcu.gigTypeHasWipeOnDrop(child_ty, 0)) return;
+                const is_nn = try l.appendAirInst(.{ .tag = .is_non_null_ptr, .data = .{ .un_op = place_ptr } });
+                try out_insts.append(l.gpa, is_nn);
+                var then_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                defer then_insts.deinit(l.gpa);
+                const child_ptr_ty = try l.pt.singleMutPtrType(child_ty);
+                const pl_ptr = try l.appendAirInst(.{
+                    .tag = .optional_payload_ptr,
+                    .data = .{ .ty_op = .{ .ty = child_ptr_ty, .operand = place_ptr } },
+                });
+                try then_insts.append(l.gpa, pl_ptr);
+                try l.emitWipePlace(&then_insts, pl_ptr.toRef(), true, child_ty);
+                try l.emitGuardedSubBody(out_insts, is_nn.toRef(), then_insts.items);
+            },
+            .error_union => {
+                const pl_ty = base.errorUnionPayload(zcu);
+                if (!zcu.gigTypeHasWipeOnDrop(pl_ty, 0)) return;
+                const is_ok = try l.appendAirInst(.{ .tag = .is_non_err_ptr, .data = .{ .un_op = place_ptr } });
+                try out_insts.append(l.gpa, is_ok);
+                var then_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                defer then_insts.deinit(l.gpa);
+                const pl_ptr_ty = try l.pt.singleMutPtrType(pl_ty);
+                const pl_ptr = try l.appendAirInst(.{
+                    .tag = .unwrap_errunion_payload_ptr,
+                    .data = .{ .ty_op = .{ .ty = pl_ptr_ty, .operand = place_ptr } },
+                });
+                try then_insts.append(l.gpa, pl_ptr);
+                try l.emitWipePlace(&then_insts, pl_ptr.toRef(), true, pl_ty);
+                try l.emitGuardedSubBody(out_insts, is_ok.toRef(), then_insts.items);
+            },
+            .array => {
+                const elem_ty = base.childType(zcu);
+                const len = base.arrayLen(zcu);
+                if (len == 0 or !zcu.gigTypeHasWipeOnDrop(elem_ty, 0)) return;
+                const elem_ptr_ty = try l.pt.singleMutPtrType(elem_ty);
+                var i: u64 = len;
+                while (i > 0) {
+                    i -= 1;
+                    const idx_ref = Air.internedToRef((try l.pt.intValue(.usize, i)).toIntern());
+                    try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Bin).@"struct".field_names.len);
+                    const bin_pl = l.sema.addExtraAssumeCapacity(Air.Bin{ .lhs = place_ptr, .rhs = idx_ref });
+                    const ep_idx = try l.appendAirInst(.{
+                        .tag = .ptr_elem_ptr,
+                        .data = .{ .ty_pl = .{ .ty = elem_ptr_ty, .payload = bin_pl } },
+                    });
+                    try out_insts.append(l.gpa, ep_idx);
+                    try l.emitWipePlace(out_insts, ep_idx.toRef(), true, elem_ty);
+                }
+            },
+            .@"struct" => {
+                var fi: usize = base.structFieldCount(zcu);
+                while (fi > 0) {
+                    fi -= 1;
+                    const fty = base.fieldType(fi, zcu);
+                    if (!zcu.gigTypeHasWipeOnDrop(fty, 0)) continue;
+                    const field_ptr_ty = try l.pt.singleMutPtrType(fty);
+                    try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.StructField).@"struct".field_names.len);
+                    const sf_pl = l.sema.addExtraAssumeCapacity(Air.StructField{
+                        .struct_operand = place_ptr,
+                        .field_index = @intCast(fi),
+                    });
+                    const fp_idx = try l.appendAirInst(.{
+                        .tag = .struct_field_ptr,
+                        .data = .{ .ty_pl = .{ .ty = field_ptr_ty, .payload = sf_pl } },
+                    });
+                    try out_insts.append(l.gpa, fp_idx);
+                    try l.emitWipePlace(out_insts, fp_idx.toRef(), true, fty);
+                }
+            },
+            .@"union" => {
+                const tag_ty = base.unionTagType(zcu) orelse return;
+                const uo = zcu.typeToUnion(base).?;
+                const ftypes = uo.field_types.get(ip);
+                const tag_idx = try l.appendAirInst(.{
+                    .tag = .get_union_tag,
+                    .data = .{ .ty_op = .{ .ty = tag_ty, .operand = place_ptr } },
+                });
+                try out_insts.append(l.gpa, tag_idx);
+                for (ftypes, 0..) |ft_ip, fi| {
+                    const fty: Type = .fromInterned(ft_ip);
+                    if (!zcu.gigTypeHasWipeOnDrop(fty, 0)) continue;
+                    const want_tag = try l.pt.enumValueFieldIndex(tag_ty, @intCast(fi));
+                    const eq_idx = try l.appendAirInst(.{
+                        .tag = .cmp_eq,
+                        .data = .{ .bin_op = .{ .lhs = tag_idx.toRef(), .rhs = Air.internedToRef(want_tag.toIntern()) } },
+                    });
+                    try out_insts.append(l.gpa, eq_idx);
+                    var then_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
+                    defer then_insts.deinit(l.gpa);
+                    const fptr_ty = try l.pt.singleMutPtrType(fty);
+                    const fptr_idx = try l.appendAirInst(.{
+                        .tag = .ptr_cast,
+                        .data = .{ .ty_op = .{ .ty = fptr_ty, .operand = place_ptr } },
+                    });
+                    try then_insts.append(l.gpa, fptr_idx);
+                    try l.emitWipePlace(&then_insts, fptr_idx.toRef(), true, fty);
+                    try l.emitGuardedSubBody(out_insts, eq_idx.toRef(), then_insts.items);
+                }
+            },
+            else => {},
+        }
+    }
+
     fn emitDropOfValue(
         l: *Lowerer,
         out_insts: *std.ArrayListUnmanaged(Air.Inst.Index),
@@ -433,6 +585,9 @@ const Lowerer = struct {
                             drop_val = ld_val.toRef();
                         }
                         try l.emitDropOfValue(&else_insts, drop_val, val_ty, drop.deinit_fn);
+                        if (zcu.gigTypeHasWipeOnDrop(val_ty, 0)) {
+                            try l.emitWipePlace(&else_insts, operand, drop.operand_is_ptr != 0, val_ty);
+                        }
                         const else_br = try l.appendAirInst(.{ .tag = .br, .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } } });
                         try else_insts.append(l.gpa, else_br);
 
@@ -464,7 +619,8 @@ const Lowerer = struct {
                         continue;
                     }
 
-                    if (drop.operand_is_ptr == 0 and drop.deinit_fn != .none) {
+                    const has_wipe = zcu.gigTypeHasWipeOnDrop(val_ty, 0);
+                    if (drop.operand_is_ptr == 0 and drop.deinit_fn != .none and !has_wipe) {
                         try l.sema.air_extra.ensureUnusedCapacity(l.gpa, @typeInfo(Air.Call).@"struct".field_names.len + 1);
                         const call_payload = l.sema.addExtraAssumeCapacity(Air.Call{ .args_len = 1 });
                         l.sema.air_extra.appendAssumeCapacity(@backingInt(operand));
@@ -476,7 +632,7 @@ const Lowerer = struct {
                         var body_insts: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
                         defer body_insts.deinit(l.gpa);
                         var drop_val = operand;
-                        if (drop.operand_is_ptr != 0) {
+                        if (drop.operand_is_ptr != 0 and val_ty.isAffine(zcu)) {
                             const load_idx = try l.appendAirInst(.{
                                 .tag = .load,
                                 .data = .{ .ty_op = .{ .ty = val_ty, .operand = operand } },
@@ -485,6 +641,9 @@ const Lowerer = struct {
                             drop_val = load_idx.toRef();
                         }
                         try l.emitDropOfValue(&body_insts, drop_val, val_ty, drop.deinit_fn);
+                        if (has_wipe) {
+                            try l.emitWipePlace(&body_insts, operand, drop.operand_is_ptr != 0, val_ty);
+                        }
                         const br_idx = try l.appendAirInst(.{
                             .tag = .br,
                             .data = .{ .br = .{ .block_inst = inst, .operand = .void_value } },

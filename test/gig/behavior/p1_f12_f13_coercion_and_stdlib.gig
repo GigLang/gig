@@ -1,0 +1,87 @@
+// EXPECT-OUTPUT: f12=he:hi|f13=81:true:<Secret: redacted>:110
+const std = @import("std");
+
+// F12: unannotated fn -> region(p) and region(p, p.*) fn pointers
+fn head(s: []u8, n: usize) []u8 {
+    return s[0..n];
+}
+
+fn applyHead(f: &fn (s: []u8, n: usize) region(s) []u8, s: []u8) region(s) []u8 {
+    return f(s, 2);
+}
+
+const Wrap = struct {
+    s: []u8,
+};
+
+fn unwrap(w: &Wrap) []u8 {
+    return w.s;
+}
+
+fn applyUnwrap(f: &fn (w: &Wrap) region(w, w.*) []u8, w: &Wrap) region(w, w.*) []u8 {
+    return f(w);
+}
+
+// F13: stdlib helpers
+fn sq(i: usize) u32 {
+    return @intCast(i * i);
+}
+
+fn addK(k: u32, i: usize) u32 {
+    return k + @as(u32, @intCast(i));
+}
+
+const Secret = struct(.wipe_on_drop) {
+    bytes: [8]u8,
+    pub fn format(_: Secret, w: &std.Io.Writer) std.Io.Writer.Error!void {
+        return std.crypto.formatRedacted("Secret", w);
+    }
+};
+
+fn waveWorker(io: std.Io, vals: []u32, idx: usize) std.Io.Cancelable!u32 {
+    try io.checkCancel();
+    return vals[idx] * 2;
+}
+
+fn addAcc(acc: u32, x: u32) u32 {
+    return acc + x;
+}
+
+pub fn main() !void {
+    const h = applyHead(&head, "hello");
+    const w_val: Wrap = .{ .s = "hi" };
+    const u = applyUnwrap(&unwrap, &w_val);
+
+    // Comptime std.mem array helpers via F1
+    const ct_gen = comptime std.mem.arrayGenerate(u32, 4, &sq);
+    const ct_with = comptime std.mem.arrayWith(u32, 4, ct_gen, 2, 99);
+    const ct_ctx = comptime std.mem.arrayGenerateCtx(u32, 3, @as(u32, 10), &addK);
+    const ct_from = comptime std.mem.arrayFromSlice(u32, 3, &ct_with);
+    comptime {
+        if (ct_gen[3] != 9 or ct_with[2] != 99 or ct_ctx[2] != 12 or ct_from[2] != 99) @compileError("ct mem");
+    }
+
+    // Runtime std.mem.arrayGenerate with N=100 (Stage 2a loop)
+    const rt_gen = std.mem.arrayGenerate(u32, 100, &sq);
+
+    // OwnedSlice.setSlice
+    const alloc = std.heap.page_allocator;
+    const s0 = try alloc.alloc(u8, 8, 0);
+    const s1 = (move s0).setSlice(2, "abcd");
+    const ok_slice = std.mem.eql(u8, s1.asSlice()[2..6], "abcd");
+    alloc.free(u8, move s1);
+
+    // std.crypto.formatRedacted
+    const fx = std.Io.Writer.Fixed(64).init();
+    const w = fx.writer();
+    const sec: Secret = .{ .bytes = @splat(0x42) };
+    try w.print("{f}", .{sec});
+
+    // std.Io.reduceWaves (F1 + F3 + F6)
+    const fb = std.Io.FiberBackend.init();
+    const io = fb.io();
+    const items = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    const total = try std.Io.reduceWaves(u32, 4, io, items.len, 0, items[0..], waveWorker, addAcc);
+
+    std.debug.print("f12={s}:{s}|f13={d}:{}:{s}:{d}\n", .{ h, u, rt_gen[9], ok_slice, fx.buffered(), total });
+}
