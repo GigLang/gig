@@ -1,0 +1,30 @@
+// EXPECT-ERROR: :15:16: error: reading a non-atomic compound field of a concurrent interior-mutable type requires an 'unsafe' block or 'unsafe fn'
+// The deprecated spelling of the markers must restrict a type like the header spelling does. An unlocked read
+// of a compound field from another file saw the pair half-updated (tens of thousands of times in one run).
+const std = @import("std");
+const Pair = @import("legacy_sync_marker_pair_type.gig").Pair;
+
+fn writer(p: &Pair, k: u32) void {
+    if (k == 0) return;
+    p.bump();
+    tail return writer(p, k - 1);
+}
+
+fn reader(p: &Pair, k: u32, torn: u32) u32 {
+    if (k == 0) return torn;
+    const w = p.words;
+    tail return reader(p, k - 1, torn + @intFromBool(w[0] != w[1]));
+}
+
+pub fn main() void {
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    const p = Pair.init();
+    scope(th.io()) {
+        const w = spawn writer(&p, 3000000);
+        const r = spawn reader(&p, 3000000, 0);
+        join w;
+        const torn = join r;
+        if (torn != 0) std.debug.print("MEMORY-UNSAFE: a safe reader saw a half-updated value {d} times\n", .{torn});
+    }
+}

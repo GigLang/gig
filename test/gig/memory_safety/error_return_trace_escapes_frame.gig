@@ -1,0 +1,33 @@
+// EXPECT-ERROR: :28:23: error: calling a function with a raw pointer parameter or return type requires an 'unsafe' block or 'unsafe fn'
+// A function with a calling convention of its own sets the error trace up in its own frame. The pointer that
+// `@errorReturnTrace()` returns must not leave that frame as a value that safe code can write through: the
+// write below landed in a local array of `victim`.
+const std = @import("std");
+
+fn fails() !void {
+    return error.Oops;
+}
+
+noinline fn getTrace(n: u64) callconv(.c) @TypeOf(@errorReturnTrace()) {
+    fails() catch {};
+    if (n == 0) return null;
+    return @errorReturnTrace();
+}
+
+noinline fn victim(t: @TypeOf(@errorReturnTrace())) u64 {
+    var a: [1024]u64 = @splat(1);
+    a[0] = std.process.args().count();
+    if (t) |tr| tr.index = 0xdead;
+    var sum: u64 = 0;
+    var i: usize = 0;
+    while (i < a.len) : (i += 1) sum += a[i];
+    return sum;
+}
+
+pub fn main() void {
+    const t = getTrace(std.process.args().count());
+    const s = victim(t);
+    if (s != 1024) {
+        std.debug.print("MEMORY-UNSAFE: a local array of 'victim' was overwritten through a dangling trace pointer (sum {d})\n", .{s});
+    }
+}

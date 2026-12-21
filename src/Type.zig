@@ -210,6 +210,31 @@ pub fn containsRawPtr(ty: Type, zcu: *const Zcu) bool {
     };
 }
 
+/// Returns true if `ty` holds a raw pointer inside a struct or union: a value that safe code can pass
+/// around and call methods on, but whose pointer the checker gives no origin unless the type also
+/// holds a borrow. A bare raw pointer does not count (every use of it requires `unsafe`), and a raw
+/// pointer behind a safe borrow does not either (the borrow is tracked).
+pub fn containsEncapsulatedRawPtr(ty: Type, zcu: *const Zcu) bool {
+    if (ty.toIntern() == .none) return false;
+    const ip = &zcu.intern_pool;
+    const base = ip.unwrapGigQual(ty.toIntern());
+    if (base == .none) return false;
+    return switch (ip.indexToKey(base)) {
+        .opt_type => |child| Type.fromInterned(child).containsEncapsulatedRawPtr(zcu),
+        .error_union_type => |eu| Type.fromInterned(eu.payload_type).containsEncapsulatedRawPtr(zcu),
+        .array_type => |arr| Type.fromInterned(arr.child).containsEncapsulatedRawPtr(zcu),
+        .vector_type => |vec| Type.fromInterned(vec.child).containsEncapsulatedRawPtr(zcu),
+        .tuple_type => |tup| blk: {
+            for (tup.types.get(ip)) |ft| {
+                if (Type.fromInterned(ft).containsEncapsulatedRawPtr(zcu)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type, .union_type => Type.fromInterned(base).containsRawPtr(zcu),
+        else => false,
+    };
+}
+
 /// Shared predicate (F12 R1): true iff a value of type `ty` can carry any lifetime, borrow, region,
 /// task-handle, or raw-pointer origin. Shared between `Sema` (fn-pointer coercion) and `Gig/Check`.
 pub fn canCarryOrigin(ty: Type, zcu: *const Zcu) bool {

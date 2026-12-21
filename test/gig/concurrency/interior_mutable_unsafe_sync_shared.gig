@@ -1,0 +1,82 @@
+// EXPECT-STDOUT: interior-mutable-sync-ok:40000:6
+// An interior-mutable type that promises `.unsafe_sync` (it only uses atomic operations) is shared between
+// thread tasks, by reference and as a global constant. One without the promise stays usable inside one task,
+// and a copy of it can be handed to a task.
+const std = @import("std");
+
+const AtomicCounter = struct(.interior_mutable, .unsafe_sync) {
+    n: u64,
+
+    pub fn init() AtomicCounter {
+        return .{ .n = 0 };
+    }
+
+    pub fn bump(self: &AtomicCounter) void {
+        unsafe {
+            const p: *raw AtomicCounter = @ptrCast(@constCast(self));
+            _ = @atomicRmw(u64, &p.n, .Add, 1, .monotonic);
+        }
+    }
+
+    pub fn get(self: &AtomicCounter) u64 {
+        return unsafe(@atomicLoad(u64, &@as(*raw AtomicCounter, @ptrCast(@constCast(self))).n, .acquire));
+    }
+};
+
+const LocalCounter = struct(.interior_mutable) {
+    n: u64,
+
+    noinline fn init(n: u64) LocalCounter {
+        return .{ .n = n };
+    }
+
+    pub fn bump(self: &LocalCounter) void {
+        unsafe {
+            const p: *raw LocalCounter = @ptrCast(@constCast(self));
+            p.n = p.n + 1;
+        }
+    }
+
+    pub fn get(self: &LocalCounter) u64 {
+        return unsafe(@as(*raw LocalCounter, @ptrCast(@constCast(self))).n);
+    }
+};
+
+const global_hits: AtomicCounter = .{ .n = 0 };
+
+fn work(c: &AtomicCounter, k: u32) void {
+    if (k == 0) return;
+    c.bump();
+    global_hits.bump();
+    tail return work(c, k - 1);
+}
+
+fn bumpTwice(c: &LocalCounter) u64 {
+    c.bump();
+    c.bump();
+    return c.get();
+}
+
+fn ownCopy(c: LocalCounter) u64 {
+    return bumpTwice(&c);
+}
+
+pub fn main() void {
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    const shared = AtomicCounter.init();
+    const local = LocalCounter.init(4);
+    const copied = scope(th.io()) s: {
+        const a = spawn work(&shared, 10000);
+        const b = spawn work(&shared, 10000);
+        const c = spawn ownCopy(local);
+        join a;
+        join b;
+        break :s join c;
+    };
+    local.bump();
+    std.debug.assert(shared.get() == 20000);
+    std.debug.assert(local.get() == 5);
+    const out = std.Io.Writer.stdout();
+    out.print("interior-mutable-sync-ok:{d}:{d}\n", .{ shared.get() + global_hits.get(), copied }) catch {};
+}

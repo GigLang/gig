@@ -47,6 +47,10 @@ result (`if (c) .{ ... } else move b`). A second name in a block that runs on so
 is such a transfer too (`const b = move a;`, `if (move opt) |v|`, `switch (move u)`): without `move` the
 value would be destroyed under the second name, and a destructor sets no flag.
 
+An owned value of a type with `.interior_mutable` state is one object wherever it is bound: what its `&self`
+methods write is what its destructor and its next owner see, also when it is bound to a `const` or passed as
+a parameter.
+
 ### Borrows, `freeze` and regions
 
 `&T` and `[]T` are shared and read-only. While one is alive the value cannot be moved, consumed, frozen or
@@ -57,7 +61,9 @@ is rejected if any borrow is still alive. A `frozen T` can be shared freely, inc
 function's stack frame, is a compile error. Functions can say which input regions a result borrows from
 (`return_regions` in `std.lang.Type.Fn.Attributes`). The annotation is part of the function's type: a
 function coerces to a function pointer type that carries an annotation only if it promises no more than that
-type does.
+type does. The result type has to hold a borrow for the annotation to mean something: a view type that holds
+only a raw pointer carries its lifetime in a zero-length borrow field (`_borrowed: [0]&T = .{}`), and an
+annotation on a function that returns such a type without one is an error.
 
 ### Destructors and linear types
 
@@ -86,6 +92,11 @@ canceling. Any exit past the `scope` (an unhandled `try` error, `return`, or `br
 By default tasks are cooperative fibers (`std.lang.yieldNow()` and `checkCancel()` are the suspension and
 cancellation points). `scope(io)` with `std.Io.Threaded` runs each task on its own OS thread.
 
+What a task receives is checked for thread safety whichever backend runs it. A value that is shared (`&T`,
+`[]T`, `frozen T`, a container-level `const`) must be `Sync`: no raw pointer and no `.interior_mutable` type,
+unless the type promises `.unsafe_sync`. An interior-mutable type without that promise can still be used inside
+one task, and a copy of it can be handed to another.
+
 ### `for` capture ownership vs `catch` captures
 
 By-value captures of owned (`unique` / `must_consume`) elements in `for` (statement `for`, array-producing
@@ -110,6 +121,9 @@ untagged unions, `@export`/`@extern` and calls to `unsafe fn` are only allowed i
 `unsafe fn`. The check applies wherever code is evaluated, also in the operand of `@TypeOf` and in a
 function that is called at compile time. The runtime itself (fibers, threads, the region arena) is written in
 Gig with `unsafe` blocks.
+
+`@errorReturnTrace()` returns a raw pointer (`?*raw std.lang.StackTrace`): the trace lives in a stack frame
+that the compiler knows no lifetime for, so reading or writing it is a raw-pointer access.
 
 `std.lang.Optimize.runtimeSafety()` reports the default for an optimization mode. It returns `true`
 for `.debug`, `.safe`, `.fast` and `.small`. A local `@setRuntimeSafety(false)` requires an `unsafe`

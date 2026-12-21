@@ -1,0 +1,144 @@
+// EXPECT-STDOUT: const:12/12|param:31/31|moved:41/41|alias:52/52|field:61/61|literal:71/71|returned:81/81|branch:91/91|tail:103/103|payload:111/111|pair:121,221/221|/121|wrapped:131/131|flagged:142/142|
+// An owned value of an interior-mutable type is one object: what its `&self` methods write is what its
+// destructor and its next owner see, whether it is bound to a `const`, passed as a parameter or reached
+// through a second name. (The compiler keeps such a value in a slot once its address is taken.)
+const std = @import("std");
+
+const Cell = struct(.interior_mutable) {
+    n: u64,
+
+    noinline fn init(n: u64) unique Cell {
+        return .{ .n = n };
+    }
+
+    pub fn bump(self: &Cell) void {
+        unsafe {
+            const p: *raw Cell = @ptrCast(@constCast(self));
+            p.n = p.n + 1;
+        }
+    }
+
+    pub fn get(self: &Cell) u64 {
+        return unsafe(@as(*raw Cell, @ptrCast(@constCast(self))).n);
+    }
+
+    pub fn deinit(self: unique Cell) void {
+        std.Io.Writer.stdout().print("/{d}|", .{self.n}) catch {};
+    }
+};
+
+const Holder = struct {
+    cell: unique Cell,
+    tag: u8,
+};
+
+noinline fn makeOpt(n: u64) ?unique Cell {
+    return Cell.init(n);
+}
+
+noinline fn makePair(n: u64) (unique Cell, unique Cell) {
+    return .{ Cell.init(n), Cell.init(n + 100) };
+}
+
+noinline fn take(c: unique Cell) void {
+    label("flagged", &c);
+}
+
+fn label(name: []u8, c: &Cell) void {
+    std.Io.Writer.stdout().print("{s}:{d}", .{ name, c.get() }) catch {};
+}
+
+noinline fn param(c: unique Cell) void {
+    c.bump();
+    label("param", &c);
+}
+
+noinline fn bumpAndReturn(c: unique Cell) unique Cell {
+    c.bump();
+    return c;
+}
+
+noinline fn tailLoop(c: unique Cell, n: u32) void {
+    if (n == 0) {
+        label("tail", &c);
+        return;
+    }
+    c.bump();
+    tail return tailLoop(move c, n - 1);
+}
+
+pub fn main() void {
+    {
+        const a = Cell.init(10);
+        a.bump();
+        a.bump();
+        label("const", &a);
+    }
+    param(Cell.init(30));
+    {
+        const a = Cell.init(40);
+        a.bump();
+        const b = move a;
+        label("moved", &b);
+    }
+    {
+        const a = Cell.init(50);
+        a.bump();
+        const b = a;
+        b.bump();
+        label("alias", &a);
+    }
+    {
+        const h: Holder = .{ .cell = Cell.init(60), .tag = 1 };
+        h.cell.bump();
+        label("field", &h.cell);
+    }
+    {
+        const a = Cell.init(70);
+        a.bump();
+        const h: Holder = .{ .cell = a, .tag = 2 };
+        label("literal", &h.cell);
+    }
+    {
+        const r = bumpAndReturn(Cell.init(80));
+        label("returned", &r);
+    }
+    {
+        const a = Cell.init(90);
+        a.bump();
+        const kept = if (std.process.args().count() > 100) Cell.init(0) else move a;
+        label("branch", &kept);
+    }
+    tailLoop(Cell.init(100), 3);
+    {
+        // A capture by value is a second name of the payload.
+        const o = makeOpt(110);
+        if (o) |*c| c.bump();
+        if (o) |c| label("payload", &c);
+    }
+    {
+        // So are the names of a destructuring.
+        const pair = makePair(120);
+        pair[0].bump();
+        pair[1].bump();
+        const a, const b = pair;
+        std.Io.Writer.stdout().print("pair:{d},{d}", .{ a.get(), b.get() }) catch {};
+    }
+    {
+        const a = Cell.init(130);
+        a.bump();
+        const o: ?unique Cell = a;
+        if (move o) |c| label("wrapped", &c);
+    }
+    {
+        // `move a` is the store of a drop flag here, and its result lives in a slot of its own.
+        const a = Cell.init(140);
+        a.bump();
+        if (std.process.args().count() == 1) {
+            const b = move a;
+            b.bump();
+            take(move b);
+        }
+    }
+    std.debug.writeStdout("\n");
+}

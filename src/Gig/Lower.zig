@@ -36,6 +36,10 @@ const Lowerer = struct {
     region_deinit_fn: ?Air.Inst.Ref = null,
     /// Instruction-to-replacement ref forwarding map (`gig_move`, `gig_join`).
     forward_map: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Ref) = .empty,
+    /// Where `remapRef` puts the reads it makes for the instruction that is being rewritten: an owned value
+    /// that lives in a slot (`Sema.gig_owner_slots`) is read from the slot at each use. Null while the
+    /// instruction at hand must see the value the slot was made from (the store that fills the slot).
+    slot_reads: ?*std.ArrayListUnmanaged(SlotRead) = null,
     /// The runtime drop flags the checker asked for, and the `alloc` of each one.
     flags: *const Check.Flags,
     flag_allocs: []Air.Inst.Index = &.{},
@@ -500,11 +504,48 @@ const Lowerer = struct {
         }
     }
 
-    fn remapRef(l: *const Lowerer, ref: Air.Inst.Ref) Air.Inst.Ref {
+    const SlotRead = struct {
+        /// The value as it was when its slot was made.
+        value: Air.Inst.Index,
+        /// The `load` of the slot that stands for it in the instruction being rewritten.
+        load: Air.Inst.Index,
+    };
+
+    fn remapRef(l: *Lowerer, ref: Air.Inst.Ref) Allocator.Error!Air.Inst.Ref {
         var cur = ref;
         var steps: usize = 0;
         while (steps < 32) : (steps += 1) {
             const idx = cur.toIndex() orelse return cur;
+            if (l.slot_reads) |pending| {
+                // An owned value of an interior-mutable type whose address was taken lives in its slot:
+                // `&self` methods write the slot, so a use of the value reads the slot as it is now. The
+                // checker has made sure that the value is still owned here and, where it is handed on, that
+                // no borrow of it is alive.
+                if (l.sema.gig_owner_slots.get(idx)) |slot_ptr| {
+                    for (pending.items) |r| {
+                        if (r.value == idx) return r.load.toRef();
+                    }
+                    const air_view: Air = .{
+                        .instructions = l.sema.air_instructions.slice(),
+                        .extra = l.sema.air_extra,
+                    };
+                    const zcu = l.pt.zcu;
+                    // The type comes from the slot: the instruction that made the value may have been
+                    // rewritten by now (a flagged `move` becomes the store of its flag).
+                    const val_ty = air_view.typeOf(slot_ptr, &zcu.intern_pool).childType(zcu);
+                    // Capacity was reserved by `rewriteSlice`, so this does not move the instruction list.
+                    if (l.sema.air_instructions.len == l.sema.air_instructions.capacity) {
+                        @panic("internal compiler error: no capacity reserved for the read of an owner slot");
+                    }
+                    const ld: Air.Inst.Index = @fromBackingInt(@intCast(l.sema.air_instructions.len));
+                    l.sema.air_instructions.appendAssumeCapacity(.{
+                        .tag = .load,
+                        .data = .{ .ty_op = .{ .ty = val_ty, .operand = slot_ptr } },
+                    });
+                    try pending.append(l.gpa, .{ .value = idx, .load = ld });
+                    return ld.toRef();
+                }
+            }
             if (l.forward_map.get(idx)) |next| {
                 cur = next;
             } else {
@@ -512,6 +553,35 @@ const Lowerer = struct {
             }
         }
         return cur;
+    }
+
+    /// Whether `inst` reads owned values from their slots. The store that fills a slot does not (the slot
+    /// is empty before it), and neither does debug information.
+    fn readsOwnerSlots(l: *const Lowerer, inst: Air.Inst.Index) bool {
+        const tag = l.sema.air_instructions.items(.tag)[@backingInt(inst)];
+        switch (tag) {
+            .dbg_var_val, .dbg_var_ptr, .dbg_arg_inline, .dbg_stmt, .dbg_empty_stmt => return false,
+            .store, .store_safe => {
+                const dst = l.sema.air_instructions.items(.data)[@backingInt(inst)].bin_op.lhs;
+                if (dst.toIndex()) |dst_idx| {
+                    if (l.sema.gig_spill_allocs.contains(dst_idx)) return false;
+                }
+                return true;
+            },
+            else => return true,
+        }
+    }
+
+    fn insertSlotReads(
+        l: *Lowerer,
+        kept: *std.ArrayListUnmanaged(Air.Inst.Index),
+        at: usize,
+        reads: []const SlotRead,
+    ) Allocator.Error!void {
+        const loads = try l.gpa.alloc(Air.Inst.Index, reads.len);
+        defer l.gpa.free(loads);
+        for (reads, loads) |r, *ld| ld.* = r.load;
+        try kept.insertSlice(l.gpa, at, loads);
     }
 
     fn rewriteSlice(
@@ -530,7 +600,26 @@ const Lowerer = struct {
 
         try kept.ensureTotalCapacity(l.gpa, body_len);
 
+        const has_owner_slots = l.sema.gig_owner_slots.count() != 0;
+        var pending: std.ArrayListUnmanaged(SlotRead) = .empty;
+        defer pending.deinit(l.gpa);
+        const outer_slot_reads = l.slot_reads;
+        defer l.slot_reads = outer_slot_reads;
+        var mark: usize = kept.items.len;
+
         for (insts_copy) |inst| {
+            // Reads of owned values from their slots that the previous instruction needed go before it.
+            if (pending.items.len != 0) {
+                try l.insertSlotReads(kept, mark, pending.items);
+                pending.clearRetainingCapacity();
+            }
+            mark = kept.items.len;
+            l.slot_reads = if (has_owner_slots and l.readsOwnerSlots(inst)) &pending else null;
+            // `remapRef` appends at most one `load` for each such value while this instruction is rewritten.
+            // Reserve them now: the code below holds pointers into the instruction list across those calls.
+            if (l.slot_reads != null) {
+                try l.sema.air_instructions.ensureUnusedCapacity(l.gpa, l.sema.gig_owner_slots.count());
+            }
             if (l.flags.resets.get(inst)) |reset_list| {
                 for (reset_list.items) |flag_index| {
                     const st = try l.appendAirInst(.{
@@ -547,7 +636,7 @@ const Lowerer = struct {
             const data = l.sema.air_instructions.items(.data)[@backingInt(inst)];
             switch (tag) {
                 .gig_move => {
-                    const op = l.remapRef(data.ty_op.operand);
+                    const op = try l.remapRef(data.ty_op.operand);
                     try l.forward_map.put(l.gpa, inst, op);
                     if (l.flags.moves.get(inst)) |flag_list| {
                         // This move hands a flagged value on: the marker's slot becomes `flag = true`
@@ -583,7 +672,7 @@ const Lowerer = struct {
                 },
 
                 .gig_freeze => {
-                    const op = l.remapRef(data.ty_op.operand);
+                    const op = try l.remapRef(data.ty_op.operand);
                     const air_view: Air = .{
                         .instructions = l.sema.air_instructions.slice(),
                         .extra = l.sema.air_extra,
@@ -605,7 +694,7 @@ const Lowerer = struct {
                 },
 
                 .gig_join => {
-                    const op = l.remapRef(data.ty_op.operand);
+                    const op = try l.remapRef(data.ty_op.operand);
                     try l.forward_map.put(l.gpa, inst, op);
                 },
 
@@ -619,7 +708,7 @@ const Lowerer = struct {
                     };
                     const drop = air_view.extraData(Air.GigDrop, data.pl_op.payload).data;
                     if (drop.kind == Air.GigDrop.must_consume) continue;
-                    const operand = l.remapRef(data.pl_op.operand);
+                    const operand = try l.remapRef(data.pl_op.operand);
                     const val_ty = if (drop.operand_is_ptr != 0)
                         air_view.typeOf(operand, ip).childType(zcu)
                     else
@@ -805,11 +894,11 @@ const Lowerer = struct {
                         .extra = l.sema.air_extra,
                     };
                     const extra = air_view.extraData(Air.GigSpawn, data.ty_pl.payload);
-                    try l.forward_map.put(l.gpa, inst, l.remapRef(extra.data.handle));
+                    try l.forward_map.put(l.gpa, inst, try l.remapRef(extra.data.handle));
                 },
 
                 .bit_cast => {
-                    const op = l.remapRef(data.ty_op.operand);
+                    const op = try l.remapRef(data.ty_op.operand);
                     const air_view: Air = .{
                         .instructions = l.sema.air_instructions.slice(),
                         .extra = l.sema.air_extra,
@@ -835,7 +924,7 @@ const Lowerer = struct {
                         defer l.gpa.free(args_copy);
                         for (0..args_len) |ai| {
                             const raw_arg: Air.Inst.Ref = @fromBackingInt(@intCast(l.sema.air_extra.items[call_payload + 1 + ai]));
-                            args_copy[ai] = l.remapRef(raw_arg);
+                            args_copy[ai] = try l.remapRef(raw_arg);
                         }
                         // Emit a `block` containing stores to all parameter slots followed by `repeat(tail_loop_inst)`.
                         var tail_seq: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;
@@ -987,6 +1076,8 @@ const Lowerer = struct {
                 },
             }
         }
+        // The reads of the last instruction (the loop is also left early, after a lowered self tail call).
+        if (pending.items.len != 0) try l.insertSlotReads(kept, mark, pending.items);
     }
 
     fn rewriteSwitchBodies(l: *Lowerer, inst: Air.Inst.Index) Sema.CompileError!void {
@@ -1297,7 +1388,7 @@ const Lowerer = struct {
     }
 
     fn remapOperands(l: *Lowerer, inst: Air.Inst.Index) Allocator.Error!void {
-        if (l.forward_map.count() == 0) return;
+        if (l.forward_map.count() == 0 and l.slot_reads == null) return;
         const tag = l.sema.air_instructions.items(.tag)[@backingInt(inst)];
         const data_ptr = &l.sema.air_instructions.items(.data)[@backingInt(inst)];
         const zcu = l.pt.zcu;
@@ -1356,7 +1447,7 @@ const Lowerer = struct {
             .error_set_has_value,
             .addrspace_cast,
             => {
-                data_ptr.ty_op.operand = l.remapRef(data_ptr.ty_op.operand);
+                data_ptr.ty_op.operand = try l.remapRef(data_ptr.ty_op.operand);
             },
 
             .ret,
@@ -1392,15 +1483,15 @@ const Lowerer = struct {
             .set_err_return_trace,
             .c_va_end,
             => {
-                data_ptr.un_op = l.remapRef(data_ptr.un_op);
+                data_ptr.un_op = try l.remapRef(data_ptr.un_op);
             },
 
             .br => {
-                data_ptr.br.operand = l.remapRef(data_ptr.br.operand);
+                data_ptr.br.operand = try l.remapRef(data_ptr.br.operand);
             },
 
             .dbg_var_ptr, .dbg_var_val, .dbg_arg_inline => {
-                data_ptr.pl_op.operand = l.remapRef(data_ptr.pl_op.operand);
+                data_ptr.pl_op.operand = try l.remapRef(data_ptr.pl_op.operand);
             },
 
             .store,
@@ -1469,14 +1560,14 @@ const Lowerer = struct {
             .memset_safe,
             .set_union_tag,
             => {
-                data_ptr.bin_op.lhs = l.remapRef(data_ptr.bin_op.lhs);
-                data_ptr.bin_op.rhs = l.remapRef(data_ptr.bin_op.rhs);
+                data_ptr.bin_op.lhs = try l.remapRef(data_ptr.bin_op.lhs);
+                data_ptr.bin_op.rhs = try l.remapRef(data_ptr.bin_op.rhs);
             },
 
             .struct_field_ptr, .agg_field_val => {
                 const off = data_ptr.ty_pl.payload;
                 const old_ref: Air.Inst.Ref = @fromBackingInt(@intCast(l.sema.air_extra.items[off]));
-                l.sema.air_extra.items[off] = @backingInt(l.remapRef(old_ref));
+                l.sema.air_extra.items[off] = @backingInt(try l.remapRef(old_ref));
             },
 
             .slice,
@@ -1492,8 +1583,8 @@ const Lowerer = struct {
                 const off = data_ptr.ty_pl.payload;
                 const lhs: Air.Inst.Ref = @fromBackingInt(@intCast(l.sema.air_extra.items[off]));
                 const rhs: Air.Inst.Ref = @fromBackingInt(@intCast(l.sema.air_extra.items[off + 1]));
-                l.sema.air_extra.items[off] = @backingInt(l.remapRef(lhs));
-                l.sema.air_extra.items[off + 1] = @backingInt(l.remapRef(rhs));
+                l.sema.air_extra.items[off] = @backingInt(try l.remapRef(lhs));
+                l.sema.air_extra.items[off + 1] = @backingInt(try l.remapRef(rhs));
             },
 
             .aggregate_init => {
@@ -1502,38 +1593,38 @@ const Lowerer = struct {
                 const off = data_ptr.ty_pl.payload;
                 for (0..len) |ei| {
                     const old_ref: Air.Inst.Ref = @fromBackingInt(@intCast(l.sema.air_extra.items[off + ei]));
-                    l.sema.air_extra.items[off + ei] = @backingInt(l.remapRef(old_ref));
+                    l.sema.air_extra.items[off + ei] = @backingInt(try l.remapRef(old_ref));
                 }
             },
 
             .union_init => {
                 const off = data_ptr.ty_pl.payload;
                 const old_ref: Air.Inst.Ref = @fromBackingInt(@intCast(l.sema.air_extra.items[off + 1]));
-                l.sema.air_extra.items[off + 1] = @backingInt(l.remapRef(old_ref));
+                l.sema.air_extra.items[off + 1] = @backingInt(try l.remapRef(old_ref));
             },
 
             .call, .call_always_tail, .call_never_tail, .call_never_inline => {
-                data_ptr.pl_op.operand = l.remapRef(data_ptr.pl_op.operand);
+                data_ptr.pl_op.operand = try l.remapRef(data_ptr.pl_op.operand);
                 const off = data_ptr.pl_op.payload;
                 const args_len = l.sema.air_extra.items[off];
                 for (0..args_len) |ai| {
                     const old_ref: Air.Inst.Ref = @fromBackingInt(@intCast(l.sema.air_extra.items[off + 1 + ai]));
-                    l.sema.air_extra.items[off + 1 + ai] = @backingInt(l.remapRef(old_ref));
+                    l.sema.air_extra.items[off + 1 + ai] = @backingInt(try l.remapRef(old_ref));
                 }
             },
 
             .cond_br, .@"try", .try_cold => {
-                data_ptr.pl_op.operand = l.remapRef(data_ptr.pl_op.operand);
+                data_ptr.pl_op.operand = try l.remapRef(data_ptr.pl_op.operand);
             },
 
             .try_ptr, .try_ptr_cold => {
                 const off = data_ptr.ty_pl.payload;
                 const old_ref: Air.Inst.Ref = @fromBackingInt(@intCast(l.sema.air_extra.items[off]));
-                l.sema.air_extra.items[off] = @backingInt(l.remapRef(old_ref));
+                l.sema.air_extra.items[off] = @backingInt(try l.remapRef(old_ref));
             },
 
             .switch_br, .loop_switch_br => {
-                data_ptr.pl_op.operand = l.remapRef(data_ptr.pl_op.operand);
+                data_ptr.pl_op.operand = try l.remapRef(data_ptr.pl_op.operand);
             },
 
             else => {},
@@ -1597,7 +1688,7 @@ pub fn run(
             else => {},
         }
     }
-    if (!has_gig and !has_self_tail) return;
+    if (!has_gig and !has_self_tail and sema.gig_owner_slots.count() == 0) return;
 
     // Drop flags: one `bool` slot per flagged value, cleared at the top of the function.
     var prologue: std.ArrayListUnmanaged(Air.Inst.Index) = .empty;

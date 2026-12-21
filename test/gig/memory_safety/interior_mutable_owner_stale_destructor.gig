@@ -1,0 +1,95 @@
+// EXPECT-STDOUT: grow-ok:len=3000:blocks-freed=1
+// `Grow` owns a heap block and replaces it through `&self` when it is full. Its destructor must free the block
+// it holds now. It used to receive the value the binding was created with: an empty one here, so the live
+// block leaked, and with an initial block it freed that block a second time.
+const std = @import("std");
+
+const Witness = struct(.interior_mutable) {
+    live: usize,
+    freed: usize,
+    _unsync: [0]*raw u8 = .{},
+
+    fn init() Witness {
+        return unsafe(.{ .live = 0, .freed = 0 });
+    }
+
+    fn set(self: &Witness, live: usize, freed_delta: usize) void {
+        unsafe {
+            const w: *raw Witness = @ptrCast(@constCast(self));
+            w.live = live;
+            w.freed = w.freed + freed_delta;
+        }
+    }
+
+    fn liveBlock(self: &Witness) usize {
+        return unsafe(@as(*raw Witness, @ptrCast(@constCast(self))).live);
+    }
+
+    fn freedBlocks(self: &Witness) usize {
+        return unsafe(@as(*raw Witness, @ptrCast(@constCast(self))).freed);
+    }
+};
+
+const Grow = struct(.interior_mutable, .unsafe_init) {
+    ptr: ?[*]raw u8,
+    cap: usize,
+    len: usize,
+    witness: &Witness,
+
+    fn init(witness: &Witness) unique Grow {
+        return unsafe(.{ .ptr = null, .cap = 0, .len = 0, .witness = witness });
+    }
+
+    fn push(self: &Grow, byte: u8) void {
+        unsafe {
+            const g: *raw Grow = @ptrCast(@constCast(self));
+            if (g.len == g.cap) {
+                const a = std.heap.page_allocator;
+                const new_cap = if (g.cap == 0) 4096 else g.cap * 2;
+                const fresh = a.vtable.allocBytes(a.ptr, new_cap, 1) catch @panic("out of memory");
+                if (g.ptr) |old| {
+                    @memcpy(fresh[0..g.len], old[0..g.len]);
+                    a.vtable.freeBytes(a.ptr, old, g.cap);
+                }
+                g.ptr = fresh;
+                g.cap = new_cap;
+                g.witness.set(@intFromPtr(fresh), 0);
+            }
+            g.ptr.?[g.len] = byte;
+            g.len = g.len + 1;
+        }
+    }
+
+    pub fn deinit(self: unique Grow) void {
+        unsafe {
+            const block: usize = if (self.ptr) |p| @intFromPtr(p) else 0;
+            if (block != self.witness.liveBlock()) {
+                std.debug.print("MEMORY-UNSAFE: the destructor holds block {x}, the live block is {x} (len {d})\n", .{
+                    block, self.witness.liveBlock(), self.len,
+                });
+                return;
+            }
+            if (self.ptr) |p| {
+                const a = std.heap.page_allocator;
+                a.vtable.freeBytes(a.ptr, p, self.cap);
+                self.witness.set(0, 1);
+            }
+            std.Io.Writer.stdout().print("grow-ok:len={d}", .{self.len}) catch {};
+        }
+    }
+};
+
+fn fill(g: &Grow, n: u32) void {
+    if (n == 0) return;
+    g.push(@truncate(n));
+    tail return fill(g, n - 1);
+}
+
+pub fn main() void {
+    const witness = Witness.init();
+    {
+        const g = Grow.init(&witness);
+        fill(&g, 3000);
+    }
+    std.Io.Writer.stdout().print(":blocks-freed={d}\n", .{witness.freedBlocks()}) catch {};
+}

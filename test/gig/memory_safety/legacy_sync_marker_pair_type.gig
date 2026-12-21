@@ -1,0 +1,69 @@
+// EXPECT-STDOUT: legacy-sync-pair-ok
+// A `Sync` interior-mutable type that still uses the deprecated spelling of its markers (declarations in the
+// body). Used through its methods it is shared between thread tasks like a type with header options.
+// `legacy_sync_marker_field_read_rejected.gig` and `legacy_sync_marker_field_borrow_rejected.gig` import it.
+const std = @import("std");
+
+/// A pair whose halves are always equal. Writers hold a spin lock, and `get` takes it too.
+pub const Pair = struct {
+    pub const interior_mutable = true;
+    pub unsafe fn unsafeSync() void {}
+
+    lock: u32,
+    words: [2]u64,
+
+    pub fn init() Pair {
+        return unsafe(.{ .lock = 0, .words = .{ 0, 0 } });
+    }
+
+    unsafe fn acquire(self: *raw Pair) void {
+        if (@cmpxchgStrong(u32, &self.lock, 0, 1, .acquire, .monotonic) == null) return;
+        tail return acquire(self);
+    }
+
+    pub fn bump(self: &Pair) void {
+        unsafe {
+            const p: *raw Pair = @ptrCast(@constCast(self));
+            acquire(p);
+            p.words[0] = p.words[0] + 1;
+            p.words[1] = p.words[1] + 1;
+            @atomicStore(u32, &p.lock, 0, .release);
+        }
+    }
+
+    pub fn get(self: &Pair) [2]u64 {
+        return unsafe blk: {
+            const p: *raw Pair = @ptrCast(@constCast(self));
+            acquire(p);
+            const w = p.words;
+            @atomicStore(u32, &p.lock, 0, .release);
+            break :blk w;
+        };
+    }
+};
+
+fn writer(p: &Pair, k: u32) void {
+    if (k == 0) return;
+    p.bump();
+    tail return writer(p, k - 1);
+}
+
+fn reader(p: &Pair, k: u32, torn: u32) u32 {
+    if (k == 0) return torn;
+    const w = p.get();
+    tail return reader(p, k - 1, torn + @intFromBool(w[0] != w[1]));
+}
+
+pub fn main() void {
+    const th = std.Io.Threaded.init();
+    defer th.deinit();
+    const p = Pair.init();
+    scope(th.io()) {
+        const w = spawn writer(&p, 20000);
+        const r = spawn reader(&p, 20000, 0);
+        join w;
+        std.debug.assert(join r == 0);
+    }
+    std.debug.assert(p.get()[1] == 20000);
+    std.debug.writeStdout("legacy-sync-pair-ok\n");
+}

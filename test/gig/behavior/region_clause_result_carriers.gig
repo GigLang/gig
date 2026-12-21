@@ -1,0 +1,54 @@
+// EXPECT-STDOUT: region-clause-carriers-ok:5:9:3:1
+// What a `region(...)` clause may be attached to: a result that holds a borrow (also a zero-length one,
+// which is how a view over a raw pointer carries its lifetime), a result that holds no pointer at all
+// (a generic `Key` that happens to be plain data), and a bare raw pointer (every use of it is `unsafe`).
+const std = @import("std");
+
+const View = struct {
+    p: *raw u32,
+    _borrowed: [0]&u32 = .{},
+
+    pub fn get(self: View) u32 {
+        return unsafe(self.p.*);
+    }
+};
+
+fn view(x: &u32) region(x) View {
+    return unsafe(.{ .p = @ptrCast(@constCast(x)) });
+}
+
+fn Table(comptime Key: type) type {
+    return struct {
+        keys: [2]Key,
+
+        const Self = @This();
+
+        pub fn first(self: &Self) region(self.*) Key {
+            return self.keys[0];
+        }
+    };
+}
+
+fn rawOf(x: &u32) region(x) *raw const u32 {
+    return unsafe(@ptrCast(x));
+}
+
+noinline fn make(v: u32) u32 {
+    return v;
+}
+
+pub fn main() void {
+    const y: u32 = make(5);
+    const v = view(&y);
+
+    const plain: Table(u32) = .{ .keys = .{ make(9), 0 } };
+    const three: u32 = make(3);
+    const refs: Table(@TypeOf(&three)) = .{ .keys = .{ &three, &y } };
+
+    const same = unsafe(rawOf(&y).* == y);
+
+    const out = std.Io.Writer.stdout();
+    out.print("region-clause-carriers-ok:{d}:{d}:{d}:{d}\n", .{
+        v.get(), plain.first(), refs.first().*, @intFromBool(same),
+    }) catch {};
+}

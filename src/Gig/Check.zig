@@ -2122,6 +2122,23 @@ const Checker = struct {
         }
     }
 
+    /// Origins are attached to values whose type holds a borrow or a task handle. A struct or union
+    /// that holds only raw pointers (a view that `unsafe` code made from a reference) has no origin, so
+    /// a `region(...)` clause on a function that returns one would be ignored on both sides of the call
+    /// and the view could outlive what it points to. Such a clause is an error; the type has to hold a
+    /// borrow (a zero-length field is enough) for the clause to mean something.
+    fn checkRegionClauseHasCarrier(c: *Checker, callee_ty: Type, ret_ty: Type, call_inst: ?Air.Inst.Index) Sema.CompileError!void {
+        const zcu = c.pt.zcu;
+        const deps = callee_ty.fnReturnRegionDeps(zcu);
+        if (deps.direct == 0 and deps.deref == 0) return;
+        if (ret_ty.toIntern() == .none or ret_ty.isGenericPoison()) return;
+        if (ret_ty.containsBorrow(zcu) or ret_ty.containsTaskHandle(zcu)) return;
+        if (!ret_ty.containsEncapsulatedRawPtr(zcu)) return;
+        const fmt = "'region(...)' cannot tie a result of type '{f}' to a parameter: the type holds a raw pointer but no borrow that the compiler can track; give it a borrow field (a zero-length one such as '_borrowed: [0]&T = .{{}}' is enough)";
+        if (call_inst) |inst| return c.failAt(inst, fmt, .{ret_ty.fmt(zcu)});
+        return c.fail(fmt, .{ret_ty.fmt(zcu)});
+    }
+
     fn resolveCalleeSummary(
         c: *Checker,
         inst: Air.Inst.Index,
@@ -2180,7 +2197,10 @@ const Checker = struct {
         const ip = &zcu.intern_pool;
         const ret_has_task = ret_ty.containsTaskHandle(zcu);
         const ret_has_borrow = ret_ty.containsBorrow(zcu);
-        if (!ret_has_task and !ret_has_borrow) return .static;
+        if (!ret_has_task and !ret_has_borrow) {
+            try c.checkRegionClauseHasCarrier(callee_ty, ret_ty, inst);
+            return .static;
+        }
 
         const explicit_deps = callee_ty.fnReturnRegionDeps(zcu);
         const inferred_summary: ?Zcu.GigReturnSummary = if (!explicit_deps.hasAnnotation())
@@ -4255,6 +4275,10 @@ pub fn run(
         while (kit.next()) |kids| kids.deinit(gpa);
         checker.place_children.deinit(gpa);
     }
+
+    // An explicit `region(...)` clause promises that the result borrows from the listed parameters. The
+    // checker can only keep that promise for a result type that holds a borrow.
+    try checker.checkRegionClauseHasCarrier(func_ty, .fromInterned(fn_info.return_type), null);
 
     const main_body = air.getMainBody();
     try checker.computeLiveness(main_body);

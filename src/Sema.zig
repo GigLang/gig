@@ -180,6 +180,11 @@ gig_fold_slot_loads: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 gig_fold_slot_stores: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 /// F11 (W1): `.load` of a `const` `.wipe_on_drop` binding's dedicated stack slot -> its canonical `const_ptr`.
 gig_wipe_const_slots: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Ref) = .empty,
+/// An owned value whose type holds interior-mutable state in place, and whose address was taken: the
+/// value -> the pointer to the slot that Sema spilled it into. `&self` methods write that slot, so from
+/// then on the slot is the value: another `&` of it yields the same slot, its destructor runs on the
+/// slot, and `Gig/Lower.zig` makes every later use of the value read the slot (`Lowerer.remapRef`).
+gig_owner_slots: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Ref) = .empty,
 
 /// The largest quota requested by `@setEvalBranchQuota` within the comptime call
 /// currently being analyzed.
@@ -1072,6 +1077,7 @@ pub fn deinit(sema: *Sema) void {
     sema.gig_fold_slot_loads.deinit(gpa);
     sema.gig_fold_slot_stores.deinit(gpa);
     sema.gig_wipe_const_slots.deinit(gpa);
+    sema.gig_owner_slots.deinit(gpa);
     sema.air_instructions.deinit(gpa);
     sema.air_extra.deinit(gpa);
     sema.inst_map.deinit(gpa);
@@ -3217,7 +3223,39 @@ fn girRetPtr(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.
 fn girRef(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
     const inst_data = sema.code.instructions.items(.data)[@backingInt(inst)].un_tok;
     const operand = sema.resolveInst(inst_data.operand);
-    return sema.analyzeRef(block, block.tokenOffset(inst_data.src_tok), operand, .none);
+    const src = block.tokenOffset(inst_data.src_tok);
+    const result = try sema.analyzeRef(block, src, operand, .none);
+    try sema.gigNoteOwnerSlot(block, src, operand, result);
+    return result;
+}
+
+/// `ptr` is the address that a `ref` instruction made for the run-time value `operand`. AstGen places that
+/// instruction directly after the one that defines the value, so the slot behind `ptr` exists wherever the
+/// value does. If the value is owned and its type holds interior-mutable state in place, methods that take
+/// `&self` change the slot and not the value. The slot is recorded as the place where the value lives now
+/// (see `gig_owner_slots`); without this its destructor and its next owner would get the state from
+/// before those changes.
+fn gigNoteOwnerSlot(
+    sema: *Sema,
+    block: *Block,
+    src: LazySrcLoc,
+    operand: Air.Inst.Ref,
+    ptr: Air.Inst.Ref,
+) CompileError!void {
+    if (block.isComptime() or block.is_typeof) return;
+    const op_idx = operand.toIndex() orelse return;
+    const ptr_idx = ptr.toIndex() orelse return;
+    if (sema.gig_wipe_const_slots.contains(op_idx) or sema.gig_owner_slots.contains(op_idx)) return;
+    const zcu = sema.pt.zcu;
+    const ty = sema.typeOf(operand);
+    if (!ty.isAffine(zcu)) return;
+    // Only a slot that `analyzeRef` made for this value: `ptr_cast(alloc)` with the alloc recorded as a spill.
+    const tags = sema.air_instructions.items(.tag);
+    if (tags[@backingInt(ptr_idx)] != .ptr_cast) return;
+    const alloc_idx = sema.air_instructions.items(.data)[@backingInt(ptr_idx)].ty_op.operand.toIndex() orelse return;
+    if (!sema.gig_spill_allocs.contains(alloc_idx)) return;
+    if (!(try sema.gigTypeHasInteriorMutability(block, src, ty, 0))) return;
+    try sema.gig_owner_slots.put(sema.gpa, op_idx, ptr);
 }
 
 fn girDeref(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileError!Air.Inst.Ref {
@@ -4528,6 +4566,11 @@ fn girValidateConst(sema: *Sema, block: *Block, inst: Gir.Inst.Index) CompileErr
     const loaded = try block.addTyOp(.load, ty, const_ptr);
     if (loaded.toIndex()) |ld_idx| {
         try sema.gig_wipe_const_slots.put(sema.gpa, ld_idx, const_ptr);
+        // An owned value that also holds interior-mutable state is read from this slot at each use
+        // (see `gig_owner_slots`): `&self` methods write the slot.
+        if (ty.isAffine(zcu) and try sema.gigTypeHasInteriorMutability(block, src, ty, 0)) {
+            try sema.gig_owner_slots.put(sema.gpa, ld_idx, const_ptr);
+        }
     }
     return loaded;
 }
@@ -20419,7 +20462,15 @@ fn getErrorReturnTrace(sema: *Sema, block: *Block) CompileError!Air.Inst.Ref {
     const zcu = pt.zcu;
     const ip = &zcu.intern_pool;
     const stack_trace_ty = try sema.getStdLangType(block.nodeOffset(.zero), .StackTrace);
-    const ptr_stack_trace_ty = try pt.singleMutPtrType(stack_trace_ty);
+    // Gig: the trace lives in the frame of the nearest caller with a calling convention of its own (the
+    // program entry, a task entry, or a user function with `callconv`), and the checker knows no origin
+    // for it. The result is therefore a raw pointer: it can be passed around, and every access through
+    // it requires `unsafe`. A mutable pointer that is not raw is never the type of an expression.
+    const ptr_stack_trace_ty = try pt.ptrType(.{
+        .child = stack_trace_ty.toIntern(),
+        .flags = .{ .size = .one },
+        .gig_flags = .{ .is_raw = true },
+    });
     const opt_ptr_stack_trace_ty = try pt.optionalType(ptr_stack_trace_ty.toIntern());
 
     switch (sema.owner.unwrap()) {
@@ -32447,7 +32498,7 @@ fn analyzeRef(
 
     if (!block.isComptime() and !block.is_typeof) {
         if (operand.toIndex()) |op_idx| {
-            if (sema.gig_wipe_const_slots.get(op_idx)) |const_ptr| {
+            if (sema.gig_wipe_const_slots.get(op_idx) orelse sema.gig_owner_slots.get(op_idx)) |const_ptr| {
                 const natural_align = operand_ty.abiAlignment(zcu);
                 if (alignment == .none or alignment.compare(.lte, natural_align)) {
                     return block.addTyOp(.ptr_cast, ptr_type, const_ptr);
@@ -39645,6 +39696,35 @@ fn gigTypeHasUnsafeInit(sema: *Sema, block: *Block, src: LazySrcLoc, raw_ty: Typ
     };
 }
 
+const GigConcurrencyMarkers = struct {
+    /// The type is written through `&self` (`.interior_mutable`).
+    interior_mutable: bool,
+    /// The type promises to be shareable between tasks (`.unsafe_sync`, with or without a condition).
+    is_sync: bool,
+};
+
+/// The concurrency markers of the struct type `base`, whichever spelling declares them: the header
+/// options, or the deprecated declarations in the body (`pub const interior_mutable = true;`,
+/// `pub unsafe fn unsafeSync() void {}`). A type that uses the old spelling is shared between tasks
+/// like one that uses the new spelling, so the restrictions on reading and borrowing its fields
+/// must apply to it too (H4: the old spelling keeps every effect).
+fn gigConcurrencyMarkers(sema: *Sema, block: *Block, src: LazySrcLoc, base: Type) CompileError!GigConcurrencyMarkers {
+    const zcu = sema.pt.zcu;
+    try sema.ensureFileRootOptionsResolved(block, src, base);
+    var result: GigConcurrencyMarkers = .{ .interior_mutable = false, .is_sync = false };
+    if (zcu.gig_type_options.get(base.toIntern())) |opts| {
+        result.interior_mutable = opts.interior_mutable;
+        result.is_sync = opts.unsafe_sync or opts.unsafe_sync_if_sync != .none or opts.unsafe_sync_if_send != .none;
+    }
+    if (!result.interior_mutable) {
+        result.interior_mutable = try sema.gigTypeBoolMarker(block, src, base, "interior_mutable");
+    }
+    if (!result.is_sync) {
+        result.is_sync = try sema.gigHasUnsafeTraitFn(block, src, base, "unsafeSync");
+    }
+    return result;
+}
+
 fn gigCanAtomicScalarLoad(sema: *Sema, field_ptr: Air.Inst.Ref, elem_ty: Type) bool {
     const zcu = sema.pt.zcu;
     if (elem_ty.isAffine(zcu)) return false;
@@ -39687,34 +39767,31 @@ fn gigLoadStructFieldPtr(
         const st = ip.loadStructType(base.toIntern());
         if (st.nameIndex(ip, field_name)) |fi| {
             if (!st.field_is_comptime_bits.get(ip, fi)) {
-                try sema.ensureFileRootOptionsResolved(block, src, base);
-                if (zcu.gig_type_options.get(base.toIntern())) |opts| {
-                    const is_sync = opts.unsafe_sync or opts.unsafe_sync_if_sync != .none or opts.unsafe_sync_if_send != .none;
-                    if (is_sync) {
-                        const elem_ty = sema.typeOf(field_ptr).childType(zcu);
-                        try sema.ensureLayoutResolved(elem_ty, src, .ptr_access);
-                        if (sema.gigCanAtomicScalarLoad(field_ptr, elem_ty)) {
-                            if (try elem_ty.onePossibleValue(sema.pt)) |opv| return .fromValue(opv);
-                            if (try sema.resolveDefinedValue(block, object_src, field_ptr)) |ptr_val| {
-                                if (try sema.pointerDeref(block, object_src, ptr_val, sema.typeOf(field_ptr))) |elem_val| {
-                                    return Air.internedToRef(elem_val.toIntern());
-                                }
+                const markers = try sema.gigConcurrencyMarkers(block, src, base);
+                if (markers.is_sync) {
+                    const elem_ty = sema.typeOf(field_ptr).childType(zcu);
+                    try sema.ensureLayoutResolved(elem_ty, src, .ptr_access);
+                    if (sema.gigCanAtomicScalarLoad(field_ptr, elem_ty)) {
+                        if (try elem_ty.onePossibleValue(sema.pt)) |opv| return .fromValue(opv);
+                        if (try sema.resolveDefinedValue(block, object_src, field_ptr)) |ptr_val| {
+                            if (try sema.pointerDeref(block, object_src, ptr_val, sema.typeOf(field_ptr))) |elem_val| {
+                                return Air.internedToRef(elem_val.toIntern());
                             }
-                            try sema.requireRuntimeBlock(block, src, object_src);
-                            return block.addInst(.{
-                                .tag = .atomic_load,
-                                .data = .{ .atomic_load = .{
-                                    .ptr = field_ptr,
-                                    .order = .acquire,
-                                } },
-                            });
                         }
-                        if (opts.interior_mutable) {
-                            const owner_file = if (st.gir_index.resolveFull(ip)) |rf| rf.file else null;
-                            const caller_file = if (block.src_baseline.resolve(zcu)) |res| res[0] else null;
-                            if (!(caller_file != null and owner_file != null and caller_file.? == owner_file.?)) {
-                                try sema.requireUnsafe(block, src, "reading a non-atomic compound field of a concurrent interior-mutable type");
-                            }
+                        try sema.requireRuntimeBlock(block, src, object_src);
+                        return block.addInst(.{
+                            .tag = .atomic_load,
+                            .data = .{ .atomic_load = .{
+                                .ptr = field_ptr,
+                                .order = .acquire,
+                            } },
+                        });
+                    }
+                    if (markers.interior_mutable) {
+                        const owner_file = if (st.gir_index.resolveFull(ip)) |rf| rf.file else null;
+                        const caller_file = if (block.src_baseline.resolve(zcu)) |res| res[0] else null;
+                        if (!(caller_file != null and owner_file != null and caller_file.? == owner_file.?)) {
+                            try sema.requireUnsafe(block, src, "reading a non-atomic compound field of a concurrent interior-mutable type");
                         }
                     }
                 }
@@ -39744,22 +39821,19 @@ fn gigCheckConcurrentNonAtomicFieldRead(
     const owner_file = if (st.gir_index.resolveFull(ip)) |rf| rf.file else null;
     const caller_file = if (block.src_baseline.resolve(zcu)) |res| res[0] else null;
     if (caller_file != null and owner_file != null and caller_file.? == owner_file.?) return;
-    try sema.ensureFileRootOptionsResolved(block, src, base);
-    if (zcu.gig_type_options.get(base.toIntern())) |opts| {
-        const is_sync = opts.unsafe_sync or opts.unsafe_sync_if_sync != .none or opts.unsafe_sync_if_send != .none;
-        if (opts.interior_mutable and is_sync) {
-            const max_bits = zcu.getTarget().ptrBitWidth();
-            const is_scalar = switch (elem_ty.zigTypeTag(zcu)) {
-                .bool => true,
-                .int, .@"enum" => blk: {
-                    const bits = elem_ty.intInfo(zcu).bits;
-                    break :blk (bits == 8 or bits == 16 or bits == 32 or bits == 64) and bits <= max_bits;
-                },
-                else => false,
-            };
-            if (!is_scalar) {
-                return sema.requireUnsafe(block, src, "reading a non-atomic compound field of a concurrent interior-mutable type");
-            }
+    const markers = try sema.gigConcurrencyMarkers(block, src, base);
+    if (markers.interior_mutable and markers.is_sync) {
+        const max_bits = zcu.getTarget().ptrBitWidth();
+        const is_scalar = switch (elem_ty.zigTypeTag(zcu)) {
+            .bool => true,
+            .int, .@"enum" => blk: {
+                const bits = elem_ty.intInfo(zcu).bits;
+                break :blk (bits == 8 or bits == 16 or bits == 32 or bits == 64) and bits <= max_bits;
+            },
+            else => false,
+        };
+        if (!is_scalar) {
+            return sema.requireUnsafe(block, src, "reading a non-atomic compound field of a concurrent interior-mutable type");
         }
     }
 }
@@ -39787,21 +39861,19 @@ fn gigCheckInteriorMutableFieldBorrow(
     const owner_file = if (st.gir_index.resolveFull(ip)) |rf| rf.file else null;
     const caller_file = if (block.src_baseline.resolve(zcu)) |res| res[0] else null;
     if (caller_file != null and owner_file != null and caller_file.? == owner_file.?) return;
-    try sema.ensureFileRootOptionsResolved(block, src, base);
-    if (zcu.gig_type_options.get(base.toIntern())) |opts| {
-        const is_im = opts.interior_mutable or opts.unsafe_sync or
-            opts.unsafe_sync_if_sync != .none or opts.unsafe_sync_if_send != .none;
-        if (is_im) {
-            const child_base = child_ty.unwrapGigQual(zcu);
-            try sema.ensureFileRootOptionsResolved(block, src, child_base);
-            const child_is_im = if (zcu.gig_type_options.get(child_base.toIntern())) |c_opts|
-                (c_opts.interior_mutable or c_opts.unsafe_sync or
-                    c_opts.unsafe_sync_if_sync != .none or c_opts.unsafe_sync_if_send != .none)
-            else
-                false;
-            if (!child_is_im and !(try sema.gigTypeBoolMarker(block, src, child_base, "interior_mutable"))) {
-                return sema.requireUnsafe(block, src, "borrowing a non-interior-mutable field of an interior-mutable type as a shared reference");
-            }
+    const markers = try sema.gigConcurrencyMarkers(block, src, base);
+    if (markers.interior_mutable or markers.is_sync) {
+        const child_base = child_ty.unwrapGigQual(zcu);
+        try sema.ensureFileRootOptionsResolved(block, src, child_base);
+        var child_is_im = if (zcu.gig_type_options.get(child_base.toIntern())) |c_opts|
+            (c_opts.interior_mutable or c_opts.unsafe_sync or
+                c_opts.unsafe_sync_if_sync != .none or c_opts.unsafe_sync_if_send != .none)
+        else
+            false;
+        if (!child_is_im) child_is_im = try sema.gigTypeBoolMarker(block, src, child_base, "interior_mutable");
+        if (!child_is_im) child_is_im = try sema.gigHasUnsafeTraitFn(block, src, child_base, "unsafeSync");
+        if (!child_is_im) {
+            return sema.requireUnsafe(block, src, "borrowing a non-interior-mutable field of an interior-mutable type as a shared reference");
         }
     }
 }
@@ -40221,6 +40293,27 @@ fn gigValidateSyncImpl(
                     try sema.gigValidateSyncImpl(block, src, .fromInterned(ft), visited, visited_len + 1, is_global_const);
                 }
             }
+            // A type that is written through `&self` (`.interior_mutable`) and does not promise
+            // `.unsafe_sync` is not `Sync`, whether or not one of its fields is a raw pointer: two tasks
+            // that share it race on its plain fields. (The fields were checked first, so that a raw
+            // pointer inside it keeps its own diagnostic.)
+            if (try sema.gigTypeBoolMarker(block, src, base, "interior_mutable")) {
+                if (block.unsafe_ctx) return;
+                if (is_global_const) {
+                    return sema.fail(
+                        block,
+                        src,
+                        "declaring a global constant of interior-mutable type '{f}' that is not thread-safe ('.unsafe_sync') requires an 'unsafe' block or 'unsafe fn'",
+                        .{base.fmt(zcu)},
+                    );
+                }
+                return sema.fail(
+                    block,
+                    src,
+                    "sharing a value of interior-mutable type '{f}' across tasks requires an 'unsafe' block or 'unsafe fn': the type does not declare '.unsafe_sync'",
+                    .{base.fmt(zcu)},
+                );
+            }
         },
         else => {},
     }
@@ -40453,6 +40546,14 @@ fn emitGigDropImpl(
     const zcu = sema.pt.zcu;
     const ip = &zcu.intern_pool;
     if (sema.resolveValue(operand) != null) return; // comptime-known: no runtime identity
+    if (operand_is_ptr == 0) {
+        // The value lives in a slot that `&self` methods may have written: destroy what the slot holds.
+        if (operand.toIndex()) |op_idx| {
+            if (sema.gig_owner_slots.get(op_idx)) |slot_ptr| {
+                return sema.emitGigDropImpl(block, src, slot_ptr, 1);
+            }
+        }
+    }
     const operand_ty = sema.typeOf(operand);
     const value_ty: Type = if (operand_is_ptr == 1) blk: {
         if (operand_ty.zigTypeTag(zcu) != .pointer) return;
