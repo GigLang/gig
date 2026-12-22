@@ -1,4 +1,4 @@
-# Migrating from Pre-Proposal Gig to Post-Proposal Gig
+# Migrating from Gig 0.1 to 0.2
 
 This guide covers how to migrate code written in **pre-proposal Gig** (zero `var`, `tail return`-only loops, `Scratch` raw-pointer array builders, body marker declarations, and verbose `unsafe blk:` blocks) to **post-proposal Gig**, incorporating the actual compiler implementation of:
 
