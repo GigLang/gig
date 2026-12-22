@@ -38,9 +38,7 @@ pub fn SliceContext(comptime T: type, comptime SubContext: type, comptime lessTh
         sub_ctx: SubContext,
 
         pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
-            return unsafe blk: {
-                break :blk lessThanFn(ctx.sub_ctx, ctx.ptr[a], ctx.ptr[b]);
-            };
+            return unsafe(lessThanFn(ctx.sub_ctx, ctx.ptr[a], ctx.ptr[b]));
         }
 
         pub fn swap(ctx: @This(), a: usize, b: usize) void {
@@ -63,9 +61,7 @@ pub fn insertion(
     comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
 ) unique mem.OwnedSlice(T) {
     const Context = SliceContext(T, @TypeOf(context), lessThanFn);
-    const ctx = unsafe blk: {
-        break :blk Context{ .ptr = items.ptr, .sub_ctx = context };
-    };
+    const ctx = unsafe(Context{ .ptr = items.ptr, .sub_ctx = context });
     insertionContext(0, items.len, ctx);
     return move items;
 }
@@ -79,10 +75,8 @@ pub fn insertionContext(a: usize, b: usize, context: anytype) void {
     std.debug.assert(a <= b);
     if (b - a < 2) return;
     for (a + 1..b) |i| {
-        // Sift the element at `i` down while it is less than its predecessor.
-        for (0..i - a) |k| {
-            const j = i - k;
-            if (!context.lessThan(j, j - 1)) break;
+        var j = i;
+        while (j > a and context.lessThan(j, j - 1)) : (j -= 1) {
             context.swap(j, j - 1);
         }
     }
@@ -98,9 +92,7 @@ pub fn heap(
     comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
 ) unique mem.OwnedSlice(T) {
     const Context = SliceContext(T, @TypeOf(context), lessThanFn);
-    const ctx = unsafe blk: {
-        break :blk Context{ .ptr = items.ptr, .sub_ctx = context };
-    };
+    const ctx = unsafe(Context{ .ptr = items.ptr, .sub_ctx = context });
     heapContext(0, items.len, ctx);
     return move items;
 }
@@ -127,28 +119,31 @@ pub fn heapContext(a: usize, b: usize, context: anytype) void {
 }
 
 fn siftDown(a: usize, target: usize, b: usize, context: anytype) void {
-    // When we don't overflow from the multiply below, the following expression equals (2*cur) - (2*a) + a + 1
-    // The `+ a + 1` is safe because:
-    //  for `a > 0` then `2a >= a + 1`.
-    //  for `a = 0`, the expression equals `2*cur+1`. `2*cur` is an even number, therefore adding 1 is safe.
-    const doubled = math.mul(usize, target - a, 2) catch return;
-    const first = doubled + a + 1;
+    var cur = target;
+    while (true) {
+        // When we don't overflow from the multiply below, the following expression equals (2*cur) - (2*a) + a + 1
+        // The `+ a + 1` is safe because:
+        //  for `a > 0` then `2a >= a + 1`.
+        //  for `a = 0`, the expression equals `2*cur+1`. `2*cur` is an even number, therefore adding 1 is safe.
+        const doubled = math.mul(usize, cur - a, 2) catch return;
+        const first = doubled + a + 1;
 
-    // stop if we overshot the boundary
-    if (!(first < b)) return;
+        // stop if we overshot the boundary
+        if (!(first < b)) return;
 
-    // `next_child` is at most `b`, therefore no overflow is possible
-    const next_child = first + 1;
+        // `next_child` is at most `b`, therefore no overflow is possible
+        const next_child = first + 1;
 
-    // the greater child
-    const child = if (next_child < b and context.lessThan(first, next_child)) next_child else first;
+        // the greater child
+        const child = if (next_child < b and context.lessThan(first, next_child)) next_child else first;
 
-    // stop if the Heap invariant holds at `cur`.
-    if (context.lessThan(child, target)) return;
+        // stop if the Heap invariant holds at `cur`.
+        if (context.lessThan(child, cur)) return;
 
-    // swap `cur` with the greater child, move one step down, and continue sifting.
-    context.swap(child, target);
-    tail return siftDown(a, child, b, context);
+        // swap `cur` with the greater child, move one step down, and continue sifting.
+        context.swap(child, cur);
+        cur = child;
+    }
 }
 
 /// Use to generate a comparator function for a given type. e.g. `sort(u8, slice, {}, asc(u8))`.
@@ -180,39 +175,15 @@ pub fn sortedArray(
     comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
 ) [N]T {
     if (N == 0) return items;
-    const Ranker = struct {
-        items: [N]T,
-        context: @TypeOf(context),
-
-        /// How many elements go before item `i`: the smaller ones, and the equal ones that come earlier.
-        fn rankOf(self: @This(), i: usize) usize {
-            return countBefore(self, i, 0, 0);
+    const ranks: [N]usize = for (0..N) |i|
+        for (acc: usize = 0; 0..N) |j|
+            acc + @intFromBool(lessThanFn(context, items[j], items[i]) or (j < i and !lessThanFn(context, items[i], items[j])));
+    return for (0..N) |r| pick: {
+        for (ranks, 0..) |rank, idx| {
+            if (rank == r) break :pick items[idx];
         }
-
-        fn countBefore(self: @This(), i: usize, j: usize, acc: usize) usize {
-            if (j >= N) return acc;
-            const before = lessThanFn(self.context, self.items[j], self.items[i]) or
-                (j < i and !lessThanFn(self.context, self.items[i], self.items[j]));
-            tail return countBefore(self, i, j + 1, acc + @intFromBool(before));
-        }
+        unreachable;
     };
-    const ranker: Ranker = .{ .items = items, .context = context };
-    const ranks = mem.arrayGenerateCtx(usize, N, ranker, &Ranker.rankOf);
-    const Pick = struct {
-        items: [N]T,
-        ranks: [N]usize,
-
-        /// The item whose rank is `r`.
-        fn at(self: @This(), r: usize) T {
-            return self.items[indexWithRank(self.ranks, r, 0)];
-        }
-
-        fn indexWithRank(all_ranks: [N]usize, r: usize, i: usize) usize {
-            if (all_ranks[i] == r) return i;
-            tail return indexWithRank(all_ranks, r, i + 1);
-        }
-    };
-    return mem.arrayGenerateCtx(T, N, Pick{ .items = items, .ranks = ranks }, &Pick.at);
 }
 
 /// Returns the index of an element in `items` returning `.eq` when given to `compareFn`.
@@ -231,25 +202,19 @@ pub fn binarySearch(
     context: anytype,
     comptime compareFn: fn (@TypeOf(context), T) std.math.Order,
 ) ?usize {
-    return binarySearchIn(T, items, context, compareFn, 0, items.len);
-}
+    var low: usize = 0;
+    var high: usize = items.len;
 
-fn binarySearchIn(
-    comptime T: type,
-    items: []T,
-    context: anytype,
-    comptime compareFn: fn (@TypeOf(context), T) std.math.Order,
-    low: usize,
-    high: usize,
-) ?usize {
-    if (low >= high) return null;
-    // Avoid overflowing in the midpoint calculation
-    const mid = low + (high - low) / 2;
-    return switch (compareFn(context, items[mid])) {
-        .eq => mid,
-        .gt => binarySearchIn(T, items, context, compareFn, mid + 1, high),
-        .lt => binarySearchIn(T, items, context, compareFn, low, mid),
-    };
+    while (low < high) {
+        // Avoid overflowing in the midpoint calculation
+        const mid = low + (high - low) / 2;
+        switch (compareFn(context, items[mid])) {
+            .eq => return mid,
+            .gt => low = mid + 1,
+            .lt => high = mid,
+        }
+    }
+    return null;
 }
 
 /// Returns the index of the first element in `items` that is greater than or equal to `context`,
@@ -311,23 +276,21 @@ pub fn partitionPoint(
     context: anytype,
     comptime predicate: fn (@TypeOf(context), T) bool,
 ) usize {
-    const it = partitionFrom(T, items, context, predicate, 0, items.len);
-    if (it < items.len) return it + @intFromBool(predicate(context, items[it]));
-    return it;
-}
+    var it: usize = 0;
+    var len: usize = items.len;
 
-fn partitionFrom(
-    comptime T: type,
-    items: []T,
-    context: anytype,
-    comptime predicate: fn (@TypeOf(context), T) bool,
-    it: usize,
-    len: usize,
-) usize {
-    if (len <= 1) return it;
-    const half: usize = len / 2;
-    const next_it = if (predicate(context, items[it + half - 1])) it + half else it;
-    return partitionFrom(T, items, context, predicate, next_it, len - half);
+    while (len > 1) {
+        const half: usize = len / 2;
+        len -= half;
+        if (predicate(context, items[it + half - 1])) {
+            it += half;
+        }
+    }
+
+    if (it < items.len) {
+        it += @intFromBool(predicate(context, items[it]));
+    }
+    return it;
 }
 
 /// Returns a tuple of the lower and upper indices in `items` between which all
@@ -346,28 +309,22 @@ pub fn equalRange(
     items: []T,
     context: anytype,
     comptime compareFn: fn (@TypeOf(context), T) std.math.Order,
-) struct { usize, usize } {
-    return equalRangeIn(T, items, context, compareFn, 0, items.len);
-}
+) (usize, usize) {
+    var low: usize = 0;
+    var high: usize = items.len;
 
-fn equalRangeIn(
-    comptime T: type,
-    items: []T,
-    context: anytype,
-    comptime compareFn: fn (@TypeOf(context), T) std.math.Order,
-    low: usize,
-    high: usize,
-) struct { usize, usize } {
-    if (low >= high) return .{ low, low };
-    const mid = low + (high - low) / 2;
-    return switch (compareFn(context, items[mid])) {
-        .gt => equalRangeIn(T, items, context, compareFn, mid + 1, high),
-        .lt => equalRangeIn(T, items, context, compareFn, low, mid),
-        .eq => .{
-            low + lowerBound(T, items[low..mid], context, compareFn),
-            mid + upperBound(T, items[mid..high], context, compareFn),
-        },
-    };
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        switch (compareFn(context, items[mid])) {
+            .gt => low = mid + 1,
+            .lt => high = mid,
+            .eq => return .{
+                low + lowerBound(T, items[low..mid], context, compareFn),
+                mid + upperBound(T, items[mid..high], context, compareFn),
+            },
+        }
+    }
+    return .{ low, low };
 }
 
 pub fn argMin(
@@ -376,23 +333,9 @@ pub fn argMin(
     context: anytype,
     comptime lessThan: fn (@TypeOf(context), lhs: T, rhs: T) bool,
 ) ?usize {
-    if (items.len == 0) {
-        return null;
-    }
-    return argMinFrom(T, items, context, lessThan, 1, 0);
-}
-
-fn argMinFrom(
-    comptime T: type,
-    items: []T,
-    context: anytype,
-    comptime lessThan: fn (@TypeOf(context), lhs: T, rhs: T) bool,
-    i: usize,
-    smallest: usize,
-) usize {
-    if (i >= items.len) return smallest;
-    const next = if (lessThan(context, items[i], items[smallest])) i else smallest;
-    return argMinFrom(T, items, context, lessThan, i + 1, next);
+    if (items.len == 0) return null;
+    return for (smallest: usize = 0; 1..items.len) |i|
+        if (lessThan(context, items[i], items[smallest])) i else smallest;
 }
 
 pub fn min(
@@ -411,23 +354,9 @@ pub fn argMax(
     context: anytype,
     comptime lessThan: fn (context: @TypeOf(context), lhs: T, rhs: T) bool,
 ) ?usize {
-    if (items.len == 0) {
-        return null;
-    }
-    return argMaxFrom(T, items, context, lessThan, 1, 0);
-}
-
-fn argMaxFrom(
-    comptime T: type,
-    items: []T,
-    context: anytype,
-    comptime lessThan: fn (@TypeOf(context), lhs: T, rhs: T) bool,
-    i: usize,
-    biggest: usize,
-) usize {
-    if (i >= items.len) return biggest;
-    const next = if (lessThan(context, items[biggest], items[i])) i else biggest;
-    return argMaxFrom(T, items, context, lessThan, i + 1, next);
+    if (items.len == 0) return null;
+    return for (biggest: usize = 0; 1..items.len) |i|
+        if (lessThan(context, items[biggest], items[i])) i else biggest;
 }
 
 pub fn max(
@@ -523,15 +452,14 @@ fn nextRandom(state: u64) u64 {
 
 /// `n` pseudo-random values in `0..modulus`, with the ids counting down from `n`.
 fn randomItems(n: usize, modulus: u64, seed: u64) unique mem.OwnedSlice(IdAndValue) {
-    const items = testing.allocator.alloc(IdAndValue, n, idAndValue(0, 0)) catch @panic("out of memory");
-    return fillRandom(items, n, modulus, seed, 0);
-}
-
-fn fillRandom(items: unique mem.OwnedSlice(IdAndValue), n: usize, modulus: u64, state: u64, i: usize) unique mem.OwnedSlice(IdAndValue) {
-    if (i >= n) return move items;
-    const next = nextRandom(state);
-    const value: i32 = @intCast(next % modulus);
-    tail return fillRandom(items.set(i, idAndValue(n - i, value)), n, modulus, next, i + 1);
+    var items = testing.allocator.alloc(IdAndValue, n, idAndValue(0, 0)) catch @panic("out of memory");
+    var state = seed;
+    for (0..n) |i| {
+        state = nextRandom(state);
+        const value: i32 = @intCast(state % modulus);
+        items = items.set(i, idAndValue(n - i, value));
+    }
+    return move items;
 }
 
 test "stable sort fuzz testing" {
@@ -606,9 +534,7 @@ const MiddleContext = struct {
     ptr: [*]raw i32,
 
     pub fn lessThan(ctx: @This(), a: usize, b: usize) bool {
-        return unsafe blk: {
-            break :blk ctx.ptr[a] < ctx.ptr[b];
-        };
+        return unsafe(ctx.ptr[a] < ctx.ptr[b]);
     }
 
     pub fn swap(ctx: @This(), a: usize, b: usize) void {
@@ -631,9 +557,7 @@ test "sort with context in the middle of a slice" {
     inline for (.{ blockContext, pdqContext, insertionContext, heapContext }) |sortFn| {
         for (ranges) |range| {
             const buf = owned(i32, &input);
-            const ctx = unsafe blk: {
-                break :blk MiddleContext{ .ptr = buf.ptr };
-            };
+            const ctx = unsafe(MiddleContext{ .ptr = buf.ptr });
             sortFn(range.start, range.end, ctx);
             const items = buf.asSlice();
             try testing.expect(isSorted(i32, items[range.start..range.end], {}, asc_i32));
@@ -660,7 +584,7 @@ test "sort of sorted, reversed and all-equal arrays" {
     inline for (.{ block, pdq, heap }) |sortFn| {
         const ascending = owned(i32, &[_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 });
         const descending = owned(i32, &[_]i32{ 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1 });
-        const equal = owned(i32, &[_]i32{ 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7 });
+        const equal = owned(i32, &([_]i32{7} ** 30));
         const a = sortFn(i32, move ascending, {}, asc_i32);
         const d = sortFn(i32, move descending, {}, asc_i32);
         const e = sortFn(i32, move equal, {}, asc_i32);
@@ -866,7 +790,7 @@ test equalRange {
             return std.math.order(context, item.len);
         }
     };
-    const Pair = struct { usize, usize };
+    const Pair = (usize, usize);
     try testing.expectEqual(Pair{ 0, 0 }, equalRange(i32, &[_]i32{}, @as(i32, 0), S.orderI32));
     try testing.expectEqual(Pair{ 0, 0 }, equalRange(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 0), S.orderI32));
     try testing.expectEqual(Pair{ 0, 1 }, equalRange(i32, &[_]i32{ 2, 4, 8, 16, 32, 64 }, @as(i32, 2), S.orderI32));

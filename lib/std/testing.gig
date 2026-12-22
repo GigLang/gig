@@ -8,9 +8,7 @@ const heap = @import("heap.gig");
 
 /// The allocator to use in tests. It tracks every allocation: the test runner checks after each test that
 /// everything was freed once (`heap.checkTestAllocator`), and a double or invalid free panics where it happens.
-pub const allocator: std.mem.Allocator = unsafe blk: {
-    break :blk heap.test_allocator;
-};
+pub const allocator: std.mem.Allocator = unsafe(heap.test_allocator);
 
 pub const Error = error{
     TestUnexpectedResult,
@@ -57,32 +55,24 @@ pub fn expectEqualSlices(comptime T: type, expected: []T, actual: []T) !void {
         std.debug.print("expectEqualSlices: lengths differ: expected {d}, found {d}\n", .{ expected.len, actual.len });
         return error.TestExpectedEqual;
     }
-    return slicesFrom(T, expected, actual, 0);
-}
-
-fn slicesFrom(comptime T: type, expected: []T, actual: []T, i: usize) !void {
-    if (i >= expected.len) return;
-    if (!eqlValue(T, expected[i], actual[i])) {
-        if (comptime isPrintable(T, 6)) {
-            std.debug.print("expectEqualSlices: first difference at index {d}: expected {any}, found {any}\n", .{ i, expected[i], actual[i] });
-        } else {
-            std.debug.print("expectEqualSlices: first difference at index {d}\n", .{i});
+    for (expected, actual, 0..) |exp_item, act_item, i| {
+        if (!eqlValue(T, exp_item, act_item)) {
+            if (comptime isPrintable(T, 6)) {
+                std.debug.print("expectEqualSlices: first difference at index {d}: expected {any}, found {any}\n", .{ i, exp_item, act_item });
+            } else {
+                std.debug.print("expectEqualSlices: first difference at index {d}\n", .{i});
+            }
+            return error.TestExpectedEqual;
         }
-        return error.TestExpectedEqual;
     }
-    tail return slicesFrom(T, expected, actual, i + 1);
 }
 
 pub fn expectEqualStrings(expected: []u8, actual: []u8) !void {
     if (std.mem.eql(u8, expected, actual)) return;
-    const at = firstDifference(expected, actual, 0);
+    var at: usize = 0;
+    while (at < expected.len and at < actual.len and expected[at] == actual[at]) : (at += 1) {}
     std.debug.print("expectEqualStrings failed: first difference at index {d}\n  expected: \"{s}\"\n  found:    \"{s}\"\n", .{ at, expected, actual });
     return error.TestExpectedEqual;
-}
-
-fn firstDifference(a: []u8, b: []u8, i: usize) usize {
-    if (i >= a.len or i >= b.len or a[i] != b[i]) return i;
-    tail return firstDifference(a, b, i + 1);
 }
 
 /// Formats `args` with `template` and compares the result with `expected`.
@@ -186,11 +176,11 @@ fn eqlValue(comptime T: type, a: T, b: T) bool {
         .int, .float, .bool, .@"enum", .error_set, .comptime_int, .comptime_float, .enum_literal, .type => a == b,
         .void, .null, .undefined => true,
         .pointer => |p| switch (p.size) {
-            .slice => sliceEql(p.child, a, b, 0),
+            .slice => sliceEql(p.child, a, b),
             .one => eqlValue(p.child, a.*, b.*),
             else => a == b,
         },
-        .array => |arr| sliceEql(arr.child, &a, &b, 0),
+        .array => |arr| sliceEql(arr.child, &a, &b),
         .optional => |o| if (a) |x| (if (b) |y| eqlValue(o.child, x, y) else false) else b == null,
         .error_union => |e| if (a) |x| (if (b) |y| eqlValue(e.payload, x, y) else |_| false) else |ea| (if (b) |_| false else |eb| ea == eb),
         .@"struct" => |s| fieldsEql(T, s.field_names, s.field_types, a, b),
@@ -205,19 +195,17 @@ fn eqlValue(comptime T: type, a: T, b: T) bool {
     };
 }
 
-fn sliceEql(comptime T: type, a: []T, b: []T, i: usize) bool {
+fn sliceEql(comptime T: type, a: []T, b: []T) bool {
     if (a.len != b.len) return false;
-    if (i >= a.len) return true;
-    if (!eqlValue(T, a[i], b[i])) return false;
-    tail return sliceEql(T, a, b, i + 1);
+    for (a, b) |x, y| {
+        if (!eqlValue(T, x, y)) return false;
+    }
+    return true;
 }
 
 fn fieldsEql(comptime T: type, comptime names: anytype, comptime types: anytype, a: T, b: T) bool {
     inline for (names, types) |name, field_type| {
-        const same = unsafe blk: {
-            break :blk eqlValue(field_type, @field(a, name), @field(b, name));
-        };
-        if (!same) return false;
+        if (!unsafe(eqlValue(field_type, @field(a, name), @field(b, name)))) return false;
     }
     return true;
 }

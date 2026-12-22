@@ -18,9 +18,7 @@ pub fn pdq(
     comptime lessThanFn: fn (@TypeOf(context), lhs: T, rhs: T) bool,
 ) unique std.mem.OwnedSlice(T) {
     const Context = sort.SliceContext(T, @TypeOf(context), lessThanFn);
-    const ctx = unsafe blk: {
-        break :blk Context{ .ptr = items.ptr, .sub_ctx = context };
-    };
+    const ctx = unsafe(Context{ .ptr = items.ptr, .sub_ctx = context });
     pdqContext(0, items.len, ctx);
     return move items;
 }
@@ -42,19 +40,30 @@ pub fn pdqContext(a: usize, b: usize, context: anytype) void {
 
 const small_range = 12;
 
-fn introsort(a: usize, b: usize, depth: usize, context: anytype) void {
-    if (b - a <= small_range) {
-        sort.insertionContext(a, b, context);
-        return;
+fn introsort(a_in: usize, b_in: usize, depth_in: usize, context: anytype) void {
+    var a = a_in;
+    var b = b_in;
+    var depth = depth_in;
+    while (true) {
+        if (b - a <= small_range) {
+            sort.insertionContext(a, b, context);
+            return;
+        }
+        if (depth == 0) {
+            sort.heapContext(a, b, context);
+            return;
+        }
+        depth -= 1;
+        medianToFront(a, b - 1, context);
+        const p = partition(a, b - 1, context);
+        if (p - a < b - (p + 1)) {
+            introsort(a, p, depth, context);
+            a = p + 1;
+        } else {
+            introsort(p + 1, b, depth, context);
+            b = p;
+        }
     }
-    if (depth == 0) {
-        sort.heapContext(a, b, context);
-        return;
-    }
-    medianToFront(a, b - 1, context);
-    const p = partition(a, b - 1, a, b, context);
-    introsort(a, p, depth - 1, context);
-    introsort(p + 1, b, depth - 1, context);
 }
 
 /// Moves the median of the elements at `lo`, the middle and `hi` (inclusive) to `lo`.
@@ -70,25 +79,18 @@ fn medianToFront(lo: usize, hi: usize, context: anytype) void {
 
 /// Hoare partition of `lo..=hi` around the pivot at `lo`; returns the final index of the pivot. Elements equal
 /// to the pivot stop both scans, so ranges full of equal elements split in the middle.
-fn partition(lo: usize, hi: usize, i: usize, j: usize, context: anytype) usize {
-    const next_i = scanUp(lo, hi, i + 1, context);
-    const next_j = scanDown(lo, j - 1, context);
-    if (next_i >= next_j) {
-        context.swap(lo, next_j);
-        return next_j;
+fn partition(lo: usize, hi: usize, context: anytype) usize {
+    var i = lo;
+    var j = hi + 1;
+    while (true) {
+        i += 1;
+        while (i < hi and context.lessThan(i, lo)) : (i += 1) {}
+        j -= 1;
+        while (j > lo and context.lessThan(lo, j)) : (j -= 1) {}
+        if (i >= j) {
+            context.swap(lo, j);
+            return j;
+        }
+        context.swap(i, j);
     }
-    context.swap(next_i, next_j);
-    tail return partition(lo, hi, next_i, next_j, context);
-}
-
-/// The first index from `i` on whose element is not less than the pivot (or `hi`).
-fn scanUp(lo: usize, hi: usize, i: usize, context: anytype) usize {
-    if (!context.lessThan(i, lo) or i == hi) return i;
-    tail return scanUp(lo, hi, i + 1, context);
-}
-
-/// The first index from `j` down whose element is not greater than the pivot (or `lo`).
-fn scanDown(lo: usize, j: usize, context: anytype) usize {
-    if (!context.lessThan(lo, j) or j == lo) return j;
-    tail return scanDown(lo, j - 1, context);
 }

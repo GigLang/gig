@@ -45,11 +45,15 @@ pub fn main(init: std.process.Init) !void {
     const test_dir_path = args[3];
 
     var filters: std.ArrayList([]const u8) = .empty;
+    var jobs_override: ?usize = null;
     var i: usize = 4;
     while (i < args.len) : (i += 1) {
         if (mem.eql(u8, args[i], "--filter") and i + 1 < args.len) {
             i += 1;
             try filters.append(arena, args[i]);
+        } else if ((mem.eql(u8, args[i], "--jobs") or mem.eql(u8, args[i], "-j")) and i + 1 < args.len) {
+            i += 1;
+            jobs_override = try std.fmt.parseInt(usize, args[i], 10);
         }
     }
 
@@ -83,37 +87,118 @@ pub fn main(init: std.process.Init) !void {
         }
     }.lessThan);
 
-    var passed: usize = 0;
-    var failed: usize = 0;
-
-    // Temporary directory for compiled executables.
+    // Temporary directory for compiled executables and per-worker caches.
     const tmp_dir_path = ".zig-cache/gig-test-tmp";
     try Io.Dir.cwd().createDirPath(io, tmp_dir_path);
 
-    for (test_paths.items) |rel_path| {
-        const full_path = try std.fs.path.join(arena, &.{ test_dir_path, rel_path });
-        const source = try Io.Dir.cwd().readFileAlloc(io, full_path, arena, .limited(4 * 1024 * 1024));
+    const cpu_count = std.Thread.getCpuCount() catch 8;
+    const desired_jobs = jobs_override orelse cpu_count;
+    const worker_count = @min(test_paths.items.len, @max(@as(usize, 1), desired_jobs));
 
-        const ok = if (mem.startsWith(u8, rel_path, "compile_errors/") or mem.startsWith(u8, rel_path, "zero_zig_compat/"))
-            try runCompileErrorTest(arena, io, gig_exe, lib_dir, rel_path, full_path, source)
-        else if (mem.startsWith(u8, rel_path, "fmt/"))
-            try runFmtTest(arena, io, gig_exe, rel_path, full_path, source)
-        else if (mem.startsWith(u8, rel_path, "memory_safety/"))
-            try runMemorySafetyTest(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source)
-        else
-            try runBehaviorTest(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source);
-
-        if (ok) {
-            passed += 1;
-        } else {
-            failed += 1;
-        }
+    var worker_caches = try arena.alloc([]const u8, @max(@as(usize, 1), worker_count));
+    for (0..worker_caches.len) |w| {
+        const w_cache = try std.fmt.allocPrint(arena, "{s}/worker-cache-{d}", .{ tmp_dir_path, w });
+        try Io.Dir.cwd().createDirPath(io, w_cache);
+        worker_caches[w] = w_cache;
     }
 
+    var shared: SharedQueue = .{
+        .io = io,
+        .gig_exe = gig_exe,
+        .lib_dir = lib_dir,
+        .test_dir_path = test_dir_path,
+        .tmp_dir_path = tmp_dir_path,
+        .test_paths = test_paths.items,
+        .next_idx = .init(0),
+        .passed = .init(0),
+        .failed = .init(0),
+    };
+
+    if (worker_count <= 1) {
+        if (worker_count == 1) workerMain(&shared, worker_caches[0]);
+    } else {
+        const threads = try arena.alloc(std.Thread, worker_count - 1);
+        for (0..worker_count - 1) |w| {
+            threads[w] = try std.Thread.spawn(.{}, workerMain, .{ &shared, worker_caches[w + 1] });
+        }
+        workerMain(&shared, worker_caches[0]);
+        for (threads) |t| t.join();
+    }
+
+    const passed = shared.passed.load(.monotonic);
+    const failed = shared.failed.load(.monotonic);
     std.debug.print("\nGig test summary: {d} passed, {d} failed ({d} total)\n", .{
         passed, failed, passed + failed,
     });
     if (failed > 0) std.process.exit(1);
+}
+
+const SharedQueue = struct {
+    io: Io,
+    gig_exe: []const u8,
+    lib_dir: []const u8,
+    test_dir_path: []const u8,
+    tmp_dir_path: []const u8,
+    test_paths: []const []const u8,
+    next_idx: std.atomic.Value(usize),
+    passed: std.atomic.Value(usize),
+    failed: std.atomic.Value(usize),
+};
+
+fn workerMain(shared: *SharedQueue, worker_cache_dir: []const u8) void {
+    var worker_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer worker_arena.deinit();
+
+    while (true) {
+        const idx = shared.next_idx.fetchAdd(1, .monotonic);
+        if (idx >= shared.test_paths.len) break;
+        _ = worker_arena.reset(.retain_capacity);
+        const arena = worker_arena.allocator();
+        const rel_path = shared.test_paths[idx];
+
+        const ok = runSingleTest(
+            arena,
+            shared.io,
+            shared.gig_exe,
+            shared.lib_dir,
+            shared.test_dir_path,
+            shared.tmp_dir_path,
+            worker_cache_dir,
+            rel_path,
+        ) catch |err| blk: {
+            std.debug.print("FAIL [runner] {s}: unexpected runner error: {s}\n", .{ rel_path, @errorName(err) });
+            break :blk false;
+        };
+
+        if (ok) {
+            _ = shared.passed.fetchAdd(1, .monotonic);
+        } else {
+            _ = shared.failed.fetchAdd(1, .monotonic);
+        }
+    }
+}
+
+fn runSingleTest(
+    arena: mem.Allocator,
+    io: Io,
+    gig_exe: []const u8,
+    lib_dir: []const u8,
+    test_dir_path: []const u8,
+    tmp_dir_path: []const u8,
+    worker_cache_dir: []const u8,
+    rel_path: []const u8,
+) !bool {
+    const full_path = try std.fs.path.join(arena, &.{ test_dir_path, rel_path });
+    const source = try Io.Dir.cwd().readFileAlloc(io, full_path, arena, .limited(4 * 1024 * 1024));
+
+    return if (mem.startsWith(u8, rel_path, "compile_errors/") or mem.startsWith(u8, rel_path, "zero_zig_compat/"))
+        try runCompileErrorTest(arena, io, gig_exe, lib_dir, worker_cache_dir, rel_path, full_path, source)
+    else if (mem.startsWith(u8, rel_path, "fmt/"))
+        try runFmtTest(arena, io, gig_exe, rel_path, full_path, source)
+    else if (mem.startsWith(u8, rel_path, "memory_safety/"))
+        try runMemorySafetyTest(arena, io, gig_exe, lib_dir, tmp_dir_path, worker_cache_dir, rel_path, full_path, source)
+    else
+        try runBehaviorTest(arena, io, gig_exe, lib_dir, tmp_dir_path, worker_cache_dir, rel_path, full_path, source);
 }
 
 fn runCompileErrorTest(
@@ -121,6 +206,7 @@ fn runCompileErrorTest(
     io: Io,
     gig_exe: []const u8,
     lib_dir: []const u8,
+    worker_cache_dir: []const u8,
     rel_path: []const u8,
     full_path: []const u8,
     source: []const u8,
@@ -164,11 +250,11 @@ fn runCompileErrorTest(
     if (use_ast_check) {
         try argv_list.appendSlice(arena, &.{ gig_exe, "ast-check", check_path });
     } else if (is_zig_file) {
-        try argv_list.appendSlice(arena, &.{ gig_exe, "build-obj", "-fno-emit-bin", "--zig-lib-dir", lib_dir });
+        try argv_list.appendSlice(arena, &.{ gig_exe, "build-obj", "-fno-emit-bin", "--zig-lib-dir", lib_dir, "--cache-dir", worker_cache_dir });
         try appendSourceFlags(arena, &argv_list, source);
         try argv_list.append(arena, check_path);
     } else {
-        try argv_list.appendSlice(arena, &.{ gig_exe, "build-exe", "-fno-emit-bin", "--zig-lib-dir", lib_dir });
+        try argv_list.appendSlice(arena, &.{ gig_exe, "build-exe", "-fno-emit-bin", "--zig-lib-dir", lib_dir, "--cache-dir", worker_cache_dir });
         try appendSourceFlags(arena, &argv_list, source);
         try argv_list.append(arena, check_path);
     }
@@ -399,6 +485,7 @@ fn runMemorySafetyTest(
     gig_exe: []const u8,
     lib_dir: []const u8,
     tmp_dir_path: []const u8,
+    worker_cache_dir: []const u8,
     rel_path: []const u8,
     full_path: []const u8,
     source: []const u8,
@@ -413,7 +500,7 @@ fn runMemorySafetyTest(
     const emit_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{out_bin});
 
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ gig_exe, "build-exe", "--zig-lib-dir", lib_dir, emit_flag });
+    try argv.appendSlice(arena, &.{ gig_exe, "build-exe", "--zig-lib-dir", lib_dir, "--cache-dir", worker_cache_dir, emit_flag });
     var markers: std.ArrayList([]const u8) = .empty;
     try markers.append(arena, "MEMORY-UNSAFE");
     var lines = mem.splitScalar(u8, source, '\n');
@@ -519,6 +606,7 @@ fn runBehaviorTest(
     gig_exe: []const u8,
     lib_dir: []const u8,
     tmp_dir_path: []const u8,
+    worker_cache_dir: []const u8,
     rel_path: []const u8,
     full_path: []const u8,
     source: []const u8,
@@ -546,7 +634,7 @@ fn runBehaviorTest(
     const is_obj_only = mem.indexOf(u8, source, "// MODE: build-obj") != null;
     if (is_obj_only) {
         var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(arena, &.{ gig_exe, "build-obj", "-fno-emit-bin", "--zig-lib-dir", lib_dir });
+        try argv.appendSlice(arena, &.{ gig_exe, "build-obj", "-fno-emit-bin", "--zig-lib-dir", lib_dir, "--cache-dir", worker_cache_dir });
         if (!allow_warnings) try argv.append(arena, "-Werror");
         try appendSourceFlags(arena, &argv, source);
         try argv.append(arena, full_path);
@@ -563,13 +651,16 @@ fn runBehaviorTest(
         return true;
     }
 
+    const sanitized_cache = try arena.dupe(u8, rel_path);
+    mem.replaceScalar(u8, sanitized_cache, '/', '_');
+
     // `// MODE: test-std <filter>`: runs the `test` blocks that live in the library itself, i.e. `gig test
     // --test-filter <filter> lib/std/std.gig`. The file only names the modules whose tests it stands for.
     if (mem.indexOf(u8, source, "// MODE: test-std ")) |at| {
         const rest = source[at + "// MODE: test-std ".len ..];
         const filter = mem.trim(u8, rest[0 .. mem.indexOfScalar(u8, rest, '\n') orelse rest.len], " \t\r");
         const std_root = try std.fmt.allocPrint(arena, "{s}/std/std.gig", .{lib_dir});
-        const test_cache = try std.fmt.allocPrint(arena, "{s}/test-cache-{s}", .{ tmp_dir_path, std.fs.path.basename(rel_path) });
+        const test_cache = try std.fmt.allocPrint(arena, "{s}/test-cache-{s}", .{ tmp_dir_path, sanitized_cache });
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(arena, &.{ gig_exe, "test", "--test-filter", filter, "--zig-lib-dir", lib_dir, "--cache-dir", test_cache });
         if (!allow_warnings) try argv.append(arena, "-Werror");
@@ -593,7 +684,7 @@ fn runBehaviorTest(
     const wants_test_pass = mem.indexOf(u8, source, "// MODE: test\n") != null;
     const wants_test_fail = mem.indexOf(u8, source, "// MODE: test-fail") != null;
     if (wants_test_pass or wants_test_fail) {
-        const test_cache = try std.fmt.allocPrint(arena, "{s}/test-cache-{s}", .{ tmp_dir_path, std.fs.path.basename(rel_path) });
+        const test_cache = try std.fmt.allocPrint(arena, "{s}/test-cache-{s}", .{ tmp_dir_path, sanitized_cache });
         var argv: std.ArrayList([]const u8) = .empty;
         try argv.appendSlice(arena, &.{ gig_exe, "test", "--zig-lib-dir", lib_dir, "--cache-dir", test_cache });
         if (!allow_warnings) try argv.append(arena, "-Werror");
@@ -618,13 +709,13 @@ fn runBehaviorTest(
     const modes = [_][]const u8{ "-ODebug", "-OReleaseSafe", "-OReleaseFast", "-OReleaseSmall" };
     const all_modes = mem.indexOf(u8, source, "// ALSO: release") != null;
     for (modes[0..if (all_modes) modes.len else 1]) |mode| {
-        if (!try runNativePass(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source, mode, allow_warnings)) {
+        if (!try runNativePass(arena, io, gig_exe, lib_dir, tmp_dir_path, worker_cache_dir, rel_path, full_path, source, mode, allow_warnings)) {
             std.debug.print("  native mode: {s}\n", .{mode});
             return false;
         }
     }
     if (mem.indexOf(u8, source, "// ALSO: c-backend") != null) {
-        if (!try runCBackendPass(arena, io, gig_exe, lib_dir, tmp_dir_path, rel_path, full_path, source, allow_warnings)) return false;
+        if (!try runCBackendPass(arena, io, gig_exe, lib_dir, tmp_dir_path, worker_cache_dir, rel_path, full_path, source, allow_warnings)) return false;
     }
 
     std.debug.print("PASS [behavior] {s}{s}\n", .{ rel_path, if (all_modes) " (all native modes)" else "" });
@@ -637,6 +728,7 @@ fn runNativePass(
     gig_exe: []const u8,
     lib_dir: []const u8,
     tmp_dir_path: []const u8,
+    worker_cache_dir: []const u8,
     rel_path: []const u8,
     full_path: []const u8,
     source: []const u8,
@@ -649,7 +741,7 @@ fn runNativePass(
     const emit_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{out_bin});
 
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ gig_exe, "build-exe", mode, "--zig-lib-dir", lib_dir, emit_flag });
+    try argv.appendSlice(arena, &.{ gig_exe, "build-exe", mode, "--zig-lib-dir", lib_dir, "--cache-dir", worker_cache_dir, emit_flag });
     if (!allow_warnings) try argv.append(arena, "-Werror");
     try appendSourceFlags(arena, &argv, source);
     try argv.append(arena, full_path);
@@ -715,6 +807,7 @@ fn runCBackendPass(
     gig_exe: []const u8,
     lib_dir: []const u8,
     tmp_dir_path: []const u8,
+    worker_cache_dir: []const u8,
     rel_path: []const u8,
     full_path: []const u8,
     source: []const u8,
@@ -736,7 +829,7 @@ fn runCBackendPass(
     const emit_flag = try std.fmt.allocPrint(arena, "-femit-bin={s}", .{c_path});
 
     var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ gig_exe, "build-exe", "-lc", "-ofmt=c", "--zig-lib-dir", lib_dir, emit_flag });
+    try argv.appendSlice(arena, &.{ gig_exe, "build-exe", "-lc", "-ofmt=c", "--zig-lib-dir", lib_dir, "--cache-dir", worker_cache_dir, emit_flag });
     if (!allow_warnings) try argv.append(arena, "-Werror");
     try appendSourceFlags(arena, &argv, source);
     try argv.append(arena, full_path);

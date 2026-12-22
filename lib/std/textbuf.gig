@@ -1,48 +1,26 @@
-//! Internal helper of the text modules (`unicode`, `base64`, `leb128`, `parse`, `Uri`): builds an array or an
-//! owned buffer by running an `unsafe` writer over fresh storage.
-//!
-//! Gig has no mutable slices (`fn encode(dest: []u8, source: []const u8) []u8` in Zig), so a function that
-//! fills a buffer returns it: either a fixed-size array together with the number of elements used, or an
-//! owned slice. Both are produced here, once, so that the modules that use them have no `unsafe` of their own
-//! except for the writer. This file is not exported from `std.gig`; it is meant to move into `std.mem`
-//! (`mem.arrayWritten`, `mem.ownedWritten`) once that module's owner takes it.
+//! Internal helper of the text modules: builds a fixed-size array or an owned buffer by running an `unsafe`
+//! raw-pointer writer over fresh storage, or builds a fixed-size table from an index callback.
 
 const std = @import("std.gig");
-
-fn Scratch(comptime T: type, comptime N: usize) type {
-    return struct { items: [N]T };
-}
 
 /// An array of `N` elements, every one `fill` at first, after `write(context, dst)` has stored into it through
 /// `dst`, together with the value that `write` returned (by convention the number of elements it used).
 /// `write` must not store more than `N` elements.
-pub fn arrayWritten(comptime T: type, comptime N: usize, fill: T, context: anytype, comptime write: anytype) struct { [N]T, usize } {
-    const cell: Scratch(T, N) = .{ .items = @splat(fill) };
-    return unsafe blk: {
-        const items: [*]raw T = @ptrCast(@constCast(&cell.items));
-        const n = write(context, items);
-        const whole: *raw [N]T = @ptrCast(items);
-        break :blk .{ whole.*, n };
-    };
+pub fn arrayWritten(comptime T: type, comptime N: usize, fill: T, context: anytype, comptime write: anytype) ([N]T, usize) {
+    var items: [N]T = @splat(fill);
+    const n = unsafe(write(context, @as([*]raw T, @ptrCast(&items))));
+    return .{ items, n };
 }
 
-/// An array whose element `i` (for `i` in `lo..hi`) is `f(context, i)`, built by concatenation instead of by
-/// writing into storage, so that it works at compile time too (the `unsafe` scratch of `arrayWritten` and
-/// `std.mem.arrayGenerate` does not). `f` is evaluated once per element; the depth of the recursion is
-/// `log2(hi - lo)`. Raise `@setEvalBranchQuota` for big tables built at compile time.
+/// An array whose element `i` (for `i` in `lo..hi`) is `f(context, i)`.
 pub fn tableGenerate(comptime T: type, comptime lo: usize, comptime hi: usize, context: anytype, comptime f: anytype) [hi - lo]T {
-    if (hi == lo) return .{};
-    if (hi - lo == 1) return [1]T{f(context, lo)};
-    const mid = lo + (hi - lo) / 2;
-    return tableGenerate(T, lo, mid, context, f) ++ tableGenerate(T, mid, hi, context, f);
+    return for (lo..hi) |i| f(context, i);
 }
 
 /// An owned buffer of `len` elements, every one `fill` at first, after `write(context, dst)` has stored into it
 /// through `dst`. `write` must not store more than `len` elements.
 pub fn ownedWritten(comptime T: type, allocator: std.mem.Allocator, len: usize, fill: T, context: anytype, comptime write: anytype) std.mem.Allocator.Error!unique std.mem.OwnedSlice(T) {
     const out = try allocator.alloc(T, len, fill);
-    unsafe {
-        _ = write(context, out.ptr);
-    }
+    _ = unsafe(write(context, out.ptr));
     return move out;
 }

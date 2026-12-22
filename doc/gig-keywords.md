@@ -1,23 +1,23 @@
 # Gig New Keywords Reference (vs. Original Zig `0.17.1`)
 
-Gig (forked from Zig `0.17.1` in `src/frontend/tokenizer.zig`) introduces **12 new reserved keywords** to enforce compile-time memory safety, affine ownership, deep immutability, lexical arenas, structured stackful concurrency, guaranteed tail calls, and an explicit `unsafe` boundary—without a garbage collector, mutable variables, or lifetime sigils:
+Gig (forked from Zig `0.17.1` in `src/frontend/tokenizer.zig`) introduces **12 new reserved keywords** to enforce compile-time memory safety, affine ownership, deep immutability, lexical arenas, structured stackful concurrency, guaranteed tail calls, and an explicit `unsafe` boundary—without a garbage collector, mutable references (`&mut`), global mutable state, or lifetime sigils:
 
 | Keyword | Category | Role in Gig |
 |---|---|---|
 | `unique` | Type qualifier | Marks an affine, exclusively owned type (`unique T`) |
-| `move` | Prefix operator | Explicitly transfers ownership of an affine value (`move x`) |
-| `with` | Primary expression | Pure functional field update consuming a `unique` struct (`with(move s, .{ ... })`) |
+| `move` | Prefix operator | Explicitly transfers ownership of an affine value (`move x`, `..move xs`) |
+| `with` | Primary expression | Update-first functional field update consuming a `unique` struct (`with(move s, .{ ... })`) |
 | `freeze` | Prefix expression | Permanently seals a `unique T` value into a deeply immutable `frozen T` (`freeze(move x)`) |
-| `frozen` | Type qualifier | Transitive deep-immutability type qualifier (`frozen T`), safe to share across tasks |
+| `frozen` | Type qualifier | Transitive deep-immutability type qualifier (`frozen T`), safe to share across tasks; auto-borrows on `&T` method calls |
 | `region` | Block & `fn` clause | Scoped lexical arena (`region r { ... }`) and return-lifetime annotation (`region(a, b.*)`) |
 | `scope` | Block expression | Structured concurrency nursery (`scope { ... }` / `scope(io) { ... }`) |
 | `spawn` | Prefix operator | Spawns a child fiber or OS thread inside an enclosing `scope` (`spawn f(args)`) |
-| `join` | Prefix operator | Consumes a spawned task handle and awaits its result (`join task`) |
-| `tail` | Return modifier | Guaranteed $O(1)$-stack tail-call return (`tail return f(args)`) replacing `var` loops |
-| `unsafe` | Block & `fn` modifier | Unlocks raw pointers, FFI, inline `asm`, and unchecked casts (`unsafe { ... }`, `unsafe fn`) |
+| `join` | Prefix operator | Consumes a task handle, tuple of handles, or `[N]Task(R)` array and awaits results (`join task`, `join .{ a, b }`) |
+| `tail` | Return modifier | Guaranteed $O(1)$-stack tail-call return (`tail return f(args)`) |
+| `unsafe` | Block, expr & `fn` modifier | Unlocks raw pointers, FFI, inline `asm`, and unchecked casts (`unsafe { ... }`, `unsafe(expr)`, `unsafe fn`) |
 | `raw` | Pointer modifier | Declares unchecked mutable or `const` raw pointers (`*raw T`, `[*]raw T`, `[]raw T`) |
 
-*(Note: Gig deliberately has **no** `mut` keyword. It also removes 6 original Zig keywords—`var`, `threadlocal`, `anyframe`, `nosuspend`, `resume`, and `suspend`—along with compound assignment operators like `+=` and C pointers `[*c]T`. None of the 12 new keywords may be used as plain identifiers; escape them with `@"..."`, e.g. `@"join"`. For the **40 keywords inherited from Zig `0.17.1`**, see [zig-keywords.md](zig-keywords.md).)*
+*(Note: Gig deliberately has **no** `mut` keyword and no safe mutable references. It removes 5 original Zig keywords—`threadlocal`, `anyframe`, `nosuspend`, `resume`, and `suspend`—along with C pointers `[*c]T`, while keeping **41 keywords inherited from Zig `0.17.1`** including function-local `var` (`53` reserved keywords total). None of the 12 new keywords may be used as plain identifiers; escape them with `@"..."`, e.g. `@"join"`. See [zig-keywords.md](zig-keywords.md) and [gig-migration.md](gig-migration.md).)*
 
 ---
 
@@ -46,15 +46,16 @@ Examples: `unique Connection`, `unique Buffer`, `!unique Packet`, `?unique Box(u
 
 #### Semantics
 
-- **Affine Exclusive Ownership:** `unique T` represents sole ownership of a `T` value (`InternPool.Key.GigQual.unique`). Any struct, tuple, array, optional, or error union containing a `unique` (or otherwise affine) element becomes **affine** (`Type.isAffine`) and cannot be implicitly copied.
+- **Affine Exclusive Ownership:** `unique T` represents sole ownership of a `T` value (`InternPool.Key.GigQual.unique`). `Sema.girGigQualifierType` rejects `unique` on scalars and vectors (`int`, `comptime_int`, `float`, `comptime_float`, `bool`, `@Vector`), safe `&T` references, `*raw T` pointers, `[]T` slices, and function types. Any struct, tuple, array, optional, or error union containing a `unique` (or otherwise affine) element becomes **affine** (`Type.isAffine`) and cannot be implicitly copied.
 - **Permitted Operations:**
-  - **Immutable shared borrow (`&T`):** A `unique T` can be borrowed read-only via `&val` or auto-borrowed in method calls (`val.inspect()` where `fn inspect(self: &T)`), provided no move, `freeze`, or drop occurs while the borrow is live.
-  - **Transfer (`move`):** Ownership is transferred to a new binding, call argument, or return value, transitioning the old binding to `moved`.
+  - **Immutable shared borrow (`&T`):** A `unique T` bound to a `const` or local `var` can be borrowed read-only via `&val` or auto-borrowed in method calls (`val.inspect()` where `fn inspect(self: &T)`), provided no move, `freeze`, reassignment, or drop occurs while the borrow is live. Borrowing an unnamed owned temporary (`makeOwned().inspect()`, `(&makeOwned()).field`) without binding or moving it is rejected (`"an owned temporary of type '...' is only borrowed and would never be destroyed; bind it to a 'const'"`).
+  - **Transfer (`move`) & Owned Local `var`s:** Ownership is transferred to a new binding, call argument, array spread (`..move arr`), or return value, transitioning the old binding to `moved`. On a local `var v: unique T`, `move v` leaves `v` in the moved state until reinitialized by a whole-variable assignment `v = next;`; overwriting a live owned `var` drops its previous value first.
   - **Functional update (`with`)** or **Deep sealing (`freeze`)**.
-- **Deterministic Scope-Exit Drops & Linear Types (`src/Sema.zig`):**
-  - **Automatic destructors (`deinit`):** If `T` defines `pub fn deinit(self: unique T) void`, `AstGen` and `Sema` schedule an automatic `gig_drop` on every scope-exit path (normal fallthrough, `break`, `return`, `try` error propagation) in strict reverse declaration order, unless the binding was already moved. Structs/tuples without their own `deinit`, optionals, error unions, arrays, and tagged unions recursively drop their owned fields/payloads.
+- **Deterministic Scope-Exit Drops, `.wipe_on_drop`, & Linear Types (`src/Sema.zig`, `src/Gig/Lower.zig`):**
+  - **Automatic destructors (`deinit`):** If `T` defines `pub fn deinit(self: unique T) void`, `AstGen` and `Sema` schedule an automatic `gig_drop` on every scope-exit path (normal fallthrough, `break`, `return`, `try` error propagation, and `var` overwrite) in strict reverse declaration order, unless the binding was already moved. Structs/tuples without their own `deinit`, optionals, error unions, arrays, and tagged unions recursively drop their owned fields/payloads.
+  - **Zeroing on drop (`.wipe_on_drop`, `F11`):** Non-`packed` structs and unions without `deinit` may declare `struct(.wipe_on_drop) { ... }` or `union(..., .wipe_on_drop) { ... }`. `Lower.emitWipePlace` volatile-zeros pointer-backed `const` and `var` stack slots on drop and before `var` overwrite (after running destructors of any owned fields; plain `struct(.wipe_on_drop)` remains copyable, while unnamed rvalue temporaries/parameters without a local slot are not wiped).
   - **An owned value of an interior-mutable type is one object.** A `const` binding or a parameter is a value, and `&x` gives the address of a slot that holds it. For an owned value whose type holds `.interior_mutable` state in place, methods that take `&self` write that slot. The compiler therefore treats the slot as the value from the first `&x` on: a second name of the value shares the slot, the destructor runs on what the slot holds, and every instruction that hands the value on (`move`, a `return`, an argument, a field of a literal) reads the slot at that point (`Sema.gig_owner_slots`, `Check.Flags.reloads`). A value that is not owned is copied as the value it was bound with: a copy of a `const` of a copyable interior-mutable type does not include later writes through `&self`.
-  - **Linear `must_consume` types:** If `T` (or an owned field) declares `pub const must_consume = true;`, silently dropping an unmoved `unique T` at scope exit is a compile error; it must be explicitly consumed (e.g., `conn.close(io)`).
+  - **Linear `.must_consume` types (`F14`):** If `T` (or an owned field) declares `.must_consume` in its container header (`struct(.must_consume) { ... }`, `packed struct(u32, .must_consume)`, `enum(.must_consume)`, `union(..., .must_consume)`, or file-root `struct(.must_consume);`; the deprecated body constant `pub const must_consume = true;` emits a warning and fails `-Werror`), silently dropping an unmoved `unique T` at scope exit or overwriting an unconsumed `var` is a compile error; it must be explicitly consumed (e.g., `conn.close(io)`).
 - **Owned Values Are Tracked As Instructions (`src/Sema.zig` `gigOwnComptimeValue`):** `Check.zig` tracks AIR instructions, so every owned value in run-time code has to be one.
   - An owned value that is known at compile time (`const t: unique Token = .{ .id = 1 };`) is wrapped in a `gig_move` where it enters run-time code. It then has one owner like any other value: a second use is *"use of moved unique value"* and its destructor runs once.
   - An owned value cannot be passed to a `comptime` parameter and cannot be the value of a `comptime` field: every read of such a parameter or field would be another owner of the same value.
@@ -158,15 +159,17 @@ Primary functional-update expression in `parsePrimaryExpr` (`src/frontend/Parse.
 with(<TargetExpr>, <UpdatesExpr>)
 with(<TargetExpr>, <UpdatesExpr>,)
 ```
-Example: `const s1 = with(move s0, .{ .count = s0_count + 1, .active = true });`
+Example: `const s1 = with(move s0, .{ .count = s0.count + 1, .active = true });`
 
 #### Semantics
 
-- **Pure Functional Struct Update:** Because Gig has no `var` or field reassignment (`s.field = val` is illegal outside `unsafe` raw pointers), `with` updates fields of an owned struct by consuming the old value and returning a new `unique` struct (`Sema.girGigUniqueUpdate` in `src/Sema.zig`).
+- **Update-First Functional Struct Update (`F7`):** `with` updates fields of an owned struct by evaluating `<UpdatesExpr>` **first** (left-to-right), then consuming `<TargetExpr>` and returning a reconstructed `unique` struct (`AstGen.gigWithExpr` + `Sema.girGigUniqueUpdate` in `src/Sema.zig`).
+  - Because `<UpdatesExpr>` runs *before* `<TargetExpr>` is moved, update expressions may freely read or borrow `<TargetExpr>` (`with(move s, .{ .count = s.count + 1 })`) as long as no borrow of `<TargetExpr>` escapes inside the resulting struct.
+  - If an update expression exits early via `try` or `return`, `<TargetExpr>` has not yet been moved and is cleaned up normally by its owning binding's drop scope.
 - **Type Rules:**
-  - `<TargetExpr>` must have type `unique S` where `S` is a non-tuple `struct` (consumed as an affine move by `Check.zig`).
-  - `<UpdatesExpr>` must evaluate to a struct/anonymous-struct literal `.{ .field = val, ... }` whose field names all exist on `S`; each updated field is coerced to `S`'s declared field type.
-  - Unmentioned fields are moved/copied directly from `<TargetExpr>` into the result. *(Note: if an unmentioned field or replaced field owns a destructor, be aware that `with` reads unmentioned fields from `<TargetExpr>` and reconstructs `S`.)*
+  - `<TargetExpr>` must have type `unique S` where `S` is a non-tuple `struct` (consumed as an affine move by `Check.zig`; in safe code `S` must satisfy `Build` and `Change` invariants—not `.unsafe_init` and no raw pointers on external structs).
+  - `<UpdatesExpr>` must evaluate to an anonymous struct literal `.{ .field = val, ... }` whose field names all exist on `S`; each updated field is coerced to `S`'s declared field type, and any replaced affine field on `<TargetExpr>` is dropped automatically.
+  - Unmentioned fields are moved/copied directly from `<TargetExpr>` into the result.
   - If all resulting fields are `comptime`-known, `with` folds to a `comptime` aggregate constant.
 
 #### Translation into C Code
@@ -240,7 +243,10 @@ Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
 - **Transitive Deep Immutability (`Sema.projectFrozenType`):** Unlike `const` in Zig or C (which is shallow and stops at the first pointer indirection), `frozen T` (`InternPool.Key.GigQual.frozen`) is **transitively read-only**:
   - Projecting any struct field, array/slice element, optional/error-union payload, or pointer dereference from a `frozen` base automatically wraps any pointer- or `unique`-containing child type in `frozen`, sets `is_const = true` and `gig_flags.is_frozen = true` on derived pointers, and strips `unique` write capability.
   - Neither `move` (for mutation) nor `with` is permitted on projections through `frozen`. Coercing `frozen T` back to `unique T` is forbidden.
-- **Copyable & Concurrency-Safe (`Sync`-Verified):** `frozen T` is **not** affine—it can be freely copied across bindings, and can be shared across concurrent `spawn` tasks (`Sema.gigValidateSpawnParamType`) without locks or atomic operations whenever `T` contains no unverified raw pointers (i.e., `T` is `Sync`). Types holding interior raw pointers require an audited `pub unsafe fn unsafeSync() void` declaration (or an `unsafe` block at `spawn`) to be shared across tasks.
+- **Copyable, Receiver Auto-Borrow (`F10`), & Concurrency-Safe (`Sync`-Verified):**
+  - `frozen T` is **not** affine—it can be freely copied across bindings.
+  - **Auto-borrow on method calls (`F10`, `Sema.fieldCallBind`):** Calling `fn inspect(self: &T)` on a `frozen T` value or `&frozen T` reference (`cfg.inspect()`) automatically borrows and coerces the receiver to `&T` without `(&cfg).inspect()` (`&T` does *not* coerce in reverse to `&frozen T`).
+  - `frozen T` can be shared across concurrent `spawn` tasks (`Sema.gigValidateSpawnParamType`) without locks or atomic operations whenever `T` is `Sync` (no raw pointers and not `.interior_mutable` unless `T` declares `.unsafe_sync` / `.unsafe_sync_if_sync = Inner` / `.unsafe_sync_if_send = Inner` in its container header `F14`, or the `spawn` is inside `unsafe`).
 
 #### Translation into C Code
 
@@ -291,7 +297,10 @@ Examples: `frozen Request`, `frozen []u8`, `&frozen Config`.
      - `region()` (empty): The returned borrow may only reference `.static` data, independent of all parameters.
    - Verified both inside the callee body (`Check.checkOriginValidAt`) and at every call site.
    - **The result type must be able to carry the dependency.** The checker attaches an origin to a value whose type holds a borrow (`&T`, `[]T`, a `Region`) or a task handle. A struct or union that holds a raw pointer and no borrow (a view that `unsafe` code made from a reference) has no origin, so a clause on a function that returns one would be ignored on both sides of the call and the view could outlive what it points to. Such a clause is a compile error (*"'region(...)' cannot tie a result of type … to a parameter"*), at the function and at a call through a function pointer type that carries the clause. Give the type a borrow field; a zero-length one is enough (`_borrowed: [0]&T = .{}`), and it is what `std.mem.OwnedSlice`, `std.lang.TaskWith` and `std.sync.LockToken` use. A result that holds no pointer at all (a generic `Key` that happens to be `u64`) and a bare raw pointer (every use of it is `unsafe`) are not affected.
-   - **Function pointers (`Sema.coerceInMemoryAllowedFns`):** The clause is part of a function's type, and a pointer to the function carries it (`&pickA`, `&@TypeOf(pickA)`). When the return type can hold a borrow, a function coerces to a pointer type that carries a clause only if it declares one itself and that clause lists no more than the pointer type's (a `.*` entry is also covered by a direct one). A pointer type without a clause accepts every function, and a call through it ties the result to all borrowed arguments. Two function pointers with different clauses have no common type, so `if (c) &pickA else &pickB` needs a result type. A function type expression carries its clause in the same way: `&fn (a: []u8, b: []u8) region(a) []u8` is the type of `&pickA`, and `region()` there accepts only functions whose result borrows from no argument. The clause names parameters, so the parameters of such a type need names (*"unknown parameter 'a' in return region annotation"*).
+   - **Function pointers & single-source coercion (`F12`, `Sema.coerceInMemoryAllowedFns`):** The clause is part of a function's type, and a pointer to the function carries it (`&pickA`, `&@TypeOf(pickA)`). When the return type can hold a borrow, a function coerces to a pointer type that carries a clause if:
+     1. The function itself declares a `region(...)` clause listing no more than the pointer type's (a `.*` entry is also covered by a direct one), **or**
+     2. **Unannotated single-source rule (`F12`):** The function has no `region(...)` clause, has **exactly one** parameter `p` (at index `< 15`) whose type can carry an origin (`Type.canCarryOrigin`: `containsBorrow` or `containsRawPtr`, `R1`), `p` is listed in the target pointer's `region(...)` (`R2`), and `p.*` is also listed whenever `p` transitively points to a borrow or raw pointer (`R3`).
+     A pointer type without a clause accepts every function, and a call through it ties the result to all borrowed arguments. Two function pointers with different clauses have no common type, so `if (c) &pickA else &pickB` needs a result type. A function type expression carries its clause in the same way: `&fn (a: []u8, b: []u8) region(a) []u8` is the type of `&pickA`, and `region()` there accepts only functions whose result borrows from no argument. The clause names parameters, so the parameters of such a type need names (*"unknown parameter 'a' in return region annotation"*).
 
 #### Translation into C Code
 
@@ -419,8 +428,9 @@ Example: `const profile = spawn loadProfile(io, req);`
   - Task handles (`std.lang.TaskWith`) can never be captured inside another `spawn` (even wrapped in structs/optionals).
   - Every parameter passed to the spawned function is checked fail-closed for thread safety (`Send`, and `Sync` behind shared indirections or `frozen`):
     1. **Plain copyable `Send` value** with no unverified raw pointers (scalars, POD structs, `std.Io`);
-    2. **Exclusively owned `unique T` value** transferred by `move` where `T` is `Send` (raw pointers inside `unique T` are rejected unless `T` directly declares an audited `pub unsafe fn unsafeSend() void` — aliases to another type's `unsafe fn` are rejected);
-    3. **Deeply immutable `frozen T` or shared borrow `&T`/`[]T`** where `T` is `Sync` (no unfrozen affine state, no interior raw pointers and no `.interior_mutable` type unless `T` directly declares an audited `.unsafe_sync`, such as `std.sync.Mutex(T)` with `.unsafe_sync_if_send = unique T`) and whose backing region or stack allocation **strictly outlives** the enclosing `scope`.
+    2. **Exclusively owned `unique T` value** transferred by `move` where `T` is `Send` (raw pointers inside `unique T` are rejected unless `T` declares `.unsafe_send` or `.unsafe_send_if_send = Inner` in its container header `F14`);
+    3. **Deeply immutable `frozen T` or shared borrow `&T`/`[]T`** where `T` is `Sync` (no unfrozen affine state, no interior raw pointers and no `.interior_mutable` type unless `T` declares `.unsafe_sync`, `.unsafe_sync_if_sync = Inner`, or `.unsafe_sync_if_send = Inner`, such as `std.sync.Mutex(T)`) and whose backing region or stack allocation **strictly outlives** the enclosing `scope`.
+  - **No borrowing mutable local `var`s (`C1`, `Check.zig`):** A spawned task **cannot** borrow a mutable local `var` (`spawn f(&my_var)` is rejected even when `my_var` is declared outside `scope`); pass a copy, `move` it, or bind an immutable `const` / `frozen` snapshot outside `scope`.
   - Container-level `const` declarations (`static: Sync`) and unnamed `comptime` static references (`.uav`) are checked under the same `Sync` discipline so non-thread-safe state (e.g. `Io.Writer.Fixed`, `Io.Writer.Discarding`) cannot reach spawned threads through globals without `unsafe`; `Sync` types with interior mutability (`interior_mutable` / `unsafeSync`) are placed in writable `.data`/`.bss` and never constant-folded.
   - **`.interior_mutable` alone is not `Sync`.** A type that is written through `&self` is shared between tasks, or declared as a container-level `const`, only if it also declares `.unsafe_sync` (or one of its conditional forms); otherwise the `spawn` or the declaration requires `unsafe` (*"sharing a value of interior-mutable type … across tasks requires an 'unsafe' block"*). This holds whether or not the type has a raw pointer field. A copy of such a value can be handed to a task.
   - **Fields of a concurrent interior-mutable type.** Outside the file that declares the type, reading a compound field and borrowing a plain field require `unsafe`, and a scalar field is read with an atomic load. These rules apply to a type that declares its markers in the header and to one that still uses the deprecated declarations in its body (`pub const interior_mutable = true;`, `pub unsafe fn unsafeSync() void {}`).
@@ -444,15 +454,23 @@ Prefix unary operator in `parsePrefixExpr` (`src/frontend/Parse.zig`):
 ```gig
 join <PrefixExpr>
 ```
-Examples: `const u = try join profile;`, `const sum = (join a) + (join b);`.
+Examples:
+```gig
+const u = try join profile;
+const a, const b = try join .{ spawn fetchA(io), spawn fetchB(io) };
+const batch = try join (for (0..4) |i| spawn work(i));
+```
 
 #### Semantics
 
-- **Affine Single-Consumption Await (`AstGen.gigJoinExpr`, `Sema.girGigJoin`):**
+- **Single & Aggregate Affine Await (`F6`, `AstGen.gigJoinExpr`, `Sema.girGigJoin`):**
   - Runtime-only (compile error at `comptime`).
-  - `<PrefixExpr>` must evaluate directly to an un-frozen `std.lang.TaskWith(R, ...)` handle returned by `spawn` (`Type.isDirectTaskHandle`), whose owning `scope` is still active at the `join` site (verified via `.gig_join` in `Check.zig`; arbitrary user structs defining a `join` method are rejected).
-  - Consumes the task handle by move (inserting an implicit `move` if `<PrefixExpr>` is a bare identifier). Joining the same task twice is rejected at compile time as a use-after-move error.
-  - Evaluates to `R` (the spawned function's return type), preserving any borrow origins from the `spawn` arguments. When `R` is an error union `!T`, `try join task` unwraps `T` or propagates the error out of `scope` (automatically triggering `Scope.cancel` + `Scope.drain`).
+  - `<PrefixExpr>` may evaluate to:
+    1. A single un-frozen `std.lang.TaskWith(R, ...)` handle -> returns `R`.
+    2. A tuple of task handles (`.{ t0, t1, ... }`, up to `256` handles) -> evaluates the entire tuple **first** (so every `spawn` starts before index `0` is joined), joins handles in index order `0..k`, and returns `(R0, R1, ...)` — or `MergedError!(P0, P1, ...)` if any task returns an error union!
+    3. A fixed-size array `[N]TaskWith(R, ...)` (`N <= 256`) -> evaluates the array first, joins elements `0..N` in order, and returns `[N]R` (or `E![N]P` when `R = E!P`). If an earlier handle returns an error, remaining handles in the tuple/array are still awaited/dropped cleanly in index order.
+  - **`join` itself never cancels the scope:** Propagating an error out of `scope` via `try` triggers `Scope.cancel` + `Scope.drain`; catching the error inside `scope` (`join ... catch ...`) leaves sibling tasks un-canceled to drain normally.
+  - Consumes every task handle by move (inserting an implicit `move` for bare identifiers); joining the same handle twice is rejected at compile time. For bounded-wave parallel map/reduce over arbitrary counts, see `std.Io.reduceWaves`.
   - At runtime (`TaskWith.@"join"` in `lib/std/lang.gig`), cooperative fiber tasks are started or driven via `Scope.joinLoop` (switching stacks on `yieldNow()` to run sibling tasks), while OS-thread tasks wait on the child thread's futex, copy out the result `R`, unlink, and unmap the task block.
 
 #### Translation into C Code
@@ -479,7 +497,7 @@ Example: `tail return sumTail(n - 1, acc + n);`
 
 #### Semantics
 
-- **Stateful Loops Without `var`:** Because Gig eliminates mutable variables and `while (cond) : (step)` loop headers, `tail return` is Gig's primary construct for stateful iteration—threading updated scalars and `unique` values as arguments with **guaranteed $O(1)$ stack space**.
+- **Guaranteed $O(1)$-Stack Tail Calls:** Alongside function-local `var`, `while (cond) : (step)`, and `F3` fold `for (acc = init; ...)`, `tail return` provides verified zero-stack-growth tail recursion for state machines and recursive walks.
 - **Compile-Time Safety Invariants (`AstGen.gigTailReturnExpr`, `Sema`, `Gig/Check.zig` Pass D):**
   1. Must appear inside a function body and **not** inside a `defer` or `errdefer`.
   2. **No pending frame cleanups:** Rejected inside an active `scope { ... }` or `region name { ... }`, or when any `defer` / `errdefer` is active in the current function.
@@ -545,16 +563,20 @@ Gig uses **two distinct C translations** depending on whether the tail call is s
 
 `unsafe` appears in **three** syntactic positions (`src/frontend/Parse.zig`):
 
-1. **Unsafe block statement or expression** (supports both plain blocks and labeled value-producing blocks via `parseBlockExpr`):
+1. **Unsafe block or delimited expression (`F8`):**
    ```gig
    unsafe {
        ...
    }
 
-   const x = unsafe blk: {
-       break :blk raw_ptr.*;
+   const x = unsafe(raw_ptr.*);
+
+   const y = unsafe blk: {
+       ...
+       break :blk res;
    };
    ```
+   *(Note: Brace-less `unsafe expr` without parentheses is rejected with `"expected '{' or '(' after 'unsafe'"`; `gig fmt` preserves `unsafe(expr)` verbatim.)*
 2. **Unsafe function declaration** (`unsafe` may precede or follow `extern`/`export`/`inline`/`noinline`):
    ```gig
    pub unsafe fn rawHelper(p: *raw u32) u32 { ... }
@@ -579,9 +601,9 @@ Gig uses **two distinct C translations** depending on whether the tail call is s
   - Evaluating `undefined`;
   - Accessing fields of untagged or `extern` unions;
   - Inline assembly (`asm` / `asm volatile`);
-  - Provenance/representation builtins: `@ptrFromInt`, `@intFromPtr`, `@ptrCast`, `@constCast`, `@volatileCast`, `@alignCast`, `@addrSpaceCast`, `@fieldParentPtr`, and `@bitCast` when either type contains pointers or `unique` values;
+  - Provenance/representation builtins: `@ptrFromInt`, `@intFromPtr`, `@ptrCast` (including Proposal 2's **`U1` raw door** `@ptrCast(&var_place)` to `*raw U` / `[*]raw U` / `[]raw U` / `?*raw U` without `@constCast`; bare `@constCast(&x)` on a safe reference without ending in `raw` is rejected even in `unsafe`, `W2`), `@volatileCast`, `@alignCast`, `@addrSpaceCast`, `@fieldParentPtr`, and `@bitCast` when either type contains pointers or `unique` values;
   - Raw memory & concurrency builtins: `@memcpy`, `@memmove`, `@memset`, `@atomicLoad`, `@atomicStore`, `@atomicRmw`, `@cmpxchgWeak`, `@cmpxchgStrong`;
-  - Low-level/ABI builtins: `@export`, `@extern`, `@setRuntimeSafety(false)`, `@returnAddress`, `@frameAddress`, `@wasmMemorySize`, `@wasmMemoryGrow`, `@cVaStart`/`@cVaArg`/`@cVaCopy`/`@cVaEnd`.
+  - Low-level/ABI builtins: `@export`, `@extern`, `@setRuntimeSafety(false)`, `@returnAddress`, `@frameAddress`, `@wasmMemorySize`, `@wasmMemoryGrow`, `@cVaArg`/`@cVaCopy`/`@cVaEnd` (`@cVaStart()` is permitted in safe variadic functions via `var ap = @cVaStart();`).
   - `@errorReturnTrace()` itself is not gated, but its result is `?*raw std.lang.StackTrace`: the trace lives in the frame of the nearest caller with a calling convention of its own (the program entry, a task entry, a function with `callconv`), the compiler knows no lifetime for it, and so every access through the pointer is a raw-pointer access. No expression has a mutable pointer type that is not raw.
 
 #### Translation into C Code
@@ -612,7 +634,8 @@ Pointer modifier keyword parsed in `parsePtrModifiers` (`src/frontend/Parse.zig`
   - **Mutability rule (`src/frontend/AstGen.zig:4150`, `src/Sema.zig:18713`):** Unlike safe `&T` and `[]T` (which are **always** deeply/shallowly `const`), `*raw T`, `[*]raw T`, and `[]raw T` are **mutable by default** (`is_const = false`) unless `const` is explicitly written (`*raw const T`, `[*]raw const T`, `[]raw const T`).
   - **Type-level vs. use-level gating:** Naming a `*raw T` type in struct fields (such as `Region.state: *raw State`), function parameters, or return types is legal in safe code so opaque handles can wrap raw pointers cleanly; actually dereferencing, mutating through, indexing, slicing, doing arithmetic on, or forging (`@ptrFromInt`) a raw pointer requires `unsafe`.
   - **No implicit safe/raw coercion (`Sema.coerceInMemoryAllowedPtrs`):** `*raw T` / `*raw const T` never implicitly coerces to or from `&T` (nor `[]raw T` to/from `[]T`); crossing the boundary requires `@ptrCast` inside `unsafe`.
-  - **Bypassed borrow/region tracking:** Raw pointers carry no lexical region lifetime in `Gig/Check.zig` and allow arbitrary aliasing and mutation inside `unsafe`.
+  - **`U1`–`U3` Raw Door on Local `var` Places (`Sema.girGigVarPtrCast`):** Inside `unsafe`, `@ptrCast(&place)` (where `place` is a mutable local `var` or valid `.field`/`[i]` projection of a `var`) directly yields `*raw U`, `[*]raw U`, `[]raw U`, or optional `?*raw U` **without** `@constCast` (`U1`), counts as mutating the `var`, and still records a borrow loan on `place` in `Check.zig` while the raw pointer is live (`U2`). On a `const` binding, `@ptrCast(&const_x)` to mutable `*raw U` fails without `@constCast` (`U3`).
+  - **Bypassed region tracking:** Raw pointers themselves carry no lexical region lifetime in `Gig/Check.zig` and allow arbitrary aliasing and mutation inside `unsafe` (note that safe sentinel indices `[N:s]T` remain read-only on `var` places even in `unsafe`).
 
 #### Translation into C Code
 

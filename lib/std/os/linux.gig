@@ -225,26 +225,16 @@ fn runtimeZero() u64 {
     return 0;
 }
 
-/// Storage for one `T` that a system call fills in (a `Stat`, a `timespec`, a buffer of bytes, ...).
-///
-/// Gig has no mutable local variables, so the system call writes through a raw pointer into the stack slot
-/// of a constant. That is only sound if the constant is not folded away, and it is, when the compiler
-/// knows its value: `zeroed` therefore fills the slot from a run-time zero. Read the result back through
-/// `ptr()` (the pointer you passed), not through the constant.
-///
-/// ```
-/// const cell = Scratch(timespec).zeroed();
-/// const rc = unsafe blk: { const p = cell.ptr(); _ = clock_gettime(.MONOTONIC, p); break :blk p.*; };
-/// ```
+/// Legacy out-buffer wrapper for one `T`; prefer a local `var x: T = ...;` with `@ptrCast(&x)` in new code.
 pub fn Scratch(comptime T: type) type {
     return struct {
-        // Eight-byte words, so that the storage is aligned for every type of this file.
-        words: [(@sizeOf(T) + 7) / 8]u64,
+        const word_count = (@sizeOf(T) + 7) / 8;
+        words: [word_count]u64,
 
         const Self = @This();
 
         pub fn zeroed() Self {
-            return .{ .words = @splat(runtimeZero()) };
+            return .{ .words = for (0..word_count) |_| runtimeZero() };
         }
 
         /// The address of the storage as a `*raw T`.
@@ -254,15 +244,16 @@ pub fn Scratch(comptime T: type) type {
     };
 }
 
-/// Storage for `N` bytes that a system call fills in; see `Scratch`.
+/// Legacy out-buffer wrapper for `N` bytes; prefer `var buf: [N]u8 = ...;` with `@ptrCast(&buf)` in new code.
 pub fn ByteScratch(comptime N: usize) type {
     return struct {
-        words: [(N + 7) / 8]u64,
+        const word_count = (N + 7) / 8;
+        words: [word_count]u64,
 
         const Self = @This();
 
         pub fn zeroed() Self {
-            return .{ .words = @splat(runtimeZero()) };
+            return .{ .words = for (0..word_count) |_| runtimeZero() };
         }
 
         /// The address of the storage as a `[*]raw u8`.
@@ -1122,21 +1113,21 @@ pub const STATX_ATTR = packed struct(u64) {
 
 /// A point or a length of time, as the kernel gives it (a 64-bit `time_t` on both architectures).
 pub const timespec = extern struct {
-    sec: i64,
-    nsec: i64,
+    sec: i64 = 0,
+    nsec: i64 = 0,
 };
 
 /// The timespec struct used by the kernel.
 pub const kernel_timespec = timespec;
 
 pub const timeval = extern struct {
-    sec: isize,
-    usec: i64,
+    sec: isize = 0,
+    usec: i64 = 0,
 };
 
 pub const timezone = extern struct {
-    minuteswest: i32,
-    dsttime: i32,
+    minuteswest: i32 = 0,
+    dsttime: i32 = 0,
 };
 
 /// For use with `utimensat` and `futimens`.
@@ -1170,21 +1161,21 @@ pub const HOST_NAME_MAX = 64;
 /// What `fstat`, `stat` and `lstat` fill in (the kernel `struct stat` of the architecture).
 pub const Stat = switch (native_arch) {
     .x86_64 => extern struct {
-        dev: u64,
-        ino: u64,
-        nlink: u64,
-        mode: u32,
-        uid: u32,
-        gid: u32,
-        __pad0: u32,
-        rdev: u64,
-        size: i64,
-        blksize: i64,
-        blocks: i64,
-        atim: timespec,
-        mtim: timespec,
-        ctim: timespec,
-        __unused: [3]i64,
+        dev: u64 = 0,
+        ino: u64 = 0,
+        nlink: u64 = 0,
+        mode: u32 = 0,
+        uid: u32 = 0,
+        gid: u32 = 0,
+        __pad0: u32 = 0,
+        rdev: u64 = 0,
+        size: i64 = 0,
+        blksize: i64 = 0,
+        blocks: i64 = 0,
+        atim: timespec = .{},
+        mtim: timespec = .{},
+        ctim: timespec = .{},
+        __unused: [3]i64 = .{ 0, 0, 0 },
 
         pub fn atime(self: @This()) timespec {
             return self.atim;
@@ -1199,22 +1190,22 @@ pub const Stat = switch (native_arch) {
         }
     },
     .aarch64 => extern struct {
-        dev: u64,
-        ino: u64,
-        mode: u32,
-        nlink: u32,
-        uid: u32,
-        gid: u32,
-        rdev: u64,
-        __pad: u64,
-        size: i64,
-        blksize: i32,
-        __pad2: i32,
-        blocks: i64,
-        atim: timespec,
-        mtim: timespec,
-        ctim: timespec,
-        __unused: [2]u32,
+        dev: u64 = 0,
+        ino: u64 = 0,
+        mode: u32 = 0,
+        nlink: u32 = 0,
+        uid: u32 = 0,
+        gid: u32 = 0,
+        rdev: u64 = 0,
+        __pad: u64 = 0,
+        size: i64 = 0,
+        blksize: i32 = 0,
+        __pad2: i32 = 0,
+        blocks: i64 = 0,
+        atim: timespec = .{},
+        mtim: timespec = .{},
+        ctim: timespec = .{},
+        __unused: [2]u32 = .{ 0, 0 },
 
         pub fn atime(self: @This()) timespec {
             return self.atim;
@@ -1237,11 +1228,11 @@ comptime {
 
 pub const statx_timestamp = extern struct {
     /// Number of seconds before or after `1970-01-01T00:00:00Z`.
-    sec: i64,
+    sec: i64 = 0,
     /// Number of nanoseconds (0..999,999,999) after `sec`.
-    nsec: u32,
+    nsec: u32 = 0,
     // Reserved for future increases in resolution.
-    __pad1: u32,
+    __pad1: u32 = 0,
 };
 
 /// What `statx` fills in. (Named `Statx` so that it does not collide with the `statx` function.)
@@ -1249,64 +1240,64 @@ pub const Statx = extern struct {
     /// Mask of bits indicating filled fields. Updated with what information
     /// the kernel returned. Callers must check this field since support varies
     /// by kernel version and filesystem.
-    mask: STATX,
+    mask: STATX = .{},
     /// Block size for filesystem I/O.
-    blksize: u32,
+    blksize: u32 = 0,
     /// Extra file attribute indicators.
-    attributes: STATX_ATTR,
+    attributes: STATX_ATTR = .{},
     /// Number of hard links.
-    nlink: u32,
+    nlink: u32 = 0,
     /// User ID of owner.
-    uid: uid_t,
+    uid: uid_t = 0,
     /// Group ID of owner.
-    gid: gid_t,
+    gid: gid_t = 0,
     /// File type and mode.
-    mode: u16,
-    __spare0: u16,
+    mode: u16 = 0,
+    __spare0: u16 = 0,
     /// Inode number.
-    ino: u64,
+    ino: u64 = 0,
     /// Total size in bytes.
-    size: u64,
+    size: u64 = 0,
     /// Number of 512B blocks allocated.
-    blocks: u64,
+    blocks: u64 = 0,
     /// Mask to show what's supported in `attributes`.
-    attributes_mask: STATX_ATTR,
+    attributes_mask: STATX_ATTR = .{},
     /// Last access file timestamp.
-    atime: statx_timestamp,
+    atime: statx_timestamp = .{},
     /// Creation file timestamp.
-    btime: statx_timestamp,
+    btime: statx_timestamp = .{},
     /// Last status change file timestamp.
-    ctime: statx_timestamp,
+    ctime: statx_timestamp = .{},
     /// Last modification file timestamp.
-    mtime: statx_timestamp,
+    mtime: statx_timestamp = .{},
     /// Major ID, if this file represents a device.
-    rdev_major: u32,
+    rdev_major: u32 = 0,
     /// Minor ID, if this file represents a device.
-    rdev_minor: u32,
+    rdev_minor: u32 = 0,
     /// Major ID of the device containing the filesystem where this file resides.
-    dev_major: u32,
+    dev_major: u32 = 0,
     /// Minor ID of the device containing the filesystem where this file resides.
-    dev_minor: u32,
+    dev_minor: u32 = 0,
     /// Mount ID
-    mnt_id: u64,
+    mnt_id: u64 = 0,
     /// Memory buffer alignment for direct I/O.
-    dio_mem_align: u32,
+    dio_mem_align: u32 = 0,
     /// File offset alignment for direct I/O.
-    dio_offset_align: u32,
+    dio_offset_align: u32 = 0,
     /// Subvolume identifier.
-    subvol: u64,
+    subvol: u64 = 0,
     /// Min atomic write unit in bytes.
-    atomic_write_unit_min: u32,
+    atomic_write_unit_min: u32 = 0,
     /// Max atomic write unit in bytes.
-    atomic_write_unit_max: u32,
+    atomic_write_unit_max: u32 = 0,
     /// Max atomic write segment count.
-    atomic_write_segments_max: u32,
+    atomic_write_segments_max: u32 = 0,
     /// File offset alignment for direct I/O reads.
-    dio_read_offset_align: u32,
+    dio_read_offset_align: u32 = 0,
     /// Optimised max atomic write unit in bytes.
-    atomic_write_unit_max_opt: u32,
-    __spare2: [1]u32,
-    __spare3: [8]u64,
+    atomic_write_unit_max_opt: u32 = 0,
+    __spare2: [1]u32 = .{0},
+    __spare3: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
 };
 
 comptime {
@@ -1408,22 +1399,16 @@ pub unsafe fn create(path: [*:0]raw const u8, perm: mode_t) usize {
 }
 
 pub fn close(fd: fd_t) usize {
-    return unsafe blk: {
-        break :blk syscall1(.close, fdArg(fd));
-    };
+    return unsafe(syscall1(.close, fdArg(fd)));
 }
 
 /// Returns the new offset, or an error number as for the other system calls.
 pub fn lseek(fd: fd_t, offset: off_t, whence: u32) usize {
-    return unsafe blk: {
-        break :blk syscall3(.lseek, fdArg(fd), @as(u64, @bitCast(offset)), whence);
-    };
+    return unsafe(syscall3(.lseek, fdArg(fd), @as(u64, @bitCast(offset)), whence));
 }
 
 pub fn ftruncate(fd: fd_t, length: off_t) usize {
-    return unsafe blk: {
-        break :blk syscall2(.ftruncate, fdArg(fd), @as(u64, @bitCast(length)));
-    };
+    return unsafe(syscall2(.ftruncate, fdArg(fd), @as(u64, @bitCast(length))));
 }
 
 pub unsafe fn truncate(path: [*:0]raw const u8, length: off_t) usize {
@@ -1431,40 +1416,28 @@ pub unsafe fn truncate(path: [*:0]raw const u8, length: off_t) usize {
 }
 
 pub fn fsync(fd: fd_t) usize {
-    return unsafe blk: {
-        break :blk syscall1(.fsync, fdArg(fd));
-    };
+    return unsafe(syscall1(.fsync, fdArg(fd)));
 }
 
 pub fn fdatasync(fd: fd_t) usize {
-    return unsafe blk: {
-        break :blk syscall1(.fdatasync, fdArg(fd));
-    };
+    return unsafe(syscall1(.fdatasync, fdArg(fd)));
 }
 
 pub fn dup(old: fd_t) usize {
-    return unsafe blk: {
-        break :blk syscall1(.dup, fdArg(old));
-    };
+    return unsafe(syscall1(.dup, fdArg(old)));
 }
 
 pub fn dup3(old: fd_t, new: fd_t, flags: u32) usize {
-    return unsafe blk: {
-        break :blk syscall3(.dup3, fdArg(old), fdArg(new), flags);
-    };
+    return unsafe(syscall3(.dup3, fdArg(old), fdArg(new), flags));
 }
 
 pub fn dup2(old: fd_t, new: fd_t) usize {
     if (native_arch == .x86_64) {
-        return unsafe blk: {
-            break :blk syscall2(.dup2, fdArg(old), fdArg(new));
-        };
+        return unsafe(syscall2(.dup2, fdArg(old), fdArg(new)));
     }
     // aarch64 has no `dup2`; `dup3` fails when both are the same, `dup2` returns it if it is open.
     if (old == new) {
-        const rc = unsafe blk: {
-            break :blk fcntl(old, F.GETFD, 0);
-        };
+        const rc = unsafe(fcntl(old, F.GETFD, 0));
         if (@as(isize, @bitCast(rc)) < 0) return rc;
         return @intCast(old);
     }
@@ -1581,15 +1554,11 @@ pub unsafe fn fchmodat(dirfd: fd_t, path: [*:0]raw const u8, mode: mode_t, flags
 }
 
 pub fn fchmod(fd: fd_t, mode: mode_t) usize {
-    return unsafe blk: {
-        break :blk syscall2(.fchmod, fdArg(fd), mode);
-    };
+    return unsafe(syscall2(.fchmod, fdArg(fd), mode));
 }
 
 pub fn umask(mode: mode_t) mode_t {
-    return unsafe blk: {
-        break :blk @truncate(syscall1(.umask, mode));
-    };
+    return unsafe(@truncate(syscall1(.umask, mode)));
 }
 
 /// On success, the number of bytes written to `buf` including the terminating `0`.
@@ -1602,9 +1571,7 @@ pub unsafe fn chdir(path: [*:0]raw const u8) usize {
 }
 
 pub fn fchdir(fd: fd_t) usize {
-    return unsafe blk: {
-        break :blk syscall1(.fchdir, fdArg(fd));
-    };
+    return unsafe(syscall1(.fchdir, fdArg(fd)));
 }
 
 // ---- system calls: memory ------------------------------------------------------------------------------
@@ -1665,9 +1632,7 @@ pub unsafe fn getrandom(buf: [*]raw u8, count: usize, flags: u32) usize {
 }
 
 pub fn sched_yield() usize {
-    return unsafe blk: {
-        break :blk syscall0(.sched_yield);
-    };
+    return unsafe(syscall0(.sched_yield));
 }
 
 /// The futex v1 system call. `val2timeout` is either the `val2` count or the address of a `timespec`,
@@ -1692,74 +1657,53 @@ pub unsafe fn futex_4arg(uaddr: *raw const u32, futex_op: FUTEX_OP, val: u32, ti
 
 /// The process id of the caller.
 pub fn getpid() pid_t {
-    return unsafe blk: {
-        break :blk @bitCast(@as(u32, @truncate(syscall0(.getpid))));
-    };
+    return unsafe(@bitCast(@as(u32, @truncate(syscall0(.getpid)))));
 }
 
 pub fn getppid() pid_t {
-    return unsafe blk: {
-        break :blk @bitCast(@as(u32, @truncate(syscall0(.getppid))));
-    };
+    return unsafe(@bitCast(@as(u32, @truncate(syscall0(.getppid)))));
 }
 
 /// The thread id of the caller.
 pub fn gettid() pid_t {
-    return unsafe blk: {
-        break :blk @bitCast(@as(u32, @truncate(syscall0(.gettid))));
-    };
+    return unsafe(@bitCast(@as(u32, @truncate(syscall0(.gettid)))));
 }
 
 pub fn getuid() uid_t {
-    return unsafe blk: {
-        break :blk @truncate(syscall0(.getuid));
-    };
+    return unsafe(@truncate(syscall0(.getuid)));
 }
 
 pub fn geteuid() uid_t {
-    return unsafe blk: {
-        break :blk @truncate(syscall0(.geteuid));
-    };
+    return unsafe(@truncate(syscall0(.geteuid)));
 }
 
 pub fn getgid() gid_t {
-    return unsafe blk: {
-        break :blk @truncate(syscall0(.getgid));
-    };
+    return unsafe(@truncate(syscall0(.getgid)));
 }
 
 pub fn kill(pid: pid_t, sig: SIG) usize {
-    return unsafe blk: {
-        break :blk syscall2(.kill, @as(u32, @bitCast(pid)), @backingInt(sig));
-    };
+    return unsafe(syscall2(.kill, @as(u32, @bitCast(pid)), @backingInt(sig)));
 }
 
 /// Ends the calling thread.
 pub fn exit(status: i32) noreturn {
-    unsafe {
-        _ = syscall1(.exit, @as(u32, @bitCast(status)));
-    }
+    _ = unsafe(syscall1(.exit, @as(u32, @bitCast(status))));
     @trap();
 }
 
 /// Ends every thread of the process.
 pub fn exit_group(status: i32) noreturn {
-    unsafe {
-        _ = syscall1(.exit_group, @as(u32, @bitCast(status)));
-    }
+    _ = unsafe(syscall1(.exit_group, @as(u32, @bitCast(status))));
     @trap();
 }
 
 /// Creates a child process. Returns `0` in the child and the child's pid in the parent (or an error number).
 /// Zig has a `fork` that does not exist on aarch64; there it is `clone` with `SIGCHLD`.
 pub fn fork() usize {
-    return unsafe blk: {
-        if (native_arch == .x86_64) {
-            break :blk syscall0(.fork);
-        } else {
-            break :blk syscall5(.clone, @backingInt(SIG.CHLD), 0, 0, 0, 0);
-        }
-    };
+    return if (native_arch == .x86_64)
+        unsafe(syscall0(.fork))
+    else
+        unsafe(syscall5(.clone, @backingInt(SIG.CHLD), 0, 0, 0, 0));
 }
 
 pub unsafe fn execve(path: [*:0]raw const u8, argv: [*:null]raw const ?[*:0]raw const u8, envp: [*:null]raw const ?[*:0]raw const u8) usize {
@@ -1886,160 +1830,143 @@ test "getpid, gettid and getppid" {
 }
 
 test "write to a pipe and read it back" {
-    const cell = Scratch([2]fd_t).zeroed();
-    unsafe {
-        const fds = cell.ptr();
-        try expectOk(pipe2(fds, .{ .CLOEXEC = true }));
-        const read_end = fds[0];
-        const write_end = fds[1];
-        try testing.expect(read_end != write_end);
+    var fds: [2]fd_t = .{ 0, 0 };
+    try expectOk(unsafe(pipe2(@ptrCast(&fds), .{ .CLOEXEC = true })));
+    const read_end = fds[0];
+    const write_end = fds[1];
+    try testing.expect(read_end != write_end);
 
-        const message: []u8 = "through the pipe";
-        try testing.expectEqual(message.len, write(write_end, @ptrCast(message.ptr), message.len));
+    const message: []u8 = "through the pipe";
+    try testing.expectEqual(message.len, unsafe(write(write_end, @ptrCast(message.ptr), message.len)));
 
-        const buf = ByteScratch(64).zeroed();
-        const out = buf.ptr();
-        const n = read(read_end, out, 64);
-        try testing.expectEqual(message.len, n);
-        try testing.expectEqualStrings(message, @as([*]raw const u8, out)[0..n]);
+    var buf: [64]u8 = for (0..64) |_| 0;
+    const n = unsafe(read(read_end, @ptrCast(&buf), buf.len));
+    try testing.expectEqual(message.len, n);
+    try testing.expectEqualStrings(message, buf[0..n]);
 
-        // Nothing left: with the write end closed, a read reports end of file.
-        try expectOk(close(write_end));
-        try testing.expectEqual(@as(usize, 0), read(read_end, out, 64));
-        try expectOk(close(read_end));
-        // A closed descriptor is a bad descriptor.
-        try testing.expect(errno(close(read_end)) == .BADF);
-    }
+    // Nothing left: with the write end closed, a read reports end of file.
+    try expectOk(close(write_end));
+    try testing.expectEqual(@as(usize, 0), unsafe(read(read_end, @ptrCast(&buf), buf.len)));
+    try expectOk(close(read_end));
+    // A closed descriptor is a bad descriptor.
+    try testing.expect(errno(close(read_end)) == .BADF);
 }
 
 test "the clock is monotonic and the real-time clock is after 2020" {
-    const first = Scratch(timespec).zeroed();
-    const second = Scratch(timespec).zeroed();
-    const real = Scratch(timespec).zeroed();
-    unsafe {
-        try expectOk(clock_gettime(.MONOTONIC, first.ptr()));
-        try expectOk(clock_gettime(.MONOTONIC, second.ptr()));
-        const a = first.ptr().*;
-        const b = second.ptr().*;
-        try testing.expect(b.sec > a.sec or (b.sec == a.sec and b.nsec >= a.nsec));
-        try testing.expect(a.nsec >= 0 and a.nsec < 1_000_000_000);
+    var a: timespec = .{};
+    var b: timespec = .{};
+    var real: timespec = .{};
+    var res: timespec = .{};
+    try expectOk(unsafe(clock_gettime(.MONOTONIC, @ptrCast(&a))));
+    try expectOk(unsafe(clock_gettime(.MONOTONIC, @ptrCast(&b))));
+    try testing.expect(b.sec > a.sec or (b.sec == a.sec and b.nsec >= a.nsec));
+    try testing.expect(a.nsec >= 0 and a.nsec < 1_000_000_000);
 
-        try expectOk(clock_gettime(.REALTIME, real.ptr()));
-        try testing.expect(real.ptr().sec > 1_577_836_800);
-        try expectOk(clock_getres(.MONOTONIC, first.ptr()));
-        try testing.expectEqual(@as(i64, 0), first.ptr().sec);
-    }
+    try expectOk(unsafe(clock_gettime(.REALTIME, @ptrCast(&real))));
+    try testing.expect(real.sec > 1_577_836_800);
+    try expectOk(unsafe(clock_getres(.MONOTONIC, @ptrCast(&res))));
+    try testing.expectEqual(@as(i64, 0), res.sec);
 }
 
 test "nanosleep sleeps at least as long as asked" {
-    const before = Scratch(timespec).zeroed();
-    const after = Scratch(timespec).zeroed();
-    const request = Scratch(timespec).zeroed();
-    unsafe {
-        try expectOk(clock_gettime(.MONOTONIC, before.ptr()));
-        request.ptr().* = .{ .sec = 0, .nsec = 20_000_000 };
-        try expectOk(nanosleep(request.ptr(), null));
-        try expectOk(clock_gettime(.MONOTONIC, after.ptr()));
-        const a = before.ptr().*;
-        const b = after.ptr().*;
-        const elapsed = (b.sec - a.sec) * 1_000_000_000 + (b.nsec - a.nsec);
-        try testing.expect(elapsed >= 20_000_000);
-    }
+    var a: timespec = .{};
+    var b: timespec = .{};
+    const request: timespec = .{ .sec = 0, .nsec = 20_000_000 };
+    try expectOk(unsafe(clock_gettime(.MONOTONIC, @ptrCast(&a))));
+    try expectOk(unsafe(nanosleep(@ptrCast(&request), null)));
+    try expectOk(unsafe(clock_gettime(.MONOTONIC, @ptrCast(&b))));
+    const elapsed = (b.sec - a.sec) * 1_000_000_000 + (b.nsec - a.nsec);
+    try testing.expect(elapsed >= 20_000_000);
 }
 
 test "create, stat, rename and unlink a file; make and remove a directory" {
     const dir = try tmp.uniqueName(testing.allocator, "dir");
-    const dir_path = unsafe blk: {
-        break :blk cpath(dir.asSlice());
-    };
-    unsafe {
-        try expectOk(mkdir(dir_path, 0o755));
-    }
+    defer testing.allocator.free(u8, move dir);
+    const dir_path = unsafe(cpath(dir.asSlice()));
+    try expectOk(unsafe(mkdir(dir_path, 0o755)));
 
     // `<dir>/f` is the file; `<dir>/g` what it is renamed to.
     const file = try tmp.childName(testing.allocator, dir.asSlice(), "f");
+    defer testing.allocator.free(u8, move file);
     const moved = try tmp.childName(testing.allocator, dir.asSlice(), "g");
-    unsafe {
-        const fd_rc = open(@ptrCast(file.ptr), .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o644);
-        try expectOk(fd_rc);
-        const fd: fd_t = @intCast(fd_rc);
+    defer testing.allocator.free(u8, move moved);
 
-        const text: []u8 = "hello, file";
-        try testing.expectEqual(text.len, write(fd, @ptrCast(text.ptr), text.len));
-        try expectOk(fsync(fd));
+    const fd_rc = unsafe(open(@ptrCast(file.ptr), .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o644));
+    try expectOk(fd_rc);
+    const fd: fd_t = @intCast(fd_rc);
 
-        // fstat (the kernel's `struct stat`) and statx (the other interface) agree.
-        const st = Scratch(Stat).zeroed();
-        try expectOk(fstat(fd, st.ptr()));
-        try testing.expectEqual(@as(i64, 11), st.ptr().size);
-        try testing.expect(S.ISREG(st.ptr().mode));
-        try testing.expectEqual(@as(u32, 0o644), st.ptr().mode & 0o7777 & ~umaskNow());
-        const sx = Scratch(Statx).zeroed();
-        try expectOk(statx(fd, @ptrCast("".ptr), AT.EMPTY_PATH, STATX.BASIC_STATS, sx.ptr()));
-        try testing.expectEqual(@as(u64, 11), sx.ptr().size);
-        try testing.expectEqual(st.ptr().ino, sx.ptr().ino);
-        try testing.expect(S.ISREG(sx.ptr().mode));
-        try testing.expectEqual(st.ptr().atim.sec, sx.ptr().atime.sec);
+    const text: []u8 = "hello, file";
+    try testing.expectEqual(text.len, unsafe(write(fd, @ptrCast(text.ptr), text.len)));
+    try expectOk(fsync(fd));
 
-        // lseek, pread, pwrite
-        try testing.expectEqual(@as(usize, 0), lseek(fd, 0, SEEK.SET));
-        const buf = ByteScratch(32).zeroed();
-        try testing.expectEqual(@as(usize, 4), pread(fd, buf.ptr(), 5, 7));
-        try testing.expectEqualStrings("file", @as([*]raw const u8, buf.ptr())[0..4]);
-        try testing.expectEqual(@as(usize, 3), pwrite(fd, @ptrCast("XYZ".ptr), 3, 1));
-        try testing.expectEqual(@as(usize, 11), lseek(fd, 0, SEEK.END));
-        try testing.expectEqual(@as(usize, 4), lseek(fd, 4, SEEK.SET));
-        try testing.expectEqual(@as(usize, 7), read(fd, buf.ptr(), 32));
-        try testing.expectEqualStrings("o, file", @as([*]raw const u8, buf.ptr())[0..7]);
-        try testing.expectEqual(@as(usize, 1), pread(fd, buf.ptr(), 1, 1));
-        try testing.expectEqual(@as(u8, 'X'), buf.ptr()[0]);
+    // fstat (the kernel's `struct stat`) and statx (the other interface) agree.
+    var st: Stat = .{};
+    try expectOk(unsafe(fstat(fd, @ptrCast(&st))));
+    try testing.expectEqual(@as(i64, 11), st.size);
+    try testing.expect(S.ISREG(st.mode));
+    try testing.expectEqual(@as(u32, 0o644), st.mode & 0o7777 & ~umaskNow());
+    var sx: Statx = .{};
+    try expectOk(unsafe(statx(fd, @ptrCast("".ptr), AT.EMPTY_PATH, STATX.BASIC_STATS, @ptrCast(&sx))));
+    try testing.expectEqual(@as(u64, 11), sx.size);
+    try testing.expectEqual(st.ino, sx.ino);
+    try testing.expect(S.ISREG(sx.mode));
+    try testing.expectEqual(st.atim.sec, sx.atime.sec);
 
-        // ftruncate
-        try expectOk(ftruncate(fd, 4));
-        try expectOk(fstat(fd, st.ptr()));
-        try testing.expectEqual(@as(i64, 4), st.ptr().size);
-        try expectOk(close(fd));
+    // lseek, pread, pwrite
+    try testing.expectEqual(@as(usize, 0), lseek(fd, 0, SEEK.SET));
+    var buf: [32]u8 = for (0..32) |_| 0;
+    try testing.expectEqual(@as(usize, 4), unsafe(pread(fd, @ptrCast(&buf), 5, 7)));
+    try testing.expectEqualStrings("file", buf[0..4]);
+    try testing.expectEqual(@as(usize, 3), unsafe(pwrite(fd, @ptrCast("XYZ".ptr), 3, 1)));
+    try testing.expectEqual(@as(usize, 11), lseek(fd, 0, SEEK.END));
+    try testing.expectEqual(@as(usize, 4), lseek(fd, 4, SEEK.SET));
+    try testing.expectEqual(@as(usize, 7), unsafe(read(fd, @ptrCast(&buf), buf.len)));
+    try testing.expectEqualStrings("o, file", buf[0..7]);
+    try testing.expectEqual(@as(usize, 1), unsafe(pread(fd, @ptrCast(&buf), 1, 1)));
+    try testing.expectEqual(@as(u8, 'X'), buf[0]);
 
-        // stat by path, access, rename, and the file is gone under its old name
-        try expectOk(stat(@ptrCast(file.ptr), st.ptr()));
-        try testing.expectEqual(@as(i64, 4), st.ptr().size);
-        try expectOk(access(@ptrCast(file.ptr), R_OK));
-        try expectOk(rename(@ptrCast(file.ptr), @ptrCast(moved.ptr)));
-        try testing.expect(errno(stat(@ptrCast(file.ptr), st.ptr())) == .NOENT);
-        try expectOk(stat(@ptrCast(moved.ptr), st.ptr()));
+    // ftruncate
+    try expectOk(ftruncate(fd, 4));
+    try expectOk(unsafe(fstat(fd, @ptrCast(&st))));
+    try testing.expectEqual(@as(i64, 4), st.size);
+    try expectOk(close(fd));
 
-        // The directory lists the file (getdents64 on a descriptor opened with DIRECTORY).
-        const dfd_rc = open(dir_path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
-        try expectOk(dfd_rc);
-        const dfd: fd_t = @intCast(dfd_rc);
-        const entries = ByteScratch(1024).zeroed();
-        const got = getdents64(dfd, entries.ptr(), 1024);
-        try testing.expect(errno(got) == .SUCCESS and got > 0);
-        try testing.expect(containsName(entries.ptr(), got, "g"));
-        try testing.expect(containsName(entries.ptr(), got, "."));
-        try testing.expect(!containsName(entries.ptr(), got, "f"));
-        try expectOk(close(dfd));
+    // stat by path, access, rename, and the file is gone under its old name
+    try expectOk(unsafe(stat(@ptrCast(file.ptr), @ptrCast(&st))));
+    try testing.expectEqual(@as(i64, 4), st.size);
+    try expectOk(unsafe(access(@ptrCast(file.ptr), R_OK)));
+    try expectOk(unsafe(rename(@ptrCast(file.ptr), @ptrCast(moved.ptr))));
+    try testing.expect(errno(unsafe(stat(@ptrCast(file.ptr), @ptrCast(&st)))) == .NOENT);
+    try expectOk(unsafe(stat(@ptrCast(moved.ptr), @ptrCast(&st))));
 
-        // openat relative to the directory, and unlinkat
-        const dfd2_rc = open(dir_path, .{ .DIRECTORY = true }, 0);
-        try expectOk(dfd2_rc);
-        const dfd2: fd_t = @intCast(dfd2_rc);
-        const fd3 = openat(dfd2, @ptrCast("g".ptr), .{}, 0);
-        try expectOk(fd3);
-        try expectOk(close(@intCast(fd3)));
-        try expectOk(unlinkat(dfd2, @ptrCast("g".ptr), 0));
-        try testing.expect(errno(openat(dfd2, @ptrCast("g".ptr), .{}, 0)) == .NOENT);
-        try expectOk(close(dfd2));
+    // The directory lists the file (getdents64 on a descriptor opened with DIRECTORY).
+    const dfd_rc = unsafe(open(dir_path, .{ .DIRECTORY = true, .CLOEXEC = true }, 0));
+    try expectOk(dfd_rc);
+    const dfd: fd_t = @intCast(dfd_rc);
+    var entries: [1024]u8 = for (0..1024) |_| 0;
+    const got = unsafe(getdents64(dfd, @ptrCast(&entries), entries.len));
+    try testing.expect(errno(got) == .SUCCESS and got > 0);
+    try testing.expect(containsName(entries[0..got], "g"));
+    try testing.expect(containsName(entries[0..got], "."));
+    try testing.expect(!containsName(entries[0..got], "f"));
+    try expectOk(close(dfd));
 
-        // The directory cannot be removed as a file, and can be removed as a directory.
-        try testing.expect(errno(unlink(dir_path)) == .ISDIR);
-        try expectOk(rmdir(dir_path));
-        try testing.expect(errno(stat(dir_path, st.ptr())) == .NOENT);
-        try testing.expect(errno(mkdir(@ptrCast("/proc/gig-no-such".ptr), 0o755)) != .SUCCESS);
-    }
-    testing.allocator.free(u8, move file);
-    testing.allocator.free(u8, move moved);
-    testing.allocator.free(u8, move dir);
+    // openat relative to the directory, and unlinkat
+    const dfd2_rc = unsafe(open(dir_path, .{ .DIRECTORY = true }, 0));
+    try expectOk(dfd2_rc);
+    const dfd2: fd_t = @intCast(dfd2_rc);
+    const fd3 = unsafe(openat(dfd2, @ptrCast("g".ptr), .{}, 0));
+    try expectOk(fd3);
+    try expectOk(close(@intCast(fd3)));
+    try expectOk(unsafe(unlinkat(dfd2, @ptrCast("g".ptr), 0)));
+    try testing.expect(errno(unsafe(openat(dfd2, @ptrCast("g".ptr), .{}, 0))) == .NOENT);
+    try expectOk(close(dfd2));
+
+    // The directory cannot be removed as a file, and can be removed as a directory.
+    try testing.expect(errno(unsafe(unlink(dir_path))) == .ISDIR);
+    try expectOk(unsafe(rmdir(dir_path)));
+    try testing.expect(errno(unsafe(stat(dir_path, @ptrCast(&st)))) == .NOENT);
+    try testing.expect(errno(unsafe(mkdir(@ptrCast("/proc/gig-no-such".ptr), 0o755))) != .SUCCESS);
 }
 
 fn umaskNow() u32 {
@@ -2048,21 +1975,16 @@ fn umaskNow() u32 {
     return old;
 }
 
-/// Whether the `getdents64` records in `buf[0..len]` contain an entry called `name`.
-unsafe fn containsName(buf: [*]raw u8, len: usize, name: []u8) bool {
-    return containsFrom(buf, len, 0, name);
-}
-
-unsafe fn containsFrom(buf: [*]raw u8, len: usize, at: usize, name: []u8) bool {
-    if (at >= len) return false;
-    const reclen: usize = @as(usize, buf[at + 16]) | (@as(usize, buf[at + 17]) << 8);
-    if (nameEquals(buf, at + dirent64.name_offset, name)) return true;
-    tail return containsFrom(buf, len, at + reclen, name);
-}
-
-unsafe fn nameEquals(buf: [*]raw u8, start: usize, name: []u8) bool {
-    for (name, 0..) |b, i| {
-        if (buf[start + i] != b) return false;
+/// Whether the `getdents64` records in `buf` contain an entry called `name`.
+fn containsName(buf: []u8, name: []u8) bool {
+    var at: usize = 0;
+    while (at < buf.len) {
+        const reclen: usize = @as(usize, buf[at + 16]) | (@as(usize, buf[at + 17]) << 8);
+        const start = at + dirent64.name_offset;
+        if (start + name.len < buf.len and std.mem.eql(u8, buf[start .. start + name.len], name) and buf[start + name.len] == 0) {
+            return true;
+        }
+        at += reclen;
     }
-    return buf[start + name.len] == 0;
+    return false;
 }

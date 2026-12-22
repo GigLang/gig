@@ -15,10 +15,12 @@ pub const Word = u64;
 
 pub fn init(init_s: u64) unique Xoroshiro128 {
     // Xoroshiro requires 128-bits of seed.
-    const g0 = SplitMix64.init(init_s);
-    const g1, const s0 = g0.next();
-    _, const s1 = g1.next();
-    return .{ .s = .{ s0, s1 } };
+    var g = SplitMix64.init(init_s);
+    const s: [2]u64 = for (0..2) |_| blk: {
+        g, const w = g.next();
+        break :blk w;
+    };
+    return .{ .s = s };
 }
 
 // The state after one step.
@@ -27,10 +29,9 @@ fn step(s: [2]u64) [2]u64 {
     return .{ bits.rotl(u64, s[0], 55) ^ s1 ^ (s1 << 14), bits.rotl(u64, s1, 36) };
 }
 
-pub fn next(self: unique Xoroshiro128) struct { unique Xoroshiro128, u64 } {
-    const s = self.s;
-    const r = s[0] +% s[1];
-    return .{ with(move self, .{ .s = step(s) }), r };
+pub fn next(self: unique Xoroshiro128) (unique Xoroshiro128, u64) {
+    const r = self.s[0] +% self.s[1];
+    return .{ with(move self, .{ .s = step(self.s) }), r };
 }
 
 // The jump polynomial.
@@ -38,15 +39,18 @@ const jump_table = [2]u64{ 0xbeac0467eba5facb, 0xd86b048b86aa9922 };
 
 // Skip 2^64 places ahead in the sequence
 pub fn jump(self: unique Xoroshiro128) unique Xoroshiro128 {
-    const s = jumpLoop(self.s, .{ 0, 0 }, 0);
-    return with(move self, .{ .s = s });
-}
-
-fn jumpLoop(s: [2]u64, acc: [2]u64, k: usize) [2]u64 {
-    if (k >= 128) return acc;
-    const bit = (jump_table[k / 64] >> @intCast(k % 64)) & 1;
-    const next_acc: [2]u64 = if (bit == 1) .{ acc[0] ^ s[0], acc[1] ^ s[1] } else acc;
-    tail return jumpLoop(step(s), next_acc, k + 1);
+    var s = self.s;
+    var acc: [2]u64 = @splat(0);
+    for (jump_table) |word| {
+        for (0..64) |b| {
+            if ((word & (@as(u64, 1) << @intCast(b))) != 0) {
+                acc[0] ^= s[0];
+                acc[1] ^= s[1];
+            }
+            s = step(s);
+        }
+    }
+    return with(move self, .{ .s = acc });
 }
 
 /// Fills `n` bytes from the engine; see `std.Random.fill`.
@@ -55,7 +59,7 @@ pub const fill = Random.fill;
 const rtest = @import("test.gig");
 
 test "sequence" {
-    const r0: unique Xoroshiro128 = .{ .s = .{ 0xaeecf86f7878dd75, 0x01cd153642e72622 } };
+    var r: unique Xoroshiro128 = .{ .s = .{ 0xaeecf86f7878dd75, 0x01cd153642e72622 } };
 
     const seq1 = [_]u64{
         0xb0ba0da5bb600397,
@@ -66,9 +70,8 @@ test "sequence" {
         0xf62b426578c1e3fb,
     };
 
-    const r1 = try rtest.expectSequence(r0, &seq1, 0);
-
-    const r2 = r1.jump();
+    r = try rtest.expectSequence(move r, &seq1, 0);
+    r = r.jump();
 
     const seq2 = [_]u64{
         0x95344a13556d3e22,
@@ -79,7 +82,7 @@ test "sequence" {
         0x658a96efe3f86550,
     };
 
-    _ = try rtest.expectSequence(r2, &seq2, 0);
+    _ = try rtest.expectSequence(move r, &seq2, 0);
 }
 
 test fill {

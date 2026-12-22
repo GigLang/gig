@@ -29,12 +29,10 @@ pub const PageAllocator = struct {
     }
 };
 
-pub const page_allocator: mem.Allocator = unsafe blk: {
-    break :blk .{
-        .ptr = null,
-        .vtable = &page_vtable,
-    };
-};
+pub const page_allocator: mem.Allocator = unsafe(.{
+    .ptr = null,
+    .vtable = &page_vtable,
+});
 
 const page_vtable: mem.Allocator.VTable = .{
     .allocBytes = &pageAllocBytes,
@@ -182,12 +180,10 @@ const test_vtable: mem.Allocator.VTable = .{
 };
 
 /// An allocator for tests that tracks every allocation. Use `checkTestAllocator` after each test.
-pub const test_allocator: mem.Allocator = unsafe blk: {
-    break :blk .{
-        .ptr = null,
-        .vtable = &test_vtable,
-    };
-};
+pub const test_allocator: mem.Allocator = unsafe(.{
+    .ptr = null,
+    .vtable = &test_vtable,
+});
 
 /// What was wrong with the use of `test_allocator` since the last check.
 pub const TestReport = debug_allocator.Report;
@@ -211,9 +207,9 @@ unsafe fn testSlot() *raw TestSlot {
 }
 
 unsafe fn lockTestSlot(slot: *raw TestSlot) void {
-    if (@cmpxchgStrong(u32, &slot.lock, 0, 1, .acquire, .monotonic) == null) return;
-    std.lang.yieldNow();
-    tail return lockTestSlot(slot);
+    while (@cmpxchgStrong(u32, &slot.lock, 0, 1, .acquire, .monotonic) != null) {
+        std.lang.yieldNow();
+    }
 }
 
 unsafe fn unlockTestSlot(slot: *raw TestSlot) void {
@@ -250,10 +246,8 @@ const runtime_container_id_counter: u64 linksection(".data.gig_runtime") = 0;
 
 /// Returns a unique non-zero process-wide container identity used to bind cursors to their originating container.
 pub fn nextContainerId() u64 {
-    return unsafe blk: {
-        const ctr: *raw u64 = @ptrFromInt(@intFromPtr(&runtime_container_id_counter));
-        break :blk @atomicRmw(u64, ctr, .Add, 1, .monotonic) + 1;
-    };
+    const ctr: *raw u64 = unsafe(@ptrFromInt(@intFromPtr(&runtime_container_id_counter)));
+    return unsafe(@atomicRmw(u64, ctr, .Add, 1, .monotonic) + 1);
 }
 
 test {
@@ -265,9 +259,7 @@ test "test_allocator: clean use leaves nothing behind" {
     const s = try a.alloc(u32, 10, 7);
     try @import("testing.gig").expectEqual(@as(u32, 7), s.get(9));
     a.free(u32, move s);
-    const r = unsafe blk: {
-        break :blk checkTestAllocator();
-    };
+    const r = unsafe(checkTestAllocator());
     try @import("testing.gig").expectEqual(@as(usize, 0), r.leaked_blocks);
     try @import("testing.gig").expectEqual(@as(usize, 0), r.bad_frees);
 }
@@ -278,25 +270,19 @@ test "test_allocator: a leak is reported once and then cleared" {
     const kept = try a.alloc(u8, 28, 2);
     try @import("testing.gig").expectEqual(@as(u8, 1), leaked.get(99));
     a.free(u8, move kept);
-    const r = unsafe blk: {
-        break :blk checkTestAllocator();
-    };
+    const r = unsafe(checkTestAllocator());
     try @import("testing.gig").expectEqual(@as(usize, 1), r.leaked_blocks);
     try @import("testing.gig").expectEqual(@as(usize, 100), r.leaked_bytes);
-    const again = unsafe blk: {
-        break :blk checkTestAllocator();
-    };
+    const again = unsafe(checkTestAllocator());
     try @import("testing.gig").expectEqual(@as(usize, 0), again.leaked_blocks);
 }
 
 test "test_allocator: containers run on it" {
     const a = test_allocator;
-    const list0 = @import("ArrayList.gig").ArrayList(u32).init(a);
-    const list1 = try list0.append(1);
-    const list2 = try list1.append(2);
-    list2.deinit();
-    const r = unsafe blk: {
-        break :blk checkTestAllocator();
-    };
+    var list = @import("ArrayList.gig").ArrayList(u32).init(a);
+    list = try list.append(1);
+    list = try list.append(2);
+    list.deinit();
+    const r = unsafe(checkTestAllocator());
     try @import("testing.gig").expectEqual(@as(usize, 0), r.leaked_blocks);
 }

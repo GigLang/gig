@@ -1,9 +1,7 @@
-//! `std.math.log1p`. From `lib/std/math/log1p.zig` (musl). The C code reduces the argument in place and
-//! shares the tail; here the reduction returns `(k, c, f)` and the tail is a function of them.
+//! `std.math.log1p`. From `lib/std/math/log1p.zig` (musl).
 
 const std = @import("../std.gig");
 const math = std.math;
-const mem = std.mem;
 const expect = std.testing.expect;
 const expectEqual = @import("test_util.gig").expectEqual;
 
@@ -25,9 +23,19 @@ pub fn log1p(x: anytype) @TypeOf(x) {
 }
 
 fn log1p_32(x: f32) f32 {
-    const u: u32 = @bitCast(x);
-    const ix = u;
+    const ln2_hi: f32 = 6.9313812256e-01;
+    const ln2_lo: f32 = 9.0580006145e-06;
+    const Lg1: f32 = 0xaaaaaa.0p-24;
+    const Lg2: f32 = 0xccce13.0p-25;
+    const Lg3: f32 = 0x91e9ee.0p-25;
+    const Lg4: f32 = 0xf89e26.0p-26;
 
+    const ix: u32 = @bitCast(x);
+    var k: i32 = 0;
+    var c: f32 = 0;
+    var f = x;
+
+    var need_reduce = true;
     if (ix < 0x3ED413D0 or ix >> 31 != 0) {
         // 1+x < sqrt(2)+
         if (ix >= 0xBF800000) {
@@ -41,33 +49,22 @@ fn log1p_32(x: f32) f32 {
         }
         if (ix <= 0xBE95F619) {
             // sqrt(2)/2- <= 1+x < sqrt(2)+
-            return log1pTail32(0, 0, x);
+            need_reduce = false;
         }
     } else if (ix >= 0x7F800000) {
         return x;
     }
 
-    const uf = 1 + x;
-    const iu = @as(u32, @bitCast(uf)) + (0x3F800000 - 0x3F3504F3);
-    const k = @as(i32, @intCast(iu >> 23)) - 0x7F;
-
-    // correction term ~ log(1+x)-log(u), avoid underflow in c/u
-    const c: f32 = if (k < 25)
-        (if (k >= 2) 1 - (uf - x) else x - (uf - 1)) / uf
-    else
-        0;
-
-    const f = @as(f32, @bitCast((iu & 0x007FFFFF) + 0x3F3504F3)) - 1;
-    return log1pTail32(k, c, f);
-}
-
-fn log1pTail32(k: i32, c: f32, f: f32) f32 {
-    const ln2_hi: f32 = 6.9313812256e-01;
-    const ln2_lo: f32 = 9.0580006145e-06;
-    const Lg1: f32 = 0xaaaaaa.0p-24;
-    const Lg2: f32 = 0xccce13.0p-25;
-    const Lg3: f32 = 0x91e9ee.0p-25;
-    const Lg4: f32 = 0xf89e26.0p-26;
+    if (need_reduce) {
+        const uf = 1 + x;
+        const iu = @as(u32, @bitCast(uf)) + (0x3F800000 - 0x3F3504F3);
+        k = @as(i32, @intCast(iu >> 23)) - 0x7F;
+        // correction term ~ log(1+x)-log(u), avoid underflow in c/u
+        if (k < 25) {
+            c = (if (k >= 2) 1 - (uf - x) else x - (uf - 1)) / uf;
+        }
+        f = @as(f32, @bitCast((iu & 0x007FFFFF) + 0x3F3504F3)) - 1;
+    }
 
     const s = f / (2.0 + f);
     const z = s * s;
@@ -82,9 +79,23 @@ fn log1pTail32(k: i32, c: f32, f: f32) f32 {
 }
 
 fn log1p_64(x: f64) f64 {
+    const ln2_hi: f64 = 6.93147180369123816490e-01;
+    const ln2_lo: f64 = 1.90821492927058770002e-10;
+    const Lg1: f64 = 6.666666666666735130e-01;
+    const Lg2: f64 = 3.999999999940941908e-01;
+    const Lg3: f64 = 2.857142874366239149e-01;
+    const Lg4: f64 = 2.222219843214978396e-01;
+    const Lg5: f64 = 1.818357216161805012e-01;
+    const Lg6: f64 = 1.531383769920937332e-01;
+    const Lg7: f64 = 1.479819860511658591e-01;
+
     const ix: u64 = @bitCast(x);
     const hx: u32 = @intCast(ix >> 32);
+    var k: i32 = 0;
+    var c: f64 = 0;
+    var f = x;
 
+    var need_reduce = true;
     if (hx < 0x3FDA827A or hx >> 31 != 0) {
         // 1+x < sqrt(2)+
         if (hx >= 0xBFF00000) {
@@ -98,38 +109,24 @@ fn log1p_64(x: f64) f64 {
         }
         if (hx <= 0xBFD2BEC4) {
             // sqrt(2)/2- <= 1+x < sqrt(2)+
-            return log1pTail64(0, 0, x);
+            need_reduce = false;
         }
     } else if (hx >= 0x7FF00000) {
         return x;
     }
 
-    const uf = 1 + x;
-    const hu = @as(u64, @bitCast(uf));
-    const iu = @as(u32, @intCast(hu >> 32)) + (0x3FF00000 - 0x3FE6A09E);
-    const k = @as(i32, @intCast(iu >> 20)) - 0x3FF;
-
-    // correction term ~ log(1+x)-log(u), avoid underflow in c/u
-    const c: f64 = if (k < 54)
-        (if (k >= 2) 1 - (uf - x) else x - (uf - 1)) / uf
-    else
-        0;
-
-    const iq = (@as(u64, (iu & 0x000FFFFF) + 0x3FE6A09E) << 32) | (hu & 0xFFFFFFFF);
-    const f = @as(f64, @bitCast(iq)) - 1;
-    return log1pTail64(k, c, f);
-}
-
-fn log1pTail64(k: i32, c: f64, f: f64) f64 {
-    const ln2_hi: f64 = 6.93147180369123816490e-01;
-    const ln2_lo: f64 = 1.90821492927058770002e-10;
-    const Lg1: f64 = 6.666666666666735130e-01;
-    const Lg2: f64 = 3.999999999940941908e-01;
-    const Lg3: f64 = 2.857142874366239149e-01;
-    const Lg4: f64 = 2.222219843214978396e-01;
-    const Lg5: f64 = 1.818357216161805012e-01;
-    const Lg6: f64 = 1.531383769920937332e-01;
-    const Lg7: f64 = 1.479819860511658591e-01;
+    if (need_reduce) {
+        const uf = 1 + x;
+        const hu = @as(u64, @bitCast(uf));
+        const iu = @as(u32, @intCast(hu >> 32)) + (0x3FF00000 - 0x3FE6A09E);
+        k = @as(i32, @intCast(iu >> 20)) - 0x3FF;
+        // correction term ~ log(1+x)-log(u), avoid underflow in c/u
+        if (k < 54) {
+            c = (if (k >= 2) 1 - (uf - x) else x - (uf - 1)) / uf;
+        }
+        const iq = (@as(u64, (iu & 0x000FFFFF) + 0x3FE6A09E) << 32) | (hu & 0xFFFFFFFF);
+        f = @as(f64, @bitCast(iq)) - 1;
+    }
 
     const hfsq = 0.5 * f * f;
     const s = f / (2.0 + f);

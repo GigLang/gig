@@ -3,8 +3,7 @@
 //!
 //! Zig keeps these in `std.meta`; the names are the same. The shape of `@typeInfo` is the newer Zig one that Gig
 //! also has: parallel `field_names` / `field_types` / `field_attrs` arrays instead of a `fields` slice.
-//! Zig builds arrays at comptime with a `var` and a loop; Gig has no `var`, so the helpers that return an array
-//! (`tags`, `ArgsTuple`, ...) build it by recursion with `++`.
+//! Comptime array builders (`tags`, `FieldEnum`, `DeclEnum`, `ArgsTuple`) use array-producing `for` (`for (0..N) |i| ...`).
 //!
 //! Not ported: `TrailerFlags` (it addresses memory through mutable pointers computed from byte offsets).
 
@@ -367,12 +366,8 @@ test fieldTypes {
 /// Given an enum or error set type, returns an array containing all tags for that enum or error set.
 /// (Zig returns a pointer to the array.)
 pub fn tags(comptime T: type) [fieldNames(T).len]T {
-    return comptime tagsFrom(T, fieldNames(T), 0);
-}
-
-fn tagsFrom(comptime T: type, comptime names: [][:0]u8, comptime i: usize) [names.len - i]T {
-    if (i == names.len) return .{};
-    return [1]T{@field(T, names[i])} ++ tagsFrom(T, names, i + 1);
+    const names = comptime fieldNames(T);
+    return comptime for (0..names.len) |i| @field(T, names[i]);
 }
 
 test tags {
@@ -395,36 +390,27 @@ fn IntFittingMax(comptime max_value: comptime_int) type {
     return @Int(.unsigned, @typeInfo(u64).int.bits - @clz(@as(u64, max_value)));
 }
 
-/// The `0, 1, ..., len - 1` array, as the integer type `T`.
-fn iotaFrom(comptime T: type, comptime len: usize, comptime i: usize) [len - i]T {
-    if (i == len) return .{};
-    return [1]T{@as(T, @intCast(i))} ++ iotaFrom(T, len, i + 1);
-}
-
 /// Returns an enum with a variant named after each field of `T`.
 pub fn FieldEnum(comptime T: type) type {
     const field_names = fieldNames(T);
 
     switch (@typeInfo(T)) {
         .@"union" => |@"union"| if (@"union".tag_type) |EnumTag| {
-            if (consecutiveTagMatchesFields(EnumTag, field_names, 0)) return EnumTag;
+            const info = @typeInfo(EnumTag).@"enum";
+            if (info.field_names.len == field_names.len) {
+                const matches = inline for (info.field_names, info.field_values, field_names, 0..) |en, ev, fn_name, i| {
+                    if (ev != i or !mem.eql(u8, en, fn_name)) break false;
+                } else true;
+                if (matches) return EnumTag;
+            }
         },
         else => {},
     }
 
     if (field_names.len == 0) return enum {};
     const IntTag = IntFittingMax(field_names.len - 1);
-    return @Enum(IntTag, .exhaustive, field_names, &iotaFrom(IntTag, field_names.len, 0));
-}
-
-/// Whether the variants of the enum `E` have the values `0, 1, ...` and are named like `names`, in order.
-fn consecutiveTagMatchesFields(comptime E: type, comptime names: [][:0]u8, comptime i: usize) bool {
-    const info = @typeInfo(E).@"enum";
-    if (info.field_names.len != names.len) return false;
-    if (i == names.len) return true;
-    if (info.field_values[i] != i) return false;
-    if (!mem.eql(u8, info.field_names[i], names[i])) return false;
-    return consecutiveTagMatchesFields(E, names, i + 1);
+    const values: [field_names.len]IntTag = for (0..field_names.len) |i| @intCast(i);
+    return @Enum(IntTag, .exhaustive, field_names, &values);
 }
 
 fn expectEqualEnum(comptime expected: type, comptime actual: type) !void {
@@ -462,7 +448,8 @@ pub fn DeclEnum(comptime T: type) type {
     const decl_names = declarations(T);
     if (decl_names.len == 0) return enum {};
     const IntTag = IntFittingMax(decl_names.len - 1);
-    return @Enum(IntTag, .exhaustive, decl_names, &iotaFrom(IntTag, decl_names.len, 0));
+    const values: [decl_names.len]IntTag = for (0..decl_names.len) |i| @intCast(i);
+    return @Enum(IntTag, .exhaustive, decl_names, &values);
 }
 
 test DeclEnum {
@@ -822,9 +809,9 @@ test Float {
 /// correspond to the argument types.
 ///
 /// Examples:
-/// - `ArgsTuple(fn () void)` => `tuple { }`
-/// - `ArgsTuple(fn (a: u32) u32)` => `tuple { u32 }`
-/// - `ArgsTuple(fn (a: u32, b: f16) noreturn)` => `tuple { u32, f16 }`
+/// - `ArgsTuple(fn () void)` => `()`
+/// - `ArgsTuple(fn (a: u32) u32)` => `(u32,)`
+/// - `ArgsTuple(fn (a: u32, b: f16) noreturn)` => `(u32, f16)`
 pub fn ArgsTuple(comptime Function: type) type {
     const info = @typeInfo(Function);
     if (info != .@"fn")
@@ -834,13 +821,10 @@ pub fn ArgsTuple(comptime Function: type) type {
     if (function_info.attrs.varargs)
         @compileError("Cannot create ArgsTuple for variadic function");
 
-    return @Tuple(&argTypesFrom(function_info.param_types, 0));
-}
-
-fn argTypesFrom(comptime param_types: []?type, comptime i: usize) [param_types.len - i]type {
-    if (i == param_types.len) return .{};
-    const T = param_types[i] orelse @compileError("cannot create ArgsTuple for function with an 'anytype' parameter");
-    return [1]type{T} ++ argTypesFrom(param_types, i + 1);
+    const param_types = function_info.param_types;
+    const arg_types: [param_types.len]type = for (0..param_types.len) |i|
+        param_types[i] orelse @compileError("cannot create ArgsTuple for function with an 'anytype' parameter");
+    return @Tuple(&arg_types);
 }
 
 fn assertTuple(comptime expected: anytype, comptime Actual: type) void {
@@ -929,7 +913,7 @@ pub inline fn hasMethod(comptime T: type, comptime name: []u8) bool {
 test hasMethod {
     try testing.expect(!hasMethod(u32, "foo"));
     try testing.expect(!hasMethod([]u32, "len"));
-    try testing.expect(!hasMethod(struct { u32, u64 }, "len"));
+    try testing.expect(!hasMethod((u32, u64), "len"));
 
     const S1 = struct {
         pub fn foo() void {}
@@ -974,8 +958,12 @@ pub fn isAffine(comptime T: type) bool {
         .error_union => |info| isAffine(info.payload),
         .array => |info| isAffine(info.child),
         .vector => |info| isAffine(info.child),
-        .@"struct" => |info| typesContainAffine(info.field_types, 0),
-        .@"union" => |info| typesContainAffine(info.field_types, 0),
+        .@"struct" => |info| inline for (info.field_types) |F| {
+            if (isAffine(F)) break true;
+        } else false,
+        .@"union" => |info| inline for (info.field_types) |F| {
+            if (isAffine(F)) break true;
+        } else false,
         else => false,
     };
 }
@@ -1009,28 +997,21 @@ fn containsBorrowSeen(comptime T: type, comptime seen: []type) bool {
 fn fieldsContainBorrow(comptime T: type, comptime field_types: []type, comptime seen: []type) bool {
     // A type that refers to itself (a list node with a raw pointer to the next node): its fields are
     // being looked at already, and a borrow in them is found there.
-    if (typeIsIn(seen, T, 0)) return false;
+    if (typeIsIn(seen, T)) return false;
     // Nested very deeply: give the safe answer.
     if (seen.len >= 64) return true;
-    return typesContainBorrow(field_types, 0, seen ++ &[1]type{T});
+    const next_seen = seen ++ &[1]type{T};
+    inline for (field_types) |F| {
+        if (containsBorrowSeen(F, next_seen)) return true;
+    }
+    return false;
 }
 
-fn typeIsIn(comptime types: []type, comptime T: type, comptime i: usize) bool {
-    if (i == types.len) return false;
-    if (types[i] == T) return true;
-    return typeIsIn(types, T, i + 1);
-}
-
-fn typesContainBorrow(comptime types: []type, comptime i: usize, comptime seen: []type) bool {
-    if (i == types.len) return false;
-    if (containsBorrowSeen(types[i], seen)) return true;
-    return typesContainBorrow(types, i + 1, seen);
-}
-
-fn typesContainAffine(comptime types: []type, comptime i: usize) bool {
-    if (i == types.len) return false;
-    if (isAffine(types[i])) return true;
-    return typesContainAffine(types, i + 1);
+fn typeIsIn(comptime types: []type, comptime T: type) bool {
+    inline for (types) |S| {
+        if (S == T) return true;
+    }
+    return false;
 }
 
 /// Returns true if `T` (or any value owned inside it) is marked `.must_consume` (and is not `frozen`).
@@ -1053,15 +1034,13 @@ fn isMustConsumeSeen(comptime T: type, comptime seen: []type) bool {
 }
 
 fn fieldsMustConsume(comptime T: type, comptime field_types: []type, comptime seen: []type) bool {
-    if (typeIsIn(seen, T, 0)) return false;
+    if (typeIsIn(seen, T)) return false;
     if (seen.len >= 64) return true;
-    return typesMustConsume(field_types, 0, seen ++ &[1]type{T});
-}
-
-fn typesMustConsume(comptime types: []type, comptime i: usize, comptime seen: []type) bool {
-    if (i == types.len) return false;
-    if (isMustConsumeSeen(types[i], seen)) return true;
-    return typesMustConsume(types, i + 1, seen);
+    const next_seen = seen ++ &[1]type{T};
+    inline for (field_types) |F| {
+        if (isMustConsumeSeen(F, next_seen)) return true;
+    }
+    return false;
 }
 
 /// Returns true if `T` (or any inline field/payload inside it) carries `.interior_mutable` or `.unsafe_sync`.
@@ -1091,32 +1070,23 @@ fn fieldsHaveInteriorMutability(
     comptime field_types: []type,
     comptime seen: []type,
 ) bool {
-    if (typeIsIn(seen, T, 0)) return false;
+    if (typeIsIn(seen, T)) return false;
     if (seen.len >= 64) return true;
-    return structTypesHaveInteriorMutability(attrs, field_types, 0, seen ++ &[1]type{T});
-}
-
-fn structTypesHaveInteriorMutability(
-    comptime attrs: []Type.Struct.FieldAttributes,
-    comptime types: []type,
-    comptime i: usize,
-    comptime seen: []type,
-) bool {
-    if (i == types.len) return false;
-    if (!attrs[i].@"comptime" and hasInteriorMutabilitySeen(types[i], seen)) return true;
-    return structTypesHaveInteriorMutability(attrs, types, i + 1, seen);
+    const next_seen = seen ++ &[1]type{T};
+    inline for (attrs, field_types) |attr, F| {
+        if (!attr.@"comptime" and hasInteriorMutabilitySeen(F, next_seen)) return true;
+    }
+    return false;
 }
 
 fn unionFieldsHaveInteriorMutability(comptime T: type, comptime field_types: []type, comptime seen: []type) bool {
-    if (typeIsIn(seen, T, 0)) return false;
+    if (typeIsIn(seen, T)) return false;
     if (seen.len >= 64) return true;
-    return unionTypesHaveInteriorMutability(field_types, 0, seen ++ &[1]type{T});
-}
-
-fn unionTypesHaveInteriorMutability(comptime types: []type, comptime i: usize, comptime seen: []type) bool {
-    if (i == types.len) return false;
-    if (hasInteriorMutabilitySeen(types[i], seen)) return true;
-    return unionTypesHaveInteriorMutability(types, i + 1, seen);
+    const next_seen = seen ++ &[1]type{T};
+    inline for (field_types) |F| {
+        if (hasInteriorMutabilitySeen(F, next_seen)) return true;
+    }
+    return false;
 }
 
 /// Drops `value` under Gig's safe ownership rules: runs `deinit` on owned resources, wipes `.wipe_on_drop`
@@ -1143,15 +1113,13 @@ fn hasWipeOnDropSeen(comptime T: type, comptime seen: []type) bool {
 }
 
 fn fieldsHaveWipeOnDrop(comptime T: type, comptime field_types: []type, comptime seen: []type) bool {
-    if (typeIsIn(seen, T, 0)) return false;
+    if (typeIsIn(seen, T)) return false;
     if (seen.len >= 64) return true;
-    return typesHaveWipeOnDrop(field_types, 0, seen ++ &[1]type{T});
-}
-
-fn typesHaveWipeOnDrop(comptime types: []type, comptime i: usize, comptime seen: []type) bool {
-    if (i == types.len) return false;
-    if (hasWipeOnDropSeen(types[i], seen)) return true;
-    return typesHaveWipeOnDrop(types, i + 1, seen);
+    const next_seen = seen ++ &[1]type{T};
+    inline for (field_types) |F| {
+        if (hasWipeOnDropSeen(F, next_seen)) return true;
+    }
+    return false;
 }
 
 /// Returns true if dropping a `T` may run a destructor, wipe secret bytes, or enforce `.must_consume`.
@@ -1190,7 +1158,12 @@ pub inline fn hasUniqueRepresentation(comptime T: type) bool {
 
         .@"struct" => |info| {
             if (info.layout == .@"packed") return @sizeOf(T) * 8 == @bitSizeOf(T);
-            return fieldsAreUnique(info.field_attrs, info.field_types, 0) and @sizeOf(T) == fieldSizeSum(info.field_attrs, info.field_types, 0);
+            const total_size = comptime for (sum: usize = 0; 0..info.field_types.len) |i| step: {
+                if (info.field_attrs[i].@"comptime") break :step sum;
+                if (!hasUniqueRepresentation(info.field_types[i])) return false;
+                break :step sum + @sizeOf(info.field_types[i]);
+            };
+            return @sizeOf(T) == total_size;
         },
 
         .@"union" => |info| {
@@ -1205,18 +1178,6 @@ pub inline fn hasUniqueRepresentation(comptime T: type) bool {
         .vector => |info| hasUniqueRepresentation(info.child) and
             @sizeOf(T) == @sizeOf(info.child) * info.len,
     };
-}
-
-fn fieldsAreUnique(comptime attrs: []Type.Struct.FieldAttributes, comptime types: []type, comptime i: usize) bool {
-    if (i == types.len) return true;
-    if (!attrs[i].@"comptime" and !hasUniqueRepresentation(types[i])) return false;
-    return fieldsAreUnique(attrs, types, i + 1);
-}
-
-fn fieldSizeSum(comptime attrs: []Type.Struct.FieldAttributes, comptime types: []type, comptime i: usize) usize {
-    if (i == types.len) return 0;
-    const own = if (attrs[i].@"comptime") 0 else @sizeOf(types[i]);
-    return own + fieldSizeSum(attrs, types, i + 1);
 }
 
 test hasUniqueRepresentation {

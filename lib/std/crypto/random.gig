@@ -8,27 +8,15 @@
 
 const std = @import("../std.gig");
 const builtin = @import("builtin");
-const internal = @import("internal.gig");
 
 pub const Error = error{EntropyUnavailable};
 
 /// `n` random bytes.
 pub fn bytes(comptime n: usize) Error![n]u8 {
     if (n == 0) return .{};
-    // The scratch is initialised from the result of the first, empty, call: a value only known at run time.
-    const probe: u8 = unsafe blk: {
-        break :blk @truncate(@as(usize, @bitCast(getrandom(@ptrCast(@constCast(&probe_cell)), 0))));
-    };
-    const cell: struct { items: [n]u8 } = .{ .items = @splat(probe) };
-    const ok = unsafe blk: {
-        const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-        break :blk fill(p, n, 0);
-    };
-    if (!ok) return error.EntropyUnavailable;
-    return unsafe blk: {
-        const whole: *raw [n]u8 = @ptrCast(@constCast(&cell.items));
-        break :blk whole.*;
-    };
+    var out: [n]u8 = @splat(0);
+    if (!unsafe(fill(@ptrCast(&out), n))) return error.EntropyUnavailable;
+    return out;
 }
 
 /// A random integer of type `T` (any unsigned or signed integer).
@@ -40,25 +28,25 @@ pub fn int(comptime T: type) Error!T {
 /// `n` random bytes in a buffer from `allocator`; the caller frees it.
 pub fn bytesAlloc(allocator: std.mem.Allocator, n: usize) (Error || std.mem.Allocator.Error)!unique std.mem.OwnedSlice(u8) {
     const buf = try allocator.alloc(u8, n, 0);
-    const ok = unsafe blk: {
-        break :blk fill(buf.ptr, n, 0);
-    };
-    if (!ok) {
+    if (!unsafe(fill(buf.ptr, n))) {
         allocator.free(u8, move buf);
         return error.EntropyUnavailable;
     }
     return move buf;
 }
 
-const probe_cell: u8 = 0;
-
-// Fills `p[i..n]`; false if the kernel refuses.
-unsafe fn fill(p: [*]raw u8, n: usize, i: usize) bool {
-    if (i >= n) return true;
-    const r: isize = @bitCast(getrandom(p + i, n - i));
-    if (r > 0) tail return fill(p, n, i + @as(usize, @intCast(r)));
-    if (r == -4) tail return fill(p, n, i); // EINTR: try again
-    return false;
+// Fills `p[0..n]`; false if the kernel refuses.
+unsafe fn fill(p: [*]raw u8, n: usize) bool {
+    var i: usize = 0;
+    while (i < n) {
+        const r: isize = @bitCast(getrandom(p + i, n - i));
+        if (r > 0) {
+            i += @intCast(r);
+        } else if (r != -4) { // EINTR (-4): try again
+            return false;
+        }
+    }
+    return true;
 }
 
 /// `getrandom(buf, len, 0)`: the number of bytes written, or `-errno`.

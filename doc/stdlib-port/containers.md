@@ -10,8 +10,8 @@ three `compile_errors/*_use_after_*.gig` files for the `unique` containers.
 ## Design in one page
 
 * **A container is a `unique` handle that stores its allocator.** `deinit(self: unique T)` runs when the handle
-  dies; every operation consumes it and returns it (`Error!unique T` if it may allocate, `.{ container, item }`
-  if it removes something); reads take `&T`. On `error.OutOfMemory` the container is consumed (and freed by its
+  dies (or is overwritten in a `var`); every operation consumes it and returns it (`Error!unique T` if it may allocate, `(unique Self, Item)`
+  if it removes something); reads take `&T`, and callers rebind a local `var` (`var list = ArrayList(u32).init(gpa); list = try list.append(1);`). On `error.OutOfMemory` the container is consumed (and freed by its
   `deinit`); keep a `clone()` if a retry is needed.
 * **Storage layers are plain values.** A `unique` field cannot be moved out of a type that has a `deinit`
   ("cannot move a field out of a value of type ...: it has a destructor"), so containers cannot wrap an
@@ -19,7 +19,7 @@ three `compile_errors/*_use_after_*.gig` files for the `unique` containers.
   copyable structs without a destructor ("take it by value, return the new one, never use the old one");
   `ArrayList`/`HashMap` are thin shells over them and `PriorityQueue`, `PriorityDequeue`, `Deque`,
   `BitStack`, `BufSet`, `BufMap`, `ArrayHashMap`, `MultiArrayList` hold them (or the same four fields) and
-  enforce uniqueness with their own handle. A plain `RawList` *field* works with `with(move self, .{ .list = l })`.
+  enforce uniqueness with their own handle. A plain `RawList` *field* works with update-first `with(move self, .{ .list = ... })` (`F7`).
 * **No pointers into a container.** `getPtr`/`value_ptr`/`atPtr` become by-value reads plus `put`/`set`.
   `getOrPut(key, value)` takes the value to insert and returns the value in the map plus `found_existing`.
 * **Cursors instead of node pointers** (linked lists, treap): a `Cursor` is a copyable token `{ node, version }`;
@@ -156,11 +156,9 @@ Minimal programs; every one was observed with `gig test` on the built compiler.
    discovered; `heap.gig` ends with `test { @import("testing.gig").refAllDecls(@This()); }` for its sub-files
    (std.gig's `refAllDecls` goes one level).
 7. Smaller: `raw`, `tail`, `move` are keywords (fields called `raw`/`tail` do not parse); a local that shadows a
-   declaration of the enclosing struct (`at`, `next`, `allocator`, `Pair`) is an error; `x += 1` reports
-   "binary operator '+' has whitespace on one side"; `catch |_|` is "discard of error capture"; the testing
-   `expectEqual` cannot compare `*raw T` (it dereferences them); `std.mem.arrayGenerate` cannot run at comptime
-   (build comptime arrays by recursion with `++`, see `multi_array_list.gig`'s `iota`); `@Enum(u16, .exhaustive,
-   names, &values)` works.
+   declaration of the enclosing struct (`at`, `next`, `allocator`, `Pair`) is an error; `catch |_|` is "discard of error capture"; the testing
+   `expectEqual` cannot compare `*raw T` (it dereferences them); `@Enum(u16, .exhaustive,
+   names, &values)` works. *(Post-proposal note: `x += 1`, local `var` / `while : (step)`, `(A, B)` tuple types `F9`, `unsafe(expr)` `F8`, and `comptime` array-producing `for (0..N) |i|` `F1` now replace the earlier recursive `tail return` probe/sift/iota helpers.)*
 
 Things that worked and are worth knowing: `for (0..n) |i| { p[i] = ...; }` over a raw pointer inside `unsafe` is
 the easy way to fill and shift memory; a recursive self-`tail return` with `unique` parameters is fine; a

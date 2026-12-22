@@ -3,7 +3,7 @@
 Date: 21 December 2026. Auditor: Claude Fable 5.2.
 
 Code audited: commit `0a88b843` ("audit and fix proposal 1 implementation round 2"). The fixes described here
-are changes to the working tree on top of that commit; they are not committed.
+were made on top of that commit and are in commit `afaa5af2`.
 
 ## Summary
 
@@ -264,8 +264,10 @@ These areas were attacked and no accepted program broke a guarantee:
 | `zig fmt --check` on the changed `src/` files, `gig fmt --check` on the new tests | clean |
 
 The compiler was built from the checkout with `zig build -Dno-lib`, with its cache and prefix outside the
-repository. Each suite run used a copy of the binary and new cache directories. The binary in `zig-out/bin/`
-was not rebuilt and predates the fixes.
+repository. Each suite run used a copy of the binary and new cache directories.
+
+Afterwards `zig-out/bin/gig` was rebuilt from the final tree with `zig build -Dno-lib`, and the suite was run
+once more against a byte-identical copy of that binary: 700 passed, 0 failed.
 
 ## Files changed
 

@@ -3,7 +3,6 @@
 const std = @import("../std.gig");
 const math = std.math;
 const expect = std.testing.expect;
-const tu = @import("test_util.gig");
 
 /// Returns the cube root of x.
 ///
@@ -32,29 +31,25 @@ fn cbrt32(x: f32) f32 {
         return x + x;
     }
 
-    // cbrt to ~5bits
-    const hx = if (hx0 < 0x00800000) blk: {
-        // cbrt(+-0) = itself
-        if (hx0 == 0) {
-            return x;
-        }
+    var hx = hx0;
+    if (hx < 0x00800000) {
+        if (hx == 0) return x; // cbrt(+-0) = itself
         // subnormal number
-        const us = @as(u32, @bitCast(x * 0x1.0p24));
-        break :blk (us & 0x7FFFFFFF) / 3 + B2;
-    } else hx0 / 3 + B1;
+        hx = (@as(u32, @bitCast(x * 0x1.0p24)) & 0x7FFFFFFF) / 3 + B2;
+    } else {
+        hx = hx / 3 + B1;
+    }
 
-    const t0: f64 = @as(f32, @bitCast((u & 0x80000000) | hx));
+    var t: f64 = @as(f32, @bitCast((u & 0x80000000) | hx));
     const xd: f64 = x;
 
-    // first step newton to 16 bits
-    const r0 = t0 * t0 * t0;
-    const t1 = t0 * (xd + xd + r0) / (xd + r0 + r0);
+    // two Newton steps (to 16 bits, then 47 bits)
+    for (0..2) |_| {
+        const r = t * t * t;
+        t = t * (xd + xd + r) / (xd + r + r);
+    }
 
-    // second step newton to 47 bits
-    const r1 = t1 * t1 * t1;
-    const t2 = t1 * (xd + xd + r1) / (xd + r1 + r1);
-
-    return @as(f32, @floatCast(t2));
+    return @floatCast(t);
 }
 
 fn cbrt64(x: f64) f64 {
@@ -76,35 +71,32 @@ fn cbrt64(x: f64) f64 {
         return x + x;
     }
 
-    // cbrt to ~5bits
-    const hx = if (hx0 < 0x00100000) blk: {
+    var hx = hx0;
+    if (hx < 0x00100000) {
         const us = @as(u64, @bitCast(x * 0x1.0p54));
-        const hs = @as(u32, @intCast(us >> 32)) & 0x7FFFFFFF;
+        hx = @as(u32, @intCast(us >> 32)) & 0x7FFFFFFF;
+        if (hx == 0) return x; // cbrt(0) is itself
+        hx = hx / 3 + B2;
+    } else {
+        hx = hx / 3 + B1;
+    }
 
-        // cbrt(0) is itself
-        if (hs == 0) {
-            return x;
-        }
-        // subnormal number
-        break :blk hs / 3 + B2;
-    } else hx0 / 3 + B1;
-
-    const t0 = @as(f64, @bitCast((u & (1 << 63)) | (@as(u64, hx) << 32)));
+    var t: f64 = @bitCast((u & (1 << 63)) | (@as(u64, hx) << 32));
 
     // New cbrt to 23 bits
-    const r = (t0 * t0) * (t0 / x);
-    const t1 = t0 * ((P0 + r * (P1 + r * P2)) + ((r * r) * r) * (P3 + r * P4));
+    const r = (t * t) * (t / x);
+    t = t * ((P0 + r * (P1 + r * P2)) + ((r * r) * r) * (P3 + r * P4));
 
     // Round t away from zero to 23 bits
-    const t2 = @as(f64, @bitCast((@as(u64, @bitCast(t1)) + 0x80000000) & 0xFFFFFFFFC0000000));
+    t = @bitCast((@as(u64, @bitCast(t)) + 0x80000000) & 0xFFFFFFFFC0000000);
 
     // one step newton to 53 bits
-    const s = t2 * t2;
+    const s = t * t;
     const q0 = x / s;
-    const w = t2 + t2;
-    const q = (q0 - t2) / (w + q0);
+    const w = t + t;
+    const q = (q0 - t) / (w + q0);
 
-    return t2 + t2 * q;
+    return t + t * q;
 }
 
 test cbrt {

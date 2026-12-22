@@ -42,13 +42,13 @@ pub const XxHash64 = struct {
         }
 
         // Processes the whole 32-byte stripes of `input`; the result is the accumulator and the bytes consumed.
-        fn updateEmpty(self: Accumulator, input: []u8) struct { Accumulator, usize } {
-            return updateFrom(self, input, 0);
-        }
-
-        fn updateFrom(self: Accumulator, input: []u8, i: usize) struct { Accumulator, usize } {
-            if (i + 32 > input.len) return .{ self, i };
-            tail return updateFrom(self.processStripe(input, i), input, i + 32);
+        fn updateEmpty(self: Accumulator, input: []u8) (Accumulator, usize) {
+            var acc = self;
+            var i: usize = 0;
+            while (i + 32 <= input.len) : (i += 32) {
+                acc = acc.processStripe(input, i);
+            }
+            return .{ acc, i };
         }
 
         fn processStripe(self: Accumulator, buf: []u8, at: usize) Accumulator {
@@ -75,17 +75,19 @@ pub const XxHash64 = struct {
 
     fn finalize(unfinished: u64, byte_count: usize, partial: []u8) u64 {
         std.debug.assert(partial.len < 32);
-        const acc = unfinished +% @as(u64, byte_count) +% @as(u64, partial.len);
-        return avalanche(finalizeFrom(acc, partial, 0));
-    }
-
-    // Consumes the partial stripe: 8-byte lanes, then one 4-byte lane, then single bytes.
-    fn finalizeFrom(acc: u64, partial: []u8, i: usize) u64 {
-        const left = partial.len - i;
-        if (left >= 8) tail return finalizeFrom(finalize8(acc, bits.readLe(u64, partial, i)), partial, i + 8);
-        if (left >= 4) tail return finalizeFrom(finalize4(acc, bits.readLe(u32, partial, i)), partial, i + 4);
-        if (left >= 1) tail return finalizeFrom(finalize1(acc, partial[i]), partial, i + 1);
-        return acc;
+        var acc = unfinished +% @as(u64, byte_count) +% @as(u64, partial.len);
+        var i: usize = 0;
+        while (i + 8 <= partial.len) : (i += 8) {
+            acc = finalize8(acc, bits.readLe(u64, partial, i));
+        }
+        if (i + 4 <= partial.len) {
+            acc = finalize4(acc, bits.readLe(u32, partial, i));
+            i += 4;
+        }
+        while (i < partial.len) : (i += 1) {
+            acc = finalize1(acc, partial[i]);
+        }
+        return avalanche(acc);
     }
 
     fn finalize8(v: u64, lane: u64) u64 {
@@ -104,9 +106,9 @@ pub const XxHash64 = struct {
     }
 
     fn avalanche(value: u64) u64 {
-        const a = (value ^ (value >> 33)) *% prime_2;
-        const b = (a ^ (a >> 29)) *% prime_3;
-        return b ^ (b >> 32);
+        var x = (value ^ (value >> 33)) *% prime_2;
+        x = (x ^ (x >> 29)) *% prime_3;
+        return x ^ (x >> 32);
     }
 
     pub fn init(seed: u64) unique XxHash64 {
@@ -121,9 +123,10 @@ pub const XxHash64 = struct {
 
     pub fn update(self: unique XxHash64, input: []u8) unique XxHash64 {
         if (input.len < 32 - self.buf_len) {
-            const buf = bits.writeBytes(32, self.buf, self.buf_len, input);
-            const buf_len = self.buf_len + input.len;
-            return with(move self, .{ .buf = buf, .buf_len = buf_len });
+            return with(move self, .{
+                .buf = bits.writeBytes(32, self.buf, self.buf_len, input),
+                .buf_len = self.buf_len + input.len,
+            });
         }
 
         // complete the buffered stripe first
@@ -132,13 +135,12 @@ pub const XxHash64 = struct {
         const accumulator = if (self.buf_len > 0) self.accumulator.processStripe(&full, 0) else self.accumulator;
         const byte_count0 = self.byte_count + self.buf_len;
 
-        const rest = Accumulator.updateEmpty(accumulator, input[first..]);
-        const i = first + rest[1];
+        const next_acc, const consumed = Accumulator.updateEmpty(accumulator, input[first..]);
+        const i = first + consumed;
         const remaining_bytes = input[i..];
-        const buf = bits.writeBytes(32, full, 0, remaining_bytes);
         return with(move self, .{
-            .accumulator = rest[0],
-            .buf = buf,
+            .accumulator = next_acc,
+            .buf = bits.writeBytes(32, full, 0, remaining_bytes),
             .buf_len = remaining_bytes.len,
             .byte_count = byte_count0 + i,
         });
@@ -198,13 +200,13 @@ pub const XxHash32 = struct {
         }
 
         // Processes the whole 16-byte stripes of `input`; the result is the accumulator and the bytes consumed.
-        fn updateEmpty(self: Accumulator, input: []u8) struct { Accumulator, usize } {
-            return updateFrom(self, input, 0);
-        }
-
-        fn updateFrom(self: Accumulator, input: []u8, i: usize) struct { Accumulator, usize } {
-            if (i + 16 > input.len) return .{ self, i };
-            tail return updateFrom(self.processStripe(input, i), input, i + 16);
+        fn updateEmpty(self: Accumulator, input: []u8) (Accumulator, usize) {
+            var acc = self;
+            var i: usize = 0;
+            while (i + 16 <= input.len) : (i += 16) {
+                acc = acc.processStripe(input, i);
+            }
+            return .{ acc, i };
         }
 
         fn processStripe(self: Accumulator, buf: []u8, at: usize) Accumulator {
@@ -234,9 +236,10 @@ pub const XxHash32 = struct {
 
     pub fn update(self: unique XxHash32, input: []u8) unique XxHash32 {
         if (input.len < 16 - self.buf_len) {
-            const buf = bits.writeBytes(16, self.buf, self.buf_len, input);
-            const buf_len = self.buf_len + input.len;
-            return with(move self, .{ .buf = buf, .buf_len = buf_len });
+            return with(move self, .{
+                .buf = bits.writeBytes(16, self.buf, self.buf_len, input),
+                .buf_len = self.buf_len + input.len,
+            });
         }
 
         // complete the buffered stripe first
@@ -245,13 +248,12 @@ pub const XxHash32 = struct {
         const accumulator = if (self.buf_len > 0) self.accumulator.processStripe(&full, 0) else self.accumulator;
         const byte_count0 = self.byte_count + self.buf_len;
 
-        const rest = Accumulator.updateEmpty(accumulator, input[first..]);
-        const i = first + rest[1];
+        const next_acc, const consumed = Accumulator.updateEmpty(accumulator, input[first..]);
+        const i = first + consumed;
         const remaining_bytes = input[i..];
-        const buf = bits.writeBytes(16, full, 0, remaining_bytes);
         return with(move self, .{
-            .accumulator = rest[0],
-            .buf = buf,
+            .accumulator = next_acc,
+            .buf = bits.writeBytes(16, full, 0, remaining_bytes),
             .buf_len = remaining_bytes.len,
             .byte_count = byte_count0 + i,
         });
@@ -274,16 +276,15 @@ pub const XxHash32 = struct {
 
     fn finalize(unfinished: u32, byte_count: usize, partial: []u8) u32 {
         std.debug.assert(partial.len < 16);
-        const acc = unfinished +% @as(u32, @intCast(byte_count)) +% @as(u32, @intCast(partial.len));
-        return avalanche(finalizeFrom(acc, partial, 0));
-    }
-
-    // Consumes the partial stripe: 4-byte lanes, then single bytes.
-    fn finalizeFrom(acc: u32, partial: []u8, i: usize) u32 {
-        const left = partial.len - i;
-        if (left >= 4) tail return finalizeFrom(finalize4(acc, bits.readLe(u32, partial, i)), partial, i + 4);
-        if (left >= 1) tail return finalizeFrom(finalize1(acc, partial[i]), partial, i + 1);
-        return acc;
+        var acc = unfinished +% @as(u32, @intCast(byte_count)) +% @as(u32, @intCast(partial.len));
+        var i: usize = 0;
+        while (i + 4 <= partial.len) : (i += 4) {
+            acc = finalize4(acc, bits.readLe(u32, partial, i));
+        }
+        while (i < partial.len) : (i += 1) {
+            acc = finalize1(acc, partial[i]);
+        }
+        return avalanche(acc);
     }
 
     fn finalize4(v: u32, lane: u32) u32 {
@@ -297,9 +298,9 @@ pub const XxHash32 = struct {
     }
 
     fn avalanche(value: u32) u32 {
-        const a = (value ^ (value >> 15)) *% prime_2;
-        const b = (a ^ (a >> 13)) *% prime_3;
-        return b ^ (b >> 16);
+        var x = (value ^ (value >> 15)) *% prime_2;
+        x = (x ^ (x >> 13)) *% prime_3;
+        return x ^ (x >> 16);
     }
 
     pub fn hash(seed: u32, input: []u8) u32 {
@@ -445,19 +446,8 @@ pub const XxHash3 = struct {
         // `n` blocks of `input` starting at `at`, each combined with the secret block that starts 8 bytes later
         // than the previous one's.
         fn accumulate(self: Accumulator, input: []u8, at: usize, n: usize) Block {
-            return accumulateFrom(self.state, self.seed, self.consumed, input, at, n);
-        }
-
-        fn accumulateFrom(state: Block, seed: u64, consumed: usize, input: []u8, at: usize, n: usize) Block {
-            if (n == 0) return state;
-            tail return accumulateFrom(
-                round(state, loadBlock(input, at), secretBlockAligned(seed, consumed)),
-                seed,
-                consumed + 1,
-                input,
-                at + block_bytes,
-                n - 1,
-            );
+            return for (state = self.state; 0..n) |i|
+                round(state, loadBlock(input, at + i * block_bytes), secretBlockAligned(self.seed, self.consumed + i));
         }
 
         fn scramble(state: Block, seed: u64) Block {
@@ -469,13 +459,20 @@ pub const XxHash3 = struct {
         // Consumes `n` blocks of `input` starting at `at`.
         fn consume(self: Accumulator, input: []u8, at: usize, n: usize) Accumulator {
             const blocks_per_scramble = 1024 / block_bytes;
-            std.debug.assert(self.consumed <= blocks_per_scramble);
-            const until = blocks_per_scramble - self.consumed;
-            if (n >= until) {
-                const state = scramble(self.accumulate(input, at, until), self.seed);
-                tail return consume(.{ .consumed = 0, .seed = self.seed, .state = state }, input, at + until * block_bytes, n - until);
+            var acc = self;
+            var pos = at;
+            var rem = n;
+            while (true) {
+                std.debug.assert(acc.consumed <= blocks_per_scramble);
+                const until = blocks_per_scramble - acc.consumed;
+                if (rem < until) {
+                    return .{ .consumed = acc.consumed + rem, .seed = acc.seed, .state = acc.accumulate(input, pos, rem) };
+                }
+                const state = scramble(acc.accumulate(input, pos, until), acc.seed);
+                acc = .{ .consumed = 0, .seed = acc.seed, .state = state };
+                pos += until * block_bytes;
+                rem -= until;
             }
-            return .{ .consumed = self.consumed + n, .seed = self.seed, .state = self.accumulate(input, at, n) };
         }
 
         // The hash of `total_len` bytes whose last 64 bytes are `last_block[at..]`.
@@ -546,40 +543,26 @@ pub const XxHash3 = struct {
     fn hash128(seed: u64, input: []u8, secret: []u8) u64 {
         std.debug.assert(input.len > 16 and input.len <= 128);
 
-        const acc = XxHash64.prime_1 *% @as(u64, input.len);
-        return avalancheH3(acc +% hash128Terms(seed, input, secret, 0));
-    }
-
-    // The sum of the terms of iterations `i..4` of the 128-byte loop (it is unrolled at compile time).
-    fn hash128Terms(seed: u64, input: []u8, secret: []u8, comptime i: usize) u64 {
-        if (i >= 4) return 0;
-        const in_offset = 48 - (i * 16);
-        const scrt_offset = 96 - (i * 32);
-        const term = if (input.len > scrt_offset)
-            mix16(seed, input, in_offset, secret, scrt_offset) +%
-                mix16(seed, input, input.len - (in_offset + 16), secret, scrt_offset + 16)
-        else
-            0;
-        return term +% hash128Terms(seed, input, secret, i + 1);
+        var acc = XxHash64.prime_1 *% @as(u64, input.len);
+        inline for (0..4) |i| {
+            const in_offset = 48 - (i * 16);
+            const scrt_offset = 96 - (i * 32);
+            if (input.len > scrt_offset) {
+                acc +%= mix16(seed, input, in_offset, secret, scrt_offset) +%
+                    mix16(seed, input, input.len - (in_offset + 16), secret, scrt_offset + 16);
+            }
+        }
+        return avalancheH3(acc);
     }
 
     fn hash240(seed: u64, input: []u8, secret: []u8) u64 {
         std.debug.assert(input.len > 128 and input.len <= 240);
 
-        const acc = XxHash64.prime_1 *% @as(u64, input.len);
-        const head = hash240Head(seed, input, secret, 0, acc);
-        const acc_end = hash240Tail(seed, input, secret, 8, mix16(seed, input, input.len - 16, secret, 136 - 17));
+        const head = for (a = XxHash64.prime_1 *% @as(u64, input.len); 0..8) |i|
+            a +% mix16(seed, input, i * 16, secret, i * 16);
+        const acc_end = for (a = mix16(seed, input, input.len - 16, secret, 136 - 17); 8..input.len / 16) |i|
+            a +% mix16(seed, input, i * 16, secret, ((i - 8) * 16) + 3);
         return avalancheH3(avalancheH3(head) +% acc_end);
-    }
-
-    fn hash240Head(seed: u64, input: []u8, secret: []u8, i: usize, acc: u64) u64 {
-        if (i >= 8) return acc;
-        tail return hash240Head(seed, input, secret, i + 1, acc +% mix16(seed, input, i * 16, secret, i * 16));
-    }
-
-    fn hash240Tail(seed: u64, input: []u8, secret: []u8, i: usize, acc_end: u64) u64 {
-        if (i >= input.len / 16) return acc_end;
-        tail return hash240Tail(seed, input, secret, i + 1, acc_end +% mix16(seed, input, i * 16, secret, ((i - 8) * 16) + 3));
     }
 
     fn hashLong(seed: u64, input: []u8) u64 {
@@ -757,30 +740,29 @@ test "xxhash one-shot hashes work at comptime" {
     try comptime expectEqual(@as(u64, 0x810f9ca067fbb90c), XxHash3.hash(0, "abcdefghijklmnopqrstuvwxyz"));
 }
 
-// Feeds `data` to a hasher in pieces of `step` bytes.
-fn feed(comptime H: type, h: unique H, data: []u8, i: usize, step: usize) unique H {
-    if (i >= data.len) return move h;
-    const end = if (i + step > data.len) data.len else i + step;
-    tail return feed(H, h.update(data[i..end]), data, end, step);
-}
-
-fn checkSplits(comptime H: type, seed: u64, data: []u8, len: usize, step: usize) !void {
-    if (len > data.len) return;
-    const expected = H.hash(@intCast(seed), data[0..len]);
-    const h = feed(H, H.init(@intCast(seed)), data[0..len], 0, step);
-    try expectEqual(expected, h.final());
-    tail return checkSplits(H, seed, data, len + 37, step);
+fn checkSplits(comptime H: type, seed: u64, data: []u8, step: usize) !void {
+    var len: usize = 0;
+    while (len <= data.len) : (len += 37) {
+        const expected = H.hash(@intCast(seed), data[0..len]);
+        var h = H.init(@intCast(seed));
+        var i: usize = 0;
+        while (i < len) {
+            const end = @min(i + step, len);
+            h = h.update(data[i..end]);
+            i = end;
+        }
+        try expectEqual(expected, h.final());
+    }
 }
 
 test "xxhash streaming equals one-shot for any split of the input" {
-    const data = try bits.iotaBytes(std.testing.allocator, 3000);
-    try checkSplits(XxHash32, 7, data.asSlice(), 0, 5);
-    try checkSplits(XxHash32, 0, data.asSlice(), 0, 16);
-    try checkSplits(XxHash64, 7, data.asSlice(), 0, 13);
-    try checkSplits(XxHash64, 0, data.asSlice(), 0, 32);
-    try checkSplits(XxHash3, 0, data.asSlice(), 0, 1);
-    try checkSplits(XxHash3, 99, data.asSlice(), 0, 100);
-    try checkSplits(XxHash3, 5, data.asSlice(), 0, 256);
-    try checkSplits(XxHash3, 5, data.asSlice(), 0, 1000);
-    std.testing.allocator.free(u8, move data);
+    const data: [3000]u8 = for (0..3000) |i| @truncate(i);
+    try checkSplits(XxHash32, 7, &data, 5);
+    try checkSplits(XxHash32, 0, &data, 16);
+    try checkSplits(XxHash64, 7, &data, 13);
+    try checkSplits(XxHash64, 0, &data, 32);
+    try checkSplits(XxHash3, 0, &data, 1);
+    try checkSplits(XxHash3, 99, &data, 100);
+    try checkSplits(XxHash3, 5, &data, 256);
+    try checkSplits(XxHash3, 5, &data, 1000);
 }

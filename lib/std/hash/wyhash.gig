@@ -42,39 +42,42 @@ pub const Wyhash = struct {
         const total_len = self.total_len + input.len;
 
         if (input.len <= 48 - self.buf_len) {
-            const buf = bits.writeBytes(48, self.buf, self.buf_len, input);
-            const buf_len = self.buf_len + input.len;
-            return with(move self, .{ .total_len = total_len, .buf = buf, .buf_len = buf_len });
+            return with(move self, .{
+                .total_len = total_len,
+                .buf = bits.writeBytes(48, self.buf, self.buf_len, input),
+                .buf_len = self.buf_len + input.len,
+            });
         }
 
-        const state: State = .{ .s0 = self.s0, .s1 = self.s1, .s2 = self.s2 };
-        // complete the buffered block first
         const first = if (self.buf_len > 0) 48 - self.buf_len else 0;
         const full = bits.writeBytes(48, self.buf, self.buf_len, input[0..first]);
-        const state1 = if (self.buf_len > 0) round(state, &full, 0) else state;
+        const init_state: State = .{ .s0 = self.s0, .s1 = self.s1, .s2 = self.s2 };
+        const state, const i = rounds(if (self.buf_len > 0) round(init_state, &full, 0) else init_state, input, first);
 
-        const loop = rounds(state1, input, first);
-        const i = loop.i;
         const remaining_bytes = input[i..];
-        const buf0 = if (remaining_bytes.len < 16 and i >= 48)
-            bits.writeBytes(48, self.buf, 48 - (16 - remaining_bytes.len), input[i - (16 - remaining_bytes.len) .. i])
-        else
-            self.buf;
-        const buf = bits.writeBytes(48, buf0, 0, remaining_bytes);
+        var buf = self.buf;
+        if (remaining_bytes.len < 16 and i >= 48) {
+            buf = bits.writeBytes(48, buf, 48 - (16 - remaining_bytes.len), input[i - (16 - remaining_bytes.len) .. i]);
+        }
+        buf = bits.writeBytes(48, buf, 0, remaining_bytes);
         return with(move self, .{
-            .s0 = loop.state.s0,
-            .s1 = loop.state.s1,
-            .s2 = loop.state.s2,
+            .s0 = state.s0,
+            .s1 = state.s1,
+            .s2 = state.s2,
             .total_len = total_len,
             .buf = buf,
             .buf_len = remaining_bytes.len,
         });
     }
 
-    // Runs `round` over the whole 48-byte blocks of `input[i..]` that are followed by more input.
-    fn rounds(state: State, input: []u8, i: usize) struct { state: State, i: usize } {
-        if (i + 48 >= input.len) return .{ .state = state, .i = i };
-        tail return rounds(round(state, input, i), input, i + 48);
+    // Runs `round` over the whole 48-byte blocks of `input[start..]` that are followed by more input.
+    fn rounds(init_state: State, input: []u8, start: usize) (State, usize) {
+        var state = init_state;
+        var i = start;
+        while (i + 48 < input.len) : (i += 48) {
+            state = round(state, input, i);
+        }
+        return .{ state, i };
     }
 
     /// The hash of everything fed so far. It does not change the hasher: it can be called again, and more
@@ -97,7 +100,7 @@ pub const Wyhash = struct {
         return final2(ab.s0, ab.a, ab.b, self.total_len);
     }
 
-    fn smallKey(input: []u8) struct { u64, u64 } {
+    fn smallKey(input: []u8) (u64, u64) {
         std.debug.assert(input.len <= 16);
 
         if (input.len >= 4) {
@@ -129,14 +132,14 @@ pub const Wyhash = struct {
     }
 
     // The 128-bit product of `a` and `b`: its low half and its high half.
-    fn mum(a: u64, b: u64) struct { u64, u64 } {
+    fn mum(a: u64, b: u64) (u64, u64) {
         const x = @as(u128, a) *% b;
-        return .{ @as(u64, @truncate(x)), @as(u64, @truncate(x >> 64)) };
+        return .{ @truncate(x), @truncate(x >> 64) };
     }
 
     fn mix(a: u64, b: u64) u64 {
-        const x = mum(a, b);
-        return x[0] ^ x[1];
+        const lo, const hi = mum(a, b);
+        return lo ^ hi;
     }
 
     fn final0(state: State) State {
@@ -148,30 +151,29 @@ pub const Wyhash = struct {
     fn final1(state: State, input_lb: []u8, start_pos: usize) struct { s0: u64, a: u64, b: u64 } {
         std.debug.assert(input_lb.len >= 16);
         std.debug.assert(input_lb.len - start_pos <= 48);
-        const s0 = final1Loop(state.s0, input_lb[start_pos..], 0);
+        var s0 = state.s0;
+        var i = start_pos;
+        while (i + 16 < input_lb.len) : (i += 16) {
+            s0 = mix(read(8, input_lb, i) ^ secret[1], read(8, input_lb, i + 8) ^ s0);
+        }
         return .{ .s0 = s0, .a = read(8, input_lb, input_lb.len - 16), .b = read(8, input_lb, input_lb.len - 8) };
     }
 
-    fn final1Loop(s0: u64, input: []u8, i: usize) u64 {
-        if (i + 16 >= input.len) return s0;
-        tail return final1Loop(mix(read(8, input, i) ^ secret[1], read(8, input, i + 8) ^ s0), input, i + 16);
-    }
-
     fn final2(s0: u64, a0: u64, b0: u64, total_len: usize) u64 {
-        const x = mum(a0 ^ secret[1], b0 ^ s0);
-        return mix(x[0] ^ secret[0] ^ total_len, x[1] ^ secret[1]);
+        const lo, const hi = mum(a0 ^ secret[1], b0 ^ s0);
+        return mix(lo ^ secret[0] ^ total_len, hi ^ secret[1]);
     }
 
     pub fn hash(seed: u64, input: []u8) u64 {
         const state = initState(seed);
 
         if (input.len <= 16) {
-            const ab = smallKey(input);
-            return final2(state.s0, ab[0], ab[1], input.len);
+            const a, const b = smallKey(input);
+            return final2(state.s0, a, b, input.len);
         }
         if (input.len >= 48) {
-            const loop = rounds(state, input, 0);
-            const ab = final1(final0(loop.state), input, loop.i);
+            const loop_state, const loop_i = rounds(state, input, 0);
+            const ab = final1(final0(loop_state), input, loop_i);
             return final2(ab.s0, ab.a, ab.b, input.len);
         }
         const ab = final1(state, input, 0);
@@ -196,7 +198,7 @@ const vectors = [_]TestVector{
     .{ .seed = 3, .expected = 0x8619124089a3a16b, .input = "message digest" },
     .{ .seed = 4, .expected = 0x7a43afb61d7f5f40, .input = "abcdefghijklmnopqrstuvwxyz" },
     .{ .seed = 5, .expected = 0xff42329b90e50d58, .input = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" },
-    .{ .seed = 6, .expected = 0xc39cab13b115aad3, .input = "12345678901234567890123456789012345678901234567890123456789012345678901234567890" },
+    .{ .seed = 6, .expected = 0xc39cab13b115aad3, .input = "1234567890" ** 8 },
 };
 
 test "test vectors" {

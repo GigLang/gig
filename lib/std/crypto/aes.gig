@@ -51,15 +51,18 @@ pub fn AesEncryptCtx(comptime Aes_: type) type {
 
         /// Encrypt a block.
         pub fn encrypt(ctx: Self, src: [16]u8) [16]u8 {
-            const first = xorBlock(src, ctx.round_keys, 0);
-            return encryptRounds(ctx.round_keys, first, 1, Aes_.rounds);
+            var state = xorBlock(src, ctx.round_keys, 0);
+            for (1..Aes_.rounds) |round| {
+                state = xorBlock(mixColumns(shiftRows(subBytes(state))), ctx.round_keys, round);
+            }
+            return xorBlock(shiftRows(subBytes(state)), ctx.round_keys, Aes_.rounds);
         }
 
         /// Encrypt a block, and add `src` to the result: `src ^ E(counter)`, the building block of the
         /// counter mode.
         pub fn xor(ctx: Self, src: [16]u8, counter: [16]u8) [16]u8 {
             const pad = ctx.encrypt(counter);
-            return std.mem.arrayGenerateCtx(u8, 16, Pair{ .a = src, .b = pad }, xorByte);
+            return for (src, pad) |a, b| a ^ b;
         }
     };
 }
@@ -78,106 +81,59 @@ pub fn AesDecryptCtx(comptime Aes_: type) type {
 
         /// Decrypt a block.
         pub fn decrypt(ctx: Self, src: [16]u8) [16]u8 {
-            const first = xorBlock(src, ctx.round_keys, Aes_.rounds);
-            return decryptRounds(ctx.round_keys, first, Aes_.rounds - 1);
+            var state = xorBlock(src, ctx.round_keys, Aes_.rounds);
+            var round: usize = Aes_.rounds - 1;
+            while (round > 0) : (round -= 1) {
+                state = invMixColumns(xorBlock(invSubBytes(invShiftRows(state)), ctx.round_keys, round));
+            }
+            return xorBlock(invSubBytes(invShiftRows(state)), ctx.round_keys, 0);
         }
     };
 }
 
 // ---- the rounds -------------------------------------------------------------------------------------------
 
-const Pair = struct { a: [16]u8, b: [16]u8 };
-
-fn xorByte(p: Pair, i: usize) u8 {
-    return p.a[i] ^ p.b[i];
-}
-
 // The state is 16 bytes, column by column: byte `4 * column + row`.
-
-fn XorCtx(comptime K: type) type {
-    return struct { state: [16]u8, keys: K, round: usize };
-}
 
 /// `state ^ round_keys[16 * round ..][0..16]`.
 fn xorBlock(state: [16]u8, round_keys: anytype, round: usize) [16]u8 {
-    const K = @TypeOf(round_keys);
-    return std.mem.arrayGenerateCtx(u8, 16, XorCtx(K){ .state = state, .keys = round_keys, .round = round }, struct {
-        fn f(c: XorCtx(K), i: usize) u8 {
-            return c.state[i] ^ c.keys[16 * c.round + i];
-        }
-    }.f);
-}
-
-fn encryptRounds(round_keys: anytype, state: [16]u8, round: usize, rounds: usize) [16]u8 {
-    const sub = shiftRows(subBytes(state));
-    if (round >= rounds) return xorBlock(sub, round_keys, rounds);
-    const mixed = mixColumns(sub);
-    tail return encryptRounds(round_keys, xorBlock(mixed, round_keys, round), round + 1, rounds);
-}
-
-fn decryptRounds(round_keys: anytype, state: [16]u8, round: usize) [16]u8 {
-    const sub = invSubBytes(invShiftRows(state));
-    if (round == 0) return xorBlock(sub, round_keys, 0);
-    const keyed = xorBlock(sub, round_keys, round);
-    tail return decryptRounds(round_keys, invMixColumns(keyed), round - 1);
+    return for (state, 0..) |s, i| s ^ round_keys[16 * round + i];
 }
 
 fn subBytes(state: [16]u8) [16]u8 {
-    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
-        fn f(s: [16]u8, i: usize) u8 {
-            return sbox(s[i]);
-        }
-    }.f);
+    return for (state) |b| sbox(b);
 }
 
 fn invSubBytes(state: [16]u8) [16]u8 {
-    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
-        fn f(s: [16]u8, i: usize) u8 {
-            return invSbox(s[i]);
-        }
-    }.f);
+    return for (state) |b| invSbox(b);
 }
 
 fn shiftRows(state: [16]u8) [16]u8 {
-    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
-        fn f(s: [16]u8, i: usize) u8 {
-            const column = i / 4;
-            const row = i % 4;
-            return s[4 * ((column + row) % 4) + row];
-        }
-    }.f);
+    return for (0..16) |i| state[4 * ((i / 4 + i % 4) % 4) + i % 4];
 }
 
 fn invShiftRows(state: [16]u8) [16]u8 {
-    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
-        fn f(s: [16]u8, i: usize) u8 {
-            const column = i / 4;
-            const row = i % 4;
-            return s[4 * ((column + 4 - row) % 4) + row];
-        }
-    }.f);
+    return for (0..16) |i| state[4 * ((i / 4 + 4 - i % 4) % 4) + i % 4];
 }
 
 fn mixColumns(state: [16]u8) [16]u8 {
-    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
-        fn f(s: [16]u8, i: usize) u8 {
-            const base = 4 * (i / 4);
-            const row = i % 4;
-            // The row `row` of the circulant matrix (2 3 1 1).
-            return gmul(s[base + row], 2) ^ gmul(s[base + (row + 1) % 4], 3) ^ s[base + (row + 2) % 4] ^ s[base + (row + 3) % 4];
-        }
-    }.f);
+    return for (0..16) |i| blk: {
+        const base = 4 * (i / 4);
+        const row = i % 4;
+        // The row `row` of the circulant matrix (2 3 1 1).
+        break :blk gmul(state[base + row], 2) ^ gmul(state[base + (row + 1) % 4], 3) ^
+            state[base + (row + 2) % 4] ^ state[base + (row + 3) % 4];
+    };
 }
 
 fn invMixColumns(state: [16]u8) [16]u8 {
-    return std.mem.arrayGenerateCtx(u8, 16, state, struct {
-        fn f(s: [16]u8, i: usize) u8 {
-            const base = 4 * (i / 4);
-            const row = i % 4;
-            // The row `row` of the circulant matrix (14 11 13 9).
-            return gmul(s[base + row], 14) ^ gmul(s[base + (row + 1) % 4], 11) ^ gmul(s[base + (row + 2) % 4], 13) ^ gmul(s[base + (row + 3) % 4], 9);
-        }
-    }.f);
+    return for (0..16) |i| blk: {
+        const base = 4 * (i / 4);
+        const row = i % 4;
+        // The row `row` of the circulant matrix (14 11 13 9).
+        break :blk gmul(state[base + row], 14) ^ gmul(state[base + (row + 1) % 4], 11) ^
+            gmul(state[base + (row + 2) % 4], 13) ^ gmul(state[base + (row + 3) % 4], 9);
+    };
 }
 
 // ---- the field and the S-box ------------------------------------------------------------------------------
@@ -187,14 +143,17 @@ fn xtime(a: u8) u8 {
 }
 
 /// The product in GF(2^8) of x^8 + x^4 + x^3 + x + 1, without branches or lookups that depend on the operands.
-fn gmul(a: u8, b: u8) u8 {
-    return gmulStep(a, b, 0, 0);
-}
-
-fn gmulStep(a: u8, b: u8, acc: u8, i: u8) u8 {
-    if (i >= 8) return acc;
-    const mask: u8 = 0 -% (b & 1);
-    tail return gmulStep(xtime(a), b >> 1, acc ^ (a & mask), i + 1);
+fn gmul(a_in: u8, b_in: u8) u8 {
+    var a = a_in;
+    var b = b_in;
+    var acc: u8 = 0;
+    for (0..8) |_| {
+        const mask: u8 = 0 -% (b & 1);
+        acc ^= a & mask;
+        a = xtime(a);
+        b >>= 1;
+    }
+    return acc;
 }
 
 /// `x^254`, the inverse of `x` in the field (and 0 for 0).
@@ -223,57 +182,35 @@ fn invSbox(y: u8) u8 {
 
 const rcon = [10]u8{ 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36 };
 
-fn keyByte(key: anytype, i: usize) u8 {
-    return if (i < key.len) key[i] else 0;
-}
-
 /// The round keys of a key of `nk` words: `rounds + 1` blocks of 16 bytes.
 fn expandKey(comptime nk: usize, comptime rounds: usize, key: [4 * nk]u8) [16 * (rounds + 1)]u8 {
     const total = 16 * (rounds + 1);
-    const cell: struct { items: [total]u8 } = .{ .items = std.mem.arrayGenerateCtx(u8, total, key, keyByte) };
-    return unsafe blk: {
-        const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-        expandLoop(nk, total / 4, p, nk);
-        const whole: *raw [total]u8 = @ptrCast(p);
-        break :blk whole.*;
-    };
-}
-
-// Word `i` of the schedule from the word before it and the word `nk` before it.
-unsafe fn expandLoop(comptime nk: usize, comptime total_words: usize, p: [*]raw u8, i: usize) void {
-    if (i >= total_words) return;
-    const prev = [4]u8{ p[4 * i - 4], p[4 * i - 3], p[4 * i - 2], p[4 * i - 1] };
-    const temp = if (i % nk == 0)
-        [4]u8{ sbox(prev[1]) ^ rcon[i / nk - 1], sbox(prev[2]), sbox(prev[3]), sbox(prev[0]) }
-    else if (nk > 6 and i % nk == 4)
-        [4]u8{ sbox(prev[0]), sbox(prev[1]), sbox(prev[2]), sbox(prev[3]) }
-    else
-        prev;
-    p[4 * i] = p[4 * (i - nk)] ^ temp[0];
-    p[4 * i + 1] = p[4 * (i - nk) + 1] ^ temp[1];
-    p[4 * i + 2] = p[4 * (i - nk) + 2] ^ temp[2];
-    p[4 * i + 3] = p[4 * (i - nk) + 3] ^ temp[3];
-    tail return expandLoop(nk, total_words, p, i + 1);
-}
-
-fn byteAt(i: usize) u8 {
-    return @intCast(i);
+    var p: [total]u8 = .{ ..key, ..@splat(0) };
+    for (nk..total / 4) |i| {
+        const prev = [4]u8{ p[4 * i - 4], p[4 * i - 3], p[4 * i - 2], p[4 * i - 1] };
+        const temp = if (i % nk == 0)
+            [4]u8{ sbox(prev[1]) ^ rcon[i / nk - 1], sbox(prev[2]), sbox(prev[3]), sbox(prev[0]) }
+        else if (nk > 6 and i % nk == 4)
+            (for (prev) |b| sbox(b))
+        else
+            prev;
+        for (0..4) |j| {
+            p[4 * i + j] = p[4 * (i - nk) + j] ^ temp[j];
+        }
+    }
+    return p;
 }
 
 fn block(comptime hex: []u8) [16]u8 {
     return hexBytes(16, hex);
 }
 
-fn hexBytes(comptime n: usize, comptime hex: []u8) [n]u8 {
-    return std.mem.arrayGenerateCtx(u8, n, hex, struct {
-        fn f(h: []u8, i: usize) u8 {
-            return (digit(h[2 * i]) << 4) | digit(h[2 * i + 1]);
-        }
+fn hexDigit(c: u8) u8 {
+    return if (c <= '9') c - '0' else c - 'a' + 10;
+}
 
-        fn digit(c: u8) u8 {
-            return if (c <= '9') c - '0' else c - 'a' + 10;
-        }
-    }.f);
+fn hexBytes(comptime n: usize, comptime hex: []u8) [n]u8 {
+    return for (0..n) |i| (hexDigit(hex[2 * i]) << 4) | hexDigit(hex[2 * i + 1]);
 }
 
 test "encrypt" {
@@ -289,7 +226,7 @@ test "encrypt" {
 
     // Appendix C.1
     {
-        const key = std.mem.arrayGenerate(u8, 16, &byteAt);
+        const key: [16]u8 = for (0..16) |i| @intCast(i);
         const in = block("00112233445566778899aabbccddeeff");
         const ctx = Aes128.initEnc(key);
         try htest.assertEqual("69c4e0d86a7b0430d8cdb78070b4c55a", &ctx.encrypt(in));
@@ -355,20 +292,16 @@ test "expand 256-bit key" {
     try htest.assertEqual("fe4890d1e6188d0b046df344706c631e", enc.round_keys[224..240]);
 }
 
-fn sboxRoundTrip(x: u16) bool {
-    if (x >= 256) return true;
-    const b: u8 = @intCast(x);
-    if (invSbox(sbox(b)) != b) return false;
-    tail return sboxRoundTrip(x + 1);
-}
-
 test "the S-box" {
     try std.testing.expectEqual(@as(u8, 0x63), sbox(0x00));
     try std.testing.expectEqual(@as(u8, 0x7c), sbox(0x01));
     try std.testing.expectEqual(@as(u8, 0xed), sbox(0x53));
     try std.testing.expectEqual(@as(u8, 0x16), sbox(0xff));
     try std.testing.expectEqual(@as(u8, 0x52), invSbox(0x00));
-    try std.testing.expect(sboxRoundTrip(0));
+    for (0..256) |x| {
+        const b: u8 = @intCast(x);
+        try std.testing.expectEqual(b, invSbox(sbox(b)));
+    }
     // {57} x {83} = {c1} (FIPS 197 section 4.2)
     try std.testing.expectEqual(@as(u8, 0xc1), gmul(0x57, 0x83));
 }

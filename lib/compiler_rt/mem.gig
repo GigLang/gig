@@ -30,33 +30,27 @@ const have_rep = builtin.cpu.arch == .x86_64;
 // ---- unaligned loads and stores ----------------------------------------------------------------------------
 
 unsafe inline fn load16(p: [*]raw const u8) V16 {
-    const q: *raw align(1) const V16 = @ptrCast(p);
-    return q.*;
+    return @as(*raw align(1) const V16, @ptrCast(p)).*;
 }
 
 unsafe inline fn store16(p: [*]raw u8, v: V16) void {
-    const q: *raw align(1) V16 = @ptrCast(p);
-    q.* = v;
+    @as(*raw align(1) V16, @ptrCast(p)).* = v;
 }
 
 unsafe inline fn load8(p: [*]raw const u8) u64 {
-    const q: *raw align(1) const u64 = @ptrCast(p);
-    return q.*;
+    return @as(*raw align(1) const u64, @ptrCast(p)).*;
 }
 
 unsafe inline fn store8(p: [*]raw u8, v: u64) void {
-    const q: *raw align(1) u64 = @ptrCast(p);
-    q.* = v;
+    @as(*raw align(1) u64, @ptrCast(p)).* = v;
 }
 
 unsafe inline fn load4(p: [*]raw const u8) u32 {
-    const q: *raw align(1) const u32 = @ptrCast(p);
-    return q.*;
+    return @as(*raw align(1) const u32, @ptrCast(p)).*;
 }
 
 unsafe inline fn store4(p: [*]raw u8, v: u32) void {
-    const q: *raw align(1) u32 = @ptrCast(p);
-    q.* = v;
+    @as(*raw align(1) u32, @ptrCast(p)).* = v;
 }
 
 // ---- memcpy, memmove ---------------------------------------------------------------------------------------
@@ -157,8 +151,8 @@ unsafe fn copyForward(d: [*]raw u8, s: [*]raw const u8, len: usize) void {
     const last = len - 32;
     const t0 = load16(s + last);
     const t1 = load16(s + last + 16);
-    for (0..len / 32) |i| {
-        const off = i * 32;
+    var off: usize = 0;
+    while (off < last) : (off += 32) {
         const b0 = load16(s + off);
         const b1 = load16(s + off + 16);
         store16(d + off, b0);
@@ -178,9 +172,9 @@ unsafe fn copyBackward(d: [*]raw u8, s: [*]raw const u8, len: usize) void {
     // The first 32 bytes are read before anything is written, and stored last.
     const h0 = load16(s);
     const h1 = load16(s + 16);
-    const blocks = len / 32;
-    for (0..blocks) |i| {
-        const off = len - 32 * (i + 1);
+    var off = len;
+    while (off > 32) {
+        off -= 32;
         const b0 = load16(s + off);
         const b1 = load16(s + off + 16);
         store16(d + off, b0);
@@ -251,17 +245,18 @@ unsafe fn fill(d: [*]raw u8, b: u8, len: usize) void {
             : .{ .rdi = true, .rcx = true, .memory = true });
         return;
     }
-    for (0..len / 32) |i| {
-        const off = i * 32;
+    const last = len - 32;
+    var off: usize = 0;
+    while (off < last) : (off += 32) {
         store8(d + off, p);
         store8(d + off + 8, p);
         store8(d + off + 16, p);
         store8(d + off + 24, p);
     }
-    store8(d + (len - 32), p);
-    store8(d + (len - 24), p);
-    store8(d + (len - 16), p);
-    store8(d + (len - 8), p);
+    store8(d + last, p);
+    store8(d + last + 8, p);
+    store8(d + last + 16, p);
+    store8(d + last + 24, p);
 }
 
 // ---- memcmp, bcmp ------------------------------------------------------------------------------------------
@@ -270,33 +265,23 @@ unsafe fn fill(d: [*]raw u8, b: u8, len: usize) void {
 /// zero or positive), 0 when all are equal.
 fn memcmp(a: ?[*]raw const u8, b: ?[*]raw const u8, len: usize) callconv(.c) c_int {
     if (len == 0) return 0;
-    return unsafe blk: {
-        break :blk compare(a.?, b.?, len);
-    };
+    return unsafe(compare(a.?, b.?, len));
 }
 
 /// Whether `len` bytes are equal: 0 when they are, 1 when they are not.
 fn bcmp(a: ?[*]raw const u8, b: ?[*]raw const u8, len: usize) callconv(.c) c_int {
     if (len == 0) return 0;
-    return unsafe blk: {
-        break :blk if (compare(a.?, b.?, len) == 0) 0 else 1;
-    };
+    return unsafe(if (compare(a.?, b.?, len) == 0) 0 else 1);
 }
 
 unsafe fn compare(a: [*]raw const u8, b: [*]raw const u8, len: usize) c_int {
     @setRuntimeSafety(false);
-    // Eight bytes at a time until two words differ, then the bytes of that word.
-    const words = len / 8;
-    for (0..words) |w| {
-        const off = w * 8;
-        if (load8(a + off) != load8(b + off)) return compareBytes(a, b, off, off + 8);
+    // Eight bytes at a time until two words differ, then byte-by-byte from that offset.
+    var i: usize = 0;
+    while (i + 8 <= len) : (i += 8) {
+        if (load8(a + i) != load8(b + i)) break;
     }
-    return compareBytes(a, b, words * 8, len);
-}
-
-unsafe fn compareBytes(a: [*]raw const u8, b: [*]raw const u8, from: usize, to: usize) c_int {
-    @setRuntimeSafety(false);
-    for (from..to) |i| {
+    while (i < len) : (i += 1) {
         if (a[i] != b[i]) return @as(c_int, a[i]) - @as(c_int, b[i]);
     }
     return 0;

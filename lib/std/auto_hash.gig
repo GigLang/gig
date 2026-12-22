@@ -52,12 +52,19 @@ fn hashInto(comptime K: type, key: K, h: u64) u64 {
             if (key) |v| return hashInto(o.child, v, mix(h, 1));
             return mix(h, 0);
         },
-        .array => |arr| return hashSliceFrom(arr.child, &key, 0, mix(h, arr.len)),
+        .array => |arr| return for (acc = mix(h, arr.len); &key) |elem| hashInto(arr.child, elem, acc),
         .pointer => |p| {
-            if (p.size == .slice) return hashSliceFrom(p.child, key, 0, mix(h, key.len));
+            if (p.size == .slice) return for (acc = mix(h, key.len); key) |elem| hashInto(p.child, elem, acc);
             @compileError("auto_hash: pointer keys are not supported (" ++ @typeName(K) ++ ")");
         },
-        .@"struct" => |s| return hashFields(K, s.field_names, s.field_types, 0, key, h),
+        .@"struct" => |s| {
+            if (s.field_names.len == 0) return h;
+            var acc = h;
+            inline for (s.field_names, s.field_types) |name, F| {
+                acc = hashInto(F, @field(key, name), acc);
+            }
+            return acc;
+        },
         .@"union" => |u| {
             const Tag = u.tag_type orelse @compileError("auto_hash: untagged union keys are not supported");
             const tag: Tag = key;
@@ -68,17 +75,6 @@ fn hashInto(comptime K: type, key: K, h: u64) u64 {
         },
         else => @compileError("auto_hash: unsupported key type " ++ @typeName(K)),
     }
-}
-
-fn hashSliceFrom(comptime T: type, s: []T, i: usize, h: u64) u64 {
-    if (i >= s.len) return h;
-    tail return hashSliceFrom(T, s, i + 1, hashInto(T, s[i], h));
-}
-
-fn hashFields(comptime K: type, comptime names: anytype, comptime types: anytype, comptime i: usize, key: K, h: u64) u64 {
-    if (i >= names.len) return h;
-    const h2 = hashInto(types[i], @field(key, names[i]), h);
-    return hashFields(K, names, types, i + 1, key, h2);
 }
 
 /// Structural equality of two keys (the same shapes `hash` accepts).
@@ -92,12 +88,28 @@ pub fn eql(comptime K: type, a: K, b: K) bool {
             }
             return b == null;
         },
-        .array => |arr| return eqlSliceFrom(arr.child, &a, &b, 0),
-        .pointer => |p| {
-            if (p.size == .slice) return eqlSliceFrom(p.child, a, b, 0);
-            @compileError("auto_hash: pointer keys are not supported (" ++ @typeName(K) ++ ")");
+        .array => |arr| {
+            for (&a, &b) |x, y| {
+                if (!eql(arr.child, x, y)) return false;
+            }
+            return true;
         },
-        .@"struct" => |s| return eqlFields(K, s.field_names, s.field_types, 0, a, b),
+        .pointer => |p| {
+            if (p.size != .slice) {
+                @compileError("auto_hash: pointer keys are not supported (" ++ @typeName(K) ++ ")");
+            }
+            if (a.len != b.len) return false;
+            for (a, b) |x, y| {
+                if (!eql(p.child, x, y)) return false;
+            }
+            return true;
+        },
+        .@"struct" => |s| {
+            inline for (s.field_names, s.field_types) |name, F| {
+                if (!eql(F, @field(a, name), @field(b, name))) return false;
+            }
+            return true;
+        },
         .@"union" => |u| {
             const Tag = u.tag_type orelse @compileError("auto_hash: untagged union keys are not supported");
             const ta: Tag = a;
@@ -109,19 +121,6 @@ pub fn eql(comptime K: type, a: K, b: K) bool {
         },
         else => @compileError("auto_hash: unsupported key type " ++ @typeName(K)),
     }
-}
-
-fn eqlSliceFrom(comptime T: type, a: []T, b: []T, i: usize) bool {
-    if (a.len != b.len) return false;
-    if (i >= a.len) return true;
-    if (!eql(T, a[i], b[i])) return false;
-    tail return eqlSliceFrom(T, a, b, i + 1);
-}
-
-fn eqlFields(comptime K: type, comptime names: anytype, comptime types: anytype, comptime i: usize, a: K, b: K) bool {
-    if (i >= names.len) return true;
-    if (!eql(types[i], @field(a, names[i]), @field(b, names[i]))) return false;
-    return eqlFields(K, names, types, i + 1, a, b);
 }
 
 const Point = struct { x: i32, y: i32 };

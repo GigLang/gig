@@ -49,17 +49,15 @@ pub fn init(backing: mem.Allocator, buffer: unique mem.OwnedSlice(u8)) unique Fi
     if (buffer.owner_vtable != tag[0] or buffer.owner_ptr != tag[1]) {
         @panic("FixedBufferAllocator.init: buffer was not allocated by backing allocator");
     }
-    return unsafe blk: {
-        break :blk create(buffer.ptr, buffer.len, backing);
-    };
+    return unsafe(create(buffer.ptr, buffer.len, backing));
 }
 
 /// A buffer of `n` usable bytes allocated from `backing`.
 pub fn initCapacity(backing: mem.Allocator, n: usize) mem.Allocator.Error!unique FixedBufferAllocator {
-    return unsafe blk: {
+    unsafe {
         const bytes = try backing.vtable.allocBytes(backing.ptr, n + header_size, 16);
-        break :blk create(bytes, n + header_size, backing);
-    };
+        return create(bytes, n + header_size, backing);
+    }
 }
 
 /// A fixed buffer over memory that stays the caller's: `deinit` does not free it.
@@ -108,18 +106,13 @@ pub unsafe fn stateOwns(st: *raw State, ptr: [*]raw u8) bool {
 
 /// Gives an owned buffer back to the allocator it came from.
 pub fn deinit(self: unique FixedBufferAllocator) void {
-    unsafe {
-        const st = self.state;
-        if (st.owner) |o| o.vtable.freeBytes(o.ptr, st.buf, st.buf_len);
-    }
+    unsafe(destroyState(self.state));
 }
 
 /// The allocator interface: `alloc`/`free` carve from the buffer and fail with `error.OutOfMemory` when it is
 /// full. The handle must outlive every allocation made through it.
 pub fn allocator(self: &FixedBufferAllocator) region(self) mem.Allocator {
-    return unsafe blk: {
-        break :blk .{ .ptr = @ptrCast(self.state), .vtable = &vtable };
-    };
+    return unsafe(.{ .ptr = @ptrCast(self.state), .vtable = &vtable });
 }
 
 /// Forgets every allocation: the whole buffer is available again.
@@ -132,34 +125,27 @@ pub fn reset(self: unique FixedBufferAllocator) unique FixedBufferAllocator {
 
 /// Usable size of the buffer.
 pub fn capacity(self: &FixedBufferAllocator) usize {
-    return unsafe blk: {
-        break :blk self.state.len;
-    };
+    return unsafe(self.state.len);
 }
 
 /// Bytes taken so far, padding included.
 pub fn bytesUsed(self: &FixedBufferAllocator) usize {
-    return unsafe blk: {
-        break :blk self.state.end_index;
-    };
+    return unsafe(self.state.end_index);
 }
 
 /// Whether `slice` lies inside the buffer.
 pub fn ownsSlice(self: &FixedBufferAllocator, comptime T: type, slice: &mem.OwnedSlice(T)) bool {
-    return unsafe blk: {
+    unsafe {
         const st = self.state;
         const lo = @intFromPtr(st.base);
         const p = @intFromPtr(slice.ptr);
-        break :blk p >= lo and p + slice.len * @sizeOf(T) <= lo + st.len;
-    };
+        return p >= lo and p + slice.len * @sizeOf(T) <= lo + st.len;
+    }
 }
 
 /// Whether `slice` is the most recent allocation (the only one `free` can take back).
 pub fn isLastAllocation(self: &FixedBufferAllocator, comptime T: type, slice: &mem.OwnedSlice(T)) bool {
-    return unsafe blk: {
-        const st = self.state;
-        break :blk @intFromPtr(slice.ptr) + sizeBytes(slice.len * @sizeOf(T)) == @intFromPtr(st.base) + st.end_index;
-    };
+    return unsafe(@intFromPtr(slice.ptr) + sizeBytes(slice.len * @sizeOf(T)) == @intFromPtr(self.state.base) + self.state.end_index);
 }
 
 fn sizeBytes(n: usize) usize {
@@ -168,38 +154,34 @@ fn sizeBytes(n: usize) usize {
 
 /// The vtable entries (context: the state cell).
 pub unsafe fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
-    return unsafe blk: {
-        const st: *raw State = @ptrCast(@alignCast(ctx.?));
-        const addr = @intFromPtr(st.base) + st.end_index;
-        const aligned = (addr + alignment - 1) & ~(alignment - 1);
-        const start = st.end_index + (aligned - addr);
-        if (start > st.len or len > st.len - start) break :blk error.OutOfMemory;
-        st.end_index = start + len;
-        break :blk st.base + start;
-    };
+    const st: *raw State = @ptrCast(@alignCast(ctx.?));
+    const addr = @intFromPtr(st.base) + st.end_index;
+    const aligned = (addr + alignment - 1) & ~(alignment - 1);
+    const start = st.end_index + (aligned - addr);
+    if (start > st.len or len > st.len - start) return error.OutOfMemory;
+    st.end_index = start + len;
+    return st.base + start;
 }
 
 pub unsafe fn freeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
-    unsafe {
-        const st: *raw State = @ptrCast(@alignCast(ctx.?));
-        const lo = @intFromPtr(st.base);
-        const p = @intFromPtr(ptr);
-        if (p >= lo and p + len == lo + st.end_index) st.end_index = p - lo;
-    }
+    const st: *raw State = @ptrCast(@alignCast(ctx.?));
+    const lo = @intFromPtr(st.base);
+    const p = @intFromPtr(ptr);
+    if (p >= lo and p + len == lo + st.end_index) st.end_index = p - lo;
 }
 
 test "FixedBufferAllocator" {
     const fba = try init0(512);
     const a = fba.allocator();
     try std.testing.expectEqual(@as(usize, 512), fba.capacity());
-    const s = try a.alloc(u32, 4, 7);
-    const s2 = s.set(1, 5);
-    try std.testing.expectEqual(@as(u32, 5), s2.get(1));
-    try std.testing.expectEqual(@as(u32, 7), s2.get(3));
-    try std.testing.expect(fba.ownsSlice(u32, &s2));
-    try std.testing.expect(fba.isLastAllocation(u32, &s2));
+    var s = try a.alloc(u32, 4, 7);
+    s = s.set(1, 5);
+    try std.testing.expectEqual(@as(u32, 5), s.get(1));
+    try std.testing.expectEqual(@as(u32, 7), s.get(3));
+    try std.testing.expect(fba.ownsSlice(u32, &s));
+    try std.testing.expect(fba.isLastAllocation(u32, &s));
     try std.testing.expectEqual(@as(usize, 16), fba.bytesUsed());
-    a.free(u32, move s2);
+    a.free(u32, move s);
     try std.testing.expectEqual(@as(usize, 0), fba.bytesUsed());
 }
 

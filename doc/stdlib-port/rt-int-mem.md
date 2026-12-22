@@ -94,12 +94,12 @@ Minimal reproductions; build with `gig build-obj -target aarch64-linux file.gig`
 
 | Operation | Symptom | Instead |
 |---|---|---|
-| calling an `extern fn` (to test an exported symbol directly) | `calling an 'extern' function requires an 'unsafe' block` | `unsafe blk: { break :blk f(x); }` |
+| calling an `extern fn` (to test an exported symbol directly) | `calling an 'extern' function requires an 'unsafe' block` | `unsafe(f(x))` (`F8`) |
 | `@setRuntimeSafety(false)` in a safe function | `requires an 'unsafe' block or 'unsafe fn'` | put it in an `unsafe fn` (not in the exported `callconv(.c)` wrapper) |
 | `inline fn` containing `@ptrCast` | pointer cast requires `unsafe` | `unsafe inline fn` |
-| `unsafe asm (...)` as an expression | `expected block, found 'asm'` | `unsafe blk: { break :blk asm volatile (...); }` |
+| `unsafe` inline `asm` expression | `asm` requires `unsafe` | `unsafe(asm volatile (...))` (`F8`) |
 | `==` on arrays or structs | `operator == not allowed` | compare field by field or with a loop |
-| a `const` scratch struct initialised with a comptime value | `&s.field` points to read-only data | initialise from a run-time value (`len -% len`) |
+| stack out-buffer written through `*raw` | `const` aggregates may live in read-only data | declare a local `var` and pass `@ptrCast(&v)` (`U1`) |
 | signed `/` and `%` | `signed integers must use @divTrunc, ...` | `@divTrunc`, `@rem`, `@divFloor`, `@mod` |
 | `a + b` of two `u7` popcounts | overflow panic at 128 | widen first (`@as(i32, @popCount(x))`) |
 | compiler_rt is built in the mode of the program (Debug has overflow/bounds checks), and it is always built, also when no symbol is needed | a bug in it breaks every build, on aarch64 even `fn main() void {}` | verify with `gig build-obj -target aarch64-linux lib/compiler_rt.gig` and a test program per symbol |

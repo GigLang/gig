@@ -91,11 +91,8 @@ Each was met while porting; the first two are compiler bugs.
    ```
 
    `std.math.hypot` has no `inline` helpers for that reason.
-3. `x += 1`, `var`, `while` that mutates: absent by design. The loops of `fmod`, `log10_int`, `powi`, `gcd`,
-   `pow`, `series` (gamma), `longDivide`, `sqrt` and of `rem_pio2_large` are tail-recursive functions; the
-   large argument reduction keeps the C code's shape with a scratch struct updated through `*raw` (the
-   scratch rule of the guide: the struct is initialised from a run-time value, and results are read back
-   through the pointer).
+3. **Loops and local state (updated post-Proposal 2):** `fmod`, `log10_int`, `powi`, `gcd`, `lcm`, `pow`, `series`
+   (gamma), `sqrt`, `cbrt`, `rem_pio2_large`, `int.gig` Knuth Algorithm D, and `float/*.gig` now use function-local `var` / `comptime var`, compound assignments (`+=`, `-=`, `<<=`, `>>=`), and `while (cond) : (step)` loops directly instead of recursive `tail return` helpers and `Scratch` raw-pointer structs.
 4. A local constant may not shadow a declaration of the file (`const max`, `const min`, `const e`, `const
    sign_bit` all clash with `std.math` or module level names). Ports from Zig hit this often.
 5. `std.builtin.Signedness`, `std.mem.doNotOptimizeAway` and `c_longdouble` do not exist; the first became

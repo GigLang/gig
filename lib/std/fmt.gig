@@ -101,9 +101,9 @@ pub const Placeholder = struct {
 
     /// Parses the text between `{` and `}`.
     pub fn parse(comptime bytes: []u8) Placeholder {
-        const arg = parseSpecifier(bytes, 0);
-        const spec_end = until(bytes, arg.next, ':');
-        const specifier_arg = bytes[arg.next..spec_end];
+        const arg_val, const arg_next = parseSpecifier(bytes, 0);
+        const spec_end = until(bytes, arg_next, ':');
+        const specifier_arg = bytes[arg_next..spec_end];
         const after_colon = if (spec_end < bytes.len) spec_end + 1 else spec_end;
 
         // The fill byte, if present: it must be followed by an alignment specifier ('<', '^' or '>'); a
@@ -120,24 +120,24 @@ pub const Placeholder = struct {
         const zero_flag = !has_fill and !has_align and after_align < bytes.len and bytes[after_align] == '0';
         const fill: u8 = if (has_fill) bytes[after_colon] else if (zero_flag) '0' else default_fill_char;
 
-        const width = parseSpecifier(bytes, after_align);
+        const width_val, const width_next = parseSpecifier(bytes, after_align);
         // Skip the dot, if present.
-        if (width.next < bytes.len and bytes[width.next] != '.') {
-            @compileError("expected . or }, found '" ++ bytes[width.next..][0..1] ++ "'");
+        if (width_next < bytes.len and bytes[width_next] != '.') {
+            @compileError("expected . or }, found '" ++ bytes[width_next..][0..1] ++ "'");
         }
-        const precision_start = if (width.next < bytes.len) width.next + 1 else width.next;
-        const precision = parseSpecifier(bytes, precision_start);
-        if (precision.next < bytes.len) {
-            @compileError("extraneous trailing character '" ++ bytes[precision.next..][0..1] ++ "'");
+        const precision_start = if (width_next < bytes.len) width_next + 1 else width_next;
+        const prec_val, const prec_next = parseSpecifier(bytes, precision_start);
+        if (prec_next < bytes.len) {
+            @compileError("extraneous trailing character '" ++ bytes[prec_next..][0..1] ++ "'");
         }
 
         return .{
             .specifier_arg = specifier_arg,
             .fill = fill,
             .alignment = alignment,
-            .arg = arg.value,
-            .width = width.value,
-            .precision = precision.value,
+            .arg = arg_val,
+            .width = width_val,
+            .precision = prec_val,
         };
     }
 };
@@ -147,9 +147,6 @@ fn isAlign(c: u8) bool {
 }
 
 /// The index of the first `delimiter` at or after `i`, or `bytes.len`.
-///
-/// Loops, not recursion: comptime calls nest in the compiler (about 500 levels at most), and a format string
-/// can have a long stretch of literal text.
 fn until(bytes: []u8, i: usize, delimiter: u8) usize {
     if (i >= bytes.len) return bytes.len;
     for (bytes[i..], i..) |c, index| {
@@ -158,46 +155,28 @@ fn until(bytes: []u8, i: usize, delimiter: u8) usize {
     return bytes.len;
 }
 
-const ParsedSpecifier = struct {
-    value: Specifier,
-    next: usize,
-};
-
 /// `[name]`, a number or nothing, at `i`.
-fn parseSpecifier(bytes: []u8, i: usize) ParsedSpecifier {
+fn parseSpecifier(bytes: []u8, i: usize) (Specifier, usize) {
     if (i < bytes.len and bytes[i] == '[') {
         const close = until(bytes, i + 1, ']');
         if (close >= bytes.len) @compileError("Expected closing ]");
-        return .{ .value = .{ .named = bytes[i + 1 .. close] }, .next = close + 1 };
+        return .{ .{ .named = bytes[i + 1 .. close] }, close + 1 };
     }
-    const end = digitsEnd(bytes, i);
-    if (end == i) return .{ .value = .none, .next = i };
-    return .{ .value = .{ .number = digitsValue(bytes, i, end, 0) }, .next = end };
-}
-
-fn digitsEnd(bytes: []u8, i: usize) usize {
-    if (i >= bytes.len) return i;
-    for (bytes[i..], i..) |c, index| {
-        if (c < '0' or c > '9') return index;
+    var end = i;
+    var acc: usize = 0;
+    while (end < bytes.len and bytes[end] >= '0' and bytes[end] <= '9') : (end += 1) {
+        acc = acc * 10 + (bytes[end] - '0');
     }
-    return bytes.len;
-}
-
-fn digitsValue(bytes: []u8, i: usize, end: usize, acc: usize) usize {
-    if (i >= end) return acc;
-    tail return digitsValue(bytes, i + 1, end, acc * 10 + (bytes[i] - '0'));
+    if (end == i) return .{ .none, i };
+    return .{ .{ .number = acc }, end };
 }
 
 /// The index of the field called `name` in the tuple or struct type `T`.
 pub fn fieldIndex(comptime T: type, comptime name: []u8) ?usize {
-    const names = @typeInfo(T).@"struct".field_names;
-    return fieldIndexFrom(names, name, 0);
-}
-
-fn fieldIndexFrom(names: [][:0]u8, name: []u8, i: usize) ?usize {
-    if (i >= names.len) return null;
-    if (std.mem.eql(u8, names[i], name)) return i;
-    tail return fieldIndexFrom(names, name, i + 1);
+    for (@typeInfo(T).@"struct".field_names, 0..) |field_name, i| {
+        if (std.mem.eql(u8, field_name, name)) return i;
+    }
+    return null;
 }
 
 /// A piece of a format string: literal text or a placeholder together with the argument it takes.
@@ -295,13 +274,16 @@ fn nextBrace(fmt: []u8, i: usize) usize {
 
 /// The `k`-th piece of `fmt`, counting from 0.
 pub fn nthPiece(comptime Args: type, fmt: []u8, k: usize) Piece {
-    return nthPieceFrom(Args, fmt, k, 0, 0);
-}
-
-fn nthPieceFrom(comptime Args: type, fmt: []u8, k: usize, i: usize, auto: usize) Piece {
-    const p = pieceAt(Args, fmt, i, auto);
-    if (k == 0) return p;
-    tail return nthPieceFrom(Args, fmt, k - 1, p.next, p.next_auto);
+    var i: usize = 0;
+    var auto: usize = 0;
+    var rem = k;
+    while (true) {
+        const p = pieceAt(Args, fmt, i, auto);
+        if (rem == 0) return p;
+        rem -= 1;
+        i = p.next;
+        auto = p.next_auto;
+    }
 }
 
 /// How many pieces `fmt` has, and the bit mask of the arguments they use.
@@ -311,13 +293,18 @@ pub const Scan = struct {
 };
 
 pub fn scan(comptime Args: type, fmt: []u8) Scan {
-    return scanFrom(Args, fmt, 0, 0, 0, 0);
-}
-
-fn scanFrom(comptime Args: type, fmt: []u8, i: usize, auto: usize, pieces: usize, used: u32) Scan {
-    if (i >= fmt.len) return .{ .pieces = pieces, .used = used };
-    const p = pieceAt(Args, fmt, i, auto);
-    tail return scanFrom(Args, fmt, p.next, p.next_auto, pieces + 1, used | p.used);
+    var i: usize = 0;
+    var auto: usize = 0;
+    var pieces: usize = 0;
+    var used: u32 = 0;
+    while (i < fmt.len) {
+        const p = pieceAt(Args, fmt, i, auto);
+        i = p.next;
+        auto = p.next_auto;
+        pieces += 1;
+        used |= p.used;
+    }
+    return .{ .pieces = pieces, .used = used };
 }
 
 pub const BufPrintError = error{
@@ -327,12 +314,10 @@ pub const BufPrintError = error{
 
 /// Formats into an array of `N` bytes. Gig has no mutable output slices, so unlike Zig's `bufPrint(buf, ...)`
 /// the buffer is a result: the array and the number of bytes of it that are the text.
-pub fn bufPrint(comptime N: usize, comptime fmt: []u8, args: anytype) BufPrintError!struct { [N]u8, usize } {
+pub fn bufPrint(comptime N: usize, comptime fmt: []u8, args: anytype) BufPrintError!([N]u8, usize) {
     const fx = Writer.Fixed(N).init();
     const w = fx.writer();
-    unsafe {
-        w.print(fmt, args) catch return error.NoSpaceLeft;
-    }
+    unsafe(w.print(fmt, args)) catch return error.NoSpaceLeft;
     return .{ fx.buf, fx.end };
 }
 
@@ -340,9 +325,7 @@ pub fn bufPrint(comptime N: usize, comptime fmt: []u8, args: anytype) BufPrintEr
 pub fn count(comptime fmt: []u8, args: anytype) u64 {
     const d = Writer.Discarding.init();
     const w = d.writer();
-    unsafe {
-        w.print(fmt, args) catch unreachable;
-    }
+    unsafe(w.print(fmt, args)) catch unreachable;
     return d.count();
 }
 
@@ -351,9 +334,7 @@ pub fn count(comptime fmt: []u8, args: anytype) u64 {
 pub fn allocPrint(allocator: Allocator, comptime fmt: []u8, args: anytype) Allocator.Error!unique std.mem.OwnedSlice(u8) {
     const aw = try Writer.Allocating.init(allocator);
     const w = aw.writer();
-    unsafe {
-        w.print(fmt, args) catch return error.OutOfMemory;
-    }
+    unsafe(w.print(fmt, args)) catch return error.OutOfMemory;
     return aw.toOwnedSlice();
 }
 
@@ -435,7 +416,31 @@ fn parseIntWithSign(
     if (buf_start.len == 0) return error.InvalidCharacter;
     if (buf_start[0] == '_' or buf_start[buf_start.len - 1] == '_') return error.InvalidCharacter;
 
-    const accumulate = try accumulateDigits(Accumulate, Character, buf_start, 0, buf_base, 0, sign == .neg);
+    var accumulate: Accumulate = 0;
+    for (buf_start) |c| {
+        if (c == '_') continue;
+        if (c > 0xff) return error.InvalidCharacter;
+        const digit = try charToDigit(@intCast(c), buf_base);
+        if (accumulate != 0) {
+            const base_acc = castInt(Accumulate, buf_base) orelse return error.Overflow;
+            const scaled, const mul_ov = @mulWithOverflow(accumulate, base_acc);
+            if (mul_ov != 0) return error.Overflow;
+            const digit_value: Accumulate = castInt(Accumulate, digit) orelse return error.Overflow;
+            const next, const add_ov = if (sign == .neg)
+                @subWithOverflow(scaled, digit_value)
+            else
+                @addWithOverflow(scaled, digit_value);
+            if (add_ov != 0) return error.Overflow;
+            accumulate = next;
+        } else if (sign == .neg) {
+            // The first digit of a negative number.
+            // Consider parsing "-4" as an i3.
+            // This should work, but positive 4 overflows i3, so we can't cast the digit to T and subtract.
+            accumulate = castInt(Accumulate, -@as(i16, digit)) orelse return error.Overflow;
+        } else {
+            accumulate = castInt(Accumulate, digit) orelse return error.Overflow;
+        }
+    }
     if (Result == Accumulate) return accumulate;
     return castInt(Result, accumulate) orelse error.Overflow;
 }
@@ -443,39 +448,6 @@ fn parseIntWithSign(
 fn castInt(comptime T: type, value: anytype) ?T {
     if (value < std.math.minInt(T) or value > std.math.maxInt(T)) return null;
     return @intCast(value);
-}
-
-fn accumulateDigits(
-    comptime Accumulate: type,
-    comptime Character: type,
-    buf: []Character,
-    i: usize,
-    base: u8,
-    accumulate: Accumulate,
-    negative: bool,
-) ParseIntError!Accumulate {
-    if (i >= buf.len) return accumulate;
-    const c = buf[i];
-    if (c == '_') tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, accumulate, negative);
-    if (c > 0xff) return error.InvalidCharacter;
-    const digit = try charToDigit(@intCast(c), base);
-    if (accumulate != 0) {
-        const scaled = @mulWithOverflow(accumulate, castInt(Accumulate, base) orelse return error.Overflow);
-        if (scaled[1] != 0) return error.Overflow;
-        const digit_value: Accumulate = castInt(Accumulate, digit) orelse return error.Overflow;
-        const next = if (negative) @subWithOverflow(scaled[0], digit_value) else @addWithOverflow(scaled[0], digit_value);
-        if (next[1] != 0) return error.Overflow;
-        tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, next[0], negative);
-    }
-    if (negative) {
-        // The first digit of a negative number.
-        // Consider parsing "-4" as an i3.
-        // This should work, but positive 4 overflows i3, so we can't cast the digit to T and subtract.
-        const first: Accumulate = castInt(Accumulate, -@as(i16, digit)) orelse return error.Overflow;
-        tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, first, negative);
-    }
-    const first: Accumulate = castInt(Accumulate, digit) orelse return error.Overflow;
-    tail return accumulateDigits(Accumulate, Character, buf, i + 1, base, first, negative);
 }
 
 /// Parses the string `buf` as unsigned representation in the specified base
@@ -519,18 +491,19 @@ pub fn parseIntSizeSuffix(buf: []u8, digit_base: u8) ParseIntError!usize {
     };
     if (orders_of_magnitude == 0 and without_i.len != without_B.len) return error.InvalidCharacter;
     const without_suffix = if (orders_of_magnitude > 0) without_i[0 .. without_i.len - 1] else without_i;
-    const multiplier = try powUsize(magnitude_base, orders_of_magnitude, 1);
+    const multiplier = try powUsize(magnitude_base, orders_of_magnitude);
     const number = try parseInt(usize, without_suffix, digit_base);
-    const product = @mulWithOverflow(number, multiplier);
-    if (product[1] != 0) return error.Overflow;
-    return product[0];
+    const product, const ov = @mulWithOverflow(number, multiplier);
+    if (ov != 0) return error.Overflow;
+    return product;
 }
 
-fn powUsize(base: usize, exponent: usize, acc: usize) error{Overflow}!usize {
-    if (exponent == 0) return acc;
-    const next = @mulWithOverflow(acc, base);
-    if (next[1] != 0) return error.Overflow;
-    tail return powUsize(base, exponent - 1, next[0]);
+fn powUsize(base: usize, exponent: usize) error{Overflow}!usize {
+    return for (acc: usize = 1; 0..exponent) |_| blk: {
+        const next, const ov = @mulWithOverflow(acc, base);
+        if (ov != 0) return error.Overflow;
+        break :blk next;
+    };
 }
 
 /// Converts values in the range [0, 100) to a base 10 string.
@@ -540,7 +513,7 @@ pub fn digits2(value: u8) [2]u8 {
 
 /// Renders the integer `value` into an array of `N` bytes, which must be enough, and returns it with the
 /// number of bytes used. Zig's `printInt(buffer, ...)` writes into a slice and returns the end index.
-pub fn printInt(comptime N: usize, value: anytype, base: u8, case: Case, options: Options) struct { [N]u8, usize } {
+pub fn printInt(comptime N: usize, value: anytype, base: u8, case: Case, options: Options) ([N]u8, usize) {
     const fx = Writer.Fixed(N).init();
     const w = fx.writer();
     w.printInt(value, base, case, options) catch unreachable;
@@ -575,66 +548,43 @@ pub const hex_charset = "0123456789abcdef";
 /// Encodes a sequence of bytes as hexadecimal digits.
 /// Returns an array containing the encoded bytes.
 pub fn bytesToHex(input: anytype, case: Case) [input.len * 2]u8 {
-    if (input.len == 0) return [_]u8{};
+    if (input.len == 0) return .{};
     comptime std.debug.assert(@TypeOf(input[0]) == u8); // elements to encode must be unsigned bytes
-    const bytes: []u8 = switch (@typeInfo(@TypeOf(input))) {
-        .array => &input,
-        else => input,
+    return for (0..input.len * 2) |i| blk: {
+        const b = input[i / 2];
+        break :blk digitToChar(if (i % 2 == 0) b >> 4 else b & 15, case);
     };
-    return std.mem.arrayGenerateCtx(u8, input.len * 2, HexCtx{ .input = bytes, .case = case }, &hexAt);
-}
-
-const HexCtx = struct {
-    input: []u8,
-    case: Case,
-};
-
-fn hexAt(ctx: HexCtx, i: usize) u8 {
-    const b = ctx.input[i / 2];
-    return digitToChar(if (i % 2 == 0) b >> 4 else b & 15, ctx.case);
 }
 
 /// Decodes the sequence of bytes represented by the specified string of hexadecimal characters. Gig has no
 /// mutable output slices: the result is an array of `N` bytes (the capacity) and the number of them that
 /// were decoded.
-pub fn hexToBytes(comptime N: usize, input: []u8) (error{ InvalidLength, NoSpaceLeft, InvalidCharacter }!struct { [N]u8, usize }) {
+pub fn hexToBytes(comptime N: usize, input: []u8) error{ InvalidLength, NoSpaceLeft, InvalidCharacter }!([N]u8, usize) {
     // Expect 0 or n pairs of hexadecimal digits.
-    if (input.len & 1 != 0)
-        return error.InvalidLength;
-    if (N * 2 < input.len)
-        return error.NoSpaceLeft;
-    // Check the characters first, so that the generator below cannot fail.
-    try checkHex(input, 0);
-    return .{ std.mem.arrayGenerateCtx(u8, N, input, &byteAt), input.len / 2 };
-}
-
-fn checkHex(input: []u8, i: usize) error{InvalidCharacter}!void {
-    if (i >= input.len) return;
-    _ = try charToDigit(input[i], 16);
-    tail return checkHex(input, i + 1);
-}
-
-fn byteAt(input: []u8, i: usize) u8 {
-    if (i * 2 + 1 >= input.len) return 0;
-    const hi = charToDigit(input[i * 2], 16) catch unreachable;
-    const lo = charToDigit(input[i * 2 + 1], 16) catch unreachable;
-    return (hi << 4) | lo;
+    if (input.len & 1 != 0) return error.InvalidLength;
+    if (N * 2 < input.len) return error.NoSpaceLeft;
+    if (N == 0) return .{ .{}, 0 };
+    var out: [N]u8 = @splat(0);
+    const byte_len = input.len / 2;
+    for (0..byte_len) |i| {
+        const hi = try charToDigit(input[i * 2], 16);
+        const lo = try charToDigit(input[i * 2 + 1], 16);
+        out[i] = (hi << 4) | lo;
+    }
+    return .{ out, byte_len };
 }
 
 /// Converts an unsigned integer of any multiple of u8 to an array of lowercase
 /// hex bytes, little endian.
 pub fn hex(x: anytype) [@typeInfo(@TypeOf(x)).int.bits / 4]u8 {
-    comptime std.debug.assert(@typeInfo(@TypeOf(x)).int.signedness == .unsigned);
-    return std.mem.arrayGenerateCtx(u8, @typeInfo(@TypeOf(x)).int.bits / 4, x, hexOfInt(@TypeOf(x)));
-}
-
-fn hexOfInt(comptime T: type) fn (T, usize) u8 {
-    return struct {
-        fn at(x: T, i: usize) u8 {
-            const byte: u8 = @truncate(x >> @as(std.math.Log2Int(T), @intCast(8 * (i / 2))));
-            return hex_charset[if (i % 2 == 0) byte >> 4 else byte & 15];
-        }
-    }.at;
+    const T = @TypeOf(x);
+    const bits = @typeInfo(T).int.bits;
+    comptime std.debug.assert(@typeInfo(T).int.signedness == .unsigned);
+    if (bits == 0) return .{};
+    return for (0..bits / 4) |i| blk: {
+        const byte: u8 = @truncate(x >> @as(std.math.Log2Int(T), @intCast(8 * (i / 2))));
+        break :blk hex_charset[if (i % 2 == 0) byte >> 4 else byte & 15];
+    };
 }
 
 // ---- helpers for `{f}` ----------------------------------------------------------------------------------
@@ -1370,8 +1320,8 @@ test bytesToHex {
     const input = "input slice";
     const encoded = bytesToHex(input, .lower);
     try testing.expectEqualStrings("696e70757420736c696365", &encoded);
-    const decoded = try hexToBytes(input.len, &encoded);
-    try testing.expectEqualSlices(u8, input, decoded[0][0..decoded[1]]);
+    const dec_buf, const dec_len = try hexToBytes(input.len, &encoded);
+    try testing.expectEqualSlices(u8, input, dec_buf[0..dec_len]);
     const upper = bytesToHex("\xab\xcd", .upper);
     try testing.expectEqualStrings("ABCD", &upper);
     const empty = bytesToHex("", .lower);
@@ -1379,13 +1329,13 @@ test bytesToHex {
 }
 
 test hexToBytes {
-    const repeated: []u8 = "90909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090909090";
-    const decoded = try hexToBytes(64, repeated);
-    try expectFmt(repeated, "{X}", .{decoded[0][0..decoded[1]]});
-    const abcd = try hexToBytes(32, "ABCD");
-    try expectFmt("ABCD", "{X}", .{abcd[0][0..abcd[1]]});
-    const none = try hexToBytes(32, "");
-    try expectFmt("", "{X}", .{none[0][0..none[1]]});
+    const repeated: []u8 = "90" ** 64;
+    const dec_buf, const dec_len = try hexToBytes(64, repeated);
+    try expectFmt(repeated, "{X}", .{dec_buf[0..dec_len]});
+    const abcd_buf, const abcd_len = try hexToBytes(32, "ABCD");
+    try expectFmt("ABCD", "{X}", .{abcd_buf[0..abcd_len]});
+    const none_buf, const none_len = try hexToBytes(32, "");
+    try expectFmt("", "{X}", .{none_buf[0..none_len]});
     try testing.expectError(error.InvalidCharacter, hexToBytes(32, "012Z"));
     try testing.expectError(error.InvalidLength, hexToBytes(32, "AAA"));
     try testing.expectError(error.NoSpaceLeft, hexToBytes(1, "ABAB"));
@@ -1429,8 +1379,8 @@ test "slice hex and int size helpers" {
 }
 
 test "bufPrint, count and allocPrint" {
-    const printed = try bufPrint(32, "{d} + {d} = {d}", .{ 1, 2, 3 });
-    try testing.expectEqualStrings("1 + 2 = 3", printed[0][0..printed[1]]);
+    const buf, const len = try bufPrint(32, "{d} + {d} = {d}", .{ 1, 2, 3 });
+    try testing.expectEqualStrings("1 + 2 = 3", buf[0..len]);
     try testing.expectError(error.NoSpaceLeft, bufPrint(4, "{d} + {d} = {d}", .{ 1, 2, 3 }));
     try testing.expectEqual(@as(u64, 9), count("{d} + {d} = {d}", .{ 1, 2, 3 }));
     const text = try allocPrint(testing.allocator, "{s}-{s}", .{ "ab", "cd" });
@@ -1443,25 +1393,15 @@ const Point = struct { x: i32, y: i32 };
 test "references and raw pointers" {
     const p = Point{ .x = 1, .y = 2 };
     try expectFmt(".{ .x = 1, .y = 2 }", "{}", .{&p});
-    const s: [*:0]raw u8 = unsafe blk: {
-        break :blk @ptrCast(@constCast("c string"));
-    };
-    const s_str = unsafe blk: {
-        break :blk try allocPrint(testing.allocator, "{s}", .{s});
-    };
+    const s: [*:0]raw u8 = unsafe(@ptrCast(@constCast("c string")));
+    const s_str = try unsafe(allocPrint(testing.allocator, "{s}", .{s}));
     try testing.expectEqualStrings("c string", s_str.asSlice());
     testing.allocator.free(u8, move s_str);
-    const s_hex = unsafe blk: {
-        break :blk try allocPrint(testing.allocator, "{x}", .{s});
-    };
+    const s_hex = try unsafe(allocPrint(testing.allocator, "{x}", .{s}));
     try testing.expectEqualStrings("6320737472696e67", s_hex.asSlice());
     testing.allocator.free(u8, move s_hex);
-    const rp: *raw const Point = unsafe blk: {
-        break :blk @ptrCast(&p);
-    };
-    const text = unsafe blk: {
-        break :blk try allocPrint(testing.allocator, "{*}", .{rp});
-    };
+    const rp: *raw const Point = unsafe(@ptrCast(&p));
+    const text = try unsafe(allocPrint(testing.allocator, "{*}", .{rp}));
     try testing.expect(std.mem.startsWith(u8, text.asSlice(), "fmt.Point@"));
     testing.allocator.free(u8, move text);
 }
@@ -1497,9 +1437,7 @@ test "int.specifier: utf-8" {
 }
 
 test "a long literal and many placeholders" {
-    const ten = "0123456789";
-    const hundred = ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten ++ ten;
-    const literal = hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred ++ hundred;
+    const literal = "0123456789" ** 100;
     try expectFmt(literal ++ "!", literal ++ "{c}", .{'!'});
     try expectFmt("0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15", "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}", .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
 }
@@ -1547,10 +1485,10 @@ test "format methods" {
 
 test printInt {
     const x: i32 = -3;
-    const s = printInt(64, x, 10, .lower, .{});
-    try testing.expectEqualStrings("-3", s[0][0..s[1]]);
-    const t = printInt(16, @as(u16, 0xbeef), 16, .upper, .{ .width = 6, .fill = '0' });
-    try testing.expectEqualStrings("00BEEF", t[0][0..t[1]]);
+    const s_buf, const s_len = printInt(64, x, 10, .lower, .{});
+    try testing.expectEqualStrings("-3", s_buf[0..s_len]);
+    const t_buf, const t_len = printInt(16, @as(u16, 0xbeef), 16, .upper, .{ .width = 6, .fill = '0' });
+    try testing.expectEqualStrings("00BEEF", t_buf[0..t_len]);
 }
 
 test digits2 {
@@ -1587,9 +1525,7 @@ test "untagged unions print as .{ ... }" {
         float: f32,
         int: u32,
     };
-    const uu_inst: UU = unsafe blk: {
-        break :blk .{ .int = 456 };
-    };
+    const uu_inst: UU = unsafe(.{ .int = 456 });
     try expectFmt(".{ ... }", "{}", .{uu_inst});
     try expectFmt(".{ ... }", "{any}", .{uu_inst});
 }

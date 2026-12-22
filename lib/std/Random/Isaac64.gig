@@ -4,8 +4,6 @@
 //! https://doc.rust-lang.org/rand/src/rand/prng/isaac64.rs.html
 //!
 //! A `unique` value: `next` consumes it and returns the next state with the output. `seed` is `init`.
-//! The state is 4 KiB, so every step moves that much; the refill (every 256 outputs) and the seeding are
-//! `unsafe` cores that work on a scratch copy of the tables.
 
 const std = @import("../std.gig");
 const Random = @import("../Random.gig");
@@ -26,51 +24,44 @@ pub fn init(init_s: u64) unique Isaac64 {
     return seedWith(init_s, 1);
 }
 
-// A scratch buffer must start from a run-time value, otherwise the compiler keeps it as a constant and the
-// writes through the raw pointer are lost (see "Writing into memory" in doc/stdlib-porting.md).
-fn runtimeZero() u64 {
-    return 0;
-}
-
 const Refill = struct { r: [256]u64, m: [256]u64, a: u64, b: u64, c: u64 };
 
 // `self` after a refill of the result table: the new tables and registers.
 fn refilled(self: &Isaac64) Refill {
-    const cell: Refill = .{ .r = self.r, .m = self.m, .a = self.a, .b = self.b, .c = self.c };
-    return unsafe blk: {
-        const p: *raw Refill = @ptrCast(@constCast(&cell));
-        const midpoint = 256 / 2;
+    var st: Refill = .{ .r = self.r, .m = self.m, .a = self.a, .b = self.b, .c = self.c };
+    const midpoint = 256 / 2;
 
-        p.c = p.c +% 1;
-        p.b = p.b +% p.c;
+    st.c +%= 1;
+    st.b +%= st.c;
 
-        refillPass(p, 0, midpoint, 0);
-        refillPass(p, midpoint, 0, 0);
-        break :blk p.*;
-    };
+    inline for (.{ .{ 0, midpoint }, .{ midpoint, 0 } }) |halves| {
+        const m1 = halves[0];
+        const m2 = halves[1];
+        var i: usize = 0;
+        while (i < 128) : (i += 4) {
+            inline for (0..4) |offset| {
+                const mix = switch (offset) {
+                    0 => ~(st.a ^ (st.a << 21)),
+                    1 => st.a ^ (st.a >> 5),
+                    2 => st.a ^ (st.a << 12),
+                    else => st.a ^ (st.a >> 33),
+                };
+                const base = i + offset;
+                const x = st.m[base + m1];
+                st.a = mix +% st.m[base + m2];
+
+                const y = st.a +% st.b +% st.m[@as(usize, @intCast((x >> 3) % 256))];
+                st.m[base + m1] = y;
+
+                st.b = x +% st.m[@as(usize, @intCast((y >> 11) % 256))];
+                st.r[256 - 1 - base - m1] = st.b;
+            }
+        }
+    }
+    return st;
 }
 
-unsafe fn refillPass(p: *raw Refill, m1: usize, m2: usize, i: usize) void {
-    if (i >= 128) return;
-    step(p, ~(p.a ^ (p.a << 21)), i + 0, m1, m2);
-    step(p, p.a ^ (p.a >> 5), i + 1, m1, m2);
-    step(p, p.a ^ (p.a << 12), i + 2, m1, m2);
-    step(p, p.a ^ (p.a >> 33), i + 3, m1, m2);
-    tail return refillPass(p, m1, m2, i + 4);
-}
-
-unsafe fn step(p: *raw Refill, mix: u64, base: usize, m1: usize, m2: usize) void {
-    const x = p.m[base + m1];
-    p.a = mix +% p.m[base + m2];
-
-    const y = p.a +% p.b +% p.m[@as(usize, @intCast((x >> 3) % 256))];
-    p.m[base + m1] = y;
-
-    p.b = x +% p.m[@as(usize, @intCast((y >> 11) % 256))];
-    p.r[256 - 1 - base - m1] = p.b;
-}
-
-pub fn next(self: unique Isaac64) struct { unique Isaac64, u64 } {
+pub fn next(self: unique Isaac64) (unique Isaac64, u64) {
     if (self.i >= 256) {
         const cell = self.refilled();
         const value = cell.r[0];
@@ -78,81 +69,62 @@ pub fn next(self: unique Isaac64) struct { unique Isaac64, u64 } {
     }
 
     const value = self.r[self.i];
-    const i = self.i + 1;
-    return .{ with(move self, .{ .i = i }), value };
+    return .{ with(move self, .{ .i = self.i + 1 }), value };
 }
-
-const Seed = struct { m: [256]u64, a: [8]u64 };
 
 fn seedWith(init_s: u64, comptime rounds: usize) unique Isaac64 {
     // We ignore the multi-pass requirement since we don't currently expose full access to
     // seeding the self.m array completely.
-    const zero = runtimeZero();
-    const cell: Seed = .{
-        .m = @splat(zero),
-        // prescrambled golden ratio constants
-        .a = .{
-            zero +% 0x647c4677a2884b7c,
-            zero +% 0xb9f8b322c73ac862,
-            zero +% 0x8c0ea5053d4712a0,
-            zero +% 0xb29b2e824a595524,
-            zero +% 0x82f053db8355e0ce,
-            zero +% 0x48fe4a0fa5a09315,
-            zero +% 0xae985bf2cbfc89ed,
-            zero +% 0x98f5704f6c44c0ab,
-        },
+    var m: [256]u64 = .{ init_s, ..@splat(0) };
+    // prescrambled golden ratio constants
+    var a: [8]u64 = .{
+        0x647c4677a2884b7c,
+        0xb9f8b322c73ac862,
+        0x8c0ea5053d4712a0,
+        0xb29b2e824a595524,
+        0x82f053db8355e0ce,
+        0x48fe4a0fa5a09315,
+        0xae985bf2cbfc89ed,
+        0x98f5704f6c44c0ab,
     };
-    const m: [256]u64 = unsafe blk: {
-        const p: *raw Seed = @ptrCast(@constCast(&cell));
-        p.m[0] = init_s;
-        seedRounds(p, rounds);
-        break :blk p.m;
-    };
+    for (0..rounds) |_| {
+        var j: usize = 0;
+        while (j < 256) : (j += 8) {
+            inline for (0..8) |x1| {
+                a[x1] +%= m[j + x1];
+            }
+
+            a[0] -%= a[4];
+            a[5] ^= a[7] >> 9;
+            a[7] +%= a[0];
+            a[1] -%= a[5];
+            a[6] ^= a[0] << 9;
+            a[0] +%= a[1];
+            a[2] -%= a[6];
+            a[7] ^= a[1] >> 23;
+            a[1] +%= a[2];
+            a[3] -%= a[7];
+            a[0] ^= a[2] << 15;
+            a[2] +%= a[3];
+            a[4] -%= a[0];
+            a[1] ^= a[3] >> 14;
+            a[3] +%= a[4];
+            a[5] -%= a[1];
+            a[2] ^= a[4] << 20;
+            a[4] +%= a[5];
+            a[6] -%= a[2];
+            a[3] ^= a[5] >> 17;
+            a[5] +%= a[6];
+            a[7] -%= a[3];
+            a[4] ^= a[6] << 14;
+            a[6] +%= a[7];
+
+            inline for (0..8) |x2| {
+                m[j + x2] = a[x2];
+            }
+        }
+    }
     return .{ .r = @splat(0), .m = m, .a = 0, .b = 0, .c = 0, .i = 256 }; // trigger refill on first value
-}
-
-unsafe fn seedRounds(p: *raw Seed, rounds: usize) void {
-    if (rounds == 0) return;
-    seedBlock(p, 0);
-    tail return seedRounds(p, rounds - 1);
-}
-
-unsafe fn seedBlock(p: *raw Seed, j: usize) void {
-    if (j >= 256) return;
-    const a: [*]raw u64 = @ptrCast(&p.a);
-    inline for (0..8) |x1| {
-        a[x1] = a[x1] +% p.m[j + x1];
-    }
-
-    a[0] = a[0] -% a[4];
-    a[5] = a[5] ^ (a[7] >> 9);
-    a[7] = a[7] +% a[0];
-    a[1] = a[1] -% a[5];
-    a[6] = a[6] ^ (a[0] << 9);
-    a[0] = a[0] +% a[1];
-    a[2] = a[2] -% a[6];
-    a[7] = a[7] ^ (a[1] >> 23);
-    a[1] = a[1] +% a[2];
-    a[3] = a[3] -% a[7];
-    a[0] = a[0] ^ (a[2] << 15);
-    a[2] = a[2] +% a[3];
-    a[4] = a[4] -% a[0];
-    a[1] = a[1] ^ (a[3] >> 14);
-    a[3] = a[3] +% a[4];
-    a[5] = a[5] -% a[1];
-    a[2] = a[2] ^ (a[4] << 20);
-    a[4] = a[4] +% a[5];
-    a[6] = a[6] -% a[2];
-    a[3] = a[3] ^ (a[5] >> 17);
-    a[5] = a[5] +% a[6];
-    a[7] = a[7] -% a[3];
-    a[4] = a[4] ^ (a[6] << 14);
-    a[6] = a[6] +% a[7];
-
-    inline for (0..8) |x2| {
-        p.m[j + x2] = a[x2];
-    }
-    tail return seedBlock(p, j + 8);
 }
 
 /// Fills `n` bytes from the engine; see `std.Random.fill`.

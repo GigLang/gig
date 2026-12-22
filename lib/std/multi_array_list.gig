@@ -19,15 +19,10 @@
 const mem = @import("mem.gig");
 const std = @import("std.gig");
 
-fn iota(comptime n: usize) [n]u16 {
-    if (n == 0) return .{};
-    return iota(n - 1) ++ [1]u16{@intCast(n - 1)};
-}
-
 /// An enum with one member per field of the struct `T` (Zig's `std.meta.FieldEnum`).
 pub fn FieldEnum(comptime T: type) type {
     const names = @typeInfo(T).@"struct".field_names;
-    const values = iota(names.len);
+    const values: [names.len]u16 = for (0..names.len) |i| @intCast(i);
     return @Enum(u16, .exhaustive, names, &values);
 }
 
@@ -70,9 +65,11 @@ pub fn MultiArrayList(comptime T: type) type {
 
         /// Where the array of field `i` starts, for a capacity of `cap` elements.
         fn offsetOf(comptime i: usize, cap: usize) usize {
-            if (i == 0) return head;
-            const prev_end = offsetOf(i - 1, cap) + cap * @sizeOf(types[i - 1]);
-            return alignUp(prev_end, @alignOf(types[i]));
+            var off = head;
+            inline for (0..i) |k| {
+                off = alignUp(off + cap * @sizeOf(types[k]), @alignOf(types[k + 1]));
+            }
+            return off;
         }
 
         fn totalBytes(cap: usize) usize {
@@ -87,9 +84,7 @@ pub fn MultiArrayList(comptime T: type) type {
         // ---- lifecycle ------------------------------------------------------------------------------
 
         pub fn init(allocator: mem.Allocator) unique Self {
-            return unsafe blk: {
-                break :blk .{ .alloc = allocator, .bytes = null, .len = 0, .capacity = 0, ._marker = .{} };
-            };
+            return unsafe(.{ .alloc = allocator, .bytes = null, .len = 0, .capacity = 0, ._marker = .{} });
         }
 
         /// A list with room for `n` elements.
@@ -109,11 +104,11 @@ pub fn MultiArrayList(comptime T: type) type {
         }
 
         unsafe fn dropRange(base: [*]raw u8, cap: usize, from: usize, end_idx: usize) void {
-            if (end_idx <= from) return;
-            const idx = end_idx - 1;
-            const elem = compose(base, cap, idx);
-            std.meta.dropValue(T, move elem);
-            tail return dropRange(base, cap, from, idx);
+            var idx = end_idx;
+            while (idx > from) {
+                idx -= 1;
+                std.meta.dropValue(T, compose(base, cap, idx));
+            }
         }
 
         // ---- reading --------------------------------------------------------------------------------
@@ -121,11 +116,11 @@ pub fn MultiArrayList(comptime T: type) type {
         /// The array of the field `field`, `len` elements long (valid until the list changes).
         pub fn items(self: &Self, comptime field: Field) []FieldType(field) {
             const F = FieldType(field);
-            return unsafe blk: {
-                const base = self.bytes orelse break :blk &.{};
+            unsafe {
+                const base = self.bytes orelse return &.{};
                 const p: [*]raw const F = fieldPtr(base, @backingInt(field), self.capacity);
-                break :blk p[0..self.len];
-            };
+                return p[0..self.len];
+            }
         }
 
         /// The element at `index`, assembled from the field arrays.
@@ -136,9 +131,7 @@ pub fn MultiArrayList(comptime T: type) type {
                 }
             }
             if (index >= self.len) @panic("MultiArrayList.get: index out of bounds");
-            return unsafe blk: {
-                break :blk compose(self.bytes.?, self.capacity, index);
-            };
+            return unsafe(compose(self.bytes.?, self.capacity, index));
         }
 
         /// Builds a `T` from element `index` of every field array using the scratch cell at `base`.
@@ -160,25 +153,23 @@ pub fn MultiArrayList(comptime T: type) type {
         pub fn setField(self: unique Self, comptime field: Field, index: usize, value: FieldType(field)) unique Self {
             const F = FieldType(field);
             if (index >= self.len) @panic("MultiArrayList.setField: index out of bounds");
-            const old = unsafe blk: {
+            unsafe {
                 const p = fieldPtr(self.bytes.?, @backingInt(field), self.capacity);
                 const prev_val = move p[index];
                 p[index] = value;
-                break :blk move prev_val;
-            };
-            std.meta.dropValue(F, move old);
+                std.meta.dropValue(F, move prev_val);
+            }
             return move self;
         }
 
         /// Overwrites the element at `index`.
         pub fn set(self: unique Self, index: usize, elem: T) unique Self {
             if (index >= self.len) @panic("MultiArrayList.set: index out of bounds");
-            const old = unsafe blk: {
+            unsafe {
                 const prev_elem = compose(self.bytes.?, self.capacity, index);
                 store(self.bytes.?, self.capacity, index, elem);
-                break :blk move prev_elem;
-            };
-            std.meta.dropValue(T, move old);
+                std.meta.dropValue(T, move prev_elem);
+            }
             return move self;
         }
 
@@ -205,19 +196,18 @@ pub fn MultiArrayList(comptime T: type) type {
             const new_bytes = try self.alloc.vtable.allocBytes(self.alloc.ptr, totalBytes(new_capacity), @alignOf(T));
             if (self.bytes) |old| {
                 inline for (0..nfields) |i| {
-                    const src = fieldPtr(old, i, self.capacity);
                     const dst = fieldPtr(new_bytes, i, new_capacity);
-                    moveFieldRange(types[i], dst, src, 0, self.len);
+                    moveFieldRange(i, dst, old, self.capacity, 0, self.len);
                 }
                 self.alloc.vtable.freeBytes(self.alloc.ptr, old, totalBytes(self.capacity));
             }
             return new_bytes;
         }
 
-        unsafe fn moveFieldRange(comptime F: type, dst: [*]raw F, src: [*]raw F, idx: usize, n: usize) void {
-            if (idx >= n) return;
-            dst[idx] = move src[idx];
-            tail return moveFieldRange(F, dst, src, idx + 1, n);
+        unsafe fn moveFieldRange(comptime i: usize, dst: FieldPtr(i), old_base: [*]raw u8, old_cap: usize, j: usize, len: usize) void {
+            if (j >= len) return;
+            dst[j] = move fieldPtr(old_base, i, old_cap)[j];
+            tail return moveFieldRange(i, dst, old_base, old_cap, j + 1, len);
         }
 
         /// Moves the elements into an allocation for exactly `new_capacity` elements (at least `len`).
@@ -225,15 +215,15 @@ pub fn MultiArrayList(comptime T: type) type {
             if (new_capacity < self.len) @panic("MultiArrayList.setCapacity: smaller than the length");
             if (new_capacity == self.capacity) return move self;
             if (new_capacity == 0) {
-                return unsafe blk: {
+                unsafe {
                     if (self.bytes) |b| self.alloc.vtable.freeBytes(self.alloc.ptr, b, totalBytes(self.capacity));
-                    break :blk with(move self, .{ .bytes = null, .capacity = 0 });
-                };
+                    return with(move self, .{ .bytes = null, .capacity = 0 });
+                }
             }
-            return unsafe blk: {
+            unsafe {
                 const fresh = try relocate(&self, new_capacity);
-                break :blk with(move self, .{ .bytes = fresh, .capacity = new_capacity });
-            };
+                return with(move self, .{ .bytes = fresh, .capacity = new_capacity });
+            }
         }
 
         /// Room for `new_capacity` elements in total (grows by about 1.5x).
@@ -243,8 +233,9 @@ pub fn MultiArrayList(comptime T: type) type {
         }
 
         fn growCapacity(current: usize, minimum: usize) usize {
-            if (current >= minimum) return current;
-            tail return growCapacity(current + current / 2 + 8, minimum);
+            var cap = current;
+            while (cap < minimum) cap += cap / 2 + 8;
+            return cap;
         }
 
         pub fn ensureUnusedCapacity(self: unique Self, additional_count: usize) Error!unique Self {
@@ -257,24 +248,23 @@ pub fn MultiArrayList(comptime T: type) type {
             if (new_len >= cut.capacity) return cut;
             if (new_len == 0) return cut.setCapacity(0) catch unreachable;
             // shrinking needs a smaller block; if there is no memory for it, keep the bigger one
-            return unsafe blk: {
-                const smaller: ?[*]raw u8 = relocate(&cut, new_len) catch null;
-                const b = smaller orelse break :blk move cut;
-                break :blk with(move cut, .{ .bytes = b, .capacity = new_len });
-            };
+            unsafe {
+                const b = relocate(&cut, new_len) catch return move cut;
+                return with(move cut, .{ .bytes = b, .capacity = new_len });
+            }
         }
 
         /// Drops the elements after the first `new_len`.
         pub fn shrinkRetainingCapacity(self: unique Self, new_len: usize) unique Self {
             if (new_len > self.len) @panic("MultiArrayList.shrinkRetainingCapacity: new length is larger");
-            return unsafe blk: {
+            unsafe {
                 if (self.bytes) |b| {
                     if (comptime std.meta.needsDrop(T)) {
                         dropRange(b, self.capacity, new_len, self.len);
                     }
                 }
-                break :blk with(move self, .{ .len = new_len });
-            };
+                return with(move self, .{ .len = new_len });
+            }
         }
 
         pub fn clearRetainingCapacity(self: unique Self) unique Self {
@@ -296,11 +286,10 @@ pub fn MultiArrayList(comptime T: type) type {
         /// Appends `elem`; there must be room (panics otherwise).
         pub fn appendAssumeCapacity(self: unique Self, elem: T) unique Self {
             if (self.len >= self.capacity) @panic("MultiArrayList.appendAssumeCapacity: no capacity");
-            const n = self.len + 1;
-            return unsafe blk: {
+            unsafe {
                 store(self.bytes.?, self.capacity, self.len, elem);
-                break :blk with(move self, .{ .len = n });
-            };
+                return with(move self, .{ .len = self.len + 1 });
+            }
         }
 
         /// Appends `elem`, failing with `error.OutOfMemory` instead of growing.
@@ -313,61 +302,59 @@ pub fn MultiArrayList(comptime T: type) type {
         pub fn insert(self: unique Self, index: usize, elem: T) Error!unique Self {
             if (index > self.len) @panic("MultiArrayList.insert: index out of bounds");
             const room = try self.ensureUnusedCapacity(1);
-            const n = room.len + 1;
-            return unsafe blk: {
+            unsafe {
                 const base = room.bytes.?;
                 inline for (0..nfields) |i| {
                     const p = fieldPtr(base, i, room.capacity);
-                    for (0..room.len - index) |k| {
-                        const j = room.len - 1 - k;
+                    var j = room.len;
+                    while (j > index) {
+                        j -= 1;
                         p[j + 1] = p[j];
                     }
                 }
                 store(base, room.capacity, index, elem);
-                break :blk with(move room, .{ .len = n });
-            };
+                return with(move room, .{ .len = room.len + 1 });
+            }
         }
 
         /// Removes and returns the last element, or `null` if the list is empty.
-        pub fn pop(self: unique Self) struct { unique Self, ?T } {
+        pub fn pop(self: unique Self) (unique Self, ?T) {
             if (self.len == 0) return .{ move self, null };
             const n = self.len - 1;
-            return unsafe blk: {
+            unsafe {
                 const last = compose(self.bytes.?, self.capacity, n);
-                break :blk .{ with(move self, .{ .len = n }), last };
-            };
+                return .{ with(move self, .{ .len = n }), last };
+            }
         }
 
         /// Removes the element at `index` by moving the last element into its place, and returns it.
-        pub fn swapRemove(self: unique Self, index: usize) struct { unique Self, T } {
+        pub fn swapRemove(self: unique Self, index: usize) (unique Self, T) {
             if (index >= self.len) @panic("MultiArrayList.swapRemove: index out of bounds");
             const n = self.len - 1;
-            return unsafe blk: {
+            unsafe {
                 const base = self.bytes.?;
                 const removed = compose(base, self.capacity, index);
                 inline for (0..nfields) |i| {
                     const p = fieldPtr(base, i, self.capacity);
                     p[index] = p[n];
                 }
-                break :blk .{ with(move self, .{ .len = n }), removed };
-            };
+                return .{ with(move self, .{ .len = n }), removed };
+            }
         }
 
         /// Removes the element at `index`, keeping the order of the others, and returns it.
-        pub fn orderedRemove(self: unique Self, index: usize) struct { unique Self, T } {
+        pub fn orderedRemove(self: unique Self, index: usize) (unique Self, T) {
             if (index >= self.len) @panic("MultiArrayList.orderedRemove: index out of bounds");
             const n = self.len - 1;
-            return unsafe blk: {
+            unsafe {
                 const base = self.bytes.?;
                 const removed = compose(base, self.capacity, index);
                 inline for (0..nfields) |i| {
                     const p = fieldPtr(base, i, self.capacity);
-                    for (0..self.len - index - 1) |k| {
-                        p[index + k] = p[index + k + 1];
-                    }
+                    for (index..n) |j| p[j] = p[j + 1];
                 }
-                break :blk .{ with(move self, .{ .len = n }), removed };
-            };
+                return .{ with(move self, .{ .len = n }), removed };
+            }
         }
 
         // ---- copying, views, sorting ----------------------------------------------------------------
@@ -380,17 +367,15 @@ pub fn MultiArrayList(comptime T: type) type {
                 }
             }
             if (self.len == 0) return init(self.alloc);
-            return unsafe blk: {
+            unsafe {
                 const bytes = try self.alloc.vtable.allocBytes(self.alloc.ptr, totalBytes(self.len), @alignOf(T));
                 inline for (0..nfields) |i| {
                     const src = fieldPtr(self.bytes.?, i, self.capacity);
                     const dst = fieldPtr(bytes, i, self.len);
-                    for (0..self.len) |j| {
-                        dst[j] = src[j];
-                    }
+                    for (0..self.len) |j| dst[j] = src[j];
                 }
-                break :blk .{ .alloc = self.alloc, .bytes = bytes, .len = self.len, .capacity = self.len, ._marker = .{} };
-            };
+                return .{ .alloc = self.alloc, .bytes = bytes, .len = self.len, .capacity = self.len, ._marker = .{} };
+            }
         }
 
         /// A read-only view of the field arrays borrowed from the list.
@@ -402,37 +387,30 @@ pub fn MultiArrayList(comptime T: type) type {
 
             pub fn items(self: &Slice, comptime field: Field) region(self) []FieldType(field) {
                 const F = FieldType(field);
-                return unsafe blk: {
-                    const base = self.bytes orelse break :blk &.{};
+                unsafe {
+                    const base = self.bytes orelse return &.{};
                     const p: [*]raw const F = fieldPtr(base, @backingInt(field), self.capacity);
-                    break :blk p[0..self.len];
-                };
+                    return p[0..self.len];
+                }
             }
         };
 
         pub fn slice(self: &Self) region(self) Slice {
-            return unsafe blk: {
-                break :blk .{ .bytes = self.bytes, .len = self.len, .capacity = self.capacity, ._owner = .{} };
-            };
+            return unsafe(.{ .bytes = self.bytes, .len = self.len, .capacity = self.capacity, ._owner = .{} });
         }
 
         /// Sorts the elements with `ctx.lessThan(&list, a_index, b_index)`, comparing the elements as they
         /// are stored (stable insertion sort).
         pub fn sort(self: unique Self, ctx: anytype) unique Self {
-            return sortFrom(move self, ctx, 1);
-        }
-
-        fn sortFrom(self: unique Self, ctx: anytype, i: usize) unique Self {
-            if (i >= self.len) return self;
-            const moved = bubbleDown(move self, ctx, i);
-            tail return sortFrom(move moved, ctx, i + 1);
-        }
-
-        fn bubbleDown(self: unique Self, ctx: anytype, j: usize) unique Self {
-            if (j == 0) return self;
-            if (!ctx.lessThan(&self, j, j - 1)) return self;
-            const swapped = self.swap(j, j - 1);
-            tail return bubbleDown(move swapped, ctx, j - 1);
+            var list = move self;
+            var i: usize = 1;
+            while (i < list.len) : (i += 1) {
+                var j = i;
+                while (j > 0 and ctx.lessThan(&list, j, j - 1)) : (j -= 1) {
+                    list = list.swap(j, j - 1);
+                }
+            }
+            return list;
         }
     };
 }
@@ -445,150 +423,152 @@ const Foo = struct {
 
 const FooList = MultiArrayList(Foo);
 
-fn appendRange(list: unique FooList, i: usize, n: usize) !unique FooList {
-    if (i >= n) return list;
-    const next = try list.append(.{ .a = @intCast(4 + i), .b = "whatever", .c = @intCast('d' + i) });
-    tail return appendRange(move next, i + 1, n);
+fn appendRange(list: unique FooList, n: usize) !unique FooList {
+    var l = move list;
+    for (0..n) |i| {
+        l = try l.append(.{ .a = @intCast(4 + i), .b = "whatever", .c = @intCast('d' + i) });
+    }
+    return l;
 }
 
 test "MultiArrayList: basic usage" {
-    const l0 = FooList.init(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 0), l0.items(.a).len);
+    var list = FooList.init(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), list.items(.a).len);
 
-    const l1 = try l0.ensureTotalCapacity(2);
-    const l2 = l1.appendAssumeCapacity(.{ .a = 1, .b = "foobar", .c = 'a' });
-    const l3 = try l2.appendBounded(.{ .a = 2, .b = "zigzag", .c = 'b' });
+    list = try list.ensureTotalCapacity(2);
+    list = list.appendAssumeCapacity(.{ .a = 1, .b = "foobar", .c = 'a' });
+    list = try list.appendBounded(.{ .a = 2, .b = "zigzag", .c = 'b' });
 
-    try std.testing.expectEqualSlices(u32, l3.items(.a), &[_]u32{ 1, 2 });
-    try std.testing.expectEqualSlices(u8, l3.items(.c), &[_]u8{ 'a', 'b' });
-    try std.testing.expectEqual(@as(usize, 2), l3.items(.b).len);
-    try std.testing.expectEqualStrings("foobar", l3.items(.b)[0]);
-    try std.testing.expectEqualStrings("zigzag", l3.items(.b)[1]);
-    l3.deinit();
+    try std.testing.expectEqualSlices(u32, list.items(.a), &[_]u32{ 1, 2 });
+    try std.testing.expectEqualSlices(u8, list.items(.c), &[_]u8{ 'a', 'b' });
+    try std.testing.expectEqual(@as(usize, 2), list.items(.b).len);
+    try std.testing.expectEqualStrings("foobar", list.items(.b)[0]);
+    try std.testing.expectEqualStrings("zigzag", list.items(.b)[1]);
+    list.deinit();
 }
 
 test "MultiArrayList: growth, shrink, swap, pop" {
-    const l0 = try FooList.init(std.testing.allocator).append(.{ .a = 1, .b = "foobar", .c = 'a' });
-    const l1 = try l0.append(.{ .a = 2, .b = "zigzag", .c = 'b' });
-    const l2 = try l1.append(.{ .a = 3, .b = "fizzbuzz", .c = 'c' });
+    var list = try FooList.init(std.testing.allocator).append(.{ .a = 1, .b = "foobar", .c = 'a' });
+    list = try list.append(.{ .a = 2, .b = "zigzag", .c = 'b' });
+    list = try list.append(.{ .a = 3, .b = "fizzbuzz", .c = 'c' });
     // Add 6 more things to force a capacity increase.
-    const l3 = try appendRange(move l2, 0, 6);
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, l3.items(.a));
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i' }, l3.items(.c));
+    list = try appendRange(move list, 6);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }, list.items(.a));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i' }, list.items(.c));
 
-    const l4 = l3.shrinkAndFree(3);
-    try std.testing.expectEqualSlices(u32, l4.items(.a), &[_]u32{ 1, 2, 3 });
-    try std.testing.expectEqualSlices(u8, l4.items(.c), &[_]u8{ 'a', 'b', 'c' });
-    try std.testing.expectEqual(@as(usize, 3), l4.capacity);
+    list = list.shrinkAndFree(3);
+    try std.testing.expectEqualSlices(u32, list.items(.a), &[_]u32{ 1, 2, 3 });
+    try std.testing.expectEqualSlices(u8, list.items(.c), &[_]u8{ 'a', 'b', 'c' });
+    try std.testing.expectEqual(@as(usize, 3), list.capacity);
 
-    const l5 = l4.swap(0, 2);
-    try std.testing.expectEqualSlices(u32, l5.items(.a), &[_]u32{ 3, 2, 1 });
-    try std.testing.expectEqualSlices(u8, l5.items(.c), &[_]u8{ 'c', 'b', 'a' });
-    const l6 = l5.swap(2, 1);
-    try std.testing.expectEqualSlices(u32, l6.items(.a), &[_]u32{ 3, 1, 2 });
-    const l7 = l6.swap(2, 0);
-    try std.testing.expectEqualSlices(u32, l7.items(.a), &[_]u32{ 2, 1, 3 });
-    const l8 = l7.swap(0, 1);
-    try std.testing.expectEqualSlices(u32, l8.items(.a), &[_]u32{ 1, 2, 3 });
-    try std.testing.expectEqualSlices(u8, l8.items(.c), &[_]u8{ 'a', 'b', 'c' });
-    try std.testing.expectEqualStrings("foobar", l8.items(.b)[0]);
-    try std.testing.expectEqualStrings("zigzag", l8.items(.b)[1]);
-    try std.testing.expectEqualStrings("fizzbuzz", l8.items(.b)[2]);
+    list = list.swap(0, 2);
+    try std.testing.expectEqualSlices(u32, list.items(.a), &[_]u32{ 3, 2, 1 });
+    try std.testing.expectEqualSlices(u8, list.items(.c), &[_]u8{ 'c', 'b', 'a' });
+    list = list.swap(2, 1);
+    try std.testing.expectEqualSlices(u32, list.items(.a), &[_]u32{ 3, 1, 2 });
+    list = list.swap(2, 0);
+    try std.testing.expectEqualSlices(u32, list.items(.a), &[_]u32{ 2, 1, 3 });
+    list = list.swap(0, 1);
+    try std.testing.expectEqualSlices(u32, list.items(.a), &[_]u32{ 1, 2, 3 });
+    try std.testing.expectEqualSlices(u8, list.items(.c), &[_]u8{ 'a', 'b', 'c' });
+    try std.testing.expectEqualStrings("foobar", list.items(.b)[0]);
+    try std.testing.expectEqualStrings("zigzag", list.items(.b)[1]);
+    try std.testing.expectEqualStrings("fizzbuzz", list.items(.b)[2]);
 
     // the list is full (capacity is exactly 3), so a bounded append fails
-    const full = try l8.clone();
+    const full = try list.clone();
     try std.testing.expectError(error.OutOfMemory, full.appendBounded(.{ .a = 0, .b = "", .c = 0 }));
-    const l9 = try l8.append(.{ .a = 4, .b = "xnopyt", .c = 'd' });
-    const l10, const p1 = l9.pop();
+    list = try list.append(.{ .a = 4, .b = "xnopyt", .c = 'd' });
+    list, const p1 = list.pop();
     try std.testing.expectEqualStrings("xnopyt", p1.?.b);
-    const l11, const p2 = l10.pop();
+    list, const p2 = list.pop();
     try std.testing.expectEqual(@as(?u8, 'c'), if (p2) |elem| elem.c else null);
-    const l12, const p3 = l11.pop();
+    list, const p3 = list.pop();
     try std.testing.expectEqual(@as(u32, 2), p3.?.a);
-    const l13, const p4 = l12.pop();
+    list, const p4 = list.pop();
     try std.testing.expectEqual(@as(u8, 'a'), p4.?.c);
-    const l14, const p5 = l13.pop();
+    list, const p5 = list.pop();
     try std.testing.expect(p5 == null);
 
-    const l15 = l14.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(usize, 0), l15.len);
-    try std.testing.expect(l15.capacity > 0);
-    const l16 = l15.clearAndFree();
-    try std.testing.expectEqual(@as(usize, 0), l16.len);
-    try std.testing.expectEqual(@as(usize, 0), l16.capacity);
-    l16.deinit();
+    list = list.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 0), list.len);
+    try std.testing.expect(list.capacity > 0);
+    list = list.clearAndFree();
+    try std.testing.expectEqual(@as(usize, 0), list.len);
+    try std.testing.expectEqual(@as(usize, 0), list.capacity);
+    list.deinit();
 }
 
 test "MultiArrayList: get and set" {
-    const l0 = try FooList.init(std.testing.allocator).append(.{ .a = 7, .b = "seven", .c = 'x' });
-    const l1 = try l0.append(.{ .a = 8, .b = "eight", .c = 'y' });
-    const got = l1.get(1);
+    var list = try FooList.init(std.testing.allocator).append(.{ .a = 7, .b = "seven", .c = 'x' });
+    list = try list.append(.{ .a = 8, .b = "eight", .c = 'y' });
+    const got = list.get(1);
     try std.testing.expectEqual(@as(u32, 8), got.a);
     try std.testing.expectEqualStrings("eight", got.b);
     try std.testing.expectEqual(@as(u8, 'y'), got.c);
-    const l2 = l1.set(0, .{ .a = 70, .b = "SEVEN", .c = 'X' });
-    const first = l2.get(0);
+    list = list.set(0, .{ .a = 70, .b = "SEVEN", .c = 'X' });
+    const first = list.get(0);
     try std.testing.expectEqual(@as(u32, 70), first.a);
     try std.testing.expectEqualStrings("SEVEN", first.b);
-    const l3 = l2.setField(.a, 1, 80);
-    try std.testing.expectEqual(@as(u32, 80), l3.items(.a)[1]);
-    try std.testing.expectEqualStrings("eight", l3.items(.b)[1]);
-    l3.deinit();
+    list = list.setField(.a, 1, 80);
+    try std.testing.expectEqual(@as(u32, 80), list.items(.a)[1]);
+    try std.testing.expectEqualStrings("eight", list.items(.b)[1]);
+    list.deinit();
 }
 
 test "MultiArrayList: ensure capacity on empty list" {
-    const l0 = try FooList.init(std.testing.allocator).ensureTotalCapacity(2);
-    const l1 = l0.appendAssumeCapacity(.{ .a = 1, .b = "", .c = 1 }).appendAssumeCapacity(.{ .a = 2, .b = "", .c = 2 });
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 1, 2 }, l1.items(.a));
-    const l2 = l1.clearRetainingCapacity();
-    const l3 = l2.appendAssumeCapacity(.{ .a = 3, .b = "", .c = 3 }).appendAssumeCapacity(.{ .a = 4, .b = "", .c = 4 });
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 3, 4 }, l3.items(.a));
-    l3.deinit();
+    var list = try FooList.init(std.testing.allocator).ensureTotalCapacity(2);
+    list = list.appendAssumeCapacity(.{ .a = 1, .b = "", .c = 1 }).appendAssumeCapacity(.{ .a = 2, .b = "", .c = 2 });
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 1, 2 }, list.items(.a));
+    list = list.clearRetainingCapacity();
+    list = list.appendAssumeCapacity(.{ .a = 3, .b = "", .c = 3 }).appendAssumeCapacity(.{ .a = 4, .b = "", .c = 4 });
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 3, 4 }, list.items(.a));
+    list.deinit();
 }
 
 test "MultiArrayList: insert elements" {
     const Pair = struct { a: u8, b: u32 };
     const List = MultiArrayList(Pair);
-    const l0 = try List.init(std.testing.allocator).insert(0, .{ .a = 1, .b = 2 });
-    const l1 = try l0.insert(1, .{ .a = 4, .b = 5 });
-    const l2 = try l1.insert(1, .{ .a = 3, .b = 4 });
-    const l3 = try l2.insert(0, .{ .a = 0, .b = 1 });
-    const l4 = try l3.insert(2, .{ .a = 2, .b = 3 });
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 1, 2, 3, 4 }, l4.items(.a));
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 1, 2, 3, 4, 5 }, l4.items(.b));
-    l4.deinit();
+    var list = try List.init(std.testing.allocator).insert(0, .{ .a = 1, .b = 2 });
+    list = try list.insert(1, .{ .a = 4, .b = 5 });
+    list = try list.insert(1, .{ .a = 3, .b = 4 });
+    list = try list.insert(0, .{ .a = 0, .b = 1 });
+    list = try list.insert(2, .{ .a = 2, .b = 3 });
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 1, 2, 3, 4 }, list.items(.a));
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 1, 2, 3, 4, 5 }, list.items(.b));
+    list.deinit();
 }
 
 test "MultiArrayList: initCapacity" {
     const Pair = struct { a: u8, b: u32 };
     const List = MultiArrayList(Pair);
-    const l0 = try List.initCapacity(std.testing.allocator, 10);
-    try std.testing.expectEqual(@as(usize, 0), l0.len);
-    try std.testing.expect(l0.capacity >= 10);
-    l0.deinit();
+    const list = try List.initCapacity(std.testing.allocator, 10);
+    try std.testing.expectEqual(@as(usize, 0), list.len);
+    try std.testing.expect(list.capacity >= 10);
+    list.deinit();
 }
 
 test "MultiArrayList: swapRemove, orderedRemove, clone, slice" {
     const Pair = struct { a: u8, b: u32 };
     const List = MultiArrayList(Pair);
-    const l0 = try List.init(std.testing.allocator).append(.{ .a = 1, .b = 10 });
-    const l1 = try l0.append(.{ .a = 2, .b = 20 });
-    const l2 = try l1.append(.{ .a = 3, .b = 30 });
-    const l3 = try l2.append(.{ .a = 4, .b = 40 });
-    const copy = try l3.clone();
-    const l4, const r1 = l3.swapRemove(0);
+    var list = try List.init(std.testing.allocator).append(.{ .a = 1, .b = 10 });
+    list = try list.append(.{ .a = 2, .b = 20 });
+    list = try list.append(.{ .a = 3, .b = 30 });
+    list = try list.append(.{ .a = 4, .b = 40 });
+    const copy = try list.clone();
+    list, const r1 = list.swapRemove(0);
     try std.testing.expectEqual(@as(u8, 1), r1.a);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 4, 2, 3 }, l4.items(.a));
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 40, 20, 30 }, l4.items(.b));
-    const l5, const r2 = l4.orderedRemove(0);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 4, 2, 3 }, list.items(.a));
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 40, 20, 30 }, list.items(.b));
+    list, const r2 = list.orderedRemove(0);
     try std.testing.expectEqual(@as(u8, 4), r2.a);
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 2, 3 }, l5.items(.a));
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 20, 30 }, l5.items(.b));
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 2, 3 }, list.items(.a));
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 20, 30 }, list.items(.b));
     // the clone is unaffected
     try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4 }, copy.items(.a));
     const view = copy.slice();
     try std.testing.expectEqualSlices(u32, &[_]u32{ 10, 20, 30, 40 }, view.items(.b));
-    l5.deinit();
+    list.deinit();
     copy.deinit();
 }
 
@@ -605,41 +585,41 @@ const SortByA = struct {
 };
 
 test "MultiArrayList: sort" {
-    const l0 = try PairList.init(std.testing.allocator).append(.{ .a = 5, .b = 50 });
-    const l1 = try l0.append(.{ .a = 1, .b = 10 });
-    const l2 = try l1.append(.{ .a = 4, .b = 40 });
-    const l3 = try l2.append(.{ .a = 2, .b = 20 });
-    const l4 = try l3.append(.{ .a = 3, .b = 30 });
-    const sorted = l4.sort(SortByA{ .descending = false });
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 5 }, sorted.items(.a));
+    var list = try PairList.init(std.testing.allocator).append(.{ .a = 5, .b = 50 });
+    list = try list.append(.{ .a = 1, .b = 10 });
+    list = try list.append(.{ .a = 4, .b = 40 });
+    list = try list.append(.{ .a = 2, .b = 20 });
+    list = try list.append(.{ .a = 3, .b = 30 });
+    list = list.sort(SortByA{ .descending = false });
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4, 5 }, list.items(.a));
     // the other fields moved with their elements
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 10, 20, 30, 40, 50 }, sorted.items(.b));
-    const reversed = sorted.sort(SortByA{ .descending = true });
-    try std.testing.expectEqualSlices(u8, &[_]u8{ 5, 4, 3, 2, 1 }, reversed.items(.a));
-    try std.testing.expectEqualSlices(u32, &[_]u32{ 50, 40, 30, 20, 10 }, reversed.items(.b));
-    reversed.deinit();
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 10, 20, 30, 40, 50 }, list.items(.b));
+    list = list.sort(SortByA{ .descending = true });
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 5, 4, 3, 2, 1 }, list.items(.a));
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 50, 40, 30, 20, 10 }, list.items(.b));
+    list.deinit();
 }
 
 test "MultiArrayList: struct with many fields" {
     const Many = struct { a: u8, b: u16, c: u32, d: u64, e: u8, f: u16, g: u32, h: u64 };
     const List = MultiArrayList(Many);
-    const l0 = try List.init(std.testing.allocator).append(.{ .a = 1, .b = 2, .c = 3, .d = 4, .e = 5, .f = 6, .g = 7, .h = 8 });
-    const l1 = try l0.append(.{ .a = 10, .b = 20, .c = 30, .d = 40, .e = 50, .f = 60, .g = 70, .h = 80 });
-    const second = l1.get(1);
+    var list = try List.init(std.testing.allocator).append(.{ .a = 1, .b = 2, .c = 3, .d = 4, .e = 5, .f = 6, .g = 7, .h = 8 });
+    list = try list.append(.{ .a = 10, .b = 20, .c = 30, .d = 40, .e = 50, .f = 60, .g = 70, .h = 80 });
+    const second = list.get(1);
     try std.testing.expectEqual(@as(u64, 80), second.h);
     try std.testing.expectEqual(@as(u8, 50), second.e);
-    try std.testing.expectEqual(@as(u32, 3), l1.get(0).c);
-    try std.testing.expectEqualSlices(u64, &[_]u64{ 4, 40 }, l1.items(.d));
-    l1.deinit();
+    try std.testing.expectEqual(@as(u32, 3), list.get(0).c);
+    try std.testing.expectEqualSlices(u64, &[_]u64{ 4, 40 }, list.items(.d));
+    list.deinit();
 }
 
 test "MultiArrayList: no leaks with the test allocator" {
     const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
-    const l0 = try appendRange(FooList.init(ta.allocator()), 0, 40);
-    const l1, _ = l0.orderedRemove(3);
-    const l2 = l1.shrinkAndFree(5);
-    const copy = try l2.clone();
+    var list = try appendRange(FooList.init(ta.allocator()), 40);
+    list, _ = list.orderedRemove(3);
+    list = list.shrinkAndFree(5);
+    const copy = try list.clone();
     copy.deinit();
-    l2.deinit();
+    list.deinit();
     try std.testing.expect(ta.finish() == .ok);
 }

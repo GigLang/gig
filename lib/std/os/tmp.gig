@@ -6,15 +6,23 @@ const linux = @import("linux.gig");
 const Allocator = std.mem.Allocator;
 const OwnedSlice = std.mem.OwnedSlice;
 
-fn decimalLen(n: u64) usize {
-    if (n < 10) return 1;
-    return 1 + decimalLen(n / 10);
+fn decimalLen(value: u64) usize {
+    var v = value;
+    var len: usize = 1;
+    while (v >= 10) : (v /= 10) len += 1;
+    return len;
 }
 
-/// Writes `n` in decimal ending just before `end`.
-unsafe fn putDecimal(dst: [*]raw u8, end: usize, n: u64) void {
-    dst[end - 1] = '0' + @as(u8, @intCast(n % 10));
-    if (n >= 10) tail return putDecimal(dst, end - 1, n / 10);
+/// Writes `value` in decimal ending just before `end`.
+unsafe fn putDecimal(dst: [*]raw u8, end: usize, value: u64) void {
+    var pos = end;
+    var v = value;
+    while (true) {
+        pos -= 1;
+        dst[pos] = '0' + @as(u8, @intCast(v % 10));
+        if (v < 10) return;
+        v /= 10;
+    }
 }
 
 /// A name that no other process and no earlier call of this function uses:
@@ -24,12 +32,8 @@ unsafe fn putDecimal(dst: [*]raw u8, end: usize, n: u64) void {
 /// Two calls in the same nanosecond of the same process would give the same name; the clock is read with a
 /// system call, so they do not.
 pub fn uniqueName(allocator: Allocator, tag: []u8) Allocator.Error!unique OwnedSlice(u8) {
-    const cell = linux.Scratch(linux.timespec).zeroed();
-    const now = unsafe blk: {
-        const p = cell.ptr();
-        _ = linux.clock_gettime(.MONOTONIC, p);
-        break :blk p.*;
-    };
+    var now: linux.timespec = .{};
+    _ = unsafe(linux.clock_gettime(.MONOTONIC, @ptrCast(&now)));
     const stamp: u64 = @as(u64, @intCast(now.sec)) *% 1_000_000_000 +% @as(u64, @intCast(now.nsec));
     const pid: u64 = @intCast(linux.getpid());
     const prefix = "/tmp/gig-";

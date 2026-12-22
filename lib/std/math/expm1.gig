@@ -1,12 +1,9 @@
-//! `std.math.expm1`. From `lib/std/math/expm1.zig` (FreeBSD's `s_expm1.c` via musl). The argument reduction
-//! returns the reduced `x`, its correction `c` and the exponent `k`; the common tail is `expm1Finish`.
+//! `std.math.expm1`. From `lib/std/math/expm1.zig` (FreeBSD's `s_expm1.c` via musl).
 
 const std = @import("../std.gig");
 const math = std.math;
-const mem = std.mem;
 const expect = std.testing.expect;
-const tu = @import("test_util.gig");
-const expectEqual = tu.expectEqual;
+const expectEqual = @import("test_util.gig").expectEqual;
 
 /// Returns e raised to the power of x, minus 1 (e^x - 1). This is more accurate than exp(x) - 1 when x is
 /// near 0.
@@ -24,12 +21,8 @@ pub fn expm1(x: anytype) @TypeOf(x) {
     };
 }
 
-fn Reduction(comptime T: type) type {
-    return struct { hi: T, lo: T, k: i32 };
-}
-
-fn expm1_32(x_: f32) f32 {
-    if (math.isNan(x_))
+fn expm1_32(x_in: f32) f32 {
+    if (math.isNan(x_in))
         return math.nan(f32);
 
     const o_threshold: f32 = 8.8721679688e+01;
@@ -39,60 +32,53 @@ fn expm1_32(x_: f32) f32 {
     const Q1: f32 = -3.3333212137e-2;
     const Q2: f32 = 1.5807170421e-3;
 
-    const ux: u32 = @bitCast(x_);
+    const ux: u32 = @bitCast(x_in);
     const hx = ux & 0x7FFFFFFF;
     const sign = ux >> 31;
 
-    // special cases
-    if (math.isNegativeInf(x_)) {
+    if (math.isNegativeInf(x_in)) {
         return -1.0;
     }
 
     // filter out huge and non-finite argument
     if (hx >= 0x4195B844) { // if |x| >= 27 * ln2
-        if (hx > 0x7F800000) { // NaN
-            return x_;
-        }
-        if (sign != 0) {
-            return -1;
-        }
-        if (x_ > o_threshold) {
-            return x_ * 0x1.0p127;
-        }
+        if (hx > 0x7F800000) return x_in; // NaN
+        if (sign != 0) return -1;
+        if (x_in > o_threshold) return x_in * 0x1.0p127;
     }
+
+    var x = x_in;
+    var c: f32 = 0;
+    var k: i32 = 0;
 
     if (hx > 0x3EB17218) { // if |x| > 0.5 * ln2
-        const red: Reduction(f32) = if (hx < 0x3F851592) // and |x| < 1.5 * ln2
-            (if (sign == 0)
-                .{ .hi = x_ - ln2_hi, .lo = ln2_lo, .k = 1 }
-            else
-                .{ .hi = x_ + ln2_hi, .lo = -ln2_lo, .k = -1 })
-        else blk: {
-            const kf0 = invln2 * x_;
-            const kf = if (sign != 0) kf0 - 0.5 else kf0 + 0.5;
-            const k = @as(i32, @intFromFloat(kf));
-            const t = @as(f32, @floatFromInt(k));
-            break :blk .{ .hi = x_ - t * ln2_hi, .lo = t * ln2_lo, .k = k };
+        const hi, const lo = if (hx < 0x3F851592) blk: { // and |x| < 1.5 * ln2
+            if (sign == 0) {
+                k = 1;
+                break :blk .{ x - ln2_hi, ln2_lo };
+            }
+            k = -1;
+            break :blk .{ x + ln2_hi, -ln2_lo };
+        } else blk: {
+            const kf = invln2 * x + @as(f32, if (sign != 0) -0.5 else 0.5);
+            k = @intFromFloat(kf);
+            const t: f32 = @floatFromInt(k);
+            break :blk .{ x - t * ln2_hi, t * ln2_lo };
         };
-        const x = red.hi - red.lo;
-        const c = (red.hi - x) - red.lo;
-        return expm1Core32(x, c, red.k, Q1, Q2);
+        x = hi - lo;
+        c = (hi - x) - lo;
+    } else if (hx < 0x33000000) { // when |x| < 2**-25, return x
+        return x;
     }
-    if (hx < 0x33000000) { // when |x| < 2**-25, return x
-        return x_;
-    }
-    return expm1Core32(x_, 0, 0, Q1, Q2);
-}
 
-fn expm1Core32(x: f32, c: f32, k: i32, Q1: f32, Q2: f32) f32 {
     const hfx = 0.5 * x;
     const hxs = x * hfx;
     const r1 = 1.0 + hxs * (Q1 + hxs * Q2);
     return expm1Finish(f32, x, c, k, hfx, hxs, r1);
 }
 
-fn expm1_64(x_: f64) f64 {
-    if (math.isNan(x_))
+fn expm1_64(x_in: f64) f64 {
+    if (math.isNan(x_in))
         return math.nan(f64);
 
     const o_threshold: f64 = 7.09782712893383973096e+02;
@@ -105,52 +91,48 @@ fn expm1_64(x_: f64) f64 {
     const Q4: f64 = 4.00821782732936239552e-06;
     const Q5: f64 = -2.01099218183624371326e-07;
 
-    const ux = @as(u64, @bitCast(x_));
+    const ux = @as(u64, @bitCast(x_in));
     const hx = @as(u32, @intCast(ux >> 32)) & 0x7FFFFFFF;
     const sign = ux >> 63;
 
-    if (math.isNegativeInf(x_)) {
+    if (math.isNegativeInf(x_in)) {
         return -1.0;
     }
 
     // filter out huge and non-finite argument
     if (hx >= 0x4043687A) { // if |x| >= 56 * ln2
-        if (hx > 0x7FF00000) { // NaN
-            return x_;
-        }
-        if (sign != 0) {
-            return -1;
-        }
-        if (x_ > o_threshold) {
+        if (hx > 0x7FF00000) return x_in; // NaN
+        if (sign != 0) return -1;
+        if (x_in > o_threshold) {
             math.raiseOverflow();
             return math.inf(f64);
         }
     }
 
-    if (hx > 0x3FD62E42) { // if |x| > 0.5 * ln2
-        const red: Reduction(f64) = if (hx < 0x3FF0A2B2) // and |x| < 1.5 * ln2
-            (if (sign == 0)
-                .{ .hi = x_ - ln2_hi, .lo = ln2_lo, .k = 1 }
-            else
-                .{ .hi = x_ + ln2_hi, .lo = -ln2_lo, .k = -1 })
-        else blk: {
-            const kf0 = invln2 * x_;
-            const kf = if (sign != 0) kf0 - 0.5 else kf0 + 0.5;
-            const k = @as(i32, @intFromFloat(kf));
-            const t = @as(f64, @floatFromInt(k));
-            break :blk .{ .hi = x_ - t * ln2_hi, .lo = t * ln2_lo, .k = k };
-        };
-        const x = red.hi - red.lo;
-        const c = (red.hi - x) - red.lo;
-        return expm1Core64(x, c, red.k, Q1, Q2, Q3, Q4, Q5);
-    }
-    if (hx < 0x3C900000) { // when |x| < 2**-54, return x
-        return x_;
-    }
-    return expm1Core64(x_, 0, 0, Q1, Q2, Q3, Q4, Q5);
-}
+    var x = x_in;
+    var c: f64 = 0;
+    var k: i32 = 0;
 
-fn expm1Core64(x: f64, c: f64, k: i32, Q1: f64, Q2: f64, Q3: f64, Q4: f64, Q5: f64) f64 {
+    if (hx > 0x3FD62E42) { // if |x| > 0.5 * ln2
+        const hi, const lo = if (hx < 0x3FF0A2B2) blk: { // and |x| < 1.5 * ln2
+            if (sign == 0) {
+                k = 1;
+                break :blk .{ x - ln2_hi, ln2_lo };
+            }
+            k = -1;
+            break :blk .{ x + ln2_hi, -ln2_lo };
+        } else blk: {
+            const kf = invln2 * x + @as(f64, if (sign != 0) -0.5 else 0.5);
+            k = @intFromFloat(kf);
+            const t: f64 = @floatFromInt(k);
+            break :blk .{ x - t * ln2_hi, t * ln2_lo };
+        };
+        x = hi - lo;
+        c = (hi - x) - lo;
+    } else if (hx < 0x3C900000) { // when |x| < 2**-54, return x
+        return x;
+    }
+
     const hfx = 0.5 * x;
     const hxs = x * hfx;
     const r1 = 1.0 + hxs * (Q1 + hxs * (Q2 + hxs * (Q3 + hxs * (Q4 + hxs * Q5))));

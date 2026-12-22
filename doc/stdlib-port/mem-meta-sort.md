@@ -78,14 +78,7 @@ Each was hit while porting. "Minimal repro" is a complete test file (`gig test f
        _ = countDown(Zero{ .mask = 0 }, 3);
    }
    ```
-3. **`**` (array repetition) does not parse**: `binary operator '*' has whitespace on one side, but not the other`
-   (`WALL-COMPILER`; Zig allows `[_]u8{1} ** 3`). `@splat` and `++` replace it.
-   ```gig
-   test "x" {
-       const a = [_]u8{1} ** 3;
-       _ = a;
-   }
-   ```
+3. **`**` (array repetition) & `F2` spread:** Now fixed and active (`[_]u8{1} ** 3`, `"ab" ** 3`, and `.{ ..@splat(v) }` all work).
 4. **`std.lang.Endian.native` does not compile**: `no field or member function named 'endian' in 'Target.Cpu.Arch'`
    (`DEPENDS`, `Target` batch). `mem.native_endian` decides from `builtin.cpu.arch` instead.
    ```gig
@@ -97,9 +90,7 @@ Each was hit while porting. "Minimal repro" is a complete test file (`gig test f
 5. **A reference type cannot be written in expression position**: `&T` there is address-of
    (`expected type 'type', found pointer`). A type function that returns a reference type spells it through a
    function type: `@typeInfo(fn (&T) void).@"fn".param_types[0].?` (`meta.Ref`). (`WALL-LANGUAGE`.)
-6. **No comptime array building through raw pointers**: `mem.arrayGenerate` at comptime fails with `unable to
-   evaluate comptime expression ... operation is runtime due to this operand`. Comptime arrays are built by
-   recursion with `++` (`meta.tags`, `enums.values`, `simd.iota`). (`WALL-LANGUAGE`.)
+6. **Comptime array building (`F1`):** Array-producing `for (0..N) |i| ...` (`F1`) and safe local `var` arrays now evaluate directly at `comptime` without raw pointers or `++` recursion (`meta.tags`, `enums.values`, `simd.iota`, `bit_set`, `sort.sortedArray`).
 7. **A function call in a condition is not comptime**: `if (!anyBitPatternIsValid(T)) @compileError(...)` fires
    even when the call is `true`; write `if (comptime !anyBitPatternIsValid(T))` (Zig has the same rule).
 8. **A `unique` value moved on one branch needs an explicit `move`**: `const x = if (c) a.set(1) else move a;` is
@@ -111,17 +102,11 @@ Each was hit while porting. "Minimal repro" is a complete test file (`gig test f
 10. **`join` is a keyword**: `std.mem.@"join"`, `std.simd.@"join"`.
 11. **`std.testing.expectEqual` does not take vectors** (`testing.gig`, another batch): the simd tests compare
     vectors as arrays.
-12. **Local mutable state in unsafe cores**: where a loop needs a counter, recursion with parameters and
-    `tail return` is used (constant stack); loops over `0..n` with side effects through raw pointers use `for`.
-    No algorithm needed the "const cell written through a raw pointer" idiom of the guide.
+12. **Local mutable state, folds, and comprehensions (post-Proposals 1 & 2)**: loops and reductions in `mem`, `sort`, `bit_set`, `enums`, `meta`, `simd`, and `ascii` now use function-local `var`, `while (cond) : (step)`, `F3` folds (`for (acc = init; xs) |x| ...`), `F1` array-producing `for`, `F2` spread, `F8` `unsafe(expr)`, and `F9` `(A, B)` tuple types.
 
 ## Idioms worth reusing
 
-* Search with early exit: `for (slice, start..) |item, i| if (...) return i;` (a `for` over `a, 0..` works).
-* A fold: self `tail return` with the accumulator as a parameter (`mem.countScalar`, `mem.min`).
-* A value-in/value-out iterator: `pub fn next(self: Self) struct { Self, ?Item }`; tests thread it through a helper
-  that checks a whole sequence (`expectItems` in `mem.gig`).
-* A value that is built from comptime data: an array through `++` recursion on a comptime index, a struct type with
-  defaults through `@Struct(.auto, null, names, &@splat(T), &@splat(.{ .default_value_ptr = ptr }))`
-  (`enums.EnumFieldStruct`), an enum through `@Enum`.
-* Updating a field of a plain value: `.{ .masks = mem.arrayWith(..) }`; whole-array maps: `mem.arrayGenerateCtx`.
+* Search with early exit: `for (slice, start..) |item, i| if (...) return i;`.
+* A fold (`F3`): `for (acc: T = init; slice) |x| ...` (`mem.countScalar`, `mem.min`, `mem.minMax`, `bit_set.count`).
+* A value-in/value-out iterator: `pub fn next(self: Self) (Self, ?Item)`; callers write `it, const item = it.next();`.
+* Building arrays at comptime or runtime (`F1` + `F2`): `for (0..N) |i| expr`, `for (a, b) |x, y| x ^ y`, and `.{ ..@splat(fill), tail }`.

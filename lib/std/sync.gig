@@ -1,10 +1,10 @@
 //! Pure-Gig linear take-and-return synchronization primitives (`Mutex(T)`).
 //!
-//! Because Gig has zero `&mut` and zero `var`, `Mutex(T).acquire` moves the
+//! Because Gig has zero `&mut`, `Mutex(T).acquire` moves the
 //! protected `unique T` value OUT along with an affine `unique LockToken(T)`.
-//! The caller updates `unique T` via pure consume-and-return and moves BOTH
-//! the token and the updated `unique T` back into `release` — making double-
-//! release and unlocked access compile errors!
+//! The caller updates `unique T` and moves BOTH the token and the updated
+//! `unique T` back into `release` — making double-release and unlocked access
+//! compile errors!
 
 const std = @import("std.gig");
 const mem = @import("mem.gig");
@@ -88,9 +88,11 @@ pub fn Mutex(comptime T: type) type {
 
         /// Acquires exclusive ownership of the protected value and returns a
         /// linear `(unique LockToken(T), Value)` pair tied to `&Mutex`'s lifetime.
-        pub fn acquire(m: &Self) region(m) struct { unique LockToken(T), Value } {
+        pub fn acquire(m: &Self) region(m) (unique LockToken(T), Value) {
             unsafe {
-                spinLock(&m.cell.locked);
+                while (@cmpxchgStrong(u32, &m.cell.locked, 0, 1, .acquire, .monotonic) != null) {
+                    std.lang.yieldNow();
+                }
                 const tok: unique LockToken(T) = .{ ._phantom = @intFromPtr(m.cell), ._mutex_marker = .{} };
                 return .{ move tok, move m.cell.value };
             }
@@ -108,12 +110,6 @@ pub fn Mutex(comptime T: type) type {
                 m.cell.value = move updated;
                 @atomicStore(u32, &m.cell.locked, 0, .release);
             }
-        }
-
-        unsafe fn spinLock(flag: *raw u32) void {
-            if (@cmpxchgStrong(u32, flag, 0, 1, .acquire, .monotonic) == null) return;
-            std.lang.yieldNow();
-            tail return spinLock(flag);
         }
     };
 }

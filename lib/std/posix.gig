@@ -101,26 +101,20 @@ const PathError = error{
 
 // ---- paths ---------------------------------------------------------------------------------------------
 
-/// Scratch for one path, with its terminator.
-const PathBuf = linux.ByteScratch(PATH_MAX);
-
-unsafe fn copyPathFrom(dst: [*]raw u8, src: []u8, i: usize) bool {
-    if (i == src.len) {
-        dst[i] = 0;
-        return true;
-    }
-    if (src[i] == 0) return false;
-    dst[i] = src[i];
-    tail return copyPathFrom(dst, src, i + 1);
-}
-
-/// Copies `file_path` and a `0` into `buf` and returns the address of the copy. Like Zig's `toPosixPath`.
-unsafe fn toPosixPath(buf: &PathBuf, file_path: []u8) PathError![*:0]raw const u8 {
+/// Copies `file_path` and a `0` into a stack buffer. Like Zig's `toPosixPath`.
+fn toPosixPath(file_path: []u8) PathError![PATH_MAX]u8 {
     // >= rather than > to make room for the null byte
     if (file_path.len >= PATH_MAX) return error.NameTooLong;
-    const dst = buf.ptr();
-    if (!copyPathFrom(dst, file_path, 0)) return error.BadPathName;
-    return @ptrCast(dst);
+    var buf: [PATH_MAX]u8 = for (0..PATH_MAX) |_| 0;
+    for (file_path, 0..) |b, i| {
+        if (b == 0) return error.BadPathName;
+        buf[i] = b;
+    }
+    return buf;
+}
+
+unsafe fn cbuf(buf: &[PATH_MAX]u8) [*:0]raw const u8 {
+    return @ptrCast(buf);
 }
 
 /// A path as the kernel wants it, from a sentinel slice: nothing is copied.
@@ -155,24 +149,26 @@ pub const ReadError = error{
 /// Reads up to `len` bytes into `buf`, retrying when interrupted. `buf` must have room for `len` bytes.
 pub unsafe fn readRaw(fd: fd_t, buf: [*]raw u8, len: usize) ReadError!usize {
     if (len == 0) return 0;
-    const rc = linux.read(fd, buf, @min(len, max_io_count));
-    switch (errno(rc)) {
-        .SUCCESS => return @intCast(rc),
-        .INTR => tail return readRaw(fd, buf, len),
-        .INVAL => unreachable,
-        .FAULT => unreachable,
-        .SRCH => return error.ProcessNotFound,
-        .AGAIN => return error.WouldBlock,
-        .CANCELED => return error.Canceled,
-        .BADF => return error.NotOpenForReading, // Can be a race condition.
-        .IO => return error.InputOutput,
-        .ISDIR => return error.IsDir,
-        .NOBUFS => return error.SystemResources,
-        .NOMEM => return error.SystemResources,
-        .NOTCONN => return error.SocketNotConnected,
-        .CONNRESET => return error.ConnectionResetByPeer,
-        .TIMEDOUT => return error.ConnectionTimedOut,
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = linux.read(fd, buf, @min(len, max_io_count));
+        switch (errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            .INVAL => unreachable,
+            .FAULT => unreachable,
+            .SRCH => return error.ProcessNotFound,
+            .AGAIN => return error.WouldBlock,
+            .CANCELED => return error.Canceled,
+            .BADF => return error.NotOpenForReading, // Can be a race condition.
+            .IO => return error.InputOutput,
+            .ISDIR => return error.IsDir,
+            .NOBUFS => return error.SystemResources,
+            .NOMEM => return error.SystemResources,
+            .NOTCONN => return error.SocketNotConnected,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .TIMEDOUT => return error.ConnectionTimedOut,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -183,9 +179,7 @@ pub unsafe fn readRaw(fd: fd_t, buf: [*]raw u8, len: usize) ReadError!usize {
 /// (Zig's `read(fd, buf: []u8)` fills a caller's buffer; a Gig slice is read-only.)
 pub fn readAlloc(allocator: Allocator, fd: fd_t, max_len: usize) (ReadError || Allocator.Error)!unique OwnedSlice(u8) {
     const buf = try allocator.alloc(u8, max_len, 0);
-    const n = unsafe blk: {
-        break :blk readRaw(fd, buf.ptr, max_len);
-    } catch |err| {
+    const n = unsafe(readRaw(fd, buf.ptr, max_len)) catch |err| {
         allocator.free(u8, move buf);
         return err;
     };
@@ -196,39 +190,34 @@ pub fn readAlloc(allocator: Allocator, fd: fd_t, max_len: usize) (ReadError || A
 /// Reads `fd` until the end of file, but at most `max_len` bytes (`error.StreamTooLong` if there is more).
 /// The caller owns the result.
 pub fn readToEndAlloc(allocator: Allocator, fd: fd_t, max_len: usize) (ReadError || Allocator.Error || error{StreamTooLong})!unique OwnedSlice(u8) {
-    const first = try allocator.alloc(u8, @min(4096, max_len), 0);
-    return readToEndFrom(allocator, fd, max_len, move first, 0);
-}
-
-fn readToEndFrom(allocator: Allocator, fd: fd_t, max_len: usize, buf: unique OwnedSlice(u8), used: usize) (ReadError || Allocator.Error || error{StreamTooLong})!unique OwnedSlice(u8) {
-    // Grow when full.
-    if (used == buf.len) {
-        if (buf.len >= max_len) {
-            // Full at the limit: more data means the stream is too long.
-            const probe = readAlloc(allocator, fd, 1) catch |err| {
-                allocator.free(u8, move buf);
-                return err;
-            };
-            const more = probe.len;
-            allocator.free(u8, move probe);
-            if (more != 0) {
-                allocator.free(u8, move buf);
-                return error.StreamTooLong;
+    var buf = try allocator.alloc(u8, @min(4096, max_len), 0);
+    var used: usize = 0;
+    while (true) {
+        if (used == buf.len) {
+            if (buf.len >= max_len) {
+                // Full at the limit: more data means the stream is too long.
+                const probe = readAlloc(allocator, fd, 1) catch |err| {
+                    allocator.free(u8, move buf);
+                    return err;
+                };
+                const more = probe.len;
+                allocator.free(u8, move probe);
+                if (more != 0) {
+                    allocator.free(u8, move buf);
+                    return error.StreamTooLong;
+                }
+                return allocator.realloc(u8, move buf, used, 0);
             }
-            return allocator.realloc(u8, move buf, used, 0);
+            const grown = @min(buf.len * 2, max_len);
+            buf = try allocator.realloc(u8, move buf, grown, 0);
         }
-        const grown = @min(buf.len * 2, max_len);
-        const bigger = allocator.realloc(u8, move buf, grown, 0) catch |err| return err;
-        tail return readToEndFrom(allocator, fd, max_len, move bigger, used);
+        const n = unsafe(readRaw(fd, buf.ptr + used, buf.len - used)) catch |err| {
+            allocator.free(u8, move buf);
+            return err;
+        };
+        if (n == 0) return allocator.realloc(u8, move buf, used, 0);
+        used += n;
     }
-    const n = unsafe blk: {
-        break :blk readRaw(fd, buf.ptr + used, buf.len - used);
-    } catch |err| {
-        allocator.free(u8, move buf);
-        return err;
-    };
-    if (n == 0) return allocator.realloc(u8, move buf, used, 0);
-    tail return readToEndFrom(allocator, fd, max_len, move buf, used + n);
 }
 
 /// Like `readAlloc`, but at byte `offset` of the file; the file position does not change.
@@ -236,9 +225,7 @@ pub const PReadError = ReadError || error{Unseekable};
 
 pub fn preadAlloc(allocator: Allocator, fd: fd_t, max_len: usize, offset: u64) (PReadError || Allocator.Error)!unique OwnedSlice(u8) {
     const buf = try allocator.alloc(u8, max_len, 0);
-    const n = unsafe blk: {
-        break :blk preadRaw(fd, buf.ptr, max_len, offset);
-    } catch |err| {
+    const n = unsafe(preadRaw(fd, buf.ptr, max_len, offset)) catch |err| {
         allocator.free(u8, move buf);
         return err;
     };
@@ -248,27 +235,29 @@ pub fn preadAlloc(allocator: Allocator, fd: fd_t, max_len: usize, offset: u64) (
 
 pub unsafe fn preadRaw(fd: fd_t, buf: [*]raw u8, len: usize, offset: u64) PReadError!usize {
     if (len == 0) return 0;
-    const rc = linux.pread(fd, buf, @min(len, max_io_count), @bitCast(offset));
-    switch (errno(rc)) {
-        .SUCCESS => return @intCast(rc),
-        .INTR => tail return preadRaw(fd, buf, len, offset),
-        .INVAL => unreachable,
-        .FAULT => unreachable,
-        .SRCH => return error.ProcessNotFound,
-        .AGAIN => return error.WouldBlock,
-        .CANCELED => return error.Canceled,
-        .BADF => return error.NotOpenForReading, // Can be a race condition.
-        .IO => return error.InputOutput,
-        .ISDIR => return error.IsDir,
-        .NOBUFS => return error.SystemResources,
-        .NOMEM => return error.SystemResources,
-        .NOTCONN => return error.SocketNotConnected,
-        .CONNRESET => return error.ConnectionResetByPeer,
-        .TIMEDOUT => return error.ConnectionTimedOut,
-        .NXIO => return error.Unseekable,
-        .SPIPE => return error.Unseekable,
-        .OVERFLOW => return error.Unseekable,
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = linux.pread(fd, buf, @min(len, max_io_count), @bitCast(offset));
+        switch (errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            .INVAL => unreachable,
+            .FAULT => unreachable,
+            .SRCH => return error.ProcessNotFound,
+            .AGAIN => return error.WouldBlock,
+            .CANCELED => return error.Canceled,
+            .BADF => return error.NotOpenForReading, // Can be a race condition.
+            .IO => return error.InputOutput,
+            .ISDIR => return error.IsDir,
+            .NOBUFS => return error.SystemResources,
+            .NOMEM => return error.SystemResources,
+            .NOTCONN => return error.SocketNotConnected,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .TIMEDOUT => return error.ConnectionTimedOut,
+            .NXIO => return error.Unseekable,
+            .SPIPE => return error.Unseekable,
+            .OVERFLOW => return error.Unseekable,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -309,38 +298,40 @@ pub const WriteError = error{
 /// Linux has a limit on how many bytes may be transferred in one `write` call, which is `0x7ffff000`.
 pub fn write(fd: fd_t, bytes: []u8) WriteError!usize {
     if (bytes.len == 0) return 0;
-    const rc = unsafe blk: {
-        break :blk linux.write(fd, @ptrCast(bytes.ptr), @min(bytes.len, max_io_count));
-    };
-    switch (errno(rc)) {
-        .SUCCESS => return @intCast(rc),
-        .INTR => tail return write(fd, bytes),
-        .INVAL => return error.InvalidArgument,
-        .FAULT => unreachable,
-        .SRCH => return error.ProcessNotFound,
-        .AGAIN => return error.WouldBlock,
-        .BADF => return error.NotOpenForWriting, // can be a race condition.
-        .DESTADDRREQ => unreachable, // `connect` was never called.
-        .DQUOT => return error.DiskQuota,
-        .FBIG => return error.FileTooBig,
-        .IO => return error.InputOutput,
-        .NOSPC => return error.NoSpaceLeft,
-        .ACCES => return error.AccessDenied,
-        .PERM => return error.PermissionDenied,
-        .PIPE => return error.BrokenPipe,
-        .CONNRESET => return error.ConnectionResetByPeer,
-        .BUSY => return error.DeviceBusy,
-        .NXIO => return error.NoDevice,
-        .MSGSIZE => return error.MessageTooBig,
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = unsafe(linux.write(fd, @ptrCast(bytes.ptr), @min(bytes.len, max_io_count)));
+        switch (errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            .INVAL => return error.InvalidArgument,
+            .FAULT => unreachable,
+            .SRCH => return error.ProcessNotFound,
+            .AGAIN => return error.WouldBlock,
+            .BADF => return error.NotOpenForWriting, // can be a race condition.
+            .DESTADDRREQ => unreachable, // `connect` was never called.
+            .DQUOT => return error.DiskQuota,
+            .FBIG => return error.FileTooBig,
+            .IO => return error.InputOutput,
+            .NOSPC => return error.NoSpaceLeft,
+            .ACCES => return error.AccessDenied,
+            .PERM => return error.PermissionDenied,
+            .PIPE => return error.BrokenPipe,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .BUSY => return error.DeviceBusy,
+            .NXIO => return error.NoDevice,
+            .MSGSIZE => return error.MessageTooBig,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
 /// Writes all of `bytes`: calls `write` until nothing is left.
 pub fn writeAll(fd: fd_t, bytes: []u8) WriteError!void {
-    if (bytes.len == 0) return;
-    const n = try write(fd, bytes);
-    tail return writeAll(fd, bytes[n..]);
+    var rest = bytes;
+    while (rest.len > 0) {
+        const n = try write(fd, rest);
+        rest = rest[n..];
+    }
 }
 
 pub const PWriteError = WriteError || error{Unseekable};
@@ -348,30 +339,30 @@ pub const PWriteError = WriteError || error{Unseekable};
 /// Write to a file descriptor, with a position offset; the file position does not change.
 pub fn pwrite(fd: fd_t, bytes: []u8, offset: u64) PWriteError!usize {
     if (bytes.len == 0) return 0;
-    const rc = unsafe blk: {
-        break :blk linux.pwrite(fd, @ptrCast(bytes.ptr), @min(bytes.len, max_io_count), @bitCast(offset));
-    };
-    switch (errno(rc)) {
-        .SUCCESS => return @intCast(rc),
-        .INTR => tail return pwrite(fd, bytes, offset),
-        .INVAL => return error.InvalidArgument,
-        .FAULT => unreachable,
-        .SRCH => return error.ProcessNotFound,
-        .AGAIN => return error.WouldBlock,
-        .BADF => return error.NotOpenForWriting, // Can be a race condition.
-        .DESTADDRREQ => unreachable, // `connect` was never called.
-        .DQUOT => return error.DiskQuota,
-        .FBIG => return error.FileTooBig,
-        .IO => return error.InputOutput,
-        .NOSPC => return error.NoSpaceLeft,
-        .PERM => return error.PermissionDenied,
-        .PIPE => return error.BrokenPipe,
-        .CONNRESET => return error.ConnectionResetByPeer,
-        .BUSY => return error.DeviceBusy,
-        .NXIO => return error.Unseekable,
-        .SPIPE => return error.Unseekable,
-        .OVERFLOW => return error.Unseekable,
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = unsafe(linux.pwrite(fd, @ptrCast(bytes.ptr), @min(bytes.len, max_io_count), @bitCast(offset)));
+        switch (errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
+            .INVAL => return error.InvalidArgument,
+            .FAULT => unreachable,
+            .SRCH => return error.ProcessNotFound,
+            .AGAIN => return error.WouldBlock,
+            .BADF => return error.NotOpenForWriting, // Can be a race condition.
+            .DESTADDRREQ => unreachable, // `connect` was never called.
+            .DQUOT => return error.DiskQuota,
+            .FBIG => return error.FileTooBig,
+            .IO => return error.InputOutput,
+            .NOSPC => return error.NoSpaceLeft,
+            .PERM => return error.PermissionDenied,
+            .PIPE => return error.BrokenPipe,
+            .CONNRESET => return error.ConnectionResetByPeer,
+            .BUSY => return error.DeviceBusy,
+            .NXIO => return error.Unseekable,
+            .SPIPE => return error.Unseekable,
+            .OVERFLOW => return error.Unseekable,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -404,53 +395,50 @@ pub const OpenError = error{
 /// directory handle `dir_fd` (or `AT.FDCWD`); it is an opaque sequence of bytes with no particular encoding.
 /// See also `openatZ`.
 pub fn openat(dir_fd: fd_t, file_path: []u8, flags: O, mode: mode_t) OpenError!fd_t {
-    const buf = PathBuf.zeroed();
-    return unsafe blk: {
-        const path = try toPosixPath(&buf, file_path);
-        break :blk openatC(dir_fd, path, flags, mode);
-    };
+    const path = try toPosixPath(file_path);
+    return unsafe(openatC(dir_fd, cbuf(&path), flags, mode));
 }
 
 /// `openat` for a path that is already terminated.
 pub fn openatZ(dir_fd: fd_t, file_path: [:0]u8, flags: O, mode: mode_t) OpenError!fd_t {
-    return unsafe blk: {
-        break :blk openatC(dir_fd, cstr(file_path), flags, mode);
-    };
+    return unsafe(openatC(dir_fd, cstr(file_path), flags, mode));
 }
 
 unsafe fn openatC(dir_fd: fd_t, file_path: [*:0]raw const u8, flags: O, mode: mode_t) OpenError!fd_t {
-    const rc = linux.openat(dir_fd, file_path, flags, mode);
-    switch (errno(rc)) {
-        .SUCCESS => return @intCast(rc),
-        .INTR => tail return openatC(dir_fd, file_path, flags, mode),
+    while (true) {
+        const rc = linux.openat(dir_fd, file_path, flags, mode);
+        switch (errno(rc)) {
+            .SUCCESS => return @intCast(rc),
+            .INTR => continue,
 
-        .FAULT => unreachable,
-        .INVAL => return error.BadPathName,
-        .BADF => unreachable,
-        .ACCES => return error.AccessDenied,
-        .FBIG => return error.FileTooBig,
-        .OVERFLOW => return error.FileTooBig,
-        .ISDIR => return error.IsDir,
-        .LOOP => return error.SymLinkLoop,
-        .MFILE => return error.ProcessFdQuotaExceeded,
-        .NAMETOOLONG => return error.NameTooLong,
-        .NFILE => return error.SystemFdQuotaExceeded,
-        .NODEV => return error.NoDevice,
-        .NOENT => return error.FileNotFound,
-        .SRCH => return error.FileNotFound,
-        .NOMEM => return error.SystemResources,
-        .NOSPC => return error.NoSpaceLeft,
-        .NOTDIR => return error.NotDir,
-        .PERM => return error.PermissionDenied,
-        .EXIST => return error.PathAlreadyExists,
-        .BUSY => return error.DeviceBusy,
-        .OPNOTSUPP => return error.FileLocksUnsupported,
-        .AGAIN => return error.WouldBlock,
-        .TXTBSY => return error.FileBusy,
-        .NXIO => return error.NoDevice,
-        .ROFS => return error.ReadOnlyFileSystem,
-        .ILSEQ => return error.BadPathName,
-        else => |err| return unexpectedErrno(err),
+            .FAULT => unreachable,
+            .INVAL => return error.BadPathName,
+            .BADF => unreachable,
+            .ACCES => return error.AccessDenied,
+            .FBIG => return error.FileTooBig,
+            .OVERFLOW => return error.FileTooBig,
+            .ISDIR => return error.IsDir,
+            .LOOP => return error.SymLinkLoop,
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NAMETOOLONG => return error.NameTooLong,
+            .NFILE => return error.SystemFdQuotaExceeded,
+            .NODEV => return error.NoDevice,
+            .NOENT => return error.FileNotFound,
+            .SRCH => return error.FileNotFound,
+            .NOMEM => return error.SystemResources,
+            .NOSPC => return error.NoSpaceLeft,
+            .NOTDIR => return error.NotDir,
+            .PERM => return error.PermissionDenied,
+            .EXIST => return error.PathAlreadyExists,
+            .BUSY => return error.DeviceBusy,
+            .OPNOTSUPP => return error.FileLocksUnsupported,
+            .AGAIN => return error.WouldBlock,
+            .TXTBSY => return error.FileBusy,
+            .NXIO => return error.NoDevice,
+            .ROFS => return error.ReadOnlyFileSystem,
+            .ILSEQ => return error.BadPathName,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -519,17 +507,19 @@ pub const FTruncateError = error{
 
 /// Truncate or extend a file to the given length.
 pub fn ftruncate(fd: fd_t, length: u64) FTruncateError!void {
-    const rc = linux.ftruncate(fd, @bitCast(length));
-    switch (errno(rc)) {
-        .SUCCESS => return,
-        .INTR => tail return ftruncate(fd, length),
-        .FBIG => return error.FileTooBig,
-        .IO => return error.InputOutput,
-        .PERM => return error.PermissionDenied,
-        .TXTBSY => return error.FileBusy,
-        .BADF => unreachable, // Handle not open for writing
-        .INVAL => return error.NonResizable, // This is returned for /dev/null for example.
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = linux.ftruncate(fd, @bitCast(length));
+        switch (errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .FBIG => return error.FileTooBig,
+            .IO => return error.InputOutput,
+            .PERM => return error.PermissionDenied,
+            .TXTBSY => return error.FileBusy,
+            .BADF => unreachable, // Handle not open for writing
+            .INVAL => return error.NonResizable, // This is returned for /dev/null for example.
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -582,14 +572,16 @@ pub fn dup(old_fd: fd_t) DupError!fd_t {
 }
 
 pub fn dup2(old_fd: fd_t, new_fd: fd_t) DupError!void {
-    const rc = linux.dup2(old_fd, new_fd);
-    switch (errno(rc)) {
-        .SUCCESS => return,
-        .BUSY, .INTR => tail return dup2(old_fd, new_fd),
-        .INVAL => unreachable, // invalid parameters passed to dup2
-        .MFILE => return error.ProcessFdQuotaExceeded,
-        .BADF => unreachable, // invalid file descriptor
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = linux.dup2(old_fd, new_fd);
+        switch (errno(rc)) {
+            .SUCCESS => return,
+            .BUSY, .INTR => continue,
+            .INVAL => unreachable, // invalid parameters passed to dup2
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .BADF => unreachable, // invalid file descriptor
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -604,19 +596,16 @@ pub fn pipe() PipeError![2]fd_t {
 }
 
 pub fn pipe2(flags: O) PipeError![2]fd_t {
-    const cell = linux.Scratch([2]fd_t).zeroed();
-    return unsafe blk: {
-        const fds = cell.ptr();
-        const rc = linux.pipe2(fds, flags);
-        switch (errno(rc)) {
-            .SUCCESS => break :blk fds.*,
-            .INVAL => unreachable, // Invalid flags
-            .NFILE => return error.SystemFdQuotaExceeded,
-            .MFILE => return error.ProcessFdQuotaExceeded,
-            .FAULT => unreachable, // Invalid fds pointer
-            else => |err| return unexpectedErrno(err),
-        }
-    };
+    var fds: [2]fd_t = .{ 0, 0 };
+    const rc = unsafe(linux.pipe2(@ptrCast(&fds), flags));
+    switch (errno(rc)) {
+        .SUCCESS => return fds,
+        .INVAL => unreachable, // Invalid flags
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .FAULT => unreachable, // Invalid fds pointer
+        else => |err| return unexpectedErrno(err),
+    }
 }
 
 pub const MemFdCreateError = error{
@@ -629,9 +618,7 @@ pub const MemFdCreateError = error{
 /// Creates an anonymous file that lives in memory (`name` is only a label, up to 249 bytes); `flags` is
 /// `linux.MFD.CLOEXEC` and friends.
 pub fn memfd_createZ(name: [:0]u8, flags: u32) MemFdCreateError!fd_t {
-    const rc = unsafe blk: {
-        break :blk linux.memfd_create(cstr(name), flags);
-    };
+    const rc = unsafe(linux.memfd_create(cstr(name), flags));
     switch (errno(rc)) {
         .SUCCESS => return @intCast(rc),
         .FAULT => unreachable, // name has invalid memory
@@ -672,22 +659,22 @@ pub fn fcntl_setfl(fd: fd_t, flags: usize) FcntlError!void {
 
 /// `fcntl` with a command whose argument is an integer.
 fn fcntlInt(fd: fd_t, cmd: i32, arg: usize) FcntlError!usize {
-    const rc = unsafe blk: {
-        break :blk linux.fcntl(fd, cmd, arg);
-    };
-    switch (errno(rc)) {
-        .SUCCESS => return rc,
-        .INTR => tail return fcntlInt(fd, cmd, arg),
-        .AGAIN, .ACCES => return error.Locked,
-        .BADF => unreachable,
-        .BUSY => return error.FileBusy,
-        .INVAL => unreachable, // invalid parameters
-        .PERM => return error.PermissionDenied,
-        .MFILE => return error.ProcessFdQuotaExceeded,
-        .NOTDIR => unreachable, // invalid parameter
-        .DEADLK => return error.DeadLock,
-        .NOLCK => return error.LockedRegionLimitExceeded,
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = unsafe(linux.fcntl(fd, cmd, arg));
+        switch (errno(rc)) {
+            .SUCCESS => return rc,
+            .INTR => continue,
+            .AGAIN, .ACCES => return error.Locked,
+            .BADF => unreachable,
+            .BUSY => return error.FileBusy,
+            .INVAL => unreachable, // invalid parameters
+            .PERM => return error.PermissionDenied,
+            .MFILE => return error.ProcessFdQuotaExceeded,
+            .NOTDIR => unreachable, // invalid parameter
+            .DEADLK => return error.DeadLock,
+            .NOLCK => return error.LockedRegionLimitExceeded,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -703,19 +690,16 @@ pub const FStatError = error{
 
 /// Return information about a file descriptor.
 pub fn fstat(fd: fd_t) FStatError!Stat {
-    const cell = linux.Scratch(Stat).zeroed();
-    return unsafe blk: {
-        const st = cell.ptr();
-        const rc = linux.fstat(fd, st);
-        switch (errno(rc)) {
-            .SUCCESS => break :blk st.*,
-            .INVAL => unreachable,
-            .BADF => unreachable, // Always a race condition.
-            .NOMEM => return error.SystemResources,
-            .ACCES => return error.AccessDenied,
-            else => |err| return unexpectedErrno(err),
-        }
-    };
+    var st: Stat = .{};
+    const rc = unsafe(linux.fstat(fd, @ptrCast(&st)));
+    switch (errno(rc)) {
+        .SUCCESS => return st,
+        .INVAL => unreachable,
+        .BADF => unreachable, // Always a race condition.
+        .NOMEM => return error.SystemResources,
+        .ACCES => return error.AccessDenied,
+        else => |err| return unexpectedErrno(err),
+    }
 }
 
 pub const FStatAtError = FStatError || PathError || error{ FileNotFound, NotDir, SymLinkLoop };
@@ -723,25 +707,19 @@ pub const FStatAtError = FStatError || PathError || error{ FileNotFound, NotDir,
 /// Similar to `fstat`, but returns stat for a path relative to the directory `dirfd`.
 /// `flags` is `0` or `AT.SYMLINK_NOFOLLOW`.
 pub fn fstatat(dirfd: fd_t, pathname: []u8, flags: u32) FStatAtError!Stat {
-    const buf = PathBuf.zeroed();
-    return unsafe blk: {
-        const path = try toPosixPath(&buf, pathname);
-        break :blk fstatatC(dirfd, path, flags);
-    };
+    const path = try toPosixPath(pathname);
+    return unsafe(fstatatC(dirfd, cbuf(&path), flags));
 }
 
 pub fn fstatatZ(dirfd: fd_t, pathname: [:0]u8, flags: u32) FStatAtError!Stat {
-    return unsafe blk: {
-        break :blk fstatatC(dirfd, cstr(pathname), flags);
-    };
+    return unsafe(fstatatC(dirfd, cstr(pathname), flags));
 }
 
 unsafe fn fstatatC(dirfd: fd_t, path: [*:0]raw const u8, flags: u32) FStatAtError!Stat {
-    const cell = linux.Scratch(Stat).zeroed();
-    const st = cell.ptr();
-    const rc = linux.newfstatat(dirfd, path, st, flags);
+    var st: Stat = .{};
+    const rc = linux.newfstatat(dirfd, path, @ptrCast(&st), flags);
     switch (errno(rc)) {
-        .SUCCESS => return st.*,
+        .SUCCESS => return st,
         .INVAL => unreachable,
         .BADF => unreachable, // Always a race condition.
         .NOMEM => return error.SystemResources,
@@ -782,39 +760,36 @@ pub const MakeDirError = error{
 
 /// Create a directory. `mode` is the permissions bits (before the process's umask).
 pub fn mkdirat(dir_fd: fd_t, dir_path: []u8, mode: mode_t) MakeDirError!void {
-    const buf = PathBuf.zeroed();
-    return unsafe blk: {
-        const path = try toPosixPath(&buf, dir_path);
-        break :blk mkdiratC(dir_fd, path, mode);
-    };
+    const path = try toPosixPath(dir_path);
+    return unsafe(mkdiratC(dir_fd, cbuf(&path), mode));
 }
 
 pub fn mkdiratZ(dir_fd: fd_t, dir_path: [:0]u8, mode: mode_t) MakeDirError!void {
-    return unsafe blk: {
-        break :blk mkdiratC(dir_fd, cstr(dir_path), mode);
-    };
+    return unsafe(mkdiratC(dir_fd, cstr(dir_path), mode));
 }
 
 unsafe fn mkdiratC(dir_fd: fd_t, dir_path: [*:0]raw const u8, mode: mode_t) MakeDirError!void {
-    const rc = linux.mkdirat(dir_fd, dir_path, mode);
-    switch (errno(rc)) {
-        .SUCCESS => return,
-        .INTR => tail return mkdiratC(dir_fd, dir_path, mode),
-        .ACCES => return error.AccessDenied,
-        .BADF => unreachable,
-        .PERM => return error.PermissionDenied,
-        .DQUOT => return error.DiskQuota,
-        .EXIST => return error.PathAlreadyExists,
-        .FAULT => unreachable,
-        .LOOP => return error.SymLinkLoop,
-        .MLINK => return error.LinkQuotaExceeded,
-        .NAMETOOLONG => return error.NameTooLong,
-        .NOENT => return error.FileNotFound,
-        .NOMEM => return error.SystemResources,
-        .NOSPC => return error.NoSpaceLeft,
-        .NOTDIR => return error.NotDir,
-        .ROFS => return error.ReadOnlyFileSystem,
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = linux.mkdirat(dir_fd, dir_path, mode);
+        switch (errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .ACCES => return error.AccessDenied,
+            .BADF => unreachable,
+            .PERM => return error.PermissionDenied,
+            .DQUOT => return error.DiskQuota,
+            .EXIST => return error.PathAlreadyExists,
+            .FAULT => unreachable,
+            .LOOP => return error.SymLinkLoop,
+            .MLINK => return error.LinkQuotaExceeded,
+            .NAMETOOLONG => return error.NameTooLong,
+            .NOENT => return error.FileNotFound,
+            .NOMEM => return error.SystemResources,
+            .NOSPC => return error.NoSpaceLeft,
+            .NOTDIR => return error.NotDir,
+            .ROFS => return error.ReadOnlyFileSystem,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -839,41 +814,38 @@ pub const UnlinkError = error{
 
 /// Delete a name and possibly the file it refers to. With `flags` `AT.REMOVEDIR`, removes a directory.
 pub fn unlinkat(dir_fd: fd_t, file_path: []u8, flags: u32) UnlinkError!void {
-    const buf = PathBuf.zeroed();
-    return unsafe blk: {
-        const path = try toPosixPath(&buf, file_path);
-        break :blk unlinkatC(dir_fd, path, flags);
-    };
+    const path = try toPosixPath(file_path);
+    return unsafe(unlinkatC(dir_fd, cbuf(&path), flags));
 }
 
 pub fn unlinkatZ(dir_fd: fd_t, file_path: [:0]u8, flags: u32) UnlinkError!void {
-    return unsafe blk: {
-        break :blk unlinkatC(dir_fd, cstr(file_path), flags);
-    };
+    return unsafe(unlinkatC(dir_fd, cstr(file_path), flags));
 }
 
 unsafe fn unlinkatC(dir_fd: fd_t, file_path: [*:0]raw const u8, flags: u32) UnlinkError!void {
-    const rc = linux.unlinkat(dir_fd, file_path, flags);
-    switch (errno(rc)) {
-        .SUCCESS => return,
-        .INTR => tail return unlinkatC(dir_fd, file_path, flags),
-        .ACCES => return error.AccessDenied,
-        .PERM => return error.PermissionDenied,
-        .BUSY => return error.FileBusy,
-        .FAULT => unreachable,
-        .IO => return error.FileSystem,
-        .ISDIR => return error.IsDir,
-        .LOOP => return error.SymLinkLoop,
-        .NAMETOOLONG => return error.NameTooLong,
-        .NOENT => return error.FileNotFound,
-        .NOTDIR => return error.NotDir,
-        .NOMEM => return error.SystemResources,
-        .ROFS => return error.ReadOnlyFileSystem,
-        .EXIST => return error.DirNotEmpty,
-        .NOTEMPTY => return error.DirNotEmpty,
-        .INVAL => return error.BadPathName, // invalid flags, or pathname has . as last component
-        .BADF => unreachable, // always a race condition
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = linux.unlinkat(dir_fd, file_path, flags);
+        switch (errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .ACCES => return error.AccessDenied,
+            .PERM => return error.PermissionDenied,
+            .BUSY => return error.FileBusy,
+            .FAULT => unreachable,
+            .IO => return error.FileSystem,
+            .ISDIR => return error.IsDir,
+            .LOOP => return error.SymLinkLoop,
+            .NAMETOOLONG => return error.NameTooLong,
+            .NOENT => return error.FileNotFound,
+            .NOTDIR => return error.NotDir,
+            .NOMEM => return error.SystemResources,
+            .ROFS => return error.ReadOnlyFileSystem,
+            .EXIST => return error.DirNotEmpty,
+            .NOTEMPTY => return error.DirNotEmpty,
+            .INVAL => return error.BadPathName, // invalid flags, or pathname has . as last component
+            .BADF => unreachable, // always a race condition
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -906,40 +878,38 @@ pub const RenameError = error{
 
 /// Change the name or location of a file.
 pub fn renameat(old_dir_fd: fd_t, old_path: []u8, new_dir_fd: fd_t, new_path: []u8) RenameError!void {
-    const old_buf = PathBuf.zeroed();
-    const new_buf = PathBuf.zeroed();
-    return unsafe blk: {
-        const old = try toPosixPath(&old_buf, old_path);
-        const new = try toPosixPath(&new_buf, new_path);
-        break :blk renameatC(old_dir_fd, old, new_dir_fd, new);
-    };
+    const old = try toPosixPath(old_path);
+    const new = try toPosixPath(new_path);
+    return unsafe(renameatC(old_dir_fd, cbuf(&old), new_dir_fd, cbuf(&new)));
 }
 
 unsafe fn renameatC(old_dir_fd: fd_t, old_path: [*:0]raw const u8, new_dir_fd: fd_t, new_path: [*:0]raw const u8) RenameError!void {
-    const rc = linux.renameat(old_dir_fd, old_path, new_dir_fd, new_path);
-    switch (errno(rc)) {
-        .SUCCESS => return,
-        .INTR => tail return renameatC(old_dir_fd, old_path, new_dir_fd, new_path),
-        .ACCES => return error.AccessDenied,
-        .PERM => return error.PermissionDenied,
-        .BUSY => return error.FileBusy,
-        .DQUOT => return error.DiskQuota,
-        .FAULT => unreachable,
-        .INVAL => unreachable,
-        .ISDIR => return error.IsDir,
-        .LOOP => return error.SymLinkLoop,
-        .MLINK => return error.LinkQuotaExceeded,
-        .NAMETOOLONG => return error.NameTooLong,
-        .NOENT => return error.FileNotFound,
-        .NOTDIR => return error.NotDir,
-        .NOMEM => return error.SystemResources,
-        .NOSPC => return error.NoSpaceLeft,
-        .EXIST => return error.PathAlreadyExists,
-        .NOTEMPTY => return error.PathAlreadyExists,
-        .ROFS => return error.ReadOnlyFileSystem,
-        .XDEV => return error.RenameAcrossMountPoints,
-        .BADF => unreachable,
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = linux.renameat(old_dir_fd, old_path, new_dir_fd, new_path);
+        switch (errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .ACCES => return error.AccessDenied,
+            .PERM => return error.PermissionDenied,
+            .BUSY => return error.FileBusy,
+            .DQUOT => return error.DiskQuota,
+            .FAULT => unreachable,
+            .INVAL => unreachable,
+            .ISDIR => return error.IsDir,
+            .LOOP => return error.SymLinkLoop,
+            .MLINK => return error.LinkQuotaExceeded,
+            .NAMETOOLONG => return error.NameTooLong,
+            .NOENT => return error.FileNotFound,
+            .NOTDIR => return error.NotDir,
+            .NOMEM => return error.SystemResources,
+            .NOSPC => return error.NoSpaceLeft,
+            .EXIST => return error.PathAlreadyExists,
+            .NOTEMPTY => return error.PathAlreadyExists,
+            .ROFS => return error.ReadOnlyFileSystem,
+            .XDEV => return error.RenameAcrossMountPoints,
+            .BADF => unreachable,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -968,31 +938,30 @@ pub fn access(path: []u8, mode: u32) AccessError!void {
 /// `access` for a path relative to the directory `dir_fd`; `flags` are those of the kernel's `faccessat2`
 /// (`AT.SYMLINK_NOFOLLOW`, `AT.EACCESS`...).
 pub fn faccessat(dir_fd: fd_t, path: []u8, mode: u32, flags: u32) AccessError!void {
-    const buf = PathBuf.zeroed();
-    return unsafe blk: {
-        const p = try toPosixPath(&buf, path);
-        break :blk faccessatC(dir_fd, p, mode, flags);
-    };
+    const p = try toPosixPath(path);
+    return unsafe(faccessatC(dir_fd, cbuf(&p), mode, flags));
 }
 
 unsafe fn faccessatC(dir_fd: fd_t, path: [*:0]raw const u8, mode: u32, flags: u32) AccessError!void {
-    const rc = linux.faccessat(dir_fd, path, mode, flags);
-    switch (errno(rc)) {
-        .SUCCESS => return,
-        .INTR => tail return faccessatC(dir_fd, path, mode, flags),
-        .ACCES => return error.AccessDenied,
-        .PERM => return error.PermissionDenied,
-        .ROFS => return error.ReadOnlyFileSystem,
-        .LOOP => return error.SymLinkLoop,
-        .TXTBSY => return error.FileBusy,
-        .NOTDIR => return error.FileNotFound,
-        .NOENT => return error.FileNotFound,
-        .NAMETOOLONG => return error.NameTooLong,
-        .INVAL => unreachable,
-        .FAULT => unreachable,
-        .IO => return error.InputOutput,
-        .NOMEM => return error.SystemResources,
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = linux.faccessat(dir_fd, path, mode, flags);
+        switch (errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .ACCES => return error.AccessDenied,
+            .PERM => return error.PermissionDenied,
+            .ROFS => return error.ReadOnlyFileSystem,
+            .LOOP => return error.SymLinkLoop,
+            .TXTBSY => return error.FileBusy,
+            .NOTDIR => return error.FileNotFound,
+            .NOENT => return error.FileNotFound,
+            .NAMETOOLONG => return error.NameTooLong,
+            .INVAL => unreachable,
+            .FAULT => unreachable,
+            .IO => return error.InputOutput,
+            .NOMEM => return error.SystemResources,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -1007,27 +976,26 @@ pub const ChangeCurDirError = error{
 
 /// Changes the current working directory of the calling process.
 pub fn chdir(dir_path: []u8) ChangeCurDirError!void {
-    const buf = PathBuf.zeroed();
-    return unsafe blk: {
-        const p = try toPosixPath(&buf, dir_path);
-        break :blk chdirC(p);
-    };
+    const p = try toPosixPath(dir_path);
+    return unsafe(chdirC(cbuf(&p)));
 }
 
 unsafe fn chdirC(dir_path: [*:0]raw const u8) ChangeCurDirError!void {
-    const rc = linux.chdir(dir_path);
-    switch (errno(rc)) {
-        .SUCCESS => return,
-        .INTR => tail return chdirC(dir_path),
-        .ACCES => return error.AccessDenied,
-        .IO => return error.FileSystem,
-        .LOOP => return error.SymLinkLoop,
-        .NAMETOOLONG => return error.NameTooLong,
-        .NOENT => return error.FileNotFound,
-        .NOMEM => return error.SystemResources,
-        .NOTDIR => return error.NotDir,
-        .FAULT => unreachable,
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = linux.chdir(dir_path);
+        switch (errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .ACCES => return error.AccessDenied,
+            .IO => return error.FileSystem,
+            .LOOP => return error.SymLinkLoop,
+            .NAMETOOLONG => return error.NameTooLong,
+            .NOENT => return error.FileNotFound,
+            .NOMEM => return error.SystemResources,
+            .NOTDIR => return error.NotDir,
+            .FAULT => unreachable,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -1039,28 +1007,16 @@ pub const GetCwdError = error{
 /// The absolute path of the working directory (`getcwd`), as an owned slice (without a terminator).
 /// A path longer than `PATH_MAX` is `error.NameTooLong`.
 pub fn getcwdAlloc(allocator: Allocator) (GetCwdError || Allocator.Error)!unique OwnedSlice(u8) {
-    const cell = PathBuf.zeroed();
-    const len = unsafe blk: {
-        const buf = cell.ptr();
-        const rc = linux.getcwd(buf, PATH_MAX);
-        switch (errno(rc)) {
-            .SUCCESS => break :blk rc - 1, // the kernel counts the terminator
-            .FAULT => unreachable,
-            .NOENT => return error.CurrentWorkingDirectoryUnlinked,
-            .RANGE => return error.NameTooLong,
-            else => |err| return unexpectedErrno(err),
-        }
+    var buf: [PATH_MAX]u8 = for (0..PATH_MAX) |_| 0;
+    const rc = unsafe(linux.getcwd(@ptrCast(&buf), PATH_MAX));
+    const len = switch (errno(rc)) {
+        .SUCCESS => rc - 1, // the kernel counts the terminator
+        .FAULT => unreachable,
+        .NOENT => return error.CurrentWorkingDirectoryUnlinked,
+        .RANGE => return error.NameTooLong,
+        else => |err| return unexpectedErrno(err),
     };
-    return unsafe blk: {
-        break :blk dupeRaw(allocator, cell.ptr(), len);
-    };
-}
-
-/// A new owned copy of `n` bytes at `src`.
-unsafe fn dupeRaw(allocator: Allocator, src: [*]raw u8, n: usize) Allocator.Error!unique OwnedSlice(u8) {
-    const out = try allocator.alloc(u8, n, 0);
-    for (0..n) |i| out.ptr[i] = src[i];
-    return move out;
+    return allocator.dupe(u8, buf[0..len]);
 }
 
 pub const ReadLinkError = error{
@@ -1076,29 +1032,24 @@ pub const ReadLinkError = error{
 /// The target of the symbolic link `file_path` (relative to `dir_fd`), as an owned slice. A target longer
 /// than `PATH_MAX` is cut off, as in Zig's buffer-based `readlinkat`.
 pub fn readlinkatAlloc(allocator: Allocator, dir_fd: fd_t, file_path: []u8) (ReadLinkError || Allocator.Error)!unique OwnedSlice(u8) {
-    const path_buf = PathBuf.zeroed();
-    const out_buf = PathBuf.zeroed();
-    const len = unsafe blk: {
-        const path = try toPosixPath(&path_buf, file_path);
-        const rc = linux.readlinkat(dir_fd, path, out_buf.ptr(), PATH_MAX);
-        switch (errno(rc)) {
-            .SUCCESS => break :blk rc,
-            .ACCES => return error.AccessDenied,
-            .FAULT => unreachable,
-            .INVAL => return error.NotLink,
-            .IO => return error.FileSystem,
-            .LOOP => return error.SymLinkLoop,
-            .NAMETOOLONG => unreachable, // Handled by toPosixPath()
-            .NOENT => return error.FileNotFound,
-            .NOMEM => return error.SystemResources,
-            .NOTDIR => return error.NotDir,
-            .BADF => unreachable,
-            else => |err| return unexpectedErrno(err),
-        }
+    const path = try toPosixPath(file_path);
+    var out_buf: [PATH_MAX]u8 = for (0..PATH_MAX) |_| 0;
+    const rc = unsafe(linux.readlinkat(dir_fd, cbuf(&path), @ptrCast(&out_buf), PATH_MAX));
+    const len = switch (errno(rc)) {
+        .SUCCESS => rc,
+        .ACCES => return error.AccessDenied,
+        .FAULT => unreachable,
+        .INVAL => return error.NotLink,
+        .IO => return error.FileSystem,
+        .LOOP => return error.SymLinkLoop,
+        .NAMETOOLONG => unreachable, // Handled by toPosixPath()
+        .NOENT => return error.FileNotFound,
+        .NOMEM => return error.SystemResources,
+        .NOTDIR => return error.NotDir,
+        .BADF => unreachable,
+        else => |err| return unexpectedErrno(err),
     };
-    return unsafe blk: {
-        break :blk dupeRaw(allocator, out_buf.ptr(), len);
-    };
+    return allocator.dupe(u8, out_buf[0..len]);
 }
 
 pub fn readlinkAlloc(allocator: Allocator, file_path: []u8) (ReadLinkError || Allocator.Error)!unique OwnedSlice(u8) {
@@ -1121,35 +1072,33 @@ pub const SymLinkError = error{
 
 /// Creates a symbolic link at `sym_link_path` pointing at `target_path`.
 pub fn symlinkat(target_path: []u8, new_dir_fd: fd_t, sym_link_path: []u8) SymLinkError!void {
-    const target_buf = PathBuf.zeroed();
-    const link_buf = PathBuf.zeroed();
-    return unsafe blk: {
-        const target = try toPosixPath(&target_buf, target_path);
-        const link = try toPosixPath(&link_buf, sym_link_path);
-        break :blk symlinkatC(target, new_dir_fd, link);
-    };
+    const target = try toPosixPath(target_path);
+    const link = try toPosixPath(sym_link_path);
+    return unsafe(symlinkatC(cbuf(&target), new_dir_fd, cbuf(&link)));
 }
 
 unsafe fn symlinkatC(target_path: [*:0]raw const u8, new_dir_fd: fd_t, sym_link_path: [*:0]raw const u8) SymLinkError!void {
-    const rc = linux.symlinkat(target_path, new_dir_fd, sym_link_path);
-    switch (errno(rc)) {
-        .SUCCESS => return,
-        .INTR => tail return symlinkatC(target_path, new_dir_fd, sym_link_path),
-        .FAULT => unreachable,
-        .INVAL => unreachable,
-        .ACCES => return error.AccessDenied,
-        .PERM => return error.PermissionDenied,
-        .DQUOT => return error.DiskQuota,
-        .EXIST => return error.PathAlreadyExists,
-        .IO => return error.FileSystem,
-        .LOOP => return error.SymLinkLoop,
-        .NAMETOOLONG => return error.NameTooLong,
-        .NOENT => return error.FileNotFound,
-        .NOTDIR => return error.NotDir,
-        .NOMEM => return error.SystemResources,
-        .NOSPC => return error.NoSpaceLeft,
-        .ROFS => return error.ReadOnlyFileSystem,
-        else => |err| return unexpectedErrno(err),
+    while (true) {
+        const rc = linux.symlinkat(target_path, new_dir_fd, sym_link_path);
+        switch (errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            .FAULT => unreachable,
+            .INVAL => unreachable,
+            .ACCES => return error.AccessDenied,
+            .PERM => return error.PermissionDenied,
+            .DQUOT => return error.DiskQuota,
+            .EXIST => return error.PathAlreadyExists,
+            .IO => return error.FileSystem,
+            .LOOP => return error.SymLinkLoop,
+            .NAMETOOLONG => return error.NameTooLong,
+            .NOENT => return error.FileNotFound,
+            .NOTDIR => return error.NotDir,
+            .NOMEM => return error.SystemResources,
+            .NOSPC => return error.NoSpaceLeft,
+            .ROFS => return error.ReadOnlyFileSystem,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
@@ -1249,17 +1198,12 @@ pub const Mapping = struct {
 
     /// Unmaps the memory.
     pub fn deinit(self: unique Mapping) void {
-        unsafe {
-            munmap(self.ptr, self.len);
-        }
+        unsafe(munmap(self.ptr, self.len));
     }
 
     /// The mapped bytes, for reading. A mapping of a file changes when the file does.
     pub fn asSlice(self: &Mapping) []u8 {
-        return unsafe blk: {
-            const ro: [*]raw const u8 = self.ptr;
-            break :blk ro[0..self.len];
-        };
+        return unsafe(@as([*]raw const u8, self.ptr)[0..self.len]);
     }
 
     /// Writes `value` at `index` (only for a mapping made writable).
@@ -1281,19 +1225,21 @@ pub fn mapFile(fd: fd_t, length: usize, offset: u64, writable: bool) MMapError!u
     if (st.size < 0) return error.InvalidArgument;
     const file_size: u64 = @intCast(st.size);
     if (offset > file_size or @as(u64, length) > file_size - offset) return error.InvalidArgument;
-    return unsafe blk: {
-        const ptr = try mmap(null, length, .{ .READ = true, .WRITE = writable }, .{ .TYPE = .PRIVATE }, fd, offset);
-        break :blk .{ .ptr = ptr, .len = length, .writable = writable };
-    };
+    return unsafe(.{
+        .ptr = try mmap(null, length, .{ .READ = true, .WRITE = writable }, .{ .TYPE = .PRIVATE }, fd, offset),
+        .len = length,
+        .writable = writable,
+    });
 }
 
 /// Maps `length` bytes of zero-filled, writable memory that is not backed by a file.
 pub fn mapAnonymous(length: usize) MMapError!unique Mapping {
     if (length == 0) return error.InvalidArgument;
-    return unsafe blk: {
-        const ptr = try mmap(null, length, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-        break :blk .{ .ptr = ptr, .len = length, .writable = true };
-    };
+    return unsafe(.{
+        .ptr = try mmap(null, length, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0),
+        .len = length,
+        .writable = true,
+    });
 }
 
 // ---- time ------------------------------------------------------------------------------------------------
@@ -1301,54 +1247,43 @@ pub fn mapAnonymous(length: usize) MMapError!unique Mapping {
 pub const ClockGetTimeError = error{UnsupportedClock} || UnexpectedError;
 
 pub fn clock_gettime(clock_id: clockid_t) ClockGetTimeError!timespec {
-    const cell = linux.Scratch(timespec).zeroed();
-    return unsafe blk: {
-        const tp = cell.ptr();
-        const rc = linux.clock_gettime(clock_id, tp);
-        switch (errno(rc)) {
-            .SUCCESS => break :blk tp.*,
-            .FAULT => unreachable,
-            .INVAL => return error.UnsupportedClock,
-            else => |err| return unexpectedErrno(err),
-        }
+    var tp: timespec = .{};
+    const rc = unsafe(linux.clock_gettime(clock_id, @ptrCast(&tp)));
+    return switch (errno(rc)) {
+        .SUCCESS => tp,
+        .FAULT => unreachable,
+        .INVAL => return error.UnsupportedClock,
+        else => |err| unexpectedErrno(err),
     };
 }
 
 pub fn clock_getres(clock_id: clockid_t) ClockGetTimeError!timespec {
-    const cell = linux.Scratch(timespec).zeroed();
-    return unsafe blk: {
-        const tp = cell.ptr();
-        const rc = linux.clock_getres(clock_id, tp);
-        switch (errno(rc)) {
-            .SUCCESS => break :blk tp.*,
-            .FAULT => unreachable,
-            .INVAL => return error.UnsupportedClock,
-            else => |err| return unexpectedErrno(err),
-        }
+    var tp: timespec = .{};
+    const rc = unsafe(linux.clock_getres(clock_id, @ptrCast(&tp)));
+    return switch (errno(rc)) {
+        .SUCCESS => tp,
+        .FAULT => unreachable,
+        .INVAL => return error.UnsupportedClock,
+        else => |err| unexpectedErrno(err),
     };
 }
 
 /// Sleeps for the given time; when a signal interrupts it, sleeps for what is left.
 pub fn nanosleep(seconds: u64, nanoseconds: u64) void {
     // A request longer than `i64` seconds is capped: that is longer than anyone will wait.
-    const sec: i64 = @intCast(@min(seconds, @as(u64, std.math.maxInt(i64))));
-    nanosleepFrom(sec, @intCast(@min(nanoseconds, 999_999_999)));
-}
-
-fn nanosleepFrom(sec: i64, nsec: i64) void {
-    const req = linux.Scratch(timespec).zeroed();
-    const rem = linux.Scratch(timespec).zeroed();
-    const left = unsafe blk: {
-        req.ptr().* = .{ .sec = sec, .nsec = nsec };
-        const rc = linux.nanosleep(req.ptr(), rem.ptr());
-        switch (errno(rc)) {
-            .SUCCESS => break :blk null,
-            .INTR => break :blk rem.ptr().*,
-            // Invalid values (`INVAL`) and anything else: there is nothing to wait for.
-            else => break :blk null,
-        }
+    var req: timespec = .{
+        .sec = @intCast(@min(seconds, @as(u64, std.math.maxInt(i64)))),
+        .nsec = @intCast(@min(nanoseconds, 999_999_999)),
     };
-    if (left) |l| tail return nanosleepFrom(l.sec, l.nsec);
+    var rem: timespec = .{};
+    while (true) {
+        const rc = unsafe(linux.nanosleep(@ptrCast(&req), @ptrCast(&rem)));
+        switch (errno(rc)) {
+            .INTR => req = rem,
+            // SUCCESS, invalid values (`INVAL`), and anything else: there is nothing left to wait for.
+            else => return,
+        }
+    }
 }
 
 // ---- random, process ---------------------------------------------------------------------------------------
@@ -1357,38 +1292,38 @@ pub const GetRandomError = error{} || UnexpectedError;
 
 /// Fills the first `len` bytes at `buf` with random bytes from the kernel.
 unsafe fn getrandomRaw(buf: [*]raw u8, len: usize) GetRandomError!void {
-    if (len == 0) return;
-    const rc = linux.getrandom(buf, @min(len, 256), 0);
-    switch (errno(rc)) {
-        .SUCCESS => tail return getrandomRaw(buf + rc, len - rc),
-        .INTR => tail return getrandomRaw(buf, len),
-        .INVAL => unreachable,
-        .FAULT => unreachable,
-        .NOSYS => return error.Unexpected,
-        else => |err| return unexpectedErrno(err),
+    var dst = buf;
+    var rem = len;
+    while (rem > 0) {
+        const rc = linux.getrandom(dst, @min(rem, 256), 0);
+        switch (errno(rc)) {
+            .SUCCESS => {
+                dst += rc;
+                rem -= rc;
+            },
+            .INTR => continue,
+            .INVAL => unreachable,
+            .FAULT => unreachable,
+            .NOSYS => return error.Unexpected,
+            else => |err| return unexpectedErrno(err),
+        }
     }
 }
 
 /// `N` random bytes from the kernel's generator. (Zig's `getrandom(buffer)` fills a buffer.)
 pub fn getrandom(comptime N: usize) GetRandomError![N]u8 {
-    const cell = linux.ByteScratch(N).zeroed();
-    return unsafe blk: {
-        const buf = cell.ptr();
-        try getrandomRaw(buf, N);
-        const whole: *raw [N]u8 = @ptrCast(buf);
-        break :blk whole.*;
-    };
+    var out: [N]u8 = for (0..N) |_| 0;
+    try unsafe(getrandomRaw(@ptrCast(&out), N));
+    return out;
 }
 
 /// `len` random bytes in an owned slice.
 pub fn getrandomAlloc(allocator: Allocator, len: usize) (GetRandomError || Allocator.Error)!unique OwnedSlice(u8) {
     const out = try allocator.alloc(u8, len, 0);
-    unsafe {
-        getrandomRaw(out.ptr, len) catch |err| {
-            allocator.free(u8, move out);
-            return err;
-        };
-    }
+    unsafe(getrandomRaw(out.ptr, len)) catch |err| {
+        allocator.free(u8, move out);
+        return err;
+    };
     return move out;
 }
 
@@ -1491,7 +1426,7 @@ test "reading a large stream grows the buffer" {
     const fds = try pipe();
     // 10000 bytes: more than the first buffer (4096) and than the default pipe capacity is not an issue (64 KiB).
     const chunk: []u8 = "abcdefghij";
-    try writeNTimes(fds[1], chunk, 1000);
+    for (0..1000) |_| try writeAll(fds[1], chunk);
     close(fds[1]);
     const all = try readToEndAlloc(testing.allocator, fds[0], 1 << 20);
     try testing.expectEqual(@as(usize, 10000), all.len);
@@ -1500,12 +1435,6 @@ test "reading a large stream grows the buffer" {
     try testing.expectEqual(@as(u8, 'b'), all.get(4096 + 5));
     testing.allocator.free(u8, move all);
     close(fds[0]);
-}
-
-fn writeNTimes(fd: fd_t, chunk: []u8, n: usize) !void {
-    if (n == 0) return;
-    try writeAll(fd, chunk);
-    tail return writeNTimes(fd, chunk, n - 1);
 }
 
 test "open errors are the documented ones" {
@@ -1635,16 +1564,16 @@ test "the working directory" {
 test "mmap" {
     // Simple mmap() call with non page-aligned size
     {
-        const map = try mapAnonymous(1234);
+        var map = try mapAnonymous(1234);
         try testing.expectEqual(@as(usize, 1234), map.asSlice().len);
         // By definition the data returned by mmap is zero-filled
         try testing.expectEqual(@as(u8, 0), map.asSlice()[0]);
         try testing.expectEqual(@as(u8, 0), map.asSlice()[1233]);
         // Make sure the memory is writeable as requested
-        const written = map.set(1233, 0x55).set(0, 0x11);
-        try testing.expectEqual(@as(u8, 0x55), written.asSlice()[1233]);
-        try testing.expectEqual(@as(u8, 0x11), written.asSlice()[0]);
-        try testing.expectEqual(@as(u8, 0), written.asSlice()[600]);
+        map = map.set(1233, 0x55).set(0, 0x11);
+        try testing.expectEqual(@as(u8, 0x55), map.asSlice()[1233]);
+        try testing.expectEqual(@as(u8, 0x11), map.asSlice()[0]);
+        try testing.expectEqual(@as(u8, 0), map.asSlice()[600]);
     }
 
     // A file of whole pages, mapped back
@@ -1657,9 +1586,9 @@ test "mmap" {
     const fd = try open(file, .{ .ACCMODE = .RDWR, .CREAT = true }, 0o644);
     const alloc_size: usize = 2 * page_size_min;
     try ftruncate(fd, alloc_size);
-    try pwriteByte(fd, 0, 'A');
-    try pwriteByte(fd, page_size_min, 'B');
-    try pwriteByte(fd, alloc_size - 1, 'C');
+    _ = try pwrite(fd, &.{'A'}, 0);
+    _ = try pwrite(fd, &.{'B'}, page_size_min);
+    _ = try pwrite(fd, &.{'C'}, alloc_size - 1);
 
     {
         const map = try mapFile(fd, alloc_size, 0, false);
@@ -1682,12 +1611,6 @@ test "mmap" {
     try rmdir(dir_path);
     testing.allocator.free(u8, move file_z);
     testing.allocator.free(u8, move dir);
-}
-
-fn pwriteByte(fd: fd_t, offset: u64, byte: u8) !void {
-    const one = try testing.allocator.alloc(u8, 1, byte);
-    _ = try pwrite(fd, one.asSlice(), offset);
-    testing.allocator.free(u8, move one);
 }
 
 /// Maps a file that is open for writing only: refused.

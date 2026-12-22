@@ -1,10 +1,8 @@
-//! `std.math.pow`. From `lib/std/math/pow.zig` (musl-like; the square-and-multiply loop is a tail-recursive
-//! function).
+//! `std.math.pow`. From `lib/std/math/pow.zig`.
 
 const std = @import("../std.gig");
 const math = std.math;
 const expect = std.testing.expect;
-const tu = @import("test_util.gig");
 
 /// Returns x raised to the power of y (x^y).
 ///
@@ -115,65 +113,58 @@ pub fn pow(comptime T: type, x: T, y: T) T {
     }
 
     const r1 = math.modf(@abs(y));
-    const yi0 = r1.ipart;
-    const yf0 = r1.fpart;
+    var yi = r1.ipart;
+    var yf = r1.fpart;
 
-    if (yf0 != 0 and x < 0) {
+    if (yf != 0 and x < 0) {
         return math.nan(T);
     }
-    if (yi0 >= 1 << (@typeInfo(T).float.bits - 1)) {
+    if (yi >= 1 << (@typeInfo(T).float.bits - 1)) {
         return @exp(y * @log(@abs(x)));
     }
 
     // a = a1 * 2^ae (differs from musl: a1 is in [0.5, 1))
     // fractional part first: yf > 0.5 rounds up to the next integer
-    const round_up = yf0 > 0.5;
-    const yf = if (round_up) yf0 - 1 else yf0;
-    const yi = if (round_up) yi0 + 1 else yi0;
-    const a1: T = if (yf0 != 0) @exp(yf * @log(x)) else 1.0;
+    var a1: T = 1.0;
+    var ae: i32 = 0;
+    if (yf != 0) {
+        if (yf > 0.5) {
+            yf -= 1;
+            yi += 1;
+        }
+        a1 = @exp(yf * @log(x));
+    }
 
     // ae is the exponent of a, a1 the significand: x = x1 * 2^xe, x1 in [0.5, 1)
     const r2 = math.frexp(x);
+    var x1 = r2.significand;
+    var xe = r2.exponent;
 
-    // ans = a1 * 2^ae (= 1 for now).
-    const i = @as(@Int(.signed, @typeInfo(T).float.bits), @intFromFloat(yi));
-    const acc = powLoop(T, i, a1, 0, r2.significand, r2.exponent);
-
-    // if y < 0 { ans = 1 / ans; ae = -ae }
-    if (y < 0) {
-        return math.scalbn(1 / acc.a1, -acc.ae);
-    }
-
-    return math.scalbn(acc.a1, acc.ae);
-}
-
-fn Acc(comptime T: type) type {
-    return struct { a1: T, ae: i32 };
-}
-
-/// `for i = yi; i != 0; i >>= 1`: multiply `a1` by `x1` for each set bit, squaring `x1` (and doubling `xe`) each
-/// step, renormalizing `x1` into [0.5, 1).
-fn powLoop(comptime T: type, i: @Int(.signed, @typeInfo(T).float.bits), a1: T, ae: i32, x1: T, xe: i32) Acc(T) {
-    if (i == 0) return .{ .a1 = a1, .ae = ae };
     const overflow_shift = math.floatExponentBits(T) + 1;
-    if (xe < -(1 << overflow_shift) or (1 << overflow_shift) < xe) {
-        // catastrophic overflow: the exponent is all that matters now
-        return .{ .a1 = a1, .ae = ae + xe };
+    var i = @as(@Int(.signed, @typeInfo(T).float.bits), @intFromFloat(yi));
+    while (i != 0) : (i >>= 1) {
+        if (xe < -(1 << overflow_shift) or (1 << overflow_shift) < xe) {
+            // catastrophic overflow: the exponent is all that matters now
+            ae += xe;
+            break;
+        }
+        if (i & 1 == 1) {
+            a1 *= x1;
+            ae += xe;
+        }
+        x1 *= x1;
+        xe <<= 1;
+        if (x1 < 0.5) {
+            x1 += x1;
+            xe -= 1;
+        }
     }
-    const set = i & 1 == 1;
-    const a1_next = if (set) a1 * x1 else a1;
-    const ae_next = if (set) ae + xe else ae;
-    const x1_sq = x1 * x1;
-    const xe_sq = xe << 1;
-    const renorm = x1_sq < 0.5;
-    tail return powLoop(
-        T,
-        i >> 1,
-        a1_next,
-        ae_next,
-        if (renorm) x1_sq + x1_sq else x1_sq,
-        if (renorm) xe_sq - 1 else xe_sq,
-    );
+
+    if (y < 0) {
+        a1 = 1 / a1;
+        ae = -ae;
+    }
+    return math.scalbn(a1, ae);
 }
 
 fn isOddInteger(x: f64) bool {

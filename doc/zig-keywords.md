@@ -1,32 +1,33 @@
 # Zig Keywords Retained in Gig: Reference & C Translation
 
-Gig (forked from Zig `0.17.1` in `src/frontend/tokenizer.zig`) has **52 reserved keywords** in total:
+Gig (forked from Zig `0.17.1` in `src/frontend/tokenizer.zig`) has **53 reserved keywords** in total:
 - **12 new Gig keywords** (`unique`, `move`, `with`, `freeze`, `frozen`, `region`, `scope`, `spawn`, `join`, `tail`, `unsafe`, `raw`), documented in [gig-keywords.md](gig-keywords.md).
-- **40 keywords inherited from Zig `0.17.1`**, documented in this file.
-- **6 removed Zig keywords** (`var`, `threadlocal`, `anyframe`, `nosuspend`, `resume`, `suspend`), which are no longer reserved tokens and are rejected as legacy constructs or ordinary identifiers.
+- **41 keywords inherited from Zig `0.17.1`** (including function-local `var`), documented in this file.
+- **5 removed Zig keywords** (`threadlocal`, `anyframe`, `nosuspend`, `resume`, `suspend`), which are no longer reserved tokens and are rejected as legacy constructs or ordinary identifiers.
 
 *(Note: Builtin primitive type and value names such as `bool`, `void`, `noreturn`, `type`, `anyerror`, `anyopaque`, `comptime_int`, `comptime_float`, `u0`..`u65535`, `i1`..`i65535`, `f16`..`f128`, `usize`, `isize`, `c_int`, `true`, `false`, `null`, and `undefined` are resolved as builtin identifiers in `src/frontend/AstGen.zig` (`primitive_instrs`), not lexer keywords in `Token.keywords`.)*
 
 ---
 
-## Summary of All 40 Retained Zig Keywords
+## Summary of All 41 Retained Zig Keywords
 
 | Keyword | Section | Category | Key Gig Differences vs. Original Zig `0.17.1` |
 |---|---|---|---|
-| `const` | [1.1](#11-const) | Binding & ptr modifier | **Only** binding form (`var` removed); shallow on values (use `frozen` for deep immutability); redundant on safe `[]T` |
+| `const` | [1.1](#11-const) | Binding & ptr modifier | Default binding form (local & global); shallow on values (use `frozen` for deep immutability); redundant on safe `[]T` |
+| `var` | [1.1b](#11b-var) | Local mutable binding | **Function/test-local only** (`= init` mandatory, unused `var` is an error); supports `comptime var`, 17 `op=`, place writes, and `@ptrCast(&place)` (`U1`); forbidden at container scope |
 | `pub` | [1.2](#12-pub) | Visibility modifier | Unchanged; exposes container declarations across files/modules |
-| `fn` | [1.3](#13-fn) | Function decl & type | Supports `unsafe fn` and `region(...)` return clauses; runtime fn pointers are spelled `&fn (...) R` |
+| `fn` | [1.3](#13-fn) | Function decl & type | Supports `unsafe fn` and `region(...)` return clauses (with `F12` single-source fn-ptr coercion); runtime fn pointers are spelled `&fn (...) R` |
 | `return` | [1.4](#14-return) | Control flow | Implicitly `move`s bare affine identifiers; runs `gig_drop`/`region`/`scope` cleanups; checked for borrow escapes |
-| `struct` | [2.1](#21-struct) | Composite type | Affine if any field is affine; supports automatic `deinit(unique Self)` and `pub const must_consume = true`; updated via `with` |
-| `enum` | [2.2](#22-enum) | Sum tag type | Copyable scalar tag; supports exhaustive and `_` non-exhaustive forms with methods |
-| `union` | [2.3](#23-union) | Sum / overlay type | Tagged `union(enum)` is safe and recursively drops affine payloads; untagged/extern `union` field access requires `unsafe` |
+| `struct` | [2.1](#21-struct) | Composite type | Affine if any field is affine; supports header options `struct(.must_consume, .wipe_on_drop, .unsafe_init, ...)` and file-root `struct(...);`; updated via `with` or local `var` |
+| `enum` | [2.2](#22-enum) | Sum tag type | Copyable scalar tag; supports exhaustive and `_` non-exhaustive forms with methods and `enum(..., .must_consume)` |
+| `union` | [2.3](#23-union) | Sum / overlay type | Tagged `union(enum)` is safe, supports header options (including `.wipe_on_drop`), and drops affine payloads; untagged/extern `union` field access requires `unsafe` |
 | `opaque` | [2.4](#24-opaque) | Unsized type | Used behind `&T` or `*raw T` handles; cannot be instantiated by value |
-| `packed` | [2.5](#25-packed) | Layout modifier | Bit-packed integer-backed `packed struct` / `packed union`; bit-range pointers use `*align(N:lo:hi) raw T` |
+| `packed` | [2.5](#25-packed) | Layout modifier | Bit-packed integer-backed `packed struct` / `packed union` (supports `packed struct(Int, .opt)`); bit-range pointers use `*align(N:lo:hi) raw T` |
 | `if` | [3.1](#31-if) | Conditional | `Check.zig` refines null/error states per branch, tracks conditional moves via drop flags, and scopes capture drops |
-| `else` | [3.2](#32-else) | Fallback branch | Used in `if`, `while`, `for`, and `switch`; `else \|_\|` on error unions is rejected |
+| `else` | [3.2](#32-else) | Fallback branch | Used in `if`, `while`, `for` (including `F3` fold `for`), and `switch`; `else \|_\|` on error unions is rejected |
 | `switch` | [3.3](#33-switch) | Pattern match | Exhaustive value/tag matching, ranges `a...b`, labeled `lbl: switch` with `continue :lbl val`; tracks per-prong moves |
-| `while` | [3.4](#34-while) | Conditional loop | `: (continue_expr)` step clause is **removed**; moving an outer affine binding across iterations is rejected |
-| `for` | [3.5](#35-for) | Element/range loop | Multi-sequence & `a..b` iteration; safe slice `*` captures yield immutable borrows (`&T`), not mutable pointers |
+| `while` | [3.4](#34-while) | Conditional loop | Supports `: (continue_expr)` step clause; moving an outer affine binding across iterations without reinitialization is rejected |
+| `for` | [3.5](#35-for) | Loop, array map & fold | Supports statement `for`, array-producing `for (xs) \|x\| expr` (`F1`), and stateful fold `for (acc = init; xs) \|x\| expr` (`F3`); safe `*` captures yield `&T` |
 | `break` | [3.6](#36-break) | Block/loop exit | Implicitly `move`s bare affine identifiers; enforces lexical `region` and `scope` non-escape rules |
 | `continue` | [3.7](#37-continue) | Next iteration / dispatch | Runs per-iteration `defer` and `gig_drop` cleanups; supports `continue :sw expr` on labeled switches |
 | `error` | [4.1](#41-error) | Error set & literal | Declares `error{...}` sets and `error.Name` values |
@@ -35,7 +36,7 @@ Gig (forked from Zig `0.17.1` in `src/frontend/tokenizer.zig`) has **52 reserved
 | `orelse` | [4.4](#44-orelse) | Optional handler | Unwraps `?T` or evaluates fallback/diverging RHS; marks optional `.empty` on null path |
 | `defer` | [4.5](#45-defer) | Unconditional cleanup | Interleaves in strict LIFO order with automatic `gig_drop`, `region`, and `scope` cleanups; blocks `tail return` |
 | `errdefer` | [4.6](#46-errdefer) | Error-path cleanup | Runs on error return/`try` failure; takes no `\|err\|` capture in Gig; blocks `tail return` |
-| `comptime` | [5.1](#51-comptime) | Compile-time eval | Rejects runtime-only Gig constructs (`region`, `scope`, `spawn`, `join`); `comptime const` diagnosed as redundant |
+| `comptime` | [5.1](#51-comptime) | Compile-time eval | Supports `comptime var` and `F1`/`F3` loops; rejects runtime-only constructs (`region`, `scope`, `spawn`, `join`); `comptime const` diagnosed as redundant |
 | `anytype` | [5.2](#52-anytype) | Generic param type | Bare `anytype` token only (`unique anytype` and `&anytype` do not parse; pass `unique T` or `&T` at call site) |
 | `inline` | [5.3](#53-inline) | Forced unroll/inline | Applies to `inline fn`, `inline for`, `inline while`, and `switch` prongs |
 | `noinline` | [5.4](#54-noinline) | Inlining barrier | Prevents Sema/backend inlining; may combine with `unsafe` (`noinline unsafe fn` / `unsafe noinline fn`) |
@@ -59,7 +60,7 @@ Gig (forked from Zig `0.17.1` in `src/frontend/tokenizer.zig`) has **52 reserved
 ## Overview of the Gig-to-C Pipeline for Retained Keywords
 
 When compiling with `-ofmt=c`, every retained Zig keyword passes through five stages:
-1. **`src/frontend/Parse.zig` & `src/frontend/AstGen.zig`:** Enforces Gig's surface syntax (e.g., `const`-only bindings, no `while` continue clause, `&fn` pointers) and lowers AST control flow (`if`, `while`, `for`, `switch`, `try`, `catch`, `orelse`, `and`, `or`, `defer`, `errdefer`) into `Gir` blocks, loops, conditional branches, and LIFO cleanup chains interleaved with `gig_drop`.
+1. **`src/frontend/Parse.zig` & `src/frontend/AstGen.zig`:** Enforces Gig's surface syntax (e.g., container-level `const` only, checked local `var` places, `&fn` pointers, container header options, tuple types) and lowers AST control flow (`if`, `while`, `for`, `switch`, `try`, `catch`, `orelse`, `and`, `or`, `defer`, `errdefer`) into `Gir` blocks, loops, conditional branches, and LIFO cleanup chains interleaved with `gig_drop`.
 2. **`src/Sema.zig`:** Evaluates `comptime` code, monomorphizes `anytype` and `comptime` generics, unrolls `inline for` / `inline while` / `inline fn`, enforces `unsafe` gates (`extern fn` calls, `asm`, untagged/extern `union` access), and emits typed `Air`.
 3. **`src/Gig/Check.zig` & `src/Gig/Lower.zig`:** Verifies affine moves, loans, lexical regions, and tail calls across `Air` control-flow joins (`cond_br`, `switch_br`, `loop`, `try_ptr`), synthesizes `bool` drop flags where branches disagree on moves, and elaborates `gig_drop` into `deinit` calls.
 4. **`src/codegen/c/type.zig` & `src/codegen/c/type/render_defs.zig`:** Lowers runtime `Air` types to C11 typedefs and struct/union definitions (erasing `unique`/`frozen`/`pub`/`comptime`, turning `enum` and `packed` containers into integer typedefs, and wrapping slices, arrays, optionals, error unions, and auto-layout unions in C structs).
@@ -91,11 +92,11 @@ When compiling with `-ofmt=c`, every retained Zig keyword passes through five st
    [:<sentinel>]raw const <TypeExpr>
    []raw const <TypeExpr>
    ```
-   *(Gig syntax restrictions: `var` is completely removed; `_` cannot be declared with `const _ = ...`—use bare `_ = expr;`; `&const T` does not parse because `&T` is unconditionally read-only; and `[]const T` without `raw` is rejected with `"safe slices '[]T' are always immutable in Gig"`.)*
+   *(Gig syntax restrictions: `_` cannot be declared with `const _ = ...` or `var _ = ...`—use bare `_ = expr;`; `&const T` does not parse because `&T` is unconditionally read-only; and `[]const T` without `raw` is rejected with `"safe slices '[]T' are always immutable in Gig"`.)*
 
 #### Semantics
 
-- **Single-Assignment Everywhere (`AstGen.varDecl`):** Every local and global binding in Gig is a `const` binding. Local bindings **must** have an initializer (`= expr`); only `extern const` declarations may omit `= expr`. Reassigning a `const` binding (`x = y`) or mutating its fields (`x.f = y`) is a compile error because its lvalue pointer is `const`; state updates use functional reconstruction (`with(move x, .{ ... })`) or shadowed bindings.
+- **Immutable Binding (`AstGen.varDecl`):** Every global/container declaration in Gig is a `const` binding (`V4`), and local `const` bindings are single-assignment. Local bindings **must** have an initializer (`= expr`); only `extern const` declarations may omit `= expr`. Reassigning a `const` binding (`x = y`) or mutating its fields (`x.f = y`) is a compile error; local mutable state uses `var` (see [1.1b `var`](#11b-var)) or functional reconstruction (`with(move x, .{ ... })`).
 - **Shallow vs. Deep Immutability:** Like Zig's `const`, Gig's `const` is **shallow** on the binding slot itself:
   - A `const s: unique State = ...` binding cannot be reassigned, yet ownership of `s` can still be transferred via `move s` or consumed by `with(move s, ...)`.
   - A `const p: *raw u32 = ...` binding holds a fixed pointer address whose pointee `p.*` can still be mutated inside `unsafe` unless `const` appears in the pointer modifier (`*raw const u32`).
@@ -139,6 +140,36 @@ uint32_t readConst(uint32_t const * const a0) {
 
 ---
 
+### 1.1b `var`
+
+#### Syntax
+
+Function- and `test`-local mutable variable declaration and destructuring (`src/frontend/Parse.zig`):
+```gig
+[comptime] var <ident> [: <TypeExpr>] [align(<Expr>)] = <Expr>;
+[comptime] (var <ident1> | const <ident2> | <PlaceExpr>), ... = <Expr>;
+```
+*(Container-level `var`, `pub var`, `extern var`, `comptime var` at container scope, and `threadlocal` are rejected with `.gig_global_var_forbidden` / `.gig_threadlocal_var_forbidden`, `V4`.)*
+
+#### Semantics
+
+- **Mandatory Initializer & Unused-Mutability Check (`V2`, `V3`):** Every `var` must have an `= <Expr>` initializer (`undefined` requires `unsafe`), and declaring a `var` that is never reassigned or passed to `@ptrCast(&place)` in `unsafe` is a compile error (`local variable is never mutated; consider using 'const'`).
+- **Place Expressions & Assignment (`P1`–`P5`, `A1`–`A3`):**
+  - Safe place paths consist of a local `var` identifier followed by `.field` (non-`frozen` struct or tuple) and `[i]` (array, vector, or `comptime` tuple index; sentinel index `N` on `[N:s]T` is forbidden even in `unsafe`). Stepping through `frozen`, unions, slices, or safe `&T` is rejected (inside `unsafe`, mutable raw pointer `var`s also project through `*raw T` / `[*]raw T` / `[]raw T`).
+  - Supports `=` and all 17 compound assignment operators (`+=`, `+%=`, `+|=` , `-=`, `-%=`, `-|=`, `*=`, `*%=`, `*|=` , `/=`, `%=`, `<<=`, `<<|=`, `>>=`, `&=`, `^=`, `|=`), evaluating place indices once left-to-right before RHS evaluation.
+  - `&v` produces an immutable shared reference `&T` (there is no `&mut` / safe `*T`).
+- **Exclusivity, Owned `var`s, Concurrency, and Raw Door (`X3a`–`X3c`, `O1`–`O6`, `C1`, `U1`–`U3`):**
+  - `Check.zig` rejects assigning to a place while any overlapping borrow (`&v`, `v[a..b]`) is live (`X3a`), when RHS borrows from the assigned place (`X3b`), or while a second name of an owned value is live (`X3c`). Array element borrows coarsen to the whole array (`P5`).
+  - Owned `var`s (`var l = List.init(gpa);`) track moves dynamically across branches/loops (`O1`–`O5`), drop live values before whole-variable overwrite (`O3`), reject partial assignment to affine sub-fields (`P4`), and enforce `.must_consume` before overwrite or scope exit (`O6`).
+  - `spawn` tasks cannot borrow a local `var` (`C1`).
+  - Inside `unsafe`, `@ptrCast(&place)` yields `*raw U` / `[*]raw U` / `[]raw U` / `?*raw U` directly without `@constCast` (`U1`) while tracking the loan on `place` (`U2`).
+
+#### Translation into C Code
+
+- Lowered via `Air.alloc` to a mutable C stack variable `<CType> tN;`, updated in place via `tN = ...;` or `tN.field = ...;` (with `Lower.zig` inserting pre-overwrite destructor and `.wipe_on_drop` calls where required).
+
+---
+
 ### 1.2 `pub`
 
 #### Syntax
@@ -153,11 +184,10 @@ pub [unsafe] [extern ["lib"] | export | inline | noinline] [unsafe] fn <ident>(.
 #### Semantics
 
 - **Namespace Visibility:** Marks a declaration as visible outside its enclosing file or container namespace (including through `@import("...")` and type-level member access `T.decl`). Declarations without `pub` are private to their enclosing file/container.
-- **Special `pub` Protocol Declarations in Gig:** Several language features inspect `pub` declarations on types:
+- **Special `pub` Protocol Declarations in Gig:**
   - `pub fn deinit(self: unique Self) void`: Recognized by `Sema` as the automatic scope-exit destructor for `unique Self`.
-  - `pub const must_consume = true;`: Marks `unique Self` as a linear type that cannot be implicitly dropped.
-  - `pub unsafe fn unsafeSync() void` / `pub unsafe fn unsafeSend() void`: Audited declarations that let `&Self` borrows (`Sync`) or owned values with raw pointers (`Send`) be captured across `spawn` tasks (see [`spawn`](gig-keywords.md#42-spawn)). A marker constant such as `pub const is_sync = true;` has no effect.
   - `pub fn main(...)`: Entry point discovered by `lib/std/start.gig`.
+  - *(Note: Type metadata and concurrency contracts are now declared via container header options `struct(.must_consume, .unsafe_init, .interior_mutable, .unsafe_send, .unsafe_sync, .wipe_on_drop)` (`F14`); the legacy body declarations `pub const must_consume = true;` and `pub unsafe fn unsafeSend()` / `unsafeSync()` are deprecated and emit warnings / fail `-Werror`.)*
 
 #### Translation into C Code
 
@@ -201,7 +231,7 @@ pub [unsafe] [extern ["lib"] | export | inline | noinline] [unsafe] fn <ident>(.
 - **Generic Functions:** Any `fn` with a `comptime` parameter, an `anytype` parameter, or a `comptime`-only parameter/return type (such as `type`) is monomorphized per distinct compile-time argument tuple in `Sema` (`ip.getFuncInstance`), remapping `region(...)` parameter indices onto the surviving runtime parameters.
 - **Safety & Lifetime Integration:**
   - `unsafe fn` requires `unsafe` at call/`spawn` sites; safe `&fn` coerces to `&unsafe fn`, never the reverse.
-  - A `region(...)` clause is part of the function's type and of a pointer to the function (`&f`, `&@TypeOf(f)`). When the return type can hold a borrow, a function coerces to a pointer type that carries a clause only if its own clause lists no more; a pointer type without a clause accepts every function, and calls through it are checked conservatively. A clause written in a function **type** expression (form 2 above) is parsed but not recorded (see [`region`](gig-keywords.md#31-region)).
+  - A `region(...)` clause is part of the function's type and of a pointer to the function (`&f`, `&@TypeOf(f)`), including function **type** expressions (`&fn (a: []u8, b: []u8) region(a) []u8`). When the return type can hold a borrow, a function coerces to a pointer type that carries a clause if its own clause lists no more, or—when unannotated—if it satisfies the single-source rule (`F12`, see [`region`](gig-keywords.md#31-region)).
   - Unmoved affine parameters (such as `b: unique Buf`) are automatically dropped at the end of the callee body (or trigger a compile error if `must_consume`).
 
 #### Translation into C Code
@@ -271,22 +301,28 @@ tail return <CalleeExpr>(<Args...>)
 
 Container type expression (`expectContainerDeclAuto` in `src/frontend/Parse.zig`):
 ```gig
-[packed | extern] struct [(<BackingIntType>)] {
+[packed | extern] struct [([<BackingIntType>,] [.opt [= <Expr>], ...])] {
     [comptime] [<field_name>:] <TypeExpr> [align(<Expr>)] [= <DefaultExpr>],
     ...
     // followed by container declarations (`pub`, `const`, `fn`, `test`, `comptime { ... }`)
 }
+// File-root struct options (at top of file after `//!` doc comments):
+struct(.opt1, .opt2 = <Expr>);
+// Tuple type sugar (`F9`):
+()            // 0-tuple
+(A,)          // 1-tuple (trailing comma required; `(A)` is grouping)
+(A, B)        // N-tuple
 ```
 *(Fields without `name:` define a tuple struct; all fields must precede all declarations, and C-style `struct Foo { ... }` is rejected with a diagnostic pointing to `const Foo = struct { ... };`.)*
 
 #### Semantics
 
 - **Value Semantics & Affine Propagation:** Plain structs (without `unique` or affine fields) are freely copyable values passed by value or read-only borrow (`&S`). If **any** field is `unique` or otherwise affine (`Type.isAffine`), the struct itself becomes affine.
-- **No In-Place Field Mutation:** Because bindings and safe references (`&S`) are immutable, `s.field = v` is illegal in safe Gig. Functional updates on `unique S` use `with(move s, .{ .field = v })` (`Sema.girGigUniqueUpdate`), and `extern`/`raw` struct memory can be mutated through `*raw S` inside `unsafe`.
-- **Destructors, Linear Obligations & Partial Moves (`src/Gig/Check.zig`):**
-  - If `S` defines `pub fn deinit(self: unique S) void`, `unique S` runs `S.deinit` automatically when going out of scope. Moving an individual field out of a struct that defines `deinit` is rejected (`"cannot move a field out ... it has a destructor ('deinit') that needs the whole value"`).
+- **Field Updates (`var` Places & `with`):** Safe `&S` references and `const` bindings are read-only. Non-`frozen`, non-affine fields of a local `var s: S` can be updated in place (`s.field = v;`, subject to `Build`/`Change` invariants `P3` and borrow exclusivity `X3a`–`X3c`), while `unique S` structs also support update-first functional reconstruction `with(move s, .{ .field = s.field + 1 })` (`F7`).
+- **Destructors, Header Options (`F14`), `.wipe_on_drop` (`F11`), & Partial Moves (`src/Gig/Check.zig`):**
+  - If `S` defines `pub fn deinit(self: unique S) void`, `unique S` runs `S.deinit` automatically when going out of scope or overwritten in a `var`. Moving an individual field out of a struct that defines `deinit` is rejected (`"cannot move a field out ... it has a destructor ('deinit') that needs the whole value"`).
   - If `S` has **no** `deinit`, individual `unique` fields *can* be moved out (`const f = move s.field;`), transitioning `s` to partially moved; disjoint sibling fields remain usable and any remaining unmoved owned fields are dropped individually at scope exit. A field that is moved on some paths only gets its own drop flag.
-  - If `S` (or a field) sets `pub const must_consume = true;`, `unique S` must be explicitly consumed as a whole on every path.
+  - **Container header options (`F14`):** `struct(.must_consume, .interior_mutable, .unsafe_init, .unsafe_send, .unsafe_send_if_send = T, .unsafe_sync, .unsafe_sync_if_sync = T, .unsafe_sync_if_send = T, .wipe_on_drop)` (inspected via `@typeInfo(S).@"struct".options`). `.must_consume` requires explicit consumption on every path; `.wipe_on_drop` (`F11`, non-`packed`, without `deinit`) volatile-zeros local `const`/`var` stack slots on drop and before `var` overwrite.
   - An owned struct must have a size at run time: a value of type `unique S` where `S` has no fields, or only zero-bit fields, is rejected, because the compiler knows such a value completely and cannot track its owner (give a token type one field, e.g. `pad: u8 = 0`). For the same reason a struct or a tuple type cannot hold an owned value together with compile-time-only data such as a `type` field; a value of it is rejected in run-time code. A `comptime` field cannot have an owned type. A default value of an owned field is evaluated once at compile time; each literal that uses it gets its own copy and owns it.
 - **Layout Modes:**
   - Plain `struct`: compiler-chosen field order and padding; zero-bit (`comptime` / `void`) fields take 0 bytes at runtime.
@@ -622,19 +658,19 @@ where `<ItemOrRange>` is a `comptime` value expression or inclusive range `<LoEx
 
 Conditional loop statement or expression (`parseWhileStatement`, `parseWhileExpr`, `parseWhileTypeExpr` in `src/frontend/Parse.zig`):
 ```gig
-[<label>:] [inline] while (<CondExpr>) [|[*]<ident>|] <Body> [else [|<err>|] <ElseBody>]
+[<label>:] [inline] while (<CondExpr>) [|[*]<ident>|] [: (<ContinueAssignExpr>)] <Body> [else [|<err>|] <ElseBody>]
 ```
-*(**Gig removal:** Zig's `: (<continue_expr>)` step header `while (cond) : (i += 1)` is **removed** in `Parse.zig:2715` with `"error: 'while (...) : (continue_expr)' is removed in Gig"`. Stateful loops in Gig use `tail return` recursion, or iterate over a `for (0..n)` range.)*
+*(Proposal 2 restores `: (<ContinueAssignExpr>)` step clauses such as `while (i < n) : (i += 1)` and block steps `while (i < n) : ({ i += 1; j -= 1; })`.)*
 
 #### Semantics
 
 - **Loop Forms:**
-  - `while (bool_cond) { ... }`: Repeats while `bool_cond` evaluates to `true` (commonly `while (true)` exited via `break` or `return`, or polling an external `Io`/cursor source).
-  - `while (opt_expr) |v| { ... }`: Repeats while `opt_expr` yields non-`null`.
-  - `while (err_union_expr) |v| { ... } else |err| { ... }`: Repeats until an error occurs, at which point `else |err|` runs once.
-- **Two-Pass Loop Ownership Verification (`src/Gig/Check.zig:2740-2765`):**
-  - `Check.zig` analyzes the loop body once from the entry `PathState`. If any back-edge (`Air.repeat`) is reachable, it merges the back-edge state with the entry state and **re-checks** the loop body!
-  - Consequently, moving an outer `unique` binding inside a reachable `while` loop is caught as `"use of moved value"` (*value moved in previous iteration*), whereas creating and consuming/dropping a fresh `unique` value *local to each iteration* is completely valid.
+  - `while (bool_cond) [: (step)] { ... }`: Repeats while `bool_cond` evaluates to `true`, running `step` after each body iteration and on `continue`.
+  - `while (opt_expr) |v| [: (step)] { ... }`: Repeats while `opt_expr` yields non-`null`.
+  - `while (err_union_expr) |v| [: (step)] { ... } else |err| { ... }`: Repeats until an error occurs, at which point `else |err|` runs once.
+- **Fixed-Point Loop Ownership Verification (`src/Gig/Check.zig`):**
+  - `Check.zig` iterates loop body analysis until `PathState` reaches a fixed point across back-edges (`Air.repeat`).
+  - Consequently, moving an outer `unique` binding inside a reachable `while` loop *without* reassigning that `var` on every path before the next iteration (`O5`) is caught as `"use of moved value"`, whereas reassigning `v = next;` or creating/dropping values local to each iteration is valid.
   - Repeating a loop with an undrained `scope` is also rejected.
 
 #### Translation into C Code
@@ -671,20 +707,25 @@ zig_loop_0:
 
 #### Syntax
 
-Multi-sequence and integer-range loop (`forPrefix`, `parseForStatement`, `parseForExpr` in `src/frontend/Parse.zig`):
+Multi-sequence loop, array comprehension (`F1`), and stateful fold (`F3`) (`parseFor` in `src/frontend/Parse.zig`):
 ```gig
+// 1. Statement `for` (when result is unused) or Array-producing `for` (`F1`, when result is used):
 [<label>:] [inline] for (<Input1>, [<Input2>, ...]) |[*]<cap1>, [[*]<cap2>, ...]| <Body> [else <ElseBody>]
+
+// 2. Stateful fold `for` (`F3`):
+[<label>:] for (<st1> [: <T1>] = <Init1>, ...; <Input1>, [<Input2>, ...]) |[*]<cap1>, ...| <Body> [else <ElseBody>]
 ```
 where each `<Input>` is a slice (`[]T` / `[]raw T`), array/`&[N]T`, or integer range `<StartExpr> .. [<EndExpr>]` (unbounded `0..` is valid alongside at least one bounded input).
 
 #### Semantics
 
-- **Lockstep Iteration:** All bounded inputs must have identical runtime lengths (checked with a safety panic `.for_len_mismatch` in safe modes when >1 bounded runtime slice is passed). Each iteration binds `<capK>` to the `i`-th element/index.
-- **Immutability & Capture Rules in Gig:**
-  - Safe slices `[]T` and shared array refs `&[N]T` are **always read-only** in Gig. Therefore:
-    - `for (slice) |elem|` copies non-affine elements by value (attempting to move a `unique` element out of an array/slice by index is rejected by `Check.zig:2437`: *"borrow the element with '&' instead"*).
-    - `for (slice) |*elem|` binds `elem` as an **immutable shared borrow** (`&T`), **not** a mutable pointer!
-  - Mutating elements in a `for` loop is only possible inside `unsafe` over a mutable raw slice (`[]raw T` with `|*elem|` yielding `*raw T`) or raw pointer (`for (0..n) |i| { raw_ptr[i] = ...; }`). In safe Gig, building arrays/slices uses `std.mem.arrayGenerate` or `tail return` accumulators.
+- **Three Forms of `for` in Gig:**
+  1. **Statement `for` (`void` result):** Iterates in lockstep over slices, arrays, and ranges (`inline for` unrolls at compile time). Mutates local `var` bindings or performs I/O/side effects.
+  2. **Array-producing `for` (`F1`, value-used without `;`):** Requires `comptime`-known equal input lengths (`[N]T`, `&[N]T`, `a..b`; no slices, no `else`, no `inline`, no `|*x|`, and no unlabeled `break`/`continue` targeting the `for`) and evaluates to `[N]E`. Plain element types with `N > 64` emit a runtime loop with no upper limit (`Stage 2a`); non-plain or affine-input loops unroll up to `N <= 256` at runtime and have no limit at `comptime`.
+  3. **Stateful fold `for` (`F3`, with `;`):** Threads one or more plain or `unique` state accumulators (state types cannot contain borrows or task handles, `S1`) across slices, arrays, or ranges. Unlabeled `break val` exits early with `val`; optional `else fallback` transforms the final state on exhaustion; unlabeled `continue` is rejected. Unrolls up to `64` iterations (`256` when moving an owned input array, unlimited at `comptime`) and lowers to a zero-drop-flag runtime slot loop otherwise (`Stages 2a/2b`).
+- **Immutability & Capture Ownership Rules:**
+  - Safe slices `[]T` and shared array refs `&[N]T` are **always read-only**: `for (slice) |*elem|` binds `elem` as `&T` (not `*T`).
+  - Capturing `unique` elements by value requires moving a fixed-size array (`for (move arr) |elem|`), which destructures `arr` up front and drops unconsumed elements on iteration exit or early unwind.
 
 #### Translation into C Code
 
@@ -1001,7 +1042,7 @@ comptime <TypeExpr>
 - **Zero-Bit `comptime` Fields:** A `comptime` struct field stores no runtime bits; reading it yields its compile-time constant, and initializing the struct with any other value fails compilation.
 - **Gig-Specific `comptime` Restrictions:**
   - **Runtime-only Gig constructs banned at `comptime` (`src/Sema.zig:36698-36947`):** `region` blocks (`"lexical arenas and cannot be evaluated at comptime"`), `scope` blocks, `spawn`, and `join` are strictly runtime constructs and fail compilation if evaluated at `comptime`.
-  - **Pure functional `comptime` tables:** Because Gig has no `var` locals even at `comptime` (and raw-pointer `unsafe` helpers like `std.mem.arrayGenerate` are runtime-only), compile-time lookup tables in Gig are constructed via pure recursion and array concatenation (`++`) or `with(...)`.
+  - **`comptime` tables, `comptime var`, and `F1`/`F3` loops:** Inside functions and `comptime` blocks, `comptime var` (checked so pointers to mutable `comptime var` allocations never leak into runtime code), local `var` inside functions called at `comptime`, array-producing `for (0..N) |i| ...` (`F1`), and fold `for` (`F3`) all evaluate directly at `comptime` without any unrolling cap!
   - **`move` and `freeze` at `comptime`:** Treated as pure value-level operations in `Sema` when folded at compile time.
   - **Owned values and `comptime` positions:** A `comptime` parameter cannot take a value of an owned type and a `comptime` field cannot have one (each read would be another owner of the same value). Inside a `comptime` block owned values are used freely; a value that leaves it into run-time code gets exactly one owner there, and it cannot be read out of compile-time memory through a pointer or a slice, also not by a capture by value of a `switch` (see [`unique`](gig-keywords.md#11-unique)). A `comptime` parameter must be one of the first 32 parameters.
 

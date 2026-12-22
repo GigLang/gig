@@ -28,9 +28,7 @@ pub fn RawList(comptime T: type) type {
         }
 
         fn withLen(self: Self, new_len: usize) Self {
-            return unsafe blk: {
-                break :blk .{ .alloc = self.alloc, .ptr = self.ptr, .len = new_len, .cap = self.cap };
-            };
+            return unsafe(.{ .alloc = self.alloc, .ptr = self.ptr, .len = new_len, .cap = self.cap });
         }
 
         pub unsafe fn init(allocator: mem.Allocator) Self {
@@ -91,8 +89,11 @@ pub fn RawList(comptime T: type) type {
         }
 
         fn growCapacity(current: usize, minimum: usize) usize {
-            if (current >= minimum) return current;
-            tail return growCapacity(current + current / 2 + 8, minimum);
+            var cap = current;
+            while (cap < minimum) {
+                cap += cap / 2 + 8;
+            }
+            return cap;
         }
 
         /// Room for exactly `n` items in total, if `n` is more than the capacity now.
@@ -116,10 +117,10 @@ pub fn RawList(comptime T: type) type {
             return .{ .alloc = self.alloc, .ptr = typed, .len = self.len, .cap = new_cap };
         }
 
-        unsafe fn moveRange(dst: [*]raw T, src: [*]raw T, idx: usize, n: usize) void {
-            if (idx >= n) return;
-            dst[idx] = move src[idx];
-            tail return moveRange(dst, src, idx + 1, n);
+        unsafe fn moveRange(dst: [*]raw T, src: [*]raw T, i: usize, len: usize) void {
+            if (i >= len) return;
+            dst[i] = move src[i];
+            tail return moveRange(dst, src, i + 1, len);
         }
 
         /// Gives memory back so that the capacity is `n` (at least the length). Keeps the old buffer if
@@ -250,14 +251,14 @@ pub fn RawList(comptime T: type) type {
         // ---- removing -------------------------------------------------------------------------------
 
         /// Removes and returns the last item, if any.
-        pub unsafe fn pop(self: Self) struct { Self, ?T } {
+        pub unsafe fn pop(self: Self) (Self, ?T) {
             if (self.len == 0) return .{ self, null };
             const v = self.ptr.?[self.len - 1];
             return .{ withLen(self, self.len - 1), v };
         }
 
         /// Removes the item at `index`, keeping the order of the others (they move down), and returns it.
-        pub unsafe fn orderedRemove(self: Self, index: usize) struct { Self, T } {
+        pub unsafe fn orderedRemove(self: Self, index: usize) (Self, T) {
             if (index >= self.len) @panic("orderedRemove: index out of bounds");
             const p = self.ptr.?;
             const removed = p[index];
@@ -268,7 +269,7 @@ pub fn RawList(comptime T: type) type {
         }
 
         /// Removes the item at `index` by moving the last item into its place (O(1), reorders), and returns it.
-        pub unsafe fn swapRemove(self: Self, index: usize) struct { Self, T } {
+        pub unsafe fn swapRemove(self: Self, index: usize) (Self, T) {
             if (index >= self.len) @panic("swapRemove: index out of bounds");
             const p = self.ptr.?;
             const removed = p[index];
@@ -379,69 +380,69 @@ const List = RawList(u32);
 
 test "RawList: append, get, pop" {
     unsafe {
-        const l0 = List.init(std.heap.page_allocator);
-        const l1 = try l0.append(10);
-        const l2 = try l1.append(20);
-        const l3 = try l2.append(30);
-        try std.testing.expectEqual(@as(usize, 3), l3.len);
-        try std.testing.expectEqual(@as(u32, 20), l3.get(1));
-        try std.testing.expectEqual(@as(?u32, 30), l3.last());
-        const l4, const v = l3.pop();
+        var list = List.init(std.heap.page_allocator);
+        list = try list.append(10);
+        list = try list.append(20);
+        list = try list.append(30);
+        try std.testing.expectEqual(@as(usize, 3), list.len);
+        try std.testing.expectEqual(@as(u32, 20), list.get(1));
+        try std.testing.expectEqual(@as(?u32, 30), list.last());
+        list, const v = list.pop();
         try std.testing.expectEqual(@as(?u32, 30), v);
-        try std.testing.expectEqual(@as(usize, 2), l4.len);
-        l4.free();
+        try std.testing.expectEqual(@as(usize, 2), list.len);
+        list.free();
     }
 }
 
 test "RawList: insert, orderedRemove, swapRemove" {
     unsafe {
-        const l0 = List.init(std.heap.page_allocator);
-        const l1 = try l0.appendSlice(&.{ 1, 2, 3, 4, 5 });
-        const l2 = try l1.insert(2, 99);
-        try std.testing.expectEqualSlices(u32, &.{ 1, 2, 99, 3, 4, 5 }, l2.items());
-        const l3, const r1 = l2.orderedRemove(1);
+        var list = List.init(std.heap.page_allocator);
+        list = try list.appendSlice(&.{ 1, 2, 3, 4, 5 });
+        list = try list.insert(2, 99);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 2, 99, 3, 4, 5 }, list.items());
+        list, const r1 = list.orderedRemove(1);
         try std.testing.expectEqual(@as(u32, 2), r1);
-        try std.testing.expectEqualSlices(u32, &.{ 1, 99, 3, 4, 5 }, l3.items());
-        const l4, const r2 = l3.swapRemove(0);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 99, 3, 4, 5 }, list.items());
+        list, const r2 = list.swapRemove(0);
         try std.testing.expectEqual(@as(u32, 1), r2);
-        try std.testing.expectEqualSlices(u32, &.{ 5, 99, 3, 4 }, l4.items());
-        l4.free();
+        try std.testing.expectEqualSlices(u32, &.{ 5, 99, 3, 4 }, list.items());
+        list.free();
     }
 }
 
 test "RawList: replaceRange and insertSlice" {
     unsafe {
-        const l0 = List.init(std.heap.page_allocator);
-        const l1 = try l0.appendSlice(&.{ 1, 2, 3, 4, 5 });
-        const l2 = try l1.replaceRange(1, 3, &.{ 7, 8 });
-        try std.testing.expectEqualSlices(u32, &.{ 1, 7, 8, 5 }, l2.items());
-        const l3 = try l2.replaceRange(1, 1, &.{ 9, 9, 9 });
-        try std.testing.expectEqualSlices(u32, &.{ 1, 9, 9, 9, 8, 5 }, l3.items());
-        const l4 = try l3.insertSlice(6, &.{ 6, 6 });
-        try std.testing.expectEqualSlices(u32, &.{ 1, 9, 9, 9, 8, 5, 6, 6 }, l4.items());
-        l4.free();
+        var list = List.init(std.heap.page_allocator);
+        list = try list.appendSlice(&.{ 1, 2, 3, 4, 5 });
+        list = try list.replaceRange(1, 3, &.{ 7, 8 });
+        try std.testing.expectEqualSlices(u32, &.{ 1, 7, 8, 5 }, list.items());
+        list = try list.replaceRange(1, 1, &.{ 9, 9, 9 });
+        try std.testing.expectEqualSlices(u32, &.{ 1, 9, 9, 9, 8, 5 }, list.items());
+        list = try list.insertSlice(6, &.{ 6, 6 });
+        try std.testing.expectEqualSlices(u32, &.{ 1, 9, 9, 9, 8, 5, 6, 6 }, list.items());
+        list.free();
     }
 }
 
 test "RawList: capacity, shrink, toOwnedSlice, fromOwnedSlice" {
     unsafe {
         const a = std.heap.page_allocator;
-        const l0 = try List.initCapacity(a, 100);
-        try std.testing.expect(l0.capacity() >= 100);
-        const l1 = try l0.appendNTimes(7, 5);
-        const l2 = l1.shrinkAndFree(0);
-        try std.testing.expectEqual(@as(usize, 5), l2.cap);
-        const s = try l2.toOwnedSlice();
+        var list = try List.initCapacity(a, 100);
+        try std.testing.expect(list.capacity() >= 100);
+        list = try list.appendNTimes(7, 5);
+        list = list.shrinkAndFree(0);
+        try std.testing.expectEqual(@as(usize, 5), list.cap);
+        const s = try list.toOwnedSlice();
         try std.testing.expectEqual(@as(usize, 5), s.len);
         try std.testing.expectEqual(@as(u32, 7), s.get(4));
-        const l3 = List.fromOwnedSlice(a, move s);
-        try std.testing.expectEqual(@as(usize, 5), l3.len);
-        const l4 = l3.clearRetainingCapacity();
-        try std.testing.expectEqual(@as(usize, 0), l4.len);
-        try std.testing.expectEqual(@as(usize, 5), l4.cap);
-        const l5 = l4.clearAndFree();
-        try std.testing.expectEqual(@as(usize, 0), l5.cap);
-        const e = try l5.toOwnedSlice();
+        list = List.fromOwnedSlice(a, move s);
+        try std.testing.expectEqual(@as(usize, 5), list.len);
+        list = list.clearRetainingCapacity();
+        try std.testing.expectEqual(@as(usize, 0), list.len);
+        try std.testing.expectEqual(@as(usize, 5), list.cap);
+        list = list.clearAndFree();
+        try std.testing.expectEqual(@as(usize, 0), list.cap);
+        const e = try list.toOwnedSlice();
         try std.testing.expectEqual(@as(usize, 0), e.len);
         a.free(u32, move e);
     }
@@ -449,16 +450,16 @@ test "RawList: capacity, shrink, toOwnedSlice, fromOwnedSlice" {
 
 test "RawList: resize, swap, set, clone" {
     unsafe {
-        const l0 = List.init(std.heap.page_allocator);
-        const l1 = try l0.resize(4, 3);
-        try std.testing.expectEqualSlices(u32, &.{ 3, 3, 3, 3 }, l1.items());
-        const l2 = l1.set(0, 1).set(3, 4).swap(0, 3);
-        try std.testing.expectEqualSlices(u32, &.{ 4, 3, 3, 1 }, l2.items());
-        const c = try l2.clone();
+        var list = List.init(std.heap.page_allocator);
+        list = try list.resize(4, 3);
+        try std.testing.expectEqualSlices(u32, &.{ 3, 3, 3, 3 }, list.items());
+        list = list.set(0, 1).set(3, 4).swap(0, 3);
+        try std.testing.expectEqualSlices(u32, &.{ 4, 3, 3, 1 }, list.items());
+        const c = try list.clone();
         try std.testing.expectEqualSlices(u32, &.{ 4, 3, 3, 1 }, c.items());
-        const l3 = try l2.resize(2, 0);
-        try std.testing.expectEqual(@as(usize, 2), l3.len);
-        l3.free();
+        list = try list.resize(2, 0);
+        try std.testing.expectEqual(@as(usize, 2), list.len);
+        list.free();
         c.free();
     }
 }

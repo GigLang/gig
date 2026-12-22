@@ -44,106 +44,74 @@ const derive_key_material: u8 = 64;
 
 // ---- the compression function ---------------------------------------------------------------------------
 
-const VInit = struct { cv: [8]u32, counter: u64, block_len: u32, flags: u8 };
-
-fn initV(c: VInit, i: usize) u32 {
-    return switch (i) {
-        0...7 => c.cv[i],
-        8...11 => iv[i - 8],
-        12 => @truncate(c.counter),
-        13 => @truncate(c.counter >> 32),
-        14 => c.block_len,
-        else => c.flags,
-    };
-}
-
-const VOut = struct { v: [16]u32, cv: [8]u32 };
-
-fn outWord(c: VOut, i: usize) u32 {
-    return if (i < 8) c.v[i] ^ c.v[i + 8] else c.v[i] ^ c.cv[i - 8];
-}
-
 /// The compression function on the message words `m`. Returns the 16 output words: the first 8 are the new
 /// chaining value, all 16 are the extended output of the root block.
 fn compressWords(cv: [8]u32, m: [16]u32, block_len: u32, counter: u64, flags: u8) [16]u32 {
-    const cell: struct { items: [16]u32 } = .{ .items = std.mem.arrayGenerateCtx(u32, 16, VInit{ .cv = cv, .counter = counter, .block_len = block_len, .flags = flags }, initV) };
-    return unsafe blk: {
-        const v: [*]raw u32 = @ptrCast(@constCast(&cell.items));
-        roundsLoop(v, m, 0);
-        const whole: *raw [16]u32 = @ptrCast(v);
-        break :blk std.mem.arrayGenerateCtx(u32, 16, VOut{ .v = whole.*, .cv = cv }, outWord);
+    var v: [16]u32 = .{
+        ..cv,
+        iv[0],
+        iv[1],
+        iv[2],
+        iv[3],
+        @truncate(counter),
+        @truncate(counter >> 32),
+        block_len,
+        flags,
+    };
+    for (msg_schedule) |s| {
+        inline for (.{
+            .{ 0, 4, 8, 12, 0, 1 },
+            .{ 1, 5, 9, 13, 2, 3 },
+            .{ 2, 6, 10, 14, 4, 5 },
+            .{ 3, 7, 11, 15, 6, 7 },
+            .{ 0, 5, 10, 15, 8, 9 },
+            .{ 1, 6, 11, 12, 10, 11 },
+            .{ 2, 7, 8, 13, 12, 13 },
+            .{ 3, 4, 9, 14, 14, 15 },
+        }) |q| {
+            const a = q[0];
+            const b = q[1];
+            const c = q[2];
+            const d = q[3];
+            const x = m[s[q[4]]];
+            const y = m[s[q[5]]];
+            v[a] = v[a] +% v[b] +% x;
+            v[d] = internal.rotr(u32, v[d] ^ v[a], 16);
+            v[c] +%= v[d];
+            v[b] = internal.rotr(u32, v[b] ^ v[c], 12);
+            v[a] = v[a] +% v[b] +% y;
+            v[d] = internal.rotr(u32, v[d] ^ v[a], 8);
+            v[c] +%= v[d];
+            v[b] = internal.rotr(u32, v[b] ^ v[c], 7);
+        }
+    }
+    return .{
+        ..(for (0..8) |i| v[i] ^ v[i + 8]),
+        ..(for (0..8) |i| v[i + 8] ^ cv[i]),
     };
 }
 
 fn compressCv(cv: [8]u32, m: [16]u32, block_len: u32, counter: u64, flags: u8) [8]u32 {
     const out = compressWords(cv, m, block_len, counter, flags);
-    return .{ out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7] };
-}
-
-unsafe fn roundsLoop(v: [*]raw u32, m: [16]u32, r: usize) void {
-    if (r >= 7) return;
-    const s = msg_schedule[r];
-    g(v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
-    g(v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
-    g(v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
-    g(v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
-
-    g(v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
-    g(v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
-    g(v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
-    g(v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
-    tail return roundsLoop(v, m, r + 1);
-}
-
-unsafe fn g(v: [*]raw u32, a: usize, b: usize, c: usize, d: usize, x: u32, y: u32) void {
-    v[a] = v[a] +% v[b] +% x;
-    v[d] = internal.rotr(u32, v[d] ^ v[a], 16);
-    v[c] = v[c] +% v[d];
-    v[b] = internal.rotr(u32, v[b] ^ v[c], 12);
-    v[a] = v[a] +% v[b] +% y;
-    v[d] = internal.rotr(u32, v[d] ^ v[a], 8);
-    v[c] = v[c] +% v[d];
-    v[b] = internal.rotr(u32, v[b] ^ v[c], 7);
+    return for (0..8) |i| out[i];
 }
 
 // ---- words and bytes ------------------------------------------------------------------------------------
 
-fn sliceWord(bytes: []u8, i: usize) u32 {
-    return internal.readInt(u32, bytes, .little, 4 * i);
-}
-
 /// The 16 little-endian words of a 64-byte block.
 fn blockWords(bytes: []u8) [16]u32 {
-    return std.mem.arrayGenerateCtx(u32, 16, bytes, sliceWord);
-}
-
-const BufCtx = struct { buf: [64]u8, buf_len: usize };
-
-fn bufByte(c: BufCtx, i: usize) u32 {
-    return if (i < c.buf_len) c.buf[i] else 0;
-}
-
-fn bufWord(c: BufCtx, i: usize) u32 {
-    return bufByte(c, 4 * i) | (bufByte(c, 4 * i + 1) << 8) | (bufByte(c, 4 * i + 2) << 16) | (bufByte(c, 4 * i + 3) << 24);
+    return for (0..16) |i| internal.readInt(u32, bytes, .little, 4 * i);
 }
 
 /// The words of the block buffer, with the bytes past `buf_len` as zeros.
 fn bufWords(buf: [64]u8, buf_len: usize) [16]u32 {
-    return std.mem.arrayGenerateCtx(u32, 16, BufCtx{ .buf = buf, .buf_len = buf_len }, bufWord);
-}
-
-const Pair = struct { left: [8]u32, right: [8]u32 };
-
-fn pairWord(p: Pair, i: usize) u32 {
-    return if (i < 8) p.left[i] else p.right[i - 8];
+    var padded = buf;
+    for (buf_len..64) |i| padded[i] = 0;
+    return blockWords(&padded);
 }
 
 fn loadKeyWords(key: [32]u8) [8]u32 {
-    return std.mem.arrayGenerateCtx(u32, 8, key, struct {
-        fn f(k: [32]u8, i: usize) u32 {
-            return internal.readInt(u32, &k, .little, 4 * i);
-        }
-    }.f);
+    return for (0..8) |i| internal.readInt(u32, &key, .little, 4 * i);
 }
 
 // ---- tree nodes -----------------------------------------------------------------------------------------
@@ -164,7 +132,7 @@ const Output = struct {
 fn parentOutput(left_cv: [8]u32, right_cv: [8]u32, key: [8]u32, flags: u8) Output {
     return .{
         .input_cv = key,
-        .m = std.mem.arrayGenerateCtx(u32, 16, Pair{ .left = left_cv, .right = right_cv }, pairWord),
+        .m = .{ ..left_cv, ..right_cv },
         .block_len = 64,
         .counter = 0,
         .flags = flags | parent,
@@ -176,12 +144,17 @@ const Pushed = struct { stack: Stack, len: usize };
 
 /// A chunk finished and `total_chunks` chunks were hashed. Each completed subtree takes the top of the stack
 /// as its left child and `new_cv` as its right child; the final value is pushed.
-fn addChunkCv(stack: Stack, len: usize, new_cv: [8]u32, total_chunks: u64, key: [8]u32, flags: u8) Pushed {
-    if (total_chunks & 1 == 0) {
-        const merged = parentOutput(stack[len - 1], new_cv, key, flags).cvOf();
-        tail return addChunkCv(stack, len - 1, merged, total_chunks >> 1, key, flags);
+fn addChunkCv(stack_in: Stack, len_in: usize, new_cv_in: [8]u32, total_chunks_in: u64, key: [8]u32, flags: u8) Pushed {
+    var stack = stack_in;
+    var len = len_in;
+    var new_cv = new_cv_in;
+    var total_chunks = total_chunks_in;
+    while (total_chunks & 1 == 0) : (total_chunks >>= 1) {
+        len -= 1;
+        new_cv = parentOutput(stack[len], new_cv, key, flags).cvOf();
     }
-    return .{ .stack = std.mem.arrayWith([8]u32, max_depth + 1, stack, len, new_cv), .len = len + 1 };
+    stack[len] = new_cv;
+    return .{ .stack = stack, .len = len + 1 };
 }
 
 /// The parts of the hasher that the block compression changes.
@@ -202,8 +175,7 @@ const Core = struct {
 };
 
 /// Compresses the full block that is waiting in the buffer, now that more input follows it.
-unsafe fn absorbBlock(c: Core, block: [*]raw const u8) Core {
-    const bytes: []u8 = block[0..64];
+fn absorbBlock(c: Core, bytes: []u8) Core {
     const m = blockWords(bytes);
     if (c.blocks_compressed == 15) {
         // The last block of a chunk, and more input follows: the chunk is complete and is not the root.
@@ -236,45 +208,36 @@ unsafe fn absorbBlock(c: Core, block: [*]raw const u8) Core {
 fn rootOutput(c: Core, buf: [64]u8, buf_len: usize) Output {
     if (buf_len > 64) @panic("Blake3: invalid buffer length");
     if (c.stack_len > c.stack.len) @panic("Blake3: invalid stack length");
-    const chunk: Output = .{
+    var out: Output = .{
         .input_cv = c.cv,
         .m = bufWords(buf, buf_len),
         .block_len = @intCast(buf_len),
         .counter = c.chunk_counter,
         .flags = c.flags | c.start() | chunk_end,
     };
-    return foldStack(chunk, c.stack, c.stack_len, c.key, c.flags);
+    var remaining = c.stack_len;
+    while (remaining > 0) {
+        remaining -= 1;
+        out = parentOutput(c.stack[remaining], out.cvOf(), c.key, c.flags);
+    }
+    return out;
 }
-
-fn foldStack(output: Output, stack: Stack, remaining: usize, key: [8]u32, flags: u8) Output {
-    if (remaining == 0) return output;
-    tail return foldStack(parentOutput(stack[remaining - 1], output.cvOf(), key, flags), stack, remaining - 1, key, flags);
-}
-
-const RootCtx = struct { output: Output, seek: u64 };
 
 /// `n` bytes of the root output, starting at byte `seek`.
 fn rootBytes(output: Output, seek: u64, comptime n: usize) [n]u8 {
     if (n == 0) return .{};
-    const cell: struct { items: [n]u8 } = .{ .items = @splat(output.flags) };
-    return unsafe blk: {
-        const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-        rootLoop(output, p, n, 0, seek);
-        const whole: *raw [n]u8 = @ptrCast(p);
-        break :blk whole.*;
-    };
-}
-
-unsafe fn rootLoop(output: Output, out: [*]raw u8, n: usize, i: usize, seek: u64) void {
-    if (i >= n) return;
-    const pos = seek + i;
-    const wide = compressWords(output.input_cv, output.m, output.block_len, pos / 64, output.flags | root);
-    const bytes = internal.wordsToBytes(u32, 16, 64, .little, wide);
-    const within: usize = @intCast(pos % 64);
-    const take = if (64 - within < n - i) 64 - within else n - i;
-    const src: [*]raw const u8 = @ptrCast(&bytes);
-    internal.copyBytes(out + i, src + within, take, 0);
-    tail return rootLoop(output, out, n, i + take, seek);
+    var out: [n]u8 = @splat(0);
+    var i: usize = 0;
+    while (i < n) {
+        const pos = seek + i;
+        const wide = compressWords(output.input_cv, output.m, output.block_len, pos / 64, output.flags | root);
+        const bytes = internal.wordsToBytes(u32, 16, 64, .little, wide);
+        const within: usize = @intCast(pos % 64);
+        const take = @min(64 - within, n - i);
+        for (0..take) |j| out[i + j] = bytes[within + j];
+        i += take;
+    }
+    return out;
 }
 
 /// BLAKE3 is a cryptographic hash function that produces a 256-bit digest by default but also supports extendable output.
@@ -369,16 +332,18 @@ pub const Blake3 = struct {
 const reference_key = "whats the Elvish word for friend";
 const reference_context = "BLAKE3 2019-12-27 16:29:52 test vectors context";
 
-fn pattern(i: usize) u8 {
-    return @intCast(i % 251);
-}
+const pattern_piece: [251]u8 = for (0..251) |i| @intCast(i);
 
-/// Feeds `remaining` bytes of the repeating pattern, in pieces of 251 bytes.
-fn feedPattern(h: unique Blake3, remaining: usize) unique Blake3 {
-    if (remaining == 0) return move h;
-    const piece = std.mem.arrayGenerate(u8, 251, &pattern);
-    const take = if (remaining < 251) remaining else 251;
-    tail return feedPattern(h.update(piece[0..take]), remaining - take);
+/// Feeds `input_len` bytes of the repeating pattern, in pieces of 251 bytes.
+fn feedPattern(h_init: unique Blake3, input_len: usize) unique Blake3 {
+    var h = move h_init;
+    var remaining = input_len;
+    while (remaining > 0) {
+        const take = @min(remaining, 251);
+        h = h.update(pattern_piece[0..take]);
+        remaining -= take;
+    }
+    return move h;
 }
 
 const Mode = enum { hash, keyed_hash, derive_key };
@@ -481,15 +446,20 @@ test "BLAKE3 hash and hashXof" {
 }
 
 /// Feeds `data` to `h` in updates of `step` bytes (the last one may be shorter).
-fn feedSteps(h: unique Blake3, data: []u8, step: usize) unique Blake3 {
-    if (data.len == 0) return move h;
-    const take = if (data.len < step) data.len else step;
-    tail return feedSteps(h.update(data[0..take]), data[take..], step);
+fn feedSteps(h_init: unique Blake3, data: []u8, step: usize) unique Blake3 {
+    var h = move h_init;
+    var rest = data;
+    while (rest.len > 0) {
+        const take = @min(rest.len, step);
+        h = h.update(rest[0..take]);
+        rest = rest[take..];
+    }
+    return move h;
 }
 
 test "BLAKE3 incremental updates" {
     // Updates of any size give the same digest as one update, whichever way they cut the blocks and chunks.
-    const data = std.mem.arrayGenerate(u8, 5000, &pattern);
+    const data: [5000]u8 = for (0..5000) |i| @intCast(i % 251);
     const whole = Blake3.hash(&data, .{});
     try std.testing.expectEqual(whole, feedSteps(Blake3.init(.{}), &data, 1).final());
     try std.testing.expectEqual(whole, feedSteps(Blake3.init(.{}), &data, 63).final());

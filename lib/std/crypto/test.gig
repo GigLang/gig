@@ -8,13 +8,11 @@ const std = @import("../std.gig");
 
 /// `bytes` as lowercase hexadecimal text.
 pub fn toHex(comptime N: usize, bytes: [N]u8) [2 * N]u8 {
-    return std.mem.arrayGenerateCtx(u8, 2 * N, bytes, struct {
-        fn f(b: [N]u8, i: usize) u8 {
-            const digits = "0123456789abcdef";
-            const v = b[i / 2];
-            return digits[if (i % 2 == 0) v >> 4 else v & 15];
-        }
-    }.f);
+    const digits = "0123456789abcdef";
+    return for (0..2 * N) |i| blk: {
+        const v = bytes[i / 2];
+        break :blk digits[if (i % 2 == 0) v >> 4 else v & 15];
+    };
 }
 
 /// Checks that the hash of `input` under `Hasher` is the digest `expected_hex`.
@@ -30,14 +28,17 @@ pub fn assertEqual(comptime expected_hex: []u8, input: []u8) !void {
         std.debug.writeStderr("assertEqual: wrong length\n");
         return error.TestExpectedEqual;
     }
-    const actual = toHex(n, std.mem.arrayFromSlice(u8, n, input));
+    const actual = toHex(n, input[0..n].*);
     try std.testing.expectEqualStrings(expected_hex, &actual);
 }
 
 /// Feeds `chunk` to `h` `times` times.
 pub fn feedRepeated(comptime H: type, h: unique H, chunk: []u8, times: usize) unique H {
-    if (times == 0) return move h;
-    tail return feedRepeated(H, h.update(chunk), chunk, times - 1);
+    var acc = move h;
+    for (0..times) |_| {
+        acc = acc.update(chunk);
+    }
+    return move acc;
 }
 
 /// The digest of `chunk` repeated `times` times, fed to `Hasher` in `times` calls to `update`.
@@ -55,11 +56,10 @@ pub fn checkCuts(comptime Hasher: anytype, data: []u8, a: usize, b: usize) !void
 /// The digest of the concatenated digests of the first 0, 1, ..., `count - 1` bytes of `data`: one value that
 /// checks every message length around the block boundaries.
 pub fn digestOfDigests(comptime Hasher: anytype, data: []u8, count: usize) [Hasher.digest_length]u8 {
-    return chainDigests(Hasher, data, count, 0, Hasher.init(.{})).final();
-}
-
-fn chainDigests(comptime Hasher: anytype, data: []u8, count: usize, n: usize, acc: unique Hasher) unique Hasher {
-    if (n >= count) return move acc;
-    const d = Hasher.hash(data[0..n], .{});
-    tail return chainDigests(Hasher, data, count, n + 1, acc.update(&d));
+    var acc = Hasher.init(.{});
+    for (0..count) |n| {
+        const d = Hasher.hash(data[0..n], .{});
+        acc = acc.update(&d);
+    }
+    return acc.final();
 }

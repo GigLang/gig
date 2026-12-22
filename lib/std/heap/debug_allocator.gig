@@ -66,23 +66,12 @@ pub fn DebugAllocator(comptime config: Config) type {
 
         /// A fresh tracking allocator over `backing`. Allocates its small state cell from `backing`.
         pub fn init(backing: mem.Allocator) mem.Allocator.Error!unique Self {
-            return unsafe blk: {
+            unsafe {
                 const bytes = try backing.vtable.allocBytes(backing.ptr, @sizeOf(State), 16);
                 const st: *raw State = @ptrCast(@alignCast(bytes));
-                st.* = .{
-                    .backing = backing,
-                    .table = null,
-                    .cap = 0,
-                    .used = 0,
-                    .live = 0,
-                    .live_bytes = 0,
-                    .limit = ~@as(usize, 0),
-                    .double_frees = 0,
-                    .invalid_frees = 0,
-                    .size_mismatches = 0,
-                };
-                break :blk .{ .state = st };
-            };
+                initState(st, backing);
+                return .{ .state = st };
+            }
         }
 
         /// Reports (and, with `Config.panic_on_error`, panics on) leaked blocks, then releases them and the
@@ -102,61 +91,49 @@ pub fn DebugAllocator(comptime config: Config) type {
         /// `.bad_free` if a free was invalid, a double free or had the wrong size (that wins over a leak),
         /// otherwise `.ok`. Problems are reported to stderr; nothing panics. Zig's `deinit()`.
         pub fn finish(self: unique Self) Check {
-            return unsafe blk: {
+            unsafe {
                 const st = self.state;
                 const verdict = verdictOf(st);
                 report(st);
                 teardown(st);
                 mem.forget(move self);
-                break :blk verdict;
-            };
+                return verdict;
+            }
         }
 
         /// The allocator interface. Every `free` is checked against the table.
         pub fn allocator(self: &Self) region(self) mem.Allocator {
-            return unsafe blk: {
-                break :blk .{ .ptr = @ptrCast(self.state), .vtable = &vtable };
-            };
+            return unsafe(.{ .ptr = @ptrCast(self.state), .vtable = &vtable });
         }
 
         /// How many blocks are live right now (what `deinit` would report as leaked).
         pub fn detectLeaks(self: &Self) usize {
-            return unsafe blk: {
-                break :blk self.state.live;
-            };
+            return unsafe(self.state.live);
         }
 
         /// Bytes in live blocks.
         pub fn totalRequestedBytes(self: &Self) usize {
-            return unsafe blk: {
-                break :blk self.state.live_bytes;
-            };
+            return unsafe(self.state.live_bytes);
         }
 
         /// How many frees were rejected: double frees, invalid frees and frees with the wrong size.
         pub fn badFrees(self: &Self) usize {
-            return unsafe blk: {
+            unsafe {
                 const st = self.state;
-                break :blk st.double_frees + st.invalid_frees + st.size_mismatches;
-            };
+                return st.double_frees + st.invalid_frees + st.size_mismatches;
+            }
         }
 
         pub fn doubleFrees(self: &Self) usize {
-            return unsafe blk: {
-                break :blk self.state.double_frees;
-            };
+            return unsafe(self.state.double_frees);
         }
 
         pub fn invalidFrees(self: &Self) usize {
-            return unsafe blk: {
-                break :blk self.state.invalid_frees;
-            };
+            return unsafe(self.state.invalid_frees);
         }
 
         pub fn sizeMismatches(self: &Self) usize {
-            return unsafe blk: {
-                break :blk self.state.size_mismatches;
-            };
+            return unsafe(self.state.size_mismatches);
         }
 
         /// With `Config.enable_memory_limit`: allocations that would make more than `limit` bytes live fail.
@@ -168,48 +145,43 @@ pub fn DebugAllocator(comptime config: Config) type {
 
         /// The vtable entries (context: the state cell).
         pub unsafe fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
-            return unsafe blk: {
-                const st: *raw State = @ptrCast(@alignCast(ctx.?));
-                if (config.enable_memory_limit and len > st.limit - @min(st.limit, st.live_bytes)) break :blk error.OutOfMemory;
-                if ((st.used + 1) * 2 > st.cap) try rehash(st);
-                const p = try st.backing.vtable.allocBytes(st.backing.ptr, len, alignment);
-                const table = st.table.?;
-                const mask = st.cap - 1;
-                const i = probe(table, mask, slotOf(@intFromPtr(p), mask), @intFromPtr(p));
-                if (table[i].state == 0) st.used = st.used + 1;
-                table[i] = .{ .addr = @intFromPtr(p), .len = len, .state = 1 };
-                st.live = st.live + 1;
-                st.live_bytes = st.live_bytes + len;
-                break :blk p;
-            };
+            const st: *raw State = @ptrCast(@alignCast(ctx.?));
+            if (config.enable_memory_limit and len > st.limit - @min(st.limit, st.live_bytes)) return error.OutOfMemory;
+            if ((st.used + 1) * 2 > st.cap) try rehash(st);
+            const p = try st.backing.vtable.allocBytes(st.backing.ptr, len, alignment);
+            const addr = @intFromPtr(p);
+            const table = st.table.?;
+            const i = probe(table, st.cap - 1, addr);
+            if (table[i].state == 0) st.used += 1;
+            table[i] = .{ .addr = addr, .len = len, .state = 1 };
+            st.live += 1;
+            st.live_bytes += len;
+            return p;
         }
 
         pub unsafe fn freeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
-            unsafe {
-                const st: *raw State = @ptrCast(@alignCast(ctx.?));
-                const addr = @intFromPtr(ptr);
-                const table = st.table orelse {
-                    badFree(st, .invalid);
-                    return;
-                };
-                const mask = st.cap - 1;
-                const i = probe(table, mask, slotOf(addr, mask), addr);
-                if (table[i].state == 0) {
-                    badFree(st, .invalid);
-                    return;
-                }
-                if (table[i].state == 2) {
-                    badFree(st, .double);
-                    return;
-                }
-                const real = table[i].len;
-                if (real != len) badFree(st, .size);
-                table[i].state = 2;
-                st.live = st.live - 1;
-                st.live_bytes = st.live_bytes - real;
-                poison(ptr, real);
-                st.backing.vtable.freeBytes(st.backing.ptr, ptr, real);
+            const st: *raw State = @ptrCast(@alignCast(ctx.?));
+            const addr = @intFromPtr(ptr);
+            const table = st.table orelse {
+                badFree(st, .invalid);
+                return;
+            };
+            const i = probe(table, st.cap - 1, addr);
+            if (table[i].state == 0) {
+                badFree(st, .invalid);
+                return;
             }
+            if (table[i].state == 2) {
+                badFree(st, .double);
+                return;
+            }
+            const real = table[i].len;
+            if (real != len) badFree(st, .size);
+            table[i].state = 2;
+            st.live -= 1;
+            st.live_bytes -= real;
+            poison(ptr, real);
+            st.backing.vtable.freeBytes(st.backing.ptr, ptr, real);
         }
 
         const BadFree = enum { invalid, double, size };
@@ -217,15 +189,15 @@ pub fn DebugAllocator(comptime config: Config) type {
         unsafe fn badFree(st: *raw State, kind: BadFree) void {
             switch (kind) {
                 .invalid => {
-                    st.invalid_frees = st.invalid_frees + 1;
+                    st.invalid_frees += 1;
                     std.debug.writeStderr("DebugAllocator: invalid free (the address was not allocated here)\n");
                 },
                 .double => {
-                    st.double_frees = st.double_frees + 1;
+                    st.double_frees += 1;
                     std.debug.writeStderr("DebugAllocator: double free detected\n");
                 },
                 .size => {
-                    st.size_mismatches = st.size_mismatches + 1;
+                    st.size_mismatches += 1;
                     std.debug.writeStderr("DebugAllocator: free with a size that differs from the allocation\n");
                 },
             }
@@ -291,20 +263,21 @@ fn slotOf(addr: usize, mask: usize) usize {
 }
 
 /// Index of the entry for `addr`, or of the empty slot where it would go. The table is never full.
-unsafe fn probe(table: [*]raw Entry, mask: usize, i: usize, addr: usize) usize {
-    const e = table[i];
-    if (e.state == 0 or e.addr == addr) return i;
-    tail return probe(table, mask, (i + 1) & mask, addr);
+unsafe fn probe(table: [*]raw Entry, mask: usize, addr: usize) usize {
+    var i = slotOf(addr, mask);
+    while (table[i].state != 0 and table[i].addr != addr) : (i = (i + 1) & mask) {}
+    return i;
 }
 
-fn pow2AtLeast(n: usize, acc: usize) usize {
-    if (acc >= n) return acc;
-    tail return pow2AtLeast(n, acc * 2);
+fn pow2AtLeast(n: usize) usize {
+    var cap: usize = 16;
+    while (cap < n) cap *= 2;
+    return cap;
 }
 
 /// Rebuilds the table with room for the live entries; freed entries are forgotten.
 unsafe fn rehash(st: *raw State) mem.Allocator.Error!void {
-    const new_cap = pow2AtLeast((st.live + 1) * 4, 16);
+    const new_cap = pow2AtLeast((st.live + 1) * 4);
     const bytes = try st.backing.vtable.allocBytes(st.backing.ptr, new_cap * @sizeOf(Entry), @alignOf(Entry));
     const fresh: [*]raw Entry = @ptrCast(@alignCast(bytes));
     for (0..new_cap) |i| {
@@ -314,12 +287,10 @@ unsafe fn rehash(st: *raw State) mem.Allocator.Error!void {
     if (st.table) |old| {
         for (0..st.cap) |i| {
             if (old[i].state == 1) {
-                const j = probe(fresh, mask, slotOf(old[i].addr, mask), old[i].addr);
-                fresh[j] = old[i];
+                fresh[probe(fresh, mask, old[i].addr)] = old[i];
             }
         }
-        const old_bytes: [*]raw u8 = @ptrCast(old);
-        st.backing.vtable.freeBytes(st.backing.ptr, old_bytes, st.cap * @sizeOf(Entry));
+        st.backing.vtable.freeBytes(st.backing.ptr, @ptrCast(old), st.cap * @sizeOf(Entry));
     }
     st.table = fresh;
     st.cap = new_cap;
@@ -327,9 +298,7 @@ unsafe fn rehash(st: *raw State) mem.Allocator.Error!void {
 }
 
 unsafe fn poison(ptr: [*]raw u8, len: usize) void {
-    for (0..len) |i| {
-        ptr[i] = 0xAA;
-    }
+    for (0..len) |i| ptr[i] = 0xAA;
 }
 
 unsafe fn verdictOf(st: *raw State) Check {
@@ -347,10 +316,17 @@ unsafe fn report(st: *raw State) void {
     std.debug.writeStderr(" byte(s) still allocated\n");
 }
 
-fn writeDec(n: usize) void {
-    if (n >= 10) writeDec(n / 10);
-    const digit = [1]u8{@as(u8, '0') + @as(u8, @intCast(n % 10))};
-    std.debug.writeStderr(&digit);
+fn writeDec(value: usize) void {
+    var buf: [20]u8 = @splat(0);
+    var n = value;
+    var i: usize = buf.len;
+    while (true) {
+        i -= 1;
+        buf[i] = '0' + @as(u8, @intCast(n % 10));
+        n /= 10;
+        if (n == 0) break;
+    }
+    std.debug.writeStderr(buf[i..]);
 }
 
 /// Gives every block that is still live, the table and the state cell back to the backing allocator.
@@ -397,9 +373,7 @@ test "DebugAllocator: a double free is detected through the vtable" {
     const dbg = try Dbg.init(std.heap.page_allocator);
     const a = dbg.allocator();
     const s = try a.alloc(u64, 2, 0);
-    const p: [*]raw u8 = unsafe blk: {
-        break :blk @ptrCast(s.ptr);
-    };
+    const p: [*]raw u8 = unsafe(@ptrCast(s.ptr));
     a.free(u64, move s);
     // what safe code cannot do: free the same block again
     unsafe {
@@ -442,21 +416,16 @@ test "DebugAllocator: a free with the wrong size is detected" {
 test "DebugAllocator: many allocations grow the table" {
     const dbg = try Dbg.init(std.heap.page_allocator);
     const a = dbg.allocator();
-    try churn(a, 200);
+    for (1..201) |n| {
+        const x = try a.alloc(u64, 1, @intCast(n));
+        const y = try a.alloc(u8, 3, 1);
+        a.free(u64, move x);
+        const z = try a.alloc(u16, 5, 2);
+        a.free(u8, move y);
+        a.free(u16, move z);
+    }
     try std.testing.expectEqual(@as(usize, 0), dbg.detectLeaks());
     try std.testing.expect(dbg.finish() == .ok);
-}
-
-/// Allocates and frees `n` small blocks, holding a few at a time.
-fn churn(a: mem.Allocator, n: usize) !void {
-    if (n == 0) return;
-    const x = try a.alloc(u64, 1, @intCast(n));
-    const y = try a.alloc(u8, 3, 1);
-    a.free(u64, move x);
-    const z = try a.alloc(u16, 5, 2);
-    a.free(u8, move y);
-    a.free(u16, move z);
-    tail return churn(a, n - 1);
 }
 
 test "DebugAllocator: a memory limit" {
@@ -475,10 +444,10 @@ test "DebugAllocator: a memory limit" {
 test "DebugAllocator: ArrayList and HashMap through it, no leaks" {
     const dbg = try Dbg.init(std.heap.page_allocator);
     const a = dbg.allocator();
-    const l0 = std.ArrayList(u32).init(a);
-    const l1 = try l0.append(1);
-    const l2 = try l1.append(2);
-    try std.testing.expectEqual(@as(u32, 2), l2.get(1));
-    l2.deinit();
+    var list = std.ArrayList(u32).init(a);
+    list = try list.append(1);
+    list = try list.append(2);
+    try std.testing.expectEqual(@as(u32, 2), list.get(1));
+    list.deinit();
     try std.testing.expect(dbg.finish() == .ok);
 }

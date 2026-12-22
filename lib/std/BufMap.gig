@@ -22,41 +22,31 @@ pub const Error = mem.Allocator.Error;
 pub const Entry = Table.Entry;
 
 pub fn init(a: mem.Allocator) unique BufMap {
-    return unsafe blk: {
-        break :blk .{ .table = Table.init(a) };
-    };
+    return unsafe(.{ .table = Table.init(a) });
 }
 
 /// Frees every key and value and the table.
 pub fn deinit(self: unique BufMap) void {
     unsafe {
-        freeAll(&self.table, self.table.alloc, self.table.iterator());
+        var it = self.table.iterator();
+        while (true) {
+            it, const entry = it.next(&self.table);
+            const e = entry orelse break;
+            freeRaw(self.table.alloc, e.key);
+            freeRaw(self.table.alloc, e.value);
+        }
         self.table.free();
     }
 }
 
-unsafe fn freeAll(table: &Table, a: mem.Allocator, it: Table.Iterator) void {
-    const it2, const entry = it.next(table);
-    const e = entry orelse return;
-    freeRaw(a, e.key);
-    freeRaw(a, e.value);
-    tail return freeAll(table, a, it2);
-}
-
 unsafe fn dupeRaw(a: mem.Allocator, s: []u8) region(a) Error![]u8 {
-    const n = if (s.len == 0) 1 else s.len;
-    const bytes = try a.vtable.allocBytes(a.ptr, n, 1);
-    for (0..s.len) |i| {
-        bytes[i] = s[i];
-    }
-    const ro: [*]raw const u8 = bytes;
-    return ro[0..s.len];
+    const bytes = try a.vtable.allocBytes(a.ptr, if (s.len == 0) 1 else s.len, 1);
+    for (0..s.len) |i| bytes[i] = s[i];
+    return @as([*]raw const u8, bytes)[0..s.len];
 }
 
 unsafe fn freeRaw(a: mem.Allocator, s: []u8) void {
-    const n = if (s.len == 0) 1 else s.len;
-    const p: [*]raw u8 = @ptrCast(@constCast(s.ptr));
-    a.vtable.freeBytes(a.ptr, p, n);
+    a.vtable.freeBytes(a.ptr, @ptrCast(@constCast(s.ptr)), if (s.len == 0) 1 else s.len);
 }
 
 /// Same as `put`, but takes ownership of `key` and `value` (allocated from the map's allocator) instead of
@@ -68,32 +58,26 @@ pub fn putMove(self: unique BufMap, key: unique mem.OwnedSlice(u8), value: uniqu
     }
     // `key`/`value` are bare allocations from here on: the map owns them (OwnedSlice has no destructor), so
     // the slices are built from the raw pointers and do not borrow the owned values.
-    const k: []u8 = unsafe blk: {
-        const ro: [*]raw const u8 = key.ptr;
-        break :blk ro[0..key.len];
-    };
-    const v: []u8 = unsafe blk: {
-        const ro: [*]raw const u8 = value.ptr;
-        break :blk ro[0..value.len];
-    };
+    const k: []u8 = unsafe(@as([*]raw const u8, key.ptr)[0..key.len]);
+    const v: []u8 = unsafe(@as([*]raw const u8, value.ptr)[0..value.len]);
     return self.adopt(k, v);
 }
 
 fn adopt(self: unique BufMap, k: []u8, v: []u8) Error!unique BufMap {
-    return unsafe blk: {
+    unsafe {
         const a = self.table.alloc;
-        const t0, const old = self.table.fetchRemove(k);
+        var table, const old = self.table.fetchRemove(k);
         if (old) |e| {
             freeRaw(a, e.key);
             freeRaw(a, e.value);
         }
-        const t1 = t0.put(k, v) catch |err| {
+        table = table.put(k, v) catch |err| {
             freeRaw(a, k);
             freeRaw(a, v);
-            break :blk err;
+            return err;
         };
-        break :blk with(move self, .{ .table = t1 });
-    };
+        return with(move self, .{ .table = table });
+    }
 }
 
 /// A string detached from the borrow checker: `put` frees the old value only after the new one is stored.
@@ -112,43 +96,40 @@ unsafe fn freeDetached(a: mem.Allocator, d: Detached) void {
 
 /// Maps a copy of `key` to a copy of `value` (replacing the value of an existing key).
 pub fn put(self: unique BufMap, key: []u8, value: []u8) region(self) Error!unique BufMap {
-    return unsafe blk: {
-        const value_copy = try dupeRaw(self.table.alloc, value);
+    unsafe {
+        const a = self.table.alloc;
+        const value_copy = try dupeRaw(a, value);
         const existing_entry = self.table.getEntry(key);
         const old_value: ?Detached = if (existing_entry) |e| detach(e.value) else null;
         // an existing key stays as it is stored; only the value changes
-        const key_copy: []u8 = if (existing_entry) |e| e.key else dupeRaw(self.table.alloc, key) catch |err| {
-            freeRaw(self.table.alloc, value_copy);
-            break :blk err;
+        const key_copy: []u8 = if (existing_entry) |e| e.key else dupeRaw(a, key) catch |err| {
+            freeRaw(a, value_copy);
+            return err;
         };
         const t = self.table.put(key_copy, value_copy) catch |err| {
-            if (old_value == null) freeRaw(self.table.alloc, key_copy);
-            freeRaw(self.table.alloc, value_copy);
-            break :blk err;
+            if (old_value == null) freeRaw(a, key_copy);
+            freeRaw(a, value_copy);
+            return err;
         };
-        if (old_value) |d| {
-            freeDetached(self.table.alloc, d);
-        }
-        break :blk with(move self, .{ .table = t });
-    };
+        if (old_value) |d| freeDetached(a, d);
+        return with(move self, .{ .table = t });
+    }
 }
 
 pub fn get(self: &BufMap, key: []u8) region(self) ?[]u8 {
-    return unsafe blk: {
-        break :blk self.table.get(key);
-    };
+    return unsafe(self.table.get(key));
 }
 
 /// Removes `key` (and frees the copies) if the map has it.
 pub fn remove(self: unique BufMap, key: []u8) unique BufMap {
-    return unsafe blk: {
+    unsafe {
         const t, const entry = self.table.fetchRemove(key);
         if (entry) |e| {
             freeRaw(self.table.alloc, e.key);
             freeRaw(self.table.alloc, e.value);
         }
-        break :blk with(move self, .{ .table = t });
-    };
+        return with(move self, .{ .table = t });
+    }
 }
 
 pub fn count(self: &BufMap) usize {
@@ -159,11 +140,9 @@ pub fn count(self: &BufMap) usize {
 pub const Iterator = struct {
     inner: Table.Iterator,
 
-    pub fn next(it: Iterator, map: &BufMap) region(map) struct { Iterator, ?Entry } {
-        const inner2, const entry = unsafe blk: {
-            break :blk it.inner.next(&map.table);
-        };
-        return .{ .{ .inner = inner2 }, entry };
+    pub fn next(it: Iterator, map: &BufMap) region(map) (Iterator, ?Entry) {
+        const inner, const entry = unsafe(it.inner.next(&map.table));
+        return .{ .{ .inner = inner }, entry };
     }
 };
 
@@ -173,62 +152,64 @@ pub fn iterator(self: &BufMap) Iterator {
 
 test "BufMap" {
     const allocator = std.testing.allocator;
-    const m0 = init(allocator);
-    const m1 = try m0.put("x", "1");
-    try std.testing.expectEqualStrings("1", m1.get("x").?);
-    try std.testing.expect(1 == m1.count());
+    var map = init(allocator);
+    map = try map.put("x", "1");
+    try std.testing.expectEqualStrings("1", map.get("x").?);
+    try std.testing.expect(1 == map.count());
 
-    const m2 = try m1.put("x", "2");
-    try std.testing.expectEqualStrings("2", m2.get("x").?);
-    try std.testing.expect(1 == m2.count());
+    map = try map.put("x", "2");
+    try std.testing.expectEqualStrings("2", map.get("x").?);
+    try std.testing.expect(1 == map.count());
 
-    const m3 = try m2.put("x", "3");
-    try std.testing.expectEqualStrings("3", m3.get("x").?);
-    try std.testing.expect(1 == m3.count());
+    map = try map.put("x", "3");
+    try std.testing.expectEqualStrings("3", map.get("x").?);
+    try std.testing.expect(1 == map.count());
 
-    const m4 = m3.remove("x");
-    try std.testing.expect(0 == m4.count());
-    try std.testing.expect(m4.get("x") == null);
+    map = map.remove("x");
+    try std.testing.expect(0 == map.count());
+    try std.testing.expect(map.get("x") == null);
 
     const k1 = try allocator.alloc(u8, 1, 'k');
     const v1 = try allocator.alloc(u8, 2, 'a');
-    const m5 = try m4.putMove(move k1, move v1);
+    map = try map.putMove(move k1, move v1);
     const k2 = try allocator.alloc(u8, 1, 'k');
     const v2 = try allocator.alloc(u8, 2, 'b');
-    const m6 = try m5.putMove(move k2, move v2);
-    try std.testing.expectEqualStrings("bb", m6.get("k").?);
-    try std.testing.expectEqual(@as(usize, 1), m6.count());
-    m6.deinit();
-}
-
-fn countEntries(map: &BufMap, it: BufMap.Iterator, n: usize, bytes: usize) struct { usize, usize } {
-    const it2, const entry = it.next(map);
-    const e = entry orelse return .{ n, bytes };
-    tail return countEntries(map, it2, n + 1, bytes + e.key.len + e.value.len);
+    map = try map.putMove(move k2, move v2);
+    try std.testing.expectEqualStrings("bb", map.get("k").?);
+    try std.testing.expectEqual(@as(usize, 1), map.count());
+    map.deinit();
 }
 
 test "BufMap: several keys, iterator, values are copies" {
     const a = std.testing.allocator;
     const text = try a.alloc(u8, 3, 'v');
-    const m0 = try init(a).put("one", text.asSlice());
+    var map = try init(a).put("one", text.asSlice());
     a.free(u8, move text);
-    const m1 = try m0.put("two", "22");
-    const m2 = try m1.put("", "");
-    try std.testing.expectEqualStrings("vvv", m2.get("one").?);
-    try std.testing.expectEqualStrings("", m2.get("").?);
-    try std.testing.expect(m2.get("three") == null);
-    const n, const bytes = countEntries(&m2, m2.iterator(), 0, 0);
+    map = try map.put("two", "22");
+    map = try map.put("", "");
+    try std.testing.expectEqualStrings("vvv", map.get("one").?);
+    try std.testing.expectEqualStrings("", map.get("").?);
+    try std.testing.expect(map.get("three") == null);
+    var it = map.iterator();
+    var n: usize = 0;
+    var bytes: usize = 0;
+    while (true) {
+        it, const entry = it.next(&map);
+        const e = entry orelse break;
+        n += 1;
+        bytes += e.key.len + e.value.len;
+    }
     try std.testing.expectEqual(@as(usize, 3), n);
     try std.testing.expectEqual(@as(usize, 3 + 3 + 3 + 2 + 0 + 0), bytes);
-    m2.deinit();
+    map.deinit();
 }
 
 test "BufMap: no leaks with the test allocator" {
     const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
-    const m0 = try init(ta.allocator()).put("alpha", "1");
-    const m1 = try m0.put("beta", "2");
-    const m2 = try m1.put("alpha", "11");
-    const m3 = m2.remove("beta");
-    m3.deinit();
+    var map = try init(ta.allocator()).put("alpha", "1");
+    map = try map.put("beta", "2");
+    map = try map.put("alpha", "11");
+    map = map.remove("beta");
+    map.deinit();
     try std.testing.expect(ta.finish() == .ok);
 }

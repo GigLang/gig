@@ -76,18 +76,14 @@ pub fn Rendered(comptime T: type) type {
 /// The text is returned in an array, since Gig has no mutable output slices.
 pub fn render(value: anytype, options: Options) Error!Rendered(FloatType(@TypeOf(value))) {
     const T = FloatType(@TypeOf(value));
+    const Cap = comptime bufferSize(.decimal, T);
     const v: T = value;
     const d = binaryToDecimal(T, v);
-    // Scratch memory that is written through a raw pointer; its initial value only has to be a run-time value.
-    const cell: Rendered(T) = .{ .buf = @splat(@as(u8, @intFromBool(d.sign))), .len = 0 };
-    const len = try unsafe blk: {
-        const p: [*]raw u8 = @ptrCast(@constCast(&cell.buf));
-        break :blk switch (options.mode) {
-            .scientific => formatScientific(p, cell.buf.len, d, options.precision, options.upper),
-            .decimal => formatDecimal(p, cell.buf.len, d, options.precision, options.upper),
-        };
+    const buf, const len = switch (options.mode) {
+        .scientific => try formatScientific(Cap, d, options.precision, options.upper),
+        .decimal => try formatDecimal(Cap, d, options.precision, options.upper),
     };
-    return .{ .buf = cell.buf, .len = len };
+    return .{ .buf = buf, .len = len };
 }
 
 fn FloatType(comptime T: type) type {
@@ -111,54 +107,47 @@ pub const special_exponent: i32 = 0x7fffffff;
 
 // ---- layout ---------------------------------------------------------------------------------------------
 
-/// Writes `count` digits of `v` (its low `count` digits, zero padded) to `p[at .. at + count]`.
-unsafe fn writeDecimal(p: [*]raw u8, at: usize, v: u64, count: usize) void {
-    if (count == 0) return;
-    p[at + count - 1] = '0' + @as(u8, @intCast(v % 10));
-    tail return writeDecimal(p, at, v / 10, count - 1);
+/// Returns the low `count` decimal digits of `v` (zero-padded) in `out[0..count]`.
+fn decimalDigits(v: u64, count: usize) [20]u8 {
+    var out: [20]u8 = @splat('0');
+    var x = v;
+    var i = count;
+    while (i > 0) {
+        i -= 1;
+        out[i] = '0' + @as(u8, @intCast(x % 10));
+        x /= 10;
+    }
+    return out;
 }
 
-unsafe fn fillBytes(p: [*]raw u8, at: usize, n: usize, byte: u8) void {
-    if (n == 0) return;
-    p[at] = byte;
-    tail return fillBytes(p, at + 1, n - 1, byte);
-}
-
-unsafe fn copySpecialStr(p: [*]raw u8, f: FloatDecimal, upper: bool) usize {
-    const offset: usize = if (f.sign) 1 else 0;
-    if (f.sign) p[0] = '-';
+fn formatSpecial(comptime Cap: usize, f: FloatDecimal, upper: bool) ([Cap]u8, usize) {
+    var buf: [Cap]u8 = @splat(0);
+    const offset: usize = @intFromBool(f.sign);
+    if (f.sign) buf[0] = '-';
     const text: []u8 = if (f.mantissa != 0)
         (if (upper) "NAN" else "nan")
     else
         (if (upper) "INF" else "inf");
-    p[offset] = text[0];
-    p[offset + 1] = text[1];
-    p[offset + 2] = text[2];
-    return 3 + offset;
+    for (0..3) |i| buf[offset + i] = text[i];
+    return .{ buf, 3 + offset };
 }
 
 pub fn decimalLength(v: u64) u32 {
-    return decimalLengthFrom(v, 1);
-}
-
-fn decimalLengthFrom(v: u64, n: u32) u32 {
-    if (v < 10) return n;
-    tail return decimalLengthFrom(v / 10, n + 1);
+    var x = v;
+    var n: u32 = 1;
+    while (x >= 10) : (x /= 10) n += 1;
+    return n;
 }
 
 fn pow10(n: u32) u64 {
-    return pow10From(n, 1);
-}
-
-fn pow10From(n: u32, acc: u64) u64 {
-    if (n == 0) return acc;
-    tail return pow10From(n - 1, acc * 10);
+    return for (acc: u64 = 1; 0..n) |_| acc * 10;
 }
 
 fn isPowerOf10(n: u64) bool {
     if (n == 0) return true;
-    if (n % 10 != 0) return false;
-    tail return isPowerOf10(n / 10);
+    var x = n;
+    while (x % 10 == 0) x /= 10;
+    return x == 0;
 }
 
 pub const RoundMode = enum {
@@ -195,71 +184,75 @@ pub fn round(f: FloatDecimal, mode: RoundMode, precision: usize) FloatDecimal {
     return .{ .mantissa = kept, .exponent = exp, .sign = f.sign };
 }
 
-/// Writes `f` to `p` in scientific form (`1.2345e3`) and returns the length. If a precision is given, up to
-/// `8 + precision` bytes are written, and `error.BufferTooSmall` is returned when they do not fit in `cap`.
-unsafe fn formatScientific(p: [*]raw u8, cap: usize, f_: FloatDecimal, precision: ?usize, upper: bool) Error!usize {
-    if (f_.exponent == special_exponent) return copySpecialStr(p, f_, upper);
+/// Formats `f_` in scientific form (`1.2345e3`). If a precision is given, up to `8 + precision` bytes are
+/// written, and `error.BufferTooSmall` is returned when they do not fit in `Cap`.
+fn formatScientific(comptime Cap: usize, f_: FloatDecimal, precision: ?usize, upper: bool) Error!([Cap]u8, usize) {
+    if (f_.exponent == special_exponent) return formatSpecial(Cap, f_, upper);
 
     const f = if (precision) |prec| round(f_, .scientific, prec) else f_;
     const olength: usize = decimalLength(f.mantissa);
 
     if (precision) |prec| {
         // fixed bound: sign(1) + leading_digit(1) + point(1) + exp_sign(1) + exp_max(4)
-        if (cap < 8 + prec) return error.BufferTooSmall;
-    } else if (cap < min_buffer_size) {
+        if (Cap < 8 + prec) return error.BufferTooSmall;
+    } else if (Cap < min_buffer_size) {
         return error.BufferTooSmall;
     }
 
-    const start: usize = if (f.sign) 1 else 0;
-    if (f.sign) p[0] = '-';
+    var buf: [Cap]u8 = @splat(0);
+    const start: usize = @intFromBool(f.sign);
+    if (f.sign) buf[0] = '-';
     // 1.12345
-    writeDecimal(p, start + 2, f.mantissa, olength - 1);
+    const frac_len = olength - 1;
+    const frac_dec = decimalDigits(f.mantissa, frac_len);
+    for (0..frac_len) |k| buf[start + 2 + k] = frac_dec[k];
     const leading: u64 = leadingDigit(f.mantissa, olength);
-    p[start] = '0' + @as(u8, @intCast(leading));
-    p[start + 1] = '.';
+    buf[start] = '0' + @as(u8, @intCast(leading));
+    buf[start + 1] = '.';
     const dp_index = start + 2;
 
-    const after_digits: usize = if (olength > 1) dp_index + olength - 1 else dp_index - 1;
+    const after_digits: usize = if (olength > 1) dp_index + frac_len else dp_index - 1;
     const end_index: usize = if (precision) |prec| blk: {
-        const base = after_digits + (if (olength == 1) @as(usize, 1) else 0);
-        if (prec > olength - 1) {
-            const len = prec - (olength - 1);
-            fillBytes(p, base, len, '0');
+        const base = after_digits + @intFromBool(olength == 1);
+        if (prec > frac_len) {
+            const len = prec - frac_len;
+            for (0..len) |k| buf[base + k] = '0';
             break :blk base + len;
         }
-        break :blk dp_index + prec - (if (prec == 0) @as(usize, 1) else 0);
+        break :blk dp_index + prec - @intFromBool(prec == 0);
     } else after_digits;
 
     // e100
-    p[end_index] = if (upper) 'E' else 'e';
+    buf[end_index] = if (upper) 'E' else 'e';
     const exp: i32 = f.exponent + @as(i32, @intCast(olength)) - 1;
     const exp_start = end_index + 1;
     if (exp < 0) {
-        p[exp_start] = '-';
+        buf[exp_start] = '-';
         const uexp: u32 = @intCast(-exp);
-        const elength = decimalLength(uexp);
-        writeDecimal(p, exp_start + 1, uexp, elength);
-        return exp_start + 1 + elength;
+        const elength: usize = decimalLength(uexp);
+        const exp_dec = decimalDigits(uexp, elength);
+        for (0..elength) |k| buf[exp_start + 1 + k] = exp_dec[k];
+        return .{ buf, exp_start + 1 + elength };
     }
     const uexp: u32 = @intCast(exp);
-    const elength = decimalLength(uexp);
-    writeDecimal(p, exp_start, uexp, elength);
-    return exp_start + elength;
+    const elength: usize = decimalLength(uexp);
+    const exp_dec = decimalDigits(uexp, elength);
+    for (0..elength) |k| buf[exp_start + k] = exp_dec[k];
+    return .{ buf, exp_start + elength };
 }
 
 fn leadingDigit(v: u64, olength: usize) u64 {
     return v / pow10(@intCast(olength - 1));
 }
 
-/// Writes `f` to `p` in decimal form (`1234.5`) and returns the length. If a precision is given, `2 + precision`
-/// bytes are always written.
-unsafe fn formatDecimal(p: [*]raw u8, cap: usize, f_: FloatDecimal, precision: ?usize, upper: bool) Error!usize {
-    if (f_.exponent == special_exponent) return copySpecialStr(p, f_, upper);
+/// Formats `f_` in decimal form (`1234.5`).
+fn formatDecimal(comptime Cap: usize, f_: FloatDecimal, precision: ?usize, upper: bool) Error!([Cap]u8, usize) {
+    if (f_.exponent == special_exponent) return formatSpecial(Cap, f_, upper);
 
     const f = if (precision) |prec| round(f_, .decimal, prec) else f_;
     const olength: usize = decimalLength(f.mantissa);
 
-    const start: usize = if (f.sign) 1 else 0;
+    const start: usize = @intFromBool(f.sign);
     const dp_offset: i32 = f.exponent + @as(i32, @intCast(olength));
     const req_bytes: usize = if (dp_offset <= 0) blk: {
         const zeros: usize = @intCast(-dp_offset);
@@ -278,60 +271,64 @@ unsafe fn formatDecimal(p: [*]raw u8, cap: usize, f_: FloatDecimal, precision: ?
         const prec_written = if (precision) |prec| start + dp_uoffset + 1 + prec else raw_written;
         break :blk @max(raw_written, prec_written);
     };
-    if (cap < req_bytes) return error.BufferTooSmall;
-    if (cap < min_buffer_size) return error.BufferTooSmall;
+    if (Cap < req_bytes or Cap < min_buffer_size) return error.BufferTooSmall;
 
-    if (f.sign) p[0] = '-';
+    var buf: [Cap]u8 = @splat(0);
+    if (f.sign) buf[0] = '-';
 
     if (dp_offset <= 0) {
         // 0.000001234
-        p[start] = '0';
-        p[start + 1] = '.';
+        buf[start] = '0';
+        buf[start + 1] = '.';
         const dp_index = start + 2;
         const zeros: usize = @intCast(-dp_offset);
-        fillBytes(p, dp_index, zeros, '0');
-        writeDecimal(p, dp_index + zeros, f.mantissa, olength);
+        for (0..zeros) |k| buf[dp_index + k] = '0';
+        const dec = decimalDigits(f.mantissa, olength);
+        for (0..olength) |k| buf[dp_index + zeros + k] = dec[k];
         const index = dp_index + zeros + olength;
         if (precision) |prec| {
             const dp_written = index - dp_index;
             if (prec > dp_written) {
-                fillBytes(p, index, prec - dp_written, '0');
+                for (0..prec - dp_written) |k| buf[index + k] = '0';
             }
-            return dp_index + prec - (if (prec == 0) @as(usize, 1) else 0);
+            return .{ buf, dp_index + prec - @intFromBool(prec == 0) };
         }
-        return index;
+        return .{ buf, index };
     }
 
     const dp_uoffset: usize = @intCast(dp_offset);
     if (dp_uoffset >= olength) {
         // 123456000
-        writeDecimal(p, start, f.mantissa, olength);
-        fillBytes(p, start + olength, dp_uoffset - olength, '0');
+        const dec = decimalDigits(f.mantissa, olength);
+        for (0..olength) |k| buf[start + k] = dec[k];
+        for (0..dp_uoffset - olength) |k| buf[start + olength + k] = '0';
         const index = start + dp_uoffset;
         if (precision) |prec| {
             if (prec != 0) {
-                p[index] = '.';
-                fillBytes(p, index + 1, prec, '0');
-                return index + 1 + prec;
+                buf[index] = '.';
+                for (0..prec) |k| buf[index + 1 + k] = '0';
+                return .{ buf, index + 1 + prec };
             }
         }
-        return index;
+        return .{ buf, index };
     }
 
     // 12345.6789
-    writeDecimal(p, start + dp_uoffset + 1, f.mantissa, olength - dp_uoffset);
-    p[start + dp_uoffset] = '.';
+    const frac_len = olength - dp_uoffset;
+    const frac_dec = decimalDigits(f.mantissa, frac_len);
+    for (0..frac_len) |k| buf[start + dp_uoffset + 1 + k] = frac_dec[k];
+    buf[start + dp_uoffset] = '.';
     const dp_index = start + dp_uoffset + 1;
-    writeDecimal(p, start, f.mantissa / pow10(@intCast(olength - dp_uoffset)), dp_uoffset);
+    const whole_dec = decimalDigits(f.mantissa / pow10(@intCast(frac_len)), dp_uoffset);
+    for (0..dp_uoffset) |k| buf[start + k] = whole_dec[k];
     const index = start + olength + 1;
     if (precision) |prec| {
-        const dp_written = olength - dp_uoffset;
-        if (prec > dp_written) {
-            fillBytes(p, index, prec - dp_written, '0');
+        if (prec > frac_len) {
+            for (0..prec - frac_len) |k| buf[index + k] = '0';
         }
-        return dp_index + prec - (if (prec == 0) @as(usize, 1) else 0);
+        return .{ buf, dp_index + prec - @intFromBool(prec == 0) };
     }
-    return index;
+    return .{ buf, index };
 }
 
 // ---- the shortest digits: Burger & Dybvig's free-format algorithm ----------------------------------------
@@ -339,131 +336,74 @@ unsafe fn formatDecimal(p: [*]raw u8, cap: usize, f_: FloatDecimal, precision: ?
 /// Limbs of the big integers: 40 * 32 = 1280 bits, enough for every `f64` (about 1140 bits at most).
 const limbs = 40;
 
-const Big = [*]raw u32;
+const Big = [limbs]u32;
 
-const Work = struct {
-    r: [limbs]u32,
-    s: [limbs]u32,
-    mp: [limbs]u32,
-    mm: [limbs]u32,
-    t: [limbs]u32,
-};
-
-/// The big integers of one conversion: `r / s` is the remainder to print, `mp` and `mm` the distances to the
-/// upper and lower boundary of the interval of numbers that read back as the value, in the same unit.
-const Ctx = struct {
-    r: Big,
-    s: Big,
-    mp: Big,
-    mm: Big,
-    t: Big,
-};
-
-unsafe fn bigClear(x: Big, i: usize) void {
-    if (i >= limbs) return;
-    x[i] = 0;
-    tail return bigClear(x, i + 1);
+fn bigSet(v: u64) Big {
+    return .{ @truncate(v), @truncate(v >> 32), ..@splat(0) };
 }
 
-unsafe fn bigSet(x: Big, v: u64) void {
-    bigClear(x, 0);
-    x[0] = @truncate(v);
-    x[1] = @truncate(v >> 32);
+/// `x * m`
+fn bigMulSmall(x: &Big, m: u32) Big {
+    var carry: u64 = 0;
+    return for (x) |xi| step: {
+        const t = @as(u64, xi) * m + carry;
+        carry = t >> 32;
+        break :step @truncate(t);
+    };
 }
 
-/// `x = x * m`
-unsafe fn bigMulSmall(x: Big, m: u32, i: usize, carry: u64) void {
-    if (i >= limbs) return;
-    const t = @as(u64, x[i]) * @as(u64, m) + carry;
-    x[i] = @truncate(t);
-    tail return bigMulSmall(x, m, i + 1, t >> 32);
-}
-
-/// `x = x << n`
-unsafe fn bigShl(x: Big, n: u32) void {
-    if (n == 0) return;
-    const c: u32 = if (n < 31) n else 31;
-    bigMulSmall(x, @as(u32, 1) << @as(u5, @intCast(c)), 0, 0);
-    tail return bigShl(x, n - c);
-}
-
-/// `x = x * 10^k`
-unsafe fn bigMulPow10(x: Big, k: u32) void {
-    if (k == 0) return;
-    const c: u32 = if (k < 9) k else 9;
-    bigMulSmall(x, @intCast(pow10(c)), 0, 0);
-    tail return bigMulPow10(x, k - c);
-}
-
-/// `x = x + y`
-unsafe fn bigAdd(x: Big, y: Big, i: usize, carry: u64) void {
-    if (i >= limbs) return;
-    const t = @as(u64, x[i]) + @as(u64, y[i]) + carry;
-    x[i] = @truncate(t);
-    tail return bigAdd(x, y, i + 1, t >> 32);
-}
-
-/// `x = x - y`; `x` must not be smaller than `y`.
-unsafe fn bigSub(x: Big, y: Big, i: usize, borrow: u64) void {
-    if (i >= limbs) return;
-    const t = @as(u64, x[i]) -% @as(u64, y[i]) -% borrow;
-    x[i] = @truncate(t);
-    tail return bigSub(x, y, i + 1, (t >> 32) & 1);
-}
-
-/// -1, 0 or 1 as `x` is smaller than, equal to or larger than `y`; compares limbs `0..i`.
-unsafe fn bigCmp(x: Big, y: Big, i: usize) i32 {
-    if (i == 0) return 0;
-    if (x[i - 1] != y[i - 1]) return if (x[i - 1] > y[i - 1]) 1 else -1;
-    tail return bigCmp(x, y, i - 1);
-}
-
-unsafe fn bigCopy(dst: Big, src: Big, i: usize) void {
-    if (i >= limbs) return;
-    dst[i] = src[i];
-    tail return bigCopy(dst, src, i + 1);
-}
-
-/// `t = r + mp`, compared with `s`.
-unsafe fn highCmp(c: Ctx) i32 {
-    bigCopy(c.t, c.r, 0);
-    bigAdd(c.t, c.mp, 0, 0);
-    return bigCmp(c.t, c.s, limbs);
-}
-
-const Digits = struct {
-    mantissa: u64,
-    count: u32,
-};
-
-/// The digits of `r / s`, one at a time, until the rest is within the margins.
-unsafe fn generate(c: Ctx, even: bool, mantissa: u64, count: u32) Digits {
-    const d = takeDigit(c, 0);
-    const low = bigCmp(c.r, c.mm, limbs);
-    const tc1 = if (even) low <= 0 else low < 0;
-    const high = highCmp(c);
-    const tc2 = if (even) high >= 0 else high > 0;
-    if (!tc1 and !tc2) {
-        bigMulSmall(c.r, 10, 0, 0);
-        bigMulSmall(c.mp, 10, 0, 0);
-        bigMulSmall(c.mm, 10, 0, 0);
-        tail return generate(c, even, mantissa * 10 + d, count + 1);
+/// `x << n`
+fn bigShl(x_in: Big, n_in: u32) Big {
+    var x = x_in;
+    var n = n_in;
+    while (n > 0) {
+        const c: u5 = @intCast(@min(n, 31));
+        x = bigMulSmall(&x, @as(u32, 1) << c);
+        n -= c;
     }
-    if (tc1 and !tc2) return .{ .mantissa = mantissa * 10 + d, .count = count + 1 };
-    if (!tc1 and tc2) return .{ .mantissa = mantissa * 10 + d + 1, .count = count + 1 };
-    // Both ends are reachable: take the nearer one; on an exact tie the even digit.
-    bigCopy(c.t, c.r, 0);
-    bigShl(c.t, 1);
-    const half = bigCmp(c.t, c.s, limbs);
-    const up = half > 0 or (half == 0 and d % 2 == 1);
-    return .{ .mantissa = mantissa * 10 + d + (if (up) @as(u64, 1) else 0), .count = count + 1 };
+    return x;
 }
 
-/// `r = r mod s` and returns `r div s`; `r` is less than `10 * s`.
-unsafe fn takeDigit(c: Ctx, d: u64) u64 {
-    if (bigCmp(c.r, c.s, limbs) < 0) return d;
-    bigSub(c.r, c.s, 0, 0);
-    tail return takeDigit(c, d + 1);
+/// `x * 10^k`
+fn bigMulPow10(x_in: Big, k_in: u32) Big {
+    var x = x_in;
+    var k = k_in;
+    while (k > 0) {
+        const c = @min(k, 9);
+        x = bigMulSmall(&x, @intCast(pow10(c)));
+        k -= c;
+    }
+    return x;
+}
+
+/// `x + y`
+fn bigAdd(x: &Big, y: &Big) Big {
+    var carry: u64 = 0;
+    return for (x, y) |xi, yi| step: {
+        const t = @as(u64, xi) + @as(u64, yi) + carry;
+        carry = t >> 32;
+        break :step @truncate(t);
+    };
+}
+
+/// `x - y`; `x` must not be smaller than `y`.
+fn bigSub(x: &Big, y: &Big) Big {
+    var borrow: u64 = 0;
+    return for (x, y) |xi, yi| step: {
+        const t = @as(u64, xi) -% @as(u64, yi) -% borrow;
+        borrow = (t >> 32) & 1;
+        break :step @truncate(t);
+    };
+}
+
+/// -1, 0 or 1 as `x` is smaller than, equal to or larger than `y`.
+fn bigCmp(x: &Big, y: &Big) i32 {
+    var i: usize = limbs;
+    while (i > 0) {
+        i -= 1;
+        if (x[i] != y[i]) return if (x[i] > y[i]) 1 else -1;
+    }
+    return 0;
 }
 
 /// The shortest decimal that reads back as `value`, and which is the nearest to it among those.
@@ -506,79 +446,87 @@ pub fn binaryToDecimal(comptime T: type, value: T) FloatDecimal {
     const lower_closer = f == hidden and e > min_e;
     const even = f % 2 == 0;
 
-    const work: Work = .{
-        .r = @splat(@as(u32, @truncate(wide))),
-        .s = @splat(@as(u32, @truncate(wide))),
-        .mp = @splat(@as(u32, @truncate(wide))),
-        .mm = @splat(@as(u32, @truncate(wide))),
-        .t = @splat(@as(u32, @truncate(wide))),
-    };
     // floor((exponent of the leading bit) * log10(2)) + 1: the decimal exponent, or one less than it.
     const lead: i64 = @as(i64, e) + 63 - @as(i64, @clz(f));
     const estimate: i32 = @intCast(((lead * 1292913987) >> 32) + 1);
 
-    const digits = unsafe blk: {
-        const c: Ctx = .{
-            .r = @ptrCast(@constCast(&work.r)),
-            .s = @ptrCast(@constCast(&work.s)),
-            .mp = @ptrCast(@constCast(&work.mp)),
-            .mm = @ptrCast(@constCast(&work.mm)),
-            .t = @ptrCast(@constCast(&work.t)),
-        };
-        if (e >= 0) {
-            const eu: u32 = @intCast(e);
-            bigSet(c.r, f);
-            bigSet(c.mm, 1);
-            bigShl(c.mm, eu);
-            if (lower_closer) {
-                bigShl(c.r, eu + 2);
-                bigSet(c.s, 4);
-                bigSet(c.mp, 2);
-                bigShl(c.mp, eu);
-            } else {
-                bigShl(c.r, eu + 1);
-                bigSet(c.s, 2);
-                bigSet(c.mp, 1);
-                bigShl(c.mp, eu);
-            }
-        } else {
-            const eu: u32 = @intCast(-e);
-            bigSet(c.s, 1);
-            bigSet(c.mm, 1);
-            if (lower_closer) {
-                bigSet(c.r, f);
-                bigShl(c.r, 2);
-                bigShl(c.s, eu + 2);
-                bigSet(c.mp, 2);
-            } else {
-                bigSet(c.r, f);
-                bigShl(c.r, 1);
-                bigShl(c.s, eu + 1);
-                bigSet(c.mp, 1);
-            }
-        }
-        // Scale so that r / s is in [0.1, 1) (or [1, 10), and then `k` is one more).
-        if (estimate >= 0) {
-            bigMulPow10(c.s, @intCast(estimate));
-        } else {
-            const scale: u32 = @intCast(-estimate);
-            bigMulPow10(c.r, scale);
-            bigMulPow10(c.mp, scale);
-            bigMulPow10(c.mm, scale);
-        }
-        const high = highCmp(c);
-        const too_low = if (even) high >= 0 else high > 0;
-        if (too_low) {
-            break :blk .{ estimate + 1, generate(c, even, 0, 0) };
-        }
-        bigMulSmall(c.r, 10, 0, 0);
-        bigMulSmall(c.mp, 10, 0, 0);
-        bigMulSmall(c.mm, 10, 0, 0);
-        break :blk .{ estimate, generate(c, even, 0, 0) };
+    var r: Big = @splat(0);
+    var s: Big = @splat(0);
+    var mp: Big = @splat(0);
+    var mm: Big = @splat(0);
+    if (e >= 0) {
+        const eu: u32 = @intCast(e);
+        r = bigShl(bigSet(f), eu + (if (lower_closer) @as(u32, 2) else 1));
+        s = bigSet(if (lower_closer) 4 else 2);
+        mp = bigShl(bigSet(if (lower_closer) 2 else 1), eu);
+        mm = bigShl(bigSet(1), eu);
+    } else {
+        const eu: u32 = @intCast(-e);
+        r = bigShl(bigSet(f), if (lower_closer) 2 else 1);
+        s = bigShl(bigSet(1), eu + (if (lower_closer) @as(u32, 2) else 1));
+        mp = bigSet(if (lower_closer) 2 else 1);
+        mm = bigSet(1);
+    }
+
+    // Scale so that r / s is in [0.1, 1) (or [1, 10), and then `k` is one more).
+    if (estimate >= 0) {
+        s = bigMulPow10(s, @intCast(estimate));
+    } else {
+        const scale: u32 = @intCast(-estimate);
+        r = bigMulPow10(r, scale);
+        mp = bigMulPow10(mp, scale);
+        mm = bigMulPow10(mm, scale);
+    }
+
+    const high_sum = bigAdd(&r, &mp);
+    const high = bigCmp(&high_sum, &s);
+    const too_low = if (even) high >= 0 else high > 0;
+    const k: i32 = if (too_low) estimate + 1 else blk: {
+        r = bigMulSmall(&r, 10);
+        mp = bigMulSmall(&mp, 10);
+        mm = bigMulSmall(&mm, 10);
+        break :blk estimate;
     };
+
+    var mantissa: u64 = 0;
+    var count: u32 = 0;
+    while (true) {
+        var d: u64 = 0;
+        while (bigCmp(&r, &s) >= 0) : (d += 1) {
+            r = bigSub(&r, &s);
+        }
+        count += 1;
+        const low = bigCmp(&r, &mm);
+        const tc1 = if (even) low <= 0 else low < 0;
+        const top = bigAdd(&r, &mp);
+        const hi = bigCmp(&top, &s);
+        const tc2 = if (even) hi >= 0 else hi > 0;
+        if (!tc1 and !tc2) {
+            mantissa = mantissa * 10 + d;
+            r = bigMulSmall(&r, 10);
+            mp = bigMulSmall(&mp, 10);
+            mm = bigMulSmall(&mm, 10);
+            continue;
+        }
+        if (tc1 and !tc2) {
+            mantissa = mantissa * 10 + d;
+            break;
+        }
+        if (!tc1 and tc2) {
+            mantissa = mantissa * 10 + d + 1;
+            break;
+        }
+        // Both ends are reachable: take the nearer one; on an exact tie the even digit.
+        const twice = bigShl(r, 1);
+        const half = bigCmp(&twice, &s);
+        const up = half > 0 or (half == 0 and d % 2 == 1);
+        mantissa = mantissa * 10 + d + @intFromBool(up);
+        break;
+    }
+
     return .{
-        .mantissa = digits[1].mantissa,
-        .exponent = digits[0] - @as(i32, @intCast(digits[1].count)),
+        .mantissa = mantissa,
+        .exponent = k - @as(i32, @intCast(count)),
         .sign = sign,
     };
 }

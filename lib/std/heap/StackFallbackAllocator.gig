@@ -31,17 +31,17 @@ pub fn StackFallbackAllocator(comptime size: usize) type {
 
         /// A `size`-byte block (plus a small header) taken from `fallback`.
         pub fn init(fallback: mem.Allocator) mem.Allocator.Error!unique Self {
-            return unsafe blk: {
+            unsafe {
                 const total = size + Fixed.header_size;
                 const buf = try fallback.vtable.allocBytes(fallback.ptr, total, 16);
                 const cell = fallback.vtable.allocBytes(fallback.ptr, @sizeOf(State), 16) catch |err| {
                     fallback.vtable.freeBytes(fallback.ptr, buf, total);
-                    break :blk err;
+                    return err;
                 };
                 const st: *raw State = @ptrCast(@alignCast(cell));
                 st.* = .{ .fallback = fallback, .fixed = Fixed.createState(buf, total, fallback) };
-                break :blk .{ .state = st };
-            };
+                return .{ .state = st };
+            }
         }
 
         pub fn deinit(self: unique Self) void {
@@ -55,9 +55,7 @@ pub fn StackFallbackAllocator(comptime size: usize) type {
 
         /// The allocator interface (Zig's `get()`): the block first, the fallback when it is full.
         pub fn allocator(self: &Self) region(self) mem.Allocator {
-            return unsafe blk: {
-                break :blk .{ .ptr = @ptrCast(self.state), .vtable = &vtable };
-            };
+            return unsafe(.{ .ptr = @ptrCast(self.state), .vtable = &vtable });
         }
 
         /// Makes the whole block available again.
@@ -69,23 +67,17 @@ pub fn StackFallbackAllocator(comptime size: usize) type {
         }
 
         unsafe fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
-            return unsafe blk: {
-                const st: *raw State = @ptrCast(@alignCast(ctx.?));
-                const from_block = Fixed.allocBytes(@ptrCast(st.fixed), len, alignment) catch {
-                    break :blk st.fallback.vtable.allocBytes(st.fallback.ptr, len, alignment);
-                };
-                break :blk from_block;
-            };
+            const st: *raw State = @ptrCast(@alignCast(ctx.?));
+            return Fixed.allocBytes(@ptrCast(st.fixed), len, alignment) catch
+                st.fallback.vtable.allocBytes(st.fallback.ptr, len, alignment);
         }
 
         unsafe fn freeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
-            unsafe {
-                const st: *raw State = @ptrCast(@alignCast(ctx.?));
-                if (Fixed.stateOwns(st.fixed, ptr)) {
-                    Fixed.freeBytes(@ptrCast(st.fixed), ptr, len);
-                } else {
-                    st.fallback.vtable.freeBytes(st.fallback.ptr, ptr, len);
-                }
+            const st: *raw State = @ptrCast(@alignCast(ctx.?));
+            if (Fixed.stateOwns(st.fixed, ptr)) {
+                Fixed.freeBytes(@ptrCast(st.fixed), ptr, len);
+            } else {
+                st.fallback.vtable.freeBytes(st.fallback.ptr, ptr, len);
             }
         }
     };
@@ -112,12 +104,10 @@ test "StackFallbackAllocator: small requests use the block, big ones the fallbac
 
 test "StackFallbackAllocator: reset" {
     const Sfa = StackFallbackAllocator(32);
-    const sfa = try Sfa.init(std.heap.page_allocator);
-    const a = sfa.allocator();
-    const x = try a.alloc(u8, 30, 5);
+    var sfa = try Sfa.init(std.heap.page_allocator);
+    const x = try sfa.allocator().alloc(u8, 30, 5);
     try std.testing.expectEqual(@as(u8, 5), x.get(29));
-    const sfa2 = sfa.reset();
-    const a2 = sfa2.allocator();
-    const y = try a2.alloc(u8, 30, 6);
+    sfa = sfa.reset();
+    const y = try sfa.allocator().alloc(u8, 30, 6);
     try std.testing.expectEqual(@as(u8, 6), y.get(29));
 }

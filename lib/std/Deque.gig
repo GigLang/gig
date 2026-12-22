@@ -36,9 +36,7 @@ pub fn Deque(comptime T: type) type {
 
         /// A deque containing no elements.
         pub fn init(allocator: mem.Allocator) unique Self {
-            return unsafe blk: {
-                break :blk .{ .alloc = allocator, .ptr = null, .cap = 0, .head = 0, .len = 0 };
-            };
+            return unsafe(.{ .alloc = allocator, .ptr = null, .cap = 0, .head = 0, .len = 0 });
         }
 
         /// A deque with room for exactly `n` items.
@@ -56,9 +54,7 @@ pub fn Deque(comptime T: type) type {
                 allocator.free(T, move slice);
                 return init(allocator);
             }
-            return unsafe blk: {
-                break :blk .{ .alloc = allocator, .ptr = slice.ptr, .cap = slice.len, .head = 0, .len = 0 };
-            };
+            return unsafe(.{ .alloc = allocator, .ptr = slice.ptr, .cap = slice.len, .head = 0, .len = 0 });
         }
 
         /// Release all allocated memory.
@@ -75,10 +71,9 @@ pub fn Deque(comptime T: type) type {
 
         unsafe fn dropPhysicalRange(ptr: [*]raw T, head: usize, cap: usize, rem: usize) void {
             if (rem == 0) return;
-            const idx = rem - 1;
-            const elem = move ptr[physical(head, idx, cap)];
-            std.meta.dropValue(T, move elem);
-            tail return dropPhysicalRange(ptr, head, cap, idx);
+            const next = rem - 1;
+            std.meta.dropValue(T, move ptr[physical(head, next, cap)]);
+            tail return dropPhysicalRange(ptr, head, cap, next);
         }
 
         /// How many items fit before the buffer has to grow.
@@ -101,8 +96,11 @@ pub fn Deque(comptime T: type) type {
         }
 
         fn growCapacity(current: usize, minimum: usize) usize {
-            if (current >= minimum) return current;
-            tail return growCapacity(current + current / 2 + 8, minimum);
+            var cap = current;
+            while (cap < minimum) {
+                cap += cap / 2 + 8;
+            }
+            return cap;
         }
 
         /// If the capacity is less than `new_capacity`, make it exactly that.
@@ -119,10 +117,10 @@ pub fn Deque(comptime T: type) type {
             };
         }
 
-        unsafe fn movePhysical(dst: [*]raw T, src: [*]raw T, head: usize, cap: usize, idx: usize, n: usize) void {
-            if (idx >= n) return;
-            dst[idx] = move src[physical(head, idx, cap)];
-            tail return movePhysical(dst, src, head, cap, idx + 1, n);
+        unsafe fn movePhysical(dst: [*]raw T, old: [*]raw T, head: usize, cap: usize, i: usize, len: usize) void {
+            if (i >= len) return;
+            dst[i] = move old[physical(head, i, cap)];
+            tail return movePhysical(dst, old, head, cap, i + 1, len);
         }
 
         /// Room for `additional_count` **more** items.
@@ -148,11 +146,10 @@ pub fn Deque(comptime T: type) type {
         pub fn pushFrontAssumeCapacity(deque: unique Self, item: T) unique Self {
             if (deque.len >= deque.cap) @panic("Deque.pushFrontAssumeCapacity: no capacity");
             const head = if (deque.head == 0) deque.cap - 1 else deque.head - 1;
-            const len = deque.len + 1;
-            return unsafe blk: {
+            unsafe {
                 deque.ptr.?[head] = item;
-                break :blk with(move deque, .{ .head = head, .len = len });
-            };
+            }
+            return unsafe(with(move deque, .{ .head = head, .len = deque.len + 1 }));
         }
 
         /// Add one item to the back of the deque.
@@ -170,11 +167,10 @@ pub fn Deque(comptime T: type) type {
         /// Add one item to the back; there must be room (panics otherwise).
         pub fn pushBackAssumeCapacity(deque: unique Self, item: T) unique Self {
             if (deque.len >= deque.cap) @panic("Deque.pushBackAssumeCapacity: no capacity");
-            const len = deque.len + 1;
-            return unsafe blk: {
+            unsafe {
                 deque.ptr.?[physical(deque.head, deque.len, deque.cap)] = item;
-                break :blk with(move deque, .{ .len = len });
-            };
+            }
+            return unsafe(with(move deque, .{ .len = deque.len + 1 }));
         }
 
         /// Add `items` to the front, so that `items[0]` becomes the front.
@@ -195,13 +191,13 @@ pub fn Deque(comptime T: type) type {
                 }
             }
             if (deque.cap - deque.len < items.len) @panic("Deque.pushFrontSliceAssumeCapacity: no capacity");
-            return pushFrontFrom(move deque, items, items.len);
-        }
-
-        fn pushFrontFrom(deque: unique Self, items: []T, remaining: usize) unique Self {
-            if (remaining == 0) return deque;
-            const next = deque.pushFrontAssumeCapacity(items[remaining - 1]);
-            tail return pushFrontFrom(move next, items, remaining - 1);
+            var d = move deque;
+            var rem = items.len;
+            while (rem > 0) {
+                rem -= 1;
+                d = d.pushFrontAssumeCapacity(items[rem]);
+            }
+            return d;
         }
 
         /// Add `items` to the back, in order.
@@ -222,13 +218,11 @@ pub fn Deque(comptime T: type) type {
                 }
             }
             if (deque.cap - deque.len < items.len) @panic("Deque.pushBackSliceAssumeCapacity: no capacity");
-            return pushBackFrom(move deque, items, 0);
-        }
-
-        fn pushBackFrom(deque: unique Self, items: []T, i: usize) unique Self {
-            if (i >= items.len) return deque;
-            const next = deque.pushBackAssumeCapacity(items[i]);
-            tail return pushBackFrom(move next, items, i + 1);
+            var d = move deque;
+            for (items) |item| {
+                d = d.pushBackAssumeCapacity(item);
+            }
+            return d;
         }
 
         // ---- reading --------------------------------------------------------------------------------
@@ -253,9 +247,7 @@ pub fn Deque(comptime T: type) type {
                 }
             }
             if (index >= self.len) @panic("Deque.at: index out of bounds");
-            return unsafe blk: {
-                break :blk self.ptr.?[physical(self.head, index, self.cap)];
-            };
+            return unsafe(self.ptr.?[physical(self.head, index, self.cap)]);
         }
 
         /// Overwrite the item at `index`.
@@ -273,7 +265,7 @@ pub fn Deque(comptime T: type) type {
 
         /// The items as up to two contiguous slices: the first holds the front part, the second the
         /// wrapped-around rest (empty if the items do not wrap).
-        pub fn slices(self: &Self) struct { []T, []T } {
+        pub fn slices(self: &Self) ([]T, []T) {
             return unsafe blk: {
                 const p = self.ptr orelse break :blk .{ &.{}, &.{} };
                 const ro: [*]raw const T = p;
@@ -288,35 +280,29 @@ pub fn Deque(comptime T: type) type {
         // ---- popping --------------------------------------------------------------------------------
 
         /// Remove and return the first item, or `null` if the deque is empty.
-        pub fn popFront(deque: unique Self) struct { unique Self, ?T } {
+        pub fn popFront(deque: unique Self) (unique Self, ?T) {
             if (deque.len == 0) return .{ move deque, null };
-            const head = physical(deque.head, 1, deque.cap);
-            const len = deque.len - 1;
-            return unsafe blk: {
-                const item = deque.ptr.?[deque.head];
-                break :blk .{ with(move deque, .{ .head = head, .len = len }), item };
-            };
+            const item = unsafe(deque.ptr.?[deque.head]);
+            return .{ unsafe(with(move deque, .{ .head = physical(deque.head, 1, deque.cap), .len = deque.len - 1 })), item };
         }
 
         /// Remove and return the last item, or `null` if the deque is empty.
-        pub fn popBack(deque: unique Self) struct { unique Self, ?T } {
+        pub fn popBack(deque: unique Self) (unique Self, ?T) {
             if (deque.len == 0) return .{ move deque, null };
-            const len = deque.len - 1;
-            return unsafe blk: {
-                const item = deque.ptr.?[physical(deque.head, len, deque.cap)];
-                break :blk .{ with(move deque, .{ .len = len }), item };
-            };
+            const last_idx = deque.len - 1;
+            const item = unsafe(deque.ptr.?[physical(deque.head, last_idx, deque.cap)]);
+            return .{ unsafe(with(move deque, .{ .len = last_idx })), item };
         }
 
         pub fn clearRetainingCapacity(deque: unique Self) unique Self {
-            return unsafe blk: {
+            unsafe {
                 if (deque.ptr) |p| {
                     if (comptime std.meta.needsDrop(T)) {
                         dropPhysicalRange(p, deque.head, deque.cap, deque.len);
                     }
                 }
-                break :blk with(move deque, .{ .head = 0, .len = 0 });
-            };
+            }
+            return unsafe(with(move deque, .{ .head = 0, .len = 0 }));
         }
 
         // ---- iteration ------------------------------------------------------------------------------
@@ -331,7 +317,7 @@ pub fn Deque(comptime T: type) type {
             }
 
             /// The next item and the cursor after it.
-            pub fn next(it: Iterator, deque: &Self) region(deque.*) struct { Iterator, ?T } {
+            pub fn next(it: Iterator, deque: &Self) region(deque.*) (Iterator, ?T) {
                 if (it.index >= deque.len) return .{ it, null };
                 return .{ .{ .index = it.index + 1 }, deque.at(it.index) };
             }
@@ -359,205 +345,187 @@ fn expectPopBack(q: unique IntDeque, want: ?i32) !unique IntDeque {
 }
 
 test "Deque: basic" {
-    const q0 = IntDeque.init(std.testing.allocator);
-    const q1 = try expectPopFront(move q0, null);
-    const q2 = try expectPopBack(move q1, null);
-    const q3 = try q2.pushBack(1);
-    const q4 = try q3.pushBack(2);
-    const q5 = try q4.pushBack(3);
-    const q6 = try q5.pushFront(0);
-    const q7 = try expectPopFront(move q6, 0);
-    const q8 = try expectPopFront(move q7, 1);
-    const q9 = try expectPopBack(move q8, 3);
-    const q10 = try expectPopFront(move q9, 2);
-    const q11 = try expectPopFront(move q10, null);
-    const q12 = try expectPopBack(move q11, null);
-    q12.deinit();
-}
-
-test "Deque: bounded buffer" {
-    const q0 = try IntDeque.initCapacity(std.testing.allocator, 4);
-    const q1 = try expectPopFront(move q0, null);
-    const q2 = try q1.pushBackBounded(1);
-    const q3 = try q2.pushBackBounded(2);
-    const q4 = try q3.pushBackBounded(3);
-    const q5 = try q4.pushFrontBounded(0);
-    try std.testing.expectEqual(@as(usize, 4), q5.capacity());
-    const full = q5.pushBackBounded(4);
-    try std.testing.expectError(error.OutOfMemory, full);
-}
-
-test "Deque: bounded buffer, then pops" {
-    const q0 = try IntDeque.initCapacity(std.testing.allocator, 4);
-    const q1 = try q0.pushBackBounded(1);
-    const q2 = try q1.pushBackBounded(2);
-    const q3 = try q2.pushBackBounded(3);
-    const q4 = try q3.pushFrontBounded(0);
-    const q5 = try expectPopFront(move q4, 0);
-    const q6 = try expectPopFront(move q5, 1);
-    const q7 = try expectPopBack(move q6, 3);
-    const q8 = try expectPopFront(move q7, 2);
-    const q9 = try expectPopFront(move q8, null);
-    const q10 = try expectPopBack(move q9, null);
-    q10.deinit();
-}
-
-test "Deque: slow growth" {
-    const q0 = IntDeque.init(std.testing.allocator);
-    const q1 = try q0.ensureTotalCapacityPrecise(1);
-    const q2 = q1.pushBackAssumeCapacity(1);
-    const q3 = try q2.ensureTotalCapacityPrecise(2);
-    const q4 = q3.pushFrontAssumeCapacity(0);
-    const q5 = try q4.ensureTotalCapacityPrecise(3);
-    const q6 = q5.pushBackAssumeCapacity(2);
-    const q7 = try q6.ensureTotalCapacityPrecise(5);
-    const q8 = q7.pushBackAssumeCapacity(3).pushFrontAssumeCapacity(-1);
-    const q9 = try q8.ensureTotalCapacityPrecise(6);
-    const q10 = q9.pushFrontAssumeCapacity(-2);
-    const a = try expectPopFront(move q10, -2);
-    const b = try expectPopFront(move a, -1);
-    const c = try expectPopBack(move b, 3);
-    const d = try expectPopFront(move c, 0);
-    const e = try expectPopBack(move d, 2);
-    const f = try expectPopBack(move e, 1);
-    const g = try expectPopFront(move f, null);
-    const h = try expectPopBack(move g, null);
-    h.deinit();
-}
-
-test "Deque: slice" {
-    const q0 = IntDeque.init(std.testing.allocator);
-    const q1 = try q0.pushBackSlice(&.{ 3, 4, 5 });
-    const q2 = try q1.pushBackSlice(&.{ 6, 7 });
-    const q3 = try q2.pushFrontSlice(&.{2});
-    const q4 = try q3.pushBackSlice(&.{});
-    const q5 = try q4.pushFrontSlice(&.{ 0, 1 });
-    const q6 = try q5.pushFrontSlice(&.{});
-    const a = try expectPopFront(move q6, 0);
-    const b = try expectPopFront(move a, 1);
-    const c = try expectPopBack(move b, 7);
-    const d = try expectPopBack(move c, 6);
-    const e = try d.pushFrontSlice(&.{ 0, 1 });
-    const f = try e.pushBackSlice(&.{ 6, 7 });
-    const g1 = try expectPopFront(move f, 0);
-    const g2 = try expectPopFront(move g1, 1);
-    const g3 = try expectPopFront(move g2, 2);
-    const g4 = try expectPopBack(move g3, 7);
-    const g5 = try expectPopBack(move g4, 6);
-    const g6 = try expectPopFront(move g5, 3);
-    const g7 = try expectPopFront(move g6, 4);
-    const g8 = try expectPopBack(move g7, 5);
-    const g9 = try expectPopFront(move g8, null);
-    const g10 = try expectPopBack(move g9, null);
-    g10.deinit();
-}
-
-test "Deque: iterator" {
-    const q0 = IntDeque.init(std.testing.allocator);
-    const q = try q0.pushFrontSlice(&.{ 0, 1, 2, 3, 4, 5 });
-    try expectIter(&q, q.iterator(), 0);
+    var q = IntDeque.init(std.testing.allocator);
+    q = try expectPopFront(move q, null);
+    q = try expectPopBack(move q, null);
+    q = try q.pushBack(1);
+    q = try q.pushBack(2);
+    q = try q.pushBack(3);
+    q = try q.pushFront(0);
+    q = try expectPopFront(move q, 0);
+    q = try expectPopFront(move q, 1);
+    q = try expectPopBack(move q, 3);
+    q = try expectPopFront(move q, 2);
+    q = try expectPopFront(move q, null);
+    q = try expectPopBack(move q, null);
     q.deinit();
 }
 
-fn expectIter(q: &IntDeque, it: IntDeque.Iterator, want: i32) !void {
-    if (want == 6) {
-        try std.testing.expectEqual(@as(?i32, null), it.peek(q));
-        _, const end = it.next(q);
-        try std.testing.expectEqual(@as(?i32, null), end);
-        return;
+test "Deque: bounded buffer" {
+    var q = try IntDeque.initCapacity(std.testing.allocator, 4);
+    q = try expectPopFront(move q, null);
+    q = try q.pushBackBounded(1);
+    q = try q.pushBackBounded(2);
+    q = try q.pushBackBounded(3);
+    q = try q.pushFrontBounded(0);
+    try std.testing.expectEqual(@as(usize, 4), q.capacity());
+    try std.testing.expectError(error.OutOfMemory, q.pushBackBounded(4));
+}
+
+test "Deque: bounded buffer, then pops" {
+    var q = try IntDeque.initCapacity(std.testing.allocator, 4);
+    q = try q.pushBackBounded(1);
+    q = try q.pushBackBounded(2);
+    q = try q.pushBackBounded(3);
+    q = try q.pushFrontBounded(0);
+    q = try expectPopFront(move q, 0);
+    q = try expectPopFront(move q, 1);
+    q = try expectPopBack(move q, 3);
+    q = try expectPopFront(move q, 2);
+    q = try expectPopFront(move q, null);
+    q = try expectPopBack(move q, null);
+    q.deinit();
+}
+
+test "Deque: slow growth" {
+    var q = IntDeque.init(std.testing.allocator);
+    q = try q.ensureTotalCapacityPrecise(1);
+    q = q.pushBackAssumeCapacity(1);
+    q = try q.ensureTotalCapacityPrecise(2);
+    q = q.pushFrontAssumeCapacity(0);
+    q = try q.ensureTotalCapacityPrecise(3);
+    q = q.pushBackAssumeCapacity(2);
+    q = try q.ensureTotalCapacityPrecise(5);
+    q = q.pushBackAssumeCapacity(3).pushFrontAssumeCapacity(-1);
+    q = try q.ensureTotalCapacityPrecise(6);
+    q = q.pushFrontAssumeCapacity(-2);
+    q = try expectPopFront(move q, -2);
+    q = try expectPopFront(move q, -1);
+    q = try expectPopBack(move q, 3);
+    q = try expectPopFront(move q, 0);
+    q = try expectPopBack(move q, 2);
+    q = try expectPopBack(move q, 1);
+    q = try expectPopFront(move q, null);
+    q = try expectPopBack(move q, null);
+    q.deinit();
+}
+
+test "Deque: slice" {
+    var q = IntDeque.init(std.testing.allocator);
+    q = try q.pushBackSlice(&.{ 3, 4, 5 });
+    q = try q.pushBackSlice(&.{ 6, 7 });
+    q = try q.pushFrontSlice(&.{2});
+    q = try q.pushBackSlice(&.{});
+    q = try q.pushFrontSlice(&.{ 0, 1 });
+    q = try q.pushFrontSlice(&.{});
+    q = try expectPopFront(move q, 0);
+    q = try expectPopFront(move q, 1);
+    q = try expectPopBack(move q, 7);
+    q = try expectPopBack(move q, 6);
+    q = try q.pushFrontSlice(&.{ 0, 1 });
+    q = try q.pushBackSlice(&.{ 6, 7 });
+    q = try expectPopFront(move q, 0);
+    q = try expectPopFront(move q, 1);
+    q = try expectPopFront(move q, 2);
+    q = try expectPopBack(move q, 7);
+    q = try expectPopBack(move q, 6);
+    q = try expectPopFront(move q, 3);
+    q = try expectPopFront(move q, 4);
+    q = try expectPopBack(move q, 5);
+    q = try expectPopFront(move q, null);
+    q = try expectPopBack(move q, null);
+    q.deinit();
+}
+
+test "Deque: iterator" {
+    const q = try IntDeque.init(std.testing.allocator).pushFrontSlice(&.{ 0, 1, 2, 3, 4, 5 });
+    var it = q.iterator();
+    for (0..6) |i| {
+        const want: ?i32 = @intCast(i);
+        try std.testing.expectEqual(want, it.peek(&q));
+        it, const got = it.next(&q);
+        try std.testing.expectEqual(want, got);
     }
-    try std.testing.expectEqual(@as(?i32, want), it.peek(q));
-    const it2, const got = it.next(q);
-    try std.testing.expectEqual(@as(?i32, want), got);
-    tail return expectIter(q, it2, want + 1);
+    try std.testing.expectEqual(@as(?i32, null), it.peek(&q));
+    _, const end = it.next(&q);
+    try std.testing.expectEqual(@as(?i32, null), end);
+    q.deinit();
 }
 
 test "Deque: wrap-around, slices, at, set" {
-    const q0 = try IntDeque.initCapacity(std.testing.allocator, 4);
-    const q1 = try q0.pushBackSlice(&.{ 1, 2, 3, 4 });
-    const q2 = try expectPopFront(move q1, 1);
-    const q3 = try expectPopFront(move q2, 2);
-    const q4 = try q3.pushBackSlice(&.{ 5, 6 });
+    var q = try IntDeque.initCapacity(std.testing.allocator, 4);
+    q = try q.pushBackSlice(&.{ 1, 2, 3, 4 });
+    q = try expectPopFront(move q, 1);
+    q = try expectPopFront(move q, 2);
+    q = try q.pushBackSlice(&.{ 5, 6 });
     // items 3 4 5 6 now start at index 2 of a 4-slot buffer and wrap
-    try std.testing.expectEqual(@as(i32, 3), q4.at(0));
-    try std.testing.expectEqual(@as(i32, 6), q4.at(3));
-    try std.testing.expectEqual(@as(?i32, 3), q4.front());
-    try std.testing.expectEqual(@as(?i32, 6), q4.back());
-    const first, const second = q4.slices();
+    try std.testing.expectEqual(@as(i32, 3), q.at(0));
+    try std.testing.expectEqual(@as(i32, 6), q.at(3));
+    try std.testing.expectEqual(@as(?i32, 3), q.front());
+    try std.testing.expectEqual(@as(?i32, 6), q.back());
+    const first, const second = q.slices();
     try std.testing.expectEqualSlices(i32, &.{ 3, 4 }, first);
     try std.testing.expectEqualSlices(i32, &.{ 5, 6 }, second);
-    const q5 = q4.set(2, 50);
-    try std.testing.expectEqual(@as(i32, 50), q5.at(2));
+    q = q.set(2, 50);
+    try std.testing.expectEqual(@as(i32, 50), q.at(2));
     // growing while wrapped keeps the order
-    const q6 = try q5.pushBack(7);
-    const q7 = try q6.pushFront(2);
-    try std.testing.expectEqual(@as(usize, 6), q7.len);
-    try expectAll(&q7, &.{ 2, 3, 4, 50, 6, 7 }, 0);
-    q7.deinit();
-}
-
-fn expectAll(q: &IntDeque, want: []i32, i: usize) !void {
-    if (i >= want.len) return;
-    try std.testing.expectEqual(want[i], q.at(i));
-    tail return expectAll(q, want, i + 1);
+    q = try q.pushBack(7);
+    q = try q.pushFront(2);
+    try std.testing.expectEqual(@as(usize, 6), q.len);
+    for ([_]i32{ 2, 3, 4, 50, 6, 7 }, 0..) |want, i| {
+        try std.testing.expectEqual(want, q.at(i));
+    }
+    q.deinit();
 }
 
 test "Deque: random operations against an ArrayList oracle" {
-    const q = IntDeque.init(std.testing.allocator);
-    const oracle = std.ArrayList(i32).init(std.testing.allocator);
-    try fuzzStep(move q, move oracle, 12345, 600);
-}
-
-fn fuzzStep(q: unique IntDeque, oracle: unique std.ArrayList(i32), seed: u64, steps: usize) !void {
-    if (steps == 0) {
-        try std.testing.expectEqual(oracle.len, q.len);
-        q.deinit();
-        oracle.deinit();
-        return;
+    var q = IntDeque.init(std.testing.allocator);
+    var oracle = std.ArrayList(i32).init(std.testing.allocator);
+    var seed: u64 = 12345;
+    for (0..600) |_| {
+        seed = seed *% 6364136223846793005 +% 1442695040888963407;
+        const op = (seed >> 33) % 6;
+        const value: i32 = @intCast((seed >> 40) % 1000);
+        switch (op) {
+            0, 1 => {
+                q = try q.pushBack(value);
+                oracle = try oracle.append(value);
+            },
+            2 => {
+                q = try q.pushFront(value);
+                oracle = try oracle.insert(0, value);
+            },
+            3, 4 => {
+                q, const got = q.popFront();
+                if (oracle.len == 0) {
+                    try std.testing.expectEqual(@as(?i32, null), got);
+                } else {
+                    oracle, const want = oracle.orderedRemove(0);
+                    try std.testing.expectEqual(@as(?i32, want), got);
+                }
+            },
+            else => {
+                q, const got = q.popBack();
+                oracle, const want = oracle.pop();
+                try std.testing.expectEqual(want, got);
+            },
+        }
     }
-    const next_seed = seed *% 6364136223846793005 +% 1442695040888963407;
-    const op = (next_seed >> 33) % 6;
-    const value: i32 = @intCast((next_seed >> 40) % 1000);
-    switch (op) {
-        0, 1 => {
-            const q2 = try q.pushBack(value);
-            const o2 = try oracle.append(value);
-            tail return fuzzStep(move q2, move o2, next_seed, steps - 1);
-        },
-        2 => {
-            const q2 = try q.pushFront(value);
-            const o2 = try oracle.insert(0, value);
-            tail return fuzzStep(move q2, move o2, next_seed, steps - 1);
-        },
-        3, 4 => {
-            const q2, const got = q.popFront();
-            if (oracle.len == 0) {
-                try std.testing.expectEqual(@as(?i32, null), got);
-                tail return fuzzStep(move q2, move oracle, next_seed, steps - 1);
-            }
-            const o2, const want = oracle.orderedRemove(0);
-            try std.testing.expectEqual(@as(?i32, want), got);
-            tail return fuzzStep(move q2, move o2, next_seed, steps - 1);
-        },
-        else => {
-            const q2, const got = q.popBack();
-            const o2, const want = oracle.pop();
-            try std.testing.expectEqual(want, got);
-            tail return fuzzStep(move q2, move o2, next_seed, steps - 1);
-        },
-    }
+    try std.testing.expectEqual(oracle.len, q.len);
+    q.deinit();
+    oracle.deinit();
 }
 
 test "Deque: fromOwnedSlice and no leaks with the test allocator" {
     const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
     const a = ta.allocator();
     const buf = try a.alloc(i32, 3, 0);
-    const q0 = IntDeque.fromOwnedSlice(a, move buf);
-    try std.testing.expectEqual(@as(usize, 3), q0.capacity());
-    const q1 = try q0.pushBackSlice(&.{ 1, 2, 3, 4, 5 });
-    try std.testing.expectEqual(@as(usize, 5), q1.len);
-    const q2 = q1.clearRetainingCapacity();
-    try std.testing.expectEqual(@as(usize, 0), q2.len);
-    q2.deinit();
+    var q = IntDeque.fromOwnedSlice(a, move buf);
+    try std.testing.expectEqual(@as(usize, 3), q.capacity());
+    q = try q.pushBackSlice(&.{ 1, 2, 3, 4, 5 });
+    try std.testing.expectEqual(@as(usize, 5), q.len);
+    q = q.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 0), q.len);
+    q.deinit();
     try std.testing.expect(ta.finish() == .ok);
 }

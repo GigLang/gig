@@ -67,7 +67,7 @@ const bytes = try aw.toOwnedSlice();             // unique OwnedSlice(u8); alloc
 // To a file descriptor: std.Io.Writer.stderr() / stdout() / fd(n) (unbuffered), or
 const out = std.Io.Writer.Buffered(4096).init(std.Io.Writer.stdout());  // flush() it
 // Counting / dropping:  Discarding.init(); .count()
-// Strings:  std.fmt.bufPrint(N, fmt, args) -> struct { [N]u8, usize };  allocPrint;  count;  comptimePrint
+// Strings:  std.fmt.bufPrint(N, fmt, args) -> ([N]u8, usize);  allocPrint;  count;  comptimePrint
 ```
 
 Sinks (`Fixed(N)`, `Discarding`, `Buffered(N)`) keep their state inline: create them with `init()` into a
@@ -127,20 +127,16 @@ A custom sink (a hasher, a checksum, a line counter) is a struct that owns its s
 | `fmt.bufPrintSentinel`, `allocPrintSentinel`, `Parser` struct tests ("parser until", "parser peek", ...) | ~200 | `Parser` does not exist (mutable cursor); the pure scanners are tested through `Placeholder.parse` and every `print` | WALL-LANGUAGE |
 | `test "printValue max_depth"` with self-referential structs, `{*}` on `@ptrFromInt` addresses, `{x}` on f80/f128, `std.os.windows.Win32Error`, `[*c]const u8` | ~120 | no `?*Self` mutable cycles, no `@ptrFromInt` in safe test code, no `[*c]`, no windows | WALL-LANGUAGE / OUT-OF-SCOPE |
 
-## Verified limitations met on the way
+## Historical limitations met during the initial port (and post-proposal status)
 
-| Operation | Symptom | Instead |
+| Operation | Status after Proposals 1 & 2 | Notes |
 |---|---|---|
-| `@typeInfo(T)` where `T` is `unique S` or `frozen S` and `S` a struct | was a compiler crash (`reached unreachable code` in `Sema.girTypeInfo`); works now | `testing.isPrintable` still checks `@typeName(T)` for a `unique `/`frozen ` prefix first. Repro below |
-| comptime recursion deeper than about 500 calls (`tail return` included: at comptime it nests) | the compiler segfaults (stack overflow in Sema), no diagnostic | comptime scanners are `for` loops; `comptimePrint` recurses on halves. Repro below |
-| raw-pointer writes (`@constCast`, `[*]raw`) at comptime | `unable to evaluate comptime expression ... operation is runtime due to this operand` | no `Writer` at comptime, so `comptimePrint` is separate code made of `++`; `std.fmt.hex` and the `mem.array*` builders are runtime-only |
-| `"ab" ** 3` (array repetition) | `binary operator '*' has whitespace on one side, but not the other` | write the `++` chain |
-| taking `&f` of a generic (`anytype`) function and calling it through a value | `generic function being called must be comptime-known` | give the helper a concrete parameter type, or pass the function itself (not its address) |
-| runtime `a ++ b` of arrays | `undefined symbol: memcpy` | avoid, or compare the parts separately |
-| a comptime-known aggregate bound with `const` and mutated through `@constCast` | may be placed in read-only memory | create sinks with a call (`Fixed(N).init()`), whose result is stack storage |
-| `region(self)` on a function returning a struct that holds no reference | accepted, not enforced | give the struct a reference field: `Writer` has `vtable: &VTable`, so `writer()` is enforced; see "Using it" |
-| `u128`/`i128` `*`, `+`, `-`, shifts, comparisons, `@truncate` | work at runtime (division/modulo are not needed: wide printing divides 32-bit limbs) | |
-| `@floatFromInt(u64)`, `f64` `/` and `*` | work | |
+| `@typeInfo(T)` where `T` is `unique S` or `frozen S` | Fixed (`.@"unique"` / `.@"frozen"` tags) | `std.meta.unwrapQual(T)` unwraps qualifier tags cleanly |
+| Deep comptime recursion (>500 calls) | Avoided via `comptime var`, `F1` array `for`, and `F3` fold `for` | Comptime `for` / `while` loops iterate without call-stack growth |
+| Safe array/buffer building at comptime (`mem.arrayGenerate*`, `fmt.hex`, `Io/Writer` integer formatting) | Resolved via safe local `var` arrays & `F1` array `for` | `Writer` integer printing and `fmt` hex/buffer helpers no longer need `Scratch` + `unsafe` raw pointers |
+| `"ab" ** 3` (array/string repetition) | Fixed & active | Works on non-affine arrays, string literals, slices, and tuples (alongside `F2` `..@splat(v)`) |
+| `region(self)` on a function returning a raw-pointer-only struct | Enforced at compile time | `Check.zig` now rejects `region(...)` if the return type holds an encapsulated raw pointer without a borrow carrier (`_borrowed: [0]&T = .{}`) |
+| Runtime `a ++ b` / aggregate copies | Linked automatically | `lib/compiler_rt/mem.gig` exports `memcpy` / `memmove` |
 
 Repro for the former `@typeInfo` crash (the test passes now):
 

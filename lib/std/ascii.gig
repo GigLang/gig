@@ -163,13 +163,12 @@ pub const whitespace = [_]u8{ ' ', '\t', '\n', '\r', control_code.vt, control_co
 
 test whitespace {
     for (whitespace) |char| try std.testing.expect(isWhitespace(char));
-    try std.testing.expect(onlyWhitespaceIsListed(0));
-}
-
-fn onlyWhitespaceIsListed(c: u8) bool {
-    if (!isAscii(c)) return true;
-    if (isWhitespace(c) and std.mem.indexOfScalar(u8, &whitespace, c) == null) return false;
-    tail return onlyWhitespaceIsListed(c + 1);
+    for (0..128) |i| {
+        const c: u8 = @intCast(i);
+        if (isWhitespace(c)) {
+            try std.testing.expect(std.mem.indexOfScalar(u8, &whitespace, c) != null);
+        }
+    }
 }
 
 /// Returns whether the character is an uppercase letter.
@@ -292,52 +291,38 @@ test "ASCII character classes" {
 /// A lower case copy of `ascii_string`, in a buffer that `allocator` provides.
 /// The caller owns the result and gives it back with `allocator.free(u8, move result)`.
 pub fn allocLowerString(allocator: std.mem.Allocator, ascii_string: []u8) std.mem.Allocator.Error!unique std.mem.OwnedSlice(u8) {
-    const result = try allocator.alloc(u8, ascii_string.len, 0);
-    return mapInto(result, ascii_string, 0, &toLower);
+    var result = try allocator.alloc(u8, ascii_string.len, 0);
+    for (ascii_string, 0..) |c, i| result = result.set(i, toLower(c));
+    return move result;
 }
 
 /// An upper case copy of `ascii_string`, in a buffer that `allocator` provides.
 pub fn allocUpperString(allocator: std.mem.Allocator, ascii_string: []u8) std.mem.Allocator.Error!unique std.mem.OwnedSlice(u8) {
-    const result = try allocator.alloc(u8, ascii_string.len, 0);
-    return mapInto(result, ascii_string, 0, &toUpper);
-}
-
-fn mapInto(out: unique std.mem.OwnedSlice(u8), input: []u8, i: usize, f: &fn (u8) u8) unique std.mem.OwnedSlice(u8) {
-    if (i >= input.len) return move out;
-    tail return mapInto(out.set(i, f(input[i])), input, i + 1, f);
+    var result = try allocator.alloc(u8, ascii_string.len, 0);
+    for (ascii_string, 0..) |c, i| result = result.set(i, toUpper(c));
+    return move result;
 }
 
 /// A lower case copy of a string of at most `N` bytes, as an array and the number of bytes used.
 /// Gig has no mutable output slices (`lowerString(output, s)` in Zig): the result is returned by value.
-pub fn lowerString(comptime N: usize, ascii_string: []u8) struct { [N]u8, usize } {
+pub fn lowerString(comptime N: usize, ascii_string: []u8) ([N]u8, usize) {
     std.debug.assert(ascii_string.len <= N);
-    return .{ std.mem.arrayGenerateCtx(u8, N, ascii_string, &lowerAt), ascii_string.len };
+    return .{ for (0..N) |i| if (i < ascii_string.len) toLower(ascii_string[i]) else 0, ascii_string.len };
 }
 
 /// An upper case copy of a string of at most `N` bytes, as an array and the number of bytes used.
-pub fn upperString(comptime N: usize, ascii_string: []u8) struct { [N]u8, usize } {
+pub fn upperString(comptime N: usize, ascii_string: []u8) ([N]u8, usize) {
     std.debug.assert(ascii_string.len <= N);
-    return .{ std.mem.arrayGenerateCtx(u8, N, ascii_string, &upperAt), ascii_string.len };
-}
-
-fn lowerAt(source: []u8, i: usize) u8 {
-    return if (i < source.len) toLower(source[i]) else 0;
-}
-
-fn upperAt(source: []u8, i: usize) u8 {
-    return if (i < source.len) toUpper(source[i]) else 0;
+    return .{ for (0..N) |i| if (i < ascii_string.len) toUpper(ascii_string[i]) else 0, ascii_string.len };
 }
 
 /// Compares strings `a` and `b` case-insensitively and returns whether they are equal.
 pub fn eqlIgnoreCase(a: []u8, b: []u8) bool {
     if (a.len != b.len) return false;
-    return eqlIgnoreCaseFrom(a, b, 0);
-}
-
-fn eqlIgnoreCaseFrom(a: []u8, b: []u8, i: usize) bool {
-    if (i >= a.len) return true;
-    if (toLower(a[i]) != toLower(b[i])) return false;
-    tail return eqlIgnoreCaseFrom(a, b, i + 1);
+    for (a, b) |a_c, b_c| {
+        if (toLower(a_c) != toLower(b_c)) return false;
+    }
+    return true;
 }
 
 pub fn startsWithIgnoreCase(haystack: []u8, needle: []u8) bool {
@@ -355,8 +340,7 @@ pub fn findIgnoreCase(haystack: []u8, needle: []u8) ?usize {
 
 /// Finds `needle` in `haystack`, ignoring case, starting at `start_index`.
 ///
-/// Zig switches to Boyer-Moore-Horspool on large inputs; this is the linear search of
-/// `findIgnoreCasePosLinear` for every input (the skip table of that algorithm is a mutable array).
+/// Zig switches to Boyer-Moore-Horspool on large inputs; this delegates to `findIgnoreCasePosLinear`.
 pub fn findIgnoreCasePos(haystack: []u8, start_index: usize, needle: []u8) ?usize {
     if (needle.len > haystack.len) return null;
     if (needle.len == 0) return start_index;
@@ -365,28 +349,25 @@ pub fn findIgnoreCasePos(haystack: []u8, start_index: usize, needle: []u8) ?usiz
 
 pub fn findIgnoreCasePosLinear(haystack: []u8, start_index: usize, needle: []u8) ?usize {
     if (needle.len > haystack.len) return null;
-    return findLinearFrom(haystack, needle, start_index, haystack.len - needle.len);
-}
-
-fn findLinearFrom(haystack: []u8, needle: []u8, i: usize, end: usize) ?usize {
-    if (i > end) return null;
-    if (eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
-    tail return findLinearFrom(haystack, needle, i + 1, end);
+    const end = haystack.len - needle.len;
+    if (start_index > end) return null;
+    for (start_index..end + 1) |i| {
+        if (eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
 }
 
 /// Returns the lexicographical order of two slices. O(n).
 pub fn orderIgnoreCase(lhs: []u8, rhs: []u8) std.math.Order {
-    return orderFrom(lhs, rhs, 0);
-}
-
-fn orderFrom(lhs: []u8, rhs: []u8, i: usize) std.math.Order {
     const n = @min(lhs.len, rhs.len);
-    if (i >= n) return std.math.order(lhs.len, rhs.len);
-    const l = toLower(lhs[i]);
-    const r = toLower(rhs[i]);
-    if (l < r) return .lt;
-    if (l > r) return .gt;
-    tail return orderFrom(lhs, rhs, i + 1);
+    for (lhs[0..n], rhs[0..n]) |lhs_elem, rhs_elem| {
+        switch (std.math.order(toLower(lhs_elem), toLower(rhs_elem))) {
+            .eq => continue,
+            .lt => return .lt,
+            .gt => return .gt,
+        }
+    }
+    return std.math.order(lhs.len, rhs.len);
 }
 
 /// Returns whether the lexicographical order of `lhs` is lower than `rhs`.
@@ -395,10 +376,10 @@ pub fn lessThanIgnoreCase(lhs: []u8, rhs: []u8) bool {
 }
 
 test "case conversion into arrays" {
-    const lower = lowerString(32, "aBcDeFgHiJkLmNOPqrst0234+!");
-    try std.testing.expectEqualStrings("abcdefghijklmnopqrst0234+!", lower[0][0..lower[1]]);
-    const upper = upperString(32, "aBcDeFgHiJkLmNOPqrst0234+!");
-    try std.testing.expectEqualStrings("ABCDEFGHIJKLMNOPQRST0234+!", upper[0][0..upper[1]]);
+    const lower, const lower_len = lowerString(32, "aBcDeFgHiJkLmNOPqrst0234+!");
+    try std.testing.expectEqualStrings("abcdefghijklmnopqrst0234+!", lower[0..lower_len]);
+    const upper, const upper_len = upperString(32, "aBcDeFgHiJkLmNOPqrst0234+!");
+    try std.testing.expectEqualStrings("ABCDEFGHIJKLMNOPQRST0234+!", upper[0..upper_len]);
 }
 
 test "case conversion into allocated buffers" {

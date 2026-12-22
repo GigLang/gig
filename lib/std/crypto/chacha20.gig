@@ -72,63 +72,47 @@ fn ChaChaImpl(comptime rounds_nb: usize) type {
     return struct {
         const constants = [4]u32{ 0x61707865, 0x3320646e, 0x79622d32, 0x6b206574 }; // "expand 32-byte k"
 
-        const Scratch = struct { items: [16]u32 };
-
         fn initContext(key: [8]u32, d: [4]u32) [16]u32 {
-            return .{
-                constants[0], constants[1], constants[2], constants[3],
-                key[0],       key[1],       key[2],       key[3],
-                key[4],       key[5],       key[6],       key[7],
-                d[0],         d[1],         d[2],         d[3],
-            };
+            return .{ ..constants, ..key, ..d };
         }
 
         // The rounds, without the final addition of the input.
         fn chacha20Core(input: [16]u32) [16]u32 {
-            const cell: Scratch = .{ .items = input };
-            return unsafe blk: {
-                const x: [*]raw u32 = @ptrCast(@constCast(&cell.items));
-                doubleRounds(x, 0);
-                const whole: *raw [16]u32 = @ptrCast(x);
-                break :blk whole.*;
-            };
-        }
-
-        unsafe fn doubleRounds(x: [*]raw u32, j: usize) void {
-            if (j >= rounds_nb) return;
-            quarterRound(x, 0, 4, 8, 12);
-            quarterRound(x, 1, 5, 9, 13);
-            quarterRound(x, 2, 6, 10, 14);
-            quarterRound(x, 3, 7, 11, 15);
-            quarterRound(x, 0, 5, 10, 15);
-            quarterRound(x, 1, 6, 11, 12);
-            quarterRound(x, 2, 7, 8, 13);
-            quarterRound(x, 3, 4, 9, 14);
-            tail return doubleRounds(x, j + 2);
-        }
-
-        unsafe fn quarterRound(x: [*]raw u32, a: usize, b: usize, c: usize, d: usize) void {
-            x[a] = x[a] +% x[b];
-            x[d] = internal.rotl(u32, x[d] ^ x[a], 16);
-            x[c] = x[c] +% x[d];
-            x[b] = internal.rotl(u32, x[b] ^ x[c], 12);
-            x[a] = x[a] +% x[b];
-            x[d] = internal.rotl(u32, x[d] ^ x[a], 8);
-            x[c] = x[c] +% x[d];
-            x[b] = internal.rotl(u32, x[b] ^ x[c], 7);
-        }
-
-        const Feedback = struct { x: [16]u32, ctx: [16]u32 };
-
-        fn feedbackWord(f: Feedback, i: usize) u32 {
-            return f.x[i] +% f.ctx[i];
+            var x = input;
+            var j: usize = 0;
+            while (j < rounds_nb) : (j += 2) {
+                inline for (.{
+                    .{ 0, 4, 8, 12 },
+                    .{ 1, 5, 9, 13 },
+                    .{ 2, 6, 10, 14 },
+                    .{ 3, 7, 11, 15 },
+                    .{ 0, 5, 10, 15 },
+                    .{ 1, 6, 11, 12 },
+                    .{ 2, 7, 8, 13 },
+                    .{ 3, 4, 9, 14 },
+                }) |q| {
+                    const a = q[0];
+                    const b = q[1];
+                    const c = q[2];
+                    const d = q[3];
+                    x[a] +%= x[b];
+                    x[d] = internal.rotl(u32, x[d] ^ x[a], 16);
+                    x[c] +%= x[d];
+                    x[b] = internal.rotl(u32, x[b] ^ x[c], 12);
+                    x[a] +%= x[b];
+                    x[d] = internal.rotl(u32, x[d] ^ x[a], 8);
+                    x[c] +%= x[d];
+                    x[b] = internal.rotl(u32, x[b] ^ x[c], 7);
+                }
+            }
+            return x;
         }
 
         /// The 64 bytes of key stream of one block.
         fn blockBytes(key: [8]u32, d: [4]u32) [64]u8 {
             const ctx = initContext(key, d);
             const x = chacha20Core(ctx);
-            const words = std.mem.arrayGenerateCtx(u32, 16, Feedback{ .x = x, .ctx = ctx }, feedbackWord);
+            const words: [16]u32 = for (x, ctx) |xi, ci| xi +% ci;
             return internal.wordsToBytes(u32, 16, 64, .little, words);
         }
 
@@ -141,37 +125,22 @@ fn ChaChaImpl(comptime rounds_nb: usize) type {
         }
 
         /// `in` plus the key stream (or the key stream itself, for zeros), `n` bytes.
-        fn chacha20Xor(comptime n: usize, in: [n]u8, key: [8]u32, d: [4]u32, comptime count64: bool) [n]u8 {
+        fn chacha20Xor(comptime n: usize, in: [n]u8, key: [8]u32, d_init: [4]u32, comptime count64: bool) [n]u8 {
             if (n == 0) return .{};
-            const cell: struct { items: [n]u8 } = .{ .items = in };
-            return unsafe blk: {
-                const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-                xorLoop(n, p, key, d, count64, 0);
-                const whole: *raw [n]u8 = @ptrCast(p);
-                break :blk whole.*;
-            };
-        }
-
-        unsafe fn xorLoop(comptime n: usize, out: [*]raw u8, key: [8]u32, d: [4]u32, comptime count64: bool, i: usize) void {
-            if (i >= n) return;
-            const ks = blockBytes(key, d);
-            const take = if (n - i < 64) n - i else 64;
-            xorBytes(out + i, &ks, take, 0);
-            tail return xorLoop(n, out, key, nextCounter(d, count64), count64, i + 64);
-        }
-
-        unsafe fn xorBytes(out: [*]raw u8, ks: &[64]u8, take: usize, j: usize) void {
-            if (j >= take) return;
-            out[j] = out[j] ^ ks[j];
-            tail return xorBytes(out, ks, take, j + 1);
+            var out = in;
+            var d = d_init;
+            var i: usize = 0;
+            while (i < n) : (i += 64) {
+                const ks = blockBytes(key, d);
+                const take = @min(n - i, 64);
+                for (0..take) |j| out[i + j] ^= ks[j];
+                d = nextCounter(d, count64);
+            }
+            return out;
         }
 
         fn hchacha20(input: [16]u8, key: [32]u8) [32]u8 {
-            const c = std.mem.arrayGenerateCtx(u32, 4, input, struct {
-                fn f(b: [16]u8, i: usize) u32 {
-                    return internal.readInt(u32, &b, .little, 4 * i);
-                }
-            }.f);
+            const c: [4]u32 = for (0..4) |i| internal.readInt(u32, &input, .little, 4 * i);
             const x = chacha20Core(initContext(keyToWords(key), c));
             return internal.wordsToBytes(u32, 8, 32, .little, [8]u32{ x[0], x[1], x[2], x[3], x[12], x[13], x[14], x[15] });
         }
@@ -179,29 +148,16 @@ fn ChaChaImpl(comptime rounds_nb: usize) type {
 }
 
 fn keyToWords(key: [32]u8) [8]u32 {
-    return std.mem.arrayGenerateCtx(u32, 8, key, struct {
-        fn f(k: [32]u8, i: usize) u32 {
-            return internal.readInt(u32, &k, .little, 4 * i);
-        }
-    }.f);
+    return for (0..8) |i| internal.readInt(u32, &key, .little, 4 * i);
 }
 
 const Extended = struct { key: [32]u8, nonce: [12]u8 };
 
 fn extend(key: [32]u8, nonce: [24]u8, comptime rounds_nb: usize) Extended {
-    const tail_nonce = std.mem.arrayGenerateCtx(u8, 12, nonce, struct {
-        fn f(n: [24]u8, i: usize) u8 {
-            return if (i < 4) 0 else n[16 + i - 4];
-        }
-    }.f);
     return .{
-        .key = ChaChaImpl(rounds_nb).hchacha20(std.mem.arrayFromSlice(u8, 16, &nonce), key),
-        .nonce = tail_nonce,
+        .key = ChaChaImpl(rounds_nb).hchacha20(nonce[0..16].*, key),
+        .nonce = .{ 0, 0, 0, 0, ..nonce[16..24].* },
     };
-}
-
-fn zeros(comptime n: usize, seed: u8) [n]u8 {
-    return @splat(seed -% seed);
 }
 
 fn lengthOf(comptime T: type) usize {
@@ -243,7 +199,7 @@ fn ChaChaIETF(comptime rounds_nb: usize) type {
         /// The output of the ChaCha20 stream cipher: `n` bytes.
         pub fn stream(comptime n: usize, counter: u32, key: [key_length]u8, nonce: [nonce_length]u8) [n]u8 {
             std.debug.assert(@as(u64, n) <= 64 * ((@as(u64, 1) << 32) - counter));
-            return Impl.chacha20Xor(n, zeros(n, nonce[0]), keyToWords(key), context(counter, nonce), false);
+            return Impl.chacha20Xor(n, @splat(0), keyToWords(key), context(counter, nonce), false);
         }
 
         /// `xor` for a slice of any length, in a buffer from `allocator` that the caller frees.
@@ -255,22 +211,19 @@ fn ChaChaIETF(comptime rounds_nb: usize) type {
 }
 
 // `xor` over a buffer of run-time length: blocks of 64 bytes are generated and added one at a time.
-fn xorAllocImpl(comptime Impl: type, allocator: std.mem.Allocator, in: []u8, key: [8]u32, d: [4]u32, comptime count64: bool) std.mem.Allocator.Error!unique std.mem.OwnedSlice(u8) {
+fn xorAllocImpl(comptime Impl: type, allocator: std.mem.Allocator, in: []u8, key: [8]u32, d_init: [4]u32, comptime count64: bool) std.mem.Allocator.Error!unique std.mem.OwnedSlice(u8) {
     const out = try allocator.alloc(u8, in.len, 0);
     unsafe {
-        const src: [*]raw const u8 = @ptrCast(in.ptr);
-        internal.copyBytes(out.ptr, src, in.len, 0);
-        allocXorLoop(Impl, out.ptr, in.len, key, d, count64, 0);
+        var d = d_init;
+        var i: usize = 0;
+        while (i < in.len) : (i += 64) {
+            const ks = Impl.blockBytes(key, d);
+            const take = @min(in.len - i, 64);
+            for (0..take) |j| out.ptr[i + j] = in[i + j] ^ ks[j];
+            d = Impl.nextCounter(d, count64);
+        }
     }
     return move out;
-}
-
-unsafe fn allocXorLoop(comptime Impl: type, out: [*]raw u8, n: usize, key: [8]u32, d: [4]u32, comptime count64: bool, i: usize) void {
-    if (i >= n) return;
-    const ks = Impl.blockBytes(key, d);
-    const take = if (n - i < 64) n - i else 64;
-    Impl.xorBytes(out + i, &ks, take, 0);
-    tail return allocXorLoop(Impl, out, n, key, Impl.nextCounter(d, count64), count64, i + 64);
 }
 
 fn ChaChaWith64BitNonce(comptime rounds_nb: usize) type {
@@ -305,7 +258,7 @@ fn ChaChaWith64BitNonce(comptime rounds_nb: usize) type {
         /// The output of the ChaCha20 stream cipher: `n` bytes.
         pub fn stream(comptime n: usize, counter: u64, key: [key_length]u8, nonce: [nonce_length]u8) [n]u8 {
             std.debug.assert(@as(u128, n) <= 64 * ((@as(u128, 1) << 64) - counter));
-            return Impl.chacha20Xor(n, zeros(n, nonce[0]), keyToWords(key), context(counter, nonce), true);
+            return Impl.chacha20Xor(n, @splat(0), keyToWords(key), context(counter, nonce), true);
         }
     };
 }
@@ -416,88 +369,77 @@ fn XChaChaPoly1305(comptime rounds_nb: usize) type {
     };
 }
 
-fn keyByte(i: usize) u8 {
-    return @intCast(i);
-}
-
-fn dataByte(i: usize) u8 {
-    return @truncate(i *% 13 +% 5);
-}
-
-fn nonceByte(i: usize) u8 {
-    return @intCast(100 + i);
-}
-
 // https://tools.ietf.org/html/rfc7539#section-2.4.2
 test "test vector sunscreen" {
-    const key = std.mem.arrayGenerate(u8, 32, &keyByte);
+    const key: [32]u8 = for (0..32) |i| @intCast(i);
     const nonce = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0x4a, 0, 0, 0, 0 };
     const m = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
-    const result = ChaCha20IETF.xor(std.mem.arrayFromSlice(u8, 114, m), 1, key, nonce);
+    const msg: [114]u8 = m.*;
+    const result = ChaCha20IETF.xor(msg, 1, key, nonce);
     try htest.assertEqual("6e2e359a2568f98041ba0728dd0d6981e97e7aec1d4360c20a27afccfd9fae0bf91b65c5524733ab8f593dabcd62b3571639d624e65152ab8f530c359f0861d807ca0dbf500d6a6156a38e088a22b65e52bc514d16ccf806818ce91ab77937365af90bbf74a35be6b40b8eedf2785e42874d", &result);
     // Applying it again gives the message back.
     try std.testing.expectEqualSlices(u8, m, &ChaCha20IETF.xor(result, 1, key, nonce));
 }
 
 test "ChaCha20 IETF, ChaCha12 and ChaCha8: every length around the blocks" {
-    const key = std.mem.arrayGenerate(u8, 32, &keyByte);
-    const nonce = std.mem.arrayGenerate(u8, 12, &nonceByte);
-    const msg = std.mem.arrayGenerate(u8, 200, &dataByte);
-    try htest.assertEqual("", &ChaCha20IETF.xor(std.mem.arrayFromSlice(u8, 0, &msg), 7, key, nonce));
-    try htest.assertEqual("", &ChaCha12IETF.xor(std.mem.arrayFromSlice(u8, 0, &msg), 7, key, nonce));
-    try htest.assertEqual("", &ChaCha8IETF.xor(std.mem.arrayFromSlice(u8, 0, &msg), 7, key, nonce));
-    try htest.assertEqual("50", &ChaCha20IETF.xor(std.mem.arrayFromSlice(u8, 1, &msg), 7, key, nonce));
-    try htest.assertEqual("e2", &ChaCha12IETF.xor(std.mem.arrayFromSlice(u8, 1, &msg), 7, key, nonce));
-    try htest.assertEqual("9b", &ChaCha8IETF.xor(std.mem.arrayFromSlice(u8, 1, &msg), 7, key, nonce));
-    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f1", &ChaCha20IETF.xor(std.mem.arrayFromSlice(u8, 63, &msg), 7, key, nonce));
-    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba6", &ChaCha12IETF.xor(std.mem.arrayFromSlice(u8, 63, &msg), 7, key, nonce));
-    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e", &ChaCha8IETF.xor(std.mem.arrayFromSlice(u8, 63, &msg), 7, key, nonce));
-    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177", &ChaCha20IETF.xor(std.mem.arrayFromSlice(u8, 64, &msg), 7, key, nonce));
-    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f", &ChaCha12IETF.xor(std.mem.arrayFromSlice(u8, 64, &msg), 7, key, nonce));
-    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e97", &ChaCha8IETF.xor(std.mem.arrayFromSlice(u8, 64, &msg), 7, key, nonce));
-    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177ff", &ChaCha20IETF.xor(std.mem.arrayFromSlice(u8, 65, &msg), 7, key, nonce));
-    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f32", &ChaCha12IETF.xor(std.mem.arrayFromSlice(u8, 65, &msg), 7, key, nonce));
-    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e9772", &ChaCha8IETF.xor(std.mem.arrayFromSlice(u8, 65, &msg), 7, key, nonce));
-    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177ff86aa027329067f48cc4ab6c2b7b733e6baf97b0445b40b7ca98e3a5d903a6aa05e088dd86854cc7f841153fc9a640f6230532b739a58fe69827da5f662b9", &ChaCha20IETF.xor(std.mem.arrayFromSlice(u8, 127, &msg), 7, key, nonce));
-    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f32785618f55c8db960858b88429c7d60672749bef9a5af8dec58d81e83f49766a179bd9ff16bc0baea553a25389cba2fe546de28d14414e64b4ac87f12db9e", &ChaCha12IETF.xor(std.mem.arrayFromSlice(u8, 127, &msg), 7, key, nonce));
-    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e9772a671e250bca7b45848d7c8277da979c1276424b3674f56c9524bb7d671052c1e28f09c588d4684edc66b477abaaa2ba8e4b0a78536e1b70696bd160938c9", &ChaCha8IETF.xor(std.mem.arrayFromSlice(u8, 127, &msg), 7, key, nonce));
-    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177ff86aa027329067f48cc4ab6c2b7b733e6baf97b0445b40b7ca98e3a5d903a6aa05e088dd86854cc7f841153fc9a640f6230532b739a58fe69827da5f662b9c5", &ChaCha20IETF.xor(std.mem.arrayFromSlice(u8, 128, &msg), 7, key, nonce));
-    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f32785618f55c8db960858b88429c7d60672749bef9a5af8dec58d81e83f49766a179bd9ff16bc0baea553a25389cba2fe546de28d14414e64b4ac87f12db9efa", &ChaCha12IETF.xor(std.mem.arrayFromSlice(u8, 128, &msg), 7, key, nonce));
-    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e9772a671e250bca7b45848d7c8277da979c1276424b3674f56c9524bb7d671052c1e28f09c588d4684edc66b477abaaa2ba8e4b0a78536e1b70696bd160938c90d", &ChaCha8IETF.xor(std.mem.arrayFromSlice(u8, 128, &msg), 7, key, nonce));
-    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177ff86aa027329067f48cc4ab6c2b7b733e6baf97b0445b40b7ca98e3a5d903a6aa05e088dd86854cc7f841153fc9a640f6230532b739a58fe69827da5f662b9c571", &ChaCha20IETF.xor(std.mem.arrayFromSlice(u8, 129, &msg), 7, key, nonce));
-    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f32785618f55c8db960858b88429c7d60672749bef9a5af8dec58d81e83f49766a179bd9ff16bc0baea553a25389cba2fe546de28d14414e64b4ac87f12db9efaec", &ChaCha12IETF.xor(std.mem.arrayFromSlice(u8, 129, &msg), 7, key, nonce));
-    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e9772a671e250bca7b45848d7c8277da979c1276424b3674f56c9524bb7d671052c1e28f09c588d4684edc66b477abaaa2ba8e4b0a78536e1b70696bd160938c90d54", &ChaCha8IETF.xor(std.mem.arrayFromSlice(u8, 129, &msg), 7, key, nonce));
-    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177ff86aa027329067f48cc4ab6c2b7b733e6baf97b0445b40b7ca98e3a5d903a6aa05e088dd86854cc7f841153fc9a640f6230532b739a58fe69827da5f662b9c571cb8679e404817cf0220b1b4c915b30d084247f544c01c9bb371df14d5f98dcd4fac886916eaa02205ad81cd0e0c74fa033e8a48aaa91efb2df4145ae96ace485734c6d627de574", &ChaCha20IETF.xor(std.mem.arrayFromSlice(u8, 200, &msg), 7, key, nonce));
-    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f32785618f55c8db960858b88429c7d60672749bef9a5af8dec58d81e83f49766a179bd9ff16bc0baea553a25389cba2fe546de28d14414e64b4ac87f12db9efaec4812a1c72b27041325bcb4ceef516a8ef6761837eb6168e65c3c5e93df7fd665c21ee086a13236bdc16509abdd741ed87f4f02b6912027ee3b6975d398d952e40f738b6205e3c4", &ChaCha12IETF.xor(std.mem.arrayFromSlice(u8, 200, &msg), 7, key, nonce));
-    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e9772a671e250bca7b45848d7c8277da979c1276424b3674f56c9524bb7d671052c1e28f09c588d4684edc66b477abaaa2ba8e4b0a78536e1b70696bd160938c90d54c90a17daedf33fff8b77c3c496c8cb704d731e3ca84f38009ed28adcfb6dead53ca0a417f12e888f1eb07b306a5191bdf42e59c895f4e9ecf6eeedab7c2fd1e56e06462d4011f2", &ChaCha8IETF.xor(std.mem.arrayFromSlice(u8, 200, &msg), 7, key, nonce));
+    const key: [32]u8 = for (0..32) |i| @intCast(i);
+    const nonce: [12]u8 = for (0..12) |i| @intCast(100 + i);
+    const msg: [200]u8 = for (0..200) |i| @truncate(i *% 13 +% 5);
+    try htest.assertEqual("", &ChaCha20IETF.xor(msg[0..0].*, 7, key, nonce));
+    try htest.assertEqual("", &ChaCha12IETF.xor(msg[0..0].*, 7, key, nonce));
+    try htest.assertEqual("", &ChaCha8IETF.xor(msg[0..0].*, 7, key, nonce));
+    try htest.assertEqual("50", &ChaCha20IETF.xor(msg[0..1].*, 7, key, nonce));
+    try htest.assertEqual("e2", &ChaCha12IETF.xor(msg[0..1].*, 7, key, nonce));
+    try htest.assertEqual("9b", &ChaCha8IETF.xor(msg[0..1].*, 7, key, nonce));
+    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f1", &ChaCha20IETF.xor(msg[0..63].*, 7, key, nonce));
+    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba6", &ChaCha12IETF.xor(msg[0..63].*, 7, key, nonce));
+    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e", &ChaCha8IETF.xor(msg[0..63].*, 7, key, nonce));
+    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177", &ChaCha20IETF.xor(msg[0..64].*, 7, key, nonce));
+    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f", &ChaCha12IETF.xor(msg[0..64].*, 7, key, nonce));
+    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e97", &ChaCha8IETF.xor(msg[0..64].*, 7, key, nonce));
+    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177ff", &ChaCha20IETF.xor(msg[0..65].*, 7, key, nonce));
+    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f32", &ChaCha12IETF.xor(msg[0..65].*, 7, key, nonce));
+    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e9772", &ChaCha8IETF.xor(msg[0..65].*, 7, key, nonce));
+    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177ff86aa027329067f48cc4ab6c2b7b733e6baf97b0445b40b7ca98e3a5d903a6aa05e088dd86854cc7f841153fc9a640f6230532b739a58fe69827da5f662b9", &ChaCha20IETF.xor(msg[0..127].*, 7, key, nonce));
+    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f32785618f55c8db960858b88429c7d60672749bef9a5af8dec58d81e83f49766a179bd9ff16bc0baea553a25389cba2fe546de28d14414e64b4ac87f12db9e", &ChaCha12IETF.xor(msg[0..127].*, 7, key, nonce));
+    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e9772a671e250bca7b45848d7c8277da979c1276424b3674f56c9524bb7d671052c1e28f09c588d4684edc66b477abaaa2ba8e4b0a78536e1b70696bd160938c9", &ChaCha8IETF.xor(msg[0..127].*, 7, key, nonce));
+    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177ff86aa027329067f48cc4ab6c2b7b733e6baf97b0445b40b7ca98e3a5d903a6aa05e088dd86854cc7f841153fc9a640f6230532b739a58fe69827da5f662b9c5", &ChaCha20IETF.xor(msg[0..128].*, 7, key, nonce));
+    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f32785618f55c8db960858b88429c7d60672749bef9a5af8dec58d81e83f49766a179bd9ff16bc0baea553a25389cba2fe546de28d14414e64b4ac87f12db9efa", &ChaCha12IETF.xor(msg[0..128].*, 7, key, nonce));
+    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e9772a671e250bca7b45848d7c8277da979c1276424b3674f56c9524bb7d671052c1e28f09c588d4684edc66b477abaaa2ba8e4b0a78536e1b70696bd160938c90d", &ChaCha8IETF.xor(msg[0..128].*, 7, key, nonce));
+    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177ff86aa027329067f48cc4ab6c2b7b733e6baf97b0445b40b7ca98e3a5d903a6aa05e088dd86854cc7f841153fc9a640f6230532b739a58fe69827da5f662b9c571", &ChaCha20IETF.xor(msg[0..129].*, 7, key, nonce));
+    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f32785618f55c8db960858b88429c7d60672749bef9a5af8dec58d81e83f49766a179bd9ff16bc0baea553a25389cba2fe546de28d14414e64b4ac87f12db9efaec", &ChaCha12IETF.xor(msg[0..129].*, 7, key, nonce));
+    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e9772a671e250bca7b45848d7c8277da979c1276424b3674f56c9524bb7d671052c1e28f09c588d4684edc66b477abaaa2ba8e4b0a78536e1b70696bd160938c90d54", &ChaCha8IETF.xor(msg[0..129].*, 7, key, nonce));
+    try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177ff86aa027329067f48cc4ab6c2b7b733e6baf97b0445b40b7ca98e3a5d903a6aa05e088dd86854cc7f841153fc9a640f6230532b739a58fe69827da5f662b9c571cb8679e404817cf0220b1b4c915b30d084247f544c01c9bb371df14d5f98dcd4fac886916eaa02205ad81cd0e0c74fa033e8a48aaa91efb2df4145ae96ace485734c6d627de574", &ChaCha20IETF.xor(msg, 7, key, nonce));
+    try htest.assertEqual("e2f2d7bf566b7e7dec7208552528b6ac54a59a0594dd5dfe155d2650042d3d28762d9b39d684b60b50c71ebfc18fdea13a83cc57f4b5970442014ffd093ba66f32785618f55c8db960858b88429c7d60672749bef9a5af8dec58d81e83f49766a179bd9ff16bc0baea553a25389cba2fe546de28d14414e64b4ac87f12db9efaec4812a1c72b27041325bcb4ceef516a8ef6761837eb6168e65c3c5e93df7fd665c21ee086a13236bdc16509abdd741ed87f4f02b6912027ee3b6975d398d952e40f738b6205e3c4", &ChaCha12IETF.xor(msg, 7, key, nonce));
+    try htest.assertEqual("9be56315e9da7e9a20d765ea33a93e9d9f11bbeaab824f8fe57e368999ffac1ece37174c277de3dcba43d06e503f69ce78ffe8c9cf87cac423cc6e51492e0e9772a671e250bca7b45848d7c8277da979c1276424b3674f56c9524bb7d671052c1e28f09c588d4684edc66b477abaaa2ba8e4b0a78536e1b70696bd160938c90d54c90a17daedf33fff8b77c3c496c8cb704d731e3ca84f38009ed28adcfb6dead53ca0a417f12e888f1eb07b306a5191bdf42e59c895f4e9ecf6eeedab7c2fd1e56e06462d4011f2", &ChaCha8IETF.xor(msg, 7, key, nonce));
 }
 
 test "stream is the key stream" {
-    const key = std.mem.arrayGenerate(u8, 32, &keyByte);
-    const nonce = std.mem.arrayGenerate(u8, 12, &nonceByte);
+    const key: [32]u8 = for (0..32) |i| @intCast(i);
+    const nonce: [12]u8 = for (0..12) |i| @intCast(100 + i);
     try htest.assertEqual("efda33228dc01766bbaba892678fc9c4fc5f6595c01a760a1c71190f136603df7a8ef3c0e20286a439390ae1ee9e76bf6049812e4e1a315a161c080ea3179b0e3411bbca98a5", &ChaCha20IETF.stream(70, 0, key, nonce));
     try htest.assertEqual("69da8d0d7eedf4e4fedfbba0efc16a22db941964be7dc2d85b96ebba622174ce40f021acdfc741b6305bc2bd6a13aff62d7d401e9fa76377b3511ef1420672ea21ddac679b03f0e4d0a5a3725b728c3287a3dda057b81ee98f50bb36d6b8c17faf9d72fa6c715c2e45dd78c8787ab8e14e06f2fe916bf84c25adb0a2d87d0da6d2c6", &ChaCha12IETF.stream(130, 9, key, nonce));
 }
 
 test "ChaCha with a 64-bit nonce and counter" {
-    const key = std.mem.arrayGenerate(u8, 32, &keyByte);
-    const nonce = std.mem.arrayGenerate(u8, 8, &nonceByte);
-    const msg = std.mem.arrayGenerate(u8, 200, &dataByte);
-    try htest.assertEqual("", &ChaCha20With64BitNonce.xor(std.mem.arrayFromSlice(u8, 0, &msg), 5, key, nonce));
-    try htest.assertEqual("", &ChaCha12With64BitNonce.xor(std.mem.arrayFromSlice(u8, 0, &msg), 5, key, nonce));
-    try htest.assertEqual("", &ChaCha8With64BitNonce.xor(std.mem.arrayFromSlice(u8, 0, &msg), 5, key, nonce));
-    try htest.assertEqual("f1", &ChaCha20With64BitNonce.xor(std.mem.arrayFromSlice(u8, 1, &msg), 5, key, nonce));
-    try htest.assertEqual("d0", &ChaCha12With64BitNonce.xor(std.mem.arrayFromSlice(u8, 1, &msg), 5, key, nonce));
-    try htest.assertEqual("f0", &ChaCha8With64BitNonce.xor(std.mem.arrayFromSlice(u8, 1, &msg), 5, key, nonce));
-    try htest.assertEqual("f1e13ce5ab0d3d3d2789ce7ef672cd5602e29e1488cf415546dbc5434bb5b3fec02ffec0d502269d09067ea3d0903c56d1689639b5fb18d727fa8d5709c2b261", &ChaCha20With64BitNonce.xor(std.mem.arrayFromSlice(u8, 64, &msg), 5, key, nonce));
-    try htest.assertEqual("d04b95e7e5a5a7f059bd104e21ef3c43e5b1642d104d3d04a0a6b9ff94ab41b2e24680a328cd3a6c7dd787db7c7f8037f0bfe8858f5e75505f169e7615de0cfb", &ChaCha12With64BitNonce.xor(std.mem.arrayFromSlice(u8, 64, &msg), 5, key, nonce));
-    try htest.assertEqual("f086fa179e41aeb962bf2908390956a335fb9e20689c7e9d9704fcf7b38c9ea72690e7adab8461c5150b6ad8e65542cb66496d3034c5c26f6c85b8bb5bd4fefa", &ChaCha8With64BitNonce.xor(std.mem.arrayFromSlice(u8, 64, &msg), 5, key, nonce));
-    try htest.assertEqual("f1e13ce5ab0d3d3d2789ce7ef672cd5602e29e1488cf415546dbc5434bb5b3fec02ffec0d502269d09067ea3d0903c56d1689639b5fb18d727fa8d5709c2b261eb", &ChaCha20With64BitNonce.xor(std.mem.arrayFromSlice(u8, 65, &msg), 5, key, nonce));
-    try htest.assertEqual("d04b95e7e5a5a7f059bd104e21ef3c43e5b1642d104d3d04a0a6b9ff94ab41b2e24680a328cd3a6c7dd787db7c7f8037f0bfe8858f5e75505f169e7615de0cfb4f", &ChaCha12With64BitNonce.xor(std.mem.arrayFromSlice(u8, 65, &msg), 5, key, nonce));
-    try htest.assertEqual("f086fa179e41aeb962bf2908390956a335fb9e20689c7e9d9704fcf7b38c9ea72690e7adab8461c5150b6ad8e65542cb66496d3034c5c26f6c85b8bb5bd4fefa5e", &ChaCha8With64BitNonce.xor(std.mem.arrayFromSlice(u8, 65, &msg), 5, key, nonce));
-    try htest.assertEqual("f1e13ce5ab0d3d3d2789ce7ef672cd5602e29e1488cf415546dbc5434bb5b3fec02ffec0d502269d09067ea3d0903c56d1689639b5fb18d727fa8d5709c2b261eb53020f082363e6bc54f8ca40f631a23274908612747dd524e1a81e7a8c0ce2451cb8f0be802f32db9ccc46e6d273d7f69f50bf13e18d52b031f8cbc14466b34c014a8684df5628b2bd9f26d3f7085a2a205a0b90dca0c3237dccfa8b13729c7ad238dadfde17f7890176a38a153f969f2545f9b54dc248a0ae967933a8adff941f80ac8b7156e8", &ChaCha20With64BitNonce.xor(std.mem.arrayFromSlice(u8, 200, &msg), 5, key, nonce));
-    try htest.assertEqual("d04b95e7e5a5a7f059bd104e21ef3c43e5b1642d104d3d04a0a6b9ff94ab41b2e24680a328cd3a6c7dd787db7c7f8037f0bfe8858f5e75505f169e7615de0cfb4fb74b74b7077bf61ec37ca9e7fcf911dae3afe2c343f0170b173b22790fda1b20aa7d2956c916ca1c87fbe889fbaac35a206041219a44005bd12f283f0467a3252b9588b8c0e07850637542c15193fef39a85caf3bf5dd3d1b19ed263131e54c0c629b947fe3529b5568e599ba15446d948aeebe829bbf1f81d61196e6ff05fbaf3f1a45e89dcfd", &ChaCha12With64BitNonce.xor(std.mem.arrayFromSlice(u8, 200, &msg), 5, key, nonce));
-    try htest.assertEqual("f086fa179e41aeb962bf2908390956a335fb9e20689c7e9d9704fcf7b38c9ea72690e7adab8461c5150b6ad8e65542cb66496d3034c5c26f6c85b8bb5bd4fefa5e67f1ce2d1ff3920b99eccbc3a129f901e9f60810868d776f38a23ede109ee9b5040a4187f40fe95059cda7f18c417017838e98ec48f66dd1546f6cd259c9f75a62414f57d161e4199dfa67f9245d23ec2cb98d84fb868018f2cf1fbeaf41e6e98b78a2903c71d069f838958e3b0b8684b0be863b37f44d918de85bef63e77cb7ec7a189fe2cb7c", &ChaCha8With64BitNonce.xor(std.mem.arrayFromSlice(u8, 200, &msg), 5, key, nonce));
+    const key: [32]u8 = for (0..32) |i| @intCast(i);
+    const nonce: [8]u8 = for (0..8) |i| @intCast(100 + i);
+    const msg: [200]u8 = for (0..200) |i| @truncate(i *% 13 +% 5);
+    try htest.assertEqual("", &ChaCha20With64BitNonce.xor(msg[0..0].*, 5, key, nonce));
+    try htest.assertEqual("", &ChaCha12With64BitNonce.xor(msg[0..0].*, 5, key, nonce));
+    try htest.assertEqual("", &ChaCha8With64BitNonce.xor(msg[0..0].*, 5, key, nonce));
+    try htest.assertEqual("f1", &ChaCha20With64BitNonce.xor(msg[0..1].*, 5, key, nonce));
+    try htest.assertEqual("d0", &ChaCha12With64BitNonce.xor(msg[0..1].*, 5, key, nonce));
+    try htest.assertEqual("f0", &ChaCha8With64BitNonce.xor(msg[0..1].*, 5, key, nonce));
+    try htest.assertEqual("f1e13ce5ab0d3d3d2789ce7ef672cd5602e29e1488cf415546dbc5434bb5b3fec02ffec0d502269d09067ea3d0903c56d1689639b5fb18d727fa8d5709c2b261", &ChaCha20With64BitNonce.xor(msg[0..64].*, 5, key, nonce));
+    try htest.assertEqual("d04b95e7e5a5a7f059bd104e21ef3c43e5b1642d104d3d04a0a6b9ff94ab41b2e24680a328cd3a6c7dd787db7c7f8037f0bfe8858f5e75505f169e7615de0cfb", &ChaCha12With64BitNonce.xor(msg[0..64].*, 5, key, nonce));
+    try htest.assertEqual("f086fa179e41aeb962bf2908390956a335fb9e20689c7e9d9704fcf7b38c9ea72690e7adab8461c5150b6ad8e65542cb66496d3034c5c26f6c85b8bb5bd4fefa", &ChaCha8With64BitNonce.xor(msg[0..64].*, 5, key, nonce));
+    try htest.assertEqual("f1e13ce5ab0d3d3d2789ce7ef672cd5602e29e1488cf415546dbc5434bb5b3fec02ffec0d502269d09067ea3d0903c56d1689639b5fb18d727fa8d5709c2b261eb", &ChaCha20With64BitNonce.xor(msg[0..65].*, 5, key, nonce));
+    try htest.assertEqual("d04b95e7e5a5a7f059bd104e21ef3c43e5b1642d104d3d04a0a6b9ff94ab41b2e24680a328cd3a6c7dd787db7c7f8037f0bfe8858f5e75505f169e7615de0cfb4f", &ChaCha12With64BitNonce.xor(msg[0..65].*, 5, key, nonce));
+    try htest.assertEqual("f086fa179e41aeb962bf2908390956a335fb9e20689c7e9d9704fcf7b38c9ea72690e7adab8461c5150b6ad8e65542cb66496d3034c5c26f6c85b8bb5bd4fefa5e", &ChaCha8With64BitNonce.xor(msg[0..65].*, 5, key, nonce));
+    try htest.assertEqual("f1e13ce5ab0d3d3d2789ce7ef672cd5602e29e1488cf415546dbc5434bb5b3fec02ffec0d502269d09067ea3d0903c56d1689639b5fb18d727fa8d5709c2b261eb53020f082363e6bc54f8ca40f631a23274908612747dd524e1a81e7a8c0ce2451cb8f0be802f32db9ccc46e6d273d7f69f50bf13e18d52b031f8cbc14466b34c014a8684df5628b2bd9f26d3f7085a2a205a0b90dca0c3237dccfa8b13729c7ad238dadfde17f7890176a38a153f969f2545f9b54dc248a0ae967933a8adff941f80ac8b7156e8", &ChaCha20With64BitNonce.xor(msg, 5, key, nonce));
+    try htest.assertEqual("d04b95e7e5a5a7f059bd104e21ef3c43e5b1642d104d3d04a0a6b9ff94ab41b2e24680a328cd3a6c7dd787db7c7f8037f0bfe8858f5e75505f169e7615de0cfb4fb74b74b7077bf61ec37ca9e7fcf911dae3afe2c343f0170b173b22790fda1b20aa7d2956c916ca1c87fbe889fbaac35a206041219a44005bd12f283f0467a3252b9588b8c0e07850637542c15193fef39a85caf3bf5dd3d1b19ed263131e54c0c629b947fe3529b5568e599ba15446d948aeebe829bbf1f81d61196e6ff05fbaf3f1a45e89dcfd", &ChaCha12With64BitNonce.xor(msg, 5, key, nonce));
+    try htest.assertEqual("f086fa179e41aeb962bf2908390956a335fb9e20689c7e9d9704fcf7b38c9ea72690e7adab8461c5150b6ad8e65542cb66496d3034c5c26f6c85b8bb5bd4fefa5e67f1ce2d1ff3920b99eccbc3a129f901e9f60810868d776f38a23ede109ee9b5040a4187f40fe95059cda7f18c417017838e98ec48f66dd1546f6cd259c9f75a62414f57d161e4199dfa67f9245d23ec2cb98d84fb868018f2cf1fbeaf41e6e98b78a2903c71d069f838958e3b0b8684b0be863b37f44d918de85bef63e77cb7ec7a189fe2cb7c", &ChaCha8With64BitNonce.xor(msg, 5, key, nonce));
     // The counter carries into its upper half.
     try htest.assertEqual("b09f40623f75c2f714d3f5d0dac962b12c270f5364a8b9cb313800d3c5e39b07efd406d345ac5aeae1b17f8d494bd3f5f1cf582598ec1d1a614d23f249aba1a0e6443cc597a19353ed654578b689c450e820c4686dc7c30cd4be034c18989e08f97c1c6e9b3d3842553eccc26bfb2cac1664a949de00d82356ec32c9314208964ddd2545538beff8cc5239703978c52d13ec6639b152f55b8e2b8d325fbe7b696035f1a1f4539fd93061e10f7084fa12ad0228a6ab066373883a7169b8ad22db6f4a80719b9fab3b", &ChaCha20With64BitNonce.xor(msg, 0xfffffffe, key, nonce));
     try htest.assertEqual("f480b6510bed2ff2e9000015f259092e303dd6bfe447cac8f28dd784edc9135e89d1131ac4da69ad2c2bb9533a0f073ab2c91ff13d168764cc9722b8ca2576c44223f4a979b65c3b22d2780305d0bb4706238d5967a7feccc73e56c9aa436c659939d8c359f65587af95b8da2473ae253dff3c53621a0f1997d06f7f9509446601db", &ChaCha20With64BitNonce.stream(130, 0x1ffffffff, key, nonce));
@@ -507,23 +449,20 @@ test "xchacha20" {
     const key: [32]u8 = @splat(69);
     const nonce: [24]u8 = @splat(42);
     const m = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
-    const cipher = XChaCha20IETF.xor(std.mem.arrayFromSlice(u8, m.len, m), 0, key, nonce);
+    const msg: [m.len]u8 = m.*;
+    const cipher = XChaCha20IETF.xor(msg, 0, key, nonce);
     try htest.assertEqual("e0a1bcf939654afdbdc1746ec49832647c19d891f0d1a81fc0c1703b4514bdea584b512f6908c2c5e9dd18d5cbc1805de5803fe3b9ca5f193fb8359e91fab0c3bb40309a292eb1cf49685c65c4a3adf4f11db0cd2b6b67fbc174bc2e860e8f769fd3565bbfad1c845e05a0fed9be167c240d", &cipher);
     try htest.assertEqual("9067ecb97b846f8413732ed991ecee55c67bef45bc4ad41f3f83aa8bb06738db494311a3eb2c86ed090010e1faa6c16f4bbd7a17714805664bf722af15abc2611043c49582ee8562d3d2083dc2a11935a45fb6bb10672a63d2c116e9882d0b3a8d2c78f1", &XChaCha20IETF.stream(100, 3, key, nonce));
     try htest.assertEqual("e541f9dca103cbbf791691a0db5e9c10c053e3ff2587bf7bd81ae26fe48fa1a1d3d17b3b1d98639a8a2b848c5966b296bfb9bd2f0ddab353e789c030ca16b06473b375ed59c41d77e2e82655a3fba877b8fa7298ff7e32c2ec2616472412e2a83d703d2f", &XChaCha12IETF.stream(100, 3, key, nonce));
     try htest.assertEqual("9dd2b8410ce5623ae39e490692e0c550fcb3b49e6a8ff9c11729acb6ec39d225bb6fcdcc481b34ffddf28b49d539ea9a94793bef18884b00776af68e69e458c52bb21d15c7eec899267749dddd591186f085155a504682d76555464a2a99879ea4437e4b", &XChaCha8IETF.stream(100, 3, key, nonce));
 }
 
-fn aeadKeyByte(i: usize) u8 {
-    return @intCast(0x80 + i);
-}
-
 test "seal and open (RFC 8439 section 2.8.2)" {
-    const key = std.mem.arrayGenerate(u8, 32, &aeadKeyByte);
+    const key: [32]u8 = for (0..32) |i| @intCast(0x80 + i);
     const nonce = [12]u8{ 0x7, 0x0, 0x0, 0x0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47 };
     const ad = [12]u8{ 0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7 };
     const m = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
-    const msg = std.mem.arrayFromSlice(u8, 114, m);
+    const msg: [114]u8 = m.*;
 
     const empty = ChaCha20Poly1305.encrypt([0]u8{}, "", nonce, key);
     try htest.assertEqual("a0784d7a4716f3feb4f64e7f4b39bf04", &empty.tag);
@@ -536,21 +475,26 @@ test "seal and open (RFC 8439 section 2.8.2)" {
     try std.testing.expectEqualSlices(u8, m, &opened);
 
     // corrupting the ciphertext, data, key, or nonce should cause a failure
-    const bad_c = std.mem.arrayWith(u8, 114, sealed.c, 0, sealed.c[0] ^ 1);
+    var bad_c = sealed.c;
+    bad_c[0] ^= 1;
     try std.testing.expectError(error.AuthenticationFailed, ChaCha20Poly1305.decrypt(bad_c, sealed.tag, &ad, nonce, key));
-    const bad_tag = std.mem.arrayWith(u8, 16, sealed.tag, 15, sealed.tag[15] ^ 0x80);
+    var bad_tag = sealed.tag;
+    bad_tag[15] ^= 0x80;
     try std.testing.expectError(error.AuthenticationFailed, ChaCha20Poly1305.decrypt(sealed.c, bad_tag, &ad, nonce, key));
-    const bad_ad = std.mem.arrayWith(u8, 12, ad, 0, ad[0] ^ 1);
+    var bad_ad = ad;
+    bad_ad[0] ^= 1;
     try std.testing.expectError(error.AuthenticationFailed, ChaCha20Poly1305.decrypt(sealed.c, sealed.tag, &bad_ad, nonce, key));
-    const bad_key = std.mem.arrayWith(u8, 32, key, 0, key[0] ^ 1);
+    var bad_key = key;
+    bad_key[0] ^= 1;
     try std.testing.expectError(error.AuthenticationFailed, ChaCha20Poly1305.decrypt(sealed.c, sealed.tag, &ad, nonce, bad_key));
-    const bad_nonce = std.mem.arrayWith(u8, 12, nonce, 0, nonce[0] ^ 1);
+    var bad_nonce = nonce;
+    bad_nonce[0] ^= 1;
     try std.testing.expectError(error.AuthenticationFailed, ChaCha20Poly1305.decrypt(sealed.c, sealed.tag, &ad, bad_nonce, key));
 }
 
 test "AEAD API" {
     const m = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
-    const msg = std.mem.arrayFromSlice(u8, 114, m);
+    const msg: [114]u8 = m.*;
     const ad = "Additional data";
     const key: [32]u8 = @splat(69);
     const nonce12: [12]u8 = @splat(42);
@@ -561,15 +505,16 @@ test "AEAD API" {
     const xsealed = XChaCha20Poly1305.encrypt(msg, ad, nonce24, key);
     try htest.assertEqual("994d2dd32333f48e53650c02c7a2abb8e018b0836d7175aec779f52e961780768f815c58f1aa52d211498db89b9216763f569c9433a6bbfcefb4d4a49387a4c5207fbb3b5a92b5941294df30588c6740d39dc16fa1f0e634f7246cf7cdcb978e44347d89381b7a74eb7084f754b90bde9aaf5a94b8f2a85efd0b50692ae2d425e234", &(xsealed.c ++ xsealed.tag));
     try std.testing.expectEqualSlices(u8, m, &(try XChaCha20Poly1305.decrypt(xsealed.c, xsealed.tag, ad, nonce24, key)));
-    const bad_c = std.mem.arrayWith(u8, 114, xsealed.c, 0, xsealed.c[0] +% 1);
+    var bad_c = xsealed.c;
+    bad_c[0] +%= 1;
     try std.testing.expectError(error.AuthenticationFailed, XChaCha20Poly1305.decrypt(bad_c, xsealed.tag, ad, nonce24, key));
 }
 
 test "ChaCha20 over a buffer of run-time length" {
     const allocator = std.testing.allocator;
-    const key = std.mem.arrayGenerate(u8, 32, &keyByte);
-    const nonce = std.mem.arrayGenerate(u8, 12, &nonceByte);
-    const msg = std.mem.arrayGenerate(u8, 200, &dataByte);
+    const key: [32]u8 = for (0..32) |i| @intCast(i);
+    const nonce: [12]u8 = for (0..12) |i| @intCast(100 + i);
+    const msg: [200]u8 = for (0..200) |i| @truncate(i *% 13 +% 5);
     const out = try ChaCha20IETF.xorAlloc(allocator, msg[0..150], 7, key, nonce);
     try htest.assertEqual("5036394a48c81661f8b41e80cc9a84bd81dd3cd13e6db33f6eb57ed42fc9b073056e4476fe7c72a6a251b03c5e1c920ec429f83f8a556eb97c61a8cab0c9f177ff86aa027329067f48cc4ab6c2b7b733e6baf97b0445b40b7ca98e3a5d903a6aa05e088dd86854cc7f841153fc9a640f6230532b739a58fe69827da5f662b9c571cb8679e404817cf0220b1b4c915b30d084247f544c", out.asSlice());
     allocator.free(u8, move out);

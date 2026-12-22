@@ -4,15 +4,15 @@ What of Zig's `std` (0.17.1, `git show master:lib/std/...`: 563 files, about 485
 what does not, and what stopped it. [stdlib-porting.md](stdlib-porting.md) is the how-to; the per-batch notes in
 [stdlib-port/](stdlib-port/) have the function-level tables and the minimal reproductions.
 
-Verified by `zig build test-gig -Dno-lib` (193 cases: 43 run one module's own tests through
-`gig test lib/std/std.gig --test-filter <module>`, 41 are `compiler_rt` programs checked against independently
-computed values) and by the unfiltered `gig test lib/std/std.gig`, which runs
-about 1,160 `test` blocks on x86_64 Linux with every `std.testing.allocator` allocation checked for leaks.
+Verified by `zig build test-gig -Dno-lib -j64` (**700** cases run in parallel across all CPU cores under `-Werror`,
+including 43 per-module `test-std` suites and 41 `compiler_rt` programs checked against independently computed values)
+and by the unfiltered `gig test -Werror lib/std/std.gig`, which runs ~1,160 `test` blocks on x86_64 Linux with every
+`std.testing.allocator` allocation checked for leaks.
 
 | | |
 |---|---|
-| Gig added or changed in `lib/` by this port | about 62,900 lines in 167 files (`lib/std`, `lib/compiler_rt`) |
-| Targets run | Linux x86_64 (self-hosted backend). aarch64 is compile-checked only: no aarch64 executable can be built yet (below) |
+| Gig in `lib/` (`lib/std`, `lib/compiler_rt`, `lib/compiler`) | **69,064 lines** across 167 `.gig` files (**2,854 net lines redeemed** from `71,918` by the Proposal 1 & Proposal 2 modernization) |
+| Targets run | Linux x86_64 (self-hosted backend, plus `-ofmt=c` where marked). aarch64 is compile-checked (`-target aarch64-linux -fno-emit-bin`): no aarch64 executable can be built yet (below) |
 | Not attempted by design | other operating systems, libc, the Zig-language tooling in `std.zig` |
 
 ## Status by original module
@@ -60,10 +60,8 @@ original tests, adapted, pass. Line counts are the original Zig sources.
 
 ## What the port decided
 
-* **Mutation.** Gig has no assignment to variables, elements or fields. Library code is a safe API over small
-  `unsafe` cores; fixed arrays are built through `std.mem.arrayWith/arrayGenerate/arrayFromSlice`, buffers are
-  `unique OwnedSlice`, stateful objects (hashers, PRNGs, containers) are `unique` values updated by
-  consume-and-return.
+* **Mutation & Proposals 1–2 idioms.** Gig has no `&mut` / safe `*T` and no global `var`. Inside functions, library code uses checked local `var` places (`=`, `+=`, `while (c) : (step)`), safe local `var buf: [N]T` buffers, `F1` array-producing `for` (`for (0..N) |i| ...`), `F2` spreads (`..x`, `..@splat(v)`) and `**`, `F3` folds (`for (acc = init; xs) |x| ...`), `F8` `unsafe(expr)`, `F9` `(A, B)` tuple types, and Proposal 2's `U1` raw door (`@ptrCast(&var_place)` for syscalls/FFI); heap buffers are `unique OwnedSlice`, and stateful objects (hashers, PRNGs, containers) are `unique` values updated by consume-and-return (`F7` `with(move s, .{ .f = s.f + 1 })`).
+* **Container header options (`F14`).** Type properties and concurrency contracts live in container headers (`struct(.must_consume, .unsafe_init, .interior_mutable, .unsafe_send, .unsafe_sync, .wipe_on_drop)` or file-root `struct(...);`), verified under `-Werror`.
 * **`std.Io.Writer` / `Reader`** are immutable, copyable handles `{ ctx, vtable }`; the sink's state lives behind
   `ctx` and is touched only in `unsafe` vtable functions, as `mem.Allocator` does.
 * **Owned nodes instead of intrusive nodes** for lists and trees, because a node that is a field of the user's
@@ -71,7 +69,7 @@ original tests, adapted, pass. Line counts are the original Zig sources.
 * **Fixed addresses.** Gig has no mutable globals, so process-wide state sits in a page mapped at a fixed address:
   `0x6f60_0000_0000` the `std.lang` task table, `0x6f61_0000_0000` `std.process` start information,
   `0x6f62_0000_0000` the `heap.test_allocator`. The next module takes `0x6f63_...`.
-* **Tests** live next to the code (as in Zig) and run with `gig test lib/std/std.gig --test-filter <module>`;
+* **Tests** live next to the code (as in Zig) and run with `gig test -Werror lib/std/std.gig --test-filter <module>`;
   `std.zig`-style `test { refAllDecls(@This()); }` in `std.gig` makes them discoverable. The test runner fails a
   test that leaks through `std.testing.allocator`.
 
@@ -91,19 +89,19 @@ blocks it, **OUT-OF-SCOPE**. The per-item tables are in the batch notes.
   of a `@Vector`, and 128-bit `@mulWithOverflow`/`@popCount`/`@byteSwap` crash or are rejected; `start.gig` fails
   with `invalid constraint: 'X'`, so **no aarch64 executable can be built**. All aarch64 code in the port is
   compile-checked and disassembled only.
-* **Sema/comptime**: `@Pointer(...)` aborts with "std.lang is corrupt"; comptime recursion deeper than a few
-  hundred (tail calls) or about 4000 calls aborts the compiler; `unsafe` code, in particular raw-pointer
-  writes, cannot be evaluated at comptime, so comptime tables are built by `++` recursion and `arrayGenerate`
-  is run-time only. (`@typeInfo(@TypeOf(x))` with `x: unique S` crashed during the port; it works now.)
-* **Checker**: a copied `Allocator` counts as a live borrow of its source and a scalar read from `&self` before
-  `try f(move x)` is reported as live (both false positives). (During the port a borrow stored in a struct
-  field was not tracked, which was a hole; the program in the container notes is rejected now.)
+* **Sema/comptime**: `@Pointer(...)` aborts with "std.lang is corrupt"; deep comptime call-stack recursion (>500
+  calls) aborts the compiler (comptime `var` / `F1` / `F3` loops avoid recursion completely, and safe local `var`
+  arrays + `F1` array `for` now evaluate directly at comptime without raw pointers).
+* **Checker**: a struct containing an `Allocator` borrows from `&self` if constructed from `&self` (pass `self.alloc`
+  by value instead), and moving `unique` elements through `[*]raw T` inside a `while`/`for` loop coarsens `ptr` across
+  iterations (keep a 4-line `tail return` helper for raw-buffer owned-element drop/relocation loops). Note: `region(...)`
+  on raw-pointer-only return types without a borrow carrier, borrowed owned temporaries (`F5`), and `.interior_mutable`
+  types shared across `spawn` without `.unsafe_sync` are all enforced at compile time.
 * **Toolchain**: `Target.Cpu.Arch.endian()` is missing, so `std.lang.Endian.native` does not compile
-  (`mem.native_endian` is the workaround); `**` array repetition is rejected; `@bitCast` to an extern struct is
-  rejected; `--test-filter` with no match, and tests in files nothing references, are silently ignored; the test
-  runner reports only the first failing test.
-* A scratch array initialised with `@splat(0)` silently loses writes made through `@constCast` (constant folding);
-  scratch must be initialised from a run-time value (the `std.mem.array*` helpers do).
+  (`mem.native_endian` is the workaround); `@bitCast` to an extern struct is rejected; `--test-filter` with no match,
+  and tests in files nothing references, are silently ignored; the test runner reports only the first failing test.
+  *(Resolved post-Proposals 1 & 2: `**` array/string repetition works, and local `var` + `@ptrCast(&var_place)` `U1`
+  replaces `Scratch` + `@constCast` without constant-folding hazards.)*
 
 ### Blocked by the language (by design)
 

@@ -140,41 +140,30 @@ fn spawnErrorOf(code: linux.E) SpawnError {
 
 // ---- tables of strings -----------------------------------------------------------------------------------------
 
-fn hasNul(strings: [][]u8, i: usize) bool {
-    if (i >= strings.len) return false;
-    if (std.mem.indexOfScalar(u8, strings[i], 0) != null) return true;
-    tail return hasNul(strings, i + 1);
-}
-
-fn stringBytes(strings: [][]u8, i: usize, acc: usize) usize {
-    if (i >= strings.len) return acc;
-    tail return stringBytes(strings, i + 1, acc + strings[i].len + 1);
-}
-
 /// `n + 1` pointers (the last is null), then the `n` strings with their `0`: the form of `argv`, `envp` and
 /// (with one string) of a path, in one allocation. The pointers hold the addresses of the strings in that
 /// same allocation.
 fn buildTable(allocator: Allocator, strings: [][]u8) (Allocator.Error || error{InvalidArgument})!unique OwnedSlice(u64) {
-    if (hasNul(strings, 0)) return error.InvalidArgument;
+    var str_bytes: usize = 0;
+    for (strings) |s| {
+        if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidArgument;
+        str_bytes += s.len + 1;
+    }
     const header = (strings.len + 1) * 8;
-    const total = header + stringBytes(strings, 0, 0);
+    const total = header + str_bytes;
     const table = try allocator.alloc(u64, (total + 7) / 8, 0);
     unsafe {
-        fillTable(table.ptr, strings, 0, header);
+        const bytes: [*]raw u8 = @ptrCast(table.ptr);
+        var at = header;
+        for (strings, 0..) |s, i| {
+            table.ptr[i] = @intFromPtr(table.ptr) + at;
+            for (s, 0..) |b, k| bytes[at + k] = b;
+            bytes[at + s.len] = 0;
+            at += s.len + 1;
+        }
+        table.ptr[strings.len] = 0;
     }
     return move table;
-}
-
-unsafe fn fillTable(words: [*]raw u64, strings: [][]u8, i: usize, at: usize) void {
-    if (i >= strings.len) {
-        words[i] = 0;
-        return;
-    }
-    words[i] = @intFromPtr(words) + at;
-    const bytes: [*]raw u8 = @ptrCast(words);
-    for (strings[i], 0..) |b, k| bytes[at + k] = b;
-    bytes[at + strings[i].len] = 0;
-    tail return fillTable(words, strings, i + 1, at + strings[i].len + 1);
 }
 
 // ---- the child side --------------------------------------------------------------------------------------------
@@ -239,46 +228,6 @@ unsafe fn setupStream(s: Stream) u32 {
     }
 }
 
-unsafe fn putBytes(dst: [*]raw u8, at: usize, src: []u8) usize {
-    for (src, 0..) |b, i| dst[at + i] = b;
-    return at + src.len;
-}
-
-/// The end of the `PATH` component that starts at `from`: the next `':'`, or the end of `path`.
-fn componentEnd(path: []u8, from: usize) usize {
-    if (from >= path.len or path[from] == ':') return from;
-    tail return componentEnd(path, from + 1);
-}
-
-unsafe fn putSlash(dst: [*]raw u8, at: usize) usize {
-    dst[at] = '/';
-    return at + 1;
-}
-
-/// `execve` of `dir/prog` (or of `prog` when `dir` is empty). Only returns on failure, with the error number.
-unsafe fn tryExec(scratch: [*]raw u8, plan: Plan, dir: []u8) u32 {
-    const at = if (dir.len == 0) 0 else putSlash(scratch, putBytes(scratch, 0, dir));
-    const end = putBytes(scratch, at, plan.prog);
-    scratch[end] = 0;
-    return codeOf(linux.syscall3(.execve, @intFromPtr(scratch), @intFromPtr(plan.argv), plan.envp));
-}
-
-/// Tries `execve` of `prog` in each directory of `plan.path` from `start`. Returns the error number that
-/// `execvpe` would report (it only returns when every try failed).
-unsafe fn execInPath(scratch: [*]raw u8, plan: Plan, start: usize, saw_acces: bool) u32 {
-    const e_acces: u32 = @backingInt(linux.E.ACCES);
-    const e_noent: u32 = @backingInt(linux.E.NOENT);
-    const e_notdir: u32 = @backingInt(linux.E.NOTDIR);
-    const end = componentEnd(plan.path, start);
-    const dir = plan.path[start..end];
-    const code: u32 = if (dir.len + 1 + plan.prog.len < posix.PATH_MAX) tryExec(scratch, plan, dir) else e_noent;
-    // Not found here: try the next directory. Any other failure ends the search.
-    if (code != e_acces and code != e_noent and code != e_notdir) return code;
-    const saw = saw_acces or code == e_acces;
-    if (end >= plan.path.len) return if (saw) e_acces else e_noent;
-    tail return execInPath(scratch, plan, end + 1, saw);
-}
-
 /// Sets up the streams, the working directory, and executes the program. Only returns on failure, with the
 /// error number.
 unsafe fn childExec(plan: Plan) u32 {
@@ -296,20 +245,47 @@ unsafe fn childExec(plan: Plan) u32 {
     if (std.mem.indexOfScalar(u8, plan.prog, '/') != null) {
         return codeOf(linux.syscall3(.execve, plan.argv[0], @intFromPtr(plan.argv), plan.envp));
     }
-    const cell = linux.ByteScratch(posix.PATH_MAX).zeroed();
-    return execInPath(cell.ptr(), plan, 0, false);
+
+    var scratch: [posix.PATH_MAX]u8 = for (0..posix.PATH_MAX) |_| 0;
+    const e_acces: u32 = @backingInt(linux.E.ACCES);
+    const e_noent: u32 = @backingInt(linux.E.NOENT);
+    const e_notdir: u32 = @backingInt(linux.E.NOTDIR);
+    var saw_acces = false;
+    var start: usize = 0;
+    while (true) {
+        var end = start;
+        while (end < plan.path.len and plan.path[end] != ':') end += 1;
+        const dir = plan.path[start..end];
+        const code: u32 = if (dir.len + 1 + plan.prog.len < posix.PATH_MAX) exec: {
+            var at: usize = 0;
+            for (dir) |b| {
+                scratch[at] = b;
+                at += 1;
+            }
+            if (dir.len > 0) {
+                scratch[at] = '/';
+                at += 1;
+            }
+            for (plan.prog) |b| {
+                scratch[at] = b;
+                at += 1;
+            }
+            scratch[at] = 0;
+            break :exec codeOf(linux.syscall3(.execve, @intFromPtr(@as([*:0]raw const u8, @ptrCast(&scratch))), @intFromPtr(plan.argv), plan.envp));
+        } else e_noent;
+        // Not found here: try the next directory. Any other failure ends the search.
+        if (code != e_acces and code != e_noent and code != e_notdir) return code;
+        saw_acces = saw_acces or code == e_acces;
+        if (end >= plan.path.len) return if (saw_acces) e_acces else e_noent;
+        start = end + 1;
+    }
 }
 
 /// The forked child: executes the program, or tells the parent why it could not, and exits.
 unsafe fn childMain(plan: Plan) noreturn {
     const code = childExec(plan);
-    const cell = linux.ByteScratch(8).zeroed();
-    const buf = cell.ptr();
-    buf[0] = @truncate(code);
-    buf[1] = @truncate(code >> 8);
-    buf[2] = @truncate(code >> 16);
-    buf[3] = @truncate(code >> 24);
-    _ = linux.write(plan.err_fd, buf, 4);
+    const bytes: [4]u8 = @bitCast(code);
+    _ = linux.write(plan.err_fd, @ptrCast(&bytes), 4);
     linux.exit_group(127);
 }
 
@@ -345,11 +321,9 @@ pub fn @"spawn"(allocator: Allocator, options: SpawnOptions) SpawnError!unique C
     if (options.argv.len == 0) return error.InvalidArgument;
     const argv_table = try buildTable(allocator, options.argv);
     defer allocator.free(u64, move argv_table);
-    const env_list: [][]u8 = options.env orelse &[_][]u8{};
-    const env_table = try buildTable(allocator, env_list);
+    const env_table = try buildTable(allocator, options.env orelse &.{});
     defer allocator.free(u64, move env_table);
-    const cwd_list: [][]u8 = &[_][]u8{options.cwd orelse ""};
-    const cwd_table = try buildTable(allocator, cwd_list);
+    const cwd_table = try buildTable(allocator, &.{options.cwd orelse ""});
     defer allocator.free(u64, move cwd_table);
 
     // The pipes (the ends the child does not use are closed in the parent after the fork), and the pipe that
@@ -362,23 +336,19 @@ pub fn @"spawn"(allocator: Allocator, options: SpawnOptions) SpawnError!unique C
     errdefer closePair(err_pipe);
     const report = try posix.pipe2(.{ .CLOEXEC = true });
 
-    const envp = unsafe blk: {
-        break :blk if (options.env != null) @intFromPtr(env_table.ptr) else std.process.environAddress();
-    };
-    const plan: Plan = unsafe blk: {
-        break :blk .{
-            .stdin = streamOf(options.stdin, options.stdin_from, in_pipe[0], 0, false),
-            .stdout = streamOf(options.stdout, options.stdout_to, out_pipe[1], 1, true),
-            .stderr = streamOf(options.stderr, options.stderr_to, err_pipe[1], 2, true),
-            .argv = argv_table.ptr,
-            .envp = envp,
-            .prog = options.argv[0],
-            .path = searchPath(),
-            .cwd = cwd_table.ptr,
-            .has_cwd = options.cwd != null,
-            .err_fd = report[1],
-        };
-    };
+    const envp = if (options.env != null) unsafe(@intFromPtr(env_table.ptr)) else std.process.environAddress();
+    const plan: Plan = unsafe(.{
+        .stdin = streamOf(options.stdin, options.stdin_from, in_pipe[0], 0, false),
+        .stdout = streamOf(options.stdout, options.stdout_to, out_pipe[1], 1, true),
+        .stderr = streamOf(options.stderr, options.stderr_to, err_pipe[1], 2, true),
+        .argv = argv_table.ptr,
+        .envp = envp,
+        .prog = options.argv[0],
+        .path = searchPath(),
+        .cwd = cwd_table.ptr,
+        .has_cwd = options.cwd != null,
+        .err_fd = report[1],
+    });
 
     const rc = linux.fork();
     switch (posix.errno(rc)) {
@@ -388,11 +358,7 @@ pub fn @"spawn"(allocator: Allocator, options: SpawnOptions) SpawnError!unique C
             return spawnErrorOf(e);
         },
     }
-    if (rc == 0) {
-        unsafe {
-            childMain(plan);
-        }
-    }
+    if (rc == 0) unsafe(childMain(plan));
 
     // The parent. The pipes are closed by the `errdefer`s above on every error from here on.
     posix.close(report[1]);
@@ -421,62 +387,48 @@ pub fn @"spawn"(allocator: Allocator, options: SpawnOptions) SpawnError!unique C
     closeIf(in_pipe[0]);
     closeIf(out_pipe[1]);
     closeIf(err_pipe[1]);
-    return unsafe blk: {
-        break :blk .{
-            .id = pid,
-            .stdin_fd = if (in_pipe[1] >= 0) in_pipe[1] else null,
-            .stdout_fd = if (out_pipe[0] >= 0) out_pipe[0] else null,
-            .stderr_fd = if (err_pipe[0] >= 0) err_pipe[0] else null,
-        };
-    };
+    return unsafe(.{
+        .id = pid,
+        .stdin_fd = if (in_pipe[1] >= 0) in_pipe[1] else null,
+        .stdout_fd = if (out_pipe[0] >= 0) out_pipe[0] else null,
+        .stderr_fd = if (err_pipe[0] >= 0) err_pipe[0] else null,
+    });
 }
 
 /// Waits for the process `pid` to end.
 fn waitPid(pid: posix.pid_t) WaitError!Term {
-    const cell = linux.Scratch(u32).zeroed();
-    return unsafe blk: {
-        const status = cell.ptr();
-        const rc = linux.waitpid(pid, status, 0);
+    var status: u32 = 0;
+    while (true) {
+        const rc = unsafe(linux.waitpid(pid, @ptrCast(&status), 0));
         switch (posix.errno(rc)) {
-            .SUCCESS => break :blk Term.fromStatus(status.*),
-            .INTR => break :blk waitPid(pid),
+            .SUCCESS => return Term.fromStatus(status),
+            .INTR => continue,
             .CHILD => unreachable, // The process is ours and not yet waited for.
             .INVAL => unreachable, // Invalid flags.
             else => |err| return posix.unexpectedErrno(err),
         }
-    };
+    }
 }
 
 /// The write end of the pipe to the standard input of the child, if there is one.
 pub fn stdin(self: &Child) region(self) ?File.Unowned {
-    const fd = self.stdin_fd orelse return null;
-    return unsafe blk: {
-        break :blk File.Unowned.fromRawHandle(fd);
-    };
+    return unsafe(File.Unowned.fromRawHandle(self.stdin_fd orelse return null));
 }
 
 /// The read end of the pipe from the standard output of the child, if there is one.
 pub fn stdout(self: &Child) region(self) ?File.Unowned {
-    const fd = self.stdout_fd orelse return null;
-    return unsafe blk: {
-        break :blk File.Unowned.fromRawHandle(fd);
-    };
+    return unsafe(File.Unowned.fromRawHandle(self.stdout_fd orelse return null));
 }
 
 /// The read end of the pipe from the standard error of the child, if there is one.
 pub fn stderr(self: &Child) region(self) ?File.Unowned {
-    const fd = self.stderr_fd orelse return null;
-    return unsafe blk: {
-        break :blk File.Unowned.fromRawHandle(fd);
-    };
+    return unsafe(File.Unowned.fromRawHandle(self.stderr_fd orelse return null));
 }
 
 /// Closes the pipe to the standard input of the child, so that it sees the end of its input.
 pub fn closeStdin(self: unique Child) unique Child {
     if (self.stdin_fd) |fd| posix.close(fd);
-    return unsafe blk: {
-        break :blk with(move self, .{ .stdin_fd = null });
-    };
+    return unsafe(with(move self, .{ .stdin_fd = null }));
 }
 
 /// Blocks until the child process terminates, closes the pipes that are left, and gives up the `Child`.
@@ -485,9 +437,7 @@ pub fn wait(self: unique Child) WaitError!Term {
     if (self.stdout_fd) |fd| posix.close(fd);
     if (self.stderr_fd) |fd| posix.close(fd);
     const pid = self.id;
-    unsafe {
-        std.mem.forget(move self);
-    }
+    unsafe(std.mem.forget(move self));
     return waitPid(pid);
 }
 
@@ -543,13 +493,13 @@ fn freeResult(r: RunResult) void {
 }
 
 test "run: the output and the status" {
-    const r = try runArgv(&[_][]u8{ "echo", "hello", "child" });
+    const r = try runArgv(&.{ "echo", "hello", "child" });
     try testing.expect(r.term.success());
     try testing.expectEqualStrings("hello child\n", r.stdout.asSlice());
     try testing.expectEqual(@as(usize, 0), r.stderr.len);
     freeResult(r);
 
-    const both = try runArgv(&[_][]u8{ "sh", "-c", "echo out; echo err >&2; exit 3" });
+    const both = try runArgv(&.{ "sh", "-c", "echo out; echo err >&2; exit 3" });
     try testing.expect(!both.term.success());
     try testing.expectEqual(@as(u8, 3), both.term.exited);
     try testing.expectEqualStrings("out\n", both.stdout.asSlice());
@@ -558,14 +508,14 @@ test "run: the output and the status" {
 }
 
 test "run: exit statuses, a program with a path, and no input" {
-    const t = try runArgv(&[_][]u8{"true"});
+    const t = try runArgv(&.{"true"});
     try testing.expect(t.term.success());
     freeResult(t);
-    const f = try runArgv(&[_][]u8{"false"});
+    const f = try runArgv(&.{"false"});
     try testing.expectEqual(@as(u8, 1), f.term.exited);
     freeResult(f);
     // `cat` reads the (empty) standard input and ends.
-    const c = try runArgv(&[_][]u8{"/bin/cat"});
+    const c = try runArgv(&.{"/bin/cat"});
     try testing.expect(c.term.success());
     try testing.expectEqual(@as(usize, 0), c.stdout.len);
     freeResult(c);
@@ -573,19 +523,19 @@ test "run: exit statuses, a program with a path, and no input" {
 
 test "run: more output than a pipe holds, and the limit" {
     // 200 000 bytes: more than a pipe buffer (64 KiB), which would block a child that nobody reads.
-    const big = try runArgv(&[_][]u8{ "sh", "-c", "head -c 200000 /dev/zero | tr '\\0' x" });
+    const big = try runArgv(&.{ "sh", "-c", "head -c 200000 /dev/zero | tr '\\0' x" });
     try testing.expect(big.term.success());
     try testing.expectEqual(@as(usize, 200000), big.stdout.len);
     freeResult(big);
-    try testing.expectError(error.StreamTooLong, run(testing.allocator, &[_][]u8{ "sh", "-c", "head -c 5000 /dev/zero" }, 1000));
+    try testing.expectError(error.StreamTooLong, run(testing.allocator, &.{ "sh", "-c", "head -c 5000 /dev/zero" }, 1000));
 }
 
 test "spawn errors" {
-    try testing.expectError(error.FileNotFound, runArgv(&[_][]u8{"gig-no-such-program"}));
-    try testing.expectError(error.FileNotFound, runArgv(&[_][]u8{"/no/such/dir/program"}));
-    try testing.expectError(error.InvalidArgument, runArgv(&[_][]u8{}));
-    try testing.expectError(error.InvalidArgument, runArgv(&[_][]u8{ "echo", "a\x00b" }));
-    try testing.expectError(error.AccessDenied, runArgv(&[_][]u8{"/tmp"}));
+    try testing.expectError(error.FileNotFound, runArgv(&.{"gig-no-such-program"}));
+    try testing.expectError(error.FileNotFound, runArgv(&.{"/no/such/dir/program"}));
+    try testing.expectError(error.InvalidArgument, runArgv(&.{}));
+    try testing.expectError(error.InvalidArgument, runArgv(&.{ "echo", "a\x00b" }));
+    try testing.expectError(error.AccessDenied, runArgv(&.{"/tmp"}));
 }
 
 // A `Child` has to be waited for on every path, so the tests do not `try` while they hold one: the helpers
@@ -602,12 +552,12 @@ fn slurp(child: &Child) (File.ReadError || Allocator.Error || error{FileTooBig})
 }
 
 test "spawn with pipes: cat echoes what it is given" {
-    const child = try @"spawn"(testing.allocator, .{ .argv = &[_][]u8{"cat"}, .stdin = .pipe, .stdout = .pipe });
+    var child = try @"spawn"(testing.allocator, .{ .argv = &.{"cat"}, .stdin = .pipe, .stdout = .pipe });
     const wrote = feed(&child, "through the child");
-    const closed = child.closeStdin();
-    const gone = closed.stdin() == null;
-    const got = slurp(&closed);
-    const term = try closed.wait();
+    child = child.closeStdin();
+    const gone = child.stdin() == null;
+    const got = slurp(&child);
+    const term = try child.wait();
     try wrote;
     try testing.expect(gone);
     const text = try got;
@@ -628,40 +578,40 @@ fn spawnAndRead(argv: [][]u8, cwd: ?[]u8, env: ?[][]u8) !unique OwnedSlice(u8) {
 }
 
 test "spawn with a working directory and an environment" {
-    const dir = try spawnAndRead(&[_][]u8{"pwd"}, "/", null);
+    const dir = try spawnAndRead(&.{"pwd"}, "/", null);
     try testing.expectEqualStrings("/\n", dir.asSlice());
     testing.allocator.free(u8, move dir);
 
     // The environment is replaced: the variable is there, `HOME` is not.
-    const text = try spawnAndRead(&[_][]u8{ "sh", "-c", "echo \"$GIG_CHILD_VAR:$HOME\"" }, null, &[_][]u8{"GIG_CHILD_VAR=42"});
+    const text = try spawnAndRead(&.{ "sh", "-c", "echo \"$GIG_CHILD_VAR:$HOME\"" }, null, &.{"GIG_CHILD_VAR=42"});
     try testing.expectEqualStrings("42:\n", text.asSlice());
     testing.allocator.free(u8, move text);
 
     // The environment is inherited by default: `PATH` found `sh` and is set in the child.
-    const yes = try spawnAndRead(&[_][]u8{ "sh", "-c", "test -n \"$PATH\" && echo yes" }, null, null);
+    const yes = try spawnAndRead(&.{ "sh", "-c", "test -n \"$PATH\" && echo yes" }, null, null);
     try testing.expectEqualStrings("yes\n", yes.asSlice());
     testing.allocator.free(u8, move yes);
 
     // A directory that does not exist is reported by `spawn`.
-    try testing.expectError(error.FileNotFound, spawnAndRead(&[_][]u8{"pwd"}, "/no/such/dir", null));
+    try testing.expectError(error.FileNotFound, spawnAndRead(&.{"pwd"}, "/no/such/dir", null));
 }
 
 test "kill and signals" {
-    const child = try @"spawn"(testing.allocator, .{ .argv = &[_][]u8{ "sleep", "100" }, .stdin = .ignore });
+    const child = try @"spawn"(testing.allocator, .{ .argv = &.{ "sleep", "100" }, .stdin = .ignore });
     const term = try child.kill();
     try testing.expect(!term.success());
     try testing.expect(term.signal == .KILL);
 
-    const self_kill = try runArgv(&[_][]u8{ "sh", "-c", "kill -TERM $$" });
+    const self_kill = try runArgv(&.{ "sh", "-c", "kill -TERM $$" });
     try testing.expect(self_kill.term.signal == .TERM);
     freeResult(self_kill);
 }
 
 test "ignored and closed streams" {
     // With the input ignored (/dev/null) `cat` ends at once; with standard output ignored, nothing is seen.
-    const quiet = try @"spawn"(testing.allocator, .{ .argv = &[_][]u8{ "echo", "lost" }, .stdout = .ignore, .stderr = .ignore });
+    const quiet = try @"spawn"(testing.allocator, .{ .argv = &.{ "echo", "lost" }, .stdout = .ignore, .stderr = .ignore });
     try testing.expect((try quiet.wait()).success());
-    const shut = try @"spawn"(testing.allocator, .{ .argv = &[_][]u8{ "sh", "-c", "echo x >&1" }, .stdout = .close, .stderr = .ignore });
+    const shut = try @"spawn"(testing.allocator, .{ .argv = &.{ "sh", "-c", "echo x >&1" }, .stdout = .close, .stderr = .ignore });
     // Writing to a closed descriptor fails in the shell; whatever the status, it was not killed.
     const term = try shut.wait();
     try testing.expect(term == .exited);

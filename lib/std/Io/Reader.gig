@@ -73,9 +73,7 @@ pub unsafe fn init(ctx: ?*raw anyopaque, vtable: &VTable) Reader {
 }
 
 /// A reader of a stream that has ended.
-pub const ending: Reader = unsafe blk: {
-    break :blk .{ .ctx = null, .vtable = &ending_vtable };
-};
+pub const ending: Reader = unsafe(.{ .ctx = null, .vtable = &ending_vtable });
 
 const ending_vtable: VTable = .{
     .fill = &endingFill,
@@ -105,9 +103,7 @@ unsafe fn endingCapacity(ctx: ?*raw anyopaque) usize {
 }
 
 /// A reader of a stream that fails.
-pub const failing: Reader = unsafe blk: {
-    break :blk .{ .ctx = null, .vtable = &failing_vtable };
-};
+pub const failing: Reader = unsafe(.{ .ctx = null, .vtable = &failing_vtable });
 
 const failing_vtable: VTable = .{
     .fill = &failingFill,
@@ -135,15 +131,11 @@ pub const Fixed = struct(.unsafe_init, .interior_mutable) {
     _unsync: [0]*raw u8 = .{},
 
     pub fn init(data: []u8) Fixed {
-        return unsafe blk: {
-            break :blk .{ .data = data, .seek = 0 };
-        };
+        return unsafe(.{ .data = data, .seek = 0 });
     }
 
     pub fn reader(self: &Fixed) region(self) Reader {
-        return unsafe blk: {
-            break :blk .{ .ctx = ptrOf(self), .vtable = &vtable };
-        };
+        return unsafe(.{ .ctx = ptrOf(self), .vtable = &vtable });
     }
 
     /// The bytes that were not consumed yet.
@@ -171,7 +163,7 @@ pub const Fixed = struct(.unsafe_init, .interior_mutable) {
     unsafe fn fixedToss(ctx: ?*raw anyopaque, n: usize) void {
         const s: *raw Fixed = @ptrCast(@alignCast(ctx.?));
         std.debug.assert(n <= s.data.len - s.seek);
-        s.seek = s.seek + n;
+        s.seek += n;
     }
 
     unsafe fn fixedCapacity(ctx: ?*raw anyopaque) usize {
@@ -193,15 +185,11 @@ pub fn Fd(comptime N: usize) type {
         const Self = @This();
 
         pub fn init(fd: usize) Self {
-            return unsafe blk: {
-                break :blk .{ .buf = @splat(0), .start = 0, .end = 0, .fd = fd, .eof = false };
-            };
+            return unsafe(.{ .buf = @splat(0), .start = 0, .end = 0, .fd = fd, .eof = false });
         }
 
         pub fn reader(self: &Self) region(self) Reader {
-            return unsafe blk: {
-                break :blk .{ .ctx = ptrOf(self), .vtable = &vtable };
-            };
+            return unsafe(.{ .ctx = ptrOf(self), .vtable = &vtable });
         }
 
         const vtable: VTable = .{
@@ -214,23 +202,19 @@ pub fn Fd(comptime N: usize) type {
         unsafe fn fdFill(ctx: ?*raw anyopaque, n: usize) Error!void {
             std.debug.assert(n <= N);
             const s: *raw Self = @ptrCast(@alignCast(ctx.?));
-            return fillFrom(s, n);
-        }
-
-        unsafe fn fillFrom(s: *raw Self, n: usize) Error!void {
-            const have = s.end - s.start;
-            if (have >= n) return;
-            if (s.eof) return error.EndOfStream;
-            // Move the unread bytes to the front, then read as much as fits.
             const p: [*]raw u8 = @ptrCast(&s.buf);
-            moveDown(p, s.start, s.end - s.start, 0);
-            s.end = s.end - s.start;
-            s.start = 0;
-            const got = sysRead(s.fd, p + s.end, N - s.end);
-            if (got > N) return error.ReadFailed;
-            if (got == 0) s.eof = true;
-            s.end = s.end + got;
-            tail return fillFrom(s, n);
+            while (s.end - s.start < n) {
+                if (s.eof) return error.EndOfStream;
+                if (s.start != 0) {
+                    for (0..s.end - s.start) |i| p[i] = p[s.start + i];
+                    s.end -= s.start;
+                    s.start = 0;
+                }
+                const got = sysRead(s.fd, p + s.end, N - s.end);
+                if (got > N) return error.ReadFailed;
+                if (got == 0) s.eof = true;
+                s.end += got;
+            }
         }
 
         unsafe fn fdBuffered(ctx: ?*raw anyopaque) []u8 {
@@ -242,7 +226,7 @@ pub fn Fd(comptime N: usize) type {
         unsafe fn fdToss(ctx: ?*raw anyopaque, n: usize) void {
             const s: *raw Self = @ptrCast(@alignCast(ctx.?));
             std.debug.assert(n <= s.end - s.start);
-            s.start = s.start + n;
+            s.start += n;
         }
 
         unsafe fn fdCapacity(ctx: ?*raw anyopaque) usize {
@@ -250,12 +234,6 @@ pub fn Fd(comptime N: usize) type {
             return N;
         }
     };
-}
-
-unsafe fn moveDown(p: [*]raw u8, from: usize, n: usize, i: usize) void {
-    if (i >= n or from == 0) return;
-    p[i] = p[from + i];
-    tail return moveDown(p, from, n, i + 1);
 }
 
 unsafe fn sysRead(fd: usize, buf: [*]raw u8, len: usize) usize {
@@ -286,16 +264,12 @@ unsafe fn sysRead(fd: usize, buf: [*]raw u8, len: usize) usize {
 
 /// Makes sure `n` unread bytes are buffered. `n` must not exceed the capacity of the source.
 pub fn fill(r: &Reader, n: usize) Error!void {
-    return unsafe blk: {
-        break :blk r.vtable.fill(r.ctx, n);
-    };
+    return unsafe(r.vtable.fill(r.ctx, n));
 }
 
 /// The unread bytes that are buffered right now.
 pub fn buffered(r: &Reader) []u8 {
-    return unsafe blk: {
-        break :blk r.vtable.buffered(r.ctx);
-    };
+    return unsafe(r.vtable.buffered(r.ctx));
 }
 
 pub fn bufferedLen(r: &Reader) usize {
@@ -304,16 +278,12 @@ pub fn bufferedLen(r: &Reader) usize {
 
 /// The most bytes that can be buffered at once.
 pub fn capacity(r: &Reader) usize {
-    return unsafe blk: {
-        break :blk r.vtable.capacity(r.ctx);
-    };
+    return unsafe(r.vtable.capacity(r.ctx));
 }
 
 /// Consumes `n` buffered bytes.
 pub fn toss(r: &Reader, n: usize) void {
-    unsafe {
-        r.vtable.toss(r.ctx, n);
-    }
+    unsafe(r.vtable.toss(r.ctx, n));
 }
 
 /// Consumes everything that is buffered.
@@ -372,28 +342,29 @@ pub fn takeByteSigned(r: &Reader) Error!i8 {
 
 /// Consumes `n` bytes without looking at them; `error.EndOfStream` if the stream ends first.
 pub fn discardAll(r: &Reader, n: usize) Error!void {
-    if (n == 0) return;
-    const step = @min(n, @max(r.capacity(), 1));
-    const available = try r.peekGreedy(1);
-    const take_now = @min(step, available.len);
-    r.toss(take_now);
-    tail return r.discardAll(n - take_now);
+    var rem = n;
+    const cap = @max(r.capacity(), 1);
+    while (rem > 0) {
+        const available = try r.peekGreedy(1);
+        const take_now = @min(@min(rem, cap), available.len);
+        r.toss(take_now);
+        rem -= take_now;
+    }
 }
 
 /// Consumes up to `n` bytes without looking at them and returns how many there were.
 pub fn discardShort(r: &Reader, n: usize) ShortError!usize {
-    return discardShortFrom(r, n, 0);
-}
-
-fn discardShortFrom(r: &Reader, n: usize, done: usize) ShortError!usize {
-    if (done >= n) return done;
-    const available = r.peekGreedy(1) catch |err| switch (err) {
-        error.EndOfStream => return done,
-        error.ReadFailed => return error.ReadFailed,
-    };
-    const take_now = @min(n - done, available.len);
-    r.toss(take_now);
-    tail return discardShortFrom(r, n, done + take_now);
+    var done: usize = 0;
+    while (done < n) {
+        const available = r.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => return done,
+            error.ReadFailed => return error.ReadFailed,
+        };
+        const take_now = @min(n - done, available.len);
+        r.toss(take_now);
+        done += take_now;
+    }
+    return done;
 }
 
 /// Consumes everything up to the end of the stream and returns how many bytes that was.
@@ -403,22 +374,23 @@ pub fn discardRemaining(r: &Reader) ShortError!usize {
 
 // ---- integers -------------------------------------------------------------------------------------------
 
-fn foldBytes(comptime U: type, bytes: []u8, i: usize, little: bool, acc: U) U {
-    if (i >= bytes.len) return acc;
-    const b: U = bytes[i];
-    if (little) {
-        const shifted: U = if (U == u8) b else b << @as(std.math.Log2Int(U), @intCast(8 * i));
-        tail return foldBytes(U, bytes, i + 1, little, acc | shifted);
-    }
-    const moved: U = if (U == u8) 0 else acc << 8;
-    tail return foldBytes(U, bytes, i + 1, little, moved | b);
+fn foldBytes(comptime U: type, bytes: []u8, little: bool) U {
+    return for (acc: U = 0; bytes, 0..) |byte, i| blk: {
+        const b: U = byte;
+        if (little) {
+            const shifted: U = if (U == u8) b else b << @as(std.math.Log2Int(U), @intCast(8 * i));
+            break :blk acc | shifted;
+        }
+        const moved: U = if (U == u8) 0 else acc << 8;
+        break :blk moved | b;
+    };
 }
 
 /// The integer of type `T` stored in the bytes of `bytes` (as many as `T` has), in the order `endian`.
 pub fn intFromBytes(comptime T: type, bytes: []u8, endian: std.lang.Endian) T {
     const info = @typeInfo(T).int;
     const U = @Int(.unsigned, @max(info.bits, 8));
-    const folded = foldBytes(U, bytes, 0, endian == .little, 0);
+    const folded = foldBytes(U, bytes, endian == .little);
     return @bitCast(@as(@Int(.unsigned, info.bits), @truncate(folded)));
 }
 
@@ -446,7 +418,7 @@ pub fn takeVarInt(r: &Reader, comptime Int: type, endian: std.lang.Endian, n: us
     std.debug.assert(n <= @sizeOf(Int));
     const bytes = try r.take(n);
     const U = @Int(.unsigned, @max(@typeInfo(Int).int.bits, 8));
-    const folded = foldBytes(U, bytes, 0, endian == .little, 0);
+    const folded = foldBytes(U, bytes, endian == .little);
     return @bitCast(@as(@Int(.unsigned, @typeInfo(Int).int.bits), @truncate(folded)));
 }
 
@@ -476,14 +448,34 @@ fn enumFromInt(comptime E: type, int: anytype) ?E {
 /// A LEB128 encoded integer of type `T`.
 pub fn takeLeb128(r: &Reader, comptime T: type) (Error || error{Overflow})!T {
     const info = @typeInfo(T).int;
+    const signed = info.signedness == .signed;
     const U = @Int(.unsigned, @max(info.bits, 8) + 7);
-    const folded = try takeLebFrom(r, U, info.signedness == .signed, 0, 0);
-    if (info.signedness == .signed) {
-        const S = @Int(.signed, @typeInfo(U).int.bits);
-        const value: S = @bitCast(folded);
+    const bits = @typeInfo(U).int.bits;
+    var shift: u32 = 0;
+    var acc: U = 0;
+    while (true) {
+        const byte = try r.takeByte();
+        const payload: U = byte & 0x7f;
+        if (shift >= bits and payload != 0 and !(signed and payload == 0x7f)) {
+            return error.Overflow;
+        }
+        if (shift < bits) {
+            acc |= payload << @as(std.math.Log2Int(U), @intCast(shift));
+        }
+        if (byte & 0x80 == 0) {
+            if (signed and byte & 0x40 != 0 and shift + 7 < bits) {
+                acc |= (~@as(U, 0)) << @as(std.math.Log2Int(U), @intCast(shift + 7));
+            }
+            break;
+        }
+        shift += 7;
+    }
+    if (signed) {
+        const S = @Int(.signed, bits);
+        const value: S = @bitCast(acc);
         return castInt(T, value) orelse error.Overflow;
     }
-    return castInt(T, folded) orelse error.Overflow;
+    return castInt(T, acc) orelse error.Overflow;
 }
 
 fn castInt(comptime T: type, value: anytype) ?T {
@@ -491,46 +483,18 @@ fn castInt(comptime T: type, value: anytype) ?T {
     return @intCast(value);
 }
 
-fn takeLebFrom(r: &Reader, comptime U: type, signed: bool, shift: u32, acc: U) (Error || error{Overflow})!U {
-    const byte = try r.takeByte();
-    const payload: U = byte & 0x7f;
-    const bits = @typeInfo(U).int.bits;
-    if (shift >= bits) {
-        if (payload != 0 and !(signed and payload == 0x7f)) return error.Overflow;
-    }
-    const placed: U = if (shift >= bits) 0 else payload << @as(std.math.Log2Int(U), @intCast(shift));
-    const next = acc | placed;
-    if (byte & 0x80 != 0) {
-        tail return takeLebFrom(r, U, signed, shift + 7, next);
-    }
-    if (signed and byte & 0x40 != 0 and shift + 7 < bits) {
-        // sign extend
-        const ones: U = ~@as(U, 0);
-        return next | (ones << @as(std.math.Log2Int(U), @intCast(shift + 7)));
-    }
-    return next;
-}
-
 // ---- delimiters ------------------------------------------------------------------------------------------
-
-fn indexOfFrom(bytes: []u8, start: usize, delimiter: u8) ?usize {
-    if (start >= bytes.len) return null;
-    if (bytes[start] == delimiter) return start;
-    tail return indexOfFrom(bytes, start + 1, delimiter);
-}
 
 /// The bytes up to and including the next `delimiter`, without consuming them.
 pub fn peekDelimiterInclusive(r: &Reader, delimiter: u8) DelimiterError![]u8 {
-    return peekDelimFrom(r, delimiter, 0);
-}
-
-fn peekDelimFrom(r: &Reader, delimiter: u8, scanned: usize) DelimiterError![]u8 {
-    const contents = r.buffered();
-    if (indexOfFrom(contents, scanned, delimiter)) |end| return contents[0 .. end + 1];
-    if (contents.len >= r.capacity()) return error.StreamTooLong;
-    const have = contents.len;
-    try r.fill(have + 1);
-    tail return peekDelimFrom(r, delimiter, have);
+    var scanned: usize = 0;
+    while (true) {
+        const contents = r.buffered();
+        if (std.mem.findScalarPos(u8, contents, scanned, delimiter)) |end| return contents[0 .. end + 1];
+        if (contents.len >= r.capacity()) return error.StreamTooLong;
+        scanned = contents.len;
+        try r.fill(scanned + 1);
+    }
 }
 
 /// The bytes up to and including the next `delimiter`, consuming them.
@@ -592,53 +556,44 @@ pub fn peekSentinel(r: &Reader, comptime sentinel: u8) DelimiterError![:sentinel
 
 /// Consumes up to and including the next `delimiter` and returns how many bytes that was.
 pub fn discardDelimiterInclusive(r: &Reader, delimiter: u8) Error!usize {
-    const result = r.takeDelimiterInclusive(delimiter) catch |err| switch (err) {
-        error.StreamTooLong => {
-            const n = r.bufferedLen();
-            r.toss(n);
-            return discardMore(r, delimiter, n);
-        },
-        error.EndOfStream => return error.EndOfStream,
-        error.ReadFailed => return error.ReadFailed,
-    };
-    return result.len;
-}
-
-fn discardMore(r: &Reader, delimiter: u8, done: usize) Error!usize {
-    const result = r.takeDelimiterInclusive(delimiter) catch |err| switch (err) {
-        error.StreamTooLong => {
-            const n = r.bufferedLen();
-            r.toss(n);
-            tail return discardMore(r, delimiter, done + n);
-        },
-        error.EndOfStream => return error.EndOfStream,
-        error.ReadFailed => return error.ReadFailed,
-    };
-    return done + result.len;
+    var done: usize = 0;
+    while (true) {
+        const result = r.takeDelimiterInclusive(delimiter) catch |err| switch (err) {
+            error.StreamTooLong => {
+                const n = r.bufferedLen();
+                r.toss(n);
+                done += n;
+                continue;
+            },
+            error.EndOfStream => return error.EndOfStream,
+            error.ReadFailed => return error.ReadFailed,
+        };
+        return done + result.len;
+    }
 }
 
 /// Consumes up to (not including) the next `delimiter`, or the end of the stream, and returns how many bytes
 /// that was.
 pub fn discardDelimiterExclusive(r: &Reader, delimiter: u8) ShortError!usize {
-    return discardExclusiveFrom(r, delimiter, 0);
-}
-
-fn discardExclusiveFrom(r: &Reader, delimiter: u8, done: usize) ShortError!usize {
-    const found = r.peekDelimiterInclusive(delimiter) catch |err| switch (err) {
-        error.EndOfStream => {
-            const n = r.bufferedLen();
-            r.toss(n);
-            return done + n;
-        },
-        error.StreamTooLong => {
-            const n = r.bufferedLen();
-            r.toss(n);
-            tail return discardExclusiveFrom(r, delimiter, done + n);
-        },
-        error.ReadFailed => return error.ReadFailed,
-    };
-    r.toss(found.len - 1);
-    return done + found.len - 1;
+    var done: usize = 0;
+    while (true) {
+        const found = r.peekDelimiterInclusive(delimiter) catch |err| switch (err) {
+            error.EndOfStream => {
+                const n = r.bufferedLen();
+                r.toss(n);
+                return done + n;
+            },
+            error.StreamTooLong => {
+                const n = r.bufferedLen();
+                r.toss(n);
+                done += n;
+                continue;
+            },
+            error.ReadFailed => return error.ReadFailed,
+        };
+        r.toss(found.len - 1);
+        return done + found.len - 1;
+    }
 }
 
 // ---- moving data on --------------------------------------------------------------------------------------
@@ -656,9 +611,8 @@ pub fn stream(r: &Reader, w: &Writer, limit: usize) StreamError!usize {
 
 /// Writes exactly `n` bytes to `w`; `error.EndOfStream` if the stream ends first.
 pub fn streamExact(r: &Reader, w: &Writer, n: usize) StreamError!void {
-    if (n == 0) return;
-    const moved = try r.stream(w, n);
-    tail return r.streamExact(w, n - moved);
+    var rem = n;
+    while (rem > 0) rem -= try r.stream(w, rem);
 }
 
 pub const StreamRemainingError = error{
@@ -678,50 +632,48 @@ pub fn readAll(r: &Reader, w: &Writer) StreamRemainingError!usize {
 
 /// Writes everything up to the end of the stream to `w` and returns how many bytes that was.
 pub fn streamRemaining(r: &Reader, w: &Writer) StreamRemainingError!usize {
-    return streamRemainingFrom(r, w, 0);
-}
-
-fn streamRemainingFrom(r: &Reader, w: &Writer, done: usize) StreamRemainingError!usize {
-    const n = r.stream(w, std.math.maxInt(usize)) catch |err| switch (err) {
-        error.EndOfStream => return done,
-        error.ReadFailed => return error.ReadFailed,
-        error.WriteFailed => return error.WriteFailed,
-    };
-    tail return streamRemainingFrom(r, w, done + n);
+    var done: usize = 0;
+    while (true) {
+        done += r.stream(w, std.math.maxInt(usize)) catch |err| switch (err) {
+            error.EndOfStream => return done,
+            error.ReadFailed => return error.ReadFailed,
+            error.WriteFailed => return error.WriteFailed,
+        };
+    }
 }
 
 /// Writes the bytes before the next `delimiter` to `w` (not the delimiter, which stays unread) and returns
 /// how many that was; `error.EndOfStream` if the stream ends first.
 pub fn streamDelimiter(r: &Reader, w: &Writer, delimiter: u8) StreamError!usize {
-    return streamDelimFrom(r, w, delimiter, 0, false);
+    return streamDelimImpl(r, w, delimiter, false);
 }
 
 /// Like `streamDelimiter`, but the end of the stream also ends the data.
 pub fn streamDelimiterEnding(r: &Reader, w: &Writer, delimiter: u8) StreamRemainingError!usize {
-    return streamDelimFrom(r, w, delimiter, 0, true) catch |err| switch (err) {
+    return streamDelimImpl(r, w, delimiter, true) catch |err| switch (err) {
         error.EndOfStream => unreachable,
         error.ReadFailed => return error.ReadFailed,
         error.WriteFailed => return error.WriteFailed,
     };
 }
 
-fn streamDelimFrom(r: &Reader, w: &Writer, delimiter: u8, done: usize, ending_ok: bool) StreamError!usize {
-    const available = r.peekGreedy(1) catch |err| switch (err) {
-        error.EndOfStream => {
-            if (ending_ok) return done;
-            return error.EndOfStream;
-        },
-        error.ReadFailed => return error.ReadFailed,
-    };
-    if (indexOfFrom(available, 0, delimiter)) |i| {
-        try w.writeAll(available[0..i]);
-        r.toss(i);
-        return done + i;
+fn streamDelimImpl(r: &Reader, w: &Writer, delimiter: u8, ending_ok: bool) StreamError!usize {
+    var done: usize = 0;
+    while (true) {
+        const available = r.peekGreedy(1) catch |err| switch (err) {
+            error.EndOfStream => return if (ending_ok) done else error.EndOfStream,
+            error.ReadFailed => return error.ReadFailed,
+        };
+        if (std.mem.findScalarPos(u8, available, 0, delimiter)) |i| {
+            try w.writeAll(available[0..i]);
+            r.toss(i);
+            return done + i;
+        }
+        const n = available.len;
+        try w.writeAll(available);
+        r.toss(n);
+        done += n;
     }
-    const n = available.len;
-    try w.writeAll(available);
-    r.toss(n);
-    tail return streamDelimFrom(r, w, delimiter, done + n, ending_ok);
 }
 
 pub const LimitedAllocError = Allocator.Error || ShortError || error{StreamTooLong};
@@ -743,25 +695,24 @@ pub const ReadAllocError = Error || Allocator.Error;
 
 /// The buffer and the error that stopped the copy (null when it is full): on a failure the caller gets the
 /// buffer back so that it can release it.
-fn copyChunks(r: &Reader, out: unique std.mem.OwnedSlice(u8), at: usize, len: usize) struct { unique std.mem.OwnedSlice(u8), ?Error } {
-    if (at >= len) return .{ move out, null };
-    const chunk = r.peekGreedy(1) catch |err| return .{ move out, err };
-    const n = @min(chunk.len, len - at);
-    const next = setRange(move out, at, chunk, 0, n);
-    r.toss(n);
-    tail return copyChunks(r, move next, at + n, len);
-}
-
-fn setRange(out: unique std.mem.OwnedSlice(u8), at: usize, src: []u8, i: usize, n: usize) unique std.mem.OwnedSlice(u8) {
-    if (i >= n) return move out;
-    tail return setRange(out.set(at + i, src[i]), at, src, i + 1, n);
+fn copyChunks(r: &Reader, out: unique std.mem.OwnedSlice(u8), len: usize) (unique std.mem.OwnedSlice(u8), ?Error) {
+    var buf = move out;
+    var at: usize = 0;
+    while (at < len) {
+        const chunk = r.peekGreedy(1) catch |err| return .{ move buf, err };
+        const n = @min(chunk.len, len - at);
+        buf = buf.setSlice(at, chunk[0..n]);
+        r.toss(n);
+        at += n;
+    }
+    return .{ move buf, null };
 }
 
 /// Reads exactly `len` bytes into a new block that `allocator` provides, which the caller releases with
 /// `allocator.free(u8, move bytes)`. `error.EndOfStream` if the stream ends first.
 pub fn readAllocAll(r: &Reader, allocator: Allocator, len: usize) ReadAllocError!unique std.mem.OwnedSlice(u8) {
     const dest = try allocator.alloc(u8, len, 0);
-    const buf, const failure = copyChunks(r, move dest, 0, len);
+    const buf, const failure = copyChunks(r, move dest, len);
     if (failure) |err| {
         allocator.free(u8, move buf);
         return err;
@@ -773,7 +724,7 @@ pub fn readAllocAll(r: &Reader, allocator: Allocator, len: usize) ReadAllocError
 pub fn readAllocShort(r: &Reader, allocator: Allocator, len: usize) (Allocator.Error || ShortError)!unique std.mem.OwnedSlice(u8) {
     const avail = try aheadOf(r, len);
     const dest = try allocator.alloc(u8, avail, 0);
-    const buf, const failure = copyChunks(r, move dest, 0, avail);
+    const buf, const failure = copyChunks(r, move dest, avail);
     if (failure != null) {
         allocator.free(u8, move buf);
         return error.ReadFailed;
@@ -1019,13 +970,6 @@ test "leb128" {
     try testing.expectEqual(@as(i32, -128), try r.takeLeb128(i32));
 }
 
-const PipeEnds = struct { fds: [2]i32 };
-
-// A call, so that the array is storage on the stack and not a constant.
-fn newEnds() PipeEnds {
-    return .{ .fds = .{ 0, 0 } };
-}
-
 unsafe fn sysPipe(fds: [*]raw i32) usize {
     if (builtin.cpu.arch == .x86_64) {
         return asm volatile ("syscall"
@@ -1060,18 +1004,13 @@ unsafe fn sysClose(fd: usize) usize {
 
 test "Fd reads through a small buffer" {
     if (builtin.os.tag != .linux) return;
-    const ends = newEnds();
-    unsafe {
-        const p: [*]raw i32 = @ptrCast(@constCast(&ends.fds));
-        try testing.expectEqual(@as(usize, 0), sysPipe(p));
-    }
-    const read_end: usize = @intCast(ends.fds[0]);
-    const write_end: usize = @intCast(ends.fds[1]);
+    var fds: [2]i32 = .{ 0, 0 };
+    try testing.expectEqual(@as(usize, 0), unsafe(sysPipe(@ptrCast(&fds))));
+    const read_end: usize = @intCast(fds[0]);
+    const write_end: usize = @intCast(fds[1]);
     const out = Writer.fd(write_end);
     try out.writeAll("hello world\nsecond line\nthird");
-    unsafe {
-        _ = sysClose(write_end);
-    }
+    _ = unsafe(sysClose(write_end));
 
     const src = Fd(16).init(read_end);
     const r = src.reader();
@@ -1081,34 +1020,25 @@ test "Fd reads through a small buffer" {
     try testing.expectEqualStrings("thi", try r.take(3));
     try testing.expectEqualStrings("rd", try r.take(2));
     try testing.expectError(error.EndOfStream, r.takeByte());
-    unsafe {
-        _ = sysClose(read_end);
-    }
+    _ = unsafe(sysClose(read_end));
 }
 
 test "Fd reports a delimiter that is too far away" {
     if (builtin.os.tag != .linux) return;
-    const ends = newEnds();
-    unsafe {
-        const p: [*]raw i32 = @ptrCast(@constCast(&ends.fds));
-        try testing.expectEqual(@as(usize, 0), sysPipe(p));
-    }
-    const read_end: usize = @intCast(ends.fds[0]);
-    const write_end: usize = @intCast(ends.fds[1]);
+    var fds: [2]i32 = .{ 0, 0 };
+    try testing.expectEqual(@as(usize, 0), unsafe(sysPipe(@ptrCast(&fds))));
+    const read_end: usize = @intCast(fds[0]);
+    const write_end: usize = @intCast(fds[1]);
     const out = Writer.fd(write_end);
     try out.writeAll("0123456789abcdefghij\nk\n");
-    unsafe {
-        _ = sysClose(write_end);
-    }
+    _ = unsafe(sysClose(write_end));
 
     const src = Fd(8).init(read_end);
     const r = src.reader();
     try testing.expectError(error.StreamTooLong, r.takeDelimiterExclusive('\n'));
     try testing.expectEqual(@as(usize, 21), try r.discardDelimiterInclusive('\n'));
     try testing.expectEqualStrings("k", try r.takeDelimiterExclusive('\n'));
-    unsafe {
-        _ = sysClose(read_end);
-    }
+    _ = unsafe(sysClose(read_end));
 }
 
 test "allocRemaining" {

@@ -51,39 +51,24 @@ pub fn KeccakF(comptime f: u11) type {
 
         /// Initialize the state from an array of bytes.
         pub fn init(bytes: [block_bytes]u8) Self {
-            return .{ .st = std.mem.arrayGenerateCtx(T, 25, bytes, struct {
-                fn lane(b: [block_bytes]u8, k: usize) T {
-                    return internal.readInt(T, &b, .little, k * lane_bytes);
-                }
-            }.lane) };
-        }
-
-        const AddCtx = struct { st: [25]T, bytes: []u8 };
-
-        fn addLane(c: AddCtx, k: usize) T {
-            const start = k * lane_bytes;
-            if (start >= c.bytes.len) return c.st[k];
-            const n = if (c.bytes.len - start < lane_bytes) c.bytes.len - start else lane_bytes;
-            return c.st[k] ^ loadPartial(c.bytes, start, n, 0, 0);
-        }
-
-        // Little-endian value of `bytes[start..][0..n]`, zero padded to a lane.
-        fn loadPartial(bytes: []u8, start: usize, n: usize, i: usize, acc: T) T {
-            if (i >= n) return acc;
-            tail return loadPartial(bytes, start, n, i + 1, acc | (@as(T, bytes[start + i]) << @intCast(8 * i)));
+            return .{ .st = for (0..25) |k| internal.readInt(T, &bytes, .little, k * lane_bytes) };
         }
 
         /// XOR bytes into the beginning of the state.
         pub fn addBytes(self: Self, bytes: []u8) Self {
             if (bytes.len > block_bytes) @panic("addBytes: more bytes than the state holds");
-            return .{ .st = std.mem.arrayGenerateCtx(T, 25, AddCtx{ .st = self.st, .bytes = bytes }, addLane) };
+            var st = self.st;
+            for (bytes, 0..) |b, i| {
+                st[i / lane_bytes] ^= @as(T, b) << @intCast(8 * (i % lane_bytes));
+            }
+            return .{ .st = st };
         }
 
         /// XOR a byte into the state at a given offset.
         pub fn addByte(self: Self, byte: u8, offset: usize) Self {
-            const k = offset / lane_bytes;
-            const z: usize = 8 * (offset % lane_bytes);
-            return .{ .st = std.mem.arrayWith(T, 25, self.st, k, self.st[k] ^ (@as(T, byte) << @intCast(z))) };
+            var st = self.st;
+            st[offset / lane_bytes] ^= @as(T, byte) << @intCast(8 * (offset % lane_bytes));
+            return .{ .st = st };
         }
 
         /// The byte at `offset` of the state.
@@ -98,77 +83,60 @@ pub fn KeccakF(comptime f: u11) type {
 
         /// Apply a (possibly) reduced-round permutation to the state.
         pub fn permuteR(self: Self, comptime rounds: u5) Self {
-            const cell: struct { items: [25]T } = .{ .items = self.st };
-            return unsafe blk: {
-                const p: [*]raw T = @ptrCast(@constCast(&cell.items));
-                roundsLoop(p, max_rounds - rounds);
-                const whole: *raw [25]T = @ptrCast(p);
-                break :blk .{ .st = whole.* };
-            };
+            var st = self.st;
+            for (max_rounds - rounds..max_rounds) |r_idx| {
+                // theta
+                const c0 = st[0] ^ st[5] ^ st[10] ^ st[15] ^ st[20];
+                const c1 = st[1] ^ st[6] ^ st[11] ^ st[16] ^ st[21];
+                const c2 = st[2] ^ st[7] ^ st[12] ^ st[17] ^ st[22];
+                const c3 = st[3] ^ st[8] ^ st[13] ^ st[18] ^ st[23];
+                const c4 = st[4] ^ st[9] ^ st[14] ^ st[19] ^ st[24];
+                const d = [5]T{
+                    c4 ^ internal.rotl(T, c1, 1),
+                    c0 ^ internal.rotl(T, c2, 1),
+                    c1 ^ internal.rotl(T, c3, 1),
+                    c2 ^ internal.rotl(T, c4, 1),
+                    c3 ^ internal.rotl(T, c0, 1),
+                };
+                inline for (0..5) |i| {
+                    inline for (0..5) |j| {
+                        st[j * 5 + i] ^= d[i];
+                    }
+                }
+
+                // rho+pi
+                var last = st[1];
+                inline for (0..24) |i| {
+                    const x = PI[i];
+                    const tmp = st[x];
+                    st[x] = internal.rotl(T, last, ((i + 1) * (i + 2) / 2) % lane_bits);
+                    last = tmp;
+                }
+
+                // chi
+                inline for (0..5) |row| {
+                    const b = row * 5;
+                    const t0 = st[b];
+                    const t1 = st[b + 1];
+                    const t2 = st[b + 2];
+                    const t3 = st[b + 3];
+                    const t4 = st[b + 4];
+                    st[b] = t0 ^ (~t1 & t2);
+                    st[b + 1] = t1 ^ (~t2 & t3);
+                    st[b + 2] = t2 ^ (~t3 & t4);
+                    st[b + 3] = t3 ^ (~t4 & t0);
+                    st[b + 4] = t4 ^ (~t0 & t1);
+                }
+
+                // iota
+                st[0] ^= @truncate(RC[r_idx]);
+            }
+            return .{ .st = st };
         }
 
         /// Apply a full-round permutation to the state.
         pub fn permute(self: Self) Self {
             return self.permuteR(max_rounds);
-        }
-
-        unsafe fn roundsLoop(st: [*]raw T, i: usize) void {
-            if (i >= max_rounds) return;
-            round(st, @truncate(RC[i]));
-            tail return roundsLoop(st, i + 1);
-        }
-
-        unsafe fn round(st: [*]raw T, rc: T) void {
-            // theta
-            const c0 = st[0] ^ st[5] ^ st[10] ^ st[15] ^ st[20];
-            const c1 = st[1] ^ st[6] ^ st[11] ^ st[16] ^ st[21];
-            const c2 = st[2] ^ st[7] ^ st[12] ^ st[17] ^ st[22];
-            const c3 = st[3] ^ st[8] ^ st[13] ^ st[18] ^ st[23];
-            const c4 = st[4] ^ st[9] ^ st[14] ^ st[19] ^ st[24];
-            const d = [5]T{
-                c4 ^ internal.rotl(T, c1, 1),
-                c0 ^ internal.rotl(T, c2, 1),
-                c1 ^ internal.rotl(T, c3, 1),
-                c2 ^ internal.rotl(T, c4, 1),
-                c3 ^ internal.rotl(T, c0, 1),
-            };
-            inline for (0..5) |i| {
-                inline for (0..5) |j| {
-                    st[j * 5 + i] = st[j * 5 + i] ^ d[i];
-                }
-            }
-
-            // rho+pi
-            rhoPi(st, 0, st[1]);
-
-            // chi
-            inline for (0..5) |i| {
-                chiRow(st, i * 5);
-            }
-
-            // iota
-            st[0] = st[0] ^ rc;
-        }
-
-        unsafe fn rhoPi(st: [*]raw T, i: usize, last: T) void {
-            if (i >= 24) return;
-            const x = PI[i];
-            const tmp = st[x];
-            st[x] = internal.rotlv(T, last, @intCast(((i + 1) * (i + 2) / 2) % lane_bits));
-            tail return rhoPi(st, i + 1, tmp);
-        }
-
-        unsafe fn chiRow(st: [*]raw T, b: usize) void {
-            const t0 = st[b];
-            const t1 = st[b + 1];
-            const t2 = st[b + 2];
-            const t3 = st[b + 3];
-            const t4 = st[b + 4];
-            st[b] = t0 ^ (~t1 & t2);
-            st[b + 1] = t1 ^ (~t2 & t3);
-            st[b + 2] = t2 ^ (~t3 & t4);
-            st[b + 3] = t3 ^ (~t4 & t0);
-            st[b + 4] = t4 ^ (~t0 & t1);
         }
     };
 }
@@ -209,8 +177,7 @@ pub fn State(comptime f: u11, comptime capacity: u11, comptime rounds: u5) type 
             return .{ .delim = self.delim, .offset = r.buf_len, .buf = r.buf, .st = r.state };
         }
 
-        unsafe fn compress(st: F, block: [*]raw const u8) F {
-            const bytes: []u8 = block[0..rate];
+        fn compress(st: F, bytes: []u8) F {
             return st.addBytes(bytes).permuteR(rounds);
         }
 
@@ -230,36 +197,31 @@ pub fn State(comptime f: u11, comptime capacity: u11, comptime rounds: u5) type 
         /// Mark the end of the input.
         pub fn pad(self: Self) Self {
             if (self.offset > rate) @panic("Keccak: invalid sponge offset");
-            const st0 = self.st.addBytes(self.buf[0..self.offset]);
+            var st = self.st.addBytes(self.buf[0..self.offset]);
             const full = self.offset == rate;
-            const st1 = if (full) st0.permuteR(rounds) else st0;
+            if (full) st = st.permuteR(rounds);
             const off = if (full) 0 else self.offset;
-            const st2 = st1.addByte(self.delim, off).addByte(0x80, rate - 1).permuteR(rounds);
-            return .{ .delim = self.delim, .offset = 0, .buf = self.buf, .st = st2 };
+            st = st.addByte(self.delim, off).addByte(0x80, rate - 1).permuteR(rounds);
+            return .{ .delim = self.delim, .offset = 0, .buf = self.buf, .st = st };
         }
-
-        const Cursor = struct { st: F, offset: usize };
 
         /// Squeeze `n` bytes from the sponge. The function can be called multiple times: the bytes
         /// continue where the previous call stopped. Returns the new state and the bytes.
-        pub fn squeeze(self: Self, comptime n: usize) struct { Self, [n]u8 } {
+        pub fn squeeze(self: Self, comptime n: usize) (Self, [n]u8) {
             if (self.offset > rate) @panic("Keccak: invalid sponge offset");
             if (n == 0) return .{ self, .{} };
-            const cell: struct { items: [n]u8 } = .{ .items = @splat(self.delim) };
-            return unsafe blk: {
-                const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-                const c = squeezeLoop(n, p, 0, self.st, self.offset);
-                const whole: *raw [n]u8 = @ptrCast(p);
-                const next: Self = .{ .delim = self.delim, .offset = c.offset, .buf = self.buf, .st = c.st };
-                break :blk .{ next, whole.* };
-            };
-        }
-
-        unsafe fn squeezeLoop(comptime n: usize, out: [*]raw u8, i: usize, st: F, offset: usize) Cursor {
-            if (i >= n) return .{ .st = st, .offset = offset };
-            if (offset >= rate) tail return squeezeLoop(n, out, i, st.permuteR(rounds), 0);
-            out[i] = st.byteAt(offset);
-            tail return squeezeLoop(n, out, i + 1, st, offset + 1);
+            var st = self.st;
+            var offset = self.offset;
+            var out: [n]u8 = @splat(0);
+            for (0..n) |i| {
+                if (offset >= rate) {
+                    st = st.permuteR(rounds);
+                    offset = 0;
+                }
+                out[i] = st.byteAt(offset);
+                offset += 1;
+            }
+            return .{ .{ .delim = self.delim, .offset = offset, .buf = self.buf, .st = st }, out };
         }
     };
 }

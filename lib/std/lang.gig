@@ -1490,39 +1490,36 @@ pub const Region = struct {
         const first_base = @intFromPtr(state);
         const first_len = state.first_len;
         const first_is_mapping = state.first_is_mapping;
-        freeChunks(state.chunks);
+        var cur = state.chunks;
+        while (cur) |chunk| {
+            cur = chunk.next;
+            _ = munmapAnon(@intFromPtr(chunk), chunk.len);
+        }
         if (first_is_mapping) _ = munmapAnon(first_base, first_len);
-    }
-
-    unsafe fn freeChunks(chunk_or_null: ?*raw Chunk) void {
-        const chunk = chunk_or_null orelse return;
-        const next = chunk.next;
-        const len = chunk.len;
-        _ = munmapAnon(@intFromPtr(chunk), len);
-        tail return freeChunks(next);
     }
 
     /// Carves `size` bytes aligned to `align_bytes` out of the current chunk, mapping a new chunk (big enough
     /// for the request) when it does not fit.
     unsafe fn bump(self: Region, size: usize, align_bytes: usize) Error![*]raw u8 {
         const state = self.state;
-        const cur = alignForward(state.offset, align_bytes);
-        if (cur + size <= state.cap) {
-            state.offset = cur + size;
-            return @ptrFromInt(@intFromPtr(state.base) + cur);
+        while (true) {
+            const cur = alignForward(state.offset, align_bytes);
+            if (cur + size <= state.cap) {
+                state.offset = cur + size;
+                return @ptrFromInt(@intFromPtr(state.base) + cur);
+            }
+            const header = alignForward(@sizeOf(Chunk), 16);
+            const need = header + align_bytes + size;
+            const len = alignForward(@max(need, chunk_bytes), 4096);
+            const addr = mmapAnon(len);
+            if (addr == 0 or addr >= @as(usize, @bitCast(@as(isize, -4096)))) return error.OutOfMemory;
+            const chunk: *raw Chunk = @ptrFromInt(addr);
+            chunk.* = .{ .next = state.chunks, .len = len };
+            state.chunks = chunk;
+            state.base = @ptrFromInt(addr);
+            state.cap = len;
+            state.offset = header;
         }
-        const header = alignForward(@sizeOf(Chunk), 16);
-        const need = header + align_bytes + size;
-        const len = alignForward(if (need > chunk_bytes) need else chunk_bytes, 4096);
-        const addr = mmapAnon(len);
-        if (addr == 0 or addr >= @as(usize, @bitCast(@as(isize, -4096)))) return error.OutOfMemory;
-        const chunk: *raw Chunk = @ptrFromInt(addr);
-        chunk.* = .{ .next = state.chunks, .len = len };
-        state.chunks = chunk;
-        state.base = @ptrFromInt(addr);
-        state.cap = len;
-        state.offset = header;
-        tail return bump(self, size, align_bytes);
     }
 
     fn isZeroInitSafe(comptime T: type) bool {
@@ -1547,13 +1544,6 @@ pub const Region = struct {
         };
     }
 
-    unsafe fn zeroBytes(dst: [*]raw u8, idx: usize, len: usize) void {
-        if (idx >= len) return;
-        const vp: [*]raw volatile u8 = @ptrCast(dst);
-        vp[idx] = 0;
-        tail return zeroBytes(dst, idx + 1, len);
-    }
-
     pub fn alloc(self: Region, comptime T: type, count: usize) region(self) Error![]T {
         comptime {
             if (!isZeroInitSafe(T)) {
@@ -1565,7 +1555,8 @@ pub const Region = struct {
             if (mul_res[1] != 0) break :blk error.OutOfMemory;
             const total = mul_res[0];
             const bytes = try bump(self, total, @alignOf(T));
-            zeroBytes(bytes, 0, total);
+            const vp: [*]raw volatile u8 = @ptrCast(bytes);
+            for (0..total) |i| vp[i] = 0;
             const ptr: [*]raw const T = @ptrCast(@alignCast(bytes));
             break :blk ptr[0..count];
         };
@@ -1580,10 +1571,7 @@ pub const Region = struct {
         return unsafe blk: {
             const bytes = try bump(self, items.len * @sizeOf(T), @alignOf(T));
             const dst: [*]raw T = @ptrCast(@alignCast(bytes));
-            if (items.len > 0) {
-                const src: [*]raw const T = @ptrCast(items.ptr);
-                copyLoop(T, dst, src, 0, items.len);
-            }
+            for (items, 0..) |item, i| dst[i] = item;
             const ro_ptr: [*]raw const T = dst;
             break :blk ro_ptr[0..items.len];
         };
@@ -1596,12 +1584,6 @@ pub const Region = struct {
             dst.* = val;
             break :blk @ptrCast(dst);
         };
-    }
-
-    unsafe fn copyLoop(comptime T: type, dst: [*]raw T, src: [*]raw const T, idx: usize, len: usize) void {
-        if (idx >= len) return;
-        dst[idx] = src[idx];
-        tail return copyLoop(T, dst, src, idx + 1, len);
     }
 
     fn alignForward(val: usize, alignment: usize) usize {
@@ -1811,17 +1793,15 @@ pub const Scope = struct(.unsafe_init) {
         range_blocks: [256]?*raw RangeBlock,
     };
 
-    const runtime_slot: Slot linksection(".data.gig_runtime") = unsafe blk: {
-        break :blk .{
-            .main_current = null,
-            .main_coop_scope = null,
-            .main_active_scope = null,
-            .range_lock = 0,
-            .num_ranges = 0,
-            .range_bases = @splat(0),
-            .range_blocks = @splat(null),
-        };
-    };
+    const runtime_slot: Slot linksection(".data.gig_runtime") = unsafe(.{
+        .main_current = null,
+        .main_coop_scope = null,
+        .main_active_scope = null,
+        .range_lock = 0,
+        .num_ranges = 0,
+        .range_bases = @splat(0),
+        .range_blocks = @splat(null),
+    });
 
     const LibcPthread = struct {
         const Attr = extern struct(.interior_mutable) {
@@ -1890,37 +1870,34 @@ pub const Scope = struct(.unsafe_init) {
 
     unsafe fn exitFlow(self: *raw Scope) void {
         const top = activeScopeSlot(slot());
-        unlinkFlowFrom(top, null, top.*, self);
+        var prev: ?*raw Scope = null;
+        var cur = top.*;
+        while (cur) |sc| {
+            if (sc == self) {
+                if (prev) |p| p.parent_flow_scope = sc.parent_flow_scope else top.* = sc.parent_flow_scope;
+                break;
+            }
+            prev = sc;
+            cur = sc.parent_flow_scope;
+        }
         self.parent_flow_scope = null;
     }
 
-    unsafe fn unlinkFlowFrom(head_slot: *raw ?*raw Scope, prev: ?*raw Scope, cur: ?*raw Scope, target: *raw Scope) void {
-        const sc = cur orelse return;
-        if (sc == target) {
-            if (prev) |p| {
-                p.parent_flow_scope = sc.parent_flow_scope;
-            } else {
-                head_slot.* = sc.parent_flow_scope;
-            }
-            return;
-        }
-        tail return unlinkFlowFrom(head_slot, sc, sc.parent_flow_scope, target);
-    }
-
     unsafe fn scopeCanceled(self: *raw Scope) bool {
-        if (@atomicLoad(bool, &self.canceled, .acquire)) return true;
-        if (self.io_state) |st| {
-            if (@atomicLoad(u32, &st.protection, .acquire) == 0 and @atomicLoad(u32, &st.canceled, .acquire) != 0) {
-                return true;
+        var cur = self;
+        while (true) {
+            if (@atomicLoad(bool, &cur.canceled, .acquire)) return true;
+            if (cur.io_state) |st| {
+                if (@atomicLoad(u32, &st.protection, .acquire) == 0 and @atomicLoad(u32, &st.canceled, .acquire) != 0) {
+                    return true;
+                }
             }
+            if (cur.parent_flow_scope) |parent_sc| {
+                if (scopeCanceled(parent_sc)) return true;
+            }
+            const enc = cur.enclosing orelse return false;
+            cur = enc.owner;
         }
-        if (self.parent_flow_scope) |parent_sc| {
-            if (scopeCanceled(parent_sc)) return true;
-        }
-        if (self.enclosing) |enc| {
-            return scopeCanceled(enc.owner);
-        }
-        return false;
     }
 
     unsafe fn activeScopeSlot(sl: *raw Slot) *raw ?*raw Scope {
@@ -1949,22 +1926,18 @@ pub const Scope = struct(.unsafe_init) {
     unsafe fn unregisterCoop(self: *raw Scope) void {
         if (!self.registered_coop) return;
         const top = coopScopeSlot();
-        unlinkCoopFrom(top, null, top.*, self);
+        var prev: ?*raw Scope = null;
+        var cur = top.*;
+        while (cur) |sc| {
+            if (sc == self) {
+                if (prev) |p| p.prev_coop = sc.prev_coop else top.* = sc.prev_coop;
+                break;
+            }
+            prev = sc;
+            cur = sc.prev_coop;
+        }
         self.prev_coop = null;
         self.registered_coop = false;
-    }
-
-    unsafe fn unlinkCoopFrom(head_slot: *raw ?*raw Scope, prev: ?*raw Scope, cur: ?*raw Scope, target: *raw Scope) void {
-        const sc = cur orelse return;
-        if (sc == target) {
-            if (prev) |p| {
-                p.prev_coop = sc.prev_coop;
-            } else {
-                head_slot.* = sc.prev_coop;
-            }
-            return;
-        }
-        tail return unlinkCoopFrom(head_slot, sc, sc.prev_coop, target);
     }
 
     /// Requests cancellation: pending skippable tasks will not be started, running ones see it at their
@@ -2062,32 +2035,28 @@ pub const Scope = struct(.unsafe_init) {
     }
 
     unsafe fn lockRanges(sl: *raw Slot) void {
-        if (@cmpxchgStrong(u32, &sl.range_lock, 0, 1, .acquire, .monotonic) == null) return;
-        _ = schedYield();
-        tail return lockRanges(sl);
+        while (@cmpxchgStrong(u32, &sl.range_lock, 0, 1, .acquire, .monotonic) != null) {
+            _ = schedYield();
+        }
     }
 
     unsafe fn unlockRanges(sl: *raw Slot) void {
         @atomicStore(u32, &sl.range_lock, 0, .release);
     }
 
-    unsafe fn findRangeCell(sl: *raw Slot, sp: usize, i: usize, count: usize) ?*raw ?*raw TaskHeader {
-        if (i >= count) return null;
-        const base = @atomicLoad(usize, &sl.range_bases[i], .acquire);
-        if (base != 0 and sp >= base and sp < base + slots_per_range * thread_span) {
-            if (sl.range_blocks[i]) |rb| {
-                const idx = (sp - base) / thread_span;
-                if (rb.active_cell[idx]) |cell| return cell;
-            }
-        }
-        tail return findRangeCell(sl, sp, i + 1, count);
-    }
-
     /// The cell that records the running task of the calling OS thread (even when running on a child fiber stack).
     unsafe fn currentCell(sl: *raw Slot) *raw ?*raw TaskHeader {
         const sp = stackPointer();
         const count = @atomicLoad(usize, &sl.num_ranges, .acquire);
-        if (findRangeCell(sl, sp, 0, count)) |cell| return cell;
+        for (0..count) |i| {
+            const base = @atomicLoad(usize, &sl.range_bases[i], .acquire);
+            if (base != 0 and sp >= base and sp < base + slots_per_range * thread_span) {
+                if (sl.range_blocks[i]) |rb| {
+                    const idx = (sp - base) / thread_span;
+                    if (rb.active_cell[idx]) |cell| return cell;
+                }
+            }
+        }
         return &sl.main_current;
     }
 
@@ -2111,14 +2080,15 @@ pub const Scope = struct(.unsafe_init) {
 
     // ---- suspension and cancellation points ------------------------------------------------------------
 
-    unsafe fn stepCoopChain(node: ?*raw Scope) void {
-        const sc = node orelse return;
-        const prev = sc.prev_coop;
-        if (!sc.in_driver and anyUnfinished(sc.head)) {
-            if (scopeCanceled(sc)) skipPending(sc.head);
-            resumeRound(sc, sc.head);
+    unsafe fn stepCoopChain(first: ?*raw Scope) void {
+        var cur = first;
+        while (cur) |sc| {
+            cur = sc.prev_coop;
+            if (!sc.in_driver and anyUnfinished(sc.head)) {
+                if (scopeCanceled(sc)) skipPending(sc.head);
+                resumeRound(sc, sc.head);
+            }
         }
-        tail return stepCoopChain(prev);
     }
 
     fn suspendCurrent() void {
@@ -2169,14 +2139,21 @@ pub const Scope = struct(.unsafe_init) {
 
     // ---- pooled guard-page stack slots (`RangeBlock`) --------------------------------------------------
 
-    unsafe fn claimSlotInRange(rb: *raw RangeBlock, word: usize) ?usize {
-        if (word >= 4) return null;
-        const cur = @atomicLoad(u64, &rb.used[word], .acquire);
-        if (cur == ~@as(u64, 0)) tail return claimSlotInRange(rb, word + 1);
-        const bit: u6 = @intCast(@ctz(~cur));
-        const mask = @as(u64, 1) << bit;
-        if (@cmpxchgStrong(u64, &rb.used[word], cur, cur | mask, .acq_rel, .acquire) == null) return word * 64 + bit;
-        tail return claimSlotInRange(rb, word);
+    unsafe fn claimSlotInRange(rb: *raw RangeBlock) ?usize {
+        var word: usize = 0;
+        while (word < 4) {
+            const cur = @atomicLoad(u64, &rb.used[word], .acquire);
+            if (cur == ~@as(u64, 0)) {
+                word += 1;
+                continue;
+            }
+            const bit: u6 = @intCast(@ctz(~cur));
+            const mask = @as(u64, 1) << bit;
+            if (@cmpxchgStrong(u64, &rb.used[word], cur, cur | mask, .acq_rel, .acquire) == null) {
+                return word * 64 + bit;
+            }
+        }
+        return null;
     }
 
     unsafe fn freeSlotInRange(rb: *raw RangeBlock, index: usize) void {
@@ -2185,19 +2162,20 @@ pub const Scope = struct(.unsafe_init) {
         _ = @atomicRmw(u64, &rb.used[index / 64], .And, ~mask, .release);
     }
 
-    unsafe fn tryClaimExistingRanges(sl: *raw Slot, i: usize, count: usize) ?u32 {
-        if (i >= count) return null;
-        if (sl.range_blocks[i]) |rb| {
-            if (claimSlotInRange(rb, 0)) |slot_idx| {
-                const stack_low = rb.base + slot_idx * thread_span;
-                if (fiber.mprotectPage(stack_low + page, thread_span - page, 3) != 0) {
-                    freeSlotInRange(rb, slot_idx);
-                    return null;
+    unsafe fn tryClaimExistingRanges(sl: *raw Slot, count: usize) ?u32 {
+        for (0..count) |i| {
+            if (sl.range_blocks[i]) |rb| {
+                if (claimSlotInRange(rb)) |slot_idx| {
+                    const stack_low = rb.base + slot_idx * thread_span;
+                    if (fiber.mprotectPage(stack_low + page, thread_span - page, 3) != 0) {
+                        freeSlotInRange(rb, slot_idx);
+                        return null;
+                    }
+                    return @intCast(i * slots_per_range + slot_idx);
                 }
-                return @intCast(i * slots_per_range + slot_idx);
             }
         }
-        tail return tryClaimExistingRanges(sl, i + 1, count);
+        return null;
     }
 
     unsafe fn addRangeBlock(sl: *raw Slot) bool {
@@ -2236,10 +2214,10 @@ pub const Scope = struct(.unsafe_init) {
 
     unsafe fn allocStackSlot(sl: *raw Slot) ?u32 {
         const count = @atomicLoad(usize, &sl.num_ranges, .acquire);
-        if (tryClaimExistingRanges(sl, 0, count)) |s| return s;
+        if (tryClaimExistingRanges(sl, count)) |s| return s;
         if (!addRangeBlock(sl)) return null;
         const new_count = @atomicLoad(usize, &sl.num_ranges, .acquire);
-        return tryClaimExistingRanges(sl, 0, new_count);
+        return tryClaimExistingRanges(sl, new_count);
     }
 
     unsafe fn stackLowForSlot(sl: *raw Slot, global_slot: u32) usize {
@@ -2345,83 +2323,89 @@ pub const Scope = struct(.unsafe_init) {
     /// scopes meanwhile), a fiber task is run until it has finished, and whenever it is suspended the other
     /// unfinished tasks in `self` and enclosing cooperative scopes get a turn.
     unsafe fn joinLoop(self: *raw Scope, target: *raw TaskHeader) void {
-        reapDetached(self, slot());
-        if (target.is_thread) {
-            waitThread(self, target);
-            return;
+        while (true) {
+            reapDetached(self, slot());
+            if (target.is_thread) {
+                waitThread(self, target);
+                return;
+            }
+            if (target.state < 2) resumeTask(self, target);
+            if (target.state >= 2) return;
+            var cur = self.head;
+            while (cur) |task| {
+                cur = task.next;
+                if (task != target and !task.is_thread and task.state < 2) resumeTask(self, task);
+            }
+            if (target.state >= 2) return;
+            const prev_in_driver = self.in_driver;
+            self.in_driver = true;
+            stepCoopChain(coopScopeSlot().*);
+            self.in_driver = prev_in_driver;
+            if (target.state >= 2) return;
+            // Waiting inside a task must not hold up that task's own scope: let it run other tasks meanwhile.
+            suspendToOwner();
         }
-        if (target.state < 2) resumeTask(self, target);
-        if (target.state >= 2) return;
-        resumeOthers(self, self.head, target);
-        if (target.state >= 2) return;
-        const prev_in_driver = self.in_driver;
-        self.in_driver = true;
-        stepCoopChain(coopScopeSlot().*);
-        self.in_driver = prev_in_driver;
-        if (target.state >= 2) return;
-        // Waiting inside a task must not hold up that task's own scope: let it run other tasks meanwhile.
-        suspendToOwner();
-        tail return joinLoop(self, target);
     }
 
-    unsafe fn resumeOthers(self: *raw Scope, node: ?*raw TaskHeader, target: *raw TaskHeader) void {
-        const task = node orelse return;
-        const next = task.next;
-        if (task != target and !task.is_thread and task.state < 2) resumeTask(self, task);
-        tail return resumeOthers(self, next, target);
-    }
-
-    unsafe fn skipPending(node: ?*raw TaskHeader) void {
-        const task = node orelse return;
-        if (!task.is_thread and task.state == 0 and task.detached and task.skippable) task.state = 3;
-        tail return skipPending(task.next);
+    unsafe fn skipPending(first: ?*raw TaskHeader) void {
+        var cur = first;
+        while (cur) |task| : (cur = task.next) {
+            if (!task.is_thread and task.state == 0 and task.detached and task.skippable) task.state = 3;
+        }
     }
 
     unsafe fn runRounds(self: *raw Scope) void {
-        if (scopeCanceled(self)) skipPending(self.head);
-        reapDetached(self, slot());
-        if (!anyUnfinished(self.head)) return;
-        resumeRound(self, self.head);
-        reapDetached(self, slot());
-        if (!anyUnfinished(self.head)) return;
-        const prev_in_driver = self.in_driver;
-        self.in_driver = true;
-        stepCoopChain(coopScopeSlot().*);
-        self.in_driver = prev_in_driver;
-        if (!anyUnfinished(self.head)) return;
-        if (self.parallel) _ = schedYield();
-        suspendToOwner();
-        tail return runRounds(self);
-    }
-
-    unsafe fn anyUnfinished(node: ?*raw TaskHeader) bool {
-        const task = node orelse return false;
-        if (!task.is_thread and task.state < 2) return true;
-        tail return anyUnfinished(task.next);
-    }
-
-    unsafe fn anyUnfinishedExcept(node: ?*raw TaskHeader, skip: ?*raw TaskHeader) bool {
-        const task = node orelse return false;
-        if (task != skip and !task.is_thread and task.state < 2) return true;
-        tail return anyUnfinishedExcept(task.next, skip);
-    }
-
-    unsafe fn anyCoopChainUnfinished(node: ?*raw Scope, skip: ?*raw TaskHeader) bool {
-        const sc = node orelse return false;
-        if (anyUnfinishedExcept(sc.head, skip)) return true;
-        tail return anyCoopChainUnfinished(sc.prev_coop, skip);
-    }
-
-    unsafe fn hasOuterFiberCoopWork(sl: *raw Slot, fiber_task: *raw TaskHeader) bool {
-        const owner = fiber_task.owner;
-        if (anyUnfinishedExcept(owner.head, fiber_task)) return true;
-        if (anyCoopChainUnfinished(owner.prev_coop, fiber_task)) return true;
-        if (owner.enclosing) |enc| {
-            if (anyCoopChainUnfinished(enc.active_coop_scope, fiber_task)) return true;
-            if (enc.is_thread) return false;
-            tail return hasOuterFiberCoopWork(sl, enc);
+        while (true) {
+            if (scopeCanceled(self)) skipPending(self.head);
+            reapDetached(self, slot());
+            if (!anyUnfinished(self.head)) return;
+            resumeRound(self, self.head);
+            reapDetached(self, slot());
+            if (!anyUnfinished(self.head)) return;
+            const prev_in_driver = self.in_driver;
+            self.in_driver = true;
+            stepCoopChain(coopScopeSlot().*);
+            self.in_driver = prev_in_driver;
+            if (!anyUnfinished(self.head)) return;
+            if (self.parallel) _ = schedYield();
+            suspendToOwner();
         }
-        return anyCoopChainUnfinished(sl.main_coop_scope, fiber_task);
+    }
+
+    unsafe fn anyUnfinished(first: ?*raw TaskHeader) bool {
+        return anyUnfinishedExcept(first, null);
+    }
+
+    unsafe fn anyUnfinishedExcept(first: ?*raw TaskHeader, skip: ?*raw TaskHeader) bool {
+        var cur = first;
+        while (cur) |task| : (cur = task.next) {
+            if (task != skip and !task.is_thread and task.state < 2) return true;
+        }
+        return false;
+    }
+
+    unsafe fn anyCoopChainUnfinished(first: ?*raw Scope, skip: ?*raw TaskHeader) bool {
+        var cur = first;
+        while (cur) |sc| : (cur = sc.prev_coop) {
+            if (anyUnfinishedExcept(sc.head, skip)) return true;
+        }
+        return false;
+    }
+
+    unsafe fn hasOuterFiberCoopWork(sl: *raw Slot, start_fiber: *raw TaskHeader) bool {
+        var fiber_task = start_fiber;
+        while (true) {
+            const owner = fiber_task.owner;
+            if (anyUnfinishedExcept(owner.head, fiber_task)) return true;
+            if (anyCoopChainUnfinished(owner.prev_coop, fiber_task)) return true;
+            if (owner.enclosing) |enc| {
+                if (anyCoopChainUnfinished(enc.active_coop_scope, fiber_task)) return true;
+                if (enc.is_thread) return false;
+                fiber_task = enc;
+                continue;
+            }
+            return anyCoopChainUnfinished(sl.main_coop_scope, fiber_task);
+        }
     }
 
     unsafe fn hasRunnableCoopWork(sl: *raw Slot, cur_scope: *raw Scope) bool {
@@ -2435,27 +2419,22 @@ pub const Scope = struct(.unsafe_init) {
         return anyCoopChainUnfinished(sl.main_coop_scope, null);
     }
 
-    unsafe fn resumeRound(self: *raw Scope, node: ?*raw TaskHeader) void {
-        const task = node orelse return;
-        const next = task.next;
-        if (!task.is_thread and task.state < 2) resumeTask(self, task);
-        tail return resumeRound(self, next);
+    unsafe fn resumeRound(self: *raw Scope, first: ?*raw TaskHeader) void {
+        var cur = first;
+        while (cur) |task| {
+            cur = task.next;
+            if (!task.is_thread and task.state < 2) resumeTask(self, task);
+        }
     }
 
     // ---- thread tasks ----------------------------------------------------------------------------------
-
-    unsafe fn zeroWords(ptr: [*]raw usize, idx: usize, count: usize) void {
-        if (idx >= count) return;
-        ptr[idx] = 0;
-        tail return zeroWords(ptr, idx + 1, count);
-    }
 
     /// Initializes a clean, isolated per-thread TLS/TCB area in the top `tls_reserve` bytes of `stack_high`
     /// so `CLONE_SETTLS` never aliases the parent thread's TLS on freestanding builds.
     unsafe fn prepareThreadTls(stack_high: usize) struct { sp_top: usize, tls_ptr: usize } {
         const tls_low = (stack_high - tls_reserve) & ~@as(usize, 63);
         const words: [*]raw usize = @ptrFromInt(tls_low);
-        zeroWords(words, 0, tls_reserve / @sizeOf(usize));
+        for (0..tls_reserve / @sizeOf(usize)) |i| words[i] = 0;
         if (builtin.cpu.arch == .x86_64) {
             // x86_64 Variant II: `%fs:0` self-pointer sits at `tls_low + 256`, leaving 256 zeroed bytes below
             // for negative TLS offsets and 256 zeroed bytes at/above for TCB fields (stack_guard, dtv, etc.).
@@ -2486,8 +2465,8 @@ pub const Scope = struct(.unsafe_init) {
         task.state = 1;
 
         if (builtin.link_libc) {
-            const attr_cell: LibcPthread.Attr = .{ .words = @splat(0) };
-            const attr_ptr: *raw LibcPthread.Attr = @ptrCast(@constCast(&attr_cell));
+            var attr_cell: LibcPthread.Attr = .{ .words = @splat(0) };
+            const attr_ptr: *raw LibcPthread.Attr = @ptrCast(&attr_cell);
             if (LibcPthread.pthread_attr_init(attr_ptr) != 0) {
                 releaseStackSlot(sl, global_slot);
                 task.is_thread = false;
@@ -2554,24 +2533,25 @@ pub const Scope = struct(.unsafe_init) {
     }
 
     unsafe fn waitThreadState(self: *raw Scope, task: *raw TaskHeader) void {
-        const cur = @atomicLoad(u32, &task.state, .acquire);
-        if (cur >= 2) return;
         const sl = slot();
-        if (hasRunnableCoopWork(sl, self)) {
-            if (anyUnfinished(self.head)) {
-                if (scopeCanceled(self)) skipPending(self.head);
-                resumeRound(self, self.head);
+        while (true) {
+            const cur = @atomicLoad(u32, &task.state, .acquire);
+            if (cur >= 2) return;
+            if (hasRunnableCoopWork(sl, self)) {
+                if (anyUnfinished(self.head)) {
+                    if (scopeCanceled(self)) skipPending(self.head);
+                    resumeRound(self, self.head);
+                }
+                const prev_in_driver = self.in_driver;
+                self.in_driver = true;
+                stepCoopChain(coopScopeSlot().*);
+                self.in_driver = prev_in_driver;
+                _ = schedYield();
+                suspendToOwner();
+                continue;
             }
-            const prev_in_driver = self.in_driver;
-            self.in_driver = true;
-            stepCoopChain(coopScopeSlot().*);
-            self.in_driver = prev_in_driver;
-            _ = schedYield();
-            suspendToOwner();
-            tail return waitThreadState(self, task);
+            _ = futex(&task.state, 0, cur);
         }
-        _ = futex(&task.state, 0, cur);
-        tail return waitThreadState(self, task);
     }
 
     unsafe fn waitThread(self: *raw Scope, task: *raw TaskHeader) void {
@@ -2582,7 +2562,11 @@ pub const Scope = struct(.unsafe_init) {
                 task.pthread_id = 0;
             }
         } else {
-            waitWord(&task.tid_word, 0, false); // and the thread itself is gone (its stack may be reused)
+            while (true) {
+                const cur = @atomicLoad(u32, &task.tid_word, .acquire);
+                if (cur == 0) break;
+                _ = futex(&task.tid_word, 0, cur);
+            }
         }
         if (task.stack_slot != no_slot) {
             releaseStackSlot(slot(), task.stack_slot);
@@ -2590,19 +2574,12 @@ pub const Scope = struct(.unsafe_init) {
         }
     }
 
-    /// Blocks until `*word == want`.
-    unsafe fn waitWord(word: *raw u32, want: u32, _unused: bool) void {
-        const cur = @atomicLoad(u32, word, .acquire);
-        if (cur == want) return;
-        _ = futex(word, 0, cur);
-        tail return waitWord(word, want, _unused);
-    }
-
-    unsafe fn waitAllThreads(self: *raw Scope, node: ?*raw TaskHeader) void {
-        const task = node orelse return;
-        const next = task.next;
-        if (task.is_thread) waitThread(self, task);
-        tail return waitAllThreads(self, next);
+    unsafe fn waitAllThreads(self: *raw Scope, first: ?*raw TaskHeader) void {
+        var cur = first;
+        while (cur) |task| {
+            cur = task.next;
+            if (task.is_thread) waitThread(self, task);
+        }
     }
 
     // ---- releasing -------------------------------------------------------------------------------------
@@ -2632,43 +2609,38 @@ pub const Scope = struct(.unsafe_init) {
         return true;
     }
 
-    unsafe fn reapFinishedStacks(node: ?*raw TaskHeader, sl: *raw Slot) void {
-        const task = node orelse return;
-        _ = tryReapTaskDone(sl, task);
-        tail return reapFinishedStacks(task.next, sl);
+    unsafe fn reapFinishedStacks(first: ?*raw TaskHeader, sl: *raw Slot) void {
+        var cur = first;
+        while (cur) |task| : (cur = task.next) {
+            _ = tryReapTaskDone(sl, task);
+        }
     }
 
     unsafe fn reapHead(self: *raw Scope, sl: *raw Slot) void {
         if (self.in_driver) return;
-        const head = self.head orelse return;
-        if (!head.detached) return;
-        if (!tryReapTaskDone(sl, head)) return;
-        self.head = head.next;
-        if (self.head == null) self.last = null;
-        release(head);
-        tail return reapHead(self, sl);
+        while (self.head) |head| {
+            if (!head.detached or !tryReapTaskDone(sl, head)) return;
+            self.head = head.next;
+            if (self.head == null) self.last = null;
+            release(head);
+        }
     }
 
     unsafe fn reapDetached(self: *raw Scope, sl: *raw Slot) void {
         if (self.in_driver) return;
-        reapDetachedFrom(self, sl, null, self.head);
-    }
-
-    unsafe fn reapDetachedFrom(self: *raw Scope, sl: *raw Slot, prev: ?*raw TaskHeader, cur: ?*raw TaskHeader) void {
-        const node = cur orelse return;
-        const next = node.next;
-        const done = tryReapTaskDone(sl, node);
-        if (done and node.detached) {
-            if (prev) |p| {
-                p.next = next;
+        var prev: ?*raw TaskHeader = null;
+        var cur = self.head;
+        while (cur) |node| {
+            const next = node.next;
+            if (tryReapTaskDone(sl, node) and node.detached) {
+                if (prev) |p| p.next = next else self.head = next;
+                if (self.last == node) self.last = prev;
+                release(node);
             } else {
-                self.head = next;
+                prev = node;
             }
-            if (self.last == node) self.last = prev;
-            release(node);
-            tail return reapDetachedFrom(self, sl, prev, next);
+            cur = next;
         }
-        tail return reapDetachedFrom(self, sl, node, next);
     }
 
     unsafe fn onTaskDetached(task: *raw TaskHeader) void {
@@ -2686,29 +2658,25 @@ pub const Scope = struct(.unsafe_init) {
     }
 
     unsafe fn releaseAll(self: *raw Scope) void {
-        const task = self.head orelse return;
-        self.head = task.next;
-        if (self.head == null) self.last = null;
-        release(task);
-        tail return releaseAll(self);
+        while (self.head) |task| {
+            self.head = task.next;
+            if (self.head == null) self.last = null;
+            release(task);
+        }
     }
 
     unsafe fn unlink(self: *raw Scope, target: *raw TaskHeader) void {
-        unlinkFrom(self, null, self.head, target);
-    }
-
-    unsafe fn unlinkFrom(self: *raw Scope, prev: ?*raw TaskHeader, cur: ?*raw TaskHeader, target: *raw TaskHeader) void {
-        const node = cur orelse return;
-        if (node == target) {
-            if (prev) |p| {
-                p.next = node.next;
-            } else {
-                self.head = node.next;
+        var prev: ?*raw TaskHeader = null;
+        var cur = self.head;
+        while (cur) |node| {
+            if (node == target) {
+                if (prev) |p| p.next = node.next else self.head = node.next;
+                if (self.last == node) self.last = prev;
+                return;
             }
-            if (self.last == node) self.last = prev;
-            return;
+            prev = node;
+            cur = node.next;
         }
-        tail return unlinkFrom(self, node, node.next, target);
     }
 
     unsafe fn release(task: *raw TaskHeader) void {

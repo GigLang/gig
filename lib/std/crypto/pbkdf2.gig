@@ -51,13 +51,16 @@ pub fn pbkdf2(comptime dk_len: usize, password: []u8, salt: []u8, rounds: u32, c
     if (rounds < 1) return error.WeakParameters;
     if (dk_len / Prf.mac_length >= std.math.maxInt(u32)) return error.OutputTooLong;
     if (dk_len == 0) return .{};
-    const cell: struct { items: [dk_len]u8 } = .{ .items = @splat(@as(u8, @truncate(rounds))) };
-    return unsafe blk: {
-        const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-        fillBlocks(Prf, p, dk_len, password, salt, rounds, 0);
-        const whole: *raw [dk_len]u8 = @ptrCast(p);
-        break :blk whole.*;
-    };
+    const h_len = Prf.mac_length;
+    var dk: [dk_len]u8 = @splat(0);
+    var block: u32 = 0;
+    while (@as(usize, block) * h_len < dk_len) : (block += 1) {
+        const offset = @as(usize, block) * h_len;
+        const t = blockF(Prf, password, salt, rounds, block + 1);
+        const take = @min(dk_len - offset, h_len);
+        for (0..take) |j| dk[offset + j] = t[j];
+    }
+    return dk;
 }
 
 /// The same as `pbkdf2`, for a key whose length is only known at run time. The key is allocated with
@@ -72,23 +75,18 @@ pub fn pbkdf2Alloc(
 ) (WeakParametersError || OutputTooLongError || std.mem.Allocator.Error)!unique std.mem.OwnedSlice(u8) {
     if (rounds < 1) return error.WeakParameters;
     if (dk_len / Prf.mac_length >= std.math.maxInt(u32)) return error.OutputTooLong;
+    const h_len = Prf.mac_length;
     const dk = try allocator.alloc(u8, dk_len, 0);
     unsafe {
-        fillBlocks(Prf, dk.ptr, dk_len, password, salt, rounds, 0);
+        var block: u32 = 0;
+        while (@as(usize, block) * h_len < dk_len) : (block += 1) {
+            const offset = @as(usize, block) * h_len;
+            const t = blockF(Prf, password, salt, rounds, block + 1);
+            const take = @min(dk_len - offset, h_len);
+            for (0..take) |j| dk.ptr[offset + j] = t[j];
+        }
     }
     return move dk;
-}
-
-// Writes the blocks `block`, `block + 1`, ... of the derived key to `dk[block * h_len ..][0..dk_len]`.
-unsafe fn fillBlocks(comptime Prf: type, dk: [*]raw u8, dk_len: usize, password: []u8, salt: []u8, rounds: u32, block: u32) void {
-    const h_len = Prf.mac_length;
-    const offset = @as(usize, block) * h_len;
-    if (offset >= dk_len) return;
-    const t = blockF(Prf, password, salt, rounds, block + 1);
-    const left = dk_len - offset;
-    const src: [*]raw const u8 = @ptrCast(&t);
-    internal.copyBytes(dk + offset, src, if (left < h_len) left else h_len, 0);
-    tail return fillBlocks(Prf, dk, dk_len, password, salt, rounds, block + 1);
 }
 
 // F (P, S, c, i) = U_1 \xor U_2 \xor ... \xor U_c
@@ -100,28 +98,15 @@ unsafe fn fillBlocks(comptime Prf: type, dk: [*]raw u8, dk_len: usize, password:
 //
 // Here, INT (i) is a four-octet encoding of the integer i, most significant octet first.
 fn blockF(comptime Prf: type, password: []u8, salt: []u8, rounds: u32, index: u32) [Prf.mac_length]u8 {
-    const block_index = [4]u8{ @truncate(index >> 24), @truncate(index >> 16), @truncate(index >> 8), @truncate(index) };
-    const u1_block = Prf.init(password).update(salt).update(&block_index).final();
-    return iterate(Prf, password, rounds, 1, u1_block, u1_block);
-}
-
-fn iterate(comptime Prf: type, password: []u8, rounds: u32, i: u32, prev: [Prf.mac_length]u8, acc: [Prf.mac_length]u8) [Prf.mac_length]u8 {
-    if (i >= rounds) return acc;
-    const next = Prf.create(&prev, password);
-    tail return iterate(Prf, password, rounds, i + 1, next, xorArrays(Prf.mac_length, acc, next));
-}
-
-fn XorCtx(comptime N: usize) type {
-    return struct { a: [N]u8, b: [N]u8 };
-}
-
-fn xorArrays(comptime N: usize, a: [N]u8, b: [N]u8) [N]u8 {
-    const ctx: XorCtx(N) = .{ .a = a, .b = b };
-    return std.mem.arrayGenerateCtx(u8, N, ctx, struct {
-        fn f(c: XorCtx(N), i: usize) u8 {
-            return c.a[i] ^ c.b[i];
-        }
-    }.f);
+    const block_index = internal.wordsToBytes(u32, 1, 4, .big, .{index});
+    var prev = Prf.init(password).update(salt).update(&block_index).final();
+    var acc = prev;
+    var i: u32 = 1;
+    while (i < rounds) : (i += 1) {
+        prev = Prf.create(&prev, password);
+        for (prev, 0..) |b, j| acc[j] ^= b;
+    }
+    return acc;
 }
 
 const HmacSha1 = hmac.HmacSha1;

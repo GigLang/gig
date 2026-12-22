@@ -14,7 +14,6 @@
 const std = @import("std.gig");
 const math = std.math;
 const testing = std.testing;
-const textbuf = @import("textbuf.gig");
 
 pub const string_literal = @import("parse/string_literal.gig");
 pub const parseCharLiteral = string_literal.parseCharLiteral;
@@ -77,7 +76,7 @@ pub fn parseIntWithGenericCharacter(
 const Sign = enum { pos, neg };
 
 /// The base to parse `buf` in, and where its digits start: `base`, unless that is zero and `buf` has a prefix.
-fn detectBase(comptime Character: type, buf: []Character, base: u8) struct { u8, usize } {
+fn detectBase(comptime Character: type, buf: []Character, base: u8) (u8, usize) {
     if (base != 0) return .{ base, 0 };
     // Treat is as a decimal number by default, detect the base by looking at buf prefix.
     if (buf.len > 2 and buf[0] == '0') {
@@ -102,9 +101,8 @@ fn parseIntWithSign(
 ) ParseIntError!Result {
     if (buf.len == 0) return error.InvalidCharacter;
 
-    const detected = detectBase(Character, buf, base);
-    const buf_base = detected[0];
-    const buf_start = buf[detected[1]..];
+    const buf_base, const start_idx = detectBase(Character, buf, base);
+    const buf_start = buf[start_idx..];
 
     // accumulate into Accumulate which is always 8 bits or larger.  this prevents
     // `buf_base` from overflowing Result.
@@ -113,44 +111,31 @@ fn parseIntWithSign(
 
     if (buf_start[0] == '_' or buf_start[buf_start.len - 1] == '_') return error.InvalidCharacter;
 
-    const accumulate = try parseDigitsFrom(Accumulate, Character, buf_start, 0, buf_base, sign, 0);
+    var accumulate: Accumulate = 0;
+    for (buf_start) |c| {
+        if (c == '_') continue;
+        const digit = try charToDigit(castInt(u8, c) orelse return error.InvalidCharacter, buf_base);
+        if (accumulate != 0) {
+            const scaled = try math.mul(Accumulate, accumulate, castInt(Accumulate, buf_base) orelse return error.Overflow);
+            const digit_value = castInt(Accumulate, digit) orelse return error.Overflow;
+            accumulate = try switch (sign) {
+                .pos => math.add(Accumulate, scaled, digit_value),
+                .neg => math.sub(Accumulate, scaled, digit_value),
+            };
+        } else if (sign == .neg) {
+            // The first digit of a negative number.
+            // Consider parsing "-4" as an i3.
+            // This should work, but positive 4 overflows i3, so we can't cast the digit to T and subtract.
+            accumulate = castInt(Accumulate, -@as(i8, @intCast(digit))) orelse return error.Overflow;
+        } else {
+            accumulate = castInt(Accumulate, digit) orelse return error.Overflow;
+        }
+    }
 
     return if (Result == Accumulate)
         accumulate
     else
         castInt(Result, accumulate) orelse return error.Overflow;
-}
-
-fn parseDigitsFrom(
-    comptime Accumulate: type,
-    comptime Character: type,
-    buf: []Character,
-    i: usize,
-    base: u8,
-    comptime sign: Sign,
-    accumulate: Accumulate,
-) ParseIntError!Accumulate {
-    if (i >= buf.len) return accumulate;
-    const c = buf[i];
-    if (c == '_') tail return parseDigitsFrom(Accumulate, Character, buf, i + 1, base, sign, accumulate);
-    const digit = try charToDigit(castInt(u8, c) orelse return error.InvalidCharacter, base);
-    if (accumulate != 0) {
-        const scaled = try math.mul(Accumulate, accumulate, castInt(Accumulate, base) orelse return error.Overflow);
-        const digit_value = castInt(Accumulate, digit) orelse return error.Overflow;
-        const next = try switch (sign) {
-            .pos => math.add(Accumulate, scaled, digit_value),
-            .neg => math.sub(Accumulate, scaled, digit_value),
-        };
-        tail return parseDigitsFrom(Accumulate, Character, buf, i + 1, base, sign, next);
-    } else if (sign == .neg) {
-        // The first digit of a negative number.
-        // Consider parsing "-4" as an i3.
-        // This should work, but positive 4 overflows i3, so we can't cast the digit to T and subtract.
-        const first = castInt(Accumulate, -@as(i8, @intCast(digit))) orelse return error.Overflow;
-        tail return parseDigitsFrom(Accumulate, Character, buf, i + 1, base, sign, first);
-    }
-    const first = castInt(Accumulate, digit) orelse return error.Overflow;
-    tail return parseDigitsFrom(Accumulate, Character, buf, i + 1, base, sign, first);
 }
 
 /// Parses the string `buf` as unsigned representation in the specified base
@@ -170,9 +155,7 @@ pub fn parseUnsigned(comptime T: type, buf: []u8, base: u8) ParseIntError!T {
 
 /// `base` to the power `exponent`, or `error.Overflow`.
 fn powUsize(base: usize, exponent: usize) error{Overflow}!usize {
-    if (exponent == 0) return 1;
-    const rest = try powUsize(base, exponent - 1);
-    return math.mul(usize, rest, base);
+    return for (acc: usize = 1; 0..exponent) |_| try math.mul(usize, acc, base);
 }
 
 /// Parses a number like '2G', '2Gi', or '2GiB'.
@@ -229,45 +212,35 @@ pub fn digitToChar(digit: u8, upper: bool) u8 {
     };
 }
 
-fn hexCharAt(context: anytype, i: usize) u8 {
-    const b = context.input[i / 2];
-    return digitToChar(if (i % 2 == 0) b >> 4 else b & 15, context.upper);
-}
-
 /// Encodes a sequence of bytes as hexadecimal digits.
 /// Returns an array containing the encoded bytes. `input` is an array of bytes (or a pointer to one).
 /// Zig: `bytesToHex(input, case: Case)`; the case is a `bool` here.
 pub fn bytesToHex(input: anytype, upper: bool) [input.len * 2]u8 {
     if (input.len == 0) return .{};
     comptime std.debug.assert(@TypeOf(input[0]) == u8); // elements to encode must be unsigned bytes
-    return textbuf.tableGenerate(u8, 0, input.len * 2, .{ .input = input, .upper = upper }, hexCharAt);
-}
-
-fn hexByteAt(input: []u8, i: usize) u8 {
-    if (i * 2 + 1 >= input.len) return 0;
-    const hi = charToDigit(input[i * 2], 16) catch unreachable;
-    const lo = charToDigit(input[i * 2 + 1], 16) catch unreachable;
-    return (hi << 4) | lo;
-}
-
-fn checkHexDigits(input: []u8, i: usize) error{InvalidCharacter}!void {
-    if (i >= input.len) return;
-    _ = try charToDigit(input[i], 16);
-    tail return checkHexDigits(input, i + 1);
+    return for (0..input.len * 2) |i| blk: {
+        const b = input[i / 2];
+        break :blk digitToChar(if (i % 2 == 0) b >> 4 else b & 15, upper);
+    };
 }
 
 /// Decodes the sequence of bytes represented by the specified string of
 /// hexadecimal characters.
 /// Returns an array of capacity `N` with the decoded bytes and their number (the rest of the array is zero).
 /// Zig: `hexToBytes(out, input)` fills `out` and returns the slice of it that is used.
-pub fn hexToBytes(comptime N: usize, input: []u8) error{ InvalidLength, InvalidCharacter, NoSpaceLeft }!struct { [N]u8, usize } {
+pub fn hexToBytes(comptime N: usize, input: []u8) error{ InvalidLength, InvalidCharacter, NoSpaceLeft }!([N]u8, usize) {
     // Expect 0 or n pairs of hexadecimal digits.
-    if (input.len & 1 != 0)
-        return error.InvalidLength;
-    if (N * 2 < input.len)
-        return error.NoSpaceLeft;
-    try checkHexDigits(input, 0);
-    return .{ textbuf.tableGenerate(u8, 0, N, input, &hexByteAt), input.len / 2 };
+    if (input.len & 1 != 0) return error.InvalidLength;
+    if (N * 2 < input.len) return error.NoSpaceLeft;
+    if (N == 0) return .{ .{}, 0 };
+    var out: [N]u8 = @splat(0);
+    const byte_len = input.len / 2;
+    for (0..byte_len) |i| {
+        const hi = try charToDigit(input[i * 2], 16);
+        const lo = try charToDigit(input[i * 2 + 1], 16);
+        out[i] = (hi << 4) | lo;
+    }
+    return .{ out, byte_len };
 }
 
 fn expectInt(comptime T: type, expected: anytype, actual: ParseIntError!T) !void {
@@ -430,8 +403,8 @@ test bytesToHex {
     const input = "input slice";
     const encoded = bytesToHex(input, false);
     try testing.expectEqualStrings("696e70757420736c696365", &encoded);
-    const decoded = try hexToBytes(input.len, &encoded);
-    try testing.expectEqualSlices(u8, input, decoded[0][0..decoded[1]]);
+    const dec_buf, const dec_len = try hexToBytes(input.len, &encoded);
+    try testing.expectEqualSlices(u8, input, dec_buf[0..dec_len]);
     const upper = bytesToHex([4]u8{ 0xde, 0xad, 0xbe, 0xef }, true);
     try testing.expectEqualStrings("DEADBEEF", &upper);
     const none = bytesToHex([0]u8{}, true);
@@ -441,12 +414,12 @@ test bytesToHex {
 }
 
 fn expectHexBytes(expected: []u8, comptime n: usize, input: []u8) !void {
-    const result = try hexToBytes(n, input);
-    try testing.expectEqualSlices(u8, expected, result[0][0..result[1]]);
+    const buf, const len = try hexToBytes(n, input);
+    try testing.expectEqualSlices(u8, expected, buf[0..len]);
 }
 
 test hexToBytes {
-    const repeated: []u8 = "9090909090909090909090909090909090909090909090909090909090909090";
+    const repeated: []u8 = "90" ** 32;
     try expectHexBytes(&@as([32]u8, @splat(0x90)), 32, repeated);
     try expectHexBytes("\xAB\xCD", 32, "ABCD");
     try expectHexBytes("", 32, "");

@@ -6,7 +6,6 @@
 //! writing into a `result` slice; `classify` and `declassify` (Valgrind annotations) are not ported.
 
 const std = @import("../std.gig");
-const bits = @import("../hash/bits.gig");
 const assert = std.debug.assert;
 const Endian = std.lang.Endian;
 const Order = std.math.Order;
@@ -21,7 +20,7 @@ pub fn eql(comptime T: type, a: T, b: T) bool {
             if (@typeInfo(C) != .int) {
                 @compileError("Elements to be compared must be integers");
             }
-            return isZero(C, eqlAcc(C, &a, &b, 0, 0));
+            return isZero(C, for (acc: C = 0; a, b) |x, y| acc | (x ^ y));
         },
         .vector => |info| {
             const C = info.child;
@@ -34,11 +33,6 @@ pub fn eql(comptime T: type, a: T, b: T) bool {
             @compileError("Only arrays and vectors can be compared");
         },
     }
-}
-
-fn eqlAcc(comptime C: type, a: []C, b: []C, i: usize, acc: C) C {
-    if (i >= a.len) return acc;
-    tail return eqlAcc(C, a, b, i + 1, acc | (a[i] ^ b[i]));
 }
 
 // Whether `acc` is zero, without a branch: `(acc - 1) >> bits` is 1 exactly when `acc` is 0.
@@ -57,99 +51,69 @@ pub fn compare(comptime T: type, a: []T, b: []T, endian: Endian) Order {
         .int => |cinfo| if (cinfo.signedness != .unsigned) @compileError("Elements to be compared must be unsigned") else cinfo.bits,
         else => @compileError("Elements to be compared must be integers"),
     };
-    const r = if (endian == .little) compareLe(T, nbits, a, b, a.len, 0, 1) else compareBe(T, nbits, a, b, 0, 0, 1);
-    if (r[0] != 0) {
+    const gt, const eq = for (gt: T = 0, eq: T = 1; 0..a.len) |idx| blk: {
+        const i = if (endian == .little) a.len - 1 - idx else idx;
+        break :blk compareStep(T, nbits, a[i], b[i], gt, eq);
+    };
+    if (gt != 0) {
         return Order.gt;
-    } else if (r[1] != 0) {
+    } else if (eq != 0) {
         return Order.eq;
     }
     return Order.lt;
 }
 
 // One step of the comparison: the new (gt, eq) flags after looking at `x1` (from `a`) and `x2` (from `b`).
-fn compareStep(comptime T: type, comptime nbits: u16, x1: T, x2: T, gt: T, eq: T) struct { T, T } {
+fn compareStep(comptime T: type, comptime nbits: u16, x1: T, x2: T, gt: T, eq: T) (T, T) {
     const Cext = @Int(.unsigned, nbits + 1);
     const gt1 = gt | (@as(T, @truncate((@as(Cext, x2) -% @as(Cext, x1)) >> nbits)) & eq);
     const eq1 = eq & @as(T, @truncate((@as(Cext, (x2 ^ x1)) -% 1) >> nbits));
     return .{ gt1, eq1 };
 }
 
-// Little endian: the most significant element is the last one.
-fn compareLe(comptime T: type, comptime nbits: u16, a: []T, b: []T, i: usize, gt: T, eq: T) struct { T, T } {
-    if (i == 0) return .{ gt, eq };
-    const s = compareStep(T, nbits, a[i - 1], b[i - 1], gt, eq);
-    tail return compareLe(T, nbits, a, b, i - 1, s[0], s[1]);
-}
-
-// Big endian: the most significant element is the first one.
-fn compareBe(comptime T: type, comptime nbits: u16, a: []T, b: []T, i: usize, gt: T, eq: T) struct { T, T } {
-    if (i >= a.len) return .{ gt, eq };
-    const s = compareStep(T, nbits, a[i], b[i], gt, eq);
-    tail return compareBe(T, nbits, a, b, i + 1, s[0], s[1]);
-}
-
-fn Scratch(comptime T: type, comptime N: usize) type {
-    return struct { items: [N]T };
-}
-
 /// Add two integers serialized as arrays of the same size, in constant time.
 /// The result is the sum array and whether an overflow occurred.
-pub fn add(comptime T: type, comptime N: usize, a: [N]T, b: [N]T, endian: Endian) struct { [N]T, bool } {
+pub fn add(comptime T: type, comptime N: usize, a: [N]T, b: [N]T, endian: Endian) ([N]T, bool) {
     return carryChain(T, N, a, b, endian, false);
 }
 
 /// Subtract two integers serialized as arrays of the same size, in constant time.
 /// The result is the difference array and whether an underflow occurred.
-pub fn sub(comptime T: type, comptime N: usize, a: [N]T, b: [N]T, endian: Endian) struct { [N]T, bool } {
+pub fn sub(comptime T: type, comptime N: usize, a: [N]T, b: [N]T, endian: Endian) ([N]T, bool) {
     return carryChain(T, N, a, b, endian, true);
 }
 
-fn carryChain(comptime T: type, comptime N: usize, a: [N]T, b: [N]T, endian: Endian, comptime subtract: bool) struct { [N]T, bool } {
+fn carryChain(comptime T: type, comptime N: usize, a: [N]T, b: [N]T, endian: Endian, comptime subtract: bool) ([N]T, bool) {
     if (N == 0) return .{ a, false };
-    const cell: Scratch(T, N) = .{ .items = a };
-    return unsafe blk: {
-        const out: [*]raw T = @ptrCast(@constCast(&cell.items));
-        const carry = if (endian == .little) chainLe(T, subtract, out, &a, &b, 0, 0) else chainBe(T, subtract, out, &a, &b, N, 0);
-        const whole: *raw [N]T = @ptrCast(out);
-        break :blk .{ whole.*, carry != 0 };
-    };
-}
-
-unsafe fn chainStep(comptime T: type, comptime subtract: bool, out: [*]raw T, a: []T, b: []T, i: usize, carry: u1) u1 {
-    const ov1 = if (subtract) @subWithOverflow(a[i], b[i]) else @addWithOverflow(a[i], b[i]);
-    const ov2 = if (subtract) @subWithOverflow(ov1[0], carry) else @addWithOverflow(ov1[0], carry);
-    out[i] = ov2[0];
-    return ov1[1] | ov2[1];
-}
-
-unsafe fn chainLe(comptime T: type, comptime subtract: bool, out: [*]raw T, a: []T, b: []T, i: usize, carry: u1) u1 {
-    if (i >= a.len) return carry;
-    tail return chainLe(T, subtract, out, a, b, i + 1, chainStep(T, subtract, out, a, b, i, carry));
-}
-
-unsafe fn chainBe(comptime T: type, comptime subtract: bool, out: [*]raw T, a: []T, b: []T, i: usize, carry: u1) u1 {
-    if (i == 0) return carry;
-    tail return chainBe(T, subtract, out, a, b, i - 1, chainStep(T, subtract, out, a, b, i - 1, carry));
-}
-
-fn pattern(i: usize) u8 {
-    return @truncate(i *% 37 +% 11);
+    var out: [N]T = @splat(0);
+    var carry: u1 = 0;
+    for (0..N) |idx| {
+        const i = if (endian == .little) idx else N - 1 - idx;
+        const ov1 = if (subtract) @subWithOverflow(a[i], b[i]) else @addWithOverflow(a[i], b[i]);
+        const ov2 = if (subtract) @subWithOverflow(ov1[0], carry) else @addWithOverflow(ov1[0], carry);
+        out[i] = ov2[0];
+        carry = ov1[1] | ov2[1];
+    }
+    return .{ out, carry != 0 };
 }
 
 test eql {
     const expect = std.testing.expect;
-    const a = std.mem.arrayGenerate(u8, 100, &pattern);
-    const b = std.mem.arrayWith(u8, 100, a, 99, a[99] ^ 1);
+    const a: [100]u8 = for (0..100) |i| @truncate(i *% 37 +% 11);
+    var b = a;
+    b[99] ^= 1;
     try expect(!eql([100]u8, a, b));
     try expect(eql([100]u8, a, a));
-    const c = std.mem.arrayWith(u8, 100, a, 0, a[0] ^ 0x80);
+    var c = a;
+    c[0] ^= 0x80;
     try expect(!eql([100]u8, a, c));
 }
 
 test "eql (vectors)" {
     const expect = std.testing.expect;
-    const a = std.mem.arrayGenerate(u8, 100, &pattern);
-    const b = std.mem.arrayWith(u8, 100, a, 50, a[50] ^ 4);
+    const a: [100]u8 = for (0..100) |i| @truncate(i *% 37 +% 11);
+    var b = a;
+    b[50] ^= 4;
     const v1: @Vector(100, u8) = a;
     const v2: @Vector(100, u8) = b;
     try expect(!eql(@Vector(100, u8), v1, v2));
@@ -164,24 +128,24 @@ test "eql at comptime" {
 
 test compare {
     const expectEqual = std.testing.expectEqual;
-    const a0: [32]u8 = @splat(10);
+    var a: [32]u8 = @splat(10);
     const b: [32]u8 = @splat(10);
-    try expectEqual(compare(u8, &a0, &b, .big), .eq);
-    try expectEqual(compare(u8, &a0, &b, .little), .eq);
-    const a1 = std.mem.arrayWith(u8, 32, a0, 31, 1);
-    try expectEqual(compare(u8, &a1, &b, .big), .lt);
-    try expectEqual(compare(u8, &a1, &b, .little), .lt);
-    const a2 = std.mem.arrayWith(u8, 32, a1, 0, 20);
-    try expectEqual(compare(u8, &a2, &b, .big), .gt);
-    try expectEqual(compare(u8, &a2, &b, .little), .lt);
+    try expectEqual(compare(u8, &a, &b, .big), .eq);
+    try expectEqual(compare(u8, &a, &b, .little), .eq);
+    a[31] = 1;
+    try expectEqual(compare(u8, &a, &b, .big), .lt);
+    try expectEqual(compare(u8, &a, &b, .little), .lt);
+    a[0] = 20;
+    try expectEqual(compare(u8, &a, &b, .big), .gt);
+    try expectEqual(compare(u8, &a, &b, .little), .lt);
 }
 
 test "add and sub" {
     const expectEqual = std.testing.expectEqual;
     const len = 32;
     const zero: [len]u8 = @splat(0);
-    const a = std.mem.arrayGenerate(u8, len, &pattern);
-    const b = std.mem.arrayGenerate(u8, len, &pattern2);
+    const a: [len]u8 = for (0..len) |i| @truncate(i *% 37 +% 11);
+    const b: [len]u8 = for (0..len) |i| @truncate(i *% 101 +% 7);
     inline for (.{ Endian.big, Endian.little }) |endian| {
         const c, _ = sub(u8, len, a, b, endian); // a-b
         const d, _ = add(u8, len, c, b, endian); // (a-b)+b
@@ -190,10 +154,6 @@ test "add and sub" {
         try std.testing.expectEqualSlices(u8, &e, &zero);
         try expectEqual(borrow, false);
     }
-}
-
-fn pattern2(i: usize) u8 {
-    return @truncate(i *% 101 +% 7);
 }
 
 test "add and sub carry across elements" {

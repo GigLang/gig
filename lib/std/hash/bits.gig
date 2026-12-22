@@ -19,18 +19,12 @@ pub fn readLe(comptime T: type, bytes: []u8, offset: usize) T {
     // the bytes that hold the value (3 for a `u24`, whose `@sizeOf` is 4)
     const n = (@typeInfo(T).int.bits + 7) / 8;
     if (offset + n > bytes.len) @panic("readLe: out of bounds");
-    if (@inComptime() or n != @sizeOf(T)) return readLeBytes(T, bytes, offset, 0);
-    const v = unsafe blk: {
-        const base: [*]raw const u8 = @ptrCast(bytes.ptr);
-        const p: *raw align(1) const T = @ptrCast(base + offset);
-        break :blk p.*;
-    };
+    if (@inComptime() or n != @sizeOf(T)) {
+        return for (acc: T = 0; 0..n) |i|
+            acc | (@as(T, bytes[offset + i]) << @intCast(8 * i));
+    }
+    const v = unsafe(@as(*raw align(1) const T, @ptrCast(@as([*]raw const u8, @ptrCast(bytes.ptr)) + offset)).*);
     return if (native_is_big) @byteSwap(v) else v;
-}
-
-fn readLeBytes(comptime T: type, bytes: []u8, offset: usize, comptime i: usize) T {
-    if (i == (@typeInfo(T).int.bits + 7) / 8) return 0;
-    return (@as(T, bytes[offset + i]) << (8 * i)) | readLeBytes(T, bytes, offset, i + 1);
 }
 
 /// Reads an integer of type `T` from `bytes[offset..]`, most significant byte first.
@@ -54,46 +48,24 @@ pub fn rotr(comptime T: type, x: T, r: usize) T {
     return (x >> @intCast(k)) | (x << @intCast(bits - k));
 }
 
-fn Scratch(comptime T: type, comptime N: usize) type {
-    return struct { items: [N]T };
-}
-
 /// `buf` with the bytes of `input` written at `buf[at..]`; `at + input.len` must not exceed `N`.
 pub fn writeBytes(comptime N: usize, buf: [N]u8, at: usize, input: []u8) [N]u8 {
     if (at + input.len > N) @panic("writeBytes: out of bounds");
-    if (input.len == 0) return buf;
-    const cell: Scratch(u8, N) = .{ .items = buf };
-    return unsafe blk: {
-        const items: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-        copyBytes(items + at, @ptrCast(input.ptr), 0, input.len);
-        const whole: *raw [N]u8 = @ptrCast(items);
-        break :blk whole.*;
-    };
+    var out = buf;
+    for (input, 0..) |b, i| {
+        out[at + i] = b;
+    }
+    return out;
 }
 
-unsafe fn copyBytes(dst: [*]raw u8, src: [*]raw const u8, i: usize, len: usize) void {
-    if (i >= len) return;
-    dst[i] = src[i];
-    tail return copyBytes(dst, src, i + 1, len);
-}
-
-/// Zero, as a run-time value. A scratch buffer that is written through raw pointers must be initialised from a
-/// run-time value: a compile-time-known initialiser is kept as a constant and the writes are lost (see
-/// "Writing into memory" in doc/stdlib-porting.md). A call is run-time, so `@splat(runtimeZero())` is fine.
-pub fn runtimeZero() u8 {
-    return 0;
-}
-
-/// A heap buffer of `n` bytes holding 0, 1, 2, ..., 255, 0, 1, ... for the tests (Gig has no array element
-/// assignment, so the test data is built through the buffer's `set`). Free it with `allocator.free(u8, move buf)`.
+/// A heap buffer of `n` bytes holding 0, 1, 2, ..., 255, 0, 1, ... for the tests.
+/// Free it with `allocator.free(u8, move buf)`.
 pub fn iotaBytes(allocator: std.mem.Allocator, n: usize) std.mem.Allocator.Error!unique std.mem.OwnedSlice(u8) {
-    const buf = try allocator.alloc(u8, n, 0);
-    return iotaFill(buf, 0);
-}
-
-fn iotaFill(buf: unique std.mem.OwnedSlice(u8), i: usize) unique std.mem.OwnedSlice(u8) {
-    if (i >= buf.len) return move buf;
-    tail return iotaFill(buf.set(i, @truncate(i)), i + 1);
+    var buf = try allocator.alloc(u8, n, 0);
+    for (0..n) |i| {
+        buf = buf.set(i, @truncate(i));
+    }
+    return move buf;
 }
 
 test "readLe and readBe" {
@@ -120,12 +92,8 @@ test "writeBytes" {
 /// The `n` (at most `@sizeOf(T)`) bytes of `bytes[offset..]` as the low bytes of a `T`, least significant first;
 /// the other bytes are zero. This is Zig's `var k: T = 0; @memcpy(asBytes(&k)[0..n], bytes[offset..])`.
 pub fn readPartialLe(comptime T: type, bytes: []u8, offset: usize, n: usize) T {
-    return readPartialFrom(T, bytes, offset, n, 0, 0);
-}
-
-fn readPartialFrom(comptime T: type, bytes: []u8, offset: usize, n: usize, i: usize, acc: T) T {
-    if (i >= n) return acc;
-    tail return readPartialFrom(T, bytes, offset, n, i + 1, acc | (@as(T, bytes[offset + i]) << @intCast(8 * i)));
+    return for (acc: T = 0; 0..n) |i|
+        acc | (@as(T, bytes[offset + i]) << @intCast(8 * i));
 }
 
 test "readPartialLe" {

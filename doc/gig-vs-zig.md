@@ -5,39 +5,43 @@ surface (`comptime`, error unions, optionals, explicit allocators, `defer`/`errd
 Zig's permissive memory model with one the compiler proves safe. Gig source files end in `.gig`; `.zig` files
 are rejected. There is no compatibility mode.
 
-This note is a short orientation. [README.md](../README.md) says what is implemented and what is not, and
+This note is a short orientation. [README.md](../README.md) says what is implemented and what is not,
+[gig-migration.md](gig-migration.md) covers migrating pre-proposal Gig to post-proposal Gig, and
 [PLAN.md](../PLAN.md) has the roadmap with a status table.
 
 ## 1. Overview
 
 | | Zig | Gig |
 |---|---|---|
-| Bindings | `const`, `var` | `const` only; no `var`, no `+=`, no reassignment |
-| Mutation | through `*T` | by consuming a `unique T` and returning the new value (`with(move s, .{ .f = v })`) |
+| Bindings | `const`, `var` (local & global) | `const` everywhere + **function-local** `var` / `comptime var` (`=`, `+=`, `while : (step)`); **no** global/container `var` or `threadlocal` |
+| Mutation | through `*T` or `var` | local `var` places (`v = ...`, `v.f += 1`, `arr[i] = x` when unborrowed) + consuming `unique T` (`with(move s, .{ .f = v })`); **no** `&mut` / safe `*T` |
 | Borrows | `*T`, `*const T`, `[]T`, `[]const T` | `&T` and `[]T`, both read-only; there is no `&mut` |
-| Raw pointers | `*T`, `[*]T`, `[*c]T` | `*raw T`, `[*]raw T`, and only inside `unsafe`; bare `*T` and C pointers are errors |
-| Ownership | manual, by convention | `unique T` is affine: using it after `move` is a compile error |
-| Immutability | `const` is shallow | `freeze(move x)` gives `frozen T`, which is read-only through everything it reaches |
-| Cleanup | `defer` and manual `deinit` | `deinit(self: unique T)` runs automatically when the owner dies; `must_consume` types must be consumed |
-| Memory lifetime | up to the programmer | `region name { }` arenas; a reference that outlives its region is an error |
-| Concurrency | `std.Io` plus whatever you build | `scope { spawn f(x); join t }`: no task outlives its scope |
-| Loops with state | `var` and `while` | `tail return f(...)`, guaranteed to use O(1) stack |
-| Unsafe operations | allowed everywhere | gated behind `unsafe { }` or `unsafe fn` |
+| Raw pointers | `*T`, `[*]T`, `[*c]T` | `*raw T`, `[*]raw T`, and only inside `unsafe` (`@ptrCast(&var_place)` needs no `@constCast`); bare `*T` and C pointers are errors |
+| Ownership | manual, by convention | `unique T` is affine: using it after `move` (or borrowing an unbound owned temporary) is a compile error |
+| Immutability | `const` is shallow | `freeze(move x)` gives `frozen T` (deeply read-only, `Sync`, and auto-borrows to `&T` on method calls) |
+| Cleanup & secrets | `defer` and manual `deinit` | `deinit(self: unique T)` runs automatically; `.must_consume` enforces linear consumption; `.wipe_on_drop` volatile-zeros `const`/`var` slots |
+| Type metadata | ad-hoc decls | validated header options `struct(.must_consume, .unsafe_init, .unsafe_sync, ...)` + file-root `struct(...);` |
+| Tuple types | `struct { A, B }` | `(A, B)` (`()` empty, `(A,)` 1-tuple) and `struct { A, B }` |
+| Memory lifetime | up to the programmer | `region name { }` arenas + `region(...)` return clauses (with single-source fn-ptr coercion); escaping borrows are errors |
+| Concurrency | `std.Io` plus whatever you build | `scope { spawn f(x); join .{ a, b } }`: no task outlives its scope or borrows a `var` |
+| Loops & arrays | `var` and `while` / `for` | local `var` + `while : (step)`, fold `for (acc = 0; xs) \|x\| ...`, array-producing `for (xs) \|x\| ...`, spread `..x` / `..@splat(v)` / `**`, and O(1)-stack `tail return` |
+| Unsafe operations | allowed everywhere | gated behind `unsafe { }`, `unsafe(expr)`, or `unsafe fn` |
 | Runtime safety checks | on by default in `debug` and `safe` | on by default in all four modes |
 
 The sections below take the main differences one at a time.
 
-### Ownership and mutation
+### Ownership, local `var`, and mutation
 
-A binding is written once. State changes by passing a `unique` value to a function that returns the updated
-value, so the old handle is gone and nothing else can observe the change. Because uniqueness means there is
-exactly one owner and no live borrow, such an update is allowed to reuse the storage. (Reuse in place is
-currently *not* implemented: `with` rebuilds the struct field by field.)
+Gig separates **local variable mutation** from **aliased pointer mutation**:
+- Inside `fn` and `test` blocks, `var` (and `comptime var`) declares a mutable local binding with a mandatory initializer (`var count: usize = 0;`), supporting `=`, all 17 compound assignment operators (`+=`, `^=`, `<<=`, ...), mixed destructuring (`it, const item = it.next();`), field/element place writes (`point.x += 1; buf[i] = b;`), and `while (cond) : (step)`. Unused `var` mutability (`V3`), container/global `var`, and `threadlocal` (`V4`) are compile errors.
+- Safe pointers (`&T`, `[]T`) are **always** read-only—there is no `&mut` or safe `*T`. Assigning to a `var` place while any overlapping borrow (`&v`, `v[a..b]`) or second name of an owned value is live is rejected by `Check.zig` (`X3a`–`X3c`).
+- Owned containers and handles (`unique T`) change state by consuming the old value and returning the new one (`with(move s, .{ .f = s.f + 1 })`, where update expressions evaluate *before* `move s` via `F7`). Callers can rebind a local `var` (`list = try list.append(1);`), which drops any live owned value on overwrite (`O3`). (In-place storage reuse for `with` is not yet implemented: `with` rebuilds the struct field by field.)
 
 ```gig
 fn push(list: unique List, x: u32) unique List { ... }
 
-const l1 = push(move l0, 1);   // l0 is moved; using it again is an error
+var l = List.init(gpa);
+l = push(move l, 1);   // `l` is moved into `push` and reinitialized with the updated `List`
 ```
 
 Moves can be partial (a field of a `unique` struct) and per path: a value moved on one branch only is
@@ -53,41 +57,49 @@ a parameter.
 
 ### Borrows, `freeze` and regions
 
-`&T` and `[]T` are shared and read-only. While one is alive the value cannot be moved, consumed, frozen or
-destroyed. `freeze(move raw)` consumes a `unique` value and makes everything reachable from it read-only; it
-is rejected if any borrow is still alive. A `frozen T` can be shared freely, including between tasks.
+`&T` and `[]T` are shared and read-only. While one is alive the value cannot be moved, reassigned, consumed,
+frozen or destroyed. `freeze(move raw)` consumes a `unique` value and makes everything reachable from it
+read-only; it is rejected if any borrow is still alive. A `frozen T` can be shared freely, including between
+tasks, and auto-borrows to `&T` on method calls (`cfg.read()`, `F10`).
 
 `region name { ... }` is a lexical arena (`name.dupe(u8, ...)`). A reference that escapes the region, or a
 function's stack frame, is a compile error. Functions can say which input regions a result borrows from
 (`return_regions` in `std.lang.Type.Fn.Attributes`). The annotation is part of the function's type: a
-function coerces to a function pointer type that carries an annotation only if it promises no more than that
-type does. The result type has to hold a borrow for the annotation to mean something: a view type that holds
+function coerces to a function pointer type that carries an annotation if it promises no more than that
+type does, or—when unannotated—if it has a single origin-bearing parameter covered by the target annotation
+(`F12`). The result type has to hold a borrow for the annotation to mean something: a view type that holds
 only a raw pointer carries its lifetime in a zero-length borrow field (`_borrowed: [0]&T = .{}`), and an
 annotation on a function that returns such a type without one is an error.
 
-### Destructors and linear types
+### Destructors, linear types, `.wipe_on_drop`, and container header options
 
-`pub fn deinit(self: unique T) void` is called when a binding that owns a `T` goes out of scope, on every exit
-path (normal, `try`, early `return`/`break`). A `tail return` must transfer the owner or finish its cleanup
-before the call. The compiler recursively drops owned fields of aggregates without a destructor and handles
-by-value `if`, `while` and `switch` payloads. `pub const must_consume = true;` turns a type
-into a linear one: dropping it silently is an error, it has to be moved into a function that consumes it.
+`pub fn deinit(self: unique T) void` is called when a binding that owns a `T` goes out of scope (or is
+overwritten in a `var`), on every exit path (normal, `try`, early `return`/`break`). Borrowing an unnamed
+owned temporary without binding or moving it is rejected. A `tail return` must transfer the owner or finish
+its cleanup before the call. The compiler recursively drops owned fields of aggregates without a destructor
+and handles by-value `if`, `while` and `switch` payloads.
+
+Container properties are declared in the type header (`F14`, exposed on `@typeInfo(T).*.options`):
+- `struct(.must_consume) { ... }` (also valid on `packed struct(Int, .must_consume)`, `enum(..., .must_consume)`, `union(..., .must_consume)`, and file-root `struct(.must_consume);`) turns a type into a linear one: dropping it silently is an error.
+- `struct(.wipe_on_drop) { ... }` / `union(..., .wipe_on_drop) { ... }` (`F11`, non-`packed`, without `deinit`) volatile-zeros local `const` and `var` stack slots on drop and before `var` overwrite.
+- `.interior_mutable`, `.unsafe_init`, `.unsafe_send`, `.unsafe_send_if_send = T`, `.unsafe_sync`, `.unsafe_sync_if_sync = T`, `.unsafe_sync_if_send = T` govern encapsulation and concurrency contracts. Legacy body declarations (`pub const must_consume = true;`, `pub unsafe fn unsafeSend() void {}`, etc.) emit compiler warnings and fail `-Werror`.
 
 ### Structured concurrency
 
 ```gig
-const total = scope blk: {
-    const a = spawn load(x);
-    const b = spawn load(y);
-    break :blk (join a) + (join b);
+const a_val, const b_val = scope blk: {
+    break :blk join .{ spawn load(x), spawn load(y) };
 };
 ```
 
-`spawn` returns an affine `Task(R)`; `join` consumes it and yields `R`. The handle cannot leave its `scope`,
-and a task cannot borrow memory that dies before the scope does. Reaching the end of the `scope`'s block, or
-`break :blk v` targeting the `scope`'s own label (`scope blk: { ... }`), drains remaining tasks without
-canceling. Any exit past the `scope` (an unhandled `try` error, `return`, or `break` to a label *outside* the
-`scope`) cancels unfinished tasks first and still waits for every task to finish before leaving the scope.
+`spawn` returns an affine `Task(R)`; `join` consumes a single `Task(R)`, a tuple of handles, or an `[N]Task(R)`
+array (`N <= 256`, spawning all tasks before awaiting index `0`, `F6`) and yields the result(s). `join` itself
+never cancels the scope. A task handle cannot leave its `scope`, and a task cannot borrow a mutable local `var`
+(`C1`) or memory that dies before the scope does. Reaching the end of the `scope`'s block, or `break :blk v`
+targeting the `scope`'s own label (`scope blk: { ... }`), drains remaining tasks without canceling. Any exit
+past the `scope` (an unhandled `try` error, `return`, or `break` to a label *outside* the `scope`) cancels
+unfinished tasks first and still waits for every task to finish before leaving the scope. For bounded-width
+parallel reductions, `std.Io.reduceWaves` builds on `scope` + array `for` + `join`.
 
 By default tasks are cooperative fibers (`std.lang.yieldNow()` and `checkCancel()` are the suspension and
 cancellation points). `scope(io)` with `std.Io.Threaded` runs each task on its own OS thread.
@@ -107,20 +119,17 @@ is a compile error; borrow elements via `|*x|` (or index `&arr[i]` in array-prod
 `expr catch |err| ...` captures only the plain `error` tag after an owned payload was never produced, so `err`
 is always a copyable value with no ownership transfer.
 
-### Tail calls instead of loops with state
+### Loops, folds, array comprehensions, and tail calls
 
-`tail return f(args)` must reuse the current frame or fail to compile. It is rejected across an active
-`scope`, `region` or `defer`, and when an argument borrows from the current stack frame. Self tail calls become
-a loop before code generation and so work on every back end; tail calls to other functions need the LLVM or
-C back end.
+Gig supports both imperative local loops and expression-oriented iteration:
+- **Local `var` + `while (cond) : (step)` / `for`:** Familiar in-function state updates, shrinking-slice scans, and carry loops (`var acc: u64 = 0; for (xs) |x| acc += x;`).
+- **Stateful fold `for` (`F3`):** `for (acc: u64 = 0; xs) |x| acc + x` folds plain or `unique` state (no borrows or task handles in state) over slices, arrays, and ranges (`0..n`), unrolling up to `64` iterations (`256` for moved owned arrays, unlimited at `comptime`) and lowering to a runtime slot loop otherwise.
+- **Array-producing `for` (`F1`) & spread (`F2`):** `for (0..N) |i| f(i)` and `for (a, b) |x, y| x + y` build `[N]E` arrays at `comptime` or runtime (using a runtime loop above `64` for plain `E`, or unrolling up to `256` for owned/borrow `E`); array literals also accept `..arr`, `..move arr`, and `..@splat(v)` alongside `**`.
+- **Verified tail calls (`tail return f(args)`):** Must reuse the current frame or fail to compile. Rejected across an active `scope`, `region` or `defer`, and when an argument borrows from the current stack frame. Self tail calls become a loop before code generation and so work on every back end; tail calls to other functions need the LLVM or C back end.
 
 ### The `unsafe` boundary
 
-Raw pointers, inline `asm`, pointer casts, `@ptrFromInt`/`@intFromPtr`, non-POD `@bitCast`, `undefined`,
-untagged unions, `@export`/`@extern` and calls to `unsafe fn` are only allowed inside `unsafe { }` or an
-`unsafe fn`. The check applies wherever code is evaluated, also in the operand of `@TypeOf` and in a
-function that is called at compile time. The runtime itself (fibers, threads, the region arena) is written in
-Gig with `unsafe` blocks.
+Raw pointers, inline `asm`, pointer casts, `@ptrFromInt`/`@intFromPtr`, non-POD `@bitCast`, `@memcpy`/`@memmove`/`@memset`, `@cVaArg`/`@cVaCopy`/`@cVaEnd`, `undefined`, untagged unions, `@export`/`@extern` and calls to `unsafe fn` are only allowed inside `unsafe { }`, `unsafe(expr)` (`F8`), or an `unsafe fn`. Inside `unsafe`, `@ptrCast(&place)` on a mutable `var` place yields `*raw U` / `[*]raw U` / `[]raw U` / `?*raw U` directly without `@constCast` (`U1`), while bare `@constCast(&x)` on a safe reference remains an error (`W2`). The `unsafe` check applies wherever code is evaluated, also in the operand of `@TypeOf` and in a function that is called at compile time. The runtime itself (fibers, threads, the region arena) is written in Gig with `unsafe` blocks.
 
 `@errorReturnTrace()` returns a raw pointer (`?*raw std.lang.StackTrace`): the trace lives in a stack frame
 that the compiler knows no lifetime for, so reading or writing it is a raw-pointer access.
@@ -131,9 +140,7 @@ context and leaves the reported default unchanged.
 
 ### Smaller syntax changes
 
-`[]const T`, `[*c]T`, bare `*T`, `var`, compound assignment, `while (c) : (step)` and the old `async` syntax
-are removed, each with its own diagnostic. New keywords: `unique`, `frozen`, `move`, `freeze`, `with`,
-`region`, `scope`, `spawn`, `join`, `tail`, `unsafe`, `raw`. They cannot be identifiers (use `@"join"`).
+`[]const T`, `[*c]T`, bare `*T`, container-level `var`, `threadlocal`, and the old `async`/`suspend`/`resume`/`nosuspend`/`anyframe` syntax are removed, each with its own diagnostic. Tuple types can be written `(A, B)` (`()` empty, `(A,)` 1-element; `(A)` is grouping, `F9`). Gig has 53 reserved keywords (41 inherited from Zig including local `var`, plus 12 new keywords: `unique`, `frozen`, `move`, `freeze`, `with`, `region`, `scope`, `spawn`, `join`, `tail`, `unsafe`, `raw`; escape identifier collisions with `@"join"`). Pass `-Werror` (`-fwarnings-as-errors`) to reject compiler warnings such as deprecated body markers.
 
 ## 2. Implementation details
 

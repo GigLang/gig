@@ -19,54 +19,47 @@ table: Table,
 pub const Error = mem.Allocator.Error;
 
 pub fn init(a: mem.Allocator) unique BufSet {
-    return unsafe blk: {
-        break :blk .{ .table = Table.init(a) };
-    };
+    return unsafe(.{ .table = Table.init(a) });
 }
 
 /// Frees every string and the table.
 pub fn deinit(self: unique BufSet) void {
     unsafe {
-        freeAll(&self.table, self.table.alloc, self.table.iterator());
+        var it = self.table.iterator();
+        while (true) {
+            it, const entry = it.next(&self.table);
+            const e = entry orelse break;
+            freeRaw(self.table.alloc, e.key);
+        }
         self.table.free();
     }
 }
 
-unsafe fn freeAll(table: &Table, a: mem.Allocator, it: Table.Iterator) void {
-    const it2, const entry = it.next(table);
-    const e = entry orelse return;
-    freeRaw(a, e.key);
-    tail return freeAll(table, a, it2);
-}
-
 /// Inserts a copy of `value` unless the set has it already.
 pub fn insert(self: unique BufSet, value: []u8) region(self) Error!unique BufSet {
-    return unsafe blk: {
-        if (self.table.contains(value)) break :blk move self;
-        const copied = try dupeRaw(self.table.alloc, value);
+    unsafe {
+        if (self.table.contains(value)) return move self;
+        const a = self.table.alloc;
+        const copied = try dupeRaw(a, value);
         const t = self.table.put(copied, {}) catch |err| {
-            freeRaw(self.table.alloc, copied);
-            break :blk err;
+            freeRaw(a, copied);
+            return err;
         };
-        break :blk with(move self, .{ .table = t });
-    };
+        return with(move self, .{ .table = t });
+    }
 }
 
 pub fn contains(self: &BufSet, value: []u8) bool {
-    return unsafe blk: {
-        break :blk self.table.contains(value);
-    };
+    return unsafe(self.table.contains(value));
 }
 
 /// Removes `value` (and frees the copy) if the set has it.
 pub fn remove(self: unique BufSet, value: []u8) region(self) unique BufSet {
-    return unsafe blk: {
+    unsafe {
         const t, const entry = self.table.fetchRemove(value);
-        if (entry) |e| {
-            freeRaw(self.table.alloc, e.key);
-        }
-        break :blk with(move self, .{ .table = t });
-    };
+        if (entry) |e| freeRaw(self.table.alloc, e.key);
+        return with(move self, .{ .table = t });
+    }
 }
 
 pub fn count(self: &BufSet) usize {
@@ -77,12 +70,9 @@ pub fn count(self: &BufSet) usize {
 pub const Iterator = struct {
     inner: Table.Iterator,
 
-    pub fn next(it: Iterator, set: &BufSet) region(set) struct { Iterator, ?[]u8 } {
-        const inner2, const entry = unsafe blk: {
-            break :blk it.inner.next(&set.table);
-        };
-        const e = entry orelse return .{ .{ .inner = inner2 }, null };
-        return .{ .{ .inner = inner2 }, e.key };
+    pub fn next(it: Iterator, set: &BufSet) region(set) (Iterator, ?[]u8) {
+        const inner, const entry = unsafe(it.inner.next(&set.table));
+        return .{ .{ .inner = inner }, if (entry) |e| e.key else null };
     }
 };
 
@@ -96,17 +86,13 @@ pub fn allocator(self: &BufSet) mem.Allocator {
 
 /// A copy of the set whose strings and table come from `new_allocator`.
 pub fn cloneWithAllocator(self: &BufSet, new_allocator: mem.Allocator) region(new_allocator) Error!unique BufSet {
-    const fresh = init(new_allocator);
-    return copyInto(move fresh, self, self.table.iterator());
-}
-
-fn copyInto(dst: unique BufSet, src: &BufSet, it: Table.Iterator) region(dst) Error!unique BufSet {
-    const it2, const entry = unsafe blk: {
-        break :blk it.next(&src.table);
-    };
-    const e = entry orelse return dst;
-    const next = try dst.insert(e.key);
-    tail return copyInto(move next, src, it2);
+    var dst = init(new_allocator);
+    var it = self.table.iterator();
+    while (true) {
+        it, const entry = unsafe(it.next(&self.table));
+        const e = entry orelse return dst;
+        dst = try dst.insert(e.key);
+    }
 }
 
 pub fn clone(self: &BufSet) region(self.*) Error!unique BufSet {
@@ -124,92 +110,88 @@ pub fn freeString(a: mem.Allocator, s: unique mem.OwnedSlice(u8)) void {
 }
 
 unsafe fn dupeRaw(a: mem.Allocator, s: []u8) region(a) Error![]u8 {
-    const n = if (s.len == 0) 1 else s.len;
-    const bytes = try a.vtable.allocBytes(a.ptr, n, 1);
-    for (0..s.len) |i| {
-        bytes[i] = s[i];
-    }
-    const ro: [*]raw const u8 = bytes;
-    return ro[0..s.len];
+    const bytes = try a.vtable.allocBytes(a.ptr, if (s.len == 0) 1 else s.len, 1);
+    for (0..s.len) |i| bytes[i] = s[i];
+    return @as([*]raw const u8, bytes)[0..s.len];
 }
 
 unsafe fn freeRaw(a: mem.Allocator, s: []u8) void {
-    const n = if (s.len == 0) 1 else s.len;
-    const p: [*]raw u8 = @ptrCast(@constCast(s.ptr));
-    a.vtable.freeBytes(a.ptr, p, n);
+    a.vtable.freeBytes(a.ptr, @ptrCast(@constCast(s.ptr)), if (s.len == 0) 1 else s.len);
 }
 
 test BufSet {
-    const set0 = init(std.testing.allocator);
-    const set1 = try set0.insert("x");
-    try std.testing.expect(set1.count() == 1);
-    const set2 = set1.remove("x");
-    try std.testing.expect(set2.count() == 0);
+    var set = init(std.testing.allocator);
+    set = try set.insert("x");
+    try std.testing.expect(set.count() == 1);
+    set = set.remove("x");
+    try std.testing.expect(set.count() == 0);
 
-    const set3 = try set2.insert("x");
-    const set4 = try set3.insert("y");
-    const set5 = try set4.insert("z");
-    try std.testing.expect(set5.contains("y"));
-    try std.testing.expect(!set5.contains("w"));
+    set = try set.insert("x");
+    set = try set.insert("y");
+    set = try set.insert("z");
+    try std.testing.expect(set.contains("y"));
+    try std.testing.expect(!set.contains("w"));
     // inserting a member again changes nothing
-    const set6 = try set5.insert("z");
-    try std.testing.expectEqual(@as(usize, 3), set6.count());
-    set6.deinit();
+    set = try set.insert("z");
+    try std.testing.expectEqual(@as(usize, 3), set.count());
+    set.deinit();
 }
 
 test "BufSet: clone" {
     const original = try init(std.testing.allocator).insert("x");
-    const cloned = try original.clone();
-    const cloned2 = cloned.remove("x");
+    var cloned = try original.clone();
+    cloned = cloned.remove("x");
     try std.testing.expect(original.count() == 1);
-    try std.testing.expect(cloned2.count() == 0);
-    cloned2.deinit();
+    try std.testing.expect(cloned.count() == 0);
+    cloned.deinit();
     original.deinit();
 }
 
 test "BufSet: the set owns its copies" {
     const a = std.testing.allocator;
     const text = try a.alloc(u8, 3, 'a');
-    const set0 = try init(a).insert(text.asSlice());
+    const set = try init(a).insert(text.asSlice());
     // the original may go away: the set has its own copy
     a.free(u8, move text);
-    try std.testing.expect(set0.contains("aaa"));
-    set0.deinit();
-}
-
-fn countStrings(set: &BufSet, it: BufSet.Iterator, n: usize, total_len: usize) struct { usize, usize } {
-    const it2, const s = it.next(set);
-    const str = s orelse return .{ n, total_len };
-    tail return countStrings(set, it2, n + 1, total_len + str.len);
+    try std.testing.expect(set.contains("aaa"));
+    set.deinit();
 }
 
 test "BufSet: iterator" {
-    const set0 = try init(std.testing.allocator).insert("one");
-    const set1 = try set0.insert("three");
-    const set2 = try set1.insert("");
-    const n, const total = countStrings(&set2, set2.iterator(), 0, 0);
+    var set = try init(std.testing.allocator).insert("one");
+    set = try set.insert("three");
+    set = try set.insert("");
+    var it = set.iterator();
+    var n: usize = 0;
+    var total: usize = 0;
+    while (true) {
+        it, const s = it.next(&set);
+        const str = s orelse break;
+        n += 1;
+        total += str.len;
+    }
     try std.testing.expectEqual(@as(usize, 3), n);
     try std.testing.expectEqual(@as(usize, 8), total);
-    set2.deinit();
+    set.deinit();
 }
 
 test "BufSet: clone with arena" {
     const gpa = std.testing.allocator;
     const arena = try std.heap.ArenaAllocator.init(gpa);
-    const buf0 = try init(gpa).insert("member1");
-    const buf1 = try buf0.insert("member2");
-    const cloned = try buf1.cloneWithAllocator(arena.allocator());
+    var buf = try init(gpa).insert("member1");
+    buf = try buf.insert("member2");
+    const cloned = try buf.cloneWithAllocator(arena.allocator());
     try std.testing.expectEqual(@as(usize, 2), cloned.count());
     // `cloned` lives in the arena: dropping it hands its blocks back to the arena before the arena goes
     cloned.deinit();
-    buf1.deinit();
+    buf.deinit();
 }
 
 test "BufSet: no leaks with the test allocator" {
     const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
-    const set0 = try init(ta.allocator()).insert("alpha");
-    const set1 = try set0.insert("beta");
-    const set2 = set1.remove("alpha");
-    set2.deinit();
+    var set = try init(ta.allocator()).insert("alpha");
+    set = try set.insert("beta");
+    set = set.remove("alpha");
+    set.deinit();
     try std.testing.expect(ta.finish() == .ok);
 }

@@ -13,15 +13,13 @@ Everything below passes (about 40 s for the whole `hash` filter, most of it comp
   hasher and return the next one (`const h = autoHash(Wyhash.init(0), key);`). `hasher` is an `anytype` parameter and
   the result type is `@TypeOf(hasher)`.
 * **PRNG engines are `unique` values.** An engine has `Word` (`u64`, `u32` for `Pcg`) and
-  `next(self: unique E) struct { unique E, Word }`. `std.Random` is a namespace of generic functions that take the
-  engine as their first argument and return `struct { engine, result }`
-  (`const rng1, const roll = Random.intRangeAtMost(rng, u8, 1, 6);`). The `Random` interface struct (`ptr` and `fillFn`)
+  `next(self: unique E) (unique E, Word)`. `std.Random` is a namespace of generic functions that take the
+  engine as their first argument and return `(engine, result)`
+  (`rng, const roll = Random.intRangeAtMost(move rng, u8, 1, 6);`). The `Random` interface struct (`ptr` and `fillFn`)
   has no equivalent: nothing needs a type-erased generator. Seeding is `init` (Zig's `seed` and `seedTwo` are
   `init` and `Pcg.initTwo`). `fill(buf)` is `Random.fill(rng, n)` (returns `[n]u8`) and `Random.fillOwned(rng, buf)`
   (fills a `unique OwnedSlice(u8)`); the bytes are Zig's (least significant first, the last word cut).
-* **Comptime.** The pure hash functions work in `comptime` blocks: they read integers with `bits.readLe`, which is one
-  unaligned load at run time and a byte-by-byte assembly under `@inComptime()`. Code that writes through raw
-  pointers (the smhasher check, `Random.fill` of word engines, `Isaac64`, `timing_safe.add`/`sub`) is run-time only.
+* **Comptime & Post-Proposal Modernization.** Pure hash functions, PRNGs, `Random.fill`, `crc` lookup tables (`F1` `for (0..256) |i| ...`), and `timing_safe` now use safe local `var` arrays, compound assignments (`^=`, `+%=`, `<<=`), `F1` array comprehensions, and `F3` folds instead of `Scratch` raw-pointer cells or 256-deep `++` comptime recursion.
 * Shared private helpers are in `lib/std/hash/bits.gig` (`readLe`, `rotl`, `rotr`, `writeBytes`, `readPartialLe`,
   `runtimeZero`, `iotaBytes`, `native_is_big`); they stand in for `std.mem`/`std.math` functions that are not ported yet
   and are not exported. Once `std.mem.readInt`/`std.math.rotl` exist they can be replaced.
@@ -61,23 +59,12 @@ Everything below passes (about 40 s for the whole `hash` filter, most of it comp
 | `uintLessThan` and friends for `T` wider than 64 bits | n/a | needs 256-bit multiplication (`__multi3` family at width 256) | WALL-COMPILER (untested; asserts nothing, may not link) |
 | Comptime runs of `verify.smhasher` and of streaming `update` | n/a | they write through raw pointers (`unable to evaluate comptime expression`) | WALL-LANGUAGE |
 
-## Findings: what did not work, and what to do instead
+## Historical findings from the pre-proposal port (resolved by Proposals 1 & 2)
 
-Each has a minimal reproduction.
-
-| Finding | Reproduction | Instead |
-|---|---|---|
-| **A scratch buffer initialised with a compile-time constant loses its writes.** The guide says "initialise from a run-time value", but `@splat(0)` looks run-time and is not. | `const cell: struct { items: [16]u8 } = .{ .items = @splat(0) }; unsafe { const p: [*]raw u8 = @ptrCast(@constCast(&cell.items)); p[3] = 4; } return cell.items[3];` (or read back through a `*raw [16]u8`) returns 0 | `@splat(bits.runtimeZero())` where `runtimeZero` is an ordinary function returning 0 (a call is run-time); or init from a function parameter |
-| No compound assignment, no `**` | `x ^= y` and `[_]u8{'Z'} ** 48` give "binary operator '^' has whitespace on one side, but not the other" (the lexer reads `^` and `=`) | `p.h = p.h ^ y`; `@as([48]u8, @splat('Z'))` |
-| `unique anytype` is not a type expression | `fn f(h: unique anytype) unique @TypeOf(h)` -> "expected type expression, found 'anytype'" | `fn f(h: anytype) @TypeOf(h)`: a unique value passes through `anytype` and keeps its ownership rules, including `with` and tuples of unique values (`struct { unique E, u64 }`, destructuring `const g, const v = e.next();` and `tail return` all work) |
-| `Target.Cpu.Arch.endian()` does not exist (so `std.lang.Endian.native`, which calls it in `lang.gig` line 997, cannot be used) | `const e = @import("builtin").target.cpu.arch.endian();` -> "no field or member function named 'endian' in 'Target.Cpu.Arch'" (`lang.gig` line 997 uses it) | a table of big-endian architectures in `hash/bits.gig` (`native_is_big`) |
-| `@intFromPtr` needs `unsafe` even for a safe `&T` | `const a = @intFromPtr(&x);` -> "'@intFromPtr' requires an 'unsafe' block" | wrap it (`hash/auto_hash.gig: addressOf`) |
-| `undefined` is unsafe | `@shuffle(u64, v, undefined, mask)` -> "'undefined' requires an 'unsafe' block" | pass the vector twice |
-| `testing.expectEqual(expected: anytype, actual: @TypeOf(expected))` rejects a literal `expected` with a run-time `actual` (Zig accepts) | `try expectEqual(0x1, f(x))` -> "unable to resolve comptime value ... must be comptime-known"; `expectEqual(@as(u16, 0x2880), f(@as(i16, 1)))` -> "expected type 'u16', found 'i16'" | `@as(T, literal)` of the actual's type. Suggestion for the `testing.gig` owner: take both operands `anytype` and peer-resolve |
-| The test runner stops at the first failing test of the run | with several failing tests only the first `FAIL` line appears | fix one at a time |
-| `std.mem.arrayGenerate*` is not comptime-capable (it writes through raw pointers) | `comptime std.mem.arrayGenerate(u32, 256, &f)` -> "unable to evaluate comptime expression" | `genTable(n - 1) ++ [1]T{ f(n - 1) }` with `@setEvalBranchQuota(100000)` works at comptime (used by `crc.gig`) |
-| `@typeInfo(@TypeOf(f)).@"fn".param_types` and `.return_type` work; `.pointer.size` is `.one`/`.many`/`.slice`/`.c` and `.pointer.attrs.is_raw` tells `*raw T` from `&T` | n/a | used by `verify.gig` and `auto_hash.gig` |
-| Compile time | The CRC catalogue instantiates about 110 generics with a 256-entry comptime table each | about 40 s for the `hash` filter; consider trimming `@setEvalBranchQuota` or gating rarely used CRCs if the suite gets slow |
+* **`Scratch` constant-folding & raw-pointer buffer filling:** Replaced by safe local `var buf: [N]T = @splat(0);` (never constant-folded, works at `comptime`) and Proposal 2's `U1` raw door `@ptrCast(&var_place)` when passing stack buffers to syscalls/FFI.
+* **Compound assignments & `**`:** All 17 compound assignment operators (`^=`, `+%=`, `<<=`, ...) and `**` array/string repetition are supported.
+* **Comptime table generation (`crc.gig`, `mem.arrayGenerate`):** `F1` array-producing `for (0..256) |i| ...` builds tables directly at `comptime` without `++` recursion or large branch quotas.
+* Still applicable rules: `anytype` parameters are written bare (`h: anytype`, carrying `unique` qualifiers automatically); `@intFromPtr` and `undefined` require `unsafe`.
 
 ## Requests for the owners of shared files
 

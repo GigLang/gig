@@ -41,15 +41,13 @@ pub const Poly1305 = struct {
         };
     }
 
-    const Sum = struct { u64, u1 };
-
-    fn add(a: u64, b: u64, c: u1) Sum {
+    fn add(a: u64, b: u64, c: u1) (u64, u1) {
         const v1 = @addWithOverflow(a, b);
         const v2 = @addWithOverflow(v1[0], c);
         return .{ v2[0], v1[1] | v2[1] };
     }
 
-    fn sub(a: u64, b: u64, c: u1) Sum {
+    fn sub(a: u64, b: u64, c: u1) (u64, u1) {
         const v1 = @subWithOverflow(a, b);
         const v2 = @subWithOverflow(v1[0], c);
         return .{ v2[0], v1[1] | v2[1] };
@@ -59,12 +57,12 @@ pub const Poly1305 = struct {
     const State = struct { r: [2]u64, h: [3]u64 };
 
     // One full block `m` of 16 bytes; the high bit is 0 for the last (padded) block and 1 for all others.
-    unsafe fn block(st: State, m: [*]raw const u8, hibit: u64) State {
+    fn block(st: State, m: []u8, hibit: u64) State {
         const r0 = st.r[0];
         const r1 = st.r[1];
 
-        const in0 = internal.loadInt(u64, m, .little);
-        const in1 = internal.loadInt(u64, m + 8, .little);
+        const in0 = internal.readInt(u64, m, .little, 0);
+        const in1 = internal.readInt(u64, m, .little, 8);
 
         // Add the input message to H
         const a0 = @addWithOverflow(st.h[0], in0);
@@ -106,7 +104,7 @@ pub const Poly1305 = struct {
         return .{ .r = st.r, .h = .{ x0[0], x1[0], g2b +% x1[1] } };
     }
 
-    unsafe fn fullBlock(st: State, m: [*]raw const u8) State {
+    fn fullBlock(st: State, m: []u8) State {
         return block(st, m, 1);
     }
 
@@ -118,8 +116,7 @@ pub const Poly1305 = struct {
     /// Zero-pad to align the next input to the first byte of a block
     pub fn pad(st: unique Poly1305) unique Poly1305 {
         if (st.leftover == 0) return move st;
-        const h = lastBlock(st.r, st.h, st.buf, st.leftover, 0, 1);
-        return with(move st, .{ .h = h, .leftover = 0 });
+        return with(move st, .{ .h = lastBlock(st.r, st.h, st.buf, st.leftover, 0, 1), .leftover = 0 });
     }
 
     // The block holding the last `leftover` bytes, followed by `marker` (1 for the end of the message, 0 for a
@@ -128,22 +125,14 @@ pub const Poly1305 = struct {
         if (if (marker != 0) leftover >= block_length else leftover > block_length) {
             @panic("Poly1305: invalid leftover length");
         }
-        const cell: struct { items: [block_length]u8 } = .{ .items = buf };
-        return unsafe blk: {
-            const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-            setTail(p, leftover, marker);
-            break :blk block(.{ .r = r, .h = h }, p, hibit).h;
-        };
-    }
-
-    // buf[leftover] = marker, zeros after it (or just zeros when the marker is 0).
-    unsafe fn setTail(p: [*]raw u8, leftover: usize, marker: u8) void {
+        var padded = buf;
+        var zero_from = leftover;
         if (marker != 0) {
-            p[leftover] = marker;
-            internal.fillBytes(p, 0, block_length, leftover + 1);
-        } else {
-            internal.fillBytes(p, 0, block_length, leftover);
+            padded[leftover] = marker;
+            zero_from += 1;
         }
+        for (zero_from..block_length) |i| padded[i] = 0;
+        return block(.{ .r = r, .h = h }, &padded, hibit).h;
     }
 
     pub fn final(st: unique Poly1305) [mac_length]u8 {
@@ -198,17 +187,9 @@ test "requiring a final reduction" {
     try std.testing.expectEqual(expected_mac, Poly1305.create(&msg, key));
 }
 
-fn pattern(i: usize) u8 {
-    return @truncate((i *% 7) +% 3);
-}
-
-fn keyByte(i: usize) u8 {
-    return @truncate(i +% 1);
-}
-
 test "messages of every length around the blocks (against the reference implementation of OpenSSL)" {
-    const key = std.mem.arrayGenerate(u8, 32, &keyByte);
-    const msg = std.mem.arrayGenerate(u8, 100, &pattern);
+    const key: [32]u8 = for (0..32) |i| @truncate(i +% 1);
+    const msg: [100]u8 = for (0..100) |i| @truncate((i *% 7) +% 3);
     try htest.assertEqual("1112131415161718191a1b1c1d1e1f20", &Poly1305.create(msg[0..0], key));
     try htest.assertEqual("14191e23252c32373940464b4d545a2f", &Poly1305.create(msg[0..1], key));
     try htest.assertEqual("0cf0018739100f7a0bba89be127d5d29", &Poly1305.create(msg[0..15], key));
@@ -226,8 +207,8 @@ test "messages of every length around the blocks (against the reference implemen
 }
 
 test "streaming and padding" {
-    const key = std.mem.arrayGenerate(u8, 32, &keyByte);
-    const msg = std.mem.arrayGenerate(u8, 100, &pattern);
+    const key: [32]u8 = for (0..32) |i| @truncate(i +% 1);
+    const msg: [100]u8 = for (0..100) |i| @truncate((i *% 7) +% 3);
     const whole = "c4a7673bc8a58265dd1e7d6fa5b05a4d";
     try htest.assertEqual(whole, &Poly1305.init(key).update(msg[0..1]).update(msg[1..17]).update(msg[17..17]).update(msg[17..63]).update(msg[63..100]).final());
     try htest.assertEqual(whole, &Poly1305.init(key).update(msg[0..16]).update(msg[16..32]).update(msg[32..100]).final());

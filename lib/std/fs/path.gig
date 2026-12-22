@@ -86,45 +86,36 @@ unsafe fn putByte(dst: [*]raw u8, at: usize, byte: u8) usize {
 
 // ---- join ----------------------------------------------------------------------------------------------
 
-/// The index of the first non-empty path, or `paths.len` when they are all empty.
-fn firstNonEmpty(paths: [][]u8, i: usize) usize {
-    if (i >= paths.len or paths[i].len != 0) return i;
-    tail return firstNonEmpty(paths, i + 1);
-}
-
-fn joinLen(paths: [][]u8, i: usize, prev: []u8, sum: usize, comptime sepPredicate: fn (u8) bool) usize {
-    if (i >= paths.len) return sum;
-    const this_path = paths[i];
-    if (this_path.len == 0) tail return joinLen(paths, i + 1, prev, sum, sepPredicate);
-    const prev_sep = sepPredicate(prev[prev.len - 1]);
-    const this_sep = sepPredicate(this_path[0]);
-    const add_sep: usize = @intFromBool(!prev_sep and !this_sep);
-    const body = if (prev_sep and this_sep) this_path.len - 1 else this_path.len;
-    tail return joinLen(paths, i + 1, this_path, sum + add_sep + body, sepPredicate);
-}
-
-unsafe fn joinFill(buf: [*]raw u8, paths: [][]u8, i: usize, prev: []u8, at: usize, separator: u8, comptime sepPredicate: fn (u8) bool) void {
-    if (i >= paths.len) return;
-    const this_path = paths[i];
-    if (this_path.len == 0) tail return joinFill(buf, paths, i + 1, prev, at, separator, sepPredicate);
-    const prev_sep = sepPredicate(prev[prev.len - 1]);
-    const this_sep = sepPredicate(this_path[0]);
-    const at1 = if (!prev_sep and !this_sep) putByte(buf, at, separator) else at;
-    const at2 = put(buf, at1, if (prev_sep and this_sep) this_path[1..] else this_path);
-    tail return joinFill(buf, paths, i + 1, this_path, at2, separator, sepPredicate);
-}
-
 /// This is different from mem.join in that the separator will not be repeated if
 /// it is found at the end or beginning of a pair of consecutive paths.
 fn joinSepMaybeZ(allocator: Allocator, separator: u8, comptime sepPredicate: fn (u8) bool, paths: [][]u8, zero: bool) Allocator.Error!unique OwnedSlice(u8) {
-    const first = firstNonEmpty(paths, 0);
+    var first: usize = 0;
+    while (first < paths.len and paths[first].len == 0) first += 1;
     // No path, or only empty ones: the result is empty (or just the terminator).
     if (first >= paths.len) return allocator.alloc(u8, @intFromBool(zero), 0);
-    const total = joinLen(paths, first + 1, paths[first], paths[first].len, sepPredicate) + @intFromBool(zero);
+
+    var prev = paths[first];
+    var total = prev.len + @intFromBool(zero);
+    for (paths[first + 1 ..]) |this_path| {
+        if (this_path.len == 0) continue;
+        const prev_sep = sepPredicate(prev[prev.len - 1]);
+        const this_sep = sepPredicate(this_path[0]);
+        total += @intFromBool(!prev_sep and !this_sep) + (if (prev_sep and this_sep) this_path.len - 1 else this_path.len);
+        prev = this_path;
+    }
+
     const buf = try allocator.alloc(u8, total, 0);
     unsafe {
-        const at = put(buf.ptr, 0, paths[first]);
-        joinFill(buf.ptr, paths, first + 1, paths[first], at, separator, sepPredicate);
+        var prev_p = paths[first];
+        var at = put(buf.ptr, 0, prev_p);
+        for (paths[first + 1 ..]) |this_path| {
+            if (this_path.len == 0) continue;
+            const prev_sep = sepPredicate(prev_p[prev_p.len - 1]);
+            const this_sep = sepPredicate(this_path[0]);
+            if (!prev_sep and !this_sep) at = putByte(buf.ptr, at, separator);
+            at = put(buf.ptr, at, if (prev_sep and this_sep) this_path[1..] else this_path);
+            prev_p = this_path;
+        }
     }
     return move buf;
 }
@@ -335,70 +326,23 @@ pub fn resolveAlloc(gpa: Allocator, paths: [][]u8) Allocator.Error!unique OwnedS
     return resolveAllocPosix(gpa, paths);
 }
 
-/// What the resolver has built so far in its work buffer: `len` bytes of path, how many leading `..`
-/// components must still be put in front of it, and whether the path became absolute.
-const Resolved = struct {
-    len: usize,
-    negative_count: usize,
-    is_abs: bool,
-};
-
-/// Removes the last component (and the `/` before it) from the `len` bytes in `buf`; returns the new length.
-unsafe fn popComponent(buf: [*]raw u8, len: usize) usize {
-    const ends_with_slash = buf[len - 1] == '/';
-    const shorter = len - 1;
-    if (ends_with_slash or shorter == 0) return shorter;
-    tail return popComponent(buf, shorter);
+/// The index of the first byte at or after `from` that is not a `'/'`.
+fn skipSlashes(s: []u8, from: usize) usize {
+    var i = from;
+    while (i < s.len and s[i] == '/') i += 1;
+    return i;
 }
 
-unsafe fn applyComponent(buf: [*]raw u8, st: Resolved, component: []u8) Resolved {
-    if (mem.eql(u8, component, ".")) return st;
-    if (mem.eql(u8, component, "..")) {
-        if (st.len == 0) {
-            return .{ .len = 0, .negative_count = st.negative_count + @intFromBool(!st.is_abs), .is_abs = st.is_abs };
-        }
-        return .{ .len = popComponent(buf, st.len), .negative_count = st.negative_count, .is_abs = st.is_abs };
-    }
-    if (st.len > 0 or st.is_abs) {
-        const at = putByte(buf, st.len, '/');
-        return .{ .len = put(buf, at, component), .negative_count = st.negative_count, .is_abs = st.is_abs };
-    }
-    return .{ .len = put(buf, st.len, component), .negative_count = st.negative_count, .is_abs = st.is_abs };
+/// The index of the first `'/'` at or after `from` (or `s.len`).
+fn skipComponent(s: []u8, from: usize) usize {
+    var i = from;
+    while (i < s.len and s[i] != '/') i += 1;
+    return i;
 }
 
-/// Folds the components of `paths[pi]` (from byte `pos`) and of the paths after it into `st`.
-unsafe fn resolveWalk(buf: [*]raw u8, paths: [][]u8, pi: usize, pos: usize, st: Resolved) Resolved {
-    if (pi >= paths.len) return st;
-    const p = paths[pi];
-    const st1: Resolved = if (pos == 0 and isAbsolutePosix(p)) .{ .len = 0, .negative_count = 0, .is_abs = true } else st;
-    const start = skipSlashes(p, pos);
-    if (start >= p.len) tail return resolveWalk(buf, paths, pi + 1, 0, st1);
-    const end = skipComponent(p, start);
-    const st2 = applyComponent(buf, st1, p[start..end]);
-    tail return resolveWalk(buf, paths, pi, end, st2);
-}
-
-/// The index of the first byte at or after `i` that is not a `'/'`.
-fn skipSlashes(s: []u8, i: usize) usize {
-    if (i >= s.len or s[i] != '/') return i;
-    tail return skipSlashes(s, i + 1);
-}
-
-/// The index of the first `'/'` at or after `i` (or `s.len`).
-fn skipComponent(s: []u8, i: usize) usize {
-    if (i >= s.len or s[i] == '/') return i;
-    tail return skipComponent(s, i + 1);
-}
-
-fn resolveBound(paths: [][]u8, i: usize, sum: usize) usize {
-    if (i >= paths.len) return sum;
-    tail return resolveBound(paths, i + 1, sum + paths[i].len + 1);
-}
-
-/// `count` times `"../"`, from byte `at`; returns the position after them.
-unsafe fn putUps(buf: [*]raw u8, at: usize, count: usize) usize {
-    if (count == 0) return at;
-    tail return putUps(buf, put(buf, at, "../"), count - 1);
+/// `count` times `"../"`, from byte `start`; returns the position after them.
+unsafe fn putUps(buf: [*]raw u8, start: usize, count: usize) usize {
+    return for (at = start; 0..count) |_| put(buf, at, "../");
 }
 
 /// Simulates a series of relative directory changes on a virtual filesystem that has no symlinks, returning the result
@@ -417,34 +361,64 @@ pub fn resolveAllocPosix(gpa: Allocator, paths: [][]u8) Allocator.Error!unique O
     std.debug.assert(paths.len > 0);
     // The work buffer: a resolved path is never longer than its inputs, `+1` per path for the `/` that can
     // start each of its components, plus one for the lone `/` or `.`.
-    const work = try gpa.alloc(u8, resolveBound(paths, 0, 1), 0);
-    const st = unsafe blk: {
-        break :blk resolveWalk(work.ptr, paths, 0, 0, .{ .len = 0, .negative_count = 0, .is_abs = false });
-    };
-    const out_len = if (st.len == 0)
-        (if (st.is_abs or st.negative_count == 0) 1 else 3 * st.negative_count - 1)
-    else
-        st.len + 3 * st.negative_count;
-    const result = gpa.alloc(u8, out_len, 0) catch |err| {
-        gpa.free(u8, move work);
-        return err;
-    };
+    const bound = for (sum: usize = 1; paths) |p| sum + p.len + 1;
+    const work = try gpa.alloc(u8, bound, 0);
+    defer gpa.free(u8, move work);
+
+    var len: usize = 0;
+    var negative_count: usize = 0;
+    var is_abs = false;
     unsafe {
-        if (st.len == 0) {
-            if (st.is_abs) {
+        for (paths) |p| {
+            if (isAbsolutePosix(p)) {
+                len = 0;
+                negative_count = 0;
+                is_abs = true;
+            }
+            var pos = skipSlashes(p, 0);
+            while (pos < p.len) {
+                const end = skipComponent(p, pos);
+                const component = p[pos..end];
+                if (mem.eql(u8, component, ".")) {
+                    // Nothing to change.
+                } else if (mem.eql(u8, component, "..")) {
+                    if (len == 0) {
+                        negative_count += @intFromBool(!is_abs);
+                    } else {
+                        while (len > 0) {
+                            len -= 1;
+                            if (work.ptr[len] == '/') break;
+                        }
+                    }
+                } else {
+                    if (len > 0 or is_abs) len = putByte(work.ptr, len, '/');
+                    len = put(work.ptr, len, component);
+                }
+                pos = skipSlashes(p, end);
+            }
+        }
+    }
+
+    const out_len = if (len == 0)
+        (if (is_abs or negative_count == 0) 1 else 3 * negative_count - 1)
+    else
+        len + 3 * negative_count;
+    const result = try gpa.alloc(u8, out_len, 0);
+    unsafe {
+        if (len == 0) {
+            if (is_abs) {
                 _ = putByte(result.ptr, 0, '/');
-            } else if (st.negative_count == 0) {
+            } else if (negative_count == 0) {
                 _ = putByte(result.ptr, 0, '.');
             } else {
-                const at = putUps(result.ptr, 0, st.negative_count - 1);
+                const at = putUps(result.ptr, 0, negative_count - 1);
                 _ = put(result.ptr, at, "..");
             }
         } else {
-            const at = putUps(result.ptr, 0, st.negative_count);
-            _ = put(result.ptr, at, work.asSlice()[0..st.len]);
+            const at = putUps(result.ptr, 0, negative_count);
+            _ = put(result.ptr, at, work.asSlice()[0..len]);
         }
     }
-    gpa.free(u8, move work);
     return move result;
 }
 
@@ -543,26 +517,30 @@ pub fn ComponentIterator(comptime path_type: PathType, comptime T: type) type {
             };
         }
 
-        fn skipSeps(path: []T, i: usize) usize {
-            if (i >= path.len or !path_type.isSep(T, path[i])) return i;
-            tail return skipSeps(path, i + 1);
+        fn skipSeps(path: []T, from: usize) usize {
+            var i = from;
+            while (i < path.len and path_type.isSep(T, path[i])) i += 1;
+            return i;
         }
 
-        fn skipName(path: []T, i: usize) usize {
-            if (i >= path.len or path_type.isSep(T, path[i])) return i;
-            tail return skipName(path, i + 1);
+        fn skipName(path: []T, from: usize) usize {
+            var i = from;
+            while (i < path.len and !path_type.isSep(T, path[i])) i += 1;
+            return i;
         }
 
-        /// Moves `i` back over separators, but never into the root.
-        fn backSeps(path: []T, i: usize, root_end_index: usize) usize {
-            if (i == root_end_index or !path_type.isSep(T, path[i - 1])) return i;
-            tail return backSeps(path, i - 1, root_end_index);
+        /// Moves `from` back over separators, but never into the root.
+        fn backSeps(path: []T, from: usize, root_end_index: usize) usize {
+            var i = from;
+            while (i > root_end_index and path_type.isSep(T, path[i - 1])) i -= 1;
+            return i;
         }
 
-        /// Moves `i` back over a name, but never into the root.
-        fn backName(path: []T, i: usize, root_end_index: usize) usize {
-            if (i == root_end_index or path_type.isSep(T, path[i - 1])) return i;
-            tail return backName(path, i - 1, root_end_index);
+        /// Moves `from` back over a name, but never into the root.
+        fn backName(path: []T, from: usize, root_end_index: usize) usize {
+            var i = from;
+            while (i > root_end_index and !path_type.isSep(T, path[i - 1])) i -= 1;
+            return i;
         }
 
         fn at(self: Self, start_index: usize, end_index: usize) Step {
@@ -747,11 +725,14 @@ fn testBasenamePosix(input: []u8, expected_output: []u8) !void {
     try testing.expectEqualSlices(u8, expected_output, basenamePosix(input));
 }
 
-/// The index of the last `needle` in `s[0..end]`, or null.
-fn lastIndexOfScalar(s: []u8, needle: u8, end: usize) ?usize {
-    if (end == 0) return null;
-    if (s[end - 1] == needle) return end - 1;
-    tail return lastIndexOfScalar(s, needle, end - 1);
+/// The index of the last `needle` in `s`, or null.
+fn lastIndexOfScalar(s: []u8, needle: u8) ?usize {
+    var i = s.len;
+    while (i > 0) {
+        i -= 1;
+        if (s[i] == needle) return i;
+    }
+    return null;
 }
 
 /// Searches for a file extension separated by a `.` and returns the string after that `.`.
@@ -770,7 +751,7 @@ fn lastIndexOfScalar(s: []u8, needle: u8, end: usize) ?usize {
 /// pointer address range of `path`, even if it is length zero.
 pub fn extension(path: []u8) []u8 {
     const filename = basename(path);
-    const index = lastIndexOfScalar(filename, '.', filename.len) orelse return path[path.len..];
+    const index = lastIndexOfScalar(filename, '.') orelse return path[path.len..];
     if (index == 0) return path[path.len..];
     return filename[index..];
 }
@@ -827,7 +808,7 @@ test extension {
 /// - "hello/world/lib"        => "lib"
 pub fn stem(path: []u8) []u8 {
     const filename = basename(path);
-    const index = lastIndexOfScalar(filename, '.', filename.len) orelse return filename;
+    const index = lastIndexOfScalar(filename, '.') orelse return filename;
     if (index == 0) return filename;
     return filename[0..index];
 }
@@ -875,34 +856,36 @@ pub fn relativeAlloc(gpa: Allocator, cwd: []u8, from: []u8, to: []u8) Allocator.
     return relativeAllocPosix(gpa, cwd, from, to);
 }
 
-/// How the path from one resolved path to another goes: `up` times `../`, then `to[rest..]`.
-const Relative = struct {
-    up: usize,
-    rest: usize,
-};
-
-/// The number of components in `s[i..]`.
-fn countComponents(s: []u8, i: usize) usize {
-    const start = skipSlashes(s, i);
-    if (start >= s.len) return 0;
-    return 1 + countComponents(s, skipComponent(s, start));
+/// The number of components in `s[from..]`.
+fn countComponents(s: []u8, from: usize) usize {
+    var count: usize = 0;
+    var i = skipSlashes(s, from);
+    while (i < s.len) : (i = skipSlashes(s, skipComponent(s, i))) count += 1;
+    return count;
 }
 
-/// Walks the components of the resolved paths `from` (at `fi`) and `to` (at `ti`) while they agree.
-fn relativeWalk(from: []u8, to: []u8, fi: usize, ti: usize) Relative {
-    const from_start = skipSlashes(from, fi);
-    const to_start = skipSlashes(to, ti);
-    // `from` is used up: what is left of `to` is the answer.
-    if (from_start >= from.len) return .{ .up = 0, .rest = to_start };
-    const from_end = skipComponent(from, from_start);
-    if (to_start < to.len) {
-        const to_end = skipComponent(to, to_start);
-        if (mem.eql(u8, from[from_start..from_end], to[to_start..to_end])) {
-            tail return relativeWalk(from, to, from_end, to_end);
+/// Walks the components of the resolved paths `from` and `to` while they agree; returns `(up, rest)`
+/// (`up` times `../`, then `to[rest..]`).
+fn relativeWalk(from: []u8, to: []u8) (usize, usize) {
+    var fi: usize = 0;
+    var ti: usize = 0;
+    while (true) {
+        const from_start = skipSlashes(from, fi);
+        const to_start = skipSlashes(to, ti);
+        // `from` is used up: what is left of `to` is the answer.
+        if (from_start >= from.len) return .{ 0, to_start };
+        const from_end = skipComponent(from, from_start);
+        if (to_start < to.len) {
+            const to_end = skipComponent(to, to_start);
+            if (mem.eql(u8, from[from_start..from_end], to[to_start..to_end])) {
+                fi = from_end;
+                ti = to_end;
+                continue;
+            }
         }
+        // They differ here: go up out of every remaining component of `from`, then down into `to`.
+        return .{ 1 + countComponents(from, from_end), to_start };
     }
-    // They differ here: go up out of every remaining component of `from`, then down into `to`.
-    return .{ .up = 1 + countComponents(from, from_end), .rest = to_start };
 }
 
 /// Returns the non-absolute path from `from` to `to` according to POSIX rules as an allocated slice.
@@ -915,32 +898,25 @@ fn relativeWalk(from: []u8, to: []u8, fi: usize, ti: usize) Relative {
 /// Gig: the caller owns the result (`gpa.free(u8, move result)`).
 pub fn relativeAllocPosix(gpa: Allocator, cwd: []u8, from: []u8, to: []u8) Allocator.Error!unique OwnedSlice(u8) {
     const resolved_from = try resolveAllocPosix(gpa, &.{ cwd, from });
-    const resolved_to = resolveAllocPosix(gpa, &.{ cwd, to }) catch |err| {
-        gpa.free(u8, move resolved_from);
-        return err;
-    };
+    defer gpa.free(u8, move resolved_from);
+    const resolved_to = try resolveAllocPosix(gpa, &.{ cwd, to });
+    defer gpa.free(u8, move resolved_to);
     const f = resolved_from.asSlice();
     const t = resolved_to.asSlice();
-    const rel = relativeWalk(f, t, 0, 0);
-    const tail_len = t.len - rel.rest;
+    const up, const rest = relativeWalk(f, t);
+    const tail_len = t.len - rest;
     // Going up and then nowhere: the last `../` loses its slash.
-    const out_len = if (rel.up == 0) tail_len else 3 * rel.up + tail_len - @intFromBool(tail_len == 0);
-    const result = gpa.alloc(u8, out_len, 0) catch |err| {
-        gpa.free(u8, move resolved_from);
-        gpa.free(u8, move resolved_to);
-        return err;
-    };
+    const out_len = if (up == 0) tail_len else 3 * up + tail_len - @intFromBool(tail_len == 0);
+    const result = try gpa.alloc(u8, out_len, 0);
     unsafe {
-        if (rel.up > 0 and tail_len == 0) {
-            const at = putUps(result.ptr, 0, rel.up - 1);
+        if (up > 0 and tail_len == 0) {
+            const at = putUps(result.ptr, 0, up - 1);
             _ = put(result.ptr, at, "..");
         } else {
-            const at = putUps(result.ptr, 0, rel.up);
-            _ = put(result.ptr, at, t[rel.rest..]);
+            const at = putUps(result.ptr, 0, up);
+            _ = put(result.ptr, at, t[rest..]);
         }
     }
-    gpa.free(u8, move resolved_from);
-    gpa.free(u8, move resolved_to);
     return move result;
 }
 
@@ -992,23 +968,20 @@ fn testPosixWalk(path: []u8, root_len: usize, root_end_index: usize, root: ?[]u8
     }
     {
         try testing.expect(it.previous() == null);
-
         _ = try expectComponent(it.next(), "a", a);
 
-        const first = try expectComponent(it.first(), "a", a);
-        try testing.expect(first.previous() == null);
-
-        const second = try expectComponent(first.next(), "b", ab);
-        const third = try expectComponent(second.next(), "c", abc);
-        try testing.expect(third.next() == null);
+        var cur = try expectComponent(it.first(), "a", a);
+        try testing.expect(cur.previous() == null);
+        cur = try expectComponent(cur.next(), "b", ab);
+        cur = try expectComponent(cur.next(), "c", abc);
+        try testing.expect(cur.next() == null);
     }
     {
-        const last = try expectComponent(it.last(), "c", abc);
-        try testing.expect(last.next() == null);
-
-        const second_to_last = try expectComponent(last.previous(), "b", ab);
-        const third_to_last = try expectComponent(second_to_last.previous(), "a", a);
-        try testing.expect(third_to_last.previous() == null);
+        var cur = try expectComponent(it.last(), "c", abc);
+        try testing.expect(cur.next() == null);
+        cur = try expectComponent(cur.previous(), "b", ab);
+        cur = try expectComponent(cur.previous(), "a", a);
+        try testing.expect(cur.previous() == null);
     }
 }
 

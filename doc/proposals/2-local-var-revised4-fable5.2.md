@@ -10,6 +10,12 @@
 | Compiler state | `136dadbd`, the commit that renames ZIR to GIR. It changes names only: the line numbers cited are also those of `c79effb9`. |
 | Evidence | Reading of the sources only. Nothing was compiled or run. Section 12 lists what is assumed. |
 
+> **Implementation Status (`src/`):** Fully implemented (including [`review5`](2-local-var-review5-fable5.2.md) items). Exact compiler behavior where `src/` refines or extends this plan:
+> - **Section 9 coexistence:** Proposal 1's `F3` fold (`Stages 1, 2a, 2b`) and `F2` `..@splat(v)` were **retained** alongside `var`, `while (cond) : (step)`, and `**`.
+> - **Place steps (`P2`, `P4`):** `comptime`-known `[i]` indexing is also accepted on tuple `var`s; inside `unsafe`, mutable raw-pointer `var`s (`*raw T`, `[*]raw T`, `[]raw T`) also project directly via `.field`/`[i]`. Plain non-affine scalar fields of a same-file/raw-free `var b: unique Box` may be assigned directly (`P4` checks whether the assigned sub-place is affine, while `P3` guards raw-pointer invariants).
+> - **Raw door (`U1`) & variadics (`W3`):** `@ptrCast(&place)` also implies `const_cast` for optional mutable raw pointer targets (`?*raw U`, `?[*]raw U`, `?[]raw U`). `@cVaStart()` is permitted in safe variadic functions (`var ap = @cVaStart();`), while `@cVaArg`, `@cVaCopy`, and `@cVaEnd` require `unsafe`.
+> - **`.wipe_on_drop` (`W5`) & temporaries (`review5` `F5`, `N2`):** `var` slots of `.wipe_on_drop` types are wiped before overwrite and on scope exit (unnamed rvalue temporaries without a pointer-backed slot are not wiped); borrowing an unbound owned temporary and `unique` on scalars/vectors are rejected. See [gig-migration.md](../gig-migration.md) and [zig-keywords.md](../zig-keywords.md#11b-var).
+
 This is a complete specification; it does not need the earlier plans beside it. The surface is that of v1:
 `var` for locals, `=`, the compound operators, the `while` continue step, and `&x` read-only. The
 architecture is that of v2 to v7. Section 2 lists what differs from v7 and from v6, and why.

@@ -929,40 +929,23 @@ pub fn Generic(comptime W: type, comptime algorithm: Algorithm(W)) type {
         const Self = @This();
         const I = if (@bitSizeOf(W) < 8) u8 else W;
 
-        // WALL: Gig cannot assign array elements, not even at compile time; the table is the concatenation
-        // of 256 one-element arrays, one per index (`entry`).
-        const lookup_table = blk: {
-            @setEvalBranchQuota(100000);
-            break :blk genTable(256);
-        };
-
-        fn genTable(comptime n: usize) [n]I {
-            if (n == 0) return .{};
-            return genTable(n - 1) ++ [1]I{entry(n - 1)};
-        }
+        const lookup_table: [256]I = for (0..256) |i| entry(i);
 
         fn entry(i: usize) I {
             const poly = reflect(algorithm.polynomial);
             const start: I = @intCast(i);
-            if (algorithm.reflect_input) return entryReflected(start, poly, 0);
-            return entryDirect(start << (@bitSizeOf(I) - 8), poly, 0);
-        }
-
-        fn entryReflected(crc: I, poly: I, j: usize) I {
-            if (j >= 8) return crc;
-            tail return entryReflected((crc >> 1) ^ (if ((crc & 1) == 1) poly else 0), poly, j + 1);
-        }
-
-        fn entryDirect(crc: I, poly: I, j: usize) I {
-            if (j >= 8) return crc;
-            tail return entryDirect((crc << 1) ^ (if (((crc >> (@bitSizeOf(I) - 1)) & 1) == 1) poly else 0), poly, j + 1);
+            if (algorithm.reflect_input) {
+                return for (crc = start; 0..8) |_|
+                    (crc >> 1) ^ (if ((crc & 1) == 1) poly else 0);
+            }
+            return for (crc = start << (@bitSizeOf(I) - 8); 0..8) |_|
+                (crc << 1) ^ (if (((crc >> (@bitSizeOf(I) - 1)) & 1) == 1) poly else 0);
         }
 
         crc: I,
 
         pub fn init() unique Self {
-            const initial = reflect(algorithm.initial);
-            return .{ .crc = initial };
+            return .{ .crc = reflect(algorithm.initial) };
         }
 
         fn tableEntry(index: I) I {
@@ -971,27 +954,22 @@ pub fn Generic(comptime W: type, comptime algorithm: Algorithm(W)) type {
         }
 
         pub fn update(self: unique Self, bytes: []u8) unique Self {
-            const crc = updateFrom(self.crc, bytes, 0);
-            return with(move self, .{ .crc = crc });
-        }
-
-        fn updateFrom(crc: I, bytes: []u8, i: usize) I {
-            if (i >= bytes.len) return crc;
-            const next = if (@bitSizeOf(I) <= 8)
-                tableEntry(crc ^ bytes[i])
-            else if (algorithm.reflect_input)
-                tableEntry(crc ^ bytes[i]) ^ (crc >> 8)
-            else
-                tableEntry((crc >> (@bitSizeOf(I) - 8)) ^ bytes[i]) ^ (crc << 8);
-            tail return updateFrom(next, bytes, i + 1);
+            const next_crc = for (c = self.crc; bytes) |b|
+                if (@bitSizeOf(I) <= 8)
+                    tableEntry(c ^ b)
+                else if (algorithm.reflect_input)
+                    tableEntry(c ^ b) ^ (c >> 8)
+                else
+                    tableEntry((c >> (@bitSizeOf(I) - 8)) ^ b) ^ (c << 8);
+            return with(move self, .{ .crc = next_crc });
         }
 
         /// The checksum of everything fed so far.
         pub fn final(self: &Self) W {
-            const c0: I = self.crc;
-            const c1: I = if (algorithm.reflect_input != algorithm.reflect_output) @bitReverse(c0) else c0;
-            const c2: I = if (!algorithm.reflect_output) c1 >> (@bitSizeOf(I) - @bitSizeOf(W)) else c1;
-            return @intCast(c2 ^ @as(I, algorithm.xor_output));
+            var c: I = self.crc;
+            if (algorithm.reflect_input != algorithm.reflect_output) c = @bitReverse(c);
+            if (!algorithm.reflect_output) c >>= @bitSizeOf(I) - @bitSizeOf(W);
+            return @intCast(c ^ @as(I, algorithm.xor_output));
         }
 
         pub fn hash(bytes: []u8) W {

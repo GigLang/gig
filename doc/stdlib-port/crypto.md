@@ -25,15 +25,7 @@ gig test --test-filter crypto --zig-lib-dir lib --cache-dir "$(mktemp -d)" lib/s
 
 ## How the code is built
 
-Everything that fills a buffer goes through the scratch-cell pattern of `doc/stdlib-porting.md`
-("Writing into memory"). `lib/std/crypto/internal.gig` (private) has the shared pieces: `rotr`/`rotl`,
-`readInt`/`loadInt`, and the buffering step of the block hashes, `absorb` (Merkle-Damgard: a block is
-compressed as soon as it is complete) and `absorbKeepLast` (a block is compressed only when more input follows:
-BLAKE2, SHA-3, BLAKE3), which take the compression function as a compile-time argument. Compression
-functions are `unsafe fn(state, block_ptr)` over a scratch message schedule; each is a tail-recursive loop, so
-there is no stack growth and no `var`. Hashing ten million bytes in updates of 1 KiB takes, in the default
-build of the native backend: MD5 0.09 s, SHA-512 0.13 s, BLAKE2b 0.14 s, SHA-1 0.15 s, SHA-256 0.20 s, BLAKE3
-0.21 s, BLAKE2s 0.23 s, SHA3-256 0.43 s (about 25 to 100 MB/s).
+Following Proposals 1 and 2, fixed-size digests, message schedules, round keys, and keystream blocks are built directly in safe local `var` arrays, `F1` array-producing `for (0..N) |i| ...` expressions, and `F3` folds rather than `Scratch` raw-pointer cells (enabling `comptime` evaluation of pure hashes and ciphers as well). `lib/std/crypto/internal.gig` (private) has the shared pieces: `rotr`/`rotl`, `readInt`/`loadInt`, `wordsToBytes`, and the buffering helpers `absorb` (Merkle-Damgard) and `absorbKeepLast` (BLAKE2, SHA-3, BLAKE3). Compression and permutation functions iterate with local `var` / `while` / `for` loops and compound assignments (`^=`, `+%=`, `<<=`), while `crypto/random.gig` uses Proposal 2's `U1` raw door (`@ptrCast(&buf)`) for `getrandom`. Hashing ten million bytes in updates of 1 KiB takes, in the default build of the native backend: MD5 0.09 s, SHA-512 0.13 s, BLAKE2b 0.14 s, SHA-1 0.15 s, SHA-256 0.20 s, BLAKE3 0.21 s, BLAKE2s 0.23 s, SHA3-256 0.43 s (about 25 to 100 MB/s).
 
 ## Ported
 
@@ -75,19 +67,8 @@ from 0 to 299, so every block and padding boundary) matches Python's `hashlib`.
 | `tls.zig`, `Certificate.zig`, `Certificate/Bundle*.zig` | 6000 lines | need `std.Io`, `std.net`, `std.fs`, `std.fmt`, time | DEPENDS (Io and fs batches) |
 | `crypto.secureZero`, `SideChannelsMitigations`, `timing_safe.classify/declassify` | small | `volatile` slices and Valgrind client requests do not exist; a consumed `unique` value cannot be observed afterwards | OUT-OF-SCOPE |
 
-## Language and compiler findings
+## Historical findings from the initial port (and post-proposal status)
 
-| Operation | Symptom | Instead |
-|---|---|---|
-| `const a = "ab" ** 3;` (compiler finding: probably the tokenizer reads `**` as two operators; `++` works) | `binary operator '*' has whitespace on one side, but not the other` | `const x: [1000]u8 = @splat('a')` |
-| `Target.Cpu.Arch.endian()` | no such member | `internal.native_endian` lists the big-endian architectures |
-| a safe function that takes a raw pointer to build an array (`arrayGenerateCtx` with a callback that dereferences it) | the callback must be safe: `arrayGenerateCtx` calls it outside `unsafe` | pass a slice (`block[0..n]` in `unsafe`) or a copy of the data as the context |
-| two separate anonymous struct types for the context and the parameter of the callback | `expected type '...f__struct_350', found '...struct_349'` | name the context type (`fn Ctx(comptime N: usize) type`) |
-| `const d = comptime Sha256.hash("abc", .{});` | `unable to evaluate comptime expression` at `dst[i] = src[i]` ("operation is runtime due to this operand"): a raw-pointer write into a local scratch struct is not evaluated at comptime | none; compute at run time (compiler finding: the comptime evaluator does not do raw-pointer writes into a local scratch struct) |
-| `std.testing.refAllDecls(stream)` where `stream.chacha.ChaCha20IETF = variants.ChaCha20IETF` and `variants` is a private `@import` | the tests of the imported file are not run (only the decls that are evaluated reach it) | import the file in a top-level `const` and `refAllDecls` it too (`crypto.gig` does) |
-| `const n = lengthOf(@TypeOf(x));` used as a `comptime` argument | `unable to resolve comptime value` | `const n = comptime lengthOf(@TypeOf(x));` |
-| a `unique` struct as the field of a `unique` struct | the field must be written `unique Hash`; the owner's `update` then rebuilds the owner with a struct literal | `.{ .o_key_pad = pad, .hash = ctx.hash.update(msg) }` |
-
-The two rows marked "compiler finding" are the ones that look like compiler limitations; the others are
-language rules that cost time. Minimal repros: the lines in the first column, in a `pub fn main`
-(`comptime Sha256.hash("abc", .{})` needs `std.crypto.hash.sha2.Sha256` from this branch).
+* **`"ab" ** 3` (array/string repetition):** Fixed and active in the compiler alongside `F2` `..@splat(v)`.
+* **Comptime hashing & array builders (`Sha256.hash`, `Blake2`, `arrayGenerateCtx`):** Resolved by replacing `Scratch` raw-pointer writes and callback wrappers with safe local `var` arrays and `F1` array-producing `for` expressions, which evaluate directly at `comptime`.
+* Still applicable rules: `std.testing.refAllDecls` only visits evaluated public declarations; `unique` fields inside `unique` structs use `with(move self, ...)` (`F7`) or struct reconstruction.

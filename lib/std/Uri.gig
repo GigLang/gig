@@ -20,7 +20,6 @@ const testing = std.testing;
 const Uri = @This();
 const Allocator = std.mem.Allocator;
 const OwnedSlice = std.mem.OwnedSlice;
-const textbuf = @import("textbuf.gig");
 
 scheme: []u8,
 user: ?Component = null,
@@ -53,7 +52,7 @@ pub const Component = union(enum) {
     /// The text of the component with percent-escapes decoded, in an array of capacity `N`, with its length.
     /// Zig's version returns a slice of the caller's buffer (or of the original string when nothing is
     /// escaped).
-    pub fn toRaw(component: Component, comptime N: usize) error{NoSpaceLeft}!struct { [N]u8, usize } {
+    pub fn toRaw(component: Component, comptime N: usize) error{NoSpaceLeft}!([N]u8, usize) {
         return switch (component) {
             .@"raw" => |raw_text| copyBytes(N, raw_text),
             .percent_encoded => |percent_encoded| percentDecode(N, percent_encoded),
@@ -101,19 +100,40 @@ pub const Component = union(enum) {
 
     /// `raw` percent-encoded: each byte for which `isValidChar` is false becomes `%XX` (upper case hex).
     /// The result is an array of capacity `N` and its length. Zig: `percentEncode(writer, @"raw", isValidChar)`.
-    pub fn percentEncode(comptime N: usize, raw_text: []u8, isValidChar: &fn (u8) bool) error{NoSpaceLeft}!struct { [N]u8, usize } {
-        const cell: struct { items: [N]u8 } = .{ .items = @splat(runtimeZero()) };
-        const len = unsafe blk: {
-            const dst: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-            break :blk try writeEncodedChecked(raw_text, isValidChar, dst, N, 0, 0);
-        };
-        return .{ cell.items, len };
+    pub fn percentEncode(comptime N: usize, raw_text: []u8, isValidChar: &fn (u8) bool) error{NoSpaceLeft}!([N]u8, usize) {
+        if (N == 0) {
+            return if (raw_text.len == 0) .{ .{}, 0 } else error.NoSpaceLeft;
+        }
+        var out: [N]u8 = @splat(0);
+        var di: usize = 0;
+        for (raw_text) |c| {
+            if (isValidChar(c)) {
+                if (di + 1 > N) return error.NoSpaceLeft;
+                out[di] = c;
+                di += 1;
+            } else {
+                if (di + 3 > N) return error.NoSpaceLeft;
+                out[di] = '%';
+                out[di + 1] = hex_digits[c >> 4];
+                out[di + 2] = hex_digits[c & 15];
+                di += 3;
+            }
+        }
+        return .{ out, di };
     }
 
     /// As `percentEncode`, into a buffer that `allocator` provides.
     pub fn percentEncodeAlloc(allocator: Allocator, raw_text: []u8, isValidChar: &fn (u8) bool) Allocator.Error!unique OwnedSlice(u8) {
-        const initial = try allocator.alloc(u8, raw_text.len, 0);
-        return encodeAllocFrom(allocator, raw_text, isValidChar, 0, move initial, 0);
+        var list = try std.ArrayList(u8).initCapacity(allocator, raw_text.len);
+        for (raw_text) |c| {
+            if (isValidChar(c)) {
+                list = try list.append(c);
+            } else {
+                const esc = [3]u8{ '%', hex_digits[c >> 4], hex_digits[c & 15] };
+                list = try list.appendSlice(&esc);
+            }
+        }
+        return list.toOwnedSlice();
     }
 };
 
@@ -124,120 +144,105 @@ fn encodedAlloc(allocator: Allocator, component: Component, isValidChar: &fn (u8
     };
 }
 
-fn copyBytes(comptime N: usize, bytes: []u8) error{NoSpaceLeft}!struct { [N]u8, usize } {
+fn copyBytes(comptime N: usize, bytes: []u8) error{NoSpaceLeft}!([N]u8, usize) {
     if (bytes.len > N) return error.NoSpaceLeft;
-    const result = textbuf.arrayWritten(u8, N, 0, bytes, &writeCopy);
-    return .{ result[0], result[1] };
+    if (N == 0) return .{ .{}, 0 };
+    var out: [N]u8 = @splat(0);
+    for (bytes, 0..) |b, i| out[i] = b;
+    return .{ out, bytes.len };
 }
 
 fn copyBytesAlloc(allocator: Allocator, bytes: []u8) Allocator.Error!unique OwnedSlice(u8) {
-    return textbuf.ownedWritten(u8, allocator, bytes.len, 0, bytes, &writeCopy);
-}
-
-unsafe fn writeCopy(bytes: []u8, dst: [*]raw u8) usize {
-    return putBytes(dst, 0, bytes, 0);
-}
-
-/// Stores `bytes[i..]` at `dst[di..]`; returns where the next byte goes.
-unsafe fn putBytes(dst: [*]raw u8, di: usize, bytes: []u8, i: usize) usize {
-    if (i >= bytes.len) return di;
-    dst[di] = bytes[i];
-    tail return putBytes(dst, di + 1, bytes, i + 1);
+    var out = try allocator.alloc(u8, bytes.len, 0);
+    for (bytes, 0..) |b, i| out = out.set(i, b);
+    return move out;
 }
 
 const hex_digits = "0123456789ABCDEF";
 
-fn runtimeZero() u8 {
-    return 0;
+fn percentEncodedLen(raw_text: []u8, isValidChar: &fn (u8) bool) usize {
+    return for (len: usize = 0; raw_text) |c| len + (if (isValidChar(c)) @as(usize, 1) else 3);
 }
 
-unsafe fn writeEncodedChecked(raw_text: []u8, isValidChar: &fn (u8) bool, dst: [*]raw u8, cap: usize, i: usize, di: usize) error{NoSpaceLeft}!usize {
-    if (i >= raw_text.len) return di;
-    const c = raw_text[i];
-    if (isValidChar(c)) {
-        if (di + 1 > cap) return error.NoSpaceLeft;
-        dst[di] = c;
-        tail return writeEncodedChecked(raw_text, isValidChar, dst, cap, i + 1, di + 1);
-    }
-    if (di + 3 > cap) return error.NoSpaceLeft;
-    dst[di] = '%';
-    dst[di + 1] = hex_digits[c >> 4];
-    dst[di + 2] = hex_digits[c & 15];
-    tail return writeEncodedChecked(raw_text, isValidChar, dst, cap, i + 1, di + 3);
+fn putBytesOwned(out_in: unique OwnedSlice(u8), start: usize, bytes: []u8) (unique OwnedSlice(u8), usize) {
+    var out = move out_in;
+    for (bytes, 0..) |b, k| out = out.set(start + k, b);
+    return .{ move out, start + bytes.len };
 }
 
-fn encodeAllocFrom(
-    allocator: Allocator,
-    raw_text: []u8,
-    isValidChar: &fn (u8) bool,
-    i: usize,
-    buf: unique OwnedSlice(u8),
-    di: usize,
-) Allocator.Error!unique OwnedSlice(u8) {
-    if (i >= raw_text.len) {
-        if (di == buf.len) return move buf;
-        return allocator.realloc(u8, move buf, di, 0);
-    }
-    const c = raw_text[i];
-    const valid = isValidChar(c);
-    const need: usize = if (valid) 1 else 3;
-    const grown = if (di + need > buf.len) blk: {
-        const doubled = if (buf.len == 0) @as(usize, 16) else buf.len * 2;
-        const new_cap = if (doubled >= di + need) doubled else di + need;
-        break :blk try allocator.realloc(u8, move buf, new_cap, 0);
-    } else move buf;
-    unsafe {
-        if (valid) {
-            grown.ptr[di] = c;
+fn putEncodedOwned(out_in: unique OwnedSlice(u8), start: usize, raw_text: []u8, isValidChar: &fn (u8) bool) (unique OwnedSlice(u8), usize) {
+    var out = move out_in;
+    var di = start;
+    for (raw_text) |c| {
+        if (isValidChar(c)) {
+            out = out.set(di, c);
+            di += 1;
         } else {
-            grown.ptr[di] = '%';
-            grown.ptr[di + 1] = hex_digits[c >> 4];
-            grown.ptr[di + 2] = hex_digits[c & 15];
+            out = out.set(di, '%');
+            out = out.set(di + 1, hex_digits[c >> 4]);
+            out = out.set(di + 2, hex_digits[c & 15]);
+            di += 3;
         }
     }
-    tail return encodeAllocFrom(allocator, raw_text, isValidChar, i + 1, move grown, di + need);
+    return .{ move out, di };
 }
 
 /// The value of the escape `%XX` at `input[i..]`, if it is one.
 fn escapeAt(input: []u8, i: usize) ?u8 {
-    if (i + 3 > input.len) return null;
-    if (input[i] != '%') return null;
+    if (i + 3 > input.len or input[i] != '%') return null;
     const hi = std.parse.charToDigit(input[i + 1], 16) catch return null;
     const lo = std.parse.charToDigit(input[i + 2], 16) catch return null;
     return (hi << 4) | lo;
 }
 
-fn decodedLen(input: []u8, i: usize, len: usize) usize {
-    if (i >= input.len) return len;
-    tail return decodedLen(input, i + if (escapeAt(input, i) != null) @as(usize, 3) else 1, len + 1);
-}
-
-unsafe fn writeDecoded(input: []u8, dst: [*]raw u8) usize {
-    return writeDecodedFrom(input, dst, 0, 0);
-}
-
-unsafe fn writeDecodedFrom(input: []u8, dst: [*]raw u8, i: usize, di: usize) usize {
-    if (i >= input.len) return di;
-    if (escapeAt(input, i)) |byte| {
-        dst[di] = byte;
-        tail return writeDecodedFrom(input, dst, i + 3, di + 1);
+fn decodedLen(input: []u8) usize {
+    var i: usize = 0;
+    var len: usize = 0;
+    while (i < input.len) : (len += 1) {
+        i += if (escapeAt(input, i) != null) 3 else 1;
     }
-    dst[di] = input[i];
-    tail return writeDecodedFrom(input, dst, i + 1, di + 1);
+    return len;
 }
 
 /// Percent decodes all %XX where XX is a valid hex number, into an array of capacity `N`, returned with the
 /// length of the decoded text. Zig: `percentDecodeBackwards(output, input)` and `percentDecodeInPlace(buffer)`,
 /// which rewrite a buffer.
-pub fn percentDecode(comptime N: usize, input: []u8) error{NoSpaceLeft}!struct { [N]u8, usize } {
-    if (decodedLen(input, 0, 0) > N) return error.NoSpaceLeft;
-    const result = textbuf.arrayWritten(u8, N, 0, input, &writeDecoded);
-    return .{ result[0], result[1] };
+pub fn percentDecode(comptime N: usize, input: []u8) error{NoSpaceLeft}!([N]u8, usize) {
+    if (N == 0) {
+        return if (input.len == 0) .{ .{}, 0 } else error.NoSpaceLeft;
+    }
+    var out: [N]u8 = @splat(0);
+    var i: usize = 0;
+    var di: usize = 0;
+    while (i < input.len) {
+        if (di >= N) return error.NoSpaceLeft;
+        if (escapeAt(input, i)) |byte| {
+            out[di] = byte;
+            i += 3;
+        } else {
+            out[di] = input[i];
+            i += 1;
+        }
+        di += 1;
+    }
+    return .{ out, di };
 }
 
 /// Percent decodes all %XX where XX is a valid hex number, into a buffer that `allocator` provides.
 pub fn percentDecodeAlloc(allocator: Allocator, input: []u8) Allocator.Error!unique OwnedSlice(u8) {
-    return textbuf.ownedWritten(u8, allocator, decodedLen(input, 0, 0), 0, input, &writeDecoded);
+    var out = try allocator.alloc(u8, decodedLen(input), 0);
+    var i: usize = 0;
+    var di: usize = 0;
+    while (i < input.len) : (di += 1) {
+        if (escapeAt(input, i)) |byte| {
+            out = out.set(di, byte);
+            i += 3;
+        } else {
+            out = out.set(di, input[i]);
+            i += 1;
+        }
+    }
+    return move out;
 }
 
 pub const ParseError = error{ UnexpectedCharacter, InvalidFormat, InvalidPort, InvalidHostName };
@@ -245,25 +250,28 @@ pub const ParseError = error{ UnexpectedCharacter, InvalidFormat, InvalidPort, I
 // ---- searching ---------------------------------------------------------------------------------------------------
 
 fn findScalarPos(s: []u8, start: usize, c: u8) ?usize {
-    if (start >= s.len) return null;
-    if (s[start] == c) return start;
-    tail return findScalarPos(s, start + 1, c);
+    var i = start;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == c) return i;
+    }
+    return null;
 }
 
 fn findLastScalar(s: []u8, c: u8) ?usize {
-    return findLastScalarBefore(s, s.len, c);
-}
-
-fn findLastScalarBefore(s: []u8, end: usize, c: u8) ?usize {
-    if (end == 0) return null;
-    if (s[end - 1] == c) return end - 1;
-    tail return findLastScalarBefore(s, end - 1, c);
+    var i = s.len;
+    while (i > 0) {
+        i -= 1;
+        if (s[i] == c) return i;
+    }
+    return null;
 }
 
 fn findAnyPos(s: []u8, start: usize, set: []u8) ?usize {
-    if (start >= s.len) return null;
-    if (std.mem.indexOfScalar(u8, set, s[start]) != null) return start;
-    tail return findAnyPos(s, start + 1, set);
+    var i = start;
+    while (i < s.len) : (i += 1) {
+        if (std.mem.indexOfScalar(u8, set, s[i]) != null) return i;
+    }
+    return null;
 }
 
 /// Parses the URI or returns an error. This function is not compliant, but is required to parse
@@ -347,32 +355,31 @@ fn parseAuthority(authority: []u8) ParseError!Authority {
     }
 
     const last_colon = findLastScalar(authority, ':');
-    const end_and_port: struct { usize, ?u16 } = blk: {
+    const end_of_host, const port: ?u16 = blk: {
         if (authority[start_of_host] == '[') { // IPv6
             const close = findLastScalar(authority, ']') orelse return error.InvalidFormat;
-            const end_of_host = close + 1;
+            const end_v6 = close + 1;
             if (last_colon) |index| {
-                if (index >= end_of_host) { // if not part of the V6 address field
-                    const port = std.parse.parseInt(u16, authority[index + 1 ..], 10) catch return error.InvalidPort;
-                    break :blk .{ @min(end_of_host, index), port };
+                if (index >= end_v6) { // if not part of the V6 address field
+                    const parsed_port = std.parse.parseInt(u16, authority[index + 1 ..], 10) catch return error.InvalidPort;
+                    break :blk .{ @min(end_v6, index), parsed_port };
                 }
             }
-            break :blk .{ end_of_host, null };
+            break :blk .{ end_v6, null };
         }
         if (last_colon) |index| {
             if (index >= start_of_host) { // if not part of the userinfo field
-                const port = std.parse.parseInt(u16, authority[index + 1 ..], 10) catch return error.InvalidPort;
-                break :blk .{ @min(authority.len, index), port };
+                const parsed_port = std.parse.parseInt(u16, authority[index + 1 ..], 10) catch return error.InvalidPort;
+                break :blk .{ @min(authority.len, index), parsed_port };
             }
         }
         break :blk .{ authority.len, null };
     };
-    const end_of_host = end_and_port[0];
 
     if (start_of_host >= end_of_host) return error.InvalidFormat;
     const host = authority[start_of_host..end_of_host];
     if (host.len > host_name_max_len) return error.InvalidHostName;
-    return .{ .user = user, .password = password, .host = Component{ .percent_encoded = host }, .port = end_and_port[1] };
+    return .{ .user = user, .password = password, .host = Component{ .percent_encoded = host }, .port = port };
 }
 
 pub const Format = struct {
@@ -408,107 +415,135 @@ pub const Format = struct {
 };
 
 // ---- writing a URI -----------------------------------------------------------------------------------------------
-//
-// One function describes the text of a URI, and runs twice: once to count the bytes and once to write them.
-// What it writes to is a `Sink`, passed along and returned.
 
-const Sink = struct {
-    /// Where the bytes go; null to only count them.
-    dst: ?[*]raw u8,
-    len: usize,
-};
-
-unsafe fn sinkBytes(sink: Sink, bytes: []u8) Sink {
-    if (sink.dst) |dst| {
-        _ = putBytes(dst, sink.len, bytes, 0);
-    }
-    return .{ .dst = sink.dst, .len = sink.len + bytes.len };
-}
-
-unsafe fn sinkByte(sink: Sink, byte: u8) Sink {
-    if (sink.dst) |dst| {
-        dst[sink.len] = byte;
-    }
-    return .{ .dst = sink.dst, .len = sink.len + 1 };
-}
-
-unsafe fn sinkEncoded(sink: Sink, raw_text: []u8, isValidChar: &fn (u8) bool, i: usize) Sink {
-    if (i >= raw_text.len) return sink;
-    const c = raw_text[i];
-    if (isValidChar(c)) {
-        tail return sinkEncoded(sinkByte(sink, c), raw_text, isValidChar, i + 1);
-    }
-    const percent = sinkByte(sink, '%');
-    const high = sinkByte(percent, hex_digits[c >> 4]);
-    tail return sinkEncoded(sinkByte(high, hex_digits[c & 15]), raw_text, isValidChar, i + 1);
-}
-
-unsafe fn sinkComponent(sink: Sink, component: Component, isValidChar: &fn (u8) bool) Sink {
+fn componentEncodedLen(component: Component, isValidChar: &fn (u8) bool) usize {
     return switch (component) {
-        .@"raw" => |raw_text| sinkEncoded(sink, raw_text, isValidChar, 0),
-        .percent_encoded => |percent_encoded| sinkBytes(sink, percent_encoded),
+        .@"raw" => |raw_text| percentEncodedLen(raw_text, isValidChar),
+        .percent_encoded => |percent_encoded| percent_encoded.len,
     };
 }
 
-unsafe fn sinkPort(sink: Sink, port: u16) Sink {
-    // the decimal digits of the port, most significant first
-    const div: u32 = if (port >= 10000) 10000 else if (port >= 1000) 1000 else if (port >= 100) 100 else if (port >= 10) 10 else 1;
-    return sinkDigits(sink, port, div);
+fn portDigits(port: u16) ([5]u8, usize) {
+    var buf: [5]u8 = @splat('0');
+    var v = port;
+    var len: usize = 1;
+    while (v >= 10) : (v /= 10) len += 1;
+    v = port;
+    var i = len;
+    while (i > 0) {
+        i -= 1;
+        buf[i] = '0' + @as(u8, @intCast(v % 10));
+        v /= 10;
+    }
+    return .{ buf, len };
 }
 
-unsafe fn sinkDigits(sink: Sink, value: u32, div: u32) Sink {
-    const digit: u8 = @intCast(value / div % 10);
-    const next = sinkByte(sink, '0' + digit);
-    if (div == 1) return next;
-    tail return sinkDigits(next, value, div / 10);
+fn putComponentOwned(out_in: unique OwnedSlice(u8), start: usize, component: Component, isValidChar: &fn (u8) bool) (unique OwnedSlice(u8), usize) {
+    return switch (component) {
+        .@"raw" => |raw_text| putEncodedOwned(move out_in, start, raw_text, isValidChar),
+        .percent_encoded => |percent_encoded| putBytesOwned(move out_in, start, percent_encoded),
+    };
 }
 
-unsafe fn emit(uri: Uri, flags: Format.Flags, sink0: Sink) Sink {
-    // scheme
-    const sink1 = if (flags.scheme) blk: {
-        const with_colon = sinkByte(sinkBytes(sink0, uri.scheme), ':');
-        break :blk if (flags.authority and uri.host != null) sinkBytes(with_colon, "//") else with_colon;
-    } else sink0;
-    // authority
-    const sink2 = if (flags.authority) blk: {
-        const with_user = if (flags.authentication and uri.host != null) (if (uri.user) |user| inner: {
-            const user_text = sinkComponent(sink1, user, &isUserChar);
-            const with_password = if (uri.password) |password|
-                sinkComponent(sinkByte(user_text, ':'), password, &isPasswordChar)
-            else
-                user_text;
-            break :inner sinkByte(with_password, '@');
-        } else sink1) else sink1;
-        if (uri.host) |host| {
-            const host_text = sinkComponent(with_user, host, &isHostChar);
-            break :blk if (flags.port) (if (uri.port) |port| sinkPort(sinkByte(host_text, ':'), port) else host_text) else host_text;
+fn uriFormattedLen(uri: Uri, flags: Format.Flags) usize {
+    var len: usize = 0;
+    if (flags.scheme) {
+        len += uri.scheme.len + 1;
+        if (flags.authority and uri.host != null) len += 2;
+    }
+    if (flags.authority) {
+        if (flags.authentication and uri.host != null) {
+            if (uri.user) |user| {
+                len += componentEncodedLen(user, &isUserChar);
+                if (uri.password) |password| {
+                    len += 1 + componentEncodedLen(password, &isPasswordChar);
+                }
+                len += 1;
+            }
         }
-        break :blk with_user;
-    } else sink1;
-    // path, query, fragment
+        if (uri.host) |host| {
+            len += componentEncodedLen(host, &isHostChar);
+            if (flags.port) {
+                if (uri.port) |port| {
+                    _, const port_len = portDigits(port);
+                    len += 1 + port_len;
+                }
+            }
+        }
+    }
     if (flags.path) {
         const uri_path: Component = if (uri.path.isEmpty()) .{ .percent_encoded = "/" } else uri.path;
-        const sink3 = sinkComponent(sink2, uri_path, &isPathChar);
-        const sink4 = if (flags.query) (if (uri.query) |query| sinkComponent(sinkByte(sink3, '?'), query, &isQueryChar) else sink3) else sink3;
-        return if (flags.fragment) (if (uri.fragment) |fragment| sinkComponent(sinkByte(sink4, '#'), fragment, &isFragmentChar) else sink4) else sink4;
+        len += componentEncodedLen(uri_path, &isPathChar);
+        if (flags.query) {
+            if (uri.query) |query| len += 1 + componentEncodedLen(query, &isQueryChar);
+        }
+        if (flags.fragment) {
+            if (uri.fragment) |fragment| len += 1 + componentEncodedLen(fragment, &isFragmentChar);
+        }
     }
-    return sink2;
-}
-
-const FormatContext = struct { uri: Uri, flags: Format.Flags };
-
-unsafe fn writeUri(context: FormatContext, dst: [*]raw u8) usize {
-    return emit(context.uri, context.flags, .{ .dst = dst, .len = 0 }).len;
+    return len;
 }
 
 /// The text of `uri` as `format`/`fmt(flags)` print it, in a buffer that `allocator` provides. Components that
 /// are `raw` are percent-encoded, the others are copied. The caller owns the result and gives it back with
 /// `allocator.free(u8, move result)`. Zig: `format(uri, writer)` is `writeToStream(uri, writer, .all)`.
 pub fn toOwnedString(uri: Uri, allocator: Allocator, flags: Format.Flags) Allocator.Error!unique OwnedSlice(u8) {
-    const len = unsafe blk: {
-        break :blk emit(uri, flags, .{ .dst = null, .len = 0 }).len;
-    };
-    return textbuf.ownedWritten(u8, allocator, len, 0, FormatContext{ .uri = uri, .flags = flags }, &writeUri);
+    const total_len = uriFormattedLen(uri, flags);
+    var out = try allocator.alloc(u8, total_len, 0);
+    var pos: usize = 0;
+
+    if (flags.scheme) {
+        out, pos = putBytesOwned(move out, pos, uri.scheme);
+        out = out.set(pos, ':');
+        pos += 1;
+        if (flags.authority and uri.host != null) {
+            out, pos = putBytesOwned(move out, pos, "//");
+        }
+    }
+    if (flags.authority) {
+        if (flags.authentication and uri.host != null) {
+            if (uri.user) |user| {
+                out, pos = putComponentOwned(move out, pos, user, &isUserChar);
+                if (uri.password) |password| {
+                    out = out.set(pos, ':');
+                    pos += 1;
+                    out, pos = putComponentOwned(move out, pos, password, &isPasswordChar);
+                }
+                out = out.set(pos, '@');
+                pos += 1;
+            }
+        }
+        if (uri.host) |host| {
+            out, pos = putComponentOwned(move out, pos, host, &isHostChar);
+            if (flags.port) {
+                if (uri.port) |port| {
+                    out = out.set(pos, ':');
+                    pos += 1;
+                    const pbuf, const plen = portDigits(port);
+                    out, pos = putBytesOwned(move out, pos, pbuf[0..plen]);
+                }
+            }
+        }
+    }
+    if (flags.path) {
+        const uri_path: Component = if (uri.path.isEmpty()) .{ .percent_encoded = "/" } else uri.path;
+        out, pos = putComponentOwned(move out, pos, uri_path, &isPathChar);
+        if (flags.query) {
+            if (uri.query) |query| {
+                out = out.set(pos, '?');
+                pos += 1;
+                out, pos = putComponentOwned(move out, pos, query, &isQueryChar);
+            }
+        }
+        if (flags.fragment) {
+            if (uri.fragment) |fragment| {
+                out = out.set(pos, '#');
+                pos += 1;
+                out, pos = putComponentOwned(move out, pos, fragment, &isFragmentChar);
+            }
+        }
+    }
+    return move out;
 }
 
 /// The return value will contain strings pointing into the original `text`.
@@ -526,75 +561,64 @@ pub fn parse(text: []u8) ParseError!Uri {
 
 pub const ResolveError = ParseError || Allocator.Error;
 
-/// `path` with its dot segments removed, written to `dst` (which needs `path.len` bytes), RFC 3986, Section 5.2.4.
-/// Returns the length. Zig does this in place.
-unsafe fn removeDotSegmentsInto(path: []u8, dst: [*]raw u8) usize {
-    return removeDotSegmentsFrom(path, dst, 0, 0);
-}
-
-/// The output length after the last segment of `dst[0..out_i]` is dropped, with its slash.
-unsafe fn popSegment(dst: [*]raw u8, out_i: usize) usize {
-    if (out_i == 0) return 0;
-    if (dst[out_i - 1] == '/') return out_i - 1;
-    tail return popSegment(dst, out_i - 1);
-}
-
-unsafe fn copySegment(path: []u8, dst: [*]raw u8, in_i: usize, out_i: usize) usize {
-    dst[out_i] = path[in_i];
-    const next = in_i + 1;
-    if (next >= path.len or path[next] == '/') return removeDotSegmentsFrom(path, dst, next, out_i + 1);
-    tail return copySegment(path, dst, next, out_i + 1);
-}
-
-unsafe fn removeDotSegmentsFrom(path: []u8, dst: [*]raw u8, in_i: usize, out_i: usize) usize {
-    if (in_i >= path.len) return out_i;
-    const rest = path[in_i..];
-    if (std.mem.startsWith(u8, rest, "./")) {
-        tail return removeDotSegmentsFrom(path, dst, in_i + 2, out_i);
-    } else if (std.mem.startsWith(u8, rest, "../")) {
-        tail return removeDotSegmentsFrom(path, dst, in_i + 3, out_i);
-    } else if (std.mem.startsWith(u8, rest, "/./")) {
-        tail return removeDotSegmentsFrom(path, dst, in_i + 2, out_i);
-    } else if (std.mem.eql(u8, rest, "/.")) {
-        // "/." is replaced by "/"
-        dst[out_i] = '/';
-        return out_i + 1;
-    } else if (std.mem.startsWith(u8, rest, "/../")) {
-        tail return removeDotSegmentsFrom(path, dst, in_i + 3, popSegment(dst, out_i));
-    } else if (std.mem.eql(u8, rest, "/..")) {
-        const popped = popSegment(dst, out_i);
-        dst[popped] = '/';
-        return popped + 1;
-    } else if (std.mem.eql(u8, rest, ".")) {
-        return out_i;
-    } else if (std.mem.eql(u8, rest, "..")) {
-        return out_i;
+/// The output length after the last segment of `buf[0..out_i]` is dropped, with its slash.
+fn popSegment(buf: []u8, out_i: usize) usize {
+    var i = out_i;
+    while (i > 0) {
+        i -= 1;
+        if (buf[i] == '/') return i;
     }
-    return copySegment(path, dst, in_i, out_i);
+    return 0;
 }
 
-/// `uri` with `path` for its path.
-fn withPath(uri: Uri, path: Component) Uri {
-    return .{
-        .scheme = uri.scheme,
-        .user = uri.user,
-        .password = uri.password,
-        .host = uri.host,
-        .port = uri.port,
-        .path = path,
-        .query = uri.query,
-        .fragment = uri.fragment,
-    };
+/// `path` with its dot segments removed, RFC 3986, Section 5.2.4.
+fn removeDotSegments(allocator: Allocator, path: []u8) Allocator.Error!(unique OwnedSlice(u8), usize) {
+    var out = try allocator.alloc(u8, path.len + 1, 0);
+    var in_i: usize = 0;
+    var out_i: usize = 0;
+    while (in_i < path.len) {
+        const rest = path[in_i..];
+        if (std.mem.startsWith(u8, rest, "./")) {
+            in_i += 2;
+        } else if (std.mem.startsWith(u8, rest, "../")) {
+            in_i += 3;
+        } else if (std.mem.startsWith(u8, rest, "/./")) {
+            in_i += 2;
+        } else if (std.mem.eql(u8, rest, "/.")) {
+            // "/." is replaced by "/"
+            out = out.set(out_i, '/');
+            out_i += 1;
+            break;
+        } else if (std.mem.startsWith(u8, rest, "/../")) {
+            in_i += 3;
+            out_i = popSegment(out.asSlice(), out_i);
+        } else if (std.mem.eql(u8, rest, "/..")) {
+            out_i = popSegment(out.asSlice(), out_i);
+            out = out.set(out_i, '/');
+            out_i += 1;
+            break;
+        } else if (std.mem.eql(u8, rest, ".") or std.mem.eql(u8, rest, "..")) {
+            break;
+        } else {
+            out = out.set(out_i, path[in_i]);
+            in_i += 1;
+            out_i += 1;
+            while (in_i < path.len and path[in_i] != '/') {
+                out = out.set(out_i, path[in_i]);
+                in_i += 1;
+                out_i += 1;
+            }
+        }
+    }
+    return .{ move out, out_i };
 }
 
 /// The text of `uri` (see `toOwnedString`) with `path`, without its dot segments, for its path.
-fn textWithCleanPath(allocator: Allocator, uri: Uri, path: []u8) ResolveError!unique OwnedSlice(u8) {
-    const out = try allocator.alloc(u8, path.len + 1, 0);
-    const used = unsafe blk: {
-        break :blk removeDotSegmentsInto(path, out.ptr);
-    };
-    const clean: Component = .{ .percent_encoded = out.asSlice()[0..used] };
-    const text = toOwnedString(withPath(uri, clean), allocator, Format.Flags.all) catch |err| {
+fn textWithCleanPath(allocator: Allocator, uri_in: Uri, path: []u8) ResolveError!unique OwnedSlice(u8) {
+    const out, const used = try removeDotSegments(allocator, path);
+    var uri = uri_in;
+    uri.path = .{ .percent_encoded = out.asSlice()[0..used] };
+    const text = toOwnedString(uri, allocator, Format.Flags.all) catch |err| {
         allocator.free(u8, move out);
         return err;
     };
@@ -602,14 +626,12 @@ fn textWithCleanPath(allocator: Allocator, uri: Uri, path: []u8) ResolveError!un
     return move text;
 }
 
-const ConcatContext = struct { first: []u8, second: []u8 };
-
-unsafe fn writeConcat(context: ConcatContext, dst: [*]raw u8) usize {
-    return putBytes(dst, putBytes(dst, 0, context.first, 0), context.second, 0);
-}
-
 fn concatAlloc(allocator: Allocator, first: []u8, second: []u8) Allocator.Error!unique OwnedSlice(u8) {
-    return textbuf.ownedWritten(u8, allocator, first.len + second.len, 0, ConcatContext{ .first = first, .second = second }, &writeConcat);
+    var out = try allocator.alloc(u8, first.len + second.len, 0);
+    var pos: usize = 0;
+    out, pos = putBytesOwned(move out, pos, first);
+    out, _ = putBytesOwned(move out, pos, second);
+    return move out;
 }
 
 /// 5.2.3. Merge Paths: the path of the base up to and including its last slash (or just a slash if the base
@@ -639,40 +661,23 @@ pub fn resolve(allocator: Allocator, base: Uri, new: []u8) ResolveError!unique O
     const new_path: []u8 = new_parsed.path.percent_encoded;
 
     if (new_parsed.scheme.len > 0 or new_parsed.host != null) {
-        const scheme = if (new_parsed.scheme.len > 0) new_parsed.scheme else base.scheme;
-        return textWithCleanPath(allocator, withPath(.{
-            .scheme = scheme,
-            .user = new_parsed.user,
-            .password = new_parsed.password,
-            .host = new_parsed.host,
-            .port = new_parsed.port,
-            .query = new_parsed.query,
-            .fragment = new_parsed.fragment,
-        }, Component.empty), new_path);
+        var target = new_parsed;
+        if (target.scheme.len == 0) target.scheme = base.scheme;
+        target.path = Component.empty;
+        return textWithCleanPath(allocator, target, new_path);
     }
 
     if (new_path.len == 0) {
-        return toOwnedString(.{
-            .scheme = base.scheme,
-            .user = base.user,
-            .password = base.password,
-            .host = base.host,
-            .port = base.port,
-            .path = base.path,
-            .query = new_parsed.query orelse base.query,
-            .fragment = new_parsed.fragment,
-        }, allocator, Format.Flags.all);
+        var target = base;
+        target.query = new_parsed.query orelse base.query;
+        target.fragment = new_parsed.fragment;
+        return toOwnedString(target, allocator, Format.Flags.all);
     }
 
-    const keep_base: Uri = .{
-        .scheme = base.scheme,
-        .user = base.user,
-        .password = base.password,
-        .host = base.host,
-        .port = base.port,
-        .query = new_parsed.query,
-        .fragment = new_parsed.fragment,
-    };
+    var keep_base = base;
+    keep_base.path = Component.empty;
+    keep_base.query = new_parsed.query;
+    keep_base.fragment = new_parsed.fragment;
     if (new_path[0] == '/') return textWithCleanPath(allocator, keep_base, new_path);
 
     const merged = try mergedPath(allocator, base.path, new_path);
@@ -686,18 +691,14 @@ pub fn resolve(allocator: Allocator, base: Uri, new: []u8) ResolveError!unique O
 
 /// scheme      = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
 fn isValidScheme(scheme: []u8) bool {
-    if (scheme.len == 0) return false;
-    if (!std.ascii.isAlphabetic(scheme[0])) return false;
-    return schemeCharsAreValid(scheme, 1);
-}
-
-fn schemeCharsAreValid(scheme: []u8, i: usize) bool {
-    if (i >= scheme.len) return true;
-    switch (scheme[i]) {
-        'A'...'Z', 'a'...'z', '0'...'9', '+', '-', '.' => {},
-        else => return false,
+    if (scheme.len == 0 or !std.ascii.isAlphabetic(scheme[0])) return false;
+    for (scheme[1..]) |c| {
+        switch (c) {
+            'A'...'Z', 'a'...'z', '0'...'9', '+', '-', '.' => {},
+            else => return false,
+        }
     }
-    tail return schemeCharsAreValid(scheme, i + 1);
+    return true;
 }
 
 /// sub-delims  = "!" / "$" / "&" / "'" / "(" / ")"
@@ -767,7 +768,7 @@ test "should fail gracefully" {
 }
 
 test "parse name too long" {
-    const uri = "http://" ++ @as([host_name_max_len + 1]u8, @splat('Z'));
+    const uri = "http://" ++ ("Z" ** (host_name_max_len + 1));
     try testing.expectError(error.InvalidHostName, parse(uri));
 }
 
@@ -1015,8 +1016,8 @@ test "URI percent encoding" {
     testing.allocator.free(u8, move escaped);
 
     // into an array, and the lengths that an array has to have
-    const array = try Component.percentEncode(128, "\\ö/ äöß ~~.adas-https://canvas:123/#ads&&sad", &isUnreserved);
-    try testing.expectEqualStrings(expected, array[0][0..array[1]]);
+    const enc_buf, const enc_len = try Component.percentEncode(128, "\\ö/ äöß ~~.adas-https://canvas:123/#ads&&sad", &isUnreserved);
+    try testing.expectEqualStrings(expected, enc_buf[0..enc_len]);
     try testing.expectError(error.NoSpaceLeft, Component.percentEncode(8, "\\ö/ äöß", &isUnreserved));
 }
 
@@ -1030,15 +1031,15 @@ test "URI percent decoding" {
         try testing.expectEqualStrings(expected, decoded.asSlice());
         testing.allocator.free(u8, move decoded);
 
-        const array = try percentDecode(expected.len, input);
-        try testing.expectEqualStrings(expected, array[0][0..array[1]]);
+        const arr_buf, const arr_len = try percentDecode(expected.len, input);
+        try testing.expectEqualStrings(expected, arr_buf[0..arr_len]);
 
         const owned = try percentDecodeAlloc(testing.allocator, input);
         try testing.expectEqualStrings(expected, owned.asSlice());
         testing.allocator.free(u8, move owned);
 
-        const via_toRaw = try component.toRaw(expected.len);
-        try testing.expectEqualStrings(expected, via_toRaw[0][0..via_toRaw[1]]);
+        const raw_buf, const raw_len = try component.toRaw(expected.len);
+        try testing.expectEqualStrings(expected, raw_buf[0..raw_len]);
         try testing.expectError(error.NoSpaceLeft, component.toRaw(4));
     }
 
@@ -1049,13 +1050,13 @@ test "URI percent decoding" {
         try testing.expectEqualStrings(expected, decoded.asSlice());
         testing.allocator.free(u8, move decoded);
 
-        const array = try percentDecode(expected.len, expected);
-        try testing.expectEqualStrings(expected, array[0][0..array[1]]);
+        const arr_buf, const arr_len = try percentDecode(expected.len, expected);
+        try testing.expectEqualStrings(expected, arr_buf[0..arr_len]);
     }
 
     // only valid escapes are decoded
-    const mixed = try percentDecode(16, "%zz%4%41%4a%");
-    try testing.expectEqualStrings("%zz%4AJ%", mixed[0][0..mixed[1]]);
+    const mix_buf, const mix_len = try percentDecode(16, "%zz%4%41%4a%");
+    try testing.expectEqualStrings("%zz%4AJ%", mix_buf[0..mix_len]);
 }
 
 test "URI query encoding" {

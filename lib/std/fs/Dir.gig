@@ -67,9 +67,7 @@ pub const Entry = struct {
 /// Closes the directory descriptor. This is the only way to give a `Dir` up.
 pub fn close(self: unique Dir) void {
     posix.close(self.fd);
-    unsafe {
-        std.mem.forget(move self);
-    }
+    unsafe(std.mem.forget(move self));
 }
 
 /// Takes ownership of an open directory descriptor.
@@ -79,9 +77,7 @@ pub unsafe fn fromHandle(fd: Handle) unique Dir {
 
 /// A copy of the descriptor that does not own it: for use while `self` is open.
 pub fn unowned(self: &Dir) region(self) Unowned {
-    return unsafe blk: {
-        break :blk .{ .fd = self.fd, ._owner_marker = .{} };
-    };
+    return unsafe(Unowned.fromRawFd(self.fd));
 }
 
 pub fn openFile(self: &Dir, sub_path: []u8, flags: File.OpenFlags) File.OpenError!unique File {
@@ -181,18 +177,12 @@ pub const Unowned = struct(.unsafe_init) {
 
     /// Opens an existing file, relative to this directory. The caller closes it.
     pub fn openFile(self: Unowned, sub_path: []u8, flags: File.OpenFlags) File.OpenError!unique File {
-        const fd = try posix.openat(self.fd, sub_path, File.openFlagsOf(flags), 0);
-        return unsafe blk: {
-            break :blk .{ .handle = fd };
-        };
+        return unsafe(File.fromHandle(try posix.openat(self.fd, sub_path, File.openFlagsOf(flags), 0)));
     }
 
     /// Creates a file (or opens and truncates an existing one: see `File.CreateFlags`).
     pub fn createFile(self: Unowned, sub_path: []u8, flags: File.CreateFlags) File.OpenError!unique File {
-        const fd = try posix.openat(self.fd, sub_path, File.createFlagsOf(flags), flags.mode);
-        return unsafe blk: {
-            break :blk .{ .handle = fd };
-        };
+        return unsafe(File.fromHandle(try posix.openat(self.fd, sub_path, File.createFlagsOf(flags), flags.mode)));
     }
 
     /// Opens a directory. The caller closes it.
@@ -205,18 +195,12 @@ pub const Unowned = struct(.unsafe_init) {
             // A descriptor opened with `PATH` can be the base of relative paths, but cannot list.
             .PATH = !options.iterate,
         };
-        const fd = try posix.openat(self.fd, sub_path, flags, 0);
-        return unsafe blk: {
-            break :blk .{ .fd = fd };
-        };
+        return unsafe(Dir.fromHandle(try posix.openat(self.fd, sub_path, flags, 0)));
     }
 
     /// The `Stat` of the directory itself.
     pub fn stat(self: Unowned) File.StatError!File.Stat {
-        const f = unsafe blk: {
-            break :blk File.Unowned.fromRawHandle(self.fd);
-        };
-        return f.stat();
+        return unsafe(File.Unowned.fromRawHandle(self.fd)).stat();
     }
 
     /// Creates a directory (`error.PathAlreadyExists` if it exists).
@@ -224,28 +208,42 @@ pub const Unowned = struct(.unsafe_init) {
         return posix.mkdirat(self.fd, sub_path, default_dir_mode);
     }
 
+    fn ensureExistingDir(self: Unowned, sub_path: []u8) MakeError!void {
+        const st = posix.fstatat(self.fd, sub_path, 0) catch return error.PathAlreadyExists;
+        if (!posix.S.ISDIR(st.mode)) return error.NotDir;
+    }
+
     /// Creates a directory and, as needed, its parents (`mkdir -p`); nothing happens for one that exists.
     pub fn makePath(self: Unowned, sub_path: []u8) MakeError!void {
-        // Make the directories above first, from the root down: a missing parent is the only error that
-        // `makeDir` of `sub_path` has that a parent can fix.
         self.makeDir(sub_path) catch |err| switch (err) {
-            error.PathAlreadyExists => {
-                // It exists: fine if it is a directory.
-                const st = posix.fstatat(self.fd, sub_path, 0) catch return error.PathAlreadyExists;
-                if (!posix.S.ISDIR(st.mode)) return error.NotDir;
-                return;
-            },
-            error.FileNotFound => {
-                const parent = std.fs.path.dirname(sub_path) orelse return error.FileNotFound;
-                try self.makePath(parent);
-                self.makeDir(sub_path) catch |err2| switch (err2) {
-                    error.PathAlreadyExists => return,
-                    else => |e| return e,
-                };
-                return;
-            },
+            error.PathAlreadyExists => return self.ensureExistingDir(sub_path),
+            error.FileNotFound => {},
             else => |e| return e,
         };
+
+        var cur = std.fs.path.componentIterator(sub_path).last() orelse return error.FileNotFound;
+        while (cur.iterator.previous()) |prev| {
+            self.makeDir(prev.component.path) catch |err| switch (err) {
+                error.PathAlreadyExists => {
+                    try self.ensureExistingDir(prev.component.path);
+                    break;
+                },
+                error.FileNotFound => {
+                    cur = prev;
+                    continue;
+                },
+                else => |e| return e,
+            };
+            break;
+        }
+
+        while (true) {
+            self.makeDir(cur.component.path) catch |err| switch (err) {
+                error.PathAlreadyExists => try self.ensureExistingDir(cur.component.path),
+                else => |e| return e,
+            };
+            cur = cur.iterator.next() orelse return;
+        }
     }
 
     /// Removes a file or symbolic link (not a directory).
@@ -301,9 +299,7 @@ pub const Unowned = struct(.unsafe_init) {
         // descriptor share: start from the beginning.
         posix.lseek_SET(self.fd, 0) catch {};
         const state = try allocator.alloc(u64, Iterator.state_words, 0);
-        return unsafe blk: {
-            break :blk .{ .allocator = allocator, .fd = self.fd, .state = move state };
-        };
+        return unsafe(.{ .allocator = allocator, .fd = self.fd, .state = move state });
     }
 
     /// Removes `sub_path` and everything below it. A path that does not exist is not an error.
@@ -320,8 +316,12 @@ pub const Unowned = struct(.unsafe_init) {
         const dir = try self.openDir(sub_path, .{ .iterate = true });
         defer dir.close();
         const it = try dir.iterate(allocator);
-        try deleteEntries(dir.unowned(), allocator, &it);
-        // Now empty.
+        while (try it.next()) |entry| {
+            // The name is only valid until the next call: copy it, as the child may need a sub-iterator.
+            const name = try allocator.dupe(u8, entry.name);
+            defer allocator.free(u8, move name);
+            try dir.unowned().deleteTree(allocator, name.asSlice());
+        }
         return self.deleteDir(sub_path);
     }
 
@@ -336,22 +336,6 @@ pub const Unowned = struct(.unsafe_init) {
 
 /// The permissions a directory is created with (before the umask).
 pub const default_dir_mode: posix.mode_t = 0o755;
-
-/// Deletes the entries that `it` lists, each from `dir`.
-fn deleteEntries(dir: Unowned, allocator: Allocator, it: &Iterator) DeleteTreeError!void {
-    const entry = (try it.next()) orelse return;
-    // The name is only valid until the next call: copy it, as the child may need a sub-iterator.
-    const name = try allocator.alloc(u8, entry.name.len, 0);
-    unsafe {
-        for (entry.name, 0..) |b, i| name.ptr[i] = b;
-    }
-    dir.deleteTree(allocator, name.asSlice()) catch |err| {
-        allocator.free(u8, move name);
-        return err;
-    };
-    allocator.free(u8, move name);
-    tail return deleteEntries(dir, allocator, it);
-}
 
 /// Lists the entries of a directory (not `.` and `..`), in the order the file system gives them.
 ///
@@ -387,61 +371,44 @@ pub const Iterator = struct(.unsafe_init) {
     ///
     /// The position is kept in the heap buffer of the iterator, so this works through `&Iterator`.
     pub fn next(self: &Iterator) Error!?Entry {
-        return unsafe blk: {
-            break :blk nextFrom(self.fd, self.state.ptr);
-        };
+        return unsafe(nextFrom(self.fd, self.state.ptr));
     }
 
     /// The `OwnedSlice` words as the pointer the core works on.
     unsafe fn nextFrom(fd: Handle, words: [*]raw u64) Error!?Entry {
         const bytes: [*]raw u8 = @ptrCast(words + 2);
-        const index = words[0];
-        const end = words[1];
-        if (index >= end) {
-            const rc = linux.getdents64(fd, bytes, buffer_bytes);
-            switch (posix.errno(rc)) {
-                .SUCCESS => {},
-                .INTR => tail return nextFrom(fd, words),
-                .ACCES => return error.AccessDenied,
-                .PERM => return error.PermissionDenied,
-                .NOMEM => return error.SystemResources,
-                .NOTDIR => return error.NotDir,
-                // `INVAL`: a descriptor opened with `PATH`; `BADF`: closed.
-                .BADF, .INVAL => return error.NotDir,
-                .FAULT => unreachable,
-                else => |err| return posix.unexpectedErrno(err),
+        while (true) {
+            if (words[0] >= words[1]) {
+                const rc = linux.getdents64(fd, bytes, buffer_bytes);
+                switch (posix.errno(rc)) {
+                    .SUCCESS => {},
+                    .INTR => continue,
+                    .ACCES => return error.AccessDenied,
+                    .PERM => return error.PermissionDenied,
+                    .NOMEM => return error.SystemResources,
+                    .NOTDIR => return error.NotDir,
+                    // `INVAL`: a descriptor opened with `PATH`; `BADF`: closed.
+                    .BADF, .INVAL => return error.NotDir,
+                    .FAULT => unreachable,
+                    else => |err| return posix.unexpectedErrno(err),
+                }
+                if (rc == 0) return null;
+                words[0] = 0;
+                words[1] = rc;
             }
-            if (rc == 0) return null;
-            words[0] = 0;
-            words[1] = rc;
-            tail return nextFrom(fd, words);
+            // A record: ino (8), off (8), reclen (2), type (1), the name.
+            const index = words[0];
+            const reclen: usize = @as(usize, bytes[index + 16]) | (@as(usize, bytes[index + 17]) << 8);
+            const kind_byte = bytes[index + 18];
+            const name_at = index + linux.dirent64.name_offset;
+            var name_len: usize = 0;
+            while (bytes[name_at + name_len] != 0) name_len += 1;
+            words[0] = index + reclen;
+            const name: []u8 = @as([*]raw const u8, bytes + name_at)[0..name_len];
+            if (mem.eql(u8, name, ".") or mem.eql(u8, name, "..")) continue;
+            const inode = for (acc: u64 = 0; 0..8) |i| acc | (@as(u64, bytes[index + i]) << @intCast(8 * i));
+            return .{ .name = name, .kind = kindOfDirent(kind_byte), .inode = inode };
         }
-        // A record: ino (8), off (8), reclen (2), type (1), the name.
-        const reclen: usize = @as(usize, bytes[index + 16]) | (@as(usize, bytes[index + 17]) << 8);
-        const kind_byte = bytes[index + 18];
-        const name_at = index + linux.dirent64.name_offset;
-        const name_len = nameLength(bytes, name_at, 0);
-        words[0] = index + reclen;
-        const name: []u8 = @as([*]raw const u8, bytes + name_at)[0..name_len];
-        if (mem.eql(u8, name, ".") or mem.eql(u8, name, "..")) tail return nextFrom(fd, words);
-        const inode = readU64(bytes, index);
-        return .{ .name = name, .kind = kindOfDirent(kind_byte), .inode = inode };
-    }
-
-    unsafe fn nameLength(bytes: [*]raw u8, at: usize, i: usize) usize {
-        if (bytes[at + i] == 0) return i;
-        tail return nameLength(bytes, at, i + 1);
-    }
-
-    /// A little-endian `u64` at byte `at` (both supported architectures are little-endian; the buffer is only
-    /// 4-byte aligned for the `reclen` records' sake, so read it byte by byte).
-    unsafe fn readU64(bytes: [*]raw u8, at: usize) u64 {
-        return readBytesLE(bytes, at, 0, 0);
-    }
-
-    unsafe fn readBytesLE(bytes: [*]raw u8, at: usize, i: usize, acc: u64) u64 {
-        if (i == 8) return acc;
-        tail return readBytesLE(bytes, at, i + 1, acc | (@as(u64, bytes[at + i]) << @intCast(8 * i)));
     }
 };
 

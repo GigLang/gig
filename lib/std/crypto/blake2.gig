@@ -2,9 +2,7 @@
 //!
 //! Deviations from Zig: a hasher is a `unique` value, so `init(options)` returns it, `update(h, bytes)` takes
 //! it and returns the next one, and `final(h)` consumes it and returns the digest (there is no out
-//! parameter). `hash(bytes, options)` returns the digest. `Options.key` is a borrowed slice. Zig also
-//! hashes at comptime in its tests; the compression core here is `unsafe` raw-pointer code, which is not
-//! evaluated at comptime, so those tests are not ported.
+//! parameter). `hash(bytes, options)` returns the digest. `Options.key` is a borrowed slice.
 
 const std = @import("../std.gig");
 const internal = @import("internal.gig");
@@ -108,49 +106,23 @@ fn Blake2(comptime W: type, comptime out_bits: usize) type {
 
             const key_len = if (options.key) |key| key.len else 0;
             if (key_len > key_length_max) @panic("blake2: key is too long");
-            const params: Params = .{
-                .key_len = key_len,
-                .expected_out_bits = options.expected_out_bits,
-                .salt = options.salt,
-                .context = options.context,
+            const h: [8]W = for (0..8) |i| blk: {
+                const base = iv[i];
+                break :blk switch (i) {
+                    0 => base ^ 0x01010000 ^ @as(W, @truncate(key_len << 8)) ^ @as(W, @truncate(options.expected_out_bits >> 3)),
+                    4 => if (options.salt) |salt| base ^ internal.readInt(W, &salt, .little, 0) else base,
+                    5 => if (options.salt) |salt| base ^ internal.readInt(W, &salt, .little, word_bytes) else base,
+                    6 => if (options.context) |context| base ^ internal.readInt(W, &context, .little, 0) else base,
+                    7 => if (options.context) |context| base ^ internal.readInt(W, &context, .little, word_bytes) else base,
+                    else => base,
+                };
             };
-            const h = std.mem.arrayGenerateCtx(W, 8, params, initWord);
             // A key is the first block, zero padded; it is compressed with the next input (or `final`).
-            const buf = if (options.key) |key|
-                std.mem.arrayGenerateCtx(u8, block_length, key, keyByte)
-            else
-                std.mem.arrayGenerateCtx(u8, block_length, @as(usize, 0), zeroByte);
+            var buf: [block_length]u8 = @splat(0);
+            if (options.key) |key| {
+                for (key, 0..) |b, i| buf[i] = b;
+            }
             return .{ .h = h, .t = 0, .buf = buf, .buf_len = if (key_len > 0) block_length else 0 };
-        }
-
-        const Params = struct {
-            key_len: usize,
-            expected_out_bits: usize,
-            salt: ?[2 * word_bytes]u8,
-            context: ?[2 * word_bytes]u8,
-        };
-
-        fn initWord(p: Params, i: usize) W {
-            const base = iv[i];
-            return switch (i) {
-                // default parameters
-                0 => base ^ 0x01010000 ^ @as(W, @truncate(p.key_len << 8)) ^ @as(W, @truncate(p.expected_out_bits >> 3)),
-                4 => if (p.salt) |salt| base ^ internal.readInt(W, &salt, .little, 0) else base,
-                5 => if (p.salt) |salt| base ^ internal.readInt(W, &salt, .little, word_bytes) else base,
-                6 => if (p.context) |context| base ^ internal.readInt(W, &context, .little, 0) else base,
-                7 => if (p.context) |context| base ^ internal.readInt(W, &context, .little, word_bytes) else base,
-                else => base,
-            };
-        }
-
-        fn keyByte(key: []u8, i: usize) u8 {
-            return if (i < key.len) key[i] else 0;
-        }
-
-        fn zeroByte(unused: usize, i: usize) u8 {
-            _ = unused;
-            _ = i;
-            return 0;
         }
 
         pub fn hash(b: []u8, options: Options) [digest_length]u8 {
@@ -174,72 +146,54 @@ fn Blake2(comptime W: type, comptime out_bits: usize) type {
 
         fn digest(h: [8]W, t: Count, buf: [block_length]u8, buf_len: usize) [digest_length]u8 {
             if (buf_len > block_length) @panic("Blake2: invalid buffer length");
-            const cell: struct { items: [block_length]u8 } = .{ .items = buf };
-            const out = unsafe blk: {
-                const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-                internal.fillBytes(p, 0, block_length, buf_len);
-                break :blk compressBlock(h, t + buf_len, p, true);
-            };
+            var padded = buf;
+            for (buf_len..block_length) |i| padded[i] = 0;
+            const out = compressBlock(h, t + buf_len, &padded, true);
             return internal.wordsToBytes(W, 8, digest_length, .little, out);
         }
 
         /// Compresses one full block that is not the last; `t` counts the bytes up to and including it.
-        unsafe fn compress(st: State, block: [*]raw const u8) State {
+        fn compress(st: State, block: []u8) State {
             const t = st.t + block_length;
             return .{ .h = compressBlock(st.h, t, block, false), .t = t };
         }
 
-        const VInit = struct { h: [8]W, t: Count, last: bool };
+        fn compressBlock(h: [8]W, t: Count, block: []u8, last: bool) [8]W {
+            var v: [16]W = .{ ..h, ..iv };
+            v[12] ^= @truncate(t);
+            v[13] ^= @truncate(t >> (8 * word_bytes));
+            if (last) v[14] = ~v[14];
 
-        fn initV(c: VInit, i: usize) W {
-            const x = if (i < 8) c.h[i] else iv[i - 8];
-            return switch (i) {
-                12 => x ^ @as(W, @truncate(c.t)),
-                13 => x ^ @as(W, @truncate(c.t >> (8 * word_bytes))),
-                14 => if (c.last) ~x else x,
-                else => x,
-            };
-        }
-
-        const VOut = struct { h: [8]W, v: [16]W };
-
-        fn outWord(c: VOut, i: usize) W {
-            return c.h[i] ^ c.v[i] ^ c.v[i + 8];
-        }
-
-        unsafe fn compressBlock(h: [8]W, t: Count, block: [*]raw const u8, last: bool) [8]W {
-            const cell: struct { items: [16]W } = .{ .items = std.mem.arrayGenerateCtx(W, 16, VInit{ .h = h, .t = t, .last = last }, initV) };
-            const v: [*]raw W = @ptrCast(@constCast(&cell.items));
-            mix(v, block, 0);
-            const whole: *raw [16]W = @ptrCast(v);
-            return std.mem.arrayGenerateCtx(W, 8, VOut{ .h = h, .v = whole.* }, outWord);
-        }
-
-        unsafe fn mix(v: [*]raw W, block: [*]raw const u8, j: usize) void {
-            if (j >= rounds_count) return;
-            const s = sigma[j];
-            g(v, block, 0, 4, 8, 12, s[0], s[1]);
-            g(v, block, 1, 5, 9, 13, s[2], s[3]);
-            g(v, block, 2, 6, 10, 14, s[4], s[5]);
-            g(v, block, 3, 7, 11, 15, s[6], s[7]);
-            g(v, block, 0, 5, 10, 15, s[8], s[9]);
-            g(v, block, 1, 6, 11, 12, s[10], s[11]);
-            g(v, block, 2, 7, 8, 13, s[12], s[13]);
-            g(v, block, 3, 4, 9, 14, s[14], s[15]);
-            tail return mix(v, block, j + 1);
-        }
-
-        unsafe fn g(v: [*]raw W, block: [*]raw const u8, a: usize, b: usize, c: usize, d: usize, x: u8, y: u8) void {
-            const mx = internal.loadInt(W, block + word_bytes * x, .little);
-            const my = internal.loadInt(W, block + word_bytes * y, .little);
-            v[a] = v[a] +% v[b] +% mx;
-            v[d] = internal.rotr(W, v[d] ^ v[a], rot_a);
-            v[c] = v[c] +% v[d];
-            v[b] = internal.rotr(W, v[b] ^ v[c], rot_b);
-            v[a] = v[a] +% v[b] +% my;
-            v[d] = internal.rotr(W, v[d] ^ v[a], rot_c);
-            v[c] = v[c] +% v[d];
-            v[b] = internal.rotr(W, v[b] ^ v[c], rot_d);
+            const m: [16]W = for (0..16) |i| internal.readInt(W, block, .little, word_bytes * i);
+            for (0..rounds_count) |j| {
+                const s = sigma[j];
+                inline for (.{
+                    .{ 0, 4, 8, 12, 0, 1 },
+                    .{ 1, 5, 9, 13, 2, 3 },
+                    .{ 2, 6, 10, 14, 4, 5 },
+                    .{ 3, 7, 11, 15, 6, 7 },
+                    .{ 0, 5, 10, 15, 8, 9 },
+                    .{ 1, 6, 11, 12, 10, 11 },
+                    .{ 2, 7, 8, 13, 12, 13 },
+                    .{ 3, 4, 9, 14, 14, 15 },
+                }) |q| {
+                    const a = q[0];
+                    const b = q[1];
+                    const c = q[2];
+                    const d = q[3];
+                    const mx = m[s[q[4]]];
+                    const my = m[s[q[5]]];
+                    v[a] = v[a] +% v[b] +% mx;
+                    v[d] = internal.rotr(W, v[d] ^ v[a], rot_a);
+                    v[c] +%= v[d];
+                    v[b] = internal.rotr(W, v[b] ^ v[c], rot_b);
+                    v[a] = v[a] +% v[b] +% my;
+                    v[d] = internal.rotr(W, v[d] ^ v[a], rot_c);
+                    v[c] +%= v[d];
+                    v[b] = internal.rotr(W, v[b] ^ v[c], rot_d);
+                }
+            }
+            return for (0..8) |i| h[i] ^ v[i] ^ v[i + 8];
         }
     };
 }

@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const math = std.math;
-const common = @import("common.gig");
 
 pub fn fma32(x: f32, y: f32, z: f32) f32 {
     const xy = @as(f64, x) * y;
@@ -23,17 +22,15 @@ pub fn fma32(x: f32, y: f32, z: f32) f32 {
     return @floatCast(@as(f64, @bitCast(if (negative == (err < 0)) u + 1 else u - 1)));
 }
 
-const DD = struct { hi: f64, lo: f64 };
-
-/// Compute a+b exactly, returning the exact result in a struct dd.
-fn dd_add(a: f64, b: f64) DD {
+/// Compute a+b exactly, returning `(hi, lo)`.
+fn dd_add(a: f64, b: f64) (f64, f64) {
     const hi = a + b;
     const s = hi - a;
-    return .{ .hi = hi, .lo = (a - (hi - s)) + (b - s) };
+    return .{ hi, (a - (hi - s)) + (b - s) };
 }
 
 /// Compute a*b exactly (Dekker, with the Veltkamp split).
-fn dd_mul(a: f64, b: f64) DD {
+fn dd_mul(a: f64, b: f64) (f64, f64) {
     const split: f64 = 0x1.0p27 + 1.0;
 
     const pa = a * split;
@@ -48,37 +45,37 @@ fn dd_mul(a: f64, b: f64) DD {
     const q = ha * lb + la * hb;
 
     const hi = p + q;
-    return .{ .hi = hi, .lo = p - hi + q + la * lb };
+    return .{ hi, p - hi + q + la * lb };
 }
 
 /// Compute a+b, with a small tweak: the least significant bit of the result is adjusted (a sticky bit) so that a
 /// later addition rounds correctly.
 fn add_adjusted(a: f64, b: f64) f64 {
-    const sum = dd_add(a, b);
-    if (sum.lo != 0) {
-        const uhii: u64 = @bitCast(sum.hi);
+    const sum_hi, const sum_lo = dd_add(a, b);
+    if (sum_lo != 0) {
+        var uhii: u64 = @bitCast(sum_hi);
         if (uhii & 1 == 0) {
-            // hibits += copysign(1.0, sum.hi, sum.lo)
-            const uloi: u64 = @bitCast(sum.lo);
-            return @bitCast(uhii + 1 - ((uhii ^ uloi) >> 62));
+            const uloi: u64 = @bitCast(sum_lo);
+            uhii += 1 - ((uhii ^ uloi) >> 62);
+            return @bitCast(uhii);
         }
     }
-    return sum.hi;
+    return sum_hi;
 }
 
 /// Like `add_adjusted`, but for a result that will be scaled into the subnormal range.
 fn add_and_denorm(a: f64, b: f64, scale: i32) f64 {
-    const sum = dd_add(a, b);
-    if (sum.lo != 0) {
-        const uhii: u64 = @bitCast(sum.hi);
+    var sum_hi, const sum_lo = dd_add(a, b);
+    if (sum_lo != 0) {
+        var uhii: u64 = @bitCast(sum_hi);
         const bits_lost = -@as(i32, @intCast((uhii >> 52) & 0x7FF)) - scale + 1;
         if ((bits_lost != 1) != (uhii & 1 != 0)) {
-            const uloi: u64 = @bitCast(sum.lo);
-            const adjusted: f64 = @bitCast(uhii + 1 - (((uhii ^ uloi) >> 62) & 2));
-            return math.scalbn(adjusted, scale);
+            const uloi: u64 = @bitCast(sum_lo);
+            uhii += 1 - (((uhii ^ uloi) >> 62) & 2);
+            sum_hi = @bitCast(uhii);
         }
     }
-    return math.scalbn(sum.hi, scale);
+    return math.scalbn(sum_hi, scale);
 }
 
 /// Fused multiply-add: Compute x * y + z with a single rounding error.
@@ -110,24 +107,24 @@ pub fn fma64(x: f64, y: f64, z: f64) f64 {
     const x3 = math.frexp(z);
     const ez = x3.exponent;
 
-    const spread0 = ex + ey - ez;
-    if (spread0 < -53) return z;
-    const zs = if (spread0 <= 53 * 2)
-        math.scalbn(x3.significand, -spread0)
+    var spread = ex + ey - ez;
+    if (spread < -53) return z;
+    const zs = if (spread <= 53 * 2)
+        math.scalbn(x3.significand, -spread)
     else
         math.copysign(math.floatMin(f64), x3.significand);
 
-    const xy = dd_mul(xs, ys);
-    const r = dd_add(xy.hi, zs);
-    const spread = ex + ey;
+    const xy_hi, const xy_lo = dd_mul(xs, ys);
+    const r_hi, const r_lo = dd_add(xy_hi, zs);
+    spread = ex + ey;
 
-    if (r.hi == 0.0) {
-        return if (xy.lo == 0.0) xy.hi + zs else math.scalbn(xy.lo, spread);
+    if (r_hi == 0.0) {
+        return if (xy_lo == 0.0) xy_hi + zs else math.scalbn(xy_lo, spread);
     }
 
-    const adj = add_adjusted(r.lo, xy.lo);
-    if (spread + math.ilogb(r.hi) > -1023) {
-        return math.scalbn(r.hi + adj, spread);
+    const adj = add_adjusted(r_lo, xy_lo);
+    if (spread + math.ilogb(r_hi) > -1023) {
+        return math.scalbn(r_hi + adj, spread);
     }
-    return add_and_denorm(r.hi, adj, spread);
+    return add_and_denorm(r_hi, adj, spread);
 }

@@ -67,16 +67,14 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         };
 
         pub fn init(allocator: mem.Allocator) unique Self {
-            return unsafe blk: {
-                break :blk .{
-                    .ks = RawList(K).init(allocator),
-                    .vs = RawList(V).init(allocator),
-                    .hs = RawList(u64).init(allocator),
-                    .index = null,
-                    .index_cap = 0,
-                    .tombs = 0,
-                };
-            };
+            return unsafe(.{
+                .ks = RawList(K).init(allocator),
+                .vs = RawList(V).init(allocator),
+                .hs = RawList(u64).init(allocator),
+                .index = null,
+                .index_cap = 0,
+                .tombs = 0,
+            });
         }
 
         pub fn deinit(map: unique Self) void {
@@ -95,10 +93,9 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
 
         unsafe fn dropValues(ptr: [*]raw V, from: usize, end_idx: usize) void {
             if (end_idx <= from) return;
-            const idx = end_idx - 1;
-            const v = move ptr[idx];
-            std.meta.dropValue(V, move v);
-            tail return dropValues(ptr, from, idx);
+            const i = end_idx - 1;
+            std.meta.dropValue(V, move ptr[i]);
+            tail return dropValues(ptr, from, i);
         }
 
         unsafe fn freeIndex(a: mem.Allocator, index: ?[*]raw u32, cap: usize) void {
@@ -119,16 +116,12 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
 
         /// The keys, in insertion order.
         pub fn keys(self: &Self) []K {
-            return unsafe blk: {
-                break :blk self.ks.items();
-            };
+            return unsafe(self.ks.items());
         }
 
         /// The values, in the order of `keys()`.
         pub fn values(self: &Self) []V {
-            return unsafe blk: {
-                break :blk self.vs.items();
-            };
+            return unsafe(self.vs.items());
         }
 
         fn hashOf(key: K) u64 {
@@ -138,63 +131,61 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         /// The index of `key` in `keys()`, if it is in the map.
         pub fn getIndex(self: &Self, key: K) ?usize {
             const e = self.findEntry(key, hashOf(key));
-            if (e == no_entry) return null;
-            return e;
+            return if (e == no_entry) null else e;
         }
 
         fn findEntry(self: &Self, key: K, h: u64) usize {
             if (self.index_cap == 0) return no_entry;
-            return unsafe blk: {
-                const mask = self.index_cap - 1;
-                const f = probe(self.index.?, mask, @truncate(h & mask), 0, self.hs.ptr.?, self.ks.ptr.?, h, key, no_entry);
-                break :blk f.entry;
-            };
+            return unsafe(probe(self.index.?, self.index_cap - 1, self.hs.ptr.?, self.ks.ptr.?, h, key).entry);
         }
 
         /// Looks for `key` in the index. `entry` is the entry's position or `no_entry`; `slot` is the slot
         /// where it is (found) or where it could be inserted (the first removed slot passed, else the empty one).
-        unsafe fn probe(tbl: [*]raw u32, mask: usize, i: usize, step: usize, hs: [*]raw u64, ks: [*]raw K, h: u64, key: K, tomb_slot: usize) Found {
-            if (step > mask) return .{ .slot = tomb_slot, .entry = no_entry };
-            const v = tbl[i];
-            if (v == 0) return .{ .slot = if (tomb_slot != no_entry) tomb_slot else i, .entry = no_entry };
-            if (v == tomb) {
-                const first_tomb = if (tomb_slot == no_entry) i else tomb_slot;
-                tail return probe(tbl, mask, (i + 1) & mask, step + 1, hs, ks, h, key, first_tomb);
+        unsafe fn probe(tbl: [*]raw u32, mask: usize, hs: [*]raw u64, ks: [*]raw K, h: u64, key: K) Found {
+            var i: usize = @truncate(h & mask);
+            var tomb_slot: usize = no_entry;
+            var step: usize = 0;
+            while (step <= mask) : ({
+                i = (i + 1) & mask;
+                step += 1;
+            }) {
+                const v = tbl[i];
+                if (v == 0) return .{ .slot = if (tomb_slot != no_entry) tomb_slot else i, .entry = no_entry };
+                if (v == tomb) {
+                    if (tomb_slot == no_entry) tomb_slot = i;
+                    continue;
+                }
+                const e: usize = v - 1;
+                if (hs[e] == h and auto_hash.eql(K, ks[e], key)) return .{ .slot = i, .entry = e };
             }
-            const e: usize = v - 1;
-            if (hs[e] == h and auto_hash.eql(K, ks[e], key)) return .{ .slot = i, .entry = e };
-            tail return probe(tbl, mask, (i + 1) & mask, step + 1, hs, ks, h, key, tomb_slot);
+            return .{ .slot = tomb_slot, .entry = no_entry };
         }
 
         /// The slot that holds entry `e` (its hash `h`).
-        unsafe fn slotOfEntry(tbl: [*]raw u32, mask: usize, i: usize, e: usize) usize {
-            if (tbl[i] == @as(u32, @intCast(e + 1))) return i;
-            tail return slotOfEntry(tbl, mask, (i + 1) & mask, e);
+        unsafe fn slotOfEntry(tbl: [*]raw u32, mask: usize, h: u64, e: usize) usize {
+            var i: usize = @truncate(h & mask);
+            const target: u32 = @intCast(e + 1);
+            while (tbl[i] != target) i = (i + 1) & mask;
+            return i;
         }
 
         pub fn getEntry(self: &Self, key: K) region(self.*) ?Entry {
             const e = self.findEntry(key, hashOf(key));
             if (e == no_entry) return null;
-            return unsafe blk: {
-                break :blk .{ .key = self.ks.get(e), .value = self.vs.get(e), .index = e };
-            };
+            return unsafe(.{ .key = self.ks.get(e), .value = self.vs.get(e), .index = e });
         }
 
         pub fn get(self: &Self, key: K) region(self.*) ?V {
             const e = self.findEntry(key, hashOf(key));
             if (e == no_entry) return null;
-            return unsafe blk: {
-                break :blk self.vs.get(e);
-            };
+            return unsafe(self.vs.get(e));
         }
 
         /// The key as stored in the map (equal to `key`, but possibly a different allocation).
         pub fn getKey(self: &Self, key: K) region(self.*) ?K {
             const e = self.findEntry(key, hashOf(key));
             if (e == no_entry) return null;
-            return unsafe blk: {
-                break :blk self.ks.get(e);
-            };
+            return unsafe(self.ks.get(e));
         }
 
         pub fn contains(self: &Self, key: K) bool {
@@ -203,36 +194,35 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
 
         // ---- the index ------------------------------------------------------------------------------
 
-        fn pow2AtLeast(n: usize, acc: usize) usize {
-            if (acc >= n) return acc;
-            tail return pow2AtLeast(n, acc * 2);
+        fn pow2AtLeast(n: usize) usize {
+            var cap: usize = 16;
+            while (cap < n) cap *= 2;
+            return cap;
         }
 
         /// Rebuilds the index with `new_cap` slots (a power of two) from the hashes.
         fn rebuildIndex(map: unique Self, new_cap: usize) Error!unique Self {
-            return unsafe blk: {
+            unsafe {
                 const a = map.ks.alloc;
                 const bytes = try a.vtable.allocBytes(a.ptr, new_cap * @sizeOf(u32), @alignOf(u32));
                 const typed: [*]raw u32 = @ptrCast(@alignCast(bytes));
-                for (0..new_cap) |i| {
-                    typed[i] = 0;
-                }
+                for (0..new_cap) |i| typed[i] = 0;
                 if (map.ks.len > 0) {
                     const hs = map.hs.ptr.?;
                     const mask = new_cap - 1;
                     for (0..map.ks.len) |e| {
-                        const slot = emptySlot(typed, mask, @truncate(hs[e] & mask));
-                        typed[slot] = @intCast(e + 1);
+                        typed[emptySlot(typed, mask, hs[e])] = @intCast(e + 1);
                     }
                 }
                 freeIndex(a, map.index, map.index_cap);
-                break :blk with(move map, .{ .index = typed, .index_cap = new_cap, .tombs = 0 });
-            };
+                return with(move map, .{ .index = typed, .index_cap = new_cap, .tombs = 0 });
+            }
         }
 
-        unsafe fn emptySlot(tbl: [*]raw u32, mask: usize, i: usize) usize {
-            if (tbl[i] == 0) return i;
-            tail return emptySlot(tbl, mask, (i + 1) & mask);
+        unsafe fn emptySlot(tbl: [*]raw u32, mask: usize, h: u64) usize {
+            var i: usize = @truncate(h & mask);
+            while (tbl[i] != 0) i = (i + 1) & mask;
+            return i;
         }
 
         /// Room in the index (and arrays) for `extra` more entries.
@@ -240,34 +230,35 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
             const need = map.ks.len + extra;
             const arrays = try growArrays(move map, need);
             if (arrays.index_cap != 0 and (arrays.ks.len + arrays.tombs + extra) * 2 <= arrays.index_cap) return arrays;
-            return arrays.rebuildIndex(pow2AtLeast(need * 2, 16));
+            return arrays.rebuildIndex(pow2AtLeast(need * 2));
         }
 
         fn growArrays(map: unique Self, need: usize) Error!unique Self {
             if (need <= map.ks.cap) return map;
-            return unsafe blk: {
+            unsafe {
                 const ks = try map.ks.ensureTotalCapacity(need);
                 const vs = try map.vs.ensureTotalCapacityPrecise(ks.cap);
                 const hs = try map.hs.ensureTotalCapacityPrecise(ks.cap);
-                break :blk with(move map, .{ .ks = ks, .vs = vs, .hs = hs });
-            };
+                return with(move map, .{ .ks = ks, .vs = vs, .hs = hs });
+            }
         }
 
         // ---- inserting ------------------------------------------------------------------------------
 
         /// Appends a new entry (the key must not be in the map and there must be room).
         fn appendEntry(map: unique Self, key: K, value: V, h: u64) unique Self {
-            return unsafe blk: {
+            unsafe {
                 const mask = map.index_cap - 1;
-                const f = probe(map.index.?, mask, @truncate(h & mask), 0, map.hs.ptr.?, map.ks.ptr.?, h, key, no_entry);
+                const f = probe(map.index.?, mask, map.hs.ptr.?, map.ks.ptr.?, h, key);
                 const reused_tomb = map.index.?[f.slot] == tomb;
                 map.index.?[f.slot] = @intCast(map.ks.len + 1);
-                const ks = map.ks.appendAssumeCapacity(key);
-                const vs = map.vs.appendAssumeCapacity(value);
-                const hs = map.hs.appendAssumeCapacity(h);
-                const tombs = if (reused_tomb) map.tombs - 1 else map.tombs;
-                break :blk with(move map, .{ .ks = ks, .vs = vs, .hs = hs, .tombs = tombs });
-            };
+                return with(move map, .{
+                    .ks = map.ks.appendAssumeCapacity(key),
+                    .vs = map.vs.appendAssumeCapacity(value),
+                    .hs = map.hs.appendAssumeCapacity(h),
+                    .tombs = if (reused_tomb) map.tombs - 1 else map.tombs,
+                });
+            }
         }
 
         /// Adds `key`, which must not be in the map; the capacity must already suffice (see
@@ -298,18 +289,17 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         }
 
         fn setValue(map: unique Self, i: usize, value: V) unique Self {
-            const old, const updated = unsafe blk: {
+            unsafe {
                 const prev = move map.vs.ptr.?[i];
-                const vs = map.vs.set(i, value);
-                break :blk .{ move prev, with(move map, .{ .vs = vs }) };
-            };
-            std.meta.dropValue(V, move old);
-            return move updated;
+                const updated = with(move map, .{ .vs = map.vs.set(i, value) });
+                std.meta.dropValue(V, move prev);
+                return move updated;
+            }
         }
 
         /// Looks `key` up; if it is missing, adds it with `value` at the end. The result has the value that is in
         /// the map now, whether the key was there, and the entry's index.
-        pub fn getOrPut(map: unique Self, key: K, value: V) Error!struct { unique Self, GetOrPutResult } {
+        pub fn getOrPut(map: unique Self, key: K, value: V) Error!(unique Self, GetOrPutResult) {
             comptime {
                 if (std.meta.isAffine(V)) {
                     @compileError("ArrayHashMap.getOrPut cannot copy a 'unique' value of type '" ++ @typeName(V) ++ "'");
@@ -318,9 +308,7 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
             const h = hashOf(key);
             const e = map.findEntry(key, h);
             if (e != no_entry) {
-                const existing = unsafe blk: {
-                    break :blk map.vs.get(e);
-                };
+                const existing = unsafe(map.vs.get(e));
                 return .{ move map, .{ .value = existing, .found_existing = true, .index = e } };
             }
             const room = try map.ensureRoom(1);
@@ -329,7 +317,7 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         }
 
         /// The same as `getOrPut` (the value to insert is already a parameter there).
-        pub fn getOrPutValue(map: unique Self, key: K, value: V) Error!struct { unique Self, GetOrPutResult } {
+        pub fn getOrPutValue(map: unique Self, key: K, value: V) Error!(unique Self, GetOrPutResult) {
             return map.getOrPut(key, value);
         }
 
@@ -340,7 +328,7 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         }
 
         /// `put` that returns the entry it replaced (`null` if the key was new).
-        pub fn fetchPut(map: unique Self, key: K, value: V) Error!struct { unique Self, ?KV } {
+        pub fn fetchPut(map: unique Self, key: K, value: V) Error!(unique Self, ?KV) {
             comptime {
                 if (std.meta.isAffine(K)) {
                     @compileError("ArrayHashMap.fetchPut cannot copy a 'unique' key of type '" ++ @typeName(K) ++ "'");
@@ -349,12 +337,11 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
             const h = hashOf(key);
             const e = map.findEntry(key, h);
             if (e != no_entry) {
-                return unsafe blk: {
+                unsafe {
                     const old_key = map.ks.get(e);
                     const old_val = map.vs.ptr.?[e];
-                    const vs = map.vs.set(e, value);
-                    break :blk .{ with(move map, .{ .vs = vs }), .{ .key = old_key, .value = old_val } };
-                };
+                    return .{ with(move map, .{ .vs = map.vs.set(e, value) }), .{ .key = old_key, .value = old_val } };
+                }
             }
             const room = try map.ensureRoom(1);
             return .{ appendEntry(move room, key, value, h), null };
@@ -373,62 +360,59 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         // ---- removing -------------------------------------------------------------------------------
 
         /// Removes the entry at `index` by moving the last entry into its place; O(1).
-        pub fn swapRemoveAt(map: unique Self, index: usize) struct { unique Self, KV } {
+        pub fn swapRemoveAt(map: unique Self, index: usize) (unique Self, KV) {
             if (index >= map.ks.len) @panic("ArrayHashMap.swapRemoveAt: index out of bounds");
             const last = map.ks.len - 1;
-            return unsafe blk: {
+            unsafe {
                 const mask = map.index_cap - 1;
                 const tbl = map.index.?;
                 // the removed entry's slot becomes a removed marker
-                const gone = slotOfEntry(tbl, mask, @truncate(map.hs.ptr.?[index] & mask), index);
-                tbl[gone] = tomb;
+                tbl[slotOfEntry(tbl, mask, map.hs.ptr.?[index], index)] = tomb;
                 if (index != last) {
                     // the last entry moves to `index`: re-point its slot
-                    const moving = slotOfEntry(tbl, mask, @truncate(map.hs.ptr.?[last] & mask), last);
-                    tbl[moving] = @intCast(index + 1);
+                    tbl[slotOfEntry(tbl, mask, map.hs.ptr.?[last], last)] = @intCast(index + 1);
                 }
                 const ks, const k = map.ks.swapRemove(index);
                 const vs, const v = map.vs.swapRemove(index);
                 const hs, _ = map.hs.swapRemove(index);
-                const tombs = map.tombs + 1;
-                break :blk .{ with(move map, .{ .ks = ks, .vs = vs, .hs = hs, .tombs = tombs }), .{ .key = k, .value = v } };
-            };
+                return .{
+                    with(move map, .{ .ks = ks, .vs = vs, .hs = hs, .tombs = map.tombs + 1 }),
+                    .{ .key = k, .value = v },
+                };
+            }
         }
 
         /// Removes the entry at `index`, keeping the order of the others; O(n) (the index is rebuilt).
-        pub fn orderedRemoveAt(map: unique Self, index: usize) struct { unique Self, KV } {
+        pub fn orderedRemoveAt(map: unique Self, index: usize) (unique Self, KV) {
             if (index >= map.ks.len) @panic("ArrayHashMap.orderedRemoveAt: index out of bounds");
-            const m, const k, const v = unsafe blk: {
+            unsafe {
                 const ks, const k = map.ks.orderedRemove(index);
                 const vs, const v = map.vs.orderedRemove(index);
                 const hs, _ = map.hs.orderedRemove(index);
-                break :blk .{ with(move map, .{ .ks = ks, .vs = vs, .hs = hs }), k, v };
-            };
-            return .{ m.reindexInPlace(), .{ .key = k, .value = v } };
+                const m = with(move map, .{ .ks = ks, .vs = vs, .hs = hs });
+                return .{ m.reindexInPlace(), .{ .key = k, .value = v } };
+            }
         }
 
         /// Re-points every index slot at the entries as they are now (no allocation: the index is the same size).
         fn reindexInPlace(map: unique Self) unique Self {
             if (map.index_cap == 0) return map;
-            return unsafe blk: {
+            unsafe {
                 const tbl = map.index.?;
-                for (0..map.index_cap) |i| {
-                    tbl[i] = 0;
-                }
+                for (0..map.index_cap) |i| tbl[i] = 0;
                 if (map.ks.len > 0) {
                     const mask = map.index_cap - 1;
                     const hs = map.hs.ptr.?;
                     for (0..map.ks.len) |e| {
-                        const slot = emptySlot(tbl, mask, @truncate(hs[e] & mask));
-                        tbl[slot] = @intCast(e + 1);
+                        tbl[emptySlot(tbl, mask, hs[e])] = @intCast(e + 1);
                     }
                 }
-                break :blk with(move map, .{ .tombs = 0 });
-            };
+                return with(move map, .{ .tombs = 0 });
+            }
         }
 
         /// Removes `key` by moving the last entry into its place; returns the entry removed, if any.
-        pub fn fetchSwapRemove(map: unique Self, key: K) struct { unique Self, ?KV } {
+        pub fn fetchSwapRemove(map: unique Self, key: K) (unique Self, ?KV) {
             const e = map.findEntry(key, hashOf(key));
             if (e == no_entry) return .{ move map, null };
             const m, const kv = map.swapRemoveAt(e);
@@ -436,7 +420,7 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         }
 
         /// Removes `key` keeping the order of the others; returns the entry removed, if any.
-        pub fn fetchOrderedRemove(map: unique Self, key: K) struct { unique Self, ?KV } {
+        pub fn fetchOrderedRemove(map: unique Self, key: K) (unique Self, ?KV) {
             const e = map.findEntry(key, hashOf(key));
             if (e == no_entry) return .{ move map, null };
             const m, const kv = map.orderedRemoveAt(e);
@@ -444,19 +428,19 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         }
 
         /// `fetchSwapRemove` that only says whether the key was there.
-        pub fn swapRemove(map: unique Self, key: K) struct { unique Self, bool } {
+        pub fn swapRemove(map: unique Self, key: K) (unique Self, bool) {
             const m, const kv = map.fetchSwapRemove(key);
             return .{ move m, kv != null };
         }
 
         /// `fetchOrderedRemove` that only says whether the key was there.
-        pub fn orderedRemove(map: unique Self, key: K) struct { unique Self, bool } {
+        pub fn orderedRemove(map: unique Self, key: K) (unique Self, bool) {
             const m, const kv = map.fetchOrderedRemove(key);
             return .{ move m, kv != null };
         }
 
         /// Removes and returns the last entry, or `null` if the map is empty.
-        pub fn pop(map: unique Self) struct { unique Self, ?KV } {
+        pub fn pop(map: unique Self) (unique Self, ?KV) {
             if (map.ks.len == 0) return .{ move map, null };
             const m, const kv = map.swapRemoveAt(map.ks.len - 1);
             return .{ move m, kv };
@@ -465,29 +449,29 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         /// Drops every entry after the first `new_len`; the arrays keep their capacity.
         pub fn shrinkRetainingCapacity(map: unique Self, new_len: usize) unique Self {
             if (new_len > map.ks.len) @panic("ArrayHashMap.shrinkRetainingCapacity: new length is larger");
-            const m = unsafe blk: {
+            unsafe {
                 if (map.vs.ptr) |vp| {
                     if (comptime std.meta.needsDrop(V)) {
                         dropValues(vp, new_len, map.vs.len);
                     }
                 }
-                const ks = map.ks.shrinkRetainingCapacity(new_len);
-                const vs = map.vs.shrinkRetainingCapacity(new_len);
-                const hs = map.hs.shrinkRetainingCapacity(new_len);
-                break :blk with(move map, .{ .ks = ks, .vs = vs, .hs = hs });
-            };
-            return m.reindexInPlace();
+                const m = with(move map, .{
+                    .ks = map.ks.shrinkRetainingCapacity(new_len),
+                    .vs = map.vs.shrinkRetainingCapacity(new_len),
+                    .hs = map.hs.shrinkRetainingCapacity(new_len),
+                });
+                return m.reindexInPlace();
+            }
         }
 
         /// Drops every entry after the first `new_len` and gives the memory back.
         pub fn shrinkAndFree(map: unique Self, new_len: usize) unique Self {
             const cut = map.shrinkRetainingCapacity(new_len);
-            return unsafe blk: {
-                const ks = cut.ks.shrinkAndFree(new_len);
-                const vs = cut.vs.shrinkAndFree(new_len);
-                const hs = cut.hs.shrinkAndFree(new_len);
-                break :blk with(move cut, .{ .ks = ks, .vs = vs, .hs = hs });
-            };
+            return unsafe(with(move cut, .{
+                .ks = cut.ks.shrinkAndFree(new_len),
+                .vs = cut.vs.shrinkAndFree(new_len),
+                .hs = cut.hs.shrinkAndFree(new_len),
+            }));
         }
 
         pub fn clearRetainingCapacity(map: unique Self) unique Self {
@@ -495,33 +479,36 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
         }
 
         pub fn clearAndFree(map: unique Self) unique Self {
-            return unsafe blk: {
+            unsafe {
                 if (map.vs.ptr) |vp| {
                     if (comptime std.meta.needsDrop(V)) {
                         dropValues(vp, 0, map.vs.len);
                     }
                 }
-                const ks = map.ks.clearAndFree();
-                const vs = map.vs.clearAndFree();
-                const hs = map.hs.clearAndFree();
                 freeIndex(map.ks.alloc, map.index, map.index_cap);
-                break :blk with(move map, .{ .ks = ks, .vs = vs, .hs = hs, .index = null, .index_cap = 0, .tombs = 0 });
-            };
+                return with(move map, .{
+                    .ks = map.ks.clearAndFree(),
+                    .vs = map.vs.clearAndFree(),
+                    .hs = map.hs.clearAndFree(),
+                    .index = null,
+                    .index_cap = 0,
+                    .tombs = 0,
+                });
+            }
         }
 
         /// Rebuilds the index from the hashes (after `setKey`).
         pub fn reIndex(map: unique Self) Error!unique Self {
-            return map.rebuildIndex(pow2AtLeast(map.ks.len * 2, 16));
+            return map.rebuildIndex(pow2AtLeast(map.ks.len * 2));
         }
 
         /// Replaces the key at `index` (the hash is recomputed and the index rebuilt).
         pub fn setKey(map: unique Self, index: usize, new_key: K) Error!unique Self {
             if (index >= map.ks.len) @panic("ArrayHashMap.setKey: index out of bounds");
-            const m = unsafe blk: {
-                const ks = map.ks.set(index, new_key);
-                const hs = map.hs.set(index, hashOf(new_key));
-                break :blk with(move map, .{ .ks = ks, .hs = hs });
-            };
+            const m = unsafe(with(move map, .{
+                .ks = map.ks.set(index, new_key),
+                .hs = map.hs.set(index, hashOf(new_key)),
+            }));
             return m.reIndex();
         }
 
@@ -533,25 +520,24 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
                     @compileError("ArrayHashMap.clone cannot duplicate 'unique' keys or values");
                 }
             }
-            const copy: unique Self = try unsafe blk: {
+            unsafe {
                 const ks_view = RawList(K).of(self.ks.alloc, self.ks.ptr, self.ks.len, self.ks.cap);
                 const vs_view = RawList(V).of(self.vs.alloc, self.vs.ptr, self.vs.len, self.vs.cap);
                 const hs_view = RawList(u64).of(self.hs.alloc, self.hs.ptr, self.hs.len, self.hs.cap);
                 const ks = try ks_view.clone();
                 const vs = vs_view.clone() catch |err| {
                     ks.free();
-                    break :blk err;
+                    return err;
                 };
                 const hs = hs_view.clone() catch |err| {
                     ks.free();
                     vs.free();
-                    break :blk err;
+                    return err;
                 };
-                const res: unique Self = .{ .ks = ks, .vs = vs, .hs = hs, .index = null, .index_cap = 0, .tombs = 0 };
-                break :blk move res;
-            };
-            if (self.ks.len == 0) return copy;
-            return copy.rebuildIndex(pow2AtLeast(self.ks.len * 2, 16));
+                const copy: unique Self = .{ .ks = ks, .vs = vs, .hs = hs, .index = null, .index_cap = 0, .tombs = 0 };
+                if (self.ks.len == 0) return copy;
+                return copy.rebuildIndex(pow2AtLeast(self.ks.len * 2));
+            }
         }
 
         /// Walks the entries in order.
@@ -559,11 +545,9 @@ pub fn ArrayHashMap(comptime K: type, comptime V: type) type {
             index: usize,
 
             /// The next entry and the iterator after it. The map must not change between calls.
-            pub fn next(it: Iterator, map: &Self) region(map.*) struct { Iterator, ?Entry } {
+            pub fn next(it: Iterator, map: &Self) region(map.*) (Iterator, ?Entry) {
                 if (it.index >= map.ks.len) return .{ it, null };
-                const e: Entry = unsafe blk: {
-                    break :blk .{ .key = map.ks.get(it.index), .value = map.vs.get(it.index), .index = it.index };
-                };
+                const e: Entry = unsafe(.{ .key = map.ks.get(it.index), .value = map.vs.get(it.index), .index = it.index });
                 return .{ .{ .index = it.index + 1 }, e };
             }
 
@@ -593,281 +577,259 @@ pub fn StringArrayHashMap(comptime V: type) type {
 const IntMap = AutoArrayHashMap(i32, i32);
 
 test "ArrayHashMap: basic hash map usage" {
-    const m0 = IntMap.init(std.testing.allocator);
-    const m1, const r1 = try m0.fetchPut(1, 11);
-    const m2, const r2 = try m1.fetchPut(2, 22);
-    const m3, const r3 = try m2.fetchPut(3, 33);
-    const m4, const r4 = try m3.fetchPut(4, 44);
+    var m = IntMap.init(std.testing.allocator);
+    m, const r1 = try m.fetchPut(1, 11);
+    m, const r2 = try m.fetchPut(2, 22);
+    m, const r3 = try m.fetchPut(3, 33);
+    m, const r4 = try m.fetchPut(4, 44);
     try std.testing.expect(r1 == null and r2 == null and r3 == null and r4 == null);
 
-    const m5 = try m4.putNoClobber(5, 55);
-    const m6, const old1 = try m5.fetchPut(5, 66);
+    m = try m.putNoClobber(5, 55);
+    m, const old1 = try m.fetchPut(5, 66);
     try std.testing.expect(old1.?.value == 55);
-    const m7, const old2 = try m6.fetchPut(5, 55);
+    m, const old2 = try m.fetchPut(5, 55);
     try std.testing.expect(old2.?.value == 66);
 
-    const m8, const gop1 = try m7.getOrPut(5, 0);
+    m, const gop1 = try m.getOrPut(5, 0);
     try std.testing.expect(gop1.found_existing);
     try std.testing.expect(gop1.value == 55);
     try std.testing.expect(gop1.index == 4);
-    const m9 = try m8.put(5, 77);
-    try std.testing.expect(m9.getEntry(5).?.value == 77);
+    m = try m.put(5, 77);
+    try std.testing.expect(m.getEntry(5).?.value == 77);
 
-    const m10, const gop2 = try m9.getOrPut(99, 42);
+    m, const gop2 = try m.getOrPut(99, 42);
     try std.testing.expect(!gop2.found_existing);
     try std.testing.expect(gop2.index == 5);
-    try std.testing.expect(m10.getEntry(99).?.value == 42);
+    try std.testing.expect(m.getEntry(99).?.value == 42);
 
-    const m11, const gop3 = try m10.getOrPutValue(5, 5);
+    m, const gop3 = try m.getOrPutValue(5, 5);
     try std.testing.expect(gop3.value == 77);
-    const m12, const gop4 = try m11.getOrPutValue(100, 41);
+    m, const gop4 = try m.getOrPutValue(100, 41);
     try std.testing.expect(gop4.value == 41);
 
-    try std.testing.expect(m12.contains(2));
-    try std.testing.expect(m12.getEntry(2).?.value == 22);
-    try std.testing.expect(m12.get(2).? == 22);
+    try std.testing.expect(m.contains(2));
+    try std.testing.expect(m.getEntry(2).?.value == 22);
+    try std.testing.expect(m.get(2).? == 22);
 
-    const m13, const rmv1 = m12.fetchSwapRemove(2);
+    m, const rmv1 = m.fetchSwapRemove(2);
     try std.testing.expect(rmv1.?.key == 2);
     try std.testing.expect(rmv1.?.value == 22);
-    const m14, const rmv1b = m13.fetchSwapRemove(2);
+    m, const rmv1b = m.fetchSwapRemove(2);
     try std.testing.expect(rmv1b == null);
-    const m15, const was = m14.swapRemove(2);
+    m, const was = m.swapRemove(2);
     try std.testing.expect(!was);
-    try std.testing.expect(m15.getEntry(2) == null);
-    try std.testing.expect(m15.get(2) == null);
+    try std.testing.expect(m.getEntry(2) == null);
+    try std.testing.expect(m.get(2) == null);
 
     // Since we've used `swapRemove` above, the index of this entry should remain unchanged.
-    try std.testing.expect(m15.getIndex(100).? == 1);
-    try std.testing.expect(m15.getIndex(5).? == 4);
+    try std.testing.expect(m.getIndex(100).? == 1);
+    try std.testing.expect(m.getIndex(5).? == 4);
 
     // Whereas, if we do an `orderedRemove`, it should move the index forward one spot.
-    const m16, const rmv2 = m15.fetchOrderedRemove(100);
+    m, const rmv2 = m.fetchOrderedRemove(100);
     try std.testing.expect(rmv2.?.key == 100);
     try std.testing.expect(rmv2.?.value == 41);
-    const m17, const rmv2b = m16.fetchOrderedRemove(100);
+    m, const rmv2b = m.fetchOrderedRemove(100);
     try std.testing.expect(rmv2b == null);
-    const m18, const was2 = m17.orderedRemove(100);
+    m, const was2 = m.orderedRemove(100);
     try std.testing.expect(!was2);
-    try std.testing.expect(m18.get(100) == null);
-    try std.testing.expect(m18.getIndex(5).? == 3);
+    try std.testing.expect(m.get(100) == null);
+    try std.testing.expect(m.getIndex(5).? == 3);
 
-    const m19, const was3 = m18.swapRemove(3);
+    m, const was3 = m.swapRemove(3);
     try std.testing.expect(was3);
-    m19.deinit();
-}
-
-fn collect(map: &IntMap, it: IntMap.Iterator, sum: i32, n: usize) struct { i32, usize } {
-    const it2, const e = it.next(map);
-    const entry = e orelse return .{ sum, n };
-    tail return collect(map, it2, sum + entry.value, n + 1);
+    m.deinit();
 }
 
 test "ArrayHashMap: iterator hash map" {
-    const m0 = try IntMap.init(std.testing.allocator).ensureTotalCapacity(0);
-    const m1 = try m0.putNoClobber(0, 11);
-    const m2 = try m1.putNoClobber(1, 22);
-    const m3 = try m2.putNoClobber(2, 33);
+    var m = try IntMap.init(std.testing.allocator).ensureTotalCapacity(0);
+    m = try m.putNoClobber(0, 11);
+    m = try m.putNoClobber(1, 22);
+    m = try m.putNoClobber(2, 33);
     // insertion order is iteration order
-    try std.testing.expectEqualSlices(i32, &.{ 0, 1, 2 }, m3.keys());
-    try std.testing.expectEqualSlices(i32, &.{ 11, 22, 33 }, m3.values());
-    const it = m3.iterator();
-    const it2, const first = it.next(&m3);
+    try std.testing.expectEqualSlices(i32, &.{ 0, 1, 2 }, m.keys());
+    try std.testing.expectEqualSlices(i32, &.{ 11, 22, 33 }, m.values());
+    var it, const first = m.iterator().next(&m);
     try std.testing.expectEqual(@as(i32, 0), first.?.key);
-    const total, const n = collect(&m3, it2.reset(), 0, 0);
+    it = it.reset();
+    var total: i32 = 0;
+    var n: usize = 0;
+    while (true) {
+        it, const e = it.next(&m);
+        const entry = e orelse break;
+        total += entry.value;
+        n += 1;
+    }
     try std.testing.expectEqual(@as(i32, 66), total);
     try std.testing.expectEqual(@as(usize, 3), n);
-    _, const end = collect2(&m3);
+    _, const end = (IntMap.Iterator{ .index = 3 }).next(&m);
     try std.testing.expect(end == null);
-    m3.deinit();
-}
-
-fn collect2(map: &IntMap) struct { IntMap.Iterator, ?IntMap.Entry } {
-    const it: IntMap.Iterator = .{ .index = 3 };
-    return it.next(map);
-}
-
-fn fillAssume(map: unique IntMap, i: i32, n: i32) unique IntMap {
-    if (i >= n) return map;
-    const next = map.putAssumeCapacityNew(i, i + 10);
-    tail return fillAssume(move next, i + 1, n);
+    m.deinit();
 }
 
 test "ArrayHashMap: ensure capacity" {
-    const m0 = try IntMap.init(std.testing.allocator).ensureTotalCapacity(20);
-    const initial = m0.capacity();
+    var m = try IntMap.init(std.testing.allocator).ensureTotalCapacity(20);
+    const initial = m.capacity();
     try std.testing.expect(initial >= 20);
-    const m1 = fillAssume(move m0, 0, 20);
+    for (0..20) |i| {
+        const k: i32 = @intCast(i);
+        m = m.putAssumeCapacityNew(k, k + 10);
+    }
     // putAssumeCapacity must not resize
-    try std.testing.expect(initial == m1.capacity());
-    try std.testing.expectEqual(@as(usize, 20), m1.count());
-    m1.deinit();
+    try std.testing.expect(initial == m.capacity());
+    try std.testing.expectEqual(@as(usize, 20), m.count());
+    m.deinit();
 }
 
-fn putRange(map: unique IntMap, i: i32, n: i32, add: i32) !unique IntMap {
-    if (i >= n) return map;
-    const next = try map.put(i, i + add);
-    tail return putRange(move next, i + 1, n, add);
+fn putRange(map: unique IntMap, start: i32, end: i32, add: i32) !unique IntMap {
+    var m = move map;
+    var i = start;
+    while (i < end) : (i += 1) {
+        m = try m.put(i, i + add);
+    }
+    return m;
 }
 
-fn expectRange(map: &IntMap, i: i32, n: i32, add: i32) !void {
-    if (i >= n) return;
-    try std.testing.expectEqual(@as(?i32, i + add), map.get(i));
-    tail return expectRange(map, i + 1, n, add);
+fn expectRange(map: &IntMap, start: i32, end: i32, add: i32) !void {
+    var i = start;
+    while (i < end) : (i += 1) {
+        try std.testing.expectEqual(@as(?i32, i + add), map.get(i));
+    }
 }
 
-fn expectAbsent(map: &IntMap, i: i32, n: i32) !void {
-    if (i >= n) return;
-    try std.testing.expectEqual(@as(?i32, null), map.get(i));
-    tail return expectAbsent(map, i + 1, n);
+fn expectAbsent(map: &IntMap, start: i32, end: i32) !void {
+    var i = start;
+    while (i < end) : (i += 1) {
+        try std.testing.expectEqual(@as(?i32, null), map.get(i));
+    }
 }
 
 test "ArrayHashMap: big map" {
-    const m0 = try putRange(IntMap.init(std.testing.allocator), 0, 8, 10);
-    try expectRange(&m0, 0, 8, 10);
-    try expectAbsent(&m0, 8, 16);
-    const m1 = try putRange(move m0, 4, 12, 12);
-    try expectRange(&m1, 0, 4, 10);
-    try expectRange(&m1, 4, 12, 12);
-    try expectAbsent(&m1, 12, 16);
-    const m2 = removeOrdered(move m1, 0, 4);
-    const m3 = removeSwap(move m2, 4, 8);
-    try expectAbsent(&m3, 0, 8);
-    try expectRange(&m3, 8, 12, 12);
-    try expectAbsent(&m3, 12, 16);
-    m3.deinit();
-}
-
-fn removeOrdered(map: unique IntMap, i: i32, n: i32) unique IntMap {
-    if (i >= n) return map;
-    const next, const was = map.orderedRemove(i);
-    std.debug.assert(was);
-    tail return removeOrdered(move next, i + 1, n);
-}
-
-fn removeSwap(map: unique IntMap, i: i32, n: i32) unique IntMap {
-    if (i >= n) return map;
-    const next, const was = map.swapRemove(i);
-    std.debug.assert(was);
-    tail return removeSwap(move next, i + 1, n);
+    var m = try putRange(IntMap.init(std.testing.allocator), 0, 8, 10);
+    try expectRange(&m, 0, 8, 10);
+    try expectAbsent(&m, 8, 16);
+    m = try putRange(move m, 4, 12, 12);
+    try expectRange(&m, 0, 4, 10);
+    try expectRange(&m, 4, 12, 12);
+    try expectAbsent(&m, 12, 16);
+    for (0..4) |i| {
+        m, const was = m.orderedRemove(@intCast(i));
+        std.debug.assert(was);
+    }
+    for (4..8) |i| {
+        m, const was = m.swapRemove(@intCast(i));
+        std.debug.assert(was);
+    }
+    try expectAbsent(&m, 0, 8);
+    try expectRange(&m, 8, 12, 12);
+    try expectAbsent(&m, 12, 16);
+    m.deinit();
 }
 
 test "ArrayHashMap: clone" {
     const original = try putRange(IntMap.init(std.testing.allocator), 0, 10, 100);
-    const copy = try original.clone();
+    var copy = try original.clone();
     try expectRange(&original, 0, 10, 100);
     try expectRange(&copy, 0, 10, 100);
     try expectAbsent(&original, 10, 20);
     try expectAbsent(&copy, 10, 20);
     // they are independent
-    const copy2 = try copy.put(50, 5);
+    copy = try copy.put(50, 5);
     try std.testing.expect(!original.contains(50));
-    try std.testing.expect(copy2.contains(50));
+    try std.testing.expect(copy.contains(50));
     original.deinit();
-    copy2.deinit();
+    copy.deinit();
 }
 
 test "ArrayHashMap: shrink" {
     const num_entries: i32 = 200;
-    const m0 = try putRange(IntMap.init(std.testing.allocator), 0, num_entries, 10);
-    try std.testing.expect(m0.count() == num_entries);
-    const m1 = m0.shrinkRetainingCapacity(17);
-    try std.testing.expect(m1.count() == 17);
-    try std.testing.expect(m1.capacity() >= num_entries);
-    try expectRange(&m1, 0, 17, 10);
-    try expectAbsent(&m1, 17, num_entries);
-    const m2 = m1.shrinkAndFree(15);
-    try std.testing.expect(m2.count() == 15);
-    try std.testing.expect(m2.capacity() == 15);
-    try expectRange(&m2, 0, 15, 10);
-    try expectAbsent(&m2, 15, num_entries);
-    m2.deinit();
-}
-
-fn popAll(map: unique IntMap, expected: i32) !void {
-    const m, const kv = map.pop();
-    const entry = kv orelse {
-        try std.testing.expectEqual(@as(i32, 0), expected);
-        try std.testing.expectEqual(@as(usize, 0), m.count());
-        m.deinit();
-        return;
-    };
-    try std.testing.expect(entry.key == expected - 1 and entry.value == expected - 1);
-    tail return popAll(move m, expected - 1);
+    var m = try putRange(IntMap.init(std.testing.allocator), 0, num_entries, 10);
+    try std.testing.expect(m.count() == num_entries);
+    m = m.shrinkRetainingCapacity(17);
+    try std.testing.expect(m.count() == 17);
+    try std.testing.expect(m.capacity() >= num_entries);
+    try expectRange(&m, 0, 17, 10);
+    try expectAbsent(&m, 17, num_entries);
+    m = m.shrinkAndFree(15);
+    try std.testing.expect(m.count() == 15);
+    try std.testing.expect(m.capacity() == 15);
+    try expectRange(&m, 0, 15, 10);
+    try expectAbsent(&m, 15, num_entries);
+    m.deinit();
 }
 
 test "ArrayHashMap: pop()" {
-    const m = try fillIdentity(IntMap.init(std.testing.allocator), 0, 9);
-    try popAll(move m, 9);
-}
-
-fn fillIdentity(map: unique IntMap, i: i32, n: i32) !unique IntMap {
-    if (i >= n) return map;
-    const next = try map.put(i, i);
-    tail return fillIdentity(move next, i + 1, n);
+    var m = try putRange(IntMap.init(std.testing.allocator), 0, 9, 0);
+    var expected: i32 = 9;
+    while (true) {
+        m, const kv = m.pop();
+        const entry = kv orelse break;
+        expected -= 1;
+        try std.testing.expect(entry.key == expected and entry.value == expected);
+    }
+    try std.testing.expectEqual(@as(i32, 0), expected);
+    try std.testing.expectEqual(@as(usize, 0), m.count());
+    m.deinit();
 }
 
 test "ArrayHashMap: setKey and reIndex" {
-    const m0 = try putRange(IntMap.init(std.testing.allocator), 0, 30, 5);
-    const m1 = try m0.setKey(3, 1000);
-    try std.testing.expectEqual(@as(?i32, null), m1.get(3));
-    try std.testing.expectEqual(@as(?i32, 8), m1.get(1000));
-    try std.testing.expectEqual(@as(?usize, 3), m1.getIndex(1000));
-    const m2 = try m1.reIndex();
-    try std.testing.expectEqual(@as(?i32, 8), m2.get(1000));
-    try std.testing.expectEqual(@as(?i32, 12), m2.get(7));
-    m2.deinit();
+    var m = try putRange(IntMap.init(std.testing.allocator), 0, 30, 5);
+    m = try m.setKey(3, 1000);
+    try std.testing.expectEqual(@as(?i32, null), m.get(3));
+    try std.testing.expectEqual(@as(?i32, 8), m.get(1000));
+    try std.testing.expectEqual(@as(?usize, 3), m.getIndex(1000));
+    m = try m.reIndex();
+    try std.testing.expectEqual(@as(?i32, 8), m.get(1000));
+    try std.testing.expectEqual(@as(?i32, 12), m.get(7));
+    m.deinit();
 }
 
 test "ArrayHashMap: StringArrayHashMap keeps insertion order" {
     const Map = StringArrayHashMap(u32);
-    const m0 = try Map.init(std.testing.allocator).put("zeta", 1);
-    const m1 = try m0.put("alpha", 2);
-    const m2 = try m1.put("mid", 3);
-    const m3 = try m2.put("alpha", 20);
-    try std.testing.expectEqual(@as(usize, 3), m3.count());
-    try std.testing.expectEqualStrings("zeta", m3.keys()[0]);
-    try std.testing.expectEqualStrings("alpha", m3.keys()[1]);
-    try std.testing.expectEqual(@as(?u32, 20), m3.get("alpha"));
-    const m4, const kv = m3.fetchOrderedRemove("zeta");
+    var m = try Map.init(std.testing.allocator).put("zeta", 1);
+    m = try m.put("alpha", 2);
+    m = try m.put("mid", 3);
+    m = try m.put("alpha", 20);
+    try std.testing.expectEqual(@as(usize, 3), m.count());
+    try std.testing.expectEqualStrings("zeta", m.keys()[0]);
+    try std.testing.expectEqualStrings("alpha", m.keys()[1]);
+    try std.testing.expectEqual(@as(?u32, 20), m.get("alpha"));
+    m, const kv = m.fetchOrderedRemove("zeta");
     try std.testing.expectEqual(@as(u32, 1), kv.?.value);
-    try std.testing.expectEqualStrings("alpha", m4.keys()[0]);
-    try std.testing.expectEqual(@as(?usize, 1), m4.getIndex("mid"));
-    m4.deinit();
+    try std.testing.expectEqualStrings("alpha", m.keys()[0]);
+    try std.testing.expectEqual(@as(?usize, 1), m.getIndex("mid"));
+    m.deinit();
 }
 
 test "ArrayHashMap: remove and re-add churn keeps the index consistent" {
-    const m = try churn(IntMap.init(std.testing.allocator), 300);
+    var m = IntMap.init(std.testing.allocator);
+    var i: i32 = 300;
+    while (i > 0) : (i -= 1) {
+        m = try m.put(1, i);
+        m = try m.put(2, i);
+        m = try m.put(3, i);
+        m, _ = m.swapRemove(1);
+        m, _ = m.swapRemove(2);
+        m = try m.put(2, i);
+        m, _ = m.orderedRemove(2);
+        m, _ = m.swapRemove(3);
+    }
+    m = try m.put(1, 1);
+    m = try m.put(2, 2);
+    m = try m.put(3, 3);
     try std.testing.expectEqual(@as(usize, 3), m.count());
     try std.testing.expectEqual(@as(?i32, 3), m.get(3));
     m.deinit();
 }
 
-fn churn(map: unique IntMap, i: i32) !unique IntMap {
-    if (i == 0) {
-        const a = try map.put(1, 1);
-        const b = try a.put(2, 2);
-        return b.put(3, 3);
-    }
-    const a = try map.put(1, i);
-    const b = try a.put(2, i);
-    const c = try b.put(3, i);
-    const d, _ = c.swapRemove(1);
-    const e, _ = d.swapRemove(2);
-    const f = try e.put(2, i);
-    const g, _ = f.orderedRemove(2);
-    const h, _ = g.swapRemove(3);
-    tail return churn(move h, i - 1);
-}
-
 test "ArrayHashMap: clearAndFree and no leaks with the test allocator" {
     const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
-    const m0 = try putRange(IntMap.init(ta.allocator()), 0, 100, 1);
-    const m1 = m0.clearAndFree();
-    try std.testing.expectEqual(@as(usize, 0), m1.count());
-    const m2 = try m1.put(1, 2);
-    const m3 = try m2.clone();
-    m3.deinit();
-    m2.deinit();
+    var m = try putRange(IntMap.init(ta.allocator()), 0, 100, 1);
+    m = m.clearAndFree();
+    try std.testing.expectEqual(@as(usize, 0), m.count());
+    m = try m.put(1, 2);
+    const copy = try m.clone();
+    copy.deinit();
+    m.deinit();
     try std.testing.expect(ta.finish() == .ok);
 }

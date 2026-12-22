@@ -1,44 +1,13 @@
-# This grammar is intended to be LL(k) at the token level.
-# In other words, whenever the parser is required to make a choice it must be
-# able to choose "correctly" with constant token lookahead. This means that the
-# handwritten recursive descent parser for this grammar can be implemented with
-# worst-case linear run time rather than worst-case exponential runtime.
+# Gig Surface Grammar (LL(k) PEG)
 #
-# To ensure this property is upheld, care must be taken to avoid requiring
-# unbounded token lookahead in the grammar. To illustrate this, consider the
-# following examples requiring unbounded lookahead:
-#
-# This is rather subtle as it looks fine at first glance:
-#
-# SingleAssignExpr <- Expr (AssignOp Expr)?
-#
-# Consider the case where the AssignOp token matches but Expr after it does
-# not match. The parser would attempt to parse the Expr after the AssignOp,
-# fail, then backtrack and succeed the SingleAssignExpr rule matching only
-# the first Expr. This is an example of unbounded lookahead. The rule must
-# be rewritten so that if the AssignOp token is not followed by an Expr the
-# whole SingleAssignExpr rule fails to match:
-#
-# SingleAssignExpr <- Expr (AssignOp Expr / !AssignOp)
-#
-# The pattern is similar for e.g. the * operator. The following rule requires
-# unbounded lookahead:
-#
-# BoolOrExpr <- BoolAndExpr (OrOp BoolAndExpr)*
-#
-# and can be fixed to require only bounded lookahead by adding a !OrOp:
-#
-# BoolOrExpr <- BoolAndExpr (OrOp BoolAndExpr)* !OrOp
-#
-# Note also that the negative lookahead added with the ! operator must always be
-# for a constant maximum number of tokens.
-#
-# See this paper for analysis of how LL(k) grammars relate to PEGs:
-# https://arxiv.org/abs/1304.3177
+# Matches `src/frontend/tokenizer.zig` (53 reserved keywords) and `src/frontend/Parse.zig`
+# after Proposals 1 and 2.
 
-Root <- ContainerMembers skip eof
+Root <- container_doc_comment? RootOptionsDecl? ContainerDecl* ContainerMembersRest skip eof
 
 # *** Top level ***
+RootOptionsDecl <- KEYWORD_struct LPAREN ContainerOptionList RPAREN SEMICOLON
+
 ContainerMembers <- container_doc_comment? ContainerDecl* ContainerMembersRest
 ContainerMembersRest
     <- !ContainerDeclPrefix ContainerField (COMMA ContainerMembersRest)?
@@ -55,21 +24,30 @@ TestDecl <- KEYWORD_test (STRINGLITERALSINGLE / IDENTIFIER)? Block
 
 ComptimeDecl <- KEYWORD_comptime Block
 
+FnModifier <- KEYWORD_export / KEYWORD_inline / KEYWORD_noinline / KEYWORD_unsafe
+
 Decl
-    <- (KEYWORD_export / KEYWORD_inline / KEYWORD_noinline)? FnProto (SEMICOLON / Block)
-     / KEYWORD_extern STRINGLITERALSINGLE? FnProto SEMICOLON
-     / (KEYWORD_export / KEYWORD_extern STRINGLITERALSINGLE?)? KEYWORD_threadlocal? GlobalVarDecl
+    <- FnModifier* FnProto (SEMICOLON / Block)
+     / KEYWORD_unsafe? KEYWORD_extern STRINGLITERALSINGLE? KEYWORD_unsafe? FnProto SEMICOLON
+     / (KEYWORD_export / KEYWORD_extern STRINGLITERALSINGLE?)? GlobalConstDecl
 
 DeclPrefix
-    <- (KEYWORD_export / KEYWORD_inline / KEYWORD_noinline)? KEYWORD_fn
-     / KEYWORD_extern STRINGLITERALSINGLE? KEYWORD_fn
-     / (KEYWORD_export / KEYWORD_extern STRINGLITERALSINGLE?)? KEYWORD_threadlocal? (KEYWORD_const / KEYWORD_var)
+    <- FnModifier* KEYWORD_fn
+     / KEYWORD_unsafe? KEYWORD_extern STRINGLITERALSINGLE? KEYWORD_unsafe? KEYWORD_fn
+     / (KEYWORD_export / KEYWORD_extern STRINGLITERALSINGLE?)? KEYWORD_const
 
-FnProto <- KEYWORD_fn IDENTIFIER? ParamDeclList ByteAlign? AddrSpace? LinkSection? CallConv? EXCLAMATIONMARK? TypeExpr
+FnProto <- KEYWORD_fn IDENTIFIER? ParamDeclList ByteAlign? AddrSpace? LinkSection? CallConv? ReturnRegionClause? EXCLAMATIONMARK? TypeExpr
+
+ReturnRegionClause <- KEYWORD_region LPAREN RegionParamList RPAREN
+RegionParamList <- (RegionParamItem (COMMA RegionParamList)?)?
+RegionParamItem <- IDENTIFIER DOTASTERISK?
+
+# Container-level mutable `var` and `threadlocal` are forbidden in Gig (`V4`).
+GlobalConstDecl <- KEYWORD_const IDENTIFIER (COLON TypeExpr)? ByteAlign? AddrSpace? LinkSection? (EQUAL Expr)? SEMICOLON
 
 VarDeclProto <- (KEYWORD_const / KEYWORD_var) IDENTIFIER (COLON TypeExpr)? ByteAlign? AddrSpace? LinkSection?
 
-GlobalVarDecl <- VarDeclProto (EQUAL Expr)? SEMICOLON
+DestructureLHS <- (KEYWORD_const / KEYWORD_var) IDENTIFIER (COLON TypeExpr)? ByteAlign? / Expr
 
 ContainerField <- doc_comment? KEYWORD_comptime? (IDENTIFIER COLON)? TypeExpr ByteAlign? (EQUAL Expr)?
 
@@ -83,22 +61,23 @@ BlockStatement
 Statement
     <- IfStatement
      / LabeledStatement
-     / KEYWORD_nosuspend BlockExprStatement
      / KEYWORD_comptime BlockExpr
-     / KEYWORD_suspend BlockExprStatement
      / !StatementPrefix KEYWORD_comptime? AssignExpr SEMICOLON
 
 StatementPrefix
     <- KEYWORD_if
-     / BlockLabel? (LBRACE / KEYWORD_inline? (KEYWORD_for / KEYWORD_while) / KEYWORD_switch)
-     / KEYWORD_nosuspend
+     / BlockLabel? (LBRACE / KEYWORD_unsafe LBRACE / KEYWORD_region IDENTIFIER LBRACE / KEYWORD_scope / KEYWORD_inline? (KEYWORD_for / KEYWORD_while) / KEYWORD_switch)
      / KEYWORD_comptime BlockExprPrefix
 
 IfStatement
     <- IfPrefix BlockExpr (KEYWORD_else Payload? Statement / !KEYWORD_else)
      / IfPrefix !BlockExprPrefix AssignExpr (SEMICOLON / KEYWORD_else Payload? Statement)
 
-LabeledStatement <- BlockLabel? (Block / LoopStatement / SwitchExpr)
+LabeledStatement <- BlockLabel? (Block / UnsafeBlock / RegionBlock / ScopeBlock / LoopStatement / SwitchExpr)
+
+UnsafeBlock <- KEYWORD_unsafe Block
+RegionBlock <- KEYWORD_region IDENTIFIER Block
+ScopeBlock <- KEYWORD_scope (LPAREN Expr RPAREN)? Block
 
 LoopStatement <- KEYWORD_inline? (ForStatement / WhileStatement)
 
@@ -114,15 +93,16 @@ BlockExprStatement
     <- BlockExpr
      / !BlockExprPrefix AssignExpr SEMICOLON
 
-BlockExprPrefix <- BlockLabel? LBRACE
-BlockExpr <- BlockLabel? Block
+BlockExprPrefix <- BlockLabel? (LBRACE / KEYWORD_unsafe LBRACE / KEYWORD_region IDENTIFIER LBRACE / KEYWORD_scope)
+BlockExpr <- BlockLabel? (Block / UnsafeBlock / RegionBlock / ScopeBlock)
 
-# An assignment or a destructure whose LHS are all lvalue expressions or variable declarations.
-VarAssignStatement <- (VarDeclProto / Expr) (COMMA (VarDeclProto / Expr))* EQUAL Expr SEMICOLON
+# Mandatory initializer on single `const`/`var` decl (`V2`); mixed destructuring supported.
+VarAssignStatement
+    <- VarDeclProto EQUAL Expr SEMICOLON
+     / DestructureLHS (COMMA DestructureLHS)+ EQUAL Expr SEMICOLON
 
 # *** Expression Level ***
 
-# An assignment or a destructure whose LHS are all lvalue expressions.
 AssignExpr <- Expr (AssignOp Expr / (COMMA Expr)+ EQUAL Expr / !AssignOp !COMMA)
 
 SingleAssignExpr <- Expr (AssignOp Expr / !AssignOp)
@@ -135,7 +115,7 @@ BoolAndExpr <- CompareExpr (AndOp CompareExpr)* !AndOp
 
 CompareExpr <- BitwiseExpr (CompareOp BitwiseExpr)? !CompareOp
 
-BitwiseExpr <- BitShiftExpr (BitwiseOp BitShiftExpr)* !BitwiseOp
+BitwiseExpr <- BitShiftExpr (BitwiseOp BitwiseExpr)* !BitwiseOp
 
 BitShiftExpr <- AdditionExpr (BitShiftOp AdditionExpr)* !BitShiftOp
 
@@ -143,18 +123,23 @@ AdditionExpr <- MultiplyExpr (AdditionOp MultiplyExpr)* !AdditionOp
 
 MultiplyExpr <- PrefixExpr (MultiplyOp PrefixExpr)* !MultiplyOp
 
-PrefixExpr <- PrefixOp* !PrefixOp PrimaryExpr
+PrefixExpr
+    <- KEYWORD_unsafe LPAREN Expr RPAREN
+     / KEYWORD_unsafe Block
+     / KEYWORD_freeze LPAREN Expr RPAREN
+     / PrefixOp PrefixExpr
+     / PrimaryExpr
 
 PrimaryExpr
     <- AsmExpr
      / IfExpr
+     / KEYWORD_with LPAREN Expr COMMA Expr COMMA? RPAREN
+     / KEYWORD_tail KEYWORD_return Expr
      / KEYWORD_break BreakLabel? (Expr / !ExprPrefix)
      / KEYWORD_comptime Expr
-     / KEYWORD_nosuspend Expr
      / KEYWORD_continue BreakLabel? (Expr / !ExprPrefix)
-     / KEYWORD_resume Expr
      / KEYWORD_return (Expr / !ExprPrefix)
-     / BlockLabel? LoopExpr
+     / BlockLabel? (LoopExpr / UnsafeBlock / RegionBlock / ScopeBlock)
      / Block
      / CurlySuffixExpr
 
@@ -170,9 +155,11 @@ WhileExpr <- WhilePrefix Expr (KEYWORD_else Payload? Expr)?
 
 CurlySuffixExpr <- TypeExpr (InitList / !LBRACE)
 
+InitElem <- DOT2 PrefixExpr / Expr
+
 InitList
     <- LBRACE FieldInit (COMMA FieldInit)* COMMA? RBRACE
-     / LBRACE Expr (COMMA Expr)* COMMA? RBRACE
+     / LBRACE InitElem (COMMA InitElem)* COMMA? RBRACE
      / LBRACE RBRACE
 
 TypeExpr <- PrefixTypeOp* !PrefixTypeOpPrefix ErrorUnionExpr
@@ -188,14 +175,13 @@ PrimaryTypeExpr
      / DOT IDENTIFIER
      / DOT InitList
      / ErrorSetDecl
-     / FnProto
-     / GroupedExpr
+     / KEYWORD_unsafe? FnProto
+     / TupleOrGroupedExpr
      / LabeledTypeExpr
      / IDENTIFIER
      / IfTypeExpr
      / KEYWORD_comptime TypeExpr
      / KEYWORD_error DOT IDENTIFIER
-     / KEYWORD_anyframe
      / KEYWORD_unreachable
      / NUMBERLITERAL
      / STRINGLITERAL
@@ -204,12 +190,17 @@ ContainerType <- (KEYWORD_extern / KEYWORD_packed)? ContainerTypeAuto
 
 ErrorSetDecl <- KEYWORD_error LBRACE IdentifierList RBRACE
 
-GroupedExpr <- LPAREN Expr RPAREN
+# `()` = 0-tuple, `(A,)` = 1-tuple, `(A, B, ...)` = N-tuple, `(A)` = grouped expr (`F9`).
+TupleOrGroupedExpr
+    <- LPAREN RPAREN
+     / LPAREN Expr COMMA RPAREN
+     / LPAREN Expr (COMMA Expr)+ COMMA? RPAREN
+     / LPAREN Expr RPAREN
 
 IfTypeExpr <- IfPrefix TypeExpr (KEYWORD_else Payload? TypeExpr / !KEYWORD_else)
 
 LabeledTypeExpr
-    <- BlockLabel Block
+    <- BlockLabel (Block / UnsafeBlock / RegionBlock / ScopeBlock)
      / BlockLabel? LoopTypeExpr
      / BlockLabel? SwitchExpr
 
@@ -256,12 +247,17 @@ ParamType
     <- KEYWORD_anytype
      / TypeExpr
 
-# Control flow prefixes
+# Control flow prefixes (`F1` array `for`, `F3` fold `for`, `while : (step)`)
 IfPrefix <- KEYWORD_if LPAREN Expr RPAREN PtrPayload?
 
 WhilePrefix <- KEYWORD_while LPAREN Expr RPAREN PtrPayload? WhileContinueExpr?
 
-ForPrefix <- KEYWORD_for LPAREN ForArgumentsList RPAREN PtrListPayload
+ForPrefix
+    <- KEYWORD_for LPAREN ForStateList SEMICOLON ForArgumentsList RPAREN PtrListPayload
+     / KEYWORD_for LPAREN ForArgumentsList RPAREN PtrListPayload
+
+ForStateList <- ForStateItem (COMMA ForStateItem)* COMMA?
+ForStateItem <- IDENTIFIER (COLON TypeExpr)? EQUAL Expr
 
 # Payloads
 Payload <- PIPE IDENTIFIER PIPE
@@ -355,6 +351,7 @@ MultiplyOp <- pre_op_white MultiplyOpTok post_op_white
            / !pre_op_white MultiplyOpTok !post_op_white
 MultiplyOpTok
     <- PIPE2
+     / ASTERISK2
      / ASTERISK
      / SLASH
      / PERCENT
@@ -368,20 +365,19 @@ PrefixOp
      / MINUSPERCENT
      / AMPERSAND
      / KEYWORD_try
+     / KEYWORD_move
+     / KEYWORD_spawn
+     / KEYWORD_join
 
 PrefixTypeOp
     <- QUESTIONMARK
-     / KEYWORD_anyframe MINUSRARROW
+     / KEYWORD_unique
+     / KEYWORD_frozen
+     / AMPERSAND
      / (ManyPtrTypeStart / SliceTypeStart) PtrMods
      / SinglePtrTypeStart SinglePtrMods
      / ArrayTypeStart
 
-# Forbid more than one align or addrspace pointer modifier since these
-# modifiers contain sub-expressions. This allows for a simpler AST data layout.
-# Allow duplicate single-token modifiers (allowzero/const/volatile) in the grammar
-# to avoid the combinatorial explosion of grammar rules necessary to forbid duplicates
-# while permitting arbitrary order. A compile error for duplicates single-token modifiers
-# is emitted during "AstGen" after parsing is complete.
 PtrMods
    <- PtrMod* !KEYWORD_addrspace ByteAlign? PtrMod* AddrSpace? PtrMod*
     / PtrMod* !KEYWORD_align AddrSpace? PtrMod* ByteAlign? PtrMod*
@@ -391,13 +387,16 @@ SinglePtrMods
     / PtrMod* !KEYWORD_align AddrSpace? PtrMod* BitAlign? PtrMod*
 
 PtrMod
-    <- KEYWORD_allowzero
+    <- KEYWORD_raw
+     / KEYWORD_allowzero
      / KEYWORD_const
      / KEYWORD_volatile
 
 PrefixTypeOpPrefix
     <- QUESTIONMARK
-     / KEYWORD_anyframe MINUSRARROW
+     / KEYWORD_unique
+     / KEYWORD_frozen
+     / AMPERSAND
      / LBRACKET
      / ASTERISK
 
@@ -417,23 +416,32 @@ SuffixOpPrefix
 
 FnCallArguments <- LPAREN ExprList RPAREN
 
-# Ptr specific
+# Ptr specific (`[*c]` is rejected in Gig)
 SliceTypeStart <- LBRACKET (COLON Expr)? RBRACKET
 
 SinglePtrTypeStart <- ASTERISK
 
-ManyPtrTypeStart <- LBRACKET ASTERISK (LETTERC / COLON Expr)? RBRACKET
+ManyPtrTypeStart <- LBRACKET ASTERISK (COLON Expr)? RBRACKET
 
 ArrayTypeStart <- LBRACKET !ASTERISK Expr (COLON Expr)? RBRACKET
 
-# ContainerType specific
+# ContainerType specific (`F14` container header options)
 ContainerTypeAuto <- ContainerTypeKind LBRACE ContainerMembers RBRACE
 
+ContainerOption <- DOT IDENTIFIER (EQUAL Expr)?
+ContainerOptionList <- (ContainerOption (COMMA ContainerOption)* COMMA?)?
+
+ContainerHeaderArgs
+    <- LPAREN KEYWORD_enum (LPAREN Expr RPAREN)? (COMMA ContainerOptionList)? RPAREN
+     / LPAREN ContainerOption (COMMA ContainerOption)* COMMA? RPAREN
+     / LPAREN Expr (COMMA ContainerOptionList)? RPAREN
+     / LPAREN RPAREN
+
 ContainerTypeKind
-    <- KEYWORD_struct (LPAREN Expr RPAREN)?
+    <- KEYWORD_struct ContainerHeaderArgs?
      / KEYWORD_opaque
-     / KEYWORD_enum (LPAREN Expr RPAREN)?
-     / KEYWORD_union (LPAREN (KEYWORD_enum (LPAREN Expr RPAREN)? / Expr) RPAREN)?
+     / KEYWORD_enum ContainerHeaderArgs?
+     / KEYWORD_union ContainerHeaderArgs?
 
 # Alignment
 ByteAlign <- KEYWORD_align LPAREN Expr RPAREN
@@ -461,70 +469,12 @@ ExprPrefix <- ASTERISK
 
 # *** Tokens ***
 
-# https://en.wikipedia.org/wiki/Byte_order_mark
 byte_order_mark <- '\357\273\277'
 
-# Unfortunately, there is not a standard way to match the start of the file in PEG.
-# This rule definition is compatible with the original peg(1) tool but is not
-# portable. It is however trivial to implement an equivalent rule in hand written
-# parsers and other PEG tooling should have similar mechanisms.
 sof <- &{ (yy->__pos == 0) } byte_order_mark?
 eof <- !.
 
-ox80_oxBF <- [\200-\277]
-oxF4 <- '\364'
-ox80_ox8F <- [\200-\217]
-oxF1_oxF3 <- [\361-\363]
-oxF0 <- '\360'
-ox90_0xBF <- [\220-\277]
-oxEE_oxEF <- [\356-\357]
-oxED <- '\355'
-ox80_ox9F <- [\200-\237]
-oxE1_oxEC <- [\341-\354]
-oxE0 <- '\340'
-oxA0_oxBF <- [\240-\277]
-oxC2_oxDF <- [\302-\337]
-
-# From https://lemire.me/blog/2018/05/09/how-quickly-can-you-check-that-a-string-is-valid-unicode-utf-8/
-# First Byte      Second Byte     Third Byte      Fourth Byte
-# [0x00,0x7F]
-# [0xC2,0xDF]     [0x80,0xBF]
-#    0xE0         [0xA0,0xBF]     [0x80,0xBF]
-# [0xE1,0xEC]     [0x80,0xBF]     [0x80,0xBF]
-#    0xED         [0x80,0x9F]     [0x80,0xBF]
-# [0xEE,0xEF]     [0x80,0xBF]     [0x80,0xBF]
-#    0xF0         [0x90,0xBF]     [0x80,0xBF]     [0x80,0xBF]
-# [0xF1,0xF3]     [0x80,0xBF]     [0x80,0xBF]     [0x80,0xBF]
-#    0xF4         [0x80,0x8F]     [0x80,0xBF]     [0x80,0xBF]
-
-multibyte_utf8 <-
-       oxF4      ox80_ox8F ox80_oxBF ox80_oxBF
-     / oxF1_oxF3 ox80_oxBF ox80_oxBF ox80_oxBF
-     / oxF0      ox90_0xBF ox80_oxBF ox80_oxBF
-     / oxEE_oxEF ox80_oxBF ox80_oxBF
-     / oxED      ox80_ox9F ox80_oxBF
-     / oxE1_oxEC ox80_oxBF ox80_oxBF
-     / oxE0      oxA0_oxBF ox80_oxBF
-     / oxC2_oxDF ox80_oxBF
-
-# Exclude \177 which is DEL
-non_control_ascii <- [\040-\176]
 non_control_utf8 <- [\040-\176\200-\377]
-
-# XXX: the Zig tokenizer doesn't yet perform UTF-8 validation
-# When the tokenizer is fixed, switch back to these definitions
-# that forbid invalid UTF-8:
-#
-# char_char
-#     <- multibyte_utf8
-#      / "\\\\"
-#      / "\\'"
-#      / !['] non_control_ascii
-# string_char
-#     <- multibyte_utf8
-#      / '\\\\'
-#      / '\\"'
-#      / !["] non_control_ascii
 
 char_char
     <- "\\\\"
@@ -536,19 +486,13 @@ string_char
      / '\\"'
      / !["] non_control_utf8
 
-
 container_doc_comment <- (skip '//!' non_control_utf8* newline)+
-# We forbid same-line doc comments to disambiguate the mapping to e.g. struct
-# fields for documentation generation tooling.
 doc_comment <- (sof / skip_require_newline) (skip '///' non_control_utf8* newline)+
 line_comment
     <- '//' ![!/] non_control_utf8* newline
      / '////' non_control_utf8* newline
 line_string <- '\\\\' non_control_utf8* newline
 
-# This uses a positive lookahead rather than consuming input to make e.g.
-# the newline terminating a multiline string literal or doc comment visible
-# to the pre_op_white non-terminal.
 newline <- &("\n" / "\r\n" / eof)
 skip <- sof? ([ \n\t\r] / line_comment)*
 skip_require_newline <- [ \t\r]* ([\n] / line_comment) skip
@@ -564,7 +508,6 @@ NUMBERLITERAL
     <- skip [0-9] digit_int* '.' digit_float+
      / skip [0-9] digit_float*
 
-
 string <- ["] string_char* ["]
 STRINGLITERALSINGLE <- skip string
 STRINGLITERAL
@@ -575,10 +518,10 @@ IDENTIFIER
      / skip '@' string
 BUILTINIDENTIFIER <- skip '@'[A-Za-z_][A-Za-z0-9_]*
 
-
 AMPERSAND            <- skip '&'      ![=]
 AMPERSANDEQUAL       <- skip '&='
-ASTERISK             <- skip '*'      ![%=|]
+ASTERISK             <- skip '*'      ![*%=|]
+ASTERISK2            <- skip '**'
 ASTERISKEQUAL        <- skip '*='
 ASTERISKPERCENT      <- skip '*%'     ![=]
 ASTERISKPERCENTEQUAL <- skip '*%='
@@ -625,7 +568,6 @@ PLUSPERCENT          <- skip '+%'     ![=]
 PLUSPERCENTEQUAL     <- skip '+%='
 PLUSPIPE             <- skip '+|'     ![=]
 PLUSPIPEEQUAL        <- skip '+|='
-LETTERC              <- skip 'c'
 QUESTIONMARK         <- skip '?'
 RARROW               <- skip '>'      ![>=]
 RARROW2              <- skip '>>'     ![=]
@@ -644,7 +586,6 @@ KEYWORD_addrspace   <- skip 'addrspace'   end_of_word
 KEYWORD_align       <- skip 'align'       end_of_word
 KEYWORD_allowzero   <- skip 'allowzero'   end_of_word
 KEYWORD_and         <- skip 'and'         end_of_word
-KEYWORD_anyframe    <- skip 'anyframe'    end_of_word
 KEYWORD_anytype     <- skip 'anytype'     end_of_word
 KEYWORD_asm         <- skip 'asm'         end_of_word
 KEYWORD_break       <- skip 'break'       end_of_word
@@ -662,40 +603,50 @@ KEYWORD_export      <- skip 'export'      end_of_word
 KEYWORD_extern      <- skip 'extern'      end_of_word
 KEYWORD_fn          <- skip 'fn'          end_of_word
 KEYWORD_for         <- skip 'for'         end_of_word
+KEYWORD_freeze      <- skip 'freeze'      end_of_word
+KEYWORD_frozen      <- skip 'frozen'      end_of_word
 KEYWORD_if          <- skip 'if'          end_of_word
 KEYWORD_inline      <- skip 'inline'      end_of_word
+KEYWORD_join        <- skip 'join'        end_of_word
+KEYWORD_linksection <- skip 'linksection' end_of_word
+KEYWORD_move        <- skip 'move'        end_of_word
 KEYWORD_noalias     <- skip 'noalias'     end_of_word
-KEYWORD_nosuspend   <- skip 'nosuspend'   end_of_word
 KEYWORD_noinline    <- skip 'noinline'    end_of_word
 KEYWORD_opaque      <- skip 'opaque'      end_of_word
 KEYWORD_or          <- skip 'or'          end_of_word
 KEYWORD_orelse      <- skip 'orelse'      end_of_word
 KEYWORD_packed      <- skip 'packed'      end_of_word
 KEYWORD_pub         <- skip 'pub'         end_of_word
-KEYWORD_resume      <- skip 'resume'      end_of_word
+KEYWORD_raw         <- skip 'raw'         end_of_word
+KEYWORD_region      <- skip 'region'      end_of_word
 KEYWORD_return      <- skip 'return'      end_of_word
-KEYWORD_linksection <- skip 'linksection' end_of_word
+KEYWORD_scope       <- skip 'scope'       end_of_word
+KEYWORD_spawn       <- skip 'spawn'       end_of_word
 KEYWORD_struct      <- skip 'struct'      end_of_word
-KEYWORD_suspend     <- skip 'suspend'     end_of_word
 KEYWORD_switch      <- skip 'switch'      end_of_word
+KEYWORD_tail        <- skip 'tail'        end_of_word
 KEYWORD_test        <- skip 'test'        end_of_word
-KEYWORD_threadlocal <- skip 'threadlocal' end_of_word
 KEYWORD_try         <- skip 'try'         end_of_word
 KEYWORD_union       <- skip 'union'       end_of_word
+KEYWORD_unique      <- skip 'unique'      end_of_word
 KEYWORD_unreachable <- skip 'unreachable' end_of_word
+KEYWORD_unsafe      <- skip 'unsafe'      end_of_word
 KEYWORD_var         <- skip 'var'         end_of_word
 KEYWORD_volatile    <- skip 'volatile'    end_of_word
 KEYWORD_while       <- skip 'while'       end_of_word
+KEYWORD_with        <- skip 'with'        end_of_word
 
 keyword <- KEYWORD_addrspace / KEYWORD_align / KEYWORD_allowzero / KEYWORD_and
-         / KEYWORD_anyframe / KEYWORD_anytype / KEYWORD_asm
-         / KEYWORD_break / KEYWORD_callconv / KEYWORD_catch
-         / KEYWORD_comptime / KEYWORD_const / KEYWORD_continue / KEYWORD_defer
-         / KEYWORD_else / KEYWORD_enum / KEYWORD_errdefer / KEYWORD_error / KEYWORD_export
-         / KEYWORD_extern / KEYWORD_fn / KEYWORD_for / KEYWORD_if
-         / KEYWORD_inline / KEYWORD_noalias / KEYWORD_nosuspend / KEYWORD_noinline
-         / KEYWORD_opaque / KEYWORD_or / KEYWORD_orelse / KEYWORD_packed
-         / KEYWORD_pub / KEYWORD_resume / KEYWORD_return / KEYWORD_linksection
-         / KEYWORD_struct / KEYWORD_suspend / KEYWORD_switch / KEYWORD_test
-         / KEYWORD_threadlocal / KEYWORD_try / KEYWORD_union / KEYWORD_unreachable
-         / KEYWORD_var / KEYWORD_volatile / KEYWORD_while
+         / KEYWORD_anytype / KEYWORD_asm / KEYWORD_break / KEYWORD_callconv
+         / KEYWORD_catch / KEYWORD_comptime / KEYWORD_const / KEYWORD_continue
+         / KEYWORD_defer / KEYWORD_else / KEYWORD_enum / KEYWORD_errdefer
+         / KEYWORD_error / KEYWORD_export / KEYWORD_extern / KEYWORD_fn
+         / KEYWORD_for / KEYWORD_freeze / KEYWORD_frozen / KEYWORD_if
+         / KEYWORD_inline / KEYWORD_join / KEYWORD_linksection / KEYWORD_move
+         / KEYWORD_noalias / KEYWORD_noinline / KEYWORD_opaque / KEYWORD_or
+         / KEYWORD_orelse / KEYWORD_packed / KEYWORD_pub / KEYWORD_raw
+         / KEYWORD_region / KEYWORD_return / KEYWORD_scope / KEYWORD_spawn
+         / KEYWORD_struct / KEYWORD_switch / KEYWORD_tail / KEYWORD_test
+         / KEYWORD_try / KEYWORD_union / KEYWORD_unique / KEYWORD_unreachable
+         / KEYWORD_unsafe / KEYWORD_var / KEYWORD_volatile / KEYWORD_while
+         / KEYWORD_with

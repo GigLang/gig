@@ -50,7 +50,6 @@ comptime {
 
 // ---- unsigned 128-bit division ---------------------------------------------------------------------------
 //
-// Gig has no `var`, so the algorithm is straight-line code over `const`s plus one tiny recursion (`quotCorrect`).
 // Only quotients are computed; a remainder is `a - q * b` (one 128-bit multiplication), except when both
 // operands fit in 64 bits, where the CPU's remainder is used. (Returning a quotient/remainder pair would make
 // the aarch64 backend copy a 32-byte struct with `memcpy` on every division.)
@@ -116,14 +115,12 @@ fn umodq(a: u128, b: u128) u128 {
 fn divWide(hi: u64, lo: u64, v: u64) u64 {
     if (builtin.cpu.arch == .x86_64) {
         // One `divq`: rdx:rax / v -> rax (the remainder, in rdx, is not needed).
-        return unsafe blk: {
-            break :blk asm volatile ("divq %[v]"
-                : [q] "={rax}" (-> u64),
-                : [v] "r" (v),
-                  [lo] "{rax}" (lo),
-                  [hi] "{rdx}" (hi),
-                : .{ .rdx = true, .cc = true });
-        };
+        return unsafe(asm volatile ("divq %[v]"
+            : [q] "={rax}" (-> u64),
+            : [v] "r" (v),
+              [lo] "{rax}" (lo),
+              [hi] "{rdx}" (hi),
+            : .{ .rdx = true, .cc = true }));
     }
     return divWideGeneric(hi, lo, v);
 }
@@ -141,24 +138,23 @@ fn divWideGeneric(hi: u64, lo: u64, v_in: u64) u64 {
     const un1 = un10 >> 32;
     const un0 = un10 & 0xFFFFFFFF;
 
-    const q1_est = un64 / vn1;
-    const q1 = quotCorrect(q1_est, un64 -% q1_est *% vn1, vn1, vn0, un1, 2, base);
+    var q1 = un64 / vn1;
+    var rhat = un64 -% q1 *% vn1;
+    while (q1 >= base or q1 * vn0 > rhat * base + un1) {
+        q1 -= 1;
+        rhat += vn1;
+        if (rhat >= base) break;
+    }
     const un21 = un64 *% base +% un1 -% q1 *% v;
 
-    const q0_est = un21 / vn1;
-    const q0 = quotCorrect(q0_est, un21 -% q0_est *% vn1, vn1, vn0, un0, 2, base);
-    return q1 *% base +% q0;
-}
-
-/// Knuth's correction of a quotient digit estimate (at most two decrements).
-fn quotCorrect(q: u64, rhat: u64, vn1: u64, vn0: u64, un: u64, rounds: u32, base: u64) u64 {
-    if (rounds == 0) return q;
-    if (q >= base or q * vn0 > rhat * base + un) {
-        const rhat2 = rhat + vn1;
-        if (rhat2 >= base) return q - 1;
-        tail return quotCorrect(q - 1, rhat2, vn1, vn0, un, rounds - 1, base);
+    var q0 = un21 / vn1;
+    rhat = un21 -% q0 *% vn1;
+    while (q0 >= base or q0 * vn0 > rhat * base + un0) {
+        q0 -= 1;
+        rhat += vn1;
+        if (rhat >= base) break;
     }
-    return q;
+    return q1 *% base +% q0;
 }
 
 // ---- signed 128-bit division -----------------------------------------------------------------------------
@@ -226,12 +222,11 @@ fn divmodti4(a: i128, b: i128, rem: *raw i128) callconv(.c) i128 {
 // limbs in the memory layout of the integer type. The signed functions may overwrite their operands (the
 // compiler passes temporaries), and the result never overlaps an operand.
 //
-// The algorithm is Knuth's Algorithm D (TAOCP vol. 2, 4.3.1) as in Hacker's Delight `divmnu64`, with its loops
-// as tail recursions (Gig has no `var`). WALL: and without scratch memory, because the scratch arrays of Zig's
-// version (two `[2048]u32`) cannot be built by the aarch64 backend (`@splat` of an array above 16 elements
-// crashes it):
+// The algorithm is Knuth's Algorithm D (TAOCP vol. 2, 4.3.1) as in Hacker's Delight `divmnu64`.
+// WALL: without scratch memory, because the scratch arrays of Zig's version (two `[2048]u32`) cannot be built
+// by the aarch64 backend (`@splat` of an array above 16 elements crashes it):
 //
-// * the normalized dividend lives in the result buffer, its extra top limb in a scalar passed along the steps;
+// * the normalized dividend lives in the result buffer, its extra top limb in a scalar local;
 // * the normalized divisor is never stored: its limbs are computed from the divisor where they are used;
 // * quotient digit `j` is stored where the dividend limb `j + n + 1` just became zero, so when the steps are
 //   done the quotient is moved down (or the remainder shifted back) inside the same buffer.
@@ -246,9 +241,12 @@ const no_limb = ~@as(usize, 0);
 
 /// Index of the highest non-zero limb among the first `count`, or `no_limb`.
 unsafe fn topLimb(x: [*]raw const u32, count: usize) usize {
-    if (count == 0) return no_limb;
-    if (x[count - 1] != 0) return count - 1;
-    tail return topLimb(x, count - 1);
+    var i = count;
+    while (i > 0) {
+        i -= 1;
+        if (x[i] != 0) return i;
+    }
+    return no_limb;
 }
 
 /// `p[from .. to] = 0`.
@@ -270,8 +268,8 @@ fn shl32(x: u32, k: u6) u32 {
 /// `dst[0 .. count] = (src[0 .. count] << s)` truncated to `count` limbs, for `s` in 0 ..= 31, `count >= 1`.
 unsafe fn shlLimbs(dst: [*]raw u32, src: [*]raw const u32, count: usize, s: u6) void {
     const back: u6 = 32 - s;
-    for (1..count) |k| {
-        const i = count - k;
+    var i = count - 1;
+    while (i > 0) : (i -= 1) {
         dst[i] = shl32(src[i], s) | shr32(src[i - 1], back);
     }
     dst[0] = shl32(src[0], s);
@@ -283,73 +281,14 @@ unsafe fn vnAt(v: [*]raw const u32, i: usize, s: u6) u32 {
     return shl32(v[i], s) | low;
 }
 
-/// Two's complement negation of `len` limbs, from limb `i` on (`carry` is the carry into it); may be in place.
-unsafe fn negLimbs(out: [*]raw u32, in: [*]raw const u32, i: usize, len: usize, carry: u64) void {
-    if (i >= len) return;
-    const t: u64 = @as(u64, ~in[i]) + carry;
-    out[i] = @truncate(t);
-    tail return negLimbs(out, in, i + 1, len, t >> 32);
-}
-
-/// Knuth's refinement of a quotient digit estimate: decrement while it is too large (at most twice).
-fn refine(qhat: u64, rhat: u64, vtop: u64, vsecond: u64, usecond: u64, has_second: bool) u64 {
-    const base: u64 = @as(u64, 1) << 32;
-    if (qhat >= base or (has_second and qhat * vsecond > (rhat << 32) + usecond)) {
-        const q2 = qhat - 1;
-        const r2 = rhat + vtop;
-        if (r2 < base) tail return refine(q2, r2, vtop, vsecond, usecond, has_second);
-        return q2;
+/// In-place two's complement negation of `len` limbs.
+unsafe fn negLimbs(p: [*]raw u32, len: usize) void {
+    var carry: u64 = 1;
+    for (0..len) |i| {
+        const t = @as(u64, ~p[i]) + carry;
+        p[i] = @truncate(t);
+        carry = t >> 32;
     }
-    return qhat;
-}
-
-/// `un[0 .. count] -= qhat * vn[0 .. count]`; returns the final borrow (the carry state of the loop).
-unsafe fn mulSub(un: [*]raw u32, v: [*]raw const u32, s: u6, qhat: u64, i: usize, count: usize, carry: i64) i64 {
-    if (i >= count) return carry;
-    const p: u64 = qhat * @as(u64, vnAt(v, i, s));
-    const t: i64 = @as(i64, un[i]) - carry - @as(i64, @as(u32, @truncate(p)));
-    un[i] = @truncate(@as(u64, @bitCast(t)));
-    const next: i64 = @as(i64, @intCast(p >> 32)) - (t >> 32);
-    tail return mulSub(un, v, s, qhat, i + 1, count, next);
-}
-
-/// `un[0 .. count] += vn[0 .. count]`, dropping the carry out.
-unsafe fn addBack(un: [*]raw u32, v: [*]raw const u32, s: u6, i: usize, count: usize, carry: u64) void {
-    if (i >= count) return;
-    const t: u64 = @as(u64, un[i]) + @as(u64, vnAt(v, i, s)) + carry;
-    un[i] = @truncate(t);
-    tail return addBack(un, v, s, i + 1, count, t >> 32);
-}
-
-/// Computes quotient digit `j` of the normalized dividend `un[0 ..= m]` (plus `top`, its limb `m + 1`) by the
-/// normalized divisor of `n + 1` limbs, subtracts `digit * divisor << (32 * j)` from it and then does the next
-/// lower digit. The digit replaces the dividend limb `j + n + 1`, which the subtraction cleared. Returns the
-/// final `top`, which by then holds the highest digit.
-unsafe fn divStep(un: [*]raw u32, v: [*]raw const u32, s: u6, n: usize, m: usize, j: usize, top: u32) u32 {
-    const hi_at = j + n + 1;
-    const first = hi_at == m + 1;
-    const hi: u32 = if (first) top else un[hi_at];
-    const vtop: u64 = vnAt(v, n, s);
-    const uu: u64 = (@as(u64, hi) << 32) + @as(u64, un[j + n]);
-    const est = uu / vtop;
-    const rhat = uu - est * vtop;
-    const vsecond: u64 = if (n > 0) vnAt(v, n - 1, s) else 0;
-    const usecond: u64 = if (n > 0) un[j + n - 1] else 0;
-    const qhat = refine(est, rhat, vtop, vsecond, usecond, n > 0);
-    const borrow = mulSub(un + j, v, s, qhat, 0, n + 1, 0);
-    const t: i64 = @as(i64, hi) -% borrow;
-    const too_big = t < 0;
-    if (too_big) {
-        // the estimate was one too large: add the divisor back
-        addBack(un + j, v, s, 0, n + 1, 0);
-    }
-    const digit: u32 = if (too_big) @as(u32, @truncate(qhat)) -% 1 else @truncate(qhat);
-    const next_top: u32 = if (first) digit else top;
-    if (!first) {
-        un[hi_at] = digit;
-    }
-    if (j == 0) return next_top;
-    tail return divStep(un, v, s, n, m, j - 1, next_top);
 }
 
 /// Divides `u` by `v` (unsigned, `len` limbs each) and leaves the quotient (`want_quotient`) or the remainder
@@ -370,9 +309,57 @@ unsafe fn divmodCore(out: [*]raw u32, want_quotient: bool, u: [*]raw const u32, 
         }
         return;
     }
+
+    const base: u64 = @as(u64, 1) << 32;
     const s: u6 = @intCast(@clz(v[n]));
+    const vtop: u64 = vnAt(v, n, s);
+    const vsecond: u64 = if (n > 0) vnAt(v, n - 1, s) else 0;
+
     shlLimbs(out, u, m + 1, s);
-    const top = divStep(out, v, s, n, m, m - n, shr32(u[m], 32 - s));
+    var top: u32 = shr32(u[m], 32 - s);
+
+    var j: usize = m - n + 1;
+    while (j > 0) {
+        j -= 1;
+        const hi_at = j + n + 1;
+        const first = hi_at == m + 1;
+        const hi: u32 = if (first) top else out[hi_at];
+        const uu: u64 = (@as(u64, hi) << 32) + @as(u64, out[j + n]);
+        var qhat = uu / vtop;
+        var rhat = uu - qhat * vtop;
+        const usecond: u64 = if (n > 0) out[j + n - 1] else 0;
+        while (qhat >= base or (n > 0 and qhat * vsecond > (rhat << 32) + usecond)) {
+            qhat -= 1;
+            rhat += vtop;
+            if (rhat >= base) break;
+        }
+
+        var borrow: i64 = 0;
+        for (0..n + 1) |i| {
+            const p: u64 = qhat * @as(u64, vnAt(v, i, s));
+            const t: i64 = @as(i64, out[j + i]) - borrow - @as(i64, @as(u32, @truncate(p)));
+            out[j + i] = @truncate(@as(u64, @bitCast(t)));
+            borrow = @as(i64, @intCast(p >> 32)) - (t >> 32);
+        }
+
+        var digit: u32 = @truncate(qhat);
+        if (@as(i64, hi) -% borrow < 0) {
+            // the estimate was one too large: add the divisor back
+            digit -%= 1;
+            var carry: u64 = 0;
+            for (0..n + 1) |i| {
+                const t: u64 = @as(u64, out[j + i]) + @as(u64, vnAt(v, i, s)) + carry;
+                out[j + i] = @truncate(t);
+                carry = t >> 32;
+            }
+        }
+        if (first) {
+            top = digit;
+        } else {
+            out[hi_at] = digit;
+        }
+    }
+
     if (want_quotient) {
         // digits 0 ..< m - n sit at n + 1 ..= m, the last one is `top`
         for (0..m - n) |i| {
@@ -394,14 +381,10 @@ unsafe fn divmodCore(out: [*]raw u32, want_quotient: bool, u: [*]raw const u32, 
 unsafe fn sdivmod(out: [*]raw u32, want_quotient: bool, u: [*]raw u32, v: [*]raw u32, len: usize) void {
     const u_neg = (u[len - 1] >> 31) != 0;
     const v_neg = (v[len - 1] >> 31) != 0;
-    if (u_neg) negLimbs(u, u, 0, len, 1);
-    if (v_neg) negLimbs(v, v, 0, len, 1);
+    if (u_neg) negLimbs(u, len);
+    if (v_neg) negLimbs(v, len);
     divmodCore(out, want_quotient, u, v, len);
-    if (want_quotient) {
-        if (u_neg != v_neg) negLimbs(out, out, 0, len, 1);
-    } else {
-        if (u_neg) negLimbs(out, out, 0, len, 1);
-    }
+    if (if (want_quotient) u_neg != v_neg else u_neg) negLimbs(out, len);
 }
 
 fn udivei4(q: [*]raw u32, u: [*]raw const u32, v: [*]raw const u32, bits: usize) callconv(.c) void {

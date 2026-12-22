@@ -9,7 +9,6 @@
 //! constructions are not ported.
 
 const std = @import("../std.gig");
-const internal = @import("internal.gig");
 const htest = @import("test.gig");
 
 pub const keccak_p = @import("keccak_p.gig");
@@ -71,8 +70,7 @@ pub fn Keccak(comptime f: u11, comptime output_bits: u11, comptime default_delim
 
         /// Absorb a slice of bytes into the state.
         pub fn update(self: unique Self, bytes: []u8) unique Self {
-            const st = self.st.absorb(bytes);
-            return with(move self, .{ .st = st });
+            return with(move self, .{ .st = self.st.absorb(bytes) });
         }
 
         /// The hash of the bytes absorbed so far; the hasher can be used further.
@@ -132,16 +130,15 @@ fn ShakeLike(comptime security_level: u11, comptime default_delim: u8, comptime 
 
         /// Absorb a slice of bytes into the state.
         pub fn update(self: unique Self, bytes: []u8) unique Self {
-            const st = self.st.absorb(bytes);
-            return with(move self, .{ .st = st });
+            return with(move self, .{ .st = self.st.absorb(bytes) });
         }
 
         /// Squeeze `n` bytes from the state. `n` can be any length, and the function can be called multiple
         /// times: the bytes continue where the previous call stopped. Returns the new state and the bytes.
-        pub fn squeeze(self: unique Self, comptime n: usize) struct { unique Self, [n]u8 } {
+        pub fn squeeze(self: unique Self, comptime n: usize) (unique Self, [n]u8) {
             const st = if (self.padded) self.st else self.st.pad();
-            const r = st.squeeze(n);
-            return .{ with(move self, .{ .st = r[0], .padded = true }), r[1] };
+            const next_st, const out = st.squeeze(n);
+            return .{ with(move self, .{ .st = next_st, .padded = true }), out };
         }
 
         /// Return the hash of the absorbed bytes. `n` can be any length, but the function consumes the
@@ -153,8 +150,7 @@ fn ShakeLike(comptime security_level: u11, comptime default_delim: u8, comptime 
 
         /// Align the input to a block boundary.
         pub fn fillBlock(self: unique Self) unique Self {
-            const st = self.st.fillBlock();
-            return with(move self, .{ .st = st });
+            return with(move self, .{ .st = self.st.fillBlock() });
         }
     };
 }
@@ -257,25 +253,27 @@ test "SHAKE-128 single" {
 }
 
 test "SHAKE-128 multisqueeze" {
-    const h = Shake128.init(.{}).update("hello123");
-    const first = h.squeeze(4);
-    const second = first[0].squeeze(6);
-    try htest.assertEqual("1b85861510bc4d8e467d", &(first[1] ++ second[1]));
+    var h = Shake128.init(.{}).update("hello123");
+    h, const first = h.squeeze(4);
+    _, const second = h.squeeze(6);
+    try htest.assertEqual("1b85861510bc4d8e467d", &(first ++ second));
 }
 
 test "SHAKE-128 multisqueeze with multiple blocks" {
     // The rate of SHAKE-128 is 168 bytes: 400 bytes span three blocks, in uneven pieces.
     const whole = Shake128.init(.{}).update("hello123").final(400);
     try htest.assertEqual("1b85861510bc4d8e467d6f8a92270533cbaa7ba5e06c2d2a502854bac468b8b92dd274d28a4359da7eb5061b10277eb66fd7a5b4ae06fe27a8ff5e1012793a0bf945e47a932c879d2c6c3e11b3aa70d938abb43b946f255f007b3e073ab84b29cbb46200778a657b57d8efae616f925a4a058fffe34f248ed210717ca9b35b23f6f1584d3736b18b5619c897c6dfe008a9d3801f7fb35cc2c23a4ef719804a521be70aa5a6807e1e3c5284fcfd86ba07238febc82263468d0dec9a6091243722ad2828cec53f3686b038e440082f9e264c96ffc5b4e61fded1266322087a6a5b4a0a8f30441e15c559f4f2949dad86cdbc5365379760636bed70c777cb73e28bf812f675333926633c78b48556115311c290618d88699dff6922318233b2b8ad087b6440124ad0a29e774b8a34a7fad96c1d2516c7dd43abc40cf1e86c6ddce1ce3d473734d35020fc92de6b83963c11ec278bd34785ef559e988adefa3d678153dc83bc57b0af37100ced543672c099c3478fcb239a23025600377745b0d97710c6e60f1cf53102454f3f9b75910d74", &whole);
-    const a = Shake128.init(.{}).update("hello123").squeeze(50);
-    const b = a[0].squeeze(168);
-    const c = b[0].squeeze(1);
-    const d = c[0].squeeze(181);
-    try std.testing.expectEqualSlices(u8, &whole, &(a[1] ++ b[1] ++ c[1] ++ d[1]));
+    var h = Shake128.init(.{}).update("hello123");
+    h, const a = h.squeeze(50);
+    h, const b = h.squeeze(168);
+    h, const c = h.squeeze(1);
+    _, const d = h.squeeze(181);
+    try std.testing.expectEqualSlices(u8, &whole, &(a ++ b ++ c ++ d));
     // Updates in pieces, and a squeeze that ends exactly at the end of a block.
-    const e = Shake128.init(.{}).update("hello").update("123").squeeze(168);
-    const f = e[0].squeeze(232);
-    try std.testing.expectEqualSlices(u8, &whole, &(e[1] ++ f[1]));
+    var h2 = Shake128.init(.{}).update("hello").update("123");
+    h2, const e = h2.squeeze(168);
+    _, const f = h2.squeeze(232);
+    try std.testing.expectEqualSlices(u8, &whole, &(e ++ f));
 }
 
 test "SHAKE-256 single" {

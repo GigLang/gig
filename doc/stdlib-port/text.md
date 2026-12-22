@@ -12,18 +12,13 @@ gig test --test-filter <module> --zig-lib-dir lib --cache-dir "$(mktemp -d)" lib
 
 ## How the buffer-writing APIs of Zig became Gig functions
 
-Gig has no mutable slices, so `fn encode(dest: []u8, source: []const u8) []const u8` cannot exist. The text modules
-share one private helper, `lib/std/textbuf.gig` (not exported from `std.gig`; it is meant to move into `std.mem`):
-
-| helper | use |
-|---|---|
-| `arrayWritten(T, N, fill, context, write)` | `N`-element array after an `unsafe` writer ran over it; returns `.{ array, writer_result }`. Public APIs return `.{ array, len }` with the capacity `N` as a `comptime` argument. |
-| `ownedWritten(T, allocator, len, fill, context, write)` | the same into a `unique OwnedSlice(T)`. |
-| `tableGenerate(T, lo, hi, context, f)` | array of `f(context, i)` built by concatenation: no `unsafe`, works **at compile time** and at run time. Used where Zig builds tables or runs a function at comptime (base64 codecs, `bytesToHex`, `hexToBytes`, `StaticStringMap`). |
-
-Most writers are pure per-element functions (base64 encoding, hex) or a short `unsafe` tail-recursive loop that cannot
-fail because a first, safe pass has validated the input and measured the output (UTF-16/UTF-8, percent decoding,
-LEB128, string literals). Iterators are values: `nextCodepoint(it)` returns `.{ next_it, ?codepoint }`.
+Gig has no mutable slices, so `fn encode(dest: []u8, source: []const u8) []const u8` cannot exist. Instead, fixed-capacity
+functions return `([N]u8, usize)` (with `comptime N: usize`) and allocating functions return `unique OwnedSlice(u8)`.
+Following Proposals 1 and 2, encoders, decoders, lookup tables, and bignum helpers in `unicode`, `leb128`, `base64`,
+`parse`, `Uri`, `fmt`, and `static_string_map` build fixed-size arrays directly using safe local `var out: [N]u8 = @splat(0);`
+loops and `F1` array-producing `for (0..N) |i| ...` expressions—with zero `unsafe` raw-pointer scratch writers and full
+`comptime` support (`lib/std/textbuf.gig` remains as a thin compatibility helper). Iterators are values returning
+`(Self, ?Codepoint)` tuples (`F9`).
 
 ## Ported
 

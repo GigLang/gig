@@ -15,12 +15,12 @@ pub const Word = u64;
 
 pub fn init(init_s: u64) unique Xoshiro256 {
     // Xoshiro requires 256-bits of seed.
-    const g0 = SplitMix64.init(init_s);
-    const g1, const s0 = g0.next();
-    const g2, const s1 = g1.next();
-    const g3, const s2 = g2.next();
-    _, const s3 = g3.next();
-    return .{ .s = .{ s0, s1, s2, s3 } };
+    var g = SplitMix64.init(init_s);
+    const s: [4]u64 = for (0..4) |_| blk: {
+        g, const w = g.next();
+        break :blk w;
+    };
+    return .{ .s = s };
 }
 
 // The state after one step.
@@ -36,30 +36,28 @@ fn step(s: [4]u64) [4]u64 {
     return .{ s0a, s1a, s2b, s3b };
 }
 
-pub fn next(self: unique Xoshiro256) struct { unique Xoshiro256, u64 } {
-    const s = self.s;
-    const r = bits.rotl(u64, s[0] +% s[3], 23) +% s[0];
-    return .{ with(move self, .{ .s = step(s) }), r };
+pub fn next(self: unique Xoshiro256) (unique Xoshiro256, u64) {
+    const r = bits.rotl(u64, self.s[0] +% self.s[3], 23) +% self.s[0];
+    return .{ with(move self, .{ .s = step(self.s) }), r };
 }
 
 // Skip 2^128 places ahead in the sequence
 pub fn jump(self: unique Xoshiro256) unique Xoshiro256 {
-    const s = jumpLoop(self.s, .{ 0, 0, 0, 0 }, 0);
-    return with(move self, .{ .s = s });
+    var s = self.s;
+    var acc: [4]u64 = @splat(0);
+    for (jump_table) |word| {
+        for (0..64) |b| {
+            if ((word & (@as(u64, 1) << @intCast(b))) != 0) {
+                for (0..4) |j| acc[j] ^= s[j];
+            }
+            s = step(s);
+        }
+    }
+    return with(move self, .{ .s = acc });
 }
 
 // The jump polynomial, least significant word first.
 const jump_table = [4]u64{ 0x180ec6d33cfd0aba, 0xd5a61266f0c9392c, 0xa9582618e03fc9aa, 0x39abdc4529b1661c };
-
-fn jumpLoop(s: [4]u64, acc: [4]u64, k: usize) [4]u64 {
-    if (k >= 256) return acc;
-    const bit = (jump_table[k / 64] >> @intCast(k % 64)) & 1;
-    const next_acc: [4]u64 = if (bit == 1)
-        .{ acc[0] ^ s[0], acc[1] ^ s[1], acc[2] ^ s[2], acc[3] ^ s[3] }
-    else
-        acc;
-    tail return jumpLoop(step(s), next_acc, k + 1);
-}
 
 /// Fills `n` bytes from the engine; see `std.Random.fill`.
 pub const fill = Random.fill;
@@ -67,7 +65,7 @@ pub const fill = Random.fill;
 const rtest = @import("test.gig");
 
 test "sequence" {
-    const r0 = Xoshiro256.init(0);
+    var r = Xoshiro256.init(0);
 
     const seq1 = [_]u64{
         0x53175d61490b23df,
@@ -78,9 +76,8 @@ test "sequence" {
         0x0543c37757f08d9a,
     };
 
-    const r1 = try rtest.expectSequence(r0, &seq1, 0);
-
-    const r2 = r1.jump();
+    r = try rtest.expectSequence(move r, &seq1, 0);
+    r = r.jump();
 
     const seq2 = [_]u64{
         0xae1db5c5e27807be,
@@ -91,7 +88,7 @@ test "sequence" {
         0x72fa2ca734601488,
     };
 
-    _ = try rtest.expectSequence(r2, &seq2, 0);
+    _ = try rtest.expectSequence(move r, &seq2, 0);
 }
 
 test fill {

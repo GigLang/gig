@@ -15,7 +15,6 @@
 
 const std = @import("std.gig");
 const testing = std.testing;
-const textbuf = @import("textbuf.gig");
 
 /// What `readLeb128` can fail with: the encoding is cut short, or its value does not fit the type.
 pub const ReadLeb128Error = error{ EndOfStream, Overflow };
@@ -25,44 +24,47 @@ pub fn maxLeb128Len(comptime T: type) usize {
     return (@typeInfo(T).int.bits -| 1) / 7 + 1;
 }
 
-/// The number of bytes of the encoding that starts at `encoded[i]`; its last byte has the high bit clear.
-fn lebLen(encoded: []u8, i: usize) error{EndOfStream}!usize {
-    if (i >= encoded.len) return error.EndOfStream;
-    if (encoded[i] & 0x80 == 0) return i + 1;
-    tail return lebLen(encoded, i + 1);
+/// The number of bytes of the encoding that starts at `encoded[0]`; its last byte has the high bit clear.
+fn lebLen(encoded: []u8) error{EndOfStream}!usize {
+    for (encoded, 0..) |b, i| {
+        if (b & 0x80 == 0) return i + 1;
+    }
+    return error.EndOfStream;
 }
 
-/// Whether every payload bit of `bytes[k..]` at position `bits` or above is zero (an unsigned `bits`-wide fit).
-fn fitsUnsigned(bits: usize, bytes: []u8, k: usize) bool {
-    if (k >= bytes.len) return true;
-    const p: u8 = bytes[k] & 0x7f;
-    const s = 7 * k;
-    if (s >= bits) {
-        if (p != 0) return false;
-    } else if (s + 7 > bits) {
-        if ((p >> @intCast(bits - s)) != 0) return false;
+/// Whether every payload bit of `bytes` at position `bits` or above is zero (an unsigned `bits`-wide fit).
+fn fitsUnsigned(bits: usize, bytes: []u8) bool {
+    for (bytes, 0..) |b, k| {
+        const p: u8 = b & 0x7f;
+        const s = 7 * k;
+        if (s >= bits) {
+            if (p != 0) return false;
+        } else if (s + 7 > bits) {
+            if ((p >> @intCast(bits - s)) != 0) return false;
+        }
     }
-    tail return fitsUnsigned(bits, bytes, k + 1);
+    return true;
 }
 
 /// Whether every bit of the encoding at position `sign_pos` (the sign bit of the `sign_pos + 1`-wide type) or
 /// above equals `sign`: the encoded value is then a sign extension of that type.
-fn fitsSigned(sign_pos: usize, sign: bool, bytes: []u8, k: usize) bool {
-    if (k >= bytes.len) return true;
-    const s = 7 * k;
-    if (s + 7 > sign_pos) {
-        const low: usize = if (s >= sign_pos) 0 else sign_pos - s;
-        const mask: u8 = 0x7f & ~((@as(u8, 1) << @intCast(low)) - 1);
-        const expected: u8 = if (sign) mask else 0;
-        if ((bytes[k] & mask) != expected) return false;
+fn fitsSigned(sign_pos: usize, sign: bool, bytes: []u8) bool {
+    for (bytes, 0..) |b, k| {
+        const s = 7 * k;
+        if (s + 7 > sign_pos) {
+            const low: usize = if (s >= sign_pos) 0 else sign_pos - s;
+            const mask: u8 = 0x7f & ~((@as(u8, 1) << @intCast(low)) - 1);
+            const expected: u8 = if (sign) mask else 0;
+            if ((b & mask) != expected) return false;
+        }
     }
-    tail return fitsSigned(sign_pos, sign, bytes, k + 1);
+    return true;
 }
 
 /// The low 128 bits of the encoded value (as if unsigned and not extended).
-fn lebWide(bytes: []u8, k: usize, acc: u128) u128 {
-    if (k >= bytes.len or 7 * k >= 128) return acc;
-    tail return lebWide(bytes, k + 1, acc | (@as(u128, bytes[k] & 0x7f) << @intCast(7 * k)));
+fn lebWide(bytes: []u8) u128 {
+    return for (acc: u128 = 0; bytes, 0..) |b, k|
+        if (7 * k >= 128) break acc else acc | (@as(u128, b & 0x7f) << @intCast(7 * k));
 }
 
 /// Reads a single LEB128 value as type `T` from the start of `encoded`, or returns `error.Overflow` if the
@@ -71,28 +73,27 @@ fn lebWide(bytes: []u8, k: usize, acc: u128) u128 {
 ///
 /// Zig: `std.Io.Reader.takeLeb128`, which reads from a reader and consumes the bytes.
 /// For an unsigned `T` the encoding is ULEB128, for a signed one SLEB128. `T` has at most 128 bits.
-pub fn readLeb128(comptime T: type, encoded: []u8) ReadLeb128Error!struct { T, usize } {
+pub fn readLeb128(comptime T: type, encoded: []u8) ReadLeb128Error!(T, usize) {
     const info = switch (@typeInfo(T)) {
         .int => |info| info,
         else => @compileError(@typeName(T) ++ " not supported"),
     };
     comptime std.debug.assert(info.bits <= 128);
-    const n = try lebLen(encoded, 0);
+    const n = try lebLen(encoded);
     const bytes = encoded[0..n];
     if (info.signedness == .unsigned) {
-        if (!fitsUnsigned(info.bits, bytes, 0)) return error.Overflow;
+        if (!fitsUnsigned(info.bits, bytes)) return error.Overflow;
         if (info.bits == 0) return .{ 0, n };
-        const u: T = @truncate(lebWide(bytes, 0, 0));
-        return .{ u, n };
+        return .{ @truncate(lebWide(bytes)), n };
     }
     // signed: the sign bit of the encoding is bit 6 of its last byte, the sign bit of `T` is bit `bits - 1`
     const sign_pos = info.bits - 1;
     const top_sign = bytes[n - 1] & 0x40 != 0;
     if (sign_pos < 7 * n) {
         const sign = (bytes[sign_pos / 7] >> @intCast(sign_pos % 7)) & 1 != 0;
-        if (!fitsSigned(sign_pos, sign, bytes, 0)) return error.Overflow;
+        if (!fitsSigned(sign_pos, sign, bytes)) return error.Overflow;
     }
-    const wide = lebWide(bytes, 0, 0);
+    const wide = lebWide(bytes);
     const extended = if (top_sign and 7 * n < 128) wide | (~@as(u128, 0) << @intCast(7 * n)) else wide;
     const U = @Int(.unsigned, info.bits);
     const u: U = @truncate(extended);
@@ -100,57 +101,24 @@ pub fn readLeb128(comptime T: type, encoded: []u8) ReadLeb128Error!struct { T, u
 }
 
 /// `readLeb128` for an unsigned type: a ULEB128 value.
-pub fn readUleb128(comptime T: type, encoded: []u8) ReadLeb128Error!struct { T, usize } {
+pub fn readUleb128(comptime T: type, encoded: []u8) ReadLeb128Error!(T, usize) {
     comptime std.debug.assert(@typeInfo(T).int.signedness == .unsigned);
-    const result = try readLeb128(T, encoded);
-    return .{ result[0], result[1] };
+    return readLeb128(T, encoded);
 }
 
 /// `readLeb128` for a signed type: an SLEB128 value.
-pub fn readIleb128(comptime T: type, encoded: []u8) ReadLeb128Error!struct { T, usize } {
+pub fn readIleb128(comptime T: type, encoded: []u8) ReadLeb128Error!(T, usize) {
     comptime std.debug.assert(@typeInfo(T).int.signedness == .signed);
-    const result = try readLeb128(T, encoded);
-    return .{ result[0], result[1] };
+    return readLeb128(T, encoded);
 }
 
 // ---- writing -----------------------------------------------------------------------------------------------
-
-unsafe fn writeUnsignedEntry(v: u128, dst: [*]raw u8) usize {
-    return writeUnsignedLoop(v, dst, 0);
-}
-
-unsafe fn writeUnsignedLoop(v: u128, dst: [*]raw u8, di: usize) usize {
-    const rest = v >> 7;
-    const low: u8 = @intCast(v & 0x7f);
-    if (rest == 0) {
-        dst[di] = low;
-        return di + 1;
-    }
-    dst[di] = low | 0x80;
-    tail return writeUnsignedLoop(rest, dst, di + 1);
-}
-
-unsafe fn writeSignedEntry(v: i128, dst: [*]raw u8) usize {
-    return writeSignedLoop(v, dst, 0);
-}
-
-unsafe fn writeSignedLoop(v: i128, dst: [*]raw u8, di: usize) usize {
-    const rest = v >> 7;
-    const low: u8 = @intCast(v & 0x7f);
-    const done = (rest == 0 and low & 0x40 == 0) or (rest == -1 and low & 0x40 != 0);
-    if (done) {
-        dst[di] = low;
-        return di + 1;
-    }
-    dst[di] = low | 0x80;
-    tail return writeSignedLoop(rest, dst, di + 1);
-}
 
 /// Encodes a single integer as LEB128: ULEB128 for an unsigned type, SLEB128 for a signed one. Returns the
 /// bytes (an array of `maxLeb128Len(@TypeOf(value))`, zero after the encoding) and the length of the encoding.
 /// Zig: `std.Io.Writer.writeLeb128`, which writes to a writer. `value` must have an integer type of at most
 /// 128 bits (use `@as` for a literal).
-pub fn writeLeb128(value: anytype) struct { [maxLeb128Len(@TypeOf(value))]u8, usize } {
+pub fn writeLeb128(value: anytype) ([maxLeb128Len(@TypeOf(value))]u8, usize) {
     const T = @TypeOf(value);
     const info = switch (@typeInfo(T)) {
         .int => |info| info,
@@ -158,18 +126,39 @@ pub fn writeLeb128(value: anytype) struct { [maxLeb128Len(@TypeOf(value))]u8, us
     };
     comptime std.debug.assert(info.bits <= 128);
     const N = comptime maxLeb128Len(T);
+    var out: [N]u8 = @splat(0);
+    var di: usize = 0;
     if (info.signedness == .unsigned) {
-        const result = textbuf.arrayWritten(u8, N, 0, @as(u128, value), &writeUnsignedEntry);
-        return .{ result[0], result[1] };
+        var v: u128 = value;
+        while (true) {
+            const low: u8 = @intCast(v & 0x7f);
+            v >>= 7;
+            if (v == 0) {
+                out[di] = low;
+                return .{ out, di + 1 };
+            }
+            out[di] = low | 0x80;
+            di += 1;
+        }
+    } else {
+        var v: i128 = value;
+        while (true) {
+            const low: u8 = @intCast(v & 0x7f);
+            v >>= 7;
+            if ((v == 0 and low & 0x40 == 0) or (v == -1 and low & 0x40 != 0)) {
+                out[di] = low;
+                return .{ out, di + 1 };
+            }
+            out[di] = low | 0x80;
+            di += 1;
+        }
     }
-    const result = textbuf.arrayWritten(u8, N, 0, @as(i128, value), &writeSignedEntry);
-    return .{ result[0], result[1] };
 }
 
 /// Encodes `value` as ULEB128 (unsigned LEB128). A signed `value` must not be negative.
 /// Zig: `std.Io.Writer.writeUleb128`. A `comptime_int` is accepted and takes the encoding of a `u128`.
-pub fn writeUleb128(value: anytype) struct { [uleb128Len(@TypeOf(value))]u8, usize } {
-    const result = switch (@typeInfo(@TypeOf(value))) {
+pub fn writeUleb128(value: anytype) ([uleb128Len(@TypeOf(value))]u8, usize) {
+    return switch (@typeInfo(@TypeOf(value))) {
         .comptime_int => writeLeb128(@as(u128, value)),
         .int => |value_info| switch (value_info.signedness) {
             .signed => writeLeb128(@as(@Int(.unsigned, value_info.bits -| 1), @intCast(value))),
@@ -177,7 +166,6 @@ pub fn writeUleb128(value: anytype) struct { [uleb128Len(@TypeOf(value))]u8, usi
         },
         else => comptime unreachable,
     };
-    return .{ result[0], result[1] };
 }
 
 fn uleb128Len(comptime T: type) usize {
@@ -190,8 +178,8 @@ fn uleb128Len(comptime T: type) usize {
 
 /// Encodes `value` as SLEB128 (signed LEB128). Zig: `std.Io.Writer.writeSleb128`.
 /// A `comptime_int` is accepted and takes the encoding of an `i128`.
-pub fn writeSleb128(value: anytype) struct { [sleb128Len(@TypeOf(value))]u8, usize } {
-    const result = switch (@typeInfo(@TypeOf(value))) {
+pub fn writeSleb128(value: anytype) ([sleb128Len(@TypeOf(value))]u8, usize) {
+    return switch (@typeInfo(@TypeOf(value))) {
         .comptime_int => writeLeb128(@as(i128, value)),
         .int => |value_info| switch (value_info.signedness) {
             .signed => writeLeb128(value),
@@ -199,7 +187,6 @@ pub fn writeSleb128(value: anytype) struct { [sleb128Len(@TypeOf(value))]u8, usi
         },
         else => comptime unreachable,
     };
-    return .{ result[0], result[1] };
 }
 
 fn sleb128Len(comptime T: type) usize {
@@ -210,14 +197,11 @@ fn sleb128Len(comptime T: type) usize {
     };
 }
 
-const FixedContext = struct { value: u128, len: usize, fill: u8 };
-
-/// Byte `i` of the fixed-width encoding of `context.value`: seven bits, with the continuation bit on every byte
-/// but the last. Bits beyond the 128 of the value are `context.fill`.
-fn fixedByte(context: FixedContext, i: usize) u8 {
-    if (i >= context.len) return 0;
-    const seven: u8 = if (7 * i >= 128) context.fill else @as(u8, @intCast((context.value >> @intCast(7 * i)) & 0x7f));
-    return if (i + 1 < context.len) seven | 0x80 else seven;
+fn fixedBytes(comptime N: usize, value: u128, len: usize, fill: u8) [N]u8 {
+    return for (0..N) |i| if (i >= len) 0 else blk: {
+        const seven: u8 = if (7 * i >= 128) fill else @intCast((value >> @intCast(7 * i)) & 0x7f);
+        break :blk if (i + 1 < len) seven | 0x80 else seven;
+    };
 }
 
 /// This is an "advanced" function. It allows one to use a fixed amount of memory to store a
@@ -240,7 +224,7 @@ pub fn writeUnsignedExtended(comptime N: usize, len: usize, arg: anytype) [N]u8 
     std.debug.assert(len > 0 and len <= N);
     const value: u128 = arg;
     if (len < 19) std.debug.assert((value >> @intCast(7 * len)) == 0);
-    return std.mem.arrayGenerateCtx(u8, N, FixedContext{ .value = value, .len = len, .fill = 0 }, &fixedByte);
+    return fixedBytes(N, value, len, 0);
 }
 
 /// This is an "advanced" function. It allows one to use a fixed amount of memory to store an
@@ -254,17 +238,16 @@ pub fn writeUnsignedExtended(comptime N: usize, len: usize, arg: anytype) [N]u8 
 /// Zig writes through a pointer to an array; the array is returned here. `l` is at most 18.
 pub fn writeSignedFixed(comptime l: usize, int: @Int(.signed, l * 7)) [l]u8 {
     const value: i128 = int;
-    const context = FixedContext{ .value = @bitCast(value), .len = l, .fill = if (value < 0) 0x7f else 0 };
-    return std.mem.arrayGenerateCtx(u8, l, context, &fixedByte);
+    return fixedBytes(l, @bitCast(value), l, if (value < 0) 0x7f else 0);
 }
 
 // ---- tests ---------------------------------------------------------------------------------------------------
 
 fn testLeb128(comptime T: type, encoded: []u8) !T {
-    const result = try readLeb128(T, encoded);
+    const val, const n = try readLeb128(T, encoded);
     // the whole encoding is consumed (Zig: `reader.seek == reader.end`)
-    try testing.expectEqual(encoded.len, result[1]);
-    return result[0];
+    try testing.expectEqual(encoded.len, n);
+    return val;
 }
 
 fn expectLeb(comptime T: type, comptime expected: comptime_int, encoded: []u8) !void {
@@ -272,10 +255,10 @@ fn expectLeb(comptime T: type, comptime expected: comptime_int, encoded: []u8) !
 }
 
 fn testLeb128Encoding(comptime T: type, value: T, encoding: []u8) !void {
-    const result = writeLeb128(value);
-    try testing.expectEqualSlices(u8, encoding, result[0][0..result[1]]);
+    const buf, const len = writeLeb128(value);
+    try testing.expectEqualSlices(u8, encoding, buf[0..len]);
     // what is written reads back
-    try testing.expectEqual(value, try testLeb128(T, result[0][0..result[1]]));
+    try testing.expectEqual(value, try testLeb128(T, buf[0..len]));
 }
 
 fn testFixedUnsigned(comptime value: u28) !void {
@@ -319,34 +302,34 @@ test writeUnsignedExtended {
 
 test "readLeb128 reports how many bytes it used and leaves the rest alone" {
     const bytes = "\xE0\x01\xFF";
-    const result = try readUleb128(u16, bytes);
-    try testing.expectEqual(@as(u16, 224), result[0]);
-    try testing.expectEqual(@as(usize, 2), result[1]);
-    const signed = try readIleb128(i16, "\x7F\x00");
-    try testing.expectEqual(@as(i16, -1), signed[0]);
-    try testing.expectEqual(@as(usize, 1), signed[1]);
+    const val, const used = try readUleb128(u16, bytes);
+    try testing.expectEqual(@as(u16, 224), val);
+    try testing.expectEqual(@as(usize, 2), used);
+    const sval, const sused = try readIleb128(i16, "\x7F\x00");
+    try testing.expectEqual(@as(i16, -1), sval);
+    try testing.expectEqual(@as(usize, 1), sused);
     try testing.expectEqual(@as(usize, 19), maxLeb128Len(u128));
     try testing.expectEqual(@as(usize, 1), maxLeb128Len(u0));
 }
 
 test "writeUleb128 and writeSleb128 pick the encoding from the value" {
-    const u = writeUleb128(@as(u64, 624485));
-    try testing.expectEqualSlices(u8, "\xE5\x8E\x26", u[0][0..u[1]]);
-    const from_signed = writeUleb128(@as(i32, 624485));
-    try testing.expectEqualSlices(u8, "\xE5\x8E\x26", from_signed[0][0..from_signed[1]]);
-    const literal = writeUleb128(624485);
-    try testing.expectEqualSlices(u8, "\xE5\x8E\x26", literal[0][0..literal[1]]);
-    const s = writeSleb128(@as(i64, -123456));
-    try testing.expectEqualSlices(u8, "\xC0\xBB\x78", s[0][0..s[1]]);
-    const from_unsigned = writeSleb128(@as(u8, 255));
-    try testing.expectEqualSlices(u8, "\xFF\x01", from_unsigned[0][0..from_unsigned[1]]);
-    const negative = writeSleb128(-123456);
-    try testing.expectEqualSlices(u8, "\xC0\xBB\x78", negative[0][0..negative[1]]);
+    const u, const u_len = writeUleb128(@as(u64, 624485));
+    try testing.expectEqualSlices(u8, "\xE5\x8E\x26", u[0..u_len]);
+    const from_signed, const fs_len = writeUleb128(@as(i32, 624485));
+    try testing.expectEqualSlices(u8, "\xE5\x8E\x26", from_signed[0..fs_len]);
+    const literal, const lit_len = writeUleb128(624485);
+    try testing.expectEqualSlices(u8, "\xE5\x8E\x26", literal[0..lit_len]);
+    const s, const s_len = writeSleb128(@as(i64, -123456));
+    try testing.expectEqualSlices(u8, "\xC0\xBB\x78", s[0..s_len]);
+    const from_unsigned, const fu_len = writeSleb128(@as(u8, 255));
+    try testing.expectEqualSlices(u8, "\xFF\x01", from_unsigned[0..fu_len]);
+    const negative, const neg_len = writeSleb128(-123456);
+    try testing.expectEqualSlices(u8, "\xC0\xBB\x78", negative[0..neg_len]);
 }
 
 fn leb128Roundtrip(comptime T: type, value: T) !void {
-    const written = writeLeb128(value);
-    try testing.expectEqual(value, try testLeb128(T, written[0][0..written[1]]));
+    const buf, const len = writeLeb128(value);
+    try testing.expectEqual(value, try testLeb128(T, buf[0..len]));
 }
 
 test "LEB128 roundtrips" {
@@ -410,10 +393,10 @@ test "deserialize signed LEB128" {
     try expectLeb(i8, -1, "\x7F");
 
     const end_of_stream: [20]u8 = @splat(0x80);
-    const overflow: [21]u8 = end_of_stream ++ .{0x01};
-    const long_zero: [21]u8 = end_of_stream ++ .{0x00};
-    const long_one: [22]u8 = .{0x81} ++ end_of_stream ++ .{0x00};
-    const long_minus_one: [20]u8 = @as([19]u8, @splat(0xFF)) ++ .{0x7F};
+    const overflow: [21]u8 = .{ ..end_of_stream, 0x01 };
+    const long_zero: [21]u8 = .{ ..end_of_stream, 0x00 };
+    const long_one: [22]u8 = .{ 0x81, ..end_of_stream, 0x00 };
+    const long_minus_one: [20]u8 = .{ ..@splat(0xFF), 0x7F };
 
     // Truncated
     try testing.expectError(error.EndOfStream, testLeb128(i16, "\x80\x80\x84\x80"));
@@ -527,9 +510,9 @@ test "deserialize unsigned LEB128" {
     try expectLeb(u8, 1, "\x01");
 
     const end_of_stream: [20]u8 = @splat(0x80);
-    const overflow: [21]u8 = end_of_stream ++ .{0x01};
-    const long_zero: [21]u8 = end_of_stream ++ .{0x00};
-    const long_one: [22]u8 = .{0x81} ++ end_of_stream ++ .{0x00};
+    const overflow: [21]u8 = .{ ..end_of_stream, 0x01 };
+    const long_zero: [21]u8 = .{ ..end_of_stream, 0x00 };
+    const long_one: [22]u8 = .{ 0x81, ..end_of_stream, 0x00 };
 
     // Truncated
     try testing.expectError(error.EndOfStream, testLeb128(u16, "\x80\x80\x84\x80"));

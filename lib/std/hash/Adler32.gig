@@ -7,7 +7,6 @@
 const Adler32 = @This();
 const std = @import("../std.gig");
 const testing = std.testing;
-const bits = @import("bits.gig");
 
 adler: u32 = 1,
 
@@ -20,26 +19,24 @@ pub fn init() unique Adler32 {
 }
 
 pub fn permute(state: u32, input: []u8) u32 {
-    return permuteFrom(state & 0xffff, (state >> 16) & 0xffff, input, 0);
-}
-
-fn permuteFrom(s1: u32, s2: u32, input: []u8, i: usize) u32 {
-    if (i >= input.len) return (s1 % base) | ((s2 % base) << 16);
-    const end = if (input.len - i > nmax) i + nmax else input.len;
-    const sums = chunk(s1, s2, input, i, end);
-    tail return permuteFrom(sums[0] % base, sums[1] % base, input, end);
-}
-
-// The sums of `input[i..end]` (at most `nmax` bytes) added to `s1` and `s2`, not yet reduced.
-fn chunk(s1: u32, s2: u32, input: []u8, i: usize, end: usize) struct { u32, u32 } {
-    if (i >= end) return .{ s1, s2 };
-    const a = s1 +% input[i];
-    tail return chunk(a, s2 +% a, input, i + 1, end);
+    var s1: u32 = (state & 0xffff) % base;
+    var s2: u32 = ((state >> 16) & 0xffff) % base;
+    var rest = input;
+    while (rest.len > 0) {
+        const take = @min(rest.len, nmax);
+        for (rest[0..take]) |b| {
+            s1 +%= b;
+            s2 +%= s1;
+        }
+        s1 %= base;
+        s2 %= base;
+        rest = rest[take..];
+    }
+    return s1 | (s2 << 16);
 }
 
 pub fn update(a: unique Adler32, input: []u8) unique Adler32 {
-    const adler = permute(a.adler, input);
-    return with(move a, .{ .adler = adler });
+    return with(move a, .{ .adler = permute(a.adler, input) });
 }
 
 /// The checksum of everything fed so far.
@@ -70,18 +67,16 @@ test "very long" {
 }
 
 test "very long with variation" {
-    // A heap buffer holding 0, 1, 2, ..., 255, 0, 1, ...: Gig has no array element assignment.
-    const long = try bits.iotaBytes(testing.allocator, 6000);
-    try testing.expectEqual(@as(u32, 0x5af38d6e), hash(long.asSlice()));
-    testing.allocator.free(u8, move long);
+    const long: [6000]u8 = for (0..6000) |i| @truncate(i);
+    try testing.expectEqual(@as(u32, 0x5af38d6e), hash(&long));
 }
 
 test "update is incremental" {
-    const a = init().update("exa").update("mple");
+    var a = init().update("exa").update("mple");
     try testing.expectEqual(@as(u32, 0xbc002ed), a.final());
     try testing.expectEqual(@as(u32, 0xbc002ed), a.final());
-    const a2 = a.update("!");
-    try testing.expectEqual(hash("example!"), a2.final());
+    a = a.update("!");
+    try testing.expectEqual(hash("example!"), a.final());
 }
 
 test "comptime" {

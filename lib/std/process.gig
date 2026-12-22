@@ -83,23 +83,17 @@ pub unsafe fn saveStartInfoFromStack(sp: usize) void {
 
 /// The recorded information; all zero when there is none.
 fn startInfo() StartInfo {
-    return unsafe blk: {
-        const page = infoPage();
-        if (page.magic != info_magic) break :blk .{ .magic = 0, .argc = 0, .argv = 0, .envp = 0 };
-        break :blk page.*;
-    };
-}
-
-/// The length of the string at `p` (without the terminator).
-unsafe fn strlen(p: [*:0]raw const u8, i: usize) usize {
-    if (p[i] == 0) return i;
-    tail return strlen(p, i + 1);
+    const page = unsafe(infoPage().*);
+    if (page.magic != info_magic) return .{ .magic = 0, .argc = 0, .argv = 0, .envp = 0 };
+    return page;
 }
 
 /// The `0`-terminated string at address `addr`, as a slice.
 unsafe fn cstringAt(addr: usize) [:0]u8 {
     const p: [*:0]raw const u8 = @ptrFromInt(addr);
-    return p[0..strlen(p, 0) :0];
+    var len: usize = 0;
+    while (p[len] != 0) len += 1;
+    return p[0..len :0];
 }
 
 /// The `index`-th pointer of the array at `base`, as an address (`0` for the null pointer that ends it).
@@ -129,10 +123,8 @@ pub const Args = struct {
     /// The `index`-th argument (`0` is the program name), or null past the end.
     pub fn get(self: Args, index: usize) ?[:0]u8 {
         if (index >= self.argc) return null;
-        return unsafe blk: {
-            const words = self.argv orelse break :blk null;
-            break :blk cstringAt(words[index]);
-        };
+        const words = unsafe(self.argv) orelse return null;
+        return unsafe(cstringAt(words[index]));
     }
 
     /// An iterator over the arguments, starting with the program name.
@@ -143,8 +135,9 @@ pub const Args = struct {
     /// The arguments in an owned slice of strings. The strings themselves are not copied: they stay valid
     /// for the life of the process. Free the slice with `allocator.free([:0]u8, move result)`.
     pub fn toSlice(self: Args, allocator: Allocator) Allocator.Error!unique OwnedSlice([:0]u8) {
-        const out = try allocator.alloc([:0]u8, self.argc, "");
-        return fillArgs(self, move out, 0);
+        var out = try allocator.alloc([:0]u8, self.argc, "");
+        for (0..self.argc) |i| out = out.set(i, self.get(i).?);
+        return move out;
     }
 
     pub const Iterator = struct {
@@ -164,20 +157,13 @@ pub const Args = struct {
     };
 };
 
-fn fillArgs(a: Args, out: unique OwnedSlice([:0]u8), i: usize) unique OwnedSlice([:0]u8) {
-    if (i >= a.argc) return move out;
-    tail return fillArgs(a, out.set(i, a.get(i).?), i + 1);
-}
-
 /// The command line of the process.
 pub fn args() Args {
     const info = startInfo();
-    return unsafe blk: {
-        break :blk .{
-            .argc = info.argc,
-            .argv = if (info.argv == 0) null else @ptrFromInt(info.argv),
-        };
-    };
+    return unsafe(.{
+        .argc = info.argc,
+        .argv = if (info.argv == 0) null else @ptrFromInt(info.argv),
+    });
 }
 
 /// The arguments in an owned slice of strings (see `Args.toSlice`). Zig's `argsAlloc` copies the strings
@@ -188,29 +174,26 @@ pub fn argsAlloc(allocator: Allocator) Allocator.Error!unique OwnedSlice([:0]u8)
 
 // ---- environment ---------------------------------------------------------------------------------------------
 
+unsafe fn countWords(base: usize) usize {
+    var i: usize = 0;
+    while (wordAt(base, i) != 0) i += 1;
+    return i;
+}
+
 /// How many `NAME=value` entries the environment has.
 pub fn environCount() usize {
     const info = startInfo();
     if (info.envp == 0) return 0;
-    return unsafe blk: {
-        break :blk countWords(info.envp, 0);
-    };
-}
-
-unsafe fn countWords(base: usize, i: usize) usize {
-    if (wordAt(base, i) == 0) return i;
-    tail return countWords(base, i + 1);
+    return unsafe(countWords(info.envp));
 }
 
 /// The `index`-th environment entry, `NAME=value`, or null past the end.
 pub fn environAt(index: usize) ?[:0]u8 {
     const info = startInfo();
     if (info.envp == 0) return null;
-    return unsafe blk: {
-        // Walk to the entry rather than trusting `index`: the array has no recorded length.
-        if (index >= countWords(info.envp, 0)) break :blk null;
-        break :blk cstringAt(wordAt(info.envp, index));
-    };
+    // Walk to the entry rather than trusting `index`: the array has no recorded length.
+    if (index >= unsafe(countWords(info.envp))) return null;
+    return unsafe(cstringAt(wordAt(info.envp, index)));
 }
 
 /// The value of the variable `key` in the environment of the process, or null if it is not set. The value
@@ -218,19 +201,15 @@ pub fn environAt(index: usize) ?[:0]u8 {
 pub fn getenv(key: []u8) ?[:0]u8 {
     const info = startInfo();
     if (info.envp == 0) return null;
-    return unsafe blk: {
-        break :blk findEnv(info.envp, key, 0);
-    };
-}
-
-unsafe fn findEnv(base: usize, key: []u8, i: usize) ?[:0]u8 {
-    const addr = wordAt(base, i);
-    if (addr == 0) return null;
-    const entry = cstringAt(addr);
-    if (entry.len > key.len and entry[key.len] == '=' and std.mem.startsWith(u8, entry, key)) {
-        return entry[key.len + 1 .. :0];
+    var i: usize = 0;
+    while (true) : (i += 1) {
+        const addr = unsafe(wordAt(info.envp, i));
+        if (addr == 0) return null;
+        const entry = unsafe(cstringAt(addr));
+        if (entry.len > key.len and entry[key.len] == '=' and std.mem.startsWith(u8, entry, key)) {
+            return entry[key.len + 1 .. :0];
+        }
     }
-    tail return findEnv(base, key, i + 1);
 }
 
 pub const GetEnvVarOwnedError = error{
@@ -242,11 +221,7 @@ pub const GetEnvVarOwnedError = error{
 /// (`allocator.free(u8, move result)`).
 pub fn getEnvVarOwned(allocator: Allocator, key: []u8) GetEnvVarOwnedError!unique OwnedSlice(u8) {
     const value = getenv(key) orelse return error.EnvironmentVariableNotFound;
-    const out = try allocator.alloc(u8, value.len, 0);
-    unsafe {
-        for (value, 0..) |b, i| out.ptr[i] = b;
-    }
-    return move out;
+    return allocator.dupe(u8, value);
 }
 
 /// Whether the environment has a variable `key`.

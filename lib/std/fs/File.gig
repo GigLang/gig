@@ -188,9 +188,7 @@ pub fn createFlagsOf(flags: CreateFlags) posix.O {
 /// Closes the file descriptor. This is the only way to give a `File` up.
 pub fn close(self: unique File) void {
     posix.close(self.handle);
-    unsafe {
-        std.mem.forget(move self);
-    }
+    unsafe(std.mem.forget(move self));
 }
 
 /// Takes ownership of an open file descriptor.
@@ -200,30 +198,22 @@ pub unsafe fn fromHandle(handle: Handle) unique File {
 
 /// A copy of the descriptor that does not own it: for use while `self` is open.
 pub fn unowned(self: &File) region(self) Unowned {
-    return unsafe blk: {
-        break :blk .{ .handle = self.handle, ._owner_marker = .{} };
-    };
+    return unsafe(Unowned.fromRawHandle(self.handle));
 }
 
 /// The standard input of the process.
 pub fn stdin() Unowned {
-    return unsafe blk: {
-        break :blk .{ .handle = posix.STDIN_FILENO, ._owner_marker = .{} };
-    };
+    return unsafe(Unowned.fromRawHandle(posix.STDIN_FILENO));
 }
 
 /// The standard output of the process.
 pub fn stdout() Unowned {
-    return unsafe blk: {
-        break :blk .{ .handle = posix.STDOUT_FILENO, ._owner_marker = .{} };
-    };
+    return unsafe(Unowned.fromRawHandle(posix.STDOUT_FILENO));
 }
 
 /// The standard error of the process.
 pub fn stderr() Unowned {
-    return unsafe blk: {
-        break :blk .{ .handle = posix.STDERR_FILENO, ._owner_marker = .{} };
-    };
+    return unsafe(Unowned.fromRawHandle(posix.STDERR_FILENO));
 }
 
 pub fn stat(self: &File) StatError!Stat {
@@ -341,21 +331,23 @@ pub const Unowned = struct(.unsafe_init) {
 
     /// Changes the permission bits.
     pub fn chmod(self: Unowned, new_mode: Mode) ChmodError!void {
-        const rc = linux.fchmod(self.handle, new_mode);
-        switch (posix.errno(rc)) {
-            .SUCCESS => return,
-            .INTR => tail return self.chmod(new_mode),
-            .BADF => unreachable,
-            .FAULT => unreachable,
-            .INVAL => unreachable,
-            .ACCES => return error.AccessDenied,
-            .IO => return error.InputOutput,
-            .LOOP => return error.SymLinkLoop,
-            .NOENT => return error.FileNotFound,
-            .NOMEM => return error.SystemResources,
-            .PERM => return error.PermissionDenied,
-            .ROFS => return error.ReadOnlyFileSystem,
-            else => |err| return posix.unexpectedErrno(err),
+        while (true) {
+            const rc = linux.fchmod(self.handle, new_mode);
+            switch (posix.errno(rc)) {
+                .SUCCESS => return,
+                .INTR => continue,
+                .BADF => unreachable,
+                .FAULT => unreachable,
+                .INVAL => unreachable,
+                .ACCES => return error.AccessDenied,
+                .IO => return error.InputOutput,
+                .LOOP => return error.SymLinkLoop,
+                .NOENT => return error.FileNotFound,
+                .NOMEM => return error.SystemResources,
+                .PERM => return error.PermissionDenied,
+                .ROFS => return error.ReadOnlyFileSystem,
+                else => |err| return posix.unexpectedErrno(err),
+            }
         }
     }
 
@@ -376,9 +368,13 @@ pub const Unowned = struct(.unsafe_init) {
 
     /// Writes all of `bytes` at `offset`; the file offset does not change.
     pub fn pwriteAll(self: Unowned, bytes: []u8, offset: u64) PWriteError!void {
-        if (bytes.len == 0) return;
-        const n = try posix.pwrite(self.handle, bytes, offset);
-        tail return self.pwriteAll(bytes[n..], offset + n);
+        var rest = bytes;
+        var off = offset;
+        while (rest.len > 0) {
+            const n = try posix.pwrite(self.handle, rest, off);
+            rest = rest[n..];
+            off += n;
+        }
     }
 
     /// Reads at most `max_len` bytes at the file offset (one `read` call): fewer than that is normal, and none

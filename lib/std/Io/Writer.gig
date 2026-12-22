@@ -57,9 +57,7 @@ pub unsafe fn init(ctx: ?*raw anyopaque, vtable: &VTable) Writer {
 }
 
 /// A writer that always fails.
-pub const failing: Writer = unsafe blk: {
-    break :blk .{ .ctx = null, .vtable = &failing_vtable };
-};
+pub const failing: Writer = unsafe(.{ .ctx = null, .vtable = &failing_vtable });
 
 const failing_vtable: VTable = .{ .write = &failingWrite, .flush = &noopFlush };
 
@@ -80,22 +78,15 @@ unsafe fn noopFlush(ctx: ?*raw anyopaque) Error!void {
 /// See also `writeAll`.
 pub fn write(w: &Writer, bytes: []u8) Error!usize {
     if (bytes.len == 0) return 0;
-    const n = try unsafe blk: {
-        break :blk w.vtable.write(w.ctx, bytes);
-    };
+    const n = try unsafe(w.vtable.write(w.ctx, bytes));
     if (n == 0 or n > bytes.len) return error.WriteFailed;
     return n;
 }
 
 /// Sends all of `bytes` to the sink.
 pub fn writeAll(w: &Writer, bytes: []u8) Error!void {
-    return writeAllFrom(w, bytes, 0);
-}
-
-fn writeAllFrom(w: &Writer, bytes: []u8, index: usize) Error!void {
-    if (index >= bytes.len) return;
-    const n = try w.write(bytes[index..]);
-    tail return writeAllFrom(w, bytes, index + n);
+    var index: usize = 0;
+    while (index < bytes.len) index += try w.write(bytes[index..]);
 }
 
 pub fn writeByte(w: &Writer, byte: u8) Error!void {
@@ -107,14 +98,12 @@ pub fn writeByte(w: &Writer, byte: u8) Error!void {
 pub fn splatByteAll(w: &Writer, byte: u8, n: usize) Error!void {
     if (n == 0) return;
     const chunk: [64]u8 = @splat(byte);
-    return splatChunks(w, &chunk, n);
-}
-
-fn splatChunks(w: &Writer, chunk: []u8, remaining: usize) Error!void {
-    if (remaining == 0) return;
-    const take = if (remaining < chunk.len) remaining else chunk.len;
-    try w.writeAll(chunk[0..take]);
-    tail return splatChunks(w, chunk, remaining - take);
+    var rem = n;
+    while (rem > 0) {
+        const take = @min(rem, chunk.len);
+        try w.writeAll(chunk[0..take]);
+        rem -= take;
+    }
 }
 
 /// The same as `splatByteAll`; the name `std.Io.Writer` had before.
@@ -124,20 +113,12 @@ pub fn writeByteNTimes(w: &Writer, byte: u8, n: usize) Error!void {
 
 /// Writes `bytes` `n` times.
 pub fn splatBytesAll(w: &Writer, bytes: []u8, n: usize) Error!void {
-    if (n == 0) return;
-    try w.writeAll(bytes);
-    tail return w.splatBytesAll(bytes, n - 1);
+    for (0..n) |_| try w.writeAll(bytes);
 }
 
 /// Writes every slice of `data` in order.
 pub fn writeVecAll(w: &Writer, data: [][]u8) Error!void {
-    return w.writeVecFrom(data, 0);
-}
-
-fn writeVecFrom(w: &Writer, data: [][]u8, i: usize) Error!void {
-    if (i >= data.len) return;
-    try w.writeAll(data[i]);
-    tail return w.writeVecFrom(data, i + 1);
+    for (data) |slice| try w.writeAll(slice);
 }
 
 /// Writes every slice of `data` in order, except that the last one is repeated `splat` times.
@@ -149,9 +130,7 @@ pub fn writeSplatAll(w: &Writer, data: [][]u8, splat: usize) Error!void {
 
 /// Pushes everything buffered by the sink to its destination.
 pub fn flush(w: &Writer) Error!void {
-    return unsafe blk: {
-        break :blk w.vtable.flush(w.ctx);
-    };
+    return unsafe(w.vtable.flush(w.ctx));
 }
 
 // ---- sinks --------------------------------------------------------------------------------------------
@@ -161,10 +140,8 @@ unsafe fn ptrOf(sink: anytype) *raw anyopaque {
     return @ptrCast(@constCast(sink));
 }
 
-unsafe fn copyBytes(dst: [*]raw u8, at: usize, src: []u8, n: usize, i: usize) void {
-    if (i >= n) return;
-    dst[at + i] = src[i];
-    tail return copyBytes(dst, at, src, n, i + 1);
+unsafe fn copyBytes(dst: [*]raw u8, at: usize, src: []u8, n: usize) void {
+    for (0..n) |i| dst[at + i] = src[i];
 }
 
 /// Writes into an `N`-byte buffer that is part of the sink; fails with `error.WriteFailed` when it is full.
@@ -178,15 +155,11 @@ pub fn Fixed(comptime N: usize) type {
         const Self = @This();
 
         pub fn init() Self {
-            return unsafe blk: {
-                break :blk .{ .buf = @splat(0), .end = 0 };
-            };
+            return unsafe(.{ .buf = @splat(0), .end = 0 });
         }
 
         pub fn writer(self: &Self) region(self) Writer {
-            return unsafe blk: {
-                break :blk .{ .ctx = ptrOf(self), .vtable = &vtable };
-            };
+            return unsafe(.{ .ctx = ptrOf(self), .vtable = &vtable });
         }
 
         /// The bytes written so far. It is invalidated by the next write.
@@ -206,11 +179,10 @@ pub fn Fixed(comptime N: usize) type {
 
         unsafe fn fixedWrite(ctx: ?*raw anyopaque, bytes: []u8) Error!usize {
             const s: *raw Self = @ptrCast(@alignCast(ctx.?));
-            const room = N - s.end;
-            const n = if (bytes.len < room) bytes.len else room;
+            const n = @min(bytes.len, N - s.end);
             if (n == 0) return error.WriteFailed;
-            copyBytes(@ptrCast(&s.buf), s.end, bytes, n, 0);
-            s.end = s.end + n;
+            copyBytes(@ptrCast(&s.buf), s.end, bytes, n);
+            s.end += n;
             return n;
         }
     };
@@ -222,15 +194,11 @@ pub const Discarding = struct(.unsafe_init, .interior_mutable) {
     _unsync: [0]*raw u8 = .{},
 
     pub fn init() Discarding {
-        return unsafe blk: {
-            break :blk .{ .total = 0 };
-        };
+        return unsafe(.{ .total = 0 });
     }
 
     pub fn writer(self: &Discarding) region(self) Writer {
-        return unsafe blk: {
-            break :blk .{ .ctx = ptrOf(self), .vtable = &vtable };
-        };
+        return unsafe(.{ .ctx = ptrOf(self), .vtable = &vtable });
     }
 
     /// The number of bytes written so far.
@@ -242,7 +210,7 @@ pub const Discarding = struct(.unsafe_init, .interior_mutable) {
 
     unsafe fn discardWrite(ctx: ?*raw anyopaque, bytes: []u8) Error!usize {
         const s: *raw Discarding = @ptrCast(@alignCast(ctx.?));
-        s.total = s.total + bytes.len;
+        s.total += bytes.len;
         return bytes.len;
     }
 };
@@ -259,28 +227,21 @@ pub fn Buffered(comptime N: usize) type {
         const Self = @This();
 
         pub fn init(out: Writer) Self {
-            return unsafe blk: {
-                break :blk .{ .buf = @splat(0), .end = 0, .out = out };
-            };
+            return unsafe(.{ .buf = @splat(0), .end = 0, .out = out });
         }
 
         pub fn writer(self: &Self) region(self) Writer {
-            return unsafe blk: {
-                break :blk .{ .ctx = ptrOf(self), .vtable = &vtable };
-            };
+            return unsafe(.{ .ctx = ptrOf(self), .vtable = &vtable });
         }
 
         const vtable: VTable = .{ .write = &bufferedWrite, .flush = &bufferedFlush };
 
         unsafe fn bufferedWrite(ctx: ?*raw anyopaque, bytes: []u8) Error!usize {
             const s: *raw Self = @ptrCast(@alignCast(ctx.?));
-            if (s.end == N) {
-                try drainBuffer(s);
-            }
-            const room = N - s.end;
-            const n = if (bytes.len < room) bytes.len else room;
-            copyBytes(@ptrCast(&s.buf), s.end, bytes, n, 0);
-            s.end = s.end + n;
+            if (s.end == N) try drainBuffer(s);
+            const n = @min(bytes.len, N - s.end);
+            copyBytes(@ptrCast(&s.buf), s.end, bytes, n);
+            s.end += n;
             return n;
         }
 
@@ -294,8 +255,7 @@ pub fn Buffered(comptime N: usize) type {
         unsafe fn drainBuffer(s: *raw Self) Error!void {
             const out: Writer = s.out;
             const ro: [*]raw const u8 = @ptrCast(&s.buf);
-            const pending: []u8 = ro[0..s.end];
-            try out.writeAll(pending);
+            try out.writeAll(ro[0..s.end]);
             s.end = 0;
         }
     };
@@ -303,12 +263,10 @@ pub fn Buffered(comptime N: usize) type {
 
 /// Unbuffered `write(2)` to the file descriptor `fd_number`.
 pub fn fd(fd_number: usize) Writer {
-    return unsafe blk: {
-        break :blk .{
-            .ctx = if (fd_number == 0) null else @ptrFromInt(fd_number),
-            .vtable = &fd_vtable,
-        };
-    };
+    return unsafe(.{
+        .ctx = if (fd_number == 0) null else @ptrFromInt(fd_number),
+        .vtable = &fd_vtable,
+    });
 }
 
 pub fn stdout() Writer {
@@ -370,9 +328,7 @@ pub const Allocating = struct {
     }
 
     pub fn writer(self: &Allocating) region(self) Writer {
-        return unsafe blk: {
-            break :blk .{ .ctx = @ptrCast(self.state), .vtable = &vtable };
-        };
+        return unsafe(.{ .ctx = @ptrCast(self.state), .vtable = &vtable });
     }
 
     /// The bytes written so far. The slice stays valid as long as the `Allocating` lives; neither later writes
@@ -410,20 +366,16 @@ pub const Allocating = struct {
 
     /// Makes room for at least `capacity` bytes in total.
     pub fn ensureCapacity(self: &Allocating, capacity: usize) Allocator.Error!void {
-        return unsafe blk: {
-            break :blk growTo(self.state, capacity);
-        };
+        return unsafe(growTo(self.state, capacity));
     }
 
     /// The bytes written, in a block of exactly their length, which the caller frees with
     /// `allocator.free(u8, move bytes)`.
     pub fn toOwnedSlice(self: unique Allocating) Allocator.Error!unique std.mem.OwnedSlice(u8) {
-        const allocator = unsafe blk: {
-            break :blk self.state.allocator;
-        };
-        const result = try allocator.alloc(u8, self.written().len, 0);
-        const filled = copyInto(result, self.written(), 0);
-        return move filled;
+        const allocator = unsafe(self.state.allocator);
+        const bytes = self.written();
+        const result = try allocator.alloc(u8, bytes.len, 0);
+        return result.setSlice(0, bytes);
     }
 
     pub fn deinit(self: unique Allocating) void {
@@ -432,7 +384,13 @@ pub const Allocating = struct {
             if (s.ptr) |p| {
                 if (s.cap > 0) s.allocator.vtable.freeBytes(s.allocator.ptr, p, s.cap);
             }
-            freeRetired(s.allocator, s.retired);
+            var cur = s.retired;
+            while (cur) |node| {
+                cur = node.next;
+                s.allocator.vtable.freeBytes(s.allocator.ptr, node.ptr, node.cap);
+                const node_bytes: [*]raw u8 = @ptrCast(node);
+                s.allocator.vtable.freeBytes(s.allocator.ptr, node_bytes, @sizeOf(Retired));
+            }
             const allocator = s.allocator;
             const raw_bytes: [*]raw u8 = @ptrCast(s);
             allocator.vtable.freeBytes(allocator.ptr, raw_bytes, @sizeOf(State));
@@ -444,8 +402,8 @@ pub const Allocating = struct {
     unsafe fn allocWrite(ctx: ?*raw anyopaque, bytes: []u8) Error!usize {
         const s: *raw State = @ptrCast(@alignCast(ctx.?));
         growTo(s, s.len + bytes.len) catch return error.WriteFailed;
-        copyBytes(s.ptr.?, s.len, bytes, bytes.len, 0);
-        s.len = s.len + bytes.len;
+        copyBytes(s.ptr.?, s.len, bytes, bytes.len);
+        s.len += bytes.len;
         return bytes.len;
     }
 
@@ -467,7 +425,7 @@ pub const Allocating = struct {
             return err;
         };
         if (s.ptr) |old| {
-            copyRaw(raw_bytes, old, s.len, 0);
+            for (0..s.len) |i| raw_bytes[i] = old[i];
             if (node) |n| {
                 n.* = .{ .next = s.retired, .ptr = old, .cap = s.cap };
                 s.retired = n;
@@ -478,26 +436,6 @@ pub const Allocating = struct {
         s.ptr = raw_bytes;
         s.cap = new_cap;
         s.viewed = false;
-    }
-
-    unsafe fn freeRetired(allocator: Allocator, first: ?*raw Retired) void {
-        const node = first orelse return;
-        const next = node.next;
-        allocator.vtable.freeBytes(allocator.ptr, node.ptr, node.cap);
-        const node_bytes: [*]raw u8 = @ptrCast(node);
-        allocator.vtable.freeBytes(allocator.ptr, node_bytes, @sizeOf(Retired));
-        tail return freeRetired(allocator, next);
-    }
-
-    unsafe fn copyRaw(dst: [*]raw u8, src: [*]raw u8, n: usize, i: usize) void {
-        if (i >= n) return;
-        dst[i] = src[i];
-        tail return copyRaw(dst, src, n, i + 1);
-    }
-
-    fn copyInto(out: unique std.mem.OwnedSlice(u8), src: []u8, i: usize) unique std.mem.OwnedSlice(u8) {
-        if (i >= src.len) return move out;
-        tail return copyInto(out.set(i, src[i]), src, i + 1);
     }
 };
 
@@ -719,18 +657,13 @@ pub fn printAddress(w: &Writer, value: anytype) Error!void {
     switch (@typeInfo(T)) {
         .pointer => |info| {
             try w.writeAll(@typeName(info.child) ++ "@");
-            const int = unsafe blk: {
-                break :blk if (info.size == .slice) @intFromPtr(value.ptr) else @intFromPtr(value);
-            };
+            const int = unsafe(if (info.size == .slice) @intFromPtr(value.ptr) else @intFromPtr(value));
             return w.printInt(int, 16, .lower, .{});
         },
         .optional => |info| {
             if (@typeInfo(info.child) == .pointer) {
                 try w.writeAll(@typeName(info.child) ++ "@");
-                const int = unsafe blk: {
-                    break :blk @intFromPtr(value);
-                };
-                try w.printInt(int, 16, .lower, .{});
+                try w.printInt(unsafe(@intFromPtr(value)), 16, .lower, .{});
                 return;
             }
         },
@@ -761,16 +694,12 @@ pub fn printValue(
     const T = @TypeOf(value);
 
     if (comptime isPlainReference(T) and !(fmt.len == 1 and fmt[0] == '*')) {
-        return unsafe blk: {
-            break :blk w.printValue(fmt, options, value.*, max_depth);
-        };
+        return unsafe(w.printValue(fmt, options, value.*, max_depth));
     }
 
     switch (fmt.len) {
         1 => switch (fmt[0]) {
-            '*' => return unsafe blk: {
-                break :blk w.printAddress(value);
-            },
+            '*' => return unsafe(w.printAddress(value)),
             'f' => return value.format(w),
             'd' => switch (@typeInfo(T)) {
                 .float, .comptime_float => return w.printFloat(value, options.toNumber(.decimal, .lower)),
@@ -1068,10 +997,7 @@ pub fn printValue(
             .one => {
                 // A function pointer, an opaque pointer or a raw pointer: its address.
                 try w.writeAll(@typeName(ptr_info.child) ++ "@");
-                const int = unsafe blk: {
-                    break :blk @intFromPtr(value);
-                };
-                return w.printInt(int, 16, .lower, options);
+                return w.printInt(unsafe(@intFromPtr(value)), 16, .lower, options);
             },
             .many, .c => {
                 if (!is_any) @compileError("cannot format pointer without a specifier (i.e. {s} or {*})");
@@ -1149,12 +1075,9 @@ unsafe fn spanSentinel(ptr: anytype) []u8 {
     const info = @typeInfo(@TypeOf(ptr)).pointer;
     const sentinel = info.sentinel() orelse @compileError("expected a sentinel-terminated pointer");
     const p: [*]raw const u8 = @ptrCast(ptr);
-    return p[0..sentinelIndex(p, sentinel, 0)];
-}
-
-unsafe fn sentinelIndex(p: [*]raw const u8, sentinel: u8, i: usize) usize {
-    if (p[i] == sentinel) return i;
-    tail return sentinelIndex(p, sentinel, i + 1);
+    var len: usize = 0;
+    while (p[len] != sentinel) : (len += 1) {}
+    return p[0..len];
 }
 
 fn printErrorSet(w: &Writer, error_set: anyerror) Error!void {
@@ -1220,10 +1143,6 @@ pub fn printVector(
 
 // ---- integers -----------------------------------------------------------------------------------------
 
-fn Scratch(comptime T: type, comptime N: usize) type {
-    return struct { items: [N]T };
-}
-
 const digit_buf_len = 72;
 
 fn digitChar(digit: u8, upper: bool) u8 {
@@ -1231,45 +1150,6 @@ fn digitChar(digit: u8, upper: bool) u8 {
         0...9 => digit + '0',
         else => digit + ((if (upper) @as(u8, 'A') else @as(u8, 'a')) - 10),
     };
-}
-
-/// Writes the digits of `magnitude` right to left, ending before `index`; then `sign` if it is not 0.
-/// Returns the index of the first byte written.
-unsafe fn digitsRev(p: [*]raw u8, index: usize, magnitude: u64, base: u64, upper: bool, sign: u8) usize {
-    const i = index - 1;
-    p[i] = digitChar(@intCast(magnitude % base), upper);
-    const rest = magnitude / base;
-    if (rest == 0) {
-        if (sign == 0) return i;
-        p[i - 1] = sign;
-        return i - 1;
-    }
-    tail return digitsRev(p, i, rest, base, upper, sign);
-}
-
-/// Divides the little-endian base 2^32 number in `limbs[0..n]` by `d` in place and returns the remainder.
-unsafe fn divSmall(limbs: [*]raw u32, n: usize, d: u64, rem: u64) u8 {
-    if (n == 0) return @intCast(rem);
-    const cur = (rem << 32) | @as(u64, limbs[n - 1]);
-    limbs[n - 1] = @intCast(cur / d);
-    tail return divSmall(limbs, n - 1, d, cur % d);
-}
-
-unsafe fn limbsAreZero(limbs: [*]raw u32, n: usize) bool {
-    if (n == 0) return true;
-    if (limbs[n - 1] != 0) return false;
-    tail return limbsAreZero(limbs, n - 1);
-}
-
-unsafe fn wideDigitsRev(limbs: [*]raw u32, n: usize, p: [*]raw u8, index: usize, base: u64, upper: bool, sign: u8) usize {
-    const i = index - 1;
-    p[i] = digitChar(divSmall(limbs, n, base, 0), upper);
-    if (limbsAreZero(limbs, n)) {
-        if (sign == 0) return i;
-        p[i - 1] = sign;
-        return i - 1;
-    }
-    tail return wideDigitsRev(limbs, n, p, i, base, upper, sign);
 }
 
 fn printMagnitude(
@@ -1283,12 +1163,21 @@ fn printMagnitude(
 ) Error!void {
     std.debug.assert(base >= 2 and base <= 36);
     const sign: u8 = if (negative) '-' else if (signed and (options.width orelse 0) != 0) '+' else 0;
-    const cell: Scratch(u8, digit_buf_len) = .{ .items = @splat(options.fill) };
-    const start = unsafe blk: {
-        const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-        break :blk digitsRev(p, digit_buf_len, magnitude, base, case == .upper, sign);
-    };
-    return w.alignBufferOptions(cell.items[start..digit_buf_len], options);
+    var digits: [digit_buf_len]u8 = @splat(options.fill);
+    var idx: usize = digit_buf_len;
+    var rem: u64 = magnitude;
+    const upper = case == .upper;
+    while (true) {
+        idx -= 1;
+        digits[idx] = digitChar(@intCast(rem % base), upper);
+        rem /= base;
+        if (rem == 0) break;
+    }
+    if (sign != 0) {
+        idx -= 1;
+        digits[idx] = sign;
+    }
+    return w.alignBufferOptions(digits[idx..digit_buf_len], options);
 }
 
 /// Integers wider than 64 bits: long division of the magnitude, kept as 32-bit limbs, by the base.
@@ -1309,17 +1198,31 @@ fn printWide(
     const as_bits: U = @bitCast(value);
     const magnitude: U = if (negative) 0 -% as_bits else as_bits;
     const sign: u8 = if (negative) '-' else if (signed and (options.width orelse 0) != 0) '+' else 0;
-    const limbs: Scratch(u32, limb_count) = .{ .items = @splat(@as(u32, options.fill)) };
-    const digits: Scratch(u8, buf_len) = .{ .items = @splat(options.fill) };
-    const start = unsafe blk: {
-        const lp: [*]raw u32 = @ptrCast(@constCast(&limbs.items));
-        const dp: [*]raw u8 = @ptrCast(@constCast(&digits.items));
-        inline for (0..limb_count) |i| {
-            lp[i] = @truncate(magnitude >> (32 * i));
+    var limbs: [limb_count]u32 = for (0..limb_count) |i| @truncate(magnitude >> @intCast(32 * i));
+    var digits: [buf_len]u8 = @splat(options.fill);
+    var idx: usize = buf_len;
+    const upper = case == .upper;
+    while (true) {
+        var rem: u64 = 0;
+        var all_zero = true;
+        var k: usize = limb_count;
+        while (k > 0) {
+            k -= 1;
+            const cur = (rem << 32) | @as(u64, limbs[k]);
+            const q: u32 = @intCast(cur / base);
+            limbs[k] = q;
+            rem = cur % base;
+            if (q != 0) all_zero = false;
         }
-        break :blk wideDigitsRev(lp, limb_count, dp, buf_len, base, case == .upper, sign);
-    };
-    return w.alignBufferOptions(digits.items[start..buf_len], options);
+        idx -= 1;
+        digits[idx] = digitChar(@intCast(rem), upper);
+        if (all_zero) break;
+    }
+    if (sign != 0) {
+        idx -= 1;
+        digits[idx] = sign;
+    }
+    return w.alignBufferOptions(digits[idx..buf_len], options);
 }
 
 /// The type that holds the comptime-known integer `v`.
@@ -1411,50 +1314,42 @@ pub fn printHex(w: &Writer, bytes: []u8, case: std.fmt.Case) Error!void {
 
 pub fn printBase64(w: &Writer, bytes: []u8) Error!void {
     const charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    return base64From(w, bytes, 0, charset);
-}
-
-fn base64From(w: &Writer, bytes: []u8, i: usize, charset: []u8) Error!void {
-    if (i >= bytes.len) return;
-    const rest = bytes.len - i;
-    const b0: u32 = bytes[i];
-    const b1: u32 = if (rest > 1) bytes[i + 1] else 0;
-    const b2: u32 = if (rest > 2) bytes[i + 2] else 0;
-    const group = (b0 << 16) | (b1 << 8) | b2;
-    const out = [4]u8{
-        charset[(group >> 18) & 63],
-        charset[(group >> 12) & 63],
-        if (rest > 1) charset[(group >> 6) & 63] else '=',
-        if (rest > 2) charset[group & 63] else '=',
-    };
-    try w.writeAll(&out);
-    tail return base64From(w, bytes, i + 3, charset);
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 3) {
+        const rest = bytes.len - i;
+        const b0: u32 = bytes[i];
+        const b1: u32 = if (rest > 1) bytes[i + 1] else 0;
+        const b2: u32 = if (rest > 2) bytes[i + 2] else 0;
+        const group = (b0 << 16) | (b1 << 8) | b2;
+        const out = [4]u8{
+            charset[(group >> 18) & 63],
+            charset[(group >> 12) & 63],
+            if (rest > 1) charset[(group >> 6) & 63] else '=',
+            if (rest > 2) charset[group & 63] else '=',
+        };
+        try w.writeAll(&out);
+    }
 }
 
 /// Prints a double quote, then the bytes escaped according to Zig string literal rules, then a double quote.
 pub fn printStringEscaped(w: &Writer, bytes: []u8) Error!void {
     try w.writeByte('"');
-    try escapeFrom(w, bytes, 0);
-    try w.writeByte('"');
-}
-
-fn escapeFrom(w: &Writer, bytes: []u8, i: usize) Error!void {
-    if (i >= bytes.len) return;
-    const c = bytes[i];
-    switch (c) {
-        '\n' => try w.writeAll("\\n"),
-        '\r' => try w.writeAll("\\r"),
-        '\t' => try w.writeAll("\\t"),
-        '\\' => try w.writeAll("\\\\"),
-        '"' => try w.writeAll("\\\""),
-        ' ', '!', '#'...'[', ']'...'~' => try w.writeByte(c),
-        else => {
-            const hex = "0123456789abcdef";
-            const out = [4]u8{ '\\', 'x', hex[c >> 4], hex[c & 15] };
-            try w.writeAll(&out);
-        },
+    for (bytes) |c| {
+        switch (c) {
+            '\n' => try w.writeAll("\\n"),
+            '\r' => try w.writeAll("\\r"),
+            '\t' => try w.writeAll("\\t"),
+            '\\' => try w.writeAll("\\\\"),
+            '"' => try w.writeAll("\\\""),
+            ' ', '!', '#'...'[', ']'...'~' => try w.writeByte(c),
+            else => {
+                const hex = "0123456789abcdef";
+                const out = [4]u8{ '\\', 'x', hex[c >> 4], hex[c & 15] };
+                try w.writeAll(&out);
+            },
+        }
     }
-    tail return escapeFrom(w, bytes, i + 1);
+    try w.writeByte('"');
 }
 
 // ---- floats (see std.fmt.float) ------------------------------------------------------------------------
@@ -1506,20 +1401,6 @@ fn hexDigitAt(mantissa: u64, index: usize, count: usize, case: std.fmt.Case) u8 
     // digit `index` of `count` hexadecimal digits of `mantissa`, most significant first
     const shift: u6 = @intCast((count - 1 - index) * 4);
     return digitChar(@intCast((mantissa >> shift) & 0xf), case == .upper);
-}
-
-fn writeHexDigits(w: &Writer, mantissa: u64, from: usize, to: usize, count: usize, case: std.fmt.Case) Error!void {
-    if (from >= to) return;
-    try w.writeByte(hexDigitAt(mantissa, from, count, case));
-    tail return writeHexDigits(w, mantissa, from + 1, to, count, case);
-}
-
-/// The number of hexadecimal fraction digits left after dropping trailing zeros; `digits` counts all digits of
-/// `mantissa`, the first being the integer part.
-fn trimmedFraction(mantissa: u64, digits: usize, len: usize) usize {
-    if (len == 0) return 0;
-    if (hexDigitAt(mantissa, len, digits, .lower) != '0') return len;
-    tail return trimmedFraction(mantissa, digits, len - 1);
 }
 
 /// Rounds the fraction of a hexadecimal float to `precision` digits (ties to even).
@@ -1610,7 +1491,8 @@ pub fn printFloatHex(w: &Writer, value: anytype, case: std.fmt.Case, opt_precisi
 
     // One integer digit and `mantissa_digits` fraction digits.
     const digits = 1 + mantissa_digits;
-    const trimmed = trimmedFraction(final_mantissa, digits, mantissa_digits);
+    var trimmed = mantissa_digits;
+    while (trimmed > 0 and hexDigitAt(final_mantissa, trimmed, digits, .lower) == '0') : (trimmed -= 1) {}
     try w.writeAll("0x");
     try w.writeByte(hexDigitAt(final_mantissa, 0, digits, case));
     if (opt_precision) |precision| {
@@ -1618,7 +1500,7 @@ pub fn printFloatHex(w: &Writer, value: anytype, case: std.fmt.Case, opt_precisi
     } else if (trimmed > 0) {
         try w.writeAll(".");
     }
-    try writeHexDigits(w, final_mantissa, 1, 1 + trimmed, digits, case);
+    for (1..1 + trimmed) |idx| try w.writeByte(hexDigitAt(final_mantissa, idx, digits, case));
     // Add trailing zeros if explicitly requested.
     if (opt_precision) |precision| {
         if (precision > 0 and precision > trimmed) try w.splatByteAll('0', precision - trimmed);
@@ -1659,7 +1541,7 @@ pub fn printByteSize(
         .decimal => @min(log2 / 9, mags_si.len - 1),
         .binary => @min(log2 / 10, mags_iec.len - 1),
     };
-    const new_value = @as(f64, @floatFromInt(value)) / powInt(base, magnitude, 1);
+    const new_value = @as(f64, @floatFromInt(value)) / (for (acc: f64 = 1; 0..magnitude) |_| acc * base);
     const suffix: u8 = switch (units) {
         .decimal => mags_si[magnitude],
         .binary => mags_iec[magnitude],
@@ -1679,12 +1561,6 @@ pub fn printByteSize(
         sw.writeByte('B') catch unreachable;
     }
     return w.alignBufferOptions(fx.buffered(), options);
-}
-
-/// `base` to the power of `exponent`, for exponents small enough that every product is exact enough.
-fn powInt(base: f64, exponent: usize, acc: f64) f64 {
-    if (exponent == 0) return acc;
-    tail return powInt(base, exponent - 1, acc * base);
 }
 
 // ---- binary data --------------------------------------------------------------------------------------
@@ -1707,13 +1583,7 @@ pub fn writeInt(w: &Writer, comptime T: type, value: T, endian: std.lang.Endian)
 
 /// Writes every element of `slice` with `writeInt`.
 pub fn writeSliceEndian(w: &Writer, comptime Elem: type, slice: []Elem, endian: std.lang.Endian) Error!void {
-    return sliceFrom(w, Elem, slice, 0, endian);
-}
-
-fn sliceFrom(w: &Writer, comptime Elem: type, slice: []Elem, i: usize, endian: std.lang.Endian) Error!void {
-    if (i >= slice.len) return;
-    try w.writeInt(Elem, slice[i], endian);
-    tail return sliceFrom(w, Elem, slice, i + 1, endian);
+    for (slice) |elem| try w.writeInt(Elem, elem, endian);
 }
 
 /// Writes a single unsigned integer as LEB128.
@@ -1756,17 +1626,17 @@ pub fn writeLeb128(w: &Writer, value: anytype) Error!void {
         else => @compileError(@typeName(T) ++ " not supported"),
     };
     const Wide = @Int(info.signedness, @max(info.bits, 8));
-    const wide: Wide = value;
-    return lebFrom(w, Wide, wide, if (info.signedness == .signed and value < 0) @as(Wide, -1) else @as(Wide, 0));
-}
-
-fn lebFrom(w: &Writer, comptime Wide: type, value: Wide, sign_value: Wide) Error!void {
-    const signed = @typeInfo(Wide).int.signedness == .signed;
-    const more = if (signed) (value >> 6) != sign_value else value > 0x7f;
-    const low: u8 = @truncate(@as(@Int(.unsigned, @typeInfo(Wide).int.bits), @bitCast(value)) & 0x7f);
-    try w.writeByte(if (more) low | 0x80 else low);
-    if (!more) return;
-    tail return lebFrom(w, Wide, value >> 7, sign_value);
+    const UWide = @Int(.unsigned, @typeInfo(Wide).int.bits);
+    const signed = info.signedness == .signed;
+    const sign_value: Wide = if (signed and value < 0) -1 else 0;
+    var cur: Wide = value;
+    while (true) {
+        const more = if (signed) (cur >> 6) != sign_value else cur > 0x7f;
+        const low: u8 = @truncate(@as(UWide, @bitCast(cur)) & 0x7f);
+        try w.writeByte(if (more) low | 0x80 else low);
+        if (!more) return;
+        cur >>= 7;
+    }
 }
 
 fn testLeb128Encoding(comptime T: type, value: T, encoding: []u8) !void {

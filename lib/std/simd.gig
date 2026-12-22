@@ -64,21 +64,15 @@ pub fn VectorCount(comptime VectorType: type) type {
     return IntFittingMax(vectorLength(VectorType));
 }
 
-/// The elements `0, 1, ..., len - i - 1` (starting from `i`) as an array of `T`.
-fn iotaArray(comptime T: type, comptime len: usize, comptime i: usize) [len - i]T {
-    if (i == len) return .{};
-    const element = switch (@typeInfo(T)) {
+/// Returns a vector containing the first `len` integers in order from 0 to `len`-1.
+/// For example, `iota(i32, 8)` will return a vector containing `.{0, 1, 2, 3, 4, 5, 6, 7}`.
+pub inline fn iota(comptime T: type, comptime len: usize) @Vector(len, T) {
+    const out: [len]T = comptime for (0..len) |i| switch (@typeInfo(T)) {
         .int => @as(T, @intCast(i)),
         .float => @as(T, @floatFromInt(i)),
         else => @compileError("Can't use type " ++ @typeName(T) ++ " in iota."),
     };
-    return [1]T{element} ++ iotaArray(T, len, i + 1);
-}
-
-/// Returns a vector containing the first `len` integers in order from 0 to `len`-1.
-/// For example, `iota(i32, 8)` will return a vector containing `.{0, 1, 2, 3, 4, 5, 6, 7}`.
-pub inline fn iota(comptime T: type, comptime len: usize) @Vector(len, T) {
-    return comptime @as(@Vector(len, T), iotaArray(T, len, 0));
+    return @as(@Vector(len, T), out);
 }
 
 /// The child type of a vector or array type.
@@ -142,19 +136,18 @@ pub fn deinterlace(
     Child(@TypeOf(interlaced)),
 ) {
     const vec_len = vectorLength(@TypeOf(interlaced)) / vec_count;
-    return deinterlaceFrom(vec_count, vec_len, interlaced, 0);
-}
+    const Elem = Child(@TypeOf(interlaced));
+    if (vec_count == 0) return .{};
+    if (vec_count == 1) return .{interlaced};
+    if (vec_len == 0) return @splat(@Vector(0, Elem){});
 
-fn deinterlaceFrom(
-    comptime vec_count: usize,
-    comptime vec_len: usize,
-    interlaced: anytype,
-    comptime i: usize,
-) [vec_count - i]@Vector(vec_len, Child(@TypeOf(interlaced))) {
-    if (i == vec_count) return .{};
-    const indices = comptime iota(i32, vec_len) * @as(@Vector(vec_len, i32), @splat(@intCast(vec_count))) + @as(@Vector(vec_len, i32), @splat(@intCast(i)));
-    const one = @shuffle(Child(@TypeOf(interlaced)), interlaced, interlaced, indices);
-    return [1]@Vector(vec_len, Child(@TypeOf(interlaced))){one} ++ deinterlaceFrom(vec_count, vec_len, interlaced, i + 1);
+    const base_indices = comptime iota(i32, vec_len) * @as(@Vector(vec_len, i32), @splat(@intCast(vec_count)));
+    var out: [vec_count]@Vector(vec_len, Elem) = @splat(@shuffle(Elem, interlaced, interlaced, base_indices));
+    inline for (1..vec_count) |i| {
+        const indices = comptime base_indices + @as(@Vector(vec_len, i32), @splat(@intCast(i)));
+        out[i] = @shuffle(Elem, interlaced, interlaced, indices);
+    }
+    return out;
 }
 
 /// Extracts `count` elements of `vec`, starting at index `first`.
@@ -329,24 +322,20 @@ pub fn prefixScanWithFunc(
     comptime identity: Child(@TypeOf(vec)),
 ) if (ErrorType == void) @TypeOf(vec) else ErrorType!@TypeOf(vec) {
     if (hop == 0) @compileError("hop can not be 0; you'd be going nowhere forever!");
+    const len = vectorLength(@TypeOf(vec));
     const abs_hop = if (hop < 0) -hop else hop;
-    return scanStep(hop, abs_hop, 0, vec, ErrorType, func, identity);
-}
+    if (abs_hop >= len) return vec;
 
-fn scanStep(
-    comptime hop: isize,
-    comptime abs_hop: isize,
-    comptime i: usize,
-    acc: anytype,
-    comptime ErrorType: type,
-    comptime func: fn (@TypeOf(acc), @TypeOf(acc)) if (ErrorType == void) @TypeOf(acc) else ErrorType!@TypeOf(acc),
-    comptime identity: Child(@TypeOf(acc)),
-) if (ErrorType == void) @TypeOf(acc) else ErrorType!@TypeOf(acc) {
-    const len = vectorLength(@TypeOf(acc));
-    if ((abs_hop << i) >= len) return acc;
-    const shifted = if (hop < 0) shiftElementsLeft(acc, abs_hop << i, identity) else shiftElementsRight(acc, abs_hop << i, identity);
-    const next = if (ErrorType == void) func(acc, shifted) else try func(acc, shifted);
-    return scanStep(hop, abs_hop, i + 1, next, ErrorType, func, identity);
+    var acc = vec;
+    comptime var i: usize = 0;
+    inline while ((abs_hop << i) < len) : (i += 1) {
+        const shifted = if (hop < 0)
+            shiftElementsLeft(acc, abs_hop << i, identity)
+        else
+            shiftElementsRight(acc, abs_hop << i, identity);
+        acc = if (ErrorType == void) func(acc, shifted) else try func(acc, shifted);
+    }
+    return acc;
 }
 
 /// Returns a vector whose elements are the result of performing the specified operation on the corresponding

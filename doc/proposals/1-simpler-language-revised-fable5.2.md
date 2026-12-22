@@ -9,6 +9,12 @@
 | Compiler state | `c79effb9` |
 | Evidence | Reading of the sources only. Nothing was compiled or run. Section 9 lists what is assumed. |
 
+> **Implementation Status (`src/`):** Fully implemented across Stages 0, 1, 2a, 2b, and 3 (`F1`–`F3`, `F6`–`F14`). Exact compiler behavior where `src/` refines or extends this proposal:
+> - **Coexistence with Proposal 2:** `F2` (`..@splat(v)`), `F3` fold (`Stages 1, 2a, 2b`), `var`, `while (cond) : (step)`, and `**` all coexist.
+> - **Exact thresholds:** `F1` unrolls up to `256` for non-plain/affine inputs and emits a `Stage 2a` runtime loop above `64` for plain elements with no upper bound (unlimited at `comptime`). `F3` unrolls up to `64` (`256` when moving an owned input array) and uses `Stages 2a/2b` runtime slot loops otherwise (unlimited at `comptime`). `F6` aggregate `join` supports up to `256` handles.
+> - **`.wipe_on_drop` (`F11`):** Supported on non-`packed` `struct` **and** `union` types without `deinit`; `Lower.emitWipePlace` volatile-zeros pointer-backed `const` and `var` slots (unnamed rvalue temporaries/parameters without a local slot are not wiped).
+> - **Type options (`F14`):** `@typeInfo(T)` exposes `.options: TypeOptions` on `.@"struct"`, `.@"union"`, and `.@"enum"`. See [gig-migration.md](../gig-migration.md) and [gig-keywords.md](../gig-keywords.md).
+
 The issue asks for less boilerplate in numeric and concurrent code. The first proposal answers with new
 syntax and, in several places, new behaviour in the checker, the lowering and the scope runtime. This revision
 keeps the ergonomic gain and changes how it is obtained: almost every feature is now *defined as a rewrite

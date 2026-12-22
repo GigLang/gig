@@ -1,10 +1,5 @@
 //! Private helpers shared by the modules under `std.crypto`: rotations, big/little-endian access to byte
-//! buffers, and the buffering step of the Merkle-Damgard hashes.
-//!
-//! Gig has no `var` and no writes through a slice, so everything that fills a buffer is a small `unsafe`
-//! core over scratch storage that only the helper itself can reach (see doc/stdlib-porting.md, "Writing into
-//! memory"): the scratch is a one-field struct that is initialised from a run-time value, a raw pointer to
-//! its payload is written through, and the result is read back by value.
+//! buffers, and the buffering and padding steps of the block hashes.
 
 const std = @import("../std.gig");
 const builtin = @import("builtin");
@@ -34,17 +29,15 @@ pub const Endian = enum { big, little };
 
 /// Reads an integer of type `T` from `bytes[offset..][0..@sizeOf(T)]`.
 pub fn readInt(comptime T: type, bytes: []u8, comptime endian: Endian, offset: usize) T {
-    if (bytes.len < offset + @sizeOf(T)) @panic("readInt: out of bounds");
-    return unsafe blk: {
-        const p: [*]raw const u8 = @ptrCast(bytes.ptr);
-        break :blk loadInt(T, p + offset, endian);
-    };
-}
-
-/// Reads an integer of type `T` from the raw pointer `p`, with no alignment requirement.
-pub unsafe fn loadInt(comptime T: type, p: [*]raw const u8, comptime endian: Endian) T {
-    const q: *raw align(1) const T = @ptrCast(p);
-    const v = q.*;
+    const size = @sizeOf(T);
+    if (bytes.len < offset + size) @panic("readInt: out of bounds");
+    if (@inComptime()) {
+        return for (acc: T = 0; 0..size) |i| blk: {
+            const shift: usize = if (endian == .big) 8 * (size - 1 - i) else 8 * i;
+            break :blk acc | (@as(T, bytes[offset + i]) << @intCast(shift));
+        };
+    }
+    const v = unsafe(@as(*raw align(1) const T, @ptrCast(@as([*]raw const u8, @ptrCast(bytes.ptr)) + offset)).*);
     return if (endian == native_endian) v else @byteSwap(v);
 }
 
@@ -53,10 +46,6 @@ pub const native_endian: Endian = switch (builtin.cpu.arch) {
     .aarch64_be, .armeb, .arceb, .bpfeb, .m68k, .mips, .mips64, .powerpc, .powerpc64, .riscv32be => .big,
     else => .little,
 };
-
-fn Scratch(comptime N: usize) type {
-    return struct { items: [N]u8 };
-}
 
 /// The chaining state of a block hash and the bytes of the block that is not complete yet.
 pub fn Absorbed(comptime S: type, comptime N: usize) type {
@@ -67,12 +56,8 @@ pub fn Absorbed(comptime S: type, comptime N: usize) type {
     };
 }
 
-fn ProgressOf(comptime S: type) type {
-    return struct { state: S, len: usize };
-}
-
 /// Feeds `b` to a block hash with `N`-byte blocks. `buf[0..buf_len]` holds the bytes of an incomplete block
-/// (`buf_len < N`); `compress(state, block_ptr)` consumes one full block. Complete blocks are compressed as
+/// (`buf_len < N`); `compress(state, block)` consumes one full block. Complete blocks are compressed as
 /// soon as they are available, so the returned `buf_len` is again less than `N`.
 pub fn absorb(
     comptime S: type,
@@ -86,9 +71,9 @@ pub fn absorb(
     return absorbWith(S, N, false, compress, state, buf, buf_len, b);
 }
 
-/// Like `absorb`, for the hashes that treat the last block specially (BLAKE2): a block is compressed only
-/// when more input follows it, so the returned `buf_len` can be `N` and the buffer is never empty once
-/// any input was seen.
+/// Like `absorb`, for the hashes that treat the last block specially (BLAKE2, BLAKE3, Keccak): a block is
+/// compressed only when more input follows it, so the returned `buf_len` can be `N` and the buffer is never
+/// empty once any input was seen.
 pub fn absorbKeepLast(
     comptime S: type,
     comptime N: usize,
@@ -112,59 +97,25 @@ fn absorbWith(
     b: []u8,
 ) Absorbed(S, N) {
     if (if (keep_last) buf_len > N else buf_len >= N) @panic("crypto: invalid buffer length");
-    const cell: Scratch(N) = .{ .items = buf };
-    return unsafe blk: {
-        const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-        const src: [*]raw const u8 = @ptrCast(b.ptr);
-        const r = absorbLoop(S, N, keep_last, compress, state, p, src, b.len, buf_len, 0);
-        const whole: *raw [N]u8 = @ptrCast(p);
-        break :blk .{ .state = r.state, .buf = whole.*, .buf_len = r.len };
-    };
-}
-
-unsafe fn absorbLoop(
-    comptime S: type,
-    comptime N: usize,
-    comptime keep_last: bool,
-    comptime compress: anytype,
-    state: S,
-    p: [*]raw u8,
-    src: [*]raw const u8,
-    len: usize,
-    n: usize,
-    off: usize,
-) ProgressOf(S) {
-    const avail = len - off;
-    if (n > 0) {
-        const room = N - n;
-        const fits = if (keep_last) avail <= room else avail < room;
+    var out_buf = buf;
+    var st = state;
+    var rest = b;
+    if (buf_len > 0) {
+        const room = N - buf_len;
+        const fits = if (keep_last) rest.len <= room else rest.len < room;
         if (fits) {
-            copyBytes(p + n, src + off, avail, 0);
-            return .{ .state = state, .len = n + avail };
+            for (rest, 0..) |byte, i| out_buf[buf_len + i] = byte;
+            return .{ .state = st, .buf = out_buf, .buf_len = buf_len + rest.len };
         }
-        copyBytes(p + n, src + off, room, 0);
-        tail return absorbLoop(S, N, keep_last, compress, compress(state, p), p, src, len, 0, off + room);
+        for (rest[0..room], 0..) |byte, i| out_buf[buf_len + i] = byte;
+        st = compress(st, &out_buf);
+        rest = rest[room..];
     }
-    const direct = if (keep_last) avail > N else avail >= N;
-    if (direct) {
-        tail return absorbLoop(S, N, keep_last, compress, compress(state, src + off), p, src, len, 0, off + N);
+    while (if (keep_last) rest.len > N else rest.len >= N) : (rest = rest[N..]) {
+        st = compress(st, rest[0..N]);
     }
-    copyBytes(p, src + off, avail, 0);
-    return .{ .state = state, .len = avail };
-}
-
-/// `dst[0..n] = src[0..n]` (the ranges must not overlap).
-pub unsafe fn copyBytes(dst: [*]raw u8, src: [*]raw const u8, n: usize, i: usize) void {
-    if (i >= n) return;
-    dst[i] = src[i];
-    tail return copyBytes(dst, src, n, i + 1);
-}
-
-/// `dst[i..n] = value`.
-pub unsafe fn fillBytes(dst: [*]raw u8, value: u8, n: usize, i: usize) void {
-    if (i >= n) return;
-    dst[i] = value;
-    tail return fillBytes(dst, value, n, i + 1);
+    for (rest, 0..) |byte, i| out_buf[i] = byte;
+    return .{ .state = st, .buf = out_buf, .buf_len = rest.len };
 }
 
 /// The final blocks of a Merkle-Damgard hash: the pad bit, zeros, and the message length in bits as a
@@ -181,38 +132,28 @@ pub fn finishBlocks(
     total_len: u128,
 ) S {
     if (buf_len >= N) @panic("crypto: invalid buffer length");
-    const cell: Scratch(N) = .{ .items = buf };
-    return unsafe blk: {
-        const p: [*]raw u8 = @ptrCast(@constCast(&cell.items));
-        p[buf_len] = 0x80;
-        fillBytes(p, 0, N, buf_len + 1);
-        const bits = total_len << 3;
-        if (N - (buf_len + 1) < len_bytes) {
-            const mid = compress(state, p);
-            fillBytes(p, 0, N, 0);
-            storeLength(p + (N - len_bytes), len_bytes, endian, bits, 0);
-            break :blk compress(mid, p);
-        }
-        storeLength(p + (N - len_bytes), len_bytes, endian, bits, 0);
-        break :blk compress(state, p);
-    };
-}
-
-unsafe fn storeLength(p: [*]raw u8, comptime len_bytes: usize, comptime endian: Endian, bits: u128, i: usize) void {
-    if (i >= len_bytes) return;
-    const shift: usize = if (endian == .big) 8 * (len_bytes - 1 - i) else 8 * i;
-    p[i] = if (shift >= 128) 0 else @truncate(bits >> @intCast(shift));
-    tail return storeLength(p, len_bytes, endian, bits, i + 1);
+    var pad_buf = buf;
+    pad_buf[buf_len] = 0x80;
+    for (buf_len + 1..N) |i| pad_buf[i] = 0;
+    var st = state;
+    if (N - (buf_len + 1) < len_bytes) {
+        st = compress(st, &pad_buf);
+        pad_buf = @splat(0);
+    }
+    const bits = total_len << 3;
+    for (0..len_bytes) |i| {
+        const shift: usize = if (endian == .big) 8 * (len_bytes - 1 - i) else 8 * i;
+        pad_buf[N - len_bytes + i] = if (shift >= 128) 0 else @truncate(bits >> @intCast(shift));
+    }
+    return compress(st, &pad_buf);
 }
 
 /// The first `n` bytes of the words of `s`, each word written as `endian`.
 pub fn wordsToBytes(comptime W: type, comptime K: usize, comptime n: usize, comptime endian: Endian, s: [K]W) [n]u8 {
-    return std.mem.arrayGenerateCtx(u8, n, s, struct {
-        fn f(words: [K]W, i: usize) u8 {
-            const w = words[i / @sizeOf(W)];
-            const j = i % @sizeOf(W);
-            const shift: usize = if (endian == .big) 8 * (@sizeOf(W) - 1 - j) else 8 * j;
-            return @truncate(w >> @intCast(shift));
-        }
-    }.f);
+    return for (0..n) |i| blk: {
+        const w = s[i / @sizeOf(W)];
+        const j = i % @sizeOf(W);
+        const shift: usize = if (endian == .big) 8 * (@sizeOf(W) - 1 - j) else 8 * j;
+        break :blk @truncate(w >> @intCast(shift));
+    };
 }

@@ -52,16 +52,12 @@ const vtable: mem.Allocator.VTable = .{
 
 /// An empty arena that takes its chunks from `child`. Allocates only the small state cell.
 pub fn init(child: mem.Allocator) mem.Allocator.Error!unique ArenaAllocator {
-    return unsafe blk: {
-        break :blk .{ .state = try newState(child) };
-    };
+    return unsafe(.{ .state = try newState(child) });
 }
 
 /// Frees every chunk and the state cell.
 pub fn deinit(self: unique ArenaAllocator) void {
-    unsafe {
-        freeState(self.state);
-    }
+    unsafe(freeState(self.state));
 }
 
 /// The state cell of an arena that is not wrapped in a handle (the caller frees it with `freeState`).
@@ -84,38 +80,35 @@ pub unsafe fn stateAllocator(st: *raw State) mem.Allocator {
     return .{ .ptr = @ptrCast(st), .vtable = &vtable };
 }
 
-unsafe fn freeChain(child: mem.Allocator, chunk: ?*raw Chunk) void {
-    const c = chunk orelse return;
-    const next = c.next;
-    child.vtable.freeBytes(child.ptr, @ptrCast(c), c.size);
-    tail return freeChain(child, next);
+unsafe fn freeChain(child: mem.Allocator, head: ?*raw Chunk) void {
+    var cur = head;
+    while (cur) |c| {
+        cur = c.next;
+        child.vtable.freeBytes(child.ptr, @ptrCast(c), c.size);
+    }
 }
 
 /// The allocator interface. Memory comes from the arena's chunks; `free` is (almost always) a no-op.
 pub fn allocator(self: &ArenaAllocator) region(self) mem.Allocator {
-    return unsafe blk: {
-        break :blk .{ .ptr = @ptrCast(self.state), .vtable = &vtable };
-    };
+    return unsafe(.{ .ptr = @ptrCast(self.state), .vtable = &vtable });
 }
 
 /// Bytes the arena holds from its child allocator (chunk headers not counted).
 pub fn queryCapacity(self: &ArenaAllocator) usize {
-    return unsafe blk: {
-        break :blk capacityOf(self.state.head, 0);
-    };
-}
-
-unsafe fn capacityOf(chunk: ?*raw Chunk, acc: usize) usize {
-    const c = chunk orelse return acc;
-    tail return capacityOf(c.next, acc + c.size - chunk_header);
+    unsafe {
+        var total: usize = 0;
+        var cur = self.state.head;
+        while (cur) |c| : (cur = c.next) {
+            total += c.size - chunk_header;
+        }
+        return total;
+    }
 }
 
 /// Forgets every allocation and, depending on `mode`, keeps the largest chunk for reuse.
 /// Consumes `self` and returns the reset arena handle so outstanding borrows/allocations cannot be used after reset.
 pub fn reset(self: unique ArenaAllocator, mode: ResetMode) unique ArenaAllocator {
-    unsafe {
-        resetState(self.state, mode);
-    }
+    unsafe(resetState(self.state, mode));
     return move self;
 }
 
@@ -139,42 +132,37 @@ pub unsafe fn resetState(st: *raw State, mode: ResetMode) void {
 }
 
 unsafe fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
-    return unsafe blk: {
-        const st: *raw State = @ptrCast(@alignCast(ctx.?));
-        if (st.head) |head| {
-            const base = @intFromPtr(head) + chunk_header;
-            const addr = base + st.end_index;
-            const aligned = (addr + alignment - 1) & ~(alignment - 1);
-            const start = aligned - base;
-            const payload = head.size - chunk_header;
-            if (start <= payload and len <= payload - start) {
-                st.end_index = start + len;
-                break :blk @ptrFromInt(aligned);
-            }
+    const st: *raw State = @ptrCast(@alignCast(ctx.?));
+    if (st.head) |head| {
+        const base = @intFromPtr(head) + chunk_header;
+        const addr = base + st.end_index;
+        const aligned = (addr + alignment - 1) & ~(alignment - 1);
+        const start = aligned - base;
+        const payload = head.size - chunk_header;
+        if (start <= payload and len <= payload - start) {
+            st.end_index = start + len;
+            return @ptrFromInt(aligned);
         }
-        const prev: usize = if (st.head) |head| head.size else min_chunk;
-        const needed = chunk_header + len + alignment;
-        const grown = prev + prev / 2;
-        const size = if (needed > grown) needed else grown;
-        const bytes = try st.child.vtable.allocBytes(st.child.ptr, size, 16);
-        const chunk: *raw Chunk = @ptrCast(@alignCast(bytes));
-        chunk.* = .{ .next = st.head, .size = size };
-        st.head = chunk;
-        const base = @intFromPtr(chunk) + chunk_header;
-        const aligned = (base + alignment - 1) & ~(alignment - 1);
-        st.end_index = aligned - base + len;
-        break :blk @ptrFromInt(aligned);
-    };
+    }
+    const prev: usize = if (st.head) |head| head.size else min_chunk;
+    const needed = chunk_header + len + alignment;
+    const size = @max(needed, prev + prev / 2);
+    const bytes = try st.child.vtable.allocBytes(st.child.ptr, size, 16);
+    const chunk: *raw Chunk = @ptrCast(@alignCast(bytes));
+    chunk.* = .{ .next = st.head, .size = size };
+    st.head = chunk;
+    const base = @intFromPtr(chunk) + chunk_header;
+    const aligned = (base + alignment - 1) & ~(alignment - 1);
+    st.end_index = aligned - base + len;
+    return @ptrFromInt(aligned);
 }
 
 unsafe fn freeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
-    unsafe {
-        const st: *raw State = @ptrCast(@alignCast(ctx.?));
-        const head = st.head orelse return;
-        const base = @intFromPtr(head) + chunk_header;
-        const p = @intFromPtr(ptr);
-        if (p >= base and p + len == base + st.end_index) st.end_index = p - base;
-    }
+    const st: *raw State = @ptrCast(@alignCast(ctx.?));
+    const head = st.head orelse return;
+    const base = @intFromPtr(head) + chunk_header;
+    const p = @intFromPtr(ptr);
+    if (p >= base and p + len == base + st.end_index) st.end_index = p - base;
 }
 
 test "ArenaAllocator: allocations from the arena, one deinit frees them all" {
@@ -209,22 +197,19 @@ test "ArenaAllocator: the most recent allocation is taken back by free" {
 }
 
 test "ArenaAllocator: reset" {
-    const arena = try init(std.heap.page_allocator);
-    const a = arena.allocator();
-    const s1 = try a.alloc(u8, 5000, 1);
+    var arena = try init(std.heap.page_allocator);
+    const s1 = try arena.allocator().alloc(u8, 5000, 1);
     try std.testing.expectEqual(@as(u8, 1), s1.get(4999));
     const big = arena.queryCapacity();
-    const arena2 = arena.reset(.retain_capacity);
-    try std.testing.expect(arena2.queryCapacity() > 0);
-    try std.testing.expect(arena2.queryCapacity() <= big);
-    const a2 = arena2.allocator();
-    const s2 = try a2.alloc(u8, 5000, 2);
+    arena = arena.reset(.retain_capacity);
+    try std.testing.expect(arena.queryCapacity() > 0);
+    try std.testing.expect(arena.queryCapacity() <= big);
+    const s2 = try arena.allocator().alloc(u8, 5000, 2);
     try std.testing.expectEqual(@as(u8, 2), s2.get(0));
-    const arena3 = arena2.reset(.free_all);
-    try std.testing.expectEqual(@as(usize, 0), arena3.queryCapacity());
-    const arena4 = arena3.reset(.{ .retain_with_limit = 1 << 20 });
-    const a4 = arena4.allocator();
-    const s3 = try a4.alloc(u8, 8, 3);
+    arena = arena.reset(.free_all);
+    try std.testing.expectEqual(@as(usize, 0), arena.queryCapacity());
+    arena = arena.reset(.{ .retain_with_limit = 1 << 20 });
+    const s3 = try arena.allocator().alloc(u8, 8, 3);
     try std.testing.expectEqual(@as(u8, 3), s3.get(7));
 }
 
@@ -240,15 +225,13 @@ test "ArenaAllocator: alignment" {
 test "ArenaAllocator: ArrayList and HashMap run on an arena" {
     const arena = try init(std.heap.page_allocator);
     const a = arena.allocator();
-    const l0 = std.ArrayList(u32).init(a);
-    const l1 = try l0.append(1);
-    const l2 = try l1.append(2);
-    try std.testing.expectEqual(@as(u32, 2), l2.get(1));
+    var list = std.ArrayList(u32).init(a);
+    list = try list.append(1);
+    list = try list.append(2);
+    try std.testing.expectEqual(@as(u32, 2), list.get(1));
     // no `deinit` needed for the memory itself: the arena owns it; the list's own free is a no-op
 }
 
 fn addrOf(comptime T: type, s: &mem.OwnedSlice(T)) usize {
-    return unsafe blk: {
-        break :blk @intFromPtr(s.ptr);
-    };
+    return unsafe(@intFromPtr(s.ptr));
 }
