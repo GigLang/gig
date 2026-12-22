@@ -1,0 +1,307 @@
+//! Lowers `Zoir` (`.zon` IR) nodes into `InternPool` comptime values.
+//!
+//! Pure-Gig port of `src/Sema/LowerZon.zig`.
+
+const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const ArrayList = std.ArrayList;
+
+const Zoir = @import("../frontend/Zoir.gig");
+const InternPool = @import("../InternPool.gig");
+const Type = @import("../Type.gig");
+const Value = @import("../Value.gig");
+
+pub const LowerResult = union(enum) {
+    val: InternPool.Index,
+    err_msg: []u8,
+};
+
+pub fn lowerZoirRoot(
+    gpa: Allocator,
+    ip_in: unique InternPool,
+    zoir: &Zoir,
+    expected_ty: InternPool.Index,
+) region(ip_in) Allocator.Error!(unique InternPool, LowerResult) {
+    return lowerNode(gpa, move ip_in, zoir, .root, expected_ty);
+}
+
+pub fn lowerNode(
+    gpa: Allocator,
+    ip_in: unique InternPool,
+    zoir: &Zoir,
+    node_idx: Zoir.Node.Index,
+    expected_ty: InternPool.Index,
+) region(ip_in) Allocator.Error!(unique InternPool, LowerResult) {
+    var ip = move ip_in;
+    const node = node_idx.get(zoir);
+    switch (node) {
+        .true => return .{ move ip, .{ .val = .bool_true } },
+        .false => return .{ move ip, .{ .val = .bool_false } },
+        .null => {
+            if (expected_ty != .none) {
+                const base = ip.unwrapGigQual(expected_ty);
+                if (ip.indexToKey(base) == .opt_type) {
+                    ip, const v = try ip.get(.{ .opt = .{ .ty = base, .val = .none } });
+                    return .{ move ip, .{ .val = v } };
+                }
+            }
+            return .{ move ip, .{ .val = .null_value } };
+        },
+        .pos_inf => {
+            const fty: InternPool.Index = if (expected_ty != .none) ip.unwrapGigQual(expected_ty) else .comptime_float_type;
+            ip, const v = try ip.get(.{ .float = .{ .ty = fty, .storage = .{ .f64 = std.math.inf(f64) } } });
+            return .{ move ip, .{ .val = v } };
+        },
+        .neg_inf => {
+            const fty: InternPool.Index = if (expected_ty != .none) ip.unwrapGigQual(expected_ty) else .comptime_float_type;
+            ip, const v = try ip.get(.{ .float = .{ .ty = fty, .storage = .{ .f64 = -std.math.inf(f64) } } });
+            return .{ move ip, .{ .val = v } };
+        },
+        .nan => {
+            const fty: InternPool.Index = if (expected_ty != .none) ip.unwrapGigQual(expected_ty) else .comptime_float_type;
+            ip, const v = try ip.get(.{ .float = .{ .ty = fty, .storage = .{ .f64 = std.math.nan(f64) } } });
+            return .{ move ip, .{ .val = v } };
+        },
+        .int_literal => |il| {
+            const ity: InternPool.Index = if (expected_ty != .none and expected_ty != .type_type)
+                ip.unwrapGigQual(expected_ty)
+            else
+                .comptime_int_type;
+            switch (il) {
+                .small => |s| {
+                    const storage: InternPool.Key.Int.Storage = if (s >= 0)
+                        .{ .u64 = @intCast(s) }
+                    else
+                        .{ .i64 = s };
+                    ip, const v = try ip.get(.{ .int = .{ .ty = ity, .storage = storage } });
+                    return .{ move ip, .{ .val = v } };
+                },
+                .big => |b| {
+                    ip, const limbs = try ip.addBigLimbs(b);
+                    ip, const v = try ip.get(.{ .int = .{ .ty = ity, .storage = .{ .big_int = limbs } } });
+                    return .{ move ip, .{ .val = v } };
+                },
+            }
+        },
+        .float_literal => |fl| {
+            const fty: InternPool.Index = if (expected_ty != .none and expected_ty != .type_type)
+                ip.unwrapGigQual(expected_ty)
+            else
+                .comptime_float_type;
+            ip, const v = try ip.get(.{ .float = .{ .ty = fty, .storage = .{ .f128 = fl } } });
+            return .{ move ip, .{ .val = v } };
+        },
+        .char_literal => |cp| {
+            const ity: InternPool.Index = if (expected_ty != .none and expected_ty != .type_type)
+                ip.unwrapGigQual(expected_ty)
+            else
+                .comptime_int_type;
+            ip, const v = try ip.get(.{ .int = .{ .ty = ity, .storage = .{ .u64 = cp } } });
+            return .{ move ip, .{ .val = v } };
+        },
+        .enum_literal => |el| {
+            const lit_bytes = el.get(zoir);
+            if (expected_ty != .none) {
+                const base = ip.unwrapGigQual(expected_ty);
+                if (ip.indexToKey(base) == .enum_type) {
+                    const et = ip.loadEnumType(base);
+                    if (et.findField(&ip, lit_bytes)) |fidx| {
+                        const tag_int = ip.indexAt(et.field_values, fidx);
+                        ip, const v = try ip.get(.{ .enum_tag = .{ .ty = base, .int = tag_int } });
+                        return .{ move ip, .{ .val = v } };
+                    }
+                    return .{ move ip, .{ .err_msg = "enum has no such field" } };
+                }
+            }
+            ip, const s = try ip.getOrPutString(lit_bytes);
+            ip, const v = try ip.get(.{ .enum_literal = s });
+            return .{ move ip, .{ .val = v } };
+        },
+        .string_literal => |bytes| {
+            ip, const bs = try ip.putRawBytes(bytes);
+            ip, const arr_ty = try ip.get(.{ .array_type = .{
+                .len = bytes.len,
+                .child = .u8_type,
+                .sentinel = .zero_u8,
+            } });
+            ip, const arr_val = try ip.get(.{ .aggregate = .{
+                .ty = arr_ty,
+                .storage = .{ .bytes = bs },
+            } });
+            ip, const ptr_ty = try ip.get(.{ .ptr_type = .{
+                .child = arr_ty,
+                .flags = .{ .size = .one, .is_const = true },
+            } });
+            ip, const ptr_val = try ip.get(.{ .ptr = .{
+                .ty = ptr_ty,
+                .base_addr = .{ .uav = .{ .val = arr_val, .orig_ty = ptr_ty } },
+            } });
+            if (expected_ty != .none) {
+                const base = ip.unwrapGigQual(expected_ty);
+                if (ip.indexToKey(base) == .ptr_type and ip.indexToKey(base).ptr_type.flags.size == .slice) {
+                    ip, const len_val = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = bytes.len } } });
+                    ip, const sl_val = try ip.get(.{ .slice = .{ .ty = base, .ptr = ptr_val, .len = len_val } });
+                    return .{ move ip, .{ .val = sl_val } };
+                }
+            }
+            return .{ move ip, .{ .val = ptr_val } };
+        },
+        .empty_literal => {
+            if (expected_ty == .none) return .{ move ip, .{ .val = .empty_tuple } };
+            const base = ip.unwrapGigQual(expected_ty);
+            switch (ip.indexToKey(base)) {
+                .array_type => |at| {
+                    if (at.len != 0) return .{ move ip, .{ .err_msg = "expected non-empty array" } };
+                    ip, const v = try ip.get(.{ .aggregate = .{ .ty = base, .storage = .{ .elems = .empty } } });
+                    return .{ move ip, .{ .val = v } };
+                },
+                .struct_type => {
+                    const st_len = ip.loadStructType(base).field_types.len;
+                    const st_inits = ip.loadStructType(base).field_inits;
+                    var vals = ArrayList(InternPool.Index).init(gpa);
+                    var i: usize = 0;
+                    while (i < st_len) : (i += 1) {
+                        const def = if (i < st_inits.len) ip.indexAt(st_inits, i) else .none;
+                        if (def == .none) return .{ move ip, .{ .err_msg = "missing struct field without default" } };
+                        vals = try vals.append(def);
+                    }
+                    ip, const sl = try ip.addIndexSlice(vals.items());
+                    ip, const v = try ip.get(.{ .aggregate = .{ .ty = base, .storage = .{ .elems = sl } } });
+                    return .{ move ip, .{ .val = v } };
+                },
+                else => return .{ move ip, .{ .val = .empty_tuple } },
+            }
+        },
+        .array_literal => |range| {
+            var elem_vals = ArrayList(InternPool.Index).init(gpa);
+            var elem_types = ArrayList(InternPool.Index).init(gpa);
+            const child_expected: InternPool.Index = if (expected_ty != .none) blk: {
+                const base = ip.unwrapGigQual(expected_ty);
+                break :blk switch (ip.indexToKey(base)) {
+                    .array_type => |at| at.child,
+                    .ptr_type => |pt| pt.child,
+                    else => .none,
+                };
+            } else .none;
+
+            var i: u32 = 0;
+            while (i < range.len) : (i += 1) {
+                const item_expected: InternPool.Index = if (expected_ty != .none and ip.indexToKey(ip.unwrapGigQual(expected_ty)) == .tuple_type) blk: {
+                    const tt = ip.indexToKey(ip.unwrapGigQual(expected_ty)).tuple_type;
+                    break :blk if (i < tt.types.len) ip.indexAt(tt.types, i) else .none;
+                } else child_expected;
+
+                ip, const sub_res = try lowerNode(gpa, move ip, zoir, range.at(i), item_expected);
+                switch (sub_res) {
+                    .val => |v| {
+                        elem_vals = try elem_vals.append(v);
+                        elem_types = try elem_types.append(ip.typeOf(v));
+                    },
+                    .err_msg => |m| return .{ move ip, .{ .err_msg = m } },
+                }
+            }
+
+            ip, const vals_sl = try ip.addIndexSlice(elem_vals.items());
+            if (expected_ty != .none) {
+                const base = ip.unwrapGigQual(expected_ty);
+                switch (ip.indexToKey(base)) {
+                    .array_type, .tuple_type => {
+                        ip, const v = try ip.get(.{ .aggregate = .{ .ty = base, .storage = .{ .elems = vals_sl } } });
+                        return .{ move ip, .{ .val = v } };
+                    },
+                    else => {},
+                }
+            }
+            ip, const tys_sl = try ip.addIndexSlice(elem_types.items());
+            ip, const tup_ty = try ip.get(.{ .tuple_type = .{ .types = tys_sl, .values = vals_sl } });
+            ip, const v = try ip.get(.{ .aggregate = .{ .ty = tup_ty, .storage = .{ .elems = vals_sl } } });
+            return .{ move ip, .{ .val = v } };
+        },
+        .struct_literal => |slit| {
+            if (expected_ty != .none and ip.indexToKey(ip.unwrapGigQual(expected_ty)) == .struct_type) {
+                const base = ip.unwrapGigQual(expected_ty);
+                const fcount = ip.loadStructType(base).field_types.len;
+                const ftypes = ip.loadStructType(base).field_types;
+                const finits = ip.loadStructType(base).field_inits;
+                var out_fields = ArrayList(InternPool.Index).init(gpa);
+                out_fields = try out_fields.appendNTimes(.none, fcount);
+
+                var i: u32 = 0;
+                while (i < slit.vals.len) : (i += 1) {
+                    const fname = slit.names[i].get(zoir);
+                    const fidx = ip.loadStructType(base).findField(&ip, fname) orelse
+                        return .{ move ip, .{ .err_msg = "no such field in struct" } };
+                    const fty = ip.indexAt(ftypes, fidx);
+                    ip, const sub_res = try lowerNode(gpa, move ip, zoir, slit.vals.at(i), fty);
+                    switch (sub_res) {
+                        .val => |v| out_fields = out_fields.set(fidx, v),
+                        .err_msg => |m| return .{ move ip, .{ .err_msg = m } },
+                    }
+                }
+                var fi: usize = 0;
+                while (fi < fcount) : (fi += 1) {
+                    if (out_fields.items()[fi] == .none) {
+                        const def = if (fi < finits.len) ip.indexAt(finits, fi) else .none;
+                        if (def == .none) return .{ move ip, .{ .err_msg = "missing struct field" } };
+                        out_fields = out_fields.set(fi, def);
+                    }
+                }
+                ip, const sl = try ip.addIndexSlice(out_fields.items());
+                ip, const v = try ip.get(.{ .aggregate = .{ .ty = base, .storage = .{ .elems = sl } } });
+                return .{ move ip, .{ .val = v } };
+            }
+
+            // Anonymous ZON struct literal: synthesize an anonymous `StructType`.
+            var fnames_u32 = ArrayList(u32).init(gpa);
+            var ftypes = ArrayList(InternPool.Index).init(gpa);
+            var fvals = ArrayList(InternPool.Index).init(gpa);
+            var i: u32 = 0;
+            while (i < slit.vals.len) : (i += 1) {
+                ip, const ns = try ip.getOrPutString(slit.names[i].get(zoir));
+                fnames_u32 = try fnames_u32.append(@backingInt(ns));
+                ip, const sub_res = try lowerNode(gpa, move ip, zoir, slit.vals.at(i), .none);
+                switch (sub_res) {
+                    .val => |v| {
+                        fvals = try fvals.append(v);
+                        ftypes = try ftypes.append(ip.typeOf(v));
+                    },
+                    .err_msg => |m| return .{ move ip, .{ .err_msg = m } },
+                }
+            }
+            ip, const anon_name = try ip.getOrPutString("zon_anon_struct");
+            ip, const fn_sl = try ip.addExtraSlice(fnames_u32.items());
+            ip, const ft_sl = try ip.addIndexSlice(ftypes.items());
+            ip, const fv_sl = try ip.addIndexSlice(fvals.items());
+            ip, const st_ty, _ = try ip.createStructType(.{
+                .name = anon_name,
+                .fqn = anon_name,
+                .field_names = fn_sl,
+                .field_types = ft_sl,
+                .field_inits = fv_sl,
+                .layout_resolved = true,
+            });
+            ip, const v = try ip.get(.{ .aggregate = .{ .ty = st_ty, .storage = .{ .elems = fv_sl } } });
+            return .{ move ip, .{ .val = v } };
+        },
+    }
+}
+
+test "LowerZon lowers ZON struct and scalar literals into InternPool" {
+    const gpa = std.testing.allocator;
+    const Parse = @import("../frontend/Parse.gig");
+    const ZonGen = @import("../frontend/ZonGen.gig");
+    const SourceBuffer = @import("../support.gig").source.SourceBuffer;
+
+    const sb = try SourceBuffer.fromBytes(gpa, ".{ .version = 42, .ok = true }");
+    const tree = try Parse.parseZon(gpa, sb.sliceZ(), .{});
+    const zoir = try ZonGen.generate(gpa, &tree, .{});
+
+    var ip = try InternPool.init(gpa);
+    ip, const res = try lowerZoirRoot(gpa, move ip, &zoir, .none);
+    const val = Value.fromInterned(res.val);
+    try std.testing.expectEqual(@as(u64, 42), val.elemValueAt(&ip, 0).?.toUnsignedInt(&ip));
+    try std.testing.expect(val.elemValueAt(&ip, 1).?.toBool(&ip));
+    _ = Type;
+    _ = mem;
+}

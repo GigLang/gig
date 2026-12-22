@@ -1,0 +1,1233 @@
+//! Pure-Gig x86_64 machine-code instruction encoder (`src/codegen/x86_64/encoder.gig`).
+//!
+//! Port of `src/codegen/x86_64/encoder.zig` emitting byte-exact System V x86_64
+//! and SSE/SSE2/AVX machine code to `&std.Io.Writer` with zero `unsafe` blocks.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const testing = std.testing;
+const Writer = std.Io.Writer;
+
+const bits = @import("bits.gig");
+const Encoding = @import("Encoding.gig");
+const FrameIndex = bits.FrameIndex;
+const Register = bits.Register;
+
+pub const EncodeError = Writer.Error || error{
+    CannotEncode,
+};
+
+pub const NewError = Encoding.FindError || error{
+    InvalidInstruction,
+};
+
+pub const Instruction = struct {
+    prefix: Prefix = .none,
+    encoding: Encoding,
+    ops: [4]Operand = @splat(.none),
+
+    pub const Mnemonic = Encoding.Mnemonic;
+
+    pub const Prefix = enum(u3) {
+        none,
+        lock,
+        rep,
+        repe,
+        repz,
+        repne,
+        repnz,
+        directive,
+    };
+
+    pub const Immediate = union(enum) {
+        signed: i32,
+        unsigned: u64,
+
+        pub fn u(x: u64) Immediate {
+            return .{ .unsigned = x };
+        }
+
+        pub fn s(x: i32) Immediate {
+            return .{ .signed = x };
+        }
+
+        pub fn asSigned(imm: Immediate, bit_size: u64) i64 {
+            return switch (imm) {
+                .signed => |x| switch (bit_size) {
+                    1, 8 => @as(i8, @intCast(x)),
+                    16 => @as(i16, @intCast(x)),
+                    32, 64 => @as(i64, x),
+                    else => unreachable,
+                },
+                .unsigned => |x| switch (bit_size) {
+                    1, 8 => @as(i8, @bitCast(@as(u8, @intCast(x)))),
+                    16 => @as(i16, @bitCast(@as(u16, @intCast(x)))),
+                    32 => @as(i32, @bitCast(@as(u32, @intCast(x)))),
+                    64 => @as(i64, @bitCast(x)),
+                    else => unreachable,
+                },
+            };
+        }
+
+        pub fn asUnsigned(imm: Immediate, bit_size: u64) u64 {
+            return switch (imm) {
+                .signed => |x| switch (bit_size) {
+                    1, 8 => @as(u8, if (x < 0) @bitCast(@as(i8, @intCast(x))) else @intCast(x)),
+                    16 => @as(u16, if (x < 0) @bitCast(@as(i16, @intCast(x))) else @intCast(x)),
+                    32 => @as(u32, if (x < 0) @bitCast(x) else @intCast(x)),
+                    64 => @as(u64, if (x < 0) @bitCast(@as(i64, x)) else @intCast(x)),
+                    else => unreachable,
+                },
+                .unsigned => |x| switch (bit_size) {
+                    1, 8 => @as(u8, @intCast(x)),
+                    16 => @as(u16, @intCast(x)),
+                    32 => @as(u32, @intCast(x)),
+                    64 => x,
+                    else => unreachable,
+                },
+            };
+        }
+    };
+
+    pub const Memory = union(enum) {
+        sib: Sib,
+        rip: Rip,
+        moffs: Moffs,
+
+        pub const Base = bits.Memory.Base;
+        pub const ScaleIndex = bits.Memory.ScaleIndex;
+        pub const PtrSize = bits.Memory.Size;
+
+        pub const Sib = struct {
+            ptr_size: PtrSize,
+            base: Base,
+            scale_index: ScaleIndex,
+            disp: i32,
+        };
+
+        pub const Rip = struct {
+            ptr_size: PtrSize,
+            disp: i32,
+        };
+
+        pub const Moffs = struct {
+            seg: Register,
+            offset: u64,
+        };
+
+        pub const SibArgs = struct {
+            disp: i32 = 0,
+            base: Base = .none,
+            scale_index: ?ScaleIndex = null,
+        };
+
+        pub fn initMoffs(reg: Register, offset: u64) Memory {
+            assert(reg.isClass(.segment));
+            return .{ .moffs = .{ .seg = reg, .offset = offset } };
+        }
+
+        pub fn initSib(ptr_size: PtrSize, args: SibArgs) Memory {
+            if (args.scale_index) |si| {
+                assert(math.isPowerOfTwo(si.scale));
+            }
+            return .{ .sib = .{
+                .base = args.base,
+                .disp = args.disp,
+                .ptr_size = ptr_size,
+                .scale_index = if (args.scale_index) |si| si else ScaleIndex.none,
+            } };
+        }
+
+        pub fn initRip(ptr_size: PtrSize, displacement: i32) Memory {
+            return .{ .rip = .{ .ptr_size = ptr_size, .disp = displacement } };
+        }
+
+        pub fn fromBitsMemory(bm: bits.Memory) Memory {
+            return switch (bm.mod) {
+                .off => |offset| initMoffs(bm.base.reg, offset),
+                .rm => |rm| if (bm.base == .rip)
+                    initRip(rm.size, rm.disp)
+                else
+                    initSib(rm.size, .{
+                        .base = bm.base,
+                        .scale_index = bm.scaleIndex(),
+                        .disp = rm.disp,
+                    }),
+            };
+        }
+
+        pub fn isSegmentRegister(mem_op: Memory) bool {
+            return switch (mem_op) {
+                .moffs => true,
+                .rip => false,
+                .sib => |s| switch (s.base) {
+                    .reg => |reg| reg.isClass(.segment),
+                    else => false,
+                },
+            };
+        }
+
+        pub fn base(mem_op: Memory) Base {
+            return switch (mem_op) {
+                .moffs => |m| .{ .reg = m.seg },
+                .sib => |s| s.base,
+                .rip => .none,
+            };
+        }
+
+        pub fn scaleIndex(mem_op: Memory) ?ScaleIndex {
+            return switch (mem_op) {
+                .moffs, .rip => null,
+                .sib => |s| if (s.scale_index.scale > 0 and s.scale_index.index != .none) s.scale_index else null,
+            };
+        }
+
+        pub fn disp(mem_op: Memory) Immediate {
+            return switch (mem_op) {
+                .sib => |s| Immediate.s(s.disp),
+                .rip => |r| Immediate.s(r.disp),
+                .moffs => |m| Immediate.u(m.offset),
+            };
+        }
+
+        pub fn bitSize(mem_op: Memory) u64 {
+            return mem_op.bitSizeArch(64);
+        }
+
+        pub fn bitSizeArch(mem_op: Memory, ptr_bits: u64) u64 {
+            return switch (mem_op) {
+                .rip => |r| if (r.ptr_size == .ptr or r.ptr_size == .gpr) ptr_bits else r.ptr_size.bitSize(),
+                .sib => |s| if (s.ptr_size == .ptr or s.ptr_size == .gpr) ptr_bits else s.ptr_size.bitSize(),
+                .moffs => ptr_bits,
+            };
+        }
+    };
+
+    pub const ByteSliceRef = struct {
+        off: u32,
+        len: u32,
+    };
+
+    pub const Operand = union(enum) {
+        none,
+        reg: Register,
+        mem: Memory,
+        imm: Immediate,
+        bytes_ref: ByteSliceRef,
+
+        pub fn bitSize(op: Operand) u64 {
+            return switch (op) {
+                .none, .imm, .bytes_ref => unreachable,
+                .reg => |reg| reg.bitSize(),
+                .mem => |mem_op| mem_op.bitSize(),
+            };
+        }
+
+        pub fn isSegmentRegister(op: Operand) bool {
+            return switch (op) {
+                .none, .imm, .bytes_ref => unreachable,
+                .reg => |reg| reg.isClass(.segment),
+                .mem => |mem_op| mem_op.isSegmentRegister(),
+            };
+        }
+
+        pub fn baseExtEnc(op: Operand) u2 {
+            return switch (op) {
+                .none, .imm => 0b00,
+                .reg => |reg| reg.highEnc(),
+                .mem => |mem_op| switch (mem_op.base()) {
+                    .reg => |reg| reg.highEnc(),
+                    else => 0b00,
+                },
+                .bytes_ref => unreachable,
+            };
+        }
+
+        pub fn indexExtEnc(op: Operand) u2 {
+            return switch (op) {
+                .none, .reg, .imm => 0b00,
+                .mem => |mem_op| if (mem_op.scaleIndex()) |si| si.index.highEnc() else 0b00,
+                .bytes_ref => unreachable,
+            };
+        }
+
+        pub const Formatter = struct {
+            op: Operand,
+            enc_op: Encoding.Op,
+
+            pub fn format(f: Formatter, w: &Writer) Writer.Error!void {
+                const op = f.op;
+                const enc_op = f.enc_op;
+                switch (op) {
+                    .none => {},
+                    .reg => |reg| try w.writeAll(@tagName(reg)),
+                    .mem => |mem_op| switch (mem_op) {
+                        .rip => |rip_m| {
+                            try w.print("{f} [rip", .{rip_m.ptr_size});
+                            if (rip_m.disp != 0) {
+                                const sign_ch: u8 = if (rip_m.disp < 0) '-' else '+';
+                                try w.print(" {c} 0x{x}", .{ sign_ch, @abs(rip_m.disp) });
+                            }
+                            try w.writeByte(']');
+                        },
+                        .sib => |sib_m| {
+                            if (sib_m.ptr_size != .none) {
+                                try w.print("{f} ", .{sib_m.ptr_size});
+                            }
+                            if (mem_op.isSegmentRegister()) {
+                                const neg_prefix: []u8 = if (sib_m.disp < 0) "-" else "";
+                                return w.print("{s}:{s}0x{x}", .{
+                                    @tagName(sib_m.base.reg),
+                                    neg_prefix,
+                                    @abs(sib_m.disp),
+                                });
+                            }
+                            try w.writeByte('[');
+                            var any = true;
+                            switch (sib_m.base) {
+                                .none => any = false,
+                                .reg => |reg| try w.print("{s}", .{@tagName(reg)}),
+                                .frame => |frame_index| try w.print("{f}", .{frame_index}),
+                                .table => try w.writeAll("Table"),
+                                .rip => try w.writeAll("rip"),
+                                .rip_inst => |inst_index| try w.print("RipInst({d})", .{inst_index}),
+                                .nav => |nav| try w.print("Nav({d})", .{nav}),
+                                .uav => |uav| try w.print("Uav({d})", .{uav}),
+                                .lazy_sym => |ls| try w.print("LazySym({s}, {d})", .{ @tagName(ls.kind), ls.ty }),
+                                .extern_func => |ef| try w.print("ExternFunc({d})", .{ef}),
+                                .sym => |sym| try w.print("Sym({d})", .{sym}),
+                            }
+                            if (mem_op.scaleIndex()) |si| {
+                                if (any) try w.writeAll(" + ");
+                                try w.print("{s} * {d}", .{ @tagName(si.index), si.scale });
+                                any = true;
+                            }
+                            if (sib_m.disp != 0 or !any) {
+                                if (any) {
+                                    const sign_ch: u8 = if (sib_m.disp < 0) '-' else '+';
+                                    try w.print(" {c} ", .{sign_ch});
+                                } else if (sib_m.disp < 0) {
+                                    try w.writeByte('-');
+                                }
+                                try w.print("0x{x}", .{@abs(sib_m.disp)});
+                            }
+                            try w.writeByte(']');
+                        },
+                        .moffs => |moffs_m| try w.print("{s}:0x{x}", .{
+                            @tagName(moffs_m.seg),
+                            moffs_m.offset,
+                        }),
+                    },
+                    .imm => |imm| if (enc_op.isSigned()) {
+                        const imms = imm.asSigned(enc_op.immBitSize());
+                        if (imms < 0) try w.writeByte('-');
+                        try w.print("0x{x}", .{@abs(imms)});
+                    } else try w.print("0x{x}", .{imm.asUnsigned(enc_op.immBitSize())}),
+                    .bytes_ref => unreachable,
+                }
+            }
+        };
+
+        pub fn fmt(op: Operand, enc_op: Encoding.Op) Formatter {
+            return .{ .op = op, .enc_op = enc_op };
+        }
+    };
+
+    pub fn new(
+        prefix: Prefix,
+        mnemonic: Mnemonic,
+        ops: []Operand,
+    ) NewError!Instruction {
+        return newArch(prefix, mnemonic, ops, .x86_64);
+    }
+
+    pub fn newTarget(
+        prefix: Prefix,
+        mnemonic: Mnemonic,
+        ops: []Operand,
+        target: &std.Target,
+    ) NewError!Instruction {
+        return newArch(prefix, mnemonic, ops, target.cpu.arch);
+    }
+
+    pub fn newArch(
+        prefix: Prefix,
+        mnemonic: Mnemonic,
+        ops: []Operand,
+        arch: std.Target.Cpu.Arch,
+    ) NewError!Instruction {
+        assert(ops.len <= 4);
+        const encoding: Encoding = switch (prefix) {
+            .directive => .{
+                .mnemonic = mnemonic,
+                .data = .{
+                    .op_en = .z,
+                    .ops = .{
+                        if (ops.len > 0) Encoding.Op.fromOperandArch(ops[0], arch) else .none,
+                        if (ops.len > 1) Encoding.Op.fromOperandArch(ops[1], arch) else .none,
+                        if (ops.len > 2) Encoding.Op.fromOperandArch(ops[2], arch) else .none,
+                        if (ops.len > 3) Encoding.Op.fromOperandArch(ops[3], arch) else .none,
+                    },
+                    .opc_len = 0,
+                    .opc = @splat(0),
+                    .modrm_ext = 0,
+                    .mode = .none,
+                    .feature = .none,
+                },
+            },
+            else => (try Encoding.findByMnemonicArch(prefix, mnemonic, ops, arch)) orelse return error.InvalidInstruction,
+        };
+
+        var inst_ops: [4]Operand = @splat(.none);
+        for (ops, 0..) |op, i| {
+            inst_ops[i] = op;
+        }
+        return .{
+            .prefix = prefix,
+            .encoding = encoding,
+            .ops = inst_ops,
+        };
+    }
+
+    pub fn format(inst: Instruction, w: &Writer) Writer.Error!void {
+        switch (inst.prefix) {
+            .none, .directive => {},
+            else => try w.print("{s} ", .{@tagName(inst.prefix)}),
+        }
+        try w.print("{s}", .{@tagName(inst.encoding.mnemonic)});
+        for (inst.ops, inst.encoding.data.ops, 0..) |op, enc_op, i| {
+            if (op == .none) break;
+            if (i > 0) try w.writeByte(',');
+            try w.print(" {f}", .{op.fmt(enc_op)});
+        }
+    }
+
+    /// Encodes `inst` as x86_64 machine code into `writer`.
+    pub fn encode(inst: Instruction, writer: &Writer) EncodeError!void {
+        return inst.encodeWithOptions(writer, .{});
+    }
+
+    pub fn encodeWithOptions(inst: Instruction, writer: &Writer, opts: Options) EncodeError!void {
+        assert(inst.prefix != .directive);
+        const low_enc: LowEncoder = .{ .w = writer, .options = opts };
+        const enc = inst.encoding;
+        const data = enc.data;
+
+        try inst.encodeWait(low_enc);
+        if (data.mode.isVex()) {
+            try inst.encodeVexPrefix(low_enc);
+            const opc = inst.encoding.opcode();
+            try low_enc.opcode_1byte(opc[opc.len - 1]);
+        } else {
+            try inst.encodeLegacyPrefixes(low_enc);
+            try inst.encodeMandatoryPrefix(low_enc);
+            try inst.encodeRexPrefix(low_enc);
+            try inst.encodeOpcode(low_enc);
+        }
+
+        switch (data.op_en) {
+            .z, .o, .zo, .oz => {},
+            .i, .d => try encodeImm(inst.ops[0].imm, data.ops[0], low_enc),
+            .zi, .oi => try encodeImm(inst.ops[1].imm, data.ops[1], low_enc),
+            .ii => {
+                try encodeImm(inst.ops[0].imm, data.ops[0], low_enc);
+                try encodeImm(inst.ops[1].imm, data.ops[1], low_enc);
+            },
+            .fd => try low_enc.imm64(inst.ops[1].mem.moffs.offset),
+            .td => try low_enc.imm64(inst.ops[0].mem.moffs.offset),
+            else => {
+                const mem_op: Operand = switch (data.op_en) {
+                    .ia => .{ .reg = .eax },
+                    .m, .mi, .m1, .mc, .mr, .mri, .mrc, .mvr => inst.ops[0],
+                    .rm, .rmi, .rm0, .vm, .vmi, .rmv => inst.ops[1],
+                    .rvm, .rvmr, .rvmi => inst.ops[2],
+                    else => unreachable,
+                };
+                switch (mem_op) {
+                    .reg => |reg| {
+                        const rm: u3 = switch (data.op_en) {
+                            .ia, .m, .mi, .m1, .mc, .vm, .vmi => enc.modRmExt(),
+                            .mr, .mri, .mrc => inst.ops[1].reg.lowEnc(),
+                            .rm, .rmi, .rm0, .rvm, .rvmr, .rvmi, .rmv => inst.ops[0].reg.lowEnc(),
+                            .mvr => inst.ops[2].reg.lowEnc(),
+                            else => unreachable,
+                        };
+                        try low_enc.modRm_direct(rm, reg.lowEnc());
+                    },
+                    .mem => |m| {
+                        const reg_op: Operand = switch (data.op_en) {
+                            .m, .mi, .m1, .mc, .vm, .vmi => .none,
+                            .mr, .mri, .mrc => inst.ops[1],
+                            .rm, .rmi, .rm0, .rvm, .rvmr, .rvmi, .rmv => inst.ops[0],
+                            .mvr => inst.ops[2],
+                            else => unreachable,
+                        };
+                        try encodeMemory(enc, m, reg_op, low_enc);
+                    },
+                    else => unreachable,
+                }
+
+                switch (data.op_en) {
+                    .ia => try encodeImm(inst.ops[0].imm, data.ops[0], low_enc),
+                    .mi => try encodeImm(inst.ops[1].imm, data.ops[1], low_enc),
+                    .rmi, .mri, .vmi => try encodeImm(inst.ops[2].imm, data.ops[2], low_enc),
+                    .rvmr => try low_enc.imm8(@as(u8, @as(u4, @intCast(inst.ops[3].reg.enc()))) << 4),
+                    .rvmi => try encodeImm(inst.ops[3].imm, data.ops[3], low_enc),
+                    else => {},
+                }
+            },
+        }
+    }
+
+    fn encodeOpcode(inst: Instruction, low_enc: LowEncoder) Writer.Error!void {
+        const opcode = inst.encoding.opcode();
+        const first: usize = @intFromBool(inst.encoding.mandatoryPrefix() != null);
+        const final = opcode.len - 1;
+        for (opcode[first..final]) |byte| {
+            try low_enc.opcode_1byte(byte);
+        }
+        switch (inst.encoding.data.op_en) {
+            .o, .oz, .oi => try low_enc.opcode_withReg(opcode[final], inst.ops[0].reg.lowEnc()),
+            .zo => try low_enc.opcode_withReg(opcode[final], inst.ops[1].reg.lowEnc()),
+            else => try low_enc.opcode_1byte(opcode[final]),
+        }
+    }
+
+    fn encodeWait(inst: Instruction, low_enc: LowEncoder) Writer.Error!void {
+        switch (inst.encoding.data.mode) {
+            .wait => try low_enc.opcode_1byte(0x9b),
+            else => {},
+        }
+    }
+
+    fn encodeLegacyPrefixes(inst: Instruction, low_enc: LowEncoder) Writer.Error!void {
+        const data = inst.encoding.data;
+        const op_en = data.op_en;
+
+        var legacy: LegacyPrefixes = .{};
+        switch (inst.prefix) {
+            .none => {},
+            .lock => legacy.prefix_f0 = true,
+            .repne, .repnz => legacy.prefix_f2 = true,
+            .rep, .repe, .repz => legacy.prefix_f3 = true,
+            .directive => unreachable,
+        }
+
+        switch (data.mode) {
+            .short, .rex_short => legacy.prefix_66 = true,
+            else => {},
+        }
+
+        const segment_override: ?Register = switch (op_en) {
+            .z, .i, .zi, .ii, .ia, .o, .zo, .oz, .oi, .d => null,
+            .fd => inst.ops[1].mem.base().reg,
+            .td => inst.ops[0].mem.base().reg,
+            .rm, .rmi, .rm0 => if (inst.ops[1].isSegmentRegister())
+                switch (inst.ops[1]) {
+                    .reg => |reg| reg,
+                    .mem => |m| m.base().reg,
+                    else => unreachable,
+                }
+            else
+                null,
+            .m, .mi, .m1, .mc, .mr, .mri, .mrc => if (inst.ops[0].isSegmentRegister())
+                switch (inst.ops[0]) {
+                    .reg => |reg| reg,
+                    .mem => |m| m.base().reg,
+                    else => unreachable,
+                }
+            else
+                null,
+            .vm, .vmi, .rvm, .rvmr, .rvmi, .mvr, .rmv => unreachable,
+        };
+        if (segment_override) |seg| {
+            legacy = legacy.withSegmentOverride(seg);
+        }
+
+        try low_enc.legacyPrefixes(legacy);
+    }
+
+    fn encodeRexPrefix(inst: Instruction, low_enc: LowEncoder) Writer.Error!void {
+        const op_en = inst.encoding.data.op_en;
+
+        var rex: Rex = .{
+            .present = inst.encoding.data.mode.isRex(),
+            .w = inst.encoding.data.mode == .long,
+        };
+
+        switch (op_en) {
+            .z, .i, .zi, .ii, .ia, .fd, .td, .d => {},
+            .o, .oz, .oi => rex.b = inst.ops[0].reg.enc() & 0b01000 != 0,
+            .zo => rex.b = inst.ops[1].reg.enc() & 0b01000 != 0,
+            .m, .mi, .m1, .mc, .mr, .rm, .rmi, .mri, .mrc, .rm0, .rmv => {
+                const r_op: Operand = switch (op_en) {
+                    .rm, .rmi, .rm0, .rmv => inst.ops[0],
+                    .mr, .mri, .mrc => inst.ops[1],
+                    else => .none,
+                };
+                const r_ext = r_op.baseExtEnc();
+                rex.r = r_ext & 0b01 != 0;
+                assert(r_ext & 0b10 == 0);
+
+                const b_x_op: Operand = switch (op_en) {
+                    .rm, .rmi, .rm0, .rmv => inst.ops[1],
+                    .m, .mi, .m1, .mc, .mr, .mri, .mrc => inst.ops[0],
+                    else => unreachable,
+                };
+                const b_ext = b_x_op.baseExtEnc();
+                rex.b = b_ext & 0b01 != 0;
+                assert(b_ext & 0b10 == 0);
+                const x_ext = b_x_op.indexExtEnc();
+                rex.x = x_ext & 0b01 != 0;
+                assert(x_ext & 0b10 == 0);
+            },
+            .vm, .vmi, .rvm, .rvmr, .rvmi, .mvr => unreachable,
+        }
+
+        try low_enc.rex(rex);
+    }
+
+    fn encodeVexPrefix(inst: Instruction, low_enc: LowEncoder) Writer.Error!void {
+        const op_en = inst.encoding.data.op_en;
+        const opc = inst.encoding.opcode();
+        const mand_pre = inst.encoding.mandatoryPrefix();
+
+        var vex: Vex = .{
+            .w = inst.encoding.data.mode.isLong(),
+            .l = inst.encoding.data.mode.isVecLong(),
+        };
+
+        switch (op_en) {
+            .z, .i, .zi, .ii, .ia, .fd, .td, .d, .o, .oz, .oi, .zo => unreachable,
+            .m, .mi, .m1, .mc, .mr, .rm, .rmi, .mri, .mrc, .rm0, .vm, .vmi, .rvm, .rvmr, .rvmi, .mvr, .rmv => {
+                const r_op: Operand = switch (op_en) {
+                    .rm, .rmi, .rm0, .rvm, .rvmr, .rvmi, .rmv => inst.ops[0],
+                    .mr, .mri, .mrc => inst.ops[1],
+                    .mvr => inst.ops[2],
+                    .m, .mi, .m1, .mc, .vm, .vmi => .none,
+                    else => unreachable,
+                };
+                const r_ext = r_op.baseExtEnc();
+                vex.r = r_ext & 0b01 != 0;
+                assert(r_ext & 0b10 == 0);
+
+                const b_x_op: Operand = switch (op_en) {
+                    .rm, .rmi, .rm0, .vm, .vmi, .rmv => inst.ops[1],
+                    .m, .mi, .m1, .mc, .mr, .mri, .mrc, .mvr => inst.ops[0],
+                    .rvm, .rvmr, .rvmi => inst.ops[2],
+                    else => unreachable,
+                };
+                const b_ext = b_x_op.baseExtEnc();
+                vex.b = b_ext & 0b01 != 0;
+                assert(b_ext & 0b10 == 0);
+                const x_ext = b_x_op.indexExtEnc();
+                vex.x = x_ext & 0b01 != 0;
+                assert(x_ext & 0b10 == 0);
+            },
+        }
+
+        vex.p = if (mand_pre) |mand| switch (mand) {
+            0x66 => .@"66",
+            0xf2 => .f2,
+            0xf3 => .f3,
+            else => unreachable,
+        } else .none;
+
+        const leading: usize = if (mand_pre != null) 1 else 0;
+        assert(opc[leading] == 0x0f);
+        vex.m = switch (opc[leading + 1]) {
+            0x38 => .@"0f38",
+            0x3a => .@"0f3a",
+            else => .@"0f",
+        };
+
+        switch (op_en) {
+            .vm, .vmi => vex.v = inst.ops[0].reg,
+            .rvm, .rvmr, .rvmi => vex.v = inst.ops[1].reg,
+            .rmv => vex.v = inst.ops[2].reg,
+            else => {},
+        }
+
+        try low_enc.vex(vex);
+    }
+
+    fn encodeMandatoryPrefix(inst: Instruction, low_enc: LowEncoder) Writer.Error!void {
+        const p = inst.encoding.mandatoryPrefix() orelse return;
+        try low_enc.opcode_1byte(p);
+    }
+
+    fn encodeMemory(
+        encoding: Encoding,
+        mem_op: Memory,
+        operand: Operand,
+        low_enc: LowEncoder,
+    ) EncodeError!void {
+        const operand_enc: u3 = switch (operand) {
+            .reg => |reg| reg.lowEnc(),
+            .none => encoding.modRmExt(),
+            else => unreachable,
+        };
+
+        switch (mem_op) {
+            .moffs => unreachable,
+            .sib => |sib_m| switch (sib_m.base) {
+                .none, .table => {
+                    try low_enc.modRm_SIBDisp0(operand_enc);
+                    if (mem_op.scaleIndex()) |si| {
+                        const scale = math.log2_int(u4, si.scale);
+                        try low_enc.sib_scaleIndexDisp32(scale, si.index.lowEnc());
+                    } else {
+                        try low_enc.sib_disp32();
+                    }
+                    try low_enc.disp32(sib_m.disp);
+                },
+                .reg => |base_reg| switch (base_reg.class()) {
+                    .segment => {
+                        try low_enc.modRm_SIBDisp0(operand_enc);
+                        if (mem_op.scaleIndex()) |si| {
+                            const scale = math.log2_int(u4, si.scale);
+                            try low_enc.sib_scaleIndexDisp32(scale, si.index.lowEnc());
+                        } else {
+                            try low_enc.sib_disp32();
+                        }
+                        try low_enc.disp32(sib_m.disp);
+                    },
+                    .general_purpose => {
+                        const dst = base_reg.lowEnc();
+                        const src = operand_enc;
+                        if (dst == 4 or mem_op.scaleIndex() != null) {
+                            if (sib_m.disp == 0 and dst != 5) {
+                                try low_enc.modRm_SIBDisp0(src);
+                                if (mem_op.scaleIndex()) |si| {
+                                    const scale = math.log2_int(u4, si.scale);
+                                    try low_enc.sib_scaleIndexBase(scale, si.index.lowEnc(), dst);
+                                } else {
+                                    try low_enc.sib_base(dst);
+                                }
+                            } else if (math.cast(i8, sib_m.disp)) |d8| {
+                                try low_enc.modRm_SIBDisp8(src);
+                                if (mem_op.scaleIndex()) |si| {
+                                    const scale = math.log2_int(u4, si.scale);
+                                    try low_enc.sib_scaleIndexBaseDisp8(scale, si.index.lowEnc(), dst);
+                                } else {
+                                    try low_enc.sib_baseDisp8(dst);
+                                }
+                                try low_enc.disp8(d8);
+                            } else {
+                                try low_enc.modRm_SIBDisp32(src);
+                                if (mem_op.scaleIndex()) |si| {
+                                    const scale = math.log2_int(u4, si.scale);
+                                    try low_enc.sib_scaleIndexBaseDisp32(scale, si.index.lowEnc(), dst);
+                                } else {
+                                    try low_enc.sib_baseDisp32(dst);
+                                }
+                                try low_enc.disp32(sib_m.disp);
+                            }
+                        } else {
+                            if (sib_m.disp == 0 and dst != 5) {
+                                try low_enc.modRm_indirectDisp0(src, dst);
+                            } else if (math.cast(i8, sib_m.disp)) |d8| {
+                                try low_enc.modRm_indirectDisp8(src, dst);
+                                try low_enc.disp8(d8);
+                            } else {
+                                try low_enc.modRm_indirectDisp32(src, dst);
+                                try low_enc.disp32(sib_m.disp);
+                            }
+                        }
+                    },
+                    else => unreachable,
+                },
+                .frame => if (low_enc.options.allow_frame_locs) {
+                    try low_enc.modRm_indirectDisp32(operand_enc, 0);
+                    try low_enc.disp32(0);
+                } else return error.CannotEncode,
+                .nav, .uav, .lazy_sym, .extern_func, .sym => if (low_enc.options.allow_symbols) {
+                    try low_enc.modRm_indirectDisp32(operand_enc, 0);
+                    try low_enc.disp32(0);
+                } else return error.CannotEncode,
+                .rip, .rip_inst => {
+                    try low_enc.modRm_RIPDisp32(operand_enc);
+                    try low_enc.disp32(sib_m.disp);
+                },
+            },
+            .rip => |rip_m| {
+                try low_enc.modRm_RIPDisp32(operand_enc);
+                try low_enc.disp32(rip_m.disp);
+            },
+        }
+    }
+
+    fn encodeImm(imm: Immediate, enc_op: Encoding.Op, low_enc: LowEncoder) Writer.Error!void {
+        const bit_size = enc_op.immBitSize();
+        const raw_val = imm.asUnsigned(bit_size);
+        switch (bit_size) {
+            8 => try low_enc.imm8(@intCast(raw_val)),
+            16 => try low_enc.imm16(@intCast(raw_val)),
+            32 => try low_enc.imm32(@intCast(raw_val)),
+            64 => try low_enc.imm64(raw_val),
+            else => unreachable,
+        }
+    }
+};
+
+pub const LegacyPrefixes = packed struct(u16) {
+    /// LOCK (`0xF0`)
+    prefix_f0: bool = false,
+    /// REPNZ / REPNE / Scalar Double-precision (`0xF2`)
+    prefix_f2: bool = false,
+    /// REPZ / REPE / REP / Scalar Single-precision (`0xF3`)
+    prefix_f3: bool = false,
+
+    /// CS segment override (`0x2E`)
+    prefix_2e: bool = false,
+    /// SS segment override (`0x36`)
+    prefix_36: bool = false,
+    /// ES segment override (`0x26`)
+    prefix_26: bool = false,
+    /// FS segment override (`0x64`)
+    prefix_64: bool = false,
+    /// GS segment override (`0x65`)
+    prefix_65: bool = false,
+
+    /// Branch taken hint (`0x3E`)
+    prefix_3e: bool = false,
+    /// Address size override (`0x67`)
+    prefix_67: bool = false,
+    /// Operand size override (`0x66`)
+    prefix_66: bool = false,
+
+    padding: u5 = 0,
+
+    pub fn withSegmentOverride(self: LegacyPrefixes, reg: Register) LegacyPrefixes {
+        assert(reg.isClass(.segment));
+        var res = self;
+        switch (reg) {
+            .cs => res.prefix_2e = true,
+            .ss => res.prefix_36 = true,
+            .es => res.prefix_26 = true,
+            .fs => res.prefix_64 = true,
+            .gs => res.prefix_65 = true,
+            .ds => {},
+            else => unreachable,
+        }
+        return res;
+    }
+
+    pub fn with16BitOverride(self: LegacyPrefixes) LegacyPrefixes {
+        var res = self;
+        res.prefix_66 = true;
+        return res;
+    }
+
+    pub fn hasSegmentOverride(self: LegacyPrefixes) bool {
+        return self.prefix_2e or self.prefix_36 or self.prefix_26 or self.prefix_64 or self.prefix_65;
+    }
+};
+
+pub const Options = struct {
+    allow_frame_locs: bool = false,
+    allow_symbols: bool = false,
+};
+
+pub const LowEncoder = struct {
+    w: &Writer,
+    options: Options = .{},
+
+    pub fn legacyPrefixes(self: LowEncoder, prefixes: LegacyPrefixes) Writer.Error!void {
+        const raw_bits: u16 = @bitCast(prefixes);
+        if (raw_bits == 0) return;
+
+        if (prefixes.prefix_f0) try self.w.writeByte(0xf0);
+        if (prefixes.prefix_f2) try self.w.writeByte(0xf2);
+        if (prefixes.prefix_f3) try self.w.writeByte(0xf3);
+
+        if (prefixes.prefix_2e) try self.w.writeByte(0x2e);
+        if (prefixes.prefix_36) try self.w.writeByte(0x36);
+        if (prefixes.prefix_26) try self.w.writeByte(0x26);
+        if (prefixes.prefix_64) try self.w.writeByte(0x64);
+        if (prefixes.prefix_65) try self.w.writeByte(0x65);
+        if (prefixes.prefix_3e) try self.w.writeByte(0x3e);
+        if (prefixes.prefix_66) try self.w.writeByte(0x66);
+        if (prefixes.prefix_67) try self.w.writeByte(0x67);
+    }
+
+    pub fn prefix16BitMode(self: LowEncoder) Writer.Error!void {
+        try self.w.writeByte(0x66);
+    }
+
+    pub fn rex(self: LowEncoder, fields: Rex) Writer.Error!void {
+        if (!fields.present and !fields.isSet()) return;
+
+        var byte: u8 = 0b0100_0000;
+        if (fields.w) byte |= 0b1000;
+        if (fields.r) byte |= 0b0100;
+        if (fields.x) byte |= 0b0010;
+        if (fields.b) byte |= 0b0001;
+        try self.w.writeByte(byte);
+    }
+
+    pub fn vex(self: LowEncoder, fields: Vex) Writer.Error!void {
+        const r_inv: u8 = if (fields.r) 0 else 1;
+        const x_inv: u8 = if (fields.x) 0 else 1;
+        const b_inv: u8 = if (fields.b) 0 else 1;
+        const v_low: u4 = @intCast(fields.v.enc());
+        const v_inv: u8 = @as(u4, ~v_low);
+        const w_bit: u8 = @intFromBool(fields.w);
+        const l_bit: u8 = @intFromBool(fields.l);
+        const p_bits: u8 = @backingInt(fields.p);
+
+        if (fields.is3Byte()) {
+            try self.w.writeByte(0b1100_0100);
+            try self.w.writeByte((r_inv << 7) | (x_inv << 6) | (b_inv << 5) | @as(u8, @backingInt(fields.m)));
+            try self.w.writeByte((w_bit << 7) | (v_inv << 3) | (l_bit << 2) | p_bits);
+        } else {
+            try self.w.writeByte(0b1100_0101);
+            try self.w.writeByte((r_inv << 7) | (v_inv << 3) | (l_bit << 2) | p_bits);
+        }
+    }
+
+    pub fn opcode_1byte(self: LowEncoder, opcode: u8) Writer.Error!void {
+        try self.w.writeByte(opcode);
+    }
+
+    pub fn opcode_2byte(self: LowEncoder, prefix: u8, opcode: u8) Writer.Error!void {
+        try self.w.writeAll(&[_]u8{ prefix, opcode });
+    }
+
+    pub fn opcode_3byte(self: LowEncoder, prefix_1: u8, prefix_2: u8, opcode: u8) Writer.Error!void {
+        try self.w.writeAll(&[_]u8{ prefix_1, prefix_2, opcode });
+    }
+
+    pub fn opcode_withReg(self: LowEncoder, opcode: u8, reg: u3) Writer.Error!void {
+        assert(opcode & 0b111 == 0);
+        try self.w.writeByte(opcode | reg);
+    }
+
+    pub fn modRm(self: LowEncoder, mod: u2, reg_or_opx: u3, rm: u3) Writer.Error!void {
+        try self.w.writeByte((@as(u8, mod) << 6) | (@as(u8, reg_or_opx) << 3) | rm);
+    }
+
+    pub fn modRm_direct(self: LowEncoder, reg_or_opx: u3, rm: u3) Writer.Error!void {
+        try self.modRm(0b11, reg_or_opx, rm);
+    }
+
+    pub fn modRm_indirectDisp0(self: LowEncoder, reg_or_opx: u3, rm: u3) Writer.Error!void {
+        assert(rm != 4 and rm != 5);
+        try self.modRm(0b00, reg_or_opx, rm);
+    }
+
+    pub fn modRm_SIBDisp0(self: LowEncoder, reg_or_opx: u3) Writer.Error!void {
+        try self.modRm(0b00, reg_or_opx, 0b100);
+    }
+
+    pub fn modRm_RIPDisp32(self: LowEncoder, reg_or_opx: u3) Writer.Error!void {
+        try self.modRm(0b00, reg_or_opx, 0b101);
+    }
+
+    pub fn modRm_indirectDisp8(self: LowEncoder, reg_or_opx: u3, rm: u3) Writer.Error!void {
+        assert(rm != 4);
+        try self.modRm(0b01, reg_or_opx, rm);
+    }
+
+    pub fn modRm_SIBDisp8(self: LowEncoder, reg_or_opx: u3) Writer.Error!void {
+        try self.modRm(0b01, reg_or_opx, 0b100);
+    }
+
+    pub fn modRm_indirectDisp32(self: LowEncoder, reg_or_opx: u3, rm: u3) Writer.Error!void {
+        assert(rm != 4);
+        try self.modRm(0b10, reg_or_opx, rm);
+    }
+
+    pub fn modRm_SIBDisp32(self: LowEncoder, reg_or_opx: u3) Writer.Error!void {
+        try self.modRm(0b10, reg_or_opx, 0b100);
+    }
+
+    pub fn sib(self: LowEncoder, scale: u2, index: u3, base: u3) Writer.Error!void {
+        try self.w.writeByte((@as(u8, scale) << 6) | (@as(u8, index) << 3) | base);
+    }
+
+    pub fn sib_scaleIndexBase(self: LowEncoder, scale: u2, index: u3, base: u3) Writer.Error!void {
+        assert(base != 5);
+        try self.sib(scale, index, base);
+    }
+
+    pub fn sib_scaleIndexDisp32(self: LowEncoder, scale: u2, index: u3) Writer.Error!void {
+        try self.sib(scale, index, 5);
+    }
+
+    pub fn sib_base(self: LowEncoder, base: u3) Writer.Error!void {
+        assert(base != 5);
+        try self.sib(0, 4, base);
+    }
+
+    pub fn sib_disp32(self: LowEncoder) Writer.Error!void {
+        try self.sib(0, 4, 5);
+    }
+
+    pub fn sib_scaleIndexBaseDisp8(self: LowEncoder, scale: u2, index: u3, base: u3) Writer.Error!void {
+        try self.sib(scale, index, base);
+    }
+
+    pub fn sib_baseDisp8(self: LowEncoder, base: u3) Writer.Error!void {
+        try self.sib(0, 4, base);
+    }
+
+    pub fn sib_scaleIndexBaseDisp32(self: LowEncoder, scale: u2, index: u3, base: u3) Writer.Error!void {
+        try self.sib(scale, index, base);
+    }
+
+    pub fn sib_baseDisp32(self: LowEncoder, base: u3) Writer.Error!void {
+        try self.sib(0, 4, base);
+    }
+
+    pub fn disp8(self: LowEncoder, d: i8) Writer.Error!void {
+        try self.w.writeByte(@bitCast(d));
+    }
+
+    pub fn disp32(self: LowEncoder, d: i32) Writer.Error!void {
+        try self.w.writeInt(i32, d, .little);
+    }
+
+    pub fn imm8(self: LowEncoder, imm: u8) Writer.Error!void {
+        try self.w.writeByte(imm);
+    }
+
+    pub fn imm16(self: LowEncoder, imm: u16) Writer.Error!void {
+        try self.w.writeInt(u16, imm, .little);
+    }
+
+    pub fn imm32(self: LowEncoder, imm: u32) Writer.Error!void {
+        try self.w.writeInt(u32, imm, .little);
+    }
+
+    pub fn imm64(self: LowEncoder, imm: u64) Writer.Error!void {
+        try self.w.writeInt(u64, imm, .little);
+    }
+};
+
+pub const Rex = struct {
+    w: bool = false,
+    r: bool = false,
+    x: bool = false,
+    b: bool = false,
+    present: bool = false,
+
+    pub fn isSet(rex: Rex) bool {
+        return rex.w or rex.r or rex.x or rex.b;
+    }
+};
+
+pub const Vex = struct {
+    w: bool = false,
+    r: bool = false,
+    x: bool = false,
+    b: bool = false,
+    l: bool = false,
+    p: PrefixBits = .none,
+    m: MapBits = .@"0f",
+    v: Register = .ymm0,
+
+    pub const PrefixBits = enum(u2) {
+        none = 0b00,
+        @"66" = 0b01,
+        f3 = 0b10,
+        f2 = 0b11,
+    };
+
+    pub const MapBits = enum(u5) {
+        @"0f" = 0b0_0001,
+        @"0f38" = 0b0_0010,
+        @"0f3a" = 0b0_0011,
+        _,
+    };
+
+    pub fn is3Byte(vex: Vex) bool {
+        return vex.w or vex.x or vex.b or vex.m != .@"0f";
+    }
+};
+
+// ---- Unit Tests -------------------------------------------------------------
+
+fn encodeToBuf(
+    prefix: Instruction.Prefix,
+    mnemonic: Instruction.Mnemonic,
+    ops: []Instruction.Operand,
+) !([16]u8, usize) {
+    const inst = try Instruction.new(prefix, mnemonic, ops);
+    const fx = Writer.Fixed(16).init();
+    const w = fx.writer();
+    try inst.encode(&w);
+    var out: [16]u8 = @splat(0);
+    const written = fx.buffered();
+    for (written, 0..) |b, i| {
+        out[i] = b;
+    }
+    return .{ out, written.len };
+}
+
+fn expectEncodedBytes(
+    expected: []u8,
+    mnemonic: Instruction.Mnemonic,
+    ops: []Instruction.Operand,
+) !void {
+    const buf, const len = try encodeToBuf(.none, mnemonic, ops);
+    try testing.expectEqualSlices(u8, expected, buf[0..len]);
+}
+
+test "Instruction.encode byte-exact System V x86_64 GP sequences" {
+    const Operand = Instruction.Operand;
+    const Mem = Instruction.Memory;
+    const Imm = Instruction.Immediate;
+
+    // Zero-operand instructions
+    try expectEncodedBytes(&[_]u8{0x90}, .nop, &[_]Operand{});
+    try expectEncodedBytes(&[_]u8{0xcc}, .int3, &[_]Operand{});
+    try expectEncodedBytes(&[_]u8{0xc3}, .ret, &[_]Operand{});
+    try expectEncodedBytes(&[_]u8{ 0x0f, 0x05 }, .syscall, &[_]Operand{});
+    try expectEncodedBytes(&[_]u8{ 0x0f, 0x0b }, .ud2, &[_]Operand{});
+    try expectEncodedBytes(&[_]u8{0x99}, .cdq, &[_]Operand{});
+    try expectEncodedBytes(&[_]u8{ 0x48, 0x99 }, .cqo, &[_]Operand{});
+
+    // Stack push/pop (64-bit default operand size + REX.B for r12..r15 + imm8/imm32)
+    try expectEncodedBytes(&[_]u8{0x55}, .push, &[_]Operand{.{ .reg = .rbp }});
+    try expectEncodedBytes(&[_]u8{ 0x41, 0x54 }, .push, &[_]Operand{.{ .reg = .r12 }});
+    try expectEncodedBytes(&[_]u8{ 0x6a, 0x10 }, .push, &[_]Operand{.{ .imm = Imm.u(0x10) }});
+    try expectEncodedBytes(&[_]u8{ 0x66, 0x68, 0x00, 0x10 }, .push, &[_]Operand{.{ .imm = Imm.u(0x1000) }});
+    try expectEncodedBytes(&[_]u8{ 0x68, 0x00, 0x00, 0x01, 0x00 }, .push, &[_]Operand{.{ .imm = Imm.u(0x10000) }});
+    try expectEncodedBytes(&[_]u8{0x5d}, .pop, &[_]Operand{.{ .reg = .rbp }});
+    try expectEncodedBytes(&[_]u8{ 0x41, 0x5f }, .pop, &[_]Operand{.{ .reg = .r15 }});
+
+    // REX.W moves, 64-bit movabs imm64, movzx, movsx, movsxd, lea
+    try expectEncodedBytes(&[_]u8{ 0x48, 0x89, 0xd8 }, .mov, &[_]Operand{ .{ .reg = .rax }, .{ .reg = .rbx } });
+    try expectEncodedBytes(&[_]u8{ 0x48, 0xc7, 0xc3, 0x04, 0x00, 0x00, 0x00 }, .mov, &[_]Operand{ .{ .reg = .rbx }, .{ .imm = Imm.u(4) } });
+    try expectEncodedBytes(
+        &[_]u8{ 0x48, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80 },
+        .mov,
+        &[_]Operand{ .{ .reg = .rbx }, .{ .imm = Imm.u(0x8000000000000000) } },
+    );
+    try expectEncodedBytes(&[_]u8{ 0x4c, 0x0f, 0xb6, 0xe0 }, .movzx, &[_]Operand{ .{ .reg = .r12 }, .{ .reg = .al } });
+    try expectEncodedBytes(&[_]u8{ 0x48, 0x0f, 0xbe, 0xc3 }, .movsx, &[_]Operand{ .{ .reg = .rax }, .{ .reg = .bl } });
+    try expectEncodedBytes(&[_]u8{ 0x48, 0x63, 0xc7 }, .movsxd, &[_]Operand{ .{ .reg = .rax }, .{ .reg = .edi } });
+
+    // Addressing modes: [rbp], [rbp - 16], [rbp + r12 * 2 - 16], [rip - 16], disp32, bare REX sil
+    try expectEncodedBytes(
+        &[_]u8{ 0x48, 0x89, 0x45, 0x00 },
+        .mov,
+        &[_]Operand{ .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rbp } }) }, .{ .reg = .rax } },
+    );
+    try expectEncodedBytes(
+        &[_]u8{ 0x48, 0x89, 0x45, 0xf0 },
+        .mov,
+        &[_]Operand{ .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rbp }, .disp = -16 }) }, .{ .reg = .rax } },
+    );
+    try expectEncodedBytes(
+        &[_]u8{ 0x66, 0x46, 0x89, 0x5c, 0x65, 0xf0 },
+        .mov,
+        &[_]Operand{
+            .{ .mem = Mem.initSib(.word, .{
+                .base = .{ .reg = .rbp },
+                .scale_index = .{ .scale = 2, .index = .r12 },
+                .disp = -16,
+            }) },
+            .{ .reg = .r11w },
+        },
+    );
+    try expectEncodedBytes(
+        &[_]u8{ 0x44, 0x89, 0x25, 0xf0, 0xff, 0xff, 0xff },
+        .mov,
+        &[_]Operand{ .{ .mem = Mem.initRip(.dword, -16) }, .{ .reg = .r12d } },
+    );
+    try expectEncodedBytes(
+        &[_]u8{ 0x48, 0x8d, 0x85, 0x00, 0x02, 0x00, 0x00 },
+        .lea,
+        &[_]Operand{ .{ .reg = .rax }, .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rbp }, .disp = 0x200 }) } },
+    );
+    try expectEncodedBytes(
+        &[_]u8{ 0x40, 0x8a, 0x34, 0x08 },
+        .mov,
+        &[_]Operand{
+            .{ .reg = .sil },
+            .{ .mem = Mem.initSib(.byte, .{
+                .base = .{ .reg = .rax },
+                .scale_index = .{ .scale = 1, .index = .rcx },
+            }) },
+        },
+    );
+
+    // ALU, shifts, mul/div/idiv, not/neg, cmp/test, setcc/cmovcc/jmp/jcc/call
+    try expectEncodedBytes(&[_]u8{ 0x48, 0x83, 0xc4, 0xff }, .add, &[_]Operand{ .{ .reg = .rsp }, .{ .imm = Imm.s(-1) } });
+    try expectEncodedBytes(&[_]u8{ 0x48, 0x81, 0xc4, 0xff, 0x00, 0x00, 0x00 }, .add, &[_]Operand{ .{ .reg = .rsp }, .{ .imm = Imm.u(0xff) } });
+    try expectEncodedBytes(&[_]u8{ 0x48, 0x83, 0xec, 0x20 }, .sub, &[_]Operand{ .{ .reg = .rsp }, .{ .imm = Imm.u(0x20) } });
+    try expectEncodedBytes(
+        &[_]u8{ 0x4c, 0x6b, 0x65, 0xf0, 0x06 },
+        .imul,
+        &[_]Operand{
+            .{ .reg = .r12 },
+            .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rbp }, .disp = -16 }) },
+            .{ .imm = Imm.u(6) },
+        },
+    );
+    try expectEncodedBytes(&[_]u8{ 0x49, 0xf7, 0xf4 }, .div, &[_]Operand{.{ .reg = .r12 }});
+    try expectEncodedBytes(
+        &[_]u8{ 0xf6, 0x7d, 0xf0 },
+        .idiv,
+        &[_]Operand{.{ .mem = Mem.initSib(.byte, .{ .base = .{ .reg = .rbp }, .disp = -16 }) }},
+    );
+    try expectEncodedBytes(&[_]u8{ 0x48, 0x21, 0xf7 }, .@"and", &[_]Operand{ .{ .reg = .rdi }, .{ .reg = .rsi } });
+    try expectEncodedBytes(&[_]u8{ 0x48, 0x09, 0xf7 }, .@"or", &[_]Operand{ .{ .reg = .rdi }, .{ .reg = .rsi } });
+    try expectEncodedBytes(&[_]u8{ 0x31, 0xc0 }, .xor, &[_]Operand{ .{ .reg = .eax }, .{ .reg = .eax } });
+    try expectEncodedBytes(&[_]u8{ 0x48, 0xf7, 0xd0 }, .not, &[_]Operand{.{ .reg = .rax }});
+    try expectEncodedBytes(&[_]u8{ 0x48, 0xf7, 0xd8 }, .neg, &[_]Operand{.{ .reg = .rax }});
+    try expectEncodedBytes(&[_]u8{ 0x48, 0xd1, 0xe0 }, .shl, &[_]Operand{ .{ .reg = .rax }, .{ .imm = Imm.u(1) } });
+    try expectEncodedBytes(&[_]u8{ 0x48, 0xc1, 0xe0, 0x3f }, .shl, &[_]Operand{ .{ .reg = .rax }, .{ .imm = Imm.u(63) } });
+    try expectEncodedBytes(&[_]u8{ 0x48, 0xc1, 0xe8, 0x3f }, .shr, &[_]Operand{ .{ .reg = .rax }, .{ .imm = Imm.u(63) } });
+    try expectEncodedBytes(&[_]u8{ 0x48, 0xc1, 0xf8, 0x3f }, .sar, &[_]Operand{ .{ .reg = .rax }, .{ .imm = Imm.u(63) } });
+    try expectEncodedBytes(&[_]u8{ 0x49, 0xd3, 0xe4 }, .shl, &[_]Operand{ .{ .reg = .r12 }, .{ .reg = .cl } });
+    try expectEncodedBytes(&[_]u8{ 0x48, 0x39, 0xf7 }, .cmp, &[_]Operand{ .{ .reg = .rdi }, .{ .reg = .rsi } });
+    try expectEncodedBytes(&[_]u8{ 0xf6, 0xc3, 0x01 }, .@"test", &[_]Operand{ .{ .reg = .bl }, .{ .imm = Imm.u(1) } });
+    try expectEncodedBytes(&[_]u8{ 0x0f, 0x94, 0xc0 }, .sete, &[_]Operand{.{ .reg = .al }});
+    try expectEncodedBytes(&[_]u8{ 0x48, 0x0f, 0x45, 0xc3 }, .cmovne, &[_]Operand{ .{ .reg = .rax }, .{ .reg = .rbx } });
+    try expectEncodedBytes(&[_]u8{ 0xe9, 0x00, 0x00, 0x00, 0x00 }, .jmp, &[_]Operand{.{ .imm = Imm.s(0) }});
+    try expectEncodedBytes(&[_]u8{ 0x0f, 0x84, 0x20, 0x00, 0x00, 0x00 }, .je, &[_]Operand{.{ .imm = Imm.s(0x20) }});
+    try expectEncodedBytes(&[_]u8{ 0xe8, 0xfc, 0xff, 0xff, 0xff }, .call, &[_]Operand{.{ .imm = Imm.s(-4) }});
+    try expectEncodedBytes(&[_]u8{ 0xff, 0xd0 }, .call, &[_]Operand{.{ .reg = .rax }});
+}
+
+test "Instruction.encode SSE and SSE2 scalar/vector floating-point sequences" {
+    const Operand = Instruction.Operand;
+    const Mem = Instruction.Memory;
+
+    try expectEncodedBytes(
+        &[_]u8{ 0xf3, 0x0f, 0x10, 0x45, 0x00 },
+        .movss,
+        &[_]Operand{ .{ .reg = .xmm0 }, .{ .mem = Mem.initSib(.dword, .{ .base = .{ .reg = .rbp } }) } },
+    );
+    try expectEncodedBytes(
+        &[_]u8{ 0xf3, 0x45, 0x0f, 0x10, 0xf9 },
+        .movss,
+        &[_]Operand{ .{ .reg = .xmm15 }, .{ .reg = .xmm9 } },
+    );
+    try expectEncodedBytes(
+        &[_]u8{ 0xf2, 0x44, 0x0f, 0x10, 0x45, 0xf0 },
+        .movsd,
+        &[_]Operand{ .{ .reg = .xmm8 }, .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rbp }, .disp = -16 }) } },
+    );
+    try expectEncodedBytes(
+        &[_]u8{ 0xf2, 0x0f, 0x11, 0x45, 0xf8 },
+        .movsd,
+        &[_]Operand{ .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rbp }, .disp = -8 }) }, .{ .reg = .xmm0 } },
+    );
+    try expectEncodedBytes(&[_]u8{ 0xf2, 0x0f, 0x58, 0xc1 }, .addsd, &[_]Operand{ .{ .reg = .xmm0 }, .{ .reg = .xmm1 } });
+    try expectEncodedBytes(&[_]u8{ 0xf2, 0x0f, 0x5c, 0xc1 }, .subsd, &[_]Operand{ .{ .reg = .xmm0 }, .{ .reg = .xmm1 } });
+    try expectEncodedBytes(&[_]u8{ 0xf2, 0x0f, 0x59, 0xc1 }, .mulsd, &[_]Operand{ .{ .reg = .xmm0 }, .{ .reg = .xmm1 } });
+    try expectEncodedBytes(&[_]u8{ 0xf2, 0x0f, 0x5e, 0xc1 }, .divsd, &[_]Operand{ .{ .reg = .xmm0 }, .{ .reg = .xmm1 } });
+    try expectEncodedBytes(
+        &[_]u8{ 0x66, 0x0f, 0x2e, 0x45, 0xf0 },
+        .ucomisd,
+        &[_]Operand{ .{ .reg = .xmm0 }, .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rbp }, .disp = -16 }) } },
+    );
+    try expectEncodedBytes(&[_]u8{ 0xf2, 0x48, 0x0f, 0x2a, 0xc7 }, .cvtsi2sd, &[_]Operand{ .{ .reg = .xmm0 }, .{ .reg = .rdi } });
+    try expectEncodedBytes(&[_]u8{ 0xf2, 0x48, 0x0f, 0x2c, 0xc0 }, .cvttsd2si, &[_]Operand{ .{ .reg = .rax }, .{ .reg = .xmm0 } });
+    try expectEncodedBytes(&[_]u8{ 0x0f, 0x57, 0xc0 }, .xorps, &[_]Operand{ .{ .reg = .xmm0 }, .{ .reg = .xmm0 } });
+}

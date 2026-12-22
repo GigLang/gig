@@ -1,0 +1,745 @@
+//! Generic value-threaded register allocator (`src/register_manager.gig`).
+//!
+//! Pure-Gig port of `src/register_manager.zig` with zero `*Self` mutation,
+//! zero `@fieldParentPtr` parent callbacks, zero `undefined`, and zero `unsafe`.
+//! State updates consume `Self` by value and return the updated `RegisterManager`
+//! alongside allocated registers and any evicted `Spilled` instruction victims.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const testing = std.testing;
+const StaticBitSet = std.bit_set.Static;
+
+pub const AllocationError = error{
+    OutOfRegisters,
+};
+
+fn ExtractRegisterType(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .array => |arr| arr.child,
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => ptr.child,
+            .one => switch (@typeInfo(ptr.child)) {
+                .array => |arr| arr.child,
+                else => @compileError("RegisterManager expects an array or slice of Register values"),
+            },
+            else => @compileError("RegisterManager expects an array or slice of Register values"),
+        },
+        else => @compileError("RegisterManager expects an array or slice of Register values"),
+    };
+}
+
+fn regIdValue(reg: anytype) if (@hasDecl(@TypeOf(reg), "id")) @TypeOf(reg.id()) else @typeInfo(@TypeOf(reg)).@"enum".tag_type {
+    const R = @TypeOf(reg);
+    if (comptime @hasDecl(R, "id")) {
+        return reg.id();
+    }
+    return @backingInt(reg);
+}
+
+/// Value-threaded register manager parameterized over `tracked_regs` (an array or slice
+/// of canonical `Register` values) and `InstIndex` (the IR instruction handle type).
+pub fn RegisterManager(
+    comptime tracked_regs: anytype,
+    comptime InstIndex: type,
+) type {
+    const RegisterType = ExtractRegisterType(@TypeOf(tracked_regs));
+    const tracked_registers: []RegisterType = switch (@typeInfo(@TypeOf(tracked_regs))) {
+        .array => &tracked_regs,
+        .pointer => tracked_regs,
+        else => unreachable,
+    };
+
+    assert(tracked_registers.len > 0);
+
+    return struct {
+        /// Tracks the IR instruction currently occupying each tracked register,
+        /// or `null` when the register is free or allocated as an untracked temporary.
+        registers: TrackedRegisters = @splat(null),
+        /// Bit is `1` when the corresponding tracked register is free.
+        free_registers: RegisterBitSet = .full,
+        /// Bit is `1` if the tracked register was ever allocated during this function.
+        allocated_registers: RegisterBitSet = .empty,
+        /// Bit is `1` when the tracked register is locked/frozen from allocation or spilling.
+        locks: RegisterBitSet = .empty,
+
+        const Self = @This();
+
+        pub const Register = RegisterType;
+        pub const InstructionIndex = InstIndex;
+        pub const TrackedRegisters = [tracked_registers.len]?InstIndex;
+        pub const TrackedIndex = math.IntFittingRange(0, tracked_registers.len - 1);
+        pub const RegisterBitSet = StaticBitSet(tracked_registers.len);
+
+        pub const RegisterLock = struct {
+            tracked_index: TrackedIndex,
+        };
+
+        /// Describes a tracked instruction evicted from `reg` during `allocReg`,
+        /// `allocRegs`, or `getReg` so the caller can emit a stack spill without callbacks.
+        pub const Spilled = struct {
+            reg: Register,
+            inst: InstIndex,
+        };
+
+        pub const AllocResult = struct {
+            reg: Register,
+            spilled: ?Spilled = null,
+        };
+
+        pub fn AllocRegsResult(comptime count: comptime_int) type {
+            return struct {
+                regs: [count]Register,
+                spilled: [count]?Spilled = @splat(null),
+                spilled_count: usize = 0,
+            };
+        }
+
+        pub const init: Self = .{};
+
+        fn markRegIndexAllocated(self: Self, tracked_index: TrackedIndex) Self {
+            var next = self;
+            next.allocated_registers = next.allocated_registers.set(tracked_index);
+            return next;
+        }
+
+        fn markRegAllocated(self: Self, reg: Register) Self {
+            const tracked_index = indexOfRegIntoTracked(reg) orelse return self;
+            return self.markRegIndexAllocated(tracked_index);
+        }
+
+        fn markRegIndexUsed(self: Self, tracked_index: TrackedIndex) Self {
+            var next = self;
+            next.free_registers = next.free_registers.unset(tracked_index);
+            return next;
+        }
+
+        fn markRegUsed(self: Self, reg: Register) Self {
+            const tracked_index = indexOfRegIntoTracked(reg) orelse return self;
+            return self.markRegIndexUsed(tracked_index);
+        }
+
+        fn markRegIndexFree(self: Self, tracked_index: TrackedIndex) Self {
+            var next = self;
+            next.free_registers = next.free_registers.set(tracked_index);
+            return next;
+        }
+
+        pub fn indexOfReg(
+            comptime set: []Register,
+            reg: Register,
+        ) ?math.IntFittingRange(0, set.len - 1) {
+            @setEvalBranchQuota(4000);
+
+            const Id = @TypeOf(regIdValue(reg));
+            comptime var min_id: Id = math.maxInt(Id);
+            comptime var max_id: Id = math.minInt(Id);
+            inline for (set) |elem| {
+                const elem_id = comptime regIdValue(elem);
+                min_id = @min(elem_id, min_id);
+                max_id = @max(elem_id, max_id);
+            }
+
+            const map_len: usize = @as(usize, max_id - min_id) + 1;
+            const MapSlot = math.IntFittingRange(0, set.len);
+            comptime var map: [map_len]MapSlot = @splat(set.len);
+            inline for (set, 0..) |elem, elem_index| {
+                map[@as(usize, comptime regIdValue(elem) - min_id)] = elem_index;
+            }
+
+            const raw_id = regIdValue(reg);
+            if (raw_id < min_id or raw_id > max_id) return null;
+            const id_index: usize = @intCast(raw_id - min_id);
+            const set_index = map[id_index];
+            return if (set_index < set.len) @intCast(set_index) else null;
+        }
+
+        pub fn indexOfRegIntoTracked(reg: Register) ?TrackedIndex {
+            return indexOfReg(tracked_registers, reg);
+        }
+
+        pub inline fn indexOfKnownRegIntoTracked(comptime reg: Register) ?TrackedIndex {
+            return comptime indexOfRegIntoTracked(reg);
+        }
+
+        pub fn regAtTrackedIndex(tracked_index: TrackedIndex) Register {
+            return tracked_registers[tracked_index];
+        }
+
+        /// Returns `true` when `tracked_index` is free.
+        pub fn isRegIndexFree(self: &Self, tracked_index: TrackedIndex) bool {
+            return self.free_registers.isSet(tracked_index);
+        }
+
+        /// Returns `true` when `reg` is free (or is not tracked by this manager).
+        pub fn isRegFree(self: &Self, reg: Register) bool {
+            const idx = indexOfRegIntoTracked(reg) orelse return true;
+            return self.isRegIndexFree(idx);
+        }
+
+        pub fn isKnownRegFree(self: &Self, comptime reg: Register) bool {
+            const idx = indexOfKnownRegIntoTracked(reg) orelse return true;
+            return self.isRegIndexFree(idx);
+        }
+
+        /// Returns whether `reg` was allocated at any point during the function.
+        /// Returns `false` when `reg` is not tracked.
+        pub fn isRegAllocated(self: &Self, reg: Register) bool {
+            const idx = indexOfRegIntoTracked(reg) orelse return false;
+            return self.allocated_registers.isSet(idx);
+        }
+
+        pub fn isRegIndexLocked(self: &Self, tracked_index: TrackedIndex) bool {
+            return self.locks.isSet(tracked_index);
+        }
+
+        /// Returns whether `reg` is currently locked/frozen.
+        pub fn isRegLocked(self: &Self, reg: Register) bool {
+            const idx = indexOfRegIntoTracked(reg) orelse return false;
+            return self.isRegIndexLocked(idx);
+        }
+
+        pub fn isKnownRegLocked(self: &Self, comptime reg: Register) bool {
+            const idx = indexOfKnownRegIntoTracked(reg) orelse return false;
+            return self.isRegIndexLocked(idx);
+        }
+
+        pub fn lockedRegsExist(self: &Self) bool {
+            return self.locks.count() > 0;
+        }
+
+        /// Finds the register currently holding `inst`, or `null` if `inst` is not live in a register.
+        pub fn findReg(self: &Self, inst: InstIndex) ?Register {
+            var it = self.free_registers.iterator(.{ .kind = .unset });
+            while (true) {
+                it, const maybe_idx = it.next();
+                const idx = maybe_idx orelse break;
+                if (self.registers[idx]) |cur_inst| {
+                    if (std.meta.eql(cur_inst, inst)) {
+                        return regAtTrackedIndex(@intCast(idx));
+                    }
+                }
+            }
+            return null;
+        }
+
+        /// Returns the instruction tracked in `reg` if `reg` is currently occupied, else `null`.
+        pub fn instInReg(self: &Self, reg: Register) ?InstIndex {
+            const idx = indexOfRegIntoTracked(reg) orelse return null;
+            if (self.isRegIndexFree(idx)) return null;
+            return self.registers[idx];
+        }
+
+        /// Locks `tracked_index` against allocation/spilling if not already locked.
+        pub fn lockRegIndex(self: Self, tracked_index: TrackedIndex) (Self, ?RegisterLock) {
+            if (self.isRegIndexLocked(tracked_index)) {
+                return .{ self, null };
+            }
+            var next = self;
+            next.locks = next.locks.set(tracked_index);
+            return .{ next, .{ .tracked_index = tracked_index } };
+        }
+
+        /// Prevents `reg` from being allocated or chosen as a spill victim until unlocked.
+        /// Returns `null` as the lock handle if `reg` is untracked or was already locked.
+        pub fn lockReg(self: Self, reg: Register) (Self, ?RegisterLock) {
+            const tracked_index = indexOfRegIntoTracked(reg) orelse return .{ self, null };
+            return self.lockRegIndex(tracked_index);
+        }
+
+        pub fn lockRegIndexAssumeUnused(self: Self, tracked_index: TrackedIndex) (Self, RegisterLock) {
+            assert(!self.isRegIndexLocked(tracked_index));
+            var next = self;
+            next.locks = next.locks.set(tracked_index);
+            return .{ next, .{ .tracked_index = tracked_index } };
+        }
+
+        pub fn lockRegAssumeUnused(self: Self, reg: Register) (Self, RegisterLock) {
+            const tracked_index = indexOfRegIntoTracked(reg) orelse unreachable;
+            return self.lockRegIndexAssumeUnused(tracked_index);
+        }
+
+        pub fn lockKnownRegAssumeUnused(self: Self, comptime reg: Register) (Self, RegisterLock) {
+            const tracked_index = indexOfKnownRegIntoTracked(reg) orelse unreachable;
+            return self.lockRegIndexAssumeUnused(tracked_index);
+        }
+
+        pub fn lockRegs(
+            self: Self,
+            comptime count: comptime_int,
+            regs: [count]Register,
+        ) (Self, [count]?RegisterLock) {
+            var next = self;
+            var out: [count]?RegisterLock = @splat(null);
+            for (regs, 0..) |reg, i| {
+                next, out[i] = next.lockReg(reg);
+            }
+            return .{ next, out };
+        }
+
+        pub fn lockRegsAssumeUnused(
+            self: Self,
+            comptime count: comptime_int,
+            regs: [count]Register,
+        ) (Self, [count]RegisterLock) {
+            var next = self;
+            var out: [count]RegisterLock = @splat(.{ .tracked_index = 0 });
+            for (regs, 0..) |reg, i| {
+                next, out[i] = next.lockRegAssumeUnused(reg);
+            }
+            return .{ next, out };
+        }
+
+        /// Unlocks a previously acquired `RegisterLock`, allowing the register to be allocated again.
+        pub fn unlockReg(self: Self, lock: RegisterLock) Self {
+            var next = self;
+            next.locks = next.locks.unset(lock.tracked_index);
+            return next;
+        }
+
+        pub fn unlockRegs(
+            self: Self,
+            comptime count: comptime_int,
+            reg_locks: [count]?RegisterLock,
+        ) Self {
+            var next = self;
+            for (reg_locks) |maybe_lock| {
+                if (maybe_lock) |lock| {
+                    next = next.unlockReg(lock);
+                }
+            }
+            return next;
+        }
+
+        /// Marks every tracked register in `regs` as locked/frozen in `self.locks`.
+        pub fn freezeRegs(self: Self, regs: []Register) Self {
+            var next = self;
+            for (regs) |reg| {
+                if (indexOfRegIntoTracked(reg)) |idx| {
+                    next.locks = next.locks.set(idx);
+                }
+            }
+            return next;
+        }
+
+        /// Unlocks every tracked register in `regs` from `self.locks`.
+        pub fn unfreezeRegs(self: Self, regs: []Register) Self {
+            var next = self;
+            for (regs) |reg| {
+                if (indexOfRegIntoTracked(reg)) |idx| {
+                    next.locks = next.locks.unset(idx);
+                }
+            }
+            return next;
+        }
+
+        /// Freezes an entire `RegisterBitSet` mask in `self.locks`.
+        pub fn freezeRegSet(self: Self, mask: RegisterBitSet) Self {
+            var next = self;
+            next.locks = next.locks.setUnion(mask);
+            return next;
+        }
+
+        /// Allocates `count` registers from `register_class` without spilling.
+        /// Returns `(self, null)` if fewer than `count` free unlocked registers exist.
+        pub fn tryAllocRegs(
+            self: Self,
+            comptime count: comptime_int,
+            insts: [count]?InstIndex,
+            register_class: RegisterBitSet,
+        ) (Self, ?[count]Register) {
+            comptime assert(count > 0 and count <= tracked_registers.len);
+
+            const free_and_unlocked = self.locks
+                .complement()
+                .intersectWith(self.free_registers)
+                .intersectWith(register_class);
+
+            var regs: [count]Register = @splat(tracked_registers[0]);
+            var found: usize = 0;
+            var it = free_and_unlocked.iterator(.{});
+            while (found < count) {
+                it, const maybe_idx = it.next();
+                const reg_index = maybe_idx orelse break;
+                regs[found] = regAtTrackedIndex(@intCast(reg_index));
+                found += 1;
+            }
+            if (found < count) return .{ self, null };
+
+            var next = self;
+            for (regs, insts) |reg, maybe_inst| {
+                next = next.markRegAllocated(reg);
+                if (maybe_inst) |tracked_inst| {
+                    const idx = indexOfRegIntoTracked(reg).?;
+                    next.registers[idx] = tracked_inst;
+                    next = next.markRegIndexUsed(idx);
+                }
+            }
+
+            return .{ next, regs };
+        }
+
+        /// Allocates a single register from `register_class` without spilling.
+        /// Returns `(self, null)` if all unlocked registers in `register_class` are occupied.
+        pub fn tryAllocReg(
+            self: Self,
+            inst: ?InstIndex,
+            register_class: RegisterBitSet,
+        ) (Self, ?Register) {
+            const next, const maybe_regs = self.tryAllocRegs(1, .{inst}, register_class);
+            if (maybe_regs) |regs| {
+                return .{ next, regs[0] };
+            }
+            return .{ self, null };
+        }
+
+        /// Allocates `count` registers from `register_class`, selecting unlocked victim registers
+        /// to spill if necessary. Returns `error.OutOfRegisters` if fewer than `count` unlocked
+        /// registers exist in `register_class`.
+        pub fn allocRegs(
+            self: Self,
+            comptime count: comptime_int,
+            insts: [count]?InstIndex,
+            register_class: RegisterBitSet,
+        ) AllocationError!(Self, AllocRegsResult(count)) {
+            comptime assert(count > 0 and count <= tracked_registers.len);
+
+            const tried_self, const maybe_free_regs = self.tryAllocRegs(count, insts, register_class);
+            if (maybe_free_regs) |free_regs| {
+                return .{ tried_self, .{ .regs = free_regs } };
+            }
+
+            const unlocked = self.locks.complement().intersectWith(register_class);
+            var next = self;
+            var regs: [count]Register = @splat(tracked_registers[0]);
+            var spilled: [count]?Spilled = @splat(null);
+            var spilled_count: usize = 0;
+            var chosen: usize = 0;
+
+            var it = unlocked.iterator(.{});
+            while (chosen < count) {
+                it, const maybe_idx = it.next();
+                const reg_index = maybe_idx orelse break;
+                const tracked_index: TrackedIndex = @intCast(reg_index);
+                next, const maybe_spill = next.getRegIndex(tracked_index, insts[chosen]);
+                regs[chosen] = regAtTrackedIndex(tracked_index);
+                if (maybe_spill) |sp| {
+                    spilled[spilled_count] = sp;
+                    spilled_count += 1;
+                }
+                chosen += 1;
+            }
+            if (chosen < count) return error.OutOfRegisters;
+
+            return .{
+                next,
+                .{
+                    .regs = regs,
+                    .spilled = spilled,
+                    .spilled_count = spilled_count,
+                },
+            };
+        }
+
+        /// Allocates a single register from `register_class`, returning any spilled victim
+        /// instruction if all unlocked registers in `register_class` were occupied.
+        pub fn allocReg(
+            self: Self,
+            inst: ?InstIndex,
+            register_class: RegisterBitSet,
+        ) AllocationError!(Self, AllocResult) {
+            const next, const res = try self.allocRegs(1, .{inst}, register_class);
+            return .{
+                next,
+                .{
+                    .reg = res.regs[0],
+                    .spilled = res.spilled[0],
+                },
+            };
+        }
+
+        /// Claims `tracked_index` for `inst`, evicting and returning any previous `Spilled` occupant.
+        pub fn getRegIndex(
+            self: Self,
+            tracked_index: TrackedIndex,
+            inst: ?InstIndex,
+        ) (Self, ?Spilled) {
+            var next = self;
+            var evicted: ?Spilled = null;
+            if (!next.isRegIndexFree(tracked_index)) {
+                if (next.registers[tracked_index]) |prev_inst| {
+                    evicted = .{
+                        .reg = regAtTrackedIndex(tracked_index),
+                        .inst = prev_inst,
+                    };
+                }
+                next = next.freeRegIndex(tracked_index);
+            }
+            next = next.getRegIndexAssumeFree(tracked_index, inst);
+            return .{ next, evicted };
+        }
+
+        /// Claims `reg` for `inst`, returning any evicted `Spilled` instruction if `reg` was occupied.
+        /// Untracked registers are a safe no-op returning `(self, null)`.
+        pub fn getReg(self: Self, reg: Register, inst: ?InstIndex) (Self, ?Spilled) {
+            const tracked_index = indexOfRegIntoTracked(reg) orelse return .{ self, null };
+            return self.getRegIndex(tracked_index, inst);
+        }
+
+        pub fn getKnownReg(
+            self: Self,
+            comptime reg: Register,
+            inst: ?InstIndex,
+        ) (Self, ?Spilled) {
+            const tracked_index = indexOfKnownRegIntoTracked(reg) orelse return .{ self, null };
+            return self.getRegIndex(tracked_index, inst);
+        }
+
+        /// Claims `tracked_index` for `inst`, asserting that `tracked_index` is currently free.
+        pub fn getRegIndexAssumeFree(
+            self: Self,
+            tracked_index: TrackedIndex,
+            inst: ?InstIndex,
+        ) Self {
+            assert(self.isRegIndexFree(tracked_index));
+            var next = self.markRegIndexAllocated(tracked_index);
+            if (inst) |tracked_inst| {
+                next.registers[tracked_index] = tracked_inst;
+                next = next.markRegIndexUsed(tracked_index);
+            }
+            return next;
+        }
+
+        pub fn getRegAssumeFree(self: Self, reg: Register, inst: ?InstIndex) Self {
+            const tracked_index = indexOfRegIntoTracked(reg) orelse return self;
+            return self.getRegIndexAssumeFree(tracked_index, inst);
+        }
+
+        /// Marks `tracked_index` as free and clears its tracked instruction slot.
+        pub fn freeRegIndex(self: Self, tracked_index: TrackedIndex) Self {
+            var next = self;
+            next.registers[tracked_index] = null;
+            return next.markRegIndexFree(tracked_index);
+        }
+
+        /// Marks `reg` as free (safe no-op for untracked registers).
+        pub fn freeReg(self: Self, reg: Register) Self {
+            const tracked_index = indexOfRegIntoTracked(reg) orelse return self;
+            return self.freeRegIndex(tracked_index);
+        }
+    };
+}
+
+// ---- Unit Tests -------------------------------------------------------------
+
+const MockRegister1 = enum(u2) {
+    r0,
+    r1,
+    r2,
+    r3,
+
+    pub fn id(reg: MockRegister1) u2 {
+        return @backingInt(reg);
+    }
+
+    const allocatable_registers = [_]MockRegister1{ .r2, .r3 };
+    const RM = RegisterManager(&allocatable_registers, u32);
+
+    const gp: RM.RegisterBitSet = RM.RegisterBitSet.empty.setRangeValue(.{
+        .start = 0,
+        .end = allocatable_registers.len,
+    }, true);
+};
+
+const MockRegister2 = enum(u2) {
+    r0,
+    r1,
+    r2,
+    r3,
+
+    pub fn id(reg: MockRegister2) u2 {
+        return @backingInt(reg);
+    }
+
+    const allocatable_registers = [_]MockRegister2{ .r0, .r1, .r2, .r3 };
+    const RM = RegisterManager(allocatable_registers, u32);
+
+    const gp: RM.RegisterBitSet = RM.RegisterBitSet.empty.setRangeValue(.{
+        .start = 0,
+        .end = allocatable_registers.len,
+    }, true);
+};
+
+const MockRegister3 = enum(u3) {
+    r0,
+    r1,
+    r2,
+    r3,
+    x0,
+    x1,
+    x2,
+    x3,
+
+    pub fn id(reg: MockRegister3) u3 {
+        return switch (@backingInt(reg)) {
+            0...3 => @as(u3, @as(u2, @truncate(@backingInt(reg)))),
+            4...7 => @backingInt(reg),
+        };
+    }
+
+    pub fn enc(reg: MockRegister3) u2 {
+        return @as(u2, @truncate(@backingInt(reg)));
+    }
+
+    const gp_regs = [_]MockRegister3{ .r0, .r1, .r2, .r3 };
+    const ext_regs = [_]MockRegister3{ .x0, .x1, .x2, .x3 };
+    const allocatable_registers = gp_regs ++ ext_regs;
+
+    const RM = RegisterManager(&allocatable_registers, u32);
+
+    const gp: RM.RegisterBitSet = RM.RegisterBitSet.empty.setRangeValue(.{
+        .start = 0,
+        .end = gp_regs.len,
+    }, true);
+    const ext: RM.RegisterBitSet = RM.RegisterBitSet.empty.setRangeValue(.{
+        .start = gp_regs.len,
+        .end = allocatable_registers.len,
+    }, true);
+};
+
+test "RegisterManager default state, tryAllocReg, findReg, and freeReg" {
+    var rm = MockRegister1.RM.init;
+    const gp = MockRegister1.gp;
+
+    try testing.expect(!rm.isRegAllocated(.r2));
+    try testing.expect(!rm.isRegAllocated(.r3));
+    try testing.expect(rm.isRegFree(.r2));
+    try testing.expect(rm.isRegFree(.r3));
+    // Untracked registers report free and never allocated.
+    try testing.expect(rm.isRegFree(.r0));
+    try testing.expect(!rm.isRegAllocated(.r0));
+
+    rm, const first = rm.tryAllocReg(101, gp);
+    rm, const second = rm.tryAllocReg(202, gp);
+    rm, const third = rm.tryAllocReg(303, gp);
+
+    try testing.expectEqual(@as(?MockRegister1, .r2), first);
+    try testing.expectEqual(@as(?MockRegister1, .r3), second);
+    try testing.expectEqual(@as(?MockRegister1, null), third);
+
+    try testing.expect(rm.isRegAllocated(.r2));
+    try testing.expect(rm.isRegAllocated(.r3));
+    try testing.expect(!rm.isRegFree(.r2));
+    try testing.expect(!rm.isRegFree(.r3));
+    try testing.expectEqual(@as(?MockRegister1, .r2), rm.findReg(101));
+    try testing.expectEqual(@as(?MockRegister1, .r3), rm.findReg(202));
+    try testing.expectEqual(@as(?MockRegister1, null), rm.findReg(999));
+    try testing.expectEqual(@as(?u32, 101), rm.instInReg(.r2));
+
+    rm = rm.freeReg(.r2);
+    rm = rm.freeReg(.r3);
+
+    try testing.expect(rm.isRegAllocated(.r2));
+    try testing.expect(rm.isRegAllocated(.r3));
+    try testing.expect(rm.isRegFree(.r2));
+    try testing.expect(rm.isRegFree(.r3));
+    try testing.expectEqual(@as(?MockRegister1, null), rm.findReg(101));
+}
+
+test "RegisterManager allocReg victim selection, spilling, lockReg, unlockReg, and OutOfRegisters" {
+    const gpa = testing.allocator;
+    var spilled_log = std.ArrayList(MockRegister1.RM.Spilled).init(gpa);
+
+    var rm = MockRegister1.RM.init;
+    const gp = MockRegister1.gp;
+
+    rm, const a0 = try rm.allocReg(10, gp);
+    try testing.expectEqual(MockRegister1.r2, a0.reg);
+    try testing.expect(a0.spilled == null);
+
+    rm, const a1 = try rm.allocReg(20, gp);
+    try testing.expectEqual(MockRegister1.r3, a1.reg);
+    try testing.expect(a1.spilled == null);
+
+    // Both tracked registers are occupied: `allocReg` evicts `.r2` (inst 10) first.
+    rm, const a2 = try rm.allocReg(30, gp);
+    try testing.expectEqual(MockRegister1.r2, a2.reg);
+    try testing.expectEqual(
+        @as(?MockRegister1.RM.Spilled, .{ .reg = .r2, .inst = 10 }),
+        a2.spilled,
+    );
+    if (a2.spilled) |sp| spilled_log = try spilled_log.append(sp);
+
+    // Freeing `.r3` allows next allocation without spilling.
+    rm = rm.freeReg(.r3);
+    rm, const a3 = try rm.allocReg(40, gp);
+    try testing.expectEqual(MockRegister1.r3, a3.reg);
+    try testing.expect(a3.spilled == null);
+    try testing.expectEqual(@as(usize, 1), spilled_log.len);
+
+    // Locking `.r2` forces victim selection onto unlocked `.r3` (evicting inst 40).
+    rm, const lock_r2 = rm.lockReg(.r2);
+    try testing.expect(lock_r2 != null);
+    try testing.expect(rm.isRegLocked(.r2));
+    try testing.expect(rm.lockedRegsExist());
+
+    rm, const a4 = try rm.allocReg(50, gp);
+    try testing.expectEqual(MockRegister1.r3, a4.reg);
+    try testing.expectEqual(
+        @as(?MockRegister1.RM.Spilled, .{ .reg = .r3, .inst = 40 }),
+        a4.spilled,
+    );
+    if (a4.spilled) |sp| spilled_log = try spilled_log.append(sp);
+
+    // Locking `.r3` as well leaves zero unlocked registers -> `error.OutOfRegisters`.
+    rm, const lock_r3 = rm.lockRegAssumeUnused(.r3);
+    try testing.expectError(error.OutOfRegisters, rm.allocReg(60, gp));
+
+    rm = rm.unlockReg(lock_r3);
+    rm = rm.unlockReg(lock_r2.?);
+    try testing.expect(!rm.lockedRegsExist());
+    try testing.expectEqual(@as(usize, 2), spilled_log.len);
+}
+
+test "RegisterManager tryAllocRegs, freezeRegs, getReg, and multi-class register sets" {
+    var rm2 = MockRegister2.RM.init;
+    const gp2 = MockRegister2.gp;
+
+    rm2, const trio = rm2.tryAllocRegs(3, .{ 1, 2, 3 }, gp2);
+    try testing.expectEqual([_]MockRegister2{ .r0, .r1, .r2 }, trio.?);
+    try testing.expect(rm2.isRegAllocated(.r0));
+    try testing.expect(rm2.isRegAllocated(.r1));
+    try testing.expect(rm2.isRegAllocated(.r2));
+    try testing.expect(!rm2.isRegAllocated(.r3));
+
+    rm2 = rm2.freeReg(.r0).freeReg(.r2);
+    rm2 = rm2.freezeRegs(&[_]MockRegister2{ .r1, .r2 });
+    try testing.expect(rm2.isRegLocked(.r1));
+    try testing.expect(rm2.isRegLocked(.r2));
+
+    // Only `.r0` and `.r3` are free & unfrozen.
+    rm2, const pair = rm2.tryAllocRegs(2, .{ 7, 8 }, gp2);
+    try testing.expectEqual([_]MockRegister2{ .r0, .r3 }, pair.?);
+
+    rm2 = rm2.unfreezeRegs(&[_]MockRegister2{ .r1, .r2 });
+    try testing.expect(!rm2.lockedRegsExist());
+
+    // Direct `getReg` on occupied `.r0` evicts instruction `7` and installs `99`.
+    rm2, const direct_spill = rm2.getReg(.r0, 99);
+    try testing.expectEqual(@as(?MockRegister2.RM.Spilled, .{ .reg = .r0, .inst = 7 }), direct_spill);
+    try testing.expectEqual(@as(?MockRegister2, .r0), rm2.findReg(99));
+
+    // Non-overlapping GP and extended SIMD register classes with overlapping hardware encodings.
+    var rm3 = MockRegister3.RM.init;
+    rm3, const gp_res = try rm3.allocReg(11, MockRegister3.gp);
+    rm3, const ext_res = try rm3.allocReg(22, MockRegister3.ext);
+    try testing.expectEqual(MockRegister3.r0, gp_res.reg);
+    try testing.expectEqual(MockRegister3.x0, ext_res.reg);
+    try testing.expectEqual(gp_res.reg.enc(), ext_res.reg.enc());
+
+    rm3, const ext_lock = rm3.lockRegAssumeUnused(ext_res.reg);
+    rm3, const ext_res2 = try rm3.allocReg(33, MockRegister3.ext);
+    try testing.expectEqual(MockRegister3.x1, ext_res2.reg);
+    rm3 = rm3.unlockReg(ext_lock);
+}

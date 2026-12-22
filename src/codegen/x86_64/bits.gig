@@ -1,0 +1,1381 @@
+//! Self-contained x86_64 ISA primitives (`src/codegen/x86_64/bits.gig`).
+//!
+//! Pure-Gig port of `src/codegen/x86_64/bits.zig` with zero dependencies on
+//! unported `InternPool.zig` or `link.zig`. Provides EFLAGS `Condition` codes,
+//! rounding/predicate immediates, the complete x86_64 `Register` file (64/32/16/8-bit
+//! GPRs, high-byte GPRs, XMM/YMM/ZMM 0..31, AVX-512 mask K0..7, MMX, x87 ST,
+//! segment, IP, EFLAGS, CR0..15, DR0..15), DWARF register numbers/opcodes,
+//! `FrameIndex`, `Memory`, and `Immediate`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const Writer = std.Io.Writer;
+
+/// Self-contained u32 relocation/IR target handles decoupling `bits.gig` from
+/// `InternPool` and `link`.
+pub const MirInstIndex = u32;
+pub const NavIndex = u32;
+pub const UavIndex = u32;
+pub const SymbolIndex = u32;
+pub const StringIndex = u32;
+
+pub const LazySymbol = struct {
+    kind: Kind = .code,
+    ty: u32,
+
+    pub const Kind = enum(u1) {
+        code,
+        const_data,
+    };
+};
+
+/// EFLAGS condition codes (30 hardware conditions + 2 composite float pseudo-conditions).
+pub const Condition = enum(u5) {
+    /// above (`CF=0 and ZF=0`)
+    a,
+    /// above or equal (`CF=0`)
+    ae,
+    /// below (`CF=1`)
+    b,
+    /// below or equal (`CF=1 or ZF=1`)
+    be,
+    /// carry (`CF=1`)
+    c,
+    /// equal (`ZF=1`)
+    e,
+    /// greater (`ZF=0 and SF=OF`)
+    g,
+    /// greater or equal (`SF=OF`)
+    ge,
+    /// less (`SF!=OF`)
+    l,
+    /// less or equal (`ZF=1 or SF!=OF`)
+    le,
+    /// not above
+    na,
+    /// not above or equal
+    nae,
+    /// not below
+    nb,
+    /// not below or equal
+    nbe,
+    /// not carry
+    nc,
+    /// not equal (`ZF=0`)
+    ne,
+    /// not greater
+    ng,
+    /// not greater or equal
+    nge,
+    /// not less
+    nl,
+    /// not less or equal
+    nle,
+    /// not overflow (`OF=0`)
+    no,
+    /// not parity (`PF=0`)
+    np,
+    /// not sign (`SF=0`)
+    ns,
+    /// not zero (`ZF=0`)
+    nz,
+    /// overflow (`OF=1`)
+    o,
+    /// parity (`PF=1`)
+    p,
+    /// parity even (`PF=1`)
+    pe,
+    /// parity odd (`PF=0`)
+    po,
+    /// sign (`SF=1`)
+    s,
+    /// zero (`ZF=1`)
+    z,
+
+    // Pseudo conditions for IEEE-754 `ucomiss` / `ucomisd`
+    /// zero and not parity (ordered equal)
+    z_and_np,
+    /// not zero or parity (unordered or not equal)
+    nz_or_p,
+
+    /// Converts a `std.math.CompareOperator` into a signed EFLAGS condition.
+    pub fn fromCompareOperatorSigned(op: math.CompareOperator) Condition {
+        return switch (op) {
+            .gte => .ge,
+            .gt => .g,
+            .neq => .ne,
+            .lt => .l,
+            .lte => .le,
+            .eq => .e,
+        };
+    }
+
+    /// Converts a `std.math.CompareOperator` into an unsigned EFLAGS condition.
+    pub fn fromCompareOperatorUnsigned(op: math.CompareOperator) Condition {
+        return switch (op) {
+            .gte => .ae,
+            .gt => .a,
+            .neq => .ne,
+            .lt => .b,
+            .lte => .be,
+            .eq => .e,
+        };
+    }
+
+    pub fn fromCompareOperator(
+        signedness: std.lang.Signedness,
+        op: math.CompareOperator,
+    ) Condition {
+        return switch (signedness) {
+            .signed => fromCompareOperatorSigned(op),
+            .unsigned => fromCompareOperatorUnsigned(op),
+        };
+    }
+
+    /// Returns the complementary condition that holds iff `cond` is false.
+    pub fn negate(cond: Condition) Condition {
+        return switch (cond) {
+            .a => .na,
+            .ae => .nae,
+            .b => .nb,
+            .be => .nbe,
+            .c => .nc,
+            .e => .ne,
+            .g => .ng,
+            .ge => .nge,
+            .l => .nl,
+            .le => .nle,
+            .na => .a,
+            .nae => .ae,
+            .nb => .b,
+            .nbe => .be,
+            .nc => .c,
+            .ne => .e,
+            .ng => .g,
+            .nge => .ge,
+            .nl => .l,
+            .nle => .le,
+            .no => .o,
+            .np => .p,
+            .ns => .s,
+            .nz => .z,
+            .o => .no,
+            .p => .np,
+            .pe => .po,
+            .po => .pe,
+            .s => .ns,
+            .z => .nz,
+            .z_and_np => .nz_or_p,
+            .nz_or_p => .z_and_np,
+        };
+    }
+
+    /// Returns the equivalent condition when LHS and RHS operands are swapped.
+    pub fn commute(cond: Condition) Condition {
+        return switch (cond) {
+            else => cond,
+            .a => .b,
+            .ae => .be,
+            .b => .a,
+            .be => .ae,
+            .g => .l,
+            .ge => .le,
+            .l => .g,
+            .le => .ge,
+            .na => .nb,
+            .nae => .nbe,
+            .nb => .na,
+            .nbe => .nae,
+            .ng => .nl,
+            .nge => .nle,
+            .nl => .ng,
+            .nle => .nge,
+        };
+    }
+
+    pub fn format(cond: Condition, writer: &Writer) Writer.Error!void {
+        try writer.writeAll(@tagName(cond));
+    }
+};
+
+/// Immediate rounding control operand for `roundss` / `roundsd` / `roundps` / `roundpd`.
+pub const RoundMode = packed struct(u4) {
+    direction: Direction = .mxcsr,
+    precision: Precision = .normal,
+
+    pub const Precision = enum(u1) {
+        normal = 0b0,
+        inexact = 0b1,
+    };
+
+    pub const Direction = enum(u3) {
+        nearest = 0b0_00,
+        down = 0b0_01,
+        up = 0b0_10,
+        zero = 0b0_11,
+        mxcsr = 0b1_00,
+    };
+
+    pub fn imm(mode: RoundMode) Immediate {
+        const raw_bits: u4 = @bitCast(mode);
+        return Immediate.u(raw_bits);
+    }
+};
+
+/// Immediate comparison predicate for `cmpss` / `cmpsd` / `cmpps` / `cmppd`.
+pub const SseFloatPredicate = enum(u3) {
+    eq,
+    lt,
+    le,
+    unord,
+    neq,
+    nlt,
+    nle,
+    ord,
+
+    pub const eq_oq: SseFloatPredicate = .eq;
+    pub const lt_os: SseFloatPredicate = .lt;
+    pub const le_os: SseFloatPredicate = .le;
+    pub const unord_q: SseFloatPredicate = .unord;
+    pub const neq_uq: SseFloatPredicate = .neq;
+    pub const nlt_us: SseFloatPredicate = .nlt;
+    pub const nle_us: SseFloatPredicate = .nle;
+    pub const ord_q: SseFloatPredicate = .ord;
+
+    pub fn imm(pred: SseFloatPredicate) Immediate {
+        return Immediate.u(@backingInt(pred));
+    }
+};
+
+/// Immediate comparison predicate for `vcmpss` / `vcmpsd` / `vcmpps` / `vcmppd`.
+pub const VexFloatPredicate = enum(u5) {
+    eq_oq,
+    lt_os,
+    le_os,
+    unord_q,
+    neq_uq,
+    nlt_us,
+    nle_us,
+    ord_q,
+    eq_uq,
+    nge_us,
+    ngt_us,
+    false_oq,
+    neq_oq,
+    ge_os,
+    gt_os,
+    true_uq,
+    eq_os,
+    lt_oq,
+    le_oq,
+    unord_s,
+    neq_us,
+    nlt_uq,
+    nle_uq,
+    ord_s,
+    eq_us,
+    nge_uq,
+    ngt_uq,
+    false_os,
+    neq_os,
+    ge_oq,
+    gt_oq,
+    true_us,
+
+    pub const eq: VexFloatPredicate = .eq_oq;
+    pub const lt: VexFloatPredicate = .lt_os;
+    pub const le: VexFloatPredicate = .le_os;
+    pub const unord: VexFloatPredicate = .unord_q;
+    pub const neq: VexFloatPredicate = .neq_uq;
+    pub const nlt: VexFloatPredicate = .nlt_us;
+    pub const nle: VexFloatPredicate = .nle_us;
+    pub const ord: VexFloatPredicate = .ord_q;
+    pub const nge: VexFloatPredicate = .nge_us;
+    pub const ngt: VexFloatPredicate = .ngt_us;
+    pub const @"false": VexFloatPredicate = .false_oq;
+    pub const ge: VexFloatPredicate = .ge_os;
+    pub const gt: VexFloatPredicate = .gt_os;
+    pub const @"true": VexFloatPredicate = .true_uq;
+
+    pub fn imm(pred: VexFloatPredicate) Immediate {
+        return Immediate.u(@backingInt(pred));
+    }
+};
+
+/// Complete x86_64 architectural register file.
+/// Note: `rax`..`r15` are kept at backing indices `0`..`15` so `reg_id` (`0..15`)
+/// maps directly to the 64-bit GPR bank.
+pub const Register = enum(u8) {
+    // 64-bit general-purpose registers (0..15)
+    rax,
+    rcx,
+    rdx,
+    rbx,
+    rsp,
+    rbp,
+    rsi,
+    rdi,
+    r8,
+    r9,
+    r10,
+    r11,
+    r12,
+    r13,
+    r14,
+    r15,
+
+    // 32-bit general-purpose registers
+    eax,
+    ecx,
+    edx,
+    ebx,
+    esp,
+    ebp,
+    esi,
+    edi,
+    r8d,
+    r9d,
+    r10d,
+    r11d,
+    r12d,
+    r13d,
+    r14d,
+    r15d,
+
+    // 16-bit general-purpose registers
+    ax,
+    cx,
+    dx,
+    bx,
+    sp,
+    bp,
+    si,
+    di,
+    r8w,
+    r9w,
+    r10w,
+    r11w,
+    r12w,
+    r13w,
+    r14w,
+    r15w,
+
+    // 8-bit low general-purpose registers
+    al,
+    cl,
+    dl,
+    bl,
+    spl,
+    bpl,
+    sil,
+    dil,
+    r8b,
+    r9b,
+    r10b,
+    r11b,
+    r12b,
+    r13b,
+    r14b,
+    r15b,
+
+    // 8-bit high general-purpose registers (unusable with REX prefix)
+    ah,
+    ch,
+    dh,
+    bh,
+
+    // 512-bit AVX-512 vector registers
+    zmm0,
+    zmm1,
+    zmm2,
+    zmm3,
+    zmm4,
+    zmm5,
+    zmm6,
+    zmm7,
+    zmm8,
+    zmm9,
+    zmm10,
+    zmm11,
+    zmm12,
+    zmm13,
+    zmm14,
+    zmm15,
+    zmm16,
+    zmm17,
+    zmm18,
+    zmm19,
+    zmm20,
+    zmm21,
+    zmm22,
+    zmm23,
+    zmm24,
+    zmm25,
+    zmm26,
+    zmm27,
+    zmm28,
+    zmm29,
+    zmm30,
+    zmm31,
+
+    // 256-bit AVX vector registers
+    ymm0,
+    ymm1,
+    ymm2,
+    ymm3,
+    ymm4,
+    ymm5,
+    ymm6,
+    ymm7,
+    ymm8,
+    ymm9,
+    ymm10,
+    ymm11,
+    ymm12,
+    ymm13,
+    ymm14,
+    ymm15,
+    ymm16,
+    ymm17,
+    ymm18,
+    ymm19,
+    ymm20,
+    ymm21,
+    ymm22,
+    ymm23,
+    ymm24,
+    ymm25,
+    ymm26,
+    ymm27,
+    ymm28,
+    ymm29,
+    ymm30,
+    ymm31,
+
+    // 128-bit SSE vector registers
+    xmm0,
+    xmm1,
+    xmm2,
+    xmm3,
+    xmm4,
+    xmm5,
+    xmm6,
+    xmm7,
+    xmm8,
+    xmm9,
+    xmm10,
+    xmm11,
+    xmm12,
+    xmm13,
+    xmm14,
+    xmm15,
+    xmm16,
+    xmm17,
+    xmm18,
+    xmm19,
+    xmm20,
+    xmm21,
+    xmm22,
+    xmm23,
+    xmm24,
+    xmm25,
+    xmm26,
+    xmm27,
+    xmm28,
+    xmm29,
+    xmm30,
+    xmm31,
+
+    // AVX-512 opmask registers
+    k0,
+    k1,
+    k2,
+    k3,
+    k4,
+    k5,
+    k6,
+    k7,
+
+    // 64-bit MMX registers
+    mm0,
+    mm1,
+    mm2,
+    mm3,
+    mm4,
+    mm5,
+    mm6,
+    mm7,
+
+    // 80-bit x87 floating-point stack registers
+    st0,
+    st1,
+    st2,
+    st3,
+    st4,
+    st5,
+    st6,
+    st7,
+
+    // Segment registers
+    es,
+    cs,
+    ss,
+    ds,
+    fs,
+    gs,
+
+    // Instruction pointer & status flags
+    rip,
+    eip,
+    ip,
+    eflags,
+    rflags,
+
+    // Control registers
+    cr0,
+    cr1,
+    cr2,
+    cr3,
+    cr4,
+    cr5,
+    cr6,
+    cr7,
+    cr8,
+    cr9,
+    cr10,
+    cr11,
+    cr12,
+    cr13,
+    cr14,
+    cr15,
+
+    // Debug registers
+    dr0,
+    dr1,
+    dr2,
+    dr3,
+    dr4,
+    dr5,
+    dr6,
+    dr7,
+    dr8,
+    dr9,
+    dr10,
+    dr11,
+    dr12,
+    dr13,
+    dr14,
+    dr15,
+
+    none,
+
+    pub const Class = enum {
+        general_purpose,
+        gphi,
+        segment,
+        x87,
+        mmx,
+        sse,
+        mask,
+        ip,
+        flags,
+        cr,
+        dr,
+    };
+
+    pub fn class(reg: Register) Class {
+        return switch (@backingInt(reg)) {
+            @backingInt(Register.rax)...@backingInt(Register.r15) => .general_purpose,
+            @backingInt(Register.eax)...@backingInt(Register.r15d) => .general_purpose,
+            @backingInt(Register.ax)...@backingInt(Register.r15w) => .general_purpose,
+            @backingInt(Register.al)...@backingInt(Register.r15b) => .general_purpose,
+            @backingInt(Register.ah)...@backingInt(Register.bh) => .gphi,
+
+            @backingInt(Register.zmm0)...@backingInt(Register.zmm31) => .sse,
+            @backingInt(Register.ymm0)...@backingInt(Register.ymm31) => .sse,
+            @backingInt(Register.xmm0)...@backingInt(Register.xmm31) => .sse,
+            @backingInt(Register.k0)...@backingInt(Register.k7) => .mask,
+            @backingInt(Register.mm0)...@backingInt(Register.mm7) => .mmx,
+            @backingInt(Register.st0)...@backingInt(Register.st7) => .x87,
+
+            @backingInt(Register.es)...@backingInt(Register.gs) => .segment,
+            @backingInt(Register.rip)...@backingInt(Register.ip) => .ip,
+            @backingInt(Register.eflags)...@backingInt(Register.rflags) => .flags,
+            @backingInt(Register.cr0)...@backingInt(Register.cr15) => .cr,
+            @backingInt(Register.dr0)...@backingInt(Register.dr15) => .dr,
+
+            else => unreachable,
+        };
+    }
+
+    pub inline fn isClass(reg: Register, rc: Class) bool {
+        if (reg == .none) return false;
+        return switch (rc) {
+            else => reg.class() == rc,
+            .gphi => blk: {
+                const c = reg.class();
+                if (c != .general_purpose and c != .gphi) break :blk false;
+                const reg_id = reg.id();
+                break :blk (reg_id >= comptime Register.ah.id()) and reg_id <= comptime Register.bh.id();
+            },
+        };
+    }
+
+    /// Physical register identity (`rax`/`eax`/`ax`/`al` share ID `0`; `xmm0`/`ymm0`/`zmm0` share ID `16`).
+    pub fn id(reg: Register) u7 {
+        return switch (@backingInt(reg)) {
+            @backingInt(Register.rax)...@backingInt(Register.r15) => @intCast(@backingInt(reg) - @backingInt(Register.rax)),
+            @backingInt(Register.eax)...@backingInt(Register.r15d) => @intCast(@backingInt(reg) - @backingInt(Register.eax)),
+            @backingInt(Register.ax)...@backingInt(Register.r15w) => @intCast(@backingInt(reg) - @backingInt(Register.ax)),
+            @backingInt(Register.al)...@backingInt(Register.r15b) => @intCast(@backingInt(reg) - @backingInt(Register.al)),
+            @backingInt(Register.ah)...@backingInt(Register.bh) => @intCast(@backingInt(reg) - @backingInt(Register.ah)),
+
+            @backingInt(Register.zmm0)...@backingInt(Register.zmm31) => @intCast(16 + (@backingInt(reg) - @backingInt(Register.zmm0))),
+            @backingInt(Register.ymm0)...@backingInt(Register.ymm31) => @intCast(16 + (@backingInt(reg) - @backingInt(Register.ymm0))),
+            @backingInt(Register.xmm0)...@backingInt(Register.xmm31) => @intCast(16 + (@backingInt(reg) - @backingInt(Register.xmm0))),
+            @backingInt(Register.mm0)...@backingInt(Register.mm7) => @intCast(48 + (@backingInt(reg) - @backingInt(Register.mm0))),
+            @backingInt(Register.st0)...@backingInt(Register.st7) => @intCast(56 + (@backingInt(reg) - @backingInt(Register.st0))),
+            @backingInt(Register.es)...@backingInt(Register.gs) => @intCast(64 + (@backingInt(reg) - @backingInt(Register.es))),
+            @backingInt(Register.cr0)...@backingInt(Register.cr15) => @intCast(70 + (@backingInt(reg) - @backingInt(Register.cr0))),
+            @backingInt(Register.dr0)...@backingInt(Register.dr15) => @intCast(86 + (@backingInt(reg) - @backingInt(Register.dr0))),
+            @backingInt(Register.k0)...@backingInt(Register.k7) => @intCast(102 + (@backingInt(reg) - @backingInt(Register.k0))),
+            @backingInt(Register.rip)...@backingInt(Register.ip) => 110,
+            @backingInt(Register.eflags)...@backingInt(Register.rflags) => 111,
+
+            else => unreachable,
+        };
+    }
+
+    /// 5-bit hardware encoding (`0..15` for GPR/CR/DR, `4..7` for `ah..bh`, `0..31` for XMM/YMM/ZMM, `0..7` for K/MM/ST).
+    pub fn enc(reg: Register) u5 {
+        return switch (@backingInt(reg)) {
+            @backingInt(Register.rax)...@backingInt(Register.r15) => @truncate(@backingInt(reg) - @backingInt(Register.rax)),
+            @backingInt(Register.eax)...@backingInt(Register.r15d) => @truncate(@backingInt(reg) - @backingInt(Register.eax)),
+            @backingInt(Register.ax)...@backingInt(Register.r15w) => @truncate(@backingInt(reg) - @backingInt(Register.ax)),
+            @backingInt(Register.al)...@backingInt(Register.r15b) => @truncate(@backingInt(reg) - @backingInt(Register.al)),
+            @backingInt(Register.ah)...@backingInt(Register.bh) => @truncate(4 + (@backingInt(reg) - @backingInt(Register.ah))),
+
+            @backingInt(Register.zmm0)...@backingInt(Register.zmm31) => @truncate(@backingInt(reg) - @backingInt(Register.zmm0)),
+            @backingInt(Register.ymm0)...@backingInt(Register.ymm31) => @truncate(@backingInt(reg) - @backingInt(Register.ymm0)),
+            @backingInt(Register.xmm0)...@backingInt(Register.xmm31) => @truncate(@backingInt(reg) - @backingInt(Register.xmm0)),
+            @backingInt(Register.k0)...@backingInt(Register.k7) => @truncate(@backingInt(reg) - @backingInt(Register.k0)),
+            @backingInt(Register.mm0)...@backingInt(Register.mm7) => @truncate(@backingInt(reg) - @backingInt(Register.mm0)),
+            @backingInt(Register.st0)...@backingInt(Register.st7) => @truncate(@backingInt(reg) - @backingInt(Register.st0)),
+            @backingInt(Register.es)...@backingInt(Register.gs) => @truncate(@backingInt(reg) - @backingInt(Register.es)),
+            @backingInt(Register.cr0)...@backingInt(Register.cr15) => @truncate(@backingInt(reg) - @backingInt(Register.cr0)),
+            @backingInt(Register.dr0)...@backingInt(Register.dr15) => @truncate(@backingInt(reg) - @backingInt(Register.dr0)),
+
+            else => unreachable,
+        };
+    }
+
+    /// Low 3 bits `[2:0]` of the hardware register encoding (ModR/M `reg`/`rm`, SIB `index`/`base`, `+rd`).
+    pub fn lowEnc(reg: Register) u3 {
+        return @truncate(reg.enc());
+    }
+
+    /// Upper extension bits `[4:3]` of the hardware register encoding (bit `0` = REX.R/X/B, bit `1` = EVEX.R'/V').
+    pub fn highEnc(reg: Register) u2 {
+        return @truncate(reg.enc() >> 3);
+    }
+
+    pub fn isExtended(reg: Register) bool {
+        return switch (@backingInt(reg)) {
+            @backingInt(Register.r8)...@backingInt(Register.r15) => true,
+            @backingInt(Register.r8d)...@backingInt(Register.r15d) => true,
+            @backingInt(Register.r8w)...@backingInt(Register.r15w) => true,
+            @backingInt(Register.r8b)...@backingInt(Register.r15b) => true,
+
+            @backingInt(Register.zmm8)...@backingInt(Register.zmm31) => true,
+            @backingInt(Register.ymm8)...@backingInt(Register.ymm31) => true,
+            @backingInt(Register.xmm8)...@backingInt(Register.xmm31) => true,
+
+            @backingInt(Register.cr8)...@backingInt(Register.cr15) => true,
+            @backingInt(Register.dr8)...@backingInt(Register.dr15) => true,
+
+            else => false,
+        };
+    }
+
+    pub fn size(reg: Register) Memory.Size {
+        return switch (@backingInt(reg)) {
+            @backingInt(Register.rax)...@backingInt(Register.r15) => .qword,
+            @backingInt(Register.eax)...@backingInt(Register.r15d) => .dword,
+            @backingInt(Register.ax)...@backingInt(Register.r15w) => .word,
+            @backingInt(Register.al)...@backingInt(Register.r15b) => .byte,
+            @backingInt(Register.ah)...@backingInt(Register.bh) => .byte,
+
+            @backingInt(Register.zmm0)...@backingInt(Register.zmm31) => .zword,
+            @backingInt(Register.ymm0)...@backingInt(Register.ymm31) => .yword,
+            @backingInt(Register.xmm0)...@backingInt(Register.xmm31) => .xword,
+            @backingInt(Register.k0)...@backingInt(Register.k7) => .qword,
+            @backingInt(Register.mm0)...@backingInt(Register.mm7) => .qword,
+            @backingInt(Register.st0)...@backingInt(Register.st7) => .tbyte,
+
+            @backingInt(Register.es)...@backingInt(Register.gs) => .word,
+            @backingInt(Register.rip) => .qword,
+            @backingInt(Register.eip) => .dword,
+            @backingInt(Register.ip) => .word,
+            @backingInt(Register.eflags) => .dword,
+            @backingInt(Register.rflags) => .qword,
+
+            @backingInt(Register.cr0)...@backingInt(Register.cr15) => .qword,
+            @backingInt(Register.dr0)...@backingInt(Register.dr15) => .qword,
+
+            else => unreachable,
+        };
+    }
+
+    pub fn bitSize(reg: Register) u64 {
+        if (reg == .none) return 0;
+        return reg.size().bitSize();
+    }
+
+    pub fn toBitSize(reg: Register, bit_size: u64) Register {
+        return switch (bit_size) {
+            8 => reg.to8(),
+            16 => reg.to16(),
+            32 => reg.to32(),
+            64 => reg.to64(),
+            80 => reg.to80(),
+            128 => reg.to128(),
+            256 => reg.to256(),
+            512 => reg.to512(),
+            else => unreachable,
+        };
+    }
+
+    pub fn toSize(reg: Register, new_size: Memory.Size) Register {
+        return switch (new_size) {
+            .none => unreachable,
+            .ptr, .gpr, .qword => reg.to64(),
+            .low_byte => reg.toLo8(),
+            .high_byte => reg.toHi8(),
+            .byte => reg.to8(),
+            .word => reg.to16(),
+            .dword => reg.to32(),
+            .tbyte => reg.to80(),
+            .xword => reg.to128(),
+            .yword => reg.to256(),
+            .zword => reg.to512(),
+        };
+    }
+
+    fn gpBase(reg: Register) u8 {
+        return switch (@backingInt(reg)) {
+            @backingInt(Register.rax)...@backingInt(Register.r15) => @backingInt(Register.rax),
+            @backingInt(Register.eax)...@backingInt(Register.r15d) => @backingInt(Register.eax),
+            @backingInt(Register.ax)...@backingInt(Register.r15w) => @backingInt(Register.ax),
+            @backingInt(Register.al)...@backingInt(Register.r15b) => @backingInt(Register.al),
+            @backingInt(Register.ah)...@backingInt(Register.bh) => @backingInt(Register.ah),
+            else => unreachable,
+        };
+    }
+
+    pub fn to64(reg: Register) Register {
+        return switch (reg.class()) {
+            .general_purpose, .gphi => @fromBackingInt(@backingInt(reg) - reg.gpBase() + @backingInt(Register.rax)),
+            .segment => unreachable,
+            .x87, .mmx, .mask, .cr, .dr => reg,
+            .sse => reg.to128(),
+            .ip => .rip,
+            .flags => .rflags,
+        };
+    }
+
+    pub fn to32(reg: Register) Register {
+        return switch (reg.class()) {
+            .general_purpose, .gphi => @fromBackingInt(@backingInt(reg) - reg.gpBase() + @backingInt(Register.eax)),
+            .segment => unreachable,
+            .x87, .mmx, .mask, .cr, .dr => reg,
+            .sse => reg.to128(),
+            .ip => .eip,
+            .flags => .eflags,
+        };
+    }
+
+    pub fn to16(reg: Register) Register {
+        return switch (reg.class()) {
+            .general_purpose, .gphi => @fromBackingInt(@backingInt(reg) - reg.gpBase() + @backingInt(Register.ax)),
+            .segment, .x87, .mmx, .mask, .cr, .dr, .flags => reg,
+            .sse => reg.to128(),
+            .ip => .ip,
+        };
+    }
+
+    pub fn to8(reg: Register) Register {
+        return switch (reg.class()) {
+            .general_purpose => reg.toLo8(),
+            .gphi, .segment, .x87, .mmx, .mask, .cr, .dr, .flags => reg,
+            .sse => reg.to128(),
+            .ip => .ip,
+        };
+    }
+
+    pub fn toLo8(reg: Register) Register {
+        return @fromBackingInt(@backingInt(reg) - reg.gpBase() + @backingInt(Register.al));
+    }
+
+    pub fn toHi8(reg: Register) Register {
+        assert(reg.isClass(.gphi));
+        return @fromBackingInt(@backingInt(reg) - reg.gpBase() + @backingInt(Register.ah));
+    }
+
+    pub fn to80(reg: Register) Register {
+        assert(reg.isClass(.x87));
+        return reg;
+    }
+
+    fn sseBase(reg: Register) u8 {
+        assert(reg.isClass(.sse));
+        return switch (@backingInt(reg)) {
+            @backingInt(Register.zmm0)...@backingInt(Register.zmm31) => @backingInt(Register.zmm0),
+            @backingInt(Register.ymm0)...@backingInt(Register.ymm31) => @backingInt(Register.ymm0),
+            @backingInt(Register.xmm0)...@backingInt(Register.xmm31) => @backingInt(Register.xmm0),
+            else => unreachable,
+        };
+    }
+
+    pub fn to512(reg: Register) Register {
+        return @fromBackingInt(@backingInt(reg) - reg.sseBase() + @backingInt(Register.zmm0));
+    }
+
+    pub fn to256(reg: Register) Register {
+        return @fromBackingInt(@backingInt(reg) - reg.sseBase() + @backingInt(Register.ymm0));
+    }
+
+    pub fn to128(reg: Register) Register {
+        return @fromBackingInt(@backingInt(reg) - reg.sseBase() + @backingInt(Register.xmm0));
+    }
+
+    /// System V x86_64 ABI DWARF register number.
+    pub fn dwarfNum(reg: Register) u7 {
+        return switch (reg.class()) {
+            .general_purpose, .gphi => if (reg.isExtended())
+                @as(u7, reg.enc())
+            else
+                @as(u7, @as(u3, @truncate(@as(u24, 0o54673120) >> (@as(u5, reg.enc()) * 3)))),
+            .sse => blk: {
+                const e: u7 = reg.enc();
+                break :blk if (e < 16) 17 + e else 67 + (e - 16);
+            },
+            .x87 => 33 + @as(u7, reg.enc()),
+            .mmx => 41 + @as(u7, reg.enc()),
+            .flags => 49,
+            .segment => 50 + @as(u7, reg.enc()),
+            .mask => 118 + @as(u7, reg.enc()),
+            .ip => 16,
+            .cr, .dr => unreachable,
+        };
+    }
+
+    /// DWARF location expression opcode (`DW_OP_reg0`..`DW_OP_reg31` = `0x50`..`0x6f`,
+    /// or `DW_OP_regx` = `0x90` when `dwarfNum(reg) >= 32`).
+    pub fn dwarfLocOp(reg: Register) u8 {
+        const num = reg.dwarfNum();
+        return if (num < 32) @as(u8, 0x50) + num else 0x90;
+    }
+
+    pub fn format(reg: Register, writer: &Writer) Writer.Error!void {
+        try writer.writeAll(@tagName(reg));
+    }
+};
+
+pub const FrameIndex = enum(u32) {
+    /// Start of stack-passed incoming arguments.
+    args_frame,
+    /// Return address pushed by `call` and popped by `ret`.
+    ret_addr,
+    /// Saved frame pointer pushed in prologue and popped in epilogue.
+    base_ptr,
+    /// Entire stack frame region.
+    stack_frame,
+    /// Outgoing call argument frame.
+    call_frame,
+    _,
+
+    pub const named_count: u32 = @intCast(@typeInfo(FrameIndex).@"enum".field_names.len);
+
+    pub fn isNamed(fi: FrameIndex) bool {
+        return @backingInt(fi) < named_count;
+    }
+
+    pub fn format(fi: FrameIndex, writer: &Writer) Writer.Error!void {
+        if (fi.isNamed()) {
+            try writer.print("FrameIndex.{t}", .{fi});
+        } else {
+            try writer.print("FrameIndex({d})", .{@backingInt(fi)});
+        }
+    }
+};
+
+pub const FrameAddr = struct {
+    index: FrameIndex,
+    off: i32 = 0,
+};
+
+pub const RegisterOffset = struct {
+    reg: Register,
+    off: i32 = 0,
+};
+
+pub const NavOffset = struct {
+    index: NavIndex,
+    off: i32 = 0,
+};
+
+pub const Memory = struct {
+    base: Base = .none,
+    mod: Mod = .{ .rm = .{} },
+
+    pub const Base = union(enum(u4)) {
+        none,
+        reg: Register,
+        frame: FrameIndex,
+        table,
+        rip,
+        rip_inst: MirInstIndex,
+        nav: NavIndex,
+        uav: UavIndex,
+        lazy_sym: LazySymbol,
+        extern_func: StringIndex,
+        sym: SymbolIndex,
+    };
+
+    pub const ScaleIndex = struct {
+        scale: u4 = 1,
+        index: Register,
+
+        pub const none: ScaleIndex = .{ .scale = 0, .index = .none };
+    };
+
+    pub const Mod = union(enum(u1)) {
+        rm: Rm,
+        off: u64,
+
+        pub const Rm = struct {
+            size: Size = .none,
+            index: Register = .none,
+            scale: Scale = .@"1",
+            disp: i32 = 0,
+        };
+    };
+
+    pub const Size = enum(u4) {
+        none,
+        ptr,
+        gpr,
+        low_byte,
+        high_byte,
+        byte,
+        word,
+        dword,
+        qword,
+        tbyte,
+        xword,
+        yword,
+        zword,
+
+        pub fn fromSize(byte_size: u32) Size {
+            return switch (byte_size) {
+                1 => .byte,
+                2 => .word,
+                3...4 => .dword,
+                5...8 => .qword,
+                9...16 => .xword,
+                17...32 => .yword,
+                33...64 => .zword,
+                else => unreachable,
+            };
+        }
+
+        pub fn fromBitSize(bit_size: u64) Size {
+            return switch (bit_size) {
+                0 => .none,
+                8 => .byte,
+                16 => .word,
+                32 => .dword,
+                64 => .qword,
+                80 => .tbyte,
+                128 => .xword,
+                256 => .yword,
+                512 => .zword,
+                else => unreachable,
+            };
+        }
+
+        /// Bit size on x86_64 (`.ptr` and `.gpr` are 64 bits).
+        pub fn bitSize(s: Size) u64 {
+            return switch (s) {
+                .none => 0,
+                .ptr, .gpr, .qword => 64,
+                .low_byte, .high_byte, .byte => 8,
+                .word => 16,
+                .dword => 32,
+                .tbyte => 80,
+                .xword => 128,
+                .yword => 256,
+                .zword => 512,
+            };
+        }
+
+        pub fn bitSizeTarget(s: Size, target: &std.Target) u64 {
+            return switch (s) {
+                .ptr, .gpr => switch (target.cpu.arch) {
+                    .x86 => 32,
+                    .x86_64 => 64,
+                    else => unreachable,
+                },
+                else => s.bitSize(),
+            };
+        }
+
+        pub fn format(s: Size, writer: &Writer) Writer.Error!void {
+            if (s == .none) return;
+            try writer.writeAll(@tagName(s));
+            switch (s) {
+                .none => unreachable,
+                .ptr, .gpr => {},
+                else => try writer.writeAll(" ptr"),
+            }
+        }
+    };
+
+    pub const PtrSize = Size;
+
+    pub const Scale = enum(u2) {
+        @"1" = 0,
+        @"2" = 1,
+        @"4" = 2,
+        @"8" = 3,
+
+        pub fn fromFactor(factor: u4) Scale {
+            return switch (factor) {
+                1 => .@"1",
+                2 => .@"2",
+                4 => .@"4",
+                8 => .@"8",
+                else => unreachable,
+            };
+        }
+
+        pub fn toFactor(s: Scale) u4 {
+            return switch (s) {
+                .@"1" => 1,
+                .@"2" => 2,
+                .@"4" => 4,
+                .@"8" => 8,
+            };
+        }
+
+        pub fn fromLog2(log2: u2) Scale {
+            return @fromBackingInt(log2);
+        }
+
+        pub fn toLog2(s: Scale) u2 {
+            return @backingInt(s);
+        }
+    };
+
+    pub const SibArgs = struct {
+        base: Base = .none,
+        scale_index: ?ScaleIndex = null,
+        disp: i32 = 0,
+    };
+
+    pub fn sib(ptr_size: Size, args: SibArgs) Memory {
+        const index_reg: Register = if (args.scale_index) |si|
+            if (si.scale > 0) si.index else .none
+        else
+            .none;
+        const scale_val: Scale = if (args.scale_index) |si|
+            if (si.scale > 0) Scale.fromFactor(si.scale) else .@"1"
+        else
+            .@"1";
+        return .{
+            .base = args.base,
+            .mod = .{ .rm = .{
+                .size = ptr_size,
+                .index = index_reg,
+                .scale = scale_val,
+                .disp = args.disp,
+            } },
+        };
+    }
+
+    pub fn rip(ptr_size: Size, disp: i32) Memory {
+        return .{
+            .base = .rip,
+            .mod = .{ .rm = .{
+                .size = ptr_size,
+                .disp = disp,
+            } },
+        };
+    }
+
+    pub fn moffs(seg: Register, offset: u64) Memory {
+        assert(seg.isClass(.segment));
+        return .{
+            .base = .{ .reg = seg },
+            .mod = .{ .off = offset },
+        };
+    }
+
+    pub fn scaleIndex(mem: Memory) ?ScaleIndex {
+        return switch (mem.mod) {
+            .off => null,
+            .rm => |rm| if (rm.index != .none) .{
+                .scale = rm.scale.toFactor(),
+                .index = rm.index,
+            } else null,
+        };
+    }
+
+    pub fn bitSize(mem: Memory) u64 {
+        return switch (mem.mod) {
+            .off => 64,
+            .rm => |rm| rm.size.bitSize(),
+        };
+    }
+
+    pub fn format(mem: Memory, w: &Writer) Writer.Error!void {
+        switch (mem.mod) {
+            .off => |offset| {
+                switch (mem.base) {
+                    .reg => |seg| try w.print("{f}:0x{x}", .{ seg, offset }),
+                    else => try w.print("ds:0x{x}", .{offset}),
+                }
+            },
+            .rm => |rm| {
+                if (rm.size != .none) {
+                    try w.print("{f} ", .{rm.size});
+                }
+                if (mem.base == .rip) {
+                    try w.writeAll("[rip");
+                    if (rm.disp != 0) {
+                        const sign_ch: u8 = if (rm.disp < 0) '-' else '+';
+                        try w.print(" {c} 0x{x}", .{ sign_ch, @abs(rm.disp) });
+                    }
+                    try w.writeByte(']');
+                    return;
+                }
+                try w.writeByte('[');
+                var any = true;
+                switch (mem.base) {
+                    .none => any = false,
+                    .reg => |reg| try w.print("{f}", .{reg}),
+                    .frame => |fi| try w.print("{f}", .{fi}),
+                    .table => try w.writeAll("Table"),
+                    .rip => try w.writeAll("rip"),
+                    .rip_inst => |idx| try w.print("RipInst({d})", .{idx}),
+                    .nav => |nav| try w.print("Nav({d})", .{nav}),
+                    .uav => |uav| try w.print("Uav({d})", .{uav}),
+                    .lazy_sym => |ls| try w.print("LazySym({t}, {d})", .{ ls.kind, ls.ty }),
+                    .extern_func => |ef| try w.print("ExternFunc({d})", .{ef}),
+                    .sym => |sym| try w.print("Sym({d})", .{sym}),
+                }
+                if (rm.index != .none) {
+                    if (any) try w.writeAll(" + ");
+                    try w.print("{f} * {d}", .{ rm.index, rm.scale.toFactor() });
+                    any = true;
+                }
+                if (rm.disp != 0 or !any) {
+                    if (any) {
+                        const sign_ch: u8 = if (rm.disp < 0) '-' else '+';
+                        try w.print(" {c} ", .{sign_ch});
+                    } else if (rm.disp < 0) {
+                        try w.writeByte('-');
+                    }
+                    try w.print("0x{x}", .{@abs(rm.disp)});
+                }
+                try w.writeByte(']');
+            },
+        }
+    }
+};
+
+pub const Immediate = union(enum) {
+    signed: i32,
+    unsigned: u64,
+    nav: NavOffset,
+    uav: UavIndex,
+    lazy_sym: LazySymbol,
+    extern_func: StringIndex,
+    sym: SymbolIndex,
+
+    pub fn u(x: u64) Immediate {
+        return .{ .unsigned = x };
+    }
+
+    pub fn s(x: i32) Immediate {
+        return .{ .signed = x };
+    }
+
+    pub fn asSigned(imm: Immediate, bit_size: u64) i64 {
+        return switch (imm) {
+            .signed => |x| switch (bit_size) {
+                1, 8 => @as(i8, @intCast(x)),
+                16 => @as(i16, @intCast(x)),
+                32, 64 => @as(i64, x),
+                else => unreachable,
+            },
+            .unsigned => |x| switch (bit_size) {
+                1, 8 => @as(i8, @bitCast(@as(u8, @intCast(x)))),
+                16 => @as(i16, @bitCast(@as(u16, @intCast(x)))),
+                32 => @as(i32, @bitCast(@as(u32, @intCast(x)))),
+                64 => @as(i64, @bitCast(x)),
+                else => unreachable,
+            },
+            else => unreachable,
+        };
+    }
+
+    pub fn asUnsigned(imm: Immediate, bit_size: u64) u64 {
+        return switch (imm) {
+            .signed => |x| switch (bit_size) {
+                1, 8 => @as(u8, if (x < 0) @bitCast(@as(i8, @intCast(x))) else @intCast(x)),
+                16 => @as(u16, if (x < 0) @bitCast(@as(i16, @intCast(x))) else @intCast(x)),
+                32 => @as(u32, if (x < 0) @bitCast(x) else @intCast(x)),
+                64 => @as(u64, if (x < 0) @bitCast(@as(i64, x)) else @intCast(x)),
+                else => unreachable,
+            },
+            .unsigned => |x| switch (bit_size) {
+                1, 8 => @as(u8, @intCast(x)),
+                16 => @as(u16, @intCast(x)),
+                32 => @as(u32, @intCast(x)),
+                64 => x,
+                else => unreachable,
+            },
+            else => unreachable,
+        };
+    }
+
+    pub fn format(imm: Immediate, writer: &Writer) Writer.Error!void {
+        switch (imm) {
+            .signed => |v| try writer.print("{d}", .{v}),
+            .unsigned => |v| try writer.print("{d}", .{v}),
+            .nav => |nav_off| try writer.print("Nav({d}) + {d}", .{ nav_off.index, nav_off.off }),
+            .uav => |uav| try writer.print("Uav({d})", .{uav}),
+            .lazy_sym => |ls| try writer.print("LazySym({t}, {d})", .{ ls.kind, ls.ty }),
+            .extern_func => |ef| try writer.print("ExternFunc({d})", .{ef}),
+            .sym => |sym| try writer.print("Sym({d})", .{sym}),
+        }
+    }
+};
+
+// ---- Unit Tests -------------------------------------------------------------
+
+test "Condition compare operators, negate, and commute" {
+    try std.testing.expectEqual(Condition.ge, Condition.fromCompareOperator(.signed, .gte));
+    try std.testing.expectEqual(Condition.ae, Condition.fromCompareOperator(.unsigned, .gte));
+    try std.testing.expectEqual(Condition.l, Condition.fromCompareOperatorSigned(.lt));
+    try std.testing.expectEqual(Condition.b, Condition.fromCompareOperatorUnsigned(.lt));
+
+    inline for (@typeInfo(Condition).@"enum".field_values) |val| {
+        const c: Condition = @fromBackingInt(val);
+        try std.testing.expectEqual(c, c.negate().negate());
+    }
+    try std.testing.expectEqual(Condition.l, Condition.g.commute());
+    try std.testing.expectEqual(Condition.be, Condition.ae.commute());
+    try std.testing.expectEqual(Condition.e, Condition.e.commute());
+}
+
+test "Register id, enc, lowEnc, highEnc, isExtended, bitSize, and bank conversions" {
+    try std.testing.expect(Register.al.id() == Register.ax.id());
+    try std.testing.expect(Register.ah.id() != Register.spl.id());
+    try std.testing.expect(Register.ax.id() == Register.eax.id());
+    try std.testing.expect(Register.eax.id() == Register.rax.id());
+
+    try std.testing.expect(Register.ymm0.id() == 0b10000);
+    try std.testing.expect(Register.ymm0.id() != Register.rax.id());
+    try std.testing.expect(Register.xmm0.id() == Register.ymm0.id());
+    try std.testing.expect(Register.zmm31.id() == Register.xmm31.id());
+    try std.testing.expect(Register.xmm0.id() != Register.mm0.id());
+    try std.testing.expect(Register.mm0.id() != Register.st0.id());
+    try std.testing.expect(Register.k0.id() != Register.xmm0.id());
+
+    try std.testing.expect(Register.al.enc() == Register.ax.enc());
+    try std.testing.expect(Register.ah.enc() == Register.spl.enc());
+    try std.testing.expect(Register.ax.enc() == Register.eax.enc());
+    try std.testing.expect(Register.eax.enc() == Register.rax.enc());
+    try std.testing.expect(Register.ymm0.enc() == Register.rax.enc());
+    try std.testing.expect(Register.xmm0.enc() == Register.ymm0.enc());
+    try std.testing.expect(Register.es.enc() == Register.rax.enc());
+
+    try std.testing.expectEqual(@as(u3, 4), Register.r12.lowEnc());
+    try std.testing.expectEqual(@as(u2, 1), Register.r12.highEnc());
+    try std.testing.expectEqual(@as(u3, 7), Register.zmm31.lowEnc());
+    try std.testing.expectEqual(@as(u2, 3), Register.zmm31.highEnc());
+    try std.testing.expect(Register.r12.isExtended());
+    try std.testing.expect(Register.xmm15.isExtended());
+    try std.testing.expect(!Register.rbx.isExtended());
+    try std.testing.expect(!Register.k7.isExtended());
+
+    try std.testing.expectEqual(@as(u64, 64), Register.r15.bitSize());
+    try std.testing.expectEqual(@as(u64, 32), Register.r15d.bitSize());
+    try std.testing.expectEqual(@as(u64, 16), Register.r15w.bitSize());
+    try std.testing.expectEqual(@as(u64, 8), Register.r15b.bitSize());
+    try std.testing.expectEqual(@as(u64, 8), Register.bh.bitSize());
+    try std.testing.expectEqual(@as(u64, 128), Register.xmm7.bitSize());
+    try std.testing.expectEqual(@as(u64, 256), Register.ymm7.bitSize());
+    try std.testing.expectEqual(@as(u64, 512), Register.zmm7.bitSize());
+    try std.testing.expectEqual(@as(u64, 32), Register.eflags.bitSize());
+    try std.testing.expectEqual(@as(u64, 64), Register.rip.bitSize());
+
+    try std.testing.expectEqual(Register.r13, Register.r13b.to64());
+    try std.testing.expectEqual(Register.r13d, Register.r13.to32());
+    try std.testing.expectEqual(Register.r13w, Register.r13d.to16());
+    try std.testing.expectEqual(Register.r13b, Register.r13w.to8());
+    try std.testing.expectEqual(Register.rcx, Register.ch.to64());
+    try std.testing.expectEqual(Register.xmm19, Register.zmm19.to128());
+    try std.testing.expectEqual(Register.ymm19, Register.xmm19.to256());
+    try std.testing.expectEqual(Register.zmm19, Register.ymm19.to512());
+}
+
+test "Register classes, DWARF opcodes, FrameIndex, Memory, Immediate, and {f} formatting" {
+    try std.testing.expect(Register.r11.isClass(.general_purpose));
+    try std.testing.expect(Register.rdx.isClass(.gphi));
+    try std.testing.expect(!Register.dil.isClass(.gphi));
+    try std.testing.expect(Register.ymm11.isClass(.sse));
+    try std.testing.expect(Register.k3.isClass(.mask));
+    try std.testing.expect(Register.mm3.isClass(.mmx));
+    try std.testing.expect(Register.st3.isClass(.x87));
+    try std.testing.expect(Register.fs.isClass(.segment));
+    try std.testing.expect(Register.eflags.isClass(.flags));
+    try std.testing.expect(Register.cr3.isClass(.cr));
+    try std.testing.expect(Register.dr7.isClass(.dr));
+
+    // System V x86_64 DWARF register numbers: rax=0, rdx=1, rcx=2, rbx=3, rsi=4, rdi=5, rbp=6, rsp=7, rip=16, xmm0=17
+    try std.testing.expectEqual(@as(u7, 0), Register.rax.dwarfNum());
+    try std.testing.expectEqual(@as(u7, 1), Register.rdx.dwarfNum());
+    try std.testing.expectEqual(@as(u7, 2), Register.rcx.dwarfNum());
+    try std.testing.expectEqual(@as(u7, 6), Register.rbp.dwarfNum());
+    try std.testing.expectEqual(@as(u7, 7), Register.rsp.dwarfNum());
+    try std.testing.expectEqual(@as(u7, 15), Register.r15.dwarfNum());
+    try std.testing.expectEqual(@as(u7, 16), Register.rip.dwarfNum());
+    try std.testing.expectEqual(@as(u7, 17), Register.xmm0.dwarfNum());
+    try std.testing.expectEqual(@as(u8, 0x50), Register.rax.dwarfLocOp());
+    try std.testing.expectEqual(@as(u8, 0x57), Register.rsp.dwarfLocOp());
+    try std.testing.expectEqual(@as(u8, 0x90), Register.xmm15.dwarfLocOp());
+
+    try std.testing.expectFmt("r14d", "{f}", .{Register.r14d});
+    try std.testing.expectFmt("FrameIndex.stack_frame", "{f}", .{FrameIndex.stack_frame});
+    const slot_fi: FrameIndex = @fromBackingInt(9);
+    try std.testing.expectFmt("FrameIndex(9)", "{f}", .{slot_fi});
+
+    const m_sib = Memory.sib(.qword, .{
+        .base = .{ .reg = .rbp },
+        .scale_index = .{ .scale = 8, .index = .rcx },
+        .disp = -16,
+    });
+    try std.testing.expectFmt("qword ptr [rbp + rcx * 8 - 0x10]", "{f}", .{m_sib});
+
+    const m_rip = Memory.rip(.dword, 32);
+    try std.testing.expectFmt("dword ptr [rip + 0x20]", "{f}", .{m_rip});
+
+    try std.testing.expectFmt("-42", "{f}", .{Immediate.s(-42)});
+    try std.testing.expectFmt("1024", "{f}", .{Immediate.u(1024)});
+    try std.testing.expectEqual(@as(i64, -1), Immediate.u(0xff).asSigned(8));
+    try std.testing.expectEqual(@as(u64, 0xffffffff), Immediate.s(-1).asUnsigned(32));
+}

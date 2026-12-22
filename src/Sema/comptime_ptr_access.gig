@@ -1,0 +1,110 @@
+//! Comptime pointer load & store helpers (`Sema/comptime_ptr_access.gig`).
+//!
+//! Pure-Gig port of `src/Sema/comptime_ptr_access.zig` backed by `InternPool`
+//! and `mutable_value.ValuePool`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+const InternPool = @import("../InternPool.gig");
+const Value = @import("../Value.gig");
+const mv = @import("../mutable_value.gig");
+
+pub const LoadResult = union(enum) {
+    val: InternPool.Index,
+    invalid_deref: void,
+};
+
+/// Loads an immutable or comptime-allocated value through an `InternPool` pointer value.
+pub fn loadComptimePtr(
+    gpa: Allocator,
+    ip_in: unique InternPool,
+    pool: &mv.MutableValuePool,
+    ptr_val: InternPool.Index,
+) region(ip_in) Allocator.Error!(unique InternPool, LoadResult) {
+    var ip = move ip_in;
+    const inner = Value.fromInterned(ptr_val).unwrapGigVal(&ip).toIntern();
+    if (ip.indexToKey(inner) != .ptr) return .{ move ip, .{ .invalid_deref = {} } };
+    const pk = ip.indexToKey(inner).ptr;
+
+    switch (pk.base_addr) {
+        .nav => |n| {
+            const nav = ip.getNav(n);
+            if (nav.val == .none) return .{ move ip, .{ .invalid_deref = {} } };
+            return .{ move ip, .{ .val = nav.val } };
+        },
+        .uav => |u| return .{ move ip, .{ .val = u.val } },
+        .comptime_alloc => |slot_id| {
+            ip, const mat = try materializeNodeToIntern(gpa, move ip, pool, slot_id);
+            return .{ move ip, .{ .val = mat } };
+        },
+        .field => |bi| {
+            ip, const base_res = try loadComptimePtr(gpa, move ip, pool, bi.base);
+            switch (base_res) {
+                .val => |bv| {
+                    if (Value.fromInterned(bv).elemValueAt(&ip, @intCast(bi.index))) |fv| {
+                        return .{ move ip, .{ .val = fv.toIntern() } };
+                    }
+                    return .{ move ip, .{ .invalid_deref = {} } };
+                },
+                .invalid_deref => return .{ move ip, .{ .invalid_deref = {} } },
+            }
+        },
+        .arr_elem => |bi| {
+            ip, const base_res = try loadComptimePtr(gpa, move ip, pool, bi.base);
+            switch (base_res) {
+                .val => |bv| {
+                    if (Value.fromInterned(bv).elemValueAt(&ip, @intCast(bi.index))) |ev| {
+                        return .{ move ip, .{ .val = ev.toIntern() } };
+                    }
+                    return .{ move ip, .{ .invalid_deref = {} } };
+                },
+                .invalid_deref => return .{ move ip, .{ .invalid_deref = {} } },
+            }
+        },
+        else => return .{ move ip, .{ .invalid_deref = {} } },
+    }
+}
+
+pub fn materializeNodeToIntern(
+    gpa: Allocator,
+    ip_in: unique InternPool,
+    pool: &mv.MutableValuePool,
+    node_id: mv.NodeId,
+) region(ip_in) Allocator.Error!(unique InternPool, InternPool.Index) {
+    _ = gpa;
+    var ip = move ip_in;
+    switch (pool.get(node_id)) {
+        .undef => return .{ move ip, .undef },
+        .interned => |idx| return .{ move ip, @fromBackingInt(idx) },
+        .bool_val => |b| return .{ move ip, if (b) .bool_true else .bool_false },
+        .int_u64 => |x| {
+            ip, const v = try ip.get(.{ .int = .{ .ty = .comptime_int_type, .storage = .{ .u64 = x } } });
+            return .{ move ip, v };
+        },
+        .int_i64 => |x| {
+            ip, const v = try ip.get(.{ .int = .{ .ty = .comptime_int_type, .storage = .{ .i64 = x } } });
+            return .{ move ip, v };
+        },
+        .float => |x| {
+            ip, const v = try ip.get(.{ .float = .{ .ty = .comptime_float_type, .storage = .{ .f64 = x } } });
+            return .{ move ip, v };
+        },
+        .opt_null => return .{ move ip, .null_value },
+        .opt_payload => |child| return materializeNodeToIntern(ip.gpa, move ip, pool, child),
+        else => return .{ move ip, .undef },
+    }
+}
+
+test "comptime_ptr_access loads UAV and comptime_alloc pointers" {
+    const gpa = std.testing.allocator;
+    var ip = try InternPool.init(gpa);
+    var pool = mv.MutableValuePool.init(gpa);
+
+    pool, const slot = try pool.put(.{ .int_u64 = 99 });
+    ip, const ptr_ty = try ip.get(.{ .ptr_type = .{ .child = .comptime_int_type, .flags = .{ .size = .one, .is_const = false } } });
+    ip, const ptr_val = try ip.get(.{ .ptr = .{ .ty = ptr_ty, .base_addr = .{ .comptime_alloc = slot } } });
+
+    ip, const loaded = try loadComptimePtr(gpa, move ip, &pool, ptr_val);
+    try std.testing.expectEqual(@as(u64, 99), Value.fromInterned(loaded.val).toUnsignedInt(&ip));
+}

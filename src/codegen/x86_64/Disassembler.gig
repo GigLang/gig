@@ -1,0 +1,1050 @@
+//! Pure-Gig x86_64 machine-code disassembler (`src/codegen/x86_64/Disassembler.gig`).
+//!
+//! Port of `src/codegen/x86_64/Disassembler.zig` using value-typed cursor state
+//! (`next(dis) -> Error!(Disassembler, ?Instruction)`) with zero `unsafe` blocks.
+//! Supports legacy/REX/mandatory SSE prefixes (`0x66`, `0xF2`, `0xF3`), 1/2/3-byte
+//! opcodes, ModR/M, SIB, `disp8`/`disp32`, RIP-relative addressing, `moffs`,
+//! `imm8`/`imm16`/`imm32`/`imm64`, GPRs (including `ah`..`bh` vs `spl`..`dil`),
+//! and SSE/MMX/x87/segment/control/debug registers.
+
+const std = @import("std");
+const testing = std.testing;
+const Writer = std.Io.Writer;
+
+const bits = @import("bits.gig");
+const Encoding = @import("Encoding.gig");
+const encoder = @import("encoder.gig");
+
+const Immediate = Instruction.Immediate;
+const Instruction = encoder.Instruction;
+const LegacyPrefixes = encoder.LegacyPrefixes;
+const Memory = Instruction.Memory;
+const Register = bits.Register;
+const Rex = encoder.Rex;
+
+pub const Disassembler = @This();
+
+pub const Error = error{
+    EndOfStream,
+    ReadFailed,
+    LegacyPrefixAfterRex,
+    UnknownOpcode,
+    Overflow,
+    Todo,
+};
+
+code: []u8,
+pos: usize = 0,
+
+pub fn init(code: []u8) Disassembler {
+    return .{ .code = code, .pos = 0 };
+}
+
+/// Decodes the next x86_64 `Instruction` from `dis.code[dis.pos..]`, returning
+/// `(advanced_dis, null)` cleanly when positioned at the end of the stream.
+pub fn next(dis_in: Disassembler) Error!(Disassembler, ?Instruction) {
+    if (dis_in.pos >= dis_in.code.len) {
+        return .{ dis_in, null };
+    }
+
+    var dis, const prefixes = try dis_in.parsePrefixes();
+    dis, const enc_res = try dis.parseEncoding(prefixes);
+    const matched = enc_res orelse return error.UnknownOpcode;
+    const enc = matched.enc;
+    const eff_prefixes = matched.eff_prefixes;
+    const inst_prefix = matched.inst_prefix;
+
+    switch (enc.data.op_en) {
+        .z => return .{ dis, makeInst(enc, .{ .prefix = inst_prefix }) },
+
+        .o => {
+            const reg_low_enc: u3 = @truncate(dis.code[dis.pos - 1]);
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .reg = parseRegister(reg_low_enc, eff_prefixes.rex.b, eff_prefixes.rex, enc.data.ops[0]) },
+                }),
+            };
+        },
+
+        .zo => {
+            const reg_low_enc: u3 = @truncate(dis.code[dis.pos - 1]);
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .reg = enc.data.ops[0].toReg() },
+                    .op2 = .{ .reg = parseRegister(reg_low_enc, eff_prefixes.rex.b, eff_prefixes.rex, enc.data.ops[1]) },
+                }),
+            };
+        },
+
+        .oz => {
+            const reg_low_enc: u3 = @truncate(dis.code[dis.pos - 1]);
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .reg = parseRegister(reg_low_enc, eff_prefixes.rex.b, eff_prefixes.rex, enc.data.ops[0]) },
+                    .op2 = .{ .reg = enc.data.ops[1].toReg() },
+                }),
+            };
+        },
+
+        .oi => {
+            const reg_low_enc: u3 = @truncate(dis.code[dis.pos - 1]);
+            dis, const imm = try dis.parseImm(enc.data.ops[1]);
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .reg = parseRegister(reg_low_enc, eff_prefixes.rex.b, eff_prefixes.rex, enc.data.ops[0]) },
+                    .op2 = .{ .imm = imm },
+                }),
+            };
+        },
+
+        .i, .d => {
+            dis, const imm = try dis.parseImm(enc.data.ops[0]);
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .imm = imm },
+                }),
+            };
+        },
+
+        .zi => {
+            dis, const imm = try dis.parseImm(enc.data.ops[1]);
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .reg = enc.data.ops[0].toReg() },
+                    .op2 = .{ .imm = imm },
+                }),
+            };
+        },
+
+        .ii => {
+            dis, const imm1 = try dis.parseImm(enc.data.ops[0]);
+            dis, const imm2 = try dis.parseImm(enc.data.ops[1]);
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .imm = imm1 },
+                    .op2 = .{ .imm = imm2 },
+                }),
+            };
+        },
+
+        .ia => {
+            dis, const imm = try dis.parseImm(enc.data.ops[0]);
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .imm = imm },
+                    .op2 = .{ .reg = .eax },
+                }),
+            };
+        },
+
+        .m, .mi, .m1, .mc => {
+            dis, const modrm = try dis.parseModRmByte();
+            const act_enc = Encoding.findByOpcode(enc.opcode(), .{
+                .legacy = eff_prefixes.legacy,
+                .rex = eff_prefixes.rex,
+            }, modrm.op1) orelse return error.UnknownOpcode;
+
+            const sib: ?Sib = if (modrm.sib()) blk: {
+                dis, const parsed_sib = try dis.parseSibByte();
+                break :blk parsed_sib;
+            } else null;
+
+            if (modrm.direct()) {
+                const op2: Instruction.Operand = switch (act_enc.data.op_en) {
+                    .mi => blk: {
+                        dis, const imm = try dis.parseImm(act_enc.data.ops[1]);
+                        break :blk .{ .imm = imm };
+                    },
+                    .m1 => .{ .imm = Immediate.u(1) },
+                    .mc => .{ .reg = .cl },
+                    .m => .none,
+                    else => unreachable,
+                };
+                return .{
+                    dis,
+                    makeInst(act_enc, .{
+                        .prefix = inst_prefix,
+                        .op1 = .{ .reg = parseRegister(modrm.op2, eff_prefixes.rex.b, eff_prefixes.rex, act_enc.data.ops[0]) },
+                        .op2 = op2,
+                    }),
+                };
+            }
+
+            dis, const disp = try dis.parseDisplacement(modrm, sib);
+            const op2: Instruction.Operand = switch (act_enc.data.op_en) {
+                .mi => blk: {
+                    dis, const imm = try dis.parseImm(act_enc.data.ops[1]);
+                    break :blk .{ .imm = imm };
+                },
+                .m1 => .{ .imm = Immediate.u(1) },
+                .mc => .{ .reg = .cl },
+                .m => .none,
+                else => unreachable,
+            };
+
+            const mem_size = if (act_enc.data.ops[0] == .m)
+                Memory.PtrSize.none
+            else
+                Memory.PtrSize.fromBitSize(act_enc.data.ops[0].memBitSize());
+
+            if (modrm.rip()) {
+                return .{
+                    dis,
+                    makeInst(act_enc, .{
+                        .prefix = inst_prefix,
+                        .op1 = .{ .mem = Memory.initRip(mem_size, disp) },
+                        .op2 = op2,
+                    }),
+                };
+            }
+
+            const scale_index = if (sib) |info| info.scaleIndex(eff_prefixes.rex) else null;
+            const base_reg = if (sib) |info|
+                info.baseReg(modrm, eff_prefixes)
+            else
+                parseGpRegister(modrm.op2, eff_prefixes.rex.b, eff_prefixes.rex, 64);
+
+            return .{
+                dis,
+                makeInst(act_enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .mem = Memory.initSib(mem_size, .{
+                        .base = if (base_reg) |br| .{ .reg = br } else .none,
+                        .scale_index = scale_index,
+                        .disp = disp,
+                    }) },
+                    .op2 = op2,
+                }),
+            };
+        },
+
+        .fd => {
+            const seg = segmentRegister(eff_prefixes.legacy);
+            dis, const offset = try dis.parseOffset();
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .reg = enc.data.ops[0].toReg() },
+                    .op2 = .{ .mem = Memory.initMoffs(seg, offset) },
+                }),
+            };
+        },
+
+        .td => {
+            const seg = segmentRegister(eff_prefixes.legacy);
+            dis, const offset = try dis.parseOffset();
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .mem = Memory.initMoffs(seg, offset) },
+                    .op2 = .{ .reg = enc.data.ops[1].toReg() },
+                }),
+            };
+        },
+
+        .mr, .mri, .mrc => {
+            dis, const modrm = try dis.parseModRmByte();
+            const sib: ?Sib = if (modrm.sib()) blk: {
+                dis, const parsed_sib = try dis.parseSibByte();
+                break :blk parsed_sib;
+            } else null;
+
+            if (modrm.direct()) {
+                const op3: Instruction.Operand = switch (enc.data.op_en) {
+                    .mri => blk: {
+                        dis, const imm = try dis.parseImm(enc.data.ops[2]);
+                        break :blk .{ .imm = imm };
+                    },
+                    .mrc => .{ .reg = .cl },
+                    .mr => .none,
+                    else => unreachable,
+                };
+                return .{
+                    dis,
+                    makeInst(enc, .{
+                        .prefix = inst_prefix,
+                        .op1 = .{ .reg = parseRegister(modrm.op2, eff_prefixes.rex.b, eff_prefixes.rex, enc.data.ops[0]) },
+                        .op2 = .{ .reg = parseRegister(modrm.op1, eff_prefixes.rex.r, eff_prefixes.rex, enc.data.ops[1]) },
+                        .op3 = op3,
+                    }),
+                };
+            }
+
+            const dst_bit_size = enc.data.ops[0].memBitSize();
+            dis, const disp = try dis.parseDisplacement(modrm, sib);
+            const op3: Instruction.Operand = switch (enc.data.op_en) {
+                .mri => blk: {
+                    dis, const imm = try dis.parseImm(enc.data.ops[2]);
+                    break :blk .{ .imm = imm };
+                },
+                .mrc => .{ .reg = .cl },
+                .mr => .none,
+                else => unreachable,
+            };
+
+            if (modrm.rip()) {
+                return .{
+                    dis,
+                    makeInst(enc, .{
+                        .prefix = inst_prefix,
+                        .op1 = .{ .mem = Memory.initRip(Memory.PtrSize.fromBitSize(dst_bit_size), disp) },
+                        .op2 = .{ .reg = parseRegister(modrm.op1, eff_prefixes.rex.r, eff_prefixes.rex, enc.data.ops[1]) },
+                        .op3 = op3,
+                    }),
+                };
+            }
+
+            const scale_index = if (sib) |info| info.scaleIndex(eff_prefixes.rex) else null;
+            const base_reg = if (sib) |info|
+                info.baseReg(modrm, eff_prefixes)
+            else
+                parseGpRegister(modrm.op2, eff_prefixes.rex.b, eff_prefixes.rex, 64);
+
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .mem = Memory.initSib(Memory.PtrSize.fromBitSize(dst_bit_size), .{
+                        .base = if (base_reg) |br| .{ .reg = br } else .none,
+                        .scale_index = scale_index,
+                        .disp = disp,
+                    }) },
+                    .op2 = .{ .reg = parseRegister(modrm.op1, eff_prefixes.rex.r, eff_prefixes.rex, enc.data.ops[1]) },
+                    .op3 = op3,
+                }),
+            };
+        },
+
+        .rm, .rmi => {
+            dis, const modrm = try dis.parseModRmByte();
+            const sib: ?Sib = if (modrm.sib()) blk: {
+                dis, const parsed_sib = try dis.parseSibByte();
+                break :blk parsed_sib;
+            } else null;
+
+            if (modrm.direct()) {
+                const op3: Instruction.Operand = switch (enc.data.op_en) {
+                    .rm => .none,
+                    .rmi => blk: {
+                        dis, const imm = try dis.parseImm(enc.data.ops[2]);
+                        break :blk .{ .imm = imm };
+                    },
+                    else => unreachable,
+                };
+                return .{
+                    dis,
+                    makeInst(enc, .{
+                        .prefix = inst_prefix,
+                        .op1 = .{ .reg = parseRegister(modrm.op1, eff_prefixes.rex.r, eff_prefixes.rex, enc.data.ops[0]) },
+                        .op2 = .{ .reg = parseRegister(modrm.op2, eff_prefixes.rex.b, eff_prefixes.rex, enc.data.ops[1]) },
+                        .op3 = op3,
+                    }),
+                };
+            }
+
+            const mem_size: Memory.PtrSize = if (enc.data.ops[1] == .m)
+                Memory.PtrSize.fromBitSize(enc.data.ops[0].regBitSize())
+            else
+                Memory.PtrSize.fromBitSize(enc.data.ops[1].memBitSize());
+
+            dis, const disp = try dis.parseDisplacement(modrm, sib);
+            const op3: Instruction.Operand = switch (enc.data.op_en) {
+                .rmi => blk: {
+                    dis, const imm = try dis.parseImm(enc.data.ops[2]);
+                    break :blk .{ .imm = imm };
+                },
+                .rm => .none,
+                else => unreachable,
+            };
+
+            if (modrm.rip()) {
+                return .{
+                    dis,
+                    makeInst(enc, .{
+                        .prefix = inst_prefix,
+                        .op1 = .{ .reg = parseRegister(modrm.op1, eff_prefixes.rex.r, eff_prefixes.rex, enc.data.ops[0]) },
+                        .op2 = .{ .mem = Memory.initRip(mem_size, disp) },
+                        .op3 = op3,
+                    }),
+                };
+            }
+
+            const scale_index = if (sib) |info| info.scaleIndex(eff_prefixes.rex) else null;
+            const base_reg = if (sib) |info|
+                info.baseReg(modrm, eff_prefixes)
+            else
+                parseGpRegister(modrm.op2, eff_prefixes.rex.b, eff_prefixes.rex, 64);
+
+            return .{
+                dis,
+                makeInst(enc, .{
+                    .prefix = inst_prefix,
+                    .op1 = .{ .reg = parseRegister(modrm.op1, eff_prefixes.rex.r, eff_prefixes.rex, enc.data.ops[0]) },
+                    .op2 = .{ .mem = Memory.initSib(mem_size, .{
+                        .base = if (base_reg) |br| .{ .reg = br } else .none,
+                        .scale_index = scale_index,
+                        .disp = disp,
+                    }) },
+                    .op3 = op3,
+                }),
+            };
+        },
+
+        .rm0, .vm, .vmi, .rvm, .rvmr, .rvmi, .mvr, .rmv => return error.Todo,
+    }
+}
+
+const InstArgs = struct {
+    prefix: Instruction.Prefix = .none,
+    op1: Instruction.Operand = .none,
+    op2: Instruction.Operand = .none,
+    op3: Instruction.Operand = .none,
+    op4: Instruction.Operand = .none,
+};
+
+fn makeInst(encoding: Encoding, args: InstArgs) Instruction {
+    return .{
+        .encoding = encoding,
+        .prefix = args.prefix,
+        .ops = .{ args.op1, args.op2, args.op3, args.op4 },
+    };
+}
+
+const Prefixes = Encoding.PrefixState;
+
+const MatchedEncoding = struct {
+    enc: Encoding,
+    eff_prefixes: Prefixes,
+    inst_prefix: Instruction.Prefix,
+};
+
+fn parsePrefixes(dis_in: Disassembler) Error!(Disassembler, Prefixes) {
+    const rex_prefix_mask: u4 = 0b0100;
+    var dis = dis_in;
+    var res: Prefixes = .{};
+
+    while (true) {
+        if (dis.pos >= dis.code.len) return error.EndOfStream;
+        const next_byte = dis.code[dis.pos];
+        dis.pos += 1;
+
+        switch (next_byte) {
+            0xf0, 0xf2, 0xf3, 0x2e, 0x36, 0x26, 0x64, 0x65, 0x3e, 0x66, 0x67 => {
+                if (res.rex.present) return error.LegacyPrefixAfterRex;
+                switch (next_byte) {
+                    0xf0 => res.legacy.prefix_f0 = true,
+                    0xf2 => res.legacy.prefix_f2 = true,
+                    0xf3 => res.legacy.prefix_f3 = true,
+                    0x2e => res.legacy.prefix_2e = true,
+                    0x36 => res.legacy.prefix_36 = true,
+                    0x26 => res.legacy.prefix_26 = true,
+                    0x64 => res.legacy.prefix_64 = true,
+                    0x65 => res.legacy.prefix_65 = true,
+                    0x3e => res.legacy.prefix_3e = true,
+                    0x66 => res.legacy.prefix_66 = true,
+                    0x67 => res.legacy.prefix_67 = true,
+                    else => unreachable,
+                }
+            },
+            else => {
+                if (rex_prefix_mask == @as(u4, @truncate(next_byte >> 4))) {
+                    res.rex.w = next_byte & 0b1000 != 0;
+                    res.rex.r = next_byte & 0b0100 != 0;
+                    res.rex.x = next_byte & 0b0010 != 0;
+                    res.rex.b = next_byte & 0b0001 != 0;
+                    res.rex.present = true;
+                    continue;
+                }
+                dis.pos -= 1;
+                break;
+            },
+        }
+    }
+
+    return .{ dis, res };
+}
+
+fn instructionPrefixFromLegacy(legacy: LegacyPrefixes) Instruction.Prefix {
+    if (legacy.prefix_f0) return .lock;
+    if (legacy.prefix_f2) return .repne;
+    if (legacy.prefix_f3) return .rep;
+    return .none;
+}
+
+fn parseEncoding(dis_in: Disassembler, prefixes: Prefixes) Error!(Disassembler, ?MatchedEncoding) {
+    const o_mask: u8 = 0b1111_1000;
+    var dis = dis_in;
+    var opcode: [4]u8 = @splat(0);
+
+    var opc_count: usize = 0;
+    while (opc_count < 3) : (opc_count += 1) {
+        if (dis.pos >= dis.code.len) return error.EndOfStream;
+        const byte = dis.code[dis.pos];
+        opcode[opc_count] = byte;
+        dis.pos += 1;
+
+        if (opc_count == 0 and byte == 0x0f) {
+            // Escape to 2-byte / 3-byte opcode map (`0F ...`)
+            continue;
+        }
+        if (opc_count == 1 and opcode[0] == 0x0f and (byte == 0x38 or byte == 0x3a)) {
+            // Escape to 3-byte opcode map (`0F 38 xx` or `0F 3A xx`)
+            continue;
+        }
+
+        if (opc_count > 0) {
+            // Multi-byte opcode: first check mandatory SSE/SSE2 prefixes (`F2`, `F3`, `66`).
+            if (tryMandatoryPrefixMatch(opcode[0 .. opc_count + 1], prefixes)) |matched| {
+                return .{ dis, matched };
+            }
+            if (Encoding.findByOpcode(opcode[0 .. opc_count + 1], prefixes, null)) |enc| {
+                return .{ dis, .{
+                    .enc = enc,
+                    .eff_prefixes = prefixes,
+                    .inst_prefix = instructionPrefixFromLegacy(prefixes.legacy),
+                } };
+            }
+            // Check `+rd` on 2-byte opcodes such as `bswap` (`0F C8+rd`)
+            var masked = opcode;
+            masked[opc_count] &= o_mask;
+            if (Encoding.findByOpcode(masked[0 .. opc_count + 1], prefixes, null)) |enc| {
+                if (enc.data.op_en == .o or enc.data.op_en == .oi or enc.data.op_en == .oz or enc.data.op_en == .zo) {
+                    return .{ dis, .{
+                        .enc = enc,
+                        .eff_prefixes = prefixes,
+                        .inst_prefix = instructionPrefixFromLegacy(prefixes.legacy),
+                    } };
+                }
+            }
+            return .{ dis, null };
+        } else {
+            // Single-byte opcode (also check `pause` = `F3 90`)
+            if (tryMandatoryPrefixMatch(opcode[0..1], prefixes)) |matched| {
+                return .{ dis, matched };
+            }
+            if (Encoding.findByOpcode(opcode[0..1], prefixes, null)) |enc| {
+                return .{ dis, .{
+                    .enc = enc,
+                    .eff_prefixes = prefixes,
+                    .inst_prefix = instructionPrefixFromLegacy(prefixes.legacy),
+                } };
+            }
+            const masked_one = [_]u8{opcode[0] & o_mask};
+            if (Encoding.findByOpcode(&masked_one, prefixes, null)) |enc| {
+                return .{ dis, .{
+                    .enc = enc,
+                    .eff_prefixes = prefixes,
+                    .inst_prefix = instructionPrefixFromLegacy(prefixes.legacy),
+                } };
+            }
+            return .{ dis, null };
+        }
+    }
+    return .{ dis, null };
+}
+
+fn tryMandatoryPrefixMatch(raw_opc: []u8, prefixes: Prefixes) ?MatchedEncoding {
+    var cand_opc: [5]u8 = @splat(0);
+    for (raw_opc, 0..) |b, i| {
+        cand_opc[i + 1] = b;
+    }
+    const cand_len = raw_opc.len + 1;
+
+    if (prefixes.legacy.prefix_f2) {
+        cand_opc[0] = 0xf2;
+        var eff = prefixes;
+        eff.legacy.prefix_f2 = false;
+        if (Encoding.findByOpcode(cand_opc[0..cand_len], eff, null)) |enc| {
+            return .{
+                .enc = enc,
+                .eff_prefixes = eff,
+                .inst_prefix = instructionPrefixFromLegacy(eff.legacy),
+            };
+        }
+    }
+    if (prefixes.legacy.prefix_f3) {
+        cand_opc[0] = 0xf3;
+        var eff = prefixes;
+        eff.legacy.prefix_f3 = false;
+        if (Encoding.findByOpcode(cand_opc[0..cand_len], eff, null)) |enc| {
+            return .{
+                .enc = enc,
+                .eff_prefixes = eff,
+                .inst_prefix = instructionPrefixFromLegacy(eff.legacy),
+            };
+        }
+    }
+    if (prefixes.legacy.prefix_66) {
+        cand_opc[0] = 0x66;
+        var eff = prefixes;
+        eff.legacy.prefix_66 = false;
+        if (Encoding.findByOpcode(cand_opc[0..cand_len], eff, null)) |enc| {
+            return .{
+                .enc = enc,
+                .eff_prefixes = eff,
+                .inst_prefix = instructionPrefixFromLegacy(eff.legacy),
+            };
+        }
+    }
+    return null;
+}
+
+fn parseRegister(low_enc: u3, is_extended: bool, rex: Rex, op_spec: Encoding.Op) Register {
+    return switch (op_spec.class()) {
+        .general_purpose => parseGpRegister(low_enc, is_extended, rex, op_spec.regBitSize()),
+        .sse => blk: {
+            const idx: u8 = (@as(u8, @intFromBool(is_extended)) << 3) | low_enc;
+            break :blk switch (op_spec.regBitSize()) {
+                128 => @fromBackingInt(@backingInt(Register.xmm0) + idx),
+                256 => @fromBackingInt(@backingInt(Register.ymm0) + idx),
+                else => unreachable,
+            };
+        },
+        .mmx => @fromBackingInt(@backingInt(Register.mm0) + low_enc),
+        .x87 => @fromBackingInt(@backingInt(Register.st0) + low_enc),
+        .segment => @fromBackingInt(@backingInt(Register.es) + low_enc),
+        .cr => @fromBackingInt(@backingInt(Register.cr0) + ((@as(u8, @intFromBool(is_extended)) << 3) | low_enc)),
+        .dr => @fromBackingInt(@backingInt(Register.dr0) + ((@as(u8, @intFromBool(is_extended)) << 3) | low_enc)),
+        else => unreachable,
+    };
+}
+
+fn parseGpRegister(low_enc: u3, is_extended: bool, rex: Rex, bit_size: u64) Register {
+    const reg_id: u8 = (@as(u8, @intFromBool(is_extended)) << 3) | low_enc;
+    const reg = @as(Register, @fromBackingInt(reg_id)).toBitSize(bit_size);
+    return switch (reg) {
+        .spl => if (rex.present or rex.isSet()) .spl else .ah,
+        .bpl => if (rex.present or rex.isSet()) .bpl else .ch,
+        .sil => if (rex.present or rex.isSet()) .sil else .dh,
+        .dil => if (rex.present or rex.isSet()) .dil else .bh,
+        else => reg,
+    };
+}
+
+fn takeUnsignedLittle(dis: Disassembler, comptime T: type) Error!(Disassembler, T) {
+    const n = @sizeOf(T);
+    if (dis.pos + n > dis.code.len) return error.EndOfStream;
+    var acc: T = 0;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const b: T = dis.code[dis.pos + i];
+        acc |= b << @intCast(i * 8);
+    }
+    return .{ .{ .code = dis.code, .pos = dis.pos + n }, acc };
+}
+
+fn parseImm(dis_in: Disassembler, kind: Encoding.Op) Error!(Disassembler, Immediate) {
+    return switch (kind) {
+        .imm8s, .rel8 => blk: {
+            const dis, const raw_u8 = try dis_in.takeUnsignedLittle(u8);
+            const v: i8 = @bitCast(raw_u8);
+            break :blk .{ dis, Immediate.s(v) };
+        },
+        .imm16s, .rel16 => blk: {
+            const dis, const raw_u16 = try dis_in.takeUnsignedLittle(u16);
+            const v: i16 = @bitCast(raw_u16);
+            break :blk .{ dis, Immediate.s(v) };
+        },
+        .imm32s, .rel32 => blk: {
+            const dis, const raw_u32 = try dis_in.takeUnsignedLittle(u32);
+            const v: i32 = @bitCast(raw_u32);
+            break :blk .{ dis, Immediate.s(v) };
+        },
+        .imm8 => blk: {
+            const dis, const v = try dis_in.takeUnsignedLittle(u8);
+            break :blk .{ dis, Immediate.u(v) };
+        },
+        .imm16 => blk: {
+            const dis, const v = try dis_in.takeUnsignedLittle(u16);
+            break :blk .{ dis, Immediate.u(v) };
+        },
+        .imm32 => blk: {
+            const dis, const v = try dis_in.takeUnsignedLittle(u32);
+            break :blk .{ dis, Immediate.u(v) };
+        },
+        .imm64 => blk: {
+            const dis, const v = try dis_in.takeUnsignedLittle(u64);
+            break :blk .{ dis, Immediate.u(v) };
+        },
+        else => unreachable,
+    };
+}
+
+fn parseOffset(dis_in: Disassembler) Error!(Disassembler, u64) {
+    return dis_in.takeUnsignedLittle(u64);
+}
+
+const ModRm = struct {
+    mod: u2,
+    op1: u3,
+    op2: u3,
+
+    inline fn direct(self: ModRm) bool {
+        return self.mod == 0b11;
+    }
+
+    inline fn rip(self: ModRm) bool {
+        return self.mod == 0 and self.op2 == 0b101;
+    }
+
+    inline fn sib(self: ModRm) bool {
+        return !self.direct() and self.op2 == 0b100;
+    }
+};
+
+fn parseModRmByte(dis_in: Disassembler) Error!(Disassembler, ModRm) {
+    if (dis_in.pos >= dis_in.code.len) return error.EndOfStream;
+    const b = dis_in.code[dis_in.pos];
+    return .{
+        .{ .code = dis_in.code, .pos = dis_in.pos + 1 },
+        .{
+            .mod = @truncate(b >> 6),
+            .op1 = @truncate(b >> 3),
+            .op2 = @truncate(b),
+        },
+    };
+}
+
+fn segmentRegister(prefixes: LegacyPrefixes) Register {
+    if (prefixes.prefix_2e) return .cs;
+    if (prefixes.prefix_36) return .ss;
+    if (prefixes.prefix_26) return .es;
+    if (prefixes.prefix_64) return .fs;
+    if (prefixes.prefix_65) return .gs;
+    return .ds;
+}
+
+const Sib = struct {
+    scale: u2,
+    index: u3,
+    base: u3,
+
+    fn scaleIndex(self: Sib, rex: Rex) ?Memory.ScaleIndex {
+        if (self.index == 0b100 and !rex.x) return null;
+        return .{
+            .scale = @as(u4, 1) << self.scale,
+            .index = parseGpRegister(self.index, rex.x, rex, 64),
+        };
+    }
+
+    fn baseReg(self: Sib, modrm: ModRm, prefixes: Prefixes) ?Register {
+        if (self.base == 0b101 and modrm.mod == 0) {
+            if (self.scaleIndex(prefixes.rex) != null) return null;
+            if (prefixes.legacy.hasSegmentOverride()) return segmentRegister(prefixes.legacy);
+            return null;
+        }
+        return parseGpRegister(self.base, prefixes.rex.b, prefixes.rex, 64);
+    }
+};
+
+fn parseSibByte(dis_in: Disassembler) Error!(Disassembler, Sib) {
+    if (dis_in.pos >= dis_in.code.len) return error.EndOfStream;
+    const b = dis_in.code[dis_in.pos];
+    return .{
+        .{ .code = dis_in.code, .pos = dis_in.pos + 1 },
+        .{
+            .scale = @truncate(b >> 6),
+            .index = @truncate(b >> 3),
+            .base = @truncate(b),
+        },
+    };
+}
+
+fn parseDisplacement(dis_in: Disassembler, modrm: ModRm, sib: ?Sib) Error!(Disassembler, i32) {
+    if (sib) |info| {
+        if (info.base == 0b101 and modrm.mod == 0) {
+            const dis, const raw_u32 = try dis_in.takeUnsignedLittle(u32);
+            const v: i32 = @bitCast(raw_u32);
+            return .{ dis, v };
+        }
+    }
+    if (modrm.rip()) {
+        const dis, const raw_u32 = try dis_in.takeUnsignedLittle(u32);
+        const v: i32 = @bitCast(raw_u32);
+        return .{ dis, v };
+    }
+    return switch (modrm.mod) {
+        0b00 => .{ dis_in, 0 },
+        0b01 => blk: {
+            const dis, const raw_u8 = try dis_in.takeUnsignedLittle(u8);
+            const v: i8 = @bitCast(raw_u8);
+            break :blk .{ dis, v };
+        },
+        0b10 => blk: {
+            const dis, const raw_u32 = try dis_in.takeUnsignedLittle(u32);
+            const v: i32 = @bitCast(raw_u32);
+            break :blk .{ dis, v };
+        },
+        0b11 => unreachable,
+    };
+}
+
+// ---- Round-Trip Unit Tests --------------------------------------------------
+
+fn expectRoundTrip(
+    prefix: Instruction.Prefix,
+    mnemonic: Instruction.Mnemonic,
+    ops: []Instruction.Operand,
+    expected_bytes: []u8,
+) !void {
+    const gpa = testing.allocator;
+    const orig = try Instruction.new(prefix, mnemonic, ops);
+
+    const fx1 = Writer.Fixed(16).init();
+    const w1 = fx1.writer();
+    try orig.encode(&w1);
+    const enc1 = fx1.buffered();
+    try testing.expectEqualSlices(u8, expected_bytes, enc1);
+
+    var dis = Disassembler.init(enc1);
+    dis, const maybe_decoded = try dis.next();
+    const decoded = maybe_decoded orelse return error.TestUnexpectedResult;
+    dis, const eof_inst = try dis.next();
+    try testing.expect(eof_inst == null);
+
+    // Re-encoding the disassembled `Instruction` must emit identical machine bytes
+    // and identical formatted assembly text!
+    const fx2 = Writer.Fixed(16).init();
+    const w2 = fx2.writer();
+    try decoded.encode(&w2);
+    try testing.expectEqualSlices(u8, expected_bytes, fx2.buffered());
+
+    const orig_text = try std.fmt.allocPrint(gpa, "{f}", .{orig});
+    defer gpa.free(u8, move orig_text);
+    const dec_text = try std.fmt.allocPrint(gpa, "{f}", .{decoded});
+    defer gpa.free(u8, move dec_text);
+    try testing.expectEqualStrings(orig_text.asSlice(), dec_text.asSlice());
+}
+
+test "Instruction.encode -> Disassembler.next round-trip across System V x86_64 GP ISA" {
+    const Operand = Instruction.Operand;
+    const Mem = Instruction.Memory;
+    const Imm = Instruction.Immediate;
+
+    // 0-operand
+    try expectRoundTrip(.none, .nop, &[_]Operand{}, &[_]u8{0x90});
+    try expectRoundTrip(.none, .int3, &[_]Operand{}, &[_]u8{0xcc});
+    try expectRoundTrip(.none, .ret, &[_]Operand{}, &[_]u8{0xc3});
+    try expectRoundTrip(.none, .syscall, &[_]Operand{}, &[_]u8{ 0x0f, 0x05 });
+    try expectRoundTrip(.none, .ud2, &[_]Operand{}, &[_]u8{ 0x0f, 0x0b });
+    try expectRoundTrip(.none, .cdq, &[_]Operand{}, &[_]u8{0x99});
+    try expectRoundTrip(.none, .cqo, &[_]Operand{}, &[_]u8{ 0x48, 0x99 });
+
+    // push / pop (register, extended register, imm8s, imm16, imm32s)
+    try expectRoundTrip(.none, .push, &[_]Operand{.{ .reg = .rbp }}, &[_]u8{0x55});
+    try expectRoundTrip(.none, .push, &[_]Operand{.{ .reg = .r13 }}, &[_]u8{ 0x41, 0x55 });
+    try expectRoundTrip(.none, .push, &[_]Operand{.{ .imm = Imm.s(-8) }}, &[_]u8{ 0x6a, 0xf8 });
+    try expectRoundTrip(.none, .push, &[_]Operand{.{ .imm = Imm.u(0x1000) }}, &[_]u8{ 0x66, 0x68, 0x00, 0x10 });
+    try expectRoundTrip(.none, .push, &[_]Operand{.{ .imm = Imm.u(0x10000) }}, &[_]u8{ 0x68, 0x00, 0x00, 0x01, 0x00 });
+    try expectRoundTrip(.none, .pop, &[_]Operand{.{ .reg = .rbp }}, &[_]u8{0x5d});
+    try expectRoundTrip(.none, .pop, &[_]Operand{.{ .reg = .r14 }}, &[_]u8{ 0x41, 0x5e });
+
+    // 16-bit operand-size override (`0x66`) + SIB + REX.R/X + `lock` prefix
+    try expectRoundTrip(
+        .none,
+        .mov,
+        &[_]Operand{
+            .{ .mem = Mem.initSib(.word, .{
+                .base = .{ .reg = .rbp },
+                .scale_index = .{ .scale = 2, .index = .r12 },
+                .disp = -16,
+            }) },
+            .{ .reg = .r11w },
+        },
+        &[_]u8{ 0x66, 0x46, 0x89, 0x5c, 0x65, 0xf0 },
+    );
+    try expectRoundTrip(
+        .lock,
+        .add,
+        &[_]Operand{ .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rdi } }) }, .{ .reg = .rsi } },
+        &[_]u8{ 0xf0, 0x48, 0x01, 0x37 },
+    );
+
+    // REX.W, REX.R, REX.X, REX.B, bare REX (`sil`/`dil`), high-byte GP (`ah`..`bh`), imm64
+    try expectRoundTrip(.none, .mov, &[_]Operand{ .{ .reg = .rax }, .{ .reg = .r12 } }, &[_]u8{ 0x4c, 0x89, 0xe0 });
+    try expectRoundTrip(.none, .mov, &[_]Operand{ .{ .reg = .r15 }, .{ .reg = .rdi } }, &[_]u8{ 0x49, 0x89, 0xff });
+    try expectRoundTrip(
+        .none,
+        .mov,
+        &[_]Operand{ .{ .reg = .r11 }, .{ .imm = Imm.u(0x1122334455667788) } },
+        &[_]u8{ 0x49, 0xbb, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11 },
+    );
+    try expectRoundTrip(.none, .movzx, &[_]Operand{ .{ .reg = .r12 }, .{ .reg = .al } }, &[_]u8{ 0x4c, 0x0f, 0xb6, 0xe0 });
+    try expectRoundTrip(.none, .movsx, &[_]Operand{ .{ .reg = .rax }, .{ .reg = .r9w } }, &[_]u8{ 0x49, 0x0f, 0xbf, 0xc1 });
+    try expectRoundTrip(.none, .movsxd, &[_]Operand{ .{ .reg = .r8 }, .{ .reg = .edx } }, &[_]u8{ 0x4c, 0x63, 0xc2 });
+
+    // ModR/M + SIB + disp0 / disp8 / disp32 + RIP-relative + moffs
+    try expectRoundTrip(
+        .none,
+        .mov,
+        &[_]Operand{ .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rsp } }) }, .{ .reg = .rax } },
+        &[_]u8{ 0x48, 0x89, 0x04, 0x24 },
+    );
+    try expectRoundTrip(
+        .none,
+        .mov,
+        &[_]Operand{ .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rbp }, .disp = -24 }) }, .{ .reg = .rsi } },
+        &[_]u8{ 0x48, 0x89, 0x75, 0xe8 },
+    );
+    try expectRoundTrip(
+        .none,
+        .lea,
+        &[_]Operand{
+            .{ .reg = .r10 },
+            .{ .mem = Mem.initSib(.qword, .{
+                .base = .{ .reg = .r13 },
+                .scale_index = .{ .scale = 8, .index = .r12 },
+                .disp = 0x1234,
+            }) },
+        },
+        &[_]u8{ 0x4f, 0x8d, 0x94, 0xe5, 0x34, 0x12, 0x00, 0x00 },
+    );
+    try expectRoundTrip(
+        .none,
+        .mov,
+        &[_]Operand{ .{ .reg = .r12d }, .{ .mem = Mem.initRip(.dword, -32) } },
+        &[_]u8{ 0x44, 0x8b, 0x25, 0xe0, 0xff, 0xff, 0xff },
+    );
+    try expectRoundTrip(
+        .none,
+        .mov,
+        &[_]Operand{ .{ .reg = .sil }, .{ .mem = Mem.initSib(.byte, .{ .base = .{ .reg = .rax }, .scale_index = .{ .scale = 1, .index = .rcx } }) } },
+        &[_]u8{ 0x40, 0x8a, 0x34, 0x08 },
+    );
+    try expectRoundTrip(
+        .none,
+        .@"test",
+        &[_]Operand{ .{ .mem = Mem.initSib(.byte, .{ .base = .{ .reg = .rbp } }) }, .{ .reg = .ah } },
+        &[_]u8{ 0x84, 0x65, 0x00 },
+    );
+    try expectRoundTrip(
+        .none,
+        .mov,
+        &[_]Operand{ .{ .reg = .rax }, .{ .mem = Mem.initMoffs(.gs, 0x1000000000000000) } },
+        &[_]u8{ 0x65, 0x48, 0xa1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10 },
+    );
+
+    // ALU, shifts, mul/div/idiv, not/neg, cmp/test, setcc, cmovcc, jmp, jcc, call
+    try expectRoundTrip(.none, .add, &[_]Operand{ .{ .reg = .rsp }, .{ .imm = Imm.s(-16) } }, &[_]u8{ 0x48, 0x83, 0xc4, 0xf0 });
+    try expectRoundTrip(.none, .sub, &[_]Operand{ .{ .reg = .rsp }, .{ .imm = Imm.u(0x200) } }, &[_]u8{ 0x48, 0x81, 0xec, 0x00, 0x02, 0x00, 0x00 });
+    try expectRoundTrip(
+        .none,
+        .imul,
+        &[_]Operand{ .{ .reg = .r12 }, .{ .reg = .r13 }, .{ .imm = Imm.s(7) } },
+        &[_]u8{ 0x4d, 0x6b, 0xe5, 0x07 },
+    );
+    try expectRoundTrip(.none, .idiv, &[_]Operand{.{ .reg = .rcx }}, &[_]u8{ 0x48, 0xf7, 0xf9 });
+    try expectRoundTrip(.none, .div, &[_]Operand{.{ .reg = .r12 }}, &[_]u8{ 0x49, 0xf7, 0xf4 });
+    try expectRoundTrip(.none, .@"and", &[_]Operand{ .{ .reg = .rax }, .{ .reg = .rdx } }, &[_]u8{ 0x48, 0x21, 0xd0 });
+    try expectRoundTrip(.none, .@"or", &[_]Operand{ .{ .reg = .rax }, .{ .reg = .rdx } }, &[_]u8{ 0x48, 0x09, 0xd0 });
+    try expectRoundTrip(.none, .xor, &[_]Operand{ .{ .reg = .r8d }, .{ .reg = .r8d } }, &[_]u8{ 0x45, 0x31, 0xc0 });
+    try expectRoundTrip(.none, .not, &[_]Operand{.{ .reg = .rbx }}, &[_]u8{ 0x48, 0xf7, 0xd3 });
+    try expectRoundTrip(.none, .neg, &[_]Operand{.{ .reg = .rbx }}, &[_]u8{ 0x48, 0xf7, 0xdb });
+    try expectRoundTrip(.none, .shl, &[_]Operand{ .{ .reg = .rax }, .{ .imm = Imm.u(1) } }, &[_]u8{ 0x48, 0xd1, 0xe0 });
+    try expectRoundTrip(.none, .shr, &[_]Operand{ .{ .reg = .rax }, .{ .imm = Imm.u(12) } }, &[_]u8{ 0x48, 0xc1, 0xe8, 0x0c });
+    try expectRoundTrip(.none, .sar, &[_]Operand{ .{ .reg = .r12 }, .{ .reg = .cl } }, &[_]u8{ 0x49, 0xd3, 0xfc });
+    try expectRoundTrip(.none, .cmp, &[_]Operand{ .{ .reg = .rdi }, .{ .imm = Imm.s(0) } }, &[_]u8{ 0x48, 0x83, 0xff, 0x00 });
+    try expectRoundTrip(.none, .@"test", &[_]Operand{ .{ .reg = .rdi }, .{ .reg = .rdi } }, &[_]u8{ 0x48, 0x85, 0xff });
+    try expectRoundTrip(.none, .setg, &[_]Operand{.{ .reg = .dl }}, &[_]u8{ 0x0f, 0x9f, 0xc2 });
+    try expectRoundTrip(.none, .cmovle, &[_]Operand{ .{ .reg = .rax }, .{ .reg = .rcx } }, &[_]u8{ 0x48, 0x0f, 0x4e, 0xc1 });
+    try expectRoundTrip(.none, .jmp, &[_]Operand{.{ .imm = Imm.s(-64) }}, &[_]u8{ 0xe9, 0xc0, 0xff, 0xff, 0xff });
+    try expectRoundTrip(.none, .jne, &[_]Operand{.{ .imm = Imm.s(0x80) }}, &[_]u8{ 0x0f, 0x85, 0x80, 0x00, 0x00, 0x00 });
+    try expectRoundTrip(.none, .call, &[_]Operand{.{ .imm = Imm.s(0x100) }}, &[_]u8{ 0xe8, 0x00, 0x01, 0x00, 0x00 });
+    try expectRoundTrip(.none, .call, &[_]Operand{.{ .reg = .r11 }}, &[_]u8{ 0x41, 0xff, 0xd3 });
+}
+
+test "Instruction.encode -> Disassembler.next round-trip across SSE2 and multi-instruction prologue/epilogue stream" {
+    const gpa = testing.allocator;
+    const Operand = Instruction.Operand;
+    const Mem = Instruction.Memory;
+    const Imm = Instruction.Immediate;
+
+    // SSE / SSE2 instructions (with mandatory 0xF3 / 0xF2 / 0x66 prefixes and extended XMM registers)
+    try expectRoundTrip(
+        .none,
+        .movss,
+        &[_]Operand{ .{ .reg = .xmm15 }, .{ .reg = .xmm9 } },
+        &[_]u8{ 0xf3, 0x45, 0x0f, 0x10, 0xf9 },
+    );
+    try expectRoundTrip(
+        .none,
+        .movsd,
+        &[_]Operand{ .{ .reg = .xmm8 }, .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rbp }, .disp = -16 }) } },
+        &[_]u8{ 0xf2, 0x44, 0x0f, 0x10, 0x45, 0xf0 },
+    );
+    try expectRoundTrip(
+        .none,
+        .movsd,
+        &[_]Operand{ .{ .mem = Mem.initSib(.qword, .{ .base = .{ .reg = .rbp }, .disp = -8 }) }, .{ .reg = .xmm0 } },
+        &[_]u8{ 0xf2, 0x0f, 0x11, 0x45, 0xf8 },
+    );
+    try expectRoundTrip(.none, .addsd, &[_]Operand{ .{ .reg = .xmm0 }, .{ .reg = .xmm1 } }, &[_]u8{ 0xf2, 0x0f, 0x58, 0xc1 });
+    try expectRoundTrip(.none, .subsd, &[_]Operand{ .{ .reg = .xmm2 }, .{ .reg = .xmm10 } }, &[_]u8{ 0xf2, 0x41, 0x0f, 0x5c, 0xd2 });
+    try expectRoundTrip(.none, .mulsd, &[_]Operand{ .{ .reg = .xmm3 }, .{ .reg = .xmm4 } }, &[_]u8{ 0xf2, 0x0f, 0x59, 0xdc });
+    try expectRoundTrip(.none, .divsd, &[_]Operand{ .{ .reg = .xmm9 }, .{ .reg = .xmm1 } }, &[_]u8{ 0xf2, 0x44, 0x0f, 0x5e, 0xc9 });
+    try expectRoundTrip(
+        .none,
+        .ucomisd,
+        &[_]Operand{ .{ .reg = .xmm0 }, .{ .mem = Mem.initRip(.qword, 64) } },
+        &[_]u8{ 0x66, 0x0f, 0x2e, 0x05, 0x40, 0x00, 0x00, 0x00 },
+    );
+    try expectRoundTrip(.none, .cvtsi2sd, &[_]Operand{ .{ .reg = .xmm0 }, .{ .reg = .rdi } }, &[_]u8{ 0xf2, 0x48, 0x0f, 0x2a, 0xc7 });
+    try expectRoundTrip(.none, .cvttsd2si, &[_]Operand{ .{ .reg = .rax }, .{ .reg = .xmm0 } }, &[_]u8{ 0xf2, 0x48, 0x0f, 0x2c, 0xc0 });
+    try expectRoundTrip(.none, .xorps, &[_]Operand{ .{ .reg = .xmm0 }, .{ .reg = .xmm0 } }, &[_]u8{ 0x0f, 0x57, 0xc0 });
+
+    // Multi-instruction contiguous function stream round-trip
+    const program = [_]Instruction{
+        try Instruction.new(.none, .push, &[_]Operand{.{ .reg = .rbp }}),
+        try Instruction.new(.none, .mov, &[_]Operand{ .{ .reg = .rbp }, .{ .reg = .rsp } }),
+        try Instruction.new(.none, .sub, &[_]Operand{ .{ .reg = .rsp }, .{ .imm = Imm.s(32) } }),
+        try Instruction.new(.none, .cvtsi2sd, &[_]Operand{ .{ .reg = .xmm0 }, .{ .reg = .rdi } }),
+        try Instruction.new(.none, .addsd, &[_]Operand{ .{ .reg = .xmm0 }, .{ .mem = Mem.initRip(.qword, 16) } }),
+        try Instruction.new(.none, .cvttsd2si, &[_]Operand{ .{ .reg = .rax }, .{ .reg = .xmm0 } }),
+        try Instruction.new(.none, .add, &[_]Operand{ .{ .reg = .rsp }, .{ .imm = Imm.s(32) } }),
+        try Instruction.new(.none, .pop, &[_]Operand{.{ .reg = .rbp }}),
+        try Instruction.new(.none, .ret, &[_]Operand{}),
+    };
+
+    const aw = try Writer.Allocating.init(gpa);
+    const w = aw.writer();
+    for (program) |inst| {
+        try inst.encode(&w);
+    }
+    const stream = try aw.toOwnedSlice();
+    defer gpa.free(u8, move stream);
+
+    var dis = Disassembler.init(stream.asSlice());
+    for (program) |expected_inst| {
+        dis, const maybe_got = try dis.next();
+        const got = maybe_got orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(expected_inst.encoding.mnemonic, got.encoding.mnemonic);
+    }
+    dis, const done = try dis.next();
+    try testing.expect(done == null);
+
+    // Malformed prefix sequence (`REX` followed by legacy `0x66`) is rejected
+    const bad_rex_legacy = Disassembler.init(&[_]u8{ 0x48, 0x66, 0x90 });
+    try testing.expectError(error.LegacyPrefixAfterRex, bad_rex_legacy.next());
+
+    // Truncated instruction returns `error.EndOfStream`
+    const truncated = Disassembler.init(&[_]u8{ 0x48, 0x89 });
+    try testing.expectError(error.EndOfStream, truncated.next());
+}

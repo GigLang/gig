@@ -1,0 +1,306 @@
+//! Compiler source, escaping, hashing, location, and color utilities.
+//!
+//! Pure-Gig replacement for the `std.zig` helpers previously imported from the
+//! Stage-0 host standard library (`SrcHasher`, `Loc`, `findLineColumn`,
+//! `lineDelta`, `stringEscape`, `charEscape`, `Color`, `SourceBuffer`).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const Writer = std.Io.Writer;
+const Blake3 = std.crypto.hash.Blake3;
+
+pub const max_src_size: usize = 2 * 1024 * 1024 * 1024;
+
+pub const SrcHash = [16]u8;
+
+/// Incremental BLAKE3 hasher truncated to 128 bits (`SrcHash`), consuming and
+/// returning `unique SrcHasher` on each update (matching `std.crypto.hash`).
+pub const SrcHasher = struct {
+    inner: unique Blake3,
+
+    pub fn init() unique SrcHasher {
+        return .{ .inner = Blake3.init(.{}) };
+    }
+
+    pub fn update(self: unique SrcHasher, bytes: []u8) unique SrcHasher {
+        const inner = move self.inner;
+        return .{ .inner = inner.update(bytes) };
+    }
+
+    pub fn final(self: unique SrcHasher) SrcHash {
+        const inner = move self.inner;
+        const full = inner.final();
+        return for (0..16) |i| full[i];
+    }
+};
+
+pub fn hashSrc(src: []u8) SrcHash {
+    return SrcHasher.init().update(src).final();
+}
+
+pub fn srcHashEql(a: SrcHash, b: SrcHash) bool {
+    return mem.eql(u8, &a, &b);
+}
+
+pub fn hashName(src: SrcHash) [24]u8 {
+    var out: [24]u8 = @splat(0);
+    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i + 3 <= 15) : (i += 3) {
+        const v: u24 = (@as(u24, src[i]) << 16) | (@as(u24, src[i + 1]) << 8) | @as(u24, src[i + 2]);
+        out[o] = alphabet[(v >> 18) & 0x3f];
+        out[o + 1] = alphabet[(v >> 12) & 0x3f];
+        out[o + 2] = alphabet[(v >> 6) & 0x3f];
+        out[o + 3] = alphabet[v & 0x3f];
+        o += 4;
+    }
+    const last = src[15];
+    out[20] = alphabet[(last >> 2) & 0x3f];
+    out[21] = alphabet[(last & 0x03) << 4];
+    out[22] = '=';
+    out[23] = '=';
+    return out;
+}
+
+pub const Loc = struct {
+    /// 0-based line index.
+    line: usize,
+    /// 0-based byte column index within `source_line`.
+    column: usize,
+    source_line: []u8,
+
+    pub fn eql(a: Loc, b: Loc) bool {
+        return a.line == b.line and a.column == b.column;
+    }
+};
+
+pub fn findLineColumn(source: []u8, byte_offset: usize) Loc {
+    const clamped = @min(byte_offset, source.len);
+    var line: usize = 0;
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while (i < clamped) : (i += 1) {
+        if (source[i] == '\n') {
+            line += 1;
+            line_start = i + 1;
+        }
+    }
+    var line_end = clamped;
+    while (line_end < source.len and source[line_end] != '\n' and source[line_end] != '\r') : (line_end += 1) {}
+    return .{
+        .line = line,
+        .column = clamped - line_start,
+        .source_line = source[line_start..line_end],
+    };
+}
+
+pub fn lineDelta(source: []u8, start: usize, end_pos: usize) isize {
+    if (start <= end_pos) {
+        const hi = @min(end_pos, source.len);
+        const lo = @min(start, hi);
+        var count: isize = 0;
+        for (source[lo..hi]) |c| {
+            if (c == '\n') count += 1;
+        }
+        return count;
+    } else {
+        const hi = @min(start, source.len);
+        const lo = @min(end_pos, hi);
+        var count: isize = 0;
+        for (source[lo..hi]) |c| {
+            if (c == '\n') count -= 1;
+        }
+        return count;
+    }
+}
+
+pub fn isUnderscore(bytes: []u8) bool {
+    return bytes.len == 1 and bytes[0] == '_';
+}
+
+pub fn stringEscape(bytes: []u8, w: &Writer) Writer.Error!void {
+    for (bytes) |byte| switch (byte) {
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        '\\' => try w.writeAll("\\\\"),
+        '"' => try w.writeAll("\\\""),
+        '\'' => try w.writeAll("'"),
+        ' ', '!', '#'...'&', '('...'[', ']'...'~' => try w.writeByte(byte),
+        else => {
+            const hex = "0123456789abcdef";
+            const seq = [4]u8{ '\\', 'x', hex[byte >> 4], hex[byte & 0x0f] };
+            try w.writeAll(&seq);
+        },
+    };
+}
+
+pub fn charEscape(codepoint: u21, w: &Writer) Writer.Error!void {
+    switch (codepoint) {
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        '\\' => try w.writeAll("\\\\"),
+        '\'' => try w.writeAll("\\'"),
+        '"' => try w.writeByte('"'),
+        ' ', '!', '#'...'&', '('...'[', ']'...'~' => try w.writeByte(@intCast(codepoint)),
+        else => {
+            if (codepoint <= 0xff) {
+                const b: u8 = @intCast(codepoint);
+                const hex = "0123456789abcdef";
+                const seq = [4]u8{ '\\', 'x', hex[b >> 4], hex[b & 0x0f] };
+                try w.writeAll(&seq);
+            } else {
+                try w.print("\\u{{{x}}}", .{codepoint});
+            }
+        },
+    }
+}
+
+pub const FormatString = struct {
+    bytes: []u8,
+
+    pub fn format(self: FormatString, w: &Writer) Writer.Error!void {
+        try stringEscape(self.bytes, w);
+    }
+};
+
+pub fn fmtString(bytes: []u8) FormatString {
+    return .{ .bytes = bytes };
+}
+
+pub const FormatChar = struct {
+    c: u21,
+
+    pub fn format(self: FormatChar, w: &Writer) Writer.Error!void {
+        try charEscape(self.c, w);
+    }
+};
+
+pub fn fmtChar(c: u21) FormatChar {
+    return .{ .c = c };
+}
+
+pub const Color = enum {
+    auto,
+    off,
+    on,
+
+    pub fn useEscapeCodes(self: Color) bool {
+        return switch (self) {
+            .off => false,
+            .on => true,
+            .auto => blk: {
+                if (std.process.hasEnvVar("NO_COLOR")) break :blk false;
+                break :blk false;
+            },
+        };
+    }
+};
+
+pub const AnsiStyle = enum {
+    reset,
+    bold,
+    dim,
+    red,
+    green,
+    yellow,
+    cyan,
+};
+
+pub fn writeAnsi(w: &Writer, enabled: bool, style: AnsiStyle) Writer.Error!void {
+    if (!enabled) return;
+    const code: []u8 = switch (style) {
+        .reset => "\x1b[0m",
+        .bold => "\x1b[1m",
+        .dim => "\x1b[2m",
+        .red => "\x1b[31;1m",
+        .green => "\x1b[32;1m",
+        .yellow => "\x1b[33;1m",
+        .cyan => "\x1b[36;1m",
+    };
+    try w.writeAll(code);
+}
+
+/// Owned null-terminated source buffer (`[:0]u8`) whose borrowed `sliceZ()`
+/// statically ties all token/AST slices to the buffer's lifetime.
+pub const SourceBuffer = struct(.unsafe_init, .unsafe_send, .unsafe_sync) {
+    alloc: Allocator,
+    backing: unique OwnedSlice(u8),
+
+    pub fn fromBytes(gpa: Allocator, bytes: []u8) Allocator.Error!unique SourceBuffer {
+        var buf = try gpa.alloc(u8, bytes.len + 1, 0);
+        if (bytes.len > 0) {
+            buf = buf.setSlice(0, bytes);
+        }
+        buf = buf.set(bytes.len, 0);
+        return unsafe(.{ .alloc = gpa, .backing = move buf });
+    }
+
+    pub fn readFile(gpa: Allocator, path: []u8, max_bytes: usize) !unique SourceBuffer {
+        const raw_file = try std.fs.cwd().readFileAlloc(gpa, path, max_bytes);
+        defer gpa.free(u8, move raw_file);
+        return fromBytes(gpa, raw_file.asSlice());
+    }
+
+    pub fn len(self: &SourceBuffer) usize {
+        assert(self.backing.len >= 1);
+        return self.backing.len - 1;
+    }
+
+    pub fn slice(self: &SourceBuffer) []u8 {
+        const s = self.backing.asSlice();
+        return s[0 .. s.len - 1];
+    }
+
+    pub fn sliceZ(self: &SourceBuffer) [:0]u8 {
+        const s = self.backing.asSlice();
+        const n = s.len - 1;
+        return unsafe blk: {
+            const p: [*:0]raw const u8 = @ptrCast(s.ptr);
+            break :blk p[0..n :0];
+        };
+    }
+
+    pub fn deinit(self: unique SourceBuffer) void {
+        self.alloc.free(u8, move self.backing);
+    }
+};
+
+test "findLineColumn and lineDelta" {
+    const src = "first\nsecond line\nthird";
+    const loc0 = findLineColumn(src, 0);
+    try std.testing.expectEqual(@as(usize, 0), loc0.line);
+    try std.testing.expectEqual(@as(usize, 0), loc0.column);
+    try std.testing.expectEqualStrings("first", loc0.source_line);
+
+    const loc1 = findLineColumn(src, 9);
+    try std.testing.expectEqual(@as(usize, 1), loc1.line);
+    try std.testing.expectEqual(@as(usize, 3), loc1.column);
+    try std.testing.expectEqualStrings("second line", loc1.source_line);
+
+    try std.testing.expectEqual(@as(isize, 2), lineDelta(src, 0, src.len));
+    try std.testing.expectEqual(@as(isize, -2), lineDelta(src, src.len, 0));
+}
+
+test "stringEscape, charEscape, hashSrc, and SourceBuffer" {
+    const gpa = std.testing.allocator;
+    const escaped = try std.fmt.allocPrint(gpa, "{f}|{f}", .{ fmtString("a\n\"b\"\x01"), fmtChar('\'') });
+    defer gpa.free(u8, move escaped);
+    try std.testing.expectEqualStrings("a\\n\\\"b\\\"\\x01|\\'", escaped.asSlice());
+
+    const h1 = hashSrc("const x = 1;\n");
+    const h2 = hashSrc("const x = 1;\n");
+    const h3 = hashSrc("const x = 2;\n");
+    try std.testing.expect(srcHashEql(h1, h2));
+    try std.testing.expect(!srcHashEql(h1, h3));
+
+    const sb = try SourceBuffer.fromBytes(gpa, "pub fn main() void {}");
+    const sz = sb.sliceZ();
+    try std.testing.expectEqual(@as(usize, 21), sz.len);
+    try std.testing.expectEqual(@as(u8, 0), sz[sz.len]);
+}

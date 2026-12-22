@@ -1,0 +1,188 @@
+//! ZON-formatted `gig targets` printer (`print_targets`).
+//!
+//! Pure-Gig port of `src/print_targets.zig`, writing supported CPU architectures,
+//! operating systems, C ABIs, object formats, bundled libc targets, and resolved
+//! native target metadata directly to `&std.Io.Writer`.
+
+const builtin = @import("builtin");
+const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const Writer = std.Io.Writer;
+const Target = std.Target;
+
+const Cache = @import("support/Cache.gig");
+const target_util = @import("target.gig");
+
+pub const Error = Allocator.Error || Writer.Error;
+
+pub fn cmdTargets(
+    gpa: Allocator,
+    out: &Writer,
+    native_target: &Target,
+) Error!void {
+    const triple = try target_util.zigTriple(native_target, gpa);
+    defer gpa.free(u8, move triple);
+
+    try out.writeAll(".{\n");
+
+    try writeEnumTupleField(out, 1, "arch", Target.Cpu.Arch);
+    try writeEnumTupleField(out, 1, "os", Target.Os.Tag);
+    try writeEnumTupleField(out, 1, "abi", Target.Abi);
+    try writeEnumTupleField(out, 1, "ofmt", Target.ObjectFormat);
+
+    try out.writeAll("    .libc = .{\n");
+    for (target_util.available_libcs) |libc| {
+        try out.print("        \"{s}-{s}-{s}\",\n", .{
+            @tagName(libc.arch),
+            @tagName(libc.os),
+            @tagName(libc.abi),
+        });
+    }
+    try out.writeAll("    },\n");
+
+    try out.writeAll("    .native = .{\n");
+    try writeStringField(out, 2, "triple", triple.asSlice());
+
+    try out.writeAll("        .cpu = .{\n");
+    try writeStringField(out, 3, "arch", @tagName(native_target.cpu.arch));
+    try writeStringField(out, 3, "name", native_target.cpu.model_name);
+    try out.writeAll("            .features = .{},\n");
+    try out.writeAll("        },\n");
+
+    try writeStringField(out, 2, "os", @tagName(native_target.os.tag));
+    try writeStringField(out, 2, "abi", @tagName(native_target.abi));
+    try writeStringField(out, 2, "ofmt", @tagName(native_target.ofmt));
+    try out.writeAll("    },\n");
+
+    try out.writeAll("}\n");
+}
+
+pub fn cmdTargetsWithArgs(
+    gpa: Allocator,
+    directories: &Cache.Directories,
+    args: [][]u8,
+    out: &Writer,
+    native_target: &Target,
+) Error!void {
+    _ = directories;
+    _ = args;
+    return cmdTargets(gpa, out, native_target);
+}
+
+fn writeEnumTupleField(out: &Writer, indent_level: usize, field_name: []u8, comptime E: type) Writer.Error!void {
+    try out.splatByteAll(' ', indent_level * 4);
+    try out.writeByte('.');
+    try out.writeAll(field_name);
+    try out.writeAll(" = .{\n");
+    inline for (@typeInfo(E).@"enum".field_names) |tag_name| {
+        try out.splatByteAll(' ', (indent_level + 1) * 4);
+        try writeZonString(out, tag_name);
+        try out.writeAll(",\n");
+    }
+    try out.splatByteAll(' ', indent_level * 4);
+    try out.writeAll("},\n");
+}
+
+fn writeStringField(out: &Writer, indent_level: usize, field_name: []u8, value: []u8) Writer.Error!void {
+    try out.splatByteAll(' ', indent_level * 4);
+    try out.writeByte('.');
+    try out.writeAll(field_name);
+    try out.writeAll(" = ");
+    try writeZonString(out, value);
+    try out.writeAll(",\n");
+}
+
+fn writeZonString(out: &Writer, bytes: []u8) Writer.Error!void {
+    try out.writeByte('"');
+    for (bytes) |c| {
+        switch (c) {
+            '"' => try out.writeAll("\\\""),
+            '\\' => try out.writeAll("\\\\"),
+            '\n' => try out.writeAll("\\n"),
+            '\r' => try out.writeAll("\\r"),
+            '\t' => try out.writeAll("\\t"),
+            ' '...'!', '#'...'[', ']'...'~' => try out.writeByte(c),
+            else => try out.print("\\x{x:0>2}", .{c}),
+        }
+    }
+    try out.writeByte('"');
+}
+
+// ---- Unit Tests -------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "cmdTargets emits architectures, OSes, ABIs, object formats, libcs, and native target" {
+    testing.refAllDecls(@This());
+
+    const gpa = testing.allocator;
+    const custom_native: Target = .{
+        .cpu = .{ .arch = .aarch64, .model_name = "apple_m1" },
+        .os = .{ .tag = .linux, .version_range = .none },
+        .abi = .musl,
+        .ofmt = .c,
+    };
+
+    const aw = try Writer.Allocating.init(gpa);
+    {
+        const w = aw.writer();
+        const dirs: Cache.Directories = .{};
+        const empty_args = [_][]u8{};
+        try cmdTargetsWithArgs(gpa, &dirs, &empty_args, &w, &custom_native);
+    }
+    const buf = try aw.toOwnedSlice();
+    defer gpa.free(u8, move buf);
+    const text = buf.asSlice();
+
+    try testing.expect(mem.startsWith(u8, text, ".{\n"));
+    try testing.expect(mem.endsWith(u8, text, "}\n"));
+
+    // Top-level sections
+    try testing.expect(mem.find(u8, text, "    .arch = .{\n") != null);
+    try testing.expect(mem.find(u8, text, "        \"x86_64\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        \"aarch64\",\n") != null);
+
+    try testing.expect(mem.find(u8, text, "    .os = .{\n") != null);
+    try testing.expect(mem.find(u8, text, "        \"linux\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        \"freestanding\",\n") != null);
+
+    try testing.expect(mem.find(u8, text, "    .abi = .{\n") != null);
+    try testing.expect(mem.find(u8, text, "        \"gnu\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        \"musl\",\n") != null);
+
+    try testing.expect(mem.find(u8, text, "    .ofmt = .{\n") != null);
+    try testing.expect(mem.find(u8, text, "        \"c\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        \"elf\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        \"raw\",\n") != null);
+
+    try testing.expect(mem.find(u8, text, "    .libc = .{\n") != null);
+    try testing.expect(mem.find(u8, text, "        \"x86_64-linux-gnu\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        \"aarch64-linux-musl\",\n") != null);
+
+    // Native block
+    try testing.expect(mem.find(u8, text, "    .native = .{\n") != null);
+    try testing.expect(mem.find(u8, text, "        .triple = \"aarch64-linux-musl\",\n") != null);
+    try testing.expect(mem.find(u8, text, "            .arch = \"aarch64\",\n") != null);
+    try testing.expect(mem.find(u8, text, "            .name = \"apple_m1\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        .os = \"linux\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        .abi = \"musl\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        .ofmt = \"c\",\n") != null);
+}
+
+test "cmdTargets works on builtin.target and propagates Writer.Error without leaks" {
+    const gpa = testing.allocator;
+
+    const aw = try Writer.Allocating.init(gpa);
+    {
+        const w = aw.writer();
+        try cmdTargets(gpa, &w, &builtin.target);
+    }
+    const out = try aw.toOwnedSlice();
+    defer gpa.free(u8, move out);
+    try testing.expect(out.len > 256);
+
+    const tiny = Writer.Fixed(4).init();
+    const fail_w = tiny.writer();
+    try testing.expectError(error.WriteFailed, cmdTargets(gpa, &fail_w, &builtin.target));
+}

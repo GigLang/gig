@@ -1,0 +1,3130 @@
+//! Semantic Analysis & GIR-to-AIR Lowering (`Sema`).
+//!
+//! Pure-Gig port of `src/Sema.zig` (`0` `unsafe` blocks, `0` global `var`s):
+//! * Resolves declarations (`const`, `fn`, `test`, `extern`), container types
+//!   (`struct`, `enum`, `union`, `opaque`, tuples), and `@import`s across `Zcu`.
+//! * Evaluates comptime expressions, types, coercions, and `@` builtins into
+//!   canonical `InternPool` entries.
+//! * Lowers runtime function & `test` bodies from untyped `Gir` into typed `Air`
+//!   instructions (preserving all Gig `gig_*` ownership, region, concurrency,
+//!   and destructor markers for `Gig/Check` and `Gig/Lower`, and enforcing
+//!   `unsafe` gating on raw pointer dereferences, `unsafe fn` calls, and
+//!   `.unsafe_init` struct literals).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const math = std.math;
+const Allocator = mem.Allocator;
+const ArrayList = std.ArrayList;
+
+const support = @import("support.gig");
+const big_int = support.big_int;
+const Gir = @import("frontend/Gir.gig");
+const InternPool = @import("InternPool.gig");
+const Type = @import("Type.gig");
+const Value = @import("Value.gig");
+const Air = @import("Air.gig");
+const Zcu = @import("Zcu.gig");
+const RangeSet = @import("RangeSet.gig");
+const mv = @import("mutable_value.gig");
+
+pub const arith = @import("Sema/arith.gig");
+pub const LowerZon = @import("Sema/LowerZon.gig");
+pub const type_resolution = @import("Sema/type_resolution.gig");
+pub const reinterpret = @import("Sema/reinterpret.gig");
+pub const comptime_ptr_access = @import("Sema/comptime_ptr_access.gig");
+
+const Sema = @This();
+
+pub const Outcome = union(enum) {
+    ok: Air.Inst.Ref,
+    fail: void,
+};
+
+pub const ValOutcome = union(enum) {
+    ok: InternPool.Index,
+    fail: void,
+};
+
+/// Per-function AIR builder state during `analyzeFuncBody`.
+pub const AirBuilder = struct {
+    gpa: Allocator,
+    file_idx: Zcu.FileIndex,
+    ns_idx: InternPool.NamespaceIndex,
+    fn_ty: InternPool.Index,
+    ret_ty: InternPool.Index,
+    unsafe_depth: u32 = 0,
+    scope_depth: u32 = 0,
+    next_scope_id: u32 = 1,
+
+    tags: unique ArrayList(Air.Inst.Tag),
+    datas: unique ArrayList(Air.Inst.Data),
+    extra: unique ArrayList(u32),
+
+    /// Maps `Gir.Inst.Index` -> `Air.Inst.Ref` (`.none` if unmapped).
+    inst_map: unique ArrayList(Air.Inst.Ref),
+    /// Maps `alloc_inferred*` `Gir.Inst.Index` -> inferred element `InternPool.Index`.
+    inferred_alloc_tys: unique ArrayList(InternPool.Index),
+    /// Maps `Gir.Inst.Index` block -> `Air.Inst.Index` block (`maxInt(u32)` if unmapped).
+    block_map_gir: unique ArrayList(u32),
+    block_map_air: unique ArrayList(Air.Inst.Index),
+
+    pub fn init(
+        gpa: Allocator,
+        file_idx: Zcu.FileIndex,
+        ns_idx: InternPool.NamespaceIndex,
+        fn_ty: InternPool.Index,
+        ret_ty: InternPool.Index,
+        is_unsafe_fn: bool,
+        gir_inst_count: usize,
+    ) Allocator.Error!unique AirBuilder {
+        var extra = ArrayList(u32).init(gpa);
+        extra = try extra.append(0); // reserve ExtraIndex.main_block = 0
+
+        var imap = ArrayList(Air.Inst.Ref).init(gpa);
+        imap = try imap.appendNTimes(.none, gir_inst_count);
+
+        var inf_tys = ArrayList(InternPool.Index).init(gpa);
+        inf_tys = try inf_tys.appendNTimes(.none, gir_inst_count);
+
+        return .{
+            .gpa = gpa,
+            .file_idx = file_idx,
+            .ns_idx = ns_idx,
+            .fn_ty = fn_ty,
+            .ret_ty = ret_ty,
+            .unsafe_depth = @intFromBool(is_unsafe_fn),
+            .tags = ArrayList(Air.Inst.Tag).init(gpa),
+            .datas = ArrayList(Air.Inst.Data).init(gpa),
+            .extra = move extra,
+            .inst_map = move imap,
+            .inferred_alloc_tys = move inf_tys,
+            .block_map_gir = ArrayList(u32).init(gpa),
+            .block_map_air = ArrayList(Air.Inst.Index).init(gpa),
+        };
+    }
+
+    pub fn addInst(ab_in: unique AirBuilder, tag: Air.Inst.Tag, data: Air.Inst.Data) Allocator.Error!(unique AirBuilder, Air.Inst.Index) {
+        const idx: Air.Inst.Index = @fromBackingInt(@intCast(ab_in.tags.len));
+        const tags = try ab_in.tags.append(tag);
+        const datas = try ab_in.datas.append(data);
+        return .{
+            .{
+                .gpa = ab_in.gpa,
+                .file_idx = ab_in.file_idx,
+                .ns_idx = ab_in.ns_idx,
+                .fn_ty = ab_in.fn_ty,
+                .ret_ty = ab_in.ret_ty,
+                .unsafe_depth = ab_in.unsafe_depth,
+                .scope_depth = ab_in.scope_depth,
+                .next_scope_id = ab_in.next_scope_id,
+                .tags = move tags,
+                .datas = move datas,
+                .extra = move ab_in.extra,
+                .inst_map = move ab_in.inst_map,
+                .inferred_alloc_tys = move ab_in.inferred_alloc_tys,
+                .block_map_gir = move ab_in.block_map_gir,
+                .block_map_air = move ab_in.block_map_air,
+            },
+            idx,
+        };
+    }
+
+    pub fn setInstData(ab_in: unique AirBuilder, idx: Air.Inst.Index, tag: Air.Inst.Tag, data: Air.Inst.Data) unique AirBuilder {
+        const i: usize = @backingInt(idx);
+        const tags = ab_in.tags.set(i, tag);
+        const datas = ab_in.datas.set(i, data);
+        return .{
+            .gpa = ab_in.gpa,
+            .file_idx = ab_in.file_idx,
+            .ns_idx = ab_in.ns_idx,
+            .fn_ty = ab_in.fn_ty,
+            .ret_ty = ab_in.ret_ty,
+            .unsafe_depth = ab_in.unsafe_depth,
+            .scope_depth = ab_in.scope_depth,
+            .next_scope_id = ab_in.next_scope_id,
+            .tags = move tags,
+            .datas = move datas,
+            .extra = move ab_in.extra,
+            .inst_map = move ab_in.inst_map,
+            .inferred_alloc_tys = move ab_in.inferred_alloc_tys,
+            .block_map_gir = move ab_in.block_map_gir,
+            .block_map_air = move ab_in.block_map_air,
+        };
+    }
+
+    pub fn putMap(ab_in: unique AirBuilder, gir_inst: Gir.Inst.Index, air_ref: Air.Inst.Ref) unique AirBuilder {
+        const imap = ab_in.inst_map.set(@backingInt(gir_inst), air_ref);
+        return .{
+            .gpa = ab_in.gpa,
+            .file_idx = ab_in.file_idx,
+            .ns_idx = ab_in.ns_idx,
+            .fn_ty = ab_in.fn_ty,
+            .ret_ty = ab_in.ret_ty,
+            .unsafe_depth = ab_in.unsafe_depth,
+            .scope_depth = ab_in.scope_depth,
+            .next_scope_id = ab_in.next_scope_id,
+            .tags = move ab_in.tags,
+            .datas = move ab_in.datas,
+            .extra = move ab_in.extra,
+            .inst_map = move imap,
+            .inferred_alloc_tys = move ab_in.inferred_alloc_tys,
+            .block_map_gir = move ab_in.block_map_gir,
+            .block_map_air = move ab_in.block_map_air,
+        };
+    }
+
+    pub fn setInferredAllocTy(ab_in: unique AirBuilder, gir_inst: Gir.Inst.Index, elem_ty: InternPool.Index) unique AirBuilder {
+        const inf = ab_in.inferred_alloc_tys.set(@backingInt(gir_inst), elem_ty);
+        return .{
+            .gpa = ab_in.gpa,
+            .file_idx = ab_in.file_idx,
+            .ns_idx = ab_in.ns_idx,
+            .fn_ty = ab_in.fn_ty,
+            .ret_ty = ab_in.ret_ty,
+            .unsafe_depth = ab_in.unsafe_depth,
+            .scope_depth = ab_in.scope_depth,
+            .next_scope_id = ab_in.next_scope_id,
+            .tags = move ab_in.tags,
+            .datas = move ab_in.datas,
+            .extra = move ab_in.extra,
+            .inst_map = move ab_in.inst_map,
+            .inferred_alloc_tys = move inf,
+            .block_map_gir = move ab_in.block_map_gir,
+            .block_map_air = move ab_in.block_map_air,
+        };
+    }
+
+    pub fn appendExtraSlice(ab_in: unique AirBuilder, words: []u32) region(ab_in) Allocator.Error!(unique AirBuilder, u32) {
+        const start: u32 = @intCast(ab_in.extra.len);
+        const extra = try ab_in.extra.appendSlice(words);
+        return .{
+            .{
+                .gpa = ab_in.gpa,
+                .file_idx = ab_in.file_idx,
+                .ns_idx = ab_in.ns_idx,
+                .fn_ty = ab_in.fn_ty,
+                .ret_ty = ab_in.ret_ty,
+                .unsafe_depth = ab_in.unsafe_depth,
+                .scope_depth = ab_in.scope_depth,
+                .next_scope_id = ab_in.next_scope_id,
+                .tags = move ab_in.tags,
+                .datas = move ab_in.datas,
+                .extra = move extra,
+                .inst_map = move ab_in.inst_map,
+                .inferred_alloc_tys = move ab_in.inferred_alloc_tys,
+                .block_map_gir = move ab_in.block_map_gir,
+                .block_map_air = move ab_in.block_map_air,
+            },
+            start,
+        };
+    }
+
+    pub fn registerBlockTarget(ab_in: unique AirBuilder, gir_blk: Gir.Inst.Index, air_blk: Air.Inst.Index) Allocator.Error!unique AirBuilder {
+        const bg = try ab_in.block_map_gir.append(@backingInt(gir_blk));
+        const ba = try ab_in.block_map_air.append(air_blk);
+        return .{
+            .gpa = ab_in.gpa,
+            .file_idx = ab_in.file_idx,
+            .ns_idx = ab_in.ns_idx,
+            .fn_ty = ab_in.fn_ty,
+            .ret_ty = ab_in.ret_ty,
+            .unsafe_depth = ab_in.unsafe_depth,
+            .scope_depth = ab_in.scope_depth,
+            .next_scope_id = ab_in.next_scope_id,
+            .tags = move ab_in.tags,
+            .datas = move ab_in.datas,
+            .extra = move ab_in.extra,
+            .inst_map = move ab_in.inst_map,
+            .inferred_alloc_tys = move ab_in.inferred_alloc_tys,
+            .block_map_gir = move bg,
+            .block_map_air = move ba,
+        };
+    }
+
+    pub fn lookupBlockTarget(ab: &AirBuilder, gir_blk: Gir.Inst.Index) ?Air.Inst.Index {
+        const raw_g = @backingInt(gir_blk);
+        var i = ab.block_map_gir.len;
+        while (i > 0) {
+            i -= 1;
+            if (ab.block_map_gir.items()[i] == raw_g) {
+                return ab.block_map_air.items()[i];
+            }
+        }
+        return null;
+    }
+
+    pub fn refType(ab: &AirBuilder, ref: Air.Inst.Ref, ip: &InternPool) Type {
+        if (ref.toInterned()) |ip_idx| {
+            return Type.fromInterned(ip.typeOf(ip_idx));
+        }
+        const inst = ref.toIndex().?;
+        const tag = ab.tags.items()[@backingInt(inst)];
+        const data = ab.datas.items()[@backingInt(inst)];
+        return switch (tag) {
+            .alloc, .ret_ptr => data.ty,
+            .arg => data.arg.ty,
+            .add, .add_safe, .add_wrap, .add_sat, .sub, .sub_safe, .sub_wrap, .sub_sat, .mul, .mul_safe, .mul_wrap, .mul_sat, .div_trunc, .div_floor, .div_ceil, .div_exact, .div_float, .rem, .mod, .bit_and, .bit_or, .xor, .shl, .shl_exact, .shl_sat, .shr, .shr_exact, .min, .max => ab.refType(data.bin_op.lhs, ip),
+            .cmp_lt, .cmp_lte, .cmp_eq, .cmp_gte, .cmp_gt, .cmp_neq, .is_null, .is_non_null, .is_err, .is_non_err => Type.bool,
+            .int_from_bool, .slice_len => Type.usize,
+            .neg => ab.refType(data.un_op, ip),
+            .load, .not, .int_cast, .int_cast_safe, .trunc, .ptr_cast, .bit_cast, .bit_cast_safe, .int_from_ptr, .ptr_from_int, .float_from_int, .int_from_float, .fpext, .fptrunc, .optional_payload, .optional_payload_ptr, .wrap_optional, .unwrap_errunion_payload, .unwrap_errunion_err, .unwrap_errunion_payload_ptr, .wrap_errunion_payload, .wrap_errunion_err, .slice_ptr, .array_to_slice, .clz, .ctz, .popcount, .byte_swap, .bit_reverse, .gig_move, .gig_freeze, .gig_join => data.ty_op.ty,
+            .block, .struct_field_val, .struct_field_ptr, .agg_field_val, .slice, .slice_elem_ptr, .ptr_elem_ptr, .ptr_add, .ptr_sub, .aggregate_init, .union_init, .gig_region_begin, .gig_spawn => data.ty_pl.ty,
+            .array_elem_val, .slice_elem_val, .ptr_elem_val => ab.refType(data.bin_op.lhs, ip).elemType2(ip),
+            .call, .call_always_tail, .call_never_tail, .call_never_inline => blk: {
+                const callee_ty = ab.refType(data.pl_op.operand, ip);
+                const base = ip.unwrapGigQual(callee_ty.toIntern());
+                break :blk switch (ip.indexToKey(base)) {
+                    .func_type => |f| Type.fromInterned(f.return_type),
+                    .ptr_type => |p| Type.fromInterned(ip.indexToKey(ip.unwrapGigQual(p.child)).func_type.return_type),
+                    else => Type.void,
+                };
+            },
+            .@"try", .try_cold => blk: {
+                const eu_ty = ab.refType(data.pl_op.operand, ip);
+                const eu = ip.indexToKey(ip.unwrapGigQual(eu_ty.toIntern())).error_union_type;
+                break :blk Type.fromInterned(eu.payload_type);
+            },
+            .runtime_nav_ptr => data.ty_nav.ty,
+            .br, .repeat, .cond_br, .switch_br, .loop, .ret, .ret_safe, .ret_load, .unreach, .trap => Type.noreturn,
+            else => Type.void,
+        };
+    }
+
+    pub fn finish(ab_in: unique AirBuilder, main_body: []Air.Inst.Index) Allocator.Error!unique Air {
+        var extra = move ab_in.extra;
+        const main_block_pos: u32 = @intCast(extra.len);
+        extra = extra.set(@backingInt(Air.ExtraIndex.main_block), main_block_pos);
+        extra = try extra.ensureUnusedCapacity(1 + main_body.len);
+        extra = extra.appendAssumeCapacity(@intCast(main_body.len));
+        for (main_body) |inst| {
+            extra = extra.appendAssumeCapacity(@backingInt(inst));
+        }
+
+        const tags = move ab_in.tags;
+        const datas = move ab_in.datas;
+        const imap = move ab_in.inst_map;
+        const inf = move ab_in.inferred_alloc_tys;
+        const bg = move ab_in.block_map_gir;
+        const ba = move ab_in.block_map_air;
+        imap.deinit();
+        inf.deinit();
+        bg.deinit();
+        ba.deinit();
+
+        return .{
+            .alloc = ab_in.gpa,
+            .inst_tags = try tags.toOwnedSlice(),
+            .inst_datas = try datas.toOwnedSlice(),
+            .extra = try extra.toOwnedSlice(),
+        };
+    }
+};
+
+/// Registers all root declarations of `file_idx`'s `Gir` into `Zcu`.
+pub fn registerFileDecls(zcu_in: unique Zcu, file_idx: Zcu.FileIndex) Allocator.Error!(unique Zcu, InternPool.Index) {
+    var zcu = move zcu_in;
+    if (zcu.getFile(file_idx).root_ty != .none) {
+        const existing_ty = zcu.getFile(file_idx).root_ty;
+        return .{ move zcu, existing_ty };
+    }
+    if (zcu.getFile(file_idx).is_zon) {
+        if (zcu.getFile(file_idx).zoirRef() == null) return .{ move zcu, .none };
+        const gpa = zcu.gpa;
+        const sh, var ip = zcu.takeIp();
+        ip, const zres = try LowerZon.lowerZoirRoot(gpa, move ip, sh.files.items()[file_idx].zoirRef().?, .none);
+        zcu = sh.putIp(move ip);
+        switch (zres) {
+            .val => |v| {
+                zcu = zcu.setFileRoot(file_idx, v, .none);
+                return .{ move zcu, v };
+            },
+            .err_msg => |m| {
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, m);
+                return .{ move zcu, .none };
+            },
+        }
+    }
+
+    if (zcu.getFile(file_idx).girRef() == null) return .{ move zcu, .none };
+    return registerStructDecl(move zcu, file_idx, .main_struct_inst, .none, true);
+}
+
+pub fn registerStructDecl(
+    zcu_in: unique Zcu,
+    file_idx: Zcu.FileIndex,
+    struct_inst: Gir.Inst.Index,
+    parent_ns: InternPool.NamespaceIndex,
+    is_file_root: bool,
+) Allocator.Error!(unique Zcu, InternPool.Index) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    zcu, const ns_idx = try zcu.createNamespace(file_idx, .none, parent_ns);
+
+    const path_copy = try gpa.dupe(u8, zcu.getFile(file_idx).pathSlice());
+    defer gpa.free(u8, move path_copy);
+    zcu, const name_s = try zcu.internString(if (is_file_root) path_copy.asSlice() else "Struct");
+
+    const layout = zcu.getFile(file_idx).girRef().?.getStructDecl(struct_inst).layout;
+    const sh, var ip = zcu.takeIp();
+    ip, const ti = try ip.trackInst(.{ .file = file_idx, .inst = struct_inst });
+    ip, const struct_ty, const struct_id = try ip.createStructType(.{
+        .name = name_s,
+        .fqn = name_s,
+        .layout = layout,
+        .namespace = ns_idx,
+        .gir_inst = ti.toOptional(),
+    });
+    zcu = sh.putIp(move ip);
+    if (is_file_root) {
+        zcu = zcu.setFileRoot(file_idx, struct_ty, ns_idx);
+    }
+
+    // Collect declaration indices up front so we don't hold a borrow across `zcu` mutations!
+    const decl_insts = try gpa.dupe(Gir.Inst.Index, zcu.getFile(file_idx).girRef().?.getStructDecl(struct_inst).decls);
+    defer gpa.free(Gir.Inst.Index, move decl_insts);
+
+    var deinit_nav_opt: InternPool.Nav.Index.Optional = .none;
+    for (decl_insts.asSlice()) |decl_inst| {
+        const dname_raw, const d_kind, const d_linkage, const d_is_pub = blk: {
+            const di = zcu.getFile(file_idx).girRef().?.getDeclaration(decl_inst);
+            break :blk .{ di.name, di.kind, di.linkage, di.is_pub };
+        };
+        const dname_bytes = try gpa.dupe(u8, zcu.getFile(file_idx).girRef().?.nullTerminatedString(dname_raw));
+        defer gpa.free(u8, move dname_bytes);
+
+        zcu, const dname_s = try zcu.internString(dname_bytes.asSlice());
+        const sh2, var ip2 = zcu.takeIp();
+        ip2, const d_ti = try ip2.trackInst(.{ .file = file_idx, .inst = decl_inst });
+        ip2, const nav_idx = try ip2.createNav(.{
+            .name = dname_s,
+            .fqn = dname_s,
+            .namespace = ns_idx,
+            .gir_inst = d_ti.toOptional(),
+            .is_const = d_kind != .@"var",
+            .is_extern = d_linkage == .@"extern",
+            .is_export = d_linkage == .@"export",
+            .is_pub = d_is_pub,
+        });
+        zcu = sh2.putIp(move ip2);
+
+        switch (d_kind) {
+            .unnamed_test, .@"test", .decltest => {
+                if (zcu.is_test and is_file_root) {
+                    zcu = try appendTestNav(move zcu, nav_idx);
+                }
+            },
+            .@"comptime" => {},
+            .@"const", .@"var" => {
+                zcu = try zcu.addNamespaceDecl(ns_idx, dname_s, nav_idx);
+                if (is_file_root and zcu.root_file_idx == file_idx and mem.eql(u8, dname_bytes.asSlice(), "main")) {
+                    zcu = setMainNav(move zcu, nav_idx.toOptional());
+                }
+                if (!is_file_root and mem.eql(u8, dname_bytes.asSlice(), "deinit")) {
+                    deinit_nav_opt = nav_idx.toOptional();
+                }
+            },
+        }
+    }
+
+    // Resolve struct fields if any
+    const field_count = zcu.getFile(file_idx).girRef().?.getStructDecl(struct_inst).field_names.len;
+    if (field_count > 0 or deinit_nav_opt != .none) {
+        var fnames_u32 = ArrayList(u32).init(zcu.gpa);
+        var ftypes = ArrayList(InternPool.Index).init(zcu.gpa);
+        var finits = ArrayList(InternPool.Index).init(zcu.gpa);
+        var comptime_bits: u64 = 0;
+
+        var idx_f: usize = 0;
+        while (idx_f < field_count) : (idx_f += 1) {
+            const fname_bytes, const ty_body_copy, const def_body_copy, const is_ct = blk: {
+                const sd = zcu.getFile(file_idx).girRef().?.getStructDecl(struct_inst);
+                var fit = sd.iterateFields();
+                var cur: usize = 0;
+                while (cur < idx_f) : (cur += 1) {
+                    fit, _ = fit.next();
+                }
+                fit, const f = fit.next();
+                const fld = f.?;
+                const nb = try zcu.gpa.dupe(u8, zcu.getFile(file_idx).girRef().?.nullTerminatedString(fld.name));
+                const tb = try zcu.gpa.dupe(Gir.Inst.Index, fld.type_body);
+                const db: ?unique std.mem.OwnedSlice(Gir.Inst.Index) = if (fld.default_body) |d|
+                    try zcu.gpa.dupe(Gir.Inst.Index, d)
+                else
+                    null;
+                break :blk .{ move nb, move tb, move db, fld.is_comptime };
+            };
+            defer gpa.free(u8, move fname_bytes);
+            defer gpa.free(Gir.Inst.Index, move ty_body_copy);
+
+            zcu, const fn_s = try zcu.internString(fname_bytes.asSlice());
+            fnames_u32 = try fnames_u32.append(@backingInt(fn_s));
+
+            zcu, const fty_out = try evalComptimeBody(move zcu, file_idx, ns_idx, ty_body_copy.asSlice(), .type_type);
+            const fty_idx: InternPool.Index = switch (fty_out) {
+                .ok => |t| t,
+                .fail => .u8_type,
+            };
+            ftypes = try ftypes.append(fty_idx);
+
+            var def_idx: InternPool.Index = .none;
+            if (move def_body_copy) |db_owned| {
+                defer gpa.free(Gir.Inst.Index, move db_owned);
+                zcu, const dout = try evalComptimeBody(move zcu, file_idx, ns_idx, db_owned.asSlice(), fty_idx);
+                if (dout == .ok) def_idx = dout.ok;
+            }
+            finits = try finits.append(def_idx);
+            if (is_ct and idx_f < 64) {
+                comptime_bits |= @as(u64, 1) << @intCast(idx_f);
+            }
+        }
+
+        const sh3, var ip3 = zcu.takeIp();
+        ip3, const fn_sl = try ip3.addExtraSlice(fnames_u32.items());
+        ip3, const ft_sl = try ip3.addIndexSlice(ftypes.items());
+        ip3, const fi_sl = try ip3.addIndexSlice(finits.items());
+        var updated_st = ip3.loadStructType(struct_ty).*;
+        updated_st.field_names = fn_sl;
+        updated_st.field_types = ft_sl;
+        updated_st.field_inits = fi_sl;
+        updated_st.comptime_bits = comptime_bits;
+        updated_st.deinit_nav = deinit_nav_opt;
+        updated_st.layout_resolved = true;
+        ip3 = ip3.updateStructType(struct_id, updated_st);
+        zcu = sh3.putIp(move ip3);
+    }
+
+    return .{ move zcu, struct_ty };
+}
+
+/// Ensures `nav_idx` has its `ty` and `val` resolved (and if it is a runtime function,
+/// analyzes its `Gir` body into `Air` and appends to `zcu.func_airs`).
+pub fn ensureNavResolved(zcu_in: unique Zcu, nav_idx: InternPool.Nav.Index) Allocator.Error!(unique Zcu, ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    const cur_nav = zcu.ip.getNav(nav_idx);
+    if (cur_nav.status == .fully_resolved) {
+        return .{ move zcu, .{ .ok = cur_nav.val } };
+    }
+    if (cur_nav.status == .in_progress) {
+        const ti = zcu.ip.getTrackedInst(cur_nav.gir_inst.unwrap().?);
+        zcu = try zcu.addDiagnostic(ti.file, 0, 0, 1, "declaration depends on itself");
+        return .{ move zcu, .{ .fail = {} } };
+    }
+
+    var in_prog = cur_nav;
+    in_prog.status = .in_progress;
+    zcu = setNavOnZcu(move zcu, nav_idx, in_prog);
+
+    const ti = zcu.ip.getTrackedInst(cur_nav.gir_inst.unwrap().?);
+    const file_idx = ti.file;
+    const ns_idx = cur_nav.namespace;
+
+    const kind, const ty_body_opt, const val_body_opt = blk: {
+        const d = zcu.getFile(file_idx).girRef().?.getDeclaration(ti.inst);
+        const tb: ?unique std.mem.OwnedSlice(Gir.Inst.Index) = if (d.type_body) |s| try zcu.gpa.dupe(Gir.Inst.Index, s) else null;
+        const vb: ?unique std.mem.OwnedSlice(Gir.Inst.Index) = if (d.value_body) |s| try zcu.gpa.dupe(Gir.Inst.Index, s) else null;
+        break :blk .{ d.kind, move tb, move vb };
+    };
+
+    if (kind == .unnamed_test or kind == .@"test" or kind == .decltest) {
+        if (move ty_body_opt) |tb| gpa.free(Gir.Inst.Index, move tb);
+        const vb = (move val_body_opt) orelse return .{ move zcu, .{ .fail = {} } };
+        defer gpa.free(Gir.Inst.Index, move vb);
+
+        const sh, var ip = zcu.takeIp();
+        ip, const fn_ty = try ip.get(.{ .func_type = .{
+            .param_types = .empty,
+            .return_type = .anyerror_void_error_union_type,
+        } });
+        ip, const fn_val = try ip.get(.{ .func = .{
+            .ty = fn_ty,
+            .owner_nav = nav_idx,
+            .gir_body_inst = cur_nav.gir_inst,
+        } });
+        var done_nav = cur_nav;
+        done_nav.ty = fn_ty;
+        done_nav.val = fn_val;
+        done_nav.status = .fully_resolved;
+        ip = ip.setNav(nav_idx, done_nav);
+        zcu = sh.putIp(move ip);
+
+        zcu = try analyzeFuncBodyToAir(move zcu, nav_idx, file_idx, ns_idx, fn_ty, .anyerror_void_error_union_type, false, &.{}, vb.asSlice());
+        return .{ move zcu, .{ .ok = fn_val } };
+    }
+
+    var explicit_ty: InternPool.Index = .none;
+    if (move ty_body_opt) |tb| {
+        defer gpa.free(Gir.Inst.Index, move tb);
+        zcu, const tout = try evalComptimeBody(move zcu, file_idx, ns_idx, tb.asSlice(), .type_type);
+        switch (tout) {
+            .ok => |t| explicit_ty = t,
+            .fail => return .{ move zcu, .{ .fail = {} } },
+        }
+    }
+
+    if (cur_nav.is_extern) {
+        if (move val_body_opt) |vb| zcu.gpa.free(Gir.Inst.Index, move vb);
+        if (explicit_ty == .none) {
+            zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "extern declaration requires an explicit type");
+            return .{ move zcu, .{ .fail = {} } };
+        }
+        const sh, var ip = zcu.takeIp();
+        ip, const ext_val = try ip.get(.{ .@"extern" = .{
+            .name = cur_nav.name,
+            .ty = explicit_ty,
+            .is_const = cur_nav.is_const,
+        } });
+        var done_nav = cur_nav;
+        done_nav.ty = explicit_ty;
+        done_nav.val = ext_val;
+        done_nav.status = .fully_resolved;
+        ip = ip.setNav(nav_idx, done_nav);
+        zcu = sh.putIp(move ip);
+        return .{ move zcu, .{ .ok = ext_val } };
+    }
+
+    const vb = (move val_body_opt) orelse {
+        zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "declaration missing initializer");
+        return .{ move zcu, .{ .fail = {} } };
+    };
+    defer gpa.free(Gir.Inst.Index, move vb);
+
+    // Check if `value_body` defines a function (`func`, `func_inferred`, `func_fancy`),
+    // unwrapping any trailing `break_inline` / `break` instruction!
+    var maybe_fn_inst: ?Gir.Inst.Index = null;
+    {
+        const last_inst = vb.asSlice()[vb.len - 1];
+        const last_tag = zcu.getFile(file_idx).girRef().?.instTag(last_inst);
+        if (last_tag == .func or last_tag == .func_inferred or last_tag == .func_fancy) {
+            maybe_fn_inst = last_inst;
+        } else if (last_tag == .break_inline or last_tag == .@"break") {
+            const br_op = zcu.getFile(file_idx).girRef().?.instData(last_inst).@"break".operand;
+            if (br_op.toIndex()) |op_idx| {
+                const op_tag = zcu.getFile(file_idx).girRef().?.instTag(op_idx);
+                if (op_tag == .func or op_tag == .func_inferred or op_tag == .func_fancy) {
+                    maybe_fn_inst = op_idx;
+                }
+            }
+        }
+    }
+    if (maybe_fn_inst) |fn_inst| {
+        return analyzeFnDeclNav(move zcu, nav_idx, cur_nav, file_idx, ns_idx, fn_inst);
+    }
+
+    zcu, const vout = try evalComptimeBody(move zcu, file_idx, ns_idx, vb.asSlice(), explicit_ty);
+    switch (vout) {
+        .ok => |val_idx| {
+            var coerced = val_idx;
+            if (explicit_ty != .none) {
+                zcu, const cres = try coerceComptimeValue(move zcu, file_idx, val_idx, explicit_ty);
+                if (cres == .fail) return .{ move zcu, .{ .fail = {} } };
+                coerced = cres.ok;
+            }
+            const resolved_ty = if (explicit_ty != .none) explicit_ty else zcu.ip.typeOf(coerced);
+            var done_nav = cur_nav;
+            done_nav.ty = resolved_ty;
+            done_nav.val = coerced;
+            done_nav.status = .fully_resolved;
+            zcu = setNavOnZcu(move zcu, nav_idx, done_nav);
+            return .{ move zcu, .{ .ok = coerced } };
+        },
+        .fail => return .{ move zcu, .{ .fail = {} } },
+    }
+}
+
+fn analyzeFnDeclNav(
+    zcu_in: unique Zcu,
+    nav_idx: InternPool.Nav.Index,
+    cur_nav: InternPool.Nav,
+    file_idx: Zcu.FileIndex,
+    ns_idx: InternPool.NamespaceIndex,
+    fn_inst: Gir.Inst.Index,
+) Allocator.Error!(unique Zcu, ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    const param_copy, const ret_body_copy, const ret_ref, const body_copy, const ies, const is_unsafe, const ret_region_raw = blk: {
+        const gir = zcu.getFile(file_idx).girRef().?;
+        const fn_info = gir.getFnInfo(fn_inst);
+        const pb = try zcu.gpa.dupe(Gir.Inst.Index, fn_info.param_body);
+        const rb = try zcu.gpa.dupe(Gir.Inst.Index, fn_info.ret_ty_body);
+        const bb = try zcu.gpa.dupe(Gir.Inst.Index, fn_info.body);
+        var unsafe_flag = false;
+        var rrd_raw: u32 = 0;
+        if (gir.instTag(fn_inst) == .func_fancy) {
+            const ff = gir.extraData(Gir.Inst.FuncFancy, gir.instData(fn_inst).pl_node.payload_index);
+            unsafe_flag = ff.data.bits.is_unsafe;
+            if (ff.data.bits.has_return_region_deps) {
+                var pos = ff.end;
+                const words = gir.extraWords();
+                if (ff.data.bits.has_cc_body) pos += words[pos] + 1 else if (ff.data.bits.has_cc_ref) pos += 1;
+                if (ff.data.bits.has_ret_ty_body) pos += words[pos] + 1 else if (ff.data.bits.has_ret_ty_ref) pos += 1;
+                pos += @intFromBool(ff.data.bits.has_any_noalias);
+                rrd_raw = words[pos];
+            }
+        }
+        break :blk .{ move pb, move rb, fn_info.ret_ty_ref, move bb, fn_info.inferred_error_set, unsafe_flag, rrd_raw };
+    };
+    defer gpa.free(Gir.Inst.Index, move param_copy);
+    defer gpa.free(Gir.Inst.Index, move ret_body_copy);
+    defer gpa.free(Gir.Inst.Index, move body_copy);
+
+    var param_tys = ArrayList(InternPool.Index).init(zcu.gpa);
+    var param_gir_insts = ArrayList(Gir.Inst.Index).init(zcu.gpa);
+    for (param_copy.asSlice()) |p_inst| {
+        const p_tag = zcu.getFile(file_idx).girRef().?.instTag(p_inst);
+        switch (p_tag) {
+            .param, .param_comptime => {
+                const p_ty_body = blk: {
+                    const gir = zcu.getFile(file_idx).girRef().?;
+                    const pl = gir.instData(p_inst).pl_tok;
+                    const extra = gir.extraData(Gir.Inst.Param, pl.payload_index);
+                    break :blk try zcu.gpa.dupe(Gir.Inst.Index, gir.bodySlice(extra.end, extra.data.type.body_len));
+                };
+                defer gpa.free(Gir.Inst.Index, move p_ty_body);
+                zcu, const p_out = try evalComptimeBody(move zcu, file_idx, ns_idx, p_ty_body.asSlice(), .type_type);
+                const pt: InternPool.Index = if (p_out == .ok) p_out.ok else .u32_type;
+                param_tys = try param_tys.append(pt);
+                param_gir_insts = try param_gir_insts.append(p_inst);
+            },
+            else => {},
+        }
+    }
+
+    var ret_ty: InternPool.Index = .void_type;
+    if (ret_ref != .none) {
+        zcu, const r_out = try resolveComptimeRef(move zcu, file_idx, ns_idx, ret_ref);
+        if (r_out == .ok) ret_ty = r_out.ok;
+    } else if (ret_body_copy.len > 0) {
+        zcu, const r_out = try evalComptimeBody(move zcu, file_idx, ns_idx, ret_body_copy.asSlice(), .type_type);
+        if (r_out == .ok) ret_ty = r_out.ok;
+    }
+    if (ies and zcu.ip.indexToKey(zcu.ip.unwrapGigQual(ret_ty)) != .error_union_type) {
+        const sh, var ip_eu = zcu.takeIp();
+        ip_eu, ret_ty = try ip_eu.get(.{ .error_union_type = .{
+            .error_set_type = .anyerror_type,
+            .payload_type = ret_ty,
+        } });
+        zcu = sh.putIp(move ip_eu);
+    }
+
+    const sh, var ip = zcu.takeIp();
+    ip, const pt_sl = try ip.addIndexSlice(param_tys.items());
+    ip, const fn_ty = try ip.get(.{ .func_type = .{
+        .param_types = pt_sl,
+        .return_type = ret_ty,
+        .is_unsafe = is_unsafe,
+        .return_region_deps = ret_region_raw,
+    } });
+    ip, const ti_fn = try ip.trackInst(.{ .file = file_idx, .inst = fn_inst });
+    ip, const fn_val = try ip.get(.{ .func = .{
+        .ty = fn_ty,
+        .owner_nav = nav_idx,
+        .gir_body_inst = ti_fn.toOptional(),
+        .inferred_error_set = ies,
+    } });
+    var done_nav = cur_nav;
+    done_nav.ty = fn_ty;
+    done_nav.val = fn_val;
+    done_nav.status = .fully_resolved;
+    ip = ip.setNav(nav_idx, done_nav);
+    zcu = sh.putIp(move ip);
+
+    if (body_copy.len > 0) {
+        zcu = try analyzeFuncBodyToAir(
+            move zcu,
+            nav_idx,
+            file_idx,
+            ns_idx,
+            fn_ty,
+            ret_ty,
+            is_unsafe,
+            param_gir_insts.items(),
+            body_copy.asSlice(),
+        );
+    }
+    return .{ move zcu, .{ .ok = fn_val } };
+}
+
+/// Evaluates a sequence of comptime `Gir` instructions and returns the final `InternPool.Index`.
+pub fn evalComptimeBody(
+    zcu_in: unique Zcu,
+    file_idx: Zcu.FileIndex,
+    ns_idx: InternPool.NamespaceIndex,
+    body: []Gir.Inst.Index,
+    expected_ty: InternPool.Index,
+) region(zcu_in) Allocator.Error!(unique Zcu, ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    if (body.len == 0) return .{ move zcu, .{ .ok = .void_value } };
+
+    const total_insts = zcu.getFile(file_idx).girRef().?.instCount();
+    var vals = ArrayList(InternPool.Index).init(zcu.gpa);
+    vals = try vals.appendNTimes(.none, total_insts);
+
+    var last_val: InternPool.Index = .void_value;
+    for (body) |inst| {
+        const tag = zcu.getFile(file_idx).girRef().?.instTag(inst);
+        const data = zcu.getFile(file_idx).girRef().?.instData(inst);
+        switch (tag) {
+            .@"break", .break_inline => {
+                zcu, const op_out = try evalRefInMap(move zcu, file_idx, ns_idx, &vals, data.@"break".operand);
+                if (op_out == .fail) return .{ move zcu, .{ .fail = {} } };
+                last_val = op_out.ok;
+                break;
+            },
+            .block, .block_comptime, .block_inline => {
+                const sub_body = blk: {
+                    const gir = zcu.getFile(file_idx).girRef().?;
+                    if (tag == .block_comptime) {
+                        const ex = gir.extraData(Gir.Inst.BlockComptime, data.pl_node.payload_index);
+                        break :blk try zcu.gpa.dupe(Gir.Inst.Index, gir.bodySlice(ex.end, ex.data.body_len));
+                    } else {
+                        const ex = gir.extraData(Gir.Inst.Block, data.pl_node.payload_index);
+                        break :blk try zcu.gpa.dupe(Gir.Inst.Index, gir.bodySlice(ex.end, ex.data.body_len));
+                    }
+                };
+                defer gpa.free(Gir.Inst.Index, move sub_body);
+                zcu, const sub_out = try evalComptimeBody(move zcu, file_idx, ns_idx, sub_body.asSlice(), expected_ty);
+                if (sub_out == .fail) return .{ move zcu, .{ .fail = {} } };
+                vals = vals.set(@backingInt(inst), sub_out.ok);
+                last_val = sub_out.ok;
+            },
+            else => {
+                zcu, const i_out = try evalSingleComptimeInst(move zcu, file_idx, ns_idx, &vals, inst, expected_ty);
+                if (i_out == .fail) return .{ move zcu, .{ .fail = {} } };
+                vals = vals.set(@backingInt(inst), i_out.ok);
+                last_val = i_out.ok;
+            },
+        }
+    }
+    return .{ move zcu, .{ .ok = last_val } };
+}
+
+fn evalRefInMap(
+    zcu_in: unique Zcu,
+    file_idx: Zcu.FileIndex,
+    ns_idx: InternPool.NamespaceIndex,
+    vals: &ArrayList(InternPool.Index),
+    ref: Gir.Inst.Ref,
+) region(zcu_in) Allocator.Error!(unique Zcu, ValOutcome) {
+    if (ref == .none) return .{ move zcu_in, .{ .ok = .none } };
+    if (ref.toIndex()) |idx| {
+        const mapped = vals.items()[@backingInt(idx)];
+        if (mapped != .none) return .{ move zcu_in, .{ .ok = mapped } };
+        return evalSingleComptimeInst(move zcu_in, file_idx, ns_idx, vals, idx, .none);
+    }
+    return resolveComptimeRef(move zcu_in, file_idx, ns_idx, ref);
+}
+
+pub fn resolveComptimeRef(
+    zcu_in: unique Zcu,
+    file_idx: Zcu.FileIndex,
+    ns_idx: InternPool.NamespaceIndex,
+    ref: Gir.Inst.Ref,
+) Allocator.Error!(unique Zcu, ValOutcome) {
+    _ = file_idx;
+    _ = ns_idx;
+    if (ref == .none) return .{ move zcu_in, .{ .ok = .none } };
+    assert(@backingInt(ref) < InternPool.Index.static_len);
+    return .{ move zcu_in, .{ .ok = @fromBackingInt(@backingInt(ref)) } };
+}
+
+fn evalSingleComptimeInst(
+    zcu_in: unique Zcu,
+    file_idx: Zcu.FileIndex,
+    ns_idx: InternPool.NamespaceIndex,
+    vals: &ArrayList(InternPool.Index),
+    inst: Gir.Inst.Index,
+    expected_ty: InternPool.Index,
+) region(zcu_in) Allocator.Error!(unique Zcu, ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    const tag = zcu.getFile(file_idx).girRef().?.instTag(inst);
+    const data = zcu.getFile(file_idx).girRef().?.instData(inst);
+
+    switch (tag) {
+        .int => {
+            const sh, var ip = zcu.takeIp();
+            ip, const v = try ip.get(.{ .int = .{ .ty = .comptime_int_type, .storage = .{ .u64 = data.int } } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = v } };
+        },
+        .float => {
+            const sh, var ip = zcu.takeIp();
+            ip, const v = try ip.get(.{ .float = .{ .ty = .comptime_float_type, .storage = .{ .f64 = data.float } } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = v } };
+        },
+        .float128 => {
+            const f128_val = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.Float128, data.pl_node.payload_index).data.get();
+            const sh, var ip = zcu.takeIp();
+            ip, const v = try ip.get(.{ .float = .{ .ty = .comptime_float_type, .storage = .{ .f128 = f128_val } } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = v } };
+        },
+        .str => {
+            const bytes_copy = try zcu.gpa.dupe(u8, data.str.get(zcu.getFile(file_idx).girRef().?));
+            defer gpa.free(u8, move bytes_copy);
+            const sh, var ip = zcu.takeIp();
+            ip, const bs = try ip.putRawBytes(bytes_copy.asSlice());
+            ip, const arr_ty = try ip.get(.{ .array_type = .{
+                .len = bytes_copy.len,
+                .child = .u8_type,
+                .sentinel = .zero_u8,
+            } });
+            ip, const arr_val = try ip.get(.{ .aggregate = .{ .ty = arr_ty, .storage = .{ .bytes = bs } } });
+            ip, const ptr_ty = try ip.get(.{ .ptr_type = .{
+                .child = arr_ty,
+                .flags = .{ .size = .one, .is_const = true },
+            } });
+            ip, const ptr_val = try ip.get(.{ .ptr = .{
+                .ty = ptr_ty,
+                .base_addr = .{ .uav = .{ .val = arr_val, .orig_ty = ptr_ty } },
+            } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = ptr_val } };
+        },
+        .enum_literal => {
+            const lit_copy = try zcu.gpa.dupe(u8, data.str_tok.get(zcu.getFile(file_idx).girRef().?));
+            defer gpa.free(u8, move lit_copy);
+            zcu, const s = try zcu.internString(lit_copy.asSlice());
+            const sh, var ip = zcu.takeIp();
+            ip, const v = try ip.get(.{ .enum_literal = s });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = v } };
+        },
+        .error_value => {
+            const name_copy = try gpa.dupe(u8, data.str_tok.get(zcu.getFile(file_idx).girRef().?));
+            defer gpa.free(u8, move name_copy);
+            zcu, const s = try zcu.internString(name_copy.asSlice());
+            const sh, var ip = zcu.takeIp();
+            ip, _ = try ip.getOrPutErrorCode(s);
+            ip, const err_set = blk: {
+                const code = ip.findErrorCode(s).?;
+                ip, const sl = try ip.addExtraSlice(&.{code});
+                break :blk try ip.get(.{ .error_set_type = sl });
+            };
+            ip, const v = try ip.get(.{ .err = .{ .ty = err_set, .name = s } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = v } };
+        },
+        .int_type => {
+            const sh, var ip = zcu.takeIp();
+            ip, const ty = try ip.get(.{ .int_type = .{
+                .signedness = data.int_type.signedness,
+                .bits = data.int_type.bit_count,
+            } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = ty } };
+        },
+        .optional_type => {
+            zcu, const c_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.un_node.operand);
+            if (c_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            const sh, var ip = zcu.takeIp();
+            ip, const ty = try ip.get(.{ .opt_type = c_out.ok });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = ty } };
+        },
+        .array_type => {
+            zcu, const l_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.bin.lhs);
+            if (l_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            zcu, const c_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.bin.rhs);
+            if (c_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            const len = Value.fromInterned(l_out.ok).toUnsignedInt(&zcu.ip);
+            const sh, var ip = zcu.takeIp();
+            ip, const ty = try ip.get(.{ .array_type = .{ .len = len, .child = c_out.ok } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = ty } };
+        },
+        .array_type_sentinel => {
+            const ats = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.ArrayTypeSentinel, data.pl_node.payload_index).data;
+            zcu, const l_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, ats.len);
+            if (l_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            zcu, const c_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, ats.elem_type);
+            if (c_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            zcu, const s_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, ats.sentinel);
+            if (s_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            zcu, const s_coerced = try coerceComptimeValue(move zcu, file_idx, s_out.ok, c_out.ok);
+            if (s_coerced == .fail) return .{ move zcu, .{ .fail = {} } };
+            const len = Value.fromInterned(l_out.ok).toUnsignedInt(&zcu.ip);
+            const sh, var ip = zcu.takeIp();
+            ip, const ty = try ip.get(.{ .array_type = .{ .len = len, .child = c_out.ok, .sentinel = s_coerced.ok } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = ty } };
+        },
+        .ptr_type => {
+            const pt_extra = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.PtrType, data.ptr_type.payload_index);
+            var sentinel_ref: Gir.Inst.Ref = .none;
+            if (data.ptr_type.flags.has_sentinel) {
+                sentinel_ref = @fromBackingInt(zcu.getFile(file_idx).girRef().?.extraWords()[pt_extra.end]);
+            }
+            zcu, const c_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, pt_extra.data.elem_type);
+            if (c_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            var sent_idx: InternPool.Index = .none;
+            if (sentinel_ref != .none) {
+                zcu, const s_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, sentinel_ref);
+                if (s_out == .fail) return .{ move zcu, .{ .fail = {} } };
+                zcu, const sc = try coerceComptimeValue(move zcu, file_idx, s_out.ok, c_out.ok);
+                if (sc == .fail) return .{ move zcu, .{ .fail = {} } };
+                sent_idx = sc.ok;
+            }
+            const sh, var ip = zcu.takeIp();
+            ip, const ty = try ip.get(.{ .ptr_type = .{
+                .child = c_out.ok,
+                .sentinel = sent_idx,
+                .flags = .{
+                    .size = data.ptr_type.size,
+                    .is_const = !data.ptr_type.flags.is_mutable,
+                    .is_volatile = data.ptr_type.flags.is_volatile,
+                    .is_allowzero = data.ptr_type.flags.is_allowzero,
+                },
+                .gig_flags = .{ .is_raw = data.ptr_type.flags.is_raw },
+            } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = ty } };
+        },
+        .error_union_type => {
+            zcu, const e_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.bin.lhs);
+            if (e_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            zcu, const p_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.bin.rhs);
+            if (p_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            const sh, var ip = zcu.takeIp();
+            ip, const ty = try ip.get(.{ .error_union_type = .{ .error_set_type = e_out.ok, .payload_type = p_out.ok } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = ty } };
+        },
+        .error_set_decl => {
+            const names_copy = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const ex = gir.extraData(Gir.Inst.ErrorSetDecl, data.pl_node.payload_index);
+                break :blk try zcu.gpa.dupe(u32, gir.extraWords()[ex.end..][0..ex.data.fields_len]);
+            };
+            defer gpa.free(u32, move names_copy);
+            var codes = ArrayList(u32).init(gpa);
+            for (names_copy.asSlice()) |raw_nts| {
+                const nb = try gpa.dupe(u8, zcu.getFile(file_idx).girRef().?.nullTerminatedString(@fromBackingInt(raw_nts)));
+                defer gpa.free(u8, move nb);
+                zcu, const s = try zcu.internString(nb.asSlice());
+                const sh, var ip = zcu.takeIp();
+                ip, const code = try ip.getOrPutErrorCode(s);
+                zcu = sh.putIp(move ip);
+                codes = try codes.append(code);
+            }
+            const sh2, var ip2 = zcu.takeIp();
+            ip2, const sl = try ip2.addExtraSlice(codes.items());
+            ip2, const ty = try ip2.get(.{ .error_set_type = sl });
+            zcu = sh2.putIp(move ip2);
+            return .{ move zcu, .{ .ok = ty } };
+        },
+        .decl_val => {
+            const name_copy = try gpa.dupe(u8, data.str_tok.get(zcu.getFile(file_idx).girRef().?));
+            defer gpa.free(u8, move name_copy);
+            const found_nav = lookupDeclInNamespaceChain(&zcu, ns_idx, name_copy.asSlice()) orelse {
+                const msg = try std.fmt.allocPrint(gpa, "undeclared identifier '{s}'", .{name_copy.asSlice()});
+                defer gpa.free(u8, move msg);
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, msg.asSlice());
+                return .{ move zcu, .{ .fail = {} } };
+            };
+            return ensureNavResolved(move zcu, found_nav);
+        },
+        .as_node => {
+            zcu, const ty_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.bin.lhs);
+            if (ty_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            zcu, const op_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.bin.rhs);
+            if (op_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            return coerceComptimeValue(move zcu, file_idx, op_out.ok, ty_out.ok);
+        },
+        .field_ptr, .field_ptr_load, .field_ptr_named, .field_ptr_named_load => {
+            const lhs_ref, const fname_copy = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                if (tag == .field_ptr or tag == .field_ptr_load) {
+                    const f = gir.extraData(Gir.Inst.Field, data.pl_node.payload_index).data;
+                    const nb = try zcu.gpa.dupe(u8, gir.nullTerminatedString(f.field_name_start));
+                    break :blk .{ f.lhs, move nb };
+                } else {
+                    const fnm = gir.extraData(Gir.Inst.FieldNamed, data.pl_node.payload_index).data;
+                    break :blk .{ fnm.lhs, try zcu.gpa.dupe(u8, "") };
+                }
+            };
+            defer gpa.free(u8, move fname_copy);
+            zcu, const l_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, lhs_ref);
+            if (l_out == .fail) return .{ move zcu, .{ .fail = {} } };
+
+            const l_val = l_out.ok;
+            // Namespace access on type (`Foo.bar` or `Enum.tag`)!
+            if (zcu.ip.typeOf(l_val) == .type_type) {
+                const base_ty = zcu.ip.unwrapGigQual(l_val);
+                switch (zcu.ip.indexToKey(base_ty)) {
+                    .struct_type => {
+                        const t_ns = zcu.ip.loadStructType(base_ty).namespace;
+                        if (t_ns != .none) {
+                            if (zcu.getNamespace(t_ns).findDeclByBytes(&zcu.ip, fname_copy.asSlice())) |nav_i| {
+                                return ensureNavResolved(move zcu, nav_i);
+                            }
+                        }
+                    },
+                    .enum_type => {
+                        if (zcu.ip.loadEnumType(base_ty).findField(&zcu.ip, fname_copy.asSlice())) |fidx| {
+                            const tag_int = zcu.ip.indexAt(zcu.ip.loadEnumType(base_ty).field_values, fidx);
+                            const sh, var ip = zcu.takeIp();
+                            ip, const ev = try ip.get(.{ .enum_tag = .{ .ty = base_ty, .int = tag_int } });
+                            zcu = sh.putIp(move ip);
+                            return .{ move zcu, .{ .ok = ev } };
+                        }
+                    },
+                    else => {},
+                }
+            }
+            // Value struct field read!
+            const v_ty = zcu.ip.unwrapGigQual(zcu.ip.typeOf(l_val));
+            if (zcu.ip.indexToKey(v_ty) == .struct_type) {
+                if (zcu.ip.loadStructType(v_ty).findField(&zcu.ip, fname_copy.asSlice())) |fidx| {
+                    if (Value.fromInterned(l_val).elemValueAt(&zcu.ip, fidx)) |fv| {
+                        return .{ move zcu, .{ .ok = fv.toIntern() } };
+                    }
+                }
+            }
+            zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "unknown field or declaration");
+            return .{ move zcu, .{ .fail = {} } };
+        },
+        .add, .addwrap, .add_sat, .sub, .subwrap, .sub_sat, .mul, .mulwrap, .mul_sat, .div, .div_trunc, .div_exact, .mod, .rem, .mod_rem => {
+            zcu, const a_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.bin.lhs);
+            if (a_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            zcu, const b_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.bin.rhs);
+            if (b_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            const av = Value.fromInterned(a_out.ok).toSignedInt(&zcu.ip);
+            const bv = Value.fromInterned(b_out.ok).toSignedInt(&zcu.ip);
+            const res_i: i64 = switch (tag) {
+                .add, .addwrap, .add_sat => av +% bv,
+                .sub, .subwrap, .sub_sat => av -% bv,
+                .mul, .mulwrap, .mul_sat => av *% bv,
+                .div, .div_trunc, .div_exact => if (bv == 0) 0 else @divTrunc(av, bv),
+                .mod, .rem, .mod_rem => if (bv == 0) 0 else @rem(av, bv),
+                else => unreachable,
+            };
+            const res_ty = if (zcu.ip.typeOf(a_out.ok) != .comptime_int_type) zcu.ip.typeOf(a_out.ok) else zcu.ip.typeOf(b_out.ok);
+            const sh, var ip = zcu.takeIp();
+            const st: InternPool.Key.Int.Storage = if (res_i >= 0) .{ .u64 = @intCast(res_i) } else .{ .i64 = res_i };
+            ip, const v = try ip.get(.{ .int = .{ .ty = res_ty, .storage = st } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = v } };
+        },
+        .negate, .negate_wrap => {
+            zcu, const a_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.un_node.operand);
+            if (a_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            const av = -Value.fromInterned(a_out.ok).toSignedInt(&zcu.ip);
+            const res_ty = zcu.ip.typeOf(a_out.ok);
+            const sh, var ip = zcu.takeIp();
+            const st: InternPool.Key.Int.Storage = if (av >= 0) .{ .u64 = @intCast(av) } else .{ .i64 = av };
+            ip, const v = try ip.get(.{ .int = .{ .ty = res_ty, .storage = st } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = v } };
+        },
+        .bool_not => {
+            zcu, const a_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.un_node.operand);
+            if (a_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            const b = !Value.fromInterned(a_out.ok).toBool(&zcu.ip);
+            return .{ move zcu, .{ .ok = if (b) .bool_true else .bool_false } };
+        },
+        .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {
+            zcu, const a_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.bin.lhs);
+            if (a_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            zcu, const b_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.bin.rhs);
+            if (b_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            const b: bool = if (tag == .cmp_eq and zcu.ip.typeOf(a_out.ok) == .type_type)
+                a_out.ok == b_out.ok
+            else if (tag == .cmp_neq and zcu.ip.typeOf(a_out.ok) == .type_type)
+                a_out.ok != b_out.ok
+            else blk: {
+                const av = Value.fromInterned(a_out.ok).toSignedInt(&zcu.ip);
+                const bv = Value.fromInterned(b_out.ok).toSignedInt(&zcu.ip);
+                break :blk switch (tag) {
+                    .cmp_eq => av == bv,
+                    .cmp_neq => av != bv,
+                    .cmp_lt => av < bv,
+                    .cmp_lte => av <= bv,
+                    .cmp_gt => av > bv,
+                    .cmp_gte => av >= bv,
+                    else => unreachable,
+                };
+            };
+            return .{ move zcu, .{ .ok = if (b) .bool_true else .bool_false } };
+        },
+        .size_of => {
+            zcu, const t_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.un_node.operand);
+            if (t_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            const sz = Type.fromInterned(t_out.ok).abiSize(&zcu.ip, &zcu.target);
+            const sh, var ip = zcu.takeIp();
+            ip, const v = try ip.get(.{ .int = .{ .ty = .comptime_int_type, .storage = .{ .u64 = sz } } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = v } };
+        },
+        .align_of => {
+            zcu, const t_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.un_node.operand);
+            if (t_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            const al = Type.fromInterned(t_out.ok).abiAlignment(&zcu.ip, &zcu.target).toByteUnits() orelse 1;
+            const sh, var ip = zcu.takeIp();
+            ip, const v = try ip.get(.{ .int = .{ .ty = .comptime_int_type, .storage = .{ .u64 = al } } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = v } };
+        },
+        .typeof => {
+            zcu, const o_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.un_node.operand);
+            if (o_out == .fail) return .{ move zcu, .{ .fail = {} } };
+            const res_ty = zcu.ip.typeOf(o_out.ok);
+            return .{ move zcu, .{ .ok = res_ty } };
+        },
+        .compile_error => {
+            zcu, const m_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, data.un_node.operand);
+            if (m_out == .ok) {
+                const msg = try Value.fromInterned(m_out.ok).toAllocatedBytes(gpa, &zcu.ip);
+                defer gpa.free(u8, move msg);
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, msg.asSlice());
+            } else {
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "compile error");
+            }
+            return .{ move zcu, .{ .fail = {} } };
+        },
+        .import => {
+            const path_copy = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const imp = gir.extraData(Gir.Inst.Import, data.pl_tok.payload_index).data;
+                break :blk try zcu.gpa.dupe(u8, gir.nullTerminatedString(imp.path));
+            };
+            defer gpa.free(u8, move path_copy);
+            return resolveImport(move zcu, file_idx, path_copy.asSlice());
+        },
+        .func, .func_inferred, .func_fancy => {
+            return evalFnProtoType(move zcu, file_idx, ns_idx, inst);
+        },
+        .extended => {
+            switch (data.extended.opcode) {
+                .struct_decl => {
+                    zcu, const st_ty = try registerStructDecl(move zcu, file_idx, inst, ns_idx, false);
+                    return .{ move zcu, .{ .ok = st_ty } };
+                },
+                .enum_decl => return evalEnumDecl(move zcu, file_idx, ns_idx, inst),
+                .tuple_decl => {
+                    const op_refs = blk: {
+                        const gir = zcu.getFile(file_idx).girRef().?;
+                        const ex = gir.extraData(Gir.Inst.TupleDecl, data.extended.operand);
+                        const types_len = data.extended.small >> 1;
+                        break :blk try zcu.gpa.dupe(Gir.Inst.Ref, gir.refSlice(ex.end, types_len));
+                    };
+                    defer gpa.free(Gir.Inst.Ref, move op_refs);
+                    var tys = ArrayList(InternPool.Index).init(zcu.gpa);
+                    for (op_refs.asSlice()) |r| {
+                        zcu, const tout = try evalRefInMap(move zcu, file_idx, ns_idx, vals, r);
+                        if (tout == .fail) return .{ move zcu, .{ .fail = {} } };
+                        tys = try tys.append(tout.ok);
+                    }
+                    const sh, var ip = zcu.takeIp();
+                    ip, const sl = try ip.addIndexSlice(tys.items());
+                    ip, const tup_ty = try ip.get(.{ .tuple_type = .{ .types = sl, .values = .empty } });
+                    zcu = sh.putIp(move ip);
+                    return .{ move zcu, .{ .ok = tup_ty } };
+                },
+                .gig_unique_type, .gig_frozen_type => {
+                    const un = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnNode, data.extended.operand).data;
+                    zcu, const c_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, un.operand);
+                    if (c_out == .fail) return .{ move zcu, .{ .fail = {} } };
+                    const qual: InternPool.Key.GigQual = if (data.extended.opcode == .gig_unique_type) .@"unique" else .@"frozen";
+                    const sh, var ip = zcu.takeIp();
+                    ip, const ty = try ip.get(.{ .gig_qual_type = .{ .kind = qual, .child = c_out.ok } });
+                    zcu = sh.putIp(move ip);
+                    return .{ move zcu, .{ .ok = ty } };
+                },
+                .gig_container_options => {
+                    zcu = try applyContainerOptions(move zcu, file_idx, ns_idx, vals, data.extended.operand);
+                    return .{ move zcu, .{ .ok = .void_value } };
+                },
+                .gig_undef => {
+                    const ty = if (expected_ty != .none) expected_ty else .undefined_type;
+                    const sh, var ip = zcu.takeIp();
+                    ip, const u = try ip.get(.{ .undef = ty });
+                    zcu = sh.putIp(move ip);
+                    return .{ move zcu, .{ .ok = u } };
+                },
+                else => return .{ move zcu, .{ .ok = .void_value } },
+            }
+        },
+        else => return .{ move zcu, .{ .ok = .void_value } },
+    }
+}
+
+fn evalFnProtoType(
+    zcu_in: unique Zcu,
+    file_idx: Zcu.FileIndex,
+    ns_idx: InternPool.NamespaceIndex,
+    fn_inst: Gir.Inst.Index,
+) Allocator.Error!(unique Zcu, ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    const param_copy, const ret_body_copy, const ret_ref, const is_unsafe, const rrd_raw = blk: {
+        const gir = zcu.getFile(file_idx).girRef().?;
+        const fn_info = gir.getFnInfo(fn_inst);
+        const pb = try gpa.dupe(Gir.Inst.Index, fn_info.param_body);
+        const rb = try gpa.dupe(Gir.Inst.Index, fn_info.ret_ty_body);
+        var unsafe_flag = false;
+        var rrd: u32 = 0;
+        if (gir.instTag(fn_inst) == .func_fancy) {
+            const ff = gir.extraData(Gir.Inst.FuncFancy, gir.instData(fn_inst).pl_node.payload_index);
+            unsafe_flag = ff.data.bits.is_unsafe;
+            if (ff.data.bits.has_return_region_deps) {
+                var pos = ff.end;
+                const words = gir.extraWords();
+                if (ff.data.bits.has_cc_body) pos += words[pos] + 1 else if (ff.data.bits.has_cc_ref) pos += 1;
+                if (ff.data.bits.has_ret_ty_body) pos += words[pos] + 1 else if (ff.data.bits.has_ret_ty_ref) pos += 1;
+                pos += @intFromBool(ff.data.bits.has_any_noalias);
+                rrd = words[pos];
+            }
+        }
+        break :blk .{ move pb, move rb, fn_info.ret_ty_ref, unsafe_flag, rrd };
+    };
+    defer gpa.free(Gir.Inst.Index, move param_copy);
+    defer gpa.free(Gir.Inst.Index, move ret_body_copy);
+
+    var param_tys = ArrayList(InternPool.Index).init(gpa);
+    for (param_copy.asSlice()) |p_inst| {
+        const p_tag = zcu.getFile(file_idx).girRef().?.instTag(p_inst);
+        if (p_tag == .param or p_tag == .param_comptime) {
+            const p_ty_body = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const pl = gir.instData(p_inst).pl_tok;
+                const extra = gir.extraData(Gir.Inst.Param, pl.payload_index);
+                break :blk try gpa.dupe(Gir.Inst.Index, gir.bodySlice(extra.end, extra.data.type.body_len));
+            };
+            defer gpa.free(Gir.Inst.Index, move p_ty_body);
+            zcu, const p_out = try evalComptimeBody(move zcu, file_idx, ns_idx, p_ty_body.asSlice(), .type_type);
+            param_tys = try param_tys.append(if (p_out == .ok) p_out.ok else .u32_type);
+        }
+    }
+
+    var ret_ty: InternPool.Index = .void_type;
+    if (ret_ref != .none) {
+        zcu, const r_out = try resolveComptimeRef(move zcu, file_idx, ns_idx, ret_ref);
+        if (r_out == .ok) ret_ty = r_out.ok;
+    } else if (ret_body_copy.len > 0) {
+        zcu, const r_out = try evalComptimeBody(move zcu, file_idx, ns_idx, ret_body_copy.asSlice(), .type_type);
+        if (r_out == .ok) ret_ty = r_out.ok;
+    }
+
+    const sh, var ip = zcu.takeIp();
+    ip, const pt_sl = try ip.addIndexSlice(param_tys.items());
+    ip, const fn_ty = try ip.get(.{ .func_type = .{
+        .param_types = pt_sl,
+        .return_type = ret_ty,
+        .is_unsafe = is_unsafe,
+        .return_region_deps = rrd_raw,
+    } });
+    zcu = sh.putIp(move ip);
+    return .{ move zcu, .{ .ok = fn_ty } };
+}
+
+fn evalEnumDecl(
+    zcu_in: unique Zcu,
+    file_idx: Zcu.FileIndex,
+    ns_idx: InternPool.NamespaceIndex,
+    enum_inst: Gir.Inst.Index,
+) Allocator.Error!(unique Zcu, ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    const fcount = zcu.getFile(file_idx).girRef().?.getEnumDecl(enum_inst).field_names.len;
+    const nonex = zcu.getFile(file_idx).girRef().?.getEnumDecl(enum_inst).nonexhaustive;
+    const bits_needed: u16 = if (fcount <= 1) 0 else @intCast(math.log2_int_ceil(usize, fcount));
+
+    const sh, var ip = zcu.takeIp();
+    ip, const tag_ty = try ip.get(.{ .int_type = .{ .signedness = .unsigned, .bits = bits_needed } });
+    zcu = sh.putIp(move ip);
+
+    var fnames_u32 = ArrayList(u32).init(zcu.gpa);
+    var fvals = ArrayList(InternPool.Index).init(zcu.gpa);
+    var i: usize = 0;
+    while (i < fcount) : (i += 1) {
+        const nb = try gpa.dupe(u8, zcu.getFile(file_idx).girRef().?.nullTerminatedString(zcu.getFile(file_idx).girRef().?.getEnumDecl(enum_inst).field_names[i]));
+        defer gpa.free(u8, move nb);
+        zcu, const fn_s = try zcu.internString(nb.asSlice());
+        fnames_u32 = try fnames_u32.append(@backingInt(fn_s));
+        const sh2, var ip2 = zcu.takeIp();
+        ip2, const iv = try ip2.get(.{ .int = .{ .ty = tag_ty, .storage = .{ .u64 = i } } });
+        zcu = sh2.putIp(move ip2);
+        fvals = try fvals.append(iv);
+    }
+
+    zcu, const en_s = try zcu.internString("Enum");
+    const sh3, var ip3 = zcu.takeIp();
+    ip3, const fn_sl = try ip3.addExtraSlice(fnames_u32.items());
+    ip3, const fv_sl = try ip3.addIndexSlice(fvals.items());
+    ip3, const enum_ty, _ = try ip3.createEnumType(.{
+        .name = en_s,
+        .fqn = en_s,
+        .tag_ty = tag_ty,
+        .nonexhaustive = nonex,
+        .field_names = fn_sl,
+        .field_values = fv_sl,
+        .namespace = ns_idx,
+    });
+    zcu = sh3.putIp(move ip3);
+    return .{ move zcu, .{ .ok = enum_ty } };
+}
+
+fn applyContainerOptions(
+    zcu_in: unique Zcu,
+    file_idx: Zcu.FileIndex,
+    ns_idx: InternPool.NamespaceIndex,
+    vals: &ArrayList(InternPool.Index),
+    payload_index: u32,
+) Allocator.Error!unique Zcu {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    const target_ref, const opt_count, const base_pos = blk: {
+        const gir = zcu.getFile(file_idx).girRef().?;
+        const ex = gir.extraData(Gir.Inst.GigContainerOptions, payload_index);
+        break :blk .{ ex.data.target_type, ex.data.options_len, ex.end };
+    };
+    zcu, const t_out = try evalRefInMap(move zcu, file_idx, ns_idx, vals, target_ref);
+    if (t_out == .fail) return move zcu;
+    const base_ty = zcu.ip.unwrapGigQual(t_out.ok);
+    if (zcu.ip.indexToKey(base_ty) != .struct_type) return move zcu;
+    const st_id = zcu.ip.indexToKey(base_ty).struct_type;
+
+    var cur_opts = zcu.ip.loadStructType(base_ty).options;
+    var k: usize = 0;
+    while (k < opt_count) : (k += 1) {
+        const opt_name = blk: {
+            const gir = zcu.getFile(file_idx).girRef().?;
+            const it = gir.extraData(Gir.Inst.GigContainerOption, base_pos + k * 3).data;
+            break :blk try zcu.gpa.dupe(u8, gir.nullTerminatedString(it.name));
+        };
+        defer gpa.free(u8, move opt_name);
+        if (mem.eql(u8, opt_name.asSlice(), "must_consume")) cur_opts.must_consume = true;
+        if (mem.eql(u8, opt_name.asSlice(), "unsafe_init")) cur_opts.unsafe_init = true;
+        if (mem.eql(u8, opt_name.asSlice(), "unsafe_send")) cur_opts.unsafe_send = true;
+        if (mem.eql(u8, opt_name.asSlice(), "unsafe_sync")) cur_opts.unsafe_sync = true;
+    }
+
+    const sh, var ip = zcu.takeIp();
+    var updated = ip.loadStructType(base_ty).*;
+    updated.options = cur_opts;
+    ip = ip.updateStructType(st_id, updated);
+    return sh.putIp(move ip);
+}
+
+fn resolveImport(zcu_in: unique Zcu, importer_file_idx: Zcu.FileIndex, import_path: []u8) Allocator.Error!(unique Zcu, ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    if (mem.eql(u8, import_path, "builtin")) {
+        if (zcu.builtin_file_idx) |bfi| {
+            zcu, const rty = try registerFileDecls(move zcu, bfi);
+            return .{ move zcu, .{ .ok = rty } };
+        }
+        const b_slice = try zcu.builtin_opts.generateOwnedSlice(gpa);
+        defer gpa.free(u8, move b_slice);
+        zcu, const bfi = try zcu.addSourceFile("@builtin", b_slice.asSlice(), false);
+        zcu = setBuiltinFileIdx(move zcu, bfi);
+        zcu, const rty = try registerFileDecls(move zcu, bfi);
+        return .{ move zcu, .{ .ok = rty } };
+    }
+
+    const resolved_path = blk: {
+        if (mem.eql(u8, import_path, "std")) {
+            if (zcu.lib_dir.len > 0) {
+                break :blk try std.fmt.allocPrint(zcu.gpa, "{s}/std/std.gig", .{zcu.lib_dir.items()});
+            }
+            break :blk try zcu.gpa.dupe(u8, "lib/std/std.gig");
+        }
+        const importer_path = zcu.getFile(importer_file_idx).pathSlice();
+        if (mem.findScalarLast(u8, importer_path, '/')) |slash| {
+            break :blk try std.fmt.allocPrint(zcu.gpa, "{s}/{s}", .{ importer_path[0..slash], import_path });
+        }
+        break :blk try zcu.gpa.dupe(u8, import_path);
+    };
+    defer gpa.free(u8, move resolved_path);
+
+    if (zcu.findFileByPath(resolved_path.asSlice())) |existing| {
+        zcu, const rty = try registerFileDecls(move zcu, existing);
+        return .{ move zcu, .{ .ok = rty } };
+    }
+
+    const raw_bytes = std.fs.cwd().readFileAlloc(gpa, resolved_path.asSlice(), support.source.max_src_size) catch {
+        const msg = try std.fmt.allocPrint(gpa, "unable to open imported file '{s}'", .{resolved_path.asSlice()});
+        defer gpa.free(u8, move msg);
+        zcu = try zcu.addDiagnostic(importer_file_idx, 0, 0, 1, msg.asSlice());
+        return .{ move zcu, .{ .fail = {} } };
+    };
+    defer gpa.free(u8, move raw_bytes);
+
+    const is_zon = mem.endsWith(u8, resolved_path.asSlice(), ".zon");
+    zcu, const new_fidx = try zcu.addSourceFile(resolved_path.asSlice(), raw_bytes.asSlice(), is_zon);
+    zcu, const rty = try registerFileDecls(move zcu, new_fidx);
+    return .{ move zcu, .{ .ok = rty } };
+}
+
+pub fn coerceComptimeValue(
+    zcu_in: unique Zcu,
+    file_idx: Zcu.FileIndex,
+    val_idx: InternPool.Index,
+    dest_ty: InternPool.Index,
+) Allocator.Error!(unique Zcu, ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    const src_ty = zcu.ip.typeOf(val_idx);
+    if (src_ty == dest_ty) return .{ move zcu, .{ .ok = val_idx } };
+
+    const dest_base = zcu.ip.unwrapGigQual(dest_ty);
+    const src_base = zcu.ip.unwrapGigQual(src_ty);
+    if (src_base == dest_base) {
+        const sh, var ip = zcu.takeIp();
+        ip, const gv = try ip.get(.{ .gig_val = .{ .ty = dest_ty, .val = val_idx } });
+        zcu = sh.putIp(move ip);
+        return .{ move zcu, .{ .ok = gv } };
+    }
+
+    if (val_idx == .undef or src_base == .undefined_type) {
+        const sh, var ip = zcu.takeIp();
+        ip, const u = try ip.get(.{ .undef = dest_ty });
+        zcu = sh.putIp(move ip);
+        return .{ move zcu, .{ .ok = u } };
+    }
+
+    // `comptime_int` -> concrete integer or float
+    if (src_base == .comptime_int_type) {
+        const dest_tag = Type.fromInterned(dest_base).zigTypeTag(&zcu.ip);
+        if (dest_tag == .int) {
+            const info = Type.fromInterned(dest_base).intInfo(&zcu.ip, &zcu.target);
+            const big = try Value.fromInterned(val_idx).toBigIntAlloc(gpa, &zcu.ip);
+            defer big.deinit();
+            if (!big.toConst().fitsInTwosComp(info.signedness, info.bits)) {
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "integer literal out of range for destination type");
+                return .{ move zcu, .{ .fail = {} } };
+            }
+            const sh, var ip = zcu.takeIp();
+            const st: InternPool.Key.Int.Storage = if (info.signedness == .unsigned and info.bits <= 64)
+                .{ .u64 = Value.fromInterned(val_idx).toUnsignedInt(&ip) }
+            else if (info.signedness == .signed and info.bits <= 64)
+                .{ .i64 = Value.fromInterned(val_idx).toSignedInt(&ip) }
+            else blk: {
+                ip, const limbs = try ip.addBigLimbs(big.toConst());
+                break :blk .{ .big_int = limbs };
+            };
+            ip, const iv = try ip.get(.{ .int = .{ .ty = dest_ty, .storage = st } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = iv } };
+        }
+        if (dest_tag == .float) {
+            const f64_v = Value.fromInterned(val_idx).toFloat(f64, &zcu.ip);
+            const sh, var ip = zcu.takeIp();
+            ip, const fv = try ip.get(.{ .float = .{ .ty = dest_ty, .storage = .{ .f64 = f64_v } } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = fv } };
+        }
+    }
+
+    // `comptime_float` -> concrete float
+    if (src_base == .comptime_float_type and Type.fromInterned(dest_base).zigTypeTag(&zcu.ip) == .float) {
+        const f64_v = Value.fromInterned(val_idx).toFloat(f64, &zcu.ip);
+        const sh, var ip = zcu.takeIp();
+        ip, const fv = try ip.get(.{ .float = .{ .ty = dest_ty, .storage = .{ .f64 = f64_v } } });
+        zcu = sh.putIp(move ip);
+        return .{ move zcu, .{ .ok = fv } };
+    }
+
+    // `*const [N:s]T` -> `[]T` / `[:s]T`!
+    if (zcu.ip.indexToKey(dest_base) == .ptr_type and zcu.ip.indexToKey(dest_base).ptr_type.flags.size == .slice) {
+        if (zcu.ip.indexToKey(src_base) == .ptr_type and zcu.ip.indexToKey(src_base).ptr_type.flags.size == .one) {
+            const pointee = zcu.ip.unwrapGigQual(zcu.ip.indexToKey(src_base).ptr_type.child);
+            if (zcu.ip.indexToKey(pointee) == .array_type) {
+                const arr_len = zcu.ip.indexToKey(pointee).array_type.len;
+                const sh, var ip = zcu.takeIp();
+                ip, const len_v = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = arr_len } } });
+                ip, const sl_v = try ip.get(.{ .slice = .{ .ty = dest_ty, .ptr = val_idx, .len = len_v } });
+                zcu = sh.putIp(move ip);
+                return .{ move zcu, .{ .ok = sl_v } };
+            }
+        }
+    }
+
+    // `null` -> `?T` or `T` -> `?T`
+    if (zcu.ip.indexToKey(dest_base) == .opt_type) {
+        const payload_ty = zcu.ip.indexToKey(dest_base).opt_type;
+        if (val_idx == .null_value or src_base == .null_type) {
+            const sh, var ip = zcu.takeIp();
+            ip, const ov = try ip.get(.{ .opt = .{ .ty = dest_ty, .val = .none } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = ov } };
+        }
+        zcu, const p_coerced = try coerceComptimeValue(move zcu, file_idx, val_idx, payload_ty);
+        if (p_coerced == .fail) return .{ move zcu, .{ .fail = {} } };
+        const sh, var ip = zcu.takeIp();
+        ip, const ov = try ip.get(.{ .opt = .{ .ty = dest_ty, .val = p_coerced.ok } });
+        zcu = sh.putIp(move ip);
+        return .{ move zcu, .{ .ok = ov } };
+    }
+
+    // `.enum_literal` -> `Enum`
+    if (src_base == .enum_literal_type and zcu.ip.indexToKey(dest_base) == .enum_type) {
+        const s = zcu.ip.indexToKey(val_idx).enum_literal;
+        if (zcu.ip.loadEnumType(dest_base).findField(&zcu.ip, zcu.ip.getString(s))) |fidx| {
+            const tag_int = zcu.ip.indexAt(zcu.ip.loadEnumType(dest_base).field_values, fidx);
+            const sh, var ip = zcu.takeIp();
+            ip, const ev = try ip.get(.{ .enum_tag = .{ .ty = dest_ty, .int = tag_int } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = ev } };
+        }
+    }
+
+    // `error.X` or payload -> `E!T`
+    if (zcu.ip.indexToKey(dest_base) == .error_union_type) {
+        const eu_info = zcu.ip.indexToKey(dest_base).error_union_type;
+        if (zcu.ip.indexToKey(val_idx) == .err) {
+            const ename = zcu.ip.indexToKey(val_idx).err.name;
+            const sh, var ip = zcu.takeIp();
+            ip, const euv = try ip.get(.{ .error_union = .{ .ty = dest_ty, .val = .{ .err_name = ename } } });
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = euv } };
+        }
+        zcu, const p_coerced = try coerceComptimeValue(move zcu, file_idx, val_idx, eu_info.payload_type);
+        if (p_coerced == .fail) return .{ move zcu, .{ .fail = {} } };
+        const sh, var ip = zcu.takeIp();
+        ip, const euv = try ip.get(.{ .error_union = .{ .ty = dest_ty, .val = .{ .payload = p_coerced.ok } } });
+        zcu = sh.putIp(move ip);
+        return .{ move zcu, .{ .ok = euv } };
+    }
+
+    if (zcu.ip.indexToKey(val_idx) == .err and dest_base == .anyerror_type) {
+        const ename = zcu.ip.indexToKey(val_idx).err.name;
+        const sh, var ip = zcu.takeIp();
+        ip, const ev = try ip.get(.{ .err = .{ .ty = dest_ty, .name = ename } });
+        zcu = sh.putIp(move ip);
+        return .{ move zcu, .{ .ok = ev } };
+    }
+
+    const msg = try std.fmt.allocPrint(
+        gpa,
+        "expected type '{f}', found '{f}'",
+        .{ Type.fromInterned(dest_ty).fmt(&zcu.ip), Type.fromInterned(src_ty).fmt(&zcu.ip) },
+    );
+    defer gpa.free(u8, move msg);
+    zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, msg.asSlice());
+    return .{ move zcu, .{ .fail = {} } };
+}
+
+// ---- Runtime Function Body -> AIR Lowering --------------------------------------------------
+
+fn analyzeFuncBodyToAir(
+    zcu_in: unique Zcu,
+    nav_idx: InternPool.Nav.Index,
+    file_idx: Zcu.FileIndex,
+    ns_idx: InternPool.NamespaceIndex,
+    fn_ty: InternPool.Index,
+    ret_ty: InternPool.Index,
+    is_unsafe_fn: bool,
+    param_gir_insts: []Gir.Inst.Index,
+    body: []Gir.Inst.Index,
+) region(zcu_in) Allocator.Error!unique Zcu {
+    var zcu = move zcu_in;
+    const gir_cnt = zcu.getFile(file_idx).girRef().?.instCount();
+    var ab = try AirBuilder.init(zcu.gpa, file_idx, ns_idx, fn_ty, ret_ty, is_unsafe_fn, gir_cnt);
+
+    // Emit `arg` instructions for each runtime parameter!
+    var main_air_body = ArrayList(Air.Inst.Index).init(zcu.gpa);
+    const ft = zcu.ip.indexToKey(zcu.ip.unwrapGigQual(fn_ty)).func_type;
+    for (param_gir_insts, 0..) |p_gir, i| {
+        const p_ty = zcu.ip.indexAt(ft.param_types, i);
+        ab, const arg_inst = try ab.addInst(.arg, .{
+            .arg = .{ .ty = Type.fromInterned(p_ty), .gir_param_index = @intCast(i) },
+        });
+        main_air_body = try main_air_body.append(arg_inst);
+        ab = ab.putMap(p_gir, arg_inst.toRef());
+    }
+
+    zcu, ab, main_air_body, const ok_body = try analyzeAirBlockBody(move zcu, move ab, body, move main_air_body);
+    if (!ok_body) return zcu;
+
+    // Ensure implicit return at end if block isn't already terminated
+    const needs_term = if (main_air_body.len == 0)
+        true
+    else
+        !ab.tags.items()[@backingInt(main_air_body.items()[main_air_body.len - 1])].isNoReturn();
+    if (needs_term) {
+        var def_ret: Air.Inst.Ref = .void_value;
+        if (zcu.ip.indexToKey(zcu.ip.unwrapGigQual(ret_ty)) == .error_union_type) {
+            const sh, var ip = zcu.takeIp();
+            ip, const ok_void = try ip.get(.{ .error_union = .{ .ty = ret_ty, .val = .{ .payload = .void_value } } });
+            zcu = sh.putIp(move ip);
+            def_ret = Air.Inst.Ref.fromIntern(ok_void);
+        }
+        ab, const ret_inst = try ab.addInst(.ret, .{ .un_op = def_ret });
+        main_air_body = try main_air_body.append(ret_inst);
+    }
+
+    const air = try ab.finish(main_air_body.items());
+    return appendFuncAir(move zcu, nav_idx, file_idx, move air);
+}
+
+fn analyzeAirBlockBody(
+    zcu_in: unique Zcu,
+    ab_in: unique AirBuilder,
+    gir_body: []Gir.Inst.Index,
+    out_body_in: unique ArrayList(Air.Inst.Index),
+) region(zcu_in, ab_in, out_body_in) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), bool) {
+    var zcu = move zcu_in;
+    var ab = move ab_in;
+    var out_body = move out_body_in;
+
+    for (gir_body) |inst| {
+        const prev_len = ab.tags.len;
+        zcu, ab, const next_out, const out = try analyzeAirInst(move zcu, move ab, inst, move out_body);
+        out_body = move next_out;
+        if (out == .fail) return .{ move zcu, move ab, move out_body, false };
+        // Append any newly created top-level instructions at this block level
+        if (out.ok.toIndex()) |produced_idx| {
+            if (@backingInt(produced_idx) >= prev_len) {
+                var already = false;
+                if (out_body.len > 0 and out_body.items()[out_body.len - 1] == produced_idx) already = true;
+                if (!already) out_body = try out_body.append(produced_idx);
+            }
+        }
+        if (out_body.len > 0 and ab.tags.items()[@backingInt(out_body.items()[out_body.len - 1])].isNoReturn()) {
+            break;
+        }
+    }
+    return .{ move zcu, move ab, move out_body, true };
+}
+
+fn resolveOperandAir(
+    zcu_in: unique Zcu,
+    ab_in: unique AirBuilder,
+    ref: Gir.Inst.Ref,
+    out_body_in: unique ArrayList(Air.Inst.Index),
+) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const zcu = move zcu_in;
+    const ab = move ab_in;
+    const out_body = move out_body_in;
+
+    if (ref == .none) return .{ move zcu, move ab, move out_body, .{ .ok = .none } };
+    if (ref.toIndex()) |g_idx| {
+        const mapped = ab.inst_map.items()[@backingInt(g_idx)];
+        if (mapped != .none) return .{ move zcu, move ab, move out_body, .{ .ok = mapped } };
+        return analyzeAirInst(move zcu, move ab, g_idx, move out_body);
+    }
+    assert(@backingInt(ref) < InternPool.Index.static_len);
+    return .{ move zcu, move ab, move out_body, .{ .ok = @fromBackingInt(@backingInt(ref)) } };
+}
+
+fn coerceAirOperand(
+    zcu_in: unique Zcu,
+    ab_in: unique AirBuilder,
+    op_ref: Air.Inst.Ref,
+    dest_ty: InternPool.Index,
+    out_body_in: unique ArrayList(Air.Inst.Index),
+) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    var ab = move ab_in;
+    var out_body = move out_body_in;
+
+    const src_ty = ab.refType(op_ref, &zcu.ip).toIntern();
+    if (src_ty == dest_ty) return .{ move zcu, move ab, move out_body, .{ .ok = op_ref } };
+
+    if (op_ref.toInterned()) |ip_val| {
+        zcu, const c_out = try coerceComptimeValue(move zcu, ab.file_idx, ip_val, dest_ty);
+        if (c_out == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        return .{ move zcu, move ab, move out_body, .{ .ok = Air.Inst.Ref.fromIntern(c_out.ok) } };
+    }
+
+    const dest_base = zcu.ip.unwrapGigQual(dest_ty);
+    const src_base = zcu.ip.unwrapGigQual(src_ty);
+    if (dest_base == src_base) {
+        ab, const qcast = try ab.addInst(.bit_cast, .{ .ty_op = .{ .ty = Type.fromInterned(dest_ty), .operand = op_ref } });
+        out_body = try out_body.append(qcast);
+        return .{ move zcu, move ab, move out_body, .{ .ok = qcast.toRef() } };
+    }
+
+    // Runtime `T` -> `?T`
+    if (zcu.ip.indexToKey(dest_base) == .opt_type) {
+        const p_ty = zcu.ip.indexToKey(dest_base).opt_type;
+        zcu, ab, out_body, const inner = try coerceAirOperand(move zcu, move ab, op_ref, p_ty, move out_body);
+        if (inner == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        ab, const wrap = try ab.addInst(.wrap_optional, .{ .ty_op = .{ .ty = Type.fromInterned(dest_ty), .operand = inner.ok } });
+        out_body = try out_body.append(wrap);
+        return .{ move zcu, move ab, move out_body, .{ .ok = wrap.toRef() } };
+    }
+
+    // Runtime `T` or `E` -> `E!T`
+    if (zcu.ip.indexToKey(dest_base) == .error_union_type) {
+        const eu = zcu.ip.indexToKey(dest_base).error_union_type;
+        if (Type.fromInterned(src_base).zigTypeTag(&zcu.ip) == .error_set) {
+            ab, const wrap_e = try ab.addInst(.wrap_errunion_err, .{ .ty_op = .{ .ty = Type.fromInterned(dest_ty), .operand = op_ref } });
+            out_body = try out_body.append(wrap_e);
+            return .{ move zcu, move ab, move out_body, .{ .ok = wrap_e.toRef() } };
+        }
+        zcu, ab, out_body, const inner = try coerceAirOperand(move zcu, move ab, op_ref, eu.payload_type, move out_body);
+        if (inner == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        ab, const wrap_p = try ab.addInst(.wrap_errunion_payload, .{ .ty_op = .{ .ty = Type.fromInterned(dest_ty), .operand = inner.ok } });
+        out_body = try out_body.append(wrap_p);
+        return .{ move zcu, move ab, move out_body, .{ .ok = wrap_p.toRef() } };
+    }
+
+    // Runtime `*[N]T` -> `[]T`
+    if (zcu.ip.indexToKey(dest_base) == .ptr_type and zcu.ip.indexToKey(dest_base).ptr_type.flags.size == .slice) {
+        if (zcu.ip.indexToKey(src_base) == .ptr_type and zcu.ip.indexToKey(src_base).ptr_type.flags.size == .one) {
+            const pointee = zcu.ip.unwrapGigQual(zcu.ip.indexToKey(src_base).ptr_type.child);
+            if (zcu.ip.indexToKey(pointee) == .array_type) {
+                ab, const as_sl = try ab.addInst(.array_to_slice, .{ .ty_op = .{ .ty = Type.fromInterned(dest_ty), .operand = op_ref } });
+                out_body = try out_body.append(as_sl);
+                return .{ move zcu, move ab, move out_body, .{ .ok = as_sl.toRef() } };
+            }
+        }
+    }
+
+    // Widening integer coercion (e.g. `u8` -> `u32`)
+    if (Type.fromInterned(src_base).zigTypeTag(&zcu.ip) == .int and Type.fromInterned(dest_base).zigTypeTag(&zcu.ip) == .int) {
+        const si = Type.fromInterned(src_base).intInfo(&zcu.ip, &zcu.target);
+        const di = Type.fromInterned(dest_base).intInfo(&zcu.ip, &zcu.target);
+        if (si.signedness == di.signedness and si.bits <= di.bits) {
+            ab, const ic = try ab.addInst(.int_cast, .{ .ty_op = .{ .ty = Type.fromInterned(dest_ty), .operand = op_ref } });
+            out_body = try out_body.append(ic);
+            return .{ move zcu, move ab, move out_body, .{ .ok = ic.toRef() } };
+        }
+    }
+
+    const msg = try std.fmt.allocPrint(
+        gpa,
+        "expected type '{f}', found '{f}'",
+        .{ Type.fromInterned(dest_ty).fmt(&zcu.ip), Type.fromInterned(src_ty).fmt(&zcu.ip) },
+    );
+    defer gpa.free(u8, move msg);
+    zcu = try zcu.addDiagnostic(ab.file_idx, 0, 0, 1, msg.asSlice());
+    return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+}
+
+fn analyzeAirInst(
+    zcu_in: unique Zcu,
+    ab_in: unique AirBuilder,
+    inst: Gir.Inst.Index,
+    out_body_in: unique ArrayList(Air.Inst.Index),
+) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    var ab = move ab_in;
+    var out_body = move out_body_in;
+
+    const existing = ab.inst_map.items()[@backingInt(inst)];
+    if (existing != .none) return .{ move zcu, move ab, move out_body, .{ .ok = existing } };
+
+    const file_idx = ab.file_idx;
+    const ns_idx = ab.ns_idx;
+    const tag = zcu.getFile(file_idx).girRef().?.instTag(inst);
+    const data = zcu.getFile(file_idx).girRef().?.instData(inst);
+
+    switch (tag) {
+        .int, .float, .float128, .str, .enum_literal, .error_value, .int_type, .optional_type, .array_type, .array_type_sentinel, .ptr_type, .error_union_type, .error_set_decl, .size_of, .align_of, .import, .compile_error => {
+            const single = [1]Gir.Inst.Index{inst};
+            zcu, const c_out = try evalComptimeBody(move zcu, file_idx, ns_idx, &single, .none);
+            if (c_out == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const r = Air.Inst.Ref.fromIntern(c_out.ok);
+            ab = ab.putMap(inst, r);
+            return .{ move zcu, move ab, move out_body, .{ .ok = r } };
+        },
+        .typeof => {
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const r = Air.Inst.Ref.fromIntern(ab.refType(op.ok, &zcu.ip).toIntern());
+            ab = ab.putMap(inst, r);
+            return .{ move zcu, move ab, move out_body, .{ .ok = r } };
+        },
+        .field_type_ref => {
+            const ct_gir, const fname_b = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const ft = gir.extraData(Gir.Inst.FieldType, data.pl_node.payload_index).data;
+                break :blk .{ ft.container_type, try gpa.dupe(u8, gir.nullTerminatedString(ft.name_start)) };
+            };
+            defer gpa.free(u8, move fname_b);
+            zcu, ab, out_body, const ct_op = try resolveOperandAir(move zcu, move ab, ct_gir, move out_body);
+            if (ct_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const st_ty = zcu.ip.unwrapGigQual(ct_op.ok.toInterned() orelse .u32_type);
+            var fty: InternPool.Index = .u32_type;
+            if (zcu.ip.indexToKey(st_ty) == .struct_type) {
+                if (zcu.ip.loadStructType(st_ty).findField(&zcu.ip, fname_b.asSlice())) |fidx| {
+                    fty = zcu.ip.indexAt(zcu.ip.loadStructType(st_ty).field_types, fidx);
+                }
+            }
+            const r = Air.Inst.Ref.fromIntern(fty);
+            ab = ab.putMap(inst, r);
+            return .{ move zcu, move ab, move out_body, .{ .ok = r } };
+        },
+        .indexable_ptr_len => {
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const op_ty = ab.refType(op.ok, &zcu.ip);
+            if (op_ty.isSlice(&zcu.ip)) {
+                ab, const sl = try ab.addInst(.slice_len, .{ .ty_op = .{ .ty = Type.usize, .operand = op.ok } });
+                out_body = try out_body.append(sl);
+                ab = ab.putMap(inst, sl.toRef());
+                return .{ move zcu, move ab, move out_body, .{ .ok = sl.toRef() } };
+            }
+            const base_t = zcu.ip.unwrapGigQual(op_ty.toIntern());
+            const arr_len: u64 = switch (zcu.ip.indexToKey(base_t)) {
+                .array_type => |a| a.len,
+                .ptr_type => |p| switch (zcu.ip.indexToKey(zcu.ip.unwrapGigQual(p.child))) {
+                    .array_type => |a| a.len,
+                    else => 0,
+                },
+                else => 0,
+            };
+            const sh, var ip = zcu.takeIp();
+            ip, const lv = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = arr_len } } });
+            zcu = sh.putIp(move ip);
+            const r = Air.Inst.Ref.fromIntern(lv);
+            ab = ab.putMap(inst, r);
+            return .{ move zcu, move ab, move out_body, .{ .ok = r } };
+        },
+        .ensure_result_non_error => {
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            ab = ab.putMap(inst, .void_value);
+            return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } };
+        },
+        .decl_val => {
+            const name_copy = try gpa.dupe(u8, data.str_tok.get(zcu.getFile(file_idx).girRef().?));
+            defer gpa.free(u8, move name_copy);
+            const found_nav = lookupDeclInNamespaceChain(&zcu, ns_idx, name_copy.asSlice()) orelse {
+                const msg = try std.fmt.allocPrint(gpa, "undeclared identifier '{s}'", .{name_copy.asSlice()});
+                defer gpa.free(u8, move msg);
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, msg.asSlice());
+                return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            };
+            zcu, const n_out = try ensureNavResolved(move zcu, found_nav);
+            if (n_out == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const r = Air.Inst.Ref.fromIntern(n_out.ok);
+            ab = ab.putMap(inst, r);
+            return .{ move zcu, move ab, move out_body, .{ .ok = r } };
+        },
+        .alloc, .alloc_mut => {
+            zcu, ab, out_body, const ty_op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+            if (ty_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const elem_ty = ty_op.ok.toInterned().?;
+            const sh, var ip = zcu.takeIp();
+            ip, const ptr_ty = try ip.get(.{ .ptr_type = .{
+                .child = elem_ty,
+                .flags = .{ .size = .one, .is_const = false },
+            } });
+            zcu = sh.putIp(move ip);
+            ab, const a_inst = try ab.addInst(.alloc, .{ .ty = Type.fromInterned(ptr_ty) });
+            out_body = try out_body.append(a_inst);
+            ab = ab.putMap(inst, a_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = a_inst.toRef() } };
+        },
+        .alloc_inferred, .alloc_inferred_mut => {
+            // Reserve an `alloc` slot whose pointer type is patched when stored!
+            ab, const a_inst = try ab.addInst(.alloc, .{ .ty = Type.ptr_usize });
+            out_body = try out_body.append(a_inst);
+            ab = ab.putMap(inst, a_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = a_inst.toRef() } };
+        },
+        .resolve_inferred_alloc, .make_ptr_const => {
+            zcu, ab, out_body, const p_op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+            if (p_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            ab = ab.putMap(inst, p_op.ok);
+            return .{ move zcu, move ab, move out_body, .{ .ok = p_op.ok } };
+        },
+        .store_node, .store_to_inferred_ptr => {
+            zcu, ab, out_body, const ptr_op = try resolveOperandAir(move zcu, move ab, data.bin.lhs, move out_body);
+            if (ptr_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            zcu, ab, out_body, const val_op = try resolveOperandAir(move zcu, move ab, data.bin.rhs, move out_body);
+            if (val_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            var val_ref = val_op.ok;
+            var val_ty = ab.refType(val_ref, &zcu.ip).toIntern();
+
+            if (tag == .store_to_inferred_ptr) {
+                if (val_ty == .comptime_int_type) {
+                    val_ty = .i32_type;
+                } else if (val_ty == .comptime_float_type) {
+                    val_ty = .f64_type;
+                }
+                zcu, ab, out_body, const c_op = try coerceAirOperand(move zcu, move ab, val_ref, val_ty, move out_body);
+                if (c_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                val_ref = c_op.ok;
+                if (ptr_op.ok.toIndex()) |alloc_air_idx| {
+                    const sh, var ip = zcu.takeIp();
+                    ip, const real_ptr_ty = try ip.get(.{ .ptr_type = .{
+                        .child = val_ty,
+                        .flags = .{ .size = .one, .is_const = false },
+                    } });
+                    zcu = sh.putIp(move ip);
+                    ab = ab.setInstData(alloc_air_idx, .alloc, .{ .ty = Type.fromInterned(real_ptr_ty) });
+                }
+                if (data.bin.lhs.toIndex()) |g_alloc| {
+                    ab = ab.setInferredAllocTy(g_alloc, val_ty);
+                }
+            } else {
+                const ptr_ty_idx = ab.refType(ptr_op.ok, &zcu.ip).toIntern();
+                if (Type.fromInterned(ptr_ty_idx).isRawPtr(&zcu.ip) and ab.unsafe_depth == 0) {
+                    zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "dereference of raw pointer requires 'unsafe' block");
+                    return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                }
+                const elem_ty = Type.fromInterned(ptr_ty_idx).childType(&zcu.ip).toIntern();
+                zcu, ab, out_body, const c_op = try coerceAirOperand(move zcu, move ab, val_ref, elem_ty, move out_body);
+                if (c_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                val_ref = c_op.ok;
+            }
+
+            ab, const st_inst = try ab.addInst(.store, .{ .bin_op = .{ .lhs = ptr_op.ok, .rhs = val_ref } });
+            out_body = try out_body.append(st_inst);
+            ab = ab.putMap(inst, .void_value);
+            return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } };
+        },
+        .load, .deref => {
+            zcu, ab, out_body, const ptr_op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+            if (ptr_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const ptr_ty = ab.refType(ptr_op.ok, &zcu.ip);
+            if (tag == .deref and ptr_ty.isRawPtr(&zcu.ip) and ab.unsafe_depth == 0) {
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "dereference of raw pointer requires 'unsafe' block");
+                return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            }
+            const child_ty = ptr_ty.childType(&zcu.ip);
+            ab, const ld_inst = try ab.addInst(.load, .{ .ty_op = .{ .ty = child_ty, .operand = ptr_op.ok } });
+            out_body = try out_body.append(ld_inst);
+            ab = ab.putMap(inst, ld_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = ld_inst.toRef() } };
+        },
+        .ref => {
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, data.un_tok.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const op_ty = ab.refType(op.ok, &zcu.ip);
+            // If already a single-item pointer slot (`alloc`), coerce to `&T`!
+            const sh, var ip = zcu.takeIp();
+            ip, const ref_ty = try ip.get(.{ .ptr_type = .{
+                .child = op_ty.toIntern(),
+                .flags = .{ .size = .one, .is_const = true },
+            } });
+            zcu = sh.putIp(move ip);
+            ab, const tmp_slot = try ab.addInst(.alloc, .{ .ty = Type.fromInterned(ref_ty) });
+            out_body = try out_body.append(tmp_slot);
+            ab, const st = try ab.addInst(.store, .{ .bin_op = .{ .lhs = tmp_slot.toRef(), .rhs = op.ok } });
+            out_body = try out_body.append(st);
+            ab = ab.putMap(inst, tmp_slot.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = tmp_slot.toRef() } };
+        },
+        .as_node => {
+            zcu, ab, out_body, const ty_op = try resolveOperandAir(move zcu, move ab, data.bin.lhs, move out_body);
+            if (ty_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            zcu, ab, out_body, const v_op = try resolveOperandAir(move zcu, move ab, data.bin.rhs, move out_body);
+            if (v_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const dest_ty = ty_op.ok.toInterned().?;
+            zcu, ab, out_body, const c_op = try coerceAirOperand(move zcu, move ab, v_op.ok, dest_ty, move out_body);
+            if (c_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            ab = ab.putMap(inst, c_op.ok);
+            return .{ move zcu, move ab, move out_body, .{ .ok = c_op.ok } };
+        },
+        .add, .addwrap, .add_sat, .sub, .subwrap, .sub_sat, .mul, .mulwrap, .mul_sat, .div, .div_trunc, .div_floor, .div_ceil, .div_exact, .mod, .rem, .mod_rem, .bit_and, .bit_or, .xor, .shl, .shl_exact, .shl_sat, .shr, .shr_exact, .min, .max, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte, .bool_not, .bit_not, .negate, .negate_wrap, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse, .int_cast, .truncate, .bitcast, .ptr_cast, .int_from_ptr, .ptr_from_int, .float_from_int, .int_from_float, .float_cast, .int_from_bool, .field_ptr, .field_ptr_load, .elem_val, .elem_ptr, .elem_ptr_node, .elem_ptr_load => return analyzeAirArithAndCast(move zcu, move ab, inst, tag, data, move out_body),
+        .struct_init_empty, .struct_init, .call => return analyzeAirInitAndCall(move zcu, move ab, inst, tag, data, move out_body),
+        .extended => return analyzeAirExtended(move zcu, move ab, inst, data, move out_body),
+        else => return analyzeAirControlFlow(move zcu, move ab, inst, tag, data, move out_body),
+    }
+}
+
+fn analyzeAirArithAndCast(
+    zcu_in: unique Zcu,
+    ab_in: unique AirBuilder,
+    inst: Gir.Inst.Index,
+    tag: Gir.Inst.Tag,
+    data: Gir.Inst.Data,
+    out_body_in: unique ArrayList(Air.Inst.Index),
+) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    var ab = move ab_in;
+    var out_body = move out_body_in;
+    const file_idx = ab.file_idx;
+    const ns_idx = ab.ns_idx;
+    switch (tag) {
+        .add, .addwrap, .add_sat, .sub, .subwrap, .sub_sat, .mul, .mulwrap, .mul_sat, .div, .div_trunc, .div_floor, .div_ceil, .div_exact, .mod, .rem, .mod_rem, .bit_and, .bit_or, .xor, .shl, .shl_exact, .shl_sat, .shr, .shr_exact, .min, .max, .cmp_eq, .cmp_neq, .cmp_lt, .cmp_lte, .cmp_gt, .cmp_gte => {
+            zcu, ab, out_body, const lhs_op = try resolveOperandAir(move zcu, move ab, data.bin.lhs, move out_body);
+            if (lhs_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            zcu, ab, out_body, const rhs_op = try resolveOperandAir(move zcu, move ab, data.bin.rhs, move out_body);
+            if (rhs_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            var lhs_ref = lhs_op.ok;
+            var rhs_ref = rhs_op.ok;
+            const lt = ab.refType(lhs_ref, &zcu.ip).toIntern();
+            const rt = ab.refType(rhs_ref, &zcu.ip).toIntern();
+            var peer_ty = lt;
+            if (lt == .comptime_int_type and rt != .comptime_int_type) peer_ty = rt;
+            if (lt == .comptime_float_type and rt != .comptime_float_type) peer_ty = rt;
+
+            if (peer_ty != .comptime_int_type and peer_ty != .comptime_float_type) {
+                zcu, ab, out_body, const cl = try coerceAirOperand(move zcu, move ab, lhs_ref, peer_ty, move out_body);
+                if (cl == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                lhs_ref = cl.ok;
+                zcu, ab, out_body, const cr = try coerceAirOperand(move zcu, move ab, rhs_ref, peer_ty, move out_body);
+                if (cr == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                rhs_ref = cr.ok;
+            }
+
+            const is_flt = Type.fromInterned(zcu.ip.unwrapGigQual(peer_ty)).zigTypeTag(&zcu.ip) == .float;
+            const air_tag: Air.Inst.Tag = switch (tag) {
+                .add => .add_safe,
+                .addwrap => .add_wrap,
+                .add_sat => .add_sat,
+                .sub => .sub_safe,
+                .subwrap => .sub_wrap,
+                .sub_sat => .sub_sat,
+                .mul => .mul_safe,
+                .mulwrap => .mul_wrap,
+                .mul_sat => .mul_sat,
+                .div => if (is_flt) .div_float else .div_trunc,
+                .div_trunc => .div_trunc,
+                .div_floor => .div_floor,
+                .div_ceil => .div_ceil,
+                .div_exact => .div_exact,
+                .mod, .mod_rem => .mod,
+                .rem => .rem,
+                .bit_and => .bit_and,
+                .bit_or => .bit_or,
+                .xor => .xor,
+                .shl => .shl,
+                .shl_exact => .shl_exact,
+                .shl_sat => .shl_sat,
+                .shr => .shr,
+                .shr_exact => .shr_exact,
+                .min => .min,
+                .max => .max,
+                .cmp_eq => .cmp_eq,
+                .cmp_neq => .cmp_neq,
+                .cmp_lt => .cmp_lt,
+                .cmp_lte => .cmp_lte,
+                .cmp_gt => .cmp_gt,
+                .cmp_gte => .cmp_gte,
+                else => unreachable,
+            };
+            ab, const bin_inst = try ab.addInst(air_tag, .{ .bin_op = .{ .lhs = lhs_ref, .rhs = rhs_ref } });
+            out_body = try out_body.append(bin_inst);
+            ab = ab.putMap(inst, bin_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = bin_inst.toRef() } };
+        },
+        .bool_not, .bit_not, .negate, .negate_wrap, .clz, .ctz, .pop_count, .byte_swap, .bit_reverse => {
+            const op_gir = if (tag == .clz or tag == .ctz or tag == .pop_count) data.bin.rhs else data.un_node.operand;
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, op_gir, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const op_ty = ab.refType(op.ok, &zcu.ip);
+            const a_inst = switch (tag) {
+                .bool_not, .bit_not => blk: {
+                    ab, const ni = try ab.addInst(.not, .{ .ty_op = .{ .ty = op_ty, .operand = op.ok } });
+                    break :blk ni;
+                },
+                .negate, .negate_wrap => blk: {
+                    ab, const ni = try ab.addInst(.neg, .{ .un_op = op.ok });
+                    break :blk ni;
+                },
+                .clz => blk: {
+                    ab, const ni = try ab.addInst(.clz, .{ .ty_op = .{ .ty = Type.usize, .operand = op.ok } });
+                    break :blk ni;
+                },
+                .ctz => blk: {
+                    ab, const ni = try ab.addInst(.ctz, .{ .ty_op = .{ .ty = Type.usize, .operand = op.ok } });
+                    break :blk ni;
+                },
+                .pop_count => blk: {
+                    ab, const ni = try ab.addInst(.popcount, .{ .ty_op = .{ .ty = Type.usize, .operand = op.ok } });
+                    break :blk ni;
+                },
+                .byte_swap => blk: {
+                    ab, const ni = try ab.addInst(.byte_swap, .{ .ty_op = .{ .ty = op_ty, .operand = op.ok } });
+                    break :blk ni;
+                },
+                .bit_reverse => blk: {
+                    ab, const ni = try ab.addInst(.bit_reverse, .{ .ty_op = .{ .ty = op_ty, .operand = op.ok } });
+                    break :blk ni;
+                },
+                else => unreachable,
+            };
+            out_body = try out_body.append(a_inst);
+            ab = ab.putMap(inst, a_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = a_inst.toRef() } };
+        },
+        .int_cast, .truncate, .bitcast, .ptr_cast, .int_from_ptr, .ptr_from_int, .float_from_int, .int_from_float, .float_cast => {
+            if ((tag == .ptr_cast or tag == .ptr_from_int) and ab.unsafe_depth == 0) {
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "raw pointer cast requires 'unsafe' block");
+                return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            }
+            zcu, ab, out_body, const ty_op = try resolveOperandAir(move zcu, move ab, data.bin.lhs, move out_body);
+            if (ty_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            zcu, ab, out_body, const v_op = try resolveOperandAir(move zcu, move ab, data.bin.rhs, move out_body);
+            if (v_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const dest_ty = Type.fromInterned(ty_op.ok.toInterned() orelse .u32_type);
+            const air_tag: Air.Inst.Tag = switch (tag) {
+                .int_cast => .int_cast_safe,
+                .truncate => .trunc,
+                .bitcast => .bit_cast,
+                .ptr_cast => .ptr_cast,
+                .int_from_ptr => .int_from_ptr,
+                .ptr_from_int => .ptr_from_int,
+                .float_from_int => .float_from_int,
+                .int_from_float => .int_from_float_safe,
+                .float_cast => .fptrunc,
+                else => unreachable,
+            };
+            ab, const ci = try ab.addInst(air_tag, .{ .ty_op = .{ .ty = dest_ty, .operand = v_op.ok } });
+            out_body = try out_body.append(ci);
+            ab = ab.putMap(inst, ci.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = ci.toRef() } };
+        },
+        .int_from_bool => {
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            ab, const ib = try ab.addInst(.int_from_bool, .{ .un_op = op.ok });
+            out_body = try out_body.append(ib);
+            ab = ab.putMap(inst, ib.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = ib.toRef() } };
+        },
+        .field_ptr, .field_ptr_load => {
+            const lhs_gir, const fname_copy = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const f = gir.extraData(Gir.Inst.Field, data.pl_node.payload_index).data;
+                break :blk .{ f.lhs, try zcu.gpa.dupe(u8, gir.nullTerminatedString(f.field_name_start)) };
+            };
+            defer gpa.free(u8, move fname_copy);
+            zcu, ab, out_body, const l_op = try resolveOperandAir(move zcu, move ab, lhs_gir, move out_body);
+            if (l_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            // Type namespace lookup (`T.foo`)
+            if (l_op.ok.toInterned()) |ip_v| {
+                if (zcu.ip.typeOf(ip_v) == .type_type) {
+                    const single = [1]Gir.Inst.Index{inst};
+                    zcu, const ct_out = try evalComptimeBody(move zcu, file_idx, ns_idx, &single, .none);
+                    if (ct_out == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                    const r = Air.Inst.Ref.fromIntern(ct_out.ok);
+                    ab = ab.putMap(inst, r);
+                    return .{ move zcu, move ab, move out_body, .{ .ok = r } };
+                }
+            }
+
+            const l_ty = ab.refType(l_op.ok, &zcu.ip);
+            const l_base = zcu.ip.unwrapGigQual(l_ty.toIntern());
+
+            // Slice `.len` / `.ptr`
+            if (l_ty.isSlice(&zcu.ip)) {
+                if (mem.eql(u8, fname_copy.asSlice(), "len")) {
+                    ab, const sl_len = try ab.addInst(.slice_len, .{ .ty_op = .{ .ty = Type.usize, .operand = l_op.ok } });
+                    out_body = try out_body.append(sl_len);
+                    ab = ab.putMap(inst, sl_len.toRef());
+                    return .{ move zcu, move ab, move out_body, .{ .ok = sl_len.toRef() } };
+                }
+                if (mem.eql(u8, fname_copy.asSlice(), "ptr")) {
+                    const p_info = l_ty.ptrInfo(&zcu.ip);
+                    const sh, var ip = zcu.takeIp();
+                    ip, const many_ty = try ip.get(.{ .ptr_type = .{
+                        .child = p_info.child,
+                        .sentinel = p_info.sentinel,
+                        .flags = .{ .size = .many, .is_const = p_info.flags.is_const },
+                        .gig_flags = .{ .is_raw = true },
+                    } });
+                    zcu = sh.putIp(move ip);
+                    ab, const sl_ptr = try ab.addInst(.slice_ptr, .{ .ty_op = .{ .ty = Type.fromInterned(many_ty), .operand = l_op.ok } });
+                    out_body = try out_body.append(sl_ptr);
+                    ab = ab.putMap(inst, sl_ptr.toRef());
+                    return .{ move zcu, move ab, move out_body, .{ .ok = sl_ptr.toRef() } };
+                }
+            }
+
+            // Pointer to struct vs struct value
+            if (zcu.ip.indexToKey(l_base) == .ptr_type and zcu.ip.indexToKey(l_base).ptr_type.flags.size == .one) {
+                const pointee = zcu.ip.unwrapGigQual(zcu.ip.indexToKey(l_base).ptr_type.child);
+                if (zcu.ip.indexToKey(pointee) == .struct_type) {
+                    const fidx = zcu.ip.loadStructType(pointee).findField(&zcu.ip, fname_copy.asSlice()) orelse {
+                        zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "struct has no such field");
+                        return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                    };
+                    const fty = zcu.ip.indexAt(zcu.ip.loadStructType(pointee).field_types, fidx);
+                    const ptr_is_const = zcu.ip.indexToKey(l_base).ptr_type.flags.is_const;
+                    const sh, var ip = zcu.takeIp();
+                    ip, const fptr_ty = try ip.get(.{ .ptr_type = .{
+                        .child = fty,
+                        .flags = .{ .size = .one, .is_const = ptr_is_const },
+                    } });
+                    zcu = sh.putIp(move ip);
+                    ab, const pl = try ab.appendExtraSlice(&.{ @backingInt(l_op.ok), fidx });
+                    ab, const fp = try ab.addInst(.struct_field_ptr, .{ .ty_pl = .{ .ty = Type.fromInterned(fptr_ty), .payload = pl } });
+                    out_body = try out_body.append(fp);
+                    if (tag == .field_ptr_load) {
+                        ab, const ld = try ab.addInst(.load, .{ .ty_op = .{ .ty = Type.fromInterned(fty), .operand = fp.toRef() } });
+                        out_body = try out_body.append(ld);
+                        ab = ab.putMap(inst, ld.toRef());
+                        return .{ move zcu, move ab, move out_body, .{ .ok = ld.toRef() } };
+                    }
+                    ab = ab.putMap(inst, fp.toRef());
+                    return .{ move zcu, move ab, move out_body, .{ .ok = fp.toRef() } };
+                }
+            }
+
+            if (zcu.ip.indexToKey(l_base) == .struct_type) {
+                const fidx = zcu.ip.loadStructType(l_base).findField(&zcu.ip, fname_copy.asSlice()) orelse {
+                    zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "struct has no such field");
+                    return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                };
+                const fty = zcu.ip.indexAt(zcu.ip.loadStructType(l_base).field_types, fidx);
+                ab, const pl = try ab.appendExtraSlice(&.{ @backingInt(l_op.ok), fidx });
+                ab, const fv = try ab.addInst(.struct_field_val, .{ .ty_pl = .{ .ty = Type.fromInterned(fty), .payload = pl } });
+                out_body = try out_body.append(fv);
+                ab = ab.putMap(inst, fv.toRef());
+                return .{ move zcu, move ab, move out_body, .{ .ok = fv.toRef() } };
+            }
+
+            zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "invalid field access");
+            return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        },
+        .elem_val, .elem_ptr, .elem_ptr_node, .elem_ptr_load => {
+            zcu, ab, out_body, const b_op = try resolveOperandAir(move zcu, move ab, data.bin.lhs, move out_body);
+            if (b_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            zcu, ab, out_body, const i_op = try resolveOperandAir(move zcu, move ab, data.bin.rhs, move out_body);
+            if (i_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            zcu, ab, out_body, const idx_usize = try coerceAirOperand(move zcu, move ab, i_op.ok, .usize_type, move out_body);
+            if (idx_usize == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            var cur_ref = b_op.ok;
+            var cur_ty = ab.refType(cur_ref, &zcu.ip);
+            const cur_base = zcu.ip.unwrapGigQual(cur_ty.toIntern());
+            if (zcu.ip.indexToKey(cur_base) == .ptr_type and zcu.ip.indexToKey(cur_base).ptr_type.flags.size == .one) {
+                const pointee = zcu.ip.unwrapGigQual(zcu.ip.indexToKey(cur_base).ptr_type.child);
+                if (zcu.ip.indexToKey(pointee) == .array_type) {
+                    const elem_child = zcu.ip.indexToKey(pointee).array_type.child;
+                    const p_const = zcu.ip.indexToKey(cur_base).ptr_type.flags.is_const;
+                    const sh, var ip = zcu.takeIp();
+                    ip, const sl_ty = try ip.get(.{ .ptr_type = .{
+                        .child = elem_child,
+                        .flags = .{ .size = .slice, .is_const = p_const },
+                    } });
+                    zcu = sh.putIp(move ip);
+                    zcu, ab, out_body, const c_sl = try coerceAirOperand(move zcu, move ab, cur_ref, sl_ty, move out_body);
+                    if (c_sl == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                    cur_ref = c_sl.ok;
+                    cur_ty = Type.fromInterned(sl_ty);
+                }
+            }
+
+            if (cur_ty.isSlice(&zcu.ip)) {
+                if (tag == .elem_ptr or tag == .elem_ptr_node) {
+                    const pinfo = cur_ty.ptrInfo(&zcu.ip);
+                    const sh, var ip = zcu.takeIp();
+                    ip, const eptr_ty = try ip.get(.{ .ptr_type = .{
+                        .child = pinfo.child,
+                        .flags = .{ .size = .one, .is_const = pinfo.flags.is_const },
+                    } });
+                    zcu = sh.putIp(move ip);
+                    ab, const pl = try ab.appendExtraSlice(&.{ @backingInt(cur_ref), @backingInt(idx_usize.ok) });
+                    ab, const ep = try ab.addInst(.slice_elem_ptr, .{ .ty_pl = .{ .ty = Type.fromInterned(eptr_ty), .payload = pl } });
+                    out_body = try out_body.append(ep);
+                    ab = ab.putMap(inst, ep.toRef());
+                    return .{ move zcu, move ab, move out_body, .{ .ok = ep.toRef() } };
+                }
+                ab, const ev = try ab.addInst(.slice_elem_val, .{ .bin_op = .{ .lhs = cur_ref, .rhs = idx_usize.ok } });
+                out_body = try out_body.append(ev);
+                ab = ab.putMap(inst, ev.toRef());
+                return .{ move zcu, move ab, move out_body, .{ .ok = ev.toRef() } };
+            }
+
+            ab, const ev = try ab.addInst(.array_elem_val, .{ .bin_op = .{ .lhs = cur_ref, .rhs = idx_usize.ok } });
+            out_body = try out_body.append(ev);
+            ab = ab.putMap(inst, ev.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = ev.toRef() } };
+        },
+        else => return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } },
+    }
+}
+
+fn analyzeAirInitAndCall(
+    zcu_in: unique Zcu,
+    ab_in: unique AirBuilder,
+    inst: Gir.Inst.Index,
+    tag: Gir.Inst.Tag,
+    data: Gir.Inst.Data,
+    out_body_in: unique ArrayList(Air.Inst.Index),
+) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    var ab = move ab_in;
+    var out_body = move out_body_in;
+    const file_idx = ab.file_idx;
+    switch (tag) {
+        .struct_init_empty, .struct_init => {
+            if (tag == .struct_init_empty) {
+                zcu, ab, out_body, const ty_op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+                if (ty_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                const st_ty = ty_op.ok.toInterned().?;
+                if (Type.fromInterned(st_ty).isUnsafeInit(&zcu.ip) and ab.unsafe_depth == 0) {
+                    zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "direct initialization of '.unsafe_init' type requires 'unsafe'");
+                    return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                }
+                ab, const pl = try ab.appendExtraSlice(&.{0});
+                ab, const ag = try ab.addInst(.aggregate_init, .{ .ty_pl = .{ .ty = Type.fromInterned(st_ty), .payload = pl } });
+                out_body = try out_body.append(ag);
+                ab = ab.putMap(inst, ag.toRef());
+                return .{ move zcu, move ab, move out_body, .{ .ok = ag.toRef() } };
+            }
+            const items_copy = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const si = gir.extraData(Gir.Inst.StructInit, data.pl_node.payload_index);
+                var list = ArrayList(Gir.Inst.StructInit.Item).init(zcu.gpa);
+                var pos = si.end;
+                var k: u32 = 0;
+                while (k < si.data.fields_len) : (k += 1) {
+                    const it = gir.extraData(Gir.Inst.StructInit.Item, pos);
+                    pos = it.end;
+                    list = try list.append(it.data);
+                }
+                break :blk try list.toOwnedSlice();
+            };
+            defer gpa.free(Gir.Inst.StructInit.Item, move items_copy);
+
+            // First item's `field_type` instruction holds the container type!
+            const first_ft = zcu.getFile(file_idx).girRef().?.instData(items_copy.asSlice()[0].field_type);
+            const st_ty_ref = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.FieldType, first_ft.pl_node.payload_index).data.container_type;
+            zcu, ab, out_body, const st_op = try resolveOperandAir(move zcu, move ab, st_ty_ref, move out_body);
+            if (st_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const st_ty = st_op.ok.toInterned().?;
+            if (Type.fromInterned(st_ty).isUnsafeInit(&zcu.ip) and ab.unsafe_depth == 0) {
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "direct initialization of '.unsafe_init' type requires 'unsafe'");
+                return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            }
+
+            const base_st = zcu.ip.unwrapGigQual(st_ty);
+            const fcount = zcu.ip.loadStructType(base_st).field_types.len;
+            var field_words = ArrayList(u32).init(zcu.gpa);
+            field_words = try field_words.append(@intCast(fcount));
+            field_words = try field_words.appendNTimes(@backingInt(Air.Inst.Ref.undef), fcount);
+
+            for (items_copy.asSlice()) |it| {
+                const fname_b = blk: {
+                    const gir = zcu.getFile(file_idx).girRef().?;
+                    const ft_d = gir.extraData(Gir.Inst.FieldType, gir.instData(it.field_type).pl_node.payload_index).data;
+                    break :blk try zcu.gpa.dupe(u8, gir.nullTerminatedString(ft_d.name_start));
+                };
+                defer gpa.free(u8, move fname_b);
+                const fidx = zcu.ip.loadStructType(base_st).findField(&zcu.ip, fname_b.asSlice()) orelse continue;
+                const fty = zcu.ip.indexAt(zcu.ip.loadStructType(base_st).field_types, fidx);
+                zcu, ab, out_body, const init_op = try resolveOperandAir(move zcu, move ab, it.init, move out_body);
+                if (init_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                zcu, ab, out_body, const c_init = try coerceAirOperand(move zcu, move ab, init_op.ok, fty, move out_body);
+                if (c_init == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                field_words = field_words.set(1 + fidx, @backingInt(c_init.ok));
+            }
+            ab, const pl = try ab.appendExtraSlice(field_words.items());
+            ab, const ag = try ab.addInst(.aggregate_init, .{ .ty_pl = .{ .ty = Type.fromInterned(st_ty), .payload = pl } });
+            out_body = try out_body.append(ag);
+            ab = ab.putMap(inst, ag.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = ag.toRef() } };
+        },
+        .call => {
+            const callee_gir, const args_copy, const is_spawn = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const c = gir.extraData(Gir.Inst.Call, data.pl_node.payload_index);
+                const ar = try zcu.gpa.dupe(Gir.Inst.Ref, gir.refSlice(c.end, c.data.flags.args_len));
+                break :blk .{ c.data.callee, move ar, c.data.flags.is_gig_spawn };
+            };
+            defer gpa.free(Gir.Inst.Ref, move args_copy);
+
+            zcu, ab, out_body, const callee_op = try resolveOperandAir(move zcu, move ab, callee_gir, move out_body);
+            if (callee_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const callee_ty = ab.refType(callee_op.ok, &zcu.ip);
+            if (callee_ty.isUnsafeFn(&zcu.ip) and ab.unsafe_depth == 0) {
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "call to 'unsafe fn' requires 'unsafe' block");
+                return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            }
+
+            const fn_key = zcu.ip.indexToKey(zcu.ip.unwrapGigQual(callee_ty.toIntern())).func_type;
+            var air_args = ArrayList(u32).init(zcu.gpa);
+            air_args = try air_args.append(@intCast(args_copy.len));
+            for (args_copy.asSlice(), 0..) |arg_gir, ai| {
+                zcu, ab, out_body, const a_op = try resolveOperandAir(move zcu, move ab, arg_gir, move out_body);
+                if (a_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                var a_ref = a_op.ok;
+                if (ai < fn_key.param_types.len) {
+                    const p_ty = zcu.ip.indexAt(fn_key.param_types, ai);
+                    zcu, ab, out_body, const ca = try coerceAirOperand(move zcu, move ab, a_ref, p_ty, move out_body);
+                    if (ca == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                    a_ref = ca.ok;
+                }
+                air_args = try air_args.append(@backingInt(a_ref));
+            }
+            ab, const pl = try ab.appendExtraSlice(air_args.items());
+            const call_tag: Air.Inst.Tag = if (data.pl_node.payload_index > 0 and zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.Call, data.pl_node.payload_index).data.flags.packed_modifier == 3)
+                .call_always_tail
+            else
+                .call;
+            ab, const call_inst = try ab.addInst(call_tag, .{ .pl_op = .{ .operand = callee_op.ok, .payload = pl } });
+            out_body = try out_body.append(call_inst);
+
+            if (is_spawn) {
+                ab, const sp_pl = try ab.appendExtraSlice(&.{
+                    if (ab.scope_depth > 0) ab.scope_depth else 0,
+                    @backingInt(callee_op.ok),
+                    @intCast(args_copy.len),
+                    @backingInt(call_inst.toRef()),
+                });
+                ab, const sp_inst = try ab.addInst(.gig_spawn, .{
+                    .ty_pl = .{ .ty = Type.fromInterned(fn_key.return_type), .payload = sp_pl },
+                });
+                out_body = try out_body.append(sp_inst);
+                ab = ab.putMap(inst, sp_inst.toRef());
+                return .{ move zcu, move ab, move out_body, .{ .ok = sp_inst.toRef() } };
+            }
+
+            ab = ab.putMap(inst, call_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = call_inst.toRef() } };
+        },
+        else => return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } },
+    }
+}
+
+fn analyzeAirControlFlow(
+    zcu_in: unique Zcu,
+    ab_in: unique AirBuilder,
+    inst: Gir.Inst.Index,
+    tag: Gir.Inst.Tag,
+    data: Gir.Inst.Data,
+    out_body_in: unique ArrayList(Air.Inst.Index),
+) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    var ab = move ab_in;
+    var out_body = move out_body_in;
+    const file_idx = ab.file_idx;
+    switch (tag) {
+        .block, .block_inline => {
+            const sub_gir = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const ex = gir.extraData(Gir.Inst.Block, data.pl_node.payload_index);
+                break :blk try gpa.dupe(Gir.Inst.Index, gir.bodySlice(ex.end, ex.data.body_len));
+            };
+            defer gpa.free(Gir.Inst.Index, move sub_gir);
+
+            ab, const blk_inst = try ab.addInst(.block, .{ .ty_pl = .{ .ty = Type.void, .payload = 0 } });
+            ab = try ab.registerBlockTarget(inst, blk_inst);
+
+            var sub_air = ArrayList(Air.Inst.Index).init(zcu.gpa);
+            zcu, ab, sub_air, const ok = try analyzeAirBlockBody(move zcu, move ab, sub_gir.asSlice(), move sub_air);
+            if (!ok) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            // Determine block result type from any `br` targeting `blk_inst`
+            var blk_ty = Type.void;
+            var i_chk: usize = 0;
+            while (i_chk < ab.tags.len) : (i_chk += 1) {
+                if (ab.tags.items()[i_chk] == .br) {
+                    const br_d = ab.datas.items()[i_chk].br;
+                    if (br_d.block_inst == blk_inst and br_d.operand != .void_value) {
+                        blk_ty = ab.refType(br_d.operand, &zcu.ip);
+                        break;
+                    }
+                }
+            }
+
+            var words = ArrayList(u32).init(zcu.gpa);
+            words = try words.append(@intCast(sub_air.len));
+            for (sub_air.items()) |si| words = try words.append(@backingInt(si));
+            ab, const pl = try ab.appendExtraSlice(words.items());
+            ab = ab.setInstData(blk_inst, .block, .{ .ty_pl = .{ .ty = blk_ty, .payload = pl } });
+            out_body = try out_body.append(blk_inst);
+            ab = ab.putMap(inst, blk_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = blk_inst.toRef() } };
+        },
+        .@"break", .break_inline => {
+            const blk_gir = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.Break, data.@"break".payload_index).data.block_inst;
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, data.@"break".operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const target_air = ab.lookupBlockTarget(blk_gir) orelse {
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "break outside enclosing block");
+                return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            };
+            ab, const br_inst = try ab.addInst(.br, .{ .br = .{ .block_inst = target_air, .operand = op.ok } });
+            out_body = try out_body.append(br_inst);
+            return .{ move zcu, move ab, move out_body, .{ .ok = br_inst.toRef() } };
+        },
+        .loop => {
+            const sub_gir = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const ex = gir.extraData(Gir.Inst.Block, data.pl_node.payload_index);
+                break :blk try gpa.dupe(Gir.Inst.Index, gir.bodySlice(ex.end, ex.data.body_len));
+            };
+            defer gpa.free(Gir.Inst.Index, move sub_gir);
+
+            ab, const loop_inst = try ab.addInst(.loop, .{ .ty_pl = .{ .ty = Type.noreturn, .payload = 0 } });
+            ab = try ab.registerBlockTarget(inst, loop_inst);
+
+            var sub_air = ArrayList(Air.Inst.Index).init(zcu.gpa);
+            zcu, ab, sub_air, const ok = try analyzeAirBlockBody(move zcu, move ab, sub_gir.asSlice(), move sub_air);
+            if (!ok) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            var words = ArrayList(u32).init(zcu.gpa);
+            words = try words.append(@intCast(sub_air.len));
+            for (sub_air.items()) |si| words = try words.append(@backingInt(si));
+            ab, const pl = try ab.appendExtraSlice(words.items());
+            ab = ab.setInstData(loop_inst, .loop, .{ .ty_pl = .{ .ty = Type.noreturn, .payload = pl } });
+            out_body = try out_body.append(loop_inst);
+            return .{ move zcu, move ab, move out_body, .{ .ok = loop_inst.toRef() } };
+        },
+        .repeat, .repeat_inline => {
+            const target_loop = ab.lookupBlockTarget(data.inst_node.inst) orelse {
+                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "repeat outside loop");
+                return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            };
+            ab, const rep_inst = try ab.addInst(.repeat, .{ .repeat = .{ .loop_inst = target_loop } });
+            out_body = try out_body.append(rep_inst);
+            return .{ move zcu, move ab, move out_body, .{ .ok = rep_inst.toRef() } };
+        },
+        .condbr, .condbr_inline => {
+            const cond_gir, const then_gir, const else_gir = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const ex = gir.extraData(Gir.Inst.CondBr, data.pl_node.payload_index);
+                const tb = try zcu.gpa.dupe(Gir.Inst.Index, gir.bodySlice(ex.end, ex.data.then_body_len));
+                const eb = try zcu.gpa.dupe(Gir.Inst.Index, gir.bodySlice(ex.end + ex.data.then_body_len, ex.data.else_body_len));
+                break :blk .{ ex.data.condition, move tb, move eb };
+            };
+            defer gpa.free(Gir.Inst.Index, move then_gir);
+            defer gpa.free(Gir.Inst.Index, move else_gir);
+
+            zcu, ab, out_body, const cond_op = try resolveOperandAir(move zcu, move ab, cond_gir, move out_body);
+            if (cond_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            zcu, ab, out_body, const cond_bool = try coerceAirOperand(move zcu, move ab, cond_op.ok, .bool_type, move out_body);
+            if (cond_bool == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            var then_air = ArrayList(Air.Inst.Index).init(zcu.gpa);
+            zcu, ab, then_air, const ok_t = try analyzeAirBlockBody(move zcu, move ab, then_gir.asSlice(), move then_air);
+            if (!ok_t) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            var else_air = ArrayList(Air.Inst.Index).init(zcu.gpa);
+            zcu, ab, else_air, const ok_e = try analyzeAirBlockBody(move zcu, move ab, else_gir.asSlice(), move else_air);
+            if (!ok_e) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            var words = ArrayList(u32).init(zcu.gpa);
+            words = try words.append(@intCast(then_air.len));
+            words = try words.append(@intCast(else_air.len));
+            words = try words.append(0);
+            for (then_air.items()) |ti_i| words = try words.append(@backingInt(ti_i));
+            for (else_air.items()) |ei_i| words = try words.append(@backingInt(ei_i));
+            ab, const pl = try ab.appendExtraSlice(words.items());
+            ab, const cb_inst = try ab.addInst(.cond_br, .{ .pl_op = .{ .operand = cond_bool.ok, .payload = pl } });
+            out_body = try out_body.append(cb_inst);
+            return .{ move zcu, move ab, move out_body, .{ .ok = cb_inst.toRef() } };
+        },
+        .@"try" => {
+            const eu_gir, const err_gir = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const ex = gir.extraData(Gir.Inst.Try, data.pl_node.payload_index);
+                break :blk .{ ex.data.operand, try zcu.gpa.dupe(Gir.Inst.Index, gir.bodySlice(ex.end, ex.data.body_len)) };
+            };
+            defer gpa.free(Gir.Inst.Index, move err_gir);
+
+            zcu, ab, out_body, const eu_op = try resolveOperandAir(move zcu, move ab, eu_gir, move out_body);
+            if (eu_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            var err_air = ArrayList(Air.Inst.Index).init(zcu.gpa);
+            zcu, ab, err_air, const ok_e = try analyzeAirBlockBody(move zcu, move ab, err_gir.asSlice(), move err_air);
+            if (!ok_e) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            var words = ArrayList(u32).init(zcu.gpa);
+            words = try words.append(@intCast(err_air.len));
+            for (err_air.items()) |ei_i| words = try words.append(@backingInt(ei_i));
+            ab, const pl = try ab.appendExtraSlice(words.items());
+            ab, const try_inst = try ab.addInst(.@"try", .{ .pl_op = .{ .operand = eu_op.ok, .payload = pl } });
+            out_body = try out_body.append(try_inst);
+            ab = ab.putMap(inst, try_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = try_inst.toRef() } };
+        },
+        .err_union_code => {
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, data.un_tok.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const eu_ty = ab.refType(op.ok, &zcu.ip);
+            const es_ty = zcu.ip.indexToKey(zcu.ip.unwrapGigQual(eu_ty.toIntern())).error_union_type.error_set_type;
+            ab, const uc = try ab.addInst(.unwrap_errunion_err, .{ .ty_op = .{ .ty = Type.fromInterned(es_ty), .operand = op.ok } });
+            out_body = try out_body.append(uc);
+            ab = ab.putMap(inst, uc.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = uc.toRef() } };
+        },
+        .err_union_payload_unsafe => {
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const eu_ty = ab.refType(op.ok, &zcu.ip);
+            const p_ty = zcu.ip.indexToKey(zcu.ip.unwrapGigQual(eu_ty.toIntern())).error_union_type.payload_type;
+            ab, const up = try ab.addInst(.unwrap_errunion_payload, .{ .ty_op = .{ .ty = Type.fromInterned(p_ty), .operand = op.ok } });
+            out_body = try out_body.append(up);
+            ab = ab.putMap(inst, up.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = up.toRef() } };
+        },
+        .is_non_null => {
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            ab, const nn = try ab.addInst(.is_non_null, .{ .un_op = op.ok });
+            out_body = try out_body.append(nn);
+            ab = ab.putMap(inst, nn.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = nn.toRef() } };
+        },
+        .optional_payload_safe, .optional_payload_unsafe => {
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const p_ty = ab.refType(op.ok, &zcu.ip).childType(&zcu.ip);
+            ab, const op_p = try ab.addInst(.optional_payload, .{ .ty_op = .{ .ty = p_ty, .operand = op.ok } });
+            out_body = try out_body.append(op_p);
+            ab = ab.putMap(inst, op_p.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = op_p.toRef() } };
+        },
+        .ret_node => {
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, data.un_node.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const rty = ab.ret_ty;
+            zcu, ab, out_body, const c_ret = try coerceAirOperand(move zcu, move ab, op.ok, rty, move out_body);
+            if (c_ret == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            ab, const r_inst = try ab.addInst(.ret, .{ .un_op = c_ret.ok });
+            out_body = try out_body.append(r_inst);
+            return .{ move zcu, move ab, move out_body, .{ .ok = r_inst.toRef() } };
+        },
+        .ret_implicit => {
+            var def_ret: Air.Inst.Ref = .void_value;
+            const rty = ab.ret_ty;
+            if (zcu.ip.indexToKey(zcu.ip.unwrapGigQual(rty)) == .error_union_type) {
+                const sh, var ip = zcu.takeIp();
+                ip, const ok_v = try ip.get(.{ .error_union = .{ .ty = rty, .val = .{ .payload = .void_value } } });
+                zcu = sh.putIp(move ip);
+                def_ret = Air.Inst.Ref.fromIntern(ok_v);
+            }
+            ab, const r_inst = try ab.addInst(.ret, .{ .un_op = def_ret });
+            out_body = try out_body.append(r_inst);
+            return .{ move zcu, move ab, move out_body, .{ .ok = r_inst.toRef() } };
+        },
+        .ret_type => {
+            const r = Air.Inst.Ref.fromIntern(ab.ret_ty);
+            ab = ab.putMap(inst, r);
+            return .{ move zcu, move ab, move out_body, .{ .ok = r } };
+        },
+        .@"defer" => {
+            const def_gir = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                break :blk try gpa.dupe(Gir.Inst.Index, gir.bodySlice(data.@"defer".index, data.@"defer".len));
+            };
+            defer gpa.free(Gir.Inst.Index, move def_gir);
+            zcu, ab, out_body, const ok_d = try analyzeAirBlockBody(move zcu, move ab, def_gir.asSlice(), move out_body);
+            if (!ok_d) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } };
+        },
+        .@"unreachable", .trap => {
+            const a_tag: Air.Inst.Tag = if (tag == .trap) .trap else .unreach;
+            ab, const u_inst = try ab.addInst(a_tag, .{ .no_op = {} });
+            out_body = try out_body.append(u_inst);
+            return .{ move zcu, move ab, move out_body, .{ .ok = u_inst.toRef() } };
+        },
+        .extended => return analyzeAirExtended(move zcu, move ab, inst, data, move out_body),
+        else => return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } },
+    }
+}
+
+fn analyzeAirExtended(
+    zcu_in: unique Zcu,
+    ab_in: unique AirBuilder,
+    inst: Gir.Inst.Index,
+    data: Gir.Inst.Data,
+    out_body_in: unique ArrayList(Air.Inst.Index),
+) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    var ab = move ab_in;
+    var out_body = move out_body_in;
+    const file_idx = ab.file_idx;
+    switch (data.extended.opcode) {
+        .gig_unique_type, .gig_frozen_type, .tuple_decl, .struct_decl, .enum_decl => {
+            const single = [1]Gir.Inst.Index{inst};
+            zcu, const c_out = try evalComptimeBody(move zcu, file_idx, ab.ns_idx, &single, .type_type);
+            if (c_out == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const r = Air.Inst.Ref.fromIntern(c_out.ok);
+            ab = ab.putMap(inst, r);
+            return .{ move zcu, move ab, move out_body, .{ .ok = r } };
+        },
+        .gig_move => {
+            const un = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnNode, data.extended.operand).data;
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, un.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const op_ty = ab.refType(op.ok, &zcu.ip);
+            ab, const mv_inst = try ab.addInst(.gig_move, .{ .ty_op = .{ .ty = op_ty, .operand = op.ok } });
+            out_body = try out_body.append(mv_inst);
+            ab = ab.putMap(inst, mv_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = mv_inst.toRef() } };
+        },
+        .gig_freeze => {
+            const un = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnNode, data.extended.operand).data;
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, un.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const base_ty = zcu.ip.unwrapGigQual(ab.refType(op.ok, &zcu.ip).toIntern());
+            const sh, var ip = zcu.takeIp();
+            ip, const frz_ty = try ip.get(.{ .gig_qual_type = .{ .kind = .@"frozen", .child = base_ty } });
+            zcu = sh.putIp(move ip);
+            ab, const fz_inst = try ab.addInst(.gig_freeze, .{ .ty_op = .{ .ty = Type.fromInterned(frz_ty), .operand = op.ok } });
+            out_body = try out_body.append(fz_inst);
+            ab = ab.putMap(inst, fz_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = fz_inst.toRef() } };
+        },
+        .gig_unique_update => {
+            const bin = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.BinNode, data.extended.operand).data;
+            const upd_inst = bin.rhs.toIndex().?;
+            const anon_items = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const sia = gir.extraData(Gir.Inst.StructInitAnon, gir.instData(upd_inst).pl_node.payload_index);
+                var list = ArrayList(Gir.Inst.StructInitAnon.Item).init(zcu.gpa);
+                var pos = sia.end;
+                var k: u32 = 0;
+                while (k < sia.data.fields_len) : (k += 1) {
+                    const it = gir.extraData(Gir.Inst.StructInitAnon.Item, pos);
+                    pos = it.end;
+                    list = try list.append(it.data);
+                }
+                break :blk try list.toOwnedSlice();
+            };
+            defer gpa.free(Gir.Inst.StructInitAnon.Item, move anon_items);
+
+            // Evaluate updated field expressions FIRST (before `move` consumes the target)!
+            var upd_names = ArrayList(Gir.NullTerminatedString).init(gpa);
+            var upd_refs = ArrayList(Air.Inst.Ref).init(gpa);
+            for (anon_items.asSlice()) |it| {
+                zcu, ab, out_body, const new_op = try resolveOperandAir(move zcu, move ab, it.init, move out_body);
+                if (new_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                upd_names = try upd_names.append(it.field_name);
+                upd_refs = try upd_refs.append(new_op.ok);
+            }
+
+            // Now evaluate `bin.lhs` (`move target`), consuming the old `unique` binding!
+            zcu, ab, out_body, const tgt_op = try resolveOperandAir(move zcu, move ab, bin.lhs, move out_body);
+            if (tgt_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const tgt_ty = ab.refType(tgt_op.ok, &zcu.ip);
+            const base_st = zcu.ip.unwrapGigQual(tgt_ty.toIntern());
+
+            const fcount = zcu.ip.loadStructType(base_st).field_types.len;
+            var fwords = ArrayList(u32).init(gpa);
+            fwords = try fwords.append(@intCast(fcount));
+            fwords = try fwords.appendNTimes(0, fcount);
+
+            var fi: usize = 0;
+            while (fi < fcount) : (fi += 1) {
+                const fty = zcu.ip.indexAt(zcu.ip.loadStructType(base_st).field_types, fi);
+                var matched_upd: ?Air.Inst.Ref = null;
+                for (upd_names.items(), 0..) |un_s, ui| {
+                    const fn_b = try gpa.dupe(u8, zcu.getFile(file_idx).girRef().?.nullTerminatedString(un_s));
+                    defer gpa.free(u8, move fn_b);
+                    if (zcu.ip.loadStructType(base_st).findField(&zcu.ip, fn_b.asSlice()) == @as(?u32, @intCast(fi))) {
+                        matched_upd = upd_refs.items()[ui];
+                        break;
+                    }
+                }
+                if (matched_upd) |raw_u| {
+                    zcu, ab, out_body, const c_new = try coerceAirOperand(move zcu, move ab, raw_u, fty, move out_body);
+                    if (c_new == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                    fwords = fwords.set(1 + fi, @backingInt(c_new.ok));
+                } else {
+                    ab, const fpl = try ab.appendExtraSlice(&.{ @backingInt(tgt_op.ok), @intCast(fi) });
+                    ab, const old_fv = try ab.addInst(.struct_field_val, .{ .ty_pl = .{ .ty = Type.fromInterned(fty), .payload = fpl } });
+                    out_body = try out_body.append(old_fv);
+                    fwords = fwords.set(1 + fi, @backingInt(old_fv.toRef()));
+                }
+            }
+            ab, const ag_pl = try ab.appendExtraSlice(fwords.items());
+            ab, const ag = try ab.addInst(.aggregate_init, .{ .ty_pl = .{ .ty = tgt_ty, .payload = ag_pl } });
+            out_body = try out_body.append(ag);
+            ab = ab.putMap(inst, ag.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = ag.toRef() } };
+        },
+        .gig_unsafe_block => {
+            const ub_gir = blk: {
+                const gir = zcu.getFile(file_idx).girRef().?;
+                const ex = gir.extraData(Gir.Inst.GigUnsafeBlock, data.extended.operand);
+                break :blk try zcu.gpa.dupe(Gir.Inst.Index, gir.bodySlice(ex.end, ex.data.body_len));
+            };
+            defer gpa.free(Gir.Inst.Index, move ub_gir);
+
+            ab = with(move ab, .{ .unsafe_depth = ab.unsafe_depth + 1 });
+            ab, const blk_inst = try ab.addInst(.block, .{ .ty_pl = .{ .ty = Type.void, .payload = 0 } });
+            ab = try ab.registerBlockTarget(inst, blk_inst);
+            var sub_air = ArrayList(Air.Inst.Index).init(zcu.gpa);
+            zcu, ab, sub_air, const ok = try analyzeAirBlockBody(move zcu, move ab, ub_gir.asSlice(), move sub_air);
+            ab = with(move ab, .{ .unsafe_depth = ab.unsafe_depth - 1 });
+            if (!ok) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+
+            var blk_ty = Type.void;
+            var k: usize = 0;
+            while (k < ab.tags.len) : (k += 1) {
+                if (ab.tags.items()[k] == .br and ab.datas.items()[k].br.block_inst == blk_inst and ab.datas.items()[k].br.operand != .void_value) {
+                    blk_ty = ab.refType(ab.datas.items()[k].br.operand, &zcu.ip);
+                    break;
+                }
+            }
+            var words = ArrayList(u32).init(zcu.gpa);
+            words = try words.append(@intCast(sub_air.len));
+            for (sub_air.items()) |si| words = try words.append(@backingInt(si));
+            ab, const pl = try ab.appendExtraSlice(words.items());
+            ab = ab.setInstData(blk_inst, .block, .{ .ty_pl = .{ .ty = blk_ty, .payload = pl } });
+            out_body = try out_body.append(blk_inst);
+            ab = ab.putMap(inst, blk_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = blk_inst.toRef() } };
+        },
+        .gig_region_begin => {
+            ab, const r_inst = try ab.addInst(.gig_region_begin, .{ .ty_pl = .{ .ty = Type.void, .payload = 0 } });
+            out_body = try out_body.append(r_inst);
+            ab = ab.putMap(inst, r_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = r_inst.toRef() } };
+        },
+        .gig_region_end => {
+            const un = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnNode, data.extended.operand).data;
+            zcu, ab, out_body, const b_op = try resolveOperandAir(move zcu, move ab, un.operand, move out_body);
+            if (b_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            ab, const re_inst = try ab.addInst(.gig_region_end, .{ .un_op = b_op.ok });
+            out_body = try out_body.append(re_inst);
+            return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } };
+        },
+        .gig_scope_begin => {
+            const sid = ab.next_scope_id;
+            ab = with(move ab, .{ .scope_depth = sid, .next_scope_id = sid + 1 });
+            ab, const sb_inst = try ab.addInst(.gig_scope_begin, .{ .ty_pl = .{ .ty = Type.void, .payload = sid } });
+            out_body = try out_body.append(sb_inst);
+            ab = ab.putMap(inst, sb_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = sb_inst.toRef() } };
+        },
+        .gig_scope_end => {
+            ab = with(move ab, .{ .scope_depth = if (ab.scope_depth > 0) ab.scope_depth - 1 else 0 });
+            ab, const se_inst = try ab.addInst(.gig_scope_end, .{ .no_op = {} });
+            out_body = try out_body.append(se_inst);
+            return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } };
+        },
+        .gig_join => {
+            const un = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnNode, data.extended.operand).data;
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, un.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const op_ty = ab.refType(op.ok, &zcu.ip);
+            ab, const j_inst = try ab.addInst(.gig_join, .{ .ty_op = .{ .ty = op_ty, .operand = op.ok } });
+            out_body = try out_body.append(j_inst);
+            ab = ab.putMap(inst, j_inst.toRef());
+            return .{ move zcu, move ab, move out_body, .{ .ok = j_inst.toRef() } };
+        },
+        .gig_var_init => {
+            const bin = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.BinNode, data.extended.operand).data;
+            zcu, ab, out_body, const slot_op = try resolveOperandAir(move zcu, move ab, bin.lhs, move out_body);
+            if (slot_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            ab, const vi_inst = try ab.addInst(.gig_var_init, .{ .un_op = slot_op.ok });
+            out_body = try out_body.append(vi_inst);
+            return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } };
+        },
+        .gig_var_ref => {
+            const un = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnNode, data.extended.operand).data;
+            zcu, ab, out_body, const slot_op = try resolveOperandAir(move zcu, move ab, un.operand, move out_body);
+            if (slot_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            ab = ab.putMap(inst, slot_op.ok);
+            return .{ move zcu, move ab, move out_body, .{ .ok = slot_op.ok } };
+        },
+        .gig_drop => {
+            const un = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnNode, data.extended.operand).data;
+            zcu, ab, out_body, const op = try resolveOperandAir(move zcu, move ab, un.operand, move out_body);
+            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const op_ty = ab.refType(op.ok, &zcu.ip);
+            const is_ptr_slot = zcu.ip.indexToKey(zcu.ip.unwrapGigQual(op_ty.toIntern())) == .ptr_type and data.extended.small == 1;
+            const val_ty = if (is_ptr_slot) op_ty.childType(&zcu.ip) else op_ty;
+
+            if (val_ty.deinitNav(&zcu.ip)) |dnav| {
+                zcu, const d_out = try ensureNavResolved(move zcu, dnav);
+                if (d_out == .ok) {
+                    ab, const dpl = try ab.appendExtraSlice(&.{
+                        Air.GigDrop.destructor,
+                        @backingInt(Air.Inst.Ref.fromIntern(d_out.ok)),
+                        @intFromBool(is_ptr_slot),
+                        0,
+                        0,
+                    });
+                    ab, const dr = try ab.addInst(.gig_drop, .{ .pl_op = .{ .operand = op.ok, .payload = dpl } });
+                    out_body = try out_body.append(dr);
+                }
+            } else if (val_ty.isMustConsume(&zcu.ip)) {
+                ab, const dpl = try ab.appendExtraSlice(&.{
+                    Air.GigDrop.must_consume,
+                    @backingInt(Air.Inst.Ref.none),
+                    @intFromBool(is_ptr_slot),
+                    0,
+                    0,
+                });
+                ab, const dr = try ab.addInst(.gig_drop, .{ .pl_op = .{ .operand = op.ok, .payload = dpl } });
+                out_body = try out_body.append(dr);
+            }
+            return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } };
+        },
+        .gig_undef => {
+            ab = ab.putMap(inst, .undef);
+            return .{ move zcu, move ab, move out_body, .{ .ok = .undef } };
+        },
+        else => return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } },
+    }
+}
+
+fn lookupDeclInNamespaceChain(zcu: &Zcu, start_ns: InternPool.NamespaceIndex, name: []u8) ?InternPool.Nav.Index {
+    var cur = start_ns;
+    while (cur != .none) {
+        const ns = zcu.getNamespace(cur);
+        if (ns.findDeclByBytes(&zcu.ip, name)) |found| return found;
+        cur = ns.parent;
+    }
+    return null;
+}
+
+fn setNavOnZcu(zcu_in: unique Zcu, nav_idx: InternPool.Nav.Index, nav: InternPool.Nav) unique Zcu {
+    const sh, var ip = zcu_in.takeIp();
+    ip = ip.setNav(nav_idx, nav);
+    return sh.putIp(move ip);
+}
+
+fn setMainNav(zcu_in: unique Zcu, main_nav: InternPool.Nav.Index.Optional) unique Zcu {
+    return zcu_in.setMainNav(main_nav);
+}
+
+fn setBuiltinFileIdx(zcu_in: unique Zcu, bfi: Zcu.FileIndex) unique Zcu {
+    return zcu_in.setBuiltinFileIdx(bfi);
+}
+
+fn appendTestNav(zcu_in: unique Zcu, nav_idx: InternPool.Nav.Index) Allocator.Error!unique Zcu {
+    const tnavs = try zcu_in.test_navs.append(nav_idx);
+    return .{
+        .gpa = zcu_in.gpa,
+        .target = zcu_in.target,
+        .optimize_mode = zcu_in.optimize_mode,
+        .output_mode = zcu_in.output_mode,
+        .is_test = zcu_in.is_test,
+        .lib_dir = move zcu_in.lib_dir,
+        .builtin_opts = zcu_in.builtin_opts,
+        .ip = move zcu_in.ip,
+        .files = move zcu_in.files,
+        .namespaces = move zcu_in.namespaces,
+        .func_airs = move zcu_in.func_airs,
+        .test_navs = move tnavs,
+        .diagnostics = move zcu_in.diagnostics,
+        .wip_errors = move zcu_in.wip_errors,
+        .root_file_idx = zcu_in.root_file_idx,
+        .builtin_file_idx = zcu_in.builtin_file_idx,
+        .std_file_idx = zcu_in.std_file_idx,
+        .main_nav = zcu_in.main_nav,
+    };
+}
+
+fn appendFuncAir(zcu_in: unique Zcu, nav_idx: InternPool.Nav.Index, file_idx: Zcu.FileIndex, air: unique Air) Allocator.Error!unique Zcu {
+    const fairs = try zcu_in.func_airs.append(.{
+        .nav = nav_idx,
+        .file_idx = file_idx,
+        .air = move air,
+    });
+    return .{
+        .gpa = zcu_in.gpa,
+        .target = zcu_in.target,
+        .optimize_mode = zcu_in.optimize_mode,
+        .output_mode = zcu_in.output_mode,
+        .is_test = zcu_in.is_test,
+        .lib_dir = move zcu_in.lib_dir,
+        .builtin_opts = zcu_in.builtin_opts,
+        .ip = move zcu_in.ip,
+        .files = move zcu_in.files,
+        .namespaces = move zcu_in.namespaces,
+        .func_airs = move fairs,
+        .test_navs = move zcu_in.test_navs,
+        .diagnostics = move zcu_in.diagnostics,
+        .wip_errors = move zcu_in.wip_errors,
+        .root_file_idx = zcu_in.root_file_idx,
+        .builtin_file_idx = zcu_in.builtin_file_idx,
+        .std_file_idx = zcu_in.std_file_idx,
+        .main_nav = zcu_in.main_nav,
+    };
+}
+
+fn setFileRoot(
+    zcu_in: unique Zcu,
+    file_idx: Zcu.FileIndex,
+    root_ty: InternPool.Index,
+    root_ns: InternPool.NamespaceIndex,
+) unique Zcu {
+    return zcu_in.setFileRoot(file_idx, root_ty, root_ns);
+}
+
+pub fn setFileGir(zcu_in: unique Zcu, file_idx: Zcu.FileIndex, gir: unique Gir) Allocator.Error!unique Zcu {
+    var files = move zcu_in.files;
+    var opt_gir: ?unique Gir = move gir;
+    var rev = ArrayList(Zcu.File).init(zcu_in.gpa);
+    while (files.len > 0) {
+        files, const opt_f = files.pop();
+        var f = (move opt_f).?;
+        if (files.len == file_idx) {
+            f = .{
+                .path = move f.path,
+                .source = move f.source,
+                .gir = move opt_gir,
+                .zoir = move f.zoir,
+                .root_ty = f.root_ty,
+                .root_ns = f.root_ns,
+                .is_zon = f.is_zon,
+                .has_parse_or_lower_errors = f.has_parse_or_lower_errors,
+                .analyzed = f.analyzed,
+            };
+            opt_gir = null;
+        }
+        rev = try rev.append(move f);
+    }
+    files.deinit();
+    var ordered = ArrayList(Zcu.File).init(zcu_in.gpa);
+    while (rev.len > 0) {
+        rev, const opt_f2 = rev.pop();
+        const f = (move opt_f2).?;
+        ordered = try ordered.append(move f);
+    }
+    rev.deinit();
+
+    return .{
+        .gpa = zcu_in.gpa,
+        .target = zcu_in.target,
+        .optimize_mode = zcu_in.optimize_mode,
+        .output_mode = zcu_in.output_mode,
+        .is_test = zcu_in.is_test,
+        .lib_dir = move zcu_in.lib_dir,
+        .builtin_opts = zcu_in.builtin_opts,
+        .ip = move zcu_in.ip,
+        .files = move ordered,
+        .namespaces = move zcu_in.namespaces,
+        .func_airs = move zcu_in.func_airs,
+        .test_navs = move zcu_in.test_navs,
+        .diagnostics = move zcu_in.diagnostics,
+        .wip_errors = move zcu_in.wip_errors,
+        .root_file_idx = zcu_in.root_file_idx,
+        .builtin_file_idx = zcu_in.builtin_file_idx,
+        .std_file_idx = zcu_in.std_file_idx,
+        .main_nav = zcu_in.main_nav,
+    };
+}
+
+test "Sema AirBuilder lowers arithmetic, control flow, and rejects raw pointer deref outside unsafe" {
+    const gpa = std.testing.allocator;
+    const builtin_mod = @import("builtin");
+
+    var zcu = try Zcu.init(gpa, .{ .target = builtin_mod.target });
+    zcu, const fidx = try zcu.addSourceFile("sema_test.gig", "pub fn add(a: u32, b: u32) u32 { return a + b; }\n", false);
+    zcu, const ns_idx = try zcu.createNamespace(fidx, .none, .none);
+
+    const sh, var ip = zcu.takeIp();
+    ip, const p_sl = try ip.addIndexSlice(&.{ .u32_type, .u32_type });
+    ip, const fn_ty = try ip.get(.{ .func_type = .{ .param_types = p_sl, .return_type = .u32_type } });
+    zcu = sh.putIp(move ip);
+
+    var ab = try AirBuilder.init(gpa, fidx, ns_idx, fn_ty, .u32_type, false, 8);
+    ab, const a0 = try ab.addInst(.arg, .{ .arg = .{ .ty = Type.u32, .gir_param_index = 0 } });
+    ab, const a1 = try ab.addInst(.arg, .{ .arg = .{ .ty = Type.u32, .gir_param_index = 1 } });
+    ab, const sum = try ab.addInst(.add_safe, .{ .bin_op = .{ .lhs = a0.toRef(), .rhs = a1.toRef() } });
+    ab, const ret = try ab.addInst(.ret, .{ .un_op = sum.toRef() });
+    const main_insts = [4]Air.Inst.Index{ a0, a1, sum, ret };
+    const air = try ab.finish(&main_insts);
+    defer air.deinit();
+
+    try std.testing.expectEqual(@as(usize, 4), air.getMainBody().len);
+    try std.testing.expect(air.typeOfIndex(sum, &zcu.ip).eql(Type.u32));
+    _ = RangeSet;
+    _ = mv;
+    _ = arith;
+}

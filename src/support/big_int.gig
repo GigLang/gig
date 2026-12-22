@@ -1,0 +1,480 @@
+//! Arbitrary-precision signed integers (`Limb`, `Const`, `Owned`).
+//!
+//! Pure-Gig implementation of `std.math.big` / `std.math.big.int` primitives
+//! required by `Zoir`, `ZonGen`, `Gir`, `AstGen`, `InternPool`, `Value`,
+//! `Sema`, and `codegen/c`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const math = std.math;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+
+pub const Limb = usize;
+pub const DoubleLimb = if (@sizeOf(usize) == 8) u128 else u64;
+pub const SignedDoubleLimb = if (@sizeOf(usize) == 8) i128 else i64;
+pub const Log2Limb = math.Log2Int(Limb);
+pub const limb_bits: usize = @bitSizeOf(Limb);
+
+pub fn calcTwosComplementLimbCount(bit_count: usize) usize {
+    if (bit_count == 0) return 1;
+    return @max(@as(usize, 1), (bit_count + limb_bits - 1) / limb_bits);
+}
+
+/// Immutable arbitrary-precision signed integer view (`limbs` in little-endian magnitude order;
+/// zero is canonically `positive = true` with `limbs` normalized to length `1` and `limbs[0] == 0`).
+pub const Const = struct {
+    limbs: []Limb,
+    positive: bool,
+
+    pub fn normalized(self: Const) Const {
+        var len = self.limbs.len;
+        while (len > 1 and self.limbs[len - 1] == 0) : (len -= 1) {}
+        if (len == 0 or (len == 1 and self.limbs[0] == 0)) {
+            return .{ .limbs = if (self.limbs.len > 0) self.limbs[0..1] else &[_]Limb{0}, .positive = true };
+        }
+        return .{ .limbs = self.limbs[0..len], .positive = self.positive };
+    }
+
+    pub fn eqlZero(self: Const) bool {
+        const n = self.normalized();
+        return n.limbs.len == 1 and n.limbs[0] == 0;
+    }
+
+    pub fn eql(a: Const, b: Const) bool {
+        const na = a.normalized();
+        const nb = b.normalized();
+        if (na.positive != nb.positive) return false;
+        return mem.eql(Limb, na.limbs, nb.limbs);
+    }
+
+    pub fn orderAbs(a: Const, b: Const) math.Order {
+        const na = a.normalized();
+        const nb = b.normalized();
+        if (na.limbs.len != nb.limbs.len) {
+            return math.order(na.limbs.len, nb.limbs.len);
+        }
+        var i = na.limbs.len;
+        while (i > 0) {
+            i -= 1;
+            if (na.limbs[i] != nb.limbs[i]) {
+                return math.order(na.limbs[i], nb.limbs[i]);
+            }
+        }
+        return .eq;
+    }
+
+    pub fn order(a: Const, b: Const) math.Order {
+        const na = a.normalized();
+        const nb = b.normalized();
+        if (na.positive != nb.positive) {
+            return if (na.positive) .gt else .lt;
+        }
+        const mag = orderAbs(na, nb);
+        return if (na.positive) mag else switch (mag) {
+            .lt => .gt,
+            .eq => .eq,
+            .gt => .lt,
+        };
+    }
+
+    pub fn bitCountAbs(self: Const) usize {
+        const n = self.normalized();
+        if (n.eqlZero()) return 0;
+        const top = n.limbs[n.limbs.len - 1];
+        return (n.limbs.len - 1) * limb_bits + (limb_bits - @clz(top));
+    }
+
+    pub fn bitCountTwosComp(self: Const) usize {
+        const n = self.normalized();
+        if (n.eqlZero()) return 0;
+        if (n.positive) return n.bitCountAbs();
+        // Negative power of two `-2^k` needs `k + 1` signed bits!
+        const abs_bits = n.bitCountAbs();
+        if (n.isPowerOfTwoAbs()) return abs_bits;
+        return abs_bits + 1;
+    }
+
+    fn isPowerOfTwoAbs(self: Const) bool {
+        const n = self.normalized();
+        if (n.eqlZero()) return false;
+        const top = n.limbs[n.limbs.len - 1];
+        if (@popCount(top) != 1) return false;
+        for (n.limbs[0 .. n.limbs.len - 1]) |l| {
+            if (l != 0) return false;
+        }
+        return true;
+    }
+
+    pub fn fitsInTwosComp(self: Const, signedness: std.lang.Signedness, bit_count: usize) bool {
+        const n = self.normalized();
+        if (n.eqlZero()) return true;
+        switch (signedness) {
+            .unsigned => {
+                if (!n.positive) return false;
+                return n.bitCountAbs() <= bit_count;
+            },
+            .signed => {
+                if (bit_count == 0) return false;
+                if (n.positive) {
+                    return n.bitCountAbs() <= bit_count - 1;
+                } else {
+                    return n.bitCountTwosComp() <= bit_count;
+                }
+            },
+        }
+    }
+
+    pub fn toInt(self: Const, comptime Int: type) error{TargetTooSmall}!Int {
+        const info = @typeInfo(Int).int;
+        if (!self.fitsInTwosComp(info.signedness, info.bits)) return error.TargetTooSmall;
+        const n = self.normalized();
+        if (n.eqlZero()) return 0;
+        if (info.bits == 0) return 0;
+
+        var mag: u128 = 0;
+        const max_limbs = @min(n.limbs.len, 128 / limb_bits + 1);
+        var i: usize = 0;
+        while (i < max_limbs) : (i += 1) {
+            const shift: u7 = @intCast(i * limb_bits);
+            mag |= @as(u128, n.limbs[i]) << shift;
+        }
+        if (info.signedness == .unsigned) {
+            return @intCast(mag);
+        } else {
+            if (n.positive) {
+                return @intCast(mag);
+            } else {
+                const min_mag: u128 = @as(u128, 1) << @intCast(info.bits - 1);
+                if (mag == min_mag) return math.minInt(Int);
+                const signed_mag: i128 = @intCast(mag);
+                return @intCast(-signed_mag);
+            }
+        }
+    }
+
+    pub fn toFloat(self: Const, comptime Float: type) Float {
+        const n = self.normalized();
+        if (n.eqlZero()) return 0.0;
+        const base: Float = @floatFromInt(@as(u128, 1) << @intCast(limb_bits));
+        var acc: Float = 0.0;
+        var i = n.limbs.len;
+        while (i > 0) {
+            i -= 1;
+            const limb_f: Float = @floatFromInt(n.limbs[i]);
+            acc = acc * base + limb_f;
+        }
+        return if (n.positive) acc else -acc;
+    }
+
+    pub fn toStringAlloc(self: Const, gpa: Allocator, base: u8, case: std.fmt.Case) Allocator.Error!unique OwnedSlice(u8) {
+        assert(base >= 2 and base <= 36);
+        const n = self.normalized();
+        if (n.eqlZero()) {
+            return gpa.dupe(u8, "0");
+        }
+
+        // Work on a mutable copy of the magnitude limbs, repeatedly dividing by `base`.
+        var work = try gpa.dupe(Limb, n.limbs);
+        defer gpa.free(Limb, move work);
+        var work_len = work.len;
+
+        var rev = std.ArrayList(u8).init(gpa);
+        const digits = if (case == .upper)
+            "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        else
+            "0123456789abcdefghijklmnopqrstuvwxyz";
+
+        while (work_len > 0) {
+            var rem: DoubleLimb = 0;
+            var i = work_len;
+            while (i > 0) {
+                i -= 1;
+                const cur: DoubleLimb = (rem << @intCast(limb_bits)) | @as(DoubleLimb, work.asSlice()[i]);
+                const q: Limb = @intCast(cur / base);
+                rem = cur % base;
+                work = work.set(i, q);
+            }
+            while (work_len > 0 and work.asSlice()[work_len - 1] == 0) : (work_len -= 1) {}
+            rev = try rev.append(digits[@intCast(rem)]);
+        }
+        if (!n.positive) {
+            rev = try rev.append('-');
+        }
+
+        const rev_items = rev.items();
+        var out = try gpa.alloc(u8, rev_items.len, 0);
+        for (rev_items, 0..) |ch, idx| {
+            out = out.set(rev_items.len - 1 - idx, ch);
+        }
+        return out;
+    }
+};
+
+/// Owned arbitrary-precision signed integer.
+pub const Owned = struct {
+    alloc: Allocator,
+    limbs: unique OwnedSlice(Limb),
+    len: usize,
+    positive: bool,
+
+    pub fn initZero(gpa: Allocator) Allocator.Error!unique Owned {
+        const limbs = try gpa.alloc(Limb, 1, 0);
+        return .{
+            .alloc = gpa,
+            .limbs = move limbs,
+            .len = 1,
+            .positive = true,
+        };
+    }
+
+    pub fn fromConst(gpa: Allocator, c: Const) Allocator.Error!unique Owned {
+        const n = c.normalized();
+        const limbs = try gpa.dupe(Limb, n.limbs);
+        return .{
+            .alloc = gpa,
+            .limbs = move limbs,
+            .len = n.limbs.len,
+            .positive = n.positive,
+        };
+    }
+
+    pub fn fromU64(gpa: Allocator, val: u64) Allocator.Error!unique Owned {
+        if (@sizeOf(Limb) >= 8) {
+            var limbs = try gpa.alloc(Limb, 1, 0);
+            limbs = limbs.set(0, @intCast(val));
+            return .{ .alloc = gpa, .limbs = move limbs, .len = 1, .positive = true };
+        } else {
+            const lo: Limb = @truncate(val);
+            const hi: Limb = @truncate(val >> 32);
+            const len: usize = if (hi != 0) 2 else 1;
+            var limbs = try gpa.alloc(Limb, len, 0);
+            limbs = limbs.set(0, lo);
+            if (len == 2) limbs = limbs.set(1, hi);
+            return .{ .alloc = gpa, .limbs = move limbs, .len = len, .positive = true };
+        }
+    }
+
+    pub fn fromI64(gpa: Allocator, val: i64) Allocator.Error!unique Owned {
+        if (val >= 0) return fromU64(gpa, @intCast(val));
+        const mag: u64 = @bitCast(-%val);
+        const pos = try fromU64(gpa, mag);
+        return with(move pos, .{ .positive = false });
+    }
+
+    /// Parses a string in `base` (`2..36`), skipping `_` separators and optional leading `-`/`+`
+    /// (and optional `0x`/`0b`/`0o` prefix when `base == 0`).
+    pub fn fromString(gpa: Allocator, base_arg: u8, str: []u8) (Allocator.Error || error{InvalidCharacter})!unique Owned {
+        if (str.len == 0) return error.InvalidCharacter;
+        var idx: usize = 0;
+        var positive = true;
+        if (str[idx] == '-') {
+            positive = false;
+            idx += 1;
+        } else if (str[idx] == '+') {
+            idx += 1;
+        }
+        var base: u8 = base_arg;
+        if (base == 0) {
+            base = 10;
+            if (idx + 2 <= str.len and str[idx] == '0') {
+                switch (str[idx + 1]) {
+                    'x', 'X' => {
+                        base = 16;
+                        idx += 2;
+                    },
+                    'o', 'O' => {
+                        base = 8;
+                        idx += 2;
+                    },
+                    'b', 'B' => {
+                        base = 2;
+                        idx += 2;
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (idx >= str.len) return error.InvalidCharacter;
+
+        var limbs = ArrayListLimb.init(gpa);
+        limbs = try limbs.append(0);
+        var saw_digit = false;
+
+        while (idx < str.len) : (idx += 1) {
+            const ch = str[idx];
+            if (ch == '_') continue;
+            const digit: u8 = if (ch >= '0' and ch <= '9')
+                ch - '0'
+            else if (ch >= 'a' and ch <= 'z')
+                ch - 'a' + 10
+            else if (ch >= 'A' and ch <= 'Z')
+                ch - 'A' + 10
+            else
+                return error.InvalidCharacter;
+            if (digit >= base) return error.InvalidCharacter;
+            saw_digit = true;
+
+            var carry: DoubleLimb = digit;
+            var li: usize = 0;
+            while (li < limbs.len) : (li += 1) {
+                const cur = @as(DoubleLimb, limbs.get(li)) * @as(DoubleLimb, base) + carry;
+                limbs = limbs.set(li, @truncate(cur));
+                carry = cur >> @intCast(limb_bits);
+            }
+            if (carry != 0) {
+                limbs = try limbs.append(@intCast(carry));
+            }
+        }
+        if (!saw_digit) return error.InvalidCharacter;
+
+        const owned_slice = try limbs.toOwnedSlice();
+        const norm_len, const norm_pos = blk: {
+            const raw_const = Const{ .limbs = owned_slice.asSlice(), .positive = positive };
+            const norm = raw_const.normalized();
+            break :blk .{ norm.limbs.len, norm.positive };
+        };
+        return .{
+            .alloc = gpa,
+            .limbs = move owned_slice,
+            .len = norm_len,
+            .positive = norm_pos,
+        };
+    }
+
+    const ArrayListLimb = std.ArrayList(Limb);
+
+    pub fn toConst(self: &Owned) Const {
+        return (Const{
+            .limbs = self.limbs.asSlice()[0..self.len],
+            .positive = self.positive,
+        }).normalized();
+    }
+
+    pub fn negate(self: unique Owned) unique Owned {
+        if (self.toConst().eqlZero()) return self;
+        return with(move self, .{ .positive = !self.positive });
+    }
+
+    pub fn add(gpa: Allocator, a: Const, b: Const) Allocator.Error!unique Owned {
+        const na = a.normalized();
+        const nb = b.normalized();
+        if (na.eqlZero()) return fromConst(gpa, nb);
+        if (nb.eqlZero()) return fromConst(gpa, na);
+        if (na.positive == nb.positive) {
+            return addMag(gpa, na.limbs, nb.limbs, na.positive);
+        }
+        switch (Const.orderAbs(na, nb)) {
+            .eq => return initZero(gpa),
+            .gt => return subMag(gpa, na.limbs, nb.limbs, na.positive),
+            .lt => return subMag(gpa, nb.limbs, na.limbs, nb.positive),
+        }
+    }
+
+    pub fn sub(gpa: Allocator, a: Const, b: Const) Allocator.Error!unique Owned {
+        const nb = b.normalized();
+        if (nb.eqlZero()) return fromConst(gpa, a);
+        return add(gpa, a, .{ .limbs = nb.limbs, .positive = !nb.positive });
+    }
+
+    pub fn mul(gpa: Allocator, a: Const, b: Const) Allocator.Error!unique Owned {
+        const na = a.normalized();
+        const nb = b.normalized();
+        if (na.eqlZero() or nb.eqlZero()) return initZero(gpa);
+        const total = na.limbs.len + nb.limbs.len;
+        var out = try gpa.alloc(Limb, total, 0);
+        var i: usize = 0;
+        while (i < na.limbs.len) : (i += 1) {
+            var carry: DoubleLimb = 0;
+            const ai: DoubleLimb = na.limbs[i];
+            var j: usize = 0;
+            while (j < nb.limbs.len) : (j += 1) {
+                const prod: DoubleLimb = ai * @as(DoubleLimb, nb.limbs[j]) + @as(DoubleLimb, out.asSlice()[i + j]) + carry;
+                out = out.set(i + j, @truncate(prod));
+                carry = prod >> @intCast(limb_bits);
+            }
+            out = out.set(i + nb.limbs.len, @intCast(carry));
+        }
+        var len = total;
+        while (len > 1 and out.asSlice()[len - 1] == 0) : (len -= 1) {}
+        return .{
+            .alloc = gpa,
+            .limbs = move out,
+            .len = len,
+            .positive = na.positive == nb.positive,
+        };
+    }
+
+    fn addMag(gpa: Allocator, a: []Limb, b: []Limb, positive: bool) Allocator.Error!unique Owned {
+        const max_len = @max(a.len, b.len);
+        var out = try gpa.alloc(Limb, max_len + 1, 0);
+        var carry: DoubleLimb = 0;
+        var i: usize = 0;
+        while (i < max_len) : (i += 1) {
+            const av: DoubleLimb = if (i < a.len) a[i] else 0;
+            const bv: DoubleLimb = if (i < b.len) b[i] else 0;
+            const sum = av + bv + carry;
+            out = out.set(i, @truncate(sum));
+            carry = sum >> @intCast(limb_bits);
+        }
+        var len = max_len;
+        if (carry != 0) {
+            out = out.set(max_len, @intCast(carry));
+            len = max_len + 1;
+        }
+        return .{ .alloc = gpa, .limbs = move out, .len = len, .positive = positive };
+    }
+
+    /// Assumes `|a| >= |b|`.
+    fn subMag(gpa: Allocator, a: []Limb, b: []Limb, positive: bool) Allocator.Error!unique Owned {
+        var out = try gpa.alloc(Limb, a.len, 0);
+        var borrow: Limb = 0;
+        var i: usize = 0;
+        while (i < a.len) : (i += 1) {
+            const av = a[i];
+            const bv: Limb = if (i < b.len) b[i] else 0;
+            const d1, const o1 = @subWithOverflow(av, bv);
+            const d2, const o2 = @subWithOverflow(d1, borrow);
+            out = out.set(i, d2);
+            borrow = o1 | o2;
+        }
+        assert(borrow == 0);
+        var len = a.len;
+        while (len > 1 and out.asSlice()[len - 1] == 0) : (len -= 1) {}
+        const is_zero = len == 1 and out.asSlice()[0] == 0;
+        return .{
+            .alloc = gpa,
+            .limbs = move out,
+            .len = len,
+            .positive = if (is_zero) true else positive,
+        };
+    }
+
+    pub fn deinit(self: unique Owned) void {
+        self.alloc.free(Limb, move self.limbs);
+    }
+};
+
+test "big_int parse, format, arithmetic, and twos-complement bounds" {
+    const gpa = std.testing.allocator;
+    const a = try Owned.fromString(gpa, 16, "1_0000_0000_0000_0000_0000");
+    const b = try Owned.fromString(gpa, 10, "-999999999999999999999999");
+
+    const sa = try a.toConst().toStringAlloc(gpa, 16, .lower);
+    defer gpa.free(u8, move sa);
+    try std.testing.expectEqualStrings("100000000000000000000", sa.asSlice());
+
+    const sb = try b.toConst().toStringAlloc(gpa, 10, .lower);
+    defer gpa.free(u8, move sb);
+    try std.testing.expectEqualStrings("-999999999999999999999999", sb.asSlice());
+
+    const prod = try Owned.mul(gpa, a.toConst(), b.toConst());
+    try std.testing.expect(!prod.toConst().positive);
+    try std.testing.expect(!prod.toConst().fitsInTwosComp(.signed, 128));
+    try std.testing.expect(prod.toConst().fitsInTwosComp(.signed, 256));
+
+    const min_i8 = try Owned.fromI64(gpa, -128);
+    try std.testing.expect(min_i8.toConst().fitsInTwosComp(.signed, 8));
+    try std.testing.expectEqual(@as(i8, -128), try min_i8.toConst().toInt(i8));
+}

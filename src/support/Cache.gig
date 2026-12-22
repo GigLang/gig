@@ -1,0 +1,994 @@
+//! Content-addressed compiler cache and dependency manifest subsystem (`Cache`).
+//!
+//! Pure-Gig replacement for `std.Build.Cache` across `Builtin`, `frontend`,
+//! `InternPool`, `Zcu`, `Compilation`, and `main`.
+//!
+//! Design highlights:
+//! * 128-bit binary digests (`BinDigest = [16]u8`) and 32-character lowercase
+//!   hex digests (`HexDigest = [32]u8`), backed by `std.crypto.hash.Blake3`.
+//! * `Hasher` uses Gig's consume-and-return linear value discipline and plugs
+//!   directly into `std.hash.autoHash`.
+//! * `Directory` and `Path` are lightweight borrowed path descriptors whose
+//!   allocating join helpers return `unique OwnedSlice(u8)`.
+//! * `Manifest` tracks explicit byte/scalar inputs alongside file dependencies,
+//!   persists human-readable manifests under `<cache_dir>/h/<hex>.txt` via
+//!   atomic temp-file rename, and omits `pub fn deinit` because all owned
+//!   fields (`unique ArrayList`, `unique Hasher`) drop automatically.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const fs = std.fs;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const Blake3 = std.crypto.hash.Blake3;
+
+pub const bin_digest_len = 16;
+pub const hex_digest_len = 32;
+pub const BinDigest = [bin_digest_len]u8;
+pub const HexDigest = [hex_digest_len]u8;
+
+const hex_charset = "0123456789abcdef";
+
+pub fn binToHex(bin: BinDigest) HexDigest {
+    var out: HexDigest = @splat(0);
+    for (bin, 0..) |b, i| {
+        out[i * 2] = hex_charset[b >> 4];
+        out[i * 2 + 1] = hex_charset[b & 0x0f];
+    }
+    return out;
+}
+
+fn hexNibble(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+pub fn hexToBin(hex: []u8) ?BinDigest {
+    if (hex.len != hex_digest_len) return null;
+    var out: BinDigest = @splat(0);
+    for (0..bin_digest_len) |i| {
+        const hi = hexNibble(hex[i * 2]) orelse return null;
+        const lo = hexNibble(hex[i * 2 + 1]) orelse return null;
+        out[i] = (hi << 4) | lo;
+    }
+    return out;
+}
+
+pub fn digestEql(a: BinDigest, b: BinDigest) bool {
+    return mem.eql(u8, &a, &b);
+}
+
+// ---- Hasher -----------------------------------------------------------------------------------------
+
+pub const Hasher = struct {
+    inner: unique Blake3,
+
+    pub fn init() unique Hasher {
+        return .{ .inner = Blake3.init(.{}) };
+    }
+
+    pub fn initKeyed(key: [Blake3.key_length]u8) unique Hasher {
+        return .{ .inner = Blake3.init(.{ .key = key }) };
+    }
+
+    /// Raw streaming byte update (unframed; compatible with `std.hash.autoHash`).
+    pub fn update(self: unique Hasher, bytes: []u8) unique Hasher {
+        return .{ .inner = self.inner.update(bytes) };
+    }
+
+    /// Feeds integer `value` in canonical little-endian byte order.
+    pub fn updateInt(self: unique Hasher, comptime T: type, value: T) unique Hasher {
+        const info = @typeInfo(T).int;
+        if (info.bits == 0) return self;
+        const byte_len = (info.bits + 7) / 8;
+        const UnsignedExact = @Int(.unsigned, info.bits);
+        const UnsignedWide = @Int(.unsigned, byte_len * 8);
+        const exact: UnsignedExact = @bitCast(value);
+        const wide: UnsignedWide = exact;
+        const le = if (mem.native_endian == .big) @byteSwap(wide) else wide;
+        const raw_bytes: [byte_len]u8 = @bitCast(le);
+        return self.update(&raw_bytes);
+    }
+
+    pub fn updateBool(self: unique Hasher, value: bool) unique Hasher {
+        const one = [1]u8{@intFromBool(value)};
+        return self.update(&one);
+    }
+
+    /// Length-prefixed byte slice update (`u64` LE length + payload) to prevent boundary collisions.
+    pub fn updateBytes(self: unique Hasher, bytes: []u8) unique Hasher {
+        return self.updateInt(u64, @intCast(bytes.len)).update(bytes);
+    }
+
+    pub fn updateOptionalBytes(self: unique Hasher, opt_bytes: ?[]u8) unique Hasher {
+        const h = self.updateBool(opt_bytes != null);
+        const b = opt_bytes orelse return h;
+        return h.updateBytes(b);
+    }
+
+    pub fn updateListOfBytes(self: unique Hasher, list: [][]u8) unique Hasher {
+        var h = self.updateInt(u64, @intCast(list.len));
+        for (list) |item| {
+            h = h.updateBytes(item);
+        }
+        return h;
+    }
+
+    /// Computes the 16-byte binary digest without consuming `self`.
+    pub fn peekBin(self: &Hasher) BinDigest {
+        return self.inner.finalXof(bin_digest_len);
+    }
+
+    /// Computes the 32-byte lowercase hex digest without consuming `self`.
+    pub fn peekHex(self: &Hasher) HexDigest {
+        return binToHex(self.peekBin());
+    }
+
+    /// Consumes `self` and returns the 16-byte binary digest.
+    pub fn finalResult(self: unique Hasher) BinDigest {
+        const full = self.inner.final();
+        return full[0..bin_digest_len].*;
+    }
+
+    /// Consumes `self` and returns the 32-byte lowercase hex digest.
+    pub fn final(self: unique Hasher) HexDigest {
+        return binToHex(self.finalResult());
+    }
+
+    pub fn hashBytes(bytes: []u8) BinDigest {
+        return Hasher.init().update(bytes).finalResult();
+    }
+
+    pub fn hashBytesHex(bytes: []u8) HexDigest {
+        return binToHex(hashBytes(bytes));
+    }
+};
+
+// ---- Directory & Path -------------------------------------------------------------------------------
+
+pub const Directory = struct {
+    /// `null` represents the process working directory (`.`).
+    path: ?[]u8 = null,
+
+    pub fn cwd() Directory {
+        return .{ .path = null };
+    }
+
+    pub fn init(dir_path: []u8) Directory {
+        if (dir_path.len == 0 or mem.eql(u8, dir_path, ".")) {
+            return .{ .path = null };
+        }
+        return .{ .path = dir_path };
+    }
+
+    pub fn pathOrDot(self: Directory) []u8 {
+        return self.path orelse ".";
+    }
+
+    pub fn pathOrEmpty(self: Directory) []u8 {
+        return self.path orelse "";
+    }
+
+    pub fn @"join"(self: Directory, gpa: Allocator, parts: [][]u8) Allocator.Error!unique OwnedSlice(u8) {
+        if (self.path) |p| {
+            if (p.len > 0) {
+                const sub = try fs.path.@"join"(gpa, parts);
+                defer gpa.free(u8, move sub);
+                if (sub.len == 0) return gpa.dupe(u8, p);
+                const pair = [_][]u8{ p, sub.asSlice() };
+                return fs.path.@"join"(gpa, &pair);
+            }
+        }
+        return fs.path.@"join"(gpa, parts);
+    }
+
+    pub fn joinZ(self: Directory, gpa: Allocator, parts: [][]u8) Allocator.Error!unique OwnedSlice(u8) {
+        if (self.path) |p| {
+            if (p.len > 0) {
+                const sub = try fs.path.@"join"(gpa, parts);
+                defer gpa.free(u8, move sub);
+                if (sub.len == 0) {
+                    const pair = [_][]u8{p};
+                    return fs.path.joinZ(gpa, &pair);
+                }
+                const pair = [_][]u8{ p, sub.asSlice() };
+                return fs.path.joinZ(gpa, &pair);
+            }
+        }
+        return fs.path.joinZ(gpa, parts);
+    }
+
+    pub fn eql(self: Directory, other: Directory) bool {
+        return mem.eql(u8, self.pathOrEmpty(), other.pathOrEmpty());
+    }
+
+    pub fn format(self: Directory, writer: &std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.path) |p| {
+            if (p.len > 0) {
+                try writer.writeAll(p);
+                try writer.writeAll(fs.path.sep_str);
+            }
+        }
+    }
+};
+
+pub const Path = struct {
+    root_dir: Directory,
+    sub_path: []u8 = "",
+
+    pub fn cwd() Path {
+        return .{ .root_dir = Directory.cwd(), .sub_path = "" };
+    }
+
+    pub fn initCwd(sub_path: []u8) Path {
+        return .{ .root_dir = Directory.cwd(), .sub_path = sub_path };
+    }
+
+    pub fn subPathOpt(self: Path) ?[]u8 {
+        return if (self.sub_path.len == 0) null else self.sub_path;
+    }
+
+    pub fn subPathOrDot(self: Path) []u8 {
+        return if (self.sub_path.len == 0) "." else self.sub_path;
+    }
+
+    pub fn basename(self: Path) []u8 {
+        return fs.path.basename(self.sub_path);
+    }
+
+    pub fn stem(self: Path) []u8 {
+        return fs.path.stem(self.sub_path);
+    }
+
+    pub fn dirname(self: Path) ?Path {
+        const sub = self.subPathOpt() orelse return null;
+        return .{
+            .root_dir = self.root_dir,
+            .sub_path = fs.path.dirname(sub) orelse "",
+        };
+    }
+
+    pub fn joinStringAlloc(self: Path, gpa: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+        if (fs.path.isAbsolute(self.sub_path)) {
+            return gpa.dupe(u8, self.sub_path);
+        }
+        if (self.root_dir.path) |p| {
+            if (p.len > 0) {
+                if (self.sub_path.len == 0) return gpa.dupe(u8, p);
+                const parts = [_][]u8{ p, self.sub_path };
+                return fs.path.@"join"(gpa, &parts);
+            }
+        }
+        if (self.sub_path.len > 0) return gpa.dupe(u8, self.sub_path);
+        return gpa.dupe(u8, ".");
+    }
+
+    pub fn joinStringZAlloc(self: Path, gpa: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+        if (fs.path.isAbsolute(self.sub_path)) {
+            const parts = [_][]u8{self.sub_path};
+            return fs.path.joinZ(gpa, &parts);
+        }
+        if (self.root_dir.path) |p| {
+            if (p.len > 0) {
+                if (self.sub_path.len == 0) {
+                    const parts = [_][]u8{p};
+                    return fs.path.joinZ(gpa, &parts);
+                }
+                const parts = [_][]u8{ p, self.sub_path };
+                return fs.path.joinZ(gpa, &parts);
+            }
+        }
+        if (self.sub_path.len > 0) {
+            const parts = [_][]u8{self.sub_path};
+            return fs.path.joinZ(gpa, &parts);
+        }
+        const dot = [_][]u8{"."};
+        return fs.path.joinZ(gpa, &dot);
+    }
+
+    pub fn joinSubPathAlloc(self: Path, gpa: Allocator, extra_sub_path: []u8) Allocator.Error!unique OwnedSlice(u8) {
+        if (extra_sub_path.len == 0) return self.joinStringAlloc(gpa);
+        if (self.sub_path.len == 0) {
+            const next: Path = .{ .root_dir = self.root_dir, .sub_path = extra_sub_path };
+            return next.joinStringAlloc(gpa);
+        }
+        const parts = [_][]u8{ self.sub_path, extra_sub_path };
+        return self.root_dir.@"join"(gpa, &parts);
+    }
+
+    pub fn eql(self: Path, other: Path) bool {
+        return self.root_dir.eql(other.root_dir) and mem.eql(u8, self.sub_path, other.sub_path);
+    }
+
+    pub fn format(self: Path, writer: &std.Io.Writer) std.Io.Writer.Error!void {
+        if (fs.path.isAbsolute(self.sub_path)) {
+            return writer.writeAll(self.sub_path);
+        }
+        if (self.root_dir.path) |p| {
+            if (p.len > 0) {
+                try writer.writeAll(p);
+                if (self.sub_path.len > 0) {
+                    try writer.writeAll(fs.path.sep_str);
+                    try writer.writeAll(self.sub_path);
+                }
+                return;
+            }
+        }
+        if (self.sub_path.len > 0) {
+            return writer.writeAll(self.sub_path);
+        }
+        return writer.writeByte('.');
+    }
+};
+
+/// Resolved compiler directory bundle (replacing `std.zig.Directories`).
+pub const Directories = struct {
+    cwd: []u8 = ".",
+    zig_lib: Directory = .{},
+    global_cache: Directory = .{},
+    local_cache: Directory = .{},
+    build_root: Directory = .{},
+
+    pub fn withoutLocalCache(self: Directories) Directories {
+        return .{
+            .cwd = self.cwd,
+            .zig_lib = self.zig_lib,
+            .global_cache = self.global_cache,
+            .local_cache = self.global_cache,
+            .build_root = self.build_root,
+        };
+    }
+};
+
+// ---- Manifest ---------------------------------------------------------------------------------------
+
+const manifest_header = "gig-manifest-v1\n";
+const max_dep_file_bytes: usize = 256 * 1024 * 1024;
+const max_manifest_bytes: usize = 16 * 1024 * 1024;
+
+pub const DepFile = struct {
+    path_start: u32,
+    path_len: u32,
+    size: u64,
+    digest: BinDigest,
+};
+
+pub const Manifest = struct {
+    gpa: Allocator,
+    cache_dir_path: unique ArrayList(u8),
+    key_hasher: unique Hasher,
+    locked_key: ?HexDigest,
+    path_bytes: unique ArrayList(u8),
+    deps: unique ArrayList(DepFile),
+
+    pub fn init(gpa: Allocator, cache_dir: Directory) Allocator.Error!unique Manifest {
+        var dir_buf = ArrayList(u8).init(gpa);
+        dir_buf = try dir_buf.appendSlice(cache_dir.pathOrDot());
+        return .{
+            .gpa = gpa,
+            .cache_dir_path = move dir_buf,
+            .key_hasher = Hasher.init(),
+            .locked_key = null,
+            .path_bytes = ArrayList(u8).init(gpa),
+            .deps = ArrayList(DepFile).init(gpa),
+        };
+    }
+
+    pub fn addBytes(self: unique Manifest, bytes: []u8) region(self) unique Manifest {
+        return .{
+            .gpa = self.gpa,
+            .cache_dir_path = move self.cache_dir_path,
+            .key_hasher = self.key_hasher.updateBytes(bytes),
+            .locked_key = self.locked_key,
+            .path_bytes = move self.path_bytes,
+            .deps = move self.deps,
+        };
+    }
+
+    pub fn addInt(self: unique Manifest, comptime T: type, value: T) unique Manifest {
+        return .{
+            .gpa = self.gpa,
+            .cache_dir_path = move self.cache_dir_path,
+            .key_hasher = self.key_hasher.updateInt(T, value),
+            .locked_key = self.locked_key,
+            .path_bytes = move self.path_bytes,
+            .deps = move self.deps,
+        };
+    }
+
+    pub fn addBool(self: unique Manifest, value: bool) unique Manifest {
+        return .{
+            .gpa = self.gpa,
+            .cache_dir_path = move self.cache_dir_path,
+            .key_hasher = self.key_hasher.updateBool(value),
+            .locked_key = self.locked_key,
+            .path_bytes = move self.path_bytes,
+            .deps = move self.deps,
+        };
+    }
+
+    pub fn depCount(self: &Manifest) usize {
+        return self.deps.len;
+    }
+
+    pub fn depPath(self: &Manifest, index: usize) []u8 {
+        const d = self.deps.get(index);
+        const start: usize = d.path_start;
+        const end: usize = start + d.path_len;
+        return self.path_bytes.items()[start..end];
+    }
+
+    pub fn manifestKey(self: &Manifest) HexDigest {
+        if (self.locked_key) |k| return k;
+        return self.key_hasher.peekHex();
+    }
+
+    pub fn manifestSubPath(key: HexDigest) [2 + hex_digest_len + 4]u8 {
+        return .{
+            'h',
+            fs.path.sep,
+            ..key,
+            '.',
+            't',
+            'x',
+            't',
+        };
+    }
+
+    /// Hashes `dep_path` on disk and records it in this manifest.
+    /// If called before `hit()`, the path name also contributes to the manifest lookup key;
+    /// if called after `hit()` (discovered transitive dependency on a miss), the lookup key
+    /// stays fixed so a future lookup with only initial inputs finds the written manifest.
+    pub fn addDepFile(self: unique Manifest, dep_path: Path) region(self) !unique Manifest {
+        const gpa = self.gpa;
+        const joined = try dep_path.joinStringAlloc(gpa);
+        defer gpa.free(u8, move joined);
+        return self.addDepFilePath(joined.asSlice());
+    }
+
+    pub fn addDepFilePath(self: unique Manifest, file_path: []u8) region(self) !unique Manifest {
+        if (mem.findScalar(u8, file_path, '\n') != null or mem.findScalar(u8, file_path, 0) != null) {
+            return error.BadPathName;
+        }
+        const size, const digest = try statAndHashFile(self.gpa, file_path);
+
+        // If already recorded, refresh its size and digest in place.
+        if (findDepIndex(&self, file_path)) |idx| {
+            const existing = self.deps.get(idx);
+            const updated: DepFile = .{
+                .path_start = existing.path_start,
+                .path_len = existing.path_len,
+                .size = size,
+                .digest = digest,
+            };
+            return .{
+                .gpa = self.gpa,
+                .cache_dir_path = move self.cache_dir_path,
+                .key_hasher = move self.key_hasher,
+                .locked_key = self.locked_key,
+                .path_bytes = move self.path_bytes,
+                .deps = self.deps.set(idx, updated),
+            };
+        }
+
+        const gpa = self.gpa;
+        const dir_buf = move self.cache_dir_path;
+        var kh = move self.key_hasher;
+        const lk = self.locked_key;
+        var pb = move self.path_bytes;
+        var dl = move self.deps;
+
+        if (lk == null) {
+            kh = kh.updateBytes(file_path);
+        }
+
+        const start: u32 = @intCast(pb.len);
+        const plen: u32 = @intCast(file_path.len);
+        pb = try pb.appendSlice(file_path);
+        dl = try dl.append(.{
+            .path_start = start,
+            .path_len = plen,
+            .size = size,
+            .digest = digest,
+        });
+
+        return .{
+            .gpa = gpa,
+            .cache_dir_path = move dir_buf,
+            .key_hasher = move kh,
+            .locked_key = lk,
+            .path_bytes = move pb,
+            .deps = move dl,
+        };
+    }
+
+    /// Checks `<cache_dir>/h/<key_hex>.txt` and verifies all recorded file dependencies
+    /// against the current filesystem. On a hit, populates `self.deps` with the verified
+    /// dependency digests so `final()` yields the cached artifact digest.
+    pub fn hit(self: unique Manifest) !(unique Manifest, bool) {
+        const gpa = self.gpa;
+        const key = self.manifestKey();
+        const man = with(move self, .{ .locked_key = key });
+
+        const sub = manifestSubPath(key);
+        const full_path = blk: {
+            const cache_root: Directory = .{ .path = man.cache_dir_path.items() };
+            break :blk try (Path{ .root_dir = cache_root, .sub_path = &sub }).joinStringAlloc(gpa);
+        };
+        defer gpa.free(u8, move full_path);
+
+        const raw_manifest = fs.cwd().readFileAlloc(gpa, full_path.asSlice(), max_manifest_bytes) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ move man, false },
+        };
+        defer gpa.free(u8, move raw_manifest);
+
+        const content = raw_manifest.asSlice();
+        if (!mem.startsWith(u8, content, manifest_header)) {
+            return .{ move man, false };
+        }
+
+        var loaded_pb = ArrayList(u8).init(gpa);
+        var loaded_deps = ArrayList(DepFile).init(gpa);
+
+        var cursor: usize = manifest_header.len;
+        while (cursor < content.len) {
+            const nl_rel = mem.findScalar(u8, content[cursor..], '\n') orelse return .{ move man, false };
+            const line = content[cursor .. cursor + nl_rel];
+            cursor += nl_rel + 1;
+            if (line.len == 0) continue;
+
+            const parsed = parseManifestLine(line) orelse return .{ move man, false };
+            const actual_size, const actual_digest = statAndHashFile(gpa, parsed.path) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ move man, false },
+            };
+            if (actual_size != parsed.size or !digestEql(actual_digest, parsed.digest)) {
+                return .{ move man, false };
+            }
+
+            const start: u32 = @intCast(loaded_pb.len);
+            const plen: u32 = @intCast(parsed.path.len);
+            loaded_pb = try loaded_pb.appendSlice(parsed.path);
+            loaded_deps = try loaded_deps.append(.{
+                .path_start = start,
+                .path_len = plen,
+                .size = actual_size,
+                .digest = actual_digest,
+            });
+        }
+
+        // Verify every pre-registered dependency on `man` is accounted for in the manifest.
+        for (0..man.depCount()) |i| {
+            const pre_path = man.depPath(i);
+            const pre_dep = man.deps.get(i);
+            if (!containsMatchingDep(&loaded_pb, &loaded_deps, pre_path, pre_dep.digest)) {
+                return .{ move man, false };
+            }
+        }
+
+        return .{
+            .{
+                .gpa = man.gpa,
+                .cache_dir_path = move man.cache_dir_path,
+                .key_hasher = move man.key_hasher,
+                .locked_key = man.locked_key,
+                .path_bytes = move loaded_pb,
+                .deps = move loaded_deps,
+            },
+            true,
+        };
+    }
+
+    /// Persists the manifest to `<cache_dir>/h/<key_hex>.txt` atomically via a temporary file rename.
+    pub fn writeManifest(self: &Manifest) !void {
+        const gpa = self.gpa;
+        const cache_root: Directory = .{ .path = self.cache_dir_path.items() };
+        const h_parts = [_][]u8{"h"};
+        const h_dir_path = try cache_root.@"join"(gpa, &h_parts);
+        defer gpa.free(u8, move h_dir_path);
+
+        try fs.cwd().makePath(h_dir_path.asSlice());
+        const h_dir = try fs.cwd().openDir(h_dir_path.asSlice(), .{});
+        defer h_dir.close();
+
+        const serialized = try std.Io.Writer.Allocating.init(gpa);
+        {
+            const w = serialized.writer();
+            try w.writeAll(manifest_header);
+            for (0..self.depCount()) |i| {
+                const dep = self.deps.get(i);
+                const hex = binToHex(dep.digest);
+                const p = self.depPath(i);
+                try w.print("{s} {d} {s}\n", .{ &hex, dep.size, p });
+            }
+        }
+        const out_bytes = try serialized.toOwnedSlice();
+        defer gpa.free(u8, move out_bytes);
+
+        const key = self.manifestKey();
+        const final_name = try std.fmt.allocPrint(gpa, "{s}.txt", .{&key});
+        defer gpa.free(u8, move final_name);
+
+        const pid: u64 = @intCast(std.posix.getpid());
+        const ns: u64 = @truncate(@as(u128, @bitCast(std.time.nanoTimestamp())));
+        const tmp_name = try std.fmt.allocPrint(gpa, ".{s}.tmp-{d}-{d}", .{ &key, pid, ns });
+        defer gpa.free(u8, move tmp_name);
+
+        try h_dir.writeFile(tmp_name.asSlice(), out_bytes.asSlice());
+        h_dir.rename(tmp_name.asSlice(), final_name.asSlice()) catch |err| {
+            h_dir.deleteFile(tmp_name.asSlice()) catch {};
+            return err;
+        };
+    }
+
+    /// Computes the combined 16-byte artifact digest without consuming `self`.
+    pub fn peekBin(self: &Manifest) BinDigest {
+        var h = Hasher.init();
+        const key_bin = if (self.locked_key) |lk| hexToBin(&lk).? else self.key_hasher.peekBin();
+        h = h.update(&key_bin);
+        h = h.updateInt(u64, @intCast(self.deps.len));
+        for (0..self.depCount()) |i| {
+            const dep = self.deps.get(i);
+            h = h.updateBytes(self.depPath(i));
+            h = h.update(&dep.digest);
+        }
+        return h.finalResult();
+    }
+
+    pub fn peekHex(self: &Manifest) HexDigest {
+        return binToHex(self.peekBin());
+    }
+
+    /// Consumes `self` and returns the 16-byte artifact digest.
+    pub fn finalBin(self: unique Manifest) BinDigest {
+        return self.peekBin();
+    }
+
+    /// Consumes `self` and returns the 32-character hex artifact digest.
+    pub fn final(self: unique Manifest) HexDigest {
+        return binToHex(self.peekBin());
+    }
+};
+
+const ParsedLine = struct {
+    digest: BinDigest,
+    size: u64,
+    path: []u8,
+};
+
+fn parseManifestLine(line: []u8) ?ParsedLine {
+    // Format: `<32-hex> <decimal-size> <path>`
+    if (line.len < hex_digest_len + 4) return null;
+    if (line[hex_digest_len] != ' ') return null;
+    const digest = hexToBin(line[0..hex_digest_len]) orelse return null;
+
+    const rest = line[hex_digest_len + 1 ..];
+    const space_idx = mem.findScalar(u8, rest, ' ') orelse return null;
+    if (space_idx == 0) return null;
+    const size_str = rest[0..space_idx];
+    const size = std.fmt.parseInt(u64, size_str, 10) catch return null;
+    const file_path = rest[space_idx + 1 ..];
+    if (file_path.len == 0) return null;
+
+    return .{
+        .digest = digest,
+        .size = size,
+        .path = file_path,
+    };
+}
+
+fn findDepIndex(man: &Manifest, target_path: []u8) ?usize {
+    for (0..man.depCount()) |i| {
+        if (mem.eql(u8, man.depPath(i), target_path)) return i;
+    }
+    return null;
+}
+
+fn containsMatchingDep(
+    pb: &ArrayList(u8),
+    deps: &ArrayList(DepFile),
+    target_path: []u8,
+    expected_digest: BinDigest,
+) bool {
+    const all_bytes = pb.items();
+    for (0..deps.len) |i| {
+        const d = deps.get(i);
+        const p = all_bytes[d.path_start .. d.path_start + d.path_len];
+        if (mem.eql(u8, p, target_path)) {
+            return digestEql(d.digest, expected_digest);
+        }
+    }
+    return false;
+}
+
+fn statAndHashFile(gpa: Allocator, file_path: []u8) !(u64, BinDigest) {
+    const file = try fs.cwd().openFile(file_path, .{});
+    defer file.close();
+    const st = try file.stat();
+    const contents = try file.readToEndAlloc(gpa, max_dep_file_bytes);
+    defer gpa.free(u8, move contents);
+    return .{ st.size, Hasher.hashBytes(contents.asSlice()) };
+}
+
+// ---- Unit Tests -------------------------------------------------------------------------------------
+
+const testing = std.testing;
+const tmp = std.os.tmp;
+
+const TestTmpDir = struct {
+    raw_name: unique OwnedSlice(u8),
+
+    fn create(tag: []u8) !unique TestTmpDir {
+        const name = try tmp.uniqueName(testing.allocator, tag);
+        try fs.cwd().makeDir(name.asSlice()[0 .. name.len - 1]);
+        return .{ .raw_name = move name };
+    }
+
+    fn path(self: &TestTmpDir) []u8 {
+        const s = self.raw_name.asSlice();
+        return s[0 .. s.len - 1];
+    }
+
+    fn directory(self: &TestTmpDir) Directory {
+        return Directory.init(self.path());
+    }
+
+    fn cleanup(self: unique TestTmpDir) void {
+        fs.cwd().deleteTree(testing.allocator, self.raw_name.asSlice()[0 .. self.raw_name.len - 1]) catch {};
+        testing.allocator.free(u8, move self.raw_name);
+    }
+};
+
+test "binToHex and hexToBin round-trip and validation" {
+    testing.refAllDecls(@This());
+
+    const sample: BinDigest = .{
+        0x00, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde,
+        0xf0, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
+    };
+    const hex = binToHex(sample);
+    try testing.expectEqualStrings("00123456789abcdef0fedcba98765432", &hex);
+
+    const decoded = hexToBin(&hex).?;
+    try testing.expect(digestEql(sample, decoded));
+
+    const upper = hexToBin("00123456789ABCDEF0FEDCBA98765432").?;
+    try testing.expect(digestEql(sample, upper));
+
+    try testing.expect(hexToBin("") == null);
+    try testing.expect(hexToBin("001234") == null);
+    try testing.expect(hexToBin("00123456789abcdef0fedcba9876543200") == null);
+    try testing.expect(hexToBin("00123456789abcdef0fedcba9876543g") == null);
+    try testing.expect(hexToBin("00123456789abcdef0fedcba987654-2") == null);
+}
+
+test "Hasher streaming, framing, and Blake3 reference vector" {
+    // Empty Blake3 first 16 bytes: af1349b9f5f9a1a6a0404dea36dcc949
+    const empty_hex = Hasher.init().final();
+    try testing.expectEqualStrings("af1349b9f5f9a1a6a0404dea36dcc949", &empty_hex);
+
+    const streamed = Hasher.init().update("hel").update("lo ").update("world").final();
+    const oneshot = Hasher.hashBytesHex("hello world");
+    try testing.expectEqualStrings(&oneshot, &streamed);
+
+    // Length-prefixed `updateBytes` prevents boundary ambiguity.
+    const d1 = Hasher.init().updateBytes("ab").updateBytes("c").finalResult();
+    const d2 = Hasher.init().updateBytes("a").updateBytes("bc").finalResult();
+    try testing.expect(!digestEql(d1, d2));
+
+    // Scalars & `peek` vs `final`.
+    const h = Hasher.init()
+        .updateBool(true)
+        .updateInt(u32, 0x01020304)
+        .updateInt(i64, -42);
+    const peeked = h.peekHex();
+    const finalized = h.final();
+    try testing.expectEqualStrings(&peeked, &finalized);
+
+    // Works directly with `std.hash.autoHash`.
+    const auto_d = std.hash.autoHash(Hasher.init(), @as(u32, 0x01020304)).finalResult();
+    const manual_d = Hasher.init().updateInt(u32, 0x01020304).finalResult();
+    try testing.expect(digestEql(auto_d, manual_d));
+}
+
+test "Directory, Path, and Directories operations" {
+    const gpa = testing.allocator;
+
+    const cwd_dir = Directory.cwd();
+    try testing.expect(cwd_dir.path == null);
+    try testing.expectEqualStrings(".", cwd_dir.pathOrDot());
+
+    const rel_parts = [_][]u8{ "src", "support", "Cache.gig" };
+    const rel_joined = try cwd_dir.@"join"(gpa, &rel_parts);
+    try testing.expectEqualStrings("src/support/Cache.gig", rel_joined.asSlice());
+    gpa.free(u8, move rel_joined);
+
+    const root = Directory.init("/var/cache/gig");
+    const sub_parts = [_][]u8{ "h", "abcd.txt" };
+    const root_joined = try root.@"join"(gpa, &sub_parts);
+    try testing.expectEqualStrings("/var/cache/gig/h/abcd.txt", root_joined.asSlice());
+    gpa.free(u8, move root_joined);
+
+    const z_joined = try root.joinZ(gpa, &sub_parts);
+    try testing.expectEqualStrings("/var/cache/gig/h/abcd.txt\x00", z_joined.asSlice());
+    gpa.free(u8, move z_joined);
+
+    const p: Path = .{ .root_dir = root, .sub_path = "o/deadbeef/app" };
+    try testing.expectEqualStrings("app", p.basename());
+    try testing.expectEqualStrings("app", p.stem());
+    try testing.expectEqualStrings("o/deadbeef", p.dirname().?.sub_path);
+
+    const p_str = try p.joinStringAlloc(gpa);
+    try testing.expectEqualStrings("/var/cache/gig/o/deadbeef/app", p_str.asSlice());
+    gpa.free(u8, move p_str);
+
+    const p_fmt = try std.fmt.allocPrint(gpa, "{f}", .{p});
+    try testing.expectEqualStrings("/var/cache/gig/o/deadbeef/app", p_fmt.asSlice());
+    gpa.free(u8, move p_fmt);
+
+    const dot_fmt = try std.fmt.allocPrint(gpa, "{f}", .{Path.cwd()});
+    try testing.expectEqualStrings(".", dot_fmt.asSlice());
+    gpa.free(u8, move dot_fmt);
+
+    const dirs: Directories = .{
+        .cwd = "/work",
+        .zig_lib = Directory.init("/work/lib"),
+        .global_cache = Directory.init("/home/user/.cache/gig"),
+        .local_cache = Directory.init("/work/.gig-cache"),
+    };
+    const global_only = dirs.withoutLocalCache();
+    try testing.expect(global_only.local_cache.eql(dirs.global_cache));
+}
+
+test "Manifest miss, writeManifest, hit, and invalidation in /tmp" {
+    const gpa = testing.allocator;
+    const sandbox = try TestTmpDir.create("cache-man");
+    defer sandbox.cleanup();
+
+    const root_dir = sandbox.directory();
+    const cache_parts = [_][]u8{"cache"};
+    const cache_path = try root_dir.@"join"(gpa, &cache_parts);
+    defer gpa.free(u8, move cache_path);
+    const cache_dir = Directory.init(cache_path.asSlice());
+
+    const src_parts = [_][]u8{"hello.gig"};
+    const src_path_buf = try root_dir.@"join"(gpa, &src_parts);
+    defer gpa.free(u8, move src_path_buf);
+
+    try fs.cwd().writeFile(src_path_buf.asSlice(), "pub const x: u32 = 1;\n");
+    const dep_path: Path = .{ .root_dir = root_dir, .sub_path = "hello.gig" };
+
+    // 1. Cold check -> miss; write manifest -> `<cache_dir>/h/<key>.txt` exists on disk.
+    var man1 = try Manifest.init(gpa, cache_dir);
+    man1 = man1.addBytes("gig-0.2").addInt(u32, 1);
+    man1 = try man1.addDepFile(dep_path);
+    man1, const hit1 = try man1.hit();
+    try testing.expect(!hit1);
+
+    const key1 = man1.manifestKey();
+    try man1.writeManifest();
+    const digest1 = man1.final();
+
+    const sub_rel = Manifest.manifestSubPath(key1);
+    const manifest_disk_path = try (Path{ .root_dir = cache_dir, .sub_path = &sub_rel }).joinStringAlloc(gpa);
+    defer gpa.free(u8, move manifest_disk_path);
+    try fs.cwd().access(manifest_disk_path.asSlice(), .{});
+
+    // 2. Warm check with unchanged inputs -> hit with identical final digest.
+    var man2 = try Manifest.init(gpa, cache_dir);
+    man2 = man2.addBytes("gig-0.2").addInt(u32, 1);
+    man2 = try man2.addDepFile(dep_path);
+    man2, const hit2 = try man2.hit();
+    try testing.expect(hit2);
+    const digest2 = man2.final();
+    try testing.expectEqualStrings(&digest1, &digest2);
+
+    // 3. Same-length content change ("1" -> "2") immediately invalidates without sleeping!
+    try fs.cwd().writeFile(src_path_buf.asSlice(), "pub const x: u32 = 2;\n");
+
+    var man3 = try Manifest.init(gpa, cache_dir);
+    man3 = man3.addBytes("gig-0.2").addInt(u32, 1);
+    man3 = try man3.addDepFile(dep_path);
+    man3, const hit3 = try man3.hit();
+    try testing.expect(!hit3);
+    try man3.writeManifest();
+    const digest3 = man3.final();
+    try testing.expect(!mem.eql(u8, &digest1, &digest3));
+
+    // 4. Deleting the tracked file causes a clean cache miss.
+    try fs.cwd().deleteFile(src_path_buf.asSlice());
+    var man4 = try Manifest.init(gpa, cache_dir);
+    man4 = man4.addBytes("gig-0.2").addInt(u32, 1);
+    man4, const hit4 = try man4.hit();
+    try testing.expect(!hit4);
+    _ = man4.final();
+}
+
+test "Manifest transitive discovered dependencies after miss" {
+    const gpa = testing.allocator;
+    const sandbox = try TestTmpDir.create("cache-trans");
+    defer sandbox.cleanup();
+
+    const root_dir = sandbox.directory();
+    const cache_parts = [_][]u8{"cache"};
+    const cache_path = try root_dir.@"join"(gpa, &cache_parts);
+    defer gpa.free(u8, move cache_path);
+    const cache_dir = Directory.init(cache_path.asSlice());
+
+    const a_path = try (Path{ .root_dir = root_dir, .sub_path = "main.gig" }).joinStringAlloc(gpa);
+    defer gpa.free(u8, move a_path);
+    const b_path = try (Path{ .root_dir = root_dir, .sub_path = "util with space.gig" }).joinStringAlloc(gpa);
+    defer gpa.free(u8, move b_path);
+
+    try fs.cwd().writeFile(a_path.asSlice(), "const util = @import(\"util with space.gig\");\n");
+    try fs.cwd().writeFile(b_path.asSlice(), "pub const answer = 42;\n");
+
+    // Cold build: only `main.gig` key is hashed before `hit()`; both files are added after miss.
+    var cold = try Manifest.init(gpa, cache_dir);
+    cold = cold.addBytes("build-exe:main.gig");
+    cold, const cold_hit = try cold.hit();
+    try testing.expect(!cold_hit);
+    cold = try cold.addDepFile(.{ .root_dir = root_dir, .sub_path = "main.gig" });
+    cold = try cold.addDepFile(.{ .root_dir = root_dir, .sub_path = "util with space.gig" });
+    try cold.writeManifest();
+    const cold_digest = cold.final();
+
+    // Warm build: only `addBytes("build-exe:main.gig")` before `hit()` reloads both deps and hits!
+    var warm = try Manifest.init(gpa, cache_dir);
+    warm = warm.addBytes("build-exe:main.gig");
+    warm, const warm_hit = try warm.hit();
+    try testing.expect(warm_hit);
+    try testing.expectEqual(@as(usize, 2), warm.depCount());
+    const warm_digest = warm.final();
+    try testing.expectEqualStrings(&cold_digest, &warm_digest);
+
+    // Modifying the transitive import invalidates the manifest!
+    try fs.cwd().writeFile(b_path.asSlice(), "pub const answer = 99;\n");
+    var after_edit = try Manifest.init(gpa, cache_dir);
+    after_edit = after_edit.addBytes("build-exe:main.gig");
+    after_edit, const edit_hit = try after_edit.hit();
+    try testing.expect(!edit_hit);
+    _ = after_edit.final();
+}
+
+test "Manifest zero-file inputs and corrupt manifest fallback" {
+    const gpa = testing.allocator;
+    const sandbox = try TestTmpDir.create("cache-edge");
+    defer sandbox.cleanup();
+
+    const cache_dir = sandbox.directory();
+
+    var m1 = try Manifest.init(gpa, cache_dir);
+    m1 = m1.addBytes("builtin-opts").addBool(true).addInt(u64, 99);
+    m1, const h1 = try m1.hit();
+    try testing.expect(!h1);
+    const key = m1.manifestKey();
+    try m1.writeManifest();
+    const d1 = m1.final();
+
+    var m2 = try Manifest.init(gpa, cache_dir);
+    m2 = m2.addBytes("builtin-opts").addBool(true).addInt(u64, 99);
+    m2, const h2 = try m2.hit();
+    try testing.expect(h2);
+    const d2 = m2.final();
+    try testing.expectEqualStrings(&d1, &d2);
+
+    // Corrupting `<cache_dir>/h/<key>.txt` degrades cleanly to a miss.
+    const sub_rel = Manifest.manifestSubPath(key);
+    const manifest_path = try (Path{ .root_dir = cache_dir, .sub_path = &sub_rel }).joinStringAlloc(gpa);
+    defer gpa.free(u8, move manifest_path);
+    try fs.cwd().writeFile(manifest_path.asSlice(), "corrupt-header\nbad line\n");
+
+    var m3 = try Manifest.init(gpa, cache_dir);
+    m3 = m3.addBytes("builtin-opts").addBool(true).addInt(u64, 99);
+    m3, const h3 = try m3.hit();
+    try testing.expect(!h3);
+    _ = m3.final();
+}

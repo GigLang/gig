@@ -1,0 +1,264 @@
+//! ZON-formatted `gig env` printer (`print_env`).
+//!
+//! Pure-Gig port of `src/print_env.zig`, writing compiler paths, version, host
+//! target triple, and environment variables directly to `&std.Io.Writer` without
+//! depending on `std.zon` or global state.
+
+const builtin = @import("builtin");
+const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const Writer = std.Io.Writer;
+const Target = std.Target;
+
+const Cache = @import("support/Cache.gig");
+const target_util = @import("target.gig");
+
+pub const default_version: []u8 = if (@hasDecl(builtin, "gig_version_string"))
+    builtin.gig_version_string
+else
+    builtin.zig_version_string;
+
+pub const EnvVar = enum {
+    GIG_GLOBAL_CACHE_DIR,
+    GIG_LOCAL_CACHE_DIR,
+    GIG_LIB_DIR,
+    ZIG_GLOBAL_CACHE_DIR,
+    ZIG_LOCAL_CACHE_DIR,
+    ZIG_LOCAL_PKG_DIR,
+    ZIG_LIB_DIR,
+    ZIG_LIBC,
+    ZIG_BUILD_ERROR_STYLE,
+    ZIG_BUILD_MULTILINE_ERRORS,
+    ZIG_BUILD_SUMMARY,
+    ZIG_VERBOSE_LINK,
+    ZIG_VERBOSE_CC,
+    ZIG_VERBOSE_CMD,
+    ZIG_DEBUG_CMD,
+    ZIG_IS_DETECTING_LIBC_PATHS,
+    ZIG_IS_AVOIDING_CALLING_ITSELF,
+    NIX_CFLAGS_COMPILE,
+    NIX_CFLAGS_LINK,
+    NIX_LDFLAGS,
+    C_INCLUDE_PATH,
+    CPLUS_INCLUDE_PATH,
+    LIBRARY_PATH,
+    CC,
+    PKG_CONFIG,
+    NO_COLOR,
+    CLICOLOR_FORCE,
+    XDG_CACHE_HOME,
+    LOCALAPPDATA,
+    HOME,
+    PROGRAMDATA,
+    HOMEBREW_PREFIX,
+
+    pub fn getFromProcess(self: EnvVar) ?[]u8 {
+        return std.process.getenv(@tagName(self));
+    }
+};
+
+pub const EnvOverride = struct {
+    name: []u8,
+    value: ?[]u8,
+};
+
+pub const Options = struct {
+    version: []u8 = default_version,
+    /// When non-null, environment lookups read strictly from this table instead of `std.process.getenv`.
+    env_overrides: ?[]EnvOverride = null,
+};
+
+pub const Error = Allocator.Error || Writer.Error;
+
+pub fn cmdEnv(
+    gpa: Allocator,
+    out: &Writer,
+    host: &Target,
+    dirs: &Cache.Directories,
+    self_exe_path: []u8,
+) Error!void {
+    return cmdEnvWithOptions(gpa, out, host, dirs, self_exe_path, .{});
+}
+
+pub fn cmdEnvWithOptions(
+    gpa: Allocator,
+    out: &Writer,
+    host: &Target,
+    dirs: &Cache.Directories,
+    self_exe_path: []u8,
+    options: Options,
+) Error!void {
+    const lib_dir = dirs.zig_lib.path orelse "";
+    const std_parts = [_][]u8{"std"};
+    const std_dir = try dirs.zig_lib.@"join"(gpa, &std_parts);
+    defer gpa.free(u8, move std_dir);
+
+    const global_cache_dir = dirs.global_cache.path orelse "";
+    const triple = try target_util.zigTriple(host, gpa);
+    defer gpa.free(u8, move triple);
+
+    try out.writeAll(".{\n");
+    try writeStringField(out, 1, "gig_exe", self_exe_path);
+    try writeStringField(out, 1, "zig_exe", self_exe_path);
+    try writeStringField(out, 1, "lib_dir", lib_dir);
+    try writeStringField(out, 1, "std_dir", std_dir.asSlice());
+    try writeStringField(out, 1, "global_cache_dir", global_cache_dir);
+    try writeStringField(out, 1, "version", options.version);
+    try writeStringField(out, 1, "target", triple.asSlice());
+
+    try out.writeAll("    .env = .{\n");
+    inline for (@typeInfo(EnvVar).@"enum".field_names) |field_name| {
+        const val = lookupEnv(@field(EnvVar, field_name), options.env_overrides);
+        try writeOptionalStringField(out, 2, field_name, val);
+    }
+    try out.writeAll("    },\n");
+    try out.writeAll("}\n");
+}
+
+fn lookupEnv(ev: EnvVar, overrides: ?[]EnvOverride) ?[]u8 {
+    if (overrides) |table| {
+        const key = @tagName(ev);
+        for (table) |entry| {
+            if (mem.eql(u8, entry.name, key)) return entry.value;
+        }
+        return null;
+    }
+    return ev.getFromProcess();
+}
+
+pub fn writeZonString(out: &Writer, bytes: []u8) Writer.Error!void {
+    try out.writeByte('"');
+    for (bytes) |c| {
+        switch (c) {
+            '"' => try out.writeAll("\\\""),
+            '\\' => try out.writeAll("\\\\"),
+            '\n' => try out.writeAll("\\n"),
+            '\r' => try out.writeAll("\\r"),
+            '\t' => try out.writeAll("\\t"),
+            ' '...'!', '#'...'[', ']'...'~' => try out.writeByte(c),
+            else => try out.print("\\x{x:0>2}", .{c}),
+        }
+    }
+    try out.writeByte('"');
+}
+
+fn writeStringField(out: &Writer, indent_level: usize, name: []u8, value: []u8) Writer.Error!void {
+    try out.splatByteAll(' ', indent_level * 4);
+    try out.writeByte('.');
+    try out.writeAll(name);
+    try out.writeAll(" = ");
+    try writeZonString(out, value);
+    try out.writeAll(",\n");
+}
+
+fn writeOptionalStringField(out: &Writer, indent_level: usize, name: []u8, maybe_val: ?[]u8) Writer.Error!void {
+    try out.splatByteAll(' ', indent_level * 4);
+    try out.writeByte('.');
+    try out.writeAll(name);
+    try out.writeAll(" = ");
+    if (maybe_val) |val| {
+        try writeZonString(out, val);
+    } else {
+        try out.writeAll("null");
+    }
+    try out.writeAll(",\n");
+}
+
+// ---- Unit Tests -------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+test "writeZonString escapes quotes, slashes, whitespace, and control bytes" {
+    testing.refAllDecls(@This());
+
+    const aw = try Writer.Allocating.init(testing.allocator);
+    {
+        const w = aw.writer();
+        try writeZonString(&w, "a\"b\\c\nd\te\x00\xff");
+    }
+    const rendered = try aw.toOwnedSlice();
+    defer testing.allocator.free(u8, move rendered);
+    try testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\\te\\x00\\xff\"", rendered.asSlice());
+}
+
+test "cmdEnvWithOptions renders deterministic ZON output" {
+    const gpa = testing.allocator;
+
+    const host: Target = .{
+        .cpu = .{ .arch = .x86_64, .model_name = "x86_64" },
+        .os = .{
+            .tag = .linux,
+            .version_range = .{
+                .linux = .{
+                    .range = .{
+                        .min = .{ .major = 6, .minor = 8, .patch = 0 },
+                        .max = .{ .major = 6, .minor = 8, .patch = 0 },
+                    },
+                    .glibc = .{ .major = 2, .minor = 39, .patch = 0 },
+                    .android = 0,
+                },
+            },
+        },
+        .abi = .gnu,
+        .ofmt = .elf,
+    };
+
+    const dirs: Cache.Directories = .{
+        .cwd = "/workspace",
+        .zig_lib = Cache.Directory.init("/opt/gig/lib"),
+        .global_cache = Cache.Directory.init("/home/dev/.cache/gig"),
+        .local_cache = Cache.Directory.init("/workspace/.gig-cache"),
+    };
+
+    const overrides = [_]EnvOverride{
+        .{ .name = "GIG_LIB_DIR", .value = "/opt/gig/lib" },
+        .{ .name = "NO_COLOR", .value = "1" },
+        .{ .name = "HOME", .value = "/home/dev" },
+    };
+
+    const aw = try Writer.Allocating.init(gpa);
+    {
+        const w = aw.writer();
+        try cmdEnvWithOptions(gpa, &w, &host, &dirs, "/opt/gig/bin/gig", .{
+            .version = "0.2.0-dev",
+            .env_overrides = &overrides,
+        });
+    }
+    const text_buf = try aw.toOwnedSlice();
+    defer gpa.free(u8, move text_buf);
+    const text = text_buf.asSlice();
+
+    try testing.expect(mem.startsWith(u8, text, ".{\n"));
+    try testing.expect(mem.endsWith(u8, text, "}\n"));
+    try testing.expect(mem.find(u8, text, "    .gig_exe = \"/opt/gig/bin/gig\",\n") != null);
+    try testing.expect(mem.find(u8, text, "    .zig_exe = \"/opt/gig/bin/gig\",\n") != null);
+    try testing.expect(mem.find(u8, text, "    .lib_dir = \"/opt/gig/lib\",\n") != null);
+    try testing.expect(mem.find(u8, text, "    .std_dir = \"/opt/gig/lib/std\",\n") != null);
+    try testing.expect(mem.find(u8, text, "    .global_cache_dir = \"/home/dev/.cache/gig\",\n") != null);
+    try testing.expect(mem.find(u8, text, "    .version = \"0.2.0-dev\",\n") != null);
+    try testing.expect(mem.find(u8, text, "    .target = \"x86_64-linux.6.8...6.8-gnu.2.39\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        .GIG_LIB_DIR = \"/opt/gig/lib\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        .NO_COLOR = \"1\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        .HOME = \"/home/dev\",\n") != null);
+    try testing.expect(mem.find(u8, text, "        .ZIG_LIBC = null,\n") != null);
+}
+
+test "cmdEnv handles cwd-relative empty directory paths and failing writer" {
+    const gpa = testing.allocator;
+    const dirs: Cache.Directories = .{};
+
+    const aw = try Writer.Allocating.init(gpa);
+    {
+        const w = aw.writer();
+        try cmdEnv(gpa, &w, &builtin.target, &dirs, "gig");
+    }
+    const out = try aw.toOwnedSlice();
+    defer gpa.free(u8, move out);
+    try testing.expect(mem.find(u8, out.asSlice(), "    .lib_dir = \"\",\n") != null);
+    try testing.expect(mem.find(u8, out.asSlice(), "    .std_dir = \"std\",\n") != null);
+
+    const tiny = Writer.Fixed(4).init();
+    const fail_w = tiny.writer();
+    try testing.expectError(error.WriteFailed, cmdEnv(gpa, &fail_w, &builtin.target, &dirs, "gig"));
+}

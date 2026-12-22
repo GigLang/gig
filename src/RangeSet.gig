@@ -1,0 +1,496 @@
+//! Disjoint integer interval set for `switch` duplicate-prong detection and
+//! exhaustiveness checking (`src/RangeSet.gig`).
+//!
+//! Pure-Gig port of `src/RangeSet.zig`, decoupled from `Zcu`/`InternPool` by
+//! representing interval endpoints directly as `support.big_int` arbitrary-precision
+//! integers with `src: u32` AST node/item indices.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const Allocator = std.mem.Allocator;
+const support = @import("support.gig");
+const big_int = support.big_int;
+
+pub const RangeSet = @This();
+
+pub const Bound = big_int.Owned;
+pub const ConstBound = big_int.Const;
+
+pub const Range = struct {
+    first: unique big_int.Owned,
+    last: unique big_int.Owned,
+    src: u32,
+};
+
+alloc: Allocator,
+ranges: unique std.ArrayList(Range),
+/// Indices into `ranges` maintained in ascending disjoint order by `add`.
+sorted_indices: unique std.ArrayList(usize),
+
+pub fn init(gpa: Allocator) unique RangeSet {
+    return .{
+        .alloc = gpa,
+        .ranges = std.ArrayList(Range).init(gpa),
+        .sorted_indices = std.ArrayList(usize).init(gpa),
+    };
+}
+
+pub fn initCapacity(gpa: Allocator, cap: usize) Allocator.Error!unique RangeSet {
+    return .{
+        .alloc = gpa,
+        .ranges = try std.ArrayList(Range).initCapacity(gpa, cap),
+        .sorted_indices = try std.ArrayList(usize).initCapacity(gpa, cap),
+    };
+}
+
+pub fn ensureUnusedCapacity(rs: unique RangeSet, additional_count: usize) Allocator.Error!unique RangeSet {
+    const gpa = rs.alloc;
+    var list = move rs.ranges;
+    var order_list = move rs.sorted_indices;
+    list = try list.ensureUnusedCapacity(additional_count);
+    order_list = try order_list.ensureUnusedCapacity(additional_count);
+    return .{
+        .alloc = gpa,
+        .ranges = move list,
+        .sorted_indices = move order_list,
+    };
+}
+
+pub fn clearRetainingCapacity(rs: unique RangeSet) unique RangeSet {
+    const gpa = rs.alloc;
+    var list = move rs.ranges;
+    var order_list = move rs.sorted_indices;
+    list = list.clearRetainingCapacity();
+    order_list = order_list.clearRetainingCapacity();
+    return .{
+        .alloc = gpa,
+        .ranges = move list,
+        .sorted_indices = move order_list,
+    };
+}
+
+pub fn count(rs: &RangeSet) usize {
+    return rs.ranges.len;
+}
+
+pub fn items(rs: &RangeSet) []Range {
+    return rs.ranges.items();
+}
+
+pub fn sortedIndices(rs: &RangeSet) []usize {
+    return rs.sorted_indices.items();
+}
+
+const Lookup = union(enum) {
+    conflict: u32,
+    insert_at: usize,
+};
+
+/// Inserts inclusive interval `[first, last]` tagged with `src` if it does not
+/// overlap any existing interval in `rs`.
+///
+/// Returns `(rs, conflicting_src)` without modifying `rs` when `[first, last]`
+/// intersects an existing interval, or `(rs, null)` upon successful insertion.
+pub fn add(
+    rs: unique RangeSet,
+    first: big_int.Const,
+    last: big_int.Const,
+    src: u32,
+) region(rs) Allocator.Error!(unique RangeSet, ?u32) {
+    assert(first.order(last) != .gt);
+
+    const lookup: Lookup = blk: {
+        const slice = rs.ranges.items();
+        const order = rs.sorted_indices.items();
+        // Lower bound for the first existing range with `existing.last >= first`.
+        var lo: usize = 0;
+        var hi: usize = order.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const r_idx = order[mid];
+            if (first.order(slice[r_idx].last.toConst()) == .gt) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < order.len) {
+            const r_idx = order[lo];
+            if (last.order(slice[r_idx].first.toConst()) != .lt) {
+                break :blk .{ .conflict = slice[r_idx].src };
+            }
+        }
+        break :blk .{ .insert_at = lo };
+    };
+
+    switch (lookup) {
+        .conflict => |existing_src| return .{ move rs, existing_src },
+        .insert_at => |pos| {
+            const gpa = rs.alloc;
+            var list = move rs.ranges;
+            var order_list = move rs.sorted_indices;
+            const new_idx = list.len;
+            const owned_first = try big_int.Owned.fromConst(gpa, first);
+            const owned_last = try big_int.Owned.fromConst(gpa, last);
+            order_list = try order_list.ensureUnusedCapacity(1);
+            list = try list.append(.{
+                .first = move owned_first,
+                .last = move owned_last,
+                .src = src,
+            });
+            // Capacity is already guaranteed, so `insert` cannot fail after `list.append`.
+            order_list = order_list.insert(pos, new_idx) catch unreachable;
+            return .{
+                .{
+                    .alloc = gpa,
+                    .ranges = move list,
+                    .sorted_indices = move order_list,
+                },
+                null,
+            };
+        },
+    }
+}
+
+/// Inserts a single scalar value `[val, val]` tagged with `src`.
+pub fn addPoint(
+    rs: unique RangeSet,
+    val: big_int.Const,
+    src: u32,
+) region(rs) Allocator.Error!(unique RangeSet, ?u32) {
+    return rs.add(val, val, src);
+}
+
+/// Convenience helper inserting unsigned `[first, last]`.
+pub fn addU64(
+    rs: unique RangeSet,
+    first: u64,
+    last: u64,
+    src: u32,
+) Allocator.Error!(unique RangeSet, ?u32) {
+    const f = try big_int.Owned.fromU64(rs.alloc, first);
+    defer f.deinit();
+    const l = try big_int.Owned.fromU64(rs.alloc, last);
+    defer l.deinit();
+    return rs.add(f.toConst(), l.toConst(), src);
+}
+
+/// Convenience helper inserting signed `[first, last]`.
+pub fn addI64(
+    rs: unique RangeSet,
+    first: i64,
+    last: i64,
+    src: u32,
+) Allocator.Error!(unique RangeSet, ?u32) {
+    const f = try big_int.Owned.fromI64(rs.alloc, first);
+    defer f.deinit();
+    const l = try big_int.Owned.fromI64(rs.alloc, last);
+    defer l.deinit();
+    return rs.add(f.toConst(), l.toConst(), src);
+}
+
+fn isSortedDisjoint(slice: []Range) bool {
+    if (slice.len < 2) return true;
+    for (1..slice.len) |i| {
+        if (slice[i - 1].last.toConst().order(slice[i].first.toConst()) != .lt) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Checks whether the intervals in `rs` contiguously and exactly span `[first, last]`
+/// with zero gaps. Uses `sorted_indices` in O(n) when populated via `add`, with an
+/// index-sort fallback if `ranges` were populated directly.
+pub fn spans(
+    rs: &RangeSet,
+    first: big_int.Const,
+    last: big_int.Const,
+) Allocator.Error!bool {
+    assert(first.order(last) != .gt);
+    const slice = rs.ranges.items();
+    if (slice.len == 0) return false;
+
+    const one_limbs = [1]big_int.Limb{1};
+    const one = big_int.Const{ .limbs = &one_limbs, .positive = true };
+
+    const order = rs.sorted_indices.items();
+    if (order.len == slice.len) {
+        const first_r = order[0];
+        const last_r = order[order.len - 1];
+        if (!slice[first_r].first.toConst().eql(first) or
+            !slice[last_r].last.toConst().eql(last))
+        {
+            return false;
+        }
+        for (1..order.len) |i| {
+            const prev_idx = order[i - 1];
+            const cur_idx = order[i];
+            const next_expected = try big_int.Owned.add(rs.alloc, slice[prev_idx].last.toConst(), one);
+            const contiguous = next_expected.toConst().eql(slice[cur_idx].first.toConst());
+            next_expected.deinit();
+            if (!contiguous) return false;
+        }
+        return true;
+    }
+
+    if (isSortedDisjoint(slice)) {
+        if (!slice[0].first.toConst().eql(first) or
+            !slice[slice.len - 1].last.toConst().eql(last))
+        {
+            return false;
+        }
+        for (1..slice.len) |i| {
+            const next_expected = try big_int.Owned.add(rs.alloc, slice[i - 1].last.toConst(), one);
+            const contiguous = next_expected.toConst().eql(slice[i].first.toConst());
+            next_expected.deinit();
+            if (!contiguous) return false;
+        }
+        return true;
+    }
+
+    // Fallback when ranges were populated without maintaining sorted order:
+    // sort an index permutation by `first` and verify contiguous coverage.
+    var order_idx = try rs.alloc.alloc(usize, slice.len, 0);
+    defer rs.alloc.free(usize, move order_idx);
+    for (0..slice.len) |i| {
+        order_idx = order_idx.set(i, i);
+    }
+    for (1..slice.len) |i| {
+        var j = i;
+        while (j > 0) : (j -= 1) {
+            const cur_i = order_idx.get(j);
+            const prev_i = order_idx.get(j - 1);
+            if (slice[cur_i].first.toConst().order(slice[prev_i].first.toConst()) == .lt) {
+                order_idx = order_idx.swap(j, j - 1);
+            } else {
+                break;
+            }
+        }
+    }
+
+    const first_r = order_idx.get(0);
+    const last_r = order_idx.get(slice.len - 1);
+    if (!slice[first_r].first.toConst().eql(first) or
+        !slice[last_r].last.toConst().eql(last))
+    {
+        return false;
+    }
+    for (1..slice.len) |i| {
+        const prev_idx = order_idx.get(i - 1);
+        const cur_idx = order_idx.get(i);
+        const next_expected = try big_int.Owned.add(rs.alloc, slice[prev_idx].last.toConst(), one);
+        const contiguous = next_expected.toConst().eql(slice[cur_idx].first.toConst());
+        next_expected.deinit();
+        if (!contiguous) return false;
+    }
+    return true;
+}
+
+pub fn spansU64(rs: &RangeSet, first: u64, last: u64) Allocator.Error!bool {
+    const f = try big_int.Owned.fromU64(rs.alloc, first);
+    defer f.deinit();
+    const l = try big_int.Owned.fromU64(rs.alloc, last);
+    defer l.deinit();
+    return rs.spans(f.toConst(), l.toConst());
+}
+
+pub fn spansI64(rs: &RangeSet, first: i64, last: i64) Allocator.Error!bool {
+    const f = try big_int.Owned.fromI64(rs.alloc, first);
+    defer f.deinit();
+    const l = try big_int.Owned.fromI64(rs.alloc, last);
+    defer l.deinit();
+    return rs.spans(f.toConst(), l.toConst());
+}
+
+test "RangeSet overlapping scalar and range detection" {
+    const gpa = std.testing.allocator;
+    var rs = RangeSet.init(gpa);
+
+    // Empty set never spans even a 1-point domain.
+    try std.testing.expect(!(try rs.spansU64(0, 0)));
+
+    // Insert [10..20] at src 101 and scalar [5..5] at src 102.
+    rs, const c1 = try rs.addU64(10, 20, 101);
+    try std.testing.expectEqual(@as(?u32, null), c1);
+    rs, const c2 = try rs.addU64(5, 5, 102);
+    try std.testing.expectEqual(@as(?u32, null), c2);
+    rs, const c3 = try rs.addU64(30, 40, 103);
+    try std.testing.expectEqual(@as(?u32, null), c3);
+    try std.testing.expectEqual(@as(usize, 3), rs.count());
+
+    // Exact duplicate scalar conflicts with src 102.
+    rs, const dup_scalar = try rs.addU64(5, 5, 200);
+    try std.testing.expectEqual(@as(?u32, 102), dup_scalar);
+
+    // Subset inside [10..20] conflicts with src 101.
+    rs, const inner_dup = try rs.addU64(12, 18, 201);
+    try std.testing.expectEqual(@as(?u32, 101), inner_dup);
+
+    // Boundary touch on left endpoint (10) and right endpoint (20) conflict with src 101.
+    rs, const left_touch = try rs.addU64(6, 10, 202);
+    try std.testing.expectEqual(@as(?u32, 101), left_touch);
+    rs, const right_touch = try rs.addU64(20, 29, 203);
+    try std.testing.expectEqual(@as(?u32, 101), right_touch);
+
+    // Wide superset [0..50] conflicts with the earliest overlapping range ([5..5], src 102).
+    rs, const superset = try rs.addU64(0, 50, 204);
+    try std.testing.expectEqual(@as(?u32, 102), superset);
+
+    // Rejected insertions leave existing count intact.
+    try std.testing.expectEqual(@as(usize, 3), rs.count());
+}
+
+test "RangeSet u8 [0..255] out-of-order exhaustiveness and gap detection" {
+    const gpa = std.testing.allocator;
+    var rs = try RangeSet.initCapacity(gpa, 8);
+
+    rs, const e1 = try rs.addU64(200, 255, 1);
+    try std.testing.expectEqual(@as(?u32, null), e1);
+    rs, const e2 = try rs.addU64(50, 99, 2);
+    try std.testing.expectEqual(@as(?u32, null), e2);
+    rs, const e3 = try rs.addU64(0, 49, 3);
+    try std.testing.expectEqual(@as(?u32, null), e3);
+    rs, const e4 = try rs.addU64(150, 199, 4);
+    try std.testing.expectEqual(@as(?u32, null), e4);
+
+    // Missing [100..149] -> not exhaustive yet!
+    try std.testing.expect(!(try rs.spansU64(0, 255)));
+
+    // Add [100..148] leaving a 1-value gap at 149 -> still not exhaustive!
+    rs, const e5 = try rs.addU64(100, 148, 5);
+    try std.testing.expectEqual(@as(?u32, null), e5);
+    try std.testing.expect(!(try rs.spansU64(0, 255)));
+
+    // Fill scalar 149 -> now [0..255] is completely covered!
+    rs, const e6 = try rs.addU64(149, 149, 6);
+    try std.testing.expectEqual(@as(?u32, null), e6);
+    try std.testing.expect(try rs.spansU64(0, 255));
+
+    // Wider domain [0..256] or narrower domain [1..255] does not match exact span.
+    try std.testing.expect(!(try rs.spansU64(0, 256)));
+    try std.testing.expect(!(try rs.spansU64(1, 255)));
+}
+
+test "RangeSet i8 [-128..127] signed exhaustiveness and zero-crossing" {
+    const gpa = std.testing.allocator;
+    var rs = RangeSet.init(gpa);
+
+    rs, const c1 = try rs.addI64(64, 127, 10);
+    try std.testing.expectEqual(@as(?u32, null), c1);
+    rs, const c2 = try rs.addI64(-128, -65, 11);
+    try std.testing.expectEqual(@as(?u32, null), c2);
+    rs, const c3 = try rs.addI64(-1, 0, 12);
+    try std.testing.expectEqual(@as(?u32, null), c3);
+    rs, const c4 = try rs.addI64(-64, -2, 13);
+    try std.testing.expectEqual(@as(?u32, null), c4);
+
+    // Gap at [1..63].
+    try std.testing.expect(!(try rs.spansI64(-128, 127)));
+
+    // Overlapping negative probe [-5..-1] hits [-64..-2] (src 13) first; [0..5] hits [-1..0] (src 12).
+    rs, const neg_dup = try rs.addI64(-5, -1, 99);
+    try std.testing.expectEqual(@as(?u32, 13), neg_dup);
+    rs, const zero_dup = try rs.addI64(0, 5, 100);
+    try std.testing.expectEqual(@as(?u32, 12), zero_dup);
+
+    // Fill [1..63] -> complete i8 coverage!
+    rs, const c5 = try rs.addI64(1, 63, 14);
+    try std.testing.expectEqual(@as(?u32, null), c5);
+    try std.testing.expect(try rs.spansI64(-128, 127));
+}
+
+test "RangeSet 128-bit and 256-bit big_int ranges" {
+    const gpa = std.testing.allocator;
+
+    // 1. Unsigned u128 [0 .. 2^128 - 1]
+    {
+        var rs = RangeSet.init(gpa);
+        const zero = try big_int.Owned.fromU64(gpa, 0);
+        defer zero.deinit();
+        const u64_max = try big_int.Owned.fromString(gpa, 16, "ffff_ffff_ffff_ffff");
+        defer u64_max.deinit();
+        const two64 = try big_int.Owned.fromString(gpa, 16, "1_0000_0000_0000_0000");
+        defer two64.deinit();
+        const mid_hi = try big_int.Owned.fromString(gpa, 16, "7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff");
+        defer mid_hi.deinit();
+        const mid_next = try big_int.Owned.fromString(gpa, 16, "8000_0000_0000_0000_0000_0000_0000_0000");
+        defer mid_next.deinit();
+        const u128_max = try big_int.Owned.fromString(gpa, 16, "ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff");
+        defer u128_max.deinit();
+
+        rs, const r1 = try rs.add(mid_next.toConst(), u128_max.toConst(), 301);
+        try std.testing.expectEqual(@as(?u32, null), r1);
+        rs, const r2 = try rs.add(zero.toConst(), u64_max.toConst(), 302);
+        try std.testing.expectEqual(@as(?u32, null), r2);
+        try std.testing.expect(!(try rs.spans(zero.toConst(), u128_max.toConst())));
+
+        // Overlap at 2^127 conflicts with src 301.
+        rs, const ov = try rs.add(two64.toConst(), mid_next.toConst(), 303);
+        try std.testing.expectEqual(@as(?u32, 301), ov);
+
+        // Exact middle bridge completes u128.
+        rs, const r3 = try rs.add(two64.toConst(), mid_hi.toConst(), 304);
+        try std.testing.expectEqual(@as(?u32, null), r3);
+        try std.testing.expect(try rs.spans(zero.toConst(), u128_max.toConst()));
+    }
+
+    // 2. Signed i256 [-2^255 .. 2^255 - 1]
+    {
+        var rs = RangeSet.init(gpa);
+        const i256_min = try big_int.Owned.fromString(
+            gpa,
+            16,
+            "-8000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000",
+        );
+        defer i256_min.deinit();
+        const neg_one = try big_int.Owned.fromI64(gpa, -1);
+        defer neg_one.deinit();
+        const zero = try big_int.Owned.fromU64(gpa, 0);
+        defer zero.deinit();
+        const split_hi = try big_int.Owned.fromString(
+            gpa,
+            16,
+            "100_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000",
+        );
+        defer split_hi.deinit();
+        const split_next = try big_int.Owned.fromString(
+            gpa,
+            16,
+            "100_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0001",
+        );
+        defer split_next.deinit();
+        const split_gap = try big_int.Owned.fromString(
+            gpa,
+            16,
+            "100_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0000_0002",
+        );
+        defer split_gap.deinit();
+        const i256_max = try big_int.Owned.fromString(
+            gpa,
+            16,
+            "7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff",
+        );
+        defer i256_max.deinit();
+
+        rs, const s1 = try rs.add(split_gap.toConst(), i256_max.toConst(), 401);
+        try std.testing.expectEqual(@as(?u32, null), s1);
+        rs, const s2 = try rs.add(i256_min.toConst(), neg_one.toConst(), 402);
+        try std.testing.expectEqual(@as(?u32, null), s2);
+        rs, const s3 = try rs.add(zero.toConst(), split_hi.toConst(), 403);
+        try std.testing.expectEqual(@as(?u32, null), s3);
+
+        // Single 256-bit point missing (`split_next`) -> gap detected!
+        try std.testing.expect(!(try rs.spans(i256_min.toConst(), i256_max.toConst())));
+
+        // Insert missing 256-bit point -> full i256 span!
+        rs, const s4 = try rs.addPoint(split_next.toConst(), 404);
+        try std.testing.expectEqual(@as(?u32, null), s4);
+        try std.testing.expect(try rs.spans(i256_min.toConst(), i256_max.toConst()));
+    }
+}
+
+test {
+    std.testing.refAllDecls(@import("Sema/arith.gig"));
+}

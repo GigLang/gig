@@ -1,0 +1,1813 @@
+//! Comptime & fixed-width two's-complement integer and IEEE-754 float arithmetic
+//! engine (`src/Sema/arith.gig`).
+//!
+//! Pure-Gig port of `src/Sema/arith.zig`'s scalar evaluation primitives, decoupled
+//! from `Sema`/`Zcu`/`InternPool` so both `Sema.gig` and standalone unit tests can
+//! invoke arbitrary-bit-width (`u0..u65535`, `i0..i65535`, and unbounded `comptime_int`)
+//! and `f32`/`f64` arithmetic directly over `support.big_int`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const Signedness = std.lang.Signedness;
+
+const support = @import("../support.gig");
+const big_int = support.big_int;
+const Limb = big_int.Limb;
+const DoubleLimb = big_int.DoubleLimb;
+const Log2Limb = big_int.Log2Limb;
+const limb_bits = big_int.limb_bits;
+
+pub const IntInfo = struct {
+    signedness: Signedness,
+    bits: u16,
+};
+
+pub const ArithResult = union(enum) {
+    val: unique big_int.Owned,
+    overflow,
+    div_by_zero,
+    exact_div_rem,
+    shift_amt_overflow,
+};
+
+pub const OverflowResult = struct {
+    val: unique big_int.Owned,
+    overflow: u1,
+};
+
+pub const ShlOverflowResult = union(enum) {
+    ok: OverflowResult,
+    shift_amt_overflow,
+};
+
+// ---- Low-level Two's-Complement Limb Primitives ---------------------------------------------
+
+fn topMask(bits: usize) Limb {
+    assert(bits > 0);
+    const rem_bits = bits % limb_bits;
+    if (rem_bits == 0) return math.maxInt(Limb);
+    const sh: Log2Limb = @intCast(rem_bits);
+    return (@as(Limb, 1) << sh) - 1;
+}
+
+fn firstNonZeroLimb(n: big_int.Const) usize {
+    for (n.limbs, 0..) |l, i| {
+        if (l != 0) return i;
+    }
+    return n.limbs.len;
+}
+
+/// Returns limb `i` of the infinite two's-complement representation of normalized `n`
+/// in O(1) without heap allocation.
+fn twosCompLimb(n: big_int.Const, i: usize, first_nz: usize) Limb {
+    const mag: Limb = if (i < n.limbs.len) n.limbs[i] else 0;
+    if (n.positive or n.eqlZero()) return mag;
+    if (i < first_nz) return 0;
+    if (i == first_nz) return -%mag;
+    return ~mag;
+}
+
+fn toTwosCompLimbs(
+    gpa: Allocator,
+    val: big_int.Const,
+    bits: usize,
+) region(gpa) Allocator.Error!unique OwnedSlice(Limb) {
+    assert(bits > 0);
+    const limb_count = big_int.calcTwosComplementLimbCount(bits);
+    const n = val.normalized();
+    const fnz = firstNonZeroLimb(n);
+    var out = try gpa.alloc(Limb, limb_count, 0);
+    for (0..limb_count) |i| {
+        out = out.set(i, twosCompLimb(n, i, fnz));
+    }
+    const masked_top = out.get(limb_count - 1) & topMask(bits);
+    out = out.set(limb_count - 1, masked_top);
+    return out;
+}
+
+fn fromTwosCompLimbs(
+    gpa: Allocator,
+    twos_in: unique OwnedSlice(Limb),
+    info: IntInfo,
+) Allocator.Error!unique big_int.Owned {
+    const bits: usize = info.bits;
+    if (bits == 0) {
+        gpa.free(Limb, move twos_in);
+        return big_int.Owned.initZero(gpa);
+    }
+    const limb_count = twos_in.len;
+    assert(limb_count == big_int.calcTwosComplementLimbCount(bits));
+    const mask = topMask(bits);
+    var twos = move twos_in;
+    twos = twos.set(limb_count - 1, twos.get(limb_count - 1) & mask);
+
+    const sign_sh: Log2Limb = @intCast((bits - 1) % limb_bits);
+    const sign_mask: Limb = @as(Limb, 1) << sign_sh;
+    const is_neg = info.signedness == .signed and (twos.get(limb_count - 1) & sign_mask) != 0;
+
+    if (!is_neg) {
+        var len = limb_count;
+        while (len > 1 and twos.get(len - 1) == 0) : (len -= 1) {}
+        return .{
+            .alloc = gpa,
+            .limbs = move twos,
+            .len = len,
+            .positive = true,
+        };
+    }
+
+    // Negative two's-complement value: magnitude is `(~twos + 1) & mask_bits`.
+    var carry: Limb = 1;
+    for (0..limb_count) |i| {
+        const inv = ~twos.get(i);
+        const sum, const ov = @addWithOverflow(inv, carry);
+        twos = twos.set(i, sum);
+        carry = ov;
+    }
+    twos = twos.set(limb_count - 1, twos.get(limb_count - 1) & mask);
+    var len = limb_count;
+    while (len > 1 and twos.get(len - 1) == 0) : (len -= 1) {}
+    return .{
+        .alloc = gpa,
+        .limbs = move twos,
+        .len = len,
+        .positive = false,
+    };
+}
+
+fn shiftLimbsRightInPlace(
+    buf_in: unique OwnedSlice(Limb),
+    len: usize,
+    shift_amt: usize,
+) unique OwnedSlice(Limb) {
+    if (shift_amt == 0 or len == 0) return buf_in;
+    var buf = move buf_in;
+    const word_shift = shift_amt / limb_bits;
+    const bit_shift = shift_amt % limb_bits;
+    if (word_shift >= len) {
+        for (0..len) |i| {
+            buf = buf.set(i, 0);
+        }
+        return buf;
+    }
+    const rem_len = len - word_shift;
+    if (bit_shift == 0) {
+        for (0..rem_len) |i| {
+            buf = buf.set(i, buf.get(i + word_shift));
+        }
+    } else {
+        const sh: Log2Limb = @intCast(bit_shift);
+        const inv_sh: Log2Limb = @intCast(limb_bits - bit_shift);
+        for (0..rem_len) |i| {
+            const lo = buf.get(i + word_shift) >> sh;
+            const hi: Limb = if (i + word_shift + 1 < len) buf.get(i + word_shift + 1) << inv_sh else 0;
+            buf = buf.set(i, lo | hi);
+        }
+    }
+    for (rem_len..len) |i| {
+        buf = buf.set(i, 0);
+    }
+    return buf;
+}
+
+fn shiftMagLeft(
+    gpa: Allocator,
+    a: big_int.Const,
+    shift_amt: usize,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const na = a.normalized();
+    if (na.eqlZero() or shift_amt == 0) {
+        return big_int.Owned.fromConst(gpa, na);
+    }
+    const word_shift = shift_amt / limb_bits;
+    const bit_shift = shift_amt % limb_bits;
+    const total = na.limbs.len + word_shift + 1;
+    var out = try gpa.alloc(Limb, total, 0);
+    if (bit_shift == 0) {
+        for (0..na.limbs.len) |i| {
+            out = out.set(i + word_shift, na.limbs[i]);
+        }
+    } else {
+        const sh: Log2Limb = @intCast(bit_shift);
+        const inv_sh: Log2Limb = @intCast(limb_bits - bit_shift);
+        var carry: Limb = 0;
+        for (0..na.limbs.len) |i| {
+            const cur = na.limbs[i];
+            out = out.set(i + word_shift, (cur << sh) | carry);
+            carry = cur >> inv_sh;
+        }
+        out = out.set(na.limbs.len + word_shift, carry);
+    }
+    var len = total;
+    while (len > 1 and out.get(len - 1) == 0) : (len -= 1) {}
+    return .{
+        .alloc = gpa,
+        .limbs = move out,
+        .len = len,
+        .positive = na.positive,
+    };
+}
+
+// ---- Bounds, Casting, Truncation & Saturation -----------------------------------------------
+
+pub fn fits(info: IntInfo, val: big_int.Const) bool {
+    return val.fitsInTwosComp(info.signedness, info.bits);
+}
+
+pub fn minInt(gpa: Allocator, info: IntInfo) Allocator.Error!unique big_int.Owned {
+    if (info.signedness == .unsigned or info.bits == 0) {
+        return big_int.Owned.initZero(gpa);
+    }
+    const k: usize = info.bits - 1;
+    const limb_count = k / limb_bits + 1;
+    var limbs = try gpa.alloc(Limb, limb_count, 0);
+    const sh: Log2Limb = @intCast(k % limb_bits);
+    limbs = limbs.set(limb_count - 1, @as(Limb, 1) << sh);
+    return .{
+        .alloc = gpa,
+        .limbs = move limbs,
+        .len = limb_count,
+        .positive = false,
+    };
+}
+
+pub fn maxInt(gpa: Allocator, info: IntInfo) Allocator.Error!unique big_int.Owned {
+    if (info.bits == 0) {
+        return big_int.Owned.initZero(gpa);
+    }
+    if (info.signedness == .signed and info.bits == 1) {
+        return big_int.Owned.initZero(gpa);
+    }
+    const mag_bits: usize = if (info.signedness == .unsigned) info.bits else info.bits - 1;
+    const limb_count = big_int.calcTwosComplementLimbCount(mag_bits);
+    var limbs = try gpa.alloc(Limb, limb_count, math.maxInt(Limb));
+    limbs = limbs.set(limb_count - 1, topMask(mag_bits));
+    return .{
+        .alloc = gpa,
+        .limbs = move limbs,
+        .len = limb_count,
+        .positive = true,
+    };
+}
+
+/// Range-checked integer cast (`@intCast`).
+pub fn intCast(
+    gpa: Allocator,
+    info: IntInfo,
+    val: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    if (!fits(info, val)) return .overflow;
+    return .{ .val = try big_int.Owned.fromConst(gpa, val) };
+}
+
+/// Two's-complement bit truncation (`@truncate`) for any `u0..u65535` or `i0..i65535`.
+pub fn truncate(
+    gpa: Allocator,
+    info: IntInfo,
+    val: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    if (info.bits == 0) {
+        return big_int.Owned.initZero(gpa);
+    }
+    const twos = try toTwosCompLimbs(gpa, val, info.bits);
+    return fromTwosCompLimbs(gpa, move twos, info);
+}
+
+/// Clamps `val` to `[minInt(info), maxInt(info)]`.
+pub fn saturate(
+    gpa: Allocator,
+    info: IntInfo,
+    val: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    if (fits(info, val)) {
+        return big_int.Owned.fromConst(gpa, val);
+    }
+    if (!val.normalized().positive) {
+        return minInt(gpa, info);
+    }
+    return maxInt(gpa, info);
+}
+
+// ---- Checked, Wrapping, Saturating & Overflow-Bit `+`, `-`, `*`, `negate` -------------------
+
+pub fn add(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const exact = try big_int.Owned.add(gpa, lhs, rhs);
+    if (!fits(info, exact.toConst())) {
+        exact.deinit();
+        return .overflow;
+    }
+    return .{ .val = move exact };
+}
+
+pub fn sub(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const exact = try big_int.Owned.sub(gpa, lhs, rhs);
+    if (!fits(info, exact.toConst())) {
+        exact.deinit();
+        return .overflow;
+    }
+    return .{ .val = move exact };
+}
+
+pub fn mul(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const exact = try big_int.Owned.mul(gpa, lhs, rhs);
+    if (!fits(info, exact.toConst())) {
+        exact.deinit();
+        return .overflow;
+    }
+    return .{ .val = move exact };
+}
+
+pub fn negate(
+    gpa: Allocator,
+    info: IntInfo,
+    val: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const copied = try big_int.Owned.fromConst(gpa, val);
+    const exact = copied.negate();
+    if (!fits(info, exact.toConst())) {
+        exact.deinit();
+        return .overflow;
+    }
+    return .{ .val = move exact };
+}
+
+pub fn addWrap(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const exact = try big_int.Owned.add(gpa, lhs, rhs);
+    defer exact.deinit();
+    return truncate(gpa, info, exact.toConst());
+}
+
+pub fn subWrap(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const exact = try big_int.Owned.sub(gpa, lhs, rhs);
+    defer exact.deinit();
+    return truncate(gpa, info, exact.toConst());
+}
+
+pub fn mulWrap(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const exact = try big_int.Owned.mul(gpa, lhs, rhs);
+    defer exact.deinit();
+    return truncate(gpa, info, exact.toConst());
+}
+
+pub fn negateWrap(
+    gpa: Allocator,
+    info: IntInfo,
+    val: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const copied = try big_int.Owned.fromConst(gpa, val);
+    const exact = copied.negate();
+    defer exact.deinit();
+    return truncate(gpa, info, exact.toConst());
+}
+
+pub fn addSat(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const exact = try big_int.Owned.add(gpa, lhs, rhs);
+    defer exact.deinit();
+    return saturate(gpa, info, exact.toConst());
+}
+
+pub fn subSat(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const exact = try big_int.Owned.sub(gpa, lhs, rhs);
+    defer exact.deinit();
+    return saturate(gpa, info, exact.toConst());
+}
+
+pub fn mulSat(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const exact = try big_int.Owned.mul(gpa, lhs, rhs);
+    defer exact.deinit();
+    return saturate(gpa, info, exact.toConst());
+}
+
+pub fn addWithOverflow(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!OverflowResult {
+    const exact = try big_int.Owned.add(gpa, lhs, rhs);
+    if (fits(info, exact.toConst())) {
+        return .{ .val = move exact, .overflow = 0 };
+    }
+    const wrapped = try truncate(gpa, info, exact.toConst());
+    exact.deinit();
+    return .{ .val = move wrapped, .overflow = 1 };
+}
+
+pub fn subWithOverflow(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!OverflowResult {
+    const exact = try big_int.Owned.sub(gpa, lhs, rhs);
+    if (fits(info, exact.toConst())) {
+        return .{ .val = move exact, .overflow = 0 };
+    }
+    const wrapped = try truncate(gpa, info, exact.toConst());
+    exact.deinit();
+    return .{ .val = move wrapped, .overflow = 1 };
+}
+
+pub fn mulWithOverflow(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!OverflowResult {
+    const exact = try big_int.Owned.mul(gpa, lhs, rhs);
+    if (fits(info, exact.toConst())) {
+        return .{ .val = move exact, .overflow = 0 };
+    }
+    const wrapped = try truncate(gpa, info, exact.toConst());
+    exact.deinit();
+    return .{ .val = move wrapped, .overflow = 1 };
+}
+
+// ---- Arbitrary-Precision Division & Remainder -----------------------------------------------
+
+fn limbsGte(r: []Limb, v: []Limb) bool {
+    var r_len = r.len;
+    while (r_len > 1 and r[r_len - 1] == 0) : (r_len -= 1) {}
+    var v_len = v.len;
+    while (v_len > 1 and v[v_len - 1] == 0) : (v_len -= 1) {}
+    if (r_len != v_len) return r_len > v_len;
+    var i = r_len;
+    while (i > 0) {
+        i -= 1;
+        if (r[i] != v[i]) return r[i] > v[i];
+    }
+    return true;
+}
+
+/// Unsigned magnitude division returning `(quotient_mag, remainder_mag)` with `positive = true`.
+/// Asserts `v` is normalized and non-zero.
+fn divRemMag(
+    gpa: Allocator,
+    u: []Limb,
+    v: []Limb,
+) region(gpa) Allocator.Error!(unique big_int.Owned, unique big_int.Owned) {
+    const u_const = (big_int.Const{ .limbs = u, .positive = true }).normalized();
+    const v_const = (big_int.Const{ .limbs = v, .positive = true }).normalized();
+    assert(!v_const.eqlZero());
+
+    switch (big_int.Const.orderAbs(u_const, v_const)) {
+        .lt => {
+            const q = try big_int.Owned.initZero(gpa);
+            const r = try big_int.Owned.fromConst(gpa, u_const);
+            return .{ move q, move r };
+        },
+        .eq => {
+            const q = try big_int.Owned.fromU64(gpa, 1);
+            const r = try big_int.Owned.initZero(gpa);
+            return .{ move q, move r };
+        },
+        .gt => {},
+    }
+
+    // Fast path: single-limb divisor.
+    if (v_const.limbs.len == 1) {
+        const d: DoubleLimb = v_const.limbs[0];
+        var q_limbs = try gpa.alloc(Limb, u_const.limbs.len, 0);
+        var rem_dl: DoubleLimb = 0;
+        var i = u_const.limbs.len;
+        while (i > 0) {
+            i -= 1;
+            const cur: DoubleLimb = (rem_dl << @intCast(limb_bits)) | @as(DoubleLimb, u_const.limbs[i]);
+            q_limbs = q_limbs.set(i, @intCast(cur / d));
+            rem_dl = cur % d;
+        }
+        var q_len = u_const.limbs.len;
+        while (q_len > 1 and q_limbs.get(q_len - 1) == 0) : (q_len -= 1) {}
+        var r_limbs = try gpa.alloc(Limb, 1, 0);
+        r_limbs = r_limbs.set(0, @intCast(rem_dl));
+        return .{
+            .{ .alloc = gpa, .limbs = move q_limbs, .len = q_len, .positive = true },
+            .{ .alloc = gpa, .limbs = move r_limbs, .len = 1, .positive = true },
+        };
+    }
+
+    // Multi-limb divisor: bitwise shift-and-subtract over `u_bits`.
+    const u_bits = u_const.bitCountAbs();
+    const r_cap = v_const.limbs.len + 1;
+    var q_limbs = try gpa.alloc(Limb, u_const.limbs.len, 0);
+    var r_limbs = try gpa.alloc(Limb, r_cap, 0);
+
+    var bit_idx = u_bits;
+    while (bit_idx > 0) {
+        bit_idx -= 1;
+        const u_word = u_const.limbs[bit_idx / limb_bits];
+        const u_sh: Log2Limb = @intCast(bit_idx % limb_bits);
+        const u_bit: Limb = (u_word >> u_sh) & 1;
+
+        // Left-shift `r_limbs` by 1 bit and shift `u_bit` into bit 0.
+        var carry: Limb = u_bit;
+        const top_sh: Log2Limb = @intCast(limb_bits - 1);
+        for (0..r_cap) |ri| {
+            const cur = r_limbs.get(ri);
+            r_limbs = r_limbs.set(ri, (cur << 1) | carry);
+            carry = cur >> top_sh;
+        }
+
+        const ge = limbsGte(r_limbs.asSlice(), v_const.limbs);
+        if (ge) {
+            var borrow: Limb = 0;
+            for (0..r_cap) |ri| {
+                const rv = r_limbs.get(ri);
+                const vv: Limb = if (ri < v_const.limbs.len) v_const.limbs[ri] else 0;
+                const d1, const o1 = @subWithOverflow(rv, vv);
+                const d2, const o2 = @subWithOverflow(d1, borrow);
+                r_limbs = r_limbs.set(ri, d2);
+                borrow = o1 | o2;
+            }
+            assert(borrow == 0);
+            const q_wi = bit_idx / limb_bits;
+            r_sh: {
+                const q_mask = @as(Limb, 1) << u_sh;
+                q_limbs = q_limbs.set(q_wi, q_limbs.get(q_wi) | q_mask);
+                break :r_sh;
+            }
+        }
+    }
+
+    var q_len = u_const.limbs.len;
+    while (q_len > 1 and q_limbs.get(q_len - 1) == 0) : (q_len -= 1) {}
+    var r_len = r_cap;
+    while (r_len > 1 and r_limbs.get(r_len - 1) == 0) : (r_len -= 1) {}
+    return .{
+        .{ .alloc = gpa, .limbs = move q_limbs, .len = q_len, .positive = true },
+        .{ .alloc = gpa, .limbs = move r_limbs, .len = r_len, .positive = true },
+    };
+}
+
+/// Signed truncated division returning `(q_trunc, r_trunc)` with `lhs == q_trunc * rhs + r_trunc`.
+/// Asserts `!rhs.eqlZero()`.
+pub fn comptimeDivRemTrunc(
+    gpa: Allocator,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!(unique big_int.Owned, unique big_int.Owned) {
+    const na = lhs.normalized();
+    const nb = rhs.normalized();
+    assert(!nb.eqlZero());
+    const q_mag, const r_mag = try divRemMag(gpa, na.limbs, nb.limbs);
+    const q_signed = if (na.positive == nb.positive) move q_mag else q_mag.negate();
+    const r_signed = if (na.positive) move r_mag else r_mag.negate();
+    return .{ move q_signed, move r_signed };
+}
+
+pub fn divTrunc(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    if (rhs.eqlZero()) return .div_by_zero;
+    const q, const r = try comptimeDivRemTrunc(gpa, lhs, rhs);
+    r.deinit();
+    if (!fits(info, q.toConst())) {
+        q.deinit();
+        return .overflow;
+    }
+    return .{ .val = move q };
+}
+
+pub fn divFloor(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    if (rhs.eqlZero()) return .div_by_zero;
+    const na = lhs.normalized();
+    const nb = rhs.normalized();
+    const q_trunc, const r_trunc = try comptimeDivRemTrunc(gpa, na, nb);
+    const adjust = !r_trunc.toConst().eqlZero() and (na.positive != nb.positive);
+    r_trunc.deinit();
+
+    const q_floor = if (adjust) blk: {
+        const one_limbs = [1]Limb{1};
+        const one = big_int.Const{ .limbs = &one_limbs, .positive = true };
+        const dec = try big_int.Owned.sub(gpa, q_trunc.toConst(), one);
+        q_trunc.deinit();
+        break :blk move dec;
+    } else move q_trunc;
+
+    if (!fits(info, q_floor.toConst())) {
+        q_floor.deinit();
+        return .overflow;
+    }
+    return .{ .val = move q_floor };
+}
+
+pub fn divCeil(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    if (rhs.eqlZero()) return .div_by_zero;
+    const na = lhs.normalized();
+    const nb = rhs.normalized();
+    const q_trunc, const r_trunc = try comptimeDivRemTrunc(gpa, na, nb);
+    const adjust = !r_trunc.toConst().eqlZero() and (na.positive == nb.positive);
+    r_trunc.deinit();
+
+    const q_ceil = if (adjust) blk: {
+        const one_limbs = [1]Limb{1};
+        const one = big_int.Const{ .limbs = &one_limbs, .positive = true };
+        const inc = try big_int.Owned.add(gpa, q_trunc.toConst(), one);
+        q_trunc.deinit();
+        break :blk move inc;
+    } else move q_trunc;
+
+    if (!fits(info, q_ceil.toConst())) {
+        q_ceil.deinit();
+        return .overflow;
+    }
+    return .{ .val = move q_ceil };
+}
+
+pub fn divExact(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    if (rhs.eqlZero()) return .div_by_zero;
+    const q, const r = try comptimeDivRemTrunc(gpa, lhs, rhs);
+    const has_rem = !r.toConst().eqlZero();
+    r.deinit();
+    if (has_rem) {
+        q.deinit();
+        return .exact_div_rem;
+    }
+    if (!fits(info, q.toConst())) {
+        q.deinit();
+        return .overflow;
+    }
+    return .{ .val = move q };
+}
+
+/// Truncated division remainder (`@rem`).
+pub fn rem(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    if (rhs.eqlZero()) return .div_by_zero;
+    const q, const r = try comptimeDivRemTrunc(gpa, lhs, rhs);
+    q.deinit();
+    if (!fits(info, r.toConst())) {
+        r.deinit();
+        return .overflow;
+    }
+    return .{ .val = move r };
+}
+
+/// Floored division modulus (`@mod`), satisfying `@divFloor(lhs, rhs) * rhs + @mod(lhs, rhs) == lhs`.
+pub fn mod(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    if (rhs.eqlZero()) return .div_by_zero;
+    const na = lhs.normalized();
+    const nb = rhs.normalized();
+    const q_trunc, const r_trunc = try comptimeDivRemTrunc(gpa, na, nb);
+    q_trunc.deinit();
+
+    const r_floor = if (!r_trunc.toConst().eqlZero() and (na.positive != nb.positive)) blk: {
+        const adj = try big_int.Owned.add(gpa, r_trunc.toConst(), nb);
+        r_trunc.deinit();
+        break :blk move adj;
+    } else move r_trunc;
+
+    if (!fits(info, r_floor.toConst())) {
+        r_floor.deinit();
+        return .overflow;
+    }
+    return .{ .val = move r_floor };
+}
+
+// ---- Left & Right Shifts (`shl`, `shlExact`, `shlWrap`, `shlSat`, `shlWithOverflow`, `shr`, `shrExact`) ----
+
+/// Standard fixed-width `<<` (truncates shifted-out bits; requires `0 <= rhs < info.bits`,
+/// or `rhs == 0` when `info.bits == 0`).
+pub fn shl(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const nr = rhs.normalized();
+    if (!nr.positive) return .shift_amt_overflow;
+    if (nr.eqlZero()) {
+        return .{ .val = try truncate(gpa, info, lhs) };
+    }
+    const shift_amt = nr.toInt(usize) catch return .shift_amt_overflow;
+    if (shift_amt >= info.bits) return .shift_amt_overflow;
+
+    const shifted = try shiftMagLeft(gpa, lhs, shift_amt);
+    defer shifted.deinit();
+    return .{ .val = try truncate(gpa, info, shifted.toConst()) };
+}
+
+/// Exact left shift (`@shlExact`): fails with `.overflow` if any significant bits are lost.
+pub fn shlExact(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const nr = rhs.normalized();
+    if (!nr.positive) return .shift_amt_overflow;
+    if (nr.eqlZero()) {
+        if (!fits(info, lhs)) return .overflow;
+        return .{ .val = try big_int.Owned.fromConst(gpa, lhs) };
+    }
+    const shift_amt = nr.toInt(usize) catch return .shift_amt_overflow;
+    if (shift_amt >= info.bits) return .shift_amt_overflow;
+
+    const shifted = try shiftMagLeft(gpa, lhs, shift_amt);
+    if (!fits(info, shifted.toConst())) {
+        shifted.deinit();
+        return .overflow;
+    }
+    return .{ .val = move shifted };
+}
+
+/// Wrapping left shift (`<<%`): computes `(lhs * 2^rhs)` truncated to `info` for any `rhs >= 0`.
+pub fn shlWrap(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const nr = rhs.normalized();
+    if (!nr.positive) return .shift_amt_overflow;
+    if (nr.eqlZero()) {
+        return .{ .val = try truncate(gpa, info, lhs) };
+    }
+    if (info.bits == 0) {
+        return .{ .val = try big_int.Owned.initZero(gpa) };
+    }
+    const shift_amt = nr.toInt(usize) catch {
+        return .{ .val = try big_int.Owned.initZero(gpa) };
+    };
+    if (shift_amt >= info.bits) {
+        return .{ .val = try big_int.Owned.initZero(gpa) };
+    }
+    const shifted = try shiftMagLeft(gpa, lhs, shift_amt);
+    defer shifted.deinit();
+    return .{ .val = try truncate(gpa, info, shifted.toConst()) };
+}
+
+/// Saturating left shift (`<<|`): clamps shifted result to `[minInt(info), maxInt(info)]` for any `rhs >= 0`.
+pub fn shlSat(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const nr = rhs.normalized();
+    if (!nr.positive) return .shift_amt_overflow;
+    const nl = lhs.normalized();
+    if (nr.eqlZero()) {
+        return .{ .val = try saturate(gpa, info, nl) };
+    }
+    if (nl.eqlZero() or info.bits == 0) {
+        return .{ .val = try big_int.Owned.initZero(gpa) };
+    }
+    const shift_amt = nr.toInt(usize) catch {
+        return .{ .val = if (nl.positive) try maxInt(gpa, info) else try minInt(gpa, info) };
+    };
+    if (shift_amt >= info.bits) {
+        return .{ .val = if (nl.positive) try maxInt(gpa, info) else try minInt(gpa, info) };
+    }
+    const shifted = try shiftMagLeft(gpa, nl, shift_amt);
+    defer shifted.deinit();
+    return .{ .val = try saturate(gpa, info, shifted.toConst()) };
+}
+
+/// `@shlWithOverflow`: returns wrapped result and overflow bit (`1` if `lhs * 2^rhs` overflows `info`).
+pub fn shlWithOverflow(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ShlOverflowResult {
+    const nr = rhs.normalized();
+    if (!nr.positive) return .shift_amt_overflow;
+    if (nr.eqlZero()) {
+        const ov: u1 = @intFromBool(!fits(info, lhs));
+        return .{ .ok = .{ .val = try truncate(gpa, info, lhs), .overflow = ov } };
+    }
+    const shift_amt = nr.toInt(usize) catch return .shift_amt_overflow;
+    if (shift_amt >= info.bits) return .shift_amt_overflow;
+
+    const shifted = try shiftMagLeft(gpa, lhs, shift_amt);
+    if (fits(info, shifted.toConst())) {
+        return .{ .ok = .{ .val = move shifted, .overflow = 0 } };
+    }
+    const wrapped = try truncate(gpa, info, shifted.toConst());
+    shifted.deinit();
+    return .{ .ok = .{ .val = move wrapped, .overflow = 1 } };
+}
+
+fn lowBitsNonZero(limbs: []Limb, bit_count: usize) bool {
+    const full_words = bit_count / limb_bits;
+    const rem_bits = bit_count % limb_bits;
+    const check_words = @min(limbs.len, full_words);
+    for (0..check_words) |i| {
+        if (limbs[i] != 0) return true;
+    }
+    if (rem_bits > 0 and full_words < limbs.len) {
+        if ((limbs[full_words] & topMask(rem_bits)) != 0) return true;
+    }
+    return false;
+}
+
+/// Arithmetic (signed) / logical (unsigned) right shift (`>>`).
+pub fn shr(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const nr = rhs.normalized();
+    if (!nr.positive) return .shift_amt_overflow;
+    const norm_lhs = try truncate(gpa, info, lhs);
+    if (nr.eqlZero()) {
+        return .{ .val = move norm_lhs };
+    }
+    const shift_amt = nr.toInt(usize) catch {
+        norm_lhs.deinit();
+        return .shift_amt_overflow;
+    };
+    if (shift_amt >= info.bits) {
+        norm_lhs.deinit();
+        return .shift_amt_overflow;
+    }
+
+    if (norm_lhs.toConst().eqlZero()) {
+        return .{ .val = move norm_lhs };
+    }
+    const is_pos, const had_low_ones, const mag_len, var shifted_limbs = blk: {
+        const nl = norm_lhs.toConst();
+        const low_ones = !nl.positive and lowBitsNonZero(nl.limbs, shift_amt);
+        const duped = try gpa.dupe(Limb, nl.limbs);
+        break :blk .{ nl.positive, low_ones, nl.limbs.len, move duped };
+    };
+    norm_lhs.deinit();
+    shifted_limbs = shiftLimbsRightInPlace(move shifted_limbs, mag_len, shift_amt);
+
+    var s_len = mag_len;
+    while (s_len > 1 and shifted_limbs.get(s_len - 1) == 0) : (s_len -= 1) {}
+    const is_zero_mag = s_len == 1 and shifted_limbs.get(0) == 0;
+
+    if (is_pos) {
+        return .{
+            .val = .{
+                .alloc = gpa,
+                .limbs = move shifted_limbs,
+                .len = s_len,
+                .positive = true,
+            },
+        };
+    }
+
+    // Signed negative arithmetic right shift: `floor(-|lhs| / 2^shift_amt)`.
+    const mag_owned: unique big_int.Owned = .{
+        .alloc = gpa,
+        .limbs = move shifted_limbs,
+        .len = s_len,
+        .positive = true,
+    };
+    if (!had_low_ones) {
+        if (is_zero_mag) return .{ .val = move mag_owned };
+        return .{ .val = mag_owned.negate() };
+    }
+    const one_limbs = [1]Limb{1};
+    const one = big_int.Const{ .limbs = &one_limbs, .positive = true };
+    const inc = try big_int.Owned.add(gpa, mag_owned.toConst(), one);
+    mag_owned.deinit();
+    return .{ .val = inc.negate() };
+}
+
+/// Exact right shift (`@shrExact`): returns `.exact_div_rem` if any `1` bits are shifted out.
+pub fn shrExact(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const nr = rhs.normalized();
+    if (!nr.positive) return .shift_amt_overflow;
+    if (nr.eqlZero()) {
+        return .{ .val = try truncate(gpa, info, lhs) };
+    }
+    const shift_amt = nr.toInt(usize) catch return .shift_amt_overflow;
+    if (shift_amt >= info.bits) return .shift_amt_overflow;
+
+    if (ctz(info, lhs) < shift_amt) {
+        return .exact_div_rem;
+    }
+    return shr(gpa, info, lhs, rhs);
+}
+
+// ---- Bitwise Operations (`bitAnd`, `bitOr`, `bitXor`, `bitNot`) -----------------------------
+
+pub fn bitAnd(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    if (info.bits == 0) return big_int.Owned.initZero(gpa);
+    const limb_count = big_int.calcTwosComplementLimbCount(info.bits);
+    const na = lhs.normalized();
+    const nb = rhs.normalized();
+    const fnz_a = firstNonZeroLimb(na);
+    const fnz_b = firstNonZeroLimb(nb);
+
+    var out = try gpa.alloc(Limb, limb_count, 0);
+    for (0..limb_count) |i| {
+        out = out.set(i, twosCompLimb(na, i, fnz_a) & twosCompLimb(nb, i, fnz_b));
+    }
+    return fromTwosCompLimbs(gpa, move out, info);
+}
+
+pub fn bitOr(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    if (info.bits == 0) return big_int.Owned.initZero(gpa);
+    const limb_count = big_int.calcTwosComplementLimbCount(info.bits);
+    const na = lhs.normalized();
+    const nb = rhs.normalized();
+    const fnz_a = firstNonZeroLimb(na);
+    const fnz_b = firstNonZeroLimb(nb);
+
+    var out = try gpa.alloc(Limb, limb_count, 0);
+    for (0..limb_count) |i| {
+        out = out.set(i, twosCompLimb(na, i, fnz_a) | twosCompLimb(nb, i, fnz_b));
+    }
+    return fromTwosCompLimbs(gpa, move out, info);
+}
+
+pub fn bitXor(
+    gpa: Allocator,
+    info: IntInfo,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    if (info.bits == 0) return big_int.Owned.initZero(gpa);
+    const limb_count = big_int.calcTwosComplementLimbCount(info.bits);
+    const na = lhs.normalized();
+    const nb = rhs.normalized();
+    const fnz_a = firstNonZeroLimb(na);
+    const fnz_b = firstNonZeroLimb(nb);
+
+    var out = try gpa.alloc(Limb, limb_count, 0);
+    for (0..limb_count) |i| {
+        out = out.set(i, twosCompLimb(na, i, fnz_a) ^ twosCompLimb(nb, i, fnz_b));
+    }
+    return fromTwosCompLimbs(gpa, move out, info);
+}
+
+pub fn bitNot(
+    gpa: Allocator,
+    info: IntInfo,
+    val: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    if (info.bits == 0) return big_int.Owned.initZero(gpa);
+    const limb_count = big_int.calcTwosComplementLimbCount(info.bits);
+    const na = val.normalized();
+    const fnz_a = firstNonZeroLimb(na);
+
+    var out = try gpa.alloc(Limb, limb_count, 0);
+    for (0..limb_count) |i| {
+        out = out.set(i, ~twosCompLimb(na, i, fnz_a));
+    }
+    return fromTwosCompLimbs(gpa, move out, info);
+}
+
+/// Unbounded infinite-sign-extended `comptime_int` bitwise AND.
+pub fn comptimeBitAnd(
+    gpa: Allocator,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const width: u16 = @intCast(@max(lhs.bitCountAbs(), rhs.bitCountAbs()) + 2);
+    return bitAnd(gpa, .{ .signedness = .signed, .bits = width }, lhs, rhs);
+}
+
+/// Unbounded infinite-sign-extended `comptime_int` bitwise OR.
+pub fn comptimeBitOr(
+    gpa: Allocator,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const width: u16 = @intCast(@max(lhs.bitCountAbs(), rhs.bitCountAbs()) + 2);
+    return bitOr(gpa, .{ .signedness = .signed, .bits = width }, lhs, rhs);
+}
+
+/// Unbounded infinite-sign-extended `comptime_int` bitwise XOR.
+pub fn comptimeBitXor(
+    gpa: Allocator,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const width: u16 = @intCast(@max(lhs.bitCountAbs(), rhs.bitCountAbs()) + 2);
+    return bitXor(gpa, .{ .signedness = .signed, .bits = width }, lhs, rhs);
+}
+
+/// Unbounded `comptime_int` bitwise NOT (`~x == -(x + 1)`).
+pub fn comptimeBitNot(
+    gpa: Allocator,
+    val: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    const one_limbs = [1]Limb{1};
+    const one = big_int.Const{ .limbs = &one_limbs, .positive = true };
+    const plus_one = try big_int.Owned.add(gpa, val, one);
+    return plus_one.negate();
+}
+
+/// Unbounded `comptime_int` left shift (`lhs * 2^rhs`).
+pub fn comptimeShl(
+    gpa: Allocator,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const nr = rhs.normalized();
+    if (!nr.positive) return .shift_amt_overflow;
+    if (nr.eqlZero()) return .{ .val = try big_int.Owned.fromConst(gpa, lhs) };
+    const shift_amt = nr.toInt(usize) catch return .shift_amt_overflow;
+    return .{ .val = try shiftMagLeft(gpa, lhs, shift_amt) };
+}
+
+/// Unbounded `comptime_int` arithmetic right shift (`floor(lhs / 2^rhs)`).
+pub fn comptimeShr(
+    gpa: Allocator,
+    lhs: big_int.Const,
+    rhs: big_int.Const,
+) region(gpa) Allocator.Error!ArithResult {
+    const nr = rhs.normalized();
+    if (!nr.positive) return .shift_amt_overflow;
+    const nl = lhs.normalized();
+    if (nr.eqlZero() or nl.eqlZero()) {
+        return .{ .val = try big_int.Owned.fromConst(gpa, nl) };
+    }
+    const shift_amt = nr.toInt(usize) catch {
+        return .{ .val = if (nl.positive) try big_int.Owned.initZero(gpa) else try big_int.Owned.fromI64(gpa, -1) };
+    };
+    if (shift_amt >= nl.bitCountAbs()) {
+        return .{ .val = if (nl.positive) try big_int.Owned.initZero(gpa) else try big_int.Owned.fromI64(gpa, -1) };
+    }
+    const width: u16 = @intCast(nl.bitCountAbs() + 2);
+    return shr(gpa, .{ .signedness = .signed, .bits = width }, nl, nr);
+}
+
+// ---- Bit Inspection & Permutation (`clz`, `ctz`, `popCount`, `byteSwap`, `bitReverse`) ------
+
+/// Counts leading zeros in the `info.bits`-bit two's-complement representation (`@clz`).
+pub fn clz(info: IntInfo, val: big_int.Const) u16 {
+    if (info.bits == 0) return 0;
+    const bits: usize = info.bits;
+    const limb_count = big_int.calcTwosComplementLimbCount(bits);
+    const n = val.normalized();
+    const fnz = firstNonZeroLimb(n);
+
+    const top_bits = if (bits % limb_bits == 0) limb_bits else bits % limb_bits;
+    const top_val = twosCompLimb(n, limb_count - 1, fnz) & topMask(bits);
+    if (top_val != 0) {
+        return @intCast(@clz(top_val) - (limb_bits - top_bits));
+    }
+    var acc: usize = top_bits;
+    var i = limb_count - 1;
+    while (i > 0) {
+        i -= 1;
+        const w = twosCompLimb(n, i, fnz);
+        if (w != 0) {
+            return @intCast(acc + @clz(w));
+        }
+        acc += limb_bits;
+    }
+    return info.bits;
+}
+
+/// Counts trailing zeros in the `info.bits`-bit two's-complement representation (`@ctz`).
+pub fn ctz(info: IntInfo, val: big_int.Const) u16 {
+    if (info.bits == 0) return 0;
+    const bits: usize = info.bits;
+    const limb_count = big_int.calcTwosComplementLimbCount(bits);
+    const n = val.normalized();
+    const fnz = firstNonZeroLimb(n);
+
+    for (0..limb_count) |i| {
+        const raw_w = twosCompLimb(n, i, fnz);
+        const w = if (i == limb_count - 1) raw_w & topMask(bits) else raw_w;
+        if (w != 0) {
+            const total = i * limb_bits + @ctz(w);
+            return @intCast(@min(bits, total));
+        }
+    }
+    return info.bits;
+}
+
+/// Counts set `1` bits in the `info.bits`-bit two's-complement representation (`@popCount`).
+pub fn popCount(info: IntInfo, val: big_int.Const) u16 {
+    if (info.bits == 0) return 0;
+    const bits: usize = info.bits;
+    const limb_count = big_int.calcTwosComplementLimbCount(bits);
+    const n = val.normalized();
+    const fnz = firstNonZeroLimb(n);
+
+    var count: usize = 0;
+    for (0..limb_count) |i| {
+        const raw_w = twosCompLimb(n, i, fnz);
+        const w = if (i == limb_count - 1) raw_w & topMask(bits) else raw_w;
+        count += @popCount(w);
+    }
+    return @intCast(count);
+}
+
+/// Reverses byte order (`@byteSwap`). Asserts `info.bits % 8 == 0`.
+pub fn byteSwap(
+    gpa: Allocator,
+    info: IntInfo,
+    val: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    assert(info.bits % 8 == 0);
+    if (info.bits == 0) return big_int.Owned.initZero(gpa);
+    const bits: usize = info.bits;
+    const num_bytes = bits / 8;
+    const limb_count = big_int.calcTwosComplementLimbCount(bits);
+    const n = val.normalized();
+    const fnz = firstNonZeroLimb(n);
+
+    var out = try gpa.alloc(Limb, limb_count, 0);
+    for (0..num_bytes) |src_b| {
+        const src_bit = src_b * 8;
+        const src_sh: Log2Limb = @intCast(src_bit % limb_bits);
+        const byte_val: Limb = (twosCompLimb(n, src_bit / limb_bits, fnz) >> src_sh) & 0xff;
+
+        const dst_b = num_bytes - 1 - src_b;
+        const dst_bit = dst_b * 8;
+        const dst_wi = dst_bit / limb_bits;
+        const dst_sh: Log2Limb = @intCast(dst_bit % limb_bits);
+        out = out.set(dst_wi, out.get(dst_wi) | (byte_val << dst_sh));
+    }
+    return fromTwosCompLimbs(gpa, move out, info);
+}
+
+/// Reverses bit order (`@bitReverse`) in O(limbs) time for any `u0..u65535` or `i0..i65535`.
+pub fn bitReverse(
+    gpa: Allocator,
+    info: IntInfo,
+    val: big_int.Const,
+) region(gpa) Allocator.Error!unique big_int.Owned {
+    if (info.bits == 0) return big_int.Owned.initZero(gpa);
+    const bits: usize = info.bits;
+    const limb_count = big_int.calcTwosComplementLimbCount(bits);
+    const n = val.normalized();
+    const fnz = firstNonZeroLimb(n);
+
+    var rev = try gpa.alloc(Limb, limb_count, 0);
+    for (0..limb_count) |i| {
+        const raw_w = twosCompLimb(n, i, fnz);
+        const w = if (i == limb_count - 1) raw_w & topMask(bits) else raw_w;
+        rev = rev.set(limb_count - 1 - i, @bitReverse(w));
+    }
+    const slack_bits = limb_count * limb_bits - bits;
+    rev = shiftLimbsRightInPlace(move rev, limb_count, slack_bits);
+    return fromTwosCompLimbs(gpa, move rev, info);
+}
+
+// ---- Integer & Float32/Float64 Comptime Helpers & Comparisons -------------------------------
+
+pub fn intOrder(lhs: big_int.Const, rhs: big_int.Const) math.Order {
+    return lhs.order(rhs);
+}
+
+pub fn intCompare(lhs: big_int.Const, op: math.CompareOperator, rhs: big_int.Const) bool {
+    return lhs.order(rhs).compare(op);
+}
+
+pub fn floatAdd(comptime F: type, lhs: F, rhs: F) F {
+    return lhs + rhs;
+}
+
+pub fn floatSub(comptime F: type, lhs: F, rhs: F) F {
+    return lhs - rhs;
+}
+
+pub fn floatMul(comptime F: type, lhs: F, rhs: F) F {
+    return lhs * rhs;
+}
+
+pub fn floatDiv(comptime F: type, lhs: F, rhs: F) F {
+    return lhs / rhs;
+}
+
+pub fn floatNeg(comptime F: type, val: F) F {
+    return -val;
+}
+
+pub fn floatDivTrunc(comptime F: type, lhs: F, rhs: F) F {
+    return @divTrunc(lhs, rhs);
+}
+
+pub fn floatDivFloor(comptime F: type, lhs: F, rhs: F) F {
+    return @divFloor(lhs, rhs);
+}
+
+pub fn floatDivCeil(comptime F: type, lhs: F, rhs: F) F {
+    return @divCeil(lhs, rhs);
+}
+
+pub fn floatDivExact(comptime F: type, lhs: F, rhs: F) ?F {
+    if (rhs == 0 or math.isNan(lhs) or math.isNan(rhs)) return null;
+    if (@mod(lhs, rhs) != 0) return null;
+    return @divTrunc(lhs, rhs);
+}
+
+pub fn floatRem(comptime F: type, lhs: F, rhs: F) F {
+    return @rem(lhs, rhs);
+}
+
+pub fn floatMod(comptime F: type, lhs: F, rhs: F) F {
+    return @mod(lhs, rhs);
+}
+
+/// IEEE-754 order returning `null` if either operand is `NaN` (`-0.0` compares `.eq` to `+0.0`).
+pub fn floatOrder(comptime F: type, lhs: F, rhs: F) ?math.Order {
+    if (math.isNan(lhs) or math.isNan(rhs)) return null;
+    return math.order(lhs, rhs);
+}
+
+/// IEEE-754 relational comparison matching `Value.compareHetero` (`NaN != x` is `true`, all other `NaN` ops `false`).
+pub fn floatCompare(comptime F: type, lhs: F, op: math.CompareOperator, rhs: F) bool {
+    const ord = floatOrder(F, lhs, rhs) orelse return (op == .neq);
+    return ord.compare(op);
+}
+
+/// Bitwise float identity check (distinguishes `-0.0` from `+0.0`, used by `InternPool` key equality).
+pub fn floatBitEql(comptime F: type, lhs: F, rhs: F) bool {
+    const Bits = @Int(.unsigned, @bitSizeOf(F));
+    return @as(Bits, @bitCast(lhs)) == @as(Bits, @bitCast(rhs));
+}
+
+pub fn floatCast(comptime DestF: type, val: f64) DestF {
+    return @floatCast(val);
+}
+
+pub fn intToFloat(comptime F: type, val: big_int.Const) F {
+    return val.toFloat(F);
+}
+
+/// Exact IEEE-754 `@intFromFloat` into arbitrary-width `info` (truncates toward zero;
+/// `NaN`, `Inf`, and out-of-range magnitudes return `.overflow`).
+pub fn floatToInt(
+    gpa: Allocator,
+    info: IntInfo,
+    comptime F: type,
+    val: F,
+) Allocator.Error!ArithResult {
+    const f64_val: f64 = @floatCast(val);
+    const bits: u64 = @bitCast(f64_val);
+    const negative = (bits >> 63) != 0;
+    const biased_exp: u11 = @truncate(bits >> 52);
+    const frac: u52 = @truncate(bits);
+
+    if (biased_exp == 0x7ff) return .overflow;
+    if (biased_exp < 1023) {
+        return .{ .val = try big_int.Owned.initZero(gpa) };
+    }
+    const exp: usize = biased_exp - 1023;
+    const sig: u64 = (@as(u64, 1) << 52) | @as(u64, frac);
+    const mag_owned = if (exp <= 52) blk: {
+        const rsh: u6 = @intCast(52 - exp);
+        break :blk try big_int.Owned.fromU64(gpa, sig >> rsh);
+    } else blk: {
+        const base = try big_int.Owned.fromU64(gpa, sig);
+        defer base.deinit();
+        break :blk try shiftMagLeft(gpa, base.toConst(), exp - 52);
+    };
+    const signed_val = if (negative) mag_owned.negate() else move mag_owned;
+    if (!fits(info, signed_val.toConst())) {
+        signed_val.deinit();
+        return .overflow;
+    }
+    return .{ .val = move signed_val };
+}
+
+// ---- Unit Tests -----------------------------------------------------------------------------
+
+fn expectResultI64(res: ArithResult, expected: i64) !void {
+    switch (res) {
+        .val => |owned| {
+            defer owned.deinit();
+            try std.testing.expectEqual(expected, try owned.toConst().toInt(i64));
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+fn expectResultU64(res: ArithResult, expected: u64) !void {
+    switch (res) {
+        .val => |owned| {
+            defer owned.deinit();
+            try std.testing.expectEqual(expected, try owned.toConst().toInt(u64));
+        },
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+const ArithTag = @typeInfo(ArithResult).@"union".tag_type.?;
+
+fn expectResultTag(res: ArithResult, expected_tag: ArithTag) !void {
+    const actual_tag: ArithTag = switch (res) {
+        .val => |owned| {
+            owned.deinit();
+            return error.TestExpectedErrorVariant;
+        },
+        .overflow => .overflow,
+        .div_by_zero => .div_by_zero,
+        .exact_div_rem => .exact_div_rem,
+        .shift_amt_overflow => .shift_amt_overflow,
+    };
+    try std.testing.expectEqual(expected_tag, actual_tag);
+}
+
+test "arith weird bit-widths: u0, i0, u1, i1, u3, i7, u29" {
+    const gpa = std.testing.allocator;
+    const u0_info = IntInfo{ .signedness = .unsigned, .bits = 0 };
+    const i0_info = IntInfo{ .signedness = .signed, .bits = 0 };
+    const u1_info = IntInfo{ .signedness = .unsigned, .bits = 1 };
+    const i1_info = IntInfo{ .signedness = .signed, .bits = 1 };
+    const u3_info = IntInfo{ .signedness = .unsigned, .bits = 3 };
+    const i7_info = IntInfo{ .signedness = .signed, .bits = 7 };
+    const u29_info = IntInfo{ .signedness = .unsigned, .bits = 29 };
+
+    const zero = try big_int.Owned.fromI64(gpa, 0);
+    defer zero.deinit();
+    const one = try big_int.Owned.fromI64(gpa, 1);
+    defer one.deinit();
+    const neg_one = try big_int.Owned.fromI64(gpa, -1);
+    defer neg_one.deinit();
+    const five = try big_int.Owned.fromI64(gpa, 5);
+    defer five.deinit();
+    const sixty_three = try big_int.Owned.fromI64(gpa, 63);
+    defer sixty_three.deinit();
+    const neg_sixty_four = try big_int.Owned.fromI64(gpa, -64);
+    defer neg_sixty_four.deinit();
+
+    // u0 / i0: only 0 fits; 0 + 0 == 0, 0 + 1 overflows, truncate(5) == 0, 0 << 0 == 0, 0 << 1 shift_amt_overflow.
+    try expectResultU64(try add(gpa, u0_info, zero.toConst(), zero.toConst()), 0);
+    try expectResultTag(try add(gpa, u0_info, zero.toConst(), one.toConst()), .overflow);
+    try expectResultTag(try intCast(gpa, i0_info, neg_one.toConst()), .overflow);
+    const t_u0 = try truncate(gpa, u0_info, five.toConst());
+    try std.testing.expectEqual(@as(u64, 0), try t_u0.toConst().toInt(u64));
+    t_u0.deinit();
+    try expectResultU64(try shl(gpa, u0_info, zero.toConst(), zero.toConst()), 0);
+    try expectResultTag(try shl(gpa, u0_info, zero.toConst(), one.toConst()), .shift_amt_overflow);
+    try std.testing.expectEqual(@as(u16, 0), clz(u0_info, zero.toConst()));
+    try std.testing.expectEqual(@as(u16, 0), ctz(u0_info, zero.toConst()));
+    try std.testing.expectEqual(@as(u16, 0), popCount(u0_info, zero.toConst()));
+
+    // u1 [0..1] and i1 [-1..0]:
+    // In i1, -1 + -1 overflows (-2), wrapping gives 0, saturating gives -1, negate(-1) overflows!
+    try expectResultTag(try add(gpa, i1_info, neg_one.toConst(), neg_one.toConst()), .overflow);
+    const w_i1 = try addWrap(gpa, i1_info, neg_one.toConst(), neg_one.toConst());
+    try std.testing.expectEqual(@as(i64, 0), try w_i1.toConst().toInt(i64));
+    w_i1.deinit();
+    const s_i1 = try addSat(gpa, i1_info, one.toConst(), one.toConst());
+    try std.testing.expectEqual(@as(i64, 0), try s_i1.toConst().toInt(i64));
+    s_i1.deinit();
+    try expectResultTag(try negate(gpa, i1_info, neg_one.toConst()), .overflow);
+    const nw_i1 = try negateWrap(gpa, i1_info, neg_one.toConst());
+    try std.testing.expectEqual(@as(i64, -1), try nw_i1.toConst().toInt(i64));
+    nw_i1.deinit();
+    const not_u1 = try bitNot(gpa, u1_info, zero.toConst());
+    try std.testing.expectEqual(@as(u64, 1), try not_u1.toConst().toInt(u64));
+    not_u1.deinit();
+    const not_i1 = try bitNot(gpa, i1_info, zero.toConst());
+    try std.testing.expectEqual(@as(i64, -1), try not_i1.toConst().toInt(i64));
+    not_i1.deinit();
+
+    // u3 [0..7]: 5 +% 5 == 2, 5 +| 5 == 7, truncate(-1, u3) == 7.
+    const w_u3 = try addWrap(gpa, u3_info, five.toConst(), five.toConst());
+    try std.testing.expectEqual(@as(u64, 2), try w_u3.toConst().toInt(u64));
+    w_u3.deinit();
+    const s_u3 = try addSat(gpa, u3_info, five.toConst(), five.toConst());
+    try std.testing.expectEqual(@as(u64, 7), try s_u3.toConst().toInt(u64));
+    s_u3.deinit();
+    const t_u3 = try truncate(gpa, u3_info, neg_one.toConst());
+    try std.testing.expectEqual(@as(u64, 7), try t_u3.toConst().toInt(u64));
+    t_u3.deinit();
+
+    // i7 [-64..63]: 63 + 1 overflows; 63 +% 1 == -64; -64 -% 1 == 63; negate(-64) overflows; -64 / -1 overflows!
+    try expectResultTag(try add(gpa, i7_info, sixty_three.toConst(), one.toConst()), .overflow);
+    const ov_i7 = try addWithOverflow(gpa, i7_info, sixty_three.toConst(), one.toConst());
+    try std.testing.expectEqual(@as(u1, 1), ov_i7.overflow);
+    try std.testing.expectEqual(@as(i64, -64), try ov_i7.val.toConst().toInt(i64));
+    ov_i7.val.deinit();
+    try expectResultTag(try negate(gpa, i7_info, neg_sixty_four.toConst()), .overflow);
+    try expectResultTag(try divTrunc(gpa, i7_info, neg_sixty_four.toConst(), neg_one.toConst()), .overflow);
+    try expectResultTag(try divFloor(gpa, i7_info, neg_sixty_four.toConst(), neg_one.toConst()), .overflow);
+    try expectResultTag(try divCeil(gpa, i7_info, neg_sixty_four.toConst(), neg_one.toConst()), .overflow);
+    try expectResultTag(try divExact(gpa, i7_info, neg_sixty_four.toConst(), neg_one.toConst()), .overflow);
+
+    // u29 [0 .. 2^29 - 1]: maxInt == 0x1fff_ffff (536_870_911).
+    const u29_max = try maxInt(gpa, u29_info);
+    defer u29_max.deinit();
+    try std.testing.expectEqual(@as(u64, (1 << 29) - 1), try u29_max.toConst().toInt(u64));
+    const u29_wrap = try addWrap(gpa, u29_info, u29_max.toConst(), five.toConst());
+    defer u29_wrap.deinit();
+    try std.testing.expectEqual(@as(u64, 4), try u29_wrap.toConst().toInt(u64));
+}
+
+test "arith signed/unsigned division, floor, ceil, exact, rem, and mod" {
+    const gpa = std.testing.allocator;
+    const i64_info = IntInfo{ .signedness = .signed, .bits = 64 };
+
+    const pos7 = try big_int.Owned.fromI64(gpa, 7);
+    defer pos7.deinit();
+    const neg7 = try big_int.Owned.fromI64(gpa, -7);
+    defer neg7.deinit();
+    const pos3 = try big_int.Owned.fromI64(gpa, 3);
+    defer pos3.deinit();
+    const neg3 = try big_int.Owned.fromI64(gpa, -3);
+    defer neg3.deinit();
+    const neg6 = try big_int.Owned.fromI64(gpa, -6);
+    defer neg6.deinit();
+    const zero = try big_int.Owned.fromI64(gpa, 0);
+    defer zero.deinit();
+
+    // Division by zero:
+    try expectResultTag(try divTrunc(gpa, i64_info, pos7.toConst(), zero.toConst()), .div_by_zero);
+    try expectResultTag(try rem(gpa, i64_info, pos7.toConst(), zero.toConst()), .div_by_zero);
+    try expectResultTag(try mod(gpa, i64_info, pos7.toConst(), zero.toConst()), .div_by_zero);
+
+    // (-7, 3): trunc = -2, floor = -3, ceil = -2, rem = -1, mod = 2.
+    try expectResultI64(try divTrunc(gpa, i64_info, neg7.toConst(), pos3.toConst()), -2);
+    try expectResultI64(try divFloor(gpa, i64_info, neg7.toConst(), pos3.toConst()), -3);
+    try expectResultI64(try divCeil(gpa, i64_info, neg7.toConst(), pos3.toConst()), -2);
+    try expectResultI64(try rem(gpa, i64_info, neg7.toConst(), pos3.toConst()), -1);
+    try expectResultI64(try mod(gpa, i64_info, neg7.toConst(), pos3.toConst()), 2);
+
+    // (7, 3): trunc = 2, floor = 2, ceil = 3, rem = 1, mod = 1.
+    try expectResultI64(try divTrunc(gpa, i64_info, pos7.toConst(), pos3.toConst()), 2);
+    try expectResultI64(try divFloor(gpa, i64_info, pos7.toConst(), pos3.toConst()), 2);
+    try expectResultI64(try divCeil(gpa, i64_info, pos7.toConst(), pos3.toConst()), 3);
+    try expectResultI64(try rem(gpa, i64_info, pos7.toConst(), pos3.toConst()), 1);
+    try expectResultI64(try mod(gpa, i64_info, pos7.toConst(), pos3.toConst()), 1);
+
+    // (-7, -3): trunc = 2, floor = 2, ceil = 3, rem = -1, mod = -1.
+    try expectResultI64(try divTrunc(gpa, i64_info, neg7.toConst(), neg3.toConst()), 2);
+    try expectResultI64(try divFloor(gpa, i64_info, neg7.toConst(), neg3.toConst()), 2);
+    try expectResultI64(try divCeil(gpa, i64_info, neg7.toConst(), neg3.toConst()), 3);
+    try expectResultI64(try rem(gpa, i64_info, neg7.toConst(), neg3.toConst()), -1);
+    try expectResultI64(try mod(gpa, i64_info, neg7.toConst(), neg3.toConst()), -1);
+
+    // divExact: (-6, 3) == -2, (-7, 3) == .exact_div_rem.
+    try expectResultI64(try divExact(gpa, i64_info, neg6.toConst(), pos3.toConst()), -2);
+    try expectResultTag(try divExact(gpa, i64_info, neg7.toConst(), pos3.toConst()), .exact_div_rem);
+}
+
+test "arith shifts, bitwise ops on negatives, clz/ctz/popCount/byteSwap/bitReverse" {
+    const gpa = std.testing.allocator;
+    const i8_info = IntInfo{ .signedness = .signed, .bits = 8 };
+    const i7_info = IntInfo{ .signedness = .signed, .bits = 7 };
+    const u16_info = IntInfo{ .signedness = .unsigned, .bits = 16 };
+
+    const neg3 = try big_int.Owned.fromI64(gpa, -3);
+    defer neg3.deinit();
+    const neg5 = try big_int.Owned.fromI64(gpa, -5);
+    defer neg5.deinit();
+    const neg65 = try big_int.Owned.fromI64(gpa, -65);
+    defer neg65.deinit();
+    const neg4 = try big_int.Owned.fromI64(gpa, -4);
+    defer neg4.deinit();
+    const one = try big_int.Owned.fromI64(gpa, 1);
+    defer one.deinit();
+    const two = try big_int.Owned.fromI64(gpa, 2);
+    defer two.deinit();
+    const eight = try big_int.Owned.fromI64(gpa, 8);
+    defer eight.deinit();
+    const neg_one = try big_int.Owned.fromI64(gpa, -1);
+    defer neg_one.deinit();
+
+    // Left shifts on i8: -65 << 1 wraps to +126 in `shl`, overflows in `shlExact`, saturates to -128 in `shlSat`!
+    try expectResultI64(try shl(gpa, i8_info, neg65.toConst(), one.toConst()), 126);
+    try expectResultTag(try shlExact(gpa, i8_info, neg65.toConst(), one.toConst()), .overflow);
+    try expectResultI64(try shlSat(gpa, i8_info, neg65.toConst(), one.toConst()), -128);
+    try expectResultI64(try shlSat(gpa, i8_info, neg3.toConst(), eight.toConst()), -128);
+    try expectResultU64(try shlWrap(gpa, i8_info, neg3.toConst(), eight.toConst()), 0);
+    try expectResultTag(try shl(gpa, i8_info, one.toConst(), eight.toConst()), .shift_amt_overflow);
+    try expectResultTag(try shl(gpa, i8_info, one.toConst(), neg_one.toConst()), .shift_amt_overflow);
+
+    // Right shifts on i8: -5 >> 1 == -3; shrExact(-4, 2) == -1; shrExact(-5, 1) == .exact_div_rem!
+    try expectResultI64(try shr(gpa, i8_info, neg5.toConst(), one.toConst()), -3);
+    try expectResultI64(try shrExact(gpa, i8_info, neg4.toConst(), two.toConst()), -1);
+    try expectResultTag(try shrExact(gpa, i8_info, neg5.toConst(), one.toConst()), .exact_div_rem);
+
+    // Bitwise ops on negative numbers in i8 (-3 = 0xfd, -5 = 0xfb):
+    const band = try bitAnd(gpa, i8_info, neg3.toConst(), neg5.toConst());
+    defer band.deinit();
+    try std.testing.expectEqual(@as(i64, -7), try band.toConst().toInt(i64));
+
+    const bor = try bitOr(gpa, i8_info, neg3.toConst(), neg5.toConst());
+    defer bor.deinit();
+    try std.testing.expectEqual(@as(i64, -1), try bor.toConst().toInt(i64));
+
+    const bxor = try bitXor(gpa, i8_info, neg3.toConst(), neg5.toConst());
+    defer bxor.deinit();
+    try std.testing.expectEqual(@as(i64, 6), try bxor.toConst().toInt(i64));
+
+    const bnot = try bitNot(gpa, i8_info, neg3.toConst());
+    defer bnot.deinit();
+    try std.testing.expectEqual(@as(i64, 2), try bnot.toConst().toInt(i64));
+
+    // clz, ctz, popCount on i7 (5 = 0b000_0101, -4 = 0b111_1100):
+    const pos5 = try big_int.Owned.fromI64(gpa, 5);
+    defer pos5.deinit();
+    try std.testing.expectEqual(@as(u16, 4), clz(i7_info, pos5.toConst()));
+    try std.testing.expectEqual(@as(u16, 0), ctz(i7_info, pos5.toConst()));
+    try std.testing.expectEqual(@as(u16, 2), popCount(i7_info, pos5.toConst()));
+
+    try std.testing.expectEqual(@as(u16, 0), clz(i7_info, neg4.toConst()));
+    try std.testing.expectEqual(@as(u16, 2), ctz(i7_info, neg4.toConst()));
+    try std.testing.expectEqual(@as(u16, 5), popCount(i7_info, neg4.toConst()));
+
+    // bitReverse on i7: 1 (`0b000_0001`) -> `0b100_0000` == -64!
+    const rev_i7 = try bitReverse(gpa, i7_info, one.toConst());
+    defer rev_i7.deinit();
+    try std.testing.expectEqual(@as(i64, -64), try rev_i7.toConst().toInt(i64));
+
+    // byteSwap on u16 (0x1234 -> 0x3412) and i16 (0x8001 = -32767 -> 0x0180 = 384):
+    const hex_1234 = try big_int.Owned.fromU64(gpa, 0x1234);
+    defer hex_1234.deinit();
+    const swapped_u16 = try byteSwap(gpa, u16_info, hex_1234.toConst());
+    defer swapped_u16.deinit();
+    try std.testing.expectEqual(@as(u64, 0x3412), try swapped_u16.toConst().toInt(u64));
+
+    const i16_info = IntInfo{ .signedness = .signed, .bits = 16 };
+    const neg_32767 = try big_int.Owned.fromI64(gpa, -32767);
+    defer neg_32767.deinit();
+    const swapped_i16 = try byteSwap(gpa, i16_info, neg_32767.toConst());
+    defer swapped_i16.deinit();
+    try std.testing.expectEqual(@as(i64, 0x0180), try swapped_i16.toConst().toInt(i64));
+}
+
+test "arith u128 and i256 multi-limb division, shifts, byteSwap, bitReverse, and truncate" {
+    const gpa = std.testing.allocator;
+    const u128_info = IntInfo{ .signedness = .unsigned, .bits = 128 };
+    const i256_info = IntInfo{ .signedness = .signed, .bits = 256 };
+
+    // Multi-limb 256-bit exact & floor division by a 128-bit divisor:
+    const a = try big_int.Owned.fromString(gpa, 16, "-dead_beef_cafe_babe_1122_3344_5566_7788_99aa_bbcc");
+    defer a.deinit();
+    const b = try big_int.Owned.fromString(gpa, 16, "1_2345_6789_abcd_ef01_2345");
+    defer b.deinit();
+
+    const prod = try big_int.Owned.mul(gpa, a.toConst(), b.toConst());
+    defer prod.deinit();
+
+    const de_res = try divExact(gpa, i256_info, prod.toConst(), b.toConst());
+    const q_exact = switch (de_res) {
+        .val => |q| move q,
+        else => return error.TestUnexpectedResult,
+    };
+    defer q_exact.deinit();
+    try std.testing.expect(q_exact.toConst().eql(a.toConst()));
+
+    // Verify `@divFloor(a, b) * b + @mod(a, b) == a` on 200-bit negative dividend & 84-bit divisor!
+    const qf_res = try divFloor(gpa, i256_info, a.toConst(), b.toConst());
+    const mf_res = try mod(gpa, i256_info, a.toConst(), b.toConst());
+    const qf = switch (qf_res) {
+        .val => |v| move v,
+        else => return error.TestUnexpectedResult,
+    };
+    defer qf.deinit();
+    const mf = switch (mf_res) {
+        .val => |v| move v,
+        else => return error.TestUnexpectedResult,
+    };
+    defer mf.deinit();
+
+    const qb = try big_int.Owned.mul(gpa, qf.toConst(), b.toConst());
+    defer qb.deinit();
+    const reconstructed = try big_int.Owned.add(gpa, qb.toConst(), mf.toConst());
+    defer reconstructed.deinit();
+    try std.testing.expect(reconstructed.toConst().eql(a.toConst()));
+
+    // u128 bitReverse & byteSwap round-trip + clz/ctz/popCount:
+    const u128_val = try big_int.Owned.fromString(gpa, 16, "0123_4567_89ab_cdef_fedc_ba98_7654_3210");
+    defer u128_val.deinit();
+    const bs1 = try byteSwap(gpa, u128_info, u128_val.toConst());
+    defer bs1.deinit();
+    const bs2 = try byteSwap(gpa, u128_info, bs1.toConst());
+    defer bs2.deinit();
+    try std.testing.expect(bs2.toConst().eql(u128_val.toConst()));
+
+    const br1 = try bitReverse(gpa, u128_info, u128_val.toConst());
+    defer br1.deinit();
+    const br2 = try bitReverse(gpa, u128_info, br1.toConst());
+    defer br2.deinit();
+    try std.testing.expect(br2.toConst().eql(u128_val.toConst()));
+
+    // i256 minInt negation overflows, wrapping negation == minInt:
+    const min256 = try minInt(gpa, i256_info);
+    defer min256.deinit();
+    try std.testing.expectEqual(@as(u16, 0), clz(i256_info, min256.toConst()));
+    try std.testing.expectEqual(@as(u16, 255), ctz(i256_info, min256.toConst()));
+    try std.testing.expectEqual(@as(u16, 1), popCount(i256_info, min256.toConst()));
+    try expectResultTag(try negate(gpa, i256_info, min256.toConst()), .overflow);
+    const nw256 = try negateWrap(gpa, i256_info, min256.toConst());
+    defer nw256.deinit();
+    try std.testing.expect(nw256.toConst().eql(min256.toConst()));
+}
+
+test "arith f32 and f64 comptime arithmetic, comparisons, NaN/-0.0, and floatToInt" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expectEqual(@as(f64, 5.5), floatAdd(f64, 2.25, 3.25));
+    try std.testing.expectEqual(@as(f32, -1.5), floatSub(f32, 1.0, 2.5));
+    try std.testing.expectEqual(@as(f64, -7.5), floatMul(f64, -2.5, 3.0));
+    try std.testing.expectEqual(@as(f32, 2.5), floatDiv(f32, 5.0, 2.0));
+    try std.testing.expectEqual(@as(f64, -2.0), floatDivTrunc(f64, -7.0, 3.0));
+    try std.testing.expectEqual(@as(f64, -3.0), floatDivFloor(f64, -7.0, 3.0));
+    try std.testing.expectEqual(@as(f64, -2.0), floatDivCeil(f64, -7.0, 3.0));
+    try std.testing.expectEqual(@as(?f64, 3.0), floatDivExact(f64, 7.5, 2.5));
+    try std.testing.expectEqual(@as(?f64, null), floatDivExact(f64, 7.0, 3.0));
+    try std.testing.expectEqual(@as(f64, -1.0), floatRem(f64, -7.0, 3.0));
+    try std.testing.expectEqual(@as(f64, 2.0), floatMod(f64, -7.0, 3.0));
+
+    // NaN and signed zero comparisons:
+    const nan64 = math.nan(f64);
+    try std.testing.expect(!floatCompare(f64, nan64, .eq, nan64));
+    try std.testing.expect(floatCompare(f64, nan64, .neq, nan64));
+    try std.testing.expect(!floatCompare(f64, nan64, .lt, 0.0));
+    try std.testing.expect(floatCompare(f64, -0.0, .eq, 0.0));
+    try std.testing.expect(!floatBitEql(f64, -0.0, 0.0));
+
+    // Exact IEEE-754 floatToInt across small and huge (> 2^64) magnitudes:
+    const i8_info = IntInfo{ .signedness = .signed, .bits = 8 };
+    const i256_info = IntInfo{ .signedness = .signed, .bits = 256 };
+    try expectResultI64(try floatToInt(gpa, i8_info, f64, -127.9), -127);
+    try expectResultTag(try floatToInt(gpa, i8_info, f64, 128.0), .overflow);
+    try expectResultTag(try floatToInt(gpa, i8_info, f64, nan64), .overflow);
+
+    const two100: f64 = math.ldexp(@as(f64, 1.0), 100);
+    const fti_res = try floatToInt(gpa, i256_info, f64, two100);
+    const bi_val = switch (fti_res) {
+        .val => |bi| move bi,
+        else => return error.TestUnexpectedResult,
+    };
+    defer bi_val.deinit();
+    try std.testing.expectEqual(@as(usize, 101), bi_val.toConst().bitCountAbs());
+    try std.testing.expectEqual(two100, intToFloat(f64, bi_val.toConst()));
+}
+
+test "arith i64 minInt overflow, wrapping/saturating/withOverflow ops, and 65535-bit truncate" {
+    const gpa = std.testing.allocator;
+    const i64_info = IntInfo{ .signedness = .signed, .bits = 64 };
+    const i8_info = IntInfo{ .signedness = .signed, .bits = 8 };
+    const u65535_info = IntInfo{ .signedness = .unsigned, .bits = 65535 };
+    const i65535_info = IntInfo{ .signedness = .signed, .bits = 65535 };
+
+    const min_i64 = try big_int.Owned.fromI64(gpa, math.minInt(i64));
+    defer min_i64.deinit();
+    const neg_one = try big_int.Owned.fromI64(gpa, -1);
+    defer neg_one.deinit();
+    const one = try big_int.Owned.fromI64(gpa, 1);
+    defer one.deinit();
+
+    // i64 minInt negation, subtraction, and division by -1 overflow:
+    try expectResultTag(try negate(gpa, i64_info, min_i64.toConst()), .overflow);
+    try expectResultTag(try sub(gpa, i64_info, min_i64.toConst(), one.toConst()), .overflow);
+    try expectResultTag(try divTrunc(gpa, i64_info, min_i64.toConst(), neg_one.toConst()), .overflow);
+
+    // subWrap, subSat, subWithOverflow:
+    const sw = try subWrap(gpa, i64_info, min_i64.toConst(), one.toConst());
+    defer sw.deinit();
+    try std.testing.expectEqual(@as(i64, math.maxInt(i64)), try sw.toConst().toInt(i64));
+
+    const ss = try subSat(gpa, i64_info, min_i64.toConst(), one.toConst());
+    defer ss.deinit();
+    try std.testing.expectEqual(@as(i64, math.minInt(i64)), try ss.toConst().toInt(i64));
+
+    const swo = try subWithOverflow(gpa, i64_info, min_i64.toConst(), one.toConst());
+    defer swo.val.deinit();
+    try std.testing.expectEqual(@as(u1, 1), swo.overflow);
+    try std.testing.expectEqual(@as(i64, math.maxInt(i64)), try swo.val.toConst().toInt(i64));
+
+    // mul, mulWrap, mulSat, mulWithOverflow, shlWithOverflow on i8:
+    const twenty = try big_int.Owned.fromI64(gpa, 20);
+    defer twenty.deinit();
+    const neg_ten = try big_int.Owned.fromI64(gpa, -10);
+    defer neg_ten.deinit();
+    try expectResultTag(try mul(gpa, i8_info, twenty.toConst(), neg_ten.toConst()), .overflow);
+
+    const mw = try mulWrap(gpa, i8_info, twenty.toConst(), neg_ten.toConst());
+    defer mw.deinit();
+    try std.testing.expectEqual(@as(i64, 56), try mw.toConst().toInt(i64));
+
+    const ms = try mulSat(gpa, i8_info, twenty.toConst(), neg_ten.toConst());
+    defer ms.deinit();
+    try std.testing.expectEqual(@as(i64, -128), try ms.toConst().toInt(i64));
+
+    const mwo = try mulWithOverflow(gpa, i8_info, twenty.toConst(), neg_ten.toConst());
+    defer mwo.val.deinit();
+    try std.testing.expectEqual(@as(u1, 1), mwo.overflow);
+    try std.testing.expectEqual(@as(i64, 56), try mwo.val.toConst().toInt(i64));
+
+    const three = try big_int.Owned.fromI64(gpa, 3);
+    defer three.deinit();
+    const shl_ov_res = try shlWithOverflow(gpa, i8_info, twenty.toConst(), three.toConst());
+    const sh_ov = switch (shl_ov_res) {
+        .ok => |ov_pair| move ov_pair,
+        .shift_amt_overflow => return error.TestUnexpectedResult,
+    };
+    defer sh_ov.val.deinit();
+    try std.testing.expectEqual(@as(u1, 1), sh_ov.overflow);
+    try std.testing.expectEqual(@as(i64, -96), try sh_ov.val.toConst().toInt(i64));
+
+    // Extreme 65535-bit two's-complement truncation & popCount:
+    const trunc_u65535 = try truncate(gpa, u65535_info, neg_one.toConst());
+    defer trunc_u65535.deinit();
+    try std.testing.expectEqual(@as(usize, 65535), trunc_u65535.toConst().bitCountAbs());
+    try std.testing.expectEqual(@as(u16, 65535), popCount(u65535_info, trunc_u65535.toConst()));
+
+    const trunc_i65535 = try truncate(gpa, i65535_info, trunc_u65535.toConst());
+    defer trunc_i65535.deinit();
+    try std.testing.expectEqual(@as(i64, -1), try trunc_i65535.toConst().toInt(i64));
+
+    // Unbounded comptime_int bitwise & shift ops:
+    const neg_five = try big_int.Owned.fromI64(gpa, -5);
+    defer neg_five.deinit();
+    const six = try big_int.Owned.fromI64(gpa, 6);
+    defer six.deinit();
+    const cb_and = try comptimeBitAnd(gpa, neg_five.toConst(), six.toConst());
+    defer cb_and.deinit();
+    try std.testing.expectEqual(@as(i64, 2), try cb_and.toConst().toInt(i64));
+    const cb_not = try comptimeBitNot(gpa, six.toConst());
+    defer cb_not.deinit();
+    try std.testing.expectEqual(@as(i64, -7), try cb_not.toConst().toInt(i64));
+    try expectResultI64(try comptimeShr(gpa, neg_five.toConst(), one.toConst()), -3);
+}

@@ -1,0 +1,477 @@
+//! Top-Level Pure-Gig Compilation Pipeline (`src/Compilation.gig`).
+//!
+//! Pure-Gig counterpart of `src/Compilation.zig` (`0` `unsafe` blocks):
+//! orchestrates `Source -> Parse -> AstGen -> Gir -> Zcu/Sema -> Air ->
+//! Gig/Check -> Gig/Lower -> Air/Verify -> codegen/c -> link/C` to produce
+//! C11 translation units (`-ofmt=c`), native Linux `x86_64` executables,
+//! object files, shared libraries, and `test` runner binaries.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+
+const support = @import("support.gig");
+const ErrorBundle = support.ErrorBundle;
+pub const Config = @import("Compilation/Config.gig");
+const InternPool = @import("InternPool.gig");
+const Type = @import("Type.gig");
+const Air = @import("Air.gig");
+const AirVerify = @import("Air/Verify.gig");
+const Zcu = @import("Zcu.gig");
+const Sema = @import("Sema.gig");
+const GigCheck = @import("Gig/Check.gig");
+const GigLower = @import("Gig/Lower.gig");
+const link_c = @import("link/C.gig");
+
+const Compilation = @This();
+
+pub const BuildOptions = struct {
+    root_src_path: []u8,
+    root_src_bytes: ?[]u8 = null,
+    out_path: ?[]u8 = null,
+    lib_dir: ?[]u8 = null,
+    target: ?std.Target = null,
+    optimize_mode: std.lang.Optimize = .debug,
+    output_mode: std.lang.OutputMode = .Exe,
+    is_test: bool = false,
+    emit_c: bool = false,
+    no_emit_bin: bool = false,
+    verify_air: bool = false,
+};
+
+pub const BuildResult = union(enum) {
+    success: unique Success,
+    compile_errors: unique ErrorBundle,
+
+    pub const Success = struct {
+        alloc: Allocator,
+        c_source: unique OwnedSlice(u8),
+        test_count: usize = 0,
+
+        pub fn deinit(s: unique Success) void {
+            s.alloc.free(u8, move s.c_source);
+        }
+    };
+
+    pub fn deinit(r: unique BuildResult) void {
+        switch (move r) {
+            .success => |s| s.deinit(),
+            .compile_errors => |eb| eb.deinit(),
+        }
+    }
+};
+
+pub const Error = Allocator.Error ||
+    std.fs.File.OpenError ||
+    std.fs.File.ReadError ||
+    std.fs.File.WriteError ||
+    std.process.Child.RunError ||
+    link_c.Error ||
+    error{
+        FileTooBig,
+        CcCompilationFailed,
+        AirVerificationFailed,
+    };
+
+const PendingCheckDiag = struct {
+    file_idx: Zcu.FileIndex,
+    msg: unique OwnedSlice(u8),
+    note_msg: ?unique OwnedSlice(u8),
+};
+
+/// Runs the complete Gig frontend, Sema, `Gig/Check`, `Gig/Lower`, and C11/native backend.
+pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
+    const tgt = opts.target orelse builtin.target;
+    var zcu = try Zcu.init(gpa, .{
+        .target = tgt,
+        .optimize_mode = opts.optimize_mode,
+        .output_mode = if (opts.is_test) .Exe else opts.output_mode,
+        .is_test = opts.is_test,
+        .lib_dir = opts.lib_dir,
+    });
+
+    const root_fidx: Zcu.FileIndex = if (opts.root_src_bytes) |bytes| blk: {
+        zcu, const fi = try zcu.addSourceFile(opts.root_src_path, bytes, false);
+        break :blk fi;
+    } else blk: {
+        zcu, const fi = try zcu.loadFileFromDisk(opts.root_src_path);
+        break :blk fi;
+    };
+    zcu = zcu.setRootFileIdx(root_fidx);
+
+    if (zcu.hasErrors()) {
+        const eb = try zcu.intoErrorBundle();
+        return .{ .compile_errors = move eb };
+    }
+
+    zcu, _ = try Sema.registerFileDecls(move zcu, root_fidx);
+    if (zcu.hasErrors()) {
+        const eb = try zcu.intoErrorBundle();
+        return .{ .compile_errors = move eb };
+    }
+
+    // Resolve all entrypoints (`test` blocks, `main`, `export` / `pub` symbols)
+    if (opts.is_test) {
+        const tnavs_copy = try gpa.dupe(InternPool.Nav.Index, zcu.test_navs.items());
+        defer gpa.free(InternPool.Nav.Index, move tnavs_copy);
+        for (tnavs_copy.asSlice()) |tnav| {
+            zcu, _ = try Sema.ensureNavResolved(move zcu, tnav);
+        }
+    } else if (opts.output_mode == .Exe) {
+        if (zcu.main_nav.unwrap()) |mnav| {
+            zcu, _ = try Sema.ensureNavResolved(move zcu, mnav);
+        } else {
+            zcu = try zcu.addDiagnostic(root_fidx, 0, 0, 1, "root source file has no 'pub fn main'");
+        }
+        zcu = try resolveExportedNavsInRoot(gpa, move zcu, root_fidx, false);
+    } else {
+        zcu = try resolveExportedNavsInRoot(gpa, move zcu, root_fidx, true);
+    }
+
+    if (zcu.hasErrors()) {
+        const eb = try zcu.intoErrorBundle();
+        return .{ .compile_errors = move eb };
+    }
+
+    // Run `Gig/Check` (Passes A, B, C, D) and `Gig/Lower` on every analyzed `Air` function!
+    const sh, const ip, var raw_fairs = zcu.takeFuncAirs();
+    var lowered_fairs = ArrayList(Zcu.FuncAir).init(gpa);
+    var check_diags = ArrayList(PendingCheckDiag).init(gpa);
+
+    // Pop and reverse so functions stay in original order
+    var rev_fairs = ArrayList(Zcu.FuncAir).init(gpa);
+    while (raw_fairs.len > 0) {
+        raw_fairs, const opt_fa = raw_fairs.pop();
+        const fa = (move opt_fa).?;
+        rev_fairs = try rev_fairs.append(move fa);
+    }
+    raw_fairs.deinit();
+
+    while (rev_fairs.len > 0) {
+        rev_fairs, const opt_fa = rev_fairs.pop();
+        const fa = (move opt_fa).?;
+        const fn_ty = Type.fromInterned(ip.getNav(fa.nav).ty);
+        const chk = try GigCheck.checkFunction(gpa, move fa.air, &ip, fn_ty);
+        if (chk.hasErrors()) {
+            var diags = move chk.diagnostics;
+            chk.air.deinit();
+            while (diags.len > 0) {
+                diags, const opt_d = diags.pop();
+                const d: unique GigCheck.Diagnostic = (move opt_d).?;
+                if (d.kind.isError()) {
+                    const msg_copy = try gpa.dupe(u8, d.message());
+                    const note_copy: ?unique OwnedSlice(u8) = if (d.noteMessage()) |nm|
+                        try gpa.dupe(u8, nm)
+                    else
+                        null;
+                    check_diags = try check_diags.append(.{
+                        .file_idx = fa.file_idx,
+                        .msg = move msg_copy,
+                        .note_msg = move note_copy,
+                    });
+                }
+                d.deinit();
+            }
+            diags.deinit();
+        } else {
+            var diags = move chk.diagnostics;
+            while (diags.len > 0) {
+                diags, const opt_d = diags.pop();
+                const d: unique GigCheck.Diagnostic = (move opt_d).?;
+                d.deinit();
+            }
+            diags.deinit();
+
+            const low_air = try GigLower.lower(gpa, move chk.air, &ip, chk.num_cond_drop_flags);
+            if (opts.verify_air) {
+                AirVerify.verify(gpa, &low_air, &ip, &tgt) catch return error.AirVerificationFailed;
+            }
+            lowered_fairs = try lowered_fairs.append(.{
+                .nav = fa.nav,
+                .file_idx = fa.file_idx,
+                .air = move low_air,
+            });
+        }
+    }
+    rev_fairs.deinit();
+
+    zcu = Zcu.putFuncAirs(move sh, move ip, move lowered_fairs);
+
+    while (check_diags.len > 0) {
+        check_diags, const opt_cd = check_diags.pop();
+        const cd = (move opt_cd).?;
+        if (move cd.note_msg) |nm| {
+            zcu = try zcu.addDiagnosticWithNote(cd.file_idx, 0, 0, 1, cd.msg.asSlice(), 0, nm.asSlice());
+            gpa.free(u8, move nm);
+        } else {
+            zcu = try zcu.addDiagnostic(cd.file_idx, 0, 0, 1, cd.msg.asSlice());
+        }
+        gpa.free(u8, move cd.msg);
+    }
+    check_diags.deinit();
+
+    if (zcu.hasErrors()) {
+        const eb = try zcu.intoErrorBundle();
+        return .{ .compile_errors = move eb };
+    }
+
+    const test_count = zcu.test_navs.len;
+    const c_src = if (opts.no_emit_bin and !opts.emit_c)
+        try gpa.dupe(u8, "")
+    else blk: {
+        var func_entries = ArrayList(link_c.FuncEntry).init(gpa);
+        for (zcu.func_airs.items()) |*fa| {
+            func_entries = try func_entries.append(.{
+                .nav = fa.nav,
+                .air = &fa.air,
+            });
+        }
+        var extern_navs = ArrayList(InternPool.Nav.Index).init(gpa);
+        var ni: usize = 0;
+        while (ni < zcu.ip.navCount()) : (ni += 1) {
+            const nav_i: InternPool.Nav.Index = @fromBackingInt(@intCast(ni));
+            const nav = zcu.ip.getNav(nav_i);
+            if (nav.is_extern and nav.status == .fully_resolved) {
+                extern_navs = try extern_navs.append(nav_i);
+            }
+        }
+        const builtin_exts: []link_c.BuiltinExtern = if (opts.is_test) &.{.write} else &.{};
+        break :blk try link_c.emitCSource(gpa, &zcu.ip, &zcu.target, .{
+            .funcs = func_entries.items(),
+            .extern_navs = extern_navs.items(),
+            .builtin_externs = builtin_exts,
+            .main_nav = if (opts.is_test) null else zcu.main_nav.unwrap(),
+            .test_navs = if (opts.is_test) zcu.test_navs.items() else &.{},
+            .output_mode = if (opts.is_test) .Exe else opts.output_mode,
+        });
+    };
+
+    if (!opts.no_emit_bin) {
+        if (opts.out_path) |out_p| {
+            if (opts.emit_c) {
+                try std.fs.cwd().writeFile(out_p, c_src.asSlice());
+            } else {
+                try link_c.buildBinaryWithSystemCc(
+                    gpa,
+                    c_src.asSlice(),
+                    out_p,
+                    opts.optimize_mode,
+                    if (opts.is_test) .Exe else opts.output_mode,
+                );
+            }
+        }
+    }
+
+    return .{ .success = .{
+        .alloc = gpa,
+        .c_source = move c_src,
+        .test_count = test_count,
+    } };
+}
+
+fn resolveExportedNavsInRoot(
+    gpa: Allocator,
+    zcu_in: unique Zcu,
+    root_fidx: Zcu.FileIndex,
+    include_pub: bool,
+) Allocator.Error!unique Zcu {
+    var zcu = move zcu_in;
+    const root_ns = zcu.getFile(root_fidx).root_ns;
+    if (root_ns == .none) return move zcu;
+    const navs_copy = try gpa.dupe(InternPool.Nav.Index, zcu.getNamespace(root_ns).decl_navs.items());
+    defer gpa.free(InternPool.Nav.Index, move navs_copy);
+
+    for (navs_copy.asSlice()) |nav_i| {
+        const nav = zcu.ip.getNav(nav_i);
+        if (nav.is_export or (include_pub and nav.is_pub)) {
+            zcu, _ = try Sema.ensureNavResolved(move zcu, nav_i);
+        }
+    }
+    return move zcu;
+}
+
+// ---- Full-Stack End-to-End Tests ------------------------------------------------------------
+
+test "Compilation end-to-end: .gig source -> Gir -> Sema -> Gig/Check -> Gig/Lower -> C11 -> native x86_64 binary" {
+    const gpa = std.testing.allocator;
+
+    const prog_src =
+        \\extern fn write(fd: i32, buf: &u8, count: usize) isize;
+        \\
+        \\pub const Counter = struct {
+        \\    val: u32,
+        \\};
+        \\
+        \\pub fn compute(n: usize) u32 {
+        \\    var acc: u32 = 0;
+        \\    for (0..n) |i| {
+        \\        acc += @intCast(i);
+        \\    }
+        \\    const c: unique Counter = Counter{ .val = acc };
+        \\    const c2 = with(move c, .{ .val = c.val + 12 });
+        \\    return c2.val;
+        \\}
+        \\
+        \\pub fn main() u8 {
+        \\    const r = compute(10);
+        \\    if (r == 57) {
+        \\        return 0;
+        \\    }
+        \\    return 1;
+        \\}
+        \\
+    ;
+
+    const raw_tmp = try std.os.tmp.uniqueName(gpa, "gigc-e2e-exe");
+    defer gpa.free(u8, move raw_tmp);
+    const out_bin = try std.fmt.allocPrint(gpa, "{s}.bin", .{raw_tmp.asSlice()[0 .. raw_tmp.len - 1]});
+    defer gpa.free(u8, move out_bin);
+    defer std.fs.cwd().deleteFile(out_bin.asSlice()) catch {};
+
+    const res = try Compilation.build(gpa, .{
+        .root_src_path = "e2e_prog.gig",
+        .root_src_bytes = prog_src,
+        .out_path = out_bin.asSlice(),
+        .output_mode = .Exe,
+    });
+    defer res.deinit();
+    try std.testing.expect(res == .success);
+
+    const run_res = try std.process.Child.run(gpa, &.{out_bin.asSlice()}, 64 * 1024);
+    defer gpa.free(u8, move run_res.stdout);
+    defer gpa.free(u8, move run_res.stderr);
+    try std.testing.expect(run_res.term.success());
+    _ = mem;
+    _ = Air;
+}
+
+test "Compilation end-to-end: test runner binary compiles and executes multiple Gig tests" {
+    const gpa = std.testing.allocator;
+
+    const test_src =
+        \\pub fn square(x: u32) u32 {
+        \\    return x * x;
+        \\}
+        \\
+        \\test "square 6" {
+        \\    if (square(6) != 36) unreachable;
+        \\}
+        \\
+        \\test "square 9" {
+        \\    if (square(9) != 81) unreachable;
+        \\}
+        \\
+    ;
+
+    const raw_tmp = try std.os.tmp.uniqueName(gpa, "gigc-e2e-test");
+    defer gpa.free(u8, move raw_tmp);
+    const out_bin = try std.fmt.allocPrint(gpa, "{s}.bin", .{raw_tmp.asSlice()[0 .. raw_tmp.len - 1]});
+    defer gpa.free(u8, move out_bin);
+    defer std.fs.cwd().deleteFile(out_bin.asSlice()) catch {};
+
+    const res = try Compilation.build(gpa, .{
+        .root_src_path = "e2e_tests.gig",
+        .root_src_bytes = test_src,
+        .out_path = out_bin.asSlice(),
+        .is_test = true,
+    });
+    defer res.deinit();
+    try std.testing.expect(res == .success);
+
+    const run_res = try std.process.Child.run(gpa, &.{out_bin.asSlice()}, 64 * 1024);
+    defer gpa.free(u8, move run_res.stdout);
+    defer gpa.free(u8, move run_res.stderr);
+    try std.testing.expect(run_res.term.success());
+    try std.testing.expectEqualStrings("All 2 tests passed.\n", run_res.stdout.asSlice());
+}
+
+test "Compilation end-to-end: Gig/Check rejects use-after-move and unconsumed must_consume types" {
+    const gpa = std.testing.allocator;
+
+    const uam_src =
+        \\pub const Handle = struct {
+        \\    fd: i32,
+        \\};
+        \\
+        \\pub fn consume(h: unique Handle) i32 {
+        \\    return h.fd;
+        \\}
+        \\
+        \\pub fn main() u8 {
+        \\    const h: unique Handle = Handle{ .fd = 3 };
+        \\    _ = consume(move h);
+        \\    _ = consume(move h);
+        \\    return 0;
+        \\}
+        \\
+    ;
+    const uam_res = try Compilation.build(gpa, .{
+        .root_src_path = "bad_uam.gig",
+        .root_src_bytes = uam_src,
+        .no_emit_bin = true,
+    });
+    defer uam_res.deinit();
+    try std.testing.expect(uam_res == .compile_errors);
+
+    const mc_src =
+        \\pub const LinearToken = struct(.must_consume) {
+        \\    id: u32,
+        \\};
+        \\
+        \\pub fn main() u8 {
+        \\    const tok = LinearToken{ .id = 7 };
+        \\    _ = tok.id;
+        \\    return 0;
+        \\}
+        \\
+    ;
+    const mc_res = try Compilation.build(gpa, .{
+        .root_src_path = "bad_must_consume.gig",
+        .root_src_bytes = mc_src,
+        .no_emit_bin = true,
+    });
+    defer mc_res.deinit();
+    try std.testing.expect(mc_res == .compile_errors);
+
+    const escape_src =
+        \\pub fn dangling() &u32 {
+        \\    const x: u32 = 42;
+        \\    return &x;
+        \\}
+        \\
+        \\pub fn main() u8 {
+        \\    _ = dangling();
+        \\    return 0;
+        \\}
+        \\
+    ;
+    const esc_res = try Compilation.build(gpa, .{
+        .root_src_path = "bad_escape.gig",
+        .root_src_bytes = escape_src,
+        .no_emit_bin = true,
+    });
+    defer esc_res.deinit();
+    try std.testing.expect(esc_res == .compile_errors);
+
+    const raw_deref_src =
+        \\pub fn readRaw(p: *raw u32) u32 {
+        \\    return p.*;
+        \\}
+        \\
+        \\pub fn main() u8 {
+        \\    _ = readRaw(undefined);
+        \\    return 0;
+        \\}
+        \\
+    ;
+    const raw_res = try Compilation.build(gpa, .{
+        .root_src_path = "bad_raw.gig",
+        .root_src_bytes = raw_deref_src,
+        .no_emit_bin = true,
+    });
+    defer raw_res.deinit();
+    try std.testing.expect(raw_res == .compile_errors);
+}

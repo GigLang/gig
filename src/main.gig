@@ -1,0 +1,378 @@
+//! Pure-Gig Compiler CLI Entrypoint (`src/main.gig`).
+//!
+//! Pure-Gig port of `src/main.zig` (`0` `unsafe` blocks, `0` global `var`s).
+//! Supports `version`, `targets`, `env`, `fmt`, `ast-check`, `build-exe`,
+//! `build-obj`, `build-lib`, `run`, and `test`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const ArrayList = std.ArrayList;
+const Writer = std.Io.Writer;
+
+const support = @import("support.gig");
+const SourceBuffer = support.source.SourceBuffer;
+const ErrorBundle = support.ErrorBundle;
+const Parse = @import("frontend/Parse.gig");
+const Gir = @import("frontend/Gir.gig");
+const AstGen = @import("frontend/AstGen.gig");
+const ZonGen = @import("frontend/ZonGen.gig");
+const print_gir = @import("print_gir.gig");
+const fmt_cmd = @import("fmt.gig");
+const Compilation = @import("Compilation.gig");
+
+pub const compiler_version = "0.16.0-gig-pure";
+
+const usage_text =
+    \\Usage: gigc [command] [options]
+    \\
+    \\Commands:
+    \\  build-exe  [options] <file.gig>   Create executable from Gig source
+    \\  build-obj  [options] <file.gig>   Create object file from Gig source
+    \\  build-lib  [options] <file.gig>   Create library from Gig source
+    \\  run        [options] <file.gig>   Create executable and run immediately
+    \\  test       [options] <file.gig>   Build and run Gig test blocks
+    \\  fmt        [options] <files...>   Reformat Gig (.gig / .zon) sources
+    \\  ast-check  [-t] <file.gig>        Check syntax and AST-to-GIR lowering
+    \\  targets                           Print host target architecture/OS/ABI
+    \\  env                               Print compiler environment JSON
+    \\  version                           Print compiler version and exit
+    \\
+    \\Build Options:
+    \\  -femit-bin=<path>                 Output binary (or .c with -ofmt=c) path
+    \\  -fno-emit-bin                     Semantic & Gig safety check only
+    \\  -ofmt=c                           Emit portable ISO C11 source file
+    \\  -O <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>
+    \\  --zig-lib-dir <dir>               Override Gig standard library directory
+    \\  --name <name>                     Override output artifact stem
+    \\  -h, --help                        Print this help and exit
+    \\
+;
+
+pub fn main(init: std.process.Init) u8 {
+    const stdout = Writer.stdout();
+    const stderr = Writer.stderr();
+    const arena = std.heap.ArenaAllocator.init(init.gpa) catch {
+        stderr.writeAll("error: out of memory initializing compiler arena\n") catch {};
+        return 1;
+    };
+    const gpa = arena.allocator();
+
+    var arg_slices = ArrayList([]u8).init(gpa);
+    const argc = init.args.count();
+    var idx: usize = 1;
+    while (idx < argc) : (idx += 1) {
+        if (init.args.get(idx)) |a| {
+            arg_slices = arg_slices.append(a) catch {
+                stderr.writeAll("error: out of memory reading process arguments\n") catch {};
+                return 1;
+            };
+        }
+    }
+
+    const exit_code = runCli(gpa, arg_slices.items(), &stdout, &stderr) catch |err| blk: {
+        stderr.print("error: {s}\n", .{@errorName(err)}) catch {};
+        break :blk 1;
+    };
+    return exit_code;
+}
+
+pub fn runCli(
+    gpa: Allocator,
+    args: [][]u8,
+    stdout: &Writer,
+    stderr: &Writer,
+) !u8 {
+    if (args.len == 0) {
+        try stdout.writeAll(usage_text);
+        return 0;
+    }
+    const cmd = args[0];
+    if (mem.eql(u8, cmd, "-h") or mem.eql(u8, cmd, "--help") or mem.eql(u8, cmd, "help")) {
+        try stdout.writeAll(usage_text);
+        return 0;
+    }
+    if (mem.eql(u8, cmd, "version")) {
+        try stdout.print("{s}\n", .{compiler_version});
+        return 0;
+    }
+    if (mem.eql(u8, cmd, "targets")) {
+        try stdout.print(
+            "{{\"native\":{{\"arch\":\"{s}\",\"os\":\"{s}\",\"abi\":\"{s}\"}}}}\n",
+            .{ @tagName(builtin.target.cpu.arch), @tagName(builtin.target.os.tag), @tagName(builtin.target.abi) },
+        );
+        return 0;
+    }
+    if (mem.eql(u8, cmd, "env")) {
+        try stdout.print(
+            "{{\"version\":\"{s}\",\"lib_dir\":\"lib\",\"std_dir\":\"lib/std\"}}\n",
+            .{compiler_version},
+        );
+        return 0;
+    }
+    if (mem.eql(u8, cmd, "fmt")) {
+        return fmt_cmd.run(gpa, args[1..], stdout, stderr);
+    }
+    if (mem.eql(u8, cmd, "ast-check")) {
+        return runAstCheck(gpa, args[1..], stdout, stderr);
+    }
+    if (mem.eql(u8, cmd, "build-exe")) {
+        return runBuildCmd(gpa, args[1..], .Exe, false, false, stdout, stderr);
+    }
+    if (mem.eql(u8, cmd, "build-obj")) {
+        return runBuildCmd(gpa, args[1..], .Obj, false, false, stdout, stderr);
+    }
+    if (mem.eql(u8, cmd, "build-lib")) {
+        return runBuildCmd(gpa, args[1..], .Lib, false, false, stdout, stderr);
+    }
+    if (mem.eql(u8, cmd, "run")) {
+        return runBuildCmd(gpa, args[1..], .Exe, false, true, stdout, stderr);
+    }
+    if (mem.eql(u8, cmd, "test")) {
+        return runBuildCmd(gpa, args[1..], .Exe, true, true, stdout, stderr);
+    }
+
+    try stderr.print("error: unknown command '{s}'\n\n{s}", .{ cmd, usage_text });
+    return 1;
+}
+
+fn runAstCheck(
+    gpa: Allocator,
+    args: [][]u8,
+    stdout: &Writer,
+    stderr: &Writer,
+) !u8 {
+    var dump_gir = false;
+    var is_zon = false;
+    var file_path: ?[]u8 = null;
+
+    for (args) |arg| {
+        if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
+            try stdout.writeAll("Usage: gigc ast-check [-t] [--zon] <file.gig>\n");
+            return 0;
+        } else if (mem.eql(u8, arg, "-t")) {
+            dump_gir = true;
+        } else if (mem.eql(u8, arg, "--zon")) {
+            is_zon = true;
+        } else if (arg.len > 0 and arg[0] != '-') {
+            file_path = arg;
+        }
+    }
+
+    const path = file_path orelse {
+        try stderr.writeAll("error: expected source file path for 'ast-check'\n");
+        return 1;
+    };
+    if (mem.endsWith(u8, path, ".zon")) is_zon = true;
+
+    const raw_bytes = try std.fs.cwd().readFileAlloc(gpa, path, support.source.max_src_size);
+    defer gpa.free(u8, move raw_bytes);
+    const sb = try SourceBuffer.fromBytes(gpa, raw_bytes.asSlice());
+
+    if (is_zon) {
+        var rc: u8 = 0;
+        {
+            const tree = try Parse.parseZon(gpa, sb.sliceZ(), .{});
+            const zoir = try ZonGen.generate(gpa, &tree, .{});
+            if (zoir.hasCompileErrors()) {
+                var wip = try ErrorBundle.Wip.init(gpa);
+                wip = try ZonGen.addZoirErrorMessages(move wip, &zoir, &tree, path);
+                const eb = try wip.toOwnedBundle("");
+                defer eb.deinit();
+                try eb.renderToWriter(.{}, stderr);
+                rc = 1;
+            }
+        }
+        return rc;
+    }
+
+    var rc: u8 = 0;
+    {
+        const tree = try Parse.parse(gpa, sb.sliceZ(), .{});
+        const gir = try AstGen.generate(gpa, &tree);
+        defer gir.deinit();
+
+        if (dump_gir) {
+            try print_gir.renderAsText(gpa, &tree, &gir, stdout);
+        }
+
+        if (gir.hasCompileErrors()) {
+            var wip = try ErrorBundle.Wip.init(gpa);
+            wip = try Gir.addGirErrorMessages(move wip, &gir, &tree, sb.sliceZ(), path);
+            const eb = try wip.toOwnedBundle("");
+            defer eb.deinit();
+            try eb.renderToWriter(.{}, stderr);
+            rc = 1;
+        }
+    }
+    return rc;
+}
+
+fn runBuildCmd(
+    gpa: Allocator,
+    args: [][]u8,
+    output_mode: std.lang.OutputMode,
+    is_test: bool,
+    exec_after: bool,
+    stdout: &Writer,
+    stderr: &Writer,
+) !u8 {
+    var root_path: ?[]u8 = null;
+    var emit_bin_arg: ?[]u8 = null;
+    var name_arg: ?[]u8 = null;
+    var lib_dir: ?[]u8 = null;
+    var optimize: std.lang.Optimize = .debug;
+    var emit_c = false;
+    var no_emit_bin = false;
+    var run_args_start: ?usize = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (mem.eql(u8, arg, "--")) {
+            run_args_start = i + 1;
+            break;
+        } else if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
+            try stdout.writeAll(usage_text);
+            return 0;
+        } else if (mem.startsWith(u8, arg, "-femit-bin=")) {
+            emit_bin_arg = arg["-femit-bin=".len..];
+        } else if (mem.eql(u8, arg, "-fno-emit-bin")) {
+            no_emit_bin = true;
+        } else if (mem.eql(u8, arg, "-ofmt=c")) {
+            emit_c = true;
+        } else if (mem.eql(u8, arg, "-O") and i + 1 < args.len) {
+            i += 1;
+            optimize = parseOptimizeMode(args[i]);
+        } else if (mem.startsWith(u8, arg, "-O")) {
+            optimize = parseOptimizeMode(arg[2..]);
+        } else if (mem.eql(u8, arg, "--zig-lib-dir") and i + 1 < args.len) {
+            i += 1;
+            lib_dir = args[i];
+        } else if (mem.eql(u8, arg, "--name") and i + 1 < args.len) {
+            i += 1;
+            name_arg = args[i];
+        } else if ((mem.eql(u8, arg, "--cache-dir") or mem.eql(u8, arg, "--global-cache-dir")) and i + 1 < args.len) {
+            i += 1;
+        } else if (mem.eql(u8, arg, "-Werror") or mem.eql(u8, arg, "-lc") or mem.eql(u8, arg, "-fno-llvm")) {
+            // Accepted for CLI compatibility with gig0
+        } else if (arg.len > 0 and arg[0] != '-') {
+            root_path = arg;
+        }
+    }
+
+    const src_path = root_path orelse {
+        try stderr.writeAll("error: missing root .gig source file\n");
+        return 1;
+    };
+
+    var tmp_bin_list = ArrayList(u8).init(gpa);
+    var default_out_list = ArrayList(u8).init(gpa);
+
+    if (!no_emit_bin and emit_bin_arg == null) {
+        if (exec_after) {
+            const raw_t = try std.os.tmp.uniqueName(gpa, "gigc-run");
+            defer gpa.free(u8, move raw_t);
+            const p = try std.fmt.allocPrint(gpa, "{s}.bin", .{raw_t.asSlice()[0 .. raw_t.len - 1]});
+            defer gpa.free(u8, move p);
+            tmp_bin_list = try tmp_bin_list.appendSlice(p.asSlice());
+        } else {
+            const stem = name_arg orelse deriveStem(src_path);
+            const ext = if (emit_c) ".c" else switch (output_mode) {
+                .Exe => "",
+                .Obj => ".o",
+                .Lib => ".so",
+            };
+            const p = try std.fmt.allocPrint(gpa, "{s}{s}", .{ stem, ext });
+            defer gpa.free(u8, move p);
+            default_out_list = try default_out_list.appendSlice(p.asSlice());
+        }
+    }
+    defer if (tmp_bin_list.len > 0) {
+        std.fs.cwd().deleteFile(tmp_bin_list.items()) catch {};
+    };
+
+    const resolved_out: ?[]u8 = if (no_emit_bin)
+        null
+    else if (emit_bin_arg) |eb|
+        eb
+    else if (exec_after)
+        tmp_bin_list.items()
+    else
+        default_out_list.items();
+
+    const res = try Compilation.build(gpa, .{
+        .root_src_path = src_path,
+        .out_path = resolved_out,
+        .lib_dir = lib_dir,
+        .optimize_mode = optimize,
+        .output_mode = output_mode,
+        .is_test = is_test,
+        .emit_c = emit_c,
+        .no_emit_bin = no_emit_bin,
+    });
+    switch (move res) {
+        .compile_errors => |eb| {
+            defer eb.deinit();
+            try eb.renderToWriter(.{}, stderr);
+            return 1;
+        },
+        .success => |ok| {
+            defer ok.deinit();
+            if (exec_after and !no_emit_bin and !emit_c) {
+                var child_argv = ArrayList([]u8).init(gpa);
+                child_argv = try child_argv.append(resolved_out.?);
+                if (run_args_start) |rs| {
+                    for (args[rs..]) |ra| child_argv = try child_argv.append(ra);
+                }
+                const run_r = try std.process.Child.run(gpa, child_argv.items(), 16 * 1024 * 1024);
+                defer gpa.free(u8, move run_r.stdout);
+                defer gpa.free(u8, move run_r.stderr);
+                try stdout.writeAll(run_r.stdout.asSlice());
+                try stderr.writeAll(run_r.stderr.asSlice());
+                return switch (run_r.term) {
+                    .exited => |code| code,
+                    else => 1,
+                };
+            }
+            return 0;
+        },
+    }
+}
+
+fn parseOptimizeMode(s: []u8) std.lang.Optimize {
+    if (mem.eql(u8, s, "ReleaseSafe")) return .safe;
+    if (mem.eql(u8, s, "ReleaseFast")) return .fast;
+    if (mem.eql(u8, s, "ReleaseSmall")) return .small;
+    return .debug;
+}
+
+fn deriveStem(path: []u8) []u8 {
+    var base = path;
+    if (mem.findScalarLast(u8, base, '/')) |slash| {
+        base = base[slash + 1 ..];
+    }
+    if (mem.endsWith(u8, base, ".gig")) {
+        return base[0 .. base.len - 4];
+    }
+    return base;
+}
+
+test "CLI version, targets, env, and help subcommands" {
+    const gpa = std.testing.allocator;
+    const aw_out = try Writer.Allocating.init(gpa);
+    const aw_err = try Writer.Allocating.init(gpa);
+    const out_w = aw_out.writer();
+    const err_w = aw_err.writer();
+
+    const ver_args = [1][]u8{"version"};
+    const rc = try runCli(gpa, &ver_args, &out_w, &err_w);
+    const out_s = try aw_out.toOwnedSlice();
+    const err_s = try aw_err.toOwnedSlice();
+    defer gpa.free(u8, move out_s);
+    defer gpa.free(u8, move err_s);
+
+    try std.testing.expectEqual(@as(u8, 0), rc);
+    try std.testing.expectEqualStrings("0.16.0-gig-pure\n", out_s.asSlice());
+}

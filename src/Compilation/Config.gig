@@ -1,0 +1,1320 @@
+//! Resolved global compilation configuration (`src/Compilation/Config.gig`).
+//!
+//! Pure-Gig port of `src/Compilation/Config.zig`. Resolves user-specified
+//! compilation options into concrete target-validated settings for `Compilation`
+//! and `Module` creation (`OutputMode`, `LinkMode`, `Optimize`, `CompilerBackend`,
+//! `UnwindTables`, `CodeModel`, PIC/PIE, LTO, debug/strip formats, sanitizers).
+
+const std = @import("std");
+const root = @import("root");
+
+pub const default_have_llvm: bool = if (@hasDecl(root, "build_options"))
+    root.build_options.have_llvm
+else
+    false;
+
+pub const Config = @This();
+
+have_zcu: bool,
+output_mode: std.lang.OutputMode,
+link_mode: std.lang.LinkMode,
+link_libc: bool,
+link_libcpp: bool,
+link_libunwind: bool,
+any_c_source_files: bool,
+any_unwind_tables: bool,
+any_non_single_threaded: bool,
+any_error_tracing: bool,
+any_sanitize_thread: bool,
+any_sanitize_c: SanitizeC,
+any_fuzz: bool,
+backend: std.lang.CompilerBackend,
+use_llvm: bool,
+use_lib_llvm: bool,
+use_lld: bool,
+c_frontend: CFrontend,
+use_new_linker: bool,
+pie: bool,
+lto: LtoMode,
+incremental: bool,
+wasi_exec_model: std.lang.WasiExecModel,
+import_memory: bool,
+export_memory: bool,
+shared_memory: bool,
+is_test: bool,
+debug_format: DebugFormat,
+root_optimize_mode: std.lang.Optimize,
+root_strip: bool,
+root_error_tracing: bool,
+root_pic: bool,
+root_unwind_tables: std.lang.UnwindTables,
+root_code_model: std.lang.CodeModel,
+dll_export_fns: bool,
+rdynamic: bool,
+san_cov_trace_pc_guard: bool,
+
+pub const CFrontend = enum { clang, aro };
+
+pub const DwarfFormat = enum { @"32", @"64" };
+
+pub const DebugFormat = union(enum) {
+    strip,
+    dwarf: DwarfFormat,
+    code_view,
+};
+
+pub const SanitizeC = enum {
+    off,
+    trap,
+    full,
+};
+
+pub const LtoMode = enum {
+    none,
+    full,
+    thin,
+};
+
+pub const BackendFeature = enum {
+    panic_fn,
+    error_return_trace,
+    is_named_enum_value,
+    error_set_has_value,
+    field_reordering,
+    separate_thread,
+};
+
+pub const ResolvedTarget = struct {
+    result: std.Target,
+    is_native_os: bool = false,
+    is_native_abi: bool = false,
+    is_explicit_dynamic_linker: bool = false,
+};
+
+pub const ResolveOptions = struct {
+    output_mode: std.lang.OutputMode,
+    resolved_target: ResolvedTarget,
+    is_test: bool = false,
+    have_zcu: bool = true,
+    emit_bin: bool = true,
+    have_llvm: bool = default_have_llvm,
+    root_optimize_mode: ?std.lang.Optimize = null,
+    root_strip: ?bool = null,
+    root_error_tracing: ?bool = null,
+    root_pic: ?bool = null,
+    root_unwind_tables: ?std.lang.UnwindTables = null,
+    root_code_model: ?std.lang.CodeModel = null,
+    wasm_has_atomics_and_bulk_memory: bool = false,
+    link_mode: ?std.lang.LinkMode = null,
+    ensure_libc_on_non_freestanding: bool = false,
+    ensure_libcpp_on_non_freestanding: bool = false,
+    any_non_single_threaded: bool = false,
+    any_sanitize_thread: bool = false,
+    any_sanitize_c: SanitizeC = .off,
+    any_fuzz: bool = false,
+    any_unwind_tables: bool = false,
+    any_dyn_libs: bool = false,
+    any_c_source_files: bool = false,
+    any_non_stripped: bool = false,
+    any_error_tracing: bool = false,
+    emit_llvm_ir: bool = false,
+    emit_llvm_bc: bool = false,
+    link_libc: ?bool = null,
+    link_libcpp: ?bool = null,
+    link_libunwind: ?bool = null,
+    use_llvm: ?bool = null,
+    use_lib_llvm: ?bool = null,
+    use_lld: ?bool = null,
+    use_clang: ?bool = null,
+    use_new_linker: ?bool = null,
+    pie: ?bool = null,
+    lto: ?LtoMode = null,
+    incremental: bool = false,
+    wasi_exec_model: ?std.lang.WasiExecModel = null,
+    import_memory: ?bool = null,
+    export_memory: ?bool = null,
+    shared_memory: ?bool = null,
+    debug_format: ?DebugFormat = null,
+    dll_export_fns: ?bool = null,
+    rdynamic: ?bool = null,
+    san_cov_trace_pc_guard: bool = false,
+};
+
+pub const Options = ResolveOptions;
+
+pub const ResolveError = error{
+    WasiExecModelRequiresWasi,
+    SharedMemoryIsWasmOnly,
+    ObjectFilesCannotShareMemory,
+    SharedMemoryRequiresAtomicsAndBulkMemory,
+    ThreadsRequireSharedMemory,
+    EmittingLlvmModuleRequiresLlvmBackend,
+    LlvmLacksTargetSupport,
+    ZigLacksTargetSupport,
+    EmittingBinaryRequiresLlvmLibrary,
+    LldIncompatibleObjectFormat,
+    LldIncompatibleWithSelfHostedBackend,
+    LtoRequiresLld,
+    SanitizeThreadRequiresLibCpp,
+    LibCRequiresLibUnwind,
+    LibCppRequiresLibUnwind,
+    LibCppRequiresLibC,
+    LibUnwindRequiresLibC,
+    TargetCannotDynamicLink,
+    TargetCannotStaticLinkExecutables,
+    LibCRequiresDynamicLinking,
+    SharedLibrariesRequireDynamicLinking,
+    DynamicLinkingWithLldRequiresSharedLibraries,
+    ExportMemoryAndDynamicIncompatible,
+    DynamicLibraryPrecludesPie,
+    TargetRequiresPie,
+    SanitizeThreadRequiresPie,
+    SanitizeThreadRequiresLlvmBackend,
+    TargetRequiresPic,
+    PieRequiresPic,
+    DynamicLinkingRequiresPic,
+    UnsupportedCodeModel,
+    BackendLacksErrorTracing,
+    LlvmLibraryUnavailable,
+    LldUnavailable,
+    ClangUnavailable,
+    DllExportFnsRequiresWindows,
+    NewLinkerIncompatibleWithLld,
+    NewLinkerIncompatibleObjectFormat,
+};
+
+pub fn resolve(options: ResolveOptions) ResolveError!Config {
+    const target = &options.resolved_target.result;
+
+    // WASI-only. Resolve the optional exec-model option, defaults to command.
+    if (target.os.tag != .wasi and options.wasi_exec_model != null)
+        return error.WasiExecModelRequiresWasi;
+    const wasi_exec_model = options.wasi_exec_model orelse .command;
+
+    const shared_memory = b: {
+        if (!target.cpu.arch.isWasm()) {
+            if (options.shared_memory == true) return error.SharedMemoryIsWasmOnly;
+            break :b false;
+        }
+        if (options.output_mode == .Obj) {
+            if (options.shared_memory == true) return error.ObjectFilesCannotShareMemory;
+            break :b false;
+        }
+        if (!options.wasm_has_atomics_and_bulk_memory) {
+            if (options.shared_memory == true)
+                return error.SharedMemoryRequiresAtomicsAndBulkMemory;
+            break :b false;
+        }
+        if (options.any_non_single_threaded) {
+            if (options.shared_memory == false)
+                return error.ThreadsRequireSharedMemory;
+            break :b true;
+        }
+        break :b options.shared_memory orelse false;
+    };
+
+    const use_lib_llvm = b: {
+        if (!options.have_llvm) {
+            if (options.use_lib_llvm == true) return error.LlvmLibraryUnavailable;
+            break :b false;
+        }
+        break :b options.use_lib_llvm orelse true;
+    };
+
+    const root_optimize_mode = options.root_optimize_mode orelse .debug;
+
+    const c_frontend: CFrontend = b: {
+        if (!options.have_llvm) {
+            if (options.use_clang == true) return error.ClangUnavailable;
+            break :b .aro;
+        }
+        if (options.use_clang) |clang| {
+            break :b if (clang) .clang else .aro;
+        }
+        break :b .clang;
+    };
+
+    const link_libcpp = b: {
+        if (options.link_libcpp == true) break :b true;
+        if (options.any_sanitize_thread) {
+            if (options.link_libcpp == false) return error.SanitizeThreadRequiresLibCpp;
+            break :b true;
+        }
+        if (options.ensure_libcpp_on_non_freestanding and target.os.tag != .freestanding)
+            break :b true;
+
+        break :b false;
+    };
+
+    const link_libc = b: {
+        if (link_libcpp) {
+            if (options.link_libc == false) return error.LibCppRequiresLibC;
+            break :b true;
+        }
+        if (options.link_libunwind == true) {
+            if (options.link_libc == false) return error.LibUnwindRequiresLibC;
+            break :b true;
+        }
+        if (options.link_libc) |x| break :b x;
+        if (options.ensure_libc_on_non_freestanding and target.os.tag != .freestanding)
+            break :b true;
+
+        break :b targetRequiresLibC(target);
+    };
+
+    const link_mode = b: {
+        const explicitly_exe_or_dyn_lib = switch (options.output_mode) {
+            .Obj => false,
+            .Lib => (options.link_mode orelse .static) == .dynamic,
+            .Exe => true,
+        };
+
+        if (!canDynamicLink(target)) {
+            if (options.link_mode == .dynamic) return error.TargetCannotDynamicLink;
+            break :b .static;
+        }
+        if (!canStaticLinkExe(target) and options.output_mode == .Exe) {
+            if (options.link_mode == .static) return error.TargetCannotStaticLinkExecutables;
+            break :b .dynamic;
+        }
+        if (explicitly_exe_or_dyn_lib and link_libc and
+            (requiresLibC(target) or
+                ((isGnuLibC(target) or isFreeBSDLibC(target) or isNetBSDLibC(target) or isOpenBSDLibC(target)) and
+                    !options.resolved_target.is_native_abi)))
+        {
+            if (options.link_mode == .static) return error.LibCRequiresDynamicLinking;
+            break :b .dynamic;
+        }
+
+        if (options.link_mode) |lm| break :b lm;
+
+        if (options.any_dyn_libs) break :b .dynamic;
+
+        if (explicitly_exe_or_dyn_lib and link_libc) {
+            if (options.resolved_target.is_native_abi and (isGnuLibC(target) or isMuslLibC(target))) {
+                break :b .dynamic;
+            }
+            if (isFreeBSDLibC(target) or isNetBSDLibC(target) or isOpenBSDLibC(target)) {
+                break :b .dynamic;
+            }
+        }
+
+        break :b .static;
+    };
+
+    const link_libunwind = b: {
+        if (options.output_mode == .Exe and link_libc and libCNeedsLibUnwind(target, link_mode)) {
+            if (options.link_libunwind == false) return error.LibCRequiresLibUnwind;
+            break :b true;
+        }
+        if (link_libcpp and libCxxNeedsLibUnwind(target)) {
+            if (options.link_libunwind == false) return error.LibCppRequiresLibUnwind;
+            break :b true;
+        }
+        break :b options.link_libunwind orelse false;
+    };
+
+    const import_memory = options.import_memory orelse (options.output_mode == .Obj);
+    const export_memory = b: {
+        if (link_mode == .dynamic) {
+            if (options.export_memory == true) return error.ExportMemoryAndDynamicIncompatible;
+            break :b false;
+        }
+        if (options.export_memory) |x| break :b x;
+        break :b !import_memory;
+    };
+
+    const is_dyn_lib = switch (options.output_mode) {
+        .Obj, .Exe => false,
+        .Lib => link_mode == .dynamic,
+    };
+
+    const use_llvm = b: {
+        if (!options.have_zcu) break :b false;
+
+        if (options.emit_llvm_ir or options.emit_llvm_bc) {
+            if (options.use_llvm == false)
+                return error.EmittingLlvmModuleRequiresLlvmBackend;
+            if (!hasLlvmSupport(target, target.ofmt))
+                return error.LlvmLacksTargetSupport;
+
+            break :b true;
+        }
+
+        if (!hasLlvmSupport(target, target.ofmt)) {
+            if (options.use_llvm == true) return error.LlvmLacksTargetSupport;
+            break :b false;
+        }
+
+        if (zigBackend(target, false) == .other) {
+            if (options.use_llvm == false) return error.ZigLacksTargetSupport;
+            break :b true;
+        }
+
+        if (options.any_sanitize_thread) {
+            if (options.use_llvm == false) return error.SanitizeThreadRequiresLlvmBackend;
+            break :b true;
+        }
+
+        if (options.use_llvm) |x| break :b x;
+
+        if (!use_lib_llvm and options.emit_bin) break :b false;
+
+        if (root_optimize_mode != .debug) break :b true;
+
+        if (isDarwin(target) and is_dyn_lib) break :b true;
+
+        break :b !selfHostedBackendIsAsRobustAsLlvm(target);
+    };
+    const backend = zigBackend(target, use_llvm);
+
+    if (options.emit_bin and options.have_zcu) {
+        if (!use_lib_llvm and use_llvm) {
+            return error.EmittingBinaryRequiresLlvmLibrary;
+        }
+
+        if (backend == .other) {
+            return error.ZigLacksTargetSupport;
+        }
+    }
+
+    const use_lld = b: {
+        if (!hasLldSupport(target.ofmt)) {
+            if (options.use_lld == true) return error.LldIncompatibleObjectFormat;
+            break :b false;
+        }
+
+        if (!options.have_llvm) {
+            if (options.use_lld == true) return error.LldUnavailable;
+            break :b false;
+        }
+
+        if (options.lto != null and options.lto != .none) {
+            if (options.use_lld == false) return error.LtoRequiresLld;
+            break :b true;
+        }
+
+        if (options.have_zcu and !use_llvm) {
+            if (options.use_lld == true) return error.LldIncompatibleWithSelfHostedBackend;
+            break :b false;
+        }
+
+        if (options.use_lld) |x| break :b x;
+
+        if (options.use_new_linker == true) break :b false;
+
+        if (options.use_new_linker == null and preferNewLinkerOverLld(target)) {
+            break :b false;
+        }
+
+        if (!options.have_zcu) break :b true;
+
+        break :b use_llvm;
+    };
+
+    switch (options.output_mode) {
+        .Exe => if (options.any_dyn_libs) {
+            if (link_mode == .static) return error.SharedLibrariesRequireDynamicLinking;
+        } else if (use_lld and !link_libc and !link_libcpp and !link_libunwind) {
+            if (link_mode == .dynamic) return error.DynamicLinkingWithLldRequiresSharedLibraries;
+        },
+        .Lib, .Obj => {},
+    }
+
+    const use_new_linker = b: {
+        if (use_lld) {
+            if (options.use_new_linker == true) return error.NewLinkerIncompatibleWithLld;
+            break :b false;
+        }
+
+        if (!hasNewLinker(target.ofmt)) {
+            if (options.use_new_linker == true) return error.NewLinkerIncompatibleObjectFormat;
+            break :b false;
+        }
+
+        if (options.use_new_linker) |x| break :b x;
+
+        if (preferNewLinkerOverLld(target)) break :b true;
+
+        break :b options.incremental;
+    };
+
+    const pie = b: {
+        switch (options.output_mode) {
+            .Exe => if (requiresPie(target, link_mode)) {
+                if (options.pie == false) return error.TargetRequiresPie;
+                break :b true;
+            },
+            .Lib => if (link_mode == .dynamic) {
+                if (options.pie == true) return error.DynamicLibraryPrecludesPie;
+                break :b false;
+            },
+            .Obj => {},
+        }
+        if (options.any_sanitize_thread) {
+            if (options.pie == false) return error.SanitizeThreadRequiresPie;
+            break :b true;
+        }
+        if (options.pie) |p| break :b p;
+        break :b if (options.output_mode == .Exe) defaultPie(target) else false;
+    };
+
+    const root_pic = b: {
+        if (requiresPic(target, link_libc)) {
+            if (options.root_pic == false) return error.TargetRequiresPic;
+            break :b true;
+        }
+        if (pie) {
+            if (options.root_pic == false) return error.PieRequiresPic;
+            break :b true;
+        }
+        if (link_mode == .dynamic and requiresPicForDynamicLink(target)) {
+            if (options.root_pic == false) return error.DynamicLinkingRequiresPic;
+            break :b true;
+        }
+        if (options.root_pic) |p| break :b p;
+        break :b defaultPie(target);
+    };
+
+    const lto: LtoMode = b: {
+        if (!use_lld) {
+            if (options.lto != null and options.lto != .none) return error.LtoRequiresLld;
+            break :b .none;
+        }
+        if (options.lto) |x| break :b x;
+        break :b .none;
+    };
+
+    const root_strip = b: {
+        if (options.root_strip) |x| break :b x;
+        if (root_optimize_mode == .small) break :b true;
+        if (!hasDebugInfo(target)) break :b true;
+        break :b false;
+    };
+
+    const debug_format: DebugFormat = b: {
+        if (root_strip and !options.any_non_stripped) break :b .strip;
+        if (options.debug_format) |x| break :b x;
+        break :b switch (target.ofmt) {
+            .elf, .macho, .wasm, .goff, .xcoff => .{ .dwarf = .@"32" },
+            .coff => .code_view,
+            .c => switch (target.os.tag) {
+                .windows, .uefi => .code_view,
+                else => .{ .dwarf = .@"32" },
+            },
+            .spirv, .hex, .@"raw", .plan9 => .strip,
+        };
+    };
+
+    const root_unwind_tables = options.root_unwind_tables orelse
+        defaultUnwindTables(target, link_libunwind, options.any_sanitize_thread);
+    const any_unwind_tables = options.any_unwind_tables or
+        (if (options.root_unwind_tables) |uwt| uwt != .none else false);
+
+    const root_code_model = try resolveCodeModel(target, options.root_code_model);
+
+    const backend_supports_error_tracing = backendSupportsFeature(backend, .error_return_trace);
+
+    const root_error_tracing = b: {
+        if (options.root_error_tracing) |x| break :b x;
+        if (root_strip) break :b false;
+        if (!backend_supports_error_tracing) break :b false;
+        break :b switch (root_optimize_mode) {
+            .debug => true,
+            .safe, .fast, .small => false,
+        };
+    };
+
+    const any_error_tracing = root_error_tracing or options.any_error_tracing;
+    if (any_error_tracing and !backend_supports_error_tracing)
+        return error.BackendLacksErrorTracing;
+
+    const rdynamic = options.rdynamic orelse false;
+
+    const dll_export_fns = b: {
+        if (target.os.tag != .windows) {
+            if (options.dll_export_fns == true)
+                return error.DllExportFnsRequiresWindows;
+            break :b false;
+        }
+        if (options.dll_export_fns) |x| break :b x;
+        if (rdynamic) break :b true;
+        break :b switch (options.output_mode) {
+            .Obj, .Exe => false,
+            .Lib => link_mode == .dynamic,
+        };
+    };
+
+    return .{
+        .output_mode = options.output_mode,
+        .have_zcu = options.have_zcu,
+        .is_test = options.is_test,
+        .link_mode = link_mode,
+        .link_libc = link_libc,
+        .link_libcpp = link_libcpp,
+        .link_libunwind = link_libunwind,
+        .any_unwind_tables = any_unwind_tables,
+        .any_c_source_files = options.any_c_source_files,
+        .any_non_single_threaded = options.any_non_single_threaded,
+        .any_error_tracing = any_error_tracing,
+        .any_sanitize_thread = options.any_sanitize_thread,
+        .any_sanitize_c = options.any_sanitize_c,
+        .any_fuzz = options.any_fuzz,
+        .san_cov_trace_pc_guard = options.san_cov_trace_pc_guard,
+        .root_error_tracing = root_error_tracing,
+        .root_pic = root_pic,
+        .root_unwind_tables = root_unwind_tables,
+        .root_code_model = root_code_model,
+        .use_new_linker = use_new_linker,
+        .pie = pie,
+        .lto = lto,
+        .incremental = options.incremental,
+        .import_memory = import_memory,
+        .export_memory = export_memory,
+        .shared_memory = shared_memory,
+        .c_frontend = c_frontend,
+        .backend = backend,
+        .use_llvm = use_llvm,
+        .use_lib_llvm = use_lib_llvm,
+        .use_lld = use_lld,
+        .wasi_exec_model = wasi_exec_model,
+        .debug_format = debug_format,
+        .root_optimize_mode = root_optimize_mode,
+        .root_strip = root_strip,
+        .dll_export_fns = dll_export_fns,
+        .rdynamic = rdynamic,
+    };
+}
+
+// ---- Local std.Target & backend query helpers --------------------------------
+
+pub fn isDarwin(target: &std.Target) bool {
+    return switch (target.os.tag) {
+        .macos, .ios, .tvos, .watchos, .visionos, .driverkit => true,
+        else => false,
+    };
+}
+
+pub fn isGnuAbi(abi: std.Target.Abi) bool {
+    return switch (abi) {
+        .gnu,
+        .gnuabin32,
+        .gnuabi64,
+        .gnueabi,
+        .gnueabihf,
+        .gnuf32,
+        .gnusf,
+        .gnux32,
+        .gnuilp32,
+        => true,
+        else => false,
+    };
+}
+
+pub fn isMuslAbi(abi: std.Target.Abi) bool {
+    return switch (abi) {
+        .musl,
+        .muslabin32,
+        .muslabi64,
+        .musleabi,
+        .musleabihf,
+        .muslf32,
+        .muslsf,
+        .muslx32,
+        => true,
+        else => false,
+    };
+}
+
+pub fn isAndroidAbi(abi: std.Target.Abi) bool {
+    return switch (abi) {
+        .android, .androideabi => true,
+        else => false,
+    };
+}
+
+pub fn isGnuLibC(target: &std.Target) bool {
+    return switch (target.os.tag) {
+        .linux, .hurd => isGnuAbi(target.abi),
+        else => false,
+    };
+}
+
+pub fn isMuslLibC(target: &std.Target) bool {
+    return switch (target.os.tag) {
+        .linux => isMuslAbi(target.abi),
+        else => false,
+    };
+}
+
+pub fn isFreeBSDLibC(target: &std.Target) bool {
+    return target.os.tag == .freebsd;
+}
+
+pub fn isNetBSDLibC(target: &std.Target) bool {
+    return target.os.tag == .netbsd;
+}
+
+pub fn isOpenBSDLibC(target: &std.Target) bool {
+    return target.os.tag == .openbsd;
+}
+
+pub fn requiresLibC(target: &std.Target) bool {
+    return switch (target.os.tag) {
+        .freebsd,
+        .netbsd,
+        .openbsd,
+        .dragonfly,
+        .macos,
+        .ios,
+        .tvos,
+        .watchos,
+        .visionos,
+        .driverkit,
+        .solaris,
+        .illumos,
+        .aix,
+        .haiku,
+        .serenity,
+        .emscripten,
+        => true,
+        .linux => isAndroidAbi(target.abi) or target.abi == .ohos or target.abi == .ohoseabi,
+        else => false,
+    };
+}
+
+pub fn targetRequiresLibC(target: &std.Target) bool {
+    return requiresLibC(target);
+}
+
+pub fn ptrBitWidth(target: &std.Target) u16 {
+    return switch (target.cpu.arch) {
+        .x86_16, .avr, .msp430 => 16,
+        .x86_64 => switch (target.abi) {
+            .gnux32, .muslx32 => 32,
+            else => 64,
+        },
+        .aarch64, .aarch64_be => switch (target.abi) {
+            .gnuilp32, .ilp32 => 32,
+            else => 64,
+        },
+        .mips64, .mips64el => switch (target.abi) {
+            .gnuabin32, .muslabin32 => 32,
+            else => 64,
+        },
+        .alpha,
+        .amdgcn,
+        .bpfeb,
+        .bpfel,
+        .hppa64,
+        .kvx,
+        .loongarch64,
+        .nvptx64,
+        .powerpc64,
+        .powerpc64le,
+        .riscv64,
+        .riscv64be,
+        .s390x,
+        .sparc64,
+        .spirv64,
+        .ve,
+        .wasm64,
+        => 64,
+        else => 32,
+    };
+}
+
+pub fn canDynamicLink(target: &std.Target) bool {
+    return switch (target.cpu.arch) {
+        .bpfeb, .bpfel, .nvptx, .nvptx64, .spirv32, .spirv64 => false,
+        .wasm32, .wasm64 => true,
+        else => switch (target.os.tag) {
+            .freestanding, .uefi => false,
+            else => true,
+        },
+    };
+}
+
+pub fn canStaticLinkExe(target: &std.Target) bool {
+    return switch (target.os.tag) {
+        .fuchsia, .haiku => false,
+        else => true,
+    };
+}
+
+pub fn libCNeedsLibUnwind(target: &std.Target, link_mode: std.lang.LinkMode) bool {
+    return isGnuLibC(target) and link_mode == .static;
+}
+
+pub fn libCxxNeedsLibUnwind(target: &std.Target) bool {
+    return switch (target.os.tag) {
+        .macos,
+        .ios,
+        .watchos,
+        .tvos,
+        .visionos,
+        .freestanding,
+        .wasi,
+        => false,
+        .windows => isGnuAbi(target.abi),
+        else => true,
+    };
+}
+
+pub fn requiresPie(target: &std.Target, link_mode: std.lang.LinkMode) bool {
+    return switch (target.os.tag) {
+        .fuchsia => true,
+        else => isAndroidAbi(target.abi) and link_mode == .dynamic,
+    };
+}
+
+pub fn defaultPie(target: &std.Target) bool {
+    return switch (target.os.tag) {
+        .openbsd, .serenity => true,
+        else => isDarwin(target),
+    };
+}
+
+pub fn requiresPic(target: &std.Target, linking_libc: bool) bool {
+    return ((target.os.tag == .windows or target.os.tag == .uefi) and
+        (target.cpu.arch == .aarch64 or target.cpu.arch == .x86_64)) or
+        requiresLibC(target) or
+        (linking_libc and isGnuLibC(target));
+}
+
+pub fn requiresPicForDynamicLink(target: &std.Target) bool {
+    return switch (target.os.tag) {
+        .windows => target.cpu.arch == .aarch64 or target.cpu.arch == .x86_64,
+        else => !target.cpu.arch.isWasm(),
+    };
+}
+
+pub fn defaultUnwindTables(target: &std.Target, libunwind: bool, libtsan: bool) std.lang.UnwindTables {
+    if (target.os.tag == .windows) {
+        return if (target.cpu.arch != .x86) .async else .none;
+    }
+    if (isDarwin(target)) return .async;
+    if (libunwind or libtsan) return .async;
+    if (target.ofmt == .elf or target.ofmt == .macho) {
+        return switch (target.cpu.arch) {
+            .x86,
+            .x86_64,
+            .aarch64,
+            .aarch64_be,
+            .arm,
+            .armeb,
+            .riscv64,
+            .riscv64be,
+            .powerpc64,
+            .powerpc64le,
+            .s390x,
+            .loongarch64,
+            => .async,
+            else => .none,
+        };
+    }
+    return .none;
+}
+
+pub fn resolveCodeModel(target: &std.Target, requested: ?std.lang.CodeModel) error{UnsupportedCodeModel}!std.lang.CodeModel {
+    const cm = requested orelse return .default;
+    if (cm == .default) return .default;
+
+    const valid = switch (target.cpu.arch) {
+        .x86_64 => switch (cm) {
+            .small, .kernel, .medium, .large => true,
+            else => false,
+        },
+        .aarch64, .aarch64_be => switch (cm) {
+            .tiny, .small, .large => true,
+            else => false,
+        },
+        .riscv32, .riscv32be, .riscv64, .riscv64be => switch (cm) {
+            .medlow, .medany => true,
+            else => false,
+        },
+        .powerpc64, .powerpc64le => switch (cm) {
+            .small, .medium, .large => true,
+            else => false,
+        },
+        .loongarch32, .loongarch64 => switch (cm) {
+            .normal, .medium, .extreme => true,
+            else => false,
+        },
+        .sparc, .sparc64 => switch (cm) {
+            .small, .medlow, .medmid, .medany, .large => true,
+            else => false,
+        },
+        else => false,
+    };
+    if (!valid) return error.UnsupportedCodeModel;
+    return cm;
+}
+
+pub fn defaultSanitizeC(optimize: std.lang.Optimize) SanitizeC {
+    return switch (optimize) {
+        .debug => .full,
+        .safe => .trap,
+        .fast, .small => .off,
+    };
+}
+
+pub fn hasLlvmSupport(target: &std.Target, ofmt: std.Target.ObjectFormat) bool {
+    switch (ofmt) {
+        .c, .plan9, .goff, .xcoff => return false,
+        .coff, .elf, .hex, .macho, .spirv, .@"raw", .wasm => {},
+    }
+
+    return switch (target.cpu.arch) {
+        .arm,
+        .armeb,
+        .aarch64,
+        .aarch64_be,
+        .arc,
+        .avr,
+        .bpfel,
+        .bpfeb,
+        .hexagon,
+        .loongarch32,
+        .loongarch64,
+        .m68k,
+        .mips,
+        .mipsel,
+        .mips64,
+        .mips64el,
+        .msp430,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .powerpc64le,
+        .amdgcn,
+        .riscv32,
+        .riscv32be,
+        .riscv64,
+        .riscv64be,
+        .sparc,
+        .sparc64,
+        .spirv32,
+        .spirv64,
+        .s390x,
+        .thumb,
+        .thumbeb,
+        .x86,
+        .x86_64,
+        .xcore,
+        .nvptx,
+        .nvptx64,
+        .lanai,
+        .wasm32,
+        .wasm64,
+        .ve,
+        .xtensa,
+        => true,
+        .csky,
+        .ez80,
+        .alpha,
+        .arceb,
+        .hppa,
+        .hppa64,
+        .kalimba,
+        .kvx,
+        .m88k,
+        .microblaze,
+        .microblazeel,
+        .or1k,
+        .propeller,
+        .sh,
+        .sheb,
+        .x86_16,
+        .xtensaeb,
+        .spork8,
+        => false,
+    };
+}
+
+pub fn hasLldSupport(ofmt: std.Target.ObjectFormat) bool {
+    return switch (ofmt) {
+        .elf, .coff, .wasm => true,
+        else => false,
+    };
+}
+
+pub fn preferNewLinkerOverLld(target: &std.Target) bool {
+    return switch (target.ofmt) {
+        .elf => switch (target.cpu.arch) {
+            .sparc64 => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+pub fn hasNewLinker(ofmt: std.Target.ObjectFormat) bool {
+    return switch (ofmt) {
+        .elf, .macho => true,
+        else => false,
+    };
+}
+
+pub fn selfHostedBackendIsAsRobustAsLlvm(target: &std.Target) bool {
+    if (comptime std.mem.native_endian == .big) return false;
+    if (target.cpu.arch == .spirv32 or target.cpu.arch == .spirv64) return true;
+    if (target.cpu.arch == .x86_64 and ptrBitWidth(target) == 64) {
+        switch (target.os.tag) {
+            .illumos,
+            .dragonfly,
+            .freebsd,
+            .netbsd,
+            .openbsd,
+            => return false,
+            else => {},
+        }
+        return switch (target.ofmt) {
+            .elf => true,
+            else => false,
+        };
+    }
+    return false;
+}
+
+pub fn hasDebugInfo(target: &std.Target) bool {
+    return switch (target.ofmt) {
+        .@"raw", .hex => false,
+        else => switch (target.cpu.arch) {
+            .nvptx, .nvptx64, .bpfel, .bpfeb => false,
+            else => true,
+        },
+    };
+}
+
+pub fn zigBackend(target: &std.Target, use_llvm: bool) std.lang.CompilerBackend {
+    if (use_llvm) return .stage2_llvm;
+    if (target.ofmt == .c) return .stage2_c;
+    return switch (target.cpu.arch) {
+        .aarch64, .aarch64_be => .stage2_aarch64,
+        .arm, .armeb, .thumb, .thumbeb => .stage2_arm,
+        .loongarch32, .loongarch64 => .stage2_loongarch,
+        .powerpc, .powerpcle, .powerpc64, .powerpc64le => .stage2_powerpc,
+        .riscv64 => .stage2_riscv64,
+        .sparc64 => .stage2_sparc64,
+        .spirv32, .spirv64 => .stage2_spirv,
+        .wasm32, .wasm64 => .stage2_wasm,
+        .x86 => .stage2_x86,
+        .x86_64 => .stage2_x86_64,
+        .spork8 => .zsf_spork8,
+        else => .other,
+    };
+}
+
+pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime feature: BackendFeature) bool {
+    return switch (feature) {
+        .panic_fn => switch (backend) {
+            .stage2_aarch64,
+            .stage2_c,
+            .stage2_llvm,
+            .stage2_x86_64,
+            .stage2_riscv64,
+            .stage2_wasm,
+            => true,
+            else => false,
+        },
+        .error_return_trace => switch (backend) {
+            .stage2_llvm, .stage2_x86_64 => true,
+            else => false,
+        },
+        .is_named_enum_value => switch (backend) {
+            .stage2_llvm, .stage2_x86_64, .stage2_wasm => true,
+            else => false,
+        },
+        .error_set_has_value => switch (backend) {
+            .stage2_llvm, .stage2_wasm, .stage2_x86_64 => true,
+            else => false,
+        },
+        .field_reordering => switch (backend) {
+            .stage2_aarch64,
+            .stage2_c,
+            .stage2_llvm,
+            .stage2_loongarch,
+            .stage2_x86_64,
+            .stage2_wasm,
+            => true,
+            else => false,
+        },
+        .separate_thread => switch (backend) {
+            .stage2_llvm => false,
+            else => true,
+        },
+    };
+}
+
+// ---- Unit Tests -------------------------------------------------------------
+
+fn makeTarget(
+    arch: std.Target.Cpu.Arch,
+    os_tag: std.Target.Os.Tag,
+    abi: std.Target.Abi,
+    ofmt: std.Target.ObjectFormat,
+) std.Target {
+    return .{
+        .cpu = .{ .arch = arch, .model_name = "generic" },
+        .os = .{ .tag = os_tag, .version_range = .{ .none = {} } },
+        .abi = abi,
+        .ofmt = ofmt,
+    };
+}
+
+test "Config.resolve Linux x86_64 ELF self-hosted defaults and libc/PIE/PIC/CodeModel rules" {
+    const linux_none = ResolvedTarget{
+        .result = makeTarget(.x86_64, .linux, .none, .elf),
+        .is_native_os = true,
+        .is_native_abi = true,
+    };
+
+    const cfg = try resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_none,
+        .is_test = false,
+        .have_zcu = true,
+        .emit_bin = true,
+    });
+    try std.testing.expectEqual(std.lang.CompilerBackend.stage2_x86_64, cfg.backend);
+    try std.testing.expect(!cfg.use_llvm);
+    try std.testing.expect(!cfg.use_lib_llvm);
+    try std.testing.expect(!cfg.use_lld);
+    try std.testing.expectEqual(CFrontend.aro, cfg.c_frontend);
+    try std.testing.expectEqual(std.lang.LinkMode.static, cfg.link_mode);
+    try std.testing.expect(!cfg.link_libc);
+    try std.testing.expect(!cfg.pie);
+    try std.testing.expect(!cfg.root_pic);
+    try std.testing.expectEqual(LtoMode.none, cfg.lto);
+    try std.testing.expectEqual(std.lang.Optimize.debug, cfg.root_optimize_mode);
+    try std.testing.expect(!cfg.root_strip);
+    try std.testing.expect(cfg.root_error_tracing);
+    try std.testing.expect(cfg.any_error_tracing);
+    try std.testing.expectEqual(DebugFormat{ .dwarf = .@"32" }, cfg.debug_format);
+    try std.testing.expectEqual(std.lang.UnwindTables.async, cfg.root_unwind_tables);
+    try std.testing.expectEqual(std.lang.CodeModel.default, cfg.root_code_model);
+
+    // Native Linux gnu with link_libc defaults to dynamic linking and requires PIC.
+    const linux_gnu = ResolvedTarget{
+        .result = makeTarget(.x86_64, .linux, .gnu, .elf),
+        .is_native_os = true,
+        .is_native_abi = true,
+    };
+    const gnu_cfg = try resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_gnu,
+        .link_libc = true,
+        .pie = true,
+        .incremental = true,
+        .root_code_model = .kernel,
+    });
+    try std.testing.expectEqual(std.lang.LinkMode.dynamic, gnu_cfg.link_mode);
+    try std.testing.expect(gnu_cfg.link_libc);
+    try std.testing.expect(gnu_cfg.pie);
+    try std.testing.expect(gnu_cfg.root_pic);
+    try std.testing.expect(gnu_cfg.use_new_linker);
+    try std.testing.expectEqual(std.lang.CodeModel.kernel, gnu_cfg.root_code_model);
+
+    // Cross-compiling glibc static executable fails with LibCRequiresDynamicLinking.
+    const cross_gnu = ResolvedTarget{
+        .result = makeTarget(.x86_64, .linux, .gnu, .elf),
+        .is_native_os = false,
+        .is_native_abi = false,
+    };
+    try std.testing.expectError(error.LibCRequiresDynamicLinking, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = cross_gnu,
+        .link_libc = true,
+        .link_mode = .static,
+    }));
+
+    // ReleaseSmall strips by default and disables error tracing.
+    const small_cfg = try resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_none,
+        .root_optimize_mode = .small,
+    });
+    try std.testing.expect(small_cfg.root_strip);
+    try std.testing.expectEqual(DebugFormat.strip, small_cfg.debug_format);
+    try std.testing.expect(!small_cfg.root_error_tracing);
+
+    // Validation errors for PIC, PIE, LTO, LLVM/LLD/Clang unavailability, and CodeModel.
+    try std.testing.expectError(error.PieRequiresPic, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_none,
+        .pie = true,
+        .root_pic = false,
+    }));
+    try std.testing.expectError(error.DynamicLibraryPrecludesPie, resolve(.{
+        .output_mode = .Lib,
+        .resolved_target = linux_none,
+        .link_mode = .dynamic,
+        .pie = true,
+    }));
+    try std.testing.expectError(error.LtoRequiresLld, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_none,
+        .lto = .thin,
+    }));
+    try std.testing.expectError(error.LlvmLibraryUnavailable, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_none,
+        .use_lib_llvm = true,
+    }));
+    try std.testing.expectError(error.LldUnavailable, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_none,
+        .use_lld = true,
+    }));
+    try std.testing.expectError(error.ClangUnavailable, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_none,
+        .use_clang = true,
+    }));
+    try std.testing.expectError(error.UnsupportedCodeModel, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_none,
+        .root_code_model = .medany,
+    }));
+}
+
+test "Config.resolve C-backend (-ofmt=c) and sanitizer/target validation" {
+    const linux_cbe = ResolvedTarget{
+        .result = makeTarget(.x86_64, .linux, .gnu, .c),
+        .is_native_os = true,
+        .is_native_abi = true,
+    };
+
+    const cbe_cfg = try resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_cbe,
+        .link_libc = true,
+        .any_sanitize_c = defaultSanitizeC(.safe),
+    });
+    try std.testing.expectEqual(std.lang.CompilerBackend.stage2_c, cbe_cfg.backend);
+    try std.testing.expect(!cbe_cfg.use_llvm);
+    try std.testing.expect(!cbe_cfg.use_lld);
+    try std.testing.expect(!cbe_cfg.use_new_linker);
+    try std.testing.expect(!cbe_cfg.root_error_tracing);
+    try std.testing.expect(!cbe_cfg.any_error_tracing);
+    try std.testing.expectEqual(SanitizeC.trap, cbe_cfg.any_sanitize_c);
+    try std.testing.expectEqual(DebugFormat{ .dwarf = .@"32" }, cbe_cfg.debug_format);
+
+    // Explicitly forcing error tracing on C backend fails with BackendLacksErrorTracing.
+    try std.testing.expectError(error.BackendLacksErrorTracing, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_cbe,
+        .root_error_tracing = true,
+    }));
+
+    // LLD and new linker are incompatible with .c object format.
+    try std.testing.expectError(error.LldIncompatibleObjectFormat, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_cbe,
+        .use_lld = true,
+    }));
+    try std.testing.expectError(error.NewLinkerIncompatibleObjectFormat, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_cbe,
+        .use_new_linker = true,
+    }));
+
+    // WASI / Wasm / Windows / Sanitizers validation checks.
+    try std.testing.expectError(error.WasiExecModelRequiresWasi, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_cbe,
+        .wasi_exec_model = .reactor,
+    }));
+    try std.testing.expectError(error.SharedMemoryIsWasmOnly, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_cbe,
+        .shared_memory = true,
+    }));
+    try std.testing.expectError(error.DllExportFnsRequiresWindows, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_cbe,
+        .dll_export_fns = true,
+    }));
+    try std.testing.expectError(error.SanitizeThreadRequiresLibCpp, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_cbe,
+        .any_sanitize_thread = true,
+        .link_libcpp = false,
+    }));
+    try std.testing.expectError(error.LibCppRequiresLibC, resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_cbe,
+        .link_libcpp = true,
+        .link_libc = false,
+    }));
+}
+
+test "Config.resolve musl static/dynamic, Wasm memory model, LLVM/LLD/LTO, and target helpers" {
+    const linux_musl_cross = ResolvedTarget{
+        .result = makeTarget(.x86_64, .linux, .musl, .elf),
+        .is_native_os = true,
+        .is_native_abi = false,
+    };
+    try std.testing.expect(isMuslLibC(&linux_musl_cross.result));
+    try std.testing.expect(!isGnuLibC(&linux_musl_cross.result));
+    try std.testing.expect(!requiresLibC(&linux_musl_cross.result));
+
+    // Cross-ABI musl with link_libc defaults to static linking (Zig/Gig bundles static musl).
+    const musl_cfg = try resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_musl_cross,
+        .link_libc = true,
+    });
+    try std.testing.expectEqual(std.lang.LinkMode.static, musl_cfg.link_mode);
+    try std.testing.expect(!musl_cfg.link_libunwind);
+
+    // Darwin requires libc and defaults to PIE + async unwind tables.
+    const macos_arm64 = makeTarget(.aarch64, .macos, .none, .macho);
+    try std.testing.expect(isDarwin(&macos_arm64));
+    try std.testing.expect(requiresLibC(&macos_arm64));
+    try std.testing.expect(defaultPie(&macos_arm64));
+    try std.testing.expectEqual(std.lang.UnwindTables.async, defaultUnwindTables(&macos_arm64, false, false));
+
+    // Wasm/WASI shared/import/export memory and exec-model resolution.
+    const wasi_target = ResolvedTarget{
+        .result = makeTarget(.wasm32, .wasi, .musl, .wasm),
+    };
+    const wasi_cfg = try resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = wasi_target,
+        .have_llvm = true,
+        .wasi_exec_model = .reactor,
+        .wasm_has_atomics_and_bulk_memory = true,
+        .any_non_single_threaded = true,
+    });
+    try std.testing.expectEqual(std.lang.WasiExecModel.reactor, wasi_cfg.wasi_exec_model);
+    try std.testing.expect(wasi_cfg.shared_memory);
+    try std.testing.expect(!wasi_cfg.import_memory);
+    try std.testing.expect(wasi_cfg.export_memory);
+
+    // Simulated LLVM-enabled release build resolves LLVM + LLD + ThinLTO + TSAN PIE/libc++.
+    const linux_gnu = ResolvedTarget{
+        .result = makeTarget(.x86_64, .linux, .gnu, .elf),
+        .is_native_os = true,
+        .is_native_abi = true,
+    };
+    const llvm_cfg = try resolve(.{
+        .output_mode = .Exe,
+        .resolved_target = linux_gnu,
+        .have_llvm = true,
+        .root_optimize_mode = .fast,
+        .lto = .thin,
+        .any_sanitize_thread = true,
+    });
+    try std.testing.expect(llvm_cfg.use_llvm);
+    try std.testing.expect(llvm_cfg.use_lib_llvm);
+    try std.testing.expect(llvm_cfg.use_lld);
+    try std.testing.expectEqual(std.lang.CompilerBackend.stage2_llvm, llvm_cfg.backend);
+    try std.testing.expectEqual(CFrontend.clang, llvm_cfg.c_frontend);
+    try std.testing.expectEqual(LtoMode.thin, llvm_cfg.lto);
+    try std.testing.expect(llvm_cfg.pie);
+    try std.testing.expect(llvm_cfg.link_libcpp);
+    try std.testing.expect(llvm_cfg.link_libc);
+    try std.testing.expect(llvm_cfg.link_libunwind);
+}

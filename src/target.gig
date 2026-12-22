@@ -1,0 +1,2676 @@
+//! Target architecture, OS, C ABI, alignment, and compiler backend queries (`target`).
+//!
+//! Pure-Gig port of `src/target.zig` together with the `std.Target` / `std.zig.target`
+//! query layer adapted to Gig's immutable `lib/std/Target.gig` and `lib/std/lang.gig`.
+
+const builtin = @import("builtin");
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const Target = std.Target;
+const AddressSpace = std.lang.AddressSpace;
+
+pub const default_stack_protector_buffer_size = 4;
+
+// ---- Power-of-two Alignment (matching `InternPool.Alignment`) ---------------------------------------
+
+/// Stored as a base-2 logarithm (`1 << n` bytes), with `.none` representing an unspecified alignment.
+pub const Alignment = enum(u6) {
+    @"1" = 0,
+    @"2" = 1,
+    @"4" = 2,
+    @"8" = 3,
+    @"16" = 4,
+    @"32" = 5,
+    @"64" = 6,
+    none = std.math.maxInt(u6),
+    _,
+
+    pub fn toByteUnits(a: Alignment) ?u64 {
+        return switch (a) {
+            .none => null,
+            else => @as(u64, 1) << @backingInt(a),
+        };
+    }
+
+    pub fn fromByteUnits(n: u64) Alignment {
+        if (n == 0) return .none;
+        assert(std.math.isPowerOfTwo(n));
+        return @fromBackingInt(@intCast(@ctz(n)));
+    }
+
+    pub fn fromNonzeroByteUnits(n: u64) Alignment {
+        assert(n != 0);
+        return fromByteUnits(n);
+    }
+
+    pub fn toLog2Units(a: Alignment) u6 {
+        assert(a != .none);
+        return @backingInt(a);
+    }
+
+    pub fn fromLog2Units(a: u32) Alignment {
+        assert(a != @backingInt(Alignment.none));
+        return @fromBackingInt(@intCast(a));
+    }
+
+    pub fn toMemAlignment(a: Alignment) ?mem.Alignment {
+        if (a == .none) return null;
+        return @fromBackingInt(@intCast(@backingInt(a)));
+    }
+
+    pub fn fromMemAlignment(a: mem.Alignment) Alignment {
+        return @fromBackingInt(@intCast(@backingInt(a)));
+    }
+
+    pub fn order(lhs: Alignment, rhs: Alignment) std.math.Order {
+        assert(lhs != .none);
+        assert(rhs != .none);
+        return std.math.order(@backingInt(lhs), @backingInt(rhs));
+    }
+
+    pub fn compare(lhs: Alignment, op: std.math.CompareOperator, rhs: Alignment) bool {
+        return std.math.compare(lhs.toRelaxedCompareUnits(), op, rhs.toRelaxedCompareUnits());
+    }
+
+    pub fn compareStrict(lhs: Alignment, op: std.math.CompareOperator, rhs: Alignment) bool {
+        assert(lhs != .none);
+        assert(rhs != .none);
+        return std.math.compare(@backingInt(lhs), op, @backingInt(rhs));
+    }
+
+    pub fn max(lhs: Alignment, rhs: Alignment) Alignment {
+        if (lhs == .none) return rhs;
+        if (rhs == .none) return lhs;
+        return maxStrict(lhs, rhs);
+    }
+
+    pub fn maxStrict(lhs: Alignment, rhs: Alignment) Alignment {
+        assert(lhs != .none);
+        assert(rhs != .none);
+        return @fromBackingInt(@intCast(@max(@backingInt(lhs), @backingInt(rhs))));
+    }
+
+    pub fn min(lhs: Alignment, rhs: Alignment) Alignment {
+        if (lhs == .none) return lhs;
+        if (rhs == .none) return rhs;
+        return minStrict(lhs, rhs);
+    }
+
+    pub fn minStrict(lhs: Alignment, rhs: Alignment) Alignment {
+        assert(lhs != .none);
+        assert(rhs != .none);
+        return @fromBackingInt(@intCast(@min(@backingInt(lhs), @backingInt(rhs))));
+    }
+
+    pub fn offset(a: Alignment, off: u64) Alignment {
+        return fromLog2Units(@min(@as(u32, a.toLog2Units()), @as(u32, @ctz(off))));
+    }
+
+    pub fn forward(a: Alignment, addr: u64) u64 {
+        assert(a != .none);
+        const mask = (@as(u64, 1) << @backingInt(a)) - 1;
+        return (addr + mask) & ~mask;
+    }
+
+    pub fn backward(a: Alignment, addr: u64) u64 {
+        assert(a != .none);
+        const mask = (@as(u64, 1) << @backingInt(a)) - 1;
+        return addr & ~mask;
+    }
+
+    pub fn check(a: Alignment, addr: u64) bool {
+        assert(a != .none);
+        return @ctz(addr) >= @backingInt(a);
+    }
+
+    pub fn toRelaxedCompareUnits(a: Alignment) u8 {
+        const n: u8 = @backingInt(a);
+        assert(n <= @backingInt(Alignment.none));
+        if (n == @backingInt(Alignment.none)) return 0;
+        return n + 1;
+    }
+};
+
+pub const TargetAlignment = Alignment;
+
+/// Backend code-generation capability flags (matching `Zcu.Feature`).
+pub const Feature = enum {
+    panic_fn,
+    error_return_trace,
+    is_named_enum_value,
+    error_set_has_value,
+    field_reordering,
+    separate_thread,
+};
+
+pub const CType = enum {
+    char,
+    short,
+    ushort,
+    int,
+    uint,
+    long,
+    ulong,
+    longlong,
+    ulonglong,
+    float,
+    double,
+    longdouble,
+};
+
+pub const StackGrowth = enum {
+    down,
+    up,
+};
+
+pub const AddressSpaceContext = enum {
+    function,
+    variable,
+    constant,
+    pointer,
+};
+
+pub const DefaultAddressSpaceContext = enum {
+    global_constant,
+    global_mutable,
+    local,
+    function,
+};
+
+pub const CompilerRtClassification = enum {
+    none,
+    only_compiler_rt,
+    only_libunwind,
+    both,
+};
+
+pub const LibBuildMode = enum {
+    no,
+    yes,
+    llvm_only,
+};
+
+pub const UbsanBuildMode = enum {
+    no,
+    yes,
+    llvm_only,
+    llvm_lld_only,
+};
+
+// ---- Architecture, OS, and ABI Predicates -----------------------------------------------------------
+
+pub inline fn isThumb(arch: Target.Cpu.Arch) bool {
+    return arch == .thumb or arch == .thumbeb;
+}
+
+pub inline fn isArm(arch: Target.Cpu.Arch) bool {
+    return arch == .arm or arch == .armeb or isThumb(arch);
+}
+
+pub inline fn isAarch64(arch: Target.Cpu.Arch) bool {
+    return arch.isAARCH64();
+}
+
+pub const isAARCH64 = isAarch64;
+
+pub inline fn isX86(arch: Target.Cpu.Arch) bool {
+    return arch.isX86();
+}
+
+pub inline fn isWasm(arch: Target.Cpu.Arch) bool {
+    return arch.isWasm();
+}
+
+pub inline fn isRiscv32(arch: Target.Cpu.Arch) bool {
+    return arch == .riscv32 or arch == .riscv32be;
+}
+
+pub inline fn isRiscv64(arch: Target.Cpu.Arch) bool {
+    return arch == .riscv64 or arch == .riscv64be;
+}
+
+pub inline fn isRiscv(arch: Target.Cpu.Arch) bool {
+    return arch.isRISCV();
+}
+
+pub const isRISCV = isRiscv;
+
+pub inline fn isLoongarch(arch: Target.Cpu.Arch) bool {
+    return arch == .loongarch32 or arch == .loongarch64;
+}
+
+pub inline fn isMips32(arch: Target.Cpu.Arch) bool {
+    return arch == .mips or arch == .mipsel;
+}
+
+pub const isMIPS32 = isMips32;
+
+pub inline fn isMips64(arch: Target.Cpu.Arch) bool {
+    return arch == .mips64 or arch == .mips64el;
+}
+
+pub const isMIPS64 = isMips64;
+
+pub inline fn isMips(arch: Target.Cpu.Arch) bool {
+    return isMips32(arch) or isMips64(arch);
+}
+
+pub const isMIPS = isMips;
+
+pub inline fn isPowerpc32(arch: Target.Cpu.Arch) bool {
+    return arch == .powerpc or arch == .powerpcle;
+}
+
+pub inline fn isPowerpc64(arch: Target.Cpu.Arch) bool {
+    return arch == .powerpc64 or arch == .powerpc64le;
+}
+
+pub inline fn isPowerpc(arch: Target.Cpu.Arch) bool {
+    return isPowerpc32(arch) or isPowerpc64(arch);
+}
+
+pub const isPowerPC = isPowerpc;
+
+pub inline fn isSparc(arch: Target.Cpu.Arch) bool {
+    return arch == .sparc or arch == .sparc64;
+}
+
+pub inline fn isSpirv(arch: Target.Cpu.Arch) bool {
+    return arch == .spirv32 or arch == .spirv64;
+}
+
+pub const isSpirV = isSpirv;
+
+pub inline fn isBpf(arch: Target.Cpu.Arch) bool {
+    return arch == .bpfel or arch == .bpfeb;
+}
+
+pub inline fn isNvptx(arch: Target.Cpu.Arch) bool {
+    return arch == .nvptx or arch == .nvptx64;
+}
+
+pub inline fn isXtensa(arch: Target.Cpu.Arch) bool {
+    return arch == .xtensa or arch == .xtensaeb;
+}
+
+pub fn archEndian(arch: Target.Cpu.Arch) std.lang.Endian {
+    return switch (arch) {
+        .aarch64_be,
+        .arceb,
+        .armeb,
+        .bpfeb,
+        .hppa,
+        .hppa64,
+        .lanai,
+        .m68k,
+        .m88k,
+        .microblaze,
+        .mips,
+        .mips64,
+        .or1k,
+        .powerpc,
+        .powerpc64,
+        .riscv32be,
+        .riscv64be,
+        .s390x,
+        .sheb,
+        .thumbeb,
+        .sparc,
+        .sparc64,
+        .xtensaeb,
+        .spork8,
+        => .big,
+        else => .little,
+    };
+}
+
+pub inline fn isDarwin(tag: Target.Os.Tag) bool {
+    return switch (tag) {
+        .driverkit,
+        .ios,
+        .macos,
+        .tvos,
+        .visionos,
+        .watchos,
+        => true,
+        else => false,
+    };
+}
+
+pub inline fn isBSD(tag: Target.Os.Tag) bool {
+    return isDarwin(tag) or switch (tag) {
+        .freebsd, .openbsd, .netbsd, .dragonfly => true,
+        else => false,
+    };
+}
+
+pub fn exeFileExt(tag: Target.Os.Tag, arch: Target.Cpu.Arch) [:0]u8 {
+    return switch (tag) {
+        .windows => ".exe",
+        .uefi => ".efi",
+        else => switch (arch) {
+            .wasm32, .wasm64 => ".wasm",
+            .spork8 => ".bin",
+            else => "",
+        },
+    };
+}
+
+pub fn defaultObjectFormat(tag: Target.Os.Tag, arch: Target.Cpu.Arch) Target.ObjectFormat {
+    return switch (tag) {
+        .aix => .xcoff,
+        .plan9 => .plan9,
+        .uefi, .windows => .coff,
+        else => if (isDarwin(tag))
+            .macho
+        else switch (arch) {
+            .spirv32, .spirv64 => .spirv,
+            .wasm32, .wasm64 => .wasm,
+            .spork8 => .@"raw",
+            else => .elf,
+        },
+    };
+}
+
+pub inline fn isGnu(abi: Target.Abi) bool {
+    return switch (abi) {
+        .gnu,
+        .gnuabin32,
+        .gnuabi64,
+        .gnueabi,
+        .gnueabihf,
+        .gnuf32,
+        .gnusf,
+        .gnux32,
+        .gnuilp32,
+        => true,
+        else => false,
+    };
+}
+
+pub inline fn isOpenHarmony(abi: Target.Abi) bool {
+    return switch (abi) {
+        .ohos, .ohoseabi => true,
+        else => false,
+    };
+}
+
+pub inline fn isMusl(abi: Target.Abi) bool {
+    return switch (abi) {
+        .musl,
+        .muslabin32,
+        .muslabi64,
+        .musleabi,
+        .musleabihf,
+        .muslf32,
+        .muslsf,
+        .muslx32,
+        => true,
+        else => isOpenHarmony(abi),
+    };
+}
+
+pub inline fn isAndroid(abi: Target.Abi) bool {
+    return switch (abi) {
+        .android, .androideabi => true,
+        else => false,
+    };
+}
+
+pub const AbiFloat = enum {
+    hard,
+    soft,
+};
+
+pub inline fn abiFloat(abi: Target.Abi) AbiFloat {
+    return switch (abi) {
+        .androideabi,
+        .eabi,
+        .gnueabi,
+        .musleabi,
+        .gnusf,
+        .muslsf,
+        .ohoseabi,
+        => .soft,
+        else => .hard,
+    };
+}
+
+pub fn defaultAbi(arch: Target.Cpu.Arch, os_tag: Target.Os.Tag) Target.Abi {
+    return switch (os_tag) {
+        .freestanding, .other => switch (arch) {
+            .arm,
+            .armeb,
+            .csky,
+            .hppa,
+            .mips,
+            .mipsel,
+            .powerpc,
+            .powerpcle,
+            .sh,
+            .sheb,
+            .thumb,
+            .thumbeb,
+            => .eabi,
+            else => .none,
+        },
+        .fuchsia => switch (arch) {
+            .arm, .thumb => .eabihf,
+            else => .none,
+        },
+        .haiku => switch (arch) {
+            .arm => .eabihf,
+            else => .none,
+        },
+        .hurd => .gnu,
+        .linux => switch (arch) {
+            .arm,
+            .armeb,
+            .powerpc,
+            .powerpcle,
+            .sh,
+            .sheb,
+            .thumb,
+            .thumbeb,
+            => .musleabihf,
+            .mips, .mipsel => .musleabi,
+            .mips64, .mips64el => .muslabi64,
+            .alpha,
+            .arc,
+            .arceb,
+            .loongarch32,
+            .sparc,
+            .sparc64,
+            => .gnu,
+            .csky => .gnueabi,
+            .hppa => .gnueabihf,
+            .xtensa, .xtensaeb => .none,
+            .hppa64 => .eabihf,
+            else => .musl,
+        },
+        .wasi => .musl,
+        .windows => .gnu,
+        .uefi => .msvc,
+        else => .none,
+    };
+}
+
+pub inline fn isMinGW(target: &Target) bool {
+    return target.os.tag == .windows and isGnu(target.abi);
+}
+
+pub inline fn isGnuLibC(target: &Target) bool {
+    return switch (target.os.tag) {
+        .hurd, .linux => isGnu(target.abi),
+        else => false,
+    };
+}
+
+pub inline fn isMuslLibC(target: &Target) bool {
+    return target.os.tag == .linux and isMusl(target.abi);
+}
+
+pub inline fn isBionicLibC(target: &Target) bool {
+    return target.os.tag == .linux and isAndroid(target.abi);
+}
+
+pub inline fn isDarwinLibC(target: &Target) bool {
+    return switch (target.abi) {
+        .none, .simulator, .macabi => isDarwin(target.os.tag),
+        else => false,
+    };
+}
+
+pub inline fn isFreeBSDLibC(target: &Target) bool {
+    return switch (target.abi) {
+        .none, .eabihf => target.os.tag == .freebsd,
+        else => false,
+    };
+}
+
+pub inline fn isNetBSDLibC(target: &Target) bool {
+    return switch (target.abi) {
+        .none, .eabi, .eabihf => target.os.tag == .netbsd,
+        else => false,
+    };
+}
+
+pub inline fn isOpenBSDLibC(target: &Target) bool {
+    return switch (target.abi) {
+        .none, .eabi, .eabihf => target.os.tag == .openbsd,
+        else => false,
+    };
+}
+
+pub inline fn isWasiLibC(target: &Target) bool {
+    return target.os.tag == .wasi and isMusl(target.abi);
+}
+
+fn linuxAndroidApiLevel(os: Target.Os) ?u32 {
+    return switch (os.version_range) {
+        .linux => |l| l.android,
+        else => null,
+    };
+}
+
+pub fn requiresLibC(target: &Target) bool {
+    return switch (target.os.tag) {
+        .illumos,
+        .solaris,
+        .aix,
+        .driverkit,
+        .ios,
+        .macos,
+        .tvos,
+        .watchos,
+        .visionos,
+        .dragonfly,
+        .haiku,
+        .serenity,
+        .emscripten,
+        => true,
+        .linux => isAndroid(target.abi) and (linuxAndroidApiLevel(target.os) orelse 0) < 29,
+        else => false,
+    };
+}
+
+// ---- Bundled LibC Catalog & Naming / Triple Helpers -------------------------------------------------
+
+pub const ArchOsAbi = struct {
+    arch: Target.Cpu.Arch,
+    os: Target.Os.Tag,
+    abi: Target.Abi,
+    os_ver: ?std.SemanticVersion = null,
+    glibc_min: ?std.SemanticVersion = null,
+    glibc_triple: ?[]u8 = null,
+};
+
+pub const available_libcs = [_]ArchOsAbi{
+    .{ .arch = .arc, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 4, .minor = 2, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 32, .patch = 0 } },
+    .{ .arch = .arm, .os = .freebsd, .abi = .eabihf, .os_ver = .{ .major = 10, .minor = 0, .patch = 0 } },
+    .{ .arch = .arm, .os = .linux, .abi = .gnueabi, .os_ver = .{ .major = 2, .minor = 1, .patch = 0 } },
+    .{ .arch = .arm, .os = .linux, .abi = .gnueabihf, .os_ver = .{ .major = 2, .minor = 1, .patch = 0 } },
+    .{ .arch = .arm, .os = .linux, .abi = .musleabi, .os_ver = .{ .major = 2, .minor = 1, .patch = 0 } },
+    .{ .arch = .arm, .os = .linux, .abi = .musleabihf, .os_ver = .{ .major = 2, .minor = 1, .patch = 0 } },
+    .{ .arch = .arm, .os = .netbsd, .abi = .eabi, .os_ver = .{ .major = 1, .minor = 2, .patch = 0 } },
+    .{ .arch = .arm, .os = .netbsd, .abi = .eabihf, .os_ver = .{ .major = 1, .minor = 2, .patch = 0 } },
+    .{ .arch = .arm, .os = .openbsd, .abi = .eabi, .os_ver = .{ .major = 6, .minor = 1, .patch = 0 } },
+    .{ .arch = .armeb, .os = .linux, .abi = .gnueabi, .os_ver = .{ .major = 2, .minor = 6, .patch = 0 }, .glibc_triple = "armeb-linux-gnueabi-be8" },
+    .{ .arch = .armeb, .os = .linux, .abi = .gnueabihf, .os_ver = .{ .major = 2, .minor = 6, .patch = 0 }, .glibc_triple = "armeb-linux-gnueabihf-be8" },
+    .{ .arch = .armeb, .os = .linux, .abi = .musleabi, .os_ver = .{ .major = 2, .minor = 6, .patch = 0 } },
+    .{ .arch = .armeb, .os = .linux, .abi = .musleabihf, .os_ver = .{ .major = 2, .minor = 6, .patch = 0 } },
+    .{ .arch = .armeb, .os = .netbsd, .abi = .eabi, .os_ver = .{ .major = 1, .minor = 2, .patch = 0 } },
+    .{ .arch = .armeb, .os = .netbsd, .abi = .eabihf, .os_ver = .{ .major = 1, .minor = 2, .patch = 0 } },
+    .{ .arch = .thumb, .os = .linux, .abi = .musleabi, .os_ver = .{ .major = 2, .minor = 1, .patch = 0 } },
+    .{ .arch = .thumb, .os = .linux, .abi = .musleabihf, .os_ver = .{ .major = 2, .minor = 1, .patch = 0 } },
+    .{ .arch = .thumb, .os = .windows, .abi = .gnu },
+    .{ .arch = .thumbeb, .os = .linux, .abi = .musleabi, .os_ver = .{ .major = 2, .minor = 6, .patch = 0 } },
+    .{ .arch = .thumbeb, .os = .linux, .abi = .musleabihf, .os_ver = .{ .major = 2, .minor = 6, .patch = 0 } },
+    .{ .arch = .aarch64, .os = .freebsd, .abi = .none, .os_ver = .{ .major = 11, .minor = 0, .patch = 0 } },
+    .{ .arch = .aarch64, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 3, .minor = 7, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 17, .patch = 0 } },
+    .{ .arch = .aarch64, .os = .linux, .abi = .musl, .os_ver = .{ .major = 3, .minor = 7, .patch = 0 } },
+    .{ .arch = .aarch64, .os = .macos, .abi = .none, .os_ver = .{ .major = 11, .minor = 0, .patch = 0 } },
+    .{ .arch = .aarch64, .os = .netbsd, .abi = .none, .os_ver = .{ .major = 9, .minor = 0, .patch = 0 } },
+    .{ .arch = .aarch64, .os = .openbsd, .abi = .none, .os_ver = .{ .major = 6, .minor = 1, .patch = 0 } },
+    .{ .arch = .aarch64, .os = .windows, .abi = .gnu },
+    .{ .arch = .aarch64_be, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 3, .minor = 13, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 17, .patch = 0 } },
+    .{ .arch = .aarch64_be, .os = .linux, .abi = .musl, .os_ver = .{ .major = 3, .minor = 13, .patch = 0 } },
+    .{ .arch = .aarch64_be, .os = .netbsd, .abi = .none, .os_ver = .{ .major = 9, .minor = 0, .patch = 0 } },
+    .{ .arch = .csky, .os = .linux, .abi = .gnueabi, .os_ver = .{ .major = 4, .minor = 20, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 29, .patch = 0 }, .glibc_triple = "csky-linux-gnuabiv2-soft" },
+    .{ .arch = .csky, .os = .linux, .abi = .gnueabihf, .os_ver = .{ .major = 4, .minor = 20, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 29, .patch = 0 }, .glibc_triple = "csky-linux-gnuabiv2" },
+    .{ .arch = .hexagon, .os = .linux, .abi = .musl, .os_ver = .{ .major = 3, .minor = 2, .patch = 102 } },
+    .{ .arch = .loongarch32, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 6, .minor = 19, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 44, .patch = 0 }, .glibc_triple = "loongarch32-linux-gnuf64" },
+    .{ .arch = .loongarch32, .os = .linux, .abi = .gnusf, .os_ver = .{ .major = 6, .minor = 19, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 44, .patch = 0 }, .glibc_triple = "loongarch32-linux-gnusf" },
+    .{ .arch = .loongarch64, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 5, .minor = 19, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 36, .patch = 0 }, .glibc_triple = "loongarch64-linux-gnuf64" },
+    .{ .arch = .loongarch64, .os = .linux, .abi = .gnusf, .os_ver = .{ .major = 5, .minor = 19, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 36, .patch = 0 }, .glibc_triple = "loongarch64-linux-gnusf" },
+    .{ .arch = .loongarch64, .os = .linux, .abi = .musl, .os_ver = .{ .major = 5, .minor = 19, .patch = 0 } },
+    .{ .arch = .loongarch64, .os = .linux, .abi = .muslf32, .os_ver = .{ .major = 5, .minor = 19, .patch = 0 } },
+    .{ .arch = .loongarch64, .os = .linux, .abi = .muslsf, .os_ver = .{ .major = 5, .minor = 19, .patch = 0 } },
+    .{ .arch = .m68k, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 1, .minor = 3, .patch = 94 } },
+    .{ .arch = .m68k, .os = .linux, .abi = .musl, .os_ver = .{ .major = 1, .minor = 3, .patch = 94 } },
+    .{ .arch = .m68k, .os = .netbsd, .abi = .none },
+    .{ .arch = .mips, .os = .linux, .abi = .gnueabi, .os_ver = .{ .major = 1, .minor = 1, .patch = 82 }, .glibc_triple = "mips-linux-gnu-soft" },
+    .{ .arch = .mips, .os = .linux, .abi = .gnueabihf, .os_ver = .{ .major = 1, .minor = 1, .patch = 82 }, .glibc_triple = "mips-linux-gnu" },
+    .{ .arch = .mips, .os = .linux, .abi = .musleabi, .os_ver = .{ .major = 1, .minor = 1, .patch = 82 } },
+    .{ .arch = .mips, .os = .linux, .abi = .musleabihf, .os_ver = .{ .major = 1, .minor = 1, .patch = 82 } },
+    .{ .arch = .mips, .os = .netbsd, .abi = .eabi, .os_ver = .{ .major = 1, .minor = 1, .patch = 0 } },
+    .{ .arch = .mips, .os = .netbsd, .abi = .eabihf, .os_ver = .{ .major = 1, .minor = 1, .patch = 0 } },
+    .{ .arch = .mipsel, .os = .linux, .abi = .gnueabi, .os_ver = .{ .major = 1, .minor = 1, .patch = 82 }, .glibc_triple = "mipsel-linux-gnu-soft" },
+    .{ .arch = .mipsel, .os = .linux, .abi = .gnueabihf, .os_ver = .{ .major = 1, .minor = 1, .patch = 82 }, .glibc_triple = "mipsel-linux-gnu" },
+    .{ .arch = .mipsel, .os = .linux, .abi = .musleabi, .os_ver = .{ .major = 1, .minor = 1, .patch = 82 } },
+    .{ .arch = .mipsel, .os = .linux, .abi = .musleabihf, .os_ver = .{ .major = 1, .minor = 1, .patch = 82 } },
+    .{ .arch = .mipsel, .os = .netbsd, .abi = .eabi, .os_ver = .{ .major = 1, .minor = 1, .patch = 0 } },
+    .{ .arch = .mipsel, .os = .netbsd, .abi = .eabihf, .os_ver = .{ .major = 1, .minor = 1, .patch = 0 } },
+    .{ .arch = .mips64, .os = .linux, .abi = .gnuabi64, .os_ver = .{ .major = 2, .minor = 3, .patch = 48 }, .glibc_triple = "mips64-linux-gnu-n64" },
+    .{ .arch = .mips64, .os = .linux, .abi = .gnuabin32, .os_ver = .{ .major = 2, .minor = 6, .patch = 0 }, .glibc_triple = "mips64-linux-gnu-n32" },
+    .{ .arch = .mips64, .os = .linux, .abi = .muslabi64, .os_ver = .{ .major = 2, .minor = 3, .patch = 48 } },
+    .{ .arch = .mips64, .os = .linux, .abi = .muslabin32, .os_ver = .{ .major = 2, .minor = 6, .patch = 0 } },
+    .{ .arch = .mips64, .os = .openbsd, .abi = .none, .os_ver = .{ .major = 5, .minor = 4, .patch = 0 } },
+    .{ .arch = .mips64el, .os = .linux, .abi = .gnuabi64, .os_ver = .{ .major = 2, .minor = 3, .patch = 48 }, .glibc_triple = "mips64el-linux-gnu-n64" },
+    .{ .arch = .mips64el, .os = .linux, .abi = .gnuabin32, .os_ver = .{ .major = 2, .minor = 6, .patch = 0 }, .glibc_triple = "mips64el-linux-gnu-n32" },
+    .{ .arch = .mips64el, .os = .linux, .abi = .muslabi64, .os_ver = .{ .major = 2, .minor = 3, .patch = 48 } },
+    .{ .arch = .mips64el, .os = .linux, .abi = .muslabin32, .os_ver = .{ .major = 2, .minor = 6, .patch = 0 } },
+    .{ .arch = .mips64el, .os = .openbsd, .abi = .none, .os_ver = .{ .major = 4, .minor = 7, .patch = 0 } },
+    .{ .arch = .powerpc, .os = .linux, .abi = .musleabi, .os_ver = .{ .major = 1, .minor = 3, .patch = 45 } },
+    .{ .arch = .powerpc, .os = .linux, .abi = .musleabihf, .os_ver = .{ .major = 1, .minor = 3, .patch = 45 } },
+    .{ .arch = .powerpc, .os = .netbsd, .abi = .eabihf, .os_ver = .{ .major = 1, .minor = 4, .patch = 0 } },
+    .{ .arch = .powerpc, .os = .openbsd, .abi = .eabihf, .os_ver = .{ .major = 2, .minor = 8, .patch = 0 } },
+    .{ .arch = .powerpc64, .os = .freebsd, .abi = .none, .os_ver = .{ .major = 8, .minor = 0, .patch = 0 } },
+    .{ .arch = .powerpc64, .os = .linux, .abi = .musl, .os_ver = .{ .major = 2, .minor = 6, .patch = 0 } },
+    .{ .arch = .powerpc64, .os = .openbsd, .abi = .none, .os_ver = .{ .major = 6, .minor = 8, .patch = 0 } },
+    .{ .arch = .powerpc64le, .os = .freebsd, .abi = .none, .os_ver = .{ .major = 13, .minor = 0, .patch = 0 } },
+    .{ .arch = .powerpc64le, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 3, .minor = 14, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 19, .patch = 0 } },
+    .{ .arch = .powerpc64le, .os = .linux, .abi = .musl, .os_ver = .{ .major = 3, .minor = 14, .patch = 0 } },
+    .{ .arch = .riscv32, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 4, .minor = 15, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 33, .patch = 0 }, .glibc_triple = "riscv32-linux-gnu-rv32imafdc-ilp32d" },
+    .{ .arch = .riscv32, .os = .linux, .abi = .musl, .os_ver = .{ .major = 4, .minor = 15, .patch = 0 } },
+    .{ .arch = .riscv32, .os = .netbsd, .abi = .none, .os_ver = .{ .major = 11, .minor = 0, .patch = 0 } },
+    .{ .arch = .riscv64, .os = .freebsd, .abi = .none, .os_ver = .{ .major = 12, .minor = 0, .patch = 0 } },
+    .{ .arch = .riscv64, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 4, .minor = 15, .patch = 0 }, .glibc_min = .{ .major = 2, .minor = 27, .patch = 0 }, .glibc_triple = "riscv64-linux-gnu-rv64imafdc-lp64d" },
+    .{ .arch = .riscv64, .os = .linux, .abi = .musl, .os_ver = .{ .major = 4, .minor = 15, .patch = 0 } },
+    .{ .arch = .riscv64, .os = .netbsd, .abi = .none, .os_ver = .{ .major = 11, .minor = 0, .patch = 0 } },
+    .{ .arch = .riscv64, .os = .openbsd, .abi = .none, .os_ver = .{ .major = 7, .minor = 0, .patch = 0 } },
+    .{ .arch = .s390x, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 2, .minor = 4, .patch = 2 } },
+    .{ .arch = .s390x, .os = .linux, .abi = .musl, .os_ver = .{ .major = 2, .minor = 4, .patch = 2 } },
+    .{ .arch = .sparc, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 2, .minor = 1, .patch = 19 }, .glibc_triple = "sparcv9-linux-gnu" },
+    .{ .arch = .sparc, .os = .netbsd, .abi = .none },
+    .{ .arch = .sparc64, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 2, .minor = 1, .patch = 19 } },
+    .{ .arch = .sparc64, .os = .netbsd, .abi = .none, .os_ver = .{ .major = 1, .minor = 4, .patch = 0 } },
+    .{ .arch = .sparc64, .os = .openbsd, .abi = .none, .os_ver = .{ .major = 3, .minor = 0, .patch = 0 } },
+    .{ .arch = .wasm32, .os = .wasi, .abi = .musl },
+    .{ .arch = .x86, .os = .freebsd, .abi = .none },
+    .{ .arch = .x86, .os = .linux, .abi = .gnu, .glibc_triple = "i686-linux-gnu" },
+    .{ .arch = .x86, .os = .linux, .abi = .musl },
+    .{ .arch = .x86, .os = .netbsd, .abi = .none },
+    .{ .arch = .x86, .os = .openbsd, .abi = .none },
+    .{ .arch = .x86, .os = .windows, .abi = .gnu },
+    .{ .arch = .x86_64, .os = .freebsd, .abi = .none, .os_ver = .{ .major = 5, .minor = 1, .patch = 0 } },
+    .{ .arch = .x86_64, .os = .linux, .abi = .gnu, .os_ver = .{ .major = 2, .minor = 6, .patch = 4 } },
+    .{ .arch = .x86_64, .os = .linux, .abi = .gnux32, .os_ver = .{ .major = 3, .minor = 4, .patch = 0 }, .glibc_triple = "x86_64-linux-gnu-x32" },
+    .{ .arch = .x86_64, .os = .linux, .abi = .musl, .os_ver = .{ .major = 2, .minor = 6, .patch = 4 } },
+    .{ .arch = .x86_64, .os = .linux, .abi = .muslx32, .os_ver = .{ .major = 3, .minor = 4, .patch = 0 } },
+    .{ .arch = .x86_64, .os = .macos, .abi = .none, .os_ver = .{ .major = 10, .minor = 7, .patch = 0 } },
+    .{ .arch = .x86_64, .os = .netbsd, .abi = .none, .os_ver = .{ .major = 2, .minor = 0, .patch = 0 } },
+    .{ .arch = .x86_64, .os = .openbsd, .abi = .none, .os_ver = .{ .major = 3, .minor = 5, .patch = 0 } },
+    .{ .arch = .x86_64, .os = .windows, .abi = .gnu },
+};
+
+pub fn orderSemanticVersion(a: std.SemanticVersion, b: std.SemanticVersion) std.math.Order {
+    if (a.major != b.major) return std.math.order(a.major, b.major);
+    if (a.minor != b.minor) return std.math.order(a.minor, b.minor);
+    if (a.patch != b.patch) return std.math.order(a.patch, b.patch);
+    if (a.pre) |a_pre| {
+        const b_pre = b.pre orelse return .lt;
+        return mem.order(u8, a_pre, b_pre);
+    }
+    return if (b.pre != null) .gt else .eq;
+}
+
+pub fn canBuildLibC(target: &Target) bool {
+    for (available_libcs) |libc| {
+        if (target.cpu.arch == libc.arch and target.os.tag == libc.os and target.abi == libc.abi) {
+            if (libc.os_ver) |libc_os_ver| {
+                const maybe_range: ?Target.Os.SemanticVersionRange = switch (target.os.version_range) {
+                    .semver => |v| v,
+                    .linux => |v| v.range,
+                    .hurd => |v| v.range,
+                    else => null,
+                };
+                if (maybe_range) |ver| {
+                    if (orderSemanticVersion(ver.min, libc_os_ver) == .lt) return false;
+                }
+            }
+            if (libc.glibc_min) |glibc_min| {
+                const maybe_glibc: ?std.SemanticVersion = switch (target.os.version_range) {
+                    .linux => |v| v.glibc,
+                    .hurd => |v| v.glibc,
+                    else => null,
+                };
+                if (maybe_glibc) |gv| {
+                    if (orderSemanticVersion(gv, glibc_min) == .lt) return false;
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn osArchName(target: &Target) [:0]u8 {
+    return switch (target.os.tag) {
+        .linux => switch (target.cpu.arch) {
+            .arm, .armeb, .thumb, .thumbeb => "arm",
+            .aarch64, .aarch64_be => "aarch64",
+            .loongarch32, .loongarch64 => "loongarch",
+            .mips, .mipsel, .mips64, .mips64el => "mips",
+            .powerpc, .powerpcle, .powerpc64, .powerpc64le => "powerpc",
+            .riscv32, .riscv32be, .riscv64, .riscv64be => "riscv",
+            .sparc, .sparc64 => "sparc",
+            .x86, .x86_64 => "x86",
+            else => @tagName(target.cpu.arch),
+        },
+        else => @tagName(target.cpu.arch),
+    };
+}
+
+fn writeTripleVersion(w: &std.Io.Writer, ver: std.SemanticVersion) std.Io.Writer.Error!void {
+    if (ver.patch == 0) {
+        try w.print("{d}.{d}", .{ ver.major, ver.minor });
+    } else {
+        try w.print("{d}.{d}.{d}", .{ ver.major, ver.minor, ver.patch });
+    }
+}
+
+pub fn zigTriple(target: &Target, gpa: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+    const aw = try std.Io.Writer.Allocating.init(gpa);
+    {
+        const w = aw.writer();
+        w.print("{s}-{s}", .{ @tagName(target.cpu.arch), @tagName(target.os.tag) }) catch return error.OutOfMemory;
+
+        switch (target.os.version_range) {
+            .none => {},
+            .semver => |r| {
+                w.writeByte('.') catch return error.OutOfMemory;
+                writeTripleVersion(&w, r.min) catch return error.OutOfMemory;
+                w.writeAll("...") catch return error.OutOfMemory;
+                writeTripleVersion(&w, r.max) catch return error.OutOfMemory;
+            },
+            .linux => |l| {
+                w.writeByte('.') catch return error.OutOfMemory;
+                writeTripleVersion(&w, l.range.min) catch return error.OutOfMemory;
+                w.writeAll("...") catch return error.OutOfMemory;
+                writeTripleVersion(&w, l.range.max) catch return error.OutOfMemory;
+            },
+            .hurd => |h| {
+                w.writeByte('.') catch return error.OutOfMemory;
+                writeTripleVersion(&w, h.range.min) catch return error.OutOfMemory;
+                w.writeAll("...") catch return error.OutOfMemory;
+                writeTripleVersion(&w, h.range.max) catch return error.OutOfMemory;
+            },
+            .windows => |win| {
+                w.print(".0x{x}...0x{x}", .{ win.min, win.max }) catch return error.OutOfMemory;
+            },
+        }
+
+        w.print("-{s}", .{@tagName(target.abi)}) catch return error.OutOfMemory;
+        if (isGnu(target.abi)) {
+            switch (target.os.version_range) {
+                .linux => |l| {
+                    w.writeByte('.') catch return error.OutOfMemory;
+                    writeTripleVersion(&w, l.glibc) catch return error.OutOfMemory;
+                },
+                .hurd => |h| {
+                    w.writeByte('.') catch return error.OutOfMemory;
+                    writeTripleVersion(&w, h.glibc) catch return error.OutOfMemory;
+                },
+                else => {},
+            }
+        } else if (isAndroid(target.abi)) {
+            if (linuxAndroidApiLevel(target.os)) |lvl| {
+                if (lvl > 0) {
+                    w.print(".{d}", .{lvl}) catch return error.OutOfMemory;
+                }
+            }
+        }
+    }
+    return aw.toOwnedSlice();
+}
+
+pub fn linuxTriple(target: &Target, gpa: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+    return std.fmt.allocPrint(gpa, "{s}-{s}-{s}", .{
+        @tagName(target.cpu.arch),
+        @tagName(target.os.tag),
+        @tagName(target.abi),
+    });
+}
+
+pub fn hurdTuple(target: &Target, gpa: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+    return std.fmt.allocPrint(gpa, "{s}-{s}", .{
+        @tagName(target.cpu.arch),
+        @tagName(target.abi),
+    });
+}
+
+pub fn standardDynamicLinkerPath(target: &Target) Target.DynamicLinker {
+    return switch (target.os.tag) {
+        .linux => if (isMusl(target.abi)) switch (target.cpu.arch) {
+            .x86_64 => Target.DynamicLinker.init("/lib/ld-musl-x86_64.so.1"),
+            .x86 => Target.DynamicLinker.init("/lib/ld-musl-i386.so.1"),
+            .aarch64 => Target.DynamicLinker.init("/lib/ld-musl-aarch64.so.1"),
+            .aarch64_be => Target.DynamicLinker.init("/lib/ld-musl-aarch64_be.so.1"),
+            .riscv64 => Target.DynamicLinker.init("/lib/ld-musl-riscv64.so.1"),
+            .riscv32 => Target.DynamicLinker.init("/lib/ld-musl-riscv32.so.1"),
+            else => Target.DynamicLinker.none,
+        } else if (isGnu(target.abi)) switch (target.cpu.arch) {
+            .x86_64 => switch (target.abi) {
+                .gnux32 => Target.DynamicLinker.init("/libx32/ld-linux-x32.so.2"),
+                else => Target.DynamicLinker.init("/lib64/ld-linux-x86-64.so.2"),
+            },
+            .x86, .sparc, .alpha => Target.DynamicLinker.init("/lib/ld-linux.so.2"),
+            .aarch64 => Target.DynamicLinker.init("/lib/ld-linux-aarch64.so.1"),
+            .aarch64_be => Target.DynamicLinker.init("/lib/ld-linux-aarch64_be.so.1"),
+            .riscv64 => Target.DynamicLinker.init("/lib/ld-linux-riscv64-lp64d.so.1"),
+            .loongarch64 => Target.DynamicLinker.init("/lib64/ld-linux-loongarch-lp64d.so.1"),
+            .powerpc64 => Target.DynamicLinker.init("/lib64/ld64.so.1"),
+            .powerpc64le => Target.DynamicLinker.init("/lib64/ld64.so.2"),
+            .s390x => Target.DynamicLinker.init("/lib/ld64.so.1"),
+            .sparc64 => Target.DynamicLinker.init("/lib64/ld-linux.so.2"),
+            else => Target.DynamicLinker.none,
+        } else if (isAndroid(target.abi)) switch (ptrBitWidth(target)) {
+            64 => Target.DynamicLinker.init("/system/bin/linker64"),
+            else => Target.DynamicLinker.init("/system/bin/linker"),
+        } else Target.DynamicLinker.none,
+        .freebsd => Target.DynamicLinker.init("/libexec/ld-elf.so.1"),
+        .netbsd => Target.DynamicLinker.init("/libexec/ld.elf_so"),
+        .openbsd => Target.DynamicLinker.init("/usr/libexec/ld.so"),
+        .dragonfly => Target.DynamicLinker.init("/libexec/ld-elf.so.2"),
+        .fuchsia => Target.DynamicLinker.init("ld.so.1"),
+        .serenity => Target.DynamicLinker.init("/usr/lib/Loader.so"),
+        else => if (isDarwin(target.os.tag)) Target.DynamicLinker.init("/usr/lib/dyld") else Target.DynamicLinker.none,
+    };
+}
+
+// ---- Pointer Width, Stack Layout, and C Type ABI Layout ---------------------------------------------
+
+pub fn ptrBitWidthArchAbi(cpu_arch: Target.Cpu.Arch, abi: Target.Abi) u16 {
+    switch (abi) {
+        .gnux32,
+        .muslx32,
+        .gnuabin32,
+        .muslabin32,
+        .gnuilp32,
+        .ilp32,
+        => return 32,
+        else => {},
+    }
+
+    return switch (cpu_arch) {
+        .avr,
+        .msp430,
+        .x86_16,
+        .spork8,
+        => 16,
+
+        .ez80 => 24,
+
+        .arc,
+        .arceb,
+        .arm,
+        .armeb,
+        .csky,
+        .hexagon,
+        .hppa,
+        .kalimba,
+        .lanai,
+        .loongarch32,
+        .m68k,
+        .m88k,
+        .microblaze,
+        .microblazeel,
+        .mips,
+        .mipsel,
+        .nvptx,
+        .or1k,
+        .powerpc,
+        .powerpcle,
+        .propeller,
+        .riscv32,
+        .riscv32be,
+        .sh,
+        .sheb,
+        .sparc,
+        .spirv32,
+        .thumb,
+        .thumbeb,
+        .wasm32,
+        .x86,
+        .xcore,
+        .xtensa,
+        .xtensaeb,
+        => 32,
+
+        .aarch64,
+        .aarch64_be,
+        .alpha,
+        .amdgcn,
+        .bpfeb,
+        .bpfel,
+        .hppa64,
+        .kvx,
+        .loongarch64,
+        .mips64,
+        .mips64el,
+        .nvptx64,
+        .powerpc64,
+        .powerpc64le,
+        .riscv64,
+        .riscv64be,
+        .s390x,
+        .sparc64,
+        .spirv64,
+        .ve,
+        .wasm64,
+        .x86_64,
+        => 64,
+    };
+}
+
+pub fn ptrBitWidth(target: &Target) u16 {
+    return ptrBitWidthArchAbi(target.cpu.arch, target.abi);
+}
+
+pub fn stackAlignment(target: &Target) u16 {
+    switch (target.cpu.arch) {
+        .avr, .ez80 => return 1,
+        .m68k => if (target.os.tag != .netbsd) return 2,
+        .amdgcn => return 4,
+        .arm,
+        .armeb,
+        .hexagon,
+        .hppa,
+        .lanai,
+        .mips,
+        .mipsel,
+        .sparc,
+        .thumb,
+        .thumbeb,
+        => return 8,
+        .aarch64,
+        .aarch64_be,
+        .alpha,
+        .bpfeb,
+        .bpfel,
+        .hppa64,
+        .loongarch32,
+        .loongarch64,
+        .m88k,
+        .mips64,
+        .mips64el,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .powerpc64le,
+        .riscv32,
+        .riscv32be,
+        .riscv64,
+        .riscv64be,
+        .sparc64,
+        .ve,
+        .wasm32,
+        .wasm64,
+        .x86_64,
+        .xtensa,
+        .xtensaeb,
+        => return 16,
+        .x86 => switch (target.os.tag) {
+            .hurd, .linux => return 16,
+            else => {},
+        },
+        .kvx => return 32,
+        .spork8 => return 256,
+        else => {},
+    }
+    return @divExact(ptrBitWidth(target), 8);
+}
+
+pub fn stackGrowth(target: &Target) StackGrowth {
+    return switch (target.cpu.arch) {
+        .hppa, .hppa64, .spork8 => .up,
+        else => .down,
+    };
+}
+
+pub fn cCharSignedness(target: &Target) ?std.lang.Signedness {
+    return switch (target.os.tag) {
+        .driverkit, .ios, .macos, .tvos, .visionos, .watchos => .signed,
+        .windows, .uefi => .signed,
+        .ps3 => .signed,
+        .opengl => null,
+        else => switch (target.cpu.arch) {
+            .aarch64,
+            .aarch64_be,
+            .arm,
+            .armeb,
+            .arc,
+            .arceb,
+            .csky,
+            .ez80,
+            .hexagon,
+            .msp430,
+            .powerpc,
+            .powerpcle,
+            .powerpc64,
+            .powerpc64le,
+            .propeller,
+            .s390x,
+            .riscv32,
+            .riscv32be,
+            .riscv64,
+            .riscv64be,
+            .thumb,
+            .thumbeb,
+            .xcore,
+            .xtensa,
+            .xtensaeb,
+            => .unsigned,
+            else => .signed,
+        },
+    };
+}
+
+/// Returns `null` if no C ABI is defined for this target.
+pub fn cTypeBitSize(target: &Target, c_type: CType) ?u16 {
+    return switch (target.os.tag) {
+        .freestanding,
+        .other,
+        .contiki,
+        => switch (target.cpu.arch) {
+            .msp430, .x86_16 => switch (c_type) {
+                .char => 8,
+                .short, .ushort, .int, .uint => 16,
+                .float, .long, .ulong => 32,
+                .longlong, .ulonglong, .double, .longdouble => 64,
+            },
+            .avr => switch (c_type) {
+                .char => 8,
+                .short, .ushort, .int, .uint => 16,
+                .long, .ulong, .float, .double, .longdouble => 32,
+                .longlong, .ulonglong => 64,
+            },
+            .spork8 => switch (c_type) {
+                .char => 8,
+                .short, .ushort, .int, .uint => 16,
+                .long, .ulong, .float => 32,
+                .double, .longdouble, .longlong, .ulonglong => 64,
+            },
+            .ez80 => switch (c_type) {
+                .char => 8,
+                .short, .ushort => 16,
+                .int, .uint => 24,
+                .long, .ulong, .float, .double => 32,
+                .longlong, .ulonglong, .longdouble => 64,
+            },
+            else => switch (c_type) {
+                .char => 8,
+                .short, .ushort => 16,
+                .int, .uint, .float => 32,
+                .long, .ulong => ptrBitWidth(target),
+                .longlong, .ulonglong, .double => 64,
+                .longdouble => switch (target.cpu.arch) {
+                    .x86, .x86_64 => 80,
+                    .alpha,
+                    .riscv32,
+                    .riscv32be,
+                    .riscv64,
+                    .riscv64be,
+                    .aarch64,
+                    .aarch64_be,
+                    .mips64,
+                    .mips64el,
+                    .powerpc,
+                    .powerpcle,
+                    .powerpc64,
+                    .powerpc64le,
+                    .s390x,
+                    .sparc,
+                    .sparc64,
+                    .wasm32,
+                    .wasm64,
+                    .loongarch32,
+                    .loongarch64,
+                    .ve,
+                    => 128,
+                    else => 64,
+                },
+            },
+        },
+
+        .fuchsia,
+        .hermit,
+        .haiku,
+        .hurd,
+        .illumos,
+        .solaris,
+        .aix,
+        .linux,
+        .plan9,
+        .rtems,
+        .serenity,
+        .freebsd,
+        .dragonfly,
+        .netbsd,
+        .openbsd,
+        .wasi,
+        .emscripten,
+        => switch (c_type) {
+            .char => 8,
+            .short, .ushort => 16,
+            .int, .uint, .float => 32,
+            .long, .ulong => switch (target.os.tag) {
+                .plan9 => 32,
+                else => ptrBitWidth(target),
+            },
+            .longlong, .ulonglong, .double => 64,
+            .longdouble => switch (target.os.tag) {
+                .aix => 64,
+                else => switch (target.cpu.arch) {
+                    .x86, .x86_64 => switch (target.abi) {
+                        .android, .ohos => 64,
+                        else => 80,
+                    },
+                    .powerpc, .powerpcle => switch (target.os.tag) {
+                        .freebsd, .netbsd, .openbsd => 64,
+                        else => switch (target.abi) {
+                            .musl,
+                            .musleabi,
+                            .musleabihf,
+                            .muslf32,
+                            .muslsf,
+                            .ohos,
+                            .ohoseabi,
+                            => 64,
+                            else => 128,
+                        },
+                    },
+                    .powerpc64, .powerpc64le => switch (target.os.tag) {
+                        .freebsd, .openbsd => 64,
+                        else => switch (target.abi) {
+                            .musl,
+                            .muslabi64,
+                            .muslabin32,
+                            .ohos,
+                            .ohoseabi,
+                            => 64,
+                            else => 128,
+                        },
+                    },
+                    .alpha => switch (target.os.tag) {
+                        .netbsd, .openbsd => 64,
+                        else => 128,
+                    },
+                    .riscv32,
+                    .riscv32be,
+                    .riscv64,
+                    .riscv64be,
+                    .aarch64,
+                    .aarch64_be,
+                    .s390x,
+                    .mips64,
+                    .mips64el,
+                    .sparc,
+                    .sparc64,
+                    .wasm32,
+                    .wasm64,
+                    .loongarch32,
+                    .loongarch64,
+                    .ve,
+                    => 128,
+                    else => 64,
+                },
+            },
+        },
+
+        .windows, .uefi => switch (target.cpu.arch) {
+            .x86, .x86_64 => switch (c_type) {
+                .char => 8,
+                .short, .ushort => 16,
+                .int, .uint, .float, .long, .ulong => 32,
+                .longlong, .ulonglong, .double => 64,
+                .longdouble => switch (target.abi) {
+                    .gnu => 80,
+                    else => 64,
+                },
+            },
+            else => switch (c_type) {
+                .char => 8,
+                .short, .ushort => 16,
+                .int, .uint, .float, .long, .ulong => 32,
+                .longlong, .ulonglong, .double, .longdouble => 64,
+            },
+        },
+
+        .driverkit,
+        .ios,
+        .macos,
+        .tvos,
+        .visionos,
+        .watchos,
+        => switch (c_type) {
+            .char => 8,
+            .short, .ushort => 16,
+            .int, .uint, .float => 32,
+            .long, .ulong => switch (target.cpu.arch) {
+                .x86_64 => 64,
+                else => switch (target.abi) {
+                    .ilp32, .gnuilp32 => 32,
+                    else => 64,
+                },
+            },
+            .longlong, .ulonglong, .double => 64,
+            .longdouble => switch (target.cpu.arch) {
+                .x86_64 => 80,
+                else => 64,
+            },
+        },
+
+        .cuda, .amdhsa, .amdpal, .mesa3d, .nvcl, .opencl, .vulkan => switch (c_type) {
+            .char => 8,
+            .short, .ushort => 16,
+            .int, .uint, .float => 32,
+            .long, .ulong => ptrBitWidth(target),
+            .longlong, .ulonglong, .double, .longdouble => 64,
+        },
+
+        .ps3 => switch (c_type) {
+            .char => 8,
+            .short, .ushort => 16,
+            .int, .uint, .long, .ulong, .float => 32,
+            .longlong, .ulonglong, .double, .longdouble => 64,
+        },
+
+        .ps4, .ps5 => switch (c_type) {
+            .char => 8,
+            .short, .ushort => 16,
+            .int, .uint, .float => 32,
+            .long, .ulong, .longlong, .ulonglong, .double => 64,
+            .longdouble => 80,
+        },
+
+        .opengl => null,
+    };
+}
+
+pub fn cTypeByteSize(target: &Target, c_type: CType) ?u16 {
+    return switch (c_type) {
+        .char,
+        .short,
+        .ushort,
+        .int,
+        .uint,
+        .long,
+        .ulong,
+        .longlong,
+        .ulonglong,
+        .float,
+        .double,
+        => @divExact(cTypeBitSize(target, c_type) orelse return null, 8),
+
+        .longdouble => switch (cTypeBitSize(target, c_type) orelse return null) {
+            32 => 4,
+            64 => 8,
+            80 => @intCast(mem.alignForward(usize, 10, cTypeAlignment(target, c_type).?)),
+            128 => 16,
+            else => unreachable,
+        },
+    };
+}
+
+/// ABI alignment (`_Alignof(T)`) in bytes, or `null` if no C ABI is defined for this target.
+pub fn cTypeAlignment(target: &Target, c_type: CType) ?u16 {
+    switch (target.cpu.arch) {
+        .avr, .ez80, .spork8 => {
+            if (cTypeBitSize(target, c_type) == null) return null;
+            return 1;
+        },
+        .x86 => switch (target.os.tag) {
+            .windows, .uefi => switch (c_type) {
+                .longlong, .ulonglong, .double => return 8,
+                .longdouble => return if (target.abi == .gnu) 4 else 8,
+                else => {},
+            },
+            else => {},
+        },
+        .m68k => switch (c_type) {
+            .int, .uint, .long, .ulong => {
+                if (cTypeBitSize(target, c_type) == null) return null;
+                return 2;
+            },
+            else => {},
+        },
+        .wasm32, .wasm64 => switch (target.os.tag) {
+            .emscripten => switch (c_type) {
+                .longdouble => return 8,
+                else => {},
+            },
+            else => {},
+        },
+        else => {},
+    }
+
+    const bit_size = cTypeBitSize(target, c_type) orelse return null;
+    const natural = std.math.ceilPowerOfTwoAssert(u16, (bit_size + 7) / 8);
+    const max_align: u16 = switch (target.cpu.arch) {
+        .msp430, .x86_16 => 2,
+        .arc,
+        .arceb,
+        .csky,
+        .kalimba,
+        .microblaze,
+        .microblazeel,
+        .or1k,
+        .propeller,
+        .sh,
+        .sheb,
+        .x86,
+        .xcore,
+        => 4,
+        .amdgcn,
+        .arm,
+        .armeb,
+        .bpfeb,
+        .bpfel,
+        .hexagon,
+        .hppa,
+        .lanai,
+        .m68k,
+        .m88k,
+        .mips,
+        .mipsel,
+        .nvptx,
+        .nvptx64,
+        .s390x,
+        .sparc,
+        .thumb,
+        .thumbeb,
+        .xtensa,
+        .xtensaeb,
+        => 8,
+        .aarch64,
+        .aarch64_be,
+        .alpha,
+        .hppa64,
+        .kvx,
+        .loongarch32,
+        .loongarch64,
+        .mips64,
+        .mips64el,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .powerpc64le,
+        .riscv32,
+        .riscv32be,
+        .riscv64,
+        .riscv64be,
+        .sparc64,
+        .spirv32,
+        .spirv64,
+        .ve,
+        .wasm32,
+        .wasm64,
+        .x86_64,
+        => 16,
+        .avr, .ez80, .spork8 => unreachable,
+    };
+    return @min(natural, max_align);
+}
+
+/// Preferred alignment (`__alignof__(T)`) in bytes, or `null` if no C ABI is defined.
+pub fn cTypePreferredAlignment(target: &Target, c_type: CType) ?u16 {
+    const abi_align = cTypeAlignment(target, c_type) orelse return null;
+    return switch (target.cpu.arch) {
+        .x86 => switch (c_type) {
+            .longlong, .ulonglong, .double => 8,
+            else => abi_align,
+        },
+        .m68k => switch (c_type) {
+            .int, .uint, .long, .ulong => 4,
+            else => abi_align,
+        },
+        else => abi_align,
+    };
+}
+
+pub fn cMaxIntAlignment(target: &Target) u16 {
+    return switch (target.cpu.arch) {
+        .avr, .ez80, .spork8 => 1,
+        .msp430, .x86_16 => 2,
+        .arc,
+        .arceb,
+        .csky,
+        .kalimba,
+        .microblaze,
+        .microblazeel,
+        .or1k,
+        .propeller,
+        .sh,
+        .sheb,
+        .xcore,
+        => 4,
+        .x86 => switch (target.os.tag) {
+            .uefi, .windows => 8,
+            else => 4,
+        },
+        .arm,
+        .armeb,
+        .hexagon,
+        .hppa,
+        .lanai,
+        .loongarch32,
+        .m68k,
+        .m88k,
+        .mips,
+        .mipsel,
+        .powerpc,
+        .powerpcle,
+        .riscv32,
+        .riscv32be,
+        .s390x,
+        .sparc,
+        .thumb,
+        .thumbeb,
+        .xtensa,
+        .xtensaeb,
+        => 8,
+        .aarch64,
+        .aarch64_be,
+        .alpha,
+        .amdgcn,
+        .bpfel,
+        .bpfeb,
+        .hppa64,
+        .kvx,
+        .loongarch64,
+        .mips64,
+        .mips64el,
+        .nvptx,
+        .nvptx64,
+        .powerpc64,
+        .powerpc64le,
+        .riscv64,
+        .riscv64be,
+        .sparc64,
+        .spirv32,
+        .spirv64,
+        .ve,
+        .wasm32,
+        .wasm64,
+        .x86_64,
+        => 16,
+    };
+}
+
+pub fn intAlignment(target: &Target, bits: u16) u16 {
+    if (bits == 0) return 1;
+    const byte_ceil: u16 = @intCast((@as(u17, bits) + 7) / 8);
+    return @min(std.math.ceilPowerOfTwoPromote(u16, byte_ceil), cMaxIntAlignment(target));
+}
+
+pub fn intByteSize(target: &Target, bits: u16) u16 {
+    const prev = mem.alignBackward(u16, bits, 8);
+    return mem.alignForward(u16, @divExact(prev, 8) + @intFromBool(prev != bits), intAlignment(target, bits));
+}
+
+fn eqlIgnoreCaseOpt(ignore_case: bool, a: []u8, b: []u8) bool {
+    return if (ignore_case) std.ascii.eqlIgnoreCase(a, b) else mem.eql(u8, a, b);
+}
+
+pub fn isLibCLibName(target: &Target, name: []u8) bool {
+    const ignore_case = isDarwin(target.os.tag) or target.os.tag == .windows;
+    if (eqlIgnoreCaseOpt(ignore_case, name, "c")) return true;
+
+    if (isMinGW(target)) {
+        const mingw_libs = [_][]u8{
+            "adsiid",      "amstrmid",       "bits",                "delayimp",
+            "dloadhelper", "dmoguids",       "dxerr8",              "dxerr9",
+            "dxguid",      "ksguid",         "largeint",            "m",
+            "mfuuid",      "mingw32",        "mingwex",             "mingwthrd",
+            "moldname",    "msvcrt-os",      "portabledeviceguids", "pthread",
+            "strmiids",    "uuid",           "wbemuuid",            "wiaguid",
+            "winpthread",  "wmcodecdspuuid",
+        };
+        for (mingw_libs) |lib| {
+            if (eqlIgnoreCaseOpt(ignore_case, name, lib)) return true;
+        }
+        return false;
+    }
+
+    if (isGnu(target.abi) or isMusl(target.abi)) {
+        const gnu_musl_libs = [_][]u8{ "m", "rt", "pthread", "util", "resolv", "dl" };
+        for (gnu_musl_libs) |lib| {
+            if (eqlIgnoreCaseOpt(ignore_case, name, lib)) return true;
+        }
+    }
+
+    if (isMusl(target.abi)) {
+        if (eqlIgnoreCaseOpt(ignore_case, name, "crypt") or eqlIgnoreCaseOpt(ignore_case, name, "xnet")) {
+            return true;
+        }
+        if (target.os.tag == .wasi) {
+            const wasi_libs = [_][]u8{
+                "setjmp",
+                "wasi-emulated-getpid",
+                "wasi-emulated-mman",
+                "wasi-emulated-process-clocks",
+                "wasi-emulated-signal",
+            };
+            for (wasi_libs) |lib| {
+                if (eqlIgnoreCaseOpt(ignore_case, name, lib)) return true;
+            }
+        }
+    }
+
+    if (isDarwin(target.os.tag)) {
+        const darwin_libs = [_][]u8{ "System", "dbm", "dl", "info", "m", "poll", "proc", "pthread", "rpcsvc" };
+        for (darwin_libs) |lib| {
+            if (eqlIgnoreCaseOpt(ignore_case, name, lib)) return true;
+        }
+        if (target.os.tag == .macos and eqlIgnoreCaseOpt(ignore_case, name, "mx")) return true;
+    }
+
+    if (isFreeBSDLibC(target)) {
+        const fbsd_libs = [_][]u8{ "dl", "execinfo", "m", "pthread", "rt", "stdthreads", "thr", "util", "xnet" };
+        for (fbsd_libs) |lib| {
+            if (eqlIgnoreCaseOpt(ignore_case, name, lib)) return true;
+        }
+    }
+
+    if (isNetBSDLibC(target)) {
+        const nbsd_libs = [_][]u8{ "execinfo", "m", "pthread", "rt", "util" };
+        for (nbsd_libs) |lib| {
+            if (eqlIgnoreCaseOpt(ignore_case, name, lib)) return true;
+        }
+    }
+
+    if (isOpenBSDLibC(target)) {
+        const obsd_libs = [_][]u8{ "execinfo", "m", "pthread", "util" };
+        for (obsd_libs) |lib| {
+            if (eqlIgnoreCaseOpt(ignore_case, name, lib)) return true;
+        }
+    }
+
+    if (target.os.tag == .haiku) {
+        if (eqlIgnoreCaseOpt(ignore_case, name, "root") or eqlIgnoreCaseOpt(ignore_case, name, "network")) return true;
+    }
+
+    if (target.os.tag == .serenity) {
+        const serenity_libs = [_][]u8{ "dl", "m", "pthread", "ssp" };
+        for (serenity_libs) |lib| {
+            if (eqlIgnoreCaseOpt(ignore_case, name, lib)) return true;
+        }
+    }
+
+    return false;
+}
+
+pub fn isLibCxxLibName(target: &Target, name: []u8) bool {
+    const ignore_case = isDarwin(target.os.tag) or target.os.tag == .windows;
+    return eqlIgnoreCaseOpt(ignore_case, name, "c++") or
+        eqlIgnoreCaseOpt(ignore_case, name, "stdc++") or
+        eqlIgnoreCaseOpt(ignore_case, name, "c++abi") or
+        eqlIgnoreCaseOpt(ignore_case, name, "supc++");
+}
+
+// ---- Compiler Target Policy & Backend Queries (`src/target.zig`) ------------------------------------
+
+pub fn canDynamicLink(target: &Target) bool {
+    return switch (target.cpu.arch) {
+        .bpfeb,
+        .bpfel,
+        .nvptx,
+        .nvptx64,
+        .spirv32,
+        .spirv64,
+        => false,
+        .wasm32,
+        .wasm64,
+        => true,
+        else => switch (target.os.tag) {
+            .freestanding, .uefi => false,
+            else => true,
+        },
+    };
+}
+
+pub fn canStaticLinkExe(target: &Target) bool {
+    return switch (target.os.tag) {
+        .fuchsia,
+        .haiku,
+        => false,
+        else => true,
+    };
+}
+
+pub fn libCNeedsLibUnwind(target: &Target, link_mode: std.lang.LinkMode) bool {
+    return isGnuLibC(target) and link_mode == .static;
+}
+
+pub fn libCxxNeedsLibUnwind(target: &Target) bool {
+    return switch (target.os.tag) {
+        .macos,
+        .ios,
+        .watchos,
+        .tvos,
+        .visionos,
+        .driverkit,
+        .freestanding,
+        .wasi,
+        => false,
+
+        .windows => isGnu(target.abi),
+        else => true,
+    };
+}
+
+pub fn requiresPie(target: &Target, link_mode: std.lang.LinkMode) bool {
+    return switch (target.os.tag) {
+        .fuchsia => true,
+        else => isAndroid(target.abi) and link_mode == .dynamic,
+    };
+}
+
+/// Returns whether non-PIC code is completely invalid on the given target.
+pub fn requiresPic(target: &Target, linking_libc: bool) bool {
+    return ((target.os.tag == .windows or target.os.tag == .uefi) and (target.cpu.arch == .aarch64 or target.cpu.arch == .x86_64)) or
+        requiresLibC(target) or
+        (linking_libc and isGnuLibC(target));
+}
+
+pub fn requiresPicForDynamicLink(target: &Target) bool {
+    assert(canDynamicLink(target));
+
+    return switch (target.os.tag) {
+        .windows => target.cpu.arch == .aarch64 or target.cpu.arch == .x86_64,
+        else => !isWasm(target.cpu.arch),
+    };
+}
+
+pub fn picLevel(target: &Target) u32 {
+    return if (isMIPS(target.cpu.arch)) 1 else 2;
+}
+
+/// Whether the `-fPIC` C compiler argument is valid to Clang.
+pub fn supports_fpic(target: &Target) bool {
+    return switch (target.os.tag) {
+        .windows, .uefi => false,
+        else => true,
+    };
+}
+
+pub fn defaultPie(target: &Target) bool {
+    return switch (target.os.tag) {
+        .openbsd, .serenity => true,
+        else => isDarwin(target.os.tag),
+    };
+}
+
+pub fn alwaysSingleThreaded(target: &Target) bool {
+    _ = target;
+    return false;
+}
+
+pub fn defaultSingleThreaded(target: &Target) bool {
+    return switch (target.cpu.arch) {
+        .wasm32, .wasm64 => true,
+        else => false,
+    };
+}
+
+pub fn useEmulatedTls(target: &Target) bool {
+    if (isAndroid(target.abi)) {
+        if ((linuxAndroidApiLevel(target.os) orelse 0) < 29) return true;
+        return false;
+    }
+    if (isOpenHarmony(target.abi)) return true;
+    return switch (target.os.tag) {
+        .openbsd => true,
+        else => false,
+    };
+}
+
+pub fn hasValgrindSupport(target: &Target, backend: std.lang.CompilerBackend) bool {
+    const ofmt_c_msvc = (target.abi == .msvc or target.abi == .itanium) and target.ofmt == .c;
+
+    return switch (target.cpu.arch) {
+        .arm, .armeb, .thumb, .thumbeb => target.os.tag == .linux,
+        .aarch64, .aarch64_be => switch (target.os.tag) {
+            .linux, .freebsd => true,
+            else => false,
+        },
+        .mips, .mipsel, .mips64, .mips64el => target.os.tag == .linux,
+        .powerpc, .powerpcle, .powerpc64, .powerpc64le => switch (target.os.tag) {
+            .linux => backend != .stage2_powerpc,
+            else => false,
+        },
+        .riscv64 => switch (target.os.tag) {
+            .linux => backend != .stage2_riscv64,
+            else => false,
+        },
+        .s390x => target.os.tag == .linux,
+        .x86 => switch (target.os.tag) {
+            .linux, .freebsd, .illumos, .solaris => true,
+            .windows => !ofmt_c_msvc,
+            else => false,
+        },
+        .x86_64 => switch (target.os.tag) {
+            .linux => switch (target.abi) {
+                .gnux32, .muslx32 => false,
+                else => true,
+            },
+            .freebsd, .illumos, .solaris => true,
+            .windows => !ofmt_c_msvc,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// The set of targets that LLVM has non-experimental support for.
+pub fn hasLlvmSupport(target: &Target, ofmt: Target.ObjectFormat) bool {
+    switch (ofmt) {
+        .c,
+        .plan9,
+        => return false,
+
+        .coff,
+        .elf,
+        .goff,
+        .hex,
+        .macho,
+        .spirv,
+        .@"raw",
+        .wasm,
+        .xcoff,
+        => {},
+    }
+
+    return switch (target.cpu.arch) {
+        .arm,
+        .armeb,
+        .aarch64,
+        .aarch64_be,
+        .arc,
+        .avr,
+        .bpfel,
+        .bpfeb,
+        .hexagon,
+        .loongarch32,
+        .loongarch64,
+        .m68k,
+        .mips,
+        .mipsel,
+        .mips64,
+        .mips64el,
+        .msp430,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .powerpc64le,
+        .amdgcn,
+        .riscv32,
+        .riscv32be,
+        .riscv64,
+        .riscv64be,
+        .sparc,
+        .sparc64,
+        .spirv32,
+        .spirv64,
+        .s390x,
+        .thumb,
+        .thumbeb,
+        .x86,
+        .x86_64,
+        .xcore,
+        .nvptx,
+        .nvptx64,
+        .lanai,
+        .wasm32,
+        .wasm64,
+        .ve,
+        .xtensa,
+        => true,
+
+        .csky,
+        .ez80,
+        .alpha,
+        .arceb,
+        .hppa,
+        .hppa64,
+        .kalimba,
+        .kvx,
+        .m88k,
+        .microblaze,
+        .microblazeel,
+        .or1k,
+        .propeller,
+        .sh,
+        .sheb,
+        .x86_16,
+        .xtensaeb,
+        .spork8,
+        => false,
+    };
+}
+
+pub fn hasLldSupport(ofmt: Target.ObjectFormat) bool {
+    return switch (ofmt) {
+        .elf, .coff, .wasm => true,
+        else => false,
+    };
+}
+
+pub fn preferNewLinkerOverLld(target: &Target) bool {
+    return switch (target.ofmt) {
+        .elf => switch (target.cpu.arch) {
+            .sparc64 => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+pub fn hasNewLinker(ofmt: Target.ObjectFormat) bool {
+    return switch (ofmt) {
+        .elf, .macho => true,
+        else => false,
+    };
+}
+
+pub fn selfHostedBackendIsAsRobustAsLlvm(target: &Target) bool {
+    if (comptime archEndian(builtin.cpu.arch) == .big) return false;
+    if (isSpirV(target.cpu.arch)) return true;
+    if (target.cpu.arch == .x86_64 and ptrBitWidth(target) == 64) {
+        if (target.os.tag == .illumos or target.os.tag == .solaris) return false;
+        switch (target.os.tag) {
+            .dragonfly,
+            .freebsd,
+            .netbsd,
+            .openbsd,
+            => return false,
+            else => {},
+        }
+        return switch (target.ofmt) {
+            .elf => true,
+            else => false,
+        };
+    }
+    return false;
+}
+
+pub fn supportsStackProbing(target: &Target, backend: std.lang.CompilerBackend) bool {
+    return switch (backend) {
+        .stage2_aarch64, .stage2_x86_64 => true,
+        .stage2_llvm => target.os.tag != .windows and target.os.tag != .uefi and
+            (target.cpu.arch == .x86 or target.cpu.arch == .x86_64),
+        else => false,
+    };
+}
+
+pub fn supportsStackProtector(target: &Target, backend: std.lang.CompilerBackend) bool {
+    if (target.os.tag == .plan9) return false;
+    if (isSpirV(target.cpu.arch)) return false;
+    return switch (backend) {
+        .stage2_llvm => true,
+        else => false,
+    };
+}
+
+pub fn clangSupportsStackProtector(target: &Target) bool {
+    return !isSpirV(target.cpu.arch);
+}
+
+pub fn libcProvidesStackProtector(target: &Target) bool {
+    return !isMinGW(target) and target.os.tag != .wasi and !isSpirV(target.cpu.arch);
+}
+
+pub fn supportsReturnAddress(target: &Target, optimize: std.lang.Optimize) bool {
+    return switch (target.cpu.arch) {
+        .wasm32, .wasm64 => target.os.tag == .emscripten and optimize == .debug,
+        .bpfel, .bpfeb => false,
+        .spirv32, .spirv64 => false,
+        else => true,
+    };
+}
+
+pub fn classifyCompilerRtLibName(name: []u8) CompilerRtClassification {
+    if (mem.eql(u8, name, "gcc_s")) return .both;
+    if (mem.eql(u8, name, "compiler_rt") or
+        mem.eql(u8, name, "gcc") or
+        mem.eql(u8, name, "atomic") or
+        mem.eql(u8, name, "ssp"))
+    {
+        return .only_compiler_rt;
+    }
+    if (mem.eql(u8, name, "unwind") or mem.eql(u8, name, "gcc_eh")) {
+        return .only_libunwind;
+    }
+    return .none;
+}
+
+pub fn hasDebugInfo(target: &Target) bool {
+    return switch (target.ofmt) {
+        .@"raw", .hex => false,
+        else => switch (target.cpu.arch) {
+            // Without per-PTX-version feature bitsets on `std.Target.Cpu`, NVPTX debug info is disabled.
+            .nvptx, .nvptx64 => false,
+            .bpfel, .bpfeb => false,
+            else => true,
+        },
+    };
+}
+
+pub fn defaultCompilerRtOptimizeMode(target: &Target) std.lang.Optimize {
+    if (isWasm(target.cpu.arch) and target.os.tag == .freestanding) {
+        return .small;
+    }
+    return .fast;
+}
+
+pub fn canBuildLibCompilerRt(target: &Target) LibBuildMode {
+    if (target.os.tag == .plan9) return .no;
+    switch (target.cpu.arch) {
+        .spirv32, .spirv64, .spork8, .amdgcn => return .no,
+        else => {},
+    }
+    return switch (zigBackend(target, false)) {
+        .stage2_aarch64, .stage2_wasm, .stage2_x86_64, .stage2_c => .yes,
+        else => .llvm_only,
+    };
+}
+
+pub fn hasCompilerRt(target: &Target) bool {
+    return canBuildLibCompilerRt(target) != .no;
+}
+
+pub fn canBuildLibUbsanRt(target: &Target) UbsanBuildMode {
+    switch (target.cpu.arch) {
+        .spork8, .spirv32, .spirv64, .nvptx, .nvptx64 => return .no,
+        else => {},
+    }
+    return switch (zigBackend(target, false)) {
+        .stage2_wasm, .stage2_x86_64, .stage2_c => .yes,
+        else => .llvm_only,
+    };
+}
+
+pub fn wantsZigC(target: &Target, link_mode: std.lang.LinkMode) bool {
+    return (isMuslLibC(target) and link_mode == .static) or isWasiLibC(target) or isMinGW(target);
+}
+
+pub fn hasRedZone(target: &Target) bool {
+    return switch (target.cpu.arch) {
+        .aarch64,
+        .aarch64_be,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .powerpc64le,
+        .x86_64,
+        .x86,
+        => true,
+        else => false,
+    };
+}
+
+pub fn libcFullLinkFlags(target: &Target) [][]u8 {
+    return switch (target.os.tag) {
+        .dragonfly, .freebsd, .netbsd, .openbsd => &.{ "-lm", "-lpthread", "-lc", "-lutil" },
+        .illumos, .solaris => &.{ "-lm", "-lsocket", "-lnsl", "-lc" },
+        .haiku => &.{ "-lm", "-lroot", "-lpthread", "-lc", "-lnetwork" },
+        .linux => switch (target.abi) {
+            .android, .androideabi, .ohos, .ohoseabi => &.{ "-lm", "-lc", "-ldl" },
+            else => &.{ "-lm", "-lpthread", "-lc", "-ldl", "-lrt", "-lutil" },
+        },
+        .serenity => &.{"-lc"},
+        else => if (isDarwin(target.os.tag)) &.{"-lSystem"} else &.{},
+    };
+}
+
+pub fn clangMightShellOutForAssembly(target: &Target) bool {
+    return isNvptx(target.cpu.arch) or target.cpu.arch == .xcore;
+}
+
+pub fn clangAssemblerSupportsMcpuArg(target: &Target) bool {
+    return isArm(target.cpu.arch);
+}
+
+pub fn clangSupportsTargetCpuArg(target: &Target) bool {
+    return switch (target.cpu.arch) {
+        .arc,
+        .msp430,
+        .ve,
+        .xcore,
+        .xtensa,
+        => false,
+        else => true,
+    };
+}
+
+pub fn clangSupportsFloatAbiArg(target: &Target) bool {
+    return switch (target.cpu.arch) {
+        .arm,
+        .armeb,
+        .thumb,
+        .thumbeb,
+        .csky,
+        .mips,
+        .mipsel,
+        .mips64,
+        .mips64el,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .powerpc64le,
+        .s390x,
+        .sparc,
+        .sparc64,
+        => true,
+        else => false,
+    };
+}
+
+pub fn clangSupportsNoImplicitFloatArg(target: &Target) bool {
+    return switch (target.cpu.arch) {
+        .aarch64,
+        .aarch64_be,
+        .arm,
+        .armeb,
+        .thumb,
+        .thumbeb,
+        .riscv32,
+        .riscv32be,
+        .riscv64,
+        .riscv64be,
+        .x86,
+        .x86_64,
+        => true,
+        else => false,
+    };
+}
+
+pub fn dwarfSupportsUnwinding(target: &Target) bool {
+    return switch (target.cpu.arch) {
+        .amdgcn,
+        .nvptx,
+        .nvptx64,
+        .spirv32,
+        .spirv64,
+        => false,
+        else => true,
+    };
+}
+
+pub fn defaultUnwindTables(target: &Target, libunwind: bool, libtsan: bool) std.lang.UnwindTables {
+    if (target.os.tag == .windows) {
+        return if (target.cpu.arch != .x86) .async else .none;
+    }
+    if (isDarwin(target.os.tag)) return .async;
+    if (libunwind) return .async;
+    if (libtsan) return .async;
+    if (dwarfSupportsUnwinding(target)) return .async;
+    return .none;
+}
+
+pub fn defaultAddressSpace(target: &Target, context: DefaultAddressSpaceContext) AddressSpace {
+    if (context == .function and target.cpu.arch == .avr) return .flash;
+    if (context == .global_mutable and target.os.tag == .vulkan) return .private;
+    return .generic;
+}
+
+pub fn supportsAddressSpace(
+    target: &Target,
+    address_space: AddressSpace,
+    context: ?AddressSpaceContext,
+) bool {
+    const arch = target.cpu.arch;
+    const is_nv = isNvptx(arch);
+    const is_spv = isSpirV(arch);
+    const is_gpu = is_nv or is_spv or arch == .amdgcn;
+
+    return switch (address_space) {
+        .generic => true,
+        .fs, .gs, .ss => isX86(arch) and (context == null or context == .pointer),
+        .far => arch == .x86_16,
+        .flash, .flash1, .flash2, .flash3, .flash4, .flash5 => arch == .avr,
+        .cog, .hub => arch == .propeller,
+        .lut => arch == .propeller and mem.eql(u8, target.cpu.model_name, "p2"),
+        .global, .local, .shared => is_gpu,
+        .private => is_spv,
+        .constant => (is_gpu and (context == null or context == .constant)) or
+            (is_spv and (context == null or context == .constant or context == .pointer)),
+        .param => is_nv,
+        .input, .output, .uniform, .push_constant, .storage_buffer, .physical_storage_buffer => is_spv,
+        .externref, .funcref => isWasm(arch),
+    };
+}
+
+pub fn addrSpaceCastIsValid(target: &Target, from: AddressSpace, to: AddressSpace) bool {
+    return switch (target.cpu.arch) {
+        .x86_64, .x86 => supportsAddressSpace(target, from, null) and supportsAddressSpace(target, to, null),
+        .nvptx64, .nvptx, .amdgcn => {
+            const to_generic = supportsAddressSpace(target, from, null) and to == .generic;
+            const from_generic = supportsAddressSpace(target, to, null) and from == .generic;
+            return to_generic or from_generic;
+        },
+        else => from == .generic and to == .generic,
+    };
+}
+
+pub fn shouldBlockPointerOps(target: &Target, as: AddressSpace) bool {
+    if (target.os.tag != .vulkan and target.os.tag != .opengl) return false;
+
+    return switch (as) {
+        .generic => true,
+        .global, .physical_storage_buffer => false,
+        // Without SPIR-V `variable_pointers` feature bitsets on `Target.Cpu`, logical buffers block pointer ops.
+        .shared, .storage_buffer => true,
+        .constant,
+        .local,
+        .private,
+        .input,
+        .output,
+        .uniform,
+        .push_constant,
+        => true,
+        else => unreachable,
+    };
+}
+
+pub fn isDynamicAMDGCNFeature(target: &Target, feature_name: []u8) bool {
+    if (target.cpu.arch != .amdgcn) return false;
+
+    const sramecc_only = [_][]u8{
+        "gfx1010", "gfx1011", "gfx1012", "gfx1013",
+    };
+    const xnack_or_sramecc = [_][]u8{
+        "gfx1030", "gfx1031", "gfx1032", "gfx1033", "gfx1034", "gfx1035", "gfx1036",
+        "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1152",
+        "gfx1153", "gfx1200", "gfx1201",
+    };
+
+    if (mem.eql(u8, feature_name, "sramecc")) {
+        for (sramecc_only) |m| {
+            if (mem.eql(u8, target.cpu.model_name, m)) return true;
+        }
+        for (xnack_or_sramecc) |m| {
+            if (mem.eql(u8, target.cpu.model_name, m)) return true;
+        }
+    }
+    if (mem.eql(u8, feature_name, "xnack")) {
+        for (xnack_or_sramecc) |m| {
+            if (mem.eql(u8, target.cpu.model_name, m)) return true;
+        }
+    }
+    return false;
+}
+
+pub fn llvmMachineAbi(target: &Target) ?[:0]u8 {
+    return switch (target.cpu.arch) {
+        .arm, .armeb, .thumb, .thumbeb => "aapcs",
+        .loongarch64 => switch (target.abi) {
+            .gnusf, .muslsf => "lp64s",
+            .gnuf32, .muslf32 => "lp64f",
+            else => "lp64d",
+        },
+        .loongarch32 => switch (target.abi) {
+            .gnusf, .muslsf => "ilp32s",
+            .gnuf32, .muslf32 => "ilp32f",
+            else => "ilp32d",
+        },
+        .mips, .mipsel => "o32",
+        .mips64, .mips64el => switch (target.abi) {
+            .gnuabin32, .muslabin32 => "n32",
+            else => "n64",
+        },
+        .powerpc64 => if (target.os.tag == .ps3) "elfv1" else "elfv2",
+        .powerpc64le => "elfv2",
+        .riscv64, .riscv64be => switch (target.abi) {
+            .gnusf, .muslsf => "lp64",
+            .gnuf32, .muslf32 => "lp64f",
+            else => "lp64d",
+        },
+        .riscv32, .riscv32be => switch (target.abi) {
+            .gnusf, .muslsf => "ilp32",
+            .gnuf32, .muslf32 => "ilp32f",
+            else => "ilp32d",
+        },
+        else => null,
+    };
+}
+
+pub fn defaultFunctionAlignment(target: &Target) Alignment {
+    return switch (target.cpu.arch) {
+        .csky,
+        .thumb,
+        .thumbeb,
+        .xcore,
+        => .@"4",
+        .aarch64,
+        .aarch64_be,
+        .hexagon,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .powerpc64le,
+        .s390x,
+        .x86,
+        .x86_64,
+        => .@"16",
+        .loongarch32,
+        .loongarch64,
+        => .@"32",
+        else => minFunctionAlignment(target),
+    };
+}
+
+pub fn minFunctionAlignment(target: &Target) Alignment {
+    return switch (target.cpu.arch) {
+        .riscv32,
+        .riscv32be,
+        .riscv64,
+        .riscv64be,
+        => .@"2",
+        .thumb,
+        .thumbeb,
+        .csky,
+        .m68k,
+        .msp430,
+        .sh,
+        .sheb,
+        .s390x,
+        .xcore,
+        => .@"2",
+        .aarch64,
+        .aarch64_be,
+        .alpha,
+        .arc,
+        .arceb,
+        .arm,
+        .armeb,
+        .hexagon,
+        .hppa,
+        .hppa64,
+        .lanai,
+        .loongarch32,
+        .loongarch64,
+        .microblaze,
+        .microblazeel,
+        .mips,
+        .mipsel,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .powerpc64le,
+        .sparc,
+        .sparc64,
+        .xtensa,
+        .xtensaeb,
+        => .@"4",
+        .bpfeb,
+        .bpfel,
+        .kvx,
+        .mips64,
+        .mips64el,
+        => .@"8",
+        .ve => .@"16",
+        else => .@"1",
+    };
+}
+
+pub fn supportsFunctionAlignment(target: &Target) bool {
+    return switch (target.cpu.arch) {
+        .nvptx,
+        .nvptx64,
+        .spirv32,
+        .spirv64,
+        .wasm32,
+        .wasm64,
+        => false,
+        else => true,
+    };
+}
+
+pub fn functionPointerMask(target: &Target) ?u64 {
+    return if (isArm(target.cpu.arch) or isMIPS32(target.cpu.arch))
+        ~@as(u32, 1)
+    else if (isMIPS64(target.cpu.arch))
+        ~@as(u64, 1)
+    else
+        null;
+}
+
+pub fn supportsTailCall(target: &Target, backend: std.lang.CompilerBackend) bool {
+    return switch (backend) {
+        .stage2_llvm => switch (target.cpu.arch) {
+            .wasm32, .wasm64 => false,
+            .mips, .mipsel, .mips64, .mips64el => false,
+            .powerpc, .powerpcle, .powerpc64, .powerpc64le => false,
+            else => true,
+        },
+        .stage2_c, .stage2_x86_64 => true,
+        else => false,
+    };
+}
+
+pub fn supportsThreads(target: &Target, backend: std.lang.CompilerBackend) bool {
+    _ = target;
+    return switch (backend) {
+        .stage2_aarch64, .stage2_loongarch => false,
+        else => true,
+    };
+}
+
+pub fn libcFloatPrefix(float_bits: u16) []u8 {
+    return switch (float_bits) {
+        16, 80 => "__",
+        32, 64, 128 => "",
+        else => unreachable,
+    };
+}
+
+pub fn libcFloatSuffix(float_bits: u16) []u8 {
+    return switch (float_bits) {
+        16 => "h",
+        32 => "f",
+        64 => "",
+        80 => "x",
+        128 => "f128",
+        else => unreachable,
+    };
+}
+
+pub fn compilerRtFloatAbbrev(target: &Target, float_bits: u16) []u8 {
+    return switch (float_bits) {
+        16 => "h",
+        32 => "s",
+        64 => "d",
+        80 => "x",
+        128 => if (isPowerPC(target.cpu.arch)) "k" else "t",
+        else => unreachable,
+    };
+}
+
+pub fn compilerRtIntAbbrev(bits: u16) []u8 {
+    return switch (bits) {
+        16 => "h",
+        32 => "s",
+        64 => "d",
+        128 => "t",
+        else => unreachable,
+    };
+}
+
+pub fn fnCallConvAllowsZigTypes(cc: std.lang.CallingConvention) bool {
+    return switch (cc) {
+        .auto, .async, .@"inline", .nvptx_kernel => true,
+        else => false,
+    };
+}
+
+pub fn zigBackend(target: &Target, use_llvm: bool) std.lang.CompilerBackend {
+    if (use_llvm) return .stage2_llvm;
+    if (target.ofmt == .c) return .stage2_c;
+    return switch (target.cpu.arch) {
+        .aarch64, .aarch64_be => .stage2_aarch64,
+        .arm, .armeb, .thumb, .thumbeb => .stage2_arm,
+        .loongarch32, .loongarch64 => .stage2_loongarch,
+        .powerpc, .powerpcle, .powerpc64, .powerpc64le => .stage2_powerpc,
+        .riscv64 => .stage2_riscv64,
+        .sparc64 => .stage2_sparc64,
+        .spirv32, .spirv64 => .stage2_spirv,
+        .wasm32, .wasm64 => .stage2_wasm,
+        .x86 => .stage2_x86,
+        .x86_64 => .stage2_x86_64,
+        .spork8 => .zsf_spork8,
+        else => .other,
+    };
+}
+
+pub fn defaultCompilerBackend(target: &Target) std.lang.CompilerBackend {
+    return zigBackend(target, false);
+}
+
+pub inline fn backendSupportsFeature(backend: std.lang.CompilerBackend, comptime feature: Feature) bool {
+    return switch (feature) {
+        .panic_fn => switch (backend) {
+            .stage2_aarch64,
+            .stage2_c,
+            .stage2_llvm,
+            .stage2_x86_64,
+            .stage2_riscv64,
+            .stage2_wasm,
+            => true,
+            else => false,
+        },
+        .error_return_trace => switch (backend) {
+            .stage2_llvm, .stage2_x86_64, .stage2_c => true,
+            else => false,
+        },
+        .is_named_enum_value => switch (backend) {
+            .stage2_llvm, .stage2_x86_64, .stage2_wasm, .stage2_c => true,
+            else => false,
+        },
+        .error_set_has_value => switch (backend) {
+            .stage2_llvm, .stage2_wasm, .stage2_x86_64, .stage2_c => true,
+            else => false,
+        },
+        .field_reordering => switch (backend) {
+            .stage2_aarch64, .stage2_c, .stage2_llvm, .stage2_loongarch, .stage2_x86_64, .stage2_wasm => true,
+            else => false,
+        },
+        .separate_thread => switch (backend) {
+            .stage2_llvm => false,
+            else => true,
+        },
+    };
+}
+
+// ---- Unit Tests -------------------------------------------------------------------------------------
+
+const testing = std.testing;
+
+fn makeTarget(arch: Target.Cpu.Arch, os_tag: Target.Os.Tag, abi: Target.Abi, ofmt: Target.ObjectFormat) Target {
+    return .{
+        .cpu = .{ .arch = arch, .model_name = "generic" },
+        .os = .{ .tag = os_tag, .version_range = .none },
+        .abi = abi,
+        .ofmt = ofmt,
+    };
+}
+
+test "Alignment conversions, comparisons, and address rounding" {
+    try testing.expectEqual(@as(?u64, null), Alignment.none.toByteUnits());
+    try testing.expectEqual(@as(?u64, 1), Alignment.@"1".toByteUnits());
+    try testing.expectEqual(@as(?u64, 16), Alignment.@"16".toByteUnits());
+
+    try testing.expectEqual(Alignment.none, Alignment.fromByteUnits(0));
+    try testing.expectEqual(Alignment.@"8", Alignment.fromByteUnits(8));
+    try testing.expectEqual(Alignment.@"64", Alignment.fromNonzeroByteUnits(64));
+
+    try testing.expectEqual(@as(u6, 4), Alignment.@"16".toLog2Units());
+    try testing.expectEqual(Alignment.@"32", Alignment.fromLog2Units(5));
+
+    try testing.expectEqual(@as(?mem.Alignment, null), Alignment.none.toMemAlignment());
+    try testing.expectEqual(mem.Alignment.@"8", Alignment.@"8".toMemAlignment().?);
+    try testing.expectEqual(Alignment.@"8", Alignment.fromMemAlignment(.@"8"));
+
+    try testing.expect(Alignment.none.compare(.lt, .@"1"));
+    try testing.expect(Alignment.@"4".compareStrict(.lt, .@"16"));
+    try testing.expectEqual(Alignment.@"16", Alignment.none.max(.@"16"));
+    try testing.expectEqual(Alignment.none, Alignment.none.min(.@"16"));
+    try testing.expectEqual(Alignment.@"4", Alignment.@"16".offset(12));
+
+    try testing.expectEqual(@as(u64, 32), Alignment.@"16".forward(17));
+    try testing.expectEqual(@as(u64, 16), Alignment.@"16".backward(31));
+    try testing.expect(Alignment.@"8".check(24));
+    try testing.expect(!Alignment.@"8".check(20));
+}
+
+test "pointer bit width, stack alignment, and C ABI layout across targets" {
+    const x64_linux_gnu = makeTarget(.x86_64, .linux, .gnu, .elf);
+    const x64_linux_x32 = makeTarget(.x86_64, .linux, .gnux32, .elf);
+    const x64_win_msvc = makeTarget(.x86_64, .windows, .msvc, .coff);
+    const x86_linux_gnu = makeTarget(.x86, .linux, .gnu, .elf);
+    const x86_win_msvc = makeTarget(.x86, .windows, .msvc, .coff);
+    const a64_macos = makeTarget(.aarch64, .macos, .none, .macho);
+    const m68k_linux = makeTarget(.m68k, .linux, .gnu, .elf);
+    const avr_free = makeTarget(.avr, .freestanding, .none, .elf);
+    const gl_target = makeTarget(.spirv64, .opengl, .glsl450, .spirv);
+
+    try testing.expectEqual(@as(u16, 64), ptrBitWidth(&x64_linux_gnu));
+    try testing.expectEqual(@as(u16, 32), ptrBitWidth(&x64_linux_x32));
+    try testing.expectEqual(@as(u16, 32), ptrBitWidth(&x86_linux_gnu));
+    try testing.expectEqual(@as(u16, 16), ptrBitWidth(&avr_free));
+
+    try testing.expectEqual(@as(u16, 16), stackAlignment(&x64_linux_gnu));
+    try testing.expectEqual(@as(u16, 16), stackAlignment(&x86_linux_gnu));
+    try testing.expectEqual(@as(u16, 4), stackAlignment(&x86_win_msvc));
+    try testing.expectEqual(@as(u16, 1), stackAlignment(&avr_free));
+
+    // LP64 on Linux x86_64 vs LLP64 on Windows x86_64
+    try testing.expectEqual(@as(?u16, 64), cTypeBitSize(&x64_linux_gnu, .long));
+    try testing.expectEqual(@as(?u16, 32), cTypeBitSize(&x64_win_msvc, .long));
+    try testing.expectEqual(@as(?u16, 32), cTypeBitSize(&x64_linux_x32, .long));
+    try testing.expectEqual(@as(?u16, 80), cTypeBitSize(&x64_linux_gnu, .longdouble));
+    try testing.expectEqual(@as(?u16, 16), cTypeByteSize(&x64_linux_gnu, .longdouble));
+    try testing.expectEqual(@as(?u16, 64), cTypeBitSize(&a64_macos, .longdouble));
+    try testing.expect(cTypeBitSize(&gl_target, .int) == null);
+
+    // Preferred vs ABI alignment on 32-bit x86 Linux and m68k
+    try testing.expectEqual(@as(?u16, 4), cTypeAlignment(&x86_linux_gnu, .double));
+    try testing.expectEqual(@as(?u16, 8), cTypePreferredAlignment(&x86_linux_gnu, .double));
+    try testing.expectEqual(@as(?u16, 8), cTypeAlignment(&x86_win_msvc, .double));
+    try testing.expectEqual(@as(?u16, 2), cTypeAlignment(&m68k_linux, .int));
+    try testing.expectEqual(@as(?u16, 4), cTypePreferredAlignment(&m68k_linux, .int));
+
+    // Preferred alignment is always >= ABI alignment for all C types.
+    const targets = [_]Target{ x64_linux_gnu, x64_win_msvc, x86_linux_gnu, a64_macos, m68k_linux, avr_free };
+    for (targets) |t| {
+        for (std.meta.tags(CType)) |ct| {
+            const abi_a = cTypeAlignment(&t, ct).?;
+            const pref_a = cTypePreferredAlignment(&t, ct).?;
+            try testing.expect(pref_a >= abi_a);
+        }
+    }
+}
+
+test "zigTriple and osArchName formatting" {
+    const gpa = testing.allocator;
+
+    const simple = makeTarget(.x86_64, .linux, .musl, .elf);
+    try testing.expectEqualStrings("x86", osArchName(&simple));
+    const s_triple = try zigTriple(&simple, gpa);
+    try testing.expectEqualStrings("x86_64-linux-musl", s_triple.asSlice());
+    gpa.free(u8, move s_triple);
+
+    const versioned: Target = .{
+        .cpu = .{ .arch = .x86_64, .model_name = "x86_64" },
+        .os = .{
+            .tag = .linux,
+            .version_range = .{
+                .linux = .{
+                    .range = .{
+                        .min = .{ .major = 6, .minor = 8, .patch = 0 },
+                        .max = .{ .major = 6, .minor = 12, .patch = 3 },
+                    },
+                    .glibc = .{ .major = 2, .minor = 39, .patch = 0 },
+                    .android = 0,
+                },
+            },
+        },
+        .abi = .gnu,
+        .ofmt = .elf,
+    };
+    const v_triple = try zigTriple(&versioned, gpa);
+    try testing.expectEqualStrings("x86_64-linux.6.8...6.12.3-gnu.2.39", v_triple.asSlice());
+    gpa.free(u8, move v_triple);
+
+    const a64_bsd = makeTarget(.aarch64_be, .freebsd, .none, .elf);
+    try testing.expectEqualStrings("aarch64_be", osArchName(&a64_bsd));
+}
+
+test "linking, PIC/PIE, compiler-rt, and backend queries" {
+    const x64_linux_gnu = makeTarget(.x86_64, .linux, .gnu, .elf);
+    const x64_linux_c = makeTarget(.x86_64, .linux, .gnu, .c);
+    const wasm_free = makeTarget(.wasm32, .freestanding, .none, .wasm);
+    const fuchsia_a64 = makeTarget(.aarch64, .fuchsia, .none, .elf);
+    const spv_vulkan = makeTarget(.spirv64, .vulkan, .vulkan, .spirv);
+
+    try testing.expect(canDynamicLink(&x64_linux_gnu));
+    try testing.expect(!canDynamicLink(&spv_vulkan));
+    try testing.expect(canStaticLinkExe(&x64_linux_gnu));
+    try testing.expect(!canStaticLinkExe(&fuchsia_a64));
+
+    try testing.expect(libCNeedsLibUnwind(&x64_linux_gnu, .static));
+    try testing.expect(!libCNeedsLibUnwind(&x64_linux_gnu, .dynamic));
+    try testing.expect(libCxxNeedsLibUnwind(&x64_linux_gnu));
+    try testing.expect(!libCxxNeedsLibUnwind(&wasm_free));
+
+    try testing.expect(requiresPie(&fuchsia_a64, .static));
+    try testing.expect(!requiresPie(&x64_linux_gnu, .static));
+    try testing.expect(requiresPic(&x64_linux_gnu, true));
+    try testing.expect(!requiresPic(&x64_linux_gnu, false));
+    try testing.expect(requiresPicForDynamicLink(&x64_linux_gnu));
+    try testing.expect(!requiresPicForDynamicLink(&wasm_free));
+    try testing.expectEqual(@as(u32, 2), picLevel(&x64_linux_gnu));
+    try testing.expect(supports_fpic(&x64_linux_gnu));
+    try testing.expect(!defaultPie(&x64_linux_gnu));
+    try testing.expect(!alwaysSingleThreaded(&wasm_free));
+    try testing.expect(defaultSingleThreaded(&wasm_free));
+    try testing.expect(!defaultSingleThreaded(&x64_linux_gnu));
+
+    try testing.expect(hasRedZone(&x64_linux_gnu));
+    try testing.expect(!hasRedZone(&wasm_free));
+    try testing.expectEqual(@as(usize, 6), libcFullLinkFlags(&x64_linux_gnu).len);
+    try testing.expect(hasCompilerRt(&x64_linux_gnu));
+    try testing.expect(hasCompilerRt(&x64_linux_c));
+    try testing.expect(!hasCompilerRt(&spv_vulkan));
+
+    try testing.expectEqual(std.lang.CompilerBackend.stage2_x86_64, defaultCompilerBackend(&x64_linux_gnu));
+    try testing.expectEqual(std.lang.CompilerBackend.stage2_c, defaultCompilerBackend(&x64_linux_c));
+    try testing.expect(backendSupportsFeature(.stage2_c, .panic_fn));
+    try testing.expect(backendSupportsFeature(.stage2_x86_64, .error_return_trace));
+    try testing.expectEqual(Alignment.@"16", defaultFunctionAlignment(&x64_linux_gnu));
+    try testing.expectEqual(@as(?[:0]u8, null), llvmMachineAbi(&x64_linux_gnu));
+    try testing.expectEqualStrings("lp64d", llvmMachineAbi(&makeTarget(.loongarch64, .linux, .gnu, .elf)).?);
+    try testing.expectEqual(CompilerRtClassification.both, classifyCompilerRtLibName("gcc_s"));
+    try testing.expectEqual(CompilerRtClassification.only_compiler_rt, classifyCompilerRtLibName("compiler_rt"));
+}
+
+test "address spaces, libc catalog, dynamic linker, and full decl analysis" {
+    testing.refAllDecls(@This());
+
+    const x64_linux_gnu = makeTarget(.x86_64, .linux, .gnu, .elf);
+    const avr_free = makeTarget(.avr, .freestanding, .none, .elf);
+    const spv_vulkan = makeTarget(.spirv64, .vulkan, .vulkan, .spirv);
+    const gfx1100: Target = .{
+        .cpu = .{ .arch = .amdgcn, .model_name = "gfx1100" },
+        .os = .{ .tag = .amdhsa, .version_range = .none },
+        .abi = .none,
+        .ofmt = .elf,
+    };
+
+    try testing.expect(canBuildLibC(&x64_linux_gnu));
+    try testing.expect(!canBuildLibC(&avr_free));
+    try testing.expect(isLibCLibName(&x64_linux_gnu, "pthread"));
+    try testing.expect(!isLibCLibName(&x64_linux_gnu, "z"));
+    try testing.expect(isLibCxxLibName(&x64_linux_gnu, "stdc++"));
+
+    try testing.expectEqualStrings("/lib64/ld-linux-x86-64.so.2", standardDynamicLinkerPath(&x64_linux_gnu).path.?);
+
+    try testing.expectEqual(AddressSpace.flash, defaultAddressSpace(&avr_free, .function));
+    try testing.expectEqual(AddressSpace.private, defaultAddressSpace(&spv_vulkan, .global_mutable));
+    try testing.expect(supportsAddressSpace(&x64_linux_gnu, .fs, .pointer));
+    try testing.expect(addrSpaceCastIsValid(&x64_linux_gnu, .fs, .generic));
+    try testing.expect(shouldBlockPointerOps(&spv_vulkan, .constant));
+    try testing.expect(!shouldBlockPointerOps(&spv_vulkan, .physical_storage_buffer));
+
+    try testing.expect(isDynamicAMDGCNFeature(&gfx1100, "xnack"));
+    try testing.expect(isDynamicAMDGCNFeature(&gfx1100, "sramecc"));
+    try testing.expect(!isDynamicAMDGCNFeature(&gfx1100, "wavefrontsize64"));
+
+    try testing.expectEqual(@as(?u64, ~@as(u32, 1)), functionPointerMask(&makeTarget(.arm, .linux, .gnueabihf, .elf)));
+    try testing.expectEqual(@as(?u64, ~@as(u64, 1)), functionPointerMask(&makeTarget(.mips64el, .linux, .gnuabi64, .elf)));
+    try testing.expectEqual(@as(?u64, null), functionPointerMask(&x64_linux_gnu));
+
+    try testing.expect(supportsTailCall(&x64_linux_gnu, .stage2_c));
+    try testing.expect(supportsTailCall(&x64_linux_gnu, .stage2_x86_64));
+    try testing.expectEqual(std.lang.UnwindTables.async, defaultUnwindTables(&x64_linux_gnu, false, false));
+    try testing.expectEqualStrings("k", compilerRtFloatAbbrev(&makeTarget(.powerpc64le, .linux, .gnu, .elf), 128));
+    try testing.expectEqualStrings("t", compilerRtFloatAbbrev(&x64_linux_gnu, 128));
+    try testing.expectEqualStrings("__", libcFloatPrefix(16));
+    try testing.expectEqualStrings("f128", libcFloatSuffix(128));
+    try testing.expectEqualStrings("d", compilerRtIntAbbrev(64));
+}

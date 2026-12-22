@@ -1,0 +1,1259 @@
+//! Hierarchical binary layout and file emission (`src/link/MappedFile.gig`).
+//!
+//! Pure-Gig port of `src/link/MappedFile.zig` adapted safely for Linux ELF and
+//! binary emission without `mmap` / `fallocate` raw-pointer invalidation UB.
+//! Maintains a tree of aligned `Node`s over a zero-padded byte buffer, supporting
+//! nested segment/section hierarchies, power-of-two alignment padding, in-place
+//! growth, automatic node relocation (or ordered sibling shifting for `fixed`
+//! nodes), borrowed slice reads, consume-and-return byte writes, and streaming
+//! output to `&std.Io.Writer` or disk paths.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const ArrayList = std.ArrayList;
+const Writer = std.Io.Writer;
+
+pub const MappedFile = @This();
+
+gpa: Allocator,
+bytes: unique ArrayList(u8),
+nodes: unique ArrayList(Node),
+free_nodes: unique ArrayList(Node.Index),
+updates: unique ArrayList(Node.Index),
+
+pub const Error = Allocator.Error;
+pub const Alignment = Node.Align;
+
+pub const Node = struct {
+    parent: Index = .none,
+    prev: Index = .none,
+    next: Index = .none,
+    first: Index = .none,
+    last: Index = .none,
+    /// Byte offset relative to `parent`.
+    rel_offset: usize = 0,
+    /// Logical byte size of this node.
+    size: usize = 0,
+    /// Required power-of-two byte alignment.
+    alignment: Align = .@"1",
+    /// When `true`, resizing preserves sibling order by shifting subsequent
+    /// siblings forward instead of relocating this node to the end of `parent`.
+    fixed: bool = false,
+    moved: bool = false,
+    resized: bool = false,
+    in_updates: bool = false,
+
+    pub const Index = enum(u32) {
+        none = 0,
+        root = 1,
+        _,
+
+        pub const Optional = enum(u32) {
+            none = 0,
+            _,
+
+            pub fn unwrap(oi: Optional) ?Index {
+                if (oi == .none) return null;
+                return @fromBackingInt(@backingInt(oi));
+            }
+
+            pub fn wrap(i: Index) Optional {
+                assert(i != .none);
+                return @fromBackingInt(@backingInt(i));
+            }
+        };
+
+        pub fn toOptional(i: Index) Optional {
+            if (i == .none) return .none;
+            return @fromBackingInt(@backingInt(i));
+        }
+
+        pub fn unwrap(i: Index) ?Index {
+            if (i == .none) return null;
+            return i;
+        }
+    };
+
+    /// Power-of-two byte alignment stored as `log2(bytes)`.
+    pub const Align = enum(u6) {
+        @"1" = 0,
+        @"2" = 1,
+        @"4" = 2,
+        @"8" = 3,
+        @"16" = 4,
+        @"32" = 5,
+        @"64" = 6,
+        @"128" = 7,
+        @"256" = 8,
+        @"512" = 9,
+        @"1024" = 10,
+        @"2048" = 11,
+        @"4096" = 12,
+        _,
+
+        pub fn toLog2Units(a: Align) u6 {
+            return @backingInt(a);
+        }
+
+        pub fn fromLog2Units(a: u6) Align {
+            return @fromBackingInt(a);
+        }
+
+        pub fn toByteUnits(a: Align) usize {
+            return @as(usize, 1) << @backingInt(a);
+        }
+
+        pub fn toByteUnitsU64(a: Align) u64 {
+            return @as(u64, 1) << @backingInt(a);
+        }
+
+        pub fn fromByteUnits(n: usize) Align {
+            assert(math.isPowerOfTwo(n));
+            return @fromBackingInt(@intCast(@ctz(n)));
+        }
+
+        pub fn toMemAlignment(a: Align) mem.Alignment {
+            return @fromBackingInt(@intCast(@backingInt(a)));
+        }
+
+        pub fn fromMemAlignment(a: mem.Alignment) Align {
+            return @fromBackingInt(@intCast(@backingInt(a)));
+        }
+
+        pub fn order(lhs: Align, rhs: Align) math.Order {
+            return math.order(@backingInt(lhs), @backingInt(rhs));
+        }
+
+        pub fn compare(lhs: Align, op: math.CompareOperator, rhs: Align) bool {
+            return math.compare(@backingInt(lhs), op, @backingInt(rhs));
+        }
+
+        pub fn max(lhs: Align, rhs: Align) Align {
+            return @fromBackingInt(@max(@backingInt(lhs), @backingInt(rhs)));
+        }
+
+        pub fn min(lhs: Align, rhs: Align) Align {
+            return @fromBackingInt(@min(@backingInt(lhs), @backingInt(rhs)));
+        }
+
+        pub inline fn of(comptime T: type) Align {
+            return comptime fromByteUnits(@alignOf(T));
+        }
+
+        pub fn offset(a: Align, off: usize) Align {
+            if (off == 0) return a;
+            const ctz_val: u6 = @intCast(@min(@as(usize, @ctz(off)), @as(usize, 63)));
+            return fromLog2Units(@min(a.toLog2Units(), ctz_val));
+        }
+
+        pub fn forward(a: Align, addr: usize) usize {
+            const mask = (@as(usize, 1) << @backingInt(a)) - 1;
+            return (addr + mask) & ~mask;
+        }
+
+        pub fn backward(a: Align, addr: usize) usize {
+            const mask = (@as(usize, 1) << @backingInt(a)) - 1;
+            return addr & ~mask;
+        }
+
+        pub fn check(a: Align, addr: usize) bool {
+            if (addr == 0) return true;
+            return @ctz(addr) >= @backingInt(a);
+        }
+    };
+
+    pub const Location = struct {
+        /// Absolute byte offset from the beginning of the file (`0` for `.root`).
+        offset: usize,
+        /// Byte offset relative to `parent` (`offset` when `parent == .root`).
+        rel_offset: usize,
+        /// Byte size of the node.
+        size: usize,
+
+        pub fn end(loc: Location) usize {
+            return loc.offset + loc.size;
+        }
+
+        pub fn relEnd(loc: Location) usize {
+            return loc.rel_offset + loc.size;
+        }
+    };
+
+    /// Copyable index cursor over a parent node's ordered children.
+    /// Does not hold a borrow of `MappedFile`, allowing `mf` to be updated inside loops.
+    pub const ChildrenIterator = struct {
+        cur: Index,
+
+        pub fn init(mf: &MappedFile, parent: Index) ChildrenIterator {
+            assert(parent != .none);
+            return .{ .cur = mf.getNode(parent).first };
+        }
+
+        pub fn next(it: ChildrenIterator, mf: &MappedFile) (ChildrenIterator, ?Index) {
+            if (it.cur == .none) return .{ it, null };
+            const yielded = it.cur;
+            const next_ni = mf.getNode(yielded).next;
+            return .{ .{ .cur = next_ni }, yielded };
+        }
+    };
+
+    pub const AddOptions = struct {
+        parent: Index = .root,
+        size: usize = 0,
+        alignment: Align = .@"1",
+        fixed: bool = false,
+        moved: bool = false,
+        resized: bool = false,
+    };
+
+    pub const ChildOptions = struct {
+        size: usize = 0,
+        alignment: Align = .@"1",
+        fixed: bool = false,
+        moved: bool = false,
+        resized: bool = false,
+    };
+};
+
+pub fn init(gpa: Allocator) Error!unique MappedFile {
+    var nodes = try ArrayList(Node).initCapacity(gpa, 8);
+    // Slot 0: `.none` sentinel
+    nodes = try nodes.append(.{});
+    // Slot 1: `.root` file container node
+    nodes = try nodes.append(.{
+        .parent = .none,
+        .alignment = .@"1",
+        .fixed = true,
+    });
+    return .{
+        .gpa = gpa,
+        .bytes = ArrayList(u8).init(gpa),
+        .nodes = move nodes,
+        .free_nodes = ArrayList(Node.Index).init(gpa),
+        .updates = ArrayList(Node.Index).init(gpa),
+    };
+}
+
+pub fn getNode(mf: &MappedFile, ni: Node.Index) Node {
+    assert(ni != .none);
+    return mf.nodes.get(@backingInt(ni));
+}
+
+pub fn nodeCount(mf: &MappedFile) usize {
+    // Excludes `.none` sentinel and recycled slots.
+    return (mf.nodes.len - 1) - mf.free_nodes.len;
+}
+
+pub fn nodeParent(mf: &MappedFile, ni: Node.Index) Node.Index {
+    return mf.getNode(ni).parent;
+}
+
+pub fn nodeAlignment(mf: &MappedFile, ni: Node.Index) Node.Align {
+    return mf.getNode(ni).alignment;
+}
+
+pub fn children(mf: &MappedFile, parent: Node.Index) Node.ChildrenIterator {
+    return Node.ChildrenIterator.init(mf, parent);
+}
+
+/// Returns the absolute file byte offset of `ni`.
+pub fn nodeOffset(mf: &MappedFile, ni: Node.Index) usize {
+    assert(ni != .none);
+    var off: usize = 0;
+    var cur = ni;
+    while (cur != .root) {
+        const node = mf.getNode(cur);
+        off += node.rel_offset;
+        assert(node.parent != .none);
+        cur = node.parent;
+    }
+    return off;
+}
+
+/// Returns the resolved file and parent-relative `Node.Location` of `ni`.
+pub fn nodeLocation(mf: &MappedFile, ni: Node.Index) Node.Location {
+    const node = mf.getNode(ni);
+    return .{
+        .offset = mf.nodeOffset(ni),
+        .rel_offset = node.rel_offset,
+        .size = node.size,
+    };
+}
+
+/// Read-only view of the byte slice belonging to `ni`.
+pub fn nodeSlice(mf: &MappedFile, ni: Node.Index) []u8 {
+    const loc = mf.nodeLocation(ni);
+    return mf.bytes.items()[loc.offset .. loc.offset + loc.size];
+}
+
+/// Read-only view of the entire emitted binary (`nodeSlice(.root)`).
+pub fn fileBytes(mf: &MappedFile) []u8 {
+    return mf.nodeSlice(.root);
+}
+
+/// Writes `src` into `ni` starting at node-relative `offset`.
+/// Asserts `offset + src.len <= nodeLocation(ni).size`.
+pub fn writeNodeBytes(
+    mf: unique MappedFile,
+    ni: Node.Index,
+    offset: usize,
+    src: []u8,
+) region(mf) unique MappedFile {
+    const loc = mf.nodeLocation(ni);
+    assert(offset <= loc.size);
+    assert(src.len <= loc.size - offset);
+
+    const gpa = mf.gpa;
+    var bytes = move mf.bytes;
+    const nodes = move mf.nodes;
+    const free_nodes = move mf.free_nodes;
+    const updates = move mf.updates;
+
+    const dst_start = loc.offset + offset;
+    for (src, 0..) |b, i| {
+        bytes = bytes.set(dst_start + i, b);
+    }
+
+    return .{
+        .gpa = gpa,
+        .bytes = move bytes,
+        .nodes = move nodes,
+        .free_nodes = move free_nodes,
+        .updates = move updates,
+    };
+}
+
+/// Adds a child node according to `opts`.
+/// Floating nodes (`!opts.fixed`) reuse aligned gaps if available, otherwise append after `last`.
+pub fn addNode(mf_in: unique MappedFile, opts: Node.AddOptions) Error!(unique MappedFile, Node.Index) {
+    assert(opts.parent != .none);
+    var mf = try ensureAncestorAlignment(move mf_in, opts.parent, opts.alignment);
+
+    if (!opts.fixed and opts.size > 0) {
+        if (findAlignedGap(&mf, opts.parent, opts.size, opts.alignment)) |gap| {
+            mf, const new_ni = try allocNodeSlot(move mf, .{
+                .parent = opts.parent,
+                .rel_offset = gap.rel_offset,
+                .size = opts.size,
+                .alignment = opts.alignment,
+                .fixed = false,
+            });
+            mf = insertBeforeChild(move mf, opts.parent, gap.before, new_ni);
+            if (opts.moved) mf = try markMoved(move mf, new_ni);
+            if (opts.resized) mf = try markResized(move mf, new_ni);
+            return .{ move mf, new_ni };
+        }
+    }
+
+    return addLastChildNode(move mf, opts.parent, .{
+        .size = opts.size,
+        .alignment = opts.alignment,
+        .fixed = opts.fixed,
+        .moved = opts.moved,
+        .resized = opts.resized,
+    });
+}
+
+/// Adds the sole child node of `parent` at relative offset `0`.
+/// Asserts that `parent` currently has no children.
+pub fn addOnlyChildNode(
+    mf_in: unique MappedFile,
+    parent: Node.Index,
+    opts: Node.ChildOptions,
+) Error!(unique MappedFile, Node.Index) {
+    assert(parent != .none);
+    const pnode = mf_in.getNode(parent);
+    assert(pnode.first == .none and pnode.last == .none);
+
+    var mf = try ensureAncestorAlignment(move mf_in, parent, opts.alignment);
+    if (opts.size > mf.getNode(parent).size) {
+        mf = try growNodeInternal(move mf, parent, opts.size);
+    }
+
+    mf, const new_ni = try allocNodeSlot(move mf, .{
+        .parent = parent,
+        .rel_offset = 0,
+        .size = opts.size,
+        .alignment = opts.alignment,
+        .fixed = opts.fixed,
+    });
+    mf = appendChildToEnd(move mf, parent, new_ni);
+    if (opts.moved) mf = try markMoved(move mf, new_ni);
+    if (opts.resized) mf = try markResized(move mf, new_ni);
+    return .{ move mf, new_ni };
+}
+
+/// Appends a child node strictly after `parent`'s current `last` child, aligned to `opts.alignment`.
+pub fn addLastChildNode(
+    mf_in: unique MappedFile,
+    parent: Node.Index,
+    opts: Node.ChildOptions,
+) Error!(unique MappedFile, Node.Index) {
+    assert(parent != .none);
+    var mf = try ensureAncestorAlignment(move mf_in, parent, opts.alignment);
+
+    const pnode = mf.getNode(parent);
+    const rel_off: usize = if (pnode.last != .none) blk: {
+        const last_node = mf.getNode(pnode.last);
+        break :blk opts.alignment.forward(last_node.rel_offset + last_node.size);
+    } else 0;
+
+    const needed_parent_size = rel_off + opts.size;
+    if (needed_parent_size > pnode.size) {
+        mf = try growNodeInternal(move mf, parent, needed_parent_size);
+    }
+
+    mf, const new_ni = try allocNodeSlot(move mf, .{
+        .parent = parent,
+        .rel_offset = rel_off,
+        .size = opts.size,
+        .alignment = opts.alignment,
+        .fixed = opts.fixed,
+    });
+    mf = appendChildToEnd(move mf, parent, new_ni);
+    if (opts.moved) mf = try markMoved(move mf, new_ni);
+    if (opts.resized) mf = try markResized(move mf, new_ni);
+    return .{ move mf, new_ni };
+}
+
+/// Resizes `ni` to `requested_size`, preserving alignment and all existing node contents.
+/// Shrinking zeroes trimmed tail bytes; growing expands in place when space permits before
+/// `next`, relocates floating nodes (`!fixed`), or shifts subsequent siblings (`fixed`).
+pub fn resizeNode(
+    mf_in: unique MappedFile,
+    ni: Node.Index,
+    requested_size: usize,
+) Error!unique MappedFile {
+    assert(ni != .none);
+    const node = mf_in.getNode(ni);
+    if (requested_size == node.size) return mf_in;
+
+    if (requested_size < node.size) {
+        assert(requested_size >= childrenSpan(&mf_in, ni));
+        const abs_off = mf_in.nodeOffset(ni);
+        var mf = zeroByteRange(move mf_in, abs_off + requested_size, node.size - requested_size);
+        var updated = mf.getNode(ni);
+        updated.size = requested_size;
+        mf = setNode(move mf, ni, updated);
+        mf = try markResized(move mf, ni);
+        return mf;
+    }
+
+    return growNodeInternal(move mf_in, ni, requested_size);
+}
+
+/// Upgrades `ni`'s alignment to `max(ni.alignment, new_alignment)`, relocating or shifting if
+/// its current offset does not satisfy `new_alignment`.
+pub fn realignNode(
+    mf_in: unique MappedFile,
+    ni: Node.Index,
+    new_alignment: Node.Align,
+) Error!unique MappedFile {
+    assert(ni != .none);
+    const cur_node = mf_in.getNode(ni);
+    const merged = cur_node.alignment.max(new_alignment);
+    if (ni == .root) {
+        var root_node = cur_node;
+        root_node.alignment = merged;
+        return setNode(move mf_in, .root, root_node);
+    }
+
+    var mf = try ensureAncestorAlignment(move mf_in, cur_node.parent, merged);
+    var node = mf.getNode(ni);
+    node.alignment = merged;
+    mf = setNode(move mf, ni, node);
+
+    if (merged.check(node.rel_offset)) return mf;
+
+    if (!node.fixed) {
+        return relocateFloatingNode(move mf, ni, node.size);
+    } else {
+        return shiftNodeAndFollowingSiblings(move mf, ni, merged.forward(node.rel_offset), node.size);
+    }
+}
+
+/// Pops the next dirty `Node.Index` that was moved or resized, clearing its queued flag.
+pub fn nextUpdate(mf_in: unique MappedFile) (unique MappedFile, ?Node.Index) {
+    const gpa = mf_in.gpa;
+    const bytes = move mf_in.bytes;
+    var nodes = move mf_in.nodes;
+    const free_nodes = move mf_in.free_nodes;
+    var updates = move mf_in.updates;
+
+    updates, const maybe_ni = updates.pop();
+    if (maybe_ni) |ni| {
+        var n = nodes.get(@backingInt(ni));
+        n.in_updates = false;
+        nodes = nodes.set(@backingInt(ni), n);
+    }
+    return .{
+        .{
+            .gpa = gpa,
+            .bytes = move bytes,
+            .nodes = move nodes,
+            .free_nodes = move free_nodes,
+            .updates = move updates,
+        },
+        maybe_ni,
+    };
+}
+
+/// Streams the exact binary image (`fileBytes()`) to `writer`.
+pub fn writeToWriter(mf: &MappedFile, writer: &Writer) Writer.Error!void {
+    try writer.writeAll(mf.fileBytes());
+}
+
+/// Writes the exact binary image (`fileBytes()`) to `path` on disk.
+pub fn writeToFile(mf: &MappedFile, path: []u8) std.fs.Dir.WriteFileError!void {
+    try std.fs.writeFile(path, mf.fileBytes());
+}
+
+// ---- Internal Layout & Mutation Helpers -------------------------------------
+
+const Gap = struct {
+    rel_offset: usize,
+    before: Node.Index,
+};
+
+fn findAlignedGap(
+    mf: &MappedFile,
+    parent: Node.Index,
+    size: usize,
+    alignment: Node.Align,
+) ?Gap {
+    const pnode = mf.getNode(parent);
+    var prev_end: usize = 0;
+    var cur = pnode.first;
+    while (cur != .none) {
+        const cnode = mf.getNode(cur);
+        const cand = alignment.forward(prev_end);
+        if (cand + size <= cnode.rel_offset) {
+            return .{ .rel_offset = cand, .before = cur };
+        }
+        prev_end = cnode.rel_offset + cnode.size;
+        cur = cnode.next;
+    }
+    return null;
+}
+
+fn childrenSpan(mf: &MappedFile, ni: Node.Index) usize {
+    const node = mf.getNode(ni);
+    if (node.last == .none) return 0;
+    const last_child = mf.getNode(node.last);
+    return last_child.rel_offset + last_child.size;
+}
+
+fn ensureAncestorAlignment(
+    mf_in: unique MappedFile,
+    ancestor: Node.Index,
+    min_align: Node.Align,
+) Error!unique MappedFile {
+    const anode = mf_in.getNode(ancestor);
+    if (anode.alignment.compare(.gte, min_align)) return mf_in;
+    return realignNode(move mf_in, ancestor, min_align);
+}
+
+fn growNodeInternal(
+    mf_in: unique MappedFile,
+    ni: Node.Index,
+    requested_size: usize,
+) Error!unique MappedFile {
+    const node = mf_in.getNode(ni);
+    assert(requested_size > node.size);
+
+    if (ni == .root) {
+        var mf = try ensureByteCapacity(move mf_in, requested_size);
+        var root_node = mf.getNode(.root);
+        root_node.size = requested_size;
+        mf = setNode(move mf, .root, root_node);
+        mf = try markResized(move mf, .root);
+        return mf;
+    }
+
+    const parent = node.parent;
+    assert(parent != .none);
+
+    // Case 1: `ni` is the last child of `parent` -> grow in place and expand `parent` if needed.
+    if (node.next == .none) {
+        const needed_parent = node.rel_offset + requested_size;
+        var mf = move mf_in;
+        if (needed_parent > mf.getNode(parent).size) {
+            mf = try growNodeInternal(move mf, parent, needed_parent);
+        }
+        var updated = mf.getNode(ni);
+        updated.size = requested_size;
+        mf = setNode(move mf, ni, updated);
+        mf = try markResized(move mf, ni);
+        return mf;
+    }
+
+    // Case 2: `ni` fits in the existing alignment/slack gap before `node.next`.
+    const next_node = mf_in.getNode(node.next);
+    if (node.rel_offset + requested_size <= next_node.rel_offset) {
+        var updated = node;
+        updated.size = requested_size;
+        var mf = setNode(move mf_in, ni, updated);
+        mf = try markResized(move mf, ni);
+        return mf;
+    }
+
+    // Case 3: Does not fit before `node.next`.
+    if (!node.fixed) {
+        return relocateFloatingNode(move mf_in, ni, requested_size);
+    } else {
+        return shiftNodeAndFollowingSiblings(move mf_in, ni, node.rel_offset, requested_size);
+    }
+}
+
+fn relocateFloatingNode(
+    mf_in: unique MappedFile,
+    ni: Node.Index,
+    new_size: usize,
+) Error!unique MappedFile {
+    const node = mf_in.getNode(ni);
+    const parent = node.parent;
+    assert(parent != .none);
+    const old_abs_off = mf_in.nodeOffset(ni);
+    const old_rel_off = node.rel_offset;
+    const old_size = node.size;
+
+    // Unlink `ni` temporarily from `parent`'s child list so gap search sees the merged hole,
+    // or append after `parent.last`.
+    var mf = unlinkChild(move mf_in, parent, ni);
+
+    if (findAlignedGap(&mf, parent, new_size, node.alignment)) |gap| {
+        const parent_abs = mf.nodeOffset(parent);
+        mf = moveByteRange(move mf, parent_abs + old_rel_off, parent_abs + gap.rel_offset, old_size);
+
+        var updated = mf.getNode(ni);
+        updated.rel_offset = gap.rel_offset;
+        updated.size = new_size;
+        mf = setNode(move mf, ni, updated);
+        mf = insertBeforeChild(move mf, parent, gap.before, ni);
+
+        if (mf.nodeOffset(ni) != old_abs_off) mf = try markSubtreeMoved(move mf, ni);
+        if (new_size != old_size) mf = try markResized(move mf, ni);
+        return mf;
+    }
+
+    const pnode = mf.getNode(parent);
+    const new_rel_off: usize = if (pnode.last != .none) blk: {
+        const last_node = mf.getNode(pnode.last);
+        break :blk node.alignment.forward(last_node.rel_offset + last_node.size);
+    } else 0;
+
+    const needed_parent = @max(pnode.size, new_rel_off + new_size);
+    if (needed_parent > pnode.size) {
+        mf = try growNodeInternal(move mf, parent, needed_parent);
+    }
+
+    const parent_abs = mf.nodeOffset(parent);
+    mf = moveByteRange(move mf, parent_abs + old_rel_off, parent_abs + new_rel_off, old_size);
+
+    var updated = mf.getNode(ni);
+    updated.rel_offset = new_rel_off;
+    updated.size = new_size;
+    mf = setNode(move mf, ni, updated);
+    mf = appendChildToEnd(move mf, parent, ni);
+
+    if (mf.nodeOffset(ni) != old_abs_off) mf = try markSubtreeMoved(move mf, ni);
+    if (new_size != old_size) mf = try markResized(move mf, ni);
+    return mf;
+}
+
+fn shiftNodeAndFollowingSiblings(
+    mf_in: unique MappedFile,
+    ni: Node.Index,
+    new_ni_rel_off: usize,
+    new_ni_size: usize,
+) Error!unique MappedFile {
+    const start_node = mf_in.getNode(ni);
+    const parent = start_node.parent;
+    assert(parent != .none);
+    assert(new_ni_rel_off >= start_node.rel_offset);
+
+    // Compute target relative offsets for `ni` and all following siblings.
+    var plan_nis = ArrayList(Node.Index).init(mf_in.gpa);
+    var plan_offs = ArrayList(usize).init(mf_in.gpa);
+
+    plan_nis = try plan_nis.append(ni);
+    plan_offs = try plan_offs.append(new_ni_rel_off);
+
+    var prev_end = new_ni_rel_off + new_ni_size;
+    var cur = start_node.next;
+    while (cur != .none) {
+        const cnode = mf_in.getNode(cur);
+        const aligned_after = cnode.alignment.forward(prev_end);
+        const target_off = @max(cnode.rel_offset, aligned_after);
+        plan_nis = try plan_nis.append(cur);
+        plan_offs = try plan_offs.append(target_off);
+        prev_end = target_off + cnode.size;
+        cur = cnode.next;
+    }
+
+    var mf = move mf_in;
+    if (prev_end > mf.getNode(parent).size) {
+        mf = try growNodeInternal(move mf, parent, prev_end);
+    }
+
+    const parent_abs = mf.nodeOffset(parent);
+
+    // Shift siblings from right to left so forward moves never clobber unread bytes.
+    var idx = plan_nis.len;
+    while (idx > 0) {
+        idx -= 1;
+        const target_ni = plan_nis.get(idx);
+        const target_rel_off = plan_offs.get(idx);
+        var tnode = mf.getNode(target_ni);
+        const old_rel_off = tnode.rel_offset;
+        const old_size = tnode.size;
+        if (target_rel_off != old_rel_off) {
+            mf = moveByteRange(move mf, parent_abs + old_rel_off, parent_abs + target_rel_off, old_size);
+            tnode.rel_offset = target_rel_off;
+            if (target_ni == ni) tnode.size = new_ni_size;
+            mf = setNode(move mf, target_ni, tnode);
+            mf = try markSubtreeMoved(move mf, target_ni);
+        } else if (target_ni == ni and new_ni_size != old_size) {
+            tnode.size = new_ni_size;
+            mf = setNode(move mf, target_ni, tnode);
+        }
+    }
+
+    if (new_ni_size != start_node.size) {
+        mf = try markResized(move mf, ni);
+    }
+
+    return mf;
+}
+
+fn allocNodeSlot(
+    mf_in: unique MappedFile,
+    init_node: Node,
+) Error!(unique MappedFile, Node.Index) {
+    const gpa = mf_in.gpa;
+    const bytes = move mf_in.bytes;
+    var nodes = move mf_in.nodes;
+    var free_nodes = move mf_in.free_nodes;
+    const updates = move mf_in.updates;
+
+    free_nodes, const reused = free_nodes.pop();
+    const ni: Node.Index = if (reused) |r| blk: {
+        nodes = nodes.set(@backingInt(r), init_node);
+        break :blk r;
+    } else blk: {
+        const fresh: Node.Index = @fromBackingInt(@intCast(nodes.len));
+        nodes = try nodes.append(init_node);
+        break :blk fresh;
+    };
+
+    return .{
+        .{
+            .gpa = gpa,
+            .bytes = move bytes,
+            .nodes = move nodes,
+            .free_nodes = move free_nodes,
+            .updates = move updates,
+        },
+        ni,
+    };
+}
+
+fn setNode(mf: unique MappedFile, ni: Node.Index, node: Node) unique MappedFile {
+    assert(ni != .none);
+    const gpa = mf.gpa;
+    const bytes = move mf.bytes;
+    var nodes = move mf.nodes;
+    const free_nodes = move mf.free_nodes;
+    const updates = move mf.updates;
+
+    nodes = nodes.set(@backingInt(ni), node);
+    return .{
+        .gpa = gpa,
+        .bytes = move bytes,
+        .nodes = move nodes,
+        .free_nodes = move free_nodes,
+        .updates = move updates,
+    };
+}
+
+fn appendChildToEnd(mf_in: unique MappedFile, parent: Node.Index, child: Node.Index) unique MappedFile {
+    var mf = move mf_in;
+    var pnode = mf.getNode(parent);
+    var cnode = mf.getNode(child);
+    cnode.parent = parent;
+    cnode.prev = pnode.last;
+    cnode.next = .none;
+
+    if (pnode.last != .none) {
+        var old_last = mf.getNode(pnode.last);
+        old_last.next = child;
+        mf = setNode(move mf, pnode.last, old_last);
+    } else {
+        pnode.first = child;
+    }
+    pnode.last = child;
+    mf = setNode(move mf, parent, pnode);
+    mf = setNode(move mf, child, cnode);
+    return mf;
+}
+
+fn insertBeforeChild(
+    mf_in: unique MappedFile,
+    parent: Node.Index,
+    before: Node.Index,
+    child: Node.Index,
+) unique MappedFile {
+    assert(before != .none);
+    var mf = move mf_in;
+    var pnode = mf.getNode(parent);
+    var bnode = mf.getNode(before);
+    var cnode = mf.getNode(child);
+
+    const prev_ni = bnode.prev;
+    cnode.parent = parent;
+    cnode.prev = prev_ni;
+    cnode.next = before;
+    bnode.prev = child;
+
+    if (prev_ni != .none) {
+        var prev_node = mf.getNode(prev_ni);
+        prev_node.next = child;
+        mf = setNode(move mf, prev_ni, prev_node);
+    } else {
+        pnode.first = child;
+    }
+
+    mf = setNode(move mf, parent, pnode);
+    mf = setNode(move mf, before, bnode);
+    mf = setNode(move mf, child, cnode);
+    return mf;
+}
+
+fn unlinkChild(mf_in: unique MappedFile, parent: Node.Index, child: Node.Index) unique MappedFile {
+    var mf = move mf_in;
+    var pnode = mf.getNode(parent);
+    var cnode = mf.getNode(child);
+    assert(cnode.parent == parent);
+
+    const prev_ni = cnode.prev;
+    const next_ni = cnode.next;
+
+    if (prev_ni != .none) {
+        var prev_node = mf.getNode(prev_ni);
+        prev_node.next = next_ni;
+        mf = setNode(move mf, prev_ni, prev_node);
+    } else {
+        pnode.first = next_ni;
+    }
+
+    if (next_ni != .none) {
+        var next_node = mf.getNode(next_ni);
+        next_node.prev = prev_ni;
+        mf = setNode(move mf, next_ni, next_node);
+    } else {
+        pnode.last = prev_ni;
+    }
+
+    cnode.prev = .none;
+    cnode.next = .none;
+    mf = setNode(move mf, parent, pnode);
+    mf = setNode(move mf, child, cnode);
+    return mf;
+}
+
+fn ensureByteCapacity(mf: unique MappedFile, min_len: usize) Error!unique MappedFile {
+    if (mf.bytes.len >= min_len) return mf;
+    const gpa = mf.gpa;
+    var bytes = move mf.bytes;
+    const nodes = move mf.nodes;
+    const free_nodes = move mf.free_nodes;
+    const updates = move mf.updates;
+
+    const extra = min_len - bytes.len;
+    bytes = try bytes.appendNTimes(0, extra);
+    return .{
+        .gpa = gpa,
+        .bytes = move bytes,
+        .nodes = move nodes,
+        .free_nodes = move free_nodes,
+        .updates = move updates,
+    };
+}
+
+fn zeroByteRange(mf: unique MappedFile, start: usize, count: usize) unique MappedFile {
+    if (count == 0) return mf;
+    const gpa = mf.gpa;
+    var bytes = move mf.bytes;
+    const nodes = move mf.nodes;
+    const free_nodes = move mf.free_nodes;
+    const updates = move mf.updates;
+
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        bytes = bytes.set(start + i, 0);
+    }
+    return .{
+        .gpa = gpa,
+        .bytes = move bytes,
+        .nodes = move nodes,
+        .free_nodes = move free_nodes,
+        .updates = move updates,
+    };
+}
+
+fn moveByteRange(
+    mf: unique MappedFile,
+    src_off: usize,
+    dst_off: usize,
+    count: usize,
+) unique MappedFile {
+    if (count == 0 or src_off == dst_off) return mf;
+    const gpa = mf.gpa;
+    var bytes = move mf.bytes;
+    const nodes = move mf.nodes;
+    const free_nodes = move mf.free_nodes;
+    const updates = move mf.updates;
+
+    if (dst_off < src_off) {
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            const v = bytes.get(src_off + i);
+            bytes = bytes.set(dst_off + i, v);
+        }
+        const clear_start = @max(dst_off + count, src_off);
+        const clear_end = src_off + count;
+        var z = clear_start;
+        while (z < clear_end) : (z += 1) {
+            bytes = bytes.set(z, 0);
+        }
+    } else {
+        var i = count;
+        while (i > 0) {
+            i -= 1;
+            const v = bytes.get(src_off + i);
+            bytes = bytes.set(dst_off + i, v);
+        }
+        const clear_start = src_off;
+        const clear_end = @min(src_off + count, dst_off);
+        var z = clear_start;
+        while (z < clear_end) : (z += 1) {
+            bytes = bytes.set(z, 0);
+        }
+    }
+
+    return .{
+        .gpa = gpa,
+        .bytes = move bytes,
+        .nodes = move nodes,
+        .free_nodes = move free_nodes,
+        .updates = move updates,
+    };
+}
+
+fn markMoved(mf_in: unique MappedFile, ni: Node.Index) Error!unique MappedFile {
+    var node = mf_in.getNode(ni);
+    node.moved = true;
+    const need_push = !node.in_updates;
+    node.in_updates = true;
+    var mf = setNode(move mf_in, ni, node);
+    if (need_push) {
+        mf = try pushUpdate(move mf, ni);
+    }
+    return mf;
+}
+
+fn markSubtreeMoved(mf_in: unique MappedFile, root_ni: Node.Index) Error!unique MappedFile {
+    var mf = try markMoved(move mf_in, root_ni);
+    var cur = mf.getNode(root_ni).first;
+    while (cur != .none) {
+        const next_sib = mf.getNode(cur).next;
+        mf = try markSubtreeMoved(move mf, cur);
+        cur = next_sib;
+    }
+    return mf;
+}
+
+fn markResized(mf_in: unique MappedFile, ni: Node.Index) Error!unique MappedFile {
+    var node = mf_in.getNode(ni);
+    node.resized = true;
+    const need_push = !node.in_updates;
+    node.in_updates = true;
+    var mf = setNode(move mf_in, ni, node);
+    if (need_push) {
+        mf = try pushUpdate(move mf, ni);
+    }
+    return mf;
+}
+
+fn pushUpdate(mf: unique MappedFile, ni: Node.Index) Error!unique MappedFile {
+    const gpa = mf.gpa;
+    const bytes = move mf.bytes;
+    const nodes = move mf.nodes;
+    const free_nodes = move mf.free_nodes;
+    var updates = move mf.updates;
+    updates = try updates.append(ni);
+    return .{
+        .gpa = gpa,
+        .bytes = move bytes,
+        .nodes = move nodes,
+        .free_nodes = move free_nodes,
+        .updates = move updates,
+    };
+}
+
+fn verifyNodeTree(mf: &MappedFile, parent_ni: Node.Index) !void {
+    const parent = mf.getNode(parent_ni);
+    const parent_abs = mf.nodeOffset(parent_ni);
+    try std.testing.expect(parent.alignment.check(parent_abs));
+
+    var prev_ni: Node.Index = .none;
+    var prev_end: usize = 0;
+    var it = mf.children(parent_ni);
+    while (true) {
+        it, const maybe_child = it.next(mf);
+        const child_ni = maybe_child orelse break;
+        const child = mf.getNode(child_ni);
+        try std.testing.expectEqual(parent_ni, child.parent);
+        try std.testing.expectEqual(prev_ni, child.prev);
+        try std.testing.expect(child.rel_offset >= prev_end);
+        try std.testing.expect(child.rel_offset + child.size <= parent.size);
+        try std.testing.expect(child.alignment.check(child.rel_offset));
+        try std.testing.expect(child.alignment.check(mf.nodeOffset(child_ni)));
+
+        // Verify alignment padding gap between `prev_end` and `child.rel_offset` is zero-filled.
+        const pad_slice = mf.bytes.items()[parent_abs + prev_end .. parent_abs + child.rel_offset];
+        for (pad_slice) |b| {
+            try std.testing.expectEqual(@as(u8, 0), b);
+        }
+
+        try verifyNodeTree(mf, child_ni);
+        prev_ni = child_ni;
+        prev_end = child.rel_offset + child.size;
+    }
+    try std.testing.expectEqual(prev_ni, parent.last);
+}
+
+// ---- Unit Tests -------------------------------------------------------------
+
+test "MappedFile Node.Align arithmetic and alignment helpers" {
+    const Align = Node.Align;
+    try std.testing.expectEqual(@as(usize, 1), Align.@"1".toByteUnits());
+    try std.testing.expectEqual(@as(usize, 16), Align.@"16".toByteUnits());
+    try std.testing.expectEqual(@as(usize, 4096), Align.@"4096".toByteUnits());
+    try std.testing.expectEqual(Align.@"64", Align.fromByteUnits(64));
+    try std.testing.expectEqual(@as(usize, 64), Align.@"16".forward(49));
+    try std.testing.expectEqual(@as(usize, 48), Align.@"16".backward(63));
+    try std.testing.expect(Align.@"16".check(0));
+    try std.testing.expect(Align.@"16".check(4096));
+    try std.testing.expect(!Align.@"16".check(24));
+    try std.testing.expectEqual(Align.@"8", Align.@"64".offset(24));
+    try std.testing.expectEqual(Align.@"64", Align.@"8".max(.@"64"));
+    try std.testing.expectEqual(Align.@"8", Align.@"8".min(.@"64"));
+}
+
+test "MappedFile hierarchical ELF segment/section layout, padding, and ChildrenIterator" {
+    const gpa = std.testing.allocator;
+    var mf = try MappedFile.init(gpa);
+
+    // 1. Fixed ELF header at offset 0 (64 bytes, align 8)
+    mf, const ehdr = try mf.addLastChildNode(.root, .{
+        .size = 64,
+        .alignment = .@"8",
+        .fixed = true,
+    });
+    mf = mf.writeNodeBytes(ehdr, 0, "\x7fELF\x02\x01\x01\x00");
+
+    // 2. Read-only LOAD segment aligned to 64 bytes containing `.rodata` and `.eh_frame`
+    mf, const ro_seg = try mf.addLastChildNode(.root, .{
+        .alignment = .@"64",
+    });
+    mf, const rodata = try mf.addLastChildNode(ro_seg, .{
+        .size = 6,
+        .alignment = .@"4",
+    });
+    mf, const eh_frame = try mf.addLastChildNode(ro_seg, .{
+        .size = 8,
+        .alignment = .@"16",
+    });
+    mf = mf.writeNodeBytes(rodata, 0, "hello\x00");
+    mf = mf.writeNodeBytes(eh_frame, 0, "\x14\x00\x00\x00\x00\x00\x00\x00");
+
+    // 3. Executable LOAD segment aligned to 64 bytes with `.text` as its only child
+    mf, const rx_seg = try mf.addLastChildNode(.root, .{
+        .alignment = .@"64",
+    });
+    mf, const text = try mf.addOnlyChildNode(rx_seg, .{
+        .size = 5,
+        .alignment = .@"16",
+    });
+    // `mov eax, 42; ret` -> b8 2a 00 00 00 (wait: 5 bytes)
+    mf = mf.writeNodeBytes(text, 0, "\xb8\x2a\x00\x00\x00");
+
+    try verifyNodeTree(&mf, .root);
+
+    // Check resolved locations and padding
+    try std.testing.expectEqual(@as(usize, 0), mf.nodeOffset(ehdr));
+    try std.testing.expectEqual(@as(usize, 64), mf.nodeOffset(ro_seg));
+    try std.testing.expectEqual(@as(usize, 64), mf.nodeOffset(rodata));
+    // `eh_frame` inside `ro_seg`: forward(6, 16) = 16 -> file offset 64 + 16 = 80
+    const eh_loc = mf.nodeLocation(eh_frame);
+    try std.testing.expectEqual(@as(usize, 16), eh_loc.rel_offset);
+    try std.testing.expectEqual(@as(usize, 80), eh_loc.offset);
+    try std.testing.expectEqual(@as(usize, 8), eh_loc.size);
+    try std.testing.expectEqual(@as(usize, 24), mf.nodeLocation(ro_seg).size);
+
+    // `rx_seg` after `ro_seg` (end = 88): forward(88, 64) = 128
+    try std.testing.expectEqual(@as(usize, 128), mf.nodeOffset(rx_seg));
+    try std.testing.expectEqual(@as(usize, 128), mf.nodeOffset(text));
+    try std.testing.expectEqual(@as(usize, 133), mf.fileBytes().len);
+
+    // Verify ChildrenIterator over `.root` and `ro_seg`
+    var root_children = ArrayList(Node.Index).init(gpa);
+    var it = mf.children(.root);
+    while (true) {
+        it, const item = it.next(&mf);
+        const child_ni = item orelse break;
+        root_children = try root_children.append(child_ni);
+    }
+    try std.testing.expectEqualSlices(Node.Index, &[_]Node.Index{ ehdr, ro_seg, rx_seg }, root_children.items());
+
+    try std.testing.expectEqualStrings("hello\x00", mf.nodeSlice(rodata));
+    try std.testing.expectEqualSlices(u8, "\xb8\x2a\x00\x00\x00", mf.nodeSlice(text));
+}
+
+test "MappedFile node resizing, floating relocation, gap reuse, fixed shifting, and output" {
+    const gpa = std.testing.allocator;
+    var mf = try MappedFile.init(gpa);
+
+    // Fixed header (8 bytes)
+    mf, const hdr = try mf.addNode(.{
+        .parent = .root,
+        .size = 8,
+        .alignment = .@"8",
+        .fixed = true,
+    });
+    mf = mf.writeNodeBytes(hdr, 0, "HDR_0001");
+
+    // Floating segment A (align 16) with two sections
+    mf, const seg_a = try mf.addNode(.{
+        .parent = .root,
+        .alignment = .@"16",
+    });
+    mf, const sec_a1 = try mf.addLastChildNode(seg_a, .{
+        .size = 4,
+        .alignment = .@"4",
+    });
+    mf, const sec_a2 = try mf.addLastChildNode(seg_a, .{
+        .size = 8,
+        .alignment = .@"8",
+    });
+    mf = mf.writeNodeBytes(sec_a1, 0, "AAAA");
+    mf = mf.writeNodeBytes(sec_a2, 0, "BBBBBBBB");
+
+    // Floating segment B (align 16, size 16) right after `seg_a`
+    mf, const seg_b = try mf.addLastChildNode(.root, .{
+        .size = 16,
+        .alignment = .@"16",
+    });
+    mf = mf.writeNodeBytes(seg_b, 0, "CCCCCCCCCCCCCCCC");
+
+    // Initially:
+    // hdr: 0..8
+    // seg_a: 16..32 (sec_a1: 0..4, pad: 4..8, sec_a2: 8..16)
+    // seg_b: 32..48
+    try std.testing.expectEqual(@as(usize, 16), mf.nodeOffset(seg_a));
+    try std.testing.expectEqual(@as(usize, 16), mf.nodeOffset(sec_a1));
+    try std.testing.expectEqual(@as(usize, 24), mf.nodeOffset(sec_a2));
+    try std.testing.expectEqual(@as(usize, 32), mf.nodeOffset(seg_b));
+
+    // Grow `sec_a1` from 4 to 8 bytes -> fits in existing alignment slack `4..8` without moving!
+    mf = try mf.resizeNode(sec_a1, 8);
+    mf = mf.writeNodeBytes(sec_a1, 4, "aaaa");
+    try std.testing.expectEqual(@as(usize, 16), mf.nodeOffset(sec_a1));
+    try std.testing.expectEqual(@as(usize, 24), mf.nodeOffset(sec_a2));
+    try std.testing.expectEqual(@as(usize, 32), mf.nodeOffset(seg_b));
+
+    // Grow `sec_a1` from 8 to 20 bytes -> exceeds `sec_a2` AND forces `seg_a` to relocate past `seg_b`!
+    mf = try mf.resizeNode(sec_a1, 20);
+    mf = mf.writeNodeBytes(sec_a1, 8, "123456789012");
+    try verifyNodeTree(&mf, .root);
+
+    // `seg_b` stayed at 32..48; `seg_a` relocated to 48..84 (`sec_a2` at rel 8..16 -> 56..64, `sec_a1` at rel 16..36 -> 64..84)!
+    try std.testing.expectEqual(@as(usize, 32), mf.nodeOffset(seg_b));
+    try std.testing.expectEqual(@as(usize, 48), mf.nodeOffset(seg_a));
+    try std.testing.expectEqual(@as(usize, 56), mf.nodeOffset(sec_a2));
+    try std.testing.expectEqual(@as(usize, 64), mf.nodeOffset(sec_a1));
+    try std.testing.expectEqualStrings("BBBBBBBB", mf.nodeSlice(sec_a2));
+    try std.testing.expectEqualStrings("AAAAaaaa123456789012", mf.nodeSlice(sec_a1));
+    try std.testing.expectEqualStrings("CCCCCCCCCCCCCCCC", mf.nodeSlice(seg_b));
+
+    // Adding floating nodes reuses the vacated hole `8..32` between `hdr` (`0..8`) and `seg_b` (`32..48`)!
+    mf, const hole_small = try mf.addNode(.{
+        .parent = .root,
+        .size = 4,
+        .alignment = .@"4",
+    });
+    mf = mf.writeNodeBytes(hole_small, 0, "MINI");
+    try std.testing.expectEqual(@as(usize, 8), mf.nodeOffset(hole_small));
+
+    mf, const hole_filler = try mf.addNode(.{
+        .parent = .root,
+        .size = 16,
+        .alignment = .@"16",
+    });
+    mf = mf.writeNodeBytes(hole_filler, 0, "HOLE_FILLED_16B!");
+    try std.testing.expectEqual(@as(usize, 16), mf.nodeOffset(hole_filler));
+    try verifyNodeTree(&mf, .root);
+
+    // Growing fixed `hdr` from 8 to 12 shifts following siblings forward while preserving order and alignment!
+    mf = try mf.resizeNode(hdr, 12);
+    mf = mf.writeNodeBytes(hdr, 8, "_EXT");
+    try verifyNodeTree(&mf, .root);
+    try std.testing.expectEqual(@as(usize, 0), mf.nodeOffset(hdr));
+    try std.testing.expectEqual(@as(usize, 12), mf.nodeOffset(hole_small));
+    try std.testing.expectEqual(@as(usize, 16), mf.nodeOffset(hole_filler));
+    try std.testing.expectEqualStrings("HDR_0001_EXT", mf.nodeSlice(hdr));
+    try std.testing.expectEqualStrings("MINI", mf.nodeSlice(hole_small));
+    try std.testing.expectEqualStrings("HOLE_FILLED_16B!", mf.nodeSlice(hole_filler));
+    try std.testing.expectEqualStrings("CCCCCCCCCCCCCCCC", mf.nodeSlice(seg_b));
+    try std.testing.expectEqualStrings("BBBBBBBB", mf.nodeSlice(sec_a2));
+    try std.testing.expectEqualStrings("AAAAaaaa123456789012", mf.nodeSlice(sec_a1));
+
+    // Shrinking a leaf node zeroes trimmed tail bytes
+    mf = try mf.resizeNode(sec_a1, 8);
+    try std.testing.expectEqualStrings("AAAAaaaa", mf.nodeSlice(sec_a1));
+    mf = try mf.resizeNode(sec_a1, 12);
+    try std.testing.expectEqualSlices(u8, "AAAAaaaa\x00\x00\x00\x00", mf.nodeSlice(sec_a1));
+    try verifyNodeTree(&mf, .root);
+
+    // Drain update notifications
+    var update_count: usize = 0;
+    while (true) {
+        mf, const upd = mf.nextUpdate();
+        if (upd == null) break;
+        update_count += 1;
+    }
+    try std.testing.expect(update_count > 0);
+
+    // Verify `writeToWriter` byte-exact match
+    const aw = try Writer.Allocating.init(gpa);
+    const w = aw.writer();
+    try mf.writeToWriter(&w);
+    const streamed = try aw.toOwnedSlice();
+    defer gpa.free(u8, move streamed);
+    try std.testing.expectEqualSlices(u8, mf.fileBytes(), streamed.asSlice());
+
+    // Verify `writeToFile` byte-exact round-trip in `/tmp`
+    const tmp_name = try std.os.tmp.uniqueName(gpa, "gig-mapped-file");
+    defer gpa.free(u8, move tmp_name);
+    const tmp_path = tmp_name.asSlice()[0 .. tmp_name.len - 1];
+    defer std.fs.cwd().deleteFile(tmp_path) catch {};
+
+    try mf.writeToFile(tmp_path);
+    const disk_bytes = try std.fs.readFileAlloc(gpa, tmp_path, 1 << 20);
+    defer gpa.free(u8, move disk_bytes);
+    try std.testing.expectEqualSlices(u8, mf.fileBytes(), disk_bytes.asSlice());
+}

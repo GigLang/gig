@@ -1,0 +1,238 @@
+//! Pure-Gig language frontend umbrella module (`src/frontend.gig`).
+//!
+//! Connects tokenization, literal parsing, `Ast`, `Parse`, `Ast/Render`,
+//! `AstRlAnnotate`, `Zoir`, `ZonGen`, `Gir`, and `ErrorBundle` diagnostics.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const Writer = std.Io.Writer;
+
+const support = @import("support.gig");
+pub const ErrorBundle = support.ErrorBundle;
+pub const Color = support.source.Color;
+pub const SourceBuffer = support.source.SourceBuffer;
+
+pub const tokenizer = @import("frontend/tokenizer.gig");
+pub const Token = tokenizer.Token;
+pub const Tokenizer = tokenizer.Tokenizer;
+pub const string_literal = @import("frontend/string_literal.gig");
+pub const number_literal = @import("frontend/number_literal.gig");
+pub const primitives = @import("frontend/primitives.gig");
+pub const isPrimitive = primitives.isPrimitive;
+pub const BuiltinFn = @import("frontend/BuiltinFn.gig");
+pub const Ast = @import("frontend/Ast.gig");
+pub const Parse = @import("frontend/Parse.gig");
+pub const Render = @import("frontend/Ast/Render.gig");
+pub const AstRlAnnotate = @import("frontend/AstRlAnnotate.gig");
+pub const Zoir = @import("frontend/Zoir.gig");
+pub const ZonGen = @import("frontend/ZonGen.gig");
+pub const Gir = @import("frontend/Gir.gig");
+pub const AstGen = @import("frontend/AstGen.gig");
+pub const SimpleComptimeReason = Gir.SimpleComptimeReason;
+
+pub const ParsedCharLiteral = string_literal.ParsedCharLiteral;
+pub const parseCharLiteral = string_literal.parseCharLiteral;
+pub const parseNumberLiteral = number_literal.parseNumberLiteral;
+
+pub const default_local_gig_cache_basename = ".gig-cache";
+pub const build_gig_basename = "build.gig";
+
+pub const SrcHasher = support.source.SrcHasher;
+pub const SrcHash = support.source.SrcHash;
+pub const max_src_size = support.source.max_src_size;
+pub const hashSrc = support.source.hashSrc;
+pub const srcHashEql = support.source.srcHashEql;
+pub const hashName = support.source.hashName;
+pub const Loc = support.source.Loc;
+pub const findLineColumn = support.source.findLineColumn;
+pub const lineDelta = support.source.lineDelta;
+pub const stringEscape = support.source.stringEscape;
+pub const charEscape = support.source.charEscape;
+pub const fmtString = support.source.fmtString;
+pub const fmtChar = support.source.fmtChar;
+pub const isUnderscore = support.source.isUnderscore;
+
+pub fn isValidId(bytes: []u8) bool {
+    if (bytes.len == 0) return false;
+    for (bytes, 0..) |c, i| {
+        switch (c) {
+            '_', 'a'...'z', 'A'...'Z' => {},
+            '0'...'9' => if (i == 0) return false,
+            else => return false,
+        }
+    }
+    return Token.getKeyword(bytes) == null;
+}
+
+pub const FormatId = struct {
+    bytes: []u8,
+    flags: Flags,
+
+    pub const Flags = struct {
+        allow_primitive: bool = false,
+        allow_underscore: bool = false,
+    };
+
+    pub fn format(ctx: FormatId, writer: &Writer) Writer.Error!void {
+        const bytes = ctx.bytes;
+        if (isValidId(bytes) and
+            (ctx.flags.allow_primitive or !isPrimitive(bytes)) and
+            (ctx.flags.allow_underscore or !isUnderscore(bytes)))
+        {
+            return writer.writeAll(bytes);
+        }
+        try writer.writeAll("@\"");
+        try stringEscape(bytes, writer);
+        try writer.writeByte('"');
+    }
+};
+
+pub fn fmtId(bytes: []u8) FormatId {
+    return .{ .bytes = bytes, .flags = .{} };
+}
+
+pub fn fmtIdFlags(bytes: []u8, flags: FormatId.Flags) FormatId {
+    return .{ .bytes = bytes, .flags = flags };
+}
+
+pub fn fmtIdPU(bytes: []u8) FormatId {
+    return .{ .bytes = bytes, .flags = .{ .allow_primitive = true, .allow_underscore = true } };
+}
+
+pub fn fmtIdP(bytes: []u8) FormatId {
+    return .{ .bytes = bytes, .flags = .{ .allow_primitive = true } };
+}
+
+pub fn parse(gpa: Allocator, source: [:0]u8, options: Ast.ParseOptions) Allocator.Error!unique Ast {
+    return Parse.parse(gpa, source, options);
+}
+
+pub fn parseZon(gpa: Allocator, source: [:0]u8, options: Ast.ParseOptions) Allocator.Error!unique Ast {
+    return Parse.parseZon(gpa, source, options);
+}
+
+pub fn renderAlloc(gpa: Allocator, tree: &Ast) Allocator.Error!unique OwnedSlice(u8) {
+    return Render.renderAlloc(gpa, tree);
+}
+
+pub fn astGen(gpa: Allocator, tree: &Ast) Allocator.Error!unique Gir {
+    return AstGen.generate(gpa, tree);
+}
+
+pub fn putAstErrorsIntoBundle(
+    gpa: Allocator,
+    tree: &Ast,
+    path: []u8,
+    wip_in: unique ErrorBundle.Wip,
+) region(wip_in) Allocator.Error!unique ErrorBundle.Wip {
+    var wip = move wip_in;
+    const errs = tree.errorsSlice();
+    if (errs.len == 0) return wip;
+
+    var i: usize = 0;
+    while (i < errs.len) {
+        const err = errs[i];
+        assert(!err.is_note);
+
+        var notes_len: u32 = 0;
+        while (i + 1 + notes_len < errs.len and errs[i + 1 + notes_len].is_note) {
+            notes_len += 1;
+        }
+
+        const main_off = tree.tokenStart(err.token) + tree.errorOffset(err);
+        const err_loc = findLineColumn(tree.source, main_off);
+        const span_end = main_off + @as(u32, if (err.token_is_prev) 0 else @intCast(tree.tokenSlice(err.token).len));
+
+        const aw = try Writer.Allocating.init(gpa);
+        const mw = aw.writer();
+        tree.renderError(err, &mw) catch return error.OutOfMemory;
+        const msg_bytes = try aw.toOwnedSlice();
+        defer gpa.free(u8, move msg_bytes);
+
+        wip, const msg_str = try wip.addString(msg_bytes.asSlice());
+        wip, const path_str = try wip.addString(path);
+        wip, const line_str = try wip.addString(err_loc.source_line);
+        wip, const src_loc = try wip.addSourceLocation(.{
+            .src_path = path_str,
+            .span_start = main_off,
+            .span_main = main_off,
+            .span_end = @max(main_off, span_end),
+            .line = @intCast(err_loc.line),
+            .column = @intCast(err_loc.column),
+            .source_line = line_str,
+        });
+        wip, const notes_start = try wip.addRootErrorMessage(.{
+            .msg = msg_str,
+            .src_loc = src_loc,
+            .notes_len = notes_len,
+        });
+
+        var ni: u32 = 0;
+        while (ni < notes_len) : (ni += 1) {
+            const note = errs[i + 1 + ni];
+            const n_off = tree.tokenStart(note.token) + tree.errorOffset(note);
+            const n_loc_info = findLineColumn(tree.source, n_off);
+
+            const naw = try Writer.Allocating.init(gpa);
+            const nmw = naw.writer();
+            tree.renderError(note, &nmw) catch return error.OutOfMemory;
+            const n_bytes = try naw.toOwnedSlice();
+            defer gpa.free(u8, move n_bytes);
+
+            wip, const n_msg = try wip.addString(n_bytes.asSlice());
+            wip, const n_path = try wip.addString(path);
+            wip, const n_line = if (n_loc_info.line == err_loc.line)
+                .{ move wip, @as(u32, 0) }
+            else
+                try wip.addString(n_loc_info.source_line);
+            wip, const n_src = try wip.addSourceLocation(.{
+                .src_path = n_path,
+                .span_start = n_off,
+                .span_main = n_off,
+                .span_end = n_off + @as(u32, @intCast(tree.tokenSlice(note.token).len)),
+                .line = @intCast(n_loc_info.line),
+                .column = @intCast(n_loc_info.column),
+                .source_line = n_line,
+            });
+            wip, const note_idx = try wip.addErrorMessage(.{
+                .msg = n_msg,
+                .src_loc = n_src,
+                .notes_len = 0,
+            });
+            wip = wip.setNote(notes_start + ni, note_idx);
+        }
+
+        i += 1 + notes_len;
+    }
+    return wip;
+}
+
+test "frontend parse -> render round-trip and putAstErrorsIntoBundle" {
+    const gpa = std.testing.allocator;
+    const src =
+        \\pub fn updateCounter(self: unique Counter, delta: u32) unique Counter {
+        \\    return with(move self, .{ .value = self.value + delta });
+        \\}
+        \\
+    ;
+    const sb = try SourceBuffer.fromBytes(gpa, src);
+    const tree = try parse(gpa, sb.sliceZ(), .{});
+    try std.testing.expectEqual(@as(usize, 0), tree.errorsSlice().len);
+
+    const formatted = try renderAlloc(gpa, &tree);
+    defer gpa.free(u8, move formatted);
+    try std.testing.expectEqualStrings(src, formatted.asSlice());
+
+    const bad_sb = try SourceBuffer.fromBytes(gpa, "var global_x: u32 = 1;\n");
+    const bad_tree = try parse(gpa, bad_sb.sliceZ(), .{});
+    try std.testing.expect(bad_tree.errorsSlice().len > 0);
+    var wip = try ErrorBundle.Wip.init(gpa);
+    wip = try putAstErrorsIntoBundle(gpa, &bad_tree, "bad.gig", move wip);
+    const eb = try wip.toOwnedBundle("");
+    defer eb.deinit();
+    try std.testing.expect(eb.errorMessageCount() >= 1);
+    std.testing.refAllDecls(AstGen);
+}

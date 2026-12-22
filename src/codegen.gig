@@ -1,0 +1,138 @@
+//! Pure-Gig code generation backend facade (`src/codegen.gig`).
+//!
+//! Exposes the pure-Gig C11 code generator (`c`, `c_type`) alongside the pure-Gig
+//! x86_64 encoder, ABI, disassembler, and MIR backends, plus backend capability
+//! helpers ported from `src/codegen.zig`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Allocator = std.mem.Allocator;
+
+const Air = @import("Air.gig");
+const InternPool = @import("InternPool.gig");
+const Type = @import("Type.gig");
+const Value = @import("Value.gig");
+const dev = @import("dev.gig");
+
+pub const c = @import("codegen/c.gig");
+pub const c_type = @import("codegen/c/type.gig");
+
+pub const x86_64_bits = @import("codegen/x86_64/bits.gig");
+pub const x86_64_abi = @import("codegen/x86_64/abi.gig");
+pub const x86_64_encoding = @import("codegen/x86_64/Encoding.gig");
+pub const x86_64_encoder = @import("codegen/x86_64/encoder.gig");
+pub const x86_64_disassembler = @import("codegen/x86_64/Disassembler.gig");
+pub const x86_64_mir = @import("codegen/x86_64/Mir.gig");
+
+pub const x86_64 = struct {
+    pub const bits = x86_64_bits;
+    pub const abi = x86_64_abi;
+    pub const Encoding = x86_64_encoding;
+    pub const encoder = x86_64_encoder;
+    pub const Disassembler = x86_64_disassembler;
+    pub const Mir = x86_64_mir;
+};
+
+pub const CodeGenError = c.Error || error{
+    CodegenFail,
+    OutOfRegisters,
+};
+
+/// Tagged union over backend-specific MIR representations.
+pub const AnyMir = union(enum) {
+    c: unique c.Mir,
+    x86_64: unique x86_64_mir.Mir,
+
+    pub fn deinit(mir: unique AnyMir) void {
+        switch (move mir) {
+            .c => |cm| {
+                _ = move cm;
+            },
+            .x86_64 => |xm| xm.deinit(),
+        }
+    }
+};
+
+pub fn devFeatureForBackend(backend: std.lang.CompilerBackend) dev.Feature {
+    return switch (backend) {
+        .other, .stage1 => unreachable,
+        .stage2_aarch64 => .aarch64_backend,
+        .stage2_arm => .arm_backend,
+        .stage2_c => .c_backend,
+        .stage2_llvm => .llvm_backend,
+        .stage2_loongarch => .loongarch_backend,
+        .stage2_powerpc => .powerpc_backend,
+        .stage2_riscv64 => .riscv64_backend,
+        .stage2_sparc64 => .sparc64_backend,
+        .stage2_spirv => .spirv_backend,
+        .stage2_wasm => .wasm_backend,
+        .stage2_x86 => .x86_backend,
+        .stage2_x86_64 => .x86_64_backend,
+        .zsf_spork8 => .spork8_backend,
+        _ => unreachable,
+    };
+}
+
+pub fn wantsLiveness(backend: std.lang.CompilerBackend) bool {
+    return switch (backend) {
+        .zsf_spork8 => false,
+        else => true,
+    };
+}
+
+pub fn errUnionPayloadOffset(payload_ty: Type, ip: &InternPool, tgt: &std.Target) u64 {
+    if (!payload_ty.hasRuntimeBits(ip)) return 0;
+    const payload_align = payload_ty.abiAlignment(ip, tgt);
+    const error_align = Type.anyerror.abiAlignment(ip, tgt);
+    if (payload_align.compare(.gte, error_align) or !payload_ty.hasRuntimeBits(ip)) {
+        return 0;
+    }
+    return payload_align.forward(Type.anyerror.abiSize(ip, tgt));
+}
+
+pub fn errUnionErrorOffset(payload_ty: Type, ip: &InternPool, tgt: &std.Target) u64 {
+    if (!payload_ty.hasRuntimeBits(ip)) return 0;
+    const payload_align = payload_ty.abiAlignment(ip, tgt);
+    const error_align = Type.anyerror.abiAlignment(ip, tgt);
+    if (payload_align.compare(.gte, error_align) and payload_ty.hasRuntimeBits(ip)) {
+        return error_align.forward(payload_ty.abiSize(ip, tgt));
+    }
+    return 0;
+}
+
+/// Convenience helper lowering a single `(nav_idx, air)` function through the C11 backend.
+pub fn generateCFunction(
+    gpa: Allocator,
+    nav_idx: InternPool.Nav.Index,
+    air: &Air,
+    ip: &InternPool,
+    tgt: &std.Target,
+) c.Error!unique AnyMir {
+    const cm = try c.generateFunction(gpa, nav_idx, air, ip, tgt);
+    return .{ .c = move cm };
+}
+
+test "codegen facade exposes C11 type/value/function and x86_64 encoder" {
+    const gpa = std.testing.allocator;
+    const tgt = &builtin.target;
+    var ip = try InternPool.init(gpa);
+
+    const ty_str = try c_type.renderTypeAlloc(gpa, Type.u32, &ip, tgt);
+    defer gpa.free(u8, move ty_str);
+    try std.testing.expectEqualStrings("uint32_t", ty_str.asSlice());
+
+    ip, const v_idx = try ip.get(.{ .int = .{ .ty = .u32_type, .storage = .{ .u64 = 123 } } });
+    const v_str = try c.renderValue(gpa, Value.fromInterned(v_idx), &ip, tgt);
+    defer gpa.free(u8, move v_str);
+    try std.testing.expectEqualStrings("((uint32_t)123ULL)", v_str.asSlice());
+
+    const ret_inst = try x86_64.encoder.Instruction.new(.none, .ret, &.{});
+    const fw = std.Io.Writer.Fixed(16).init();
+    const w = fw.writer();
+    try ret_inst.encode(&w);
+    try std.testing.expectEqual(@as(usize, 1), fw.buffered().len);
+    try std.testing.expectEqual(@as(u8, 0xC3), fw.buffered()[0]);
+
+    try std.testing.expectEqual(dev.Feature.c_backend, devFeatureForBackend(.stage2_c));
+    try std.testing.expectEqual(dev.Feature.x86_64_backend, devFeatureForBackend(.stage2_x86_64));
+}

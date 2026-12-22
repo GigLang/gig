@@ -1,0 +1,1127 @@
+//! Comptime mutable value pool (`src/mutable_value.gig`).
+//!
+//! Pure-Gig port inspired by `src/mutable_value.zig` for `Sema` comptime
+//! variable allocation and interior pointer/field/element mutation.
+//!
+//! All mutable slots live in a flat index-based `MutableValuePool` (`ValuePool`)
+//! keyed by copyable `NodeId = u32` handles:
+//! * Zero recursive `unique` heap boxing or raw interior pointers.
+//! * O(1) `readElem` / `writeElem` / `readField` / `writeField` and sub-place
+//!   slot resolution (`a.pts[1].x += 10`, slice indexing, union payload access).
+//! * Lazy expansion of `repeated` (splatted) aggregates and `bytes` arrays on
+//!   interior mutation, matching `src/mutable_value.zig`.
+//! * 100% automatic scope-exit cleanup via owned `std.ArrayList` buffers.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const support = @import("support.gig");
+const big_int = support.big_int;
+
+pub const NodeId = u32;
+pub const null_node: NodeId = math.maxInt(u32);
+
+pub const BigIntId = u32;
+pub const InternIndex = u32;
+pub const none_intern: InternIndex = math.maxInt(u32);
+
+pub const slice_ptr_index: usize = 0;
+pub const slice_len_index: usize = 1;
+
+pub const Span = struct {
+    start: u32,
+    len: u32,
+};
+
+pub const Repeated = struct {
+    child: NodeId,
+    count: u32,
+};
+
+pub const Slice = struct {
+    ptr: NodeId,
+    len: NodeId,
+};
+
+pub const Ptr = struct {
+    target: NodeId,
+    elem_offset: usize = 0,
+};
+
+pub const UnionVal = struct {
+    tag: u32,
+    payload: NodeId,
+};
+
+pub const OptionalState = union(enum) {
+    undef,
+    null_val,
+    payload: NodeId,
+};
+
+pub const ErrorUnionState = union(enum) {
+    undef,
+    err: u32,
+    payload: NodeId,
+};
+
+/// Flat comptime-mutable value node stored inside `MutableValuePool`.
+pub const Node = union(enum) {
+    /// Undefined comptime value.
+    undef,
+    /// Unexpanded `InternPool.Index` handle.
+    interned: InternIndex,
+    /// Scalar boolean value.
+    bool_val: bool,
+    /// Unsigned 64-bit scalar integer.
+    int_u64: u64,
+    /// Signed 64-bit scalar integer.
+    int_i64: i64,
+    /// Arbitrary-precision integer stored in `pool.big_ints[id]`.
+    big_int: BigIntId,
+    /// 64-bit IEEE-754 floating-point scalar.
+    float: f64,
+    /// Contiguous mutable `u8` array stored in `pool.bytes[span.start ..][0..span.len]`.
+    bytes: Span,
+    /// Struct, tuple, array, or vector elements stored in `pool.elems[span.start ..][0..span.len]`.
+    aggregate: Span,
+    /// Splatted array/vector of `count` copies of `child` (lazily expanded on interior mutation).
+    repeated: Repeated,
+    /// Comptime slice header `{ ptr, len }`.
+    slice: Slice,
+    /// Comptime pointer targeting `target` at element offset `elem_offset`.
+    ptr: Ptr,
+    /// Active union tag + payload node.
+    union_val: UnionVal,
+    /// Optional `null`.
+    opt_null,
+    /// Optional non-null payload node.
+    opt_payload: NodeId,
+    /// Error union holding error name/code `u32`.
+    eu_err: u32,
+    /// Error union holding non-error payload node.
+    eu_payload: NodeId,
+};
+
+pub const MutableValue = Node;
+
+const BigIntSlot = struct {
+    val: unique big_int.Owned,
+};
+
+pub const MutableValuePool = struct {
+    alloc: Allocator,
+    nodes: unique std.ArrayList(Node),
+    types: unique std.ArrayList(InternIndex),
+    elems: unique std.ArrayList(NodeId),
+    bytes: unique std.ArrayList(u8),
+    big_ints: unique std.ArrayList(BigIntSlot),
+
+    const Self = @This();
+
+    pub fn init(gpa: Allocator) unique Self {
+        return .{
+            .alloc = gpa,
+            .nodes = std.ArrayList(Node).init(gpa),
+            .types = std.ArrayList(InternIndex).init(gpa),
+            .elems = std.ArrayList(NodeId).init(gpa),
+            .bytes = std.ArrayList(u8).init(gpa),
+            .big_ints = std.ArrayList(BigIntSlot).init(gpa),
+        };
+    }
+
+    pub fn nodeCount(self: &Self) usize {
+        return self.nodes.len;
+    }
+
+    pub fn get(self: &Self, id: NodeId) Node {
+        return self.nodes.get(id);
+    }
+
+    pub fn typeOf(self: &Self, id: NodeId) InternIndex {
+        return self.types.get(id);
+    }
+
+    pub fn setType(self: unique Self, id: NodeId, ty: InternIndex) unique Self {
+        const gpa = self.alloc;
+        const nodes = move self.nodes;
+        var types = move self.types;
+        const elems = move self.elems;
+        const bytes = move self.bytes;
+        const big_ints = move self.big_ints;
+        types = types.set(id, ty);
+        return .{
+            .alloc = gpa,
+            .nodes = move nodes,
+            .types = move types,
+            .elems = move elems,
+            .bytes = move bytes,
+            .big_ints = move big_ints,
+        };
+    }
+
+    pub fn setNode(self: unique Self, id: NodeId, node: Node) unique Self {
+        const gpa = self.alloc;
+        var nodes = move self.nodes;
+        const types = move self.types;
+        const elems = move self.elems;
+        const bytes = move self.bytes;
+        const big_ints = move self.big_ints;
+        nodes = nodes.set(id, node);
+        return .{
+            .alloc = gpa,
+            .nodes = move nodes,
+            .types = move types,
+            .elems = move elems,
+            .bytes = move bytes,
+            .big_ints = move big_ints,
+        };
+    }
+
+    pub fn putTyped(self: unique Self, ty: InternIndex, node: Node) Allocator.Error!(unique Self, NodeId) {
+        const gpa = self.alloc;
+        var nodes = move self.nodes;
+        var types = move self.types;
+        const elems = move self.elems;
+        const bytes = move self.bytes;
+        const big_ints = move self.big_ints;
+        const id: NodeId = @intCast(nodes.len);
+        types = try types.ensureUnusedCapacity(1);
+        nodes = try nodes.append(node);
+        types = types.appendAssumeCapacity(ty);
+        return .{
+            .{
+                .alloc = gpa,
+                .nodes = move nodes,
+                .types = move types,
+                .elems = move elems,
+                .bytes = move bytes,
+                .big_ints = move big_ints,
+            },
+            id,
+        };
+    }
+
+    pub fn put(self: unique Self, node: Node) Allocator.Error!(unique Self, NodeId) {
+        return self.putTyped(none_intern, node);
+    }
+
+    // ---- Constructors ---------------------------------------------------------------------------
+
+    pub fn addUndef(self: unique Self) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.undef);
+    }
+
+    pub fn addUndefTyped(self: unique Self, ty: InternIndex) Allocator.Error!(unique Self, NodeId) {
+        return self.putTyped(ty, .undef);
+    }
+
+    pub fn addInterned(self: unique Self, ip_index: InternIndex) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .interned = ip_index });
+    }
+
+    pub fn addBool(self: unique Self, val: bool) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .bool_val = val });
+    }
+
+    pub fn addU64(self: unique Self, val: u64) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .int_u64 = val });
+    }
+
+    pub fn addI64(self: unique Self, val: i64) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .int_i64 = val });
+    }
+
+    pub fn addFloat(self: unique Self, val: f64) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .float = val });
+    }
+
+    pub fn addBigInt(
+        self: unique Self,
+        val: big_int.Const,
+    ) region(self) Allocator.Error!(unique Self, NodeId) {
+        return self.addBigIntTyped(none_intern, val);
+    }
+
+    pub fn addBigIntTyped(
+        self: unique Self,
+        ty: InternIndex,
+        val: big_int.Const,
+    ) region(self) Allocator.Error!(unique Self, NodeId) {
+        const gpa = self.alloc;
+        var nodes = move self.nodes;
+        var types = move self.types;
+        const elems = move self.elems;
+        const bytes = move self.bytes;
+        var big_ints = move self.big_ints;
+
+        const owned = try big_int.Owned.fromConst(gpa, val);
+        const bi_id: BigIntId = @intCast(big_ints.len);
+        nodes = try nodes.ensureUnusedCapacity(1);
+        types = try types.ensureUnusedCapacity(1);
+        big_ints = try big_ints.append(.{ .val = move owned });
+        const id: NodeId = @intCast(nodes.len);
+        nodes = nodes.appendAssumeCapacity(.{ .big_int = bi_id });
+        types = types.appendAssumeCapacity(ty);
+        return .{
+            .{
+                .alloc = gpa,
+                .nodes = move nodes,
+                .types = move types,
+                .elems = move elems,
+                .bytes = move bytes,
+                .big_ints = move big_ints,
+            },
+            id,
+        };
+    }
+
+    pub fn addBytes(
+        self: unique Self,
+        data: []u8,
+    ) region(self) Allocator.Error!(unique Self, NodeId) {
+        return self.addBytesTyped(none_intern, data);
+    }
+
+    pub fn addBytesTyped(
+        self: unique Self,
+        ty: InternIndex,
+        data: []u8,
+    ) region(self) Allocator.Error!(unique Self, NodeId) {
+        const gpa = self.alloc;
+        var nodes = move self.nodes;
+        var types = move self.types;
+        const elems = move self.elems;
+        var bytes = move self.bytes;
+        const big_ints = move self.big_ints;
+
+        const start: u32 = @intCast(bytes.len);
+        const len: u32 = @intCast(data.len);
+        nodes = try nodes.ensureUnusedCapacity(1);
+        types = try types.ensureUnusedCapacity(1);
+        bytes = try bytes.appendSlice(data);
+        const id: NodeId = @intCast(nodes.len);
+        nodes = nodes.appendAssumeCapacity(.{ .bytes = .{ .start = start, .len = len } });
+        types = types.appendAssumeCapacity(ty);
+        return .{
+            .{
+                .alloc = gpa,
+                .nodes = move nodes,
+                .types = move types,
+                .elems = move elems,
+                .bytes = move bytes,
+                .big_ints = move big_ints,
+            },
+            id,
+        };
+    }
+
+    pub fn addAggregate(
+        self: unique Self,
+        children: []NodeId,
+    ) region(self) Allocator.Error!(unique Self, NodeId) {
+        return self.addAggregateTyped(none_intern, children);
+    }
+
+    pub fn addAggregateTyped(
+        self: unique Self,
+        ty: InternIndex,
+        children: []NodeId,
+    ) region(self) Allocator.Error!(unique Self, NodeId) {
+        const gpa = self.alloc;
+        var nodes = move self.nodes;
+        var types = move self.types;
+        var elems = move self.elems;
+        const bytes = move self.bytes;
+        const big_ints = move self.big_ints;
+
+        const start: u32 = @intCast(elems.len);
+        const len: u32 = @intCast(children.len);
+        nodes = try nodes.ensureUnusedCapacity(1);
+        types = try types.ensureUnusedCapacity(1);
+        elems = try elems.appendSlice(children);
+        const id: NodeId = @intCast(nodes.len);
+        nodes = nodes.appendAssumeCapacity(.{ .aggregate = .{ .start = start, .len = len } });
+        types = types.appendAssumeCapacity(ty);
+        return .{
+            .{
+                .alloc = gpa,
+                .nodes = move nodes,
+                .types = move types,
+                .elems = move elems,
+                .bytes = move bytes,
+                .big_ints = move big_ints,
+            },
+            id,
+        };
+    }
+
+    pub fn addRepeated(self: unique Self, child: NodeId, count: u32) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .repeated = .{ .child = child, .count = count } });
+    }
+
+    pub fn addPtr(self: unique Self, target: NodeId, elem_offset: usize) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .ptr = .{ .target = target, .elem_offset = elem_offset } });
+    }
+
+    pub fn addSlice(self: unique Self, ptr_node: NodeId, len_node: NodeId) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .slice = .{ .ptr = ptr_node, .len = len_node } });
+    }
+
+    /// Creates a comptime slice `{ ptr = &target[offset], len = slice_len }`.
+    pub fn addSliceView(
+        self: unique Self,
+        target: NodeId,
+        offset: usize,
+        slice_len: usize,
+    ) Allocator.Error!(unique Self, NodeId) {
+        var p = move self;
+        p, const ptr_id = try p.addPtr(target, offset);
+        p, const len_id = try p.addU64(@intCast(slice_len));
+        return p.addSlice(ptr_id, len_id);
+    }
+
+    pub fn addUnion(self: unique Self, tag: u32, payload: NodeId) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .union_val = .{ .tag = tag, .payload = payload } });
+    }
+
+    pub fn addOptNull(self: unique Self) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.opt_null);
+    }
+
+    pub fn addOptPayload(self: unique Self, payload: NodeId) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .opt_payload = payload });
+    }
+
+    pub fn addEuErr(self: unique Self, err_code: u32) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .eu_err = err_code });
+    }
+
+    pub fn addEuPayload(self: unique Self, payload: NodeId) Allocator.Error!(unique Self, NodeId) {
+        return self.put(.{ .eu_payload = payload });
+    }
+
+    // ---- Scalar & Aggregate Readers -------------------------------------------------------------
+
+    pub fn readBool(self: &Self, id: NodeId) ?bool {
+        return switch (self.get(id)) {
+            .bool_val => |b| b,
+            else => null,
+        };
+    }
+
+    pub fn readU64(self: &Self, id: NodeId) ?u64 {
+        return switch (self.get(id)) {
+            .int_u64 => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn readI64(self: &Self, id: NodeId) ?i64 {
+        return switch (self.get(id)) {
+            .int_i64 => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn readFloat(self: &Self, id: NodeId) ?f64 {
+        return switch (self.get(id)) {
+            .float => |v| v,
+            else => null,
+        };
+    }
+
+    pub fn readBigInt(self: &Self, id: NodeId) region(self) ?big_int.Const {
+        return switch (self.get(id)) {
+            .big_int => |bi_id| self.big_ints.items()[bi_id].val.toConst(),
+            else => null,
+        };
+    }
+
+    pub fn readBytes(self: &Self, id: NodeId) region(self) ?[]u8 {
+        return switch (self.get(id)) {
+            .bytes => |span| self.bytes.items()[@as(usize, span.start)..][0..span.len],
+            else => null,
+        };
+    }
+
+    pub fn readByte(self: &Self, id: NodeId, index: usize) u8 {
+        return switch (self.get(id)) {
+            .bytes => |span| blk: {
+                assert(index < span.len);
+                break :blk self.bytes.get(@as(usize, span.start) + index);
+            },
+            .aggregate => |span| blk: {
+                assert(index < span.len);
+                const child_id = self.elems.get(@as(usize, span.start) + index);
+                break :blk @intCast(self.readU64(child_id).?);
+            },
+            .repeated => |rep| blk: {
+                assert(index < rep.count);
+                break :blk @intCast(self.readU64(rep.child).?);
+            },
+            else => unreachable,
+        };
+    }
+
+    pub fn aggregateLen(self: &Self, id: NodeId) usize {
+        return switch (self.get(id)) {
+            .aggregate => |span| span.len,
+            .repeated => |rep| rep.count,
+            .bytes => |span| span.len,
+            .slice => 2,
+            else => unreachable,
+        };
+    }
+
+    pub fn aggregateElems(self: &Self, id: NodeId) region(self) ?[]NodeId {
+        return switch (self.get(id)) {
+            .aggregate => |span| self.elems.items()[@as(usize, span.start)..][0..span.len],
+            else => null,
+        };
+    }
+
+    /// O(1) non-mutating sub-element lookup for `aggregate`, `repeated`, `slice`, or `union_val`.
+    pub fn readElem(self: &Self, id: NodeId, index: usize) NodeId {
+        return switch (self.get(id)) {
+            .aggregate => |span| blk: {
+                assert(index < span.len);
+                break :blk self.elems.get(@as(usize, span.start) + index);
+            },
+            .repeated => |rep| blk: {
+                assert(index < rep.count);
+                break :blk rep.child;
+            },
+            .slice => |s| switch (index) {
+                slice_ptr_index => s.ptr,
+                slice_len_index => s.len,
+                else => unreachable,
+            },
+            .union_val => |u| blk: {
+                assert(index == u.tag);
+                break :blk u.payload;
+            },
+            else => unreachable,
+        };
+    }
+
+    /// O(1) struct/tuple field `NodeId` lookup.
+    pub fn readField(self: &Self, id: NodeId, field_idx: usize) NodeId {
+        return self.readElem(id, field_idx);
+    }
+
+    pub fn unpackOptional(self: &Self, id: NodeId) OptionalState {
+        return switch (self.get(id)) {
+            .undef => .undef,
+            .opt_null => .null_val,
+            .opt_payload => |child| .{ .payload = child },
+            else => unreachable,
+        };
+    }
+
+    pub fn unpackErrorUnion(self: &Self, id: NodeId) ErrorUnionState {
+        return switch (self.get(id)) {
+            .undef => .undef,
+            .eu_err => |err| .{ .err = err },
+            .eu_payload => |child| .{ .payload = child },
+            else => unreachable,
+        };
+    }
+
+    // ---- Materialization & Sub-place Slot Navigation --------------------------------------------
+
+    /// Ensures `id` uses an explicit per-element `aggregate` representation so
+    /// each element has an independent mutable `NodeId` slot.
+    fn materializeAggregate(self: unique Self, id: NodeId) Allocator.Error!unique Self {
+        switch (self.get(id)) {
+            .aggregate => return self,
+            .repeated => |rep| {
+                var p = move self;
+                var children = try std.ArrayList(NodeId).initCapacity(p.alloc, rep.count);
+                for (0..rep.count) |_| {
+                    p, const cloned = try p.cloneNode(rep.child);
+                    children = children.appendAssumeCapacity(cloned);
+                }
+                const gpa = p.alloc;
+                var nodes = move p.nodes;
+                const types = move p.types;
+                var elems = move p.elems;
+                const bytes = move p.bytes;
+                const big_ints = move p.big_ints;
+
+                const start: u32 = @intCast(elems.len);
+                elems = try elems.appendSlice(children.items());
+                children.deinit();
+                nodes = nodes.set(id, .{ .aggregate = .{ .start = start, .len = rep.count } });
+                return .{
+                    .alloc = gpa,
+                    .nodes = move nodes,
+                    .types = move types,
+                    .elems = move elems,
+                    .bytes = move bytes,
+                    .big_ints = move big_ints,
+                };
+            },
+            .bytes => |b_span| {
+                var p = move self;
+                var children = try std.ArrayList(NodeId).initCapacity(p.alloc, b_span.len);
+                for (0..b_span.len) |k| {
+                    const byte_val = p.bytes.get(@as(usize, b_span.start) + k);
+                    p, const byte_node = try p.addU64(byte_val);
+                    children = children.appendAssumeCapacity(byte_node);
+                }
+                const gpa = p.alloc;
+                var nodes = move p.nodes;
+                const types = move p.types;
+                var elems = move p.elems;
+                const bytes = move p.bytes;
+                const big_ints = move p.big_ints;
+
+                const start: u32 = @intCast(elems.len);
+                elems = try elems.appendSlice(children.items());
+                children.deinit();
+                nodes = nodes.set(id, .{ .aggregate = .{ .start = start, .len = b_span.len } });
+                return .{
+                    .alloc = gpa,
+                    .nodes = move nodes,
+                    .types = move types,
+                    .elems = move elems,
+                    .bytes = move bytes,
+                    .big_ints = move big_ints,
+                };
+            },
+            else => unreachable,
+        }
+    }
+
+    /// Returns a mutable `NodeId` slot for element `index` of `id`, lazily
+    /// expanding `repeated` or `bytes` aggregates if needed.
+    pub fn elemSlot(self: unique Self, id: NodeId, index: usize) Allocator.Error!(unique Self, NodeId) {
+        switch (self.get(id)) {
+            .aggregate => |span| {
+                assert(index < span.len);
+                const child = self.elems.get(@as(usize, span.start) + index);
+                return .{ move self, child };
+            },
+            .repeated, .bytes => {
+                const p = try self.materializeAggregate(id);
+                const child = p.readElem(id, index);
+                return .{ move p, child };
+            },
+            .slice => |s| return switch (index) {
+                slice_ptr_index => .{ move self, s.ptr },
+                slice_len_index => .{ move self, s.len },
+                else => unreachable,
+            },
+            .union_val => |u| {
+                assert(index == u.tag);
+                return .{ move self, u.payload };
+            },
+            .opt_payload => |child| {
+                assert(index == 0);
+                return .{ move self, child };
+            },
+            .eu_payload => |child| {
+                assert(index == 0);
+                return .{ move self, child };
+            },
+            else => unreachable,
+        }
+    }
+
+    /// Returns a mutable `NodeId` slot for struct/tuple field `field_idx`.
+    pub fn fieldSlot(self: unique Self, id: NodeId, field_idx: usize) Allocator.Error!(unique Self, NodeId) {
+        return self.elemSlot(id, field_idx);
+    }
+
+    /// Resolves `slice[index]` through `slice.ptr` (`Ptr`) with bounds check against
+    /// `slice.len`, returning the mutable `NodeId` slot inside the backing array.
+    pub fn sliceElemSlot(self: unique Self, slice_id: NodeId, index: usize) Allocator.Error!(unique Self, NodeId) {
+        const s = switch (self.get(slice_id)) {
+            .slice => |sl| sl,
+            else => unreachable,
+        };
+        const len_val = self.readU64(s.len).?;
+        assert(index < len_val);
+        const ptr = switch (self.get(s.ptr)) {
+            .ptr => |p| p,
+            else => unreachable,
+        };
+        return self.elemSlot(ptr.target, ptr.elem_offset + index);
+    }
+
+    /// Creates a subslice `slice[start .. start + sub_len]` sharing the same backing storage.
+    pub fn subslice(
+        self: unique Self,
+        slice_id: NodeId,
+        start: usize,
+        sub_len: usize,
+    ) Allocator.Error!(unique Self, NodeId) {
+        const s = switch (self.get(slice_id)) {
+            .slice => |sl| sl,
+            else => unreachable,
+        };
+        const cur_len: usize = @intCast(self.readU64(s.len).?);
+        assert(start <= cur_len and sub_len <= cur_len - start);
+        const ptr = switch (self.get(s.ptr)) {
+            .ptr => |p| p,
+            else => unreachable,
+        };
+        return self.addSliceView(ptr.target, ptr.elem_offset + start, sub_len);
+    }
+
+    // ---- In-Place Writers -----------------------------------------------------------------------
+
+    pub fn writeBool(self: unique Self, id: NodeId, val: bool) unique Self {
+        return self.setNode(id, .{ .bool_val = val });
+    }
+
+    pub fn writeU64(self: unique Self, id: NodeId, val: u64) unique Self {
+        return self.setNode(id, .{ .int_u64 = val });
+    }
+
+    pub fn writeI64(self: unique Self, id: NodeId, val: i64) unique Self {
+        return self.setNode(id, .{ .int_i64 = val });
+    }
+
+    pub fn writeFloat(self: unique Self, id: NodeId, val: f64) unique Self {
+        return self.setNode(id, .{ .float = val });
+    }
+
+    pub fn writeBigInt(
+        self: unique Self,
+        id: NodeId,
+        val: big_int.Const,
+    ) region(self) Allocator.Error!unique Self {
+        switch (self.get(id)) {
+            .big_int => |bi_id| {
+                const gpa = self.alloc;
+                const nodes = move self.nodes;
+                const types = move self.types;
+                const elems = move self.elems;
+                const bytes = move self.bytes;
+                var big_ints = move self.big_ints;
+                const owned = try big_int.Owned.fromConst(gpa, val);
+                big_ints = big_ints.set(bi_id, .{ .val = move owned });
+                return .{
+                    .alloc = gpa,
+                    .nodes = move nodes,
+                    .types = move types,
+                    .elems = move elems,
+                    .bytes = move bytes,
+                    .big_ints = move big_ints,
+                };
+            },
+            else => {
+                const gpa = self.alloc;
+                var nodes = move self.nodes;
+                const types = move self.types;
+                const elems = move self.elems;
+                const bytes = move self.bytes;
+                var big_ints = move self.big_ints;
+                const owned = try big_int.Owned.fromConst(gpa, val);
+                const bi_id: BigIntId = @intCast(big_ints.len);
+                big_ints = try big_ints.append(.{ .val = move owned });
+                nodes = nodes.set(id, .{ .big_int = bi_id });
+                return .{
+                    .alloc = gpa,
+                    .nodes = move nodes,
+                    .types = move types,
+                    .elems = move elems,
+                    .bytes = move bytes,
+                    .big_ints = move big_ints,
+                };
+            },
+        }
+    }
+
+    pub fn writeByte(self: unique Self, id: NodeId, index: usize, byte: u8) unique Self {
+        const span = switch (self.get(id)) {
+            .bytes => |sp| sp,
+            else => unreachable,
+        };
+        assert(index < span.len);
+        const gpa = self.alloc;
+        const nodes = move self.nodes;
+        const types = move self.types;
+        const elems = move self.elems;
+        var bytes = move self.bytes;
+        const big_ints = move self.big_ints;
+        bytes = bytes.set(@as(usize, span.start) + index, byte);
+        return .{
+            .alloc = gpa,
+            .nodes = move nodes,
+            .types = move types,
+            .elems = move elems,
+            .bytes = move bytes,
+            .big_ints = move big_ints,
+        };
+    }
+
+    /// Replaces element `index` of an `aggregate`, `slice`, `bytes`, or `repeated` node.
+    pub fn writeElem(
+        self: unique Self,
+        id: NodeId,
+        index: usize,
+        val_id: NodeId,
+    ) Allocator.Error!unique Self {
+        switch (self.get(id)) {
+            .aggregate => |span| {
+                assert(index < span.len);
+                const gpa = self.alloc;
+                const nodes = move self.nodes;
+                const types = move self.types;
+                var elems = move self.elems;
+                const bytes = move self.bytes;
+                const big_ints = move self.big_ints;
+                elems = elems.set(@as(usize, span.start) + index, val_id);
+                return .{
+                    .alloc = gpa,
+                    .nodes = move nodes,
+                    .types = move types,
+                    .elems = move elems,
+                    .bytes = move bytes,
+                    .big_ints = move big_ints,
+                };
+            },
+            .slice => |s| return switch (index) {
+                slice_ptr_index => self.setNode(id, .{ .slice = .{ .ptr = val_id, .len = s.len } }),
+                slice_len_index => self.setNode(id, .{ .slice = .{ .ptr = s.ptr, .len = val_id } }),
+                else => unreachable,
+            },
+            .bytes => |span| {
+                assert(index < span.len);
+                if (self.readU64(val_id)) |u| {
+                    if (u <= math.maxInt(u8)) {
+                        return self.writeByte(id, index, @intCast(u));
+                    }
+                }
+                const p = try self.materializeAggregate(id);
+                return p.writeElem(id, index, val_id);
+            },
+            .repeated => |rep| {
+                assert(index < rep.count);
+                if (self.eqlTrivial(rep.child, val_id)) return self;
+                const p = try self.materializeAggregate(id);
+                return p.writeElem(id, index, val_id);
+            },
+            else => unreachable,
+        }
+    }
+
+    /// Replaces struct/tuple field `field_idx` with `val_id`.
+    pub fn writeField(
+        self: unique Self,
+        id: NodeId,
+        field_idx: usize,
+        val_id: NodeId,
+    ) Allocator.Error!unique Self {
+        return self.writeElem(id, field_idx, val_id);
+    }
+
+    /// Switches active union tag and payload on `id` in O(1).
+    pub fn writeUnion(self: unique Self, id: NodeId, tag: u32, payload: NodeId) unique Self {
+        return self.setNode(id, .{ .union_val = .{ .tag = tag, .payload = payload } });
+    }
+
+    // ---- Deep Cloning & Equality ----------------------------------------------------------------
+
+    /// Deep-clones the value tree rooted at `id` into fresh mutable `NodeId` slots.
+    /// Value aggregates/unions/bytes/big_ints receive independent storage so mutating
+    /// the clone does not affect `id`; comptime pointers (`.ptr`) preserve their target.
+    pub fn cloneNode(self: unique Self, id: NodeId) Allocator.Error!(unique Self, NodeId) {
+        const ty = self.typeOf(id);
+        switch (self.get(id)) {
+            .undef => return self.putTyped(ty, .undef),
+            .interned => |ip| return self.putTyped(ty, .{ .interned = ip }),
+            .bool_val => |b| return self.putTyped(ty, .{ .bool_val = b }),
+            .int_u64 => |v| return self.putTyped(ty, .{ .int_u64 = v }),
+            .int_i64 => |v| return self.putTyped(ty, .{ .int_i64 = v }),
+            .float => |v| return self.putTyped(ty, .{ .float = v }),
+            .opt_null => return self.putTyped(ty, .opt_null),
+            .eu_err => |e| return self.putTyped(ty, .{ .eu_err = e }),
+            .ptr => |pt| return self.putTyped(ty, .{ .ptr = pt }),
+            .big_int => |bi_id| {
+                const gpa = self.alloc;
+                var nodes = move self.nodes;
+                var types = move self.types;
+                const elems = move self.elems;
+                const bytes = move self.bytes;
+                var big_ints = move self.big_ints;
+
+                const copy_owned = blk: {
+                    const src_const = big_ints.items()[bi_id].val.toConst();
+                    break :blk try big_int.Owned.fromConst(gpa, src_const);
+                };
+                const new_bi_id: BigIntId = @intCast(big_ints.len);
+                nodes = try nodes.ensureUnusedCapacity(1);
+                types = try types.ensureUnusedCapacity(1);
+                big_ints = try big_ints.append(.{ .val = move copy_owned });
+                const new_id: NodeId = @intCast(nodes.len);
+                nodes = nodes.appendAssumeCapacity(.{ .big_int = new_bi_id });
+                types = types.appendAssumeCapacity(ty);
+                return .{
+                    .{
+                        .alloc = gpa,
+                        .nodes = move nodes,
+                        .types = move types,
+                        .elems = move elems,
+                        .bytes = move bytes,
+                        .big_ints = move big_ints,
+                    },
+                    new_id,
+                };
+            },
+            .bytes => |span| {
+                const gpa = self.alloc;
+                var nodes = move self.nodes;
+                var types = move self.types;
+                const elems = move self.elems;
+                var bytes = move self.bytes;
+                const big_ints = move self.big_ints;
+
+                const new_start: u32 = @intCast(bytes.len);
+                nodes = try nodes.ensureUnusedCapacity(1);
+                types = try types.ensureUnusedCapacity(1);
+                bytes = try bytes.ensureUnusedCapacity(span.len);
+                for (0..span.len) |k| {
+                    const b = bytes.get(@as(usize, span.start) + k);
+                    bytes = bytes.appendAssumeCapacity(b);
+                }
+                const new_id: NodeId = @intCast(nodes.len);
+                nodes = nodes.appendAssumeCapacity(.{ .bytes = .{ .start = new_start, .len = span.len } });
+                types = types.appendAssumeCapacity(ty);
+                return .{
+                    .{
+                        .alloc = gpa,
+                        .nodes = move nodes,
+                        .types = move types,
+                        .elems = move elems,
+                        .bytes = move bytes,
+                        .big_ints = move big_ints,
+                    },
+                    new_id,
+                };
+            },
+            .aggregate => |span| {
+                var p = move self;
+                var cloned_elems = try std.ArrayList(NodeId).initCapacity(p.alloc, span.len);
+                for (0..span.len) |k| {
+                    const orig_child = p.elems.get(@as(usize, span.start) + k);
+                    p, const c = try p.cloneNode(orig_child);
+                    cloned_elems = cloned_elems.appendAssumeCapacity(c);
+                }
+                p, const new_id = try p.addAggregateTyped(ty, cloned_elems.items());
+                cloned_elems.deinit();
+                return .{ move p, new_id };
+            },
+            .repeated => |rep| {
+                var p = move self;
+                p, const cloned_child = try p.cloneNode(rep.child);
+                return p.putTyped(ty, .{ .repeated = .{ .child = cloned_child, .count = rep.count } });
+            },
+            .slice => |s| {
+                var p = move self;
+                p, const cloned_ptr = try p.cloneNode(s.ptr);
+                p, const cloned_len = try p.cloneNode(s.len);
+                return p.putTyped(ty, .{ .slice = .{ .ptr = cloned_ptr, .len = cloned_len } });
+            },
+            .union_val => |u| {
+                var p = move self;
+                p, const cloned_payload = try p.cloneNode(u.payload);
+                return p.putTyped(ty, .{ .union_val = .{ .tag = u.tag, .payload = cloned_payload } });
+            },
+            .opt_payload => |child| {
+                var p = move self;
+                p, const cloned_child = try p.cloneNode(child);
+                return p.putTyped(ty, .{ .opt_payload = cloned_child });
+            },
+            .eu_payload => |child| {
+                var p = move self;
+                p, const cloned_child = try p.cloneNode(child);
+                return p.putTyped(ty, .{ .eu_payload = cloned_child });
+            },
+        }
+    }
+
+    /// Structural equality check matching `src/mutable_value.zig`'s `eqlTrivial`.
+    pub fn eqlTrivial(self: &Self, a_id: NodeId, b_id: NodeId) bool {
+        if (a_id == b_id) return true;
+        if (self.typeOf(a_id) != self.typeOf(b_id)) return false;
+        const a = self.get(a_id);
+        const b = self.get(b_id);
+        const Tag = @typeInfo(Node).@"union".tag_type.?;
+        if (@as(Tag, a) != @as(Tag, b)) return false;
+        return switch (a) {
+            .undef, .opt_null => true,
+            .interned => |ip| ip == b.interned,
+            .bool_val => |v| v == b.bool_val,
+            .int_u64 => |v| v == b.int_u64,
+            .int_i64 => |v| v == b.int_i64,
+            .float => |v| @as(u64, @bitCast(v)) == @as(u64, @bitCast(b.float)),
+            .big_int => |bi_a| blk: {
+                const slice = self.big_ints.items();
+                break :blk slice[bi_a].val.toConst().eql(slice[b.big_int].val.toConst());
+            },
+            .bytes => |sp_a| blk: {
+                const sp_b = b.bytes;
+                if (sp_a.len != sp_b.len) break :blk false;
+                const all = self.bytes.items();
+                break :blk mem.eql(
+                    u8,
+                    all[@as(usize, sp_a.start)..][0..sp_a.len],
+                    all[@as(usize, sp_b.start)..][0..sp_b.len],
+                );
+            },
+            .aggregate => |sp_a| blk: {
+                const sp_b = b.aggregate;
+                if (sp_a.len != sp_b.len) break :blk false;
+                for (0..sp_a.len) |k| {
+                    const ca = self.elems.get(@as(usize, sp_a.start) + k);
+                    const cb = self.elems.get(@as(usize, sp_b.start) + k);
+                    if (!self.eqlTrivial(ca, cb)) break :blk false;
+                }
+                break :blk true;
+            },
+            .repeated => |rep_a| rep_a.count == b.repeated.count and self.eqlTrivial(rep_a.child, b.repeated.child),
+            .slice => |sa| self.eqlTrivial(sa.ptr, b.slice.ptr) and self.eqlTrivial(sa.len, b.slice.len),
+            .ptr => |pa| pa.target == b.ptr.target and pa.elem_offset == b.ptr.elem_offset,
+            .union_val => |ua| ua.tag == b.union_val.tag and self.eqlTrivial(ua.payload, b.union_val.payload),
+            .opt_payload => |ca| self.eqlTrivial(ca, b.opt_payload),
+            .eu_err => |ea| ea == b.eu_err,
+            .eu_payload => |ca| self.eqlTrivial(ca, b.eu_payload),
+        };
+    }
+};
+
+pub const ValuePool = MutableValuePool;
+
+test "MutableValuePool nested struct/array mutation (a.pts[1].x += 10) and deep cloning" {
+    const gpa = std.testing.allocator;
+    var pool = MutableValuePool.init(gpa);
+
+    // Build Point{ .x = 1, .y = 2 } and Point{ .x = 30, .y = 40 }
+    pool, const p0_x = try pool.addI64(1);
+    pool, const p0_y = try pool.addI64(2);
+    pool, const p0 = try pool.addAggregate(&.{ p0_x, p0_y });
+
+    pool, const p1_x = try pool.addI64(30);
+    pool, const p1_y = try pool.addI64(40);
+    pool, const p1 = try pool.addAggregate(&.{ p1_x, p1_y });
+
+    // pts: [2]Point = .{ p0, p1 }
+    pool, const pts = try pool.addAggregate(&.{ p0, p1 });
+
+    // a: Outer{ .label_id = 777, .pts = pts }
+    pool, const label = try pool.addInterned(777);
+    pool, const a = try pool.addAggregate(&.{ label, pts });
+
+    // Clone `var b = a;` BEFORE mutating `a.pts[1].x`!
+    pool, const b = try pool.cloneNode(a);
+    try std.testing.expect(pool.eqlTrivial(a, b));
+
+    // Navigate sub-place `&a.pts[1].x` and execute `a.pts[1].x += 10`:
+    pool, const a_pts = try pool.fieldSlot(a, 1);
+    pool, const a_pt1 = try pool.elemSlot(a_pts, 1);
+    pool, const a_pt1_x = try pool.fieldSlot(a_pt1, 0);
+    const prev_x = pool.readI64(a_pt1_x).?;
+    pool = pool.writeI64(a_pt1_x, prev_x + 10);
+
+    // Verify `a.pts[1].x == 40`, while `a.pts[0]` and `a.pts[1].y` are unchanged.
+    try std.testing.expectEqual(@as(?i64, 40), pool.readI64(pool.readField(pool.readElem(pool.readField(a, 1), 1), 0)));
+    try std.testing.expectEqual(@as(?i64, 40), pool.readI64(pool.readField(pool.readElem(pool.readField(a, 1), 1), 1)));
+    try std.testing.expectEqual(@as(?i64, 1), pool.readI64(pool.readField(pool.readElem(pool.readField(a, 1), 0), 0)));
+
+    // Verify deep clone `b` still has `b.pts[1].x == 30`!
+    try std.testing.expectEqual(@as(?i64, 30), pool.readI64(pool.readField(pool.readElem(pool.readField(b, 1), 1), 0)));
+    try std.testing.expect(!pool.eqlTrivial(a, b));
+}
+
+test "MutableValuePool repeated splat expansion, slices, unions, bytes, and big_int" {
+    const gpa = std.testing.allocator;
+    var pool = MutableValuePool.init(gpa);
+
+    // 1. Splatted `[4]Point` (`repeated`) lazy materialization on interior write:
+    pool, const px = try pool.addI64(5);
+    pool, const py = try pool.addI64(-5);
+    pool, const proto_pt = try pool.addAggregate(&.{ px, py });
+    pool, const splat_arr = try pool.addRepeated(proto_pt, 4);
+
+    // Mutate `splat_arr[2].y = 99`: materializes 4 independent Point slots.
+    pool, const elem2 = try pool.elemSlot(splat_arr, 2);
+    pool, const elem2_y = try pool.fieldSlot(elem2, 1);
+    pool = pool.writeI64(elem2_y, 99);
+
+    try std.testing.expectEqual(@as(?i64, -5), pool.readI64(pool.readField(pool.readElem(splat_arr, 0), 1)));
+    try std.testing.expectEqual(@as(?i64, -5), pool.readI64(pool.readField(pool.readElem(splat_arr, 1), 1)));
+    try std.testing.expectEqual(@as(?i64, 99), pool.readI64(pool.readField(pool.readElem(splat_arr, 2), 1)));
+    try std.testing.expectEqual(@as(?i64, -5), pool.readI64(pool.readField(pool.readElem(splat_arr, 3), 1)));
+
+    // 2. Comptime slice & subslice mutation into backing array:
+    pool, const s = try pool.addSliceView(splat_arr, 1, 3); // views splat_arr[1..4]
+    pool, const s_clone = try pool.cloneNode(s);
+    pool, const sub = try pool.subslice(s, 1, 2); // views splat_arr[2..4]
+
+    // Shrink `s_clone.len = 1` without affecting `s.len == 3`.
+    pool, const new_len = try pool.addU64(1);
+    pool = try pool.writeElem(s_clone, slice_len_index, new_len);
+    try std.testing.expectEqual(@as(?u64, 3), pool.readU64(pool.readElem(s, slice_len_index)));
+    try std.testing.expectEqual(@as(?u64, 1), pool.readU64(pool.readElem(s_clone, slice_len_index)));
+
+    // Mutate `sub[1].x = 777` -> updates `splat_arr[3].x` in place!
+    pool, const sub1 = try pool.sliceElemSlot(sub, 1);
+    pool, const sub1_x = try pool.fieldSlot(sub1, 0);
+    pool = pool.writeI64(sub1_x, 777);
+    try std.testing.expectEqual(@as(?i64, 777), pool.readI64(pool.readField(pool.readElem(splat_arr, 3), 0)));
+
+    // 3. Tagged union active arm & nested payload mutation + cloning:
+    pool, const u_f = try pool.addFloat(3.5);
+    pool, const u_node = try pool.addUnion(0, u_f);
+    pool, const u_copy = try pool.cloneNode(u_node);
+
+    // Switch `u_node` to tag 1 with a mutable struct payload.
+    pool, const inner_a = try pool.addU64(100);
+    pool, const inner_b = try pool.addBool(true);
+    pool, const inner_st = try pool.addAggregate(&.{ inner_a, inner_b });
+    pool = pool.writeUnion(u_node, 1, inner_st);
+
+    pool, const active_payload = try pool.elemSlot(u_node, 1);
+    pool, const f0 = try pool.fieldSlot(active_payload, 0);
+    pool = pool.writeU64(f0, 250);
+    try std.testing.expectEqual(@as(?u64, 250), pool.readU64(pool.readField(pool.readElem(u_node, 1), 0)));
+    // `u_copy` remains on tag 0 with float 3.5!
+    try std.testing.expectEqual(@as(?f64, 3.5), pool.readFloat(pool.readElem(u_copy, 0)));
+
+    // 4. Mutable `bytes` and 256-bit `big_int` cloning & mutation:
+    pool, const b_node = try pool.addBytes("hello");
+    pool, const b_clone = try pool.cloneNode(b_node);
+    pool = pool.writeByte(b_node, 0, 'H');
+    try std.testing.expectEqualStrings("Hello", pool.readBytes(b_node).?);
+    try std.testing.expectEqualStrings("hello", pool.readBytes(b_clone).?);
+
+    const big1 = try big_int.Owned.fromString(gpa, 16, "1_0000_0000_0000_0000_0000_0000_0000_0000");
+    defer big1.deinit();
+    const big2 = try big_int.Owned.fromString(gpa, 16, "-feed_face_cafe_babe_1234_5678_9abc_def0");
+    defer big2.deinit();
+
+    pool, const bi_node = try pool.addBigInt(big1.toConst());
+    pool, const bi_clone = try pool.cloneNode(bi_node);
+    pool = try pool.writeBigInt(bi_node, big2.toConst());
+    try std.testing.expect(pool.readBigInt(bi_node).?.eql(big2.toConst()));
+    try std.testing.expect(pool.readBigInt(bi_clone).?.eql(big1.toConst()));
+
+    // 5. Optionals, error unions, and undef:
+    pool, const opt_u = try pool.addUndef();
+    try std.testing.expectEqual(OptionalState.undef, pool.unpackOptional(opt_u));
+    pool, const opt_n = try pool.addOptNull();
+    try std.testing.expectEqual(OptionalState.null_val, pool.unpackOptional(opt_n));
+    pool, const opt_p = try pool.addOptPayload(inner_a);
+    try std.testing.expectEqual(OptionalState{ .payload = inner_a }, pool.unpackOptional(opt_p));
+
+    pool, const eu_e = try pool.addEuErr(42);
+    try std.testing.expectEqual(ErrorUnionState{ .err = 42 }, pool.unpackErrorUnion(eu_e));
+    pool, const eu_p = try pool.addEuPayload(inner_b);
+    try std.testing.expectEqual(ErrorUnionState{ .payload = inner_b }, pool.unpackErrorUnion(eu_p));
+}

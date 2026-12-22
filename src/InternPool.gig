@@ -1,0 +1,2064 @@
+//! Canonical type, constant value, declaration (`Nav`), and string intern pool.
+//!
+//! Pure-Gig single-owner `InternPool` (`0` `unsafe` blocks, `0` global `var`s)
+//! preserving the exact 128 static `Index` tags shared with `Gir.Inst.Ref` and
+//! `Air.Inst.Ref`, plus full Gig 0.2 ownership/safety type metadata (`unique`,
+//! `frozen`, `is_raw`, `is_unsafe`, `return_region_deps`, `must_consume`,
+//! `unsafe_init`, `unsafe_send`, `unsafe_sync`, `deinit_nav`).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const math = std.math;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const Wyhash = std.hash.Wyhash;
+
+const support = @import("support.gig");
+const big_int = support.big_int;
+const StringTable = support.StringTable;
+const Gir = @import("frontend/Gir.gig");
+const target_util = @import("target.gig");
+
+const InternPool = @This();
+
+pub const Alignment = target_util.Alignment;
+
+pub const PackedKey = struct {
+    tag: u8,
+    sub: u8 = 0,
+    w0: u32 = 0,
+    w1: u32 = 0,
+    u0: u64 = 0,
+    u1: u64 = 0,
+    u2: u64 = 0,
+};
+
+gpa: Allocator,
+strings: unique StringTable,
+items: unique ArrayList(PackedKey),
+types: unique ArrayList(Index),
+key_table: unique ArrayList(u32),
+extra: unique ArrayList(u32),
+limbs: unique ArrayList(big_int.Limb),
+structs: unique ArrayList(StructType),
+unions: unique ArrayList(UnionType),
+enums: unique ArrayList(EnumType),
+opaques: unique ArrayList(OpaqueType),
+navs: unique ArrayList(Nav),
+tracked_insts: unique ArrayList(TrackedInst),
+error_names: unique ArrayList(NullTerminatedString),
+
+pub const NullTerminatedString = enum(u32) {
+    empty = 0,
+    _,
+};
+
+pub const OptionalNullTerminatedString = enum(u32) {
+    none = math.maxInt(u32),
+    _,
+
+    pub fn unwrap(s: OptionalNullTerminatedString) ?NullTerminatedString {
+        return if (s == .none) null else @fromBackingInt(@backingInt(s));
+    }
+};
+
+pub const Slice = struct {
+    start: u32,
+    len: u32,
+
+    pub const empty: Slice = .{ .start = 0, .len = 0 };
+};
+
+pub const TrackedInst = struct {
+    file: u32,
+    inst: Gir.Inst.Index,
+
+    pub const Index = enum(u32) {
+        _,
+
+        pub const Optional = enum(u32) {
+            none = math.maxInt(u32),
+            _,
+
+            pub fn unwrap(o: Optional) ?TrackedInst.Index {
+                return if (o == .none) null else @fromBackingInt(@backingInt(o));
+            }
+        };
+
+        pub fn toOptional(i: TrackedInst.Index) Optional {
+            return @fromBackingInt(@backingInt(i));
+        }
+    };
+};
+
+pub const NamespaceIndex = enum(u32) {
+    none = math.maxInt(u32),
+    _,
+};
+
+pub const Nav = struct {
+    name: NullTerminatedString,
+    fqn: NullTerminatedString,
+    namespace: NamespaceIndex = .none,
+    gir_inst: TrackedInst.Index.Optional = .none,
+    ty: InternPool.Index = .none,
+    val: InternPool.Index = .none,
+    alignment: Alignment = .none,
+    @"linksection": OptionalNullTerminatedString = .none,
+    @"addrspace": std.lang.AddressSpace = .generic,
+    is_const: bool = true,
+    is_threadlocal: bool = false,
+    is_extern: bool = false,
+    is_export: bool = false,
+    is_pub: bool = false,
+    lib_name: OptionalNullTerminatedString = .none,
+    status: Status = .unresolved,
+
+    pub const Status = enum(u8) {
+        unresolved,
+        in_progress,
+        type_resolved,
+        fully_resolved,
+    };
+
+    pub const Index = enum(u32) {
+        _,
+
+        pub const Optional = enum(u32) {
+            none = math.maxInt(u32),
+            _,
+
+            pub fn unwrap(o: Optional) ?Nav.Index {
+                return if (o == .none) null else @fromBackingInt(@backingInt(o));
+            }
+        };
+
+        pub fn toOptional(i: Nav.Index) Optional {
+            return @fromBackingInt(@backingInt(i));
+        }
+    };
+};
+
+pub const ContainerOptions = packed struct(u8) {
+    must_consume: bool = false,
+    unsafe_init: bool = false,
+    unsafe_send: bool = false,
+    unsafe_sync: bool = false,
+    _pad: u4 = 0,
+};
+
+pub const StructType = struct {
+    name: NullTerminatedString,
+    fqn: NullTerminatedString,
+    layout: std.lang.Type.ContainerLayout = .auto,
+    backing_int_ty: Index = .none,
+    field_names: Slice = .empty, // u32 -> NullTerminatedString
+    field_types: Slice = .empty, // u32 -> Index
+    field_inits: Slice = .empty, // u32 -> Index (.none if no default)
+    field_aligns: Slice = .empty, // u32 -> u32 (@backingInt(Alignment))
+    comptime_bits: u64 = 0,
+    namespace: NamespaceIndex = .none,
+    gir_inst: TrackedInst.Index.Optional = .none,
+    options: ContainerOptions = .{},
+    deinit_nav: Nav.Index.Optional = .none,
+    layout_resolved: bool = false,
+
+    pub fn findField(self: &StructType, ip: &InternPool, target_name: []u8) ?u32 {
+        const names = ip.extraSlice(self.field_names);
+        for (names, 0..) |raw_name, i| {
+            const fname = ip.getString(@fromBackingInt(raw_name));
+            if (mem.eql(u8, fname, target_name)) return @intCast(i);
+        }
+        return null;
+    }
+};
+
+pub const UnionType = struct {
+    name: NullTerminatedString,
+    fqn: NullTerminatedString,
+    layout: std.lang.Type.ContainerLayout = .auto,
+    has_runtime_tag: bool = true,
+    tag_ty: Index = .none,
+    field_names: Slice = .empty,
+    field_types: Slice = .empty,
+    field_aligns: Slice = .empty,
+    namespace: NamespaceIndex = .none,
+    gir_inst: TrackedInst.Index.Optional = .none,
+    options: ContainerOptions = .{},
+    deinit_nav: Nav.Index.Optional = .none,
+    layout_resolved: bool = false,
+
+    pub fn findField(self: &UnionType, ip: &InternPool, target_name: []u8) ?u32 {
+        const names = ip.extraSlice(self.field_names);
+        for (names, 0..) |raw_name, i| {
+            const fname = ip.getString(@fromBackingInt(raw_name));
+            if (mem.eql(u8, fname, target_name)) return @intCast(i);
+        }
+        return null;
+    }
+};
+
+pub const EnumType = struct {
+    name: NullTerminatedString,
+    fqn: NullTerminatedString,
+    tag_ty: Index = .u0_type,
+    nonexhaustive: bool = false,
+    field_names: Slice = .empty,
+    field_values: Slice = .empty, // u32 -> Index (int values)
+    namespace: NamespaceIndex = .none,
+    gir_inst: TrackedInst.Index.Optional = .none,
+
+    pub fn findField(self: &EnumType, ip: &InternPool, target_name: []u8) ?u32 {
+        const names = ip.extraSlice(self.field_names);
+        for (names, 0..) |raw_name, i| {
+            const fname = ip.getString(@fromBackingInt(raw_name));
+            if (mem.eql(u8, fname, target_name)) return @intCast(i);
+        }
+        return null;
+    }
+};
+
+pub const OpaqueType = struct {
+    name: NullTerminatedString,
+    fqn: NullTerminatedString,
+    namespace: NamespaceIndex = .none,
+    gir_inst: TrackedInst.Index.Optional = .none,
+};
+
+pub const Key = union(enum) {
+    int_type: std.lang.Type.Int,
+    ptr_type: PtrType,
+    array_type: ArrayType,
+    vector_type: VectorType,
+    opt_type: Index,
+    gig_qual_type: GigQualType,
+    anyframe_type: Index,
+    error_union_type: ErrorUnionType,
+    simple_type: SimpleType,
+    struct_type: u32, // index into `ip.structs`
+    tuple_type: TupleType,
+    union_type: u32, // index into `ip.unions`
+    opaque_type: u32, // index into `ip.opaques`
+    enum_type: u32, // index into `ip.enums`
+    func_type: FuncType,
+    error_set_type: Slice, // sorted `u32` error codes into `error_names`
+    inferred_error_set_type: u32,
+
+    undef: Index, // typed undefined
+    simple_value: SimpleValue,
+    @"extern": Extern,
+    func: Func,
+    int: Int,
+    err: ErrVal,
+    error_union: ErrorUnion,
+    enum_literal: NullTerminatedString,
+    enum_tag: EnumTag,
+    float: Float,
+    ptr: Ptr,
+    slice: SliceVal,
+    opt: Opt,
+    gig_val: GigVal,
+    aggregate: Aggregate,
+    un: UnionVal,
+
+    pub const GigQual = enum(u32) {
+        @"unique" = 1,
+        @"frozen" = 2,
+    };
+
+    pub const GigQualOrNone = enum(u2) {
+        none = 0,
+        @"unique" = 1,
+        @"frozen" = 2,
+    };
+
+    pub const GigQualType = struct {
+        kind: GigQual,
+        child: Index,
+    };
+
+    pub const GigVal = struct {
+        ty: Index,
+        val: Index,
+    };
+
+    pub const ErrorUnionType = struct {
+        error_set_type: Index,
+        payload_type: Index,
+    };
+
+    pub const PtrType = struct {
+        child: Index,
+        sentinel: Index = .none,
+        flags: Flags = .{},
+        packed_offset: PackedOffset = .{ .host_size = 0, .bit_offset = 0 },
+        gig_flags: GigFlags = .{},
+
+        pub const GigFlags = packed struct(u32) {
+            is_raw: bool = false,
+            is_frozen: bool = false,
+            is_unique: bool = false,
+            _: u29 = 0,
+        };
+
+        pub const VectorIndex = enum(u16) {
+            none = math.maxInt(u16),
+            _,
+        };
+
+        pub const Flags = packed struct(u32) {
+            size: std.lang.Type.Pointer.Size = .one,
+            alignment: Alignment = .none,
+            is_const: bool = false,
+            is_volatile: bool = false,
+            is_allowzero: bool = false,
+            address_space: std.lang.AddressSpace = .generic,
+            vector_index: VectorIndex = .none,
+        };
+
+        pub const PackedOffset = packed struct(u32) {
+            host_size: u16,
+            bit_offset: u16,
+        };
+    };
+
+    pub const ArrayType = struct {
+        len: u64,
+        child: Index,
+        sentinel: Index = .none,
+
+        pub fn lenIncludingSentinel(a: ArrayType) u64 {
+            return a.len + @intFromBool(a.sentinel != .none);
+        }
+    };
+
+    pub const VectorType = struct {
+        len: u32,
+        child: Index,
+    };
+
+    pub const TupleType = struct {
+        types: Slice,
+        values: Slice,
+    };
+
+    pub const CallingConventionTag = @typeInfo(std.lang.CallingConvention).@"union".tag_type.?;
+
+    pub const FuncType = struct {
+        param_types: Slice,
+        return_type: Index,
+        comptime_bits: u32 = 0,
+        noalias_bits: u32 = 0,
+        cc: CallingConventionTag = .auto,
+        is_var_args: bool = false,
+        is_noinline: bool = false,
+        is_unsafe: bool = false,
+        return_region_deps: u32 = 0,
+
+        pub fn paramIsComptime(self: FuncType, i: u5) bool {
+            return @as(u1, @truncate(self.comptime_bits >> i)) != 0;
+        }
+
+        pub fn paramIsNoalias(self: FuncType, i: u5) bool {
+            return @as(u1, @truncate(self.noalias_bits >> i)) != 0;
+        }
+    };
+
+    pub const SimpleType = enum(u32) {
+        f16,
+        f32,
+        f64,
+        f80,
+        f128,
+        usize,
+        isize,
+        c_char,
+        c_short,
+        c_ushort,
+        c_int,
+        c_uint,
+        c_long,
+        c_ulong,
+        c_longlong,
+        c_ulonglong,
+        c_longdouble,
+        anyopaque,
+        bool,
+        void,
+        type,
+        anyerror,
+        comptime_int,
+        comptime_float,
+        noreturn,
+        null_type,
+        undefined_type,
+        enum_literal,
+        adhoc_inferred_error_set,
+        generic_poison,
+    };
+
+    pub const SimpleValue = enum(u32) {
+        undefined_value,
+        void_value,
+        unreachable_value,
+        null_value,
+        bool_true,
+        bool_false,
+        generic_poison,
+    };
+
+    pub const Extern = struct {
+        name: NullTerminatedString,
+        ty: Index,
+        lib_name: OptionalNullTerminatedString = .none,
+        is_const: bool = true,
+        is_threadlocal: bool = false,
+        alignment: Alignment = .none,
+    };
+
+    pub const Func = struct {
+        ty: Index,
+        owner_nav: Nav.Index,
+        gir_body_inst: TrackedInst.Index.Optional = .none,
+        generic_owner: Index = .none,
+        comptime_args: Slice = .empty,
+        inferred_error_set: bool = false,
+        resolved_error_set: Index = .none,
+    };
+
+    pub const Int = struct {
+        ty: Index,
+        storage: Storage,
+
+        pub const Storage = union(enum) {
+            u64: u64,
+            i64: i64,
+            big_int: BigLimbs,
+        };
+
+        pub const BigLimbs = struct {
+            positive: bool,
+            limbs_start: u32,
+            limbs_len: u32,
+        };
+    };
+
+    pub const ErrVal = struct {
+        ty: Index,
+        name: NullTerminatedString,
+    };
+
+    pub const ErrorUnion = struct {
+        ty: Index,
+        val: Value,
+
+        pub const Value = union(enum) {
+            err_name: NullTerminatedString,
+            payload: Index,
+        };
+    };
+
+    pub const EnumTag = struct {
+        ty: Index,
+        int: Index,
+    };
+
+    pub const Float = struct {
+        ty: Index,
+        storage: Storage,
+
+        pub const Storage = union(enum) {
+            f16: f16,
+            f32: f32,
+            f64: f64,
+            f80: f80,
+            f128: f128,
+        };
+    };
+
+    pub const Ptr = struct {
+        ty: Index,
+        base_addr: BaseAddr,
+        byte_offset: u64 = 0,
+
+        pub const BaseAddr = union(enum) {
+            nav: Nav.Index,
+            comptime_alloc: u32,
+            uav: Uav,
+            int: void,
+            eu_payload: Index,
+            opt_payload: Index,
+            field: BaseIndex,
+            arr_elem: BaseIndex,
+
+            pub const BaseIndex = struct {
+                base: Index,
+                index: u64,
+            };
+
+            pub const Uav = struct {
+                val: Index,
+                orig_ty: Index,
+            };
+        };
+    };
+
+    pub const SliceVal = struct {
+        ty: Index,
+        ptr: Index,
+        len: Index,
+    };
+
+    pub const Opt = struct {
+        ty: Index,
+        val: Index, // `.none` means `null`
+    };
+
+    pub const Aggregate = struct {
+        ty: Index,
+        storage: Storage,
+
+        pub const Storage = union(enum) {
+            bytes: Slice, // start = NullTerminatedString offset, len = byte count
+            elems: Slice, // slice of `Index` in `extra`
+            repeated_elem: Index,
+        };
+    };
+
+    pub const UnionVal = struct {
+        ty: Index,
+        tag: Index,
+        val: Index,
+    };
+};
+
+/// Canonical 32-bit index into `InternPool`.
+/// The first 128 tags MUST match `Gir.Inst.Ref` and `Air.Inst.Ref` 1-for-1!
+pub const Index = enum(u32) {
+    u0_type,
+    u1_type,
+    u8_type,
+    i8_type,
+    u16_type,
+    i16_type,
+    u29_type,
+    u32_type,
+    i32_type,
+    u64_type,
+    i64_type,
+    u80_type,
+    u128_type,
+    i128_type,
+    u256_type,
+    usize_type,
+    isize_type,
+    c_char_type,
+    c_short_type,
+    c_ushort_type,
+    c_int_type,
+    c_uint_type,
+    c_long_type,
+    c_ulong_type,
+    c_longlong_type,
+    c_ulonglong_type,
+    c_longdouble_type,
+    f16_type,
+    f32_type,
+    f64_type,
+    f80_type,
+    f128_type,
+    anyopaque_type,
+    bool_type,
+    void_type,
+    type_type,
+    anyerror_type,
+    comptime_int_type,
+    comptime_float_type,
+    noreturn_type,
+    anyframe_type,
+    null_type,
+    undefined_type,
+    enum_literal_type,
+    ptr_usize_type,
+    ptr_const_comptime_int_type,
+    manyptr_u8_type,
+    manyptr_const_u8_type,
+    manyptr_const_u8_sentinel_0_type,
+    slice_const_u8_type,
+    slice_const_u8_sentinel_0_type,
+    manyptr_const_slice_const_u8_type,
+    slice_const_slice_const_u8_type,
+    optional_type_type,
+    manyptr_const_type_type,
+    slice_const_type_type,
+    vector_8_i8_type,
+    vector_16_i8_type,
+    vector_32_i8_type,
+    vector_64_i8_type,
+    vector_1_u8_type,
+    vector_2_u8_type,
+    vector_4_u8_type,
+    vector_8_u8_type,
+    vector_16_u8_type,
+    vector_32_u8_type,
+    vector_64_u8_type,
+    vector_2_i16_type,
+    vector_4_i16_type,
+    vector_8_i16_type,
+    vector_16_i16_type,
+    vector_32_i16_type,
+    vector_4_u16_type,
+    vector_8_u16_type,
+    vector_16_u16_type,
+    vector_32_u16_type,
+    vector_2_i32_type,
+    vector_4_i32_type,
+    vector_8_i32_type,
+    vector_16_i32_type,
+    vector_4_u32_type,
+    vector_8_u32_type,
+    vector_16_u32_type,
+    vector_2_i64_type,
+    vector_4_i64_type,
+    vector_8_i64_type,
+    vector_2_u64_type,
+    vector_4_u64_type,
+    vector_8_u64_type,
+    vector_1_u128_type,
+    vector_2_u128_type,
+    vector_1_u256_type,
+    vector_4_f16_type,
+    vector_8_f16_type,
+    vector_16_f16_type,
+    vector_32_f16_type,
+    vector_2_f32_type,
+    vector_4_f32_type,
+    vector_8_f32_type,
+    vector_16_f32_type,
+    vector_2_f64_type,
+    vector_4_f64_type,
+    vector_8_f64_type,
+    optional_noreturn_type,
+    anyerror_void_error_union_type,
+    adhoc_inferred_error_set_type,
+    generic_poison_type,
+    empty_tuple_type,
+    undef,
+    undef_bool,
+    undef_usize,
+    undef_u1,
+    zero,
+    zero_usize,
+    zero_u1,
+    zero_u8,
+    one,
+    one_usize,
+    one_u1,
+    one_u8,
+    four_u8,
+    negative_one,
+    void_value,
+    unreachable_value,
+    null_value,
+    bool_true,
+    bool_false,
+    empty_tuple,
+
+    none = math.maxInt(u32),
+    _,
+
+    pub const static_len = @typeInfo(@This()).@"enum".field_names.len - 1;
+
+    comptime {
+        assert(static_len == Gir.Inst.Ref.static_len);
+    }
+
+    pub const Optional = enum(u32) {
+        none = math.maxInt(u32),
+        _,
+
+        pub fn unwrap(o: Optional) ?Index {
+            return if (o == .none) null else @fromBackingInt(@backingInt(o));
+        }
+    };
+
+    pub fn toOptional(i: Index) Optional {
+        return @fromBackingInt(@backingInt(i));
+    }
+};
+
+pub fn init(gpa: Allocator) Allocator.Error!unique InternPool {
+    var err_names = ArrayList(NullTerminatedString).init(gpa);
+    err_names = try err_names.append(.empty); // error code 0 = no error
+
+    var ip: unique InternPool = .{
+        .gpa = gpa,
+        .strings = try StringTable.init(gpa),
+        .items = ArrayList(PackedKey).init(gpa),
+        .types = ArrayList(Index).init(gpa),
+        .key_table = ArrayList(u32).init(gpa),
+        .extra = ArrayList(u32).init(gpa),
+        .limbs = ArrayList(big_int.Limb).init(gpa),
+        .structs = ArrayList(StructType).init(gpa),
+        .unions = ArrayList(UnionType).init(gpa),
+        .enums = ArrayList(EnumType).init(gpa),
+        .opaques = ArrayList(OpaqueType).init(gpa),
+        .navs = ArrayList(Nav).init(gpa),
+        .tracked_insts = ArrayList(TrackedInst).init(gpa),
+        .error_names = move err_names,
+    };
+    ip = try populateStaticItems(move ip);
+    return ip;
+}
+
+fn appendStatic(ip_in: unique InternPool, expected: Index, key: Key, ty: Index) Allocator.Error!unique InternPool {
+    var ip = move ip_in;
+    assert(ip.items.len == @backingInt(expected));
+    ip = try insertRawItem(move ip, key, ty);
+    return ip;
+}
+
+fn populateStaticItems(ip_in: unique InternPool) Allocator.Error!unique InternPool {
+    var ip = move ip_in;
+    ip = try appendStatic(move ip, .u0_type, .{ .int_type = .{ .signedness = .unsigned, .bits = 0 } }, .type_type);
+    ip = try appendStatic(move ip, .u1_type, .{ .int_type = .{ .signedness = .unsigned, .bits = 1 } }, .type_type);
+    ip = try appendStatic(move ip, .u8_type, .{ .int_type = .{ .signedness = .unsigned, .bits = 8 } }, .type_type);
+    ip = try appendStatic(move ip, .i8_type, .{ .int_type = .{ .signedness = .signed, .bits = 8 } }, .type_type);
+    ip = try appendStatic(move ip, .u16_type, .{ .int_type = .{ .signedness = .unsigned, .bits = 16 } }, .type_type);
+    ip = try appendStatic(move ip, .i16_type, .{ .int_type = .{ .signedness = .signed, .bits = 16 } }, .type_type);
+    ip = try appendStatic(move ip, .u29_type, .{ .int_type = .{ .signedness = .unsigned, .bits = 29 } }, .type_type);
+    ip = try appendStatic(move ip, .u32_type, .{ .int_type = .{ .signedness = .unsigned, .bits = 32 } }, .type_type);
+    ip = try appendStatic(move ip, .i32_type, .{ .int_type = .{ .signedness = .signed, .bits = 32 } }, .type_type);
+    ip = try appendStatic(move ip, .u64_type, .{ .int_type = .{ .signedness = .unsigned, .bits = 64 } }, .type_type);
+    ip = try appendStatic(move ip, .i64_type, .{ .int_type = .{ .signedness = .signed, .bits = 64 } }, .type_type);
+    ip = try appendStatic(move ip, .u80_type, .{ .int_type = .{ .signedness = .unsigned, .bits = 80 } }, .type_type);
+    ip = try appendStatic(move ip, .u128_type, .{ .int_type = .{ .signedness = .unsigned, .bits = 128 } }, .type_type);
+    ip = try appendStatic(move ip, .i128_type, .{ .int_type = .{ .signedness = .signed, .bits = 128 } }, .type_type);
+    ip = try appendStatic(move ip, .u256_type, .{ .int_type = .{ .signedness = .unsigned, .bits = 256 } }, .type_type);
+    ip = try appendStatic(move ip, .usize_type, .{ .simple_type = .usize }, .type_type);
+    ip = try appendStatic(move ip, .isize_type, .{ .simple_type = .isize }, .type_type);
+    ip = try appendStatic(move ip, .c_char_type, .{ .simple_type = .c_char }, .type_type);
+    ip = try appendStatic(move ip, .c_short_type, .{ .simple_type = .c_short }, .type_type);
+    ip = try appendStatic(move ip, .c_ushort_type, .{ .simple_type = .c_ushort }, .type_type);
+    ip = try appendStatic(move ip, .c_int_type, .{ .simple_type = .c_int }, .type_type);
+    ip = try appendStatic(move ip, .c_uint_type, .{ .simple_type = .c_uint }, .type_type);
+    ip = try appendStatic(move ip, .c_long_type, .{ .simple_type = .c_long }, .type_type);
+    ip = try appendStatic(move ip, .c_ulong_type, .{ .simple_type = .c_ulong }, .type_type);
+    ip = try appendStatic(move ip, .c_longlong_type, .{ .simple_type = .c_longlong }, .type_type);
+    ip = try appendStatic(move ip, .c_ulonglong_type, .{ .simple_type = .c_ulonglong }, .type_type);
+    ip = try appendStatic(move ip, .c_longdouble_type, .{ .simple_type = .c_longdouble }, .type_type);
+    ip = try appendStatic(move ip, .f16_type, .{ .simple_type = .f16 }, .type_type);
+    ip = try appendStatic(move ip, .f32_type, .{ .simple_type = .f32 }, .type_type);
+    ip = try appendStatic(move ip, .f64_type, .{ .simple_type = .f64 }, .type_type);
+    ip = try appendStatic(move ip, .f80_type, .{ .simple_type = .f80 }, .type_type);
+    ip = try appendStatic(move ip, .f128_type, .{ .simple_type = .f128 }, .type_type);
+    ip = try appendStatic(move ip, .anyopaque_type, .{ .simple_type = .anyopaque }, .type_type);
+    ip = try appendStatic(move ip, .bool_type, .{ .simple_type = .bool }, .type_type);
+    ip = try appendStatic(move ip, .void_type, .{ .simple_type = .void }, .type_type);
+    ip = try appendStatic(move ip, .type_type, .{ .simple_type = .type }, .type_type);
+    ip = try appendStatic(move ip, .anyerror_type, .{ .simple_type = .anyerror }, .type_type);
+    ip = try appendStatic(move ip, .comptime_int_type, .{ .simple_type = .comptime_int }, .type_type);
+    ip = try appendStatic(move ip, .comptime_float_type, .{ .simple_type = .comptime_float }, .type_type);
+    ip = try appendStatic(move ip, .noreturn_type, .{ .simple_type = .noreturn }, .type_type);
+    ip = try appendStatic(move ip, .anyframe_type, .{ .anyframe_type = .none }, .type_type);
+    ip = try appendStatic(move ip, .null_type, .{ .simple_type = .null_type }, .type_type);
+    ip = try appendStatic(move ip, .undefined_type, .{ .simple_type = .undefined_type }, .type_type);
+    ip = try appendStatic(move ip, .enum_literal_type, .{ .simple_type = .enum_literal }, .type_type);
+
+    ip = try appendStatic(move ip, .ptr_usize_type, .{ .ptr_type = .{
+        .child = .usize_type,
+        .flags = .{ .size = .one, .is_const = false },
+        .gig_flags = .{ .is_raw = true },
+    } }, .type_type);
+    ip = try appendStatic(move ip, .ptr_const_comptime_int_type, .{ .ptr_type = .{
+        .child = .comptime_int_type,
+        .flags = .{ .size = .one, .is_const = true },
+    } }, .type_type);
+    ip = try appendStatic(move ip, .manyptr_u8_type, .{ .ptr_type = .{
+        .child = .u8_type,
+        .flags = .{ .size = .many, .is_const = false },
+        .gig_flags = .{ .is_raw = true },
+    } }, .type_type);
+    ip = try appendStatic(move ip, .manyptr_const_u8_type, .{ .ptr_type = .{
+        .child = .u8_type,
+        .flags = .{ .size = .many, .is_const = true },
+        .gig_flags = .{ .is_raw = true },
+    } }, .type_type);
+    ip = try appendStatic(move ip, .manyptr_const_u8_sentinel_0_type, .{ .ptr_type = .{
+        .child = .u8_type,
+        .sentinel = .zero_u8,
+        .flags = .{ .size = .many, .is_const = true },
+        .gig_flags = .{ .is_raw = true },
+    } }, .type_type);
+    ip = try appendStatic(move ip, .slice_const_u8_type, .{ .ptr_type = .{
+        .child = .u8_type,
+        .flags = .{ .size = .slice, .is_const = true },
+    } }, .type_type);
+    ip = try appendStatic(move ip, .slice_const_u8_sentinel_0_type, .{ .ptr_type = .{
+        .child = .u8_type,
+        .sentinel = .zero_u8,
+        .flags = .{ .size = .slice, .is_const = true },
+    } }, .type_type);
+    ip = try appendStatic(move ip, .manyptr_const_slice_const_u8_type, .{ .ptr_type = .{
+        .child = .slice_const_u8_type,
+        .flags = .{ .size = .many, .is_const = true },
+        .gig_flags = .{ .is_raw = true },
+    } }, .type_type);
+    ip = try appendStatic(move ip, .slice_const_slice_const_u8_type, .{ .ptr_type = .{
+        .child = .slice_const_u8_type,
+        .flags = .{ .size = .slice, .is_const = true },
+    } }, .type_type);
+    ip = try appendStatic(move ip, .optional_type_type, .{ .opt_type = .type_type }, .type_type);
+    ip = try appendStatic(move ip, .manyptr_const_type_type, .{ .ptr_type = .{
+        .child = .type_type,
+        .flags = .{ .size = .many, .is_const = true },
+        .gig_flags = .{ .is_raw = true },
+    } }, .type_type);
+    ip = try appendStatic(move ip, .slice_const_type_type, .{ .ptr_type = .{
+        .child = .type_type,
+        .flags = .{ .size = .slice, .is_const = true },
+    } }, .type_type);
+
+    // Static vector types (indices 56..102)
+    ip = try appendStatic(move ip, .vector_8_i8_type, .{ .vector_type = .{ .len = 8, .child = .i8_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_16_i8_type, .{ .vector_type = .{ .len = 16, .child = .i8_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_32_i8_type, .{ .vector_type = .{ .len = 32, .child = .i8_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_64_i8_type, .{ .vector_type = .{ .len = 64, .child = .i8_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_1_u8_type, .{ .vector_type = .{ .len = 1, .child = .u8_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_2_u8_type, .{ .vector_type = .{ .len = 2, .child = .u8_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_4_u8_type, .{ .vector_type = .{ .len = 4, .child = .u8_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_8_u8_type, .{ .vector_type = .{ .len = 8, .child = .u8_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_16_u8_type, .{ .vector_type = .{ .len = 16, .child = .u8_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_32_u8_type, .{ .vector_type = .{ .len = 32, .child = .u8_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_64_u8_type, .{ .vector_type = .{ .len = 64, .child = .u8_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_2_i16_type, .{ .vector_type = .{ .len = 2, .child = .i16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_4_i16_type, .{ .vector_type = .{ .len = 4, .child = .i16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_8_i16_type, .{ .vector_type = .{ .len = 8, .child = .i16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_16_i16_type, .{ .vector_type = .{ .len = 16, .child = .i16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_32_i16_type, .{ .vector_type = .{ .len = 32, .child = .i16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_4_u16_type, .{ .vector_type = .{ .len = 4, .child = .u16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_8_u16_type, .{ .vector_type = .{ .len = 8, .child = .u16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_16_u16_type, .{ .vector_type = .{ .len = 16, .child = .u16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_32_u16_type, .{ .vector_type = .{ .len = 32, .child = .u16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_2_i32_type, .{ .vector_type = .{ .len = 2, .child = .i32_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_4_i32_type, .{ .vector_type = .{ .len = 4, .child = .i32_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_8_i32_type, .{ .vector_type = .{ .len = 8, .child = .i32_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_16_i32_type, .{ .vector_type = .{ .len = 16, .child = .i32_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_4_u32_type, .{ .vector_type = .{ .len = 4, .child = .u32_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_8_u32_type, .{ .vector_type = .{ .len = 8, .child = .u32_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_16_u32_type, .{ .vector_type = .{ .len = 16, .child = .u32_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_2_i64_type, .{ .vector_type = .{ .len = 2, .child = .i64_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_4_i64_type, .{ .vector_type = .{ .len = 4, .child = .i64_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_8_i64_type, .{ .vector_type = .{ .len = 8, .child = .i64_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_2_u64_type, .{ .vector_type = .{ .len = 2, .child = .u64_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_4_u64_type, .{ .vector_type = .{ .len = 4, .child = .u64_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_8_u64_type, .{ .vector_type = .{ .len = 8, .child = .u64_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_1_u128_type, .{ .vector_type = .{ .len = 1, .child = .u128_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_2_u128_type, .{ .vector_type = .{ .len = 2, .child = .u128_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_1_u256_type, .{ .vector_type = .{ .len = 1, .child = .u256_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_4_f16_type, .{ .vector_type = .{ .len = 4, .child = .f16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_8_f16_type, .{ .vector_type = .{ .len = 8, .child = .f16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_16_f16_type, .{ .vector_type = .{ .len = 16, .child = .f16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_32_f16_type, .{ .vector_type = .{ .len = 32, .child = .f16_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_2_f32_type, .{ .vector_type = .{ .len = 2, .child = .f32_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_4_f32_type, .{ .vector_type = .{ .len = 4, .child = .f32_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_8_f32_type, .{ .vector_type = .{ .len = 8, .child = .f32_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_16_f32_type, .{ .vector_type = .{ .len = 16, .child = .f32_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_2_f64_type, .{ .vector_type = .{ .len = 2, .child = .f64_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_4_f64_type, .{ .vector_type = .{ .len = 4, .child = .f64_type } }, .type_type);
+    ip = try appendStatic(move ip, .vector_8_f64_type, .{ .vector_type = .{ .len = 8, .child = .f64_type } }, .type_type);
+
+    ip = try appendStatic(move ip, .optional_noreturn_type, .{ .opt_type = .noreturn_type }, .type_type);
+    ip = try appendStatic(move ip, .anyerror_void_error_union_type, .{ .error_union_type = .{
+        .error_set_type = .anyerror_type,
+        .payload_type = .void_type,
+    } }, .type_type);
+    ip = try appendStatic(move ip, .adhoc_inferred_error_set_type, .{ .simple_type = .adhoc_inferred_error_set }, .type_type);
+    ip = try appendStatic(move ip, .generic_poison_type, .{ .simple_type = .generic_poison }, .type_type);
+    ip = try appendStatic(move ip, .empty_tuple_type, .{ .tuple_type = .{ .types = .empty, .values = .empty } }, .type_type);
+
+    // Static values (indices 108..127)
+    ip = try appendStatic(move ip, .undef, .{ .simple_value = .undefined_value }, .undefined_type);
+    ip = try appendStatic(move ip, .undef_bool, .{ .undef = .bool_type }, .bool_type);
+    ip = try appendStatic(move ip, .undef_usize, .{ .undef = .usize_type }, .usize_type);
+    ip = try appendStatic(move ip, .undef_u1, .{ .undef = .u1_type }, .u1_type);
+    ip = try appendStatic(move ip, .zero, .{ .int = .{ .ty = .comptime_int_type, .storage = .{ .u64 = 0 } } }, .comptime_int_type);
+    ip = try appendStatic(move ip, .zero_usize, .{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = 0 } } }, .usize_type);
+    ip = try appendStatic(move ip, .zero_u1, .{ .int = .{ .ty = .u1_type, .storage = .{ .u64 = 0 } } }, .u1_type);
+    ip = try appendStatic(move ip, .zero_u8, .{ .int = .{ .ty = .u8_type, .storage = .{ .u64 = 0 } } }, .u8_type);
+    ip = try appendStatic(move ip, .one, .{ .int = .{ .ty = .comptime_int_type, .storage = .{ .u64 = 1 } } }, .comptime_int_type);
+    ip = try appendStatic(move ip, .one_usize, .{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = 1 } } }, .usize_type);
+    ip = try appendStatic(move ip, .one_u1, .{ .int = .{ .ty = .u1_type, .storage = .{ .u64 = 1 } } }, .u1_type);
+    ip = try appendStatic(move ip, .one_u8, .{ .int = .{ .ty = .u8_type, .storage = .{ .u64 = 1 } } }, .u8_type);
+    ip = try appendStatic(move ip, .four_u8, .{ .int = .{ .ty = .u8_type, .storage = .{ .u64 = 4 } } }, .u8_type);
+    ip = try appendStatic(move ip, .negative_one, .{ .int = .{ .ty = .comptime_int_type, .storage = .{ .i64 = -1 } } }, .comptime_int_type);
+    ip = try appendStatic(move ip, .void_value, .{ .simple_value = .void_value }, .void_type);
+    ip = try appendStatic(move ip, .unreachable_value, .{ .simple_value = .unreachable_value }, .noreturn_type);
+    ip = try appendStatic(move ip, .null_value, .{ .simple_value = .null_value }, .null_type);
+    ip = try appendStatic(move ip, .bool_true, .{ .simple_value = .bool_true }, .bool_type);
+    ip = try appendStatic(move ip, .bool_false, .{ .simple_value = .bool_false }, .bool_type);
+    ip = try appendStatic(move ip, .empty_tuple, .{ .aggregate = .{
+        .ty = .empty_tuple_type,
+        .storage = .{ .elems = .empty },
+    } }, .empty_tuple_type);
+
+    assert(ip.items.len == Index.static_len);
+    return ip;
+}
+
+fn packKey(key: Key) PackedKey {
+    return switch (key) {
+        .int_type => |it| .{ .tag = 0, .sub = @backingInt(it.signedness), .w0 = it.bits },
+        .ptr_type => |p| .{
+            .tag = 1,
+            .w0 = @backingInt(p.child),
+            .w1 = @backingInt(p.sentinel),
+            .u0 = @as(u32, @bitCast(p.flags)),
+            .u1 = @as(u32, @bitCast(p.packed_offset)),
+            .u2 = @as(u32, @bitCast(p.gig_flags)),
+        },
+        .array_type => |a| .{ .tag = 2, .w0 = @backingInt(a.child), .w1 = @backingInt(a.sentinel), .u0 = a.len },
+        .vector_type => |v| .{ .tag = 3, .w0 = v.len, .w1 = @backingInt(v.child) },
+        .opt_type => |c| .{ .tag = 4, .w0 = @backingInt(c) },
+        .gig_qual_type => |q| .{ .tag = 5, .w0 = @backingInt(q.kind), .w1 = @backingInt(q.child) },
+        .anyframe_type => |c| .{ .tag = 6, .w0 = @backingInt(c) },
+        .error_union_type => |eu| .{ .tag = 7, .w0 = @backingInt(eu.error_set_type), .w1 = @backingInt(eu.payload_type) },
+        .simple_type => |s| .{ .tag = 8, .w0 = @backingInt(s) },
+        .struct_type => |id| .{ .tag = 9, .w0 = id },
+        .tuple_type => |t| .{ .tag = 10, .w0 = t.types.start, .w1 = t.types.len, .u0 = t.values.start, .u1 = t.values.len },
+        .union_type => |id| .{ .tag = 11, .w0 = id },
+        .opaque_type => |id| .{ .tag = 12, .w0 = id },
+        .enum_type => |id| .{ .tag = 13, .w0 = id },
+        .func_type => |f| .{
+            .tag = 14,
+            .sub = (@as(u8, @intFromBool(f.is_var_args)) << 0) |
+                (@as(u8, @intFromBool(f.is_noinline)) << 1) |
+                (@as(u8, @intFromBool(f.is_unsafe)) << 2),
+            .w0 = @backingInt(f.return_type),
+            .w1 = @backingInt(f.cc),
+            .u0 = (@as(u64, f.param_types.start) << 32) | f.param_types.len,
+            .u1 = (@as(u64, f.comptime_bits) << 32) | f.noalias_bits,
+            .u2 = f.return_region_deps,
+        },
+        .error_set_type => |s| .{ .tag = 15, .w0 = s.start, .w1 = s.len },
+        .inferred_error_set_type => |id| .{ .tag = 16, .w0 = id },
+        .undef => |ty| .{ .tag = 17, .w0 = @backingInt(ty) },
+        .simple_value => |sv| .{ .tag = 18, .w0 = @backingInt(sv) },
+        .@"extern" => |e| .{
+            .tag = 19,
+            .sub = (@as(u8, @intFromBool(e.is_const)) << 0) | (@as(u8, @intFromBool(e.is_threadlocal)) << 1),
+            .w0 = @backingInt(e.name),
+            .w1 = @backingInt(e.ty),
+            .u0 = @backingInt(e.lib_name),
+            .u1 = @backingInt(e.alignment),
+        },
+        .func => |f| .{
+            .tag = 20,
+            .sub = @intFromBool(f.inferred_error_set),
+            .w0 = @backingInt(f.ty),
+            .w1 = @backingInt(f.owner_nav),
+            .u0 = (@as(u64, @backingInt(f.gir_body_inst)) << 32) | @backingInt(f.generic_owner),
+            .u1 = (@as(u64, f.comptime_args.start) << 32) | f.comptime_args.len,
+            .u2 = @backingInt(f.resolved_error_set),
+        },
+        .int => |iv| switch (iv.storage) {
+            .u64 => |x| .{ .tag = 21, .sub = 0, .w0 = @backingInt(iv.ty), .u0 = x },
+            .i64 => |x| .{ .tag = 21, .sub = 1, .w0 = @backingInt(iv.ty), .u0 = @bitCast(x) },
+            .big_int => |b| .{ .tag = 21, .sub = if (b.positive) 2 else 3, .w0 = @backingInt(iv.ty), .u0 = b.limbs_start, .u1 = b.limbs_len },
+        },
+        .err => |ev| .{ .tag = 22, .w0 = @backingInt(ev.ty), .w1 = @backingInt(ev.name) },
+        .error_union => |eu| switch (eu.val) {
+            .err_name => |n| .{ .tag = 23, .sub = 0, .w0 = @backingInt(eu.ty), .w1 = @backingInt(n) },
+            .payload => |p| .{ .tag = 23, .sub = 1, .w0 = @backingInt(eu.ty), .w1 = @backingInt(p) },
+        },
+        .enum_literal => |s| .{ .tag = 24, .w0 = @backingInt(s) },
+        .enum_tag => |et| .{ .tag = 25, .w0 = @backingInt(et.ty), .w1 = @backingInt(et.int) },
+        .float => |fv| switch (fv.storage) {
+            .f16 => |x| .{ .tag = 26, .sub = 0, .w0 = @backingInt(fv.ty), .u0 = @as(u16, @bitCast(x)) },
+            .f32 => |x| .{ .tag = 26, .sub = 1, .w0 = @backingInt(fv.ty), .u0 = @as(u32, @bitCast(x)) },
+            .f64 => |x| .{ .tag = 26, .sub = 2, .w0 = @backingInt(fv.ty), .u0 = @as(u64, @bitCast(x)) },
+            .f80 => |x| blk: {
+                const bits: u80 = @bitCast(x);
+                break :blk .{ .tag = 26, .sub = 3, .w0 = @backingInt(fv.ty), .u0 = @truncate(bits), .u1 = @intCast(bits >> 64) };
+            },
+            .f128 => |x| blk: {
+                const bits: u128 = @bitCast(x);
+                break :blk .{ .tag = 26, .sub = 4, .w0 = @backingInt(fv.ty), .u0 = @truncate(bits), .u1 = @truncate(bits >> 64) };
+            },
+        },
+        .ptr => |pv| switch (pv.base_addr) {
+            .nav => |n| .{ .tag = 27, .sub = 0, .w0 = @backingInt(pv.ty), .w1 = @backingInt(n), .u0 = pv.byte_offset },
+            .comptime_alloc => |a| .{ .tag = 27, .sub = 1, .w0 = @backingInt(pv.ty), .w1 = a, .u0 = pv.byte_offset },
+            .uav => |u| .{ .tag = 27, .sub = 2, .w0 = @backingInt(pv.ty), .u0 = pv.byte_offset, .u1 = @backingInt(u.val), .u2 = @backingInt(u.orig_ty) },
+            .int => .{ .tag = 27, .sub = 3, .w0 = @backingInt(pv.ty), .u0 = pv.byte_offset },
+            .eu_payload => |p| .{ .tag = 27, .sub = 4, .w0 = @backingInt(pv.ty), .w1 = @backingInt(p), .u0 = pv.byte_offset },
+            .opt_payload => |p| .{ .tag = 27, .sub = 5, .w0 = @backingInt(pv.ty), .w1 = @backingInt(p), .u0 = pv.byte_offset },
+            .field => |bi| .{ .tag = 27, .sub = 6, .w0 = @backingInt(pv.ty), .w1 = @backingInt(bi.base), .u0 = pv.byte_offset, .u1 = bi.index },
+            .arr_elem => |bi| .{ .tag = 27, .sub = 7, .w0 = @backingInt(pv.ty), .w1 = @backingInt(bi.base), .u0 = pv.byte_offset, .u1 = bi.index },
+        },
+        .slice => |sv| .{ .tag = 28, .w0 = @backingInt(sv.ty), .w1 = @backingInt(sv.ptr), .u0 = @backingInt(sv.len) },
+        .opt => |ov| .{ .tag = 29, .w0 = @backingInt(ov.ty), .w1 = @backingInt(ov.val) },
+        .gig_val => |gv| .{ .tag = 30, .w0 = @backingInt(gv.ty), .w1 = @backingInt(gv.val) },
+        .aggregate => |ag| switch (ag.storage) {
+            .bytes => |bs| .{ .tag = 31, .sub = 0, .w0 = @backingInt(ag.ty), .u0 = bs.start, .u1 = bs.len },
+            .elems => |es| .{ .tag = 31, .sub = 1, .w0 = @backingInt(ag.ty), .u0 = es.start, .u1 = es.len },
+            .repeated_elem => |re| .{ .tag = 31, .sub = 2, .w0 = @backingInt(ag.ty), .w1 = @backingInt(re) },
+        },
+        .un => |uv| .{ .tag = 32, .w0 = @backingInt(uv.ty), .w1 = @backingInt(uv.tag), .u0 = @backingInt(uv.val) },
+    };
+}
+
+fn unpackKey(pk: PackedKey) Key {
+    return switch (pk.tag) {
+        0 => .{ .int_type = .{ .signedness = @fromBackingInt(@intCast(pk.sub)), .bits = @intCast(pk.w0) } },
+        1 => .{ .ptr_type = .{
+            .child = @fromBackingInt(pk.w0),
+            .sentinel = @fromBackingInt(pk.w1),
+            .flags = @bitCast(@as(u32, @truncate(pk.u0))),
+            .packed_offset = @bitCast(@as(u32, @truncate(pk.u1))),
+            .gig_flags = @bitCast(@as(u32, @truncate(pk.u2))),
+        } },
+        2 => .{ .array_type = .{ .len = pk.u0, .child = @fromBackingInt(pk.w0), .sentinel = @fromBackingInt(pk.w1) } },
+        3 => .{ .vector_type = .{ .len = pk.w0, .child = @fromBackingInt(pk.w1) } },
+        4 => .{ .opt_type = @fromBackingInt(pk.w0) },
+        5 => .{ .gig_qual_type = .{ .kind = @fromBackingInt(pk.w0), .child = @fromBackingInt(pk.w1) } },
+        6 => .{ .anyframe_type = @fromBackingInt(pk.w0) },
+        7 => .{ .error_union_type = .{ .error_set_type = @fromBackingInt(pk.w0), .payload_type = @fromBackingInt(pk.w1) } },
+        8 => .{ .simple_type = @fromBackingInt(pk.w0) },
+        9 => .{ .struct_type = pk.w0 },
+        10 => .{ .tuple_type = .{
+            .types = .{ .start = pk.w0, .len = pk.w1 },
+            .values = .{ .start = @truncate(pk.u0), .len = @truncate(pk.u1) },
+        } },
+        11 => .{ .union_type = pk.w0 },
+        12 => .{ .opaque_type = pk.w0 },
+        13 => .{ .enum_type = pk.w0 },
+        14 => .{ .func_type = .{
+            .param_types = .{ .start = @truncate(pk.u0 >> 32), .len = @truncate(pk.u0) },
+            .return_type = @fromBackingInt(pk.w0),
+            .comptime_bits = @truncate(pk.u1 >> 32),
+            .noalias_bits = @truncate(pk.u1),
+            .cc = @fromBackingInt(@intCast(pk.w1)),
+            .is_var_args = (pk.sub & 1) != 0,
+            .is_noinline = (pk.sub & 2) != 0,
+            .is_unsafe = (pk.sub & 4) != 0,
+            .return_region_deps = @truncate(pk.u2),
+        } },
+        15 => .{ .error_set_type = .{ .start = pk.w0, .len = pk.w1 } },
+        16 => .{ .inferred_error_set_type = pk.w0 },
+        17 => .{ .undef = @fromBackingInt(pk.w0) },
+        18 => .{ .simple_value = @fromBackingInt(pk.w0) },
+        19 => .{ .@"extern" = .{
+            .name = @fromBackingInt(pk.w0),
+            .ty = @fromBackingInt(pk.w1),
+            .lib_name = @fromBackingInt(@as(u32, @truncate(pk.u0))),
+            .is_const = (pk.sub & 1) != 0,
+            .is_threadlocal = (pk.sub & 2) != 0,
+            .alignment = @fromBackingInt(@intCast(pk.u1)),
+        } },
+        20 => .{ .func = .{
+            .ty = @fromBackingInt(pk.w0),
+            .owner_nav = @fromBackingInt(pk.w1),
+            .gir_body_inst = @fromBackingInt(@as(u32, @truncate(pk.u0 >> 32))),
+            .generic_owner = @fromBackingInt(@as(u32, @truncate(pk.u0))),
+            .comptime_args = .{ .start = @truncate(pk.u1 >> 32), .len = @truncate(pk.u1) },
+            .inferred_error_set = pk.sub != 0,
+            .resolved_error_set = @fromBackingInt(@as(u32, @truncate(pk.u2))),
+        } },
+        21 => .{ .int = .{
+            .ty = @fromBackingInt(pk.w0),
+            .storage = switch (pk.sub) {
+                0 => .{ .u64 = pk.u0 },
+                1 => .{ .i64 = @bitCast(pk.u0) },
+                2 => .{ .big_int = .{ .positive = true, .limbs_start = @truncate(pk.u0), .limbs_len = @truncate(pk.u1) } },
+                3 => .{ .big_int = .{ .positive = false, .limbs_start = @truncate(pk.u0), .limbs_len = @truncate(pk.u1) } },
+                else => unreachable,
+            },
+        } },
+        22 => .{ .err = .{ .ty = @fromBackingInt(pk.w0), .name = @fromBackingInt(pk.w1) } },
+        23 => .{ .error_union = .{
+            .ty = @fromBackingInt(pk.w0),
+            .val = if (pk.sub == 0) .{ .err_name = @fromBackingInt(pk.w1) } else .{ .payload = @fromBackingInt(pk.w1) },
+        } },
+        24 => .{ .enum_literal = @fromBackingInt(pk.w0) },
+        25 => .{ .enum_tag = .{ .ty = @fromBackingInt(pk.w0), .int = @fromBackingInt(pk.w1) } },
+        26 => .{ .float = .{
+            .ty = @fromBackingInt(pk.w0),
+            .storage = switch (pk.sub) {
+                0 => .{ .f16 = @bitCast(@as(u16, @truncate(pk.u0))) },
+                1 => .{ .f32 = @bitCast(@as(u32, @truncate(pk.u0))) },
+                2 => .{ .f64 = @bitCast(pk.u0) },
+                3 => .{ .f80 = @bitCast(@as(u80, pk.u0) | (@as(u80, @as(u16, @truncate(pk.u1))) << 64)) },
+                4 => .{ .f128 = @bitCast(@as(u128, pk.u0) | (@as(u128, pk.u1) << 64)) },
+                else => unreachable,
+            },
+        } },
+        27 => .{ .ptr = .{
+            .ty = @fromBackingInt(pk.w0),
+            .byte_offset = pk.u0,
+            .base_addr = switch (pk.sub) {
+                0 => .{ .nav = @fromBackingInt(pk.w1) },
+                1 => .{ .comptime_alloc = pk.w1 },
+                2 => .{ .uav = .{ .val = @fromBackingInt(@as(u32, @truncate(pk.u1))), .orig_ty = @fromBackingInt(@as(u32, @truncate(pk.u2))) } },
+                3 => .{ .int = {} },
+                4 => .{ .eu_payload = @fromBackingInt(pk.w1) },
+                5 => .{ .opt_payload = @fromBackingInt(pk.w1) },
+                6 => .{ .field = .{ .base = @fromBackingInt(pk.w1), .index = pk.u1 } },
+                7 => .{ .arr_elem = .{ .base = @fromBackingInt(pk.w1), .index = pk.u1 } },
+                else => unreachable,
+            },
+        } },
+        28 => .{ .slice = .{ .ty = @fromBackingInt(pk.w0), .ptr = @fromBackingInt(pk.w1), .len = @fromBackingInt(@as(u32, @truncate(pk.u0))) } },
+        29 => .{ .opt = .{ .ty = @fromBackingInt(pk.w0), .val = @fromBackingInt(pk.w1) } },
+        30 => .{ .gig_val = .{ .ty = @fromBackingInt(pk.w0), .val = @fromBackingInt(pk.w1) } },
+        31 => .{ .aggregate = .{
+            .ty = @fromBackingInt(pk.w0),
+            .storage = switch (pk.sub) {
+                0 => .{ .bytes = .{ .start = @truncate(pk.u0), .len = @truncate(pk.u1) } },
+                1 => .{ .elems = .{ .start = @truncate(pk.u0), .len = @truncate(pk.u1) } },
+                2 => .{ .repeated_elem = @fromBackingInt(pk.w1) },
+                else => unreachable,
+            },
+        } },
+        32 => .{ .un = .{ .ty = @fromBackingInt(pk.w0), .tag = @fromBackingInt(pk.w1), .val = @fromBackingInt(@as(u32, @truncate(pk.u0))) } },
+        else => unreachable,
+    };
+}
+
+pub fn indexToKey(ip: &InternPool, index: Index) Key {
+    assert(index != .none);
+    return unpackKey(ip.items.items()[@backingInt(index)]);
+}
+
+pub fn typeOf(ip: &InternPool, index: Index) Index {
+    assert(index != .none);
+    return ip.types.items()[@backingInt(index)];
+}
+
+pub fn gigQualOf(ip: &InternPool, index: Index) Key.GigQualOrNone {
+    if (index == .none) return .none;
+    return switch (ip.indexToKey(index)) {
+        .gig_qual_type => |q| switch (q.kind) {
+            .@"unique" => .@"unique",
+            .@"frozen" => .@"frozen",
+        },
+        else => .none,
+    };
+}
+
+pub fn unwrapGigQual(ip: &InternPool, index: Index) Index {
+    var cur = index;
+    while (cur != .none) {
+        switch (ip.indexToKey(cur)) {
+            .gig_qual_type => |q| cur = q.child,
+            else => return cur,
+        }
+    }
+    return .none;
+}
+
+pub fn getString(ip: &InternPool, s: NullTerminatedString) []u8 {
+    return ip.strings.getString(@backingInt(s));
+}
+
+pub fn getOrPutString(ip_in: unique InternPool, bytes: []u8) region(ip_in) Allocator.Error!(unique InternPool, NullTerminatedString) {
+    var strings = move ip_in.strings;
+    strings, const off = try strings.put(bytes);
+    return .{
+        .{
+            .gpa = ip_in.gpa,
+            .strings = move strings,
+            .items = move ip_in.items,
+            .types = move ip_in.types,
+            .key_table = move ip_in.key_table,
+            .extra = move ip_in.extra,
+            .limbs = move ip_in.limbs,
+            .structs = move ip_in.structs,
+            .unions = move ip_in.unions,
+            .enums = move ip_in.enums,
+            .opaques = move ip_in.opaques,
+            .navs = move ip_in.navs,
+            .tracked_insts = move ip_in.tracked_insts,
+            .error_names = move ip_in.error_names,
+        },
+        @fromBackingInt(off),
+    };
+}
+
+pub fn putRawBytes(ip_in: unique InternPool, bytes: []u8) region(ip_in) Allocator.Error!(unique InternPool, Slice) {
+    if (bytes.len == 0) return .{ move ip_in, .empty };
+    var strings = move ip_in.strings;
+    const len_u32: u32 = @intCast(bytes.len);
+    strings, const off = if (mem.findScalar(u8, bytes, 0) == null)
+        try strings.put(bytes)
+    else
+        try strings.appendRawZ(bytes);
+    return .{
+        .{
+            .gpa = ip_in.gpa,
+            .strings = move strings,
+            .items = move ip_in.items,
+            .types = move ip_in.types,
+            .key_table = move ip_in.key_table,
+            .extra = move ip_in.extra,
+            .limbs = move ip_in.limbs,
+            .structs = move ip_in.structs,
+            .unions = move ip_in.unions,
+            .enums = move ip_in.enums,
+            .opaques = move ip_in.opaques,
+            .navs = move ip_in.navs,
+            .tracked_insts = move ip_in.tracked_insts,
+            .error_names = move ip_in.error_names,
+        },
+        .{ .start = off, .len = len_u32 },
+    };
+}
+
+pub fn rawBytesSlice(ip: &InternPool, s: Slice) []u8 {
+    if (s.len == 0) return &.{};
+    return ip.strings.bytesSlice()[s.start..][0..s.len];
+}
+
+pub fn addExtraSlice(ip_in: unique InternPool, words: []u32) region(ip_in) Allocator.Error!(unique InternPool, Slice) {
+    if (words.len == 0) return .{ move ip_in, .empty };
+    const start: u32 = @intCast(ip_in.extra.len);
+    const len_u32: u32 = @intCast(words.len);
+    const ex = try ip_in.extra.appendSlice(words);
+    return .{
+        .{
+            .gpa = ip_in.gpa,
+            .strings = move ip_in.strings,
+            .items = move ip_in.items,
+            .types = move ip_in.types,
+            .key_table = move ip_in.key_table,
+            .extra = move ex,
+            .limbs = move ip_in.limbs,
+            .structs = move ip_in.structs,
+            .unions = move ip_in.unions,
+            .enums = move ip_in.enums,
+            .opaques = move ip_in.opaques,
+            .navs = move ip_in.navs,
+            .tracked_insts = move ip_in.tracked_insts,
+            .error_names = move ip_in.error_names,
+        },
+        .{ .start = start, .len = len_u32 },
+    };
+}
+
+pub fn addIndexSlice(ip_in: unique InternPool, indices: []Index) region(ip_in) Allocator.Error!(unique InternPool, Slice) {
+    if (indices.len == 0) return .{ move ip_in, .empty };
+    const start: u32 = @intCast(ip_in.extra.len);
+    const len_u32: u32 = @intCast(indices.len);
+    var ex = try ip_in.extra.ensureUnusedCapacity(indices.len);
+    for (indices) |idx| {
+        ex = ex.appendAssumeCapacity(@backingInt(idx));
+    }
+    return .{
+        .{
+            .gpa = ip_in.gpa,
+            .strings = move ip_in.strings,
+            .items = move ip_in.items,
+            .types = move ip_in.types,
+            .key_table = move ip_in.key_table,
+            .extra = move ex,
+            .limbs = move ip_in.limbs,
+            .structs = move ip_in.structs,
+            .unions = move ip_in.unions,
+            .enums = move ip_in.enums,
+            .opaques = move ip_in.opaques,
+            .navs = move ip_in.navs,
+            .tracked_insts = move ip_in.tracked_insts,
+            .error_names = move ip_in.error_names,
+        },
+        .{ .start = start, .len = len_u32 },
+    };
+}
+
+pub fn extraSlice(ip: &InternPool, s: Slice) []u32 {
+    if (s.len == 0) return &.{};
+    return ip.extra.items()[s.start..][0..s.len];
+}
+
+pub fn indexAt(ip: &InternPool, s: Slice, i: usize) Index {
+    assert(i < s.len);
+    return @fromBackingInt(ip.extra.items()[s.start + i]);
+}
+
+pub fn addBigLimbs(ip_in: unique InternPool, c: big_int.Const) region(ip_in) Allocator.Error!(unique InternPool, Key.Int.BigLimbs) {
+    const n = c.normalized();
+    const start: u32 = @intCast(ip_in.limbs.len);
+    const len_u32: u32 = @intCast(n.limbs.len);
+    const positive = n.positive;
+    const limbs = try ip_in.limbs.appendSlice(n.limbs);
+    return .{
+        .{
+            .gpa = ip_in.gpa,
+            .strings = move ip_in.strings,
+            .items = move ip_in.items,
+            .types = move ip_in.types,
+            .key_table = move ip_in.key_table,
+            .extra = move ip_in.extra,
+            .limbs = move limbs,
+            .structs = move ip_in.structs,
+            .unions = move ip_in.unions,
+            .enums = move ip_in.enums,
+            .opaques = move ip_in.opaques,
+            .navs = move ip_in.navs,
+            .tracked_insts = move ip_in.tracked_insts,
+            .error_names = move ip_in.error_names,
+        },
+        .{ .positive = positive, .limbs_start = start, .limbs_len = len_u32 },
+    };
+}
+
+pub fn getBigInt(ip: &InternPool, b: Key.Int.BigLimbs) big_int.Const {
+    return .{
+        .limbs = ip.limbs.items()[b.limbs_start..][0..b.limbs_len],
+        .positive = b.positive,
+    };
+}
+
+pub fn getOrPutErrorCode(ip_in: unique InternPool, name: NullTerminatedString) Allocator.Error!(unique InternPool, u32) {
+    for (ip_in.error_names.items()[1..], 1..) |existing, code| {
+        if (existing == name) return .{ move ip_in, @intCast(code) };
+    }
+    const new_code: u32 = @intCast(ip_in.error_names.len);
+    const err_names = try ip_in.error_names.append(name);
+    return .{
+        .{
+            .gpa = ip_in.gpa,
+            .strings = move ip_in.strings,
+            .items = move ip_in.items,
+            .types = move ip_in.types,
+            .key_table = move ip_in.key_table,
+            .extra = move ip_in.extra,
+            .limbs = move ip_in.limbs,
+            .structs = move ip_in.structs,
+            .unions = move ip_in.unions,
+            .enums = move ip_in.enums,
+            .opaques = move ip_in.opaques,
+            .navs = move ip_in.navs,
+            .tracked_insts = move ip_in.tracked_insts,
+            .error_names = move err_names,
+        },
+        new_code,
+    };
+}
+
+pub fn findErrorCode(ip: &InternPool, name: NullTerminatedString) ?u32 {
+    for (ip.error_names.items()[1..], 1..) |existing, code| {
+        if (existing == name) return @intCast(code);
+    }
+    return null;
+}
+
+pub fn errorNameFromCode(ip: &InternPool, code: u32) NullTerminatedString {
+    return ip.error_names.items()[code];
+}
+
+pub fn createNav(ip_in: unique InternPool, nav: Nav) Allocator.Error!(unique InternPool, Nav.Index) {
+    const idx: Nav.Index = @fromBackingInt(@intCast(ip_in.navs.len));
+    const navs = try ip_in.navs.append(nav);
+    return .{
+        .{
+            .gpa = ip_in.gpa,
+            .strings = move ip_in.strings,
+            .items = move ip_in.items,
+            .types = move ip_in.types,
+            .key_table = move ip_in.key_table,
+            .extra = move ip_in.extra,
+            .limbs = move ip_in.limbs,
+            .structs = move ip_in.structs,
+            .unions = move ip_in.unions,
+            .enums = move ip_in.enums,
+            .opaques = move ip_in.opaques,
+            .navs = move navs,
+            .tracked_insts = move ip_in.tracked_insts,
+            .error_names = move ip_in.error_names,
+        },
+        idx,
+    };
+}
+
+pub fn getNav(ip: &InternPool, idx: Nav.Index) Nav {
+    return ip.navs.items()[@backingInt(idx)];
+}
+
+pub fn setNav(ip_in: unique InternPool, idx: Nav.Index, nav: Nav) unique InternPool {
+    const navs = ip_in.navs.set(@backingInt(idx), nav);
+    return .{
+        .gpa = ip_in.gpa,
+        .strings = move ip_in.strings,
+        .items = move ip_in.items,
+        .types = move ip_in.types,
+        .key_table = move ip_in.key_table,
+        .extra = move ip_in.extra,
+        .limbs = move ip_in.limbs,
+        .structs = move ip_in.structs,
+        .unions = move ip_in.unions,
+        .enums = move ip_in.enums,
+        .opaques = move ip_in.opaques,
+        .navs = move navs,
+        .tracked_insts = move ip_in.tracked_insts,
+        .error_names = move ip_in.error_names,
+    };
+}
+
+pub fn navCount(ip: &InternPool) usize {
+    return ip.navs.len;
+}
+
+pub fn trackInst(ip_in: unique InternPool, ti: TrackedInst) Allocator.Error!(unique InternPool, TrackedInst.Index) {
+    for (ip_in.tracked_insts.items(), 0..) |existing, i| {
+        if (existing.file == ti.file and existing.inst == ti.inst) {
+            return .{ move ip_in, @fromBackingInt(@intCast(i)) };
+        }
+    }
+    const idx: TrackedInst.Index = @fromBackingInt(@intCast(ip_in.tracked_insts.len));
+    const tis = try ip_in.tracked_insts.append(ti);
+    return .{
+        .{
+            .gpa = ip_in.gpa,
+            .strings = move ip_in.strings,
+            .items = move ip_in.items,
+            .types = move ip_in.types,
+            .key_table = move ip_in.key_table,
+            .extra = move ip_in.extra,
+            .limbs = move ip_in.limbs,
+            .structs = move ip_in.structs,
+            .unions = move ip_in.unions,
+            .enums = move ip_in.enums,
+            .opaques = move ip_in.opaques,
+            .navs = move ip_in.navs,
+            .tracked_insts = move tis,
+            .error_names = move ip_in.error_names,
+        },
+        idx,
+    };
+}
+
+pub fn getTrackedInst(ip: &InternPool, idx: TrackedInst.Index) TrackedInst {
+    return ip.tracked_insts.items()[@backingInt(idx)];
+}
+
+pub fn createStructType(ip_in: unique InternPool, st: StructType) Allocator.Error!(unique InternPool, Index, u32) {
+    const id: u32 = @intCast(ip_in.structs.len);
+    const structs = try ip_in.structs.append(st);
+    var ip: unique InternPool = .{
+        .gpa = ip_in.gpa,
+        .strings = move ip_in.strings,
+        .items = move ip_in.items,
+        .types = move ip_in.types,
+        .key_table = move ip_in.key_table,
+        .extra = move ip_in.extra,
+        .limbs = move ip_in.limbs,
+        .structs = move structs,
+        .unions = move ip_in.unions,
+        .enums = move ip_in.enums,
+        .opaques = move ip_in.opaques,
+        .navs = move ip_in.navs,
+        .tracked_insts = move ip_in.tracked_insts,
+        .error_names = move ip_in.error_names,
+    };
+    ip, const ty_idx = try ip.get(.{ .struct_type = id });
+    return .{ move ip, ty_idx, id };
+}
+
+pub fn loadStructType(ip: &InternPool, ty_idx: Index) &StructType {
+    const id = ip.indexToKey(ip.unwrapGigQual(ty_idx)).struct_type;
+    return &ip.structs.items()[id];
+}
+
+pub fn updateStructType(ip_in: unique InternPool, id: u32, st: StructType) unique InternPool {
+    const structs = ip_in.structs.set(id, st);
+    return .{
+        .gpa = ip_in.gpa,
+        .strings = move ip_in.strings,
+        .items = move ip_in.items,
+        .types = move ip_in.types,
+        .key_table = move ip_in.key_table,
+        .extra = move ip_in.extra,
+        .limbs = move ip_in.limbs,
+        .structs = move structs,
+        .unions = move ip_in.unions,
+        .enums = move ip_in.enums,
+        .opaques = move ip_in.opaques,
+        .navs = move ip_in.navs,
+        .tracked_insts = move ip_in.tracked_insts,
+        .error_names = move ip_in.error_names,
+    };
+}
+
+pub fn createUnionType(ip_in: unique InternPool, ut: UnionType) Allocator.Error!(unique InternPool, Index, u32) {
+    const id: u32 = @intCast(ip_in.unions.len);
+    const unions = try ip_in.unions.append(ut);
+    var ip: unique InternPool = .{
+        .gpa = ip_in.gpa,
+        .strings = move ip_in.strings,
+        .items = move ip_in.items,
+        .types = move ip_in.types,
+        .key_table = move ip_in.key_table,
+        .extra = move ip_in.extra,
+        .limbs = move ip_in.limbs,
+        .structs = move ip_in.structs,
+        .unions = move unions,
+        .enums = move ip_in.enums,
+        .opaques = move ip_in.opaques,
+        .navs = move ip_in.navs,
+        .tracked_insts = move ip_in.tracked_insts,
+        .error_names = move ip_in.error_names,
+    };
+    ip, const ty_idx = try ip.get(.{ .union_type = id });
+    return .{ move ip, ty_idx, id };
+}
+
+pub fn loadUnionType(ip: &InternPool, ty_idx: Index) &UnionType {
+    const id = ip.indexToKey(ip.unwrapGigQual(ty_idx)).union_type;
+    return &ip.unions.items()[id];
+}
+
+pub fn updateUnionType(ip_in: unique InternPool, id: u32, ut: UnionType) unique InternPool {
+    const unions = ip_in.unions.set(id, ut);
+    return .{
+        .gpa = ip_in.gpa,
+        .strings = move ip_in.strings,
+        .items = move ip_in.items,
+        .types = move ip_in.types,
+        .key_table = move ip_in.key_table,
+        .extra = move ip_in.extra,
+        .limbs = move ip_in.limbs,
+        .structs = move ip_in.structs,
+        .unions = move unions,
+        .enums = move ip_in.enums,
+        .opaques = move ip_in.opaques,
+        .navs = move ip_in.navs,
+        .tracked_insts = move ip_in.tracked_insts,
+        .error_names = move ip_in.error_names,
+    };
+}
+
+pub fn createEnumType(ip_in: unique InternPool, et: EnumType) Allocator.Error!(unique InternPool, Index, u32) {
+    const id: u32 = @intCast(ip_in.enums.len);
+    const enums = try ip_in.enums.append(et);
+    var ip: unique InternPool = .{
+        .gpa = ip_in.gpa,
+        .strings = move ip_in.strings,
+        .items = move ip_in.items,
+        .types = move ip_in.types,
+        .key_table = move ip_in.key_table,
+        .extra = move ip_in.extra,
+        .limbs = move ip_in.limbs,
+        .structs = move ip_in.structs,
+        .unions = move ip_in.unions,
+        .enums = move enums,
+        .opaques = move ip_in.opaques,
+        .navs = move ip_in.navs,
+        .tracked_insts = move ip_in.tracked_insts,
+        .error_names = move ip_in.error_names,
+    };
+    ip, const ty_idx = try ip.get(.{ .enum_type = id });
+    return .{ move ip, ty_idx, id };
+}
+
+pub fn loadEnumType(ip: &InternPool, ty_idx: Index) &EnumType {
+    const id = ip.indexToKey(ip.unwrapGigQual(ty_idx)).enum_type;
+    return &ip.enums.items()[id];
+}
+
+pub fn updateEnumType(ip_in: unique InternPool, id: u32, et: EnumType) unique InternPool {
+    const enums = ip_in.enums.set(id, et);
+    return .{
+        .gpa = ip_in.gpa,
+        .strings = move ip_in.strings,
+        .items = move ip_in.items,
+        .types = move ip_in.types,
+        .key_table = move ip_in.key_table,
+        .extra = move ip_in.extra,
+        .limbs = move ip_in.limbs,
+        .structs = move ip_in.structs,
+        .unions = move ip_in.unions,
+        .enums = move enums,
+        .opaques = move ip_in.opaques,
+        .navs = move ip_in.navs,
+        .tracked_insts = move ip_in.tracked_insts,
+        .error_names = move ip_in.error_names,
+    };
+}
+
+pub fn createOpaqueType(ip_in: unique InternPool, ot: OpaqueType) Allocator.Error!(unique InternPool, Index, u32) {
+    const id: u32 = @intCast(ip_in.opaques.len);
+    const opaques = try ip_in.opaques.append(ot);
+    var ip: unique InternPool = .{
+        .gpa = ip_in.gpa,
+        .strings = move ip_in.strings,
+        .items = move ip_in.items,
+        .types = move ip_in.types,
+        .key_table = move ip_in.key_table,
+        .extra = move ip_in.extra,
+        .limbs = move ip_in.limbs,
+        .structs = move ip_in.structs,
+        .unions = move ip_in.unions,
+        .enums = move ip_in.enums,
+        .opaques = move opaques,
+        .navs = move ip_in.navs,
+        .tracked_insts = move ip_in.tracked_insts,
+        .error_names = move ip_in.error_names,
+    };
+    ip, const ty_idx = try ip.get(.{ .opaque_type = id });
+    return .{ move ip, ty_idx, id };
+}
+
+pub fn loadOpaqueType(ip: &InternPool, ty_idx: Index) &OpaqueType {
+    const id = ip.indexToKey(ip.unwrapGigQual(ty_idx)).opaque_type;
+    return &ip.opaques.items()[id];
+}
+
+/// Canonical interning lookup-or-insert for `key`.
+pub fn get(ip_in: unique InternPool, key: Key) Allocator.Error!(unique InternPool, Index) {
+    if (ip_in.findExisting(key)) |found| {
+        return .{ move ip_in, found };
+    }
+    const ty = computeKeyType(&ip_in, key);
+    const idx: Index = @fromBackingInt(@intCast(ip_in.items.len));
+    const ip = try insertRawItem(move ip_in, key, ty);
+    return .{ move ip, idx };
+}
+
+fn computeKeyType(ip: &InternPool, key: Key) Index {
+    _ = ip;
+    return switch (key) {
+        .int_type,
+        .ptr_type,
+        .array_type,
+        .vector_type,
+        .opt_type,
+        .gig_qual_type,
+        .anyframe_type,
+        .error_union_type,
+        .simple_type,
+        .struct_type,
+        .tuple_type,
+        .union_type,
+        .opaque_type,
+        .enum_type,
+        .func_type,
+        .error_set_type,
+        .inferred_error_set_type,
+        => .type_type,
+
+        .undef => |ty| ty,
+        .simple_value => |sv| switch (sv) {
+            .undefined_value => .undefined_type,
+            .void_value => .void_type,
+            .unreachable_value => .noreturn_type,
+            .null_value => .null_type,
+            .bool_true, .bool_false => .bool_type,
+            .generic_poison => .generic_poison_type,
+        },
+        .@"extern" => |e| e.ty,
+        .func => |f| f.ty,
+        .int => |v| v.ty,
+        .err => |v| v.ty,
+        .error_union => |v| v.ty,
+        .enum_literal => .enum_literal_type,
+        .enum_tag => |v| v.ty,
+        .float => |v| v.ty,
+        .ptr => |v| v.ty,
+        .slice => |v| v.ty,
+        .opt => |v| v.ty,
+        .gig_val => |v| v.ty,
+        .aggregate => |v| v.ty,
+        .un => |v| v.ty,
+    };
+}
+
+fn findExisting(ip: &InternPool, key: Key) ?Index {
+    const tab = ip.key_table.items();
+    if (tab.len == 0) return null;
+    const h = hashKey(ip, key);
+    const mask = tab.len - 1;
+    var slot: usize = @as(usize, @truncate(h)) & mask;
+    while (true) : (slot = (slot + 1) & mask) {
+        const entry = tab[slot];
+        if (entry == 0) return null;
+        const idx: Index = @fromBackingInt(entry - 1);
+        if (eqlKey(ip, ip.indexToKey(idx), key)) return idx;
+    }
+}
+
+fn insertRawItem(ip_in: unique InternPool, key: Key, ty: Index) Allocator.Error!unique InternPool {
+    var ip = move ip_in;
+    if ((ip.items.len + 1) * 2 > ip.key_table.len) {
+        ip = try growKeyTable(move ip);
+    }
+    const new_idx: u32 = @intCast(ip.items.len);
+    const items = try ip.items.append(packKey(key));
+    const types = try ip.types.append(ty);
+    const ip2: unique InternPool = .{
+        .gpa = ip.gpa,
+        .strings = move ip.strings,
+        .items = move items,
+        .types = move types,
+        .key_table = move ip.key_table,
+        .extra = move ip.extra,
+        .limbs = move ip.limbs,
+        .structs = move ip.structs,
+        .unions = move ip.unions,
+        .enums = move ip.enums,
+        .opaques = move ip.opaques,
+        .navs = move ip.navs,
+        .tracked_insts = move ip.tracked_insts,
+        .error_names = move ip.error_names,
+    };
+    const h = hashKey(&ip2, key);
+    const mask = ip2.key_table.len - 1;
+    var slot: usize = @as(usize, @truncate(h)) & mask;
+    while (ip2.key_table.items()[slot] != 0) : (slot = (slot + 1) & mask) {}
+    const tab = ip2.key_table.set(slot, new_idx + 1);
+    return .{
+        .gpa = ip2.gpa,
+        .strings = move ip2.strings,
+        .items = move ip2.items,
+        .types = move ip2.types,
+        .key_table = move tab,
+        .extra = move ip2.extra,
+        .limbs = move ip2.limbs,
+        .structs = move ip2.structs,
+        .unions = move ip2.unions,
+        .enums = move ip2.enums,
+        .opaques = move ip2.opaques,
+        .navs = move ip2.navs,
+        .tracked_insts = move ip2.tracked_insts,
+        .error_names = move ip2.error_names,
+    };
+}
+
+fn growKeyTable(ip_in: unique InternPool) Allocator.Error!unique InternPool {
+    const gpa = ip_in.gpa;
+    const old_cap = ip_in.key_table.len;
+    const new_cap: usize = if (old_cap == 0) 256 else old_cap * 2;
+
+    var new_tab = ArrayList(u32).init(gpa);
+    new_tab = try new_tab.appendNTimes(0, new_cap);
+
+    const old_tab = move ip_in.key_table;
+    old_tab.deinit();
+
+    var ip: unique InternPool = .{
+        .gpa = gpa,
+        .strings = move ip_in.strings,
+        .items = move ip_in.items,
+        .types = move ip_in.types,
+        .key_table = move new_tab,
+        .extra = move ip_in.extra,
+        .limbs = move ip_in.limbs,
+        .structs = move ip_in.structs,
+        .unions = move ip_in.unions,
+        .enums = move ip_in.enums,
+        .opaques = move ip_in.opaques,
+        .navs = move ip_in.navs,
+        .tracked_insts = move ip_in.tracked_insts,
+        .error_names = move ip_in.error_names,
+    };
+
+    const mask = new_cap - 1;
+    var i: usize = 0;
+    while (i < ip.items.len) : (i += 1) {
+        const h = hashKey(&ip, unpackKey(ip.items.items()[i]));
+        var slot: usize = @as(usize, @truncate(h)) & mask;
+        while (ip.key_table.items()[slot] != 0) : (slot = (slot + 1) & mask) {}
+        const tab = ip.key_table.set(slot, @intCast(i + 1));
+        ip = .{
+            .gpa = ip.gpa,
+            .strings = move ip.strings,
+            .items = move ip.items,
+            .types = move ip.types,
+            .key_table = move tab,
+            .extra = move ip.extra,
+            .limbs = move ip.limbs,
+            .structs = move ip.structs,
+            .unions = move ip.unions,
+            .enums = move ip.enums,
+            .opaques = move ip.opaques,
+            .navs = move ip.navs,
+            .tracked_insts = move ip.tracked_insts,
+            .error_names = move ip.error_names,
+        };
+    }
+    return ip;
+}
+
+fn mixU64(h: u64, x: u64) u64 {
+    const b = [8]u8{
+        @truncate(x),
+        @truncate(x >> 8),
+        @truncate(x >> 16),
+        @truncate(x >> 24),
+        @truncate(x >> 32),
+        @truncate(x >> 40),
+        @truncate(x >> 48),
+        @truncate(x >> 56),
+    };
+    return Wyhash.hash(h, &b);
+}
+
+fn hashSliceWords(ip: &InternPool, h_in: u64, s: Slice) u64 {
+    var h = mixU64(h_in, s.len);
+    for (ip.extraSlice(s)) |w| {
+        h = mixU64(h, w);
+    }
+    return h;
+}
+
+fn hashKey(ip: &InternPool, key: Key) u64 {
+    const tag_seed: u64 = @backingInt(std.meta.activeTag(key));
+    return switch (key) {
+        .int_type => |it| mixU64(mixU64(tag_seed, @backingInt(it.signedness)), it.bits),
+        .ptr_type => |pt| blk: {
+            var h = mixU64(tag_seed, @backingInt(pt.child));
+            h = mixU64(h, @backingInt(pt.sentinel));
+            h = mixU64(h, @as(u32, @bitCast(pt.flags)));
+            h = mixU64(h, @as(u32, @bitCast(pt.packed_offset)));
+            h = mixU64(h, @as(u32, @bitCast(pt.gig_flags)));
+            break :blk h;
+        },
+        .array_type => |at| mixU64(mixU64(mixU64(tag_seed, at.len), @backingInt(at.child)), @backingInt(at.sentinel)),
+        .vector_type => |vt| mixU64(mixU64(tag_seed, vt.len), @backingInt(vt.child)),
+        .opt_type => |c| mixU64(tag_seed, @backingInt(c)),
+        .gig_qual_type => |q| mixU64(mixU64(tag_seed, @backingInt(q.kind)), @backingInt(q.child)),
+        .anyframe_type => |c| mixU64(tag_seed, @backingInt(c)),
+        .error_union_type => |eu| mixU64(mixU64(tag_seed, @backingInt(eu.error_set_type)), @backingInt(eu.payload_type)),
+        .simple_type => |st| mixU64(tag_seed, @backingInt(st)),
+        .struct_type, .union_type, .opaque_type, .enum_type, .inferred_error_set_type => |id| mixU64(tag_seed, id),
+        .tuple_type => |tt| hashSliceWords(ip, hashSliceWords(ip, tag_seed, tt.types), tt.values),
+        .func_type => |ft| blk: {
+            var h = hashSliceWords(ip, tag_seed, ft.param_types);
+            h = mixU64(h, @backingInt(ft.return_type));
+            h = mixU64(h, ft.comptime_bits);
+            h = mixU64(h, ft.noalias_bits);
+            h = mixU64(h, @backingInt(ft.cc));
+            h = mixU64(h, @intFromBool(ft.is_var_args));
+            h = mixU64(h, @intFromBool(ft.is_noinline));
+            h = mixU64(h, @intFromBool(ft.is_unsafe));
+            h = mixU64(h, ft.return_region_deps);
+            break :blk h;
+        },
+        .error_set_type => |s| hashSliceWords(ip, tag_seed, s),
+        .undef => |ty| mixU64(tag_seed, @backingInt(ty)),
+        .simple_value => |sv| mixU64(tag_seed, @backingInt(sv)),
+        .@"extern" => |e| mixU64(mixU64(tag_seed, @backingInt(e.name)), @backingInt(e.ty)),
+        .func => |f| hashSliceWords(ip, mixU64(mixU64(mixU64(tag_seed, @backingInt(f.ty)), @backingInt(f.owner_nav)), @backingInt(f.generic_owner)), f.comptime_args),
+        .int => |iv| blk: {
+            const h = mixU64(tag_seed, @backingInt(iv.ty));
+            break :blk switch (iv.storage) {
+                .u64 => |x| mixU64(mixU64(h, 0), x),
+                .i64 => |x| mixU64(mixU64(h, 1), @bitCast(x)),
+                .big_int => |b| bblk: {
+                    var bh = mixU64(mixU64(h, 2), @intFromBool(b.positive));
+                    for (ip.getBigInt(b).limbs) |l| bh = mixU64(bh, @intCast(l));
+                    break :bblk bh;
+                },
+            };
+        },
+        .err => |ev| mixU64(mixU64(tag_seed, @backingInt(ev.ty)), @backingInt(ev.name)),
+        .error_union => |eu| switch (eu.val) {
+            .err_name => |n| mixU64(mixU64(mixU64(tag_seed, @backingInt(eu.ty)), 0), @backingInt(n)),
+            .payload => |p| mixU64(mixU64(mixU64(tag_seed, @backingInt(eu.ty)), 1), @backingInt(p)),
+        },
+        .enum_literal => |s| mixU64(tag_seed, @backingInt(s)),
+        .enum_tag => |et| mixU64(mixU64(tag_seed, @backingInt(et.ty)), @backingInt(et.int)),
+        .float => |fv| blk: {
+            const h = mixU64(tag_seed, @backingInt(fv.ty));
+            break :blk switch (fv.storage) {
+                .f16 => |x| mixU64(h, @as(u16, @bitCast(x))),
+                .f32 => |x| mixU64(h, @as(u32, @bitCast(x))),
+                .f64 => |x| mixU64(h, @as(u64, @bitCast(x))),
+                .f80 => |x| bblk: {
+                    const bits: u80 = @bitCast(x);
+                    break :bblk mixU64(mixU64(h, @truncate(bits)), @intCast(bits >> 64));
+                },
+                .f128 => |x| bblk: {
+                    const bits: u128 = @bitCast(x);
+                    break :bblk mixU64(mixU64(h, @truncate(bits)), @truncate(bits >> 64));
+                },
+            };
+        },
+        .ptr => |pv| blk: {
+            const h = mixU64(mixU64(tag_seed, @backingInt(pv.ty)), pv.byte_offset);
+            break :blk switch (pv.base_addr) {
+                .nav => |n| mixU64(mixU64(h, 0), @backingInt(n)),
+                .comptime_alloc => |a| mixU64(mixU64(h, 1), a),
+                .uav => |u| mixU64(mixU64(mixU64(h, 2), @backingInt(u.val)), @backingInt(u.orig_ty)),
+                .int => mixU64(h, 3),
+                .eu_payload => |p| mixU64(mixU64(h, 4), @backingInt(p)),
+                .opt_payload => |p| mixU64(mixU64(h, 5), @backingInt(p)),
+                .field => |bi| mixU64(mixU64(mixU64(h, 6), @backingInt(bi.base)), bi.index),
+                .arr_elem => |bi| mixU64(mixU64(mixU64(h, 7), @backingInt(bi.base)), bi.index),
+            };
+        },
+        .slice => |sv| mixU64(mixU64(mixU64(tag_seed, @backingInt(sv.ty)), @backingInt(sv.ptr)), @backingInt(sv.len)),
+        .opt => |ov| mixU64(mixU64(tag_seed, @backingInt(ov.ty)), @backingInt(ov.val)),
+        .gig_val => |gv| mixU64(mixU64(tag_seed, @backingInt(gv.ty)), @backingInt(gv.val)),
+        .aggregate => |ag| blk: {
+            const h = mixU64(tag_seed, @backingInt(ag.ty));
+            break :blk switch (ag.storage) {
+                .bytes => |bs| Wyhash.hash(h, ip.rawBytesSlice(bs)),
+                .elems => |es| hashSliceWords(ip, h, es),
+                .repeated_elem => |re| mixU64(h, @backingInt(re)),
+            };
+        },
+        .un => |uv| mixU64(mixU64(mixU64(tag_seed, @backingInt(uv.ty)), @backingInt(uv.tag)), @backingInt(uv.val)),
+    };
+}
+
+fn eqlSliceWords(ip: &InternPool, a: Slice, b: Slice) bool {
+    return mem.eql(u32, ip.extraSlice(a), ip.extraSlice(b));
+}
+
+fn eqlKey(ip: &InternPool, a: Key, b: Key) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .int_type => |ia| ia.signedness == b.int_type.signedness and ia.bits == b.int_type.bits,
+        .ptr_type => |pa| blk: {
+            const pb = b.ptr_type;
+            break :blk pa.child == pb.child and
+                pa.sentinel == pb.sentinel and
+                @as(u32, @bitCast(pa.flags)) == @as(u32, @bitCast(pb.flags)) and
+                @as(u32, @bitCast(pa.packed_offset)) == @as(u32, @bitCast(pb.packed_offset)) and
+                @as(u32, @bitCast(pa.gig_flags)) == @as(u32, @bitCast(pb.gig_flags));
+        },
+        .array_type => |aa| aa.len == b.array_type.len and aa.child == b.array_type.child and aa.sentinel == b.array_type.sentinel,
+        .vector_type => |va| va.len == b.vector_type.len and va.child == b.vector_type.child,
+        .opt_type => |oa| oa == b.opt_type,
+        .gig_qual_type => |qa| qa.kind == b.gig_qual_type.kind and qa.child == b.gig_qual_type.child,
+        .anyframe_type => |fa| fa == b.anyframe_type,
+        .error_union_type => |ea| ea.error_set_type == b.error_union_type.error_set_type and ea.payload_type == b.error_union_type.payload_type,
+        .simple_type => |sa| sa == b.simple_type,
+        .struct_type => |sa| sa == b.struct_type,
+        .union_type => |ua| ua == b.union_type,
+        .opaque_type => |oa| oa == b.opaque_type,
+        .enum_type => |ea| ea == b.enum_type,
+        .inferred_error_set_type => |ia| ia == b.inferred_error_set_type,
+        .tuple_type => |ta| eqlSliceWords(ip, ta.types, b.tuple_type.types) and eqlSliceWords(ip, ta.values, b.tuple_type.values),
+        .func_type => |fa| blk: {
+            const fb = b.func_type;
+            break :blk fa.return_type == fb.return_type and
+                fa.comptime_bits == fb.comptime_bits and
+                fa.noalias_bits == fb.noalias_bits and
+                fa.is_var_args == fb.is_var_args and
+                fa.is_noinline == fb.is_noinline and
+                fa.is_unsafe == fb.is_unsafe and
+                fa.return_region_deps == fb.return_region_deps and
+                fa.cc == fb.cc and
+                eqlSliceWords(ip, fa.param_types, fb.param_types);
+        },
+        .error_set_type => |sa| eqlSliceWords(ip, sa, b.error_set_type),
+        .undef => |ua| ua == b.undef,
+        .simple_value => |sa| sa == b.simple_value,
+        .@"extern" => |ea| blk: {
+            const eb = b.@"extern";
+            break :blk ea.name == eb.name and ea.ty == eb.ty and ea.lib_name == eb.lib_name and
+                ea.is_const == eb.is_const and ea.is_threadlocal == eb.is_threadlocal and ea.alignment == eb.alignment;
+        },
+        .func => |fa| blk: {
+            const fb = b.func;
+            break :blk fa.ty == fb.ty and fa.owner_nav == fb.owner_nav and
+                fa.generic_owner == fb.generic_owner and eqlSliceWords(ip, fa.comptime_args, fb.comptime_args);
+        },
+        .int => |ia| blk: {
+            const ib = b.int;
+            if (ia.ty != ib.ty or std.meta.activeTag(ia.storage) != std.meta.activeTag(ib.storage)) break :blk false;
+            break :blk switch (ia.storage) {
+                .u64 => |x| x == ib.storage.u64,
+                .i64 => |x| x == ib.storage.i64,
+                .big_int => |x| big_int.Const.eql(ip.getBigInt(x), ip.getBigInt(ib.storage.big_int)),
+            };
+        },
+        .err => |ea| ea.ty == b.err.ty and ea.name == b.err.name,
+        .error_union => |ea| blk: {
+            const eb = b.error_union;
+            if (ea.ty != eb.ty or std.meta.activeTag(ea.val) != std.meta.activeTag(eb.val)) break :blk false;
+            break :blk switch (ea.val) {
+                .err_name => |n| n == eb.val.err_name,
+                .payload => |p| p == eb.val.payload,
+            };
+        },
+        .enum_literal => |sa| sa == b.enum_literal,
+        .enum_tag => |ea| ea.ty == b.enum_tag.ty and ea.int == b.enum_tag.int,
+        .float => |fa| blk: {
+            const fb = b.float;
+            if (fa.ty != fb.ty or std.meta.activeTag(fa.storage) != std.meta.activeTag(fb.storage)) break :blk false;
+            break :blk switch (fa.storage) {
+                .f16 => |x| @as(u16, @bitCast(x)) == @as(u16, @bitCast(fb.storage.f16)),
+                .f32 => |x| @as(u32, @bitCast(x)) == @as(u32, @bitCast(fb.storage.f32)),
+                .f64 => |x| @as(u64, @bitCast(x)) == @as(u64, @bitCast(fb.storage.f64)),
+                .f80 => |x| @as(u80, @bitCast(x)) == @as(u80, @bitCast(fb.storage.f80)),
+                .f128 => |x| @as(u128, @bitCast(x)) == @as(u128, @bitCast(fb.storage.f128)),
+            };
+        },
+        .ptr => |pa| blk: {
+            const pb = b.ptr;
+            if (pa.ty != pb.ty or pa.byte_offset != pb.byte_offset) break :blk false;
+            if (std.meta.activeTag(pa.base_addr) != std.meta.activeTag(pb.base_addr)) break :blk false;
+            break :blk switch (pa.base_addr) {
+                .nav => |n| n == pb.base_addr.nav,
+                .comptime_alloc => |x| x == pb.base_addr.comptime_alloc,
+                .uav => |u| u.val == pb.base_addr.uav.val and u.orig_ty == pb.base_addr.uav.orig_ty,
+                .int => true,
+                .eu_payload => |p| p == pb.base_addr.eu_payload,
+                .opt_payload => |p| p == pb.base_addr.opt_payload,
+                .field => |bi| bi.base == pb.base_addr.field.base and bi.index == pb.base_addr.field.index,
+                .arr_elem => |bi| bi.base == pb.base_addr.arr_elem.base and bi.index == pb.base_addr.arr_elem.index,
+            };
+        },
+        .slice => |sa| sa.ty == b.slice.ty and sa.ptr == b.slice.ptr and sa.len == b.slice.len,
+        .opt => |oa| oa.ty == b.opt.ty and oa.val == b.opt.val,
+        .gig_val => |ga| ga.ty == b.gig_val.ty and ga.val == b.gig_val.val,
+        .aggregate => |aa| blk: {
+            const ab = b.aggregate;
+            if (aa.ty != ab.ty or std.meta.activeTag(aa.storage) != std.meta.activeTag(ab.storage)) break :blk false;
+            break :blk switch (aa.storage) {
+                .bytes => |bs| mem.eql(u8, ip.rawBytesSlice(bs), ip.rawBytesSlice(ab.storage.bytes)),
+                .elems => |es| eqlSliceWords(ip, es, ab.storage.elems),
+                .repeated_elem => |re| re == ab.storage.repeated_elem,
+            };
+        },
+        .un => |ua| ua.ty == b.un.ty and ua.tag == b.un.tag and ua.val == b.un.val,
+    };
+}
+
+test "InternPool static indices, deduplication, GigQual, StructType, and Nav" {
+    const gpa = std.testing.allocator;
+    var ip = try InternPool.init(gpa);
+
+    // Static index deduplication
+    ip, const u32_again = try ip.get(.{ .int_type = .{ .signedness = .unsigned, .bits = 32 } });
+    try std.testing.expectEqual(Index.u32_type, u32_again);
+
+    ip, const zero_again = try ip.get(.{ .int = .{ .ty = .comptime_int_type, .storage = .{ .u64 = 0 } } });
+    try std.testing.expectEqual(Index.zero, zero_again);
+
+    // Gig `unique` and `frozen` qualifier interning
+    ip, const uniq_u32 = try ip.get(.{ .gig_qual_type = .{ .kind = .@"unique", .child = .u32_type } });
+    try std.testing.expectEqual(Key.GigQualOrNone.@"unique", ip.gigQualOf(uniq_u32));
+    try std.testing.expectEqual(Index.u32_type, ip.unwrapGigQual(uniq_u32));
+
+    // StructType + field lookup
+    ip, const name_s = try ip.getOrPutString("Point");
+    ip, const fx = try ip.getOrPutString("x");
+    ip, const fy = try ip.getOrPutString("y");
+    ip, const fnames = try ip.addExtraSlice(&.{ @backingInt(fx), @backingInt(fy) });
+    ip, const ftypes = try ip.addIndexSlice(&.{ .i32_type, .i32_type });
+    ip, const pt_ty, _ = try ip.createStructType(.{
+        .name = name_s,
+        .fqn = name_s,
+        .field_names = fnames,
+        .field_types = ftypes,
+        .options = .{ .must_consume = true },
+    });
+    const loaded = ip.loadStructType(pt_ty);
+    try std.testing.expect(loaded.options.must_consume);
+    try std.testing.expectEqual(@as(?u32, 1), loaded.findField(&ip, "y"));
+}

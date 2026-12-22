@@ -1,0 +1,304 @@
+//! Pure-Gig `@import("builtin")` source generator & cache hasher (`Builtin`).
+//!
+//! Port of `src/Builtin.zig`: computes a deterministic `Cache.BinDigest` for a
+//! compilation's `Builtin` options and renders valid Gig source for `@import("builtin")`.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+const Writer = std.Io.Writer;
+
+const build_options = @import("build_options.gig");
+const support = @import("support.gig");
+const Cache = support.Cache;
+const SourceBuffer = support.source.SourceBuffer;
+const Token = @import("frontend/tokenizer.gig").Token;
+const primitives = @import("frontend/primitives.gig");
+
+const Builtin = @This();
+
+target: std.Target,
+zig_backend: std.lang.CompilerBackend,
+output_mode: std.lang.OutputMode,
+link_mode: std.lang.LinkMode,
+unwind_tables: std.lang.UnwindTables,
+is_test: bool,
+single_threaded: bool,
+link_libc: bool,
+link_libcpp: bool,
+optimize_mode: std.lang.Optimize,
+error_tracing: bool,
+valgrind: bool,
+sanitize_thread: bool,
+fuzz: bool,
+pic: bool,
+pie: bool,
+strip: bool,
+code_model: std.lang.CodeModel,
+omit_frame_pointer: bool,
+wasi_exec_model: std.lang.WasiExecModel,
+
+fn isValidBareIdent(bytes: []u8, allow_primitive: bool, allow_underscore: bool) bool {
+    if (bytes.len == 0) return false;
+    for (bytes, 0..) |c, i| {
+        switch (c) {
+            '_', 'a'...'z', 'A'...'Z' => {},
+            '0'...'9' => if (i == 0) return false,
+            else => return false,
+        }
+    }
+    if (Token.getKeyword(bytes) != null) return false;
+    if (!allow_primitive and primitives.isPrimitive(bytes)) return false;
+    if (!allow_underscore and bytes.len == 1 and bytes[0] == '_') return false;
+    return true;
+}
+
+fn writeIdentPU(w: &Writer, name: []u8) Writer.Error!void {
+    if (isValidBareIdent(name, true, true)) {
+        return w.writeAll(name);
+    }
+    try w.writeAll("@\"");
+    try support.source.stringEscape(name, w);
+    try w.writeByte('"');
+}
+
+const FormatIdPU = struct {
+    bytes: []u8,
+
+    pub fn format(self: FormatIdPU, w: &Writer) Writer.Error!void {
+        try writeIdentPU(w, self.bytes);
+    }
+};
+
+pub fn fmtIdPU(bytes: []u8) FormatIdPU {
+    return .{ .bytes = bytes };
+}
+
+/// Computes an abstract digest representing this `Builtin` configuration.
+pub fn hash(opts: &Builtin) Cache.BinDigest {
+    var h = Cache.Hasher.init();
+    h = h.updateBytes(@tagName(opts.target.cpu.arch));
+    h = h.updateBytes(opts.target.cpu.model_name);
+    h = h.updateBytes(@tagName(opts.target.os.tag));
+    h = h.updateBytes(@tagName(opts.target.abi));
+    h = h.updateBytes(@tagName(opts.target.ofmt));
+    h = h.updateBytes(@tagName(opts.zig_backend));
+    h = h.updateBytes(@tagName(opts.output_mode));
+    h = h.updateBytes(@tagName(opts.link_mode));
+    h = h.updateBytes(@tagName(opts.unwind_tables));
+    h = h.updateBool(opts.is_test);
+    h = h.updateBool(opts.single_threaded);
+    h = h.updateBool(opts.link_libc);
+    h = h.updateBool(opts.link_libcpp);
+    h = h.updateBytes(@tagName(opts.optimize_mode));
+    h = h.updateBool(opts.error_tracing);
+    h = h.updateBool(opts.valgrind);
+    h = h.updateBool(opts.sanitize_thread);
+    h = h.updateBool(opts.fuzz);
+    h = h.updateBool(opts.pic);
+    h = h.updateBool(opts.pie);
+    h = h.updateBool(opts.strip);
+    h = h.updateBytes(@tagName(opts.code_model));
+    h = h.updateBool(opts.omit_frame_pointer);
+    h = h.updateBytes(@tagName(opts.wasi_exec_model));
+    return h.finalResult();
+}
+
+/// Generates a null-terminated `SourceBuffer` containing `@import("builtin")` Gig source.
+pub fn generate(opts: &Builtin, gpa: Allocator) Allocator.Error!unique SourceBuffer {
+    const slice = try opts.generateOwnedSlice(gpa);
+    defer gpa.free(u8, move slice);
+    return SourceBuffer.fromBytes(gpa, slice.asSlice());
+}
+
+pub fn generateOwnedSlice(opts: &Builtin, gpa: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+    const aw = try Writer.Allocating.init(gpa);
+    const w = aw.writer();
+    opts.writeToWriter(&w) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
+pub fn writeToWriter(opts: &Builtin, w: &Writer) Writer.Error!void {
+    const tgt = opts.target;
+    @setEvalBranchQuota(4000);
+    try w.print(
+        \\const std = @import("std");
+        \\pub const gig_version_string = "{s}";
+        \\pub const zig_version = std.SemanticVersion.parse(zig_version_string) catch @panic("invalid version");
+        \\pub const zig_version_string = "{s}";
+        \\pub const zig_backend = std.lang.CompilerBackend.{f};
+        \\
+        \\pub const output_mode: std.lang.OutputMode = .{f};
+        \\pub const link_mode: std.lang.LinkMode = .{f};
+        \\pub const unwind_tables: std.lang.UnwindTables = .{f};
+        \\pub const is_test = {};
+        \\pub const single_threaded = {};
+        \\pub const abi: std.Target.Abi = .{f};
+        \\pub const cpu: std.Target.Cpu = .{{
+        \\    .arch = .{f},
+        \\    .model_name = "{s}",
+        \\}};
+        \\pub const os: std.Target.Os = .{{
+        \\    .tag = .{f},
+        \\    .version_range = .{{
+    , .{
+        build_options.version,
+        build_options.version,
+        fmtIdPU(@tagName(opts.zig_backend)),
+        fmtIdPU(@tagName(opts.output_mode)),
+        fmtIdPU(@tagName(opts.link_mode)),
+        fmtIdPU(@tagName(opts.unwind_tables)),
+        opts.is_test,
+        opts.single_threaded,
+        fmtIdPU(@tagName(tgt.abi)),
+        fmtIdPU(@tagName(tgt.cpu.arch)),
+        tgt.cpu.model_name,
+        fmtIdPU(@tagName(tgt.os.tag)),
+    });
+
+    switch (tgt.os.version_range) {
+        .none => try w.writeAll(" .none = {} },\n"),
+        .semver => |sv| try w.print(
+            \\ .semver = .{{
+            \\        .min = .{{ .major = {d}, .minor = {d}, .patch = {d} }},
+            \\        .max = .{{ .major = {d}, .minor = {d}, .patch = {d} }},
+            \\    }}}},
+            \\
+        , .{
+            sv.min.major, sv.min.minor, sv.min.patch,
+            sv.max.major, sv.max.minor, sv.max.patch,
+        }),
+        .linux => |lx| try w.print(
+            \\ .linux = .{{
+            \\        .range = .{{
+            \\            .min = .{{ .major = {d}, .minor = {d}, .patch = {d} }},
+            \\            .max = .{{ .major = {d}, .minor = {d}, .patch = {d} }},
+            \\        }},
+            \\        .glibc = .{{ .major = {d}, .minor = {d}, .patch = {d} }},
+            \\        .android = {d},
+            \\    }}}},
+            \\
+        , .{
+            lx.range.min.major, lx.range.min.minor, lx.range.min.patch,
+            lx.range.max.major, lx.range.max.minor, lx.range.max.patch,
+            lx.glibc.major,     lx.glibc.minor,     lx.glibc.patch,
+            lx.android,
+        }),
+        .hurd => |hd| try w.print(
+            \\ .hurd = .{{
+            \\        .range = .{{
+            \\            .min = .{{ .major = {d}, .minor = {d}, .patch = {d} }},
+            \\            .max = .{{ .major = {d}, .minor = {d}, .patch = {d} }},
+            \\        }},
+            \\        .glibc = .{{ .major = {d}, .minor = {d}, .patch = {d} }},
+            \\    }}}},
+            \\
+        , .{
+            hd.range.min.major, hd.range.min.minor, hd.range.min.patch,
+            hd.range.max.major, hd.range.max.minor, hd.range.max.patch,
+            hd.glibc.major,     hd.glibc.minor,     hd.glibc.patch,
+        }),
+        .windows => |win| try w.print(
+            \\ .windows = .{{ .min = {d}, .max = {d} }}}},
+            \\
+        , .{ win.min, win.max }),
+    }
+
+    try w.print(
+        \\}};
+        \\pub const object_format: std.Target.ObjectFormat = .{f};
+        \\pub const mode: std.lang.Optimize = .{f};
+        \\pub const link_libc = {};
+        \\pub const link_libcpp = {};
+        \\pub const have_error_return_tracing = {};
+        \\pub const valgrind_support = {};
+        \\pub const sanitize_thread = {};
+        \\pub const fuzz = {};
+        \\pub const position_independent_code = {};
+        \\pub const position_independent_executable = {};
+        \\pub const strip_debug_info = {};
+        \\pub const code_model: std.lang.CodeModel = .{f};
+        \\pub const omit_frame_pointer = {};
+        \\pub const target: std.Target = .{{
+        \\    .cpu = cpu,
+        \\    .os = os,
+        \\    .abi = abi,
+        \\    .ofmt = object_format,
+        \\    .dynamic_linker = .none,
+        \\}};
+        \\
+    , .{
+        fmtIdPU(@tagName(tgt.ofmt)),
+        fmtIdPU(@tagName(opts.optimize_mode)),
+        opts.link_libc,
+        opts.link_libcpp,
+        opts.error_tracing,
+        opts.valgrind,
+        opts.sanitize_thread,
+        opts.fuzz,
+        opts.pic,
+        opts.pie,
+        opts.strip,
+        fmtIdPU(@tagName(opts.code_model)),
+        opts.omit_frame_pointer,
+    });
+
+    if (tgt.os.tag == .wasi) {
+        try w.print(
+            \\pub const wasi_exec_model: std.lang.WasiExecModel = .{f};
+            \\
+        , .{fmtIdPU(@tagName(opts.wasi_exec_model))});
+    }
+
+    if (opts.is_test) {
+        try w.writeAll(
+            \\pub const test_functions: []std.lang.TestFn = &.{};
+            \\
+        );
+    }
+}
+
+test "Builtin source generation and hash determinism" {
+    const gpa = std.testing.allocator;
+    const builtin_mod = @import("builtin");
+    const b1 = Builtin{
+        .target = builtin_mod.target,
+        .zig_backend = .stage2_c,
+        .output_mode = .Exe,
+        .link_mode = .static,
+        .unwind_tables = .none,
+        .is_test = true,
+        .single_threaded = false,
+        .link_libc = true,
+        .link_libcpp = false,
+        .optimize_mode = .Debug,
+        .error_tracing = true,
+        .valgrind = false,
+        .sanitize_thread = false,
+        .fuzz = false,
+        .pic = true,
+        .pie = true,
+        .strip = false,
+        .code_model = .default,
+        .omit_frame_pointer = false,
+        .wasi_exec_model = .command,
+    };
+    var b2 = b1;
+    b2.optimize_mode = .ReleaseFast;
+
+    try std.testing.expect(Cache.digestEql(b1.hash(), b1.hash()));
+    try std.testing.expect(!Cache.digestEql(b1.hash(), b2.hash()));
+
+    const sb = try b1.generate(gpa);
+    const text = sb.sliceZ();
+    try std.testing.expect(std.mem.find(u8, text, "pub const zig_backend = std.lang.CompilerBackend.stage2_c;") != null);
+    try std.testing.expect(std.mem.find(u8, text, "pub const test_functions: []std.lang.TestFn = &.{};") != null);
+
+    // Verify generated builtin source tokenizes cleanly with zero invalid tokens!
+    var tok_it = @import("frontend/tokenizer.gig").Tokenizer.init(text);
+    while (true) {
+        tok_it, const tok = tok_it.next();
+        try std.testing.expect(tok.tag != .invalid);
+        if (tok.tag == .eof) break;
+    }
+}

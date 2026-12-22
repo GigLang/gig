@@ -1,0 +1,1951 @@
+//! Backward dataflow liveness analysis over `Air` (`src/Air/Liveness.gig`).
+//!
+//! Pure-Gig port of `src/Air/Liveness.zig`. For every `Air.Inst.Index`, computes:
+//! * Whether the instruction's result is unused (`isUnused(inst)` — MSB of its 4-bit tomb nibble).
+//! * For each operand `i`, whether that operand's lifetime ends at `inst` (`dies(inst, i)` /
+//!   `operandDies(inst, op)` / `iterateBigTomb(inst)`).
+//! * Per-branch mirrored death lists for `cond_br` / `try` / `try_ptr` (`getCondBr`),
+//!   `switch_br` / `loop_switch_br` (`getSwitchBr`, `getSwitchBrProng`), and `block` (`getBlock`),
+//!   accounting for live-across sets of `loop` and `loop_switch_br` back-edges.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const AutoHashMap = std.AutoHashMap;
+const Log2Int = std.math.Log2Int;
+
+const Air = @import("../Air.gig");
+const InternPool = @import("../InternPool.gig");
+const Type = @import("../Type.gig");
+
+const Liveness = @This();
+
+/// Number of inline tomb bits per AIR instruction:
+/// bits `0..2` track operands `0..2`; bit `3` (`1 << (bpi - 1)`) marks immediate death (`isUnused`).
+pub const bpi = 4;
+pub const Bpi = @Int(.unsigned, bpi);
+pub const OperandInt = Log2Int(Bpi);
+
+alloc: Allocator,
+tomb_bits: unique OwnedSlice(usize),
+special: unique AutoHashMap(Air.Inst.Index, u32),
+extra: unique OwnedSlice(u32),
+
+pub const CondBr = struct {
+    then_death_count: u32,
+    else_death_count: u32,
+};
+
+pub const SwitchBr = struct {
+    else_death_count: u32,
+};
+
+pub const Block = struct {
+    death_count: u32,
+};
+
+pub fn deinit(self: unique Liveness) void {
+    const gpa = self.alloc;
+    gpa.free(usize, move self.tomb_bits);
+    gpa.free(u32, move self.extra);
+    const sp = move self.special;
+    sp.deinit();
+}
+
+pub fn tombBitsWords(self: &Liveness) []usize {
+    return self.tomb_bits.asSlice();
+}
+
+pub fn extraWords(self: &Liveness) []u32 {
+    return self.extra.asSlice();
+}
+
+pub fn specialCount(self: &Liveness) usize {
+    return self.special.count();
+}
+
+pub fn getTombBits(self: &Liveness, inst: Air.Inst.Index) Bpi {
+    const idx: usize = @backingInt(inst);
+    const per_word = @bitSizeOf(usize) / bpi;
+    const usize_index = (idx * bpi) / @bitSizeOf(usize);
+    const shift: Log2Int(usize) = @intCast((idx % per_word) * bpi);
+    return @truncate(self.tomb_bits.asSlice()[usize_index] >> shift);
+}
+
+pub fn isUnused(self: &Liveness, inst: Air.Inst.Index) bool {
+    const idx: usize = @backingInt(inst);
+    const per_word = @bitSizeOf(usize) / bpi;
+    const usize_index = (idx * bpi) / @bitSizeOf(usize);
+    const shift: Log2Int(usize) = @intCast((idx % per_word) * bpi + (bpi - 1));
+    const mask = @as(usize, 1) << shift;
+    return (self.tomb_bits.asSlice()[usize_index] & mask) != 0;
+}
+
+pub fn operandDies(self: &Liveness, inst: Air.Inst.Index, operand: OperandInt) bool {
+    assert(operand < bpi - 1);
+    const idx: usize = @backingInt(inst);
+    const per_word = @bitSizeOf(usize) / bpi;
+    const usize_index = (idx * bpi) / @bitSizeOf(usize);
+    const shift: Log2Int(usize) = @intCast((idx % per_word) * bpi + operand);
+    const mask = @as(usize, 1) << shift;
+    return (self.tomb_bits.asSlice()[usize_index] & mask) != 0;
+}
+
+/// Returns whether operand `operand_idx` of `inst` dies at `inst` (handling both inline
+/// 3-operand tomb bits and arbitrarily large `special` + `extra` big-tomb bitsets).
+pub fn dies(self: &Liveness, inst: Air.Inst.Index, operand_idx: usize) bool {
+    const small_tombs = bpi - 1;
+    if (operand_idx < small_tombs) {
+        return self.operandDies(inst, @intCast(operand_idx));
+    }
+    var extra_index: usize = self.special.get(inst) orelse return false;
+    var tomb_op_index: usize = small_tombs;
+    const ex = self.extra.asSlice();
+    while (extra_index < ex.len) {
+        const bits = ex[extra_index];
+        if (operand_idx < tomb_op_index + 31) {
+            const bit_shift: u5 = @intCast(operand_idx - tomb_op_index);
+            return @as(u1, @truncate(bits >> bit_shift)) != 0;
+        }
+        if ((bits >> 31) != 0) return false;
+        extra_index += 1;
+        tomb_op_index += 31;
+    }
+    return false;
+}
+
+fn sliceCastInstIndex(words: []u32) []Air.Inst.Index {
+    comptime assert(@sizeOf(Air.Inst.Index) == @sizeOf(u32) and @alignOf(Air.Inst.Index) == @alignOf(u32));
+    if (words.len == 0) return &.{};
+    return unsafe blk: {
+        const p: [*]raw const Air.Inst.Index = @ptrCast(words.ptr);
+        break :blk p[0..words.len];
+    };
+}
+
+pub const CondBrSlices = struct {
+    then_deaths: []Air.Inst.Index,
+    else_deaths: []Air.Inst.Index,
+};
+
+pub fn getCondBr(self: &Liveness, inst: Air.Inst.Index) CondBrSlices {
+    var index: usize = self.special.get(inst) orelse return .{
+        .then_deaths = &.{},
+        .else_deaths = &.{},
+    };
+    const ex = self.extra.asSlice();
+    const then_death_count: usize = ex[index];
+    index += 1;
+    const else_death_count: usize = ex[index];
+    index += 1;
+    const then_deaths = sliceCastInstIndex(ex[index..][0..then_death_count]);
+    index += then_death_count;
+    return .{
+        .then_deaths = then_deaths,
+        .else_deaths = sliceCastInstIndex(ex[index..][0..else_death_count]),
+    };
+}
+
+pub const BlockSlices = struct {
+    deaths: []Air.Inst.Index,
+};
+
+pub fn getBlock(self: &Liveness, inst: Air.Inst.Index) BlockSlices {
+    const index: usize = self.special.get(inst) orelse return .{
+        .deaths = &.{},
+    };
+    const ex = self.extra.asSlice();
+    const death_count: usize = ex[index];
+    return .{
+        .deaths = sliceCastInstIndex(ex[index + 1 ..][0..death_count]),
+    };
+}
+
+pub const ProngSpan = struct {
+    start: u32,
+    len: u32,
+};
+
+/// Indexed by prong index `0..cases_len` where `cases_len - 1` is the `else` prong.
+pub const SwitchBrTable = struct {
+    alloc: Allocator,
+    spans: unique OwnedSlice(ProngSpan),
+
+    pub fn deinit(self: unique SwitchBrTable) void {
+        self.alloc.free(ProngSpan, move self.spans);
+    }
+
+    pub fn len(self: &SwitchBrTable) usize {
+        return self.spans.len;
+    }
+
+    pub fn deaths(self: &SwitchBrTable, liveness: &Liveness, prong_idx: usize) region(liveness) []Air.Inst.Index {
+        if (self.spans.len == 0) return &.{};
+        const sp = self.spans.asSlice()[prong_idx];
+        if (sp.len == 0) return &.{};
+        return sliceCastInstIndex(liveness.extra.asSlice()[sp.start..][0..sp.len]);
+    }
+};
+
+/// Decodes all prong death spans for a `switch_br` or `loop_switch_br`.
+/// `cases_len` is `switch_br.cases_len + 1` (including the trailing `else` prong).
+pub fn getSwitchBr(self: &Liveness, gpa: Allocator, inst: Air.Inst.Index, cases_len: u32) Allocator.Error!unique SwitchBrTable {
+    var index: usize = self.special.get(inst) orelse {
+        const empty = try gpa.alloc(ProngSpan, 0, .{ .start = 0, .len = 0 });
+        return .{ .alloc = gpa, .spans = move empty };
+    };
+    const ex = self.extra.asSlice();
+    const else_death_count = ex[index];
+    index += 1;
+
+    var spans = try gpa.alloc(ProngSpan, cases_len, .{ .start = 0, .len = 0 });
+
+    var case_i: u32 = 0;
+    while (case_i + 1 < cases_len) : (case_i += 1) {
+        const case_death_count = ex[index];
+        index += 1;
+        spans = spans.set(case_i, .{
+            .start = @intCast(index),
+            .len = case_death_count,
+        });
+        index += case_death_count;
+    }
+    if (cases_len > 0) {
+        spans = spans.set(case_i, .{
+            .start = @intCast(index),
+            .len = else_death_count,
+        });
+    }
+    return .{ .alloc = gpa, .spans = move spans };
+}
+
+/// Zero-allocation query returning the deaths slice for prong `prong_idx` (`0..cases_len`,
+/// where `cases_len - 1` is the `else` prong).
+pub fn getSwitchBrProng(self: &Liveness, inst: Air.Inst.Index, cases_len: u32, prong_idx: u32) []Air.Inst.Index {
+    assert(prong_idx < cases_len);
+    var index: usize = self.special.get(inst) orelse return &.{};
+    const ex = self.extra.asSlice();
+    const else_death_count: usize = ex[index];
+    index += 1;
+
+    var case_i: u32 = 0;
+    while (case_i + 1 < cases_len) : (case_i += 1) {
+        const case_death_count: usize = ex[index];
+        index += 1;
+        if (case_i == prong_idx) {
+            return sliceCastInstIndex(ex[index..][0..case_death_count]);
+        }
+        index += case_death_count;
+    }
+    return sliceCastInstIndex(ex[index..][0..else_death_count]);
+}
+
+pub const BigTomb = struct {
+    tomb_bits: Bpi,
+    bit_index: u32,
+    extra_start: u32,
+    extra_offset: u32,
+    extra: []u32,
+    reached_end: bool,
+
+    /// Advances to the next operand and returns `(updated_iterator, operand_dies)`.
+    pub fn feed(bt_in: BigTomb) (BigTomb, bool) {
+        var bt = bt_in;
+        if (bt.reached_end) return .{ bt, false };
+
+        const this_bit_index = bt.bit_index;
+        bt.bit_index += 1;
+
+        const small_tombs = bpi - 1;
+        if (this_bit_index < small_tombs) {
+            const op_dies = @as(u1, @truncate(bt.tomb_bits >> @as(OperandInt, @intCast(this_bit_index)))) != 0;
+            return .{ bt, op_dies };
+        }
+
+        const big_bit_index = this_bit_index - small_tombs;
+        while (big_bit_index - bt.extra_offset * 31 >= 31) {
+            if (@as(u1, @truncate(bt.extra[bt.extra_start + bt.extra_offset] >> 31)) != 0) {
+                bt.reached_end = true;
+                return .{ bt, false };
+            }
+            bt.extra_offset += 1;
+        }
+        const shift: u5 = @intCast(big_bit_index - bt.extra_offset * 31);
+        const op_dies = @as(u1, @truncate(bt.extra[bt.extra_start + bt.extra_offset] >> shift)) != 0;
+        return .{ bt, op_dies };
+    }
+};
+
+pub fn iterateBigTomb(self: &Liveness, inst: Air.Inst.Index) BigTomb {
+    return .{
+        .tomb_bits = self.getTombBits(inst),
+        .extra_start = self.special.get(inst) orelse 0,
+        .extra_offset = 0,
+        .extra = self.extra.asSlice(),
+        .bit_index = 0,
+        .reached_end = false,
+    };
+}
+
+fn isVolatilePtr(ty: Type, ip: &InternPool) bool {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
+        .ptr_type => |p| p.flags.is_volatile,
+        .opt_type => |c| switch (ip.indexToKey(ip.unwrapGigQual(c))) {
+            .ptr_type => |p| p.flags.is_volatile,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Returns whether `inst` has side effects / control flow and must always be lowered even when
+/// its result is unreferenced.
+pub fn mustLower(air: &Air, inst: Air.Inst.Index, ip: &InternPool) bool {
+    const tag = air.instTag(inst);
+    const data = air.instData(inst);
+    return switch (tag) {
+        .arg,
+        .assembly,
+        .block,
+        .loop,
+        .repeat,
+        .br,
+        .trap,
+        .breakpoint,
+        .call,
+        .call_always_tail,
+        .call_never_tail,
+        .call_never_inline,
+        .cond_br,
+        .switch_br,
+        .loop_switch_br,
+        .switch_dispatch,
+        .@"try",
+        .try_cold,
+        .try_ptr,
+        .try_ptr_cold,
+        .dbg_stmt,
+        .dbg_empty_stmt,
+        .dbg_inline_block,
+        .dbg_var_ptr,
+        .dbg_var_val,
+        .dbg_arg_inline,
+        .ret,
+        .ret_safe,
+        .ret_load,
+        .store,
+        .store_safe,
+        .store_to_inferred_ptr,
+        .unreach,
+        .optional_payload_ptr_set,
+        .errunion_payload_ptr_set,
+        .set_union_tag,
+        .memset,
+        .memset_safe,
+        .memcpy,
+        .memmove,
+        .cmpxchg_weak,
+        .cmpxchg_strong,
+        .atomic_store_unordered,
+        .atomic_store_monotonic,
+        .atomic_store_release,
+        .atomic_store_seq_cst,
+        .atomic_rmw,
+        .prefetch,
+        .wasm_memory_grow,
+        .set_err_return_trace,
+        .c_va_arg,
+        .c_va_copy,
+        .c_va_end,
+        .c_va_start,
+        .add_safe,
+        .sub_safe,
+        .mul_safe,
+        .bit_cast_safe,
+        .int_cast_safe,
+        .int_from_float_safe,
+        .int_from_float_optimized_safe,
+        .legalize_vec_store_elem,
+        .gig_move,
+        .gig_freeze,
+        .gig_region_begin,
+        .gig_region_end,
+        .gig_drop,
+        .gig_scope_begin,
+        .gig_scope_end,
+        .gig_var_init,
+        .gig_spawn,
+        .gig_join,
+        => true,
+
+        .is_non_null_ptr, .is_null_ptr, .is_non_err_ptr, .is_err_ptr => isVolatilePtr(air.typeOf(data.un_op, ip), ip),
+        .load, .unwrap_errunion_err_ptr => isVolatilePtr(air.typeOf(data.ty_op.operand, ip), ip),
+        .slice_elem_val, .ptr_elem_val => isVolatilePtr(air.typeOf(data.bin_op.lhs, ip), ip),
+        .atomic_load => switch (data.atomic_load.order) {
+            .unordered, .monotonic => isVolatilePtr(air.typeOf(data.atomic_load.ptr, ip), ip),
+            else => true,
+        },
+
+        else => false,
+    };
+}
+
+// ---- Analysis implementation ------------------------------------------------------------------------
+
+const LoopPassState = struct {
+    gpa: Allocator,
+    breaks: unique AutoHashMap(Air.Inst.Index, void),
+    live_set: unique AutoHashMap(Air.Inst.Index, void),
+    loop_extra: unique ArrayList(u32),
+    loop_special: unique AutoHashMap(Air.Inst.Index, u32),
+};
+
+const ScopeMeta = struct {
+    inst: Air.Inst.Index,
+    start: usize,
+    len: usize,
+};
+
+const MainPassState = struct {
+    gpa: Allocator,
+    tomb_bits: unique ArrayList(usize),
+    special: unique AutoHashMap(Air.Inst.Index, u32),
+    extra: unique ArrayList(u32),
+    live_set: unique AutoHashMap(Air.Inst.Index, void),
+    scope_meta: unique ArrayList(ScopeMeta),
+    scope_insts: unique ArrayList(Air.Inst.Index),
+    loop_extra: unique ArrayList(u32),
+    loop_special: unique AutoHashMap(Air.Inst.Index, u32),
+};
+
+pub fn analyze(gpa: Allocator, air: &Air, ip: &InternPool) Allocator.Error!unique Liveness {
+    const main_body = air.getMainBody();
+
+    var loop_state: unique LoopPassState = .{
+        .gpa = gpa,
+        .breaks = AutoHashMap(Air.Inst.Index, void).init(gpa),
+        .live_set = AutoHashMap(Air.Inst.Index, void).init(gpa),
+        .loop_extra = ArrayList(u32).init(gpa),
+        .loop_special = AutoHashMap(Air.Inst.Index, u32).init(gpa),
+    };
+    loop_state = try analyzeBodyLoop(move loop_state, air, ip, main_body);
+
+    const loop_breaks = move loop_state.breaks;
+    loop_breaks.deinit();
+    const loop_live = move loop_state.live_set;
+    loop_live.deinit();
+    const loop_special = move loop_state.loop_special;
+    const loop_extra = move loop_state.loop_extra;
+
+    const word_count = (air.instCount() * bpi + @bitSizeOf(usize) - 1) / @bitSizeOf(usize);
+    var tomb_bits = ArrayList(usize).init(gpa);
+    tomb_bits = try tomb_bits.appendNTimes(0, word_count);
+
+    var main_state: unique MainPassState = .{
+        .gpa = gpa,
+        .tomb_bits = move tomb_bits,
+        .special = AutoHashMap(Air.Inst.Index, u32).init(gpa),
+        .extra = ArrayList(u32).init(gpa),
+        .live_set = AutoHashMap(Air.Inst.Index, void).init(gpa),
+        .scope_meta = ArrayList(ScopeMeta).init(gpa),
+        .scope_insts = ArrayList(Air.Inst.Index).init(gpa),
+        .loop_extra = move loop_extra,
+        .loop_special = move loop_special,
+    };
+    main_state = try analyzeBodyMain(move main_state, air, ip, main_body);
+    assert(main_state.live_set.count() == 0);
+    assert(main_state.scope_meta.len == 0);
+
+    const final_tb_list = move main_state.tomb_bits;
+    const final_special = move main_state.special;
+    const final_extra_list = move main_state.extra;
+
+    const final_tomb_bits = try final_tb_list.toOwnedSlice();
+    const final_extra = final_extra_list.toOwnedSlice() catch |err| {
+        gpa.free(usize, move final_tomb_bits);
+        return err;
+    };
+
+    return .{
+        .alloc = gpa,
+        .tomb_bits = move final_tomb_bits,
+        .special = move final_special,
+        .extra = move final_extra,
+    };
+}
+
+// ---- Instruction operand classification helpers -----------------------------------------------------
+
+const CondBrKind = enum { cond_br, @"try", try_ptr };
+
+const InstClass = union(enum) {
+    ops: [bpi - 1]Air.Inst.Ref,
+    func_end: [bpi - 1]Air.Inst.Ref,
+    call: void,
+    aggregate_init: void,
+    assembly: void,
+    gig_spawn: void,
+    br: void,
+    repeat: void,
+    switch_dispatch: void,
+    block: void,
+    dbg_inline_block: void,
+    loop: void,
+    cond_br: CondBrKind,
+    switch_br: bool, // is_dispatch_loop
+};
+
+fn classifyInst(air: &Air, ip: &InternPool, inst: Air.Inst.Index) InstClass {
+    const tag = air.instTag(inst);
+    const data = air.instData(inst);
+    return switch (tag) {
+        .add,
+        .add_safe,
+        .add_optimized,
+        .add_wrap,
+        .add_sat,
+        .sub,
+        .sub_safe,
+        .sub_optimized,
+        .sub_wrap,
+        .sub_sat,
+        .mul,
+        .mul_safe,
+        .mul_optimized,
+        .mul_wrap,
+        .mul_sat,
+        .div_float,
+        .div_float_optimized,
+        .div_trunc,
+        .div_trunc_optimized,
+        .div_floor,
+        .div_floor_optimized,
+        .div_exact,
+        .div_exact_optimized,
+        .div_ceil,
+        .div_ceil_optimized,
+        .rem,
+        .rem_optimized,
+        .mod,
+        .mod_optimized,
+        .bit_and,
+        .bit_or,
+        .xor,
+        .cmp_lt,
+        .cmp_lt_optimized,
+        .cmp_lte,
+        .cmp_lte_optimized,
+        .cmp_eq,
+        .cmp_eq_optimized,
+        .cmp_gte,
+        .cmp_gte_optimized,
+        .cmp_gt,
+        .cmp_gt_optimized,
+        .cmp_neq,
+        .cmp_neq_optimized,
+        .store,
+        .store_safe,
+        .store_to_inferred_ptr,
+        .array_elem_val,
+        .slice_elem_val,
+        .ptr_elem_val,
+        .shl,
+        .shl_exact,
+        .shl_sat,
+        .shr,
+        .shr_exact,
+        .atomic_store_unordered,
+        .atomic_store_monotonic,
+        .atomic_store_release,
+        .atomic_store_seq_cst,
+        .set_union_tag,
+        .min,
+        .max,
+        .memset,
+        .memset_safe,
+        .memcpy,
+        .memmove,
+        .legalize_vec_elem_val,
+        => .{ .ops = .{ data.bin_op.lhs, data.bin_op.rhs, .none } },
+
+        .arg,
+        .alloc,
+        .inferred_alloc,
+        .inferred_alloc_comptime,
+        .ret_ptr,
+        .breakpoint,
+        .dbg_stmt,
+        .dbg_empty_stmt,
+        .ret_addr,
+        .frame_addr,
+        .wasm_memory_size,
+        .err_return_trace,
+        .save_err_return_trace_index,
+        .runtime_nav_ptr,
+        .c_va_start,
+        .work_item_id,
+        .work_group_size,
+        .work_group_id,
+        .gig_region_begin,
+        => .{ .ops = .{ .none, .none, .none } },
+
+        .trap,
+        .unreach,
+        => .{ .func_end = .{ .none, .none, .none } },
+
+        .not,
+        .bit_cast,
+        .bit_cast_safe,
+        .ptr_cast,
+        .ptr_from_int,
+        .int_from_ptr,
+        .error_cast,
+        .error_from_int,
+        .int_from_error,
+        .union_from_enum,
+        .load,
+        .fpext,
+        .fptrunc,
+        .int_cast,
+        .int_cast_safe,
+        .trunc,
+        .optional_payload,
+        .optional_payload_ptr,
+        .optional_payload_ptr_set,
+        .errunion_payload_ptr_set,
+        .wrap_optional,
+        .unwrap_errunion_payload,
+        .unwrap_errunion_err,
+        .unwrap_errunion_payload_ptr,
+        .unwrap_errunion_err_ptr,
+        .wrap_errunion_payload,
+        .wrap_errunion_err,
+        .slice_ptr,
+        .slice_len,
+        .ptr_slice_len_ptr,
+        .ptr_slice_ptr_ptr,
+        .struct_field_ptr_index_0,
+        .struct_field_ptr_index_1,
+        .struct_field_ptr_index_2,
+        .struct_field_ptr_index_3,
+        .array_to_slice,
+        .array_to_vector,
+        .int_from_float,
+        .int_from_float_optimized,
+        .int_from_float_safe,
+        .int_from_float_optimized_safe,
+        .float_from_int,
+        .get_union_tag,
+        .clz,
+        .ctz,
+        .popcount,
+        .byte_swap,
+        .bit_reverse,
+        .splat,
+        .error_set_has_value,
+        .addrspace_cast,
+        .c_va_arg,
+        .c_va_copy,
+        .abs,
+        .gig_move,
+        .gig_freeze,
+        .gig_join,
+        => .{ .ops = .{ data.ty_op.operand, .none, .none } },
+
+        .is_null,
+        .is_non_null,
+        .is_null_ptr,
+        .is_non_null_ptr,
+        .is_err,
+        .is_non_err,
+        .is_err_ptr,
+        .is_non_err_ptr,
+        .int_from_bool,
+        .tag_name,
+        .error_name,
+        .sqrt,
+        .sin,
+        .cos,
+        .tan,
+        .exp,
+        .exp2,
+        .log,
+        .log2,
+        .log10,
+        .floor,
+        .ceil,
+        .round,
+        .trunc_float,
+        .neg,
+        .neg_optimized,
+        .cmp_lt_errors_len,
+        .cmp_lte_errors_len,
+        .set_err_return_trace,
+        .c_va_end,
+        .gig_var_init,
+        => .{ .ops = .{ data.un_op, .none, .none } },
+
+        .ret,
+        .ret_safe,
+        .ret_load,
+        => .{ .func_end = .{ data.un_op, .none, .none } },
+
+        .add_with_overflow,
+        .sub_with_overflow,
+        .mul_with_overflow,
+        .shl_with_overflow,
+        .ptr_add,
+        .ptr_sub,
+        .ptr_elem_ptr,
+        .slice_elem_ptr,
+        .slice,
+        => blk: {
+            const bin = air.extraData(Air.Bin, data.ty_pl.payload).data;
+            break :blk .{ .ops = .{ bin.lhs, bin.rhs, .none } };
+        },
+
+        .dbg_var_ptr,
+        .dbg_var_val,
+        .dbg_arg_inline,
+        .wasm_memory_grow,
+        .gig_region_end,
+        .gig_scope_begin,
+        .gig_scope_end,
+        => .{ .ops = .{ data.pl_op.operand, .none, .none } },
+
+        .gig_drop => blk: {
+            const extra = air.extraData(Air.GigDrop, data.pl_op.payload).data;
+            break :blk .{ .ops = .{ data.pl_op.operand, extra.deinit_fn, .none } };
+        },
+
+        .prefetch => .{ .ops = .{ data.prefetch.ptr, .none, .none } },
+
+        .reduce, .reduce_optimized => .{ .ops = .{ data.reduce.operand, .none, .none } },
+
+        .cmp_vector, .cmp_vector_optimized => blk: {
+            const extra = air.extraData(Air.VectorCmp, data.ty_pl.payload).data;
+            break :blk .{ .ops = .{ extra.lhs, extra.rhs, .none } };
+        },
+
+        .union_init => blk: {
+            const extra = air.extraData(Air.UnionInit, data.ty_pl.payload).data;
+            break :blk .{ .ops = .{ extra.init, .none, .none } };
+        },
+
+        .struct_field_ptr, .struct_field_val, .agg_field_val => blk: {
+            const extra = air.extraData(Air.StructField, data.ty_pl.payload).data;
+            break :blk .{ .ops = .{ extra.struct_operand, .none, .none } };
+        },
+
+        .field_parent_ptr => blk: {
+            const extra = air.extraData(Air.FieldParentPtr, data.ty_pl.payload).data;
+            break :blk .{ .ops = .{ extra.field_ptr, .none, .none } };
+        },
+
+        .cmpxchg_strong, .cmpxchg_weak => blk: {
+            const extra = air.extraData(Air.Cmpxchg, data.ty_pl.payload).data;
+            break :blk .{ .ops = .{ extra.ptr, extra.expected_value, extra.new_value } };
+        },
+
+        .mul_add => blk: {
+            const extra = air.extraData(Air.MulAdd, data.pl_op.payload).data;
+            break :blk .{ .ops = .{ extra.mulend1, extra.mulend2, extra.addend } };
+        },
+
+        .select => blk: {
+            const extra = air.extraData(Air.Bin, data.pl_op.payload).data;
+            break :blk .{ .ops = .{ data.pl_op.operand, extra.lhs, extra.rhs } };
+        },
+
+        .legalize_vec_store_elem => blk: {
+            const extra = air.extraData(Air.Bin, data.pl_op.payload).data;
+            break :blk .{ .ops = .{ data.pl_op.operand, extra.lhs, extra.rhs } };
+        },
+
+        .atomic_load => .{ .ops = .{ data.atomic_load.ptr, .none, .none } },
+
+        .atomic_rmw => blk: {
+            const extra = air.extraData(Air.AtomicRmw, data.pl_op.payload).data;
+            break :blk .{ .ops = .{ data.pl_op.operand, extra.operand, .none } };
+        },
+
+        .shuffle_one => blk: {
+            const vec_len: usize = ip.indexToKey(ip.unwrapGigQual(data.ty_pl.ty.toIntern())).vector_type.len;
+            const op: Air.Inst.Ref = @fromBackingInt(air.extraWords()[data.ty_pl.payload + vec_len]);
+            break :blk .{ .ops = .{ op, .none, .none } };
+        },
+
+        .shuffle_two => blk: {
+            const vec_len: usize = ip.indexToKey(ip.unwrapGigQual(data.ty_pl.ty.toIntern())).vector_type.len;
+            const w = air.extraWords();
+            const op_a: Air.Inst.Ref = @fromBackingInt(w[data.ty_pl.payload + vec_len]);
+            const op_b: Air.Inst.Ref = @fromBackingInt(w[data.ty_pl.payload + vec_len + 1]);
+            break :blk .{ .ops = .{ op_a, op_b, .none } };
+        },
+
+        .call, .call_always_tail, .call_never_tail, .call_never_inline => .{ .call = {} },
+        .aggregate_init => .{ .aggregate_init = {} },
+        .assembly => .{ .assembly = {} },
+        .gig_spawn => .{ .gig_spawn = {} },
+
+        .br => .{ .br = {} },
+        .repeat => .{ .repeat = {} },
+        .switch_dispatch => .{ .switch_dispatch = {} },
+        .block => .{ .block = {} },
+        .dbg_inline_block => .{ .dbg_inline_block = {} },
+        .loop => .{ .loop = {} },
+        .@"try", .try_cold => .{ .cond_br = .@"try" },
+        .try_ptr, .try_ptr_cold => .{ .cond_br = .try_ptr },
+        .cond_br => .{ .cond_br = .cond_br },
+        .switch_br => .{ .switch_br = false },
+        .loop_switch_br => .{ .switch_br = true },
+    };
+}
+
+fn collectVarOperands(gpa: Allocator, air: &Air, inst: Air.Inst.Index, class: InstClass) Allocator.Error!unique ArrayList(Air.Inst.Ref) {
+    var ops = ArrayList(Air.Inst.Ref).init(gpa);
+    switch (class) {
+        .call => {
+            const c = air.unwrapCall(inst);
+            ops = try ops.ensureTotalCapacity(1 + c.args.len);
+            ops = ops.appendAssumeCapacity(c.callee);
+            ops = try ops.appendSlice(c.args);
+        },
+        .aggregate_init => {
+            const ty_pl = air.instData(inst).ty_pl;
+            const extra = air.extraData(Air.AggregateInit, ty_pl.payload);
+            const elems = air.refSlice(extra.end, extra.data.elems_len);
+            ops = try ops.appendSlice(elems);
+        },
+        .assembly => {
+            const ty_pl = air.instData(inst).ty_pl;
+            const extra = air.extraData(Air.Asm, ty_pl.payload);
+            const outputs = air.refSlice(extra.end, extra.data.flags.outputs_len);
+            const inputs = air.refSlice(extra.end + outputs.len, extra.data.inputs_len);
+            for (outputs) |out| {
+                if (out != .none) {
+                    ops = try ops.append(out);
+                }
+            }
+            ops = try ops.appendSlice(inputs);
+        },
+        .gig_spawn => {
+            const ty_pl = air.instData(inst).ty_pl;
+            const extra = air.extraData(Air.GigSpawn, ty_pl.payload);
+            const args = air.refSlice(extra.end, extra.data.args_len);
+            ops = try ops.append(extra.data.callee);
+            if (extra.data.handle != .none) {
+                ops = try ops.append(extra.data.handle);
+            }
+            ops = try ops.appendSlice(args);
+        },
+        else => unreachable,
+    }
+    return ops;
+}
+
+const CondBrParts = struct {
+    condition: Air.Inst.Ref,
+    then_body: []Air.Inst.Index,
+    else_body: []Air.Inst.Index,
+};
+
+fn unwrapCondBrParts(air: &Air, inst: Air.Inst.Index, kind: CondBrKind) CondBrParts {
+    return switch (kind) {
+        .cond_br => blk: {
+            const cb = air.unwrapCondBr(inst);
+            break :blk .{
+                .condition = cb.condition,
+                .then_body = cb.then_body,
+                .else_body = cb.else_body,
+            };
+        },
+        .@"try" => blk: {
+            const pl_op = air.instData(inst).pl_op;
+            const extra = air.extraData(Air.Try, pl_op.payload);
+            break :blk .{
+                .condition = pl_op.operand,
+                .then_body = &.{},
+                .else_body = air.bodySlice(extra.end, extra.data.body_len),
+            };
+        },
+        .try_ptr => blk: {
+            const ty_pl = air.instData(inst).ty_pl;
+            const extra = air.extraData(Air.TryPtr, ty_pl.payload);
+            break :blk .{
+                .condition = extra.data.ptr,
+                .then_body = &.{},
+                .else_body = air.bodySlice(extra.end, extra.data.body_len),
+            };
+        },
+    };
+}
+
+// ---- Pass 1: Loop analysis --------------------------------------------------------------------------
+
+fn analyzeBodyLoop(
+    s_in: unique LoopPassState,
+    air: &Air,
+    ip: &InternPool,
+    body: []Air.Inst.Index,
+) Allocator.Error!unique LoopPassState {
+    var s = move s_in;
+    var i: usize = body.len;
+    while (i != 0) {
+        i -= 1;
+        s = try analyzeInstLoopPass(move s, air, ip, body[i]);
+    }
+    return s;
+}
+
+fn analyzeOperandsLoop(
+    s_in: unique LoopPassState,
+    inst: Air.Inst.Index,
+    operands: [bpi - 1]Air.Inst.Ref,
+) Allocator.Error!unique LoopPassState {
+    var live_set = move s_in.live_set;
+    live_set, _ = live_set.remove(inst);
+    var i: usize = operands.len;
+    while (i > 0) {
+        i -= 1;
+        if (operands[i].toIndex()) |operand| {
+            live_set = try live_set.put(operand, {});
+        }
+    }
+    return .{
+        .gpa = s_in.gpa,
+        .breaks = move s_in.breaks,
+        .live_set = move live_set,
+        .loop_extra = move s_in.loop_extra,
+        .loop_special = move s_in.loop_special,
+    };
+}
+
+fn analyzeVarOperandsLoop(
+    s_in: unique LoopPassState,
+    inst: Air.Inst.Index,
+    ops: []Air.Inst.Ref,
+) Allocator.Error!unique LoopPassState {
+    if (ops.len <= bpi - 1) {
+        var buf: [bpi - 1]Air.Inst.Ref = .{ .none, .none, .none };
+        for (ops, 0..) |op, k| buf[k] = op;
+        return analyzeOperandsLoop(move s_in, inst, buf);
+    }
+    var live_set = move s_in.live_set;
+    var k: usize = ops.len;
+    while (k > bpi - 1) {
+        k -= 1;
+        if (ops[k].toIndex()) |operand| {
+            live_set = try live_set.put(operand, {});
+        }
+    }
+    const s2: unique LoopPassState = .{
+        .gpa = s_in.gpa,
+        .breaks = move s_in.breaks,
+        .live_set = move live_set,
+        .loop_extra = move s_in.loop_extra,
+        .loop_special = move s_in.loop_special,
+    };
+    return analyzeOperandsLoop(move s2, inst, .{ ops[0], ops[1], ops[2] });
+}
+
+fn writeLoopInfo(
+    s_in: unique LoopPassState,
+    inst: Air.Inst.Index,
+    old_breaks: unique AutoHashMap(Air.Inst.Index, void),
+    old_live: unique AutoHashMap(Air.Inst.Index, void),
+) Allocator.Error!unique LoopPassState {
+    const gpa = s_in.gpa;
+    var breaks = move s_in.breaks;
+    var live_set = move s_in.live_set;
+    var loop_extra = move s_in.loop_extra;
+    var loop_special = move s_in.loop_special;
+
+    breaks, _ = breaks.remove(inst);
+
+    const extra_index: u32 = @intCast(loop_extra.len);
+    const num_breaks: u32 = @intCast(breaks.count());
+    loop_extra = try loop_extra.ensureUnusedCapacity(1 + breaks.count());
+    loop_extra = loop_extra.appendAssumeCapacity(num_breaks);
+    {
+        var it = breaks.iterator();
+        while (true) {
+            it, const entry = it.next(&breaks);
+            const e = entry orelse break;
+            loop_extra = loop_extra.appendAssumeCapacity(@backingInt(e.key));
+        }
+    }
+
+    const num_live: u32 = @intCast(live_set.count());
+    loop_extra = try loop_extra.ensureUnusedCapacity(1 + live_set.count());
+    loop_extra = loop_extra.appendAssumeCapacity(num_live);
+    {
+        var it = live_set.iterator();
+        while (true) {
+            it, const entry = it.next(&live_set);
+            const e = entry orelse break;
+            loop_extra = loop_extra.appendAssumeCapacity(@backingInt(e.key));
+        }
+    }
+
+    loop_special = try loop_special.put(inst, extra_index);
+
+    {
+        var it = old_live.iterator();
+        while (true) {
+            it, const entry = it.next(&old_live);
+            const e = entry orelse break;
+            live_set = try live_set.put(e.key, {});
+        }
+    }
+    {
+        var it = old_breaks.iterator();
+        while (true) {
+            it, const entry = it.next(&old_breaks);
+            const e = entry orelse break;
+            breaks = try breaks.put(e.key, {});
+        }
+    }
+
+    return .{
+        .gpa = gpa,
+        .breaks = move breaks,
+        .live_set = move live_set,
+        .loop_extra = move loop_extra,
+        .loop_special = move loop_special,
+    };
+}
+
+fn analyzeInstLoopPass(
+    s_in: unique LoopPassState,
+    air: &Air,
+    ip: &InternPool,
+    inst: Air.Inst.Index,
+) Allocator.Error!unique LoopPassState {
+    const class = classifyInst(air, ip, inst);
+    switch (class) {
+        .ops => |operands| return analyzeOperandsLoop(move s_in, inst, operands),
+        .func_end => |operands| return analyzeOperandsLoop(move s_in, inst, operands),
+        .call, .aggregate_init, .assembly, .gig_spawn => {
+            const ops = try collectVarOperands(s_in.gpa, air, inst, class);
+            return analyzeVarOperandsLoop(move s_in, inst, ops.items());
+        },
+        .br, .switch_dispatch => {
+            const br = air.instData(inst).br;
+            var breaks = move s_in.breaks;
+            breaks = try breaks.put(br.block_inst, {});
+            const s2: unique LoopPassState = .{
+                .gpa = s_in.gpa,
+                .breaks = move breaks,
+                .live_set = move s_in.live_set,
+                .loop_extra = move s_in.loop_extra,
+                .loop_special = move s_in.loop_special,
+            };
+            return analyzeOperandsLoop(move s2, inst, .{ br.operand, .none, .none });
+        },
+        .repeat => {
+            const rep = air.instData(inst).repeat;
+            var breaks = move s_in.breaks;
+            breaks = try breaks.put(rep.loop_inst, {});
+            const s2: unique LoopPassState = .{
+                .gpa = s_in.gpa,
+                .breaks = move breaks,
+                .live_set = move s_in.live_set,
+                .loop_extra = move s_in.loop_extra,
+                .loop_special = move s_in.loop_special,
+            };
+            return analyzeOperandsLoop(move s2, inst, .{ .none, .none, .none });
+        },
+        .block => {
+            const block = air.unwrapBlock(inst);
+            var s = try analyzeOperandsLoop(move s_in, inst, .{ .none, .none, .none });
+            s = try analyzeBodyLoop(move s, air, ip, block.body);
+            var breaks = move s.breaks;
+            breaks, _ = breaks.remove(inst);
+            return .{
+                .gpa = s.gpa,
+                .breaks = move breaks,
+                .live_set = move s.live_set,
+                .loop_extra = move s.loop_extra,
+                .loop_special = move s.loop_special,
+            };
+        },
+        .dbg_inline_block => {
+            const ty_pl = air.instData(inst).ty_pl;
+            const extra = air.extraData(Air.DbgInlineBlock, ty_pl.payload);
+            const body = air.bodySlice(extra.end, extra.data.body_len);
+            var s = try analyzeOperandsLoop(move s_in, inst, .{ .none, .none, .none });
+            s = try analyzeBodyLoop(move s, air, ip, body);
+            var breaks = move s.breaks;
+            breaks, _ = breaks.remove(inst);
+            return .{
+                .gpa = s.gpa,
+                .breaks = move breaks,
+                .live_set = move s.live_set,
+                .loop_extra = move s.loop_extra,
+                .loop_special = move s.loop_special,
+            };
+        },
+        .loop => {
+            const block = air.unwrapBlock(inst);
+            const s1 = try analyzeOperandsLoop(move s_in, inst, .{ .none, .none, .none });
+            const gpa = s1.gpa;
+            const old_breaks = move s1.breaks;
+            const old_live = move s1.live_set;
+            var s2: unique LoopPassState = .{
+                .gpa = gpa,
+                .breaks = AutoHashMap(Air.Inst.Index, void).init(gpa),
+                .live_set = AutoHashMap(Air.Inst.Index, void).init(gpa),
+                .loop_extra = move s1.loop_extra,
+                .loop_special = move s1.loop_special,
+            };
+            s2 = try analyzeBodyLoop(move s2, air, ip, block.body);
+            return writeLoopInfo(move s2, inst, move old_breaks, move old_live);
+        },
+        .cond_br => |kind| {
+            const parts = unwrapCondBrParts(air, inst, kind);
+            var s = try analyzeBodyLoop(move s_in, air, ip, parts.then_body);
+            s = try analyzeBodyLoop(move s, air, ip, parts.else_body);
+            return analyzeOperandsLoop(move s, inst, .{ parts.condition, .none, .none });
+        },
+        .switch_br => |is_dispatch_loop| {
+            const sb = air.unwrapSwitchBr(inst);
+            if (!is_dispatch_loop) {
+                var s = move s_in;
+                var it = sb.iterateCases(air);
+                while (true) {
+                    it, const maybe_case = it.next();
+                    const c = maybe_case orelse break;
+                    s = try analyzeBodyLoop(move s, air, ip, c.body);
+                }
+                s = try analyzeBodyLoop(move s, air, ip, it.elseBody());
+                return analyzeOperandsLoop(move s, inst, .{ sb.operand, .none, .none });
+            }
+
+            const gpa = s_in.gpa;
+            const old_breaks = move s_in.breaks;
+            const old_live = move s_in.live_set;
+            var s2: unique LoopPassState = .{
+                .gpa = gpa,
+                .breaks = AutoHashMap(Air.Inst.Index, void).init(gpa),
+                .live_set = AutoHashMap(Air.Inst.Index, void).init(gpa),
+                .loop_extra = move s_in.loop_extra,
+                .loop_special = move s_in.loop_special,
+            };
+            var it = sb.iterateCases(air);
+            while (true) {
+                it, const maybe_case = it.next();
+                const c = maybe_case orelse break;
+                s2 = try analyzeBodyLoop(move s2, air, ip, c.body);
+            }
+            s2 = try analyzeBodyLoop(move s2, air, ip, it.elseBody());
+            s2 = try writeLoopInfo(move s2, inst, move old_breaks, move old_live);
+            return analyzeOperandsLoop(move s2, inst, .{ sb.operand, .none, .none });
+        },
+    }
+}
+
+// ---- Pass 2: Main liveness analysis -----------------------------------------------------------------
+
+fn analyzeBodyMain(
+    s_in: unique MainPassState,
+    air: &Air,
+    ip: &InternPool,
+    body: []Air.Inst.Index,
+) Allocator.Error!unique MainPassState {
+    var s = move s_in;
+    var i: usize = body.len;
+    while (i != 0) {
+        i -= 1;
+        s = try analyzeInstMain(move s, air, ip, body[i]);
+    }
+    return s;
+}
+
+fn analyzeOperandsMain(
+    s_in: unique MainPassState,
+    air: &Air,
+    ip: &InternPool,
+    inst: Air.Inst.Index,
+    operands: [bpi - 1]Air.Inst.Ref,
+) Allocator.Error!unique MainPassState {
+    var live_set = move s_in.live_set;
+    var tomb_bits = move s_in.tomb_bits;
+
+    live_set, const prev_live = live_set.remove(inst);
+    const immediate_death = prev_live == null;
+
+    var bits: Bpi = @as(Bpi, @intFromBool(immediate_death)) << (bpi - 1);
+
+    if (!immediate_death or mustLower(air, inst, ip)) {
+        var i: usize = operands.len;
+        while (i > 0) {
+            i -= 1;
+            const operand = operands[i].toIndex() orelse continue;
+            const mask: Bpi = @as(Bpi, 1) << @as(OperandInt, @intCast(i));
+            live_set, const prev = try live_set.fetchPut(operand, {});
+            if (prev == null) {
+                bits |= mask;
+            }
+        }
+    }
+
+    const idx: usize = @backingInt(inst);
+    const per_word = @bitSizeOf(usize) / bpi;
+    const usize_index = (idx * bpi) / @bitSizeOf(usize);
+    const shift: Log2Int(usize) = @intCast((idx % per_word) * bpi);
+    tomb_bits = tomb_bits.set(usize_index, tomb_bits.items()[usize_index] | (@as(usize, bits) << shift));
+
+    return .{
+        .gpa = s_in.gpa,
+        .tomb_bits = move tomb_bits,
+        .special = move s_in.special,
+        .extra = move s_in.extra,
+        .live_set = move live_set,
+        .scope_meta = move s_in.scope_meta,
+        .scope_insts = move s_in.scope_insts,
+        .loop_extra = move s_in.loop_extra,
+        .loop_special = move s_in.loop_special,
+    };
+}
+
+fn analyzeVarOperandsMain(
+    s_in: unique MainPassState,
+    air: &Air,
+    ip: &InternPool,
+    inst: Air.Inst.Index,
+    ops: []Air.Inst.Ref,
+) Allocator.Error!unique MainPassState {
+    if (ops.len <= bpi - 1) {
+        var buf: [bpi - 1]Air.Inst.Ref = .{ .none, .none, .none };
+        for (ops, 0..) |op, k| buf[k] = op;
+        return analyzeOperandsMain(move s_in, air, ip, inst, buf);
+    }
+
+    const gpa = s_in.gpa;
+    const will_die_immediately = !s_in.live_set.contains(inst);
+    const extra_operands = ops.len - (bpi - 1);
+    const max_extra_tombs = (extra_operands + 30) / 31;
+
+    var extra_tombs = ArrayList(u32).init(gpa);
+    extra_tombs = try extra_tombs.appendNTimes(0, max_extra_tombs);
+
+    var live_set = move s_in.live_set;
+    var extra = move s_in.extra;
+    var special = move s_in.special;
+
+    if (!will_die_immediately or mustLower(air, inst, ip)) {
+        var k: usize = ops.len;
+        while (k > bpi - 1) {
+            k -= 1;
+            const operand = ops[k].toIndex() orelse continue;
+            live_set, const prev = try live_set.fetchPut(operand, {});
+            if (prev == null) {
+                const extra_word = (k - (bpi - 1)) / 31;
+                const extra_bit: u5 = @intCast((k - (bpi - 1)) - extra_word * 31);
+                extra_tombs = extra_tombs.set(extra_word, extra_tombs.items()[extra_word] | (@as(u32, 1) << extra_bit));
+            }
+        }
+    }
+
+    var num: usize = extra_tombs.len;
+    while (num > 1) {
+        if (@as(u31, @truncate(extra_tombs.items()[num - 1])) != 0) break;
+        num -= 1;
+    }
+    extra_tombs = extra_tombs.set(num - 1, extra_tombs.items()[num - 1] | (@as(u32, 1) << 31));
+
+    const extra_index: u32 = @intCast(extra.len);
+    extra = try extra.appendSlice(extra_tombs.items()[0..num]);
+    special = try special.put(inst, extra_index);
+
+    const s2: unique MainPassState = .{
+        .gpa = gpa,
+        .tomb_bits = move s_in.tomb_bits,
+        .special = move special,
+        .extra = move extra,
+        .live_set = move live_set,
+        .scope_meta = move s_in.scope_meta,
+        .scope_insts = move s_in.scope_insts,
+        .loop_extra = move s_in.loop_extra,
+        .loop_special = move s_in.loop_special,
+    };
+    return analyzeOperandsMain(move s2, air, ip, inst, .{ ops[0], ops[1], ops[2] });
+}
+
+fn findScopeMeta(metas: []ScopeMeta, target_inst: Air.Inst.Index) ScopeMeta {
+    var i: usize = metas.len;
+    while (i > 0) {
+        i -= 1;
+        if (metas[i].inst == target_inst) return metas[i];
+    }
+    unreachable;
+}
+
+fn resetLiveSetToScope(
+    s_in: unique MainPassState,
+    target_inst: Air.Inst.Index,
+) Allocator.Error!unique MainPassState {
+    const meta = findScopeMeta(s_in.scope_meta.items(), target_inst);
+    var live_set = move s_in.live_set;
+    const scope_insts = move s_in.scope_insts;
+
+    live_set = live_set.clearRetainingCapacity();
+    live_set = try live_set.ensureTotalCapacity(meta.len);
+    for (scope_insts.items()[meta.start..][0..meta.len]) |alive| {
+        live_set = live_set.putAssumeCapacity(alive, {});
+    }
+
+    return .{
+        .gpa = s_in.gpa,
+        .tomb_bits = move s_in.tomb_bits,
+        .special = move s_in.special,
+        .extra = move s_in.extra,
+        .live_set = move live_set,
+        .scope_meta = move s_in.scope_meta,
+        .scope_insts = move scope_insts,
+        .loop_extra = move s_in.loop_extra,
+        .loop_special = move s_in.loop_special,
+    };
+}
+
+fn pushCurrentLiveAsScope(
+    s_in: unique MainPassState,
+    inst: Air.Inst.Index,
+) Allocator.Error!unique MainPassState {
+    var live_set = move s_in.live_set;
+    var scope_meta = move s_in.scope_meta;
+    var scope_insts = move s_in.scope_insts;
+
+    const start = scope_insts.len;
+    scope_insts = try scope_insts.ensureUnusedCapacity(live_set.count());
+    {
+        var it = live_set.iterator();
+        while (true) {
+            it, const entry = it.next(&live_set);
+            const e = entry orelse break;
+            scope_insts = scope_insts.appendAssumeCapacity(e.key);
+        }
+    }
+    const len = scope_insts.len - start;
+    scope_meta = try scope_meta.append(.{
+        .inst = inst,
+        .start = start,
+        .len = len,
+    });
+    live_set = live_set.clearRetainingCapacity();
+
+    return .{
+        .gpa = s_in.gpa,
+        .tomb_bits = move s_in.tomb_bits,
+        .special = move s_in.special,
+        .extra = move s_in.extra,
+        .live_set = move live_set,
+        .scope_meta = move scope_meta,
+        .scope_insts = move scope_insts,
+        .loop_extra = move s_in.loop_extra,
+        .loop_special = move s_in.loop_special,
+    };
+}
+
+fn popScope(s_in: unique MainPassState, expected_inst: Air.Inst.Index) unique MainPassState {
+    var scope_meta = move s_in.scope_meta;
+    var scope_insts = move s_in.scope_insts;
+    scope_meta, const popped = scope_meta.pop();
+    const meta = popped.?;
+    assert(meta.inst == expected_inst);
+    scope_insts = scope_insts.shrinkRetainingCapacity(meta.start);
+    return .{
+        .gpa = s_in.gpa,
+        .tomb_bits = move s_in.tomb_bits,
+        .special = move s_in.special,
+        .extra = move s_in.extra,
+        .live_set = move s_in.live_set,
+        .scope_meta = move scope_meta,
+        .scope_insts = move scope_insts,
+        .loop_extra = move s_in.loop_extra,
+        .loop_special = move s_in.loop_special,
+    };
+}
+
+fn resolveLoopLiveSet(
+    s_in: unique MainPassState,
+    inst: Air.Inst.Index,
+) Allocator.Error!unique MainPassState {
+    var loop_special = move s_in.loop_special;
+    const loop_extra = move s_in.loop_extra;
+    var live_set = move s_in.live_set;
+    const scope_meta = move s_in.scope_meta;
+    const scope_insts = move s_in.scope_insts;
+
+    loop_special, const maybe_extra_idx = loop_special.remove(inst);
+    const extra_idx: usize = maybe_extra_idx.?;
+    const old_ex = loop_extra.items();
+
+    const num_breaks: usize = old_ex[extra_idx];
+    const breaks = sliceCastInstIndex(old_ex[extra_idx + 1 ..][0..num_breaks]);
+
+    const num_loop_live: usize = old_ex[extra_idx + 1 + num_breaks];
+    const loop_live = sliceCastInstIndex(old_ex[extra_idx + 2 + num_breaks ..][0..num_loop_live]);
+
+    live_set = live_set.clearRetainingCapacity();
+    live_set = try live_set.ensureTotalCapacity(loop_live.len);
+    for (loop_live) |alive| {
+        live_set = live_set.putAssumeCapacity(alive, {});
+    }
+
+    for (breaks) |block_inst| {
+        const meta = findScopeMeta(scope_meta.items(), block_inst);
+        for (scope_insts.items()[meta.start..][0..meta.len]) |alive| {
+            live_set = try live_set.put(alive, {});
+        }
+    }
+
+    return .{
+        .gpa = s_in.gpa,
+        .tomb_bits = move s_in.tomb_bits,
+        .special = move s_in.special,
+        .extra = move s_in.extra,
+        .live_set = move live_set,
+        .scope_meta = move scope_meta,
+        .scope_insts = move scope_insts,
+        .loop_extra = move loop_extra,
+        .loop_special = move loop_special,
+    };
+}
+
+fn analyzeBlockMain(
+    s_in: unique MainPassState,
+    air: &Air,
+    ip: &InternPool,
+    inst: Air.Inst.Index,
+    ty: Type,
+    body: []Air.Inst.Index,
+) Allocator.Error!unique MainPassState {
+    var s = try analyzeOperandsMain(move s_in, air, ip, inst, .{ .none, .none, .none });
+    s = try pushCurrentLiveAsScope(move s, inst);
+    s = try analyzeBodyMain(move s, air, ip, body);
+
+    if (!ty.isNoReturn(ip)) {
+        const gpa = s.gpa;
+        const meta = findScopeMeta(s.scope_meta.items(), inst);
+        var post_set = AutoHashMap(Air.Inst.Index, void).init(gpa);
+        post_set = try post_set.ensureTotalCapacity(meta.len);
+        for (s.scope_insts.items()[meta.start..][0..meta.len]) |alive| {
+            post_set = post_set.putAssumeCapacity(alive, {});
+        }
+
+        const live_set = move s.live_set;
+        var extra = move s.extra;
+        var special = move s.special;
+
+        const num_deaths: u32 = @intCast(live_set.count() - meta.len);
+        extra = try extra.ensureUnusedCapacity(1 + @as(usize, num_deaths));
+        const extra_index: u32 = @intCast(extra.len);
+        extra = extra.appendAssumeCapacity(num_deaths);
+
+        var measured_num: u32 = 0;
+        {
+            var it = live_set.iterator();
+            while (true) {
+                it, const entry = it.next(&live_set);
+                const e = entry orelse break;
+                if (!post_set.contains(e.key)) {
+                    extra = extra.appendAssumeCapacity(@backingInt(e.key));
+                    measured_num += 1;
+                }
+            }
+        }
+        assert(measured_num == num_deaths);
+        special = try special.put(inst, extra_index);
+
+        s = .{
+            .gpa = gpa,
+            .tomb_bits = move s.tomb_bits,
+            .special = move special,
+            .extra = move extra,
+            .live_set = move live_set,
+            .scope_meta = move s.scope_meta,
+            .scope_insts = move s.scope_insts,
+            .loop_extra = move s.loop_extra,
+            .loop_special = move s.loop_special,
+        };
+    }
+
+    return popScope(move s, inst);
+}
+
+fn analyzeCondBrMain(
+    s_in: unique MainPassState,
+    air: &Air,
+    ip: &InternPool,
+    inst: Air.Inst.Index,
+    kind: CondBrKind,
+) Allocator.Error!unique MainPassState {
+    const parts = unwrapCondBrParts(air, inst, kind);
+    const gpa = s_in.gpa;
+
+    var s = try analyzeBodyMain(move s_in, air, ip, parts.then_body);
+    var then_live = move s.live_set;
+    s = .{
+        .gpa = gpa,
+        .tomb_bits = move s.tomb_bits,
+        .special = move s.special,
+        .extra = move s.extra,
+        .live_set = AutoHashMap(Air.Inst.Index, void).init(gpa),
+        .scope_meta = move s.scope_meta,
+        .scope_insts = move s.scope_insts,
+        .loop_extra = move s.loop_extra,
+        .loop_special = move s.loop_special,
+    };
+
+    s = try analyzeBodyMain(move s, air, ip, parts.else_body);
+    var else_live = move s.live_set;
+
+    var then_mirrored = ArrayList(Air.Inst.Index).init(gpa);
+    var else_mirrored = ArrayList(Air.Inst.Index).init(gpa);
+
+    {
+        var it = then_live.iterator();
+        while (true) {
+            it, const entry = it.next(&then_live);
+            const e = entry orelse break;
+            else_live, const existed = else_live.remove(e.key);
+            if (existed != null) continue;
+            switch (kind) {
+                .cond_br => {},
+                .@"try", .try_ptr => if (e.key == inst) continue,
+            }
+            else_mirrored = try else_mirrored.append(e.key);
+        }
+    }
+    {
+        var it = else_live.iterator();
+        while (true) {
+            it, const entry = it.next(&else_live);
+            const e = entry orelse break;
+            then_mirrored = try then_mirrored.append(e.key);
+            then_live = try then_live.put(e.key, {});
+        }
+    }
+
+    var extra = move s.extra;
+    var special = move s.special;
+    const then_death_count: u32 = @intCast(then_mirrored.len);
+    const else_death_count: u32 = @intCast(else_mirrored.len);
+    extra = try extra.ensureUnusedCapacity(2 + then_mirrored.len + else_mirrored.len);
+    const extra_index: u32 = @intCast(extra.len);
+    extra = extra.appendAssumeCapacity(then_death_count);
+    extra = extra.appendAssumeCapacity(else_death_count);
+    for (then_mirrored.items()) |d| {
+        extra = extra.appendAssumeCapacity(@backingInt(d));
+    }
+    for (else_mirrored.items()) |d| {
+        extra = extra.appendAssumeCapacity(@backingInt(d));
+    }
+    special = try special.put(inst, extra_index);
+
+    const s_out: unique MainPassState = .{
+        .gpa = gpa,
+        .tomb_bits = move s.tomb_bits,
+        .special = move special,
+        .extra = move extra,
+        .live_set = move then_live,
+        .scope_meta = move s.scope_meta,
+        .scope_insts = move s.scope_insts,
+        .loop_extra = move s.loop_extra,
+        .loop_special = move s.loop_special,
+    };
+    return analyzeOperandsMain(move s_out, air, ip, inst, .{ parts.condition, .none, .none });
+}
+
+const CaseLiveSpan = struct {
+    start: usize,
+    len: usize,
+};
+
+fn analyzeSwitchBrMain(
+    s_in: unique MainPassState,
+    air: &Air,
+    ip: &InternPool,
+    inst: Air.Inst.Index,
+    is_dispatch_loop: bool,
+) Allocator.Error!unique MainPassState {
+    const sb = air.unwrapSwitchBr(inst);
+    const gpa = s_in.gpa;
+    const ncases: usize = sb.cases_len;
+    const total_prongs = ncases + 1;
+
+    var s = move s_in;
+    if (is_dispatch_loop) {
+        s = try resolveLoopLiveSet(move s, inst);
+        s = try pushCurrentLiveAsScope(move s, inst);
+    }
+
+    var case_spans = ArrayList(CaseLiveSpan).init(gpa);
+    case_spans = try case_spans.appendNTimes(.{ .start = 0, .len = 0 }, total_prongs);
+    var case_insts = ArrayList(Air.Inst.Index).init(gpa);
+    var all_alive = AutoHashMap(Air.Inst.Index, void).init(gpa);
+
+    var it = sb.iterateCases(air);
+    while (true) {
+        it, const maybe_case = it.next();
+        const c = maybe_case orelse break;
+        s = try analyzeBodyMain(move s, air, ip, c.body);
+        var branch_live = move s.live_set;
+        const start = case_insts.len;
+        {
+            var bit = branch_live.iterator();
+            while (true) {
+                bit, const entry = bit.next(&branch_live);
+                const e = entry orelse break;
+                case_insts = try case_insts.append(e.key);
+                all_alive = try all_alive.put(e.key, {});
+            }
+        }
+        case_spans = case_spans.set(c.idx, .{ .start = start, .len = case_insts.len - start });
+        branch_live = branch_live.clearRetainingCapacity();
+        s = .{
+            .gpa = gpa,
+            .tomb_bits = move s.tomb_bits,
+            .special = move s.special,
+            .extra = move s.extra,
+            .live_set = move branch_live,
+            .scope_meta = move s.scope_meta,
+            .scope_insts = move s.scope_insts,
+            .loop_extra = move s.loop_extra,
+            .loop_special = move s.loop_special,
+        };
+    }
+
+    // Else prong (`ncases`)
+    {
+        s = try analyzeBodyMain(move s, air, ip, it.elseBody());
+        const branch_live = move s.live_set;
+        const start = case_insts.len;
+        {
+            var bit = branch_live.iterator();
+            while (true) {
+                bit, const entry = bit.next(&branch_live);
+                const e = entry orelse break;
+                case_insts = try case_insts.append(e.key);
+                all_alive = try all_alive.put(e.key, {});
+            }
+        }
+        case_spans = case_spans.set(ncases, .{ .start = start, .len = case_insts.len - start });
+    }
+
+    // Compute mirrored deaths for each prong (`0..ncases` and `ncases` = else):
+    var prong_set = AutoHashMap(Air.Inst.Index, void).init(gpa);
+    var else_deaths = ArrayList(u32).init(gpa);
+
+    var extra = move s.extra;
+    var special = move s.special;
+
+    // First compute `else_deaths` (`ncases`) so we know `else_death_count` for `SwitchBr` header:
+    {
+        const sp = case_spans.items()[ncases];
+        prong_set = try prong_set.ensureTotalCapacity(sp.len);
+        for (case_insts.items()[sp.start..][0..sp.len]) |alive| {
+            prong_set = prong_set.putAssumeCapacity(alive, {});
+        }
+        var ait = all_alive.iterator();
+        while (true) {
+            ait, const entry = ait.next(&all_alive);
+            const e = entry orelse break;
+            if (!prong_set.contains(e.key)) {
+                else_deaths = try else_deaths.append(@backingInt(e.key));
+            }
+        }
+    }
+
+    const else_death_count: u32 = @intCast(else_deaths.len);
+    const extra_index: u32 = @intCast(extra.len);
+    extra = try extra.append(else_death_count);
+
+    var prong_deaths = ArrayList(u32).init(gpa);
+
+    var case_idx: usize = 0;
+    while (case_idx < ncases) : (case_idx += 1) {
+        prong_set = prong_set.clearRetainingCapacity();
+        prong_deaths = prong_deaths.clearRetainingCapacity();
+        const sp = case_spans.items()[case_idx];
+        prong_set = try prong_set.ensureTotalCapacity(sp.len);
+        for (case_insts.items()[sp.start..][0..sp.len]) |alive| {
+            prong_set = prong_set.putAssumeCapacity(alive, {});
+        }
+        var ait = all_alive.iterator();
+        while (true) {
+            ait, const entry = ait.next(&all_alive);
+            const e = entry orelse break;
+            if (!prong_set.contains(e.key)) {
+                prong_deaths = try prong_deaths.append(@backingInt(e.key));
+            }
+        }
+        extra = try extra.ensureUnusedCapacity(1 + prong_deaths.len);
+        extra = extra.appendAssumeCapacity(@intCast(prong_deaths.len));
+        extra = try extra.appendSlice(prong_deaths.items());
+    }
+
+    extra = try extra.appendSlice(else_deaths.items());
+    special = try special.put(inst, extra_index);
+
+    var s_out: unique MainPassState = .{
+        .gpa = gpa,
+        .tomb_bits = move s.tomb_bits,
+        .special = move special,
+        .extra = move extra,
+        .live_set = move all_alive,
+        .scope_meta = move s.scope_meta,
+        .scope_insts = move s.scope_insts,
+        .loop_extra = move s.loop_extra,
+        .loop_special = move s.loop_special,
+    };
+    if (is_dispatch_loop) {
+        s_out = popScope(move s_out, inst);
+    }
+    return analyzeOperandsMain(move s_out, air, ip, inst, .{ sb.operand, .none, .none });
+}
+
+fn analyzeInstMain(
+    s_in: unique MainPassState,
+    air: &Air,
+    ip: &InternPool,
+    inst: Air.Inst.Index,
+) Allocator.Error!unique MainPassState {
+    const class = classifyInst(air, ip, inst);
+    switch (class) {
+        .ops => |operands| return analyzeOperandsMain(move s_in, air, ip, inst, operands),
+        .func_end => |operands| {
+            var live_set = move s_in.live_set;
+            live_set = live_set.clearRetainingCapacity();
+            const s2: unique MainPassState = .{
+                .gpa = s_in.gpa,
+                .tomb_bits = move s_in.tomb_bits,
+                .special = move s_in.special,
+                .extra = move s_in.extra,
+                .live_set = move live_set,
+                .scope_meta = move s_in.scope_meta,
+                .scope_insts = move s_in.scope_insts,
+                .loop_extra = move s_in.loop_extra,
+                .loop_special = move s_in.loop_special,
+            };
+            return analyzeOperandsMain(move s2, air, ip, inst, operands);
+        },
+        .call, .aggregate_init, .assembly, .gig_spawn => {
+            const ops = try collectVarOperands(s_in.gpa, air, inst, class);
+            return analyzeVarOperandsMain(move s_in, air, ip, inst, ops.items());
+        },
+        .br, .switch_dispatch => {
+            const br = air.instData(inst).br;
+            const s2 = try resetLiveSetToScope(move s_in, br.block_inst);
+            return analyzeOperandsMain(move s2, air, ip, inst, .{ br.operand, .none, .none });
+        },
+        .repeat => {
+            const rep = air.instData(inst).repeat;
+            const s2 = try resetLiveSetToScope(move s_in, rep.loop_inst);
+            return analyzeOperandsMain(move s2, air, ip, inst, .{ .none, .none, .none });
+        },
+        .block => {
+            const block = air.unwrapBlock(inst);
+            return analyzeBlockMain(move s_in, air, ip, inst, block.ty, block.body);
+        },
+        .dbg_inline_block => {
+            const ty_pl = air.instData(inst).ty_pl;
+            const extra = air.extraData(Air.DbgInlineBlock, ty_pl.payload);
+            const body = air.bodySlice(extra.end, extra.data.body_len);
+            return analyzeBlockMain(move s_in, air, ip, inst, ty_pl.ty, body);
+        },
+        .loop => {
+            const block = air.unwrapBlock(inst);
+            var s = try analyzeOperandsMain(move s_in, air, ip, inst, .{ .none, .none, .none });
+            s = try resolveLoopLiveSet(move s, inst);
+            s = try pushCurrentLiveAsScope(move s, inst);
+            s = try analyzeBodyMain(move s, air, ip, block.body);
+            return popScope(move s, inst);
+        },
+        .cond_br => |kind| return analyzeCondBrMain(move s_in, air, ip, inst, kind),
+        .switch_br => |is_dispatch_loop| return analyzeSwitchBrMain(move s_in, air, ip, inst, is_dispatch_loop),
+    }
+}
+
+// ---- Unit tests -------------------------------------------------------------------------------------
+
+fn idxOf(i: u32) Air.Inst.Index {
+    return @fromBackingInt(i);
+}
+
+fn makeAir(gpa: Allocator, tags_in: []Air.Inst.Tag, datas_in: []Air.Inst.Data, extra_in: []u32) Allocator.Error!unique Air {
+    const tags = try gpa.dupe(Air.Inst.Tag, tags_in);
+    const datas = gpa.dupe(Air.Inst.Data, datas_in) catch |err| {
+        gpa.free(Air.Inst.Tag, move tags);
+        return err;
+    };
+    const ex = gpa.dupe(u32, extra_in) catch |err| {
+        gpa.free(Air.Inst.Tag, move tags);
+        gpa.free(Air.Inst.Data, move datas);
+        return err;
+    };
+    return .{
+        .alloc = gpa,
+        .inst_tags = move tags,
+        .inst_datas = move datas,
+        .extra = move ex,
+    };
+}
+
+test "Liveness: diamond cond_br mirrored deaths and block deaths" {
+    const gpa = std.testing.allocator;
+    const ip = try InternPool.init(gpa);
+
+    // %0 = arg(bool, 0)
+    // %1 = arg(u32, 1)
+    // %2 = arg(u32, 2)
+    // %3 = add(%1, %2)   -- unused pure op => immediate death, does NOT keep %1/%2 alive!
+    // %4 = block(u32, {
+    //   %5 = cond_br(%0, {
+    //     %6 = br(%4, %1)  -- %2 dies at start of then branch; %1 dies at %6
+    //   }, {
+    //     %7 = br(%4, %2)  -- %1 dies at start of else branch; %2 dies at %7
+    //   })
+    // })
+    // %8 = ret(%4)
+    const tags = [_]Air.Inst.Tag{
+        .arg,     .arg, .arg, .add, .block,
+        .cond_br, .br,  .br,  .ret,
+    };
+    const datas = [_]Air.Inst.Data{
+        .{ .arg = .{ .ty = Type.bool, .gir_param_index = 0 } },
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 1 } },
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 2 } },
+        .{ .bin_op = .{ .lhs = idxOf(1).toRef(), .rhs = idxOf(2).toRef() } },
+        .{ .ty_pl = .{ .ty = Type.u32, .payload = 7 } },
+        .{ .pl_op = .{ .operand = idxOf(0).toRef(), .payload = 9 } },
+        .{ .br = .{ .block_inst = idxOf(4), .operand = idxOf(1).toRef() } },
+        .{ .br = .{ .block_inst = idxOf(4), .operand = idxOf(2).toRef() } },
+        .{ .un_op = idxOf(4).toRef() },
+    };
+    // extra:
+    // [0]: 1 (main_block at 1)
+    // [1]: 5 (main body len), [2..7]: 0, 1, 2, 3, 4, 8 -> len 6:
+    const extra = [_]u32{
+        1, // [0] main_block index
+        6, 0, 1, 2, 3, 4, 8, // [1..8] main Block
+        1, 5, // [8..10] %4 Block: len=1, body=[5]
+        1, 1, 0, 6, 7, // [10..15] %5 CondBr: then_len=1, else_len=1, hints=0, then=[6], else=[7]
+    };
+    var patched_datas = datas;
+    patched_datas[4] = .{ .ty_pl = .{ .ty = Type.u32, .payload = 8 } };
+    patched_datas[5] = .{ .pl_op = .{ .operand = idxOf(0).toRef(), .payload = 10 } };
+
+    const air = try makeAir(gpa, &tags, &patched_datas, &extra);
+    defer air.deinit();
+
+    const liveness = try Liveness.analyze(gpa, &air, &ip);
+    defer liveness.deinit();
+
+    // %3 is unused pure add
+    try std.testing.expect(liveness.isUnused(idxOf(3)));
+    try std.testing.expect(!liveness.dies(idxOf(3), 0));
+    try std.testing.expect(!liveness.dies(idxOf(3), 1));
+
+    // %0 dies at cond_br(%0, ...)
+    try std.testing.expect(liveness.dies(idxOf(5), 0));
+    const cb = liveness.getCondBr(idxOf(5));
+    try std.testing.expectEqualSlices(Air.Inst.Index, &.{idxOf(2)}, cb.then_deaths);
+    try std.testing.expectEqualSlices(Air.Inst.Index, &.{idxOf(1)}, cb.else_deaths);
+
+    // %1 dies at %6, %2 dies at %7, %4 dies at %8
+    try std.testing.expect(liveness.dies(idxOf(6), 0));
+    try std.testing.expect(liveness.dies(idxOf(7), 0));
+    try std.testing.expect(liveness.dies(idxOf(8), 0));
+
+    // Block %4 kills %0, %1, %2 inside its body
+    const blk_deaths = liveness.getBlock(idxOf(4));
+    try std.testing.expectEqual(@as(usize, 3), blk_deaths.deaths.len);
+}
+
+test "Liveness: loop live-across set and switch_br + big tomb" {
+    const gpa = std.testing.allocator;
+    const ip = try InternPool.init(gpa);
+
+    // %0 = arg(u32, 0) -- loop-carried invariant used inside loop -> must NOT die on first iteration!
+    // %1 = arg(u32, 1) -- switch condition
+    // %2 = block(u32, {
+    //   %3 = loop(noreturn, {
+    //     %4 = add(%0, %0)
+    //     %5 = switch_br(%1, [0] => { %6 = repeat(%3) }, else => { %7 = br(%2, %4) })
+    //   })
+    // })
+    // %8 = aggregate_init([5]u32 placeholder, [%2, %2, %2, %2, %2]) -- 5 operands (> bpi - 1)
+    // %9 = ret(%2) -- wait: let's return %8's first or use %8 in ret so %8 is live!
+    const tags = [_]Air.Inst.Tag{
+        .arg,       .arg,    .block, .loop,           .add,
+        .switch_br, .repeat, .br,    .aggregate_init, .ret,
+    };
+    const datas = [_]Air.Inst.Data{
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 0 } },
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 1 } },
+        .{ .ty_pl = .{ .ty = Type.u32, .payload = 7 } }, // %2 block
+        .{ .ty_pl = .{ .ty = Type.noreturn, .payload = 9 } }, // %3 loop
+        .{ .bin_op = .{ .lhs = idxOf(0).toRef(), .rhs = idxOf(0).toRef() } }, // %4
+        .{ .pl_op = .{ .operand = idxOf(1).toRef(), .payload = 12 } }, // %5 switch_br
+        .{ .repeat = .{ .loop_inst = idxOf(3) } }, // %6
+        .{ .br = .{ .block_inst = idxOf(2), .operand = idxOf(4).toRef() } }, // %7
+        .{ .ty_pl = .{ .ty = Type.fromInterned(.vector_4_u32_type), .payload = 20 } }, // %8 aggregate_init (4 elems)
+        .{ .un_op = idxOf(8).toRef() }, // %9 ret(%8)
+    };
+    const r2: u32 = @backingInt(idxOf(2).toRef());
+    const extra = [_]u32{
+        1, // [0] main_block
+        5, 0, 1, 2, 8, 9, // [1..7] main body: %0, %1, %2, %8, %9
+        1, 3, // [7..9] %2 block body: [%3]
+        2,                              4, 5, // [9..12] %3 loop body: [%4, %5]
+        // [12..20] %5 SwitchBr: cases_len=1, else_body_len=1, hint_words=1, Case0(items=1, ranges=0, body=1, item=@zero, body=[%6]), else=[%7]
+        1,                              1, 0,
+        1,                              0, 1,
+        @backingInt(Air.Inst.Ref.zero), 6, 7,
+        // [21..26] AggregateInit: elems_len=4, [r2, r2, r2, r2]
+    };
+    // Fix payload offset of %8 to 21:
+    var fixed_datas = datas;
+    fixed_datas[8] = .{ .ty_pl = .{ .ty = Type.fromInterned(.vector_4_u32_type), .payload = 21 } };
+    var extra_list = ArrayList(u32).init(gpa);
+    extra_list = try extra_list.appendSlice(&extra);
+    extra_list = try extra_list.appendSlice(&.{ 4, r2, r2, r2, r2 });
+
+    const air = try makeAir(gpa, &tags, &fixed_datas, extra_list.items());
+    defer air.deinit();
+
+    const liveness = try Liveness.analyze(gpa, &air, &ip);
+    defer liveness.deinit();
+
+    // %0 and %1 are live across the loop back-edge (%6 = repeat(%3)), so neither dies inside %4 or %5's condition!
+    try std.testing.expect(!liveness.dies(idxOf(4), 0));
+    try std.testing.expect(!liveness.dies(idxOf(4), 1));
+    try std.testing.expect(!liveness.dies(idxOf(5), 0));
+
+    // In %5 switch_br:
+    // Case 0 repeats %3 (needs %0 and %1 alive, kills %4!).
+    // Else exits %2 (kills %0 and %1 at start of else, then %4 dies at %7!).
+    const sb_table = try liveness.getSwitchBr(gpa, idxOf(5), 2);
+    defer sb_table.deinit();
+    try std.testing.expectEqualSlices(Air.Inst.Index, &.{idxOf(4)}, sb_table.deaths(&liveness, 0));
+    try std.testing.expectEqual(@as(usize, 2), sb_table.deaths(&liveness, 1).len);
+    try std.testing.expect(liveness.dies(idxOf(7), 0));
+
+    // %8 uses %2 four times (indices 0, 1, 2, 3): only the LAST operand (index 3, in big tomb!) kills %2!
+    try std.testing.expect(!liveness.dies(idxOf(8), 0));
+    try std.testing.expect(!liveness.dies(idxOf(8), 1));
+    try std.testing.expect(!liveness.dies(idxOf(8), 2));
+    try std.testing.expect(liveness.dies(idxOf(8), 3));
+
+    var bt = liveness.iterateBigTomb(idxOf(8));
+    bt, const d0 = bt.feed();
+    bt, const d1 = bt.feed();
+    bt, const d2 = bt.feed();
+    bt, const d3 = bt.feed();
+    try std.testing.expect(!d0 and !d1 and !d2 and d3);
+}

@@ -1,0 +1,118 @@
+//! Deduplicated null-terminated linker string table (`src/link/StringTable.gig`).
+//!
+//! Pure-Gig port of `src/link/StringTable.zig` built cleanly on
+//! `src/support/StringTable.gig`. Offset `0` is pre-populated with a single
+//! NUL byte representing `""` per ELF `.strtab` / `.shstrtab` convention.
+
+const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const support = @import("../support.gig");
+const SupportStringTable = support.StringTable;
+
+pub const StringTable = @This();
+
+inner: unique SupportStringTable,
+
+pub const Error = SupportStringTable.Error;
+
+pub fn init(gpa: Allocator) Error!unique StringTable {
+    return .{
+        .inner = try SupportStringTable.init(gpa),
+    };
+}
+
+pub fn insert(self: unique StringTable, string: []u8) region(self) Error!(unique StringTable, u32) {
+    const next_inner, const off = try self.inner.put(string);
+    return .{
+        .{ .inner = move next_inner },
+        off,
+    };
+}
+
+pub fn getOffset(self: &StringTable, string: []u8) ?u32 {
+    return self.inner.get(string);
+}
+
+pub fn get(self: &StringTable, off: u32) ?[:0]u8 {
+    const raw_bytes = self.inner.bytesSlice();
+    const start: usize = off;
+    if (start >= raw_bytes.len) return null;
+    const rest = raw_bytes[start..];
+    const nul_rel = mem.findScalar(u8, rest, 0) orelse return null;
+    return rest[0..nul_rel :0];
+}
+
+pub fn getAssumeExists(self: &StringTable, off: u32) [:0]u8 {
+    return self.get(off) orelse unreachable;
+}
+
+pub fn bytes(self: &StringTable) []u8 {
+    return self.inner.bytesSlice();
+}
+
+pub fn len(self: &StringTable) usize {
+    return self.inner.bytesLen();
+}
+
+pub fn toOwnedBytes(self: unique StringTable) Error!unique OwnedSlice(u8) {
+    return self.inner.toOwnedBytes();
+}
+
+test "link.StringTable init, insert, deduplication, lookup, and bounds" {
+    const gpa = std.testing.allocator;
+    var st = try StringTable.init(gpa);
+
+    // Offset 0 is pre-populated with NUL for ""
+    try std.testing.expectEqual(@as(usize, 1), st.len());
+    try std.testing.expectEqualSlices(u8, "\x00", st.bytes());
+    try std.testing.expectEqual(@as(?u32, 0), st.getOffset(""));
+    try std.testing.expectEqualStrings("", st.getAssumeExists(0));
+    try std.testing.expect(st.get(1) == null);
+
+    st, const empty_off = try st.insert("");
+    try std.testing.expectEqual(@as(u32, 0), empty_off);
+
+    st, const text_off = try st.insert(".text");
+    st, const rodata_off = try st.insert(".rodata");
+    st, const text_dup = try st.insert(".text");
+
+    try std.testing.expectEqual(@as(u32, 1), text_off);
+    try std.testing.expectEqual(text_off, text_dup);
+    try std.testing.expectEqual(@as(u32, 7), rodata_off);
+
+    try std.testing.expectEqual(@as(?u32, text_off), st.getOffset(".text"));
+    try std.testing.expectEqual(@as(?u32, rodata_off), st.getOffset(".rodata"));
+    try std.testing.expectEqual(@as(?u32, null), st.getOffset(".bss"));
+
+    try std.testing.expectEqualStrings(".text", st.get(text_off).?);
+    try std.testing.expectEqualStrings(".rodata", st.getAssumeExists(rodata_off));
+    // Substring slice into middle of ".rodata" -> "data"
+    try std.testing.expectEqualStrings("data", st.getAssumeExists(rodata_off + 3));
+    try std.testing.expect(st.get(@intCast(st.len())) == null);
+    try std.testing.expect(st.get(9999) == null);
+
+    try std.testing.expectEqualSlices(u8, "\x00.text\x00.rodata\x00", st.bytes());
+    try std.testing.expectEqual(@as(usize, 15), st.len());
+}
+
+test "link.StringTable table growth and toOwnedBytes" {
+    const gpa = std.testing.allocator;
+    var st = try StringTable.init(gpa);
+
+    var i: usize = 0;
+    while (i < 80) : (i += 1) {
+        const buf, const n = try std.fmt.bufPrint(32, "__gig_sym_{d}", .{i});
+        st, const off = try st.insert(buf[0..n]);
+        try std.testing.expectEqual(@as(?u32, off), st.getOffset(buf[0..n]));
+        const s = st.getAssumeExists(off);
+        try std.testing.expectEqual(@as(u8, 0), s[s.len]);
+        try std.testing.expectEqualStrings(buf[0..n], s);
+    }
+
+    const owned = try st.toOwnedBytes();
+    defer gpa.free(u8, move owned);
+    try std.testing.expect(owned.asSlice().len > 80 * 10);
+    try std.testing.expectEqual(@as(u8, 0), owned.asSlice()[0]);
+}

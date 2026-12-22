@@ -1,0 +1,3515 @@
+//! Abstract Syntax Tree for Gig & Zig source code.
+//!
+//! Pure-Gig acyclic AST representation (`Ast`) with struct-of-arrays `OwnedSlice`
+//! storage, safe tagged `Node.Data` and `Error.Extra` unions, and zero-buffer
+//! `full.*` node inspectors whose slices borrow directly from `&Ast`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const Writer = std.Io.Writer;
+
+const tokenizer_mod = @import("tokenizer.gig");
+pub const Token = tokenizer_mod.Token;
+pub const Tokenizer = tokenizer_mod.Tokenizer;
+
+const Ast = @This();
+
+alloc: Allocator,
+/// Borrowed null-terminated source buffer (`SourceBuffer.sliceZ()`).
+source: [:0]u8,
+token_tags: unique OwnedSlice(Token.Tag),
+token_starts: unique OwnedSlice(ByteOffset),
+node_tags: unique OwnedSlice(Node.Tag),
+node_main_tokens: unique OwnedSlice(TokenIndex),
+node_data: unique OwnedSlice(Node.Data),
+extra_data: unique OwnedSlice(u32),
+errors: unique OwnedSlice(Error),
+mode: Mode = .zig,
+
+pub const ByteOffset = u32;
+pub const Mode = enum { zig, zon };
+
+pub const ParseOptions = struct {
+    recover: bool = true,
+    mode: Mode = .zig,
+};
+
+/// Index into `token_tags` / `token_starts`.
+pub const TokenIndex = u32;
+
+/// Index into tokens, or `.none`.
+pub const OptionalTokenIndex = enum(u32) {
+    none = std.math.maxInt(u32),
+    _,
+
+    pub fn unwrap(oti: OptionalTokenIndex) ?TokenIndex {
+        return if (oti == .none) null else @backingInt(oti);
+    }
+
+    pub fn fromToken(ti: TokenIndex) OptionalTokenIndex {
+        return @fromBackingInt(@intCast(ti));
+    }
+
+    pub fn fromOptional(oti: ?TokenIndex) OptionalTokenIndex {
+        return if (oti) |ti| @fromBackingInt(@intCast(ti)) else .none;
+    }
+};
+
+/// Relative token index.
+pub const TokenOffset = enum(i32) {
+    zero = 0,
+    _,
+
+    pub fn init(base: TokenIndex, destination: TokenIndex) TokenOffset {
+        const base_i64: i64 = base;
+        const destination_i64: i64 = destination;
+        return @fromBackingInt(@intCast(destination_i64 - base_i64));
+    }
+
+    pub fn toOptional(to: TokenOffset) OptionalTokenOffset {
+        const result: OptionalTokenOffset = @fromBackingInt(@intCast(@backingInt(to)));
+        assert(result != .none);
+        return result;
+    }
+
+    pub fn toAbsolute(offset: TokenOffset, base: TokenIndex) TokenIndex {
+        return @intCast(@as(i64, base) + @backingInt(offset));
+    }
+};
+
+/// Relative token index, or `.none`.
+pub const OptionalTokenOffset = enum(i32) {
+    none = std.math.maxInt(i32),
+    _,
+
+    pub fn unwrap(oto: OptionalTokenOffset) ?TokenOffset {
+        return if (oto == .none) null else @fromBackingInt(@intCast(@backingInt(oto)));
+    }
+};
+
+pub const Location = struct {
+    line: usize,
+    column: usize,
+    line_start: usize,
+    line_end: usize,
+};
+
+pub const Span = struct {
+    start: u32,
+    end: u32,
+    main: u32,
+};
+
+pub fn deinit(tree: unique Ast) void {
+    const gpa = tree.alloc;
+    gpa.free(Token.Tag, move tree.token_tags);
+    gpa.free(ByteOffset, move tree.token_starts);
+    gpa.free(Node.Tag, move tree.node_tags);
+    gpa.free(TokenIndex, move tree.node_main_tokens);
+    gpa.free(Node.Data, move tree.node_data);
+    gpa.free(u32, move tree.extra_data);
+    gpa.free(Error, move tree.errors);
+}
+
+pub fn tokenCount(tree: &Ast) usize {
+    return tree.token_tags.len;
+}
+
+pub fn nodeCount(tree: &Ast) usize {
+    return tree.node_tags.len;
+}
+
+pub fn tokenTag(tree: &Ast, token_index: TokenIndex) Token.Tag {
+    return tree.token_tags.asSlice()[token_index];
+}
+
+pub fn tokenStart(tree: &Ast, token_index: TokenIndex) ByteOffset {
+    return tree.token_starts.asSlice()[token_index];
+}
+
+pub fn tokenTags(tree: &Ast) []Token.Tag {
+    return tree.token_tags.asSlice();
+}
+
+pub fn tokenStarts(tree: &Ast) []ByteOffset {
+    return tree.token_starts.asSlice();
+}
+
+pub fn nodeTags(tree: &Ast) []Node.Tag {
+    return tree.node_tags.asSlice();
+}
+
+pub fn nodeMainTokens(tree: &Ast) []TokenIndex {
+    return tree.node_main_tokens.asSlice();
+}
+
+pub fn nodeDatas(tree: &Ast) []Node.Data {
+    return tree.node_data.asSlice();
+}
+
+pub fn extraDataWords(tree: &Ast) []u32 {
+    return tree.extra_data.asSlice();
+}
+
+pub fn errorsSlice(tree: &Ast) []Error {
+    return tree.errors.asSlice();
+}
+
+pub fn nodeTag(tree: &Ast, node: Node.Index) Node.Tag {
+    return tree.node_tags.asSlice()[@backingInt(node)];
+}
+
+pub fn nodeMainToken(tree: &Ast, node: Node.Index) TokenIndex {
+    return tree.node_main_tokens.asSlice()[@backingInt(node)];
+}
+
+pub fn nodeData(tree: &Ast, node: Node.Index) Node.Data {
+    return tree.node_data.asSlice()[@backingInt(node)];
+}
+
+pub fn isTokenPrecededByTags(
+    tree: &Ast,
+    ti: TokenIndex,
+    expected_token_tags: []Token.Tag,
+) bool {
+    return mem.endsWith(
+        Token.Tag,
+        tree.token_tags.asSlice()[0..ti],
+        expected_token_tags,
+    );
+}
+
+pub fn errorOffset(tree: &Ast, parse_error: Error) u32 {
+    return if (parse_error.token_is_prev) @intCast(tree.tokenSlice(parse_error.token).len) else 0;
+}
+
+pub fn tokenLocation(tree: &Ast, start_offset: ByteOffset, token_index: TokenIndex) Location {
+    var loc = Location{
+        .line = 0,
+        .column = 0,
+        .line_start = start_offset,
+        .line_end = tree.source.len,
+    };
+    const token_start = tree.tokenStart(token_index);
+
+    while (mem.findScalarPos(u8, tree.source, loc.line_start, '\n')) |i| {
+        if (i >= token_start) break;
+        loc.line += 1;
+        loc.line_start = i + 1;
+    }
+
+    const offset = loc.line_start;
+    for (tree.source[offset..], 0..) |c, i| {
+        if (i + offset == token_start) {
+            loc.line_end = i + offset;
+            while (loc.line_end < tree.source.len and tree.source[loc.line_end] != '\n') {
+                loc.line_end += 1;
+            }
+            return loc;
+        }
+        if (c == '\n') {
+            loc.line += 1;
+            loc.column = 0;
+            loc.line_start = i + 1;
+        } else {
+            loc.column += 1;
+        }
+    }
+    return loc;
+}
+
+pub fn tokenSlice(tree: &Ast, token_index: TokenIndex) []u8 {
+    const token_tag = tree.tokenTag(token_index);
+    if (token_tag.lexeme()) |lexeme| {
+        return lexeme;
+    }
+    var tok_iter = Tokenizer{
+        .buffer = tree.source,
+        .index = tree.tokenStart(token_index),
+    };
+    tok_iter, const token = tok_iter.next();
+    assert(token.tag == token_tag);
+    return tree.source[token.loc.start..token.loc.end];
+}
+
+pub fn extraDataSlice(tree: &Ast, range: Node.SubRange, comptime T: type) []T {
+    comptime assert(@sizeOf(T) == @sizeOf(u32) and @alignOf(T) == @alignOf(u32));
+    const sub = tree.extra_data.asSlice()[@backingInt(range.start)..@backingInt(range.end)];
+    if (sub.len == 0) return &.{};
+    return unsafe blk: {
+        const p: [*]raw const T = @ptrCast(sub.ptr);
+        break :blk p[0..sub.len];
+    };
+}
+
+pub fn extraDataSliceWithLen(tree: &Ast, start: ExtraIndex, len: u32, comptime T: type) []T {
+    comptime assert(@sizeOf(T) == @sizeOf(u32) and @alignOf(T) == @alignOf(u32));
+    if (len == 0) return &.{};
+    const sub = tree.extra_data.asSlice()[@backingInt(start)..][0..len];
+    return unsafe blk: {
+        const p: [*]raw const T = @ptrCast(sub.ptr);
+        break :blk p[0..sub.len];
+    };
+}
+
+pub fn extraData(tree: &Ast, index: ExtraIndex, comptime T: type) T {
+    const w = tree.extra_data.asSlice()[@backingInt(index)..];
+    return switch (T) {
+        Node.SubRange => .{ .start = @fromBackingInt(w[0]), .end = @fromBackingInt(w[1]) },
+        Node.LocalVarDecl => .{ .type_node = @fromBackingInt(w[0]), .align_node = @fromBackingInt(w[1]) },
+        Node.ArrayTypeSentinel => .{ .sentinel = @fromBackingInt(w[0]), .elem_type = @fromBackingInt(w[1]) },
+        Node.PtrType => .{ .sentinel = @fromBackingInt(w[0]), .align_node = @fromBackingInt(w[1]), .addrspace_node = @fromBackingInt(w[2]) },
+        Node.PtrTypeBitRange => .{
+            .sentinel = @fromBackingInt(w[0]),
+            .align_node = @fromBackingInt(w[1]),
+            .addrspace_node = @fromBackingInt(w[2]),
+            .bit_range_start = @fromBackingInt(w[3]),
+            .bit_range_end = @fromBackingInt(w[4]),
+        },
+        Node.If => .{ .then_expr = @fromBackingInt(w[0]), .else_expr = @fromBackingInt(w[1]) },
+        Node.ContainerField => .{ .align_expr = @fromBackingInt(w[0]), .value_expr = @fromBackingInt(w[1]) },
+        Node.GlobalVarDecl => .{
+            .type_node = @fromBackingInt(w[0]),
+            .align_node = @fromBackingInt(w[1]),
+            .addrspace_node = @fromBackingInt(w[2]),
+            .section_node = @fromBackingInt(w[3]),
+        },
+        Node.Slice => .{ .start = @fromBackingInt(w[0]), .end = @fromBackingInt(w[1]) },
+        Node.SliceSentinel => .{ .start = @fromBackingInt(w[0]), .end = @fromBackingInt(w[1]), .sentinel = @fromBackingInt(w[2]) },
+        Node.While => .{ .cont_expr = @fromBackingInt(w[0]), .then_expr = @fromBackingInt(w[1]), .else_expr = @fromBackingInt(w[2]) },
+        Node.WhileCont => .{ .cont_expr = @fromBackingInt(w[0]), .then_expr = @fromBackingInt(w[1]) },
+        Node.ForFold => .{
+            .states_start = @fromBackingInt(w[0]),
+            .states_end = @fromBackingInt(w[1]),
+            .inputs_start = @fromBackingInt(w[2]),
+            .inputs_end = @fromBackingInt(w[3]),
+            .else_expr = @fromBackingInt(w[4]),
+            .payload_token = w[5],
+        },
+        Node.ContainerDeclOptions => .{
+            .options_start = @fromBackingInt(w[0]),
+            .options_end = @fromBackingInt(w[1]),
+            .members_start = @fromBackingInt(w[2]),
+            .members_end = @fromBackingInt(w[3]),
+            .enum_token = @fromBackingInt(w[4]),
+            .rbrace_token = w[5],
+        },
+        Node.FnProtoOne => .{
+            .param = @fromBackingInt(w[0]),
+            .align_expr = @fromBackingInt(w[1]),
+            .addrspace_expr = @fromBackingInt(w[2]),
+            .section_expr = @fromBackingInt(w[3]),
+            .callconv_expr = @fromBackingInt(w[4]),
+        },
+        Node.FnProto => .{
+            .params_start = @fromBackingInt(w[0]),
+            .params_end = @fromBackingInt(w[1]),
+            .align_expr = @fromBackingInt(w[2]),
+            .addrspace_expr = @fromBackingInt(w[3]),
+            .section_expr = @fromBackingInt(w[4]),
+            .callconv_expr = @fromBackingInt(w[5]),
+        },
+        Node.Asm => .{
+            .items_start = @fromBackingInt(w[0]),
+            .items_end = @fromBackingInt(w[1]),
+            .clobbers = @fromBackingInt(w[2]),
+            .rparen = w[3],
+        },
+        else => @compileError("unexpected extraData type: " ++ @typeName(T)),
+    };
+}
+
+/// Borrows `0..2` non-`.none` `Node.Index` elements directly from `&Node.Data` inside `tree.node_data`.
+fn sliceOptNodePair(tree: &Ast, node: Node.Index) []Node.Index {
+    return switch (tree.node_data.asSlice()[@backingInt(node)]) {
+        .opt_node_and_opt_node => |*pair| blk: {
+            if (pair[0] == .none) break :blk &.{};
+            const count: usize = if (pair[1] == .none) 1 else 2;
+            break :blk unsafe pblk: {
+                const p: [*]raw const Node.Index = @ptrCast(&pair[0]);
+                break :pblk p[0..count];
+            };
+        },
+        else => unreachable,
+    };
+}
+
+fn sliceNodeAndOptSecond(tree: &Ast, node: Node.Index) []Node.Index {
+    return switch (tree.node_data.asSlice()[@backingInt(node)]) {
+        .node_and_opt_node => |*pair| blk: {
+            if (pair[1] == .none) break :blk &.{};
+            break :blk unsafe pblk: {
+                const p: [*]raw const Node.Index = @ptrCast(&pair[1]);
+                break :pblk p[0..1];
+            };
+        },
+        else => unreachable,
+    };
+}
+
+fn sliceOptAndNodeFirst(tree: &Ast, node: Node.Index) []Node.Index {
+    return switch (tree.node_data.asSlice()[@backingInt(node)]) {
+        .opt_node_and_node => |*pair| blk: {
+            if (pair[0] == .none) break :blk &.{};
+            break :blk unsafe pblk: {
+                const p: [*]raw const Node.Index = @ptrCast(&pair[0]);
+                break :pblk p[0..1];
+            };
+        },
+        else => unreachable,
+    };
+}
+
+fn sliceNodePairFirst(tree: &Ast, node: Node.Index) []Node.Index {
+    return switch (tree.node_data.asSlice()[@backingInt(node)]) {
+        .node_and_node => |*pair| (&pair[0])[0..1],
+        else => unreachable,
+    };
+}
+
+fn sliceNodePairSecond(tree: &Ast, node: Node.Index) []Node.Index {
+    return switch (tree.node_data.asSlice()[@backingInt(node)]) {
+        .node_and_node => |*pair| (&pair[1])[0..1],
+        else => unreachable,
+    };
+}
+
+pub fn rootDecls(tree: &Ast) []Node.Index {
+    return switch (tree.mode) {
+        .zig => tree.extraDataSlice(tree.nodeData(.root).extra_range, Node.Index),
+        .zon => switch (tree.node_data.asSlice()[@backingInt(Node.Index.root)]) {
+            .node => |*nd| nd[0..1],
+            else => &.{},
+        },
+    };
+}
+
+fn writeInvalidByteHex(w: &Writer, b: u8) Writer.Error!void {
+    switch (b) {
+        '\n' => try w.writeAll("\\n"),
+        '\r' => try w.writeAll("\\r"),
+        '\t' => try w.writeAll("\\t"),
+        '\\' => try w.writeAll("\\\\"),
+        '\'' => try w.writeAll("\\'"),
+        ' ', '!', '#'...'&', '('...'[', ']'...'~' => try w.writeByte(b),
+        else => {
+            const hex = "0123456789abcdef";
+            const seq = [4]u8{ '\\', 'x', hex[b >> 4], hex[b & 0x0f] };
+            try w.writeAll(&seq);
+        },
+    }
+}
+
+pub fn renderError(tree: &Ast, parse_error: Error, w: &Writer) Writer.Error!void {
+    const tok_off: u32 = @intFromBool(parse_error.token_is_prev);
+    switch (parse_error.tag) {
+        .chained_comparison_operators => return w.writeAll("comparison operators cannot be chained"),
+        .decl_between_fields => return w.writeAll("declarations are not allowed between container fields"),
+        .expected_block => return w.print("expected block, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_block_or_assignment => return w.print("expected block or assignment, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_block_or_expr => return w.print("expected block or expression, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_block_or_field => return w.print("expected block or field, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_container_members => return w.print("expected test, comptime, var decl, or container field, found '{s}'", .{
+            tree.tokenTag(parse_error.token).symbol(),
+        }),
+        .expected_expr => return w.print("expected expression, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_expr_or_assignment => return w.print("expected expression or assignment, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_expr_or_var_decl => return w.print("expected expression or var decl, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_fn => return w.print("expected function, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_inlinable => return w.print("expected 'while' or 'for', found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_labelable => return w.print("expected 'while', 'for', 'inline', or '{{', found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_param_list => return w.print("expected parameter list, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_prefix_expr => return w.print("expected prefix expression, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_primary_type_expr => return w.print("expected primary type expression, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_pub_item => return w.writeAll("expected function or variable declaration after pub"),
+        .expected_return_type => return w.print("expected return type expression, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_semi_or_else => return w.writeAll("expected ';' or 'else' after statement"),
+        .expected_semi_or_lbrace => return w.writeAll("expected ';' or block after function prototype"),
+        .expected_statement => return w.print("expected statement, found '{s}'", .{
+            tree.tokenTag(parse_error.token).symbol(),
+        }),
+        .expected_suffix_op => return w.print("expected pointer dereference, optional unwrap, or field access, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_type_expr => return w.print("expected type expression, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_var_decl => return w.print("expected variable declaration, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_var_decl_or_fn => return w.print("expected variable declaration or function, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_loop_payload => return w.print("expected loop payload, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .expected_container => return w.print("expected a struct, enum or union, found '{s}'", .{
+            tree.tokenTag(parse_error.token + tok_off).symbol(),
+        }),
+        .extern_fn_body => return w.writeAll("extern functions have no body"),
+        .extra_addrspace_qualifier => return w.writeAll("extra addrspace qualifier"),
+        .extra_align_qualifier => return w.writeAll("extra align qualifier"),
+        .ptr_mod_on_array_child_type => return w.print("pointer modifier '{s}' not allowed on array child type", .{
+            tree.tokenTag(parse_error.token).symbol(),
+        }),
+        .invalid_bit_range => return w.writeAll("bit range only allowed on single item pointers"),
+        .expected_raw_pointer => return w.writeAll("bare '*' / '[*]' pointers do not exist in Gig; use '&T' for safe shared borrows, or '*raw T' / '*raw const T' / '[*]raw T' inside 'unsafe'"),
+        .c_pointer_removed_in_gig => return w.writeAll("C pointers '[*c]T' are removed in Gig; use '?[*]raw T' inside 'unsafe'"),
+        .redundant_const_on_slice => return w.writeAll("safe slices '[]T' are always immutable in Gig; write '[]T' instead of '[]const T'"),
+        .raw_required_on_slice_modifier => return w.writeAll("slice modifiers 'allowzero', 'volatile', and 'addrspace' require 'raw' (e.g. '[]raw volatile T') inside 'unsafe'"),
+        .global_var_removed_in_gig => return w.writeAll("container-level 'var' is not allowed in Gig; 'var' is only allowed for local variables inside function, 'test', and 'comptime' blocks"),
+        .same_line_doc_comment => return w.writeAll("same line documentation comment"),
+        .unattached_doc_comment => return w.writeAll("unattached documentation comment"),
+        .test_doc_comment => return w.writeAll("documentation comments cannot be attached to tests"),
+        .comptime_doc_comment => return w.writeAll("documentation comments cannot be attached to comptime blocks"),
+        .varargs_nonfinal => return w.writeAll("function prototype has parameter after varargs"),
+        .expected_semi_after_decl => return w.writeAll("expected ';' after declaration"),
+        .expected_semi_after_stmt => return w.writeAll("expected ';' after statement"),
+        .expected_comma_after_field => return w.writeAll("expected ',' after field"),
+        .expected_comma_after_arg => return w.writeAll("expected ',' after argument"),
+        .expected_comma_after_param => return w.writeAll("expected ',' after parameter"),
+        .expected_comma_after_initializer => return w.writeAll("expected ',' after initializer"),
+        .expected_comma_after_switch_prong => return w.writeAll("expected ',' after switch prong"),
+        .expected_comma_after_for_operand => return w.writeAll("expected ',' after for operand"),
+        .expected_comma_after_capture => return w.writeAll("expected ',' after for capture"),
+        .expected_initializer => return w.writeAll("expected field initializer"),
+        .mismatched_binary_op_whitespace => return w.print("binary operator '{s}' has whitespace on one side, but not the other", .{
+            tree.tokenTag(parse_error.token).lexeme().?,
+        }),
+        .invalid_ampersand_ampersand => return w.writeAll("ambiguous use of '&&'; use 'and' for logical AND, or change whitespace to ' & &' for bitwise AND"),
+        .c_style_container => return w.print("'{s} {s}' is invalid", .{
+            parse_error.extra.expected_tag.symbol(), tree.tokenSlice(parse_error.token),
+        }),
+        .zig_style_container => return w.print("to declare a container do 'const {s} = {s}'", .{
+            tree.tokenSlice(parse_error.token), parse_error.extra.expected_tag.symbol(),
+        }),
+        .previous_field => return w.writeAll("field before declarations here"),
+        .next_field => return w.writeAll("field after declarations here"),
+        .expected_var_const => return w.writeAll("expected 'var' or 'const' before variable declaration"),
+        .wrong_equal_var_decl => return w.writeAll("variable initialized with '==' instead of '='"),
+        .var_const_decl => return w.writeAll("use 'var' or 'const' to declare variable"),
+        .invalid_byte => {
+            const tok_slice = tree.source[tree.tokenStart(parse_error.token)..];
+            const kind: []u8 = switch (tok_slice[0]) {
+                '\'' => "character literal",
+                '"', '\\' => "string literal",
+                '/' => "comment",
+                else => "source",
+            };
+            try w.print("{s} contains invalid byte: '", .{kind});
+            try writeInvalidByteHex(w, tok_slice[parse_error.extra.offset]);
+            return w.writeByte('\'');
+        },
+        .expected_token => {
+            const found_tag = tree.tokenTag(parse_error.token + tok_off);
+            const expected_symbol = parse_error.extra.expected_tag.symbol();
+            return switch (found_tag) {
+                .invalid => w.print("expected '{s}', found invalid bytes", .{expected_symbol}),
+                else => w.print("expected '{s}', found '{s}'", .{ expected_symbol, found_tag.symbol() }),
+            };
+        },
+    }
+}
+
+pub fn firstToken(tree: &Ast, node: Node.Index) TokenIndex {
+    var end_offset: u32 = 0;
+    var n = node;
+    while (true) switch (tree.nodeTag(n)) {
+        .root => return 0,
+
+        .test_decl,
+        .@"errdefer",
+        .@"defer",
+        .bool_not,
+        .negation,
+        .bit_not,
+        .negation_wrap,
+        .address_of,
+        .@"try",
+        .unique_type,
+        .frozen_type,
+        .shared_ref_type,
+        .@"move",
+        .@"freeze",
+        .unique_update,
+        .@"spawn",
+        .@"join",
+        .region_block,
+        .scope_block,
+        .unsafe_block,
+        .unsafe_expr,
+        .array_spread,
+        .for_fold_init,
+        .tail_return,
+        .optional_type,
+        .@"switch",
+        .switch_comma,
+        .if_simple,
+        .@"if",
+        .@"continue",
+        .@"break",
+        .@"return",
+        .identifier,
+        .char_literal,
+        .number_literal,
+        .unreachable_literal,
+        .string_literal,
+        .multiline_string_literal,
+        .grouped_expression,
+        .tuple_type,
+        .tuple_type_comma,
+        .builtin_call_two,
+        .builtin_call_two_comma,
+        .builtin_call,
+        .builtin_call_comma,
+        .error_set_decl,
+        .@"comptime",
+        .asm_simple,
+        .@"asm",
+        .array_type,
+        .array_type_sentinel,
+        .error_value,
+        .root_container_options,
+        => return tree.nodeMainToken(n) - end_offset,
+
+        .array_init_dot,
+        .array_init_dot_comma,
+        .array_init_dot_two,
+        .array_init_dot_two_comma,
+        .struct_init_dot,
+        .struct_init_dot_comma,
+        .struct_init_dot_two,
+        .struct_init_dot_two_comma,
+        .enum_literal,
+        .container_option,
+        => return tree.nodeMainToken(n) - 1 - end_offset,
+
+        .@"catch",
+        .equal_equal,
+        .bang_equal,
+        .less_than,
+        .greater_than,
+        .less_or_equal,
+        .greater_or_equal,
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shl_sat,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
+        .assign,
+        .merge_error_sets,
+        .mul,
+        .div,
+        .mod,
+        .array_mult,
+        .mul_wrap,
+        .mul_sat,
+        .add,
+        .sub,
+        .array_cat,
+        .add_wrap,
+        .sub_wrap,
+        .add_sat,
+        .sub_sat,
+        .shl,
+        .shl_sat,
+        .shr,
+        .bit_and,
+        .bit_xor,
+        .bit_or,
+        .@"orelse",
+        .bool_and,
+        .bool_or,
+        .slice_open,
+        .array_access,
+        .array_init_one,
+        .array_init_one_comma,
+        .switch_range,
+        .error_union,
+        => n = tree.nodeData(n).node_and_node[0],
+
+        .for_range,
+        .call_one,
+        .call_one_comma,
+        .struct_init_one,
+        .struct_init_one_comma,
+        => n = tree.nodeData(n).node_and_opt_node[0],
+
+        .field_access,
+        .unwrap_optional,
+        => n = tree.nodeData(n).node_and_token[0],
+
+        .slice,
+        .slice_sentinel,
+        .array_init,
+        .array_init_comma,
+        .struct_init,
+        .struct_init_comma,
+        .call,
+        .call_comma,
+        => n = tree.nodeData(n).node_and_extra[0],
+
+        .deref => n = tree.nodeData(n).node,
+
+        .assign_destructure => n = tree.assignDestructure(n).ast.variables[0],
+
+        .fn_decl,
+        .fn_proto_simple,
+        .fn_proto_multi,
+        .fn_proto_one,
+        .fn_proto,
+        => {
+            var i = tree.nodeMainToken(n);
+            while (i > 0) {
+                i -= 1;
+                switch (tree.tokenTag(i)) {
+                    .keyword_extern,
+                    .keyword_export,
+                    .keyword_pub,
+                    .keyword_unsafe,
+                    .keyword_inline,
+                    .keyword_noinline,
+                    .string_literal,
+                    => continue,
+                    else => return i + 1 - end_offset,
+                }
+            }
+            return i - end_offset;
+        },
+
+        .container_field_init,
+        .container_field_align,
+        .container_field,
+        => {
+            const name_token = tree.nodeMainToken(n);
+            const has_comptime_token = tree.isTokenPrecededByTags(name_token, &.{.keyword_comptime});
+            end_offset += @intFromBool(has_comptime_token);
+            return name_token - end_offset;
+        },
+
+        .global_var_decl,
+        .local_var_decl,
+        .simple_var_decl,
+        .aligned_var_decl,
+        => {
+            var i = tree.nodeMainToken(n);
+            while (i > 0) {
+                i -= 1;
+                switch (tree.tokenTag(i)) {
+                    .keyword_extern,
+                    .keyword_export,
+                    .keyword_comptime,
+                    .keyword_pub,
+                    .string_literal,
+                    => continue,
+                    else => return i + 1 - end_offset,
+                }
+            }
+            return i - end_offset;
+        },
+
+        .block,
+        .block_semicolon,
+        .block_two,
+        .block_two_semicolon,
+        => {
+            const lbrace = tree.nodeMainToken(n);
+            if (tree.isTokenPrecededByTags(lbrace, &.{ .identifier, .colon })) {
+                end_offset += 2;
+            }
+            return lbrace - end_offset;
+        },
+
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        .container_decl_options,
+        .container_decl_options_trailing,
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
+        => {
+            const main_token = tree.nodeMainToken(n);
+            if (main_token > 0) {
+                switch (tree.tokenTag(main_token - 1)) {
+                    .keyword_packed, .keyword_extern => end_offset += 1,
+                    else => {},
+                }
+            }
+            return main_token - end_offset;
+        },
+
+        .ptr_type_aligned,
+        .ptr_type_sentinel,
+        .ptr_type,
+        .ptr_type_bit_range,
+        => return tree.nodeMainToken(n) - end_offset,
+
+        .switch_case_one,
+        .switch_case_inline_one,
+        .switch_case,
+        .switch_case_inline,
+        => {
+            const full_switch = tree.fullSwitchCase(n).?;
+            if (full_switch.inline_token) |inline_token| {
+                return inline_token;
+            } else if (full_switch.ast.values.len == 0) {
+                return full_switch.ast.arrow_token - 1 - end_offset;
+            } else {
+                n = full_switch.ast.values[0];
+            }
+        },
+
+        .asm_output, .asm_input => {
+            assert(tree.tokenTag(tree.nodeMainToken(n) - 1) == .l_bracket);
+            return tree.nodeMainToken(n) - 1 - end_offset;
+        },
+
+        .while_simple,
+        .while_cont,
+        .@"while",
+        .for_simple,
+        .@"for",
+        .for_fold,
+        => {
+            const main_token = tree.nodeMainToken(n);
+            var result = main_token;
+            if (tree.isTokenPrecededByTags(result, &.{.keyword_inline})) {
+                result = result - 1;
+            }
+            if (tree.isTokenPrecededByTags(result, &.{ .identifier, .colon })) {
+                result = result - 2;
+            }
+            return result - end_offset;
+        },
+    };
+}
+
+pub fn lastToken(tree: &Ast, node: Node.Index) TokenIndex {
+    var n = node;
+    var end_offset: u32 = 0;
+    const extra_words = tree.extra_data.asSlice();
+    while (true) switch (tree.nodeTag(n)) {
+        .root => return @intCast(tree.tokenCount() - 1),
+
+        .bool_not,
+        .negation,
+        .bit_not,
+        .negation_wrap,
+        .address_of,
+        .@"try",
+        .unique_type,
+        .frozen_type,
+        .shared_ref_type,
+        .@"move",
+        .@"spawn",
+        .@"join",
+        .region_block,
+        .unsafe_block,
+        .tail_return,
+        .optional_type,
+        .@"comptime",
+        => n = tree.nodeData(n).node,
+
+        .@"freeze" => {
+            end_offset += 1;
+            n = tree.nodeData(n).node;
+        },
+
+        .unique_update => {
+            end_offset += 1;
+            n = tree.nodeData(n).node_and_node[1];
+        },
+
+        .@"catch",
+        .equal_equal,
+        .bang_equal,
+        .less_than,
+        .greater_than,
+        .less_or_equal,
+        .greater_or_equal,
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shl_sat,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
+        .assign,
+        .merge_error_sets,
+        .mul,
+        .div,
+        .mod,
+        .array_mult,
+        .mul_wrap,
+        .mul_sat,
+        .add,
+        .sub,
+        .array_cat,
+        .add_wrap,
+        .sub_wrap,
+        .add_sat,
+        .sub_sat,
+        .shl,
+        .shl_sat,
+        .shr,
+        .bit_and,
+        .bit_xor,
+        .bit_or,
+        .@"orelse",
+        .bool_and,
+        .bool_or,
+        .error_union,
+        .if_simple,
+        .while_simple,
+        .for_simple,
+        .fn_decl,
+        .array_type,
+        .switch_range,
+        => n = tree.nodeData(n).node_and_node[1],
+
+        .test_decl => n = tree.nodeData(n).opt_token_and_node[1],
+        .@"defer", .@"errdefer", .array_spread => n = tree.nodeData(n).node,
+
+        .scope_block,
+        .for_fold_init,
+        .switch_case_one,
+        .switch_case_inline_one,
+        .ptr_type_aligned,
+        .ptr_type_sentinel,
+        => n = tree.nodeData(n).opt_node_and_node[1],
+
+        .assign_destructure,
+        .ptr_type,
+        .ptr_type_bit_range,
+        .switch_case,
+        .switch_case_inline,
+        => n = tree.nodeData(n).extra_and_node[1],
+
+        .fn_proto_simple => n = tree.nodeData(n).opt_node_and_opt_node[1].unwrap().?,
+        .fn_proto_multi,
+        .fn_proto_one,
+        .fn_proto,
+        => n = tree.nodeData(n).extra_and_opt_node[1].unwrap().?,
+
+        .for_range => {
+            n = tree.nodeData(n).node_and_opt_node[1].unwrap() orelse {
+                return tree.nodeMainToken(n) + end_offset;
+            };
+        },
+
+        .field_access,
+        .unwrap_optional,
+        .asm_simple,
+        .grouped_expression,
+        .unsafe_expr,
+        .asm_input,
+        => return tree.nodeData(n).node_and_token[1] + end_offset,
+
+        .multiline_string_literal, .error_set_decl => return tree.nodeData(n).token_and_token[1] + end_offset,
+        .asm_output => return tree.nodeData(n).opt_node_and_token[1] + end_offset,
+        .error_value => return tree.nodeMainToken(n) + 2 + end_offset,
+
+        .char_literal,
+        .number_literal,
+        .unreachable_literal,
+        .identifier,
+        .deref,
+        .enum_literal,
+        .string_literal,
+        => return tree.nodeMainToken(n) + end_offset,
+
+        .@"return" => {
+            n = tree.nodeData(n).opt_node.unwrap() orelse {
+                return tree.nodeMainToken(n) + end_offset;
+            };
+        },
+
+        .call => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const params = tree.extraData(extra_index, Node.SubRange);
+            assert(params.start != params.end);
+            end_offset += 1;
+            n = @fromBackingInt(@intCast(extra_words[@backingInt(params.end) - 1]));
+        },
+        .tagged_union_enum_tag => {
+            const arg, const extra_index = tree.nodeData(n).node_and_extra;
+            const members = tree.extraData(extra_index, Node.SubRange);
+            if (members.start == members.end) {
+                end_offset += 4;
+                n = arg;
+            } else {
+                end_offset += 1;
+                n = @fromBackingInt(@intCast(extra_words[@backingInt(members.end) - 1]));
+            }
+        },
+        .call_comma,
+        .tagged_union_enum_tag_trailing,
+        => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const params = tree.extraData(extra_index, Node.SubRange);
+            assert(params.start != params.end);
+            end_offset += 2;
+            n = @fromBackingInt(@intCast(extra_words[@backingInt(params.end) - 1]));
+        },
+        .@"switch" => {
+            const condition, const extra_index = tree.nodeData(n).node_and_extra;
+            const cases = tree.extraData(extra_index, Node.SubRange);
+            if (cases.start == cases.end) {
+                end_offset += 3;
+                n = condition;
+            } else {
+                end_offset += 1;
+                n = @fromBackingInt(@intCast(extra_words[@backingInt(cases.end) - 1]));
+            }
+        },
+        .container_decl_arg => {
+            const arg, const extra_index = tree.nodeData(n).node_and_extra;
+            const members = tree.extraData(extra_index, Node.SubRange);
+            if (members.end == members.start) {
+                end_offset += 3;
+                n = arg;
+            } else {
+                end_offset += 1;
+                n = @fromBackingInt(@intCast(extra_words[@backingInt(members.end) - 1]));
+            }
+        },
+        .@"asm" => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const extra = tree.extraData(extra_index, Node.Asm);
+            return extra.rparen + end_offset;
+        },
+        .array_init,
+        .struct_init,
+        => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const elements = tree.extraData(extra_index, Node.SubRange);
+            assert(elements.start != elements.end);
+            end_offset += 1;
+            n = @fromBackingInt(@intCast(extra_words[@backingInt(elements.end) - 1]));
+        },
+        .array_init_comma,
+        .struct_init_comma,
+        .container_decl_arg_trailing,
+        .switch_comma,
+        => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const members = tree.extraData(extra_index, Node.SubRange);
+            assert(members.start != members.end);
+            end_offset += 2;
+            n = @fromBackingInt(@intCast(extra_words[@backingInt(members.end) - 1]));
+        },
+        .array_init_dot,
+        .struct_init_dot,
+        .tuple_type,
+        .block,
+        .container_decl,
+        .tagged_union,
+        .builtin_call,
+        => {
+            const range = tree.nodeData(n).extra_range;
+            assert(range.start != range.end);
+            end_offset += 1;
+            n = @fromBackingInt(@intCast(extra_words[@backingInt(range.end) - 1]));
+        },
+        .array_init_dot_comma,
+        .struct_init_dot_comma,
+        .tuple_type_comma,
+        .block_semicolon,
+        .container_decl_trailing,
+        .tagged_union_trailing,
+        .builtin_call_comma,
+        => {
+            const range = tree.nodeData(n).extra_range;
+            assert(range.start != range.end);
+            end_offset += 2;
+            n = @fromBackingInt(@intCast(extra_words[@backingInt(range.end) - 1]));
+        },
+        .call_one => {
+            _, const first_param = tree.nodeData(n).node_and_opt_node;
+            end_offset += 1;
+            n = first_param.unwrap() orelse {
+                return tree.nodeMainToken(n) + end_offset;
+            };
+        },
+        .array_init_dot_two,
+        .block_two,
+        .builtin_call_two,
+        .struct_init_dot_two,
+        .container_decl_two,
+        .tagged_union_two,
+        => {
+            const opt_lhs, const opt_rhs = tree.nodeData(n).opt_node_and_opt_node;
+            if (opt_rhs.unwrap()) |rhs| {
+                end_offset += 1;
+                n = rhs;
+            } else if (opt_lhs.unwrap()) |lhs| {
+                end_offset += 1;
+                n = lhs;
+            } else {
+                switch (tree.nodeTag(n)) {
+                    .array_init_dot_two,
+                    .block_two,
+                    .struct_init_dot_two,
+                    => end_offset += 1,
+                    .builtin_call_two => end_offset += 2,
+                    .container_decl_two => {
+                        var i: u32 = 2;
+                        while (tree.tokenTag(tree.nodeMainToken(n) + i) == .container_doc_comment) i += 1;
+                        end_offset += i;
+                    },
+                    .tagged_union_two => {
+                        var i: u32 = 5;
+                        while (tree.tokenTag(tree.nodeMainToken(n) + i) == .container_doc_comment) i += 1;
+                        end_offset += i;
+                    },
+                    else => unreachable,
+                }
+                return tree.nodeMainToken(n) + end_offset;
+            }
+        },
+        .array_init_dot_two_comma,
+        .builtin_call_two_comma,
+        .block_two_semicolon,
+        .struct_init_dot_two_comma,
+        .container_decl_two_trailing,
+        .tagged_union_two_trailing,
+        => {
+            const opt_lhs, const opt_rhs = tree.nodeData(n).opt_node_and_opt_node;
+            end_offset += 2;
+            if (opt_rhs.unwrap()) |rhs| {
+                n = rhs;
+            } else if (opt_lhs.unwrap()) |lhs| {
+                n = lhs;
+            } else {
+                unreachable;
+            }
+        },
+        .simple_var_decl => {
+            const type_node, const init_node = tree.nodeData(n).opt_node_and_opt_node;
+            if (init_node.unwrap()) |rhs| {
+                n = rhs;
+            } else if (type_node.unwrap()) |lhs| {
+                n = lhs;
+            } else {
+                end_offset += 1;
+                return tree.nodeMainToken(n) + end_offset;
+            }
+        },
+        .aligned_var_decl => {
+            const align_node, const init_node = tree.nodeData(n).node_and_opt_node;
+            if (init_node.unwrap()) |rhs| {
+                n = rhs;
+            } else {
+                end_offset += 1;
+                n = align_node;
+            }
+        },
+        .global_var_decl => {
+            const extra_index, const init_node = tree.nodeData(n).extra_and_opt_node;
+            if (init_node.unwrap()) |rhs| {
+                n = rhs;
+            } else {
+                const extra = tree.extraData(extra_index, Node.GlobalVarDecl);
+                if (extra.section_node.unwrap()) |section_node| {
+                    end_offset += 1;
+                    n = section_node;
+                } else if (extra.addrspace_node.unwrap()) |addrspace_node| {
+                    end_offset += 1;
+                    n = addrspace_node;
+                } else if (extra.align_node.unwrap()) |align_node| {
+                    end_offset += 1;
+                    n = align_node;
+                } else if (extra.type_node.unwrap()) |type_node| {
+                    n = type_node;
+                } else {
+                    end_offset += 1;
+                    return tree.nodeMainToken(n) + end_offset;
+                }
+            }
+        },
+        .local_var_decl => {
+            const extra_index, const init_node = tree.nodeData(n).extra_and_opt_node;
+            if (init_node.unwrap()) |rhs| {
+                n = rhs;
+            } else {
+                const extra = tree.extraData(extra_index, Node.LocalVarDecl);
+                end_offset += 1;
+                n = extra.align_node;
+            }
+        },
+        .container_field_init => {
+            const type_expr, const value_expr = tree.nodeData(n).node_and_opt_node;
+            n = value_expr.unwrap() orelse type_expr;
+        },
+        .array_access,
+        .array_init_one,
+        .container_field_align,
+        => {
+            _, const rhs = tree.nodeData(n).node_and_node;
+            end_offset += 1;
+            n = rhs;
+        },
+        .container_field => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const extra = tree.extraData(extra_index, Node.ContainerField);
+            n = extra.value_expr;
+        },
+        .struct_init_one => {
+            _, const first_field = tree.nodeData(n).node_and_opt_node;
+            end_offset += 1;
+            n = first_field.unwrap() orelse {
+                return tree.nodeMainToken(n) + end_offset;
+            };
+        },
+        .slice_open => {
+            _, const start_node = tree.nodeData(n).node_and_node;
+            end_offset += 2;
+            n = start_node;
+        },
+        .array_init_one_comma => {
+            _, const first_element = tree.nodeData(n).node_and_node;
+            end_offset += 2;
+            n = first_element;
+        },
+        .call_one_comma,
+        .struct_init_one_comma,
+        => {
+            _, const first_field = tree.nodeData(n).node_and_opt_node;
+            end_offset += 2;
+            n = first_field.unwrap().?;
+        },
+        .slice => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const extra = tree.extraData(extra_index, Node.Slice);
+            end_offset += 1;
+            n = extra.end;
+        },
+        .slice_sentinel => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const extra = tree.extraData(extra_index, Node.SliceSentinel);
+            end_offset += 1;
+            n = extra.sentinel;
+        },
+        .@"continue", .@"break" => {
+            const opt_label, const opt_rhs = tree.nodeData(n).opt_token_and_opt_node;
+            if (opt_rhs.unwrap()) |rhs| {
+                n = rhs;
+            } else if (opt_label.unwrap()) |lhs| {
+                return lhs + end_offset;
+            } else {
+                return tree.nodeMainToken(n) + end_offset;
+            }
+        },
+        .while_cont => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const extra = tree.extraData(extra_index, Node.WhileCont);
+            n = extra.then_expr;
+        },
+        .@"while" => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const extra = tree.extraData(extra_index, Node.While);
+            n = extra.else_expr;
+        },
+        .@"if" => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const extra = tree.extraData(extra_index, Node.If);
+            n = extra.else_expr;
+        },
+        .@"for" => {
+            const extra_index, const extra = tree.nodeData(n).@"for";
+            const index = @backingInt(extra_index) + extra.inputs + @intFromBool(extra.has_else);
+            n = @fromBackingInt(@intCast(extra_words[index]));
+        },
+        .for_fold => {
+            const then_expr, const extra_index = tree.nodeData(n).node_and_extra;
+            const extra = tree.extraData(extra_index, Node.ForFold);
+            n = extra.else_expr.unwrap() orelse then_expr;
+        },
+        .container_option => {
+            if (tree.nodeData(n).opt_node.unwrap()) |v| {
+                n = v;
+            } else {
+                return tree.nodeMainToken(n) + end_offset;
+            }
+        },
+        .container_decl_options,
+        .container_decl_options_trailing,
+        => {
+            const extra_index = tree.nodeData(n).extra_and_opt_node[0];
+            const extra = tree.extraData(extra_index, Node.ContainerDeclOptions);
+            return extra.rbrace_token + end_offset;
+        },
+        .root_container_options => {
+            const range = tree.nodeData(n).extra_range;
+            if (range.start == range.end) {
+                return tree.nodeMainToken(n) + 3 + end_offset;
+            }
+            const last_opt: Node.Index = @fromBackingInt(extra_words[@backingInt(range.end) - 1]);
+            var tok = tree.lastToken(last_opt) + 1;
+            if (tree.tokenTag(tok) == .comma) tok += 1;
+            if (tree.tokenTag(tok) == .r_paren) tok += 1;
+            return tok + end_offset;
+        },
+        .array_type_sentinel => {
+            _, const extra_index = tree.nodeData(n).node_and_extra;
+            const extra = tree.extraData(extra_index, Node.ArrayTypeSentinel);
+            n = extra.elem_type;
+        },
+    };
+}
+
+pub fn tokensOnSameLine(tree: &Ast, token1: TokenIndex, token2: TokenIndex) bool {
+    const start1 = tree.tokenStart(token1);
+    const start2 = tree.tokenStart(token2);
+    const lo = @min(start1, start2);
+    const hi = @max(start1, start2);
+    return mem.findScalar(u8, tree.source[lo..hi], '\n') == null;
+}
+
+pub fn getNodeSource(tree: &Ast, node: Node.Index) []u8 {
+    const first_tok = tree.firstToken(node);
+    const last_tok = tree.lastToken(node);
+    const start = tree.tokenStart(first_tok);
+    const end_pos = tree.tokenStart(last_tok) + @as(u32, @intCast(tree.tokenSlice(last_tok).len));
+    return tree.source[start..end_pos];
+}
+
+pub fn globalVarDecl(tree: &Ast, node: Node.Index) full.VarDecl {
+    assert(tree.nodeTag(node) == .global_var_decl);
+    const extra_index, const init_node = tree.nodeData(node).extra_and_opt_node;
+    const extra = tree.extraData(extra_index, Node.GlobalVarDecl);
+    return tree.fullVarDeclComponents(.{
+        .type_node = extra.type_node,
+        .align_node = extra.align_node,
+        .addrspace_node = extra.addrspace_node,
+        .section_node = extra.section_node,
+        .init_node = init_node,
+        .mut_token = tree.nodeMainToken(node),
+    });
+}
+
+pub fn localVarDecl(tree: &Ast, node: Node.Index) full.VarDecl {
+    assert(tree.nodeTag(node) == .local_var_decl);
+    const extra_index, const init_node = tree.nodeData(node).extra_and_opt_node;
+    const extra = tree.extraData(extra_index, Node.LocalVarDecl);
+    return tree.fullVarDeclComponents(.{
+        .type_node = extra.type_node.toOptional(),
+        .align_node = extra.align_node.toOptional(),
+        .addrspace_node = .none,
+        .section_node = .none,
+        .init_node = init_node,
+        .mut_token = tree.nodeMainToken(node),
+    });
+}
+
+pub fn simpleVarDecl(tree: &Ast, node: Node.Index) full.VarDecl {
+    assert(tree.nodeTag(node) == .simple_var_decl);
+    const type_node, const init_node = tree.nodeData(node).opt_node_and_opt_node;
+    return tree.fullVarDeclComponents(.{
+        .type_node = type_node,
+        .align_node = .none,
+        .addrspace_node = .none,
+        .section_node = .none,
+        .init_node = init_node,
+        .mut_token = tree.nodeMainToken(node),
+    });
+}
+
+pub fn alignedVarDecl(tree: &Ast, node: Node.Index) full.VarDecl {
+    assert(tree.nodeTag(node) == .aligned_var_decl);
+    const align_node, const init_node = tree.nodeData(node).node_and_opt_node;
+    return tree.fullVarDeclComponents(.{
+        .type_node = .none,
+        .align_node = align_node.toOptional(),
+        .addrspace_node = .none,
+        .section_node = .none,
+        .init_node = init_node,
+        .mut_token = tree.nodeMainToken(node),
+    });
+}
+
+pub fn assignDestructure(tree: &Ast, node: Node.Index) full.AssignDestructure {
+    const extra_index, const value_expr = tree.nodeData(node).extra_and_node;
+    const variable_count = tree.extra_data.asSlice()[@backingInt(extra_index)];
+    return tree.fullAssignDestructureComponents(.{
+        .variables = tree.extraDataSliceWithLen(@fromBackingInt(@intCast(@backingInt(extra_index) + 1)), variable_count, Node.Index),
+        .equal_token = tree.nodeMainToken(node),
+        .value_expr = value_expr,
+    });
+}
+
+pub fn ifSimple(tree: &Ast, node: Node.Index) full.If {
+    assert(tree.nodeTag(node) == .if_simple);
+    const cond_expr, const then_expr = tree.nodeData(node).node_and_node;
+    return tree.fullIfComponents(.{
+        .cond_expr = cond_expr,
+        .then_expr = then_expr,
+        .else_expr = .none,
+        .if_token = tree.nodeMainToken(node),
+    });
+}
+
+pub fn ifFull(tree: &Ast, node: Node.Index) full.If {
+    assert(tree.nodeTag(node) == .@"if");
+    const cond_expr, const extra_index = tree.nodeData(node).node_and_extra;
+    const extra = tree.extraData(extra_index, Node.If);
+    return tree.fullIfComponents(.{
+        .cond_expr = cond_expr,
+        .then_expr = extra.then_expr,
+        .else_expr = extra.else_expr.toOptional(),
+        .if_token = tree.nodeMainToken(node),
+    });
+}
+
+pub fn containerField(tree: &Ast, node: Node.Index) full.ContainerField {
+    assert(tree.nodeTag(node) == .container_field);
+    const type_expr, const extra_index = tree.nodeData(node).node_and_extra;
+    const extra = tree.extraData(extra_index, Node.ContainerField);
+    const main_token = tree.nodeMainToken(node);
+    return tree.fullContainerFieldComponents(.{
+        .main_token = main_token,
+        .type_expr = type_expr.toOptional(),
+        .align_expr = extra.align_expr.toOptional(),
+        .value_expr = extra.value_expr.toOptional(),
+        .tuple_like = tree.tokenTag(main_token) != .identifier or
+            tree.tokenTag(main_token + 1) != .colon,
+    });
+}
+
+pub fn containerFieldInit(tree: &Ast, node: Node.Index) full.ContainerField {
+    assert(tree.nodeTag(node) == .container_field_init);
+    const type_expr, const value_expr = tree.nodeData(node).node_and_opt_node;
+    const main_token = tree.nodeMainToken(node);
+    return tree.fullContainerFieldComponents(.{
+        .main_token = main_token,
+        .type_expr = type_expr.toOptional(),
+        .align_expr = .none,
+        .value_expr = value_expr,
+        .tuple_like = tree.tokenTag(main_token) != .identifier or
+            tree.tokenTag(main_token + 1) != .colon,
+    });
+}
+
+pub fn containerFieldAlign(tree: &Ast, node: Node.Index) full.ContainerField {
+    assert(tree.nodeTag(node) == .container_field_align);
+    const type_expr, const align_expr = tree.nodeData(node).node_and_node;
+    const main_token = tree.nodeMainToken(node);
+    return tree.fullContainerFieldComponents(.{
+        .main_token = main_token,
+        .type_expr = type_expr.toOptional(),
+        .align_expr = align_expr.toOptional(),
+        .value_expr = .none,
+        .tuple_like = tree.tokenTag(main_token) != .identifier or
+            tree.tokenTag(main_token + 1) != .colon,
+    });
+}
+
+pub fn fnProtoSimple(tree: &Ast, node: Node.Index) full.FnProto {
+    assert(tree.nodeTag(node) == .fn_proto_simple);
+    _, const return_type = tree.nodeData(node).opt_node_and_opt_node;
+    const params: []Node.Index = switch (tree.node_data.asSlice()[@backingInt(node)]) {
+        .opt_node_and_opt_node => |*pair| if (pair[0] == .none) &.{} else unsafe blk: {
+            const p: [*]raw const Node.Index = @ptrCast(&pair[0]);
+            break :blk p[0..1];
+        },
+        else => unreachable,
+    };
+    return tree.fullFnProtoComponents(.{
+        .proto_node = node,
+        .fn_token = tree.nodeMainToken(node),
+        .return_type = return_type,
+        .params = params,
+        .align_expr = .none,
+        .addrspace_expr = .none,
+        .section_expr = .none,
+        .callconv_expr = .none,
+    });
+}
+
+pub fn fnProtoMulti(tree: &Ast, node: Node.Index) full.FnProto {
+    assert(tree.nodeTag(node) == .fn_proto_multi);
+    const extra_index, const return_type = tree.nodeData(node).extra_and_opt_node;
+    const params = tree.extraDataSlice(tree.extraData(extra_index, Node.SubRange), Node.Index);
+    return tree.fullFnProtoComponents(.{
+        .proto_node = node,
+        .fn_token = tree.nodeMainToken(node),
+        .return_type = return_type,
+        .params = params,
+        .align_expr = .none,
+        .addrspace_expr = .none,
+        .section_expr = .none,
+        .callconv_expr = .none,
+    });
+}
+
+pub fn fnProtoOne(tree: &Ast, node: Node.Index) full.FnProto {
+    assert(tree.nodeTag(node) == .fn_proto_one);
+    const extra_index, const return_type = tree.nodeData(node).extra_and_opt_node;
+    const extra = tree.extraData(extra_index, Node.FnProtoOne);
+    const params: []Node.Index = if (extra.param == .none)
+        &.{}
+    else
+        tree.extraDataSliceWithLen(extra_index, 1, Node.Index);
+    return tree.fullFnProtoComponents(.{
+        .proto_node = node,
+        .fn_token = tree.nodeMainToken(node),
+        .return_type = return_type,
+        .params = params,
+        .align_expr = extra.align_expr,
+        .addrspace_expr = extra.addrspace_expr,
+        .section_expr = extra.section_expr,
+        .callconv_expr = extra.callconv_expr,
+    });
+}
+
+pub fn fnProto(tree: &Ast, node: Node.Index) full.FnProto {
+    assert(tree.nodeTag(node) == .fn_proto);
+    const extra_index, const return_type = tree.nodeData(node).extra_and_opt_node;
+    const extra = tree.extraData(extra_index, Node.FnProto);
+    const params = tree.extraDataSlice(.{ .start = extra.params_start, .end = extra.params_end }, Node.Index);
+    return tree.fullFnProtoComponents(.{
+        .proto_node = node,
+        .fn_token = tree.nodeMainToken(node),
+        .return_type = return_type,
+        .params = params,
+        .align_expr = extra.align_expr,
+        .addrspace_expr = extra.addrspace_expr,
+        .section_expr = extra.section_expr,
+        .callconv_expr = extra.callconv_expr,
+    });
+}
+
+pub fn structInitOne(tree: &Ast, node: Node.Index) full.StructInit {
+    assert(tree.nodeTag(node) == .struct_init_one or
+        tree.nodeTag(node) == .struct_init_one_comma);
+    const type_expr, _ = tree.nodeData(node).node_and_opt_node;
+    return .{
+        .ast = .{
+            .lbrace = tree.nodeMainToken(node),
+            .fields = tree.sliceNodeAndOptSecond(node),
+            .type_expr = type_expr.toOptional(),
+        },
+    };
+}
+
+pub fn structInitDotTwo(tree: &Ast, node: Node.Index) full.StructInit {
+    assert(tree.nodeTag(node) == .struct_init_dot_two or
+        tree.nodeTag(node) == .struct_init_dot_two_comma);
+    return .{
+        .ast = .{
+            .lbrace = tree.nodeMainToken(node),
+            .fields = tree.sliceOptNodePair(node),
+            .type_expr = .none,
+        },
+    };
+}
+
+pub fn structInitDot(tree: &Ast, node: Node.Index) full.StructInit {
+    assert(tree.nodeTag(node) == .struct_init_dot or
+        tree.nodeTag(node) == .struct_init_dot_comma);
+    const fields = tree.extraDataSlice(tree.nodeData(node).extra_range, Node.Index);
+    return .{
+        .ast = .{
+            .lbrace = tree.nodeMainToken(node),
+            .fields = fields,
+            .type_expr = .none,
+        },
+    };
+}
+
+pub fn structInit(tree: &Ast, node: Node.Index) full.StructInit {
+    assert(tree.nodeTag(node) == .struct_init or
+        tree.nodeTag(node) == .struct_init_comma);
+    const type_expr, const extra_index = tree.nodeData(node).node_and_extra;
+    const fields = tree.extraDataSlice(tree.extraData(extra_index, Node.SubRange), Node.Index);
+    return .{
+        .ast = .{
+            .lbrace = tree.nodeMainToken(node),
+            .fields = fields,
+            .type_expr = type_expr.toOptional(),
+        },
+    };
+}
+
+pub fn arrayInitOne(tree: &Ast, node: Node.Index) full.ArrayInit {
+    assert(tree.nodeTag(node) == .array_init_one or
+        tree.nodeTag(node) == .array_init_one_comma);
+    const type_expr, _ = tree.nodeData(node).node_and_node;
+    return .{
+        .ast = .{
+            .lbrace = tree.nodeMainToken(node),
+            .elements = tree.sliceNodePairSecond(node),
+            .type_expr = type_expr.toOptional(),
+        },
+    };
+}
+
+pub fn arrayInitDotTwo(tree: &Ast, node: Node.Index) full.ArrayInit {
+    assert(tree.nodeTag(node) == .array_init_dot_two or
+        tree.nodeTag(node) == .array_init_dot_two_comma);
+    return .{
+        .ast = .{
+            .lbrace = tree.nodeMainToken(node),
+            .elements = tree.sliceOptNodePair(node),
+            .type_expr = .none,
+        },
+    };
+}
+
+pub fn arrayInitDot(tree: &Ast, node: Node.Index) full.ArrayInit {
+    assert(tree.nodeTag(node) == .array_init_dot or
+        tree.nodeTag(node) == .array_init_dot_comma);
+    const elements = tree.extraDataSlice(tree.nodeData(node).extra_range, Node.Index);
+    return .{
+        .ast = .{
+            .lbrace = tree.nodeMainToken(node),
+            .elements = elements,
+            .type_expr = .none,
+        },
+    };
+}
+
+pub fn arrayInit(tree: &Ast, node: Node.Index) full.ArrayInit {
+    assert(tree.nodeTag(node) == .array_init or
+        tree.nodeTag(node) == .array_init_comma);
+    const type_expr, const extra_index = tree.nodeData(node).node_and_extra;
+    const elements = tree.extraDataSlice(tree.extraData(extra_index, Node.SubRange), Node.Index);
+    return .{
+        .ast = .{
+            .lbrace = tree.nodeMainToken(node),
+            .elements = elements,
+            .type_expr = type_expr.toOptional(),
+        },
+    };
+}
+
+pub fn arrayType(tree: &Ast, node: Node.Index) full.ArrayType {
+    assert(tree.nodeTag(node) == .array_type);
+    const elem_count, const elem_type = tree.nodeData(node).node_and_node;
+    return .{
+        .ast = .{
+            .lbracket = tree.nodeMainToken(node),
+            .elem_count = elem_count,
+            .sentinel = .none,
+            .elem_type = elem_type,
+        },
+    };
+}
+
+pub fn arrayTypeSentinel(tree: &Ast, node: Node.Index) full.ArrayType {
+    assert(tree.nodeTag(node) == .array_type_sentinel);
+    const elem_count, const extra_index = tree.nodeData(node).node_and_extra;
+    const extra = tree.extraData(extra_index, Node.ArrayTypeSentinel);
+    return .{
+        .ast = .{
+            .lbracket = tree.nodeMainToken(node),
+            .elem_count = elem_count,
+            .sentinel = extra.sentinel.toOptional(),
+            .elem_type = extra.elem_type,
+        },
+    };
+}
+
+pub fn ptrTypeAligned(tree: &Ast, node: Node.Index) full.PtrType {
+    assert(tree.nodeTag(node) == .ptr_type_aligned);
+    const align_node, const child_type = tree.nodeData(node).opt_node_and_node;
+    return tree.fullPtrTypeComponents(.{
+        .main_token = tree.nodeMainToken(node),
+        .align_node = align_node,
+        .addrspace_node = .none,
+        .sentinel = .none,
+        .bit_range_start = .none,
+        .bit_range_end = .none,
+        .child_type = child_type,
+    });
+}
+
+pub fn ptrTypeSentinel(tree: &Ast, node: Node.Index) full.PtrType {
+    assert(tree.nodeTag(node) == .ptr_type_sentinel);
+    const sentinel, const child_type = tree.nodeData(node).opt_node_and_node;
+    return tree.fullPtrTypeComponents(.{
+        .main_token = tree.nodeMainToken(node),
+        .align_node = .none,
+        .addrspace_node = .none,
+        .sentinel = sentinel,
+        .bit_range_start = .none,
+        .bit_range_end = .none,
+        .child_type = child_type,
+    });
+}
+
+pub fn ptrType(tree: &Ast, node: Node.Index) full.PtrType {
+    assert(tree.nodeTag(node) == .ptr_type);
+    const extra_index, const child_type = tree.nodeData(node).extra_and_node;
+    const extra = tree.extraData(extra_index, Node.PtrType);
+    return tree.fullPtrTypeComponents(.{
+        .main_token = tree.nodeMainToken(node),
+        .align_node = extra.align_node,
+        .addrspace_node = extra.addrspace_node,
+        .sentinel = extra.sentinel,
+        .bit_range_start = .none,
+        .bit_range_end = .none,
+        .child_type = child_type,
+    });
+}
+
+pub fn ptrTypeBitRange(tree: &Ast, node: Node.Index) full.PtrType {
+    assert(tree.nodeTag(node) == .ptr_type_bit_range);
+    const extra_index, const child_type = tree.nodeData(node).extra_and_node;
+    const extra = tree.extraData(extra_index, Node.PtrTypeBitRange);
+    return tree.fullPtrTypeComponents(.{
+        .main_token = tree.nodeMainToken(node),
+        .align_node = extra.align_node.toOptional(),
+        .addrspace_node = extra.addrspace_node,
+        .sentinel = extra.sentinel,
+        .bit_range_start = extra.bit_range_start.toOptional(),
+        .bit_range_end = extra.bit_range_end.toOptional(),
+        .child_type = child_type,
+    });
+}
+
+pub fn sliceOpen(tree: &Ast, node: Node.Index) full.Slice {
+    assert(tree.nodeTag(node) == .slice_open);
+    const sliced, const start = tree.nodeData(node).node_and_node;
+    return .{
+        .ast = .{
+            .sliced = sliced,
+            .lbracket = tree.nodeMainToken(node),
+            .start = start,
+            .end = .none,
+            .sentinel = .none,
+        },
+    };
+}
+
+pub fn slice(tree: &Ast, node: Node.Index) full.Slice {
+    assert(tree.nodeTag(node) == .slice);
+    const sliced, const extra_index = tree.nodeData(node).node_and_extra;
+    const extra = tree.extraData(extra_index, Node.Slice);
+    return .{
+        .ast = .{
+            .sliced = sliced,
+            .lbracket = tree.nodeMainToken(node),
+            .start = extra.start,
+            .end = extra.end.toOptional(),
+            .sentinel = .none,
+        },
+    };
+}
+
+pub fn sliceSentinel(tree: &Ast, node: Node.Index) full.Slice {
+    assert(tree.nodeTag(node) == .slice_sentinel);
+    const sliced, const extra_index = tree.nodeData(node).node_and_extra;
+    const extra = tree.extraData(extra_index, Node.SliceSentinel);
+    return .{
+        .ast = .{
+            .sliced = sliced,
+            .lbracket = tree.nodeMainToken(node),
+            .start = extra.start,
+            .end = extra.end,
+            .sentinel = extra.sentinel.toOptional(),
+        },
+    };
+}
+
+pub fn containerDeclTwo(tree: &Ast, node: Node.Index) full.ContainerDecl {
+    assert(tree.nodeTag(node) == .container_decl_two or
+        tree.nodeTag(node) == .container_decl_two_trailing);
+    return tree.fullContainerDeclComponents(.{
+        .main_token = tree.nodeMainToken(node),
+        .enum_token = null,
+        .members = tree.sliceOptNodePair(node),
+        .arg = .none,
+    });
+}
+
+pub fn containerDecl(tree: &Ast, node: Node.Index) full.ContainerDecl {
+    assert(tree.nodeTag(node) == .container_decl or
+        tree.nodeTag(node) == .container_decl_trailing);
+    const members = tree.extraDataSlice(tree.nodeData(node).extra_range, Node.Index);
+    return tree.fullContainerDeclComponents(.{
+        .main_token = tree.nodeMainToken(node),
+        .enum_token = null,
+        .members = members,
+        .arg = .none,
+    });
+}
+
+pub fn containerDeclArg(tree: &Ast, node: Node.Index) full.ContainerDecl {
+    assert(tree.nodeTag(node) == .container_decl_arg or
+        tree.nodeTag(node) == .container_decl_arg_trailing);
+    const arg, const extra_index = tree.nodeData(node).node_and_extra;
+    const members = tree.extraDataSlice(tree.extraData(extra_index, Node.SubRange), Node.Index);
+    return tree.fullContainerDeclComponents(.{
+        .main_token = tree.nodeMainToken(node),
+        .enum_token = null,
+        .members = members,
+        .arg = arg.toOptional(),
+    });
+}
+
+pub fn containerDeclOptions(tree: &Ast, node: Node.Index) full.ContainerDecl {
+    assert(tree.nodeTag(node) == .container_decl_options or
+        tree.nodeTag(node) == .container_decl_options_trailing);
+    const extra_index, const opt_arg = tree.nodeData(node).extra_and_opt_node;
+    const extra = tree.extraData(extra_index, Node.ContainerDeclOptions);
+    const options = tree.extraDataSlice(.{ .start = extra.options_start, .end = extra.options_end }, Node.Index);
+    const members = tree.extraDataSlice(.{ .start = extra.members_start, .end = extra.members_end }, Node.Index);
+    return tree.fullContainerDeclComponents(.{
+        .main_token = tree.nodeMainToken(node),
+        .enum_token = extra.enum_token.unwrap(),
+        .members = members,
+        .arg = opt_arg,
+        .options = options,
+    });
+}
+
+pub fn containerDeclRoot(tree: &Ast) full.ContainerDecl {
+    const decls = tree.rootDecls();
+    if (decls.len > 0 and tree.nodeTag(decls[0]) == .root_container_options) {
+        const opts_range = tree.nodeData(decls[0]).extra_range;
+        return .{
+            .layout_token = null,
+            .ast = .{
+                .main_token = tree.nodeMainToken(decls[0]),
+                .enum_token = null,
+                .members = decls[1..],
+                .arg = .none,
+                .options = tree.extraDataSlice(opts_range, Node.Index),
+            },
+        };
+    }
+    return .{
+        .layout_token = null,
+        .ast = .{
+            .main_token = 0,
+            .enum_token = null,
+            .members = decls,
+            .arg = .none,
+        },
+    };
+}
+
+pub fn taggedUnionTwo(tree: &Ast, node: Node.Index) full.ContainerDecl {
+    assert(tree.nodeTag(node) == .tagged_union_two or
+        tree.nodeTag(node) == .tagged_union_two_trailing);
+    const main_token = tree.nodeMainToken(node);
+    return tree.fullContainerDeclComponents(.{
+        .main_token = main_token,
+        .enum_token = main_token + 2,
+        .members = tree.sliceOptNodePair(node),
+        .arg = .none,
+    });
+}
+
+pub fn taggedUnion(tree: &Ast, node: Node.Index) full.ContainerDecl {
+    assert(tree.nodeTag(node) == .tagged_union or
+        tree.nodeTag(node) == .tagged_union_trailing);
+    const members = tree.extraDataSlice(tree.nodeData(node).extra_range, Node.Index);
+    const main_token = tree.nodeMainToken(node);
+    return tree.fullContainerDeclComponents(.{
+        .main_token = main_token,
+        .enum_token = main_token + 2,
+        .members = members,
+        .arg = .none,
+    });
+}
+
+pub fn taggedUnionEnumTag(tree: &Ast, node: Node.Index) full.ContainerDecl {
+    assert(tree.nodeTag(node) == .tagged_union_enum_tag or
+        tree.nodeTag(node) == .tagged_union_enum_tag_trailing);
+    const arg, const extra_index = tree.nodeData(node).node_and_extra;
+    const members = tree.extraDataSlice(tree.extraData(extra_index, Node.SubRange), Node.Index);
+    const main_token = tree.nodeMainToken(node);
+    return tree.fullContainerDeclComponents(.{
+        .main_token = main_token,
+        .enum_token = main_token + 2,
+        .members = members,
+        .arg = arg.toOptional(),
+    });
+}
+
+pub fn switchFull(tree: &Ast, node: Node.Index) full.Switch {
+    const main_token = tree.nodeMainToken(node);
+    const switch_token: TokenIndex, const label_token: ?TokenIndex = switch (tree.tokenTag(main_token)) {
+        .identifier => .{ main_token + 2, main_token },
+        .keyword_switch => .{ main_token, null },
+        else => unreachable,
+    };
+    const condition, const extra_index = tree.nodeData(node).node_and_extra;
+    const cases = tree.extraDataSlice(tree.extraData(extra_index, Node.SubRange), Node.Index);
+    return .{
+        .ast = .{
+            .switch_token = switch_token,
+            .condition = condition,
+            .cases = cases,
+        },
+        .label_token = label_token,
+    };
+}
+
+pub fn switchCaseOne(tree: &Ast, node: Node.Index) full.SwitchCase {
+    _, const target_expr = tree.nodeData(node).opt_node_and_node;
+    return tree.fullSwitchCaseComponents(.{
+        .values = tree.sliceOptAndNodeFirst(node),
+        .arrow_token = tree.nodeMainToken(node),
+        .target_expr = target_expr,
+    }, node);
+}
+
+pub fn switchCase(tree: &Ast, node: Node.Index) full.SwitchCase {
+    const extra_index, const target_expr = tree.nodeData(node).extra_and_node;
+    const values = tree.extraDataSlice(tree.extraData(extra_index, Node.SubRange), Node.Index);
+    return tree.fullSwitchCaseComponents(.{
+        .values = values,
+        .arrow_token = tree.nodeMainToken(node),
+        .target_expr = target_expr,
+    }, node);
+}
+
+pub fn asmSimple(tree: &Ast, node: Node.Index) full.Asm {
+    const template, const rparen = tree.nodeData(node).node_and_token;
+    return tree.fullAsmComponents(.{
+        .asm_token = tree.nodeMainToken(node),
+        .template = template,
+        .items = &.{},
+        .rparen = rparen,
+        .clobbers = .none,
+    });
+}
+
+pub fn asmFull(tree: &Ast, node: Node.Index) full.Asm {
+    const template, const extra_index = tree.nodeData(node).node_and_extra;
+    const extra = tree.extraData(extra_index, Node.Asm);
+    const items = tree.extraDataSlice(.{ .start = extra.items_start, .end = extra.items_end }, Node.Index);
+    return tree.fullAsmComponents(.{
+        .asm_token = tree.nodeMainToken(node),
+        .template = template,
+        .items = items,
+        .clobbers = extra.clobbers,
+        .rparen = extra.rparen,
+    });
+}
+
+pub fn whileSimple(tree: &Ast, node: Node.Index) full.While {
+    const cond_expr, const then_expr = tree.nodeData(node).node_and_node;
+    return tree.fullWhileComponents(.{
+        .while_token = tree.nodeMainToken(node),
+        .cond_expr = cond_expr,
+        .cont_expr = .none,
+        .then_expr = then_expr,
+        .else_expr = .none,
+    });
+}
+
+pub fn whileCont(tree: &Ast, node: Node.Index) full.While {
+    const cond_expr, const extra_index = tree.nodeData(node).node_and_extra;
+    const extra = tree.extraData(extra_index, Node.WhileCont);
+    return tree.fullWhileComponents(.{
+        .while_token = tree.nodeMainToken(node),
+        .cond_expr = cond_expr,
+        .cont_expr = extra.cont_expr.toOptional(),
+        .then_expr = extra.then_expr,
+        .else_expr = .none,
+    });
+}
+
+pub fn whileFull(tree: &Ast, node: Node.Index) full.While {
+    const cond_expr, const extra_index = tree.nodeData(node).node_and_extra;
+    const extra = tree.extraData(extra_index, Node.While);
+    return tree.fullWhileComponents(.{
+        .while_token = tree.nodeMainToken(node),
+        .cond_expr = cond_expr,
+        .cont_expr = extra.cont_expr,
+        .then_expr = extra.then_expr,
+        .else_expr = extra.else_expr.toOptional(),
+    });
+}
+
+pub fn forSimple(tree: &Ast, node: Node.Index) full.For {
+    _, const then_expr = tree.nodeData(node).node_and_node;
+    return tree.fullForComponents(.{
+        .for_token = tree.nodeMainToken(node),
+        .inputs = tree.sliceNodePairFirst(node),
+        .then_expr = then_expr,
+        .else_expr = .none,
+    });
+}
+
+pub fn forFull(tree: &Ast, node: Node.Index) full.For {
+    const extra_index, const extra = tree.nodeData(node).@"for";
+    const inputs = tree.extraDataSliceWithLen(extra_index, extra.inputs, Node.Index);
+    const words = tree.extra_data.asSlice();
+    const then_expr: Node.Index = @fromBackingInt(@intCast(words[@backingInt(extra_index) + extra.inputs]));
+    const else_expr: Node.OptionalIndex = if (extra.has_else)
+        @fromBackingInt(@intCast(words[@backingInt(extra_index) + extra.inputs + 1]))
+    else
+        .none;
+    return tree.fullForComponents(.{
+        .for_token = tree.nodeMainToken(node),
+        .inputs = inputs,
+        .then_expr = then_expr,
+        .else_expr = else_expr,
+    });
+}
+
+pub fn callOne(tree: &Ast, node: Node.Index) full.Call {
+    const fn_expr, _ = tree.nodeData(node).node_and_opt_node;
+    return .{
+        .ast = .{
+            .lparen = tree.nodeMainToken(node),
+            .fn_expr = fn_expr,
+            .params = tree.sliceNodeAndOptSecond(node),
+        },
+    };
+}
+
+pub fn callFull(tree: &Ast, node: Node.Index) full.Call {
+    const fn_expr, const extra_index = tree.nodeData(node).node_and_extra;
+    const params = tree.extraDataSlice(tree.extraData(extra_index, Node.SubRange), Node.Index);
+    return .{
+        .ast = .{
+            .lparen = tree.nodeMainToken(node),
+            .fn_expr = fn_expr,
+            .params = params,
+        },
+    };
+}
+
+fn fullVarDeclComponents(tree: &Ast, info: full.VarDecl.Components) full.VarDecl {
+    var result: full.VarDecl = .{
+        .ast = info,
+        .visib_token = null,
+        .extern_export_token = null,
+        .lib_name = null,
+        .threadlocal_token = null,
+        .comptime_token = null,
+    };
+    var i = info.mut_token;
+    while (i > 0) {
+        i -= 1;
+        switch (tree.tokenTag(i)) {
+            .keyword_extern, .keyword_export => result.extern_export_token = i,
+            .keyword_comptime => result.comptime_token = i,
+            .keyword_pub => result.visib_token = i,
+            .string_literal => result.lib_name = i,
+            else => break,
+        }
+    }
+    return result;
+}
+
+fn fullAssignDestructureComponents(tree: &Ast, info: full.AssignDestructure.Components) full.AssignDestructure {
+    var result: full.AssignDestructure = .{
+        .comptime_token = null,
+        .ast = info,
+    };
+    const first_variable_token = tree.firstToken(info.variables[0]);
+    const maybe_comptime_token: ?TokenIndex = switch (tree.nodeTag(info.variables[0])) {
+        .global_var_decl,
+        .local_var_decl,
+        .aligned_var_decl,
+        .simple_var_decl,
+        => first_variable_token,
+        else => if (first_variable_token > 0) first_variable_token - 1 else null,
+    };
+    if (maybe_comptime_token) |tok| {
+        if (tree.tokenTag(tok) == .keyword_comptime) {
+            result.comptime_token = tok;
+        }
+    }
+    return result;
+}
+
+fn fullIfComponents(tree: &Ast, info: full.If.Components) full.If {
+    var result: full.If = .{
+        .ast = info,
+        .payload_token = null,
+        .error_token = null,
+        .else_token = 0,
+    };
+    const payload_pipe = tree.lastToken(info.cond_expr) + 2;
+    if (tree.tokenTag(payload_pipe) == .pipe) {
+        result.payload_token = payload_pipe + 1;
+    }
+    if (info.else_expr != .none) {
+        result.else_token = tree.lastToken(info.then_expr) + 1;
+        if (tree.tokenTag(result.else_token + 1) == .pipe) {
+            result.error_token = result.else_token + 2;
+        }
+    }
+    return result;
+}
+
+fn fullContainerFieldComponents(tree: &Ast, info: full.ContainerField.Components) full.ContainerField {
+    var result: full.ContainerField = .{
+        .ast = info,
+        .comptime_token = null,
+    };
+    if (tree.isTokenPrecededByTags(info.main_token, &.{.keyword_comptime})) {
+        result.comptime_token = info.main_token - 1;
+    }
+    return result;
+}
+
+fn fullFnProtoComponents(tree: &Ast, info: full.FnProto.Components) full.FnProto {
+    var result: full.FnProto = .{
+        .ast = info,
+        .visib_token = null,
+        .unsafe_token = null,
+        .extern_export_inline_token = null,
+        .lib_name = null,
+        .name_token = null,
+        .region_token = null,
+        .lparen = 0,
+    };
+    var i = info.fn_token;
+    while (i > 0) {
+        i -= 1;
+        switch (tree.tokenTag(i)) {
+            .keyword_extern,
+            .keyword_export,
+            .keyword_inline,
+            .keyword_noinline,
+            => result.extern_export_inline_token = i,
+            .keyword_unsafe => result.unsafe_token = i,
+            .keyword_pub => result.visib_token = i,
+            .string_literal => result.lib_name = i,
+            else => break,
+        }
+    }
+    const after_fn_token = info.fn_token + 1;
+    if (tree.tokenTag(after_fn_token) == .identifier) {
+        result.name_token = after_fn_token;
+        result.lparen = after_fn_token + 1;
+    } else {
+        result.lparen = after_fn_token;
+    }
+    assert(tree.tokenTag(result.lparen) == .l_paren);
+
+    if (info.return_type.unwrap()) |ret_node| {
+        var tok = tree.firstToken(ret_node);
+        if (tok > 0 and tree.tokenTag(tok - 1) == .bang) {
+            tok -= 1;
+        }
+        if (tok > 0 and tree.tokenTag(tok - 1) == .r_paren) {
+            var scan = tok - 1;
+            while (scan > result.lparen) {
+                scan -= 1;
+                if (tree.tokenTag(scan) == .l_paren) {
+                    if (scan > result.lparen and tree.tokenTag(scan - 1) == .keyword_region) {
+                        result.region_token = scan - 1;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    return result;
+}
+
+fn fullPtrTypeComponents(tree: &Ast, info: full.PtrType.Components) full.PtrType {
+    const size: std.lang.Type.Pointer.Size = switch (tree.tokenTag(info.main_token)) {
+        .asterisk => .one,
+        .l_bracket => switch (tree.tokenTag(info.main_token + 1)) {
+            .asterisk => .many,
+            else => .slice,
+        },
+        else => unreachable,
+    };
+    var result: full.PtrType = .{
+        .size = size,
+        .allowzero_token = null,
+        .const_token = null,
+        .volatile_token = null,
+        .raw_token = null,
+        .duplicate_token = null,
+        .ast = info,
+    };
+    var i = (if (info.sentinel.unwrap()) |sentinel| tree.lastToken(sentinel) + 1 else switch (size) {
+        .one => info.main_token,
+        .slice => info.main_token + 1,
+        .many => info.main_token + 2,
+        .c => unreachable,
+    }) + 1;
+    const end_tok = tree.firstToken(info.child_type);
+    while (i < end_tok) : (i += 1) {
+        switch (tree.tokenTag(i)) {
+            .keyword_allowzero => {
+                if (result.allowzero_token != null) result.duplicate_token = i;
+                result.allowzero_token = i;
+            },
+            .keyword_const => {
+                if (result.const_token != null) result.duplicate_token = i;
+                result.const_token = i;
+            },
+            .keyword_volatile => {
+                if (result.volatile_token != null) result.duplicate_token = i;
+                result.volatile_token = i;
+            },
+            .keyword_raw => {
+                if (result.raw_token != null) result.duplicate_token = i;
+                result.raw_token = i;
+            },
+            .keyword_align => {
+                if (info.bit_range_end.unwrap()) |bit_range_end| {
+                    assert(info.bit_range_start != .none);
+                    i = tree.lastToken(bit_range_end) + 1;
+                } else if (info.align_node.unwrap()) |align_node| {
+                    i = tree.lastToken(align_node) + 1;
+                } else unreachable;
+            },
+            .keyword_addrspace => i = tree.lastToken(info.addrspace_node.unwrap().?) + 1,
+            else => unreachable,
+        }
+    }
+    return result;
+}
+
+fn fullContainerDeclComponents(tree: &Ast, info: full.ContainerDecl.Components) full.ContainerDecl {
+    var result: full.ContainerDecl = .{
+        .ast = info,
+        .layout_token = null,
+    };
+    if (info.main_token == 0) return result;
+    const previous_token = info.main_token - 1;
+    switch (tree.tokenTag(previous_token)) {
+        .keyword_extern, .keyword_packed => result.layout_token = previous_token,
+        else => {},
+    }
+    return result;
+}
+
+fn fullSwitchCaseComponents(tree: &Ast, info: full.SwitchCase.Components, node: Node.Index) full.SwitchCase {
+    var result: full.SwitchCase = .{
+        .ast = info,
+        .payload_token = null,
+        .inline_token = null,
+    };
+    if (tree.tokenTag(info.arrow_token + 1) == .pipe) {
+        result.payload_token = info.arrow_token + 2;
+    }
+    result.inline_token = switch (tree.nodeTag(node)) {
+        .switch_case_inline, .switch_case_inline_one => if (result.ast.values.len == 0)
+            info.arrow_token - 2
+        else
+            tree.firstToken(result.ast.values[0]) - 1,
+        else => null,
+    };
+    return result;
+}
+
+fn fullAsmComponents(tree: &Ast, info: full.Asm.Components) full.Asm {
+    var result: full.Asm = .{
+        .ast = info,
+        .volatile_token = null,
+        .inputs = &.{},
+        .outputs = &.{},
+    };
+    if (tree.tokenTag(info.asm_token + 1) == .keyword_volatile) {
+        result.volatile_token = info.asm_token + 1;
+    }
+    const outputs_end: usize = for (info.items, 0..) |item, i| {
+        switch (tree.nodeTag(item)) {
+            .asm_output => continue,
+            else => break i,
+        }
+    } else info.items.len;
+
+    result.outputs = info.items[0..outputs_end];
+    result.inputs = info.items[outputs_end..];
+    return result;
+}
+
+fn fullWhileComponents(tree: &Ast, info: full.While.Components) full.While {
+    var result: full.While = .{
+        .ast = info,
+        .inline_token = null,
+        .label_token = null,
+        .payload_token = null,
+        .else_token = 0,
+        .error_token = null,
+    };
+    var tok_i = info.while_token;
+    if (tree.isTokenPrecededByTags(tok_i, &.{.keyword_inline})) {
+        result.inline_token = tok_i - 1;
+        tok_i = tok_i - 1;
+    }
+    if (tree.isTokenPrecededByTags(tok_i, &.{ .identifier, .colon })) {
+        result.label_token = tok_i - 2;
+    }
+    const last_cond_token = tree.lastToken(info.cond_expr);
+    if (tree.tokenTag(last_cond_token + 2) == .pipe) {
+        result.payload_token = last_cond_token + 3;
+    }
+    if (info.else_expr != .none) {
+        result.else_token = tree.lastToken(info.then_expr) + 1;
+        if (tree.tokenTag(result.else_token + 1) == .pipe) {
+            result.error_token = result.else_token + 2;
+        }
+    }
+    return result;
+}
+
+fn fullForComponents(tree: &Ast, info: full.For.Components) full.For {
+    var result: full.For = .{
+        .ast = info,
+        .inline_token = null,
+        .label_token = null,
+        .payload_token = 0,
+        .else_token = null,
+    };
+    var tok_i = info.for_token;
+    if (tree.isTokenPrecededByTags(tok_i, &.{.keyword_inline})) {
+        result.inline_token = tok_i - 1;
+        tok_i = tok_i - 1;
+    }
+    if (tree.isTokenPrecededByTags(tok_i, &.{ .identifier, .colon })) {
+        result.label_token = tok_i - 2;
+    }
+    const last_cond_token = tree.lastToken(info.inputs[info.inputs.len - 1]);
+    result.payload_token = last_cond_token + @as(u32, 3) + @intFromBool(tree.tokenTag(last_cond_token + 1) == .comma);
+    if (info.else_expr != .none) {
+        result.else_token = tree.lastToken(info.then_expr) + 1;
+    }
+    return result;
+}
+
+pub fn fullVarDecl(tree: &Ast, node: Node.Index) ?full.VarDecl {
+    return switch (tree.nodeTag(node)) {
+        .global_var_decl => tree.globalVarDecl(node),
+        .local_var_decl => tree.localVarDecl(node),
+        .aligned_var_decl => tree.alignedVarDecl(node),
+        .simple_var_decl => tree.simpleVarDecl(node),
+        else => null,
+    };
+}
+
+pub fn fullIf(tree: &Ast, node: Node.Index) ?full.If {
+    return switch (tree.nodeTag(node)) {
+        .if_simple => tree.ifSimple(node),
+        .@"if" => tree.ifFull(node),
+        else => null,
+    };
+}
+
+pub fn fullWhile(tree: &Ast, node: Node.Index) ?full.While {
+    return switch (tree.nodeTag(node)) {
+        .while_simple => tree.whileSimple(node),
+        .while_cont => tree.whileCont(node),
+        .@"while" => tree.whileFull(node),
+        else => null,
+    };
+}
+
+pub fn fullFor(tree: &Ast, node: Node.Index) ?full.For {
+    return switch (tree.nodeTag(node)) {
+        .for_simple => tree.forSimple(node),
+        .@"for" => tree.forFull(node),
+        else => null,
+    };
+}
+
+pub fn fullForFold(tree: &Ast, node: Node.Index) ?full.ForFold {
+    if (tree.nodeTag(node) != .for_fold) return null;
+    const for_token = tree.nodeMainToken(node);
+    const then_expr, const extra_index = tree.nodeData(node).node_and_extra;
+    const extra = tree.extraData(extra_index, Node.ForFold);
+    var first_tok = for_token;
+    const inline_token: ?TokenIndex = if (tree.isTokenPrecededByTags(first_tok, &.{.keyword_inline})) blk: {
+        first_tok -= 1;
+        break :blk first_tok;
+    } else null;
+    const label_token: ?TokenIndex = if (tree.isTokenPrecededByTags(first_tok, &.{ .identifier, .colon })) blk: {
+        first_tok -= 2;
+        break :blk first_tok;
+    } else null;
+    const else_token: ?TokenIndex = if (extra.else_expr.unwrap()) |else_node|
+        tree.firstToken(else_node) - 1
+    else
+        null;
+    return .{
+        .ast = .{
+            .for_token = for_token,
+            .states = tree.extraDataSlice(.{ .start = extra.states_start, .end = extra.states_end }, Node.Index),
+            .inputs = tree.extraDataSlice(.{ .start = extra.inputs_start, .end = extra.inputs_end }, Node.Index),
+            .then_expr = then_expr,
+            .else_expr = extra.else_expr,
+        },
+        .inline_token = inline_token,
+        .label_token = label_token,
+        .payload_token = extra.payload_token,
+        .else_token = else_token,
+    };
+}
+
+pub fn fullContainerField(tree: &Ast, node: Node.Index) ?full.ContainerField {
+    return switch (tree.nodeTag(node)) {
+        .container_field_init => tree.containerFieldInit(node),
+        .container_field_align => tree.containerFieldAlign(node),
+        .container_field => tree.containerField(node),
+        else => null,
+    };
+}
+
+pub fn fullFnProto(tree: &Ast, node: Node.Index) ?full.FnProto {
+    return switch (tree.nodeTag(node)) {
+        .fn_proto => tree.fnProto(node),
+        .fn_proto_multi => tree.fnProtoMulti(node),
+        .fn_proto_one => tree.fnProtoOne(node),
+        .fn_proto_simple => tree.fnProtoSimple(node),
+        .fn_decl => tree.fullFnProto(tree.nodeData(node).node_and_node[0]),
+        else => null,
+    };
+}
+
+pub fn fullStructInit(tree: &Ast, node: Node.Index) ?full.StructInit {
+    return switch (tree.nodeTag(node)) {
+        .struct_init_one, .struct_init_one_comma => tree.structInitOne(node),
+        .struct_init_dot_two, .struct_init_dot_two_comma => tree.structInitDotTwo(node),
+        .struct_init_dot, .struct_init_dot_comma => tree.structInitDot(node),
+        .struct_init, .struct_init_comma => tree.structInit(node),
+        else => null,
+    };
+}
+
+pub fn fullArrayInit(tree: &Ast, node: Node.Index) ?full.ArrayInit {
+    return switch (tree.nodeTag(node)) {
+        .array_init_one, .array_init_one_comma => tree.arrayInitOne(node),
+        .array_init_dot_two, .array_init_dot_two_comma => tree.arrayInitDotTwo(node),
+        .array_init_dot, .array_init_dot_comma => tree.arrayInitDot(node),
+        .array_init, .array_init_comma => tree.arrayInit(node),
+        else => null,
+    };
+}
+
+pub fn fullArrayType(tree: &Ast, node: Node.Index) ?full.ArrayType {
+    return switch (tree.nodeTag(node)) {
+        .array_type => tree.arrayType(node),
+        .array_type_sentinel => tree.arrayTypeSentinel(node),
+        else => null,
+    };
+}
+
+pub fn fullPtrType(tree: &Ast, node: Node.Index) ?full.PtrType {
+    return switch (tree.nodeTag(node)) {
+        .ptr_type_aligned => tree.ptrTypeAligned(node),
+        .ptr_type_sentinel => tree.ptrTypeSentinel(node),
+        .ptr_type => tree.ptrType(node),
+        .ptr_type_bit_range => tree.ptrTypeBitRange(node),
+        else => null,
+    };
+}
+
+pub fn fullSlice(tree: &Ast, node: Node.Index) ?full.Slice {
+    return switch (tree.nodeTag(node)) {
+        .slice_open => tree.sliceOpen(node),
+        .slice => tree.slice(node),
+        .slice_sentinel => tree.sliceSentinel(node),
+        else => null,
+    };
+}
+
+pub fn fullContainerDecl(tree: &Ast, node: Node.Index) ?full.ContainerDecl {
+    return switch (tree.nodeTag(node)) {
+        .root => tree.containerDeclRoot(),
+        .container_decl, .container_decl_trailing => tree.containerDecl(node),
+        .container_decl_arg, .container_decl_arg_trailing => tree.containerDeclArg(node),
+        .container_decl_two, .container_decl_two_trailing => tree.containerDeclTwo(node),
+        .container_decl_options, .container_decl_options_trailing => tree.containerDeclOptions(node),
+        .tagged_union, .tagged_union_trailing => tree.taggedUnion(node),
+        .tagged_union_enum_tag, .tagged_union_enum_tag_trailing => tree.taggedUnionEnumTag(node),
+        .tagged_union_two, .tagged_union_two_trailing => tree.taggedUnionTwo(node),
+        else => null,
+    };
+}
+
+pub fn fullSwitch(tree: &Ast, node: Node.Index) ?full.Switch {
+    return switch (tree.nodeTag(node)) {
+        .@"switch", .switch_comma => tree.switchFull(node),
+        else => null,
+    };
+}
+
+pub fn fullSwitchCase(tree: &Ast, node: Node.Index) ?full.SwitchCase {
+    return switch (tree.nodeTag(node)) {
+        .switch_case_one, .switch_case_inline_one => tree.switchCaseOne(node),
+        .switch_case, .switch_case_inline => tree.switchCase(node),
+        else => null,
+    };
+}
+
+pub fn fullAsm(tree: &Ast, node: Node.Index) ?full.Asm {
+    return switch (tree.nodeTag(node)) {
+        .asm_simple => tree.asmSimple(node),
+        .@"asm" => tree.asmFull(node),
+        else => null,
+    };
+}
+
+pub fn fullCall(tree: &Ast, node: Node.Index) ?full.Call {
+    return switch (tree.nodeTag(node)) {
+        .call, .call_comma => tree.callFull(node),
+        .call_one, .call_one_comma => tree.callOne(node),
+        else => null,
+    };
+}
+
+pub fn builtinCallParams(tree: &Ast, node: Node.Index) ?[]Node.Index {
+    return switch (tree.nodeTag(node)) {
+        .builtin_call_two, .builtin_call_two_comma => tree.sliceOptNodePair(node),
+        .builtin_call, .builtin_call_comma => tree.extraDataSlice(tree.nodeData(node).extra_range, Node.Index),
+        else => null,
+    };
+}
+
+pub fn blockStatements(tree: &Ast, node: Node.Index) ?[]Node.Index {
+    return switch (tree.nodeTag(node)) {
+        .block_two, .block_two_semicolon => tree.sliceOptNodePair(node),
+        .block, .block_semicolon => tree.extraDataSlice(tree.nodeData(node).extra_range, Node.Index),
+        else => null,
+    };
+}
+
+/// Fully assembled AST node views.
+pub const full = struct {
+    pub const VarDecl = struct {
+        visib_token: ?TokenIndex,
+        extern_export_token: ?TokenIndex,
+        lib_name: ?TokenIndex,
+        threadlocal_token: ?TokenIndex,
+        comptime_token: ?TokenIndex,
+        ast: Components,
+
+        pub const Components = struct {
+            mut_token: TokenIndex,
+            type_node: Node.OptionalIndex,
+            align_node: Node.OptionalIndex,
+            addrspace_node: Node.OptionalIndex,
+            section_node: Node.OptionalIndex,
+            init_node: Node.OptionalIndex,
+        };
+
+        pub fn firstToken(var_decl: VarDecl) TokenIndex {
+            return var_decl.visib_token orelse
+                var_decl.extern_export_token orelse
+                var_decl.threadlocal_token orelse
+                var_decl.comptime_token orelse
+                var_decl.ast.mut_token;
+        }
+    };
+
+    pub const AssignDestructure = struct {
+        comptime_token: ?TokenIndex,
+        ast: Components,
+
+        pub const Components = struct {
+            variables: []Node.Index,
+            equal_token: TokenIndex,
+            value_expr: Node.Index,
+        };
+    };
+
+    pub const If = struct {
+        payload_token: ?TokenIndex,
+        error_token: ?TokenIndex,
+        else_token: TokenIndex,
+        ast: Components,
+
+        pub const Components = struct {
+            if_token: TokenIndex,
+            cond_expr: Node.Index,
+            then_expr: Node.Index,
+            else_expr: Node.OptionalIndex,
+        };
+    };
+
+    pub const While = struct {
+        ast: Components,
+        inline_token: ?TokenIndex,
+        label_token: ?TokenIndex,
+        payload_token: ?TokenIndex,
+        error_token: ?TokenIndex,
+        else_token: TokenIndex,
+
+        pub const Components = struct {
+            while_token: TokenIndex,
+            cond_expr: Node.Index,
+            cont_expr: Node.OptionalIndex,
+            then_expr: Node.Index,
+            else_expr: Node.OptionalIndex,
+        };
+    };
+
+    pub const For = struct {
+        ast: Components,
+        inline_token: ?TokenIndex,
+        label_token: ?TokenIndex,
+        payload_token: TokenIndex,
+        else_token: ?TokenIndex,
+
+        pub const Components = struct {
+            for_token: TokenIndex,
+            inputs: []Node.Index,
+            then_expr: Node.Index,
+            else_expr: Node.OptionalIndex,
+        };
+    };
+
+    pub const ForFold = struct {
+        ast: Components,
+        inline_token: ?TokenIndex,
+        label_token: ?TokenIndex,
+        payload_token: TokenIndex,
+        else_token: ?TokenIndex,
+
+        pub const Components = struct {
+            for_token: TokenIndex,
+            states: []Node.Index,
+            inputs: []Node.Index,
+            then_expr: Node.Index,
+            else_expr: Node.OptionalIndex,
+        };
+    };
+
+    pub const ContainerField = struct {
+        comptime_token: ?TokenIndex,
+        ast: Components,
+
+        pub const Components = struct {
+            main_token: TokenIndex,
+            type_expr: Node.OptionalIndex,
+            align_expr: Node.OptionalIndex,
+            value_expr: Node.OptionalIndex,
+            tuple_like: bool,
+        };
+
+        pub fn firstToken(cf: ContainerField) TokenIndex {
+            return cf.comptime_token orelse cf.ast.main_token;
+        }
+
+        pub fn convertToNonTupleLike(cf: ContainerField, tree: &Ast) ContainerField {
+            if (!cf.ast.tuple_like) return cf;
+            if (tree.nodeTag(cf.ast.type_expr.unwrap().?) != .identifier) return cf;
+            var updated = cf;
+            updated.ast.type_expr = .none;
+            updated.ast.tuple_like = false;
+            return updated;
+        }
+    };
+
+    pub const FnProto = struct {
+        visib_token: ?TokenIndex,
+        unsafe_token: ?TokenIndex,
+        extern_export_inline_token: ?TokenIndex,
+        lib_name: ?TokenIndex,
+        name_token: ?TokenIndex,
+        region_token: ?TokenIndex,
+        lparen: TokenIndex,
+        ast: Components,
+
+        pub const Components = struct {
+            proto_node: Node.Index,
+            fn_token: TokenIndex,
+            return_type: Node.OptionalIndex,
+            params: []Node.Index,
+            align_expr: Node.OptionalIndex,
+            addrspace_expr: Node.OptionalIndex,
+            section_expr: Node.OptionalIndex,
+            callconv_expr: Node.OptionalIndex,
+        };
+
+        pub const Param = struct {
+            first_doc_comment: ?TokenIndex,
+            name_token: ?TokenIndex,
+            comptime_noalias: ?TokenIndex,
+            anytype_ellipsis3: ?TokenIndex,
+            type_expr: ?Node.Index,
+        };
+
+        pub fn firstToken(fn_proto: FnProto) TokenIndex {
+            var tok = fn_proto.ast.fn_token;
+            if (fn_proto.extern_export_inline_token) |t| tok = @min(tok, t);
+            if (fn_proto.unsafe_token) |t| tok = @min(tok, t);
+            if (fn_proto.visib_token) |t| tok = @min(tok, t);
+            return tok;
+        }
+
+        pub const Iterator = struct {
+            param_i: usize,
+            tok_i: TokenIndex,
+            tok_flag: bool,
+
+            pub fn next(it_in: Iterator, tree: &Ast, fn_proto: &FnProto) (Iterator, ?Param) {
+                var it = it_in;
+                while (true) {
+                    var first_doc_comment: ?TokenIndex = null;
+                    var comptime_noalias: ?TokenIndex = null;
+                    var name_token: ?TokenIndex = null;
+                    if (!it.tok_flag) {
+                        if (it.param_i >= fn_proto.ast.params.len) {
+                            return .{ it, null };
+                        }
+                        const param_type = fn_proto.ast.params[it.param_i];
+                        var tok_i = tree.firstToken(param_type) - 1;
+                        while (true) : (tok_i -= 1) switch (tree.tokenTag(tok_i)) {
+                            .colon => continue,
+                            .identifier => name_token = tok_i,
+                            .doc_comment => first_doc_comment = tok_i,
+                            .keyword_comptime, .keyword_noalias => comptime_noalias = tok_i,
+                            else => break,
+                        };
+                        it.param_i += 1;
+                        it.tok_i = tree.lastToken(param_type) + 1;
+                        if (tree.tokenTag(it.tok_i) == .comma) {
+                            it.tok_i += 1;
+                        }
+                        it.tok_flag = true;
+                        return .{
+                            it,
+                            Param{
+                                .first_doc_comment = first_doc_comment,
+                                .comptime_noalias = comptime_noalias,
+                                .name_token = name_token,
+                                .anytype_ellipsis3 = null,
+                                .type_expr = param_type,
+                            },
+                        };
+                    }
+                    if (tree.tokenTag(it.tok_i) == .comma) {
+                        it.tok_i += 1;
+                    }
+                    if (tree.tokenTag(it.tok_i) == .r_paren) {
+                        return .{ it, null };
+                    }
+                    if (tree.tokenTag(it.tok_i) == .doc_comment) {
+                        first_doc_comment = it.tok_i;
+                        while (tree.tokenTag(it.tok_i) == .doc_comment) {
+                            it.tok_i += 1;
+                        }
+                    }
+                    switch (tree.tokenTag(it.tok_i)) {
+                        .ellipsis3 => {
+                            it.tok_flag = false;
+                            return .{
+                                it,
+                                Param{
+                                    .first_doc_comment = first_doc_comment,
+                                    .comptime_noalias = null,
+                                    .name_token = null,
+                                    .anytype_ellipsis3 = it.tok_i,
+                                    .type_expr = null,
+                                },
+                            };
+                        },
+                        .keyword_noalias, .keyword_comptime => {
+                            comptime_noalias = it.tok_i;
+                            it.tok_i += 1;
+                        },
+                        else => {},
+                    }
+                    if (tree.tokenTag(it.tok_i) == .identifier and
+                        tree.tokenTag(it.tok_i + 1) == .colon)
+                    {
+                        name_token = it.tok_i;
+                        it.tok_i += 2;
+                    }
+                    if (tree.tokenTag(it.tok_i) == .keyword_anytype) {
+                        it.tok_i += 1;
+                        return .{
+                            it,
+                            Param{
+                                .first_doc_comment = first_doc_comment,
+                                .comptime_noalias = comptime_noalias,
+                                .name_token = name_token,
+                                .anytype_ellipsis3 = it.tok_i - 1,
+                                .type_expr = null,
+                            },
+                        };
+                    }
+                    it.tok_flag = false;
+                }
+            }
+        };
+
+        pub fn iterate(fn_proto: &FnProto) Iterator {
+            return .{
+                .param_i = 0,
+                .tok_i = fn_proto.lparen + 1,
+                .tok_flag = true,
+            };
+        }
+    };
+
+    pub const StructInit = struct {
+        ast: Components,
+
+        pub const Components = struct {
+            lbrace: TokenIndex,
+            fields: []Node.Index,
+            type_expr: Node.OptionalIndex,
+        };
+    };
+
+    pub const ArrayInit = struct {
+        ast: Components,
+
+        pub const Components = struct {
+            lbrace: TokenIndex,
+            elements: []Node.Index,
+            type_expr: Node.OptionalIndex,
+        };
+    };
+
+    pub const ArrayType = struct {
+        ast: Components,
+
+        pub const Components = struct {
+            lbracket: TokenIndex,
+            elem_count: Node.Index,
+            sentinel: Node.OptionalIndex,
+            elem_type: Node.Index,
+        };
+    };
+
+    pub const PtrType = struct {
+        size: std.lang.Type.Pointer.Size,
+        allowzero_token: ?TokenIndex,
+        const_token: ?TokenIndex,
+        volatile_token: ?TokenIndex,
+        raw_token: ?TokenIndex,
+        duplicate_token: ?TokenIndex,
+        ast: Components,
+
+        pub const Components = struct {
+            main_token: TokenIndex,
+            align_node: Node.OptionalIndex,
+            addrspace_node: Node.OptionalIndex,
+            sentinel: Node.OptionalIndex,
+            bit_range_start: Node.OptionalIndex,
+            bit_range_end: Node.OptionalIndex,
+            child_type: Node.Index,
+        };
+    };
+
+    pub const Slice = struct {
+        ast: Components,
+
+        pub const Components = struct {
+            sliced: Node.Index,
+            lbracket: TokenIndex,
+            start: Node.Index,
+            end: Node.OptionalIndex,
+            sentinel: Node.OptionalIndex,
+        };
+    };
+
+    pub const ContainerDecl = struct {
+        layout_token: ?TokenIndex,
+        ast: Components,
+
+        pub const Components = struct {
+            main_token: TokenIndex,
+            enum_token: ?TokenIndex,
+            members: []Node.Index,
+            arg: Node.OptionalIndex,
+            options: []Node.Index = &.{},
+        };
+    };
+
+    pub const Switch = struct {
+        ast: Components,
+        label_token: ?TokenIndex,
+
+        pub const Components = struct {
+            switch_token: TokenIndex,
+            condition: Node.Index,
+            cases: []Node.Index,
+        };
+    };
+
+    pub const SwitchCase = struct {
+        inline_token: ?TokenIndex,
+        payload_token: ?TokenIndex,
+        ast: Components,
+
+        pub const Components = struct {
+            values: []Node.Index,
+            arrow_token: TokenIndex,
+            target_expr: Node.Index,
+        };
+    };
+
+    pub const Asm = struct {
+        ast: Components,
+        volatile_token: ?TokenIndex,
+        outputs: []Node.Index,
+        inputs: []Node.Index,
+
+        pub const Components = struct {
+            asm_token: TokenIndex,
+            template: Node.Index,
+            items: []Node.Index,
+            clobbers: Node.OptionalIndex,
+            rparen: TokenIndex,
+        };
+    };
+
+    pub const Call = struct {
+        ast: Components,
+
+        pub const Components = struct {
+            lparen: TokenIndex,
+            fn_expr: Node.Index,
+            params: []Node.Index,
+        };
+    };
+};
+
+pub const Error = struct {
+    tag: Tag,
+    is_note: bool = false,
+    token_is_prev: bool = false,
+    token: TokenIndex,
+    extra: Extra = .{ .none = {} },
+
+    pub const Extra = union(enum) {
+        none: void,
+        expected_tag: Token.Tag,
+        offset: usize,
+    };
+
+    pub const Tag = enum {
+        chained_comparison_operators,
+        decl_between_fields,
+        expected_block,
+        expected_block_or_assignment,
+        expected_block_or_expr,
+        expected_block_or_field,
+        expected_container_members,
+        expected_expr,
+        expected_expr_or_assignment,
+        expected_expr_or_var_decl,
+        expected_fn,
+        expected_inlinable,
+        expected_labelable,
+        expected_param_list,
+        expected_prefix_expr,
+        expected_primary_type_expr,
+        expected_pub_item,
+        expected_return_type,
+        expected_semi_or_else,
+        expected_semi_or_lbrace,
+        expected_statement,
+        expected_suffix_op,
+        expected_type_expr,
+        expected_var_decl,
+        expected_var_decl_or_fn,
+        expected_loop_payload,
+        expected_container,
+        extern_fn_body,
+        extra_addrspace_qualifier,
+        extra_align_qualifier,
+        ptr_mod_on_array_child_type,
+        invalid_bit_range,
+        expected_raw_pointer,
+        c_pointer_removed_in_gig,
+        redundant_const_on_slice,
+        raw_required_on_slice_modifier,
+        global_var_removed_in_gig,
+        same_line_doc_comment,
+        unattached_doc_comment,
+        test_doc_comment,
+        comptime_doc_comment,
+        varargs_nonfinal,
+        expected_semi_after_decl,
+        expected_semi_after_stmt,
+        expected_comma_after_field,
+        expected_comma_after_arg,
+        expected_comma_after_param,
+        expected_comma_after_initializer,
+        expected_comma_after_switch_prong,
+        expected_comma_after_for_operand,
+        expected_comma_after_capture,
+        expected_initializer,
+        mismatched_binary_op_whitespace,
+        invalid_ampersand_ampersand,
+        c_style_container,
+        expected_var_const,
+        wrong_equal_var_decl,
+        var_const_decl,
+        zig_style_container,
+        previous_field,
+        next_field,
+        expected_token,
+        invalid_byte,
+    };
+};
+
+/// Index into `extra_data`.
+pub const ExtraIndex = enum(u32) {
+    _,
+};
+
+pub const Node = struct {
+    tag: Tag,
+    main_token: TokenIndex,
+    data: Data,
+
+    pub const Index = enum(u32) {
+        root = 0,
+        _,
+
+        pub fn toOptional(i: Index) OptionalIndex {
+            const result: OptionalIndex = @fromBackingInt(@intCast(@backingInt(i)));
+            assert(result != .none);
+            return result;
+        }
+
+        pub fn toOffset(base: Index, destination: Index) Offset {
+            const base_i64: i64 = @backingInt(base);
+            const destination_i64: i64 = @backingInt(destination);
+            return @fromBackingInt(@intCast(destination_i64 - base_i64));
+        }
+    };
+
+    pub const OptionalIndex = enum(u32) {
+        root = 0,
+        none = std.math.maxInt(u32),
+        _,
+
+        pub fn unwrap(oi: OptionalIndex) ?Index {
+            return if (oi == .none) null else @fromBackingInt(@intCast(@backingInt(oi)));
+        }
+
+        pub fn fromOptional(oi: ?Index) OptionalIndex {
+            return if (oi) |i| i.toOptional() else .none;
+        }
+    };
+
+    pub const Offset = enum(i32) {
+        zero = 0,
+        _,
+
+        pub fn toOptional(o: Offset) OptionalOffset {
+            const result: OptionalOffset = @fromBackingInt(@intCast(@backingInt(o)));
+            assert(result != .none);
+            return result;
+        }
+
+        pub fn toAbsolute(offset: Offset, base: Index) Index {
+            return @fromBackingInt(@intCast(@as(i64, @backingInt(base)) + @backingInt(offset)));
+        }
+    };
+
+    pub const OptionalOffset = enum(i32) {
+        none = std.math.maxInt(i32),
+        _,
+
+        pub fn unwrap(oo: OptionalOffset) ?Offset {
+            return if (oo == .none) null else @fromBackingInt(@intCast(@backingInt(oo)));
+        }
+    };
+
+    comptime {
+        assert(@sizeOf(Tag) == 1);
+    }
+
+    pub const Tag = enum(u8) {
+        root,
+        test_decl,
+        global_var_decl,
+        local_var_decl,
+        simple_var_decl,
+        aligned_var_decl,
+        @"errdefer",
+        @"defer",
+        @"catch",
+        field_access,
+        unwrap_optional,
+        equal_equal,
+        bang_equal,
+        less_than,
+        greater_than,
+        less_or_equal,
+        greater_or_equal,
+        assign_mul,
+        assign_div,
+        assign_mod,
+        assign_add,
+        assign_sub,
+        assign_shl,
+        assign_shl_sat,
+        assign_shr,
+        assign_bit_and,
+        assign_bit_xor,
+        assign_bit_or,
+        assign_mul_wrap,
+        assign_add_wrap,
+        assign_sub_wrap,
+        assign_mul_sat,
+        assign_add_sat,
+        assign_sub_sat,
+        assign,
+        assign_destructure,
+        merge_error_sets,
+        mul,
+        div,
+        mod,
+        array_mult,
+        mul_wrap,
+        mul_sat,
+        add,
+        sub,
+        array_cat,
+        add_wrap,
+        sub_wrap,
+        add_sat,
+        sub_sat,
+        shl,
+        shl_sat,
+        shr,
+        bit_and,
+        bit_xor,
+        bit_or,
+        @"orelse",
+        bool_and,
+        bool_or,
+        bool_not,
+        negation,
+        bit_not,
+        negation_wrap,
+        address_of,
+        @"try",
+        optional_type,
+        array_type,
+        array_type_sentinel,
+        ptr_type_aligned,
+        ptr_type_sentinel,
+        ptr_type,
+        ptr_type_bit_range,
+        slice_open,
+        slice,
+        slice_sentinel,
+        deref,
+        array_access,
+        array_init_one,
+        array_init_one_comma,
+        array_init_dot_two,
+        array_init_dot_two_comma,
+        array_init_dot,
+        array_init_dot_comma,
+        array_init,
+        array_init_comma,
+        struct_init_one,
+        struct_init_one_comma,
+        struct_init_dot_two,
+        struct_init_dot_two_comma,
+        struct_init_dot,
+        struct_init_dot_comma,
+        struct_init,
+        struct_init_comma,
+        call_one,
+        call_one_comma,
+        call,
+        call_comma,
+        @"switch",
+        switch_comma,
+        switch_case_one,
+        switch_case_inline_one,
+        switch_case,
+        switch_case_inline,
+        switch_range,
+        while_simple,
+        while_cont,
+        @"while",
+        for_simple,
+        @"for",
+        for_range,
+        if_simple,
+        @"if",
+        @"continue",
+        @"break",
+        @"return",
+        fn_proto_simple,
+        fn_proto_multi,
+        fn_proto_one,
+        fn_proto,
+        fn_decl,
+        char_literal,
+        number_literal,
+        unreachable_literal,
+        identifier,
+        enum_literal,
+        string_literal,
+        multiline_string_literal,
+        grouped_expression,
+        builtin_call_two,
+        builtin_call_two_comma,
+        builtin_call,
+        builtin_call_comma,
+        error_set_decl,
+        container_decl,
+        container_decl_trailing,
+        container_decl_two,
+        container_decl_two_trailing,
+        container_decl_arg,
+        container_decl_arg_trailing,
+        tagged_union,
+        tagged_union_trailing,
+        tagged_union_two,
+        tagged_union_two_trailing,
+        tagged_union_enum_tag,
+        tagged_union_enum_tag_trailing,
+        container_field_init,
+        container_field_align,
+        container_field,
+        @"comptime",
+        unique_type,
+        frozen_type,
+        shared_ref_type,
+        @"move",
+        @"freeze",
+        unique_update,
+        @"spawn",
+        @"join",
+        region_block,
+        scope_block,
+        unsafe_block,
+        unsafe_expr,
+        tuple_type,
+        tuple_type_comma,
+        array_spread,
+        for_fold_init,
+        for_fold,
+        container_option,
+        container_decl_options,
+        container_decl_options_trailing,
+        root_container_options,
+        tail_return,
+        block_two,
+        block_two_semicolon,
+        block,
+        block_semicolon,
+        asm_simple,
+        @"asm",
+        asm_output,
+        asm_input,
+        error_value,
+        error_union,
+
+        pub fn isContainerField(tag: Tag) bool {
+            return switch (tag) {
+                .container_field_init,
+                .container_field_align,
+                .container_field,
+                => true,
+                else => false,
+            };
+        }
+    };
+
+    pub const Data = union(enum) {
+        none: void,
+        node: Index,
+        opt_node: OptionalIndex,
+        token: TokenIndex,
+        node_and_node: [2]Index,
+        opt_node_and_opt_node: [2]OptionalIndex,
+        node_and_opt_node: struct { Index, OptionalIndex },
+        opt_node_and_node: struct { OptionalIndex, Index },
+        node_and_extra: struct { Index, ExtraIndex },
+        extra_and_node: struct { ExtraIndex, Index },
+        extra_and_opt_node: struct { ExtraIndex, OptionalIndex },
+        node_and_token: struct { Index, TokenIndex },
+        token_and_node: struct { TokenIndex, Index },
+        token_and_token: [2]TokenIndex,
+        opt_node_and_token: struct { OptionalIndex, TokenIndex },
+        opt_token_and_node: struct { OptionalTokenIndex, Index },
+        opt_token_and_opt_node: struct { OptionalTokenIndex, OptionalIndex },
+        opt_token_and_opt_token: [2]OptionalTokenIndex,
+        @"for": struct { ExtraIndex, For },
+        extra_range: SubRange,
+    };
+
+    pub const LocalVarDecl = struct {
+        type_node: Index,
+        align_node: Index,
+    };
+
+    pub const ArrayTypeSentinel = struct {
+        sentinel: Index,
+        elem_type: Index,
+    };
+
+    pub const PtrType = struct {
+        sentinel: OptionalIndex,
+        align_node: OptionalIndex,
+        addrspace_node: OptionalIndex,
+    };
+
+    pub const PtrTypeBitRange = struct {
+        sentinel: OptionalIndex,
+        align_node: Index,
+        addrspace_node: OptionalIndex,
+        bit_range_start: Index,
+        bit_range_end: Index,
+    };
+
+    pub const SubRange = struct {
+        start: ExtraIndex,
+        end: ExtraIndex,
+    };
+
+    pub const If = struct {
+        then_expr: Index,
+        else_expr: Index,
+    };
+
+    pub const ContainerField = struct {
+        align_expr: Index,
+        value_expr: Index,
+    };
+
+    pub const GlobalVarDecl = struct {
+        type_node: OptionalIndex,
+        align_node: OptionalIndex,
+        addrspace_node: OptionalIndex,
+        section_node: OptionalIndex,
+    };
+
+    pub const Slice = struct {
+        start: Index,
+        end: Index,
+    };
+
+    pub const SliceSentinel = struct {
+        start: Index,
+        end: OptionalIndex,
+        sentinel: Index,
+    };
+
+    pub const While = struct {
+        cont_expr: OptionalIndex,
+        then_expr: Index,
+        else_expr: Index,
+    };
+
+    pub const WhileCont = struct {
+        cont_expr: Index,
+        then_expr: Index,
+    };
+
+    pub const For = packed struct(u32) {
+        inputs: u31,
+        has_else: bool,
+    };
+
+    pub const ForFold = struct {
+        states_start: ExtraIndex,
+        states_end: ExtraIndex,
+        inputs_start: ExtraIndex,
+        inputs_end: ExtraIndex,
+        else_expr: OptionalIndex,
+        payload_token: TokenIndex,
+    };
+
+    pub const ContainerDeclOptions = struct {
+        options_start: ExtraIndex,
+        options_end: ExtraIndex,
+        members_start: ExtraIndex,
+        members_end: ExtraIndex,
+        enum_token: OptionalTokenIndex,
+        rbrace_token: TokenIndex,
+    };
+
+    pub const FnProtoOne = struct {
+        param: OptionalIndex,
+        align_expr: OptionalIndex,
+        addrspace_expr: OptionalIndex,
+        section_expr: OptionalIndex,
+        callconv_expr: OptionalIndex,
+    };
+
+    pub const FnProto = struct {
+        params_start: ExtraIndex,
+        params_end: ExtraIndex,
+        align_expr: OptionalIndex,
+        addrspace_expr: OptionalIndex,
+        section_expr: OptionalIndex,
+        callconv_expr: OptionalIndex,
+    };
+
+    pub const Asm = struct {
+        items_start: ExtraIndex,
+        items_end: ExtraIndex,
+        clobbers: OptionalIndex,
+        rparen: TokenIndex,
+    };
+};
+
+pub fn nodeToSpan(tree: &Ast, node: Node.Index) Span {
+    return tokensToSpan(
+        tree,
+        tree.firstToken(node),
+        tree.lastToken(node),
+        tree.nodeMainToken(node),
+    );
+}
+
+pub fn tokenToSpan(tree: &Ast, token: TokenIndex) Span {
+    return tokensToSpan(tree, token, token, token);
+}
+
+pub fn tokensToSpan(tree: &Ast, start: TokenIndex, end_in: TokenIndex, main: TokenIndex) Span {
+    var start_tok = start;
+    var end_tok = end_in;
+
+    if (tree.tokensOnSameLine(start, end_in)) {
+        // same line
+    } else if (tree.tokensOnSameLine(start, main)) {
+        end_tok = main;
+    } else if (tree.tokensOnSameLine(main, end_in)) {
+        start_tok = main;
+    } else {
+        start_tok = main;
+        end_tok = main;
+    }
+    const start_off = tree.tokenStart(start_tok);
+    const end_off = tree.tokenStart(end_tok) + @as(u32, @intCast(tree.tokenSlice(end_tok).len));
+    return Span{ .start = start_off, .end = end_off, .main = tree.tokenStart(main) };
+}
+
+test "Ast manual construction, fullVarDecl, tokenLocation, and renderError" {
+    const gpa = std.testing.allocator;
+    const src: [:0]u8 = "const x: u32 = 42;";
+
+    var tok_tags = std.ArrayList(Token.Tag).init(gpa);
+    var tok_starts = std.ArrayList(ByteOffset).init(gpa);
+    var tok_iter = Tokenizer.init(src);
+    while (true) {
+        tok_iter, const tok = tok_iter.next();
+        tok_tags = try tok_tags.append(tok.tag);
+        tok_starts = try tok_starts.append(@intCast(tok.loc.start));
+        if (tok.tag == .eof) break;
+    }
+
+    // Build a minimal AST:
+    //   0: root (.extra_range = [0..1])
+    //   1: identifier `u32` (tok 3)
+    //   2: number_literal `42` (tok 5)
+    //   3: simple_var_decl `const x: u32 = 42;` (tok 0, opt_node_and_opt_node = [1, 2])
+    var n_tags = std.ArrayList(Node.Tag).init(gpa);
+    var n_mains = std.ArrayList(TokenIndex).init(gpa);
+    var n_datas = std.ArrayList(Node.Data).init(gpa);
+    var extra = std.ArrayList(u32).init(gpa);
+
+    extra = try extra.append(3);
+
+    n_tags = try n_tags.append(.root);
+    n_mains = try n_mains.append(0);
+    n_datas = try n_datas.append(.{ .extra_range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(1) } });
+
+    n_tags = try n_tags.append(.identifier);
+    n_mains = try n_mains.append(3);
+    n_datas = try n_datas.append(.{ .none = {} });
+
+    n_tags = try n_tags.append(.number_literal);
+    n_mains = try n_mains.append(5);
+    n_datas = try n_datas.append(.{ .none = {} });
+
+    const ty_idx: Node.OptionalIndex = @fromBackingInt(1);
+    const init_idx: Node.OptionalIndex = @fromBackingInt(2);
+    n_tags = try n_tags.append(.simple_var_decl);
+    n_mains = try n_mains.append(0);
+    n_datas = try n_datas.append(.{ .opt_node_and_opt_node = .{ ty_idx, init_idx } });
+
+    const errs = try gpa.alloc(Error, 0, .{ .tag = .expected_semi_after_decl, .token = 0 });
+
+    const tree = Ast{
+        .alloc = gpa,
+        .source = src,
+        .token_tags = try tok_tags.toOwnedSlice(),
+        .token_starts = try tok_starts.toOwnedSlice(),
+        .node_tags = try n_tags.toOwnedSlice(),
+        .node_main_tokens = try n_mains.toOwnedSlice(),
+        .node_data = try n_datas.toOwnedSlice(),
+        .extra_data = try extra.toOwnedSlice(),
+        .errors = move errs,
+        .mode = .zig,
+    };
+
+    try std.testing.expectEqual(@as(usize, 1), tree.rootDecls().len);
+    const decl_node = tree.rootDecls()[0];
+    const vd = tree.fullVarDecl(decl_node).?;
+    try std.testing.expectEqual(@as(TokenIndex, 0), vd.ast.mut_token);
+    try std.testing.expectEqualStrings("const x: u32 = 42", tree.getNodeSource(decl_node));
+
+    const aw = try Writer.Allocating.init(gpa);
+    const w = aw.writer();
+    try tree.renderError(.{ .tag = .global_var_removed_in_gig, .token = 0 }, &w);
+    const msg = try aw.toOwnedSlice();
+    defer gpa.free(u8, move msg);
+    try std.testing.expect(mem.find(u8, msg.asSlice(), "container-level 'var' is not allowed in Gig") != null);
+}

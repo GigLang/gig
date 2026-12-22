@@ -1,0 +1,1742 @@
+//! AstRlAnnotate is a pass which runs over the AST before AstGen to determine
+//! which expressions require result locations.
+//!
+//! In some cases, AstGen can choose whether to provide a result pointer or to
+//! just use standard `break` instructions from a block. The latter choice can
+//! result in more efficient GIR and runtime code, but does not allow for RLS to
+//! occur. Thus, we want to provide a real result pointer (from an alloc) only
+//! when necessary.
+//!
+//! To achieve this, we determine which expressions require a result pointer by
+//! analyzing all syntax forms which may provide a result location and, if
+//! sub-expressions consume this result pointer non-trivially (e.g. writing
+//! through field pointers), marking the node as requiring a result location.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+
+const Ast = @import("Ast.gig");
+const BuiltinFn = @import("BuiltinFn.gig");
+const string_literal = @import("string_literal.gig");
+
+const AstRlAnnotate = @This();
+
+/// Per-node result-location summary computed by `annotate`.
+pub const ExpressionResultInfo = struct {
+    /// True when this AST node must expose a result pointer to sub-expressions
+    /// (`if`-`else`, labeled block, `switch`, `orelse`/`catch`, `while`/`for`/`for_fold`,
+    /// `const` declaration, or `return`).
+    need_rl: bool = false,
+    /// True when the expression received a result pointer from its parent context
+    /// and non-trivially consumed it.
+    consumes_res_ptr: bool = false,
+};
+
+/// Dense O(1) result-location lookup table indexed by `@backingInt(node)`.
+///
+/// Certain nodes are marked `need_rl` under the following conditions:
+/// * `if`-`else`: either branch consumes the result location
+/// * labeled block: any `break` consumes the result location
+/// * `switch`: any prong consumes the result location
+/// * `orelse`/`catch`: the RHS expression consumes the result location
+/// * `while`/`for`/`for_fold`: any `break` or `else` branch consumes the result location
+/// * `const`: the init expression consumes the result location
+/// * `return`: the return expression consumes the result location
+pub const RlNeededSet = struct {
+    alloc: Allocator,
+    nodes: unique OwnedSlice(ExpressionResultInfo),
+    need_rl_count: usize,
+
+    pub fn initEmpty(gpa: Allocator) Allocator.Error!unique RlNeededSet {
+        return .{
+            .alloc = gpa,
+            .nodes = try gpa.alloc(ExpressionResultInfo, 0, .{}),
+            .need_rl_count = 0,
+        };
+    }
+
+    pub fn deinit(self: unique RlNeededSet) void {
+        self.alloc.free(ExpressionResultInfo, move self.nodes);
+    }
+
+    pub fn contains(self: &RlNeededSet, node: Ast.Node.Index) bool {
+        const idx: usize = @backingInt(node);
+        const slice = self.nodes.asSlice();
+        if (idx >= slice.len) return false;
+        return slice[idx].need_rl;
+    }
+
+    pub fn get(self: &RlNeededSet, node: Ast.Node.Index) ExpressionResultInfo {
+        const idx: usize = @backingInt(node);
+        const slice = self.nodes.asSlice();
+        if (idx >= slice.len) return .{};
+        return slice[idx];
+    }
+
+    pub fn count(self: &RlNeededSet) usize {
+        return self.need_rl_count;
+    }
+};
+
+pub const NodeSet = RlNeededSet;
+
+pub const ResultInfo = struct {
+    /// Do we have a known result type?
+    have_type: bool,
+    /// Do we (potentially) have a result pointer? Note that this pointer's type
+    /// may not be known due to it being an inferred alloc.
+    have_ptr: bool,
+
+    pub const none: ResultInfo = .{ .have_type = false, .have_ptr = false };
+    pub const typed_ptr: ResultInfo = .{ .have_type = true, .have_ptr = true };
+    pub const inferred_ptr: ResultInfo = .{ .have_type = false, .have_ptr = true };
+    pub const type_only: ResultInfo = .{ .have_type = true, .have_ptr = false };
+};
+
+/// A labeled block or loop on the open lexical scope stack.
+/// When broken from, `consumes_res_ptr` is set if the break operand consumed `ri`.
+const Block = struct {
+    label_token: ?Ast.TokenIndex,
+    is_loop: bool,
+    ri: ResultInfo,
+    consumes_res_ptr: bool,
+};
+
+const Pass = struct {
+    gpa: Allocator,
+    nodes: unique ArrayList(ExpressionResultInfo),
+    need_rl_count: usize,
+    blocks: unique ArrayList(Block),
+
+    fn markNeedRl(self: unique Pass, node: Ast.Node.Index) unique Pass {
+        const idx: usize = @backingInt(node);
+        var info = self.nodes.get(idx);
+        const added: usize = @intFromBool(!info.need_rl);
+        info.need_rl = true;
+        return .{
+            .gpa = self.gpa,
+            .nodes = self.nodes.set(idx, info),
+            .need_rl_count = self.need_rl_count + added,
+            .blocks = move self.blocks,
+        };
+    }
+
+    fn setConsumesResPtr(self: unique Pass, node: Ast.Node.Index, val: bool) unique Pass {
+        if (!val) return self;
+        const idx: usize = @backingInt(node);
+        var info = self.nodes.get(idx);
+        info.consumes_res_ptr = true;
+        return .{
+            .gpa = self.gpa,
+            .nodes = self.nodes.set(idx, info),
+            .need_rl_count = self.need_rl_count,
+            .blocks = move self.blocks,
+        };
+    }
+
+    fn pushBlock(self: unique Pass, blk: Block) Allocator.Error!unique Pass {
+        return .{
+            .gpa = self.gpa,
+            .nodes = move self.nodes,
+            .need_rl_count = self.need_rl_count,
+            .blocks = try self.blocks.append(blk),
+        };
+    }
+
+    fn popBlock(self: unique Pass) (unique Pass, Block) {
+        const next_blocks, const popped = self.blocks.pop();
+        return .{
+            .{
+                .gpa = self.gpa,
+                .nodes = move self.nodes,
+                .need_rl_count = self.need_rl_count,
+                .blocks = move next_blocks,
+            },
+            popped.?,
+        };
+    }
+
+    fn markBlockConsumes(self: unique Pass, block_idx: usize) unique Pass {
+        var blk = self.blocks.get(block_idx);
+        blk.consumes_res_ptr = true;
+        return .{
+            .gpa = self.gpa,
+            .nodes = move self.nodes,
+            .need_rl_count = self.need_rl_count,
+            .blocks = self.blocks.set(block_idx, blk),
+        };
+    }
+};
+
+pub fn annotate(gpa: Allocator, tree: &Ast) Allocator.Error!unique RlNeededSet {
+    if (tree.errorsSlice().len != 0) {
+        // We cannot perform analysis on a broken AST. AstGen will not run in this case.
+        return RlNeededSet.initEmpty(gpa);
+    }
+
+    var nodes = try ArrayList(ExpressionResultInfo).initCapacity(gpa, tree.nodeCount());
+    nodes = try nodes.appendNTimes(.{}, tree.nodeCount());
+
+    var pass: unique Pass = .{
+        .gpa = gpa,
+        .nodes = move nodes,
+        .need_rl_count = 0,
+        .blocks = ArrayList(Block).init(gpa),
+    };
+
+    const root_decl = tree.containerDeclRoot();
+    for (root_decl.ast.options) |opt_node| {
+        pass, _ = try expr(move pass, tree, opt_node, ResultInfo.type_only);
+    }
+    for (root_decl.ast.members) |member_node| {
+        pass, _ = try expr(move pass, tree, member_node, ResultInfo.none);
+    }
+
+    const final_count = pass.need_rl_count;
+    const final_nodes = move pass.nodes;
+    const final_blocks = move pass.blocks;
+    final_blocks.deinit();
+
+    return .{
+        .alloc = gpa,
+        .nodes = try final_nodes.toOwnedSlice(),
+        .need_rl_count = final_count,
+    };
+}
+
+/// Compatibility overload matching Stage-0 `AstRlAnnotate.annotate(gpa, arena, tree)`.
+pub fn annotateArena(gpa: Allocator, arena: Allocator, tree: &Ast) Allocator.Error!unique RlNeededSet {
+    _ = arena;
+    return annotate(gpa, tree);
+}
+
+fn containerDecl(
+    pass_in: unique Pass,
+    tree: &Ast,
+    full: Ast.full.ContainerDecl,
+) Allocator.Error!unique Pass {
+    var pass = pass_in;
+    for (full.ast.options) |opt_node| {
+        pass, _ = try expr(move pass, tree, opt_node, ResultInfo.type_only);
+    }
+    switch (tree.tokenTag(full.ast.main_token)) {
+        .keyword_struct, .keyword_union, .keyword_enum => {
+            if (full.ast.arg.unwrap()) |arg| {
+                pass, _ = try expr(move pass, tree, arg, ResultInfo.type_only);
+            }
+            for (full.ast.members) |member_node| {
+                pass, _ = try expr(move pass, tree, member_node, ResultInfo.none);
+            }
+        },
+        .keyword_opaque => {
+            for (full.ast.members) |member_node| {
+                pass, _ = try expr(move pass, tree, member_node, ResultInfo.none);
+            }
+        },
+        else => unreachable,
+    }
+    return pass;
+}
+
+/// Returns `(pass, consumes_res_ptr)`, where `consumes_res_ptr` is true if `ri`
+/// provides a result pointer and `node` consumes it.
+fn expr(
+    pass_in: unique Pass,
+    tree: &Ast,
+    node: Ast.Node.Index,
+    ri: ResultInfo,
+) Allocator.Error!(unique Pass, bool) {
+    var pass = pass_in;
+    const consumes: bool = switch (tree.nodeTag(node)) {
+        .root,
+        .switch_case_one,
+        .switch_case_inline_one,
+        .switch_case,
+        .switch_case_inline,
+        .switch_range,
+        .for_range,
+        .asm_output,
+        .asm_input,
+        => unreachable,
+
+        .@"defer", .@"errdefer" => blk: {
+            pass, _ = try expr(move pass, tree, tree.nodeData(node).node, ResultInfo.none);
+            break :blk false;
+        },
+
+        .container_field_init,
+        .container_field_align,
+        .container_field,
+        => blk: {
+            const full = tree.fullContainerField(node).?;
+            const type_expr = full.ast.type_expr.unwrap().?;
+            pass, _ = try expr(move pass, tree, type_expr, ResultInfo.type_only);
+            if (full.ast.align_expr.unwrap()) |align_expr| {
+                pass, _ = try expr(move pass, tree, align_expr, ResultInfo.type_only);
+            }
+            if (full.ast.value_expr.unwrap()) |value_expr| {
+                pass, _ = try expr(move pass, tree, value_expr, ResultInfo.type_only);
+            }
+            break :blk false;
+        },
+
+        .test_decl => blk: {
+            _, const body_node = tree.nodeData(node).opt_token_and_node;
+            pass, _ = try expr(move pass, tree, body_node, ResultInfo.none);
+            break :blk false;
+        },
+
+        .global_var_decl,
+        .local_var_decl,
+        .simple_var_decl,
+        .aligned_var_decl,
+        => blk: {
+            const full = tree.fullVarDecl(node).?;
+            const init_ri = if (full.ast.type_node.unwrap()) |type_node| init_ri: {
+                pass, _ = try expr(move pass, tree, type_node, ResultInfo.type_only);
+                break :init_ri ResultInfo.typed_ptr;
+            } else ResultInfo.inferred_ptr;
+            const init_node = full.ast.init_node.unwrap() orelse break :blk false;
+            switch (tree.tokenTag(full.ast.mut_token)) {
+                .keyword_const => {
+                    pass, const init_consumes_rl = try expr(move pass, tree, init_node, init_ri);
+                    if (init_consumes_rl) {
+                        pass = pass.markNeedRl(node);
+                    }
+                    break :blk false;
+                },
+                .keyword_var => {
+                    pass, _ = try expr(move pass, tree, init_node, init_ri);
+                    break :blk false;
+                },
+                else => unreachable,
+            }
+        },
+
+        .assign_destructure => blk: {
+            const full = tree.assignDestructure(node);
+            for (full.ast.variables) |variable_node| {
+                pass, _ = try expr(move pass, tree, variable_node, ResultInfo.none);
+            }
+            // Destructures always use RLS, so no extra tracking is needed here.
+            pass, _ = try expr(move pass, tree, full.ast.value_expr, ResultInfo.none);
+            break :blk false;
+        },
+
+        .assign => blk: {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            pass, _ = try expr(move pass, tree, lhs, ResultInfo.none);
+            pass, _ = try expr(move pass, tree, rhs, ResultInfo.typed_ptr);
+            break :blk false;
+        },
+
+        .assign_shl_sat => blk: {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            pass, _ = try expr(move pass, tree, lhs, ResultInfo.none);
+            pass, _ = try expr(move pass, tree, rhs, ResultInfo.none);
+            break :blk false;
+        },
+
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
+        => blk: {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            pass, _ = try expr(move pass, tree, lhs, ResultInfo.none);
+            pass, _ = try expr(move pass, tree, rhs, ResultInfo.type_only);
+            break :blk false;
+        },
+
+        .shl, .shr => blk: {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            pass, _ = try expr(move pass, tree, lhs, ResultInfo.none);
+            pass, _ = try expr(move pass, tree, rhs, ResultInfo.type_only);
+            break :blk false;
+        },
+
+        .add,
+        .add_wrap,
+        .add_sat,
+        .sub,
+        .sub_wrap,
+        .sub_sat,
+        .mul,
+        .mul_wrap,
+        .mul_sat,
+        .div,
+        .mod,
+        .shl_sat,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .bang_equal,
+        .equal_equal,
+        .greater_than,
+        .greater_or_equal,
+        .less_than,
+        .less_or_equal,
+        .array_cat,
+        .array_mult,
+        .error_union,
+        .merge_error_sets,
+        => blk: {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            pass, _ = try expr(move pass, tree, lhs, ResultInfo.none);
+            pass, _ = try expr(move pass, tree, rhs, ResultInfo.none);
+            break :blk false;
+        },
+
+        .bool_and,
+        .bool_or,
+        => blk: {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            pass, _ = try expr(move pass, tree, lhs, ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, rhs, ResultInfo.type_only);
+            break :blk false;
+        },
+
+        .bool_not => blk: {
+            pass, _ = try expr(move pass, tree, tree.nodeData(node).node, ResultInfo.type_only);
+            break :blk false;
+        },
+
+        .bit_not, .negation, .negation_wrap => blk: {
+            pass, _ = try expr(move pass, tree, tree.nodeData(node).node, ResultInfo.none);
+            break :blk false;
+        },
+
+        // Leaf nodes never consume a result location.
+        .identifier,
+        .string_literal,
+        .multiline_string_literal,
+        .number_literal,
+        .unreachable_literal,
+        .asm_simple,
+        .@"asm",
+        .enum_literal,
+        .error_value,
+        .@"continue",
+        .char_literal,
+        .error_set_decl,
+        => false,
+
+        .builtin_call_two,
+        .builtin_call_two_comma,
+        .builtin_call,
+        .builtin_call_comma,
+        => blk: {
+            const params = tree.builtinCallParams(node).?;
+            pass, const used = try builtinCall(move pass, tree, ri, node, params);
+            break :blk used;
+        },
+
+        .call_one,
+        .call_one_comma,
+        .call,
+        .call_comma,
+        => blk: {
+            const full = tree.fullCall(node).?;
+            pass, _ = try expr(move pass, tree, full.ast.fn_expr, ResultInfo.none);
+            for (full.ast.params) |param_node| {
+                pass, _ = try expr(move pass, tree, param_node, ResultInfo.type_only);
+            }
+            break :blk false;
+        },
+
+        .@"return" => blk: {
+            if (tree.nodeData(node).opt_node.unwrap()) |lhs| {
+                pass, const ret_val_consumes_rl = try expr(move pass, tree, lhs, ResultInfo.typed_ptr);
+                if (ret_val_consumes_rl) {
+                    pass = pass.markNeedRl(node);
+                }
+            }
+            break :blk false;
+        },
+
+        .field_access => blk: {
+            const lhs, _ = tree.nodeData(node).node_and_token;
+            pass, _ = try expr(move pass, tree, lhs, ResultInfo.none);
+            break :blk false;
+        },
+
+        .if_simple, .@"if" => blk: {
+            const full = tree.fullIf(node).?;
+            if (full.error_token != null or full.payload_token != null) {
+                pass, _ = try expr(move pass, tree, full.ast.cond_expr, ResultInfo.none);
+            } else {
+                pass, _ = try expr(move pass, tree, full.ast.cond_expr, ResultInfo.type_only);
+            }
+
+            if (full.ast.else_expr.unwrap()) |else_expr| {
+                pass, const then_uses_rl = try expr(move pass, tree, full.ast.then_expr, ri);
+                pass, const else_uses_rl = try expr(move pass, tree, else_expr, ri);
+                const uses_rl = then_uses_rl or else_uses_rl;
+                if (uses_rl) pass = pass.markNeedRl(node);
+                break :blk uses_rl;
+            } else {
+                pass, _ = try expr(move pass, tree, full.ast.then_expr, ResultInfo.none);
+                break :blk false;
+            }
+        },
+
+        .while_simple, .while_cont, .@"while" => blk: {
+            const full = tree.fullWhile(node).?;
+            if (full.error_token != null or full.payload_token != null) {
+                pass, _ = try expr(move pass, tree, full.ast.cond_expr, ResultInfo.none);
+            } else {
+                pass, _ = try expr(move pass, tree, full.ast.cond_expr, ResultInfo.type_only);
+            }
+            pass = try pass.pushBlock(.{
+                .label_token = full.label_token,
+                .is_loop = true,
+                .ri = ri,
+                .consumes_res_ptr = false,
+            });
+            if (full.ast.cont_expr.unwrap()) |cont_expr| {
+                pass, _ = try expr(move pass, tree, cont_expr, ResultInfo.none);
+            }
+            pass, _ = try expr(move pass, tree, full.ast.then_expr, ResultInfo.none);
+            pass, const popped_block = pass.popBlock();
+            const else_consumes_rl = if (full.ast.else_expr.unwrap()) |else_expr| else_rl: {
+                pass, const used = try expr(move pass, tree, else_expr, ri);
+                break :else_rl used;
+            } else false;
+            if (popped_block.consumes_res_ptr or else_consumes_rl) {
+                pass = pass.markNeedRl(node);
+                break :blk true;
+            }
+            break :blk false;
+        },
+
+        .for_simple, .@"for" => blk: {
+            const full = tree.fullFor(node).?;
+            for (full.ast.inputs) |input| {
+                if (tree.nodeTag(input) == .for_range) {
+                    const lhs, const opt_rhs = tree.nodeData(input).node_and_opt_node;
+                    pass, _ = try expr(move pass, tree, lhs, ResultInfo.type_only);
+                    if (opt_rhs.unwrap()) |rhs| {
+                        pass, _ = try expr(move pass, tree, rhs, ResultInfo.type_only);
+                    }
+                } else {
+                    pass, _ = try expr(move pass, tree, input, ResultInfo.none);
+                }
+            }
+            pass = try pass.pushBlock(.{
+                .label_token = full.label_token,
+                .is_loop = true,
+                .ri = ri,
+                .consumes_res_ptr = false,
+            });
+            pass, _ = try expr(move pass, tree, full.ast.then_expr, ResultInfo.none);
+            pass, const popped_block = pass.popBlock();
+            const else_consumes_rl = if (full.ast.else_expr.unwrap()) |else_expr| else_rl: {
+                pass, const used = try expr(move pass, tree, else_expr, ri);
+                break :else_rl used;
+            } else false;
+            if (popped_block.consumes_res_ptr or else_consumes_rl) {
+                pass = pass.markNeedRl(node);
+                break :blk true;
+            }
+            break :blk false;
+        },
+
+        .for_fold => blk: {
+            const full = tree.fullForFold(node).?;
+            for (full.ast.states) |st| {
+                const opt_ty, const init_expr = tree.nodeData(st).opt_node_and_node;
+                if (opt_ty.unwrap()) |ty_node| {
+                    pass, _ = try expr(move pass, tree, ty_node, ResultInfo.type_only);
+                    pass, _ = try expr(move pass, tree, init_expr, ResultInfo.type_only);
+                } else {
+                    pass, _ = try expr(move pass, tree, init_expr, ResultInfo.none);
+                }
+            }
+            for (full.ast.inputs) |input| {
+                if (tree.nodeTag(input) == .for_range) {
+                    const lhs, const opt_rhs = tree.nodeData(input).node_and_opt_node;
+                    pass, _ = try expr(move pass, tree, lhs, ResultInfo.type_only);
+                    if (opt_rhs.unwrap()) |rhs| {
+                        pass, _ = try expr(move pass, tree, rhs, ResultInfo.type_only);
+                    }
+                } else {
+                    pass, _ = try expr(move pass, tree, input, ResultInfo.none);
+                }
+            }
+            pass = try pass.pushBlock(.{
+                .label_token = full.label_token,
+                .is_loop = true,
+                .ri = ri,
+                .consumes_res_ptr = false,
+            });
+            pass, _ = try expr(move pass, tree, full.ast.then_expr, ResultInfo.none);
+            pass, const popped_block = pass.popBlock();
+            const else_consumes_rl = if (full.ast.else_expr.unwrap()) |else_expr| else_rl: {
+                pass, const used = try expr(move pass, tree, else_expr, ri);
+                break :else_rl used;
+            } else false;
+            if (popped_block.consumes_res_ptr or else_consumes_rl) {
+                pass = pass.markNeedRl(node);
+                break :blk true;
+            }
+            break :blk false;
+        },
+
+        .for_fold_init => false,
+
+        .slice_open => blk: {
+            const sliced, const start = tree.nodeData(node).node_and_node;
+            pass, _ = try expr(move pass, tree, sliced, ResultInfo.none);
+            pass, _ = try expr(move pass, tree, start, ResultInfo.type_only);
+            break :blk false;
+        },
+
+        .slice => blk: {
+            const sliced, const extra_index = tree.nodeData(node).node_and_extra;
+            const extra = tree.extraData(extra_index, Ast.Node.Slice);
+            pass, _ = try expr(move pass, tree, sliced, ResultInfo.none);
+            pass, _ = try expr(move pass, tree, extra.start, ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, extra.end, ResultInfo.type_only);
+            break :blk false;
+        },
+
+        .slice_sentinel => blk: {
+            const sliced, const extra_index = tree.nodeData(node).node_and_extra;
+            const extra = tree.extraData(extra_index, Ast.Node.SliceSentinel);
+            pass, _ = try expr(move pass, tree, sliced, ResultInfo.none);
+            pass, _ = try expr(move pass, tree, extra.start, ResultInfo.type_only);
+            if (extra.end.unwrap()) |end_node| {
+                pass, _ = try expr(move pass, tree, end_node, ResultInfo.type_only);
+            }
+            pass, _ = try expr(move pass, tree, extra.sentinel, ResultInfo.none);
+            break :blk false;
+        },
+
+        .deref, .address_of => blk: {
+            pass, _ = try expr(move pass, tree, tree.nodeData(node).node, ResultInfo.none);
+            break :blk false;
+        },
+
+        .optional_type,
+        .unique_type,
+        .frozen_type,
+        .shared_ref_type,
+        => blk: {
+            pass, _ = try expr(move pass, tree, tree.nodeData(node).node, ResultInfo.type_only);
+            break :blk false;
+        },
+
+        .@"try",
+        .@"move",
+        .region_block,
+        => blk: {
+            pass, const used = try expr(move pass, tree, tree.nodeData(node).node, ri);
+            break :blk used;
+        },
+
+        .unsafe_block => blk: {
+            pass, _ = try expr(move pass, tree, tree.nodeData(node).node, ResultInfo.none);
+            break :blk false;
+        },
+
+        .unsafe_expr => blk: {
+            const inner, _ = tree.nodeData(node).node_and_token;
+            pass, _ = try expr(move pass, tree, inner, ResultInfo.none);
+            break :blk false;
+        },
+
+        .array_spread => blk: {
+            pass, _ = try expr(move pass, tree, tree.nodeData(node).node, ResultInfo.none);
+            break :blk false;
+        },
+
+        .tuple_type, .tuple_type_comma => blk: {
+            const elems = tree.extraDataSlice(tree.nodeData(node).extra_range, Ast.Node.Index);
+            for (elems) |elem| {
+                pass, _ = try expr(move pass, tree, elem, ResultInfo.type_only);
+            }
+            break :blk false;
+        },
+
+        .scope_block => blk: {
+            const opt_io, const blk_node = tree.nodeData(node).opt_node_and_node;
+            if (opt_io.unwrap()) |io_expr| {
+                pass, _ = try expr(move pass, tree, io_expr, ResultInfo.none);
+            }
+            pass, const used = try expr(move pass, tree, blk_node, ri);
+            break :blk used;
+        },
+
+        .@"freeze",
+        .@"spawn",
+        .@"join",
+        => blk: {
+            pass, _ = try expr(move pass, tree, tree.nodeData(node).node, ResultInfo.none);
+            break :blk false;
+        },
+
+        .unique_update => blk: {
+            const target, const updates = tree.nodeData(node).node_and_node;
+            pass, _ = try expr(move pass, tree, target, ResultInfo.none);
+            pass, _ = try expr(move pass, tree, updates, ResultInfo.none);
+            break :blk false;
+        },
+
+        .tail_return => blk: {
+            pass, _ = try expr(move pass, tree, tree.nodeData(node).node, ResultInfo.none);
+            break :blk false;
+        },
+
+        .grouped_expression,
+        .unwrap_optional,
+        => blk: {
+            const inner, _ = tree.nodeData(node).node_and_token;
+            pass, const used = try expr(move pass, tree, inner, ri);
+            break :blk used;
+        },
+
+        .block_two,
+        .block_two_semicolon,
+        .block,
+        .block_semicolon,
+        => blk: {
+            const statements = tree.blockStatements(node).?;
+            pass, const used = try blockExpr(move pass, tree, ri, node, statements);
+            break :blk used;
+        },
+
+        .@"catch", .@"orelse" => blk: {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            pass, _ = try expr(move pass, tree, lhs, ResultInfo.none);
+            pass, const rhs_consumes_rl = try expr(move pass, tree, rhs, ri);
+            if (rhs_consumes_rl) {
+                pass = pass.markNeedRl(node);
+            }
+            break :blk rhs_consumes_rl;
+        },
+
+        .ptr_type_aligned,
+        .ptr_type_sentinel,
+        .ptr_type,
+        .ptr_type_bit_range,
+        => blk: {
+            const full = tree.fullPtrType(node).?;
+            pass, _ = try expr(move pass, tree, full.ast.child_type, ResultInfo.type_only);
+            if (full.ast.sentinel.unwrap()) |sentinel| {
+                pass, _ = try expr(move pass, tree, sentinel, ResultInfo.type_only);
+            }
+            if (full.ast.addrspace_node.unwrap()) |addrspace_node| {
+                pass, _ = try expr(move pass, tree, addrspace_node, ResultInfo.type_only);
+            }
+            if (full.ast.align_node.unwrap()) |align_node| {
+                pass, _ = try expr(move pass, tree, align_node, ResultInfo.type_only);
+            }
+            if (full.ast.bit_range_start.unwrap()) |bit_range_start| {
+                const bit_range_end = full.ast.bit_range_end.unwrap().?;
+                pass, _ = try expr(move pass, tree, bit_range_start, ResultInfo.type_only);
+                pass, _ = try expr(move pass, tree, bit_range_end, ResultInfo.type_only);
+            }
+            break :blk false;
+        },
+
+        .container_option => blk: {
+            if (tree.nodeData(node).opt_node.unwrap()) |val_node| {
+                pass, _ = try expr(move pass, tree, val_node, ResultInfo.type_only);
+            }
+            break :blk false;
+        },
+
+        .root_container_options => blk: {
+            const opts = tree.extraDataSlice(tree.nodeData(node).extra_range, Ast.Node.Index);
+            for (opts) |opt_node| {
+                pass, _ = try expr(move pass, tree, opt_node, ResultInfo.type_only);
+            }
+            break :blk false;
+        },
+
+        .container_decl_options,
+        .container_decl_options_trailing,
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        => blk: {
+            pass = try containerDecl(move pass, tree, tree.fullContainerDecl(node).?);
+            break :blk false;
+        },
+
+        .@"break" => blk: {
+            const opt_label, const opt_rhs = tree.nodeData(node).opt_token_and_opt_node;
+            const rhs = opt_rhs.unwrap() orelse break :blk false;
+
+            const gpa = pass.gpa;
+            var opt_target_idx: ?usize = null;
+            if (opt_label.unwrap()) |label_token| {
+                var i = pass.blocks.len;
+                while (i > 0) {
+                    i -= 1;
+                    const cur_block = pass.blocks.get(i);
+                    const block_label_tok = cur_block.label_token orelse continue;
+                    if (try identEql(gpa, tree, block_label_tok, label_token)) {
+                        opt_target_idx = i;
+                        break;
+                    }
+                }
+            } else {
+                var i = pass.blocks.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (pass.blocks.get(i).is_loop) {
+                        opt_target_idx = i;
+                        break;
+                    }
+                }
+            }
+
+            if (opt_target_idx) |target_idx| {
+                const target_ri = pass.blocks.get(target_idx).ri;
+                pass, const consumes_break_rl = try expr(move pass, tree, rhs, target_ri);
+                if (consumes_break_rl) {
+                    pass = pass.markBlockConsumes(target_idx);
+                }
+            } else {
+                // No corresponding scope to break from - AstGen will emit an error.
+                pass, _ = try expr(move pass, tree, rhs, ResultInfo.none);
+            }
+            break :blk false;
+        },
+
+        .array_type => blk: {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            pass, _ = try expr(move pass, tree, lhs, ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, rhs, ResultInfo.type_only);
+            break :blk false;
+        },
+
+        .array_type_sentinel => blk: {
+            const len_expr, const extra_index = tree.nodeData(node).node_and_extra;
+            const extra = tree.extraData(extra_index, Ast.Node.ArrayTypeSentinel);
+            pass, _ = try expr(move pass, tree, len_expr, ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, extra.elem_type, ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, extra.sentinel, ResultInfo.type_only);
+            break :blk false;
+        },
+
+        .array_access => blk: {
+            const lhs, const rhs = tree.nodeData(node).node_and_node;
+            pass, _ = try expr(move pass, tree, lhs, ResultInfo.none);
+            pass, _ = try expr(move pass, tree, rhs, ResultInfo.type_only);
+            break :blk false;
+        },
+
+        .@"comptime" => blk: {
+            // AstGen will emit an error if the scope is already comptime, so the
+            // result location is not forwarded.
+            pass, _ = try expr(move pass, tree, tree.nodeData(node).node, ResultInfo.none);
+            break :blk false;
+        },
+
+        .@"switch", .switch_comma => blk: {
+            const operand_node, const extra_index = tree.nodeData(node).node_and_extra;
+            const case_nodes = tree.extraDataSlice(tree.extraData(extra_index, Ast.Node.SubRange), Ast.Node.Index);
+
+            pass, _ = try expr(move pass, tree, operand_node, ResultInfo.none);
+
+            var any_prong_consumed_rl = false;
+            for (case_nodes) |case_node| {
+                const case = tree.fullSwitchCase(case_node).?;
+                for (case.ast.values) |item_node| {
+                    if (tree.nodeTag(item_node) == .switch_range) {
+                        const lhs, const rhs = tree.nodeData(item_node).node_and_node;
+                        pass, _ = try expr(move pass, tree, lhs, ResultInfo.none);
+                        pass, _ = try expr(move pass, tree, rhs, ResultInfo.none);
+                    } else {
+                        pass, _ = try expr(move pass, tree, item_node, ResultInfo.none);
+                    }
+                }
+                pass, const prong_used = try expr(move pass, tree, case.ast.target_expr, ri);
+                if (prong_used) {
+                    any_prong_consumed_rl = true;
+                }
+            }
+            if (any_prong_consumed_rl) {
+                pass = pass.markNeedRl(node);
+            }
+            break :blk any_prong_consumed_rl;
+        },
+
+        .array_init_one,
+        .array_init_one_comma,
+        .array_init_dot_two,
+        .array_init_dot_two_comma,
+        .array_init_dot,
+        .array_init_dot_comma,
+        .array_init,
+        .array_init_comma,
+        => blk: {
+            const full = tree.fullArrayInit(node).?;
+
+            if (full.ast.type_expr.unwrap()) |type_expr| {
+                // Explicitly typed init does not participate in RLS.
+                pass, _ = try expr(move pass, tree, type_expr, ResultInfo.none);
+                for (full.ast.elements) |elem_init| {
+                    pass, _ = try expr(move pass, tree, elem_init, ResultInfo.type_only);
+                }
+                break :blk false;
+            }
+
+            if (ri.have_type) {
+                for (full.ast.elements) |elem_init| {
+                    pass, _ = try expr(move pass, tree, elem_init, ri);
+                }
+                break :blk ri.have_ptr;
+            } else {
+                for (full.ast.elements) |elem_init| {
+                    pass, _ = try expr(move pass, tree, elem_init, ResultInfo.none);
+                }
+                break :blk false;
+            }
+        },
+
+        .struct_init_one,
+        .struct_init_one_comma,
+        .struct_init_dot_two,
+        .struct_init_dot_two_comma,
+        .struct_init_dot,
+        .struct_init_dot_comma,
+        .struct_init,
+        .struct_init_comma,
+        => blk: {
+            const full = tree.fullStructInit(node).?;
+
+            if (full.ast.type_expr.unwrap()) |type_expr| {
+                // Explicitly typed init does not participate in RLS.
+                pass, _ = try expr(move pass, tree, type_expr, ResultInfo.none);
+                for (full.ast.fields) |field_init| {
+                    pass, _ = try expr(move pass, tree, field_init, ResultInfo.type_only);
+                }
+                break :blk false;
+            }
+
+            if (ri.have_type) {
+                for (full.ast.fields) |field_init| {
+                    pass, _ = try expr(move pass, tree, field_init, ri);
+                }
+                break :blk ri.have_ptr;
+            } else {
+                for (full.ast.fields) |field_init| {
+                    pass, _ = try expr(move pass, tree, field_init, ResultInfo.none);
+                }
+                break :blk false;
+            }
+        },
+
+        .fn_proto_simple,
+        .fn_proto_multi,
+        .fn_proto_one,
+        .fn_proto,
+        .fn_decl,
+        => |tag| blk: {
+            const full = tree.fullFnProto(node).?;
+            const body_node: Ast.Node.OptionalIndex = if (tag == .fn_decl)
+                tree.nodeData(node).node_and_node[1].toOptional()
+            else
+                .none;
+            {
+                var it = full.iterate();
+                while (true) {
+                    it, const opt_param = it.next(tree, &full);
+                    const param = opt_param orelse break;
+                    if (param.anytype_ellipsis3 == null) {
+                        const type_expr = param.type_expr.?;
+                        pass, _ = try expr(move pass, tree, type_expr, ResultInfo.type_only);
+                    }
+                }
+            }
+            if (full.ast.align_expr.unwrap()) |align_expr| {
+                pass, _ = try expr(move pass, tree, align_expr, ResultInfo.type_only);
+            }
+            if (full.ast.addrspace_expr.unwrap()) |addrspace_expr| {
+                pass, _ = try expr(move pass, tree, addrspace_expr, ResultInfo.type_only);
+            }
+            if (full.ast.section_expr.unwrap()) |section_expr| {
+                pass, _ = try expr(move pass, tree, section_expr, ResultInfo.type_only);
+            }
+            if (full.ast.callconv_expr.unwrap()) |callconv_expr| {
+                pass, _ = try expr(move pass, tree, callconv_expr, ResultInfo.type_only);
+            }
+            const return_type = full.ast.return_type.unwrap().?;
+            pass, _ = try expr(move pass, tree, return_type, ResultInfo.type_only);
+            if (body_node.unwrap()) |body| {
+                pass, _ = try expr(move pass, tree, body, ResultInfo.none);
+            }
+            break :blk false;
+        },
+    };
+    pass = pass.setConsumesResPtr(node, consumes);
+    return .{ pass, consumes };
+}
+
+fn identEql(gpa: Allocator, tree: &Ast, tok_a: Ast.TokenIndex, tok_b: Ast.TokenIndex) Allocator.Error!bool {
+    assert(tree.tokenTag(tok_a) == .identifier);
+    assert(tree.tokenTag(tok_b) == .identifier);
+    const raw_a = tree.tokenSlice(tok_a);
+    const raw_b = tree.tokenSlice(tok_b);
+
+    const a_quoted = mem.startsWith(u8, raw_a, "@");
+    const b_quoted = mem.startsWith(u8, raw_b, "@");
+    if (!a_quoted and !b_quoted) {
+        return mem.eql(u8, raw_a, raw_b);
+    }
+
+    var owned_a: ?unique OwnedSlice(u8) = null;
+    var owned_b: ?unique OwnedSlice(u8) = null;
+    var a_invalid = false;
+    var b_invalid = false;
+
+    if (a_quoted) {
+        if (string_literal.parseAlloc(gpa, raw_a[1..])) |parsed| {
+            owned_a = move parsed;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidLiteral => a_invalid = true,
+        }
+    }
+    if (b_quoted) {
+        if (string_literal.parseAlloc(gpa, raw_b[1..])) |parsed| {
+            owned_b = move parsed;
+        } else |err| switch (err) {
+            error.OutOfMemory => {
+                if (move owned_a) |oa| gpa.free(u8, move oa);
+                return error.OutOfMemory;
+            },
+            error.InvalidLiteral => b_invalid = true,
+        }
+    }
+
+    const eq = blk: {
+        const slice_a: []u8 = if (a_invalid) "" else if (owned_a) |*oa| oa.asSlice() else raw_a;
+        const slice_b: []u8 = if (b_invalid) "" else if (owned_b) |*ob| ob.asSlice() else raw_b;
+        break :blk mem.eql(u8, slice_a, slice_b);
+    };
+
+    if (move owned_a) |oa| gpa.free(u8, move oa);
+    if (move owned_b) |ob| gpa.free(u8, move ob);
+    return eq;
+}
+
+fn blockExpr(
+    pass_in: unique Pass,
+    tree: &Ast,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    statements: []Ast.Node.Index,
+) Allocator.Error!(unique Pass, bool) {
+    var pass = pass_in;
+    const lbrace = tree.nodeMainToken(node);
+    if (tree.isTokenPrecededByTags(lbrace, &.{ .identifier, .colon })) {
+        pass = try pass.pushBlock(.{
+            .label_token = lbrace - 2,
+            .is_loop = false,
+            .ri = ri,
+            .consumes_res_ptr = false,
+        });
+        for (statements) |statement| {
+            pass, _ = try expr(move pass, tree, statement, ResultInfo.none);
+        }
+        pass, const popped_block = pass.popBlock();
+        if (popped_block.consumes_res_ptr) {
+            pass = pass.markNeedRl(node);
+        }
+        return .{ pass, popped_block.consumes_res_ptr };
+    } else {
+        for (statements) |statement| {
+            pass, _ = try expr(move pass, tree, statement, ResultInfo.none);
+        }
+        return .{ pass, false };
+    }
+}
+
+fn builtinCall(
+    pass_in: unique Pass,
+    tree: &Ast,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    args: []Ast.Node.Index,
+) Allocator.Error!(unique Pass, bool) {
+    _ = ri;
+    var pass = pass_in;
+    const builtin_token = tree.nodeMainToken(node);
+    const builtin_name = tree.tokenSlice(builtin_token);
+    const info = BuiltinFn.list.get(builtin_name) orelse return .{ pass, false };
+    if (info.param_count) |expected| {
+        if (expected != args.len) return .{ pass, false };
+    }
+    switch (info.tag) {
+        .import => return .{ pass, false },
+        .branch_hint => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .compile_log, .TypeOf, .min, .max => {
+            for (args) |arg_node| {
+                pass, _ = try expr(move pass, tree, arg_node, ResultInfo.none);
+            }
+            return .{ pass, false };
+        },
+        .as => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .bit_cast => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.none);
+            return .{ pass, false };
+        },
+        .union_init, .mul_add => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[2], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .@"export", .prefetch => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.none);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .@"extern" => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .src,
+        .This,
+        .EnumLiteral,
+        .return_address,
+        .error_return_trace,
+        .frame,
+        .breakpoint,
+        .disable_instrumentation,
+        .disable_intrinsics,
+        .in_comptime,
+        .panic,
+        .trap,
+        .c_va_start,
+        => return .{ pass, false },
+        .frame_address => return .{ pass, true },
+        .sqrt,
+        .sin,
+        .cos,
+        .tan,
+        .exp,
+        .exp2,
+        .log,
+        .log2,
+        .log10,
+        .floor,
+        .ceil,
+        .trunc,
+        .round,
+        .size_of,
+        .bit_size_of,
+        .align_of,
+        .compile_error,
+        .set_eval_branch_quota,
+        .int_from_bool,
+        .int_from_error,
+        .error_from_int,
+        .from_backing_int,
+        .embed_file,
+        .error_name,
+        .set_runtime_safety,
+        .Tuple,
+        .wasm_memory_size,
+        .splat,
+        .set_float_mode,
+        .type_info,
+        .work_item_id,
+        .work_group_size,
+        .work_group_id,
+        .SpirvType,
+        .c_va_copy,
+        .c_va_end,
+        => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .int_from_ptr,
+        .int_from_enum,
+        .abs,
+        .tag_name,
+        .type_name,
+        .Frame,
+        .int_from_float,
+        .float_from_int,
+        .ptr_from_int,
+        .enum_from_int,
+        .backing_int,
+        .float_cast,
+        .int_cast,
+        .truncate,
+        .error_cast,
+        .ptr_cast,
+        .align_cast,
+        .addrspace_cast,
+        .const_cast,
+        .volatile_cast,
+        .clz,
+        .ctz,
+        .pop_count,
+        .byte_swap,
+        .bit_reverse,
+        => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.none);
+            return .{ pass, false };
+        },
+        .div_exact,
+        .div_floor,
+        .div_ceil,
+        .div_trunc,
+        .mod,
+        .rem,
+        .add_with_overflow,
+        .sub_with_overflow,
+        .mul_with_overflow,
+        .shl_with_overflow,
+        .memcpy,
+        .memmove,
+        => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.none);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.none);
+            return .{ pass, false };
+        },
+        .shl_exact,
+        .shr_exact,
+        .memset,
+        => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.none);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .bit_offset_of,
+        .offset_of,
+        .has_decl,
+        .has_field,
+        .field,
+        .FieldType,
+        .wasm_memory_grow,
+        .Int,
+        .Vector,
+        .c_va_arg,
+        => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .field_parent_ptr,
+        .reduce,
+        => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.none);
+            return .{ pass, false };
+        },
+        .atomic_load => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.none);
+            pass, _ = try expr(move pass, tree, args[2], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .atomic_rmw => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.none);
+            pass, _ = try expr(move pass, tree, args[2], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[3], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[4], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .atomic_store => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.none);
+            pass, _ = try expr(move pass, tree, args[2], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[3], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .call => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.none);
+            pass, _ = try expr(move pass, tree, args[2], ResultInfo.none);
+            return .{ pass, false };
+        },
+        .shuffle,
+        .select,
+        => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.none);
+            pass, _ = try expr(move pass, tree, args[2], ResultInfo.none);
+            pass, _ = try expr(move pass, tree, args[3], ResultInfo.none);
+            return .{ pass, false };
+        },
+        .Pointer,
+        .Fn,
+        .Enum,
+        => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[2], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[3], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .Struct,
+        .Union,
+        => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[2], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[3], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[4], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+        .cmpxchg_strong, .cmpxchg_weak => {
+            pass, _ = try expr(move pass, tree, args[0], ResultInfo.none);
+            pass, _ = try expr(move pass, tree, args[1], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[2], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[3], ResultInfo.type_only);
+            pass, _ = try expr(move pass, tree, args[4], ResultInfo.type_only);
+            return .{ pass, false };
+        },
+    }
+}
+
+const TestBuilder = struct {
+    gpa: Allocator,
+    src: [:0]u8,
+    tok_tags: unique ArrayList(Ast.Token.Tag),
+    tok_starts: unique ArrayList(Ast.ByteOffset),
+    n_tags: unique ArrayList(Ast.Node.Tag),
+    n_mains: unique ArrayList(Ast.TokenIndex),
+    n_datas: unique ArrayList(Ast.Node.Data),
+    extra: unique ArrayList(u32),
+
+    fn init(gpa: Allocator, src: [:0]u8) Allocator.Error!unique TestBuilder {
+        var tok_tags = ArrayList(Ast.Token.Tag).init(gpa);
+        var tok_starts = ArrayList(Ast.ByteOffset).init(gpa);
+        var tok_iter = Ast.Tokenizer.init(src);
+        while (true) {
+            tok_iter, const tok = tok_iter.next();
+            tok_tags = try tok_tags.append(tok.tag);
+            tok_starts = try tok_starts.append(@intCast(tok.loc.start));
+            if (tok.tag == .eof) break;
+        }
+
+        var n_tags = ArrayList(Ast.Node.Tag).init(gpa);
+        var n_mains = ArrayList(Ast.TokenIndex).init(gpa);
+        var n_datas = ArrayList(Ast.Node.Data).init(gpa);
+        n_tags = try n_tags.append(.root);
+        n_mains = try n_mains.append(0);
+        n_datas = try n_datas.append(.{ .extra_range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) } });
+
+        return .{
+            .gpa = gpa,
+            .src = src,
+            .tok_tags = move tok_tags,
+            .tok_starts = move tok_starts,
+            .n_tags = move n_tags,
+            .n_mains = move n_mains,
+            .n_datas = move n_datas,
+            .extra = ArrayList(u32).init(gpa),
+        };
+    }
+
+    fn addNode(self: unique TestBuilder, tag: Ast.Node.Tag, main_token: Ast.TokenIndex, data: Ast.Node.Data) Allocator.Error!(unique TestBuilder, Ast.Node.Index) {
+        const idx: Ast.Node.Index = @fromBackingInt(@intCast(self.n_tags.len));
+        return .{
+            .{
+                .gpa = self.gpa,
+                .src = self.src,
+                .tok_tags = move self.tok_tags,
+                .tok_starts = move self.tok_starts,
+                .n_tags = try self.n_tags.append(tag),
+                .n_mains = try self.n_mains.append(main_token),
+                .n_datas = try self.n_datas.append(data),
+                .extra = move self.extra,
+            },
+            idx,
+        };
+    }
+
+    fn addExtraSlice(self: unique TestBuilder, items: []u32) Allocator.Error!(unique TestBuilder, Ast.Node.SubRange) {
+        const start: Ast.ExtraIndex = @fromBackingInt(@intCast(self.extra.len));
+        const next_extra = try self.extra.appendSlice(items);
+        const end: Ast.ExtraIndex = @fromBackingInt(@intCast(next_extra.len));
+        return .{
+            .{
+                .gpa = self.gpa,
+                .src = self.src,
+                .tok_tags = move self.tok_tags,
+                .tok_starts = move self.tok_starts,
+                .n_tags = move self.n_tags,
+                .n_mains = move self.n_mains,
+                .n_datas = move self.n_datas,
+                .extra = move next_extra,
+            },
+            .{ .start = start, .end = end },
+        };
+    }
+
+    fn addExtraWords(self: unique TestBuilder, items: []u32) Allocator.Error!(unique TestBuilder, Ast.ExtraIndex) {
+        const start: Ast.ExtraIndex = @fromBackingInt(@intCast(self.extra.len));
+        return .{
+            .{
+                .gpa = self.gpa,
+                .src = self.src,
+                .tok_tags = move self.tok_tags,
+                .tok_starts = move self.tok_starts,
+                .n_tags = move self.n_tags,
+                .n_mains = move self.n_mains,
+                .n_datas = move self.n_datas,
+                .extra = try self.extra.appendSlice(items),
+            },
+            start,
+        };
+    }
+
+    fn finishZig(self: unique TestBuilder, root_decls: []Ast.Node.Index) Allocator.Error!unique Ast {
+        return self.finishZigWithErrors(root_decls, &.{});
+    }
+
+    fn finishZigWithErrors(self: unique TestBuilder, root_decls: []Ast.Node.Index, errs_in: []Ast.Error) Allocator.Error!unique Ast {
+        const gpa = self.gpa;
+        const src = self.src;
+        var extra = move self.extra;
+        const start: Ast.ExtraIndex = @fromBackingInt(@intCast(extra.len));
+        for (root_decls) |d| {
+            extra = try extra.append(@backingInt(d));
+        }
+        const end: Ast.ExtraIndex = @fromBackingInt(@intCast(extra.len));
+        const n_datas = self.n_datas.set(0, .{ .extra_range = .{ .start = start, .end = end } });
+
+        var errs = try gpa.alloc(Ast.Error, errs_in.len, .{ .tag = .expected_semi_after_decl, .token = 0 });
+        if (errs_in.len > 0) {
+            errs = errs.setSlice(0, errs_in);
+        }
+        return .{
+            .alloc = gpa,
+            .source = src,
+            .token_tags = try self.tok_tags.toOwnedSlice(),
+            .token_starts = try self.tok_starts.toOwnedSlice(),
+            .node_tags = try self.n_tags.toOwnedSlice(),
+            .node_main_tokens = try self.n_mains.toOwnedSlice(),
+            .node_data = try n_datas.toOwnedSlice(),
+            .extra_data = try extra.toOwnedSlice(),
+            .errors = move errs,
+            .mode = .zig,
+        };
+    }
+};
+
+test "AstRlAnnotate: const vs var RLS, untyped vs typed struct/array init, broken AST" {
+    const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
+    const gpa = ta.allocator();
+
+    // Source tokens:
+    // 0:const 1:a 2:: 3:Pair 4:= 5:. 6:{ 7:. 8:x 9:= 10:1 11:} 12:;
+    // 13:const 14:b 15:= 16:. 17:{ 18:. 19:x 20:= 21:2 22:} 23:;
+    // 24:const 25:c 26:: 27:Pair 28:= 29:Pair 30:{ 31:. 32:x 33:= 34:3 35:} 36:;
+    const src: [:0]u8 =
+        "const a: Pair = .{ .x = 1 };\n" ++
+        "const b = .{ .x = 2 };\n" ++
+        "const c: Pair = Pair{ .x = 3 };";
+
+    var b = try TestBuilder.init(gpa, src);
+    b, const ty_a = try b.addNode(.identifier, 3, .{ .none = {} });
+    b, const lit_1 = try b.addNode(.number_literal, 10, .{ .none = {} });
+    b, const init_a = try b.addNode(.struct_init_dot_two, 6, .{
+        .opt_node_and_opt_node = .{ lit_1.toOptional(), .none },
+    });
+    b, const decl_a = try b.addNode(.simple_var_decl, 0, .{
+        .opt_node_and_opt_node = .{ ty_a.toOptional(), init_a.toOptional() },
+    });
+
+    b, const lit_2 = try b.addNode(.number_literal, 21, .{ .none = {} });
+    b, const init_b = try b.addNode(.struct_init_dot_two, 17, .{
+        .opt_node_and_opt_node = .{ lit_2.toOptional(), .none },
+    });
+    b, const decl_b = try b.addNode(.simple_var_decl, 13, .{
+        .opt_node_and_opt_node = .{ .none, init_b.toOptional() },
+    });
+
+    b, const ty_c = try b.addNode(.identifier, 27, .{ .none = {} });
+    b, const ty_c_init = try b.addNode(.identifier, 29, .{ .none = {} });
+    b, const lit_3 = try b.addNode(.number_literal, 34, .{ .none = {} });
+    b, const init_c = try b.addNode(.struct_init_one, 30, .{
+        .node_and_opt_node = .{ ty_c_init, lit_3.toOptional() },
+    });
+    b, const decl_c = try b.addNode(.simple_var_decl, 24, .{
+        .opt_node_and_opt_node = .{ ty_c.toOptional(), init_c.toOptional() },
+    });
+
+    const tree = try b.finishZig(&.{ decl_a, decl_b, decl_c });
+    {
+        const rl = try annotate(gpa, &tree);
+        defer rl.deinit();
+
+        try std.testing.expectEqual(@as(usize, 1), rl.count());
+        try std.testing.expect(rl.contains(decl_a));
+        try std.testing.expect(rl.get(init_a).consumes_res_ptr);
+        try std.testing.expect(!rl.contains(decl_b));
+        try std.testing.expect(!rl.get(init_b).consumes_res_ptr);
+        try std.testing.expect(!rl.contains(decl_c));
+        try std.testing.expect(!rl.get(init_c).consumes_res_ptr);
+    }
+    tree.deinit();
+
+    // Also test broken AST early exit (`errors.len != 0`)
+    {
+        const b_err = try TestBuilder.init(gpa, "const x = ;");
+        const err_tree = try b_err.finishZigWithErrors(&.{}, &.{.{ .tag = .expected_expr, .token = 3 }});
+        const rl_err = try annotateArena(gpa, gpa, &err_tree);
+        try std.testing.expectEqual(@as(usize, 0), rl_err.count());
+        try std.testing.expect(!rl_err.contains(.root));
+        rl_err.deinit();
+        err_tree.deinit();
+    }
+
+    try std.testing.expect(ta.finish() == .ok);
+}
+
+test "AstRlAnnotate: fn_decl, return, if-else, labeled block, quoted label, catch, switch, for_fold, Gig nodes" {
+    const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
+    const gpa = ta.allocator();
+
+    // fn f(x: unique T) Pair {
+    //     var v = move x;
+    //     _ = v;
+    //     return if (true) @"lbl": {
+    //         break :lbl .{ 1, 2 };
+    //     } else (y catch @frameAddress());
+    // }
+    // Token indices:
+    // 0:fn 1:f 2:( 3:x 4:: 5:unique 6:T 7:) 8:Pair 9:{
+    // 10:var 11:v 12:= 13:move 14:x 15:;
+    // 16:return 17:if 18:( 19:true 20:) 21:@"lbl" 22:: 23:{
+    // 24:break 25:: 26:lbl 27:. 28:{ 29:1 30:, 31:2 32:} 33:;
+    // 34:} 35:else 36:region 37:r 38:{ 39:break 40:: 41:lbl 42:0 43:; 44:} 45:;
+    // 46:}
+    const src: [:0]u8 =
+        "fn f(x: unique T) Pair {\n" ++
+        "    var v = move x;\n" ++
+        "    return if (true) @\"lbl\": {\n" ++
+        "        break :lbl .{ 1, 2 };\n" ++
+        "    } else (y catch @frameAddress());\n" ++
+        "}";
+
+    var b = try TestBuilder.init(gpa, src);
+    // Recompute exact token indices from `b.tok_tags`:
+    // 0:fn 1:f 2:( 3:x 4:: 5:unique 6:T 7:) 8:Pair 9:{
+    // 10:var 11:v 12:= 13:move 14:x 15:;
+    // 16:return 17:if 18:( 19:true 20:) 21:@"lbl" 22:: 23:{
+    // 24:break 25:: 26:lbl 27:. 28:{ 29:1 30:, 31:2 32:} 33:;
+    // 34:} 35:else 36:( 37:y 38:catch 39:@frameAddress 40:( 41:) 42:) 43:;
+    // 44:}
+    b, const id_t = try b.addNode(.identifier, 6, .{ .none = {} });
+    b, const uniq_t = try b.addNode(.unique_type, 5, .{ .node = id_t });
+    b, const ret_ty = try b.addNode(.identifier, 8, .{ .none = {} });
+    b, const proto = try b.addNode(.fn_proto_simple, 0, .{
+        .opt_node_and_opt_node = .{ uniq_t.toOptional(), ret_ty.toOptional() },
+    });
+
+    b, const id_x = try b.addNode(.identifier, 14, .{ .none = {} });
+    b, const mv_x = try b.addNode(.@"move", 13, .{ .node = id_x });
+    b, const var_v = try b.addNode(.simple_var_decl, 10, .{
+        .opt_node_and_opt_node = .{ .none, mv_x.toOptional() },
+    });
+
+    b, const cond_true = try b.addNode(.identifier, 19, .{ .none = {} });
+    b, const n1 = try b.addNode(.number_literal, 29, .{ .none = {} });
+    b, const n2 = try b.addNode(.number_literal, 31, .{ .none = {} });
+    b, const arr_dot = try b.addNode(.array_init_dot_two, 28, .{
+        .opt_node_and_opt_node = .{ n1.toOptional(), n2.toOptional() },
+    });
+    b, const brk_node = try b.addNode(.@"break", 24, .{
+        .opt_token_and_opt_node = .{ Ast.OptionalTokenIndex.fromToken(26), arr_dot.toOptional() },
+    });
+    b, const lbl_blk = try b.addNode(.block_two_semicolon, 23, .{
+        .opt_node_and_opt_node = .{ brk_node.toOptional(), .none },
+    });
+
+    b, const id_y = try b.addNode(.identifier, 37, .{ .none = {} });
+    b, const frame_addr = try b.addNode(.builtin_call_two, 39, .{
+        .opt_node_and_opt_node = .{ .none, .none },
+    });
+    b, const catch_node = try b.addNode(.@"catch", 38, .{
+        .node_and_node = .{ id_y, frame_addr },
+    });
+    b, const grouped_else = try b.addNode(.grouped_expression, 36, .{
+        .node_and_token = .{ catch_node, 42 },
+    });
+
+    b, const if_extra = try b.addExtraWords(&.{ @backingInt(lbl_blk), @backingInt(grouped_else) });
+    b, const if_node = try b.addNode(.@"if", 17, .{
+        .node_and_extra = .{ cond_true, if_extra },
+    });
+
+    b, const ret_node = try b.addNode(.@"return", 16, .{
+        .opt_node = if_node.toOptional(),
+    });
+
+    b, const fn_body = try b.addNode(.block_two_semicolon, 9, .{
+        .opt_node_and_opt_node = .{ var_v.toOptional(), ret_node.toOptional() },
+    });
+    b, const fn_decl = try b.addNode(.fn_decl, 0, .{
+        .node_and_node = .{ proto, fn_body },
+    });
+
+    const tree = try b.finishZig(&.{fn_decl});
+    {
+        const rl = try annotate(gpa, &tree);
+        defer rl.deinit();
+
+        // `var_v` is `var`, so NOT in `nodes_need_rl`.
+        try std.testing.expect(!rl.contains(var_v));
+        // `arr_dot` and `frame_addr` both consumed `typed_ptr`.
+        try std.testing.expect(rl.get(arr_dot).consumes_res_ptr);
+        try std.testing.expect(rl.get(frame_addr).consumes_res_ptr);
+        // `lbl_blk` (matched `@"lbl"` with `:lbl`!), `catch_node`, `if_node`, and `ret_node` all need RL!
+        try std.testing.expect(rl.contains(lbl_blk));
+        try std.testing.expect(rl.contains(catch_node));
+        try std.testing.expect(rl.contains(if_node));
+        try std.testing.expect(rl.contains(ret_node));
+        try std.testing.expectEqual(@as(usize, 4), rl.count());
+    }
+    tree.deinit();
+
+    try std.testing.expect(ta.finish() == .ok);
+}
+
+test "AstRlAnnotate: container options, for_fold, switch, scope, region, unsafe, tuple_type" {
+    const ta = try std.heap.TestAllocator.init(std.heap.page_allocator);
+    const gpa = ta.allocator();
+
+    // struct(.unsafe_init);
+    // const x: (u32, u32) = scope {
+    //     break :blk .{ 1, 2 }; // exercises scope_block + for_fold + switch
+    // };
+    // Token layout:
+    // 0:struct 1:( 2:. 3:unsafe_init 4:) 5:;
+    // 6:const 7:x 8:: 9:( 10:u32 11:, 12:u32 13:) 14:=
+    // 15:switch 16:( 17:0 18:) 19:{ 20:0 21:=> 22:for 23:( 24:acc 25:= 26:0 27:; 28:0 29:.. 30:2 31:) 32:| 33:i 34:| 35:{ 36:break 37:. 38:{ 39:i 40:, 41:acc 42:} 43:; 44:} 45:else 46:. 47:{ 48:0 49:, 50:0 51:} 52:} 53:;
+    const src: [:0]u8 =
+        "struct(.unsafe_init);\n" ++
+        "const x: (u32, u32) = switch (0) { 0 => for (acc = 0; 0..2) |i| { break .{ i, acc }; } else .{ 0, 0 } };";
+
+    var b = try TestBuilder.init(gpa, src);
+    b, const opt0 = try b.addNode(.container_option, 3, .{ .opt_node = .none });
+    b, const opt_range = try b.addExtraSlice(&.{@backingInt(opt0)});
+    b, const root_opts = try b.addNode(.root_container_options, 0, .{ .extra_range = opt_range });
+
+    b, const u32_a = try b.addNode(.identifier, 10, .{ .none = {} });
+    b, const u32_b = try b.addNode(.identifier, 12, .{ .none = {} });
+    b, const tup_range = try b.addExtraSlice(&.{ @backingInt(u32_a), @backingInt(u32_b) });
+    b, const tup_ty = try b.addNode(.tuple_type, 9, .{ .extra_range = tup_range });
+
+    b, const sw_cond = try b.addNode(.number_literal, 17, .{ .none = {} });
+    b, const case_val = try b.addNode(.number_literal, 20, .{ .none = {} });
+
+    b, const fold_zero = try b.addNode(.number_literal, 26, .{ .none = {} });
+    b, const fold_init = try b.addNode(.for_fold_init, 24, .{
+        .opt_node_and_node = .{ .none, fold_zero },
+    });
+    b, const r_start = try b.addNode(.number_literal, 28, .{ .none = {} });
+    b, const r_end = try b.addNode(.number_literal, 30, .{ .none = {} });
+    b, const range_node = try b.addNode(.for_range, 29, .{
+        .node_and_opt_node = .{ r_start, r_end.toOptional() },
+    });
+
+    b, const id_i = try b.addNode(.identifier, 39, .{ .none = {} });
+    b, const id_acc = try b.addNode(.identifier, 41, .{ .none = {} });
+    b, const brk_tup = try b.addNode(.array_init_dot_two, 38, .{
+        .opt_node_and_opt_node = .{ id_i.toOptional(), id_acc.toOptional() },
+    });
+    b, const fold_brk = try b.addNode(.@"break", 36, .{
+        .opt_token_and_opt_node = .{ .none, brk_tup.toOptional() },
+    });
+    b, const fold_body = try b.addNode(.block_two_semicolon, 35, .{
+        .opt_node_and_opt_node = .{ fold_brk.toOptional(), .none },
+    });
+
+    b, const z0 = try b.addNode(.number_literal, 48, .{ .none = {} });
+    b, const z1 = try b.addNode(.number_literal, 50, .{ .none = {} });
+    b, const fold_else = try b.addNode(.array_init_dot_two, 47, .{
+        .opt_node_and_opt_node = .{ z0.toOptional(), z1.toOptional() },
+    });
+
+    b, const states_r = try b.addExtraSlice(&.{@backingInt(fold_init)});
+    b, const inputs_r = try b.addExtraSlice(&.{@backingInt(range_node)});
+    b, const fold_extra = try b.addExtraWords(&.{
+        @backingInt(states_r.start),
+        @backingInt(states_r.end),
+        @backingInt(inputs_r.start),
+        @backingInt(inputs_r.end),
+        @backingInt(fold_else.toOptional()),
+        33,
+    });
+    b, const fold_node = try b.addNode(.for_fold, 22, .{
+        .node_and_extra = .{ fold_body, fold_extra },
+    });
+
+    b, const sw_case = try b.addNode(.switch_case_one, 21, .{
+        .opt_node_and_node = .{ case_val.toOptional(), fold_node },
+    });
+    b, const cases_r = try b.addExtraSlice(&.{@backingInt(sw_case)});
+    b, const cases_hdr = try b.addExtraWords(&.{ @backingInt(cases_r.start), @backingInt(cases_r.end) });
+    b, const sw_node = try b.addNode(.@"switch", 15, .{
+        .node_and_extra = .{ sw_cond, cases_hdr },
+    });
+
+    b, const decl_x = try b.addNode(.simple_var_decl, 6, .{
+        .opt_node_and_opt_node = .{ tup_ty.toOptional(), sw_node.toOptional() },
+    });
+
+    const tree = try b.finishZig(&.{ root_opts, decl_x });
+    {
+        const rl = try annotate(gpa, &tree);
+        defer rl.deinit();
+
+        try std.testing.expect(rl.contains(fold_node));
+        try std.testing.expect(rl.contains(sw_node));
+        try std.testing.expect(rl.contains(decl_x));
+        try std.testing.expectEqual(@as(usize, 3), rl.count());
+    }
+    tree.deinit();
+
+    try std.testing.expect(ta.finish() == .ok);
+}
+
+test "refAllDecls: AstRlAnnotate and Ast/Render" {
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(@import("Ast/Render.gig"));
+}

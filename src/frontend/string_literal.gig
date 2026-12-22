@@ -1,0 +1,555 @@
+const std = @import("std");
+const assert = std.debug.assert;
+const utf8Encode = std.unicode.utf8Encode;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const Writer = std.Io.Writer;
+
+pub const ParseError = error{
+    OutOfMemory,
+    InvalidLiteral,
+};
+
+pub const ParsedCharLiteral = union(enum) {
+    success: u21,
+    failure: Error,
+};
+
+pub const Result = union(enum) {
+    success,
+    failure: Error,
+};
+
+pub const FormatMessage = struct {
+    err: Error,
+    raw_string: []u8,
+
+    pub fn format(self: FormatMessage, writer: &Writer) Writer.Error!void {
+        switch (self.err) {
+            .invalid_escape_character => |bad_index| try writer.print(
+                "invalid escape character: '{c}'",
+                .{self.raw_string[bad_index]},
+            ),
+            .expected_hex_digit => |bad_index| try writer.print(
+                "expected hex digit, found '{c}'",
+                .{self.raw_string[bad_index]},
+            ),
+            .empty_unicode_escape_sequence => try writer.writeAll(
+                "empty unicode escape sequence",
+            ),
+            .expected_hex_digit_or_rbrace => |bad_index| try writer.print(
+                "expected hex digit or '}}', found '{c}'",
+                .{self.raw_string[bad_index]},
+            ),
+            .invalid_unicode_codepoint => try writer.writeAll(
+                "unicode escape does not correspond to a valid unicode scalar value",
+            ),
+            .expected_lbrace => |bad_index| try writer.print(
+                "expected '{{', found '{c}'",
+                .{self.raw_string[bad_index]},
+            ),
+            .expected_rbrace => |bad_index| try writer.print(
+                "expected '}}', found '{c}'",
+                .{self.raw_string[bad_index]},
+            ),
+            .expected_single_quote => |bad_index| try writer.print(
+                "expected single quote ('), found '{c}'",
+                .{self.raw_string[bad_index]},
+            ),
+            .invalid_character => |bad_index| try writer.print(
+                "invalid byte in string or character literal: '{c}'",
+                .{self.raw_string[bad_index]},
+            ),
+            .empty_char_literal => try writer.writeAll(
+                "empty character literal",
+            ),
+        }
+    }
+};
+
+pub const FormatError = FormatMessage;
+
+pub const Error = union(enum) {
+    /// The character after backslash is missing or not recognized.
+    invalid_escape_character: usize,
+    /// Expected hex digit at this index.
+    expected_hex_digit: usize,
+    /// Unicode escape sequence had no digits with rbrace at this index.
+    empty_unicode_escape_sequence: usize,
+    /// Expected hex digit or '}' at this index.
+    expected_hex_digit_or_rbrace: usize,
+    /// Invalid unicode codepoint at this index.
+    invalid_unicode_codepoint: usize,
+    /// Expected '{' at this index.
+    expected_lbrace: usize,
+    /// Expected '}' at this index.
+    expected_rbrace: usize,
+    /// Expected '\'' at this index.
+    expected_single_quote: usize,
+    /// The character at this index cannot be represented without an escape sequence.
+    invalid_character: usize,
+    /// `''`. Not returned for string literals.
+    empty_char_literal,
+
+    pub fn fmt(self: Error, raw_string: []u8) FormatMessage {
+        return .{
+            .err = self,
+            .raw_string = raw_string,
+        };
+    }
+
+    pub fn offset(err: Error) usize {
+        return switch (err) {
+            .invalid_escape_character,
+            .expected_hex_digit,
+            .empty_unicode_escape_sequence,
+            .expected_hex_digit_or_rbrace,
+            .invalid_unicode_codepoint,
+            .expected_lbrace,
+            .expected_rbrace,
+            .expected_single_quote,
+            .invalid_character,
+            => |n| n,
+            .empty_char_literal => 0,
+        };
+    }
+};
+
+/// Asserts the slice starts and ends with single-quotes.
+/// Returns an error if there is not exactly one UTF-8 codepoint in between.
+pub fn parseCharLiteral(slice: []u8) ParsedCharLiteral {
+    if (slice.len < 3) return .{ .failure = .empty_char_literal };
+    assert(slice[0] == '\'');
+    assert(slice[slice.len - 1] == '\'');
+
+    switch (slice[1]) {
+        '\\' => {
+            const result, const next_offset = parseEscapeSequence(slice, 1);
+            if (result == .success and (next_offset + 1 != slice.len or slice[next_offset] != '\''))
+                return .{ .failure = .{ .expected_single_quote = next_offset } };
+
+            return result;
+        },
+        0 => return .{ .failure = .{ .invalid_character = 1 } },
+        else => {
+            const inner = slice[1 .. slice.len - 1];
+            const n = std.unicode.utf8ByteSequenceLength(inner[0]) catch return .{
+                .failure = .{ .invalid_unicode_codepoint = 1 },
+            };
+            if (inner.len < n) return .{ .failure = .{ .invalid_unicode_codepoint = 1 } };
+            if (inner.len > n) return .{ .failure = .{ .expected_single_quote = 1 + n } };
+            const codepoint = switch (n) {
+                1 => inner[0],
+                2 => std.unicode.utf8Decode2(inner[0..2].*),
+                3 => std.unicode.utf8Decode3(inner[0..3].*),
+                4 => std.unicode.utf8Decode4(inner[0..4].*),
+                else => unreachable,
+            } catch return .{ .failure = .{ .invalid_unicode_codepoint = 1 } };
+            return .{ .success = codepoint };
+        },
+    }
+}
+
+/// Parse an escape sequence from `slice[offset..]`. If parsing is successful,
+/// returns the parsed codepoint and the updated offset after the consumed characters.
+pub fn parseEscapeSequence(slice: []u8, offset: usize) (ParsedCharLiteral, usize) {
+    assert(slice.len > offset);
+    assert(slice[offset] == '\\');
+
+    if (slice.len == offset + 1)
+        return .{ .{ .failure = .{ .invalid_escape_character = offset + 1 } }, offset };
+
+    const after = offset + 2;
+    switch (slice[after - 1]) {
+        'n' => return .{ .{ .success = '\n' }, after },
+        'r' => return .{ .{ .success = '\r' }, after },
+        '\\' => return .{ .{ .success = '\\' }, after },
+        't' => return .{ .{ .success = '\t' }, after },
+        '\'' => return .{ .{ .success = '\'' }, after },
+        '"' => return .{ .{ .success = '"' }, after },
+        'x' => {
+            var value: u8 = 0;
+            var i: usize = after;
+            while (i < after + 2) : (i += 1) {
+                if (i == slice.len) return .{ .{ .failure = .{ .expected_hex_digit = i } }, after };
+
+                const c = slice[i];
+                switch (c) {
+                    '0'...'9' => {
+                        value *= 16;
+                        value += c - '0';
+                    },
+                    'a'...'f' => {
+                        value *= 16;
+                        value += c - 'a' + 10;
+                    },
+                    'A'...'F' => {
+                        value *= 16;
+                        value += c - 'A' + 10;
+                    },
+                    else => {
+                        return .{ .{ .failure = .{ .expected_hex_digit = i } }, after };
+                    },
+                }
+            }
+            return .{ .{ .success = value }, i };
+        },
+        'u' => {
+            var i: usize = after;
+            if (i >= slice.len or slice[i] != '{') return .{ .{ .failure = .{ .expected_lbrace = i } }, after };
+            i += 1;
+            if (i >= slice.len) return .{ .{ .failure = .{ .expected_hex_digit_or_rbrace = i } }, after };
+            if (slice[i] == '}') return .{ .{ .failure = .{ .empty_unicode_escape_sequence = i } }, after };
+
+            var value: u32 = 0;
+            while (i < slice.len) : (i += 1) {
+                const c = slice[i];
+                switch (c) {
+                    '0'...'9' => {
+                        value *= 16;
+                        value += c - '0';
+                    },
+                    'a'...'f' => {
+                        value *= 16;
+                        value += c - 'a' + 10;
+                    },
+                    'A'...'F' => {
+                        value *= 16;
+                        value += c - 'A' + 10;
+                    },
+                    '}' => {
+                        i += 1;
+                        return .{ .{ .success = @as(u21, @intCast(value)) }, i };
+                    },
+                    else => return .{ .{ .failure = .{ .expected_hex_digit_or_rbrace = i } }, after },
+                }
+                if (value > 0x10ffff) {
+                    return .{ .{ .failure = .{ .invalid_unicode_codepoint = i } }, after };
+                }
+            }
+            return .{ .{ .failure = .{ .expected_rbrace = i } }, after };
+        },
+        else => return .{ .{ .failure = .{ .invalid_escape_character = after - 1 } }, after },
+    }
+}
+
+/// Parses `bytes` as a string literal and writes the unescaped bytes to `writer`.
+///
+/// Asserts `bytes` has `"` at beginning and end.
+pub fn parseWrite(writer: &Writer, bytes: []u8) Writer.Error!Result {
+    assert(bytes.len >= 2 and bytes[0] == '"' and bytes[bytes.len - 1] == '"');
+
+    var index: usize = 1;
+    while (true) {
+        const b = bytes[index];
+
+        switch (b) {
+            '\\' => {
+                const escape_char_index = index + 1;
+                const result, const next_index = parseEscapeSequence(bytes, index);
+                index = next_index;
+                switch (result) {
+                    .success => |codepoint| {
+                        if (bytes[escape_char_index] == 'u') {
+                            const buf, const len = utf8Encode(codepoint) catch {
+                                return .{ .failure = .{ .invalid_unicode_codepoint = escape_char_index + 1 } };
+                            };
+                            try writer.writeAll(buf[0..len]);
+                        } else {
+                            try writer.writeByte(@as(u8, @intCast(codepoint)));
+                        }
+                    },
+                    .failure => |err| return .{ .failure = err },
+                }
+            },
+            '\n' => return .{ .failure = .{ .invalid_character = index } },
+            '"' => return .success,
+            else => {
+                var end_idx = index + 1;
+                while (bytes[end_idx] != '\\' and bytes[end_idx] != '\n' and bytes[end_idx] != '"') : (end_idx += 1) {}
+                try writer.writeAll(bytes[index..end_idx]);
+                index = end_idx;
+            },
+        }
+    }
+}
+
+/// Parses `raw_string` as a string literal and appends the unescaped bytes onto `bytes`.
+///
+/// Asserts `raw_string` has `"` at beginning and end. On syntax error, returns the owned
+/// `ArrayList(u8)` intact alongside `.{ .failure = err }`.
+pub fn parseAppend(
+    bytes: unique ArrayList(u8),
+    raw_string: []u8,
+) region(bytes) Allocator.Error!(unique ArrayList(u8), Result) {
+    assert(raw_string.len >= 2 and raw_string[0] == '"' and raw_string[raw_string.len - 1] == '"');
+
+    var list = try bytes.ensureUnusedCapacity(raw_string.len - 2);
+    var index: usize = 1;
+    while (true) {
+        const b = raw_string[index];
+
+        switch (b) {
+            '\\' => {
+                const escape_char_index = index + 1;
+                const result, const next_index = parseEscapeSequence(raw_string, index);
+                index = next_index;
+                switch (result) {
+                    .success => |codepoint| {
+                        if (raw_string[escape_char_index] == 'u') {
+                            const buf, const len = utf8Encode(codepoint) catch {
+                                return .{ move list, .{ .failure = .{ .invalid_unicode_codepoint = escape_char_index + 1 } } };
+                            };
+                            list = try list.appendSlice(buf[0..len]);
+                        } else {
+                            list = try list.append(@as(u8, @intCast(codepoint)));
+                        }
+                    },
+                    .failure => |err| return .{ move list, .{ .failure = err } },
+                }
+            },
+            '\n' => return .{ move list, .{ .failure = .{ .invalid_character = index } } },
+            '"' => return .{ move list, .success },
+            else => {
+                var end_idx = index + 1;
+                while (raw_string[end_idx] != '\\' and raw_string[end_idx] != '\n' and raw_string[end_idx] != '"') : (end_idx += 1) {}
+                list = try list.appendSlice(raw_string[index..end_idx]);
+                index = end_idx;
+            },
+        }
+    }
+}
+
+/// Higher level API. Does not return extra info about parse errors.
+/// Caller owns returned memory and frees it with `allocator.free(u8, move slice)`.
+pub fn parseAlloc(allocator: Allocator, bytes: []u8) ParseError!unique OwnedSlice(u8) {
+    var list = ArrayList(u8).init(allocator);
+    list, const result = try parseAppend(move list, bytes);
+    switch (result) {
+        .success => return list.toOwnedSlice(),
+        .failure => {
+            list.deinit();
+            return error.InvalidLiteral;
+        },
+    }
+}
+
+test parseCharLiteral {
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .success = 'a' },
+        parseCharLiteral("'a'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .success = 'ä' },
+        parseCharLiteral("'ä'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .success = 0 },
+        parseCharLiteral("'\\x00'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .success = 0x4f },
+        parseCharLiteral("'\\x4f'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .success = 0x4f },
+        parseCharLiteral("'\\x4F'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .success = 0x3041 },
+        parseCharLiteral("'ぁ'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .success = 0 },
+        parseCharLiteral("'\\u{0}'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .success = 0x3041 },
+        parseCharLiteral("'\\u{3041}'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .success = 0x7f },
+        parseCharLiteral("'\\u{7f}'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .success = 0x7fff },
+        parseCharLiteral("'\\u{7FFF}'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .success = 0x1f4af },
+        parseCharLiteral("'💯'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .empty_char_literal },
+        parseCharLiteral("''"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .{ .expected_hex_digit = 4 } },
+        parseCharLiteral("'\\x0'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .{ .expected_single_quote = 5 } },
+        parseCharLiteral("'\\x000'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .{ .invalid_escape_character = 2 } },
+        parseCharLiteral("'\\y'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .{ .expected_lbrace = 3 } },
+        parseCharLiteral("'\\u'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .{ .expected_lbrace = 3 } },
+        parseCharLiteral("'\\uFFFF'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .{ .empty_unicode_escape_sequence = 4 } },
+        parseCharLiteral("'\\u{}'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .{ .invalid_unicode_codepoint = 9 } },
+        parseCharLiteral("'\\u{FFFFFF}'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .{ .expected_hex_digit_or_rbrace = 8 } },
+        parseCharLiteral("'\\u{FFFF'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .{ .expected_single_quote = 9 } },
+        parseCharLiteral("'\\u{FFFF}x'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .{ .invalid_character = 1 } },
+        parseCharLiteral("'\x00'"),
+    );
+    try std.testing.expectEqual(
+        ParsedCharLiteral{ .failure = .{ .invalid_unicode_codepoint = 1 } },
+        parseCharLiteral("'\xc2'"),
+    );
+}
+
+fn expectParsedAlloc(expected: []u8, literal: []u8) !void {
+    const gpa = std.testing.allocator;
+    const parsed = try parseAlloc(gpa, literal);
+    try std.testing.expectEqualStrings(expected, parsed.asSlice());
+    gpa.free(u8, move parsed);
+}
+
+test parseAlloc {
+    const gpa = std.testing.allocator;
+    const expectError = std.testing.expectError;
+
+    try expectError(error.InvalidLiteral, parseAlloc(gpa, "\"\\x6\""));
+    try expectError(error.InvalidLiteral, parseAlloc(gpa, "\"a\nb\""));
+    try expectError(error.InvalidLiteral, parseAlloc(gpa, "\"\\u{d800}\""));
+    try expectParsedAlloc("", "\"\"");
+    try expectParsedAlloc("foo\nbar", "\"foo\\nbar\"");
+    try expectParsedAlloc("\x12foo", "\"\\x12foo\"");
+    try expectParsedAlloc("bytes\u{1234}foo", "\"bytes\\u{1234}foo\"");
+    try expectParsedAlloc("foo", "\"foo\"");
+    try expectParsedAlloc("foo", "\"f\x6f\x6f\"");
+    try expectParsedAlloc("f💯", "\"f\u{1f4af}\"");
+    try expectParsedAlloc("\r\t\\'\"", "\"\\r\\t\\\\\\'\\\"\"");
+}
+
+test "parseWrite, parseAppend, and FormatError {f}" {
+    const gpa = std.testing.allocator;
+    const expectEqual = std.testing.expectEqual;
+    const expectEqualStrings = std.testing.expectEqualStrings;
+    const expectFmt = std.testing.expectFmt;
+
+    // parseWrite with Fixed writer and failure cases
+    const fx = Writer.Fixed(64).init();
+    const w = fx.writer();
+    const wr_res = try parseWrite(&w, "\"hello\\n\\x21\\u{3042}\"");
+    try expectEqual(Result.success, wr_res);
+    try expectEqualStrings("hello\n!あ", fx.buffered());
+
+    try expectEqual(
+        Result{ .failure = .{ .invalid_character = 1 } },
+        try parseWrite(&w, "\"\n\""),
+    );
+    try expectEqual(
+        Result{ .failure = .{ .invalid_unicode_codepoint = 3 } },
+        try parseWrite(&w, "\"\\u{d800}\""),
+    );
+    try expectEqual(
+        Result{ .failure = .{ .invalid_escape_character = 2 } },
+        try parseWrite(&w, "\"\\z\""),
+    );
+    const tiny = Writer.Fixed(2).init();
+    const tiny_w = tiny.writer();
+    try std.testing.expectError(error.WriteFailed, parseWrite(&tiny_w, "\"abc\""));
+
+    // parseAppend preserving existing prefix and surviving failure without leaking
+    var list = ArrayList(u8).init(gpa);
+    list = try list.appendSlice("prefix:");
+    {
+        var tmp: [16]u8 = @splat(0);
+        const lit = "\"ok\\x21\"";
+        for (lit, 0..) |b, idx| tmp[idx] = b;
+        list, const r1 = try parseAppend(move list, tmp[0..lit.len]);
+        try expectEqual(Result.success, r1);
+    }
+    try expectEqualStrings("prefix:ok!", list.items());
+
+    list, const r_bad = try parseAppend(move list, "\"\\u{d800}\"");
+    try expectEqual(Result{ .failure = .{ .invalid_unicode_codepoint = 3 } }, r_bad);
+    list.deinit();
+
+    // FormatError / Error.fmt with {f}
+    try expectFmt(
+        "invalid escape character: 'q'",
+        "{f}",
+        .{(Error{ .invalid_escape_character = 2 }).fmt("\"\\q\"")},
+    );
+    try expectFmt(
+        "expected hex digit, found 'z'",
+        "{f}",
+        .{(Error{ .expected_hex_digit = 3 }).fmt("\"\\xz\"")},
+    );
+    try expectFmt(
+        "empty unicode escape sequence",
+        "{f}",
+        .{(Error{ .empty_unicode_escape_sequence = 4 }).fmt("\"\\u{}\"")},
+    );
+    try expectFmt(
+        "expected hex digit or '}', found 'g'",
+        "{f}",
+        .{(Error{ .expected_hex_digit_or_rbrace = 4 }).fmt("\"\\u{g}\"")},
+    );
+    try expectFmt(
+        "unicode escape does not correspond to a valid unicode scalar value",
+        "{f}",
+        .{(Error{ .invalid_unicode_codepoint = 3 }).fmt("\"\\u{d800}\"")},
+    );
+    try expectFmt(
+        "expected '{', found 'F'",
+        "{f}",
+        .{(Error{ .expected_lbrace = 3 }).fmt("'\\uFFFF'")},
+    );
+    try expectFmt(
+        "expected '}', found 'x'",
+        "{f}",
+        .{(Error{ .expected_rbrace = 6 }).fmt("\\u{123x")},
+    );
+    try expectFmt(
+        "expected single quote ('), found 'b'",
+        "{f}",
+        .{(Error{ .expected_single_quote = 2 }).fmt("'ab'")},
+    );
+    try expectFmt(
+        "invalid byte in string or character literal: '!'",
+        "{f}",
+        .{(Error{ .invalid_character = 1 }).fmt("\"!\"")},
+    );
+    try expectFmt(
+        "empty character literal",
+        "{f}",
+        .{(Error{ .empty_char_literal = {} }).fmt("''")},
+    );
+    try expectEqual(@as(usize, 4), (Error{ .expected_lbrace = 4 }).offset());
+    try expectEqual(@as(usize, 0), (Error{ .empty_char_literal = {} }).offset());
+}

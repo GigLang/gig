@@ -1,0 +1,1447 @@
+//! Pure-Gig C11 translation-unit assembler and system `cc` linker driver (`src/link/C.gig`).
+//!
+//! Assembles analyzed `Air` functions, `InternPool` types, anonymous constants (`Uav`s),
+//! global `Nav`s, `extern` symbols, and executable / test-runner `int main` entrypoints
+//! into a standalone, warning-free ISO C11 translation unit (`emitCSource`), and compiles
+//! it to native Linux `x86_64` object files or executables via `buildBinaryWithSystemCc`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const AutoHashMap = std.AutoHashMap;
+const StringHashMap = std.StringHashMap;
+const Writer = std.Io.Writer;
+
+const Air = @import("../Air.gig");
+const InternPool = @import("../InternPool.gig");
+const Type = @import("../Type.gig");
+const Value = @import("../Value.gig");
+const c_codegen = @import("../codegen/c.gig");
+const c_type = @import("../codegen/c/type.gig");
+
+pub const Error = c_codegen.Error;
+
+pub const CompileError = Allocator.Error || std.fs.File.OpenError || std.fs.File.WriteError || std.process.Child.RunError || error{
+    CcCompilationFailed,
+};
+
+/// Pair of a function `Nav` declaration and its analyzed `Air` body.
+pub const FuncEntry = struct {
+    nav: InternPool.Nav.Index,
+    air: &Air,
+};
+
+/// Standard POSIX / libc helpers that can be explicitly requested in a C11 translation unit.
+pub const BuiltinExtern = enum {
+    write,
+    read,
+    close,
+    exit,
+    _exit,
+    abort,
+    malloc,
+    free,
+    syscall,
+};
+
+pub const EmitOptions = struct {
+    funcs: []FuncEntry = &.{},
+    global_navs: []InternPool.Nav.Index = &.{},
+    extern_navs: []InternPool.Nav.Index = &.{},
+    builtin_externs: []BuiltinExtern = &.{},
+    uavs: []InternPool.Key.Ptr.BaseAddr.Uav = &.{},
+    extra_types: []Type = &.{},
+    main_nav: ?InternPool.Nav.Index = null,
+    test_navs: []InternPool.Nav.Index = &.{},
+    output_mode: std.lang.OutputMode = .Exe,
+};
+
+const LoweredFunc = struct {
+    nav: InternPool.Nav.Index,
+    mir: unique c_codegen.Mir,
+};
+
+/// Whole-translation-unit C11 object builder collecting types, `Uav`s, globals,
+/// `extern` declarations, lowered `Air` functions, and `main` / `test` entrypoints.
+pub const CObject = struct {
+    gpa: Allocator,
+    col: unique c_codegen.Collector,
+    global_seen: unique AutoHashMap(InternPool.Nav.Index, void),
+    global_navs: unique ArrayList(InternPool.Nav.Index),
+    extern_nav_seen: unique AutoHashMap(InternPool.Nav.Index, void),
+    extern_navs: unique ArrayList(InternPool.Nav.Index),
+    builtin_externs: unique ArrayList(BuiltinExtern),
+    func_seen: unique AutoHashMap(InternPool.Nav.Index, void),
+    lowered_funcs: unique ArrayList(LoweredFunc),
+    main_nav: ?InternPool.Nav.Index = null,
+    test_navs: unique ArrayList(InternPool.Nav.Index),
+    output_mode: std.lang.OutputMode = .Exe,
+
+    pub fn init(gpa: Allocator) unique CObject {
+        return .{
+            .gpa = gpa,
+            .col = c_codegen.Collector.init(gpa),
+            .global_seen = AutoHashMap(InternPool.Nav.Index, void).init(gpa),
+            .global_navs = ArrayList(InternPool.Nav.Index).init(gpa),
+            .extern_nav_seen = AutoHashMap(InternPool.Nav.Index, void).init(gpa),
+            .extern_navs = ArrayList(InternPool.Nav.Index).init(gpa),
+            .builtin_externs = ArrayList(BuiltinExtern).init(gpa),
+            .func_seen = AutoHashMap(InternPool.Nav.Index, void).init(gpa),
+            .lowered_funcs = ArrayList(LoweredFunc).init(gpa),
+            .test_navs = ArrayList(InternPool.Nav.Index).init(gpa),
+        };
+    }
+
+    fn replaceCol(cobj: unique CObject, next_col: unique c_codegen.Collector) unique CObject {
+        const gpa = cobj.gpa;
+        const old_col = move cobj.col;
+        _ = move old_col;
+        const global_seen = move cobj.global_seen;
+        const global_navs = move cobj.global_navs;
+        const extern_nav_seen = move cobj.extern_nav_seen;
+        const extern_navs = move cobj.extern_navs;
+        const builtin_externs = move cobj.builtin_externs;
+        const func_seen = move cobj.func_seen;
+        const lowered_funcs = move cobj.lowered_funcs;
+        const main_nav = cobj.main_nav;
+        const test_navs = move cobj.test_navs;
+        const output_mode = cobj.output_mode;
+        return .{
+            .gpa = gpa,
+            .col = move next_col,
+            .global_seen = move global_seen,
+            .global_navs = move global_navs,
+            .extern_nav_seen = move extern_nav_seen,
+            .extern_navs = move extern_navs,
+            .builtin_externs = move builtin_externs,
+            .func_seen = move func_seen,
+            .lowered_funcs = move lowered_funcs,
+            .main_nav = main_nav,
+            .test_navs = move test_navs,
+            .output_mode = output_mode,
+        };
+    }
+
+    pub fn setOutputMode(cobj: unique CObject, mode: std.lang.OutputMode) unique CObject {
+        return with(move cobj, .{ .output_mode = mode });
+    }
+
+    pub fn setMainNav(cobj_in: unique CObject, nav_idx: ?InternPool.Nav.Index, ip: &InternPool) region(cobj_in) Allocator.Error!unique CObject {
+        var cobj = with(move cobj_in, .{ .main_nav = nav_idx });
+        if (nav_idx) |n| {
+            const gpa = cobj.gpa;
+            const next_col = try cobj.col.trackNav(n, ip);
+            const global_seen = move cobj.global_seen;
+            const global_navs = move cobj.global_navs;
+            const extern_nav_seen = move cobj.extern_nav_seen;
+            const extern_navs = move cobj.extern_navs;
+            const builtin_externs = move cobj.builtin_externs;
+            const func_seen = move cobj.func_seen;
+            const lowered_funcs = move cobj.lowered_funcs;
+            const main_nav = cobj.main_nav;
+            const test_navs = move cobj.test_navs;
+            const output_mode = cobj.output_mode;
+            cobj = .{
+                .gpa = gpa,
+                .col = move next_col,
+                .global_seen = move global_seen,
+                .global_navs = move global_navs,
+                .extern_nav_seen = move extern_nav_seen,
+                .extern_navs = move extern_navs,
+                .builtin_externs = move builtin_externs,
+                .func_seen = move func_seen,
+                .lowered_funcs = move lowered_funcs,
+                .main_nav = main_nav,
+                .test_navs = move test_navs,
+                .output_mode = output_mode,
+            };
+        }
+        return cobj;
+    }
+
+    pub fn addTestNav(cobj_in: unique CObject, nav_idx: InternPool.Nav.Index, ip: &InternPool) region(cobj_in) Allocator.Error!unique CObject {
+        const gpa = cobj_in.gpa;
+        const next_col = try cobj_in.col.trackNav(nav_idx, ip);
+        const global_seen = move cobj_in.global_seen;
+        const global_navs = move cobj_in.global_navs;
+        const extern_nav_seen = move cobj_in.extern_nav_seen;
+        const extern_navs = move cobj_in.extern_navs;
+        const builtin_externs = move cobj_in.builtin_externs;
+        const func_seen = move cobj_in.func_seen;
+        const lowered_funcs = move cobj_in.lowered_funcs;
+        const main_nav = cobj_in.main_nav;
+        const test_navs = try cobj_in.test_navs.append(nav_idx);
+        const output_mode = cobj_in.output_mode;
+        return .{
+            .gpa = gpa,
+            .col = move next_col,
+            .global_seen = move global_seen,
+            .global_navs = move global_navs,
+            .extern_nav_seen = move extern_nav_seen,
+            .extern_navs = move extern_navs,
+            .builtin_externs = move builtin_externs,
+            .func_seen = move func_seen,
+            .lowered_funcs = move lowered_funcs,
+            .main_nav = main_nav,
+            .test_navs = move test_navs,
+            .output_mode = output_mode,
+        };
+    }
+
+    pub fn addType(cobj: unique CObject, ty: Type, ip: &InternPool) region(cobj) Allocator.Error!unique CObject {
+        const gpa = cobj.gpa;
+        const next_col = try cobj.col.trackType(ty, ip);
+        const global_seen = move cobj.global_seen;
+        const global_navs = move cobj.global_navs;
+        const extern_nav_seen = move cobj.extern_nav_seen;
+        const extern_navs = move cobj.extern_navs;
+        const builtin_externs = move cobj.builtin_externs;
+        const func_seen = move cobj.func_seen;
+        const lowered_funcs = move cobj.lowered_funcs;
+        const main_nav = cobj.main_nav;
+        const test_navs = move cobj.test_navs;
+        const output_mode = cobj.output_mode;
+        return .{
+            .gpa = gpa,
+            .col = move next_col,
+            .global_seen = move global_seen,
+            .global_navs = move global_navs,
+            .extern_nav_seen = move extern_nav_seen,
+            .extern_navs = move extern_navs,
+            .builtin_externs = move builtin_externs,
+            .func_seen = move func_seen,
+            .lowered_funcs = move lowered_funcs,
+            .main_nav = main_nav,
+            .test_navs = move test_navs,
+            .output_mode = output_mode,
+        };
+    }
+
+    pub fn addUav(cobj: unique CObject, uav: InternPool.Key.Ptr.BaseAddr.Uav, ip: &InternPool) region(cobj) Allocator.Error!unique CObject {
+        const gpa = cobj.gpa;
+        const next_col = try cobj.col.trackUav(uav, ip);
+        const global_seen = move cobj.global_seen;
+        const global_navs = move cobj.global_navs;
+        const extern_nav_seen = move cobj.extern_nav_seen;
+        const extern_navs = move cobj.extern_navs;
+        const builtin_externs = move cobj.builtin_externs;
+        const func_seen = move cobj.func_seen;
+        const lowered_funcs = move cobj.lowered_funcs;
+        const main_nav = cobj.main_nav;
+        const test_navs = move cobj.test_navs;
+        const output_mode = cobj.output_mode;
+        return .{
+            .gpa = gpa,
+            .col = move next_col,
+            .global_seen = move global_seen,
+            .global_navs = move global_navs,
+            .extern_nav_seen = move extern_nav_seen,
+            .extern_navs = move extern_navs,
+            .builtin_externs = move builtin_externs,
+            .func_seen = move func_seen,
+            .lowered_funcs = move lowered_funcs,
+            .main_nav = main_nav,
+            .test_navs = move test_navs,
+            .output_mode = output_mode,
+        };
+    }
+
+    pub fn addGlobalNav(cobj_in: unique CObject, nav_idx: InternPool.Nav.Index, ip: &InternPool) region(cobj_in) Allocator.Error!unique CObject {
+        if (cobj_in.global_seen.contains(nav_idx)) return cobj_in;
+        const nav = ip.getNav(nav_idx);
+        const gpa = cobj_in.gpa;
+        var col = try cobj_in.col.trackNav(nav_idx, ip);
+        if (nav.val != .none) {
+            col = try col.scanValueDeps(nav.val, ip);
+        }
+        const global_seen = try cobj_in.global_seen.put(nav_idx, {});
+        const global_navs = try cobj_in.global_navs.append(nav_idx);
+        const extern_nav_seen = move cobj_in.extern_nav_seen;
+        const extern_navs = move cobj_in.extern_navs;
+        const builtin_externs = move cobj_in.builtin_externs;
+        const func_seen = move cobj_in.func_seen;
+        const lowered_funcs = move cobj_in.lowered_funcs;
+        const main_nav = cobj_in.main_nav;
+        const test_navs = move cobj_in.test_navs;
+        const output_mode = cobj_in.output_mode;
+        return .{
+            .gpa = gpa,
+            .col = move col,
+            .global_seen = move global_seen,
+            .global_navs = move global_navs,
+            .extern_nav_seen = move extern_nav_seen,
+            .extern_navs = move extern_navs,
+            .builtin_externs = move builtin_externs,
+            .func_seen = move func_seen,
+            .lowered_funcs = move lowered_funcs,
+            .main_nav = main_nav,
+            .test_navs = move test_navs,
+            .output_mode = output_mode,
+        };
+    }
+
+    pub fn addExternNav(cobj_in: unique CObject, nav_idx: InternPool.Nav.Index, ip: &InternPool) region(cobj_in) Allocator.Error!unique CObject {
+        if (cobj_in.extern_nav_seen.contains(nav_idx)) return cobj_in;
+        const gpa = cobj_in.gpa;
+        const col = try cobj_in.col.trackNav(nav_idx, ip);
+        const global_seen = move cobj_in.global_seen;
+        const global_navs = move cobj_in.global_navs;
+        const extern_nav_seen = try cobj_in.extern_nav_seen.put(nav_idx, {});
+        const extern_navs = try cobj_in.extern_navs.append(nav_idx);
+        const builtin_externs = move cobj_in.builtin_externs;
+        const func_seen = move cobj_in.func_seen;
+        const lowered_funcs = move cobj_in.lowered_funcs;
+        const main_nav = cobj_in.main_nav;
+        const test_navs = move cobj_in.test_navs;
+        const output_mode = cobj_in.output_mode;
+        return .{
+            .gpa = gpa,
+            .col = move col,
+            .global_seen = move global_seen,
+            .global_navs = move global_navs,
+            .extern_nav_seen = move extern_nav_seen,
+            .extern_navs = move extern_navs,
+            .builtin_externs = move builtin_externs,
+            .func_seen = move func_seen,
+            .lowered_funcs = move lowered_funcs,
+            .main_nav = main_nav,
+            .test_navs = move test_navs,
+            .output_mode = output_mode,
+        };
+    }
+
+    pub fn addBuiltinExtern(cobj_in: unique CObject, ext: BuiltinExtern) Allocator.Error!unique CObject {
+        for (cobj_in.builtin_externs.items()) |existing| {
+            if (existing == ext) return cobj_in;
+        }
+        const gpa = cobj_in.gpa;
+        const col = move cobj_in.col;
+        const global_seen = move cobj_in.global_seen;
+        const global_navs = move cobj_in.global_navs;
+        const extern_nav_seen = move cobj_in.extern_nav_seen;
+        const extern_navs = move cobj_in.extern_navs;
+        const builtin_externs = try cobj_in.builtin_externs.append(ext);
+        const func_seen = move cobj_in.func_seen;
+        const lowered_funcs = move cobj_in.lowered_funcs;
+        const main_nav = cobj_in.main_nav;
+        const test_navs = move cobj_in.test_navs;
+        const output_mode = cobj_in.output_mode;
+        return .{
+            .gpa = gpa,
+            .col = move col,
+            .global_seen = move global_seen,
+            .global_navs = move global_navs,
+            .extern_nav_seen = move extern_nav_seen,
+            .extern_navs = move extern_navs,
+            .builtin_externs = move builtin_externs,
+            .func_seen = move func_seen,
+            .lowered_funcs = move lowered_funcs,
+            .main_nav = main_nav,
+            .test_navs = move test_navs,
+            .output_mode = output_mode,
+        };
+    }
+
+    pub fn addFunc(
+        cobj_in: unique CObject,
+        entry: FuncEntry,
+        ip: &InternPool,
+        tgt: &std.Target,
+    ) region(cobj_in) Error!unique CObject {
+        if (cobj_in.func_seen.contains(entry.nav)) return cobj_in;
+        const gpa = cobj_in.gpa;
+        const global_seen = move cobj_in.global_seen;
+        const global_navs = move cobj_in.global_navs;
+        const extern_nav_seen = move cobj_in.extern_nav_seen;
+        const extern_navs = move cobj_in.extern_navs;
+        const builtin_externs = move cobj_in.builtin_externs;
+        var func_seen = move cobj_in.func_seen;
+        var lowered_funcs = move cobj_in.lowered_funcs;
+        const main_nav = cobj_in.main_nav;
+        const test_navs = move cobj_in.test_navs;
+        const output_mode = cobj_in.output_mode;
+
+        const col_next, const mir = try c_codegen.generateFunctionWithCollector(
+            move cobj_in.col,
+            entry.nav,
+            entry.air,
+            ip,
+            tgt,
+        );
+        func_seen = try func_seen.put(entry.nav, {});
+        lowered_funcs = try lowered_funcs.append(.{
+            .nav = entry.nav,
+            .mir = move mir,
+        });
+        return .{
+            .gpa = gpa,
+            .col = move col_next,
+            .global_seen = move global_seen,
+            .global_navs = move global_navs,
+            .extern_nav_seen = move extern_nav_seen,
+            .extern_navs = move extern_navs,
+            .builtin_externs = move builtin_externs,
+            .func_seen = move func_seen,
+            .lowered_funcs = move lowered_funcs,
+            .main_nav = main_nav,
+            .test_navs = move test_navs,
+            .output_mode = output_mode,
+        };
+    }
+
+    pub fn addFuncs(
+        cobj_in: unique CObject,
+        entries: []FuncEntry,
+        ip: &InternPool,
+        tgt: &std.Target,
+    ) region(cobj_in) Error!unique CObject {
+        var cobj = move cobj_in;
+        for (entries) |entry| {
+            cobj = try cobj.addFunc(entry, ip, tgt);
+        }
+        return cobj;
+    }
+
+    /// Consumes or finalizes all discovered symbols and emits a complete, standalone C11 source file.
+    pub fn emit(cobj_in: unique CObject, ip: &InternPool, tgt: &std.Target) region(cobj_in) Error!(unique CObject, unique OwnedSlice(u8)) {
+        var cobj = move cobj_in;
+        const gpa = cobj.gpa;
+
+        // Auto-classify any `Nav` referenced inside functions/constants (`extern` vs global variable).
+        var ref_idx: usize = 0;
+        while (ref_idx < cobj.col.referenced_navs.len) : (ref_idx += 1) {
+            const nav_idx = cobj.col.referenced_navs.items()[ref_idx];
+            if (cobj.func_seen.contains(nav_idx)) continue;
+            const nav = ip.getNav(nav_idx);
+            if (nav.is_extern) {
+                cobj = try cobj.addExternNav(nav_idx, ip);
+            } else if (nav.ty != .none and ip.indexToKey(ip.unwrapGigQual(nav.ty)) != .func_type) {
+                cobj = try cobj.addGlobalNav(nav_idx, ip);
+            }
+        }
+
+        // Pre-render all UAVs and global `Nav` initializers so any transitively discovered
+        // types or nested UAVs are registered in `cobj.col` BEFORE emitting type definitions!
+        const globals_sink = try Writer.Allocating.init(gpa);
+        {
+            const gw = globals_sink.writer();
+            var u_i: usize = 0;
+            while (u_i < cobj.col.uavs.len) : (u_i += 1) {
+                const uav = cobj.col.uavs.items()[u_i];
+                const uav_ty = Type.fromInterned(ip.typeOf(uav.val));
+                if (!uav_ty.hasRuntimeBits(ip)) {
+                    try gw.writeAll("static uint8_t const ");
+                    try c_codegen.writeUavCName(uav.val, &gw);
+                    try gw.writeAll(" = 0U;\n");
+                } else {
+                    try gw.writeAll("static ");
+                    try c_type.writeType(uav_ty, ip, tgt, &gw);
+                    try gw.writeAll(" const ");
+                    try c_codegen.writeUavCName(uav.val, &gw);
+                    try gw.writeAll(" = ");
+                    const gpa_u = cobj.gpa;
+                    const next_col_u = try c_codegen.writeValue(
+                        move cobj.col,
+                        Value.fromInterned(uav.val),
+                        uav_ty,
+                        .init,
+                        ip,
+                        tgt,
+                        &gw,
+                    );
+                    const gs_u = move cobj.global_seen;
+                    const gn_u = move cobj.global_navs;
+                    const ens_u = move cobj.extern_nav_seen;
+                    const en_u = move cobj.extern_navs;
+                    const be_u = move cobj.builtin_externs;
+                    const fs_u = move cobj.func_seen;
+                    const lf_u = move cobj.lowered_funcs;
+                    const mn_u = cobj.main_nav;
+                    const tn_u = move cobj.test_navs;
+                    const om_u = cobj.output_mode;
+                    cobj = .{
+                        .gpa = gpa_u,
+                        .col = move next_col_u,
+                        .global_seen = move gs_u,
+                        .global_navs = move gn_u,
+                        .extern_nav_seen = move ens_u,
+                        .extern_navs = move en_u,
+                        .builtin_externs = move be_u,
+                        .func_seen = move fs_u,
+                        .lowered_funcs = move lf_u,
+                        .main_nav = mn_u,
+                        .test_navs = move tn_u,
+                        .output_mode = om_u,
+                    };
+                    try gw.writeAll(";\n");
+                }
+            }
+
+            var g_i: usize = 0;
+            while (g_i < cobj.global_navs.len) : (g_i += 1) {
+                const gnav_idx = cobj.global_navs.items()[g_i];
+                const nav = ip.getNav(gnav_idx);
+                const g_ty = Type.fromInterned(nav.ty);
+                if (!nav.is_export) try gw.writeAll("static ");
+                if (nav.is_threadlocal) try gw.writeAll("_Thread_local ");
+                if (!g_ty.hasRuntimeBits(ip)) {
+                    try gw.writeAll("uint8_t ");
+                    if (nav.is_const) try gw.writeAll("const ");
+                    try c_codegen.writeNavCName(gnav_idx, ip, &gw);
+                    try gw.writeAll(" = 0U;\n");
+                } else {
+                    if (nav.alignment != .none) {
+                        if (nav.alignment.toByteUnits()) |ab| {
+                            if (ab > g_ty.abiAlignment(ip, tgt).toByteUnits().?) {
+                                try gw.print("_Alignas({d}) ", .{ab});
+                            }
+                        }
+                    }
+                    try c_type.writeType(g_ty, ip, tgt, &gw);
+                    if (nav.is_const) try gw.writeAll(" const");
+                    try gw.writeByte(' ');
+                    try c_codegen.writeNavCName(gnav_idx, ip, &gw);
+                    try gw.writeAll(" = ");
+                    if (nav.val != .none) {
+                        const gpa_g = cobj.gpa;
+                        const next_col_g = try c_codegen.writeValue(
+                            move cobj.col,
+                            Value.fromInterned(nav.val),
+                            g_ty,
+                            .init,
+                            ip,
+                            tgt,
+                            &gw,
+                        );
+                        const gs_g = move cobj.global_seen;
+                        const gn_g = move cobj.global_navs;
+                        const ens_g = move cobj.extern_nav_seen;
+                        const en_g = move cobj.extern_navs;
+                        const be_g = move cobj.builtin_externs;
+                        const fs_g = move cobj.func_seen;
+                        const lf_g = move cobj.lowered_funcs;
+                        const mn_g = cobj.main_nav;
+                        const tn_g = move cobj.test_navs;
+                        const om_g = cobj.output_mode;
+                        cobj = .{
+                            .gpa = gpa_g,
+                            .col = move next_col_g,
+                            .global_seen = move gs_g,
+                            .global_navs = move gn_g,
+                            .extern_nav_seen = move ens_g,
+                            .extern_navs = move en_g,
+                            .builtin_externs = move be_g,
+                            .func_seen = move fs_g,
+                            .lowered_funcs = move lf_g,
+                            .main_nav = mn_g,
+                            .test_navs = move tn_g,
+                            .output_mode = om_g,
+                        };
+                    } else {
+                        try gw.writeAll("{0}");
+                    }
+                    try gw.writeAll(";\n");
+                }
+            }
+        }
+
+        // If emitting a test-runner `main`, ensure `write` extern is available if not already declared.
+        const need_test_main = (cobj.output_mode == .Exe and cobj.main_nav == null and cobj.test_navs.len > 0);
+        if (need_test_main) {
+            cobj = try cobj.addBuiltinExtern(.write);
+        }
+
+        const out_sink = try Writer.Allocating.init(gpa);
+        {
+            const w = out_sink.writer();
+            try w.writeAll(
+                \\/* Generated by Gig pure-Gig C11 backend */
+                \\#define _POSIX_C_SOURCE 200809L
+                \\#include <stdint.h>
+                \\#include <stdbool.h>
+                \\#include <stddef.h>
+                \\#include <string.h>
+                \\
+                \\
+            );
+
+            // 1. Forward struct typedefs, function typedefs, and complete struct definitions
+            try cobj.col.types.emitDefinitions(ip, tgt, &w);
+
+            // 2. Extern declarations (deduplicated by C symbol name!)
+            var emitted_ext_names = StringHashMap(void).init(gpa);
+
+            for (cobj.extern_navs.items()) |enav_idx| {
+                const nav = ip.getNav(enav_idx);
+                const sym_name = ip.getString(nav.name);
+                if (emitted_ext_names.contains(sym_name)) continue;
+                emitted_ext_names = try emitted_ext_names.put(sym_name, {});
+                try emitExternDecl(sym_name, nav.ty, nav.is_const, ip, tgt, &w);
+            }
+            for (cobj.col.extern_syms.items()) |esym| {
+                const sym_name = ip.getString(esym.name);
+                if (emitted_ext_names.contains(sym_name)) continue;
+                emitted_ext_names = try emitted_ext_names.put(sym_name, {});
+                try emitExternDecl(sym_name, esym.ty, true, ip, tgt, &w);
+            }
+            for (cobj.builtin_externs.items()) |bext| {
+                const bname = builtinExternName(bext);
+                if (emitted_ext_names.contains(bname)) continue;
+                emitted_ext_names = try emitted_ext_names.put(bname, {});
+                try emitBuiltinExternDecl(bext, &w);
+            }
+            if (emitted_ext_names.count() > 0) try w.writeByte('\n');
+
+            // 3. Forward declarations of all internal/exported functions + global vars so UAVs
+            // and mutually recursive functions can reference any symbol in any order!
+            for (cobj.lowered_funcs.items()) |*lf| {
+                try w.writeAll(lf.mir.fwdDeclSlice());
+            }
+            if (cobj.lowered_funcs.len > 0) try w.writeByte('\n');
+
+            // 4. UAVs and global `Nav`s
+            if (globals_sink.written().len > 0) {
+                try w.writeAll(globals_sink.written());
+                try w.writeByte('\n');
+            }
+
+            // 5. Runtime helpers (`gig_error_name`, `gig_tag_name_<id>`)
+            try c_codegen.emitRuntimeHelpers(&cobj.col, ip, tgt, &w);
+
+            // 6. Lowered function bodies
+            for (cobj.lowered_funcs.items()) |*lf| {
+                try w.writeAll(lf.mir.codeSlice());
+                try w.writeByte('\n');
+            }
+
+            // 7. Executable / Test-Runner `int main(int argc, char **argv)` entrypoint
+            if (cobj.output_mode == .Exe) {
+                if (cobj.main_nav) |mnav_idx| {
+                    const mnav = ip.getNav(mnav_idx);
+                    const is_direct_c_main = mnav.is_export and mem.eql(u8, ip.getString(mnav.name), "main");
+                    if (!is_direct_c_main) {
+                        try emitExeMainWrapper(mnav_idx, ip, tgt, &w);
+                    }
+                } else if (cobj.test_navs.len > 0) {
+                    try emitTestRunnerMain(cobj.test_navs.items(), ip, tgt, &w);
+                }
+            }
+        }
+
+        const c_src = try out_sink.toOwnedSlice();
+        return .{ move cobj, move c_src };
+    }
+};
+
+fn emitExternDecl(
+    sym_name: []u8,
+    ty_idx: InternPool.Index,
+    is_const: bool,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) Writer.Error!void {
+    const base = ip.unwrapGigQual(ty_idx);
+    switch (ip.indexToKey(base)) {
+        .func_type => |ft| {
+            try w.writeAll("extern ");
+            try c_type.writeReturnType(Type.fromInterned(ft.return_type), ip, tgt, w);
+            try w.print(" {s}(", .{sym_name});
+            var rt_idx: usize = 0;
+            var i: usize = 0;
+            while (i < ft.param_types.len) : (i += 1) {
+                if (i < 32 and ft.paramIsComptime(@intCast(i))) continue;
+                const pt = Type.fromInterned(ip.indexAt(ft.param_types, i));
+                if (!pt.hasRuntimeBits(ip)) continue;
+                if (rt_idx > 0) try w.writeAll(", ");
+                try c_type.writeType(pt, ip, tgt, w);
+                rt_idx += 1;
+            }
+            if (ft.is_var_args) {
+                if (rt_idx > 0) try w.writeAll(", ...");
+            } else if (rt_idx == 0) {
+                try w.writeAll("void");
+            }
+            try w.writeAll(");\n");
+        },
+        .ptr_type => |p| {
+            if (ip.indexToKey(ip.unwrapGigQual(p.child)) == .func_type) {
+                return emitExternDecl(sym_name, p.child, is_const, ip, tgt, w);
+            }
+            try w.writeAll("extern ");
+            try c_type.writeType(Type.fromInterned(base), ip, tgt, w);
+            if (is_const) try w.writeAll(" const");
+            try w.print(" {s};\n", .{sym_name});
+        },
+        else => {
+            try w.writeAll("extern ");
+            if (Type.fromInterned(base).hasRuntimeBits(ip)) {
+                try c_type.writeType(Type.fromInterned(base), ip, tgt, w);
+            } else {
+                try w.writeAll("uint8_t");
+            }
+            if (is_const) try w.writeAll(" const");
+            try w.print(" {s};\n", .{sym_name});
+        },
+    }
+}
+
+fn builtinExternName(ext: BuiltinExtern) []u8 {
+    return switch (ext) {
+        .write => "write",
+        .read => "read",
+        .close => "close",
+        .exit => "exit",
+        ._exit => "_exit",
+        .abort => "abort",
+        .malloc => "malloc",
+        .free => "free",
+        .syscall => "syscall",
+    };
+}
+
+fn emitBuiltinExternDecl(ext: BuiltinExtern, w: &Writer) Writer.Error!void {
+    switch (ext) {
+        .write => try w.writeAll("extern intptr_t write(int, void const *, uintptr_t);\n"),
+        .read => try w.writeAll("extern intptr_t read(int, void *, uintptr_t);\n"),
+        .close => try w.writeAll("extern int close(int);\n"),
+        .exit => try w.writeAll("extern _Noreturn void exit(int);\n"),
+        ._exit => try w.writeAll("extern _Noreturn void _exit(int);\n"),
+        .abort => try w.writeAll("extern _Noreturn void abort(void);\n"),
+        .malloc => try w.writeAll("extern void *malloc(uintptr_t);\n"),
+        .free => try w.writeAll("extern void free(void *);\n"),
+        .syscall => try w.writeAll("extern long syscall(long, ...);\n"),
+    }
+}
+
+fn emitExeMainWrapper(
+    main_nav: InternPool.Nav.Index,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) Writer.Error!void {
+    const nav = ip.getNav(main_nav);
+    const ft = ip.indexToKey(ip.unwrapGigQual(nav.ty)).func_type;
+    const ret_ty = c_type.unwrapType(Type.fromInterned(ft.return_type), ip);
+
+    try w.writeAll(
+        \\int main(int argc, char **argv) {
+        \\    (void)argc;
+        \\    (void)argv;
+        \\
+    );
+
+    if (!ret_ty.hasRuntimeBits(ip)) {
+        try w.writeAll("    ");
+        try c_codegen.writeNavCName(main_nav, ip, w);
+        try w.writeAll("();\n    return 0;\n}\n");
+        return;
+    }
+
+    switch (ip.indexToKey(ret_ty.toIntern())) {
+        .error_union_type => |eu| {
+            const payload_ty = Type.fromInterned(eu.payload_type);
+            try w.writeAll("    ");
+            try c_type.writeType(ret_ty, ip, tgt, w);
+            try w.writeAll(" _gig_main_res = ");
+            try c_codegen.writeNavCName(main_nav, ip, w);
+            try w.writeAll("();\n    if (_gig_main_res.err != 0U) return 1;\n");
+            if (payload_ty.hasRuntimeBits(ip) and c_type.classifyType(payload_ty, ip) == .int) {
+                try w.writeAll("    return (int)_gig_main_res.payload;\n}\n");
+            } else {
+                try w.writeAll("    return 0;\n}\n");
+            }
+        },
+        else => {
+            try w.writeAll("    return (int)");
+            try c_codegen.writeNavCName(main_nav, ip, w);
+            try w.writeAll("();\n}\n");
+        },
+    }
+}
+
+fn emitTestRunnerMain(
+    test_navs: []InternPool.Nav.Index,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) Writer.Error!void {
+    try w.writeAll(
+        \\int main(int argc, char **argv) {
+        \\    (void)argc;
+        \\    (void)argv;
+        \\
+    );
+
+    for (test_navs, 0..) |tnav_idx, i| {
+        const nav = ip.getNav(tnav_idx);
+        const ft = ip.indexToKey(ip.unwrapGigQual(nav.ty)).func_type;
+        const ret_ty = c_type.unwrapType(Type.fromInterned(ft.return_type), ip);
+        if (!ret_ty.hasRuntimeBits(ip)) {
+            try w.writeAll("    ");
+            try c_codegen.writeNavCName(tnav_idx, ip, w);
+            try w.writeAll("();\n");
+        } else if (ip.indexToKey(ret_ty.toIntern()) == .error_union_type) {
+            try w.writeAll("    {\n        ");
+            try c_type.writeType(ret_ty, ip, tgt, w);
+            try w.print(" _gig_tr_{d} = ", .{i});
+            try c_codegen.writeNavCName(tnav_idx, ip, w);
+            try w.print("();\n        if (_gig_tr_{d}.err != 0U) return 1;\n    }}\n", .{i});
+        } else {
+            try w.writeAll("    (void)");
+            try c_codegen.writeNavCName(tnav_idx, ip, w);
+            try w.writeAll("();\n");
+        }
+    }
+
+    const msg_buf = Writer.Fixed(64).init();
+    {
+        const mw = msg_buf.writer();
+        try mw.print("All {d} tests passed.\n", .{test_navs.len});
+    }
+    const msg = msg_buf.buffered();
+    try w.print(
+        "    {{\n        static char const _gig_ok_msg[] = \"All {d} tests passed.\\n\";\n        intptr_t _gig_wr = write(1, _gig_ok_msg, {d}U);\n        (void)_gig_wr;\n    }}\n    return 0;\n}}\n",
+        .{ test_navs.len, msg.len },
+    );
+}
+
+/// Emits a complete, standalone, warning-free C11 translation unit from `options`.
+pub fn emitCSource(
+    gpa: Allocator,
+    ip: &InternPool,
+    tgt: &std.Target,
+    options: EmitOptions,
+) Error!unique OwnedSlice(u8) {
+    var cobj = CObject.init(gpa);
+
+    cobj = cobj.setOutputMode(options.output_mode);
+    for (options.extra_types) |ty| {
+        cobj = try cobj.addType(ty, ip);
+    }
+    for (options.uavs) |uav| {
+        cobj = try cobj.addUav(uav, ip);
+    }
+    for (options.global_navs) |gnav| {
+        cobj = try cobj.addGlobalNav(gnav, ip);
+    }
+    for (options.extern_navs) |enav| {
+        cobj = try cobj.addExternNav(enav, ip);
+    }
+    for (options.builtin_externs) |bext| {
+        cobj = try cobj.addBuiltinExtern(bext);
+    }
+    cobj = try cobj.addFuncs(options.funcs, ip, tgt);
+    cobj = try cobj.setMainNav(options.main_nav, ip);
+    for (options.test_navs) |tnav| {
+        cobj = try cobj.addTestNav(tnav, ip);
+    }
+
+    cobj, const c_src = try cobj.emit(ip, tgt);
+    _ = move cobj;
+    return c_src;
+}
+
+/// Writes `c_source` to a unique temporary `.c` file in `/tmp` and compiles/links
+/// `out_bin_path` on Linux `x86_64` via the system `"cc"` driver.
+pub fn buildBinaryWithSystemCc(
+    gpa: Allocator,
+    c_source: []u8,
+    out_bin_path: []u8,
+    optimize: std.lang.Optimize,
+    output_mode: std.lang.OutputMode,
+) CompileError!void {
+    const raw_tmp = try std.os.tmp.uniqueName(gpa, "gig-cbe");
+    defer gpa.free(u8, move raw_tmp);
+    const stem = raw_tmp.asSlice()[0 .. raw_tmp.len - 1];
+    const tmp_c_path = try std.fmt.allocPrint(gpa, "{s}.c", .{stem});
+    defer gpa.free(u8, move tmp_c_path);
+
+    try std.fs.cwd().writeFile(tmp_c_path.asSlice(), c_source);
+    defer std.fs.cwd().deleteFile(tmp_c_path.asSlice()) catch {};
+
+    const opt_flag: []u8 = switch (optimize) {
+        .debug => "-O0",
+        .safe, .fast, .small => "-O2",
+    };
+
+    var argv = ArrayList([]u8).init(gpa);
+    argv = try argv.appendSlice(&.{
+        "cc",
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-label",
+        "-Wno-unused-variable",
+        "-Wno-unused-but-set-variable",
+        "-Wno-unused-parameter",
+        "-Wno-unused-function",
+        opt_flag,
+    });
+
+    switch (output_mode) {
+        .Obj => argv = try argv.append("-c"),
+        .Lib => argv = try argv.appendSlice(&.{ "-shared", "-fPIC" }),
+        .Exe => {},
+    }
+
+    argv = try argv.appendSlice(&.{
+        tmp_c_path.asSlice(),
+        "-o",
+        out_bin_path,
+    });
+    if (output_mode == .Exe) {
+        argv = try argv.append("-lm");
+    }
+
+    const res = try std.process.Child.run(gpa, argv.items(), 4 * 1024 * 1024);
+    const ok = res.term.success();
+    gpa.free(u8, move res.stdout);
+    gpa.free(u8, move res.stderr);
+    if (!ok) return error.CcCompilationFailed;
+}
+
+// ---- End-to-End Native Linux x86_64 Execution Tests ------------------------------------------------
+
+test "end-to-end C11 emit + cc compile + execute: Fibonacci, struct, slice, write, and main" {
+    const gpa = std.testing.allocator;
+    const tgt = &builtin.target;
+    var ip = try InternPool.init(gpa);
+
+    // 1. Build `fib(n: u32) u32`:
+    //    var a: u32 = 0; var b: u32 = 1; var i: u32 = 0;
+    //    loop { if (i < n) { next = a + b; a = b; b = next; i = i + 1; repeat; } else { br blk; } }
+    //    return a;
+    ip, const ptr_u32_ty = try ip.get(.{ .ptr_type = .{
+        .child = .u32_type,
+        .flags = .{ .size = .one, .is_const = false },
+        .gig_flags = .{ .is_raw = true },
+    } });
+    ip, const fib_params = try ip.addIndexSlice(&.{.u32_type});
+    ip, const fib_fn_ty = try ip.get(.{ .func_type = .{
+        .param_types = fib_params,
+        .return_type = .u32_type,
+    } });
+    ip, const fib_name = try ip.getOrPutString("fib");
+    ip, const fib_nav = try ip.createNav(.{
+        .name = fib_name,
+        .fqn = fib_name,
+        .ty = fib_fn_ty,
+        .status = .fully_resolved,
+    });
+    ip, const fib_fn_val = try ip.get(.{ .func = .{
+        .ty = fib_fn_ty,
+        .owner_nav = fib_nav,
+    } });
+
+    ip, const c0_u32_idx = try ip.get(.{ .int = .{ .ty = .u32_type, .storage = .{ .u64 = 0 } } });
+    ip, const c1_u32_idx = try ip.get(.{ .int = .{ .ty = .u32_type, .storage = .{ .u64 = 1 } } });
+    const c0_u32 = Air.Inst.Ref.fromIntern(c0_u32_idx);
+    const c1_u32 = Air.Inst.Ref.fromIntern(c1_u32_idx);
+
+    const f_arg: Air.Inst.Index = @fromBackingInt(0);
+    const f_alloc_a: Air.Inst.Index = @fromBackingInt(1);
+    const f_alloc_b: Air.Inst.Index = @fromBackingInt(2);
+    const f_alloc_i: Air.Inst.Index = @fromBackingInt(3);
+    const f_blk: Air.Inst.Index = @fromBackingInt(7);
+    const f_loop: Air.Inst.Index = @fromBackingInt(8);
+    const f_li: Air.Inst.Index = @fromBackingInt(9);
+    const f_cmp: Air.Inst.Index = @fromBackingInt(10);
+    const f_la: Air.Inst.Index = @fromBackingInt(12);
+    const f_lb: Air.Inst.Index = @fromBackingInt(13);
+    const f_sum: Air.Inst.Index = @fromBackingInt(14);
+    const f_inc: Air.Inst.Index = @fromBackingInt(17);
+    const f_res: Air.Inst.Index = @fromBackingInt(21);
+
+    // Extra layout for `fib`:
+    // [0]: 1 (main_block)
+    // [1]: 10 (main body len: 0,1,2,3,4,5,6,7,21,22) -> [2..12]
+    // [12]: 1 (block %7 body len: 8) -> [13]
+    // [14]: 3 (loop %8 body len: 9,10,11) -> [15..18]
+    // [18]: CondBr %11: then_len=8, else_len=1, branch_hints=0 -> [18..21], then=[21..29](12..19), else=[29](20)
+    const fib_tags = try gpa.dupe(Air.Inst.Tag, &.{
+        .arg, // 0: n
+        .alloc, // 1: &a
+        .alloc, // 2: &b
+        .alloc, // 3: &i
+        .store, // 4: a = 0
+        .store, // 5: b = 1
+        .store, // 6: i = 0
+        .block, // 7: exit_blk (void)
+        .loop, // 8: loop
+        .load, // 9: li = *i
+        .cmp_lt, // 10: li < n
+        .cond_br, // 11: if (li < n)
+        .load, // 12: la = *a
+        .load, // 13: lb = *b
+        .add, // 14: sum = la + lb
+        .store, // 15: *a = lb
+        .store, // 16: *b = sum
+        .add, // 17: inc = li + 1
+        .store, // 18: *i = inc
+        .repeat, // 19: repeat %8
+        .br, // 20: br %7, void
+        .load, // 21: res = *a
+        .ret, // 22: return res
+    });
+    const fib_datas = try gpa.dupe(Air.Inst.Data, &.{
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 0 } },
+        .{ .ty = Type.fromInterned(ptr_u32_ty) },
+        .{ .ty = Type.fromInterned(ptr_u32_ty) },
+        .{ .ty = Type.fromInterned(ptr_u32_ty) },
+        .{ .bin_op = .{ .lhs = f_alloc_a.toRef(), .rhs = c0_u32 } },
+        .{ .bin_op = .{ .lhs = f_alloc_b.toRef(), .rhs = c1_u32 } },
+        .{ .bin_op = .{ .lhs = f_alloc_i.toRef(), .rhs = c0_u32 } },
+        .{ .ty_pl = .{ .ty = Type.void, .payload = 12 } },
+        .{ .ty_pl = .{ .ty = Type.noreturn, .payload = 14 } },
+        .{ .ty_op = .{ .ty = Type.u32, .operand = f_alloc_i.toRef() } },
+        .{ .bin_op = .{ .lhs = f_li.toRef(), .rhs = f_arg.toRef() } },
+        .{ .pl_op = .{ .operand = f_cmp.toRef(), .payload = 18 } },
+        .{ .ty_op = .{ .ty = Type.u32, .operand = f_alloc_a.toRef() } },
+        .{ .ty_op = .{ .ty = Type.u32, .operand = f_alloc_b.toRef() } },
+        .{ .bin_op = .{ .lhs = f_la.toRef(), .rhs = f_lb.toRef() } },
+        .{ .bin_op = .{ .lhs = f_alloc_a.toRef(), .rhs = f_lb.toRef() } },
+        .{ .bin_op = .{ .lhs = f_alloc_b.toRef(), .rhs = f_sum.toRef() } },
+        .{ .bin_op = .{ .lhs = f_li.toRef(), .rhs = c1_u32 } },
+        .{ .bin_op = .{ .lhs = f_alloc_i.toRef(), .rhs = f_inc.toRef() } },
+        .{ .repeat = .{ .loop_inst = f_loop } },
+        .{ .br = .{ .block_inst = f_blk, .operand = .void_value } },
+        .{ .ty_op = .{ .ty = Type.u32, .operand = f_alloc_a.toRef() } },
+        .{ .un_op = f_res.toRef() },
+    });
+    const fib_extra = try gpa.dupe(u32, &.{
+        1,
+        10,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        21,
+        22,
+        1,
+        8,
+        3,
+        9,
+        10,
+        11,
+        8,
+        1,
+        0,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+    });
+    const fib_air: unique Air = .{
+        .alloc = gpa,
+        .inst_tags = move fib_tags,
+        .inst_datas = move fib_datas,
+        .extra = move fib_extra,
+    };
+
+    // 2. Build `Pair = struct { base: u32, bonus: u32 }` and `evalPairSlice(p: Pair, s: []u32) u32`:
+    //    returns p.base + p.bonus + @intCast(u32, s.len) + s[0] + s[1] + s[2]
+    ip, const pair_name = try ip.getOrPutString("Pair");
+    ip, const base_fname = try ip.getOrPutString("base");
+    ip, const bonus_fname = try ip.getOrPutString("bonus");
+    ip, const pair_fnames = try ip.addExtraSlice(&.{ @backingInt(base_fname), @backingInt(bonus_fname) });
+    ip, const pair_ftypes = try ip.addIndexSlice(&.{ .u32_type, .u32_type });
+    ip, const pair_ty, _ = try ip.createStructType(.{
+        .name = pair_name,
+        .fqn = pair_name,
+        .field_names = pair_fnames,
+        .field_types = pair_ftypes,
+        .layout_resolved = true,
+    });
+    ip, const slice_u32_ty = try ip.get(.{ .ptr_type = .{
+        .child = .u32_type,
+        .flags = .{ .size = .slice, .is_const = true },
+    } });
+    ip, const eval_params = try ip.addIndexSlice(&.{ pair_ty, slice_u32_ty });
+    ip, const eval_fn_ty = try ip.get(.{ .func_type = .{
+        .param_types = eval_params,
+        .return_type = .u32_type,
+    } });
+    ip, const eval_name = try ip.getOrPutString("evalPairSlice");
+    ip, const eval_nav = try ip.createNav(.{
+        .name = eval_name,
+        .fqn = eval_name,
+        .ty = eval_fn_ty,
+        .status = .fully_resolved,
+    });
+    ip, const eval_fn_val = try ip.get(.{ .func = .{
+        .ty = eval_fn_ty,
+        .owner_nav = eval_nav,
+    } });
+
+    ip, const idx0_usize = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = 0 } } });
+    ip, const idx1_usize = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = 1 } } });
+    ip, const idx2_usize = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = 2 } } });
+
+    const e0: Air.Inst.Index = @fromBackingInt(0);
+    const e1: Air.Inst.Index = @fromBackingInt(1);
+    const e2: Air.Inst.Index = @fromBackingInt(2);
+    const e3: Air.Inst.Index = @fromBackingInt(3);
+    const e4: Air.Inst.Index = @fromBackingInt(4);
+    const e5: Air.Inst.Index = @fromBackingInt(5);
+    const e6: Air.Inst.Index = @fromBackingInt(6);
+    const e7: Air.Inst.Index = @fromBackingInt(7);
+    const e8: Air.Inst.Index = @fromBackingInt(8);
+    const e9: Air.Inst.Index = @fromBackingInt(9);
+    const e10: Air.Inst.Index = @fromBackingInt(10);
+    const e11: Air.Inst.Index = @fromBackingInt(11);
+    const e12: Air.Inst.Index = @fromBackingInt(12);
+
+    const eval_tags = try gpa.dupe(Air.Inst.Tag, &.{
+        .arg, // 0: p: Pair
+        .arg, // 1: s: []u32
+        .struct_field_val, // 2: p.base  (StructField @ extra 16)
+        .agg_field_val, // 3: p.bonus (StructField @ extra 18)
+        .slice_len, // 4: s.len
+        .trunc, // 5: @truncate(u32, s.len)
+        .slice_elem_val, // 6: s[0]
+        .slice_elem_val, // 7: s[1]
+        .slice_elem_val, // 8: s[2]
+        .add, // 9: p.base + p.bonus
+        .add, // 10: + len32
+        .add, // 11: + s[0]
+        .add, // 12: + s[1]
+        .add, // 13: + s[2]
+        .ret, // 14: ret
+    });
+    const e13: Air.Inst.Index = @fromBackingInt(13);
+    const eval_datas = try gpa.dupe(Air.Inst.Data, &.{
+        .{ .arg = .{ .ty = Type.fromInterned(pair_ty), .gir_param_index = 0 } },
+        .{ .arg = .{ .ty = Type.fromInterned(slice_u32_ty), .gir_param_index = 1 } },
+        .{ .ty_pl = .{ .ty = Type.u32, .payload = 17 } },
+        .{ .ty_pl = .{ .ty = Type.u32, .payload = 19 } },
+        .{ .ty_op = .{ .ty = Type.usize, .operand = e1.toRef() } },
+        .{ .ty_op = .{ .ty = Type.u32, .operand = e4.toRef() } },
+        .{ .bin_op = .{ .lhs = e1.toRef(), .rhs = Air.Inst.Ref.fromIntern(idx0_usize) } },
+        .{ .bin_op = .{ .lhs = e1.toRef(), .rhs = Air.Inst.Ref.fromIntern(idx1_usize) } },
+        .{ .bin_op = .{ .lhs = e1.toRef(), .rhs = Air.Inst.Ref.fromIntern(idx2_usize) } },
+        .{ .bin_op = .{ .lhs = e2.toRef(), .rhs = e3.toRef() } },
+        .{ .bin_op = .{ .lhs = e9.toRef(), .rhs = e5.toRef() } },
+        .{ .bin_op = .{ .lhs = e10.toRef(), .rhs = e6.toRef() } },
+        .{ .bin_op = .{ .lhs = e11.toRef(), .rhs = e7.toRef() } },
+        .{ .bin_op = .{ .lhs = e12.toRef(), .rhs = e8.toRef() } },
+        .{ .un_op = e13.toRef() },
+    });
+    const eval_extra = try gpa.dupe(u32, &.{
+        1,
+        15, // main body len (0..14) -> extra[2..17]
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        @backingInt(e0.toRef()), // extra[17]: StructField(e0, 0)
+        0,
+        @backingInt(e0.toRef()), // extra[19]: StructField(e0, 1)
+        1,
+    });
+    const eval_air: unique Air = .{
+        .alloc = gpa,
+        .inst_tags = move eval_tags,
+        .inst_datas = move eval_datas,
+        .extra = move eval_extra,
+    };
+
+    // 3. Extern `write(fd: i32, buf: [*]const u8, count: usize) isize` + UAV message `"OK:97\n"` + `main() u8`
+    ip, const write_params = try ip.addIndexSlice(&.{ .i32_type, .manyptr_const_u8_type, .usize_type });
+    ip, const write_fn_ty = try ip.get(.{ .func_type = .{
+        .param_types = write_params,
+        .return_type = .isize_type,
+        .cc = .x86_64_sysv,
+    } });
+    ip, const write_name = try ip.getOrPutString("write");
+    ip, const write_nav = try ip.createNav(.{
+        .name = write_name,
+        .fqn = write_name,
+        .ty = write_fn_ty,
+        .status = .fully_resolved,
+        .is_extern = true,
+    });
+    ip, const write_ext_val = try ip.get(.{ .@"extern" = .{
+        .name = write_name,
+        .ty = write_fn_ty,
+    } });
+    _ = write_nav;
+
+    ip, const arr6_u8_ty = try ip.get(.{ .array_type = .{ .len = 6, .child = .u8_type } });
+    ip, const msg_bytes = try ip.putRawBytes("OK:97\n");
+    ip, const msg_arr_val = try ip.get(.{ .aggregate = .{
+        .ty = arr6_u8_ty,
+        .storage = .{ .bytes = msg_bytes },
+    } });
+    ip, const ptr_arr6_ty = try ip.get(.{ .ptr_type = .{
+        .child = arr6_u8_ty,
+        .flags = .{ .size = .one, .is_const = true },
+    } });
+    ip, const msg_ptr_val = try ip.get(.{ .ptr = .{
+        .ty = .manyptr_const_u8_type,
+        .base_addr = .{ .uav = .{ .val = msg_arr_val, .orig_ty = ptr_arr6_ty } },
+        .byte_offset = 0,
+    } });
+
+    ip, const c10_u32 = try ip.get(.{ .int = .{ .ty = .u32_type, .storage = .{ .u64 = 10 } } });
+    ip, const c17_u32 = try ip.get(.{ .int = .{ .ty = .u32_type, .storage = .{ .u64 = 17 } } });
+    ip, const c3_u32 = try ip.get(.{ .int = .{ .ty = .u32_type, .storage = .{ .u64 = 3 } } });
+    ip, const c4_u32 = try ip.get(.{ .int = .{ .ty = .u32_type, .storage = .{ .u64 = 4 } } });
+    ip, const c5_u32 = try ip.get(.{ .int = .{ .ty = .u32_type, .storage = .{ .u64 = 5 } } });
+    ip, const c97_u32 = try ip.get(.{ .int = .{ .ty = .u32_type, .storage = .{ .u64 = 97 } } });
+    ip, const fd1_i32 = try ip.get(.{ .int = .{ .ty = .i32_type, .storage = .{ .i64 = 1 } } });
+    ip, const len6_usize = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = 6 } } });
+
+    // Constant `[3]u32{ 3, 4, 5 }` UAV + slice `[]u32`
+    ip, const arr3_u32_ty = try ip.get(.{ .array_type = .{ .len = 3, .child = .u32_type } });
+    ip, const arr3_elems = try ip.addIndexSlice(&.{ c3_u32, c4_u32, c5_u32 });
+    ip, const arr3_val = try ip.get(.{ .aggregate = .{
+        .ty = arr3_u32_ty,
+        .storage = .{ .elems = arr3_elems },
+    } });
+    ip, const ptr_arr3_ty = try ip.get(.{ .ptr_type = .{
+        .child = arr3_u32_ty,
+        .flags = .{ .size = .one, .is_const = true },
+    } });
+    ip, const manyptr_u32_ty = try ip.get(.{ .ptr_type = .{
+        .child = .u32_type,
+        .flags = .{ .size = .many, .is_const = true },
+    } });
+    ip, const arr3_ptr_val = try ip.get(.{ .ptr = .{
+        .ty = manyptr_u32_ty,
+        .base_addr = .{ .uav = .{ .val = arr3_val, .orig_ty = ptr_arr3_ty } },
+        .byte_offset = 0,
+    } });
+    ip, const len3_usize = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = 3 } } });
+    ip, const slice3_val = try ip.get(.{ .slice = .{
+        .ty = slice_u32_ty,
+        .ptr = arr3_ptr_val,
+        .len = len3_usize,
+    } });
+
+    // `main() u8`:
+    //   f10 = fib(10)                       -> 55
+    //   p   = aggregate_init(Pair, 10, 17)  -> base=10, bonus=17
+    //   ev  = evalPairSlice(p, slice3)      -> 10 + 17 + 3 (len) + 3 + 4 + 5 = 42
+    //   tot = f10 + ev                      -> 97
+    //   ok  = (tot == 97)
+    //   if (ok) { _ = write(1, msg, 6); return 0; } else { return 1; }
+    ip, const main_params = try ip.addIndexSlice(&.{});
+    ip, const main_fn_ty = try ip.get(.{ .func_type = .{
+        .param_types = main_params,
+        .return_type = .u8_type,
+    } });
+    ip, const main_name = try ip.getOrPutString("main");
+    ip, const main_nav = try ip.createNav(.{
+        .name = main_name,
+        .fqn = main_name,
+        .ty = main_fn_ty,
+        .status = .fully_resolved,
+    });
+
+    const m0: Air.Inst.Index = @fromBackingInt(0);
+    const m1: Air.Inst.Index = @fromBackingInt(1);
+    const m2: Air.Inst.Index = @fromBackingInt(2);
+    const m3: Air.Inst.Index = @fromBackingInt(3);
+    const m4: Air.Inst.Index = @fromBackingInt(4);
+
+    // Extra layout for `main`:
+    // [0]: 1
+    // [1]: 6 (main body: 0,1,2,3,4,5) -> [2..8]
+    // [8]: Call fib(10): args_len=1 -> [9] = c10_u32
+    // [10]: AggregateInit(Pair): elems_len=2 -> [11]=c10_u32, [12]=c17_u32
+    // [13]: Call evalPairSlice(m1, slice3): args_len=2 -> [14]=m1, [15]=slice3
+    // [16]: CondBr: then_len=2, else_len=1, hints=0 -> [19..21]=(6,7), [21]=(8)
+    // [22]: Call write(1, msg, 6): args_len=3 -> [23]=fd1, [24]=msg_ptr, [25]=len6
+    const main_tags = try gpa.dupe(Air.Inst.Tag, &.{
+        .call, // 0: fib(10)
+        .aggregate_init, // 1: Pair{ 10, 17 }
+        .call, // 2: evalPairSlice(p, slice3)
+        .add, // 3: f10 + ev
+        .cmp_eq, // 4: tot == 97
+        .cond_br, // 5: if (ok)
+        .call, // 6: write(1, "OK:97\n", 6)
+        .ret, // 7: return 0
+        .ret, // 8: return 1
+    });
+    const main_datas = try gpa.dupe(Air.Inst.Data, &.{
+        .{ .pl_op = .{ .operand = Air.Inst.Ref.fromIntern(fib_fn_val), .payload = 8 } },
+        .{ .ty_pl = .{ .ty = Type.fromInterned(pair_ty), .payload = 10 } },
+        .{ .pl_op = .{ .operand = Air.Inst.Ref.fromIntern(eval_fn_val), .payload = 13 } },
+        .{ .bin_op = .{ .lhs = m0.toRef(), .rhs = m2.toRef() } },
+        .{ .bin_op = .{ .lhs = m3.toRef(), .rhs = Air.Inst.Ref.fromIntern(c97_u32) } },
+        .{ .pl_op = .{ .operand = m4.toRef(), .payload = 16 } },
+        .{ .pl_op = .{ .operand = Air.Inst.Ref.fromIntern(write_ext_val), .payload = 22 } },
+        .{ .un_op = Air.Inst.Ref.fromIntern(.zero_u8) },
+        .{ .un_op = Air.Inst.Ref.fromIntern(.one_u8) },
+    });
+    const main_extra = try gpa.dupe(u32, &.{
+        1,
+        6,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        1, // [8]: Call fib args_len=1
+        @backingInt(Air.Inst.Ref.fromIntern(c10_u32)),
+        2, // [10]: AggregateInit elems_len=2
+        @backingInt(Air.Inst.Ref.fromIntern(c10_u32)),
+        @backingInt(Air.Inst.Ref.fromIntern(c17_u32)),
+        2, // [13]: Call evalPairSlice args_len=2
+        @backingInt(m1.toRef()),
+        @backingInt(Air.Inst.Ref.fromIntern(slice3_val)),
+        2, // [16]: CondBr then_len=2
+        1, // [17]: else_len=1
+        0, // [18]: hints=0
+        6, // [19]: then[0] = call write
+        7, // [20]: then[1] = ret 0
+        8, // [21]: else[0] = ret 1
+        3, // [22]: Call write args_len=3
+        @backingInt(Air.Inst.Ref.fromIntern(fd1_i32)),
+        @backingInt(Air.Inst.Ref.fromIntern(msg_ptr_val)),
+        @backingInt(Air.Inst.Ref.fromIntern(len6_usize)),
+    });
+    const main_air: unique Air = .{
+        .alloc = gpa,
+        .inst_tags = move main_tags,
+        .inst_datas = move main_datas,
+        .extra = move main_extra,
+    };
+
+    const funcs = [_]FuncEntry{
+        .{ .nav = fib_nav, .air = &fib_air },
+        .{ .nav = eval_nav, .air = &eval_air },
+        .{ .nav = main_nav, .air = &main_air },
+    };
+
+    const c_src = try emitCSource(gpa, &ip, tgt, .{
+        .funcs = &funcs,
+        .main_nav = main_nav,
+        .output_mode = .Exe,
+    });
+    defer gpa.free(u8, move c_src);
+
+    // Compile to a native Linux x86_64 executable in `/tmp` and execute!
+    const raw_bin = try std.os.tmp.uniqueName(gpa, "gig-cbe-e2e");
+    defer gpa.free(u8, move raw_bin);
+    const bin_path = raw_bin.asSlice()[0 .. raw_bin.len - 1];
+    defer std.fs.cwd().deleteFile(bin_path) catch {};
+
+    try buildBinaryWithSystemCc(gpa, c_src.asSlice(), bin_path, .fast, .Exe);
+
+    const run_res = try std.process.Child.run(gpa, &.{bin_path}, 64 * 1024);
+    const exit_ok = run_res.term.success();
+    const out_matches = mem.eql(u8, run_res.stdout.asSlice(), "OK:97\n");
+    gpa.free(u8, move run_res.stdout);
+    gpa.free(u8, move run_res.stderr);
+
+    try std.testing.expect(exit_ok);
+    try std.testing.expect(out_matches);
+}
+
+test "end-to-end C11 test runner executes multiple test Navs and prints summary" {
+    const gpa = std.testing.allocator;
+    const tgt = &builtin.target;
+    var ip = try InternPool.init(gpa);
+
+    ip, const eu_void_ty = try ip.get(.{ .error_union_type = .{
+        .error_set_type = .anyerror_type,
+        .payload_type = .void_type,
+    } });
+    ip, const empty_params = try ip.addIndexSlice(&.{});
+    ip, const test_fn_ty = try ip.get(.{ .func_type = .{
+        .param_types = empty_params,
+        .return_type = eu_void_ty,
+    } });
+
+    ip, const t1_name = try ip.getOrPutString("test_alpha");
+    ip, const t1_nav = try ip.createNav(.{
+        .name = t1_name,
+        .fqn = t1_name,
+        .ty = test_fn_ty,
+        .status = .fully_resolved,
+    });
+    ip, const t2_name = try ip.getOrPutString("test_beta");
+    ip, const t2_nav = try ip.createNav(.{
+        .name = t2_name,
+        .fqn = t2_name,
+        .ty = test_fn_ty,
+        .status = .fully_resolved,
+    });
+
+    const t_inst0: Air.Inst.Index = @fromBackingInt(0);
+
+    const t1_air: unique Air = .{
+        .alloc = gpa,
+        .inst_tags = try gpa.dupe(Air.Inst.Tag, &.{ .wrap_errunion_payload, .ret }),
+        .inst_datas = try gpa.dupe(Air.Inst.Data, &.{
+            .{ .ty_op = .{ .ty = Type.fromInterned(eu_void_ty), .operand = .void_value } },
+            .{ .un_op = t_inst0.toRef() },
+        }),
+        .extra = try gpa.dupe(u32, &.{ 1, 2, 0, 1 }),
+    };
+    const t2_air: unique Air = .{
+        .alloc = gpa,
+        .inst_tags = try gpa.dupe(Air.Inst.Tag, &.{ .wrap_errunion_payload, .ret }),
+        .inst_datas = try gpa.dupe(Air.Inst.Data, &.{
+            .{ .ty_op = .{ .ty = Type.fromInterned(eu_void_ty), .operand = .void_value } },
+            .{ .un_op = t_inst0.toRef() },
+        }),
+        .extra = try gpa.dupe(u32, &.{ 1, 2, 0, 1 }),
+    };
+
+    const funcs = [_]FuncEntry{
+        .{ .nav = t1_nav, .air = &t1_air },
+        .{ .nav = t2_nav, .air = &t2_air },
+    };
+    const test_navs = [_]InternPool.Nav.Index{ t1_nav, t2_nav };
+
+    const c_src = try emitCSource(gpa, &ip, tgt, .{
+        .funcs = &funcs,
+        .test_navs = &test_navs,
+        .output_mode = .Exe,
+    });
+    defer gpa.free(u8, move c_src);
+
+    const raw_bin = try std.os.tmp.uniqueName(gpa, "gig-cbe-tr");
+    defer gpa.free(u8, move raw_bin);
+    const bin_path = raw_bin.asSlice()[0 .. raw_bin.len - 1];
+    defer std.fs.cwd().deleteFile(bin_path) catch {};
+
+    try buildBinaryWithSystemCc(gpa, c_src.asSlice(), bin_path, .debug, .Exe);
+
+    const run_res = try std.process.Child.run(gpa, &.{bin_path}, 64 * 1024);
+    const exit_ok = run_res.term.success();
+    const summary_ok = mem.containsAtLeast(u8, run_res.stdout.asSlice(), 1, "All 2 tests passed.");
+    gpa.free(u8, move run_res.stdout);
+    gpa.free(u8, move run_res.stderr);
+
+    try std.testing.expect(exit_ok);
+    try std.testing.expect(summary_ok);
+}

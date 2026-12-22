@@ -1,0 +1,926 @@
+//! Liveness verification pass (`src/Air/Liveness/Verify.gig`).
+//!
+//! Pure-Gig port of `src/Air/Liveness/Verify.zig` (`0` `unsafe` blocks).
+//! Simulates forward execution over `&Air` with `&Liveness` to prove that:
+//! * Every live SSA instruction dies **at most once** and **at least once** along every
+//!   reachable control-flow path (nothing remains live at `ret` / `unreach` / `trap`, and all
+//!   `br`s to a `block` / `repeat`s to a `loop` agree on the exact live set).
+//! * No operand is referenced after its tomb (`%N!`) or before its definition.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+const AutoHashMap = std.AutoHashMap;
+
+const Air = @import("../../Air.gig");
+const InternPool = @import("../../InternPool.gig");
+const Type = @import("../../Type.gig");
+const Liveness = @import("../Liveness.gig");
+
+pub const Error = error{
+    LivenessInvalid,
+    OutOfMemory,
+};
+
+const SavedSpan = struct {
+    start: usize,
+    len: usize,
+};
+
+const VerifyState = struct {
+    gpa: Allocator,
+    live: unique AutoHashMap(Air.Inst.Index, void),
+    blocks: unique AutoHashMap(Air.Inst.Index, SavedSpan),
+    loops: unique AutoHashMap(Air.Inst.Index, SavedSpan),
+    saved_insts: unique ArrayList(Air.Inst.Index),
+};
+
+pub fn verify(gpa: Allocator, air: &Air, ip: &InternPool, liveness: &Liveness) Error!void {
+    var s: unique VerifyState = .{
+        .gpa = gpa,
+        .live = AutoHashMap(Air.Inst.Index, void).init(gpa),
+        .blocks = AutoHashMap(Air.Inst.Index, SavedSpan).init(gpa),
+        .loops = AutoHashMap(Air.Inst.Index, SavedSpan).init(gpa),
+        .saved_insts = ArrayList(Air.Inst.Index).init(gpa),
+    };
+    s = try verifyBody(move s, air, ip, liveness, air.getMainBody());
+    if (s.blocks.count() != 0 or s.loops.count() != 0) {
+        return error.LivenessInvalid;
+    }
+}
+
+fn snapshotLive(s_in: unique VerifyState) Allocator.Error!(unique VerifyState, SavedSpan) {
+    const live = move s_in.live;
+    var saved_insts = move s_in.saved_insts;
+    const start = saved_insts.len;
+    saved_insts = try saved_insts.ensureUnusedCapacity(live.count());
+    {
+        var it = live.iterator();
+        while (true) {
+            it, const entry = it.next(&live);
+            const e = entry orelse break;
+            saved_insts = saved_insts.appendAssumeCapacity(e.key);
+        }
+    }
+    const span: SavedSpan = .{ .start = start, .len = saved_insts.len - start };
+    return .{
+        .{
+            .gpa = s_in.gpa,
+            .live = move live,
+            .blocks = move s_in.blocks,
+            .loops = move s_in.loops,
+            .saved_insts = move saved_insts,
+        },
+        span,
+    };
+}
+
+fn restoreLive(s_in: unique VerifyState, span: SavedSpan) Allocator.Error!unique VerifyState {
+    var live = move s_in.live;
+    const saved_insts = move s_in.saved_insts;
+    live = live.clearRetainingCapacity();
+    live = try live.ensureTotalCapacity(span.len);
+    for (saved_insts.items()[span.start..][0..span.len]) |inst| {
+        live = live.putAssumeCapacity(inst, {});
+    }
+    return .{
+        .gpa = s_in.gpa,
+        .live = move live,
+        .blocks = move s_in.blocks,
+        .loops = move s_in.loops,
+        .saved_insts = move saved_insts,
+    };
+}
+
+fn checkMatchingLiveness(s: &VerifyState, span: SavedSpan) Error!void {
+    if (s.live.count() != span.len) return error.LivenessInvalid;
+    for (s.saved_insts.items()[span.start..][0..span.len]) |inst| {
+        if (!s.live.contains(inst)) return error.LivenessInvalid;
+    }
+}
+
+fn verifyOperand(
+    s_in: unique VerifyState,
+    op_ref: Air.Inst.Ref,
+    dies: bool,
+) Error!unique VerifyState {
+    const operand = op_ref.toIndex() orelse {
+        if (dies) return error.LivenessInvalid;
+        return s_in;
+    };
+    var live = move s_in.live;
+    if (dies) {
+        live, const existed = live.remove(operand);
+        if (existed == null) {
+            live.deinit();
+            return error.LivenessInvalid;
+        }
+    } else {
+        if (!live.contains(operand)) {
+            live.deinit();
+            return error.LivenessInvalid;
+        }
+    }
+    return .{
+        .gpa = s_in.gpa,
+        .live = move live,
+        .blocks = move s_in.blocks,
+        .loops = move s_in.loops,
+        .saved_insts = move s_in.saved_insts,
+    };
+}
+
+fn verifyDeath(s_in: unique VerifyState, operand: Air.Inst.Index) Error!unique VerifyState {
+    return verifyOperand(move s_in, operand.toRef(), true);
+}
+
+fn verifyInstBirth(
+    s_in: unique VerifyState,
+    liveness: &Liveness,
+    inst: Air.Inst.Index,
+) Error!unique VerifyState {
+    if (liveness.isUnused(inst)) {
+        if (s_in.live.contains(inst)) return error.LivenessInvalid;
+        return s_in;
+    }
+    if (s_in.live.contains(inst)) return error.LivenessInvalid;
+    var live = move s_in.live;
+    live = try live.putNoClobber(inst, {});
+    return .{
+        .gpa = s_in.gpa,
+        .live = move live,
+        .blocks = move s_in.blocks,
+        .loops = move s_in.loops,
+        .saved_insts = move s_in.saved_insts,
+    };
+}
+
+fn verifyInstOperands(
+    s_in: unique VerifyState,
+    liveness: &Liveness,
+    inst: Air.Inst.Index,
+    operands: [Liveness.bpi - 1]Air.Inst.Ref,
+) Error!unique VerifyState {
+    var s = move s_in;
+    for (operands, 0..) |operand, operand_index| {
+        const dies = liveness.operandDies(inst, @intCast(operand_index));
+        s = try verifyOperand(move s, operand, dies);
+    }
+    return verifyInstBirth(move s, liveness, inst);
+}
+
+fn verifyBigTombOperands(
+    s_in: unique VerifyState,
+    liveness: &Liveness,
+    inst: Air.Inst.Index,
+    ops: []Air.Inst.Ref,
+) Error!unique VerifyState {
+    var s = move s_in;
+    var bt = liveness.iterateBigTomb(inst);
+    for (ops) |op| {
+        bt, const op_dies = bt.feed();
+        s = try verifyOperand(move s, op, op_dies);
+    }
+    return verifyInstBirth(move s, liveness, inst);
+}
+
+fn verifyBody(
+    s_in: unique VerifyState,
+    air: &Air,
+    ip: &InternPool,
+    liveness: &Liveness,
+    body: []Air.Inst.Index,
+) Error!unique VerifyState {
+    var s = move s_in;
+    for (body) |inst| {
+        if (liveness.isUnused(inst) and !Liveness.mustLower(air, inst, ip)) {
+            continue;
+        }
+
+        const tag = air.instTag(inst);
+        const data = air.instData(inst);
+        switch (tag) {
+            .arg,
+            .alloc,
+            .inferred_alloc,
+            .inferred_alloc_comptime,
+            .ret_ptr,
+            .breakpoint,
+            .dbg_stmt,
+            .dbg_empty_stmt,
+            .ret_addr,
+            .frame_addr,
+            .wasm_memory_size,
+            .err_return_trace,
+            .save_err_return_trace_index,
+            .runtime_nav_ptr,
+            .c_va_start,
+            .work_item_id,
+            .work_group_size,
+            .work_group_id,
+            .gig_region_begin,
+            => {
+                s = try verifyInstOperands(move s, liveness, inst, .{ .none, .none, .none });
+            },
+
+            .trap, .unreach => {
+                s = try verifyInstOperands(move s, liveness, inst, .{ .none, .none, .none });
+                if (s.live.count() > 0) return error.LivenessInvalid;
+            },
+
+            .not,
+            .bit_cast,
+            .bit_cast_safe,
+            .ptr_cast,
+            .ptr_from_int,
+            .int_from_ptr,
+            .error_cast,
+            .error_from_int,
+            .int_from_error,
+            .union_from_enum,
+            .load,
+            .fpext,
+            .fptrunc,
+            .int_cast,
+            .int_cast_safe,
+            .trunc,
+            .optional_payload,
+            .optional_payload_ptr,
+            .optional_payload_ptr_set,
+            .errunion_payload_ptr_set,
+            .wrap_optional,
+            .unwrap_errunion_payload,
+            .unwrap_errunion_err,
+            .unwrap_errunion_payload_ptr,
+            .unwrap_errunion_err_ptr,
+            .wrap_errunion_payload,
+            .wrap_errunion_err,
+            .slice_ptr,
+            .slice_len,
+            .ptr_slice_len_ptr,
+            .ptr_slice_ptr_ptr,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .array_to_slice,
+            .array_to_vector,
+            .int_from_float,
+            .int_from_float_optimized,
+            .int_from_float_safe,
+            .int_from_float_optimized_safe,
+            .float_from_int,
+            .get_union_tag,
+            .clz,
+            .ctz,
+            .popcount,
+            .byte_swap,
+            .bit_reverse,
+            .splat,
+            .error_set_has_value,
+            .addrspace_cast,
+            .c_va_arg,
+            .c_va_copy,
+            .abs,
+            .gig_move,
+            .gig_freeze,
+            .gig_join,
+            => {
+                s = try verifyInstOperands(move s, liveness, inst, .{ data.ty_op.operand, .none, .none });
+            },
+
+            .is_null,
+            .is_non_null,
+            .is_null_ptr,
+            .is_non_null_ptr,
+            .is_err,
+            .is_non_err,
+            .is_err_ptr,
+            .is_non_err_ptr,
+            .int_from_bool,
+            .tag_name,
+            .error_name,
+            .sqrt,
+            .sin,
+            .cos,
+            .tan,
+            .exp,
+            .exp2,
+            .log,
+            .log2,
+            .log10,
+            .floor,
+            .ceil,
+            .round,
+            .trunc_float,
+            .neg,
+            .neg_optimized,
+            .cmp_lt_errors_len,
+            .cmp_lte_errors_len,
+            .set_err_return_trace,
+            .c_va_end,
+            .gig_var_init,
+            => {
+                s = try verifyInstOperands(move s, liveness, inst, .{ data.un_op, .none, .none });
+            },
+
+            .ret,
+            .ret_safe,
+            .ret_load,
+            => {
+                s = try verifyInstOperands(move s, liveness, inst, .{ data.un_op, .none, .none });
+                if (s.live.count() > 0) return error.LivenessInvalid;
+            },
+
+            .dbg_var_ptr,
+            .dbg_var_val,
+            .dbg_arg_inline,
+            .wasm_memory_grow,
+            .gig_region_end,
+            .gig_scope_begin,
+            .gig_scope_end,
+            => {
+                s = try verifyInstOperands(move s, liveness, inst, .{ data.pl_op.operand, .none, .none });
+            },
+
+            .gig_drop => {
+                const extra = air.extraData(Air.GigDrop, data.pl_op.payload).data;
+                s = try verifyInstOperands(move s, liveness, inst, .{ data.pl_op.operand, extra.deinit_fn, .none });
+            },
+
+            .prefetch => {
+                s = try verifyInstOperands(move s, liveness, inst, .{ data.prefetch.ptr, .none, .none });
+            },
+
+            .reduce, .reduce_optimized => {
+                s = try verifyInstOperands(move s, liveness, inst, .{ data.reduce.operand, .none, .none });
+            },
+
+            .union_init => {
+                const extra = air.extraData(Air.UnionInit, data.ty_pl.payload).data;
+                s = try verifyInstOperands(move s, liveness, inst, .{ extra.init, .none, .none });
+            },
+
+            .struct_field_ptr, .struct_field_val, .agg_field_val => {
+                const extra = air.extraData(Air.StructField, data.ty_pl.payload).data;
+                s = try verifyInstOperands(move s, liveness, inst, .{ extra.struct_operand, .none, .none });
+            },
+
+            .field_parent_ptr => {
+                const extra = air.extraData(Air.FieldParentPtr, data.ty_pl.payload).data;
+                s = try verifyInstOperands(move s, liveness, inst, .{ extra.field_ptr, .none, .none });
+            },
+
+            .atomic_load => {
+                s = try verifyInstOperands(move s, liveness, inst, .{ data.atomic_load.ptr, .none, .none });
+            },
+
+            .add,
+            .add_safe,
+            .add_optimized,
+            .add_wrap,
+            .add_sat,
+            .sub,
+            .sub_safe,
+            .sub_optimized,
+            .sub_wrap,
+            .sub_sat,
+            .mul,
+            .mul_safe,
+            .mul_optimized,
+            .mul_wrap,
+            .mul_sat,
+            .div_float,
+            .div_float_optimized,
+            .div_trunc,
+            .div_trunc_optimized,
+            .div_floor,
+            .div_floor_optimized,
+            .div_ceil,
+            .div_ceil_optimized,
+            .div_exact,
+            .div_exact_optimized,
+            .rem,
+            .rem_optimized,
+            .mod,
+            .mod_optimized,
+            .bit_and,
+            .bit_or,
+            .xor,
+            .cmp_lt,
+            .cmp_lt_optimized,
+            .cmp_lte,
+            .cmp_lte_optimized,
+            .cmp_eq,
+            .cmp_eq_optimized,
+            .cmp_gte,
+            .cmp_gte_optimized,
+            .cmp_gt,
+            .cmp_gt_optimized,
+            .cmp_neq,
+            .cmp_neq_optimized,
+            .store,
+            .store_safe,
+            .store_to_inferred_ptr,
+            .array_elem_val,
+            .slice_elem_val,
+            .ptr_elem_val,
+            .shl,
+            .shl_exact,
+            .shl_sat,
+            .shr,
+            .shr_exact,
+            .atomic_store_unordered,
+            .atomic_store_monotonic,
+            .atomic_store_release,
+            .atomic_store_seq_cst,
+            .set_union_tag,
+            .min,
+            .max,
+            .memset,
+            .memset_safe,
+            .memcpy,
+            .memmove,
+            .legalize_vec_elem_val,
+            => {
+                s = try verifyInstOperands(move s, liveness, inst, .{ data.bin_op.lhs, data.bin_op.rhs, .none });
+            },
+
+            .add_with_overflow,
+            .sub_with_overflow,
+            .mul_with_overflow,
+            .shl_with_overflow,
+            .ptr_add,
+            .ptr_sub,
+            .ptr_elem_ptr,
+            .slice_elem_ptr,
+            .slice,
+            => {
+                const extra = air.extraData(Air.Bin, data.ty_pl.payload).data;
+                s = try verifyInstOperands(move s, liveness, inst, .{ extra.lhs, extra.rhs, .none });
+            },
+
+            .shuffle_one => {
+                const vec_len: usize = ip.indexToKey(ip.unwrapGigQual(data.ty_pl.ty.toIntern())).vector_type.len;
+                const op: Air.Inst.Ref = @fromBackingInt(air.extraWords()[data.ty_pl.payload + vec_len]);
+                s = try verifyInstOperands(move s, liveness, inst, .{ op, .none, .none });
+            },
+
+            .shuffle_two => {
+                const vec_len: usize = ip.indexToKey(ip.unwrapGigQual(data.ty_pl.ty.toIntern())).vector_type.len;
+                const w = air.extraWords();
+                const op_a: Air.Inst.Ref = @fromBackingInt(w[data.ty_pl.payload + vec_len]);
+                const op_b: Air.Inst.Ref = @fromBackingInt(w[data.ty_pl.payload + vec_len + 1]);
+                s = try verifyInstOperands(move s, liveness, inst, .{ op_a, op_b, .none });
+            },
+
+            .cmp_vector, .cmp_vector_optimized => {
+                const extra = air.extraData(Air.VectorCmp, data.ty_pl.payload).data;
+                s = try verifyInstOperands(move s, liveness, inst, .{ extra.lhs, extra.rhs, .none });
+            },
+
+            .atomic_rmw => {
+                const extra = air.extraData(Air.AtomicRmw, data.pl_op.payload).data;
+                s = try verifyInstOperands(move s, liveness, inst, .{ data.pl_op.operand, extra.operand, .none });
+            },
+
+            .select, .legalize_vec_store_elem => {
+                const extra = air.extraData(Air.Bin, data.pl_op.payload).data;
+                s = try verifyInstOperands(move s, liveness, inst, .{ data.pl_op.operand, extra.lhs, extra.rhs });
+            },
+
+            .mul_add => {
+                const extra = air.extraData(Air.MulAdd, data.pl_op.payload).data;
+                s = try verifyInstOperands(move s, liveness, inst, .{ extra.mulend1, extra.mulend2, extra.addend });
+            },
+
+            .cmpxchg_strong, .cmpxchg_weak => {
+                const extra = air.extraData(Air.Cmpxchg, data.ty_pl.payload).data;
+                s = try verifyInstOperands(move s, liveness, inst, .{ extra.ptr, extra.expected_value, extra.new_value });
+            },
+
+            .aggregate_init => {
+                const extra = air.extraData(Air.AggregateInit, data.ty_pl.payload);
+                const elems = air.refSlice(extra.end, extra.data.elems_len);
+                s = try verifyBigTombOperands(move s, liveness, inst, elems);
+            },
+
+            .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+                const c = air.unwrapCall(inst);
+                var bt = liveness.iterateBigTomb(inst);
+                bt, const callee_dies = bt.feed();
+                s = try verifyOperand(move s, c.callee, callee_dies);
+                for (c.args) |arg| {
+                    bt, const arg_dies = bt.feed();
+                    s = try verifyOperand(move s, arg, arg_dies);
+                }
+                s = try verifyInstBirth(move s, liveness, inst);
+            },
+
+            .assembly => {
+                const extra = air.extraData(Air.Asm, data.ty_pl.payload);
+                const outputs = air.refSlice(extra.end, extra.data.flags.outputs_len);
+                const inputs = air.refSlice(extra.end + outputs.len, extra.data.inputs_len);
+                var bt = liveness.iterateBigTomb(inst);
+                for (outputs) |output| {
+                    if (output != .none) {
+                        bt, const out_dies = bt.feed();
+                        s = try verifyOperand(move s, output, out_dies);
+                    }
+                }
+                for (inputs) |input| {
+                    bt, const in_dies = bt.feed();
+                    s = try verifyOperand(move s, input, in_dies);
+                }
+                s = try verifyInstBirth(move s, liveness, inst);
+            },
+
+            .gig_spawn => {
+                const extra = air.extraData(Air.GigSpawn, data.ty_pl.payload);
+                const args = air.refSlice(extra.end, extra.data.args_len);
+                var bt = liveness.iterateBigTomb(inst);
+                bt, const callee_dies = bt.feed();
+                s = try verifyOperand(move s, extra.data.callee, callee_dies);
+                if (extra.data.handle != .none) {
+                    bt, const handle_dies = bt.feed();
+                    s = try verifyOperand(move s, extra.data.handle, handle_dies);
+                }
+                for (args) |arg| {
+                    bt, const arg_dies = bt.feed();
+                    s = try verifyOperand(move s, arg, arg_dies);
+                }
+                s = try verifyInstBirth(move s, liveness, inst);
+            },
+
+            .@"try", .try_cold => {
+                const extra = air.extraData(Air.Try, data.pl_op.payload);
+                const else_body = air.bodySlice(extra.end, extra.data.body_len);
+                const cb_liveness = liveness.getCondBr(inst);
+
+                s = try verifyOperand(move s, data.pl_op.operand, liveness.operandDies(inst, 0));
+                s, const saved_span = try snapshotLive(move s);
+
+                for (cb_liveness.else_deaths) |death| {
+                    s = try verifyDeath(move s, death);
+                }
+                s = try verifyBody(move s, air, ip, liveness, else_body);
+
+                s = try restoreLive(move s, saved_span);
+                for (cb_liveness.then_deaths) |death| {
+                    s = try verifyDeath(move s, death);
+                }
+                s = try verifyInstBirth(move s, liveness, inst);
+            },
+
+            .try_ptr, .try_ptr_cold => {
+                const extra = air.extraData(Air.TryPtr, data.ty_pl.payload);
+                const else_body = air.bodySlice(extra.end, extra.data.body_len);
+                const cb_liveness = liveness.getCondBr(inst);
+
+                s = try verifyOperand(move s, extra.data.ptr, liveness.operandDies(inst, 0));
+                s, const saved_span = try snapshotLive(move s);
+
+                for (cb_liveness.else_deaths) |death| {
+                    s = try verifyDeath(move s, death);
+                }
+                s = try verifyBody(move s, air, ip, liveness, else_body);
+
+                s = try restoreLive(move s, saved_span);
+                for (cb_liveness.then_deaths) |death| {
+                    s = try verifyDeath(move s, death);
+                }
+                s = try verifyInstBirth(move s, liveness, inst);
+            },
+
+            .br => {
+                const br = data.br;
+                s = try verifyOperand(move s, br.operand, liveness.operandDies(inst, 0));
+                if (s.blocks.get(br.block_inst)) |existing_span| {
+                    try checkMatchingLiveness(&s, existing_span);
+                } else {
+                    s, const snap = try snapshotLive(move s);
+                    var blocks = move s.blocks;
+                    blocks = try blocks.putNoClobber(br.block_inst, snap);
+                    s = .{
+                        .gpa = s.gpa,
+                        .live = move s.live,
+                        .blocks = move blocks,
+                        .loops = move s.loops,
+                        .saved_insts = move s.saved_insts,
+                    };
+                }
+                s = try verifyInstBirth(move s, liveness, inst);
+            },
+
+            .repeat => {
+                const rep = data.repeat;
+                const expected_span = s.loops.get(rep.loop_inst) orelse return error.LivenessInvalid;
+                try checkMatchingLiveness(&s, expected_span);
+                s = try verifyInstBirth(move s, liveness, inst);
+            },
+
+            .switch_dispatch => {
+                const br = data.br;
+                s = try verifyOperand(move s, br.operand, liveness.operandDies(inst, 0));
+                const expected_span = s.loops.get(br.block_inst) orelse return error.LivenessInvalid;
+                try checkMatchingLiveness(&s, expected_span);
+                s = try verifyInstBirth(move s, liveness, inst);
+            },
+
+            .block, .dbg_inline_block => {
+                const block_ty = data.ty_pl.ty;
+                const block_body = switch (tag) {
+                    .block => air.unwrapBlock(inst).body,
+                    .dbg_inline_block => blk: {
+                        const extra = air.extraData(Air.DbgInlineBlock, data.ty_pl.payload);
+                        break :blk air.bodySlice(extra.end, extra.data.body_len);
+                    },
+                    else => unreachable,
+                };
+                const block_liveness = liveness.getBlock(inst);
+
+                if (s.blocks.contains(inst)) return error.LivenessInvalid;
+                s, const orig_span = try snapshotLive(move s);
+
+                s = try verifyBody(move s, air, ip, liveness, block_body);
+                s = try restoreLive(move s, orig_span);
+
+                for (block_liveness.deaths) |death| {
+                    s = try verifyDeath(move s, death);
+                }
+
+                if (block_ty.isNoReturn(ip)) {
+                    if (s.blocks.contains(inst)) return error.LivenessInvalid;
+                } else {
+                    var blocks = move s.blocks;
+                    blocks, const maybe_br_span = blocks.remove(inst);
+                    s = .{
+                        .gpa = s.gpa,
+                        .live = move s.live,
+                        .blocks = move blocks,
+                        .loops = move s.loops,
+                        .saved_insts = move s.saved_insts,
+                    };
+                    const br_span = maybe_br_span orelse return error.LivenessInvalid;
+                    try checkMatchingLiveness(&s, br_span);
+                }
+
+                s = try verifyInstOperands(move s, liveness, inst, .{ .none, .none, .none });
+            },
+
+            .loop => {
+                const block = air.unwrapBlock(inst);
+                if (s.loops.contains(inst)) return error.LivenessInvalid;
+                s, const loop_span = try snapshotLive(move s);
+                {
+                    var loops = move s.loops;
+                    loops = try loops.putNoClobber(inst, loop_span);
+                    s = .{
+                        .gpa = s.gpa,
+                        .live = move s.live,
+                        .blocks = move s.blocks,
+                        .loops = move loops,
+                        .saved_insts = move s.saved_insts,
+                    };
+                }
+
+                s = try verifyBody(move s, air, ip, liveness, block.body);
+
+                {
+                    var loops = move s.loops;
+                    loops, _ = loops.remove(inst);
+                    s = .{
+                        .gpa = s.gpa,
+                        .live = move s.live,
+                        .blocks = move s.blocks,
+                        .loops = move loops,
+                        .saved_insts = move s.saved_insts,
+                    };
+                }
+                s = try verifyInstOperands(move s, liveness, inst, .{ .none, .none, .none });
+            },
+
+            .cond_br => {
+                const cb = air.unwrapCondBr(inst);
+                const cb_liveness = liveness.getCondBr(inst);
+
+                s = try verifyOperand(move s, cb.condition, liveness.operandDies(inst, 0));
+                s, const saved_span = try snapshotLive(move s);
+
+                for (cb_liveness.then_deaths) |death| {
+                    s = try verifyDeath(move s, death);
+                }
+                s = try verifyBody(move s, air, ip, liveness, cb.then_body);
+
+                s = try restoreLive(move s, saved_span);
+                for (cb_liveness.else_deaths) |death| {
+                    s = try verifyDeath(move s, death);
+                }
+                s = try verifyBody(move s, air, ip, liveness, cb.else_body);
+
+                s = try verifyInstBirth(move s, liveness, inst);
+            },
+
+            .switch_br, .loop_switch_br => {
+                const sb = air.unwrapSwitchBr(inst);
+                const sb_liveness = try liveness.getSwitchBr(s.gpa, inst, sb.cases_len + 1);
+                defer sb_liveness.deinit();
+
+                s = try verifyOperand(move s, sb.operand, liveness.operandDies(inst, 0));
+                s, const entry_span = try snapshotLive(move s);
+
+                if (tag == .loop_switch_br) {
+                    if (s.loops.contains(inst)) return error.LivenessInvalid;
+                    var loops = move s.loops;
+                    loops = try loops.putNoClobber(inst, entry_span);
+                    s = .{
+                        .gpa = s.gpa,
+                        .live = move s.live,
+                        .blocks = move s.blocks,
+                        .loops = move loops,
+                        .saved_insts = move s.saved_insts,
+                    };
+                }
+
+                var it = sb.iterateCases(air);
+                while (true) {
+                    it, const maybe_case = it.next();
+                    const c = maybe_case orelse break;
+                    s = try restoreLive(move s, entry_span);
+                    for (sb_liveness.deaths(liveness, c.idx)) |death| {
+                        s = try verifyDeath(move s, death);
+                    }
+                    s = try verifyBody(move s, air, ip, liveness, c.body);
+                }
+
+                const else_body = it.elseBody();
+                if (else_body.len > 0) {
+                    s = try restoreLive(move s, entry_span);
+                    for (sb_liveness.deaths(liveness, sb.cases_len)) |death| {
+                        s = try verifyDeath(move s, death);
+                    }
+                    s = try verifyBody(move s, air, ip, liveness, else_body);
+                }
+
+                if (tag == .loop_switch_br) {
+                    var loops = move s.loops;
+                    loops, _ = loops.remove(inst);
+                    s = .{
+                        .gpa = s.gpa,
+                        .live = move s.live,
+                        .blocks = move s.blocks,
+                        .loops = move loops,
+                        .saved_insts = move s.saved_insts,
+                    };
+                }
+
+                s = try verifyInstBirth(move s, liveness, inst);
+            },
+        }
+    }
+    return s;
+}
+
+// ---- Unit tests -------------------------------------------------------------------------------------
+
+fn idxOf(i: u32) Air.Inst.Index {
+    return @fromBackingInt(i);
+}
+
+fn makeAir(gpa: Allocator, tags_in: []Air.Inst.Tag, datas_in: []Air.Inst.Data, extra_in: []u32) Allocator.Error!unique Air {
+    const tags = try gpa.dupe(Air.Inst.Tag, tags_in);
+    const datas = gpa.dupe(Air.Inst.Data, datas_in) catch |err| {
+        gpa.free(Air.Inst.Tag, move tags);
+        return err;
+    };
+    const ex = gpa.dupe(u32, extra_in) catch |err| {
+        gpa.free(Air.Inst.Tag, move tags);
+        gpa.free(Air.Inst.Data, move datas);
+        return err;
+    };
+    return .{
+        .alloc = gpa,
+        .inst_tags = move tags,
+        .inst_datas = move datas,
+        .extra = move ex,
+    };
+}
+
+test "Liveness.Verify: accepts valid diamond cond_br, loop, and switch_br liveness" {
+    const gpa = std.testing.allocator;
+    const ip = try InternPool.init(gpa);
+
+    // %0 = arg(bool, 0)
+    // %1 = arg(u32, 1)
+    // %2 = arg(u32, 2)
+    // %3 = block(u32, {
+    //   %4 = loop(noreturn, {
+    //     %5 = cond_br(%0, {
+    //       %6 = switch_br(%1, [@zero] => {
+    //         %7 = br(%3, %2)
+    //       }, else => {
+    //         %8 = add(%1, %2)
+    //         %9 = br(%3, %8)
+    //       })
+    //     }, {
+    //       %10 = repeat(%4)
+    //     })
+    //   })
+    // })
+    // %11 = ret(%3)
+    const tags = [_]Air.Inst.Tag{
+        .arg,       .arg, .arg, .block, .loop,   .cond_br,
+        .switch_br, .br,  .add, .br,    .repeat, .ret,
+    };
+    const datas = [_]Air.Inst.Data{
+        .{ .arg = .{ .ty = Type.bool, .gir_param_index = 0 } },
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 1 } },
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 2 } },
+        .{ .ty_pl = .{ .ty = Type.u32, .payload = 7 } },
+        .{ .ty_pl = .{ .ty = Type.noreturn, .payload = 9 } },
+        .{ .pl_op = .{ .operand = idxOf(0).toRef(), .payload = 11 } },
+        .{ .pl_op = .{ .operand = idxOf(1).toRef(), .payload = 16 } },
+        .{ .br = .{ .block_inst = idxOf(3), .operand = idxOf(2).toRef() } },
+        .{ .bin_op = .{ .lhs = idxOf(1).toRef(), .rhs = idxOf(2).toRef() } },
+        .{ .br = .{ .block_inst = idxOf(3), .operand = idxOf(8).toRef() } },
+        .{ .repeat = .{ .loop_inst = idxOf(4) } },
+        .{ .un_op = idxOf(3).toRef() },
+    };
+    const extra = [_]u32{
+        1, // [0] main_block
+        5, 0, 1, 2, 3, 11, // [1..7] main body
+        1, 4, // [7..9] %3 block body: [%4]
+        1, 5, // [9..11] %4 loop body: [%5]
+        1, 1,                              0, 6, 10, // [11..16] %5 CondBr: then=[%6], else=[%10]
+        // [16..26] %6 SwitchBr: cases_len=1, else_len=2, hints=0, Case0(1,0,1,@zero,%7), else=[%8, %9]
+        1, 2,                              0, 1, 0,
+        1, @backingInt(Air.Inst.Ref.zero), 7, 8, 9,
+    };
+
+    const air = try makeAir(gpa, &tags, &datas, &extra);
+    defer air.deinit();
+
+    const liveness = try Liveness.analyze(gpa, &air, &ip);
+    defer liveness.deinit();
+
+    try verify(gpa, &air, &ip, &liveness);
+}
+
+test "Liveness.Verify: rejects use-after-tomb and missing-tomb corruptions" {
+    const gpa = std.testing.allocator;
+    const ip = try InternPool.init(gpa);
+
+    // %0 = arg(u32, 0)
+    // %1 = add(%0, %0)  -- %0 used twice: operand 0 must NOT kill %0, operand 1 MUST kill %0
+    // %2 = ret(%1)
+    const tags = [_]Air.Inst.Tag{ .arg, .add, .ret };
+    const datas = [_]Air.Inst.Data{
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 0 } },
+        .{ .bin_op = .{ .lhs = idxOf(0).toRef(), .rhs = idxOf(0).toRef() } },
+        .{ .un_op = idxOf(1).toRef() },
+    };
+    const extra = [_]u32{ 1, 3, 0, 1, 2 };
+
+    const air = try makeAir(gpa, &tags, &datas, &extra);
+    defer air.deinit();
+
+    // Valid liveness passes:
+    const good = try Liveness.analyze(gpa, &air, &ip);
+    try verify(gpa, &air, &ip, &good);
+    good.deinit();
+
+    // Case 1: Premature tomb on operand 0 of %1 (so operand 1 uses %0 after its tomb!)
+    {
+        var tb = try gpa.alloc(usize, 1, 0);
+        // inst %0: 0b0000; inst %1: 0b0001 (kills op 0 instead of op 1); inst %2: 0b1001
+        const bad_word: usize = (0x0 << 0) | (0x1 << 4) | (0x9 << 8);
+        tb = tb.set(0, bad_word);
+        const ex = try gpa.alloc(u32, 0, 0);
+        const bad_liv: unique Liveness = .{
+            .alloc = gpa,
+            .tomb_bits = move tb,
+            .special = AutoHashMap(Air.Inst.Index, u32).init(gpa),
+            .extra = move ex,
+        };
+        defer bad_liv.deinit();
+        try std.testing.expectError(error.LivenessInvalid, verify(gpa, &air, &ip, &bad_liv));
+    }
+
+    // Case 2: Missing tomb on %0 (so %0 is still alive at `ret`!)
+    {
+        var tb = try gpa.alloc(usize, 1, 0);
+        // inst %0: 0b0000; inst %1: 0b0000 (%0 never dies!); inst %2: 0b1001
+        const bad_word: usize = (0x0 << 0) | (0x0 << 4) | (0x9 << 8);
+        tb = tb.set(0, bad_word);
+        const ex = try gpa.alloc(u32, 0, 0);
+        const bad_liv: unique Liveness = .{
+            .alloc = gpa,
+            .tomb_bits = move tb,
+            .special = AutoHashMap(Air.Inst.Index, u32).init(gpa),
+            .extra = move ex,
+        };
+        defer bad_liv.deinit();
+        try std.testing.expectError(error.LivenessInvalid, verify(gpa, &air, &ip, &bad_liv));
+    }
+}

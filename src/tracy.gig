@@ -1,0 +1,212 @@
+//! Pure-Gig Tracy profiler instrumentation stubs (`src/tracy.gig`).
+//!
+//! Port of `src/tracy.zig` providing zero-cost, 100% safe no-op tracing,
+//! frame markers, plot helpers, and memory-tracking hooks when
+//! `build_options.enable_tracy == false` (with zero global `var`).
+
+const std = @import("std");
+const builtin = @import("builtin");
+const build_options = @import("build_options.gig");
+
+pub const enable: bool = if (builtin.is_test) false else build_options.enable_tracy;
+pub const enable_allocation: bool = enable and build_options.enable_tracy_allocation;
+pub const enable_callstack: bool = enable and build_options.enable_tracy_callstack;
+pub const callstack_depth: u32 = if (enable_callstack) build_options.tracy_callstack_depth else 0;
+
+comptime {
+    if (enable) {
+        @compileError("Tracy C++ client FFI requires native C++ Tracy integration; set enable_tracy = false in pure Gig");
+    }
+}
+
+pub const Ctx = struct {
+    pub inline fn end(self: Ctx) void {
+        _ = self;
+    }
+
+    pub inline fn addText(self: Ctx, text: []u8) void {
+        _ = self;
+        _ = text;
+    }
+
+    pub inline fn addTextFmt(self: Ctx, comptime fmt: []u8, args: anytype) void {
+        _ = self;
+        _ = fmt;
+        _ = args;
+    }
+
+    pub inline fn setName(self: Ctx, name: []u8) void {
+        _ = self;
+        _ = name;
+    }
+
+    pub inline fn setColor(self: Ctx, color: u32) void {
+        _ = self;
+        _ = color;
+    }
+
+    pub inline fn setValue(self: Ctx, value: u64) void {
+        _ = self;
+        _ = value;
+    }
+};
+
+pub inline fn trace(comptime src: std.lang.SourceLocation) Ctx {
+    _ = src;
+    return .{};
+}
+
+pub inline fn traceNamed(comptime src: std.lang.SourceLocation, comptime name: [:0]u8) Ctx {
+    _ = src;
+    _ = name;
+    return .{};
+}
+
+pub inline fn frameMark() void {}
+
+pub inline fn frameMarkNamed(comptime name: [:0]u8) void {
+    _ = name;
+}
+
+pub const Frame = struct {
+    pub inline fn end(frame: Frame) void {
+        _ = frame;
+    }
+};
+
+pub inline fn namedFrame(name: []u8) Frame {
+    _ = name;
+    return .{};
+}
+
+pub inline fn alloc(ptr: anytype, len: usize) void {
+    _ = ptr;
+    _ = len;
+}
+
+pub inline fn free(ptr: anytype) void {
+    _ = ptr;
+}
+
+pub inline fn fiberEnter(fiber: [:0]u8) void {
+    _ = fiber;
+}
+
+pub inline fn fiberLeave() void {}
+
+pub const MessageSeverity = enum(i8) {
+    Trace,
+    Debug,
+    Info,
+    Warning,
+    Error,
+    Fatal,
+};
+
+pub const PlotConfig = struct {
+    format: Format,
+    mode: Mode,
+    fill: bool = true,
+    color: u24 = 0,
+
+    pub const Format = enum(i32) {
+        number = 0,
+        memory = 1,
+        percentage = 2,
+        watt = 3,
+    };
+
+    pub const Mode = enum(i32) {
+        line = 0,
+        step = 1,
+    };
+};
+
+pub inline fn plotConfig(comptime name: [:0]u8, config: PlotConfig) void {
+    _ = name;
+    _ = config;
+}
+
+pub inline fn plotInt(comptime name: [:0]u8, val: i64) void {
+    _ = name;
+    _ = val;
+}
+
+pub inline fn message(comptime msg: [:0]u8) void {
+    messageColor(msg, 0);
+}
+
+pub inline fn messageColor(comptime msg: [:0]u8, color: u24) void {
+    _ = msg;
+    _ = color;
+}
+
+pub inline fn messageCopy(msg: []u8) void {
+    messageColorCopy(msg, 0);
+}
+
+pub inline fn messageColorCopy(msg: []u8, color: u24) void {
+    _ = msg;
+    _ = color;
+}
+
+/// Pass-through allocator wrapper when Tracy allocation profiling is disabled.
+pub const Allocator = struct {
+    parent_allocator: std.mem.Allocator,
+
+    pub fn init(parent_allocator: std.mem.Allocator) Allocator {
+        return .{ .parent_allocator = parent_allocator };
+    }
+
+    pub fn interface(self: &Allocator) std.mem.Allocator {
+        return self.parent_allocator;
+    }
+};
+
+test "tracy no-op zones, frames, plots, messages, and alloc/free stubs" {
+    try std.testing.expect(!enable);
+    try std.testing.expect(!enable_allocation);
+    try std.testing.expect(!enable_callstack);
+    try std.testing.expectEqual(@as(u32, 0), callstack_depth);
+
+    const z1 = trace(@src());
+    z1.addText("sema pass");
+    z1.addTextFmt("items={d}", .{@as(u32, 42)});
+    z1.setName("analyze");
+    z1.setColor(0x00ff88);
+    z1.setValue(128);
+    z1.end();
+
+    const z2 = traceNamed(@src(), "codegen");
+    defer z2.end();
+
+    frameMark();
+    frameMarkNamed("incremental-update");
+    const f = namedFrame("link-flush");
+    f.end();
+
+    const sample: []u8 = "tracked-bytes";
+    alloc(sample, sample.len);
+    free(sample);
+
+    fiberEnter("worker-0");
+    fiberLeave();
+
+    plotConfig("ir_bytes", .{
+        .format = .memory,
+        .mode = .line,
+        .fill = true,
+        .color = 0x336699,
+    });
+    plotInt("ir_bytes", 4096);
+
+    message("compile started");
+    messageColor("phase done", 0x00aa00);
+    messageCopy("dynamic log");
+    messageColorCopy("dynamic color log", 0xffaa00);
+
+    const wrapped = Allocator.init(std.testing.allocator);
+    const gpa = wrapped.interface();
+    const buf = try gpa.alloc(u8, 16, 0);
+    gpa.free(u8, move buf);
+}

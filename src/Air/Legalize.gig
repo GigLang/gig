@@ -1,0 +1,2469 @@
+//! Target-driven AIR instruction legalization pass (`src/Air/Legalize.gig`).
+//!
+//! Pure-Gig port of `src/Air/Legalize.zig` (`0` `unsafe` blocks).
+//! Consumes `unique Air` and `&InternPool` (read-only) plus `Features` flags, rewriting
+//! target-unsupported AIR instructions (vector operations, saturating arithmetic, shift
+//! splats / oversize shifts, `div_ceil`, `splat`, `array_to_vector`, etc.) into legal
+//! scalar / control-flow AIR blocks and returning the transformed `unique Air`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const Allocator = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+
+const Air = @import("../Air.gig");
+const InternPool = @import("../InternPool.gig");
+const Type = @import("../Type.gig");
+
+pub const Feature = enum {
+    expand_int_from_float_float_from_int,
+    expand_int_cast_safe,
+    expand_add_safe,
+    expand_sub_safe,
+    expand_mul_safe,
+    expand_add_sat,
+    expand_sub_sat,
+    expand_mul_sat,
+    expand_shl_sat,
+    expand_div_ceil,
+    expand_oversize_shifts,
+    unsplat_shift_rhs,
+    splat_one_elem_to_bit_cast,
+    reduce_one_elem_to_bit_cast,
+    expand_packed_load,
+    expand_packed_store,
+    expand_packed_struct_field_val,
+    expand_packed_aggregate_init,
+    expand_ptr_elem_val,
+    expand_array_splat,
+    expand_array_to_vector,
+    expand_array_to_slice,
+
+    use_legalize_vec_elems,
+
+    scalarize_add,
+    scalarize_add_safe,
+    scalarize_add_optimized,
+    scalarize_add_wrap,
+    scalarize_add_sat,
+    scalarize_add_with_overflow,
+    scalarize_sub,
+    scalarize_sub_safe,
+    scalarize_sub_optimized,
+    scalarize_sub_wrap,
+    scalarize_sub_sat,
+    scalarize_sub_with_overflow,
+    scalarize_mul,
+    scalarize_mul_safe,
+    scalarize_mul_optimized,
+    scalarize_mul_wrap,
+    scalarize_mul_sat,
+    scalarize_mul_with_overflow,
+    scalarize_div_float,
+    scalarize_div_float_optimized,
+    scalarize_div_trunc,
+    scalarize_div_trunc_optimized,
+    scalarize_div_floor,
+    scalarize_div_floor_optimized,
+    scalarize_div_ceil,
+    scalarize_div_ceil_optimized,
+    scalarize_div_exact,
+    scalarize_div_exact_optimized,
+    scalarize_rem,
+    scalarize_rem_optimized,
+    scalarize_mod,
+    scalarize_mod_optimized,
+    scalarize_max,
+    scalarize_min,
+    scalarize_mul_add,
+
+    scalarize_bit_and,
+    scalarize_bit_or,
+    scalarize_xor,
+    scalarize_not,
+
+    scalarize_shl,
+    scalarize_shl_exact,
+    scalarize_shl_sat,
+    scalarize_shl_with_overflow,
+    scalarize_shr,
+    scalarize_shr_exact,
+
+    scalarize_clz,
+    scalarize_ctz,
+    scalarize_popcount,
+    scalarize_byte_swap,
+    scalarize_bit_reverse,
+
+    scalarize_sqrt,
+    scalarize_sin,
+    scalarize_cos,
+    scalarize_tan,
+    scalarize_exp,
+    scalarize_exp2,
+    scalarize_log,
+    scalarize_log2,
+    scalarize_log10,
+    scalarize_abs,
+    scalarize_floor,
+    scalarize_ceil,
+    scalarize_round,
+    scalarize_trunc_float,
+    scalarize_neg,
+    scalarize_neg_optimized,
+
+    scalarize_cmp_vector,
+    scalarize_cmp_vector_optimized,
+
+    scalarize_fptrunc,
+    scalarize_fpext,
+    scalarize_int_cast,
+    scalarize_int_cast_safe,
+    scalarize_trunc,
+    scalarize_int_from_bool,
+    scalarize_int_from_float,
+    scalarize_int_from_float_optimized,
+    scalarize_int_from_float_safe,
+    scalarize_int_from_float_optimized_safe,
+    scalarize_float_from_int,
+    scalarize_ptr_from_int,
+    scalarize_int_from_ptr,
+    scalarize_ptr_cast,
+    scalarize_addrspace_cast,
+
+    scalarize_bit_cast,
+    scalarize_select,
+    scalarize_shuffle_one,
+    scalarize_shuffle_two,
+    scalarize_splat,
+    scalarize_reduce,
+    scalarize_reduce_optimized,
+    scalarize_array_to_vector,
+};
+
+pub const Features = std.enums.EnumSet(Feature);
+
+pub fn scalarize(tag: Air.Inst.Tag) Feature {
+    return switch (tag) {
+        .add => .scalarize_add,
+        .add_safe => .scalarize_add_safe,
+        .add_optimized => .scalarize_add_optimized,
+        .add_wrap => .scalarize_add_wrap,
+        .add_sat => .scalarize_add_sat,
+        .add_with_overflow => .scalarize_add_with_overflow,
+        .sub => .scalarize_sub,
+        .sub_safe => .scalarize_sub_safe,
+        .sub_optimized => .scalarize_sub_optimized,
+        .sub_wrap => .scalarize_sub_wrap,
+        .sub_sat => .scalarize_sub_sat,
+        .sub_with_overflow => .scalarize_sub_with_overflow,
+        .mul => .scalarize_mul,
+        .mul_safe => .scalarize_mul_safe,
+        .mul_optimized => .scalarize_mul_optimized,
+        .mul_wrap => .scalarize_mul_wrap,
+        .mul_sat => .scalarize_mul_sat,
+        .mul_with_overflow => .scalarize_mul_with_overflow,
+        .div_float => .scalarize_div_float,
+        .div_float_optimized => .scalarize_div_float_optimized,
+        .div_trunc => .scalarize_div_trunc,
+        .div_trunc_optimized => .scalarize_div_trunc_optimized,
+        .div_floor => .scalarize_div_floor,
+        .div_floor_optimized => .scalarize_div_floor_optimized,
+        .div_ceil => .scalarize_div_ceil,
+        .div_ceil_optimized => .scalarize_div_ceil_optimized,
+        .div_exact => .scalarize_div_exact,
+        .div_exact_optimized => .scalarize_div_exact_optimized,
+        .rem => .scalarize_rem,
+        .rem_optimized => .scalarize_rem_optimized,
+        .mod => .scalarize_mod,
+        .mod_optimized => .scalarize_mod_optimized,
+        .max => .scalarize_max,
+        .min => .scalarize_min,
+        .mul_add => .scalarize_mul_add,
+        .bit_and => .scalarize_bit_and,
+        .bit_or => .scalarize_bit_or,
+        .xor => .scalarize_xor,
+        .not => .scalarize_not,
+        .shl => .scalarize_shl,
+        .shl_exact => .scalarize_shl_exact,
+        .shl_sat => .scalarize_shl_sat,
+        .shl_with_overflow => .scalarize_shl_with_overflow,
+        .shr => .scalarize_shr,
+        .shr_exact => .scalarize_shr_exact,
+        .clz => .scalarize_clz,
+        .ctz => .scalarize_ctz,
+        .popcount => .scalarize_popcount,
+        .byte_swap => .scalarize_byte_swap,
+        .bit_reverse => .scalarize_bit_reverse,
+        .sqrt => .scalarize_sqrt,
+        .sin => .scalarize_sin,
+        .cos => .scalarize_cos,
+        .tan => .scalarize_tan,
+        .exp => .scalarize_exp,
+        .exp2 => .scalarize_exp2,
+        .log => .scalarize_log,
+        .log2 => .scalarize_log2,
+        .log10 => .scalarize_log10,
+        .abs => .scalarize_abs,
+        .floor => .scalarize_floor,
+        .ceil => .scalarize_ceil,
+        .round => .scalarize_round,
+        .trunc_float => .scalarize_trunc_float,
+        .neg => .scalarize_neg,
+        .neg_optimized => .scalarize_neg_optimized,
+        .cmp_vector => .scalarize_cmp_vector,
+        .cmp_vector_optimized => .scalarize_cmp_vector_optimized,
+        .fptrunc => .scalarize_fptrunc,
+        .fpext => .scalarize_fpext,
+        .int_cast => .scalarize_int_cast,
+        .int_cast_safe => .scalarize_int_cast_safe,
+        .trunc => .scalarize_trunc,
+        .int_from_bool => .scalarize_int_from_bool,
+        .int_from_float => .scalarize_int_from_float,
+        .int_from_float_optimized => .scalarize_int_from_float_optimized,
+        .int_from_float_safe => .scalarize_int_from_float_safe,
+        .int_from_float_optimized_safe => .scalarize_int_from_float_optimized_safe,
+        .float_from_int => .scalarize_float_from_int,
+        .ptr_from_int => .scalarize_ptr_from_int,
+        .int_from_ptr => .scalarize_int_from_ptr,
+        .ptr_cast => .scalarize_ptr_cast,
+        .addrspace_cast => .scalarize_addrspace_cast,
+        .bit_cast => .scalarize_bit_cast,
+        .select => .scalarize_select,
+        .shuffle_one => .scalarize_shuffle_one,
+        .shuffle_two => .scalarize_shuffle_two,
+        .splat => .scalarize_splat,
+        .reduce => .scalarize_reduce,
+        .reduce_optimized => .scalarize_reduce_optimized,
+        .array_to_vector => .scalarize_array_to_vector,
+        else => unreachable,
+    };
+}
+
+const State = struct {
+    gpa: Allocator,
+    tags: unique ArrayList(Air.Inst.Tag),
+    datas: unique ArrayList(Air.Inst.Data),
+    extra: unique ArrayList(u32),
+    features: Features,
+};
+
+pub fn legalize(
+    gpa: Allocator,
+    air: unique Air,
+    ip: &InternPool,
+    features: Features,
+) Allocator.Error!unique Air {
+    if (features.count() == 0) return air;
+
+    var tags = ArrayList(Air.Inst.Tag).init(gpa);
+    var datas = ArrayList(Air.Inst.Data).init(gpa);
+    var extra = ArrayList(u32).init(gpa);
+
+    tags = try tags.appendSlice(air.instTags());
+    datas = try datas.appendSlice(air.instDatas());
+    extra = try extra.appendSlice(air.extraWords());
+
+    air.deinit();
+
+    var s: unique State = .{
+        .gpa = gpa,
+        .tags = move tags,
+        .datas = move datas,
+        .extra = move extra,
+        .features = features,
+    };
+
+    const main_block_idx = s.extra.items()[0];
+    const main_len = s.extra.items()[main_block_idx];
+    s = try legalizeExtraBody(move s, ip, main_block_idx + 1, main_len);
+
+    const out_tags_list = move s.tags;
+    const out_datas_list = move s.datas;
+    const out_extra_list = move s.extra;
+
+    const out_tags = try out_tags_list.toOwnedSlice();
+    const out_datas = out_datas_list.toOwnedSlice() catch |err| {
+        gpa.free(Air.Inst.Tag, move out_tags);
+        out_extra_list.deinit();
+        return err;
+    };
+    const out_extra = out_extra_list.toOwnedSlice() catch |err| {
+        gpa.free(Air.Inst.Tag, move out_tags);
+        gpa.free(Air.Inst.Data, move out_datas);
+        return err;
+    };
+
+    return .{
+        .alloc = gpa,
+        .inst_tags = move out_tags,
+        .inst_datas = move out_datas,
+        .extra = move out_extra,
+    };
+}
+
+// ---- Low-level state mutation & type helpers --------------------------------------------------------
+
+fn getTag(s: &State, inst: Air.Inst.Index) Air.Inst.Tag {
+    return s.tags.items()[@backingInt(inst)];
+}
+
+fn getData(s: &State, inst: Air.Inst.Index) Air.Inst.Data {
+    return s.datas.items()[@backingInt(inst)];
+}
+
+fn replaceInst(
+    s_in: unique State,
+    inst: Air.Inst.Index,
+    new_tag: Air.Inst.Tag,
+    new_data: Air.Inst.Data,
+) unique State {
+    const idx: usize = @backingInt(inst);
+    const tags = s_in.tags.set(idx, new_tag);
+    const datas = s_in.datas.set(idx, new_data);
+    return .{
+        .gpa = s_in.gpa,
+        .tags = move tags,
+        .datas = move datas,
+        .extra = move s_in.extra,
+        .features = s_in.features,
+    };
+}
+
+fn addInst(
+    s_in: unique State,
+    tag: Air.Inst.Tag,
+    data: Air.Inst.Data,
+) Allocator.Error!(unique State, Air.Inst.Index) {
+    const idx: Air.Inst.Index = @fromBackingInt(@intCast(s_in.tags.len));
+    const tags = try s_in.tags.append(tag);
+    const datas = try s_in.datas.append(data);
+    return .{
+        .{
+            .gpa = s_in.gpa,
+            .tags = move tags,
+            .datas = move datas,
+            .extra = move s_in.extra,
+            .features = s_in.features,
+        },
+        idx,
+    };
+}
+
+fn addInstToBody(
+    s_in: unique State,
+    body: unique ArrayList(Air.Inst.Index),
+    tag: Air.Inst.Tag,
+    data: Air.Inst.Data,
+) Allocator.Error!(unique State, unique ArrayList(Air.Inst.Index), Air.Inst.Index) {
+    var s = move s_in;
+    s, const idx = try addInst(move s, tag, data);
+    const body2 = try body.append(idx);
+    return .{ move s, move body2, idx };
+}
+
+fn addExtraWords(s_in: unique State, words: []u32) region(s_in) Allocator.Error!(unique State, u32) {
+    const idx: u32 = @intCast(s_in.extra.len);
+    const extra = try s_in.extra.appendSlice(words);
+    return .{
+        .{
+            .gpa = s_in.gpa,
+            .tags = move s_in.tags,
+            .datas = move s_in.datas,
+            .extra = move extra,
+            .features = s_in.features,
+        },
+        idx,
+    };
+}
+
+fn addBlockBody(s_in: unique State, insts: []Air.Inst.Index) region(s_in) Allocator.Error!(unique State, u32) {
+    var extra = move s_in.extra;
+    const idx: u32 = @intCast(extra.len);
+    extra = try extra.ensureUnusedCapacity(1 + insts.len);
+    extra = extra.appendAssumeCapacity(@intCast(insts.len));
+    for (insts) |inst| {
+        extra = extra.appendAssumeCapacity(@backingInt(inst));
+    }
+    return .{
+        .{
+            .gpa = s_in.gpa,
+            .tags = move s_in.tags,
+            .datas = move s_in.datas,
+            .extra = move extra,
+            .features = s_in.features,
+        },
+        idx,
+    };
+}
+
+fn addCondBrPayload(
+    s_in: unique State,
+    then_body: []Air.Inst.Index,
+    else_body: []Air.Inst.Index,
+    hints: Air.CondBr.BranchHints,
+) region(s_in) Allocator.Error!(unique State, u32) {
+    var extra = move s_in.extra;
+    const idx: u32 = @intCast(extra.len);
+    extra = try extra.ensureUnusedCapacity(3 + then_body.len + else_body.len);
+    extra = extra.appendAssumeCapacity(@intCast(then_body.len));
+    extra = extra.appendAssumeCapacity(@intCast(else_body.len));
+    extra = extra.appendAssumeCapacity(@as(u32, @bitCast(hints)));
+    for (then_body) |inst| extra = extra.appendAssumeCapacity(@backingInt(inst));
+    for (else_body) |inst| extra = extra.appendAssumeCapacity(@backingInt(inst));
+    return .{
+        .{
+            .gpa = s_in.gpa,
+            .tags = move s_in.tags,
+            .datas = move s_in.datas,
+            .extra = move extra,
+            .features = s_in.features,
+        },
+        idx,
+    };
+}
+
+fn addAggregateInitPayload(s_in: unique State, elems: []Air.Inst.Ref) region(s_in) Allocator.Error!(unique State, u32) {
+    var extra = move s_in.extra;
+    const idx: u32 = @intCast(extra.len);
+    extra = try extra.ensureUnusedCapacity(1 + elems.len);
+    extra = extra.appendAssumeCapacity(@intCast(elems.len));
+    for (elems) |elem| extra = extra.appendAssumeCapacity(@backingInt(elem));
+    return .{
+        .{
+            .gpa = s_in.gpa,
+            .tags = move s_in.tags,
+            .datas = move s_in.datas,
+            .extra = move extra,
+            .features = s_in.features,
+        },
+        idx,
+    };
+}
+
+fn typeOfRef(s: &State, ref: Air.Inst.Ref, ip: &InternPool) Type {
+    if (ref.toInterned()) |ip_idx| {
+        return Type.fromInterned(ip.typeOf(ip_idx));
+    }
+    return typeOfInst(s, ref.toIndex().?, ip);
+}
+
+fn typeOfInst(s: &State, inst: Air.Inst.Index, ip: &InternPool) Type {
+    const tag = getTag(s, inst);
+    const data = getData(s, inst);
+    return switch (tag) {
+        .add,
+        .add_safe,
+        .add_wrap,
+        .add_sat,
+        .add_optimized,
+        .sub,
+        .sub_safe,
+        .sub_wrap,
+        .sub_sat,
+        .sub_optimized,
+        .mul,
+        .mul_safe,
+        .mul_wrap,
+        .mul_sat,
+        .mul_optimized,
+        .div_float,
+        .div_float_optimized,
+        .div_trunc,
+        .div_trunc_optimized,
+        .div_floor,
+        .div_floor_optimized,
+        .div_ceil,
+        .div_ceil_optimized,
+        .div_exact,
+        .div_exact_optimized,
+        .rem,
+        .rem_optimized,
+        .mod,
+        .mod_optimized,
+        .bit_and,
+        .bit_or,
+        .xor,
+        .shl,
+        .shl_exact,
+        .shl_sat,
+        .shr,
+        .shr_exact,
+        .min,
+        .max,
+        => typeOfRef(s, data.bin_op.lhs, ip),
+
+        .cmp_lt,
+        .cmp_lt_optimized,
+        .cmp_lte,
+        .cmp_lte_optimized,
+        .cmp_eq,
+        .cmp_eq_optimized,
+        .cmp_gte,
+        .cmp_gte_optimized,
+        .cmp_gt,
+        .cmp_gt_optimized,
+        .cmp_neq,
+        .cmp_neq_optimized,
+        .is_null,
+        .is_non_null,
+        .is_null_ptr,
+        .is_non_null_ptr,
+        .is_err,
+        .is_non_err,
+        .is_err_ptr,
+        .is_non_err_ptr,
+        .cmp_lt_errors_len,
+        .cmp_lte_errors_len,
+        => Type.bool,
+
+        .alloc, .ret_ptr, .c_va_start => data.ty,
+        .arg => data.arg.ty,
+
+        .not,
+        .bit_cast,
+        .bit_cast_safe,
+        .ptr_cast,
+        .ptr_from_int,
+        .int_from_ptr,
+        .error_cast,
+        .error_from_int,
+        .int_from_error,
+        .union_from_enum,
+        .load,
+        .fpext,
+        .fptrunc,
+        .int_cast,
+        .int_cast_safe,
+        .trunc,
+        .optional_payload,
+        .optional_payload_ptr,
+        .optional_payload_ptr_set,
+        .errunion_payload_ptr_set,
+        .wrap_optional,
+        .unwrap_errunion_payload,
+        .unwrap_errunion_err,
+        .unwrap_errunion_payload_ptr,
+        .unwrap_errunion_err_ptr,
+        .wrap_errunion_payload,
+        .wrap_errunion_err,
+        .slice_ptr,
+        .ptr_slice_len_ptr,
+        .ptr_slice_ptr_ptr,
+        .struct_field_ptr_index_0,
+        .struct_field_ptr_index_1,
+        .struct_field_ptr_index_2,
+        .struct_field_ptr_index_3,
+        .array_to_slice,
+        .array_to_vector,
+        .splat,
+        .int_from_float,
+        .int_from_float_optimized,
+        .int_from_float_safe,
+        .int_from_float_optimized_safe,
+        .float_from_int,
+        .get_union_tag,
+        .clz,
+        .ctz,
+        .popcount,
+        .byte_swap,
+        .bit_reverse,
+        .abs,
+        .addrspace_cast,
+        .c_va_arg,
+        .c_va_copy,
+        .gig_move,
+        .gig_freeze,
+        .gig_join,
+        => data.ty_op.ty,
+
+        .error_set_has_value => Type.bool,
+
+        .block,
+        .loop,
+        .dbg_inline_block,
+        .struct_field_ptr,
+        .struct_field_val,
+        .agg_field_val,
+        .field_parent_ptr,
+        .slice,
+        .slice_elem_ptr,
+        .ptr_elem_ptr,
+        .ptr_add,
+        .ptr_sub,
+        .add_with_overflow,
+        .sub_with_overflow,
+        .mul_with_overflow,
+        .shl_with_overflow,
+        .aggregate_init,
+        .union_init,
+        .cmpxchg_weak,
+        .cmpxchg_strong,
+        .cmp_vector,
+        .cmp_vector_optimized,
+        .try_ptr,
+        .try_ptr_cold,
+        .shuffle_one,
+        .shuffle_two,
+        .assembly,
+        .gig_region_begin,
+        .gig_spawn,
+        => data.ty_pl.ty,
+
+        .sqrt,
+        .sin,
+        .cos,
+        .tan,
+        .exp,
+        .exp2,
+        .log,
+        .log2,
+        .log10,
+        .floor,
+        .ceil,
+        .round,
+        .trunc_float,
+        .neg,
+        .neg_optimized,
+        => typeOfRef(s, data.un_op, ip),
+
+        .int_from_bool, .slice_len => Type.usize,
+
+        .array_elem_val,
+        .slice_elem_val,
+        .ptr_elem_val,
+        .legalize_vec_elem_val,
+        => typeOfRef(s, data.bin_op.lhs, ip).elemType2(ip),
+
+        .atomic_load => typeOfRef(s, data.atomic_load.ptr, ip).childType(ip),
+        .atomic_rmw => typeOfRef(s, data.pl_op.operand, ip).childType(ip),
+        .reduce, .reduce_optimized => typeOfRef(s, data.reduce.operand, ip).childType(ip),
+        .mul_add => typeOfRef(s, @fromBackingInt(s.extra.items()[data.pl_op.payload + 2]), ip),
+        .select => blk: {
+            const lhs: Air.Inst.Ref = @fromBackingInt(s.extra.items()[data.pl_op.payload]);
+            break :blk typeOfRef(s, lhs, ip);
+        },
+        .@"try", .try_cold => blk: {
+            const eu_ty = typeOfRef(s, data.pl_op.operand, ip);
+            const eu = ip.indexToKey(ip.unwrapGigQual(eu_ty.toIntern())).error_union_type;
+            break :blk Type.fromInterned(eu.payload_type);
+        },
+        .call, .call_always_tail, .call_never_tail, .call_never_inline => blk: {
+            const callee_ty = typeOfRef(s, data.pl_op.operand, ip);
+            const base = ip.unwrapGigQual(callee_ty.toIntern());
+            const fn_idx = switch (ip.indexToKey(base)) {
+                .func_type => base,
+                .ptr_type => |p| ip.unwrapGigQual(p.child),
+                else => unreachable,
+            };
+            break :blk Type.fromInterned(ip.indexToKey(fn_idx).func_type.return_type);
+        },
+        .runtime_nav_ptr => data.ty_nav.ty,
+        .tag_name, .error_name => Type.slice_const_u8_sentinel_0,
+        .ret_addr, .frame_addr => Type.usize,
+
+        .trap,
+        .unreach,
+        .br,
+        .repeat,
+        .cond_br,
+        .switch_br,
+        .loop_switch_br,
+        .switch_dispatch,
+        .ret,
+        .ret_safe,
+        .ret_load,
+        => Type.noreturn,
+
+        else => Type.void,
+    };
+}
+
+fn typeTag(ty: Type, ip: &InternPool) std.meta.Tag(std.lang.Type) {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
+        .int_type => .int,
+        .ptr_type => .pointer,
+        .array_type => .array,
+        .vector_type => .vector,
+        .opt_type => .optional,
+        .anyframe_type => .anyframe,
+        .error_union_type => .error_union,
+        .struct_type, .tuple_type => .@"struct",
+        .union_type => .@"union",
+        .opaque_type => .@"opaque",
+        .enum_type => .@"enum",
+        .func_type => .@"fn",
+        .error_set_type, .inferred_error_set_type => .error_set,
+        .simple_type => |s| switch (s) {
+            .f16, .f32, .f64, .f80, .f128, .c_longdouble => .float,
+            .usize,
+            .isize,
+            .c_char,
+            .c_short,
+            .c_ushort,
+            .c_int,
+            .c_uint,
+            .c_long,
+            .c_ulong,
+            .c_longlong,
+            .c_ulonglong,
+            => .int,
+            .anyopaque => .@"opaque",
+            .bool => .bool,
+            .void => .void,
+            .type => .type,
+            .anyerror, .adhoc_inferred_error_set => .error_set,
+            .comptime_int => .comptime_int,
+            .comptime_float => .comptime_float,
+            .noreturn => .noreturn,
+            .null_type => .null,
+            .undefined_type => .undefined,
+            .enum_literal => .enum_literal,
+            .generic_poison => unreachable,
+        },
+        else => unreachable,
+    };
+}
+
+fn signednessAndBits(ty: Type, ip: &InternPool) ?struct { signed: bool, bits: u16 } {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .int_type => |it| .{ .signed = it.signedness == .signed, .bits = it.bits },
+        .simple_type => |st| switch (st) {
+            .usize => .{ .signed = false, .bits = @bitSizeOf(usize) },
+            .isize => .{ .signed = true, .bits = @bitSizeOf(usize) },
+            else => null,
+        },
+        else => null,
+    };
+}
+
+/// Synthesizes a `usize` index `idx` via static constants (`.zero_usize`, `.one_usize`) or
+/// `O(log idx)` `add_wrap` instructions inside `body`. Never mutates `InternPool`.
+fn emitUsizeIndex(
+    s_in: unique State,
+    body_in: unique ArrayList(Air.Inst.Index),
+    ip: &InternPool,
+    idx: u64,
+) region(s_in, body_in) Allocator.Error!(unique State, unique ArrayList(Air.Inst.Index), Air.Inst.Ref) {
+    if (idx == 0) return .{ move s_in, move body_in, .zero_usize };
+    if (idx == 1) return .{ move s_in, move body_in, .one_usize };
+    var s = move s_in;
+    var body = move body_in;
+    s, body, const half_ref = try emitUsizeIndex(move s, move body, ip, idx / 2);
+    s, body, const dbl_inst = try addInstToBody(move s, move body, .add_wrap, .{
+        .bin_op = .{ .lhs = half_ref, .rhs = half_ref },
+    });
+    if ((idx & 1) == 0) {
+        return .{ move s, move body, dbl_inst.toRef() };
+    }
+    s, body, const plus_one = try addInstToBody(move s, move body, .add_wrap, .{
+        .bin_op = .{ .lhs = dbl_inst.toRef(), .rhs = .one_usize },
+    });
+    return .{ move s, move body, plus_one.toRef() };
+}
+
+/// Synthesizes unsigned/signed constant `val` of integer type `int_ty` (`val >= 0`) from an
+/// existing runtime value `seed` of type `int_ty` using `xor`, `not`, `sub_wrap`, `add_wrap`.
+fn emitTypedUintConst(
+    s_in: unique State,
+    body_in: unique ArrayList(Air.Inst.Index),
+    ip: &InternPool,
+    int_ty: Type,
+    seed: Air.Inst.Ref,
+    val: u64,
+) region(s_in, body_in) Allocator.Error!(unique State, unique ArrayList(Air.Inst.Index), Air.Inst.Ref) {
+    _ = ip;
+    var s = move s_in;
+    var body = move body_in;
+    s, body, const zero_inst = try addInstToBody(move s, move body, .xor, .{
+        .bin_op = .{ .lhs = seed, .rhs = seed },
+    });
+    if (val == 0) return .{ move s, move body, zero_inst.toRef() };
+
+    s, body, const all_ones = try addInstToBody(move s, move body, .not, .{
+        .ty_op = .{ .ty = int_ty, .operand = zero_inst.toRef() },
+    });
+    s, body, const one_inst = try addInstToBody(move s, move body, .sub_wrap, .{
+        .bin_op = .{ .lhs = zero_inst.toRef(), .rhs = all_ones.toRef() },
+    });
+    return emitMultipliedOne(move s, move body, one_inst.toRef(), val);
+}
+
+fn emitMultipliedOne(
+    s_in: unique State,
+    body_in: unique ArrayList(Air.Inst.Index),
+    one_ref: Air.Inst.Ref,
+    val: u64,
+) Allocator.Error!(unique State, unique ArrayList(Air.Inst.Index), Air.Inst.Ref) {
+    assert(val >= 1);
+    if (val == 1) return .{ move s_in, move body_in, one_ref };
+    var s = move s_in;
+    var body = move body_in;
+    s, body, const half_ref = try emitMultipliedOne(move s, move body, one_ref, val / 2);
+    s, body, const dbl_inst = try addInstToBody(move s, move body, .add_wrap, .{
+        .bin_op = .{ .lhs = half_ref, .rhs = half_ref },
+    });
+    if ((val & 1) == 0) return .{ move s, move body, dbl_inst.toRef() };
+    s, body, const inc_inst = try addInstToBody(move s, move body, .add_wrap, .{
+        .bin_op = .{ .lhs = dbl_inst.toRef(), .rhs = one_ref },
+    });
+    return .{ move s, move body, inc_inst.toRef() };
+}
+
+fn elemExtractTag(s: &State) Air.Inst.Tag {
+    return if (s.features.contains(.use_legalize_vec_elems)) .legalize_vec_elem_val else .array_elem_val;
+}
+
+// ---- Recursive body traversal -----------------------------------------------------------------------
+
+fn legalizeExtraBody(
+    s_in: unique State,
+    ip: &InternPool,
+    body_start: u32,
+    body_len: u32,
+) Allocator.Error!unique State {
+    var s = move s_in;
+    var i: u32 = 0;
+    while (i < body_len) : (i += 1) {
+        const inst: Air.Inst.Index = @fromBackingInt(s.extra.items()[body_start + i]);
+        s = try legalizeInst(move s, ip, inst);
+    }
+    return s;
+}
+
+fn legalizeSwitchProngs(
+    s_in: unique State,
+    ip: &InternPool,
+    inst: Air.Inst.Index,
+) Allocator.Error!unique State {
+    const pl_op = getData(&s_in, inst).pl_op;
+    const cases_len = s_in.extra.items()[pl_op.payload];
+    const else_body_len = s_in.extra.items()[pl_op.payload + 1];
+    const hint_words: u32 = (cases_len + 1 + 9) / 10;
+    var cursor: u32 = pl_op.payload + 2 + hint_words;
+
+    var s = move s_in;
+    var case_i: u32 = 0;
+    while (case_i < cases_len) : (case_i += 1) {
+        const items_len = s.extra.items()[cursor];
+        const ranges_len = s.extra.items()[cursor + 1];
+        const body_len = s.extra.items()[cursor + 2];
+        const body_start = cursor + 3 + items_len + 2 * ranges_len;
+        s = try legalizeExtraBody(move s, ip, body_start, body_len);
+        cursor = body_start + body_len;
+    }
+    if (else_body_len > 0) {
+        s = try legalizeExtraBody(move s, ip, cursor, else_body_len);
+    }
+    return s;
+}
+
+fn legalizeInst(
+    s_in: unique State,
+    ip: &InternPool,
+    inst: Air.Inst.Index,
+) Allocator.Error!unique State {
+    var s = move s_in;
+    while (true) {
+        const tag = getTag(&s, inst);
+        const data = getData(&s, inst);
+
+        switch (tag) {
+            // Nested control-flow structures: recurse into sub-bodies!
+            .block, .loop => {
+                const payload = data.ty_pl.payload;
+                const body_len = s.extra.items()[payload];
+                return legalizeExtraBody(move s, ip, payload + 1, body_len);
+            },
+            .dbg_inline_block => {
+                const payload = data.ty_pl.payload;
+                const body_len = s.extra.items()[payload + 1];
+                return legalizeExtraBody(move s, ip, payload + 2, body_len);
+            },
+            .cond_br => {
+                const payload = data.pl_op.payload;
+                const then_len = s.extra.items()[payload];
+                const else_len = s.extra.items()[payload + 1];
+                s = try legalizeExtraBody(move s, ip, payload + 3, then_len);
+                return legalizeExtraBody(move s, ip, payload + 3 + then_len, else_len);
+            },
+            .@"try", .try_cold => {
+                const payload = data.pl_op.payload;
+                const body_len = s.extra.items()[payload];
+                return legalizeExtraBody(move s, ip, payload + 1, body_len);
+            },
+            .try_ptr, .try_ptr_cold => {
+                const payload = data.ty_pl.payload;
+                const body_len = s.extra.items()[payload + 1];
+                return legalizeExtraBody(move s, ip, payload + 2, body_len);
+            },
+            .switch_br, .loop_switch_br => {
+                return legalizeSwitchProngs(move s, ip, inst);
+            },
+
+            // Unary `un_op` vector scalarization:
+            .sqrt,
+            .sin,
+            .cos,
+            .tan,
+            .exp,
+            .exp2,
+            .log,
+            .log2,
+            .log10,
+            .floor,
+            .ceil,
+            .round,
+            .trunc_float,
+            .neg,
+            .neg_optimized,
+            .int_from_bool,
+            => {
+                const res_ty = typeOfInst(&s, inst, ip);
+                if (typeTag(res_ty, ip) == .vector and s.features.contains(scalarize(tag))) {
+                    s, const blk_data = try scalarizeUnOp(move s, ip, inst, tag, res_ty, data.un_op);
+                    s = replaceInst(move s, inst, .block, blk_data);
+                    continue;
+                }
+                return s;
+            },
+
+            // Unary `ty_op` vector scalarization & safe-cast rewrites:
+            .not,
+            .bit_cast,
+            .ptr_cast,
+            .ptr_from_int,
+            .int_from_ptr,
+            .fpext,
+            .fptrunc,
+            .int_cast,
+            .int_cast_safe,
+            .trunc,
+            .int_from_float,
+            .int_from_float_optimized,
+            .int_from_float_safe,
+            .int_from_float_optimized_safe,
+            .float_from_int,
+            .clz,
+            .ctz,
+            .popcount,
+            .byte_swap,
+            .bit_reverse,
+            .abs,
+            .addrspace_cast,
+            => {
+                const ty_op = data.ty_op;
+                if (typeTag(ty_op.ty, ip) == .vector and s.features.contains(scalarize(tag))) {
+                    const op_ty = typeOfRef(&s, ty_op.operand, ip);
+                    if (tag != .bit_cast or
+                        (typeTag(op_ty, ip) == .vector and
+                            ip.indexToKey(ip.unwrapGigQual(op_ty.toIntern())).vector_type.len ==
+                                ip.indexToKey(ip.unwrapGigQual(ty_op.ty.toIntern())).vector_type.len))
+                    {
+                        s, const blk_data = try scalarizeTyOp(move s, ip, inst, tag, ty_op.ty, ty_op.operand);
+                        s = replaceInst(move s, inst, .block, blk_data);
+                        continue;
+                    }
+                }
+                return s;
+            },
+
+            // Shifts (`unsplat_shift_rhs`, vector scalarization, `expand_shl_sat`, `expand_oversize_shifts`):
+            .shl,
+            .shl_exact,
+            .shl_sat,
+            .shr,
+            .shr_exact,
+            => {
+                var bin = data.bin_op;
+                if (s.features.contains(.unsplat_shift_rhs)) {
+                    if (unsplatOperand(&s, bin.rhs, ip)) |scalar_rhs| {
+                        bin = .{ .lhs = bin.lhs, .rhs = scalar_rhs };
+                        s = replaceInst(move s, inst, tag, .{ .bin_op = bin });
+                    }
+                }
+
+                const lhs_ty = typeOfRef(&s, bin.lhs, ip);
+                if (typeTag(lhs_ty, ip) == .vector) {
+                    const should_scalarize = s.features.contains(scalarize(tag)) or
+                        (tag == .shl_sat and s.features.contains(.expand_shl_sat)) or
+                        ((tag == .shl or tag == .shr) and s.features.contains(.expand_oversize_shifts));
+                    if (should_scalarize) {
+                        s, const blk_data = try scalarizeBinOp(move s, ip, inst, tag, lhs_ty, bin.lhs, bin.rhs);
+                        s = replaceInst(move s, inst, .block, blk_data);
+                        continue;
+                    }
+                    return s;
+                }
+
+                if (tag == .shl_sat and s.features.contains(.expand_shl_sat)) {
+                    if (signednessAndBits(lhs_ty, ip)) |info| {
+                        s, const blk_data = try expandScalarShlSat(move s, ip, inst, lhs_ty, info.signed, info.bits, bin.lhs, bin.rhs);
+                        return replaceInst(move s, inst, .block, blk_data);
+                    }
+                }
+
+                if ((tag == .shl or tag == .shr) and s.features.contains(.expand_oversize_shifts)) {
+                    if (signednessAndBits(lhs_ty, ip)) |info| {
+                        s, const blk_data = try expandScalarOversizeShift(move s, ip, inst, tag, lhs_ty, info.signed, info.bits, bin.lhs, bin.rhs);
+                        return replaceInst(move s, inst, .block, blk_data);
+                    }
+                }
+
+                return s;
+            },
+
+            .shl_with_overflow => {
+                if (s.features.contains(.unsplat_shift_rhs)) {
+                    const payload = data.ty_pl.payload;
+                    const rhs: Air.Inst.Ref = @fromBackingInt(s.extra.items()[payload + 1]);
+                    if (unsplatOperand(&s, rhs, ip)) |scalar_rhs| {
+                        var extra = move s.extra;
+                        extra = extra.set(payload + 1, @backingInt(scalar_rhs));
+                        s = .{
+                            .gpa = s.gpa,
+                            .tags = move s.tags,
+                            .datas = move s.datas,
+                            .extra = move extra,
+                            .features = s.features,
+                        };
+                    }
+                }
+                return s;
+            },
+
+            // Saturating arithmetic (`add_sat`, `sub_sat`, `mul_sat`):
+            .add_sat,
+            .sub_sat,
+            .mul_sat,
+            => {
+                const bin = data.bin_op;
+                const lhs_ty = typeOfRef(&s, bin.lhs, ip);
+                const want_expand = switch (tag) {
+                    .add_sat => s.features.contains(.expand_add_sat),
+                    .sub_sat => s.features.contains(.expand_sub_sat),
+                    .mul_sat => s.features.contains(.expand_mul_sat),
+                    else => false,
+                };
+                if (typeTag(lhs_ty, ip) == .vector) {
+                    if (s.features.contains(scalarize(tag)) or want_expand) {
+                        s, const blk_data = try scalarizeBinOp(move s, ip, inst, tag, lhs_ty, bin.lhs, bin.rhs);
+                        s = replaceInst(move s, inst, .block, blk_data);
+                        continue;
+                    }
+                    return s;
+                }
+                if (want_expand) {
+                    if (signednessAndBits(lhs_ty, ip)) |info| {
+                        s, const blk_data = try expandScalarSatBinOp(move s, inst, tag, lhs_ty, info.signed, bin.lhs, bin.rhs);
+                        return replaceInst(move s, inst, .block, blk_data);
+                    }
+                }
+                return s;
+            },
+
+            // Ceiling division (`div_ceil`, `div_ceil_optimized`):
+            .div_ceil,
+            .div_ceil_optimized,
+            => {
+                const bin = data.bin_op;
+                const lhs_ty = typeOfRef(&s, bin.lhs, ip);
+                if (typeTag(lhs_ty, ip) == .vector) {
+                    if (s.features.contains(scalarize(tag)) or s.features.contains(.expand_div_ceil)) {
+                        s, const blk_data = try scalarizeBinOp(move s, ip, inst, tag, lhs_ty, bin.lhs, bin.rhs);
+                        s = replaceInst(move s, inst, .block, blk_data);
+                        continue;
+                    }
+                    return s;
+                }
+                if (s.features.contains(.expand_div_ceil)) {
+                    s, const blk_data = try expandScalarDivCeil(move s, inst, tag, lhs_ty, ip, bin.lhs, bin.rhs);
+                    return replaceInst(move s, inst, .block, blk_data);
+                }
+                return s;
+            },
+
+            // Standard binary arithmetic/bitwise ops:
+            .add,
+            .add_safe,
+            .add_optimized,
+            .add_wrap,
+            .sub,
+            .sub_safe,
+            .sub_optimized,
+            .sub_wrap,
+            .mul,
+            .mul_safe,
+            .mul_optimized,
+            .mul_wrap,
+            .div_float,
+            .div_float_optimized,
+            .div_trunc,
+            .div_trunc_optimized,
+            .div_floor,
+            .div_floor_optimized,
+            .div_exact,
+            .div_exact_optimized,
+            .rem,
+            .rem_optimized,
+            .mod,
+            .mod_optimized,
+            .bit_and,
+            .bit_or,
+            .xor,
+            .min,
+            .max,
+            => {
+                const bin = data.bin_op;
+                const lhs_ty = typeOfRef(&s, bin.lhs, ip);
+                if (typeTag(lhs_ty, ip) == .vector and s.features.contains(scalarize(tag))) {
+                    s, const blk_data = try scalarizeBinOp(move s, ip, inst, tag, lhs_ty, bin.lhs, bin.rhs);
+                    s = replaceInst(move s, inst, .block, blk_data);
+                    continue;
+                }
+                return s;
+            },
+
+            .cmp_vector, .cmp_vector_optimized => {
+                if (s.features.contains(scalarize(tag))) {
+                    s, const blk_data = try scalarizeCmpVector(move s, ip, inst, tag == .cmp_vector_optimized);
+                    s = replaceInst(move s, inst, .block, blk_data);
+                    continue;
+                }
+                return s;
+            },
+
+            .select => {
+                const lhs: Air.Inst.Ref = @fromBackingInt(s.extra.items()[data.pl_op.payload]);
+                const vec_ty = typeOfRef(&s, lhs, ip);
+                if (typeTag(vec_ty, ip) == .vector and s.features.contains(.scalarize_select)) {
+                    s, const blk_data = try scalarizeSelect(move s, ip, inst, vec_ty);
+                    s = replaceInst(move s, inst, .block, blk_data);
+                    continue;
+                }
+                return s;
+            },
+
+            .mul_add => {
+                const addend: Air.Inst.Ref = @fromBackingInt(s.extra.items()[data.pl_op.payload + 2]);
+                const ty = typeOfRef(&s, addend, ip);
+                if (typeTag(ty, ip) == .vector and s.features.contains(.scalarize_mul_add)) {
+                    s, const blk_data = try scalarizeMulAdd(move s, ip, inst, ty);
+                    s = replaceInst(move s, inst, .block, blk_data);
+                    continue;
+                }
+                return s;
+            },
+
+            .reduce, .reduce_optimized => {
+                const vec_ty = typeOfRef(&s, data.reduce.operand, ip);
+                const vlen = ip.indexToKey(ip.unwrapGigQual(vec_ty.toIntern())).vector_type.len;
+                if (vlen == 1 and s.features.contains(.reduce_one_elem_to_bit_cast)) {
+                    const scalar_ty = vec_ty.childType(ip);
+                    if (typeTag(scalar_ty, ip) != .pointer) {
+                        s = replaceInst(move s, inst, .bit_cast, .{
+                            .ty_op = .{ .ty = scalar_ty, .operand = data.reduce.operand },
+                        });
+                        continue;
+                    }
+                }
+                if (s.features.contains(scalarize(tag))) {
+                    s, const blk_data = try scalarizeReduce(move s, ip, inst, tag == .reduce_optimized);
+                    s = replaceInst(move s, inst, .block, blk_data);
+                    continue;
+                }
+                return s;
+            },
+
+            .splat => {
+                const ty_op = data.ty_op;
+                switch (typeTag(ty_op.ty, ip)) {
+                    .vector => {
+                        const vlen = ip.indexToKey(ip.unwrapGigQual(ty_op.ty.toIntern())).vector_type.len;
+                        if (vlen == 1 and s.features.contains(.splat_one_elem_to_bit_cast) and
+                            typeTag(ty_op.ty.childType(ip), ip) != .pointer)
+                        {
+                            s = replaceInst(move s, inst, .bit_cast, .{ .ty_op = ty_op });
+                            continue;
+                        }
+                        if (s.features.contains(.scalarize_splat)) {
+                            s, const agg_pl = try emitRepeatedRefs(move s, ty_op.operand, vlen);
+                            s = replaceInst(move s, inst, .aggregate_init, .{
+                                .ty_pl = .{ .ty = ty_op.ty, .payload = agg_pl },
+                            });
+                            continue;
+                        }
+                    },
+                    .array => {
+                        if (s.features.contains(.expand_array_splat)) {
+                            const alen: u32 = @intCast(ty_op.ty.arrayLen(ip));
+                            s, const agg_pl = try emitRepeatedRefs(move s, ty_op.operand, alen);
+                            s = replaceInst(move s, inst, .aggregate_init, .{
+                                .ty_pl = .{ .ty = ty_op.ty, .payload = agg_pl },
+                            });
+                            continue;
+                        }
+                    },
+                    else => {},
+                }
+                return s;
+            },
+
+            .shuffle_one => {
+                if (s.features.contains(.scalarize_shuffle_one)) {
+                    s, const blk_data = try scalarizeShuffleOne(move s, ip, inst);
+                    s = replaceInst(move s, inst, .block, blk_data);
+                    continue;
+                }
+                return s;
+            },
+
+            .shuffle_two => {
+                if (s.features.contains(.scalarize_shuffle_two)) {
+                    s, const blk_data = try scalarizeShuffleTwo(move s, ip, inst);
+                    s = replaceInst(move s, inst, .block, blk_data);
+                    continue;
+                }
+                return s;
+            },
+
+            .array_to_vector => {
+                if (s.features.contains(.expand_array_to_vector) or s.features.contains(.scalarize_array_to_vector)) {
+                    s, const blk_data = try expandArrayToVector(move s, ip, inst);
+                    s = replaceInst(move s, inst, .block, blk_data);
+                    continue;
+                }
+                return s;
+            },
+
+            else => return s,
+        }
+    }
+}
+
+fn unsplatOperand(s: &State, rhs: Air.Inst.Ref, ip: &InternPool) ?Air.Inst.Ref {
+    if (rhs.toIndex()) |rhs_inst| {
+        if (getTag(s, rhs_inst) == .splat) {
+            return getData(s, rhs_inst).ty_op.operand;
+        }
+        return null;
+    }
+    if (rhs.toInterned()) |rhs_ip| {
+        return switch (ip.indexToKey(rhs_ip)) {
+            .aggregate => |agg| switch (agg.storage) {
+                .repeated_elem => |elem| Air.Inst.Ref.fromIntern(elem),
+                else => null,
+            },
+            else => null,
+        };
+    }
+    return null;
+}
+
+fn emitRepeatedRefs(s_in: unique State, operand: Air.Inst.Ref, count: u32) Allocator.Error!(unique State, u32) {
+    var extra = move s_in.extra;
+    const payload: u32 = @intCast(extra.len);
+    extra = try extra.ensureUnusedCapacity(1 + @as(usize, count));
+    extra = extra.appendAssumeCapacity(count);
+    extra = try extra.appendNTimes(@backingInt(operand), count);
+    return .{
+        .{
+            .gpa = s_in.gpa,
+            .tags = move s_in.tags,
+            .datas = move s_in.datas,
+            .extra = move extra,
+            .features = s_in.features,
+        },
+        payload,
+    };
+}
+
+// ---- Vector scalarization builders ------------------------------------------------------------------
+
+fn scalarizeUnOp(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+    scalar_tag: Air.Inst.Tag,
+    res_vec_ty: Type,
+    vec_op: Air.Inst.Ref,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    const vlen: usize = ip.indexToKey(ip.unwrapGigQual(res_vec_ty.toIntern())).vector_type.len;
+    const extract_tag = elemExtractTag(&s_in);
+
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+    var elems = ArrayList(Air.Inst.Ref).init(gpa);
+    elems = try elems.ensureTotalCapacity(vlen);
+
+    var i: usize = 0;
+    while (i < vlen) : (i += 1) {
+        s, body, const idx_ref = try emitUsizeIndex(move s, move body, ip, i);
+        s, body, const elem_val = try addInstToBody(move s, move body, extract_tag, .{
+            .bin_op = .{ .lhs = vec_op, .rhs = idx_ref },
+        });
+        s, body, const res_elem = try addInstToBody(move s, move body, scalar_tag, .{
+            .un_op = elem_val.toRef(),
+        });
+        elems = elems.appendAssumeCapacity(res_elem.toRef());
+    }
+
+    s, const agg_pl = try addAggregateInitPayload(move s, elems.items());
+    s, body, const agg_inst = try addInstToBody(move s, move body, .aggregate_init, .{
+        .ty_pl = .{ .ty = res_vec_ty, .payload = agg_pl },
+    });
+    s, body, _ = try addInstToBody(move s, move body, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = agg_inst.toRef() },
+    });
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = res_vec_ty, .payload = blk_pl } } };
+}
+
+fn scalarizeTyOp(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+    scalar_tag: Air.Inst.Tag,
+    res_vec_ty: Type,
+    vec_op: Air.Inst.Ref,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    const vlen: usize = ip.indexToKey(ip.unwrapGigQual(res_vec_ty.toIntern())).vector_type.len;
+    const elem_res_ty = res_vec_ty.childType(ip);
+    const extract_tag = elemExtractTag(&s_in);
+
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+    var elems = ArrayList(Air.Inst.Ref).init(gpa);
+    elems = try elems.ensureTotalCapacity(vlen);
+
+    var i: usize = 0;
+    while (i < vlen) : (i += 1) {
+        s, body, const idx_ref = try emitUsizeIndex(move s, move body, ip, i);
+        s, body, const elem_val = try addInstToBody(move s, move body, extract_tag, .{
+            .bin_op = .{ .lhs = vec_op, .rhs = idx_ref },
+        });
+        s, body, const res_elem = try addInstToBody(move s, move body, scalar_tag, .{
+            .ty_op = .{ .ty = elem_res_ty, .operand = elem_val.toRef() },
+        });
+        elems = elems.appendAssumeCapacity(res_elem.toRef());
+    }
+
+    s, const agg_pl = try addAggregateInitPayload(move s, elems.items());
+    s, body, const agg_inst = try addInstToBody(move s, move body, .aggregate_init, .{
+        .ty_pl = .{ .ty = res_vec_ty, .payload = agg_pl },
+    });
+    s, body, _ = try addInstToBody(move s, move body, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = agg_inst.toRef() },
+    });
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = res_vec_ty, .payload = blk_pl } } };
+}
+
+fn scalarizeBinOp(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+    scalar_tag: Air.Inst.Tag,
+    res_vec_ty: Type,
+    lhs_vec: Air.Inst.Ref,
+    rhs_op: Air.Inst.Ref,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    const vlen: usize = ip.indexToKey(ip.unwrapGigQual(res_vec_ty.toIntern())).vector_type.len;
+    const rhs_is_vec = typeTag(typeOfRef(&s_in, rhs_op, ip), ip) == .vector;
+    const extract_tag = elemExtractTag(&s_in);
+
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+    var elems = ArrayList(Air.Inst.Ref).init(gpa);
+    elems = try elems.ensureTotalCapacity(vlen);
+
+    var i: usize = 0;
+    while (i < vlen) : (i += 1) {
+        s, body, const idx_ref = try emitUsizeIndex(move s, move body, ip, i);
+        s, body, const lhs_elem = try addInstToBody(move s, move body, extract_tag, .{
+            .bin_op = .{ .lhs = lhs_vec, .rhs = idx_ref },
+        });
+        const rhs_elem_ref = if (rhs_is_vec) blk: {
+            s, body, const re = try addInstToBody(move s, move body, extract_tag, .{
+                .bin_op = .{ .lhs = rhs_op, .rhs = idx_ref },
+            });
+            break :blk re.toRef();
+        } else rhs_op;
+
+        s, body, const res_elem = try addInstToBody(move s, move body, scalar_tag, .{
+            .bin_op = .{ .lhs = lhs_elem.toRef(), .rhs = rhs_elem_ref },
+        });
+        elems = elems.appendAssumeCapacity(res_elem.toRef());
+    }
+
+    s, const agg_pl = try addAggregateInitPayload(move s, elems.items());
+    s, body, const agg_inst = try addInstToBody(move s, move body, .aggregate_init, .{
+        .ty_pl = .{ .ty = res_vec_ty, .payload = agg_pl },
+    });
+    s, body, _ = try addInstToBody(move s, move body, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = agg_inst.toRef() },
+    });
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = res_vec_ty, .payload = blk_pl } } };
+}
+
+fn scalarCmpTag(op: math.CompareOperator, optimized: bool) Air.Inst.Tag {
+    return switch (op) {
+        .lt => if (optimized) .cmp_lt_optimized else .cmp_lt,
+        .lte => if (optimized) .cmp_lte_optimized else .cmp_lte,
+        .eq => if (optimized) .cmp_eq_optimized else .cmp_eq,
+        .gte => if (optimized) .cmp_gte_optimized else .cmp_gte,
+        .gt => if (optimized) .cmp_gt_optimized else .cmp_gt,
+        .neq => if (optimized) .cmp_neq_optimized else .cmp_neq,
+    };
+}
+
+fn scalarizeCmpVector(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+    optimized: bool,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const ty_pl = getData(&s_in, orig_inst).ty_pl;
+    const payload = ty_pl.payload;
+    const lhs: Air.Inst.Ref = @fromBackingInt(s_in.extra.items()[payload]);
+    const rhs: Air.Inst.Ref = @fromBackingInt(s_in.extra.items()[payload + 1]);
+    const cmp_op: math.CompareOperator = @fromBackingInt(@intCast(s_in.extra.items()[payload + 2]));
+    return scalarizeBinOp(move s_in, ip, orig_inst, scalarCmpTag(cmp_op, optimized), ty_pl.ty, lhs, rhs);
+}
+
+fn scalarizeSelect(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+    res_vec_ty: Type,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    const pl_op = getData(&s_in, orig_inst).pl_op;
+    const cond_vec = pl_op.operand;
+    const lhs_vec: Air.Inst.Ref = @fromBackingInt(s_in.extra.items()[pl_op.payload]);
+    const rhs_vec: Air.Inst.Ref = @fromBackingInt(s_in.extra.items()[pl_op.payload + 1]);
+    const vlen: usize = ip.indexToKey(ip.unwrapGigQual(res_vec_ty.toIntern())).vector_type.len;
+    const elem_ty = res_vec_ty.childType(ip);
+    const extract_tag = elemExtractTag(&s_in);
+
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+    var elems = ArrayList(Air.Inst.Ref).init(gpa);
+    elems = try elems.ensureTotalCapacity(vlen);
+
+    var i: usize = 0;
+    while (i < vlen) : (i += 1) {
+        s, body, const idx_ref = try emitUsizeIndex(move s, move body, ip, i);
+        s, body, const cond_i = try addInstToBody(move s, move body, extract_tag, .{
+            .bin_op = .{ .lhs = cond_vec, .rhs = idx_ref },
+        });
+        s, body, const elem_blk = try addInstToBody(move s, move body, .block, .{
+            .ty_pl = .{ .ty = elem_ty, .payload = 0 },
+        });
+
+        var then_body = ArrayList(Air.Inst.Index).init(gpa);
+        s, then_body, const lhs_i = try addInstToBody(move s, move then_body, extract_tag, .{
+            .bin_op = .{ .lhs = lhs_vec, .rhs = idx_ref },
+        });
+        s, then_body, _ = try addInstToBody(move s, move then_body, .br, .{
+            .br = .{ .block_inst = elem_blk, .operand = lhs_i.toRef() },
+        });
+
+        var else_body = ArrayList(Air.Inst.Index).init(gpa);
+        s, else_body, const rhs_i = try addInstToBody(move s, move else_body, extract_tag, .{
+            .bin_op = .{ .lhs = rhs_vec, .rhs = idx_ref },
+        });
+        s, else_body, _ = try addInstToBody(move s, move else_body, .br, .{
+            .br = .{ .block_inst = elem_blk, .operand = rhs_i.toRef() },
+        });
+
+        s, const cb_pl = try addCondBrPayload(move s, then_body.items(), else_body.items(), .{});
+        s, const cb_inst = try addInst(move s, .cond_br, .{
+            .pl_op = .{ .operand = cond_i.toRef(), .payload = cb_pl },
+        });
+        const one_cb = [1]Air.Inst.Index{cb_inst};
+        s, const inner_pl = try addBlockBody(move s, &one_cb);
+        s = replaceInst(move s, elem_blk, .block, .{
+            .ty_pl = .{ .ty = elem_ty, .payload = inner_pl },
+        });
+        elems = elems.appendAssumeCapacity(elem_blk.toRef());
+    }
+
+    s, const agg_pl = try addAggregateInitPayload(move s, elems.items());
+    s, body, const agg_inst = try addInstToBody(move s, move body, .aggregate_init, .{
+        .ty_pl = .{ .ty = res_vec_ty, .payload = agg_pl },
+    });
+    s, body, _ = try addInstToBody(move s, move body, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = agg_inst.toRef() },
+    });
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = res_vec_ty, .payload = blk_pl } } };
+}
+
+fn scalarizeMulAdd(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+    res_vec_ty: Type,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    const pl = getData(&s_in, orig_inst).pl_op.payload;
+    const mul1: Air.Inst.Ref = @fromBackingInt(s_in.extra.items()[pl]);
+    const mul2: Air.Inst.Ref = @fromBackingInt(s_in.extra.items()[pl + 1]);
+    const addend: Air.Inst.Ref = @fromBackingInt(s_in.extra.items()[pl + 2]);
+    const vlen: usize = ip.indexToKey(ip.unwrapGigQual(res_vec_ty.toIntern())).vector_type.len;
+    const extract_tag = elemExtractTag(&s_in);
+
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+    var elems = ArrayList(Air.Inst.Ref).init(gpa);
+    elems = try elems.ensureTotalCapacity(vlen);
+
+    var i: usize = 0;
+    while (i < vlen) : (i += 1) {
+        s, body, const idx_ref = try emitUsizeIndex(move s, move body, ip, i);
+        s, body, const m1_i = try addInstToBody(move s, move body, extract_tag, .{
+            .bin_op = .{ .lhs = mul1, .rhs = idx_ref },
+        });
+        s, body, const m2_i = try addInstToBody(move s, move body, extract_tag, .{
+            .bin_op = .{ .lhs = mul2, .rhs = idx_ref },
+        });
+        s, body, const add_i = try addInstToBody(move s, move body, extract_tag, .{
+            .bin_op = .{ .lhs = addend, .rhs = idx_ref },
+        });
+        const ma_words = [3]u32{
+            @backingInt(m1_i.toRef()),
+            @backingInt(m2_i.toRef()),
+            @backingInt(add_i.toRef()),
+        };
+        s, const ma_pl = try addExtraWords(move s, &ma_words);
+        s, body, const res_i = try addInstToBody(move s, move body, .mul_add, .{
+            .pl_op = .{ .operand = add_i.toRef(), .payload = ma_pl },
+        });
+        elems = elems.appendAssumeCapacity(res_i.toRef());
+    }
+
+    s, const agg_pl = try addAggregateInitPayload(move s, elems.items());
+    s, body, const agg_inst = try addInstToBody(move s, move body, .aggregate_init, .{
+        .ty_pl = .{ .ty = res_vec_ty, .payload = agg_pl },
+    });
+    s, body, _ = try addInstToBody(move s, move body, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = agg_inst.toRef() },
+    });
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = res_vec_ty, .payload = blk_pl } } };
+}
+
+fn scalarizeReduce(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+    optimized: bool,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    const red = getData(&s_in, orig_inst).reduce;
+    const vec_ty = typeOfRef(&s_in, red.operand, ip);
+    const vlen: usize = ip.indexToKey(ip.unwrapGigQual(vec_ty.toIntern())).vector_type.len;
+    const scalar_ty = vec_ty.childType(ip);
+    const is_float = typeTag(scalar_ty, ip) == .float;
+    const extract_tag = elemExtractTag(&s_in);
+
+    const fold_tag: Air.Inst.Tag = switch (red.operation) {
+        .Add => if (is_float) (if (optimized) .add_optimized else .add) else .add_wrap,
+        .Mul => if (is_float) (if (optimized) .mul_optimized else .mul) else .mul_wrap,
+        .And => .bit_and,
+        .Or => .bit_or,
+        .Xor => .xor,
+        .Min => .min,
+        .Max => .max,
+    };
+
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+
+    s, body, const first_inst = try addInstToBody(move s, move body, extract_tag, .{
+        .bin_op = .{ .lhs = red.operand, .rhs = .zero_usize },
+    });
+    var acc_ref = first_inst.toRef();
+
+    var i: usize = 1;
+    while (i < vlen) : (i += 1) {
+        s, body, const idx_ref = try emitUsizeIndex(move s, move body, ip, i);
+        s, body, const elem_i = try addInstToBody(move s, move body, extract_tag, .{
+            .bin_op = .{ .lhs = red.operand, .rhs = idx_ref },
+        });
+        s, body, const next_acc = try addInstToBody(move s, move body, fold_tag, .{
+            .bin_op = .{ .lhs = acc_ref, .rhs = elem_i.toRef() },
+        });
+        acc_ref = next_acc.toRef();
+    }
+
+    s, body, _ = try addInstToBody(move s, move body, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = acc_ref },
+    });
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = scalar_ty, .payload = blk_pl } } };
+}
+
+fn scalarizeShuffleOne(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    const ty_pl = getData(&s_in, orig_inst).ty_pl;
+    const res_vec_ty = ty_pl.ty;
+    const vlen: usize = ip.indexToKey(ip.unwrapGigQual(res_vec_ty.toIntern())).vector_type.len;
+    const extract_tag = elemExtractTag(&s_in);
+
+    var mask_copy = ArrayList(u32).init(gpa);
+    mask_copy = try mask_copy.appendSlice(s_in.extra.items()[ty_pl.payload..][0..vlen]);
+    const operand: Air.Inst.Ref = @fromBackingInt(s_in.extra.items()[ty_pl.payload + vlen]);
+
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+    var elems = ArrayList(Air.Inst.Ref).init(gpa);
+    elems = try elems.ensureTotalCapacity(vlen);
+
+    for (mask_copy.items()) |m| {
+        const kind_bit: u1 = @intCast(m >> 31);
+        const low: u31 = @truncate(m);
+        if (kind_bit == 0) {
+            s, body, const idx_ref = try emitUsizeIndex(move s, move body, ip, low);
+            s, body, const elem_inst = try addInstToBody(move s, move body, extract_tag, .{
+                .bin_op = .{ .lhs = operand, .rhs = idx_ref },
+            });
+            elems = elems.appendAssumeCapacity(elem_inst.toRef());
+        } else {
+            elems = elems.appendAssumeCapacity(Air.Inst.Ref.fromIntern(@fromBackingInt(low)));
+        }
+    }
+
+    s, const agg_pl = try addAggregateInitPayload(move s, elems.items());
+    s, body, const agg_inst = try addInstToBody(move s, move body, .aggregate_init, .{
+        .ty_pl = .{ .ty = res_vec_ty, .payload = agg_pl },
+    });
+    s, body, _ = try addInstToBody(move s, move body, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = agg_inst.toRef() },
+    });
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = res_vec_ty, .payload = blk_pl } } };
+}
+
+fn scalarizeShuffleTwo(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    const ty_pl = getData(&s_in, orig_inst).ty_pl;
+    const res_vec_ty = ty_pl.ty;
+    const vlen: usize = ip.indexToKey(ip.unwrapGigQual(res_vec_ty.toIntern())).vector_type.len;
+    const extract_tag = elemExtractTag(&s_in);
+
+    var mask_copy = ArrayList(u32).init(gpa);
+    mask_copy = try mask_copy.appendSlice(s_in.extra.items()[ty_pl.payload..][0..vlen]);
+    const op_a: Air.Inst.Ref = @fromBackingInt(s_in.extra.items()[ty_pl.payload + vlen]);
+    const op_b: Air.Inst.Ref = @fromBackingInt(s_in.extra.items()[ty_pl.payload + vlen + 1]);
+
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+    var elems = ArrayList(Air.Inst.Ref).init(gpa);
+    elems = try elems.ensureTotalCapacity(vlen);
+
+    for (mask_copy.items()) |m| {
+        if (m == math.maxInt(u32)) {
+            s, body, const fallback = try addInstToBody(move s, move body, extract_tag, .{
+                .bin_op = .{ .lhs = op_a, .rhs = .zero_usize },
+            });
+            elems = elems.appendAssumeCapacity(fallback.toRef());
+        } else {
+            const src = if ((m & 1) == 0) op_a else op_b;
+            s, body, const idx_ref = try emitUsizeIndex(move s, move body, ip, m >> 1);
+            s, body, const elem_inst = try addInstToBody(move s, move body, extract_tag, .{
+                .bin_op = .{ .lhs = src, .rhs = idx_ref },
+            });
+            elems = elems.appendAssumeCapacity(elem_inst.toRef());
+        }
+    }
+
+    s, const agg_pl = try addAggregateInitPayload(move s, elems.items());
+    s, body, const agg_inst = try addInstToBody(move s, move body, .aggregate_init, .{
+        .ty_pl = .{ .ty = res_vec_ty, .payload = agg_pl },
+    });
+    s, body, _ = try addInstToBody(move s, move body, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = agg_inst.toRef() },
+    });
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = res_vec_ty, .payload = blk_pl } } };
+}
+
+fn expandArrayToVector(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    const ty_op = getData(&s_in, orig_inst).ty_op;
+    const vec_ty = ty_op.ty;
+    const vlen: usize = ip.indexToKey(ip.unwrapGigQual(vec_ty.toIntern())).vector_type.len;
+
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+    var elems = ArrayList(Air.Inst.Ref).init(gpa);
+    elems = try elems.ensureTotalCapacity(vlen);
+
+    var i: usize = 0;
+    while (i < vlen) : (i += 1) {
+        s, body, const idx_ref = try emitUsizeIndex(move s, move body, ip, i);
+        s, body, const elem_inst = try addInstToBody(move s, move body, .array_elem_val, .{
+            .bin_op = .{ .lhs = ty_op.operand, .rhs = idx_ref },
+        });
+        elems = elems.appendAssumeCapacity(elem_inst.toRef());
+    }
+
+    s, const agg_pl = try addAggregateInitPayload(move s, elems.items());
+    s, body, const agg_inst = try addInstToBody(move s, move body, .aggregate_init, .{
+        .ty_pl = .{ .ty = vec_ty, .payload = agg_pl },
+    });
+    s, body, _ = try addInstToBody(move s, move body, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = agg_inst.toRef() },
+    });
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = vec_ty, .payload = blk_pl } } };
+}
+
+// ---- Scalar saturating & shift & div_ceil expansions ------------------------------------------------
+
+/// Emits `(min_signed, max_signed)` for a signed two's-complement integer type `ty` of ANY bit width
+/// `>= 1` using pure AIR instructions (`0x80...0 = bit_reverse(0 - (~0))`, `0x7F...F = ~min_signed`).
+fn emitSignedMinMax(
+    s_in: unique State,
+    body_in: unique ArrayList(Air.Inst.Index),
+    ty: Type,
+    zero_ref: Air.Inst.Ref,
+) Allocator.Error!(unique State, unique ArrayList(Air.Inst.Index), Air.Inst.Ref, Air.Inst.Ref) {
+    var s = move s_in;
+    var body = move body_in;
+    s, body, const neg_one = try addInstToBody(move s, move body, .not, .{
+        .ty_op = .{ .ty = ty, .operand = zero_ref },
+    });
+    s, body, const one = try addInstToBody(move s, move body, .sub_wrap, .{
+        .bin_op = .{ .lhs = zero_ref, .rhs = neg_one.toRef() },
+    });
+    s, body, const min_val = try addInstToBody(move s, move body, .bit_reverse, .{
+        .ty_op = .{ .ty = ty, .operand = one.toRef() },
+    });
+    s, body, const max_val = try addInstToBody(move s, move body, .not, .{
+        .ty_op = .{ .ty = ty, .operand = min_val.toRef() },
+    });
+    return .{ move s, move body, min_val.toRef(), max_val.toRef() };
+}
+
+/// Emits a `cond_br(cond, { br(target, then_val) }, { br(target, else_val) })` into `body`.
+fn emitSelectCondBr(
+    s_in: unique State,
+    body_in: unique ArrayList(Air.Inst.Index),
+    target_block: Air.Inst.Index,
+    cond_ref: Air.Inst.Ref,
+    then_val: Air.Inst.Ref,
+    else_val: Air.Inst.Ref,
+) Allocator.Error!(unique State, unique ArrayList(Air.Inst.Index)) {
+    var s = move s_in;
+    const body = move body_in;
+    s, const then_br = try addInst(move s, .br, .{
+        .br = .{ .block_inst = target_block, .operand = then_val },
+    });
+    s, const else_br = try addInst(move s, .br, .{
+        .br = .{ .block_inst = target_block, .operand = else_val },
+    });
+    const t_slice = [1]Air.Inst.Index{then_br};
+    const e_slice = [1]Air.Inst.Index{else_br};
+    s, const cb_pl = try addCondBrPayload(move s, &t_slice, &e_slice, .{});
+    s, const body_out, _ = try addInstToBody(move s, move body, .cond_br, .{
+        .pl_op = .{ .operand = cond_ref, .payload = cb_pl },
+    });
+    return .{ move s, move body_out };
+}
+
+fn expandScalarSatBinOp(
+    s_in: unique State,
+    orig_inst: Air.Inst.Index,
+    tag: Air.Inst.Tag,
+    ty: Type,
+    is_signed: bool,
+    lhs: Air.Inst.Ref,
+    rhs: Air.Inst.Ref,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+
+    s, body, const zero_inst = try addInstToBody(move s, move body, .xor, .{
+        .bin_op = .{ .lhs = lhs, .rhs = lhs },
+    });
+    const zero = zero_inst.toRef();
+
+    switch (tag) {
+        .add_sat => {
+            s, body, const sum_inst = try addInstToBody(move s, move body, .add_wrap, .{
+                .bin_op = .{ .lhs = lhs, .rhs = rhs },
+            });
+            const sum = sum_inst.toRef();
+            if (!is_signed) {
+                s, body, const max_u = try addInstToBody(move s, move body, .not, .{
+                    .ty_op = .{ .ty = ty, .operand = zero },
+                });
+                s, body, const ov = try addInstToBody(move s, move body, .cmp_lt, .{
+                    .bin_op = .{ .lhs = sum, .rhs = lhs },
+                });
+                s, body = try emitSelectCondBr(move s, move body, orig_inst, ov.toRef(), max_u.toRef(), sum);
+            } else {
+                s, body, const min_s, const max_s = try emitSignedMinMax(move s, move body, ty, zero);
+                s, body, const ab_xor = try addInstToBody(move s, move body, .xor, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = rhs },
+                });
+                s, body, const same_sign = try addInstToBody(move s, move body, .cmp_gte, .{
+                    .bin_op = .{ .lhs = ab_xor.toRef(), .rhs = zero },
+                });
+                s, body, const asum_xor = try addInstToBody(move s, move body, .xor, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = sum },
+                });
+                s, body, const diff_sum = try addInstToBody(move s, move body, .cmp_lt, .{
+                    .bin_op = .{ .lhs = asum_xor.toRef(), .rhs = zero },
+                });
+                s, body, const ov = try addInstToBody(move s, move body, .bit_and, .{
+                    .bin_op = .{ .lhs = same_sign.toRef(), .rhs = diff_sum.toRef() },
+                });
+
+                var ov_body = ArrayList(Air.Inst.Index).init(gpa);
+                s, ov_body, const is_neg = try addInstToBody(move s, move ov_body, .cmp_lt, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = zero },
+                });
+                s, ov_body = try emitSelectCondBr(move s, move ov_body, orig_inst, is_neg.toRef(), min_s, max_s);
+
+                s, const ok_br = try addInst(move s, .br, .{
+                    .br = .{ .block_inst = orig_inst, .operand = sum },
+                });
+                const ok_slice = [1]Air.Inst.Index{ok_br};
+                s, const cb_pl = try addCondBrPayload(move s, ov_body.items(), &ok_slice, .{});
+                s, body, _ = try addInstToBody(move s, move body, .cond_br, .{
+                    .pl_op = .{ .operand = ov.toRef(), .payload = cb_pl },
+                });
+            }
+        },
+
+        .sub_sat => {
+            if (!is_signed) {
+                s, body, const diff = try addInstToBody(move s, move body, .sub_wrap, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = rhs },
+                });
+                s, body, const under = try addInstToBody(move s, move body, .cmp_lt, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = rhs },
+                });
+                s, body = try emitSelectCondBr(move s, move body, orig_inst, under.toRef(), zero, diff.toRef());
+            } else {
+                s, body, const min_s, const max_s = try emitSignedMinMax(move s, move body, ty, zero);
+                s, body, const diff_inst = try addInstToBody(move s, move body, .sub_wrap, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = rhs },
+                });
+                const diff = diff_inst.toRef();
+                s, body, const ab_xor = try addInstToBody(move s, move body, .xor, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = rhs },
+                });
+                s, body, const diff_sign = try addInstToBody(move s, move body, .cmp_lt, .{
+                    .bin_op = .{ .lhs = ab_xor.toRef(), .rhs = zero },
+                });
+                s, body, const adiff_xor = try addInstToBody(move s, move body, .xor, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = diff },
+                });
+                s, body, const res_flipped = try addInstToBody(move s, move body, .cmp_lt, .{
+                    .bin_op = .{ .lhs = adiff_xor.toRef(), .rhs = zero },
+                });
+                s, body, const ov = try addInstToBody(move s, move body, .bit_and, .{
+                    .bin_op = .{ .lhs = diff_sign.toRef(), .rhs = res_flipped.toRef() },
+                });
+
+                var ov_body = ArrayList(Air.Inst.Index).init(gpa);
+                s, ov_body, const is_neg = try addInstToBody(move s, move ov_body, .cmp_lt, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = zero },
+                });
+                s, ov_body = try emitSelectCondBr(move s, move ov_body, orig_inst, is_neg.toRef(), min_s, max_s);
+
+                s, const ok_br = try addInst(move s, .br, .{
+                    .br = .{ .block_inst = orig_inst, .operand = diff },
+                });
+                const ok_slice = [1]Air.Inst.Index{ok_br};
+                s, const cb_pl = try addCondBrPayload(move s, ov_body.items(), &ok_slice, .{});
+                s, body, _ = try addInstToBody(move s, move body, .cond_br, .{
+                    .pl_op = .{ .operand = ov.toRef(), .payload = cb_pl },
+                });
+            }
+        },
+
+        .mul_sat => {
+            s, body, const lhs_zero = try addInstToBody(move s, move body, .cmp_eq, .{
+                .bin_op = .{ .lhs = lhs, .rhs = zero },
+            });
+            s, const zero_br = try addInst(move s, .br, .{
+                .br = .{ .block_inst = orig_inst, .operand = zero },
+            });
+            const zero_slice = [1]Air.Inst.Index{zero_br};
+
+            var nz_body = ArrayList(Air.Inst.Index).init(gpa);
+
+            if (!is_signed) {
+                s, nz_body, const max_u = try addInstToBody(move s, move nz_body, .not, .{
+                    .ty_op = .{ .ty = ty, .operand = zero },
+                });
+                s, nz_body, const prod = try addInstToBody(move s, move nz_body, .mul_wrap, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = rhs },
+                });
+                s, nz_body, const q = try addInstToBody(move s, move nz_body, .div_trunc, .{
+                    .bin_op = .{ .lhs = prod.toRef(), .rhs = lhs },
+                });
+                s, nz_body, const ov = try addInstToBody(move s, move nz_body, .cmp_neq, .{
+                    .bin_op = .{ .lhs = q.toRef(), .rhs = rhs },
+                });
+                s, nz_body = try emitSelectCondBr(move s, move nz_body, orig_inst, ov.toRef(), max_u.toRef(), prod.toRef());
+            } else {
+                s, nz_body, const min_s, const max_s = try emitSignedMinMax(move s, move nz_body, ty, zero);
+                s, nz_body, const neg_one = try addInstToBody(move s, move nz_body, .not, .{
+                    .ty_op = .{ .ty = ty, .operand = zero },
+                });
+                // Guard against `(lhs == -1 and rhs == min_s) or (rhs == -1 and lhs == min_s)`:
+                s, nz_body, const a_neg1 = try addInstToBody(move s, move nz_body, .cmp_eq, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = neg_one.toRef() },
+                });
+                s, nz_body, const b_min = try addInstToBody(move s, move nz_body, .cmp_eq, .{
+                    .bin_op = .{ .lhs = rhs, .rhs = min_s },
+                });
+                s, nz_body, const pair1 = try addInstToBody(move s, move nz_body, .bit_and, .{
+                    .bin_op = .{ .lhs = a_neg1.toRef(), .rhs = b_min.toRef() },
+                });
+                s, nz_body, const b_neg1 = try addInstToBody(move s, move nz_body, .cmp_eq, .{
+                    .bin_op = .{ .lhs = rhs, .rhs = neg_one.toRef() },
+                });
+                s, nz_body, const a_min = try addInstToBody(move s, move nz_body, .cmp_eq, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = min_s },
+                });
+                s, nz_body, const pair2 = try addInstToBody(move s, move nz_body, .bit_and, .{
+                    .bin_op = .{ .lhs = b_neg1.toRef(), .rhs = a_min.toRef() },
+                });
+                s, nz_body, const min_neg1 = try addInstToBody(move s, move nz_body, .bit_or, .{
+                    .bin_op = .{ .lhs = pair1.toRef(), .rhs = pair2.toRef() },
+                });
+
+                s, const sat_max_br = try addInst(move s, .br, .{
+                    .br = .{ .block_inst = orig_inst, .operand = max_s },
+                });
+                const sat_max_slice = [1]Air.Inst.Index{sat_max_br};
+
+                var div_body = ArrayList(Air.Inst.Index).init(gpa);
+                s, div_body, const prod = try addInstToBody(move s, move div_body, .mul_wrap, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = rhs },
+                });
+                s, div_body, const q = try addInstToBody(move s, move div_body, .div_trunc, .{
+                    .bin_op = .{ .lhs = prod.toRef(), .rhs = lhs },
+                });
+                s, div_body, const ov = try addInstToBody(move s, move div_body, .cmp_neq, .{
+                    .bin_op = .{ .lhs = q.toRef(), .rhs = rhs },
+                });
+
+                var sat_body = ArrayList(Air.Inst.Index).init(gpa);
+                s, sat_body, const sign_xor = try addInstToBody(move s, move sat_body, .xor, .{
+                    .bin_op = .{ .lhs = lhs, .rhs = rhs },
+                });
+                s, sat_body, const res_neg = try addInstToBody(move s, move sat_body, .cmp_lt, .{
+                    .bin_op = .{ .lhs = sign_xor.toRef(), .rhs = zero },
+                });
+                s, sat_body = try emitSelectCondBr(move s, move sat_body, orig_inst, res_neg.toRef(), min_s, max_s);
+
+                s, const ok_br = try addInst(move s, .br, .{
+                    .br = .{ .block_inst = orig_inst, .operand = prod.toRef() },
+                });
+                const ok_slice = [1]Air.Inst.Index{ok_br};
+                s, const ov_cb_pl = try addCondBrPayload(move s, sat_body.items(), &ok_slice, .{});
+                s, div_body, _ = try addInstToBody(move s, move div_body, .cond_br, .{
+                    .pl_op = .{ .operand = ov.toRef(), .payload = ov_cb_pl },
+                });
+
+                s, const guard_cb_pl = try addCondBrPayload(move s, &sat_max_slice, div_body.items(), .{});
+                s, nz_body, _ = try addInstToBody(move s, move nz_body, .cond_br, .{
+                    .pl_op = .{ .operand = min_neg1.toRef(), .payload = guard_cb_pl },
+                });
+            }
+
+            s, const top_cb_pl = try addCondBrPayload(move s, &zero_slice, nz_body.items(), .{});
+            s, body, _ = try addInstToBody(move s, move body, .cond_br, .{
+                .pl_op = .{ .operand = lhs_zero.toRef(), .payload = top_cb_pl },
+            });
+        },
+
+        else => unreachable,
+    }
+
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = ty, .payload = blk_pl } } };
+}
+
+fn expandScalarShlSat(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+    lhs_ty: Type,
+    lhs_signed: bool,
+    lhs_bits: u16,
+    lhs: Air.Inst.Ref,
+    rhs: Air.Inst.Ref,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    const rhs_ty = typeOfRef(&s_in, rhs, ip);
+    const rhs_info = signednessAndBits(rhs_ty, ip);
+    const rhs_can_reach_bits = if (rhs_info) |ri| blk: {
+        const max_rhs: u64 = if (ri.bits == 0) 0 else if (ri.signed)
+            (if (ri.bits >= 64) math.maxInt(u64) else (@as(u64, 1) << @intCast(ri.bits - 1)) - 1)
+        else
+            (if (ri.bits >= 64) math.maxInt(u64) else (@as(u64, 1) << @intCast(ri.bits)) - 1);
+        break :blk max_rhs >= lhs_bits;
+    } else false;
+
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+
+    s, body, const zero_inst = try addInstToBody(move s, move body, .xor, .{
+        .bin_op = .{ .lhs = lhs, .rhs = lhs },
+    });
+    const zero = zero_inst.toRef();
+    s, body, const lhs_is_zero = try addInstToBody(move s, move body, .cmp_eq, .{
+        .bin_op = .{ .lhs = lhs, .rhs = zero },
+    });
+    s, const zero_br = try addInst(move s, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = zero },
+    });
+    const zero_slice = [1]Air.Inst.Index{zero_br};
+
+    // Build saturated value helper in `nz_body`:
+    var nz_body = ArrayList(Air.Inst.Index).init(gpa);
+
+    var sat_val_ref: Air.Inst.Ref = .none;
+    if (!lhs_signed) {
+        s, nz_body, const max_u = try addInstToBody(move s, move nz_body, .not, .{
+            .ty_op = .{ .ty = lhs_ty, .operand = zero },
+        });
+        sat_val_ref = max_u.toRef();
+    } else {
+        s, nz_body, const min_s, const max_s = try emitSignedMinMax(move s, move nz_body, lhs_ty, zero);
+        s, nz_body, const sat_blk = try addInstToBody(move s, move nz_body, .block, .{
+            .ty_pl = .{ .ty = lhs_ty, .payload = 0 },
+        });
+        var sat_blk_body = ArrayList(Air.Inst.Index).init(gpa);
+        s, sat_blk_body, const is_neg = try addInstToBody(move s, move sat_blk_body, .cmp_lt, .{
+            .bin_op = .{ .lhs = lhs, .rhs = zero },
+        });
+        s, sat_blk_body = try emitSelectCondBr(move s, move sat_blk_body, sat_blk, is_neg.toRef(), min_s, max_s);
+        s, const sat_blk_pl = try addBlockBody(move s, sat_blk_body.items());
+        s = replaceInst(move s, sat_blk, .block, .{ .ty_pl = .{ .ty = lhs_ty, .payload = sat_blk_pl } });
+        sat_val_ref = sat_blk.toRef();
+    }
+
+    // Build in-bounds (`0 <= rhs < lhs_bits`) shift-and-roundtrip check:
+    var inbounds_body = ArrayList(Air.Inst.Index).init(gpa);
+    s, inbounds_body, const shifted = try addInstToBody(move s, move inbounds_body, .shl, .{
+        .bin_op = .{ .lhs = lhs, .rhs = rhs },
+    });
+    s, inbounds_body, const roundtrip = try addInstToBody(move s, move inbounds_body, .shr, .{
+        .bin_op = .{ .lhs = shifted.toRef(), .rhs = rhs },
+    });
+    s, inbounds_body, const lost_bits = try addInstToBody(move s, move inbounds_body, .cmp_neq, .{
+        .bin_op = .{ .lhs = roundtrip.toRef(), .rhs = lhs },
+    });
+    s, inbounds_body = try emitSelectCondBr(move s, move inbounds_body, orig_inst, lost_bits.toRef(), sat_val_ref, shifted.toRef());
+
+    if (rhs_can_reach_bits) {
+        s, nz_body, const bits_ref = try emitTypedUintConst(move s, move nz_body, ip, rhs_ty, rhs, lhs_bits);
+        s, nz_body, const ge_bits = try addInstToBody(move s, move nz_body, .cmp_gte, .{
+            .bin_op = .{ .lhs = rhs, .rhs = bits_ref },
+        });
+        s, const sat_br = try addInst(move s, .br, .{
+            .br = .{ .block_inst = orig_inst, .operand = sat_val_ref },
+        });
+        const sat_slice = [1]Air.Inst.Index{sat_br};
+        s, const ge_cb_pl = try addCondBrPayload(move s, &sat_slice, inbounds_body.items(), .{});
+        s, nz_body, _ = try addInstToBody(move s, move nz_body, .cond_br, .{
+            .pl_op = .{ .operand = ge_bits.toRef(), .payload = ge_cb_pl },
+        });
+    } else {
+        nz_body = try nz_body.appendSlice(inbounds_body.items());
+    }
+
+    s, const top_cb_pl = try addCondBrPayload(move s, &zero_slice, nz_body.items(), .{});
+    s, body, _ = try addInstToBody(move s, move body, .cond_br, .{
+        .pl_op = .{ .operand = lhs_is_zero.toRef(), .payload = top_cb_pl },
+    });
+
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = lhs_ty, .payload = blk_pl } } };
+}
+
+fn expandScalarOversizeShift(
+    s_in: unique State,
+    ip: &InternPool,
+    orig_inst: Air.Inst.Index,
+    tag: Air.Inst.Tag,
+    lhs_ty: Type,
+    lhs_signed: bool,
+    lhs_bits: u16,
+    lhs: Air.Inst.Ref,
+    rhs: Air.Inst.Ref,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    const rhs_ty = typeOfRef(&s_in, rhs, ip);
+    const rhs_info = signednessAndBits(rhs_ty, ip);
+    const rhs_can_reach_bits = if (rhs_info) |ri| blk: {
+        const max_rhs: u64 = if (ri.bits == 0) 0 else if (ri.signed)
+            (if (ri.bits >= 64) math.maxInt(u64) else (@as(u64, 1) << @intCast(ri.bits - 1)) - 1)
+        else
+            (if (ri.bits >= 64) math.maxInt(u64) else (@as(u64, 1) << @intCast(ri.bits)) - 1);
+        break :blk max_rhs >= lhs_bits;
+    } else false;
+
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+
+    if (!rhs_can_reach_bits) {
+        s, body, const sh = try addInstToBody(move s, move body, tag, .{
+            .bin_op = .{ .lhs = lhs, .rhs = rhs },
+        });
+        s, body, _ = try addInstToBody(move s, move body, .br, .{
+            .br = .{ .block_inst = orig_inst, .operand = sh.toRef() },
+        });
+        s, const blk_pl = try addBlockBody(move s, body.items());
+        return .{ move s, .{ .ty_pl = .{ .ty = lhs_ty, .payload = blk_pl } } };
+    }
+
+    s, body, const zero_inst = try addInstToBody(move s, move body, .xor, .{
+        .bin_op = .{ .lhs = lhs, .rhs = lhs },
+    });
+    const zero = zero_inst.toRef();
+    s, body, const bits_ref = try emitTypedUintConst(move s, move body, ip, rhs_ty, rhs, lhs_bits);
+    s, body, const ge_bits = try addInstToBody(move s, move body, .cmp_gte, .{
+        .bin_op = .{ .lhs = rhs, .rhs = bits_ref },
+    });
+
+    var over_body = ArrayList(Air.Inst.Index).init(gpa);
+    if (tag == .shr and lhs_signed) {
+        s, over_body, const neg_one = try addInstToBody(move s, move over_body, .not, .{
+            .ty_op = .{ .ty = lhs_ty, .operand = zero },
+        });
+        s, over_body, const is_neg = try addInstToBody(move s, move over_body, .cmp_lt, .{
+            .bin_op = .{ .lhs = lhs, .rhs = zero },
+        });
+        s, over_body = try emitSelectCondBr(move s, move over_body, orig_inst, is_neg.toRef(), neg_one.toRef(), zero);
+    } else {
+        s, over_body, _ = try addInstToBody(move s, move over_body, .br, .{
+            .br = .{ .block_inst = orig_inst, .operand = zero },
+        });
+    }
+
+    var inbounds_body = ArrayList(Air.Inst.Index).init(gpa);
+    s, inbounds_body, const sh = try addInstToBody(move s, move inbounds_body, tag, .{
+        .bin_op = .{ .lhs = lhs, .rhs = rhs },
+    });
+    s, inbounds_body, _ = try addInstToBody(move s, move inbounds_body, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = sh.toRef() },
+    });
+
+    s, const cb_pl = try addCondBrPayload(move s, over_body.items(), inbounds_body.items(), .{});
+    s, body, _ = try addInstToBody(move s, move body, .cond_br, .{
+        .pl_op = .{ .operand = ge_bits.toRef(), .payload = cb_pl },
+    });
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = lhs_ty, .payload = blk_pl } } };
+}
+
+fn expandScalarDivCeil(
+    s_in: unique State,
+    orig_inst: Air.Inst.Index,
+    tag: Air.Inst.Tag,
+    ty: Type,
+    ip: &InternPool,
+    lhs: Air.Inst.Ref,
+    rhs: Air.Inst.Ref,
+) Allocator.Error!(unique State, Air.Inst.Data) {
+    const gpa = s_in.gpa;
+    var s = move s_in;
+    var body = ArrayList(Air.Inst.Index).init(gpa);
+
+    if (typeTag(ty, ip) == .float) {
+        const div_tag: Air.Inst.Tag = if (tag == .div_ceil_optimized) .div_float_optimized else .div_float;
+        s, body, const d = try addInstToBody(move s, move body, div_tag, .{
+            .bin_op = .{ .lhs = lhs, .rhs = rhs },
+        });
+        s, body, const c = try addInstToBody(move s, move body, .ceil, .{
+            .un_op = d.toRef(),
+        });
+        s, body, _ = try addInstToBody(move s, move body, .br, .{
+            .br = .{ .block_inst = orig_inst, .operand = c.toRef() },
+        });
+        s, const blk_pl = try addBlockBody(move s, body.items());
+        return .{ move s, .{ .ty_pl = .{ .ty = ty, .payload = blk_pl } } };
+    }
+
+    const is_signed = if (signednessAndBits(ty, ip)) |info| info.signed else false;
+    s, body, const q = try addInstToBody(move s, move body, .div_trunc, .{
+        .bin_op = .{ .lhs = lhs, .rhs = rhs },
+    });
+    s, body, const r = try addInstToBody(move s, move body, .rem, .{
+        .bin_op = .{ .lhs = lhs, .rhs = rhs },
+    });
+    s, body, const zero_inst = try addInstToBody(move s, move body, .xor, .{
+        .bin_op = .{ .lhs = lhs, .rhs = lhs },
+    });
+    const zero = zero_inst.toRef();
+    s, body, const r_nz = try addInstToBody(move s, move body, .cmp_neq, .{
+        .bin_op = .{ .lhs = r.toRef(), .rhs = zero },
+    });
+
+    const need_inc_ref: Air.Inst.Ref = if (!is_signed) r_nz.toRef() else blk: {
+        s, body, const sign_xor = try addInstToBody(move s, move body, .xor, .{
+            .bin_op = .{ .lhs = lhs, .rhs = rhs },
+        });
+        s, body, const same_sign = try addInstToBody(move s, move body, .cmp_gte, .{
+            .bin_op = .{ .lhs = sign_xor.toRef(), .rhs = zero },
+        });
+        s, body, const both = try addInstToBody(move s, move body, .bit_and, .{
+            .bin_op = .{ .lhs = r_nz.toRef(), .rhs = same_sign.toRef() },
+        });
+        break :blk both.toRef();
+    };
+
+    var inc_body = ArrayList(Air.Inst.Index).init(gpa);
+    s, inc_body, const neg_one = try addInstToBody(move s, move inc_body, .not, .{
+        .ty_op = .{ .ty = ty, .operand = zero },
+    });
+    s, inc_body, const one = try addInstToBody(move s, move inc_body, .sub_wrap, .{
+        .bin_op = .{ .lhs = zero, .rhs = neg_one.toRef() },
+    });
+    s, inc_body, const q_plus_1 = try addInstToBody(move s, move inc_body, .add, .{
+        .bin_op = .{ .lhs = q.toRef(), .rhs = one.toRef() },
+    });
+    s, inc_body, _ = try addInstToBody(move s, move inc_body, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = q_plus_1.toRef() },
+    });
+
+    s, const keep_br = try addInst(move s, .br, .{
+        .br = .{ .block_inst = orig_inst, .operand = q.toRef() },
+    });
+    const keep_slice = [1]Air.Inst.Index{keep_br};
+    s, const cb_pl = try addCondBrPayload(move s, inc_body.items(), &keep_slice, .{});
+    s, body, _ = try addInstToBody(move s, move body, .cond_br, .{
+        .pl_op = .{ .operand = need_inc_ref, .payload = cb_pl },
+    });
+
+    s, const blk_pl = try addBlockBody(move s, body.items());
+    return .{ move s, .{ .ty_pl = .{ .ty = ty, .payload = blk_pl } } };
+}
+
+// ---- Unit tests -------------------------------------------------------------------------------------
+
+fn idxOf(i: u32) Air.Inst.Index {
+    return @fromBackingInt(i);
+}
+
+fn makeAir(
+    gpa: Allocator,
+    tags_in: []Air.Inst.Tag,
+    datas_in: []Air.Inst.Data,
+    extra_in: []u32,
+) Allocator.Error!unique Air {
+    const tags = try gpa.dupe(Air.Inst.Tag, tags_in);
+    const datas = gpa.dupe(Air.Inst.Data, datas_in) catch |err| {
+        gpa.free(Air.Inst.Tag, move tags);
+        return err;
+    };
+    const ex = gpa.dupe(u32, extra_in) catch |err| {
+        gpa.free(Air.Inst.Tag, move tags);
+        gpa.free(Air.Inst.Data, move datas);
+        return err;
+    };
+    return .{
+        .alloc = gpa,
+        .inst_tags = move tags,
+        .inst_datas = move datas,
+        .extra = move ex,
+    };
+}
+
+test "Air.Legalize: scalarizes @Vector(4, u32) add and reduce when requested" {
+    const gpa = std.testing.allocator;
+    const ip = try InternPool.init(gpa);
+    const vec4_u32 = Type.fromInterned(.vector_4_u32_type);
+
+    // %0 = arg(@Vector(4, u32), 0)
+    // %1 = arg(@Vector(4, u32), 1)
+    // %2 = add(%0, %1)
+    // %3 = reduce(%2, .Add)
+    // %4 = ret(%3)
+    const tags = [_]Air.Inst.Tag{ .arg, .arg, .add, .reduce, .ret };
+    const datas = [_]Air.Inst.Data{
+        .{ .arg = .{ .ty = vec4_u32, .gir_param_index = 0 } },
+        .{ .arg = .{ .ty = vec4_u32, .gir_param_index = 1 } },
+        .{ .bin_op = .{ .lhs = idxOf(0).toRef(), .rhs = idxOf(1).toRef() } },
+        .{ .reduce = .{ .operand = idxOf(2).toRef(), .operation = .Add } },
+        .{ .un_op = idxOf(3).toRef() },
+    };
+    const extra = [_]u32{ 1, 5, 0, 1, 2, 3, 4 };
+
+    const air0 = try makeAir(gpa, &tags, &datas, &extra);
+    const feats = Features.initMany(&.{ scalarize(.add), scalarize(.reduce) });
+
+    const air1 = try legalize(gpa, move air0, &ip, feats);
+    defer air1.deinit();
+
+    // Both %2 and %3 were rewritten into `.block`s, and scalar `.array_elem_val` + `.aggregate_init` + `.add_wrap` were emitted!
+    try std.testing.expectEqual(Air.Inst.Tag.block, air1.instTag(idxOf(2)));
+    try std.testing.expectEqual(Air.Inst.Tag.block, air1.instTag(idxOf(3)));
+    try std.testing.expect(air1.instCount() > 5);
+
+    var saw_elem_extract = false;
+    var saw_agg_init = false;
+    for (air1.instTags()) |t| {
+        if (t == .array_elem_val) saw_elem_extract = true;
+        if (t == .aggregate_init) saw_agg_init = true;
+    }
+    try std.testing.expect(saw_elem_extract);
+    try std.testing.expect(saw_agg_init);
+}
+
+test "Air.Legalize: expands saturating arithmetic, shift unsplat, and div_ceil" {
+    const gpa = std.testing.allocator;
+    const ip = try InternPool.init(gpa);
+    const vec4_u32 = Type.fromInterned(.vector_4_u32_type);
+
+    // %0 = arg(i32, 0)
+    // %1 = arg(i32, 1)
+    // %2 = add_sat(%0, %1)
+    // %3 = div_ceil(%2, %1)
+    // %4 = arg(@Vector(4, u32), 2)
+    // %5 = arg(u32, 3)
+    // %6 = splat(@Vector(4, u32), %5)
+    // %7 = shl_sat(%4, %6)  -- tests unsplat_shift_rhs + scalarize_shl_sat + expand_shl_sat!
+    // %8 = ret(%3)
+    const tags = [_]Air.Inst.Tag{
+        .arg, .arg,   .add_sat, .div_ceil, .arg,
+        .arg, .splat, .shl_sat, .ret,
+    };
+    const datas = [_]Air.Inst.Data{
+        .{ .arg = .{ .ty = Type.i32, .gir_param_index = 0 } },
+        .{ .arg = .{ .ty = Type.i32, .gir_param_index = 1 } },
+        .{ .bin_op = .{ .lhs = idxOf(0).toRef(), .rhs = idxOf(1).toRef() } },
+        .{ .bin_op = .{ .lhs = idxOf(2).toRef(), .rhs = idxOf(1).toRef() } },
+        .{ .arg = .{ .ty = vec4_u32, .gir_param_index = 2 } },
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 3 } },
+        .{ .ty_op = .{ .ty = vec4_u32, .operand = idxOf(5).toRef() } },
+        .{ .bin_op = .{ .lhs = idxOf(4).toRef(), .rhs = idxOf(6).toRef() } },
+        .{ .un_op = idxOf(3).toRef() },
+    };
+    const extra = [_]u32{ 1, 9, 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+
+    const air0 = try makeAir(gpa, &tags, &datas, &extra);
+    const feats = Features.initMany(&.{
+        .expand_add_sat,
+        .expand_div_ceil,
+        .unsplat_shift_rhs,
+        .expand_shl_sat,
+    });
+
+    const air1 = try legalize(gpa, move air0, &ip, feats);
+    defer air1.deinit();
+
+    // No `.add_sat`, `.div_ceil`, or `.shl_sat` instructions remain anywhere!
+    for (air1.instTags()) |t| {
+        try std.testing.expect(t != .add_sat);
+        try std.testing.expect(t != .div_ceil);
+        try std.testing.expect(t != .shl_sat);
+    }
+}
+
+test "Air.Legalize: expands sub_sat, mul_sat, oversize shifts, cmp_vector, and select" {
+    const gpa = std.testing.allocator;
+    var ip = try InternPool.init(gpa);
+    ip, const vec4_bool_ip = try ip.get(.{ .vector_type = .{ .len = 4, .child = .bool_type } });
+    const vec4_bool = Type.fromInterned(vec4_bool_ip);
+    const vec4_i32 = Type.fromInterned(.vector_4_i32_type);
+
+    // %0 = arg(u32, 0)
+    // %1 = arg(u32, 1)
+    // %2 = sub_sat(%0, %1)
+    // %3 = mul_sat(%2, %1)
+    // %4 = shr(%3, %1)
+    // %5 = arg(@Vector(4, i32), 2)
+    // %6 = arg(@Vector(4, i32), 3)
+    // %7 = cmp_vector(lt, %5, %6) -> @Vector(4, bool)
+    // %8 = select(i32, %7, %5, %6) -> @Vector(4, i32)
+    // %9 = ret(%4)
+    const tags = [_]Air.Inst.Tag{
+        .arg, .arg, .sub_sat,    .mul_sat, .shr,
+        .arg, .arg, .cmp_vector, .select,  .ret,
+    };
+    const datas = [_]Air.Inst.Data{
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 0 } },
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 1 } },
+        .{ .bin_op = .{ .lhs = idxOf(0).toRef(), .rhs = idxOf(1).toRef() } },
+        .{ .bin_op = .{ .lhs = idxOf(2).toRef(), .rhs = idxOf(1).toRef() } },
+        .{ .bin_op = .{ .lhs = idxOf(3).toRef(), .rhs = idxOf(1).toRef() } },
+        .{ .arg = .{ .ty = vec4_i32, .gir_param_index = 2 } },
+        .{ .arg = .{ .ty = vec4_i32, .gir_param_index = 3 } },
+        .{ .ty_pl = .{ .ty = vec4_bool, .payload = 12 } },
+        .{ .pl_op = .{ .operand = idxOf(7).toRef(), .payload = 15 } },
+        .{ .un_op = idxOf(4).toRef() },
+    };
+    const extra = [_]u32{
+        1,
+        10,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        // [12..15] VectorCmp: lhs=%5, rhs=%6, op=.lt
+        @backingInt(idxOf(5).toRef()),
+        @backingInt(idxOf(6).toRef()),
+        @backingInt(math.CompareOperator.lt),
+        // [15..17] Bin for select: lhs=%5, rhs=%6
+        @backingInt(idxOf(5).toRef()),
+        @backingInt(idxOf(6).toRef()),
+    };
+
+    const air0 = try makeAir(gpa, &tags, &datas, &extra);
+    const feats = Features.initMany(&.{
+        .expand_sub_sat,
+        .expand_mul_sat,
+        .expand_oversize_shifts,
+        scalarize(.cmp_vector),
+        scalarize(.select),
+    });
+
+    const air1 = try legalize(gpa, move air0, &ip, feats);
+    defer air1.deinit();
+
+    for (air1.instTags()) |t| {
+        try std.testing.expect(t != .sub_sat);
+        try std.testing.expect(t != .mul_sat);
+        try std.testing.expect(t != .cmp_vector);
+        try std.testing.expect(t != .select);
+    }
+    try std.testing.expectEqual(Air.Inst.Tag.block, air1.instTag(idxOf(4)));
+}

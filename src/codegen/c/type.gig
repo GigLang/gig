@@ -1,0 +1,1000 @@
+//! Pure-Gig C11 canonical type renderer and dependency-ordered definition emitter (`src/codegen/c/type.gig`).
+//!
+//! Renders canonical C11 type names for any `InternPool.Index` / `Type` (unwrapping
+//! Gig `unique` and `frozen` qualifiers transparently) and tracks complete vs.
+//! forward-only C11 type dependencies so forward declarations, function typedefs,
+//! and `struct` / `union` definitions are emitted with zero C11 incomplete-type
+//! ordering bugs.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const AutoHashMap = std.AutoHashMap;
+const Writer = std.Io.Writer;
+
+const InternPool = @import("../../InternPool.gig");
+const Type = @import("../../Type.gig");
+const Value = @import("../../Value.gig");
+const target_util = @import("../../target.gig");
+
+/// Unwraps any `unique` or `frozen` Gig type qualifiers.
+pub fn unwrapType(ty: Type, ip: &InternPool) Type {
+    return Type.fromInterned(ip.unwrapGigQual(ty.toIntern()));
+}
+
+pub const TypeKind = enum {
+    void,
+    noreturn,
+    bool,
+    int,
+    float,
+    pointer,
+    array,
+    vector,
+    @"struct",
+    tuple,
+    @"enum",
+    @"union",
+    optional,
+    error_union,
+    error_set,
+    @"fn",
+    @"opaque",
+    other,
+};
+
+/// Classifies `ty` directly from `InternPool` (unwrapping Gig `unique`/`frozen` qualifiers).
+pub fn classifyType(ty: Type, ip: &InternPool) TypeKind {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .simple_type => |s| switch (s) {
+            .void => .void,
+            .noreturn => .noreturn,
+            .bool => .bool,
+            .usize,
+            .isize,
+            .c_char,
+            .c_short,
+            .c_ushort,
+            .c_int,
+            .c_uint,
+            .c_long,
+            .c_ulong,
+            .c_longlong,
+            .c_ulonglong,
+            => .int,
+            .f16, .f32, .f64, .f80, .f128, .c_longdouble => .float,
+            .anyerror, .adhoc_inferred_error_set => .error_set,
+            .anyopaque => .@"opaque",
+            else => .other,
+        },
+        .int_type => .int,
+        .ptr_type => .pointer,
+        .array_type => .array,
+        .vector_type => .vector,
+        .struct_type => .@"struct",
+        .tuple_type => .tuple,
+        .enum_type => .@"enum",
+        .union_type => .@"union",
+        .opt_type => .optional,
+        .error_union_type => .error_union,
+        .error_set_type, .inferred_error_set_type => .error_set,
+        .func_type => .@"fn",
+        .opaque_type => .@"opaque",
+        else => .other,
+    };
+}
+
+/// Returns `true` when `ty` is an optional `?P` whose runtime representation in C11
+/// is a nullable pointer (`NULL` == `null`), i.e. `P` is a non-slice, non-`allowzero` pointer.
+pub fn isNullablePtrOptional(ty: Type, ip: &InternPool) bool {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .opt_type => |child| switch (ip.indexToKey(ip.unwrapGigQual(child))) {
+            .ptr_type => |p| p.flags.size != .slice and !p.flags.is_allowzero,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Canonical power-of-two C backing width (`8`, `16`, `32`, `64`, or `128`) for `1..128`-bit integers.
+pub fn intBackingBits(bits: u16) u16 {
+    if (bits <= 8) return 8;
+    if (bits <= 16) return 16;
+    if (bits <= 32) return 32;
+    if (bits <= 64) return 64;
+    if (bits <= 128) return 128;
+    return bits;
+}
+
+/// Returns `true` if an integer width `bits` (`1..128`) requires explicit bitmasking / sign-extension in C.
+pub fn isNonPow2Int(bits: u16) bool {
+    return switch (bits) {
+        0, 8, 16, 32, 64, 128 => false,
+        else => bits < 128,
+    };
+}
+
+pub fn unsignedBackingCName(bits: u16) []u8 {
+    if (bits <= 8) return "uint8_t";
+    if (bits <= 16) return "uint16_t";
+    if (bits <= 32) return "uint32_t";
+    if (bits <= 64) return "uint64_t";
+    return "unsigned __int128";
+}
+
+pub fn signedBackingCName(bits: u16) []u8 {
+    if (bits <= 8) return "int8_t";
+    if (bits <= 16) return "int16_t";
+    if (bits <= 32) return "int32_t";
+    if (bits <= 64) return "int64_t";
+    return "__int128";
+}
+
+pub fn intCName(signedness: std.lang.Signedness, bits: u16) []u8 {
+    return switch (signedness) {
+        .unsigned => unsignedBackingCName(bits),
+        .signed => signedBackingCName(bits),
+    };
+}
+
+pub fn isCKeyword(ident: []u8) bool {
+    const keywords = [_][]u8{
+        "auto",       "bool",      "break",          "case",          "char",
+        "const",      "continue",  "default",        "do",            "double",
+        "else",       "enum",      "extern",         "false",         "float",
+        "for",        "goto",      "if",             "inline",        "int",
+        "long",       "register",  "restrict",       "return",        "short",
+        "signed",     "sizeof",    "static",         "struct",        "switch",
+        "true",       "typedef",   "union",          "unsigned",      "void",
+        "volatile",   "while",     "alignas",        "alignof",       "errno",
+        "main",       "memcpy",    "memmove",        "memset",        "_Alignas",
+        "_Alignof",   "_Atomic",   "_Bool",          "_Complex",      "_Generic",
+        "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local",
+    };
+    for (keywords) |kw| {
+        if (mem.eql(u8, ident, kw)) return true;
+    }
+    return false;
+}
+
+fn isIdentStart(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z');
+}
+
+fn isIdentContinue(c: u8) bool {
+    return isIdentStart(c) or (c >= '0' and c <= '9') or c == '_';
+}
+
+/// Writes `raw_name` as a valid, collision-free C11 identifier.
+pub fn writeSanitizedIdent(raw_name: []u8, w: &Writer) Writer.Error!void {
+    if (raw_name.len == 0) {
+        return w.writeAll("f_empty");
+    }
+    var all_plain = isIdentStart(raw_name[0]);
+    if (all_plain) {
+        for (raw_name[1..]) |c| {
+            if (!isIdentContinue(c)) {
+                all_plain = false;
+                break;
+            }
+        }
+    }
+    if (all_plain and !isCKeyword(raw_name)) {
+        return w.writeAll(raw_name);
+    }
+    try w.writeAll("f_");
+    const hex = "0123456789abcdef";
+    for (raw_name) |c| {
+        if (isIdentContinue(c)) {
+            try w.writeByte(c);
+        } else {
+            try w.writeAll("_x");
+            try w.writeByte(hex[c >> 4]);
+            try w.writeByte(hex[c & 0x0f]);
+        }
+    }
+}
+
+/// Deterministic C struct field identifier for `StructType` field `field_index`.
+pub fn writeStructFieldName(ip: &InternPool, st: &InternPool.StructType, field_index: usize, w: &Writer) Writer.Error!void {
+    const names = ip.extraSlice(st.field_names);
+    if (field_index < names.len) {
+        const raw_name = ip.getString(@fromBackingInt(names[field_index]));
+        var dup_count: usize = 0;
+        for (names[0..field_index]) |prev_raw| {
+            if (mem.eql(u8, ip.getString(@fromBackingInt(prev_raw)), raw_name)) {
+                dup_count += 1;
+            }
+        }
+        try writeSanitizedIdent(raw_name, w);
+        if (dup_count > 0) {
+            try w.print("_{d}", .{field_index});
+        }
+        return;
+    }
+    try w.print("f{d}", .{field_index});
+}
+
+/// Deterministic C union field identifier for `UnionType` field `field_index`.
+pub fn writeUnionFieldName(ip: &InternPool, ut: &InternPool.UnionType, field_index: usize, w: &Writer) Writer.Error!void {
+    const names = ip.extraSlice(ut.field_names);
+    if (field_index < names.len) {
+        const raw_name = ip.getString(@fromBackingInt(names[field_index]));
+        return writeSanitizedIdent(raw_name, w);
+    }
+    try w.print("f{d}", .{field_index});
+}
+
+pub fn structFieldHasRuntimeBits(ip: &InternPool, st: &InternPool.StructType, field_index: usize) bool {
+    if (field_index < 64 and ((st.comptime_bits >> @intCast(field_index)) & 1) != 0) return false;
+    const ft = ip.indexAt(st.field_types, field_index);
+    if (ft == .none) return false;
+    return Type.fromInterned(ft).hasRuntimeBits(ip);
+}
+
+pub fn tupleFieldHasRuntimeBits(ip: &InternPool, tup: InternPool.Key.TupleType, field_index: usize) bool {
+    if (field_index < tup.values.len and ip.indexAt(tup.values, field_index) != .none) return false;
+    const ft = ip.indexAt(tup.types, field_index);
+    if (ft == .none) return false;
+    return Type.fromInterned(ft).hasRuntimeBits(ip);
+}
+
+pub fn unionHasRuntimeTag(ip: &InternPool, ut: &InternPool.UnionType) bool {
+    if (!ut.has_runtime_tag or ut.tag_ty == .none) return false;
+    return Type.fromInterned(ut.tag_ty).hasRuntimeBits(ip);
+}
+
+/// Writes the C11 pointee + pointer qualifiers (`T const *`, `T *`, `void const *`, `gig_fn_<id> *`)
+/// for a pointer or slice `.ptr` field pointing to `child_idx`.
+pub fn writePointeePtrType(
+    child_idx: InternPool.Index,
+    is_const: bool,
+    is_volatile: bool,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) Writer.Error!void {
+    const child_base = ip.unwrapGigQual(child_idx);
+    switch (ip.indexToKey(child_base)) {
+        .func_type => {
+            // Function typedefs in C11 must not carry `const` (`-Wignored-qualifiers`).
+            try w.print("gig_fn_{d} ", .{@backingInt(child_base)});
+            if (is_volatile) try w.writeAll("volatile ");
+            try w.writeByte('*');
+        },
+        .opaque_type => {
+            try w.writeAll("void");
+            if (is_const) try w.writeAll(" const");
+            if (is_volatile) try w.writeAll(" volatile");
+            try w.writeAll(" *");
+        },
+        .simple_type => |s| switch (s) {
+            .anyopaque, .void, .noreturn, .null_type, .undefined_type, .type, .comptime_int, .comptime_float, .enum_literal, .generic_poison => {
+                try w.writeAll("void");
+                if (is_const) try w.writeAll(" const");
+                if (is_volatile) try w.writeAll(" volatile");
+                try w.writeAll(" *");
+            },
+            else => {
+                try writeType(Type.fromInterned(child_base), ip, tgt, w);
+                if (is_const) try w.writeAll(" const");
+                if (is_volatile) try w.writeAll(" volatile");
+                try w.writeAll(" *");
+            },
+        },
+        else => {
+            const child_ty = Type.fromInterned(child_base);
+            if (!child_ty.hasRuntimeBits(ip)) {
+                try w.writeAll("void");
+            } else {
+                try writeType(child_ty, ip, tgt, w);
+            }
+            if (is_const) try w.writeAll(" const");
+            if (is_volatile) try w.writeAll(" volatile");
+            try w.writeAll(" *");
+        },
+    }
+}
+
+/// Writes the canonical C11 type expression for `ty` (unwrapping `unique`/`frozen` transparently).
+pub fn writeType(ty: Type, ip: &InternPool, tgt: &std.Target, w: &Writer) Writer.Error!void {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    switch (ip.indexToKey(base)) {
+        .gig_qual_type => unreachable,
+        .simple_type => |s| switch (s) {
+            .void, .noreturn, .anyopaque, .type, .comptime_int, .comptime_float, .null_type, .undefined_type, .enum_literal, .generic_poison => try w.writeAll("void"),
+            .bool => try w.writeAll("bool"),
+            .usize => try w.writeAll("uintptr_t"),
+            .isize => try w.writeAll("intptr_t"),
+            .c_char => try w.writeAll("char"),
+            .c_short => try w.writeAll("short"),
+            .c_ushort => try w.writeAll("unsigned short"),
+            .c_int => try w.writeAll("int"),
+            .c_uint => try w.writeAll("unsigned int"),
+            .c_long => try w.writeAll("long"),
+            .c_ulong => try w.writeAll("unsigned long"),
+            .c_longlong => try w.writeAll("long long"),
+            .c_ulonglong => try w.writeAll("unsigned long long"),
+            .c_longdouble => try w.writeAll("long double"),
+            .f16, .f32 => try w.writeAll("float"),
+            .f64 => try w.writeAll("double"),
+            .f80, .f128 => try w.writeAll("long double"),
+            .anyerror, .adhoc_inferred_error_set => try w.writeAll("uint16_t"),
+        },
+        .int_type => |it| {
+            if (it.bits == 0) {
+                try w.writeAll("uint8_t");
+            } else if (it.bits <= 128) {
+                try w.writeAll(intCName(it.signedness, it.bits));
+            } else {
+                try w.print("struct gig_bigint_{d}", .{@backingInt(base)});
+            }
+        },
+        .error_set_type, .inferred_error_set_type => try w.writeAll("uint16_t"),
+        .enum_type => {
+            const et = ip.loadEnumType(base);
+            const tag_base = ip.unwrapGigQual(et.tag_ty);
+            if (!Type.fromInterned(tag_base).hasRuntimeBits(ip)) {
+                try w.writeAll("uint8_t");
+            } else {
+                try writeType(Type.fromInterned(tag_base), ip, tgt, w);
+            }
+        },
+        .ptr_type => |p| switch (p.flags.size) {
+            .slice => try w.print("gig_slice_{d}", .{@backingInt(base)}),
+            .one, .many, .c => try writePointeePtrType(p.child, p.flags.is_const, p.flags.is_volatile, ip, tgt, w),
+        },
+        .array_type => try w.print("gig_arr_{d}", .{@backingInt(base)}),
+        .vector_type => try w.print("gig_vec_{d}", .{@backingInt(base)}),
+        .struct_type => |struct_id| {
+            const st = ip.loadStructType(base);
+            if (st.layout == .@"packed" and st.backing_int_ty != .none) {
+                return writeType(Type.fromInterned(st.backing_int_ty), ip, tgt, w);
+            }
+            try w.print("struct gig_S_{d}", .{struct_id});
+        },
+        .tuple_type => try w.print("struct gig_tup_{d}", .{@backingInt(base)}),
+        .union_type => |union_id| try w.print("struct gig_U_{d}", .{union_id}),
+        .opt_type => |child| {
+            if (isNullablePtrOptional(ty, ip)) {
+                return writeType(Type.fromInterned(child), ip, tgt, w);
+            }
+            try w.print("struct gig_opt_{d}", .{@backingInt(base)});
+        },
+        .error_union_type => try w.print("struct gig_eu_{d}", .{@backingInt(base)}),
+        .func_type => try w.print("gig_fn_{d}", .{@backingInt(base)}),
+        .opaque_type, .anyframe_type => try w.writeAll("void"),
+        else => unreachable,
+    }
+}
+
+/// Writes the C11 return type of a function returning `ret_ty` (`void` when `!hasRuntimeBits`).
+pub fn writeReturnType(ret_ty: Type, ip: &InternPool, tgt: &std.Target, w: &Writer) Writer.Error!void {
+    if (!ret_ty.hasRuntimeBits(ip)) {
+        return w.writeAll("void");
+    }
+    return writeType(ret_ty, ip, tgt, w);
+}
+
+pub const Formatter = struct {
+    ty: Type,
+    ip: &InternPool,
+    tgt: &std.Target,
+
+    pub fn format(self: Formatter, w: &Writer) Writer.Error!void {
+        try writeType(self.ty, self.ip, self.tgt, w);
+    }
+};
+
+pub fn fmtType(ty: Type, ip: &InternPool, tgt: &std.Target) Formatter {
+    return .{ .ty = ty, .ip = ip, .tgt = tgt };
+}
+
+pub fn renderTypeAlloc(gpa: Allocator, ty: Type, ip: &InternPool, tgt: &std.Target) Allocator.Error!unique OwnedSlice(u8) {
+    const aw = try Writer.Allocating.init(gpa);
+    {
+        const w = aw.writer();
+        w.print("{f}", .{fmtType(ty, ip, tgt)}) catch return error.OutOfMemory;
+    }
+    return aw.toOwnedSlice();
+}
+
+/// Tracks all `InternPool.Index` types referenced across a translation unit and emits
+/// forward `typedef struct` declarations, function `typedef`s, and topologically sorted
+/// complete `struct` / `union` definitions in C11 dependency order.
+pub const TypeGraph = struct {
+    gpa: Allocator,
+    seen: unique AutoHashMap(InternPool.Index, void),
+    composite_types: unique ArrayList(InternPool.Index),
+    func_types: unique ArrayList(InternPool.Index),
+
+    pub fn init(gpa: Allocator) unique TypeGraph {
+        return .{
+            .gpa = gpa,
+            .seen = AutoHashMap(InternPool.Index, void).init(gpa),
+            .composite_types = ArrayList(InternPool.Index).init(gpa),
+            .func_types = ArrayList(InternPool.Index).init(gpa),
+        };
+    }
+
+    fn appendComposite(tg_in: unique TypeGraph, base: InternPool.Index) Allocator.Error!unique TypeGraph {
+        const gpa = tg_in.gpa;
+        const seen = move tg_in.seen;
+        const composites = try tg_in.composite_types.append(base);
+        const funcs = move tg_in.func_types;
+        return .{
+            .gpa = gpa,
+            .seen = move seen,
+            .composite_types = move composites,
+            .func_types = move funcs,
+        };
+    }
+
+    fn appendFunc(tg_in: unique TypeGraph, base: InternPool.Index) Allocator.Error!unique TypeGraph {
+        const gpa = tg_in.gpa;
+        const seen = move tg_in.seen;
+        const composites = move tg_in.composite_types;
+        const funcs = try tg_in.func_types.append(base);
+        return .{
+            .gpa = gpa,
+            .seen = move seen,
+            .composite_types = move composites,
+            .func_types = move funcs,
+        };
+    }
+
+    /// Registers `ty` and all transitively reachable child types.
+    pub fn trackType(tg_in: unique TypeGraph, ty: Type, ip: &InternPool) region(tg_in) Allocator.Error!unique TypeGraph {
+        return trackIndex(move tg_in, ty.toIntern(), ip);
+    }
+
+    pub fn trackIndex(tg_in: unique TypeGraph, idx: InternPool.Index, ip: &InternPool) region(tg_in) Allocator.Error!unique TypeGraph {
+        if (idx == .none) return tg_in;
+        const base = ip.unwrapGigQual(idx);
+        if (base == .none) return tg_in;
+        if (tg_in.seen.contains(base)) return tg_in;
+
+        const gpa = tg_in.gpa;
+        const next_seen = try tg_in.seen.put(base, {});
+        const init_composites = move tg_in.composite_types;
+        const init_funcs = move tg_in.func_types;
+        var tg: unique TypeGraph = .{
+            .gpa = gpa,
+            .seen = move next_seen,
+            .composite_types = move init_composites,
+            .func_types = move init_funcs,
+        };
+
+        switch (ip.indexToKey(base)) {
+            .gig_qual_type => unreachable,
+            .simple_type, .error_set_type, .inferred_error_set_type, .opaque_type, .anyframe_type => {},
+            .int_type => |it| {
+                if (it.bits > 128) {
+                    tg = try appendComposite(move tg, base);
+                }
+            },
+            .enum_type => {
+                const et = ip.loadEnumType(base);
+                tg = try tg.trackIndex(et.tag_ty, ip);
+            },
+            .ptr_type => |p| {
+                tg = try tg.trackIndex(p.child, ip);
+                if (p.flags.size == .slice) {
+                    tg = try appendComposite(move tg, base);
+                }
+            },
+            .array_type => |a| {
+                tg = try tg.trackIndex(a.child, ip);
+                tg = try appendComposite(move tg, base);
+            },
+            .vector_type => |v| {
+                tg = try tg.trackIndex(v.child, ip);
+                tg = try appendComposite(move tg, base);
+            },
+            .struct_type => {
+                const st = ip.loadStructType(base);
+                if (st.layout == .@"packed" and st.backing_int_ty != .none) {
+                    tg = try tg.trackIndex(st.backing_int_ty, ip);
+                } else {
+                    const ft_len = st.field_types.len;
+                    var i: usize = 0;
+                    while (i < ft_len) : (i += 1) {
+                        if (!structFieldHasRuntimeBits(ip, st, i)) continue;
+                        tg = try tg.trackIndex(ip.indexAt(st.field_types, i), ip);
+                    }
+                    tg = try appendComposite(move tg, base);
+                }
+            },
+            .tuple_type => |tup| {
+                var i: usize = 0;
+                while (i < tup.types.len) : (i += 1) {
+                    if (!tupleFieldHasRuntimeBits(ip, tup, i)) continue;
+                    tg = try tg.trackIndex(ip.indexAt(tup.types, i), ip);
+                }
+                tg = try appendComposite(move tg, base);
+            },
+            .union_type => {
+                const ut = ip.loadUnionType(base);
+                if (ut.tag_ty != .none) {
+                    tg = try tg.trackIndex(ut.tag_ty, ip);
+                }
+                const ft_len = ut.field_types.len;
+                var i: usize = 0;
+                while (i < ft_len) : (i += 1) {
+                    const ft = ip.indexAt(ut.field_types, i);
+                    if (ft != .none and Type.fromInterned(ft).hasRuntimeBits(ip)) {
+                        tg = try tg.trackIndex(ft, ip);
+                    }
+                }
+                tg = try appendComposite(move tg, base);
+            },
+            .opt_type => |child| {
+                tg = try tg.trackIndex(child, ip);
+                if (!isNullablePtrOptional(Type.fromInterned(base), ip)) {
+                    tg = try appendComposite(move tg, base);
+                }
+            },
+            .error_union_type => |eu| {
+                tg = try tg.trackIndex(eu.error_set_type, ip);
+                tg = try tg.trackIndex(eu.payload_type, ip);
+                tg = try appendComposite(move tg, base);
+            },
+            .func_type => |ft| {
+                tg = try tg.trackIndex(ft.return_type, ip);
+                var i: usize = 0;
+                while (i < ft.param_types.len) : (i += 1) {
+                    if (i < 32 and ft.paramIsComptime(@intCast(i))) continue;
+                    const pt = ip.indexAt(ft.param_types, i);
+                    if (pt != .none and Type.fromInterned(pt).hasRuntimeBits(ip)) {
+                        tg = try tg.trackIndex(pt, ip);
+                    }
+                }
+                tg = try appendFunc(move tg, base);
+            },
+            else => {},
+        }
+        return tg;
+    }
+
+    /// Emits Phase 1a (`typedef struct` forward decls), Phase 1b (function `typedef`s),
+    /// and Phase 2 (topologically sorted complete `struct` definitions) to `w`.
+    pub fn emitDefinitions(tg: &TypeGraph, ip: &InternPool, tgt: &std.Target, w: &Writer) (Allocator.Error || Writer.Error)!void {
+        const composites = tg.composite_types.items();
+        const funcs = tg.func_types.items();
+
+        // Phase 1a: Forward-declare all composite structs so pointers, slices, and function
+        // prototypes can reference any aggregate before its body is defined.
+        for (composites) |base| {
+            try emitForwardDecl(base, ip, w);
+        }
+        if (composites.len > 0) try w.writeByte('\n');
+
+        // Phase 1b: Emit function typedefs (`typedef Ret gig_fn_<id>(Params...);`).
+        for (funcs) |fn_base| {
+            try emitFuncTypedef(fn_base, ip, tgt, w);
+        }
+        if (funcs.len > 0) try w.writeByte('\n');
+
+        // Phase 2: Post-order DFS over by-value dependencies for complete struct bodies.
+        var emitted = AutoHashMap(InternPool.Index, u8).init(tg.gpa);
+        var order = ArrayList(InternPool.Index).init(tg.gpa);
+        for (composites) |base| {
+            emitted, order = try visitByValueDeps(base, ip, move emitted, move order);
+        }
+
+        for (order.items()) |base| {
+            try emitCompleteDef(base, ip, tgt, w);
+        }
+        if (order.len > 0) try w.writeByte('\n');
+    }
+
+    pub fn emitDefinitionsAlloc(tg: &TypeGraph, ip: &InternPool, tgt: &std.Target) Allocator.Error!unique OwnedSlice(u8) {
+        const aw = try Writer.Allocating.init(tg.gpa);
+        {
+            const w = aw.writer();
+            tg.emitDefinitions(ip, tgt, &w) catch return error.OutOfMemory;
+        }
+        return aw.toOwnedSlice();
+    }
+};
+
+fn isTrackedComposite(base: InternPool.Index, ip: &InternPool) bool {
+    return switch (ip.indexToKey(base)) {
+        .int_type => |it| it.bits > 128,
+        .ptr_type => |p| p.flags.size == .slice,
+        .array_type, .vector_type, .tuple_type, .union_type, .error_union_type => true,
+        .struct_type => blk: {
+            const st = ip.loadStructType(base);
+            break :blk !(st.layout == .@"packed" and st.backing_int_ty != .none);
+        },
+        .opt_type => !isNullablePtrOptional(Type.fromInterned(base), ip),
+        else => false,
+    };
+}
+
+fn visitByValueDeps(
+    idx: InternPool.Index,
+    ip: &InternPool,
+    visited_in: unique AutoHashMap(InternPool.Index, u8),
+    order_in: unique ArrayList(InternPool.Index),
+) Allocator.Error!(unique AutoHashMap(InternPool.Index, u8), unique ArrayList(InternPool.Index)) {
+    if (idx == .none) return .{ move visited_in, move order_in };
+    const base = ip.unwrapGigQual(idx);
+    if (!isTrackedComposite(base, ip)) return .{ move visited_in, move order_in };
+    if (visited_in.get(base)) |state| {
+        // state 1 = visiting (defensive cycle guard), state 2 = visited
+        _ = state;
+        return .{ move visited_in, move order_in };
+    }
+
+    var visited = try visited_in.put(base, 1);
+    var order = move order_in;
+
+    switch (ip.indexToKey(base)) {
+        .ptr_type => {
+            // Slice `.ptr` is a pointer, NOT a by-value struct member!
+        },
+        .int_type => {},
+        .array_type => |a| {
+            visited, order = try visitByValueDeps(a.child, ip, move visited, move order);
+        },
+        .vector_type => |v| {
+            visited, order = try visitByValueDeps(v.child, ip, move visited, move order);
+        },
+        .struct_type => {
+            const st = ip.loadStructType(base);
+            var i: usize = 0;
+            while (i < st.field_types.len) : (i += 1) {
+                if (!structFieldHasRuntimeBits(ip, st, i)) continue;
+                visited, order = try visitByValueDeps(ip.indexAt(st.field_types, i), ip, move visited, move order);
+            }
+        },
+        .tuple_type => |tup| {
+            var i: usize = 0;
+            while (i < tup.types.len) : (i += 1) {
+                if (!tupleFieldHasRuntimeBits(ip, tup, i)) continue;
+                visited, order = try visitByValueDeps(ip.indexAt(tup.types, i), ip, move visited, move order);
+            }
+        },
+        .union_type => {
+            const ut = ip.loadUnionType(base);
+            var i: usize = 0;
+            while (i < ut.field_types.len) : (i += 1) {
+                const ft = ip.indexAt(ut.field_types, i);
+                if (ft != .none and Type.fromInterned(ft).hasRuntimeBits(ip)) {
+                    visited, order = try visitByValueDeps(ft, ip, move visited, move order);
+                }
+            }
+        },
+        .opt_type => |child| {
+            if (Type.fromInterned(child).hasRuntimeBits(ip)) {
+                visited, order = try visitByValueDeps(child, ip, move visited, move order);
+            }
+        },
+        .error_union_type => |eu| {
+            if (Type.fromInterned(eu.payload_type).hasRuntimeBits(ip)) {
+                visited, order = try visitByValueDeps(eu.payload_type, ip, move visited, move order);
+            }
+        },
+        else => {},
+    }
+
+    visited = try visited.put(base, 2);
+    order = try order.append(base);
+    return .{ move visited, move order };
+}
+
+fn emitForwardDecl(base: InternPool.Index, ip: &InternPool, w: &Writer) Writer.Error!void {
+    const id = @backingInt(base);
+    switch (ip.indexToKey(base)) {
+        .int_type => try w.print("typedef struct gig_bigint_{d} gig_bigint_{d};\n", .{ id, id }),
+        .ptr_type => try w.print("typedef struct gig_slice_{d} gig_slice_{d};\n", .{ id, id }),
+        .array_type => try w.print("typedef struct gig_arr_{d} gig_arr_{d};\n", .{ id, id }),
+        .vector_type => try w.print("typedef struct gig_vec_{d} gig_vec_{d};\n", .{ id, id }),
+        .struct_type => |sid| try w.print("typedef struct gig_S_{d} gig_S_{d};\n", .{ sid, sid }),
+        .tuple_type => try w.print("typedef struct gig_tup_{d} gig_tup_{d};\n", .{ id, id }),
+        .union_type => |uid| try w.print("typedef struct gig_U_{d} gig_U_{d};\n", .{ uid, uid }),
+        .opt_type => try w.print("typedef struct gig_opt_{d} gig_opt_{d};\n", .{ id, id }),
+        .error_union_type => try w.print("typedef struct gig_eu_{d} gig_eu_{d};\n", .{ id, id }),
+        else => {},
+    }
+}
+
+fn emitFuncTypedef(fn_base: InternPool.Index, ip: &InternPool, tgt: &std.Target, w: &Writer) Writer.Error!void {
+    const ft = ip.indexToKey(fn_base).func_type;
+    try w.writeAll("typedef ");
+    try writeReturnType(Type.fromInterned(ft.return_type), ip, tgt, w);
+    try w.print(" gig_fn_{d}(", .{@backingInt(fn_base)});
+
+    var emitted_params: usize = 0;
+    var i: usize = 0;
+    while (i < ft.param_types.len) : (i += 1) {
+        if (i < 32 and ft.paramIsComptime(@intCast(i))) continue;
+        const pt = Type.fromInterned(ip.indexAt(ft.param_types, i));
+        if (!pt.hasRuntimeBits(ip)) continue;
+        if (emitted_params > 0) try w.writeAll(", ");
+        try writeType(pt, ip, tgt, w);
+        emitted_params += 1;
+    }
+    if (ft.is_var_args) {
+        if (emitted_params > 0) try w.writeAll(", ...");
+    } else if (emitted_params == 0) {
+        try w.writeAll("void");
+    }
+    try w.writeAll(");\n");
+}
+
+fn emitCompleteDef(base: InternPool.Index, ip: &InternPool, tgt: &std.Target, w: &Writer) Writer.Error!void {
+    const id = @backingInt(base);
+    switch (ip.indexToKey(base)) {
+        .int_type => |it| {
+            const limbs = (it.bits + 63) / 64;
+            try w.print("struct gig_bigint_{d} {{\n    uint64_t limbs[{d}];\n}};\n", .{ id, limbs });
+        },
+        .ptr_type => |p| {
+            assert(p.flags.size == .slice);
+            try w.print("struct gig_slice_{d} {{\n    ", .{id});
+            try writePointeePtrType(p.child, p.flags.is_const, p.flags.is_volatile, ip, tgt, w);
+            try w.writeAll("ptr;\n    uintptr_t len;\n};\n");
+        },
+        .array_type => |a| {
+            const elem_ty = Type.fromInterned(a.child);
+            const total_len = a.lenIncludingSentinel();
+            try w.print("struct gig_arr_{d} {{\n    ", .{id});
+            if (total_len == 0 or !elem_ty.hasRuntimeBits(ip)) {
+                try w.writeAll("uint8_t _pad;\n};\n");
+            } else {
+                try writeType(elem_ty, ip, tgt, w);
+                try w.print(" elems[{d}];\n}};\n", .{total_len});
+            }
+        },
+        .vector_type => |v| {
+            const elem_ty = Type.fromInterned(v.child);
+            try w.print("struct gig_vec_{d} {{\n    ", .{id});
+            if (v.len == 0 or !elem_ty.hasRuntimeBits(ip)) {
+                try w.writeAll("uint8_t _pad;\n};\n");
+            } else {
+                try writeType(elem_ty, ip, tgt, w);
+                try w.print(" elems[{d}];\n}};\n", .{v.len});
+            }
+        },
+        .struct_type => |sid| {
+            const st = ip.loadStructType(base);
+            try w.print("struct gig_S_{d} {{\n", .{sid});
+            var runtime_count: usize = 0;
+            var i: usize = 0;
+            while (i < st.field_types.len) : (i += 1) {
+                if (!structFieldHasRuntimeBits(ip, st, i)) continue;
+                const ft = Type.fromInterned(ip.indexAt(st.field_types, i));
+                try w.writeAll("    ");
+                if (i < st.field_aligns.len) {
+                    const explicit_a: InternPool.Alignment = @fromBackingInt(@intCast(ip.extraSlice(st.field_aligns)[i]));
+                    if (explicit_a != .none) {
+                        const exp_bytes = explicit_a.toByteUnits().?;
+                        const nat_bytes = ft.abiAlignment(ip, tgt).toByteUnits().?;
+                        if (exp_bytes > nat_bytes) {
+                            try w.print("_Alignas({d}) ", .{exp_bytes});
+                        }
+                    }
+                }
+                try writeType(ft, ip, tgt, w);
+                try w.writeByte(' ');
+                try writeStructFieldName(ip, st, i, w);
+                try w.writeAll(";\n");
+                runtime_count += 1;
+            }
+            if (runtime_count == 0) {
+                try w.writeAll("    uint8_t _pad;\n");
+            }
+            try w.writeAll("};\n");
+        },
+        .tuple_type => |tup| {
+            try w.print("struct gig_tup_{d} {{\n", .{id});
+            var runtime_count: usize = 0;
+            var i: usize = 0;
+            while (i < tup.types.len) : (i += 1) {
+                if (!tupleFieldHasRuntimeBits(ip, tup, i)) continue;
+                const ft = Type.fromInterned(ip.indexAt(tup.types, i));
+                try w.writeAll("    ");
+                try writeType(ft, ip, tgt, w);
+                try w.print(" f{d};\n", .{i});
+                runtime_count += 1;
+            }
+            if (runtime_count == 0) {
+                try w.writeAll("    uint8_t _pad;\n");
+            }
+            try w.writeAll("};\n");
+        },
+        .union_type => |uid| {
+            const ut = ip.loadUnionType(base);
+            try w.print("struct gig_U_{d} {{\n    union {{\n", .{uid});
+            var runtime_count: usize = 0;
+            var i: usize = 0;
+            while (i < ut.field_types.len) : (i += 1) {
+                const ft_idx = ip.indexAt(ut.field_types, i);
+                if (ft_idx == .none) continue;
+                const ft = Type.fromInterned(ft_idx);
+                if (!ft.hasRuntimeBits(ip)) continue;
+                try w.writeAll("        ");
+                try writeType(ft, ip, tgt, w);
+                try w.writeByte(' ');
+                try writeUnionFieldName(ip, ut, i, w);
+                try w.writeAll(";\n");
+                runtime_count += 1;
+            }
+            if (runtime_count == 0) {
+                try w.writeAll("        uint8_t _pad;\n");
+            }
+            try w.writeAll("    } payload;\n");
+            if (unionHasRuntimeTag(ip, ut)) {
+                try w.writeAll("    ");
+                try writeType(Type.fromInterned(ut.tag_ty), ip, tgt, w);
+                try w.writeAll(" tag;\n");
+            }
+            try w.writeAll("};\n");
+        },
+        .opt_type => |child| {
+            const child_ty = Type.fromInterned(child);
+            try w.print("struct gig_opt_{d} {{\n", .{id});
+            if (child_ty.hasRuntimeBits(ip)) {
+                try w.writeAll("    ");
+                try writeType(child_ty, ip, tgt, w);
+                try w.writeAll(" payload;\n");
+            }
+            try w.writeAll("    bool is_non_null;\n};\n");
+        },
+        .error_union_type => |eu| {
+            const payload_ty = Type.fromInterned(eu.payload_type);
+            try w.print("struct gig_eu_{d} {{\n    uint16_t err;\n", .{id});
+            if (payload_ty.hasRuntimeBits(ip)) {
+                try w.writeAll("    ");
+                try writeType(payload_ty, ip, tgt, w);
+                try w.writeAll(" payload;\n");
+            }
+            try w.writeAll("};\n");
+        },
+        else => {},
+    }
+}
+
+test "C11 primitive, Gig qualifier unwrapping, and composite dependency ordering" {
+    const gpa = std.testing.allocator;
+    const builtin_mod = @import("builtin");
+    const tgt = &builtin_mod.target;
+    var ip = try InternPool.init(gpa);
+
+    // Primitives & sub-byte / non-pow2 ints
+    ip, const u3_idx = try ip.get(.{ .int_type = .{ .signedness = .unsigned, .bits = 3 } });
+    ip, const i19_idx = try ip.get(.{ .int_type = .{ .signedness = .signed, .bits = 19 } });
+    ip, const i72_idx = try ip.get(.{ .int_type = .{ .signedness = .signed, .bits = 72 } });
+
+    const u3_c = try renderTypeAlloc(gpa, Type.fromInterned(u3_idx), &ip, tgt);
+    defer gpa.free(u8, move u3_c);
+    try std.testing.expectEqualStrings("uint8_t", u3_c.asSlice());
+
+    const u29_c = try renderTypeAlloc(gpa, Type.u29, &ip, tgt);
+    defer gpa.free(u8, move u29_c);
+    try std.testing.expectEqualStrings("uint32_t", u29_c.asSlice());
+
+    const i19_c = try renderTypeAlloc(gpa, Type.fromInterned(i19_idx), &ip, tgt);
+    defer gpa.free(u8, move i19_c);
+    try std.testing.expectEqualStrings("int32_t", i19_c.asSlice());
+
+    const u80_c = try renderTypeAlloc(gpa, Type.u80, &ip, tgt);
+    defer gpa.free(u8, move u80_c);
+    try std.testing.expectEqualStrings("unsigned __int128", u80_c.asSlice());
+
+    const i72_c = try renderTypeAlloc(gpa, Type.fromInterned(i72_idx), &ip, tgt);
+    defer gpa.free(u8, move i72_c);
+    try std.testing.expectEqualStrings("__int128", i72_c.asSlice());
+
+    const usize_c = try renderTypeAlloc(gpa, Type.usize, &ip, tgt);
+    defer gpa.free(u8, move usize_c);
+    try std.testing.expectEqualStrings("uintptr_t", usize_c.asSlice());
+
+    const f32_c = try renderTypeAlloc(gpa, Type.f32, &ip, tgt);
+    defer gpa.free(u8, move f32_c);
+    try std.testing.expectEqualStrings("float", f32_c.asSlice());
+
+    const f128_c = try renderTypeAlloc(gpa, Type.f128, &ip, tgt);
+    defer gpa.free(u8, move f128_c);
+    try std.testing.expectEqualStrings("long double", f128_c.asSlice());
+
+    const err_c = try renderTypeAlloc(gpa, Type.anyerror, &ip, tgt);
+    defer gpa.free(u8, move err_c);
+    try std.testing.expectEqualStrings("uint16_t", err_c.asSlice());
+
+    // `unique` and `frozen` unwrapping + nullable pointer optional vs value optional
+    ip, const ref_u32 = try ip.get(.{ .ptr_type = .{
+        .child = .u32_type,
+        .flags = .{ .size = .one, .is_const = true },
+    } });
+    ip, const opt_ref_u32 = try ip.get(.{ .opt_type = ref_u32 });
+    ip, const uniq_opt_ref = try ip.get(.{ .gig_qual_type = .{ .kind = .@"unique", .child = opt_ref_u32 } });
+    const opt_ptr_c = try renderTypeAlloc(gpa, Type.fromInterned(uniq_opt_ref), &ip, tgt);
+    defer gpa.free(u8, move opt_ptr_c);
+    try std.testing.expectEqualStrings("uint32_t const *", opt_ptr_c.asSlice());
+
+    ip, const raw_void_ptr = try ip.get(.{ .ptr_type = .{
+        .child = .anyopaque_type,
+        .flags = .{ .size = .one, .is_const = false },
+        .gig_flags = .{ .is_raw = true },
+    } });
+    const void_ptr_c = try renderTypeAlloc(gpa, Type.fromInterned(raw_void_ptr), &ip, tgt);
+    defer gpa.free(u8, move void_ptr_c);
+    try std.testing.expectEqualStrings("void *", void_ptr_c.asSlice());
+
+    // Recursive `Node` containing slice of `Node` + embedded `Inner` struct + array + error union
+    ip, const inner_name = try ip.getOrPutString("Inner");
+    ip, const val_name = try ip.getOrPutString("val");
+    ip, const inner_fnames = try ip.addExtraSlice(&.{@backingInt(val_name)});
+    ip, const inner_ftypes = try ip.addIndexSlice(&.{.i32_type});
+    ip, const inner_ty, _ = try ip.createStructType(.{
+        .name = inner_name,
+        .fqn = inner_name,
+        .field_names = inner_fnames,
+        .field_types = inner_ftypes,
+        .layout_resolved = true,
+    });
+
+    ip, const node_name = try ip.getOrPutString("Node");
+    ip, const children_name = try ip.getOrPutString("children");
+    ip, const inner_field = try ip.getOrPutString("inner");
+    ip, const arr_field = try ip.getOrPutString("tags");
+    ip, const node_ty, const node_id = try ip.createStructType(.{
+        .name = node_name,
+        .fqn = node_name,
+    });
+    ip, const slice_node_ty = try ip.get(.{ .ptr_type = .{
+        .child = node_ty,
+        .flags = .{ .size = .slice, .is_const = true },
+    } });
+    ip, const arr4_u8_ty = try ip.get(.{ .array_type = .{ .len = 4, .child = .u8_type } });
+    ip, const node_fnames = try ip.addExtraSlice(&.{
+        @backingInt(children_name),
+        @backingInt(inner_field),
+        @backingInt(arr_field),
+    });
+    ip, const node_ftypes = try ip.addIndexSlice(&.{ slice_node_ty, inner_ty, arr4_u8_ty });
+    ip = ip.updateStructType(node_id, .{
+        .name = node_name,
+        .fqn = node_name,
+        .field_names = node_fnames,
+        .field_types = node_ftypes,
+        .layout_resolved = true,
+    });
+
+    ip, const eu_node_ty = try ip.get(.{ .error_union_type = .{
+        .error_set_type = .anyerror_type,
+        .payload_type = node_ty,
+    } });
+    ip, const eu_void_ty = try ip.get(.{ .error_union_type = .{
+        .error_set_type = .anyerror_type,
+        .payload_type = .void_type,
+    } });
+
+    var tg = TypeGraph.init(gpa);
+    tg = try tg.trackType(Type.fromInterned(eu_node_ty), &ip);
+    tg = try tg.trackType(Type.fromInterned(eu_void_ty), &ip);
+    const defs = try tg.emitDefinitionsAlloc(&ip, tgt);
+    defer gpa.free(u8, move defs);
+
+    const text = defs.asSlice();
+    // Verify `struct gig_S_0` (`Inner`), `gig_slice_`, and `gig_arr_` are defined BEFORE `struct gig_S_1` (`Node`),
+    // and `struct gig_S_1` is defined BEFORE `struct gig_eu_`!
+    const pos_inner = mem.indexOf(u8, text, "struct gig_S_0 {") orelse return error.TestUnexpectedResult;
+    const pos_slice = mem.indexOf(u8, text, "struct gig_slice_") orelse return error.TestUnexpectedResult;
+    const pos_arr = mem.indexOf(u8, text, "struct gig_arr_") orelse return error.TestUnexpectedResult;
+    const pos_node = mem.indexOf(u8, text, "struct gig_S_1 {") orelse return error.TestUnexpectedResult;
+    const pos_eu = mem.indexOf(u8, text, " payload;\n};") orelse return error.TestUnexpectedResult;
+
+    try std.testing.expect(pos_inner < pos_node);
+    try std.testing.expect(pos_slice < pos_node);
+    try std.testing.expect(pos_arr < pos_node);
+    try std.testing.expect(pos_node < pos_eu);
+}

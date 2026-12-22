@@ -1,0 +1,1100 @@
+//! Canonical source formatter CLI and in-memory API (`gig fmt`).
+//!
+//! Pure-Gig port of `src/fmt.zig` with zero `unsafe` blocks, providing both
+//! `formatSourceAlloc` (returning formatted bytes or structured `ErrorBundle`
+//! diagnostics) and `run` (returning exit code `0`, `1`, or `2` over caller
+//! `stdout` / `stderr` writers without calling `std.process.exit`).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const fs = std.fs;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const IoWriter = std.Io.Writer;
+
+const Ast = @import("frontend/Ast.gig");
+const Parse = @import("frontend/Parse.gig");
+const Render = @import("frontend/Ast/Render.gig");
+const ZonGen = @import("frontend/ZonGen.gig");
+const support = @import("support.gig");
+const ErrorBundle = support.ErrorBundle;
+const source_util = support.source;
+const Color = source_util.Color;
+const SourceBuffer = source_util.SourceBuffer;
+
+pub const usage_fmt =
+    \\Usage: gig fmt [file]...
+    \\
+    \\   Formats the input .gig/.zon files and modifies them in-place.
+    \\   Arguments can be files or directories, which are searched
+    \\   recursively.
+    \\
+    \\Options:
+    \\  -h, --help             Print this help and exit
+    \\  --color [auto|off|on]  Enable or disable colored error messages
+    \\  --stdin                Format code from stdin; output to stdout
+    \\  --check                List non-conforming files and exit with an error
+    \\                         if the list is non-empty
+    \\  --ast-check            Run gig ast-check on every file
+    \\  --exclude [file]       Exclude file or directory from formatting
+    \\  --zon                  Treat all input files as ZON, regardless of file extension
+    \\  --complexity           Print a complexity report for each file as well as total
+    \\
+    \\
+;
+
+pub const FormatSourceResult = struct {
+    formatted: ?unique OwnedSlice(u8),
+    errors: ?unique ErrorBundle,
+};
+
+/// Parses and formats `source` in `.zig` (`.gig`) or `.zon` mode.
+/// Returns `formatted` bytes when valid, or an `ErrorBundle` when syntax or ZON errors occur.
+pub fn formatSourceAlloc(
+    gpa: Allocator,
+    source: [:0]u8,
+    mode: Ast.Mode,
+) region(gpa) Allocator.Error!FormatSourceResult {
+    return formatSourceWithPathAlloc(gpa, source, "<source>", mode);
+}
+
+/// Like `formatSourceAlloc`, using `src_path` in diagnostic source locations.
+pub fn formatSourceWithPathAlloc(
+    gpa: Allocator,
+    source: [:0]u8,
+    src_path: []u8,
+    mode: Ast.Mode,
+) region(gpa) Allocator.Error!FormatSourceResult {
+    const tree = try Parse.parse(gpa, source, .{ .mode = mode });
+
+    if (tree.errorsSlice().len != 0) {
+        var wip = try ErrorBundle.Wip.init(gpa);
+        wip = try addAstErrorsToBundle(move wip, &tree, src_path);
+        const bundle = try wip.toOwnedBundle("");
+        return .{ .formatted = null, .errors = move bundle };
+    }
+
+    if (mode == .zon) {
+        const zoir = try ZonGen.generate(gpa, &tree, .{});
+        if (zoir.hasCompileErrors()) {
+            var wip = try ErrorBundle.Wip.init(gpa);
+            wip = try ZonGen.addZoirErrorMessages(move wip, &zoir, &tree, src_path);
+            const bundle = try wip.toOwnedBundle("");
+            return .{ .formatted = null, .errors = move bundle };
+        }
+    }
+
+    const formatted = try Render.renderAlloc(gpa, &tree);
+    return .{ .formatted = move formatted, .errors = null };
+}
+
+/// Runs `gig fmt` over `args`, writing file lists / formatted stdin to `stdout`
+/// and diagnostics / complexity reports to `stderr`.
+/// Returns exit code `0` on success, `1` on unformatted `--check` or CLI/IO/file error,
+/// or `2` on `--stdin` syntax/AST error.
+pub fn run(
+    gpa: Allocator,
+    args: [][]u8,
+    stdout: &IoWriter,
+    stderr: &IoWriter,
+) !u8 {
+    return runWithStdin(gpa, args, null, stdout, stderr);
+}
+
+/// Testable variant of `run` allowing an in-memory buffer for `--stdin` when `stdin_override != null`.
+pub fn runWithStdin(
+    gpa: Allocator,
+    args: [][]u8,
+    stdin_override: ?[]u8,
+    stdout: &IoWriter,
+    stderr: &IoWriter,
+) !u8 {
+    var color: Color = .auto;
+    var stdin_flag = false;
+    var check_flag = false;
+    var check_ast_flag = false;
+    var force_zon = false;
+    var complexity = false;
+
+    var input_files = ArrayList([]u8).init(gpa);
+    var excluded_files = ArrayList([]u8).init(gpa);
+
+    {
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            const arg = args[i];
+            if (mem.startsWith(u8, arg, "-")) {
+                if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
+                    try stdout.writeAll(usage_fmt);
+                    try stdout.flush();
+                    return 0;
+                } else if (mem.eql(u8, arg, "--color")) {
+                    if (i + 1 >= args.len) {
+                        try stderr.writeAll("error: expected [auto|on|off] after --color\n");
+                        try stderr.flush();
+                        return 1;
+                    }
+                    i += 1;
+                    const next_arg = args[i];
+                    color = parseColor(next_arg) orelse {
+                        try stderr.print("error: expected [auto|on|off] after --color, found {q}\n", .{next_arg});
+                        try stderr.flush();
+                        return 1;
+                    };
+                } else if (mem.eql(u8, arg, "--stdin")) {
+                    stdin_flag = true;
+                } else if (mem.eql(u8, arg, "--check")) {
+                    check_flag = true;
+                } else if (mem.eql(u8, arg, "--ast-check")) {
+                    check_ast_flag = true;
+                } else if (mem.eql(u8, arg, "--complexity")) {
+                    complexity = true;
+                } else if (mem.eql(u8, arg, "--exclude")) {
+                    if (i + 1 >= args.len) {
+                        try stderr.writeAll("error: expected parameter after --exclude\n");
+                        try stderr.flush();
+                        return 1;
+                    }
+                    i += 1;
+                    excluded_files = try excluded_files.append(args[i]);
+                } else if (mem.eql(u8, arg, "--zon")) {
+                    force_zon = true;
+                } else {
+                    try stderr.print("error: unrecognized parameter: {q}\n", .{arg});
+                    try stderr.flush();
+                    return 1;
+                }
+            } else {
+                input_files = try input_files.append(arg);
+            }
+        }
+    }
+
+    if (stdin_flag) {
+        if (input_files.len != 0) {
+            try stderr.writeAll("error: cannot use --stdin with positional arguments\n");
+            try stderr.flush();
+            return 1;
+        }
+
+        const sb = if (stdin_override) |in_bytes|
+            try SourceBuffer.fromBytes(gpa, in_bytes)
+        else blk: {
+            const raw_stdin = fs.File.stdin().readToEndAlloc(gpa, source_util.max_src_size) catch |err| {
+                try stderr.print("error: unable to read stdin: {t}\n", .{err});
+                try stderr.flush();
+                return 1;
+            };
+            defer gpa.free(u8, move raw_stdin);
+            break :blk try SourceBuffer.fromBytes(gpa, raw_stdin.asSlice());
+        };
+
+        const mode: Ast.Mode = if (force_zon) .zon else .zig;
+        const tree = try Parse.parse(gpa, sb.sliceZ(), .{ .mode = mode });
+
+        if (tree.errorsSlice().len != 0) {
+            try renderAstErrors(&tree, "<stdin>", gpa, color, stderr);
+            try stderr.flush();
+            return 2;
+        }
+
+        if (check_ast_flag and mode == .zon) {
+            const zoir = try ZonGen.generate(gpa, &tree, .{});
+            if (zoir.hasCompileErrors()) {
+                var wip = try ErrorBundle.Wip.init(gpa);
+                wip = try ZonGen.addZoirErrorMessages(move wip, &zoir, &tree, "<stdin>");
+                const bundle = try wip.toOwnedBundle("");
+                defer bundle.deinit();
+                try bundle.renderToWriter(.{ .ttycolor = color }, stderr);
+                try stderr.flush();
+                return 2;
+            }
+        }
+
+        if (complexity) {
+            const n_toks = tree.tokenCount();
+            const n_nodes = tree.nodeCount();
+            try stderr.print("info: <stdin>: tokens={d} nodes={d}\n", .{ n_toks, n_nodes });
+            try stderr.print("info: total: tokens={d} nodes={d}\n", .{ n_toks, n_nodes });
+        }
+
+        const formatted = try Render.renderAlloc(gpa, &tree);
+        defer gpa.free(u8, move formatted);
+
+        if (check_flag) {
+            return @intFromBool(!mem.eql(u8, formatted.asSlice(), sb.slice()));
+        }
+
+        try stdout.writeAll(formatted.asSlice());
+        try stdout.flush();
+        return 0;
+    }
+
+    if (input_files.len == 0) {
+        try stderr.writeAll("error: expected at least one file or directory argument\n");
+        try stderr.flush();
+        return 1;
+    }
+
+    const cfg: FmtConfig = .{
+        .gpa = gpa,
+        .check_mode = check_flag,
+        .check_ast = check_ast_flag,
+        .force_zon = force_zon,
+        .color = color,
+        .complexity = complexity,
+        .stdout = stdout,
+        .stderr = stderr,
+    };
+    var st = FmtState.init(gpa);
+
+    // Mark excluded files and directories as seen so traversal skips them.
+    for (excluded_files.items()) |file_path| {
+        const stat = fs.cwd().statFile(file_path) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => |e| return e,
+        };
+        st = try st.markSeen(stat.inode);
+    }
+
+    for (input_files.items()) |file_path| {
+        st = try fmtPath(move st, cfg, file_path, fs.cwd(), file_path);
+    }
+
+    if (complexity) {
+        try stderr.print("info: total: tokens={d} nodes={d}\n", .{ st.s.total_tokens, st.s.total_nodes });
+    }
+
+    try stdout.flush();
+    try stderr.flush();
+    return if (st.s.any_error) 1 else 0;
+}
+
+// ---- Internal Formatting State & Traversal --------------------------------------------------------------
+
+const SeenMap = std.AutoHashMap(fs.File.INode, void);
+
+const FmtConfig = struct {
+    gpa: Allocator,
+    check_mode: bool,
+    check_ast: bool,
+    force_zon: bool,
+    color: Color,
+    complexity: bool,
+    stdout: &IoWriter,
+    stderr: &IoWriter,
+};
+
+const FmtScalars = struct {
+    any_error: bool = false,
+    total_tokens: u64 = 0,
+    total_nodes: u64 = 0,
+    atomic_seq: u64 = 0,
+};
+
+const FmtState = struct {
+    seen: unique SeenMap,
+    s: FmtScalars,
+
+    fn init(gpa: Allocator) unique FmtState {
+        return .{
+            .seen = SeenMap.init(gpa),
+            .s = .{},
+        };
+    }
+
+    fn markSeen(st: unique FmtState, inode: fs.File.INode) Allocator.Error!unique FmtState {
+        const s = st.s;
+        const seen = try st.seen.put(inode, {});
+        return .{ .seen = move seen, .s = s };
+    }
+
+    fn checkAndMarkSeen(st: unique FmtState, inode: fs.File.INode) Allocator.Error!(unique FmtState, bool) {
+        const s = st.s;
+        const seen, const prev = try st.seen.fetchPut(inode, {});
+        return .{ .{ .seen = move seen, .s = s }, prev != null };
+    }
+
+    fn withError(st: unique FmtState) unique FmtState {
+        var s = st.s;
+        s.any_error = true;
+        return .{ .seen = move st.seen, .s = s };
+    }
+
+    fn addComplexity(st: unique FmtState, tokens: usize, nodes: usize) unique FmtState {
+        var s = st.s;
+        s.total_tokens += tokens;
+        s.total_nodes += nodes;
+        return .{ .seen = move st.seen, .s = s };
+    }
+
+    fn nextSeq(st: unique FmtState) (unique FmtState, u64) {
+        var s = st.s;
+        const cur = s.atomic_seq;
+        s.atomic_seq += 1;
+        return .{ .{ .seen = move st.seen, .s = s }, cur };
+    }
+};
+
+const FileOutcome = union(enum) {
+    ok: void,
+    is_dir: void,
+    fs_err: anyerror,
+};
+
+const StepError = Allocator.Error || IoWriter.Error;
+
+fn fmtPath(
+    st_in: unique FmtState,
+    cfg: FmtConfig,
+    file_path: []u8,
+    dir: fs.Dir.Unowned,
+    sub_path: []u8,
+) region(st_in) StepError!unique FmtState {
+    var st = move st_in;
+    st, const outcome = try fmtPathFile(move st, cfg, file_path, dir, sub_path);
+    switch (outcome) {
+        .ok => return move st,
+        .is_dir => return fmtPathDir(move st, cfg, file_path, dir, sub_path),
+        .fs_err => |err| {
+            try cfg.stderr.print("error: formatting {q}: {t}\n", .{ file_path, err });
+            return st.withError();
+        },
+    }
+}
+
+fn fmtPathDir(
+    st_in: unique FmtState,
+    cfg: FmtConfig,
+    file_path: []u8,
+    parent_dir: fs.Dir.Unowned,
+    parent_sub_path: []u8,
+) region(st_in) StepError!unique FmtState {
+    const dir = parent_dir.openDir(parent_sub_path, .{ .iterate = true }) catch |err| {
+        try cfg.stderr.print("error: formatting {q}: {t}\n", .{ file_path, err });
+        return st_in.withError();
+    };
+    defer dir.close();
+
+    const stat = dir.stat() catch |err| {
+        try cfg.stderr.print("error: formatting {q}: {t}\n", .{ file_path, err });
+        return st_in.withError();
+    };
+
+    var st = move st_in;
+    st, const already_seen = try st.checkAndMarkSeen(stat.inode);
+    if (already_seen) return move st;
+
+    const dir_it = dir.iterate(cfg.gpa) catch |err| {
+        try cfg.stderr.print("error: formatting {q}: {t}\n", .{ file_path, err });
+        return st.withError();
+    };
+
+    while (true) {
+        const maybe_entry = dir_it.next() catch |err| {
+            try cfg.stderr.print("error: formatting {q}: {t}\n", .{ file_path, err });
+            return st.withError();
+        };
+        const entry = maybe_entry orelse break;
+
+        if (mem.startsWith(u8, entry.name, ".")) continue;
+
+        const kind: fs.File.Kind = switch (entry.kind) {
+            .unknown, .sym_link => blk: {
+                const target_st = dir.statFile(entry.name) catch continue;
+                break :blk target_st.kind;
+            },
+            else => entry.kind,
+        };
+
+        const is_dir = (kind == .directory);
+        const is_fmt_file = (kind == .file) and
+            (mem.endsWith(u8, entry.name, ".gig") or mem.endsWith(u8, entry.name, ".zon"));
+
+        if (is_dir or is_fmt_file) {
+            const parts = [2][]u8{ file_path, entry.name };
+            const full_path = try fs.path.@"join"(cfg.gpa, &parts);
+            defer cfg.gpa.free(u8, move full_path);
+            const leaf_name = fs.path.basename(full_path.asSlice());
+
+            if (is_dir) {
+                st = try fmtPathDir(move st, cfg, full_path.asSlice(), dir.unowned(), leaf_name);
+            } else {
+                st, const fout = try fmtPathFile(move st, cfg, full_path.asSlice(), dir.unowned(), leaf_name);
+                switch (fout) {
+                    .ok, .is_dir => {},
+                    .fs_err => |err| {
+                        try cfg.stderr.print("error: unable to format {q}: {t}\n", .{ full_path.asSlice(), err });
+                        st = st.withError();
+                    },
+                }
+            }
+        }
+    }
+
+    return move st;
+}
+
+fn fmtPathFile(
+    st_in: unique FmtState,
+    cfg: FmtConfig,
+    file_path: []u8,
+    dir: fs.Dir.Unowned,
+    sub_path: []u8,
+) region(st_in) StepError!(unique FmtState, FileOutcome) {
+    const source_file = dir.openFile(sub_path, .{}) catch |err| switch (err) {
+        error.IsDir, error.AccessDenied => return .{ move st_in, .is_dir },
+        else => return .{ move st_in, .{ .fs_err = err } },
+    };
+
+    const stat = source_file.stat() catch |err| {
+        source_file.close();
+        return .{ move st_in, .{ .fs_err = err } };
+    };
+
+    if (stat.kind == .directory) {
+        source_file.close();
+        return .{ move st_in, .is_dir };
+    }
+
+    if (stat.size > source_util.max_src_size) {
+        source_file.close();
+        return .{ move st_in, .{ .fs_err = error.FileTooBig } };
+    }
+
+    const raw_source = source_file.readToEndAlloc(cfg.gpa, source_util.max_src_size) catch |err| {
+        source_file.close();
+        return .{ move st_in, .{ .fs_err = err } };
+    };
+    source_file.close();
+    defer cfg.gpa.free(u8, move raw_source);
+
+    // Record inode only after confirming this path is not a directory.
+    var st = move st_in;
+    st, const already_seen = try st.checkAndMarkSeen(stat.inode);
+    if (already_seen) return .{ move st, .ok };
+
+    const mode: Ast.Mode = mode_blk: {
+        if (cfg.force_zon) break :mode_blk .zon;
+        if (mem.endsWith(u8, sub_path, ".zig")) {
+            try cfg.stderr.print("error: {s}: '.zig' files are not supported by Gig; use '.gig'\n", .{file_path});
+            st = st.withError();
+            return .{ move st, .ok };
+        }
+        if (mem.endsWith(u8, sub_path, ".zon")) break :mode_blk .zon;
+        break :mode_blk .zig;
+    };
+
+    const sb = try SourceBuffer.fromBytes(cfg.gpa, raw_source.asSlice());
+    const tree = try Parse.parse(cfg.gpa, sb.sliceZ(), .{ .mode = mode });
+
+    if (tree.errorsSlice().len != 0) {
+        try renderAstErrors(&tree, file_path, cfg.gpa, cfg.color, cfg.stderr);
+        st = st.withError();
+        return .{ move st, .ok };
+    }
+
+    if (cfg.check_ast and mode == .zon) {
+        const zoir = try ZonGen.generate(cfg.gpa, &tree, .{});
+        if (zoir.hasCompileErrors()) {
+            var wip = try ErrorBundle.Wip.init(cfg.gpa);
+            wip = try ZonGen.addZoirErrorMessages(move wip, &zoir, &tree, file_path);
+            const bundle = try wip.toOwnedBundle("");
+            defer bundle.deinit();
+            try bundle.renderToWriter(.{ .ttycolor = cfg.color }, cfg.stderr);
+            st = st.withError();
+            return .{ move st, .ok };
+        }
+    }
+
+    if (cfg.complexity) {
+        const n_toks = tree.tokenCount();
+        const n_nodes = tree.nodeCount();
+        try cfg.stderr.print("info: {s}: tokens={d} nodes={d}\n", .{ file_path, n_toks, n_nodes });
+        st = st.addComplexity(n_toks, n_nodes);
+    }
+
+    const formatted = try Render.renderAlloc(cfg.gpa, &tree);
+    defer cfg.gpa.free(u8, move formatted);
+
+    if (mem.eql(u8, formatted.asSlice(), raw_source.asSlice())) {
+        return .{ move st, .ok };
+    }
+
+    if (cfg.check_mode) {
+        try cfg.stdout.print("{s}\n", .{file_path});
+        st = st.withError();
+        return .{ move st, .ok };
+    }
+
+    st, const seq = st.nextSeq();
+    writeFileAtomicInDir(cfg.gpa, dir, sub_path, formatted.asSlice(), stat.mode & 0o7777, seq) catch |err| {
+        return .{ move st, .{ .fs_err = err } };
+    };
+    try cfg.stdout.print("{s}\n", .{file_path});
+    return .{ move st, .ok };
+}
+
+fn writeFileAtomicInDir(
+    gpa: Allocator,
+    dir: fs.Dir.Unowned,
+    sub_path: []u8,
+    data: []u8,
+    perms: fs.File.Mode,
+    seq: u64,
+) !void {
+    // Preserve symbolic links by writing through the link target directly instead of unlinking it.
+    if (dir.statLink(sub_path)) |link_st| {
+        if (link_st.kind == .sym_link) {
+            return dir.writeFile(sub_path, data);
+        }
+    } else |_| {}
+
+    const pid: u64 = @intCast(std.os.linux.getpid());
+    const base = fs.path.basename(sub_path);
+    const tmp_leaf = try std.fmt.allocPrint(gpa, ".gig-fmt-{d}-{d}-{s}", .{ pid, seq, base });
+    defer gpa.free(u8, move tmp_leaf);
+
+    const tmp_sub = if (fs.path.dirname(sub_path)) |parent| blk: {
+        const parts = [2][]u8{ parent, tmp_leaf.asSlice() };
+        break :blk try fs.path.@"join"(gpa, &parts);
+    } else try gpa.dupe(u8, tmp_leaf.asSlice());
+    defer gpa.free(u8, move tmp_sub);
+
+    const tmp_file = dir.createFile(tmp_sub.asSlice(), .{
+        .exclusive = true,
+        .mode = perms,
+    }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return dir.writeFile(sub_path, data),
+        else => return err,
+    };
+    errdefer dir.deleteFile(tmp_sub.asSlice()) catch {};
+
+    {
+        defer tmp_file.close();
+        try tmp_file.writeAll(data);
+        tmp_file.chmod(perms) catch {};
+    }
+
+    try dir.rename(tmp_sub.asSlice(), sub_path);
+}
+
+// ---- Diagnostic Bundle Helpers --------------------------------------------------------------------------
+
+fn parseColor(arg: []u8) ?Color {
+    if (mem.eql(u8, arg, "auto")) return .auto;
+    if (mem.eql(u8, arg, "off")) return .off;
+    if (mem.eql(u8, arg, "on")) return .on;
+    return null;
+}
+
+fn renderAstErrors(
+    tree: &Ast,
+    src_path: []u8,
+    gpa: Allocator,
+    color: Color,
+    stderr: &IoWriter,
+) StepError!void {
+    var wip = try ErrorBundle.Wip.init(gpa);
+    wip = try addAstErrorsToBundle(move wip, tree, src_path);
+    const bundle = try wip.toOwnedBundle("");
+    defer bundle.deinit();
+    try bundle.renderToWriter(.{ .ttycolor = color }, stderr);
+}
+
+fn addAstErrorsToBundle(
+    eb_in: unique ErrorBundle.Wip,
+    tree: &Ast,
+    src_path: []u8,
+) region(eb_in) Allocator.Error!unique ErrorBundle.Wip {
+    var wip = move eb_in;
+    const gpa = wip.gpa;
+    const errs = tree.errorsSlice();
+    assert(errs.len > 0);
+
+    wip, const path_str = try wip.addString(src_path);
+
+    var i: usize = 0;
+    while (i < errs.len) {
+        const cur_err = errs[i];
+        if (cur_err.is_note) {
+            i += 1;
+            continue;
+        }
+        var note_end: usize = i + 1;
+        while (note_end < errs.len and errs[note_end].is_note) : (note_end += 1) {}
+        const notes_slice = errs[i + 1 .. note_end];
+
+        const extra_offset = tree.errorOffset(cur_err);
+        const err_span = tokenErrorSpan(tree, cur_err.token, extra_offset);
+        const err_loc = source_util.findLineColumn(tree.source, err_span.main);
+
+        const err_text = try renderAstErrorAlloc(gpa, tree, cur_err);
+        defer gpa.free(u8, move err_text);
+
+        wip, const msg_str = try wip.addString(err_text.asSlice());
+        wip, const line_str = try wip.addString(err_loc.source_line);
+        wip, const src_loc = try wip.addSourceLocation(.{
+            .src_path = path_str,
+            .line = @intCast(err_loc.line),
+            .column = @intCast(err_loc.column),
+            .span_start = err_span.start,
+            .span_main = err_span.main,
+            .span_end = err_span.end,
+            .source_line = line_str,
+        });
+        wip, const notes_start = try wip.addRootErrorMessage(.{
+            .msg = msg_str,
+            .src_loc = src_loc,
+            .notes_len = @intCast(notes_slice.len),
+        });
+
+        for (notes_slice, 0..) |note_err, note_idx| {
+            const note_off = tree.errorOffset(note_err);
+            const note_span = tokenErrorSpan(tree, note_err.token, note_off);
+            const note_loc = source_util.findLineColumn(tree.source, note_span.main);
+
+            const note_text = try renderAstErrorAlloc(gpa, tree, note_err);
+            defer gpa.free(u8, move note_text);
+
+            wip, const note_msg_str = try wip.addString(note_text.asSlice());
+            const note_line_str: ErrorBundle.String = if (note_loc.eql(err_loc))
+                0
+            else blk: {
+                wip, const s = try wip.addString(note_loc.source_line);
+                break :blk s;
+            };
+            wip, const note_src_loc = try wip.addSourceLocation(.{
+                .src_path = path_str,
+                .line = @intCast(note_loc.line),
+                .column = @intCast(note_loc.column),
+                .span_start = note_span.start,
+                .span_main = note_span.main,
+                .span_end = note_span.end,
+                .source_line = note_line_str,
+            });
+            wip, const note_msg_idx = try wip.addErrorMessage(.{
+                .msg = note_msg_str,
+                .src_loc = note_src_loc,
+                .notes_len = 0,
+            });
+            wip = wip.setNote(@as(usize, notes_start) + note_idx, note_msg_idx);
+        }
+
+        i = note_end;
+    }
+
+    return move wip;
+}
+
+fn tokenErrorSpan(tree: &Ast, token: Ast.TokenIndex, extra_offset: u32) Ast.Span {
+    const token_start = tree.tokenStart(token);
+    const start = token_start + extra_offset;
+    const tok_end = token_start + @as(u32, @intCast(tree.tokenSlice(token).len));
+    const end_pos = @max(start, tok_end);
+    return .{ .start = start, .end = end_pos, .main = start };
+}
+
+fn renderAstErrorAlloc(gpa: Allocator, tree: &Ast, parse_err: Ast.Error) Allocator.Error!unique OwnedSlice(u8) {
+    const aw = try IoWriter.Allocating.init(gpa);
+    {
+        const w = aw.writer();
+        tree.renderError(parse_err, &w) catch return error.OutOfMemory;
+    }
+    return aw.toOwnedSlice();
+}
+
+// =========================================================================================================
+// Unit Tests
+// =========================================================================================================
+
+const testing = std.testing;
+const tmp = std.os.tmp;
+
+const TempTestDir = struct {
+    name: unique OwnedSlice(u8),
+
+    fn make(tag: []u8) !unique TempTestDir {
+        const name = try tmp.uniqueName(testing.allocator, tag);
+        try fs.cwd().makeDir(name.asSlice()[0 .. name.len - 1]);
+        return .{ .name = move name };
+    }
+
+    fn path(self: &TempTestDir) []u8 {
+        const s = self.name.asSlice();
+        return s[0 .. s.len - 1];
+    }
+
+    fn cleanup(self: unique TempTestDir) void {
+        fs.cwd().deleteTree(testing.allocator, self.name.asSlice()[0 .. self.name.len - 1]) catch {};
+        testing.allocator.free(u8, move self.name);
+    }
+};
+
+const RunCaptured = struct {
+    code: u8,
+    stdout: unique OwnedSlice(u8),
+    stderr: unique OwnedSlice(u8),
+
+    fn deinit(self: unique RunCaptured, gpa: Allocator) void {
+        gpa.free(u8, move self.stdout);
+        gpa.free(u8, move self.stderr);
+    }
+};
+
+fn invokeFmt(gpa: Allocator, args: [][]u8, stdin_override: ?[]u8) !unique RunCaptured {
+    const out_aw = try IoWriter.Allocating.init(gpa);
+    const err_aw = try IoWriter.Allocating.init(gpa);
+    const code = blk: {
+        const out_w = out_aw.writer();
+        const err_w = err_aw.writer();
+        break :blk if (stdin_override != null)
+            try runWithStdin(gpa, args, stdin_override, &out_w, &err_w)
+        else
+            try run(gpa, args, &out_w, &err_w);
+    };
+    const out_bytes = try out_aw.toOwnedSlice();
+    errdefer gpa.free(u8, move out_bytes);
+    const err_bytes = try err_aw.toOwnedSlice();
+    return .{
+        .code = code,
+        .stdout = move out_bytes,
+        .stderr = move err_bytes,
+    };
+}
+
+test {
+    testing.refAllDecls(@This());
+}
+
+test "formatSourceAlloc: formats unformatted .gig and .zon sources" {
+    const gpa = testing.allocator;
+
+    // 1. Unformatted Gig 0.2 source (references, unique/move, region, for fold)
+    {
+        const unformatted: [:0]u8 =
+            \\pub fn   sumSlice( s:   []u32 )   u32{
+            \\return   for( acc:u32=0 ; s ) | x |   acc+x ;
+            \\}
+        ;
+        const expected =
+            \\pub fn sumSlice(s: []u32) u32 {
+            \\    return for (acc: u32 = 0; s) |x| acc + x;
+            \\}
+            \\
+        ;
+        const res = try formatSourceAlloc(gpa, unformatted, .zig);
+        try testing.expect(res.errors == null);
+        const formatted = (move res.formatted).?;
+        defer gpa.free(u8, move formatted);
+        try testing.expectEqualStrings(expected, formatted.asSlice());
+    }
+
+    // 2. Unformatted ZON source
+    {
+        const unformatted_zon: [:0]u8 = ".{ .name = .gig , .version = \"0.2.0\" , .items = .{ 1 , 2 , 3 } }";
+        const expected_zon =
+            \\.{ .name = .gig, .version = "0.2.0", .items = .{ 1, 2, 3 } }
+            \\
+        ;
+        const res = try formatSourceAlloc(gpa, unformatted_zon, .zon);
+        try testing.expect(res.errors == null);
+        const formatted = (move res.formatted).?;
+        defer gpa.free(u8, move formatted);
+        try testing.expectEqualStrings(expected_zon, formatted.asSlice());
+    }
+}
+
+test "formatSourceAlloc: idempotence on real .gig files on disk" {
+    const gpa = testing.allocator;
+    const files = [_][]u8{
+        "lib/std/mem.gig",
+        "src/support/StringTable.gig",
+        "src/fmt.gig",
+    };
+
+    for (files) |file_path| {
+        const sb = try SourceBuffer.readFile(gpa, file_path, source_util.max_src_size);
+        const res = try formatSourceAlloc(gpa, sb.sliceZ(), .zig);
+        try testing.expect(res.errors == null);
+        const formatted = (move res.formatted).?;
+        defer gpa.free(u8, move formatted);
+        try testing.expectEqualStrings(sb.slice(), formatted.asSlice());
+    }
+}
+
+test "formatSourceAlloc & fmt.run: syntax and ZON error reporting via ErrorBundle" {
+    const gpa = testing.allocator;
+
+    // 1. `.gig` syntax error in `formatSourceAlloc`
+    {
+        const bad_gig: [:0]u8 = "pub fn broken( { return 1; }";
+        const res = try formatSourceAlloc(gpa, bad_gig, .zig);
+        if (move res.formatted) |unexpected| {
+            gpa.free(u8, move unexpected);
+            return error.TestUnexpectedResult;
+        }
+        const bundle = (move res.errors).?;
+        defer bundle.deinit();
+        try testing.expect(bundle.errorMessageCount() >= 1);
+
+        const aw = try IoWriter.Allocating.init(gpa);
+        {
+            const w = aw.writer();
+            try bundle.renderToWriter(.{ .ttycolor = .off }, &w);
+        }
+        const rendered = try aw.toOwnedSlice();
+        defer gpa.free(u8, move rendered);
+        try testing.expect(mem.find(u8, rendered.asSlice(), "<source>:1:16: error:") != null);
+    }
+
+    // 2. `.zon` duplicate field error in `formatSourceAlloc`
+    {
+        const bad_zon: [:0]u8 = ".{ .dup = 1, .dup = 2 }";
+        const res = try formatSourceAlloc(gpa, bad_zon, .zon);
+        if (move res.formatted) |unexpected| {
+            gpa.free(u8, move unexpected);
+            return error.TestUnexpectedResult;
+        }
+        const bundle = (move res.errors).?;
+        defer bundle.deinit();
+        try testing.expectEqual(@as(u32, 1), bundle.errorMessageCount());
+
+        const aw = try IoWriter.Allocating.init(gpa);
+        {
+            const w = aw.writer();
+            try bundle.renderToWriter(.{ .ttycolor = .off }, &w);
+        }
+        const rendered = try aw.toOwnedSlice();
+        defer gpa.free(u8, move rendered);
+        try testing.expect(mem.find(u8, rendered.asSlice(), "error: duplicate struct field name") != null);
+        try testing.expect(mem.find(u8, rendered.asSlice(), "note: duplicate name here") != null);
+    }
+
+    // 3. `--stdin` syntax error returns exit code 2
+    {
+        const args = [_][]u8{ "--stdin", "--color", "off" };
+        const cap = try invokeFmt(gpa, &args, "const x: = ;");
+        defer cap.deinit(gpa);
+        try testing.expectEqual(@as(u8, 2), cap.code);
+        try testing.expect(mem.find(u8, cap.stderr.asSlice(), "<stdin>:1:10: error:") != null);
+    }
+}
+
+test "fmt.run: --check, in-place format, recursive directory walk, --exclude, --zon, --complexity, --help" {
+    const gpa = testing.allocator;
+    const tdir = try TempTestDir.make("fmt-cli");
+    defer tdir.cleanup();
+
+    const dir = try fs.cwd().openDir(tdir.path(), .{});
+    defer dir.close();
+
+    try dir.makePath("sub");
+    try dir.makePath(".hidden");
+
+    // Unformatted .gig file, already-formatted .gig file, unformatted .zon file, .zig file, hidden .gig file
+    try dir.writeFile("unfmt.gig", "const   x:u32=1;\n");
+    try dir.writeFile("clean.gig", "const clean: u32 = 2;\n");
+    try dir.writeFile("sub/pkg.zon", ".{   .ok = true }\n");
+    try dir.writeFile("sub/skip.zig", "const   ignored_in_walk = 1;\n");
+    try dir.writeFile(".hidden/secret.gig", "const   hidden_skip=1;\n");
+    try dir.writeFile("excluded.gig", "const   excl:u32=9;\n");
+
+    const p_unfmt = try fs.path.@"join"(gpa, &[_][]u8{ tdir.path(), "unfmt.gig" });
+    defer gpa.free(u8, move p_unfmt);
+    const p_clean = try fs.path.@"join"(gpa, &[_][]u8{ tdir.path(), "clean.gig" });
+    defer gpa.free(u8, move p_clean);
+    const p_excl = try fs.path.@"join"(gpa, &[_][]u8{ tdir.path(), "excluded.gig" });
+    defer gpa.free(u8, move p_excl);
+    const p_zig = try fs.path.@"join"(gpa, &[_][]u8{ tdir.path(), "sub/skip.zig" });
+    defer gpa.free(u8, move p_zig);
+
+    // 1. `--help` returns 0 and prints usage
+    {
+        const args = [_][]u8{"--help"};
+        const cap = try invokeFmt(gpa, &args, null);
+        defer cap.deinit(gpa);
+        try testing.expectEqual(@as(u8, 0), cap.code);
+        try testing.expect(mem.startsWith(u8, cap.stdout.asSlice(), "Usage: gig fmt"));
+    }
+
+    // 2. `--check` on already-formatted file exits 0 with empty stdout
+    {
+        const args = [_][]u8{ "--check", p_clean.asSlice() };
+        const cap = try invokeFmt(gpa, &args, null);
+        defer cap.deinit(gpa);
+        try testing.expectEqual(@as(u8, 0), cap.code);
+        try testing.expectEqualStrings("", cap.stdout.asSlice());
+    }
+
+    // 3. `--check` on unformatted file exits 1, lists file, and does NOT modify disk
+    {
+        const args = [_][]u8{ "--check", p_unfmt.asSlice() };
+        const cap = try invokeFmt(gpa, &args, null);
+        defer cap.deinit(gpa);
+        try testing.expectEqual(@as(u8, 1), cap.code);
+        try testing.expect(mem.find(u8, cap.stdout.asSlice(), "unfmt.gig\n") != null);
+
+        const disk_before = try dir.readFileAlloc(gpa, "unfmt.gig", 1024);
+        defer gpa.free(u8, move disk_before);
+        try testing.expectEqualStrings("const   x:u32=1;\n", disk_before.asSlice());
+    }
+
+    // 4. Explicit `.zig` file without `--zon` reports error and exits 1
+    {
+        const args = [_][]u8{p_zig.asSlice()};
+        const cap = try invokeFmt(gpa, &args, null);
+        defer cap.deinit(gpa);
+        try testing.expectEqual(@as(u8, 1), cap.code);
+        try testing.expect(mem.find(u8, cap.stderr.asSlice(), "'.zig' files are not supported by Gig; use '.gig'") != null);
+    }
+
+    // 5. Recursive directory format with `--exclude` and `--complexity`
+    {
+        const args = [_][]u8{ "--complexity", "--exclude", p_excl.asSlice(), tdir.path() };
+        const cap = try invokeFmt(gpa, &args, null);
+        defer cap.deinit(gpa);
+        try testing.expectEqual(@as(u8, 0), cap.code);
+        try testing.expect(mem.find(u8, cap.stdout.asSlice(), "unfmt.gig\n") != null);
+        try testing.expect(mem.find(u8, cap.stdout.asSlice(), "sub/pkg.zon\n") != null);
+        try testing.expect(mem.find(u8, cap.stdout.asSlice(), "clean.gig") == null);
+        try testing.expect(mem.find(u8, cap.stdout.asSlice(), "excluded.gig") == null);
+        try testing.expect(mem.find(u8, cap.stderr.asSlice(), "info: total: tokens=") != null);
+
+        // Verify disk contents updated for `unfmt.gig` and `sub/pkg.zon`, untouched for `excluded.gig` and `.hidden/secret.gig`
+        const fmt_gig = try dir.readFileAlloc(gpa, "unfmt.gig", 1024);
+        defer gpa.free(u8, move fmt_gig);
+        try testing.expectEqualStrings("const x: u32 = 1;\n", fmt_gig.asSlice());
+
+        const fmt_zon = try dir.readFileAlloc(gpa, "sub/pkg.zon", 1024);
+        defer gpa.free(u8, move fmt_zon);
+        try testing.expectEqualStrings(".{ .ok = true }\n", fmt_zon.asSlice());
+
+        const excl_after = try dir.readFileAlloc(gpa, "excluded.gig", 1024);
+        defer gpa.free(u8, move excl_after);
+        try testing.expectEqualStrings("const   excl:u32=9;\n", excl_after.asSlice());
+
+        const hidden_after = try dir.readFileAlloc(gpa, ".hidden/secret.gig", 1024);
+        defer gpa.free(u8, move hidden_after);
+        try testing.expectEqualStrings("const   hidden_skip=1;\n", hidden_after.asSlice());
+    }
+
+    // 6. Subsequent `--check` on directory (with `--exclude`) now exits 0!
+    {
+        const args = [_][]u8{ "--check", "--exclude", p_excl.asSlice(), tdir.path() };
+        const cap = try invokeFmt(gpa, &args, null);
+        defer cap.deinit(gpa);
+        try testing.expectEqual(@as(u8, 0), cap.code);
+        try testing.expectEqualStrings("", cap.stdout.asSlice());
+    }
+
+    // 7. `--zon` forces ZON mode regardless of extension (`custom.manifest`)
+    {
+        try dir.writeFile("custom.manifest", ".{  .forced =   42 }\n");
+        const p_man = try fs.path.@"join"(gpa, &[_][]u8{ tdir.path(), "custom.manifest" });
+        defer gpa.free(u8, move p_man);
+
+        const args = [_][]u8{ "--zon", "--ast-check", p_man.asSlice() };
+        const cap = try invokeFmt(gpa, &args, null);
+        defer cap.deinit(gpa);
+        try testing.expectEqual(@as(u8, 0), cap.code);
+
+        const man_after = try dir.readFileAlloc(gpa, "custom.manifest", 1024);
+        defer gpa.free(u8, move man_after);
+        try testing.expectEqualStrings(".{ .forced = 42 }\n", man_after.asSlice());
+    }
+}
+
+test "fmt.run: --stdin formatting/check, excluded directories, and CLI option validation" {
+    const gpa = testing.allocator;
+
+    // 1. `--stdin` formats Gig source to stdout
+    {
+        const args = [_][]u8{"--stdin"};
+        const cap = try invokeFmt(gpa, &args, "const   a:u32=7;\n");
+        defer cap.deinit(gpa);
+        try testing.expectEqual(@as(u8, 0), cap.code);
+        try testing.expectEqualStrings("const a: u32 = 7;\n", cap.stdout.asSlice());
+    }
+
+    // 2. `--stdin --check` exits 1 when unformatted, 0 when already formatted
+    {
+        const args = [_][]u8{ "--stdin", "--check" };
+        const bad = try invokeFmt(gpa, &args, "const  a=1;\n");
+        defer bad.deinit(gpa);
+        try testing.expectEqual(@as(u8, 1), bad.code);
+
+        const good = try invokeFmt(gpa, &args, "const a = 1;\n");
+        defer good.deinit(gpa);
+        try testing.expectEqual(@as(u8, 0), good.code);
+    }
+
+    // 3. `--stdin --zon --ast-check` reports ZON semantic error with exit code 2
+    {
+        const args = [_][]u8{ "--stdin", "--zon", "--ast-check", "--color", "off" };
+        const cap = try invokeFmt(gpa, &args, ".{ .k = 1, .k = 2 }");
+        defer cap.deinit(gpa);
+        try testing.expectEqual(@as(u8, 2), cap.code);
+        try testing.expect(mem.find(u8, cap.stderr.asSlice(), "duplicate struct field name") != null);
+    }
+
+    // 4. CLI flag validation errors return exit code 1
+    {
+        const empty = [_][]u8{};
+        const c0 = try invokeFmt(gpa, &empty, null);
+        defer c0.deinit(gpa);
+        try testing.expectEqual(@as(u8, 1), c0.code);
+
+        const bad_color = [_][]u8{ "--color", "rainbow" };
+        const c1 = try invokeFmt(gpa, &bad_color, null);
+        defer c1.deinit(gpa);
+        try testing.expectEqual(@as(u8, 1), c1.code);
+
+        const missing_excl = [_][]u8{"--exclude"};
+        const c2 = try invokeFmt(gpa, &missing_excl, null);
+        defer c2.deinit(gpa);
+        try testing.expectEqual(@as(u8, 1), c2.code);
+
+        const unknown = [_][]u8{"--not-a-flag"};
+        const c3 = try invokeFmt(gpa, &unknown, null);
+        defer c3.deinit(gpa);
+        try testing.expectEqual(@as(u8, 1), c3.code);
+
+        const stdin_pos = [_][]u8{ "--stdin", "foo.gig" };
+        const c4 = try invokeFmt(gpa, &stdin_pos, "const a = 1;\n");
+        defer c4.deinit(gpa);
+        try testing.expectEqual(@as(u8, 1), c4.code);
+    }
+
+    // 5. `--exclude` on an entire directory skips everything inside it
+    {
+        const tdir = try TempTestDir.make("fmt-excl-dir");
+        defer tdir.cleanup();
+
+        const dir = try fs.cwd().openDir(tdir.path(), .{});
+        defer dir.close();
+        try dir.makePath("vendor");
+        try dir.writeFile("vendor/third_party.gig", "const   untouched=1;\n");
+        try dir.writeFile("root.gig", "const   touched=2;\n");
+
+        const p_vendor = try fs.path.@"join"(gpa, &[_][]u8{ tdir.path(), "vendor" });
+        defer gpa.free(u8, move p_vendor);
+        const p_missing = try fs.path.@"join"(gpa, &[_][]u8{ tdir.path(), "nonexistent.gig" });
+        defer gpa.free(u8, move p_missing);
+
+        const args = [_][]u8{ "--exclude", p_vendor.asSlice(), "--exclude", p_missing.asSlice(), tdir.path() };
+        const cap = try invokeFmt(gpa, &args, null);
+        defer cap.deinit(gpa);
+        try testing.expectEqual(@as(u8, 0), cap.code);
+
+        const v_after = try dir.readFileAlloc(gpa, "vendor/third_party.gig", 1024);
+        defer gpa.free(u8, move v_after);
+        try testing.expectEqualStrings("const   untouched=1;\n", v_after.asSlice());
+
+        const r_after = try dir.readFileAlloc(gpa, "root.gig", 1024);
+        defer gpa.free(u8, move r_after);
+        try testing.expectEqualStrings("const touched = 2;\n", r_after.asSlice());
+    }
+}

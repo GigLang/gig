@@ -1,0 +1,78 @@
+//! Compiler module graph descriptor (`Module`).
+//!
+//! Pure-Gig port of `src/Module.zig` tracking named module roots (`root`,
+//! `std`, `builtin`, and user package dependencies) and their import tables.
+
+const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const ArrayList = std.ArrayList;
+
+const Module = @This();
+
+pub const Index = enum(u32) {
+    root = 0,
+    std_mod = 1,
+    builtin_mod = 2,
+    _,
+};
+
+pub const Dep = struct {
+    name: unique ArrayList(u8),
+    target_mod: Index,
+};
+
+gpa: Allocator,
+name: unique ArrayList(u8),
+root_src_path: unique ArrayList(u8),
+deps: unique ArrayList(Dep),
+
+pub fn init(gpa: Allocator, name_bytes: []u8, path_bytes: []u8) Allocator.Error!unique Module {
+    var name_list = ArrayList(u8).init(gpa);
+    name_list = try name_list.appendSlice(name_bytes);
+    var path_list = ArrayList(u8).init(gpa);
+    path_list = try path_list.appendSlice(path_bytes);
+    return .{
+        .gpa = gpa,
+        .name = move name_list,
+        .root_src_path = move path_list,
+        .deps = ArrayList(Dep).init(gpa),
+    };
+}
+
+pub fn addDep(self_in: unique Module, dep_name: []u8, target_mod: Index) region(self_in) Allocator.Error!unique Module {
+    const gpa = self_in.gpa;
+    var dep_name_list = ArrayList(u8).init(gpa);
+    dep_name_list = try dep_name_list.appendSlice(dep_name);
+    const name = move self_in.name;
+    const root_src_path = move self_in.root_src_path;
+    var deps = move self_in.deps;
+    deps = try deps.append(.{
+        .name = move dep_name_list,
+        .target_mod = target_mod,
+    });
+    return .{
+        .gpa = gpa,
+        .name = move name,
+        .root_src_path = move root_src_path,
+        .deps = move deps,
+    };
+}
+
+pub fn findDep(self: &Module, dep_name: []u8) ?Index {
+    for (self.deps.items()) |*d| {
+        if (mem.eql(u8, d.name.items(), dep_name)) return d.target_mod;
+    }
+    return null;
+}
+
+test "Module creation and dependency lookup" {
+    const gpa = std.testing.allocator;
+    var m = try Module.init(gpa, "root", "src/main.gig");
+    m = try m.addDep("std", .std_mod);
+    m = try m.addDep("builtin", .builtin_mod);
+
+    try std.testing.expectEqual(@as(?Index, .std_mod), m.findDep("std"));
+    try std.testing.expectEqual(@as(?Index, .builtin_mod), m.findDep("builtin"));
+    try std.testing.expectEqual(@as(?Index, null), m.findDep("unknown"));
+}

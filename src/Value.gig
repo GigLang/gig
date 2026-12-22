@@ -1,0 +1,273 @@
+//! Canonical Gig compiler `Value` wrapper over `InternPool.Index`.
+//!
+//! Pure-Gig port of `src/Value.zig` providing constant value inspection,
+//! integer/float/slice/aggregate/union/error extraction, equality, and `{f}`
+//! formatting via `print_value.gig`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+const Writer = std.Io.Writer;
+
+const support = @import("support.gig");
+const big_int = support.big_int;
+const InternPool = @import("InternPool.gig");
+const Type = @import("Type.gig");
+const print_value = @import("print_value.gig");
+
+const Value = @This();
+
+ip_index: InternPool.Index,
+
+pub const undef: Value = .{ .ip_index = .undef };
+pub const zero_comptime_int: Value = .{ .ip_index = .zero };
+pub const one_comptime_int: Value = .{ .ip_index = .one };
+pub const void_value: Value = .{ .ip_index = .void_value };
+pub const unreachable_value: Value = .{ .ip_index = .unreachable_value };
+pub const @"null": Value = .{ .ip_index = .null_value };
+pub const @"true": Value = .{ .ip_index = .bool_true };
+pub const @"false": Value = .{ .ip_index = .bool_false };
+pub const empty_tuple: Value = .{ .ip_index = .empty_tuple };
+
+pub fn fromInterned(i: InternPool.Index) Value {
+    assert(i != .none);
+    return .{ .ip_index = i };
+}
+
+pub fn toIntern(val: Value) InternPool.Index {
+    assert(val.ip_index != .none);
+    return val.ip_index;
+}
+
+pub fn eql(a: Value, b: Value) bool {
+    return a.ip_index == b.ip_index;
+}
+
+pub fn makeBool(x: bool) Value {
+    return if (x) .true else .false;
+}
+
+pub fn typeOf(val: Value, ip: &InternPool) Type {
+    return Type.fromInterned(ip.typeOf(val.ip_index));
+}
+
+pub fn unwrapGigVal(val: Value, ip: &InternPool) Value {
+    var cur = val.ip_index;
+    while (cur != .none) {
+        switch (ip.indexToKey(cur)) {
+            .gig_val => |gv| cur = gv.val,
+            else => return fromInterned(cur),
+        }
+    }
+    return val;
+}
+
+pub fn toType(val: Value) Type {
+    return Type.fromInterned(val.ip_index);
+}
+
+pub fn isUndef(val: Value, ip: &InternPool) bool {
+    const inner = val.unwrapGigVal(ip).ip_index;
+    if (inner == .undef) return true;
+    return switch (ip.indexToKey(inner)) {
+        .undef => true,
+        .simple_value => |sv| sv == .undefined_value,
+        else => false,
+    };
+}
+
+pub fn isNull(val: Value, ip: &InternPool) bool {
+    const inner = val.unwrapGigVal(ip).ip_index;
+    if (inner == .null_value) return true;
+    return switch (ip.indexToKey(inner)) {
+        .opt => |o| o.val == .none,
+        .simple_value => |sv| sv == .null_value,
+        else => false,
+    };
+}
+
+pub fn optionalValue(val: Value, ip: &InternPool) ?Value {
+    const inner = val.unwrapGigVal(ip).ip_index;
+    return switch (ip.indexToKey(inner)) {
+        .opt => |o| if (o.val == .none) null else fromInterned(o.val),
+        .simple_value => |sv| if (sv == .null_value) null else unreachable,
+        else => val,
+    };
+}
+
+pub fn toBool(val: Value, ip: &InternPool) bool {
+    const inner = val.unwrapGigVal(ip).ip_index;
+    if (inner == .bool_true) return true;
+    if (inner == .bool_false) return false;
+    return switch (ip.indexToKey(inner)) {
+        .simple_value => |sv| switch (sv) {
+            .bool_true => true,
+            .bool_false => false,
+            else => unreachable,
+        },
+        .int => |iv| switch (iv.storage) {
+            .u64 => |x| x != 0,
+            .i64 => |x| x != 0,
+            .big_int => |b| !ip.getBigInt(b).eqlZero(),
+        },
+        else => unreachable,
+    };
+}
+
+pub fn toUnsignedInt(val: Value, ip: &InternPool) u64 {
+    const inner = val.unwrapGigVal(ip).ip_index;
+    return switch (ip.indexToKey(inner)) {
+        .int => |iv| switch (iv.storage) {
+            .u64 => |x| x,
+            .i64 => |x| @intCast(x),
+            .big_int => |b| ip.getBigInt(b).toInt(u64) catch unreachable,
+        },
+        .enum_tag => |et| fromInterned(et.int).toUnsignedInt(ip),
+        .err => |ev| ip.findErrorCode(ev.name) orelse 0,
+        else => unreachable,
+    };
+}
+
+pub fn toSignedInt(val: Value, ip: &InternPool) i64 {
+    const inner = val.unwrapGigVal(ip).ip_index;
+    return switch (ip.indexToKey(inner)) {
+        .int => |iv| switch (iv.storage) {
+            .u64 => |x| @intCast(x),
+            .i64 => |x| x,
+            .big_int => |b| ip.getBigInt(b).toInt(i64) catch unreachable,
+        },
+        .enum_tag => |et| fromInterned(et.int).toSignedInt(ip),
+        else => unreachable,
+    };
+}
+
+pub fn toBigIntAlloc(val: Value, gpa: Allocator, ip: &InternPool) region(gpa) Allocator.Error!unique big_int.Owned {
+    const inner = val.unwrapGigVal(ip).ip_index;
+    return switch (ip.indexToKey(inner)) {
+        .int => |iv| switch (iv.storage) {
+            .u64 => |x| big_int.Owned.fromU64(gpa, x),
+            .i64 => |x| big_int.Owned.fromI64(gpa, x),
+            .big_int => |b| big_int.Owned.fromConst(gpa, ip.getBigInt(b)),
+        },
+        .enum_tag => |et| fromInterned(et.int).toBigIntAlloc(gpa, ip),
+        else => unreachable,
+    };
+}
+
+pub fn toFloat(val: Value, comptime F: type, ip: &InternPool) F {
+    const inner = val.unwrapGigVal(ip).ip_index;
+    return switch (ip.indexToKey(inner)) {
+        .float => |fv| switch (fv.storage) {
+            .f16 => |x| @floatCast(x),
+            .f32 => |x| @floatCast(x),
+            .f64 => |x| @floatCast(x),
+            .f80 => |x| @floatCast(x),
+            .f128 => |x| @floatCast(x),
+        },
+        .int => |iv| switch (iv.storage) {
+            .u64 => |x| @floatFromInt(x),
+            .i64 => |x| @floatFromInt(x),
+            .big_int => |b| ip.getBigInt(b).toFloat(F),
+        },
+        else => unreachable,
+    };
+}
+
+pub fn elemValueAt(val: Value, ip: &InternPool, index: usize) ?Value {
+    const inner = val.unwrapGigVal(ip).ip_index;
+    return switch (ip.indexToKey(inner)) {
+        .aggregate => |ag| switch (ag.storage) {
+            .elems => |es| if (index < es.len) fromInterned(ip.indexAt(es, index)) else null,
+            .repeated_elem => |re| fromInterned(re),
+            .bytes => null,
+        },
+        else => null,
+    };
+}
+
+pub fn toAllocatedBytes(val: Value, gpa: Allocator, ip: &InternPool) region(gpa) Allocator.Error!unique OwnedSlice(u8) {
+    const inner = val.unwrapGigVal(ip).ip_index;
+    return switch (ip.indexToKey(inner)) {
+        .enum_literal => |s| gpa.dupe(u8, ip.getString(s)),
+        .slice => |sv| blk: {
+            const len: usize = @intCast(fromInterned(sv.len).toUnsignedInt(ip));
+            const ptr_key = ip.indexToKey(sv.ptr).ptr;
+            switch (ptr_key.base_addr) {
+                .uav => |u| {
+                    const base_bytes = try fromInterned(u.val).toAllocatedBytes(gpa, ip);
+                    defer gpa.free(u8, move base_bytes);
+                    const off: usize = @intCast(ptr_key.byte_offset);
+                    break :blk gpa.dupe(u8, base_bytes.asSlice()[off..][0..len]);
+                },
+                .nav => |n| {
+                    const nav = ip.getNav(n);
+                    const base_bytes = try fromInterned(nav.val).toAllocatedBytes(gpa, ip);
+                    defer gpa.free(u8, move base_bytes);
+                    const off: usize = @intCast(ptr_key.byte_offset);
+                    break :blk gpa.dupe(u8, base_bytes.asSlice()[off..][0..len]);
+                },
+                else => break :blk gpa.alloc(u8, len, 0),
+            }
+        },
+        .aggregate => |ag| switch (ag.storage) {
+            .bytes => |bs| gpa.dupe(u8, ip.rawBytesSlice(bs)),
+            .elems => |es| blk: {
+                var out = try gpa.alloc(u8, es.len, 0);
+                var i: usize = 0;
+                while (i < es.len) : (i += 1) {
+                    const b: u8 = @intCast(fromInterned(ip.indexAt(es, i)).toUnsignedInt(ip));
+                    out = out.set(i, b);
+                }
+                break :blk out;
+            },
+            .repeated_elem => |re| blk: {
+                const arr_len: usize = @intCast(Type.fromInterned(ag.ty).arrayLen(ip));
+                const b: u8 = @intCast(fromInterned(re).toUnsignedInt(ip));
+                break :blk gpa.alloc(u8, arr_len, b);
+            },
+        },
+        else => unreachable,
+    };
+}
+
+pub fn fmtValue(val: Value, ip: &InternPool) print_value.Formatter {
+    return .{
+        .val_idx = val.ip_index,
+        .ip = ip,
+        .max_depth = 3,
+    };
+}
+
+pub fn dump(val: Value, w: &Writer) Writer.Error!void {
+    try w.print("(interned: {d})", .{@backingInt(val.ip_index)});
+}
+
+test "Value integer, bool, string, aggregate, and fmtValue" {
+    const gpa = std.testing.allocator;
+    var ip = try InternPool.init(gpa);
+
+    try std.testing.expect(Value.true.toBool(&ip));
+    try std.testing.expect(!Value.false.toBool(&ip));
+    try std.testing.expect(Value.undef.isUndef(&ip));
+    try std.testing.expect(Value.null.isNull(&ip));
+
+    ip, const neg42_idx = try ip.get(.{ .int = .{ .ty = .i32_type, .storage = .{ .i64 = -42 } } });
+    const neg42 = Value.fromInterned(neg42_idx);
+    try std.testing.expectEqual(@as(i64, -42), neg42.toSignedInt(&ip));
+
+    ip, const str_slice = try ip.putRawBytes("hello gig");
+    ip, const arr_ty = try ip.get(.{ .array_type = .{ .len = 9, .child = .u8_type } });
+    ip, const str_val_idx = try ip.get(.{ .aggregate = .{
+        .ty = arr_ty,
+        .storage = .{ .bytes = str_slice },
+    } });
+    const str_val = Value.fromInterned(str_val_idx);
+    const bytes = try str_val.toAllocatedBytes(gpa, &ip);
+    defer gpa.free(u8, move bytes);
+    try std.testing.expectEqualStrings("hello gig", bytes.asSlice());
+
+    const rendered = try std.fmt.allocPrint(gpa, "{f}", .{neg42.fmtValue(&ip)});
+    defer gpa.free(u8, move rendered);
+    try std.testing.expectEqualStrings("-42", rendered.asSlice());
+}

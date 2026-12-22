@@ -392,6 +392,28 @@ pub fn build(b: *std.Build) !void {
         }
     }
     test_gig_step.dependOn(&run_gig_tests.step);
+
+    // Pure-Gig compiler (`src/main.gig` -> `zig-out/bin/gigc`) & test steps.
+    const gigc_step = b.step("gigc", "Build and install the pure-Gig compiler binary (gigc)");
+    const build_gigc = b.addRunArtifact(exe);
+    build_gigc.addArgs(&.{ "build-exe", "-Werror", "--stack", b.fmt("{d}", .{stack_size}), "--cache-dir", ".zig-cache/gigc-build", "--zig-lib-dir" });
+    build_gigc.addDirectoryArg(b.path("lib"));
+    const gigc_bin = build_gigc.addPrefixedOutputFileArg("-femit-bin=", "gigc");
+    build_gigc.addFileArg(b.path("src/main.gig"));
+    const install_gigc = b.addInstallBinFile(gigc_bin, "gigc");
+    gigc_step.dependOn(&install_gigc.step);
+
+    const test_compiler_gig_step = b.step("test-compiler-gig", "Format-check and test the pure-Gig compiler sources");
+    const check_gig_compiler_fmt = b.addRunArtifact(exe);
+    check_gig_compiler_fmt.addArgs(&.{ "fmt", "--check" });
+    check_gig_compiler_fmt.addDirectoryArg(b.path("src"));
+    test_compiler_gig_step.dependOn(&check_gig_compiler_fmt.step);
+
+    const run_compiler_gig_e2e = b.addRunArtifact(exe);
+    run_compiler_gig_e2e.addArgs(&.{ "test", "-Werror", "--stack", b.fmt("{d}", .{stack_size}), "--cache-dir", ".zig-cache/gigc-test", "--zig-lib-dir" });
+    run_compiler_gig_e2e.addDirectoryArg(b.path("lib"));
+    run_compiler_gig_e2e.addFileArg(b.path("src/Compilation.gig"));
+    test_compiler_gig_step.dependOn(&run_compiler_gig_e2e.step);
 }
 
 const AddCompilerModOptions = struct {

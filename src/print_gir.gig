@@ -1,0 +1,3714 @@
+//! Human-readable debug text printer for `Gir` (`-femit-gir` / `ast-check -t` / crash context).
+//!
+//! Pure-Gig port of `src/print_gir.zig` with zero `unsafe` blocks, rendering all
+//! `Gir.Inst.Tag` and `Gir.Inst.Extended` opcodes (including all 30 `gig_*`
+//! ownership, region, scope, place, and fold opcodes), container declarations,
+//! functions, switch blocks, captures, source locations, and `Imports:`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const IoWriter = std.Io.Writer;
+
+const Ast = @import("frontend/Ast.gig");
+const Gir = @import("frontend/Gir.gig");
+const primitives = @import("frontend/primitives.gig");
+const support = @import("support.gig");
+const big_int = support.big_int;
+const source_util = support.source;
+
+pub const Error = IoWriter.Error || Allocator.Error;
+
+/// Write human-readable, debug formatted GIR code.
+pub fn renderAsText(gpa: Allocator, tree: ?&Ast, gir: &Gir, bw: &IoWriter) Error!void {
+    const ctx: Context = .{
+        .gpa = gpa,
+        .tree = tree,
+        .code = gir,
+        .stream = bw,
+        .recurse_decls = true,
+        .recurse_blocks = true,
+    };
+    var st: State = .{
+        .indent = 0,
+        .parent_decl_node = .root,
+    };
+
+    const main_struct_inst: Gir.Inst.Index = .main_struct_inst;
+    try bw.print("%{d} ", .{@backingInt(main_struct_inst)});
+    st = try writeInstToStream(st, ctx, main_struct_inst);
+    try bw.writeAll("\n");
+
+    const words = gir.extraWords();
+    if (@backingInt(Gir.ExtraIndex.imports) < words.len) {
+        const imports_index = words[@backingInt(Gir.ExtraIndex.imports)];
+        if (imports_index != 0) {
+            try bw.writeAll("Imports:\n");
+
+            const extra = gir.extraData(Gir.Inst.Imports, imports_index);
+            var extra_index = extra.end;
+
+            for (0..extra.data.imports_len) |_| {
+                const item = gir.extraData(Gir.Inst.Imports.Item, extra_index);
+                extra_index = item.end;
+
+                const import_path = gir.nullTerminatedString(item.data.name);
+                try bw.print("  @import(\"{f}\") ", .{
+                    source_util.fmtString(import_path),
+                });
+                st = try writeSrcTokAbs(st, ctx, item.data.token);
+                try bw.writeAll("\n");
+            }
+        }
+    }
+}
+
+/// Render a single GIR instruction without recursing into nested blocks or declarations.
+pub fn renderInstruction(
+    gpa: Allocator,
+    tree: ?&Ast,
+    gir: &Gir,
+    inst: Gir.Inst.Index,
+    bw: &IoWriter,
+) Error!void {
+    return renderSingleInstruction(gpa, tree, gir, inst, .root, 0, bw);
+}
+
+pub fn renderSingleInstruction(
+    gpa: Allocator,
+    tree: ?&Ast,
+    gir: &Gir,
+    inst: Gir.Inst.Index,
+    parent_decl_node: Ast.Node.Index,
+    indent: u32,
+    bw: &IoWriter,
+) Error!void {
+    const ctx: Context = .{
+        .gpa = gpa,
+        .tree = tree,
+        .code = gir,
+        .stream = bw,
+        .recurse_decls = false,
+        .recurse_blocks = false,
+    };
+    const st: State = .{
+        .indent = indent,
+        .parent_decl_node = parent_decl_node,
+    };
+
+    try bw.print("%{d} ", .{@backingInt(inst)});
+    _ = try writeInstToStream(st, ctx, inst);
+}
+
+pub fn renderInstructionContext(
+    gpa: Allocator,
+    block: []Gir.Inst.Index,
+    block_index: usize,
+    tree: ?&Ast,
+    gir: &Gir,
+    parent_decl_node: Ast.Node.Index,
+    indent: u32,
+    bw: &IoWriter,
+) Error!void {
+    const ctx: Context = .{
+        .gpa = gpa,
+        .tree = tree,
+        .code = gir,
+        .stream = bw,
+        .recurse_decls = false,
+        .recurse_blocks = true,
+    };
+    var st: State = .{
+        .indent = if (indent < 2) 2 else indent,
+        .parent_decl_node = parent_decl_node,
+    };
+
+    st = try writeBody(st, ctx, block[0..block_index]);
+    try bw.splatByteAll(' ', st.indent - 2);
+    try bw.print("> %{d} ", .{@backingInt(block[block_index])});
+    st = try writeInstToStream(st, ctx, block[block_index]);
+    try bw.writeByte('\n');
+    if (block_index + 1 < block.len) {
+        st = try writeBody(st, ctx, block[block_index + 1 ..]);
+    }
+}
+
+// ---- Identifier Escaping (`fmtId`, `fmtIdP`, `fmtIdPU`) -------------------------------------------------
+
+fn isValidId(bytes: []u8) bool {
+    if (bytes.len == 0) return false;
+    for (bytes, 0..) |c, i| {
+        switch (c) {
+            '_', 'a'...'z', 'A'...'Z' => {},
+            '0'...'9' => if (i == 0) return false,
+            else => return false,
+        }
+    }
+    return Ast.Token.getKeyword(bytes) == null;
+}
+
+pub const FormatId = struct {
+    bytes: []u8,
+    flags: Flags,
+
+    pub const Flags = struct {
+        allow_primitive: bool = false,
+        allow_underscore: bool = false,
+    };
+
+    pub fn format(self: FormatId, w: &IoWriter) IoWriter.Error!void {
+        const bytes = self.bytes;
+        if (isValidId(bytes) and
+            (self.flags.allow_primitive or !primitives.isPrimitive(bytes)) and
+            (self.flags.allow_underscore or !source_util.isUnderscore(bytes)))
+        {
+            return w.writeAll(bytes);
+        }
+        try w.writeAll("@\"");
+        try source_util.stringEscape(bytes, w);
+        try w.writeByte('"');
+    }
+};
+
+pub fn fmtId(bytes: []u8) FormatId {
+    return .{ .bytes = bytes, .flags = .{} };
+}
+
+pub fn fmtIdP(bytes: []u8) FormatId {
+    return .{ .bytes = bytes, .flags = .{ .allow_primitive = true } };
+}
+
+pub fn fmtIdPU(bytes: []u8) FormatId {
+    return .{ .bytes = bytes, .flags = .{ .allow_primitive = true, .allow_underscore = true } };
+}
+
+// ---- Printer Context & Value-Threaded Cursor State ------------------------------------------------------
+
+const Context = struct {
+    gpa: Allocator,
+    tree: ?&Ast,
+    code: &Gir,
+    stream: &IoWriter,
+    recurse_decls: bool,
+    recurse_blocks: bool,
+};
+
+/// Incremental line/column cursor avoiding O(N^2) rescans across nearby source offsets.
+const LineColCursor = struct {
+    line: usize = 0,
+    column: usize = 0,
+    line_start: usize = 0,
+    off: usize = 0,
+
+    fn find(cur_in: LineColCursor, source: []u8, want_offset_raw: usize) (LineColCursor, source_util.Loc) {
+        var cur = cur_in;
+        const want_offset = @min(want_offset_raw, source.len);
+
+        if (want_offset < cur.off) {
+            cur.off = cur.line_start;
+            cur.column = 0;
+
+            while (want_offset < cur.off) {
+                cur.off -= 1;
+                while (cur.off > 0 and source[cur.off - 1] != '\n') {
+                    cur.off -= 1;
+                }
+                cur.line_start = cur.off;
+                cur.line -= 1;
+            }
+        }
+
+        while (cur.off < want_offset) : (cur.off += 1) {
+            switch (source[cur.off]) {
+                '\n' => {
+                    cur.line += 1;
+                    cur.column = 0;
+                    cur.line_start = cur.off + 1;
+                },
+                else => {
+                    cur.column += 1;
+                },
+            }
+        }
+
+        var line_end = cur.off;
+        while (line_end < source.len and source[line_end] != '\n') {
+            line_end += 1;
+        }
+
+        return .{
+            cur,
+            .{
+                .line = cur.line,
+                .column = cur.column,
+                .source_line = source[cur.line_start..line_end],
+            },
+        };
+    }
+};
+
+const State = struct {
+    indent: u32 = 0,
+    parent_decl_node: Ast.Node.Index = .root,
+    line_col_cursor: LineColCursor = .{},
+};
+
+fn callModifierName(packed_modifier: Gir.Inst.Call.Flags.PackedModifier) []u8 {
+    return switch (packed_modifier) {
+        0 => "auto",
+        1 => "never_tail",
+        2 => "never_inline",
+        3 => "no_suspend",
+        4 => "always_tail",
+        5 => "always_inline",
+        6 => "compile_time",
+        7 => "unknown",
+    };
+}
+
+/// IEEE-754 binary128 (`f128`) -> binary64 (`f64`) round-to-nearest-even conversion
+/// in pure integer arithmetic (avoiding host/C-backend `__trunctfdf2` soft-float symbol).
+fn f128ToF64(val: f128) f64 {
+    const bits128: u128 = @bitCast(val);
+    const sign64: u64 = @as(u64, @intCast(bits128 >> 127)) << 63;
+    const exp128: i32 = @intCast((bits128 >> 112) & 0x7fff);
+    const mant128: u128 = bits128 & ((@as(u128, 1) << 112) - 1);
+
+    if (exp128 == 0x7fff) {
+        const special: u64 = if (mant128 != 0) 0x7ff8_0000_0000_0000 else 0x7ff0_0000_0000_0000;
+        return @bitCast(sign64 | special);
+    }
+    if (exp128 == 0) {
+        // Both ±0.0 and any f128 subnormal (<= 2^-16382) round to ±0.0 in f64.
+        return @bitCast(sign64);
+    }
+
+    const unbiased: i32 = exp128 - 16383;
+    const exp64_signed: i32 = unbiased + 1023;
+    if (exp64_signed >= 0x7ff) {
+        return @bitCast(sign64 | 0x7ff0_0000_0000_0000);
+    }
+
+    const sig113: u128 = (@as(u128, 1) << 112) | mant128;
+    if (exp64_signed > 0) {
+        // Normal f64: drop 112 - 52 = 60 bits with round-to-nearest-even.
+        var shifted: u64 = @intCast(sig113 >> 60);
+        const rem: u128 = sig113 & ((@as(u128, 1) << 60) - 1);
+        const half: u128 = @as(u128, 1) << 59;
+        if (rem > half or (rem == half and (shifted & 1) == 1)) {
+            shifted += 1;
+        }
+        var exp_u64: u64 = @intCast(exp64_signed);
+        if (shifted >= (@as(u64, 1) << 53)) {
+            shifted >>= 1;
+            exp_u64 += 1;
+            if (exp_u64 >= 0x7ff) {
+                return @bitCast(sign64 | 0x7ff0_0000_0000_0000);
+            }
+        }
+        const mant64 = shifted & ((@as(u64, 1) << 52) - 1);
+        return @bitCast(sign64 | (exp_u64 << 52) | mant64);
+    }
+
+    // Subnormal or underflow in f64: shift right by `60 + (1 - exp64_signed)`.
+    const extra_shift: i32 = 1 - exp64_signed;
+    if (extra_shift > 53) {
+        return @bitCast(sign64);
+    }
+    const total_shift: u7 = @intCast(60 + extra_shift);
+    var sub_mant: u64 = @intCast(sig113 >> total_shift);
+    const rem_mask: u128 = (@as(u128, 1) << total_shift) - 1;
+    const rem: u128 = sig113 & rem_mask;
+    const half: u128 = @as(u128, 1) << (total_shift - 1);
+    if (rem > half or (rem == half and (sub_mant & 1) == 1)) {
+        sub_mant += 1;
+    }
+    // If subnormal rounding carries into bit 52, `sub_mant == 1 << 52` naturally encodes min normal (exp = 1, mant = 0).
+    return @bitCast(sign64 | sub_mant);
+}
+
+// ---- Instruction Dispatch -------------------------------------------------------------------------------
+
+fn writeInstToStream(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const tag = ctx.code.instTag(inst);
+    try ctx.stream.print("= {s}(", .{@tagName(tag)});
+    return switch (tag) {
+        .alloc,
+        .alloc_mut,
+        .alloc_comptime_mut,
+        .elem_type,
+        .indexable_ptr_elem_type,
+        .splat_op_result_ty,
+        .from_backing_int_arg_ty,
+        .indexable_ptr_len,
+        .anyframe_type,
+        .bit_not,
+        .bool_not,
+        .slice_sentinel_ty,
+        .negate,
+        .negate_wrap,
+        .load,
+        .ensure_result_used,
+        .ensure_result_non_error,
+        .ensure_err_union_payload_void,
+        .deref,
+        .ref_deref,
+        .ret_node,
+        .ret_load,
+        .resolve_inferred_alloc,
+        .optional_type,
+        .optional_payload_safe,
+        .optional_payload_unsafe,
+        .optional_payload_safe_ptr,
+        .optional_payload_unsafe_ptr,
+        .err_union_payload_unsafe,
+        .err_union_payload_unsafe_ptr,
+        .err_union_code,
+        .err_union_code_ptr,
+        .is_non_null,
+        .is_non_null_ptr,
+        .is_non_err,
+        .is_non_err_ptr,
+        .ret_is_non_err,
+        .typeof,
+        .type_info,
+        .size_of,
+        .bit_size_of,
+        .typeof_log2_int_type,
+        .int_from_ptr,
+        .compile_error,
+        .set_eval_branch_quota,
+        .int_from_enum,
+        .backing_int,
+        .align_of,
+        .int_from_bool,
+        .embed_file,
+        .error_name,
+        .panic,
+        .set_runtime_safety,
+        .sqrt,
+        .sin,
+        .cos,
+        .tan,
+        .exp,
+        .exp2,
+        .log,
+        .log2,
+        .log10,
+        .abs,
+        .floor,
+        .ceil,
+        .trunc,
+        .round,
+        .tag_name,
+        .type_name,
+        .frame_type,
+        .clz,
+        .ctz,
+        .pop_count,
+        .byte_swap,
+        .bit_reverse,
+        .resume,
+        .make_ptr_const,
+        .validate_const,
+        .check_comptime_control_flow,
+        .opt_eu_base_ptr_init,
+        .restore_err_ret_index_unconditional,
+        .restore_err_ret_index_fn_entry,
+        => writeUnNode(st, ctx, inst),
+
+        .ref,
+        .ret_implicit,
+        .validate_ref_ty,
+        => writeUnTok(st, ctx, inst),
+
+        .bool_br_and,
+        .bool_br_or,
+        => writeBoolBr(st, ctx, inst),
+
+        .validate_destructure => writeValidateDestructure(st, ctx, inst),
+        .array_type_sentinel => writeArrayTypeSentinel(st, ctx, inst),
+        .ptr_type => writePtrType(st, ctx, inst),
+        .int => writeInt(st, ctx, inst),
+        .int_big => writeIntBig(st, ctx, inst),
+        .float => writeFloat(st, ctx, inst),
+        .float128 => writeFloat128(st, ctx, inst),
+        .str => writeStr(st, ctx, inst),
+        .int_type => writeIntType(st, ctx, inst),
+
+        .save_err_ret_index => writeSaveErrRetIndex(st, ctx, inst),
+
+        .@"break",
+        .break_inline,
+        .switch_continue,
+        => writeBreak(st, ctx, inst),
+
+        .slice_start => writeSliceStart(st, ctx, inst),
+        .slice_end => writeSliceEnd(st, ctx, inst),
+        .slice_sentinel => writeSliceSentinel(st, ctx, inst),
+        .slice_length => writeSliceLength(st, ctx, inst),
+
+        .union_init => writeUnionInit(st, ctx, inst),
+
+        .struct_init_empty,
+        .struct_init_empty_result,
+        .struct_init_empty_ref_result,
+        => writeUnNode(st, ctx, inst),
+
+        .struct_init_anon => writeStructInitAnon(st, ctx, inst),
+
+        .struct_init,
+        .struct_init_ref,
+        => writeStructInit(st, ctx, inst),
+
+        .validate_struct_init_ty,
+        .validate_struct_init_result_ty,
+        => writeUnNode(st, ctx, inst),
+
+        .validate_ptr_struct_init => writeBlock(st, ctx, inst),
+        .struct_init_field_type => writeStructInitFieldType(st, ctx, inst),
+        .struct_init_field_ptr => writePlNodeField(st, ctx, inst),
+
+        .array_init_anon => writeArrayInitAnon(st, ctx, inst),
+
+        .array_init,
+        .array_init_ref,
+        => writeArrayInit(st, ctx, inst),
+
+        .validate_array_init_ty,
+        .validate_array_init_result_ty,
+        => writeValidateArrayInitTy(st, ctx, inst),
+
+        .validate_array_init_ref_ty => writeValidateArrayInitRefTy(st, ctx, inst),
+        .validate_ptr_array_init => writeBlock(st, ctx, inst),
+        .array_init_elem_type => writeArrayInitElemType(st, ctx, inst),
+        .array_init_elem_ptr => writeArrayInitElemPtr(st, ctx, inst),
+
+        .atomic_load => writeAtomicLoad(st, ctx, inst),
+        .atomic_store => writeAtomicStore(st, ctx, inst),
+        .atomic_rmw => writeAtomicRmw(st, ctx, inst),
+        .shuffle => writeShuffle(st, ctx, inst),
+        .mul_add => writeMulAdd(st, ctx, inst),
+        .builtin_call => writeBuiltinCall(st, ctx, inst),
+
+        .field_type_ref => writeFieldTypeRef(st, ctx, inst),
+
+        .add,
+        .addwrap,
+        .add_sat,
+        .add_unsafe,
+        .array_cat,
+        .array_mul,
+        .mul,
+        .mulwrap,
+        .mul_sat,
+        .sub,
+        .subwrap,
+        .sub_sat,
+        .cmp_lt,
+        .cmp_lte,
+        .cmp_eq,
+        .cmp_gte,
+        .cmp_gt,
+        .cmp_neq,
+        .div,
+        .has_decl,
+        .has_field,
+        .mod_rem,
+        .shl,
+        .shl_exact,
+        .shl_sat,
+        .shr,
+        .shr_exact,
+        .xor,
+        .store_node,
+        .store_to_inferred_ptr,
+        .error_union_type,
+        .merge_error_sets,
+        .bit_and,
+        .bit_or,
+        .int_from_float,
+        .float_from_int,
+        .ptr_from_int,
+        .enum_from_int,
+        .from_backing_int,
+        .float_cast,
+        .int_cast,
+        .ptr_cast,
+        .truncate,
+        .div_exact,
+        .div_floor,
+        .div_ceil,
+        .div_trunc,
+        .mod,
+        .rem,
+        .bit_offset_of,
+        .offset_of,
+        .splat,
+        .reduce,
+        .bitcast,
+        .reify_int,
+        .vector_type,
+        .max,
+        .min,
+        .memcpy,
+        .memset,
+        .memmove,
+        .elem_ptr_node,
+        .elem_ptr_load,
+        .elem_ptr,
+        .elem_val,
+        .array_type,
+        .coerce_ptr_elem_ty,
+        => writePlNodeBin(st, ctx, inst),
+
+        .for_len => writePlNodeMultiOp(st, ctx, inst),
+
+        .elem_val_imm => writeElemValImm(st, ctx, inst),
+
+        .@"export" => writePlNodeExport(st, ctx, inst),
+
+        .call => writeCall(st, ctx, inst, .direct),
+        .field_call => writeCall(st, ctx, inst, .field),
+
+        .block,
+        .block_inline,
+        .suspend_block,
+        .loop,
+        .typeof_builtin,
+        => writeBlock(st, ctx, inst),
+
+        .block_comptime => writeBlockComptime(st, ctx, inst),
+
+        .condbr,
+        .condbr_inline,
+        => writeCondBr(st, ctx, inst),
+
+        .@"try",
+        .try_ptr,
+        => writeTry(st, ctx, inst),
+
+        .error_set_decl => writeErrorSetDecl(st, ctx, inst),
+
+        .switch_block,
+        .switch_block_ref,
+        .switch_block_err_union,
+        => writeSwitchBlock(st, ctx, inst),
+
+        .field_ptr_load,
+        .field_ptr,
+        .decl_literal,
+        .decl_literal_no_coerce,
+        => writePlNodeField(st, ctx, inst),
+
+        .field_ptr_named,
+        .field_ptr_named_load,
+        => writePlNodeFieldNamed(st, ctx, inst),
+
+        .as_node, .as_shift_operand => writeAs(st, ctx, inst),
+
+        .repeat,
+        .repeat_inline,
+        .alloc_inferred,
+        .alloc_inferred_mut,
+        .alloc_inferred_comptime,
+        .alloc_inferred_comptime_mut,
+        .ret_ptr,
+        .ret_type,
+        .trap,
+        => writeNode(st, ctx, inst),
+
+        .error_value,
+        .enum_literal,
+        .decl_ref,
+        .decl_val,
+        .ret_err_value,
+        .param_anytype,
+        .param_anytype_comptime,
+        => writeStrTok(st, ctx, inst),
+
+        .dbg_var_ptr,
+        .dbg_var_val,
+        => writeStrOp(st, ctx, inst),
+
+        .param, .param_comptime => writeParam(st, ctx, inst),
+
+        .func => writeFunc(st, ctx, inst, false),
+        .func_inferred => writeFunc(st, ctx, inst, true),
+        .func_fancy => writeFuncFancy(st, ctx, inst),
+
+        .@"unreachable" => writeUnreachable(st, ctx, inst),
+
+        .dbg_stmt => writeDbgStmt(st, ctx, inst),
+
+        .@"defer" => writeDefer(st, ctx, inst),
+
+        .declaration => writeDeclaration(st, ctx, inst),
+
+        .extended => writeExtended(st, ctx, inst),
+
+        .import => writeImport(st, ctx, inst),
+    };
+}
+
+fn writeExtended(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const extended = ctx.code.instData(inst).extended;
+    try ctx.stream.print("{s}(", .{@tagName(extended.opcode)});
+    switch (extended.opcode) {
+        .this,
+        .ret_addr,
+        .error_return_trace,
+        .frame,
+        .frame_address,
+        .breakpoint,
+        .disable_instrumentation,
+        .disable_intrinsics,
+        .c_va_start,
+        .in_comptime,
+        .value_placeholder,
+        => return writeExtNode(st, ctx, extended),
+
+        .builtin_src => {
+            try ctx.stream.writeAll("))");
+            const inst_data = ctx.code.extraData(Gir.Inst.LineColumn, extended.operand).data;
+            try ctx.stream.print(":{d}:{d}", .{ inst_data.line + 1, inst_data.column + 1 });
+            return st;
+        },
+
+        .@"asm" => return writeAsm(st, ctx, extended, false),
+        .asm_expr => return writeAsm(st, ctx, extended, true),
+        .alloc => return writeAllocExtended(st, ctx, extended),
+
+        .compile_log => return writeNodeMultiOp(st, ctx, extended),
+        .typeof_peer => return writeTypeofPeer(st, ctx, extended),
+        .min_multi => return writeNodeMultiOp(st, ctx, extended),
+        .max_multi => return writeNodeMultiOp(st, ctx, extended),
+
+        .select => return writeSelect(st, ctx, extended),
+
+        .add_with_overflow,
+        .sub_with_overflow,
+        .mul_with_overflow,
+        .shl_with_overflow,
+        => return writeOverflowArithmetic(st, ctx, extended),
+
+        .struct_decl => return writeStructDecl(st, ctx, inst),
+        .union_decl => return writeUnionDecl(st, ctx, inst),
+        .enum_decl => return writeEnumDecl(st, ctx, inst),
+        .opaque_decl => return writeOpaqueDecl(st, ctx, inst),
+
+        .tuple_decl => return writeTupleDecl(st, ctx, extended),
+
+        .set_float_mode,
+        .wasm_memory_size,
+        .int_from_error,
+        .error_from_int,
+        .c_va_copy,
+        .c_va_end,
+        .work_item_id,
+        .work_group_size,
+        .work_group_id,
+        .branch_hint,
+        .float_op_result_ty,
+        .reify_tuple,
+        .reify_pointer_sentinel_ty,
+        .round_op_ty,
+        .gig_unique_type,
+        .gig_frozen_type,
+        .gig_move,
+        .gig_freeze,
+        .gig_join,
+        .gig_drop,
+        .gig_scope_begin,
+        .gig_scope_cancel,
+        .gig_var_init,
+        .gig_var_ref,
+        => {
+            const inst_data = ctx.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+            try writeInstRef(ctx, inst_data.operand);
+            try ctx.stream.writeAll(")) ");
+            return writeSrcNode(st, ctx, inst_data.node);
+        },
+
+        .gig_undef,
+        .gig_tail_drops,
+        => {
+            try ctx.stream.print("id={d})) ", .{extended.small});
+            const src_node: Ast.Node.Offset = @fromBackingInt(@as(i32, @bitCast(extended.operand)));
+            return writeSrcNode(st, ctx, src_node);
+        },
+
+        .gig_place_type,
+        .gig_place_read,
+        => {
+            const extra = ctx.code.extraData(Gir.Inst.GigPlace, extended.operand);
+            try writeInstRef(ctx, extra.data.slot);
+            try ctx.stream.print(", steps={d})) ", .{extra.data.steps_len});
+            return writeSrcNode(st, ctx, extra.data.node);
+        },
+
+        .gig_place_check_idx => {
+            const extra = ctx.code.extraData(Gir.Inst.GigPlaceCheckIdx, extended.operand);
+            try writeInstRef(ctx, extra.data.slot);
+            try ctx.stream.writeAll(", idx=");
+            try writeInstRef(ctx, extra.data.index);
+            try ctx.stream.print(", steps={d})) ", .{extra.data.steps_len});
+            return writeSrcNode(st, ctx, extra.data.node);
+        },
+
+        .gig_place_commit => {
+            const extra = ctx.code.extraData(Gir.Inst.GigPlaceCommit, extended.operand);
+            try writeInstRef(ctx, extra.data.slot);
+            try ctx.stream.writeAll(", val=");
+            try writeInstRef(ctx, extra.data.value);
+            try ctx.stream.print(", steps={d})) ", .{extra.data.steps_len});
+            return writeSrcNode(st, ctx, extra.data.node);
+        },
+
+        .gig_var_ptr_cast => {
+            const extra = ctx.code.extraData(Gir.Inst.GigVarPtrCast, extended.operand);
+            try writeInstRef(ctx, extra.data.dest_type);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.data.operand);
+            try ctx.stream.print(", steps={d})) ", .{extra.data.steps_len});
+            return writeSrcNode(st, ctx, extra.data.node);
+        },
+
+        .gig_region_begin => {
+            const extra = ctx.code.extraData(Gir.Inst.GigRegionBegin, extended.operand).data;
+            try ctx.stream.print("name={q})) ", .{ctx.code.nullTerminatedString(extra.name)});
+            return writeSrcNode(st, ctx, extra.node);
+        },
+
+        .gig_unsafe_block => {
+            const extra = ctx.code.extraData(Gir.Inst.GigUnsafeBlock, extended.operand);
+            const body = ctx.code.bodySlice(extra.end, extra.data.body_len);
+            try ctx.stream.writeAll("{\n");
+            st = try writeBracedBody(st, ctx, body);
+            try ctx.stream.writeAll(")) ");
+            return writeSrcNode(st, ctx, extra.data.node);
+        },
+
+        .builtin_extern,
+        .error_cast,
+        .wasm_memory_grow,
+        .prefetch,
+        .c_va_arg,
+        .reify_enum_value_slice_ty,
+        .gig_unique_update,
+        .gig_region_end,
+        .gig_scope_end,
+        .gig_spawn,
+        => {
+            const inst_data = ctx.code.extraData(Gir.Inst.BinNode, extended.operand).data;
+            try writeInstRef(ctx, inst_data.lhs);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, inst_data.rhs);
+            try ctx.stream.writeAll(")) ");
+            return writeSrcNode(st, ctx, inst_data.node);
+        },
+
+        .gig_array_spread_init => {
+            const inst_data = ctx.code.extraData(Gir.Inst.GigArraySpreadInit, extended.operand).data;
+            try ctx.stream.print("items={d})) ", .{inst_data.items_len});
+            return writeSrcNode(st, ctx, inst_data.node);
+        },
+        .gig_loop_val => {
+            try ctx.stream.writeAll("))");
+            return st;
+        },
+        .gig_unwind_drops => {
+            const inst_data = ctx.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+            try writeInstRef(ctx, inst_data.operand);
+            try ctx.stream.writeAll(")) ");
+            return writeSrcNode(st, ctx, inst_data.node);
+        },
+        .gig_for_array => {
+            const inst_data = ctx.code.extraData(Gir.Inst.GigForArray, extended.operand).data;
+            try ctx.stream.print("inputs={d}, body={d})) ", .{ inst_data.inputs_len, inst_data.body_len });
+            return writeSrcNode(st, ctx, inst_data.node);
+        },
+        .gig_for_fold => {
+            const inst_data = ctx.code.extraData(Gir.Inst.GigForFold, extended.operand).data;
+            try ctx.stream.print("states={d}, inputs={d}, body={d})) ", .{ inst_data.states_len, inst_data.inputs_len, inst_data.body_len });
+            return writeSrcNode(st, ctx, inst_data.node);
+        },
+        .gig_require_explicit_move => {
+            const inst_data = ctx.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+            try ctx.stream.print("kind={d}, ", .{extended.small});
+            try writeInstRef(ctx, inst_data.operand);
+            try ctx.stream.writeAll(")) ");
+            return writeSrcNode(st, ctx, inst_data.node);
+        },
+        .gig_container_options => {
+            const inst_data = ctx.code.extraData(Gir.Inst.GigContainerOptions, extended.operand).data;
+            try ctx.stream.print("options={d})) ", .{inst_data.options_len});
+            return writeSrcNode(st, ctx, inst_data.node);
+        },
+
+        .round_op => {
+            const round_op: Gir.Inst.RoundOp = @fromBackingInt(extended.small);
+            const inst_data = ctx.code.extraData(Gir.Inst.BinNode, extended.operand).data;
+            try ctx.stream.print("{s}, ", .{@tagName(round_op)});
+            try writeInstRef(ctx, inst_data.lhs);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, inst_data.rhs);
+            try ctx.stream.writeAll(")) ");
+            return writeSrcNode(st, ctx, inst_data.node);
+        },
+
+        .reify_slice_arg_ty => {
+            const reify_slice_arg_info: Gir.Inst.ReifySliceArgInfo = @fromBackingInt(extended.small);
+            const extra = ctx.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+            try ctx.stream.print("{t}, ", .{reify_slice_arg_info});
+            try writeInstRef(ctx, extra.operand);
+            try ctx.stream.writeAll(")) ");
+            return writeSrcNode(st, ctx, extra.node);
+        },
+
+        .reify_pointer => {
+            const extra = ctx.code.extraData(Gir.Inst.ReifyPointer, extended.operand).data;
+            try writeInstRef(ctx, extra.size);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.attrs);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.elem_ty);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.sentinel);
+            try ctx.stream.writeAll(")) ");
+            return writeSrcNode(st, ctx, extra.node);
+        },
+        .reify_fn => {
+            const extra = ctx.code.extraData(Gir.Inst.ReifyFn, extended.operand).data;
+            try writeInstRef(ctx, extra.param_types);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.param_attrs);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.ret_ty);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.fn_attrs);
+            try ctx.stream.writeAll(")) ");
+            return writeSrcNode(st, ctx, extra.node);
+        },
+        .reify_struct => {
+            const extra = ctx.code.extraData(Gir.Inst.ReifyStruct, extended.operand).data;
+            const name_strat: Gir.Inst.NameStrategy = @fromBackingInt(@as(u2, @intCast(extended.small)));
+            try ctx.stream.print("line({d}), {t}, ", .{ extra.src_line, name_strat });
+            try writeInstRef(ctx, extra.layout);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.backing_ty);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.field_names);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.field_types);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.field_attrs);
+            try ctx.stream.writeAll(")) ");
+            const prev_parent_decl_node = st.parent_decl_node;
+            st.parent_decl_node = extra.node;
+            st = try writeSrcNode(st, ctx, .zero);
+            st.parent_decl_node = prev_parent_decl_node;
+            return st;
+        },
+        .reify_union => {
+            const extra = ctx.code.extraData(Gir.Inst.ReifyUnion, extended.operand).data;
+            const name_strat: Gir.Inst.NameStrategy = @fromBackingInt(@as(u2, @intCast(extended.small)));
+            try ctx.stream.print("line({d}), {t}, ", .{ extra.src_line, name_strat });
+            try writeInstRef(ctx, extra.layout);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.arg_ty);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.field_names);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.field_types);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.field_attrs);
+            try ctx.stream.writeAll(")) ");
+            const prev_parent_decl_node = st.parent_decl_node;
+            st.parent_decl_node = extra.node;
+            st = try writeSrcNode(st, ctx, .zero);
+            st.parent_decl_node = prev_parent_decl_node;
+            return st;
+        },
+        .reify_enum => {
+            const extra = ctx.code.extraData(Gir.Inst.ReifyEnum, extended.operand).data;
+            const name_strat: Gir.Inst.NameStrategy = @fromBackingInt(@as(u2, @intCast(extended.small)));
+            try ctx.stream.print("line({d}), {t}, ", .{ extra.src_line, name_strat });
+            try writeInstRef(ctx, extra.tag_ty);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.mode);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.field_names);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.field_values);
+            try ctx.stream.writeAll(")) ");
+            const prev_parent_decl_node = st.parent_decl_node;
+            st.parent_decl_node = extra.node;
+            st = try writeSrcNode(st, ctx, .zero);
+            st.parent_decl_node = prev_parent_decl_node;
+            return st;
+        },
+        .reify_spirv_type => {
+            const extra = ctx.code.extraData(Gir.Inst.ReifySpirvType, extended.operand).data;
+            try ctx.stream.print("line({d}), ", .{extra.src_line});
+            try writeInstRef(ctx, extra.operand);
+            try ctx.stream.writeAll(")) ");
+            const prev_parent_decl_node = st.parent_decl_node;
+            st.parent_decl_node = extra.node;
+            st = try writeSrcNode(st, ctx, .zero);
+            st.parent_decl_node = prev_parent_decl_node;
+            return st;
+        },
+
+        .cmpxchg => return writeCmpxchg(st, ctx, extended),
+        .ptr_cast_full => return writePtrCastFull(st, ctx, extended),
+        .ptr_cast_no_dest => return writePtrCastNoDest(st, ctx, extended),
+
+        .restore_err_ret_index => return writeRestoreErrRetIndex(st, ctx, extended),
+        .closure_get => return writeClosureGet(st, ctx, extended),
+        .field_parent_ptr => return writeFieldParentPtr(st, ctx, extended),
+        .std_lang_value => return writeStdLangValue(st, ctx, extended),
+        .inplace_arith_result_ty => return writeInplaceArithResultTy(st, ctx, extended),
+
+        .dbg_empty_stmt => {
+            try ctx.stream.writeAll("))");
+            return st;
+        },
+        .astgen_error => {
+            try ctx.stream.writeAll("))");
+            return st;
+        },
+    }
+}
+
+// ---- Individual Instruction Printers --------------------------------------------------------------------
+
+fn writeExtNode(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    try ctx.stream.writeAll(")) ");
+    const src_node: Ast.Node.Offset = @fromBackingInt(@as(i32, @bitCast(extended.operand)));
+    return writeSrcNode(st, ctx, src_node);
+}
+
+fn writeArrayInitElemType(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).bin;
+    try writeInstRef(ctx, inst_data.lhs);
+    try ctx.stream.print(", {d})", .{@backingInt(inst_data.rhs)});
+    return st;
+}
+
+fn writeUnNode(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).un_node;
+    try writeInstRef(ctx, inst_data.operand);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeUnTok(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).un_tok;
+    try writeInstRef(ctx, inst_data.operand);
+    try ctx.stream.writeAll(") ");
+    return writeSrcTok(st, ctx, inst_data.src_tok);
+}
+
+fn writeValidateDestructure(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.ValidateDestructure, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.operand);
+    try ctx.stream.print(", {d}) (destructure=", .{extra.expect_len});
+    st = try writeSrcNode(st, ctx, extra.destructure_node);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeValidateArrayInitTy(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.ArrayInit, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.ty);
+    try ctx.stream.print(", {d}) ", .{extra.init_count});
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeArrayTypeSentinel(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.ArrayTypeSentinel, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.len);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.sentinel);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.elem_type);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writePtrType(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).ptr_type;
+    const str_allowzero = if (inst_data.flags.is_allowzero) "allowzero, " else "";
+    const str_const = if (!inst_data.flags.is_mutable) "const, " else "";
+    const str_volatile = if (inst_data.flags.is_volatile) "volatile, " else "";
+    const extra = ctx.code.extraData(Gir.Inst.PtrType, inst_data.payload_index);
+    const words = ctx.code.extraWords();
+
+    try writeInstRef(ctx, extra.data.elem_type);
+    try ctx.stream.print(", {s}{s}{s}{s}", .{
+        str_allowzero,
+        str_const,
+        str_volatile,
+        @tagName(inst_data.size),
+    });
+    var extra_index = extra.end;
+    if (inst_data.flags.has_sentinel) {
+        try ctx.stream.writeAll(", ");
+        try writeInstRef(ctx, @fromBackingInt(words[extra_index]));
+        extra_index += 1;
+    }
+    if (inst_data.flags.has_align) {
+        try ctx.stream.writeAll(", align(");
+        try writeInstRef(ctx, @fromBackingInt(words[extra_index]));
+        extra_index += 1;
+        if (inst_data.flags.has_bit_range) {
+            const bit_start = extra_index + @intFromBool(inst_data.flags.has_addrspace);
+            try ctx.stream.writeAll(":");
+            try writeInstRef(ctx, @fromBackingInt(words[bit_start]));
+            try ctx.stream.writeAll(":");
+            try writeInstRef(ctx, @fromBackingInt(words[bit_start + 1]));
+        }
+        try ctx.stream.writeAll(")");
+    }
+    if (inst_data.flags.has_addrspace) {
+        try ctx.stream.writeAll(", addrspace(");
+        try writeInstRef(ctx, @fromBackingInt(words[extra_index]));
+        try ctx.stream.writeAll(")");
+    }
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, extra.data.src_node);
+}
+
+fn writeInt(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).int;
+    try ctx.stream.print("{d})", .{inst_data});
+    return st;
+}
+
+fn writeIntBig(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).str;
+    const limb_size = @sizeOf(big_int.Limb);
+    const byte_count = @as(usize, inst_data.len) * limb_size;
+    const limb_bytes = ctx.code.stringBytesSlice()[@backingInt(inst_data.start)..][0..byte_count];
+
+    var limbs = try ctx.gpa.alloc(big_int.Limb, inst_data.len, 0);
+    defer ctx.gpa.free(big_int.Limb, move limbs);
+
+    for (0..inst_data.len) |li| {
+        var limb_val: big_int.Limb = 0;
+        for (0..limb_size) |bi| {
+            const shift: big_int.Log2Limb = @intCast(bi * 8);
+            limb_val |= @as(big_int.Limb, limb_bytes[li * limb_size + bi]) << shift;
+        }
+        limbs = limbs.set(li, limb_val);
+    }
+
+    const as_string = blk: {
+        const val: big_int.Const = .{
+            .limbs = limbs.asSlice(),
+            .positive = true,
+        };
+        break :blk try val.toStringAlloc(ctx.gpa, 10, .lower);
+    };
+    defer ctx.gpa.free(u8, move as_string);
+    try ctx.stream.print("{s})", .{as_string.asSlice()});
+    return st;
+}
+
+fn writeFloat(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const number = ctx.code.instData(inst).float;
+    try ctx.stream.print("{d})", .{number});
+    return st;
+}
+
+fn writeFloat128(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.Float128, inst_data.payload_index).data;
+    const number = extra.get();
+    try ctx.stream.print("{d}) ", .{f128ToF64(number)});
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeStr(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).str;
+    const str = inst_data.get(ctx.code);
+    try ctx.stream.print("\"{f}\")", .{source_util.fmtString(str)});
+    return st;
+}
+
+fn writeSliceStart(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.SliceStart, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.lhs);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.start);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeSliceEnd(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.SliceEnd, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.lhs);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.start);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.end);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeSliceSentinel(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.SliceSentinel, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.lhs);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.start);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.end);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.sentinel);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeSliceLength(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.SliceLength, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.lhs);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.start);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.len);
+    if (extra.sentinel != .none) {
+        try ctx.stream.writeAll(", ");
+        try writeInstRef(ctx, extra.sentinel);
+    }
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeUnionInit(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.UnionInit, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.union_type);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.field_name);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.init);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeShuffle(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.Shuffle, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.elem_type);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.a);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.b);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.mask);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeSelect(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const extra = ctx.code.extraData(Gir.Inst.Select, extended.operand).data;
+    try writeInstRef(ctx, extra.elem_type);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.pred);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.a);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.b);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, extra.node);
+}
+
+fn writeMulAdd(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.MulAdd, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.mulend1);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.mulend2);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.addend);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeBuiltinCall(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.BuiltinCall, inst_data.payload_index).data;
+
+    try writeFlag(ctx.stream, "nodiscard ", extra.flags.ensure_result_used);
+    try writeFlag(ctx.stream, "nosuspend ", extra.flags.is_nosuspend);
+
+    try writeInstRef(ctx, extra.modifier);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.callee);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.args);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeFieldParentPtr(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const extra = ctx.code.extraData(Gir.Inst.FieldParentPtr, extended.operand).data;
+    const FlagsInt = @typeInfo(Gir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
+    const flags: Gir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
+    if (flags.align_cast) try ctx.stream.writeAll("align_cast, ");
+    if (flags.addrspace_cast) try ctx.stream.writeAll("addrspace_cast, ");
+    if (flags.const_cast) try ctx.stream.writeAll("const_cast, ");
+    if (flags.volatile_cast) try ctx.stream.writeAll("volatile_cast, ");
+    try writeInstRef(ctx, extra.parent_ptr_type);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.field_name);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.field_ptr);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, extra.src_node);
+}
+
+fn writeParam(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const inst_data = ctx.code.instData(inst).pl_tok;
+    const extra = ctx.code.extraData(Gir.Inst.Param, inst_data.payload_index);
+    const body = ctx.code.bodySlice(extra.end, extra.data.type.body_len);
+    try ctx.stream.print("\"{f}\", ", .{
+        source_util.fmtString(ctx.code.nullTerminatedString(extra.data.name)),
+    });
+
+    if (extra.data.type.is_generic) try ctx.stream.writeAll("[generic] ");
+
+    st = try writeBracedBody(st, ctx, body);
+    try ctx.stream.writeAll(") ");
+    return writeSrcTok(st, ctx, inst_data.src_tok);
+}
+
+fn writePlNodeBin(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.lhs);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.rhs);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writePlNodeMultiOp(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.MultiOp, inst_data.payload_index);
+    const args = ctx.code.refSlice(extra.end, extra.data.operands_len);
+    try ctx.stream.writeAll("{");
+    for (args, 0..) |arg, i| {
+        if (i != 0) try ctx.stream.writeAll(", ");
+        try writeInstRef(ctx, arg);
+    }
+    try ctx.stream.writeAll("}) ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeElemValImm(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).elem_val_imm;
+    try writeInstRef(ctx, inst_data.operand);
+    try ctx.stream.print(", {d})", .{inst_data.idx});
+    return st;
+}
+
+fn writeArrayInitElemPtr(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.ElemPtrImm, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.ptr);
+    try ctx.stream.print(", {d}) ", .{extra.index});
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writePlNodeExport(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.Export, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.exported);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.options);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeValidateArrayInitRefTy(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.ArrayInitRefTy, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.ptr_ty);
+    try ctx.stream.writeAll(", ");
+    try ctx.stream.print(", {}) ", .{extra.elem_count});
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeStructInit(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.StructInit, inst_data.payload_index);
+    var field_i: u32 = 0;
+    var extra_index = extra.end;
+
+    while (field_i < extra.data.fields_len) : (field_i += 1) {
+        const item = ctx.code.extraData(Gir.Inst.StructInit.Item, extra_index);
+        extra_index = item.end;
+
+        if (field_i != 0) {
+            try ctx.stream.writeAll(", [");
+        } else {
+            try ctx.stream.writeAll("[");
+        }
+        try writeInstIndex(ctx.stream, item.data.field_type);
+        try ctx.stream.writeAll(", ");
+        try writeInstRef(ctx, item.data.init);
+        try ctx.stream.writeAll("]");
+    }
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeCmpxchg(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const extra = ctx.code.extraData(Gir.Inst.Cmpxchg, extended.operand).data;
+    try writeInstRef(ctx, extra.ptr);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.expected_value);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.new_value);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.success_order);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.failure_order);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, extra.node);
+}
+
+fn writePtrCastFull(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const FlagsInt = @typeInfo(Gir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
+    const flags: Gir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
+    const extra = ctx.code.extraData(Gir.Inst.BinNode, extended.operand).data;
+    if (flags.ptr_cast) try ctx.stream.writeAll("ptr_cast, ");
+    if (flags.align_cast) try ctx.stream.writeAll("align_cast, ");
+    if (flags.addrspace_cast) try ctx.stream.writeAll("addrspace_cast, ");
+    if (flags.const_cast) try ctx.stream.writeAll("const_cast, ");
+    if (flags.volatile_cast) try ctx.stream.writeAll("volatile_cast, ");
+    try writeInstRef(ctx, extra.lhs);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.rhs);
+    try ctx.stream.writeAll(")) ");
+    return writeSrcNode(st, ctx, extra.node);
+}
+
+fn writePtrCastNoDest(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const FlagsInt = @typeInfo(Gir.Inst.FullPtrCastFlags).@"struct".backing_integer.?;
+    const flags: Gir.Inst.FullPtrCastFlags = @bitCast(@as(FlagsInt, @truncate(extended.small)));
+    const extra = ctx.code.extraData(Gir.Inst.UnNode, extended.operand).data;
+    if (flags.const_cast) try ctx.stream.writeAll("const_cast, ");
+    if (flags.volatile_cast) try ctx.stream.writeAll("volatile_cast, ");
+    try writeInstRef(ctx, extra.operand);
+    try ctx.stream.writeAll(")) ");
+    return writeSrcNode(st, ctx, extra.node);
+}
+
+fn writeAtomicLoad(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.AtomicLoad, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.elem_type);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.ptr);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.ordering);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeAtomicStore(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.AtomicStore, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.ptr);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.operand);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.ordering);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeAtomicRmw(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.AtomicRmw, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.ptr);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.operation);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.operand);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.ordering);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeStructInitAnon(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.StructInitAnon, inst_data.payload_index);
+    var field_i: u32 = 0;
+    var extra_index = extra.end;
+
+    while (field_i < extra.data.fields_len) : (field_i += 1) {
+        const item = ctx.code.extraData(Gir.Inst.StructInitAnon.Item, extra_index);
+        extra_index = item.end;
+
+        const field_name = ctx.code.nullTerminatedString(item.data.field_name);
+        const prefix = if (field_i != 0) ", [" else "[";
+        try ctx.stream.print("{s}{s}=", .{ prefix, field_name });
+        try writeInstRef(ctx, item.data.init);
+        try ctx.stream.writeAll("]");
+    }
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeStructInitFieldType(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.FieldType, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.container_type);
+    const field_name = ctx.code.nullTerminatedString(extra.name_start);
+    try ctx.stream.print(", {s}) ", .{field_name});
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeFieldTypeRef(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.FieldTypeRef, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.container_type);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.field_name);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeNodeMultiOp(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const extra = ctx.code.extraData(Gir.Inst.NodeMultiOp, extended.operand);
+    const operands = ctx.code.refSlice(extra.end, extended.small);
+
+    for (operands, 0..) |operand, i| {
+        if (i != 0) try ctx.stream.writeAll(", ");
+        try writeInstRef(ctx, operand);
+    }
+    try ctx.stream.writeAll(")) ");
+    return writeSrcNode(st, ctx, extra.data.src_node);
+}
+
+fn writeAsm(
+    st: State,
+    ctx: Context,
+    extended: Gir.Inst.Extended.InstData,
+    tmpl_is_expr: bool,
+) Error!State {
+    const extra = ctx.code.extraData(Gir.Inst.Asm, extended.operand);
+    const small: Gir.Inst.Asm.Small = @bitCast(extended.small);
+
+    try writeFlag(ctx.stream, "volatile, ", small.is_volatile);
+    if (tmpl_is_expr) {
+        try writeInstRef(ctx, @fromBackingInt(@backingInt(extra.data.asm_source)));
+    } else {
+        const asm_source = ctx.code.nullTerminatedString(extra.data.asm_source);
+        try ctx.stream.print("\"{f}\"", .{source_util.fmtString(asm_source)});
+    }
+    try ctx.stream.writeAll(", ");
+
+    var extra_i: usize = extra.end;
+    var output_type_bits = extra.data.output_type_bits;
+    {
+        var i: usize = 0;
+        while (i < small.outputs_len) : (i += 1) {
+            const output = ctx.code.extraData(Gir.Inst.Asm.Output, extra_i);
+            extra_i = output.end;
+
+            const is_type = @as(u1, @truncate(output_type_bits)) != 0;
+            output_type_bits >>= 1;
+
+            const name = ctx.code.nullTerminatedString(output.data.name);
+            const constraint = ctx.code.nullTerminatedString(output.data.constraint);
+            try ctx.stream.print("output({f}, \"{f}\", ", .{
+                fmtIdP(name), source_util.fmtString(constraint),
+            });
+            try writeFlag(ctx.stream, "-> ", is_type);
+            try writeInstRef(ctx, output.data.operand);
+            try ctx.stream.writeAll("), ");
+        }
+    }
+    {
+        var i: usize = 0;
+        while (i < small.inputs_len) : (i += 1) {
+            const input = ctx.code.extraData(Gir.Inst.Asm.Input, extra_i);
+            extra_i = input.end;
+
+            const name = ctx.code.nullTerminatedString(input.data.name);
+            const constraint = ctx.code.nullTerminatedString(input.data.constraint);
+            try ctx.stream.print("input({f}, \"{f}\", ", .{
+                fmtIdP(name), source_util.fmtString(constraint),
+            });
+            try writeInstRef(ctx, input.data.operand);
+            try ctx.stream.writeAll("), ");
+        }
+    }
+
+    try writeInstRef(ctx, extra.data.clobbers);
+    try ctx.stream.writeAll(")) ");
+    return writeSrcNode(st, ctx, extra.data.src_node);
+}
+
+fn writeOverflowArithmetic(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const extra = ctx.code.extraData(Gir.Inst.BinNode, extended.operand).data;
+    try writeInstRef(ctx, extra.lhs);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.rhs);
+    try ctx.stream.writeAll(")) ");
+    return writeSrcNode(st, ctx, extra.node);
+}
+
+const CallKind = enum { direct, field };
+
+fn writeCall(
+    st_in: State,
+    ctx: Context,
+    inst: Gir.Inst.Index,
+    comptime kind: CallKind,
+) Error!State {
+    var st = st_in;
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const ExtraType = switch (kind) {
+        .direct => Gir.Inst.Call,
+        .field => Gir.Inst.FieldCall,
+    };
+    const extra = ctx.code.extraData(ExtraType, inst_data.payload_index);
+    const args_len = extra.data.flags.args_len;
+    const words = ctx.code.extraWords();
+
+    if (extra.data.flags.ensure_result_used) {
+        try ctx.stream.writeAll("nodiscard ");
+    }
+    try ctx.stream.print(".{s}, ", .{callModifierName(extra.data.flags.packed_modifier)});
+    switch (kind) {
+        .direct => try writeInstRef(ctx, extra.data.callee),
+        .field => {
+            const field_name = ctx.code.nullTerminatedString(extra.data.field_name_start);
+            try writeInstRef(ctx, extra.data.obj_ptr);
+            try ctx.stream.print(", \"{f}\"", .{source_util.fmtString(field_name)});
+        },
+    }
+    try ctx.stream.writeAll(", [");
+
+    st.indent += 2;
+    if (args_len != 0) {
+        try ctx.stream.writeAll("\n");
+    }
+    var i: usize = 0;
+    var arg_start: u32 = args_len;
+    while (i < args_len) : (i += 1) {
+        try ctx.stream.splatByteAll(' ', st.indent);
+        const arg_end = words[extra.end + i];
+        const arg_body = ctx.code.bodySlice(extra.end + arg_start, arg_end - arg_start);
+        arg_start = arg_end;
+        st = try writeBracedBody(st, ctx, arg_body);
+        try ctx.stream.writeAll(",\n");
+    }
+    st.indent -= 2;
+    if (args_len != 0) {
+        try ctx.stream.splatByteAll(' ', st.indent);
+    }
+
+    try ctx.stream.writeAll("]) ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeBlock(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.Block, inst_data.payload_index);
+    const body = ctx.code.bodySlice(extra.end, extra.data.body_len);
+    st = try writeBracedBody(st, ctx, body);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeBlockComptime(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.BlockComptime, inst_data.payload_index);
+    const body = ctx.code.bodySlice(extra.end, extra.data.body_len);
+    try ctx.stream.print("reason={s}, ", .{@tagName(extra.data.reason)});
+    st = try writeBracedBody(st, ctx, body);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeCondBr(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.CondBr, inst_data.payload_index);
+    const then_body = ctx.code.bodySlice(extra.end, extra.data.then_body_len);
+    const else_body = ctx.code.bodySlice(extra.end + then_body.len, extra.data.else_body_len);
+    try writeInstRef(ctx, extra.data.condition);
+    try ctx.stream.writeAll(", ");
+    st = try writeBracedBody(st, ctx, then_body);
+    try ctx.stream.writeAll(", ");
+    st = try writeBracedBody(st, ctx, else_body);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeTry(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.Try, inst_data.payload_index);
+    const body = ctx.code.bodySlice(extra.end, extra.data.body_len);
+    try writeInstRef(ctx, extra.data.operand);
+    try ctx.stream.writeAll(", ");
+    st = try writeBracedBody(st, ctx, body);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeStructDecl(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const struct_decl = ctx.code.getStructDecl(inst);
+
+    const prev_parent_decl_node = st.parent_decl_node;
+    st.parent_decl_node = struct_decl.src_node;
+
+    try ctx.stream.print(":{d}:{d} ", .{ struct_decl.src_line + 1, struct_decl.src_column + 1 });
+
+    const fields_hash = ctx.code.getAssociatedSrcHash(inst).?;
+    try ctx.stream.print("hash({x}) ", .{&fields_hash});
+
+    try ctx.stream.print("{s}, ", .{@tagName(struct_decl.name_strategy)});
+
+    if (struct_decl.backing_int_type_body) |backing_int_type_body| {
+        assert(struct_decl.layout == .@"packed");
+        try ctx.stream.writeAll("packed(");
+        st = try writeBracedDeclWithBaseline(st, ctx, backing_int_type_body, struct_decl.arg_baseline_src_node);
+        try ctx.stream.writeAll("), ");
+    } else {
+        try ctx.stream.print("{s}, ", .{@tagName(struct_decl.layout)});
+    }
+
+    try writeCaptures(ctx, struct_decl.captures, struct_decl.capture_names);
+    try ctx.stream.writeAll(", ");
+    st = try writeBracedDecl(st, ctx, struct_decl.decls);
+    try ctx.stream.writeAll(", ");
+
+    if (struct_decl.field_names.len == 0) {
+        try ctx.stream.writeAll("{}) ");
+    } else {
+        try ctx.stream.writeAll("{\n");
+        st.indent += 2;
+
+        var it = struct_decl.iterateFields();
+        while (true) {
+            it, const maybe_field = it.next();
+            const field = maybe_field orelse break;
+            try ctx.stream.splatByteAll(' ', st.indent);
+            try writeFlag(ctx.stream, "comptime ", field.is_comptime);
+            const field_name = ctx.code.nullTerminatedString(field.name);
+            try ctx.stream.print("{f}: ", .{fmtIdP(field_name)});
+
+            st.indent += 2;
+            st = try writeBracedDeclWithBaseline(st, ctx, field.type_body, struct_decl.fields_baseline_src_node);
+            if (field.align_body) |body| {
+                try ctx.stream.writeAll(" align(");
+                st = try writeBracedDeclWithBaseline(st, ctx, body, struct_decl.fields_baseline_src_node);
+                try ctx.stream.writeByte(')');
+            }
+            if (field.default_body) |body| {
+                try ctx.stream.writeAll(" = ");
+                st = try writeBracedDeclWithBaseline(st, ctx, body, struct_decl.fields_baseline_src_node);
+            }
+            st.indent -= 2;
+
+            try ctx.stream.writeAll(",\n");
+        }
+
+        st.indent -= 2;
+        try ctx.stream.splatByteAll(' ', st.indent);
+        try ctx.stream.writeAll("}) ");
+    }
+    st = try writeSrcNode(st, ctx, .zero);
+    st.parent_decl_node = prev_parent_decl_node;
+    return st;
+}
+
+fn writeUnionDecl(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const union_decl = ctx.code.getUnionDecl(inst);
+
+    const prev_parent_decl_node = st.parent_decl_node;
+    st.parent_decl_node = union_decl.src_node;
+
+    try ctx.stream.print(":{d}:{d} ", .{ union_decl.src_line + 1, union_decl.src_column + 1 });
+
+    const fields_hash = ctx.code.getAssociatedSrcHash(inst).?;
+    try ctx.stream.print("hash({x}) ", .{&fields_hash});
+
+    try ctx.stream.print("{s}, ", .{@tagName(union_decl.name_strategy)});
+
+    switch (union_decl.kind) {
+        .auto => try ctx.stream.writeAll("auto, "),
+        .@"extern" => try ctx.stream.writeAll("extern, "),
+        .@"packed" => try ctx.stream.writeAll("packed, "),
+        .packed_explicit => {
+            try ctx.stream.writeAll("packed(");
+            st = try writeBracedDeclWithBaseline(st, ctx, union_decl.arg_type_body.?, union_decl.arg_baseline_src_node);
+            try ctx.stream.writeAll("), ");
+        },
+        .tagged_explicit => {
+            try ctx.stream.writeAll("tagged(");
+            st = try writeBracedDeclWithBaseline(st, ctx, union_decl.arg_type_body.?, union_decl.arg_baseline_src_node);
+            try ctx.stream.writeAll("), ");
+        },
+        .tagged_enum => try ctx.stream.writeAll("tagged(enum), "),
+        .tagged_enum_explicit => {
+            try ctx.stream.writeAll("tagged(enum(");
+            st = try writeBracedDeclWithBaseline(st, ctx, union_decl.arg_type_body.?, union_decl.arg_baseline_src_node);
+            try ctx.stream.writeAll(")), ");
+        },
+    }
+
+    try writeCaptures(ctx, union_decl.captures, union_decl.capture_names);
+    try ctx.stream.writeAll(", ");
+    st = try writeBracedDecl(st, ctx, union_decl.decls);
+    try ctx.stream.writeAll(", ");
+
+    if (union_decl.field_names.len == 0) {
+        try ctx.stream.writeAll("}) ");
+    } else {
+        try ctx.stream.writeAll("{\n");
+        st.indent += 2;
+
+        var it = union_decl.iterateFields();
+        while (true) {
+            it, const maybe_field = it.next();
+            const field = maybe_field orelse break;
+            try ctx.stream.splatByteAll(' ', st.indent);
+            const field_name = ctx.code.nullTerminatedString(field.name);
+            try ctx.stream.print("{f}", .{fmtIdP(field_name)});
+
+            st.indent += 2;
+            if (field.type_body) |body| {
+                try ctx.stream.writeAll(": ");
+                st = try writeBracedDeclWithBaseline(st, ctx, body, union_decl.fields_baseline_src_node);
+            }
+            if (field.align_body) |body| {
+                try ctx.stream.writeAll(" align(");
+                st = try writeBracedDeclWithBaseline(st, ctx, body, union_decl.fields_baseline_src_node);
+                try ctx.stream.writeByte(')');
+            }
+            if (field.value_body) |body| {
+                try ctx.stream.writeAll(" = ");
+                st = try writeBracedDeclWithBaseline(st, ctx, body, union_decl.fields_baseline_src_node);
+            }
+            st.indent -= 2;
+
+            try ctx.stream.writeAll(",\n");
+        }
+        st.indent -= 2;
+        try ctx.stream.splatByteAll(' ', st.indent);
+        try ctx.stream.writeAll("}) ");
+    }
+    st = try writeSrcNode(st, ctx, .zero);
+    st.parent_decl_node = prev_parent_decl_node;
+    return st;
+}
+
+fn writeEnumDecl(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const enum_decl = ctx.code.getEnumDecl(inst);
+
+    const prev_parent_decl_node = st.parent_decl_node;
+    st.parent_decl_node = enum_decl.src_node;
+
+    try ctx.stream.print(":{d}:{d} ", .{ enum_decl.src_line + 1, enum_decl.src_column + 1 });
+
+    const fields_hash = ctx.code.getAssociatedSrcHash(inst).?;
+    try ctx.stream.print("hash({x}) ", .{&fields_hash});
+
+    try ctx.stream.print("{s}, ", .{@tagName(enum_decl.name_strategy)});
+    try writeFlag(ctx.stream, "nonexhaustive, ", enum_decl.nonexhaustive);
+    if (enum_decl.tag_type_body) |tag_type_body| {
+        try ctx.stream.writeAll("tag(");
+        st = try writeBracedDeclWithBaseline(st, ctx, tag_type_body, enum_decl.arg_baseline_src_node);
+        try ctx.stream.writeAll("), ");
+    }
+
+    try writeCaptures(ctx, enum_decl.captures, enum_decl.capture_names);
+    try ctx.stream.writeAll(", ");
+    st = try writeBracedDecl(st, ctx, enum_decl.decls);
+    try ctx.stream.writeAll(", ");
+
+    if (enum_decl.field_names.len == 0) {
+        try ctx.stream.writeAll("{}) ");
+    } else {
+        try ctx.stream.writeAll("{\n");
+        st.indent += 2;
+
+        var it = enum_decl.iterateFields();
+        while (true) {
+            it, const maybe_field = it.next();
+            const field = maybe_field orelse break;
+            try ctx.stream.splatByteAll(' ', st.indent);
+            const field_name = ctx.code.nullTerminatedString(field.name);
+            try ctx.stream.print("{f}", .{fmtIdP(field_name)});
+            if (field.value_body) |body| {
+                try ctx.stream.writeAll(" = ");
+                st = try writeBracedDeclWithBaseline(st, ctx, body, enum_decl.fields_baseline_src_node);
+            }
+            try ctx.stream.writeAll(",\n");
+        }
+        st.indent -= 2;
+        try ctx.stream.splatByteAll(' ', st.indent);
+        try ctx.stream.writeAll("}) ");
+    }
+    st = try writeSrcNode(st, ctx, .zero);
+    st.parent_decl_node = prev_parent_decl_node;
+    return st;
+}
+
+fn writeOpaqueDecl(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const opaque_decl = ctx.code.getOpaqueDecl(inst);
+
+    const prev_parent_decl_node = st.parent_decl_node;
+    st.parent_decl_node = opaque_decl.src_node;
+
+    try ctx.stream.print(":{d}:{d} ", .{ opaque_decl.src_line + 1, opaque_decl.src_column + 1 });
+
+    try ctx.stream.print("{s}, ", .{@tagName(opaque_decl.name_strategy)});
+    try writeCaptures(ctx, opaque_decl.captures, opaque_decl.capture_names);
+    try ctx.stream.writeAll(", ");
+    st = try writeBracedDecl(st, ctx, opaque_decl.decls);
+    try ctx.stream.writeAll(") ");
+    st = try writeSrcNode(st, ctx, .zero);
+    st.parent_decl_node = prev_parent_decl_node;
+    return st;
+}
+
+fn writeTupleDecl(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const fields_len = extended.small;
+    assert(fields_len != 0);
+    const extra = ctx.code.extraData(Gir.Inst.TupleDecl, extended.operand);
+    const words = ctx.code.extraWords();
+
+    var extra_index = extra.end;
+    try ctx.stream.writeAll("{ ");
+
+    for (0..fields_len) |field_idx| {
+        if (field_idx != 0) try ctx.stream.writeAll(", ");
+
+        const field_ty = words[extra_index];
+        const field_init = words[extra_index + 1];
+        extra_index += 2;
+
+        try ctx.stream.print("@\"{d}\": ", .{field_idx});
+        try writeInstRef(ctx, @fromBackingInt(field_ty));
+        try ctx.stream.writeAll(" = ");
+        try writeInstRef(ctx, @fromBackingInt(field_init));
+    }
+
+    try ctx.stream.writeAll(" }) ");
+    return writeSrcNode(st, ctx, extra.data.src_node);
+}
+
+fn writeErrorSetDecl(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.ErrorSetDecl, inst_data.payload_index);
+    const words = ctx.code.extraWords();
+
+    try ctx.stream.writeAll("{\n");
+    st.indent += 2;
+
+    var extra_index: u32 = @intCast(extra.end);
+    const extra_index_end = extra_index + extra.data.fields_len;
+    while (extra_index < extra_index_end) : (extra_index += 1) {
+        const name_index: Gir.NullTerminatedString = @fromBackingInt(words[extra_index]);
+        const name = ctx.code.nullTerminatedString(name_index);
+        try ctx.stream.splatByteAll(' ', st.indent);
+        try ctx.stream.print("{f},\n", .{fmtIdP(name)});
+    }
+
+    st.indent -= 2;
+    try ctx.stream.splatByteAll(' ', st.indent);
+    try ctx.stream.writeAll("}) ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeSwitchBlock(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const gir_switch = ctx.code.getSwitchBlock(inst);
+    var extra_index = gir_switch.end;
+
+    try writeInstRef(ctx, gir_switch.main_operand);
+
+    st.indent += 2;
+
+    if (gir_switch.non_err_case) |non_err_case| {
+        if (non_err_case.operand_is_ref) try ctx.stream.writeAll(" ref");
+
+        try ctx.stream.writeAll(",\n");
+        try ctx.stream.splatByteAll(' ', st.indent);
+
+        try writeSwitchCaptures(ctx.stream, non_err_case.capture, false, inst, &gir_switch);
+
+        try ctx.stream.writeAll("non_err => ");
+        st = try writeBracedBody(st, ctx, non_err_case.body);
+        try ctx.stream.writeAll(" ");
+        st = try writeSrcNode(st, ctx, gir_switch.catch_or_if_src_node_offset.unwrap().?);
+    }
+    if (gir_switch.else_case) |else_case| {
+        try ctx.stream.writeAll(",\n");
+        try ctx.stream.splatByteAll(' ', st.indent);
+
+        try writeSwitchCaptures(ctx.stream, else_case.capture, else_case.has_tag_capture, inst, &gir_switch);
+        if (else_case.is_inline) try ctx.stream.writeAll("inline ");
+
+        try ctx.stream.writeAll("else => ");
+        st = try writeBracedBody(st, ctx, else_case.body);
+    }
+
+    var case_it = gir_switch.iterateCases();
+    while (true) {
+        case_it, const maybe_case = case_it.next();
+        const case = maybe_case orelse break;
+        try ctx.stream.writeAll(",\n");
+        try ctx.stream.splatByteAll(' ', st.indent);
+
+        const prong_info = case.prong_info;
+        try writeSwitchCaptures(ctx.stream, prong_info.capture, prong_info.has_tag_capture, inst, &gir_switch);
+        if (prong_info.is_inline) try ctx.stream.writeAll("inline ");
+
+        const prong_body = ctx.code.bodySlice(extra_index, prong_info.body_len);
+        extra_index += prong_body.len;
+
+        for (case.item_infos, 0..) |item_info, i| {
+            if (i > 0) try ctx.stream.writeAll(", ");
+
+            switch (item_info.unwrap()) {
+                .enum_literal => |str_index| {
+                    const str = ctx.code.nullTerminatedString(str_index);
+                    try ctx.stream.print("\".{f}\"", .{source_util.fmtString(str)});
+                },
+                .error_value => |str_index| {
+                    const str = ctx.code.nullTerminatedString(str_index);
+                    try ctx.stream.print("\"error.{f}\"", .{source_util.fmtString(str)});
+                },
+                .under => try ctx.stream.writeByte('_'),
+                .body_len => |body_len| {
+                    const item_body = ctx.code.bodySlice(extra_index, body_len);
+                    extra_index += item_body.len;
+                    st = try writeBracedDecl(st, ctx, item_body);
+                },
+            }
+        }
+        for (case.range_infos, 0..) |range_info, i| {
+            if (i > 0 and case.item_infos.len == 0) try ctx.stream.writeAll(", ");
+            switch (range_info[0].unwrap()) {
+                .enum_literal => |str_index| {
+                    const str = ctx.code.nullTerminatedString(str_index);
+                    try ctx.stream.print("\".{f}\"", .{source_util.fmtString(str)});
+                },
+                .error_value => |str_index| {
+                    const str = ctx.code.nullTerminatedString(str_index);
+                    try ctx.stream.print("\"error.{f}\"", .{source_util.fmtString(str)});
+                },
+                .under => unreachable,
+                .body_len => |body_len| {
+                    const item_body = ctx.code.bodySlice(extra_index, body_len);
+                    extra_index += item_body.len;
+                    st = try writeBracedDecl(st, ctx, item_body);
+                },
+            }
+            try ctx.stream.writeAll("...");
+            switch (range_info[1].unwrap()) {
+                .enum_literal => |str_index| {
+                    const str = ctx.code.nullTerminatedString(str_index);
+                    try ctx.stream.print("\".{f}\"", .{source_util.fmtString(str)});
+                },
+                .error_value => |str_index| {
+                    const str = ctx.code.nullTerminatedString(str_index);
+                    try ctx.stream.print("\"error.{f}\"", .{source_util.fmtString(str)});
+                },
+                .under => unreachable,
+                .body_len => |body_len| {
+                    const item_body = ctx.code.bodySlice(extra_index, body_len);
+                    extra_index += item_body.len;
+                    st = try writeBracedDecl(st, ctx, item_body);
+                },
+            }
+        }
+        try ctx.stream.writeAll(" => ");
+        st = try writeBracedBody(st, ctx, prong_body);
+    }
+
+    st.indent -= 2;
+
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, gir_switch.switch_src_node_offset);
+}
+
+fn writeSwitchCaptures(
+    stream: &IoWriter,
+    capture: Gir.Inst.SwitchBlock.ProngInfo.Capture,
+    has_tag_capture: bool,
+    switch_inst: Gir.Inst.Index,
+    gir_switch: &Gir.UnwrappedSwitchBlock,
+) IoWriter.Error!void {
+    if (capture != .none) {
+        try stream.print("{t}=", .{capture});
+        const capture_inst = gir_switch.payload_capture_placeholder.unwrap() orelse switch_inst;
+        try writeInstIndex(stream, capture_inst);
+        try stream.writeAll(" ");
+    }
+    if (has_tag_capture) {
+        try stream.writeAll("tag=");
+        const capture_inst = gir_switch.tag_capture_placeholder.unwrap() orelse switch_inst;
+        try writeInstIndex(stream, capture_inst);
+        try stream.writeAll(" ");
+    }
+}
+
+fn writePlNodeField(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.Field, inst_data.payload_index).data;
+    const name = ctx.code.nullTerminatedString(extra.field_name_start);
+    try writeInstRef(ctx, extra.lhs);
+    try ctx.stream.print(", \"{f}\") ", .{source_util.fmtString(name)});
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writePlNodeFieldNamed(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.FieldNamed, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.lhs);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.field_name);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeAs(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.As, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.dest_type);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, extra.operand);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeNode(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const src_node = ctx.code.instData(inst).node;
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, src_node);
+}
+
+fn writeStrTok(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).str_tok;
+    const str = inst_data.get(ctx.code);
+    try ctx.stream.print("\"{f}\") ", .{source_util.fmtString(str)});
+    return writeSrcTok(st, ctx, inst_data.src_tok);
+}
+
+fn writeStrOp(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).str_op;
+    const str = inst_data.getStr(ctx.code);
+    try writeInstRef(ctx, inst_data.operand);
+    try ctx.stream.print(", \"{f}\")", .{source_util.fmtString(str)});
+    return st;
+}
+
+fn writeFunc(
+    st: State,
+    ctx: Context,
+    inst: Gir.Inst.Index,
+    inferred_error_set: bool,
+) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.Func, inst_data.payload_index);
+    const words = ctx.code.extraWords();
+
+    var extra_index = extra.end;
+    var ret_ty_ref: Gir.Inst.Ref = .none;
+    var ret_ty_body: []Gir.Inst.Index = &.{};
+
+    switch (extra.data.ret_ty.body_len) {
+        0 => {
+            ret_ty_ref = .void_type;
+        },
+        1 => {
+            ret_ty_ref = @fromBackingInt(words[extra_index]);
+            extra_index += 1;
+        },
+        else => {
+            ret_ty_body = ctx.code.bodySlice(extra_index, extra.data.ret_ty.body_len);
+            extra_index += ret_ty_body.len;
+        },
+    }
+
+    const body = ctx.code.bodySlice(extra_index, extra.data.body_len);
+    extra_index += body.len;
+
+    const src_locs: Gir.Inst.Func.SrcLocs = if (body.len != 0)
+        ctx.code.extraData(Gir.Inst.Func.SrcLocs, extra_index).data
+    else
+        .{ .lbrace_line = 0, .rbrace_line = 0, .columns = 0 };
+
+    return writeFuncCommon(
+        st,
+        ctx,
+        inferred_error_set,
+        false,
+        false,
+        .none,
+        &.{},
+        ret_ty_ref,
+        ret_ty_body,
+        extra.data.ret_ty.is_generic,
+        body,
+        inst_data.src_node,
+        src_locs,
+        0,
+    );
+}
+
+fn writeFuncFancy(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.FuncFancy, inst_data.payload_index);
+    const words = ctx.code.extraWords();
+
+    var extra_index: usize = extra.end;
+    var cc_ref: Gir.Inst.Ref = .none;
+    var cc_body: []Gir.Inst.Index = &.{};
+    var ret_ty_ref: Gir.Inst.Ref = .none;
+    var ret_ty_body: []Gir.Inst.Index = &.{};
+
+    if (extra.data.bits.has_cc_body) {
+        const body_len = words[extra_index];
+        extra_index += 1;
+        cc_body = ctx.code.bodySlice(extra_index, body_len);
+        extra_index += cc_body.len;
+    } else if (extra.data.bits.has_cc_ref) {
+        cc_ref = @fromBackingInt(words[extra_index]);
+        extra_index += 1;
+    }
+    if (extra.data.bits.has_ret_ty_body) {
+        const body_len = words[extra_index];
+        extra_index += 1;
+        ret_ty_body = ctx.code.bodySlice(extra_index, body_len);
+        extra_index += ret_ty_body.len;
+    } else if (extra.data.bits.has_ret_ty_ref) {
+        ret_ty_ref = @fromBackingInt(words[extra_index]);
+        extra_index += 1;
+    }
+
+    const noalias_bits: u32 = if (extra.data.bits.has_any_noalias) blk: {
+        const x = words[extra_index];
+        extra_index += 1;
+        break :blk x;
+    } else 0;
+    if (extra.data.bits.has_return_region_deps) {
+        extra_index += 1;
+    }
+
+    const body = ctx.code.bodySlice(extra_index, extra.data.body_len);
+    extra_index += body.len;
+
+    const src_locs: Gir.Inst.Func.SrcLocs = if (body.len != 0)
+        ctx.code.extraData(Gir.Inst.Func.SrcLocs, extra_index).data
+    else
+        .{ .lbrace_line = 0, .rbrace_line = 0, .columns = 0 };
+
+    return writeFuncCommon(
+        st,
+        ctx,
+        extra.data.bits.is_inferred_error,
+        extra.data.bits.is_var_args,
+        extra.data.bits.is_noinline,
+        cc_ref,
+        cc_body,
+        ret_ty_ref,
+        ret_ty_body,
+        extra.data.bits.ret_ty_is_generic,
+        body,
+        inst_data.src_node,
+        src_locs,
+        noalias_bits,
+    );
+}
+
+fn writeAllocExtended(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const extra = ctx.code.extraData(Gir.Inst.AllocExtended, extended.operand);
+    const small: Gir.Inst.AllocExtended.Small = @bitCast(extended.small);
+    const words = ctx.code.extraWords();
+
+    var extra_index: usize = extra.end;
+    const type_inst: Gir.Inst.Ref = if (!small.has_type) .none else blk: {
+        const ty_ref: Gir.Inst.Ref = @fromBackingInt(words[extra_index]);
+        extra_index += 1;
+        break :blk ty_ref;
+    };
+    const align_inst: Gir.Inst.Ref = if (!small.has_align) .none else blk: {
+        const al_ref: Gir.Inst.Ref = @fromBackingInt(words[extra_index]);
+        extra_index += 1;
+        break :blk al_ref;
+    };
+    try writeFlag(ctx.stream, ",is_const", small.is_const);
+    try writeFlag(ctx.stream, ",is_comptime", small.is_comptime);
+    try writeOptionalInstRef(ctx, ",ty=", type_inst);
+    try writeOptionalInstRef(ctx, ",align=", align_inst);
+    try ctx.stream.writeAll(")) ");
+    return writeSrcNode(st, ctx, extra.data.src_node);
+}
+
+fn writeTypeofPeer(st_in: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    var st = st_in;
+    const extra = ctx.code.extraData(Gir.Inst.TypeOfPeer, extended.operand);
+    const body = ctx.code.bodySlice(extra.data.body_index, extra.data.body_len);
+    st = try writeBracedBody(st, ctx, body);
+    try ctx.stream.writeAll(",[");
+    const args = ctx.code.refSlice(extra.end, extended.small);
+    for (args, 0..) |arg, i| {
+        if (i != 0) try ctx.stream.writeAll(", ");
+        try writeInstRef(ctx, arg);
+    }
+    try ctx.stream.writeAll("])");
+    return st;
+}
+
+fn writeBoolBr(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.BoolBr, inst_data.payload_index);
+    const body = ctx.code.bodySlice(extra.end, extra.data.body_len);
+    try writeInstRef(ctx, extra.data.lhs);
+    try ctx.stream.writeAll(", ");
+    st = try writeBracedBody(st, ctx, body);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeIntType(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const int_type = ctx.code.instData(inst).int_type;
+    const prefix: u8 = switch (int_type.signedness) {
+        .signed => 'i',
+        .unsigned => 'u',
+    };
+    try ctx.stream.print("{c}{d}) ", .{ prefix, int_type.bit_count });
+    return writeSrcNode(st, ctx, int_type.src_node);
+}
+
+fn writeSaveErrRetIndex(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).save_err_ret_index;
+    try writeInstRef(ctx, inst_data.operand);
+    try ctx.stream.writeAll(")");
+    return st;
+}
+
+fn writeRestoreErrRetIndex(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const extra = ctx.code.extraData(Gir.Inst.RestoreErrRetIndex, extended.operand).data;
+    try writeInstRef(ctx, extra.block);
+    try writeInstRef(ctx, extra.operand);
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, extra.src_node);
+}
+
+fn writeBreak(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).@"break";
+    const extra = ctx.code.extraData(Gir.Inst.Break, inst_data.payload_index).data;
+    try writeInstIndex(ctx.stream, extra.block_inst);
+    try ctx.stream.writeAll(", ");
+    try writeInstRef(ctx, inst_data.operand);
+    try ctx.stream.writeAll(")");
+    return st;
+}
+
+fn writeArrayInit(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.MultiOp, inst_data.payload_index);
+    const args = ctx.code.refSlice(extra.end, extra.data.operands_len);
+
+    try writeInstRef(ctx, args[0]);
+    try ctx.stream.writeAll("{");
+    for (args[1..], 0..) |arg, i| {
+        if (i != 0) try ctx.stream.writeAll(", ");
+        try writeInstRef(ctx, arg);
+    }
+    try ctx.stream.writeAll("}) ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeArrayInitAnon(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_node;
+    const extra = ctx.code.extraData(Gir.Inst.MultiOp, inst_data.payload_index);
+    const args = ctx.code.refSlice(extra.end, extra.data.operands_len);
+
+    try ctx.stream.writeAll("{");
+    for (args, 0..) |arg, i| {
+        if (i != 0) try ctx.stream.writeAll(", ");
+        try writeInstRef(ctx, arg);
+    }
+    try ctx.stream.writeAll("}) ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeUnreachable(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).@"unreachable";
+    try ctx.stream.writeAll(") ");
+    return writeSrcNode(st, ctx, inst_data.src_node);
+}
+
+fn writeFuncCommon(
+    st_in: State,
+    ctx: Context,
+    inferred_error_set: bool,
+    var_args: bool,
+    is_noinline: bool,
+    cc_ref: Gir.Inst.Ref,
+    cc_body: []Gir.Inst.Index,
+    ret_ty_ref: Gir.Inst.Ref,
+    ret_ty_body: []Gir.Inst.Index,
+    ret_ty_is_generic: bool,
+    body: []Gir.Inst.Index,
+    src_node: Ast.Node.Offset,
+    src_locs: Gir.Inst.Func.SrcLocs,
+    noalias_bits: u32,
+) Error!State {
+    var st = st_in;
+    st = try writeOptionalInstRefOrBody(st, ctx, "cc=", cc_ref, cc_body);
+    if (ret_ty_is_generic) try ctx.stream.writeAll("[generic] ");
+    st = try writeOptionalInstRefOrBody(st, ctx, "ret_ty=", ret_ty_ref, ret_ty_body);
+    try writeFlag(ctx.stream, "vargs, ", var_args);
+    try writeFlag(ctx.stream, "inferror, ", inferred_error_set);
+    try writeFlag(ctx.stream, "noinline, ", is_noinline);
+
+    if (noalias_bits != 0) {
+        try ctx.stream.print("noalias=0b{b}, ", .{noalias_bits});
+    }
+
+    try ctx.stream.writeAll("body=");
+    st = try writeBracedBody(st, ctx, body);
+    try ctx.stream.writeAll(") ");
+    if (body.len != 0) {
+        try ctx.stream.print("(lbrace={d}:{d},rbrace={d}:{d}) ", .{
+            src_locs.lbrace_line + 1, @as(u16, @truncate(src_locs.columns)) + 1,
+            src_locs.rbrace_line + 1, @as(u16, @truncate(src_locs.columns >> 16)) + 1,
+        });
+    }
+    return writeSrcNode(st, ctx, src_node);
+}
+
+fn writeDbgStmt(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).dbg_stmt;
+    try ctx.stream.print("{d}, {d})", .{ inst_data.line + 1, inst_data.column + 1 });
+    return st;
+}
+
+fn writeDefer(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const inst_data = ctx.code.instData(inst).@"defer";
+    const body = ctx.code.bodySlice(inst_data.index, inst_data.len);
+    st = try writeBracedBody(st, ctx, body);
+    try ctx.stream.writeByte(')');
+    return st;
+}
+
+fn writeDeclaration(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    var st = st_in;
+    const decl = ctx.code.getDeclaration(inst);
+
+    const prev_parent_decl_node = st.parent_decl_node;
+    st.parent_decl_node = decl.src_node;
+
+    try ctx.stream.print(":{d}:{d} ", .{ decl.src_line + 1, decl.src_column + 1 });
+
+    if (decl.is_pub) try ctx.stream.writeAll("pub ");
+    switch (decl.linkage) {
+        .normal => {},
+        .@"export" => try ctx.stream.writeAll("export "),
+        .@"extern" => try ctx.stream.writeAll("extern "),
+    }
+    switch (decl.kind) {
+        .@"comptime" => try ctx.stream.writeAll("comptime"),
+        .unnamed_test => try ctx.stream.writeAll("test"),
+        .@"test", .decltest, .@"const", .@"var" => {
+            try ctx.stream.print("{s} '{s}'", .{ @tagName(decl.kind), ctx.code.nullTerminatedString(decl.name) });
+        },
+    }
+
+    const src_hash = ctx.code.getAssociatedSrcHash(inst).?;
+    try ctx.stream.print(" hash({x})", .{&src_hash});
+
+    if (decl.type_body) |b| {
+        try ctx.stream.writeAll(" type=");
+        st = try writeBracedDecl(st, ctx, b);
+    }
+    if (decl.align_body) |b| {
+        try ctx.stream.writeAll(" align=");
+        st = try writeBracedDecl(st, ctx, b);
+    }
+    if (decl.linksection_body) |b| {
+        try ctx.stream.writeAll(" linksection=");
+        st = try writeBracedDecl(st, ctx, b);
+    }
+    if (decl.addrspace_body) |b| {
+        try ctx.stream.writeAll(" addrspace=");
+        st = try writeBracedDecl(st, ctx, b);
+    }
+    if (decl.value_body) |b| {
+        try ctx.stream.writeAll(" value=");
+        st = try writeBracedDecl(st, ctx, b);
+    }
+
+    try ctx.stream.writeAll(") ");
+    st = try writeSrcNode(st, ctx, .zero);
+    st.parent_decl_node = prev_parent_decl_node;
+    return st;
+}
+
+fn writeClosureGet(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    try ctx.stream.print("{d})) ", .{extended.small});
+    const src_node: Ast.Node.Offset = @fromBackingInt(@as(i32, @bitCast(extended.operand)));
+    return writeSrcNode(st, ctx, src_node);
+}
+
+fn writeStdLangValue(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const val: Gir.Inst.StdLangValue = @fromBackingInt(extended.small);
+    try ctx.stream.print("{s})) ", .{@tagName(val)});
+    const src_node: Ast.Node.Offset = @fromBackingInt(@as(i32, @bitCast(extended.operand)));
+    return writeSrcNode(st, ctx, src_node);
+}
+
+fn writeInplaceArithResultTy(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
+    const op: Gir.Inst.InplaceOp = @fromBackingInt(extended.small);
+    try writeInstRef(ctx, @fromBackingInt(extended.operand));
+    try ctx.stream.print(", {s}))", .{@tagName(op)});
+    return st;
+}
+
+fn writeImport(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
+    const inst_data = ctx.code.instData(inst).pl_tok;
+    const extra = ctx.code.extraData(Gir.Inst.Import, inst_data.payload_index).data;
+    try writeInstRef(ctx, extra.res_ty);
+    const import_path = ctx.code.nullTerminatedString(extra.path);
+    try ctx.stream.print(", \"{f}\") ", .{source_util.fmtString(import_path)});
+    return writeSrcTok(st, ctx, inst_data.src_tok);
+}
+
+// ---- Low-level Operand, Capture, Body, and Source-Location Helpers --------------------------------------
+
+fn writeInstRef(ctx: Context, ref: Gir.Inst.Ref) IoWriter.Error!void {
+    if (ref == .none) {
+        return ctx.stream.writeAll(".none");
+    } else if (ref.toIndex()) |i| {
+        return writeInstIndex(ctx.stream, i);
+    } else {
+        return ctx.stream.print("@{s}", .{@tagName(ref)});
+    }
+}
+
+fn writeInstIndex(stream: &IoWriter, inst: Gir.Inst.Index) IoWriter.Error!void {
+    return stream.print("%{d}", .{@backingInt(inst)});
+}
+
+fn writeCaptures(
+    ctx: Context,
+    captures: []Gir.Inst.Capture,
+    capture_names: []Gir.NullTerminatedString,
+) IoWriter.Error!void {
+    if (captures.len == 0) {
+        assert(capture_names.len == 0);
+        return ctx.stream.writeAll("{}");
+    }
+    for (captures, capture_names) |capture, name| {
+        try ctx.stream.writeAll("{ ");
+        if (name != .empty) {
+            const name_slice = ctx.code.nullTerminatedString(name);
+            try ctx.stream.print("{s} = ", .{name_slice});
+        }
+        try writeCapture(ctx, capture);
+    }
+}
+
+fn writeCapture(ctx: Context, capture: Gir.Inst.Capture) IoWriter.Error!void {
+    switch (capture.unwrap()) {
+        .nested => |i| return ctx.stream.print("[{d}]", .{i}),
+        .instruction => |inst| return writeInstIndex(ctx.stream, inst),
+        .instruction_load => |ptr_inst| {
+            try ctx.stream.writeAll("load ");
+            try writeInstIndex(ctx.stream, ptr_inst);
+        },
+        .decl_val => |str| try ctx.stream.print("decl_val \"{f}\"", .{
+            source_util.fmtString(ctx.code.nullTerminatedString(str)),
+        }),
+        .decl_ref => |str| try ctx.stream.print("decl_ref \"{f}\"", .{
+            source_util.fmtString(ctx.code.nullTerminatedString(str)),
+        }),
+    }
+}
+
+fn writeOptionalInstRef(ctx: Context, prefix: []u8, inst: Gir.Inst.Ref) IoWriter.Error!void {
+    if (inst == .none) return;
+    try ctx.stream.writeAll(prefix);
+    try writeInstRef(ctx, inst);
+}
+
+fn writeOptionalInstRefOrBody(
+    st_in: State,
+    ctx: Context,
+    prefix: []u8,
+    ref: Gir.Inst.Ref,
+    body: []Gir.Inst.Index,
+) Error!State {
+    var st = st_in;
+    if (body.len != 0) {
+        try ctx.stream.writeAll(prefix);
+        st = try writeBracedBody(st, ctx, body);
+        try ctx.stream.writeAll(", ");
+    } else if (ref != .none) {
+        try ctx.stream.writeAll(prefix);
+        try writeInstRef(ctx, ref);
+        try ctx.stream.writeAll(", ");
+    }
+    return st;
+}
+
+fn writeFlag(stream: &IoWriter, name: []u8, flag: bool) IoWriter.Error!void {
+    if (!flag) return;
+    try stream.writeAll(name);
+}
+
+fn writeSrcNode(st_in: State, ctx: Context, src_node: Ast.Node.Offset) IoWriter.Error!State {
+    const tree = ctx.tree orelse return st_in;
+    var st = st_in;
+    const abs_node = src_node.toAbsolute(st.parent_decl_node);
+    const src_span = tree.nodeToSpan(abs_node);
+    st.line_col_cursor, const start = st.line_col_cursor.find(tree.source, src_span.start);
+    st.line_col_cursor, const end_loc = st.line_col_cursor.find(tree.source, src_span.end);
+    try ctx.stream.print("node_offset:{d}:{d} to :{d}:{d}", .{
+        start.line + 1,   start.column + 1,
+        end_loc.line + 1, end_loc.column + 1,
+    });
+    return st;
+}
+
+fn writeSrcTok(st_in: State, ctx: Context, src_tok: Ast.TokenOffset) IoWriter.Error!State {
+    const tree = ctx.tree orelse return st_in;
+    var st = st_in;
+    const abs_tok = src_tok.toAbsolute(tree.firstToken(st.parent_decl_node));
+    const span_start = tree.tokenStart(abs_tok);
+    const span_end = span_start + @as(u32, @intCast(tree.tokenSlice(abs_tok).len));
+    st.line_col_cursor, const start = st.line_col_cursor.find(tree.source, span_start);
+    st.line_col_cursor, const end_loc = st.line_col_cursor.find(tree.source, span_end);
+    try ctx.stream.print("token_offset:{d}:{d} to :{d}:{d}", .{
+        start.line + 1,   start.column + 1,
+        end_loc.line + 1, end_loc.column + 1,
+    });
+    return st;
+}
+
+fn writeSrcTokAbs(st_in: State, ctx: Context, src_tok: Ast.TokenIndex) IoWriter.Error!State {
+    const tree = ctx.tree orelse return st_in;
+    var st = st_in;
+    const span_start = tree.tokenStart(src_tok);
+    const span_end = span_start + @as(u32, @intCast(tree.tokenSlice(src_tok).len));
+    st.line_col_cursor, const start = st.line_col_cursor.find(tree.source, span_start);
+    st.line_col_cursor, const end_loc = st.line_col_cursor.find(tree.source, span_end);
+    try ctx.stream.print("token_abs:{d}:{d} to :{d}:{d}", .{
+        start.line + 1,   start.column + 1,
+        end_loc.line + 1, end_loc.column + 1,
+    });
+    return st;
+}
+
+fn writeBracedDecl(st: State, ctx: Context, body: []Gir.Inst.Index) Error!State {
+    return writeBracedBodyConditional(st, ctx, body, ctx.recurse_decls);
+}
+
+fn writeBracedDeclWithBaseline(
+    st_in: State,
+    ctx: Context,
+    body: []Gir.Inst.Index,
+    src_baseline: Ast.Node.Index,
+) Error!State {
+    var st = st_in;
+    const prev_parent_decl_node = st.parent_decl_node;
+    st.parent_decl_node = src_baseline;
+    st = try writeBracedDecl(st, ctx, body);
+    st.parent_decl_node = prev_parent_decl_node;
+    return st;
+}
+
+fn writeBracedBody(st: State, ctx: Context, body: []Gir.Inst.Index) Error!State {
+    return writeBracedBodyConditional(st, ctx, body, ctx.recurse_blocks);
+}
+
+fn writeBracedBodyConditional(
+    st_in: State,
+    ctx: Context,
+    body: []Gir.Inst.Index,
+    enabled: bool,
+) Error!State {
+    var st = st_in;
+    if (body.len == 0) {
+        try ctx.stream.writeAll("{}");
+    } else if (enabled) {
+        try ctx.stream.writeAll("{\n");
+        st.indent += 2;
+        st = try writeBody(st, ctx, body);
+        st.indent -= 2;
+        try ctx.stream.splatByteAll(' ', st.indent);
+        try ctx.stream.writeAll("}");
+    } else if (body.len == 1) {
+        try ctx.stream.writeByte('{');
+        try writeInstIndex(ctx.stream, body[0]);
+        try ctx.stream.writeByte('}');
+    } else if (body.len == 2) {
+        try ctx.stream.writeByte('{');
+        try writeInstIndex(ctx.stream, body[0]);
+        try ctx.stream.writeAll(", ");
+        try writeInstIndex(ctx.stream, body[1]);
+        try ctx.stream.writeByte('}');
+    } else {
+        try ctx.stream.writeByte('{');
+        try writeInstIndex(ctx.stream, body[0]);
+        try ctx.stream.writeAll("..");
+        try writeInstIndex(ctx.stream, body[body.len - 1]);
+        try ctx.stream.writeByte('}');
+    }
+    return st;
+}
+
+fn writeBody(st_in: State, ctx: Context, body: []Gir.Inst.Index) Error!State {
+    var st = st_in;
+    for (body) |inst| {
+        try ctx.stream.splatByteAll(' ', st.indent);
+        try ctx.stream.print("%{d} ", .{@backingInt(inst)});
+        st = try writeInstToStream(st, ctx, inst);
+        try ctx.stream.writeByte('\n');
+    }
+    return st;
+}
+
+// =========================================================================================================
+// Unit Tests
+// =========================================================================================================
+
+const testing = std.testing;
+const ArrayList = std.ArrayList;
+const Parse = @import("frontend/Parse.gig");
+const StringTable = support.StringTable;
+
+/// Safe test builder for constructing structured `Gir` programs.
+const TestGirBuilder = struct {
+    gpa: Allocator,
+    tags: unique ArrayList(Gir.Inst.Tag),
+    datas: unique ArrayList(Gir.Inst.Data),
+    strings: unique StringTable,
+    extra: unique ArrayList(u32),
+
+    fn init(gpa: Allocator) Allocator.Error!unique TestGirBuilder {
+        const strings = try StringTable.init(gpa);
+        var ex = ArrayList(u32).init(gpa);
+        // Reserve ExtraIndex.compile_errors (0), imports (1), root_options (2)
+        ex = try ex.appendSlice(&.{ 0, 0, 0 });
+        return .{
+            .gpa = gpa,
+            .tags = ArrayList(Gir.Inst.Tag).init(gpa),
+            .datas = ArrayList(Gir.Inst.Data).init(gpa),
+            .strings = move strings,
+            .extra = move ex,
+        };
+    }
+
+    fn addStr(b: unique TestGirBuilder, s: []u8) region(b) Allocator.Error!(unique TestGirBuilder, Gir.NullTerminatedString) {
+        const gpa = b.gpa;
+        const tags = move b.tags;
+        const datas = move b.datas;
+        const extra = move b.extra;
+        var strings = move b.strings;
+        strings, const off = try strings.put(s);
+        return .{
+            .{
+                .gpa = gpa,
+                .tags = move tags,
+                .datas = move datas,
+                .strings = move strings,
+                .extra = move extra,
+            },
+            @fromBackingInt(off),
+        };
+    }
+
+    fn addRawBytes(b: unique TestGirBuilder, raw_bytes: []u8) region(b) Allocator.Error!(unique TestGirBuilder, Gir.NullTerminatedString) {
+        const gpa = b.gpa;
+        const tags = move b.tags;
+        const datas = move b.datas;
+        const extra = move b.extra;
+        var strings = move b.strings;
+        strings, const off = try strings.appendRawZ(raw_bytes);
+        return .{
+            .{
+                .gpa = gpa,
+                .tags = move tags,
+                .datas = move datas,
+                .strings = move strings,
+                .extra = move extra,
+            },
+            @fromBackingInt(off),
+        };
+    }
+
+    fn addExtra(b: unique TestGirBuilder, words: []u32) region(b) Allocator.Error!(unique TestGirBuilder, u32) {
+        const start: u32 = @intCast(b.extra.len);
+        const ex = try b.extra.appendSlice(words);
+        return .{
+            .{
+                .gpa = b.gpa,
+                .tags = move b.tags,
+                .datas = move b.datas,
+                .strings = move b.strings,
+                .extra = move ex,
+            },
+            start,
+        };
+    }
+
+    fn setExtra(b: unique TestGirBuilder, idx: usize, val: u32) unique TestGirBuilder {
+        return .{
+            .gpa = b.gpa,
+            .tags = move b.tags,
+            .datas = move b.datas,
+            .strings = move b.strings,
+            .extra = b.extra.set(idx, val),
+        };
+    }
+
+    fn addInst(
+        b: unique TestGirBuilder,
+        tag: Gir.Inst.Tag,
+        data: Gir.Inst.Data,
+    ) Allocator.Error!(unique TestGirBuilder, Gir.Inst.Index) {
+        const idx: Gir.Inst.Index = @fromBackingInt(@intCast(b.tags.len));
+        const tags = try b.tags.append(tag);
+        const datas = try b.datas.append(data);
+        return .{
+            .{
+                .gpa = b.gpa,
+                .tags = move tags,
+                .datas = move datas,
+                .strings = move b.strings,
+                .extra = move b.extra,
+            },
+            idx,
+        };
+    }
+
+    fn setInst(
+        b: unique TestGirBuilder,
+        idx: Gir.Inst.Index,
+        tag: Gir.Inst.Tag,
+        data: Gir.Inst.Data,
+    ) unique TestGirBuilder {
+        const i: usize = @backingInt(idx);
+        return .{
+            .gpa = b.gpa,
+            .tags = b.tags.set(i, tag),
+            .datas = b.datas.set(i, data),
+            .strings = move b.strings,
+            .extra = move b.extra,
+        };
+    }
+
+    fn finish(b: unique TestGirBuilder) Allocator.Error!unique Gir {
+        const gpa = b.gpa;
+        const out_tags = try b.tags.toOwnedSlice();
+        errdefer gpa.free(Gir.Inst.Tag, move out_tags);
+        const out_datas = try b.datas.toOwnedSlice();
+        errdefer gpa.free(Gir.Inst.Data, move out_datas);
+        const out_sb = try b.strings.toOwnedBytes();
+        errdefer gpa.free(u8, move out_sb);
+        const out_extra = try b.extra.toOwnedSlice();
+        return .{
+            .alloc = gpa,
+            .inst_tags = move out_tags,
+            .inst_datas = move out_datas,
+            .string_bytes = move out_sb,
+            .extra = move out_extra,
+        };
+    }
+};
+
+fn expectContains(haystack: []u8, needle: []u8) !void {
+    if (mem.find(u8, haystack, needle) == null) {
+        std.debug.print("\nexpected GIR substring:\n{s}\nactual GIR output:\n{s}\n", .{ needle, haystack });
+        return error.TestUnexpectedResult;
+    }
+}
+
+fn renderGirAlloc(gpa: Allocator, tree: ?&Ast, gir: &Gir) !unique mem.OwnedSlice(u8) {
+    const aw = try IoWriter.Allocating.init(gpa);
+    {
+        const w = aw.writer();
+        try renderAsText(gpa, tree, gir, &w);
+    }
+    return aw.toOwnedSlice();
+}
+
+test {
+    testing.refAllDecls(@This());
+}
+
+test "print_gir: main struct, declarations, nested containers, functions, switches, and Imports" {
+    const gpa = testing.allocator;
+    const src: [:0]u8 =
+        \\const std = @import("std");
+        \\pub fn add(a: u32, b: u32) u32 {
+        \\    return a + b;
+        \\}
+    ;
+    const tree = try Parse.parse(gpa, src, .{ .mode = .zig });
+
+    var b = try TestGirBuilder.init(gpa);
+    // Reserve %0 = main_struct_inst placeholder
+    b, const main_idx = try b.addInst(.int, .{ .int = 0 });
+    try testing.expectEqual(Gir.Inst.Index.main_struct_inst, main_idx);
+
+    b, const str_std = try b.addStr("std");
+    b, const str_add = try b.addStr("add");
+    b, const str_a = try b.addStr("a");
+    b, const str_b = try b.addStr("b");
+    b, const str_x = try b.addStr("x");
+    b, const str_tag_a = try b.addStr("alpha");
+    b, const str_err_a = try b.addStr("OutOfMemory");
+    b, const str_move_kw = try b.addStr("move");
+
+    // %1 = import(@type_type, "std")
+    b, const imp_payload = try b.addExtra(&.{
+        @backingInt(Gir.Inst.Ref.type_type),
+        @backingInt(str_std),
+    });
+    b, const inst_imp = try b.addInst(.import, .{
+        .pl_tok = .{ .src_tok = .zero, .payload_index = imp_payload },
+    });
+
+    // %2 = param("a", { %3 }) where %3 = break_inline(%2, @u32_type)
+    b, const inst_param_a = try b.addInst(.int, .{ .int = 0 });
+    b, const brk_a_pl = try b.addExtra(&.{
+        @bitCast(@as(i32, @backingInt(Ast.Node.OptionalOffset.none))),
+        @backingInt(inst_param_a),
+    });
+    b, const inst_brk_a = try b.addInst(.break_inline, .{
+        .@"break" = .{ .operand = .u32_type, .payload_index = brk_a_pl },
+    });
+    const param_type_packed: u32 = @bitCast(Gir.Inst.Param.Type{ .body_len = 1, .is_generic = false });
+    b, const param_a_pl = try b.addExtra(&.{
+        @backingInt(str_a),
+        param_type_packed,
+        @backingInt(inst_brk_a),
+    });
+    b = b.setInst(inst_param_a, .param, .{
+        .pl_tok = .{ .src_tok = .zero, .payload_index = param_a_pl },
+    });
+
+    // %4 = param("b", [generic] {})
+    const param_b_packed: u32 = @bitCast(Gir.Inst.Param.Type{ .body_len = 0, .is_generic = true });
+    b, const param_b_pl = try b.addExtra(&.{ @backingInt(str_b), param_b_packed });
+    b, const inst_param_b = try b.addInst(.param, .{
+        .pl_tok = .{ .src_tok = .zero, .payload_index = param_b_pl },
+    });
+
+    // %5 = block_inline({ %2, %4 }) (param_block)
+    b, const pblock_pl = try b.addExtra(&.{ 2, @backingInt(inst_param_a), @backingInt(inst_param_b) });
+    b, const inst_pblock = try b.addInst(.block_inline, .{
+        .pl_node = .{ .src_node = .zero, .payload_index = pblock_pl },
+    });
+
+    // %6 = add(%2, %4)
+    b, const add_pl = try b.addExtra(&.{
+        @backingInt(inst_param_a.toRef()),
+        @backingInt(inst_param_b.toRef()),
+    });
+    b, const inst_add = try b.addInst(.add, .{
+        .pl_node = .{ .src_node = .zero, .payload_index = add_pl },
+    });
+
+    // %7 = ret_node(%6)
+    b, const inst_ret = try b.addInst(.ret_node, .{
+        .un_node = .{ .src_node = .zero, .operand = inst_add.toRef() },
+    });
+
+    // %8 = func(ret_ty=@u32_type, body={ %6, %7 })
+    const ret_ty_packed: u32 = @bitCast(Gir.Inst.Func.RetTy{ .body_len = 1, .is_generic = false });
+    b, const func_pl = try b.addExtra(&.{
+        ret_ty_packed,
+        @backingInt(inst_pblock),
+        2, // body_len
+        @backingInt(Gir.Inst.Ref.u32_type),
+        @backingInt(inst_add),
+        @backingInt(inst_ret),
+        1, // lbrace_line (0-based -> 2)
+        3, // rbrace_line (0-based -> 4)
+        (0 << 16) | 31, // lbrace col 32, rbrace col 1
+    });
+    b, const inst_func = try b.addInst(.func, .{
+        .pl_node = .{ .src_node = .zero, .payload_index = func_pl },
+    });
+
+    // %9 = nested struct_decl with 1 comptime field `x: u32 = 0` and 1 capture
+    b, const inst_zero = try b.addInst(.int, .{ .int = 42 });
+    const s_small: Gir.Inst.StructDecl.Small = .{
+        .has_captures_len = true,
+        .has_decls_len = false,
+        .has_fields_len = true,
+        .name_strategy = .parent,
+        .layout = .auto,
+        .has_backing_int_type = false,
+        .any_field_aligns = false,
+        .any_field_defaults = true,
+        .any_comptime_fields = true,
+    };
+    const cap0 = Gir.Inst.Capture.wrap(.{ .instruction = inst_imp });
+    b, const nested_struct_pl = try b.addExtra(&.{
+        0x04030201, 0x08070605, 0x0c0b0a09, 0x100f0e0d, // fields_hash
+        0, 0, 0, // src_line, src_column, src_node (.root)
+        1, // captures_len
+        1, // fields_len
+        0, // fields_baseline_src_node (.root)
+        @bitCast(cap0),
+        @backingInt(str_std),
+        @backingInt(str_x), // field_names[0]
+        1, // field_type_body_lens[0]
+        1, // field_default_body_lens[0]
+        1, // field_comptime_bits[0] (bit 0 = 1)
+        @backingInt(inst_brk_a), // field type body
+        @backingInt(inst_zero), // field default body
+    });
+    b, const inst_nested_struct = try b.addInst(.extended, .{
+        .extended = .{
+            .opcode = .struct_decl,
+            .small = @bitCast(s_small),
+            .operand = nested_struct_pl,
+        },
+    });
+
+    // %11 = enum_decl (nonexhaustive, field `move` escaped as `@"move"`)
+    const e_small: Gir.Inst.EnumDecl.Small = .{
+        .has_captures_len = false,
+        .has_decls_len = false,
+        .has_fields_len = true,
+        .name_strategy = .anon,
+        .has_tag_type = false,
+        .nonexhaustive = true,
+        .any_field_values = false,
+    };
+    b, const enum_pl = try b.addExtra(&.{
+        0x11111111, 0x22222222, 0x33333333, 0x44444444,
+        2,          4,          0,
+        1, // fields_len
+        0, // fields_baseline_src_node
+        @backingInt(str_move_kw),
+    });
+    b, const inst_enum = try b.addInst(.extended, .{
+        .extended = .{
+            .opcode = .enum_decl,
+            .small = @bitCast(e_small),
+            .operand = enum_pl,
+        },
+    });
+
+    // %12 = union_decl (tagged(enum), 1 field `alpha: { %3 }`)
+    const u_small: Gir.Inst.UnionDecl.Small = .{
+        .has_captures_len = false,
+        .has_decls_len = false,
+        .has_fields_len = true,
+        .name_strategy = .dbg_var,
+        .kind = .tagged_enum,
+        .any_field_aligns = false,
+        .any_field_values = false,
+    };
+    b, const union_pl = try b.addExtra(&.{
+        0xaaaa_bbbb, 0xcccc_dddd, 0xeeee_ffff, 0x1234_5678,
+        3,           0,           0,
+        1, // fields_len
+        0, // fields_baseline_src_node
+        @backingInt(str_tag_a),
+        1, // field_type_body_lens[0]
+        @backingInt(inst_brk_a),
+    });
+    b, const inst_union = try b.addInst(.extended, .{
+        .extended = .{
+            .opcode = .union_decl,
+            .small = @bitCast(u_small),
+            .operand = union_pl,
+        },
+    });
+
+    // %13 = opaque_decl
+    const o_small: Gir.Inst.OpaqueDecl.Small = .{
+        .has_captures_len = false,
+        .has_decls_len = false,
+        .name_strategy = .func,
+    };
+    b, const opaque_pl = try b.addExtra(&.{ 4, 2, 0 });
+    b, const inst_opaque = try b.addInst(.extended, .{
+        .extended = .{
+            .opcode = .opaque_decl,
+            .small = @bitCast(o_small),
+            .operand = opaque_pl,
+        },
+    });
+
+    // %14 = error_set_decl({ OutOfMemory })
+    b, const errset_pl = try b.addExtra(&.{ 1, @backingInt(str_err_a) });
+    b, const inst_errset = try b.addInst(.error_set_decl, .{
+        .pl_node = .{ .src_node = .zero, .payload_index = errset_pl },
+    });
+
+    // %15 = switch_block(%6, else => {}, ".alpha" => { %10 })
+    const sw_bits: Gir.Inst.SwitchBlock.Bits = .{
+        .has_multi_cases = false,
+        .any_ranges = false,
+        .has_else = true,
+        .has_under = false,
+        .has_continue = false,
+        .any_maybe_runtime_capture = false,
+        .payload_capture_inst_is_placeholder = false,
+        .tag_capture_inst_is_placeholder = false,
+        .scalar_cases_len = 1,
+    };
+    const else_info: Gir.Inst.SwitchBlock.ProngInfo.Else = .{
+        .body_len = 0,
+        .capture = .none,
+        .is_inline = false,
+        .has_tag_capture = false,
+        .is_simple_noreturn = false,
+    };
+    const prong0: Gir.Inst.SwitchBlock.ProngInfo = .{
+        .body_len = 1,
+        .capture = .by_val,
+        .is_inline = true,
+        .has_tag_capture = false,
+        .is_comptime_unreach = false,
+    };
+    const item0 = Gir.Inst.SwitchBlock.ItemInfo.wrap(.{ .enum_literal = str_tag_a });
+    b, const sw_pl = try b.addExtra(&.{
+        @backingInt(inst_add.toRef()),
+        @bitCast(sw_bits),
+        @bitCast(else_info),
+        @bitCast(prong0),
+        @bitCast(item0),
+        @backingInt(inst_zero), // prong0 body
+    });
+    b, const inst_switch = try b.addInst(.switch_block, .{
+        .pl_node = .{ .src_node = .zero, .payload_index = sw_pl },
+    });
+
+    // %16 = declaration: `pub const 'add'` whose value_body contains func & types
+    const decl_flags = Gir.Inst.Declaration.Flags{
+        .src_line = 1,
+        .src_column = 0,
+        .id = .pub_const_simple,
+    };
+    const decl_flags_words: [2]u32 = @bitCast(decl_flags);
+    const decl_node = tree.rootDecls()[1];
+    b, const decl_pl = try b.addExtra(&.{
+        0xa1a2a3a4,
+        0xb1b2b3b4,
+        0xc1c2c3c4,
+        0xd1d2d3d4,
+        decl_flags_words[0],
+        decl_flags_words[1],
+        @backingInt(str_add), // name
+        7, // value_body_len
+        @backingInt(inst_imp),
+        @backingInt(inst_nested_struct),
+        @backingInt(inst_enum),
+        @backingInt(inst_union),
+        @backingInt(inst_opaque),
+        @backingInt(inst_errset),
+        @backingInt(inst_func),
+    });
+    b, const inst_decl = try b.addInst(.declaration, .{
+        .declaration = .{ .src_node = decl_node, .payload_index = decl_pl },
+    });
+
+    // %17 = unnamed test declaration holding switch_block
+    const test_flags = Gir.Inst.Declaration.Flags{
+        .src_line = 3,
+        .src_column = 0,
+        .id = .unnamed_test,
+    };
+    const test_flags_words: [2]u32 = @bitCast(test_flags);
+    b, const test_decl_pl = try b.addExtra(&.{
+        0,                   0,                   0, 0,
+        test_flags_words[0], test_flags_words[1],
+        1, // value_body_len
+        @backingInt(inst_switch),
+    });
+    b, const inst_test_decl = try b.addInst(.declaration, .{
+        .declaration = .{ .src_node = .root, .payload_index = test_decl_pl },
+    });
+
+    // Populate %0 = main_struct_inst with decls = [inst_decl, inst_test_decl]
+    const main_small: Gir.Inst.StructDecl.Small = .{
+        .has_captures_len = false,
+        .has_decls_len = true,
+        .has_fields_len = false,
+        .name_strategy = .parent,
+        .layout = .auto,
+        .has_backing_int_type = false,
+        .any_field_aligns = false,
+        .any_field_defaults = false,
+        .any_comptime_fields = false,
+    };
+    b, const main_pl = try b.addExtra(&.{
+        0, 0, 0, 0,
+        0, 0, 0, // line 0, col 0, .root
+        2, // decls_len
+        @backingInt(inst_decl),
+        @backingInt(inst_test_decl),
+    });
+    b = b.setInst(.main_struct_inst, .extended, .{
+        .extended = .{
+            .opcode = .struct_decl,
+            .small = @bitCast(main_small),
+            .operand = main_pl,
+        },
+    });
+
+    // Populate Imports table (token 5 = `"std"`)
+    b, const imports_pl = try b.addExtra(&.{
+        1, // imports_len
+        @backingInt(str_std),
+        5, // token index of `"std"`
+    });
+    b = b.setExtra(@backingInt(Gir.ExtraIndex.imports), imports_pl);
+
+    const gir = try b.finish();
+
+    // 1. Render with `&tree` (includes node_offset / token_offset / token_abs)
+    const with_tree = try renderGirAlloc(gpa, &tree, &gir);
+    defer gpa.free(u8, move with_tree);
+    const out = with_tree.asSlice();
+
+    try expectContains(out, "%0 = extended(struct_decl(:1:1 hash(00000000000000000000000000000000) parent, auto, {}, {\n");
+    try expectContains(out, "= declaration(:2:1 pub const 'add' hash(a4a3a2a1b4b3b2b1c4c3c2c1d4d3d2d1) value={\n");
+    try expectContains(out, "= import(@type_type, \"std\") token_offset:2:1 to :2:4");
+    try expectContains(out, "= extended(struct_decl(:1:1 hash(0102030405060708090a0b0c0d0e0f10) parent, auto, { std = %1, {}, {\n");
+    try expectContains(out, "comptime x: {\n");
+    try expectContains(out, "= extended(enum_decl(:3:5 hash(11111111222222223333333344444444) anon, nonexhaustive, {}, {}, {\n");
+    try expectContains(out, "@\"move\",\n");
+    try expectContains(out, "= extended(union_decl(:4:1 hash(bbbbaaaaddddccccffffeeee78563412) dbg_var, tagged(enum), {}, {}, {\n");
+    try expectContains(out, "alpha: {\n");
+    try expectContains(out, "= extended(opaque_decl(:5:3 func, {}, {})");
+    try expectContains(out, "= error_set_decl({\n");
+    try expectContains(out, "OutOfMemory,\n");
+    try expectContains(out, "= func(ret_ty=@u32_type, body={\n");
+    try expectContains(out, "(lbrace=2:32,rbrace=4:1) node_offset:2:1 to :2:7");
+    try expectContains(out, "= switch_block(%6,\n");
+    try expectContains(out, "else => {},\n");
+    try expectContains(out, "by_val=%15 inline \".alpha\" => {\n");
+    try expectContains(out, "Imports:\n  @import(\"std\") token_abs:1:21 to :1:26\n");
+
+    // 2. Render without tree (`null`) omits `node_offset:` / `token_offset:` / `token_abs:`
+    const without_tree = try renderGirAlloc(gpa, null, &gir);
+    defer gpa.free(u8, move without_tree);
+    try testing.expect(mem.find(u8, without_tree.asSlice(), "node_offset:") == null);
+    try testing.expect(mem.find(u8, without_tree.asSlice(), "token_abs:") == null);
+    try expectContains(without_tree.asSlice(), "Imports:\n  @import(\"std\") \n");
+
+    // 3. `renderInstruction` & `renderInstructionContext` elide nested decls/blocks cleanly
+    const single_aw = try IoWriter.Allocating.init(gpa);
+    {
+        const w = single_aw.writer();
+        try renderInstruction(gpa, null, &gir, inst_func, &w);
+    }
+    const single_out = try single_aw.toOwnedSlice();
+    defer gpa.free(u8, move single_out);
+    try testing.expectEqualStrings(
+        "%8 = func(ret_ty=@u32_type, body={%6, %7}) (lbrace=2:32,rbrace=4:1) ",
+        single_out.asSlice(),
+    );
+
+    const ctx_block = [_]Gir.Inst.Index{ inst_imp, inst_add, inst_ret };
+    const ctx_aw = try IoWriter.Allocating.init(gpa);
+    {
+        const w = ctx_aw.writer();
+        try renderInstructionContext(gpa, &ctx_block, 1, null, &gir, .root, 4, &w);
+    }
+    const ctx_out = try ctx_aw.toOwnedSlice();
+    defer gpa.free(u8, move ctx_out);
+    try expectContains(ctx_out.asSlice(), "    %1 = import(@type_type, \"std\") \n");
+    try expectContains(ctx_out.asSlice(), "  > %6 = add(%2, %4) \n");
+    try expectContains(ctx_out.asSlice(), "    %7 = ret_node(%6) \n");
+}
+
+test "print_gir: all 30 gig_* extended opcodes, big_int, float128, ptr_type, calls, and tuple_decl" {
+    const gpa = testing.allocator;
+
+    var b = try TestGirBuilder.init(gpa);
+    // %0 placeholder for main_struct_inst
+    b, _ = try b.addInst(.int, .{ .int = 0 });
+
+    b, const str_reg = try b.addStr("r_pool");
+    b, const str_hi = try b.addStr("hi\n");
+
+    // %1 = int(99)
+    b, const inst_int = try b.addInst(.int, .{ .int = 99 });
+
+    // %2 = int_big(2^64 + 5 = 18446744073709551621)
+    const limb_size = @sizeOf(big_int.Limb);
+    var big_bytes = try gpa.alloc(u8, 2 * limb_size, 0);
+    big_bytes = big_bytes.set(0, 5); // low limb = 5
+    big_bytes = big_bytes.set(limb_size, 1); // high limb = 1
+    b, const big_start = try b.addRawBytes(big_bytes.asSlice());
+    gpa.free(u8, move big_bytes);
+    b, const inst_big = try b.addInst(.int_big, .{
+        .str = .{ .start = big_start, .len = 2 },
+    });
+
+    // %3 = float128(1.5) -> IEEE-754 binary128: sign=0, exp=16383 (0x3fff), mant=0.5 (1 << 111)
+    b, const f128_pl = try b.addExtra(&.{ 0, 0, 0, 0x3fff_8000 });
+    b, const inst_f128 = try b.addInst(.float128, .{
+        .pl_node = .{ .src_node = .zero, .payload_index = f128_pl },
+    });
+
+    // %4 = str("hi\n")
+    b, const inst_str = try b.addInst(.str, .{
+        .str = .{ .start = str_hi, .len = 3 },
+    });
+
+    // %5 = ptr_type(@u8_type, allowzero, const, volatile, slice, @zero, align(%1))
+    b, const ptr_pl = try b.addExtra(&.{
+        @backingInt(Gir.Inst.Ref.u8_type),
+        0, // src_node = .zero
+        @backingInt(Gir.Inst.Ref.zero), // sentinel
+        @backingInt(inst_int.toRef()), // align
+    });
+    b, const inst_ptr_ty = try b.addInst(.ptr_type, .{
+        .ptr_type = .{
+            .flags = .{
+                .is_allowzero = true,
+                .is_mutable = false,
+                .is_volatile = true,
+                .has_sentinel = true,
+                .has_align = true,
+                .is_raw = true,
+            },
+            .size = .slice,
+            .payload_index = ptr_pl,
+        },
+    });
+
+    // Shared UnNode & BinNode payloads for gig_* extended opcodes
+    b, const un_pl = try b.addExtra(&.{ 0, @backingInt(inst_int.toRef()) });
+    b, const bin_pl = try b.addExtra(&.{
+        0,
+        @backingInt(inst_int.toRef()),
+        @backingInt(inst_ptr_ty.toRef()),
+    });
+
+    const un_gig_ops = [_]Gir.Inst.Extended{
+        .gig_unique_type,
+        .gig_frozen_type,
+        .gig_move,
+        .gig_freeze,
+        .gig_join,
+        .gig_drop,
+        .gig_scope_begin,
+        .gig_scope_cancel,
+        .gig_var_init,
+        .gig_var_ref,
+        .gig_unwind_drops,
+    };
+
+    var body_insts = ArrayList(Gir.Inst.Index).init(gpa);
+
+    body_insts = try body_insts.appendSlice(&.{ inst_int, inst_big, inst_f128, inst_str, inst_ptr_ty });
+
+    for (un_gig_ops) |op| {
+        b, const idx = try b.addInst(.extended, .{
+            .extended = .{ .opcode = op, .small = 0, .operand = un_pl },
+        });
+        body_insts = try body_insts.append(idx);
+    }
+
+    const bin_gig_ops = [_]Gir.Inst.Extended{
+        .gig_unique_update,
+        .gig_region_end,
+        .gig_scope_end,
+        .gig_spawn,
+    };
+    for (bin_gig_ops) |op| {
+        b, const idx = try b.addInst(.extended, .{
+            .extended = .{ .opcode = op, .small = 0, .operand = bin_pl },
+        });
+        body_insts = try body_insts.append(idx);
+    }
+
+    // gig_undef & gig_tail_drops
+    b, const i_undef = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_undef, .small = 7, .operand = 0 },
+    });
+    b, const i_tdrops = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_tail_drops, .small = 3, .operand = 0 },
+    });
+
+    // gig_place_type, gig_place_read, gig_place_check_idx, gig_place_commit, gig_var_ptr_cast
+    b, const place_pl = try b.addExtra(&.{ 0, @backingInt(inst_int.toRef()), 2 });
+    b, const i_ptype = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_place_type, .small = 0, .operand = place_pl },
+    });
+    b, const i_pread = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_place_read, .small = 0, .operand = place_pl },
+    });
+    b, const pchk_pl = try b.addExtra(&.{ 0, @backingInt(inst_int.toRef()), @backingInt(Gir.Inst.Ref.zero_usize), 1 });
+    b, const i_pchk = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_place_check_idx, .small = 0, .operand = pchk_pl },
+    });
+    b, const pcom_pl = try b.addExtra(&.{ 0, @backingInt(inst_int.toRef()), @backingInt(Gir.Inst.Ref.one), 3 });
+    b, const i_pcom = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_place_commit, .small = 0, .operand = pcom_pl },
+    });
+    b, const vpcast_pl = try b.addExtra(&.{
+        0,
+        @backingInt(inst_ptr_ty.toRef()),
+        @backingInt(inst_int.toRef()),
+        @backingInt(inst_int.toRef()),
+        4,
+    });
+    b, const i_vpcast = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_var_ptr_cast, .small = 0, .operand = vpcast_pl },
+    });
+
+    // gig_region_begin, gig_unsafe_block
+    b, const reg_pl = try b.addExtra(&.{ 0, @backingInt(str_reg) });
+    b, const i_reg_begin = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_region_begin, .small = 0, .operand = reg_pl },
+    });
+    b, const unsafe_pl = try b.addExtra(&.{ 0, 1, @backingInt(inst_int) });
+    b, const i_unsafe = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_unsafe_block, .small = 0, .operand = unsafe_pl },
+    });
+
+    // gig_array_spread_init, gig_loop_val, gig_for_array, gig_for_fold, gig_require_explicit_move, gig_container_options
+    b, const spread_pl = try b.addExtra(&.{
+        0,
+        @backingInt(Gir.Inst.Ref.none),
+        @backingInt(Gir.Inst.Ref.u32_type),
+        @backingInt(Gir.Inst.Ref.none),
+        @backingInt(Gir.Inst.Ref.none),
+        5, // items_len
+    });
+    b, const i_spread = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_array_spread_init, .small = 0, .operand = spread_pl },
+    });
+    b, const i_loop_val = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_loop_val, .small = 0, .operand = 0 },
+    });
+    b, const farr_pl = try b.addExtra(&.{
+        0,
+        @backingInt(Gir.Inst.Ref.none),
+        @backingInt(inst_int),
+        2, // inputs_len
+        4, // body_len
+    });
+    b, const i_farr = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_for_array, .small = 0, .operand = farr_pl },
+    });
+    b, const ffold_pl = try b.addExtra(&.{
+        0,
+        @backingInt(inst_int),
+        @backingInt(inst_int),
+        2, // states_len
+        3, // inputs_len
+        6, // body_len
+        0,
+        0,
+        0,
+        0,
+    });
+    b, const i_ffold = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_for_fold, .small = 0, .operand = ffold_pl },
+    });
+    b, const i_req_move = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_require_explicit_move, .small = 2, .operand = un_pl },
+    });
+    b, const copts_pl = try b.addExtra(&.{ 0, @backingInt(Gir.Inst.Ref.type_type), 3 });
+    b, const i_copts = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .gig_container_options, .small = 0, .operand = copts_pl },
+    });
+
+    // tuple_decl & direct call
+    b, const tuple_pl = try b.addExtra(&.{
+        0,
+        @backingInt(Gir.Inst.Ref.u32_type),
+        @backingInt(inst_int.toRef()),
+    });
+    b, const i_tuple = try b.addInst(.extended, .{
+        .extended = .{ .opcode = .tuple_decl, .small = 1, .operand = tuple_pl },
+    });
+
+    const call_flags: Gir.Inst.Call.Flags = .{
+        .packed_modifier = 0, // .auto
+        .ensure_result_used = true,
+        .pop_error_return_trace = false,
+        .args_len = 1,
+    };
+    b, const call_pl = try b.addExtra(&.{
+        @bitCast(call_flags),
+        @backingInt(inst_int.toRef()),
+        2, // arg 0 end offset (starts at args_len = 1 -> 1 instruction)
+        @backingInt(inst_int),
+    });
+    b, const i_call = try b.addInst(.call, .{
+        .pl_node = .{ .src_node = .zero, .payload_index = call_pl },
+    });
+
+    body_insts = try body_insts.appendSlice(&.{
+        i_undef,  i_tdrops,    i_ptype,  i_pread,  i_pchk,     i_pcom,
+        i_vpcast, i_reg_begin, i_unsafe, i_spread, i_loop_val, i_farr,
+        i_ffold,  i_req_move,  i_copts,  i_tuple,  i_call,
+    });
+
+    // Wrap all instructions in a `comptime` declaration inside `main_struct_inst`
+    const comptime_flags = Gir.Inst.Declaration.Flags{
+        .src_line = 0,
+        .src_column = 0,
+        .id = .@"comptime",
+    };
+    const cf_words: [2]u32 = @bitCast(comptime_flags);
+    var decl_words = ArrayList(u32).init(gpa);
+    decl_words = try decl_words.appendSlice(&.{
+        0,           0,           0,                        0,
+        cf_words[0], cf_words[1], @intCast(body_insts.len),
+    });
+    for (body_insts.items()) |bi| {
+        decl_words = try decl_words.append(@backingInt(bi));
+    }
+    b, const comptime_decl_pl = try b.addExtra(decl_words.items());
+    b, const inst_comptime_decl = try b.addInst(.declaration, .{
+        .declaration = .{ .src_node = .root, .payload_index = comptime_decl_pl },
+    });
+
+    const main_small: Gir.Inst.StructDecl.Small = .{
+        .has_captures_len = false,
+        .has_decls_len = true,
+        .has_fields_len = false,
+        .name_strategy = .parent,
+        .layout = .auto,
+        .has_backing_int_type = false,
+        .any_field_aligns = false,
+        .any_field_defaults = false,
+        .any_comptime_fields = false,
+    };
+    b, const main_pl = try b.addExtra(&.{
+        0,                               0, 0, 0,
+        0,                               0, 0, 1,
+        @backingInt(inst_comptime_decl),
+    });
+    b = b.setInst(.main_struct_inst, .extended, .{
+        .extended = .{
+            .opcode = .struct_decl,
+            .small = @bitCast(main_small),
+            .operand = main_pl,
+        },
+    });
+
+    const gir = try b.finish();
+    const rendered = try renderGirAlloc(gpa, null, &gir);
+    defer gpa.free(u8, move rendered);
+    const out = rendered.asSlice();
+
+    try expectContains(out, "= int(99)");
+    try expectContains(out, "= int_big(18446744073709551621)");
+    try expectContains(out, "= float128(1.5)");
+    try expectContains(out, "= str(\"hi\\n\")");
+    try expectContains(out, "= ptr_type(@u8_type, allowzero, const, volatile, slice, @zero, align(%1))");
+
+    // Verify all 30 gig_* opcodes appear with expected format
+    try expectContains(out, "= extended(gig_unique_type(%1))");
+    try expectContains(out, "= extended(gig_frozen_type(%1))");
+    try expectContains(out, "= extended(gig_move(%1))");
+    try expectContains(out, "= extended(gig_freeze(%1))");
+    try expectContains(out, "= extended(gig_join(%1))");
+    try expectContains(out, "= extended(gig_drop(%1))");
+    try expectContains(out, "= extended(gig_scope_begin(%1))");
+    try expectContains(out, "= extended(gig_scope_cancel(%1))");
+    try expectContains(out, "= extended(gig_var_init(%1))");
+    try expectContains(out, "= extended(gig_var_ref(%1))");
+    try expectContains(out, "= extended(gig_unwind_drops(%1))");
+    try expectContains(out, "= extended(gig_unique_update(%1, %5))");
+    try expectContains(out, "= extended(gig_region_end(%1, %5))");
+    try expectContains(out, "= extended(gig_scope_end(%1, %5))");
+    try expectContains(out, "= extended(gig_spawn(%1, %5))");
+    try expectContains(out, "= extended(gig_undef(id=7))");
+    try expectContains(out, "= extended(gig_tail_drops(id=3))");
+    try expectContains(out, "= extended(gig_place_type(%1, steps=2))");
+    try expectContains(out, "= extended(gig_place_read(%1, steps=2))");
+    try expectContains(out, "= extended(gig_place_check_idx(%1, idx=@zero_usize, steps=1))");
+    try expectContains(out, "= extended(gig_place_commit(%1, val=@one, steps=3))");
+    try expectContains(out, "= extended(gig_var_ptr_cast(%5, %1, steps=4))");
+    try expectContains(out, "= extended(gig_region_begin(name=\"r_pool\"))");
+    try expectContains(out, "= extended(gig_unsafe_block({\n");
+    try expectContains(out, "= extended(gig_array_spread_init(items=5))");
+    try expectContains(out, "= extended(gig_loop_val())");
+    try expectContains(out, "= extended(gig_for_array(inputs=2, body=4))");
+    try expectContains(out, "= extended(gig_for_fold(states=2, inputs=3, body=6))");
+    try expectContains(out, "= extended(gig_require_explicit_move(kind=2, %1))");
+    try expectContains(out, "= extended(gig_container_options(options=3))");
+    try expectContains(out, "= extended(tuple_decl({ @\"0\": @u32_type = %1 })");
+    try expectContains(out, "= call(nodiscard .auto, %1, [\n");
+
+    // Verify `WriteFailed` cleans up temporary `int_big` allocations without leaks
+    const tiny = IoWriter.Fixed(32).init();
+    const tiny_w = tiny.writer();
+    try testing.expectError(error.WriteFailed, renderAsText(gpa, null, &gir, &tiny_w));
+}
+
+test "print_gir: func_fancy, inline asm, LineColCursor end-of-line & backward seek, and FormatId" {
+    const gpa = testing.allocator;
+
+    // Verify LineColCursor matches `source_util.findLineColumn` across forward, end-of-line, and backward seeks
+    const sample = "const a = 1;\nconst bb = 22;\nconst ccc = 333;";
+    const offsets = [_]usize{ 0, 12, 13, 27, 5, 12, 28, 44, 0, 27 };
+    var cur: LineColCursor = .{};
+    for (offsets) |off| {
+        cur, const got = cur.find(sample, off);
+        const want = source_util.findLineColumn(sample, off);
+        try testing.expectEqual(want.line, got.line);
+        try testing.expectEqual(want.column, got.column);
+        try testing.expectEqualStrings(want.source_line, got.source_line);
+    }
+
+    // Verify FormatId flags (`fmtId`, `fmtIdP`, `fmtIdPU`)
+    try testing.expectFmt("@\"u32\"|u32|_", "{f}|{f}|{f}", .{ fmtId("u32"), fmtIdP("u32"), fmtIdPU("_") });
+    try testing.expectFmt("@\"region\"|@\"a b\"", "{f}|{f}", .{ fmtIdP("region"), fmtIdP("a b") });
+
+    // Construct `func_fancy` + `asm` + `block_comptime` + `condbr`
+    var b = try TestGirBuilder.init(gpa);
+    b, _ = try b.addInst(.int, .{ .int = 0 }); // %0 placeholder
+
+    b, const str_nop = try b.addStr("nop");
+    b, const str_out = try b.addStr("out");
+    b, const str_in = try b.addStr("in");
+    b, const str_reg_r = try b.addStr("={rax}");
+    b, const str_reg_i = try b.addStr("{rdi}");
+
+    b, const pblock_pl = try b.addExtra(&.{0});
+    b, const inst_pblock = try b.addInst(.block_inline, .{
+        .pl_node = .{ .src_node = .zero, .payload_index = pblock_pl },
+    });
+
+    const asm_small: Gir.Inst.Asm.Small = .{
+        .is_volatile = true,
+        .outputs_len = 1,
+        .inputs_len = 1,
+    };
+    b, const asm_pl = try b.addExtra(&.{
+        0, // src_node
+        @backingInt(str_nop),
+        1, // output_type_bits (bit 0 = -> type)
+        @backingInt(Gir.Inst.Ref.none), // clobbers
+        @backingInt(str_out),
+        @backingInt(str_reg_r),
+        @backingInt(Gir.Inst.Ref.usize_type),
+        @backingInt(str_in),
+        @backingInt(str_reg_i),
+        @backingInt(Gir.Inst.Ref.zero_usize),
+    });
+    b, const inst_asm = try b.addInst(.extended, .{
+        .extended = .{
+            .opcode = .@"asm",
+            .small = @bitCast(asm_small),
+            .operand = asm_pl,
+        },
+    });
+
+    b, const bc_pl = try b.addExtra(&.{
+        @backingInt(Gir.SimpleComptimeReason.type),
+        1,
+        @backingInt(inst_asm),
+    });
+    b, const inst_bc = try b.addInst(.block_comptime, .{
+        .pl_node = .{ .src_node = .zero, .payload_index = bc_pl },
+    });
+
+    const fancy_bits: Gir.Inst.FuncFancy.Bits = .{
+        .is_var_args = true,
+        .is_inferred_error = true,
+        .is_noinline = true,
+        .has_cc_ref = true,
+        .has_cc_body = false,
+        .has_ret_ty_ref = true,
+        .has_ret_ty_body = false,
+        .has_any_noalias = true,
+        .ret_ty_is_generic = true,
+        .is_unsafe = true,
+        .has_return_region_deps = true,
+    };
+    b, const fancy_pl = try b.addExtra(&.{
+        @backingInt(inst_pblock),
+        1, // body_len
+        @bitCast(fancy_bits),
+        @backingInt(Gir.Inst.Ref.void_type), // cc_ref
+        @backingInt(Gir.Inst.Ref.u64_type), // ret_ty_ref
+        0b101, // noalias_bits
+        (Gir.ReturnRegionDeps{ .direct = 1, .is_explicit = true }).toU32(),
+        @backingInt(inst_bc), // body[0]
+        0, 2, (4 << 16) | 10, // SrcLocs
+    });
+    b, const inst_fancy = try b.addInst(.func_fancy, .{
+        .pl_node = .{ .src_node = .zero, .payload_index = fancy_pl },
+    });
+
+    const cf = Gir.Inst.Declaration.Flags{ .src_line = 0, .src_column = 0, .id = .@"comptime" };
+    const cf_w: [2]u32 = @bitCast(cf);
+    b, const cdecl_pl = try b.addExtra(&.{ 0, 0, 0, 0, cf_w[0], cf_w[1], 1, @backingInt(inst_fancy) });
+    b, const inst_cdecl = try b.addInst(.declaration, .{
+        .declaration = .{ .src_node = .root, .payload_index = cdecl_pl },
+    });
+
+    const m_small: Gir.Inst.StructDecl.Small = .{
+        .has_captures_len = false,
+        .has_decls_len = true,
+        .has_fields_len = false,
+        .name_strategy = .parent,
+        .layout = .auto,
+        .has_backing_int_type = false,
+        .any_field_aligns = false,
+        .any_field_defaults = false,
+        .any_comptime_fields = false,
+    };
+    b, const m_pl = try b.addExtra(&.{ 0, 0, 0, 0, 0, 0, 0, 1, @backingInt(inst_cdecl) });
+    b = b.setInst(.main_struct_inst, .extended, .{
+        .extended = .{ .opcode = .struct_decl, .small = @bitCast(m_small), .operand = m_pl },
+    });
+
+    const gir = try b.finish();
+    const rendered = try renderGirAlloc(gpa, null, &gir);
+    defer gpa.free(u8, move rendered);
+    const out = rendered.asSlice();
+
+    try expectContains(out, "= func_fancy(cc=@void_type, [generic] ret_ty=@u64_type, vargs, inferror, noinline, noalias=0b101, body={\n");
+    try expectContains(out, "= block_comptime(reason=type, {\n");
+    try expectContains(out, "= extended(asm(volatile, \"nop\", output(out, \"={rax}\", -> @usize_type), input(in, \"{rdi}\", @zero_usize), .none))");
+}

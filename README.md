@@ -11,7 +11,7 @@ Think of Gig as Zig with Rust-style memory safety, minus Rust's complexity. You 
 - **Stackful coroutines instead of `async`/`await`:** concurrent tasks are fibers, each with its own stack, so any ordinary function can suspend. There are no `async` functions and no function colouring, and Zig's old `async`/`suspend`/`resume` syntax is removed. You write `scope { join .{ spawn a(), spawn b() } }` and no task can outlive its scope or borrow a mutable local `var`. Pass a threaded `std.Io` as `scope(io)` and the same code runs on OS threads.
 - **Verified tail calls alongside loops & folds:** `tail return f(...)` is guaranteed not to grow the stack, complementing local `var` loops and stateful `for` folds.
 
-It's early. The compiler is still written in Zig.
+It's early. The compiler has been ported to pure Gig (`src/*.gig` -> `zig-out/bin/gigc`, 76 modules / ~96K lines), bootstrapped via the stage-0 Zig compiler (`src/*.zig` -> `zig-out/bin/gig`).
 
 ## Overview
 
@@ -30,14 +30,15 @@ Gig's memory-safety and data-race guarantees apply to safe code. The compiler ch
 
 ## Status & Documentation
 
-Gig is early. The stage-0 compiler is written in Zig and is built by a host Zig 0.17.1 toolchain; `build.zig`, `build.zig.zon`, `src/` and the parallel test harness `test/gig/runner.zig` are the only Zig files in the repository, and they stay until self-hosting ([PLAN.md](PLAN.md), Phase 9).
+Gig is early. The compiler has a complete pure-Gig implementation in `src/*.gig` (`zig-out/bin/gigc`, built via `zig build gigc -Dno-lib`) alongside the stage-0 Zig bootstrap compiler in `src/*.zig` (`zig-out/bin/gig`, built by a host Zig 0.17.1 toolchain via `build.zig`, `build.zig.zon`, and the parallel test harness `test/gig/runner.zig`).
 
 - **Documentation:**
   - [Language overview (`doc/gig-vs-zig.md`)](doc/gig-vs-zig.md) — Gig compared to Zig & compiler pipeline
   - [Pre-proposal -> post-proposal migration guide (`doc/gig-migration.md`)](doc/gig-migration.md) — Adopting Proposals 1 & 2
   - [Porting Zig to Gig (`doc/zig-to-gig.md`)](doc/zig-to-gig.md) & [Stdlib porting guide (`doc/stdlib-porting.md`)](doc/stdlib-porting.md)
+  - [Compiler port status (`doc/compiler-port.md`)](doc/compiler-port.md) & [Compiler porting guide (`doc/compiler-porting.md`)](doc/compiler-porting.md)
   - [Gig new keywords (`doc/gig-keywords.md`)](doc/gig-keywords.md), [Retained Zig keywords (`doc/zig-keywords.md`)](doc/zig-keywords.md), & [PEG grammar (`doc/langref/grammar.peg`)](doc/langref/grammar.peg)
-  - [Standard library status (`doc/stdlib-port.md`)](doc/stdlib-port.md) & [Roadmap (`PLAN.md`)](PLAN.md)
+  - [Standard library status (`doc/stdlib-port.md`)](doc/stdlib-port.md) & [Roadmap (`doc/PLAN.md`)](doc/PLAN.md)
 - **Known limits & open work:**
   - `with(move s, .{ ... })` rebuilds the struct field by field; in-place storage reuse (FBIP) is future work.
   - `.wipe_on_drop` (`F11`) volatile-zeros local `const` and `var` stack slots (and `var` slots before overwrite); unnamed rvalue temporaries/parameters without a pointer-backed slot are not wiped.
@@ -47,10 +48,12 @@ Gig is early. The stage-0 compiler is written in Zig and is built by a host Zig 
 
 ## Building & Testing
 
-Build the Gig compiler (`zig-out/bin/gig`) and run the complete Gig test suite across all CPU cores:
+Build the stage-0 compiler (`zig-out/bin/gig`), the pure-Gig compiler (`zig-out/bin/gigc`), and run the test suites across all CPU cores:
 
 ```sh
 zig build -Dno-lib -j64
+zig build gigc -Dno-lib -j64
+zig build test-compiler-gig -Dno-lib -j64
 zig build test-gig -Dno-lib -j64
 ```
 

@@ -1,0 +1,1351 @@
+//! AIR structural, SSA-dominance, control-flow, and type verifier (`src/Air/Verify.gig`).
+//!
+//! Pure-Gig port of `src/Air/Verify.zig` (`0` `unsafe` blocks), extended with full
+//! SSA dominance checking, duplicate-instruction placement detection, enclosing
+//! `block`/`loop`/`loop_switch_br` target validation, `noreturn` body termination,
+//! and operand/result type consistency checks.
+
+const builtin = @import("builtin");
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+
+const Air = @import("../Air.gig");
+const InternPool = @import("../InternPool.gig");
+const Type = @import("../Type.gig");
+const target_util = @import("../target.gig");
+
+pub const Error = error{
+    VerifyFail,
+    OutOfMemory,
+};
+
+const EnclosingBlock = struct {
+    inst: Air.Inst.Index,
+    ty: Type,
+};
+
+const EnclosingDispatchLoop = struct {
+    inst: Air.Inst.Index,
+    operand_ty: Type,
+};
+
+const State = struct {
+    visible: unique ArrayList(bool),
+    placed: unique ArrayList(bool),
+    visible_stack: unique ArrayList(u32),
+    enclosing_blocks: unique ArrayList(EnclosingBlock),
+    enclosing_loops: unique ArrayList(Air.Inst.Index),
+    enclosing_dispatch: unique ArrayList(EnclosingDispatchLoop),
+    inferred_ret_ty: ?Type,
+};
+
+pub fn verify(
+    gpa: Allocator,
+    air: &Air,
+    ip: &InternPool,
+    tgt: &std.Target,
+) Error!void {
+    return verifyWithReturnType(gpa, air, ip, tgt, null);
+}
+
+pub fn verifyWithReturnType(
+    gpa: Allocator,
+    air: &Air,
+    ip: &InternPool,
+    tgt: &std.Target,
+    expected_ret_ty: ?Type,
+) Error!void {
+    if (air.extraWords().len == 0) return error.VerifyFail;
+    const n = air.instCount();
+    var visible = ArrayList(bool).init(gpa);
+    visible = try visible.appendNTimes(false, n);
+    var placed = ArrayList(bool).init(gpa);
+    placed = try placed.appendNTimes(false, n);
+
+    var s: unique State = .{
+        .visible = move visible,
+        .placed = move placed,
+        .visible_stack = ArrayList(u32).init(gpa),
+        .enclosing_blocks = ArrayList(EnclosingBlock).init(gpa),
+        .enclosing_loops = ArrayList(Air.Inst.Index).init(gpa),
+        .enclosing_dispatch = ArrayList(EnclosingDispatchLoop).init(gpa),
+        .inferred_ret_ty = expected_ret_ty,
+    };
+
+    s = try verifyBody(move s, air, ip, tgt, air.getMainBody());
+}
+
+// ---- Type query helpers over `Type` + `InternPool` + `Target` ---------------------------------------
+
+fn sameUnwrappedType(a: Type, b: Type, ip: &InternPool) bool {
+    return ip.unwrapGigQual(a.toIntern()) == ip.unwrapGigQual(b.toIntern());
+}
+
+fn isUndefRef(ref: Air.Inst.Ref, ip: &InternPool) bool {
+    const ip_idx = ref.toInterned() orelse return false;
+    if (ip_idx == .undef) return true;
+    return switch (ip.indexToKey(ip_idx)) {
+        .undef => true,
+        .simple_value => |sv| sv == .undefined_value,
+        .gig_val => |gv| isUndefRef(Air.Inst.Ref.fromIntern(gv.val), ip),
+        else => false,
+    };
+}
+
+fn typeTag(ty: Type, ip: &InternPool) std.meta.Tag(std.lang.Type) {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
+        .int_type => .int,
+        .ptr_type => .pointer,
+        .array_type => .array,
+        .vector_type => .vector,
+        .opt_type => .optional,
+        .anyframe_type => .anyframe,
+        .error_union_type => .error_union,
+        .struct_type, .tuple_type => .@"struct",
+        .union_type => .@"union",
+        .opaque_type => .@"opaque",
+        .enum_type => .@"enum",
+        .func_type => .@"fn",
+        .error_set_type, .inferred_error_set_type => .error_set,
+        .simple_type => |s| switch (s) {
+            .f16, .f32, .f64, .f80, .f128, .c_longdouble => .float,
+            .usize,
+            .isize,
+            .c_char,
+            .c_short,
+            .c_ushort,
+            .c_int,
+            .c_uint,
+            .c_long,
+            .c_ulong,
+            .c_longlong,
+            .c_ulonglong,
+            => .int,
+            .anyopaque => .@"opaque",
+            .bool => .bool,
+            .void => .void,
+            .type => .type,
+            .anyerror, .adhoc_inferred_error_set => .error_set,
+            .comptime_int => .comptime_int,
+            .comptime_float => .comptime_float,
+            .noreturn => .noreturn,
+            .null_type => .null,
+            .undefined_type => .undefined,
+            .enum_literal => .enum_literal,
+            .generic_poison => unreachable,
+        },
+        else => unreachable,
+    };
+}
+
+fn isVector(ty: Type, ip: &InternPool) bool {
+    return typeTag(ty, ip) == .vector;
+}
+
+fn scalarType(ty: Type, ip: &InternPool) Type {
+    return if (isVector(ty, ip)) ty.childType(ip) else ty;
+}
+
+fn isPtrAtRuntime(ty: Type, ip: &InternPool) bool {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| p.flags.size != .slice,
+        .opt_type => |c| switch (ip.indexToKey(ip.unwrapGigQual(c))) {
+            .ptr_type => |p| p.flags.size != .slice and !p.flags.is_allowzero,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn isSliceAtRuntime(ty: Type, ip: &InternPool) bool {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| p.flags.size == .slice,
+        .opt_type => |c| switch (ip.indexToKey(ip.unwrapGigQual(c))) {
+            .ptr_type => |p| p.flags.size == .slice and !p.flags.is_allowzero,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn ptrAddressSpace(ty: Type, ip: &InternPool) std.lang.AddressSpace {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| p.flags.address_space,
+        .opt_type => |c| ip.indexToKey(ip.unwrapGigQual(c)).ptr_type.flags.address_space,
+        else => .generic,
+    };
+}
+
+fn isUnsignedInt(ty: Type, ip: &InternPool, tgt: &std.Target) bool {
+    if (typeTag(ty, ip) != .int) return false;
+    return ty.intInfo(ip, tgt).signedness == .unsigned;
+}
+
+fn hasBitRepresentation(ty: Type, ip: &InternPool) bool {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .int_type, .vector_type => true,
+        .array_type => |a| a.sentinel == .none and hasBitRepresentation(Type.fromInterned(a.child), ip),
+        .struct_type => ip.loadStructType(base).layout == .@"packed",
+        .union_type => ip.loadUnionType(base).layout == .@"packed",
+        .enum_type => true,
+        .simple_type => |s| switch (s) {
+            .f16,
+            .f32,
+            .f64,
+            .f80,
+            .f128,
+            .c_longdouble,
+            .usize,
+            .isize,
+            .c_char,
+            .c_short,
+            .c_ushort,
+            .c_int,
+            .c_uint,
+            .c_long,
+            .c_ulong,
+            .c_longlong,
+            .c_ulonglong,
+            .bool,
+            .void,
+            => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+fn bitSize(ty: Type, ip: &InternPool, tgt: &std.Target) u64 {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .int_type => |it| it.bits,
+        .enum_type => bitSize(Type.fromInterned(ip.loadEnumType(base).tag_ty), ip, tgt),
+        .vector_type => |v| @as(u64, v.len) * bitSize(Type.fromInterned(v.child), ip, tgt),
+        .array_type => |a| a.len * (Type.fromInterned(a.child).abiSize(ip, tgt) * 8),
+        .struct_type => blk: {
+            const st = ip.loadStructType(base);
+            if (st.layout == .@"packed") {
+                if (st.backing_int_ty != .none) {
+                    break :blk bitSize(Type.fromInterned(st.backing_int_ty), ip, tgt);
+                }
+                var total: u64 = 0;
+                var i: usize = 0;
+                while (i < st.field_types.len) : (i += 1) {
+                    if (i < 64 and ((st.comptime_bits >> @intCast(i)) & 1) != 0) continue;
+                    total += bitSize(Type.fromInterned(ip.indexAt(st.field_types, i)), ip, tgt);
+                }
+                break :blk total;
+            }
+            break :blk ty.abiSize(ip, tgt) * 8;
+        },
+        .simple_type => |s| switch (s) {
+            .bool => 1,
+            .void => 0,
+            .usize, .isize => target_util.ptrBitWidth(tgt),
+            .f16, .f32, .f64, .f80, .f128, .c_longdouble => ty.floatBits(ip, tgt),
+            .c_char,
+            .c_short,
+            .c_ushort,
+            .c_int,
+            .c_uint,
+            .c_long,
+            .c_ulong,
+            .c_longlong,
+            .c_ulonglong,
+            => ty.intInfo(ip, tgt).bits,
+            .anyerror, .adhoc_inferred_error_set => 16,
+            else => ty.abiSize(ip, tgt) * 8,
+        },
+        else => ty.abiSize(ip, tgt) * 8,
+    };
+}
+
+// ---- Dominance & Enclosing Scope helpers ------------------------------------------------------------
+
+fn checkRefDominates(s: &State, air: &Air, ref: Air.Inst.Ref, allow_none: bool) Error!void {
+    if (ref == .none) {
+        if (allow_none) return;
+        return error.VerifyFail;
+    }
+    if (ref.toIndex()) |op_inst| {
+        const idx: usize = @backingInt(op_inst);
+        if (idx >= air.instCount()) return error.VerifyFail;
+        if (!s.visible.items()[idx]) return error.VerifyFail;
+    }
+}
+
+fn markPlaced(s_in: unique State, inst: Air.Inst.Index, inst_count: usize) Error!unique State {
+    const idx: usize = @backingInt(inst);
+    if (idx >= inst_count) return error.VerifyFail;
+    if (s_in.placed.items()[idx]) return error.VerifyFail;
+    var placed = move s_in.placed;
+    placed = placed.set(idx, true);
+    return .{
+        .visible = move s_in.visible,
+        .placed = move placed,
+        .visible_stack = move s_in.visible_stack,
+        .enclosing_blocks = move s_in.enclosing_blocks,
+        .enclosing_loops = move s_in.enclosing_loops,
+        .enclosing_dispatch = move s_in.enclosing_dispatch,
+        .inferred_ret_ty = s_in.inferred_ret_ty,
+    };
+}
+
+fn markVisible(s_in: unique State, inst: Air.Inst.Index) Allocator.Error!unique State {
+    const idx: u32 = @backingInt(inst);
+    var visible = move s_in.visible;
+    var visible_stack = move s_in.visible_stack;
+    visible = visible.set(idx, true);
+    visible_stack = try visible_stack.append(idx);
+    return .{
+        .visible = move visible,
+        .placed = move s_in.placed,
+        .visible_stack = move visible_stack,
+        .enclosing_blocks = move s_in.enclosing_blocks,
+        .enclosing_loops = move s_in.enclosing_loops,
+        .enclosing_dispatch = move s_in.enclosing_dispatch,
+        .inferred_ret_ty = s_in.inferred_ret_ty,
+    };
+}
+
+fn rollbackVisible(s_in: unique State, mark: usize) unique State {
+    var visible = move s_in.visible;
+    var visible_stack = move s_in.visible_stack;
+    while (visible_stack.len > mark) {
+        visible_stack, const popped = visible_stack.pop();
+        visible = visible.set(popped.?, false);
+    }
+    return .{
+        .visible = move visible,
+        .placed = move s_in.placed,
+        .visible_stack = move visible_stack,
+        .enclosing_blocks = move s_in.enclosing_blocks,
+        .enclosing_loops = move s_in.enclosing_loops,
+        .enclosing_dispatch = move s_in.enclosing_dispatch,
+        .inferred_ret_ty = s_in.inferred_ret_ty,
+    };
+}
+
+fn findEnclosingBlock(blocks: []EnclosingBlock, target_inst: Air.Inst.Index) ?Type {
+    var i: usize = blocks.len;
+    while (i > 0) {
+        i -= 1;
+        if (blocks[i].inst == target_inst) return blocks[i].ty;
+    }
+    return null;
+}
+
+fn hasEnclosingLoop(loops: []Air.Inst.Index, target_inst: Air.Inst.Index) bool {
+    var i: usize = loops.len;
+    while (i > 0) {
+        i -= 1;
+        if (loops[i] == target_inst) return true;
+    }
+    return false;
+}
+
+fn findEnclosingDispatch(loops: []EnclosingDispatchLoop, target_inst: Air.Inst.Index) ?Type {
+    var i: usize = loops.len;
+    while (i > 0) {
+        i -= 1;
+        if (loops[i].inst == target_inst) return loops[i].operand_ty;
+    }
+    return null;
+}
+
+fn checkReturnType(s_in: unique State, ret_ty: Type, ip: &InternPool) Error!unique State {
+    if (s_in.inferred_ret_ty) |expected| {
+        if (!sameUnwrappedType(ret_ty, expected, ip)) return error.VerifyFail;
+        return s_in;
+    }
+    return .{
+        .visible = move s_in.visible,
+        .placed = move s_in.placed,
+        .visible_stack = move s_in.visible_stack,
+        .enclosing_blocks = move s_in.enclosing_blocks,
+        .enclosing_loops = move s_in.enclosing_loops,
+        .enclosing_dispatch = move s_in.enclosing_dispatch,
+        .inferred_ret_ty = ret_ty,
+    };
+}
+
+// ---- Recursive body verifier ------------------------------------------------------------------------
+
+fn verifyBody(
+    s_in: unique State,
+    air: &Air,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_insts: []Air.Inst.Index,
+) Error!unique State {
+    if (body_insts.len == 0) return error.VerifyFail;
+
+    const mark = s_in.visible_stack.len;
+    var s = move s_in;
+
+    for (body_insts, 0..) |inst, body_index| {
+        s = try markPlaced(move s, inst, air.instCount());
+        const tag = air.instTag(inst);
+        const data = air.instData(inst);
+
+        switch (tag) {
+            .arg,
+            .alloc,
+            .inferred_alloc,
+            .inferred_alloc_comptime,
+            .ret_ptr,
+            .breakpoint,
+            .dbg_stmt,
+            .dbg_empty_stmt,
+            .ret_addr,
+            .frame_addr,
+            .wasm_memory_size,
+            .err_return_trace,
+            .save_err_return_trace_index,
+            .runtime_nav_ptr,
+            .c_va_start,
+            .work_item_id,
+            .work_group_size,
+            .work_group_id,
+            .trap,
+            .unreach,
+            .gig_region_begin,
+            => {},
+
+            .block, .dbg_inline_block => {
+                const block_ty = data.ty_pl.ty;
+                const block_body = switch (tag) {
+                    .block => air.unwrapBlock(inst).body,
+                    .dbg_inline_block => blk: {
+                        const extra = air.extraData(Air.DbgInlineBlock, data.ty_pl.payload);
+                        break :blk air.bodySlice(extra.end, extra.data.body_len);
+                    },
+                    else => unreachable,
+                };
+                {
+                    var eb = move s.enclosing_blocks;
+                    eb = try eb.append(.{ .inst = inst, .ty = block_ty });
+                    s = .{
+                        .visible = move s.visible,
+                        .placed = move s.placed,
+                        .visible_stack = move s.visible_stack,
+                        .enclosing_blocks = move eb,
+                        .enclosing_loops = move s.enclosing_loops,
+                        .enclosing_dispatch = move s.enclosing_dispatch,
+                        .inferred_ret_ty = s.inferred_ret_ty,
+                    };
+                }
+                s = try verifyBody(move s, air, ip, tgt, block_body);
+                {
+                    var eb = move s.enclosing_blocks;
+                    eb, _ = eb.pop();
+                    s = .{
+                        .visible = move s.visible,
+                        .placed = move s.placed,
+                        .visible_stack = move s.visible_stack,
+                        .enclosing_blocks = move eb,
+                        .enclosing_loops = move s.enclosing_loops,
+                        .enclosing_dispatch = move s.enclosing_dispatch,
+                        .inferred_ret_ty = s.inferred_ret_ty,
+                    };
+                }
+            },
+
+            .loop => {
+                const block = air.unwrapBlock(inst);
+                {
+                    var el = move s.enclosing_loops;
+                    el = try el.append(inst);
+                    s = .{
+                        .visible = move s.visible,
+                        .placed = move s.placed,
+                        .visible_stack = move s.visible_stack,
+                        .enclosing_blocks = move s.enclosing_blocks,
+                        .enclosing_loops = move el,
+                        .enclosing_dispatch = move s.enclosing_dispatch,
+                        .inferred_ret_ty = s.inferred_ret_ty,
+                    };
+                }
+                s = try verifyBody(move s, air, ip, tgt, block.body);
+                {
+                    var el = move s.enclosing_loops;
+                    el, _ = el.pop();
+                    s = .{
+                        .visible = move s.visible,
+                        .placed = move s.placed,
+                        .visible_stack = move s.visible_stack,
+                        .enclosing_blocks = move s.enclosing_blocks,
+                        .enclosing_loops = move el,
+                        .enclosing_dispatch = move s.enclosing_dispatch,
+                        .inferred_ret_ty = s.inferred_ret_ty,
+                    };
+                }
+            },
+
+            .cond_br => {
+                const cb = air.unwrapCondBr(inst);
+                try checkRefDominates(&s, air, cb.condition, false);
+                if (!sameUnwrappedType(air.typeOf(cb.condition, ip), Type.bool, ip)) {
+                    return error.VerifyFail;
+                }
+                s = try verifyBody(move s, air, ip, tgt, cb.then_body);
+                s = try verifyBody(move s, air, ip, tgt, cb.else_body);
+            },
+
+            .@"try", .try_cold => {
+                const extra = air.extraData(Air.Try, data.pl_op.payload);
+                const else_body = air.bodySlice(extra.end, extra.data.body_len);
+                try checkRefDominates(&s, air, data.pl_op.operand, false);
+                if (typeTag(air.typeOf(data.pl_op.operand, ip), ip) != .error_union) {
+                    return error.VerifyFail;
+                }
+                s = try verifyBody(move s, air, ip, tgt, else_body);
+            },
+
+            .try_ptr, .try_ptr_cold => {
+                const extra = air.extraData(Air.TryPtr, data.ty_pl.payload);
+                const else_body = air.bodySlice(extra.end, extra.data.body_len);
+                try checkRefDominates(&s, air, extra.data.ptr, false);
+                const ptr_ty = air.typeOf(extra.data.ptr, ip);
+                if (typeTag(ptr_ty, ip) != .pointer) return error.VerifyFail;
+                if (typeTag(ptr_ty.childType(ip), ip) != .error_union) return error.VerifyFail;
+                s = try verifyBody(move s, air, ip, tgt, else_body);
+            },
+
+            .switch_br, .loop_switch_br => {
+                const sb = air.unwrapSwitchBr(inst);
+                try checkRefDominates(&s, air, sb.operand, false);
+                const op_ty = air.typeOf(sb.operand, ip);
+
+                if (tag == .loop_switch_br) {
+                    var ed = move s.enclosing_dispatch;
+                    ed = try ed.append(.{ .inst = inst, .operand_ty = op_ty });
+                    s = .{
+                        .visible = move s.visible,
+                        .placed = move s.placed,
+                        .visible_stack = move s.visible_stack,
+                        .enclosing_blocks = move s.enclosing_blocks,
+                        .enclosing_loops = move s.enclosing_loops,
+                        .enclosing_dispatch = move ed,
+                        .inferred_ret_ty = s.inferred_ret_ty,
+                    };
+                }
+
+                var it = sb.iterateCases(air);
+                while (true) {
+                    it, const maybe_case = it.next();
+                    const c = maybe_case orelse break;
+                    for (c.items) |item| {
+                        try checkRefDominates(&s, air, item, false);
+                    }
+                    for (c.ranges) |r| {
+                        try checkRefDominates(&s, air, r[0], false);
+                        try checkRefDominates(&s, air, r[1], false);
+                    }
+                    s = try verifyBody(move s, air, ip, tgt, c.body);
+                }
+                const else_body = it.elseBody();
+                if (else_body.len > 0) {
+                    s = try verifyBody(move s, air, ip, tgt, else_body);
+                } else if (sb.cases_len == 0 and !op_ty.isNoReturn(ip)) {
+                    // A switch with zero cases and empty else_body on a runtime type cannot terminate.
+                    if (op_ty.hasRuntimeBits(ip)) return error.VerifyFail;
+                }
+
+                if (tag == .loop_switch_br) {
+                    var ed = move s.enclosing_dispatch;
+                    ed, _ = ed.pop();
+                    s = .{
+                        .visible = move s.visible,
+                        .placed = move s.placed,
+                        .visible_stack = move s.visible_stack,
+                        .enclosing_blocks = move s.enclosing_blocks,
+                        .enclosing_loops = move s.enclosing_loops,
+                        .enclosing_dispatch = move ed,
+                        .inferred_ret_ty = s.inferred_ret_ty,
+                    };
+                }
+            },
+
+            .br => {
+                const br = data.br;
+                try checkRefDominates(&s, air, br.operand, false);
+                const block_ty = findEnclosingBlock(s.enclosing_blocks.items(), br.block_inst) orelse
+                    return error.VerifyFail;
+                const op_ty = air.typeOf(br.operand, ip);
+                if (!op_ty.isNoReturn(ip) and !isUndefRef(br.operand, ip) and !sameUnwrappedType(op_ty, block_ty, ip)) {
+                    return error.VerifyFail;
+                }
+            },
+
+            .repeat => {
+                if (!hasEnclosingLoop(s.enclosing_loops.items(), data.repeat.loop_inst)) {
+                    return error.VerifyFail;
+                }
+            },
+
+            .switch_dispatch => {
+                const br = data.br;
+                try checkRefDominates(&s, air, br.operand, false);
+                const expected_op_ty = findEnclosingDispatch(s.enclosing_dispatch.items(), br.block_inst) orelse
+                    return error.VerifyFail;
+                const op_ty = air.typeOf(br.operand, ip);
+                if (!sameUnwrappedType(op_ty, expected_op_ty, ip)) {
+                    return error.VerifyFail;
+                }
+            },
+
+            .ret, .ret_safe => {
+                try checkRefDominates(&s, air, data.un_op, false);
+                const op_ty = air.typeOf(data.un_op, ip);
+                if (!isUndefRef(data.un_op, ip)) {
+                    s = try checkReturnType(move s, op_ty, ip);
+                }
+            },
+
+            .ret_load => {
+                try checkRefDominates(&s, air, data.un_op, false);
+                const ptr_ty = air.typeOf(data.un_op, ip);
+                if (typeTag(ptr_ty, ip) != .pointer) return error.VerifyFail;
+                if (ptr_ty.ptrInfo(ip).flags.size != .one) return error.VerifyFail;
+                s = try checkReturnType(move s, ptr_ty.childType(ip), ip);
+            },
+
+            .bit_cast, .bit_cast_safe => {
+                const ty_op = data.ty_op;
+                try checkRefDominates(&s, air, ty_op.operand, false);
+                const operand_ty = air.typeOf(ty_op.operand, ip);
+                const result_ty = ty_op.ty;
+                if (!hasBitRepresentation(operand_ty, ip) and typeTag(operand_ty, ip) != .@"enum") {
+                    return error.VerifyFail;
+                }
+                if (!hasBitRepresentation(result_ty, ip) and typeTag(result_ty, ip) != .@"enum") {
+                    return error.VerifyFail;
+                }
+                if (isPtrAtRuntime(operand_ty, ip) or isPtrAtRuntime(result_ty, ip)) {
+                    return error.VerifyFail;
+                }
+                if (bitSize(operand_ty, ip, tgt) != bitSize(result_ty, ip, tgt)) {
+                    return error.VerifyFail;
+                }
+            },
+
+            .ptr_cast => {
+                const ty_op = data.ty_op;
+                try checkRefDominates(&s, air, ty_op.operand, false);
+                const operand_ty = air.typeOf(ty_op.operand, ip);
+                const result_ty = ty_op.ty;
+                const operand_scalar = scalarType(operand_ty, ip);
+                const result_scalar = scalarType(result_ty, ip);
+                if (isSliceAtRuntime(operand_ty, ip)) {
+                    if (!isSliceAtRuntime(result_ty, ip)) return error.VerifyFail;
+                } else {
+                    if (!isPtrAtRuntime(operand_scalar, ip)) return error.VerifyFail;
+                    if (!isPtrAtRuntime(result_scalar, ip)) return error.VerifyFail;
+                    if (isVector(operand_ty, ip) != isVector(result_ty, ip)) return error.VerifyFail;
+                }
+                if (ptrAddressSpace(operand_scalar, ip) != ptrAddressSpace(result_scalar, ip)) {
+                    return error.VerifyFail;
+                }
+            },
+
+            .ptr_from_int => {
+                const ty_op = data.ty_op;
+                try checkRefDominates(&s, air, ty_op.operand, false);
+                const operand_ty = air.typeOf(ty_op.operand, ip);
+                const result_ty = ty_op.ty;
+                const operand_scalar = scalarType(operand_ty, ip);
+                const result_scalar = scalarType(result_ty, ip);
+                if (ip.unwrapGigQual(operand_scalar.toIntern()) != .usize_type) return error.VerifyFail;
+                if (!isPtrAtRuntime(result_scalar, ip)) return error.VerifyFail;
+                if (isVector(operand_ty, ip) != isVector(result_ty, ip)) return error.VerifyFail;
+            },
+
+            .int_from_ptr => {
+                const ty_op = data.ty_op;
+                try checkRefDominates(&s, air, ty_op.operand, false);
+                const operand_ty = air.typeOf(ty_op.operand, ip);
+                const result_ty = ty_op.ty;
+                const operand_scalar = scalarType(operand_ty, ip);
+                const result_scalar = scalarType(result_ty, ip);
+                if (!isPtrAtRuntime(operand_scalar, ip)) return error.VerifyFail;
+                if (ip.unwrapGigQual(result_scalar.toIntern()) != .usize_type) return error.VerifyFail;
+                if (isVector(operand_ty, ip) != isVector(result_ty, ip)) return error.VerifyFail;
+            },
+
+            .error_cast => {
+                const ty_op = data.ty_op;
+                try checkRefDominates(&s, air, ty_op.operand, false);
+                const operand_ty = air.typeOf(ty_op.operand, ip);
+                const result_ty = ty_op.ty;
+                switch (typeTag(operand_ty, ip)) {
+                    .error_union => {
+                        if (typeTag(result_ty, ip) != .error_union) return error.VerifyFail;
+                        const op_eu = ip.indexToKey(ip.unwrapGigQual(operand_ty.toIntern())).error_union_type;
+                        const res_eu = ip.indexToKey(ip.unwrapGigQual(result_ty.toIntern())).error_union_type;
+                        if (ip.unwrapGigQual(op_eu.payload_type) != ip.unwrapGigQual(res_eu.payload_type)) {
+                            return error.VerifyFail;
+                        }
+                    },
+                    .error_set => {
+                        if (typeTag(result_ty, ip) != .error_set) return error.VerifyFail;
+                    },
+                    else => return error.VerifyFail,
+                }
+            },
+
+            .error_from_int => {
+                const ty_op = data.ty_op;
+                try checkRefDominates(&s, air, ty_op.operand, false);
+                const operand_ty = air.typeOf(ty_op.operand, ip);
+                const result_ty = ty_op.ty;
+                if (!isUnsignedInt(operand_ty, ip, tgt)) return error.VerifyFail;
+                if (bitSize(operand_ty, ip, tgt) != 16) return error.VerifyFail;
+                if (typeTag(result_ty, ip) != .error_set) return error.VerifyFail;
+            },
+
+            .int_from_error => {
+                const ty_op = data.ty_op;
+                try checkRefDominates(&s, air, ty_op.operand, false);
+                const operand_ty = air.typeOf(ty_op.operand, ip);
+                const result_ty = ty_op.ty;
+                if (typeTag(operand_ty, ip) != .error_set) return error.VerifyFail;
+                if (!isUnsignedInt(result_ty, ip, tgt)) return error.VerifyFail;
+                if (bitSize(result_ty, ip, tgt) != 16) return error.VerifyFail;
+            },
+
+            .union_from_enum => {
+                const ty_op = data.ty_op;
+                try checkRefDominates(&s, air, ty_op.operand, false);
+                const operand_ty = air.typeOf(ty_op.operand, ip);
+                const result_ty = ty_op.ty;
+                if (typeTag(operand_ty, ip) != .@"enum") return error.VerifyFail;
+                if (typeTag(result_ty, ip) != .@"union") return error.VerifyFail;
+                const ut = ip.loadUnionType(result_ty.toIntern());
+                if (!ut.has_runtime_tag or ut.tag_ty == .none) return error.VerifyFail;
+                if (ip.unwrapGigQual(ut.tag_ty) != ip.unwrapGigQual(operand_ty.toIntern())) return error.VerifyFail;
+            },
+
+            .ptr_elem_ptr => {
+                const extra = air.extraData(Air.Bin, data.ty_pl.payload).data;
+                try checkRefDominates(&s, air, extra.lhs, false);
+                try checkRefDominates(&s, air, extra.rhs, false);
+                const ptr_ty = air.typeOf(extra.lhs, ip);
+                const result_ty = data.ty_pl.ty;
+                if (typeTag(ptr_ty, ip) != .pointer) return error.VerifyFail;
+                if (typeTag(result_ty, ip) != .pointer) return error.VerifyFail;
+                if (ptr_ty.ptrInfo(ip).packed_offset.host_size != 0) return error.VerifyFail;
+                if (result_ty.ptrInfo(ip).packed_offset.host_size != 0) return error.VerifyFail;
+            },
+
+            .load => {
+                const ty_op = data.ty_op;
+                try checkRefDominates(&s, air, ty_op.operand, false);
+                const ptr_ty = air.typeOf(ty_op.operand, ip);
+                if (typeTag(ptr_ty, ip) != .pointer) return error.VerifyFail;
+                if (!sameUnwrappedType(ptr_ty.childType(ip), ty_op.ty, ip)) return error.VerifyFail;
+            },
+
+            .store, .store_safe => {
+                try checkRefDominates(&s, air, data.bin_op.lhs, false);
+                try checkRefDominates(&s, air, data.bin_op.rhs, false);
+                const ptr_ty = air.typeOf(data.bin_op.lhs, ip);
+                if (typeTag(ptr_ty, ip) != .pointer) return error.VerifyFail;
+                const val_ty = air.typeOf(data.bin_op.rhs, ip);
+                if (!isUndefRef(data.bin_op.rhs, ip) and !sameUnwrappedType(ptr_ty.childType(ip), val_ty, ip)) {
+                    return error.VerifyFail;
+                }
+            },
+
+            .store_to_inferred_ptr,
+            .array_elem_val,
+            .slice_elem_val,
+            .ptr_elem_val,
+            .shl,
+            .shl_exact,
+            .shl_sat,
+            .shr,
+            .shr_exact,
+            .atomic_store_unordered,
+            .atomic_store_monotonic,
+            .atomic_store_release,
+            .atomic_store_seq_cst,
+            .set_union_tag,
+            .memset,
+            .memset_safe,
+            .memcpy,
+            .memmove,
+            .legalize_vec_elem_val,
+            => {
+                try checkRefDominates(&s, air, data.bin_op.lhs, false);
+                try checkRefDominates(&s, air, data.bin_op.rhs, false);
+            },
+
+            .add,
+            .add_safe,
+            .add_optimized,
+            .add_wrap,
+            .add_sat,
+            .sub,
+            .sub_safe,
+            .sub_optimized,
+            .sub_wrap,
+            .sub_sat,
+            .mul,
+            .mul_safe,
+            .mul_optimized,
+            .mul_wrap,
+            .mul_sat,
+            .div_float,
+            .div_float_optimized,
+            .div_trunc,
+            .div_trunc_optimized,
+            .div_floor,
+            .div_floor_optimized,
+            .div_ceil,
+            .div_ceil_optimized,
+            .div_exact,
+            .div_exact_optimized,
+            .rem,
+            .rem_optimized,
+            .mod,
+            .mod_optimized,
+            .bit_and,
+            .bit_or,
+            .xor,
+            .min,
+            .max,
+            .cmp_lt,
+            .cmp_lt_optimized,
+            .cmp_lte,
+            .cmp_lte_optimized,
+            .cmp_eq,
+            .cmp_eq_optimized,
+            .cmp_gte,
+            .cmp_gte_optimized,
+            .cmp_gt,
+            .cmp_gt_optimized,
+            .cmp_neq,
+            .cmp_neq_optimized,
+            => {
+                try checkRefDominates(&s, air, data.bin_op.lhs, false);
+                try checkRefDominates(&s, air, data.bin_op.rhs, false);
+                const lhs_ty = air.typeOf(data.bin_op.lhs, ip);
+                const rhs_ty = air.typeOf(data.bin_op.rhs, ip);
+                if (!sameUnwrappedType(lhs_ty, rhs_ty, ip) and
+                    typeTag(lhs_ty, ip) != .comptime_int and
+                    typeTag(rhs_ty, ip) != .comptime_int)
+                {
+                    return error.VerifyFail;
+                }
+            },
+
+            .not,
+            .fpext,
+            .fptrunc,
+            .int_cast,
+            .int_cast_safe,
+            .trunc,
+            .optional_payload,
+            .optional_payload_ptr,
+            .optional_payload_ptr_set,
+            .errunion_payload_ptr_set,
+            .wrap_optional,
+            .unwrap_errunion_payload,
+            .unwrap_errunion_err,
+            .unwrap_errunion_payload_ptr,
+            .unwrap_errunion_err_ptr,
+            .wrap_errunion_payload,
+            .wrap_errunion_err,
+            .slice_ptr,
+            .slice_len,
+            .ptr_slice_len_ptr,
+            .ptr_slice_ptr_ptr,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .array_to_slice,
+            .array_to_vector,
+            .int_from_float,
+            .int_from_float_optimized,
+            .int_from_float_safe,
+            .int_from_float_optimized_safe,
+            .float_from_int,
+            .get_union_tag,
+            .clz,
+            .ctz,
+            .popcount,
+            .byte_swap,
+            .bit_reverse,
+            .splat,
+            .error_set_has_value,
+            .addrspace_cast,
+            .c_va_arg,
+            .c_va_copy,
+            .abs,
+            .gig_move,
+            .gig_freeze,
+            .gig_join,
+            => {
+                try checkRefDominates(&s, air, data.ty_op.operand, false);
+            },
+
+            .is_null,
+            .is_non_null,
+            .is_null_ptr,
+            .is_non_null_ptr,
+            .is_err,
+            .is_non_err,
+            .is_err_ptr,
+            .is_non_err_ptr,
+            .int_from_bool,
+            .tag_name,
+            .error_name,
+            .sqrt,
+            .sin,
+            .cos,
+            .tan,
+            .exp,
+            .exp2,
+            .log,
+            .log2,
+            .log10,
+            .floor,
+            .ceil,
+            .round,
+            .trunc_float,
+            .neg,
+            .neg_optimized,
+            .cmp_lt_errors_len,
+            .cmp_lte_errors_len,
+            .set_err_return_trace,
+            .c_va_end,
+            .gig_var_init,
+            => {
+                try checkRefDominates(&s, air, data.un_op, false);
+            },
+
+            .add_with_overflow,
+            .sub_with_overflow,
+            .mul_with_overflow,
+            .shl_with_overflow,
+            .ptr_add,
+            .ptr_sub,
+            .slice_elem_ptr,
+            .slice,
+            => {
+                const extra = air.extraData(Air.Bin, data.ty_pl.payload).data;
+                try checkRefDominates(&s, air, extra.lhs, false);
+                try checkRefDominates(&s, air, extra.rhs, false);
+            },
+
+            .dbg_var_ptr,
+            .dbg_var_val,
+            .dbg_arg_inline,
+            .wasm_memory_grow,
+            => {
+                try checkRefDominates(&s, air, data.pl_op.operand, false);
+            },
+
+            .gig_region_end,
+            .gig_scope_begin,
+            .gig_scope_end,
+            => {
+                try checkRefDominates(&s, air, data.pl_op.operand, true);
+            },
+
+            .gig_drop => {
+                const extra = air.extraData(Air.GigDrop, data.pl_op.payload).data;
+                try checkRefDominates(&s, air, data.pl_op.operand, false);
+                try checkRefDominates(&s, air, extra.deinit_fn, true);
+            },
+
+            .gig_spawn => {
+                const extra = air.extraData(Air.GigSpawn, data.ty_pl.payload);
+                const args = air.refSlice(extra.end, extra.data.args_len);
+                try checkRefDominates(&s, air, extra.data.callee, false);
+                try checkRefDominates(&s, air, extra.data.handle, true);
+                for (args) |arg| {
+                    try checkRefDominates(&s, air, arg, false);
+                }
+            },
+
+            .prefetch => {
+                try checkRefDominates(&s, air, data.prefetch.ptr, false);
+            },
+
+            .reduce, .reduce_optimized => {
+                try checkRefDominates(&s, air, data.reduce.operand, false);
+                if (!isVector(air.typeOf(data.reduce.operand, ip), ip)) return error.VerifyFail;
+            },
+
+            .union_init => {
+                const extra = air.extraData(Air.UnionInit, data.ty_pl.payload).data;
+                try checkRefDominates(&s, air, extra.init, false);
+            },
+
+            .struct_field_ptr, .struct_field_val, .agg_field_val => {
+                const extra = air.extraData(Air.StructField, data.ty_pl.payload).data;
+                try checkRefDominates(&s, air, extra.struct_operand, false);
+            },
+
+            .field_parent_ptr => {
+                const extra = air.extraData(Air.FieldParentPtr, data.ty_pl.payload).data;
+                try checkRefDominates(&s, air, extra.field_ptr, false);
+            },
+
+            .atomic_load => {
+                try checkRefDominates(&s, air, data.atomic_load.ptr, false);
+            },
+
+            .atomic_rmw => {
+                const extra = air.extraData(Air.AtomicRmw, data.pl_op.payload).data;
+                try checkRefDominates(&s, air, data.pl_op.operand, false);
+                try checkRefDominates(&s, air, extra.operand, false);
+            },
+
+            .cmpxchg_strong, .cmpxchg_weak => {
+                const extra = air.extraData(Air.Cmpxchg, data.ty_pl.payload).data;
+                try checkRefDominates(&s, air, extra.ptr, false);
+                try checkRefDominates(&s, air, extra.expected_value, false);
+                try checkRefDominates(&s, air, extra.new_value, false);
+            },
+
+            .mul_add => {
+                const extra = air.extraData(Air.MulAdd, data.pl_op.payload).data;
+                try checkRefDominates(&s, air, extra.mulend1, false);
+                try checkRefDominates(&s, air, extra.mulend2, false);
+                try checkRefDominates(&s, air, extra.addend, false);
+            },
+
+            .select => {
+                const extra = air.extraData(Air.Bin, data.pl_op.payload).data;
+                try checkRefDominates(&s, air, data.pl_op.operand, false);
+                try checkRefDominates(&s, air, extra.lhs, false);
+                try checkRefDominates(&s, air, extra.rhs, false);
+                if (!sameUnwrappedType(air.typeOf(extra.lhs, ip), air.typeOf(extra.rhs, ip), ip)) {
+                    return error.VerifyFail;
+                }
+            },
+
+            .legalize_vec_store_elem => {
+                const extra = air.extraData(Air.Bin, data.pl_op.payload).data;
+                try checkRefDominates(&s, air, data.pl_op.operand, false);
+                try checkRefDominates(&s, air, extra.lhs, false);
+                try checkRefDominates(&s, air, extra.rhs, false);
+            },
+
+            .cmp_vector, .cmp_vector_optimized => {
+                const extra = air.extraData(Air.VectorCmp, data.ty_pl.payload).data;
+                try checkRefDominates(&s, air, extra.lhs, false);
+                try checkRefDominates(&s, air, extra.rhs, false);
+                if (!sameUnwrappedType(air.typeOf(extra.lhs, ip), air.typeOf(extra.rhs, ip), ip)) {
+                    return error.VerifyFail;
+                }
+            },
+
+            .shuffle_one => {
+                const vec_len: usize = ip.indexToKey(ip.unwrapGigQual(data.ty_pl.ty.toIntern())).vector_type.len;
+                const op: Air.Inst.Ref = @fromBackingInt(air.extraWords()[data.ty_pl.payload + vec_len]);
+                try checkRefDominates(&s, air, op, false);
+            },
+
+            .shuffle_two => {
+                const vec_len: usize = ip.indexToKey(ip.unwrapGigQual(data.ty_pl.ty.toIntern())).vector_type.len;
+                const w = air.extraWords();
+                const op_a: Air.Inst.Ref = @fromBackingInt(w[data.ty_pl.payload + vec_len]);
+                const op_b: Air.Inst.Ref = @fromBackingInt(w[data.ty_pl.payload + vec_len + 1]);
+                try checkRefDominates(&s, air, op_a, false);
+                try checkRefDominates(&s, air, op_b, false);
+            },
+
+            .aggregate_init => {
+                const extra = air.extraData(Air.AggregateInit, data.ty_pl.payload);
+                const elems = air.refSlice(extra.end, extra.data.elems_len);
+                for (elems) |elem| {
+                    try checkRefDominates(&s, air, elem, false);
+                }
+            },
+
+            .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+                const c = air.unwrapCall(inst);
+                try checkRefDominates(&s, air, c.callee, false);
+                for (c.args) |arg| {
+                    try checkRefDominates(&s, air, arg, false);
+                }
+            },
+
+            .assembly => {
+                const extra = air.extraData(Air.Asm, data.ty_pl.payload);
+                const outputs = air.refSlice(extra.end, extra.data.flags.outputs_len);
+                const inputs = air.refSlice(extra.end + outputs.len, extra.data.inputs_len);
+                for (outputs) |out| {
+                    try checkRefDominates(&s, air, out, true);
+                }
+                for (inputs) |in| {
+                    try checkRefDominates(&s, air, in, false);
+                }
+            },
+        }
+
+        if (air.typeOfIndex(inst, ip).isNoReturn(ip)) {
+            if (body_index == body_insts.len - 1) {
+                return rollbackVisible(move s, mark);
+            }
+            switch (tag) {
+                .call,
+                .call_always_tail,
+                .call_never_tail,
+                .call_never_inline,
+                => {
+                    s = try markVisible(move s, inst);
+                    continue;
+                },
+                else => return error.VerifyFail,
+            }
+        }
+
+        s = try markVisible(move s, inst);
+    }
+
+    return error.VerifyFail;
+}
+
+// ---- Unit tests -------------------------------------------------------------------------------------
+
+fn idxOf(i: u32) Air.Inst.Index {
+    return @fromBackingInt(i);
+}
+
+fn makeAir(
+    gpa: Allocator,
+    tags_in: []Air.Inst.Tag,
+    datas_in: []Air.Inst.Data,
+    extra_in: []u32,
+) Allocator.Error!unique Air {
+    const tags = try gpa.dupe(Air.Inst.Tag, tags_in);
+    const datas = gpa.dupe(Air.Inst.Data, datas_in) catch |err| {
+        gpa.free(Air.Inst.Tag, move tags);
+        return err;
+    };
+    const ex = gpa.dupe(u32, extra_in) catch |err| {
+        gpa.free(Air.Inst.Tag, move tags);
+        gpa.free(Air.Inst.Data, move datas);
+        return err;
+    };
+    return .{
+        .alloc = gpa,
+        .inst_tags = move tags,
+        .inst_datas = move datas,
+        .extra = move ex,
+    };
+}
+
+fn testX86LinuxTarget() std.Target {
+    return .{
+        .cpu = .{ .arch = .x86_64, .model_name = "x86_64" },
+        .os = builtin.target.os,
+        .abi = .gnu,
+        .ofmt = .elf,
+    };
+}
+
+test "Air.Verify: accepts valid SSA dominance, loops, blocks, cond_br, and casts" {
+    const gpa = std.testing.allocator;
+    const ip = try InternPool.init(gpa);
+    const tgt = testX86LinuxTarget();
+
+    // %0 = arg(bool, 0)
+    // %1 = arg(u32, 1)
+    // %2 = block(u32, {
+    //   %3 = loop(noreturn, {
+    //     %4 = cond_br(%0, {
+    //       %5 = bit_cast(i32, %1)
+    //       %6 = bit_cast(u32, %5)
+    //       %7 = br(%2, %6)
+    //     }, {
+    //       %8 = repeat(%3)
+    //     })
+    //   })
+    // })
+    // %9 = ret(%2)
+    const tags = [_]Air.Inst.Tag{
+        .arg,      .arg,      .block, .loop,   .cond_br,
+        .bit_cast, .bit_cast, .br,    .repeat, .ret,
+    };
+    const datas = [_]Air.Inst.Data{
+        .{ .arg = .{ .ty = Type.bool, .gir_param_index = 0 } },
+        .{ .arg = .{ .ty = Type.u32, .gir_param_index = 1 } },
+        .{ .ty_pl = .{ .ty = Type.u32, .payload = 6 } },
+        .{ .ty_pl = .{ .ty = Type.noreturn, .payload = 8 } },
+        .{ .pl_op = .{ .operand = idxOf(0).toRef(), .payload = 10 } },
+        .{ .ty_op = .{ .ty = Type.i32, .operand = idxOf(1).toRef() } },
+        .{ .ty_op = .{ .ty = Type.u32, .operand = idxOf(5).toRef() } },
+        .{ .br = .{ .block_inst = idxOf(2), .operand = idxOf(6).toRef() } },
+        .{ .repeat = .{ .loop_inst = idxOf(3) } },
+        .{ .un_op = idxOf(2).toRef() },
+    };
+    const extra = [_]u32{
+        1,
+        4,
+        0,
+        1,
+        2,
+        9,
+        1,
+        3,
+        1,
+        4,
+        3,
+        1,
+        0,
+        5,
+        6,
+        7,
+        8,
+    };
+
+    const air = try makeAir(gpa, &tags, &datas, &extra);
+    defer air.deinit();
+
+    try verify(gpa, &air, &ip, &tgt);
+}
+
+test "Air.Verify: rejects SSA dominance violations (forward ref and cross-branch ref)" {
+    const gpa = std.testing.allocator;
+    const ip = try InternPool.init(gpa);
+    const tgt = testX86LinuxTarget();
+
+    // 1. Forward reference: %1 uses %2 before %2 is defined in the block!
+    {
+        const tags = [_]Air.Inst.Tag{ .arg, .add, .add, .ret };
+        const datas = [_]Air.Inst.Data{
+            .{ .arg = .{ .ty = Type.u32, .gir_param_index = 0 } },
+            .{ .bin_op = .{ .lhs = idxOf(2).toRef(), .rhs = idxOf(0).toRef() } },
+            .{ .bin_op = .{ .lhs = idxOf(0).toRef(), .rhs = idxOf(0).toRef() } },
+            .{ .un_op = idxOf(1).toRef() },
+        };
+        const extra = [_]u32{ 1, 4, 0, 1, 2, 3 };
+        const air = try makeAir(gpa, &tags, &datas, &extra);
+        defer air.deinit();
+        try std.testing.expectError(error.VerifyFail, verify(gpa, &air, &ip, &tgt));
+    }
+
+    // 2. Cross-branch non-dominating reference: %3 defined in `then` arm is referenced in `else` arm!
+    {
+        const tags = [_]Air.Inst.Tag{ .arg, .arg, .cond_br, .add, .ret, .ret };
+        const datas = [_]Air.Inst.Data{
+            .{ .arg = .{ .ty = Type.bool, .gir_param_index = 0 } },
+            .{ .arg = .{ .ty = Type.u32, .gir_param_index = 1 } },
+            .{ .pl_op = .{ .operand = idxOf(0).toRef(), .payload = 5 } },
+            .{ .bin_op = .{ .lhs = idxOf(1).toRef(), .rhs = idxOf(1).toRef() } },
+            .{ .un_op = idxOf(3).toRef() },
+            .{ .un_op = idxOf(3).toRef() }, // %3 does NOT dominate `else`!
+        };
+        const extra = [_]u32{
+            1,
+            3,
+            0,
+            1,
+            2,
+            2,
+            1,
+            0,
+            3,
+            4,
+            5,
+        };
+        const air = try makeAir(gpa, &tags, &datas, &extra);
+        defer air.deinit();
+        try std.testing.expectError(error.VerifyFail, verify(gpa, &air, &ip, &tgt));
+    }
+}
+
+test "Air.Verify: rejects missing noreturn terminator, invalid br target, and type mismatch" {
+    const gpa = std.testing.allocator;
+    const ip = try InternPool.init(gpa);
+    const tgt = testX86LinuxTarget();
+
+    // 1. Body does not end in noreturn:
+    {
+        const tags = [_]Air.Inst.Tag{ .arg, .add };
+        const datas = [_]Air.Inst.Data{
+            .{ .arg = .{ .ty = Type.u32, .gir_param_index = 0 } },
+            .{ .bin_op = .{ .lhs = idxOf(0).toRef(), .rhs = idxOf(0).toRef() } },
+        };
+        const extra = [_]u32{ 1, 2, 0, 1 };
+        const air = try makeAir(gpa, &tags, &datas, &extra);
+        defer air.deinit();
+        try std.testing.expectError(error.VerifyFail, verify(gpa, &air, &ip, &tgt));
+    }
+
+    // 2. `br` targeting a sibling (already-exited) block:
+    {
+        const tags = [_]Air.Inst.Tag{ .arg, .block, .br, .br };
+        const datas = [_]Air.Inst.Data{
+            .{ .arg = .{ .ty = Type.u32, .gir_param_index = 0 } },
+            .{ .ty_pl = .{ .ty = Type.u32, .payload = 5 } },
+            .{ .br = .{ .block_inst = idxOf(1), .operand = idxOf(0).toRef() } },
+            .{ .br = .{ .block_inst = idxOf(1), .operand = idxOf(0).toRef() } }, // outside %1!
+        };
+        const extra = [_]u32{
+            1,
+            3,
+            0,
+            1,
+            3,
+            1,
+            2,
+        };
+        const air = try makeAir(gpa, &tags, &datas, &extra);
+        defer air.deinit();
+        try std.testing.expectError(error.VerifyFail, verify(gpa, &air, &ip, &tgt));
+    }
+
+    // 3. Mismatched `bit_cast` bit widths (u32 -> u64):
+    {
+        const tags = [_]Air.Inst.Tag{ .arg, .bit_cast, .ret };
+        const datas = [_]Air.Inst.Data{
+            .{ .arg = .{ .ty = Type.u32, .gir_param_index = 0 } },
+            .{ .ty_op = .{ .ty = Type.u64, .operand = idxOf(0).toRef() } },
+            .{ .un_op = idxOf(1).toRef() },
+        };
+        const extra = [_]u32{ 1, 3, 0, 1, 2 };
+        const air = try makeAir(gpa, &tags, &datas, &extra);
+        defer air.deinit();
+        try std.testing.expectError(error.VerifyFail, verify(gpa, &air, &ip, &tgt));
+    }
+
+    // 4. Dead instruction after `noreturn` (`ret` followed by `add`):
+    {
+        const tags = [_]Air.Inst.Tag{ .arg, .ret, .add };
+        const datas = [_]Air.Inst.Data{
+            .{ .arg = .{ .ty = Type.u32, .gir_param_index = 0 } },
+            .{ .un_op = idxOf(0).toRef() },
+            .{ .bin_op = .{ .lhs = idxOf(0).toRef(), .rhs = idxOf(0).toRef() } },
+        };
+        const extra = [_]u32{ 1, 3, 0, 1, 2 };
+        const air = try makeAir(gpa, &tags, &datas, &extra);
+        defer air.deinit();
+        try std.testing.expectError(error.VerifyFail, verify(gpa, &air, &ip, &tgt));
+    }
+
+    // 5. `repeat` targeting a `block` instead of an enclosing `loop`:
+    {
+        const tags = [_]Air.Inst.Tag{ .block, .repeat };
+        const datas = [_]Air.Inst.Data{
+            .{ .ty_pl = .{ .ty = Type.noreturn, .payload = 3 } },
+            .{ .repeat = .{ .loop_inst = idxOf(0) } },
+        };
+        const extra = [_]u32{ 1, 1, 0, 1, 1 };
+        const air = try makeAir(gpa, &tags, &datas, &extra);
+        defer air.deinit();
+        try std.testing.expectError(error.VerifyFail, verify(gpa, &air, &ip, &tgt));
+    }
+}

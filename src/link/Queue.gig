@@ -1,0 +1,537 @@
+//! Pure-Gig index-based two-phase linker task queue (`src/link/Queue.gig`).
+//!
+//! Port of `src/link/Queue.zig` adapted to pure Gig without unstructured
+//! detached `Future`s or raw `*Compilation` pointers. Preserves the exact
+//! two-stage linker pipeline (`PrelinkTask` queue -> prelink barrier ->
+//! `ZcuTask` queue), idle-task scheduling transitions, early ZCU close
+//! fallback, and cooperative cancellation using dense u32 index handles.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+
+pub const Queue = @This();
+
+/// Default capacity hint matching `src/link/Queue.zig`.
+pub const buffer_size: usize = 512;
+
+/// Maximum batch size drained per worker step matching `runLinkTasks`.
+pub const batch_size: usize = 128;
+
+pub const PathIndex = u32;
+pub const NavIndex = u32;
+pub const CodegenTaskIndex = u32;
+pub const TypeIndex = u32;
+pub const TrackedInstIndex = u32;
+
+pub const ArchiveLoad = struct {
+    path: PathIndex,
+    must_link: bool,
+};
+
+pub const PrelinkTask = union(enum) {
+    load_explicitly_provided,
+    load_host_libc,
+    load_object: PathIndex,
+    load_archive: ArchiveLoad,
+    load_dso: PathIndex,
+    load_tbd: PathIndex,
+    load_darwin_sdk_settings: PathIndex,
+};
+
+pub const ContainerTypeUpdate = struct {
+    ty: TypeIndex,
+    success: bool,
+};
+
+pub const LineNumberUpdate = struct {
+    inst: TrackedInstIndex,
+    line: u32,
+};
+
+pub const ZcuTask = union(enum) {
+    files_ready,
+    link_nav: NavIndex,
+    link_func: CodegenTaskIndex,
+    debug_update_container_type: ContainerTypeUpdate,
+    debug_update_line_number: LineNumberUpdate,
+    lost_tracking: TrackedInstIndex,
+};
+
+pub const EnqueueError = Allocator.Error || error{
+    Canceled,
+    Closed,
+};
+
+/// Generic pure-Gig index-cursor FIFO queue backed by a contiguous `ArrayList(T)`.
+pub fn IndexedQueue(comptime T: type) type {
+    return struct {
+        storage: unique std.ArrayList(T),
+        head: usize,
+        closed: bool,
+
+        const Self = @This();
+
+        pub fn init(gpa: Allocator) unique Self {
+            return .{
+                .storage = std.ArrayList(T).init(gpa),
+                .head = 0,
+                .closed = false,
+            };
+        }
+
+        pub fn initCapacity(gpa: Allocator, cap: usize) Allocator.Error!unique Self {
+            return .{
+                .storage = try std.ArrayList(T).initCapacity(gpa, cap),
+                .head = 0,
+                .closed = false,
+            };
+        }
+
+        pub fn pendingLen(self: &Self) usize {
+            return self.storage.len - self.head;
+        }
+
+        pub fn totalEnqueued(self: &Self) usize {
+            return self.storage.len;
+        }
+
+        pub fn isClosed(self: &Self) bool {
+            return self.closed;
+        }
+
+        pub fn isDrained(self: &Self) bool {
+            return self.closed and self.head >= self.storage.len;
+        }
+
+        pub fn pendingSlice(self: &Self) []T {
+            const all = self.storage.items();
+            return all[self.head..];
+        }
+
+        pub fn peek(self: &Self) ?T {
+            if (self.head >= self.storage.len) return null;
+            return self.storage.get(self.head);
+        }
+
+        pub fn enqueue(self: unique Self, item: T) EnqueueError!unique Self {
+            if (self.closed) return error.Closed;
+            var storage = move self.storage;
+            const head = self.head;
+            storage = try storage.append(item);
+            return maybeCompact(.{
+                .storage = move storage,
+                .head = head,
+                .closed = false,
+            });
+        }
+
+        pub fn enqueueSlice(self: unique Self, items: []T) region(self) EnqueueError!unique Self {
+            if (self.closed) return error.Closed;
+            if (items.len == 0) return move self;
+            var storage = move self.storage;
+            const head = self.head;
+            storage = try storage.appendSlice(items);
+            return maybeCompact(.{
+                .storage = move storage,
+                .head = head,
+                .closed = false,
+            });
+        }
+
+        pub fn dequeue(self: unique Self) (unique Self, ?T) {
+            if (self.head >= self.storage.len) {
+                return .{ move self, null };
+            }
+            const item = self.storage.get(self.head);
+            const next_head = self.head + 1;
+            const closed = self.closed;
+            const storage = move self.storage;
+            const updated = maybeCompact(.{
+                .storage = move storage,
+                .head = next_head,
+                .closed = closed,
+            });
+            return .{ move updated, item };
+        }
+
+        pub fn close(self: unique Self) unique Self {
+            const storage = move self.storage;
+            const head = self.head;
+            return .{
+                .storage = move storage,
+                .head = head,
+                .closed = true,
+            };
+        }
+
+        fn maybeCompact(self: unique Self) unique Self {
+            if (self.head == 0) return move self;
+            if (self.head == self.storage.len) {
+                var storage = move self.storage;
+                const closed = self.closed;
+                storage = storage.clearRetainingCapacity();
+                return .{
+                    .storage = move storage,
+                    .head = 0,
+                    .closed = closed,
+                };
+            }
+            if (self.head >= buffer_size and self.head * 2 >= self.storage.len) {
+                var storage = move self.storage;
+                const head = self.head;
+                const closed = self.closed;
+                const rem = storage.len - head;
+                var i: usize = 0;
+                while (i < rem) : (i += 1) {
+                    const v = storage.get(head + i);
+                    storage = storage.set(i, v);
+                }
+                storage = storage.shrinkRetainingCapacity(rem);
+                return .{
+                    .storage = move storage,
+                    .head = 0,
+                    .closed = closed,
+                };
+            }
+            return move self;
+        }
+    };
+}
+
+/// Next action recommended for the linker driver loop (matching `Queue.runLinkTasks`).
+pub const StepAction = enum {
+    canceled,
+    pop_prelink,
+    idle_prelink,
+    run_prelink_barrier,
+    pop_zcu,
+    idle_zcu,
+    finished,
+};
+
+prelink_queue: unique IndexedQueue(PrelinkTask),
+zcu_queue: unique IndexedQueue(ZcuTask),
+prelink_barrier_done: bool,
+have_idle_tasks: bool,
+canceled: bool,
+
+pub fn init(gpa: Allocator) unique Queue {
+    return .{
+        .prelink_queue = IndexedQueue(PrelinkTask).init(gpa),
+        .zcu_queue = IndexedQueue(ZcuTask).init(gpa),
+        .prelink_barrier_done = false,
+        .have_idle_tasks = true,
+        .canceled = false,
+    };
+}
+
+pub fn initCapacity(gpa: Allocator) Allocator.Error!unique Queue {
+    return .{
+        .prelink_queue = try IndexedQueue(PrelinkTask).initCapacity(gpa, buffer_size),
+        .zcu_queue = try IndexedQueue(ZcuTask).initCapacity(gpa, buffer_size),
+        .prelink_barrier_done = false,
+        .have_idle_tasks = true,
+        .canceled = false,
+    };
+}
+
+pub fn pendingPrelinkCount(q: &Queue) usize {
+    return q.prelink_queue.pendingLen();
+}
+
+pub fn pendingZcuCount(q: &Queue) usize {
+    return q.zcu_queue.pendingLen();
+}
+
+pub fn isPrelinkClosed(q: &Queue) bool {
+    return q.prelink_queue.isClosed();
+}
+
+pub fn isZcuClosed(q: &Queue) bool {
+    return q.zcu_queue.isClosed();
+}
+
+pub fn isPrelinkComplete(q: &Queue) bool {
+    return q.prelink_barrier_done;
+}
+
+pub fn isCanceled(q: &Queue) bool {
+    return q.canceled;
+}
+
+pub fn isFinished(q: &Queue) bool {
+    return q.canceled or (q.prelink_barrier_done and q.zcu_queue.isDrained());
+}
+
+pub fn nextAction(q: &Queue) StepAction {
+    if (q.canceled) return .canceled;
+
+    if (!q.prelink_queue.isDrained()) {
+        if (q.prelink_queue.pendingLen() > 0) return .pop_prelink;
+        return .idle_prelink;
+    }
+
+    if (!q.prelink_barrier_done) {
+        return .run_prelink_barrier;
+    }
+
+    if (!q.zcu_queue.isDrained()) {
+        if (q.zcu_queue.pendingLen() > 0) return .pop_zcu;
+        return .idle_zcu;
+    }
+
+    return .finished;
+}
+
+/// Enqueues all prelink tasks in `tasks`. Asserts `tasks.len > 0` (matching `Queue.zig`).
+pub fn enqueuePrelink(q: unique Queue, tasks: []PrelinkTask) region(q) EnqueueError!unique Queue {
+    assert(tasks.len > 0);
+    if (q.canceled) return error.Canceled;
+    var pre = move q.prelink_queue;
+    const zcu = move q.zcu_queue;
+    const barrier_done = q.prelink_barrier_done;
+    pre = try pre.enqueueSlice(tasks);
+    return .{
+        .prelink_queue = move pre,
+        .zcu_queue = move zcu,
+        .prelink_barrier_done = barrier_done,
+        .have_idle_tasks = true,
+        .canceled = false,
+    };
+}
+
+pub fn enqueuePrelinkOne(q: unique Queue, task: PrelinkTask) EnqueueError!unique Queue {
+    const one = [1]PrelinkTask{task};
+    return q.enqueuePrelink(&one);
+}
+
+pub fn dequeuePrelink(q: unique Queue) (unique Queue, ?PrelinkTask) {
+    if (q.canceled) return .{ move q, null };
+    var pre = move q.prelink_queue;
+    const zcu = move q.zcu_queue;
+    const barrier_done = q.prelink_barrier_done;
+    const idle = q.have_idle_tasks;
+    pre, const item = pre.dequeue();
+    return .{
+        .{
+            .prelink_queue = move pre,
+            .zcu_queue = move zcu,
+            .prelink_barrier_done = barrier_done,
+            .have_idle_tasks = if (item != null) true else idle,
+            .canceled = false,
+        },
+        item,
+    };
+}
+
+pub fn finishPrelinkQueue(q: unique Queue) unique Queue {
+    var pre = move q.prelink_queue;
+    const zcu = move q.zcu_queue;
+    const barrier_done = q.prelink_barrier_done;
+    const idle = q.have_idle_tasks;
+    const canceled = q.canceled;
+    pre = pre.close();
+    return .{
+        .prelink_queue = move pre,
+        .zcu_queue = move zcu,
+        .prelink_barrier_done = barrier_done,
+        .have_idle_tasks = idle,
+        .canceled = canceled,
+    };
+}
+
+/// Marks the post-prelink barrier complete once all prelink tasks have been drained.
+pub fn completePrelinkBarrier(q: unique Queue) unique Queue {
+    assert(q.prelink_queue.isDrained());
+    const pre = move q.prelink_queue;
+    const zcu = move q.zcu_queue;
+    const idle = q.have_idle_tasks;
+    const canceled = q.canceled;
+    return .{
+        .prelink_queue = move pre,
+        .zcu_queue = move zcu,
+        .prelink_barrier_done = true,
+        .have_idle_tasks = idle,
+        .canceled = canceled,
+    };
+}
+
+pub fn enqueueZcu(q: unique Queue, task: ZcuTask) EnqueueError!unique Queue {
+    if (q.canceled) return error.Canceled;
+    const pre = move q.prelink_queue;
+    var zcu = move q.zcu_queue;
+    const barrier_done = q.prelink_barrier_done;
+    zcu = try zcu.enqueue(task);
+    return .{
+        .prelink_queue = move pre,
+        .zcu_queue = move zcu,
+        .prelink_barrier_done = barrier_done,
+        .have_idle_tasks = true,
+        .canceled = false,
+    };
+}
+
+/// Dequeues the next `ZcuTask` only after all prelink tasks and the prelink barrier have completed.
+pub fn dequeueZcu(q: unique Queue) (unique Queue, ?ZcuTask) {
+    if (q.canceled or !q.prelink_barrier_done) {
+        return .{ move q, null };
+    }
+    const pre = move q.prelink_queue;
+    var zcu = move q.zcu_queue;
+    const idle = q.have_idle_tasks;
+    zcu, const item = zcu.dequeue();
+    return .{
+        .{
+            .prelink_queue = move pre,
+            .zcu_queue = move zcu,
+            .prelink_barrier_done = true,
+            .have_idle_tasks = if (item != null) true else idle,
+            .canceled = false,
+        },
+        item,
+    };
+}
+
+pub fn finishZcuQueue(q: unique Queue) unique Queue {
+    const pre = move q.prelink_queue;
+    var zcu = move q.zcu_queue;
+    const barrier_done = q.prelink_barrier_done;
+    const idle = q.have_idle_tasks;
+    const canceled = q.canceled;
+    zcu = zcu.close();
+    return .{
+        .prelink_queue = move pre,
+        .zcu_queue = move zcu,
+        .prelink_barrier_done = barrier_done,
+        .have_idle_tasks = idle,
+        .canceled = canceled,
+    };
+}
+
+pub fn setIdleTasksRemaining(q: unique Queue, more_idle: bool) unique Queue {
+    const pre = move q.prelink_queue;
+    const zcu = move q.zcu_queue;
+    const barrier_done = q.prelink_barrier_done;
+    const canceled = q.canceled;
+    return .{
+        .prelink_queue = move pre,
+        .zcu_queue = move zcu,
+        .prelink_barrier_done = barrier_done,
+        .have_idle_tasks = more_idle,
+        .canceled = canceled,
+    };
+}
+
+pub fn cancel(q: unique Queue) unique Queue {
+    var pre = move q.prelink_queue;
+    var zcu = move q.zcu_queue;
+    const barrier_done = q.prelink_barrier_done;
+    pre = pre.close();
+    zcu = zcu.close();
+    return .{
+        .prelink_queue = move pre,
+        .zcu_queue = move zcu,
+        .prelink_barrier_done = barrier_done,
+        .have_idle_tasks = false,
+        .canceled = true,
+    };
+}
+
+test "Queue enforces prelink-before-ZCU ordering, barrier, and full lifecycle" {
+    const gpa = std.testing.allocator;
+    var q = try Queue.initCapacity(gpa);
+
+    try std.testing.expectEqual(StepAction.idle_prelink, q.nextAction());
+
+    const pre_tasks = [_]PrelinkTask{
+        .load_explicitly_provided,
+        .{ .load_object = 10 },
+        .{ .load_archive = .{ .path = 11, .must_link = true } },
+    };
+    q = try q.enqueuePrelink(&pre_tasks);
+    q = try q.enqueueZcu(.files_ready);
+    q = try q.enqueueZcu(.{ .link_func = 42 });
+
+    try std.testing.expectEqual(@as(usize, 3), q.pendingPrelinkCount());
+    try std.testing.expectEqual(@as(usize, 2), q.pendingZcuCount());
+
+    // ZCU tasks cannot be dequeued before prelink completes.
+    q, const blocked_zcu = q.dequeueZcu();
+    try std.testing.expect(blocked_zcu == null);
+
+    // Drain prelink tasks and close prelink queue.
+    q, const p0 = q.dequeuePrelink();
+    try std.testing.expectEqual(PrelinkTask.load_explicitly_provided, p0.?);
+    q, const p1 = q.dequeuePrelink();
+    try std.testing.expectEqual(PrelinkTask{ .load_object = 10 }, p1.?);
+    q = q.finishPrelinkQueue();
+    try std.testing.expect(q.isPrelinkClosed());
+
+    q, const p2 = q.dequeuePrelink();
+    try std.testing.expectEqual(PrelinkTask{ .load_archive = .{ .path = 11, .must_link = true } }, p2.?);
+    try std.testing.expectEqual(StepAction.run_prelink_barrier, q.nextAction());
+
+    // Complete prelink barrier, then drain ZCU tasks.
+    q = q.completePrelinkBarrier();
+    try std.testing.expect(q.isPrelinkComplete());
+    try std.testing.expectEqual(StepAction.pop_zcu, q.nextAction());
+
+    q, const z0 = q.dequeueZcu();
+    try std.testing.expectEqual(ZcuTask.files_ready, z0.?);
+    q = q.finishZcuQueue();
+    q, const z1 = q.dequeueZcu();
+    try std.testing.expectEqual(ZcuTask{ .link_func = 42 }, z1.?);
+
+    try std.testing.expect(q.isFinished());
+    try std.testing.expectEqual(StepAction.finished, q.nextAction());
+}
+
+test "Queue early finishZcuQueue, cancellation, and IndexedQueue compaction" {
+    const gpa = std.testing.allocator;
+
+    // Early ZCU queue close (for backends without separate_thread) allows prelink to finish first.
+    var q = Queue.init(gpa);
+    q = q.finishZcuQueue();
+    q = try q.enqueuePrelinkOne(.load_host_libc);
+    q = q.finishPrelinkQueue();
+    q, const p = q.dequeuePrelink();
+    try std.testing.expectEqual(PrelinkTask.load_host_libc, p.?);
+    q = q.completePrelinkBarrier();
+    try std.testing.expect(q.isFinished());
+    if (q.enqueueZcu(.files_ready)) |unexpected_q| {
+        _ = move unexpected_q;
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(@as(EnqueueError, error.Closed), err);
+    }
+
+    // Cancellation prevents subsequent enqueues and dequeues.
+    var cq = Queue.init(gpa);
+    cq = try cq.enqueuePrelinkOne(.{ .load_dso = 7 });
+    cq = cq.cancel();
+    try std.testing.expect(cq.isCanceled());
+    try std.testing.expectEqual(StepAction.canceled, cq.nextAction());
+    cq, const popped_after_cancel = cq.dequeuePrelink();
+    try std.testing.expect(popped_after_cancel == null);
+    if (cq.enqueuePrelinkOne(.load_host_libc)) |unexpected_cq| {
+        _ = move unexpected_cq;
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(@as(EnqueueError, error.Canceled), err);
+    }
+
+    // IndexedQueue head compaction over > buffer_size items.
+    var iq = IndexedQueue(u32).init(gpa);
+    var i: u32 = 0;
+    while (i < 600) : (i += 1) {
+        iq = try iq.enqueue(i);
+    }
+    var j: u32 = 0;
+    while (j < 550) : (j += 1) {
+        iq, const got = iq.dequeue();
+        try std.testing.expectEqual(@as(?u32, j), got);
+    }
+    try std.testing.expectEqual(@as(usize, 50), iq.pendingLen());
+    try std.testing.expectEqual(@as(?u32, 550), iq.peek());
+}

@@ -1,0 +1,184 @@
+//! Generic deduplicated linker table section (`src/link/table_section.gig`).
+//!
+//! Pure-Gig port of `src/link/table_section.zig` using consume-and-return
+//! `unique` containers (`ArrayList` + `AutoHashMap`), free-list index reuse,
+//! and zero `undefined` slot writes.
+
+const std = @import("std");
+const log = std.log.scoped(.link);
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+
+pub fn TableSection(comptime Entry: type) type {
+    return struct {
+        entries: unique std.ArrayList(Entry),
+        free_list: unique std.ArrayList(Index),
+        lookup: unique std.AutoHashMap(Entry, Index),
+
+        const Self = @This();
+        pub const Index = u32;
+
+        pub fn init(gpa: Allocator) unique Self {
+            return .{
+                .entries = std.ArrayList(Entry).init(gpa),
+                .free_list = std.ArrayList(Index).init(gpa),
+                .lookup = std.AutoHashMap(Entry, Index).init(gpa),
+            };
+        }
+
+        pub fn allocateEntry(self: unique Self, entry: Entry) Allocator.Error!(unique Self, Index) {
+            var entries = move self.entries;
+            var free_list = move self.free_list;
+            var lookup = move self.lookup;
+
+            free_list, const reused = free_list.pop();
+            const index: Index = if (reused) |idx| blk: {
+                if (comptime std.log.logEnabled(.debug, .link)) log_reuse: {
+                    const buf, const n = std.fmt.bufPrint(64, "  (reusing entry index {d})", .{idx}) catch break :log_reuse;
+                    log.debug(buf[0..n]);
+                }
+                entries = entries.set(idx, entry);
+                break :blk idx;
+            } else blk: {
+                const new_idx: Index = @intCast(entries.len);
+                if (comptime std.log.logEnabled(.debug, .link)) log_alloc: {
+                    const buf, const n = std.fmt.bufPrint(64, "  (allocating entry at index {d})", .{new_idx}) catch break :log_alloc;
+                    log.debug(buf[0..n]);
+                }
+                entries = try entries.append(entry);
+                // Pre-reserve free_list capacity matching `entries.len` so `freeEntry` never fails with OOM.
+                free_list = try free_list.ensureTotalCapacity(entries.len);
+                break :blk new_idx;
+            };
+
+            lookup = try lookup.putNoClobber(entry, index);
+            return .{
+                .{
+                    .entries = move entries,
+                    .free_list = move free_list,
+                    .lookup = move lookup,
+                },
+                index,
+            };
+        }
+
+        pub fn freeEntry(self: unique Self, entry: Entry) unique Self {
+            const entries = move self.entries;
+            var free_list = move self.free_list;
+            var lookup = move self.lookup;
+
+            lookup, const removed_idx = lookup.remove(entry);
+            if (removed_idx) |index| {
+                free_list = free_list.appendAssumeCapacity(index);
+            }
+
+            return .{
+                .entries = move entries,
+                .free_list = move free_list,
+                .lookup = move lookup,
+            };
+        }
+
+        pub fn getIndex(self: &Self, entry: Entry) ?Index {
+            return self.lookup.get(entry);
+        }
+
+        pub fn contains(self: &Self, entry: Entry) bool {
+            return self.lookup.contains(entry);
+        }
+
+        pub fn getEntry(self: &Self, index: Index) Entry {
+            return self.entries.get(index);
+        }
+
+        pub fn count(self: &Self) usize {
+            return self.entries.len;
+        }
+
+        pub fn liveCount(self: &Self) usize {
+            return self.lookup.count();
+        }
+
+        pub fn freeCount(self: &Self) usize {
+            return self.free_list.len;
+        }
+
+        pub const Formatter = struct {
+            section: &Self,
+
+            pub fn format(f: Formatter, writer: &Writer) Writer.Error!void {
+                return f.section.format(writer);
+            }
+        };
+
+        pub fn fmt(self: &Self) Formatter {
+            return .{ .section = self };
+        }
+
+        pub fn format(self: &Self, writer: &Writer) Writer.Error!void {
+            try writer.writeAll("TableSection:\n");
+            for (self.entries.items(), 0..) |entry, i| {
+                try writer.print("  {d} => {any}\n", .{ i, entry });
+            }
+        }
+    };
+}
+
+test "TableSection allocation, lookup, free-list reuse, and formatting" {
+    const gpa = std.testing.allocator;
+    const Section = TableSection(u64);
+
+    var ts = Section.init(gpa);
+    try std.testing.expectEqual(@as(usize, 0), ts.count());
+    try std.testing.expectEqual(@as(usize, 0), ts.liveCount());
+
+    ts, const idx0 = try ts.allocateEntry(100);
+    ts, const idx1 = try ts.allocateEntry(200);
+    ts, const idx2 = try ts.allocateEntry(300);
+
+    try std.testing.expectEqual(@as(u32, 0), idx0);
+    try std.testing.expectEqual(@as(u32, 1), idx1);
+    try std.testing.expectEqual(@as(u32, 2), idx2);
+    try std.testing.expectEqual(@as(usize, 3), ts.count());
+    try std.testing.expectEqual(@as(usize, 3), ts.liveCount());
+    try std.testing.expectEqual(@as(?u32, 1), ts.getIndex(200));
+
+    // Free middle entry and confirm its slot index is reused by the next allocation.
+    ts = ts.freeEntry(200);
+    try std.testing.expect(!ts.contains(200));
+    try std.testing.expectEqual(@as(usize, 3), ts.count());
+    try std.testing.expectEqual(@as(usize, 2), ts.liveCount());
+    try std.testing.expectEqual(@as(usize, 1), ts.freeCount());
+
+    // Freeing a non-existent entry is a safe no-op.
+    ts = ts.freeEntry(999);
+    try std.testing.expectEqual(@as(usize, 1), ts.freeCount());
+
+    ts, const i_reused = try ts.allocateEntry(400);
+    try std.testing.expectEqual(@as(u32, 1), i_reused);
+    try std.testing.expectEqual(@as(u64, 400), ts.getEntry(1));
+    try std.testing.expectEqual(@as(usize, 3), ts.count());
+    try std.testing.expectEqual(@as(usize, 3), ts.liveCount());
+    try std.testing.expectEqual(@as(usize, 0), ts.freeCount());
+
+    const formatted = try std.fmt.allocPrint(gpa, "{f}", .{ts.fmt()});
+    defer gpa.free(u8, move formatted);
+    try std.testing.expectStringStartsWith(formatted.asSlice(), "TableSection:\n");
+    try std.testing.expect(std.mem.find(u8, formatted.asSlice(), "1 => 400") != null);
+}
+
+test "TableSection supports composite struct entries" {
+    const gpa = std.testing.allocator;
+    const GotEntry = struct {
+        sym_index: u32,
+        tls_kind: u8,
+    };
+    var got = TableSection(GotEntry).init(gpa);
+    got, const a = try got.allocateEntry(.{ .sym_index = 12, .tls_kind = 0 });
+    got, const b = try got.allocateEntry(.{ .sym_index = 12, .tls_kind = 1 });
+    try std.testing.expect(a != b);
+    try std.testing.expectEqual(@as(?u32, b), got.getIndex(.{ .sym_index = 12, .tls_kind = 1 }));
+    got = got.freeEntry(.{ .sym_index = 12, .tls_kind = 0 });
+    got, const c = try got.allocateEntry(.{ .sym_index = 99, .tls_kind = 0 });
+    try std.testing.expectEqual(a, c);
+}

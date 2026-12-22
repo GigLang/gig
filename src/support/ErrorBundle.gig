@@ -1,0 +1,478 @@
+//! Structured compiler diagnostic bundle (`ErrorBundle` & `ErrorBundle.Wip`).
+//!
+//! Pure-Gig port of Zig's `std.zig.ErrorBundle`: stores root errors, notes,
+//! source locations, and null-terminated strings in two flat owned arrays
+//! (`string_bytes` and `extra`), with ANSI/plain diagnostic rendering.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const Writer = std.Io.Writer;
+const source_util = @import("source.gig");
+const Color = source_util.Color;
+const StringTable = @import("StringTable.gig").StringTable;
+const sliceZAt = @import("StringTable.gig").sliceZAt;
+
+pub const ErrorBundle = struct {
+    alloc: Allocator,
+    string_bytes: unique OwnedSlice(u8),
+    /// `[0]` = length of root `MessageIndex` array immediately following at `[1..1 + len]`.
+    extra: unique OwnedSlice(u32),
+
+    pub const String = u32;
+
+    pub const MessageIndex = enum(u32) {
+        _,
+    };
+
+    pub const SourceLocationIndex = enum(u32) {
+        none = 0,
+        _,
+    };
+
+    pub const ErrorMessage = struct {
+        msg: String,
+        count: u32 = 1,
+        src_loc: SourceLocationIndex = .none,
+        notes_len: u32 = 0,
+
+        pub const word_count: usize = 4;
+    };
+
+    pub const SourceLocation = struct {
+        src_path: String,
+        line: u32,
+        column: u32,
+        span_start: u32,
+        span_main: u32,
+        span_end: u32,
+        /// `0` if omitted (e.g. note on the same line as parent error).
+        source_line: String = 0,
+        reference_trace_len: u32 = 0,
+
+        pub const word_count: usize = 8;
+    };
+
+    pub const ReferenceTrace = struct {
+        decl_name: String,
+        src_loc: SourceLocationIndex,
+
+        pub const word_count: usize = 2;
+    };
+
+    pub const RenderOptions = struct {
+        ttycolor: Color = .auto,
+        include_reference_trace: bool = true,
+        include_log_text: bool = true,
+    };
+
+    pub fn initEmpty(gpa: Allocator) Allocator.Error!unique ErrorBundle {
+        const sb = try gpa.alloc(u8, 1, 0);
+        const ex = try gpa.alloc(u32, 0, 0);
+        return .{
+            .alloc = gpa,
+            .string_bytes = move sb,
+            .extra = move ex,
+        };
+    }
+
+    pub fn deinit(eb: unique ErrorBundle) void {
+        eb.alloc.free(u8, move eb.string_bytes);
+        eb.alloc.free(u32, move eb.extra);
+    }
+
+    pub fn errorMessageCount(eb: &ErrorBundle) u32 {
+        const ex = eb.extra.asSlice();
+        if (ex.len == 0) return 0;
+        return ex[0];
+    }
+
+    pub fn getRootMessages(eb: &ErrorBundle) []u32 {
+        const ex = eb.extra.asSlice();
+        if (ex.len == 0) return &.{};
+        const n: usize = ex[0];
+        return ex[1 .. 1 + n];
+    }
+
+    pub fn nullTerminatedString(eb: &ErrorBundle, index: String) []u8 {
+        return sliceZAt(eb.string_bytes.asSlice(), index);
+    }
+
+    pub fn getErrorMessage(eb: &ErrorBundle, index: MessageIndex) ErrorMessage {
+        const ex = eb.extra.asSlice();
+        const i: usize = @backingInt(index);
+        return .{
+            .msg = ex[i],
+            .count = ex[i + 1],
+            .src_loc = @fromBackingInt(ex[i + 2]),
+            .notes_len = ex[i + 3],
+        };
+    }
+
+    pub fn getNotes(eb: &ErrorBundle, index: MessageIndex) []u32 {
+        const ex = eb.extra.asSlice();
+        const msg = eb.getErrorMessage(index);
+        const start: usize = @as(usize, @backingInt(index)) + ErrorMessage.word_count;
+        return ex[start .. start + msg.notes_len];
+    }
+
+    pub fn getSourceLocation(eb: &ErrorBundle, index: SourceLocationIndex) SourceLocation {
+        assert(index != .none);
+        const ex = eb.extra.asSlice();
+        const i: usize = @backingInt(index);
+        return .{
+            .src_path = ex[i],
+            .line = ex[i + 1],
+            .column = ex[i + 2],
+            .span_start = ex[i + 3],
+            .span_main = ex[i + 4],
+            .span_end = ex[i + 5],
+            .source_line = ex[i + 6],
+            .reference_trace_len = ex[i + 7],
+        };
+    }
+
+    pub fn renderToStderr(eb: &ErrorBundle, options: RenderOptions, color: Color) void {
+        const stderr = Writer.stderr();
+        const buf = Writer.Buffered(4096).init(stderr);
+        const w = buf.writer();
+        var opts = options;
+        opts.ttycolor = color;
+        eb.renderToWriter(opts, &w) catch return;
+        w.flush() catch {};
+    }
+
+    pub fn renderToWriter(eb: &ErrorBundle, options: RenderOptions, w: &Writer) Writer.Error!void {
+        const use_color = options.ttycolor.useEscapeCodes();
+        for (eb.getRootMessages()) |raw_idx| {
+            const msg_idx: MessageIndex = @fromBackingInt(raw_idx);
+            try eb.renderMessage(msg_idx, "error", .red, use_color, w, 0);
+        }
+    }
+
+    fn renderMessage(
+        eb: &ErrorBundle,
+        msg_idx: MessageIndex,
+        kind: []u8,
+        kind_style: source_util.AnsiStyle,
+        use_color: bool,
+        w: &Writer,
+        indent: usize,
+    ) Writer.Error!void {
+        const err_msg = eb.getErrorMessage(msg_idx);
+        try w.splatByteAll(' ', indent);
+        if (err_msg.src_loc != .none) {
+            const loc = eb.getSourceLocation(err_msg.src_loc);
+            try source_util.writeAnsi(w, use_color, .bold);
+            try w.print("{s}:{d}:{d}: ", .{
+                eb.nullTerminatedString(loc.src_path),
+                loc.line + 1,
+                loc.column + 1,
+            });
+            try source_util.writeAnsi(w, use_color, kind_style);
+            try w.print("{s}: ", .{kind});
+            try source_util.writeAnsi(w, use_color, .reset);
+            try source_util.writeAnsi(w, use_color, .bold);
+            try w.writeAll(eb.nullTerminatedString(err_msg.msg));
+            if (err_msg.count > 1) {
+                try source_util.writeAnsi(w, use_color, .dim);
+                try w.print(" ({d} times)", .{err_msg.count});
+            }
+            try source_util.writeAnsi(w, use_color, .reset);
+            try w.writeByte('\n');
+
+            if (loc.source_line != 0) {
+                const line_str = eb.nullTerminatedString(loc.source_line);
+                try w.writeAll(line_str);
+                try w.writeByte('\n');
+                const prefix_spaces = @min(@as(usize, loc.column), line_str.len);
+                const tilde_before: usize = if (loc.span_main > loc.span_start)
+                    @min(@as(usize, loc.span_main - loc.span_start), prefix_spaces)
+                else
+                    0;
+                const tilde_after: usize = if (loc.span_end > loc.span_main + 1)
+                    @as(usize, loc.span_end - loc.span_main - 1)
+                else
+                    0;
+                try w.splatByteAll(' ', prefix_spaces - tilde_before);
+                try source_util.writeAnsi(w, use_color, .green);
+                try w.splatByteAll('~', tilde_before);
+                try w.writeByte('^');
+                try w.splatByteAll('~', tilde_after);
+                try source_util.writeAnsi(w, use_color, .reset);
+                try w.writeByte('\n');
+            }
+        } else {
+            try source_util.writeAnsi(w, use_color, kind_style);
+            try w.print("{s}: ", .{kind});
+            try source_util.writeAnsi(w, use_color, .reset);
+            try source_util.writeAnsi(w, use_color, .bold);
+            try w.writeAll(eb.nullTerminatedString(err_msg.msg));
+            try source_util.writeAnsi(w, use_color, .reset);
+            try w.writeByte('\n');
+        }
+
+        for (eb.getNotes(msg_idx)) |note_raw| {
+            try eb.renderMessage(@fromBackingInt(note_raw), "note", .cyan, use_color, w, indent);
+        }
+    }
+
+    pub const Wip = struct {
+        gpa: Allocator,
+        strings: unique StringTable,
+        root_list: unique ArrayList(MessageIndex),
+        extra: unique ArrayList(u32),
+
+        pub fn init(gpa: Allocator) Allocator.Error!unique Wip {
+            var ex = ArrayList(u32).init(gpa);
+            ex = try ex.append(0); // reserve extra[0] so SourceLocationIndex 0 == .none
+            return .{
+                .gpa = gpa,
+                .strings = try StringTable.init(gpa),
+                .root_list = ArrayList(MessageIndex).init(gpa),
+                .extra = move ex,
+            };
+        }
+
+        pub fn addString(wip: unique Wip, str: []u8) region(wip) Allocator.Error!(unique Wip, String) {
+            var strings = move wip.strings;
+            const gpa = wip.gpa;
+            const root_list = move wip.root_list;
+            const extra = move wip.extra;
+            if (mem.findScalar(u8, str, 0) != null) {
+                strings, const off = try strings.appendRawZ(str);
+                return .{
+                    .{
+                        .gpa = gpa,
+                        .strings = move strings,
+                        .root_list = move root_list,
+                        .extra = move extra,
+                    },
+                    off,
+                };
+            }
+            strings, const off = try strings.put(str);
+            return .{
+                .{
+                    .gpa = gpa,
+                    .strings = move strings,
+                    .root_list = move root_list,
+                    .extra = move extra,
+                },
+                off,
+            };
+        }
+
+        pub fn addStringFmt(wip: unique Wip, comptime fmt: []u8, args: anytype) region(wip) Allocator.Error!(unique Wip, String) {
+            const formatted = try std.fmt.allocPrint(wip.gpa, fmt, args);
+            defer wip.gpa.free(u8, move formatted);
+            return wip.addString(formatted.asSlice());
+        }
+
+        pub fn addSourceLocation(wip: unique Wip, sl: SourceLocation) Allocator.Error!(unique Wip, SourceLocationIndex) {
+            const gpa = wip.gpa;
+            const idx: SourceLocationIndex = @fromBackingInt(@intCast(wip.extra.len));
+            var ex = try wip.extra.ensureUnusedCapacity(SourceLocation.word_count);
+            ex = ex.appendAssumeCapacity(sl.src_path);
+            ex = ex.appendAssumeCapacity(sl.line);
+            ex = ex.appendAssumeCapacity(sl.column);
+            ex = ex.appendAssumeCapacity(sl.span_start);
+            ex = ex.appendAssumeCapacity(sl.span_main);
+            ex = ex.appendAssumeCapacity(sl.span_end);
+            ex = ex.appendAssumeCapacity(sl.source_line);
+            ex = ex.appendAssumeCapacity(sl.reference_trace_len);
+            return .{
+                .{
+                    .gpa = gpa,
+                    .strings = move wip.strings,
+                    .root_list = move wip.root_list,
+                    .extra = move ex,
+                },
+                idx,
+            };
+        }
+
+        pub fn addErrorMessage(wip: unique Wip, em: ErrorMessage) Allocator.Error!(unique Wip, MessageIndex) {
+            const gpa = wip.gpa;
+            const idx: MessageIndex = @fromBackingInt(@intCast(wip.extra.len));
+            var ex = try wip.extra.ensureUnusedCapacity(ErrorMessage.word_count);
+            ex = ex.appendAssumeCapacity(em.msg);
+            ex = ex.appendAssumeCapacity(em.count);
+            ex = ex.appendAssumeCapacity(@backingInt(em.src_loc));
+            ex = ex.appendAssumeCapacity(em.notes_len);
+            return .{
+                .{
+                    .gpa = gpa,
+                    .strings = move wip.strings,
+                    .root_list = move wip.root_list,
+                    .extra = move ex,
+                },
+                idx,
+            };
+        }
+
+        pub fn addErrorMessageAssumeNotes(wip: unique Wip, em: ErrorMessage) Allocator.Error!(unique Wip, MessageIndex, u32) {
+            var w = move wip;
+            w, const msg_idx = try w.addErrorMessage(em);
+            w, const notes_start = try w.reserveNotes(em.notes_len);
+            return .{ move w, msg_idx, notes_start };
+        }
+
+        pub fn addRootErrorMessage(wip: unique Wip, em: ErrorMessage) Allocator.Error!(unique Wip, u32) {
+            var w = move wip;
+            w, const msg_idx = try w.addErrorMessage(em);
+            const roots = try w.root_list.append(msg_idx);
+            w = .{
+                .gpa = w.gpa,
+                .strings = move w.strings,
+                .root_list = move roots,
+                .extra = move w.extra,
+            };
+            if (em.notes_len == 0) return .{ move w, 0 };
+            return w.reserveNotes(em.notes_len);
+        }
+
+        pub fn reserveNotes(wip: unique Wip, notes_len: u32) Allocator.Error!(unique Wip, u32) {
+            const start: u32 = @intCast(wip.extra.len);
+            if (notes_len == 0) return .{ move wip, start };
+            const ex = try wip.extra.appendNTimes(0, notes_len);
+            return .{
+                .{
+                    .gpa = wip.gpa,
+                    .strings = move wip.strings,
+                    .root_list = move wip.root_list,
+                    .extra = move ex,
+                },
+                start,
+            };
+        }
+
+        pub fn setNote(wip: unique Wip, note_slot: usize, note_msg: MessageIndex) unique Wip {
+            const ex = wip.extra.set(note_slot, @backingInt(note_msg));
+            return .{
+                .gpa = wip.gpa,
+                .strings = move wip.strings,
+                .root_list = move wip.root_list,
+                .extra = move ex,
+            };
+        }
+
+        pub fn rootCount(wip: &Wip) usize {
+            return wip.root_list.len;
+        }
+
+        pub fn toOwnedBundle(wip: unique Wip, log_text: []u8) region(wip) Allocator.Error!unique ErrorBundle {
+            _ = log_text;
+            const gpa = wip.gpa;
+            var strings = move wip.strings;
+            const root_list = move wip.root_list;
+            const extra_list = move wip.extra;
+
+            const root_items = root_list.items();
+            const root_len = root_items.len;
+            if (root_len == 0) {
+                strings, _ = try strings.put("");
+                const unused = try strings.toOwnedBytes();
+                gpa.free(u8, move unused);
+                root_list.deinit();
+                extra_list.deinit();
+                return ErrorBundle.initEmpty(gpa);
+            }
+
+            const old_extra = extra_list.items();
+            assert(old_extra.len >= 1);
+            const tail_len = old_extra.len - 1;
+            const shift: u32 = @intCast(root_len);
+
+            var out_extra = try gpa.alloc(u32, 1 + root_len + tail_len, 0);
+            errdefer gpa.free(u32, move out_extra);
+            out_extra = out_extra.set(0, @intCast(root_len));
+            for (root_items, 0..) |r, ri| {
+                out_extra = out_extra.set(1 + ri, @backingInt(r) + shift);
+            }
+            for (old_extra[1..], 0..) |word, ti| {
+                out_extra = out_extra.set(1 + root_len + ti, word);
+            }
+            for (root_items) |r| {
+                out_extra = relocateMessageTree(move out_extra, @as(usize, @backingInt(r)) + root_len, shift);
+            }
+            root_list.deinit();
+            extra_list.deinit();
+
+            const owned_strings = try strings.toOwnedBytes();
+            return .{
+                .alloc = gpa,
+                .string_bytes = move owned_strings,
+                .extra = move out_extra,
+            };
+        }
+
+        fn relocateMessageTree(extra: unique OwnedSlice(u32), msg_pos: usize, shift: u32) unique OwnedSlice(u32) {
+            var ex = move extra;
+            const raw_src = ex.asSlice()[msg_pos + 2];
+            if (raw_src != 0) {
+                ex = ex.set(msg_pos + 2, raw_src + shift);
+            }
+            const notes_len: usize = ex.asSlice()[msg_pos + 3];
+            var n: usize = 0;
+            while (n < notes_len) : (n += 1) {
+                const slot = msg_pos + ErrorMessage.word_count + n;
+                const old_note = ex.asSlice()[slot];
+                if (old_note != 0) {
+                    const new_note = old_note + shift;
+                    ex = ex.set(slot, new_note);
+                    ex = relocateMessageTree(move ex, new_note, shift);
+                }
+            }
+            return ex;
+        }
+    };
+};
+
+test "ErrorBundle Wip construction and plain rendering" {
+    const gpa = std.testing.allocator;
+    var wip = try ErrorBundle.Wip.init(gpa);
+    wip, const path_str = try wip.addString("foo.gig");
+    wip, const line_str = try wip.addString("    const x: u32 = true;");
+    wip, const msg_str = try wip.addString("expected type 'u32', found 'bool'");
+    wip, const note_str = try wip.addString("declared here");
+
+    wip, const src_loc = try wip.addSourceLocation(.{
+        .src_path = path_str,
+        .line = 4,
+        .column = 19,
+        .span_start = 19,
+        .span_main = 19,
+        .span_end = 23,
+        .source_line = line_str,
+    });
+    wip, const notes_start = try wip.addRootErrorMessage(.{
+        .msg = msg_str,
+        .src_loc = src_loc,
+        .notes_len = 1,
+    });
+    wip, const note_idx = try wip.addErrorMessage(.{
+        .msg = note_str,
+        .src_loc = .none,
+        .notes_len = 0,
+    });
+    wip = wip.setNote(notes_start, note_idx);
+
+    const bundle = try wip.toOwnedBundle("");
+    defer bundle.deinit();
+
+    try std.testing.expectEqual(@as(u32, 1), bundle.errorMessageCount());
+
+    const aw = try Writer.Allocating.init(gpa);
+    const w = aw.writer();
+    try bundle.renderToWriter(.{ .ttycolor = .off }, &w);
+    const rendered = try aw.toOwnedSlice();
+    defer gpa.free(u8, move rendered);
+
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "foo.gig:5:20: error: expected type 'u32', found 'bool'") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "^~~~") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "note: declared here") != null);
+}

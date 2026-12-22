@@ -1,0 +1,169 @@
+//! Pure-Gig constant value formatter (`print_value`).
+//!
+//! Port of `src/print_value.zig` rendering any `InternPool.Index` value to
+//! `&std.Io.Writer` for diagnostics, `@compileLog`, AIR dumps, and tests.
+
+const std = @import("std");
+const Writer = std.Io.Writer;
+
+const support = @import("support.gig");
+const InternPool = @import("InternPool.gig");
+const Type = @import("Type.gig");
+
+pub const Formatter = struct {
+    val_idx: InternPool.Index,
+    ip: &InternPool,
+    max_depth: u8 = 3,
+
+    pub fn format(self: Formatter, w: &Writer) Writer.Error!void {
+        try printIndex(self.val_idx, self.ip, self.max_depth, w);
+    }
+};
+
+pub fn printIndex(idx: InternPool.Index, ip: &InternPool, depth: u8, w: &Writer) Writer.Error!void {
+    if (idx == .none) return w.writeAll("none");
+    switch (ip.indexToKey(idx)) {
+        .int_type,
+        .ptr_type,
+        .array_type,
+        .vector_type,
+        .opt_type,
+        .gig_qual_type,
+        .anyframe_type,
+        .error_union_type,
+        .simple_type,
+        .struct_type,
+        .tuple_type,
+        .union_type,
+        .opaque_type,
+        .enum_type,
+        .func_type,
+        .error_set_type,
+        .inferred_error_set_type,
+        => return Type.writeType(Type.fromInterned(idx), ip, w),
+
+        .undef => return w.writeAll("undefined"),
+        .simple_value => |sv| return w.writeAll(switch (sv) {
+            .undefined_value => "undefined",
+            .void_value => "{}",
+            .unreachable_value => "unreachable",
+            .null_value => "null",
+            .bool_true => "true",
+            .bool_false => "false",
+            .generic_poison => "(generic poison)",
+        }),
+        .gig_val => |gv| return printIndex(gv.val, ip, depth, w),
+        .int => |iv| switch (iv.storage) {
+            .u64 => |x| return w.print("{d}", .{x}),
+            .i64 => |x| return w.print("{d}", .{x}),
+            .big_int => |b| {
+                const s = ip.getBigInt(b).toStringAlloc(ip.gpa, 10, .lower) catch return w.writeAll("<bigint>");
+                defer ip.gpa.free(u8, move s);
+                return w.writeAll(s.asSlice());
+            },
+        },
+        .float => |fv| switch (fv.storage) {
+            .f16 => |x| return w.print("{d}", .{@as(f64, @floatCast(x))}),
+            .f32 => |x| return w.print("{d}", .{@as(f64, @floatCast(x))}),
+            .f64 => |x| return w.print("{d}", .{x}),
+            .f80 => |x| return w.print("{d}", .{@as(f64, @floatCast(x))}),
+            .f128 => |x| return w.print("{d}", .{@as(f64, @floatCast(x))}),
+        },
+        .err => |ev| return w.print("error.{s}", .{ip.getString(ev.name)}),
+        .error_union => |eu| switch (eu.val) {
+            .err_name => |n| return w.print("error.{s}", .{ip.getString(n)}),
+            .payload => |p| return printIndex(p, ip, depth, w),
+        },
+        .enum_literal => |s| return w.print(".{s}", .{ip.getString(s)}),
+        .enum_tag => |et| {
+            const enum_ty = ip.loadEnumType(et.ty);
+            var i: usize = 0;
+            while (i < enum_ty.field_values.len) : (i += 1) {
+                if (ip.indexAt(enum_ty.field_values, i) == et.int) {
+                    const fname: InternPool.NullTerminatedString = @fromBackingInt(ip.extraSlice(enum_ty.field_names)[i]);
+                    return w.print(".{s}", .{ip.getString(fname)});
+                }
+            }
+            try w.writeAll("@enumFromInt(");
+            try printIndex(et.int, ip, depth, w);
+            return w.writeByte(')');
+        },
+        .opt => |ov| {
+            if (ov.val == .none) return w.writeAll("null");
+            return printIndex(ov.val, ip, depth, w);
+        },
+        .ptr => |pv| {
+            switch (pv.base_addr) {
+                .nav => |n| return w.print("&{s}", .{ip.getString(ip.getNav(n).fqn)}),
+                .int => return w.print("@ptrFromInt(0x{x})", .{pv.byte_offset}),
+                .uav => |u| {
+                    try w.writeByte('&');
+                    return printIndex(u.val, ip, depth, w);
+                },
+                else => return w.writeAll("<ptr>"),
+            }
+        },
+        .slice => |sv| {
+            if (depth == 0) return w.writeAll(".{ ... }");
+            try w.writeAll("slice(ptr=");
+            try printIndex(sv.ptr, ip, depth - 1, w);
+            try w.writeAll(", len=");
+            try printIndex(sv.len, ip, depth - 1, w);
+            return w.writeByte(')');
+        },
+        .aggregate => |ag| {
+            switch (ag.storage) {
+                .bytes => |bs| {
+                    try w.writeByte('"');
+                    try support.source.stringEscape(ip.rawBytesSlice(bs), w);
+                    return w.writeByte('"');
+                },
+                .elems => |es| {
+                    if (depth == 0) return w.writeAll(".{ ... }");
+                    try w.writeAll(".{ ");
+                    var i: usize = 0;
+                    while (i < es.len) : (i += 1) {
+                        if (i != 0) try w.writeAll(", ");
+                        try printIndex(ip.indexAt(es, i), ip, depth - 1, w);
+                    }
+                    return w.writeAll(" }");
+                },
+                .repeated_elem => |re| {
+                    if (depth == 0) return w.writeAll(".{ ... }");
+                    try w.writeAll("@splat(");
+                    try printIndex(re, ip, depth - 1, w);
+                    return w.writeByte(')');
+                },
+            }
+        },
+        .un => |uv| {
+            if (depth == 0) return w.writeAll(".{ ... }");
+            try w.writeAll(".{ ");
+            if (uv.tag != .none) {
+                try printIndex(uv.tag, ip, depth - 1, w);
+                try w.writeAll(" = ");
+            }
+            try printIndex(uv.val, ip, depth - 1, w);
+            return w.writeAll(" }");
+        },
+        .func => |f| return w.print("(fn {s})", .{ip.getString(ip.getNav(f.owner_nav).fqn)}),
+        .@"extern" => |e| return w.print("(extern {s})", .{ip.getString(e.name)}),
+    }
+}
+
+test "print_value formatting across scalars, errors, enums, and aggregates" {
+    const gpa = std.testing.allocator;
+    var ip = try InternPool.init(gpa);
+
+    ip, const err_name = try ip.getOrPutString("Overflow");
+    ip, const err_val = try ip.get(.{ .err = .{ .ty = .anyerror_type, .name = err_name } });
+
+    ip, const elems = try ip.addIndexSlice(&.{ .one, .bool_true, err_val });
+    ip, const tup_types = try ip.addIndexSlice(&.{ .comptime_int_type, .bool_type, .anyerror_type });
+    ip, const tup_ty = try ip.get(.{ .tuple_type = .{ .types = tup_types, .values = .empty } });
+    ip, const agg_val = try ip.get(.{ .aggregate = .{ .ty = tup_ty, .storage = .{ .elems = elems } } });
+
+    const out = try std.fmt.allocPrint(gpa, "{f}", .{Formatter{ .val_idx = agg_val, .ip = &ip }});
+    defer gpa.free(u8, move out);
+    try std.testing.expectEqualStrings(".{ 1, true, error.Overflow }", out.asSlice());
+}

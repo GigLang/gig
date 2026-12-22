@@ -1,0 +1,731 @@
+//! GNU ld linker script tokenizer and parser (`src/link/LdScript.gig`).
+//!
+//! Pure-Gig port of `src/link/LdScript.zig`. Parses `OUTPUT_FORMAT`, `INPUT`,
+//! `GROUP`, and `AS_NEEDED` directives found in Linux shared-library wrapper
+//! scripts (such as `libc.so` and `libgcc_s.so`), returning `unique LdScript`
+//! owning an `OwnedSlice(Arg)`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+
+pub const LdScript = @This();
+
+alloc: Allocator,
+path: []u8,
+cpu_arch: ?std.Target.Cpu.Arch,
+args: unique OwnedSlice(Arg),
+
+pub const Arg = struct {
+    needed: bool = false,
+    path: []u8,
+};
+
+pub const Error = error{
+    InvalidToken,
+    UnexpectedToken,
+    UnknownCpuArch,
+    OutOfMemory,
+};
+
+pub const Diagnostic = struct {
+    kind: Kind,
+    /// 0-based line index in `data`.
+    line: usize,
+    /// 0-based byte column index within `line`.
+    column: usize,
+    token_bytes: []u8,
+
+    pub const Kind = enum {
+        invalid_token,
+        unexpected_token,
+    };
+};
+
+pub const ParseOutcome = union(enum) {
+    ok: unique LdScript,
+    fail: Diagnostic,
+};
+
+pub fn deinit(ls: unique LdScript) void {
+    ls.alloc.free(Arg, move ls.args);
+}
+
+pub fn argsSlice(ls: &LdScript) []Arg {
+    return ls.args.asSlice();
+}
+
+pub fn parse(
+    gpa: Allocator,
+    path: []u8,
+    data: []u8,
+) Error!unique LdScript {
+    const outcome = try parseDetailed(gpa, path, data);
+    return switch (outcome) {
+        .ok => |script| move script,
+        .fail => |diag| switch (diag.kind) {
+            .invalid_token => error.InvalidToken,
+            .unexpected_token => error.UnexpectedToken,
+        },
+    };
+}
+
+pub fn parseDetailed(
+    gpa: Allocator,
+    path: []u8,
+    data: []u8,
+) error{ UnknownCpuArch, OutOfMemory }!ParseOutcome {
+    var tokenizer = Tokenizer{ .source = data };
+    var tokens = std.ArrayList(Token).init(gpa);
+    var line_col = std.ArrayList(LineColumn).init(gpa);
+
+    var line: usize = 0;
+    var prev_line_last_col: usize = 0;
+
+    while (true) {
+        tokenizer, const tok = tokenizer.next();
+        tokens = try tokens.append(tok);
+        const column = tok.start - prev_line_last_col;
+        line_col = try line_col.append(.{ .line = line, .column = column });
+        switch (tok.id) {
+            .invalid => {
+                return .{ .fail = .{
+                    .kind = .invalid_token,
+                    .line = line,
+                    .column = column,
+                    .token_bytes = tok.get(data),
+                } };
+            },
+            .new_line => {
+                line += 1;
+                prev_line_last_col = tok.end;
+            },
+            .eof => break,
+            else => {},
+        }
+    }
+
+    var parser: unique Parser = .{
+        .gpa = gpa,
+        .source = data,
+        .pos = 0,
+        .cpu_arch = null,
+        .args = std.ArrayList(Arg).init(gpa),
+        .failed = false,
+    };
+
+    parser = try parser.run(tokens.items());
+    if (parser.failed) {
+        const last_token_id = if (parser.pos > 0) parser.pos - 1 else 0;
+        const last_token = tokens.get(last_token_id);
+        const lcol = line_col.get(last_token_id);
+        return .{ .fail = .{
+            .kind = .unexpected_token,
+            .line = lcol.line,
+            .column = lcol.column,
+            .token_bytes = last_token.get(data),
+        } };
+    }
+
+    const cpu_arch = parser.cpu_arch;
+    const args_list = move parser.args;
+    const owned_args = try args_list.toOwnedSlice();
+    return .{ .ok = .{
+        .alloc = gpa,
+        .path = path,
+        .cpu_arch = cpu_arch,
+        .args = move owned_args,
+    } };
+}
+
+const LineColumn = struct {
+    line: usize,
+    column: usize,
+};
+
+const Command = enum {
+    output_format,
+    input,
+    group,
+    as_needed,
+
+    fn fromString(s: []u8) ?Command {
+        if (std.mem.eql(u8, s, "OUTPUT_FORMAT")) return .output_format;
+        if (std.mem.eql(u8, s, "INPUT")) return .input;
+        if (std.mem.eql(u8, s, "GROUP")) return .group;
+        if (std.mem.eql(u8, s, "AS_NEEDED")) return .as_needed;
+        return null;
+    }
+};
+
+const Parser = struct {
+    gpa: Allocator,
+    source: []u8,
+    pos: Token.Index,
+    cpu_arch: ?std.Target.Cpu.Arch,
+    args: unique std.ArrayList(Arg),
+    failed: bool,
+
+    fn run(p_in: unique Parser, tokens: []Token) error{ UnknownCpuArch, OutOfMemory }!unique Parser {
+        var p = move p_in;
+        while (true) {
+            p = p.skipAny(tokens, &.{ .comment, .new_line });
+
+            p, const opt_cmd_id = p.maybe(tokens, .command);
+            if (opt_cmd_id) |cmd_id| {
+                const cmd = p.getCommand(tokens, cmd_id);
+                switch (cmd) {
+                    .output_format => {
+                        p = try p.parseOutputFormat(tokens);
+                        if (p.failed) return move p;
+                    },
+                    .input, .group => {
+                        p = try p.parseGroup(tokens);
+                        if (p.failed) return move p;
+                    },
+                    .as_needed => {
+                        return p.markFailed();
+                    },
+                }
+            } else break;
+        }
+
+        if (p.pos < tokens.len) {
+            const tok = tokens[p.pos];
+            p = p.advance(1);
+            switch (tok.id) {
+                .eof => {},
+                else => return p.markFailed(),
+            }
+        }
+        return move p;
+    }
+
+    fn parseOutputFormat(p_in: unique Parser, tokens: []Token) error{UnknownCpuArch}!unique Parser {
+        var p = move p_in;
+        var fmt_value: []u8 = "";
+        p, const has_lparen = p.skip(tokens, &.{.lparen});
+        if (has_lparen) {
+            p, const opt_val_id = p.maybe(tokens, .literal);
+            const value_id = opt_val_id orelse return p.markFailed();
+            fmt_value = stripOptionalQuotes(tokens[value_id].get(p.source));
+            // GNU ld also allows 3-argument OUTPUT_FORMAT(default, big, little); consume optional trailing `, literal` pairs.
+            while (true) {
+                p, const has_comma = p.skip(tokens, &.{.comma});
+                if (!has_comma) break;
+                p, const extra_id = p.maybe(tokens, .literal);
+                if (extra_id == null) return p.markFailed();
+            }
+            p, const opt_rparen = p.maybe(tokens, .rparen);
+            if (opt_rparen == null) return p.markFailed();
+        } else {
+            p = p.skipAny(tokens, &.{ .comment, .new_line });
+            p, const has_lbrace = p.skip(tokens, &.{.lbrace});
+            if (!has_lbrace) return p.markFailed();
+            p = p.skipAny(tokens, &.{ .comment, .new_line });
+            p, const opt_val_id = p.maybe(tokens, .literal);
+            const value_id = opt_val_id orelse return p.markFailed();
+            fmt_value = stripOptionalQuotes(tokens[value_id].get(p.source));
+            p = p.skipAny(tokens, &.{ .comment, .new_line });
+            p, const opt_rbrace = p.maybe(tokens, .rbrace);
+            if (opt_rbrace == null) return p.markFailed();
+        }
+
+        const arch = parseCpuArch(fmt_value) orelse return error.UnknownCpuArch;
+        return p.withCpuArch(arch);
+    }
+
+    fn parseGroup(p_in: unique Parser, tokens: []Token) Allocator.Error!unique Parser {
+        var p = move p_in;
+        p, const has_lparen = p.skip(tokens, &.{.lparen});
+        if (!has_lparen) return p.markFailed();
+
+        while (true) {
+            p = p.skipAny(tokens, &.{ .comment, .new_line, .comma });
+            p, const opt_lit = p.maybe(tokens, .literal);
+            if (opt_lit) |tok_id| {
+                const tok = tokens[tok_id];
+                const arg_path = stripOptionalQuotes(tok.get(p.source));
+                p = try p.appendArg(.{ .path = arg_path, .needed = true });
+                continue;
+            }
+            p, const opt_cmd = p.maybe(tokens, .command);
+            if (opt_cmd) |cmd_id| {
+                const cmd = p.getCommand(tokens, cmd_id);
+                switch (cmd) {
+                    .as_needed => {
+                        p = try p.parseAsNeeded(tokens);
+                        if (p.failed) return move p;
+                    },
+                    else => return p.markFailed(),
+                }
+                continue;
+            }
+            break;
+        }
+
+        p, const opt_rparen = p.maybe(tokens, .rparen);
+        if (opt_rparen == null) return p.markFailed();
+        return move p;
+    }
+
+    fn parseAsNeeded(p_in: unique Parser, tokens: []Token) Allocator.Error!unique Parser {
+        var p = move p_in;
+        p, const has_lparen = p.skip(tokens, &.{.lparen});
+        if (!has_lparen) return p.markFailed();
+
+        while (true) {
+            p = p.skipAny(tokens, &.{ .comment, .new_line, .comma });
+            p, const opt_lit = p.maybe(tokens, .literal);
+            if (opt_lit) |tok_id| {
+                const tok = tokens[tok_id];
+                const arg_path = stripOptionalQuotes(tok.get(p.source));
+                p = try p.appendArg(.{ .path = arg_path, .needed = false });
+            } else break;
+        }
+
+        p, const opt_rparen = p.maybe(tokens, .rparen);
+        if (opt_rparen == null) return p.markFailed();
+        return move p;
+    }
+
+    fn appendArg(p: unique Parser, arg: Arg) Allocator.Error!unique Parser {
+        const gpa = p.gpa;
+        const source = p.source;
+        const pos = p.pos;
+        const cpu_arch = p.cpu_arch;
+        const failed = p.failed;
+        var args = move p.args;
+        args = try args.append(arg);
+        return .{
+            .gpa = gpa,
+            .source = source,
+            .pos = pos,
+            .cpu_arch = cpu_arch,
+            .args = move args,
+            .failed = failed,
+        };
+    }
+
+    fn withCpuArch(p: unique Parser, arch: std.Target.Cpu.Arch) unique Parser {
+        const gpa = p.gpa;
+        const source = p.source;
+        const pos = p.pos;
+        const args = move p.args;
+        const failed = p.failed;
+        return .{
+            .gpa = gpa,
+            .source = source,
+            .pos = pos,
+            .cpu_arch = arch,
+            .args = move args,
+            .failed = failed,
+        };
+    }
+
+    fn seekTo(p: unique Parser, new_pos: Token.Index) unique Parser {
+        const gpa = p.gpa;
+        const source = p.source;
+        const cpu_arch = p.cpu_arch;
+        const args = move p.args;
+        const failed = p.failed;
+        return .{
+            .gpa = gpa,
+            .source = source,
+            .pos = new_pos,
+            .cpu_arch = cpu_arch,
+            .args = move args,
+            .failed = failed,
+        };
+    }
+
+    fn advance(p: unique Parser, delta: usize) unique Parser {
+        const next_pos = p.pos + delta;
+        return p.seekTo(next_pos);
+    }
+
+    fn markFailed(p: unique Parser) unique Parser {
+        const gpa = p.gpa;
+        const source = p.source;
+        const pos = p.pos;
+        const cpu_arch = p.cpu_arch;
+        const args = move p.args;
+        return .{
+            .gpa = gpa,
+            .source = source,
+            .pos = pos,
+            .cpu_arch = cpu_arch,
+            .args = move args,
+            .failed = true,
+        };
+    }
+
+    fn skip(p_in: unique Parser, tokens: []Token, comptime ids: []Token.Id) region(p_in) (unique Parser, bool) {
+        const saved = p_in.pos;
+        var cur = saved;
+        inline for (ids) |id| {
+            if (cur >= tokens.len) {
+                return .{ p_in.seekTo(saved), false };
+            }
+            if (tokens[cur].id != id) {
+                return .{ p_in.seekTo(saved), false };
+            }
+            cur += 1;
+        }
+        return .{ p_in.seekTo(cur), true };
+    }
+
+    fn skipAny(p_in: unique Parser, tokens: []Token, comptime ids: []Token.Id) region(p_in) unique Parser {
+        var cur = p_in.pos;
+        outer: while (cur < tokens.len) {
+            const tid = tokens[cur].id;
+            inline for (ids) |id| {
+                if (id == tid) {
+                    cur += 1;
+                    continue :outer;
+                }
+            }
+            break;
+        }
+        return p_in.seekTo(cur);
+    }
+
+    fn maybe(p_in: unique Parser, tokens: []Token, comptime id: Token.Id) region(p_in) (unique Parser, ?Token.Index) {
+        const pos = p_in.pos;
+        if (pos >= tokens.len) return .{ move p_in, null };
+        if (tokens[pos].id == id) {
+            return .{ p_in.seekTo(pos + 1), pos };
+        }
+        return .{ move p_in, null };
+    }
+
+    fn getCommand(p: &Parser, tokens: []Token, index: Token.Index) Command {
+        const tok = tokens[index];
+        assert(tok.id == .command);
+        return Command.fromString(tok.get(p.source)).?;
+    }
+};
+
+fn parseCpuArch(value: []u8) ?std.Target.Cpu.Arch {
+    if (std.mem.eql(u8, value, "elf64-x86-64")) return .x86_64;
+    if (std.mem.eql(u8, value, "elf32-i386")) return .x86;
+    if (std.mem.eql(u8, value, "elf64-littleaarch64")) return .aarch64;
+    if (std.mem.eql(u8, value, "elf64-bigaarch64")) return .aarch64_be;
+    if (std.mem.eql(u8, value, "elf64-littleriscv")) return .riscv64;
+    if (std.mem.eql(u8, value, "elf32-littleriscv")) return .riscv32;
+    return null;
+}
+
+fn stripOptionalQuotes(s: []u8) []u8 {
+    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') {
+        return s[1 .. s.len - 1];
+    }
+    return s;
+}
+
+const Token = struct {
+    id: Id,
+    start: usize,
+    end: usize,
+
+    const Id = enum {
+        eof,
+        invalid,
+
+        new_line,
+        lparen,
+        rparen,
+        lbrace,
+        rbrace,
+        comma,
+
+        comment,
+
+        command,
+        literal,
+    };
+
+    const Index = usize;
+
+    fn get(tok: Token, source: []u8) []u8 {
+        return source[tok.start..tok.end];
+    }
+};
+
+const Tokenizer = struct {
+    source: []u8,
+    index: usize = 0,
+
+    const State = enum {
+        start,
+        comment,
+        literal,
+        quoted,
+    };
+
+    fn matches(src: []u8, index: usize, comptime pattern: []u8) bool {
+        if (index + pattern.len > src.len) return false;
+        return std.mem.eql(u8, src[index .. index + pattern.len], pattern);
+    }
+
+    fn isCommand(src: []u8, start: usize, end_pos: usize) bool {
+        return Command.fromString(src[start..end_pos]) != null;
+    }
+
+    fn next(tok_in: Tokenizer) (Tokenizer, Token) {
+        const src = tok_in.source;
+        var idx = tok_in.index;
+        var res_id: Token.Id = .eof;
+        var res_start: usize = idx;
+        var state: State = .start;
+        var finished = false;
+
+        while (idx < src.len) {
+            const c = src[idx];
+            switch (state) {
+                .start => switch (c) {
+                    ' ', '\t' => {
+                        idx += 1;
+                        res_start += 1;
+                    },
+                    '\n' => {
+                        res_id = .new_line;
+                        idx += 1;
+                        finished = true;
+                        break;
+                    },
+                    '\r' => {
+                        if (matches(src, idx, "\r\n")) {
+                            res_id = .new_line;
+                            idx += 2;
+                        } else {
+                            res_id = .invalid;
+                            idx += 1;
+                        }
+                        finished = true;
+                        break;
+                    },
+                    '/' => if (matches(src, idx, "/*")) {
+                        state = .comment;
+                        idx += 2;
+                    } else {
+                        state = .literal;
+                        idx += 1;
+                    },
+                    '"' => {
+                        state = .quoted;
+                        idx += 1;
+                    },
+                    '(' => {
+                        res_id = .lparen;
+                        idx += 1;
+                        finished = true;
+                        break;
+                    },
+                    ')' => {
+                        res_id = .rparen;
+                        idx += 1;
+                        finished = true;
+                        break;
+                    },
+                    '{' => {
+                        res_id = .lbrace;
+                        idx += 1;
+                        finished = true;
+                        break;
+                    },
+                    '}' => {
+                        res_id = .rbrace;
+                        idx += 1;
+                        finished = true;
+                        break;
+                    },
+                    ',' => {
+                        res_id = .comma;
+                        idx += 1;
+                        finished = true;
+                        break;
+                    },
+                    else => {
+                        state = .literal;
+                        idx += 1;
+                    },
+                },
+                .comment => {
+                    if (c == '*' and matches(src, idx, "*/")) {
+                        res_id = .comment;
+                        idx += 2;
+                        finished = true;
+                        break;
+                    }
+                    idx += 1;
+                },
+                .quoted => {
+                    if (c == '"') {
+                        idx += 1;
+                        res_id = .literal;
+                        finished = true;
+                        break;
+                    }
+                    if (c == '\n' or c == '\r') {
+                        res_id = .invalid;
+                        finished = true;
+                        break;
+                    }
+                    idx += 1;
+                },
+                .literal => switch (c) {
+                    ' ', '\t', '(', '\n', ',' => {
+                        res_id = if (isCommand(src, res_start, idx)) .command else .literal;
+                        finished = true;
+                        break;
+                    },
+                    ')', '{', '}' => {
+                        res_id = .literal;
+                        finished = true;
+                        break;
+                    },
+                    '\r' => {
+                        if (matches(src, idx, "\r\n")) {
+                            res_id = if (isCommand(src, res_start, idx)) .command else .literal;
+                        } else {
+                            res_id = .invalid;
+                            idx += 1;
+                        }
+                        finished = true;
+                        break;
+                    },
+                    else => {
+                        idx += 1;
+                    },
+                },
+            }
+        }
+
+        if (!finished) {
+            switch (state) {
+                .start => {},
+                .literal => {
+                    res_id = if (isCommand(src, res_start, idx)) .command else .literal;
+                },
+                .comment, .quoted => {
+                    res_id = .invalid;
+                },
+            }
+        }
+
+        return .{
+            .{ .source = src, .index = idx },
+            .{ .id = res_id, .start = res_start, .end = idx },
+        };
+    }
+};
+
+test "LdScript parses realistic Linux glibc libc.so linker script" {
+    const gpa = std.testing.allocator;
+    const libc_script =
+        \\/* GNU ld script
+        \\   Use the shared library, but some functions are only in
+        \\   the static library, so try that secondarily.  */
+        \\OUTPUT_FORMAT(elf64-x86-64)
+        \\GROUP ( /lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/libc_nonshared.a  AS_NEEDED ( /lib64/ld-linux-x86-64.so.2 ) )
+        \\
+    ;
+
+    const script = try parse(gpa, "/usr/lib/x86_64-linux-gnu/libc.so", libc_script);
+    defer script.deinit();
+
+    try std.testing.expectEqualStrings("/usr/lib/x86_64-linux-gnu/libc.so", script.path);
+    try std.testing.expectEqual(@as(?std.Target.Cpu.Arch, .x86_64), script.cpu_arch);
+
+    const args = script.argsSlice();
+    try std.testing.expectEqual(@as(usize, 3), args.len);
+
+    try std.testing.expectEqualStrings("/lib/x86_64-linux-gnu/libc.so.6", args[0].path);
+    try std.testing.expect(args[0].needed);
+
+    try std.testing.expectEqualStrings("/usr/lib/x86_64-linux-gnu/libc_nonshared.a", args[1].path);
+    try std.testing.expect(args[1].needed);
+
+    try std.testing.expectEqualStrings("/lib64/ld-linux-x86-64.so.2", args[2].path);
+    try std.testing.expect(!args[2].needed);
+}
+
+test "LdScript parses realistic Linux libgcc_s.so scripts with GROUP and INPUT" {
+    const gpa = std.testing.allocator;
+    const libgcc_group =
+        \\/* GNU ld script
+        \\   Use the shared library, but some functions are only in
+        \\   the static library.  */
+        \\GROUP ( libgcc_s.so.1 -lgcc )
+    ;
+
+    const s1 = try parse(gpa, "/usr/lib/gcc/x86_64-linux-gnu/13/libgcc_s.so", libgcc_group);
+    defer s1.deinit();
+    try std.testing.expect(s1.cpu_arch == null);
+    try std.testing.expectEqual(@as(usize, 2), s1.argsSlice().len);
+    try std.testing.expectEqualStrings("libgcc_s.so.1", s1.argsSlice()[0].path);
+    try std.testing.expect(s1.argsSlice()[0].needed);
+    try std.testing.expectEqualStrings("-lgcc", s1.argsSlice()[1].path);
+    try std.testing.expect(s1.argsSlice()[1].needed);
+
+    const libgcc_aarch64_input =
+        "/**/\r\n" ++
+        "OUTPUT_FORMAT(\"elf64-littleaarch64\", \"elf64-bigaarch64\", \"elf64-littleaarch64\")\r\n" ++
+        "INPUT(AS_NEEDED(libgcc_s.so.1) -lgcc)\r\n";
+
+    const s2 = try parse(gpa, "/usr/lib/aarch64-linux-gnu/libgcc_s.so", libgcc_aarch64_input);
+    defer s2.deinit();
+    try std.testing.expectEqual(@as(?std.Target.Cpu.Arch, .aarch64), s2.cpu_arch);
+    try std.testing.expectEqual(@as(usize, 2), s2.argsSlice().len);
+    try std.testing.expectEqualStrings("libgcc_s.so.1", s2.argsSlice()[0].path);
+    try std.testing.expect(!s2.argsSlice()[0].needed);
+    try std.testing.expectEqualStrings("-lgcc", s2.argsSlice()[1].path);
+    try std.testing.expect(s2.argsSlice()[1].needed);
+
+    // Brace-delimited OUTPUT_FORMAT syntax supported by GNU ld / LdScript.zig.
+    const brace_script =
+        \\OUTPUT_FORMAT
+        \\{
+        \\elf64-x86-64
+        \\}
+        \\GROUP ( /lib64/libc.so.6, AS_NEEDED ( /lib64/ld-linux-x86-64.so.2 ) )
+    ;
+    const s3 = try parse(gpa, "/lib64/libc.so", brace_script);
+    defer s3.deinit();
+    try std.testing.expectEqual(@as(?std.Target.Cpu.Arch, .x86_64), s3.cpu_arch);
+    try std.testing.expectEqual(@as(usize, 2), s3.argsSlice().len);
+}
+
+test "LdScript error reporting for unknown arch, invalid CR, and unexpected tokens" {
+    const gpa = std.testing.allocator;
+
+    if (parse(gpa, "bad_arch.so", "OUTPUT_FORMAT(coff-i386)\n")) |s| {
+        s.deinit();
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(@as(Error, error.UnknownCpuArch), err);
+    }
+
+    if (parse(gpa, "bad_cr.so", "GROUP ( libc.so.6 )\r")) |s| {
+        s.deinit();
+        return error.TestExpectedError;
+    } else |err| {
+        try std.testing.expectEqual(@as(Error, error.InvalidToken), err);
+    }
+
+    const outcome = try parseDetailed(gpa, "bad_syntax.so", "OUTPUT_FORMAT(elf64-x86-64)\nAS_NEEDED ( foo.so )\n");
+    switch (outcome) {
+        .ok => |s| {
+            s.deinit();
+            return error.TestUnexpectedResult;
+        },
+        .fail => |diag| {
+            try std.testing.expectEqual(Diagnostic.Kind.unexpected_token, diag.kind);
+            try std.testing.expectEqual(@as(usize, 1), diag.line);
+            try std.testing.expectEqual(@as(usize, 0), diag.column);
+            try std.testing.expectEqualStrings("AS_NEEDED", diag.token_bytes);
+        },
+    }
+}

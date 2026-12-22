@@ -1,0 +1,2125 @@
+//! Pure-Gig x86_64 instruction encoding table (`src/codegen/x86_64/Encoding.gig`).
+//!
+//! Port of `src/codegen/x86_64/Encoding.zig` backed by `encodings.zon` indexed at
+//! `comptime` into flat read-only tables with zero `unsafe`, zero `undefined`, and
+//! zero pointer relocations.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const Writer = std.Io.Writer;
+
+const bits = @import("bits.gig");
+const encoder = @import("encoder.gig");
+const Condition = bits.Condition;
+const Register = bits.Register;
+const Instruction = encoder.Instruction;
+const Operand = Instruction.Operand;
+const Prefix = Instruction.Prefix;
+const Rex = encoder.Rex;
+const LegacyPrefixes = encoder.LegacyPrefixes;
+
+pub const Encoding = @This();
+
+mnemonic: Mnemonic,
+data: Data,
+
+pub const Ops = [4]Op;
+
+pub const Data = struct {
+    op_en: OpEn,
+    ops: Ops,
+    opc_len: u3,
+    opc: [7]u8,
+    modrm_ext: u3,
+    mode: Mode,
+    feature: Feature,
+};
+
+pub const FindError = error{
+    CannotEncode,
+};
+
+pub const PrefixState = struct {
+    legacy: LegacyPrefixes = .{},
+    rex: Rex = .{},
+};
+
+/// Selects the shortest valid x86_64 encoding for `prefix` + `mnemonic` + `ops`.
+pub fn findByMnemonic(
+    prefix: Instruction.Prefix,
+    mnemonic: Mnemonic,
+    ops: []Instruction.Operand,
+) FindError!?Encoding {
+    return findByMnemonicArch(prefix, mnemonic, ops, .x86_64);
+}
+
+pub fn findByMnemonicTarget(
+    prefix: Instruction.Prefix,
+    mnemonic: Mnemonic,
+    ops: []Instruction.Operand,
+    target: &std.Target,
+) FindError!?Encoding {
+    return findByMnemonicArch(prefix, mnemonic, ops, target.cpu.arch);
+}
+
+pub fn findByMnemonicArch(
+    prefix: Instruction.Prefix,
+    mnemonic: Mnemonic,
+    ops: []Instruction.Operand,
+    arch: std.Target.Cpu.Arch,
+) FindError!?Encoding {
+    assert(ops.len <= 4);
+    var input_ops: Ops = @splat(.none);
+    for (ops, 0..) |op, i| {
+        input_ops[i] = Op.fromOperandArch(op, arch);
+    }
+
+    var rex_required = false;
+    var rex_invalid = false;
+    var rex_extended = false;
+    for (ops) |op| {
+        switch (op) {
+            .reg => |r| switch (r) {
+                .spl, .bpl, .sil, .dil => rex_required = true,
+                .ah, .bh, .ch, .dh => rex_invalid = true,
+                else => {},
+            },
+            else => {},
+        }
+        if (op.baseExtEnc() != 0b00 or op.indexExtEnc() != 0b00) {
+            rex_extended = true;
+        }
+    }
+
+    if ((rex_required or rex_extended) and rex_invalid) return error.CannotEncode;
+
+    var shortest_enc: ?Encoding = null;
+    var shortest_len: ?usize = null;
+    const candidates = encodingsForMnemonic(mnemonic);
+
+    next_cand: for (candidates) |data| {
+        if (!data.feature.isSupportedOnArch(arch)) continue;
+
+        switch (data.mode) {
+            .none, .short => if (rex_required) continue,
+            .rex, .rex_short => if (!rex_required) continue,
+            else => {},
+        }
+
+        for (input_ops, data.ops) |input_op, data_op| {
+            if (!input_op.isSubset(data_op)) continue :next_cand;
+        }
+
+        const enc: Encoding = .{ .mnemonic = mnemonic, .data = data };
+        if (shortest_enc) |prev_enc| {
+            const cur_len = estimateInstructionLength(prefix, enc, ops);
+            const prev_len = shortest_len orelse estimateInstructionLength(prefix, prev_enc, ops);
+            if (cur_len < prev_len) {
+                shortest_enc = enc;
+                shortest_len = cur_len;
+            } else {
+                shortest_len = prev_len;
+            }
+        } else {
+            shortest_enc = enc;
+        }
+    }
+    return shortest_enc;
+}
+
+/// Returns the first matching x86_64 encoding by raw opcode bytes, prefix state,
+/// and optional ModR/M `/digit` extension.
+pub fn findByOpcode(
+    opc: []u8,
+    prefixes: PrefixState,
+    modrm_ext: ?u3,
+) ?Encoding {
+    var m_idx: usize = 0;
+    while (m_idx < mnemonic_count) : (m_idx += 1) {
+        const mnemonic: Mnemonic = @fromBackingInt(@intCast(m_idx));
+        // Prefer canonical `shl` over its identical-opcode alias `sal` when disassembling.
+        if (mnemonic == .sal) continue;
+        for (encodingsForMnemonic(mnemonic)) |data| {
+            if (!data.feature.isSupportedOnArch(.x86_64)) continue;
+            if (data.mode.isVex()) continue;
+            const enc: Encoding = .{ .mnemonic = mnemonic, .data = data };
+            if (modrm_ext) |ext| {
+                if (ext != data.modrm_ext) continue;
+            }
+            if (!std.mem.eql(u8, opc, enc.opcode())) continue;
+            if (prefixes.rex.w) {
+                if (!data.mode.isLong()) continue;
+            } else if (prefixes.rex.present and !prefixes.rex.isSet()) {
+                if (prefixes.legacy.prefix_66) {
+                    if (data.mode != .rex_short) continue;
+                } else {
+                    if (data.mode != .rex) continue;
+                }
+            } else if (prefixes.legacy.prefix_66) {
+                if (!data.mode.isShort()) continue;
+            } else {
+                if (data.mode.isShort() or data.mode.isLong()) continue;
+            }
+            return enc;
+        }
+    }
+    return null;
+}
+
+pub fn opcode(encoding: &Encoding) []u8 {
+    return encoding.data.opc[0..encoding.data.opc_len];
+}
+
+pub fn mandatoryPrefix(encoding: &Encoding) ?u8 {
+    if (encoding.data.opc_len == 0) return null;
+    const prefix = encoding.data.opc[0];
+    return switch (prefix) {
+        0x66, 0xf2, 0xf3 => prefix,
+        else => null,
+    };
+}
+
+pub fn modRmExt(encoding: Encoding) u3 {
+    return switch (encoding.data.op_en) {
+        .ia, .m, .mi, .m1, .mc, .vm, .vmi => encoding.data.modrm_ext,
+        else => unreachable,
+    };
+}
+
+pub fn format(encoding: Encoding, writer: &Writer) Writer.Error!void {
+    var opc = encoding.opcode();
+    if (encoding.data.mode.isVex()) {
+        try writer.writeAll("VEX.");
+        try writer.writeAll(switch (encoding.data.mode) {
+            .vex_128_w0, .vex_128_w1, .vex_128_wig => "128",
+            .vex_256_w0, .vex_256_w1, .vex_256_wig => "256",
+            .vex_lig_w0, .vex_lig_w1, .vex_lig_wig => "LIG",
+            .vex_lz_w0, .vex_lz_w1, .vex_lz_wig => "LZ",
+            else => unreachable,
+        });
+
+        switch (opc[0]) {
+            0x66, 0xf3, 0xf2 => {
+                try writer.print(".{X:0>2}", .{opc[0]});
+                opc = opc[1..];
+            },
+            else => {},
+        }
+
+        try writer.writeByte('.');
+        for (opc[0 .. opc.len - 1]) |b| {
+            try writer.print("{X:0>2}", .{b});
+        }
+        opc = opc[opc.len - 1 ..];
+
+        try writer.writeAll(".W");
+        try writer.writeAll(switch (encoding.data.mode) {
+            .vex_128_w0, .vex_256_w0, .vex_lig_w0, .vex_lz_w0 => "0",
+            .vex_128_w1, .vex_256_w1, .vex_lig_w1, .vex_lz_w1 => "1",
+            .vex_128_wig, .vex_256_wig, .vex_lig_wig, .vex_lz_wig => "IG",
+            else => unreachable,
+        });
+        try writer.writeByte(' ');
+    } else if (encoding.data.mode.isLong()) {
+        try writer.writeAll("REX.W + ");
+    }
+
+    for (opc) |byte| try writer.print("{x:0>2} ", .{byte});
+
+    switch (encoding.data.op_en) {
+        .z, .fd, .td, .i, .zi, .ii, .d => {},
+        .o, .zo, .oz, .oi => {
+            const op = switch (encoding.data.op_en) {
+                .o, .oz, .oi => encoding.data.ops[0],
+                .zo => encoding.data.ops[1],
+                else => unreachable,
+            };
+            const tag = switch (op) {
+                .r8 => "rb",
+                .r16 => "rw",
+                .r32 => "rd",
+                .r64 => "rd",
+                else => unreachable,
+            };
+            try writer.print("+{s} ", .{tag});
+        },
+        .ia, .m, .mi, .m1, .mc, .vm, .vmi => try writer.print("/{d} ", .{encoding.modRmExt()}),
+        .mr, .rm, .rmi, .mri, .mrc, .rm0, .rvm, .rvmr, .rvmi, .mvr, .rmv => try writer.writeAll("/r "),
+    }
+
+    switch (encoding.data.op_en) {
+        .i, .d, .zi, .ii, .ia, .oi, .mi, .rmi, .mri, .vmi, .rvmi => {
+            var i: usize = 0;
+            while (i < 2) : (i += 1) {
+                const op = switch (i) {
+                    0 => switch (encoding.data.op_en) {
+                        .i, .ii, .ia, .d => encoding.data.ops[0],
+                        .zi, .oi, .mi => encoding.data.ops[1],
+                        .rmi, .mri, .vmi => encoding.data.ops[2],
+                        .rvmi => encoding.data.ops[3],
+                        else => unreachable,
+                    },
+                    1 => switch (encoding.data.op_en) {
+                        .ii => encoding.data.ops[1],
+                        else => break,
+                    },
+                    else => unreachable,
+                };
+                const tag = switch (op) {
+                    .imm8, .imm8s => "ib",
+                    .imm16, .imm16s => "iw",
+                    .imm32, .imm32s => "id",
+                    .imm64 => "io",
+                    .rel8 => "cb",
+                    .rel16 => "cw",
+                    .rel32 => "cd",
+                    else => unreachable,
+                };
+                try writer.print("{s} ", .{tag});
+            }
+        },
+        .rvmr => try writer.writeAll("/is4 "),
+        .z, .fd, .td, .o, .zo, .oz, .m, .m1, .mc, .mr, .rm, .mrc, .rm0, .vm, .rvm, .mvr, .rmv => {},
+    }
+
+    try writer.print("{s} ", .{@tagName(encoding.mnemonic)});
+
+    for (encoding.data.ops) |op| switch (op) {
+        .none => break,
+        else => try writer.print("{s} ", .{@tagName(op)}),
+    };
+
+    const op_en = switch (encoding.data.op_en) {
+        .zi => .i,
+        else => |oe| oe,
+    };
+    try writer.print("{s}", .{@tagName(op_en)});
+}
+
+pub const Mnemonic = enum {
+    // Directives
+    @".cfi_def_cfa",
+    @".cfi_def_cfa_register",
+    @".cfi_def_cfa_offset",
+    @".cfi_adjust_cfa_offset",
+    @".cfi_offset",
+    @".cfi_val_offset",
+    @".cfi_rel_offset",
+    @".cfi_register",
+    @".cfi_restore",
+    @".cfi_undefined",
+    @".cfi_same_value",
+    @".cfi_remember_state",
+    @".cfi_restore_state",
+    @".cfi_escape",
+    // General-purpose
+    aaa,
+    aad,
+    aam,
+    aas,
+    adc,
+    add,
+    @"and",
+    arpl,
+    bound,
+    bsf,
+    bsr,
+    bswap,
+    bt,
+    btc,
+    btr,
+    bts,
+    call,
+    cbw,
+    cdq,
+    cdqe,
+    clac,
+    clc,
+    cld,
+    cldemote,
+    clflush,
+    clflushopt,
+    cli,
+    clts,
+    clui,
+    clrssbsy,
+    clwb,
+    cmc,
+    cmova,
+    cmovae,
+    cmovb,
+    cmovbe,
+    cmovc,
+    cmove,
+    cmovg,
+    cmovge,
+    cmovl,
+    cmovle,
+    cmovna,
+    cmovnae,
+    cmovnb,
+    cmovnbe,
+    cmovnc,
+    cmovne,
+    cmovng,
+    cmovnge,
+    cmovnl,
+    cmovnle,
+    cmovno,
+    cmovnp,
+    cmovns,
+    cmovnz,
+    cmovo,
+    cmovp,
+    cmovpe,
+    cmovpo,
+    cmovs,
+    cmovz,
+    cmp,
+    cmps,
+    cmpsb,
+    cmpsd,
+    cmpsq,
+    cmpsw,
+    cmpxchg,
+    cmpxchg8b,
+    cmpxchg16b,
+    cpuid,
+    cqo,
+    cwd,
+    cwde,
+    daa,
+    das,
+    dec,
+    div,
+    endbr32,
+    endbr64,
+    enqcmd,
+    enqcmds,
+    enter,
+    hlt,
+    hreset,
+    idiv,
+    imul,
+    in,
+    inc,
+    incsspd,
+    incsspq,
+    ins,
+    insb,
+    insd,
+    insw,
+    int,
+    int1,
+    int3,
+    into,
+    invd,
+    invlpg,
+    invpcid,
+    iret,
+    iretd,
+    iretq,
+    iretw,
+    ja,
+    jae,
+    jb,
+    jbe,
+    jc,
+    jcxz,
+    je,
+    jecxz,
+    jg,
+    jge,
+    jl,
+    jle,
+    jmp,
+    jna,
+    jnae,
+    jnb,
+    jnbe,
+    jnc,
+    jne,
+    jng,
+    jnge,
+    jnl,
+    jnle,
+    jno,
+    jnp,
+    jns,
+    jnz,
+    jo,
+    jp,
+    jpe,
+    jpo,
+    jrcxz,
+    js,
+    jz,
+    lahf,
+    lar,
+    lea,
+    leave,
+    lfence,
+    lgdt,
+    lidt,
+    lldt,
+    lmsw,
+    loop,
+    loope,
+    loopne,
+    lods,
+    lodsb,
+    lodsd,
+    lodsq,
+    lodsw,
+    lret,
+    lsl,
+    ltr,
+    mfence,
+    mov,
+    movbe,
+    movs,
+    movsb,
+    movsd,
+    movsq,
+    movsw,
+    movsx,
+    movsxd,
+    movzx,
+    mul,
+    neg,
+    nop,
+    not,
+    @"or",
+    out,
+    outs,
+    outsb,
+    outsd,
+    outsw,
+    pause,
+    pop,
+    popf,
+    popfd,
+    popfq,
+    push,
+    pushfq,
+    rcl,
+    rcr,
+    rdfsbase,
+    rdgsbase,
+    rdmsr,
+    rdpid,
+    rdpkru,
+    rdpmc,
+    rdrand,
+    rdseed,
+    rdsspd,
+    rdsspq,
+    rdtsc,
+    rdtscp,
+    ret,
+    rol,
+    ror,
+    rsm,
+    sahf,
+    sal,
+    sar,
+    sbb,
+    scas,
+    scasb,
+    scasd,
+    scasq,
+    scasw,
+    senduipi,
+    serialize,
+    shl,
+    shld,
+    shr,
+    shrd,
+    stac,
+    stc,
+    std,
+    sti,
+    str,
+    stui,
+    sub,
+    swapgs,
+    syscall,
+    sysenter,
+    sysexit,
+    sysret,
+    seta,
+    setae,
+    setb,
+    setbe,
+    setc,
+    sete,
+    setg,
+    setge,
+    setl,
+    setle,
+    setna,
+    setnae,
+    setnb,
+    setnbe,
+    setnc,
+    setne,
+    setng,
+    setnge,
+    setnl,
+    setnle,
+    setno,
+    setnp,
+    setns,
+    setnz,
+    seto,
+    setp,
+    setpe,
+    setpo,
+    sets,
+    setz,
+    sfence,
+    sidt,
+    sldt,
+    smsw,
+    stos,
+    stosb,
+    stosd,
+    stosq,
+    stosw,
+    @"test",
+    testui,
+    tpause,
+    ud0,
+    ud1,
+    ud2,
+    uiret,
+    umonitor,
+    umwait,
+    verr,
+    verw,
+    wrfsbase,
+    wrgsbase,
+    wrmsr,
+    wrpkru,
+    wrssd,
+    wrssq,
+    wrussd,
+    wrussq,
+    xadd,
+    xchg,
+    xgetbv,
+    xlat,
+    xlatb,
+    xor,
+    // X87
+    f2xm1,
+    fabs,
+    fadd,
+    faddp,
+    fbld,
+    fbstp,
+    fchs,
+    fclex,
+    fcmovb,
+    fcmovbe,
+    fcmove,
+    fcmovnb,
+    fcmovnbe,
+    fcmovne,
+    fcmovnu,
+    fcmovu,
+    fcom,
+    fcomi,
+    fcomip,
+    fcomp,
+    fcompp,
+    fcos,
+    fdecstp,
+    fdiv,
+    fdivp,
+    fdivr,
+    fdivrp,
+    ffree,
+    fiadd,
+    ficom,
+    ficomp,
+    fidiv,
+    fidivr,
+    fild,
+    fimul,
+    fincstp,
+    finit,
+    fist,
+    fistp,
+    fisub,
+    fisubr,
+    fld,
+    fld1,
+    fldcw,
+    fldenv,
+    fldl2e,
+    fldl2t,
+    fldlg2,
+    fldln2,
+    fldpi,
+    fldz,
+    fmul,
+    fmulp,
+    fnclex,
+    fninit,
+    fnop,
+    fnsave,
+    fnstcw,
+    fnstenv,
+    fnstsw,
+    fpatan,
+    fprem,
+    fprem1,
+    fptan,
+    frndint,
+    frstor,
+    fsave,
+    fscale,
+    fsin,
+    fsincos,
+    fsqrt,
+    fst,
+    fstcw,
+    fstenv,
+    fstp,
+    fstsw,
+    fsub,
+    fsubp,
+    fsubr,
+    fsubrp,
+    ftst,
+    fucom,
+    fucomi,
+    fucomip,
+    fucomp,
+    fucompp,
+    fwait,
+    fxam,
+    fxch,
+    fxtract,
+    fyl2x,
+    fyl2xp1,
+    wait,
+    // MMX
+    emms,
+    movd,
+    movq,
+    packssdw,
+    packsswb,
+    packuswb,
+    paddb,
+    paddd,
+    paddsb,
+    paddsw,
+    paddusb,
+    paddusw,
+    paddw,
+    pand,
+    pandn,
+    por,
+    pxor,
+    pcmpeqb,
+    pcmpeqd,
+    pcmpeqw,
+    pcmpgtb,
+    pcmpgtd,
+    pcmpgtw,
+    pmaddwd,
+    pmulhw,
+    pmullw,
+    pslld,
+    psllq,
+    psllw,
+    psrad,
+    psraw,
+    psrld,
+    psrlq,
+    psrlw,
+    psubb,
+    psubd,
+    psubsb,
+    psubsw,
+    psubusb,
+    psubusw,
+    psubw,
+    // SSE
+    addps,
+    addss,
+    andnps,
+    andps,
+    cmpps,
+    cmpss,
+    comiss,
+    cvtpi2ps,
+    cvtps2pi,
+    cvtsi2ss,
+    cvtss2si,
+    cvttps2pi,
+    cvttss2si,
+    divps,
+    divss,
+    fxrstor,
+    fxrstor64,
+    fxsave,
+    fxsave64,
+    ldmxcsr,
+    maxps,
+    maxss,
+    minps,
+    minss,
+    movaps,
+    movhlps,
+    movhps,
+    movlhps,
+    movlps,
+    movmskps,
+    movss,
+    movups,
+    mulps,
+    mulss,
+    orps,
+    pavgb,
+    pavgw,
+    pextrw,
+    pinsrw,
+    pmaxsw,
+    pmaxub,
+    pminsw,
+    pminub,
+    pmovmskb,
+    pmulhuw,
+    prefetchit0,
+    prefetchit1,
+    prefetchnta,
+    prefetcht0,
+    prefetcht1,
+    prefetcht2,
+    prefetchw,
+    prefetchwt1,
+    psadbw,
+    pshufw,
+    shufps,
+    sqrtps,
+    sqrtss,
+    stmxcsr,
+    subps,
+    subss,
+    ucomiss,
+    unpckhps,
+    unpcklps,
+    xorps,
+    // SSE2
+    addpd,
+    addsd,
+    andpd,
+    andnpd,
+    cmppd,
+    comisd,
+    cvtdq2pd,
+    cvtdq2ps,
+    cvtpd2dq,
+    cvtpd2pi,
+    cvtpd2ps,
+    cvtpi2pd,
+    cvtps2dq,
+    cvtps2pd,
+    cvtsd2si,
+    cvtsd2ss,
+    cvtsi2sd,
+    cvtss2sd,
+    cvttpd2dq,
+    cvttpd2pi,
+    cvttps2dq,
+    cvttsd2si,
+    divpd,
+    divsd,
+    gf2p8affineinvqb,
+    gf2p8affineqb,
+    gf2p8mulb,
+    maxpd,
+    maxsd,
+    minpd,
+    minsd,
+    movapd,
+    movdq2q,
+    movdqa,
+    movdqu,
+    movhpd,
+    movlpd,
+    movmskpd,
+    movq2dq,
+    movupd,
+    mulpd,
+    mulsd,
+    orpd,
+    paddq,
+    pmuludq,
+    pshufd,
+    pshufhw,
+    pshuflw,
+    pslldq,
+    psrldq,
+    psubq,
+    punpckhbw,
+    punpckhdq,
+    punpckhqdq,
+    punpckhwd,
+    punpcklbw,
+    punpckldq,
+    punpcklqdq,
+    punpcklwd,
+    shufpd,
+    sqrtpd,
+    sqrtsd,
+    subpd,
+    subsd,
+    ucomisd,
+    unpckhpd,
+    unpcklpd,
+    xorpd,
+    // SSE3
+    addsubpd,
+    addsubps,
+    fisttp,
+    haddpd,
+    haddps,
+    hsubpd,
+    hsubps,
+    lddqu,
+    movddup,
+    movshdup,
+    movsldup,
+    // SSSE3
+    pabsb,
+    pabsd,
+    pabsw,
+    palignr,
+    phaddw,
+    phaddsw,
+    phaddd,
+    phsubw,
+    phsubsw,
+    phsubd,
+    pmaddubsw,
+    pmulhrsw,
+    pshufb,
+    psignb,
+    psignd,
+    psignw,
+    // SSE4.1
+    blendpd,
+    blendps,
+    blendvpd,
+    blendvps,
+    dppd,
+    dpps,
+    extractps,
+    insertps,
+    packusdw,
+    pblendvb,
+    pblendw,
+    pcmpeqq,
+    pextrb,
+    pextrd,
+    pextrq,
+    phminposuw,
+    pinsrb,
+    pinsrd,
+    pinsrq,
+    pmaxsb,
+    pmaxsd,
+    pmaxud,
+    pmaxuw,
+    pminsb,
+    pminsd,
+    pminud,
+    pminuw,
+    pmovsxbd,
+    pmovsxbq,
+    pmovsxbw,
+    pmovsxdq,
+    pmovsxwd,
+    pmovsxwq,
+    pmovzxbd,
+    pmovzxbq,
+    pmovzxbw,
+    pmovzxdq,
+    pmovzxwd,
+    pmovzxwq,
+    pmuldq,
+    pmulld,
+    ptest,
+    roundpd,
+    roundps,
+    roundsd,
+    roundss,
+    // SSE4.2
+    crc32,
+    pcmpgtq,
+    // ABM
+    lzcnt,
+    popcnt,
+    // PCLMUL
+    pclmulqdq,
+    // AES
+    aesdec,
+    aesdeclast,
+    aesenc,
+    aesenclast,
+    aesimc,
+    aeskeygenassist,
+    // SHA
+    sha1rnds4,
+    sha1nexte,
+    sha1msg1,
+    sha1msg2,
+    sha256msg1,
+    sha256msg2,
+    sha256rnds2,
+    // AVX
+    vaddpd,
+    vaddps,
+    vaddsd,
+    vaddss,
+    vaddsubpd,
+    vaddsubps,
+    vaesdec,
+    vaesdeclast,
+    vaesenc,
+    vaesenclast,
+    vaesimc,
+    vaeskeygenassist,
+    vandnpd,
+    vandnps,
+    vandpd,
+    vandps,
+    vblendpd,
+    vblendps,
+    vblendvpd,
+    vblendvps,
+    vbroadcastf128,
+    vbroadcastsd,
+    vbroadcastss,
+    vcmppd,
+    vcmpps,
+    vcmpsd,
+    vcmpss,
+    vcomisd,
+    vcomiss,
+    vcvtdq2pd,
+    vcvtdq2ps,
+    vcvtpd2dq,
+    vcvtpd2ps,
+    vcvtps2dq,
+    vcvtps2pd,
+    vcvtsd2si,
+    vcvtsd2ss,
+    vcvtsi2sd,
+    vcvtsi2ss,
+    vcvtss2sd,
+    vcvtss2si,
+    vcvttpd2dq,
+    vcvttps2dq,
+    vcvttsd2si,
+    vcvttss2si,
+    vdivpd,
+    vdivps,
+    vdivsd,
+    vdivss,
+    vdppd,
+    vdpps,
+    vextractf128,
+    vextractps,
+    vgf2p8affineinvqb,
+    vgf2p8affineqb,
+    vgf2p8mulb,
+    vhaddpd,
+    vhaddps,
+    vhsubpd,
+    vhsubps,
+    vinsertf128,
+    vinsertps,
+    vlddqu,
+    vldmxcsr,
+    vmaskmovpd,
+    vmaskmovps,
+    vmaxpd,
+    vmaxps,
+    vmaxsd,
+    vmaxss,
+    vminpd,
+    vminps,
+    vminsd,
+    vminss,
+    vmovapd,
+    vmovaps,
+    vmovd,
+    vmovddup,
+    vmovdqa,
+    vmovdqu,
+    vmovhlps,
+    vmovhpd,
+    vmovhps,
+    vmovlhps,
+    vmovlpd,
+    vmovlps,
+    vmovmskpd,
+    vmovmskps,
+    vmovq,
+    vmovsd,
+    vmovshdup,
+    vmovsldup,
+    vmovss,
+    vmovupd,
+    vmovups,
+    vmulpd,
+    vmulps,
+    vmulsd,
+    vmulss,
+    vorpd,
+    vorps,
+    vpabsb,
+    vpabsd,
+    vpabsw,
+    vpackssdw,
+    vpacksswb,
+    vpackusdw,
+    vpackuswb,
+    vpaddb,
+    vpaddd,
+    vpaddq,
+    vpaddsb,
+    vpaddsw,
+    vpaddusb,
+    vpaddusw,
+    vpaddw,
+    vpalignr,
+    vpand,
+    vpandn,
+    vpavgb,
+    vpavgw,
+    vpblendvb,
+    vpblendw,
+    vpclmulqdq,
+    vpcmpeqb,
+    vpcmpeqd,
+    vpcmpeqq,
+    vpcmpeqw,
+    vpcmpgtb,
+    vpcmpgtd,
+    vpcmpgtq,
+    vpcmpgtw,
+    vperm2f128,
+    vpermilpd,
+    vpermilps,
+    vpextrb,
+    vpextrd,
+    vpextrq,
+    vpextrw,
+    vphaddw,
+    vphaddsw,
+    vphaddd,
+    vphminposuw,
+    vphsubw,
+    vphsubsw,
+    vphsubd,
+    vpinsrb,
+    vpinsrd,
+    vpinsrq,
+    vpinsrw,
+    vpmaddubsw,
+    vpmaddwd,
+    vpmaxsb,
+    vpmaxsd,
+    vpmaxsw,
+    vpmaxub,
+    vpmaxud,
+    vpmaxuw,
+    vpminsb,
+    vpminsd,
+    vpminsw,
+    vpminub,
+    vpminud,
+    vpminuw,
+    vpmovmskb,
+    vpmovsxbd,
+    vpmovsxbq,
+    vpmovsxbw,
+    vpmovsxdq,
+    vpmovsxwd,
+    vpmovsxwq,
+    vpmovzxbd,
+    vpmovzxbq,
+    vpmovzxbw,
+    vpmovzxdq,
+    vpmovzxwd,
+    vpmovzxwq,
+    vpmuldq,
+    vpmulhrsw,
+    vpmulhuw,
+    vpmulhw,
+    vpmulld,
+    vpmullw,
+    vpmuludq,
+    vpor,
+    vpsadbw,
+    vpshufb,
+    vpshufd,
+    vpshufhw,
+    vpshuflw,
+    vpsignb,
+    vpsignd,
+    vpsignw,
+    vpslld,
+    vpslldq,
+    vpsllq,
+    vpsllw,
+    vpsrad,
+    vpsraq,
+    vpsraw,
+    vpsrld,
+    vpsrldq,
+    vpsrlq,
+    vpsrlw,
+    vpsubb,
+    vpsubd,
+    vpsubq,
+    vpsubsb,
+    vpsubsw,
+    vpsubusb,
+    vpsubusw,
+    vpsubw,
+    vptest,
+    vpunpckhbw,
+    vpunpckhdq,
+    vpunpckhqdq,
+    vpunpckhwd,
+    vpunpcklbw,
+    vpunpckldq,
+    vpunpcklqdq,
+    vpunpcklwd,
+    vpxor,
+    vroundpd,
+    vroundps,
+    vroundsd,
+    vroundss,
+    vshufpd,
+    vshufps,
+    vsqrtpd,
+    vsqrtps,
+    vsqrtsd,
+    vsqrtss,
+    vstmxcsr,
+    vsubpd,
+    vsubps,
+    vsubsd,
+    vsubss,
+    vtestpd,
+    vtestps,
+    vucomisd,
+    vucomiss,
+    vunpckhpd,
+    vunpckhps,
+    vunpcklpd,
+    vunpcklps,
+    vxorpd,
+    vxorps,
+    // BMI
+    andn,
+    bextr,
+    blsi,
+    blsmsk,
+    blsr,
+    tzcnt,
+    // BMI2
+    bzhi,
+    mulx,
+    pdep,
+    pext,
+    rorx,
+    sarx,
+    shlx,
+    shrx,
+    // F16C
+    vcvtph2ps,
+    vcvtps2ph,
+    // FMA
+    vfmadd132pd,
+    vfmadd213pd,
+    vfmadd231pd,
+    vfmadd132ps,
+    vfmadd213ps,
+    vfmadd231ps,
+    vfmadd132sd,
+    vfmadd213sd,
+    vfmadd231sd,
+    vfmadd132ss,
+    vfmadd213ss,
+    vfmadd231ss,
+    // AVX2
+    vbroadcasti128,
+    vpbroadcastb,
+    vpbroadcastd,
+    vpbroadcastq,
+    vpbroadcastw,
+    vextracti128,
+    vinserti128,
+    vpblendd,
+    vperm2i128,
+    vpermd,
+    vpermpd,
+    vpermps,
+    vpermq,
+    vpmaskmovd,
+    vpmaskmovq,
+    vpsllvd,
+    vpsllvq,
+    vpsravd,
+    vpsrlvd,
+    vpsrlvq,
+    // ADX
+    adcx,
+    adox,
+    // AESKLE
+    aesdec128kl,
+    aesdec256kl,
+    aesenc128kl,
+    aesenc256kl,
+    encodekey128,
+    encodekey256,
+    loadiwkey,
+    // AESKLEWIDE_KL
+    aesdecwide128kl,
+    aesdecwide256kl,
+    aesencwide128kl,
+    aesencwide256kl,
+
+    /// Maps a hardware `Condition` (`a`..`z`) to its `SETcc` mnemonic.
+    pub fn setcc(cond: Condition) Mnemonic {
+        return switch (cond) {
+            .a => .seta,
+            .ae => .setae,
+            .b => .setb,
+            .be => .setbe,
+            .c => .setc,
+            .e => .sete,
+            .g => .setg,
+            .ge => .setge,
+            .l => .setl,
+            .le => .setle,
+            .na => .setna,
+            .nae => .setnae,
+            .nb => .setnb,
+            .nbe => .setnbe,
+            .nc => .setnc,
+            .ne => .setne,
+            .ng => .setng,
+            .nge => .setnge,
+            .nl => .setnl,
+            .nle => .setnle,
+            .no => .setno,
+            .np => .setnp,
+            .ns => .setns,
+            .nz => .setnz,
+            .o => .seto,
+            .p => .setp,
+            .pe => .setpe,
+            .po => .setpo,
+            .s => .sets,
+            .z => .setz,
+            .z_and_np, .nz_or_p => unreachable,
+        };
+    }
+
+    /// Maps a hardware `Condition` (`a`..`z`) to its `CMOVcc` mnemonic.
+    pub fn cmovcc(cond: Condition) Mnemonic {
+        return switch (cond) {
+            .a => .cmova,
+            .ae => .cmovae,
+            .b => .cmovb,
+            .be => .cmovbe,
+            .c => .cmovc,
+            .e => .cmove,
+            .g => .cmovg,
+            .ge => .cmovge,
+            .l => .cmovl,
+            .le => .cmovle,
+            .na => .cmovna,
+            .nae => .cmovnae,
+            .nb => .cmovnb,
+            .nbe => .cmovnbe,
+            .nc => .cmovnc,
+            .ne => .cmovne,
+            .ng => .cmovng,
+            .nge => .cmovnge,
+            .nl => .cmovnl,
+            .nle => .cmovnle,
+            .no => .cmovno,
+            .np => .cmovnp,
+            .ns => .cmovns,
+            .nz => .cmovnz,
+            .o => .cmovo,
+            .p => .cmovp,
+            .pe => .cmovpe,
+            .po => .cmovpo,
+            .s => .cmovs,
+            .z => .cmovz,
+            .z_and_np, .nz_or_p => unreachable,
+        };
+    }
+
+    /// Maps a hardware `Condition` (`a`..`z`) to its `Jcc` mnemonic.
+    pub fn jcc(cond: Condition) Mnemonic {
+        return switch (cond) {
+            .a => .ja,
+            .ae => .jae,
+            .b => .jb,
+            .be => .jbe,
+            .c => .jc,
+            .e => .je,
+            .g => .jg,
+            .ge => .jge,
+            .l => .jl,
+            .le => .jle,
+            .na => .jna,
+            .nae => .jnae,
+            .nb => .jnb,
+            .nbe => .jnbe,
+            .nc => .jnc,
+            .ne => .jne,
+            .ng => .jng,
+            .nge => .jnge,
+            .nl => .jnl,
+            .nle => .jnle,
+            .no => .jno,
+            .np => .jnp,
+            .ns => .jns,
+            .nz => .jnz,
+            .o => .jo,
+            .p => .jp,
+            .pe => .jpe,
+            .po => .jpo,
+            .s => .js,
+            .z => .jz,
+            .z_and_np, .nz_or_p => unreachable,
+        };
+    }
+};
+
+pub const OpEn = enum {
+    z,
+    o,
+    zo,
+    oz,
+    oi,
+    i,
+    zi,
+    ii,
+    ia,
+    d,
+    m,
+    fd,
+    td,
+    m1,
+    mc,
+    mi,
+    mr,
+    rm,
+    rmi,
+    mri,
+    mrc,
+    rm0,
+    vm,
+    vmi,
+    rvm,
+    rvmr,
+    rvmi,
+    mvr,
+    rmv,
+};
+
+pub const Op = enum {
+    none,
+    unity,
+    imm8,
+    imm16,
+    imm32,
+    imm64,
+    imm8s,
+    imm16s,
+    imm32s,
+    al,
+    ax,
+    eax,
+    rax,
+    cl,
+    dx,
+    rip,
+    eip,
+    ip,
+    r8,
+    r16,
+    r32,
+    r64,
+    rm8,
+    rm16,
+    rm32,
+    rm64,
+    r32_m8,
+    r32_m16,
+    r64_m16,
+    m8,
+    m16,
+    m32,
+    m64,
+    m80,
+    m128,
+    m256,
+    rel8,
+    rel16,
+    rel32,
+    m,
+    moffs,
+    mrip8,
+    sreg,
+    st0,
+    st,
+    mm,
+    mm_m64,
+    xmm0,
+    xmm,
+    xmm_m8,
+    xmm_m16,
+    xmm_m32,
+    xmm_m64,
+    xmm_m128,
+    ymm,
+    ymm_m256,
+    cr,
+    dr,
+
+    pub fn fromOperand(operand: Instruction.Operand) Op {
+        return fromOperandArch(operand, .x86_64);
+    }
+
+    pub fn fromOperandArch(operand: Instruction.Operand, arch: std.Target.Cpu.Arch) Op {
+        const ptr_bits: u64 = if (arch == .x86) 32 else 64;
+        return switch (operand) {
+            .none => .none,
+
+            .reg => |reg| switch (reg.class()) {
+                .general_purpose => switch (reg) {
+                    .al => .al,
+                    .ax => .ax,
+                    .eax => .eax,
+                    .rax => .rax,
+                    .cl => .cl,
+                    .dx => .dx,
+                    else => switch (reg.bitSize()) {
+                        8 => .r8,
+                        16 => .r16,
+                        32 => .r32,
+                        64 => .r64,
+                        else => unreachable,
+                    },
+                },
+                .gphi => .r8,
+                .segment => .sreg,
+                .x87 => switch (reg) {
+                    .st0 => .st0,
+                    else => .st,
+                },
+                .mmx => .mm,
+                .sse => switch (reg) {
+                    .xmm0 => .xmm0,
+                    else => switch (reg.bitSize()) {
+                        128 => .xmm,
+                        256 => .ymm,
+                        else => unreachable,
+                    },
+                },
+                .ip => switch (reg) {
+                    .rip => .rip,
+                    .eip => .eip,
+                    .ip => .ip,
+                    else => unreachable,
+                },
+                .cr => .cr,
+                .dr => .dr,
+                .mask, .flags => unreachable,
+            },
+
+            .mem => |mem_op| switch (mem_op) {
+                .moffs => .moffs,
+                .sib => switch (mem_op.bitSizeArch(ptr_bits)) {
+                    0 => .m,
+                    8 => .m8,
+                    16 => .m16,
+                    32 => .m32,
+                    64 => .m64,
+                    80 => .m80,
+                    128 => .m128,
+                    256 => .m256,
+                    else => unreachable,
+                },
+                .rip => switch (mem_op.bitSizeArch(ptr_bits)) {
+                    0, 8 => .mrip8,
+                    16 => .m16,
+                    32 => .m32,
+                    64 => .m64,
+                    80 => .m80,
+                    128 => .m128,
+                    256 => .m256,
+                    else => unreachable,
+                },
+            },
+
+            .imm => |imm| switch (imm) {
+                .signed => |x| if (x == 1)
+                    .unity
+                else if (math.cast(i8, x) != null)
+                    .imm8s
+                else if (math.cast(u8, x) != null)
+                    .imm8
+                else if (math.cast(i16, x) != null)
+                    .imm16s
+                else if (math.cast(u16, x) != null)
+                    .imm16
+                else
+                    .imm32s,
+                .unsigned => |x| if (x == 1)
+                    .unity
+                else if (math.cast(i8, x) != null)
+                    .imm8s
+                else if (math.cast(u8, x) != null)
+                    .imm8
+                else if (math.cast(i16, x) != null)
+                    .imm16s
+                else if (math.cast(u16, x) != null)
+                    .imm16
+                else if (math.cast(i32, x) != null)
+                    .imm32s
+                else if (math.cast(u32, x) != null)
+                    .imm32
+                else
+                    .imm64,
+            },
+
+            .bytes_ref => unreachable,
+        };
+    }
+
+    pub fn toReg(op: Op) Register {
+        return switch (op) {
+            else => .none,
+            .al => .al,
+            .ax => .ax,
+            .eax => .eax,
+            .rax => .rax,
+            .cl => .cl,
+            .dx => .dx,
+            .rip => .rip,
+            .eip => .eip,
+            .ip => .ip,
+            .st0 => .st0,
+            .xmm0 => .xmm0,
+        };
+    }
+
+    pub fn immBitSize(op: Op) u64 {
+        return switch (op) {
+            .unity => 1,
+            .imm8, .imm8s, .rel8 => 8,
+            .imm16, .imm16s, .rel16 => 16,
+            .imm32, .imm32s, .rel32 => 32,
+            .imm64 => 64,
+            else => unreachable,
+        };
+    }
+
+    pub fn regBitSize(op: Op) u64 {
+        return switch (op) {
+            .al, .cl, .r8, .rm8 => 8,
+            .ax, .dx, .ip, .r16, .rm16, .sreg => 16,
+            .eax, .eip, .r32, .rm32, .r32_m8, .r32_m16 => 32,
+            .rax, .rip, .r64, .rm64, .r64_m16, .mm, .mm_m64, .cr, .dr => 64,
+            .st0, .st => 80,
+            .xmm0, .xmm, .xmm_m8, .xmm_m16, .xmm_m32, .xmm_m64, .xmm_m128 => 128,
+            .ymm, .ymm_m256 => 256,
+            else => unreachable,
+        };
+    }
+
+    pub fn memBitSize(op: Op) u64 {
+        return switch (op) {
+            .mrip8, .m8, .rm8, .r32_m8, .xmm_m8 => 8,
+            .m16, .rm16, .r32_m16, .r64_m16, .xmm_m16 => 16,
+            .m32, .rm32, .xmm_m32 => 32,
+            .m64, .rm64, .mm_m64, .xmm_m64 => 64,
+            .m80 => 80,
+            .m128, .xmm_m128 => 128,
+            .m256, .ymm_m256 => 256,
+            else => unreachable,
+        };
+    }
+
+    pub fn isSigned(op: Op) bool {
+        return switch (op) {
+            .unity, .imm8, .imm16, .imm32, .imm64 => false,
+            .imm8s, .imm16s, .imm32s, .rel8, .rel16, .rel32 => true,
+            else => unreachable,
+        };
+    }
+
+    pub fn isUnsigned(op: Op) bool {
+        return !op.isSigned();
+    }
+
+    pub fn isRegister(op: Op) bool {
+        return switch (op) {
+            .al,
+            .ax,
+            .eax,
+            .rax,
+            .cl,
+            .dx,
+            .ip,
+            .eip,
+            .rip,
+            .r8,
+            .r16,
+            .r32,
+            .r64,
+            .rm8,
+            .rm16,
+            .rm32,
+            .rm64,
+            .r32_m8,
+            .r32_m16,
+            .r64_m16,
+            .st0,
+            .st,
+            .mm,
+            .mm_m64,
+            .xmm0,
+            .xmm,
+            .xmm_m8,
+            .xmm_m16,
+            .xmm_m32,
+            .xmm_m64,
+            .xmm_m128,
+            .ymm,
+            .ymm_m256,
+            .cr,
+            .dr,
+            => true,
+            else => false,
+        };
+    }
+
+    pub fn isImmediate(op: Op) bool {
+        return switch (op) {
+            .imm8,
+            .imm16,
+            .imm32,
+            .imm64,
+            .imm8s,
+            .imm16s,
+            .imm32s,
+            .rel8,
+            .rel16,
+            .rel32,
+            .unity,
+            => true,
+            else => false,
+        };
+    }
+
+    pub fn isMemory(op: Op) bool {
+        return switch (op) {
+            .rm8,
+            .rm16,
+            .rm32,
+            .rm64,
+            .r32_m8,
+            .r32_m16,
+            .r64_m16,
+            .m8,
+            .m16,
+            .m32,
+            .m64,
+            .m80,
+            .m128,
+            .m256,
+            .m,
+            .moffs,
+            .mrip8,
+            .mm_m64,
+            .xmm_m8,
+            .xmm_m16,
+            .xmm_m32,
+            .xmm_m64,
+            .xmm_m128,
+            .ymm_m256,
+            => true,
+            else => false,
+        };
+    }
+
+    pub fn isSegmentRegister(op: Op) bool {
+        return switch (op) {
+            .moffs, .sreg => true,
+            else => false,
+        };
+    }
+
+    pub fn class(op: Op) Register.Class {
+        return switch (op) {
+            else => unreachable,
+            .al, .ax, .eax, .rax, .cl, .dx => .general_purpose,
+            .r8, .r16, .r32, .r64 => .general_purpose,
+            .rm8, .rm16, .rm32, .rm64 => .general_purpose,
+            .r32_m8, .r32_m16, .r64_m16 => .general_purpose,
+            .sreg => .segment,
+            .st0, .st => .x87,
+            .mm, .mm_m64 => .mmx,
+            .xmm0, .xmm, .xmm_m8, .xmm_m16, .xmm_m32, .xmm_m64, .xmm_m128 => .sse,
+            .ymm, .ymm_m256 => .sse,
+            .rip, .eip, .ip => .ip,
+            .cr => .cr,
+            .dr => .dr,
+        };
+    }
+
+    pub fn isSubset(op: Op, target_op: Op) bool {
+        switch (op) {
+            .none, .m, .moffs, .sreg => return op == target_op,
+            else => {
+                if (op.isRegister() and target_op.isRegister()) {
+                    return switch (target_op.toReg()) {
+                        .none => op.class() == target_op.class() and op.regBitSize() == target_op.regBitSize(),
+                        else => op == target_op,
+                    };
+                }
+                if (op.isMemory() and target_op.isMemory()) {
+                    return switch (target_op) {
+                        .m => true,
+                        .moffs, .mrip8 => op == target_op,
+                        else => op.memBitSize() == target_op.memBitSize(),
+                    };
+                }
+                if (op.isImmediate() and target_op.isImmediate()) {
+                    switch (target_op) {
+                        .imm64 => if (op.immBitSize() <= 64) return true,
+                        .imm32s, .rel32 => if (op.immBitSize() < 32 or (op.immBitSize() == 32 and op.isSigned())) return true,
+                        .imm32 => if (op.immBitSize() <= 32) return true,
+                        .imm16s, .rel16 => if (op.immBitSize() < 16 or (op.immBitSize() == 16 and op.isSigned())) return true,
+                        .imm16 => if (op.immBitSize() <= 16) return true,
+                        .imm8s, .rel8 => if (op.immBitSize() < 8 or (op.immBitSize() == 8 and op.isSigned())) return true,
+                        .imm8 => if (op.immBitSize() <= 8) return true,
+                        else => {},
+                    }
+                    return op == target_op;
+                }
+                return false;
+            },
+        }
+    }
+};
+
+pub const Mode = enum {
+    none,
+    short,
+    long,
+    rex,
+    rex_short,
+    wait,
+    vex_128_w0,
+    vex_128_w1,
+    vex_128_wig,
+    vex_256_w0,
+    vex_256_w1,
+    vex_256_wig,
+    vex_lig_w0,
+    vex_lig_w1,
+    vex_lig_wig,
+    vex_lz_w0,
+    vex_lz_w1,
+    vex_lz_wig,
+
+    pub fn isShort(mode: Mode) bool {
+        return switch (mode) {
+            .short, .rex_short => true,
+            else => false,
+        };
+    }
+
+    pub fn isLong(mode: Mode) bool {
+        return switch (mode) {
+            .long,
+            .vex_128_w1,
+            .vex_256_w1,
+            .vex_lig_w1,
+            .vex_lz_w1,
+            => true,
+            else => false,
+        };
+    }
+
+    pub fn isRex(mode: Mode) bool {
+        return switch (mode) {
+            .rex, .rex_short => true,
+            else => false,
+        };
+    }
+
+    pub fn isVex(mode: Mode) bool {
+        return switch (mode) {
+            .vex_128_w0,
+            .vex_128_w1,
+            .vex_128_wig,
+            .vex_256_w0,
+            .vex_256_w1,
+            .vex_256_wig,
+            .vex_lig_w0,
+            .vex_lig_w1,
+            .vex_lig_wig,
+            .vex_lz_w0,
+            .vex_lz_w1,
+            .vex_lz_wig,
+            => true,
+            else => false,
+        };
+    }
+
+    pub fn isVecLong(mode: Mode) bool {
+        return switch (mode) {
+            .vex_128_w0,
+            .vex_128_w1,
+            .vex_128_wig,
+            .vex_lig_w0,
+            .vex_lig_w1,
+            .vex_lig_wig,
+            .vex_lz_w0,
+            .vex_lz_w1,
+            .vex_lz_wig,
+            => false,
+            .vex_256_w0,
+            .vex_256_w1,
+            .vex_256_wig,
+            => true,
+            else => unreachable,
+        };
+    }
+};
+
+pub const Feature = enum {
+    none,
+    @"32bit",
+    @"64bit",
+    adx,
+    aes,
+    @"aes avx",
+    avx,
+    avx2,
+    bmi,
+    bmi2,
+    cldemote,
+    clflushopt,
+    clwb,
+    cmov,
+    @"cmov x87",
+    crc32,
+    enqcmd,
+    f16c,
+    fma,
+    fsgsbase,
+    fxsr,
+    gfni,
+    @"gfni avx",
+    hreset,
+    @"invpcid 32bit",
+    @"invpcid 64bit",
+    kl,
+    lzcnt,
+    mmx,
+    movbe,
+    pclmul,
+    @"pclmul avx",
+    pku,
+    popcnt,
+    prefetch,
+    @"prefetchi 64bit",
+    prefetchwt1,
+    prfchw,
+    rdrnd,
+    rdseed,
+    @"rdpid 32bit",
+    @"rdpid 64bit",
+    sahf,
+    serialize,
+    shstk,
+    smap,
+    sse,
+    sse2,
+    sse3,
+    @"sse3 x87",
+    sse4_1,
+    sse4_2,
+    ssse3,
+    sha,
+    uintr,
+    vaes,
+    vpclmulqdq,
+    waitpkg,
+    widekl,
+    x87,
+
+    pub fn isSupportedOnArch(feat: Feature, arch: std.Target.Cpu.Arch) bool {
+        return switch (feat) {
+            .@"32bit", .@"invpcid 32bit", .@"rdpid 32bit" => arch == .x86,
+            .@"64bit", .@"invpcid 64bit", .@"rdpid 64bit", .@"prefetchi 64bit" => arch == .x86_64,
+            else => arch == .x86 or arch == .x86_64,
+        };
+    }
+};
+
+fn estimateInstructionLength(prefix: Prefix, encoding: Encoding, ops: []Operand) usize {
+    var inst_ops: [4]Operand = @splat(.none);
+    for (ops, 0..) |op, i| {
+        inst_ops[i] = op;
+    }
+    const inst: Instruction = .{
+        .prefix = prefix,
+        .encoding = encoding,
+        .ops = inst_ops,
+    };
+    const sink = Writer.Discarding.init();
+    const w = sink.writer();
+    inst.encodeWithOptions(&w, .{
+        .allow_frame_locs = true,
+        .allow_symbols = true,
+    }) catch {
+        @panic("unexpected failure to encode");
+    };
+    return @intCast(sink.count());
+}
+
+// ---- Comptime Encoding Table Construction (100% safe, zero `unsafe`) --------
+
+const mnemonic_count = @typeInfo(Mnemonic).@"enum".field_names.len;
+const RawEntry = (Mnemonic, OpEn, []Op, []u8, u3, Mode, Feature);
+const raw_encodings: []RawEntry = @import("encodings.zon");
+
+const Range = struct {
+    start: u16 = 0,
+    len: u8 = 0,
+};
+
+const empty_data: Data = .{
+    .op_en = .z,
+    .ops = @splat(.none),
+    .opc_len = 0,
+    .opc = @splat(0),
+    .modrm_ext = 0,
+    .mode = .none,
+    .feature = .none,
+};
+
+const IndexedTable = struct {
+    ranges: [mnemonic_count]Range,
+    storage: [raw_encodings.len]Data,
+};
+
+const indexed_table: IndexedTable = build_table: {
+    @setEvalBranchQuota(200_000);
+    var counts: [mnemonic_count]u8 = @splat(0);
+    for (raw_encodings) |entry| {
+        counts[@backingInt(entry[0])] += 1;
+    }
+
+    var ranges: [mnemonic_count]Range = @splat(.{});
+    var cursors: [mnemonic_count]u16 = @splat(0);
+    var running: u16 = 0;
+    var m: usize = 0;
+    while (m < mnemonic_count) : (m += 1) {
+        ranges[m] = .{ .start = running, .len = counts[m] };
+        cursors[m] = running;
+        running += counts[m];
+    }
+
+    var storage: [raw_encodings.len]Data = @splat(empty_data);
+    for (raw_encodings) |entry| {
+        const m_idx = @backingInt(entry[0]);
+        const dst_idx = cursors[m_idx];
+        cursors[m_idx] += 1;
+
+        var ops: Ops = @splat(.none);
+        for (entry[2], 0..) |op, i| {
+            ops[i] = op;
+        }
+        var opc: [7]u8 = @splat(0);
+        for (entry[3], 0..) |b, i| {
+            opc[i] = b;
+        }
+        storage[dst_idx] = .{
+            .op_en = entry[1],
+            .ops = ops,
+            .opc_len = @intCast(entry[3].len),
+            .opc = opc,
+            .modrm_ext = entry[4],
+            .mode = entry[5],
+            .feature = entry[6],
+        };
+    }
+
+    break :build_table .{
+        .ranges = ranges,
+        .storage = storage,
+    };
+};
+
+pub fn encodingsForMnemonic(mnemonic: Mnemonic) []Data {
+    const r = indexed_table.ranges[@backingInt(mnemonic)];
+    return indexed_table.storage[r.start .. @as(usize, r.start) + r.len];
+}
+
+test "Encoding.findByMnemonic selects shortest System V x86_64 and SSE2 encodings" {
+    // `add rsp, -1` -> prefers 8-bit sign-extended `83 /0 ib` (4 bytes) over 32-bit `81 /0 id` (7 bytes)
+    const add_enc = (try Encoding.findByMnemonic(.none, .add, &[_]Operand{
+        .{ .reg = .rsp },
+        .{ .imm = Instruction.Immediate.s(-1) },
+    })).?;
+    try std.testing.expectEqualSlices(u8, &[_]u8{0x83}, add_enc.opcode());
+    try std.testing.expectEqual(Mode.long, add_enc.data.mode);
+
+    // `call rax` -> selects 64-bit `FF /2` (not 32-bit)
+    const call_enc = (try Encoding.findByMnemonic(.none, .call, &[_]Operand{
+        .{ .reg = .rax },
+    })).?;
+    try std.testing.expectEqual(Op.rm64, call_enc.data.ops[0]);
+
+    // REX + high-byte GP (`ah` with `r12b`) is rejected with `error.CannotEncode`
+    try std.testing.expectError(error.CannotEncode, Encoding.findByMnemonic(.none, .mov, &[_]Operand{
+        .{ .reg = .r12b },
+        .{ .reg = .ah },
+    }));
+
+    // Condition mnemonic helpers (`setcc`, `cmovcc`, `jcc`)
+    try std.testing.expectEqual(Mnemonic.sete, Mnemonic.setcc(.e));
+    try std.testing.expectEqual(Mnemonic.cmovge, Mnemonic.cmovcc(.ge));
+    try std.testing.expectEqual(Mnemonic.jne, Mnemonic.jcc(.ne));
+
+    // SSE2 `addsd xmm0, xmm1` -> `F2 0F 58 /r`
+    const addsd_enc = (try Encoding.findByMnemonic(.none, .addsd, &[_]Operand{
+        .{ .reg = .xmm0 },
+        .{ .reg = .xmm1 },
+    })).?;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0xf2, 0x0f, 0x58 }, addsd_enc.opcode());
+}

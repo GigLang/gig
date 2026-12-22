@@ -1,0 +1,269 @@
+//! Comptime `@bitCast` memory reinterpretation (`Sema/reinterpret.gig`).
+//!
+//! Pure-Gig port of `src/Sema/reinterpret.zig`: serializes and deserializes
+//! `InternPool` constant values to/from target-endian byte buffers (`0` `unsafe`).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+
+const InternPool = @import("../InternPool.gig");
+const Type = @import("../Type.gig");
+const Value = @import("../Value.gig");
+const type_resolution = @import("type_resolution.gig");
+
+pub const BitCastResult = union(enum) {
+    val: InternPool.Index,
+    unsupported: void,
+};
+
+fn isLittleEndian(arch: std.Target.Cpu.Arch) bool {
+    return switch (arch) {
+        .aarch64_be,
+        .armeb,
+        .thumbeb,
+        .m68k,
+        .mips,
+        .mips64,
+        .powerpc,
+        .powerpcle,
+        .powerpc64,
+        .s390x,
+        .sparc,
+        .sparc64,
+        => arch == .powerpcle,
+        else => true,
+    };
+}
+
+pub fn bitCastValue(
+    gpa: Allocator,
+    ip_in: unique InternPool,
+    val: Value,
+    src_ty: Type,
+    dest_ty: Type,
+    tgt: &std.Target,
+) region(ip_in) Allocator.Error!(unique InternPool, BitCastResult) {
+    var ip = move ip_in;
+    const byte_len: usize = @intCast(src_ty.abiSize(&ip, tgt));
+    if (byte_len != @as(usize, @intCast(dest_ty.abiSize(&ip, tgt)))) {
+        return .{ move ip, .{ .unsupported = {} } };
+    }
+    var buf = try gpa.alloc(u8, byte_len, 0);
+    defer gpa.free(u8, move buf);
+
+    const ok_write = blk: {
+        const ok, const written_buf = writeValueBytes(val, src_ty, &ip, tgt, move buf, 0);
+        buf = move written_buf;
+        break :blk ok;
+    };
+    if (!ok_write) return .{ move ip, .{ .unsupported = {} } };
+
+    ip, const res = try readValueBytes(gpa, move ip, dest_ty, tgt, buf.asSlice());
+    return .{ move ip, res };
+}
+
+pub fn writeValueBytes(
+    val: Value,
+    ty: Type,
+    ip: &InternPool,
+    tgt: &std.Target,
+    buf_in: unique OwnedSlice(u8),
+    offset: usize,
+) region(buf_in) (bool, unique OwnedSlice(u8)) {
+    var buf = move buf_in;
+    if (val.isUndef(ip)) return .{ true, move buf };
+    const little = isLittleEndian(tgt.cpu.arch);
+    const base = ip.unwrapGigQual(ty.toIntern());
+
+    switch (ip.indexToKey(base)) {
+        .int_type, .enum_type => {
+            const info = ty.intInfo(ip, tgt);
+            const byte_sz: usize = @intCast(ty.abiSize(ip, tgt));
+            if (byte_sz > 16) return .{ false, move buf };
+            const u_bits: u128 = if (info.signedness == .signed)
+                @bitCast(@as(i128, val.toSignedInt(ip)))
+            else
+                val.toUnsignedInt(ip);
+            var i: usize = 0;
+            while (i < byte_sz) : (i += 1) {
+                const shift: u7 = @intCast((if (little) i else (byte_sz - 1 - i)) * 8);
+                buf = buf.set(offset + i, @truncate(u_bits >> shift));
+            }
+            return .{ true, move buf };
+        },
+        .simple_type => |s| switch (s) {
+            .bool => {
+                buf = buf.set(offset, @intFromBool(val.toBool(ip)));
+                return .{ true, move buf };
+            },
+            .void => return .{ true, move buf },
+            .usize, .isize, .c_char, .c_short, .c_ushort, .c_int, .c_uint, .c_long, .c_ulong, .c_longlong, .c_ulonglong => {
+                const info = ty.intInfo(ip, tgt);
+                const byte_sz: usize = @intCast(ty.abiSize(ip, tgt));
+                const u_bits: u128 = if (info.signedness == .signed)
+                    @bitCast(@as(i128, val.toSignedInt(ip)))
+                else
+                    val.toUnsignedInt(ip);
+                var i: usize = 0;
+                while (i < byte_sz) : (i += 1) {
+                    const shift: u7 = @intCast((if (little) i else (byte_sz - 1 - i)) * 8);
+                    buf = buf.set(offset + i, @truncate(u_bits >> shift));
+                }
+                return .{ true, move buf };
+            },
+            .f32 => {
+                const bits: u32 = @bitCast(val.toFloat(f32, ip));
+                var i: usize = 0;
+                while (i < 4) : (i += 1) {
+                    const shift: u5 = @intCast((if (little) i else (3 - i)) * 8);
+                    buf = buf.set(offset + i, @truncate(bits >> shift));
+                }
+                return .{ true, move buf };
+            },
+            .f64 => {
+                const bits: u64 = @bitCast(val.toFloat(f64, ip));
+                var i: usize = 0;
+                while (i < 8) : (i += 1) {
+                    const shift: u6 = @intCast((if (little) i else (7 - i)) * 8);
+                    buf = buf.set(offset + i, @truncate(bits >> shift));
+                }
+                return .{ true, move buf };
+            },
+            else => return .{ false, move buf },
+        },
+        .array_type => |a| {
+            const elem_ty = Type.fromInterned(a.child);
+            const elem_sz: usize = @intCast(elem_ty.abiSize(ip, tgt));
+            const inner = val.unwrapGigVal(ip).toIntern();
+            if (ip.indexToKey(inner) == .aggregate and ip.indexToKey(inner).aggregate.storage == .bytes) {
+                const raw_b = ip.rawBytesSlice(ip.indexToKey(inner).aggregate.storage.bytes);
+                buf = buf.setSlice(offset, raw_b[0..@intCast(a.len)]);
+                return .{ true, move buf };
+            }
+            var i: usize = 0;
+            while (i < a.len) : (i += 1) {
+                const ev = val.elemValueAt(ip, i) orelse return .{ false, move buf };
+                const ok, const next_b = writeValueBytes(ev, elem_ty, ip, tgt, move buf, offset + i * elem_sz);
+                buf = move next_b;
+                if (!ok) return .{ false, move buf };
+            }
+            return .{ true, move buf };
+        },
+        .struct_type => {
+            const st = ip.loadStructType(base);
+            if (st.layout == .@"packed") return .{ false, move buf };
+            var i: usize = 0;
+            while (i < st.field_types.len) : (i += 1) {
+                const foff: usize = @intCast(type_resolution.structFieldOffset(ty, i, ip, tgt));
+                const fty = Type.fromInterned(ip.indexAt(st.field_types, i));
+                const fv = val.elemValueAt(ip, i) orelse return .{ false, move buf };
+                const ok, const next_b = writeValueBytes(fv, fty, ip, tgt, move buf, offset + foff);
+                buf = move next_b;
+                if (!ok) return .{ false, move buf };
+            }
+            return .{ true, move buf };
+        },
+        else => return .{ false, move buf },
+    }
+}
+
+pub fn readValueBytes(
+    gpa: Allocator,
+    ip_in: unique InternPool,
+    ty: Type,
+    tgt: &std.Target,
+    bytes: []u8,
+) region(ip_in) Allocator.Error!(unique InternPool, BitCastResult) {
+    var ip = move ip_in;
+    const little = isLittleEndian(tgt.cpu.arch);
+    const base = ip.unwrapGigQual(ty.toIntern());
+
+    switch (ip.indexToKey(base)) {
+        .int_type => |info| {
+            if (bytes.len > 8) return .{ move ip, .{ .unsupported = {} } };
+            var raw_u: u64 = 0;
+            for (bytes, 0..) |b, i| {
+                const shift: u6 = @intCast((if (little) i else (bytes.len - 1 - i)) * 8);
+                raw_u |= @as(u64, b) << shift;
+            }
+            if (info.bits < 64) {
+                const mask: u64 = if (info.bits == 0) 0 else (@as(u64, 1) << @intCast(info.bits)) - 1;
+                raw_u &= mask;
+            }
+            if (info.signedness == .unsigned) {
+                ip, const v = try ip.get(.{ .int = .{ .ty = base, .storage = .{ .u64 = raw_u } } });
+                return .{ move ip, .{ .val = v } };
+            } else {
+                const sign_bit: u64 = if (info.bits == 0) 0 else @as(u64, 1) << @intCast(info.bits - 1);
+                const signed_v: i64 = if (info.bits < 64 and (raw_u & sign_bit) != 0) blk: {
+                    const ext_mask: u64 = ~((@as(u64, 1) << @intCast(info.bits)) - 1);
+                    break :blk @bitCast(raw_u | ext_mask);
+                } else @bitCast(raw_u);
+                ip, const v = try ip.get(.{ .int = .{ .ty = base, .storage = .{ .i64 = signed_v } } });
+                return .{ move ip, .{ .val = v } };
+            }
+        },
+        .simple_type => |s| switch (s) {
+            .bool => {
+                assert(bytes.len >= 1);
+                return .{ move ip, .{ .val = if (bytes[0] != 0) .bool_true else .bool_false } };
+            },
+            .void => return .{ move ip, .{ .val = .void_value } },
+            .f32 => {
+                var bits: u32 = 0;
+                var i: usize = 0;
+                while (i < 4) : (i += 1) {
+                    const shift: u5 = @intCast((if (little) i else (3 - i)) * 8);
+                    bits |= @as(u32, bytes[i]) << shift;
+                }
+                ip, const v = try ip.get(.{ .float = .{ .ty = base, .storage = .{ .f32 = @bitCast(bits) } } });
+                return .{ move ip, .{ .val = v } };
+            },
+            .f64 => {
+                var bits: u64 = 0;
+                var i: usize = 0;
+                while (i < 8) : (i += 1) {
+                    const shift: u6 = @intCast((if (little) i else (7 - i)) * 8);
+                    bits |= @as(u64, bytes[i]) << shift;
+                }
+                ip, const v = try ip.get(.{ .float = .{ .ty = base, .storage = .{ .f64 = @bitCast(bits) } } });
+                return .{ move ip, .{ .val = v } };
+            },
+            else => return .{ move ip, .{ .unsupported = {} } },
+        },
+        .array_type => |a| {
+            const elem_ty = Type.fromInterned(a.child);
+            const elem_sz: usize = @intCast(elem_ty.abiSize(&ip, tgt));
+            var elems = ArrayList(InternPool.Index).init(gpa);
+            var i: usize = 0;
+            while (i < a.len) : (i += 1) {
+                ip, const sub = try readValueBytes(gpa, move ip, elem_ty, tgt, bytes[i * elem_sz ..][0..elem_sz]);
+                switch (sub) {
+                    .val => |ev| elems = try elems.append(ev),
+                    .unsupported => return .{ move ip, .{ .unsupported = {} } },
+                }
+            }
+            ip, const sl = try ip.addIndexSlice(elems.items());
+            ip, const v = try ip.get(.{ .aggregate = .{ .ty = base, .storage = .{ .elems = sl } } });
+            return .{ move ip, .{ .val = v } };
+        },
+        else => return .{ move ip, .{ .unsupported = {} } },
+    }
+}
+
+test "reinterpret @bitCast f32 <-> u32 and [4]u8 <-> u32" {
+    const gpa = std.testing.allocator;
+    const builtin_mod = @import("builtin");
+    var ip = try InternPool.init(gpa);
+
+    ip, const f_val = try ip.get(.{ .float = .{ .ty = .f32_type, .storage = .{ .f32 = 1.0 } } });
+    ip, const bc_res = try bitCastValue(gpa, move ip, Value.fromInterned(f_val), Type.f32, Type.u32, &builtin_mod.target);
+    try std.testing.expectEqual(@as(u64, 0x3f800000), Value.fromInterned(bc_res.val).toUnsignedInt(&ip));
+
+    ip, const arr4_ty = try ip.get(.{ .array_type = .{ .len = 4, .child = .u8_type } });
+    ip, const arr_res = try bitCastValue(gpa, move ip, Value.fromInterned(bc_res.val), Type.u32, Type.fromInterned(arr4_ty), &builtin_mod.target);
+    try std.testing.expectEqual(@as(u64, 0x3f), Value.fromInterned(arr_res.val).elemValueAt(&ip, 3).?.toUnsignedInt(&ip));
+}

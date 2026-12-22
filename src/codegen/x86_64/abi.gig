@@ -1,0 +1,1227 @@
+//! x86_64 System V AMD64, Win64, and internal calling convention ABI (`src/codegen/x86_64/abi.gig`).
+//!
+//! Pure-Gig port of `src/codegen/x86_64/abi.zig` decoupled from `Zcu` and `InternPool`
+//! via `TypeLayoutDesc` so ABI classification and register sets work standalone and
+//! integrate cleanly with `Type.gig`, `register_manager.gig`, and `CodeGen.gig`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
+
+const bits = @import("bits.gig");
+const reg_mgr = @import("../../register_manager.gig");
+const target_mod = @import("../../target.gig");
+
+pub const Register = bits.Register;
+pub const Alignment = target_mod.Alignment;
+pub const RegisterManagerFn = reg_mgr.RegisterManager;
+
+/// x86_64 parameter and return register classification classes.
+pub const Class = enum {
+    /// INTEGER: Integral and pointer types that fit into general-purpose registers.
+    integer,
+    /// SSE: Types that fit into a vector (XMM/YMM/ZMM) register.
+    sse,
+    /// SSEUP: Upper eightbytes of a multi-eightbyte vector value passed/returned in SSE/AVX.
+    sseup,
+    /// X87: Lower 64-bit mantissa of an `f80` (`long double`) returned on the x87 FPU stack.
+    x87,
+    /// X87UP: Upper 16-bit sign+exponent (+ 6 bytes padding) of an `f80`.
+    x87up,
+    /// COMPLEX_X87: C `_Complex long double` returned in `st0` + `st1`.
+    complex_x87,
+    /// NO_CLASS: Initializer class used for padding and zero-sized types.
+    none,
+    /// MEMORY: Types passed and returned in memory via the stack (hidden sret pointer on return).
+    memory,
+    /// Win64 passes 128-bit integers/floats by reference (`memory`) in args, or in `xmm0` (`sse`) on return.
+    win_i128,
+    /// An `sse` eightbyte containing a single `f32`.
+    float,
+    /// An `sse` eightbyte containing two `f32` values.
+    float_combine,
+    /// Clang boolean vector mask ABI class.
+    bool_vector_mask,
+    /// Clang passes each vector element in a separate `integer` slot.
+    integer_per_element,
+    /// Clang passes each vector element in a separate `sse` slot.
+    sse_per_element,
+    /// Clang `@Vector(3, f64)` non-AVX return convention.
+    sse_sse_x87_per_qword,
+    /// Clang splits wide vector into 16-byte `sse` chunks.
+    sse_per_xword,
+    /// Clang splits wide vector into 32-byte `sse` chunks.
+    sse_per_yword,
+    /// Clang splits wide vector into 64-byte `sse` chunks.
+    sse_per_zword,
+
+    pub const zero_bit: [8]Class = .{ .none, .none, .none, .none, .none, .none, .none, .none };
+
+    pub const one_integer: [8]Class = .{ .integer, .none, .none, .none, .none, .none, .none, .none };
+    pub const two_integers: [8]Class = .{ .integer, .integer, .none, .none, .none, .none, .none, .none };
+    pub const three_integers: [8]Class = .{ .integer, .integer, .integer, .none, .none, .none, .none, .none };
+    pub const four_integers: [8]Class = .{ .integer, .integer, .integer, .integer, .none, .none, .none, .none };
+    pub const len_integers: [8]Class = .{ .integer_per_element, .none, .none, .none, .none, .none, .none, .none };
+
+    pub const @"f16": [8]Class = @"f64";
+    pub const @"f32": [8]Class = .{ .float, .none, .none, .none, .none, .none, .none, .none };
+    pub const @"f64": [8]Class = .{ .sse, .none, .none, .none, .none, .none, .none, .none };
+    pub const @"f80": [8]Class = .{ .x87, .x87up, .none, .none, .none, .none, .none, .none };
+    pub const @"f128": [8]Class = .{ .sse, .sseup, .none, .none, .none, .none, .none, .none };
+    pub const complex_x87_slots: [8]Class = .{ .x87, .x87up, .x87, .x87up, .none, .none, .none, .none };
+
+    pub const stack: [8]Class = .{ .memory, .none, .none, .none, .none, .none, .none, .none };
+
+    pub fn isX87(class: Class) bool {
+        return switch (class) {
+            .x87, .x87up, .complex_x87 => true,
+            else => false,
+        };
+    }
+
+    pub fn isSse(class: Class) bool {
+        return switch (class) {
+            .sse, .sseup, .float, .float_combine => true,
+            else => false,
+        };
+    }
+
+    /// Maps sub-eightbyte float refinements (`.float`, `.float_combine`) to canonical `.sse`.
+    pub fn canonicalSystemV(class: Class) Class {
+        return switch (class) {
+            .float, .float_combine => .sse,
+            else => class,
+        };
+    }
+
+    /// System V AMD64 ABI eightbyte field merger rule (Section 3.2.3).
+    pub fn combineSystemV(prev_class: Class, next_class: Class) Class {
+        // "If both classes are equal, this is the resulting class."
+        if (prev_class == next_class) {
+            return if (prev_class == .float) .float_combine else prev_class;
+        }
+
+        // "If one of the classes is NO_CLASS, the resulting class is the other class."
+        if (prev_class == .none) return next_class;
+        if (next_class == .none) return prev_class;
+
+        // "If one of the classes is MEMORY, the result is the MEMORY class."
+        if (prev_class == .memory or next_class == .memory) return .memory;
+
+        // "If one of the classes is INTEGER, the result is the INTEGER."
+        if (prev_class == .integer or next_class == .integer) return .integer;
+
+        // "If one of the classes is X87, X87UP, COMPLEX_X87 class, MEMORY is used as class."
+        if (prev_class.isX87() or next_class.isX87()) return .memory;
+
+        // "Otherwise class SSE is used."
+        return .sse;
+    }
+};
+
+pub const Context = enum {
+    ret,
+    arg,
+    other,
+};
+
+pub const ContainerLayout = enum {
+    auto,
+    @"extern",
+    @"packed",
+};
+
+/// Target architecture, OS, and ISA feature flags affecting x86_64 C ABI classification.
+pub const TargetFeatures = struct {
+    arch: std.Target.Cpu.Arch = .x86_64,
+    os_tag: std.Target.Os.Tag = .linux,
+    soft_float: bool = false,
+    avx: bool = false,
+    avx512f: bool = false,
+
+    pub const default: TargetFeatures = .{};
+
+    pub fn fromTarget(t: &std.Target) TargetFeatures {
+        return .{
+            .arch = t.cpu.arch,
+            .os_tag = t.os.tag,
+        };
+    }
+};
+
+/// Zcu-independent type layout descriptor for System V AMD64 and Win64 ABI classification.
+pub const TypeLayoutDesc = struct {
+    kind: Kind,
+    size: u64,
+    alignment: Alignment,
+
+    pub const PtrKind = enum {
+        single,
+        slice,
+    };
+
+    pub const StructField = struct {
+        ty: TypeLayoutDesc,
+        /// Explicit field `align(...)` override, or `.none` to use `ty.alignment`.
+        alignment: Alignment = .none,
+        /// Optional explicit byte offset (e.g. from C `#pragma pack`); if `null`, aligned sequentially.
+        offset: ?u64 = null,
+    };
+
+    pub const StructDesc = struct {
+        layout: ContainerLayout = .@"extern",
+        fields: []StructField = &.{},
+    };
+
+    pub const UnionDesc = struct {
+        layout: ContainerLayout = .@"extern",
+        fields: []TypeLayoutDesc = &.{},
+    };
+
+    pub const ArrayDesc = struct {
+        len: u64,
+        elem: &TypeLayoutDesc,
+    };
+
+    pub const VectorDesc = struct {
+        len: u32,
+        elem: &TypeLayoutDesc,
+    };
+
+    pub const OptionalDesc = struct {
+        /// `true` when null-pointer-optimized (`?&T`, `?fn`, etc.) so ABI layout equals `child`.
+        repr_is_payload: bool,
+        child: &TypeLayoutDesc,
+    };
+
+    pub const Kind = union(enum) {
+        void_type,
+        bool_type,
+        int: u16,
+        enum_type: u16,
+        error_set: u16,
+        float: u16,
+        pointer: PtrKind,
+        vector: VectorDesc,
+        optional: OptionalDesc,
+        array: ArrayDesc,
+        @"struct": StructDesc,
+        @"union": UnionDesc,
+        error_union,
+        complex_x87,
+    };
+
+    pub const void_val: TypeLayoutDesc = .{
+        .kind = .void_type,
+        .size = 0,
+        .alignment = .@"1",
+    };
+
+    pub const bool_val: TypeLayoutDesc = .{
+        .kind = .bool_type,
+        .size = 1,
+        .alignment = .@"1",
+    };
+
+    pub const ptr: TypeLayoutDesc = .{
+        .kind = .{ .pointer = .single },
+        .size = 8,
+        .alignment = .@"8",
+    };
+
+    pub const slice: TypeLayoutDesc = .{
+        .kind = .{ .pointer = .slice },
+        .size = 16,
+        .alignment = .@"8",
+    };
+
+    pub const complex_f80: TypeLayoutDesc = .{
+        .kind = .complex_x87,
+        .size = 32,
+        .alignment = .@"16",
+    };
+
+    pub fn int(bits_count: u16) TypeLayoutDesc {
+        if (bits_count == 0) {
+            return .{ .kind = .{ .int = 0 }, .size = 0, .alignment = .@"1" };
+        }
+        const raw_bytes: u64 = (bits_count + 7) / 8;
+        const natural_align_bytes: u64 = if (raw_bytes <= 1)
+            1
+        else if (raw_bytes <= 2)
+            2
+        else if (raw_bytes <= 4)
+            4
+        else if (raw_bytes <= 8)
+            8
+        else
+            16;
+        const abi_size = mem.alignForward(u64, raw_bytes, natural_align_bytes);
+        return .{
+            .kind = .{ .int = bits_count },
+            .size = abi_size,
+            .alignment = Alignment.fromNonzeroByteUnits(natural_align_bytes),
+        };
+    }
+
+    pub fn enumBits(bits_count: u16) TypeLayoutDesc {
+        const base = int(bits_count);
+        return .{
+            .kind = .{ .enum_type = bits_count },
+            .size = base.size,
+            .alignment = base.alignment,
+        };
+    }
+
+    pub fn errorSetBits(bits_count: u16) TypeLayoutDesc {
+        const base = int(bits_count);
+        return .{
+            .kind = .{ .error_set = bits_count },
+            .size = base.size,
+            .alignment = base.alignment,
+        };
+    }
+
+    pub fn float(bits_count: u16) TypeLayoutDesc {
+        return switch (bits_count) {
+            16 => .{ .kind = .{ .float = 16 }, .size = 2, .alignment = .@"2" },
+            32 => .{ .kind = .{ .float = 32 }, .size = 4, .alignment = .@"4" },
+            64 => .{ .kind = .{ .float = 64 }, .size = 8, .alignment = .@"8" },
+            80 => .{ .kind = .{ .float = 80 }, .size = 16, .alignment = .@"16" },
+            128 => .{ .kind = .{ .float = 128 }, .size = 16, .alignment = .@"16" },
+            else => unreachable,
+        };
+    }
+
+    /// Constructs a C `extern struct` descriptor, computing natural size and alignment from `fields`.
+    pub fn externStruct(fields: []StructField) TypeLayoutDesc {
+        var offset: u64 = 0;
+        var max_align: Alignment = .@"1";
+        for (fields) |f| {
+            const eff_align = if (f.alignment == .none) f.ty.alignment else f.alignment;
+            max_align = max_align.maxStrict(eff_align);
+            const field_off = if (f.offset) |explicit_off| explicit_off else eff_align.forward(offset);
+            offset = field_off + f.ty.size;
+        }
+        const total_size = if (fields.len == 0) 0 else max_align.forward(offset);
+        return .{
+            .kind = .{ .@"struct" = .{ .layout = .@"extern", .fields = fields } },
+            .size = total_size,
+            .alignment = max_align,
+        };
+    }
+
+    pub fn externStructExplicit(size: u64, alignment: Alignment, fields: []StructField) TypeLayoutDesc {
+        return .{
+            .kind = .{ .@"struct" = .{ .layout = .@"extern", .fields = fields } },
+            .size = size,
+            .alignment = alignment,
+        };
+    }
+
+    pub fn packedStruct(size: u64, alignment: Alignment) TypeLayoutDesc {
+        return .{
+            .kind = .{ .@"struct" = .{ .layout = .@"packed", .fields = &.{} } },
+            .size = size,
+            .alignment = alignment,
+        };
+    }
+
+    /// Constructs a C `extern union` descriptor, computing size and alignment from `fields`.
+    pub fn externUnion(fields: []TypeLayoutDesc) TypeLayoutDesc {
+        var max_size: u64 = 0;
+        var max_align: Alignment = .@"1";
+        for (fields) |f| {
+            max_size = @max(max_size, f.size);
+            max_align = max_align.maxStrict(f.alignment);
+        }
+        const total_size = if (fields.len == 0) 0 else max_align.forward(max_size);
+        return .{
+            .kind = .{ .@"union" = .{ .layout = .@"extern", .fields = fields } },
+            .size = total_size,
+            .alignment = max_align,
+        };
+    }
+
+    pub fn packedUnion(size: u64, alignment: Alignment) TypeLayoutDesc {
+        return .{
+            .kind = .{ .@"union" = .{ .layout = .@"packed", .fields = &.{} } },
+            .size = size,
+            .alignment = alignment,
+        };
+    }
+
+    pub fn array(len: u64, elem: &TypeLayoutDesc) TypeLayoutDesc {
+        return .{
+            .kind = .{ .array = .{ .len = len, .elem = elem } },
+            .size = elem.size * len,
+            .alignment = elem.alignment,
+        };
+    }
+
+    pub fn vector(len: u32, elem: &TypeLayoutDesc) TypeLayoutDesc {
+        const raw_size: u64 = if (elem.kind == .bool_type)
+            (len + 7) / 8
+        else
+            elem.size * len;
+        const vec_align_bytes: u64 = if (raw_size == 0)
+            1
+        else if (raw_size <= 16)
+            math.ceilPowerOfTwoAssert(u64, raw_size)
+        else if (raw_size <= 32)
+            32
+        else
+            64;
+        return .{
+            .kind = .{ .vector = .{ .len = len, .elem = elem } },
+            .size = if (raw_size == 0) 0 else mem.alignForward(u64, raw_size, @min(vec_align_bytes, elem.alignment.toByteUnits().?)),
+            .alignment = Alignment.fromNonzeroByteUnits(vec_align_bytes),
+        };
+    }
+
+    pub fn optionalPtr(child: &TypeLayoutDesc) TypeLayoutDesc {
+        return .{
+            .kind = .{ .optional = .{ .repr_is_payload = true, .child = child } },
+            .size = child.size,
+            .alignment = child.alignment,
+        };
+    }
+
+    pub fn optionalValue(child: &TypeLayoutDesc, size: u64, alignment: Alignment) TypeLayoutDesc {
+        return .{
+            .kind = .{ .optional = .{ .repr_is_payload = false, .child = child } },
+            .size = size,
+            .alignment = alignment,
+        };
+    }
+
+    pub fn isRuntimeFloat(desc: TypeLayoutDesc) bool {
+        return desc.kind == .float;
+    }
+};
+
+/// Classifies `init_desc` according to the Microsoft x64 (Win64) calling convention.
+pub fn classifyWin64(init_desc: TypeLayoutDesc, features: TargetFeatures, ctx: Context) Class {
+    var cur = init_desc;
+    while (true) {
+        return switch (cur.kind) {
+            .void_type => .none,
+            .bool_type,
+            .pointer,
+            .int,
+            .enum_type,
+            .error_set,
+            .@"struct",
+            .@"union",
+            .optional,
+            .array,
+            .error_union,
+            => switch (cur.size) {
+                0 => .none,
+                1, 2, 4, 8 => .integer,
+                else => switch (cur.kind) {
+                    .int => .win_i128,
+                    .@"struct" => |s| if (s.layout != .@"packed" or features.soft_float) .memory else .win_i128,
+                    .@"union" => |u| if (u.layout != .@"packed" or features.soft_float) .memory else .win_i128,
+                    else => .memory,
+                },
+            },
+            .complex_x87 => .memory,
+            .float => |float_bits| switch (float_bits) {
+                16, 32, 64 => if (features.soft_float) .integer else .sse,
+                80 => .memory,
+                128 => if (features.soft_float) .memory else .win_i128,
+                else => unreachable,
+            },
+            .vector => |vec| {
+                if (vec.len == 0) return .none;
+                const elem_ty = vec.elem.*;
+                if (vec.len == 1) {
+                    cur = elem_ty;
+                    continue;
+                }
+                const reg_size: u64, const split_class: Class = if (features.avx512f)
+                    .{ 64, .sse_per_zword }
+                else if (features.avx)
+                    .{ 32, .sse_per_yword }
+                else
+                    .{ 16, .sse_per_xword };
+
+                if (elem_ty.kind == .bool_type) {
+                    if (vec.len > reg_size) return if (ctx == .arg) .integer_per_element else .memory;
+                    return .bool_vector_mask;
+                }
+                const elem_size = elem_ty.size;
+                const unaligned_size = elem_size * vec.len;
+                if ((unaligned_size <= 8 or unaligned_size > reg_size) and !math.isPowerOfTwo(vec.len)) {
+                    if (ctx == .ret and vec.len > Win64.c_abi_int_return_regs.len) return .memory;
+                    if (!elem_ty.isRuntimeFloat()) return .integer_per_element;
+                    if (ctx == .ret and vec.len > 2 and elem_size == 8) return .sse_sse_x87_per_qword;
+                    return .sse_per_element;
+                }
+                if (unaligned_size <= reg_size) return if (ctx == .arg) .memory else .sse;
+                if (ctx == .ret and unaligned_size > reg_size * Win64.c_abi_sse_return_regs.len) return .memory;
+                return split_class;
+            },
+        };
+    }
+}
+
+pub const classifyWindows = classifyWin64;
+
+pub fn classifyWin64Target(desc: TypeLayoutDesc, t: &std.Target, ctx: Context) Class {
+    return classifyWin64(desc, TargetFeatures.fromTarget(t), ctx);
+}
+
+/// Classifies `desc` into up to 8 eightbyte slots according to the System V AMD64 psABI.
+/// Unused trailing slots are `.none`.
+pub fn classifySystemV(desc: TypeLayoutDesc, features: TargetFeatures, ctx: Context) [8]Class {
+    switch (desc.kind) {
+        .void_type => return Class.zero_bit,
+        .bool_type => return Class.one_integer,
+        .int, .enum_type, .error_set => |bits_count| {
+            if (bits_count == 0) return Class.zero_bit;
+            if (bits_count <= 64 * 1) return Class.one_integer;
+            if (bits_count <= 64 * 2) return Class.two_integers;
+            if (bits_count <= 64 * 3) return Class.three_integers;
+            if (bits_count <= 64 * 4) return Class.four_integers;
+            return Class.stack;
+        },
+        .float => |float_bits| if (features.soft_float) switch (float_bits) {
+            16, 32, 64 => return Class.one_integer,
+            80, 128 => return Class.two_integers,
+            else => unreachable,
+        } else switch (float_bits) {
+            16 => {
+                if (ctx == .other) return Class.stack;
+                return Class.f16;
+            },
+            32 => return Class.f32,
+            64 => return Class.f64,
+            80 => return Class.f80,
+            128 => return Class.f128,
+            else => unreachable,
+        },
+        .complex_x87 => return if (ctx == .ret) Class.complex_x87_slots else Class.stack,
+        .pointer => |ptr_kind| return switch (ptr_kind) {
+            .slice => Class.two_integers,
+            .single => Class.one_integer,
+        },
+        .vector => |vec| {
+            if (vec.len == 0) return Class.zero_bit;
+            const elem_ty = vec.elem.*;
+            if (elem_ty.kind == .bool_type) {
+                if (vec.len <= 32) return Class.one_integer;
+                if (vec.len <= 64) return Class.f64;
+                if (ctx != .arg) return Class.stack;
+                if (vec.len <= 128) return Class.len_integers;
+                if (vec.len <= 256 and features.avx) return Class.len_integers;
+                if (vec.len <= 512 and features.avx512f) return Class.len_integers;
+                return Class.stack;
+            }
+            if (elem_ty.kind == .float and elem_ty.kind.float == 80) {
+                return switch (vec.len) {
+                    1 => Class.f80,
+                    2 => Class.complex_x87_slots,
+                    else => Class.stack,
+                };
+            }
+            const unaligned_size = elem_ty.size * vec.len;
+            if (unaligned_size <= 4) return Class.one_integer;
+            if (unaligned_size == 8 and vec.len == 1) {
+                if (ctx == .arg and elem_ty.isRuntimeFloat()) return Class.stack;
+                if (ctx != .other and !elem_ty.isRuntimeFloat() and features.os_tag == .freebsd) {
+                    return Class.one_integer;
+                }
+            }
+            if (unaligned_size <= 8 * 1) return .{ .sse, .none, .none, .none, .none, .none, .none, .none };
+            if (unaligned_size <= 8 * 2) return .{ .sse, .sseup, .none, .none, .none, .none, .none, .none };
+            if (!features.avx) {
+                if (ctx == .ret) {
+                    switch (unaligned_size) {
+                        8 * 3 => if (vec.len == 3) {
+                            return if (elem_ty.isRuntimeFloat())
+                                .{ .sse_sse_x87_per_qword, .none, .none, .none, .none, .none, .none, .none }
+                            else
+                                Class.len_integers;
+                        },
+                        8 * 2 * 2, 8 * 2 * 4 => return .{ .sse_per_xword, .none, .none, .none, .none, .none, .none, .none },
+                        else => {},
+                    }
+                }
+                return Class.stack;
+            }
+            if (unaligned_size <= 8 * 3) return .{ .sse, .sseup, .sseup, .none, .none, .none, .none, .none };
+            if (unaligned_size <= 8 * 4) return .{ .sse, .sseup, .sseup, .sseup, .none, .none, .none, .none };
+            if (!features.avx512f) {
+                if (ctx == .ret) {
+                    switch (unaligned_size) {
+                        8 * 4 * 2, 8 * 4 * 4 => return .{ .sse_per_yword, .none, .none, .none, .none, .none, .none, .none },
+                        else => {},
+                    }
+                }
+                return Class.stack;
+            }
+            if (unaligned_size <= 8 * 5) return .{ .sse, .sseup, .sseup, .sseup, .sseup, .none, .none, .none };
+            if (unaligned_size <= 8 * 6) return .{ .sse, .sseup, .sseup, .sseup, .sseup, .sseup, .none, .none };
+            if (unaligned_size <= 8 * 7) return .{ .sse, .sseup, .sseup, .sseup, .sseup, .sseup, .sseup, .none };
+            if (unaligned_size <= 8 * 8) return .{ .sse, .sseup, .sseup, .sseup, .sseup, .sseup, .sseup, .sseup };
+            if (ctx == .ret) {
+                switch (unaligned_size) {
+                    8 * 8 * 2, 8 * 8 * 4 => return .{ .sse_per_zword, .none, .none, .none, .none, .none, .none, .none },
+                    else => {},
+                }
+            }
+            return Class.stack;
+        },
+        .optional => |opt| {
+            if (opt.repr_is_payload) {
+                return classifySystemV(opt.child.*, features, ctx);
+            }
+            return Class.stack;
+        },
+        .error_union => return Class.stack,
+        .@"struct" => |s| {
+            if (desc.size == 0) return Class.zero_bit;
+            switch (s.layout) {
+                .auto => return Class.stack,
+                .@"packed" => {
+                    if (desc.size <= 8) return Class.one_integer;
+                    if (desc.size <= 16) return Class.two_integers;
+                    return Class.stack;
+                },
+                .@"extern" => {},
+            }
+            if (desc.size > 64) return Class.stack;
+
+            const merged, _ = classifySystemVStruct(Class.zero_bit, 0, desc, s, features);
+            return finishAggregateSystemV(merged, desc.size);
+        },
+        .@"union" => |u| {
+            if (desc.size == 0) return Class.zero_bit;
+            switch (u.layout) {
+                .auto => return Class.stack,
+                .@"packed" => {
+                    if (desc.size <= 8) return Class.one_integer;
+                    if (desc.size <= 16) return Class.two_integers;
+                    return Class.stack;
+                },
+                .@"extern" => {},
+            }
+            if (desc.size > 64) return Class.stack;
+
+            const merged, _ = classifySystemVUnion(Class.zero_bit, 0, desc, u, features);
+            return finishAggregateSystemV(merged, desc.size);
+        },
+        .array => {
+            if (desc.size == 0) return Class.zero_bit;
+            if (desc.size <= 8) return Class.one_integer;
+            if (desc.size <= 16) return Class.two_integers;
+            return Class.stack;
+        },
+    }
+}
+
+pub fn classifySystemVTarget(desc: TypeLayoutDesc, t: &std.Target, ctx: Context) [8]Class {
+    return classifySystemV(desc, TargetFeatures.fromTarget(t), ctx);
+}
+
+fn finishAggregateSystemV(merged: [8]Class, ty_size: u64) [8]Class {
+    var result = merged;
+
+    // "If one of the classes is MEMORY, the whole argument is passed in memory."
+    // "If X87UP is not preceded by X87, the whole argument is passed in memory."
+    for (result, 0..) |class, i| {
+        switch (class) {
+            .memory => return Class.stack,
+            .x87up => if (i == 0 or result[i - 1] != .x87) return Class.stack,
+            else => {},
+        }
+    }
+
+    // "If the size of the aggregate exceeds two eightbytes and the first eightbyte
+    // isn't SSE or any other eightbyte isn't SSEUP, the whole argument is passed in memory."
+    if (ty_size > 16) {
+        if (result[0] != .sse) return Class.stack;
+        for (result[1..]) |c| {
+            if (c != .sseup and c != .none) return Class.stack;
+        }
+    }
+
+    // "If SSEUP is not preceded by SSE or SSEUP, it is converted to SSE."
+    var i: usize = 0;
+    while (i < result.len) : (i += 1) {
+        switch (result[i]) {
+            .sseup => {
+                if (i == 0 or (result[i - 1] != .sse and result[i - 1] != .sseup)) {
+                    result[i] = .sse;
+                }
+            },
+            .float => {
+                if (i + 1 < result.len and result[i + 1] != .none) {
+                    result[i] = .float_combine;
+                }
+            },
+            else => {},
+        }
+    }
+    return result;
+}
+
+fn classifySystemVStruct(
+    init_result: [8]Class,
+    starting_byte_offset: u64,
+    struct_desc: TypeLayoutDesc,
+    s: TypeLayoutDesc.StructDesc,
+    features: TargetFeatures,
+) ([8]Class, u64) {
+    var result = init_result;
+    var byte_offset = starting_byte_offset;
+
+    for (s.fields) |field| {
+        const field_ty = field.ty;
+        const eff_align = if (field.alignment == .none) field_ty.alignment else field.alignment;
+        if (field.offset) |explicit_off| {
+            byte_offset = starting_byte_offset + explicit_off;
+            // Unaligned field forces MEMORY per System V ABI Section 3.2.3.
+            if (!field_ty.alignment.check(byte_offset)) {
+                return .{ Class.stack, starting_byte_offset + struct_desc.size };
+            }
+        } else {
+            byte_offset = eff_align.forward(byte_offset);
+        }
+
+        switch (field_ty.kind) {
+            .@"struct" => |nested_s| if (nested_s.layout == .@"extern") {
+                result, byte_offset = classifySystemVStruct(result, byte_offset, field_ty, nested_s, features);
+                continue;
+            },
+            .@"union" => |nested_u| if (nested_u.layout == .@"extern") {
+                result, byte_offset = classifySystemVUnion(result, byte_offset, field_ty, nested_u, features);
+                continue;
+            },
+            .array => |nested_arr| {
+                result, byte_offset = classifySystemVArray(result, byte_offset, field_ty, nested_arr, features);
+                continue;
+            },
+            else => {},
+        }
+
+        const field_full = classifySystemV(field_ty, features, .other);
+        const field_classes = mem.sliceTo(&field_full, .none);
+        const start_slot: usize = @intCast(byte_offset / 8);
+        for (field_classes, 0..) |fc, slot_off| {
+            if (start_slot + slot_off >= result.len) {
+                return .{ Class.stack, starting_byte_offset + struct_desc.size };
+            }
+            result[start_slot + slot_off] = result[start_slot + slot_off].combineSystemV(fc);
+        }
+        byte_offset += field_ty.size;
+    }
+
+    return .{ result, starting_byte_offset + struct_desc.size };
+}
+
+fn classifySystemVUnion(
+    init_result: [8]Class,
+    starting_byte_offset: u64,
+    union_desc: TypeLayoutDesc,
+    u: TypeLayoutDesc.UnionDesc,
+    features: TargetFeatures,
+) ([8]Class, u64) {
+    var result = init_result;
+    const start_slot: usize = @intCast(starting_byte_offset / 8);
+
+    for (u.fields) |field_ty| {
+        switch (field_ty.kind) {
+            .@"struct" => |nested_s| if (nested_s.layout == .@"extern") {
+                result, _ = classifySystemVStruct(result, starting_byte_offset, field_ty, nested_s, features);
+                continue;
+            },
+            .@"union" => |nested_u| if (nested_u.layout == .@"extern") {
+                result, _ = classifySystemVUnion(result, starting_byte_offset, field_ty, nested_u, features);
+                continue;
+            },
+            .array => |nested_arr| {
+                result, _ = classifySystemVArray(result, starting_byte_offset, field_ty, nested_arr, features);
+                continue;
+            },
+            else => {},
+        }
+
+        const field_full = classifySystemV(field_ty, features, .other);
+        const field_classes = mem.sliceTo(&field_full, .none);
+        for (field_classes, 0..) |fc, slot_off| {
+            if (start_slot + slot_off >= result.len) {
+                return .{ Class.stack, starting_byte_offset + union_desc.size };
+            }
+            result[start_slot + slot_off] = result[start_slot + slot_off].combineSystemV(fc);
+        }
+    }
+
+    return .{ result, starting_byte_offset + union_desc.size };
+}
+
+fn classifySystemVArray(
+    init_result: [8]Class,
+    starting_byte_offset: u64,
+    array_desc: TypeLayoutDesc,
+    arr: TypeLayoutDesc.ArrayDesc,
+    features: TargetFeatures,
+) ([8]Class, u64) {
+    var result = init_result;
+    const elem_ty = arr.elem.*;
+    const elem_full = classifySystemV(elem_ty, features, .other);
+    const field_classes = mem.sliceTo(&elem_full, .none);
+
+    var byte_offset = starting_byte_offset;
+    var idx: u64 = 0;
+    while (idx < arr.len) : (idx += 1) {
+        const start_slot: usize = @intCast(byte_offset / 8);
+        for (field_classes, 0..) |fc, slot_off| {
+            if (start_slot + slot_off >= result.len) {
+                return .{ Class.stack, starting_byte_offset + array_desc.size };
+            }
+            result[start_slot + slot_off] = result[start_slot + slot_off].combineSystemV(fc);
+        }
+        byte_offset += elem_ty.size;
+    }
+
+    const final_byte_offset = starting_byte_offset + array_desc.size;
+    assert(final_byte_offset == byte_offset);
+    return .{ result, final_byte_offset };
+}
+
+// ---- Calling Convention Register Lists & RegisterManager --------------------
+
+pub const gp_regs = [_]Register{
+    .rax, .rdx, .rbx, .rcx, .rsi, .rdi, .r8, .r9, .r10, .r11, .r12, .r13, .r14, .r15,
+};
+pub const x87_regs = [_]Register{
+    .st0, .st1, .st2, .st3, .st4, .st5, .st6, .st7,
+};
+pub const sse_avx_regs = [_]Register{
+    .ymm0, .ymm1, .ymm2,  .ymm3,  .ymm4,  .ymm5,  .ymm6,  .ymm7,
+    .ymm8, .ymm9, .ymm10, .ymm11, .ymm12, .ymm13, .ymm14, .ymm15,
+};
+pub const allocatable_regs = gp_regs ++ x87_regs[0 .. x87_regs.len - 1] ++ sse_avx_regs;
+
+pub const zigcc = struct {
+    pub const stack_align: ?Alignment = null;
+    pub const return_in_regs = true;
+    pub const params_in_regs = true;
+
+    const volatile_gpr = gp_regs.len - 5;
+    const volatile_x87 = x87_regs.len - 1;
+    const volatile_sse = sse_avx_regs.len;
+
+    /// Excludes `.rsp` and `.rbp` which are reserved for stack/frame tracking.
+    pub const callee_preserved_regs = gp_regs[volatile_gpr..] ++ x87_regs[volatile_x87 .. x87_regs.len - 1] ++ sse_avx_regs[volatile_sse..];
+    pub const caller_preserved_regs = gp_regs[0..volatile_gpr] ++ x87_regs[0..volatile_x87] ++ sse_avx_regs[0..volatile_sse];
+
+    pub const int_param_regs = gp_regs[0 .. volatile_gpr - 1];
+    pub const x87_param_regs = x87_regs[0..volatile_x87];
+    pub const sse_param_regs = sse_avx_regs[0 .. volatile_sse / 2];
+    pub const int_return_regs = gp_regs[0..volatile_gpr];
+    pub const x87_return_regs = x87_regs[0..volatile_x87];
+    pub const sse_return_regs = sse_avx_regs[0..volatile_gpr];
+};
+
+pub const SysV = struct {
+    /// Excludes `.rsp` and `.rbp` which are reserved for stack/frame tracking.
+    pub const callee_preserved_regs = [_]Register{ .rbx, .r12, .r13, .r14, .r15 };
+    pub const caller_preserved_regs = [_]Register{ .rax, .rcx, .rdx, .rsi, .rdi, .r8, .r9, .r10, .r11 } ++ x87_regs ++ sse_avx_regs;
+
+    pub const c_abi_int_param_regs = [_]Register{ .rdi, .rsi, .rdx, .rcx, .r8, .r9 };
+    pub const c_abi_x87_param_regs = x87_regs[0..0];
+    pub const c_abi_sse_param_regs = sse_avx_regs[0..8];
+    pub const c_abi_int_return_regs = [_]Register{ .rax, .rdx, .rcx };
+    pub const c_abi_x87_return_regs = x87_regs[0..2];
+    pub const c_abi_sse_return_regs = sse_avx_regs[0..4];
+};
+
+pub const Win64 = struct {
+    /// Excludes `.rsp` and `.rbp` which are reserved for stack/frame tracking.
+    pub const callee_preserved_regs = [_]Register{ .rbx, .rsi, .rdi, .r12, .r13, .r14, .r15 };
+    pub const caller_preserved_regs = [_]Register{ .rax, .rcx, .rdx, .r8, .r9, .r10, .r11 } ++ x87_regs ++ sse_avx_regs;
+
+    pub const c_abi_int_param_regs = [_]Register{ .rcx, .rdx, .r8, .r9 };
+    pub const c_abi_x87_param_regs = x87_regs[0..0];
+    pub const c_abi_sse_param_regs = sse_avx_regs[0..4];
+    pub const c_abi_int_return_regs = [_]Register{ .rax, .rdx, .rcx };
+    pub const c_abi_x87_return_regs = x87_regs[0..1];
+    pub const c_abi_sse_return_regs = sse_avx_regs[0..4];
+};
+
+pub fn getCalleePreservedRegs(cc: std.lang.CallingConvention.Tag) []Register {
+    return switch (cc) {
+        .auto => zigcc.callee_preserved_regs,
+        .x86_64_sysv => &SysV.callee_preserved_regs,
+        .x86_64_win => &Win64.callee_preserved_regs,
+        else => unreachable,
+    };
+}
+
+pub fn getCallerPreservedRegs(cc: std.lang.CallingConvention.Tag) []Register {
+    return switch (cc) {
+        .auto => zigcc.caller_preserved_regs,
+        .x86_64_sysv => &SysV.caller_preserved_regs,
+        .x86_64_win => &Win64.caller_preserved_regs,
+        else => unreachable,
+    };
+}
+
+pub fn getCAbiIntParamRegs(cc: std.lang.CallingConvention.Tag) []Register {
+    return switch (cc) {
+        .auto => zigcc.int_param_regs,
+        .x86_64_sysv => &SysV.c_abi_int_param_regs,
+        .x86_64_win => &Win64.c_abi_int_param_regs,
+        else => unreachable,
+    };
+}
+
+pub fn getCAbiX87ParamRegs(cc: std.lang.CallingConvention.Tag) []Register {
+    return switch (cc) {
+        .auto => zigcc.x87_param_regs,
+        .x86_64_sysv => SysV.c_abi_x87_param_regs,
+        .x86_64_win => Win64.c_abi_x87_param_regs,
+        else => unreachable,
+    };
+}
+
+pub fn getCAbiSseParamRegs(cc: std.lang.CallingConvention.Tag, arch: std.Target.Cpu.Arch) []Register {
+    return switch (cc) {
+        .auto => switch (arch) {
+            .x86 => zigcc.sse_param_regs[0 .. zigcc.sse_param_regs.len / 2],
+            .x86_64 => zigcc.sse_param_regs,
+            else => unreachable,
+        },
+        .x86_64_sysv => SysV.c_abi_sse_param_regs,
+        .x86_64_win => Win64.c_abi_sse_param_regs,
+        else => unreachable,
+    };
+}
+
+pub fn getCAbiIntReturnRegs(cc: std.lang.CallingConvention.Tag) []Register {
+    return switch (cc) {
+        .auto => zigcc.int_return_regs,
+        .x86_64_sysv => &SysV.c_abi_int_return_regs,
+        .x86_64_win => &Win64.c_abi_int_return_regs,
+        else => unreachable,
+    };
+}
+
+pub fn getCAbiX87ReturnRegs(cc: std.lang.CallingConvention.Tag) []Register {
+    return switch (cc) {
+        .auto => zigcc.x87_return_regs,
+        .x86_64_sysv => SysV.c_abi_x87_return_regs,
+        .x86_64_win => Win64.c_abi_x87_return_regs,
+        else => unreachable,
+    };
+}
+
+pub fn getCAbiSseReturnRegs(cc: std.lang.CallingConvention.Tag) []Register {
+    return switch (cc) {
+        .auto => zigcc.sse_return_regs,
+        .x86_64_sysv => SysV.c_abi_sse_return_regs,
+        .x86_64_win => Win64.c_abi_sse_return_regs,
+        else => unreachable,
+    };
+}
+
+pub fn getCAbiLinkerScratchReg(cc: std.lang.CallingConvention.Tag) Register {
+    return switch (cc) {
+        .auto => zigcc.int_return_regs[zigcc.int_return_regs.len - 1],
+        .x86_64_sysv => SysV.c_abi_int_return_regs[0],
+        .x86_64_win => Win64.c_abi_int_return_regs[0],
+        else => unreachable,
+    };
+}
+
+pub fn RegisterManagerFor(comptime InstIndex: type) type {
+    return RegisterManagerFn(allocatable_regs, InstIndex);
+}
+
+pub const RegisterManager = RegisterManagerFor(u32);
+pub const RegisterBitSet = RegisterManager.RegisterBitSet;
+
+pub const RegisterClass = struct {
+    pub const gp: RegisterBitSet = blk: {
+        var set = RegisterBitSet.empty;
+        for (allocatable_regs, 0..) |reg, index| {
+            if (reg.isClass(.general_purpose)) set = set.set(index);
+        }
+        break :blk set;
+    };
+
+    pub const gphi: RegisterBitSet = blk: {
+        var set = RegisterBitSet.empty;
+        for (allocatable_regs, 0..) |reg, index| {
+            if (reg.isClass(.gphi)) set = set.set(index);
+        }
+        break :blk set;
+    };
+
+    pub const x87: RegisterBitSet = blk: {
+        var set = RegisterBitSet.empty;
+        for (allocatable_regs, 0..) |reg, index| {
+            if (reg.isClass(.x87)) set = set.set(index);
+        }
+        break :blk set;
+    };
+
+    pub const sse: RegisterBitSet = blk: {
+        var set = RegisterBitSet.empty;
+        for (allocatable_regs, 0..) |reg, index| {
+            if (reg.isClass(.sse)) set = set.set(index);
+        }
+        break :blk set;
+    };
+};
+
+// ---- Unit Tests -------------------------------------------------------------
+
+test "System V AMD64 scalar integer, pointer, slice, float, and vector classification" {
+    const sysv = TargetFeatures.default;
+
+    // Zero-sized, boolean, integers, pointers, slices
+    try testing.expectEqual(Class.zero_bit, classifySystemV(.void_val, sysv, .arg));
+    try testing.expectEqual(Class.zero_bit, classifySystemV(TypeLayoutDesc.int(0), sysv, .arg));
+    try testing.expectEqual(Class.one_integer, classifySystemV(.bool_val, sysv, .arg));
+    try testing.expectEqual(Class.one_integer, classifySystemV(TypeLayoutDesc.int(8), sysv, .arg));
+    try testing.expectEqual(Class.one_integer, classifySystemV(TypeLayoutDesc.int(32), sysv, .arg));
+    try testing.expectEqual(Class.one_integer, classifySystemV(TypeLayoutDesc.int(64), sysv, .ret));
+    try testing.expectEqual(Class.two_integers, classifySystemV(TypeLayoutDesc.int(128), sysv, .arg));
+    try testing.expectEqual(Class.three_integers, classifySystemV(TypeLayoutDesc.int(192), sysv, .arg));
+    try testing.expectEqual(Class.four_integers, classifySystemV(TypeLayoutDesc.int(256), sysv, .arg));
+    try testing.expectEqual(Class.stack, classifySystemV(TypeLayoutDesc.int(512), sysv, .arg));
+    try testing.expectEqual(Class.one_integer, classifySystemV(.ptr, sysv, .arg));
+    try testing.expectEqual(Class.two_integers, classifySystemV(.slice, sysv, .arg));
+
+    // Null-pointer-optimized optional `?&T` vs tagged value optional `?u64`
+    const ptr_desc = TypeLayoutDesc.ptr;
+    try testing.expectEqual(Class.one_integer, classifySystemV(TypeLayoutDesc.optionalPtr(&ptr_desc), sysv, .arg));
+    const u64_desc = TypeLayoutDesc.int(64);
+    try testing.expectEqual(Class.stack, classifySystemV(TypeLayoutDesc.optionalValue(&u64_desc, 16, .@"8"), sysv, .arg));
+
+    // Floating-point & soft-float override
+    try testing.expectEqual(Class.f32, classifySystemV(TypeLayoutDesc.float(32), sysv, .arg));
+    try testing.expect(classifySystemV(TypeLayoutDesc.float(32), sysv, .arg)[0].isSse());
+    try testing.expectEqual(Class.sse, classifySystemV(TypeLayoutDesc.float(32), sysv, .arg)[0].canonicalSystemV());
+    try testing.expectEqual(Class.f64, classifySystemV(TypeLayoutDesc.float(64), sysv, .ret));
+    try testing.expectEqual(Class.f80, classifySystemV(TypeLayoutDesc.float(80), sysv, .ret));
+    try testing.expectEqual(Class.f128, classifySystemV(TypeLayoutDesc.float(128), sysv, .arg));
+    try testing.expectEqual(Class.complex_x87_slots, classifySystemV(.complex_f80, sysv, .ret));
+    try testing.expectEqual(Class.stack, classifySystemV(.complex_f80, sysv, .arg));
+
+    const soft = TargetFeatures{ .soft_float = true };
+    try testing.expectEqual(Class.one_integer, classifySystemV(TypeLayoutDesc.float(64), soft, .arg));
+    try testing.expectEqual(Class.two_integers, classifySystemV(TypeLayoutDesc.float(128), soft, .arg));
+
+    // 128-bit and 256-bit SIMD vectors with and without AVX
+    const f32_desc = TypeLayoutDesc.float(32);
+    const vec4_f32 = TypeLayoutDesc.vector(4, &f32_desc);
+    try testing.expectEqual(
+        [8]Class{ .sse, .sseup, .none, .none, .none, .none, .none, .none },
+        classifySystemV(vec4_f32, sysv, .arg),
+    );
+    const vec8_f32 = TypeLayoutDesc.vector(8, &f32_desc);
+    try testing.expectEqual(Class.stack, classifySystemV(vec8_f32, sysv, .arg));
+    try testing.expectEqual(
+        [8]Class{ .sse, .sseup, .sseup, .sseup, .none, .none, .none, .none },
+        classifySystemV(vec8_f32, .{ .avx = true }, .arg),
+    );
+}
+
+test "System V AMD64 eightbyte struct/union merger and >16B by-memory rules" {
+    const sysv = TargetFeatures.default;
+    const i32_t = TypeLayoutDesc.int(32);
+    const i64_t = TypeLayoutDesc.int(64);
+    const f32_t = TypeLayoutDesc.float(32);
+    const f64_t = TypeLayoutDesc.float(64);
+
+    // 1) `{ i32, f32 }` in single 8-byte eightbyte -> INTEGER wins over SSE (`float`)
+    const mixed_8b = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = i32_t },
+        .{ .ty = f32_t },
+    });
+    try testing.expectEqual(@as(u64, 8), mixed_8b.size);
+    try testing.expectEqual(Class.one_integer, classifySystemV(mixed_8b, sysv, .arg));
+
+    // 2) `{ f32, f32 }` in single 8-byte eightbyte -> SSE (`float_combine`)
+    const vec2_f32_struct = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = f32_t },
+        .{ .ty = f32_t },
+    });
+    try testing.expectEqual(@as(u64, 8), vec2_f32_struct.size);
+    try testing.expectEqual(
+        [8]Class{ .float_combine, .none, .none, .none, .none, .none, .none, .none },
+        classifySystemV(vec2_f32_struct, sysv, .arg),
+    );
+
+    // 3) `{ i64, f64 }` (16B) -> `[.integer, .sse]` (`rdi` + `xmm0`)
+    const int_then_sse = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = i64_t },
+        .{ .ty = f64_t },
+    });
+    try testing.expectEqual(@as(u64, 16), int_then_sse.size);
+    try testing.expectEqual(
+        [8]Class{ .integer, .sse, .none, .none, .none, .none, .none, .none },
+        classifySystemV(int_then_sse, sysv, .arg),
+    );
+
+    // 4) `{ f64, i64 }` (16B) -> `[.sse, .integer]` (`xmm0` + `rdi`)
+    const sse_then_int = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = f64_t },
+        .{ .ty = i64_t },
+    });
+    try testing.expectEqual(
+        [8]Class{ .sse, .integer, .none, .none, .none, .none, .none, .none },
+        classifySystemV(sse_then_int, sysv, .ret),
+    );
+
+    // 5) `{ f64, f64 }` (16B) -> `[.sse, .sse]` (`xmm0` + `xmm1`)
+    const two_doubles = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = f64_t },
+        .{ .ty = f64_t },
+    });
+    try testing.expectEqual(
+        [8]Class{ .sse, .sse, .none, .none, .none, .none, .none, .none },
+        classifySystemV(two_doubles, sysv, .arg),
+    );
+
+    // 6) `extern union { i64, f64 }` (8B) -> INTEGER wins over SSE
+    const int_double_union = TypeLayoutDesc.externUnion(&[_]TypeLayoutDesc{ i64_t, f64_t });
+    try testing.expectEqual(Class.one_integer, classifySystemV(int_double_union, sysv, .arg));
+
+    // 7) Nested struct + fixed array inside 16B struct: `{ [2]f32, struct { i32, i32 } }` -> `[.float_combine, .integer]`
+    const arr2_f32 = TypeLayoutDesc.array(2, &f32_t);
+    const inner_ints = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = i32_t },
+        .{ .ty = i32_t },
+    });
+    const nested = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = arr2_f32 },
+        .{ .ty = inner_ints },
+    });
+    try testing.expectEqual(@as(u64, 16), nested.size);
+    try testing.expectEqual(
+        [8]Class{ .float_combine, .integer, .none, .none, .none, .none, .none, .none },
+        classifySystemV(nested, sysv, .arg),
+    );
+
+    // 8) > 16B scalar structs (`{ i64, i64, i64 }` = 24B, `{ f64, f64, f64 }` = 24B) -> passed by MEMORY
+    const three_i64 = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = i64_t },
+        .{ .ty = i64_t },
+        .{ .ty = i64_t },
+    });
+    try testing.expectEqual(@as(u64, 24), three_i64.size);
+    try testing.expectEqual(Class.stack, classifySystemV(three_i64, sysv, .arg));
+
+    const three_f64 = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = f64_t },
+        .{ .ty = f64_t },
+        .{ .ty = f64_t },
+    });
+    try testing.expectEqual(@as(u64, 24), three_f64.size);
+    try testing.expectEqual(Class.stack, classifySystemV(three_f64, sysv, .ret));
+
+    // 9) 32B struct wrapping a single 256-bit `@Vector(4, f64)`: MEMORY without AVX, `[.sse, .sseup, .sseup, .sseup]` with AVX
+    const vec4_f64 = TypeLayoutDesc.vector(4, &f64_t);
+    const avx_wrapper = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = vec4_f64 },
+    });
+    try testing.expectEqual(@as(u64, 32), avx_wrapper.size);
+    try testing.expectEqual(Class.stack, classifySystemV(avx_wrapper, sysv, .arg));
+    try testing.expectEqual(
+        [8]Class{ .sse, .sseup, .sseup, .sseup, .none, .none, .none, .none },
+        classifySystemV(avx_wrapper, .{ .avx = true }, .arg),
+    );
+
+    // 10) Unaligned field in packed C struct (`offset = 1` for `i64`) -> MEMORY
+    const unaligned = TypeLayoutDesc.externStructExplicit(9, .@"1", &[_]TypeLayoutDesc.StructField{
+        .{ .ty = TypeLayoutDesc.int(8), .offset = 0 },
+        .{ .ty = i64_t, .offset = 1 },
+    });
+    try testing.expectEqual(Class.stack, classifySystemV(unaligned, sysv, .arg));
+}
+
+test "Win64 ABI classification and SysV/Win64 register manager sets" {
+    const win = TargetFeatures{ .arch = .x86_64, .os_tag = .windows };
+    const i8_t = TypeLayoutDesc.int(8);
+    const i16_t = TypeLayoutDesc.int(16);
+    const i32_t = TypeLayoutDesc.int(32);
+    const i64_t = TypeLayoutDesc.int(64);
+
+    try testing.expectEqual(Class.none, classifyWin64(.void_val, win, .arg));
+    try testing.expectEqual(Class.integer, classifyWin64(i8_t, win, .arg));
+    try testing.expectEqual(Class.integer, classifyWin64(i32_t, win, .arg));
+    try testing.expectEqual(Class.integer, classifyWin64(i64_t, win, .ret));
+    try testing.expectEqual(Class.integer, classifyWin64(.ptr, win, .arg));
+    try testing.expectEqual(Class.memory, classifyWin64(.slice, win, .arg));
+    try testing.expectEqual(Class.win_i128, classifyWin64(TypeLayoutDesc.int(128), win, .arg));
+
+    try testing.expectEqual(Class.sse, classifyWin64(TypeLayoutDesc.float(32), win, .arg));
+    try testing.expectEqual(Class.sse, classifyWin64(TypeLayoutDesc.float(64), win, .ret));
+    try testing.expectEqual(Class.memory, classifyWin64(TypeLayoutDesc.float(80), win, .arg));
+    try testing.expectEqual(Class.win_i128, classifyWin64(TypeLayoutDesc.float(128), win, .ret));
+
+    // Win64 structs: exact 1, 2, 4, or 8 bytes -> `.integer`; 3, 12, 16 bytes -> `.memory`; 16B packed -> `.win_i128`
+    const s4 = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = i16_t },
+        .{ .ty = i16_t },
+    });
+    try testing.expectEqual(@as(u64, 4), s4.size);
+    try testing.expectEqual(Class.integer, classifyWin64(s4, win, .arg));
+
+    const s3 = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = i8_t },
+        .{ .ty = i8_t },
+        .{ .ty = i8_t },
+    });
+    try testing.expectEqual(@as(u64, 3), s3.size);
+    try testing.expectEqual(Class.memory, classifyWin64(s3, win, .arg));
+
+    const s16 = TypeLayoutDesc.externStruct(&[_]TypeLayoutDesc.StructField{
+        .{ .ty = i64_t },
+        .{ .ty = i64_t },
+    });
+    try testing.expectEqual(Class.memory, classifyWin64(s16, win, .arg));
+    try testing.expectEqual(Class.win_i128, classifyWin64(TypeLayoutDesc.packedStruct(16, .@"16"), win, .ret));
+
+    // Register lists & RegisterClass bitsets
+    try testing.expectEqualSlices(
+        Register,
+        &[_]Register{ .rdi, .rsi, .rdx, .rcx, .r8, .r9 },
+        getCAbiIntParamRegs(.x86_64_sysv),
+    );
+    try testing.expectEqualSlices(
+        Register,
+        &[_]Register{ .rax, .rdx, .rcx },
+        getCAbiIntReturnRegs(.x86_64_sysv),
+    );
+    try testing.expectEqualSlices(
+        Register,
+        &[_]Register{ .rcx, .rdx, .r8, .r9 },
+        getCAbiIntParamRegs(.x86_64_win),
+    );
+    try testing.expectEqual(@as(usize, 5), getCalleePreservedRegs(.x86_64_sysv).len);
+    try testing.expectEqual(@as(usize, 7), getCalleePreservedRegs(.x86_64_win).len);
+
+    try testing.expectEqual(@as(usize, 14), RegisterClass.gp.count());
+    try testing.expectEqual(@as(usize, 4), RegisterClass.gphi.count());
+    try testing.expectEqual(@as(usize, 7), RegisterClass.x87.count());
+    try testing.expectEqual(@as(usize, 16), RegisterClass.sse.count());
+
+    // Verify `RegisterManager` tracks GP and SSE aliases (`eax` == `rax`, `xmm0` == `ymm0`).
+    var rm = RegisterManager.init;
+    rm, const gp_alloc = try rm.allocReg(1, RegisterClass.gp);
+    try testing.expectEqual(Register.rax, gp_alloc.reg);
+    try testing.expect(!rm.isRegFree(.eax));
+    rm, const sse_alloc = try rm.allocReg(2, RegisterClass.sse);
+    try testing.expectEqual(Register.ymm0, sse_alloc.reg);
+    try testing.expect(!rm.isRegFree(.xmm0));
+}

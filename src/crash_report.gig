@@ -1,0 +1,316 @@
+//! Compiler panic and crash context reporting (`src/crash_report.gig`).
+//!
+//! Pure-Gig port of `src/crash_report.zig` adapted to `std.debug` with zero
+//! global `var` and zero `threadlocal` state (`V4`). Ambient thread-local
+//! pointer stacks are replaced by explicit value-typed `Context` descriptors
+//! (`AnalyzeBody`, `CodegenFunc`, `LinkerOp`) that format deterministically to
+//! any `std.Io.Writer` or stderr.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const Writer = std.Io.Writer;
+const build_options = @import("build_options.gig");
+
+pub const enabled: bool = switch (build_options.io_mode) {
+    .threaded => build_options.enable_debug_extensions,
+    .evented => false,
+};
+
+pub const default_argv0: []u8 = "gig";
+
+pub const GirInstIndex = u32;
+pub const InternPoolIndex = u32;
+
+/// Re-exposable root `panic` namespace wrapping `std.debug.FullPanic`.
+pub const panic = std.debug.FullPanic(if (enabled) panicImpl else std.debug.defaultPanic);
+
+/// Target-agnostic segfault hook namespace matching `src/crash_report.zig`.
+pub const debug = if (enabled) struct {
+    pub const handleSegfault = handleSegfaultImpl;
+} else struct {};
+
+fn panicImpl(msg: []u8, first_trace_addr: ?usize) noreturn {
+    @branchHint(.cold);
+    dumpCrashContextToStderr(.none, default_argv0);
+    std.debug.defaultPanic(msg, first_trace_addr orelse @returnAddress());
+}
+
+fn handleSegfaultImpl(addr: ?usize, name: []u8) noreturn {
+    @branchHint(.cold);
+    dumpCrashContextToStderr(.none, default_argv0);
+    const out = Writer.Buffered(256).init(Writer.stderr());
+    const w = out.writer();
+    if (addr) |a| {
+        w.print("Segmentation fault ({s}) at address 0x{x}\n", .{ name, a }) catch {};
+    } else {
+        w.print("Segmentation fault ({s})\n", .{name}) catch {};
+    }
+    w.flush() catch {};
+    std.debug.exitProcess(1);
+}
+
+pub const LinkSnapshotStatus = enum {
+    unimplemented,
+    needs_extensions,
+    disabled,
+    enabled,
+};
+
+pub const AnalyzeFrame = struct {
+    file_path: []u8,
+    inst_summary: ?[]u8 = null,
+    lost_instruction: bool = false,
+};
+
+pub const AnalyzeBody = struct {
+    file_path: []u8,
+    body: []GirInstIndex = &.{},
+    body_index: usize = 0,
+    inst_context: ?[]u8 = null,
+    lost_instruction: bool = false,
+    parent_frames: []AnalyzeFrame = &.{},
+
+    pub inline fn push(file_path: []u8, body: []GirInstIndex) AnalyzeBody {
+        return .{
+            .file_path = file_path,
+            .body = body,
+            .body_index = 0,
+        };
+    }
+
+    pub inline fn setBodyIndex(ab: AnalyzeBody, index: usize) AnalyzeBody {
+        return .{
+            .file_path = ab.file_path,
+            .body = ab.body,
+            .body_index = index,
+            .inst_context = ab.inst_context,
+            .lost_instruction = ab.lost_instruction,
+            .parent_frames = ab.parent_frames,
+        };
+    }
+
+    pub inline fn pop(ab: AnalyzeBody) void {
+        _ = ab;
+    }
+
+    pub fn currentInst(ab: AnalyzeBody) ?GirInstIndex {
+        if (ab.body_index >= ab.body.len) return null;
+        return ab.body[ab.body_index];
+    }
+};
+
+pub const CodegenFunc = struct {
+    func_fqn: []u8,
+    func_index: InternPoolIndex = 0,
+
+    pub inline fn start(func_fqn: []u8, func_index: InternPoolIndex) CodegenFunc {
+        return .{
+            .func_fqn = func_fqn,
+            .func_index = func_index,
+        };
+    }
+
+    pub inline fn stop(cg: CodegenFunc, func_index: InternPoolIndex) void {
+        if (enabled) {
+            assert(cg.func_index == func_index);
+        }
+    }
+};
+
+pub const LinkerOp = struct {
+    status: LinkSnapshotStatus = .disabled,
+    snapshot: []u8 = "",
+
+    pub inline fn start(status: LinkSnapshotStatus, snapshot: []u8) LinkerOp {
+        return .{
+            .status = status,
+            .snapshot = snapshot,
+        };
+    }
+
+    pub inline fn stop(op: LinkerOp) void {
+        _ = op;
+    }
+};
+
+pub const Context = union(enum) {
+    none,
+    codegen_func: CodegenFunc,
+    analyze_body: AnalyzeBody,
+    linker_op: LinkerOp,
+};
+
+pub fn writeCrashContext(w: &Writer, ctx: Context, argv0: []u8) Writer.Error!void {
+    const cmd = if (argv0.len > 0) argv0 else default_argv0;
+    try w.writeAll("Compiler crash context:\n");
+
+    switch (ctx) {
+        .none => {
+            try w.writeAll("(no context)\n\n");
+        },
+        .codegen_func => |cg| {
+            try w.print("Generating function '{s}'\n\n", .{cg.func_fqn});
+        },
+        .analyze_body => |anal| {
+            try writeCrashContextSema(w, anal, cmd);
+        },
+        .linker_op => |linker_op| {
+            try w.writeAll("Linker snapshot:\n");
+            switch (linker_op.status) {
+                .unimplemented => try w.writeAll("(backend does not support link snapshots)"),
+                .needs_extensions => try w.writeAll("(build with -Ddebug-extensions to dump linker state)"),
+                .disabled => try w.writeAll("(run with --debug-link-snapshot to dump linker state)"),
+                .enabled => try w.writeAll(linker_op.snapshot),
+            }
+            try w.writeAll("\n\n");
+        },
+    }
+}
+
+fn writeCrashContextSema(w: &Writer, anal: AnalyzeBody, argv0: []u8) Writer.Error!void {
+    if (anal.lost_instruction) {
+        try w.print("Analyzing lost instruction in file '{s}'. This should not happen!\n\n", .{anal.file_path});
+        return;
+    }
+
+    try w.print("Analyzing '{s}'\n", .{anal.file_path});
+    if (anal.inst_context) |ctx_text| {
+        try w.print("      {s}\n", .{ctx_text});
+    } else if (anal.currentInst()) |inst_idx| {
+        try w.print("      %{d}\n", .{inst_idx});
+    }
+
+    try w.print(
+        \\    For full context, use the command
+        \\      {s} ast-check -t {s}
+        \\
+        \\
+    , .{ argv0, anal.file_path });
+
+    for (anal.parent_frames) |frame| {
+        try w.print("  in {s}\n", .{frame.file_path});
+        if (frame.lost_instruction) {
+            try w.writeAll("    > [lost instruction; this should not happen]\n");
+            continue;
+        }
+        if (frame.inst_summary) |summary| {
+            try w.print("    > {s}\n", .{summary});
+        } else {
+            try w.writeAll("    > <unknown instruction>\n");
+        }
+    }
+
+    try w.writeByte('\n');
+}
+
+pub fn dumpCrashContextToStderr(ctx: Context, argv0: []u8) void {
+    if (!enabled) return;
+    const out = Writer.Buffered(512).init(Writer.stderr());
+    const w = out.writer();
+    writeCrashContext(&w, ctx, argv0) catch return;
+    w.flush() catch return;
+}
+
+test "crash_report empty and codegen context formatting" {
+    const gpa = std.testing.allocator;
+    try std.testing.expect(enabled);
+
+    const aw1 = try Writer.Allocating.init(gpa);
+    {
+        const w = aw1.writer();
+        try writeCrashContext(&w, .none, default_argv0);
+    }
+    const out1 = try aw1.toOwnedSlice();
+    defer gpa.free(u8, move out1);
+    try std.testing.expectEqualStrings(
+        "Compiler crash context:\n(no context)\n\n",
+        out1.asSlice(),
+    );
+
+    const cg = CodegenFunc.start("root.main", 17);
+    defer cg.stop(17);
+    const aw2 = try Writer.Allocating.init(gpa);
+    {
+        const w = aw2.writer();
+        try writeCrashContext(&w, .{ .codegen_func = cg }, "gig0");
+    }
+    const out2 = try aw2.toOwnedSlice();
+    defer gpa.free(u8, move out2);
+    try std.testing.expectEqualStrings(
+        "Compiler crash context:\nGenerating function 'root.main'\n\n",
+        out2.asSlice(),
+    );
+}
+
+test "crash_report sema body and linker snapshot formatting" {
+    const gpa = std.testing.allocator;
+
+    const body_insts = [_]GirInstIndex{ 10, 24, 39 };
+    const parents = [_]AnalyzeFrame{
+        .{ .file_path = "src/caller.gig", .inst_summary = "%12 = call(%10, %11)" },
+        .{ .file_path = "src/entry.gig", .lost_instruction = true },
+    };
+    var ab = AnalyzeBody.push("src/callee.gig", &body_insts);
+    ab = ab.setBodyIndex(1);
+    ab = .{
+        .file_path = ab.file_path,
+        .body = ab.body,
+        .body_index = ab.body_index,
+        .inst_context = "%24 = add(%22, %23)",
+        .lost_instruction = false,
+        .parent_frames = &parents,
+    };
+    try std.testing.expectEqual(@as(?GirInstIndex, 24), ab.currentInst());
+    defer ab.pop();
+
+    const aw_sema = try Writer.Allocating.init(gpa);
+    {
+        const w = aw_sema.writer();
+        try writeCrashContext(&w, .{ .analyze_body = ab }, "gig");
+    }
+    const sema_txt = try aw_sema.toOwnedSlice();
+    defer gpa.free(u8, move sema_txt);
+    try std.testing.expectStringStartsWith(sema_txt.asSlice(), "Compiler crash context:\nAnalyzing 'src/callee.gig'\n");
+    try std.testing.expect(std.mem.find(u8, sema_txt.asSlice(), "gig ast-check -t src/callee.gig") != null);
+    try std.testing.expect(std.mem.find(u8, sema_txt.asSlice(), "in src/caller.gig\n    > %12 = call(%10, %11)") != null);
+    try std.testing.expect(std.mem.find(u8, sema_txt.asSlice(), "[lost instruction; this should not happen]") != null);
+
+    const lost_ab = AnalyzeBody{
+        .file_path = "src/broken.gig",
+        .lost_instruction = true,
+    };
+    const aw_lost = try Writer.Allocating.init(gpa);
+    {
+        const w = aw_lost.writer();
+        try writeCrashContext(&w, .{ .analyze_body = lost_ab }, "gig");
+    }
+    const lost_txt = try aw_lost.toOwnedSlice();
+    defer gpa.free(u8, move lost_txt);
+    try std.testing.expectEqualStrings(
+        "Compiler crash context:\nAnalyzing lost instruction in file 'src/broken.gig'. This should not happen!\n\n",
+        lost_txt.asSlice(),
+    );
+
+    const lop = LinkerOp.start(.enabled, "elf64 phdrs=4 sections=12");
+    defer lop.stop();
+    const aw_link = try Writer.Allocating.init(gpa);
+    {
+        const w = aw_link.writer();
+        try writeCrashContext(&w, .{ .linker_op = lop }, "");
+    }
+    const link_txt = try aw_link.toOwnedSlice();
+    defer gpa.free(u8, move link_txt);
+    try std.testing.expectEqualStrings(
+        "Compiler crash context:\nLinker snapshot:\nelf64 phdrs=4 sections=12\n\n",
+        link_txt.asSlice(),
+    );
+
+    const aw_dis = try Writer.Allocating.init(gpa);
+    {
+        const w = aw_dis.writer();
+        try writeCrashContext(&w, .{ .linker_op = LinkerOp.start(.disabled, "") }, "gig");
+    }
+    const dis_txt = try aw_dis.toOwnedSlice();
+    defer gpa.free(u8, move dis_txt);
+    try std.testing.expect(std.mem.find(u8, dis_txt.asSlice(), "--debug-link-snapshot") != null);
+}

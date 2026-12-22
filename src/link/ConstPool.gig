@@ -1,0 +1,711 @@
+//! Deduplicated linker constant pool (`src/link/ConstPool.gig`).
+//!
+//! Pure-Gig port of `src/link/ConstPool.zig` providing:
+//! 1. `ConstPool`: Deduplicated binary/ELF `.rodata` constant pool keyed by
+//!    `(Alignment, byte content)` and optional `u32` constant/UAV IDs (`ValId`),
+//!    emitting aligned `.rodata` section bytes, entry offsets, and section alignment
+//!    with zero `unsafe` blocks and zero pointer invalidation on growth.
+//! 2. `TypeConstPool`: Self-contained port of `ConstPool.zig`'s dense `u32` constant
+//!    and container-layout dependency tracker (for C and DWARF type/constant emission)
+//!    returning value-typed `UpdateEvent` slices instead of raw pointer callbacks.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+
+/// Power-of-two byte alignment stored as `log2(bytes)`.
+pub const Alignment = enum(u6) {
+    @"1" = 0,
+    @"2" = 1,
+    @"4" = 2,
+    @"8" = 3,
+    @"16" = 4,
+    @"32" = 5,
+    @"64" = 6,
+    _,
+
+    pub fn toByteUnits(a: Alignment) u64 {
+        return @as(u64, 1) << @backingInt(a);
+    }
+
+    pub fn fromByteUnits(n: u64) Alignment {
+        assert(n != 0 and math.isPowerOfTwo(n));
+        return @fromBackingInt(@intCast(@ctz(n)));
+    }
+
+    pub fn toLog2Units(a: Alignment) u6 {
+        return @backingInt(a);
+    }
+
+    pub fn fromLog2Units(log2_val: u6) Alignment {
+        return @fromBackingInt(log2_val);
+    }
+
+    pub fn toMemAlignment(a: Alignment) mem.Alignment {
+        return @fromBackingInt(@intCast(@backingInt(a)));
+    }
+
+    pub fn fromMemAlignment(a: mem.Alignment) Alignment {
+        return @fromBackingInt(@intCast(@backingInt(a)));
+    }
+
+    pub fn forward(a: Alignment, addr: u64) u64 {
+        const mask = a.toByteUnits() - 1;
+        return (addr + mask) & ~mask;
+    }
+
+    pub fn check(a: Alignment, addr: u64) bool {
+        if (addr == 0) return true;
+        return @ctz(addr) >= @backingInt(a);
+    }
+
+    pub fn max(lhs: Alignment, rhs: Alignment) Alignment {
+        return @fromBackingInt(@max(@backingInt(lhs), @backingInt(rhs)));
+    }
+};
+
+/// Deduplicated `.rodata` constant pool keyed by `(Alignment, []u8)` and optional `u32` ID.
+pub const ConstPool = struct {
+    gpa: Allocator,
+    /// Packed `.rodata` section bytes with zero-padding inserted for per-entry alignment.
+    data: unique ArrayList(u8),
+    /// Dense constant pool metadata indexed by `Index`.
+    entries: unique ArrayList(Entry),
+    /// Open-addressing hash table: `0` = empty, otherwise `entry_index + 1`.
+    content_table: unique ArrayList(u32),
+    /// Optional `u32` constant/UAV ID -> `Index` lookup map.
+    id_map: unique std.AutoHashMap(ValId, Index),
+    /// Maximum alignment required across all constants placed in the pool (`>= 1`).
+    max_alignment: Alignment = .@"1",
+
+    pub const Error = Allocator.Error;
+    pub const Index = u32;
+    pub const ValId = u32;
+
+    pub const Entry = struct {
+        index: Index,
+        offset: u32,
+        len: u32,
+        alignment: Alignment,
+    };
+
+    pub const Section = struct {
+        alloc: Allocator,
+        bytes: unique OwnedSlice(u8),
+        alignment: Alignment,
+
+        pub fn deinit(sec: unique Section) void {
+            sec.alloc.free(u8, move sec.bytes);
+        }
+
+        pub fn asSlice(sec: &Section) []u8 {
+            return sec.bytes.asSlice();
+        }
+    };
+
+    pub fn init(gpa: Allocator) unique ConstPool {
+        return .{
+            .gpa = gpa,
+            .data = ArrayList(u8).init(gpa),
+            .entries = ArrayList(Entry).init(gpa),
+            .content_table = ArrayList(u32).init(gpa),
+            .id_map = std.AutoHashMap(ValId, Index).init(gpa),
+            .max_alignment = .@"1",
+        };
+    }
+
+    pub fn count(self: &ConstPool) usize {
+        return self.entries.len;
+    }
+
+    pub fn byteLen(self: &ConstPool) usize {
+        return self.data.len;
+    }
+
+    pub fn bytes(self: &ConstPool) []u8 {
+        return self.data.items();
+    }
+
+    pub fn rodataBytes(self: &ConstPool) []u8 {
+        return self.data.items();
+    }
+
+    pub fn maxAlignment(self: &ConstPool) Alignment {
+        return self.max_alignment;
+    }
+
+    pub fn sectionAlignment(self: &ConstPool) Alignment {
+        return self.max_alignment;
+    }
+
+    pub fn getEntry(self: &ConstPool, index: Index) Entry {
+        return self.entries.get(index);
+    }
+
+    pub fn getBytes(self: &ConstPool, index: Index) []u8 {
+        const entry = self.entries.get(index);
+        return self.data.items()[entry.offset..][0..entry.len];
+    }
+
+    /// Looks up an existing constant matching `(alignment, content)`.
+    pub fn get(self: &ConstPool, alignment: Alignment, content: []u8) ?Entry {
+        const tab = self.content_table.items();
+        if (tab.len == 0) return null;
+        const all_data = self.data.items();
+        const all_entries = self.entries.items();
+        const h = hashAlignedBytes(alignment, content);
+        const mask = tab.len - 1;
+        var slot: usize = @as(usize, @truncate(h)) & mask;
+        while (true) : (slot = (slot + 1) & mask) {
+            const raw_slot = tab[slot];
+            if (raw_slot == 0) return null;
+            const entry = all_entries[raw_slot - 1];
+            if (entry.alignment == alignment and entry.len == content.len) {
+                const existing = all_data[entry.offset..][0..entry.len];
+                if (mem.eql(u8, existing, content)) return entry;
+            }
+        }
+    }
+
+    /// Looks up a constant previously registered with `putWithId(id, ...)`.
+    pub fn getById(self: &ConstPool, id: ValId) ?Entry {
+        const idx = self.id_map.get(id) orelse return null;
+        return self.entries.get(idx);
+    }
+
+    /// Inserts or deduplicates `(alignment, content)` in `.rodata` and returns its `Entry`.
+    pub fn put(
+        self: unique ConstPool,
+        alignment: Alignment,
+        content: []u8,
+    ) region(self) Error!(unique ConstPool, Entry) {
+        if (self.get(alignment, content)) |existing| {
+            return .{ move self, existing };
+        }
+
+        var pool = move self;
+        if ((pool.entries.len + 1) * 2 > pool.content_table.len) {
+            pool = try growContentTable(move pool);
+        }
+
+        const gpa = pool.gpa;
+        var data = move pool.data;
+        var entries = move pool.entries;
+        var content_table = move pool.content_table;
+        const id_map = move pool.id_map;
+        const updated_max_align = pool.max_alignment.max(alignment);
+
+        const aligned_off_u64 = alignment.forward(data.len);
+        const pad_len: usize = @intCast(aligned_off_u64 - data.len);
+        if (pad_len > 0) {
+            data = try data.appendNTimes(0, pad_len);
+        }
+        data = try data.appendSlice(content);
+
+        const new_index: Index = @intCast(entries.len);
+        const new_entry: Entry = .{
+            .index = new_index,
+            .offset = @intCast(aligned_off_u64),
+            .len = @intCast(content.len),
+            .alignment = alignment,
+        };
+        entries = try entries.append(new_entry);
+        content_table = insertContentSlot(move content_table, new_index, alignment, content);
+
+        return .{
+            .{
+                .gpa = gpa,
+                .data = move data,
+                .entries = move entries,
+                .content_table = move content_table,
+                .id_map = move id_map,
+                .max_alignment = updated_max_align,
+            },
+            new_entry,
+        };
+    }
+
+    /// Inserts or deduplicates a constant associated with `id` (`u32` InternPool/UAV handle).
+    /// If `id` was already interned at a compatible alignment, returns the existing `Entry`;
+    /// otherwise deduplicates `(alignment, content)` in `.rodata` and maps `id -> entry.index`.
+    pub fn putWithId(
+        self: unique ConstPool,
+        id: ValId,
+        alignment: Alignment,
+        content: []u8,
+    ) region(self) Error!(unique ConstPool, Entry) {
+        if (self.getById(id)) |existing| {
+            if (alignment.check(existing.offset) and existing.len == content.len) {
+                const matches = mem.eql(u8, self.getBytes(existing.index), content);
+                if (matches) {
+                    const gpa = self.gpa;
+                    const data = move self.data;
+                    const entries = move self.entries;
+                    const content_table = move self.content_table;
+                    const id_map = move self.id_map;
+                    const updated_max = self.max_alignment.max(alignment);
+                    return .{
+                        .{
+                            .gpa = gpa,
+                            .data = move data,
+                            .entries = move entries,
+                            .content_table = move content_table,
+                            .id_map = move id_map,
+                            .max_alignment = updated_max,
+                        },
+                        existing,
+                    };
+                }
+            }
+        }
+
+        const pool_after_put, const entry = try self.put(alignment, content);
+        const gpa = pool_after_put.gpa;
+        const data = move pool_after_put.data;
+        const entries = move pool_after_put.entries;
+        const content_table = move pool_after_put.content_table;
+        var id_map = move pool_after_put.id_map;
+        const max_align = pool_after_put.max_alignment;
+
+        id_map, _ = try id_map.fetchPut(id, entry.index);
+        return .{
+            .{
+                .gpa = gpa,
+                .data = move data,
+                .entries = move entries,
+                .content_table = move content_table,
+                .id_map = move id_map,
+                .max_alignment = max_align,
+            },
+            entry,
+        };
+    }
+
+    /// Encodes a little-endian scalar integer `value` with natural alignment `@sizeOf(T)`.
+    pub fn putInt(self: unique ConstPool, comptime T: type, value: T) Error!(unique ConstPool, Entry) {
+        const size = @sizeOf(T);
+        comptime assert(size > 0 and math.isPowerOfTwo(size));
+        const Unsigned = @Int(.unsigned, @bitSizeOf(T));
+        const bits_val: Unsigned = @bitCast(value);
+        const buf = mem.writeInt(Unsigned, bits_val, .little);
+        return self.put(Alignment.fromByteUnits(size), &buf);
+    }
+
+    /// Consumes the constant pool and extracts the packed `.rodata` bytes and section alignment.
+    pub fn toOwnedBytes(self: unique ConstPool) Error!(unique OwnedSlice(u8), Alignment) {
+        const data = move self.data;
+        const entries = move self.entries;
+        const content_table = move self.content_table;
+        const id_map = move self.id_map;
+        const align_out = self.max_alignment;
+
+        entries.deinit();
+        content_table.deinit();
+        id_map.deinit();
+
+        const owned = try data.toOwnedSlice();
+        return .{ move owned, align_out };
+    }
+
+    pub fn toOwnedSection(self: unique ConstPool) Error!unique Section {
+        const gpa = self.gpa;
+        const owned_bytes, const align_out = try self.toOwnedBytes();
+        return .{
+            .alloc = gpa,
+            .bytes = move owned_bytes,
+            .alignment = align_out,
+        };
+    }
+
+    fn hashAlignedBytes(alignment: Alignment, content: []u8) u64 {
+        return std.hash.Wyhash.hash(@backingInt(alignment), content);
+    }
+
+    fn insertContentSlot(
+        tab_in: unique ArrayList(u32),
+        entry_index: Index,
+        alignment: Alignment,
+        content: []u8,
+    ) unique ArrayList(u32) {
+        const h = hashAlignedBytes(alignment, content);
+        const mask = tab_in.len - 1;
+        var slot: usize = @as(usize, @truncate(h)) & mask;
+        while (tab_in.items()[slot] != 0) : (slot = (slot + 1) & mask) {}
+        return tab_in.set(slot, entry_index + 1);
+    }
+
+    fn growContentTable(self: unique ConstPool) Error!unique ConstPool {
+        const gpa = self.gpa;
+        const data = move self.data;
+        const entries = move self.entries;
+        const old_tab = move self.content_table;
+        const id_map = move self.id_map;
+        const max_align = self.max_alignment;
+
+        const old_cap = old_tab.len;
+        const new_cap: usize = if (old_cap == 0) 16 else old_cap * 2;
+        var new_tab = ArrayList(u32).init(gpa);
+        new_tab = try new_tab.appendNTimes(0, new_cap);
+
+        {
+            const all_data = data.items();
+            const all_entries = entries.items();
+            for (all_entries) |entry| {
+                const slice = all_data[entry.offset..][0..entry.len];
+                new_tab = insertContentSlot(move new_tab, entry.index, entry.alignment, slice);
+            }
+        }
+        old_tab.deinit();
+
+        return .{
+            .gpa = gpa,
+            .data = move data,
+            .entries = move entries,
+            .content_table = move new_tab,
+            .id_map = move id_map,
+            .max_alignment = max_align,
+        };
+    }
+};
+
+/// Container-dependency constant/type pool ported from `src/link/ConstPool.zig`
+/// for debug info and C backend type/constant emission without Zcu/User pointer callbacks.
+pub const TypeConstPool = struct {
+    gpa: Allocator,
+    values: unique ArrayList(ValId),
+    value_indices: unique std.AutoHashMap(ValId, Index),
+    dep_offsets: unique ArrayList(DepSlice),
+    dep_ids: unique ArrayList(ValId),
+    pending: unique ArrayList(Index),
+    complete_containers: unique std.AutoHashMap(ValId, void),
+    container_deps: unique std.AutoHashMap(ValId, u32),
+    container_dep_entries: unique ArrayList(ContainerDepEntry),
+
+    pub const Error = Allocator.Error;
+    pub const ValId = u32;
+
+    pub const Index = enum(u32) {
+        _,
+
+        pub fn toInt(i: Index) u32 {
+            return @backingInt(i);
+        }
+    };
+
+    const DepSlice = struct {
+        start: u32,
+        len: u32,
+    };
+
+    const ContainerDepEntry = struct {
+        next: u32, // `math.maxInt(u32)` = none
+        depender: Index,
+    };
+
+    pub const GetResult = struct {
+        index: Index,
+        added_new: bool,
+    };
+
+    pub const UpdateEvent = struct {
+        index: Index,
+        val: ValId,
+        complete: bool,
+    };
+
+    pub fn init(gpa: Allocator) unique TypeConstPool {
+        return .{
+            .gpa = gpa,
+            .values = ArrayList(ValId).init(gpa),
+            .value_indices = std.AutoHashMap(ValId, Index).init(gpa),
+            .dep_offsets = ArrayList(DepSlice).init(gpa),
+            .dep_ids = ArrayList(ValId).init(gpa),
+            .pending = ArrayList(Index).init(gpa),
+            .complete_containers = std.AutoHashMap(ValId, void).init(gpa),
+            .container_deps = std.AutoHashMap(ValId, u32).init(gpa),
+            .container_dep_entries = ArrayList(ContainerDepEntry).init(gpa),
+        };
+    }
+
+    pub fn count(self: &TypeConstPool) usize {
+        return self.values.len;
+    }
+
+    pub fn valAt(self: &TypeConstPool, index: Index) ValId {
+        return self.values.get(@backingInt(index));
+    }
+
+    pub fn getIfExists(self: &TypeConstPool, val: ValId) ?Index {
+        return self.value_indices.get(val);
+    }
+
+    pub fn isComplete(self: &TypeConstPool, index: Index) bool {
+        const range = self.dep_offsets.get(@backingInt(index));
+        const deps = self.dep_ids.items()[range.start..][0..range.len];
+        for (deps) |container_id| {
+            if (!self.complete_containers.contains(container_id)) return false;
+        }
+        return true;
+    }
+
+    /// Interns `val` along with any container IDs whose resolved layout `val` depends on.
+    /// If newly added, `index` is queued into `pending` until `flushPending` is called.
+    pub fn get(
+        self: unique TypeConstPool,
+        val: ValId,
+        required_containers: []ValId,
+    ) region(self) Error!(unique TypeConstPool, GetResult) {
+        if (self.getIfExists(val)) |existing_idx| {
+            return .{ move self, .{ .index = existing_idx, .added_new = false } };
+        }
+
+        const gpa = self.gpa;
+        var values = move self.values;
+        var value_indices = move self.value_indices;
+        var dep_offsets = move self.dep_offsets;
+        var dep_ids = move self.dep_ids;
+        var pending = move self.pending;
+        const complete_containers = move self.complete_containers;
+        var container_deps = move self.container_deps;
+        var container_dep_entries = move self.container_dep_entries;
+
+        const new_idx: Index = @fromBackingInt(@intCast(values.len));
+        values = try values.append(val);
+        value_indices = try value_indices.putNoClobber(val, new_idx);
+
+        const dep_start: u32 = @intCast(dep_ids.len);
+        dep_ids = try dep_ids.appendSlice(required_containers);
+        dep_offsets = try dep_offsets.append(.{
+            .start = dep_start,
+            .len = @intCast(required_containers.len),
+        });
+        pending = try pending.append(new_idx);
+
+        for (required_containers) |cid| {
+            const prev_head = container_deps.get(cid) orelse math.maxInt(u32);
+            const entry_idx: u32 = @intCast(container_dep_entries.len);
+            container_dep_entries = try container_dep_entries.append(.{
+                .next = prev_head,
+                .depender = new_idx,
+            });
+            container_deps, _ = try container_deps.fetchPut(cid, entry_idx);
+        }
+
+        return .{
+            .{
+                .gpa = gpa,
+                .values = move values,
+                .value_indices = move value_indices,
+                .dep_offsets = move dep_offsets,
+                .dep_ids = move dep_ids,
+                .pending = move pending,
+                .complete_containers = move complete_containers,
+                .container_deps = move container_deps,
+                .container_dep_entries = move container_dep_entries,
+            },
+            .{ .index = new_idx, .added_new = true },
+        };
+    }
+
+    /// Drains all `pending` constants and returns their completeness status as `UpdateEvent`s.
+    pub fn flushPending(
+        self: unique TypeConstPool,
+    ) Error!(unique TypeConstPool, unique OwnedSlice(UpdateEvent)) {
+        const gpa = self.gpa;
+        const values = move self.values;
+        const value_indices = move self.value_indices;
+        const dep_offsets = move self.dep_offsets;
+        const dep_ids = move self.dep_ids;
+        var pending = move self.pending;
+        const complete_containers = move self.complete_containers;
+        const container_deps = move self.container_deps;
+        const container_dep_entries = move self.container_dep_entries;
+
+        const pool: unique TypeConstPool = .{
+            .gpa = gpa,
+            .values = move values,
+            .value_indices = move value_indices,
+            .dep_offsets = move dep_offsets,
+            .dep_ids = move dep_ids,
+            .pending = ArrayList(Index).init(gpa),
+            .complete_containers = move complete_containers,
+            .container_deps = move container_deps,
+            .container_dep_entries = move container_dep_entries,
+        };
+
+        var events = ArrayList(UpdateEvent).init(gpa);
+        while (true) {
+            pending, const maybe_idx = pending.pop();
+            const idx = maybe_idx orelse break;
+
+            const val = pool.valAt(idx);
+            const complete = pool.isComplete(idx);
+            events = try events.append(.{
+                .index = idx,
+                .val = val,
+                .complete = complete,
+            });
+        }
+        pending.deinit();
+
+        const out_events = try events.toOwnedSlice();
+        return .{ move pool, move out_events };
+    }
+
+    /// Updates resolution state of `container_ty` and returns `UpdateEvent`s for all dependents.
+    pub fn updateContainerType(
+        self: unique TypeConstPool,
+        container_ty: ValId,
+        success: bool,
+    ) Error!(unique TypeConstPool, unique OwnedSlice(UpdateEvent)) {
+        const gpa = self.gpa;
+        const values = move self.values;
+        const value_indices = move self.value_indices;
+        const dep_offsets = move self.dep_offsets;
+        const dep_ids = move self.dep_ids;
+        const pending = move self.pending;
+        var complete_containers = move self.complete_containers;
+        const container_deps = move self.container_deps;
+        const container_dep_entries = move self.container_dep_entries;
+
+        if (success) {
+            complete_containers, _ = try complete_containers.fetchPut(container_ty, {});
+        } else {
+            complete_containers, _ = complete_containers.remove(container_ty);
+        }
+
+        const pool: unique TypeConstPool = .{
+            .gpa = gpa,
+            .values = move values,
+            .value_indices = move value_indices,
+            .dep_offsets = move dep_offsets,
+            .dep_ids = move dep_ids,
+            .pending = move pending,
+            .complete_containers = move complete_containers,
+            .container_deps = move container_deps,
+            .container_dep_entries = move container_dep_entries,
+        };
+
+        var events = ArrayList(UpdateEvent).init(gpa);
+        var cur_node = pool.container_deps.get(container_ty) orelse math.maxInt(u32);
+        while (cur_node != math.maxInt(u32)) {
+            const dep_entry = pool.container_dep_entries.get(cur_node);
+            const dep_idx = dep_entry.depender;
+            events = try events.append(.{
+                .index = dep_idx,
+                .val = pool.valAt(dep_idx),
+                .complete = pool.isComplete(dep_idx),
+            });
+            cur_node = dep_entry.next;
+        }
+
+        const out_events = try events.toOwnedSlice();
+        return .{ move pool, move out_events };
+    }
+};
+
+// ---- Unit Tests -------------------------------------------------------------
+
+test "ConstPool deduplicates by alignment and byte content and pads ELF .rodata offsets" {
+    const gpa = testing.allocator;
+    var pool = ConstPool.init(gpa);
+
+    try testing.expectEqual(@as(usize, 0), pool.count());
+    try testing.expectEqual(Alignment.@"1", pool.maxAlignment());
+
+    // 1) 1-byte aligned string literal ("hi\x00" = 3 bytes at offset 0)
+    pool, const e0 = try pool.put(.@"1", "hi\x00");
+    try testing.expectEqual(@as(u32, 0), e0.index);
+    try testing.expectEqual(@as(u32, 0), e0.offset);
+    try testing.expectEqual(@as(u32, 3), e0.len);
+
+    // 2) 8-byte aligned 64-bit constant -> padded to offset 8!
+    pool, const e1 = try pool.putInt(u64, 0x0102030405060708);
+    try testing.expectEqual(@as(u32, 1), e1.index);
+    try testing.expectEqual(@as(u32, 8), e1.offset);
+    try testing.expectEqual(@as(u32, 8), e1.len);
+    try testing.expectEqual(Alignment.@"8", e1.alignment);
+    try testing.expectEqual(Alignment.@"8", pool.maxAlignment());
+
+    // Verify padding bytes [3..8] are zero-filled.
+    try testing.expectEqualSlices(u8, &[_]u8{ 0, 0, 0, 0, 0 }, pool.rodataBytes()[3..8]);
+
+    // 3) Re-inserting identical `(alignment, content)` deduplicates to `e0` and `e1`.
+    pool, const e0_dup = try pool.put(.@"1", "hi\x00");
+    try testing.expectEqual(e0, e0_dup);
+
+    pool, const e1_dup = try pool.putInt(u64, 0x0102030405060708);
+    try testing.expectEqual(e1, e1_dup);
+    try testing.expectEqual(@as(usize, 2), pool.count());
+
+    // 4) Same bytes ("hi\x00") requested at stricter `.@"16"` alignment creates a distinct 16-byte-aligned entry.
+    pool, const e2 = try pool.put(.@"16", "hi\x00");
+    try testing.expectEqual(@as(u32, 2), e2.index);
+    try testing.expectEqual(@as(u32, 16), e2.offset);
+    try testing.expectEqual(Alignment.@"16", pool.sectionAlignment());
+
+    // 5) `putWithId` maps `u32` IDs and shares identical aligned `.rodata` payloads across distinct IDs.
+    const xmm_mask = [_]u8{
+        0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x80,
+        0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x80,
+    };
+    pool, const uav_a = try pool.putWithId(500, .@"16", &xmm_mask);
+    pool, const uav_b = try pool.putWithId(501, .@"16", &xmm_mask);
+    try testing.expectEqual(@as(u32, 32), uav_a.offset);
+    try testing.expectEqual(uav_a.index, uav_b.index);
+    try testing.expectEqual(@as(?ConstPool.Entry, uav_a), pool.getById(500));
+    try testing.expectEqual(@as(?ConstPool.Entry, uav_a), pool.getById(501));
+
+    // Stress growth past initial hash table capacity.
+    var k: u32 = 0;
+    while (k < 48) : (k += 1) {
+        pool, const ek = try pool.putInt(u32, 0xdead0000 + k);
+        try testing.expect(ek.alignment.check(ek.offset));
+    }
+
+    const sec = try pool.toOwnedSection();
+    try testing.expectEqual(Alignment.@"16", sec.alignment);
+    try testing.expectEqualSlices(u8, "hi\x00", sec.asSlice()[0..3]);
+    try testing.expectEqualSlices(u8, &xmm_mask, sec.asSlice()[32..48]);
+}
+
+test "TypeConstPool tracks pending constants and container layout resolution" {
+    const gpa = testing.allocator;
+    var tp = TypeConstPool.init(gpa);
+
+    // Constant `10` has no container dependencies (immediately complete).
+    tp, const r0 = try tp.get(10, &[_]u32{});
+    try testing.expect(r0.added_new);
+    try testing.expectEqual(@as(u32, 0), r0.index.toInt());
+
+    // Constant `20` depends on unresolved struct container `900`.
+    tp, const r1 = try tp.get(20, &[_]u32{900});
+    try testing.expect(r1.added_new);
+    try testing.expectEqual(@as(u32, 1), r1.index.toInt());
+
+    // Duplicate `get(20)` returns existing index without re-queuing.
+    tp, const r1_dup = try tp.get(20, &[_]u32{900});
+    try testing.expect(!r1_dup.added_new);
+    try testing.expectEqual(r1.index, r1_dup.index);
+
+    tp, const flushed = try tp.flushPending();
+    defer gpa.free(TypeConstPool.UpdateEvent, move flushed);
+    try testing.expectEqual(@as(usize, 2), flushed.len);
+    // LIFO pop order from `pending`: index 1 (`complete = false`), then index 0 (`complete = true`).
+    try testing.expectEqual(@as(u32, 20), flushed.asSlice()[0].val);
+    try testing.expect(!flushed.asSlice()[0].complete);
+    try testing.expectEqual(@as(u32, 10), flushed.asSlice()[1].val);
+    try testing.expect(flushed.asSlice()[1].complete);
+
+    // Resolving container `900` triggers an `UpdateEvent` with `complete = true` for `20`!
+    tp, const resolved = try tp.updateContainerType(900, true);
+    defer gpa.free(TypeConstPool.UpdateEvent, move resolved);
+    try testing.expectEqual(@as(usize, 1), resolved.len);
+    try testing.expectEqual(@as(u32, 20), resolved.asSlice()[0].val);
+    try testing.expect(resolved.asSlice()[0].complete);
+}

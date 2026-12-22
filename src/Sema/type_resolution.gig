@@ -1,0 +1,160 @@
+//! Staged container type & layout resolution (`Sema/type_resolution.gig`).
+//!
+//! Pure-Gig port of `src/Sema/type_resolution.zig`: verifies acyclic value
+//! embedding across structs/unions/arrays/optionals/error-unions, computes
+//! ABI field byte offsets (`structFieldOffset`), and validates container layout.
+
+const std = @import("std");
+const mem = std.mem;
+
+const InternPool = @import("../InternPool.gig");
+const Alignment = InternPool.Alignment;
+const Type = @import("../Type.gig");
+
+pub const CycleCheckResult = union(enum) {
+    ok: void,
+    cycle_on: InternPool.Index,
+};
+
+/// Checks whether `ty` embeds itself by value (excluding pointer/slice indirections).
+pub fn checkValueCycle(ty: Type, ip: &InternPool) CycleCheckResult {
+    const stack = [32]InternPool.Index{
+        .none, .none, .none, .none, .none, .none, .none, .none,
+        .none, .none, .none, .none, .none, .none, .none, .none,
+        .none, .none, .none, .none, .none, .none, .none, .none,
+        .none, .none, .none, .none, .none, .none, .none, .none,
+    };
+    return checkValueCycleDepth(ty.toIntern(), ip, &stack, 0);
+}
+
+fn checkValueCycleDepth(
+    idx: InternPool.Index,
+    ip: &InternPool,
+    stack: &[32]InternPool.Index,
+    depth: usize,
+) CycleCheckResult {
+    if (idx == .none) return .{ .ok = {} };
+    const base = ip.unwrapGigQual(idx);
+    for (stack[0..depth]) |prev| {
+        if (prev == base) return .{ .cycle_on = base };
+    }
+    if (depth >= stack.len) return .{ .ok = {} };
+    var next_stack = stack.*;
+    next_stack[depth] = base;
+
+    return switch (ip.indexToKey(base)) {
+        .ptr_type, .func_type, .opaque_type => .{ .ok = {} },
+        .opt_type => |c| checkValueCycleDepth(c, ip, &next_stack, depth + 1),
+        .error_union_type => |eu| checkValueCycleDepth(eu.payload_type, ip, &next_stack, depth + 1),
+        .array_type => |a| checkValueCycleDepth(a.child, ip, &next_stack, depth + 1),
+        .vector_type => |v| checkValueCycleDepth(v.child, ip, &next_stack, depth + 1),
+        .tuple_type => |tup| {
+            var i: usize = 0;
+            while (i < tup.types.len) : (i += 1) {
+                const sub = checkValueCycleDepth(ip.indexAt(tup.types, i), ip, &next_stack, depth + 1);
+                if (sub == .cycle_on) return sub;
+            }
+            return .{ .ok = {} };
+        },
+        .struct_type => {
+            const st = ip.loadStructType(base);
+            var i: usize = 0;
+            while (i < st.field_types.len) : (i += 1) {
+                const sub = checkValueCycleDepth(ip.indexAt(st.field_types, i), ip, &next_stack, depth + 1);
+                if (sub == .cycle_on) return sub;
+            }
+            return .{ .ok = {} };
+        },
+        .union_type => {
+            const ut = ip.loadUnionType(base);
+            var i: usize = 0;
+            while (i < ut.field_types.len) : (i += 1) {
+                const sub = checkValueCycleDepth(ip.indexAt(ut.field_types, i), ip, &next_stack, depth + 1);
+                if (sub == .cycle_on) return sub;
+            }
+            return .{ .ok = {} };
+        },
+        else => .{ .ok = {} },
+    };
+}
+
+/// Computes the byte offset of field `field_index` inside a `struct_type` or `tuple_type`.
+pub fn structFieldOffset(ty: Type, field_index: usize, ip: &InternPool, tgt: &std.Target) u64 {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    switch (ip.indexToKey(base)) {
+        .struct_type => {
+            const st = ip.loadStructType(base);
+            if (st.layout == .@"packed") return 0;
+            var off: u64 = 0;
+            var i: usize = 0;
+            while (i <= field_index and i < st.field_types.len) : (i += 1) {
+                if (i < 64 and ((st.comptime_bits >> @intCast(i)) & 1) != 0) {
+                    if (i == field_index) return off;
+                    continue;
+                }
+                const ft = Type.fromInterned(ip.indexAt(st.field_types, i));
+                const fs = ft.abiSize(ip, tgt);
+                var fa = ft.abiAlignment(ip, tgt).toByteUnits().?;
+                if (i < st.field_aligns.len) {
+                    const explicit_a: Alignment = @fromBackingInt(@intCast(ip.extraSlice(st.field_aligns)[i]));
+                    if (explicit_a != .none) fa = @max(fa, explicit_a.toByteUnits().?);
+                }
+                if (fs != 0 or i == field_index) {
+                    off = mem.alignForward(u64, off, fa);
+                }
+                if (i == field_index) return off;
+                off += fs;
+            }
+            return off;
+        },
+        .tuple_type => |tup| {
+            var off: u64 = 0;
+            var i: usize = 0;
+            while (i <= field_index and i < tup.types.len) : (i += 1) {
+                if (i < tup.values.len and ip.indexAt(tup.values, i) != .none) {
+                    if (i == field_index) return off;
+                    continue;
+                }
+                const ft = Type.fromInterned(ip.indexAt(tup.types, i));
+                const fs = ft.abiSize(ip, tgt);
+                const fa = ft.abiAlignment(ip, tgt).toByteUnits().?;
+                if (fs != 0 or i == field_index) {
+                    off = mem.alignForward(u64, off, fa);
+                }
+                if (i == field_index) return off;
+                off += fs;
+            }
+            return off;
+        },
+        else => unreachable,
+    }
+}
+
+test "type_resolution detects value cycles and computes struct field offsets" {
+    const gpa = std.testing.allocator;
+    const builtin_mod = @import("builtin");
+    var ip = try InternPool.init(gpa);
+
+    ip, const s_name = try ip.getOrPutString("Node");
+    ip, const fa = try ip.getOrPutString("a");
+    ip, const fb = try ip.getOrPutString("b");
+    ip, const fnames = try ip.addExtraSlice(&.{ @backingInt(fa), @backingInt(fb) });
+    ip, const ftypes_ok = try ip.addIndexSlice(&.{ .u8_type, .u64_type });
+    ip, const node_ty, const node_id = try ip.createStructType(.{
+        .name = s_name,
+        .fqn = s_name,
+        .field_names = fnames,
+        .field_types = ftypes_ok,
+    });
+
+    try std.testing.expect(checkValueCycle(Type.fromInterned(node_ty), &ip) == .ok);
+    try std.testing.expectEqual(@as(u64, 0), structFieldOffset(Type.fromInterned(node_ty), 0, &ip, &builtin_mod.target));
+    try std.testing.expectEqual(@as(u64, 8), structFieldOffset(Type.fromInterned(node_ty), 1, &ip, &builtin_mod.target));
+
+    // Self-embedding cycle without indirection:
+    ip, const ftypes_cycle = try ip.addIndexSlice(&.{ .u8_type, node_ty });
+    var bad_st = ip.loadStructType(node_ty).*;
+    bad_st.field_types = ftypes_cycle;
+    ip = ip.updateStructType(node_id, bad_st);
+    try std.testing.expect(checkValueCycle(Type.fromInterned(node_ty), &ip) == .cycle_on);
+}

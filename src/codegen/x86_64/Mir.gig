@@ -1,0 +1,2807 @@
+//! x86_64 Machine Intermediate Representation & Machine-Code Emitter (`src/codegen/x86_64/Mir.gig`).
+//!
+//! Pure-Gig port of `src/codegen/x86_64/Mir.zig`, `Lower.zig`, and local/symbol relocation
+//! emission from `Emit.zig` over `bits.gig`, `Encoding.gig`, and `encoder.gig` with zero
+//! `unsafe` blocks and zero dependencies on unported `InternPool` or `Zcu`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const mem = std.mem;
+const testing = std.testing;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const Writer = std.Io.Writer;
+
+const bits = @import("bits.gig");
+const Encoding = @import("Encoding.gig");
+const encoder = @import("encoder.gig");
+const Disassembler = @import("Disassembler.gig");
+
+pub const Mir = @This();
+
+pub const Register = bits.Register;
+pub const Condition = bits.Condition;
+pub const Instruction = encoder.Instruction;
+pub const Mnemonic = Encoding.Mnemonic;
+pub const Prefix = Instruction.Prefix;
+pub const Operand = Instruction.Operand;
+
+alloc: Allocator,
+instructions: unique OwnedSlice(Inst),
+/// Extra `u32` payload stream whose layout is determined by `Inst.Ops` (`Memory`, `Imm32`, `Imm64`, etc.).
+extra: unique OwnedSlice(u32),
+string_bytes: unique OwnedSlice(u8),
+locals: unique OwnedSlice(Local),
+table: unique OwnedSlice(Inst.Index),
+frame_locs: unique OwnedSlice(FrameLoc),
+
+pub fn deinit(mir: unique Mir) void {
+    const gpa = mir.alloc;
+    gpa.free(Inst, move mir.instructions);
+    gpa.free(u32, move mir.extra);
+    gpa.free(u8, move mir.string_bytes);
+    gpa.free(Local, move mir.locals);
+    gpa.free(Inst.Index, move mir.table);
+    gpa.free(FrameLoc, move mir.frame_locs);
+}
+
+pub fn instCount(mir: &Mir) usize {
+    return mir.instructions.len;
+}
+
+pub fn getInst(mir: &Mir, index: Inst.Index) Inst {
+    return mir.instructions.asSlice()[index];
+}
+
+pub const Inst = struct {
+    tag: Tag,
+    ops: Ops,
+    data: Data,
+
+    pub const Index = u32;
+
+    pub const Fixes = enum(u8) {
+        /// ___
+        @"_",
+
+        /// ___ 0
+        _0,
+        /// ___ 1
+        _1,
+        /// ___ 2
+        _2,
+        /// ___ 3
+        _3,
+        /// ___ 4
+        _4,
+
+        /// ___ Demote
+        _demote,
+        /// ___ Flush
+        _flush,
+        /// ___ Flush Optimized
+        _flushopt,
+        /// ___ Instructions With T0 Hint
+        _it0,
+        /// ___ Instructions With T1 Hint
+        _it1,
+        /// ___ With NTA Hint
+        _nta,
+        /// System Call ___
+        sys_,
+        /// ___ With T0 Hint
+        _t0,
+        /// ___ With T1 Hint
+        _t1,
+        /// ___ With T2 Hint
+        _t2,
+        /// ___ Write Back
+        _wb,
+        /// ___ With Intent to Write and T1 Hint
+        _wt1,
+
+        /// ___ crement Shadow Stack Pointer Doubleword
+        _csspd,
+        /// ___ crement Shadow Stack Pointer Quadword
+        _csspq,
+        /// ___ FS Segment Base
+        _fsbase,
+        /// ___ GS
+        _gs,
+        /// ___ GS Segment Base
+        _gsbase,
+        /// ___ Model Specific Register
+        _msr,
+        /// ___ MXCSR
+        _mxcsr,
+        /// ___ Processor ID
+        _pid,
+        /// ___ Protection Key Rights For User Pages
+        _pkru,
+        /// ___ Performance-Monitoring Counters
+        _pmc,
+        /// ___ Random Number
+        _rand,
+        /// ___ r Busy Flag in a Supervisor Shadow Stack token
+        _rssbsy,
+        /// ___ Random Seed
+        _seed,
+        /// ___ Shadow Stack Doubleword
+        _ssd,
+        /// ___ Shadow Stack Quadword
+        _ssq,
+        /// ___ Shadow Stack Pointer Doubleword
+        _sspd,
+        /// ___ Shadow Stack Pointer Quadword
+        _sspq,
+        /// ___ Time-Stamp Counter
+        _tsc,
+        /// ___ Time-Stamp Counter And Processor ID
+        _tscp,
+        /// ___ User Shadow Stack Doubleword
+        _ussd,
+        /// ___ User Shadow Stack Quadword
+        _ussq,
+        /// VEX-Encoded ___ MXCSR
+        v_mxcsr,
+
+        /// Byte ___
+        b_,
+        /// Interrupt / Integer ___
+        i_,
+        /// Interrupt ___ Word
+        i_w,
+        /// Interrupt ___ Doubleword
+        i_d,
+        /// Interrupt ___ Quadword
+        i_q,
+        /// User-Interrupt ___
+        ui_,
+
+        /// ___ mp
+        _mp,
+        /// ___ if CX register is 0
+        _cxz,
+        /// ___ if ECX register is 0
+        _ecxz,
+        /// ___ if RCX register is 0
+        _rcxz,
+
+        /// ___ Addition / Above
+        _a,
+        /// ___ Subtraction / Sign / String / And Set
+        _s,
+        /// ___ Multiply
+        _m,
+        /// ___ Division / Doubleword / Direction Flag
+        _d,
+
+        /// ___ Without Affecting Flags
+        _x,
+        /// ___ Left / Less
+        _l,
+        /// ___ Left Double
+        _ld,
+        /// ___ Left Without Affecting Flags
+        _lx,
+        /// ___ Mask
+        _msk,
+        /// ___ Right / Reverse / Register / And Reset
+        _r,
+        /// ___ Right Double
+        _rd,
+        /// ___ Right Without Affecting Flags
+        _rx,
+
+        /// ___ Forward
+        _f,
+
+        /// ___ Above Or Equal
+        _ae,
+        /// ___ Below / Byte
+        _b,
+        /// ___ Below Or Equal / Big Endian
+        _be,
+        /// ___ Carry / And Complement
+        _c,
+        /// ___ Equal
+        _e,
+        /// ___ Greater
+        _g,
+        /// ___ Greater Or Equal
+        _ge,
+        /// ___ Less Or Equal
+        _le,
+        /// ___ Not Above
+        _na,
+        /// ___ Not Above Or Equal
+        _nae,
+        /// ___ Not Below
+        _nb,
+        /// ___ Not Below Or Equal
+        _nbe,
+        /// ___ Not Carry
+        _nc,
+        /// ___ Not Equal
+        _ne,
+        /// ___ Not Greater
+        _ng,
+        /// ___ Not Greater Or Equal
+        _nge,
+        /// ___ Not Less
+        _nl,
+        /// ___ Not Less Or Equal
+        _nle,
+        /// ___ Not Overflow
+        _no,
+        /// ___ Not Parity
+        _np,
+        /// ___ Not Sign
+        _ns,
+        /// ___ Not Zero
+        _nz,
+        /// ___ Overflow
+        _o,
+        /// ___ Parity
+        _p,
+        /// ___ Parity Even
+        _pe,
+        /// ___ Parity Odd
+        _po,
+        /// ___ Zero
+        _z,
+        /// ___ Alignment Check Flag
+        _ac,
+        /// ___ Interrupt Flag
+        _i,
+        /// ___ Task-Switched Flag In CR0
+        _ts,
+        /// ___ User Interrupt Flag
+        _ui,
+
+        /// ___ Word
+        _w,
+        /// ___ Double Quadword to Quadword
+        _dq2q,
+        /// ___ Quadword
+        _q,
+        /// ___ Quadword to Double Quadword
+        _q2dq,
+
+        /// ___ String Byte
+        _sb,
+        /// ___ String Word
+        _sw,
+        /// ___ String Doubleword / Scalar Double-Precision
+        _sd,
+        /// ___ String Quadword
+        _sq,
+
+        @"rep _s",
+        @"rep _sb",
+        @"rep _sw",
+        @"rep _sd",
+        @"rep _sq",
+
+        @"repe _s",
+        @"repe _sb",
+        @"repe _sw",
+        @"repe _sd",
+        @"repe _sq",
+
+        @"repne _s",
+        @"repne _sb",
+        @"repne _sw",
+        @"repne _sd",
+        @"repne _sq",
+
+        @"repnz _s",
+        @"repnz _sb",
+        @"repnz _sw",
+        @"repnz _sd",
+        @"repnz _sq",
+
+        @"repz _s",
+        @"repz _sb",
+        @"repz _sw",
+        @"repz _sd",
+        @"repz _sq",
+
+        @"lock _",
+        @"lock _c",
+        @"lock _r",
+        @"lock _s",
+        _8b,
+        @"lock _8b",
+        _16b,
+        @"lock _16b",
+
+        f_,
+        f_1,
+        f_b,
+        f_be,
+        f_cw,
+        f_e,
+        f_env,
+        f_l2e,
+        f_l2t,
+        f_lg2,
+        f_ln2,
+        f_nb,
+        f_nbe,
+        f_ne,
+        f_nu,
+        f_p,
+        f_p1,
+        f_pi,
+        f_pp,
+        f_cstp,
+        f_sw,
+        f_u,
+        f_z,
+        fb_,
+        fb_p,
+        fi_,
+        fi_p,
+        fn_,
+        fn_cw,
+        fn_env,
+        fn_sw,
+        fx_,
+        fx_64,
+
+        _32,
+        _64,
+
+        p_,
+        p_b,
+        p_w,
+        p_d,
+        p_q,
+        p_dq,
+        p_udq,
+        pcl_qdq,
+        ph_d,
+        ph_sw,
+        ph_w,
+        _dqa,
+        _dqu,
+
+        _ss,
+        _ps,
+        _pd,
+        h_ps,
+        h_pd,
+
+        _lpg,
+        _pcid,
+
+        l_,
+        m_,
+        s_,
+        t_,
+        um_,
+
+        v_,
+        v_b,
+        v_w,
+        v_d,
+        v_q,
+        v_dqa,
+        v_dqu,
+        v_i128,
+        vp_,
+        vp_b,
+        vp_w,
+        vp_d,
+        vp_q,
+        vp_dq,
+        vp_udq,
+        vpcl_qdq,
+        vph_d,
+        vph_sw,
+        vph_w,
+        v_ss,
+        v_ps,
+        v_sd,
+        v_pd,
+        v_f128,
+        vh_ps,
+        vh_pd,
+
+        _128,
+        _256,
+        _128kl,
+        _256kl,
+        _wide128kl,
+        _wide256kl,
+
+        k_b,
+        k_w,
+        k_d,
+        k_q,
+
+        pub fn fromCond(cc: Condition) Fixes {
+            return switch (cc) {
+                .a => ._a,
+                .ae => ._ae,
+                .b => ._b,
+                .be => ._be,
+                .c => ._c,
+                .e => ._e,
+                .g => ._g,
+                .ge => ._ge,
+                .l => ._l,
+                .le => ._le,
+                .na => ._na,
+                .nae => ._nae,
+                .nb => ._nb,
+                .nbe => ._nbe,
+                .nc => ._nc,
+                .ne => ._ne,
+                .ng => ._ng,
+                .nge => ._nge,
+                .nl => ._nl,
+                .nle => ._nle,
+                .no => ._no,
+                .np => ._np,
+                .ns => ._ns,
+                .nz => ._nz,
+                .o => ._o,
+                .p => ._p,
+                .pe => ._pe,
+                .po => ._po,
+                .s => ._s,
+                .z => ._z,
+                .z_and_np, .nz_or_p => unreachable,
+            };
+        }
+    };
+
+    pub const Tag = enum(u8) {
+        // General-purpose
+        aa,
+        adc,
+        add,
+        @"and",
+        arpl,
+        bs,
+        swap,
+        bt,
+        bound,
+        call,
+        cbw,
+        cdq,
+        cdqe,
+        cl,
+        cmc,
+        cmov,
+        cmp,
+        cmpxchg,
+        cpuid,
+        cqo,
+        cwd,
+        cwde,
+        da,
+        de,
+        div,
+        endbr,
+        enqcmd,
+        enter,
+        exit,
+        fence,
+        hlt,
+        hreset,
+        in,
+        int,
+        inv,
+        j,
+        lahf,
+        lar,
+        lea,
+        leave,
+        lgdt,
+        lidt,
+        lldt,
+        lmsw,
+        lod,
+        loop,
+        lsl,
+        ltr,
+        lzcnt,
+        mov,
+        movsx,
+        movzx,
+        mul,
+        neg,
+        nop,
+        not,
+        @"or",
+        out,
+        pause,
+        pop,
+        popcnt,
+        popf,
+        push,
+        pushf,
+        rc,
+        rd,
+        ret,
+        ro,
+        rsm,
+        sa,
+        sahf,
+        sbb,
+        sca,
+        senduipi,
+        serialize,
+        set,
+        sh,
+        sidt,
+        sldt,
+        smsw,
+        sub,
+        st,
+        sto,
+        @"test",
+        ud,
+        umonitor,
+        ver,
+        wr,
+        xadd,
+        xch,
+        xgetbv,
+        xlat,
+        xor,
+
+        // X87
+        @"2xm1",
+        abs,
+        chs,
+        clex,
+        com,
+        comi,
+        cos,
+        divr,
+        free,
+        init,
+        ld,
+        patan,
+        prem,
+        ptan,
+        rndint,
+        rstor,
+        save,
+        scale,
+        sin,
+        sincos,
+        sqrt,
+        stt,
+        subr,
+        tst,
+        ucom,
+        ucomi,
+        wait,
+        xam,
+        xtract,
+        yl2x,
+
+        // MMX
+        ackssw,
+        ackssd,
+        ackusw,
+        adds,
+        addus,
+        andn,
+        cmpeq,
+        cmpgt,
+        emms,
+        maddubs,
+        maddw,
+        mull,
+        mulh,
+        sll,
+        sra,
+        srl,
+        subs,
+        subus,
+        unpckhbw,
+        unpckhdq,
+        unpckhwd,
+        unpcklbw,
+        unpckldq,
+        unpcklwd,
+
+        // SSE
+        avg,
+        cvtpi2,
+        cvtps2pi,
+        cvtsi2,
+        cvtss2si,
+        cvttps2pi,
+        cvttss2si,
+        extr,
+        insr,
+        max,
+        maxs,
+        maxu,
+        min,
+        mins,
+        minu,
+        mova,
+        movh,
+        movhl,
+        movl,
+        movlh,
+        movmsk,
+        movu,
+        mulhu,
+        prefetch,
+        sadb,
+        shuf,
+        unpckh,
+        unpckl,
+
+        // SSE2
+        cvtdq2,
+        cvtpd2dq,
+        cvtpd2pi,
+        cvtpd2,
+        cvtps2dq,
+        cvtps2,
+        cvtsd2si,
+        cvtsd2,
+        cvtss2,
+        cvttpd2dq,
+        cvttpd2pi,
+        cvttps2dq,
+        cvttsd2si,
+        gf2p8affineinvq,
+        gf2p8affineq,
+        gf2p8mul,
+        shufh,
+        shufl,
+        unpckhqdq,
+        unpcklqdq,
+
+        // SSE3
+        addsub,
+        movddup,
+        movshdup,
+        movsldup,
+
+        // SSSE3
+        alignr,
+        mulhrs,
+        sign,
+
+        // SSE4.1
+        ackusd,
+        blend,
+        blendv,
+        dp,
+        extract,
+        insert,
+        minposu,
+        movsxb,
+        movsxd,
+        movsxw,
+        movzxb,
+        movzxd,
+        movzxw,
+        round,
+
+        // SSE4.2
+        crc32,
+
+        // AES
+        aesdec,
+        aesdeclast,
+        aesenc,
+        aesenclast,
+        aesimc,
+        aeskeygenassist,
+
+        // SHA
+        sha1rnds,
+        sha1nexte,
+        sha1msg,
+        sha256msg,
+        sha256rnds,
+
+        // AVX
+        broadcast,
+        maskmov,
+        perm2,
+        permil,
+
+        // BMI
+        bextr,
+        bls,
+        tzcnt,
+
+        // BMI2
+        bzhi,
+        pdep,
+        pext,
+
+        // F16C
+        cvtph2,
+        cvtps2ph,
+
+        // FMA
+        fmadd132,
+        fmadd213,
+        fmadd231,
+
+        // AVX2
+        perm,
+        sllv,
+        srav,
+        srlv,
+
+        // ADX
+        ado,
+
+        // AESKLE
+        encodekey,
+        loadiwkey,
+
+        /// Pseudo instruction lowered to zero or multiple machine instructions.
+        pseudo,
+    };
+
+    pub const FixedTag = struct { Fixes, Tag };
+
+    pub const Ops = enum(u8) {
+        none,
+        r,
+        rr,
+        rrr,
+        rrrr,
+        rrri,
+        rri_s,
+        rri_u,
+        ri_s,
+        ri_u,
+        ri_64,
+        i_s,
+        i_u,
+        ii,
+        ir,
+        rm,
+        rmr,
+        rmi,
+        rmi_s,
+        rmi_u,
+        rrm,
+        rrmr,
+        rrmi,
+        m,
+        mi_s,
+        mi_u,
+        mr,
+        mrr,
+        mri,
+        inst,
+        nav,
+        uav,
+        lazy_sym,
+        extern_func,
+        sym,
+
+        // Pseudo instructions:
+        /// Zero-byte local branch label anchor.
+        pseudo_label_none,
+        pseudo_cmov_z_and_np_rr,
+        pseudo_cmov_nz_or_p_rr,
+        pseudo_cmov_nz_or_p_rm,
+        pseudo_set_z_and_np_r,
+        pseudo_set_z_and_np_m,
+        pseudo_set_nz_or_p_r,
+        pseudo_set_nz_or_p_m,
+        pseudo_j_z_and_np_inst,
+        pseudo_j_nz_or_p_inst,
+
+        pseudo_probe_align_ri_s,
+        pseudo_probe_adjust_unrolled_ri_s,
+        pseudo_probe_adjust_setup_rri_s,
+        pseudo_probe_adjust_loop_rr,
+
+        pseudo_push_reg_list,
+        pseudo_pop_reg_list,
+
+        pseudo_cfi_def_cfa_ri_s,
+        pseudo_cfi_def_cfa_register_r,
+        pseudo_cfi_def_cfa_offset_i_s,
+        pseudo_cfi_adjust_cfa_offset_i_s,
+        pseudo_cfi_offset_ri_s,
+        pseudo_cfi_val_offset_ri_s,
+        pseudo_cfi_rel_offset_ri_s,
+        pseudo_cfi_register_rr,
+        pseudo_cfi_restore_r,
+        pseudo_cfi_undefined_r,
+        pseudo_cfi_same_value_r,
+        pseudo_cfi_remember_state_none,
+        pseudo_cfi_restore_state_none,
+        pseudo_cfi_escape_bytes,
+
+        pseudo_dbg_prologue_end_none,
+        pseudo_dbg_line_stmt_line_column,
+        pseudo_dbg_line_line_column,
+        pseudo_dbg_epilogue_begin_line_column,
+        pseudo_dbg_enter_block_none,
+        pseudo_dbg_leave_block_none,
+        pseudo_dbg_enter_inline_func,
+        pseudo_dbg_leave_inline_func,
+        pseudo_dbg_end_none,
+        pseudo_dbg_arg_i_s,
+        pseudo_dbg_arg_i_u,
+        pseudo_dbg_arg_i_64,
+        pseudo_dbg_arg_ro,
+        pseudo_dbg_arg_fa,
+        pseudo_dbg_arg_m,
+        pseudo_dbg_arg_val,
+        pseudo_dbg_var_args_none,
+        pseudo_dbg_var_i_s,
+        pseudo_dbg_var_i_u,
+        pseudo_dbg_var_i_64,
+        pseudo_dbg_var_ro,
+        pseudo_dbg_var_fa,
+        pseudo_dbg_var_m,
+        pseudo_dbg_var_val,
+
+        pseudo_dead_none,
+    };
+
+    pub const FixesPayload = struct {
+        fixes: Fixes = ._,
+    };
+
+    pub const InstPayload = struct {
+        fixes: Fixes = ._,
+        inst: Index,
+    };
+
+    pub const ImmPayload = struct {
+        fixes: Fixes = ._,
+        i: u32,
+    };
+
+    pub const Imm2Payload = struct {
+        fixes: Fixes = ._,
+        i1: u16,
+        i2: u8,
+    };
+
+    pub const Reg1Payload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+    };
+
+    pub const Reg2Payload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+        r2: Register,
+    };
+
+    pub const Reg3Payload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+        r2: Register,
+        r3: Register,
+    };
+
+    pub const Reg4Payload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+        r2: Register,
+        r3: Register,
+        r4: Register,
+    };
+
+    pub const Reg3Imm8Payload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+        r2: Register,
+        r3: Register,
+        i: u8,
+    };
+
+    pub const Reg2ImmPayload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+        r2: Register,
+        i: u32,
+    };
+
+    pub const RegImmPayload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+        i: u32,
+    };
+
+    pub const RegExtraPayload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+        payload: u32,
+    };
+
+    pub const Reg2ExtraPayload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+        r2: Register,
+        payload: u32,
+    };
+
+    pub const Reg3ExtraPayload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+        r2: Register,
+        r3: Register,
+        payload: u32,
+    };
+
+    pub const RegImm16ExtraPayload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+        i: i16,
+        payload: u32,
+    };
+
+    pub const Reg2Imm8ExtraPayload = struct {
+        fixes: Fixes = ._,
+        r1: Register,
+        r2: Register,
+        i: u8,
+        payload: u32,
+    };
+
+    pub const ExtraPayload = struct {
+        fixes: Fixes = ._,
+        payload: u32,
+    };
+
+    pub const BytesPayload = struct {
+        payload: u32,
+        len: u32,
+    };
+
+    pub const UavRef = struct {
+        val: bits.UavIndex,
+        orig_ty: u32 = 0,
+    };
+
+    pub const SymOffset = struct {
+        sym: bits.SymbolIndex,
+        off: i32 = 0,
+    };
+
+    pub const LineColumn = struct {
+        line: u32,
+        column: u32,
+    };
+
+    /// Safe tagged union representing the per-instruction operand payload (`Data`).
+    pub const Data = union(enum) {
+        none: FixesPayload,
+        inst: InstPayload,
+        i64_val: u64,
+        i: ImmPayload,
+        ii: Imm2Payload,
+        r: Reg1Payload,
+        rr: Reg2Payload,
+        rrr: Reg3Payload,
+        rrrr: Reg4Payload,
+        rrri: Reg3Imm8Payload,
+        rri: Reg2ImmPayload,
+        ri: RegImmPayload,
+        rx: RegExtraPayload,
+        rrx: Reg2ExtraPayload,
+        rrrx: Reg3ExtraPayload,
+        rix: RegImm16ExtraPayload,
+        rrix: Reg2Imm8ExtraPayload,
+        x: ExtraPayload,
+        bytes: BytesPayload,
+        fa: bits.FrameAddr,
+        ro: bits.RegisterOffset,
+        nav: bits.NavOffset,
+        uav: UavRef,
+        lazy_sym: bits.LazySymbol,
+        extern_func: NullTerminatedString,
+        sym: SymOffset,
+        line_column: LineColumn,
+        ip_index: u32,
+        reg_list: RegisterList,
+    };
+};
+
+pub const RegisterList = struct {
+    bitset: BitSet = .empty,
+
+    pub const BitSet = std.bit_set.Integer(32);
+    pub const empty: RegisterList = .{ .bitset = .empty };
+
+    fn getIndexForReg(registers: []Register, reg: Register) usize {
+        for (registers, 0..) |cpreg, idx| {
+            if (reg.id() == cpreg.id()) return idx;
+        }
+        unreachable;
+    }
+
+    pub fn push(self: RegisterList, registers: []Register, reg: Register) RegisterList {
+        const idx = getIndexForReg(registers, reg);
+        return .{ .bitset = self.bitset.set(idx) };
+    }
+
+    pub fn isSet(self: RegisterList, registers: []Register, reg: Register) bool {
+        const idx = getIndexForReg(registers, reg);
+        return self.bitset.isSet(idx);
+    }
+
+    pub fn iterator(self: &RegisterList, comptime options: std.bit_set.IteratorOptions) BitSet.Iterator(options) {
+        return self.bitset.iterator(options);
+    }
+
+    pub fn count(self: RegisterList) i32 {
+        return @intCast(self.bitset.count());
+    }
+
+    pub fn size(self: RegisterList, arch: std.Target.Cpu.Arch) i32 {
+        const word_bytes: usize = switch (arch) {
+            .x86 => 4,
+            .x86_64 => 8,
+            else => unreachable,
+        };
+        return @intCast(self.bitset.count() * word_bytes);
+    }
+};
+
+pub const NullTerminatedString = enum(u32) {
+    none = math.maxInt(u32),
+    _,
+
+    pub fn toSlice(nts: NullTerminatedString, mir: &Mir) ?[:0]u8 {
+        if (nts == .none) return null;
+        const all = mir.string_bytes.asSlice();
+        const rest = all[@backingInt(nts)..];
+        const nul_idx = mem.findScalar(u8, rest, 0) orelse return null;
+        return rest[0..nul_idx :0];
+    }
+};
+
+pub const Local = struct {
+    name: NullTerminatedString,
+    type_id: u32,
+};
+
+pub const FrameLoc = struct {
+    base: Register,
+    disp: i32,
+};
+
+pub const Imm32 = struct {
+    imm: u32,
+};
+
+pub const Imm64 = struct {
+    msb: u32,
+    lsb: u32,
+
+    pub fn encode(v: u64) Imm64 {
+        return .{
+            .msb = @truncate(v >> 32),
+            .lsb = @truncate(v),
+        };
+    }
+
+    pub fn decode(imm: Imm64) u64 {
+        return (@as(u64, imm.msb) << 32) | @as(u64, imm.lsb);
+    }
+};
+
+/// 4-`u32` packed memory operand stored inside `Mir.extra`.
+pub const Memory = struct {
+    info: Info,
+    base: u32,
+    off: u32,
+    extra: u32,
+
+    pub const BaseTag = @typeInfo(bits.Memory.Base).@"union".tag_type.?;
+    pub const ModTag = @typeInfo(bits.Memory.Mod).@"union".tag_type.?;
+
+    pub const Info = packed struct(u32) {
+        base: BaseTag,
+        mod: ModTag,
+        size: bits.Memory.Size,
+        index: Register,
+        scale: bits.Memory.Scale,
+        pad: u13 = 0,
+    };
+
+    pub fn encode(bm: bits.Memory) Memory {
+        return .{
+            .info = .{
+                .base = bm.base,
+                .mod = bm.mod,
+                .size = switch (bm.mod) {
+                    .rm => |rm| rm.size,
+                    .off => .none,
+                },
+                .index = switch (bm.mod) {
+                    .rm => |rm| rm.index,
+                    .off => .none,
+                },
+                .scale = switch (bm.mod) {
+                    .rm => |rm| rm.scale,
+                    .off => .@"1",
+                },
+            },
+            .base = switch (bm.base) {
+                .none, .table, .rip => 0,
+                .reg => |reg| @backingInt(reg),
+                .frame => |frame_index| @backingInt(frame_index),
+                .rip_inst => |inst_index| inst_index,
+                .nav => |nav| nav,
+                .uav => |uav| uav,
+                .lazy_sym => |lazy_sym| lazy_sym.ty,
+                .extern_func => |extern_func| extern_func,
+                .sym => |sym| sym,
+            },
+            .off = switch (bm.mod) {
+                .rm => |rm| @bitCast(rm.disp),
+                .off => |off| @truncate(off),
+            },
+            .extra = switch (bm.mod) {
+                .rm => switch (bm.base) {
+                    .lazy_sym => |lazy_sym| @backingInt(lazy_sym.kind),
+                    else => 0,
+                },
+                .off => |off| @intCast(off >> 32),
+            },
+        };
+    }
+
+    pub fn decode(m: Memory) Instruction.Memory {
+        switch (m.info.mod) {
+            .rm => {
+                if (m.info.base == .rip or
+                    (m.info.base == .reg and @as(Register, @fromBackingInt(@intCast(m.base))) == .rip))
+                {
+                    assert(m.info.index == .none and m.info.scale == .@"1");
+                    return Instruction.Memory.initRip(m.info.size, @bitCast(m.off));
+                }
+                return Instruction.Memory.initSib(m.info.size, .{
+                    .disp = @bitCast(m.off),
+                    .base = switch (m.info.base) {
+                        .none => .none,
+                        .reg => .{ .reg = @fromBackingInt(@intCast(m.base)) },
+                        .frame => .{ .frame = @fromBackingInt(@intCast(m.base)) },
+                        .table => .table,
+                        .rip => .rip,
+                        .rip_inst => .{ .rip_inst = m.base },
+                        .nav => .{ .nav = m.base },
+                        .uav => .{ .uav = m.base },
+                        .lazy_sym => .{ .lazy_sym = .{
+                            .kind = @fromBackingInt(@intCast(m.extra)),
+                            .ty = m.base,
+                        } },
+                        .extern_func => .{ .extern_func = m.base },
+                        .sym => .{ .sym = m.base },
+                    },
+                    .scale_index = switch (m.info.index) {
+                        .none => null,
+                        else => |index| .{
+                            .scale = m.info.scale.toFactor(),
+                            .index = index,
+                        },
+                    },
+                });
+            },
+            .off => {
+                assert(m.info.base == .reg);
+                return Instruction.Memory.initMoffs(
+                    @fromBackingInt(@intCast(m.base)),
+                    (@as(u64, m.extra) << 32) | @as(u64, m.off),
+                );
+            },
+        }
+    }
+};
+
+pub fn readImm32Extra(mir: &Mir, index: u32) Imm32 {
+    return .{ .imm = mir.extra.asSlice()[index] };
+}
+
+pub fn readImm64Extra(mir: &Mir, index: u32) Imm64 {
+    const ex = mir.extra.asSlice();
+    return .{ .msb = ex[index], .lsb = ex[index + 1] };
+}
+
+pub fn readMemoryExtra(mir: &Mir, index: u32) Memory {
+    const ex = mir.extra.asSlice();
+    return .{
+        .info = @bitCast(ex[index]),
+        .base = ex[index + 1],
+        .off = ex[index + 2],
+        .extra = ex[index + 3],
+    };
+}
+
+pub fn resolveFrameAddr(mir: &Mir, frame_addr: bits.FrameAddr) bits.RegisterOffset {
+    const frame_loc = mir.frame_locs.asSlice()[@backingInt(frame_addr.index)];
+    return .{ .reg = frame_loc.base, .off = frame_loc.disp + frame_addr.off };
+}
+
+pub fn resolveMemoryExtra(mir: &Mir, payload: u32) Memory {
+    const m = mir.readMemoryExtra(payload);
+    return switch (m.info.base) {
+        .frame => if (mir.frame_locs.len > 0) blk: {
+            const loc = mir.frame_locs.asSlice()[m.base];
+            const disp_sum: i32 = loc.disp + @as(i32, @bitCast(m.off));
+            break :blk .{
+                .info = .{
+                    .base = .reg,
+                    .mod = m.info.mod,
+                    .size = m.info.size,
+                    .index = m.info.index,
+                    .scale = m.info.scale,
+                },
+                .base = @backingInt(loc.base),
+                .off = @bitCast(disp_sum),
+                .extra = m.extra,
+            };
+        } else m,
+        else => m,
+    };
+}
+
+// ---- Relocations & Emitter --------------------------------------------------
+
+/// Relocation record emitted by MIR lowering & machine-code emission.
+/// Local `.inst` branch/RIP relocations are resolved directly in `emit` and also recorded
+/// in `EmitResult.resolved_local_relocs`; external symbol/table relocations are returned
+/// in `EmitResult.relocs` for linker patching.
+pub const Reloc = struct {
+    /// Byte offset inside `EmitResult.code` of the 1-byte or 4-byte displacement/rel32 field.
+    offset: u32,
+    /// Start byte offset of the containing x86_64 instruction.
+    inst_offset: u32,
+    /// Total encoded byte length of the containing x86_64 instruction.
+    inst_length: u8,
+    /// Byte width of the relocated immediate/displacement (`1` or `4`).
+    length: u8,
+    kind: Kind,
+    target: Target,
+    /// Signed addend relative to `target`.
+    addend: i32 = 0,
+
+    pub const Kind = enum(u8) {
+        /// PC-relative branch/call (`R_X86_64_PLT32` / local `rel8`/`rel32`).
+        branch_rel,
+        /// RIP-relative data load/LEA (`R_X86_64_PC32`).
+        rip_rel32,
+        /// GOT-indirect RIP load (`R_X86_64_GOTPCREL`).
+        got_pcrel32,
+        /// Non-PIC 32-bit signed absolute address (`R_X86_64_32S`).
+        abs_32s,
+        /// Jump-table entry reference.
+        table_rel32,
+    };
+
+    pub const Target = union(enum) {
+        /// Local MIR instruction / label index within this function.
+        inst: Inst.Index,
+        /// Function jump table.
+        table,
+        /// Named declaration / function (`NavIndex`).
+        nav: bits.NavIndex,
+        /// Unnamed constant pool value (`UavIndex`).
+        uav: Inst.UavRef,
+        /// Compiler-synthesized lazy symbol.
+        lazy_sym: bits.LazySymbol,
+        /// External C symbol (`NullTerminatedString` in `mir.string_bytes`).
+        extern_func: NullTerminatedString,
+        /// Pre-resolved linker symbol (`SymbolIndex`).
+        sym: bits.SymbolIndex,
+    };
+};
+
+pub const EmitOptions = struct {
+    arch: std.Target.Cpu.Arch = .x86_64,
+    cc: std.lang.CallingConvention.Tag = .x86_64_sysv,
+    pic: bool = true,
+};
+
+pub const EmitError = Allocator.Error || Encoding.FindError || error{
+    InvalidInstruction,
+    UnsupportedMnemonic,
+    UnsupportedMirOps,
+    InvalidBranchTarget,
+    RelocOverflow,
+};
+
+pub const EmitResult = struct {
+    alloc: Allocator,
+    /// Final x86_64 machine-code bytes with all local `.inst` relocations resolved.
+    code: unique OwnedSlice(u8),
+    /// Per-MIR-instruction start byte offsets (`len == mir.instCount() + 1`).
+    code_offsets: unique OwnedSlice(u32),
+    /// Unresolved symbol/table relocations to be patched by the object linker.
+    relocs: unique OwnedSlice(Reloc),
+    /// Local label/branch relocations already resolved inside `code`.
+    local_relocs: unique OwnedSlice(Reloc),
+
+    pub fn deinit(res: unique EmitResult) void {
+        const gpa = res.alloc;
+        gpa.free(u8, move res.code);
+        gpa.free(u32, move res.code_offsets);
+        gpa.free(Reloc, move res.relocs);
+        gpa.free(Reloc, move res.local_relocs);
+    }
+
+    pub fn bytes(res: &EmitResult) []u8 {
+        return res.code.asSlice();
+    }
+};
+
+// ---- Comptime `(Tag, Fixes) -> Mnemonic` Lookup Tables ----------------------
+
+const inst_tags_len = @typeInfo(Inst.Tag).@"enum".field_names.len;
+const inst_fixes_len = @typeInfo(Inst.Fixes).@"enum".field_names.len;
+
+const fixes_prefix_table: [inst_fixes_len]Prefix = blk: {
+    @setEvalBranchQuota(10_000);
+    var prefixes: [inst_fixes_len]Prefix = @splat(.none);
+    for (0..inst_fixes_len) |fi| {
+        const fixes_val: Inst.Fixes = @fromBackingInt(@intCast(fi));
+        const name = @tagName(fixes_val);
+        if (mem.findScalar(u8, name, ' ')) |space_idx| {
+            prefixes[fi] = @field(Prefix, name[0..space_idx]);
+        }
+    }
+    break :blk prefixes;
+};
+
+const mnemonic_table: [inst_tags_len * inst_fixes_len]?Mnemonic = blk: {
+    @setEvalBranchQuota(600_000);
+    var table: [inst_tags_len * inst_fixes_len]?Mnemonic = @splat(null);
+    for (0..inst_fixes_len) |fixes_i| {
+        const fixes_val: Inst.Fixes = @fromBackingInt(@intCast(fixes_i));
+        const raw_name = @tagName(fixes_val);
+        const pattern = if (mem.findScalar(u8, raw_name, ' ')) |sp| raw_name[sp + 1 ..] else raw_name;
+        const wildcard_idx = mem.findScalar(u8, pattern, '_').?;
+        const pre = pattern[0..wildcard_idx];
+        const suf = pattern[wildcard_idx + 1 ..];
+
+        for (0..inst_tags_len) |tag_i| {
+            const tag_val: Inst.Tag = @fromBackingInt(@intCast(tag_i));
+            if (tag_val == .pseudo) continue;
+            const full_name = pre ++ @tagName(tag_val) ++ suf;
+            const slot = tag_i * inst_fixes_len + fixes_i;
+            table[slot] = if (@hasField(Mnemonic, full_name)) @field(Mnemonic, full_name) else null;
+        }
+    }
+    break :blk table;
+};
+
+const sysv_callee_preserved = [_]Register{ .rbx, .r12, .r13, .r14, .r15 };
+const win64_callee_preserved = [_]Register{ .rbx, .rsi, .rdi, .r12, .r13, .r14, .r15 };
+const auto_callee_preserved = [_]Register{ .r11, .r12, .r13, .r14, .r15 };
+
+fn calleePreservedForCc(cc: std.lang.CallingConvention.Tag) []Register {
+    return switch (cc) {
+        .x86_64_sysv => &sysv_callee_preserved,
+        .x86_64_win => &win64_callee_preserved,
+        else => &auto_callee_preserved,
+    };
+}
+
+const page_size: i32 = 4096;
+const max_lowered_insts = 16;
+const max_lowered_relocs = 4;
+
+const PendingReloc = struct {
+    lowered_inst_index: u8,
+    op_index: u8,
+    target: Reloc.Target,
+    off: i32,
+};
+
+const LowerBatch = struct {
+    insts: [max_lowered_insts]Instruction = @splat(.{
+        .encoding = .{
+            .mnemonic = .nop,
+            .data = .{
+                .op_en = .z,
+                .ops = @splat(.none),
+                .opc_len = 1,
+                .opc = .{ 0x90, 0, 0, 0, 0, 0, 0 },
+                .modrm_ext = 0,
+                .mode = .none,
+                .feature = .none,
+            },
+        },
+    }),
+    insts_len: u8 = 0,
+    relocs: [max_lowered_relocs]PendingReloc = @splat(.{
+        .lowered_inst_index = 0,
+        .op_index = 0,
+        .target = .table,
+        .off = 0,
+    }),
+    relocs_len: u8 = 0,
+
+    fn pushInst(
+        batch: LowerBatch,
+        prefix: Prefix,
+        mnemonic: Mnemonic,
+        ops: []Operand,
+        arch: std.Target.Cpu.Arch,
+    ) EmitError!LowerBatch {
+        var next = batch;
+        next.insts[next.insts_len] = try Instruction.newArch(prefix, mnemonic, ops, arch);
+        next.insts_len += 1;
+        return next;
+    }
+
+    fn pushReloc(
+        batch: LowerBatch,
+        op_index: u8,
+        target: Reloc.Target,
+        off: i32,
+    ) (LowerBatch, Instruction.Immediate) {
+        var next = batch;
+        next.relocs[next.relocs_len] = .{
+            .lowered_inst_index = next.insts_len,
+            .op_index = op_index,
+            .target = target,
+            .off = off,
+        };
+        next.relocs_len += 1;
+        return .{ next, Instruction.Immediate.s(0) };
+    }
+};
+
+fn decodeMirImm(mir: &Mir, ops: Inst.Ops, raw_i: u32) Instruction.Immediate {
+    return switch (ops) {
+        .rri_s,
+        .ri_s,
+        .i_s,
+        .mi_s,
+        .rmi_s,
+        .pseudo_dbg_arg_i_s,
+        .pseudo_dbg_var_i_s,
+        => Instruction.Immediate.s(@bitCast(raw_i)),
+
+        .ii,
+        .ir,
+        .rrri,
+        .rri_u,
+        .ri_u,
+        .i_u,
+        .mi_u,
+        .rmi_u,
+        .rrm,
+        .rrmi,
+        .pseudo_dbg_arg_i_u,
+        .pseudo_dbg_var_i_u,
+        => Instruction.Immediate.u(raw_i),
+
+        .ri_64 => Instruction.Immediate.u(mir.readImm64Extra(raw_i).decode()),
+        else => unreachable,
+    };
+}
+
+fn lowerMemOperand(
+    mir: &Mir,
+    batch_in: LowerBatch,
+    op_index: u8,
+    payload: u32,
+) (LowerBatch, Instruction.Memory) {
+    var batch = batch_in;
+    var m = mir.resolveMemoryExtra(payload).decode();
+    switch (m) {
+        .sib => |sib_val| switch (sib_val.base) {
+            .none, .reg, .frame, .rip => {},
+            .table => {
+                batch, const zero_imm = batch.pushReloc(op_index, .table, sib_val.disp);
+                m = Instruction.Memory.initSib(sib_val.ptr_size, .{
+                    .base = .table,
+                    .scale_index = m.scaleIndex(),
+                    .disp = zero_imm.signed,
+                });
+            },
+            .rip_inst => |inst_idx| {
+                batch, const zero_imm = batch.pushReloc(op_index, .{ .inst = inst_idx }, sib_val.disp);
+                m = Instruction.Memory.initSib(sib_val.ptr_size, .{
+                    .base = .{ .rip_inst = inst_idx },
+                    .scale_index = m.scaleIndex(),
+                    .disp = zero_imm.signed,
+                });
+            },
+            .nav => |nav| {
+                batch, const zero_imm = batch.pushReloc(op_index, .{ .nav = nav }, sib_val.disp);
+                m = Instruction.Memory.initSib(sib_val.ptr_size, .{
+                    .base = .{ .nav = nav },
+                    .scale_index = m.scaleIndex(),
+                    .disp = zero_imm.signed,
+                });
+            },
+            .uav => |uav| {
+                batch, const zero_imm = batch.pushReloc(op_index, .{ .uav = .{ .val = uav } }, sib_val.disp);
+                m = Instruction.Memory.initSib(sib_val.ptr_size, .{
+                    .base = .{ .uav = uav },
+                    .scale_index = m.scaleIndex(),
+                    .disp = zero_imm.signed,
+                });
+            },
+            .lazy_sym => |ls| {
+                batch, const zero_imm = batch.pushReloc(op_index, .{ .lazy_sym = ls }, sib_val.disp);
+                m = Instruction.Memory.initSib(sib_val.ptr_size, .{
+                    .base = .{ .lazy_sym = ls },
+                    .scale_index = m.scaleIndex(),
+                    .disp = zero_imm.signed,
+                });
+            },
+            .extern_func => |ef| {
+                const nts: NullTerminatedString = @fromBackingInt(ef);
+                batch, const zero_imm = batch.pushReloc(op_index, .{ .extern_func = nts }, sib_val.disp);
+                m = Instruction.Memory.initSib(sib_val.ptr_size, .{
+                    .base = .{ .extern_func = ef },
+                    .scale_index = m.scaleIndex(),
+                    .disp = zero_imm.signed,
+                });
+            },
+            .sym => |sym| {
+                batch, const zero_imm = batch.pushReloc(op_index, .{ .sym = sym }, sib_val.disp);
+                m = Instruction.Memory.initSib(sib_val.ptr_size, .{
+                    .base = .{ .sym = sym },
+                    .scale_index = m.scaleIndex(),
+                    .disp = zero_imm.signed,
+                });
+            },
+        },
+        else => {},
+    }
+    return .{ batch, m };
+}
+
+fn lowerGenericInst(mir: &Mir, inst: Inst, opts: EmitOptions) EmitError!LowerBatch {
+    const fixes: Inst.Fixes = switch (inst.ops) {
+        .none => inst.data.none.fixes,
+        .inst => inst.data.inst.fixes,
+        .i_s, .i_u => inst.data.i.fixes,
+        .ii => inst.data.ii.fixes,
+        .r => inst.data.r.fixes,
+        .rr => inst.data.rr.fixes,
+        .rrr => inst.data.rrr.fixes,
+        .rrrr => inst.data.rrrr.fixes,
+        .rrri => inst.data.rrri.fixes,
+        .rri_s, .rri_u => inst.data.rri.fixes,
+        .ri_s, .ri_u, .ri_64, .ir => inst.data.ri.fixes,
+        .rm, .rmi_s, .rmi_u, .mr => inst.data.rx.fixes,
+        .mrr, .rrm, .rmr => inst.data.rrx.fixes,
+        .rmi, .mri => inst.data.rix.fixes,
+        .rrmr => inst.data.rrrx.fixes,
+        .rrmi => inst.data.rrix.fixes,
+        .mi_u, .mi_s, .m => inst.data.x.fixes,
+        .nav, .uav, .lazy_sym, .extern_func, .sym => ._,
+        else => return error.UnsupportedMirOps,
+    };
+
+    const prefix = fixes_prefix_table[@backingInt(fixes)];
+    const slot = @as(usize, @backingInt(inst.tag)) * inst_fixes_len + @as(usize, @backingInt(fixes));
+    const mnemonic = mnemonic_table[slot] orelse return error.UnsupportedMnemonic;
+
+    var batch: LowerBatch = .{};
+    var ops_buf: [4]Operand = @splat(.none);
+    var ops_len: usize = 0;
+
+    switch (inst.ops) {
+        .none => {},
+        .inst => {
+            batch, const imm_op = batch.pushReloc(0, .{ .inst = inst.data.inst.inst }, 0);
+            ops_buf[0] = .{ .imm = imm_op };
+            ops_len = 1;
+        },
+        .i_s, .i_u => {
+            ops_buf[0] = .{ .imm = decodeMirImm(mir, inst.ops, inst.data.i.i) };
+            ops_len = 1;
+        },
+        .ii => {
+            ops_buf[0] = .{ .imm = decodeMirImm(mir, inst.ops, inst.data.ii.i1) };
+            ops_buf[1] = .{ .imm = decodeMirImm(mir, inst.ops, inst.data.ii.i2) };
+            ops_len = 2;
+        },
+        .ir => {
+            ops_buf[0] = .{ .imm = decodeMirImm(mir, inst.ops, inst.data.ri.i) };
+            ops_buf[1] = .{ .reg = inst.data.ri.r1 };
+            ops_len = 2;
+        },
+        .r => {
+            ops_buf[0] = .{ .reg = inst.data.r.r1 };
+            ops_len = 1;
+        },
+        .rr => {
+            ops_buf[0] = .{ .reg = inst.data.rr.r1 };
+            ops_buf[1] = .{ .reg = inst.data.rr.r2 };
+            ops_len = 2;
+        },
+        .rrr => {
+            ops_buf[0] = .{ .reg = inst.data.rrr.r1 };
+            ops_buf[1] = .{ .reg = inst.data.rrr.r2 };
+            ops_buf[2] = .{ .reg = inst.data.rrr.r3 };
+            ops_len = 3;
+        },
+        .rrrr => {
+            ops_buf[0] = .{ .reg = inst.data.rrrr.r1 };
+            ops_buf[1] = .{ .reg = inst.data.rrrr.r2 };
+            ops_buf[2] = .{ .reg = inst.data.rrrr.r3 };
+            ops_buf[3] = .{ .reg = inst.data.rrrr.r4 };
+            ops_len = 4;
+        },
+        .rrri => {
+            ops_buf[0] = .{ .reg = inst.data.rrri.r1 };
+            ops_buf[1] = .{ .reg = inst.data.rrri.r2 };
+            ops_buf[2] = .{ .reg = inst.data.rrri.r3 };
+            ops_buf[3] = .{ .imm = decodeMirImm(mir, inst.ops, inst.data.rrri.i) };
+            ops_len = 4;
+        },
+        .ri_s, .ri_u, .ri_64 => {
+            ops_buf[0] = .{ .reg = inst.data.ri.r1 };
+            ops_buf[1] = .{ .imm = decodeMirImm(mir, inst.ops, inst.data.ri.i) };
+            ops_len = 2;
+        },
+        .rri_s, .rri_u => {
+            ops_buf[0] = .{ .reg = inst.data.rri.r1 };
+            ops_buf[1] = .{ .reg = inst.data.rri.r2 };
+            ops_buf[2] = .{ .imm = decodeMirImm(mir, inst.ops, inst.data.rri.i) };
+            ops_len = 3;
+        },
+        .m => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 0, inst.data.x.payload);
+            ops_buf[0] = .{ .mem = mem_op };
+            ops_len = 1;
+        },
+        .mi_s, .mi_u => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 0, inst.data.x.payload + 1);
+            const raw_imm = mir.readImm32Extra(inst.data.x.payload).imm;
+            ops_buf[0] = .{ .mem = mem_op };
+            ops_buf[1] = .{ .imm = decodeMirImm(mir, inst.ops, raw_imm) };
+            ops_len = 2;
+        },
+        .rm => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 1, inst.data.rx.payload);
+            ops_buf[0] = .{ .reg = inst.data.rx.r1 };
+            ops_buf[1] = .{ .mem = mem_op };
+            ops_len = 2;
+        },
+        .rmr => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 1, inst.data.rrx.payload);
+            ops_buf[0] = .{ .reg = inst.data.rrx.r1 };
+            ops_buf[1] = .{ .mem = mem_op };
+            ops_buf[2] = .{ .reg = inst.data.rrx.r2 };
+            ops_len = 3;
+        },
+        .rmi => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 1, inst.data.rix.payload);
+            ops_buf[0] = .{ .reg = inst.data.rix.r1 };
+            ops_buf[1] = .{ .mem = mem_op };
+            ops_buf[2] = .{ .imm = Instruction.Immediate.s(inst.data.rix.i) };
+            ops_len = 3;
+        },
+        .rmi_s, .rmi_u => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 1, inst.data.rx.payload + 1);
+            const raw_imm = mir.readImm32Extra(inst.data.rx.payload).imm;
+            ops_buf[0] = .{ .reg = inst.data.rx.r1 };
+            ops_buf[1] = .{ .mem = mem_op };
+            ops_buf[2] = .{ .imm = decodeMirImm(mir, inst.ops, raw_imm) };
+            ops_len = 3;
+        },
+        .mr => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 0, inst.data.rx.payload);
+            ops_buf[0] = .{ .mem = mem_op };
+            ops_buf[1] = .{ .reg = inst.data.rx.r1 };
+            ops_len = 2;
+        },
+        .mrr => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 0, inst.data.rrx.payload);
+            ops_buf[0] = .{ .mem = mem_op };
+            ops_buf[1] = .{ .reg = inst.data.rrx.r1 };
+            ops_buf[2] = .{ .reg = inst.data.rrx.r2 };
+            ops_len = 3;
+        },
+        .mri => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 0, inst.data.rix.payload);
+            ops_buf[0] = .{ .mem = mem_op };
+            ops_buf[1] = .{ .reg = inst.data.rix.r1 };
+            ops_buf[2] = .{ .imm = Instruction.Immediate.u(@as(u8, @intCast(inst.data.rix.i))) };
+            ops_len = 3;
+        },
+        .rrm => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 2, inst.data.rrx.payload);
+            ops_buf[0] = .{ .reg = inst.data.rrx.r1 };
+            ops_buf[1] = .{ .reg = inst.data.rrx.r2 };
+            ops_buf[2] = .{ .mem = mem_op };
+            ops_len = 3;
+        },
+        .rrmr => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 2, inst.data.rrrx.payload);
+            ops_buf[0] = .{ .reg = inst.data.rrrx.r1 };
+            ops_buf[1] = .{ .reg = inst.data.rrrx.r2 };
+            ops_buf[2] = .{ .mem = mem_op };
+            ops_buf[3] = .{ .reg = inst.data.rrrx.r3 };
+            ops_len = 4;
+        },
+        .rrmi => {
+            batch, const mem_op = lowerMemOperand(mir, batch, 2, inst.data.rrix.payload);
+            ops_buf[0] = .{ .reg = inst.data.rrix.r1 };
+            ops_buf[1] = .{ .reg = inst.data.rrix.r2 };
+            ops_buf[2] = .{ .mem = mem_op };
+            ops_buf[3] = .{ .imm = decodeMirImm(mir, inst.ops, inst.data.rrix.i) };
+            ops_len = 4;
+        },
+        .nav => {
+            batch, const imm_op = batch.pushReloc(0, .{ .nav = inst.data.nav.index }, inst.data.nav.off);
+            ops_buf[0] = .{ .imm = imm_op };
+            ops_len = 1;
+        },
+        .uav => {
+            batch, const imm_op = batch.pushReloc(0, .{ .uav = inst.data.uav }, 0);
+            ops_buf[0] = .{ .imm = imm_op };
+            ops_len = 1;
+        },
+        .lazy_sym => {
+            batch, const imm_op = batch.pushReloc(0, .{ .lazy_sym = inst.data.lazy_sym }, 0);
+            ops_buf[0] = .{ .imm = imm_op };
+            ops_len = 1;
+        },
+        .extern_func => {
+            batch, const imm_op = batch.pushReloc(0, .{ .extern_func = inst.data.extern_func }, 0);
+            ops_buf[0] = .{ .imm = imm_op };
+            ops_len = 1;
+        },
+        .sym => {
+            batch, const imm_op = batch.pushReloc(0, .{ .sym = inst.data.sym.sym }, inst.data.sym.off);
+            ops_buf[0] = .{ .imm = imm_op };
+            ops_len = 1;
+        },
+        else => return error.UnsupportedMirOps,
+    }
+
+    return batch.pushInst(prefix, mnemonic, ops_buf[0..ops_len], opts.arch);
+}
+
+fn lowerMirInst(mir: &Mir, index: Inst.Index, opts: EmitOptions) EmitError!LowerBatch {
+    const inst = mir.getInst(index);
+    if (inst.tag != .pseudo) {
+        return lowerGenericInst(mir, inst, opts);
+    }
+
+    var batch: LowerBatch = .{};
+    const arch = opts.arch;
+
+    switch (inst.ops) {
+        .pseudo_cmov_z_and_np_rr => {
+            batch = try batch.pushInst(.none, .cmovnz, &[_]Operand{
+                .{ .reg = inst.data.rr.r2 },
+                .{ .reg = inst.data.rr.r1 },
+            }, arch);
+            batch = try batch.pushInst(.none, .cmovnp, &[_]Operand{
+                .{ .reg = inst.data.rr.r1 },
+                .{ .reg = inst.data.rr.r2 },
+            }, arch);
+        },
+        .pseudo_cmov_nz_or_p_rr => {
+            batch = try batch.pushInst(.none, .cmovnz, &[_]Operand{
+                .{ .reg = inst.data.rr.r1 },
+                .{ .reg = inst.data.rr.r2 },
+            }, arch);
+            batch = try batch.pushInst(.none, .cmovp, &[_]Operand{
+                .{ .reg = inst.data.rr.r1 },
+                .{ .reg = inst.data.rr.r2 },
+            }, arch);
+        },
+        .pseudo_cmov_nz_or_p_rm => {
+            batch, const m1 = lowerMemOperand(mir, batch, 1, inst.data.rx.payload);
+            batch = try batch.pushInst(.none, .cmovnz, &[_]Operand{
+                .{ .reg = inst.data.rx.r1 },
+                .{ .mem = m1 },
+            }, arch);
+            batch, const m2 = lowerMemOperand(mir, batch, 1, inst.data.rx.payload);
+            batch = try batch.pushInst(.none, .cmovp, &[_]Operand{
+                .{ .reg = inst.data.rx.r1 },
+                .{ .mem = m2 },
+            }, arch);
+        },
+        .pseudo_set_z_and_np_r => {
+            batch = try batch.pushInst(.none, .setz, &[_]Operand{.{ .reg = inst.data.rr.r1 }}, arch);
+            batch = try batch.pushInst(.none, .setnp, &[_]Operand{.{ .reg = inst.data.rr.r2 }}, arch);
+            batch = try batch.pushInst(.none, .@"and", &[_]Operand{
+                .{ .reg = inst.data.rr.r1 },
+                .{ .reg = inst.data.rr.r2 },
+            }, arch);
+        },
+        .pseudo_set_z_and_np_m => {
+            batch, const m1 = lowerMemOperand(mir, batch, 0, inst.data.rx.payload);
+            batch = try batch.pushInst(.none, .setz, &[_]Operand{.{ .mem = m1 }}, arch);
+            batch = try batch.pushInst(.none, .setnp, &[_]Operand{.{ .reg = inst.data.rx.r1 }}, arch);
+            batch, const m2 = lowerMemOperand(mir, batch, 0, inst.data.rx.payload);
+            batch = try batch.pushInst(.none, .@"and", &[_]Operand{
+                .{ .mem = m2 },
+                .{ .reg = inst.data.rx.r1 },
+            }, arch);
+        },
+        .pseudo_set_nz_or_p_r => {
+            batch = try batch.pushInst(.none, .setnz, &[_]Operand{.{ .reg = inst.data.rr.r1 }}, arch);
+            batch = try batch.pushInst(.none, .setp, &[_]Operand{.{ .reg = inst.data.rr.r2 }}, arch);
+            batch = try batch.pushInst(.none, .@"or", &[_]Operand{
+                .{ .reg = inst.data.rr.r1 },
+                .{ .reg = inst.data.rr.r2 },
+            }, arch);
+        },
+        .pseudo_set_nz_or_p_m => {
+            batch, const m1 = lowerMemOperand(mir, batch, 0, inst.data.rx.payload);
+            batch = try batch.pushInst(.none, .setnz, &[_]Operand{.{ .mem = m1 }}, arch);
+            batch = try batch.pushInst(.none, .setp, &[_]Operand{.{ .reg = inst.data.rx.r1 }}, arch);
+            batch, const m2 = lowerMemOperand(mir, batch, 0, inst.data.rx.payload);
+            batch = try batch.pushInst(.none, .@"or", &[_]Operand{
+                .{ .mem = m2 },
+                .{ .reg = inst.data.rx.r1 },
+            }, arch);
+        },
+        .pseudo_j_z_and_np_inst => {
+            batch, const skip_imm = batch.pushReloc(0, .{ .inst = index + 1 }, 0);
+            batch = try batch.pushInst(.none, .jnz, &[_]Operand{.{ .imm = skip_imm }}, arch);
+            batch, const target_imm = batch.pushReloc(0, .{ .inst = inst.data.inst.inst }, 0);
+            batch = try batch.pushInst(.none, .jnp, &[_]Operand{.{ .imm = target_imm }}, arch);
+        },
+        .pseudo_j_nz_or_p_inst => {
+            batch, const t1 = batch.pushReloc(0, .{ .inst = inst.data.inst.inst }, 0);
+            batch = try batch.pushInst(.none, .jnz, &[_]Operand{.{ .imm = t1 }}, arch);
+            batch, const t2 = batch.pushReloc(0, .{ .inst = inst.data.inst.inst }, 0);
+            batch = try batch.pushInst(.none, .jp, &[_]Operand{.{ .imm = t2 }}, arch);
+        },
+        .pseudo_probe_align_ri_s => {
+            batch = try batch.pushInst(.none, .@"test", &[_]Operand{
+                .{ .reg = inst.data.ri.r1 },
+                .{ .imm = Instruction.Immediate.s(@bitCast(inst.data.ri.i)) },
+            }, arch);
+            batch, const done_imm = batch.pushReloc(0, .{ .inst = index + 1 }, 0);
+            batch = try batch.pushInst(.none, .jz, &[_]Operand{.{ .imm = done_imm }}, arch);
+            batch = try batch.pushInst(.none, .lea, &[_]Operand{
+                .{ .reg = inst.data.ri.r1 },
+                .{ .mem = Instruction.Memory.initSib(.qword, .{
+                    .base = .{ .reg = inst.data.ri.r1 },
+                    .disp = -page_size,
+                }) },
+            }, arch);
+            batch = try batch.pushInst(.none, .@"test", &[_]Operand{
+                .{ .mem = Instruction.Memory.initSib(.dword, .{ .base = .{ .reg = inst.data.ri.r1 } }) },
+                .{ .reg = inst.data.ri.r1.to32() },
+            }, arch);
+            batch, const loop_imm = batch.pushReloc(0, .{ .inst = index }, 0);
+            batch = try batch.pushInst(.none, .jmp, &[_]Operand{.{ .imm = loop_imm }}, arch);
+        },
+        .pseudo_probe_adjust_unrolled_ri_s => {
+            var offset: i32 = page_size;
+            const limit: i32 = @bitCast(inst.data.ri.i);
+            while (offset < limit) : (offset += page_size) {
+                batch = try batch.pushInst(.none, .@"test", &[_]Operand{
+                    .{ .mem = Instruction.Memory.initSib(.dword, .{
+                        .base = .{ .reg = inst.data.ri.r1 },
+                        .disp = -offset,
+                    }) },
+                    .{ .reg = inst.data.ri.r1.to32() },
+                }, arch);
+            }
+            batch = try batch.pushInst(.none, .sub, &[_]Operand{
+                .{ .reg = inst.data.ri.r1 },
+                .{ .imm = Instruction.Immediate.s(limit) },
+            }, arch);
+        },
+        .pseudo_probe_adjust_setup_rri_s => {
+            batch = try batch.pushInst(.none, .mov, &[_]Operand{
+                .{ .reg = inst.data.rri.r2.to32() },
+                .{ .imm = Instruction.Immediate.s(@bitCast(inst.data.rri.i)) },
+            }, arch);
+            batch = try batch.pushInst(.none, .sub, &[_]Operand{
+                .{ .reg = inst.data.rri.r1 },
+                .{ .reg = inst.data.rri.r2 },
+            }, arch);
+        },
+        .pseudo_probe_adjust_loop_rr => {
+            batch = try batch.pushInst(.none, .@"test", &[_]Operand{
+                .{ .mem = Instruction.Memory.initSib(.dword, .{
+                    .base = .{ .reg = inst.data.rr.r1 },
+                    .scale_index = .{ .scale = 1, .index = inst.data.rr.r2 },
+                    .disp = -page_size,
+                }) },
+                .{ .reg = inst.data.rr.r1.to32() },
+            }, arch);
+            batch = try batch.pushInst(.none, .sub, &[_]Operand{
+                .{ .reg = inst.data.rr.r2 },
+                .{ .imm = Instruction.Immediate.s(page_size) },
+            }, arch);
+            batch, const loop_imm = batch.pushReloc(0, .{ .inst = index }, 0);
+            batch = try batch.pushInst(.none, .jae, &[_]Operand{.{ .imm = loop_imm }}, arch);
+        },
+        .pseudo_push_reg_list => {
+            const regs = calleePreservedForCc(opts.cc);
+            const rl = inst.data.reg_list;
+            var it = rl.iterator(.{ .direction = .reverse });
+            while (true) {
+                it, const maybe_i = it.next();
+                const i = maybe_i orelse break;
+                batch = try batch.pushInst(.none, .push, &[_]Operand{.{ .reg = regs[i] }}, arch);
+            }
+        },
+        .pseudo_pop_reg_list => {
+            const regs = calleePreservedForCc(opts.cc);
+            const rl = inst.data.reg_list;
+            var it = rl.iterator(.{ .direction = .forward });
+            while (true) {
+                it, const maybe_i = it.next();
+                const i = maybe_i orelse break;
+                batch = try batch.pushInst(.none, .pop, &[_]Operand{.{ .reg = regs[i] }}, arch);
+            }
+        },
+        .pseudo_label_none,
+        .pseudo_dead_none,
+        .pseudo_cfi_def_cfa_ri_s,
+        .pseudo_cfi_def_cfa_register_r,
+        .pseudo_cfi_def_cfa_offset_i_s,
+        .pseudo_cfi_adjust_cfa_offset_i_s,
+        .pseudo_cfi_offset_ri_s,
+        .pseudo_cfi_val_offset_ri_s,
+        .pseudo_cfi_rel_offset_ri_s,
+        .pseudo_cfi_register_rr,
+        .pseudo_cfi_restore_r,
+        .pseudo_cfi_undefined_r,
+        .pseudo_cfi_same_value_r,
+        .pseudo_cfi_remember_state_none,
+        .pseudo_cfi_restore_state_none,
+        .pseudo_cfi_escape_bytes,
+        .pseudo_dbg_prologue_end_none,
+        .pseudo_dbg_line_stmt_line_column,
+        .pseudo_dbg_line_line_column,
+        .pseudo_dbg_epilogue_begin_line_column,
+        .pseudo_dbg_enter_block_none,
+        .pseudo_dbg_leave_block_none,
+        .pseudo_dbg_enter_inline_func,
+        .pseudo_dbg_leave_inline_func,
+        .pseudo_dbg_end_none,
+        .pseudo_dbg_arg_i_s,
+        .pseudo_dbg_arg_i_u,
+        .pseudo_dbg_arg_i_64,
+        .pseudo_dbg_arg_ro,
+        .pseudo_dbg_arg_fa,
+        .pseudo_dbg_arg_m,
+        .pseudo_dbg_arg_val,
+        .pseudo_dbg_var_args_none,
+        .pseudo_dbg_var_i_s,
+        .pseudo_dbg_var_i_u,
+        .pseudo_dbg_var_i_64,
+        .pseudo_dbg_var_ro,
+        .pseudo_dbg_var_fa,
+        .pseudo_dbg_var_m,
+        .pseudo_dbg_var_val,
+        => {},
+        else => return error.UnsupportedMirOps,
+    }
+    return batch;
+}
+
+fn findOperandRelocSpan(inst: Instruction, op_index: u8, inst_length: u8) (u8, u8) {
+    var reloc_offset = inst_length;
+    var scan_idx: usize = inst.ops.len;
+    while (scan_idx > 0) {
+        scan_idx -= 1;
+        const enc_op = inst.encoding.data.ops[scan_idx];
+        if (enc_op == .none) continue;
+        const is_mem = enc_op.isMemory();
+        const enc_len: u8 = if (is_mem) 4 else @intCast((enc_op.immBitSize() + 7) / 8);
+        reloc_offset -= enc_len;
+        if (scan_idx == op_index) {
+            return .{ reloc_offset, enc_len };
+        }
+    }
+    unreachable;
+}
+
+fn rewriteSymbolInst(
+    inst: Instruction,
+    reloc: PendingReloc,
+    opts: EmitOptions,
+) EmitError!(Instruction, ?Instruction, Reloc.Kind) {
+    const is_extern_sym = reloc.target == .extern_func;
+    const arch = opts.arch;
+
+    if (inst.encoding.mnemonic == .call or inst.encoding.mnemonic == .jmp) {
+        return .{ inst, null, .branch_rel };
+    }
+
+    if (!opts.pic) {
+        return switch (inst.encoding.mnemonic) {
+            .lea => .{
+                try Instruction.newArch(.none, .mov, &[_]Operand{
+                    inst.ops[0],
+                    .{ .imm = Instruction.Immediate.s(0) },
+                }, arch),
+                null,
+                .abs_32s,
+            },
+            .mov => .{
+                try Instruction.newArch(.none, .mov, &[_]Operand{
+                    inst.ops[0],
+                    .{ .mem = Instruction.Memory.initSib(inst.ops[reloc.op_index].mem.sib.ptr_size, .{}) },
+                }, arch),
+                null,
+                .abs_32s,
+            },
+            else => .{ inst, null, .abs_32s },
+        };
+    }
+
+    if (is_extern_sym) {
+        return switch (inst.encoding.mnemonic) {
+            .lea => .{
+                try Instruction.newArch(.none, .mov, &[_]Operand{
+                    inst.ops[0],
+                    .{ .mem = Instruction.Memory.initRip(.ptr, 0) },
+                }, arch),
+                null,
+                .got_pcrel32,
+            },
+            .mov => .{
+                try Instruction.newArch(.none, .mov, &[_]Operand{
+                    inst.ops[0],
+                    .{ .mem = Instruction.Memory.initRip(.ptr, 0) },
+                }, arch),
+                try Instruction.newArch(.none, .mov, &[_]Operand{
+                    inst.ops[0],
+                    .{ .mem = Instruction.Memory.initSib(inst.ops[reloc.op_index].mem.sib.ptr_size, .{
+                        .base = .{ .reg = inst.ops[0].reg.to64() },
+                    }) },
+                }, arch),
+                .got_pcrel32,
+            },
+            else => .{ inst, null, .got_pcrel32 },
+        };
+    }
+
+    return switch (inst.encoding.mnemonic) {
+        .lea => .{
+            try Instruction.newArch(.none, .lea, &[_]Operand{
+                inst.ops[0],
+                .{ .mem = Instruction.Memory.initRip(.none, 0) },
+            }, arch),
+            null,
+            .rip_rel32,
+        },
+        .mov => .{
+            try Instruction.newArch(.none, .mov, &[_]Operand{
+                inst.ops[0],
+                .{ .mem = Instruction.Memory.initRip(inst.ops[reloc.op_index].mem.sib.ptr_size, 0) },
+            }, arch),
+            null,
+            .rip_rel32,
+        },
+        else => .{ inst, null, .rip_rel32 },
+    };
+}
+
+fn encodeSingleInstBytes(inst: Instruction) EmitError!([16]u8, u8) {
+    const fx = Writer.Fixed(16).init();
+    const w = fx.writer();
+    inst.encodeWithOptions(&w, .{ .allow_symbols = true }) catch |err| switch (err) {
+        error.CannotEncode => return error.CannotEncode,
+        error.WriteFailed => unreachable,
+    };
+    const written = fx.buffered();
+    var out: [16]u8 = @splat(0);
+    for (written, 0..) |b, i| {
+        out[i] = b;
+    }
+    return .{ out, @intCast(written.len) };
+}
+
+/// Lowers `mir` into x86_64 machine code using System V PIC defaults and resolves all local label relocations.
+pub fn emit(mir: &Mir, gpa: Allocator) EmitError!unique EmitResult {
+    return emitWithOptions(mir, gpa, .{});
+}
+
+/// Lowers `mir` into x86_64 machine code with explicit target/ABI `opts` and resolves all local label relocations.
+pub fn emitWithOptions(mir: &Mir, gpa: Allocator, opts: EmitOptions) EmitError!unique EmitResult {
+    const inst_total = mir.instCount();
+    var code = ArrayList(u8).init(gpa);
+    var offsets = ArrayList(u32).init(gpa);
+    offsets = try offsets.ensureTotalCapacity(inst_total + 1);
+    var ext_relocs = ArrayList(Reloc).init(gpa);
+    var local_relocs = ArrayList(Reloc).init(gpa);
+
+    var mir_i: usize = 0;
+    while (mir_i < inst_total) : (mir_i += 1) {
+        offsets = offsets.appendAssumeCapacity(@intCast(code.len));
+        const lowered = try lowerMirInst(mir, @intCast(mir_i), opts);
+
+        var reloc_cursor: usize = 0;
+        var li: u8 = 0;
+        while (li < lowered.insts_len) : (li += 1) {
+            var cur_inst = lowered.insts[li];
+            if (cur_inst.prefix == .directive) continue;
+
+            var inst_relocs: [2]PendingReloc = @splat(.{
+                .lowered_inst_index = 0,
+                .op_index = 0,
+                .target = .table,
+                .off = 0,
+            });
+            var inst_relocs_len: usize = 0;
+            while (reloc_cursor < lowered.relocs_len and
+                lowered.relocs[reloc_cursor].lowered_inst_index == li) : (reloc_cursor += 1)
+            {
+                inst_relocs[inst_relocs_len] = lowered.relocs[reloc_cursor];
+                inst_relocs_len += 1;
+            }
+
+            var trailing_inst: ?Instruction = null;
+            var sym_reloc_kind: Reloc.Kind = .rip_rel32;
+            if (inst_relocs_len == 1) {
+                const r0 = inst_relocs[0];
+                switch (r0.target) {
+                    .inst, .table => {},
+                    .nav, .uav, .lazy_sym, .extern_func, .sym => {
+                        cur_inst, trailing_inst, sym_reloc_kind = try rewriteSymbolInst(cur_inst, r0, opts);
+                    },
+                }
+            }
+
+            const start_offset: u32 = @intCast(code.len);
+            const enc_buf, const enc_len = try encodeSingleInstBytes(cur_inst);
+            code = try code.appendSlice(enc_buf[0..enc_len]);
+
+            var ri: usize = 0;
+            while (ri < inst_relocs_len) : (ri += 1) {
+                const pending = inst_relocs[ri];
+                const rel_off, const rel_len = findOperandRelocSpan(cur_inst, pending.op_index, enc_len);
+                switch (pending.target) {
+                    .inst => |target_inst| {
+                        local_relocs = try local_relocs.append(.{
+                            .offset = start_offset + rel_off,
+                            .inst_offset = start_offset,
+                            .inst_length = enc_len,
+                            .length = rel_len,
+                            .kind = if (cur_inst.ops[pending.op_index] == .mem) .rip_rel32 else .branch_rel,
+                            .target = .{ .inst = target_inst },
+                            .addend = pending.off,
+                        });
+                    },
+                    .table => {
+                        ext_relocs = try ext_relocs.append(.{
+                            .offset = start_offset + rel_off,
+                            .inst_offset = start_offset,
+                            .inst_length = enc_len,
+                            .length = rel_len,
+                            .kind = .table_rel32,
+                            .target = .table,
+                            .addend = pending.off,
+                        });
+                    },
+                    else => {
+                        ext_relocs = try ext_relocs.append(.{
+                            .offset = start_offset + rel_off,
+                            .inst_offset = start_offset,
+                            .inst_length = enc_len,
+                            .length = rel_len,
+                            .kind = sym_reloc_kind,
+                            .target = pending.target,
+                            .addend = if (opts.pic or sym_reloc_kind == .branch_rel) pending.off - 4 else pending.off,
+                        });
+                    },
+                }
+            }
+
+            if (trailing_inst) |extra_inst| {
+                const t_buf, const t_len = try encodeSingleInstBytes(extra_inst);
+                code = try code.appendSlice(t_buf[0..t_len]);
+            }
+        }
+    }
+
+    // Sentinel offset at `mir.instCount()` for fallthrough labels after the final instruction.
+    offsets = offsets.appendAssumeCapacity(@intCast(code.len));
+
+    // Patch all local `.inst` branch and RIP-relative displacements in `code`.
+    var lr_idx: usize = 0;
+    while (lr_idx < local_relocs.len) : (lr_idx += 1) {
+        const rel = local_relocs.get(lr_idx);
+        const target_inst = rel.target.inst;
+        if (target_inst > inst_total) return error.InvalidBranchTarget;
+
+        const target_pc: i64 = offsets.get(target_inst);
+        const next_pc: i64 = @as(i64, rel.inst_offset) + @as(i64, rel.inst_length);
+        const disp: i64 = target_pc - next_pc + @as(i64, rel.addend);
+
+        switch (rel.length) {
+            1 => {
+                const d8 = math.cast(i8, disp) orelse return error.RelocOverflow;
+                code = code.set(rel.offset, @bitCast(d8));
+            },
+            4 => {
+                const d32 = math.cast(i32, disp) orelse return error.RelocOverflow;
+                const u32_bits: u32 = @bitCast(d32);
+                const patch_bytes = mem.writeInt(u32, u32_bits, .little);
+                for (patch_bytes, 0..) |b, byte_i| {
+                    code = code.set(rel.offset + byte_i, b);
+                }
+            },
+            else => unreachable,
+        }
+    }
+
+    const out_code = try code.toOwnedSlice();
+    const out_offsets = try offsets.toOwnedSlice();
+    const out_relocs = try ext_relocs.toOwnedSlice();
+    const out_local_relocs = try local_relocs.toOwnedSlice();
+    return .{
+        .alloc = gpa,
+        .code = move out_code,
+        .code_offsets = move out_offsets,
+        .relocs = move out_relocs,
+        .local_relocs = move out_local_relocs,
+    };
+}
+
+// ---- Ergonomic MIR Builder --------------------------------------------------
+
+pub const Builder = struct {
+    gpa: Allocator,
+    instructions: unique ArrayList(Inst),
+    extra: unique ArrayList(u32),
+    string_bytes: unique ArrayList(u8),
+    locals: unique ArrayList(Local),
+    table: unique ArrayList(Inst.Index),
+    frame_locs: unique ArrayList(FrameLoc),
+
+    pub fn init(gpa: Allocator) Allocator.Error!unique Builder {
+        var sb = ArrayList(u8).init(gpa);
+        sb = try sb.append(0); // offset 0 = ""
+        return .{
+            .gpa = gpa,
+            .instructions = ArrayList(Inst).init(gpa),
+            .extra = ArrayList(u32).init(gpa),
+            .string_bytes = move sb,
+            .locals = ArrayList(Local).init(gpa),
+            .table = ArrayList(Inst.Index).init(gpa),
+            .frame_locs = ArrayList(FrameLoc).init(gpa),
+        };
+    }
+
+    pub fn nextInstIndex(b: &Builder) Inst.Index {
+        return @intCast(b.instructions.len);
+    }
+
+    pub fn addInst(b: unique Builder, inst: Inst) Allocator.Error!(unique Builder, Inst.Index) {
+        const gpa = b.gpa;
+        var instructions = move b.instructions;
+        const extra = move b.extra;
+        const string_bytes = move b.string_bytes;
+        const locals = move b.locals;
+        const table = move b.table;
+        const frame_locs = move b.frame_locs;
+
+        const idx: Inst.Index = @intCast(instructions.len);
+        instructions = try instructions.append(inst);
+        return .{
+            .{
+                .gpa = gpa,
+                .instructions = move instructions,
+                .extra = move extra,
+                .string_bytes = move string_bytes,
+                .locals = move locals,
+                .table = move table,
+                .frame_locs = move frame_locs,
+            },
+            idx,
+        };
+    }
+
+    /// Appends a zero-byte label instruction and returns its `Inst.Index`.
+    pub fn addLabel(b: unique Builder) Allocator.Error!(unique Builder, Inst.Index) {
+        return b.addInst(.{
+            .tag = .pseudo,
+            .ops = .pseudo_label_none,
+            .data = .{ .none = .{} },
+        });
+    }
+
+    /// Patches the branch target of an already-emitted `.inst` branch instruction.
+    pub fn patchBranchTarget(b: unique Builder, branch_index: Inst.Index, target_index: Inst.Index) unique Builder {
+        const gpa = b.gpa;
+        var instructions = move b.instructions;
+        const extra = move b.extra;
+        const string_bytes = move b.string_bytes;
+        const locals = move b.locals;
+        const table = move b.table;
+        const frame_locs = move b.frame_locs;
+
+        const old = instructions.get(branch_index);
+        const updated: Inst = .{
+            .tag = old.tag,
+            .ops = old.ops,
+            .data = .{ .inst = .{
+                .fixes = old.data.inst.fixes,
+                .inst = target_index,
+            } },
+        };
+        instructions = instructions.set(branch_index, updated);
+        return .{
+            .gpa = gpa,
+            .instructions = move instructions,
+            .extra = move extra,
+            .string_bytes = move string_bytes,
+            .locals = move locals,
+            .table = move table,
+            .frame_locs = move frame_locs,
+        };
+    }
+
+    pub fn addMemoryExtra(b: unique Builder, bm: bits.Memory) Allocator.Error!(unique Builder, u32) {
+        const gpa = b.gpa;
+        const instructions = move b.instructions;
+        var extra = move b.extra;
+        const string_bytes = move b.string_bytes;
+        const locals = move b.locals;
+        const table = move b.table;
+        const frame_locs = move b.frame_locs;
+
+        const m = Memory.encode(bm);
+        const payload: u32 = @intCast(extra.len);
+        const info_u32: u32 = @bitCast(m.info);
+        extra = try extra.appendSlice(&[_]u32{ info_u32, m.base, m.off, m.extra });
+        return .{
+            .{
+                .gpa = gpa,
+                .instructions = move instructions,
+                .extra = move extra,
+                .string_bytes = move string_bytes,
+                .locals = move locals,
+                .table = move table,
+                .frame_locs = move frame_locs,
+            },
+            payload,
+        };
+    }
+
+    pub fn addImm32AndMemoryExtra(b: unique Builder, imm: u32, bm: bits.Memory) Allocator.Error!(unique Builder, u32) {
+        const gpa = b.gpa;
+        const instructions = move b.instructions;
+        var extra = move b.extra;
+        const string_bytes = move b.string_bytes;
+        const locals = move b.locals;
+        const table = move b.table;
+        const frame_locs = move b.frame_locs;
+
+        const m = Memory.encode(bm);
+        const payload: u32 = @intCast(extra.len);
+        const info_u32: u32 = @bitCast(m.info);
+        extra = try extra.appendSlice(&[_]u32{ imm, info_u32, m.base, m.off, m.extra });
+        return .{
+            .{
+                .gpa = gpa,
+                .instructions = move instructions,
+                .extra = move extra,
+                .string_bytes = move string_bytes,
+                .locals = move locals,
+                .table = move table,
+                .frame_locs = move frame_locs,
+            },
+            payload,
+        };
+    }
+
+    pub fn addImm64Extra(b: unique Builder, val: u64) Allocator.Error!(unique Builder, u32) {
+        const gpa = b.gpa;
+        const instructions = move b.instructions;
+        var extra = move b.extra;
+        const string_bytes = move b.string_bytes;
+        const locals = move b.locals;
+        const table = move b.table;
+        const frame_locs = move b.frame_locs;
+
+        const encoded = Imm64.encode(val);
+        const payload: u32 = @intCast(extra.len);
+        extra = try extra.appendSlice(&[_]u32{ encoded.msb, encoded.lsb });
+        return .{
+            .{
+                .gpa = gpa,
+                .instructions = move instructions,
+                .extra = move extra,
+                .string_bytes = move string_bytes,
+                .locals = move locals,
+                .table = move table,
+                .frame_locs = move frame_locs,
+            },
+            payload,
+        };
+    }
+
+    pub fn addString(b: unique Builder, s: []u8) region(b) Allocator.Error!(unique Builder, NullTerminatedString) {
+        const gpa = b.gpa;
+        const instructions = move b.instructions;
+        const extra = move b.extra;
+        var string_bytes = move b.string_bytes;
+        const locals = move b.locals;
+        const table = move b.table;
+        const frame_locs = move b.frame_locs;
+
+        const off: u32 = @intCast(string_bytes.len);
+        string_bytes = try string_bytes.appendSlice(s);
+        string_bytes = try string_bytes.append(0);
+        return .{
+            .{
+                .gpa = gpa,
+                .instructions = move instructions,
+                .extra = move extra,
+                .string_bytes = move string_bytes,
+                .locals = move locals,
+                .table = move table,
+                .frame_locs = move frame_locs,
+            },
+            @fromBackingInt(off),
+        };
+    }
+
+    pub fn addFrameLoc(b: unique Builder, loc: FrameLoc) Allocator.Error!(unique Builder, bits.FrameIndex) {
+        const gpa = b.gpa;
+        const instructions = move b.instructions;
+        const extra = move b.extra;
+        const string_bytes = move b.string_bytes;
+        const locals = move b.locals;
+        const table = move b.table;
+        var frame_locs = move b.frame_locs;
+
+        const idx: u32 = @intCast(frame_locs.len);
+        frame_locs = try frame_locs.append(loc);
+        return .{
+            .{
+                .gpa = gpa,
+                .instructions = move instructions,
+                .extra = move extra,
+                .string_bytes = move string_bytes,
+                .locals = move locals,
+                .table = move table,
+                .frame_locs = move frame_locs,
+            },
+            @fromBackingInt(idx),
+        };
+    }
+
+    pub fn finish(b: unique Builder) Allocator.Error!unique Mir {
+        const gpa = b.gpa;
+        const instructions = try (move b.instructions).toOwnedSlice();
+        const extra = try (move b.extra).toOwnedSlice();
+        const string_bytes = try (move b.string_bytes).toOwnedSlice();
+        const locals = try (move b.locals).toOwnedSlice();
+        const table = try (move b.table).toOwnedSlice();
+        const frame_locs = try (move b.frame_locs).toOwnedSlice();
+        return .{
+            .alloc = gpa,
+            .instructions = move instructions,
+            .extra = move extra,
+            .string_bytes = move string_bytes,
+            .locals = move locals,
+            .table = move table,
+            .frame_locs = move frame_locs,
+        };
+    }
+};
+
+// ---- Unit Tests -------------------------------------------------------------
+
+test "Mir emit + Disassembler exact round-trip on x86_64 function with prologue, arithmetic, conditional branch, label, and epilogue" {
+    const gpa = testing.allocator;
+
+    // Build an x86_64 System V function:
+    //   fn compute(a: i64 [rdi], b: i64 [rsi]) i64 [rax]:
+    //       push rbp
+    //       mov rbp, rsp
+    //       mov rax, rdi
+    //       cmp rdi, rsi
+    //       jge else_label
+    //       add rax, rsi
+    //       jmp done_label
+    //   else_label:
+    //       sub rax, rsi
+    //   done_label:
+    //       imul rax, rax, 2
+    //       pop rbp
+    //       ret
+    var b = try Builder.init(gpa);
+
+    // Prologue: `push rbp; mov rbp, rsp`
+    b, _ = try b.addInst(.{ .tag = .push, .ops = .r, .data = .{ .r = .{ .r1 = .rbp } } });
+    b, _ = try b.addInst(.{ .tag = .mov, .ops = .rr, .data = .{ .rr = .{ .r1 = .rbp, .r2 = .rsp } } });
+
+    // Body: `mov rax, rdi; cmp rdi, rsi`
+    b, _ = try b.addInst(.{ .tag = .mov, .ops = .rr, .data = .{ .rr = .{ .r1 = .rax, .r2 = .rdi } } });
+    b, _ = try b.addInst(.{ .tag = .cmp, .ops = .rr, .data = .{ .rr = .{ .r1 = .rdi, .r2 = .rsi } } });
+
+    // Forward conditional branch: `jge else_label`
+    b, const jge_idx = try b.addInst(.{
+        .tag = .j,
+        .ops = .inst,
+        .data = .{ .inst = .{ .fixes = Inst.Fixes.fromCond(.ge), .inst = 0 } },
+    });
+
+    // Then branch: `add rax, rsi; jmp done_label`
+    b, _ = try b.addInst(.{ .tag = .add, .ops = .rr, .data = .{ .rr = .{ .r1 = .rax, .r2 = .rsi } } });
+    b, const jmp_done_idx = try b.addInst(.{
+        .tag = .j,
+        .ops = .inst,
+        .data = .{ .inst = .{ .fixes = ._mp, .inst = 0 } },
+    });
+
+    // `else_label:` + `sub rax, rsi`
+    b, const else_label = try b.addLabel();
+    b = b.patchBranchTarget(jge_idx, else_label);
+    b, _ = try b.addInst(.{ .tag = .sub, .ops = .rr, .data = .{ .rr = .{ .r1 = .rax, .r2 = .rsi } } });
+
+    // `done_label:` + `imul rax, rax, 2`
+    b, const done_label = try b.addLabel();
+    b = b.patchBranchTarget(jmp_done_idx, done_label);
+    b, _ = try b.addInst(.{
+        .tag = .mul,
+        .ops = .rri_s,
+        .data = .{ .rri = .{ .fixes = .i_, .r1 = .rax, .r2 = .rax, .i = 2 } },
+    });
+
+    // Epilogue: `pop rbp; ret`
+    b, _ = try b.addInst(.{ .tag = .pop, .ops = .r, .data = .{ .r = .{ .r1 = .rbp } } });
+    b, _ = try b.addInst(.{ .tag = .ret, .ops = .none, .data = .{ .none = .{} } });
+
+    const mir = try b.finish();
+    const emitted = try mir.emit(gpa);
+
+    // 1) Verify local relocations were resolved and zero external relocations remain.
+    try testing.expectEqual(@as(usize, 0), emitted.relocs.len);
+    try testing.expectEqual(@as(usize, 2), emitted.local_relocs.len);
+
+    // Verify `jge` (6 bytes: `0F 8D rel32`) and `jmp` (5 bytes: `E9 rel32`) displacements land on exact label PCs!
+    const offsets = emitted.code_offsets.asSlice();
+    const jge_rel = emitted.local_relocs.asSlice()[0];
+    const jmp_rel = emitted.local_relocs.asSlice()[1];
+    try testing.expectEqual(@as(u8, 6), jge_rel.inst_length);
+    try testing.expectEqual(@as(u8, 5), jmp_rel.inst_length);
+
+    const else_pc: i32 = @intCast(offsets[else_label]);
+    const done_pc: i32 = @intCast(offsets[done_label]);
+    const expected_jge_disp: i32 = else_pc - @as(i32, @intCast(jge_rel.inst_offset + jge_rel.inst_length));
+    const expected_jmp_disp: i32 = done_pc - @as(i32, @intCast(jmp_rel.inst_offset + jmp_rel.inst_length));
+
+    // 2) Disassemble the entire emitted x86_64 byte stream and verify exact mnemonics, operands, and byte-exact re-encoding!
+    const expected_mnemonics = [_]Mnemonic{
+        .push,
+        .mov,
+        .mov,
+        .cmp,
+        .jge,
+        .add,
+        .jmp,
+        .sub,
+        .imul,
+        .pop,
+        .ret,
+    };
+
+    var dis = Disassembler.init(emitted.bytes());
+    const reencoded = try Writer.Allocating.init(gpa);
+    const rw = reencoded.writer();
+
+    for (expected_mnemonics, 0..) |exp_mnem, step_i| {
+        dis, const maybe_inst = try dis.next();
+        const dec_inst = maybe_inst orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(exp_mnem, dec_inst.encoding.mnemonic);
+
+        if (step_i == 4) {
+            try testing.expectEqual(expected_jge_disp, dec_inst.ops[0].imm.signed);
+        } else if (step_i == 6) {
+            try testing.expectEqual(expected_jmp_disp, dec_inst.ops[0].imm.signed);
+        }
+
+        try dec_inst.encode(&rw);
+    }
+    dis, const at_eof = try dis.next();
+    try testing.expect(at_eof == null);
+
+    const roundtrip_bytes = try reencoded.toOwnedSlice();
+    defer gpa.free(u8, move roundtrip_bytes);
+    try testing.expectEqualSlices(u8, emitted.bytes(), roundtrip_bytes.asSlice());
+}
+
+test "Mir emit resolves FrameLoc memory extras, Imm64, backward loops, pseudo instructions, and external symbol relocs" {
+    const gpa = testing.allocator;
+    var b = try Builder.init(gpa);
+
+    // Register a stack frame slot `[rbp - 16]` at FrameIndex 0.
+    b, const frame_slot = try b.addFrameLoc(.{ .base = .rbp, .disp = -16 });
+    b, const mem_extra = try b.addMemoryExtra(bits.Memory.sib(.qword, .{
+        .base = .{ .frame = frame_slot },
+        .disp = 0,
+    }));
+    b, const imm64_extra = try b.addImm64Extra(0x0123456789abcdef);
+    b, const ext_fn_name = try b.addString("puts");
+
+    // 1) `movabs r10, 0x0123456789abcdef` (`ri_64`)
+    b, _ = try b.addInst(.{
+        .tag = .mov,
+        .ops = .ri_64,
+        .data = .{ .ri = .{ .r1 = .r10, .i = imm64_extra } },
+    });
+
+    // 2) `mov qword ptr [rbp - 16], r10` (`mr` via resolved `FrameLoc`)
+    b, _ = try b.addInst(.{
+        .tag = .mov,
+        .ops = .mr,
+        .data = .{ .rx = .{ .r1 = .r10, .payload = mem_extra } },
+    });
+
+    // 3) Backward loop label: `sub rcx, 1; jnz loop_head`
+    b, const loop_head = try b.addLabel();
+    b, _ = try b.addInst(.{
+        .tag = .sub,
+        .ops = .ri_s,
+        .data = .{ .ri = .{ .r1 = .rcx, .i = 1 } },
+    });
+    b, _ = try b.addInst(.{
+        .tag = .j,
+        .ops = .inst,
+        .data = .{ .inst = .{ .fixes = ._nz, .inst = loop_head } },
+    });
+
+    // 4) External C function call (`call puts` -> emits `E8 00 00 00 00` + `branch_rel` `Reloc`)
+    b, _ = try b.addInst(.{
+        .tag = .call,
+        .ops = .extern_func,
+        .data = .{ .extern_func = ext_fn_name },
+    });
+
+    // 5) Callee-preserved register list push/pop (`rbx`, `r12`) + `ret`
+    const saved = RegisterList.empty
+        .push(&sysv_callee_preserved, .rbx)
+        .push(&sysv_callee_preserved, .r12);
+    b, _ = try b.addInst(.{
+        .tag = .pseudo,
+        .ops = .pseudo_push_reg_list,
+        .data = .{ .reg_list = saved },
+    });
+    b, _ = try b.addInst(.{
+        .tag = .pseudo,
+        .ops = .pseudo_pop_reg_list,
+        .data = .{ .reg_list = saved },
+    });
+    b, _ = try b.addInst(.{ .tag = .ret, .ops = .none, .data = .{ .none = .{} } });
+
+    const mir = try b.finish();
+    try testing.expectEqualStrings("puts", ext_fn_name.toSlice(&mir).?);
+
+    const emitted = try mir.emit(gpa);
+
+    // 1 local backward `jnz` relocation (< 0 displacement) and 1 external `puts` call relocation.
+    try testing.expectEqual(@as(usize, 1), emitted.local_relocs.len);
+    try testing.expectEqual(@as(usize, 1), emitted.relocs.len);
+    try testing.expectEqual(Reloc.Kind.branch_rel, emitted.relocs.asSlice()[0].kind);
+    try testing.expectEqual(@as(i32, -4), emitted.relocs.asSlice()[0].addend);
+
+    // Disassemble all 9 emitted hardware instructions and verify round-trip!
+    const expected = [_]Mnemonic{
+        .mov, // movabs r10, imm64
+        .mov, // mov [rbp - 16], r10
+        .sub, // sub rcx, 1
+        .jne, // jnz/jne loop_head (negative rel32!)
+        .call, // call 0 (reloc)
+        .push, // push r12
+        .push, // push rbx
+        .pop, // pop rbx
+        .pop, // pop r12
+        .ret,
+    };
+
+    var dis = Disassembler.init(emitted.bytes());
+    for (expected, 0..) |exp_m, idx| {
+        dis, const maybe_inst = try dis.next();
+        const inst = maybe_inst orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(exp_m, inst.encoding.mnemonic);
+        if (idx == 1) {
+            try testing.expectEqual(Register.rbp, inst.ops[0].mem.sib.base.reg);
+            try testing.expectEqual(@as(i32, -16), inst.ops[0].mem.sib.disp);
+        } else if (idx == 3) {
+            // Backward jump must have a negative relative displacement (-10 bytes: 4B `sub` + 6B `jne`).
+            try testing.expectEqual(@as(i32, -10), inst.ops[0].imm.signed);
+        }
+    }
+    dis, const end_inst = try dis.next();
+    try testing.expect(end_inst == null);
+}
+
+test "Mir emit handles RIP-relative local/PIC symbol loads, SSE2 scalar fixes, and lock prefixes" {
+    const gpa = testing.allocator;
+    var b = try Builder.init(gpa);
+
+    // 1) `addsd xmm0, xmm1` via `.tag = .add, .fixes = ._sd`
+    b, _ = try b.addInst(.{
+        .tag = .add,
+        .ops = .rr,
+        .data = .{ .rr = .{ .fixes = ._sd, .r1 = .xmm0, .r2 = .xmm1 } },
+    });
+
+    // 2) `lock add qword ptr [rdi], rsi` via `.fixes = .@"lock _"`
+    b, const rdi_mem = try b.addMemoryExtra(bits.Memory.sib(.qword, .{
+        .base = .{ .reg = .rdi },
+    }));
+    b, _ = try b.addInst(.{
+        .tag = .add,
+        .ops = .mr,
+        .data = .{ .rx = .{ .fixes = .@"lock _", .r1 = .rsi, .payload = rdi_mem } },
+    });
+
+    // 3) PIC symbol load `lea rax, [nav_42]` -> emits `lea rax, [rip + 0]` + `.rip_rel32` `Reloc`
+    b, const nav_mem = try b.addMemoryExtra(bits.Memory.sib(.qword, .{
+        .base = .{ .nav = 42 },
+    }));
+    b, _ = try b.addInst(.{
+        .tag = .lea,
+        .ops = .rm,
+        .data = .{ .rx = .{ .r1 = .rax, .payload = nav_mem } },
+    });
+
+    // 4) Local RIP-relative label address `lea rdx, [rip_inst -> epilogue_lbl]`
+    const epilogue_lbl_placeholder = b.nextInstIndex() + 1;
+    b, const rip_local_mem = try b.addMemoryExtra(bits.Memory.sib(.none, .{
+        .base = .{ .rip_inst = epilogue_lbl_placeholder },
+    }));
+    b, _ = try b.addInst(.{
+        .tag = .lea,
+        .ops = .rm,
+        .data = .{ .rx = .{ .r1 = .rdx, .payload = rip_local_mem } },
+    });
+
+    b, const epilogue_lbl = try b.addLabel();
+    try testing.expectEqual(epilogue_lbl_placeholder, epilogue_lbl);
+    b, _ = try b.addInst(.{ .tag = .ret, .ops = .none, .data = .{ .none = .{} } });
+
+    const mir = try b.finish();
+    const emitted = try mir.emit(gpa);
+
+    try testing.expectEqual(@as(usize, 1), emitted.relocs.len);
+    try testing.expectEqual(Reloc.Kind.rip_rel32, emitted.relocs.asSlice()[0].kind);
+    try testing.expectEqual(@as(bits.NavIndex, 42), emitted.relocs.asSlice()[0].target.nav);
+    try testing.expectEqual(@as(usize, 1), emitted.local_relocs.len);
+    try testing.expectEqual(Reloc.Kind.rip_rel32, emitted.local_relocs.asSlice()[0].kind);
+
+    var dis = Disassembler.init(emitted.bytes());
+    dis, const inst0 = try dis.next();
+    try testing.expectEqual(Mnemonic.addsd, inst0.?.encoding.mnemonic);
+
+    dis, const inst1 = try dis.next();
+    try testing.expectEqual(Prefix.lock, inst1.?.prefix);
+    try testing.expectEqual(Mnemonic.add, inst1.?.encoding.mnemonic);
+
+    dis, const inst2 = try dis.next();
+    try testing.expectEqual(Mnemonic.lea, inst2.?.encoding.mnemonic);
+    try testing.expectEqual(@as(i32, 0), inst2.?.ops[1].mem.rip.disp);
+
+    dis, const inst3 = try dis.next();
+    try testing.expectEqual(Mnemonic.lea, inst3.?.encoding.mnemonic);
+    // `epilogue_lbl` immediately follows `lea rdx, [rip + 0]` -> resolved RIP displacement is 0!
+    try testing.expectEqual(@as(i32, 0), inst3.?.ops[1].mem.rip.disp);
+
+    dis, const inst4 = try dis.next();
+    try testing.expectEqual(Mnemonic.ret, inst4.?.encoding.mnemonic);
+    dis, const done = try dis.next();
+    try testing.expect(done == null);
+}

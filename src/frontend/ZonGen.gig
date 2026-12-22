@@ -1,0 +1,1824 @@
+//! Ingests a ZON `Ast` and produces a `Zoir`.
+//!
+//! Pure-Gig port of `src/frontend/ZonGen.zig` and ZON diagnostic lowering from
+//! `src/frontend.zig` (`addZoirErrorMessages`).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const math = std.math;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const HashMap = std.HashMap;
+const Writer = std.Io.Writer;
+
+const Ast = @import("Ast.gig");
+const Zoir = @import("Zoir.gig");
+const number_literal = @import("number_literal.gig");
+const string_literal = @import("string_literal.gig");
+const support = @import("../support.gig");
+const StringTable = support.StringTable;
+const ErrorBundle = support.ErrorBundle;
+const big_int = support.big_int;
+const source_util = support.source;
+
+const ZonGen = @This();
+
+gpa: Allocator,
+options: Options,
+nodes: unique NodeList,
+extra: unique ArrayList(u32),
+limbs: unique ArrayList(big_int.Limb),
+strings: unique StringTable,
+compile_errors: unique ArrayList(Zoir.CompileError),
+error_notes: unique ArrayList(Zoir.CompileError.Note),
+
+pub const Options = struct {
+    /// When false, string literals are not parsed. `string_literal` nodes will contain empty
+    /// strings, and errors that normally occur during string parsing will not be raised.
+    ///
+    /// `parseStrLit` and `strLitSizeHint` may be used to parse string literals after the fact.
+    parse_str_lits: bool = true,
+};
+
+const NodeList = struct {
+    tags: unique ArrayList(Zoir.Node.Repr.Tag),
+    datas: unique ArrayList(u32),
+    ast_nodes: unique ArrayList(Ast.Node.Index),
+
+    fn init(gpa: Allocator) unique NodeList {
+        return .{
+            .tags = ArrayList(Zoir.Node.Repr.Tag).init(gpa),
+            .datas = ArrayList(u32).init(gpa),
+            .ast_nodes = ArrayList(Ast.Node.Index).init(gpa),
+        };
+    }
+
+    fn len(self: &NodeList) usize {
+        return self.tags.len;
+    }
+
+    fn appendPlaceholder(self: unique NodeList) Allocator.Error!unique NodeList {
+        const tags = try self.tags.append(.null);
+        const datas = try self.datas.append(0);
+        const ast_nodes = try self.ast_nodes.append(.root);
+        return .{
+            .tags = move tags,
+            .datas = move datas,
+            .ast_nodes = move ast_nodes,
+        };
+    }
+
+    fn resize(self: unique NodeList, new_len: usize) Allocator.Error!unique NodeList {
+        const tags = try self.tags.resize(new_len, .null);
+        const datas = try self.datas.resize(new_len, 0);
+        const ast_nodes = try self.ast_nodes.resize(new_len, .root);
+        return .{
+            .tags = move tags,
+            .datas = move datas,
+            .ast_nodes = move ast_nodes,
+        };
+    }
+
+    fn set(self: unique NodeList, index: usize, repr: Zoir.Node.Repr) unique NodeList {
+        const tags = self.tags.set(index, repr.tag);
+        const datas = self.datas.set(index, repr.data);
+        const ast_nodes = self.ast_nodes.set(index, repr.ast_node);
+        return .{
+            .tags = move tags,
+            .datas = move datas,
+            .ast_nodes = move ast_nodes,
+        };
+    }
+
+    fn discard(self: unique NodeList) void {
+        self.tags.deinit();
+        self.datas.deinit();
+        self.ast_nodes.deinit();
+    }
+};
+
+pub fn generate(gpa: Allocator, tree: &Ast, options: Options) Allocator.Error!unique Zoir {
+    assert(tree.mode == .zon);
+
+    const init_strings = try StringTable.init(gpa);
+    var zg: unique ZonGen = .{
+        .gpa = gpa,
+        .options = options,
+        .nodes = NodeList.init(gpa),
+        .extra = ArrayList(u32).init(gpa),
+        .limbs = ArrayList(big_int.Limb).init(gpa),
+        .strings = move init_strings,
+        .compile_errors = ArrayList(Zoir.CompileError).init(gpa),
+        .error_notes = ArrayList(Zoir.CompileError.Note).init(gpa),
+    };
+
+    if (tree.errors.len == 0) {
+        const root_ast_node = tree.rootDecls()[0];
+        zg = try zg.appendRootPlaceholder();
+        zg = try zg.expr(tree, root_ast_node, .root);
+    } else {
+        zg = try zg.lowerAstErrors(tree);
+    }
+
+    const has_errors = zg.compile_errors.len > 0;
+    const notes_len = zg.error_notes.len;
+    const nodes = move zg.nodes;
+    const extra = move zg.extra;
+    const limbs = move zg.limbs;
+    const strings = move zg.strings;
+    const compile_errors = move zg.compile_errors;
+    const error_notes = move zg.error_notes;
+
+    if (has_errors) {
+        nodes.discard();
+        extra.deinit();
+        limbs.deinit();
+
+        const empty_tags = try ArrayList(Zoir.Node.Repr.Tag).init(gpa).toOwnedSlice();
+        errdefer gpa.free(Zoir.Node.Repr.Tag, move empty_tags);
+        const empty_datas = try ArrayList(u32).init(gpa).toOwnedSlice();
+        errdefer gpa.free(u32, move empty_datas);
+        const empty_ast = try ArrayList(Ast.Node.Index).init(gpa).toOwnedSlice();
+        errdefer gpa.free(Ast.Node.Index, move empty_ast);
+        const empty_extra = try ArrayList(u32).init(gpa).toOwnedSlice();
+        errdefer gpa.free(u32, move empty_extra);
+        const empty_limbs = try ArrayList(big_int.Limb).init(gpa).toOwnedSlice();
+        errdefer gpa.free(big_int.Limb, move empty_limbs);
+        const sb = try strings.toOwnedBytes();
+        errdefer gpa.free(u8, move sb);
+        const errs = try compile_errors.toOwnedSlice();
+        errdefer gpa.free(Zoir.CompileError, move errs);
+        const notes = try error_notes.toOwnedSlice();
+
+        return .{
+            .alloc = gpa,
+            .node_tags = move empty_tags,
+            .node_datas = move empty_datas,
+            .node_ast_nodes = move empty_ast,
+            .extra = move empty_extra,
+            .limbs = move empty_limbs,
+            .string_bytes = move sb,
+            .compile_errors = move errs,
+            .error_notes = move notes,
+        };
+    } else {
+        assert(notes_len == 0);
+        compile_errors.deinit();
+        error_notes.deinit();
+
+        const n_tags = move nodes.tags;
+        const n_datas = move nodes.datas;
+        const n_ast = move nodes.ast_nodes;
+
+        const out_tags = try n_tags.toOwnedSlice();
+        errdefer gpa.free(Zoir.Node.Repr.Tag, move out_tags);
+        const out_datas = try n_datas.toOwnedSlice();
+        errdefer gpa.free(u32, move out_datas);
+        const out_ast = try n_ast.toOwnedSlice();
+        errdefer gpa.free(Ast.Node.Index, move out_ast);
+        const out_extra = try extra.toOwnedSlice();
+        errdefer gpa.free(u32, move out_extra);
+        const out_limbs = try limbs.toOwnedSlice();
+        errdefer gpa.free(big_int.Limb, move out_limbs);
+        const out_sb = try strings.toOwnedBytes();
+        errdefer gpa.free(u8, move out_sb);
+        const empty_errs = try ArrayList(Zoir.CompileError).init(gpa).toOwnedSlice();
+        errdefer gpa.free(Zoir.CompileError, move empty_errs);
+        const empty_notes = try ArrayList(Zoir.CompileError.Note).init(gpa).toOwnedSlice();
+
+        return .{
+            .alloc = gpa,
+            .node_tags = move out_tags,
+            .node_datas = move out_datas,
+            .node_ast_nodes = move out_ast,
+            .extra = move out_extra,
+            .limbs = move out_limbs,
+            .string_bytes = move out_sb,
+            .compile_errors = move empty_errs,
+            .error_notes = move empty_notes,
+        };
+    }
+}
+
+/// Converts ZON diagnostics (`zoir.compile_errors` + `zoir.error_notes`, or raw `tree.errors`
+/// when `zoir` has not already lowered them) into `ErrorBundle.Wip` root messages and notes.
+pub fn addZoirErrorMessages(
+    eb: unique ErrorBundle.Wip,
+    zoir: &Zoir,
+    tree: &Ast,
+    src_path: []u8,
+) region(eb) Allocator.Error!unique ErrorBundle.Wip {
+    var wip = move eb;
+
+    if (zoir.compile_errors.len > 0) {
+        wip, const path_str = try wip.addString(src_path);
+        for (zoir.compile_errors.asSlice()) |err| {
+            const err_span = diagnosticSpan(tree, err.token, err.node_or_offset);
+            const err_loc = source_util.findLineColumn(tree.source, err_span.main);
+
+            wip, const msg_str = try wip.addString(err.msg.get(zoir));
+            wip, const line_str = try wip.addString(err_loc.source_line);
+            wip, const src_loc = try wip.addSourceLocation(.{
+                .src_path = path_str,
+                .line = @intCast(err_loc.line),
+                .column = @intCast(err_loc.column),
+                .span_start = err_span.start,
+                .span_main = err_span.main,
+                .span_end = err_span.end,
+                .source_line = line_str,
+            });
+            wip, const notes_start = try wip.addRootErrorMessage(.{
+                .msg = msg_str,
+                .src_loc = src_loc,
+                .notes_len = err.note_count,
+            });
+
+            for (err.getNotes(zoir), 0..) |note, note_offset| {
+                const note_span = diagnosticSpan(tree, note.token, note.node_or_offset);
+                const note_loc = source_util.findLineColumn(tree.source, note_span.main);
+
+                wip, const note_msg_str = try wip.addString(note.msg.get(zoir));
+                const note_line_str: ErrorBundle.String = if (note_loc.eql(err_loc))
+                    0
+                else blk: {
+                    wip, const s = try wip.addString(note_loc.source_line);
+                    break :blk s;
+                };
+                wip, const note_src_loc = try wip.addSourceLocation(.{
+                    .src_path = path_str,
+                    .line = @intCast(note_loc.line),
+                    .column = @intCast(note_loc.column),
+                    .span_start = note_span.start,
+                    .span_main = note_span.main,
+                    .span_end = note_span.end,
+                    .source_line = note_line_str,
+                });
+                wip, const note_msg_idx = try wip.addErrorMessage(.{
+                    .msg = note_msg_str,
+                    .src_loc = note_src_loc,
+                    .notes_len = 0,
+                });
+                wip = wip.setNote(@as(usize, notes_start) + note_offset, note_msg_idx);
+            }
+        }
+        return move wip;
+    }
+
+    if (tree.errors.len > 0) {
+        return addAstErrorsToBundle(move wip, tree, src_path);
+    }
+
+    return move wip;
+}
+
+fn diagnosticSpan(tree: &Ast, opt_tok: Ast.OptionalTokenIndex, node_or_offset: u32) Ast.Span {
+    if (opt_tok.unwrap()) |token| {
+        const token_start = tree.tokenStart(token);
+        const start = token_start + node_or_offset;
+        const tok_end = token_start + @as(u32, @intCast(tree.tokenSlice(token).len));
+        const end_pos = @max(start, tok_end);
+        return .{ .start = start, .end = end_pos, .main = start };
+    }
+    return tree.nodeToSpan(@fromBackingInt(@intCast(node_or_offset)));
+}
+
+fn addAstErrorsToBundle(
+    eb: unique ErrorBundle.Wip,
+    tree: &Ast,
+    src_path: []u8,
+) region(eb) Allocator.Error!unique ErrorBundle.Wip {
+    var wip = move eb;
+    const gpa = wip.gpa;
+    const errs = tree.errorsSlice();
+    assert(errs.len > 0);
+
+    wip, const path_str = try wip.addString(src_path);
+
+    const cur_err = errs[0];
+    var note_end: usize = 1;
+    while (note_end < errs.len and errs[note_end].is_note) : (note_end += 1) {}
+    const notes_slice = errs[1..note_end];
+
+    const extra_offset = tree.errorOffset(cur_err);
+    const err_span = diagnosticSpan(tree, .fromToken(cur_err.token), extra_offset);
+    const err_loc = source_util.findLineColumn(tree.source, err_span.main);
+
+    const err_text = try renderAstErrorAlloc(gpa, tree, cur_err);
+    defer gpa.free(u8, move err_text);
+
+    wip, const msg_str = try wip.addString(err_text.asSlice());
+    wip, const line_str = try wip.addString(err_loc.source_line);
+    wip, const src_loc = try wip.addSourceLocation(.{
+        .src_path = path_str,
+        .line = @intCast(err_loc.line),
+        .column = @intCast(err_loc.column),
+        .span_start = err_span.start,
+        .span_main = err_span.main,
+        .span_end = err_span.end,
+        .source_line = line_str,
+    });
+    wip, const notes_start = try wip.addRootErrorMessage(.{
+        .msg = msg_str,
+        .src_loc = src_loc,
+        .notes_len = @intCast(notes_slice.len),
+    });
+
+    for (notes_slice, 0..) |note_err, note_idx| {
+        const note_span = diagnosticSpan(tree, .fromToken(note_err.token), 0);
+        const note_loc = source_util.findLineColumn(tree.source, note_span.main);
+
+        const note_text = try renderAstErrorAlloc(gpa, tree, note_err);
+        defer gpa.free(u8, move note_text);
+
+        wip, const note_msg_str = try wip.addString(note_text.asSlice());
+        const note_line_str: ErrorBundle.String = if (note_loc.eql(err_loc))
+            0
+        else blk: {
+            wip, const s = try wip.addString(note_loc.source_line);
+            break :blk s;
+        };
+        wip, const note_src_loc = try wip.addSourceLocation(.{
+            .src_path = path_str,
+            .line = @intCast(note_loc.line),
+            .column = @intCast(note_loc.column),
+            .span_start = note_span.start,
+            .span_main = note_span.main,
+            .span_end = note_span.end,
+            .source_line = note_line_str,
+        });
+        wip, const note_msg_idx = try wip.addErrorMessage(.{
+            .msg = note_msg_str,
+            .src_loc = note_src_loc,
+            .notes_len = 0,
+        });
+        wip = wip.setNote(@as(usize, notes_start) + note_idx, note_msg_idx);
+    }
+
+    return move wip;
+}
+
+fn renderAstErrorAlloc(gpa: Allocator, tree: &Ast, parse_err: Ast.Error) Allocator.Error!unique OwnedSlice(u8) {
+    const aw = try Writer.Allocating.init(gpa);
+    const w = aw.writer();
+    tree.renderError(parse_err, &w) catch return error.OutOfMemory;
+    return aw.toOwnedSlice();
+}
+
+/// Estimates the size of a string node without parsing it.
+pub fn strLitSizeHint(tree: &Ast, node: Ast.Node.Index) usize {
+    switch (tree.nodeTag(node)) {
+        .string_literal => {
+            const token = tree.nodeMainToken(node);
+            const raw_string = tree.tokenSlice(token);
+            return raw_string.len;
+        },
+        .multiline_string_literal => {
+            const pair = tree.nodeData(node).token_and_token;
+            const first_tok = pair[0];
+            const last_tok = pair[1];
+
+            var size = tree.tokenSlice(first_tok)[2..].len;
+            for (first_tok + 1..last_tok + 1) |tok_idx| {
+                size += 1;
+                size += tree.tokenSlice(@intCast(tok_idx))[2..].len;
+            }
+            return size;
+        },
+        else => unreachable,
+    }
+}
+
+/// Parses the given node as a string literal.
+pub fn parseStrLit(
+    tree: &Ast,
+    node: Ast.Node.Index,
+    writer: &Writer,
+) Writer.Error!string_literal.Result {
+    switch (tree.nodeTag(node)) {
+        .string_literal => {
+            const token = tree.nodeMainToken(node);
+            const raw_string = tree.tokenSlice(token);
+            return string_literal.parseWrite(writer, raw_string);
+        },
+        .multiline_string_literal => {
+            const pair = tree.nodeData(node).token_and_token;
+            const first_tok = pair[0];
+            const last_tok = pair[1];
+
+            try writer.writeAll(tree.tokenSlice(first_tok)[2..]);
+            for (first_tok + 1..last_tok + 1) |tok_idx| {
+                try writer.writeByte('\n');
+                try writer.writeAll(tree.tokenSlice(@intCast(tok_idx))[2..]);
+            }
+            return .success;
+        },
+        else => unreachable,
+    }
+}
+
+fn appendRootPlaceholder(zg_in: unique ZonGen) Allocator.Error!unique ZonGen {
+    const nodes = try zg_in.nodes.appendPlaceholder();
+    return .{
+        .gpa = zg_in.gpa,
+        .options = zg_in.options,
+        .nodes = move nodes,
+        .extra = move zg_in.extra,
+        .limbs = move zg_in.limbs,
+        .strings = move zg_in.strings,
+        .compile_errors = move zg_in.compile_errors,
+        .error_notes = move zg_in.error_notes,
+    };
+}
+
+fn setNode(zg_in: unique ZonGen, dest: Zoir.Node.Index, repr: Zoir.Node.Repr) unique ZonGen {
+    const nodes = zg_in.nodes.set(@backingInt(dest), repr);
+    return .{
+        .gpa = zg_in.gpa,
+        .options = zg_in.options,
+        .nodes = move nodes,
+        .extra = move zg_in.extra,
+        .limbs = move zg_in.limbs,
+        .strings = move zg_in.strings,
+        .compile_errors = move zg_in.compile_errors,
+        .error_notes = move zg_in.error_notes,
+    };
+}
+
+fn reserveChildNodes(zg_in: unique ZonGen, count: usize) Allocator.Error!(unique ZonGen, u32) {
+    const first_elem: u32 = @intCast(zg_in.nodes.len());
+    const nodes = try zg_in.nodes.resize(zg_in.nodes.len() + count);
+    return .{
+        .{
+            .gpa = zg_in.gpa,
+            .options = zg_in.options,
+            .nodes = move nodes,
+            .extra = move zg_in.extra,
+            .limbs = move zg_in.limbs,
+            .strings = move zg_in.strings,
+            .compile_errors = move zg_in.compile_errors,
+            .error_notes = move zg_in.error_notes,
+        },
+        first_elem,
+    };
+}
+
+fn appendExtraSlice(zg_in: unique ZonGen, words: []u32) region(zg_in) Allocator.Error!(unique ZonGen, u32) {
+    const extra_idx: u32 = @intCast(zg_in.extra.len);
+    const extra = try zg_in.extra.appendSlice(words);
+    return .{
+        .{
+            .gpa = zg_in.gpa,
+            .options = zg_in.options,
+            .nodes = move zg_in.nodes,
+            .extra = move extra,
+            .limbs = move zg_in.limbs,
+            .strings = move zg_in.strings,
+            .compile_errors = move zg_in.compile_errors,
+            .error_notes = move zg_in.error_notes,
+        },
+        extra_idx,
+    };
+}
+
+fn setExtraWord(zg_in: unique ZonGen, index: usize, value: u32) unique ZonGen {
+    const extra = zg_in.extra.set(index, value);
+    return .{
+        .gpa = zg_in.gpa,
+        .options = zg_in.options,
+        .nodes = move zg_in.nodes,
+        .extra = move extra,
+        .limbs = move zg_in.limbs,
+        .strings = move zg_in.strings,
+        .compile_errors = move zg_in.compile_errors,
+        .error_notes = move zg_in.error_notes,
+    };
+}
+
+fn expr(
+    zg_in: unique ZonGen,
+    tree: &Ast,
+    node: Ast.Node.Index,
+    dest_node: Zoir.Node.Index,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    var zg = move zg_in;
+
+    switch (tree.nodeTag(node)) {
+        .root => unreachable,
+        .test_decl => unreachable,
+        .container_field_init => unreachable,
+        .container_field_align => unreachable,
+        .container_field => unreachable,
+        .fn_decl => unreachable,
+        .global_var_decl => unreachable,
+        .local_var_decl => unreachable,
+        .simple_var_decl => unreachable,
+        .aligned_var_decl => unreachable,
+        .@"defer" => unreachable,
+        .@"errdefer" => unreachable,
+        .switch_case => unreachable,
+        .switch_case_inline => unreachable,
+        .switch_case_one => unreachable,
+        .switch_case_inline_one => unreachable,
+        .switch_range => unreachable,
+        .asm_output => unreachable,
+        .asm_input => unreachable,
+        .for_range => unreachable,
+        .assign_mul,
+        .assign_div,
+        .assign_mod,
+        .assign_add,
+        .assign_sub,
+        .assign_shl,
+        .assign_shl_sat,
+        .assign_shr,
+        .assign_bit_and,
+        .assign_bit_xor,
+        .assign_bit_or,
+        .assign_mul_wrap,
+        .assign_add_wrap,
+        .assign_sub_wrap,
+        .assign_mul_sat,
+        .assign_add_sat,
+        .assign_sub_sat,
+        .assign,
+        => unreachable,
+        .assign_destructure => unreachable,
+
+        .shl,
+        .shr,
+        .add,
+        .add_wrap,
+        .add_sat,
+        .sub,
+        .sub_wrap,
+        .sub_sat,
+        .mul,
+        .mul_wrap,
+        .mul_sat,
+        .div,
+        .mod,
+        .shl_sat,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .bang_equal,
+        .equal_equal,
+        .greater_than,
+        .greater_or_equal,
+        .less_than,
+        .less_or_equal,
+        .array_cat,
+        .array_mult,
+        .bool_and,
+        .bool_or,
+        .bool_not,
+        .bit_not,
+        .negation_wrap,
+        => {
+            const op_tok = tree.nodeMainToken(node);
+            return zg.addErrorTok(op_tok, "operator '{s}' is not allowed in ZON", .{tree.tokenSlice(op_tok)});
+        },
+
+        .error_union,
+        .merge_error_sets,
+        .optional_type,
+        .unique_type,
+        .frozen_type,
+        .shared_ref_type,
+        .tuple_type,
+        .tuple_type_comma,
+        .ptr_type_aligned,
+        .ptr_type_sentinel,
+        .ptr_type,
+        .ptr_type_bit_range,
+        .container_decl,
+        .container_decl_trailing,
+        .container_decl_arg,
+        .container_decl_arg_trailing,
+        .container_decl_two,
+        .container_decl_two_trailing,
+        .container_decl_options,
+        .container_decl_options_trailing,
+        .container_option,
+        .root_container_options,
+        .tagged_union,
+        .tagged_union_trailing,
+        .tagged_union_enum_tag,
+        .tagged_union_enum_tag_trailing,
+        .tagged_union_two,
+        .tagged_union_two_trailing,
+        .array_type,
+        .array_type_sentinel,
+        .error_set_decl,
+        .fn_proto_simple,
+        .fn_proto_multi,
+        .fn_proto_one,
+        .fn_proto,
+        => return zg.addErrorNode(node, "types are not available in ZON", .{}),
+
+        .call_one,
+        .call_one_comma,
+        .call,
+        .call_comma,
+        .@"return",
+        .if_simple,
+        .@"if",
+        .while_simple,
+        .while_cont,
+        .@"while",
+        .for_simple,
+        .@"for",
+        .for_fold,
+        .for_fold_init,
+        .@"catch",
+        .@"orelse",
+        .@"break",
+        .@"continue",
+        .@"switch",
+        .switch_comma,
+        .@"try",
+        .@"move",
+        .@"freeze",
+        .unique_update,
+        .@"spawn",
+        .@"join",
+        .region_block,
+        .scope_block,
+        .unsafe_block,
+        .unsafe_expr,
+        .array_spread,
+        .tail_return,
+        .unreachable_literal,
+        => return zg.addErrorNode(node, "control flow is not allowed in ZON", .{}),
+
+        .@"comptime" => return zg.addErrorNode(node, "keyword 'comptime' is not allowed in ZON", .{}),
+        .asm_simple, .@"asm" => return zg.addErrorNode(node, "inline asm is not allowed in ZON", .{}),
+
+        .builtin_call_two,
+        .builtin_call_two_comma,
+        .builtin_call,
+        .builtin_call_comma,
+        => return zg.addErrorNode(node, "builtin function calls are not allowed in ZON", .{}),
+
+        .field_access => return zg.addErrorNode(node, "field accesses are not allowed in ZON", .{}),
+
+        .slice_open,
+        .slice,
+        .slice_sentinel,
+        => return zg.addErrorNode(node, "slice operator is not allowed in ZON", .{}),
+
+        .deref, .address_of => return zg.addErrorTok(tree.nodeMainToken(node), "pointers are not available in ZON", .{}),
+        .unwrap_optional => return zg.addErrorTok(tree.nodeMainToken(node), "optionals are not available in ZON", .{}),
+        .error_value => return zg.addErrorNode(node, "errors are not available in ZON", .{}),
+
+        .array_access => return zg.addErrorNode(node, "array indexing is not allowed in ZON", .{}),
+
+        .block_two,
+        .block_two_semicolon,
+        .block,
+        .block_semicolon,
+        => {
+            const statements = tree.blockStatements(node).?;
+            if (statements.len == 0) {
+                zg, const note = try zg.errNoteNode(node, "void union payloads can be represented by enum literals", .{});
+                return zg.addErrorNodeNotes(node, "void literals are not available in ZON", .{}, &.{note});
+            } else {
+                return zg.addErrorNode(node, "blocks are not allowed in ZON", .{});
+            }
+        },
+
+        .array_init_one,
+        .array_init_one_comma,
+        .array_init,
+        .array_init_comma,
+        .struct_init_one,
+        .struct_init_one_comma,
+        .struct_init,
+        .struct_init_comma,
+        => {
+            const type_node = if (tree.fullArrayInit(node)) |full|
+                full.ast.type_expr.unwrap().?
+            else if (tree.fullStructInit(node)) |full|
+                full.ast.type_expr.unwrap().?
+            else
+                unreachable;
+
+            zg, const note = try zg.errNoteNode(type_node, "replace the type with '.'", .{});
+            return zg.addErrorNodeNotes(type_node, "types are not available in ZON", .{}, &.{note});
+        },
+
+        .grouped_expression => {
+            const main_tok = tree.nodeMainToken(node);
+            zg, const note = try zg.errNoteTok(main_tok, "these parentheses are always redundant", .{});
+            zg = try zg.addErrorTokNotes(main_tok, "expression grouping is not allowed in ZON", .{}, &.{note});
+            return zg.expr(tree, tree.nodeData(node).node_and_token[0], dest_node);
+        },
+
+        .negation => {
+            const child_node = tree.nodeData(node).node;
+            switch (tree.nodeTag(child_node)) {
+                .number_literal => return zg.numberLiteral(tree, child_node, node, dest_node, .negative),
+                .identifier => {
+                    const child_ident = tree.tokenSlice(tree.nodeMainToken(child_node));
+                    if (mem.eql(u8, child_ident, "inf")) {
+                        return zg.setNode(dest_node, .{
+                            .tag = .neg_inf,
+                            .data = 0,
+                            .ast_node = node,
+                        });
+                    }
+                },
+                else => {},
+            }
+            return zg.addErrorTok(tree.nodeMainToken(node), "expected number or 'inf' after '-'", .{});
+        },
+
+        .number_literal => return zg.numberLiteral(tree, node, node, dest_node, .positive),
+        .char_literal => return zg.charLiteral(tree, node, dest_node),
+        .identifier => return zg.identifier(tree, node, dest_node),
+
+        .enum_literal => {
+            zg, const maybe_nts = try zg.identAsString(tree, tree.nodeMainToken(node));
+            const data: u32 = if (maybe_nts) |nts| @backingInt(nts) else 0;
+            return zg.setNode(dest_node, .{
+                .tag = .enum_literal,
+                .data = data,
+                .ast_node = node,
+            });
+        },
+
+        .string_literal, .multiline_string_literal => {
+            zg, const str_res = try zg.strLitAsString(tree, node);
+            return switch (str_res) {
+                .nts => |nts| zg.setNode(dest_node, .{
+                    .tag = .string_literal_null,
+                    .data = @backingInt(nts),
+                    .ast_node = node,
+                }),
+                .slice => |s| blk: {
+                    zg, const extra_index = try zg.appendExtraSlice(&.{ s.start, s.len });
+                    break :blk zg.setNode(dest_node, .{
+                        .tag = .string_literal,
+                        .data = extra_index,
+                        .ast_node = node,
+                    });
+                },
+                .bad_string => move zg,
+            };
+        },
+
+        .array_init_dot_two,
+        .array_init_dot_two_comma,
+        .array_init_dot,
+        .array_init_dot_comma,
+        => {
+            const full = tree.fullArrayInit(node).?;
+            assert(full.ast.elements.len != 0);
+            assert(full.ast.type_expr == .none);
+
+            zg, const first_elem = try zg.reserveChildNodes(full.ast.elements.len);
+            zg, const extra_index = try zg.appendExtraSlice(&.{
+                @intCast(full.ast.elements.len),
+                first_elem,
+            });
+            zg = zg.setNode(dest_node, .{
+                .tag = .array_literal,
+                .data = extra_index,
+                .ast_node = node,
+            });
+
+            for (full.ast.elements, 0..) |elem_node, idx| {
+                const elem_dest: Zoir.Node.Index = @fromBackingInt(first_elem + @as(u32, @intCast(idx)));
+                zg = try zg.expr(tree, elem_node, elem_dest);
+            }
+            return move zg;
+        },
+
+        .struct_init_dot_two,
+        .struct_init_dot_two_comma,
+        .struct_init_dot,
+        .struct_init_dot_comma,
+        => {
+            const full = tree.fullStructInit(node).?;
+            assert(full.ast.type_expr == .none);
+
+            if (full.ast.fields.len == 0) {
+                return zg.setNode(dest_node, .{
+                    .tag = .empty_literal,
+                    .data = 0,
+                    .ast_node = node,
+                });
+            }
+
+            const field_count = full.ast.fields.len;
+            zg, const first_elem = try zg.reserveChildNodes(field_count);
+            zg, const extra_index = try zg.reserveStructExtra(field_count, first_elem);
+            const names_start: usize = @as(usize, extra_index) + 2;
+
+            zg = zg.setNode(dest_node, .{
+                .tag = .struct_literal,
+                .data = extra_index,
+                .ast_node = node,
+            });
+
+            var field_names = try HashMap(Zoir.NullTerminatedString, Ast.TokenIndex).initCapacity(zg.gpa, field_count);
+            var reported_any_duplicate = false;
+
+            for (full.ast.fields, 0..) |elem_node, idx| {
+                const name_token = tree.firstToken(elem_node) - 2;
+                zg, const maybe_name = try zg.identAsString(tree, name_token);
+                if (maybe_name) |name_str| {
+                    zg = zg.setExtraWord(names_start + idx, @backingInt(name_str));
+                    field_names, const prev_tok = try field_names.fetchPut(name_str, name_token);
+                    if (prev_tok) |earlier_token| {
+                        if (!reported_any_duplicate) {
+                            reported_any_duplicate = true;
+                            zg, const dup_note = try zg.errNoteTok(name_token, "duplicate name here", .{});
+                            zg = try zg.addErrorTokNotes(earlier_token, "duplicate struct field name", .{}, &.{dup_note});
+                        }
+                    }
+                }
+                const elem_dest: Zoir.Node.Index = @fromBackingInt(first_elem + @as(u32, @intCast(idx)));
+                zg = try zg.expr(tree, elem_node, elem_dest);
+            }
+            field_names.deinit();
+            return move zg;
+        },
+    }
+}
+
+fn reserveStructExtra(zg_in: unique ZonGen, field_count: usize, first_elem: u32) Allocator.Error!(unique ZonGen, u32) {
+    const extra_idx: u32 = @intCast(zg_in.extra.len);
+    var extra = try zg_in.extra.ensureUnusedCapacity(2 + field_count);
+    extra = extra.appendAssumeCapacity(@intCast(field_count));
+    extra = extra.appendAssumeCapacity(first_elem);
+    extra = try extra.appendNTimes(0, field_count);
+    return .{
+        .{
+            .gpa = zg_in.gpa,
+            .options = zg_in.options,
+            .nodes = move zg_in.nodes,
+            .extra = move extra,
+            .limbs = move zg_in.limbs,
+            .strings = move zg_in.strings,
+            .compile_errors = move zg_in.compile_errors,
+            .error_notes = move zg_in.error_notes,
+        },
+        extra_idx,
+    };
+}
+
+const StringLiteralResult = union(enum) {
+    nts: Zoir.NullTerminatedString,
+    slice: struct { start: u32, len: u32 },
+    bad_string,
+};
+
+fn strLitAsString(
+    zg_in: unique ZonGen,
+    tree: &Ast,
+    str_node: Ast.Node.Index,
+) region(zg_in) Allocator.Error!(unique ZonGen, StringLiteralResult) {
+    if (!zg_in.options.parse_str_lits) {
+        return .{ move zg_in, .{ .slice = .{ .start = 0, .len = 0 } } };
+    }
+
+    var zg = move zg_in;
+    const gpa = zg.gpa;
+
+    switch (tree.nodeTag(str_node)) {
+        .string_literal => {
+            const token = tree.nodeMainToken(str_node);
+            const raw_string = tree.tokenSlice(token);
+            var scratch = ArrayList(u8).init(gpa);
+            scratch, const parse_res = try string_literal.parseAppend(move scratch, raw_string);
+            switch (parse_res) {
+                .success => {},
+                .failure => |err| {
+                    scratch.deinit();
+                    zg = try zg.lowerStrLitError(err, token, raw_string, 0);
+                    return .{ move zg, .bad_string };
+                },
+            }
+            zg, const res = try zg.internParsedBytes(scratch.items());
+            scratch.deinit();
+            return .{ move zg, res };
+        },
+        .multiline_string_literal => {
+            const pair = tree.nodeData(str_node).token_and_token;
+            const first_tok = pair[0];
+            const last_tok = pair[1];
+            const hint = strLitSizeHint(tree, str_node);
+            var scratch = try ArrayList(u8).initCapacity(gpa, hint);
+            scratch = try scratch.appendSlice(tree.tokenSlice(first_tok)[2..]);
+            for (first_tok + 1..last_tok + 1) |tok_idx| {
+                scratch = try scratch.append('\n');
+                scratch = try scratch.appendSlice(tree.tokenSlice(@intCast(tok_idx))[2..]);
+            }
+            zg, const res = try zg.internParsedBytes(scratch.items());
+            scratch.deinit();
+            return .{ move zg, res };
+        },
+        else => unreachable,
+    }
+}
+
+fn internParsedBytes(
+    zg_in: unique ZonGen,
+    bytes: []u8,
+) region(zg_in) Allocator.Error!(unique ZonGen, StringLiteralResult) {
+    var strings = move zg_in.strings;
+    if (mem.findScalar(u8, bytes, 0) != null) {
+        strings, const start_off = try strings.appendRawZ(bytes);
+        const byte_len: u32 = @intCast(bytes.len);
+        return .{
+            .{
+                .gpa = zg_in.gpa,
+                .options = zg_in.options,
+                .nodes = move zg_in.nodes,
+                .extra = move zg_in.extra,
+                .limbs = move zg_in.limbs,
+                .strings = move strings,
+                .compile_errors = move zg_in.compile_errors,
+                .error_notes = move zg_in.error_notes,
+            },
+            .{ .slice = .{ .start = start_off, .len = byte_len } },
+        };
+    }
+    strings, const nts_off = try strings.put(bytes);
+    return .{
+        .{
+            .gpa = zg_in.gpa,
+            .options = zg_in.options,
+            .nodes = move zg_in.nodes,
+            .extra = move zg_in.extra,
+            .limbs = move zg_in.limbs,
+            .strings = move strings,
+            .compile_errors = move zg_in.compile_errors,
+            .error_notes = move zg_in.error_notes,
+        },
+        .{ .nts = @fromBackingInt(nts_off) },
+    };
+}
+
+fn identAsString(
+    zg_in: unique ZonGen,
+    tree: &Ast,
+    ident_token: Ast.TokenIndex,
+) region(zg_in) Allocator.Error!(unique ZonGen, ?Zoir.NullTerminatedString) {
+    assert(tree.tokenTag(ident_token) == .identifier);
+    const ident_name = tree.tokenSlice(ident_token);
+    if (!mem.startsWith(u8, ident_name, "@")) {
+        var strings = move zg_in.strings;
+        strings, const off = try strings.put(ident_name);
+        return .{
+            .{
+                .gpa = zg_in.gpa,
+                .options = zg_in.options,
+                .nodes = move zg_in.nodes,
+                .extra = move zg_in.extra,
+                .limbs = move zg_in.limbs,
+                .strings = move strings,
+                .compile_errors = move zg_in.compile_errors,
+                .error_notes = move zg_in.error_notes,
+            },
+            @fromBackingInt(off),
+        };
+    }
+
+    var zg = move zg_in;
+    const raw_string = ident_name[1..];
+    var scratch = ArrayList(u8).init(zg.gpa);
+    scratch, const parse_res = try string_literal.parseAppend(move scratch, raw_string);
+    switch (parse_res) {
+        .success => {},
+        .failure => |err| {
+            scratch.deinit();
+            zg = try zg.lowerStrLitError(err, ident_token, raw_string, 1);
+            return .{ move zg, null };
+        },
+    }
+
+    const slice = scratch.items();
+    if (mem.findScalar(u8, slice, 0) != null) {
+        scratch.deinit();
+        zg = try zg.addErrorTok(ident_token, "identifier cannot contain null bytes", .{});
+        return .{ move zg, null };
+    }
+    if (slice.len == 0) {
+        scratch.deinit();
+        zg = try zg.addErrorTok(ident_token, "identifier cannot be empty", .{});
+        return .{ move zg, null };
+    }
+
+    var strings = move zg.strings;
+    strings, const off = try strings.put(slice);
+    scratch.deinit();
+    return .{
+        .{
+            .gpa = zg.gpa,
+            .options = zg.options,
+            .nodes = move zg.nodes,
+            .extra = move zg.extra,
+            .limbs = move zg.limbs,
+            .strings = move strings,
+            .compile_errors = move zg.compile_errors,
+            .error_notes = move zg.error_notes,
+        },
+        @fromBackingInt(off),
+    };
+}
+
+const NumberSign = enum { negative, positive };
+
+fn numberLiteral(
+    zg_in: unique ZonGen,
+    tree: &Ast,
+    num_node: Ast.Node.Index,
+    src_node: Ast.Node.Index,
+    dest_node: Zoir.Node.Index,
+    sign: NumberSign,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    var zg = move zg_in;
+    const num_token = tree.nodeMainToken(num_node);
+    const num_bytes = tree.tokenSlice(num_token);
+
+    switch (number_literal.parseNumberLiteral(num_bytes)) {
+        .int => |unsigned_num| {
+            if (unsigned_num == 0 and sign == .negative) {
+                zg, const n1 = try zg.errNoteTok(num_token, "use '0' for an integer zero", .{});
+                zg, const n2 = try zg.errNoteTok(num_token, "use '-0.0' for a floating-point signed zero", .{});
+                return zg.addErrorTokNotes(num_token, "integer literal '-0' is ambiguous", .{}, &.{ n1, n2 });
+            }
+            if (tryCastSignedI32(unsigned_num, sign)) |small_i32| {
+                return zg.setNode(dest_node, .{
+                    .tag = .int_literal_small,
+                    .data = @bitCast(small_i32),
+                    .ast_node = src_node,
+                });
+            }
+            if (@sizeOf(big_int.Limb) >= 8) {
+                const limb_arr = [1]big_int.Limb{@intCast(unsigned_num)};
+                return zg.setBigIntLiteralNode(dest_node, src_node, .{
+                    .limbs = &limb_arr,
+                    .positive = sign == .positive,
+                });
+            } else {
+                const lo: big_int.Limb = @truncate(unsigned_num);
+                const hi: big_int.Limb = @truncate(unsigned_num >> 32);
+                const limb_arr = [2]big_int.Limb{ lo, hi };
+                const limb_len: usize = if (hi != 0) 2 else 1;
+                return zg.setBigIntLiteralNode(dest_node, src_node, .{
+                    .limbs = limb_arr[0..limb_len],
+                    .positive = sign == .positive,
+                });
+            }
+        },
+        .big_int => |base| {
+            const num_without_prefix = switch (base) {
+                .decimal => num_bytes,
+                .hex, .binary, .octal => num_bytes[2..],
+            };
+            var owned_big = big_int.Owned.fromString(zg.gpa, @backingInt(base), num_without_prefix) catch |err| switch (err) {
+                error.InvalidCharacter => unreachable,
+                error.OutOfMemory => |e| return e,
+            };
+            if (sign == .negative) {
+                owned_big = owned_big.negate();
+            }
+            zg = try zg.setBigIntLiteralNode(dest_node, src_node, owned_big.toConst());
+            owned_big.deinit();
+            return move zg;
+        },
+        .float => {
+            const unsigned_bits = try parseFloatF128Bits(zg.gpa, num_bytes);
+            const signed_bits: u128 = switch (sign) {
+                .positive => unsigned_bits,
+                .negative => unsigned_bits | (@as(u128, 1) << 127),
+            };
+            if (tryLosslessF32FromF128Bits(signed_bits)) |f32_bits| {
+                return zg.setNode(dest_node, .{
+                    .tag = .float_literal_small,
+                    .data = f32_bits,
+                    .ast_node = src_node,
+                });
+            }
+            const f128_val: f128 = @bitCast(signed_bits);
+            const elems: [4]u32 = @bitCast(f128_val);
+            zg, const extra_index = try zg.appendExtraSlice(&elems);
+            return zg.setNode(dest_node, .{
+                .tag = .float_literal,
+                .data = extra_index,
+                .ast_node = src_node,
+            });
+        },
+        .failure => |err| return zg.lowerNumberError(err, num_token, num_bytes),
+    }
+}
+
+fn tryCastSignedI32(unsigned_num: u64, sign: NumberSign) ?i32 {
+    switch (sign) {
+        .positive => {
+            if (unsigned_num <= @as(u64, math.maxInt(i32))) {
+                return @intCast(unsigned_num);
+            }
+            return null;
+        },
+        .negative => {
+            const min_mag: u64 = @as(u64, math.maxInt(i32)) + 1;
+            if (unsigned_num == min_mag) return math.minInt(i32);
+            if (unsigned_num < min_mag) return -@as(i32, @intCast(unsigned_num));
+            return null;
+        },
+    }
+}
+
+fn setBigIntLiteralNode(
+    zg_in: unique ZonGen,
+    dest_node: Zoir.Node.Index,
+    src_node: Ast.Node.Index,
+    val: big_int.Const,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    const norm = val.normalized();
+    var extra = try zg_in.extra.ensureUnusedCapacity(2);
+    var limbs = try zg_in.limbs.ensureUnusedCapacity(norm.limbs.len);
+
+    const limbs_idx: u32 = @intCast(limbs.len);
+    limbs = try limbs.appendSlice(norm.limbs);
+
+    const extra_idx: u32 = @intCast(extra.len);
+    extra = extra.appendAssumeCapacity(@intCast(norm.limbs.len));
+    extra = extra.appendAssumeCapacity(limbs_idx);
+
+    const nodes = zg_in.nodes.set(@backingInt(dest_node), .{
+        .tag = if (norm.positive) .int_literal_pos else .int_literal_neg,
+        .data = extra_idx,
+        .ast_node = src_node,
+    });
+
+    return .{
+        .gpa = zg_in.gpa,
+        .options = zg_in.options,
+        .nodes = move nodes,
+        .extra = move extra,
+        .limbs = move limbs,
+        .strings = move zg_in.strings,
+        .compile_errors = move zg_in.compile_errors,
+        .error_notes = move zg_in.error_notes,
+    };
+}
+
+fn charLiteral(
+    zg_in: unique ZonGen,
+    tree: &Ast,
+    node: Ast.Node.Index,
+    dest_node: Zoir.Node.Index,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    assert(tree.nodeTag(node) == .char_literal);
+    const main_token = tree.nodeMainToken(node);
+    const slice = tree.tokenSlice(main_token);
+    switch (string_literal.parseCharLiteral(slice)) {
+        .success => |codepoint| return zg_in.setNode(dest_node, .{
+            .tag = .char_literal,
+            .data = codepoint,
+            .ast_node = node,
+        }),
+        .failure => |err| return zg_in.lowerStrLitError(err, main_token, slice, 0),
+    }
+}
+
+fn identifier(
+    zg_in: unique ZonGen,
+    tree: &Ast,
+    node: Ast.Node.Index,
+    dest_node: Zoir.Node.Index,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    var zg = move zg_in;
+    assert(tree.nodeTag(node) == .identifier);
+    const main_token = tree.nodeMainToken(node);
+    const ident = tree.tokenSlice(main_token);
+
+    const tag: Zoir.Node.Repr.Tag = t: {
+        if (mem.eql(u8, ident, "true")) break :t .true;
+        if (mem.eql(u8, ident, "false")) break :t .false;
+        if (mem.eql(u8, ident, "null")) break :t .null;
+        if (mem.eql(u8, ident, "inf")) break :t .pos_inf;
+        if (mem.eql(u8, ident, "nan")) break :t .nan;
+        zg, const n1 = try zg.errNoteNode(node, "ZON allows identifiers 'true', 'false', 'null', 'inf', and 'nan'", .{});
+        zg, const n2 = try zg.errNoteNode(node, "precede identifier with '.' for an enum literal", .{});
+        return zg.addErrorNodeNotes(node, "invalid expression", .{}, &.{ n1, n2 });
+    };
+
+    return zg.setNode(dest_node, .{
+        .tag = tag,
+        .data = 0,
+        .ast_node = node,
+    });
+}
+
+fn lowerStrLitError(
+    zg_in: unique ZonGen,
+    err: string_literal.Error,
+    token: Ast.TokenIndex,
+    raw_string: []u8,
+    offset: u32,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    return zg_in.addErrorTokOff(token, offset + @as(u32, @intCast(err.offset())), "{f}", .{err.fmt(raw_string)});
+}
+
+fn lowerNumberError(
+    zg_in: unique ZonGen,
+    err: number_literal.Error,
+    token: Ast.TokenIndex,
+    bytes: []u8,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    var zg = move zg_in;
+    const is_float = mem.findScalar(u8, bytes, '.') != null;
+    switch (err) {
+        .leading_zero => if (is_float) {
+            return zg.addErrorTok(token, "number '{s}' has leading zero", .{bytes});
+        } else {
+            zg, const note = try zg.errNoteTok(token, "use '0o' prefix for octal literals", .{});
+            return zg.addErrorTokNotes(token, "number '{s}' has leading zero", .{bytes}, &.{note});
+        },
+        .digit_after_base => return zg.addErrorTok(token, "expected a digit after base prefix", .{}),
+        .upper_case_base => |i| return zg.addErrorTokOff(token, @intCast(i), "base prefix must be lowercase", .{}),
+        .invalid_float_base => |i| return zg.addErrorTokOff(token, @intCast(i), "invalid base for float literal", .{}),
+        .repeated_underscore => |i| return zg.addErrorTokOff(token, @intCast(i), "repeated digit separator", .{}),
+        .invalid_underscore_after_special => |i| return zg.addErrorTokOff(token, @intCast(i), "expected digit before digit separator", .{}),
+        .invalid_digit => |info| return zg.addErrorTokOff(token, @intCast(info.i), "invalid digit '{c}' for {s} base", .{ bytes[info.i], @tagName(info.base) }),
+        .invalid_digit_exponent => |i| return zg.addErrorTokOff(token, @intCast(i), "invalid digit '{c}' in exponent", .{bytes[i]}),
+        .duplicate_exponent => |i| return zg.addErrorTokOff(token, @intCast(i), "duplicate exponent", .{}),
+        .exponent_after_underscore => |i| return zg.addErrorTokOff(token, @intCast(i), "expected digit before exponent", .{}),
+        .special_after_underscore => |i| return zg.addErrorTokOff(token, @intCast(i), "expected digit before '{c}'", .{bytes[i]}),
+        .trailing_special => |i| return zg.addErrorTokOff(token, @intCast(i), "expected digit after '{c}'", .{bytes[i - 1]}),
+        .trailing_underscore => |i| return zg.addErrorTokOff(token, @intCast(i), "trailing digit separator", .{}),
+        .duplicate_period => unreachable,
+        .invalid_character => unreachable,
+        .invalid_exponent_sign => |i| {
+            assert(bytes.len >= 2 and bytes[0] == '0' and bytes[1] == 'x');
+            return zg.addErrorTokOff(token, @intCast(i), "sign '{c}' cannot follow digit '{c}' in hex base", .{ bytes[i], bytes[i - 1] });
+        },
+        .period_after_exponent => |i| return zg.addErrorTokOff(token, @intCast(i), "unexpected period after exponent", .{}),
+    }
+}
+
+fn internMessageFmt(
+    zg_in: unique ZonGen,
+    comptime format: []u8,
+    args: anytype,
+) region(zg_in) Allocator.Error!(unique ZonGen, Zoir.NullTerminatedString) {
+    const gpa = zg_in.gpa;
+    const formatted = try std.fmt.allocPrint(gpa, format, args);
+    defer gpa.free(u8, move formatted);
+
+    var strings = move zg_in.strings;
+    const msg_slice = formatted.asSlice();
+    strings, const off = if (mem.findScalar(u8, msg_slice, 0) != null)
+        try strings.appendRawZ(msg_slice)
+    else
+        try strings.put(msg_slice);
+
+    return .{
+        .{
+            .gpa = gpa,
+            .options = zg_in.options,
+            .nodes = move zg_in.nodes,
+            .extra = move zg_in.extra,
+            .limbs = move zg_in.limbs,
+            .strings = move strings,
+            .compile_errors = move zg_in.compile_errors,
+            .error_notes = move zg_in.error_notes,
+        },
+        @fromBackingInt(off),
+    };
+}
+
+fn errNoteNode(
+    zg_in: unique ZonGen,
+    node: Ast.Node.Index,
+    comptime format: []u8,
+    args: anytype,
+) region(zg_in) Allocator.Error!(unique ZonGen, Zoir.CompileError.Note) {
+    var zg = move zg_in;
+    zg, const msg = try zg.internMessageFmt(format, args);
+    return .{
+        move zg,
+        .{
+            .msg = msg,
+            .token = .none,
+            .node_or_offset = @backingInt(node),
+        },
+    };
+}
+
+fn errNoteTok(
+    zg_in: unique ZonGen,
+    tok: Ast.TokenIndex,
+    comptime format: []u8,
+    args: anytype,
+) region(zg_in) Allocator.Error!(unique ZonGen, Zoir.CompileError.Note) {
+    var zg = move zg_in;
+    zg, const msg = try zg.internMessageFmt(format, args);
+    return .{
+        move zg,
+        .{
+            .msg = msg,
+            .token = .fromToken(tok),
+            .node_or_offset = 0,
+        },
+    };
+}
+
+fn addErrorNode(
+    zg_in: unique ZonGen,
+    node: Ast.Node.Index,
+    comptime format: []u8,
+    args: anytype,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    return zg_in.addErrorInner(.none, @backingInt(node), format, args, &.{});
+}
+
+fn addErrorTok(
+    zg_in: unique ZonGen,
+    tok: Ast.TokenIndex,
+    comptime format: []u8,
+    args: anytype,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    return zg_in.addErrorInner(.fromToken(tok), 0, format, args, &.{});
+}
+
+fn addErrorNodeNotes(
+    zg_in: unique ZonGen,
+    node: Ast.Node.Index,
+    comptime format: []u8,
+    args: anytype,
+    notes: []Zoir.CompileError.Note,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    return zg_in.addErrorInner(.none, @backingInt(node), format, args, notes);
+}
+
+fn addErrorTokNotes(
+    zg_in: unique ZonGen,
+    tok: Ast.TokenIndex,
+    comptime format: []u8,
+    args: anytype,
+    notes: []Zoir.CompileError.Note,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    return zg_in.addErrorInner(.fromToken(tok), 0, format, args, notes);
+}
+
+fn addErrorTokOff(
+    zg_in: unique ZonGen,
+    tok: Ast.TokenIndex,
+    offset: u32,
+    comptime format: []u8,
+    args: anytype,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    return zg_in.addErrorInner(.fromToken(tok), offset, format, args, &.{});
+}
+
+fn addErrorTokNotesOff(
+    zg_in: unique ZonGen,
+    tok: Ast.TokenIndex,
+    offset: u32,
+    comptime format: []u8,
+    args: anytype,
+    notes: []Zoir.CompileError.Note,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    return zg_in.addErrorInner(.fromToken(tok), offset, format, args, notes);
+}
+
+fn addErrorInner(
+    zg_in: unique ZonGen,
+    token: Ast.OptionalTokenIndex,
+    node_or_offset: u32,
+    comptime format: []u8,
+    args: anytype,
+    notes: []Zoir.CompileError.Note,
+) region(zg_in) Allocator.Error!unique ZonGen {
+    var zg = move zg_in;
+    zg, const msg = try zg.internMessageFmt(format, args);
+
+    const first_note: u32 = @intCast(zg.error_notes.len);
+    const note_count: u32 = @intCast(notes.len);
+    const error_notes = try zg.error_notes.appendSlice(notes);
+    const compile_errors = try zg.compile_errors.append(.{
+        .msg = msg,
+        .token = token,
+        .node_or_offset = node_or_offset,
+        .first_note = first_note,
+        .note_count = note_count,
+    });
+
+    return .{
+        .gpa = zg.gpa,
+        .options = zg.options,
+        .nodes = move zg.nodes,
+        .extra = move zg.extra,
+        .limbs = move zg.limbs,
+        .strings = move zg.strings,
+        .compile_errors = move compile_errors,
+        .error_notes = move error_notes,
+    };
+}
+
+fn lowerAstErrors(zg_in: unique ZonGen, tree: &Ast) region(zg_in) Allocator.Error!unique ZonGen {
+    var zg = move zg_in;
+    const gpa = zg.gpa;
+    const errs = tree.errorsSlice();
+    assert(errs.len > 0);
+
+    var notes = ArrayList(Zoir.CompileError.Note).init(gpa);
+    const cur_err = errs[0];
+    for (errs[1..]) |err| {
+        if (err.is_note) {
+            const note_text = try renderAstErrorAlloc(gpa, tree, err);
+            defer gpa.free(u8, move note_text);
+            zg, const note = try zg.errNoteTok(err.token, "{s}", .{note_text.asSlice()});
+            notes = try notes.append(note);
+        } else {
+            const err_text = try renderAstErrorAlloc(gpa, tree, cur_err);
+            defer gpa.free(u8, move err_text);
+            const extra_offset = tree.errorOffset(cur_err);
+            zg = try zg.addErrorTokNotesOff(cur_err.token, extra_offset, "{s}", .{err_text.asSlice()}, notes.items());
+            notes.deinit();
+            return move zg;
+        }
+    }
+
+    const extra_offset = tree.errorOffset(cur_err);
+    const err_text = try renderAstErrorAlloc(gpa, tree, cur_err);
+    defer gpa.free(u8, move err_text);
+    zg = try zg.addErrorTokNotesOff(cur_err.token, extra_offset, "{s}", .{err_text.asSlice()}, notes.items());
+    notes.deinit();
+    return move zg;
+}
+
+// ---- Exact IEEE-754 binary128 (`f128`) literal parser & `f32` lossless fast-path ------------------------
+
+const f128_mantissa_bits = 112;
+const f128_exponent_bits = 15;
+const f128_bias: i64 = 16383;
+const f128_inf_bits: u128 = @as(u128, 0x7fff) << f128_mantissa_bits;
+/// Significant decimal digits retained: resolves every exact halfway tie down to `2^-16495`.
+const f128_max_digits: usize = 11700;
+
+/// Returns `u32` IEEE-754 binary32 bits if `bits128` (non-NaN `f128`) converts to `f32` and back
+/// without losing precision or sign, or `null` otherwise.
+fn tryLosslessF32FromF128Bits(bits128: u128) ?u32 {
+    const sign_bit: u32 = @intCast(bits128 >> 127);
+    const exp128: i32 = @intCast((bits128 >> f128_mantissa_bits) & 0x7fff);
+    const mant128: u128 = bits128 & ((@as(u128, 1) << f128_mantissa_bits) - 1);
+
+    if (exp128 == 0 and mant128 == 0) {
+        return sign_bit << 31;
+    }
+    if (exp128 == 0x7fff) {
+        if (mant128 == 0) return (sign_bit << 31) | 0x7f80_0000;
+        return null;
+    }
+    if (exp128 == 0) {
+        return null;
+    }
+
+    const unbiased: i32 = exp128 - 16383;
+    if (unbiased >= -126 and unbiased <= 127) {
+        const dropped_bits = f128_mantissa_bits - 23;
+        if ((mant128 & ((@as(u128, 1) << dropped_bits) - 1)) != 0) return null;
+        const exp32: u32 = @intCast(unbiased + 127);
+        const mant32: u32 = @intCast(mant128 >> dropped_bits);
+        return (sign_bit << 31) | (exp32 << 23) | mant32;
+    }
+    if (unbiased >= -149 and unbiased < -126) {
+        const sig113: u128 = (@as(u128, 1) << f128_mantissa_bits) | mant128;
+        const shift: u7 = @intCast(-37 - unbiased);
+        if ((sig113 & ((@as(u128, 1) << shift) - 1)) != 0) return null;
+        const sub_mant32: u32 = @intCast(sig113 >> shift);
+        return (sign_bit << 31) | sub_mant32;
+    }
+    return null;
+}
+
+const FloatScan = struct {
+    end_idx: usize = 0,
+    frac: usize = 0,
+    sig: usize = 0,
+    dropped: usize = 0,
+    sticky: bool = false,
+};
+
+fn floatDigitValue(c: u8, base: u32) ?u32 {
+    const v: u32 = switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => return null,
+    };
+    return if (v < base) v else null;
+}
+
+fn bigU32MulAdd(limbs_in: unique ArrayList(u32), m: u32, add: u64) Allocator.Error!unique ArrayList(u32) {
+    var limbs = move limbs_in;
+    var carry: u64 = add;
+    var i: usize = 0;
+    while (i < limbs.len) : (i += 1) {
+        const cur = @as(u64, limbs.get(i)) * m + carry;
+        limbs = limbs.set(i, @truncate(cur));
+        carry = cur >> 32;
+    }
+    while (carry != 0) {
+        limbs = try limbs.append(@truncate(carry));
+        carry >>= 32;
+    }
+    return move limbs;
+}
+
+fn bigU32Shl(limbs_in: unique ArrayList(u32), shift_bits: u32) Allocator.Error!unique ArrayList(u32) {
+    if (shift_bits == 0 or limbs_in.len == 0) return move limbs_in;
+    var limbs = move limbs_in;
+    const word_shift: usize = shift_bits / 32;
+    const bit_shift: u5 = @intCast(shift_bits % 32);
+
+    if (bit_shift != 0) {
+        limbs = try bigU32MulAdd(move limbs, @as(u32, 1) << bit_shift, 0);
+    }
+    if (word_shift != 0) {
+        const old_len = limbs.len;
+        limbs = try limbs.resize(old_len + word_shift, 0);
+        var idx = old_len;
+        while (idx > 0) {
+            idx -= 1;
+            limbs = limbs.set(idx + word_shift, limbs.get(idx));
+        }
+        var z: usize = 0;
+        while (z < word_shift) : (z += 1) {
+            limbs = limbs.set(z, 0);
+        }
+    }
+    return move limbs;
+}
+
+fn pow10Small(n: u32) u32 {
+    var acc: u32 = 1;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) acc *= 10;
+    return acc;
+}
+
+fn pow5Small(n: u32) u32 {
+    var acc: u32 = 1;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) acc *= 5;
+    return acc;
+}
+
+fn bigU32MulPow10(limbs_in: unique ArrayList(u32), k_in: u32) Allocator.Error!unique ArrayList(u32) {
+    var limbs = move limbs_in;
+    var k = k_in;
+    while (k > 0) {
+        const step = @min(k, 9);
+        limbs = try bigU32MulAdd(move limbs, pow10Small(step), 0);
+        k -= step;
+    }
+    return move limbs;
+}
+
+fn bigU32DivSmall(limbs_in: unique ArrayList(u32), divisor: u32) (unique ArrayList(u32), u64) {
+    var limbs = move limbs_in;
+    var rem: u64 = 0;
+    var i = limbs.len;
+    while (i > 0) {
+        i -= 1;
+        const cur: u64 = (rem << 32) | limbs.get(i);
+        limbs = limbs.set(i, @intCast(cur / divisor));
+        rem = cur % divisor;
+    }
+    var new_len = limbs.len;
+    while (new_len > 0 and limbs.get(new_len - 1) == 0) : (new_len -= 1) {}
+    limbs = limbs.shrinkRetainingCapacity(new_len);
+    return .{ move limbs, rem };
+}
+
+fn bigU32DivPow5(limbs_in: unique ArrayList(u32), n_in: u32) (unique ArrayList(u32), bool) {
+    var limbs = move limbs_in;
+    var n = n_in;
+    var sticky = false;
+    while (n > 0) {
+        const step = @min(n, 13);
+        limbs, const rem = bigU32DivSmall(move limbs, pow5Small(step));
+        if (rem != 0) sticky = true;
+        n -= step;
+    }
+    return .{ move limbs, sticky };
+}
+
+fn bigU32BitLen(words: []u32) u32 {
+    var i = words.len;
+    while (i > 0) {
+        i -= 1;
+        if (words[i] != 0) {
+            return @as(u32, @intCast(i)) * 32 + (32 - @clz(words[i]));
+        }
+    }
+    return 0;
+}
+
+const Top128 = struct {
+    mantissa: u128,
+    exponent: i64,
+    sticky: bool,
+};
+
+fn extractTop128(words: []u32) Top128 {
+    const bits = bigU32BitLen(words);
+    if (bits <= 128) {
+        var m: u128 = 0;
+        const count = @min(words.len, 4);
+        var i: usize = 0;
+        while (i < count) : (i += 1) {
+            m |= @as(u128, words[i]) << @as(u7, @intCast(i * 32));
+        }
+        return .{ .mantissa = m, .exponent = 0, .sticky = false };
+    }
+
+    const drop = bits - 128;
+    const word_idx: usize = drop / 32;
+    const bit_off: u5 = @intCast(drop % 32);
+
+    var m: u128 = 0;
+    if (bit_off == 0) {
+        var k: usize = 0;
+        while (k < 4) : (k += 1) {
+            const w: u32 = if (word_idx + k < words.len) words[word_idx + k] else 0;
+            m |= @as(u128, w) << @as(u7, @intCast(k * 32));
+        }
+    } else {
+        const inv: u5 = @intCast(32 - @as(u6, bit_off));
+        var k: usize = 0;
+        while (k < 4) : (k += 1) {
+            const lo_w: u32 = if (word_idx + k < words.len) words[word_idx + k] else 0;
+            const hi_w: u32 = if (word_idx + k + 1 < words.len) words[word_idx + k + 1] else 0;
+            const combined: u32 = (lo_w >> bit_off) | (hi_w << inv);
+            m |= @as(u128, combined) << @as(u7, @intCast(k * 32));
+        }
+    }
+
+    var sticky = false;
+    if (bit_off != 0) {
+        const low_mask: u32 = (@as(u32, 1) << bit_off) - 1;
+        if ((words[word_idx] & low_mask) != 0) sticky = true;
+    }
+    var j: usize = 0;
+    while (!sticky and j < word_idx) : (j += 1) {
+        if (words[j] != 0) sticky = true;
+    }
+
+    return .{ .mantissa = m, .exponent = drop, .sticky = sticky };
+}
+
+fn roundToBits128(m: u128, e: i64, sticky: bool) u128 {
+    if (m == 0) return 0;
+    const min_e: i64 = 1 - f128_bias - f128_mantissa_bits;
+    const bit_len: i64 = 128 - @clz(m);
+    const lead = e + bit_len - 1;
+    if (lead > f128_bias) return f128_inf_bits;
+
+    const q = @max(lead - f128_mantissa_bits, min_e);
+    const shift = q - e;
+
+    const kept: u128, const round_up: bool = blk: {
+        if (shift <= 0) {
+            const lsh: u7 = @intCast(-shift);
+            break :blk .{ m << lsh, false };
+        }
+        if (shift <= 127) {
+            const rsh: u7 = @intCast(shift);
+            const k = m >> rsh;
+            const half: u128 = @as(u128, 1) << (rsh - 1);
+            const rem: u128 = m & ((@as(u128, 1) << rsh) - 1);
+            const up = rem > half or (rem == half and (sticky or (k & 1) == 1));
+            break :blk .{ k, up };
+        }
+        if (shift == 128) {
+            const half: u128 = @as(u128, 1) << 127;
+            const up = m > half or (m == half and sticky);
+            break :blk .{ 0, up };
+        }
+        break :blk .{ 0, false };
+    };
+
+    const rounded: u128 = kept + @intFromBool(round_up);
+    const normal_min: u128 = @as(u128, 1) << f128_mantissa_bits;
+    const carried = rounded == (normal_min << 1);
+    const final_kept: u128 = if (carried) normal_min else rounded;
+    const final_q: i64 = if (carried) q + 1 else q;
+
+    if (final_kept < normal_min) return final_kept;
+    const biased = final_q + f128_mantissa_bits + f128_bias;
+    if (biased >= 0x7fff) return f128_inf_bits;
+    const fraction = final_kept - normal_min;
+    return (@as(u128, @intCast(biased)) << f128_mantissa_bits) | fraction;
+}
+
+/// Parses an unsigned float literal `s` (already syntax-validated by `parseNumberLiteral`) into
+/// exact IEEE-754 binary128 (`f128`) bits rounded to nearest, ties to even.
+fn parseFloatF128Bits(gpa: Allocator, s: []u8) Allocator.Error!u128 {
+    const hex = s.len >= 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X');
+    const text = if (hex) s[2..] else s;
+    const base: u32 = if (hex) 16 else 10;
+
+    var limbs = try ArrayList(u32).initCapacity(gpa, 8);
+    var st = FloatScan{};
+    var seen_dot = false;
+    var j: usize = 0;
+    while (j < text.len) : (j += 1) {
+        const c = text[j];
+        if (c == '_') continue;
+        if (c == '.') {
+            assert(!seen_dot);
+            seen_dot = true;
+            continue;
+        }
+        if (hex and (c == 'p' or c == 'P')) break;
+        if (!hex and (c == 'e' or c == 'E')) break;
+
+        const d = floatDigitValue(c, base).?;
+        if (st.sig == 0 and d == 0) {
+            if (seen_dot) st.frac += 1;
+            continue;
+        }
+        if (st.sig < f128_max_digits) {
+            limbs = try bigU32MulAdd(move limbs, base, d);
+            st.sig += 1;
+            if (seen_dot) st.frac += 1;
+            continue;
+        }
+        if (!seen_dot) st.dropped += 1;
+        if (d != 0) st.sticky = true;
+    }
+    st.end_idx = j;
+
+    var exp_number: i64 = 0;
+    if (st.end_idx < text.len) {
+        var k = st.end_idx + 1;
+        const neg_exp = k < text.len and text[k] == '-';
+        if (k < text.len and (text[k] == '-' or text[k] == '+')) k += 1;
+        var acc: i64 = 0;
+        while (k < text.len) : (k += 1) {
+            if (text[k] == '_') continue;
+            const d = floatDigitValue(text[k], 10).?;
+            if (acc < 0x1000_0000) acc = acc * 10 + d;
+        }
+        exp_number = if (neg_exp) -acc else acc;
+    }
+
+    if (st.sig == 0) {
+        limbs.deinit();
+        return 0;
+    }
+
+    const frac: i64 = @intCast(st.frac);
+    const dropped: i64 = @intCast(st.dropped);
+    const sig: i64 = @intCast(st.sig);
+
+    if (hex) {
+        const exponent = exp_number - 4 * frac + 4 * dropped;
+        const top = extractTop128(limbs.items());
+        limbs.deinit();
+        return roundToBits128(top.mantissa, exponent + top.exponent, top.sticky or st.sticky);
+    }
+
+    const exp10 = exp_number - frac + dropped;
+    if (sig + exp10 > 4935) {
+        limbs.deinit();
+        return f128_inf_bits;
+    }
+    if (sig + exp10 < -4970) {
+        limbs.deinit();
+        return 0;
+    }
+
+    if (exp10 >= 0) {
+        limbs = try bigU32MulPow10(move limbs, @intCast(exp10));
+        const top = extractTop128(limbs.items());
+        limbs.deinit();
+        return roundToBits128(top.mantissa, top.exponent, top.sticky or st.sticky);
+    }
+
+    const n: u32 = @intCast(-exp10);
+    const digits_bits: i64 = @intCast(bigU32BitLen(limbs.items()));
+    const wanted: i64 = 136 + @divTrunc(@as(i64, n) * 2378, 1024) - digits_bits;
+    const s_shift: u32 = if (wanted > 0) @intCast(wanted) else 0;
+    limbs = try bigU32Shl(move limbs, s_shift);
+    limbs, const rem_nonzero = bigU32DivPow5(move limbs, n);
+    const t = extractTop128(limbs.items());
+    limbs.deinit();
+    return roundToBits128(
+        t.mantissa,
+        t.exponent - @as(i64, s_shift) - @as(i64, n),
+        t.sticky or rem_nonzero or st.sticky,
+    );
+}

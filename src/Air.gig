@@ -1,0 +1,1286 @@
+//! Analyzed Intermediate Representation (`Air`).
+//!
+//! Pure-Gig per-function typed IR produced by `Sema`, verified by `Gig/Check`,
+//! lowered by `Gig/Lower`, analyzed by `Air/Liveness`, and lowered by backends
+//! (`codegen/c`, `codegen/x86_64`). Uses struct-of-arrays `OwnedSlice`s and a
+//! safe tagged `Inst.Data` union (`union(FieldEnum)`).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const Allocator = std.mem.Allocator;
+const OwnedSlice = std.mem.OwnedSlice;
+const Writer = std.Io.Writer;
+
+const InternPool = @import("InternPool.gig");
+const Type = @import("Type.gig");
+const Value = @import("Value.gig");
+
+const Air = @This();
+
+alloc: Allocator,
+inst_tags: unique OwnedSlice(Inst.Tag),
+inst_datas: unique OwnedSlice(Inst.Data),
+extra: unique OwnedSlice(u32),
+
+pub const ExtraIndex = enum(u32) {
+    main_block = 0,
+    _,
+};
+
+pub const CoveragePoint = enum(u1) {
+    none = 0,
+    poi = 1,
+};
+
+pub fn ExtraData(comptime T: type) type {
+    return struct { data: T, end: usize };
+}
+
+pub fn deinit(air: unique Air) void {
+    const gpa = air.alloc;
+    gpa.free(Inst.Tag, move air.inst_tags);
+    gpa.free(Inst.Data, move air.inst_datas);
+    gpa.free(u32, move air.extra);
+}
+
+pub fn instCount(air: &Air) usize {
+    return air.inst_tags.len;
+}
+
+pub fn instTag(air: &Air, inst: Inst.Index) Inst.Tag {
+    return air.inst_tags.asSlice()[@backingInt(inst)];
+}
+
+pub fn instData(air: &Air, inst: Inst.Index) Inst.Data {
+    return air.inst_datas.asSlice()[@backingInt(inst)];
+}
+
+pub fn getInst(air: &Air, inst: Inst.Index) Inst {
+    const i: usize = @backingInt(inst);
+    return .{
+        .tag = air.inst_tags.asSlice()[i],
+        .data = air.inst_datas.asSlice()[i],
+    };
+}
+
+pub fn instTags(air: &Air) []Inst.Tag {
+    return air.inst_tags.asSlice();
+}
+
+pub fn instDatas(air: &Air) []Inst.Data {
+    return air.inst_datas.asSlice();
+}
+
+pub fn extraWords(air: &Air) []u32 {
+    return air.extra.asSlice();
+}
+
+pub fn getMainBody(air: &Air) []Inst.Index {
+    const body_index = air.extra.asSlice()[@backingInt(ExtraIndex.main_block)];
+    const extra = air.extraData(Block, body_index);
+    return air.bodySlice(extra.end, extra.data.body_len);
+}
+
+fn sliceCastU32(words: []u32, comptime T: type) []T {
+    comptime assert(@sizeOf(T) == @sizeOf(u32) and @alignOf(T) == @alignOf(u32));
+    if (words.len == 0) return &.{};
+    return unsafe blk: {
+        const p: [*]raw const T = @ptrCast(words.ptr);
+        break :blk p[0..words.len];
+    };
+}
+
+pub fn bodySlice(air: &Air, start: usize, len: usize) []Inst.Index {
+    if (len == 0) return &.{};
+    return sliceCastU32(air.extra.asSlice()[start..][0..len], Inst.Index);
+}
+
+pub fn refSlice(air: &Air, start: usize, len: usize) []Inst.Ref {
+    if (len == 0) return &.{};
+    return sliceCastU32(air.extra.asSlice()[start..][0..len], Inst.Ref);
+}
+
+pub fn extraData(air: &Air, comptime T: type, index: usize) ExtraData(T) {
+    const w = air.extra.asSlice()[index..];
+    return switch (T) {
+        Block => .{ .data = .{ .body_len = w[0] }, .end = index + 1 },
+        DbgInlineBlock => .{
+            .data = .{ .func = @fromBackingInt(w[0]), .body_len = w[1] },
+            .end = index + 2,
+        },
+        Call => .{ .data = .{ .args_len = w[0] }, .end = index + 1 },
+        CondBr => .{
+            .data = .{
+                .then_body_len = w[0],
+                .else_body_len = w[1],
+                .branch_hints = @bitCast(w[2]),
+            },
+            .end = index + 3,
+        },
+        SwitchBr => .{
+            .data = .{ .cases_len = w[0], .else_body_len = w[1] },
+            .end = index + 2,
+        },
+        SwitchBr.Case => .{
+            .data = .{ .items_len = w[0], .ranges_len = w[1], .body_len = w[2] },
+            .end = index + 3,
+        },
+        Try => .{ .data = .{ .body_len = w[0] }, .end = index + 1 },
+        TryPtr => .{
+            .data = .{ .ptr = @fromBackingInt(w[0]), .body_len = w[1] },
+            .end = index + 2,
+        },
+        StructField => .{
+            .data = .{ .struct_operand = @fromBackingInt(w[0]), .field_index = w[1] },
+            .end = index + 2,
+        },
+        Bin => .{
+            .data = .{ .lhs = @fromBackingInt(w[0]), .rhs = @fromBackingInt(w[1]) },
+            .end = index + 2,
+        },
+        FieldParentPtr => .{
+            .data = .{ .field_ptr = @fromBackingInt(w[0]), .field_index = w[1] },
+            .end = index + 2,
+        },
+        VectorCmp => .{
+            .data = .{ .lhs = @fromBackingInt(w[0]), .rhs = @fromBackingInt(w[1]), .op = w[2] },
+            .end = index + 3,
+        },
+        Asm => .{
+            .data = .{
+                .source_len = w[0],
+                .inputs_len = w[1],
+                .clobbers = @fromBackingInt(w[2]),
+                .flags = @bitCast(w[3]),
+            },
+            .end = index + 4,
+        },
+        Cmpxchg => .{
+            .data = .{
+                .ptr = @fromBackingInt(w[0]),
+                .expected_value = @fromBackingInt(w[1]),
+                .new_value = @fromBackingInt(w[2]),
+                .flags = w[3],
+            },
+            .end = index + 4,
+        },
+        AtomicRmw => .{
+            .data = .{ .operand = @fromBackingInt(w[0]), .flags = w[1] },
+            .end = index + 2,
+        },
+        UnionInit => .{
+            .data = .{ .field_index = w[0], .init = @fromBackingInt(w[1]) },
+            .end = index + 2,
+        },
+        MulAdd => .{
+            .data = .{
+                .mulend1 = @fromBackingInt(w[0]),
+                .mulend2 = @fromBackingInt(w[1]),
+                .addend = @fromBackingInt(w[2]),
+            },
+            .end = index + 3,
+        },
+        AggregateInit => .{
+            .data = .{ .elems_len = w[0] },
+            .end = index + 1,
+        },
+        GigDrop => .{
+            .data = .{
+                .kind = w[0],
+                .deinit_fn = @fromBackingInt(w[1]),
+                .operand_is_ptr = w[2],
+                .in_tail = w[3],
+                .flag = w[4],
+            },
+            .end = index + 5,
+        },
+        GigSpawn => .{
+            .data = .{
+                .scope_id = w[0],
+                .callee = @fromBackingInt(w[1]),
+                .args_len = w[2],
+                .handle = @fromBackingInt(w[3]),
+            },
+            .end = index + 4,
+        },
+        else => @compileError("unexpected Air.extraData type: " ++ @typeName(T)),
+    };
+}
+
+pub const Inst = struct {
+    tag: Tag,
+    data: Data,
+
+    pub const Tag = enum(u8) {
+        arg,
+        add,
+        add_safe,
+        add_optimized,
+        add_wrap,
+        add_sat,
+        sub,
+        sub_safe,
+        sub_optimized,
+        sub_wrap,
+        sub_sat,
+        mul,
+        mul_safe,
+        mul_optimized,
+        mul_wrap,
+        mul_sat,
+        div_float,
+        div_float_optimized,
+        div_trunc,
+        div_trunc_optimized,
+        div_floor,
+        div_floor_optimized,
+        div_ceil,
+        div_ceil_optimized,
+        div_exact,
+        div_exact_optimized,
+        rem,
+        rem_optimized,
+        mod,
+        mod_optimized,
+        ptr_add,
+        ptr_sub,
+        max,
+        min,
+        add_with_overflow,
+        sub_with_overflow,
+        mul_with_overflow,
+        shl_with_overflow,
+        alloc,
+        inferred_alloc,
+        inferred_alloc_comptime,
+        ret_ptr,
+        assembly,
+        bit_and,
+        bit_or,
+        shr,
+        shr_exact,
+        shl,
+        shl_exact,
+        shl_sat,
+        xor,
+        not,
+        bit_cast,
+        bit_cast_safe,
+        block,
+        dbg_inline_block,
+        loop,
+        repeat,
+        br,
+        switch_dispatch,
+        trap,
+        breakpoint,
+        ret_addr,
+        frame_addr,
+        call,
+        call_always_tail,
+        call_never_tail,
+        call_never_inline,
+        clz,
+        ctz,
+        popcount,
+        byte_swap,
+        bit_reverse,
+        sqrt,
+        sin,
+        cos,
+        tan,
+        exp,
+        exp2,
+        log,
+        log2,
+        log10,
+        abs,
+        floor,
+        ceil,
+        round,
+        trunc_float,
+        neg,
+        neg_optimized,
+        cmp_lt,
+        cmp_lt_optimized,
+        cmp_lte,
+        cmp_lte_optimized,
+        cmp_eq,
+        cmp_eq_optimized,
+        cmp_gte,
+        cmp_gte_optimized,
+        cmp_gt,
+        cmp_gt_optimized,
+        cmp_neq,
+        cmp_neq_optimized,
+        cmp_vector,
+        cmp_vector_optimized,
+        cond_br,
+        switch_br,
+        loop_switch_br,
+        @"try",
+        try_cold,
+        try_ptr,
+        try_ptr_cold,
+        dbg_stmt,
+        dbg_empty_stmt,
+        dbg_var_ptr,
+        dbg_var_val,
+        dbg_arg_inline,
+        is_null,
+        is_non_null,
+        is_null_ptr,
+        is_non_null_ptr,
+        is_err,
+        is_non_err,
+        is_err_ptr,
+        is_non_err_ptr,
+        load,
+        ret,
+        ret_safe,
+        ret_load,
+        store,
+        store_safe,
+        store_to_inferred_ptr,
+        unreach,
+        optional_payload,
+        optional_payload_ptr,
+        optional_payload_ptr_set,
+        wrap_optional,
+        unwrap_errunion_payload,
+        unwrap_errunion_err,
+        unwrap_errunion_payload_ptr,
+        unwrap_errunion_err_ptr,
+        errunion_payload_ptr_set,
+        wrap_errunion_payload,
+        wrap_errunion_err,
+        struct_field_ptr,
+        struct_field_ptr_index_0,
+        struct_field_ptr_index_1,
+        struct_field_ptr_index_2,
+        struct_field_ptr_index_3,
+        struct_field_val,
+        agg_field_val,
+        field_parent_ptr,
+        set_union_tag,
+        get_union_tag,
+        slice,
+        slice_len,
+        slice_ptr,
+        ptr_slice_len_ptr,
+        ptr_slice_ptr_ptr,
+        array_elem_val,
+        slice_elem_val,
+        slice_elem_ptr,
+        ptr_elem_val,
+        ptr_elem_ptr,
+        array_to_slice,
+        array_to_vector,
+        int_from_float,
+        int_from_float_optimized,
+        int_from_float_safe,
+        int_from_float_optimized_safe,
+        float_from_int,
+        fpext,
+        fptrunc,
+        int_cast,
+        int_cast_safe,
+        trunc,
+        ptr_cast,
+        ptr_from_int,
+        int_from_ptr,
+        int_from_bool,
+        error_cast,
+        error_from_int,
+        int_from_error,
+        union_from_enum,
+        tag_name,
+        error_name,
+        error_set_has_value,
+        aggregate_init,
+        union_init,
+        mul_add,
+        reduce,
+        reduce_optimized,
+        splat,
+        shuffle_one,
+        shuffle_two,
+        select,
+        memset,
+        memset_safe,
+        memcpy,
+        memmove,
+        cmpxchg_weak,
+        cmpxchg_strong,
+        atomic_load,
+        atomic_store_unordered,
+        atomic_store_monotonic,
+        atomic_store_release,
+        atomic_store_seq_cst,
+        atomic_rmw,
+        prefetch,
+        wasm_memory_size,
+        wasm_memory_grow,
+        cmp_lt_errors_len,
+        cmp_lte_errors_len,
+        err_return_trace,
+        set_err_return_trace,
+        addrspace_cast,
+        save_err_return_trace_index,
+        runtime_nav_ptr,
+        c_va_arg,
+        c_va_copy,
+        c_va_end,
+        c_va_start,
+        work_item_id,
+        work_group_size,
+        work_group_id,
+        legalize_vec_store_elem,
+        legalize_vec_elem_val,
+
+        // Gig safety/concurrency markers verified by `Gig/Check` and lowered by `Gig/Lower`:
+        gig_move,
+        gig_freeze,
+        gig_region_begin,
+        gig_region_end,
+        gig_drop,
+        gig_scope_begin,
+        gig_scope_end,
+        gig_var_init,
+        gig_spawn,
+        gig_join,
+
+        pub fn fromCmpOp(op: std.math.CompareOperator, optimized: bool) Tag {
+            return switch (op) {
+                .lt => if (optimized) .cmp_lt_optimized else .cmp_lt,
+                .lte => if (optimized) .cmp_lte_optimized else .cmp_lte,
+                .eq => if (optimized) .cmp_eq_optimized else .cmp_eq,
+                .gte => if (optimized) .cmp_gte_optimized else .cmp_gte,
+                .gt => if (optimized) .cmp_gt_optimized else .cmp_gt,
+                .neq => if (optimized) .cmp_neq_optimized else .cmp_neq,
+            };
+        }
+
+        pub fn toCmpOp(tag: Tag) ?std.math.CompareOperator {
+            return switch (tag) {
+                .cmp_lt, .cmp_lt_optimized => .lt,
+                .cmp_lte, .cmp_lte_optimized => .lte,
+                .cmp_eq, .cmp_eq_optimized => .eq,
+                .cmp_gte, .cmp_gte_optimized => .gte,
+                .cmp_gt, .cmp_gt_optimized => .gt,
+                .cmp_neq, .cmp_neq_optimized => .neq,
+                else => null,
+            };
+        }
+
+        pub fn isNoReturn(tag: Tag) bool {
+            return switch (tag) {
+                .br,
+                .switch_dispatch,
+                .repeat,
+                .ret,
+                .ret_safe,
+                .ret_load,
+                .unreach,
+                .trap,
+                .cond_br,
+                .switch_br,
+                .loop_switch_br,
+                .loop,
+                => true,
+                else => false,
+            };
+        }
+    };
+
+    pub const Index = enum(u32) {
+        _,
+
+        pub const Unwrapped = union(enum) {
+            ref: Inst.Ref,
+            target: u31,
+        };
+
+        pub fn unwrap(index: Index) Unwrapped {
+            const low: u31 = @truncate(@backingInt(index));
+            return switch (@as(u1, @intCast(@backingInt(index) >> 31))) {
+                0 => .{ .ref = @fromBackingInt((@as(u32, 1) << 31) | low) },
+                1 => .{ .target = low },
+            };
+        }
+
+        pub fn toRef(index: Index) Inst.Ref {
+            return index.unwrap().ref;
+        }
+
+        pub fn fromTargetIndex(index: u31) Index {
+            return @fromBackingInt((@as(u32, 1) << 31) | index);
+        }
+
+        pub fn toTargetIndex(index: Index) u31 {
+            return index.unwrap().target;
+        }
+
+        pub fn format(index: Index, w: &Writer) Writer.Error!void {
+            try w.writeByte('%');
+            switch (index.unwrap()) {
+                .ref => {},
+                .target => try w.writeByte('t'),
+            }
+            try w.print("{d}", .{@as(u31, @truncate(@backingInt(index)))});
+        }
+    };
+
+    /// Bit 31 == 0: `InternPool.Index`. Bit 31 == 1: `Air.Inst.Index` (except `none = maxInt(u32)`).
+    pub const Ref = enum(u32) {
+        u0_type = @backingInt(InternPool.Index.u0_type),
+        u1_type = @backingInt(InternPool.Index.u1_type),
+        u8_type = @backingInt(InternPool.Index.u8_type),
+        i8_type = @backingInt(InternPool.Index.i8_type),
+        u16_type = @backingInt(InternPool.Index.u16_type),
+        i16_type = @backingInt(InternPool.Index.i16_type),
+        u29_type = @backingInt(InternPool.Index.u29_type),
+        u32_type = @backingInt(InternPool.Index.u32_type),
+        i32_type = @backingInt(InternPool.Index.i32_type),
+        u64_type = @backingInt(InternPool.Index.u64_type),
+        i64_type = @backingInt(InternPool.Index.i64_type),
+        u80_type = @backingInt(InternPool.Index.u80_type),
+        u128_type = @backingInt(InternPool.Index.u128_type),
+        i128_type = @backingInt(InternPool.Index.i128_type),
+        u256_type = @backingInt(InternPool.Index.u256_type),
+        usize_type = @backingInt(InternPool.Index.usize_type),
+        isize_type = @backingInt(InternPool.Index.isize_type),
+        c_char_type = @backingInt(InternPool.Index.c_char_type),
+        c_short_type = @backingInt(InternPool.Index.c_short_type),
+        c_ushort_type = @backingInt(InternPool.Index.c_ushort_type),
+        c_int_type = @backingInt(InternPool.Index.c_int_type),
+        c_uint_type = @backingInt(InternPool.Index.c_uint_type),
+        c_long_type = @backingInt(InternPool.Index.c_long_type),
+        c_ulong_type = @backingInt(InternPool.Index.c_ulong_type),
+        c_longlong_type = @backingInt(InternPool.Index.c_longlong_type),
+        c_ulonglong_type = @backingInt(InternPool.Index.c_ulonglong_type),
+        c_longdouble_type = @backingInt(InternPool.Index.c_longdouble_type),
+        f16_type = @backingInt(InternPool.Index.f16_type),
+        f32_type = @backingInt(InternPool.Index.f32_type),
+        f64_type = @backingInt(InternPool.Index.f64_type),
+        f80_type = @backingInt(InternPool.Index.f80_type),
+        f128_type = @backingInt(InternPool.Index.f128_type),
+        anyopaque_type = @backingInt(InternPool.Index.anyopaque_type),
+        bool_type = @backingInt(InternPool.Index.bool_type),
+        void_type = @backingInt(InternPool.Index.void_type),
+        type_type = @backingInt(InternPool.Index.type_type),
+        anyerror_type = @backingInt(InternPool.Index.anyerror_type),
+        comptime_int_type = @backingInt(InternPool.Index.comptime_int_type),
+        comptime_float_type = @backingInt(InternPool.Index.comptime_float_type),
+        noreturn_type = @backingInt(InternPool.Index.noreturn_type),
+        anyframe_type = @backingInt(InternPool.Index.anyframe_type),
+        null_type = @backingInt(InternPool.Index.null_type),
+        undefined_type = @backingInt(InternPool.Index.undefined_type),
+        enum_literal_type = @backingInt(InternPool.Index.enum_literal_type),
+        ptr_usize_type = @backingInt(InternPool.Index.ptr_usize_type),
+        ptr_const_comptime_int_type = @backingInt(InternPool.Index.ptr_const_comptime_int_type),
+        manyptr_u8_type = @backingInt(InternPool.Index.manyptr_u8_type),
+        manyptr_const_u8_type = @backingInt(InternPool.Index.manyptr_const_u8_type),
+        manyptr_const_u8_sentinel_0_type = @backingInt(InternPool.Index.manyptr_const_u8_sentinel_0_type),
+        slice_const_u8_type = @backingInt(InternPool.Index.slice_const_u8_type),
+        slice_const_u8_sentinel_0_type = @backingInt(InternPool.Index.slice_const_u8_sentinel_0_type),
+        manyptr_const_slice_const_u8_type = @backingInt(InternPool.Index.manyptr_const_slice_const_u8_type),
+        slice_const_slice_const_u8_type = @backingInt(InternPool.Index.slice_const_slice_const_u8_type),
+        optional_type_type = @backingInt(InternPool.Index.optional_type_type),
+        manyptr_const_type_type = @backingInt(InternPool.Index.manyptr_const_type_type),
+        slice_const_type_type = @backingInt(InternPool.Index.slice_const_type_type),
+        optional_noreturn_type = @backingInt(InternPool.Index.optional_noreturn_type),
+        anyerror_void_error_union_type = @backingInt(InternPool.Index.anyerror_void_error_union_type),
+        adhoc_inferred_error_set_type = @backingInt(InternPool.Index.adhoc_inferred_error_set_type),
+        generic_poison_type = @backingInt(InternPool.Index.generic_poison_type),
+        empty_tuple_type = @backingInt(InternPool.Index.empty_tuple_type),
+        undef = @backingInt(InternPool.Index.undef),
+        undef_bool = @backingInt(InternPool.Index.undef_bool),
+        undef_usize = @backingInt(InternPool.Index.undef_usize),
+        undef_u1 = @backingInt(InternPool.Index.undef_u1),
+        zero = @backingInt(InternPool.Index.zero),
+        zero_usize = @backingInt(InternPool.Index.zero_usize),
+        zero_u1 = @backingInt(InternPool.Index.zero_u1),
+        zero_u8 = @backingInt(InternPool.Index.zero_u8),
+        one = @backingInt(InternPool.Index.one),
+        one_usize = @backingInt(InternPool.Index.one_usize),
+        one_u1 = @backingInt(InternPool.Index.one_u1),
+        one_u8 = @backingInt(InternPool.Index.one_u8),
+        four_u8 = @backingInt(InternPool.Index.four_u8),
+        negative_one = @backingInt(InternPool.Index.negative_one),
+        void_value = @backingInt(InternPool.Index.void_value),
+        unreachable_value = @backingInt(InternPool.Index.unreachable_value),
+        null_value = @backingInt(InternPool.Index.null_value),
+        bool_true = @backingInt(InternPool.Index.bool_true),
+        bool_false = @backingInt(InternPool.Index.bool_false),
+        empty_tuple = @backingInt(InternPool.Index.empty_tuple),
+
+        none = math.maxInt(u32),
+        _,
+
+        pub fn toIndex(ref: Ref) ?Index {
+            if (ref == .none) return null;
+            const raw_v = @backingInt(ref);
+            if ((raw_v >> 31) != 0) {
+                return @fromBackingInt(@as(u31, @truncate(raw_v)));
+            }
+            return null;
+        }
+
+        pub fn toInterned(ref: Ref) ?InternPool.Index {
+            if (ref == .none) return null;
+            const raw_v = @backingInt(ref);
+            if ((raw_v >> 31) == 0) {
+                return @fromBackingInt(raw_v);
+            }
+            return null;
+        }
+
+        pub fn fromIntern(ip_index: InternPool.Index) Ref {
+            if (ip_index == .none) return .none;
+            assert((@backingInt(ip_index) >> 31) == 0);
+            return @fromBackingInt(@backingInt(ip_index));
+        }
+
+        pub fn fromValue(v: Value) Ref {
+            return fromIntern(v.toIntern());
+        }
+
+        pub fn fromType(t: Type) Ref {
+            return fromIntern(t.toIntern());
+        }
+    };
+
+    pub const Data = union(FieldEnum) {
+        no_op: void,
+        un_op: Ref,
+        bin_op: struct {
+            lhs: Ref,
+            rhs: Ref,
+        },
+        ty: Type,
+        arg: struct {
+            ty: Type,
+            gir_param_index: u32,
+        },
+        ty_op: struct {
+            ty: Type,
+            operand: Ref,
+        },
+        ty_pl: struct {
+            ty: Type,
+            payload: u32,
+        },
+        br: struct {
+            block_inst: Index,
+            operand: Ref,
+        },
+        repeat: struct {
+            loop_inst: Index,
+        },
+        pl_op: struct {
+            operand: Ref,
+            payload: u32,
+        },
+        dbg_stmt: struct {
+            line: u32,
+            column: u32,
+        },
+        atomic_load: struct {
+            ptr: Ref,
+            order: std.lang.AtomicOrder,
+        },
+        prefetch: struct {
+            ptr: Ref,
+            rw: std.lang.PrefetchOptions.Rw,
+            locality: u2,
+            cache: std.lang.PrefetchOptions.Cache,
+        },
+        reduce: struct {
+            operand: Ref,
+            operation: std.lang.ReduceOp,
+        },
+        ty_nav: struct {
+            ty: Type,
+            nav: InternPool.Nav.Index,
+        },
+        inferred_alloc_comptime: struct {
+            alignment: InternPool.Alignment,
+            is_const: bool,
+            ptr: InternPool.Index,
+        },
+        inferred_alloc: struct {
+            alignment: InternPool.Alignment,
+            is_const: bool,
+        },
+
+        pub const FieldEnum = enum {
+            no_op,
+            un_op,
+            bin_op,
+            ty,
+            arg,
+            ty_op,
+            ty_pl,
+            br,
+            repeat,
+            pl_op,
+            dbg_stmt,
+            atomic_load,
+            prefetch,
+            reduce,
+            ty_nav,
+            inferred_alloc_comptime,
+            inferred_alloc,
+        };
+    };
+};
+
+pub const Block = struct { body_len: u32 };
+pub const DbgInlineBlock = struct { func: InternPool.Index, body_len: u32 };
+pub const Call = struct { args_len: u32 };
+
+pub const CondBr = struct {
+    then_body_len: u32,
+    else_body_len: u32,
+    branch_hints: BranchHints = .{},
+
+    pub const BranchHints = packed struct(u32) {
+        true: std.lang.BranchHint = .none,
+        false: std.lang.BranchHint = .none,
+        then_cov: CoveragePoint = .none,
+        else_cov: CoveragePoint = .none,
+        _: u24 = 0,
+    };
+};
+
+pub const SwitchBr = struct {
+    cases_len: u32,
+    else_body_len: u32,
+
+    pub const Case = struct {
+        items_len: u32,
+        ranges_len: u32,
+        body_len: u32,
+    };
+};
+
+pub const Try = struct { body_len: u32 };
+pub const TryPtr = struct { ptr: Inst.Ref, body_len: u32 };
+pub const StructField = struct { struct_operand: Inst.Ref, field_index: u32 };
+pub const Bin = struct { lhs: Inst.Ref, rhs: Inst.Ref };
+pub const FieldParentPtr = struct { field_ptr: Inst.Ref, field_index: u32 };
+pub const VectorCmp = struct { lhs: Inst.Ref, rhs: Inst.Ref, op: u32 };
+pub const UnionInit = struct { field_index: u32, init: Inst.Ref };
+pub const MulAdd = struct { mulend1: Inst.Ref, mulend2: Inst.Ref, addend: Inst.Ref };
+pub const AggregateInit = struct { elems_len: u32 };
+
+pub const Asm = struct {
+    source_len: u32,
+    inputs_len: u32,
+    clobbers: InternPool.Index,
+    flags: Flags,
+
+    pub const Flags = packed struct(u32) {
+        outputs_len: u31,
+        is_volatile: bool,
+    };
+};
+
+pub const Cmpxchg = struct {
+    ptr: Inst.Ref,
+    expected_value: Inst.Ref,
+    new_value: Inst.Ref,
+    flags: u32,
+
+    pub fn successOrder(self: Cmpxchg) std.lang.AtomicOrder {
+        return @fromBackingInt(@as(u3, @truncate(self.flags)));
+    }
+
+    pub fn failureOrder(self: Cmpxchg) std.lang.AtomicOrder {
+        return @fromBackingInt(@as(u3, @truncate(self.flags >> 3)));
+    }
+};
+
+pub const AtomicRmw = struct {
+    operand: Inst.Ref,
+    flags: u32,
+
+    pub fn ordering(self: AtomicRmw) std.lang.AtomicOrder {
+        return @fromBackingInt(@as(u3, @truncate(self.flags)));
+    }
+
+    pub fn op(self: AtomicRmw) std.lang.AtomicRmwOp {
+        return @fromBackingInt(@as(u4, @truncate(self.flags >> 3)));
+    }
+};
+
+pub const GigDrop = struct {
+    kind: u32,
+    deinit_fn: Inst.Ref,
+    operand_is_ptr: u32,
+    in_tail: u32,
+    flag: u32,
+
+    pub const destructor: u32 = 0;
+    pub const must_consume: u32 = 1;
+    pub const conditional: u32 = 2;
+};
+
+pub const GigSpawn = struct {
+    scope_id: u32,
+    callee: Inst.Ref,
+    args_len: u32,
+    handle: Inst.Ref,
+};
+
+pub const UnwrappedBlock = struct {
+    ty: Type,
+    body: []Inst.Index,
+};
+
+pub fn unwrapBlock(air: &Air, inst: Inst.Index) UnwrappedBlock {
+    const ty_pl = air.instData(inst).ty_pl;
+    const extra = air.extraData(Block, ty_pl.payload);
+    return .{
+        .ty = ty_pl.ty,
+        .body = air.bodySlice(extra.end, extra.data.body_len),
+    };
+}
+
+pub const UnwrappedCall = struct {
+    callee: Inst.Ref,
+    args: []Inst.Ref,
+};
+
+pub fn unwrapCall(air: &Air, inst: Inst.Index) UnwrappedCall {
+    const pl_op = air.instData(inst).pl_op;
+    const extra = air.extraData(Call, pl_op.payload);
+    return .{
+        .callee = pl_op.operand,
+        .args = air.refSlice(extra.end, extra.data.args_len),
+    };
+}
+
+pub const UnwrappedCondBr = struct {
+    condition: Inst.Ref,
+    then_body: []Inst.Index,
+    else_body: []Inst.Index,
+    branch_hints: CondBr.BranchHints,
+};
+
+pub fn unwrapCondBr(air: &Air, inst: Inst.Index) UnwrappedCondBr {
+    const pl_op = air.instData(inst).pl_op;
+    const extra = air.extraData(CondBr, pl_op.payload);
+    const then_body = air.bodySlice(extra.end, extra.data.then_body_len);
+    const else_body = air.bodySlice(extra.end + then_body.len, extra.data.else_body_len);
+    return .{
+        .condition = pl_op.operand,
+        .then_body = then_body,
+        .else_body = else_body,
+        .branch_hints = extra.data.branch_hints,
+    };
+}
+
+pub const UnwrappedSwitchBr = struct {
+    operand: Inst.Ref,
+    cases_len: u32,
+    else_body_len: u32,
+    cases_start: usize,
+
+    pub const Case = struct {
+        idx: u32,
+        items: []Inst.Ref,
+        ranges: [][2]Inst.Ref,
+        body: []Inst.Index,
+    };
+
+    pub const CaseIterator = struct {
+        air: &Air,
+        idx: u32,
+        cases_len: u32,
+        else_body_len: u32,
+        extra_idx: usize,
+
+        pub fn next(it_in: CaseIterator) (CaseIterator, ?Case) {
+            var it = it_in;
+            if (it.idx >= it.cases_len) return .{ it, null };
+            const cur_i = it.idx;
+            it.idx += 1;
+
+            const case_hdr = it.air.extraData(SwitchBr.Case, it.extra_idx);
+            var pos = case_hdr.end;
+            const items = it.air.refSlice(pos, case_hdr.data.items_len);
+            pos += items.len;
+
+            const r_len: usize = case_hdr.data.ranges_len;
+            const ranges: [][2]Inst.Ref = if (r_len == 0)
+                &.{}
+            else blk: {
+                const raw_r = it.air.refSlice(pos, r_len * 2);
+                break :blk unsafe pblk: {
+                    const p: [*]raw const [2]Inst.Ref = @ptrCast(raw_r.ptr);
+                    break :pblk p[0..r_len];
+                };
+            };
+            pos += r_len * 2;
+
+            const body = it.air.bodySlice(pos, case_hdr.data.body_len);
+            it.extra_idx = pos + body.len;
+            return .{
+                it,
+                .{
+                    .idx = cur_i,
+                    .items = items,
+                    .ranges = ranges,
+                    .body = body,
+                },
+            };
+        }
+
+        pub fn elseBody(it: CaseIterator) []Inst.Index {
+            assert(it.idx == it.cases_len);
+            return it.air.bodySlice(it.extra_idx, it.else_body_len);
+        }
+    };
+
+    pub fn iterateCases(self: UnwrappedSwitchBr, air: &Air) CaseIterator {
+        const hint_words: usize = (self.cases_len + 1 + 9) / 10;
+        return .{
+            .air = air,
+            .idx = 0,
+            .cases_len = self.cases_len,
+            .else_body_len = self.else_body_len,
+            .extra_idx = self.cases_start + hint_words,
+        };
+    }
+};
+
+pub fn unwrapSwitchBr(air: &Air, inst: Inst.Index) UnwrappedSwitchBr {
+    const pl_op = air.instData(inst).pl_op;
+    const extra = air.extraData(SwitchBr, pl_op.payload);
+    return .{
+        .operand = pl_op.operand,
+        .cases_len = extra.data.cases_len,
+        .else_body_len = extra.data.else_body_len,
+        .cases_start = extra.end,
+    };
+}
+
+pub fn typeOf(air: &Air, ref: Inst.Ref, ip: &InternPool) Type {
+    if (ref.toInterned()) |ip_idx| {
+        return Type.fromInterned(ip.typeOf(ip_idx));
+    }
+    return air.typeOfIndex(ref.toIndex().?, ip);
+}
+
+pub fn typeOfIndex(air: &Air, inst: Inst.Index, ip: &InternPool) Type {
+    const tag = air.instTag(inst);
+    const data = air.instData(inst);
+    return switch (tag) {
+        .add,
+        .add_safe,
+        .add_optimized,
+        .add_wrap,
+        .add_sat,
+        .sub,
+        .sub_safe,
+        .sub_optimized,
+        .sub_wrap,
+        .sub_sat,
+        .mul,
+        .mul_safe,
+        .mul_optimized,
+        .mul_wrap,
+        .mul_sat,
+        .div_float,
+        .div_float_optimized,
+        .div_trunc,
+        .div_trunc_optimized,
+        .div_floor,
+        .div_floor_optimized,
+        .div_ceil,
+        .div_ceil_optimized,
+        .div_exact,
+        .div_exact_optimized,
+        .rem,
+        .rem_optimized,
+        .mod,
+        .mod_optimized,
+        .bit_and,
+        .bit_or,
+        .xor,
+        .shr,
+        .shr_exact,
+        .shl,
+        .shl_exact,
+        .shl_sat,
+        .max,
+        .min,
+        => air.typeOf(data.bin_op.lhs, ip),
+
+        .cmp_lt,
+        .cmp_lt_optimized,
+        .cmp_lte,
+        .cmp_lte_optimized,
+        .cmp_eq,
+        .cmp_eq_optimized,
+        .cmp_gte,
+        .cmp_gte_optimized,
+        .cmp_gt,
+        .cmp_gt_optimized,
+        .cmp_neq,
+        .cmp_neq_optimized,
+        .is_null,
+        .is_non_null,
+        .is_null_ptr,
+        .is_non_null_ptr,
+        .is_err,
+        .is_non_err,
+        .is_err_ptr,
+        .is_non_err_ptr,
+        .error_set_has_value,
+        .cmp_lt_errors_len,
+        .cmp_lte_errors_len,
+        => Type.bool,
+
+        .alloc, .ret_ptr, .c_va_start => data.ty,
+        .arg => data.arg.ty,
+
+        .not,
+        .bit_cast,
+        .bit_cast_safe,
+        .ptr_cast,
+        .ptr_from_int,
+        .int_from_ptr,
+        .error_cast,
+        .error_from_int,
+        .int_from_error,
+        .union_from_enum,
+        .load,
+        .fpext,
+        .fptrunc,
+        .int_cast,
+        .int_cast_safe,
+        .trunc,
+        .optional_payload,
+        .optional_payload_ptr,
+        .optional_payload_ptr_set,
+        .wrap_optional,
+        .unwrap_errunion_payload,
+        .unwrap_errunion_err,
+        .unwrap_errunion_payload_ptr,
+        .unwrap_errunion_err_ptr,
+        .errunion_payload_ptr_set,
+        .wrap_errunion_payload,
+        .wrap_errunion_err,
+        .slice_ptr,
+        .ptr_slice_len_ptr,
+        .ptr_slice_ptr_ptr,
+        .struct_field_ptr_index_0,
+        .struct_field_ptr_index_1,
+        .struct_field_ptr_index_2,
+        .struct_field_ptr_index_3,
+        .get_union_tag,
+        .clz,
+        .ctz,
+        .popcount,
+        .byte_swap,
+        .bit_reverse,
+        .abs,
+        .splat,
+        .array_to_slice,
+        .array_to_vector,
+        .int_from_float,
+        .int_from_float_optimized,
+        .int_from_float_safe,
+        .int_from_float_optimized_safe,
+        .float_from_int,
+        .addrspace_cast,
+        .c_va_arg,
+        .c_va_copy,
+        .gig_move,
+        .gig_freeze,
+        .gig_join,
+        => data.ty_op.ty,
+
+        .block,
+        .dbg_inline_block,
+        .struct_field_ptr,
+        .struct_field_val,
+        .agg_field_val,
+        .field_parent_ptr,
+        .slice,
+        .slice_elem_ptr,
+        .ptr_elem_ptr,
+        .ptr_add,
+        .ptr_sub,
+        .add_with_overflow,
+        .sub_with_overflow,
+        .mul_with_overflow,
+        .shl_with_overflow,
+        .aggregate_init,
+        .union_init,
+        .assembly,
+        .cmpxchg_weak,
+        .cmpxchg_strong,
+        .try_ptr,
+        .try_ptr_cold,
+        .shuffle_one,
+        .shuffle_two,
+        .cmp_vector,
+        .cmp_vector_optimized,
+        .save_err_return_trace_index,
+        .gig_region_begin,
+        .gig_spawn,
+        => data.ty_pl.ty,
+
+        .sqrt,
+        .sin,
+        .cos,
+        .tan,
+        .exp,
+        .exp2,
+        .log,
+        .log2,
+        .log10,
+        .floor,
+        .ceil,
+        .round,
+        .trunc_float,
+        .neg,
+        .neg_optimized,
+        => air.typeOf(data.un_op, ip),
+
+        .int_from_bool, .slice_len => Type.usize,
+        .ret_addr, .frame_addr => Type.usize,
+        .tag_name, .error_name => Type.slice_const_u8_sentinel_0,
+        .work_item_id, .work_group_size, .work_group_id => Type.u32,
+
+        .array_elem_val,
+        .slice_elem_val,
+        .ptr_elem_val,
+        .legalize_vec_elem_val,
+        => air.typeOf(data.bin_op.lhs, ip).elemType2(ip),
+
+        .atomic_load => air.typeOf(data.atomic_load.ptr, ip).childType(ip),
+        .atomic_rmw => air.typeOf(data.pl_op.operand, ip).childType(ip),
+        .reduce, .reduce_optimized => air.typeOf(data.reduce.operand, ip).childType(ip),
+        .mul_add => air.typeOf(air.extraData(MulAdd, data.pl_op.payload).data.addend, ip),
+        .select => air.typeOf(air.extraData(Bin, data.pl_op.payload).data.lhs, ip),
+
+        .call,
+        .call_always_tail,
+        .call_never_tail,
+        .call_never_inline,
+        => blk: {
+            const callee_ty = air.typeOf(data.pl_op.operand, ip);
+            const base = ip.unwrapGigQual(callee_ty.toIntern());
+            break :blk switch (ip.indexToKey(base)) {
+                .func_type => |f| Type.fromInterned(f.return_type),
+                .ptr_type => |p| Type.fromInterned(ip.indexToKey(ip.unwrapGigQual(p.child)).func_type.return_type),
+                else => unreachable,
+            };
+        },
+
+        .@"try", .try_cold => blk: {
+            const eu_ty = air.typeOf(data.pl_op.operand, ip);
+            const eu = ip.indexToKey(ip.unwrapGigQual(eu_ty.toIntern())).error_union_type;
+            break :blk Type.fromInterned(eu.payload_type);
+        },
+
+        .runtime_nav_ptr => data.ty_nav.ty,
+
+        .br,
+        .switch_dispatch,
+        .repeat,
+        .cond_br,
+        .switch_br,
+        .loop_switch_br,
+        .loop,
+        .ret,
+        .ret_safe,
+        .ret_load,
+        .unreach,
+        .trap,
+        => Type.noreturn,
+
+        .breakpoint,
+        .dbg_stmt,
+        .dbg_empty_stmt,
+        .dbg_var_ptr,
+        .dbg_var_val,
+        .dbg_arg_inline,
+        .store,
+        .store_safe,
+        .store_to_inferred_ptr,
+        .set_union_tag,
+        .memset,
+        .memset_safe,
+        .memcpy,
+        .memmove,
+        .atomic_store_unordered,
+        .atomic_store_monotonic,
+        .atomic_store_release,
+        .atomic_store_seq_cst,
+        .prefetch,
+        .set_err_return_trace,
+        .c_va_end,
+        .legalize_vec_store_elem,
+        .gig_region_end,
+        .gig_drop,
+        .gig_scope_begin,
+        .gig_scope_end,
+        .gig_var_init,
+        => Type.void,
+
+        .inferred_alloc,
+        .inferred_alloc_comptime,
+        .err_return_trace,
+        .wasm_memory_size,
+        .wasm_memory_grow,
+        => Type.usize,
+    };
+}
+
+test "Air instruction Ref/Index encoding, main body, and typeOf" {
+    const gpa = std.testing.allocator;
+    const ip = try InternPool.init(gpa);
+
+    const inst0: Inst.Index = @fromBackingInt(0);
+    const inst1: Inst.Index = @fromBackingInt(1);
+    const inst2: Inst.Index = @fromBackingInt(2);
+
+    try std.testing.expectEqual(@as(?Inst.Index, inst0), inst0.toRef().toIndex());
+    try std.testing.expectEqual(@as(?InternPool.Index, .u32_type), Inst.Ref.u32_type.toInterned());
+
+    var tags = try gpa.alloc(Inst.Tag, 3, .arg);
+    tags = tags.set(0, .arg);
+    tags = tags.set(1, .add);
+    tags = tags.set(2, .ret);
+
+    var datas = try gpa.alloc(Inst.Data, 3, .{ .no_op = {} });
+    datas = datas.set(0, .{ .arg = .{ .ty = Type.u32, .gir_param_index = 0 } });
+    datas = datas.set(1, .{ .bin_op = .{ .lhs = inst0.toRef(), .rhs = inst0.toRef() } });
+    datas = datas.set(2, .{ .un_op = inst1.toRef() });
+
+    // extra: [0] = 1 (main_block at index 1), [1] = 3 (body_len), [2..5] = [0, 1, 2]
+    var ex = try gpa.alloc(u32, 5, 0);
+    ex = ex.set(0, 1);
+    ex = ex.set(1, 3);
+    ex = ex.set(2, 0);
+    ex = ex.set(3, 1);
+    ex = ex.set(4, 2);
+
+    const air = Air{
+        .alloc = gpa,
+        .inst_tags = move tags,
+        .inst_datas = move datas,
+        .extra = move ex,
+    };
+
+    try std.testing.expectEqual(@as(usize, 3), air.getMainBody().len);
+    try std.testing.expect(air.typeOfIndex(inst1, &ip).eql(Type.u32));
+    try std.testing.expect(air.typeOfIndex(inst2, &ip).eql(Type.noreturn));
+}

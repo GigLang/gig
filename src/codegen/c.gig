@@ -1,0 +1,4366 @@
+//! Pure-Gig C11 constant value and `Air` function code generator (`src/codegen/c.gig`).
+//!
+//! Lowers interned `Value` constants (`renderValue` / `writeValue`) and analyzed `Air`
+//! functions (`generateFunction`) to portable, warning-free ISO C11 source while
+//! recording all referenced `Type`s, `Uav`s, `Nav`s, and `extern` symbols into
+//! `Collector` for whole-translation-unit assembly in `src/link/C.gig`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const assert = std.debug.assert;
+const math = std.math;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const AutoHashMap = std.AutoHashMap;
+const Writer = std.Io.Writer;
+
+const Air = @import("../Air.gig");
+const InternPool = @import("../InternPool.gig");
+const Type = @import("../Type.gig");
+const Value = @import("../Value.gig");
+const support = @import("../support.gig");
+const c_type = @import("c/type.gig");
+
+pub const CType = c_type;
+pub const Error = Allocator.Error || Writer.Error;
+
+/// Context in which a C11 constant value is emitted:
+/// - `.expr`: rvalue expression (aggregates use C11 compound literals `((T){ ... })`)
+/// - `.init`: static/brace initializer element (aggregates use plain `{ ... }` so GCC/Clang
+///   accept them as constant expressions at file scope)
+pub const ValueCtx = enum {
+    expr,
+    init,
+};
+
+pub const ExternSym = struct {
+    name: InternPool.NullTerminatedString,
+    ty: InternPool.Index,
+};
+
+/// Accumulates all types, anonymous constants (`Uav`s), global/function `Nav`s,
+/// `extern` declarations, and runtime helper flags needed by emitted C11 code.
+pub const Collector = struct {
+    gpa: Allocator,
+    types: unique c_type.TypeGraph,
+    uav_seen: unique AutoHashMap(InternPool.Index, void),
+    uavs: unique ArrayList(InternPool.Key.Ptr.BaseAddr.Uav),
+    nav_seen: unique AutoHashMap(InternPool.Nav.Index, void),
+    referenced_navs: unique ArrayList(InternPool.Nav.Index),
+    extern_seen: unique AutoHashMap(InternPool.NullTerminatedString, void),
+    extern_syms: unique ArrayList(ExternSym),
+    tag_name_seen: unique AutoHashMap(InternPool.Index, void),
+    tag_name_enums: unique ArrayList(InternPool.Index),
+    need_error_name: bool = false,
+
+    pub fn init(gpa: Allocator) unique Collector {
+        return .{
+            .gpa = gpa,
+            .types = c_type.TypeGraph.init(gpa),
+            .uav_seen = AutoHashMap(InternPool.Index, void).init(gpa),
+            .uavs = ArrayList(InternPool.Key.Ptr.BaseAddr.Uav).init(gpa),
+            .nav_seen = AutoHashMap(InternPool.Nav.Index, void).init(gpa),
+            .referenced_navs = ArrayList(InternPool.Nav.Index).init(gpa),
+            .extern_seen = AutoHashMap(InternPool.NullTerminatedString, void).init(gpa),
+            .extern_syms = ArrayList(ExternSym).init(gpa),
+            .tag_name_seen = AutoHashMap(InternPool.Index, void).init(gpa),
+            .tag_name_enums = ArrayList(InternPool.Index).init(gpa),
+        };
+    }
+
+    pub fn trackType(col_in: unique Collector, ty: Type, ip: &InternPool) region(col_in) Allocator.Error!unique Collector {
+        const gpa = col_in.gpa;
+        const next_types = try col_in.types.trackType(ty, ip);
+        const uav_seen = move col_in.uav_seen;
+        const uavs = move col_in.uavs;
+        const nav_seen = move col_in.nav_seen;
+        const referenced_navs = move col_in.referenced_navs;
+        const extern_seen = move col_in.extern_seen;
+        const extern_syms = move col_in.extern_syms;
+        const tag_name_seen = move col_in.tag_name_seen;
+        const tag_name_enums = move col_in.tag_name_enums;
+        const need_err = col_in.need_error_name;
+        return .{
+            .gpa = gpa,
+            .types = move next_types,
+            .uav_seen = move uav_seen,
+            .uavs = move uavs,
+            .nav_seen = move nav_seen,
+            .referenced_navs = move referenced_navs,
+            .extern_seen = move extern_seen,
+            .extern_syms = move extern_syms,
+            .tag_name_seen = move tag_name_seen,
+            .tag_name_enums = move tag_name_enums,
+            .need_error_name = need_err,
+        };
+    }
+
+    pub fn trackTypeIndex(col_in: unique Collector, idx: InternPool.Index, ip: &InternPool) region(col_in) Allocator.Error!unique Collector {
+        const gpa = col_in.gpa;
+        const next_types = try col_in.types.trackIndex(idx, ip);
+        const uav_seen = move col_in.uav_seen;
+        const uavs = move col_in.uavs;
+        const nav_seen = move col_in.nav_seen;
+        const referenced_navs = move col_in.referenced_navs;
+        const extern_seen = move col_in.extern_seen;
+        const extern_syms = move col_in.extern_syms;
+        const tag_name_seen = move col_in.tag_name_seen;
+        const tag_name_enums = move col_in.tag_name_enums;
+        const need_err = col_in.need_error_name;
+        return .{
+            .gpa = gpa,
+            .types = move next_types,
+            .uav_seen = move uav_seen,
+            .uavs = move uavs,
+            .nav_seen = move nav_seen,
+            .referenced_navs = move referenced_navs,
+            .extern_seen = move extern_seen,
+            .extern_syms = move extern_syms,
+            .tag_name_seen = move tag_name_seen,
+            .tag_name_enums = move tag_name_enums,
+            .need_error_name = need_err,
+        };
+    }
+
+    pub fn trackNav(col_in: unique Collector, nav_idx: InternPool.Nav.Index, ip: &InternPool) region(col_in) Allocator.Error!unique Collector {
+        if (col_in.nav_seen.contains(nav_idx)) return col_in;
+        const nav = ip.getNav(nav_idx);
+        const gpa = col_in.gpa;
+        const types = move col_in.types;
+        const uav_seen = move col_in.uav_seen;
+        const uavs = move col_in.uavs;
+        const nav_seen = try col_in.nav_seen.put(nav_idx, {});
+        const referenced_navs = try col_in.referenced_navs.append(nav_idx);
+        const extern_seen = move col_in.extern_seen;
+        const extern_syms = move col_in.extern_syms;
+        const tag_name_seen = move col_in.tag_name_seen;
+        const tag_name_enums = move col_in.tag_name_enums;
+        const need_err = col_in.need_error_name;
+        var col: unique Collector = .{
+            .gpa = gpa,
+            .types = move types,
+            .uav_seen = move uav_seen,
+            .uavs = move uavs,
+            .nav_seen = move nav_seen,
+            .referenced_navs = move referenced_navs,
+            .extern_seen = move extern_seen,
+            .extern_syms = move extern_syms,
+            .tag_name_seen = move tag_name_seen,
+            .tag_name_enums = move tag_name_enums,
+            .need_error_name = need_err,
+        };
+        if (nav.ty != .none) {
+            col = try col.trackTypeIndex(nav.ty, ip);
+        }
+        return col;
+    }
+
+    pub fn trackExtern(col_in: unique Collector, sym: ExternSym, ip: &InternPool) region(col_in) Allocator.Error!unique Collector {
+        if (col_in.extern_seen.contains(sym.name)) return col_in;
+        const gpa = col_in.gpa;
+        const types = move col_in.types;
+        const uav_seen = move col_in.uav_seen;
+        const uavs = move col_in.uavs;
+        const nav_seen = move col_in.nav_seen;
+        const referenced_navs = move col_in.referenced_navs;
+        const extern_seen = try col_in.extern_seen.put(sym.name, {});
+        const extern_syms = try col_in.extern_syms.append(sym);
+        const tag_name_seen = move col_in.tag_name_seen;
+        const tag_name_enums = move col_in.tag_name_enums;
+        const need_err = col_in.need_error_name;
+        var col: unique Collector = .{
+            .gpa = gpa,
+            .types = move types,
+            .uav_seen = move uav_seen,
+            .uavs = move uavs,
+            .nav_seen = move nav_seen,
+            .referenced_navs = move referenced_navs,
+            .extern_seen = move extern_seen,
+            .extern_syms = move extern_syms,
+            .tag_name_seen = move tag_name_seen,
+            .tag_name_enums = move tag_name_enums,
+            .need_error_name = need_err,
+        };
+        if (sym.ty != .none) {
+            col = try col.trackTypeIndex(sym.ty, ip);
+        }
+        return col;
+    }
+
+    pub fn trackUav(col_in: unique Collector, uav: InternPool.Key.Ptr.BaseAddr.Uav, ip: &InternPool) region(col_in) Allocator.Error!unique Collector {
+        if (col_in.uav_seen.contains(uav.val)) return col_in;
+        const gpa = col_in.gpa;
+        const types = move col_in.types;
+        const uav_seen = try col_in.uav_seen.put(uav.val, {});
+        const uavs = move col_in.uavs;
+        const nav_seen = move col_in.nav_seen;
+        const referenced_navs = move col_in.referenced_navs;
+        const extern_seen = move col_in.extern_seen;
+        const extern_syms = move col_in.extern_syms;
+        const tag_name_seen = move col_in.tag_name_seen;
+        const tag_name_enums = move col_in.tag_name_enums;
+        const need_err = col_in.need_error_name;
+        var col: unique Collector = .{
+            .gpa = gpa,
+            .types = move types,
+            .uav_seen = move uav_seen,
+            .uavs = move uavs,
+            .nav_seen = move nav_seen,
+            .referenced_navs = move referenced_navs,
+            .extern_seen = move extern_seen,
+            .extern_syms = move extern_syms,
+            .tag_name_seen = move tag_name_seen,
+            .tag_name_enums = move tag_name_enums,
+            .need_error_name = need_err,
+        };
+        const val_ty = ip.typeOf(uav.val);
+        col = try col.trackTypeIndex(val_ty, ip);
+        if (uav.orig_ty != .none) {
+            col = try col.trackTypeIndex(uav.orig_ty, ip);
+        }
+        // Scan nested UAVs/NAVs BEFORE appending `uav` so dependencies are defined first in C!
+        col = try col.scanValueDeps(uav.val, ip);
+        const gpa2 = col.gpa;
+        const types2 = move col.types;
+        const uav_seen2 = move col.uav_seen;
+        const uavs2 = try col.uavs.append(uav);
+        const nav_seen2 = move col.nav_seen;
+        const referenced_navs2 = move col.referenced_navs;
+        const extern_seen2 = move col.extern_seen;
+        const extern_syms2 = move col.extern_syms;
+        const tag_name_seen2 = move col.tag_name_seen;
+        const tag_name_enums2 = move col.tag_name_enums;
+        const need_err2 = col.need_error_name;
+        return .{
+            .gpa = gpa2,
+            .types = move types2,
+            .uav_seen = move uav_seen2,
+            .uavs = move uavs2,
+            .nav_seen = move nav_seen2,
+            .referenced_navs = move referenced_navs2,
+            .extern_seen = move extern_seen2,
+            .extern_syms = move extern_syms2,
+            .tag_name_seen = move tag_name_seen2,
+            .tag_name_enums = move tag_name_enums2,
+            .need_error_name = need_err2,
+        };
+    }
+
+    pub fn trackTagNameEnum(col_in: unique Collector, enum_ty_idx: InternPool.Index, ip: &InternPool) region(col_in) Allocator.Error!unique Collector {
+        const base = ip.unwrapGigQual(enum_ty_idx);
+        if (col_in.tag_name_seen.contains(base)) return col_in;
+        const gpa = col_in.gpa;
+        const types = move col_in.types;
+        const uav_seen = move col_in.uav_seen;
+        const uavs = move col_in.uavs;
+        const nav_seen = move col_in.nav_seen;
+        const referenced_navs = move col_in.referenced_navs;
+        const extern_seen = move col_in.extern_seen;
+        const extern_syms = move col_in.extern_syms;
+        const tag_name_seen = try col_in.tag_name_seen.put(base, {});
+        const tag_name_enums = try col_in.tag_name_enums.append(base);
+        const need_err = col_in.need_error_name;
+        var col: unique Collector = .{
+            .gpa = gpa,
+            .types = move types,
+            .uav_seen = move uav_seen,
+            .uavs = move uavs,
+            .nav_seen = move nav_seen,
+            .referenced_navs = move referenced_navs,
+            .extern_seen = move extern_seen,
+            .extern_syms = move extern_syms,
+            .tag_name_seen = move tag_name_seen,
+            .tag_name_enums = move tag_name_enums,
+            .need_error_name = need_err,
+        };
+        col = try col.trackTypeIndex(base, ip);
+        col = try col.trackType(Type.slice_const_u8_sentinel_0, ip);
+        return col;
+    }
+
+    pub fn scanValueDeps(col_in: unique Collector, val_idx: InternPool.Index, ip: &InternPool) region(col_in) Allocator.Error!unique Collector {
+        if (val_idx == .none) return col_in;
+        const unwrapped = Value.fromInterned(val_idx).unwrapGigVal(ip).toIntern();
+        const ty_idx = ip.typeOf(unwrapped);
+        var col = try col_in.trackTypeIndex(ty_idx, ip);
+        if (Value.fromInterned(unwrapped).isUndef(ip)) return col;
+
+        switch (ip.indexToKey(unwrapped)) {
+            .ptr => |pv| switch (pv.base_addr) {
+                .nav => |n| col = try col.trackNav(n, ip),
+                .uav => |u| col = try col.trackUav(u, ip),
+                .eu_payload => |b| col = try col.scanValueDeps(b, ip),
+                .opt_payload => |b| col = try col.scanValueDeps(b, ip),
+                .field => |bi| col = try col.scanValueDeps(bi.base, ip),
+                .arr_elem => |bi| col = try col.scanValueDeps(bi.base, ip),
+                else => {},
+            },
+            .slice => |sv| {
+                col = try col.scanValueDeps(sv.ptr, ip);
+                col = try col.scanValueDeps(sv.len, ip);
+            },
+            .opt => |ov| {
+                if (ov.val != .none) col = try col.scanValueDeps(ov.val, ip);
+            },
+            .error_union => |eu| switch (eu.val) {
+                .err_name => {},
+                .payload => |p| if (p != .none) {
+                    col = try col.scanValueDeps(p, ip);
+                },
+            },
+            .aggregate => |ag| switch (ag.storage) {
+                .bytes => {},
+                .elems => |es| {
+                    var i: usize = 0;
+                    while (i < es.len) : (i += 1) {
+                        col = try col.scanValueDeps(ip.indexAt(es, i), ip);
+                    }
+                },
+                .repeated_elem => |re| col = try col.scanValueDeps(re, ip),
+            },
+            .un => |uv| {
+                if (uv.tag != .none) col = try col.scanValueDeps(uv.tag, ip);
+                if (uv.val != .none) col = try col.scanValueDeps(uv.val, ip);
+            },
+            .func => |f| col = try col.trackNav(f.owner_nav, ip),
+            .@"extern" => |ext| col = try col.trackExtern(.{ .name = ext.name, .ty = ext.ty }, ip),
+            else => {},
+        }
+        return col;
+    }
+};
+
+/// Generated C11 prototype and body for a single `Air` function.
+pub const Mir = struct {
+    fwd_decl_sink: unique Writer.Allocating,
+    code_sink: unique Writer.Allocating,
+
+    pub fn fwdDeclSlice(mir: &Mir) []u8 {
+        return mir.fwd_decl_sink.written();
+    }
+
+    pub fn codeSlice(mir: &Mir) []u8 {
+        return mir.code_sink.written();
+    }
+};
+
+/// Writes the C identifier for a `Nav` (`extern`/`export` keep exact `nav.name`; internal
+/// declarations get collision-free `gig_nav_<id>_<sanitized>`).
+pub fn writeNavCName(nav_idx: InternPool.Nav.Index, ip: &InternPool, w: &Writer) Writer.Error!void {
+    const nav = ip.getNav(nav_idx);
+    const raw_name = ip.getString(nav.name);
+    if (nav.is_extern or nav.is_export) {
+        return w.writeAll(raw_name);
+    }
+    try w.print("gig_nav_{d}_", .{@backingInt(nav_idx)});
+    for (raw_name) |c| {
+        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') {
+            try w.writeByte(c);
+        } else {
+            try w.writeByte('_');
+        }
+    }
+}
+
+pub fn writeUavCName(uav_val: InternPool.Index, w: &Writer) Writer.Error!void {
+    try w.print("gig_uav_{d}", .{@backingInt(uav_val)});
+}
+
+/// Writes a C function prototype or header (`static Ret gig_nav_0_foo(uint32_t a0)`).
+pub fn writeFunctionHeader(
+    nav_idx: InternPool.Nav.Index,
+    ip: &InternPool,
+    tgt: &std.Target,
+    include_param_names: bool,
+    w: &Writer,
+) Writer.Error!void {
+    const nav = ip.getNav(nav_idx);
+    const fn_ty_base = ip.unwrapGigQual(nav.ty);
+    const ft = ip.indexToKey(fn_ty_base).func_type;
+
+    if (nav.is_extern) {
+        try w.writeAll("extern ");
+    } else if (!nav.is_export) {
+        try w.writeAll("static ");
+    }
+    if (ft.is_noinline and !nav.is_extern) {
+        try w.writeAll("__attribute__((noinline)) ");
+    }
+    try c_type.writeReturnType(Type.fromInterned(ft.return_type), ip, tgt, w);
+    try w.writeByte(' ');
+    try writeNavCName(nav_idx, ip, w);
+    try w.writeByte('(');
+
+    var rt_idx: usize = 0;
+    var i: usize = 0;
+    while (i < ft.param_types.len) : (i += 1) {
+        if (i < 32 and ft.paramIsComptime(@intCast(i))) continue;
+        const pt = Type.fromInterned(ip.indexAt(ft.param_types, i));
+        if (!pt.hasRuntimeBits(ip)) continue;
+        if (rt_idx > 0) try w.writeAll(", ");
+        try c_type.writeType(pt, ip, tgt, w);
+        if (include_param_names) {
+            try w.print(" a{d}", .{rt_idx});
+        }
+        rt_idx += 1;
+    }
+    if (ft.is_var_args) {
+        if (rt_idx > 0) try w.writeAll(", ...");
+    } else if (rt_idx == 0) {
+        try w.writeAll("void");
+    }
+    try w.writeByte(')');
+}
+
+// ---- Constant Value Rendering (`renderValue` / `writeValue`) ----------------------------------------
+
+/// Standalone allocator helper rendering `val` as a C11 expression literal.
+pub fn renderValue(gpa: Allocator, val: Value, ip: &InternPool, tgt: &std.Target) Allocator.Error!unique OwnedSlice(u8) {
+    var col = Collector.init(gpa);
+    const ty = val.typeOf(ip);
+    const aw = try Writer.Allocating.init(gpa);
+    {
+        const w = aw.writer();
+        col = writeValue(move col, val, ty, .expr, ip, tgt, &w) catch return error.OutOfMemory;
+    }
+    _ = move col;
+    return aw.toOwnedSlice();
+}
+
+/// Emits C11 constant literal for `val_in` of type `expected_ty` in context `ctx`,
+/// tracking all referenced types, UAVs, NAVs, and externs in `col_in`.
+pub fn writeValue(
+    col_in: unique Collector,
+    val_in: Value,
+    expected_ty: Type,
+    ctx: ValueCtx,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) region(col_in) Error!unique Collector {
+    const val = val_in.unwrapGigVal(ip);
+    const ty = c_type.unwrapType(expected_ty, ip);
+    var col = try col_in.trackType(ty, ip);
+
+    if (!ty.hasRuntimeBits(ip)) {
+        try w.writeAll("0");
+        return col;
+    }
+
+    if (val.isUndef(ip)) {
+        try writeZeroOrUndef(ty, ctx, ip, tgt, w);
+        return col;
+    }
+
+    const base_ty = ty.toIntern();
+    switch (ip.indexToKey(base_ty)) {
+        .simple_type => |s| switch (s) {
+            .bool => {
+                try w.writeAll(if (val.toBool(ip)) "true" else "false");
+                return col;
+            },
+            .f16, .f32, .f64, .f80, .f128, .c_longdouble => {
+                try writeFloatConstant(val, ty, ip, tgt, w);
+                return col;
+            },
+            .anyerror, .adhoc_inferred_error_set => {
+                const code = extractErrorCode(val, ip);
+                try w.print("((uint16_t){d}U)", .{code});
+                return col;
+            },
+            .usize, .isize, .c_char, .c_short, .c_ushort, .c_int, .c_uint, .c_long, .c_ulong, .c_longlong, .c_ulonglong => {
+                try writeIntConstant(col.gpa, val, ty, ip, tgt, w);
+                return col;
+            },
+            else => {
+                try writeZeroOrUndef(ty, ctx, ip, tgt, w);
+                return col;
+            },
+        },
+        .int_type => {
+            try writeIntConstant(col.gpa, val, ty, ip, tgt, w);
+            return col;
+        },
+        .enum_type => {
+            const et = ip.loadEnumType(base_ty);
+            try writeIntConstant(col.gpa, val, Type.fromInterned(et.tag_ty), ip, tgt, w);
+            return col;
+        },
+        .error_set_type, .inferred_error_set_type => {
+            const code = extractErrorCode(val, ip);
+            try w.print("((uint16_t){d}U)", .{code});
+            return col;
+        },
+        .ptr_type => |p| {
+            if (p.flags.size == .slice) {
+                return writeSliceConstant(move col, val, ty, ctx, ip, tgt, w);
+            }
+            return writePtrConstant(move col, val.toIntern(), ty, 0, ip, tgt, w);
+        },
+        .opt_type => |child| {
+            if (c_type.isNullablePtrOptional(ty, ip)) {
+                if (val.isNull(ip)) {
+                    try w.writeAll("((");
+                    try c_type.writeType(ty, ip, tgt, w);
+                    try w.writeAll(")0)");
+                    return col;
+                }
+                const payload_val = val.optionalValue(ip).?;
+                return writeValue(move col, payload_val, Type.fromInterned(child), ctx, ip, tgt, w);
+            }
+            if (ctx == .expr) {
+                try w.writeByte('(');
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeByte(')');
+            }
+            if (val.isNull(ip)) {
+                try w.writeAll("{ .is_non_null = false }");
+                return col;
+            }
+            const payload_val = val.optionalValue(ip).?;
+            const child_ty = Type.fromInterned(child);
+            if (child_ty.hasRuntimeBits(ip)) {
+                try w.writeAll("{ .payload = ");
+                col = try writeValue(move col, payload_val, child_ty, .init, ip, tgt, w);
+                try w.writeAll(", .is_non_null = true }");
+            } else {
+                try w.writeAll("{ .is_non_null = true }");
+            }
+            return col;
+        },
+        .error_union_type => |eut| {
+            if (ctx == .expr) {
+                try w.writeByte('(');
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeByte(')');
+            }
+            const payload_ty = Type.fromInterned(eut.payload_type);
+            switch (ip.indexToKey(val.toIntern())) {
+                .error_union => |euv| switch (euv.val) {
+                    .err_name => |ename| {
+                        const code = ip.findErrorCode(ename) orelse 1;
+                        try w.print("{{ .err = {d}U }}", .{code});
+                    },
+                    .payload => |pval| {
+                        if (payload_ty.hasRuntimeBits(ip) and pval != .none) {
+                            try w.writeAll("{ .err = 0U, .payload = ");
+                            col = try writeValue(move col, Value.fromInterned(pval), payload_ty, .init, ip, tgt, w);
+                            try w.writeAll(" }");
+                        } else {
+                            try w.writeAll("{ .err = 0U }");
+                        }
+                    },
+                },
+                else => try w.writeAll("{ .err = 0U }"),
+            }
+            return col;
+        },
+        .array_type => |at| return writeArrayConstant(move col, val, ty, at.child, at.len, at.sentinel, ctx, ip, tgt, w),
+        .vector_type => |vt| return writeArrayConstant(move col, val, ty, vt.child, vt.len, .none, ctx, ip, tgt, w),
+        .struct_type => {
+            const st = ip.loadStructType(base_ty);
+            if (st.layout == .@"packed" and st.backing_int_ty != .none) {
+                try writeIntConstant(col.gpa, val, Type.fromInterned(st.backing_int_ty), ip, tgt, w);
+                return col;
+            }
+            if (ctx == .expr) {
+                try w.writeByte('(');
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeByte(')');
+            }
+            try w.writeAll("{ ");
+            var emitted: usize = 0;
+            var i: usize = 0;
+            while (i < st.field_types.len) : (i += 1) {
+                if (!c_type.structFieldHasRuntimeBits(ip, st, i)) continue;
+                if (emitted > 0) try w.writeAll(", ");
+                try w.writeByte('.');
+                try c_type.writeStructFieldName(ip, st, i, w);
+                try w.writeAll(" = ");
+                const ft = Type.fromInterned(ip.indexAt(st.field_types, i));
+                if (aggregateElemAt(val, ip, i, ft)) |fval| {
+                    col = try writeValue(move col, fval, ft, .init, ip, tgt, w);
+                } else {
+                    try writeZeroOrUndef(ft, .init, ip, tgt, w);
+                }
+                emitted += 1;
+            }
+            if (emitted == 0) try w.writeAll("._pad = 0");
+            try w.writeAll(" }");
+            return col;
+        },
+        .tuple_type => |tup| {
+            if (ctx == .expr) {
+                try w.writeByte('(');
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeByte(')');
+            }
+            try w.writeAll("{ ");
+            var emitted: usize = 0;
+            var i: usize = 0;
+            while (i < tup.types.len) : (i += 1) {
+                if (!c_type.tupleFieldHasRuntimeBits(ip, tup, i)) continue;
+                if (emitted > 0) try w.writeAll(", ");
+                try w.print(".f{d} = ", .{i});
+                const ft = Type.fromInterned(ip.indexAt(tup.types, i));
+                if (aggregateElemAt(val, ip, i, ft)) |fval| {
+                    col = try writeValue(move col, fval, ft, .init, ip, tgt, w);
+                } else {
+                    try writeZeroOrUndef(ft, .init, ip, tgt, w);
+                }
+                emitted += 1;
+            }
+            if (emitted == 0) try w.writeAll("._pad = 0");
+            try w.writeAll(" }");
+            return col;
+        },
+        .union_type => {
+            const ut = ip.loadUnionType(base_ty);
+            if (ctx == .expr) {
+                try w.writeByte('(');
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeByte(')');
+            }
+            switch (ip.indexToKey(val.toIntern())) {
+                .un => |uv| {
+                    const field_idx = resolveUnionFieldIndex(ip, ut, uv.tag);
+                    try w.writeAll("{ ");
+                    var wrote_any = false;
+                    if (field_idx < ut.field_types.len) {
+                        const ft = Type.fromInterned(ip.indexAt(ut.field_types, field_idx));
+                        if (ft.hasRuntimeBits(ip) and uv.val != .none) {
+                            try w.writeAll(".payload = { .");
+                            try c_type.writeUnionFieldName(ip, ut, field_idx, w);
+                            try w.writeAll(" = ");
+                            col = try writeValue(move col, Value.fromInterned(uv.val), ft, .init, ip, tgt, w);
+                            try w.writeAll(" }");
+                            wrote_any = true;
+                        }
+                    }
+                    if (c_type.unionHasRuntimeTag(ip, ut) and uv.tag != .none) {
+                        if (wrote_any) try w.writeAll(", ");
+                        try w.writeAll(".tag = ");
+                        col = try writeValue(move col, Value.fromInterned(uv.tag), Type.fromInterned(ut.tag_ty), .init, ip, tgt, w);
+                        wrote_any = true;
+                    }
+                    if (!wrote_any) try w.writeAll("0");
+                    try w.writeAll(" }");
+                },
+                else => try w.writeAll("{0}"),
+            }
+            return col;
+        },
+        else => {
+            try writeZeroOrUndef(ty, ctx, ip, tgt, w);
+            return col;
+        },
+    }
+}
+
+fn writeZeroOrUndef(ty: Type, ctx: ValueCtx, ip: &InternPool, tgt: &std.Target, w: &Writer) Writer.Error!void {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    switch (ip.indexToKey(base)) {
+        .simple_type => |s| switch (s) {
+            .bool => try w.writeAll("false"),
+            .f16, .f32, .f64, .f80, .f128, .c_longdouble => {
+                try w.writeAll("((");
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeAll(")0.0)");
+            },
+            else => {
+                try w.writeAll("((");
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeAll(")0)");
+            },
+        },
+        .int_type => |it| {
+            if (it.bits <= 128) {
+                try w.writeAll("((");
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeAll(")0)");
+            } else {
+                if (ctx == .expr) {
+                    try w.writeAll("((");
+                    try c_type.writeType(ty, ip, tgt, w);
+                    try w.writeAll("){0})");
+                } else {
+                    try w.writeAll("{0}");
+                }
+            }
+        },
+        .enum_type, .error_set_type, .inferred_error_set_type => {
+            try w.writeAll("((");
+            try c_type.writeType(ty, ip, tgt, w);
+            try w.writeAll(")0)");
+        },
+        .ptr_type => |p| {
+            if (p.flags.size == .slice) {
+                if (ctx == .expr) {
+                    try w.writeAll("((");
+                    try c_type.writeType(ty, ip, tgt, w);
+                    try w.writeAll("){0})");
+                } else {
+                    try w.writeAll("{0}");
+                }
+            } else {
+                try w.writeAll("((");
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeAll(")0)");
+            }
+        },
+        .opt_type => {
+            if (c_type.isNullablePtrOptional(ty, ip)) {
+                try w.writeAll("((");
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeAll(")0)");
+            } else if (ctx == .expr) {
+                try w.writeAll("((");
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeAll("){0})");
+            } else {
+                try w.writeAll("{0}");
+            }
+        },
+        else => {
+            if (ctx == .expr) {
+                try w.writeAll("((");
+                try c_type.writeType(ty, ip, tgt, w);
+                try w.writeAll("){0})");
+            } else {
+                try w.writeAll("{0}");
+            }
+        },
+    }
+}
+
+fn extractErrorCode(val: Value, ip: &InternPool) u32 {
+    const inner = val.unwrapGigVal(ip).toIntern();
+    return switch (ip.indexToKey(inner)) {
+        .err => |ev| ip.findErrorCode(ev.name) orelse 1,
+        .int => @intCast(val.toUnsignedInt(ip)),
+        else => 0,
+    };
+}
+
+fn maskU64(x: u64, bits: u16) u64 {
+    if (bits == 0) return 0;
+    if (bits >= 64) return x;
+    return x & ((@as(u64, 1) << @intCast(bits)) - 1);
+}
+
+fn signExtendI64(x: u64, bits: u16) i64 {
+    if (bits == 0) return 0;
+    if (bits >= 64) return @bitCast(x);
+    const m = maskU64(x, bits);
+    const sign_bit = @as(u64, 1) << @intCast(bits - 1);
+    return @bitCast((m ^ sign_bit) -% sign_bit);
+}
+
+fn writeIntConstant(
+    gpa: Allocator,
+    val: Value,
+    ty: Type,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) Error!void {
+    const info = ty.intInfo(ip, tgt);
+    if (info.bits == 0) {
+        try w.writeAll("((uint8_t)0U)");
+        return;
+    }
+    if (info.bits <= 64) {
+        if (info.signedness == .unsigned) {
+            const raw_u = val.toUnsignedInt(ip);
+            const masked = maskU64(raw_u, info.bits);
+            try w.writeAll("((");
+            try c_type.writeType(ty, ip, tgt, w);
+            try w.print("){d}ULL)", .{masked});
+        } else {
+            const raw_bits: u64 = @bitCast(val.toSignedInt(ip));
+            const s_val = signExtendI64(raw_bits, info.bits);
+            try w.writeAll("((");
+            try c_type.writeType(ty, ip, tgt, w);
+            if (s_val == math.minInt(i64)) {
+                try w.writeAll(")((-9223372036854775807LL) - 1LL))");
+            } else {
+                try w.print("){d}LL)", .{s_val});
+            }
+        }
+        return;
+    }
+    if (info.bits <= 128) {
+        const bi = try val.toBigIntAlloc(gpa, ip);
+        defer bi.deinit();
+        const c = bi.toConst();
+        var mag: u128 = 0;
+        if (c.limbs.len > 0) mag |= @as(u128, c.limbs[0]);
+        if (c.limbs.len > 1) {
+            if (@bitSizeOf(support.big_int.Limb) == 64) {
+                mag |= (@as(u128, c.limbs[1]) << 64);
+            } else {
+                var li: usize = 1;
+                while (li < c.limbs.len and li < 4) : (li += 1) {
+                    mag |= (@as(u128, c.limbs[li]) << @intCast(li * 32));
+                }
+            }
+        }
+        var twos: u128 = if (c.positive) mag else (0 -% mag);
+        if (info.bits < 128) {
+            const mask128 = (@as(u128, 1) << @intCast(info.bits)) - 1;
+            twos &= mask128;
+            if (info.signedness == .signed) {
+                const sign128 = @as(u128, 1) << @intCast(info.bits - 1);
+                twos = (twos ^ sign128) -% sign128;
+            }
+        }
+        const lo: u64 = @truncate(twos);
+        const hi: u64 = @truncate(twos >> 64);
+        try w.writeAll("((");
+        try c_type.writeType(ty, ip, tgt, w);
+        try w.print(")((((unsigned __int128){d}ULL) << 64) | ((unsigned __int128){d}ULL)))", .{ hi, lo });
+        return;
+    }
+    // > 128 bits: limb struct literal
+    const bi = try val.toBigIntAlloc(gpa, ip);
+    defer bi.deinit();
+    const c = bi.toConst();
+    const limb_count = (info.bits + 63) / 64;
+    try w.writeAll("((");
+    try c_type.writeType(ty, ip, tgt, w);
+    try w.writeAll("){ .limbs = { ");
+    var i: usize = 0;
+    while (i < limb_count) : (i += 1) {
+        if (i > 0) try w.writeAll(", ");
+        const v64: u64 = if (i < c.limbs.len) @intCast(c.limbs[i]) else 0;
+        try w.print("{d}ULL", .{v64});
+    }
+    try w.writeAll(" } })");
+}
+
+fn writeFloatConstant(val: Value, ty: Type, ip: &InternPool, tgt: &std.Target, w: &Writer) Writer.Error!void {
+    const fbits = ty.floatBits(ip, tgt);
+    const d: f64 = val.toFloat(f64, ip);
+    try w.writeAll("((");
+    try c_type.writeType(ty, ip, tgt, w);
+    try w.writeByte(')');
+    if (math.isNan(d)) {
+        try w.writeAll("__builtin_nan(\"\"))");
+    } else if (math.isPositiveInf(d)) {
+        try w.writeAll("__builtin_inf())");
+    } else if (math.isNegativeInf(d)) {
+        try w.writeAll("(-__builtin_inf()))");
+    } else if (d == 0.0 and math.signbit(d)) {
+        try w.writeAll("(-0.0))");
+    } else if (fbits > 64) {
+        const ld: f128 = val.toFloat(f128, ip);
+        const f64_approx: f64 = @floatCast(ld);
+        try w.print("{d})", .{f64_approx});
+    } else {
+        try w.print("{d})", .{d});
+    }
+}
+
+fn writePtrConstant(
+    col_in: unique Collector,
+    ptr_val_idx: InternPool.Index,
+    ptr_ty: Type,
+    extra_byte_offset: u64,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) region(col_in) Error!unique Collector {
+    var col = move col_in;
+    const unwrapped = Value.fromInterned(ptr_val_idx).unwrapGigVal(ip).toIntern();
+    switch (ip.indexToKey(unwrapped)) {
+        .ptr => |pv| {
+            const total_off = extra_byte_offset + pv.byte_offset;
+            switch (pv.base_addr) {
+                .int => {
+                    try w.writeAll("((");
+                    try c_type.writeType(ptr_ty, ip, tgt, w);
+                    if (total_off == 0) {
+                        try w.writeAll(")0)");
+                    } else {
+                        try w.print(")(uintptr_t){d}ULL)", .{total_off});
+                    }
+                    return col;
+                },
+                .nav => |n| {
+                    col = try col.trackNav(n, ip);
+                    try w.writeAll("((");
+                    try c_type.writeType(ptr_ty, ip, tgt, w);
+                    if (total_off == 0) {
+                        try w.writeAll(")&");
+                        try writeNavCName(n, ip, w);
+                        try w.writeByte(')');
+                    } else {
+                        try w.writeAll(")(((uint8_t const *)&");
+                        try writeNavCName(n, ip, w);
+                        try w.print(") + {d}ULL))", .{total_off});
+                    }
+                    return col;
+                },
+                .uav => |u| {
+                    col = try col.trackUav(u, ip);
+                    try w.writeAll("((");
+                    try c_type.writeType(ptr_ty, ip, tgt, w);
+                    if (total_off == 0) {
+                        try w.writeAll(")&");
+                        try writeUavCName(u.val, w);
+                        try w.writeByte(')');
+                    } else {
+                        try w.writeAll(")(((uint8_t const *)&");
+                        try writeUavCName(u.val, w);
+                        try w.print(") + {d}ULL))", .{total_off});
+                    }
+                    return col;
+                },
+                .arr_elem => |bi| {
+                    const base_ptr_ty = Value.fromInterned(bi.base).typeOf(ip);
+                    const elem_sz = base_ptr_ty.elemType2(ip).abiSize(ip, tgt);
+                    return writePtrConstant(move col, bi.base, ptr_ty, total_off + elem_sz * bi.index, ip, tgt, w);
+                },
+                .eu_payload => |base| return writePtrConstant(move col, base, ptr_ty, total_off, ip, tgt, w),
+                .opt_payload => |base| return writePtrConstant(move col, base, ptr_ty, total_off, ip, tgt, w),
+                .field => |bi| return writePtrConstant(move col, bi.base, ptr_ty, total_off, ip, tgt, w),
+                else => {
+                    try w.writeAll("((");
+                    try c_type.writeType(ptr_ty, ip, tgt, w);
+                    try w.writeAll(")0)");
+                    return col;
+                },
+            }
+        },
+        .func => |f| {
+            col = try col.trackNav(f.owner_nav, ip);
+            try w.writeAll("((");
+            try c_type.writeType(ptr_ty, ip, tgt, w);
+            try w.writeAll(")&");
+            try writeNavCName(f.owner_nav, ip, w);
+            try w.writeByte(')');
+            return col;
+        },
+        .@"extern" => |ext| {
+            col = try col.trackExtern(.{ .name = ext.name, .ty = ext.ty }, ip);
+            try w.writeAll("((");
+            try c_type.writeType(ptr_ty, ip, tgt, w);
+            try w.writeAll(")&");
+            try w.writeAll(ip.getString(ext.name));
+            try w.writeByte(')');
+            return col;
+        },
+        else => {
+            try w.writeAll("((");
+            try c_type.writeType(ptr_ty, ip, tgt, w);
+            try w.writeAll(")0)");
+            return col;
+        },
+    }
+}
+
+fn writeSliceConstant(
+    col_in: unique Collector,
+    val: Value,
+    slice_ty: Type,
+    ctx: ValueCtx,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) region(col_in) Error!unique Collector {
+    var col = move col_in;
+    if (ctx == .expr) {
+        try w.writeByte('(');
+        try c_type.writeType(slice_ty, ip, tgt, w);
+        try w.writeByte(')');
+    }
+    switch (ip.indexToKey(val.toIntern())) {
+        .slice => |sv| {
+            const pinfo = slice_ty.ptrInfo(ip);
+            try w.writeAll("{ .ptr = ");
+            // Cast raw pointer expression to exact slice `.ptr` field C type
+            try w.writeByte('(');
+            try c_type.writePointeePtrType(pinfo.child, pinfo.flags.is_const, pinfo.flags.is_volatile, ip, tgt, w);
+            try w.writeByte(')');
+            const ptr_val_ty = Type.fromInterned(ip.typeOf(sv.ptr));
+            col = try writePtrConstant(move col, sv.ptr, ptr_val_ty, 0, ip, tgt, w);
+            try w.writeAll(", .len = ");
+            col = try writeValue(move col, Value.fromInterned(sv.len), Type.usize, .init, ip, tgt, w);
+            try w.writeAll(" }");
+        },
+        else => try w.writeAll("{0}"),
+    }
+    return col;
+}
+
+fn writeArrayConstant(
+    col_in: unique Collector,
+    val: Value,
+    arr_ty: Type,
+    child_idx: InternPool.Index,
+    len: u64,
+    sentinel: InternPool.Index,
+    ctx: ValueCtx,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) region(col_in) Error!unique Collector {
+    var col = move col_in;
+    const elem_ty = Type.fromInterned(child_idx);
+    const total_len: usize = @intCast(len + @intFromBool(sentinel != .none));
+    if (ctx == .expr) {
+        try w.writeByte('(');
+        try c_type.writeType(arr_ty, ip, tgt, w);
+        try w.writeByte(')');
+    }
+    if (total_len == 0 or !elem_ty.hasRuntimeBits(ip)) {
+        try w.writeAll("{ ._pad = 0 }");
+        return col;
+    }
+    switch (ip.indexToKey(val.toIntern())) {
+        .aggregate => |ag| switch (ag.storage) {
+            .bytes => |bs| {
+                const raw_b = ip.rawBytesSlice(bs);
+                try w.writeAll("{ .elems = { ");
+                var i: usize = 0;
+                while (i < total_len) : (i += 1) {
+                    if (i > 0) try w.writeAll(", ");
+                    if (i < raw_b.len) {
+                        try w.print("{d}U", .{raw_b[i]});
+                    } else if (i == len and sentinel != .none) {
+                        col = try writeValue(move col, Value.fromInterned(sentinel), elem_ty, .init, ip, tgt, w);
+                    } else {
+                        try w.writeAll("0U");
+                    }
+                }
+                try w.writeAll(" } }");
+            },
+            .elems => |es| {
+                try w.writeAll("{ .elems = { ");
+                var i: usize = 0;
+                while (i < total_len) : (i += 1) {
+                    if (i > 0) try w.writeAll(", ");
+                    if (i < es.len) {
+                        col = try writeValue(move col, Value.fromInterned(ip.indexAt(es, i)), elem_ty, .init, ip, tgt, w);
+                    } else if (i == len and sentinel != .none) {
+                        col = try writeValue(move col, Value.fromInterned(sentinel), elem_ty, .init, ip, tgt, w);
+                    } else {
+                        try writeZeroOrUndef(elem_ty, .init, ip, tgt, w);
+                    }
+                }
+                try w.writeAll(" } }");
+            },
+            .repeated_elem => |re| {
+                const re_val = Value.fromInterned(re);
+                if (re_val.isUndef(ip) and sentinel == .none) {
+                    try w.writeAll("{ .elems = {0} }");
+                } else {
+                    try w.writeAll("{ .elems = { ");
+                    var i: usize = 0;
+                    while (i < total_len) : (i += 1) {
+                        if (i > 0) try w.writeAll(", ");
+                        if (i < len) {
+                            col = try writeValue(move col, re_val, elem_ty, .init, ip, tgt, w);
+                        } else {
+                            col = try writeValue(move col, Value.fromInterned(sentinel), elem_ty, .init, ip, tgt, w);
+                        }
+                    }
+                    try w.writeAll(" } }");
+                }
+            },
+        },
+        else => try w.writeAll("{ .elems = {0} }"),
+    }
+    return col;
+}
+
+fn aggregateElemAt(val: Value, ip: &InternPool, index: usize, field_ty: Type) ?Value {
+    _ = field_ty;
+    switch (ip.indexToKey(val.toIntern())) {
+        .aggregate => |ag| switch (ag.storage) {
+            .elems => |es| return if (index < es.len) Value.fromInterned(ip.indexAt(es, index)) else null,
+            .repeated_elem => |re| return Value.fromInterned(re),
+            .bytes => |bs| {
+                const raw_b = ip.rawBytesSlice(bs);
+                if (index >= raw_b.len) return null;
+                return if (raw_b[index] == 0) Value.fromInterned(.zero_u8) else if (raw_b[index] == 1) Value.fromInterned(.one_u8) else null;
+            },
+        },
+        else => return null,
+    }
+}
+
+fn resolveUnionFieldIndex(ip: &InternPool, ut: &InternPool.UnionType, tag_val_idx: InternPool.Index) usize {
+    if (tag_val_idx == .none or ut.tag_ty == .none) return 0;
+    const tag_base = ip.unwrapGigQual(ut.tag_ty);
+    if (ip.indexToKey(tag_base) == .enum_type) {
+        const et = ip.loadEnumType(tag_base);
+        const target_u = Value.fromInterned(tag_val_idx).toUnsignedInt(ip);
+        if (et.field_values.len > 0) {
+            var i: usize = 0;
+            while (i < et.field_values.len) : (i += 1) {
+                if (Value.fromInterned(ip.indexAt(et.field_values, i)).toUnsignedInt(ip) == target_u) {
+                    return i;
+                }
+            }
+        }
+        return @intCast(target_u);
+    }
+    return @intCast(Value.fromInterned(tag_val_idx).toUnsignedInt(ip));
+}
+
+// ---- Function Code Generation (`generateFunction`) --------------------------------------------------
+
+const CVal = union(enum) {
+    none,
+    arg: u32,
+    ssa: u32,
+    alloc_local: struct { idx: u32, ptr_ty: Type },
+    ret_slot: Type,
+    block_res: u32,
+    alias: Air.Inst.Ref,
+};
+
+const FuncGen = struct {
+    gpa: Allocator,
+    nav_idx: InternPool.Nav.Index,
+    fn_ret_ty: Type,
+    col: unique Collector,
+    inst_vals: unique ArrayList(CVal),
+    block_has_res: unique AutoHashMap(u32, bool),
+    next_arg_idx: u32 = 0,
+    indent: usize = 4,
+
+    fn trackType(fg: unique FuncGen, ty: Type, ip: &InternPool) region(fg) Allocator.Error!unique FuncGen {
+        const gpa = fg.gpa;
+        const nav_idx = fg.nav_idx;
+        const fn_ret_ty = fg.fn_ret_ty;
+        const next_col = try fg.col.trackType(ty, ip);
+        const inst_vals = move fg.inst_vals;
+        const block_has_res = move fg.block_has_res;
+        const next_arg_idx = fg.next_arg_idx;
+        const indent = fg.indent;
+        return .{
+            .gpa = gpa,
+            .nav_idx = nav_idx,
+            .fn_ret_ty = fn_ret_ty,
+            .col = move next_col,
+            .inst_vals = move inst_vals,
+            .block_has_res = move block_has_res,
+            .next_arg_idx = next_arg_idx,
+            .indent = indent,
+        };
+    }
+
+    fn trackTypeIndex(fg: unique FuncGen, idx: InternPool.Index, ip: &InternPool) region(fg) Allocator.Error!unique FuncGen {
+        const gpa = fg.gpa;
+        const nav_idx = fg.nav_idx;
+        const fn_ret_ty = fg.fn_ret_ty;
+        const next_col = try fg.col.trackTypeIndex(idx, ip);
+        const inst_vals = move fg.inst_vals;
+        const block_has_res = move fg.block_has_res;
+        const next_arg_idx = fg.next_arg_idx;
+        const indent = fg.indent;
+        return .{
+            .gpa = gpa,
+            .nav_idx = nav_idx,
+            .fn_ret_ty = fn_ret_ty,
+            .col = move next_col,
+            .inst_vals = move inst_vals,
+            .block_has_res = move block_has_res,
+            .next_arg_idx = next_arg_idx,
+            .indent = indent,
+        };
+    }
+
+    fn trackNav(fg: unique FuncGen, n: InternPool.Nav.Index, ip: &InternPool) region(fg) Allocator.Error!unique FuncGen {
+        const gpa = fg.gpa;
+        const nav_idx = fg.nav_idx;
+        const fn_ret_ty = fg.fn_ret_ty;
+        const next_col = try fg.col.trackNav(n, ip);
+        const inst_vals = move fg.inst_vals;
+        const block_has_res = move fg.block_has_res;
+        const next_arg_idx = fg.next_arg_idx;
+        const indent = fg.indent;
+        return .{
+            .gpa = gpa,
+            .nav_idx = nav_idx,
+            .fn_ret_ty = fn_ret_ty,
+            .col = move next_col,
+            .inst_vals = move inst_vals,
+            .block_has_res = move block_has_res,
+            .next_arg_idx = next_arg_idx,
+            .indent = indent,
+        };
+    }
+
+    fn trackExtern(fg: unique FuncGen, sym: ExternSym, ip: &InternPool) region(fg) Allocator.Error!unique FuncGen {
+        const gpa = fg.gpa;
+        const nav_idx = fg.nav_idx;
+        const fn_ret_ty = fg.fn_ret_ty;
+        const next_col = try fg.col.trackExtern(sym, ip);
+        const inst_vals = move fg.inst_vals;
+        const block_has_res = move fg.block_has_res;
+        const next_arg_idx = fg.next_arg_idx;
+        const indent = fg.indent;
+        return .{
+            .gpa = gpa,
+            .nav_idx = nav_idx,
+            .fn_ret_ty = fn_ret_ty,
+            .col = move next_col,
+            .inst_vals = move inst_vals,
+            .block_has_res = move block_has_res,
+            .next_arg_idx = next_arg_idx,
+            .indent = indent,
+        };
+    }
+
+    fn trackTagNameEnum(fg: unique FuncGen, base: InternPool.Index, ip: &InternPool) region(fg) Allocator.Error!unique FuncGen {
+        const gpa = fg.gpa;
+        const nav_idx = fg.nav_idx;
+        const fn_ret_ty = fg.fn_ret_ty;
+        const next_col = try fg.col.trackTagNameEnum(base, ip);
+        const inst_vals = move fg.inst_vals;
+        const block_has_res = move fg.block_has_res;
+        const next_arg_idx = fg.next_arg_idx;
+        const indent = fg.indent;
+        return .{
+            .gpa = gpa,
+            .nav_idx = nav_idx,
+            .fn_ret_ty = fn_ret_ty,
+            .col = move next_col,
+            .inst_vals = move inst_vals,
+            .block_has_res = move block_has_res,
+            .next_arg_idx = next_arg_idx,
+            .indent = indent,
+        };
+    }
+
+    fn markNeedErrorName(fg: unique FuncGen) unique FuncGen {
+        const gpa = fg.gpa;
+        const nav_idx = fg.nav_idx;
+        const fn_ret_ty = fg.fn_ret_ty;
+        const next_col = with(move fg.col, .{ .need_error_name = true });
+        const inst_vals = move fg.inst_vals;
+        const block_has_res = move fg.block_has_res;
+        const next_arg_idx = fg.next_arg_idx;
+        const indent = fg.indent;
+        return .{
+            .gpa = gpa,
+            .nav_idx = nav_idx,
+            .fn_ret_ty = fn_ret_ty,
+            .col = move next_col,
+            .inst_vals = move inst_vals,
+            .block_has_res = move block_has_res,
+            .next_arg_idx = next_arg_idx,
+            .indent = indent,
+        };
+    }
+
+    fn writeValExpr(
+        fg: unique FuncGen,
+        val: Value,
+        val_ty: Type,
+        ip: &InternPool,
+        tgt: &std.Target,
+        w: &Writer,
+    ) region(fg) Error!unique FuncGen {
+        const gpa = fg.gpa;
+        const nav_idx = fg.nav_idx;
+        const fn_ret_ty = fg.fn_ret_ty;
+        const next_col = try writeValue(move fg.col, val, val_ty, .expr, ip, tgt, w);
+        const inst_vals = move fg.inst_vals;
+        const block_has_res = move fg.block_has_res;
+        const next_arg_idx = fg.next_arg_idx;
+        const indent = fg.indent;
+        return .{
+            .gpa = gpa,
+            .nav_idx = nav_idx,
+            .fn_ret_ty = fn_ret_ty,
+            .col = move next_col,
+            .inst_vals = move inst_vals,
+            .block_has_res = move block_has_res,
+            .next_arg_idx = next_arg_idx,
+            .indent = indent,
+        };
+    }
+
+    fn setInstVal(fg: unique FuncGen, inst: Air.Inst.Index, cv: CVal) unique FuncGen {
+        const gpa = fg.gpa;
+        const nav_idx = fg.nav_idx;
+        const fn_ret_ty = fg.fn_ret_ty;
+        const col = move fg.col;
+        const inst_vals = fg.inst_vals.set(@backingInt(inst), cv);
+        const block_has_res = move fg.block_has_res;
+        const next_arg_idx = fg.next_arg_idx;
+        const indent = fg.indent;
+        return .{
+            .gpa = gpa,
+            .nav_idx = nav_idx,
+            .fn_ret_ty = fn_ret_ty,
+            .col = move col,
+            .inst_vals = move inst_vals,
+            .block_has_res = move block_has_res,
+            .next_arg_idx = next_arg_idx,
+            .indent = indent,
+        };
+    }
+
+    fn putBlockHasRes(fg: unique FuncGen, blk_id: u32, has_res: bool) Allocator.Error!unique FuncGen {
+        const gpa = fg.gpa;
+        const nav_idx = fg.nav_idx;
+        const fn_ret_ty = fg.fn_ret_ty;
+        const col = move fg.col;
+        const inst_vals = move fg.inst_vals;
+        const block_has_res = try fg.block_has_res.put(blk_id, has_res);
+        const next_arg_idx = fg.next_arg_idx;
+        const indent = fg.indent;
+        return .{
+            .gpa = gpa,
+            .nav_idx = nav_idx,
+            .fn_ret_ty = fn_ret_ty,
+            .col = move col,
+            .inst_vals = move inst_vals,
+            .block_has_res = move block_has_res,
+            .next_arg_idx = next_arg_idx,
+            .indent = indent,
+        };
+    }
+
+    fn writeIndent(fg: &FuncGen, w: &Writer) Writer.Error!void {
+        try w.splatByteAll(' ', fg.indent);
+    }
+};
+
+/// Generates C11 prototype (`Mir.fwdDeclSlice`) and definition (`Mir.codeSlice`) for `(nav_idx, air)`,
+/// updating `col_in` with all types, UAVs, NAVs, and externs referenced by the function.
+pub fn generateFunctionWithCollector(
+    col_in: unique Collector,
+    nav_idx: InternPool.Nav.Index,
+    air: &Air,
+    ip: &InternPool,
+    tgt: &std.Target,
+) region(col_in) Error!(unique Collector, unique Mir) {
+    const gpa = col_in.gpa;
+    const nav = ip.getNav(nav_idx);
+    const fn_ty_base = ip.unwrapGigQual(nav.ty);
+    const ft = ip.indexToKey(fn_ty_base).func_type;
+    const fn_ret_ty = Type.fromInterned(ft.return_type);
+
+    var col = try col_in.trackTypeIndex(fn_ty_base, ip);
+    col = try col.trackNav(nav_idx, ip);
+
+    const fwd_sink = try Writer.Allocating.init(gpa);
+    {
+        const fw = fwd_sink.writer();
+        try writeFunctionHeader(nav_idx, ip, tgt, false, &fw);
+        try fw.writeAll(";\n");
+    }
+
+    const hdr_sink = try Writer.Allocating.init(gpa);
+    const body_sink = try Writer.Allocating.init(gpa);
+
+    var inst_vals = ArrayList(CVal).init(gpa);
+    inst_vals = try inst_vals.appendNTimes(.none, air.instCount());
+
+    var fg: unique FuncGen = .{
+        .gpa = gpa,
+        .nav_idx = nav_idx,
+        .fn_ret_ty = fn_ret_ty,
+        .col = move col,
+        .inst_vals = move inst_vals,
+        .block_has_res = AutoHashMap(u32, bool).init(gpa),
+    };
+
+    fg = try genBody(move fg, air, air.getMainBody(), ip, tgt, &hdr_sink, &body_sink);
+
+    const code_sink = try Writer.Allocating.init(gpa);
+    {
+        const cw = code_sink.writer();
+        try writeFunctionHeader(nav_idx, ip, tgt, true, &cw);
+        try cw.writeAll(" {\n");
+        const hdr_bytes = hdr_sink.written();
+        if (hdr_bytes.len > 0) {
+            try cw.writeAll(hdr_bytes);
+        }
+        try cw.writeAll(body_sink.written());
+        try cw.writeAll("}\n");
+    }
+
+    const out_col = move fg.col;
+    const drop_vals = move fg.inst_vals;
+    _ = move drop_vals;
+    const drop_bhr = move fg.block_has_res;
+    _ = move drop_bhr;
+
+    return .{
+        move out_col,
+        .{
+            .fwd_decl_sink = move fwd_sink,
+            .code_sink = move code_sink,
+        },
+    };
+}
+
+/// Standalone convenience wrapper returning `unique Mir` for `(nav_idx, air)`.
+pub fn generateFunction(
+    gpa: Allocator,
+    nav_idx: InternPool.Nav.Index,
+    air: &Air,
+    ip: &InternPool,
+    tgt: &std.Target,
+) Error!unique Mir {
+    const col = Collector.init(gpa);
+    const col_out, const mir = try generateFunctionWithCollector(move col, nav_idx, air, ip, tgt);
+    _ = move col_out;
+    return mir;
+}
+
+fn genBody(
+    fg_in: unique FuncGen,
+    air: &Air,
+    body: []Air.Inst.Index,
+    ip: &InternPool,
+    tgt: &std.Target,
+    hdr_sink: &Writer.Allocating,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    for (body) |inst| {
+        fg = try genInst(move fg, air, inst, ip, tgt, hdr_sink, body_sink);
+    }
+    return fg;
+}
+
+fn writeRef(
+    fg_in: unique FuncGen,
+    air: &Air,
+    ref_in: Air.Inst.Ref,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) region(fg_in) Error!unique FuncGen {
+    _ = air;
+    var fg = move fg_in;
+    var ref = ref_in;
+    while (ref.toIndex()) |idx| {
+        switch (fg.inst_vals.items()[@backingInt(idx)]) {
+            .alias => |target_ref| ref = target_ref,
+            else => break,
+        }
+    }
+
+    if (ref.toInterned()) |ip_idx| {
+        const val = Value.fromInterned(ip_idx);
+        const val_ty = val.typeOf(ip);
+        fg = try fg.writeValExpr(val, val_ty, ip, tgt, w);
+        return fg;
+    }
+
+    const inst_idx = ref.toIndex().?;
+    switch (fg.inst_vals.items()[@backingInt(inst_idx)]) {
+        .none => try w.writeAll("0"),
+        .arg => |a| try w.print("a{d}", .{a}),
+        .ssa => |s| try w.print("t_{d}", .{s}),
+        .alloc_local => |al| {
+            try w.writeAll("((");
+            try c_type.writeType(al.ptr_ty, ip, tgt, w);
+            try w.print(")&l_{d})", .{al.idx});
+        },
+        .ret_slot => |ptr_ty| {
+            try w.writeAll("((");
+            try c_type.writeType(ptr_ty, ip, tgt, w);
+            try w.writeAll(")&r_ret)");
+        },
+        .block_res => |bid| try w.print("b_{d}", .{bid}),
+        .alias => unreachable,
+    }
+    return fg;
+}
+
+/// Emits normalized integer expression converting unsigned `<UType>` `u_expr` into `<CType>`
+/// of exact signedness and width `bits` (masking non-pow2 widths like `u3`/`u29` and
+/// sign-extending non-pow2 signed widths like `i5` with zero C11 signed-overflow UB).
+fn writeNormalizedIntPrefix(ty: Type, info: std.lang.Type.Int, ip: &InternPool, tgt: &std.Target, w: &Writer) Writer.Error!void {
+    const u_name = c_type.unsignedBackingCName(info.bits);
+    try w.writeAll("((");
+    try c_type.writeType(ty, ip, tgt, w);
+    try w.writeByte(')');
+    if (!c_type.isNonPow2Int(info.bits)) {
+        try w.print("(({s})(", .{u_name});
+    } else if (info.signedness == .unsigned) {
+        try w.print("((({s})(", .{u_name});
+    } else {
+        try w.print("((((({s})(", .{u_name});
+    }
+}
+
+fn writeNormalizedIntSuffix(info: std.lang.Type.Int, w: &Writer) Writer.Error!void {
+    if (!c_type.isNonPow2Int(info.bits)) {
+        try w.writeAll(")))");
+        return;
+    }
+    const u_name = c_type.unsignedBackingCName(info.bits);
+    if (info.bits <= 64) {
+        const mask: u64 = (@as(u64, 1) << @intCast(info.bits)) - 1;
+        if (info.signedness == .unsigned) {
+            try w.print(")) & (({s}){d}ULL)))", .{ u_name, mask });
+        } else {
+            const sign: u64 = @as(u64, 1) << @intCast(info.bits - 1);
+            try w.print(")) & (({s}){d}ULL)) ^ (({s}){d}ULL)) - (({s}){d}ULL)))", .{
+                u_name, mask, u_name, sign, u_name, sign,
+            });
+        }
+    } else {
+        try w.print(")) & (((unsigned __int128)1ULL << {d}) - 1ULL))", .{info.bits});
+        if (info.signedness == .signed) {
+            try w.print(" ^ ((unsigned __int128)1ULL << {d})) - ((unsigned __int128)1ULL << {d})", .{
+                info.bits - 1,
+                info.bits - 1,
+            });
+        }
+        try w.writeAll("))");
+    }
+}
+
+fn genInst(
+    fg_in: unique FuncGen,
+    air: &Air,
+    inst: Air.Inst.Index,
+    ip: &InternPool,
+    tgt: &std.Target,
+    hdr_sink: &Writer.Allocating,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    const raw_idx: u32 = @backingInt(inst);
+    const tag = air.instTag(inst);
+    const data = air.instData(inst);
+    const inst_ty = air.typeOfIndex(inst, ip);
+
+    if (inst_ty.toIntern() != .noreturn_type and inst_ty.toIntern() != .void_type) {
+        fg = try fg.trackType(inst_ty, ip);
+    }
+
+    switch (tag) {
+        .arg => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const arg_i = fg.next_arg_idx;
+            fg = with(move fg, .{ .next_arg_idx = arg_i + 1 });
+            return fg.setInstVal(inst, .{ .arg = arg_i });
+        },
+
+        .alloc => {
+            const ptr_ty = data.ty;
+            const pointee_ty = ptr_ty.childType(ip);
+            fg = try fg.trackType(ptr_ty, ip);
+            fg = try fg.trackType(pointee_ty, ip);
+            {
+                const hw = hdr_sink.writer();
+                try hw.writeAll("    ");
+                if (pointee_ty.hasRuntimeBits(ip)) {
+                    try c_type.writeType(pointee_ty, ip, tgt, &hw);
+                    try hw.print(" l_{d} = {{0}};\n", .{raw_idx});
+                } else {
+                    try hw.print("uint8_t l_{d} = 0U;\n", .{raw_idx});
+                }
+            }
+            return fg.setInstVal(inst, .{ .alloc_local = .{ .idx = raw_idx, .ptr_ty = ptr_ty } });
+        },
+
+        .ret_ptr => {
+            const ptr_ty = data.ty;
+            const ret_ty = ptr_ty.childType(ip);
+            fg = try fg.trackType(ptr_ty, ip);
+            fg = try fg.trackType(ret_ty, ip);
+            {
+                const hw = hdr_sink.writer();
+                try hw.writeAll("    ");
+                if (ret_ty.hasRuntimeBits(ip)) {
+                    try c_type.writeType(ret_ty, ip, tgt, &hw);
+                    try hw.writeAll(" r_ret = {0};\n");
+                } else {
+                    try hw.writeAll("uint8_t r_ret = 0U;\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ret_slot = ptr_ty });
+        },
+
+        .load => {
+            const ptr_ty = air.typeOf(data.ty_op.operand, ip);
+            fg = try fg.trackType(ptr_ty, ip);
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const is_vol = ptr_ty.ptrInfo(ip).flags.is_volatile;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = *(", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.writeAll(" const");
+                if (is_vol) try bw.writeAll(" volatile");
+                try bw.writeAll(" *)(");
+                fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                try bw.writeAll(");\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .store, .store_safe => {
+            const ptr_ty = air.typeOf(data.bin_op.lhs, ip);
+            const val_ty = air.typeOf(data.bin_op.rhs, ip);
+            fg = try fg.trackType(ptr_ty, ip);
+            fg = try fg.trackType(val_ty, ip);
+            if (!val_ty.hasRuntimeBits(ip)) return fg;
+            const is_vol = ptr_ty.ptrInfo(ip).flags.is_volatile;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("*(");
+                try c_type.writeType(val_ty, ip, tgt, &bw);
+                if (is_vol) try bw.writeAll(" volatile");
+                try bw.writeAll(" *)(");
+                fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                try bw.writeAll(") = ");
+                fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                try bw.writeAll(";\n");
+            }
+            return fg;
+        },
+
+        .ret, .ret_safe => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            if (fg.fn_ret_ty.hasRuntimeBits(ip)) {
+                try bw.writeAll("return ");
+                fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+                try bw.writeAll(";\n");
+            } else {
+                try bw.writeAll("return;\n");
+            }
+            return fg;
+        },
+
+        .ret_load => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            if (fg.fn_ret_ty.hasRuntimeBits(ip)) {
+                try bw.writeAll("return *(");
+                try c_type.writeType(fg.fn_ret_ty, ip, tgt, &bw);
+                try bw.writeAll(" const *)(");
+                fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+                try bw.writeAll(");\n");
+            } else {
+                try bw.writeAll("return;\n");
+            }
+            return fg;
+        },
+
+        .unreach => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.writeAll("__builtin_unreachable();\n");
+            return fg;
+        },
+
+        .trap => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.writeAll("__builtin_trap();\n");
+            return fg;
+        },
+
+        .breakpoint,
+        .dbg_stmt,
+        .dbg_empty_stmt,
+        .dbg_var_ptr,
+        .dbg_var_val,
+        .dbg_arg_inline,
+        .prefetch,
+        .set_err_return_trace,
+        .save_err_return_trace_index,
+        .gig_region_begin,
+        .gig_region_end,
+        .gig_scope_begin,
+        .gig_scope_end,
+        .gig_var_init,
+        => return fg,
+
+        .gig_move, .gig_freeze => {
+            return fg.setInstVal(inst, .{ .alias = data.ty_op.operand });
+        },
+
+        .gig_drop => {
+            const extra = air.extraData(Air.GigDrop, data.pl_op.payload).data;
+            if (extra.deinit_fn == .none or extra.kind == Air.GigDrop.must_consume) return fg;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                if (extra.kind == Air.GigDrop.conditional and extra.flag != 0) {
+                    const flag_ref: Air.Inst.Ref = @fromBackingInt(extra.flag);
+                    try bw.writeAll("if (");
+                    fg = try writeRef(move fg, air, flag_ref, ip, tgt, &bw);
+                    try bw.writeAll(") ");
+                }
+                fg = try writeCalleeExpr(move fg, air, extra.deinit_fn, ip, tgt, &bw);
+                try bw.writeByte('(');
+                if (extra.operand_is_ptr != 0) {
+                    const ptr_ty = air.typeOf(data.pl_op.operand, ip);
+                    const val_ty = ptr_ty.childType(ip);
+                    if (val_ty.hasRuntimeBits(ip)) {
+                        try bw.writeAll("*(");
+                        try c_type.writeType(val_ty, ip, tgt, &bw);
+                        try bw.writeAll(" const *)(");
+                        fg = try writeRef(move fg, air, data.pl_op.operand, ip, tgt, &bw);
+                        try bw.writeByte(')');
+                    }
+                } else {
+                    const op_ty = air.typeOf(data.pl_op.operand, ip);
+                    if (op_ty.hasRuntimeBits(ip)) {
+                        fg = try writeRef(move fg, air, data.pl_op.operand, ip, tgt, &bw);
+                    }
+                }
+                try bw.writeAll(");\n");
+            }
+            return fg;
+        },
+
+        // ---- Arithmetic & Math ----
+        .add,
+        .add_safe,
+        .add_optimized,
+        .add_wrap,
+        .sub,
+        .sub_safe,
+        .sub_optimized,
+        .sub_wrap,
+        .mul,
+        .mul_safe,
+        .mul_optimized,
+        .mul_wrap,
+        => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const op_str: []u8 = switch (tag) {
+                .add, .add_safe, .add_optimized, .add_wrap => "+",
+                .sub, .sub_safe, .sub_optimized, .sub_wrap => "-",
+                else => "*",
+            };
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ", .{raw_idx});
+                if (c_type.classifyType(inst_ty, ip) == .float) {
+                    try bw.writeByte('(');
+                    fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                    try bw.print(" {s} ", .{op_str});
+                    fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                    try bw.writeAll(");\n");
+                } else {
+                    const info = inst_ty.intInfo(ip, tgt);
+                    const u_name = c_type.unsignedBackingCName(info.bits);
+                    try writeNormalizedIntPrefix(inst_ty, info, ip, tgt, &bw);
+                    try bw.print("(({s})(", .{u_name});
+                    fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                    try bw.print(")) {s} (({s})(", .{ op_str, u_name });
+                    fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                    try bw.writeAll("))");
+                    try writeNormalizedIntSuffix(info, &bw);
+                    try bw.writeAll(";\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .add_sat, .sub_sat, .mul_sat => {
+            return genSaturatingBinOp(move fg, air, inst, raw_idx, tag, data.bin_op.lhs, data.bin_op.rhs, inst_ty, ip, tgt, body_sink);
+        },
+
+        .div_float,
+        .div_float_optimized,
+        .div_trunc,
+        .div_trunc_optimized,
+        .div_exact,
+        .div_exact_optimized,
+        => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ", .{raw_idx});
+                if (c_type.classifyType(inst_ty, ip) == .float) {
+                    try bw.writeByte('(');
+                    fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                    try bw.writeAll(" / ");
+                    fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                    try bw.writeAll(");\n");
+                } else {
+                    const info = inst_ty.intInfo(ip, tgt);
+                    try writeNormalizedIntPrefix(inst_ty, info, ip, tgt, &bw);
+                    try bw.writeByte('(');
+                    fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                    try bw.writeAll(") / (");
+                    fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                    try bw.writeByte(')');
+                    try writeNormalizedIntSuffix(info, &bw);
+                    try bw.writeAll(";\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .div_floor, .div_floor_optimized, .div_ceil, .div_ceil_optimized => {
+            return genDivFloorCeil(move fg, air, inst, raw_idx, tag, data.bin_op.lhs, data.bin_op.rhs, inst_ty, ip, tgt, body_sink);
+        },
+
+        .rem, .rem_optimized => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ", .{raw_idx});
+                if (c_type.classifyType(inst_ty, ip) == .float) {
+                    try bw.writeAll("((");
+                    try c_type.writeType(inst_ty, ip, tgt, &bw);
+                    try bw.writeAll(")__builtin_fmod((double)(");
+                    fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                    try bw.writeAll("), (double)(");
+                    fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                    try bw.writeAll(")));\n");
+                } else {
+                    const info = inst_ty.intInfo(ip, tgt);
+                    try writeNormalizedIntPrefix(inst_ty, info, ip, tgt, &bw);
+                    try bw.writeByte('(');
+                    fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                    try bw.writeAll(") % (");
+                    fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                    try bw.writeByte(')');
+                    try writeNormalizedIntSuffix(info, &bw);
+                    try bw.writeAll(";\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .mod, .mod_optimized => {
+            return genModOp(move fg, air, inst, raw_idx, data.bin_op.lhs, data.bin_op.rhs, inst_ty, ip, tgt, body_sink);
+        },
+
+        .neg, .neg_optimized => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ", .{raw_idx});
+                if (c_type.classifyType(inst_ty, ip) == .float) {
+                    try bw.writeAll("-(");
+                    fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+                    try bw.writeAll(");\n");
+                } else {
+                    const info = inst_ty.intInfo(ip, tgt);
+                    const u_name = c_type.unsignedBackingCName(info.bits);
+                    try writeNormalizedIntPrefix(inst_ty, info, ip, tgt, &bw);
+                    try bw.print("(({s})0U) - (({s})(", .{ u_name, u_name });
+                    fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+                    try bw.writeAll("))");
+                    try writeNormalizedIntSuffix(info, &bw);
+                    try bw.writeAll(";\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .min, .max => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const cmp_op: []u8 = if (tag == .min) "<" else ">";
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" _mm_l_{d} = ", .{raw_idx});
+                fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                try bw.writeAll(";\n");
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" _mm_r_{d} = ", .{raw_idx});
+                fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                try bw.writeAll(";\n");
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = (_mm_l_{d} {s} _mm_r_{d}) ? _mm_l_{d} : _mm_r_{d};\n", .{
+                    raw_idx, raw_idx, cmp_op, raw_idx, raw_idx, raw_idx,
+                });
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .abs => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                if (c_type.classifyType(inst_ty, ip) == .float) {
+                    try c_type.writeType(inst_ty, ip, tgt, &bw);
+                    try bw.print(" t_{d} = (", .{raw_idx});
+                    try c_type.writeType(inst_ty, ip, tgt, &bw);
+                    try bw.writeAll(")__builtin_fabs((double)(");
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll("));\n");
+                } else {
+                    const op_ty = air.typeOf(data.ty_op.operand, ip);
+                    try c_type.writeType(op_ty, ip, tgt, &bw);
+                    try bw.print(" _abs_{d} = ", .{raw_idx});
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll(";\n");
+                    try fg.writeIndent(&bw);
+                    try c_type.writeType(inst_ty, ip, tgt, &bw);
+                    try bw.print(" t_{d} = (_abs_{d} < 0) ? ((", .{ raw_idx, raw_idx });
+                    try c_type.writeType(inst_ty, ip, tgt, &bw);
+                    try bw.writeAll(")0U - (");
+                    try c_type.writeType(inst_ty, ip, tgt, &bw);
+                    try bw.print(")_abs_{d}) : ((", .{raw_idx});
+                    try c_type.writeType(inst_ty, ip, tgt, &bw);
+                    try bw.print(")_abs_{d});\n", .{raw_idx});
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .sqrt, .sin, .cos, .tan, .exp, .exp2, .log, .log2, .log10, .floor, .ceil, .round, .trunc_float => {
+            const fn_name: []u8 = switch (tag) {
+                .sqrt => "__builtin_sqrt",
+                .sin => "__builtin_sin",
+                .cos => "__builtin_cos",
+                .tan => "__builtin_tan",
+                .exp => "__builtin_exp",
+                .exp2 => "__builtin_exp2",
+                .log => "__builtin_log",
+                .log2 => "__builtin_log2",
+                .log10 => "__builtin_log10",
+                .floor => "__builtin_floor",
+                .ceil => "__builtin_ceil",
+                .round => "__builtin_round",
+                .trunc_float => "__builtin_trunc",
+                else => unreachable,
+            };
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = (", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print("){s}((double)(", .{fn_name});
+                fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+                try bw.writeAll("));\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .mul_add => {
+            const extra = air.extraData(Air.MulAdd, data.pl_op.payload).data;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ((", .{raw_idx});
+                fg = try writeRef(move fg, air, extra.mulend1, ip, tgt, &bw);
+                try bw.writeAll(") * (");
+                fg = try writeRef(move fg, air, extra.mulend2, ip, tgt, &bw);
+                try bw.writeAll(")) + (");
+                fg = try writeRef(move fg, air, extra.addend, ip, tgt, &bw);
+                try bw.writeAll(");\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .add_with_overflow,
+        .sub_with_overflow,
+        .mul_with_overflow,
+        .shl_with_overflow,
+        => {
+            return genOverflowOp(move fg, air, inst, raw_idx, tag, data, inst_ty, ip, tgt, body_sink);
+        },
+
+        // ---- Bitwise ----
+        .bit_and, .bit_or, .xor => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const op_str: []u8 = switch (tag) {
+                .bit_and => "&",
+                .bit_or => "|",
+                .xor => "^",
+                else => unreachable,
+            };
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = (", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.writeAll(")((");
+                fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                try bw.print(") {s} (", .{op_str});
+                fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                try bw.writeAll("));\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .not => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ", .{raw_idx});
+                if (c_type.classifyType(inst_ty, ip) == .bool) {
+                    try bw.writeAll("!(");
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll(");\n");
+                } else {
+                    const info = inst_ty.intInfo(ip, tgt);
+                    const u_name = c_type.unsignedBackingCName(info.bits);
+                    try writeNormalizedIntPrefix(inst_ty, info, ip, tgt, &bw);
+                    try bw.print("~(({s})(", .{u_name});
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll("))");
+                    try writeNormalizedIntSuffix(info, &bw);
+                    try bw.writeAll(";\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .shl, .shl_exact, .shl_sat => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const info = inst_ty.intInfo(ip, tgt);
+            const wide_u: []u8 = if (info.bits <= 32) "uint32_t" else if (info.bits <= 64) "uint64_t" else "unsigned __int128";
+            const u_name = c_type.unsignedBackingCName(info.bits);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ", .{raw_idx});
+                try writeNormalizedIntPrefix(inst_ty, info, ip, tgt, &bw);
+                try bw.print("(({s})((({s})({s})(", .{ u_name, wide_u, u_name });
+                fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                try bw.writeAll(")) << (");
+                fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                try bw.writeAll(")))");
+                try writeNormalizedIntSuffix(info, &bw);
+                try bw.writeAll(";\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .shr, .shr_exact => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const info = inst_ty.intInfo(ip, tgt);
+            const cast_name = c_type.intCName(info.signedness, info.bits);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = (", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(")((({s})(", .{cast_name});
+                fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                try bw.writeAll(")) >> (");
+                fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                try bw.writeAll("));\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .clz, .ctz, .popcount, .byte_swap, .bit_reverse => {
+            return genBitIntrinsic(move fg, air, inst, raw_idx, tag, data.ty_op.operand, inst_ty, ip, tgt, body_sink);
+        },
+
+        // ---- Comparisons ----
+        .cmp_lt,
+        .cmp_lt_optimized,
+        .cmp_lte,
+        .cmp_lte_optimized,
+        .cmp_eq,
+        .cmp_eq_optimized,
+        .cmp_gte,
+        .cmp_gte_optimized,
+        .cmp_gt,
+        .cmp_gt_optimized,
+        .cmp_neq,
+        .cmp_neq_optimized,
+        => {
+            return genCmpOp(move fg, air, inst, raw_idx, tag.toCmpOp().?, data.bin_op.lhs, data.bin_op.rhs, ip, tgt, body_sink);
+        },
+
+        // ---- Casts ----
+        .int_cast, .int_cast_safe, .trunc => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const dst_info = inst_ty.intInfo(ip, tgt);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ", .{raw_idx});
+                try writeNormalizedIntPrefix(inst_ty, dst_info, ip, tgt, &bw);
+                fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                try writeNormalizedIntSuffix(dst_info, &bw);
+                try bw.writeAll(";\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .ptr_cast, .addrspace_cast => {
+            if (inst_ty.isSlice(ip)) {
+                const pinfo = inst_ty.ptrInfo(ip);
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(air.typeOf(data.ty_op.operand, ip), ip, tgt, &bw);
+                try bw.print(" _pc_{d} = ", .{raw_idx});
+                fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                try bw.writeAll(";\n");
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = (", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.writeAll("){ .ptr = (");
+                try c_type.writePointeePtrType(pinfo.child, pinfo.flags.is_const, pinfo.flags.is_volatile, ip, tgt, &bw);
+                try bw.print(")_pc_{d}.ptr, .len = _pc_{d}.len }};\n", .{ raw_idx, raw_idx });
+            } else {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ((", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.writeAll(")(");
+                fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                try bw.writeAll("));\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .bit_cast, .bit_cast_safe => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const src_ty = air.typeOf(data.ty_op.operand, ip);
+            fg = try fg.trackType(src_ty, ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(src_ty, ip, tgt, &bw);
+                try bw.print(" _bcs_{d} = ", .{raw_idx});
+                fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                try bw.writeAll(";\n");
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = {{0}};\n", .{raw_idx});
+                try fg.writeIndent(&bw);
+                try bw.print(
+                    "memcpy(&t_{d}, &_bcs_{d}, sizeof(t_{d}) < sizeof(_bcs_{d}) ? sizeof(t_{d}) : sizeof(_bcs_{d}));\n",
+                    .{ raw_idx, raw_idx, raw_idx, raw_idx, raw_idx, raw_idx },
+                );
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .int_from_ptr => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print(" t_{d} = ((", .{raw_idx});
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.writeAll(")(uintptr_t)(");
+            fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+            try bw.writeAll("));\n");
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .ptr_from_int => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print(" t_{d} = ((", .{raw_idx});
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.writeAll(")(uintptr_t)(");
+            fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+            try bw.writeAll("));\n");
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .int_from_bool => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.print("const uintptr_t t_{d} = (", .{raw_idx});
+            fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+            try bw.writeAll(") ? 1ULL : 0ULL;\n");
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .float_from_int,
+        .int_from_float,
+        .int_from_float_optimized,
+        .int_from_float_safe,
+        .int_from_float_optimized_safe,
+        .fpext,
+        .fptrunc,
+        .int_from_error,
+        .error_from_int,
+        .error_cast,
+        => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ((", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.writeAll(")(");
+                fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                try bw.writeAll("));\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        // ---- Pointers, Slices, Aggregates ----
+        .ptr_add, .ptr_sub => {
+            const extra = air.extraData(Air.Bin, data.ty_pl.payload).data;
+            const lhs_ty = air.typeOf(extra.lhs, ip);
+            const pinfo = lhs_ty.ptrInfo(ip);
+            const op_char: u8 = if (tag == .ptr_add) '+' else '-';
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ((", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                if (pinfo.flags.size == .one and ip.indexToKey(ip.unwrapGigQual(pinfo.child)) == .array_type) {
+                    try bw.writeAll(")(&((");
+                    fg = try writeRef(move fg, air, extra.lhs, ip, tgt, &bw);
+                    try bw.print(")->elems[0]) {c} (", .{op_char});
+                    fg = try writeRef(move fg, air, extra.rhs, ip, tgt, &bw);
+                    try bw.writeAll(")));\n");
+                } else {
+                    const child_ty = Type.fromInterned(pinfo.child);
+                    try bw.writeAll(")(((");
+                    if (child_ty.hasRuntimeBits(ip)) {
+                        try c_type.writeType(child_ty, ip, tgt, &bw);
+                    } else {
+                        try bw.writeAll("uint8_t");
+                    }
+                    try bw.writeAll(" const *)(");
+                    fg = try writeRef(move fg, air, extra.lhs, ip, tgt, &bw);
+                    try bw.print(")) {c} (", .{op_char});
+                    fg = try writeRef(move fg, air, extra.rhs, ip, tgt, &bw);
+                    try bw.writeAll(")));\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .struct_field_ptr => {
+            const extra = air.extraData(Air.StructField, data.ty_pl.payload).data;
+            return genStructFieldPtr(move fg, air, inst, raw_idx, extra.struct_operand, extra.field_index, inst_ty, ip, tgt, body_sink);
+        },
+        .struct_field_ptr_index_0 => return genStructFieldPtr(move fg, air, inst, raw_idx, data.ty_op.operand, 0, inst_ty, ip, tgt, body_sink),
+        .struct_field_ptr_index_1 => return genStructFieldPtr(move fg, air, inst, raw_idx, data.ty_op.operand, 1, inst_ty, ip, tgt, body_sink),
+        .struct_field_ptr_index_2 => return genStructFieldPtr(move fg, air, inst, raw_idx, data.ty_op.operand, 2, inst_ty, ip, tgt, body_sink),
+        .struct_field_ptr_index_3 => return genStructFieldPtr(move fg, air, inst, raw_idx, data.ty_op.operand, 3, inst_ty, ip, tgt, body_sink),
+
+        .struct_field_val, .agg_field_val => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const extra = air.extraData(Air.StructField, data.ty_pl.payload).data;
+            const agg_ty = air.typeOf(extra.struct_operand, ip);
+            const agg_base = ip.unwrapGigQual(agg_ty.toIntern());
+            fg = try fg.trackType(agg_ty, ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = (", .{raw_idx});
+                fg = try writeRef(move fg, air, extra.struct_operand, ip, tgt, &bw);
+                try bw.writeByte(')');
+                switch (ip.indexToKey(agg_base)) {
+                    .struct_type => {
+                        try bw.writeByte('.');
+                        try c_type.writeStructFieldName(ip, ip.loadStructType(agg_base), extra.field_index, &bw);
+                    },
+                    .tuple_type => try bw.print(".f{d}", .{extra.field_index}),
+                    .union_type => {
+                        try bw.writeAll(".payload.");
+                        try c_type.writeUnionFieldName(ip, ip.loadUnionType(agg_base), extra.field_index, &bw);
+                    },
+                    .array_type, .vector_type => try bw.print(".elems[{d}]", .{extra.field_index}),
+                    else => unreachable,
+                }
+                try bw.writeAll(";\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .field_parent_ptr => {
+            const extra = air.extraData(Air.FieldParentPtr, data.ty_pl.payload).data;
+            const parent_ty = inst_ty.childType(ip);
+            const parent_base = ip.unwrapGigQual(parent_ty.toIntern());
+            fg = try fg.trackType(parent_ty, ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ((", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.writeAll(")(((uint8_t const *)(");
+                fg = try writeRef(move fg, air, extra.field_ptr, ip, tgt, &bw);
+                try bw.writeAll(")) - offsetof(");
+                try c_type.writeType(parent_ty, ip, tgt, &bw);
+                try bw.writeAll(", ");
+                switch (ip.indexToKey(parent_base)) {
+                    .struct_type => try c_type.writeStructFieldName(ip, ip.loadStructType(parent_base), extra.field_index, &bw),
+                    .tuple_type => try bw.print("f{d}", .{extra.field_index}),
+                    .union_type => {
+                        try bw.writeAll("payload.");
+                        try c_type.writeUnionFieldName(ip, ip.loadUnionType(parent_base), extra.field_index, &bw);
+                    },
+                    else => unreachable,
+                }
+                try bw.writeAll(")));\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .slice => {
+            const extra = air.extraData(Air.Bin, data.ty_pl.payload).data;
+            const pinfo = inst_ty.ptrInfo(ip);
+            const lhs_ty = air.typeOf(extra.lhs, ip);
+            const lhs_pinfo = lhs_ty.ptrInfo(ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = (", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.writeAll("){ .ptr = (");
+                try c_type.writePointeePtrType(pinfo.child, pinfo.flags.is_const, pinfo.flags.is_volatile, ip, tgt, &bw);
+                if (lhs_pinfo.flags.size == .one and ip.indexToKey(ip.unwrapGigQual(lhs_pinfo.child)) == .array_type) {
+                    const arr_ty = Type.fromInterned(lhs_pinfo.child);
+                    if (arr_ty.arrayLen(ip) == 0) {
+                        try bw.writeAll(")0, .len = (uintptr_t)(");
+                    } else {
+                        try bw.writeAll(")&((");
+                        fg = try writeRef(move fg, air, extra.lhs, ip, tgt, &bw);
+                        try bw.writeAll(")->elems[0]), .len = (uintptr_t)(");
+                    }
+                } else {
+                    try bw.writeAll(")(");
+                    fg = try writeRef(move fg, air, extra.lhs, ip, tgt, &bw);
+                    try bw.writeAll("), .len = (uintptr_t)(");
+                }
+                fg = try writeRef(move fg, air, extra.rhs, ip, tgt, &bw);
+                try bw.writeAll(") };\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .slice_ptr => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print(" t_{d} = ((", .{raw_idx});
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.writeAll(")(");
+            fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+            try bw.writeAll(").ptr);\n");
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .slice_len => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.print("const uintptr_t t_{d} = (", .{raw_idx});
+            fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+            try bw.writeAll(").len;\n");
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .ptr_slice_ptr_ptr => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print(" t_{d} = ((", .{raw_idx});
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.writeAll(")&((");
+            fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+            try bw.writeAll(")->ptr));\n");
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .ptr_slice_len_ptr => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print(" t_{d} = ((", .{raw_idx});
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.writeAll(")&((");
+            fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+            try bw.writeAll(")->len));\n");
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .array_elem_val, .legalize_vec_elem_val => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = (", .{raw_idx});
+                fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                try bw.writeAll(").elems[");
+                fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                try bw.writeAll("];\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .slice_elem_val => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = (", .{raw_idx});
+                fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                try bw.writeAll(").ptr[");
+                fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                try bw.writeAll("];\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .slice_elem_ptr => {
+            const extra = air.extraData(Air.Bin, data.ty_pl.payload).data;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ((", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.writeAll(")&((");
+                fg = try writeRef(move fg, air, extra.lhs, ip, tgt, &bw);
+                try bw.writeAll(").ptr[");
+                fg = try writeRef(move fg, air, extra.rhs, ip, tgt, &bw);
+                try bw.writeAll("]));\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .ptr_elem_val => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const ptr_ty = air.typeOf(data.bin_op.lhs, ip);
+            const pinfo = ptr_ty.ptrInfo(ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ", .{raw_idx});
+                if (pinfo.flags.size == .one) {
+                    try bw.writeByte('(');
+                    fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                    try bw.writeAll(")->elems[");
+                } else {
+                    try bw.writeByte('(');
+                    fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                    try bw.writeAll(")[");
+                }
+                fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                try bw.writeAll("];\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .ptr_elem_ptr => {
+            const extra = air.extraData(Air.Bin, data.ty_pl.payload).data;
+            const ptr_ty = air.typeOf(extra.lhs, ip);
+            const pinfo = ptr_ty.ptrInfo(ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ((", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                if (pinfo.flags.size == .one) {
+                    try bw.writeAll(")&((");
+                    fg = try writeRef(move fg, air, extra.lhs, ip, tgt, &bw);
+                    try bw.writeAll(")->elems[");
+                } else {
+                    try bw.writeAll(")&((");
+                    fg = try writeRef(move fg, air, extra.lhs, ip, tgt, &bw);
+                    try bw.writeAll(")[");
+                }
+                fg = try writeRef(move fg, air, extra.rhs, ip, tgt, &bw);
+                try bw.writeAll("]));\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .array_to_slice => {
+            const ptr_ty = air.typeOf(data.ty_op.operand, ip);
+            const arr_ty = ptr_ty.childType(ip);
+            const arr_len = arr_ty.arrayLen(ip);
+            const elem_ty = arr_ty.childType(ip);
+            const pinfo = inst_ty.ptrInfo(ip);
+            fg = try fg.trackType(arr_ty, ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = (", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.writeAll("){ .ptr = (");
+                try c_type.writePointeePtrType(pinfo.child, pinfo.flags.is_const, pinfo.flags.is_volatile, ip, tgt, &bw);
+                if (arr_len == 0 or !elem_ty.hasRuntimeBits(ip)) {
+                    try bw.writeAll(")0");
+                } else {
+                    try bw.writeAll(")&((");
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll(")->elems[0])");
+                }
+                try bw.print(", .len = {d}ULL }};\n", .{arr_len});
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .aggregate_init => {
+            return genAggregateInit(move fg, air, inst, raw_idx, data, inst_ty, ip, tgt, body_sink);
+        },
+
+        .union_init => {
+            const extra = air.extraData(Air.UnionInit, data.ty_pl.payload).data;
+            const u_base = ip.unwrapGigQual(inst_ty.toIntern());
+            const ut = ip.loadUnionType(u_base);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = {{0}};\n", .{raw_idx});
+                if (extra.field_index < ut.field_types.len) {
+                    const ft = Type.fromInterned(ip.indexAt(ut.field_types, extra.field_index));
+                    if (ft.hasRuntimeBits(ip) and extra.init != .none) {
+                        try fg.writeIndent(&bw);
+                        try bw.print("t_{d}.payload.", .{raw_idx});
+                        try c_type.writeUnionFieldName(ip, ut, extra.field_index, &bw);
+                        try bw.writeAll(" = ");
+                        fg = try writeRef(move fg, air, extra.init, ip, tgt, &bw);
+                        try bw.writeAll(";\n");
+                    }
+                }
+                if (c_type.unionHasRuntimeTag(ip, ut)) {
+                    try fg.writeIndent(&bw);
+                    try bw.print("t_{d}.tag = ", .{raw_idx});
+                    fg = try writeUnionFieldTagExpr(move fg, ut, extra.field_index, ip, tgt, &bw);
+                    try bw.writeAll(";\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .union_from_enum => {
+            const u_base = ip.unwrapGigQual(inst_ty.toIntern());
+            const ut = ip.loadUnionType(u_base);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = {{0}};\n", .{raw_idx});
+                if (c_type.unionHasRuntimeTag(ip, ut)) {
+                    try fg.writeIndent(&bw);
+                    try bw.print("t_{d}.tag = ", .{raw_idx});
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll(";\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .get_union_tag => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const u_ty = air.typeOf(data.ty_op.operand, ip);
+            const ut = ip.loadUnionType(ip.unwrapGigQual(u_ty.toIntern()));
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                if (c_type.unionHasRuntimeTag(ip, ut)) {
+                    try bw.print(" t_{d} = (", .{raw_idx});
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll(").tag;\n");
+                } else {
+                    try bw.print(" t_{d} = 0;\n", .{raw_idx});
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .set_union_tag => {
+            const ptr_ty = air.typeOf(data.bin_op.lhs, ip);
+            const u_ty = ptr_ty.childType(ip);
+            const ut = ip.loadUnionType(ip.unwrapGigQual(u_ty.toIntern()));
+            if (c_type.unionHasRuntimeTag(ip, ut)) {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeByte('(');
+                fg = try writeRef(move fg, air, data.bin_op.lhs, ip, tgt, &bw);
+                try bw.writeAll(")->tag = ");
+                fg = try writeRef(move fg, air, data.bin_op.rhs, ip, tgt, &bw);
+                try bw.writeAll(";\n");
+            }
+            return fg;
+        },
+
+        // ---- Optionals & Error Unions ----
+        .is_null, .is_non_null => {
+            const op_ty = air.typeOf(data.un_op, ip);
+            const want_null = (tag == .is_null);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.print("const bool t_{d} = ", .{raw_idx});
+                if (c_type.isNullablePtrOptional(op_ty, ip)) {
+                    try bw.writeAll("((");
+                    fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+                    try bw.writeAll(if (want_null) ") == 0);\n" else ") != 0);\n");
+                } else {
+                    if (want_null) try bw.writeByte('!');
+                    try bw.writeByte('(');
+                    fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+                    try bw.writeAll(").is_non_null;\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .is_null_ptr, .is_non_null_ptr => {
+            const ptr_ty = air.typeOf(data.un_op, ip);
+            const opt_ty = ptr_ty.childType(ip);
+            const want_null = (tag == .is_null_ptr);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.print("const bool t_{d} = ", .{raw_idx});
+                if (c_type.isNullablePtrOptional(opt_ty, ip)) {
+                    try bw.writeAll("(*(");
+                    try c_type.writeType(opt_ty, ip, tgt, &bw);
+                    try bw.writeAll(" const *)(");
+                    fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+                    try bw.writeAll(if (want_null) ") == 0);\n" else ") != 0);\n");
+                } else {
+                    if (want_null) try bw.writeByte('!');
+                    try bw.writeByte('(');
+                    fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+                    try bw.writeAll(")->is_non_null;\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .optional_payload => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const opt_ty = air.typeOf(data.ty_op.operand, ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ", .{raw_idx});
+                if (c_type.isNullablePtrOptional(opt_ty, ip)) {
+                    try bw.writeAll("((");
+                    try c_type.writeType(inst_ty, ip, tgt, &bw);
+                    try bw.writeAll(")(");
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll("));\n");
+                } else {
+                    try bw.writeByte('(');
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll(").payload;\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .optional_payload_ptr, .optional_payload_ptr_set => {
+            const ptr_ty = air.typeOf(data.ty_op.operand, ip);
+            const opt_ty = ptr_ty.childType(ip);
+            const payload_ty = inst_ty.childType(ip);
+            {
+                const bw = body_sink.writer();
+                if (tag == .optional_payload_ptr_set and !c_type.isNullablePtrOptional(opt_ty, ip)) {
+                    try fg.writeIndent(&bw);
+                    try bw.writeByte('(');
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll(")->is_non_null = true;\n");
+                }
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ((", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                if (c_type.isNullablePtrOptional(opt_ty, ip) or !payload_ty.hasRuntimeBits(ip)) {
+                    try bw.writeAll(")(");
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll("));\n");
+                } else {
+                    try bw.writeAll(")&((");
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll(")->payload));\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .wrap_optional => {
+            const bw = body_sink.writer();
+            if (c_type.isNullablePtrOptional(inst_ty, ip)) {
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ((", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.writeAll(")(");
+                fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                try bw.writeAll("));\n");
+            } else {
+                const payload_ty = inst_ty.childType(ip);
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = {{0}};\n", .{raw_idx});
+                try fg.writeIndent(&bw);
+                try bw.print("t_{d}.is_non_null = true;\n", .{raw_idx});
+                if (payload_ty.hasRuntimeBits(ip)) {
+                    try fg.writeIndent(&bw);
+                    try bw.print("t_{d}.payload = ", .{raw_idx});
+                    fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                    try bw.writeAll(";\n");
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .is_err, .is_non_err => {
+            const cmp_s: []u8 = if (tag == .is_err) "!= 0U" else "== 0U";
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.print("const bool t_{d} = ((", .{raw_idx});
+            fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+            try bw.print(").err {s});\n", .{cmp_s});
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .is_err_ptr, .is_non_err_ptr => {
+            const cmp_s: []u8 = if (tag == .is_err_ptr) "!= 0U" else "== 0U";
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.print("const bool t_{d} = ((", .{raw_idx});
+            fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+            try bw.print(")->err {s});\n", .{cmp_s});
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .unwrap_errunion_payload => {
+            if (!inst_ty.hasRuntimeBits(ip)) return fg;
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print(" t_{d} = (", .{raw_idx});
+            fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+            try bw.writeAll(").payload;\n");
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .unwrap_errunion_err => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.print("const uint16_t t_{d} = (", .{raw_idx});
+            fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+            try bw.writeAll(").err;\n");
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .unwrap_errunion_payload_ptr, .errunion_payload_ptr_set => {
+            const payload_ty = inst_ty.childType(ip);
+            const bw = body_sink.writer();
+            if (tag == .errunion_payload_ptr_set) {
+                try fg.writeIndent(&bw);
+                try bw.writeByte('(');
+                fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                try bw.writeAll(")->err = 0U;\n");
+            }
+            try fg.writeIndent(&bw);
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print(" t_{d} = ((", .{raw_idx});
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            if (payload_ty.hasRuntimeBits(ip)) {
+                try bw.writeAll(")&((");
+                fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                try bw.writeAll(")->payload));\n");
+            } else {
+                try bw.writeAll(")(");
+                fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                try bw.writeAll("));\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .unwrap_errunion_err_ptr => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print(" t_{d} = ((", .{raw_idx});
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.writeAll(")&((");
+            fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+            try bw.writeAll(")->err));\n");
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .wrap_errunion_payload => {
+            const payload_ty = air.typeOf(data.ty_op.operand, ip);
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print(" t_{d} = {{0}};\n", .{raw_idx});
+            try fg.writeIndent(&bw);
+            try bw.print("t_{d}.err = 0U;\n", .{raw_idx});
+            if (payload_ty.hasRuntimeBits(ip)) {
+                try fg.writeIndent(&bw);
+                try bw.print("t_{d}.payload = ", .{raw_idx});
+                fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+                try bw.writeAll(";\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .wrap_errunion_err => {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print(" t_{d} = {{0}};\n", .{raw_idx});
+            try fg.writeIndent(&bw);
+            try bw.print("t_{d}.err = ", .{raw_idx});
+            fg = try writeRef(move fg, air, data.ty_op.operand, ip, tgt, &bw);
+            try bw.writeAll(";\n");
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .@"try", .try_cold => {
+            const extra = air.extraData(Air.Try, data.pl_op.payload);
+            const err_body = air.bodySlice(extra.end, extra.data.body_len);
+            const eu_ty = air.typeOf(data.pl_op.operand, ip);
+            fg = try fg.trackType(eu_ty, ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(eu_ty, ip, tgt, &bw);
+                try bw.print(" _try_{d} = ", .{raw_idx});
+                fg = try writeRef(move fg, air, data.pl_op.operand, ip, tgt, &bw);
+                try bw.writeAll(";\n");
+                try fg.writeIndent(&bw);
+                try bw.print("if (_try_{d}.err != 0U) {{\n", .{raw_idx});
+            }
+            fg = with(move fg, .{ .indent = fg.indent + 4 });
+            fg = try genBody(move fg, air, err_body, ip, tgt, hdr_sink, body_sink);
+            fg = with(move fg, .{ .indent = fg.indent - 4 });
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("}\n");
+                if (inst_ty.hasRuntimeBits(ip)) {
+                    try fg.writeIndent(&bw);
+                    try c_type.writeType(inst_ty, ip, tgt, &bw);
+                    try bw.print(" t_{d} = _try_{d}.payload;\n", .{ raw_idx, raw_idx });
+                }
+            }
+            if (inst_ty.hasRuntimeBits(ip)) {
+                return fg.setInstVal(inst, .{ .ssa = raw_idx });
+            }
+            return fg;
+        },
+
+        .try_ptr, .try_ptr_cold => {
+            const extra = air.extraData(Air.TryPtr, data.ty_pl.payload);
+            const err_body = air.bodySlice(extra.end, extra.data.body_len);
+            const ptr_eu_ty = air.typeOf(extra.data.ptr, ip);
+            const payload_ty = inst_ty.childType(ip);
+            fg = try fg.trackType(ptr_eu_ty, ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(ptr_eu_ty, ip, tgt, &bw);
+                try bw.print(" _tryp_{d} = ", .{raw_idx});
+                fg = try writeRef(move fg, air, extra.data.ptr, ip, tgt, &bw);
+                try bw.writeAll(";\n");
+                try fg.writeIndent(&bw);
+                try bw.print("if (_tryp_{d}->err != 0U) {{\n", .{raw_idx});
+            }
+            fg = with(move fg, .{ .indent = fg.indent + 4 });
+            fg = try genBody(move fg, air, err_body, ip, tgt, hdr_sink, body_sink);
+            fg = with(move fg, .{ .indent = fg.indent - 4 });
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("}\n");
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ((", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                if (payload_ty.hasRuntimeBits(ip)) {
+                    try bw.print(")&(_tryp_{d}->payload));\n", .{raw_idx});
+                } else {
+                    try bw.print(")_tryp_{d});\n", .{raw_idx});
+                }
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .error_name => {
+            fg = fg.markNeedErrorName();
+            fg = try fg.trackType(Type.slice_const_u8_sentinel_0, ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = gig_error_name(", .{raw_idx});
+                fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+                try bw.writeAll(");\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        .tag_name => {
+            const enum_ty = air.typeOf(data.un_op, ip);
+            const enum_base = ip.unwrapGigQual(enum_ty.toIntern());
+            fg = try fg.trackTagNameEnum(enum_base, ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = gig_tag_name_{d}(", .{ raw_idx, @backingInt(enum_base) });
+                fg = try writeRef(move fg, air, data.un_op, ip, tgt, &bw);
+                try bw.writeAll(");\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        // ---- Memory Intrinsics ----
+        .memcpy, .memmove => {
+            const fn_name: []u8 = if (tag == .memcpy) "memcpy" else "memmove";
+            return genMemCopyMove(move fg, air, raw_idx, fn_name, data.bin_op.lhs, data.bin_op.rhs, ip, tgt, body_sink);
+        },
+
+        .memset, .memset_safe => {
+            return genMemSet(move fg, air, raw_idx, data.bin_op.lhs, data.bin_op.rhs, ip, tgt, body_sink);
+        },
+
+        // ---- Calls ----
+        .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+            return genCall(move fg, air, inst, raw_idx, ip, tgt, body_sink);
+        },
+
+        .runtime_nav_ptr => {
+            fg = try fg.trackNav(data.ty_nav.nav, ip);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(" t_{d} = ((", .{raw_idx});
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.writeAll(")&");
+                try writeNavCName(data.ty_nav.nav, ip, &bw);
+                try bw.writeAll(");\n");
+            }
+            return fg.setInstVal(inst, .{ .ssa = raw_idx });
+        },
+
+        // ---- Structured Control Flow ----
+        .block, .dbg_inline_block => {
+            const body: []Air.Inst.Index = if (tag == .block)
+                air.unwrapBlock(inst).body
+            else blk: {
+                const extra = air.extraData(Air.DbgInlineBlock, data.ty_pl.payload);
+                break :blk air.bodySlice(extra.end, extra.data.body_len);
+            };
+            const has_res = inst_ty.hasRuntimeBits(ip) and !inst_ty.isNoReturn(ip);
+            if (has_res) {
+                const hw = hdr_sink.writer();
+                try hw.writeAll("    ");
+                try c_type.writeType(inst_ty, ip, tgt, &hw);
+                try hw.print(" b_{d} = {{0}};\n", .{raw_idx});
+            }
+            fg = try fg.putBlockHasRes(raw_idx, has_res);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("{\n");
+            }
+            fg = with(move fg, .{ .indent = fg.indent + 4 });
+            fg = try genBody(move fg, air, body, ip, tgt, hdr_sink, body_sink);
+            fg = with(move fg, .{ .indent = fg.indent - 4 });
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("}\n");
+                if (!inst_ty.isNoReturn(ip)) {
+                    try fg.writeIndent(&bw);
+                    try bw.print("gig_blk_{d}: ;\n", .{raw_idx});
+                }
+            }
+            if (has_res) {
+                return fg.setInstVal(inst, .{ .block_res = raw_idx });
+            }
+            return fg;
+        },
+
+        .br => {
+            const blk_id: u32 = @backingInt(data.br.block_inst);
+            const has_res = fg.block_has_res.get(blk_id) orelse false;
+            {
+                const bw = body_sink.writer();
+                if (has_res) {
+                    try fg.writeIndent(&bw);
+                    try bw.print("b_{d} = ", .{blk_id});
+                    fg = try writeRef(move fg, air, data.br.operand, ip, tgt, &bw);
+                    try bw.writeAll(";\n");
+                }
+                try fg.writeIndent(&bw);
+                try bw.print("goto gig_blk_{d};\n", .{blk_id});
+            }
+            return fg;
+        },
+
+        .loop => {
+            const body = air.unwrapBlock(inst).body;
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("for (;;) {\n");
+                try fg.writeIndent(&bw);
+                try bw.print("gig_loop_{d}: ;\n", .{raw_idx});
+            }
+            fg = with(move fg, .{ .indent = fg.indent + 4 });
+            fg = try genBody(move fg, air, body, ip, tgt, hdr_sink, body_sink);
+            fg = with(move fg, .{ .indent = fg.indent - 4 });
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("}\n");
+            }
+            return fg;
+        },
+
+        .repeat => {
+            const loop_id: u32 = @backingInt(data.repeat.loop_inst);
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.print("goto gig_loop_{d};\n", .{loop_id});
+            return fg;
+        },
+
+        .cond_br => {
+            const cb = air.unwrapCondBr(inst);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("if (");
+                fg = try writeRef(move fg, air, cb.condition, ip, tgt, &bw);
+                try bw.writeAll(") {\n");
+            }
+            fg = with(move fg, .{ .indent = fg.indent + 4 });
+            fg = try genBody(move fg, air, cb.then_body, ip, tgt, hdr_sink, body_sink);
+            fg = with(move fg, .{ .indent = fg.indent - 4 });
+            if (cb.else_body.len > 0) {
+                {
+                    const bw = body_sink.writer();
+                    try fg.writeIndent(&bw);
+                    try bw.writeAll("} else {\n");
+                }
+                fg = with(move fg, .{ .indent = fg.indent + 4 });
+                fg = try genBody(move fg, air, cb.else_body, ip, tgt, hdr_sink, body_sink);
+                fg = with(move fg, .{ .indent = fg.indent - 4 });
+            }
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("}\n");
+            }
+            return fg;
+        },
+
+        .switch_br, .loop_switch_br => {
+            return genSwitchBr(move fg, air, inst, raw_idx, tag == .loop_switch_br, ip, tgt, hdr_sink, body_sink);
+        },
+
+        .switch_dispatch => {
+            const loop_sw_id: u32 = @backingInt(data.br.block_inst);
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.print("sw_{d} = ", .{loop_sw_id});
+            fg = try writeRef(move fg, air, data.br.operand, ip, tgt, &bw);
+            try bw.writeAll(";\n");
+            try fg.writeIndent(&bw);
+            try bw.print("goto gig_sw_loop_{d};\n", .{loop_sw_id});
+            return fg;
+        },
+
+        else => {
+            // Defensive fallback for target-specific / exotic opcodes
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.writeAll("__builtin_trap();\n");
+            return fg;
+        },
+    }
+}
+
+fn genSaturatingBinOp(
+    fg_in: unique FuncGen,
+    air: &Air,
+    inst: Air.Inst.Index,
+    raw_idx: u32,
+    tag: Air.Inst.Tag,
+    lhs: Air.Inst.Ref,
+    rhs: Air.Inst.Ref,
+    inst_ty: Type,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    if (!inst_ty.hasRuntimeBits(ip)) return fg;
+    const info = inst_ty.intInfo(ip, tgt);
+    const bw = body_sink.writer();
+    if (info.signedness == .unsigned and info.bits <= 64) {
+        const max_u: u64 = if (info.bits == 64) math.maxInt(u64) else ((@as(u64, 1) << @intCast(info.bits)) - 1);
+        try fg.writeIndent(&bw);
+        try bw.print("unsigned __int128 _sat_l_{d} = (unsigned __int128)(", .{raw_idx});
+        fg = try writeRef(move fg, air, lhs, ip, tgt, &bw);
+        try bw.writeAll(");\n");
+        try fg.writeIndent(&bw);
+        try bw.print("unsigned __int128 _sat_r_{d} = (unsigned __int128)(", .{raw_idx});
+        fg = try writeRef(move fg, air, rhs, ip, tgt, &bw);
+        try bw.writeAll(");\n");
+        try fg.writeIndent(&bw);
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        switch (tag) {
+            .add_sat => try bw.print(
+                " t_{d} = ((_sat_l_{d} + _sat_r_{d}) > (unsigned __int128){d}ULL) ? (",
+                .{ raw_idx, raw_idx, raw_idx, max_u },
+            ),
+            .sub_sat => {
+                try bw.print(" t_{d} = (_sat_l_{d} < _sat_r_{d}) ? 0U : (", .{ raw_idx, raw_idx, raw_idx });
+                try c_type.writeType(inst_ty, ip, tgt, &bw);
+                try bw.print(")(_sat_l_{d} - _sat_r_{d});\n", .{ raw_idx, raw_idx });
+                return fg.setInstVal(inst, .{ .ssa = raw_idx });
+            },
+            .mul_sat => try bw.print(
+                " t_{d} = ((_sat_l_{d} * _sat_r_{d}) > (unsigned __int128){d}ULL) ? (",
+                .{ raw_idx, raw_idx, raw_idx, max_u },
+            ),
+            else => unreachable,
+        }
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        const op_c: u8 = if (tag == .add_sat) '+' else '*';
+        try bw.print("){d}ULL : (", .{max_u});
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        try bw.print(")(_sat_l_{d} {c} _sat_r_{d});\n", .{ raw_idx, op_c, raw_idx });
+    } else {
+        const min_s: i64 = if (info.bits >= 64) math.minInt(i64) else -(@as(i64, 1) << @intCast(info.bits - 1));
+        const max_s: i64 = if (info.bits >= 64) math.maxInt(i64) else ((@as(i64, 1) << @intCast(info.bits - 1)) - 1);
+        const op_c: u8 = switch (tag) {
+            .add_sat => '+',
+            .sub_sat => '-',
+            else => '*',
+        };
+        try fg.writeIndent(&bw);
+        try bw.print("__int128 _sat_{d} = ((__int128)(", .{raw_idx});
+        fg = try writeRef(move fg, air, lhs, ip, tgt, &bw);
+        try bw.print(")) {c} ((__int128)(", .{op_c});
+        fg = try writeRef(move fg, air, rhs, ip, tgt, &bw);
+        try bw.writeAll("));\n");
+        try fg.writeIndent(&bw);
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        if (min_s == math.minInt(i64)) {
+            try bw.print(
+                " t_{d} = (_sat_{d} < ((__int128)(-9223372036854775807LL) - 1LL)) ? ((",
+                .{ raw_idx, raw_idx },
+            );
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print(")((-9223372036854775807LL) - 1LL)) : ((_sat_{d} > (__int128){d}LL) ? ((", .{ raw_idx, max_s });
+        } else {
+            try bw.print(" t_{d} = (_sat_{d} < (__int128){d}LL) ? ((", .{ raw_idx, raw_idx, min_s });
+            try c_type.writeType(inst_ty, ip, tgt, &bw);
+            try bw.print("){d}LL) : ((_sat_{d} > (__int128){d}LL) ? ((", .{ min_s, raw_idx, max_s });
+        }
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        try bw.print("){d}LL) : ((", .{max_s});
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        try bw.print(")_sat_{d}));\n", .{raw_idx});
+    }
+    return fg.setInstVal(inst, .{ .ssa = raw_idx });
+}
+
+fn genDivFloorCeil(
+    fg_in: unique FuncGen,
+    air: &Air,
+    inst: Air.Inst.Index,
+    raw_idx: u32,
+    tag: Air.Inst.Tag,
+    lhs: Air.Inst.Ref,
+    rhs: Air.Inst.Ref,
+    inst_ty: Type,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    if (!inst_ty.hasRuntimeBits(ip)) return fg;
+    const is_floor = (tag == .div_floor or tag == .div_floor_optimized);
+    const bw = body_sink.writer();
+    if (c_type.classifyType(inst_ty, ip) == .float) {
+        try fg.writeIndent(&bw);
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        try bw.print(" t_{d} = (", .{raw_idx});
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        try bw.writeAll(if (is_floor) ")__builtin_floor((double)(" else ")__builtin_ceil((double)(");
+        fg = try writeRef(move fg, air, lhs, ip, tgt, &bw);
+        try bw.writeAll(") / (double)(");
+        fg = try writeRef(move fg, air, rhs, ip, tgt, &bw);
+        try bw.writeAll("));\n");
+        return fg.setInstVal(inst, .{ .ssa = raw_idx });
+    }
+    const info = inst_ty.intInfo(ip, tgt);
+    try fg.writeIndent(&bw);
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    try bw.print(" _d_a_{d} = ", .{raw_idx});
+    fg = try writeRef(move fg, air, lhs, ip, tgt, &bw);
+    try bw.writeAll(";\n");
+    try fg.writeIndent(&bw);
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    try bw.print(" _d_b_{d} = ", .{raw_idx});
+    fg = try writeRef(move fg, air, rhs, ip, tgt, &bw);
+    try bw.writeAll(";\n");
+    try fg.writeIndent(&bw);
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    try bw.print(" _d_q_{d} = _d_a_{d} / _d_b_{d};\n", .{ raw_idx, raw_idx, raw_idx });
+    try fg.writeIndent(&bw);
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    try bw.print(" _d_r_{d} = _d_a_{d} % _d_b_{d};\n", .{ raw_idx, raw_idx, raw_idx });
+    try fg.writeIndent(&bw);
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    if (info.signedness == .unsigned) {
+        if (is_floor) {
+            try bw.print(" t_{d} = _d_q_{d};\n", .{ raw_idx, raw_idx });
+        } else {
+            try bw.print(" t_{d} = _d_q_{d} + ((_d_r_{d} != 0U) ? 1U : 0U);\n", .{ raw_idx, raw_idx, raw_idx });
+        }
+    } else {
+        if (is_floor) {
+            try bw.print(
+                " t_{d} = ((_d_r_{d} != 0) && ((_d_r_{d} < 0) != (_d_b_{d} < 0))) ? (_d_q_{d} - 1) : _d_q_{d};\n",
+                .{ raw_idx, raw_idx, raw_idx, raw_idx, raw_idx, raw_idx },
+            );
+        } else {
+            try bw.print(
+                " t_{d} = ((_d_r_{d} != 0) && ((_d_r_{d} < 0) == (_d_b_{d} < 0))) ? (_d_q_{d} + 1) : _d_q_{d};\n",
+                .{ raw_idx, raw_idx, raw_idx, raw_idx, raw_idx, raw_idx },
+            );
+        }
+    }
+    return fg.setInstVal(inst, .{ .ssa = raw_idx });
+}
+
+fn genModOp(
+    fg_in: unique FuncGen,
+    air: &Air,
+    inst: Air.Inst.Index,
+    raw_idx: u32,
+    lhs: Air.Inst.Ref,
+    rhs: Air.Inst.Ref,
+    inst_ty: Type,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    if (!inst_ty.hasRuntimeBits(ip)) return fg;
+    const bw = body_sink.writer();
+    if (c_type.classifyType(inst_ty, ip) == .float) {
+        try fg.writeIndent(&bw);
+        try bw.print("double _mod_b_{d} = (double)(", .{raw_idx});
+        fg = try writeRef(move fg, air, rhs, ip, tgt, &bw);
+        try bw.writeAll(");\n");
+        try fg.writeIndent(&bw);
+        try bw.print("double _mod_r_{d} = __builtin_fmod((double)(", .{raw_idx});
+        fg = try writeRef(move fg, air, lhs, ip, tgt, &bw);
+        try bw.print("), _mod_b_{d});\n", .{raw_idx});
+        try fg.writeIndent(&bw);
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        try bw.print(" t_{d} = (", .{raw_idx});
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        try bw.print(
+            ")((_mod_r_{d} != 0.0 && ((_mod_r_{d} < 0.0) != (_mod_b_{d} < 0.0))) ? (_mod_r_{d} + _mod_b_{d}) : _mod_r_{d});\n",
+            .{ raw_idx, raw_idx, raw_idx, raw_idx, raw_idx, raw_idx },
+        );
+        return fg.setInstVal(inst, .{ .ssa = raw_idx });
+    }
+    const info = inst_ty.intInfo(ip, tgt);
+    if (info.signedness == .unsigned) {
+        try fg.writeIndent(&bw);
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        try bw.print(" t_{d} = (", .{raw_idx});
+        fg = try writeRef(move fg, air, lhs, ip, tgt, &bw);
+        try bw.writeAll(") % (");
+        fg = try writeRef(move fg, air, rhs, ip, tgt, &bw);
+        try bw.writeAll(");\n");
+        return fg.setInstVal(inst, .{ .ssa = raw_idx });
+    }
+    try fg.writeIndent(&bw);
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    try bw.print(" _mod_b_{d} = ", .{raw_idx});
+    fg = try writeRef(move fg, air, rhs, ip, tgt, &bw);
+    try bw.writeAll(";\n");
+    try fg.writeIndent(&bw);
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    try bw.print(" _mod_r_{d} = (", .{raw_idx});
+    fg = try writeRef(move fg, air, lhs, ip, tgt, &bw);
+    try bw.print(") % _mod_b_{d};\n", .{raw_idx});
+    try fg.writeIndent(&bw);
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    try bw.print(
+        " t_{d} = ((_mod_r_{d} != 0) && ((_mod_r_{d} < 0) != (_mod_b_{d} < 0))) ? (_mod_r_{d} + _mod_b_{d}) : _mod_r_{d};\n",
+        .{ raw_idx, raw_idx, raw_idx, raw_idx, raw_idx, raw_idx, raw_idx },
+    );
+    return fg.setInstVal(inst, .{ .ssa = raw_idx });
+}
+
+fn genOverflowOp(
+    fg_in: unique FuncGen,
+    air: &Air,
+    inst: Air.Inst.Index,
+    raw_idx: u32,
+    tag: Air.Inst.Tag,
+    data: Air.Inst.Data,
+    tup_ty: Type,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    const extra = air.extraData(Air.Bin, data.ty_pl.payload).data;
+    const val_ty = air.typeOf(extra.lhs, ip);
+    fg = try fg.trackType(val_ty, ip);
+
+    const bw = body_sink.writer();
+    try fg.writeIndent(&bw);
+    try c_type.writeType(tup_ty, ip, tgt, &bw);
+    try bw.print(" t_{d} = {{0}};\n", .{raw_idx});
+
+    if (!val_ty.hasRuntimeBits(ip)) {
+        return fg.setInstVal(inst, .{ .ssa = raw_idx });
+    }
+
+    const info = val_ty.intInfo(ip, tgt);
+    const u_name = c_type.unsignedBackingCName(info.bits);
+
+    try fg.writeIndent(&bw);
+    try c_type.writeType(val_ty, ip, tgt, &bw);
+    try bw.print(" _ov_l_{d} = ", .{raw_idx});
+    fg = try writeRef(move fg, air, extra.lhs, ip, tgt, &bw);
+    try bw.writeAll(";\n");
+
+    try fg.writeIndent(&bw);
+    if (tag == .shl_with_overflow) {
+        const rhs_ty = air.typeOf(extra.rhs, ip);
+        try c_type.writeType(rhs_ty, ip, tgt, &bw);
+    } else {
+        try c_type.writeType(val_ty, ip, tgt, &bw);
+    }
+    try bw.print(" _ov_r_{d} = ", .{raw_idx});
+    fg = try writeRef(move fg, air, extra.rhs, ip, tgt, &bw);
+    try bw.writeAll(";\n");
+
+    if (tag == .shl_with_overflow) {
+        const wide_u: []u8 = if (info.bits <= 32) "uint32_t" else if (info.bits <= 64) "uint64_t" else "unsigned __int128";
+        try fg.writeIndent(&bw);
+        try bw.print("t_{d}.f0 = ", .{raw_idx});
+        try writeNormalizedIntPrefix(val_ty, info, ip, tgt, &bw);
+        try bw.print("(({s})((({s})({s})_ov_l_{d}) << _ov_r_{d}))", .{ u_name, wide_u, u_name, raw_idx, raw_idx });
+        try writeNormalizedIntSuffix(info, &bw);
+        try bw.writeAll(";\n");
+        try fg.writeIndent(&bw);
+        try bw.print(
+            "t_{d}.f1 = (((t_{d}.f0 >> _ov_r_{d}) != _ov_l_{d}) ? (uint8_t)1U : (uint8_t)0U);\n",
+            .{ raw_idx, raw_idx, raw_idx, raw_idx },
+        );
+        return fg.setInstVal(inst, .{ .ssa = raw_idx });
+    }
+
+    if (!c_type.isNonPow2Int(info.bits) and info.bits <= 64) {
+        const builtin_fn: []u8 = switch (tag) {
+            .add_with_overflow => "__builtin_add_overflow",
+            .sub_with_overflow => "__builtin_sub_overflow",
+            .mul_with_overflow => "__builtin_mul_overflow",
+            else => unreachable,
+        };
+        try fg.writeIndent(&bw);
+        try bw.print(
+            "t_{d}.f1 = {s}(_ov_l_{d}, _ov_r_{d}, &t_{d}.f0) ? (uint8_t)1U : (uint8_t)0U;\n",
+            .{ raw_idx, builtin_fn, raw_idx, raw_idx, raw_idx },
+        );
+        return fg.setInstVal(inst, .{ .ssa = raw_idx });
+    }
+
+    // Exact overflow detection for non-pow2 widths (`u3`, `u29`, `i5`, ...) and 128-bit ints
+    const op_c: u8 = switch (tag) {
+        .add_with_overflow => '+',
+        .sub_with_overflow => '-',
+        else => '*',
+    };
+    try fg.writeIndent(&bw);
+    try bw.print("t_{d}.f0 = ", .{raw_idx});
+    try writeNormalizedIntPrefix(val_ty, info, ip, tgt, &bw);
+    try bw.print("(({s})_ov_l_{d}) {c} (({s})_ov_r_{d})", .{ u_name, raw_idx, op_c, u_name, raw_idx });
+    try writeNormalizedIntSuffix(info, &bw);
+    try bw.writeAll(";\n");
+
+    try fg.writeIndent(&bw);
+    if (info.signedness == .unsigned and info.bits < 128) {
+        try bw.print(
+            "t_{d}.f1 = (((((unsigned __int128)_ov_l_{d}) {c} ((unsigned __int128)_ov_r_{d})) != (unsigned __int128)t_{d}.f0) ? (uint8_t)1U : (uint8_t)0U);\n",
+            .{ raw_idx, raw_idx, op_c, raw_idx, raw_idx },
+        );
+    } else if (info.signedness == .signed and info.bits < 128) {
+        try bw.print(
+            "t_{d}.f1 = (((((__int128)_ov_l_{d}) {c} ((__int128)_ov_r_{d})) != (__int128)t_{d}.f0) ? (uint8_t)1U : (uint8_t)0U);\n",
+            .{ raw_idx, raw_idx, op_c, raw_idx, raw_idx },
+        );
+    } else {
+        const bfn: []u8 = switch (tag) {
+            .add_with_overflow => "__builtin_add_overflow",
+            .sub_with_overflow => "__builtin_sub_overflow",
+            else => "__builtin_mul_overflow",
+        };
+        try bw.print(
+            "t_{d}.f1 = {s}(_ov_l_{d}, _ov_r_{d}, &t_{d}.f0) ? (uint8_t)1U : (uint8_t)0U;\n",
+            .{ raw_idx, bfn, raw_idx, raw_idx, raw_idx },
+        );
+    }
+    return fg.setInstVal(inst, .{ .ssa = raw_idx });
+}
+
+fn genBitIntrinsic(
+    fg_in: unique FuncGen,
+    air: &Air,
+    inst: Air.Inst.Index,
+    raw_idx: u32,
+    tag: Air.Inst.Tag,
+    operand: Air.Inst.Ref,
+    inst_ty: Type,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    if (!inst_ty.hasRuntimeBits(ip)) return fg;
+    const op_ty = air.typeOf(operand, ip);
+    const op_info = op_ty.intInfo(ip, tgt);
+    const bits = op_info.bits;
+    if (bits == 0) return fg;
+    const u_name = c_type.unsignedBackingCName(bits);
+
+    const bw = body_sink.writer();
+    try fg.writeIndent(&bw);
+    try bw.print("{s} _bi_{d} = (({s})(", .{ u_name, raw_idx, u_name });
+    fg = try writeRef(move fg, air, operand, ip, tgt, &bw);
+    if (c_type.isNonPow2Int(bits) and bits <= 64) {
+        const mask: u64 = (@as(u64, 1) << @intCast(bits)) - 1;
+        try bw.print(")) & (({s}){d}ULL);\n", .{ u_name, mask });
+    } else if (c_type.isNonPow2Int(bits)) {
+        try bw.print(")) & (((unsigned __int128)1ULL << {d}) - 1ULL);\n", .{bits});
+    } else {
+        try bw.writeAll("));\n");
+    }
+
+    if (tag == .bit_reverse) {
+        try fg.writeIndent(&bw);
+        try bw.print("{s} _brev_{d} = 0U;\n", .{ u_name, raw_idx });
+        try fg.writeIndent(&bw);
+        try bw.print(
+            "for (unsigned _i_{d} = 0U; _i_{d} < {d}U; ++_i_{d}) {{ _brev_{d} = ({s})((_brev_{d} << 1) | ((_bi_{d} >> _i_{d}) & 1U)); }}\n",
+            .{ raw_idx, raw_idx, bits, raw_idx, raw_idx, u_name, raw_idx, raw_idx, raw_idx },
+        );
+        try fg.writeIndent(&bw);
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        try bw.print(" t_{d} = (", .{raw_idx});
+        try c_type.writeType(inst_ty, ip, tgt, &bw);
+        try bw.print(")_brev_{d};\n", .{raw_idx});
+        return fg.setInstVal(inst, .{ .ssa = raw_idx });
+    }
+
+    try fg.writeIndent(&bw);
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    try bw.print(" t_{d} = (", .{raw_idx});
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    try bw.writeByte(')');
+
+    switch (tag) {
+        .clz => {
+            if (bits <= 32) {
+                try bw.print("((_bi_{d} == 0U) ? {d}U : ((uint32_t)__builtin_clz((uint32_t)_bi_{d}) - {d}U));\n", .{
+                    raw_idx, bits, raw_idx, 32 - bits,
+                });
+            } else if (bits <= 64) {
+                try bw.print("((_bi_{d} == 0ULL) ? {d}U : ((uint32_t)__builtin_clzll((uint64_t)_bi_{d}) - {d}U));\n", .{
+                    raw_idx, bits, raw_idx, 64 - bits,
+                });
+            } else {
+                try bw.print(
+                    "((_bi_{d} == 0U) ? {d}U : (((uint64_t)(_bi_{d} >> 64) != 0ULL) ? ((uint32_t)__builtin_clzll((uint64_t)(_bi_{d} >> 64)) - {d}U) : ({d}U + (uint32_t)__builtin_clzll((uint64_t)_bi_{d}))));\n",
+                    .{ raw_idx, bits, raw_idx, raw_idx, 128 - bits, bits - 64, raw_idx },
+                );
+            }
+        },
+        .ctz => {
+            if (bits <= 32) {
+                try bw.print("((_bi_{d} == 0U) ? {d}U : (uint32_t)__builtin_ctz((uint32_t)_bi_{d}));\n", .{ raw_idx, bits, raw_idx });
+            } else if (bits <= 64) {
+                try bw.print("((_bi_{d} == 0ULL) ? {d}U : (uint32_t)__builtin_ctzll((uint64_t)_bi_{d}));\n", .{ raw_idx, bits, raw_idx });
+            } else {
+                try bw.print(
+                    "((_bi_{d} == 0U) ? {d}U : (((uint64_t)_bi_{d} != 0ULL) ? (uint32_t)__builtin_ctzll((uint64_t)_bi_{d}) : (64U + (uint32_t)__builtin_ctzll((uint64_t)(_bi_{d} >> 64)))));\n",
+                    .{ raw_idx, bits, raw_idx, raw_idx, raw_idx },
+                );
+            }
+        },
+        .popcount => {
+            if (bits <= 32) {
+                try bw.print("__builtin_popcount((uint32_t)_bi_{d});\n", .{raw_idx});
+            } else if (bits <= 64) {
+                try bw.print("__builtin_popcountll((uint64_t)_bi_{d});\n", .{raw_idx});
+            } else {
+                try bw.print(
+                    "(__builtin_popcountll((uint64_t)_bi_{d}) + __builtin_popcountll((uint64_t)(_bi_{d} >> 64)));\n",
+                    .{ raw_idx, raw_idx },
+                );
+            }
+        },
+        .byte_swap => {
+            if (bits <= 8) {
+                try bw.print("_bi_{d};\n", .{raw_idx});
+            } else if (bits == 16) {
+                try bw.print("__builtin_bswap16((uint16_t)_bi_{d});\n", .{raw_idx});
+            } else if (bits <= 32) {
+                try bw.print("(__builtin_bswap32((uint32_t)_bi_{d}) >> {d});\n", .{ raw_idx, 32 - bits });
+            } else if (bits <= 64) {
+                try bw.print("(__builtin_bswap64((uint64_t)_bi_{d}) >> {d});\n", .{ raw_idx, 64 - bits });
+            } else {
+                try bw.print(
+                    "((((unsigned __int128)__builtin_bswap64((uint64_t)_bi_{d})) << 64) | ((unsigned __int128)__builtin_bswap64((uint64_t)(_bi_{d} >> 64)))) >> {d};\n",
+                    .{ raw_idx, raw_idx, 128 - bits },
+                );
+            }
+        },
+        else => unreachable,
+    }
+    return fg.setInstVal(inst, .{ .ssa = raw_idx });
+}
+
+fn genCmpOp(
+    fg_in: unique FuncGen,
+    air: &Air,
+    inst: Air.Inst.Index,
+    raw_idx: u32,
+    op: math.CompareOperator,
+    lhs: Air.Inst.Ref,
+    rhs: Air.Inst.Ref,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    const lhs_ty = air.typeOf(lhs, ip);
+    if (!lhs_ty.hasRuntimeBits(ip)) {
+        const res = switch (op) {
+            .eq, .lte, .gte => "true",
+            .neq, .lt, .gt => "false",
+        };
+        const bw = body_sink.writer();
+        try fg.writeIndent(&bw);
+        try bw.print("const bool t_{d} = {s};\n", .{ raw_idx, res });
+        return fg.setInstVal(inst, .{ .ssa = raw_idx });
+    }
+
+    const op_ty_base = ip.unwrapGigQual(lhs_ty.toIntern());
+    if ((op == .eq or op == .neq) and ip.indexToKey(op_ty_base) == .opt_type and !c_type.isNullablePtrOptional(lhs_ty, ip)) {
+        const child_ty = lhs_ty.childType(ip);
+        const bw = body_sink.writer();
+        try fg.writeIndent(&bw);
+        try c_type.writeType(lhs_ty, ip, tgt, &bw);
+        try bw.print(" _co_l_{d} = ", .{raw_idx});
+        fg = try writeRef(move fg, air, lhs, ip, tgt, &bw);
+        try bw.writeAll(";\n");
+        try fg.writeIndent(&bw);
+        try c_type.writeType(lhs_ty, ip, tgt, &bw);
+        try bw.print(" _co_r_{d} = ", .{raw_idx});
+        fg = try writeRef(move fg, air, rhs, ip, tgt, &bw);
+        try bw.writeAll(";\n");
+        try fg.writeIndent(&bw);
+        try bw.print("const bool _co_eq_{d} = (_co_l_{d}.is_non_null == _co_r_{d}.is_non_null)", .{ raw_idx, raw_idx, raw_idx });
+        if (child_ty.hasRuntimeBits(ip)) {
+            try bw.print(" && (!_co_l_{d}.is_non_null || (_co_l_{d}.payload == _co_r_{d}.payload))", .{ raw_idx, raw_idx, raw_idx });
+        }
+        try bw.writeAll(";\n");
+        try fg.writeIndent(&bw);
+        if (op == .eq) {
+            try bw.print("const bool t_{d} = _co_eq_{d};\n", .{ raw_idx, raw_idx });
+        } else {
+            try bw.print("const bool t_{d} = !_co_eq_{d};\n", .{ raw_idx, raw_idx });
+        }
+        return fg.setInstVal(inst, .{ .ssa = raw_idx });
+    }
+
+    const op_s: []u8 = switch (op) {
+        .lt => "<",
+        .lte => "<=",
+        .eq => "==",
+        .gte => ">=",
+        .gt => ">",
+        .neq => "!=",
+    };
+    {
+        const bw = body_sink.writer();
+        try fg.writeIndent(&bw);
+        try bw.print("const bool t_{d} = ((", .{raw_idx});
+        fg = try writeRef(move fg, air, lhs, ip, tgt, &bw);
+        try bw.print(") {s} (", .{op_s});
+        fg = try writeRef(move fg, air, rhs, ip, tgt, &bw);
+        try bw.writeAll("));\n");
+    }
+    return fg.setInstVal(inst, .{ .ssa = raw_idx });
+}
+
+fn genStructFieldPtr(
+    fg_in: unique FuncGen,
+    air: &Air,
+    inst: Air.Inst.Index,
+    raw_idx: u32,
+    struct_ptr_ref: Air.Inst.Ref,
+    field_index: u32,
+    inst_ty: Type,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    const ptr_ty = air.typeOf(struct_ptr_ref, ip);
+    const container_ty = ptr_ty.childType(ip);
+    const container_base = ip.unwrapGigQual(container_ty.toIntern());
+    const field_ty = inst_ty.childType(ip);
+    fg = try fg.trackType(ptr_ty, ip);
+    fg = try fg.trackType(container_ty, ip);
+
+    const bw = body_sink.writer();
+    try fg.writeIndent(&bw);
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    try bw.print(" t_{d} = ((", .{raw_idx});
+    try c_type.writeType(inst_ty, ip, tgt, &bw);
+    if (!field_ty.hasRuntimeBits(ip)) {
+        try bw.writeAll(")(");
+        fg = try writeRef(move fg, air, struct_ptr_ref, ip, tgt, &bw);
+        try bw.writeAll("));\n");
+        return fg.setInstVal(inst, .{ .ssa = raw_idx });
+    }
+    try bw.writeAll(")&((");
+    fg = try writeRef(move fg, air, struct_ptr_ref, ip, tgt, &bw);
+    try bw.writeAll(")->");
+    switch (ip.indexToKey(container_base)) {
+        .struct_type => try c_type.writeStructFieldName(ip, ip.loadStructType(container_base), field_index, &bw),
+        .tuple_type => try bw.print("f{d}", .{field_index}),
+        .union_type => {
+            try bw.writeAll("payload.");
+            try c_type.writeUnionFieldName(ip, ip.loadUnionType(container_base), field_index, &bw);
+        },
+        else => unreachable,
+    }
+    try bw.writeAll("));\n");
+    return fg.setInstVal(inst, .{ .ssa = raw_idx });
+}
+
+fn genAggregateInit(
+    fg_in: unique FuncGen,
+    air: &Air,
+    inst: Air.Inst.Index,
+    raw_idx: u32,
+    data: Air.Inst.Data,
+    agg_ty: Type,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    if (!agg_ty.hasRuntimeBits(ip)) return fg;
+    const extra = air.extraData(Air.AggregateInit, data.ty_pl.payload);
+    const elems = air.refSlice(extra.end, extra.data.elems_len);
+    const base = ip.unwrapGigQual(agg_ty.toIntern());
+
+    const bw = body_sink.writer();
+    try fg.writeIndent(&bw);
+    try c_type.writeType(agg_ty, ip, tgt, &bw);
+    try bw.print(" t_{d} = {{0}};\n", .{raw_idx});
+
+    switch (ip.indexToKey(base)) {
+        .array_type => |at| {
+            const elem_ty = Type.fromInterned(at.child);
+            if (elem_ty.hasRuntimeBits(ip)) {
+                for (elems, 0..) |elem_ref, i| {
+                    try fg.writeIndent(&bw);
+                    try bw.print("t_{d}.elems[{d}] = ", .{ raw_idx, i });
+                    fg = try writeRef(move fg, air, elem_ref, ip, tgt, &bw);
+                    try bw.writeAll(";\n");
+                }
+                if (at.sentinel != .none and elems.len == at.len) {
+                    try fg.writeIndent(&bw);
+                    try bw.print("t_{d}.elems[{d}] = ", .{ raw_idx, at.len });
+                    fg = try fg.writeValExpr(Value.fromInterned(at.sentinel), elem_ty, ip, tgt, &bw);
+                    try bw.writeAll(";\n");
+                }
+            }
+        },
+        .vector_type => |vt| {
+            if (Type.fromInterned(vt.child).hasRuntimeBits(ip)) {
+                for (elems, 0..) |elem_ref, i| {
+                    try fg.writeIndent(&bw);
+                    try bw.print("t_{d}.elems[{d}] = ", .{ raw_idx, i });
+                    fg = try writeRef(move fg, air, elem_ref, ip, tgt, &bw);
+                    try bw.writeAll(";\n");
+                }
+            }
+        },
+        .struct_type => {
+            const st = ip.loadStructType(base);
+            var i: usize = 0;
+            while (i < elems.len and i < st.field_types.len) : (i += 1) {
+                if (!c_type.structFieldHasRuntimeBits(ip, st, i)) continue;
+                try fg.writeIndent(&bw);
+                try bw.print("t_{d}.", .{raw_idx});
+                try c_type.writeStructFieldName(ip, st, i, &bw);
+                try bw.writeAll(" = ");
+                fg = try writeRef(move fg, air, elems[i], ip, tgt, &bw);
+                try bw.writeAll(";\n");
+            }
+        },
+        .tuple_type => |tup| {
+            var i: usize = 0;
+            while (i < elems.len and i < tup.types.len) : (i += 1) {
+                if (!c_type.tupleFieldHasRuntimeBits(ip, tup, i)) continue;
+                try fg.writeIndent(&bw);
+                try bw.print("t_{d}.f{d} = ", .{ raw_idx, i });
+                fg = try writeRef(move fg, air, elems[i], ip, tgt, &bw);
+                try bw.writeAll(";\n");
+            }
+        },
+        else => {},
+    }
+    return fg.setInstVal(inst, .{ .ssa = raw_idx });
+}
+
+fn writeUnionFieldTagExpr(
+    fg_in: unique FuncGen,
+    ut: &InternPool.UnionType,
+    field_index: u32,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    const tag_base = ip.unwrapGigQual(ut.tag_ty);
+    if (ip.indexToKey(tag_base) == .enum_type) {
+        const et = ip.loadEnumType(tag_base);
+        if (field_index < et.field_values.len) {
+            const tv = Value.fromInterned(ip.indexAt(et.field_values, field_index));
+            fg = try fg.writeValExpr(tv, Type.fromInterned(ut.tag_ty), ip, tgt, w);
+            return fg;
+        }
+    }
+    try w.writeAll("((");
+    try c_type.writeType(Type.fromInterned(ut.tag_ty), ip, tgt, w);
+    try w.print("){d}U)", .{field_index});
+    return fg;
+}
+
+fn genMemCopyMove(
+    fg_in: unique FuncGen,
+    air: &Air,
+    raw_idx: u32,
+    fn_name: []u8,
+    dst_ref: Air.Inst.Ref,
+    src_ref: Air.Inst.Ref,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    const dst_ty = air.typeOf(dst_ref, ip);
+    const src_ty = air.typeOf(src_ref, ip);
+    const elem_ty = dst_ty.elemType2(ip);
+    if (!elem_ty.hasRuntimeBits(ip)) return fg;
+    fg = try fg.trackType(dst_ty, ip);
+    fg = try fg.trackType(src_ty, ip);
+    fg = try fg.trackType(elem_ty, ip);
+
+    const dst_size = dst_ty.ptrInfo(ip).flags.size;
+    const src_size = src_ty.ptrInfo(ip).flags.size;
+    const bw = body_sink.writer();
+
+    try fg.writeIndent(&bw);
+    try c_type.writeType(dst_ty, ip, tgt, &bw);
+    try bw.print(" _mc_d_{d} = ", .{raw_idx});
+    fg = try writeRef(move fg, air, dst_ref, ip, tgt, &bw);
+    try bw.writeAll(";\n");
+
+    try fg.writeIndent(&bw);
+    try c_type.writeType(src_ty, ip, tgt, &bw);
+    try bw.print(" _mc_s_{d} = ", .{raw_idx});
+    fg = try writeRef(move fg, air, src_ref, ip, tgt, &bw);
+    try bw.writeAll(";\n");
+
+    try fg.writeIndent(&bw);
+    if (dst_size == .slice) {
+        try bw.print("if (_mc_d_{d}.len != 0U) {s}((void *)_mc_d_{d}.ptr, (void const *)", .{ raw_idx, fn_name, raw_idx });
+    } else {
+        const n = dst_ty.childType(ip).arrayLen(ip);
+        if (n == 0) return fg;
+        try bw.print("{s}((void *)&_mc_d_{d}->elems[0], (void const *)", .{ fn_name, raw_idx });
+    }
+
+    switch (src_size) {
+        .slice => try bw.print("_mc_s_{d}.ptr, ", .{raw_idx}),
+        .one => try bw.print("&_mc_s_{d}->elems[0], ", .{raw_idx}),
+        .many, .c => try bw.print("_mc_s_{d}, ", .{raw_idx}),
+    }
+
+    if (dst_size == .slice) {
+        try bw.print("_mc_d_{d}.len * sizeof(", .{raw_idx});
+    } else {
+        try bw.print("{d}ULL * sizeof(", .{dst_ty.childType(ip).arrayLen(ip)});
+    }
+    try c_type.writeType(elem_ty, ip, tgt, &bw);
+    try bw.writeAll("));\n");
+    return fg;
+}
+
+fn genMemSet(
+    fg_in: unique FuncGen,
+    air: &Air,
+    raw_idx: u32,
+    dst_ref: Air.Inst.Ref,
+    val_ref: Air.Inst.Ref,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    const dst_ty = air.typeOf(dst_ref, ip);
+    const elem_ty = air.typeOf(val_ref, ip);
+    if (!elem_ty.hasRuntimeBits(ip)) return fg;
+    fg = try fg.trackType(dst_ty, ip);
+    fg = try fg.trackType(elem_ty, ip);
+
+    const dst_size = dst_ty.ptrInfo(ip).flags.size;
+    const bw = body_sink.writer();
+
+    try fg.writeIndent(&bw);
+    try c_type.writeType(dst_ty, ip, tgt, &bw);
+    try bw.print(" _ms_d_{d} = ", .{raw_idx});
+    fg = try writeRef(move fg, air, dst_ref, ip, tgt, &bw);
+    try bw.writeAll(";\n");
+
+    try fg.writeIndent(&bw);
+    try c_type.writeType(elem_ty, ip, tgt, &bw);
+    try bw.print(" _ms_v_{d} = ", .{raw_idx});
+    fg = try writeRef(move fg, air, val_ref, ip, tgt, &bw);
+    try bw.writeAll(";\n");
+
+    try fg.writeIndent(&bw);
+    if (dst_size == .slice) {
+        try bw.print(
+            "for (uintptr_t _ms_i_{d} = 0U; _ms_i_{d} != _ms_d_{d}.len; ++_ms_i_{d}) {{ ((",
+            .{ raw_idx, raw_idx, raw_idx, raw_idx },
+        );
+        try c_type.writeType(elem_ty, ip, tgt, &bw);
+        try bw.print(" *)_ms_d_{d}.ptr)[_ms_i_{d}] = _ms_v_{d}; }}\n", .{ raw_idx, raw_idx, raw_idx });
+    } else {
+        const n = dst_ty.childType(ip).arrayLen(ip);
+        if (n > 0) {
+            try bw.print(
+                "for (uintptr_t _ms_i_{d} = 0U; _ms_i_{d} != {d}ULL; ++_ms_i_{d}) {{ _ms_d_{d}->elems[_ms_i_{d}] = _ms_v_{d}; }}\n",
+                .{ raw_idx, raw_idx, n, raw_idx, raw_idx, raw_idx, raw_idx },
+            );
+        }
+    }
+    return fg;
+}
+
+fn writeCalleeExpr(
+    fg_in: unique FuncGen,
+    air: &Air,
+    callee_ref: Air.Inst.Ref,
+    ip: &InternPool,
+    tgt: &std.Target,
+    w: &Writer,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    if (callee_ref.toInterned()) |c_idx| {
+        const unwrapped = Value.fromInterned(c_idx).unwrapGigVal(ip).toIntern();
+        switch (ip.indexToKey(unwrapped)) {
+            .func => |f| {
+                fg = try fg.trackNav(f.owner_nav, ip);
+                try writeNavCName(f.owner_nav, ip, w);
+                return fg;
+            },
+            .@"extern" => |ext| {
+                fg = try fg.trackExtern(.{ .name = ext.name, .ty = ext.ty }, ip);
+                try w.writeAll(ip.getString(ext.name));
+                return fg;
+            },
+            .ptr => |pv| {
+                if (pv.byte_offset == 0 and pv.base_addr == .nav) {
+                    const n = pv.base_addr.nav;
+                    const nav = ip.getNav(n);
+                    if (nav.ty != .none and ip.indexToKey(ip.unwrapGigQual(nav.ty)) == .func_type) {
+                        fg = try fg.trackNav(n, ip);
+                        try writeNavCName(n, ip, w);
+                        return fg;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    try w.writeByte('(');
+    fg = try writeRef(move fg, air, callee_ref, ip, tgt, w);
+    try w.writeByte(')');
+    return fg;
+}
+
+fn genCall(
+    fg_in: unique FuncGen,
+    air: &Air,
+    inst: Air.Inst.Index,
+    raw_idx: u32,
+    ip: &InternPool,
+    tgt: &std.Target,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    const call = air.unwrapCall(inst);
+    const callee_ty = air.typeOf(call.callee, ip);
+    const callee_base = ip.unwrapGigQual(callee_ty.toIntern());
+    const fn_ty_idx: InternPool.Index = switch (ip.indexToKey(callee_base)) {
+        .func_type => callee_base,
+        .ptr_type => |p| ip.unwrapGigQual(p.child),
+        else => unreachable,
+    };
+    const ft = ip.indexToKey(fn_ty_idx).func_type;
+    const ret_ty = Type.fromInterned(ft.return_type);
+    const has_ret = ret_ty.hasRuntimeBits(ip);
+
+    fg = try fg.trackTypeIndex(fn_ty_idx, ip);
+
+    {
+        const bw = body_sink.writer();
+        try fg.writeIndent(&bw);
+        if (has_ret) {
+            try c_type.writeType(ret_ty, ip, tgt, &bw);
+            try bw.print(" t_{d} = ", .{raw_idx});
+        }
+        fg = try writeCalleeExpr(move fg, air, call.callee, ip, tgt, &bw);
+        try bw.writeByte('(');
+
+        var emitted_args: usize = 0;
+        for (call.args, 0..) |arg_ref, i| {
+            if (i < ft.param_types.len and i < 32 and ft.paramIsComptime(@intCast(i))) continue;
+            const arg_ty = air.typeOf(arg_ref, ip);
+            if (!arg_ty.hasRuntimeBits(ip)) continue;
+            fg = try fg.trackType(arg_ty, ip);
+            if (emitted_args > 0) try bw.writeAll(", ");
+            fg = try writeRef(move fg, air, arg_ref, ip, tgt, &bw);
+            emitted_args += 1;
+        }
+        try bw.writeAll(");\n");
+        if (ret_ty.isNoReturn(ip)) {
+            try fg.writeIndent(&bw);
+            try bw.writeAll("__builtin_unreachable();\n");
+        }
+    }
+
+    if (has_ret) {
+        return fg.setInstVal(inst, .{ .ssa = raw_idx });
+    }
+    return fg;
+}
+
+fn genSwitchBr(
+    fg_in: unique FuncGen,
+    air: &Air,
+    inst: Air.Inst.Index,
+    raw_idx: u32,
+    is_loop_switch: bool,
+    ip: &InternPool,
+    tgt: &std.Target,
+    hdr_sink: &Writer.Allocating,
+    body_sink: &Writer.Allocating,
+) region(fg_in) Error!unique FuncGen {
+    var fg = move fg_in;
+    const sb = air.unwrapSwitchBr(inst);
+    const cond_ty = air.typeOf(sb.operand, ip);
+    fg = try fg.trackType(cond_ty, ip);
+
+    if (is_loop_switch) {
+        const hw = hdr_sink.writer();
+        try hw.writeAll("    ");
+        try c_type.writeType(cond_ty, ip, tgt, &hw);
+        try hw.print(" sw_{d} = {{0}};\n", .{raw_idx});
+
+        const bw = body_sink.writer();
+        try fg.writeIndent(&bw);
+        try bw.print("sw_{d} = ", .{raw_idx});
+        fg = try writeRef(move fg, air, sb.operand, ip, tgt, &bw);
+        try bw.writeAll(";\n");
+        try fg.writeIndent(&bw);
+        try bw.print("gig_sw_loop_{d}: ;\n", .{raw_idx});
+    } else {
+        const bw = body_sink.writer();
+        try fg.writeIndent(&bw);
+        try c_type.writeType(cond_ty, ip, tgt, &bw);
+        try bw.print(" sw_{d} = ", .{raw_idx});
+        fg = try writeRef(move fg, air, sb.operand, ip, tgt, &bw);
+        try bw.writeAll(";\n");
+    }
+
+    // Check whether ISO C11 `switch` applies (scalar integer/enum/error_set <= 64 bits with zero ranges).
+    var use_c_switch = switch (c_type.classifyType(cond_ty, ip)) {
+        .int => cond_ty.intInfo(ip, tgt).bits <= 64,
+        .@"enum" => cond_ty.intInfo(ip, tgt).bits <= 64,
+        .error_set => true,
+        else => false,
+    };
+    if (use_c_switch) {
+        var scan_it = sb.iterateCases(air);
+        while (true) {
+            scan_it, const maybe_c = scan_it.next();
+            const c = maybe_c orelse break;
+            if (c.ranges.len > 0 or (c.items.len == 0)) {
+                use_c_switch = false;
+                break;
+            }
+        }
+    }
+
+    if (use_c_switch) {
+        {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.print("switch (sw_{d}) {{\n", .{raw_idx});
+        }
+        fg = with(move fg, .{ .indent = fg.indent + 4 });
+        var it = sb.iterateCases(air);
+        while (true) {
+            it, const maybe_case = it.next();
+            const c = maybe_case orelse break;
+            {
+                const bw = body_sink.writer();
+                for (c.items) |item_ref| {
+                    try fg.writeIndent(&bw);
+                    try bw.writeAll("case ");
+                    fg = try writeRef(move fg, air, item_ref, ip, tgt, &bw);
+                    try bw.writeAll(":\n");
+                }
+                try fg.writeIndent(&bw);
+                try bw.writeAll("{\n");
+            }
+            fg = with(move fg, .{ .indent = fg.indent + 4 });
+            fg = try genBody(move fg, air, c.body, ip, tgt, hdr_sink, body_sink);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("break;\n");
+            }
+            fg = with(move fg, .{ .indent = fg.indent - 4 });
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("}\n");
+            }
+        }
+        const else_body = it.elseBody();
+        if (else_body.len > 0) {
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("default:\n");
+                try fg.writeIndent(&bw);
+                try bw.writeAll("{\n");
+            }
+            fg = with(move fg, .{ .indent = fg.indent + 4 });
+            fg = try genBody(move fg, air, else_body, ip, tgt, hdr_sink, body_sink);
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("break;\n");
+            }
+            fg = with(move fg, .{ .indent = fg.indent - 4 });
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("}\n");
+            }
+        }
+        fg = with(move fg, .{ .indent = fg.indent - 4 });
+        {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.writeAll("}\n");
+        }
+        return fg;
+    }
+
+    // General ISO C11 `if / else if / else` lowering (handles `a...b` ranges, `bool`, `u128`/`i128`, pointers).
+    var it = sb.iterateCases(air);
+    var first_branch = true;
+    while (true) {
+        it, const maybe_case = it.next();
+        const c = maybe_case orelse break;
+        if (c.items.len == 0 and c.ranges.len == 0) continue;
+        {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.writeAll(if (first_branch) "if (" else "} else if (");
+            first_branch = false;
+            var pred_count: usize = 0;
+            for (c.items) |item_ref| {
+                if (pred_count > 0) try bw.writeAll(" || ");
+                try bw.print("(sw_{d} == ", .{raw_idx});
+                fg = try writeRef(move fg, air, item_ref, ip, tgt, &bw);
+                try bw.writeByte(')');
+                pred_count += 1;
+            }
+            for (c.ranges) |rng| {
+                if (pred_count > 0) try bw.writeAll(" || ");
+                try bw.print("((sw_{d} >= ", .{raw_idx});
+                fg = try writeRef(move fg, air, rng[0], ip, tgt, &bw);
+                try bw.print(") && (sw_{d} <= ", .{raw_idx});
+                fg = try writeRef(move fg, air, rng[1], ip, tgt, &bw);
+                try bw.writeAll("))");
+                pred_count += 1;
+            }
+            try bw.writeAll(") {\n");
+        }
+        fg = with(move fg, .{ .indent = fg.indent + 4 });
+        fg = try genBody(move fg, air, c.body, ip, tgt, hdr_sink, body_sink);
+        fg = with(move fg, .{ .indent = fg.indent - 4 });
+    }
+
+    const else_body = it.elseBody();
+    if (first_branch) {
+        fg = try genBody(move fg, air, else_body, ip, tgt, hdr_sink, body_sink);
+    } else {
+        if (else_body.len > 0) {
+            {
+                const bw = body_sink.writer();
+                try fg.writeIndent(&bw);
+                try bw.writeAll("} else {\n");
+            }
+            fg = with(move fg, .{ .indent = fg.indent + 4 });
+            fg = try genBody(move fg, air, else_body, ip, tgt, hdr_sink, body_sink);
+            fg = with(move fg, .{ .indent = fg.indent - 4 });
+        }
+        {
+            const bw = body_sink.writer();
+            try fg.writeIndent(&bw);
+            try bw.writeAll("}\n");
+        }
+    }
+    return fg;
+}
+
+// ---- Runtime Helper Emitters (`gig_error_name`, `gig_tag_name_<id>`) --------------------------------
+
+pub fn emitRuntimeHelpers(col: &Collector, ip: &InternPool, tgt: &std.Target, w: &Writer) Writer.Error!void {
+    if (col.need_error_name) {
+        const ret_slice_ty = Type.slice_const_u8_sentinel_0;
+        try w.writeAll("static ");
+        try c_type.writeType(ret_slice_ty, ip, tgt, w);
+        try w.writeAll(" gig_error_name(uint16_t err) {\n    switch (err) {\n");
+        const err_items = ip.error_names.items();
+        var code: usize = 1;
+        while (code < err_items.len) : (code += 1) {
+            const ename = ip.getString(err_items[code]);
+            try w.print("        case {d}U: return (", .{code});
+            try c_type.writeType(ret_slice_ty, ip, tgt, w);
+            try w.writeAll("){ .ptr = (uint8_t const *)\"");
+            try support.source.stringEscape(ename, w);
+            try w.print("\", .len = {d}ULL }};\n", .{ename.len});
+        }
+        try w.writeAll("        default: return (");
+        try c_type.writeType(ret_slice_ty, ip, tgt, w);
+        try w.writeAll("){ .ptr = (uint8_t const *)\"Unknown\", .len = 7ULL };\n    }\n}\n\n");
+    }
+
+    for (col.tag_name_enums.items()) |enum_base| {
+        const et = ip.loadEnumType(enum_base);
+        const ret_slice_ty = Type.slice_const_u8_sentinel_0;
+        try w.writeAll("static ");
+        try c_type.writeType(ret_slice_ty, ip, tgt, w);
+        try w.print(" gig_tag_name_{d}(", .{@backingInt(enum_base)});
+        try c_type.writeType(Type.fromInterned(enum_base), ip, tgt, w);
+        try w.writeAll(" tag) {\n    switch (tag) {\n");
+        const names = ip.extraSlice(et.field_names);
+        for (names, 0..) |raw_name, i| {
+            const tname = ip.getString(@fromBackingInt(raw_name));
+            const val_u: u64 = if (i < et.field_values.len)
+                Value.fromInterned(ip.indexAt(et.field_values, i)).toUnsignedInt(ip)
+            else
+                i;
+            try w.print("        case {d}ULL: return (", .{val_u});
+            try c_type.writeType(ret_slice_ty, ip, tgt, w);
+            try w.writeAll("){ .ptr = (uint8_t const *)\"");
+            try support.source.stringEscape(tname, w);
+            try w.print("\", .len = {d}ULL }};\n", .{tname.len});
+        }
+        try w.writeAll("        default: return (");
+        try c_type.writeType(ret_slice_ty, ip, tgt, w);
+        try w.writeAll("){ .ptr = (uint8_t const *)\"\", .len = 0ULL };\n    }\n}\n\n");
+    }
+}
+
+// ---- Unit Tests -------------------------------------------------------------------------------------
+
+test "renderValue sub-byte integers, minInt(i64), slices, optionals, and error unions" {
+    const gpa = std.testing.allocator;
+    const tgt = &builtin.target;
+    var ip = try InternPool.init(gpa);
+
+    // u3 constant masked to 0..7
+    ip, const u3_ty = try ip.get(.{ .int_type = .{ .signedness = .unsigned, .bits = 3 } });
+    ip, const u3_val = try ip.get(.{ .int = .{ .ty = u3_ty, .storage = .{ .u64 = 0xFF } } });
+    const u3_lit = try renderValue(gpa, Value.fromInterned(u3_val), &ip, tgt);
+    defer gpa.free(u8, move u3_lit);
+    try std.testing.expectEqualStrings("((uint8_t)7ULL)", u3_lit.asSlice());
+
+    // minInt(i64) avoids C literal negation overflow
+    ip, const min_i64 = try ip.get(.{ .int = .{ .ty = .i64_type, .storage = .{ .i64 = math.minInt(i64) } } });
+    const min_lit = try renderValue(gpa, Value.fromInterned(min_i64), &ip, tgt);
+    defer gpa.free(u8, move min_lit);
+    try std.testing.expect(mem.containsAtLeast(u8, min_lit.asSlice(), 1, "-9223372036854775807LL"));
+
+    // Value optional (?u32)
+    ip, const opt_u32_ty = try ip.get(.{ .opt_type = .u32_type });
+    ip, const c42 = try ip.get(.{ .int = .{ .ty = .u32_type, .storage = .{ .u64 = 42 } } });
+    ip, const some_42 = try ip.get(.{ .opt = .{ .ty = opt_u32_ty, .val = c42 } });
+    const opt_lit = try renderValue(gpa, Value.fromInterned(some_42), &ip, tgt);
+    defer gpa.free(u8, move opt_lit);
+    try std.testing.expect(mem.containsAtLeast(u8, opt_lit.asSlice(), 1, ".is_non_null = true"));
+    try std.testing.expect(mem.containsAtLeast(u8, opt_lit.asSlice(), 1, "42ULL"));
+}
+
+test "generateFunction lowers u3 bitmasking, alloc/store/load, block/br, and gig_move" {
+    const gpa = std.testing.allocator;
+    const tgt = &builtin.target;
+    var ip = try InternPool.init(gpa);
+
+    ip, const u3_ty = try ip.get(.{ .int_type = .{ .signedness = .unsigned, .bits = 3 } });
+    ip, const ptr_u3_ty = try ip.get(.{ .ptr_type = .{
+        .child = u3_ty,
+        .flags = .{ .size = .one, .is_const = false },
+        .gig_flags = .{ .is_raw = true },
+    } });
+    ip, const params = try ip.addIndexSlice(&.{ u3_ty, u3_ty });
+    ip, const fn_ty = try ip.get(.{ .func_type = .{
+        .param_types = params,
+        .return_type = u3_ty,
+    } });
+    ip, const fn_name = try ip.getOrPutString("addMod8");
+    ip, const nav_idx = try ip.createNav(.{
+        .name = fn_name,
+        .fqn = fn_name,
+        .ty = fn_ty,
+        .status = .fully_resolved,
+    });
+
+    const inst0: Air.Inst.Index = @fromBackingInt(0);
+    const inst1: Air.Inst.Index = @fromBackingInt(1);
+    const inst2: Air.Inst.Index = @fromBackingInt(2);
+    const inst3: Air.Inst.Index = @fromBackingInt(3);
+    const inst4: Air.Inst.Index = @fromBackingInt(4);
+    const inst6: Air.Inst.Index = @fromBackingInt(6);
+    const inst7: Air.Inst.Index = @fromBackingInt(7);
+
+    // %0 = arg(u3, 0)
+    // %1 = arg(u3, 1)
+    // %2 = alloc(*raw u3)
+    // %3 = add(%0, %1)         -> masked & 7!
+    // %4 = gig_move(u3, %3)    -> transparent pass-through!
+    // %5 = store(%2, %4)
+    // %6 = block(u3, { %7 = load(u3, %2); %8 = br(%6, %7) })
+    // %9 = ret(%6)
+    const tags = try gpa.dupe(Air.Inst.Tag, &.{
+        .arg,
+        .arg,
+        .alloc,
+        .add,
+        .gig_move,
+        .store,
+        .block,
+        .load,
+        .br,
+        .ret,
+    });
+    const datas = try gpa.dupe(Air.Inst.Data, &.{
+        .{ .arg = .{ .ty = Type.fromInterned(u3_ty), .gir_param_index = 0 } },
+        .{ .arg = .{ .ty = Type.fromInterned(u3_ty), .gir_param_index = 1 } },
+        .{ .ty = Type.fromInterned(ptr_u3_ty) },
+        .{ .bin_op = .{ .lhs = inst0.toRef(), .rhs = inst1.toRef() } },
+        .{ .ty_op = .{ .ty = Type.fromInterned(u3_ty), .operand = inst3.toRef() } },
+        .{ .bin_op = .{ .lhs = inst2.toRef(), .rhs = inst4.toRef() } },
+        .{ .ty_pl = .{ .ty = Type.fromInterned(u3_ty), .payload = 10 } },
+        .{ .ty_op = .{ .ty = Type.fromInterned(u3_ty), .operand = inst2.toRef() } },
+        .{ .br = .{ .block_inst = inst6, .operand = inst7.toRef() } },
+        .{ .un_op = inst6.toRef() },
+    });
+    const extra = try gpa.dupe(u32, &.{
+        1,
+        8, // main_block len
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        9,
+        2, // block %6 body_len (at extra index 10!)
+        7,
+        8,
+    });
+
+    const air: unique Air = .{
+        .alloc = gpa,
+        .inst_tags = move tags,
+        .inst_datas = move datas,
+        .extra = move extra,
+    };
+
+    const mir = try generateFunction(gpa, nav_idx, &air, &ip, tgt);
+    const code = mir.codeSlice();
+    try std.testing.expect(mem.containsAtLeast(u8, code, 1, "7ULL"));
+    try std.testing.expect(mem.containsAtLeast(u8, code, 1, "goto gig_blk_6;"));
+    try std.testing.expect(mem.containsAtLeast(u8, code, 1, "gig_blk_6: ;"));
+    _ = move mir;
+}

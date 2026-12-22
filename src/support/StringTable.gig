@@ -1,0 +1,208 @@
+//! Interned null-terminated string pool (`StringTable`).
+//!
+//! 100% safe Gig implementation replacing Zig's `ArrayList(u8)` + `StringIndexAdapter`
+//! across `ErrorBundle`, `ZonGen`, `AstGen`, `InternPool`, and linkers.
+//! Offset `0` is pre-populated with a single NUL byte representing `""`.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+
+pub const StringTable = struct {
+    gpa: Allocator,
+    bytes_list: unique ArrayList(u8),
+    /// Open-addressing hash table: `0` = empty, otherwise `offset + 1` into `bytes_list`.
+    table: unique ArrayList(u32),
+    entry_count: usize,
+
+    pub const Error = Allocator.Error;
+
+    pub fn init(gpa: Allocator) Error!unique StringTable {
+        var list = ArrayList(u8).init(gpa);
+        list = try list.append(0); // offset 0 is empty string ""
+        return .{
+            .gpa = gpa,
+            .bytes_list = move list,
+            .table = ArrayList(u32).init(gpa),
+            .entry_count = 0,
+        };
+    }
+
+    pub fn bytesLen(self: &StringTable) usize {
+        return self.bytes_list.len;
+    }
+
+    pub fn bytesSlice(self: &StringTable) []u8 {
+        return self.bytes_list.items();
+    }
+
+    /// Look up `str` (must not contain embedded NUL bytes). Returns `0` for `""`.
+    pub fn get(self: &StringTable, str: []u8) ?u32 {
+        assert(mem.findScalar(u8, str, 0) == null);
+        if (str.len == 0) return 0;
+        const tab = self.table.items();
+        if (tab.len == 0) return null;
+        const raw_bytes = self.bytes_list.items();
+        const h = std.hash.Wyhash.hash(0, str);
+        const mask = tab.len - 1;
+        var slot: usize = @as(usize, @truncate(h)) & mask;
+        while (true) : (slot = (slot + 1) & mask) {
+            const entry = tab[slot];
+            if (entry == 0) return null;
+            const off: usize = entry - 1;
+            const existing = sliceZAt(raw_bytes, off);
+            if (mem.eql(u8, existing, str)) return @intCast(off);
+        }
+    }
+
+    /// Intern `str` (must not contain embedded NUL bytes) and return its byte offset.
+    /// Offset `0` is always returned for `""`.
+    pub fn put(self: unique StringTable, str: []u8) region(self) Error!(unique StringTable, u32) {
+        assert(mem.findScalar(u8, str, 0) == null);
+        if (str.len == 0) return .{ move self, 0 };
+
+        if (self.get(str)) |existing_off| {
+            return .{ move self, existing_off };
+        }
+
+        var st = move self;
+        if ((st.entry_count + 1) * 2 > st.table.len) {
+            st = try growTable(move st);
+        }
+
+        const gpa = st.gpa;
+        var list = move st.bytes_list;
+        var tab = move st.table;
+        const cnt = st.entry_count;
+
+        const new_off: u32 = @intCast(list.len);
+        list = try list.ensureUnusedCapacity(str.len + 1);
+        list = try list.appendSlice(str);
+        list = list.appendAssumeCapacity(0);
+        tab = insertIntoTable(move tab, new_off, str);
+
+        return .{
+            .{
+                .gpa = gpa,
+                .bytes_list = move list,
+                .table = move tab,
+                .entry_count = cnt + 1,
+            },
+            new_off,
+        };
+    }
+
+    /// Append raw bytes (may contain NULs, not deduplicated) + trailing NUL and return start offset.
+    pub fn appendRawZ(self: unique StringTable, str: []u8) region(self) Error!(unique StringTable, u32) {
+        if (str.len == 0) return .{ move self, 0 };
+        const gpa = self.gpa;
+        var list = move self.bytes_list;
+        const tab = move self.table;
+        const cnt = self.entry_count;
+
+        const off: u32 = @intCast(list.len);
+        list = try list.ensureUnusedCapacity(str.len + 1);
+        list = try list.appendSlice(str);
+        list = list.appendAssumeCapacity(0);
+        return .{
+            .{
+                .gpa = gpa,
+                .bytes_list = move list,
+                .table = move tab,
+                .entry_count = cnt,
+            },
+            off,
+        };
+    }
+
+    pub fn getString(self: &StringTable, off: u32) []u8 {
+        return sliceZAt(self.bytes_list.items(), off);
+    }
+
+    /// Consumes the table, drops its hash index, and returns the packed `string_bytes` buffer.
+    pub fn toOwnedBytes(self: unique StringTable) Error!unique OwnedSlice(u8) {
+        const list = move self.bytes_list;
+        const tab = move self.table;
+        tab.deinit();
+        return list.toOwnedSlice();
+    }
+
+    fn growTable(self: unique StringTable) Error!unique StringTable {
+        const gpa = self.gpa;
+        const list = move self.bytes_list;
+        const old_tab = move self.table;
+        const cnt = self.entry_count;
+
+        const old_cap = old_tab.len;
+        const new_cap: usize = if (old_cap == 0) 16 else old_cap * 2;
+        var new_tab = ArrayList(u32).init(gpa);
+        new_tab = try new_tab.appendNTimes(0, new_cap);
+
+        if (old_cap > 0) {
+            const all_bytes = list.items();
+            var i: usize = 0;
+            while (i < old_cap) : (i += 1) {
+                const entry = old_tab.items()[i];
+                if (entry != 0) {
+                    const off = entry - 1;
+                    const s = sliceZAt(all_bytes, off);
+                    new_tab = insertIntoTable(move new_tab, off, s);
+                }
+            }
+        }
+        old_tab.deinit();
+
+        return .{
+            .gpa = gpa,
+            .bytes_list = move list,
+            .table = move new_tab,
+            .entry_count = cnt,
+        };
+    }
+
+    fn insertIntoTable(tab_in: unique ArrayList(u32), off: u32, str: []u8) unique ArrayList(u32) {
+        const h = std.hash.Wyhash.hash(0, str);
+        const mask = tab_in.len - 1;
+        var slot: usize = @as(usize, @truncate(h)) & mask;
+        while (tab_in.items()[slot] != 0) : (slot = (slot + 1) & mask) {}
+        return tab_in.set(slot, off + 1);
+    }
+};
+
+pub fn sliceZAt(bytes: []u8, off: usize) []u8 {
+    assert(off < bytes.len);
+    const rest = bytes[off..];
+    const nul_rel = mem.findScalar(u8, rest, 0) orelse rest.len;
+    return rest[0..nul_rel];
+}
+
+test "StringTable deduplication, growth, and toOwnedBytes" {
+    const gpa = std.testing.allocator;
+    var st = try StringTable.init(gpa);
+
+    st, const empty_off = try st.put("");
+    try std.testing.expectEqual(@as(u32, 0), empty_off);
+    try std.testing.expectEqualStrings("", st.getString(0));
+
+    st, const a1 = try st.put("hello");
+    st, const b1 = try st.put("world");
+    st, const a2 = try st.put("hello");
+    try std.testing.expectEqual(a1, a2);
+    try std.testing.expect(a1 != b1);
+    try std.testing.expectEqualStrings("hello", st.getString(a1));
+    try std.testing.expectEqualStrings("world", st.getString(b1));
+
+    var idx: usize = 0;
+    while (idx < 64) : (idx += 1) {
+        const buf, const n = try std.fmt.bufPrint(32, "ident_{d}", .{idx});
+        st, const off = try st.put(buf[0..n]);
+        try std.testing.expectEqualStrings(buf[0..n], st.getString(off));
+    }
+
+    const owned = try st.toOwnedBytes();
+    defer gpa.free(u8, move owned);
+    try std.testing.expectEqualStrings("hello", sliceZAt(owned.asSlice(), a1));
+}

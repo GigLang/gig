@@ -1,0 +1,733 @@
+//! Canonical Gig compiler `Type` wrapper over `InternPool.Index`.
+//!
+//! Pure-Gig port of `src/Type.zig` providing Gig ownership/qualifier queries
+//! (`isUnique`, `isFrozen`, `unwrapGigQual`, `isRawPtr`, `isUnsafeFn`,
+//! `fnReturnRegionDeps`, `containsPtrOrUnique`, `isMustConsume`, `deinitNav`),
+//! target ABI size/alignment computation, and `{f}` type formatting.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const Writer = std.Io.Writer;
+
+const InternPool = @import("InternPool.gig");
+const Alignment = InternPool.Alignment;
+const Gir = @import("frontend/Gir.gig");
+const target_util = @import("target.gig");
+
+const Type = @This();
+
+ip_index: InternPool.Index,
+
+pub fn fromInterned(i: InternPool.Index) Type {
+    assert(i != .none);
+    return .{ .ip_index = i };
+}
+
+pub fn toIntern(ty: Type) InternPool.Index {
+    assert(ty.ip_index != .none);
+    return ty.ip_index;
+}
+
+pub fn eql(a: Type, b: Type) bool {
+    return a.ip_index == b.ip_index;
+}
+
+pub const @"u0": Type = .{ .ip_index = .u0_type };
+pub const @"u1": Type = .{ .ip_index = .u1_type };
+pub const @"u8": Type = .{ .ip_index = .u8_type };
+pub const @"i8": Type = .{ .ip_index = .i8_type };
+pub const @"u16": Type = .{ .ip_index = .u16_type };
+pub const @"i16": Type = .{ .ip_index = .i16_type };
+pub const @"u29": Type = .{ .ip_index = .u29_type };
+pub const @"u32": Type = .{ .ip_index = .u32_type };
+pub const @"i32": Type = .{ .ip_index = .i32_type };
+pub const @"u64": Type = .{ .ip_index = .u64_type };
+pub const @"i64": Type = .{ .ip_index = .i64_type };
+pub const @"u80": Type = .{ .ip_index = .u80_type };
+pub const @"u128": Type = .{ .ip_index = .u128_type };
+pub const @"i128": Type = .{ .ip_index = .i128_type };
+pub const @"u256": Type = .{ .ip_index = .u256_type };
+pub const @"usize": Type = .{ .ip_index = .usize_type };
+pub const @"isize": Type = .{ .ip_index = .isize_type };
+pub const @"c_char": Type = .{ .ip_index = .c_char_type };
+pub const @"c_short": Type = .{ .ip_index = .c_short_type };
+pub const @"c_ushort": Type = .{ .ip_index = .c_ushort_type };
+pub const @"c_int": Type = .{ .ip_index = .c_int_type };
+pub const @"c_uint": Type = .{ .ip_index = .c_uint_type };
+pub const @"c_long": Type = .{ .ip_index = .c_long_type };
+pub const @"c_ulong": Type = .{ .ip_index = .c_ulong_type };
+pub const @"c_longlong": Type = .{ .ip_index = .c_longlong_type };
+pub const @"c_ulonglong": Type = .{ .ip_index = .c_ulonglong_type };
+pub const @"c_longdouble": Type = .{ .ip_index = .c_longdouble_type };
+pub const @"f16": Type = .{ .ip_index = .f16_type };
+pub const @"f32": Type = .{ .ip_index = .f32_type };
+pub const @"f64": Type = .{ .ip_index = .f64_type };
+pub const @"f80": Type = .{ .ip_index = .f80_type };
+pub const @"f128": Type = .{ .ip_index = .f128_type };
+pub const @"anyopaque": Type = .{ .ip_index = .anyopaque_type };
+pub const @"bool": Type = .{ .ip_index = .bool_type };
+pub const @"void": Type = .{ .ip_index = .void_type };
+pub const @"type": Type = .{ .ip_index = .type_type };
+pub const @"anyerror": Type = .{ .ip_index = .anyerror_type };
+pub const @"comptime_int": Type = .{ .ip_index = .comptime_int_type };
+pub const @"comptime_float": Type = .{ .ip_index = .comptime_float_type };
+pub const @"noreturn": Type = .{ .ip_index = .noreturn_type };
+pub const @"null": Type = .{ .ip_index = .null_type };
+pub const @"undefined": Type = .{ .ip_index = .undefined_type };
+pub const enum_literal: Type = .{ .ip_index = .enum_literal_type };
+pub const ptr_usize: Type = .{ .ip_index = .ptr_usize_type };
+pub const manyptr_u8: Type = .{ .ip_index = .manyptr_u8_type };
+pub const manyptr_const_u8: Type = .{ .ip_index = .manyptr_const_u8_type };
+pub const manyptr_const_u8_sentinel_0: Type = .{ .ip_index = .manyptr_const_u8_sentinel_0_type };
+pub const slice_const_u8: Type = .{ .ip_index = .slice_const_u8_type };
+pub const slice_const_u8_sentinel_0: Type = .{ .ip_index = .slice_const_u8_sentinel_0_type };
+pub const empty_tuple: Type = .{ .ip_index = .empty_tuple_type };
+pub const generic_poison: Type = .{ .ip_index = .generic_poison_type };
+
+pub fn gigQual(ty: Type, ip: &InternPool) InternPool.Key.GigQualOrNone {
+    return ip.gigQualOf(ty.ip_index);
+}
+
+pub fn isUnique(ty: Type, ip: &InternPool) bool {
+    return ip.gigQualOf(ty.ip_index) == .@"unique";
+}
+
+pub fn isFrozen(ty: Type, ip: &InternPool) bool {
+    return ip.gigQualOf(ty.ip_index) == .@"frozen";
+}
+
+pub fn unwrapGigQual(ty: Type, ip: &InternPool) Type {
+    return fromInterned(ip.unwrapGigQual(ty.ip_index));
+}
+
+pub fn isRawPtr(ty: Type, ip: &InternPool) bool {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .ptr_type => |p| p.gig_flags.is_raw,
+        .opt_type => |child| switch (ip.indexToKey(ip.unwrapGigQual(child))) {
+            .ptr_type => |p| p.gig_flags.is_raw,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+pub fn isSafeBorrowOrSlice(ty: Type, ip: &InternPool) bool {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .ptr_type => |p| !p.gig_flags.is_raw,
+        .opt_type => |child| switch (ip.indexToKey(ip.unwrapGigQual(child))) {
+            .ptr_type => |p| !p.gig_flags.is_raw,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+pub fn isUnsafeFn(ty: Type, ip: &InternPool) bool {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .func_type => |f| f.is_unsafe,
+        .ptr_type => |p| switch (ip.indexToKey(ip.unwrapGigQual(p.child))) {
+            .func_type => |f| f.is_unsafe,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+pub fn fnReturnRegionDeps(ty: Type, ip: &InternPool) Gir.ReturnRegionDeps {
+    const raw_bits: u32 = switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .func_type => |f| f.return_region_deps,
+        .ptr_type => |p| switch (ip.indexToKey(ip.unwrapGigQual(p.child))) {
+            .func_type => |f| f.return_region_deps,
+            else => 0,
+        },
+        else => 0,
+    };
+    return Gir.ReturnRegionDeps.fromU32(raw_bits);
+}
+
+pub fn isMustConsume(ty: Type, ip: &InternPool) bool {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .struct_type => ip.loadStructType(ty.ip_index).options.must_consume,
+        .union_type => ip.loadUnionType(ty.ip_index).options.must_consume,
+        else => false,
+    };
+}
+
+pub fn isUnsafeInit(ty: Type, ip: &InternPool) bool {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .struct_type => ip.loadStructType(ty.ip_index).options.unsafe_init,
+        .union_type => ip.loadUnionType(ty.ip_index).options.unsafe_init,
+        else => false,
+    };
+}
+
+pub fn deinitNav(ty: Type, ip: &InternPool) ?InternPool.Nav.Index {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .struct_type => ip.loadStructType(ty.ip_index).deinit_nav.unwrap(),
+        .union_type => ip.loadUnionType(ty.ip_index).deinit_nav.unwrap(),
+        else => null,
+    };
+}
+
+pub fn isOwnedResource(ty: Type, ip: &InternPool) bool {
+    if (ty.isUnique(ip)) return true;
+    return ty.isMustConsume(ip) or ty.deinitNav(ip) != null;
+}
+
+pub fn containsPtrOrUnique(ty: Type, ip: &InternPool) bool {
+    const seen = [32]InternPool.Index{
+        .none, .none, .none, .none, .none, .none, .none, .none,
+        .none, .none, .none, .none, .none, .none, .none, .none,
+        .none, .none, .none, .none, .none, .none, .none, .none,
+        .none, .none, .none, .none, .none, .none, .none, .none,
+    };
+    return containsPtrOrUniqueDepth(ty, ip, &seen, 0);
+}
+
+fn containsPtrOrUniqueDepth(ty: Type, ip: &InternPool, seen: &[32]InternPool.Index, depth: usize) bool {
+    if (ty.ip_index == .none) return false;
+    if (ip.gigQualOf(ty.ip_index) == .@"unique") return true;
+    const base = ip.unwrapGigQual(ty.ip_index);
+    for (seen[0..depth]) |prev| {
+        if (prev == base) return false;
+    }
+    if (depth >= seen.len) return true;
+    var next_seen = seen.*;
+    next_seen[depth] = base;
+
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => true,
+        .opt_type => |c| containsPtrOrUniqueDepth(fromInterned(c), ip, &next_seen, depth + 1),
+        .error_union_type => |eu| containsPtrOrUniqueDepth(fromInterned(eu.payload_type), ip, &next_seen, depth + 1),
+        .array_type => |a| containsPtrOrUniqueDepth(fromInterned(a.child), ip, &next_seen, depth + 1),
+        .vector_type => |v| containsPtrOrUniqueDepth(fromInterned(v.child), ip, &next_seen, depth + 1),
+        .tuple_type => |tup| blk: {
+            var i: usize = 0;
+            while (i < tup.types.len) : (i += 1) {
+                if (containsPtrOrUniqueDepth(fromInterned(ip.indexAt(tup.types, i)), ip, &next_seen, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            const st = ip.loadStructType(base);
+            var i: usize = 0;
+            while (i < st.field_types.len) : (i += 1) {
+                const ft = ip.indexAt(st.field_types, i);
+                if (ft != .none and containsPtrOrUniqueDepth(fromInterned(ft), ip, &next_seen, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            const ut = ip.loadUnionType(base);
+            var i: usize = 0;
+            while (i < ut.field_types.len) : (i += 1) {
+                const ft = ip.indexAt(ut.field_types, i);
+                if (ft != .none and containsPtrOrUniqueDepth(fromInterned(ft), ip, &next_seen, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
+pub fn zigTypeTag(ty: Type, ip: &InternPool) std.lang.TypeId {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .int_type => .int,
+        .ptr_type => .pointer,
+        .array_type => .array,
+        .vector_type => .vector,
+        .opt_type => .optional,
+        .anyframe_type => .anyframe,
+        .error_union_type => .error_union,
+        .struct_type, .tuple_type => .@"struct",
+        .union_type => .@"union",
+        .opaque_type => .@"opaque",
+        .enum_type => .@"enum",
+        .func_type => .@"fn",
+        .error_set_type, .inferred_error_set_type => .error_set,
+        .simple_type => |s| switch (s) {
+            .f16, .f32, .f64, .f80, .f128, .c_longdouble => .float,
+            .usize,
+            .isize,
+            .c_char,
+            .c_short,
+            .c_ushort,
+            .c_int,
+            .c_uint,
+            .c_long,
+            .c_ulong,
+            .c_longlong,
+            .c_ulonglong,
+            => .int,
+            .anyopaque => .@"opaque",
+            .bool => .bool,
+            .void => .void,
+            .type => .type,
+            .anyerror, .adhoc_inferred_error_set => .error_set,
+            .comptime_int => .comptime_int,
+            .comptime_float => .comptime_float,
+            .noreturn => .noreturn,
+            .null_type => .null,
+            .undefined_type => .undefined,
+            .enum_literal => .enum_literal,
+            .generic_poison => unreachable,
+        },
+        else => unreachable,
+    };
+}
+
+pub fn isNoReturn(ty: Type, ip: &InternPool) bool {
+    return ip.unwrapGigQual(ty.ip_index) == .noreturn_type;
+}
+
+pub fn isSlice(ty: Type, ip: &InternPool) bool {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .ptr_type => |p| p.flags.size == .slice,
+        else => false,
+    };
+}
+
+pub fn ptrInfo(ty: Type, ip: &InternPool) InternPool.Key.PtrType {
+    return ip.indexToKey(ip.unwrapGigQual(ty.ip_index)).ptr_type;
+}
+
+pub fn childType(ty: Type, ip: &InternPool) Type {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .ptr_type => |p| fromInterned(p.child),
+        .array_type => |a| fromInterned(a.child),
+        .vector_type => |v| fromInterned(v.child),
+        .opt_type => |c| fromInterned(c),
+        else => unreachable,
+    };
+}
+
+pub fn elemType2(ty: Type, ip: &InternPool) Type {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .vector_type => |v| fromInterned(v.child),
+        .array_type => |a| fromInterned(a.child),
+        .ptr_type => |p| if (p.flags.size == .one)
+            switch (ip.indexToKey(ip.unwrapGigQual(p.child))) {
+                .array_type => |a| fromInterned(a.child),
+                .vector_type => |v| fromInterned(v.child),
+                else => fromInterned(p.child),
+            }
+        else
+            fromInterned(p.child),
+        else => unreachable,
+    };
+}
+
+pub fn arrayLen(ty: Type, ip: &InternPool) u64 {
+    return ip.indexToKey(ip.unwrapGigQual(ty.ip_index)).array_type.len;
+}
+
+pub fn intInfo(ty: Type, ip: &InternPool, tgt: &std.Target) std.lang.Type.Int {
+    const base = ip.unwrapGigQual(ty.ip_index);
+    return switch (ip.indexToKey(base)) {
+        .int_type => |it| it,
+        .enum_type => intInfo(fromInterned(ip.loadEnumType(base).tag_ty), ip, tgt),
+        .simple_type => |s| switch (s) {
+            .usize => .{ .signedness = .unsigned, .bits = target_util.ptrBitWidth(tgt) },
+            .isize => .{ .signedness = .signed, .bits = target_util.ptrBitWidth(tgt) },
+            .c_char => .{ .signedness = target_util.cCharSignedness(tgt) orelse .signed, .bits = target_util.cTypeBitSize(tgt, .char) orelse 8 },
+            .c_short => .{ .signedness = .signed, .bits = target_util.cTypeBitSize(tgt, .short) orelse 16 },
+            .c_ushort => .{ .signedness = .unsigned, .bits = target_util.cTypeBitSize(tgt, .ushort) orelse 16 },
+            .c_int => .{ .signedness = .signed, .bits = target_util.cTypeBitSize(tgt, .int) orelse 32 },
+            .c_uint => .{ .signedness = .unsigned, .bits = target_util.cTypeBitSize(tgt, .uint) orelse 32 },
+            .c_long => .{ .signedness = .signed, .bits = target_util.cTypeBitSize(tgt, .long) orelse 64 },
+            .c_ulong => .{ .signedness = .unsigned, .bits = target_util.cTypeBitSize(tgt, .ulong) orelse 64 },
+            .c_longlong => .{ .signedness = .signed, .bits = target_util.cTypeBitSize(tgt, .longlong) orelse 64 },
+            .c_ulonglong => .{ .signedness = .unsigned, .bits = target_util.cTypeBitSize(tgt, .ulonglong) orelse 64 },
+            else => unreachable,
+        },
+        else => unreachable,
+    };
+}
+
+pub fn floatBits(ty: Type, ip: &InternPool, tgt: &std.Target) u16 {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index)).simple_type) {
+        .f16 => 16,
+        .f32 => 32,
+        .f64 => 64,
+        .f80 => 80,
+        .f128 => 128,
+        .c_longdouble => target_util.cTypeBitSize(tgt, .longdouble) orelse 128,
+        else => unreachable,
+    };
+}
+
+pub fn hasRuntimeBits(ty: Type, ip: &InternPool) bool {
+    const base = ip.unwrapGigQual(ty.ip_index);
+    return switch (ip.indexToKey(base)) {
+        .int_type => |it| it.bits != 0,
+        .ptr_type => true,
+        .array_type => |a| (a.len + @intFromBool(a.sentinel != .none)) > 0 and fromInterned(a.child).hasRuntimeBits(ip),
+        .vector_type => |v| v.len > 0 and fromInterned(v.child).hasRuntimeBits(ip),
+        .opt_type => |c| c != .noreturn_type,
+        .error_union_type => true,
+        .error_set_type, .inferred_error_set_type => true,
+        .func_type => false,
+        .enum_type => fromInterned(ip.loadEnumType(base).tag_ty).hasRuntimeBits(ip),
+        .tuple_type => |tup| blk: {
+            var i: usize = 0;
+            while (i < tup.types.len) : (i += 1) {
+                if (i < tup.values.len and ip.indexAt(tup.values, i) != .none) continue;
+                if (fromInterned(ip.indexAt(tup.types, i)).hasRuntimeBits(ip)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            const st = ip.loadStructType(base);
+            var i: usize = 0;
+            while (i < st.field_types.len) : (i += 1) {
+                if (i < 64 and ((st.comptime_bits >> @intCast(i)) & 1) != 0) continue;
+                if (fromInterned(ip.indexAt(st.field_types, i)).hasRuntimeBits(ip)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => true,
+        .opaque_type => false,
+        .simple_type => |s| switch (s) {
+            .f16,
+            .f32,
+            .f64,
+            .f80,
+            .f128,
+            .usize,
+            .isize,
+            .c_char,
+            .c_short,
+            .c_ushort,
+            .c_int,
+            .c_uint,
+            .c_long,
+            .c_ulong,
+            .c_longlong,
+            .c_ulonglong,
+            .c_longdouble,
+            .bool,
+            .anyerror,
+            .adhoc_inferred_error_set,
+            => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+pub fn abiAlignment(ty: Type, ip: &InternPool, tgt: &std.Target) Alignment {
+    const ptr_bytes: u64 = target_util.ptrBitWidth(tgt) / 8;
+    const ptr_align = Alignment.fromByteUnits(ptr_bytes);
+    const base = ip.unwrapGigQual(ty.ip_index);
+    return switch (ip.indexToKey(base)) {
+        .int_type => |it| if (it.bits == 0) .@"1" else Alignment.fromByteUnits(target_util.intAlignment(tgt, it.bits)),
+        .ptr_type => ptr_align,
+        .array_type => |a| fromInterned(a.child).abiAlignment(ip, tgt),
+        .vector_type => |v| fromInterned(v.child).abiAlignment(ip, tgt),
+        .opt_type => |c| if (c == .noreturn_type) .@"1" else fromInterned(c).abiAlignment(ip, tgt),
+        .error_union_type => |eu| Alignment.max(.@"2", fromInterned(eu.payload_type).abiAlignment(ip, tgt)),
+        .error_set_type, .inferred_error_set_type => .@"2",
+        .enum_type => fromInterned(ip.loadEnumType(base).tag_ty).abiAlignment(ip, tgt),
+        .tuple_type => |tup| blk: {
+            var max_a: Alignment = .@"1";
+            var i: usize = 0;
+            while (i < tup.types.len) : (i += 1) {
+                if (i < tup.values.len and ip.indexAt(tup.values, i) != .none) continue;
+                max_a = Alignment.max(max_a, fromInterned(ip.indexAt(tup.types, i)).abiAlignment(ip, tgt));
+            }
+            break :blk max_a;
+        },
+        .struct_type => blk: {
+            const st = ip.loadStructType(base);
+            if (st.layout == .@"packed") {
+                if (st.backing_int_ty != .none) return fromInterned(st.backing_int_ty).abiAlignment(ip, tgt);
+            }
+            var max_a: Alignment = .@"1";
+            var i: usize = 0;
+            while (i < st.field_types.len) : (i += 1) {
+                if (i < 64 and ((st.comptime_bits >> @intCast(i)) & 1) != 0) continue;
+                var fa = fromInterned(ip.indexAt(st.field_types, i)).abiAlignment(ip, tgt);
+                if (i < st.field_aligns.len) {
+                    const explicit_a: Alignment = @fromBackingInt(@intCast(ip.extraSlice(st.field_aligns)[i]));
+                    if (explicit_a != .none) fa = Alignment.max(fa, explicit_a);
+                }
+                max_a = Alignment.max(max_a, fa);
+            }
+            break :blk max_a;
+        },
+        .union_type => blk: {
+            const ut = ip.loadUnionType(base);
+            var max_a: Alignment = if (ut.tag_ty != .none) fromInterned(ut.tag_ty).abiAlignment(ip, tgt) else .@"1";
+            var i: usize = 0;
+            while (i < ut.field_types.len) : (i += 1) {
+                max_a = Alignment.max(max_a, fromInterned(ip.indexAt(ut.field_types, i)).abiAlignment(ip, tgt));
+            }
+            break :blk max_a;
+        },
+        .simple_type => |s| switch (s) {
+            .f16 => .@"2",
+            .f32 => .@"4",
+            .f64 => .@"8",
+            .f80, .f128 => .@"16",
+            .usize, .isize => ptr_align,
+            .c_char => Alignment.fromByteUnits(target_util.cTypeAlignment(tgt, .char) orelse 1),
+            .c_short => Alignment.fromByteUnits(target_util.cTypeAlignment(tgt, .short) orelse 2),
+            .c_ushort => Alignment.fromByteUnits(target_util.cTypeAlignment(tgt, .ushort) orelse 2),
+            .c_int => Alignment.fromByteUnits(target_util.cTypeAlignment(tgt, .int) orelse 4),
+            .c_uint => Alignment.fromByteUnits(target_util.cTypeAlignment(tgt, .uint) orelse 4),
+            .c_long => Alignment.fromByteUnits(target_util.cTypeAlignment(tgt, .long) orelse 8),
+            .c_ulong => Alignment.fromByteUnits(target_util.cTypeAlignment(tgt, .ulong) orelse 8),
+            .c_longlong => Alignment.fromByteUnits(target_util.cTypeAlignment(tgt, .longlong) orelse 8),
+            .c_ulonglong => Alignment.fromByteUnits(target_util.cTypeAlignment(tgt, .ulonglong) orelse 8),
+            .c_longdouble => Alignment.fromByteUnits(target_util.cTypeAlignment(tgt, .longdouble) orelse 16),
+            .anyerror, .adhoc_inferred_error_set => .@"2",
+            else => .@"1",
+        },
+        else => .@"1",
+    };
+}
+
+pub fn abiSize(ty: Type, ip: &InternPool, tgt: &std.Target) u64 {
+    const ptr_bytes: u64 = target_util.ptrBitWidth(tgt) / 8;
+    const base = ip.unwrapGigQual(ty.ip_index);
+    return switch (ip.indexToKey(base)) {
+        .int_type => |it| if (it.bits == 0) 0 else target_util.intByteSize(tgt, it.bits),
+        .ptr_type => |p| if (p.flags.size == .slice) ptr_bytes * 2 else ptr_bytes,
+        .array_type => |a| a.lenIncludingSentinel() * fromInterned(a.child).abiSize(ip, tgt),
+        .vector_type => |v| @as(u64, v.len) * fromInterned(v.child).abiSize(ip, tgt),
+        .opt_type => |c| blk: {
+            if (c == .noreturn_type) break :blk 0;
+            const child_ty = fromInterned(c);
+            if (switch (ip.indexToKey(ip.unwrapGigQual(c))) {
+                .ptr_type => |p| p.flags.size != .slice and !p.flags.is_allowzero,
+                else => false,
+            }) break :blk child_ty.abiSize(ip, tgt);
+            const c_size = child_ty.abiSize(ip, tgt);
+            const c_align = child_ty.abiAlignment(ip, tgt).toByteUnits().?;
+            break :blk std.mem.alignForward(u64, c_size + 1, c_align);
+        },
+        .error_union_type => |eu| blk: {
+            const p_ty = fromInterned(eu.payload_type);
+            const p_size = p_ty.abiSize(ip, tgt);
+            const align_bytes = ty.abiAlignment(ip, tgt).toByteUnits().?;
+            break :blk std.mem.alignForward(u64, p_size + 2, align_bytes);
+        },
+        .error_set_type, .inferred_error_set_type => 2,
+        .enum_type => fromInterned(ip.loadEnumType(base).tag_ty).abiSize(ip, tgt),
+        .tuple_type => |tup| blk: {
+            var off: u64 = 0;
+            var max_a: u64 = 1;
+            var i: usize = 0;
+            while (i < tup.types.len) : (i += 1) {
+                if (i < tup.values.len and ip.indexAt(tup.values, i) != .none) continue;
+                const ft = fromInterned(ip.indexAt(tup.types, i));
+                const fs = ft.abiSize(ip, tgt);
+                if (fs == 0) continue;
+                const fa = ft.abiAlignment(ip, tgt).toByteUnits().?;
+                max_a = @max(max_a, fa);
+                off = std.mem.alignForward(u64, off, fa) + fs;
+            }
+            break :blk if (off == 0) 0 else std.mem.alignForward(u64, off, max_a);
+        },
+        .struct_type => blk: {
+            const st = ip.loadStructType(base);
+            if (st.layout == .@"packed" and st.backing_int_ty != .none) {
+                break :blk fromInterned(st.backing_int_ty).abiSize(ip, tgt);
+            }
+            var off: u64 = 0;
+            var max_a: u64 = 1;
+            var i: usize = 0;
+            while (i < st.field_types.len) : (i += 1) {
+                if (i < 64 and ((st.comptime_bits >> @intCast(i)) & 1) != 0) continue;
+                const ft = fromInterned(ip.indexAt(st.field_types, i));
+                const fs = ft.abiSize(ip, tgt);
+                if (fs == 0) continue;
+                var fa = ft.abiAlignment(ip, tgt).toByteUnits().?;
+                if (i < st.field_aligns.len) {
+                    const explicit_a: Alignment = @fromBackingInt(@intCast(ip.extraSlice(st.field_aligns)[i]));
+                    if (explicit_a != .none) fa = @max(fa, explicit_a.toByteUnits().?);
+                }
+                max_a = @max(max_a, fa);
+                off = std.mem.alignForward(u64, off, fa) + fs;
+            }
+            break :blk if (off == 0) 0 else std.mem.alignForward(u64, off, max_a);
+        },
+        .union_type => blk: {
+            const ut = ip.loadUnionType(base);
+            var max_payload: u64 = 0;
+            var i: usize = 0;
+            while (i < ut.field_types.len) : (i += 1) {
+                max_payload = @max(max_payload, fromInterned(ip.indexAt(ut.field_types, i)).abiSize(ip, tgt));
+            }
+            const tag_sz: u64 = if (ut.has_runtime_tag and ut.tag_ty != .none)
+                fromInterned(ut.tag_ty).abiSize(ip, tgt)
+            else
+                0;
+            const align_b = ty.abiAlignment(ip, tgt).toByteUnits().?;
+            const total = max_payload + tag_sz;
+            break :blk if (total == 0) 0 else std.mem.alignForward(u64, total, align_b);
+        },
+        .simple_type => |s| switch (s) {
+            .f16 => 2,
+            .f32 => 4,
+            .f64 => 8,
+            .f80, .f128 => 16,
+            .usize, .isize => ptr_bytes,
+            .c_char => target_util.cTypeByteSize(tgt, .char) orelse 1,
+            .c_short => target_util.cTypeByteSize(tgt, .short) orelse 2,
+            .c_ushort => target_util.cTypeByteSize(tgt, .ushort) orelse 2,
+            .c_int => target_util.cTypeByteSize(tgt, .int) orelse 4,
+            .c_uint => target_util.cTypeByteSize(tgt, .uint) orelse 4,
+            .c_long => target_util.cTypeByteSize(tgt, .long) orelse 8,
+            .c_ulong => target_util.cTypeByteSize(tgt, .ulong) orelse 8,
+            .c_longlong => target_util.cTypeByteSize(tgt, .longlong) orelse 8,
+            .c_ulonglong => target_util.cTypeByteSize(tgt, .ulonglong) orelse 8,
+            .c_longdouble => target_util.cTypeByteSize(tgt, .longdouble) orelse 16,
+            .bool => 1,
+            .anyerror, .adhoc_inferred_error_set => 2,
+            else => 0,
+        },
+        else => 0,
+    };
+}
+
+pub const Formatter = struct {
+    ty: Type,
+    ip: &InternPool,
+
+    pub fn format(self: Formatter, w: &Writer) Writer.Error!void {
+        try writeType(self.ty, self.ip, w);
+    }
+};
+
+pub fn fmt(ty: Type, ip: &InternPool) Formatter {
+    return .{ .ty = ty, .ip = ip };
+}
+
+pub fn writeType(ty: Type, ip: &InternPool, w: &Writer) Writer.Error!void {
+    switch (ip.indexToKey(ty.ip_index)) {
+        .gig_qual_type => |q| {
+            switch (q.kind) {
+                .@"unique" => try w.writeAll("unique "),
+                .@"frozen" => try w.writeAll("frozen "),
+            }
+            return writeType(fromInterned(q.child), ip, w);
+        },
+        .int_type => |it| {
+            const prefix: u8 = if (it.signedness == .signed) 'i' else 'u';
+            return w.print("{c}{d}", .{ prefix, it.bits });
+        },
+        .ptr_type => |p| {
+            switch (p.flags.size) {
+                .one => {
+                    if (!p.gig_flags.is_raw and p.flags.is_const and !p.flags.is_volatile and !p.flags.is_allowzero) {
+                        try w.writeByte('&');
+                        return writeType(fromInterned(p.child), ip, w);
+                    }
+                    try w.writeAll("*raw ");
+                },
+                .many => try w.writeAll("[*]raw "),
+                .slice => {
+                    try w.writeAll("[]");
+                    if (p.gig_flags.is_raw) {
+                        try w.writeAll("raw ");
+                        if (p.flags.is_const) try w.writeAll("const ");
+                    }
+                    if (p.flags.is_volatile) try w.writeAll("volatile ");
+                    return writeType(fromInterned(p.child), ip, w);
+                },
+                .c => try w.writeAll("?[*]raw "),
+            }
+            if (p.flags.is_const) try w.writeAll("const ");
+            if (p.flags.is_volatile) try w.writeAll("volatile ");
+            return writeType(fromInterned(p.child), ip, w);
+        },
+        .array_type => |a| {
+            try w.print("[{d}]", .{a.len});
+            return writeType(fromInterned(a.child), ip, w);
+        },
+        .vector_type => |v| {
+            try w.print("@Vector({d}, ", .{v.len});
+            try writeType(fromInterned(v.child), ip, w);
+            return w.writeByte(')');
+        },
+        .opt_type => |c| {
+            try w.writeByte('?');
+            return writeType(fromInterned(c), ip, w);
+        },
+        .error_union_type => |eu| {
+            try writeType(fromInterned(eu.error_set_type), ip, w);
+            try w.writeByte('!');
+            return writeType(fromInterned(eu.payload_type), ip, w);
+        },
+        .struct_type => return w.writeAll(ip.getString(ip.loadStructType(ty.ip_index).fqn)),
+        .union_type => return w.writeAll(ip.getString(ip.loadUnionType(ty.ip_index).fqn)),
+        .enum_type => return w.writeAll(ip.getString(ip.loadEnumType(ty.ip_index).fqn)),
+        .opaque_type => return w.writeAll(ip.getString(ip.loadOpaqueType(ty.ip_index).fqn)),
+        .tuple_type => |tup| {
+            try w.writeByte('(');
+            var i: usize = 0;
+            while (i < tup.types.len) : (i += 1) {
+                if (i != 0) try w.writeAll(", ");
+                try writeType(fromInterned(ip.indexAt(tup.types, i)), ip, w);
+            }
+            if (tup.types.len == 1) try w.writeByte(',');
+            return w.writeByte(')');
+        },
+        .func_type => |f| {
+            if (f.is_unsafe) try w.writeAll("unsafe ");
+            try w.writeAll("fn (");
+            var i: usize = 0;
+            while (i < f.param_types.len) : (i += 1) {
+                if (i != 0) try w.writeAll(", ");
+                try writeType(fromInterned(ip.indexAt(f.param_types, i)), ip, w);
+            }
+            try w.writeAll(") ");
+            return writeType(fromInterned(f.return_type), ip, w);
+        },
+        .error_set_type => |es| {
+            try w.writeAll("error{");
+            for (ip.extraSlice(es), 0..) |code, i| {
+                if (i != 0) try w.writeByte(',');
+                try w.writeAll(ip.getString(ip.errorNameFromCode(code)));
+            }
+            return w.writeByte('}');
+        },
+        .inferred_error_set_type => return w.writeAll("@InferredErrorSet"),
+        .simple_type => |s| return w.writeAll(switch (s) {
+            .null_type => "@TypeOf(null)",
+            .undefined_type => "@TypeOf(undefined)",
+            .enum_literal => "@TypeOf(.enum_literal)",
+            else => @tagName(s),
+        }),
+        else => return w.writeAll("<type>"),
+    }
+}
+
+test "Type Gig qualifiers, ABI layout, and formatting" {
+    const gpa = std.testing.allocator;
+    const builtin_mod = @import("builtin");
+    var ip = try InternPool.init(gpa);
+
+    ip, const ref_i32_idx = try ip.get(.{ .ptr_type = .{
+        .child = .i32_type,
+        .flags = .{ .size = .one, .is_const = true },
+    } });
+    const ref_i32 = Type.fromInterned(ref_i32_idx);
+    try std.testing.expect(!ref_i32.isRawPtr(&ip));
+    try std.testing.expect(ref_i32.isSafeBorrowOrSlice(&ip));
+    try std.testing.expect(ref_i32.containsPtrOrUnique(&ip));
+
+    ip, const uniq_slice_idx = try ip.get(.{ .gig_qual_type = .{
+        .kind = .@"unique",
+        .child = .slice_const_u8_type,
+    } });
+    const uniq_slice = Type.fromInterned(uniq_slice_idx);
+    try std.testing.expect(uniq_slice.isUnique(&ip));
+    try std.testing.expectEqual(@as(u64, 16), uniq_slice.abiSize(&ip, &builtin_mod.target));
+
+    const formatted = try std.fmt.allocPrint(gpa, "{f} | {f}", .{ ref_i32.fmt(&ip), uniq_slice.fmt(&ip) });
+    defer gpa.free(u8, move formatted);
+    try std.testing.expectEqualStrings("&i32 | unique []u8", formatted.asSlice());
+}

@@ -1,0 +1,1816 @@
+//! Gig Post-Verification AIR Lowering (`src/Gig/Lower.gig`).
+//!
+//! Pure-Gig port of `src/Gig/Lower.zig` (`0` `unsafe` blocks). Rewrites verified
+//! `Air` from `Gig/Check.gig` into pure standard backend-ready `Air` with zero
+//! `gig_*` opcodes remaining:
+//!   - Allocates `bool`/`u1` stack drop-flag slots (`alloc` + `store` `true` on init,
+//!     `store` `false` on `gig_move`) when `num_cond_drop_flags > 0`
+//!   - Lowers live `gig_drop` (`destructor`) into `load` (if `operand_is_ptr == 1`) +
+//!     `call` to `deinit_fn` (or recursive composite drop)
+//!   - Lowers `conditional` `gig_drop` into `load` flag + `cond_br` calling `deinit_fn`
+//!     when live
+//!   - Rewrites `gig_move`, `gig_freeze`, `gig_join` -> value identity (substituting
+//!     their `ty_op.operand` / qualifier `bit_cast` across downstream `Ref` uses),
+//!     `gig_spawn` -> its `handle` `Ref`, and strips `gig_var_init`, `gig_region_begin`,
+//!     `gig_region_end`, `gig_scope_begin`, `gig_scope_end`, and dead `gig_drop`s.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const math = std.math;
+const Allocator = std.mem.Allocator;
+const ArrayList = std.ArrayList;
+
+const Air = @import("../Air.gig");
+const InternPool = @import("../InternPool.gig");
+const Type = @import("../Type.gig");
+const Value = @import("../Value.gig");
+const Check = @import("Check.gig");
+
+const Lower = @This();
+
+const no_id: u32 = math.maxInt(u32);
+
+fn isPtrType(ty: Type, ip: &InternPool) bool {
+    if (ty.toIntern() == .none) return false;
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.toIntern()))) {
+        .ptr_type => true,
+        else => false,
+    };
+}
+
+pub fn isGigTag(tag: Air.Inst.Tag) bool {
+    return switch (tag) {
+        .gig_move,
+        .gig_freeze,
+        .gig_region_begin,
+        .gig_region_end,
+        .gig_drop,
+        .gig_scope_begin,
+        .gig_scope_end,
+        .gig_var_init,
+        .gig_spawn,
+        .gig_join,
+        => true,
+        else => false,
+    };
+}
+
+const FlagRepr = struct {
+    ptr_ty: Type,
+    val_ty: Type,
+    true_ref: Air.Inst.Ref,
+    false_ref: Air.Inst.Ref,
+    cmp_tag: ?Air.Inst.Tag,
+    cmp_rhs: Air.Inst.Ref,
+};
+
+fn resolveFlagRepr(ip: &InternPool) FlagRepr {
+    var maybe_u1_ptr: ?Type = null;
+    var i: usize = 128;
+    while (i < ip.items.len) : (i += 1) {
+        const idx: InternPool.Index = @fromBackingInt(@intCast(i));
+        switch (ip.indexToKey(idx)) {
+            .ptr_type => |p| {
+                if (p.flags.size == .one and !p.flags.is_const and !p.flags.is_volatile and !p.gig_flags.is_raw and !p.gig_flags.is_unique) {
+                    if (p.child == .bool_type) {
+                        return .{
+                            .ptr_ty = Type.fromInterned(idx),
+                            .val_ty = Type.bool,
+                            .true_ref = .bool_true,
+                            .false_ref = .bool_false,
+                            .cmp_tag = null,
+                            .cmp_rhs = .none,
+                        };
+                    }
+                    if (p.child == .u1_type and maybe_u1_ptr == null) {
+                        maybe_u1_ptr = Type.fromInterned(idx);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    if (maybe_u1_ptr) |u1_ptr| {
+        return .{
+            .ptr_ty = u1_ptr,
+            .val_ty = Type.u1,
+            .true_ref = .one_u1,
+            .false_ref = .zero_u1,
+            .cmp_tag = .cmp_eq,
+            .cmp_rhs = .one_u1,
+        };
+    }
+    return .{
+        .ptr_ty = Type.ptr_usize,
+        .val_ty = Type.usize,
+        .true_ref = .one_usize,
+        .false_ref = .zero_usize,
+        .cmp_tag = .cmp_neq,
+        .cmp_rhs = .zero_usize,
+    };
+}
+
+const FieldCanon = struct {
+    parent: u32,
+    field_index: u32,
+};
+
+const FlagPair = struct {
+    inst_raw: u32,
+    flag_id: u32,
+};
+
+const FlagPlaceEntry = struct {
+    place: u32,
+    flag_id: u32,
+};
+
+const FlagPlan = struct {
+    move_clears: unique ArrayList(FlagPair),
+    store_sets: unique ArrayList(FlagPair),
+};
+
+fn buildFlagPlan(gpa: Allocator, air: &Air, ip: &InternPool, num_flags: u32) Allocator.Error!unique FlagPlan {
+    var move_clears = ArrayList(FlagPair).init(gpa);
+    var store_sets = ArrayList(FlagPair).init(gpa);
+    if (num_flags == 0) {
+        return .{ .move_clears = move move_clears, .store_sets = move store_sets };
+    }
+
+    const n = air.instCount();
+    var aliases = ArrayList(u32).init(gpa);
+    aliases = try aliases.resize(n, no_id);
+    var inst_fp = ArrayList(u32).init(gpa);
+    inst_fp = try inst_fp.resize(n, no_id);
+    var field_canons = ArrayList(FieldCanon).init(gpa);
+
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const inst: Air.Inst.Index = @fromBackingInt(@intCast(i));
+        const tag = air.instTag(inst);
+        const data = air.instData(inst);
+        switch (tag) {
+            .load,
+            .ptr_cast,
+            .bit_cast,
+            .bit_cast_safe,
+            .addrspace_cast,
+            .optional_payload_ptr,
+            .optional_payload_ptr_set,
+            .unwrap_errunion_payload_ptr,
+            .errunion_payload_ptr_set,
+            => {
+                if (data.ty_op.operand.toIndex()) |op_idx| {
+                    aliases = aliases.set(i, @backingInt(op_idx));
+                }
+            },
+            .struct_field_ptr,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .struct_field_val,
+            .agg_field_val,
+            => {
+                const parent_ref: Air.Inst.Ref = switch (tag) {
+                    .struct_field_ptr, .struct_field_val, .agg_field_val => air.extraData(Air.StructField, data.ty_pl.payload).data.struct_operand,
+                    else => data.ty_op.operand,
+                };
+                const fidx: u32 = switch (tag) {
+                    .struct_field_ptr, .struct_field_val, .agg_field_val => air.extraData(Air.StructField, data.ty_pl.payload).data.field_index,
+                    .struct_field_ptr_index_0 => 0,
+                    .struct_field_ptr_index_1 => 1,
+                    .struct_field_ptr_index_2 => 2,
+                    .struct_field_ptr_index_3 => 3,
+                    else => unreachable,
+                };
+                if (parent_ref.toIndex()) |p_idx| {
+                    const p_place = resolvePlaceInTables(&aliases, &inst_fp, @backingInt(p_idx));
+                    var found: ?u32 = null;
+                    for (field_canons.items(), 0..) |fc, fci| {
+                        if (fc.parent == p_place and fc.field_index == fidx) {
+                            found = @intCast(n + fci);
+                            break;
+                        }
+                    }
+                    const cid: u32 = if (found) |existing| existing else blk: {
+                        const next_id: u32 = @intCast(n + field_canons.len);
+                        field_canons = try field_canons.append(.{ .parent = p_place, .field_index = fidx });
+                        break :blk next_id;
+                    };
+                    inst_fp = inst_fp.set(i, cid);
+                }
+            },
+            else => {},
+        }
+    }
+
+    var flagged = ArrayList(FlagPlaceEntry).init(gpa);
+    i = 0;
+    while (i < n) : (i += 1) {
+        const inst: Air.Inst.Index = @fromBackingInt(@intCast(i));
+        if (air.instTag(inst) != .gig_drop) continue;
+        const pl_op = air.instData(inst).pl_op;
+        const drop = air.extraData(Air.GigDrop, pl_op.payload).data;
+        if (drop.kind != Air.GigDrop.conditional) continue;
+        const op_idx = pl_op.operand.toIndex() orelse continue;
+        const place = resolvePlaceInTables(&aliases, &inst_fp, @backingInt(op_idx));
+        flagged = try flagged.append(.{ .place = place, .flag_id = drop.flag });
+    }
+
+    i = 0;
+    while (i < n) : (i += 1) {
+        const inst: Air.Inst.Index = @fromBackingInt(@intCast(i));
+        const tag = air.instTag(inst);
+        const data = air.instData(inst);
+        if (tag == .gig_move) {
+            if (data.ty_op.operand.toIndex()) |src_idx| {
+                const moved_place = resolvePlaceInTables(&aliases, &inst_fp, @backingInt(src_idx));
+                for (flagged.items()) |fe| {
+                    if (isPlaceOrAncestor(&field_canons, n, moved_place, fe.place)) {
+                        move_clears = try appendUniqueFlagPair(move move_clears, @intCast(i), fe.flag_id);
+                    }
+                }
+            }
+        } else if (tag == .store or tag == .store_safe) {
+            const is_undef = if (data.bin_op.rhs.toInterned()) |ip_idx|
+                Value.fromInterned(ip_idx).isUndef(ip)
+            else
+                false;
+            if (!is_undef) {
+                if (data.bin_op.lhs.toIndex()) |dst_idx| {
+                    const dst_place = resolvePlaceInTables(&aliases, &inst_fp, @backingInt(dst_idx));
+                    for (flagged.items()) |fe| {
+                        if (isPlaceOrAncestor(&field_canons, n, dst_place, fe.place)) {
+                            store_sets = try appendUniqueFlagPair(move store_sets, @intCast(i), fe.flag_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return .{ .move_clears = move move_clears, .store_sets = move store_sets };
+}
+
+fn resolvePlaceInTables(aliases: &ArrayList(u32), inst_fp: &ArrayList(u32), start_raw: u32) u32 {
+    if (start_raw < inst_fp.len and inst_fp.items()[start_raw] != no_id) {
+        return inst_fp.items()[start_raw];
+    }
+    var cur = start_raw;
+    var steps: usize = 0;
+    while (steps < 32 and cur < aliases.len) : (steps += 1) {
+        const next = aliases.items()[cur];
+        if (next == no_id or next == cur) break;
+        cur = next;
+        if (cur < inst_fp.len and inst_fp.items()[cur] != no_id) {
+            return inst_fp.items()[cur];
+        }
+    }
+    return cur;
+}
+
+fn isPlaceOrAncestor(field_canons: &ArrayList(FieldCanon), inst_count: usize, cand_ancestor: u32, target: u32) bool {
+    var cur = target;
+    while (true) {
+        if (cur == cand_ancestor) return true;
+        if (cur < inst_count) return false;
+        cur = field_canons.items()[cur - @as(u32, @intCast(inst_count))].parent;
+    }
+}
+
+fn appendUniqueFlagPair(list_in: unique ArrayList(FlagPair), inst_raw: u32, flag_id: u32) Allocator.Error!unique ArrayList(FlagPair) {
+    for (list_in.items()) |existing| {
+        if (existing.inst_raw == inst_raw and existing.flag_id == flag_id) return list_in;
+    }
+    return list_in.append(.{ .inst_raw = inst_raw, .flag_id = flag_id });
+}
+
+// ---- Lowerer Rewriting State ---------------------------------------------------------------
+
+const SwCaseMeta = struct {
+    items_offset: usize,
+    items_len: u32,
+    ranges_offset: usize,
+    ranges_len: u32,
+    body_offset: usize,
+    body_len: u32,
+};
+
+const Lowerer = struct {
+    gpa: Allocator,
+    tags: unique ArrayList(Air.Inst.Tag),
+    datas: unique ArrayList(Air.Inst.Data),
+    extra: unique ArrayList(u32),
+    forward_map: unique ArrayList(Air.Inst.Ref),
+    flag_slots: unique ArrayList(Air.Inst.Index),
+    flag_plan: unique FlagPlan,
+    flag_repr: FlagRepr,
+
+    fn fromAir(
+        gpa: Allocator,
+        air_in: unique Air,
+        ip: &InternPool,
+        num_cond_drop_flags: u32,
+    ) Allocator.Error!unique Lowerer {
+        const plan = try buildFlagPlan(gpa, &air_in, ip, num_cond_drop_flags);
+        const repr = resolveFlagRepr(ip);
+        const n = air_in.instCount();
+
+        var tags = ArrayList(Air.Inst.Tag).init(gpa);
+        tags = try tags.appendSlice(air_in.instTags());
+        var datas = ArrayList(Air.Inst.Data).init(gpa);
+        datas = try datas.appendSlice(air_in.instDatas());
+        var extra = ArrayList(u32).init(gpa);
+        extra = try extra.appendSlice(air_in.extraWords());
+
+        air_in.deinit();
+
+        var fmap = ArrayList(Air.Inst.Ref).init(gpa);
+        fmap = try fmap.resize(n, .none);
+
+        return .{
+            .gpa = gpa,
+            .tags = move tags,
+            .datas = move datas,
+            .extra = move extra,
+            .forward_map = move fmap,
+            .flag_slots = ArrayList(Air.Inst.Index).init(gpa),
+            .flag_plan = move plan,
+            .flag_repr = repr,
+        };
+    }
+
+    fn appendInst(l_in: unique Lowerer, tag: Air.Inst.Tag, data: Air.Inst.Data) Allocator.Error!(unique Lowerer, Air.Inst.Index) {
+        const idx: Air.Inst.Index = @fromBackingInt(@intCast(l_in.tags.len));
+        var tags = move l_in.tags;
+        var datas = move l_in.datas;
+        var fmap = move l_in.forward_map;
+        tags = try tags.append(tag);
+        datas = try datas.append(data);
+        fmap = try fmap.append(.none);
+        return .{
+            .{
+                .gpa = l_in.gpa,
+                .tags = move tags,
+                .datas = move datas,
+                .extra = move l_in.extra,
+                .forward_map = move fmap,
+                .flag_slots = move l_in.flag_slots,
+                .flag_plan = move l_in.flag_plan,
+                .flag_repr = l_in.flag_repr,
+            },
+            idx,
+        };
+    }
+
+    fn setInst(l_in: unique Lowerer, idx: Air.Inst.Index, tag: Air.Inst.Tag, data: Air.Inst.Data) unique Lowerer {
+        const raw_i: usize = @backingInt(idx);
+        var tags = move l_in.tags;
+        var datas = move l_in.datas;
+        tags = tags.set(raw_i, tag);
+        datas = datas.set(raw_i, data);
+        return .{
+            .gpa = l_in.gpa,
+            .tags = move tags,
+            .datas = move datas,
+            .extra = move l_in.extra,
+            .forward_map = move l_in.forward_map,
+            .flag_slots = move l_in.flag_slots,
+            .flag_plan = move l_in.flag_plan,
+            .flag_repr = l_in.flag_repr,
+        };
+    }
+
+    fn eraseInst(l_in: unique Lowerer, idx: Air.Inst.Index) unique Lowerer {
+        return l_in.setInst(idx, .dbg_empty_stmt, .{ .no_op = {} });
+    }
+
+    fn putForward(l_in: unique Lowerer, idx: Air.Inst.Index, target: Air.Inst.Ref) unique Lowerer {
+        const raw_i: usize = @backingInt(idx);
+        var fmap = move l_in.forward_map;
+        fmap = fmap.set(raw_i, target);
+        return .{
+            .gpa = l_in.gpa,
+            .tags = move l_in.tags,
+            .datas = move l_in.datas,
+            .extra = move l_in.extra,
+            .forward_map = move fmap,
+            .flag_slots = move l_in.flag_slots,
+            .flag_plan = move l_in.flag_plan,
+            .flag_repr = l_in.flag_repr,
+        };
+    }
+
+    fn remapRef(l: &Lowerer, ref: Air.Inst.Ref) Air.Inst.Ref {
+        var cur = ref;
+        var steps: usize = 0;
+        while (steps < 32) : (steps += 1) {
+            const idx = cur.toIndex() orelse return cur;
+            const raw_i: usize = @backingInt(idx);
+            if (raw_i >= l.forward_map.len) return cur;
+            const next = l.forward_map.items()[raw_i];
+            if (next == .none) return cur;
+            cur = next;
+        }
+        return cur;
+    }
+
+    fn appendExtra(l_in: unique Lowerer, word: u32) Allocator.Error!(unique Lowerer, u32) {
+        const idx: u32 = @intCast(l_in.extra.len);
+        var ex = move l_in.extra;
+        ex = try ex.append(word);
+        return .{
+            .{
+                .gpa = l_in.gpa,
+                .tags = move l_in.tags,
+                .datas = move l_in.datas,
+                .extra = move ex,
+                .forward_map = move l_in.forward_map,
+                .flag_slots = move l_in.flag_slots,
+                .flag_plan = move l_in.flag_plan,
+                .flag_repr = l_in.flag_repr,
+            },
+            idx,
+        };
+    }
+
+    fn setExtra(l_in: unique Lowerer, offset: usize, word: u32) unique Lowerer {
+        var ex = move l_in.extra;
+        ex = ex.set(offset, word);
+        return .{
+            .gpa = l_in.gpa,
+            .tags = move l_in.tags,
+            .datas = move l_in.datas,
+            .extra = move ex,
+            .forward_map = move l_in.forward_map,
+            .flag_slots = move l_in.flag_slots,
+            .flag_plan = move l_in.flag_plan,
+            .flag_repr = l_in.flag_repr,
+        };
+    }
+
+    fn typeOfRef(l: &Lowerer, ref: Air.Inst.Ref, ip: &InternPool) Type {
+        if (ref.toInterned()) |ip_idx| {
+            return Type.fromInterned(ip.typeOf(ip_idx));
+        }
+        return l.typeOfInst(ref.toIndex().?, ip);
+    }
+
+    fn typeOfInst(l: &Lowerer, inst: Air.Inst.Index, ip: &InternPool) Type {
+        const raw_i: usize = @backingInt(inst);
+        const tag = l.tags.items()[raw_i];
+        const data = l.datas.items()[raw_i];
+        return switch (tag) {
+            .alloc, .ret_ptr, .c_va_start => data.ty,
+            .arg => data.arg.ty,
+            .not,
+            .bit_cast,
+            .bit_cast_safe,
+            .ptr_cast,
+            .ptr_from_int,
+            .int_from_ptr,
+            .error_cast,
+            .error_from_int,
+            .int_from_error,
+            .union_from_enum,
+            .load,
+            .fpext,
+            .fptrunc,
+            .int_cast,
+            .int_cast_safe,
+            .trunc,
+            .optional_payload,
+            .optional_payload_ptr,
+            .optional_payload_ptr_set,
+            .wrap_optional,
+            .unwrap_errunion_payload,
+            .unwrap_errunion_payload_ptr,
+            .unwrap_errunion_err,
+            .unwrap_errunion_err_ptr,
+            .errunion_payload_ptr_set,
+            .wrap_errunion_payload,
+            .wrap_errunion_err,
+            .slice_ptr,
+            .ptr_slice_len_ptr,
+            .ptr_slice_ptr_ptr,
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            .get_union_tag,
+            .clz,
+            .ctz,
+            .popcount,
+            .byte_swap,
+            .bit_reverse,
+            .abs,
+            .splat,
+            .array_to_slice,
+            .array_to_vector,
+            .int_from_float,
+            .int_from_float_optimized,
+            .int_from_float_safe,
+            .int_from_float_optimized_safe,
+            .float_from_int,
+            .addrspace_cast,
+            .c_va_arg,
+            .c_va_copy,
+            .gig_move,
+            .gig_freeze,
+            .gig_join,
+            => data.ty_op.ty,
+            .block,
+            .dbg_inline_block,
+            .struct_field_ptr,
+            .struct_field_val,
+            .agg_field_val,
+            .field_parent_ptr,
+            .slice,
+            .slice_elem_ptr,
+            .ptr_elem_ptr,
+            .ptr_add,
+            .ptr_sub,
+            .add_with_overflow,
+            .sub_with_overflow,
+            .mul_with_overflow,
+            .shl_with_overflow,
+            .aggregate_init,
+            .union_init,
+            .assembly,
+            .cmpxchg_weak,
+            .cmpxchg_strong,
+            .try_ptr,
+            .try_ptr_cold,
+            .shuffle_one,
+            .shuffle_two,
+            .cmp_vector,
+            .cmp_vector_optimized,
+            .save_err_return_trace_index,
+            .gig_region_begin,
+            .gig_spawn,
+            => data.ty_pl.ty,
+            .call,
+            .call_always_tail,
+            .call_never_tail,
+            .call_never_inline,
+            => blk: {
+                const callee_ty = l.typeOfRef(data.pl_op.operand, ip);
+                const base = ip.unwrapGigQual(callee_ty.toIntern());
+                break :blk switch (ip.indexToKey(base)) {
+                    .func_type => |f| Type.fromInterned(f.return_type),
+                    .ptr_type => |p| Type.fromInterned(ip.indexToKey(ip.unwrapGigQual(p.child)).func_type.return_type),
+                    else => Type.void,
+                };
+            },
+            .br,
+            .switch_dispatch,
+            .repeat,
+            .cond_br,
+            .switch_br,
+            .loop_switch_br,
+            .loop,
+            .ret,
+            .ret_safe,
+            .ret_load,
+            .unreach,
+            .trap,
+            => Type.noreturn,
+            else => Type.void,
+        };
+    }
+
+    fn resolveDirectDeinitFn(val_ty: Type, explicit_fn: Air.Inst.Ref, ip: &InternPool) Air.Inst.Ref {
+        if (explicit_fn != .none) return explicit_fn;
+        if (val_ty.deinitNav(ip)) |nav_idx| {
+            const nav = ip.getNav(nav_idx);
+            if (nav.val != .none) {
+                return Air.Inst.Ref.fromIntern(nav.val);
+            }
+        }
+        return .none;
+    }
+
+    fn emitGuardedSubBody(
+        l_in: unique Lowerer,
+        out_in: unique ArrayList(Air.Inst.Index),
+        cond_ref: Air.Inst.Ref,
+        then_insts: []Air.Inst.Index,
+    ) Allocator.Error!(unique Lowerer, unique ArrayList(Air.Inst.Index)) {
+        var l = move l_in;
+        var out = move out_in;
+        l, const blk_idx = try l.appendInst(.block, .{ .ty_pl = .{ .ty = Type.void, .payload = 0 } });
+        out = try out.append(blk_idx);
+
+        l, const then_br = try l.appendInst(.br, .{ .br = .{ .block_inst = blk_idx, .operand = .void_value } });
+        l, const else_br = try l.appendInst(.br, .{ .br = .{ .block_inst = blk_idx, .operand = .void_value } });
+
+        l, const cb_pl = try l.appendExtra(@intCast(then_insts.len + 1));
+        l, _ = try l.appendExtra(1);
+        l, _ = try l.appendExtra(0);
+        for (then_insts) |ti| {
+            l, _ = try l.appendExtra(@backingInt(ti));
+        }
+        l, _ = try l.appendExtra(@backingInt(then_br));
+        l, _ = try l.appendExtra(@backingInt(else_br));
+
+        l, const cb_idx = try l.appendInst(.cond_br, .{ .pl_op = .{ .operand = cond_ref, .payload = cb_pl } });
+        l, const blk_pl = try l.appendExtra(1);
+        l, _ = try l.appendExtra(@backingInt(cb_idx));
+        l = l.setInst(blk_idx, .block, .{ .ty_pl = .{ .ty = Type.void, .payload = blk_pl } });
+        return .{ move l, move out };
+    }
+
+    fn emitDropOfValue(
+        l_in: unique Lowerer,
+        out_in: unique ArrayList(Air.Inst.Index),
+        val_ref: Air.Inst.Ref,
+        val_ty: Type,
+        explicit_deinit: Air.Inst.Ref,
+        ip: &InternPool,
+    ) Allocator.Error!(unique Lowerer, unique ArrayList(Air.Inst.Index)) {
+        var l = move l_in;
+        var out = move out_in;
+        const direct_fn = resolveDirectDeinitFn(val_ty, explicit_deinit, ip);
+        if (direct_fn != .none) {
+            l, const call_pl = try l.appendExtra(1);
+            l, _ = try l.appendExtra(@backingInt(val_ref));
+            l, const call_idx = try l.appendInst(.call, .{ .pl_op = .{ .operand = direct_fn, .payload = call_pl } });
+            out = try out.append(call_idx);
+            return .{ move l, move out };
+        }
+
+        const base = ip.unwrapGigQual(val_ty.toIntern());
+        switch (ip.indexToKey(base)) {
+            .opt_type => |child_ip| {
+                const child_ty = Type.fromInterned(child_ip);
+                if (!Check.isAffineType(child_ty, ip)) return .{ move l, move out };
+                l, const is_nn = try l.appendInst(.is_non_null, .{ .un_op = val_ref });
+                out = try out.append(is_nn);
+                var then_list = ArrayList(Air.Inst.Index).init(l.gpa);
+                l, const pl_idx = try l.appendInst(.optional_payload, .{ .ty_op = .{ .ty = child_ty, .operand = val_ref } });
+                then_list = try then_list.append(pl_idx);
+                l, then_list = try l.emitDropOfValue(move then_list, pl_idx.toRef(), child_ty, .none, ip);
+                if (then_list.len > 1) {
+                    l, out = try l.emitGuardedSubBody(move out, is_nn.toRef(), then_list.items());
+                }
+            },
+            .error_union_type => |eu| {
+                const pl_ty = Type.fromInterned(eu.payload_type);
+                if (!Check.isAffineType(pl_ty, ip)) return .{ move l, move out };
+                l, const is_ok = try l.appendInst(.is_non_err, .{ .un_op = val_ref });
+                out = try out.append(is_ok);
+                var then_list = ArrayList(Air.Inst.Index).init(l.gpa);
+                l, const pl_idx = try l.appendInst(.unwrap_errunion_payload, .{ .ty_op = .{ .ty = pl_ty, .operand = val_ref } });
+                then_list = try then_list.append(pl_idx);
+                l, then_list = try l.emitDropOfValue(move then_list, pl_idx.toRef(), pl_ty, .none, ip);
+                if (then_list.len > 1) {
+                    l, out = try l.emitGuardedSubBody(move out, is_ok.toRef(), then_list.items());
+                }
+            },
+            .struct_type => {
+                const st = ip.loadStructType(base);
+                var fi = st.field_types.len;
+                while (fi > 0) {
+                    fi -= 1;
+                    const ft_ip = ip.indexAt(st.field_types, fi);
+                    if (ft_ip == .none) continue;
+                    const fty = Type.fromInterned(ft_ip);
+                    if (!Check.isAffineType(fty, ip)) continue;
+                    l, const sf_pl = try l.appendExtra(@backingInt(val_ref));
+                    l, _ = try l.appendExtra(@intCast(fi));
+                    l, const fv_idx = try l.appendInst(.agg_field_val, .{ .ty_pl = .{ .ty = fty, .payload = sf_pl } });
+                    out = try out.append(fv_idx);
+                    l, out = try l.emitDropOfValue(move out, fv_idx.toRef(), fty, .none, ip);
+                }
+            },
+            else => {},
+        }
+        return .{ move l, move out };
+    }
+
+    fn remapInstOperands(l_in: unique Lowerer, inst: Air.Inst.Index) unique Lowerer {
+        var l = move l_in;
+        const raw_i: usize = @backingInt(inst);
+        const tag = l.tags.items()[raw_i];
+        const data = l.datas.items()[raw_i];
+
+        switch (tag) {
+            .arg, .alloc, .ret_ptr, .inferred_alloc, .inferred_alloc_comptime, .repeat, .unreach, .trap, .breakpoint, .dbg_stmt, .dbg_empty_stmt => {},
+            .br, .switch_dispatch => {
+                const op = l.remapRef(data.br.operand);
+                l = l.setInst(inst, tag, .{ .br = .{ .block_inst = data.br.block_inst, .operand = op } });
+            },
+            .call, .call_always_tail, .call_never_tail, .call_never_inline => {
+                const new_callee = l.remapRef(data.pl_op.operand);
+                l = l.setInst(inst, tag, .{ .pl_op = .{ .operand = new_callee, .payload = data.pl_op.payload } });
+                const off: usize = data.pl_op.payload;
+                const args_len: usize = l.extra.items()[off];
+                var ai: usize = 0;
+                while (ai < args_len) : (ai += 1) {
+                    const old_arg: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off + 1 + ai]);
+                    const new_arg = l.remapRef(old_arg);
+                    l = l.setExtra(off + 1 + ai, @backingInt(new_arg));
+                }
+            },
+            .aggregate_init => {
+                const off: usize = data.ty_pl.payload;
+                const elems_len: usize = l.extra.items()[off];
+                var ei: usize = 0;
+                while (ei < elems_len) : (ei += 1) {
+                    const old_e: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off + 1 + ei]);
+                    const new_e = l.remapRef(old_e);
+                    l = l.setExtra(off + 1 + ei, @backingInt(new_e));
+                }
+            },
+            .union_init => {
+                const off: usize = data.ty_pl.payload;
+                const old_init: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off + 1]);
+                const new_init = l.remapRef(old_init);
+                l = l.setExtra(off + 1, @backingInt(new_init));
+            },
+            .struct_field_ptr, .struct_field_val, .agg_field_val, .field_parent_ptr => {
+                const off: usize = data.ty_pl.payload;
+                const old_op: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off]);
+                const new_op = l.remapRef(old_op);
+                l = l.setExtra(off, @backingInt(new_op));
+            },
+            .slice, .slice_elem_ptr, .ptr_elem_ptr, .ptr_add, .ptr_sub, .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
+                const off: usize = data.ty_pl.payload;
+                const lhs: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off]);
+                const rhs: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off + 1]);
+                l = l.setExtra(off, @backingInt(l.remapRef(lhs)));
+                l = l.setExtra(off + 1, @backingInt(l.remapRef(rhs)));
+            },
+            .select => {
+                const cond = l.remapRef(data.pl_op.operand);
+                l = l.setInst(inst, tag, .{ .pl_op = .{ .operand = cond, .payload = data.pl_op.payload } });
+                const off: usize = data.pl_op.payload;
+                const lhs: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off]);
+                const rhs: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off + 1]);
+                l = l.setExtra(off, @backingInt(l.remapRef(lhs)));
+                l = l.setExtra(off + 1, @backingInt(l.remapRef(rhs)));
+            },
+            .mul_add => {
+                const off: usize = data.pl_op.payload;
+                var k: usize = 0;
+                while (k < 3) : (k += 1) {
+                    const r: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off + k]);
+                    l = l.setExtra(off + k, @backingInt(l.remapRef(r)));
+                }
+            },
+            .cmpxchg_weak, .cmpxchg_strong => {
+                const off: usize = data.ty_pl.payload;
+                var k: usize = 0;
+                while (k < 3) : (k += 1) {
+                    const r: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off + k]);
+                    l = l.setExtra(off + k, @backingInt(l.remapRef(r)));
+                }
+            },
+            .atomic_rmw => {
+                const ptr = l.remapRef(data.pl_op.operand);
+                l = l.setInst(inst, tag, .{ .pl_op = .{ .operand = ptr, .payload = data.pl_op.payload } });
+                const off: usize = data.pl_op.payload;
+                const op: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off]);
+                l = l.setExtra(off, @backingInt(l.remapRef(op)));
+            },
+            .try_ptr, .try_ptr_cold => {
+                const off: usize = data.ty_pl.payload;
+                const ptr: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off]);
+                l = l.setExtra(off, @backingInt(l.remapRef(ptr)));
+            },
+            .cmp_vector, .cmp_vector_optimized => {
+                const off: usize = data.ty_pl.payload;
+                const lhs: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off]);
+                const rhs: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off + 1]);
+                l = l.setExtra(off, @backingInt(l.remapRef(lhs)));
+                l = l.setExtra(off + 1, @backingInt(l.remapRef(rhs)));
+            },
+            else => {
+                switch (data) {
+                    .un_op => |r| l = l.setInst(inst, tag, .{ .un_op = l.remapRef(r) }),
+                    .bin_op => |b| l = l.setInst(inst, tag, .{ .bin_op = .{ .lhs = l.remapRef(b.lhs), .rhs = l.remapRef(b.rhs) } }),
+                    .ty_op => |to| l = l.setInst(inst, tag, .{ .ty_op = .{ .ty = to.ty, .operand = l.remapRef(to.operand) } }),
+                    .pl_op => |po| l = l.setInst(inst, tag, .{ .pl_op = .{ .operand = l.remapRef(po.operand), .payload = po.payload } }),
+                    .atomic_load => |al| l = l.setInst(inst, tag, .{ .atomic_load = .{ .ptr = l.remapRef(al.ptr), .order = al.order } }),
+                    .prefetch => |pf| l = l.setInst(inst, tag, .{ .prefetch = .{ .ptr = l.remapRef(pf.ptr), .rw = pf.rw, .locality = pf.locality, .cache = pf.cache } }),
+                    .reduce => |rd| l = l.setInst(inst, tag, .{ .reduce = .{ .operand = l.remapRef(rd.operand), .operation = rd.operation } }),
+                    else => {},
+                }
+            },
+        }
+        return l;
+    }
+
+    fn rewriteSlice(
+        l_in: unique Lowerer,
+        body_offset: usize,
+        body_len: usize,
+        ip: &InternPool,
+    ) Allocator.Error!(unique Lowerer, unique ArrayList(Air.Inst.Index)) {
+        var l = move l_in;
+        var orig_insts = ArrayList(Air.Inst.Index).init(l.gpa);
+        orig_insts = try orig_insts.ensureTotalCapacity(body_len);
+        var k: usize = 0;
+        while (k < body_len) : (k += 1) {
+            orig_insts = orig_insts.appendAssumeCapacity(@fromBackingInt(l.extra.items()[body_offset + k]));
+        }
+
+        var kept = ArrayList(Air.Inst.Index).init(l.gpa);
+        for (orig_insts.items()) |inst| {
+            const raw_i: u32 = @backingInt(inst);
+            const tag = l.tags.items()[raw_i];
+            const data = l.datas.items()[raw_i];
+
+            switch (tag) {
+                .gig_move => {
+                    const op = l.remapRef(data.ty_op.operand);
+                    l = l.putForward(inst, op);
+                    l = l.eraseInst(inst);
+
+                    var clear_flags = ArrayList(u32).init(l.gpa);
+                    for (l.flag_plan.move_clears.items()) |fp| {
+                        if (fp.inst_raw == raw_i) {
+                            clear_flags = try clear_flags.append(fp.flag_id);
+                        }
+                    }
+                    for (clear_flags.items()) |fid| {
+                        const slot = l.flag_slots.items()[fid];
+                        l, const st = try l.appendInst(.store, .{ .bin_op = .{
+                            .lhs = slot.toRef(),
+                            .rhs = l.flag_repr.false_ref,
+                        } });
+                        kept = try kept.append(st);
+                    }
+                },
+
+                .gig_freeze => {
+                    const op = l.remapRef(data.ty_op.operand);
+                    const op_ty = l.typeOfRef(op, ip);
+                    const dest_ty = data.ty_op.ty;
+                    if (isPtrType(op_ty, ip) and isPtrType(dest_ty, ip) and
+                        !op_ty.unwrapGigQual(ip).eql(dest_ty.unwrapGigQual(ip)))
+                    {
+                        l = l.setInst(inst, .ptr_cast, .{ .ty_op = .{ .ty = dest_ty, .operand = op } });
+                        kept = try kept.append(inst);
+                    } else {
+                        l = l.putForward(inst, op);
+                        l = l.eraseInst(inst);
+                    }
+                },
+
+                .gig_join => {
+                    const op = l.remapRef(data.ty_op.operand);
+                    l = l.putForward(inst, op);
+                    l = l.eraseInst(inst);
+                },
+
+                .gig_spawn => {
+                    const off: usize = data.ty_pl.payload;
+                    const raw_handle: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off + 3]);
+                    const handle = l.remapRef(raw_handle);
+                    l = l.putForward(inst, handle);
+                    l = l.eraseInst(inst);
+                },
+
+                .gig_region_begin => {
+                    const fallback: Air.Inst.Ref = if (data.ty_pl.ty.eql(Type.void)) .void_value else .undef;
+                    l = l.putForward(inst, fallback);
+                    l = l.eraseInst(inst);
+                },
+
+                .gig_region_end, .gig_scope_begin, .gig_scope_end, .gig_var_init => {
+                    l = l.eraseInst(inst);
+                },
+
+                .gig_drop => {
+                    const off: usize = data.pl_op.payload;
+                    const kind = l.extra.items()[off];
+                    const deinit_fn: Air.Inst.Ref = @fromBackingInt(l.extra.items()[off + 1]);
+                    const operand_is_ptr = l.extra.items()[off + 2];
+                    const flag_id = l.extra.items()[off + 4];
+                    const operand = l.remapRef(data.pl_op.operand);
+
+                    if (kind == Air.GigDrop.must_consume) {
+                        l = l.eraseInst(inst);
+                        continue;
+                    }
+
+                    const raw_ty = l.typeOfRef(operand, ip);
+                    const val_ty = if (operand_is_ptr != 0 and isPtrType(raw_ty, ip))
+                        raw_ty.childType(ip)
+                    else
+                        raw_ty;
+
+                    if (kind == Air.GigDrop.conditional) {
+                        const flag_slot = l.flag_slots.items()[flag_id];
+                        l, const ld_flag = try l.appendInst(.load, .{ .ty_op = .{
+                            .ty = l.flag_repr.val_ty,
+                            .operand = flag_slot.toRef(),
+                        } });
+
+                        var blk_body = ArrayList(Air.Inst.Index).init(l.gpa);
+                        blk_body = try blk_body.append(ld_flag);
+
+                        var cond_ref = ld_flag.toRef();
+                        if (l.flag_repr.cmp_tag) |ctag| {
+                            l, const cmp_inst = try l.appendInst(ctag, .{ .bin_op = .{
+                                .lhs = ld_flag.toRef(),
+                                .rhs = l.flag_repr.cmp_rhs,
+                            } });
+                            blk_body = try blk_body.append(cmp_inst);
+                            cond_ref = cmp_inst.toRef();
+                        }
+
+                        l, const clear_st = try l.appendInst(.store, .{ .bin_op = .{
+                            .lhs = flag_slot.toRef(),
+                            .rhs = l.flag_repr.false_ref,
+                        } });
+                        blk_body = try blk_body.append(clear_st);
+
+                        var then_insts = ArrayList(Air.Inst.Index).init(l.gpa);
+                        var drop_val = operand;
+                        if (operand_is_ptr != 0) {
+                            l, const ld_val = try l.appendInst(.load, .{ .ty_op = .{
+                                .ty = val_ty,
+                                .operand = operand,
+                            } });
+                            then_insts = try then_insts.append(ld_val);
+                            drop_val = ld_val.toRef();
+                        }
+                        l, then_insts = try l.emitDropOfValue(move then_insts, drop_val, val_ty, deinit_fn, ip);
+                        l, const then_br = try l.appendInst(.br, .{ .br = .{ .block_inst = inst, .operand = .void_value } });
+                        then_insts = try then_insts.append(then_br);
+
+                        l, const else_br = try l.appendInst(.br, .{ .br = .{ .block_inst = inst, .operand = .void_value } });
+
+                        l, const cb_pl = try l.appendExtra(@intCast(then_insts.len));
+                        l, _ = try l.appendExtra(1);
+                        l, _ = try l.appendExtra(0);
+                        for (then_insts.items()) |ti| {
+                            l, _ = try l.appendExtra(@backingInt(ti));
+                        }
+                        l, _ = try l.appendExtra(@backingInt(else_br));
+
+                        l, const cb_inst = try l.appendInst(.cond_br, .{ .pl_op = .{
+                            .operand = cond_ref,
+                            .payload = cb_pl,
+                        } });
+                        blk_body = try blk_body.append(cb_inst);
+
+                        l, const blk_pl = try l.appendExtra(@intCast(blk_body.len));
+                        for (blk_body.items()) |bi| {
+                            l, _ = try l.appendExtra(@backingInt(bi));
+                        }
+                        l = l.setInst(inst, .block, .{ .ty_pl = .{ .ty = Type.void, .payload = blk_pl } });
+                        kept = try kept.append(inst);
+                        continue;
+                    }
+
+                    // Unconditional live destructor drop (`kind == Air.GigDrop.destructor`)
+                    l = l.eraseInst(inst);
+                    var drop_val = operand;
+                    if (operand_is_ptr != 0) {
+                        l, const ld_val = try l.appendInst(.load, .{ .ty_op = .{
+                            .ty = val_ty,
+                            .operand = operand,
+                        } });
+                        kept = try kept.append(ld_val);
+                        drop_val = ld_val.toRef();
+                    }
+                    l, kept = try l.emitDropOfValue(move kept, drop_val, val_ty, deinit_fn, ip);
+                },
+
+                .bit_cast => {
+                    const op = l.remapRef(data.ty_op.operand);
+                    const op_ty = l.typeOfRef(op, ip);
+                    const dest_ty = data.ty_op.ty;
+                    if (op_ty.unwrapGigQual(ip).eql(dest_ty.unwrapGigQual(ip)) and !op_ty.eql(dest_ty)) {
+                        l = l.putForward(inst, op);
+                        l = l.eraseInst(inst);
+                    } else {
+                        l = l.setInst(inst, .bit_cast, .{ .ty_op = .{ .ty = dest_ty, .operand = op } });
+                        kept = try kept.append(inst);
+                    }
+                },
+
+                else => {
+                    l = l.remapInstOperands(inst);
+                    kept = try kept.append(inst);
+
+                    if (tag == .store or tag == .store_safe) {
+                        var set_flags = ArrayList(u32).init(l.gpa);
+                        for (l.flag_plan.store_sets.items()) |fp| {
+                            if (fp.inst_raw == raw_i) {
+                                set_flags = try set_flags.append(fp.flag_id);
+                            }
+                        }
+                        for (set_flags.items()) |fid| {
+                            const slot = l.flag_slots.items()[fid];
+                            l, const st = try l.appendInst(.store, .{ .bin_op = .{
+                                .lhs = slot.toRef(),
+                                .rhs = l.flag_repr.true_ref,
+                            } });
+                            kept = try kept.append(st);
+                        }
+                    }
+
+                    const cur_data = l.datas.items()[raw_i];
+                    switch (tag) {
+                        .block, .loop => {
+                            l, const new_pl = try l.rewriteBlockPayload(cur_data.ty_pl.payload, ip);
+                            l = l.setInst(inst, tag, .{ .ty_pl = .{ .ty = cur_data.ty_pl.ty, .payload = new_pl } });
+                        },
+                        .dbg_inline_block => {
+                            const sub_pl: usize = cur_data.ty_pl.payload;
+                            const func_word = l.extra.items()[sub_pl];
+                            const sub_len: usize = l.extra.items()[sub_pl + 1];
+                            l, const sub_kept = try l.rewriteSlice(sub_pl + 2, sub_len, ip);
+                            l, const new_pl = try l.appendExtra(func_word);
+                            l, _ = try l.appendExtra(@intCast(sub_kept.len));
+                            for (sub_kept.items()) |si| {
+                                l, _ = try l.appendExtra(@backingInt(si));
+                            }
+                            l = l.setInst(inst, tag, .{ .ty_pl = .{ .ty = cur_data.ty_pl.ty, .payload = new_pl } });
+                        },
+                        .cond_br => {
+                            const cb_pl: usize = cur_data.pl_op.payload;
+                            const then_len: usize = l.extra.items()[cb_pl];
+                            const else_len: usize = l.extra.items()[cb_pl + 1];
+                            const hints_word = l.extra.items()[cb_pl + 2];
+                            const then_start = cb_pl + 3;
+                            const else_start = then_start + then_len;
+
+                            l, const then_kept = try l.rewriteSlice(then_start, then_len, ip);
+                            l, const else_kept = try l.rewriteSlice(else_start, else_len, ip);
+
+                            l, const new_cb = try l.appendExtra(@intCast(then_kept.len));
+                            l, _ = try l.appendExtra(@intCast(else_kept.len));
+                            l, _ = try l.appendExtra(hints_word);
+                            for (then_kept.items()) |ti| {
+                                l, _ = try l.appendExtra(@backingInt(ti));
+                            }
+                            for (else_kept.items()) |ei| {
+                                l, _ = try l.appendExtra(@backingInt(ei));
+                            }
+                            l = l.setInst(inst, tag, .{ .pl_op = .{ .operand = cur_data.pl_op.operand, .payload = new_cb } });
+                        },
+                        .@"try", .try_cold => {
+                            const tr_pl: usize = cur_data.pl_op.payload;
+                            const err_len: usize = l.extra.items()[tr_pl];
+                            l, const err_kept = try l.rewriteSlice(tr_pl + 1, err_len, ip);
+                            l, const new_tr = try l.appendExtra(@intCast(err_kept.len));
+                            for (err_kept.items()) |ei| {
+                                l, _ = try l.appendExtra(@backingInt(ei));
+                            }
+                            l = l.setInst(inst, tag, .{ .pl_op = .{ .operand = cur_data.pl_op.operand, .payload = new_tr } });
+                        },
+                        .try_ptr, .try_ptr_cold => {
+                            const tp_pl: usize = cur_data.ty_pl.payload;
+                            const ptr_word = l.extra.items()[tp_pl];
+                            const err_len: usize = l.extra.items()[tp_pl + 1];
+                            l, const err_kept = try l.rewriteSlice(tp_pl + 2, err_len, ip);
+                            l, const new_tp = try l.appendExtra(ptr_word);
+                            l, _ = try l.appendExtra(@intCast(err_kept.len));
+                            for (err_kept.items()) |ei| {
+                                l, _ = try l.appendExtra(@backingInt(ei));
+                            }
+                            l = l.setInst(inst, tag, .{ .ty_pl = .{ .ty = cur_data.ty_pl.ty, .payload = new_tp } });
+                        },
+                        .switch_br, .loop_switch_br => {
+                            l = try l.rewriteSwitchBr(inst, tag, ip);
+                        },
+                        else => {},
+                    }
+                },
+            }
+        }
+        return .{ move l, move kept };
+    }
+
+    fn rewriteSwitchBr(l_in: unique Lowerer, inst: Air.Inst.Index, tag: Air.Inst.Tag, ip: &InternPool) Allocator.Error!unique Lowerer {
+        var l = move l_in;
+        const raw_i: usize = @backingInt(inst);
+        const cur_pl = l.datas.items()[raw_i].pl_op;
+        const sw_pl: usize = cur_pl.payload;
+        const cases_len = l.extra.items()[sw_pl];
+        const else_len = l.extra.items()[sw_pl + 1];
+        const hint_words: usize = (cases_len + 1 + 9) / 10;
+        const hints_offset = sw_pl + 2;
+
+        var pos = hints_offset + hint_words;
+        var metas = ArrayList(SwCaseMeta).init(l.gpa);
+        var ci: u32 = 0;
+        while (ci < cases_len) : (ci += 1) {
+            const items_len = l.extra.items()[pos];
+            const ranges_len = l.extra.items()[pos + 1];
+            const body_len = l.extra.items()[pos + 2];
+            const items_off = pos + 3;
+            const ranges_off = items_off + items_len;
+            const body_off = ranges_off + ranges_len * 2;
+            metas = try metas.append(.{
+                .items_offset = items_off,
+                .items_len = items_len,
+                .ranges_offset = ranges_off,
+                .ranges_len = ranges_len,
+                .body_offset = body_off,
+                .body_len = body_len,
+            });
+            pos = body_off + body_len;
+        }
+        const else_offset = pos;
+
+        var flat_bodies = ArrayList(Air.Inst.Index).init(l.gpa);
+        var body_starts = ArrayList(usize).init(l.gpa);
+        var body_lens = ArrayList(u32).init(l.gpa);
+
+        for (metas.items()) |cm| {
+            l, const c_kept = try l.rewriteSlice(cm.body_offset, cm.body_len, ip);
+            body_starts = try body_starts.append(flat_bodies.len);
+            body_lens = try body_lens.append(@intCast(c_kept.len));
+            flat_bodies = try flat_bodies.appendSlice(c_kept.items());
+        }
+        l, const else_kept = try l.rewriteSlice(else_offset, else_len, ip);
+
+        l, const new_sw = try l.appendExtra(cases_len);
+        l, _ = try l.appendExtra(@intCast(else_kept.len));
+        var hi: usize = 0;
+        while (hi < hint_words) : (hi += 1) {
+            const hw = l.extra.items()[hints_offset + hi];
+            l, _ = try l.appendExtra(hw);
+        }
+        for (metas.items(), 0..) |cm, mi| {
+            const b_start = body_starts.items()[mi];
+            const b_len = body_lens.items()[mi];
+            l, _ = try l.appendExtra(cm.items_len);
+            l, _ = try l.appendExtra(cm.ranges_len);
+            l, _ = try l.appendExtra(b_len);
+            var ii: usize = 0;
+            while (ii < cm.items_len) : (ii += 1) {
+                const item_ref: Air.Inst.Ref = @fromBackingInt(l.extra.items()[cm.items_offset + ii]);
+                l, _ = try l.appendExtra(@backingInt(l.remapRef(item_ref)));
+            }
+            var ri: usize = 0;
+            while (ri < cm.ranges_len * 2) : (ri += 1) {
+                const rng_ref: Air.Inst.Ref = @fromBackingInt(l.extra.items()[cm.ranges_offset + ri]);
+                l, _ = try l.appendExtra(@backingInt(l.remapRef(rng_ref)));
+            }
+            var bi: usize = 0;
+            while (bi < b_len) : (bi += 1) {
+                l, _ = try l.appendExtra(@backingInt(flat_bodies.items()[b_start + bi]));
+            }
+        }
+        for (else_kept.items()) |ei| {
+            l, _ = try l.appendExtra(@backingInt(ei));
+        }
+        return l.setInst(inst, tag, .{ .pl_op = .{ .operand = cur_pl.operand, .payload = new_sw } });
+    }
+
+    fn rewriteBlockPayload(l_in: unique Lowerer, payload: u32, ip: &InternPool) Allocator.Error!(unique Lowerer, u32) {
+        var l = move l_in;
+        const body_len: usize = l.extra.items()[payload];
+        l, const kept = try l.rewriteSlice(payload + 1, body_len, ip);
+        l, const new_pl = try l.appendExtra(@intCast(kept.len));
+        for (kept.items()) |ki| {
+            l, _ = try l.appendExtra(@backingInt(ki));
+        }
+        return .{ move l, new_pl };
+    }
+};
+
+pub fn lower(
+    gpa: Allocator,
+    air_in: unique Air,
+    ip: &InternPool,
+    num_cond_drop_flags: u32,
+) region(gpa, air_in) Allocator.Error!unique Air {
+    var needs_rewrite = num_cond_drop_flags > 0;
+    if (!needs_rewrite) {
+        for (air_in.instTags(), 0..) |tag, idx| {
+            if (isGigTag(tag)) {
+                needs_rewrite = true;
+                break;
+            }
+            if (tag == .bit_cast) {
+                const to = air_in.instDatas()[idx].ty_op;
+                const op_ty = air_in.typeOf(to.operand, ip);
+                if (op_ty.unwrapGigQual(ip).eql(to.ty.unwrapGigQual(ip)) and !op_ty.eql(to.ty)) {
+                    needs_rewrite = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (!needs_rewrite) return air_in;
+
+    const out_alloc = air_in.alloc;
+    var l = try Lowerer.fromAir(gpa, move air_in, ip, num_cond_drop_flags);
+
+    var prologue = ArrayList(Air.Inst.Index).init(gpa);
+    var fi: u32 = 0;
+    while (fi < num_cond_drop_flags) : (fi += 1) {
+        l, const slot_idx = try l.appendInst(.alloc, .{ .ty = l.flag_repr.ptr_ty });
+        l, const init_st = try l.appendInst(.store, .{ .bin_op = .{
+            .lhs = slot_idx.toRef(),
+            .rhs = l.flag_repr.true_ref,
+        } });
+        var fslots = move l.flag_slots;
+        fslots = try fslots.append(slot_idx);
+        l = .{
+            .gpa = l.gpa,
+            .tags = move l.tags,
+            .datas = move l.datas,
+            .extra = move l.extra,
+            .forward_map = move l.forward_map,
+            .flag_slots = move fslots,
+            .flag_plan = move l.flag_plan,
+            .flag_repr = l.flag_repr,
+        };
+
+        prologue = try prologue.append(slot_idx);
+        prologue = try prologue.append(init_st);
+    }
+
+    const orig_main_pl = l.extra.items()[@backingInt(Air.ExtraIndex.main_block)];
+    l, const rewritten_main_pl = try l.rewriteBlockPayload(orig_main_pl, ip);
+
+    if (prologue.len > 0) {
+        const main_len: usize = l.extra.items()[rewritten_main_pl];
+        var old_body = ArrayList(Air.Inst.Index).init(gpa);
+        var mi: usize = 0;
+        while (mi < main_len) : (mi += 1) {
+            old_body = try old_body.append(@fromBackingInt(l.extra.items()[rewritten_main_pl + 1 + mi]));
+        }
+
+        var arg_prefix: usize = 0;
+        while (arg_prefix < old_body.len and l.tags.items()[@backingInt(old_body.items()[arg_prefix])] == .arg) : (arg_prefix += 1) {}
+
+        var merged_main = ArrayList(Air.Inst.Index).init(gpa);
+        merged_main = try merged_main.appendSlice(old_body.items()[0..arg_prefix]);
+        merged_main = try merged_main.appendSlice(prologue.items());
+        merged_main = try merged_main.appendSlice(old_body.items()[arg_prefix..]);
+
+        l, const final_main_pl = try l.appendExtra(@intCast(merged_main.len));
+        for (merged_main.items()) |bi| {
+            l, _ = try l.appendExtra(@backingInt(bi));
+        }
+        l = l.setExtra(@backingInt(Air.ExtraIndex.main_block), final_main_pl);
+    } else {
+        l = l.setExtra(@backingInt(Air.ExtraIndex.main_block), rewritten_main_pl);
+    }
+
+    // Scrub any unreachable residual `gig_*` tag slots so `instTags()` has zero `gig_*` tags.
+    var scrub_i: usize = 0;
+    while (scrub_i < l.tags.len) : (scrub_i += 1) {
+        if (isGigTag(l.tags.items()[scrub_i])) {
+            l = l.eraseInst(@fromBackingInt(@intCast(scrub_i)));
+        }
+    }
+
+    const final_tags = try out_alloc.dupe(Air.Inst.Tag, l.tags.items());
+    errdefer out_alloc.free(Air.Inst.Tag, move final_tags);
+    const final_datas = try out_alloc.dupe(Air.Inst.Data, l.datas.items());
+    errdefer out_alloc.free(Air.Inst.Data, move final_datas);
+    const final_extra = try out_alloc.dupe(u32, l.extra.items());
+
+    return .{
+        .alloc = out_alloc,
+        .inst_tags = move final_tags,
+        .inst_datas = move final_datas,
+        .extra = move final_extra,
+    };
+}
+
+// ============================================================================================
+// Unit Tests
+// ============================================================================================
+
+fn assertZeroGigTags(air: &Air) !void {
+    for (air.instTags()) |tag| {
+        try std.testing.expect(!isGigTag(tag));
+    }
+}
+
+test "Lower: unconditional destructor, conditional drop flag + cond_br + deinit, and zero gig_* tags" {
+    const gpa = std.testing.allocator;
+    var ip = try InternPool.init(gpa);
+
+    // Pre-intern `*bool` so Lower allocates exact `*bool` stack flag slots.
+    ip, _ = try ip.get(.{ .ptr_type = .{
+        .child = .bool_type,
+        .flags = .{ .size = .one, .is_const = false },
+    } });
+
+    ip, const box_name = try ip.getOrPutString("Box");
+    ip, const deinit_name = try ip.getOrPutString("Box.deinit");
+    ip, const deinit_nav = try ip.createNav(.{ .name = deinit_name, .fqn = deinit_name });
+    ip, const box_raw_idx, _ = try ip.createStructType(.{
+        .name = box_name,
+        .fqn = box_name,
+        .deinit_nav = deinit_nav.toOptional(),
+        .layout_resolved = true,
+    });
+    ip, const uniq_box_idx = try ip.get(.{ .gig_qual_type = .{
+        .kind = .@"unique",
+        .child = box_raw_idx,
+    } });
+    const uniq_box = Type.fromInterned(uniq_box_idx);
+    ip, const frz_box_idx = try ip.get(.{ .gig_qual_type = .{
+        .kind = .@"frozen",
+        .child = box_raw_idx,
+    } });
+    const frz_box = Type.fromInterned(frz_box_idx);
+
+    ip, const ptr_uniq_box_idx = try ip.get(.{ .ptr_type = .{
+        .child = uniq_box_idx,
+        .flags = .{ .size = .one, .is_const = false },
+    } });
+    const ptr_uniq_box = Type.fromInterned(ptr_uniq_box_idx);
+
+    ip, const param_slice = try ip.addIndexSlice(&.{uniq_box_idx});
+    ip, const deinit_fn_ty = try ip.get(.{ .func_type = .{
+        .param_types = param_slice,
+        .return_type = .void_type,
+    } });
+    ip, const deinit_fn_val = try ip.get(.{ .@"extern" = .{
+        .name = deinit_name,
+        .ty = deinit_fn_ty,
+    } });
+    const deinit_fn = Air.Inst.Ref.fromIntern(deinit_fn_val);
+
+    // 1. Branch-divergent conditional drop (`Check` -> `maybe_moved` -> `conditional` -> `Lower` emits flag `alloc` + `store` + `cond_br` + `call deinit_fn`!)
+    {
+        ip, const fn_params = try ip.addIndexSlice(&.{ .bool_type, uniq_box_idx });
+        ip, const fn_idx = try ip.get(.{ .func_type = .{
+            .param_types = fn_params,
+            .return_type = .void_type,
+        } });
+
+        var tags = ArrayList(Air.Inst.Tag).init(gpa);
+        var datas = ArrayList(Air.Inst.Data).init(gpa);
+        var ex = ArrayList(u32).init(gpa);
+        ex = try ex.append(0); // main_block placeholder
+
+        // %0 = arg(bool)
+        tags = try tags.append(.arg);
+        datas = try datas.append(.{ .arg = .{ .ty = Type.bool, .gir_param_index = 0 } });
+        const i_cond: Air.Inst.Index = @fromBackingInt(0);
+
+        // %1 = arg(unique Box)
+        tags = try tags.append(.arg);
+        datas = try datas.append(.{ .arg = .{ .ty = uniq_box, .gir_param_index = 1 } });
+        const i_box: Air.Inst.Index = @fromBackingInt(1);
+
+        // %2 = gig_move(%1)
+        tags = try tags.append(.gig_move);
+        datas = try datas.append(.{ .ty_op = .{ .ty = uniq_box, .operand = i_box.toRef() } });
+        const i_mv0: Air.Inst.Index = @fromBackingInt(2);
+
+        // %3 = alloc(*unique Box)
+        tags = try tags.append(.alloc);
+        datas = try datas.append(.{ .ty = ptr_uniq_box });
+        const i_slot: Air.Inst.Index = @fromBackingInt(3);
+
+        // %4 = store(%3, %2)
+        tags = try tags.append(.store);
+        datas = try datas.append(.{ .bin_op = .{ .lhs = i_slot.toRef(), .rhs = i_mv0.toRef() } });
+        const i_st: Air.Inst.Index = @fromBackingInt(4);
+
+        // %5 = gig_var_init(%3)
+        tags = try tags.append(.gig_var_init);
+        datas = try datas.append(.{ .un_op = i_slot.toRef() });
+        const i_vinit: Air.Inst.Index = @fromBackingInt(5);
+
+        // %6 = block(void)
+        tags = try tags.append(.block);
+        datas = try datas.append(.{ .ty_pl = .{ .ty = Type.void, .payload = 0 } });
+        const i_blk: Air.Inst.Index = @fromBackingInt(6);
+
+        // %7 = load(%3)
+        tags = try tags.append(.load);
+        datas = try datas.append(.{ .ty_op = .{ .ty = uniq_box, .operand = i_slot.toRef() } });
+        const i_ld: Air.Inst.Index = @fromBackingInt(7);
+
+        // %8 = gig_move(%7)
+        tags = try tags.append(.gig_move);
+        datas = try datas.append(.{ .ty_op = .{ .ty = uniq_box, .operand = i_ld.toRef() } });
+        const i_mv_then: Air.Inst.Index = @fromBackingInt(8);
+
+        // %9 = call(Box.deinit, [%8])
+        const call_pl: u32 = @intCast(ex.len);
+        ex = try ex.append(1);
+        ex = try ex.append(@backingInt(i_mv_then.toRef()));
+        tags = try tags.append(.call);
+        datas = try datas.append(.{ .pl_op = .{ .operand = deinit_fn, .payload = call_pl } });
+        const i_call_then: Air.Inst.Index = @fromBackingInt(9);
+
+        // %10 = br(%6, void)
+        tags = try tags.append(.br);
+        datas = try datas.append(.{ .br = .{ .block_inst = i_blk, .operand = .void_value } });
+        const i_br_then: Air.Inst.Index = @fromBackingInt(10);
+
+        // %11 = br(%6, void)
+        tags = try tags.append(.br);
+        datas = try datas.append(.{ .br = .{ .block_inst = i_blk, .operand = .void_value } });
+        const i_br_else: Air.Inst.Index = @fromBackingInt(11);
+
+        // %12 = cond_br(%0)
+        const cb_pl: u32 = @intCast(ex.len);
+        ex = try ex.append(4); // then_len
+        ex = try ex.append(1); // else_len
+        ex = try ex.append(0); // hints
+        ex = try ex.append(@backingInt(i_ld));
+        ex = try ex.append(@backingInt(i_mv_then));
+        ex = try ex.append(@backingInt(i_call_then));
+        ex = try ex.append(@backingInt(i_br_then));
+        ex = try ex.append(@backingInt(i_br_else));
+        tags = try tags.append(.cond_br);
+        datas = try datas.append(.{ .pl_op = .{ .operand = i_cond.toRef(), .payload = cb_pl } });
+        const i_cb: Air.Inst.Index = @fromBackingInt(12);
+
+        const blk_pl: u32 = @intCast(ex.len);
+        ex = try ex.append(1);
+        ex = try ex.append(@backingInt(i_cb));
+        datas = datas.set(@backingInt(i_blk), .{ .ty_pl = .{ .ty = Type.void, .payload = blk_pl } });
+
+        // %13 = gig_drop(%3, destructor, deinit_fn, operand_is_ptr = 1)
+        const drop_pl: u32 = @intCast(ex.len);
+        ex = try ex.append(Air.GigDrop.destructor);
+        ex = try ex.append(@backingInt(deinit_fn));
+        ex = try ex.append(1);
+        ex = try ex.append(0);
+        ex = try ex.append(0);
+        tags = try tags.append(.gig_drop);
+        datas = try datas.append(.{ .pl_op = .{ .operand = i_slot.toRef(), .payload = drop_pl } });
+        const i_drop: Air.Inst.Index = @fromBackingInt(13);
+
+        // %14 = ret(void)
+        tags = try tags.append(.ret);
+        datas = try datas.append(.{ .un_op = .void_value });
+        const i_ret: Air.Inst.Index = @fromBackingInt(14);
+
+        const main_pl: u32 = @intCast(ex.len);
+        ex = try ex.append(8);
+        ex = try ex.append(@backingInt(i_cond));
+        ex = try ex.append(@backingInt(i_box));
+        ex = try ex.append(@backingInt(i_mv0));
+        ex = try ex.append(@backingInt(i_slot));
+        ex = try ex.append(@backingInt(i_st));
+        ex = try ex.append(@backingInt(i_vinit));
+        ex = try ex.append(@backingInt(i_blk));
+        ex = try ex.append(@backingInt(i_drop));
+        // adjust main_len to 9 including i_ret:
+        ex = ex.set(main_pl, 9);
+        ex = try ex.append(@backingInt(i_ret));
+        ex = ex.set(@backingInt(Air.ExtraIndex.main_block), main_pl);
+
+        const raw_air: unique Air = .{
+            .alloc = gpa,
+            .inst_tags = try tags.toOwnedSlice(),
+            .inst_datas = try datas.toOwnedSlice(),
+            .extra = try ex.toOwnedSlice(),
+        };
+
+        const check_res = try Check.checkFunction(gpa, move raw_air, &ip, Type.fromInterned(fn_idx));
+        try std.testing.expect(!check_res.hasErrors());
+        try std.testing.expectEqual(@as(u32, 1), check_res.num_cond_drop_flags);
+        const num_flags = check_res.num_cond_drop_flags;
+
+        const lowered = try lower(gpa, move check_res.air, &ip, num_flags);
+        defer lowered.deinit();
+
+        try assertZeroGigTags(&lowered);
+
+        // Drop instruction became a `.block` wrapping `load(flag)` + `cond_br` + `call(deinit_fn)`!
+        try std.testing.expectEqual(Air.Inst.Tag.block, lowered.instTag(i_drop));
+        const drop_blk = lowered.unwrapBlock(i_drop);
+        var saw_cond_br = false;
+        var saw_deinit_call = false;
+        for (drop_blk.body) |bi| {
+            if (lowered.instTag(bi) == .cond_br) {
+                saw_cond_br = true;
+                const dcb = lowered.unwrapCondBr(bi);
+                for (dcb.then_body) |tbi| {
+                    if (lowered.instTag(tbi) == .call) {
+                        const cinfo = lowered.unwrapCall(tbi);
+                        if (cinfo.callee == deinit_fn) saw_deinit_call = true;
+                    }
+                }
+            }
+        }
+        try std.testing.expect(saw_cond_br);
+        try std.testing.expect(saw_deinit_call);
+    }
+
+    // 2. Lowering `gig_freeze`, `gig_region_begin`/`end`, `gig_scope_begin`/`end`, `gig_spawn`, `gig_join`, and live `destructor` `gig_drop`!
+    {
+        ip, const fn2_params = try ip.addIndexSlice(&.{ uniq_box_idx, uniq_box_idx });
+        ip, const fn2_idx = try ip.get(.{ .func_type = .{
+            .param_types = fn2_params,
+            .return_type = frz_box_idx,
+        } });
+        ip, const worker_fn_idx = try ip.get(.{ .func_type = .{
+            .param_types = .empty,
+            .return_type = .u32_type,
+        } });
+        ip, const worker_name = try ip.getOrPutString("taskWorker");
+        ip, const worker_val = try ip.get(.{ .@"extern" = .{ .name = worker_name, .ty = worker_fn_idx } });
+        const worker_ref = Air.Inst.Ref.fromIntern(worker_val);
+
+        var tags = ArrayList(Air.Inst.Tag).init(gpa);
+        var datas = ArrayList(Air.Inst.Data).init(gpa);
+        var ex = ArrayList(u32).init(gpa);
+        ex = try ex.append(0);
+
+        // %0 = arg(unique Box) -- frozen and returned
+        tags = try tags.append(.arg);
+        datas = try datas.append(.{ .arg = .{ .ty = uniq_box, .gir_param_index = 0 } });
+        const i_a0: Air.Inst.Index = @fromBackingInt(0);
+
+        // %1 = arg(unique Box) -- dropped unconditionally at scope exit
+        tags = try tags.append(.arg);
+        datas = try datas.append(.{ .arg = .{ .ty = uniq_box, .gir_param_index = 1 } });
+        const i_a1: Air.Inst.Index = @fromBackingInt(1);
+
+        // %2 = gig_region_begin(void, id = 1)
+        tags = try tags.append(.gig_region_begin);
+        datas = try datas.append(.{ .ty_pl = .{ .ty = Type.void, .payload = 1 } });
+        const i_rbeg: Air.Inst.Index = @fromBackingInt(2);
+
+        // %3 = gig_region_end(id = 1)
+        tags = try tags.append(.gig_region_end);
+        datas = try datas.append(.{ .pl_op = .{ .operand = .none, .payload = 1 } });
+        const i_rend: Air.Inst.Index = @fromBackingInt(3);
+
+        // %4 = gig_scope_begin(id = 2)
+        tags = try tags.append(.gig_scope_begin);
+        datas = try datas.append(.{ .pl_op = .{ .operand = .none, .payload = 2 } });
+        const i_sbeg: Air.Inst.Index = @fromBackingInt(4);
+
+        // %5 = gig_spawn(scope_id = 2, callee = worker_ref, handle = one_usize)
+        const sp_pl: u32 = @intCast(ex.len);
+        ex = try ex.append(2);
+        ex = try ex.append(@backingInt(worker_ref));
+        ex = try ex.append(0);
+        ex = try ex.append(@backingInt(Air.Inst.Ref.one_usize));
+        tags = try tags.append(.gig_spawn);
+        datas = try datas.append(.{ .ty_pl = .{ .ty = Type.usize, .payload = sp_pl } });
+        const i_spawn: Air.Inst.Index = @fromBackingInt(5);
+
+        // %6 = gig_join(%5)
+        tags = try tags.append(.gig_join);
+        datas = try datas.append(.{ .ty_op = .{ .ty = Type.usize, .operand = i_spawn.toRef() } });
+        const i_join: Air.Inst.Index = @fromBackingInt(6);
+
+        // %7 = add(%6, %6) -- exercises Ref substitution of `gig_join` -> `gig_spawn` -> `one_usize`!
+        tags = try tags.append(.add);
+        datas = try datas.append(.{ .bin_op = .{ .lhs = i_join.toRef(), .rhs = i_join.toRef() } });
+        const i_add: Air.Inst.Index = @fromBackingInt(7);
+
+        // %8 = gig_scope_end(id = 2)
+        tags = try tags.append(.gig_scope_end);
+        datas = try datas.append(.{ .pl_op = .{ .operand = .none, .payload = 2 } });
+        const i_send: Air.Inst.Index = @fromBackingInt(8);
+
+        // %9 = gig_freeze(%0 -> frozen Box)
+        tags = try tags.append(.gig_freeze);
+        datas = try datas.append(.{ .ty_op = .{ .ty = frz_box, .operand = i_a0.toRef() } });
+        const i_frz: Air.Inst.Index = @fromBackingInt(9);
+
+        // %10 = gig_drop(%1, destructor, deinit_fn, operand_is_ptr = 0)
+        const dr_pl: u32 = @intCast(ex.len);
+        ex = try ex.append(Air.GigDrop.destructor);
+        ex = try ex.append(@backingInt(deinit_fn));
+        ex = try ex.append(0);
+        ex = try ex.append(0);
+        ex = try ex.append(0);
+        tags = try tags.append(.gig_drop);
+        datas = try datas.append(.{ .pl_op = .{ .operand = i_a1.toRef(), .payload = dr_pl } });
+        const i_drop1: Air.Inst.Index = @fromBackingInt(10);
+
+        // %11 = ret(%9)
+        tags = try tags.append(.ret);
+        datas = try datas.append(.{ .un_op = i_frz.toRef() });
+        const i_ret: Air.Inst.Index = @fromBackingInt(11);
+
+        const main_pl: u32 = @intCast(ex.len);
+        ex = try ex.append(12);
+        ex = try ex.append(@backingInt(i_a0));
+        ex = try ex.append(@backingInt(i_a1));
+        ex = try ex.append(@backingInt(i_rbeg));
+        ex = try ex.append(@backingInt(i_rend));
+        ex = try ex.append(@backingInt(i_sbeg));
+        ex = try ex.append(@backingInt(i_spawn));
+        ex = try ex.append(@backingInt(i_join));
+        ex = try ex.append(@backingInt(i_add));
+        ex = try ex.append(@backingInt(i_send));
+        ex = try ex.append(@backingInt(i_frz));
+        ex = try ex.append(@backingInt(i_drop1));
+        ex = try ex.append(@backingInt(i_ret));
+        ex = ex.set(@backingInt(Air.ExtraIndex.main_block), main_pl);
+
+        const raw_air: unique Air = .{
+            .alloc = gpa,
+            .inst_tags = try tags.toOwnedSlice(),
+            .inst_datas = try datas.toOwnedSlice(),
+            .extra = try ex.toOwnedSlice(),
+        };
+
+        const check_res = try Check.checkFunction(gpa, move raw_air, &ip, Type.fromInterned(fn2_idx));
+        try std.testing.expect(!check_res.hasErrors());
+        const lowered = try lower(gpa, move check_res.air, &ip, check_res.num_cond_drop_flags);
+        defer lowered.deinit();
+
+        try assertZeroGigTags(&lowered);
+
+        // Verify `add` operands were substituted to `one_usize` and `ret` operand to `i_a0`!
+        try std.testing.expectEqual(Air.Inst.Ref.one_usize, lowered.instData(i_add).bin_op.lhs);
+        try std.testing.expectEqual(i_a0.toRef(), lowered.instData(i_ret).un_op);
+
+        // Verify unconditional `gig_drop` emitted a direct `.call` to `deinit_fn` in main body!
+        var found_deinit = false;
+        for (lowered.getMainBody()) |mi| {
+            if (lowered.instTag(mi) == .call and lowered.unwrapCall(mi).callee == deinit_fn) {
+                found_deinit = true;
+            }
+        }
+        try std.testing.expect(found_deinit);
+    }
+}
+
+test "Lower: u1 flag fallback, qualifier bit_cast erasure, composite ?unique Box drop, and switch_br rewriting" {
+    const gpa = std.testing.allocator;
+    var ip = try InternPool.init(gpa);
+
+    // Pre-intern `*u1` (without `*bool`) so Lower exercises the `u1` flag slot + `cmp_eq` path!
+    ip, _ = try ip.get(.{ .ptr_type = .{
+        .child = .u1_type,
+        .flags = .{ .size = .one, .is_const = false },
+    } });
+
+    ip, const box_name = try ip.getOrPutString("Box");
+    ip, const deinit_name = try ip.getOrPutString("Box.deinit");
+    ip, const deinit_nav = try ip.createNav(.{ .name = deinit_name, .fqn = deinit_name });
+    ip, const box_raw_idx, _ = try ip.createStructType(.{
+        .name = box_name,
+        .fqn = box_name,
+        .deinit_nav = deinit_nav.toOptional(),
+        .layout_resolved = true,
+    });
+    const raw_box = Type.fromInterned(box_raw_idx);
+    ip, const uniq_box_idx = try ip.get(.{ .gig_qual_type = .{
+        .kind = .@"unique",
+        .child = box_raw_idx,
+    } });
+    const uniq_box = Type.fromInterned(uniq_box_idx);
+    ip, const opt_uniq_box_idx = try ip.get(.{ .opt_type = uniq_box_idx });
+    const opt_uniq_box = Type.fromInterned(opt_uniq_box_idx);
+
+    ip, const param_slice = try ip.addIndexSlice(&.{box_raw_idx});
+    ip, const deinit_fn_ty = try ip.get(.{ .func_type = .{
+        .param_types = param_slice,
+        .return_type = .void_type,
+    } });
+    ip, const deinit_fn_val = try ip.get(.{ .@"extern" = .{
+        .name = deinit_name,
+        .ty = deinit_fn_ty,
+    } });
+    ip = ip.setNav(deinit_nav, .{
+        .name = deinit_name,
+        .fqn = deinit_name,
+        .ty = deinit_fn_ty,
+        .val = deinit_fn_val,
+    });
+
+    var tags = ArrayList(Air.Inst.Tag).init(gpa);
+    var datas = ArrayList(Air.Inst.Data).init(gpa);
+    var ex = ArrayList(u32).init(gpa);
+    ex = try ex.append(0);
+
+    // %0 = arg(usize)
+    tags = try tags.append(.arg);
+    datas = try datas.append(.{ .arg = .{ .ty = Type.usize, .gir_param_index = 0 } });
+    const i_tag: Air.Inst.Index = @fromBackingInt(0);
+
+    // %1 = arg(?unique Box)
+    tags = try tags.append(.arg);
+    datas = try datas.append(.{ .arg = .{ .ty = opt_uniq_box, .gir_param_index = 1 } });
+    const i_opt: Air.Inst.Index = @fromBackingInt(1);
+
+    // %2 = arg(unique Box)
+    tags = try tags.append(.arg);
+    datas = try datas.append(.{ .arg = .{ .ty = uniq_box, .gir_param_index = 2 } });
+    const i_box: Air.Inst.Index = @fromBackingInt(2);
+
+    // %3 = bit_cast(Box, %2) -- qualifier-only bit_cast erased to identity!
+    tags = try tags.append(.bit_cast);
+    datas = try datas.append(.{ .ty_op = .{ .ty = raw_box, .operand = i_box.toRef() } });
+    const i_qcast: Air.Inst.Index = @fromBackingInt(3);
+
+    // %4 = block(void) wrapping `switch_br` where case 0 moves `%2`!
+    tags = try tags.append(.block);
+    datas = try datas.append(.{ .ty_pl = .{ .ty = Type.void, .payload = 0 } });
+    const i_blk: Air.Inst.Index = @fromBackingInt(4);
+
+    tags = try tags.append(.gig_move);
+    datas = try datas.append(.{ .ty_op = .{ .ty = uniq_box, .operand = i_box.toRef() } });
+    const i_mv_c0: Air.Inst.Index = @fromBackingInt(5);
+
+    const call_pl: u32 = @intCast(ex.len);
+    ex = try ex.append(1);
+    ex = try ex.append(@backingInt(i_mv_c0.toRef()));
+    tags = try tags.append(.call);
+    datas = try datas.append(.{ .pl_op = .{ .operand = Air.Inst.Ref.fromIntern(deinit_fn_val), .payload = call_pl } });
+    const i_call_c0: Air.Inst.Index = @fromBackingInt(6);
+
+    tags = try tags.append(.br);
+    datas = try datas.append(.{ .br = .{ .block_inst = i_blk, .operand = .void_value } });
+    const i_br_c0: Air.Inst.Index = @fromBackingInt(7);
+
+    tags = try tags.append(.br);
+    datas = try datas.append(.{ .br = .{ .block_inst = i_blk, .operand = .void_value } });
+    const i_br_else: Air.Inst.Index = @fromBackingInt(8);
+
+    const sw_pl: u32 = @intCast(ex.len);
+    ex = try ex.append(1);
+    ex = try ex.append(1);
+    ex = try ex.append(0);
+    ex = try ex.append(1);
+    ex = try ex.append(0);
+    ex = try ex.append(3);
+    ex = try ex.append(@backingInt(Air.Inst.Ref.zero_usize));
+    ex = try ex.append(@backingInt(i_mv_c0));
+    ex = try ex.append(@backingInt(i_call_c0));
+    ex = try ex.append(@backingInt(i_br_c0));
+    ex = try ex.append(@backingInt(i_br_else));
+    tags = try tags.append(.switch_br);
+    datas = try datas.append(.{ .pl_op = .{ .operand = i_tag.toRef(), .payload = sw_pl } });
+    const i_sw: Air.Inst.Index = @fromBackingInt(9);
+
+    const blk_pl: u32 = @intCast(ex.len);
+    ex = try ex.append(1);
+    ex = try ex.append(@backingInt(i_sw));
+    datas = datas.set(@backingInt(i_blk), .{ .ty_pl = .{ .ty = Type.void, .payload = blk_pl } });
+
+    // %10 = gig_drop(%1: ?unique Box, destructor, deinit_fn = .none -> resolved recursively via opt_type + deinit_nav!)
+    const dr_opt_pl: u32 = @intCast(ex.len);
+    ex = try ex.append(Air.GigDrop.destructor);
+    ex = try ex.append(@backingInt(Air.Inst.Ref.none));
+    ex = try ex.append(0);
+    ex = try ex.append(0);
+    ex = try ex.append(0);
+    tags = try tags.append(.gig_drop);
+    datas = try datas.append(.{ .pl_op = .{ .operand = i_opt.toRef(), .payload = dr_opt_pl } });
+    const i_drop_opt: Air.Inst.Index = @fromBackingInt(10);
+
+    // %11 = gig_drop(%2: unique Box, conditional, flag = 0)
+    const dr_box_pl: u32 = @intCast(ex.len);
+    ex = try ex.append(Air.GigDrop.conditional);
+    ex = try ex.append(@backingInt(Air.Inst.Ref.fromIntern(deinit_fn_val)));
+    ex = try ex.append(0);
+    ex = try ex.append(0);
+    ex = try ex.append(0);
+    tags = try tags.append(.gig_drop);
+    datas = try datas.append(.{ .pl_op = .{ .operand = i_qcast.toRef(), .payload = dr_box_pl } });
+    const i_drop_box: Air.Inst.Index = @fromBackingInt(11);
+
+    // %12 = ret(void)
+    tags = try tags.append(.ret);
+    datas = try datas.append(.{ .un_op = .void_value });
+    const i_ret: Air.Inst.Index = @fromBackingInt(12);
+
+    const main_pl: u32 = @intCast(ex.len);
+    ex = try ex.append(8);
+    ex = try ex.append(@backingInt(i_tag));
+    ex = try ex.append(@backingInt(i_opt));
+    ex = try ex.append(@backingInt(i_box));
+    ex = try ex.append(@backingInt(i_qcast));
+    ex = try ex.append(@backingInt(i_blk));
+    ex = try ex.append(@backingInt(i_drop_opt));
+    ex = try ex.append(@backingInt(i_drop_box));
+    ex = try ex.append(@backingInt(i_ret));
+    ex = ex.set(@backingInt(Air.ExtraIndex.main_block), main_pl);
+
+    const raw_air: unique Air = .{
+        .alloc = gpa,
+        .inst_tags = try tags.toOwnedSlice(),
+        .inst_datas = try datas.toOwnedSlice(),
+        .extra = try ex.toOwnedSlice(),
+    };
+
+    const lowered = try lower(gpa, move raw_air, &ip, 1);
+    defer lowered.deinit();
+
+    try assertZeroGigTags(&lowered);
+
+    // Qualifier-only `bit_cast` was erased and `is_non_null` + `cmp_eq` (`u1` flag check) were emitted!
+    try std.testing.expectEqual(Air.Inst.Tag.dbg_empty_stmt, lowered.instTag(i_qcast));
+    var saw_is_non_null = false;
+    var saw_cmp_eq = false;
+    for (lowered.instTags()) |t| {
+        if (t == .is_non_null) saw_is_non_null = true;
+        if (t == .cmp_eq) saw_cmp_eq = true;
+    }
+    try std.testing.expect(saw_is_non_null);
+    try std.testing.expect(saw_cmp_eq);
+}
