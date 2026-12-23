@@ -8,9 +8,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const mem = std.mem;
 const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
 const ArrayList = std.ArrayList;
 const Writer = std.Io.Writer;
 
+const build_options = @import("build_options.gig");
 const support = @import("support.gig");
 const SourceBuffer = support.source.SourceBuffer;
 const ErrorBundle = support.ErrorBundle;
@@ -22,7 +24,7 @@ const print_gir = @import("print_gir.gig");
 const fmt_cmd = @import("fmt.gig");
 const Compilation = @import("Compilation.gig");
 
-pub const compiler_version = "0.16.0-gig-pure";
+pub const compiler_version: [:0]u8 = build_options.version;
 
 const usage_text =
     \\Usage: gigc [command] [options]
@@ -105,9 +107,11 @@ pub fn runCli(
         return 0;
     }
     if (mem.eql(u8, cmd, "env")) {
+        const resolved_lib = try resolveDefaultLibDir(gpa);
+        defer gpa.free(u8, move resolved_lib);
         try stdout.print(
-            "{{\"version\":\"{s}\",\"lib_dir\":\"lib\",\"std_dir\":\"lib/std\"}}\n",
-            .{compiler_version},
+            "{{\"version\":\"{s}\",\"lib_dir\":\"{s}\",\"std_dir\":\"{s}/std\"}}\n",
+            .{ compiler_version, resolved_lib.asSlice(), resolved_lib.asSlice() },
         );
         return 0;
     }
@@ -302,10 +306,14 @@ fn runBuildCmd(
     else
         default_out_list.items();
 
+    const auto_lib = try resolveDefaultLibDir(gpa);
+    defer gpa.free(u8, move auto_lib);
+    const effective_lib_dir: []u8 = lib_dir orelse auto_lib.asSlice();
+
     const res = try Compilation.build(gpa, .{
         .root_src_path = src_path,
         .out_path = resolved_out,
-        .lib_dir = lib_dir,
+        .lib_dir = effective_lib_dir,
         .optimize_mode = optimize,
         .output_mode = output_mode,
         .is_test = is_test,
@@ -359,6 +367,46 @@ fn deriveStem(path: []u8) []u8 {
     return base;
 }
 
+/// Resolves the Gig standard library root directory (`GIG_LIB_DIR`, `ZIG_LIB_DIR`,
+/// CWD `./lib`, or `<prefix>/lib/gig` / `<prefix>/lib` relative to `/proc/self/exe`).
+fn resolveDefaultLibDir(gpa: Allocator) Allocator.Error!unique OwnedSlice(u8) {
+    if (std.posix.getenv("GIG_LIB_DIR")) |v| {
+        if (v.len > 0) return gpa.dupe(u8, v);
+    }
+    if (std.posix.getenv("ZIG_LIB_DIR")) |v| {
+        if (v.len > 0) return gpa.dupe(u8, v);
+    }
+    if (std.posix.access("lib/std/std.gig", std.posix.R_OK)) |_| {
+        return gpa.dupe(u8, "lib");
+    } else |_| {}
+
+    if (std.posix.readlinkAlloc(gpa, "/proc/self/exe")) |exe_path| {
+        defer gpa.free(u8, move exe_path);
+        var cur: []u8 = exe_path.asSlice();
+        while (mem.findScalarLast(u8, cur, '/')) |slash| {
+            const parent = if (slash == 0) "" else cur[0..slash];
+            {
+                const fhs_probe = try std.fmt.allocPrint(gpa, "{s}/lib/gig/std/std.gig", .{parent});
+                defer gpa.free(u8, move fhs_probe);
+                if (std.posix.access(fhs_probe.asSlice(), std.posix.R_OK)) |_| {
+                    return std.fmt.allocPrint(gpa, "{s}/lib/gig", .{parent});
+                } else |_| {}
+            }
+            {
+                const flat_probe = try std.fmt.allocPrint(gpa, "{s}/lib/std/std.gig", .{parent});
+                defer gpa.free(u8, move flat_probe);
+                if (std.posix.access(flat_probe.asSlice(), std.posix.R_OK)) |_| {
+                    return std.fmt.allocPrint(gpa, "{s}/lib", .{parent});
+                } else |_| {}
+            }
+            if (slash == 0) break;
+            cur = parent;
+        }
+    } else |_| {}
+
+    return gpa.dupe(u8, "lib");
+}
+
 test "CLI version, targets, env, and help subcommands" {
     const gpa = std.testing.allocator;
     const aw_out = try Writer.Allocating.init(gpa);
@@ -374,5 +422,5 @@ test "CLI version, targets, env, and help subcommands" {
     defer gpa.free(u8, move err_s);
 
     try std.testing.expectEqual(@as(u8, 0), rc);
-    try std.testing.expectEqualStrings("0.16.0-gig-pure\n", out_s.asSlice());
+    try std.testing.expectEqualStrings("0.2.0\n", out_s.asSlice());
 }

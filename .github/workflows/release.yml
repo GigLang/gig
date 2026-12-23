@@ -1,0 +1,282 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+      - 'v*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.2.0)'
+        required: false
+        default: '0.2.0'
+
+permissions:
+  contents: write
+
+env:
+  ZIG_VERSION: '0.17.1'
+
+jobs:
+  prepare:
+    name: Resolve Version & Run Test Suite
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          elif [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="$(sed -n 's/.*\.version *= *"\([^"]*\)".*/\1/p' build.zig.zon | head -n 1)"
+          fi
+          case "$VER" in
+            *.*.*) ;;
+            *.*) VER="${VER}.0" ;;
+          esac
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify compiler & language test suites
+        run: |
+          zig build test-compiler-gig -Dno-lib -Dversion-string="${{ steps.meta.outputs.version }}"
+          zig build test-gig -Dno-lib -Dversion-string="${{ steps.meta.outputs.version }}"
+
+  build-linux-and-cross:
+    name: Build Archives & Linux Packages (${{ matrix.archive_id }})
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        archive_id:
+          - x86_64-linux
+          - aarch64-linux
+          - aarch64-macos
+          - x86_64-macos
+          - x86_64-windows
+          - aarch64-windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build target release archive
+        env:
+          GIG_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_DIR: ${{ runner.temp }}/release
+          BUILD_ROOT: ${{ runner.temp }}/build-release
+        run: |
+          sh "ci/${{ matrix.archive_id }}-release.sh"
+
+      - name: Build Linux packages (.deb, .rpm, .snap, .flatpak)
+        if: matrix.archive_id == 'x86_64-linux' || matrix.archive_id == 'aarch64-linux'
+        env:
+          GIG_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_DIR: ${{ runner.temp }}/release
+          BUILD_ROOT: ${{ runner.temp }}/build-release
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev squashfs-tools rpm ostree flatpak
+          if [ "${{ matrix.archive_id }}" = "x86_64-linux" ]; then
+            DEB_ARCHES="amd64" sh packaging/debian/build-deb.sh
+            SNAP_ARCHES="amd64" sh packaging/snap/build-snap.sh
+            RPM_ARCHES="x86_64" sh packaging/redhat/build-rpm.sh
+            FLATPAK_ARCHES="x86_64" sh packaging/flatpak/build-flatpak.sh
+          else
+            DEB_ARCHES="arm64" sh packaging/debian/build-deb.sh
+            SNAP_ARCHES="arm64" sh packaging/snap/build-snap.sh
+            RPM_ARCHES="aarch64" sh packaging/redhat/build-rpm.sh
+            FLATPAK_ARCHES="aarch64" sh packaging/flatpak/build-flatpak.sh
+          fi
+
+      - name: Upload bundle & artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.archive_id }}
+          path: |
+            ${{ runner.temp }}/release/*
+            ${{ runner.temp }}/build-release/${{ matrix.archive_id }}/**
+
+  package-macos:
+    name: Build Native macOS .pkg Installers
+    needs: [prepare, build-linux-and-cross]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download macOS prebuilt bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*-macos
+          path: ${{ runner.temp }}/dl
+
+      - name: Build macOS .pkg installers (arm64 & x86_64)
+        env:
+          GIG_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_DIR: ${{ runner.temp }}/release-macos
+          BUILD_ROOT: ${{ runner.temp }}/build-release
+        run: |
+          mkdir -p "$BUILD_ROOT/aarch64-macos" "$BUILD_ROOT/x86_64-macos" "$RELEASE_DIR"
+          tar -xf "$RUNNER_TEMP/dl/dist-aarch64-macos/"*"release/gig-aarch64-macos-${GIG_VERSION}.tar.xz" -C "$BUILD_ROOT/aarch64-macos" 2>/dev/null || \
+            tar -xf "$(find "$RUNNER_TEMP/dl" -name "gig-aarch64-macos-${GIG_VERSION}.tar.xz" | head -n 1)" -C "$BUILD_ROOT/aarch64-macos"
+          tar -xf "$RUNNER_TEMP/dl/dist-x86_64-macos/"*"release/gig-x86_64-macos-${GIG_VERSION}.tar.xz" -C "$BUILD_ROOT/x86_64-macos" 2>/dev/null || \
+            tar -xf "$(find "$RUNNER_TEMP/dl" -name "gig-x86_64-macos-${GIG_VERSION}.tar.xz" | head -n 1)" -C "$BUILD_ROOT/x86_64-macos"
+          chmod +x "$BUILD_ROOT/aarch64-macos/gig-aarch64-macos-${GIG_VERSION}/gig"
+          chmod +x "$BUILD_ROOT/x86_64-macos/gig-x86_64-macos-${GIG_VERSION}/gig"
+          sh packaging/macos/build-pkg.sh
+
+      - name: Upload macOS .pkg artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos
+          path: ${{ runner.temp }}/release-macos/*
+
+  package-windows:
+    name: Build Native Windows .msi Installers
+    needs: [prepare, build-linux-and-cross]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows prebuilt bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*-windows
+          path: ${{ runner.temp }}\dl
+
+      - name: Setup WiX Toolset v5
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+
+      - name: Build Windows .msi installers (x86_64 & arm64)
+        shell: pwsh
+        env:
+          GIG_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_DIR: ${{ runner.temp }}\release-windows
+          BUILD_ROOT: ${{ runner.temp }}\build-release
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:BUILD_ROOT\x86_64-windows", "$env:BUILD_ROOT\aarch64-windows", "$env:RELEASE_DIR" | Out-Null
+          $x64Zip = Get-ChildItem -Path "$env:RUNNER_TEMP\dl" -Recurse -Filter "gig-x86_64-windows-$env:GIG_VERSION.zip" | Select-Object -First 1
+          $armZip = Get-ChildItem -Path "$env:RUNNER_TEMP\dl" -Recurse -Filter "gig-aarch64-windows-$env:GIG_VERSION.zip" | Select-Object -First 1
+          Expand-Archive -Path $x64Zip.FullName -DestinationPath "$env:BUILD_ROOT\x86_64-windows" -Force
+          Expand-Archive -Path $armZip.FullName -DestinationPath "$env:BUILD_ROOT\aarch64-windows" -Force
+          & .\packaging\windows\msi\build-msi.ps1
+
+      - name: Upload Windows .msi artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows
+          path: ${{ runner.temp }}\release-windows\*
+
+  publish-release:
+    name: Assemble Manifests & Publish GitHub Release
+    needs: [prepare, build-linux-and-cross, package-macos, package-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/all
+
+      - name: Collect release directory, generate Homebrew & WinGet manifests, and compute SHA256SUMS
+        env:
+          GIG_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_DIR: ${{ runner.temp }}/final-release
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y msitools
+          mkdir -p "$RELEASE_DIR"
+          find "${{ runner.temp }}/all" -type f \( \
+            -name "*.tar.xz" -o \
+            -name "*.zip" -o \
+            -name "*.deb" -o \
+            -name "*.rpm" -o \
+            -name "*.snap" -o \
+            -name "*.flatpak" -o \
+            -name "*.msi" -o \
+            -name "*.pkg" -o \
+            -name "*.sha256" \
+          \) -exec cp -f {} "$RELEASE_DIR/" \;
+
+          sh packaging/homebrew/generate-formula.sh
+          sh packaging/winget/generate-manifests.sh
+
+          x64_sha="$(sha256sum "$RELEASE_DIR/gig-x86_64-linux-${GIG_VERSION}.tar.xz" | awk '{print $1}')"
+          arm_sha="$(sha256sum "$RELEASE_DIR/gig-aarch64-linux-${GIG_VERSION}.tar.xz" | awk '{print $1}')"
+          sed \
+            -e "s/0\.2\.0/${GIG_VERSION}/g" \
+            -e "s/REPLACE_WITH_X86_64_LINUX_SHA256/${x64_sha}/g" \
+            -e "s/REPLACE_WITH_AARCH64_LINUX_SHA256/${arm_sha}/g" \
+            packaging/flatpak/org.giglang.Gig.yml > "$RELEASE_DIR/org.giglang.Gig.yml"
+
+          (
+            cd "$RELEASE_DIR"
+            rm -f SHA256SUMS
+            find . -maxdepth 1 -type f ! -name '*.sha256' ! -name 'SHA256SUMS' -printf '%f\n' \
+              | LC_ALL=C sort | xargs sha256sum > SHA256SUMS
+          )
+          ls -lh "$RELEASE_DIR"
+
+      - name: Create / Update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Gig ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          files: ${{ runner.temp }}/final-release/*
+
+      - name: Publish Snap packages to Snap Store
+        if: startsWith(github.ref, 'refs/tags/v') && env.SNAPCRAFT_STORE_CREDENTIALS != ''
+        env:
+          SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
+        run: |
+          sudo snap install snapcraft --classic
+          for s in "${{ runner.temp }}/final-release/"*.snap; do
+            snapcraft upload --release=stable "$s"
+          done
+
+      - name: Update Homebrew Tap (GigLang/homebrew-tap)
+        if: startsWith(github.ref, 'refs/tags/v') && env.HOMEBREW_TAP_TOKEN != ''
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GIG_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/GigLang/homebrew-tap.git" /tmp/homebrew-tap
+          mkdir -p /tmp/homebrew-tap/Formula
+          cp -f "${{ runner.temp }}/final-release/gig.rb" /tmp/homebrew-tap/Formula/gig.rb
+          cd /tmp/homebrew-tap
+          git config user.name "gig-release-bot"
+          git config user.email "maintainers@gig-lang.org"
+          git add Formula/gig.rb
+          git diff --cached --quiet || git commit -m "gig ${GIG_VERSION}"
+          git push origin HEAD
+
+      - name: Submit WinGet Manifests to microsoft/winget-pkgs
+        if: startsWith(github.ref, 'refs/tags/v') && env.WINGET_TOKEN != ''
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: GigLang.Gig
+          version: ${{ needs.prepare.outputs.version }}
+          installers-regex: '\.msi$'
+          token: ${{ secrets.WINGET_TOKEN }}

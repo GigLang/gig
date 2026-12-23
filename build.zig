@@ -8,7 +8,7 @@ const Io = std.Io;
 
 const DevEnv = @import("src/dev.zig").Env;
 
-const gig_version: std.SemanticVersion = .{ .major = 0, .minor = 1, .patch = 0, .pre = "dev" };
+const gig_version: std.SemanticVersion = .{ .major = 0, .minor = 2, .patch = 0 };
 const stack_size = 46 * 1024 * 1024;
 
 const IoMode = enum { threaded, evented };
@@ -198,7 +198,7 @@ pub fn build(b: *std.Build) !void {
             }
         }
 
-        const version_string = "0.1.0-dev";
+        const version_string = "0.2.0";
 
         var code: u8 = undefined;
         const git_describe_untrimmed = b.runAllowFail(&[_][]const u8{
@@ -398,9 +398,12 @@ pub fn build(b: *std.Build) !void {
     const build_gigc = b.addRunArtifact(exe);
     build_gigc.addArgs(&.{ "build-exe", "-Werror", "--stack", b.fmt("{d}", .{stack_size}), "--cache-dir", ".zig-cache/gigc-build", "--zig-lib-dir" });
     build_gigc.addDirectoryArg(b.path("lib"));
+    if (strip == true) {
+        build_gigc.addArg("-fstrip");
+    }
     const gigc_bin = build_gigc.addPrefixedOutputFileArg("-femit-bin=", "gigc");
     build_gigc.addFileArg(b.path("src/main.gig"));
-    const install_gigc = b.addInstallBinFile(gigc_bin, "gigc");
+    const install_gigc = b.addInstallFileWithDir(gigc_bin, if (flat) .prefix else .bin, "gigc");
     gigc_step.dependOn(&install_gigc.step);
 
     const test_compiler_gig_step = b.step("test-compiler-gig", "Format-check and test the pure-Gig compiler sources");

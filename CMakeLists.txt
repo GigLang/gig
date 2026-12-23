@@ -28,18 +28,18 @@ endif()
 
 list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
-project(zig
+project(gig
   DESCRIPTION
-    "Zig is a general-purpose programming language and toolchain for maintaining robust, optimal and reusable software"
+    "Gig: a memory-safe runtime-less systems programming language with coroutines"
   HOMEPAGE_URL
-    "https://ziglang.org"
+    "https://gig-lang.org"
   LANGUAGES
     C CXX
 )
 
 set(ZIG_VERSION_MAJOR 0)
-set(ZIG_VERSION_MINOR 17)
-set(ZIG_VERSION_PATCH 1)
+set(ZIG_VERSION_MINOR 2)
+set(ZIG_VERSION_PATCH 0)
 set(ZIG_VERSION "" CACHE STRING "Override Zig version string. Default is to find out with git.")
 
 if("${ZIG_VERSION}" STREQUAL "")
