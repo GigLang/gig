@@ -30,7 +30,7 @@ Gig's memory-safety and data-race guarantees apply to safe code. The compiler ch
 
 ## Status & Documentation
 
-Gig is early. The compiler has a complete pure-Gig implementation in `src/*.gig` (`zig-out/bin/gigc`, built via `zig build gigc -Dno-lib`) alongside the stage-0 Zig bootstrap compiler in `src/*.zig` (`zig-out/bin/gig`, built by a host Zig 0.17.1 toolchain via `build.zig`, `build.zig.zon`, and the parallel test harness `test/gig/runner.zig`).
+Gig is early. The compiler has a complete pure-Gig implementation in `src/*.gig` (`zig-out/bin/gigc`, built via `zig build gigc -Dno-lib`) alongside the stage-0 bootstrap compiler in `src/*.zig` (`zig-out/bin/gig`), which can be bootstrapped using **only a C99 compiler** (`bootstrap.c` or `CMakeLists.txt` via `stage1/`) or built directly from `src/*.zig` with a host Zig 0.17.1 toolchain (`build.zig`, `build.zig.zon`, and the parallel test harness `test/gig/runner.zig`).
 
 - **Documentation:**
   - [Language overview (`doc/gig-vs-zig.md`)](doc/gig-vs-zig.md) — Gig compared to Zig & compiler pipeline
@@ -48,13 +48,29 @@ Gig is early. The compiler has a complete pure-Gig implementation in `src/*.gig`
 
 ## Building & Testing
 
-Build the stage-0 compiler (`zig-out/bin/gig`), the pure-Gig compiler (`zig-out/bin/gigc`), and run the test suites across all CPU cores:
+Bootstrap the stage-0 compiler (`zig-out/bin/gig`) and the pure-Gig compiler (`zig-out/bin/gigc`) using **only a C99 compiler** (no host Zig or LLVM required):
+
+```sh
+cc -std=c99 -O2 -o bootstrap bootstrap.c
+./bootstrap --with-gigc
+```
+
+Or build, test, and install via CMake (also C-only):
+
+```sh
+cmake -B build -DGIG_BUILD_GIGC=ON
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+When developing `src/*.zig` with a host Zig 0.17.1 toolchain, build and run the full test suites (and refresh `stage1/` C bootstrap archives via `update-stage0`):
 
 ```sh
 zig build -Dno-lib -j64
 zig build gigc -Dno-lib -j64
 zig build test-compiler-gig -Dno-lib -j64
 zig build test-gig -Dno-lib -j64
+zig build update-stage0
 ```
 
 Run Gig CLI commands:

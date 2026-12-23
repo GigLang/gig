@@ -17,12 +17,16 @@ const ValueInterpretMode = enum { direct, by_name };
 pub fn build(b: *std.Build) !void {
     const arena = b.graph.arena;
 
-    const only_c = b.option(bool, "only-c", "Translate the Zig compiler to C code, with only the C backend enabled") orelse false;
-    const target = b.standardTargetOptions(.{
+    const only_c = b.option(bool, "only-c", "Translate the Stage-0 Gig compiler to C code") orelse false;
+    var target = b.standardTargetOptions(.{
         .default_target = .{
             .ofmt = if (only_c) .c else null,
         },
     });
+    if (only_c) {
+        target.query.ofmt = .c;
+        target.result.ofmt = .c;
+    }
     const optimize = b.standardOptimizeOption(.{});
 
     const flat = b.option(bool, "flat", "Put files into the installation prefix in a manner suited for upstream distribution rather than a posix file system hierarchy standard") orelse false;
@@ -153,7 +157,7 @@ pub fn build(b: *std.Build) !void {
     exe_options.addOption(bool, "llvm_has_arc", llvm_has_arc);
     exe_options.addOption(bool, "llvm_has_xtensa", llvm_has_xtensa);
     exe_options.addOption(bool, "debug_gpa", debug_gpa);
-    exe_options.addOption(DevEnv, "dev", b.option(DevEnv, "dev", "Build a compiler with a reduced feature set for development of specific features") orelse if (only_c) .bootstrap else .full);
+    exe_options.addOption(DevEnv, "dev", b.option(DevEnv, "dev", "Build a compiler with a reduced feature set for development of specific features") orelse if (only_c) .stage0_c else .full);
     exe_options.addOption(IoMode, "io_mode", io_mode);
     exe_options.addOption(ValueInterpretMode, "value_interpret_mode", value_interpret_mode);
 
@@ -214,7 +218,8 @@ pub fn build(b: *std.Build) !void {
 
         switch (mem.countScalar(u8, git_describe, '-')) {
             0 => {
-                if (!mem.eql(u8, git_describe, version_string)) {
+                const tag_ver = if (git_describe.len > 0 and git_describe[0] == 'v') git_describe[1..] else git_describe;
+                if (!mem.eql(u8, tag_ver, version_string)) {
                     std.process.fatal("gig version {q} does not match Git tag {q}", .{
                         version_string, git_describe,
                     });
@@ -223,7 +228,8 @@ pub fn build(b: *std.Build) !void {
             },
             2 => {
                 var it = mem.splitScalar(u8, git_describe, '-');
-                const tagged_ancestor = it.first();
+                const raw_ancestor = it.first();
+                const tagged_ancestor = if (raw_ancestor.len > 0 and raw_ancestor[0] == 'v') raw_ancestor[1..] else raw_ancestor;
                 const commit_height = it.next().?;
                 const commit_id = it.next().?;
 
@@ -417,6 +423,94 @@ pub fn build(b: *std.Build) !void {
     run_compiler_gig_e2e.addDirectoryArg(b.path("lib"));
     run_compiler_gig_e2e.addFileArg(b.path("src/Compilation.gig"));
     test_compiler_gig_step.dependOn(&run_compiler_gig_e2e.step);
+
+    try addUpdateStage0Step(b, version, semver);
+}
+
+fn addUpdateStage0Step(
+    b: *std.Build,
+    version: [:0]const u8,
+    semver: std.SemanticVersion,
+) !void {
+    const stage0_targets_raw = b.option(
+        []const u8,
+        "stage0-targets",
+        "Comma-separated host targets for Stage-0 C bootstrap artifacts (default: x86_64-linux)",
+    ) orelse "x86_64-linux";
+
+    const update_step = b.step("update-stage0", "Update stage1/ C bootstrap sources for Stage-0 gig");
+    const update_files = b.addUpdateSourceFiles();
+
+    const compiler_rt_src = b.graph.path(.zig_lib, "compiler_rt.zig");
+    const zig_h_src = b.graph.path(.zig_lib, "zig.h");
+    update_files.addCopyFileToSource(zig_h_src, "stage1/zig.h");
+
+    var it = mem.tokenizeAny(u8, stage0_targets_raw, ", ");
+    while (it.next()) |target_id| {
+        const triple = if (mem.eql(u8, target_id, "x86_64-linux"))
+            "x86_64-linux-gnu"
+        else if (mem.eql(u8, target_id, "aarch64-linux"))
+            "aarch64-linux-gnu"
+        else
+            target_id;
+
+        var query = try std.Target.Query.parse(.{
+            .arch_os_abi = triple,
+            .cpu_features = "baseline",
+        });
+        query.ofmt = .c;
+        const resolved = b.resolveTargetQuery(query);
+
+        const stage0_exe = addCompilerStep(b, .{
+            .optimize = .small,
+            .target = resolved,
+        });
+        stage0_exe.root_module.link_libc = true;
+
+        const stage0_options = b.addOptions();
+        stage0_exe.root_module.addOptions("build_options", stage0_options);
+        stage0_options.addOption(u32, "mem_leak_frames", 0);
+        stage0_options.addOption(bool, "have_llvm", false);
+        stage0_options.addOption(bool, "llvm_has_m68k", false);
+        stage0_options.addOption(bool, "llvm_has_csky", false);
+        stage0_options.addOption(bool, "llvm_has_arc", false);
+        stage0_options.addOption(bool, "llvm_has_xtensa", false);
+        stage0_options.addOption(bool, "debug_gpa", false);
+        stage0_options.addOption(DevEnv, "dev", .stage0_c);
+        stage0_options.addOption(IoMode, "io_mode", .threaded);
+        stage0_options.addOption(ValueInterpretMode, "value_interpret_mode", .direct);
+        stage0_options.addOption([:0]const u8, "version", version);
+        stage0_options.addOption(std.SemanticVersion, "semver", semver);
+        stage0_options.addOption(bool, "enable_debug_extensions", false);
+        stage0_options.addOption(bool, "enable_logging", false);
+        stage0_options.addOption(bool, "enable_tracy", false);
+        stage0_options.addOption(bool, "enable_tracy_callstack", false);
+        stage0_options.addOption(bool, "enable_tracy_allocation", false);
+        stage0_options.addOption(u32, "tracy_callstack_depth", 0);
+        stage0_options.addOption(bool, "value_tracing", false);
+
+        const stage0_crt = b.addObject(.{
+            .name = "compiler_rt",
+            .root_module = b.createModule(.{
+                .root_source_file = compiler_rt_src,
+                .target = resolved,
+                .optimize = .small,
+                .link_libc = true,
+            }),
+        });
+
+        const gzip_gig0 = b.addSystemCommand(&.{ "sh", "-c", "gzip -9 -n -c \"$1\" > \"$2\"", "sh" });
+        gzip_gig0.addFileArg(stage0_exe.getEmittedBin());
+        const gig0_gz = gzip_gig0.addOutputFileArg(b.fmt("gig0-{s}.c.gz", .{target_id}));
+        update_files.addCopyFileToSource(gig0_gz, b.fmt("stage1/gig0-{s}.c.gz", .{target_id}));
+
+        const gzip_crt = b.addSystemCommand(&.{ "sh", "-c", "gzip -9 -n -c \"$1\" > \"$2\"", "sh" });
+        gzip_crt.addFileArg(stage0_crt.getEmittedBin());
+        const crt_gz = gzip_crt.addOutputFileArg(b.fmt("compiler_rt-{s}.c.gz", .{target_id}));
+        update_files.addCopyFileToSource(crt_gz, b.fmt("stage1/compiler_rt-{s}.c.gz", .{target_id}));
+    }
+
+    update_step.dependOn(&update_files.step);
 }
 
 const AddCompilerModOptions = struct {

@@ -11,6 +11,9 @@ pub const Env = enum {
     /// stage3 features
     full,
 
+    /// C-bootstrapped Stage-0 `gig` features (all non-LLVM Gig commands, native backends, and linkers)
+    stage0_c,
+
     /// - `zig cc`
     /// - `zig c++`
     /// - `zig translate-c`
@@ -85,6 +88,43 @@ pub const Env = enum {
                 .zen_command,
                 => false,
                 else => true,
+            },
+            .stage0_c => switch (feature) {
+                .build_exe_command,
+                .build_lib_command,
+                .build_obj_command,
+                .test_command,
+                .run_command,
+                .fmt_command,
+                .init_command,
+                .targets_command,
+                .version_command,
+                .env_command,
+                .help_command,
+                .ast_check_command,
+                .detect_cpu_command,
+                .dump_gir_command,
+                .stdio_listen,
+                .build_import_lib,
+                .make_executable,
+                .make_writable,
+                .incremental,
+                .ast_gen,
+                .sema,
+                .legalize,
+                .c_backend,
+                .x86_64_backend,
+                .aarch64_backend,
+                .wasm_backend,
+                .c_linker,
+                .elf_linker,
+                .elf2_linker,
+                .macho_linker,
+                .macho2_linker,
+                .coff_linker,
+                .wasm_linker,
+                => true,
+                else => false,
             },
             .bootstrap => switch (feature) {
                 .build_exe_command,
