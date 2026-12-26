@@ -171,8 +171,62 @@ pub fn deinitNav(ty: Type, ip: &InternPool) ?InternPool.Nav.Index {
 }
 
 pub fn isOwnedResource(ty: Type, ip: &InternPool) bool {
+    const seen = [32]InternPool.Index{
+        .none, .none, .none, .none, .none, .none, .none, .none,
+        .none, .none, .none, .none, .none, .none, .none, .none,
+        .none, .none, .none, .none, .none, .none, .none, .none,
+        .none, .none, .none, .none, .none, .none, .none, .none,
+    };
+    return isOwnedResourceDepth(ty, ip, &seen, 0);
+}
+
+fn isOwnedResourceDepth(ty: Type, ip: &InternPool, seen: &[32]InternPool.Index, depth: usize) bool {
+    if (ty.ip_index == .none) return false;
+    if (ty.isFrozen(ip)) return false;
     if (ty.isUnique(ip)) return true;
-    return ty.isMustConsume(ip) or ty.deinitNav(ip) != null;
+    const base = ip.unwrapGigQual(ty.ip_index);
+    for (seen[0..depth]) |prev| {
+        if (prev == base) return false;
+    }
+    if (depth >= seen.len) return false;
+    var next_seen = seen.*;
+    next_seen[depth] = base;
+
+    return switch (ip.indexToKey(base)) {
+        .ptr_type => |p| p.gig_flags.is_unique and !p.gig_flags.is_frozen,
+        .opt_type => |c| isOwnedResourceDepth(fromInterned(c), ip, &next_seen, depth + 1),
+        .error_union_type => |eu| isOwnedResourceDepth(fromInterned(eu.payload_type), ip, &next_seen, depth + 1),
+        .array_type => |a| a.len > 0 and isOwnedResourceDepth(fromInterned(a.child), ip, &next_seen, depth + 1),
+        .tuple_type => |tup| blk: {
+            var i: usize = 0;
+            while (i < tup.types.len) : (i += 1) {
+                if (isOwnedResourceDepth(fromInterned(ip.indexAt(tup.types, i)), ip, &next_seen, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .struct_type => blk: {
+            const st = ip.loadStructType(base);
+            if (st.options.must_consume) break :blk true;
+            var i: usize = 0;
+            while (i < st.field_types.len) : (i += 1) {
+                if (i < 64 and ((st.comptime_bits >> @intCast(i)) & 1) != 0) continue;
+                const ft = ip.indexAt(st.field_types, i);
+                if (ft != .none and isOwnedResourceDepth(fromInterned(ft), ip, &next_seen, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        .union_type => blk: {
+            const ut = ip.loadUnionType(base);
+            if (ut.options.must_consume) break :blk true;
+            var i: usize = 0;
+            while (i < ut.field_types.len) : (i += 1) {
+                const ft = ip.indexAt(ut.field_types, i);
+                if (ft != .none and isOwnedResourceDepth(fromInterned(ft), ip, &next_seen, depth + 1)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
 }
 
 pub fn containsPtrOrUnique(ty: Type, ip: &InternPool) bool {
@@ -232,6 +286,7 @@ fn containsPtrOrUniqueDepth(ty: Type, ip: &InternPool, seen: &[32]InternPool.Ind
 }
 
 pub fn zigTypeTag(ty: Type, ip: &InternPool) std.lang.TypeId {
+    if (ty.ip_index == .none) return .void;
     return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
         .int_type => .int,
         .ptr_type => .pointer,
@@ -271,9 +326,9 @@ pub fn zigTypeTag(ty: Type, ip: &InternPool) std.lang.TypeId {
             .null_type => .null,
             .undefined_type => .undefined,
             .enum_literal => .enum_literal,
-            .generic_poison => unreachable,
+            .generic_poison => .void,
         },
-        else => unreachable,
+        else => .void,
     };
 }
 
@@ -288,6 +343,38 @@ pub fn isSlice(ty: Type, ip: &InternPool) bool {
     };
 }
 
+pub fn isPointer(ty: Type, ip: &InternPool) bool {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .ptr_type => true,
+        else => false,
+    };
+}
+
+pub fn isSinglePointer(ty: Type, ip: &InternPool) bool {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .ptr_type => |p| p.flags.size == .one,
+        else => false,
+    };
+}
+
+pub fn isConstPtr(ty: Type, ip: &InternPool) bool {
+    return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
+        .ptr_type => |p| p.flags.is_const,
+        else => false,
+    };
+}
+
+pub fn getNamespace(ty: Type, ip: &InternPool) InternPool.NamespaceIndex {
+    const base = ip.unwrapGigQual(ty.ip_index);
+    return switch (ip.indexToKey(base)) {
+        .struct_type => ip.loadStructType(base).namespace,
+        .union_type => ip.loadUnionType(base).namespace,
+        .enum_type => ip.loadEnumType(base).namespace,
+        .opaque_type => ip.loadOpaqueType(base).namespace,
+        else => .none,
+    };
+}
+
 pub fn ptrInfo(ty: Type, ip: &InternPool) InternPool.Key.PtrType {
     return ip.indexToKey(ip.unwrapGigQual(ty.ip_index)).ptr_type;
 }
@@ -298,7 +385,8 @@ pub fn childType(ty: Type, ip: &InternPool) Type {
         .array_type => |a| fromInterned(a.child),
         .vector_type => |v| fromInterned(v.child),
         .opt_type => |c| fromInterned(c),
-        else => unreachable,
+        .error_union_type => |eu| fromInterned(eu.payload_type),
+        else => Type.void,
     };
 }
 
@@ -306,15 +394,17 @@ pub fn elemType2(ty: Type, ip: &InternPool) Type {
     return switch (ip.indexToKey(ip.unwrapGigQual(ty.ip_index))) {
         .vector_type => |v| fromInterned(v.child),
         .array_type => |a| fromInterned(a.child),
+        .tuple_type => |t| if (t.types.len > 0) fromInterned(ip.indexAt(t.types, 0)) else Type.void,
         .ptr_type => |p| if (p.flags.size == .one)
             switch (ip.indexToKey(ip.unwrapGigQual(p.child))) {
                 .array_type => |a| fromInterned(a.child),
                 .vector_type => |v| fromInterned(v.child),
+                .tuple_type => |t| if (t.types.len > 0) fromInterned(ip.indexAt(t.types, 0)) else Type.void,
                 else => fromInterned(p.child),
             }
         else
             fromInterned(p.child),
-        else => unreachable,
+        else => Type.void,
     };
 }
 
@@ -354,6 +444,30 @@ pub fn floatBits(ty: Type, ip: &InternPool, tgt: &std.Target) u16 {
         .f128 => 128,
         .c_longdouble => target_util.cTypeBitSize(tgt, .longdouble) orelse 128,
         else => unreachable,
+    };
+}
+
+pub fn bitSize(ty: Type, ip: &InternPool, tgt: &std.Target) u64 {
+    const base = ip.unwrapGigQual(ty.ip_index);
+    return switch (ip.indexToKey(base)) {
+        .int_type => |it| it.bits,
+        .enum_type => fromInterned(ip.loadEnumType(base).tag_ty).bitSize(ip, tgt),
+        .vector_type => |v| @as(u64, v.len) * fromInterned(v.child).bitSize(ip, tgt),
+        .struct_type => blk: {
+            const st = ip.loadStructType(base);
+            if (st.layout == .@"packed" and st.backing_int_ty != .none) {
+                break :blk fromInterned(st.backing_int_ty).bitSize(ip, tgt);
+            }
+            break :blk ty.abiSize(ip, tgt) * 8;
+        },
+        .simple_type => |s| switch (s) {
+            .bool => 1,
+            .void, .noreturn, .type, .comptime_int, .comptime_float, .null_type, .undefined_type, .enum_literal, .anyopaque => 0,
+            .f16, .f32, .f64, .f80, .f128, .c_longdouble => ty.floatBits(ip, tgt),
+            .anyerror, .adhoc_inferred_error_set => 16,
+            else => ty.intInfo(ip, tgt).bits,
+        },
+        else => ty.abiSize(ip, tgt) * 8,
     };
 }
 

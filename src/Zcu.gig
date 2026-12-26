@@ -62,6 +62,8 @@ pub const Namespace = struct {
     parent: InternPool.NamespaceIndex = .none,
     decl_names: unique ArrayList(InternPool.NullTerminatedString),
     decl_navs: unique ArrayList(InternPool.Nav.Index),
+    cap_insts: unique ArrayList(u32),
+    cap_vals: unique ArrayList(InternPool.Index),
 
     pub fn init(gpa: Allocator, file_idx: FileIndex, owner_ty: InternPool.Index, parent: InternPool.NamespaceIndex) Namespace {
         return .{
@@ -70,6 +72,8 @@ pub const Namespace = struct {
             .parent = parent,
             .decl_names = ArrayList(InternPool.NullTerminatedString).init(gpa),
             .decl_navs = ArrayList(InternPool.Nav.Index).init(gpa),
+            .cap_insts = ArrayList(u32).init(gpa),
+            .cap_vals = ArrayList(InternPool.Index).init(gpa),
         };
     }
 
@@ -85,6 +89,97 @@ pub const Namespace = struct {
             if (mem.eql(u8, ip.getString(existing), bytes)) return ns.decl_navs.items()[i];
         }
         return null;
+    }
+
+    pub fn findCaptureDirect(ns: &Namespace, gir_inst_u32: u32) ?InternPool.Index {
+        for (ns.cap_insts.items(), 0..) |ci, i| {
+            if (ci == gir_inst_u32) return ns.cap_vals.items()[i];
+        }
+        return null;
+    }
+};
+
+pub const StdLangCache = struct {
+    populated: bool = false,
+    type_union: InternPool.Index = .none,
+    type_id_enum: InternPool.Index = .none,
+    signedness_enum: InternPool.Index = .none,
+    container_layout_enum: InternPool.Index = .none,
+    address_space_enum: InternPool.Index = .none,
+    calling_conv_union: InternPool.Index = .none,
+    int_struct: InternPool.Index = .none,
+    float_struct: InternPool.Index = .none,
+    pointer_struct: InternPool.Index = .none,
+    pointer_size_enum: InternPool.Index = .none,
+    pointer_attrs_struct: InternPool.Index = .none,
+    array_struct: InternPool.Index = .none,
+    struct_struct: InternPool.Index = .none,
+    struct_field_attrs: InternPool.Index = .none,
+    optional_struct: InternPool.Index = .none,
+    error_union_struct: InternPool.Index = .none,
+    error_set_struct: InternPool.Index = .none,
+    enum_struct: InternPool.Index = .none,
+    enum_mode_enum: InternPool.Index = .none,
+    union_struct: InternPool.Index = .none,
+    union_field_attrs: InternPool.Index = .none,
+    fn_struct: InternPool.Index = .none,
+    fn_attrs_struct: InternPool.Index = .none,
+    fn_param_attrs_struct: InternPool.Index = .none,
+    opaque_struct: InternPool.Index = .none,
+    vector_struct: InternPool.Index = .none,
+    type_options_struct: InternPool.Index = .none,
+};
+
+pub const MemoPool = struct {
+    words: unique ArrayList(u32),
+    starts: unique ArrayList(u32),
+    lens: unique ArrayList(u32),
+    results: unique ArrayList(InternPool.Index),
+
+    pub fn init(gpa: Allocator) unique MemoPool {
+        return .{
+            .words = ArrayList(u32).init(gpa),
+            .starts = ArrayList(u32).init(gpa),
+            .lens = ArrayList(u32).init(gpa),
+            .results = ArrayList(InternPool.Index).init(gpa),
+        };
+    }
+
+    pub fn find(self: &MemoPool, key: []u32) ?InternPool.Index {
+        const w = self.words.items();
+        for (self.starts.items(), 0..) |st, i| {
+            const ln: usize = self.lens.items()[i];
+            if (ln == key.len and mem.eql(u32, w[st..][0..ln], key)) {
+                return self.results.items()[i];
+            }
+        }
+        return null;
+    }
+
+    pub fn put(self_in: unique MemoPool, key: []u32, res: InternPool.Index) Allocator.Error!unique MemoPool {
+        for (self_in.starts.items(), 0..) |st, i| {
+            const ln: usize = self_in.lens.items()[i];
+            if (ln == key.len and mem.eql(u32, self_in.words.items()[st..][0..ln], key)) {
+                const results = self_in.results.set(i, res);
+                return .{
+                    .words = move self_in.words,
+                    .starts = move self_in.starts,
+                    .lens = move self_in.lens,
+                    .results = move results,
+                };
+            }
+        }
+        const start: u32 = @intCast(self_in.words.len);
+        const words = try self_in.words.appendSlice(key);
+        const starts = try self_in.starts.append(start);
+        const lens = try self_in.lens.append(@intCast(key.len));
+        const results = try self_in.results.append(res);
+        return .{
+            .words = move words,
+            .starts = move starts,
+            .lens = move lens,
+            .results = move results,
+        };
     }
 };
 
@@ -124,6 +219,8 @@ root_file_idx: ?FileIndex = null,
 builtin_file_idx: ?FileIndex = null,
 std_file_idx: ?FileIndex = null,
 main_nav: InternPool.Nav.Index.Optional = .none,
+memo: unique MemoPool,
+std_lang: StdLangCache = .{},
 
 pub const InitOptions = struct {
     target: std.Target,
@@ -178,6 +275,7 @@ pub fn init(gpa: Allocator, opts: InitOptions) Allocator.Error!unique Zcu {
         .test_navs = ArrayList(InternPool.Nav.Index).init(gpa),
         .diagnostics = ArrayList(CompileDiag).init(gpa),
         .wip_errors = try ErrorBundle.Wip.init(gpa),
+        .memo = MemoPool.init(gpa),
     };
 }
 
@@ -226,6 +324,8 @@ pub fn createNamespace(
             .builtin_file_idx = zcu_in.builtin_file_idx,
             .std_file_idx = zcu_in.std_file_idx,
             .main_nav = zcu_in.main_nav,
+            .memo = move zcu_in.memo,
+            .std_lang = zcu_in.std_lang,
         },
         idx,
     };
@@ -249,12 +349,18 @@ pub fn addNamespaceDecl(
     dn = try dn.append(name);
     dv = try dv.appendSlice(old_ref.decl_navs.items());
     dv = try dv.append(nav);
+    var ci = ArrayList(u32).init(zcu_in.gpa);
+    var cv = ArrayList(InternPool.Index).init(zcu_in.gpa);
+    ci = try ci.appendSlice(old_ref.cap_insts.items());
+    cv = try cv.appendSlice(old_ref.cap_vals.items());
     namespaces = namespaces.set(raw_i, .{
         .file_idx = fidx,
         .owner_ty = oty,
         .parent = par,
         .decl_names = move dn,
         .decl_navs = move dv,
+        .cap_insts = move ci,
+        .cap_vals = move cv,
     });
     return .{
         .gpa = zcu_in.gpa,
@@ -275,6 +381,257 @@ pub fn addNamespaceDecl(
         .builtin_file_idx = zcu_in.builtin_file_idx,
         .std_file_idx = zcu_in.std_file_idx,
         .main_nav = zcu_in.main_nav,
+        .memo = move zcu_in.memo,
+        .std_lang = zcu_in.std_lang,
+    };
+}
+
+pub fn createNamespaceWithCaptures(
+    zcu_in: unique Zcu,
+    file_idx: FileIndex,
+    owner_ty: InternPool.Index,
+    parent: InternPool.NamespaceIndex,
+    cap_insts_slice: []u32,
+    cap_vals_slice: []InternPool.Index,
+) Allocator.Error!(unique Zcu, InternPool.NamespaceIndex) {
+    const idx: InternPool.NamespaceIndex = @fromBackingInt(@intCast(zcu_in.namespaces.len));
+    var ci = ArrayList(u32).init(zcu_in.gpa);
+    var cv = ArrayList(InternPool.Index).init(zcu_in.gpa);
+    ci = try ci.appendSlice(cap_insts_slice);
+    cv = try cv.appendSlice(cap_vals_slice);
+    const ns: Namespace = .{
+        .file_idx = file_idx,
+        .owner_ty = owner_ty,
+        .parent = parent,
+        .decl_names = ArrayList(InternPool.NullTerminatedString).init(zcu_in.gpa),
+        .decl_navs = ArrayList(InternPool.Nav.Index).init(zcu_in.gpa),
+        .cap_insts = move ci,
+        .cap_vals = move cv,
+    };
+    const namespaces = try zcu_in.namespaces.append(move ns);
+    return .{
+        .{
+            .gpa = zcu_in.gpa,
+            .target = zcu_in.target,
+            .optimize_mode = zcu_in.optimize_mode,
+            .output_mode = zcu_in.output_mode,
+            .is_test = zcu_in.is_test,
+            .lib_dir = move zcu_in.lib_dir,
+            .builtin_opts = zcu_in.builtin_opts,
+            .ip = move zcu_in.ip,
+            .files = move zcu_in.files,
+            .namespaces = move namespaces,
+            .func_airs = move zcu_in.func_airs,
+            .test_navs = move zcu_in.test_navs,
+            .diagnostics = move zcu_in.diagnostics,
+            .wip_errors = move zcu_in.wip_errors,
+            .root_file_idx = zcu_in.root_file_idx,
+            .builtin_file_idx = zcu_in.builtin_file_idx,
+            .std_file_idx = zcu_in.std_file_idx,
+            .main_nav = zcu_in.main_nav,
+            .memo = move zcu_in.memo,
+            .std_lang = zcu_in.std_lang,
+        },
+        idx,
+    };
+}
+
+pub fn addNamespaceCapture(
+    zcu_in: unique Zcu,
+    ns_idx: InternPool.NamespaceIndex,
+    gir_inst_u32: u32,
+    val: InternPool.Index,
+) Allocator.Error!unique Zcu {
+    const raw_i: usize = @backingInt(ns_idx);
+    const fidx, const oty, const par, const dn, const dv, var ci, var cv = blk: {
+        const old_ref = &zcu_in.namespaces.items()[raw_i];
+        var d_n = ArrayList(InternPool.NullTerminatedString).init(zcu_in.gpa);
+        var d_v = ArrayList(InternPool.Nav.Index).init(zcu_in.gpa);
+        var c_i = ArrayList(u32).init(zcu_in.gpa);
+        var c_v = ArrayList(InternPool.Index).init(zcu_in.gpa);
+        d_n = try d_n.appendSlice(old_ref.decl_names.items());
+        d_v = try d_v.appendSlice(old_ref.decl_navs.items());
+        c_i = try c_i.appendSlice(old_ref.cap_insts.items());
+        c_v = try c_v.appendSlice(old_ref.cap_vals.items());
+        break :blk .{ old_ref.file_idx, old_ref.owner_ty, old_ref.parent, move d_n, move d_v, move c_i, move c_v };
+    };
+    ci = try ci.append(gir_inst_u32);
+    cv = try cv.append(val);
+    const namespaces = zcu_in.namespaces.set(raw_i, .{
+        .file_idx = fidx,
+        .owner_ty = oty,
+        .parent = par,
+        .decl_names = move dn,
+        .decl_navs = move dv,
+        .cap_insts = move ci,
+        .cap_vals = move cv,
+    });
+    return .{
+        .gpa = zcu_in.gpa,
+        .target = zcu_in.target,
+        .optimize_mode = zcu_in.optimize_mode,
+        .output_mode = zcu_in.output_mode,
+        .is_test = zcu_in.is_test,
+        .lib_dir = move zcu_in.lib_dir,
+        .builtin_opts = zcu_in.builtin_opts,
+        .ip = move zcu_in.ip,
+        .files = move zcu_in.files,
+        .namespaces = move namespaces,
+        .func_airs = move zcu_in.func_airs,
+        .test_navs = move zcu_in.test_navs,
+        .diagnostics = move zcu_in.diagnostics,
+        .wip_errors = move zcu_in.wip_errors,
+        .root_file_idx = zcu_in.root_file_idx,
+        .builtin_file_idx = zcu_in.builtin_file_idx,
+        .std_file_idx = zcu_in.std_file_idx,
+        .main_nav = zcu_in.main_nav,
+        .memo = move zcu_in.memo,
+        .std_lang = zcu_in.std_lang,
+    };
+}
+
+pub fn lookupCapture(zcu: &Zcu, start_ns: InternPool.NamespaceIndex, file_idx: FileIndex, gir_inst_u32: u32) ?InternPool.Index {
+    var cur = start_ns;
+    while (cur != .none) {
+        const ns = zcu.getNamespace(cur);
+        if (ns.file_idx == file_idx) {
+            if (ns.findCaptureDirect(gir_inst_u32)) |v| return v;
+        }
+        cur = ns.parent;
+    }
+    return null;
+}
+
+pub fn putMemo(zcu_in: unique Zcu, key: []u32, res: InternPool.Index) Allocator.Error!unique Zcu {
+    const memo = try zcu_in.memo.put(key, res);
+    return .{
+        .gpa = zcu_in.gpa,
+        .target = zcu_in.target,
+        .optimize_mode = zcu_in.optimize_mode,
+        .output_mode = zcu_in.output_mode,
+        .is_test = zcu_in.is_test,
+        .lib_dir = move zcu_in.lib_dir,
+        .builtin_opts = zcu_in.builtin_opts,
+        .ip = move zcu_in.ip,
+        .files = move zcu_in.files,
+        .namespaces = move zcu_in.namespaces,
+        .func_airs = move zcu_in.func_airs,
+        .test_navs = move zcu_in.test_navs,
+        .diagnostics = move zcu_in.diagnostics,
+        .wip_errors = move zcu_in.wip_errors,
+        .root_file_idx = zcu_in.root_file_idx,
+        .builtin_file_idx = zcu_in.builtin_file_idx,
+        .std_file_idx = zcu_in.std_file_idx,
+        .main_nav = zcu_in.main_nav,
+        .memo = move memo,
+        .std_lang = zcu_in.std_lang,
+    };
+}
+
+pub fn setStdLang(zcu_in: unique Zcu, sl: StdLangCache) unique Zcu {
+    return .{
+        .gpa = zcu_in.gpa,
+        .target = zcu_in.target,
+        .optimize_mode = zcu_in.optimize_mode,
+        .output_mode = zcu_in.output_mode,
+        .is_test = zcu_in.is_test,
+        .lib_dir = move zcu_in.lib_dir,
+        .builtin_opts = zcu_in.builtin_opts,
+        .ip = move zcu_in.ip,
+        .files = move zcu_in.files,
+        .namespaces = move zcu_in.namespaces,
+        .func_airs = move zcu_in.func_airs,
+        .test_navs = move zcu_in.test_navs,
+        .diagnostics = move zcu_in.diagnostics,
+        .wip_errors = move zcu_in.wip_errors,
+        .root_file_idx = zcu_in.root_file_idx,
+        .builtin_file_idx = zcu_in.builtin_file_idx,
+        .std_file_idx = zcu_in.std_file_idx,
+        .main_nav = zcu_in.main_nav,
+        .memo = move zcu_in.memo,
+        .std_lang = sl,
+    };
+}
+
+pub fn replaceFiles(zcu_in: unique Zcu, new_files: unique ArrayList(File)) unique Zcu {
+    zcu_in.files.deinit();
+    return .{
+        .gpa = zcu_in.gpa,
+        .target = zcu_in.target,
+        .optimize_mode = zcu_in.optimize_mode,
+        .output_mode = zcu_in.output_mode,
+        .is_test = zcu_in.is_test,
+        .lib_dir = move zcu_in.lib_dir,
+        .builtin_opts = zcu_in.builtin_opts,
+        .ip = move zcu_in.ip,
+        .files = move new_files,
+        .namespaces = move zcu_in.namespaces,
+        .func_airs = move zcu_in.func_airs,
+        .test_navs = move zcu_in.test_navs,
+        .diagnostics = move zcu_in.diagnostics,
+        .wip_errors = move zcu_in.wip_errors,
+        .root_file_idx = zcu_in.root_file_idx,
+        .builtin_file_idx = zcu_in.builtin_file_idx,
+        .std_file_idx = zcu_in.std_file_idx,
+        .main_nav = zcu_in.main_nav,
+        .memo = move zcu_in.memo,
+        .std_lang = zcu_in.std_lang,
+    };
+}
+
+pub fn pushTestNav(zcu_in: unique Zcu, nav_idx: InternPool.Nav.Index) Allocator.Error!unique Zcu {
+    const tnavs = try zcu_in.test_navs.append(nav_idx);
+    return .{
+        .gpa = zcu_in.gpa,
+        .target = zcu_in.target,
+        .optimize_mode = zcu_in.optimize_mode,
+        .output_mode = zcu_in.output_mode,
+        .is_test = zcu_in.is_test,
+        .lib_dir = move zcu_in.lib_dir,
+        .builtin_opts = zcu_in.builtin_opts,
+        .ip = move zcu_in.ip,
+        .files = move zcu_in.files,
+        .namespaces = move zcu_in.namespaces,
+        .func_airs = move zcu_in.func_airs,
+        .test_navs = move tnavs,
+        .diagnostics = move zcu_in.diagnostics,
+        .wip_errors = move zcu_in.wip_errors,
+        .root_file_idx = zcu_in.root_file_idx,
+        .builtin_file_idx = zcu_in.builtin_file_idx,
+        .std_file_idx = zcu_in.std_file_idx,
+        .main_nav = zcu_in.main_nav,
+        .memo = move zcu_in.memo,
+        .std_lang = zcu_in.std_lang,
+    };
+}
+
+pub fn pushFuncAir(zcu_in: unique Zcu, nav_idx: InternPool.Nav.Index, file_idx: FileIndex, air: unique Air) Allocator.Error!unique Zcu {
+    const fairs = try zcu_in.func_airs.append(.{
+        .nav = nav_idx,
+        .file_idx = file_idx,
+        .air = move air,
+    });
+    return .{
+        .gpa = zcu_in.gpa,
+        .target = zcu_in.target,
+        .optimize_mode = zcu_in.optimize_mode,
+        .output_mode = zcu_in.output_mode,
+        .is_test = zcu_in.is_test,
+        .lib_dir = move zcu_in.lib_dir,
+        .builtin_opts = zcu_in.builtin_opts,
+        .ip = move zcu_in.ip,
+        .files = move zcu_in.files,
+        .namespaces = move zcu_in.namespaces,
+        .func_airs = move fairs,
+        .test_navs = move zcu_in.test_navs,
+        .diagnostics = move zcu_in.diagnostics,
+        .wip_errors = move zcu_in.wip_errors,
+        .root_file_idx = zcu_in.root_file_idx,
+        .builtin_file_idx = zcu_in.builtin_file_idx,
+        .std_file_idx = zcu_in.std_file_idx,
+        .main_nav = zcu_in.main_nav,
+        .memo = move zcu_in.memo,
+        .std_lang = zcu_in.std_lang,
     };
 }
 
@@ -301,6 +658,8 @@ pub fn createNav(zcu_in: unique Zcu, nav: InternPool.Nav) Allocator.Error!(uniqu
             .builtin_file_idx = zcu_in.builtin_file_idx,
             .std_file_idx = zcu_in.std_file_idx,
             .main_nav = zcu_in.main_nav,
+            .memo = move zcu_in.memo,
+            .std_lang = zcu_in.std_lang,
         },
         idx,
     };
@@ -324,6 +683,8 @@ pub const ZcuShell = struct {
     builtin_file_idx: ?FileIndex,
     std_file_idx: ?FileIndex,
     main_nav: InternPool.Nav.Index.Optional,
+    memo: unique MemoPool,
+    std_lang: StdLangCache,
 
     pub fn putIp(sh: unique ZcuShell, ip: unique InternPool) unique Zcu {
         return .{
@@ -345,6 +706,8 @@ pub const ZcuShell = struct {
             .builtin_file_idx = sh.builtin_file_idx,
             .std_file_idx = sh.std_file_idx,
             .main_nav = sh.main_nav,
+            .memo = move sh.memo,
+            .std_lang = sh.std_lang,
         };
     }
 };
@@ -372,6 +735,8 @@ pub fn takeFuncAirs(zcu_in: unique Zcu) (unique ZcuShell, unique InternPool, uni
             .builtin_file_idx = zcu_in.builtin_file_idx,
             .std_file_idx = zcu_in.std_file_idx,
             .main_nav = zcu_in.main_nav,
+            .memo = move zcu_in.memo,
+            .std_lang = zcu_in.std_lang,
         },
         move ip,
         move fairs,
@@ -399,6 +764,8 @@ pub fn putFuncAirs(sh: unique ZcuShell, ip: unique InternPool, fairs: unique Arr
         .builtin_file_idx = sh.builtin_file_idx,
         .std_file_idx = sh.std_file_idx,
         .main_nav = sh.main_nav,
+        .memo = move sh.memo,
+        .std_lang = sh.std_lang,
     };
 }
 
@@ -423,6 +790,8 @@ pub fn takeIp(zcu_in: unique Zcu) (unique ZcuShell, unique InternPool) {
             .builtin_file_idx = zcu_in.builtin_file_idx,
             .std_file_idx = zcu_in.std_file_idx,
             .main_nav = zcu_in.main_nav,
+            .memo = move zcu_in.memo,
+            .std_lang = zcu_in.std_lang,
         },
         move ip,
     };
@@ -493,6 +862,8 @@ pub fn setFileRoot(
         .builtin_file_idx = zcu_in.builtin_file_idx,
         .std_file_idx = zcu_in.std_file_idx,
         .main_nav = zcu_in.main_nav,
+        .memo = move zcu_in.memo,
+        .std_lang = zcu_in.std_lang,
     };
 }
 
@@ -522,6 +893,8 @@ pub fn internString(
             .builtin_file_idx = zcu_in.builtin_file_idx,
             .std_file_idx = zcu_in.std_file_idx,
             .main_nav = zcu_in.main_nav,
+            .memo = move zcu_in.memo,
+            .std_lang = zcu_in.std_lang,
         },
         s,
     };
@@ -548,7 +921,26 @@ pub fn addSourceFile(
     var gir: ?unique Gir = null;
     var zoir: ?unique Zoir = null;
     var had_err = false;
-    {
+    if (!is_zon and mem.endsWith(u8, path, ".zig")) {
+        had_err = true;
+        wip, const msg_str = try wip.addString("'.zig' files are not supported by Gig; use '.gig' instead");
+        wip, const path_str = try wip.addString(path);
+        wip, const line_str = try wip.addString("");
+        wip, const src_loc = try wip.addSourceLocation(.{
+            .src_path = path_str,
+            .span_start = 0,
+            .span_main = 0,
+            .span_end = 1,
+            .line = 0,
+            .column = 0,
+            .source_line = line_str,
+        });
+        wip, _ = try wip.addRootErrorMessage(.{
+            .msg = msg_str,
+            .src_loc = src_loc,
+            .notes_len = 0,
+        });
+    } else {
         const tree = if (is_zon)
             try Parse.parseZon(gpa, sb.sliceZ(), .{})
         else
@@ -602,12 +994,14 @@ pub fn addSourceFile(
             .builtin_file_idx = zcu_in.builtin_file_idx,
             .std_file_idx = zcu_in.std_file_idx,
             .main_nav = zcu_in.main_nav,
+            .memo = move zcu_in.memo,
+            .std_lang = zcu_in.std_lang,
         },
         file_idx,
     };
 }
 
-fn putTreeErrorsIntoWip(
+pub fn putTreeErrorsIntoWip(
     gpa: Allocator,
     tree: &Ast,
     path: []u8,
@@ -696,6 +1090,8 @@ pub fn addDiagnostic(
         .builtin_file_idx = zcu_in.builtin_file_idx,
         .std_file_idx = zcu_in.std_file_idx,
         .main_nav = zcu_in.main_nav,
+        .memo = move zcu_in.memo,
+        .std_lang = zcu_in.std_lang,
     };
 }
 
@@ -743,6 +1139,8 @@ pub fn addDiagnosticWithNote(
         .builtin_file_idx = zcu_in.builtin_file_idx,
         .std_file_idx = zcu_in.std_file_idx,
         .main_nav = zcu_in.main_nav,
+        .memo = move zcu_in.memo,
+        .std_lang = zcu_in.std_lang,
     };
 }
 
@@ -767,12 +1165,14 @@ pub fn intoErrorBundle(zcu_in: unique Zcu) Allocator.Error!unique ErrorBundle {
     const namespaces = move zcu_in.namespaces;
     const func_airs = move zcu_in.func_airs;
     const test_navs = move zcu_in.test_navs;
+    const memo = move zcu_in.memo;
     _ = gpa;
     _ = lib_dir;
     _ = ip;
     _ = namespaces;
     _ = func_airs;
     _ = test_navs;
+    _ = memo;
 
     for (diagnostics.items()) |*d| {
         const f = &files.items()[d.file_idx];

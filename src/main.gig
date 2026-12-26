@@ -22,12 +22,13 @@ const AstGen = @import("frontend/AstGen.gig");
 const ZonGen = @import("frontend/ZonGen.gig");
 const print_gir = @import("print_gir.gig");
 const fmt_cmd = @import("fmt.gig");
+const Zcu = @import("Zcu.gig");
 const Compilation = @import("Compilation.gig");
 
 pub const compiler_version: [:0]u8 = build_options.version;
 
 const usage_text =
-    \\Usage: gigc [command] [options]
+    \\Usage: gig [command] [options]
     \\
     \\Commands:
     \\  build-exe  [options] <file.gig>   Create executable from Gig source
@@ -43,6 +44,7 @@ const usage_text =
     \\
     \\Build Options:
     \\  -femit-bin=<path>                 Output binary (or .c with -ofmt=c) path
+    \\  -femit-shards=<dir>               Emit sharded ISO C11 header + .c shards
     \\  -fno-emit-bin                     Semantic & Gig safety check only
     \\  -ofmt=c                           Emit portable ISO C11 source file
     \\  -O <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>
@@ -55,8 +57,8 @@ const usage_text =
 pub fn main(init: std.process.Init) u8 {
     const stdout = Writer.stdout();
     const stderr = Writer.stderr();
-    const arena = std.heap.ArenaAllocator.init(init.gpa) catch {
-        stderr.writeAll("error: out of memory initializing compiler arena\n") catch {};
+    const arena = std.heap.SlabAllocator.init(init.gpa) catch {
+        stderr.writeAll("error: out of memory initializing compiler allocator\n") catch {};
         return 1;
     };
     const gpa = arena.allocator();
@@ -153,24 +155,30 @@ fn runAstCheck(
 
     for (args) |arg| {
         if (mem.eql(u8, arg, "-h") or mem.eql(u8, arg, "--help")) {
-            try stdout.writeAll("Usage: gigc ast-check [-t] [--zon] <file.gig>\n");
+            try stdout.writeAll("Usage: gig ast-check [-t] [--zon] [file.gig]\n");
             return 0;
         } else if (mem.eql(u8, arg, "-t")) {
             dump_gir = true;
         } else if (mem.eql(u8, arg, "--zon")) {
             is_zon = true;
+        } else if (mem.eql(u8, arg, "-Werror")) {
+            // Accepted for CLI compatibility
         } else if (arg.len > 0 and arg[0] != '-') {
             file_path = arg;
         }
     }
 
-    const path = file_path orelse {
-        try stderr.writeAll("error: expected source file path for 'ast-check'\n");
+    const path: []u8 = file_path orelse "<stdin>";
+    if (file_path != null and !is_zon and mem.endsWith(u8, path, ".zig")) {
+        try stderr.print("{s}:1:1: error: '.zig' files are not supported by Gig; use '.gig' instead\n", .{path});
         return 1;
-    };
-    if (mem.endsWith(u8, path, ".zon")) is_zon = true;
+    }
+    if (file_path != null and mem.endsWith(u8, path, ".zon")) is_zon = true;
 
-    const raw_bytes = try std.fs.cwd().readFileAlloc(gpa, path, support.source.max_src_size);
+    const raw_bytes = if (file_path) |fp|
+        try std.fs.cwd().readFileAlloc(gpa, fp, support.source.max_src_size)
+    else
+        try std.fs.File.stdin().readToEndAlloc(gpa, support.source.max_src_size);
     defer gpa.free(u8, move raw_bytes);
     const sb = try SourceBuffer.fromBytes(gpa, raw_bytes.asSlice());
 
@@ -178,6 +186,14 @@ fn runAstCheck(
         var rc: u8 = 0;
         {
             const tree = try Parse.parseZon(gpa, sb.sliceZ(), .{});
+            if (tree.errorsSlice().len > 0) {
+                var wip = try ErrorBundle.Wip.init(gpa);
+                wip = try Zcu.putTreeErrorsIntoWip(gpa, &tree, path, move wip);
+                const eb = try wip.toOwnedBundle("");
+                defer eb.deinit();
+                try eb.renderToWriter(.{}, stderr);
+                return 1;
+            }
             const zoir = try ZonGen.generate(gpa, &tree, .{});
             if (zoir.hasCompileErrors()) {
                 var wip = try ErrorBundle.Wip.init(gpa);
@@ -194,6 +210,14 @@ fn runAstCheck(
     var rc: u8 = 0;
     {
         const tree = try Parse.parse(gpa, sb.sliceZ(), .{});
+        if (tree.errorsSlice().len > 0) {
+            var wip = try ErrorBundle.Wip.init(gpa);
+            wip = try Zcu.putTreeErrorsIntoWip(gpa, &tree, path, move wip);
+            const eb = try wip.toOwnedBundle("");
+            defer eb.deinit();
+            try eb.renderToWriter(.{}, stderr);
+            return 1;
+        }
         const gir = try AstGen.generate(gpa, &tree);
         defer gir.deinit();
 
@@ -224,8 +248,10 @@ fn runBuildCmd(
 ) !u8 {
     var root_path: ?[]u8 = null;
     var emit_bin_arg: ?[]u8 = null;
+    var emit_shards_dir: ?[]u8 = null;
     var name_arg: ?[]u8 = null;
     var lib_dir: ?[]u8 = null;
+    var test_filter: ?[]u8 = null;
     var optimize: std.lang.Optimize = .debug;
     var emit_c = false;
     var no_emit_bin = false;
@@ -242,6 +268,8 @@ fn runBuildCmd(
             return 0;
         } else if (mem.startsWith(u8, arg, "-femit-bin=")) {
             emit_bin_arg = arg["-femit-bin=".len..];
+        } else if (mem.startsWith(u8, arg, "-femit-shards=")) {
+            emit_shards_dir = arg["-femit-shards=".len..];
         } else if (mem.eql(u8, arg, "-fno-emit-bin")) {
             no_emit_bin = true;
         } else if (mem.eql(u8, arg, "-ofmt=c")) {
@@ -257,9 +285,14 @@ fn runBuildCmd(
         } else if (mem.eql(u8, arg, "--name") and i + 1 < args.len) {
             i += 1;
             name_arg = args[i];
-        } else if ((mem.eql(u8, arg, "--cache-dir") or mem.eql(u8, arg, "--global-cache-dir")) and i + 1 < args.len) {
+        } else if (mem.eql(u8, arg, "--test-filter") and i + 1 < args.len) {
             i += 1;
-        } else if (mem.eql(u8, arg, "-Werror") or mem.eql(u8, arg, "-lc") or mem.eql(u8, arg, "-fno-llvm")) {
+            test_filter = args[i];
+        } else if (mem.startsWith(u8, arg, "--test-filter=")) {
+            test_filter = arg["--test-filter=".len..];
+        } else if ((mem.eql(u8, arg, "--cache-dir") or mem.eql(u8, arg, "--global-cache-dir") or mem.eql(u8, arg, "--stack")) and i + 1 < args.len) {
+            i += 1;
+        } else if (mem.eql(u8, arg, "-Werror") or mem.eql(u8, arg, "-lc") or mem.eql(u8, arg, "-fno-llvm") or mem.startsWith(u8, arg, "-freference-trace")) {
             // Accepted for CLI compatibility with gig0
         } else if (arg.len > 0 and arg[0] != '-') {
             root_path = arg;
@@ -274,7 +307,7 @@ fn runBuildCmd(
     var tmp_bin_list = ArrayList(u8).init(gpa);
     var default_out_list = ArrayList(u8).init(gpa);
 
-    if (!no_emit_bin and emit_bin_arg == null) {
+    if (!no_emit_bin and emit_bin_arg == null and !(emit_c and emit_shards_dir != null)) {
         if (exec_after) {
             const raw_t = try std.os.tmp.uniqueName(gpa, "gigc-run");
             defer gpa.free(u8, move raw_t);
@@ -301,6 +334,8 @@ fn runBuildCmd(
         null
     else if (emit_bin_arg) |eb|
         eb
+    else if (emit_c and emit_shards_dir != null)
+        null
     else if (exec_after)
         tmp_bin_list.items()
     else
@@ -317,8 +352,10 @@ fn runBuildCmd(
         .optimize_mode = optimize,
         .output_mode = output_mode,
         .is_test = is_test,
+        .test_filter = test_filter,
         .emit_c = emit_c,
-        .no_emit_bin = no_emit_bin,
+        .emit_shards_dir = emit_shards_dir,
+        .no_emit_bin = no_emit_bin or (emit_c and emit_shards_dir != null and emit_bin_arg == null),
     });
     switch (move res) {
         .compile_errors => |eb| {

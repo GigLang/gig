@@ -2,13 +2,13 @@
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path "$PSScriptRoot\..\..\..").Path
-$ZonContent = Get-Content "$RepoRoot\build.zig.zon" -Raw
+$ZonContent = Get-Content "$RepoRoot\build.gig.zon" -Raw
 if ($env:GIG_VERSION) {
     $Version = $env:GIG_VERSION
 } elseif ($ZonContent -match '\.version\s*=\s*"([^"]+)"') {
     $Version = $Matches[1]
 } else {
-    throw "Unable to determine GIG_VERSION from build.zig.zon"
+    throw "Unable to determine GIG_VERSION from build.gig.zon"
 }
 
 $ReleaseDir = if ($env:RELEASE_DIR) { $env:RELEASE_DIR } else { "$RepoRoot\release\v$Version" }

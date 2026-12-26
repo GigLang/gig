@@ -3,7 +3,7 @@
 set -eu
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)"
-VERSION="${GIG_VERSION:-$(sed -n 's/.*\.version *= *"\([^"]*\)".*/\1/p' "$REPO_ROOT/build.zig.zon" | head -n 1)}"
+VERSION="${GIG_VERSION:-$(sed -n 's/.*\.version *= *"\([^"]*\)".*/\1/p' "$REPO_ROOT/build.gig.zon" | head -n 1)}"
 RELEASE_DIR="${RELEASE_DIR:-$REPO_ROOT/release/v$VERSION}"
 BUILD_ROOT="${BUILD_ROOT:-$REPO_ROOT/build-release}"
 ARCHES="${MSI_ARCHES:-x86_64 arm64}"

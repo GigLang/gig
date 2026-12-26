@@ -6,7 +6,7 @@
 set -eu
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-VERSION="${GIG_VERSION:-$(sed -n 's/.*\.version *= *"\([^"]*\)".*/\1/p' "$REPO_ROOT/build.zig.zon" | head -n 1)}"
+VERSION="${GIG_VERSION:-$(sed -n 's/.*\.version *= *"\([^"]*\)".*/\1/p' "$REPO_ROOT/build.gig.zon" | head -n 1)}"
 export GIG_VERSION="$VERSION"
 RELEASE_DIR="${RELEASE_DIR:-$REPO_ROOT/release/v$VERSION}"
 export RELEASE_DIR
@@ -50,10 +50,12 @@ wait "$pid5"
 wait "$pid6"
 
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
-  echo "==> Running Gig compiler & language verification suites..."
+  echo "==> Running Gig C-only bootstrap & CTest verification suites..."
   (
     cd "$REPO_ROOT"
-    zig build test-compiler-gig test-gig -Dno-lib -Dversion-string="$VERSION" -j"$TOTAL_CPUS"
+    cmake -B build-release-verify
+    cmake --build build-release-verify -j"$TOTAL_CPUS"
+    ctest --test-dir build-release-verify --output-on-failure -j"$TOTAL_CPUS"
   )
 fi
 

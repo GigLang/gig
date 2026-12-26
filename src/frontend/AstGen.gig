@@ -922,8 +922,31 @@ fn lowerEnumDecl(
     ag, const ns_id, const ns_sc = try ag.pushNamespaceScope(sc_idx, wip_inst);
     ag = try ag.scanDeclsIntoNs(tree, ns_id, cd.ast.members);
 
+    var tag_ty_slice: ?unique OwnedSlice(Gir.Inst.Index) = null;
+    if (cd.ast.arg.unwrap()) |arg_node| {
+        ag, const agz = try ag.pushBlock(ns_sc, node, true);
+        const asc = ag.getBlock(agz).self_scope;
+        ag, const ares = try ag.lowerExpr(tree, agz, asc, coerced_type_ri, arg_node);
+        ag, _ = try ag.addBreakToBlock(agz, .break_inline, wip_inst, if (ares == .ok) ares.ok else .u8_type);
+        ag, const as = try ag.popBlockSlice(agz);
+        tag_ty_slice = move as;
+    }
+    defer if (move tag_ty_slice) |ts| gpa.free(Gir.Inst.Index, move ts);
+
+    var any_fvals = false;
+    for (cd.ast.members) |mnode| {
+        if (tree.fullContainerField(mnode)) |cf_chk| {
+            const cfn = cf_chk.convertToNonTupleLike(tree);
+            if (!mem.eql(u8, tree.tokenSlice(cfn.ast.main_token), "_") and cfn.ast.value_expr != .none) {
+                any_fvals = true;
+            }
+        }
+    }
+
     var decl_words = ArrayList(u32).init(gpa);
     var field_names = ArrayList(u32).init(gpa);
+    var field_val_lens = ArrayList(u32).init(gpa);
+    var field_bodies = ArrayList(u32).init(gpa);
     var nonexhaustive = false;
     var field_idx: u32 = 0;
 
@@ -936,6 +959,20 @@ fn lowerEnumDecl(
             }
             ag, const so = try ag.identString(tree, cf.ast.main_token);
             field_names = try field_names.append(@backingInt(if (so == .ok) so.ok else .empty));
+            if (any_fvals) {
+                if (cf.ast.value_expr.unwrap()) |vnode| {
+                    ag, const vgz = try ag.pushBlock(ns_sc, node, true);
+                    const vsc = ag.getBlock(vgz).self_scope;
+                    ag, const vres = try ag.lowerExpr(tree, vgz, vsc, .{ .rl = .none }, vnode);
+                    ag, _ = try ag.addBreakToBlock(vgz, .break_inline, wip_inst, if (vres == .ok) vres.ok else .zero);
+                    ag, const vslice = try ag.popBlockSlice(vgz);
+                    defer gpa.free(Gir.Inst.Index, move vslice);
+                    field_val_lens = try field_val_lens.append(@intCast(vslice.len));
+                    for (vslice.asSlice()) |vi| field_bodies = try field_bodies.append(@backingInt(vi));
+                } else {
+                    field_val_lens = try field_val_lens.append(0);
+                }
+            }
             field_idx += 1;
             continue;
         }
@@ -947,26 +984,35 @@ fn lowerEnumDecl(
     const h: [4]u32 = @bitCast(source_util.hashSrc(tree.getNodeSource(node)));
     const has_decls = decl_words.len > 0;
     const has_fields = field_idx > 0;
+    const has_tag_ty = tag_ty_slice != null;
     const small: Gir.Inst.EnumDecl.Small = .{
         .has_captures_len = false,
         .has_decls_len = has_decls,
         .has_fields_len = has_fields,
         .name_strategy = name_strat,
-        .has_tag_type = false,
+        .has_tag_type = has_tag_ty,
         .nonexhaustive = nonexhaustive,
-        .any_field_values = false,
+        .any_field_values = any_fvals,
     };
     ag, const pl = try ag.appendExtraSlice(&.{
         h[0],               h[1],                 h[2],              h[3],
         @intCast(loc.line), @intCast(loc.column), @backingInt(node),
     });
     if (has_decls) ag = try ag.appendExtraWord(@intCast(decl_words.len));
-    if (has_fields) {
-        ag = try ag.appendExtraWord(field_idx);
-        ag = try ag.appendExtraWord(@backingInt(node));
+    if (has_fields) ag = try ag.appendExtraWord(field_idx);
+    if (has_tag_ty) ag = try ag.appendExtraWord(@backingInt(node));
+    if (has_fields) ag = try ag.appendExtraWord(@backingInt(node));
+    if (has_tag_ty) {
+        const tlen: u32 = if (tag_ty_slice) |*ts| @intCast(ts.len) else 0;
+        ag = try ag.appendExtraWord(tlen);
     }
     ag, _ = try ag.appendExtraSlice(decl_words.items());
     ag, _ = try ag.appendExtraSlice(field_names.items());
+    if (any_fvals) ag, _ = try ag.appendExtraSlice(field_val_lens.items());
+    if (tag_ty_slice) |*ts| {
+        for (ts.asSlice()) |ti| ag = try ag.appendExtraWord(@backingInt(ti));
+    }
+    ag, _ = try ag.appendExtraSlice(field_bodies.items());
 
     ag = ag.setRawInst(wip_inst, .{
         .tag = .extended,
@@ -999,8 +1045,22 @@ fn lowerUnionDecl(
     ag, const ns_id, const ns_sc = try ag.pushNamespaceScope(sc_idx, wip_inst);
     ag = try ag.scanDeclsIntoNs(tree, ns_id, cd.ast.members);
 
+    var arg_ty_slice: ?unique OwnedSlice(Gir.Inst.Index) = null;
+    if (cd.ast.arg.unwrap()) |arg_node| {
+        ag, const agz = try ag.pushBlock(ns_sc, node, true);
+        const asc = ag.getBlock(agz).self_scope;
+        ag, const ares = try ag.lowerExpr(tree, agz, asc, coerced_type_ri, arg_node);
+        ag, _ = try ag.addBreakToBlock(agz, .break_inline, wip_inst, if (ares == .ok) ares.ok else .u8_type);
+        ag, const as = try ag.popBlockSlice(agz);
+        arg_ty_slice = move as;
+    }
+    defer if (move arg_ty_slice) |as| gpa.free(Gir.Inst.Index, move as);
+
+    const has_arg = arg_ty_slice != null;
     const ukind: Gir.Inst.UnionDecl.Kind = if (cd.ast.enum_token != null)
-        .tagged_enum
+        if (has_arg) .tagged_enum_explicit else .tagged_enum
+    else if (has_arg)
+        .tagged_explicit
     else switch (layout) {
         .auto => .auto,
         .@"extern" => .@"extern",
@@ -1055,13 +1115,19 @@ fn lowerUnionDecl(
         @intCast(loc.line), @intCast(loc.column), @backingInt(node),
     });
     if (has_decls) ag = try ag.appendExtraWord(@intCast(decl_words.len));
-    if (has_fields) {
-        ag = try ag.appendExtraWord(field_idx);
-        ag = try ag.appendExtraWord(@backingInt(node));
+    if (has_fields) ag = try ag.appendExtraWord(field_idx);
+    if (ukind.hasArgType()) ag = try ag.appendExtraWord(@backingInt(node));
+    if (has_fields) ag = try ag.appendExtraWord(@backingInt(node));
+    if (ukind.hasArgType()) {
+        const alen: u32 = if (arg_ty_slice) |*as| @intCast(as.len) else 0;
+        ag = try ag.appendExtraWord(alen);
     }
     ag, _ = try ag.appendExtraSlice(decl_words.items());
     ag, _ = try ag.appendExtraSlice(field_names.items());
     ag, _ = try ag.appendExtraSlice(field_ty_lens.items());
+    if (arg_ty_slice) |*as| {
+        for (as.asSlice()) |ai| ag = try ag.appendExtraWord(@backingInt(ai));
+    }
     ag, _ = try ag.appendExtraSlice(field_bodies.items());
 
     ag = ag.setRawInst(wip_inst, .{
@@ -1173,6 +1239,8 @@ fn emitDeclarationInst(
     id: Gir.Inst.Declaration.Flags.Id,
     name: Gir.NullTerminatedString,
     type_body: []Gir.Inst.Index,
+    align_body: []Gir.Inst.Index,
+    section_body: []Gir.Inst.Index,
     value_body: []Gir.Inst.Index,
 ) Allocator.Error!(unique AstGen, Gir.Inst.Index) {
     const h: [4]u32 = @bitCast(src_hash);
@@ -1191,10 +1259,12 @@ fn emitDeclarationInst(
     if (id.hasLibName()) ag = try ag.appendExtraWord(@backingInt(Gir.NullTerminatedString.empty));
     if (id.hasTypeBody()) ag = try ag.appendExtraWord(@intCast(type_body.len));
     if (id.hasSpecialBodies()) {
-        ag, _ = try ag.appendExtraSlice(&.{ 0, 0, 0 });
+        ag, _ = try ag.appendExtraSlice(&.{ @intCast(align_body.len), @intCast(section_body.len), 0 });
     }
     if (id.hasValueBody()) ag = try ag.appendExtraWord(@intCast(value_body.len));
     for (type_body) |ti| ag = try ag.appendExtraWord(@backingInt(ti));
+    for (align_body) |ai| ag = try ag.appendExtraWord(@backingInt(ai));
+    for (section_body) |si| ag = try ag.appendExtraWord(@backingInt(si));
     for (value_body) |vi| ag = try ag.appendExtraWord(@backingInt(vi));
 
     return ag.appendRawInst(.{
@@ -1259,6 +1329,26 @@ fn lowerGlobalConst(
         ty_slice = move ts;
     }
 
+    var align_slice: ?unique OwnedSlice(Gir.Inst.Index) = null;
+    if (vd.ast.align_node.unwrap()) |anode| {
+        ag, const agz = try ag.pushBlock(sc_idx, node, true);
+        const asc = ag.getBlock(agz).self_scope;
+        ag, const ares = try ag.lowerExpr(tree, agz, asc, coerced_usize_ri, anode);
+        ag, _ = try ag.addBreakToBlock(agz, .break_inline, .main_struct_inst, if (ares == .ok) ares.ok else .one_usize);
+        ag, const as = try ag.popBlockSlice(agz);
+        align_slice = move as;
+    }
+
+    var section_slice: ?unique OwnedSlice(Gir.Inst.Index) = null;
+    if (vd.ast.section_node.unwrap()) |snode| {
+        ag, const sgz = try ag.pushBlock(sc_idx, node, true);
+        const ssc = ag.getBlock(sgz).self_scope;
+        ag, const sres = try ag.lowerExpr(tree, sgz, ssc, coerced_slice_u8_ri, snode);
+        ag, _ = try ag.addBreakToBlock(sgz, .break_inline, .main_struct_inst, if (sres == .ok) sres.ok else .unreachable_value);
+        ag, const ss = try ag.popBlockSlice(sgz);
+        section_slice = move ss;
+    }
+
     var val_slice: ?unique OwnedSlice(Gir.Inst.Index) = null;
     if (!is_extern) {
         if (vd.ast.init_node.unwrap()) |inode| {
@@ -1276,10 +1366,13 @@ fn lowerGlobalConst(
     }
 
     const has_ty = ty_slice != null;
+    const has_special = align_slice != null or section_slice != null;
     const id: Gir.Inst.Declaration.Flags.Id = if (is_extern)
-        (if (is_pub) .pub_extern_const_simple else .extern_const_simple)
+        (if (has_special) (if (is_pub) .pub_extern_const else .extern_const) else (if (is_pub) .pub_extern_const_simple else .extern_const_simple))
     else if (is_export)
         (if (is_pub) .pub_export_const else .export_const)
+    else if (has_special)
+        (if (is_pub) .pub_const else .@"const")
     else if (has_ty)
         (if (is_pub) .pub_const_typed else .const_typed)
     else
@@ -1288,10 +1381,14 @@ fn lowerGlobalConst(
     const loc = tree.tokenLocation(0, tree.firstToken(node));
     const h = source_util.hashSrc(tree.getNodeSource(node));
     const tb: []Gir.Inst.Index = if (ty_slice) |*ts| ts.asSlice() else &.{};
+    const ab: []Gir.Inst.Index = if (align_slice) |*as| as.asSlice() else &.{};
+    const sb: []Gir.Inst.Index = if (section_slice) |*ss| ss.asSlice() else &.{};
     const vb: []Gir.Inst.Index = if (val_slice) |*vs| vs.asSlice() else &.{};
 
-    ag, const decl_inst = try ag.emitDeclarationInst(node, h, @intCast(loc.line), @intCast(loc.column), id, name_s, tb, vb);
+    ag, const decl_inst = try ag.emitDeclarationInst(node, h, @intCast(loc.line), @intCast(loc.column), id, name_s, tb, ab, sb, vb);
     if (move ty_slice) |ts| gpa.free(Gir.Inst.Index, move ts);
+    if (move align_slice) |as| gpa.free(Gir.Inst.Index, move as);
+    if (move section_slice) |ss| gpa.free(Gir.Inst.Index, move ss);
     if (move val_slice) |vs| gpa.free(Gir.Inst.Index, move vs);
     return .{ move ag, decl_inst };
 }
@@ -1363,7 +1460,7 @@ fn lowerFnDecl(
 
     if (is_extern and maybe_body == null) {
         const id: Gir.Inst.Declaration.Flags.Id = if (is_pub) .pub_extern_const_simple else .extern_const_simple;
-        ag, const d_idx = try ag.emitDeclarationInst(decl_node, h, @intCast(loc.line), @intCast(loc.column), id, name_s, fn_slice.asSlice(), &.{});
+        ag, const d_idx = try ag.emitDeclarationInst(decl_node, h, @intCast(loc.line), @intCast(loc.column), id, name_s, fn_slice.asSlice(), &.{}, &.{}, &.{});
         return .{ move ag, d_idx };
     }
     const id: Gir.Inst.Declaration.Flags.Id = if (is_export)
@@ -1372,7 +1469,7 @@ fn lowerFnDecl(
         .pub_const_simple
     else
         .const_simple;
-    ag, const d_idx = try ag.emitDeclarationInst(decl_node, h, @intCast(loc.line), @intCast(loc.column), id, name_s, &.{}, fn_slice.asSlice());
+    ag, const d_idx = try ag.emitDeclarationInst(decl_node, h, @intCast(loc.line), @intCast(loc.column), id, name_s, &.{}, &.{}, &.{}, fn_slice.asSlice());
     return .{ move ag, d_idx };
 }
 
@@ -1394,6 +1491,8 @@ fn lowerFnProto(
     ag, const p_blk_gz = try ag.pushBlock(sc_idx, fn_node, true);
     var cur_sc = ag.getBlock(p_blk_gz).self_scope;
     var is_var_args = false;
+    var any_generic_param = false;
+    var drop_params = ArrayList(Gir.Inst.Ref).init(gpa);
 
     var it = fp.iterate();
     while (true) {
@@ -1404,6 +1503,7 @@ fn lowerFnProto(
                 is_var_args = true;
                 break;
             }
+            any_generic_param = true;
             const ns: Gir.NullTerminatedString = if (param.name_token) |nt| blk: {
                 ag, const so = try ag.identString(tree, nt);
                 break :blk if (so == .ok) so.ok else .empty;
@@ -1413,6 +1513,9 @@ fn lowerFnProto(
                 .tag = if (is_ct) .param_anytype_comptime else .param_anytype,
                 .data = .{ .str_tok = .{ .start = ns, .src_tok = .zero } },
             });
+            if (!is_ct) {
+                drop_params = try drop_params.append(p_ref);
+            }
             if (param.name_token) |nt| {
                 ag, cur_sc = try ag.pushScope(.{ .local_val = .{ .parent = cur_sc, .name = ns, .inst = p_ref, .token = nt } });
             }
@@ -1433,9 +1536,11 @@ fn lowerFnProto(
         ag, const pt_slice = try ag.popBlockSlice(pt_gz);
         defer gpa.free(Gir.Inst.Index, move pt_slice);
 
+        const is_ct = param.comptime_noalias != null and tree.tokenTag(param.comptime_noalias.?) == .keyword_comptime;
+        if (is_ct) any_generic_param = true;
         const ptype_packed: Gir.Inst.Param.Type = .{
             .body_len = @intCast(pt_slice.len),
-            .is_generic = false,
+            .is_generic = any_generic_param,
         };
         ag, const p_pl = try ag.appendExtraSlice(&.{
             @backingInt(ns),
@@ -1443,11 +1548,13 @@ fn lowerFnProto(
         });
         for (pt_slice.asSlice()) |pti| ag = try ag.appendExtraWord(@backingInt(pti));
 
-        const is_ct = param.comptime_noalias != null and tree.tokenTag(param.comptime_noalias.?) == .keyword_comptime;
         ag, const p_ref = try ag.addInst(.{
             .tag = if (is_ct) .param_comptime else .param,
             .data = .{ .pl_tok = .{ .src_tok = .zero, .payload_index = p_pl } },
         });
+        if (!is_ct) {
+            drop_params = try drop_params.append(p_ref);
+        }
         if (param.name_token) |nt| {
             ag, cur_sc = try ag.pushScope(.{ .local_val = .{ .parent = cur_sc, .name = ns, .inst = p_ref, .token = nt } });
         }
@@ -1474,21 +1581,17 @@ fn lowerFnProto(
     const rsc = ag.getBlock(rgz).self_scope;
     ag, const rres = try ag.lowerExpr(tree, rgz, rsc, coerced_type_ri, ret_node);
     const rref = if (rres == .ok) rres.ok else .void_type;
-    ag, const rslice_initial = try ag.popBlockSlice(rgz);
 
     var ret_ref_direct: Gir.Inst.Ref = .none;
     var ret_body_slice: ?unique OwnedSlice(Gir.Inst.Index) = null;
-    if (rslice_initial.len == 0) {
+    if (ag.block_insts.len == ag.getBlock(rgz).inst_start) {
+        ag, const rs_empty = try ag.popBlockSlice(rgz);
+        gpa.free(Gir.Inst.Index, move rs_empty);
         ret_ref_direct = rref;
-        gpa.free(Gir.Inst.Index, move rslice_initial);
     } else {
-        gpa.free(Gir.Inst.Index, move rslice_initial);
-        ag, const rgz2 = try ag.pushBlock(cur_sc, fn_node, true);
-        const rsc2 = ag.getBlock(rgz2).self_scope;
-        ag, const rres2 = try ag.lowerExpr(tree, rgz2, rsc2, coerced_type_ri, ret_node);
-        ag, _ = try ag.addBreakToBlock(rgz2, .break_inline, param_blk_inst, if (rres2 == .ok) rres2.ok else .void_type);
-        ag, const rs2 = try ag.popBlockSlice(rgz2);
-        ret_body_slice = move rs2;
+        ag, _ = try ag.addBreakToBlock(rgz, .break_inline, param_blk_inst, rref);
+        ag, const rs_full = try ag.popBlockSlice(rgz);
+        ret_body_slice = move rs_full;
     }
 
     var body_slice: ?unique OwnedSlice(Gir.Inst.Index) = null;
@@ -1498,10 +1601,19 @@ fn lowerFnProto(
         const prev_rty = ag.fn_ret_ty;
 
         ag, const bgz = try ag.pushBlock(cur_sc, fn_node, false);
-        ag = with(move ag, .{ .within_fn = true, .fn_block = bgz, .fn_ret_ty = rref });
+        var body_ret_ty: Gir.Inst.Ref = if (is_ies) .none else ret_ref_direct;
+        if (!is_ies and ret_body_slice != null) {
+            ag, body_ret_ty = try ag.addInst(.{ .tag = .ret_type, .data = .{ .node = .zero } });
+        }
+        ag = with(move ag, .{ .within_fn = true, .fn_block = bgz, .fn_ret_ty = body_ret_ty });
         const bsc = ag.getBlock(bgz).self_scope;
-        ag, _ = try ag.lowerExpr(tree, bgz, bsc, .{ .rl = .discard }, bnode);
+        var body_sc = bsc;
+        for (drop_params.items()) |pref| {
+            ag, body_sc = try ag.emitDropDefer(bgz, body_sc, fn_node, pref, false);
+        }
+        ag, _ = try ag.lowerExpr(tree, bgz, body_sc, .{ .rl = .discard }, bnode);
         if (!ag.blockEndsNoReturn(bgz)) {
+            ag = try ag.emitDefersUpTo(bsc, body_sc, false);
             ag, _ = try ag.addInst(.{ .tag = .ret_implicit, .data = .{ .node = ag.getBlock(bgz).relNode(bnode) } });
         }
         ag, const bs = try ag.popBlockSlice(bgz);
@@ -1513,20 +1625,32 @@ fn lowerFnProto(
     const proto_h: [4]u32 = @bitCast(source_util.hashSrc(tree.getNodeSource(fp.ast.proto_node)));
     const rel_fn = ag.getBlock(gz).relNode(fn_node);
 
-    const need_fancy = is_unsafe or rrd.hasAnnotation() or is_var_args;
+    const is_noinline = fp.extern_export_inline_token != null and tree.tokenTag(fp.extern_export_inline_token.?) == .keyword_noinline;
+    var cc_body_slice: ?unique OwnedSlice(Gir.Inst.Index) = null;
+    if (fp.ast.callconv_expr.unwrap()) |cc_node| {
+        ag, const cgz = try ag.pushBlock(sc_idx, fn_node, true);
+        const csc = ag.getBlock(cgz).self_scope;
+        ag, const cres = try ag.lowerExpr(tree, cgz, csc, .{ .rl = .none }, cc_node);
+        ag, _ = try ag.addBreakToBlock(cgz, .break_inline, param_blk_inst, if (cres == .ok) cres.ok else .void_value);
+        ag, const cs = try ag.popBlockSlice(cgz);
+        cc_body_slice = move cs;
+    }
+
+    const need_fancy = is_unsafe or rrd.hasAnnotation() or is_var_args or is_noinline or cc_body_slice != null or ret_body_slice != null;
     if (need_fancy) {
         const has_ret_body = ret_body_slice != null;
         const has_ret_ref = !has_ret_body and ret_ref_direct != .void_type;
+        const has_cc_body = cc_body_slice != null;
         const fbits: Gir.Inst.FuncFancy.Bits = .{
             .is_var_args = is_var_args,
             .is_inferred_error = is_ies,
-            .is_noinline = false,
+            .is_noinline = is_noinline,
             .has_cc_ref = false,
-            .has_cc_body = false,
+            .has_cc_body = has_cc_body,
             .has_ret_ty_ref = has_ret_ref,
             .has_ret_ty_body = has_ret_body,
             .has_any_noalias = false,
-            .ret_ty_is_generic = false,
+            .ret_ty_is_generic = any_generic_param,
             .is_unsafe = is_unsafe,
             .has_return_region_deps = rrd.hasAnnotation(),
         };
@@ -1535,6 +1659,10 @@ fn lowerFnProto(
             blen,
             @bitCast(fbits),
         });
+        if (cc_body_slice) |*cbs| {
+            ag = try ag.appendExtraWord(@intCast(cbs.len));
+            for (cbs.asSlice()) |ci_i| ag = try ag.appendExtraWord(@backingInt(ci_i));
+        }
         if (ret_body_slice) |*rbs| {
             ag = try ag.appendExtraWord(@intCast(rbs.len));
             for (rbs.asSlice()) |ri_i| ag = try ag.appendExtraWord(@backingInt(ri_i));
@@ -1548,6 +1676,7 @@ fn lowerFnProto(
             for (bs.asSlice()) |bi| ag = try ag.appendExtraWord(@backingInt(bi));
             ag, _ = try ag.appendExtraSlice(&.{ 0, 0, 0, proto_h[0], proto_h[1], proto_h[2], proto_h[3] });
         }
+        if (move cc_body_slice) |cbs| gpa.free(Gir.Inst.Index, move cbs);
         if (move ret_body_slice) |rbs| gpa.free(Gir.Inst.Index, move rbs);
         if (move body_slice) |bs| gpa.free(Gir.Inst.Index, move bs);
 
@@ -1557,6 +1686,7 @@ fn lowerFnProto(
         });
         return .{ move ag, .{ .ok = fref } };
     }
+    if (move cc_body_slice) |cbs| gpa.free(Gir.Inst.Index, move cbs);
 
     const rty_len: u31 = if (ret_body_slice) |*rbs|
         @intCast(rbs.len)
@@ -1564,7 +1694,7 @@ fn lowerFnProto(
         0
     else
         1;
-    const rty_packed: Gir.Inst.Func.RetTy = .{ .body_len = rty_len, .is_generic = false };
+    const rty_packed: Gir.Inst.Func.RetTy = .{ .body_len = rty_len, .is_generic = any_generic_param };
     ag, const fpl = try ag.appendExtraSlice(&.{
         @bitCast(rty_packed),
         @backingInt(param_blk_inst),
@@ -1629,7 +1759,7 @@ fn lowerTestDecl(
 
     const loc = tree.tokenLocation(0, tree.firstToken(node));
     const h = source_util.hashSrc(tree.getNodeSource(node));
-    ag, const d_idx = try ag.emitDeclarationInst(node, h, @intCast(loc.line), @intCast(loc.column), id, name_s, &.{}, bslice.asSlice());
+    ag, const d_idx = try ag.emitDeclarationInst(node, h, @intCast(loc.line), @intCast(loc.column), id, name_s, &.{}, &.{}, &.{}, bslice.asSlice());
     return .{ move ag, d_idx };
 }
 
@@ -1652,7 +1782,7 @@ fn lowerComptimeDecl(
 
     const loc = tree.tokenLocation(0, tree.firstToken(node));
     const h = source_util.hashSrc(tree.getNodeSource(node));
-    ag, const d_idx = try ag.emitDeclarationInst(node, h, @intCast(loc.line), @intCast(loc.column), .@"comptime", .empty, &.{}, bslice.asSlice());
+    ag, const d_idx = try ag.emitDeclarationInst(node, h, @intCast(loc.line), @intCast(loc.column), .@"comptime", .empty, &.{}, &.{}, &.{}, bslice.asSlice());
     return .{ move ag, d_idx };
 }
 
@@ -1862,8 +1992,12 @@ fn lowerGigOrControlExpr(
                 .tag = .extended,
                 .data = .{ .extended = .{ .opcode = .gig_region_begin, .small = 0, .operand = rpl } },
             });
-            ag, const br_res = try ag.lowerExpr(tree, gz, sc_idx, ri, bnode);
-            ag, _ = try ag.addExtendedUnNode(gz, .gig_region_end, 0, rbegin, node);
+            ag, const r_exit_sc = try ag.emitExtendedUnDefer(gz, sc_idx, node, .gig_region_end, 0, rbegin);
+            ag, const rsc = try ag.pushScope(.{ .local_val = .{ .parent = r_exit_sc, .name = ns, .inst = rbegin, .token = ntok } });
+            ag, const br_res = try ag.lowerExpr(tree, gz, rsc, ri, bnode);
+            if (!ag.blockEndsNoReturn(gz)) {
+                ag = try ag.emitDefersUpTo(sc_idx, rsc, false);
+            }
             return .{ move ag, br_res };
         },
         .scope_block => {
@@ -1876,8 +2010,11 @@ fn lowerGigOrControlExpr(
                     .operand = offU32(ag.getBlock(gz).relNode(node)),
                 } },
             });
-            ag, const br_res = try ag.lowerExpr(tree, gz, sc_idx, ri, bnode);
-            ag, _ = try ag.addExtendedUnNode(gz, .gig_scope_end, 0, sbegin, node);
+            ag, const s_exit_sc = try ag.emitExtendedUnDefer(gz, sc_idx, node, .gig_scope_end, 0, sbegin);
+            ag, const br_res = try ag.lowerExpr(tree, gz, s_exit_sc, ri, bnode);
+            if (!ag.blockEndsNoReturn(gz)) {
+                ag = try ag.emitDefersUpTo(sc_idx, s_exit_sc, false);
+            }
             return .{ move ag, br_res };
         },
         .unsafe_block => return ag.lowerUnsafeBlock(tree, gz, sc_idx, ri, node, tree.nodeData(node).node),
@@ -1893,9 +2030,11 @@ fn lowerGigOrControlExpr(
             return ag.coerceRvalue(gz, ri, ref, node);
         },
         .@"join" => {
-            ag, const ir = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, tree.nodeData(node).node);
+            const jnode = tree.nodeData(node).node;
+            ag, const ir = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, jnode);
             if (ir == .fail) return .{ move ag, .fail };
-            ag, const ref = try ag.addExtendedUnNode(gz, .gig_join, 0, ir.ok, node);
+            ag, const moved = try ag.moveIfBindingIdent(tree, gz, sc_idx, ir.ok, jnode);
+            ag, const ref = try ag.addExtendedUnNode(gz, .gig_join, 0, moved, node);
             return ag.coerceRvalue(gz, ri, ref, node);
         },
         .tail_return => {
@@ -1919,7 +2058,6 @@ fn lowerGigOrControlExpr(
         .@"comptime" => {
             const gpa = ag.gpa;
             const inner = tree.nodeData(node).node;
-            if (ag.getBlock(gz).is_comptime) return ag.lowerExpr(tree, gz, sc_idx, ri, inner);
             ag, const blk_inst = try ag.appendRawInst(.{
                 .tag = .block_comptime,
                 .data = .{ .pl_node = .{ .src_node = .zero, .payload_index = 0 } },
@@ -1947,12 +2085,23 @@ fn lowerGigOrControlExpr(
         .@"return" => {
             if (tree.nodeData(node).opt_node.unwrap()) |rv_node| {
                 const rri: ResultInfo = if (ag.fn_ret_ty != .none) .{ .rl = .{ .coerced_ty = ag.fn_ret_ty }, .ctx = .@"return" } else .{ .rl = .none, .ctx = .@"return" };
-                ag, const vr = try ag.lowerExpr(tree, gz, sc_idx, rri, rv_node);
-                if (vr == .fail) return .{ move ag, .fail };
+                var ret_v: Gir.Inst.Ref = .none;
+                if (isBareIdentNode(tree, rv_node)) {
+                    ag, const vr_raw = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none, .ctx = .@"return" }, rv_node);
+                    if (vr_raw == .fail) return .{ move ag, .fail };
+                    ag, const moved_v = try ag.moveIfBindingIdent(tree, gz, sc_idx, vr_raw.ok, rv_node);
+                    ag, const vr = try ag.coerceRvalue(gz, rri, moved_v, rv_node);
+                    if (vr == .fail) return .{ move ag, .fail };
+                    ret_v = vr.ok;
+                } else {
+                    ag, const vr = try ag.lowerExpr(tree, gz, sc_idx, rri, rv_node);
+                    if (vr == .fail) return .{ move ag, .fail };
+                    ag, ret_v = try ag.moveIfBindingIdent(tree, gz, sc_idx, vr.ok, rv_node);
+                }
                 if (ag.fn_block) |fbgz| {
                     ag = try ag.emitDefersUpTo(ag.getBlock(fbgz).parent_scope, sc_idx, false);
                 }
-                ag, const rref = try ag.addUnNode(gz, .ret_node, vr.ok, node);
+                ag, const rref = try ag.addUnNode(gz, .ret_node, ret_v, node);
                 return .{ move ag, .{ .ok = rref } };
             }
             if (ag.fn_block) |fbgz| {
@@ -2047,6 +2196,85 @@ fn lowerOpOrSuffixExpr(
         .struct_init_one, .struct_init_one_comma, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma, .struct_init, .struct_init_comma => return ag.lowerStructInit(tree, gz, sc_idx, ri, node),
         .array_init_one, .array_init_one_comma, .array_init_dot_two, .array_init_dot_two_comma, .array_init_dot, .array_init_dot_comma, .array_init, .array_init_comma => return ag.lowerArrayInit(tree, gz, sc_idx, ri, node),
         .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => return ag.lowerBuiltin(tree, gz, sc_idx, ri, node),
+        .asm_simple, .@"asm" => return ag.lowerAsm(tree, gz, sc_idx, ri, node),
+
+        .assign => {
+            const ln, const rn = tree.nodeData(node).node_and_node;
+            ag = try ag.lowerAssign(tree, gz, sc_idx, ln, rn);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_add => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .add);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_add_wrap => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .addwrap);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_add_sat => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .add_sat);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_sub => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .sub);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_sub_wrap => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .subwrap);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_sub_sat => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .sub_sat);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_mul => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .mul);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_mul_wrap => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .mulwrap);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_mul_sat => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .mul_sat);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_div => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .div);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_mod => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .mod_rem);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_shl => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .shl);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_shl_sat => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .shl_sat);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_shr => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .shr);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_bit_and => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .bit_and);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_bit_or => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .bit_or);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_bit_xor => {
+            ag = try ag.lowerAssignOp(tree, gz, sc_idx, node, .xor);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
+        .assign_destructure => {
+            ag, _ = try ag.lowerDestructure(tree, gz, sc_idx, node);
+            return .{ move ag, .{ .ok = .void_value } };
+        },
 
         else => return .{ move ag, .{ .ok = .void_value } },
     }
@@ -2188,7 +2416,7 @@ fn lowerStmts(
                 ag, cur_sc = try ag.lowerDefer(tree, gz, cur_sc, stmt, true);
             },
             else => {
-                ag, _ = try ag.lowerExpr(tree, gz, cur_sc, .{ .rl = .none }, stmt);
+                ag, _ = try ag.lowerExpr(tree, gz, cur_sc, .{ .rl = .discard }, stmt);
             },
         }
     }
@@ -2198,17 +2426,18 @@ fn lowerStmts(
     return move ag;
 }
 
-fn emitDropDefer(
+fn emitExtendedUnDefer(
     ag_in: unique AstGen,
     gz: BlockIndex,
     sc_idx: ScopeIndex,
     node: Ast.Node.Index,
+    opcode: Gir.Inst.Extended,
+    small: u16,
     operand: Gir.Inst.Ref,
-    is_ptr_slot: bool,
 ) Allocator.Error!(unique AstGen, ScopeIndex) {
     const gpa = ag_in.gpa;
     var ag, const dgz = try ag_in.pushBlock(sc_idx, ag_in.getBlock(gz).src_baseline, ag_in.getBlock(gz).is_comptime);
-    ag, _ = try ag.addExtendedUnNode(dgz, .gig_drop, @intFromBool(is_ptr_slot), operand, node);
+    ag, _ = try ag.addExtendedUnNode(dgz, opcode, small, operand, node);
     ag, const dslice = try ag.popBlockSlice(dgz);
     defer gpa.free(Gir.Inst.Index, move dslice);
 
@@ -2220,6 +2449,17 @@ fn emitDropDefer(
         .len = @intCast(dslice.len),
         .is_errdefer = false,
     } });
+}
+
+fn emitDropDefer(
+    ag_in: unique AstGen,
+    gz: BlockIndex,
+    sc_idx: ScopeIndex,
+    node: Ast.Node.Index,
+    operand: Gir.Inst.Ref,
+    is_ptr_slot: bool,
+) Allocator.Error!(unique AstGen, ScopeIndex) {
+    return ag_in.emitExtendedUnDefer(gz, sc_idx, node, .gig_drop, @intFromBool(is_ptr_slot), operand);
 }
 
 fn lowerLocalVar(
@@ -2241,7 +2481,8 @@ fn lowerLocalVar(
         return .{ move ag, sc_idx };
     };
 
-    if (is_const) {
+    const is_ct_var = ag.getBlock(gz).is_comptime or vd.comptime_token != null;
+    if (is_const and is_ct_var) {
         var iri: ResultInfo = .{ .rl = .none, .ctx = .const_init };
         if (vd.ast.type_node.unwrap()) |tnode| {
             ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, tnode);
@@ -2258,35 +2499,56 @@ fn lowerLocalVar(
     if (vd.ast.type_node.unwrap()) |tnode| {
         ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, tnode);
         const tref = if (tr == .ok) tr.ok else .u32_type;
-        ag, ptr_ref = try ag.addUnNode(gz, .alloc_mut, tref, node);
-        ag, const vr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, inode);
+        ag, ptr_ref = try ag.addUnNode(gz, if (is_const) .alloc else .alloc_mut, tref, node);
+        ag, const vr = try ag.lowerAndMoveExpr(tree, gz, sc_idx, .{ .rl = .{ .coerced_ty = tref }, .ctx = if (is_const) .const_init else .none }, inode, true);
         if (vr == .ok) ag, _ = try ag.addBin(.store_node, ptr_ref, vr.ok);
+        if (is_const) ag, ptr_ref = try ag.addUnNode(gz, .make_ptr_const, ptr_ref, node);
     } else {
-        ag, ptr_ref = try ag.addInst(.{ .tag = .alloc_inferred_mut, .data = .{ .node = ag.getBlock(gz).relNode(node) } });
-        ag, const vr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, inode);
+        ag, ptr_ref = try ag.addInst(.{ .tag = if (is_const) .alloc_inferred else .alloc_inferred_mut, .data = .{ .node = ag.getBlock(gz).relNode(node) } });
+        ag, const vr = try ag.lowerAndMoveExpr(tree, gz, sc_idx, .{ .rl = .none, .ctx = if (is_const) .const_init else .none }, inode, true);
         if (vr == .ok) ag, _ = try ag.addBin(.store_to_inferred_ptr, ptr_ref, vr.ok);
-        ag, _ = try ag.addUnNode(gz, .resolve_inferred_alloc, ptr_ref, node);
+        ag, ptr_ref = try ag.addUnNode(gz, .resolve_inferred_alloc, ptr_ref, node);
     }
 
-    ag, const vi_pl = try ag.appendExtraSlice(&.{
-        offU32(ag.getBlock(gz).relNode(node)),
-        @backingInt(ptr_ref),
-        @backingInt(Gir.Inst.Ref.void_value),
-    });
-    ag, _ = try ag.addInst(.{
-        .tag = .extended,
-        .data = .{ .extended = .{ .opcode = .gig_var_init, .small = 0, .operand = vi_pl } },
-    });
+    if (!is_const) {
+        ag, const vi_pl = try ag.appendExtraSlice(&.{
+            offU32(ag.getBlock(gz).relNode(node)),
+            @backingInt(ptr_ref),
+            @backingInt(Gir.Inst.Ref.void_value),
+        });
+        ag, _ = try ag.addInst(.{
+            .tag = .extended,
+            .data = .{ .extended = .{ .opcode = .gig_var_init, .small = 0, .operand = vi_pl } },
+        });
+    }
 
     ag, var next_sc = try ag.pushScope(.{ .local_ptr = .{
         .parent = sc_idx,
         .name = name_s,
         .ptr = ptr_ref,
         .token = ntok,
-        .is_const = false,
+        .is_const = is_const,
     } });
     ag, next_sc = try ag.emitDropDefer(gz, next_sc, node, ptr_ref, true);
     return .{ move ag, next_sc };
+}
+
+fn isCallTemporary(tree: &Ast, node: Ast.Node.Index) bool {
+    if (tree.fullCall(node) != null) return true;
+    return switch (tree.nodeTag(node)) {
+        .@"move", .unique_update => true,
+        .grouped_expression, .unsafe_expr => isCallTemporary(tree, tree.nodeData(node).node_and_token[0]),
+        .@"try" => isCallTemporary(tree, tree.nodeData(node).node),
+        else => false,
+    };
+}
+
+fn isDirectIdentNode(tree: &Ast, raw_node: Ast.Node.Index) bool {
+    var cur = raw_node;
+    while (tree.nodeTag(cur) == .grouped_expression) {
+        cur = tree.nodeData(cur).node_and_token[0];
+    }
+    return tree.nodeTag(cur) == .identifier;
 }
 
 fn lowerAssign(
@@ -2299,13 +2561,24 @@ fn lowerAssign(
 ) region(ag_in) Allocator.Error!unique AstGen {
     var ag = move ag_in;
     if (tree.nodeTag(lhs_node) == .identifier and mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(lhs_node)), "_")) {
+        if (!ag.getBlock(gz).is_comptime and isCallTemporary(tree, rhs_node)) {
+            ag, const vr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none, .ctx = .assignment }, rhs_node);
+            if (vr == .ok) {
+                ag, _ = try ag.addExtendedUnNode(gz, .gig_drop, 0, vr.ok, rhs_node);
+            }
+            return move ag;
+        }
         ag, _ = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .discard }, rhs_node);
         return move ag;
     }
     ag, const pr = try ag.lowerLval(tree, gz, sc_idx, lhs_node);
     ag, const vr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none, .ctx = .assignment }, rhs_node);
     if (pr == .ok and vr == .ok) {
-        ag, _ = try ag.addBin(.store_node, pr.ok, vr.ok);
+        ag, const vm = try ag.moveIfBindingIdent(tree, gz, sc_idx, vr.ok, rhs_node);
+        if (!ag.getBlock(gz).is_comptime and isDirectIdentNode(tree, lhs_node)) {
+            ag, _ = try ag.addExtendedUnNode(gz, .gig_drop, 1, pr.ok, lhs_node);
+        }
+        ag, _ = try ag.addBin(.store_node, pr.ok, vm);
     }
     return move ag;
 }
@@ -2353,19 +2626,49 @@ fn lowerDestructure(
             const ntok = vd.ast.mut_token + 1;
             ag, const so = try ag.identString(tree, ntok);
             const ns = if (so == .ok) so.ok else .empty;
-            if (is_const) {
+            const is_ct_d = ag.getBlock(gz).is_comptime or vd.comptime_token != null;
+            if (is_const and is_ct_d) {
                 ag, cur_sc = try ag.pushScope(.{ .local_val = .{ .parent = cur_sc, .name = ns, .inst = ev, .token = ntok } });
             } else {
-                ag, const p = try ag.addInst(.{ .tag = .alloc_inferred_mut, .data = .{ .node = ag.getBlock(gz).relNode(vnode) } });
-                ag, _ = try ag.addBin(.store_to_inferred_ptr, p, ev);
-                ag, _ = try ag.addUnNode(gz, .resolve_inferred_alloc, p, vnode);
-                ag, cur_sc = try ag.pushScope(.{ .local_ptr = .{ .parent = cur_sc, .name = ns, .ptr = p, .token = ntok, .is_const = false } });
+                var p: Gir.Inst.Ref = .none;
+                if (vd.ast.type_node.unwrap()) |tnode| {
+                    ag, const tr = try ag.lowerExpr(tree, gz, cur_sc, coerced_type_ri, tnode);
+                    const tref = if (tr == .ok) tr.ok else .u32_type;
+                    ag, p = try ag.addUnNode(gz, if (is_const) .alloc else .alloc_mut, tref, vnode);
+                    ag, _ = try ag.addBin(.store_node, p, ev);
+                    if (is_const) ag, p = try ag.addUnNode(gz, .make_ptr_const, p, vnode);
+                } else {
+                    ag, p = try ag.addInst(.{ .tag = if (is_const) .alloc_inferred else .alloc_inferred_mut, .data = .{ .node = ag.getBlock(gz).relNode(vnode) } });
+                    ag, _ = try ag.addBin(.store_to_inferred_ptr, p, ev);
+                    ag, p = try ag.addUnNode(gz, .resolve_inferred_alloc, p, vnode);
+                }
+                if (!is_const and !is_ct_d) {
+                    ag, const vi_pl = try ag.appendExtraSlice(&.{
+                        offU32(ag.getBlock(gz).relNode(vnode)),
+                        @backingInt(p),
+                        @backingInt(Gir.Inst.Ref.void_value),
+                    });
+                    ag, _ = try ag.addInst(.{
+                        .tag = .extended,
+                        .data = .{ .extended = .{ .opcode = .gig_var_init, .small = 0, .operand = vi_pl } },
+                    });
+                }
+                ag, cur_sc = try ag.pushScope(.{ .local_ptr = .{ .parent = cur_sc, .name = ns, .ptr = p, .token = ntok, .is_const = is_const } });
+                ag, cur_sc = try ag.emitDropDefer(gz, cur_sc, vnode, p, true);
             }
         } else if (tree.nodeTag(vnode) == .identifier and mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(vnode)), "_")) {
+            if (!ag.getBlock(gz).is_comptime and isCallTemporary(tree, ad.ast.value_expr)) {
+                ag, _ = try ag.addExtendedUnNode(gz, .gig_drop, 0, ev, ad.ast.value_expr);
+            }
             continue;
         } else {
             ag, const lp = try ag.lowerLval(tree, gz, cur_sc, vnode);
-            if (lp == .ok) ag, _ = try ag.addBin(.store_node, lp.ok, ev);
+            if (lp == .ok) {
+                if (!ag.getBlock(gz).is_comptime and isDirectIdentNode(tree, vnode)) {
+                    ag, _ = try ag.addExtendedUnNode(gz, .gig_drop, 1, lp.ok, vnode);
+                }
+                ag, _ = try ag.addBin(.store_node, lp.ok, ev);
+            }
         }
     }
     return .{ move ag, cur_sc };
@@ -2380,6 +2683,7 @@ fn lowerLval(
 ) region(ag_in) Allocator.Error!(unique AstGen, GenRes) {
     var ag = move ag_in;
     switch (tree.nodeTag(node)) {
+        .grouped_expression => return ag.lowerLval(tree, gz, sc_idx, tree.nodeData(node).node_and_token[0]),
         .identifier => {
             const itok = tree.nodeMainToken(node);
             ag, const so = try ag.identString(tree, itok);
@@ -2388,7 +2692,13 @@ fn lowerLval(
             while (cur) |si| {
                 const e = ag.scopes.items()[si];
                 switch (e) {
-                    .local_ptr => |lp| if (lp.name == so.ok) return .{ move ag, .{ .ok = lp.ptr } },
+                    .local_ptr => |lp| if (lp.name == so.ok) {
+                        if (lp.is_const) {
+                            ag = try ag.recordErrorTok(itok, "cannot assign to constant");
+                            return .{ move ag, .fail };
+                        }
+                        return .{ move ag, .{ .ok = lp.ptr } };
+                    },
                     .local_val => |lv| if (lv.name == so.ok) {
                         ag = try ag.recordErrorTok(itok, "cannot assign to constant");
                         return .{ move ag, .fail };
@@ -2403,7 +2713,7 @@ fn lowerLval(
         .deref => return ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, tree.nodeData(node).node),
         .field_access => {
             const ln, const ftok = tree.nodeData(node).node_and_token;
-            ag, const lp = try ag.lowerLval(tree, gz, sc_idx, ln);
+            ag, const lp = try ag.lowerLvalBase(tree, gz, sc_idx, ln);
             if (lp == .fail) return .{ move ag, .fail };
             ag, const so = try ag.identString(tree, ftok);
             const fs = if (so == .ok) so.ok else .empty;
@@ -2416,14 +2726,100 @@ fn lowerLval(
         },
         .array_access => {
             const ln, const in_n = tree.nodeData(node).node_and_node;
-            ag, const lp = try ag.lowerLval(tree, gz, sc_idx, ln);
+            ag, const lp = try ag.lowerLvalBase(tree, gz, sc_idx, ln);
             if (lp == .fail) return .{ move ag, .fail };
             ag, const ir = try ag.lowerExpr(tree, gz, sc_idx, coerced_usize_ri, in_n);
             if (ir == .fail) return .{ move ag, .fail };
             ag, const ref = try ag.addBin(.elem_ptr, lp.ok, ir.ok);
             return .{ move ag, .{ .ok = ref } };
         },
+        .unwrap_optional => {
+            const ln, _ = tree.nodeData(node).node_and_token;
+            ag, const lp = try ag.lowerLvalBase(tree, gz, sc_idx, ln);
+            if (lp == .fail) return .{ move ag, .fail };
+            ag, const ref = try ag.addUnNode(gz, .optional_payload_safe_ptr, lp.ok, node);
+            return .{ move ag, .{ .ok = ref } };
+        },
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {
+            const bname = tree.tokenSlice(tree.nodeMainToken(node));
+            if (mem.eql(u8, bname, "@field")) {
+                const params = tree.builtinCallParams(node).?;
+                if (params.len == 2) {
+                    ag, const lp = try ag.lowerLvalBase(tree, gz, sc_idx, params[0]);
+                    if (lp == .fail) return .{ move ag, .fail };
+                    ag, const nr = try ag.lowerExpr(tree, gz, sc_idx, coerced_slice_u8_ri, params[1]);
+                    if (nr == .fail) return .{ move ag, .fail };
+                    ag, const pl = try ag.appendExtraSlice(&.{ @backingInt(lp.ok), @backingInt(nr.ok) });
+                    ag, const ref = try ag.addInst(.{
+                        .tag = .field_ptr_named,
+                        .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+                    });
+                    return .{ move ag, .{ .ok = ref } };
+                }
+            }
+            return ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .ref }, node);
+        },
         else => return ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .ref }, node),
+    }
+}
+
+fn lowerLvalBase(
+    ag_in: unique AstGen,
+    tree: &Ast,
+    gz: BlockIndex,
+    sc_idx: ScopeIndex,
+    node: Ast.Node.Index,
+) region(ag_in) Allocator.Error!(unique AstGen, GenRes) {
+    var ag = move ag_in;
+    switch (tree.nodeTag(node)) {
+        .grouped_expression => return ag.lowerLvalBase(tree, gz, sc_idx, tree.nodeData(node).node_and_token[0]),
+        .identifier => {
+            const itok = tree.nodeMainToken(node);
+            ag, const so = try ag.identString(tree, itok);
+            if (so == .fail) return .{ move ag, .fail };
+            var cur: ?ScopeIndex = sc_idx;
+            while (cur) |si| {
+                const e = ag.scopes.items()[si];
+                switch (e) {
+                    .local_ptr => |lp| if (lp.name == so.ok) return .{ move ag, .{ .ok = lp.ptr } },
+                    .local_val => |lv| if (lv.name == so.ok) return .{ move ag, .{ .ok = lv.inst } },
+                    else => {},
+                }
+                cur = e.parent();
+            }
+            return ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, node);
+        },
+        .deref => return ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, tree.nodeData(node).node),
+        .field_access => {
+            const ln, const ftok = tree.nodeData(node).node_and_token;
+            ag, const lp = try ag.lowerLvalBase(tree, gz, sc_idx, ln);
+            if (lp == .fail) return .{ move ag, .fail };
+            ag, const so = try ag.identString(tree, ftok);
+            const fs = if (so == .ok) so.ok else .empty;
+            ag, const pl = try ag.appendExtraSlice(&.{ @backingInt(lp.ok), @backingInt(fs) });
+            ag, const ref = try ag.addInst(.{
+                .tag = .field_ptr,
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+            });
+            return .{ move ag, .{ .ok = ref } };
+        },
+        .array_access => {
+            const ln, const in_n = tree.nodeData(node).node_and_node;
+            ag, const lp = try ag.lowerLvalBase(tree, gz, sc_idx, ln);
+            if (lp == .fail) return .{ move ag, .fail };
+            ag, const ir = try ag.lowerExpr(tree, gz, sc_idx, coerced_usize_ri, in_n);
+            if (ir == .fail) return .{ move ag, .fail };
+            ag, const ref = try ag.addBin(.elem_ptr, lp.ok, ir.ok);
+            return .{ move ag, .{ .ok = ref } };
+        },
+        .unwrap_optional => {
+            const ln, _ = tree.nodeData(node).node_and_token;
+            ag, const lp = try ag.lowerLvalBase(tree, gz, sc_idx, ln);
+            if (lp == .fail) return .{ move ag, .fail };
+            ag, const ref = try ag.addUnNode(gz, .optional_payload_safe_ptr, lp.ok, node);
+            return .{ move ag, .{ .ok = ref } };
+        },
+        else => return ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, node),
     }
 }
 
@@ -2450,6 +2846,70 @@ fn lowerDefer(
         .len = @intCast(dslice.len),
         .is_errdefer = is_errdefer,
     } });
+}
+
+fn isBareIdentNode(tree: &Ast, node: Ast.Node.Index) bool {
+    var cur = node;
+    while (tree.nodeTag(cur) == .grouped_expression) {
+        cur = tree.nodeData(cur).node_and_token[0];
+    }
+    return tree.nodeTag(cur) == .identifier;
+}
+
+fn lowerAndMoveExpr(
+    ag_in: unique AstGen,
+    tree: &Ast,
+    gz: BlockIndex,
+    sc_idx: ScopeIndex,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    allow_move: bool,
+) region(ag_in) Allocator.Error!(unique AstGen, GenRes) {
+    if (allow_move and ri.rl != .discard and ri.rl != .ref and isBareIdentNode(tree, node)) {
+        var ag, const r0 = try ag_in.lowerExpr(tree, gz, sc_idx, .{ .rl = .none, .ctx = ri.ctx }, node);
+        if (r0 == .fail) return .{ move ag, .fail };
+        ag, const mv = try ag.moveIfBindingIdent(tree, gz, sc_idx, r0.ok, node);
+        return ag.coerceRvalue(gz, ri, mv, node);
+    }
+    return ag_in.lowerExpr(tree, gz, sc_idx, ri, node);
+}
+
+fn moveIfBindingIdent(
+    ag_in: unique AstGen,
+    tree: &Ast,
+    gz: BlockIndex,
+    sc_idx: ScopeIndex,
+    operand: Gir.Inst.Ref,
+    operand_node: Ast.Node.Index,
+) region(ag_in) Allocator.Error!(unique AstGen, Gir.Inst.Ref) {
+    if (ag_in.getBlock(gz).is_comptime) return .{ move ag_in, operand };
+    var cur_n = operand_node;
+    while (tree.nodeTag(cur_n) == .grouped_expression) {
+        cur_n = tree.nodeData(cur_n).node_and_token[0];
+    }
+    if (tree.nodeTag(cur_n) != .identifier) return .{ move ag_in, operand };
+    const itok = tree.nodeMainToken(cur_n);
+    const name_b = tree.tokenSlice(itok);
+    if (mem.eql(u8, name_b, "_") or mem.eql(u8, name_b, "undefined") or primitive_ref_map.get(name_b) != null) {
+        return .{ move ag_in, operand };
+    }
+    const ag, const so = try ag_in.identString(tree, itok);
+    if (so == .fail) return .{ move ag, operand };
+    var cur: ?ScopeIndex = sc_idx;
+    while (cur) |si| {
+        const e = ag.scopes.items()[si];
+        switch (e) {
+            .local_ptr => |lp| if (lp.name == so.ok) {
+                return ag.addExtendedUnNode(gz, .gig_move, 0, operand, cur_n);
+            },
+            .local_val => |lv| if (lv.name == so.ok) {
+                return ag.addExtendedUnNode(gz, .gig_move, 0, operand, cur_n);
+            },
+            else => {},
+        }
+        cur = e.parent();
+    }
+    return .{ move ag, operand };
 }
 
 fn emitDefersUpTo(
@@ -2514,7 +2974,7 @@ fn lowerBreak(
     const tbf = ag.getBlock(tgz);
     var vref: Gir.Inst.Ref = .void_value;
     if (opt_rhs.unwrap()) |rnode| {
-        ag, const rr = try ag.lowerExpr(tree, gz, sc_idx, tbf.break_ri, rnode);
+        ag, const rr = try ag.lowerAndMoveExpr(tree, gz, sc_idx, tbf.break_ri, rnode, true);
         if (rr == .fail) return .{ move ag, .fail };
         vref = rr.ok;
     }
@@ -2738,13 +3198,13 @@ fn lowerTry(
     ag = try ag.emitToBlock(try_inst);
 
     ag, const egz = try ag.pushBlock(sc_idx, ag.getBlock(gz).src_baseline, ag.getBlock(gz).is_comptime);
-    if (ag.fn_block) |fbgz| {
-        ag = try ag.emitDefersUpTo(ag.getBlock(fbgz).parent_scope, sc_idx, true);
-    }
     ag, const ec = try ag.addInst(.{
         .tag = .err_union_code,
         .data = .{ .un_tok = .{ .src_tok = .zero, .operand = ir.ok } },
     });
+    if (ag.fn_block) |fbgz| {
+        ag = try ag.emitDefersUpTo(ag.getBlock(fbgz).parent_scope, sc_idx, true);
+    }
     ag, _ = try ag.addUnNode(egz, .ret_node, ec, node);
     ag, const eslice = try ag.popBlockSlice(egz);
     defer gpa.free(Gir.Inst.Index, move eslice);
@@ -2755,6 +3215,9 @@ fn lowerTry(
         .tag = .@"try",
         .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
     });
+    if (ri.rl == .discard and !ag.getBlock(gz).is_comptime and isCallTemporary(tree, node)) {
+        ag, _ = try ag.addExtendedUnNode(gz, .gig_drop, 0, try_inst.toRef(), node);
+    }
     return ag.coerceRvalue(gz, ri, try_inst.toRef(), node);
 }
 
@@ -2828,9 +3291,11 @@ fn lowerOrelseCatch(
             ag, esc = try ag.pushScope(.{ .local_val = .{ .parent = esc, .name = if (so == .ok) so.ok else .empty, .inst = ev_res, .token = ctok } });
         }
     }
-    ag, const rr = try ag.lowerExpr(tree, egz, esc, ri.br(), rn);
+    ag, const rr = try ag.lowerAndMoveExpr(tree, egz, esc, ri.br(), rn, ri.rl != .discard);
     if (!ag.blockEndsNoReturn(egz)) {
-        ag, _ = try ag.addBreakToBlock(egz, br_tag, blk_inst, if (rr == .ok) rr.ok else .unreachable_value);
+        const rv: Gir.Inst.Ref = if (rr == .ok) rr.ok else .unreachable_value;
+        ag = try ag.emitDefersUpTo(ag.getBlock(bgz).self_scope, esc, false);
+        ag, _ = try ag.addBreakToBlock(egz, br_tag, blk_inst, rv);
     }
     ag, const eslice = try ag.popBlockSlice(egz);
     defer gpa.free(Gir.Inst.Index, move eslice);
@@ -2873,7 +3338,13 @@ fn lowerIf(
     ag, const bgz = try ag.pushBlock(sc_idx, ag.getBlock(gz).src_baseline, is_ct);
     const bsc = ag.getBlock(bgz).self_scope;
 
-    const cri: ResultInfo = if (fif.payload_token != null or fif.error_token != null) .{ .rl = .none } else coerced_bool_ri;
+    const is_ptr_cap = fif.payload_token != null and tree.tokenTag(fif.payload_token.?) == .asterisk;
+    const cri: ResultInfo = if (is_ptr_cap)
+        .{ .rl = .ref }
+    else if (fif.payload_token != null or fif.error_token != null)
+        .{ .rl = .none }
+    else
+        coerced_bool_ri;
     ag, const cr = try ag.lowerExpr(tree, bgz, bsc, cri, fif.ast.cond_expr);
     const cref_raw = if (cr == .ok) cr.ok else .bool_false;
     var cbool = cref_raw;
@@ -2886,17 +3357,24 @@ fn lowerIf(
     ag, const tgz = try ag.pushBlock(bsc, ag.getBlock(gz).src_baseline, is_ct);
     var tsc = ag.getBlock(tgz).self_scope;
     if (fif.payload_token) |pt_raw| {
-        const ptok = pt_raw + @intFromBool(tree.tokenTag(pt_raw) == .asterisk);
+        const ptok = pt_raw + @intFromBool(is_ptr_cap);
         if (!mem.eql(u8, tree.tokenSlice(ptok), "_")) {
             ag, const so = try ag.identString(tree, ptok);
-            ag, const pv = try ag.addUnNode(tgz, if (fif.error_token != null) .err_union_payload_unsafe else .optional_payload_unsafe, cref_raw, fif.ast.cond_expr);
+            const ptag: Gir.Inst.Tag = if (fif.error_token != null)
+                if (is_ptr_cap) .err_union_payload_unsafe_ptr else .err_union_payload_unsafe
+            else if (is_ptr_cap)
+                .optional_payload_safe_ptr
+            else
+                .optional_payload_unsafe;
+            ag, const pv = try ag.addUnNode(tgz, ptag, cref_raw, fif.ast.cond_expr);
             ag, tsc = try ag.pushScope(.{ .local_val = .{ .parent = tsc, .name = if (so == .ok) so.ok else .empty, .inst = pv, .token = ptok } });
         }
     }
-    const arm_ri: ResultInfo = if (fif.ast.else_expr == .none) .{ .rl = .none } else ri.br();
-    ag, const tr = try ag.lowerExpr(tree, tgz, tsc, arm_ri, fif.ast.then_expr);
+    const arm_ri: ResultInfo = if (fif.ast.else_expr == .none or ri.rl == .discard) .{ .rl = .discard } else ri.br();
+    ag, const tr = try ag.lowerAndMoveExpr(tree, tgz, tsc, arm_ri, fif.ast.then_expr, arm_ri.rl != .discard);
     if (!ag.blockEndsNoReturn(tgz)) {
         const tv: Gir.Inst.Ref = if (fif.ast.else_expr == .none) .void_value else if (tr == .ok) tr.ok else .unreachable_value;
+        ag = try ag.emitDefersUpTo(bsc, tsc, false);
         ag, _ = try ag.addBreakToBlock(tgz, br_tag, blk_inst, tv);
     }
     ag, const tslice = try ag.popBlockSlice(tgz);
@@ -2912,9 +3390,11 @@ fn lowerIf(
                 ag, esc = try ag.pushScope(.{ .local_val = .{ .parent = esc, .name = if (so == .ok) so.ok else .empty, .inst = ev, .token = etok } });
             }
         }
-        ag, const er = try ag.lowerExpr(tree, egz, esc, arm_ri, enode);
+        ag, const er = try ag.lowerAndMoveExpr(tree, egz, esc, arm_ri, enode, arm_ri.rl != .discard);
         if (!ag.blockEndsNoReturn(egz)) {
-            ag, _ = try ag.addBreakToBlock(egz, br_tag, blk_inst, if (er == .ok) er.ok else .unreachable_value);
+            const ev_out: Gir.Inst.Ref = if (er == .ok) er.ok else .unreachable_value;
+            ag = try ag.emitDefersUpTo(bsc, esc, false);
+            ag, _ = try ag.addBreakToBlock(egz, br_tag, blk_inst, ev_out);
         }
     } else {
         ag, _ = try ag.addBreakToBlock(egz, br_tag, blk_inst, .void_value);
@@ -2966,13 +3446,48 @@ fn lowerWhile(
     ag = try ag.emitToBlock(loop_inst);
 
     ag, const loop_gz = try ag.pushBlock(ag.getBlock(exit_gz).self_scope, ag.getBlock(gz).src_baseline, is_inl);
+    const lsc = ag.getBlock(loop_gz).self_scope;
+
+    const is_ptr_cap = fw.payload_token != null and tree.tokenTag(fw.payload_token.?) == .asterisk;
+    const cri: ResultInfo = if (is_ptr_cap)
+        .{ .rl = .ref }
+    else if (fw.payload_token != null or fw.error_token != null)
+        .{ .rl = .none }
+    else
+        coerced_bool_ri;
+    ag, const cr = try ag.lowerExpr(tree, loop_gz, lsc, cri, fw.ast.cond_expr);
+    const cref = if (cr == .ok) cr.ok else .bool_false;
+    var cbool = cref;
+    if (fw.error_token != null) {
+        ag, cbool = try ag.addUnNode(loop_gz, .is_non_err, cref, fw.ast.cond_expr);
+    } else if (fw.payload_token != null) {
+        ag, cbool = try ag.addUnNode(loop_gz, .is_non_null, cref, fw.ast.cond_expr);
+    }
+
+    ag, const tgz = try ag.pushBlock(lsc, ag.getBlock(gz).src_baseline, is_inl);
+    var tsc = ag.getBlock(tgz).self_scope;
+    if (fw.payload_token) |pt_raw| {
+        const ptok = pt_raw + @intFromBool(is_ptr_cap);
+        if (!mem.eql(u8, tree.tokenSlice(ptok), "_")) {
+            ag, const so = try ag.identString(tree, ptok);
+            const ptag: Gir.Inst.Tag = if (fw.error_token != null)
+                if (is_ptr_cap) .err_union_payload_unsafe_ptr else .err_union_payload_unsafe
+            else if (is_ptr_cap)
+                .optional_payload_safe_ptr
+            else
+                .optional_payload_unsafe;
+            ag, const pv = try ag.addUnNode(tgz, ptag, cref, fw.ast.cond_expr);
+            ag, tsc = try ag.pushScope(.{ .local_val = .{ .parent = tsc, .name = if (so == .ok) so.ok else .empty, .inst = pv, .token = ptok } });
+        }
+    }
+
     ag, const cont_blk = try ag.appendRawInst(.{
         .tag = btag,
         .data = .{ .pl_node = .{ .src_node = .zero, .payload_index = 0 } },
     });
     ag = try ag.emitToBlock(cont_blk);
 
-    ag, const cont_gz = try ag.pushBlock(ag.getBlock(loop_gz).self_scope, ag.getBlock(gz).src_baseline, is_inl);
+    ag, const cont_gz = try ag.pushBlock(tsc, ag.getBlock(gz).src_baseline, is_inl);
     var cbf = ag.getBlock(cont_gz);
     cbf.allow_unlabeled_cf = true;
     cbf.label_tok = fw.label_token;
@@ -2981,36 +3496,44 @@ fn lowerWhile(
     cbf.break_ri = ri.br();
     ag = ag.setBlock(cont_gz, cbf);
 
-    const cri: ResultInfo = if (fw.payload_token != null or fw.error_token != null) .{ .rl = .none } else coerced_bool_ri;
-    ag, const cr = try ag.lowerExpr(tree, cont_gz, cbf.self_scope, cri, fw.ast.cond_expr);
-    const cref = if (cr == .ok) cr.ok else .bool_false;
-    var cbool = cref;
-    if (fw.error_token != null) {
-        ag, cbool = try ag.addUnNode(cont_gz, .is_non_err, cref, fw.ast.cond_expr);
-    } else if (fw.payload_token != null) {
-        ag, cbool = try ag.addUnNode(cont_gz, .is_non_null, cref, fw.ast.cond_expr);
+    ag, _ = try ag.lowerExpr(tree, cont_gz, cbf.self_scope, .{ .rl = .discard }, fw.ast.then_expr);
+    if (!ag.blockEndsNoReturn(cont_gz)) {
+        ag, _ = try ag.addBreakToBlock(cont_gz, br_tag, cont_blk, .void_value);
     }
+    ag, const cslice = try ag.popBlockSlice(cont_gz);
+    defer gpa.free(Gir.Inst.Index, move cslice);
 
-    ag, const tgz = try ag.pushBlock(cbf.self_scope, ag.getBlock(gz).src_baseline, is_inl);
-    var tsc = ag.getBlock(tgz).self_scope;
-    if (fw.payload_token) |pt_raw| {
-        const ptok = pt_raw + @intFromBool(tree.tokenTag(pt_raw) == .asterisk);
-        if (!mem.eql(u8, tree.tokenSlice(ptok), "_")) {
-            ag, const so = try ag.identString(tree, ptok);
-            ag, const pv = try ag.addUnNode(tgz, if (fw.error_token != null) .err_union_payload_unsafe else .optional_payload_unsafe, cref, fw.ast.cond_expr);
-            ag, tsc = try ag.pushScope(.{ .local_val = .{ .parent = tsc, .name = if (so == .ok) so.ok else .empty, .inst = pv, .token = ptok } });
-        }
+    ag, const cpl = try ag.appendExtraSlice(&.{@intCast(cslice.len)});
+    for (cslice.asSlice()) |ci| ag = try ag.appendExtraWord(@backingInt(ci));
+    ag = ag.setRawInst(cont_blk, .{
+        .tag = btag,
+        .data = .{ .pl_node = .{ .src_node = ag.getBlock(tgz).relNode(node), .payload_index = cpl } },
+    });
+
+    if (fw.ast.cont_expr.unwrap()) |cnode| {
+        const cont_stmts = [1]Ast.Node.Index{cnode};
+        ag = try ag.lowerStmts(tree, tgz, tsc, &cont_stmts);
     }
-    ag, _ = try ag.lowerExpr(tree, tgz, tsc, .{ .rl = .discard }, fw.ast.then_expr);
     if (!ag.blockEndsNoReturn(tgz)) {
-        ag, _ = try ag.addBreakToBlock(tgz, br_tag, cont_blk, .void_value);
+        ag, _ = try ag.addInst(.{
+            .tag = rep_tag,
+            .data = .{ .inst_node = .{ .src_node = ag.getBlock(tgz).relNode(node), .inst = loop_inst } },
+        });
     }
     ag, const tslice = try ag.popBlockSlice(tgz);
     defer gpa.free(Gir.Inst.Index, move tslice);
 
-    ag, const egz = try ag.pushBlock(cbf.self_scope, ag.getBlock(gz).src_baseline, is_inl);
+    ag, const egz = try ag.pushBlock(lsc, ag.getBlock(gz).src_baseline, is_inl);
+    var esc = ag.getBlock(egz).self_scope;
+    if (fw.error_token) |etok| {
+        if (!mem.eql(u8, tree.tokenSlice(etok), "_")) {
+            ag, const so = try ag.identString(tree, etok);
+            ag, const ev = try ag.addInst(.{ .tag = .err_union_code, .data = .{ .un_tok = .{ .src_tok = .zero, .operand = cref } } });
+            ag, esc = try ag.pushScope(.{ .local_val = .{ .parent = esc, .name = if (so == .ok) so.ok else .empty, .inst = ev, .token = etok } });
+        }
+    }
     if (fw.ast.else_expr.unwrap()) |enode| {
-        ag, const er = try ag.lowerExpr(tree, egz, ag.getBlock(egz).self_scope, ri.br(), enode);
+        ag, const er = try ag.lowerExpr(tree, egz, esc, ri.br(), enode);
         if (!ag.blockEndsNoReturn(egz)) {
             ag, _ = try ag.addBreakToBlock(egz, br_tag, exit_blk, if (er == .ok) er.ok else .void_value);
         }
@@ -3020,28 +3543,8 @@ fn lowerWhile(
     ag, const eslice = try ag.popBlockSlice(egz);
     defer gpa.free(Gir.Inst.Index, move eslice);
 
-    ag, const cb_inst = try ag.emitCondBrInst(cont_gz, cb_tag, node, cbool, tslice.asSlice(), eslice.asSlice());
+    ag, const cb_inst = try ag.emitCondBrInst(loop_gz, cb_tag, node, cbool, tslice.asSlice(), eslice.asSlice());
     ag = try ag.emitToBlock(cb_inst);
-    ag, const cslice = try ag.popBlockSlice(cont_gz);
-    defer gpa.free(Gir.Inst.Index, move cslice);
-
-    ag, const cpl = try ag.appendExtraSlice(&.{@intCast(cslice.len)});
-    for (cslice.asSlice()) |ci| ag = try ag.appendExtraWord(@backingInt(ci));
-    ag = ag.setRawInst(cont_blk, .{
-        .tag = btag,
-        .data = .{ .pl_node = .{ .src_node = ag.getBlock(loop_gz).relNode(node), .payload_index = cpl } },
-    });
-
-    if (fw.ast.cont_expr.unwrap()) |cnode| {
-        const cont_stmts = [1]Ast.Node.Index{cnode};
-        ag = try ag.lowerStmts(tree, loop_gz, ag.getBlock(loop_gz).self_scope, &cont_stmts);
-    }
-    if (!ag.blockEndsNoReturn(loop_gz)) {
-        ag, _ = try ag.addInst(.{
-            .tag = rep_tag,
-            .data = .{ .inst_node = .{ .src_node = ag.getBlock(loop_gz).relNode(node), .inst = loop_inst } },
-        });
-    }
     ag, const lslice = try ag.popBlockSlice(loop_gz);
     defer gpa.free(Gir.Inst.Index, move lslice);
     ag, const lpl = try ag.appendExtraSlice(&.{@intCast(lslice.len)});
@@ -3072,6 +3575,9 @@ fn lowerFor(
 ) region(ag_in) Allocator.Error!(unique AstGen, GenRes) {
     const gpa = ag_in.gpa;
     const ff = tree.fullFor(node).?;
+    if (ri.rl != .discard and ff.inline_token == null and ff.ast.else_expr == .none) {
+        return ag_in.lowerForArray(tree, gz, sc_idx, ri, node, ff);
+    }
     const is_inl = ff.inline_token != null or ag_in.getBlock(gz).is_comptime;
     const btag: Gir.Inst.Tag = if (is_inl) .block_inline else .block;
     const br_tag: Gir.Inst.Tag = if (is_inl) .break_inline else .@"break";
@@ -3142,6 +3648,7 @@ fn lowerFor(
     ag, const tgz = try ag.pushBlock(cbf.self_scope, ag.getBlock(gz).src_baseline, is_inl);
     var cap_sc = ag.getBlock(tgz).self_scope;
     var ptok = ff.payload_token;
+    if (tree.tokenTag(ptok) == .pipe) ptok += 1;
     for (descs.items()) |d| {
         const is_ref = tree.tokenTag(ptok) == .asterisk;
         if (is_ref) ptok += 1;
@@ -3217,6 +3724,127 @@ fn lowerFor(
     return ag.coerceRvalue(gz, ri, exit_blk.toRef(), node);
 }
 
+fn lowerForArray(
+    ag_in: unique AstGen,
+    tree: &Ast,
+    gz: BlockIndex,
+    sc_idx: ScopeIndex,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    ff: Ast.full.For,
+) region(ag_in) Allocator.Error!(unique AstGen, GenRes) {
+    const gpa = ag_in.gpa;
+    var ag = move ag_in;
+    const result_ty: Gir.Inst.Ref = ri.typeRef() orelse .none;
+
+    var inp_words = ArrayList(u32).init(gpa);
+    var cap_names = ArrayList(Gir.NullTerminatedString).init(gpa);
+    var cap_toks = ArrayList(Ast.TokenIndex).init(gpa);
+    var cap_phs = ArrayList(Gir.Inst.Index).init(gpa);
+
+    var ptok = ff.payload_token;
+    if (tree.tokenTag(ptok) == .pipe) ptok += 1;
+    for (ff.ast.inputs) |in_n| {
+        const is_ref = tree.tokenTag(ptok) == .asterisk;
+        const ctok = ptok + @intFromBool(is_ref);
+        ptok = ctok + 1;
+        if (tree.tokenTag(ptok) == .comma) ptok += 1;
+        const is_discard = mem.eql(u8, tree.tokenSlice(ctok), "_");
+        ag, const so = try ag.identString(tree, ctok);
+        const cap_ns = if (so == .ok) so.ok else .empty;
+        ag, const ph = try ag.appendRawInst(.{
+            .tag = .extended,
+            .data = .{ .extended = .{ .opcode = .gig_loop_val, .small = 0, .operand = 0 } },
+        });
+        if (!is_discard) {
+            cap_names = try cap_names.append(cap_ns);
+            cap_toks = try cap_toks.append(ctok);
+            cap_phs = try cap_phs.append(ph);
+        }
+
+        var flags: u32 = 0;
+        if (is_discard) flags |= Gir.Inst.GigForInput.flag_discard;
+        if (is_ref) flags |= Gir.Inst.GigForInput.flag_ref_capture;
+
+        if (tree.nodeTag(in_n) == .for_range) {
+            flags |= Gir.Inst.GigForInput.flag_range;
+            const sn, const oe = tree.nodeData(in_n).node_and_opt_node;
+            ag, const sr = try ag.lowerExpr(tree, gz, sc_idx, coerced_usize_ri, sn);
+            var eref: Gir.Inst.Ref = .none;
+            if (oe.unwrap()) |en| {
+                ag, const er = try ag.lowerExpr(tree, gz, sc_idx, coerced_usize_ri, en);
+                if (er == .ok) eref = er.ok;
+            }
+            inp_words = try inp_words.appendSlice(&.{
+                flags,
+                @backingInt(if (sr == .ok) sr.ok else .zero_usize),
+                @backingInt(eref),
+                @backingInt(ph),
+                offU32(ag.getBlock(gz).relNode(in_n)),
+            });
+        } else {
+            ag, const ir = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, in_n);
+            inp_words = try inp_words.appendSlice(&.{
+                flags,
+                @backingInt(if (ir == .ok) ir.ok else .unreachable_value),
+                @backingInt(Gir.Inst.Ref.none),
+                @backingInt(ph),
+                offU32(ag.getBlock(gz).relNode(in_n)),
+            });
+        }
+    }
+
+    var body_sc = sc_idx;
+    for (cap_names.items(), 0..) |ns, ci| {
+        ag, body_sc = try ag.pushScope(.{ .local_val = .{
+            .parent = body_sc,
+            .name = ns,
+            .inst = cap_phs.items()[ci].toRef(),
+            .token = cap_toks.items()[ci],
+        } });
+    }
+
+    ag, const fa_inst = try ag.appendRawInst(.{
+        .tag = .extended,
+        .data = .{ .extended = .{ .opcode = .value_placeholder, .small = 0, .operand = 0 } },
+    });
+    ag = try ag.emitToBlock(fa_inst);
+    ag, const body_break_target = try ag.appendRawInst(.{
+        .tag = .extended,
+        .data = .{ .extended = .{ .opcode = .gig_loop_val, .small = 0, .operand = 0 } },
+    });
+
+    ag, const bgz = try ag.pushBlock(body_sc, ag.getBlock(gz).src_baseline, ag.getBlock(gz).is_comptime);
+    {
+        var bf = ag.getBlock(bgz);
+        bf.label_tok = ff.label_token;
+        bf.break_target = fa_inst;
+        bf.break_ri = ri.br();
+        ag = ag.setBlock(bgz, bf);
+    }
+    ag, const br_res = try ag.lowerExpr(tree, bgz, ag.getBlock(bgz).self_scope, .{ .rl = .none }, ff.ast.then_expr);
+    if (br_res == .ok and !ag.blockEndsNoReturn(bgz)) {
+        ag, _ = try ag.addBreakToBlock(bgz, .@"break", body_break_target, br_res.ok);
+    }
+    ag, const bslice = try ag.popBlockSlice(bgz);
+    defer gpa.free(Gir.Inst.Index, move bslice);
+
+    ag, const pl = try ag.appendExtraSlice(&.{
+        offU32(ag.getBlock(gz).relNode(node)),
+        @backingInt(result_ty),
+        @backingInt(body_break_target),
+        @intCast(ff.ast.inputs.len),
+        @intCast(bslice.len),
+    });
+    ag, _ = try ag.appendExtraSlice(inp_words.items());
+    for (bslice.asSlice()) |bi| ag = try ag.appendExtraWord(@backingInt(bi));
+    ag = ag.setRawInst(fa_inst, .{
+        .tag = .extended,
+        .data = .{ .extended = .{ .opcode = .gig_for_array, .small = 0, .operand = pl } },
+    });
+    return ag.coerceRvalue(gz, ri, fa_inst.toRef(), node);
+}
+
 fn lowerForFold(
     ag_in: unique AstGen,
     tree: &Ast,
@@ -3228,15 +3856,15 @@ fn lowerForFold(
     const gpa = ag_in.gpa;
     const ff = tree.fullForFold(node).?;
     var ag = move ag_in;
-    var fold_sc = sc_idx;
 
     var st_words = ArrayList(u32).init(gpa);
-    var ptok = ff.payload_token;
-    for (ff.ast.states) |st_n| {
-        const ctok = ptok + @intFromBool(tree.tokenTag(ptok) == .asterisk);
-        ptok = ctok + 1;
-        if (tree.tokenTag(ptok) == .comma) ptok += 1;
+    var st_names = ArrayList(Gir.NullTerminatedString).init(gpa);
+    var st_toks = ArrayList(Ast.TokenIndex).init(gpa);
+    var st_phs = ArrayList(Gir.Inst.Index).init(gpa);
 
+    // Evaluate initial state expressions BEFORE state names enter scope (S9).
+    for (ff.ast.states) |st_n| {
+        const ctok = tree.nodeMainToken(st_n);
         ag, const so = try ag.identString(tree, ctok);
         const ns = if (so == .ok) so.ok else .empty;
         const opt_tn, const init_n = tree.nodeData(st_n).opt_node_and_node;
@@ -3245,12 +3873,18 @@ fn lowerForFold(
             ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, tn);
             if (tr == .ok) exp_ty = tr.ok;
         }
-        ag, const ir = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, init_n);
+        const init_ri: ResultInfo = if (exp_ty != .none)
+            .{ .rl = .{ .coerced_ty = exp_ty } }
+        else
+            .{ .rl = .none };
+        ag, const ir = try ag.lowerExpr(tree, gz, sc_idx, init_ri, init_n);
         ag, const ph = try ag.appendRawInst(.{
             .tag = .extended,
             .data = .{ .extended = .{ .opcode = .gig_loop_val, .small = 0, .operand = 0 } },
         });
-        ag, fold_sc = try ag.pushScope(.{ .local_val = .{ .parent = fold_sc, .name = ns, .inst = ph.toRef(), .token = ctok } });
+        st_names = try st_names.append(ns);
+        st_toks = try st_toks.append(ctok);
+        st_phs = try st_phs.append(ph);
         st_words = try st_words.appendSlice(&.{
             @backingInt(ns),
             @backingInt(exp_ty),
@@ -3261,18 +3895,36 @@ fn lowerForFold(
     }
 
     var inp_words = ArrayList(u32).init(gpa);
+    var cap_names = ArrayList(Gir.NullTerminatedString).init(gpa);
+    var cap_toks = ArrayList(Ast.TokenIndex).init(gpa);
+    var cap_phs = ArrayList(Gir.Inst.Index).init(gpa);
+
+    var ptok = ff.payload_token;
+    if (tree.tokenTag(ptok) == .pipe) ptok += 1;
     for (ff.ast.inputs) |in_n| {
-        const ctok = ptok + @intFromBool(tree.tokenTag(ptok) == .asterisk);
+        const is_ref = tree.tokenTag(ptok) == .asterisk;
+        const ctok = ptok + @intFromBool(is_ref);
         ptok = ctok + 1;
         if (tree.tokenTag(ptok) == .comma) ptok += 1;
+        const is_discard = mem.eql(u8, tree.tokenSlice(ctok), "_");
         ag, const so = try ag.identString(tree, ctok);
+        const cap_ns = if (so == .ok) so.ok else .empty;
         ag, const ph = try ag.appendRawInst(.{
             .tag = .extended,
             .data = .{ .extended = .{ .opcode = .gig_loop_val, .small = 0, .operand = 0 } },
         });
-        ag, fold_sc = try ag.pushScope(.{ .local_val = .{ .parent = fold_sc, .name = if (so == .ok) so.ok else .empty, .inst = ph.toRef(), .token = ctok } });
+        if (!is_discard) {
+            cap_names = try cap_names.append(cap_ns);
+            cap_toks = try cap_toks.append(ctok);
+            cap_phs = try cap_phs.append(ph);
+        }
+
+        var flags: u32 = 0;
+        if (is_discard) flags |= Gir.Inst.GigForInput.flag_discard;
+        if (is_ref) flags |= Gir.Inst.GigForInput.flag_ref_capture;
 
         if (tree.nodeTag(in_n) == .for_range) {
+            flags |= Gir.Inst.GigForInput.flag_range;
             const sn, const oe = tree.nodeData(in_n).node_and_opt_node;
             ag, const sr = try ag.lowerExpr(tree, gz, sc_idx, coerced_usize_ri, sn);
             var eref: Gir.Inst.Ref = .none;
@@ -3281,7 +3933,7 @@ fn lowerForFold(
                 if (er == .ok) eref = er.ok;
             }
             inp_words = try inp_words.appendSlice(&.{
-                Gir.Inst.GigForInput.flag_range,
+                flags,
                 @backingInt(if (sr == .ok) sr.ok else .zero_usize),
                 @backingInt(eref),
                 @backingInt(ph),
@@ -3290,7 +3942,7 @@ fn lowerForFold(
         } else {
             ag, const ir = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, in_n);
             inp_words = try inp_words.appendSlice(&.{
-                0,
+                flags,
                 @backingInt(if (ir == .ok) ir.ok else .unreachable_value),
                 @backingInt(Gir.Inst.Ref.none),
                 @backingInt(ph),
@@ -3299,35 +3951,91 @@ fn lowerForFold(
         }
     }
 
+    var fold_sc = sc_idx;
+    for (st_names.items(), 0..) |ns, si| {
+        ag, fold_sc = try ag.pushScope(.{ .local_val = .{
+            .parent = fold_sc,
+            .name = ns,
+            .inst = st_phs.items()[si].toRef(),
+            .token = st_toks.items()[si],
+        } });
+    }
+    for (cap_names.items(), 0..) |ns, ci| {
+        ag, fold_sc = try ag.pushScope(.{ .local_val = .{
+            .parent = fold_sc,
+            .name = ns,
+            .inst = cap_phs.items()[ci].toRef(),
+            .token = cap_toks.items()[ci],
+        } });
+    }
+
     ag, const fold_inst = try ag.appendRawInst(.{
         .tag = .extended,
         .data = .{ .extended = .{ .opcode = .value_placeholder, .small = 0, .operand = 0 } },
     });
     ag = try ag.emitToBlock(fold_inst);
+    ag, const body_break_target = try ag.appendRawInst(.{
+        .tag = .extended,
+        .data = .{ .extended = .{ .opcode = .gig_loop_val, .small = 0, .operand = 0 } },
+    });
+    ag, const else_break_target = try ag.appendRawInst(.{
+        .tag = .extended,
+        .data = .{ .extended = .{ .opcode = .gig_loop_val, .small = 0, .operand = 0 } },
+    });
 
     ag, const bgz = try ag.pushBlock(fold_sc, ag.getBlock(gz).src_baseline, ag.getBlock(gz).is_comptime);
+    {
+        var bf = ag.getBlock(bgz);
+        bf.allow_unlabeled_cf = true;
+        bf.label_tok = ff.label_token;
+        bf.break_target = fold_inst;
+        bf.break_ri = ri.br();
+        ag = ag.setBlock(bgz, bf);
+    }
     ag, const br_res = try ag.lowerExpr(tree, bgz, ag.getBlock(bgz).self_scope, .{ .rl = .none }, ff.ast.then_expr);
     if (br_res == .ok and !ag.blockEndsNoReturn(bgz)) {
-        ag, _ = try ag.addBreakToBlock(bgz, .@"break", fold_inst, br_res.ok);
+        ag, _ = try ag.addBreakToBlock(bgz, .@"break", body_break_target, br_res.ok);
     }
     ag, const bslice = try ag.popBlockSlice(bgz);
     defer gpa.free(Gir.Inst.Index, move bslice);
 
+    var else_words = ArrayList(u32).init(gpa);
+    var has_else_u32: u32 = 0;
+    if (ff.ast.else_expr.unwrap()) |enode| {
+        has_else_u32 = 1;
+        ag, const egz = try ag.pushBlock(sc_idx, ag.getBlock(gz).src_baseline, ag.getBlock(gz).is_comptime);
+        {
+            var ebf = ag.getBlock(egz);
+            ebf.label_tok = ff.label_token;
+            ebf.break_target = fold_inst;
+            ebf.break_ri = ri.br();
+            ag = ag.setBlock(egz, ebf);
+        }
+        ag, const er = try ag.lowerExpr(tree, egz, ag.getBlock(egz).self_scope, ri.br(), enode);
+        if (er == .ok and !ag.blockEndsNoReturn(egz)) {
+            ag, _ = try ag.addBreakToBlock(egz, .@"break", else_break_target, er.ok);
+        }
+        ag, const eslice = try ag.popBlockSlice(egz);
+        defer gpa.free(Gir.Inst.Index, move eslice);
+        for (eslice.asSlice()) |ei| else_words = try else_words.append(@backingInt(ei));
+    }
+
     ag, const pl = try ag.appendExtraSlice(&.{
         offU32(ag.getBlock(gz).relNode(node)),
-        @backingInt(fold_inst),
-        @backingInt(fold_inst),
+        @backingInt(body_break_target),
+        @backingInt(else_break_target),
         @intCast(ff.ast.states.len),
         @intCast(ff.ast.inputs.len),
         @intCast(bslice.len),
-        0,
-        0,
+        @intCast(else_words.len),
+        has_else_u32,
         0,
         0,
     });
     ag, _ = try ag.appendExtraSlice(st_words.items());
     ag, _ = try ag.appendExtraSlice(inp_words.items());
     for (bslice.asSlice()) |bi| ag = try ag.appendExtraWord(@backingInt(bi));
+    ag, _ = try ag.appendExtraSlice(else_words.items());
 
     ag = ag.setRawInst(fold_inst, .{
         .tag = .extended,
@@ -3347,128 +4055,173 @@ fn lowerSwitch(
     const gpa = ag_in.gpa;
     const fsw = tree.fullSwitch(node).?;
     const is_ct = ag_in.getBlock(gz).is_comptime;
-    const btag: Gir.Inst.Tag = if (is_ct) .block_inline else .block;
     const br_tag: Gir.Inst.Tag = if (is_ct) .break_inline else .@"break";
-    const cb_tag: Gir.Inst.Tag = if (is_ct) .condbr_inline else .condbr;
 
-    var ag, const sw_blk = try ag_in.appendRawInst(.{
-        .tag = btag,
-        .data = .{ .pl_node = .{ .src_node = .zero, .payload_index = 0 } },
-    });
-    ag = try ag.emitToBlock(sw_blk);
-
-    ag, const sw_gz = try ag.pushBlock(sc_idx, ag.getBlock(gz).src_baseline, is_ct);
-    var sbf = ag.getBlock(sw_gz);
-    sbf.label_tok = fsw.label_token;
-    sbf.break_target = sw_blk;
-    if (fsw.label_token != null) sbf.continue_target = sw_blk;
-    sbf.break_ri = ri.br();
-    ag = ag.setBlock(sw_gz, sbf);
-
-    ag, const cr = try ag.lowerExpr(tree, sw_gz, sbf.self_scope, .{ .rl = .none }, fsw.ast.condition);
+    var any_ref_cap = false;
+    for (fsw.ast.cases) |cnode_chk| {
+        const sc_chk = tree.fullSwitchCase(cnode_chk).?;
+        if (sc_chk.payload_token) |pt_chk| {
+            if (tree.tokenTag(pt_chk) == .asterisk) any_ref_cap = true;
+        }
+    }
+    const cond_ri: ResultInfo = if (any_ref_cap) .{ .rl = .ref } else .{ .rl = .none };
+    var ag, const cr = try ag_in.lowerExpr(tree, gz, sc_idx, cond_ri, fsw.ast.condition);
     const cref = if (cr == .ok) cr.ok else .zero;
 
-    ag = try ag.lowerSwitchChain(tree, sw_gz, sbf.self_scope, sw_blk, br_tag, cb_tag, ri.br(), cref, fsw.ast.cases, 0);
-    ag, const sslice = try ag.popBlockSlice(sw_gz);
-    defer gpa.free(Gir.Inst.Index, move sslice);
-
-    ag, const spl = try ag.appendExtraSlice(&.{@intCast(sslice.len)});
-    for (sslice.asSlice()) |si| ag = try ag.appendExtraWord(@backingInt(si));
-    ag = ag.setRawInst(sw_blk, .{
-        .tag = btag,
-        .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = spl } },
+    ag, const sw_inst = try ag.appendRawInst(.{
+        .tag = .extended,
+        .data = .{ .extended = .{ .opcode = .value_placeholder, .small = 0, .operand = 0 } },
     });
-    return ag.coerceRvalue(gz, ri, sw_blk.toRef(), node);
-}
+    ag = try ag.emitToBlock(sw_inst);
 
-fn lowerSwitchChain(
-    ag_in: unique AstGen,
-    tree: &Ast,
-    cur_gz: BlockIndex,
-    sc_idx: ScopeIndex,
-    sw_blk: Gir.Inst.Index,
-    br_tag: Gir.Inst.Tag,
-    cb_tag: Gir.Inst.Tag,
-    prong_ri: ResultInfo,
-    cond_ref: Gir.Inst.Ref,
-    cases: []Ast.Node.Index,
-    idx: usize,
-) region(ag_in) Allocator.Error!unique AstGen {
-    const gpa = ag_in.gpa;
-    var ag = move ag_in;
-    if (idx >= cases.len) {
-        if (!ag.blockEndsNoReturn(cur_gz)) {
-            ag, _ = try ag.addBreakToBlock(cur_gz, br_tag, sw_blk, .void_value);
-        }
-        return move ag;
-    }
-    const cnode = cases[idx];
-    const sc = tree.fullSwitchCase(cnode).?;
-    const is_wildcard = sc.ast.values.len == 1 and
-        tree.nodeTag(sc.ast.values[0]) == .identifier and
-        mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(sc.ast.values[0])), "_");
-    if (sc.ast.values.len == 0 or is_wildcard) {
-        var esc = sc_idx;
+    var prong_words = ArrayList(u32).init(gpa);
+    for (fsw.ast.cases) |cnode| {
+        const sc = tree.fullSwitchCase(cnode).?;
+        const is_wildcard = sc.ast.values.len == 1 and
+            tree.nodeTag(sc.ast.values[0]) == .identifier and
+            mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(sc.ast.values[0])), "_");
+        const is_else = sc.ast.values.len == 0 or is_wildcard;
+        const is_inl_prong = is_ct or sc.inline_token != null;
+
+        var cap_is_ref = false;
+        var has_payload_cap = false;
+        var has_tag_cap = false;
+        var payload_ph: Gir.Inst.Index = .main_struct_inst;
+        var tag_ph: Gir.Inst.Index = .main_struct_inst;
+        var p_tok_bind: Ast.TokenIndex = 0;
+        var p_name_bind: Gir.NullTerminatedString = .empty;
+        var t_tok_bind: Ast.TokenIndex = 0;
+        var t_name_bind: Gir.NullTerminatedString = .empty;
+
         if (sc.payload_token) |pt_raw| {
-            const ptok = pt_raw + @intFromBool(tree.tokenTag(pt_raw) == .asterisk);
+            cap_is_ref = tree.tokenTag(pt_raw) == .asterisk;
+            const ptok = pt_raw + @intFromBool(cap_is_ref);
             if (!mem.eql(u8, tree.tokenSlice(ptok), "_")) {
+                has_payload_cap = true;
+                p_tok_bind = ptok;
                 ag, const so = try ag.identString(tree, ptok);
-                ag, esc = try ag.pushScope(.{ .local_val = .{ .parent = esc, .name = if (so == .ok) so.ok else .empty, .inst = cond_ref, .token = ptok } });
+                p_name_bind = if (so == .ok) so.ok else .empty;
+                ag, payload_ph = try ag.appendRawInst(.{
+                    .tag = .extended,
+                    .data = .{ .extended = .{ .opcode = .gig_loop_val, .small = 0, .operand = 0 } },
+                });
+            }
+            if (tree.tokenTag(ptok + 1) == .comma) {
+                const ttok = ptok + 2;
+                if (!mem.eql(u8, tree.tokenSlice(ttok), "_")) {
+                    has_tag_cap = true;
+                    t_tok_bind = ttok;
+                    ag, const tso = try ag.identString(tree, ttok);
+                    t_name_bind = if (tso == .ok) tso.ok else .empty;
+                    ag, tag_ph = try ag.appendRawInst(.{
+                        .tag = .extended,
+                        .data = .{ .extended = .{ .opcode = .gig_loop_val, .small = 0, .operand = 0 } },
+                    });
+                }
             }
         }
-        ag, const er = try ag.lowerExpr(tree, cur_gz, esc, prong_ri, sc.ast.target_expr);
-        if (!ag.blockEndsNoReturn(cur_gz)) {
-            ag, _ = try ag.addBreakToBlock(cur_gz, br_tag, sw_blk, if (er == .ok) er.ok else .void_value);
+
+        var item_words = ArrayList(u32).init(gpa);
+        var items_count: u32 = 0;
+        if (!is_else) {
+            for (sc.ast.values) |vn| {
+                items_count += 1;
+                if (tree.nodeTag(vn) == .switch_range) {
+                    const lon, const hin = tree.nodeData(vn).node_and_node;
+                    ag, const lgz = try ag.pushBlock(sc_idx, ag.getBlock(gz).src_baseline, true);
+                    ag, const lor = try ag.lowerExpr(tree, lgz, ag.getBlock(lgz).self_scope, .{ .rl = .none }, lon);
+                    ag, _ = try ag.addBreakToBlock(lgz, .break_inline, sw_inst, if (lor == .ok) lor.ok else .zero);
+                    ag, const lsl = try ag.popBlockSlice(lgz);
+                    defer gpa.free(Gir.Inst.Index, move lsl);
+
+                    ag, const hgz = try ag.pushBlock(sc_idx, ag.getBlock(gz).src_baseline, true);
+                    ag, const hir = try ag.lowerExpr(tree, hgz, ag.getBlock(hgz).self_scope, .{ .rl = .none }, hin);
+                    ag, _ = try ag.addBreakToBlock(hgz, .break_inline, sw_inst, if (hir == .ok) hir.ok else .zero);
+                    ag, const hsl = try ag.popBlockSlice(hgz);
+                    defer gpa.free(Gir.Inst.Index, move hsl);
+
+                    item_words = try item_words.appendSlice(&.{ 1, @intCast(lsl.len), @intCast(hsl.len) });
+                    for (lsl.asSlice()) |li| item_words = try item_words.append(@backingInt(li));
+                    for (hsl.asSlice()) |hi| item_words = try item_words.append(@backingInt(hi));
+                } else {
+                    ag, const vgz = try ag.pushBlock(sc_idx, ag.getBlock(gz).src_baseline, true);
+                    ag, const vr = try ag.lowerExpr(tree, vgz, ag.getBlock(vgz).self_scope, .{ .rl = .none }, vn);
+                    ag, _ = try ag.addBreakToBlock(vgz, .break_inline, sw_inst, if (vr == .ok) vr.ok else .zero);
+                    ag, const vsl = try ag.popBlockSlice(vgz);
+                    defer gpa.free(Gir.Inst.Index, move vsl);
+
+                    item_words = try item_words.appendSlice(&.{ 0, @intCast(vsl.len), 0 });
+                    for (vsl.asSlice()) |vi| item_words = try item_words.append(@backingInt(vi));
+                }
+            }
         }
-        return move ag;
-    }
 
-    var mcond: ?Gir.Inst.Ref = null;
-    for (sc.ast.values) |vn| {
-        const cmp: Gir.Inst.Ref = if (tree.nodeTag(vn) == .switch_range) blk: {
-            const lon, const hin = tree.nodeData(vn).node_and_node;
-            ag, const lor = try ag.lowerExpr(tree, cur_gz, sc_idx, .{ .rl = .none }, lon);
-            ag, const hir = try ag.lowerExpr(tree, cur_gz, sc_idx, .{ .rl = .none }, hin);
-            ag, const ge = try ag.addBin(.cmp_gte, cond_ref, if (lor == .ok) lor.ok else .zero);
-            ag, const le = try ag.addBin(.cmp_lte, cond_ref, if (hir == .ok) hir.ok else .zero);
-            ag, const b = try ag.addBin(.bit_and, ge, le);
-            break :blk b;
-        } else blk: {
-            ag, const vr = try ag.lowerExpr(tree, cur_gz, sc_idx, .{ .rl = .none }, vn);
-            ag, const eq = try ag.addBin(.cmp_eq, cond_ref, if (vr == .ok) vr.ok else .zero);
-            break :blk eq;
-        };
-        if (mcond) |prev| {
-            ag, mcond = try ag.addBin(.bit_or, prev, cmp);
-        } else {
-            mcond = cmp;
+        ag, const pgz = try ag.pushBlock(sc_idx, ag.getBlock(gz).src_baseline, is_inl_prong);
+        var pbf = ag.getBlock(pgz);
+        pbf.label_tok = fsw.label_token;
+        pbf.break_target = sw_inst;
+        if (fsw.label_token != null) pbf.continue_target = sw_inst;
+        pbf.break_ri = ri.br();
+        ag = ag.setBlock(pgz, pbf);
+
+        var psc = pbf.self_scope;
+        if (has_payload_cap) {
+            ag, psc = try ag.pushScope(.{ .local_val = .{
+                .parent = psc,
+                .name = p_name_bind,
+                .inst = payload_ph.toRef(),
+                .token = p_tok_bind,
+            } });
         }
-    }
-
-    const is_ct = ag.getBlock(cur_gz).is_comptime;
-    ag, const tgz = try ag.pushBlock(sc_idx, ag.getBlock(cur_gz).src_baseline, is_ct);
-    var tsc = ag.getBlock(tgz).self_scope;
-    if (sc.payload_token) |pt_raw| {
-        const ptok = pt_raw + @intFromBool(tree.tokenTag(pt_raw) == .asterisk);
-        if (!mem.eql(u8, tree.tokenSlice(ptok), "_")) {
-            ag, const so = try ag.identString(tree, ptok);
-            ag, tsc = try ag.pushScope(.{ .local_val = .{ .parent = tsc, .name = if (so == .ok) so.ok else .empty, .inst = cond_ref, .token = ptok } });
+        if (has_tag_cap) {
+            ag, psc = try ag.pushScope(.{ .local_val = .{
+                .parent = psc,
+                .name = t_name_bind,
+                .inst = tag_ph.toRef(),
+                .token = t_tok_bind,
+            } });
         }
-    }
-    ag, const tr = try ag.lowerExpr(tree, tgz, tsc, prong_ri, sc.ast.target_expr);
-    if (!ag.blockEndsNoReturn(tgz)) {
-        ag, _ = try ag.addBreakToBlock(tgz, br_tag, sw_blk, if (tr == .ok) tr.ok else .void_value);
-    }
-    ag, const tslice = try ag.popBlockSlice(tgz);
-    defer gpa.free(Gir.Inst.Index, move tslice);
 
-    ag, const egz = try ag.pushBlock(sc_idx, ag.getBlock(cur_gz).src_baseline, is_ct);
-    ag = try ag.lowerSwitchChain(tree, egz, ag.getBlock(egz).self_scope, sw_blk, br_tag, cb_tag, prong_ri, cond_ref, cases, idx + 1);
-    ag, const eslice = try ag.popBlockSlice(egz);
-    defer gpa.free(Gir.Inst.Index, move eslice);
+        const p_br_tag: Gir.Inst.Tag = if (is_inl_prong) .break_inline else br_tag;
+        const p_ri: ResultInfo = if (ri.rl == .discard) .{ .rl = .discard } else ri.br();
+        ag, const tres = try ag.lowerAndMoveExpr(tree, pgz, psc, p_ri, sc.ast.target_expr, p_ri.rl != .discard and !is_inl_prong);
+        if (!ag.blockEndsNoReturn(pgz)) {
+            const pv_out: Gir.Inst.Ref = if (tres == .ok) tres.ok else .void_value;
+            ag = try ag.emitDefersUpTo(pbf.self_scope, psc, false);
+            ag, _ = try ag.addBreakToBlock(pgz, p_br_tag, sw_inst, pv_out);
+        }
+        ag, const pslice = try ag.popBlockSlice(pgz);
+        defer gpa.free(Gir.Inst.Index, move pslice);
 
-    ag, const cb_inst = try ag.emitCondBrInst(cur_gz, cb_tag, cnode, mcond.?, tslice.asSlice(), eslice.asSlice());
-    return ag.emitToBlock(cb_inst);
+        var pflags: u32 = 0;
+        if (is_else) pflags |= 1;
+        if (is_inl_prong) pflags |= 2;
+        if (cap_is_ref) pflags |= 4;
+        if (has_payload_cap) pflags |= 8;
+        if (has_tag_cap) pflags |= 16;
+
+        prong_words = try prong_words.appendSlice(&.{
+            pflags,
+            @backingInt(payload_ph),
+            @backingInt(tag_ph),
+            items_count,
+            @intCast(pslice.len),
+        });
+        prong_words = try prong_words.appendSlice(item_words.items());
+        for (pslice.asSlice()) |pi| prong_words = try prong_words.append(@backingInt(pi));
+    }
+
+    ag, const spl = try ag.appendExtraSlice(&.{
+        offU32(ag.getBlock(gz).relNode(node)),
+        @backingInt(cref),
+        @intCast(fsw.ast.cases.len),
+    });
+    ag, _ = try ag.appendExtraSlice(prong_words.items());
+    ag = ag.setRawInst(sw_inst, .{
+        .tag = .extended,
+        .data = .{ .extended = .{ .opcode = .gig_switch, .small = 0, .operand = spl } },
+    });
+    return ag.coerceRvalue(gz, ri, sw_inst.toRef(), node);
 }
 
 fn lowerFieldAccess(
@@ -3480,7 +4233,7 @@ fn lowerFieldAccess(
     node: Ast.Node.Index,
 ) region(ag_in) Allocator.Error!(unique AstGen, GenRes) {
     const ln, const ftok = tree.nodeData(node).node_and_token;
-    var ag, const lr = try ag_in.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, ln);
+    var ag, const lr = try ag_in.lowerLvalBase(tree, gz, sc_idx, ln);
     if (lr == .fail) return .{ move ag, .fail };
     ag, const so = try ag.identString(tree, ftok);
     const fs = if (so == .ok) so.ok else .empty;
@@ -3503,7 +4256,13 @@ fn lowerArrayAccess(
     node: Ast.Node.Index,
 ) region(ag_in) Allocator.Error!(unique AstGen, GenRes) {
     const ln, const in_n = tree.nodeData(node).node_and_node;
-    var ag, const lr = try ag_in.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, ln);
+    var ag: unique AstGen = move ag_in;
+    var lr: GenRes = .fail;
+    if (ri.rl == .ref) {
+        ag, lr = try ag.lowerLvalBase(tree, gz, sc_idx, ln);
+    } else {
+        ag, lr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, ln);
+    }
     if (lr == .fail) return .{ move ag, .fail };
     ag, const ir = try ag.lowerExpr(tree, gz, sc_idx, coerced_usize_ri, in_n);
     if (ir == .fail) return .{ move ag, .fail };
@@ -3607,7 +4366,7 @@ fn lowerStructInit(
                 .tag = .field_type_ref,
                 .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(vnode), .payload_index = ft_pl } },
             });
-            ag, const vr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .{ .coerced_ty = ft_ref } }, vnode);
+            ag, const vr = try ag.lowerAndMoveExpr(tree, gz, sc_idx, .{ .rl = .{ .coerced_ty = ft_ref }, .ctx = ri.ctx }, vnode, ri.ctx == .@"return");
             if (vr == .fail) return .{ move ag, .fail };
             item_words = try item_words.appendSlice(&.{ @backingInt(ft_ref.toIndex().?), @backingInt(vr.ok) });
         }
@@ -3629,12 +4388,22 @@ fn lowerStructInit(
         return ag.coerceRvalue(gz, ri, .empty_tuple, node);
     }
 
+    const exp_st_ty: Gir.Inst.Ref = ri.typeRef() orelse .none;
     var anon_words = ArrayList(u32).init(gpa);
     for (si.ast.fields) |vnode| {
         const ntok = tree.firstToken(vnode) - 2;
         ag, const so = try ag.identString(tree, ntok);
         const fs = if (so == .ok) so.ok else .empty;
-        ag, const vr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, vnode);
+        var field_ri: ResultInfo = .{ .rl = .none, .ctx = ri.ctx };
+        if (exp_st_ty != .none) {
+            ag, const ft_pl = try ag.appendExtraSlice(&.{ @backingInt(exp_st_ty), @backingInt(fs) });
+            ag, const ft_ref = try ag.addInst(.{
+                .tag = .field_type_ref,
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(vnode), .payload_index = ft_pl } },
+            });
+            field_ri = .{ .rl = .{ .coerced_ty = ft_ref }, .ctx = ri.ctx };
+        }
+        ag, const vr = try ag.lowerAndMoveExpr(tree, gz, sc_idx, field_ri, vnode, ri.ctx == .@"return");
         if (vr == .fail) return .{ move ag, .fail };
         anon_words = try anon_words.appendSlice(&.{ @backingInt(fs), @backingInt(vr.ok) });
     }
@@ -3673,6 +4442,25 @@ fn lowerArrayInit(
                 if (er == .fail) return .{ move ag, .fail };
                 ag, const lref = try ag.addInst(.{ .tag = .int, .data = .{ .int = ai.ast.elements.len } });
                 ag, exp_ty = try ag.addBin(.array_type, lref, er.ok);
+            } else {
+                ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, tnode);
+                if (tr == .fail) return .{ move ag, .fail };
+                exp_ty = tr.ok;
+            }
+        } else if (tree.nodeTag(tnode) == .array_type_sentinel) {
+            const ln, const ex_i = tree.nodeData(tnode).node_and_extra;
+            if (tree.nodeTag(ln) == .identifier and mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(ln)), "_")) {
+                const ex = tree.extraData(ex_i, Ast.Node.ArrayTypeSentinel);
+                ag, const er = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, ex.elem_type);
+                if (er == .fail) return .{ move ag, .fail };
+                ag, const sr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .{ .coerced_ty = er.ok } }, ex.sentinel);
+                if (sr == .fail) return .{ move ag, .fail };
+                ag, const lref = try ag.addInst(.{ .tag = .int, .data = .{ .int = ai.ast.elements.len } });
+                ag, const pl = try ag.appendExtraSlice(&.{ @backingInt(lref), @backingInt(sr.ok), @backingInt(er.ok) });
+                ag, exp_ty = try ag.addInst(.{
+                    .tag = .array_type_sentinel,
+                    .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(tnode), .payload_index = pl } },
+                });
             } else {
                 ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, tnode);
                 if (tr == .fail) return .{ move ag, .fail };
@@ -3719,9 +4507,22 @@ fn lowerArrayInit(
         return ag.coerceRvalue(gz, ri, ref, node);
     }
 
+    const outer_exp_ty = if (exp_ty != .none) exp_ty else (ri.typeRef() orelse .none);
     var ew = ArrayList(u32).init(gpa);
-    for (ai.ast.elements) |en| {
-        ag, const er = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, en);
+    for (ai.ast.elements, 0..) |en, elem_idx| {
+        var elem_ri: ResultInfo = .{ .rl = .none, .ctx = ri.ctx };
+        if (outer_exp_ty != .none) {
+            const idx_buf = try std.fmt.allocPrint(gpa, "{d}", .{elem_idx});
+            defer gpa.free(u8, move idx_buf);
+            ag, const idx_s = try ag.internStr(idx_buf.asSlice());
+            ag, const ft_pl = try ag.appendExtraSlice(&.{ @backingInt(outer_exp_ty), @backingInt(idx_s) });
+            ag, const ft_ref = try ag.addInst(.{
+                .tag = .field_type_ref,
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(en), .payload_index = ft_pl } },
+            });
+            elem_ri = .{ .rl = .{ .coerced_ty = ft_ref }, .ctx = ri.ctx };
+        }
+        ag, const er = try ag.lowerAndMoveExpr(tree, gz, sc_idx, elem_ri, en, ri.ctx == .@"return");
         if (er == .fail) return .{ move ag, .fail };
         ew = try ew.append(@backingInt(er.ok));
     }
@@ -3757,6 +4558,121 @@ fn lowerCall(
     packed_mod: u3,
 ) region(ag_in) Allocator.Error!(unique AstGen, GenRes) {
     const gpa = ag_in.gpa;
+    var fn_node = fc.ast.fn_expr;
+    while (tree.nodeTag(fn_node) == .grouped_expression) {
+        fn_node = tree.nodeData(fn_node).node_and_token[0];
+    }
+
+    if (tree.nodeTag(fn_node) == .enum_literal) {
+        var ag = move ag_in;
+        const mtok = tree.nodeMainToken(fn_node);
+        ag, const fso = try ag.identString(tree, mtok);
+        const fname_s = if (fso == .ok) fso.ok else .empty;
+
+        var aw = ArrayList(u32).init(gpa);
+        for (fc.ast.params) |an| {
+            ag, const ar = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none, .ctx = .fn_arg }, an);
+            if (ar == .fail) return .{ move ag, .fail };
+            ag, const am = try ag.moveIfBindingIdent(tree, gz, sc_idx, ar.ok, an);
+            aw = try aw.append(@backingInt(am));
+        }
+        ag, const pl = try ag.appendExtraSlice(&.{
+            @backingInt(fname_s),
+            @intCast(packed_mod),
+            @intCast(aw.len),
+        });
+        ag, _ = try ag.appendExtraSlice(aw.items());
+        ag, const ref = try ag.addInst(.{
+            .tag = .extended,
+            .data = .{ .extended = .{ .opcode = .gig_decl_lit_call, .small = 0, .operand = pl } },
+        });
+        if (ri.rl == .discard and !ag.getBlock(gz).is_comptime) {
+            ag, _ = try ag.addExtendedUnNode(gz, .gig_drop, 0, ref, node);
+        }
+        return ag.coerceRvalue(gz, ri, ref, node);
+    }
+
+    if (tree.nodeTag(fn_node) == .field_access) {
+        const obj_node, const ftok = tree.nodeData(fn_node).node_and_token;
+        var ag = move ag_in;
+        var obj_is_var_slot = false;
+        var obj_res: GenRes = .fail;
+
+        var inner_obj = obj_node;
+        while (tree.nodeTag(inner_obj) == .grouped_expression) {
+            inner_obj = tree.nodeData(inner_obj).node_and_token[0];
+        }
+        if (tree.nodeTag(inner_obj) == .identifier) {
+            const itok = tree.nodeMainToken(inner_obj);
+            const ident_b = tree.tokenSlice(itok);
+            if (!mem.eql(u8, ident_b, "_") and !mem.eql(u8, ident_b, "undefined") and primitive_ref_map.get(ident_b) == null) {
+                ag, const iso = try ag.identString(tree, itok);
+                if (iso == .ok) {
+                    var cur: ?ScopeIndex = sc_idx;
+                    while (cur) |si| {
+                        const e = ag.scopes.items()[si];
+                        switch (e) {
+                            .local_ptr => |lp| if (lp.name == iso.ok) {
+                                if (lp.is_const) {
+                                    ag, const vref = try ag.addExtendedUnNode(gz, .gig_var_ref, 1, lp.ptr, inner_obj);
+                                    obj_res = .{ .ok = vref };
+                                } else {
+                                    obj_res = .{ .ok = lp.ptr };
+                                    obj_is_var_slot = true;
+                                }
+                                break;
+                            },
+                            .local_val => |lv| if (lv.name == iso.ok) {
+                                obj_res = .{ .ok = lv.inst };
+                                break;
+                            },
+                            else => {},
+                        }
+                        cur = e.parent();
+                    }
+                }
+            }
+        }
+        if (obj_res == .fail) {
+            const obj_ri: ResultInfo = if (tree.nodeTag(inner_obj) == .field_access or tree.nodeTag(inner_obj) == .array_access) .{ .rl = .ref } else .{ .rl = .none };
+            ag, obj_res = try ag.lowerExpr(tree, gz, sc_idx, obj_ri, obj_node);
+            if (obj_res == .fail) return .{ move ag, .fail };
+        }
+
+        ag, const fso = try ag.identString(tree, ftok);
+        const fname_s = if (fso == .ok) fso.ok else .empty;
+
+        var aw = ArrayList(u32).init(gpa);
+        for (fc.ast.params) |an| {
+            ag, const ar = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none, .ctx = .fn_arg }, an);
+            if (ar == .fail) return .{ move ag, .fail };
+            ag, const am = try ag.moveIfBindingIdent(tree, gz, sc_idx, ar.ok, an);
+            aw = try aw.append(@backingInt(am));
+        }
+
+        const flags: Gir.Inst.Call.Flags = .{
+            .packed_modifier = packed_mod,
+            .ensure_result_used = false,
+            .pop_error_return_trace = obj_is_var_slot,
+            .args_len = @intCast(aw.len),
+            .is_gig_spawn = is_spawn,
+        };
+        ag, const pl = try ag.appendExtraSlice(&.{
+            @bitCast(flags),
+            @backingInt(obj_res.ok),
+            @backingInt(fname_s),
+        });
+        ag, _ = try ag.appendExtraSlice(aw.items());
+        ag, const ref = try ag.addInst(.{
+            .tag = .field_call,
+            .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+        });
+        if (ri.rl == .discard and !ag.getBlock(gz).is_comptime) {
+            ag, _ = try ag.addExtendedUnNode(gz, .gig_drop, 0, ref, node);
+        }
+        return ag.coerceRvalue(gz, ri, ref, node);
+    }
+
     var ag, const cr = try ag_in.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, fc.ast.fn_expr);
     if (cr == .fail) return .{ move ag, .fail };
 
@@ -3764,7 +4680,8 @@ fn lowerCall(
     for (fc.ast.params) |an| {
         ag, const ar = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none, .ctx = .fn_arg }, an);
         if (ar == .fail) return .{ move ag, .fail };
-        aw = try aw.append(@backingInt(ar.ok));
+        ag, const am = try ag.moveIfBindingIdent(tree, gz, sc_idx, ar.ok, an);
+        aw = try aw.append(@backingInt(am));
     }
 
     const flags: Gir.Inst.Call.Flags = .{
@@ -3779,6 +4696,124 @@ fn lowerCall(
     ag, const ref = try ag.addInst(.{
         .tag = .call,
         .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+    });
+    if (ri.rl == .discard and !ag.getBlock(gz).is_comptime) {
+        ag, _ = try ag.addExtendedUnNode(gz, .gig_drop, 0, ref, node);
+    }
+    return ag.coerceRvalue(gz, ri, ref, node);
+}
+
+fn lowerAsm(
+    ag_in: unique AstGen,
+    tree: &Ast,
+    gz: BlockIndex,
+    sc_idx: ScopeIndex,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+) region(ag_in) Allocator.Error!(unique AstGen, GenRes) {
+    const gpa = ag_in.gpa;
+    const fa = tree.fullAsm(node).?;
+    var ag = move ag_in;
+
+    var tmpl_is_expr = false;
+    var asm_source_word: u32 = 0;
+    const tmpl_tag = tree.nodeTag(fa.ast.template);
+    if (tmpl_tag == .string_literal) {
+        ag, const so = try ag.strLitString(tree, tree.nodeMainToken(fa.ast.template));
+        if (so == .fail) return .{ move ag, .fail };
+        asm_source_word = @backingInt(so.ok);
+    } else if (tmpl_tag == .multiline_string_literal) {
+        const ftok, const ltok = tree.nodeData(fa.ast.template).token_and_token;
+        var buf = ArrayList(u8).init(gpa);
+        var ti = ftok;
+        while (ti <= ltok) : (ti += 1) {
+            if (ti != ftok) buf = try buf.append('\n');
+            const ls = tree.tokenSlice(ti);
+            if (ls.len >= 2) buf = try buf.appendSlice(ls[2..]);
+        }
+        ag, const ns = try ag.internStr(buf.items());
+        asm_source_word = @backingInt(ns);
+    } else {
+        tmpl_is_expr = true;
+        ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_slice_u8_ri, fa.ast.template);
+        if (tr == .fail) return .{ move ag, .fail };
+        asm_source_word = @backingInt(tr.ok);
+    }
+
+    var output_type_bits: u32 = 0;
+    var out_words = ArrayList(u32).init(gpa);
+    for (fa.outputs, 0..) |onode, oi| {
+        const id_tok = tree.nodeMainToken(onode);
+        ag, const nso = try ag.identString(tree, id_tok);
+        const name_s = if (nso == .ok) nso.ok else .empty;
+        ag, const cso = try ag.strLitString(tree, id_tok + 2);
+        const constr_s = if (cso == .ok) cso.ok else .empty;
+
+        const opt_ty, _ = tree.nodeData(onode).opt_node_and_token;
+        var op_ref: Gir.Inst.Ref = .void_type;
+        if (opt_ty.unwrap()) |ty_node| {
+            if (oi < 32) output_type_bits |= @as(u32, 1) << @intCast(oi);
+            ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, ty_node);
+            if (tr == .fail) return .{ move ag, .fail };
+            op_ref = tr.ok;
+        } else {
+            const var_tok = id_tok + 4;
+            ag, const vso = try ag.identString(tree, var_tok);
+            if (vso == .ok) {
+                var cur: ?ScopeIndex = sc_idx;
+                while (cur) |si| {
+                    const e = ag.scopes.items()[si];
+                    if (e == .local_ptr and e.local_ptr.name == vso.ok) {
+                        op_ref = e.local_ptr.ptr;
+                        break;
+                    }
+                    cur = e.parent();
+                }
+            }
+        }
+        out_words = try out_words.appendSlice(&.{ @backingInt(name_s), @backingInt(constr_s), @backingInt(op_ref) });
+    }
+
+    var in_words = ArrayList(u32).init(gpa);
+    for (fa.inputs) |inode| {
+        const id_tok = tree.nodeMainToken(inode);
+        ag, const nso = try ag.identString(tree, id_tok);
+        const name_s = if (nso == .ok) nso.ok else .empty;
+        ag, const cso = try ag.strLitString(tree, id_tok + 2);
+        const constr_s = if (cso == .ok) cso.ok else .empty;
+        const enode, _ = tree.nodeData(inode).node_and_token;
+        ag, const er = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, enode);
+        if (er == .fail) return .{ move ag, .fail };
+        in_words = try in_words.appendSlice(&.{ @backingInt(name_s), @backingInt(constr_s), @backingInt(er.ok) });
+    }
+
+    var clob_ref: Gir.Inst.Ref = .none;
+    if (fa.ast.clobbers.unwrap()) |cnode| {
+        ag, const cr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, cnode);
+        if (cr == .fail) return .{ move ag, .fail };
+        clob_ref = cr.ok;
+    }
+
+    const small: Gir.Inst.Asm.Small = .{
+        .is_volatile = fa.volatile_token != null or fa.outputs.len == 0,
+        .outputs_len = @intCast(fa.outputs.len),
+        .inputs_len = @intCast(fa.inputs.len),
+    };
+    ag, const pl = try ag.appendExtraSlice(&.{
+        offU32(ag.getBlock(gz).relNode(node)),
+        asm_source_word,
+        output_type_bits,
+        @backingInt(clob_ref),
+    });
+    ag, _ = try ag.appendExtraSlice(out_words.items());
+    ag, _ = try ag.appendExtraSlice(in_words.items());
+    ag, const ref = try ag.addInst(.{
+        .tag = .extended,
+        .data = .{ .extended = .{
+            .opcode = if (tmpl_is_expr) .asm_expr else .@"asm",
+            .small = @bitCast(small),
+            .operand = pl,
+        } },
     });
     return ag.coerceRvalue(gz, ri, ref, node);
 }
@@ -3850,8 +4885,29 @@ fn lowerBuiltin(
         .align_of => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], coerced_type_ri, .align_of),
         .type_info => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], coerced_type_ri, .type_info),
         .type_name => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], coerced_type_ri, .type_name),
-        .backing_int => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], coerced_type_ri, .backing_int),
-        .TypeOf => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .typeof),
+        .backing_int => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .backing_int),
+        .TypeOf => {
+            if (params.len == 1) {
+                return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .typeof);
+            }
+            var words = ArrayList(u32).init(gpa);
+            for (params) |pn| {
+                ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, pn);
+                if (pr == .fail) return .{ move ag, .fail };
+                words = try words.append(@backingInt(pr.ok));
+            }
+            ag, const pl = try ag.appendExtraSlice(&.{offU32(ag.getBlock(gz).relNode(node))});
+            ag, _ = try ag.appendExtraSlice(words.items());
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{
+                    .opcode = .typeof_peer,
+                    .small = @intCast(words.len),
+                    .operand = pl,
+                } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
         .int_from_bool => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], coerced_bool_ri, .int_from_bool),
         .int_from_enum => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .int_from_enum),
         .int_from_ptr => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .int_from_ptr),
@@ -3860,6 +4916,18 @@ fn lowerBuiltin(
         .byte_swap => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .byte_swap),
         .bit_reverse => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .bit_reverse),
         .sqrt => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .sqrt),
+        .sin => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .sin),
+        .cos => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .cos),
+        .tan => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .tan),
+        .exp => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .exp),
+        .exp2 => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .exp2),
+        .log => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .log),
+        .log2 => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .log2),
+        .log10 => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .log10),
+        .floor => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .floor),
+        .ceil => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .ceil),
+        .trunc => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .trunc),
+        .round => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .round),
         .abs => return ag.lowerUnaryBuiltin(tree, gz, sc_idx, ri, node, params[0], .{ .rl = .none }, .abs),
         .compile_error => {
             ag, const mr = try ag.lowerExpr(tree, gz, sc_idx, coerced_slice_u8_ri, params[0]);
@@ -3868,7 +4936,7 @@ fn lowerBuiltin(
             return .{ move ag, .{ .ok = ref } };
         },
         .set_eval_branch_quota => {
-            ag, const qr = try ag.lowerExpr(tree, gz, sc_idx, coerced_u32_ri, params[0]);
+            ag, const qr = try ag.lowerExpr(tree, gz, sc_idx, coerced_usize_ri, params[0]);
             if (qr == .fail) return .{ move ag, .fail };
             ag, _ = try ag.addUnNode(gz, .set_eval_branch_quota, qr.ok, node);
             return ag.coerceRvalue(gz, ri, .void_value, node);
@@ -3938,8 +5006,539 @@ fn lowerBuiltin(
             ag, _ = try ag.addBin(mtag, a.ok, b.ok);
             return ag.coerceRvalue(gz, ri, .void_value, node);
         },
+        .align_cast, .const_cast, .volatile_cast, .addrspace_cast => {
+            ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (pr == .fail) return .{ move ag, .fail };
+            const flags: Gir.Inst.FullPtrCastFlags = .{
+                .ptr_cast = false,
+                .align_cast = info.tag == .align_cast,
+                .const_cast = info.tag == .const_cast,
+                .volatile_cast = info.tag == .volatile_cast,
+                .addrspace_cast = info.tag == .addrspace_cast,
+            };
+            const dest_ty = ri.typeRef() orelse .none;
+            if (dest_ty != .none) {
+                ag, const pl = try ag.appendExtraSlice(&.{
+                    offU32(ag.getBlock(gz).relNode(node)),
+                    @backingInt(dest_ty),
+                    @backingInt(pr.ok),
+                });
+                ag, const ref = try ag.addInst(.{
+                    .tag = .extended,
+                    .data = .{ .extended = .{
+                        .opcode = .ptr_cast_full,
+                        .small = @as(u5, @bitCast(flags)),
+                        .operand = pl,
+                    } },
+                });
+                return ag.coerceRvalue(gz, ri, ref, node);
+            }
+            ag, const pl = try ag.appendExtraSlice(&.{
+                offU32(ag.getBlock(gz).relNode(node)),
+                @backingInt(pr.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{
+                    .opcode = .ptr_cast_no_dest,
+                    .small = @as(u5, @bitCast(flags)),
+                    .operand = pl,
+                } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .Int => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .reify_int),
+        .Vector => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .vector_type),
+        .EnumLiteral => return ag.coerceRvalue(gz, ri, .enum_literal_type, node),
+        .Tuple => {
+            ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (pr == .fail) return .{ move ag, .fail };
+            ag, const ref = try ag.addExtendedUnNode(gz, .reify_tuple, 0, pr.ok, node);
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .Enum => {
+            const loc = tree.tokenLocation(0, btok);
+            ag, const p0 = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[0]);
+            if (p0 == .fail) return .{ move ag, .fail };
+            ag, const p1 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (p1 == .fail) return .{ move ag, .fail };
+            ag, const p2 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[2]);
+            if (p2 == .fail) return .{ move ag, .fail };
+            ag, const p3 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[3]);
+            if (p3 == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{
+                @intCast(loc.line),
+                @intCast(loc.column),
+                @backingInt(node),
+                @backingInt(p0.ok),
+                @backingInt(p1.ok),
+                @backingInt(p2.ok),
+                @backingInt(p3.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .reify_enum, .small = 0, .operand = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .Struct => {
+            const loc = tree.tokenLocation(0, btok);
+            ag, const p0 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (p0 == .fail) return .{ move ag, .fail };
+            ag, const p1 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (p1 == .fail) return .{ move ag, .fail };
+            ag, const p2 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[2]);
+            if (p2 == .fail) return .{ move ag, .fail };
+            ag, const p3 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[3]);
+            if (p3 == .fail) return .{ move ag, .fail };
+            ag, const p4 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[4]);
+            if (p4 == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{
+                @intCast(loc.line),
+                @intCast(loc.column),
+                @backingInt(node),
+                @backingInt(p0.ok),
+                @backingInt(p1.ok),
+                @backingInt(p2.ok),
+                @backingInt(p3.ok),
+                @backingInt(p4.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .reify_struct, .small = 0, .operand = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .Union => {
+            const loc = tree.tokenLocation(0, btok);
+            ag, const p0 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (p0 == .fail) return .{ move ag, .fail };
+            ag, const p1 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (p1 == .fail) return .{ move ag, .fail };
+            ag, const p2 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[2]);
+            if (p2 == .fail) return .{ move ag, .fail };
+            ag, const p3 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[3]);
+            if (p3 == .fail) return .{ move ag, .fail };
+            ag, const p4 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[4]);
+            if (p4 == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{
+                @intCast(loc.line),
+                @intCast(loc.column),
+                @backingInt(node),
+                @backingInt(p0.ok),
+                @backingInt(p1.ok),
+                @backingInt(p2.ok),
+                @backingInt(p3.ok),
+                @backingInt(p4.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .reify_union, .small = 0, .operand = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .Pointer => {
+            ag, const p0 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (p0 == .fail) return .{ move ag, .fail };
+            ag, const p1 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (p1 == .fail) return .{ move ag, .fail };
+            ag, const p2 = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[2]);
+            if (p2 == .fail) return .{ move ag, .fail };
+            ag, const p3 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[3]);
+            if (p3 == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{
+                offU32(ag.getBlock(gz).relNode(node)),
+                @backingInt(p0.ok),
+                @backingInt(p1.ok),
+                @backingInt(p2.ok),
+                @backingInt(p3.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .reify_pointer, .small = 0, .operand = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .Fn => {
+            ag, const p0 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (p0 == .fail) return .{ move ag, .fail };
+            ag, const p1 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (p1 == .fail) return .{ move ag, .fail };
+            ag, const p2 = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[2]);
+            if (p2 == .fail) return .{ move ag, .fail };
+            ag, const p3 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[3]);
+            if (p3 == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{
+                offU32(ag.getBlock(gz).relNode(node)),
+                @backingInt(p0.ok),
+                @backingInt(p1.ok),
+                @backingInt(p2.ok),
+                @backingInt(p3.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .reify_fn, .small = 0, .operand = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .FieldType => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .field_type_ref),
+        .field => {
+            const lri: ResultInfo = if (ri.rl == .ref) .{ .rl = .ref } else .{ .rl = .none };
+            ag, const lr = try ag.lowerExpr(tree, gz, sc_idx, lri, params[0]);
+            if (lr == .fail) return .{ move ag, .fail };
+            ag, const nr = try ag.lowerExpr(tree, gz, sc_idx, coerced_slice_u8_ri, params[1]);
+            if (nr == .fail) return .{ move ag, .fail };
+            const ftag: Gir.Inst.Tag = if (ri.rl == .ref) .field_ptr_named else .field_ptr_named_load;
+            ag, const pl = try ag.appendExtraSlice(&.{ @backingInt(lr.ok), @backingInt(nr.ok) });
+            ag, const ref = try ag.addInst(.{
+                .tag = ftag,
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+            });
+            if (ftag == .field_ptr_named) return .{ move ag, .{ .ok = ref } };
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .has_decl => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .has_decl),
+        .has_field => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .has_field),
+        .offset_of => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .offset_of),
+        .bit_offset_of => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .bit_offset_of),
+        .field_parent_ptr => {
+            const dest_ty = ri.typeRef() orelse .none;
+            ag, const nr = try ag.lowerExpr(tree, gz, sc_idx, coerced_slice_u8_ri, params[0]);
+            if (nr == .fail) return .{ move ag, .fail };
+            ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (pr == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{
+                offU32(ag.getBlock(gz).relNode(node)),
+                @backingInt(dest_ty),
+                @backingInt(nr.ok),
+                @backingInt(pr.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .field_parent_ptr, .small = 0, .operand = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .union_init => {
+            ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[0]);
+            if (tr == .fail) return .{ move ag, .fail };
+            ag, const nr = try ag.lowerExpr(tree, gz, sc_idx, coerced_slice_u8_ri, params[1]);
+            if (nr == .fail) return .{ move ag, .fail };
+            ag, const vr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[2]);
+            if (vr == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{ @backingInt(tr.ok), @backingInt(nr.ok), @backingInt(vr.ok) });
+            ag, const ref = try ag.addInst(.{
+                .tag = .union_init,
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .call => {
+            ag, const mr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (mr == .fail) return .{ move ag, .fail };
+            ag, const fr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (fr == .fail) return .{ move ag, .fail };
+            ag, const ar = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[2]);
+            if (ar == .fail) return .{ move ag, .fail };
+            const bc_flags: Gir.Inst.BuiltinCall.Flags = .{ .is_nosuspend = false, .ensure_result_used = false };
+            ag, const pl = try ag.appendExtraSlice(&.{ @bitCast(bc_flags), @backingInt(mr.ok), @backingInt(fr.ok), @backingInt(ar.ok) });
+            ag, const ref = try ag.addInst(.{
+                .tag = .builtin_call,
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .@"export" => {
+            ag, const er = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (er == .fail) return .{ move ag, .fail };
+            ag, const or_r = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (or_r == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{ @backingInt(er.ok), @backingInt(or_r.ok) });
+            ag, _ = try ag.addInst(.{
+                .tag = .@"export",
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, .void_value, node);
+        },
+        .@"extern" => {
+            ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[0]);
+            if (tr == .fail) return .{ move ag, .fail };
+            ag, const or_r = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (or_r == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{
+                offU32(ag.getBlock(gz).relNode(node)),
+                @backingInt(tr.ok),
+                @backingInt(or_r.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .builtin_extern, .small = 0, .operand = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .atomic_load => {
+            ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[0]);
+            if (tr == .fail) return .{ move ag, .fail };
+            ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (pr == .fail) return .{ move ag, .fail };
+            ag, const ord = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[2]);
+            if (ord == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{ @backingInt(tr.ok), @backingInt(pr.ok), @backingInt(ord.ok) });
+            ag, const ref = try ag.addInst(.{
+                .tag = .atomic_load,
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .atomic_store => {
+            ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[0]);
+            if (tr == .fail) return .{ move ag, .fail };
+            ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (pr == .fail) return .{ move ag, .fail };
+            ag, const vr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .{ .coerced_ty = tr.ok } }, params[2]);
+            if (vr == .fail) return .{ move ag, .fail };
+            ag, const ord = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[3]);
+            if (ord == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{ @backingInt(pr.ok), @backingInt(vr.ok), @backingInt(ord.ok) });
+            ag, _ = try ag.addInst(.{
+                .tag = .atomic_store,
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, .void_value, node);
+        },
+        .atomic_rmw => {
+            ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[0]);
+            if (tr == .fail) return .{ move ag, .fail };
+            ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (pr == .fail) return .{ move ag, .fail };
+            ag, const op_r = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[2]);
+            if (op_r == .fail) return .{ move ag, .fail };
+            ag, const vr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .{ .coerced_ty = tr.ok } }, params[3]);
+            if (vr == .fail) return .{ move ag, .fail };
+            ag, const ord = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[4]);
+            if (ord == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{ @backingInt(pr.ok), @backingInt(op_r.ok), @backingInt(vr.ok), @backingInt(ord.ok) });
+            ag, const ref = try ag.addInst(.{
+                .tag = .atomic_rmw,
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .cmpxchg_strong, .cmpxchg_weak => {
+            ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[0]);
+            if (tr == .fail) return .{ move ag, .fail };
+            ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (pr == .fail) return .{ move ag, .fail };
+            ag, const exp_r = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .{ .coerced_ty = tr.ok } }, params[2]);
+            if (exp_r == .fail) return .{ move ag, .fail };
+            ag, const new_r = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .{ .coerced_ty = tr.ok } }, params[3]);
+            if (new_r == .fail) return .{ move ag, .fail };
+            ag, const sord = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[4]);
+            if (sord == .fail) return .{ move ag, .fail };
+            ag, const ford = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[5]);
+            if (ford == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{
+                offU32(ag.getBlock(gz).relNode(node)),
+                @backingInt(pr.ok),
+                @backingInt(exp_r.ok),
+                @backingInt(new_r.ok),
+                @backingInt(sord.ok),
+                @backingInt(ford.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{
+                    .opcode = .cmpxchg,
+                    .small = @intFromBool(info.tag == .cmpxchg_weak),
+                    .operand = pl,
+                } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
+            ag, const a = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (a == .fail) return .{ move ag, .fail };
+            ag, const b = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (b == .fail) return .{ move ag, .fail };
+            const ov_op: Gir.Inst.Extended = switch (info.tag) {
+                .add_with_overflow => .add_with_overflow,
+                .sub_with_overflow => .sub_with_overflow,
+                .mul_with_overflow => .mul_with_overflow,
+                .shl_with_overflow => .shl_with_overflow,
+                else => unreachable,
+            };
+            ag, const pl = try ag.appendExtraSlice(&.{
+                offU32(ag.getBlock(gz).relNode(node)),
+                @backingInt(a.ok),
+                @backingInt(b.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = ov_op, .small = 0, .operand = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .div_trunc => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .div_trunc),
+        .div_floor => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .div_floor),
+        .div_ceil => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .div_ceil),
+        .div_exact => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .div_exact),
+        .mod => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .mod),
+        .rem => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .rem),
+        .shl_exact => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .shl_exact),
+        .shr_exact => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .shr_exact),
+        .reduce => return ag.lowerBinBuiltin(tree, gz, sc_idx, ri, node, params[0], params[1], .reduce),
+        .mul_add => {
+            ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[0]);
+            if (tr == .fail) return .{ move ag, .fail };
+            ag, const a = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .{ .coerced_ty = tr.ok } }, params[1]);
+            if (a == .fail) return .{ move ag, .fail };
+            ag, const b = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .{ .coerced_ty = tr.ok } }, params[2]);
+            if (b == .fail) return .{ move ag, .fail };
+            ag, const c = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .{ .coerced_ty = tr.ok } }, params[3]);
+            if (c == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{ @backingInt(a.ok), @backingInt(b.ok), @backingInt(c.ok) });
+            ag, const ref = try ag.addInst(.{
+                .tag = .mul_add,
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .shuffle => {
+            ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[0]);
+            if (tr == .fail) return .{ move ag, .fail };
+            ag, const a = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (a == .fail) return .{ move ag, .fail };
+            ag, const b = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[2]);
+            if (b == .fail) return .{ move ag, .fail };
+            ag, const m = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[3]);
+            if (m == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{ @backingInt(tr.ok), @backingInt(a.ok), @backingInt(b.ok), @backingInt(m.ok) });
+            ag, const ref = try ag.addInst(.{
+                .tag = .shuffle,
+                .data = .{ .pl_node = .{ .src_node = ag.getBlock(gz).relNode(node), .payload_index = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .select => {
+            ag, const tr = try ag.lowerExpr(tree, gz, sc_idx, coerced_type_ri, params[0]);
+            if (tr == .fail) return .{ move ag, .fail };
+            ag, const pred = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (pred == .fail) return .{ move ag, .fail };
+            ag, const a = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[2]);
+            if (a == .fail) return .{ move ag, .fail };
+            ag, const b = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[3]);
+            if (b == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{
+                offU32(ag.getBlock(gz).relNode(node)),
+                @backingInt(tr.ok),
+                @backingInt(pred.ok),
+                @backingInt(a.ok),
+                @backingInt(b.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .select, .small = 0, .operand = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .int_from_error => {
+            ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (pr == .fail) return .{ move ag, .fail };
+            ag, const ref = try ag.addExtendedUnNode(gz, .int_from_error, 0, pr.ok, node);
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .error_from_int => {
+            ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (pr == .fail) return .{ move ag, .fail };
+            ag, const ref = try ag.addExtendedUnNode(gz, .error_from_int, 0, pr.ok, node);
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .error_cast => {
+            const dest_ty = ri.typeRef() orelse .none;
+            ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (pr == .fail) return .{ move ag, .fail };
+            ag, const pl = try ag.appendExtraSlice(&.{
+                offU32(ag.getBlock(gz).relNode(node)),
+                @backingInt(dest_ty),
+                @backingInt(pr.ok),
+            });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .error_cast, .small = 0, .operand = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .branch_hint, .set_runtime_safety, .set_float_mode => {
+            ag, const pr = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (pr == .fail) return .{ move ag, .fail };
+            return ag.coerceRvalue(gz, ri, .void_value, node);
+        },
+        .prefetch => {
+            ag, const p0 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[0]);
+            if (p0 == .fail) return .{ move ag, .fail };
+            ag, const p1 = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, params[1]);
+            if (p1 == .fail) return .{ move ag, .fail };
+            return ag.coerceRvalue(gz, ri, .void_value, node);
+        },
+        .in_comptime => {
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .in_comptime, .small = 0, .operand = offU32(ag.getBlock(gz).relNode(node)) } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .return_address => {
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .ret_addr, .small = 0, .operand = offU32(ag.getBlock(gz).relNode(node)) } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .frame_address => {
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .frame_address, .small = 0, .operand = offU32(ag.getBlock(gz).relNode(node)) } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .error_return_trace => {
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .error_return_trace, .small = 0, .operand = offU32(ag.getBlock(gz).relNode(node)) } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .src => {
+            const loc = tree.tokenLocation(0, btok);
+            ag, const pl = try ag.appendExtraSlice(&.{ @intCast(loc.line), @intCast(loc.column) });
+            ag, const ref = try ag.addInst(.{
+                .tag = .extended,
+                .data = .{ .extended = .{ .opcode = .builtin_src, .small = 0, .operand = pl } },
+            });
+            return ag.coerceRvalue(gz, ri, ref, node);
+        },
+        .breakpoint => return ag.coerceRvalue(gz, ri, .void_value, node),
         else => return ag.coerceRvalue(gz, ri, .void_value, node),
     }
+}
+
+fn lowerBinBuiltin(
+    ag_in: unique AstGen,
+    tree: &Ast,
+    gz: BlockIndex,
+    sc_idx: ScopeIndex,
+    ri: ResultInfo,
+    node: Ast.Node.Index,
+    p0: Ast.Node.Index,
+    p1: Ast.Node.Index,
+    btag: Gir.Inst.Tag,
+) region(ag_in) Allocator.Error!(unique AstGen, GenRes) {
+    var ag, const a = try ag_in.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, p0);
+    if (a == .fail) return .{ move ag, .fail };
+    ag, const b = try ag.lowerExpr(tree, gz, sc_idx, .{ .rl = .none }, p1);
+    if (b == .fail) return .{ move ag, .fail };
+    ag, const ref = try ag.addBin(btag, a.ok, b.ok);
+    return ag.coerceRvalue(gz, ri, ref, node);
 }
 
 fn lowerUnaryBuiltin(

@@ -5,7 +5,7 @@
 set -eu
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)"
-VERSION="${GIG_VERSION:-$(sed -n 's/.*\.version *= *"\([^"]*\)".*/\1/p' "$REPO_ROOT/build.zig.zon" | head -n 1)}"
+VERSION="${GIG_VERSION:-$(sed -n 's/.*\.version *= *"\([^"]*\)".*/\1/p' "$REPO_ROOT/build.gig.zon" | head -n 1)}"
 RELEASE_DIR="${RELEASE_DIR:-$REPO_ROOT/release/v$VERSION}"
 RELEASE_BASE_URL="${RELEASE_BASE_URL:-https://github.com/GigLang/gig/releases/download/v$VERSION}"
 RELEASE_DATE="${RELEASE_DATE:-$(date -u +%Y-%m-%d)}"

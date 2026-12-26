@@ -11,7 +11,7 @@ Think of Gig as Zig with Rust-style memory safety, minus Rust's complexity. You 
 - **Stackful coroutines instead of `async`/`await`:** concurrent tasks are fibers, each with its own stack, so any ordinary function can suspend. There are no `async` functions and no function colouring, and Zig's old `async`/`suspend`/`resume` syntax is removed. You write `scope { join .{ spawn a(), spawn b() } }` and no task can outlive its scope or borrow a mutable local `var`. Pass a threaded `std.Io` as `scope(io)` and the same code runs on OS threads.
 - **Verified tail calls alongside loops & folds:** `tail return f(...)` is guaranteed not to grow the stack, complementing local `var` loops and stateful `for` folds.
 
-It's early. The compiler has been ported to pure Gig (`src/*.gig` -> `zig-out/bin/gigc`, 76 modules / ~96K lines), bootstrapped via the stage-0 Zig compiler (`src/*.zig` -> `zig-out/bin/gig`).
+It's early. The compiler is **100% self-hosted in pure Gig** (`src/**/*.gig`, 80 modules / ~110K lines), bootstrapped in ~5 seconds across 64 parallel ISO C11 shards using only a C compiler (`bootstrap.c` or `CMakeLists.txt`, with zero Zig or LLVM build dependency).
 
 ## Overview
 
@@ -30,7 +30,7 @@ Gig's memory-safety and data-race guarantees apply to safe code. The compiler ch
 
 ## Status & Documentation
 
-Gig is early. The compiler has a complete pure-Gig implementation in `src/*.gig` (`zig-out/bin/gigc`, built via `zig build gigc -Dno-lib`) alongside the stage-0 bootstrap compiler in `src/*.zig` (`zig-out/bin/gig`), which can be bootstrapped using **only a C99 compiler** (`bootstrap.c` or `CMakeLists.txt` via `stage1/`) or built directly from `src/*.zig` with a host Zig 0.17.1 toolchain (`build.zig`, `build.zig.zon`, and the parallel test harness `test/gig/runner.zig`).
+Gig is early. The compiler is **100% self-hosted in pure Gig** (`src/**/*.gig`), bootstrapped directly from 64 parallel ISO C11 shards in `stage1/` using **only a C99/C11 compiler** (`bootstrap.c` or `CMakeLists.txt`, with zero host Zig or LLVM toolchain required) and verified by the pure-Gig parallel test harness (`test/gig/runner.gig`).
 
 - **Documentation:**
   - [Language overview (`doc/gig-vs-zig.md`)](doc/gig-vs-zig.md) — Gig compared to Zig & compiler pipeline
@@ -48,29 +48,27 @@ Gig is early. The compiler has a complete pure-Gig implementation in `src/*.gig`
 
 ## Building & Testing
 
-Bootstrap the stage-0 compiler (`zig-out/bin/gig`) and the pure-Gig compiler (`zig-out/bin/gigc`) using **only a C99 compiler** (no host Zig or LLVM required):
+Bootstrap the self-hosted Gig compiler (`zig-out/bin/gig`) across all CPU cores using **only a C99/C11 compiler** (no host Zig or LLVM required):
 
 ```sh
 cc -std=c99 -O2 -o bootstrap bootstrap.c
-./bootstrap --with-gigc
+./bootstrap -j64
 ```
 
-Or build, test, and install via CMake (also C-only):
+Or build, test, and install via CMake (also C-only, parallel across all cores):
 
 ```sh
-cmake -B build -DGIG_BUILD_GIGC=ON
-cmake --build build -j
-ctest --test-dir build --output-on-failure
+cmake -B build
+cmake --build build -j64
+ctest --test-dir build --output-on-failure -j64
 ```
 
-When developing `src/*.zig` with a host Zig 0.17.1 toolchain, build and run the full test suites (and refresh `stage1/` C bootstrap archives via `update-stage0`):
+Rebuild the compiler from live `.gig` sources, refresh the 64-shard C11 bootstrap, or run the parallel test suite:
 
 ```sh
-zig build -Dno-lib -j64
-zig build gigc -Dno-lib -j64
-zig build test-compiler-gig -Dno-lib -j64
-zig build test-gig -Dno-lib -j64
-zig build update-stage0
+./zig-out/bin/gig build-exe -O ReleaseFast --zig-lib-dir lib -femit-bin=zig-out/bin/gig2 src/main.gig
+./zig-out/bin/gig build-exe -O ReleaseFast --zig-lib-dir lib -femit-bin=zig-out/bin/runner test/gig/runner.gig
+./zig-out/bin/runner ./zig-out/bin/gig lib test/gig -j 64
 ```
 
 Run Gig CLI commands:
@@ -84,9 +82,10 @@ Run Gig CLI commands:
 
 ## Architecture Overview
 
-- `src/frontend/` — Decoupled Gig lexer (`tokenizer.zig`), parser (`Parse.zig`), AST (`Ast.zig`), canonical formatter (`Ast/Render.zig`), RLS annotator (`AstRlAnnotate.zig`), and GIR generator (`AstGen.zig`, `Gir.zig`).
-- `src/InternPool.zig`, `src/Type.zig`, `src/Sema.zig` — First-class `unique T` / `frozen T` / `&T` / `*raw T` / `unsafe fn` / `region(...)` / container-option typing, `F1`/`F2`/`F3`/`F6`/`F7`/`F12` lowering, local `var` place resolution, `Block.unsafe_ctx` enforcement, and `comptime` reflection (`std.lang.Type`).
-- `src/Gig/Check.zig` — Post-Sema Annotated AIR verifier (affine moves, local `var` loan & second-name exclusivity, lexical region & stack escape checking, structured concurrency lifetime & task-handle checking, guaranteed tail-call safety).
-- `src/Gig/Lower.zig` — Post-verification AIR lowering (zero-cost `move`/`freeze`, `.wipe_on_drop` volatile zeroing, `std.lang.Region.initInline`/`deinit`, structured `spawn`/`join`, and guaranteed $O(1)$-stack self-tail-recursion loop lowering).
-- `lib/std/`, `lib/compiler_rt/` — Pure-Gig zero-`&mut`, zero-global-`var` standard library and runtime support (see [doc/stdlib-port.md](doc/stdlib-port.md) and [doc/gig-migration.md](doc/gig-migration.md)).
-- `test/gig/` — Parallel multi-core test runner (`runner.zig`) covering runtime behavior, memory safety, compile errors, formatter idempotence, and zero-Zig-compatibility suites.
+- `src/frontend/` — Decoupled pure-Gig lexer (`tokenizer.gig`), parser (`Parse.gig`), AST (`Ast.gig`), canonical formatter (`Ast/Render.gig`), RLS annotator (`AstRlAnnotate.gig`), and GIR generator (`AstGen.gig`, `Gir.gig`).
+- `src/InternPool.gig`, `src/Type.gig`, `src/Sema.gig`, `src/Sema/` — First-class `unique T` / `frozen T` / `&T` / `*raw T` / `unsafe fn` / `region(...)` / container-option typing, `F1`/`F2`/`F3`/`F6`/`F7`/`F12` lowering, local `var` place resolution, `unsafe` context enforcement, generic specialization (`air_ext.gig`), `comptime` evaluator (`comptime_eval.gig`), and `@typeInfo`/`@Type` reflection (`type_info.gig`).
+- `src/Gig/Check.gig` — Post-Sema Annotated AIR verifier (`0` `unsafe` blocks: affine moves, local `var` loan & exclusivity, interprocedural return-borrow summary inference, lexical region & stack escape checking, structured concurrency lifetime & task-handle checking, guaranteed tail-call safety).
+- `src/Gig/Lower.gig` — Post-verification AIR lowering (zero-cost `move`/`freeze`, composite & conditional RAII destructors, `std.lang.Region` arenas, structured `spawn`/`join`, and guaranteed $O(1)$-stack self-tail-recursion loop lowering).
+- `src/codegen/c.gig`, `src/link/C.gig` — Sharded multi-core ISO C11 code generation and parallel native compilation.
+- `lib/std/`, `lib/compiler_rt/` — Pure-Gig zero-`&mut`, zero-global-`var` standard library (including `std.heap.SlabAllocator`) and runtime support (see [doc/stdlib-port.md](doc/stdlib-port.md) and [doc/gig-migration.md](doc/gig-migration.md)).
+- `test/gig/` — Pure-Gig parallel multi-core test runner (`runner.gig`) covering runtime behavior, memory safety, compile errors, formatter idempotence, and zero-Zig-compatibility suites.

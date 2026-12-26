@@ -101,6 +101,53 @@ pub fn isNullablePtrOptional(ty: Type, ip: &InternPool) bool {
     };
 }
 
+pub const VectorInfo = struct {
+    len: u32,
+    elem_ty: Type,
+};
+
+/// Returns `(len, elem_ty)` when `ty` (after unwrapping `unique`/`frozen`) is a `@Vector(len, elem_ty)`.
+pub fn vectorInfo(ty: Type, ip: &InternPool) ?VectorInfo {
+    const base = ip.unwrapGigQual(ty.toIntern());
+    return switch (ip.indexToKey(base)) {
+        .vector_type => |v| .{
+            .len = v.len,
+            .elem_ty = Type.fromInterned(v.child),
+        },
+        else => null,
+    };
+}
+
+pub const BitPackedVecInfo = struct {
+    len: u32,
+    elem_ty: Type,
+    is_bool: bool,
+    is_signed_i1: bool,
+};
+
+/// Returns bit-packing metadata when `ty` is `@Vector(N, bool)`, `@Vector(N, u1)`, or `@Vector(N, i1)`
+/// (`1 <= N <= 128`), whose Zig/Gig `@bitCast` memory layout packs 1 bit per lane rather than 1 C byte per lane.
+pub fn bitPackedVectorInfo(ty: Type, ip: &InternPool) ?BitPackedVecInfo {
+    const vi = vectorInfo(ty, ip) orelse return null;
+    if (vi.len == 0 or vi.len > 128) return null;
+    const elem_base = ip.unwrapGigQual(vi.elem_ty.toIntern());
+    return switch (ip.indexToKey(elem_base)) {
+        .simple_type => |s| if (s == .bool) .{
+            .len = vi.len,
+            .elem_ty = vi.elem_ty,
+            .is_bool = true,
+            .is_signed_i1 = false,
+        } else null,
+        .int_type => |it| if (it.bits == 1) .{
+            .len = vi.len,
+            .elem_ty = vi.elem_ty,
+            .is_bool = false,
+            .is_signed_i1 = it.signedness == .signed,
+        } else null,
+        else => null,
+    };
+}
+
 /// Canonical power-of-two C backing width (`8`, `16`, `32`, `64`, or `128`) for `1..128`-bit integers.
 pub fn intBackingBits(bits: u16) u16 {
     if (bits <= 8) return 8;
@@ -144,17 +191,18 @@ pub fn intCName(signedness: std.lang.Signedness, bits: u16) []u8 {
 
 pub fn isCKeyword(ident: []u8) bool {
     const keywords = [_][]u8{
-        "auto",       "bool",      "break",          "case",          "char",
-        "const",      "continue",  "default",        "do",            "double",
-        "else",       "enum",      "extern",         "false",         "float",
-        "for",        "goto",      "if",             "inline",        "int",
-        "long",       "register",  "restrict",       "return",        "short",
-        "signed",     "sizeof",    "static",         "struct",        "switch",
-        "true",       "typedef",   "union",          "unsigned",      "void",
-        "volatile",   "while",     "alignas",        "alignof",       "errno",
-        "main",       "memcpy",    "memmove",        "memset",        "_Alignas",
-        "_Alignof",   "_Atomic",   "_Bool",          "_Complex",      "_Generic",
-        "_Imaginary", "_Noreturn", "_Static_assert", "_Thread_local",
+        "auto",      "bool",           "break",         "case",     "char",
+        "const",     "continue",       "default",       "do",       "double",
+        "else",      "enum",           "extern",        "false",    "float",
+        "for",       "goto",           "if",            "inline",   "int",
+        "long",      "register",       "restrict",      "return",   "short",
+        "signed",    "sizeof",         "static",        "struct",   "switch",
+        "true",      "typedef",        "union",         "unsigned", "void",
+        "volatile",  "while",          "alignas",       "alignof",  "errno",
+        "main",      "memcpy",         "memmove",       "memset",   "NULL",
+        "stdin",     "stdout",         "stderr",        "_Alignas", "_Alignof",
+        "_Atomic",   "_Bool",          "_Complex",      "_Generic", "_Imaginary",
+        "_Noreturn", "_Static_assert", "_Thread_local",
     };
     for (keywords) |kw| {
         if (mem.eql(u8, ident, kw)) return true;
@@ -338,15 +386,19 @@ pub fn writeType(ty: Type, ip: &InternPool, tgt: &std.Target, w: &Writer) Writer
         .error_set_type, .inferred_error_set_type => try w.writeAll("uint16_t"),
         .enum_type => {
             const et = ip.loadEnumType(base);
-            const tag_base = ip.unwrapGigQual(et.tag_ty);
-            if (!Type.fromInterned(tag_base).hasRuntimeBits(ip)) {
+            if (et.tag_ty == .none) {
                 try w.writeAll("uint8_t");
             } else {
-                try writeType(Type.fromInterned(tag_base), ip, tgt, w);
+                const tag_base = ip.unwrapGigQual(et.tag_ty);
+                if (!Type.fromInterned(tag_base).hasRuntimeBits(ip)) {
+                    try w.writeAll("uint8_t");
+                } else {
+                    try writeType(Type.fromInterned(tag_base), ip, tgt, w);
+                }
             }
         },
         .ptr_type => |p| switch (p.flags.size) {
-            .slice => try w.print("gig_slice_{d}", .{@backingInt(base)}),
+            .slice => try writeSliceCName(p, ip, w),
             .one, .many, .c => try writePointeePtrType(p.child, p.flags.is_const, p.flags.is_volatile, ip, tgt, w),
         },
         .array_type => try w.print("gig_arr_{d}", .{@backingInt(base)}),
@@ -373,6 +425,17 @@ pub fn writeType(ty: Type, ip: &InternPool, tgt: &std.Target, w: &Writer) Writer
     }
 }
 
+fn sliceKeyU64(p: InternPool.Key.PtrType, ip: &InternPool) u64 {
+    const cid: u64 = @backingInt(ip.unwrapGigQual(p.child));
+    const cv: u64 = @as(u64, @intFromBool(p.flags.is_const)) | (@as(u64, @intFromBool(p.flags.is_volatile)) << 1);
+    return (cid << 2) | cv;
+}
+
+fn writeSliceCName(p: InternPool.Key.PtrType, ip: &InternPool, w: &Writer) Writer.Error!void {
+    const cid: u32 = @backingInt(ip.unwrapGigQual(p.child));
+    const cv: u32 = @as(u32, @intFromBool(p.flags.is_const)) | (@as(u32, @intFromBool(p.flags.is_volatile)) << 1);
+    try w.print("gig_slice_{d}_{d}", .{ cid, cv });
+}
 /// Writes the C11 return type of a function returning `ret_ty` (`void` when `!hasRuntimeBits`).
 pub fn writeReturnType(ret_ty: Type, ip: &InternPool, tgt: &std.Target, w: &Writer) Writer.Error!void {
     if (!ret_ty.hasRuntimeBits(ip)) {
@@ -569,7 +632,13 @@ pub const TypeGraph = struct {
 
         // Phase 1a: Forward-declare all composite structs so pointers, slices, and function
         // prototypes can reference any aggregate before its body is defined.
+        var fwd_slices = AutoHashMap(u64, u8).init(tg.gpa);
         for (composites) |base| {
+            if (ip.indexToKey(base) == .ptr_type) {
+                const sk = sliceKeyU64(ip.indexToKey(base).ptr_type, ip);
+                if (fwd_slices.get(sk) != null) continue;
+                fwd_slices = try fwd_slices.put(sk, 1);
+            }
             try emitForwardDecl(base, ip, w);
         }
         if (composites.len > 0) try w.writeByte('\n');
@@ -587,7 +656,13 @@ pub const TypeGraph = struct {
             emitted, order = try visitByValueDeps(base, ip, move emitted, move order);
         }
 
+        var def_slices = AutoHashMap(u64, u8).init(tg.gpa);
         for (order.items()) |base| {
+            if (ip.indexToKey(base) == .ptr_type) {
+                const sk = sliceKeyU64(ip.indexToKey(base).ptr_type, ip);
+                if (def_slices.get(sk) != null) continue;
+                def_slices = try def_slices.put(sk, 1);
+            }
             try emitCompleteDef(base, ip, tgt, w);
         }
         if (order.len > 0) try w.writeByte('\n');
@@ -693,7 +768,13 @@ fn emitForwardDecl(base: InternPool.Index, ip: &InternPool, w: &Writer) Writer.E
     const id = @backingInt(base);
     switch (ip.indexToKey(base)) {
         .int_type => try w.print("typedef struct gig_bigint_{d} gig_bigint_{d};\n", .{ id, id }),
-        .ptr_type => try w.print("typedef struct gig_slice_{d} gig_slice_{d};\n", .{ id, id }),
+        .ptr_type => |p| {
+            try w.writeAll("typedef struct ");
+            try writeSliceCName(p, ip, w);
+            try w.writeByte(' ');
+            try writeSliceCName(p, ip, w);
+            try w.writeAll(";\n");
+        },
         .array_type => try w.print("typedef struct gig_arr_{d} gig_arr_{d};\n", .{ id, id }),
         .vector_type => try w.print("typedef struct gig_vec_{d} gig_vec_{d};\n", .{ id, id }),
         .struct_type => |sid| try w.print("typedef struct gig_S_{d} gig_S_{d};\n", .{ sid, sid }),
@@ -738,7 +819,9 @@ fn emitCompleteDef(base: InternPool.Index, ip: &InternPool, tgt: &std.Target, w:
         },
         .ptr_type => |p| {
             assert(p.flags.size == .slice);
-            try w.print("struct gig_slice_{d} {{\n    ", .{id});
+            try w.writeAll("struct ");
+            try writeSliceCName(p, ip, w);
+            try w.writeAll(" {\n    ");
             try writePointeePtrType(p.child, p.flags.is_const, p.flags.is_volatile, ip, tgt, w);
             try w.writeAll("ptr;\n    uintptr_t len;\n};\n");
         },
@@ -997,4 +1080,20 @@ test "C11 primitive, Gig qualifier unwrapping, and composite dependency ordering
     try std.testing.expect(pos_slice < pos_node);
     try std.testing.expect(pos_arr < pos_node);
     try std.testing.expect(pos_node < pos_eu);
+
+    // Vector & bit-packed vector classification
+    ip, const vec16_bool_idx = try ip.get(.{ .vector_type = .{ .len = 16, .child = .bool_type } });
+    ip, const u1_idx = try ip.get(.{ .int_type = .{ .signedness = .unsigned, .bits = 1 } });
+    ip, const vec16_u1_idx = try ip.get(.{ .vector_type = .{ .len = 16, .child = u1_idx } });
+    ip, const vec16_u8_idx = try ip.get(.{ .vector_type = .{ .len = 16, .child = .u8_type } });
+
+    const bp_bool = bitPackedVectorInfo(Type.fromInterned(vec16_bool_idx), &ip) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 16), bp_bool.len);
+    try std.testing.expect(bp_bool.is_bool);
+
+    const bp_u1 = bitPackedVectorInfo(Type.fromInterned(vec16_u1_idx), &ip) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 16), bp_u1.len);
+    try std.testing.expect(!bp_u1.is_bool);
+
+    try std.testing.expect(bitPackedVectorInfo(Type.fromInterned(vec16_u8_idx), &ip) == null);
 }

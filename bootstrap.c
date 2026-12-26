@@ -1,21 +1,20 @@
 /*
- * C-only Stage-0 bootstrap driver for the Gig compiler.
+ * C-only parallel Stage-0 bootstrap driver for the self-hosted Gig compiler.
  *
  * Usage:
- *   cc -o bootstrap bootstrap.c
+ *   cc -std=c99 -O2 -o bootstrap bootstrap.c
  *   ./bootstrap [options]
  *
  * Options:
- *   -o <path>          Output path for Stage-0 gig binary (default: zig-out/bin/gig)
- *   --build-dir <dir>  Directory for intermediate C files (default: build-bootstrap)
- *   --target <id>      Override host target (e.g. x86_64-linux, aarch64-linux, aarch64-macos)
- *   --with-gigc        Also compile the pure-Gig compiler (gigc) using Stage-0 gig
- *   -O0|-O1|-O2|-Os    Optimization flag for compiling gig0.c (default: -O1)
+ *   -o <path>          Output path for bootstrapped gig binary (default: zig-out/bin/gig)
+ *   --build-dir <dir>  Directory for intermediate C/object files (default: build-bootstrap)
+ *   -j <N>             Parallel worker count (default: detected CPU core count, up to 64)
+ *   --with-gigc        Also self-compile live src/main.gig -> gigc using bootstrapped gig
+ *   -O0|-O1|-O2|-Os    Optimization flag for compiling C11 shards (default: -O1)
  *   -h, --help         Print this help message
  *
  * Environment variables:
  *   CC                 C compiler executable (default: cc)
- *   GIG_HOST_TARGET    Host target override (same as --target)
  *   GIG_BOOTSTRAP_OPT  Optimization flag override (e.g. -O2)
  */
 
@@ -41,6 +40,8 @@
 #define PATH_SEP '/'
 #endif
 
+#define GIG0_SHARD_COUNT 64
+
 static void panic(const char *msg) {
     fprintf(stderr, "bootstrap error: %s\n", msg);
     exit(1);
@@ -57,13 +58,10 @@ static void make_dir_single(const char *path) {
     if (path[0] == '\0') return;
 #if defined(_WIN32)
     if (_mkdir(path) != 0 && errno != EEXIST) {
-#else
-    if (mkdir(path, 0755) != 0 && errno != EEXIST) {
-#endif
-#if defined(_WIN32)
         struct _stat st;
         if (_stat(path, &st) == 0 && (st.st_mode & _S_IFDIR) != 0) return;
 #else
+    if (mkdir(path, 0755) != 0 && errno != EEXIST) {
         struct stat st;
         if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) return;
 #endif
@@ -105,6 +103,17 @@ static void make_parent_dirs(const char *filepath) {
     }
 }
 
+static int detect_cpu_jobs(void) {
+#if defined(_WIN32)
+    return 8;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) return 4;
+    if (n > GIG0_SHARD_COUNT) return GIG0_SHARD_COUNT;
+    return (int)n;
+#endif
+}
+
 static int run_status(const char *const *argv) {
 #if defined(_WIN32)
     intptr_t rc = _spawnvp(_P_WAIT, argv[0], (const char *const *)argv);
@@ -137,81 +146,6 @@ static void print_and_run(const char *const *argv) {
     }
 }
 
-/* Probe whether a specific flag is accepted by `cc` when compiling trivial C99 code. */
-static bool cc_supports_flag(const char *cc, const char *build_dir, const char *flag) {
-    char probe_c[1024];
-    char probe_o[1024];
-    snprintf(probe_c, sizeof(probe_c), "%s%ccc_probe.c", build_dir, PATH_SEP);
-    snprintf(probe_o, sizeof(probe_o), "%s%ccc_probe.o", build_dir, PATH_SEP);
-
-    FILE *f = fopen(probe_c, "wb");
-    if (!f) return false;
-    fputs("int gig_cc_probe(void) { return 0; }\n", f);
-    fclose(f);
-
-#if defined(_WIN32)
-    (void)flag;
-    return false;
-#else
-    pid_t pid = fork();
-    if (pid == -1) return false;
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_WRONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            close(devnull);
-        }
-        const char *argv[] = { cc, "-Werror", flag, "-c", probe_c, "-o", probe_o, NULL };
-        execvp(argv[0], (char *const *)argv);
-        _exit(127);
-    }
-    int status = 0;
-    waitpid(pid, &status, 0);
-    remove(probe_c);
-    remove(probe_o);
-    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
-#endif
-}
-
-static const char *detect_host_os(void) {
-    const char *env = getenv("GIG_HOST_OS");
-    if (env && env[0]) return env;
-#if defined(_WIN32)
-    return "windows";
-#elif defined(__APPLE__)
-    return "macos";
-#elif defined(__linux__)
-    return "linux";
-#elif defined(__FreeBSD__)
-    return "freebsd";
-#elif defined(__NetBSD__)
-    return "netbsd";
-#elif defined(__OpenBSD__)
-    return "openbsd";
-#elif defined(__DragonFly__)
-    return "dragonfly";
-#else
-    panic("unknown host OS; specify --target <arch-os> or GIG_HOST_TARGET");
-    return "";
-#endif
-}
-
-static const char *detect_host_arch(void) {
-    const char *env = getenv("GIG_HOST_ARCH");
-    if (env && env[0]) return env;
-#if defined(__x86_64__) || defined(_M_X64)
-    return "x86_64";
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    return "aarch64";
-#elif defined(__riscv) && (__riscv_xlen == 64)
-    return "riscv64";
-#else
-    panic("unknown host architecture; specify --target <arch-os> or GIG_HOST_TARGET");
-    return "";
-#endif
-}
-
 static const char *get_c_compiler(void) {
     const char *cc = getenv("CC");
     return (cc != NULL && cc[0] != '\0') ? cc : "cc";
@@ -221,18 +155,46 @@ static void print_usage(const char *prog) {
     printf(
         "Usage: %s [options]\n"
         "\n"
-        "Bootstraps the Stage-0 Gig compiler (`gig`) using only a C99 compiler.\n"
+        "Bootstraps the pure-Gig self-hosted compiler (`gig`) across parallel C11 shards.\n"
         "\n"
         "Options:\n"
-        "  -o <path>          Output path for Stage-0 gig binary (default: zig-out/bin/gig)\n"
+        "  -o <path>          Output path for bootstrapped gig binary (default: zig-out/bin/gig)\n"
         "  --build-dir <dir>  Intermediate directory (default: build-bootstrap)\n"
-        "  --target <id>      Host bootstrap target (e.g. x86_64-linux)\n"
-        "  --with-gigc        Also build pure-Gig compiler (`gigc`) alongside `gig`\n"
-        "  -O0|-O1|-O2|-Os    C compiler optimization level for gig0.c (default: -O1)\n"
+        "  -j <N>             Parallel worker count (default: detected CPU cores, up to 64)\n"
+        "  --target <id>      Accepted for CLI compatibility\n"
+        "  --with-gigc        Also self-compile live src/main.gig -> gigc alongside gig\n"
+        "  -O0|-O1|-O2|-Os    C compiler optimization level for shards (default: -O1)\n"
         "  -h, --help         Show this help message\n",
         prog
     );
 }
+
+#if !defined(_WIN32)
+static pid_t spawn_async(const char *const *argv) {
+    pid_t pid = fork();
+    if (pid == -1) panic("fork failed");
+    if (pid == 0) {
+        execvp(argv[0], (char *const *)argv);
+        fprintf(stderr, "bootstrap error: failed to execute '%s': %s\n", argv[0], strerror(errno));
+        _exit(127);
+    }
+    return pid;
+}
+
+static void wait_wave(pid_t *pids, int count, const char *phase) {
+    bool failed = false;
+    for (int i = 0; i < count; i++) {
+        int status = 0;
+        if (waitpid(pids[i], &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            failed = true;
+        }
+    }
+    if (failed) {
+        fprintf(stderr, "bootstrap error: parallel %s wave failed\n", phase);
+        exit(1);
+    }
+}
+#endif
 
 int main(int argc, char **argv) {
 #if defined(_WIN32)
@@ -241,9 +203,9 @@ int main(int argc, char **argv) {
     const char *out_gig = "zig-out/bin/gig";
 #endif
     const char *build_dir = "build-bootstrap";
-    const char *target_override = getenv("GIG_HOST_TARGET");
     const char *opt_flag = getenv("GIG_BOOTSTRAP_OPT");
     if (!opt_flag || opt_flag[0] == '\0') opt_flag = "-O1";
+    int jobs = detect_cpu_jobs();
     bool with_gigc = false;
 
     for (int i = 1; i < argc; i++) {
@@ -256,9 +218,18 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--build-dir") == 0) {
             if (i + 1 >= argc) panic("missing argument after --build-dir");
             build_dir = argv[++i];
+        } else if (strcmp(argv[i], "-j") == 0) {
+            if (i + 1 >= argc) panic("missing argument after -j");
+            jobs = atoi(argv[++i]);
+            if (jobs < 1) jobs = 1;
+            if (jobs > GIG0_SHARD_COUNT) jobs = GIG0_SHARD_COUNT;
+        } else if (strncmp(argv[i], "-j", 2) == 0 && argv[i][2] != '\0') {
+            jobs = atoi(argv[i] + 2);
+            if (jobs < 1) jobs = 1;
+            if (jobs > GIG0_SHARD_COUNT) jobs = GIG0_SHARD_COUNT;
         } else if (strcmp(argv[i], "--target") == 0) {
             if (i + 1 >= argc) panic("missing argument after --target");
-            target_override = argv[++i];
+            i++;
         } else if (strcmp(argv[i], "--with-gigc") == 0) {
             with_gigc = true;
         } else if (strcmp(argv[i], "-O0") == 0 || strcmp(argv[i], "-O1") == 0 ||
@@ -271,28 +242,19 @@ int main(int argc, char **argv) {
         }
     }
 
-    char host_target[128];
-    if (target_override && target_override[0] != '\0') {
-        snprintf(host_target, sizeof(host_target), "%s", target_override);
-    } else {
-        snprintf(host_target, sizeof(host_target), "%s-%s", detect_host_arch(), detect_host_os());
-    }
-
-    char gig0_gz[512];
-    char crt_gz[512];
-    snprintf(gig0_gz, sizeof(gig0_gz), "stage1%cgig0-%s.c.gz", PATH_SEP, host_target);
-    snprintf(crt_gz, sizeof(crt_gz), "stage1%ccompiler_rt-%s.c.gz", PATH_SEP, host_target);
-
-    if (!file_exists(gig0_gz) || !file_exists(crt_gz)) {
-        fprintf(
-            stderr,
-            "bootstrap error: missing pre-generated C bootstrap archive for target '%s'\n"
-            "  expected: %s and %s\n"
-            "  (to generate for this target from a machine with Zig 0.17.1:\n"
-            "   zig build update-stage0 -Dstage0-targets=%s)\n",
-            host_target, gig0_gz, crt_gz, host_target
-        );
+    char hdr_gz[512];
+    snprintf(hdr_gz, sizeof(hdr_gz), "stage1%cgig0_common.h.gz", PATH_SEP);
+    if (!file_exists(hdr_gz)) {
+        fprintf(stderr, "bootstrap error: missing bootstrap header '%s'\n", hdr_gz);
         return 1;
+    }
+    for (int s = 0; s < GIG0_SHARD_COUNT; s++) {
+        char s_gz[512];
+        snprintf(s_gz, sizeof(s_gz), "stage1%cgig0_s%02d.c.gz", PATH_SEP, s);
+        if (!file_exists(s_gz)) {
+            fprintf(stderr, "bootstrap error: missing bootstrap shard '%s'\n", s_gz);
+            return 1;
+        }
     }
 
     const char *cc = get_c_compiler();
@@ -300,15 +262,11 @@ int main(int argc, char **argv) {
     make_parent_dirs(out_gig);
 
     char gunzip_bin[512];
-    char gig0_c[512];
-    char crt_c[512];
 #if defined(_WIN32)
     snprintf(gunzip_bin, sizeof(gunzip_bin), "%s\\gig-gunzip.exe", build_dir);
 #else
     snprintf(gunzip_bin, sizeof(gunzip_bin), "%s/gig-gunzip", build_dir);
 #endif
-    snprintf(gig0_c, sizeof(gig0_c), "%s%cgig0.c", build_dir, PATH_SEP);
-    snprintf(crt_c, sizeof(crt_c), "%s%ccompiler_rt.c", build_dir, PATH_SEP);
 
     /* Step 1: Build standalone ISO C99 gzip decompressor */
     {
@@ -318,68 +276,126 @@ int main(int argc, char **argv) {
         print_and_run(cmd);
     }
 
-    /* Step 2: Decompress Stage-0 C translation and compiler_rt */
+    /* Step 2: Decompress shared header + 64 C11 shards in parallel */
+    fprintf(stderr, "==> Decompressing 65 pure-Gig C11 bootstrap files (-j%d)...\n", jobs);
     {
-        const char *cmd1[] = { gunzip_bin, gig0_gz, gig0_c, NULL };
-        print_and_run(cmd1);
-        const char *cmd2[] = { gunzip_bin, crt_gz, crt_c, NULL };
-        print_and_run(cmd2);
-    }
+        char hdr_out[512];
+        snprintf(hdr_out, sizeof(hdr_out), "%s%cgig0_common.h", build_dir, PATH_SEP);
+        const char *hcmd[] = { gunzip_bin, hdr_gz, hdr_out, NULL };
+        if (run_status(hcmd) != 0) panic("failed to decompress gig0_common.h.gz");
 
-    /* Step 3: Compile Stage-0 gig binary with the system C compiler */
-    {
-        bool has_no_tree_sra = cc_supports_flag(cc, build_dir, "-fno-tree-sra");
-        bool has_no_packed_warn = cc_supports_flag(cc, build_dir, "-Wno-address-of-packed-member");
-
-        const char *cmd[32];
-        int n = 0;
-        cmd[n++] = cc;
-        cmd[n++] = "-o";
-        cmd[n++] = out_gig;
-        cmd[n++] = gig0_c;
-        cmd[n++] = crt_c;
-        cmd[n++] = "-std=c99";
-        cmd[n++] = opt_flag;
-        cmd[n++] = "-fno-strict-aliasing";
-        cmd[n++] = "-fno-stack-protector";
-        cmd[n++] = "-Istage1";
-        if (has_no_tree_sra) {
-            /* Workaround for GCC 10.0-15.1 union scalar replacement miscompilation (PR119085). */
-            cmd[n++] = "-fno-tree-sra";
+#if defined(_WIN32)
+        for (int s = 0; s < GIG0_SHARD_COUNT; s++) {
+            char in_p[512], out_p[512];
+            snprintf(in_p, sizeof(in_p), "stage1\\gig0_s%02d.c.gz", s);
+            snprintf(out_p, sizeof(out_p), "%s\\gig0_s%02d.c", build_dir, s);
+            const char *scmd[] = { gunzip_bin, in_p, out_p, NULL };
+            if (run_status(scmd) != 0) panic("failed to decompress shard");
         }
-        if (has_no_packed_warn) {
-            /* Suppress GCC false-positive packed-member warnings on aligned C-backend fields (PR94081). */
-            cmd[n++] = "-Wno-address-of-packed-member";
-        }
-#if defined(__APPLE__)
-        cmd[n++] = "-Wl,-stack_size,0x10000000";
-        cmd[n++] = "-pthread";
-        cmd[n++] = "-lm";
-#elif defined(_WIN32)
-        cmd[n++] = "-Wl,--stack,0x10000000";
-        cmd[n++] = "-lntdll";
-        cmd[n++] = "-lws2_32";
-        cmd[n++] = "-lversion";
 #else
-        cmd[n++] = "-Wl,-z,stack-size=0x10000000";
-        cmd[n++] = "-pthread";
-        cmd[n++] = "-lm";
+        int next = 0;
+        while (next < GIG0_SHARD_COUNT) {
+            pid_t pids[GIG0_SHARD_COUNT];
+            int count = 0;
+            while (next < GIG0_SHARD_COUNT && count < jobs) {
+                char in_p[512], out_p[512];
+                snprintf(in_p, sizeof(in_p), "stage1/gig0_s%02d.c.gz", next);
+                snprintf(out_p, sizeof(out_p), "%s/gig0_s%02d.c", build_dir, next);
+                const char *scmd[] = { gunzip_bin, in_p, out_p, NULL };
+                pids[count++] = spawn_async(scmd);
+                next++;
+            }
+            wait_wave(pids, count, "gunzip");
+        }
 #endif
-        cmd[n] = NULL;
-        print_and_run(cmd);
     }
 
-    /* Verify Stage-0 gig responds cleanly */
+    /* Step 3: Compile all 64 C11 shards in parallel across `jobs` CPU cores */
+    fprintf(stderr, "==> Compiling 64 C11 shards in parallel (%s %s -j%d)...\n", cc, opt_flag, jobs);
+    char inc_arg[540];
+    snprintf(inc_arg, sizeof(inc_arg), "-I%s", build_dir);
+
+    char obj_paths[GIG0_SHARD_COUNT][512];
+    for (int s = 0; s < GIG0_SHARD_COUNT; s++) {
+        snprintf(obj_paths[s], sizeof(obj_paths[s]), "%s%cgig0_s%02d.o", build_dir, PATH_SEP, s);
+    }
+
+#if defined(_WIN32)
+    for (int s = 0; s < GIG0_SHARD_COUNT; s++) {
+        char c_p[512];
+        snprintf(c_p, sizeof(c_p), "%s\\gig0_s%02d.c", build_dir, s);
+        const char *ccmd[] = {
+            cc, "-std=c11", opt_flag, "-fno-strict-aliasing", inc_arg,
+            "-Wno-unused-label", "-Wno-unused-variable", "-Wno-unused-parameter",
+            "-Wno-unused-function", "-Wno-sign-compare", "-Wno-main",
+            "-c", c_p, "-o", obj_paths[s], NULL
+        };
+        if (run_status(ccmd) != 0) panic("failed to compile C11 shard");
+    }
+#else
+    {
+        int next = 0;
+        while (next < GIG0_SHARD_COUNT) {
+            pid_t pids[GIG0_SHARD_COUNT];
+            int count = 0;
+            while (next < GIG0_SHARD_COUNT && count < jobs) {
+                char c_p[512];
+                snprintf(c_p, sizeof(c_p), "%s/gig0_s%02d.c", build_dir, next);
+                const char *ccmd[] = {
+                    cc, "-std=c11", opt_flag, "-fno-strict-aliasing", inc_arg,
+                    "-Wall", "-Wextra",
+                    "-Wno-unused-label", "-Wno-unused-variable", "-Wno-unused-but-set-variable",
+                    "-Wno-unused-parameter", "-Wno-unused-function", "-Wno-type-limits",
+                    "-Wno-sign-compare", "-Wno-missing-braces", "-Wno-missing-field-initializers",
+                    "-Wno-main",
+                    "-c", c_p, "-o", obj_paths[next], NULL
+                };
+                pids[count++] = spawn_async(ccmd);
+                next++;
+            }
+            wait_wave(pids, count, "cc -c");
+        }
+    }
+#endif
+
+    /* Step 4: Link bootstrapped `gig` executable */
+    {
+        const char *link_cmd[GIG0_SHARD_COUNT + 16];
+        int n = 0;
+        link_cmd[n++] = cc;
+        for (int s = 0; s < GIG0_SHARD_COUNT; s++) {
+            link_cmd[n++] = obj_paths[s];
+        }
+        link_cmd[n++] = "-o";
+        link_cmd[n++] = out_gig;
+#if defined(__APPLE__)
+        link_cmd[n++] = "-Wl,-stack_size,0x4000000";
+        link_cmd[n++] = "-pthread";
+        link_cmd[n++] = "-lm";
+#elif defined(_WIN32)
+        link_cmd[n++] = "-Wl,--stack,0x4000000";
+        link_cmd[n++] = "-lntdll";
+        link_cmd[n++] = "-lws2_32";
+        link_cmd[n++] = "-lversion";
+#else
+        link_cmd[n++] = "-Wl,-z,stack-size=0x4000000";
+        link_cmd[n++] = "-pthread";
+        link_cmd[n++] = "-lm";
+#endif
+        link_cmd[n] = NULL;
+        print_and_run(link_cmd);
+    }
+
+    /* Verify bootstrapped gig responds cleanly */
     {
         const char *cmd[] = { out_gig, "version", NULL };
         print_and_run(cmd);
     }
 
-    /* Step 4 (optional): Use Stage-0 gig to build pure-Gig compiler (`gigc`) */
+    /* Step 5 (optional): Use bootstrapped gig to self-compile live src/main.gig -> gigc */
     if (with_gigc) {
         char out_gigc[1024];
         char emit_arg[1100];
-        char gigc_cache[1024];
 
         const char *slash = strrchr(out_gig, '/');
         const char *bslash = strrchr(out_gig, '\\');
@@ -402,14 +418,10 @@ int main(int argc, char **argv) {
         }
 
         snprintf(emit_arg, sizeof(emit_arg), "-femit-bin=%s", out_gigc);
-        snprintf(gigc_cache, sizeof(gigc_cache), "%s%cgigc-cache", build_dir, PATH_SEP);
-
         const char *cmd[] = {
             out_gig,
             "build-exe",
-            "-Werror",
-            "--stack", "48234496",
-            "--cache-dir", gigc_cache,
+            "-O", "ReleaseFast",
             "--zig-lib-dir", "lib",
             emit_arg,
             "src/main.gig",

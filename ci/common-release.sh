@@ -10,61 +10,44 @@ if [ -z "${GIG_TARGET:-}" ] || [ -z "${ARCHIVE_ID:-}" ]; then
 fi
 
 REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-ZIG="${ZIG:-$(command -v zig || true)}"
-if [ -z "$ZIG" ]; then
-  echo "error: host 'zig' compiler (0.17.1+) not found in PATH" >&2
-  exit 1
-fi
+CC_BIN="${CC:-cc}"
 
 if [ -z "${GIG_VERSION:-}" ]; then
-  GIG_VERSION="$(sed -n 's/.*\.version *= *"\([^"]*\)".*/\1/p' "$REPO_ROOT/build.zig.zon" | head -n 1)"
+  GIG_VERSION="$(sed -n 's/.*\.version *= *"\([^"]*\)".*/\1/p' "$REPO_ROOT/build.gig.zon" | head -n 1)"
 fi
 if [ -z "$GIG_VERSION" ]; then
-  echo "error: unable to determine GIG_VERSION from build.zig.zon" >&2
+  echo "error: unable to determine GIG_VERSION from build.gig.zon" >&2
   exit 1
 fi
 
-MCPU="${MCPU:-baseline}"
-OPTIMIZE="${OPTIMIZE:-ReleaseFast}"
 RELEASE_DIR="${RELEASE_DIR:-$REPO_ROOT/release/v$GIG_VERSION}"
 BUILD_ROOT="${BUILD_ROOT:-$REPO_ROOT/build-release}"
 STAGE_ROOT="$BUILD_ROOT/$ARCHIVE_ID"
 BUNDLE_NAME="gig-$ARCHIVE_ID-$GIG_VERSION"
 PREFIX_DIR="$STAGE_ROOT/$BUNDLE_NAME"
-LOCAL_CACHE_DIR="$STAGE_ROOT/.zig-cache"
-GLOBAL_CACHE_DIR="${GIG_ZIG_GLOBAL_CACHE_DIR:-$STAGE_ROOT/.zig-global-cache}"
+CMAKE_BUILD_DIR="$STAGE_ROOT/cmake-build"
 
 if [ -z "${JOBS:-}" ]; then
   JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 fi
 
 mkdir -p "$RELEASE_DIR" "$STAGE_ROOT"
-rm -rf "$PREFIX_DIR"
+rm -rf "$PREFIX_DIR" "$CMAKE_BUILD_DIR"
 
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
 
-EXTRA_STEPS=""
-if [ "$ARCHIVE_ID" = "x86_64-linux" ] && [ "$HOST_OS" = "Linux" ] && [ "$HOST_ARCH" = "x86_64" ]; then
-  EXTRA_STEPS="gigc"
-fi
+echo "==> Building $BUNDLE_NAME via C-only 64-shard bootstrap (CC=$CC_BIN, jobs=$JOBS)..."
+cmake -B "$CMAKE_BUILD_DIR" -S "$REPO_ROOT" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER="$CC_BIN" \
+  -DCMAKE_INSTALL_PREFIX="$PREFIX_DIR" \
+  -DGIG_FLAT=ON
+cmake --build "$CMAKE_BUILD_DIR" -j"$JOBS"
+cmake --install "$CMAKE_BUILD_DIR"
 
-echo "==> Building $BUNDLE_NAME (target=$GIG_TARGET, cpu=$MCPU, optimize=$OPTIMIZE)..."
-export ZIG_GLOBAL_CACHE_DIR="$GLOBAL_CACHE_DIR"
-# shellcheck disable=SC2086
-"$ZIG" build install $EXTRA_STEPS \
-  --prefix "$PREFIX_DIR" \
-  --cache-dir "$LOCAL_CACHE_DIR" \
-  -Dtarget="$GIG_TARGET" \
-  -Dcpu="$MCPU" \
-  -Doptimize="$OPTIMIZE" \
-  -Dstrip \
-  -Dflat \
-  -Dversion-string="$GIG_VERSION" \
-  -j"$JOBS"
-
-if [ -f "$PREFIX_DIR/gigc" ] && command -v strip >/dev/null 2>&1; then
-  strip "$PREFIX_DIR/gigc" || true
+if [ -f "$PREFIX_DIR/gig" ] && command -v strip >/dev/null 2>&1; then
+  strip "$PREFIX_DIR/gig" || true
 fi
 
 # Native smoke-verification when building for the current host
@@ -74,16 +57,9 @@ if [ "$ARCHIVE_ID" = "x86_64-linux" ] && [ "$HOST_OS" = "Linux" ] && [ "$HOST_AR
     echo "error: built gig reported version '$GOT_VER', expected '$GIG_VERSION'" >&2
     exit 1
   fi
-  if [ -x "$PREFIX_DIR/gigc" ]; then
-    GOT_GIGC_VER="$("$PREFIX_DIR/gigc" version)"
-    if [ "$GOT_GIGC_VER" != "$GIG_VERSION" ]; then
-      echo "error: built gigc reported version '$GOT_GIGC_VER', expected '$GIG_VERSION'" >&2
-      exit 1
-    fi
-  fi
   if [ "${RUN_TESTS:-0}" = "1" ]; then
-    echo "==> Running native compiler & language verification suites..."
-    (cd "$REPO_ROOT" && "$ZIG" build test-compiler-gig test-gig -Dno-lib -Dversion-string="$GIG_VERSION" -j"$JOBS")
+    echo "==> Running native CTest verification suites..."
+    ctest --test-dir "$CMAKE_BUILD_DIR" --output-on-failure -j"$JOBS"
   fi
 fi
 

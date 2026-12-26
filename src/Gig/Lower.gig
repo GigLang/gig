@@ -582,10 +582,26 @@ const Lowerer = struct {
 
     fn resolveDirectDeinitFn(val_ty: Type, explicit_fn: Air.Inst.Ref, ip: &InternPool) Air.Inst.Ref {
         if (explicit_fn != .none) return explicit_fn;
-        if (val_ty.deinitNav(ip)) |nav_idx| {
-            const nav = ip.getNav(nav_idx);
-            if (nav.val != .none) {
-                return Air.Inst.Ref.fromIntern(nav.val);
+        if (Check.isAffineType(val_ty, ip)) {
+            if (val_ty.deinitNav(ip)) |nav_idx| {
+                const nav = ip.getNav(nav_idx);
+                if (nav.val != .none) {
+                    var valid = val_ty.isUnique(ip);
+                    if (nav.ty != .none) {
+                        const fbase = ip.unwrapGigQual(nav.ty);
+                        if (ip.indexToKey(fbase) == .func_type) {
+                            const ft = ip.indexToKey(fbase).func_type;
+                            if (!ft.is_var_args and ft.param_types.len == 1 and ft.return_type == .void_type) {
+                                const p0 = ip.indexAt(ft.param_types, 0);
+                                valid = Type.fromInterned(p0).isUnique(ip) and
+                                    ip.unwrapGigQual(p0) == ip.unwrapGigQual(val_ty.toIntern());
+                            } else {
+                                valid = false;
+                            }
+                        }
+                    }
+                    if (valid) return Air.Inst.Ref.fromIntern(nav.val);
+                }
             }
         }
         return .none;
@@ -627,6 +643,7 @@ const Lowerer = struct {
         val_ref: Air.Inst.Ref,
         val_ty: Type,
         explicit_deinit: Air.Inst.Ref,
+        live_field_mask: u32,
         ip: &InternPool,
     ) Allocator.Error!(unique Lowerer, unique ArrayList(Air.Inst.Index)) {
         var l = move l_in;
@@ -650,7 +667,7 @@ const Lowerer = struct {
                 var then_list = ArrayList(Air.Inst.Index).init(l.gpa);
                 l, const pl_idx = try l.appendInst(.optional_payload, .{ .ty_op = .{ .ty = child_ty, .operand = val_ref } });
                 then_list = try then_list.append(pl_idx);
-                l, then_list = try l.emitDropOfValue(move then_list, pl_idx.toRef(), child_ty, .none, ip);
+                l, then_list = try l.emitDropOfValue(move then_list, pl_idx.toRef(), child_ty, .none, 0, ip);
                 if (then_list.len > 1) {
                     l, out = try l.emitGuardedSubBody(move out, is_nn.toRef(), then_list.items());
                 }
@@ -663,25 +680,80 @@ const Lowerer = struct {
                 var then_list = ArrayList(Air.Inst.Index).init(l.gpa);
                 l, const pl_idx = try l.appendInst(.unwrap_errunion_payload, .{ .ty_op = .{ .ty = pl_ty, .operand = val_ref } });
                 then_list = try then_list.append(pl_idx);
-                l, then_list = try l.emitDropOfValue(move then_list, pl_idx.toRef(), pl_ty, .none, ip);
+                l, then_list = try l.emitDropOfValue(move then_list, pl_idx.toRef(), pl_ty, .none, 0, ip);
                 if (then_list.len > 1) {
                     l, out = try l.emitGuardedSubBody(move out, is_ok.toRef(), then_list.items());
                 }
             },
             .struct_type => {
                 const st = ip.loadStructType(base);
+                if (st.layout == .@"packed") return .{ move l, move out };
                 var fi = st.field_types.len;
                 while (fi > 0) {
                     fi -= 1;
+                    if (fi < 64 and ((st.comptime_bits >> @intCast(fi)) & 1) != 0) continue;
+                    if (live_field_mask != 0 and fi < 32 and ((live_field_mask >> @intCast(fi)) & 1) == 0) continue;
                     const ft_ip = ip.indexAt(st.field_types, fi);
                     if (ft_ip == .none) continue;
+                    const fty = Type.fromInterned(ft_ip);
+                    const f_deinit = resolveDirectDeinitFn(fty, .none, ip);
+                    if (!Check.isAffineType(fty, ip) and !(val_ty.isUnique(ip) and !fty.isFrozen(ip) and f_deinit != .none)) continue;
+                    l, const sf_pl = try l.appendExtra(@backingInt(val_ref));
+                    l, _ = try l.appendExtra(@intCast(fi));
+                    l, const fv_idx = try l.appendInst(.struct_field_val, .{ .ty_pl = .{ .ty = fty, .payload = sf_pl } });
+                    out = try out.append(fv_idx);
+                    l, out = try l.emitDropOfValue(move out, fv_idx.toRef(), fty, f_deinit, 0, ip);
+                }
+            },
+            .tuple_type => |tup| {
+                var fi = tup.types.len;
+                while (fi > 0) {
+                    fi -= 1;
+                    if (live_field_mask != 0 and fi < 32 and ((live_field_mask >> @intCast(fi)) & 1) == 0) continue;
+                    const ft_ip = ip.indexAt(tup.types, fi);
                     const fty = Type.fromInterned(ft_ip);
                     if (!Check.isAffineType(fty, ip)) continue;
                     l, const sf_pl = try l.appendExtra(@backingInt(val_ref));
                     l, _ = try l.appendExtra(@intCast(fi));
                     l, const fv_idx = try l.appendInst(.agg_field_val, .{ .ty_pl = .{ .ty = fty, .payload = sf_pl } });
                     out = try out.append(fv_idx);
-                    l, out = try l.emitDropOfValue(move out, fv_idx.toRef(), fty, .none, ip);
+                    l, out = try l.emitDropOfValue(move out, fv_idx.toRef(), fty, .none, 0, ip);
+                }
+            },
+            .union_type => {
+                const ut = ip.loadUnionType(base);
+                if (ut.tag_ty == .none) return .{ move l, move out };
+                const et = ip.loadEnumType(ip.unwrapGigQual(ut.tag_ty));
+                if (et.field_values.len < ut.field_types.len) return .{ move l, move out };
+                var got_tag = false;
+                var tag_int_ref: Air.Inst.Ref = .none;
+                var fi: usize = 0;
+                while (fi < ut.field_types.len) : (fi += 1) {
+                    const ft_ip = ip.indexAt(ut.field_types, fi);
+                    if (ft_ip == .none) continue;
+                    const fty = Type.fromInterned(ft_ip);
+                    const f_deinit = resolveDirectDeinitFn(fty, .none, ip);
+                    if (!Check.isAffineType(fty, ip) and !(val_ty.isUnique(ip) and !fty.isFrozen(ip) and f_deinit != .none)) continue;
+                    if (!got_tag) {
+                        l, const gt = try l.appendInst(.get_union_tag, .{ .ty_op = .{ .ty = Type.fromInterned(ut.tag_ty), .operand = val_ref } });
+                        out = try out.append(gt);
+                        l, const ti = try l.appendInst(.bit_cast, .{ .ty_op = .{ .ty = Type.fromInterned(et.tag_ty), .operand = gt.toRef() } });
+                        out = try out.append(ti);
+                        tag_int_ref = ti.toRef();
+                        got_tag = true;
+                    }
+                    const expected_tag = Air.Inst.Ref.fromIntern(ip.indexAt(et.field_values, fi));
+                    l, const is_match = try l.appendInst(.cmp_eq, .{ .bin_op = .{ .lhs = tag_int_ref, .rhs = expected_tag } });
+                    out = try out.append(is_match);
+                    var then_list = ArrayList(Air.Inst.Index).init(l.gpa);
+                    l, const sf_pl = try l.appendExtra(@backingInt(val_ref));
+                    l, _ = try l.appendExtra(@intCast(fi));
+                    l, const fv_idx = try l.appendInst(.struct_field_val, .{ .ty_pl = .{ .ty = fty, .payload = sf_pl } });
+                    then_list = try then_list.append(fv_idx);
+                    l, then_list = try l.emitDropOfValue(move then_list, fv_idx.toRef(), fty, f_deinit, 0, ip);
+                    if (then_list.len > 1) {
+                        l, out = try l.emitGuardedSubBody(move out, is_match.toRef(), then_list.items());
+                    }
                 }
             },
             else => {},
@@ -938,7 +1010,7 @@ const Lowerer = struct {
                             then_insts = try then_insts.append(ld_val);
                             drop_val = ld_val.toRef();
                         }
-                        l, then_insts = try l.emitDropOfValue(move then_insts, drop_val, val_ty, deinit_fn, ip);
+                        l, then_insts = try l.emitDropOfValue(move then_insts, drop_val, val_ty, deinit_fn, 0, ip);
                         l, const then_br = try l.appendInst(.br, .{ .br = .{ .block_inst = inst, .operand = .void_value } });
                         then_insts = try then_insts.append(then_br);
 
@@ -978,7 +1050,7 @@ const Lowerer = struct {
                         kept = try kept.append(ld_val);
                         drop_val = ld_val.toRef();
                     }
-                    l, kept = try l.emitDropOfValue(move kept, drop_val, val_ty, deinit_fn, ip);
+                    l, kept = try l.emitDropOfValue(move kept, drop_val, val_ty, deinit_fn, flag_id, ip);
                 },
 
                 .bit_cast => {

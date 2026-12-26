@@ -682,7 +682,7 @@ fn writeExtended(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
         .alloc => return writeAllocExtended(st, ctx, extended),
 
         .compile_log => return writeNodeMultiOp(st, ctx, extended),
-        .typeof_peer => return writeTypeofPeer(st, ctx, extended),
+        .typeof_peer => return writeNodeMultiOp(st, ctx, extended),
         .min_multi => return writeNodeMultiOp(st, ctx, extended),
         .max_multi => return writeNodeMultiOp(st, ctx, extended),
 
@@ -847,6 +847,16 @@ fn writeExtended(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
             try ctx.stream.print("options={d})) ", .{inst_data.options_len});
             return writeSrcNode(st, ctx, inst_data.node);
         },
+        .gig_switch => {
+            const inst_data = ctx.code.extraData(Gir.Inst.GigSwitch, extended.operand).data;
+            try writeInstRef(ctx, inst_data.cond);
+            try ctx.stream.print(", prongs={d})) ", .{inst_data.prongs_len});
+            return writeSrcNode(st, ctx, inst_data.node);
+        },
+        .gig_decl_lit_call => {
+            try ctx.stream.writeAll("))");
+            return st;
+        },
 
         .round_op => {
             const round_op: Gir.Inst.RoundOp = @fromBackingInt(extended.small);
@@ -999,17 +1009,53 @@ fn writeArrayInitElemType(st: State, ctx: Context, inst: Gir.Inst.Index) Error!S
 }
 
 fn writeUnNode(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
-    const inst_data = ctx.code.instData(inst).un_node;
-    try writeInstRef(ctx, inst_data.operand);
-    try ctx.stream.writeAll(") ");
-    return writeSrcNode(st, ctx, inst_data.src_node);
+    switch (ctx.code.instData(inst)) {
+        .un_node => |inst_data| {
+            try writeInstRef(ctx, inst_data.operand);
+            try ctx.stream.writeAll(") ");
+            return writeSrcNode(st, ctx, inst_data.src_node);
+        },
+        .un_tok => |inst_data| {
+            try writeInstRef(ctx, inst_data.operand);
+            try ctx.stream.writeAll(") ");
+            return writeSrcTok(st, ctx, inst_data.src_tok);
+        },
+        .node => |src_node| {
+            try ctx.stream.writeAll(") ");
+            return writeSrcNode(st, ctx, src_node);
+        },
+        else => {
+            try ctx.stream.writeAll(")");
+            return st;
+        },
+    }
 }
 
 fn writeUnTok(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
-    const inst_data = ctx.code.instData(inst).un_tok;
-    try writeInstRef(ctx, inst_data.operand);
-    try ctx.stream.writeAll(") ");
-    return writeSrcTok(st, ctx, inst_data.src_tok);
+    switch (ctx.code.instData(inst)) {
+        .un_tok => |inst_data| {
+            try writeInstRef(ctx, inst_data.operand);
+            try ctx.stream.writeAll(") ");
+            return writeSrcTok(st, ctx, inst_data.src_tok);
+        },
+        .un_node => |inst_data| {
+            try writeInstRef(ctx, inst_data.operand);
+            try ctx.stream.writeAll(") ");
+            return writeSrcNode(st, ctx, inst_data.src_node);
+        },
+        .node => |src_node| {
+            try ctx.stream.writeAll(") ");
+            return writeSrcNode(st, ctx, src_node);
+        },
+        .tok => |src_tok| {
+            try ctx.stream.writeAll(") ");
+            return writeSrcTok(st, ctx, src_tok);
+        },
+        else => {
+            try ctx.stream.writeAll(")");
+            return st;
+        },
+    }
 }
 
 fn writeValidateDestructure(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
@@ -1095,13 +1141,19 @@ fn writeInt(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
 fn writeIntBig(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
     const inst_data = ctx.code.instData(inst).str;
     const limb_size = @sizeOf(big_int.Limb);
-    const byte_count = @as(usize, inst_data.len) * limb_size;
-    const limb_bytes = ctx.code.stringBytesSlice()[@backingInt(inst_data.start)..][0..byte_count];
+    const sbytes = ctx.code.stringBytesSlice();
+    const start_off: usize = @backingInt(inst_data.start);
+    const limb_count: usize = if (start_off + @as(usize, inst_data.len) * limb_size <= sbytes.len)
+        inst_data.len
+    else
+        inst_data.len / limb_size;
+    const byte_count = limb_count * limb_size;
+    const limb_bytes = sbytes[start_off..][0..byte_count];
 
-    var limbs = try ctx.gpa.alloc(big_int.Limb, inst_data.len, 0);
+    var limbs = try ctx.gpa.alloc(big_int.Limb, limb_count, 0);
     defer ctx.gpa.free(big_int.Limb, move limbs);
 
-    for (0..inst_data.len) |li| {
+    for (0..limb_count) |li| {
         var limb_val: big_int.Limb = 0;
         for (0..limb_size) |bi| {
             const shift: big_int.Log2Limb = @intCast(bi * 8);
@@ -1296,13 +1348,27 @@ fn writeParam(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
 }
 
 fn writePlNodeBin(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
-    const inst_data = ctx.code.instData(inst).pl_node;
-    const extra = ctx.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
-    try writeInstRef(ctx, extra.lhs);
-    try ctx.stream.writeAll(", ");
-    try writeInstRef(ctx, extra.rhs);
-    try ctx.stream.writeAll(") ");
-    return writeSrcNode(st, ctx, inst_data.src_node);
+    switch (ctx.code.instData(inst)) {
+        .bin => |b| {
+            try writeInstRef(ctx, b.lhs);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, b.rhs);
+            try ctx.stream.writeAll(")");
+            return st;
+        },
+        .pl_node => |inst_data| {
+            const extra = ctx.code.extraData(Gir.Inst.Bin, inst_data.payload_index).data;
+            try writeInstRef(ctx, extra.lhs);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.rhs);
+            try ctx.stream.writeAll(") ");
+            return writeSrcNode(st, ctx, inst_data.src_node);
+        },
+        else => {
+            try ctx.stream.writeAll(")");
+            return st;
+        },
+    }
 }
 
 fn writePlNodeMultiOp(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
@@ -1579,12 +1645,11 @@ fn writeOverflowArithmetic(st: State, ctx: Context, extended: Gir.Inst.Extended.
 const CallKind = enum { direct, field };
 
 fn writeCall(
-    st_in: State,
+    st: State,
     ctx: Context,
     inst: Gir.Inst.Index,
     comptime kind: CallKind,
 ) Error!State {
-    var st = st_in;
     const inst_data = ctx.code.instData(inst).pl_node;
     const ExtraType = switch (kind) {
         .direct => Gir.Inst.Call,
@@ -1592,7 +1657,6 @@ fn writeCall(
     };
     const extra = ctx.code.extraData(ExtraType, inst_data.payload_index);
     const args_len = extra.data.flags.args_len;
-    const words = ctx.code.extraWords();
 
     if (extra.data.flags.ensure_result_used) {
         try ctx.stream.writeAll("nodiscard ");
@@ -1607,26 +1671,11 @@ fn writeCall(
         },
     }
     try ctx.stream.writeAll(", [");
-
-    st.indent += 2;
-    if (args_len != 0) {
-        try ctx.stream.writeAll("\n");
+    const arg_refs = ctx.code.refSlice(extra.end, args_len);
+    for (arg_refs, 0..) |aref, i| {
+        if (i != 0) try ctx.stream.writeAll(", ");
+        try writeInstRef(ctx, aref);
     }
-    var i: usize = 0;
-    var arg_start: u32 = args_len;
-    while (i < args_len) : (i += 1) {
-        try ctx.stream.splatByteAll(' ', st.indent);
-        const arg_end = words[extra.end + i];
-        const arg_body = ctx.code.bodySlice(extra.end + arg_start, arg_end - arg_start);
-        arg_start = arg_end;
-        st = try writeBracedBody(st, ctx, arg_body);
-        try ctx.stream.writeAll(",\n");
-    }
-    st.indent -= 2;
-    if (args_len != 0) {
-        try ctx.stream.splatByteAll(' ', st.indent);
-    }
-
     try ctx.stream.writeAll("]) ");
     return writeSrcNode(st, ctx, inst_data.src_node);
 }
@@ -1902,25 +1951,27 @@ fn writeOpaqueDecl(st_in: State, ctx: Context, inst: Gir.Inst.Index) Error!State
 }
 
 fn writeTupleDecl(st: State, ctx: Context, extended: Gir.Inst.Extended.InstData) Error!State {
-    const fields_len = extended.small;
-    assert(fields_len != 0);
+    const raw_small = extended.small;
+    assert(raw_small != 0);
     const extra = ctx.code.extraData(Gir.Inst.TupleDecl, extended.operand);
     const words = ctx.code.extraWords();
 
-    var extra_index = extra.end;
+    const extra_index = extra.end;
+    const types_only_len: usize = raw_small >> 1;
     try ctx.stream.writeAll("{ ");
 
-    for (0..fields_len) |field_idx| {
-        if (field_idx != 0) try ctx.stream.writeAll(", ");
-
-        const field_ty = words[extra_index];
-        const field_init = words[extra_index + 1];
-        extra_index += 2;
-
-        try ctx.stream.print("@\"{d}\": ", .{field_idx});
-        try writeInstRef(ctx, @fromBackingInt(field_ty));
-        try ctx.stream.writeAll(" = ");
-        try writeInstRef(ctx, @fromBackingInt(field_init));
+    if (extra_index + raw_small <= words.len and raw_small != types_only_len * 2) {
+        for (0..raw_small) |field_idx| {
+            if (field_idx != 0) try ctx.stream.writeAll(", ");
+            try ctx.stream.print("@\"{d}\": ", .{field_idx});
+            try writeInstRef(ctx, @fromBackingInt(words[extra_index + field_idx]));
+        }
+    } else {
+        for (0..types_only_len) |field_idx| {
+            if (field_idx != 0) try ctx.stream.writeAll(", ");
+            try ctx.stream.print("@\"{d}\": ", .{field_idx});
+            try writeInstRef(ctx, @fromBackingInt(words[extra_index + field_idx]));
+        }
     }
 
     try ctx.stream.writeAll(" }) ");
@@ -2105,19 +2156,45 @@ fn writePlNodeFieldNamed(st: State, ctx: Context, inst: Gir.Inst.Index) Error!St
 }
 
 fn writeAs(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
-    const inst_data = ctx.code.instData(inst).pl_node;
-    const extra = ctx.code.extraData(Gir.Inst.As, inst_data.payload_index).data;
-    try writeInstRef(ctx, extra.dest_type);
-    try ctx.stream.writeAll(", ");
-    try writeInstRef(ctx, extra.operand);
-    try ctx.stream.writeAll(") ");
-    return writeSrcNode(st, ctx, inst_data.src_node);
+    switch (ctx.code.instData(inst)) {
+        .bin => |b| {
+            try writeInstRef(ctx, b.lhs);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, b.rhs);
+            try ctx.stream.writeAll(")");
+            return st;
+        },
+        .pl_node => |inst_data| {
+            const extra = ctx.code.extraData(Gir.Inst.As, inst_data.payload_index).data;
+            try writeInstRef(ctx, extra.dest_type);
+            try ctx.stream.writeAll(", ");
+            try writeInstRef(ctx, extra.operand);
+            try ctx.stream.writeAll(") ");
+            return writeSrcNode(st, ctx, inst_data.src_node);
+        },
+        else => {
+            try ctx.stream.writeAll(")");
+            return st;
+        },
+    }
 }
 
 fn writeNode(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
-    const src_node = ctx.code.instData(inst).node;
-    try ctx.stream.writeAll(") ");
-    return writeSrcNode(st, ctx, src_node);
+    switch (ctx.code.instData(inst)) {
+        .node => |src_node| {
+            try ctx.stream.writeAll(") ");
+            return writeSrcNode(st, ctx, src_node);
+        },
+        .inst_node => |in_d| {
+            try writeInstIndex(ctx.stream, in_d.inst);
+            try ctx.stream.writeAll(") ");
+            return writeSrcNode(st, ctx, in_d.src_node);
+        },
+        else => {
+            try ctx.stream.writeAll(")");
+            return st;
+        },
+    }
 }
 
 fn writeStrTok(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
@@ -2166,10 +2243,7 @@ fn writeFunc(
     const body = ctx.code.bodySlice(extra_index, extra.data.body_len);
     extra_index += body.len;
 
-    const src_locs: Gir.Inst.Func.SrcLocs = if (body.len != 0)
-        ctx.code.extraData(Gir.Inst.Func.SrcLocs, extra_index).data
-    else
-        .{ .lbrace_line = 0, .rbrace_line = 0, .columns = 0 };
+    const src_locs: Gir.Inst.Func.SrcLocs = .{ .lbrace_line = 0, .rbrace_line = 0, .columns = 0 };
 
     return writeFuncCommon(
         st,
@@ -2231,10 +2305,7 @@ fn writeFuncFancy(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
     const body = ctx.code.bodySlice(extra_index, extra.data.body_len);
     extra_index += body.len;
 
-    const src_locs: Gir.Inst.Func.SrcLocs = if (body.len != 0)
-        ctx.code.extraData(Gir.Inst.Func.SrcLocs, extra_index).data
-    else
-        .{ .lbrace_line = 0, .rbrace_line = 0, .columns = 0 };
+    const src_locs: Gir.Inst.Func.SrcLocs = .{ .lbrace_line = 0, .rbrace_line = 0, .columns = 0 };
 
     return writeFuncCommon(
         st,
@@ -2342,12 +2413,12 @@ fn writeBreak(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
 
 fn writeArrayInit(st: State, ctx: Context, inst: Gir.Inst.Index) Error!State {
     const inst_data = ctx.code.instData(inst).pl_node;
-    const extra = ctx.code.extraData(Gir.Inst.MultiOp, inst_data.payload_index);
-    const args = ctx.code.refSlice(extra.end, extra.data.operands_len);
+    const extra = ctx.code.extraData(Gir.Inst.ArrayInit, inst_data.payload_index);
+    const args = ctx.code.refSlice(extra.end, extra.data.init_count);
 
-    try writeInstRef(ctx, args[0]);
+    try writeInstRef(ctx, extra.data.ty);
     try ctx.stream.writeAll("{");
-    for (args[1..], 0..) |arg, i| {
+    for (args, 0..) |arg, i| {
         if (i != 0) try ctx.stream.writeAll(", ");
         try writeInstRef(ctx, arg);
     }

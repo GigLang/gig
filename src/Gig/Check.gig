@@ -14,6 +14,7 @@ const math = std.math;
 const Allocator = mem.Allocator;
 const OwnedSlice = mem.OwnedSlice;
 const ArrayList = std.ArrayList;
+pub const SummaryMap = std.AutoHashMap(InternPool.Nav.Index, Gir.ReturnRegionDeps);
 
 const Air = @import("../Air.gig");
 const InternPool = @import("../InternPool.gig");
@@ -254,7 +255,7 @@ fn isAffineTypeDepth(ty: Type, ip: &InternPool, seen: &[32]InternPool.Index, dep
         },
         .struct_type => blk: {
             const st = ip.loadStructType(base);
-            if (st.options.must_consume or st.deinit_nav.unwrap() != null) break :blk true;
+            if (st.options.must_consume) break :blk true;
             var i: usize = 0;
             while (i < st.field_types.len) : (i += 1) {
                 if (i < 64 and ((st.comptime_bits >> @intCast(i)) & 1) != 0) continue;
@@ -265,7 +266,7 @@ fn isAffineTypeDepth(ty: Type, ip: &InternPool, seen: &[32]InternPool.Index, dep
         },
         .union_type => blk: {
             const ut = ip.loadUnionType(base);
-            if (ut.options.must_consume or ut.deinit_nav.unwrap() != null) break :blk true;
+            if (ut.options.must_consume) break :blk true;
             var i: usize = 0;
             while (i < ut.field_types.len) : (i += 1) {
                 const ft = ip.indexAt(ut.field_types, i);
@@ -743,6 +744,7 @@ const DropRecord = struct {
     ty: Type = Type.void,
     state: OwnershipState = .moved,
     payload: u32 = 0,
+    live_field_mask: u32 = 0,
 };
 
 const ConsumerEdge = struct {
@@ -1304,12 +1306,55 @@ fn analyzeBodyBackward(
                 lb = saveLiveAfter(move lb, inst, &cur_norm, &cur_drop);
                 cur_norm = clearBitInList(move cur_norm, inst_id, inst_count);
                 cur_drop = clearBitInList(move cur_drop, inst_id, inst_count);
-                cur_norm = markInstOperandBits(move cur_norm, air, inst, inst_count);
+                const is_drop_proj = switch (tag) {
+                    .struct_field_ptr,
+                    .struct_field_ptr_index_0,
+                    .struct_field_ptr_index_1,
+                    .struct_field_ptr_index_2,
+                    .struct_field_ptr_index_3,
+                    .struct_field_val,
+                    .agg_field_val,
+                    => isDropOnlyProjInBody(air, body, bi, inst),
+                    else => false,
+                };
+                if (is_drop_proj) {
+                    cur_drop = markInstOperandBits(move cur_drop, air, inst, inst_count);
+                } else {
+                    cur_norm = markInstOperandBits(move cur_norm, air, inst, inst_count);
+                }
             },
         }
     }
 
     return .{ move lb, .{ .normal = move cur_norm, .drop = move cur_drop } };
+}
+
+fn isDropOnlyProjInBody(air: &Air, body: []Air.Inst.Index, start_pos: usize, proj_inst: Air.Inst.Index) bool {
+    var cur_ref = proj_inst.toRef();
+    var k = start_pos + 1;
+    while (k < body.len) : (k += 1) {
+        const ni = body[k];
+        const ntag = air.instTag(ni);
+        const nd = air.instData(ni);
+        switch (ntag) {
+            .gig_drop => {
+                if (nd.pl_op.operand == cur_ref) return true;
+            },
+            .struct_field_ptr, .struct_field_val, .agg_field_val => {
+                const op = air.extraData(Air.StructField, nd.ty_pl.payload).data.struct_operand;
+                if (op == cur_ref) cur_ref = ni.toRef();
+            },
+            .struct_field_ptr_index_0,
+            .struct_field_ptr_index_1,
+            .struct_field_ptr_index_2,
+            .struct_field_ptr_index_3,
+            => {
+                if (nd.ty_op.operand == cur_ref) cur_ref = ni.toRef();
+            },
+            else => break,
+        }
+    }
+    return false;
 }
 
 fn computeLiveness(gpa: Allocator, air: &Air) region(gpa) Allocator.Error!unique Liveness {
@@ -1438,6 +1483,37 @@ const Checker = struct {
 
     fn totalPlaces(c: &Checker) usize {
         return c.inst_count + c.field_places.len;
+    }
+
+    fn recordReturnOrigin(c_in: unique Checker, orig: Origin) unique Checker {
+        if (c_in.fn_rdeps._pad == 0 and c_in.fn_rdeps.hasAnnotation()) return c_in;
+        const next_rdeps: Gir.ReturnRegionDeps = .{
+            .is_explicit = false,
+            ._pad = 1,
+            .direct = c_in.fn_rdeps.direct | orig.param_mask,
+            .deref = c_in.fn_rdeps.deref | orig.param_deref_mask,
+        };
+        return .{
+            .gpa = c_in.gpa,
+            .fn_ty = c_in.fn_ty,
+            .fn_rdeps = next_rdeps,
+            .inst_count = c_in.inst_count,
+            .diagnostics = move c_in.diagnostics,
+            .emitted = move c_in.emitted,
+            .place_named = move c_in.place_named,
+            .place_loop_depth = move c_in.place_loop_depth,
+            .place_types = move c_in.place_types,
+            .field_places = move c_in.field_places,
+            .inst_field_place = move c_in.inst_field_place,
+            .local_slot_root = move c_in.local_slot_root,
+            .slot_envs = move c_in.slot_envs,
+            .binding_ptrs = move c_in.binding_ptrs,
+            .block_targets = move c_in.block_targets,
+            .loop_targets = move c_in.loop_targets,
+            .drop_records = move c_in.drop_records,
+            .consumers = move c_in.consumers,
+            .liveness = move c_in.liveness,
+        };
     }
 
     fn setPlaceNamed(c_in: unique Checker, idx: usize, val: bool) unique Checker {
@@ -1893,6 +1969,79 @@ const Checker = struct {
         return null;
     }
 
+    fn computeCompositeLiveFieldMask(c: &Checker, state: &PathState, place: u32, ty: Type, ip: &InternPool) u32 {
+        const base = ip.unwrapGigQual(ty.toIntern());
+        var mask: u32 = 0;
+        switch (ip.indexToKey(base)) {
+            .struct_type => {
+                const st = ip.loadStructType(base);
+                var fi: usize = 0;
+                while (fi < st.field_types.len) : (fi += 1) {
+                    if (fi < 64 and ((st.comptime_bits >> @intCast(fi)) & 1) != 0) continue;
+                    const ft_ip = ip.indexAt(st.field_types, fi);
+                    if (ft_ip == .none) continue;
+                    const fty = Type.fromInterned(ft_ip);
+                    const needs = isAffineType(fty, ip) or (ty.isUnique(ip) and !fty.isFrozen(ip) and fty.deinitNav(ip) != null);
+                    if (!needs) continue;
+                    var moved_field = false;
+                    for (c.field_places.items(), 0..) |fp, idx| {
+                        if (fp.parent == place and fp.field_index == @as(u32, @intCast(fi))) {
+                            const kid: u32 = @intCast(c.inst_count + idx);
+                            const keff, _ = c.effectiveState(state, kid);
+                            if (keff == .moved or keff == .empty or keff == .uninitialized) {
+                                moved_field = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (!moved_field) {
+                        if (fi < 32) mask |= @as(u32, 1) << @intCast(fi) else mask |= 0x8000_0000;
+                    }
+                }
+            },
+            .tuple_type => |tup| {
+                var fi: usize = 0;
+                while (fi < tup.types.len) : (fi += 1) {
+                    const ft_ip = ip.indexAt(tup.types, fi);
+                    const fty = Type.fromInterned(ft_ip);
+                    if (!isAffineType(fty, ip)) continue;
+                    var moved_field = false;
+                    for (c.field_places.items(), 0..) |fp, idx| {
+                        if (fp.parent == place and fp.field_index == @as(u32, @intCast(fi))) {
+                            const kid: u32 = @intCast(c.inst_count + idx);
+                            const keff, _ = c.effectiveState(state, kid);
+                            if (keff == .moved or keff == .empty or keff == .uninitialized) {
+                                moved_field = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (!moved_field) {
+                        if (fi < 32) mask |= @as(u32, 1) << @intCast(fi) else mask |= 0x8000_0000;
+                    }
+                }
+            },
+            else => {},
+        }
+        return mask;
+    }
+
+    fn forgetPlaceSubtree(c: &Checker, state_in: unique PathState, place: u32) region(state_in) unique PathState {
+        var st = move state_in;
+        if (place < st.places.len) {
+            st = st.setPlace(place, .{});
+        }
+        var idx: usize = 0;
+        while (idx < c.field_places.len) : (idx += 1) {
+            const fp = c.field_places.get(idx);
+            if (fp.parent == place) {
+                const kid: u32 = @intCast(c.inst_count + idx);
+                st = c.forgetPlaceSubtree(move st, kid);
+            }
+        }
+        return st;
+    }
+
     fn resetPlaceSubtree(c: &Checker, state_in: unique PathState, place: u32, new_state: OwnershipState) region(state_in) unique PathState {
         var st = move state_in;
         if (place < st.places.len) {
@@ -1909,7 +2058,7 @@ const Checker = struct {
             const fp = c.field_places.get(idx);
             if (fp.parent == place) {
                 const kid: u32 = @intCast(c.inst_count + idx);
-                st = c.resetPlaceSubtree(move st, kid, new_state);
+                st = c.forgetPlaceSubtree(move st, kid);
             }
         }
         return st;
@@ -2154,19 +2303,9 @@ const Checker = struct {
         const ty = air.typeOf(ref, ip);
         if (!isAffineType(ty, ip)) return .{ move c, move state };
 
+        _ = is_explicit_move_op;
         c = try c.checkNotMoved(air, ip, &state, ref, cur_inst, false);
         const place = c.placeOfInst(&state, @backingInt(idx));
-        const is_named = if (place < c.place_named.len) c.place_named.items()[place] else false;
-
-        if (is_named and !is_explicit_move_op) {
-            const msg = try std.fmt.allocPrint(
-                c.gpa,
-                "implicit copy of owned value of type '{f}'; use 'move' to transfer ownership",
-                .{ty.fmt(ip)},
-            );
-            c = try c.emitDiag(.implicit_copy, cur_inst, move msg, null, null);
-        }
-
         c = try c.checkNoLiveBorrow(&state, place, cur_inst, "move");
 
         state = try state.ensurePlacesLen(c.totalPlaces());
@@ -2246,12 +2385,7 @@ const Checker = struct {
             }
         }
         if (origin.local_depth > 0) {
-            if (is_fn_return) {
-                const msg = try c.gpa.dupe(u8, "reference to local stack allocation escapes function");
-                c = try c.emitDiag(.borrow_escape, at_inst, move msg, null, null);
-                return c;
-            }
-            if (origin.local_depth > dest_depth) {
+            if (is_fn_return or origin.local_depth > dest_depth) {
                 const msg = try c.gpa.dupe(u8, "reference to local stack allocation escapes its enclosing scope");
                 c = try c.emitDiag(.borrow_escape, at_inst, move msg, null, null);
                 return c;
@@ -2262,13 +2396,13 @@ const Checker = struct {
             while (bits != 0) : (bits &= bits - 1) {
                 const bid: u32 = @ctz(bits);
                 if (bid < c.inst_count and c.local_slot_root.items()[bid] != no_id) {
-                    const msg = try c.gpa.dupe(u8, "reference to local stack allocation escapes function");
+                    const msg = try c.gpa.dupe(u8, "reference to local stack allocation escapes its enclosing scope");
                     c = try c.emitDiag(.borrow_escape, at_inst, move msg, null, null);
                     return c;
                 }
             }
         }
-        if (is_fn_return and c.fn_rdeps.hasAnnotation()) {
+        if (is_fn_return and c.fn_rdeps._pad == 0 and c.fn_rdeps.hasAnnotation()) {
             const allowed_direct: u15 = c.fn_rdeps.direct;
             const allowed_deref: u15 = c.fn_rdeps.direct | c.fn_rdeps.deref;
             if ((origin.param_mask & ~allowed_direct) != 0) {
@@ -2302,7 +2436,9 @@ const Checker = struct {
         c: &Checker,
         air: &Air,
         ip: &InternPool,
+        summaries: ?&SummaryMap,
         state: &PathState,
+        callee_ref: Air.Inst.Ref,
         callee_ty: Type,
         ret_ty: Type,
         args: []Air.Inst.Ref,
@@ -2311,9 +2447,16 @@ const Checker = struct {
         const ret_has_borrow = containsBorrow(ret_ty, ip);
         if (!ret_has_task and !ret_has_borrow) return Origin.static;
 
-        const rdeps = callee_ty.fnReturnRegionDeps(ip);
-        const ret_payload_ty = unwrapErrOpt(ret_ty, ip);
-        const vtable_only_unique_ret = ret_payload_ty.isUnique(ip) and !containsDataBorrow(ret_ty, ip, 0) and !ret_has_task;
+        const explicit_rdeps = callee_ty.fnReturnRegionDeps(ip);
+        const inferred_rdeps: ?Gir.ReturnRegionDeps = if (!explicit_rdeps.hasAnnotation() and summaries != null) blk_sum: {
+            const cip = callee_ref.toInterned() orelse break :blk_sum null;
+            const cinner = Value.fromInterned(cip).unwrapGigVal(ip).toIntern();
+            if (ip.indexToKey(cinner) == .func) {
+                break :blk_sum summaries.?.get(ip.indexToKey(cinner).func.owner_nav);
+            }
+            break :blk_sum null;
+        } else null;
+        const vtable_only_ret = !containsDataBorrow(ret_ty, ip, 0) and !ret_has_task;
 
         var ret_origin = Origin.static;
         for (args, 0..) |arg_ref, arg_i| {
@@ -2329,21 +2472,26 @@ const Checker = struct {
             if (!containsBorrow(arg_ty, ip)) continue;
 
             const bit: u15 = if (arg_i < 15) (@as(u15, 1) << @intCast(arg_i)) else 0;
-            if (rdeps.hasAnnotation()) {
-                if ((rdeps.direct & bit) != 0) {
+            if (explicit_rdeps.hasAnnotation()) {
+                if ((explicit_rdeps.direct & bit) != 0) {
                     var contrib = arg_orig.withoutTask();
                     if (isPtrType(arg_ty, ip)) {
                         contrib = Origin.merge(contrib, c.pointeeOrigin(air, ip, state, arg_ref).withoutTask());
                     }
                     ret_origin = Origin.merge(ret_origin, contrib);
-                } else if ((rdeps.deref & bit) != 0) {
+                } else if ((explicit_rdeps.deref & bit) != 0) {
                     ret_origin = Origin.merge(ret_origin, c.pointeeOrigin(air, ip, state, arg_ref).withoutTask());
-                } else if (vtable_only_unique_ret and !containsDataBorrow(arg_ty, ip, 0)) {
+                }
+            } else if (inferred_rdeps) |inf| {
+                if ((inf.direct & bit) != 0) {
                     ret_origin = Origin.merge(ret_origin, arg_orig.withoutTask());
                 }
+                if ((inf.deref & bit) != 0) {
+                    ret_origin = Origin.merge(ret_origin, c.pointeeOrigin(air, ip, state, arg_ref).withoutTask());
+                }
             } else {
-                if (vtable_only_unique_ret) {
-                    if (!containsDataBorrow(arg_ty, ip, 0)) {
+                if (vtable_only_ret) {
+                    if (!isPtrType(arg_ty, ip) and !containsDataBorrow(arg_ty, ip, 0)) {
                         ret_origin = Origin.merge(ret_origin, arg_orig.withoutTask());
                     }
                 } else {
@@ -2534,10 +2682,15 @@ const Checker = struct {
         return .{ move c, move state };
     }
 
+    fn isDropOnlyProj(air: &Air, body: []Air.Inst.Index, start_pos: usize, proj_inst: Air.Inst.Index) bool {
+        return isDropOnlyProjInBody(air, body, start_pos, proj_inst);
+    }
+
     fn checkBody(
         c_in: unique Checker,
         air: &Air,
         ip: &InternPool,
+        summaries: ?&SummaryMap,
         body: []Air.Inst.Index,
         state_in: unique PathState,
         outer_tails: &ScopeTailView,
@@ -2552,8 +2705,7 @@ const Checker = struct {
 
             c = c.setPlaceLoopDepth(raw_i, state.loop_depth);
             if (c.inst_field_place.items()[raw_i] == no_id and tag != .arg and tag != .alloc and tag != .store and tag != .store_safe) {
-                state = c.resetPlaceSubtree(move state, raw_i, .uninitialized);
-                state = state.setPlace(raw_i, .{});
+                state = c.forgetPlaceSubtree(move state, raw_i);
             }
 
             switch (tag) {
@@ -2576,10 +2728,11 @@ const Checker = struct {
                 .alloc => {
                     const ptr_ty = data.ty;
                     const elem_ty = if (isPtrType(ptr_ty, ip)) ptr_ty.childType(ip) else ptr_ty;
+                    const is_const_spill = isPtrType(ptr_ty, ip) and ptr_ty.isConstPtr(ip);
 
                     c = c.setLocalSlotRoot(raw_i, raw_i);
-                    c = c.setBindingPtr(raw_i, true);
-                    c = c.setPlaceNamed(raw_i, true);
+                    c = c.setBindingPtr(raw_i, !is_const_spill);
+                    c = c.setPlaceNamed(raw_i, !is_const_spill);
                     if (!c.slot_envs.items()[raw_i].valid) {
                         const r_mask, const r_top = state.activeRegionMask();
                         const s_mask, const s_top = state.activeScopeMask();
@@ -2597,7 +2750,7 @@ const Checker = struct {
                     const loan_bit: u64 = if (raw_i < 64) (@as(u64, 1) << @intCast(raw_i)) else 0;
                     state = state.setOrigin(raw_i, .{ .local_depth = state.depth, .loan_bits = loan_bit });
 
-                    if (isAffineType(elem_ty, ip)) {
+                    if (!is_const_spill and isAffineType(elem_ty, ip)) {
                         state = c.resetPlaceSubtree(move state, raw_i, .live);
                     }
                 },
@@ -2620,6 +2773,12 @@ const Checker = struct {
                     const dst_ptr = data.bin_op.lhs;
                     const val_ref = data.bin_op.rhs;
                     const val_ty = air.typeOf(val_ref, ip);
+                    const dst_ptr_ty = air.typeOf(dst_ptr, ip);
+                    const is_const_spill = blk: {
+                        const d_idx = dst_ptr.toIndex() orelse break :blk false;
+                        if (air.instTag(d_idx) != .alloc) break :blk false;
+                        break :blk isPtrType(dst_ptr_ty, ip) and dst_ptr_ty.isConstPtr(ip);
+                    };
 
                     const is_undef = if (val_ref.toInterned()) |ip_idx|
                         Value.fromInterned(ip_idx).isUndef(ip)
@@ -2628,53 +2787,81 @@ const Checker = struct {
 
                     if (!is_undef) {
                         c = try c.checkNotMoved(air, ip, &state, val_ref, inst, false);
-                        c, state = try c.consumeAffineValue(air, ip, move state, val_ref, inst, false);
+                        if (!is_const_spill) {
+                            c, state = try c.consumeAffineValue(air, ip, move state, val_ref, inst, false);
+                        }
                     }
 
                     if (dst_ptr.toIndex()) |dst_idx| {
                         const dst_raw: u32 = @backingInt(dst_idx);
-                        const slot_root = if (c.local_slot_root.items()[dst_raw] != no_id)
-                            c.local_slot_root.items()[dst_raw]
-                        else
-                            dst_raw;
-
-                        const dst_place = c.placeOfInst(&state, dst_raw);
-                        c = try c.checkNoLiveBorrow(&state, dst_place, inst, "assign");
-
-                        const val_orig = c.originOf(air, ip, &state, val_ref);
-                        if (val_orig.loan_bits != 0 and c.loanMaskOverlaps(val_orig.loan_bits, dst_place)) {
-                            const msg = try c.gpa.dupe(u8, "cannot assign value that borrows from the assigned variable");
-                            c = try c.emitDiag(.borrow_conflict, inst, move msg, null, null);
-                        }
-
-                        if (slot_root < c.inst_count) {
-                            const senv = c.slot_envs.items()[slot_root];
-                            if (senv.valid and (!val_orig.isStatic() or containsBorrow(val_ty, ip) or containsTaskHandle(val_ty, ip))) {
-                                c = try c.checkOriginValidAt(
-                                    val_orig,
-                                    senv.depth,
-                                    senv.region_mask,
-                                    senv.exact_region,
-                                    senv.scope_mask,
-                                    senv.exact_scope,
-                                    senv.is_ret_ptr,
-                                    inst,
-                                );
+                        if (is_const_spill) {
+                            if (val_ref.toIndex()) |v_idx| {
+                                const v_place = c.placeOfInst(&state, @backingInt(v_idx));
+                                state = state.setAlias(dst_raw, v_place);
+                                var s_orig = state.origins.items()[dst_raw];
+                                if (v_place < 64) {
+                                    s_orig.loan_bits |= @as(u64, 1) << @intCast(v_place);
+                                }
+                                state = state.setOrigin(dst_raw, s_orig);
                             }
+                            const val_orig = c.originOf(air, ip, &state, val_ref);
                             state = state.setSlotOrigin(
-                                slot_root,
-                                Origin.merge(state.slot_origins.items()[slot_root], val_orig),
+                                dst_raw,
+                                Origin.merge(state.slot_origins.items()[dst_raw], val_orig),
                             );
-                            if (dst_raw != slot_root and dst_raw < c.inst_count) {
-                                state = state.setSlotOrigin(
-                                    dst_raw,
-                                    Origin.merge(state.slot_origins.items()[dst_raw], val_orig),
-                                );
-                            }
-                        }
+                        } else {
+                            const slot_root = if (c.local_slot_root.items()[dst_raw] != no_id)
+                                c.local_slot_root.items()[dst_raw]
+                            else
+                                dst_raw;
 
-                        if (!air.typeOf(dst_ptr, ip).isRawPtr(ip) and isAffineType(val_ty, ip)) {
-                            state = c.resetPlaceSubtree(move state, dst_place, if (is_undef) .uninitialized else .live);
+                            const dst_place = c.placeOfInst(&state, dst_raw);
+                            c = try c.checkNoLiveBorrow(&state, dst_place, inst, "assign");
+
+                            const val_orig = c.originOf(air, ip, &state, val_ref);
+                            if (val_orig.loan_bits != 0 and c.loanMaskOverlaps(val_orig.loan_bits, dst_place)) {
+                                const msg = try c.gpa.dupe(u8, "cannot assign value that borrows from the assigned variable");
+                                c = try c.emitDiag(.borrow_conflict, inst, move msg, null, null);
+                            }
+
+                            if (slot_root < c.inst_count) {
+                                const senv = c.slot_envs.items()[slot_root];
+                                if (senv.valid and senv.is_ret_ptr) {
+                                    c = c.recordReturnOrigin(val_orig);
+                                }
+                                if (senv.valid and (!val_orig.isStatic() or containsBorrow(val_ty, ip) or containsTaskHandle(val_ty, ip))) {
+                                    c = try c.checkOriginValidAt(
+                                        val_orig,
+                                        senv.depth,
+                                        senv.region_mask,
+                                        senv.exact_region,
+                                        senv.scope_mask,
+                                        senv.exact_scope,
+                                        senv.is_ret_ptr,
+                                        inst,
+                                    );
+                                }
+                                if (dst_raw == slot_root) {
+                                    state = state.setSlotOrigin(slot_root, val_orig);
+                                } else {
+                                    state = state.setSlotOrigin(
+                                        slot_root,
+                                        Origin.merge(state.slot_origins.items()[slot_root], val_orig),
+                                    );
+                                    if (dst_raw < c.inst_count) {
+                                        state = state.setSlotOrigin(
+                                            dst_raw,
+                                            Origin.merge(state.slot_origins.items()[dst_raw], val_orig),
+                                        );
+                                    }
+                                }
+                            }
+
+                            const dst_elem_ty = if (isPtrType(dst_ptr_ty, ip)) dst_ptr_ty.childType(ip) else val_ty;
+                            const prev_tracked = dst_place < state.places.len and state.places.items()[dst_place].tracked;
+                            if (!dst_ptr_ty.isRawPtr(ip) and (isAffineType(dst_elem_ty, ip) or isAffineType(val_ty, ip) or prev_tracked)) {
+                                state = c.resetPlaceSubtree(move state, dst_place, if (is_undef) .uninitialized else .live);
+                            }
                         }
                     }
                 },
@@ -2752,6 +2939,8 @@ const Checker = struct {
                         const is_parted = (place < state.places.len and state.places.items()[place].parted) or
                             c.hasMovedDescendant(&state, place) != null;
 
+                        var eff_for_rec = eff;
+                        var parted_live_mask: u32 = 0;
                         if (eff != .moved and eff != .empty and eff != .uninitialized and is_parted) {
                             if (is_must) {
                                 const msg = try std.fmt.allocPrint(
@@ -2760,13 +2949,30 @@ const Checker = struct {
                                     .{ty.fmt(ip)},
                                 );
                                 c = try c.emitDiag(.must_consume, inst, move msg, msite, "field moved here");
-                            } else {
+                            } else if (drop.deinit_fn != .none) {
                                 const msg = try std.fmt.allocPrint(
                                     c.gpa,
-                                    "cannot move a part out of value of type '{f}' that has a whole-value destructor",
+                                    "cannot move a field out of a value of type '{f}': it has a destructor ('deinit') that needs the whole value",
                                     .{ty.fmt(ip)},
                                 );
                                 c = try c.emitDiag(.partial_move, inst, move msg, msite, "field moved here");
+                            } else {
+                                const fmask = c.computeCompositeLiveFieldMask(&state, place, ty, ip);
+                                if (fmask == 0) {
+                                    eff_for_rec = .moved;
+                                } else {
+                                    eff_for_rec = .live;
+                                    parted_live_mask = fmask;
+                                }
+                                state = try state.ensurePlacesLen(c.totalPlaces());
+                                var pe_p = state.places.items()[place];
+                                pe_p.tracked = true;
+                                pe_p.state = .moved;
+                                pe_p.drop_site = inst;
+                                state = state.setPlace(place, pe_p);
+                                if (place < c.inst_count and c.local_slot_root.items()[place] == place) {
+                                    state = state.setSlotOrigin(place, Origin.static);
+                                }
                             }
                         } else switch (eff) {
                             .moved, .empty, .uninitialized => {},
@@ -2793,6 +2999,9 @@ const Checker = struct {
                                     pe.state = .moved;
                                     pe.drop_site = inst;
                                     state = state.setPlace(place, pe);
+                                    if (place < c.inst_count and c.local_slot_root.items()[place] == place) {
+                                        state = state.setSlotOrigin(place, Origin.static);
+                                    }
                                 }
                             },
                             .live, .partially_moved => {
@@ -2818,20 +3027,25 @@ const Checker = struct {
                                     pe.state = .moved;
                                     pe.drop_site = inst;
                                     state = state.setPlace(place, pe);
+                                    if (place < c.inst_count and c.local_slot_root.items()[place] == place) {
+                                        state = state.setSlotOrigin(place, Origin.static);
+                                    }
                                 }
                             },
                         }
 
                         var rec = c.drop_records.items()[raw_i];
                         if (rec.seen) {
-                            rec.state = OwnershipState.joinState(rec.state, eff);
+                            rec.state = OwnershipState.joinState(rec.state, eff_for_rec);
+                            rec.live_field_mask |= parted_live_mask;
                         } else {
                             rec = .{
                                 .seen = true,
                                 .place = place,
                                 .ty = ty,
-                                .state = eff,
+                                .state = eff_for_rec,
                                 .payload = data.pl_op.payload,
+                                .live_field_mask = parted_live_mask,
                             };
                         }
                         c = c.setDropRecord(raw_i, rec);
@@ -3059,7 +3273,7 @@ const Checker = struct {
 
                     const callee_ty = air.typeOf(extra.data.callee, ip);
                     const spawned_ret_ty = calleeReturnType(callee_ty, ip);
-                    var spawn_orig = c.computeCallReturnOrigin(air, ip, &state, callee_ty, spawned_ret_ty, spawn_args);
+                    var spawn_orig = c.computeCallReturnOrigin(air, ip, summaries, &state, extra.data.callee, callee_ty, spawned_ret_ty, spawn_args);
                     spawn_orig.scope_id = scope_id;
                     spawn_orig.scope_depth = scope_depth;
 
@@ -3141,7 +3355,7 @@ const Checker = struct {
                         c, state = try c.checkTailRemainingDrops(air, ip, move state, inst, &cur_tails);
                     }
 
-                    const ret_origin = c.computeCallReturnOrigin(air, ip, &state, callee_ty, ret_ty, call.args);
+                    const ret_origin = c.computeCallReturnOrigin(air, ip, summaries, &state, call.callee, callee_ty, ret_ty, call.args);
                     if (isAffineType(ret_ty, ip)) {
                         state = state.setPlace(raw_i, .{ .tracked = true, .state = .live });
                     }
@@ -3171,7 +3385,10 @@ const Checker = struct {
                     const res_ty: Type = if (tag == .struct_field_ptr) data.ty_pl.ty else data.ty_op.ty;
                     const child_ty = if (isPtrType(res_ty, ip)) res_ty.childType(ip) else res_ty;
 
-                    c = try c.checkNotMoved(air, ip, &state, parent_ref, inst, true);
+                    const drop_only = isDropOnlyProj(air, body, body_pos, inst);
+                    if (!drop_only) {
+                        c = try c.checkNotMoved(air, ip, &state, parent_ref, inst, true);
+                    }
 
                     var orig = c.originOf(air, ip, &state, parent_ref);
                     if (parent_ref.toIndex()) |p_idx| {
@@ -3189,11 +3406,11 @@ const Checker = struct {
                             state = state.setPointeeOrigin(raw_i, state.pointee_origins.items()[p_raw]);
                         }
 
-                        if (containsBorrow(res_ty, ip) and fp_id < 64) {
+                        if (!drop_only and containsBorrow(res_ty, ip) and fp_id < 64) {
                             orig.loan_bits = @as(u64, 1) << @intCast(fp_id);
                         }
                     }
-                    if (!orig.isStatic()) {
+                    if (!drop_only and !orig.isStatic()) {
                         state = state.setOrigin(raw_i, orig);
                     }
                 },
@@ -3201,9 +3418,12 @@ const Checker = struct {
                 .struct_field_val, .agg_field_val => {
                     const sf = air.extraData(Air.StructField, data.ty_pl.payload).data;
                     const res_ty = data.ty_pl.ty;
-                    c = try c.checkNotMoved(air, ip, &state, sf.struct_operand, inst, true);
+                    const drop_only = isDropOnlyProj(air, body, body_pos, inst);
+                    if (!drop_only) {
+                        c = try c.checkNotMoved(air, ip, &state, sf.struct_operand, inst, true);
+                    }
                     const orig = c.originOf(air, ip, &state, sf.struct_operand);
-                    if (!orig.isStatic()) {
+                    if (!drop_only and !orig.isStatic()) {
                         state = state.setOrigin(raw_i, orig);
                     }
                     if (isAffineType(res_ty, ip)) {
@@ -3348,6 +3568,33 @@ const Checker = struct {
                     }
                 },
 
+                .splat => {
+                    const op_ref = data.ty_op.operand;
+                    const res_ty = data.ty_op.ty;
+                    c = try c.checkNotMoved(air, ip, &state, op_ref, inst, false);
+                    const op_ty = air.typeOf(op_ref, ip);
+                    const sp_len = res_ty.arrayLen(ip);
+                    if (isAffineType(op_ty, ip)) {
+                        if (sp_len > 1) {
+                            const msg = try std.fmt.allocPrint(
+                                c.gpa,
+                                "cannot splat owned value of type '{f}' into multiple elements",
+                                .{op_ty.fmt(ip)},
+                            );
+                            c = try c.emitDiag(.implicit_copy, inst, move msg, null, null);
+                        } else if (sp_len == 1) {
+                            c, state = try c.consumeAffineValue(air, ip, move state, op_ref, inst, false);
+                        }
+                    }
+                    if (isAffineType(res_ty, ip)) {
+                        state = state.setPlace(raw_i, .{ .tracked = true, .state = .live });
+                    }
+                    const orig = c.originOf(air, ip, &state, op_ref);
+                    if (!orig.isStatic()) {
+                        state = state.setOrigin(raw_i, orig);
+                    }
+                },
+
                 .aggregate_init => {
                     const extra = air.extraData(Air.AggregateInit, data.ty_pl.payload);
                     const elems = air.refSlice(extra.end, extra.data.elems_len);
@@ -3408,7 +3655,7 @@ const Checker = struct {
                     }
 
                     state = with(move state, .{ .depth = state.depth + 1 });
-                    c, state, const body_div = try c.checkBody(air, ip, sub_body, move state, &next_tails);
+                    c, state, const body_div = try c.checkBody(air, ip, summaries, sub_body, move state, &next_tails);
                     state = with(move state, .{ .depth = state.depth - 1 });
 
                     c, const bt = c.popBlockTarget();
@@ -3549,6 +3796,7 @@ const Checker = struct {
                         break :blk c.originOf(air, ip, &state, op_ref);
                     } else c.originOf(air, ip, &state, op_ref);
 
+                    c = c.recordReturnOrigin(op_orig);
                     if (!op_orig.isStatic() or containsBorrow(op_ty, ip) or containsTaskHandle(op_ty, ip)) {
                         c = try c.checkOriginValidAt(op_orig, 0, 0, null, 0, null, true, inst);
                     }
@@ -3580,8 +3828,8 @@ const Checker = struct {
                     then_state = with(move then_state, .{ .depth = then_state.depth + 1 });
                     else_state = with(move else_state, .{ .depth = else_state.depth + 1 });
 
-                    c, then_state, const then_div = try c.checkBody(air, ip, cb.then_body, move then_state, &next_tails);
-                    c, else_state, const else_div = try c.checkBody(air, ip, cb.else_body, move else_state, &next_tails);
+                    c, then_state, const then_div = try c.checkBody(air, ip, summaries, cb.then_body, move then_state, &next_tails);
+                    c, else_state, const else_div = try c.checkBody(air, ip, summaries, cb.else_body, move else_state, &next_tails);
 
                     const cgpa = c.gpa;
                     if (!then_div and !else_div) {
@@ -3614,7 +3862,7 @@ const Checker = struct {
                         const sw_case = maybe_case orelse break;
                         var case_state = try entry_snap.clone();
                         case_state = with(move case_state, .{ .depth = case_state.depth + 1 });
-                        c, case_state, const div = try c.checkBody(air, ip, sw_case.body, move case_state, &next_tails);
+                        c, case_state, const div = try c.checkBody(air, ip, summaries, sw_case.body, move case_state, &next_tails);
                         if (!div) {
                             state = try c.joinArm(cgpa, move state, &case_state, all_div);
                             all_div = false;
@@ -3623,7 +3871,7 @@ const Checker = struct {
                     {
                         var else_state = try entry_snap.clone();
                         else_state = with(move else_state, .{ .depth = else_state.depth + 1 });
-                        c, else_state, const div = try c.checkBody(air, ip, it.elseBody(), move else_state, &next_tails);
+                        c, else_state, const div = try c.checkBody(air, ip, summaries, it.elseBody(), move else_state, &next_tails);
                         if (!div) {
                             state = try c.joinArm(cgpa, move state, &else_state, all_div);
                             all_div = false;
@@ -3665,7 +3913,7 @@ const Checker = struct {
                             .repeat_state = try head_state.clone(),
                         });
 
-                        c, iter_state, _ = try c.checkBody(air, ip, sub_body, move iter_state, &next_tails);
+                        c, iter_state, _ = try c.checkBody(air, ip, summaries, sub_body, move iter_state, &next_tails);
 
                         c, const lt = c.popLoopTarget();
 
@@ -3726,7 +3974,7 @@ const Checker = struct {
                             const sw_case = maybe_case orelse break;
                             var cs = try entry_state.clone();
                             cs = with(move cs, .{ .depth = cs.depth + 1 });
-                            c, cs, const div = try c.checkBody(air, ip, sw_case.body, move cs, &next_tails);
+                            c, cs, const div = try c.checkBody(air, ip, summaries, sw_case.body, move cs, &next_tails);
                             if (!div) {
                                 pass_out = try c.joinArm(cgpa, move pass_out, &cs, all_div);
                                 all_div = false;
@@ -3735,7 +3983,7 @@ const Checker = struct {
                         {
                             var es = try entry_state.clone();
                             es = with(move es, .{ .depth = es.depth + 1 });
-                            c, es, const div = try c.checkBody(air, ip, it.elseBody(), move es, &next_tails);
+                            c, es, const div = try c.checkBody(air, ip, summaries, it.elseBody(), move es, &next_tails);
                             if (!div) {
                                 pass_out = try c.joinArm(cgpa, move pass_out, &es, all_div);
                                 all_div = false;
@@ -3923,7 +4171,7 @@ const Checker = struct {
                     const err_body = air.bodySlice(ex.end, ex.data.body_len);
                     var err_state = try state.clone();
                     const empty_tails = ScopeTailView.empty();
-                    c, err_state, _ = try c.checkBody(air, ip, err_body, move err_state, &empty_tails);
+                    c, err_state, _ = try c.checkBody(air, ip, summaries, err_body, move err_state, &empty_tails);
 
                     c, state = try c.consumeAffineValue(air, ip, move state, eu_ref, inst, false);
                     const payload_ty = air.typeOfIndex(inst, ip);
@@ -3942,7 +4190,7 @@ const Checker = struct {
                     const err_body = air.bodySlice(ex.end, ex.data.body_len);
                     var err_state = try state.clone();
                     const empty_tails = ScopeTailView.empty();
-                    c, err_state, _ = try c.checkBody(air, ip, err_body, move err_state, &empty_tails);
+                    c, err_state, _ = try c.checkBody(air, ip, summaries, err_body, move err_state, &empty_tails);
 
                     var orig = c.originOf(air, ip, &state, ex.data.ptr);
                     if (ex.data.ptr.toIndex()) |ptr_idx| {
@@ -3997,11 +4245,53 @@ const Checker = struct {
     }
 };
 
+pub fn inferReturnSummary(
+    gpa: Allocator,
+    air: &Air,
+    ip: &InternPool,
+    fn_ty: Type,
+    summaries: &SummaryMap,
+) Allocator.Error!Gir.ReturnRegionDeps {
+    const explicit = fn_ty.fnReturnRegionDeps(ip);
+    if (explicit.hasAnnotation()) return explicit;
+    const ret_ty = calleeReturnType(fn_ty, ip);
+    if (!containsBorrow(ret_ty, ip)) {
+        return .{ .is_explicit = true, .direct = 0, .deref = 0 };
+    }
+    var c = try Checker.init(gpa, air, ip, fn_ty);
+    var state = try PathState.init(gpa, air.instCount(), c.totalPlaces());
+    const empty_tails = ScopeTailView.empty();
+    c, state, _ = try c.checkBody(air, ip, summaries, air.getMainBody(), move state, &empty_tails);
+    const out: Gir.ReturnRegionDeps = .{
+        .is_explicit = true,
+        .direct = c.fn_rdeps.direct,
+        .deref = c.fn_rdeps.deref,
+    };
+    var diags = move c.diagnostics;
+    while (diags.len > 0) {
+        diags, const opt_d = diags.pop();
+        const d: unique Diagnostic = (move opt_d).?;
+        d.deinit();
+    }
+    diags.deinit();
+    return out;
+}
+
 pub fn checkFunction(
     gpa: Allocator,
     air_in: unique Air,
     ip: &InternPool,
     fn_ty: Type,
+) region(gpa, air_in) Allocator.Error!unique CheckResult {
+    return checkFunctionWithSummaries(gpa, move air_in, ip, fn_ty, null);
+}
+
+pub fn checkFunctionWithSummaries(
+    gpa: Allocator,
+    air_in: unique Air,
+    ip: &InternPool,
+    fn_ty: Type,
+    summaries: ?&SummaryMap,
 ) region(gpa, air_in) Allocator.Error!unique CheckResult {
     var c = try Checker.init(gpa, &air_in, ip, fn_ty);
     var state = try PathState.init(gpa, air_in.instCount(), c.totalPlaces());
@@ -4015,14 +4305,14 @@ pub fn checkFunction(
         .len = 0,
     };
 
-    c, state, _ = try c.checkBody(&air_in, ip, air_in.getMainBody(), move state, &empty_tails);
+    c, state, _ = try c.checkBody(&air_in, ip, summaries, air_in.getMainBody(), move state, &empty_tails);
 
     var any_drop_rewrite = false;
     var r_i: usize = 0;
     while (r_i < c.drop_records.len) : (r_i += 1) {
         const rec = c.drop_records.get(r_i);
         if (!rec.seen) continue;
-        if (rec.state == .moved or rec.state == .empty or rec.state == .uninitialized or rec.state == .maybe_moved) {
+        if (rec.state == .moved or rec.state == .empty or rec.state == .uninitialized or rec.state == .maybe_moved or rec.live_field_mask != 0) {
             any_drop_rewrite = true;
             break;
         }
@@ -4081,7 +4371,11 @@ pub fn checkFunction(
                 extra = extra.set(rec.payload, Air.GigDrop.conditional);
                 extra = extra.set(rec.payload + 4, flag_id);
             },
-            .live, .partially_moved => {},
+            .live, .partially_moved => {
+                if (rec.live_field_mask != 0) {
+                    extra = extra.set(rec.payload + 4, rec.live_field_mask);
+                }
+            },
         }
     }
 
@@ -4371,12 +4665,15 @@ test "Pass A: clean move erases dead drop; use-after-move records move site" {
         try std.testing.expectEqual(@as(?Air.Inst.Index, i_mv_first), d.note_inst);
     }
 
-    // 3. Implicit copy without `gig_move`: returning `%arg0` directly without `gig_move` fails!
+    // 3. Implicit copy via `@splat(len >= 2)`: duplicating an owned `%arg0` fails!
     {
+        ip, const vec2_ty = try ip.get(.{ .vector_type = .{ .len = 2, .child = uniq_box.toIntern() } });
         var b = try AirBuilder.init(gpa);
         b, const i_arg = try b.addInst(.arg, .{ .arg = .{ .ty = uniq_box, .gir_param_index = 0 } });
-        b, const i_ret = try b.addInst(.ret, .{ .un_op = i_arg.toRef() });
-        const air = try b.finish(&.{ i_arg, i_ret });
+        b, const i_sp = try b.addInst(.splat, .{ .ty_op = .{ .ty = Type.fromInterned(vec2_ty), .operand = i_arg.toRef() } });
+        b, const i_ret = try b.addInst(.ret, .{ .un_op = .void_value });
+        _ = i_sp;
+        const air = try b.finish(&.{ i_arg, i_sp, i_ret });
 
         const res = try checkFunction(gpa, move air, &ip, fn_ty);
         try std.testing.expect(res.hasErrors());
@@ -4565,7 +4862,7 @@ test "Pass B: valid region(a) return borrow vs local stack escape and region blo
         try std.testing.expect(res.hasErrors());
         try std.testing.expectEqual(Kind.borrow_escape, res.diagnostics.items()[0].kind);
         try std.testing.expectEqualStrings(
-            "reference to local stack allocation escapes function",
+            "reference to local stack allocation escapes its enclosing scope",
             res.diagnostics.items()[0].message(),
         );
     }

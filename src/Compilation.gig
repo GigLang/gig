@@ -37,7 +37,10 @@ pub const BuildOptions = struct {
     optimize_mode: std.lang.Optimize = .debug,
     output_mode: std.lang.OutputMode = .Exe,
     is_test: bool = false,
+    test_filter: ?[]u8 = null,
     emit_c: bool = false,
+    emit_shards_dir: ?[]u8 = null,
+    shard_count: usize = 64,
     no_emit_bin: bool = false,
     verify_air: bool = false,
 };
@@ -65,6 +68,7 @@ pub const BuildResult = union(enum) {
 };
 
 pub const Error = Allocator.Error ||
+    std.fs.Dir.MakeError ||
     std.fs.File.OpenError ||
     std.fs.File.ReadError ||
     std.fs.File.WriteError ||
@@ -114,19 +118,52 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
     }
 
     // Resolve all entrypoints (`test` blocks, `main`, `export` / `pub` symbols)
+    var missing_exe_main = false;
     if (opts.is_test) {
-        const tnavs_copy = try gpa.dupe(InternPool.Nav.Index, zcu.test_navs.items());
-        defer gpa.free(InternPool.Nav.Index, move tnavs_copy);
-        for (tnavs_copy.asSlice()) |tnav| {
-            zcu, _ = try Sema.ensureNavResolved(move zcu, tnav);
+        var ti: usize = 0;
+        while (ti < zcu.test_navs.len) : (ti += 1) {
+            const tnav = zcu.test_navs.items()[ti];
+            if (opts.test_filter) |tf| {
+                const nav = zcu.ip.getNav(tnav);
+                const fqn = zcu.ip.getString(nav.fqn);
+                const fpath = if (nav.namespace != .none) zcu.getFile(zcu.getNamespace(nav.namespace).file_idx).pathSlice() else "";
+                if (mem.indexOf(u8, fqn, tf) == null and mem.indexOf(u8, fpath, tf) == null) continue;
+            }
+            zcu, const to = try Sema.ensureNavResolved(move zcu, tnav);
+            if (to == .ok) zcu = try Sema.ensureFuncValAirLowered(move zcu, to.ok);
         }
     } else if (opts.output_mode == .Exe) {
         if (zcu.main_nav.unwrap()) |mnav| {
-            zcu, _ = try Sema.ensureNavResolved(move zcu, mnav);
+            zcu, const mo = try Sema.ensureNavResolved(move zcu, mnav);
+            var wrapped_by_start = false;
+            if (mo == .ok and opts.lib_dir != null) {
+                const m_fty = zcu.ip.unwrapGigQual(zcu.ip.getNav(mnav).ty);
+                if (zcu.ip.indexToKey(m_fty) == .func_type and zcu.ip.indexToKey(m_fty).func_type.param_types.len > 0) {
+                    const start_path = try std.fmt.allocPrint(gpa, "{s}/std/start.gig", .{opts.lib_dir.?});
+                    defer gpa.free(u8, move start_path);
+                    zcu, const start_fi = try zcu.loadFileFromDisk(start_path.asSlice());
+                    zcu, _ = try Sema.registerFileDecls(move zcu, start_fi);
+                    const start_ns = zcu.getFile(start_fi).root_ns;
+                    if (start_ns != .none) {
+                        if (start_ns != .none) {
+                            if (zcu.getNamespace(start_ns).findDeclByBytes(&zcu.ip, "callMain")) |cm_nav| {
+                                zcu = Sema.setMainNav(move zcu, cm_nav.toOptional());
+                                zcu, const cmo = try Sema.ensureNavResolved(move zcu, cm_nav);
+                                if (cmo == .ok) zcu = try Sema.ensureFuncValAirLowered(move zcu, cmo.ok);
+                                wrapped_by_start = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!wrapped_by_start and mo == .ok) {
+                zcu = try Sema.ensureFuncValAirLowered(move zcu, mo.ok);
+            }
+            zcu = try resolveExportedNavsInRoot(gpa, move zcu, root_fidx, false);
         } else {
-            zcu = try zcu.addDiagnostic(root_fidx, 0, 0, 1, "root source file has no 'pub fn main'");
+            missing_exe_main = true;
+            zcu = try resolveExportedNavsInRoot(gpa, move zcu, root_fidx, opts.no_emit_bin);
         }
-        zcu = try resolveExportedNavsInRoot(gpa, move zcu, root_fidx, false);
     } else {
         zcu = try resolveExportedNavsInRoot(gpa, move zcu, root_fidx, true);
     }
@@ -150,11 +187,25 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
     }
     raw_fairs.deinit();
 
+    // Infer return-region summaries across unannotated functions (callees-before-callers order)
+    var summaries = GigCheck.SummaryMap.init(gpa);
+    var sum_pass: usize = 0;
+    while (sum_pass < 2) : (sum_pass += 1) {
+        var si = rev_fairs.len;
+        while (si > 0) {
+            si -= 1;
+            const fa_ref = &rev_fairs.items()[si];
+            const fty = Type.fromInterned(ip.getNav(fa_ref.nav).ty);
+            const sum = try GigCheck.inferReturnSummary(gpa, &fa_ref.air, &ip, fty, &summaries);
+            summaries = try summaries.put(fa_ref.nav, sum);
+        }
+    }
+
     while (rev_fairs.len > 0) {
         rev_fairs, const opt_fa = rev_fairs.pop();
         const fa = (move opt_fa).?;
         const fn_ty = Type.fromInterned(ip.getNav(fa.nav).ty);
-        const chk = try GigCheck.checkFunction(gpa, move fa.air, &ip, fn_ty);
+        const chk = try GigCheck.checkFunctionWithSummaries(gpa, move fa.air, &ip, fn_ty, &summaries);
         if (chk.hasErrors()) {
             var diags = move chk.diagnostics;
             chk.air.deinit();
@@ -162,7 +213,8 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
                 diags, const opt_d = diags.pop();
                 const d: unique GigCheck.Diagnostic = (move opt_d).?;
                 if (d.kind.isError()) {
-                    const msg_copy = try gpa.dupe(u8, d.message());
+                    const fn_name = ip.getString(ip.getNav(fa.nav).fqn);
+                    const msg_copy = try std.fmt.allocPrint(gpa, "in '{s}': {s}", .{ fn_name, d.message() });
                     const note_copy: ?unique OwnedSlice(u8) = if (d.noteMessage()) |nm|
                         try gpa.dupe(u8, nm)
                     else
@@ -213,13 +265,44 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
     }
     check_diags.deinit();
 
+    if (missing_exe_main and !zcu.hasErrors()) {
+        var has_c_main = false;
+        for (zcu.func_airs.items()) |*fa| {
+            if (mem.eql(u8, zcu.ip.getString(zcu.ip.getNav(fa.nav).name), "main") and zcu.ip.getNav(fa.nav).is_export) {
+                has_c_main = true;
+                break;
+            }
+        }
+        if (!has_c_main and (!opts.no_emit_bin or zcu.func_airs.len == 0)) {
+            zcu = try zcu.addDiagnostic(root_fidx, 0, 0, 1, "root source file has no 'pub fn main'");
+        }
+    }
+
     if (zcu.hasErrors()) {
         const eb = try zcu.intoErrorBundle();
         return .{ .compile_errors = move eb };
     }
 
-    const test_count = zcu.test_navs.len;
-    const c_src = if (opts.no_emit_bin and !opts.emit_c)
+    var active_test_navs = ArrayList(InternPool.Nav.Index).init(gpa);
+    if (opts.is_test) {
+        for (zcu.test_navs.items()) |tnav| {
+            const nav = zcu.ip.getNav(tnav);
+            if (opts.test_filter) |tf| {
+                const fqn = zcu.ip.getString(nav.fqn);
+                const fpath = if (nav.namespace != .none) zcu.getFile(zcu.getNamespace(nav.namespace).file_idx).pathSlice() else "";
+                if (mem.indexOf(u8, fqn, tf) == null and mem.indexOf(u8, fpath, tf) == null) continue;
+            }
+            if (nav.status == .fully_resolved and nav.ty != .none) {
+                active_test_navs = try active_test_navs.append(tnav);
+            }
+        }
+    }
+    const test_count = active_test_navs.len;
+    const effective_mode: std.lang.OutputMode = if (opts.is_test) .Exe else opts.output_mode;
+    const want_shards_dir = opts.emit_shards_dir != null;
+    const need_codegen = (!opts.no_emit_bin or opts.emit_c or want_shards_dir);
+
+    const c_src: unique OwnedSlice(u8) = if (!need_codegen)
         try gpa.dupe(u8, "")
     else blk: {
         var func_entries = ArrayList(link_c.FuncEntry).init(gpa);
@@ -239,31 +322,76 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
             }
         }
         const builtin_exts: []link_c.BuiltinExtern = if (opts.is_test) &.{.write} else &.{};
-        break :blk try link_c.emitCSource(gpa, &zcu.ip, &zcu.target, .{
+        const emit_opts: link_c.EmitOptions = .{
             .funcs = func_entries.items(),
             .extern_navs = extern_navs.items(),
             .builtin_externs = builtin_exts,
             .main_nav = if (opts.is_test) null else zcu.main_nav.unwrap(),
-            .test_navs = if (opts.is_test) zcu.test_navs.items() else &.{},
-            .output_mode = if (opts.is_test) .Exe else opts.output_mode,
-        });
-    };
+            .test_navs = active_test_navs.items(),
+            .output_mode = effective_mode,
+        };
 
-    if (!opts.no_emit_bin) {
-        if (opts.out_path) |out_p| {
-            if (opts.emit_c) {
-                try std.fs.cwd().writeFile(out_p, c_src.asSlice());
-            } else {
-                try link_c.buildBinaryWithSystemCc(
-                    gpa,
-                    c_src.asSlice(),
-                    out_p,
-                    opts.optimize_mode,
-                    if (opts.is_test) .Exe else opts.output_mode,
-                );
-            }
+        if (opts.emit_shards_dir) |sh_dir| {
+            const sharded = try link_c.emitShardedCSource(
+                gpa,
+                &zcu.ip,
+                &zcu.target,
+                emit_opts,
+                opts.shard_count,
+                "gig0_common.h",
+            );
+            defer sharded.deinit();
+            try link_c.writeShardsToDir(gpa, &sharded, sh_dir, "gig0", "gig0_common.h");
         }
-    }
+
+        const use_sharded_cc = (!opts.no_emit_bin and !opts.emit_c and opts.out_path != null and effective_mode != .Obj and func_entries.len >= 8 and opts.shard_count > 1);
+
+        if (opts.emit_c or (!opts.no_emit_bin and opts.out_path != null and !use_sharded_cc)) {
+            const emitted_c = try link_c.emitCSource(gpa, &zcu.ip, &zcu.target, emit_opts);
+            errdefer gpa.free(u8, move emitted_c);
+            if (!opts.no_emit_bin) {
+                if (opts.out_path) |out_p| {
+                    if (opts.emit_c) {
+                        try std.fs.cwd().writeFile(out_p, emitted_c.asSlice());
+                    } else {
+                        try link_c.buildBinaryWithSystemCc(
+                            gpa,
+                            emitted_c.asSlice(),
+                            out_p,
+                            opts.optimize_mode,
+                            effective_mode,
+                        );
+                    }
+                }
+            }
+            break :blk move emitted_c;
+        }
+
+        if (use_sharded_cc) {
+            const target_shards: usize = if (func_entries.len / 4 < opts.shard_count)
+                (if (func_entries.len / 4 < 2) 2 else func_entries.len / 4)
+            else
+                opts.shard_count;
+            const sharded = try link_c.emitShardedCSource(
+                gpa,
+                &zcu.ip,
+                &zcu.target,
+                emit_opts,
+                target_shards,
+                "gig_common.h",
+            );
+            defer sharded.deinit();
+            try link_c.buildShardedBinaryWithSystemCc(
+                gpa,
+                &sharded,
+                opts.out_path.?,
+                opts.optimize_mode,
+                effective_mode,
+                opts.shard_count,
+            );
+        }
+        break :blk try gpa.dupe(u8, "");
+    };
 
     return .{ .success = .{
         .alloc = gpa,
@@ -287,7 +415,8 @@ fn resolveExportedNavsInRoot(
     for (navs_copy.asSlice()) |nav_i| {
         const nav = zcu.ip.getNav(nav_i);
         if (nav.is_export or (include_pub and nav.is_pub)) {
-            zcu, _ = try Sema.ensureNavResolved(move zcu, nav_i);
+            zcu, const eo = try Sema.ensureNavResolved(move zcu, nav_i);
+            if (eo == .ok) zcu = try Sema.ensureFuncValAirLowered(move zcu, eo.ok);
         }
     }
     return move zcu;
@@ -437,13 +566,13 @@ test "Compilation end-to-end: Gig/Check rejects use-after-move and unconsumed mu
     try std.testing.expect(mc_res == .compile_errors);
 
     const escape_src =
-        \\pub fn dangling() &u32 {
-        \\    const x: u32 = 42;
+        \\pub fn dangling(v: u32) &u32 {
+        \\    const x: u32 = v;
         \\    return &x;
         \\}
         \\
         \\pub fn main() u8 {
-        \\    _ = dangling();
+        \\    _ = dangling(42);
         \\    return 0;
         \\}
         \\
