@@ -1,0 +1,1377 @@
+//! Renders a `Goir` tree to human-readable text (`-femit-goir` / `ast-check -t` on `.zon`).
+//!
+//! Pure-Gig implementation.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const ArrayList = std.ArrayList;
+const Writer = std.Io.Writer;
+
+const Ast = @import("frontend/Ast.gig");
+const Goir = @import("frontend/Goir.gig");
+const primitives = @import("frontend/primitives.gig");
+const support = @import("support.gig");
+const big_int = support.big_int;
+const source_util = support.source;
+
+pub const Error = Writer.Error || Allocator.Error;
+
+pub fn renderToWriter(
+    goir: &Goir,
+    tree: &Ast,
+    gpa: Allocator,
+    w: &Writer,
+) Error!void {
+    _ = tree;
+    assert(!goir.hasCompileErrors());
+
+    const bytes_per_node: usize = @sizeOf(Goir.Node.Repr.Tag) + @sizeOf(u32) + @sizeOf(Ast.Node.Index);
+    const node_bytes = goir.node_tags.len * bytes_per_node;
+    const extra_bytes = goir.extra.len * @sizeOf(u32);
+    const limb_bytes = goir.limbs.len * @sizeOf(big_int.Limb);
+    const string_bytes = goir.string_bytes.len;
+
+    try w.print(
+        \\# Nodes:              {} ({Bi})
+        \\# Extra Data Items:   {} ({Bi})
+        \\# BigInt Limbs:       {} ({Bi})
+        \\# String Table Bytes: {Bi}
+        \\# Total ZON Bytes:    {Bi}
+        \\
+    , .{
+        goir.node_tags.len,
+        node_bytes,
+        goir.extra.len,
+        extra_bytes,
+        goir.limbs.len,
+        limb_bytes,
+        string_bytes,
+        node_bytes + extra_bytes + limb_bytes + string_bytes,
+    });
+
+    try renderRoot(goir, gpa, w);
+}
+
+fn renderRoot(goir: &Goir, gpa: Allocator, w: &Writer) Error!void {
+    try renderNode(goir, gpa, w, .root, 0);
+    try w.writeByte('\n');
+}
+
+fn renderNode(
+    goir: &Goir,
+    gpa: Allocator,
+    w: &Writer,
+    node: Goir.Node.Index,
+    indent: u32,
+) Error!void {
+    try w.print("%{d} = ", .{@backingInt(node)});
+    switch (node.get(goir)) {
+        .true => try w.writeAll("true"),
+        .false => try w.writeAll("false"),
+        .null => try w.writeAll("null"),
+        .pos_inf => try w.writeAll("inf"),
+        .neg_inf => try w.writeAll("-inf"),
+        .nan => try w.writeAll("nan"),
+        .int_literal => |storage| switch (storage) {
+            .small => |x| try w.print("int({d})", .{x}),
+            .big => |x| {
+                const str = try x.toStringAlloc(gpa, 10, .lower);
+                defer gpa.free(u8, move str);
+                try w.print("int(big {s})", .{str.asSlice()});
+            },
+        },
+        .float_literal => |x| {
+            try w.writeAll("float(");
+            try writeFloatF128Decimal(x, gpa, w);
+            try w.writeByte(')');
+        },
+        .char_literal => |x| try w.print("char({d})", .{x}),
+        .enum_literal => |x| try w.print("enum_literal({f})", .{fmtIdP(x.get(goir))}),
+        .string_literal => |x| try w.print("str(\"{f}\")", .{source_util.fmtString(x)}),
+        .empty_literal => try w.writeAll("empty_literal(.{})"),
+        .array_literal => |vals| {
+            try w.writeAll("array_literal({");
+            const child_indent = indent + 1;
+            for (0..vals.len) |idx| {
+                try writeNewlineIndent(w, child_indent);
+                try renderNode(goir, gpa, w, vals.at(@intCast(idx)), child_indent);
+                try w.writeByte(',');
+            }
+            try writeNewlineIndent(w, indent);
+            try w.writeAll("})");
+        },
+        .struct_literal => |s| {
+            try w.writeAll("struct_literal({");
+            const child_indent = indent + 1;
+            for (s.names, 0..s.vals.len) |name, idx| {
+                try writeNewlineIndent(w, child_indent);
+                try w.print("[{f}] ", .{fmtIdP(name.get(goir))});
+                try renderNode(goir, gpa, w, s.vals.at(@intCast(idx)), child_indent);
+                try w.writeByte(',');
+            }
+            try writeNewlineIndent(w, indent);
+            try w.writeAll("})");
+        },
+    }
+}
+
+fn writeNewlineIndent(w: &Writer, indent: u32) Writer.Error!void {
+    try w.writeByte('\n');
+    try w.splatByteAll(' ', 2 * @as(usize, indent));
+}
+
+fn isValidId(bytes: []u8) bool {
+    if (bytes.len == 0) return false;
+    for (bytes, 0..) |c, i| {
+        switch (c) {
+            '_', 'a'...'z', 'A'...'Z' => {},
+            '0'...'9' => if (i == 0) return false,
+            else => return false,
+        }
+    }
+    return Ast.Token.getKeyword(bytes) == null;
+}
+
+pub const FormatId = struct {
+    bytes: []u8,
+    flags: Flags,
+
+    pub const Flags = struct {
+        allow_primitive: bool = false,
+        allow_underscore: bool = false,
+    };
+
+    pub fn format(ctx: FormatId, w: &Writer) Writer.Error!void {
+        const bytes = ctx.bytes;
+        if (isValidId(bytes) and
+            (ctx.flags.allow_primitive or !primitives.isPrimitive(bytes)) and
+            (ctx.flags.allow_underscore or !source_util.isUnderscore(bytes)))
+        {
+            return w.writeAll(bytes);
+        }
+        try w.writeAll("@\"");
+        try source_util.stringEscape(bytes, w);
+        try w.writeByte('"');
+    }
+};
+
+pub fn fmtId(bytes: []u8) FormatId {
+    return .{ .bytes = bytes, .flags = .{} };
+}
+
+pub fn fmtIdP(bytes: []u8) FormatId {
+    return .{ .bytes = bytes, .flags = .{ .allow_primitive = true } };
+}
+
+pub fn fmtIdPU(bytes: []u8) FormatId {
+    return .{ .bytes = bytes, .flags = .{ .allow_primitive = true, .allow_underscore = true } };
+}
+
+// ---- Shortest round-trip decimal formatting for `f128` (Burger-Dybvig) ----------------------------------
+
+const f128_mantissa_bits: u7 = 112;
+const f128_bias: i32 = 16383;
+
+fn bdTrim(list_in: unique ArrayList(u32)) unique ArrayList(u32) {
+    var len = list_in.len;
+    while (len > 0 and list_in.get(len - 1) == 0) : (len -= 1) {}
+    return list_in.shrinkRetainingCapacity(len);
+}
+
+fn bdSet128(gpa: Allocator, v: u128) Allocator.Error!unique ArrayList(u32) {
+    var list = try ArrayList(u32).initCapacity(gpa, 8);
+    var cur = v;
+    while (cur != 0) {
+        list = list.appendAssumeCapacity(@truncate(cur));
+        cur >>= 32;
+    }
+    return move list;
+}
+
+fn bdMulSmall(list_in: unique ArrayList(u32), m: u32) Allocator.Error!unique ArrayList(u32) {
+    if (m == 0) return list_in.clearRetainingCapacity();
+    if (m == 1 or list_in.len == 0) return move list_in;
+    var list = move list_in;
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while (i < list.len) : (i += 1) {
+        const prod = @as(u64, list.get(i)) * m + carry;
+        list = list.set(i, @truncate(prod));
+        carry = prod >> 32;
+    }
+    if (carry != 0) {
+        list = try list.append(@intCast(carry));
+    }
+    return move list;
+}
+
+fn bdShl(list_in: unique ArrayList(u32), shift_bits: u32) Allocator.Error!unique ArrayList(u32) {
+    if (shift_bits == 0 or list_in.len == 0) return move list_in;
+    var list = move list_in;
+    const word_shift: usize = shift_bits / 32;
+    const bit_shift: u5 = @intCast(shift_bits % 32);
+
+    if (bit_shift != 0) {
+        list = try bdMulSmall(move list, @as(u32, 1) << bit_shift);
+    }
+    if (word_shift != 0) {
+        const old_len = list.len;
+        list = try list.resize(old_len + word_shift, 0);
+        var idx = old_len;
+        while (idx > 0) {
+            idx -= 1;
+            list = list.set(idx + word_shift, list.get(idx));
+        }
+        var z: usize = 0;
+        while (z < word_shift) : (z += 1) {
+            list = list.set(z, 0);
+        }
+    }
+    return move list;
+}
+
+fn bdPow10Small(n: u32) u32 {
+    var acc: u32 = 1;
+    var i: u32 = 0;
+    while (i < n) : (i += 1) acc *= 10;
+    return acc;
+}
+
+fn bdMulPow10(list_in: unique ArrayList(u32), k_in: u32) Allocator.Error!unique ArrayList(u32) {
+    var list = move list_in;
+    var k = k_in;
+    while (k > 0) {
+        const step = @min(k, 9);
+        list = try bdMulSmall(move list, bdPow10Small(step));
+        k -= step;
+    }
+    return move list;
+}
+
+fn bdCmp(a: []u32, b: []u32) i32 {
+    var a_len = a.len;
+    while (a_len > 0 and a[a_len - 1] == 0) : (a_len -= 1) {}
+    var b_len = b.len;
+    while (b_len > 0 and b[b_len - 1] == 0) : (b_len -= 1) {}
+
+    if (a_len != b_len) return if (a_len > b_len) 1 else -1;
+    var i = a_len;
+    while (i > 0) {
+        i -= 1;
+        if (a[i] != b[i]) return if (a[i] > b[i]) 1 else -1;
+    }
+    return 0;
+}
+
+fn bdAdd(gpa: Allocator, a: []u32, b: []u32) Allocator.Error!unique ArrayList(u32) {
+    const max_len = @max(a.len, b.len);
+    var out = try ArrayList(u32).initCapacity(gpa, max_len + 1);
+    var carry: u64 = 0;
+    var i: usize = 0;
+    while (i < max_len) : (i += 1) {
+        const av: u64 = if (i < a.len) a[i] else 0;
+        const bv: u64 = if (i < b.len) b[i] else 0;
+        const sum = av + bv + carry;
+        out = out.appendAssumeCapacity(@truncate(sum));
+        carry = sum >> 32;
+    }
+    if (carry != 0) {
+        out = out.appendAssumeCapacity(@intCast(carry));
+    }
+    return bdTrim(move out);
+}
+
+fn bdSubInPlace(a_in: unique ArrayList(u32), b: []u32) unique ArrayList(u32) {
+    var a = move a_in;
+    var borrow: u64 = 0;
+    var i: usize = 0;
+    while (i < a.len) : (i += 1) {
+        const av: u64 = a.get(i);
+        const bv: u64 = if (i < b.len) b[i] else 0;
+        const diff = av -% bv -% borrow;
+        a = a.set(i, @truncate(diff));
+        borrow = (diff >> 32) & 1;
+    }
+    assert(borrow == 0);
+    return bdTrim(move a);
+}
+
+fn divRem10U128(v: u128) (u128, u8) {
+    const d3: u64 = @intCast(v >> 96);
+    const d2: u64 = @intCast((v >> 64) & 0xffff_ffff);
+    const d1: u64 = @intCast((v >> 32) & 0xffff_ffff);
+    const d0: u64 = @intCast(v & 0xffff_ffff);
+    const q3 = d3 / 10;
+    const r3 = ((d3 % 10) << 32) | d2;
+    const q2 = r3 / 10;
+    const r2 = ((r3 % 10) << 32) | d1;
+    const q1 = r2 / 10;
+    const r1 = ((r2 % 10) << 32) | d0;
+    const q0 = r1 / 10;
+    const rem: u8 = @intCast(r1 % 10);
+    const q: u128 = (@as(u128, q3) << 96) | (@as(u128, q2) << 64) | (@as(u128, q1) << 32) | @as(u128, q0);
+    return .{ q, rem };
+}
+
+fn formatU128Digits(v: u128) ([40]u8, usize) {
+    var rev: [40]u8 = @splat('0');
+    var len: usize = 0;
+    var cur = v;
+    while (true) {
+        cur, const d = divRem10U128(cur);
+        rev[len] = '0' + d;
+        len += 1;
+        if (cur == 0) break;
+    }
+    var out: [40]u8 = @splat('0');
+    var i: usize = 0;
+    while (i < len) : (i += 1) {
+        out[i] = rev[len - 1 - i];
+    }
+    return .{ out, len };
+}
+
+fn writeFloatF128Decimal(val: f128, gpa: Allocator, w: &Writer) Error!void {
+    const bits: u128 = @bitCast(val);
+    const sign = (bits >> 127) != 0;
+    const ieee_exp: i32 = @intCast((bits >> f128_mantissa_bits) & 0x7fff);
+    const ieee_mant: u128 = bits & ((@as(u128, 1) << f128_mantissa_bits) - 1);
+
+    if (ieee_exp == 0 and ieee_mant == 0) {
+        if (sign) try w.writeByte('-');
+        return w.writeByte('0');
+    }
+    if (ieee_exp == 0x7fff) {
+        if (sign) try w.writeByte('-');
+        return w.writeAll(if (ieee_mant != 0) "nan" else "inf");
+    }
+
+    const hidden: u128 = @as(u128, 1) << f128_mantissa_bits;
+    const f: u128 = if (ieee_exp == 0) ieee_mant else ieee_mant | hidden;
+    const min_e: i32 = 1 - f128_bias - @as(i32, f128_mantissa_bits);
+    const e: i32 = (if (ieee_exp == 0) @as(i32, 1) else ieee_exp) - f128_bias - @as(i32, f128_mantissa_bits);
+    const lower_closer = (f == hidden and e > min_e);
+    const even = (f & 1) == 0;
+
+    const lead: i64 = @as(i64, e) + 127 - @as(i64, @clz(f));
+    const estimate: i32 = @intCast(((lead * 1292913987) >> 32) + 1);
+
+    var r = ArrayList(u32).init(gpa);
+    var s = ArrayList(u32).init(gpa);
+    var mp = ArrayList(u32).init(gpa);
+    var mm = ArrayList(u32).init(gpa);
+    if (e >= 0) {
+        const eu: u32 = @intCast(e);
+        r.deinit();
+        s.deinit();
+        mp.deinit();
+        mm.deinit();
+        r = try bdShl(try bdSet128(gpa, f), eu + (if (lower_closer) @as(u32, 2) else 1));
+        s = try bdSet128(gpa, if (lower_closer) 4 else 2);
+        mp = try bdShl(try bdSet128(gpa, if (lower_closer) 2 else 1), eu);
+        mm = try bdShl(try bdSet128(gpa, 1), eu);
+    } else {
+        const eu: u32 = @intCast(-e);
+        r.deinit();
+        s.deinit();
+        mp.deinit();
+        mm.deinit();
+        r = try bdShl(try bdSet128(gpa, f), if (lower_closer) 2 else 1);
+        s = try bdShl(try bdSet128(gpa, 1), eu + (if (lower_closer) @as(u32, 2) else 1));
+        mp = try bdSet128(gpa, if (lower_closer) 2 else 1);
+        mm = try bdSet128(gpa, 1);
+    }
+
+    if (estimate >= 0) {
+        s = try bdMulPow10(move s, @intCast(estimate));
+    } else {
+        const scale: u32 = @intCast(-estimate);
+        r = try bdMulPow10(move r, scale);
+        mp = try bdMulPow10(move mp, scale);
+        mm = try bdMulPow10(move mm, scale);
+    }
+
+    const high = blk: {
+        const high_sum = try bdAdd(gpa, r.items(), mp.items());
+        const cmp = bdCmp(high_sum.items(), s.items());
+        high_sum.deinit();
+        break :blk cmp;
+    };
+    const too_low = if (even) high >= 0 else high > 0;
+    const k: i32 = if (too_low) estimate + 1 else blk: {
+        r = try bdMulSmall(move r, 10);
+        mp = try bdMulSmall(move mp, 10);
+        mm = try bdMulSmall(move mm, 10);
+        break :blk estimate;
+    };
+
+    var mantissa: u128 = 0;
+    var count: u32 = 0;
+    while (true) {
+        var d: u32 = 0;
+        while (bdCmp(r.items(), s.items()) >= 0) : (d += 1) {
+            r = bdSubInPlace(move r, s.items());
+        }
+        count += 1;
+        const low = bdCmp(r.items(), mm.items());
+        const tc1 = if (even) low <= 0 else low < 0;
+        const hi = blk: {
+            const top = try bdAdd(gpa, r.items(), mp.items());
+            const cmp = bdCmp(top.items(), s.items());
+            top.deinit();
+            break :blk cmp;
+        };
+        const tc2 = if (even) hi >= 0 else hi > 0;
+
+        if (!tc1 and !tc2) {
+            mantissa = mantissa * 10 + d;
+            r = try bdMulSmall(move r, 10);
+            mp = try bdMulSmall(move mp, 10);
+            mm = try bdMulSmall(move mm, 10);
+            continue;
+        }
+        if (tc1 and !tc2) {
+            mantissa = mantissa * 10 + d;
+            break;
+        }
+        if (!tc1 and tc2) {
+            mantissa = mantissa * 10 + d + 1;
+            break;
+        }
+        const half = blk: {
+            const r_clone = try r.clone();
+            const twice = try bdShl(move r_clone, 1);
+            const cmp = bdCmp(twice.items(), s.items());
+            twice.deinit();
+            break :blk cmp;
+        };
+        const up = half > 0 or (half == 0 and (d & 1) == 1);
+        mantissa = mantissa * 10 + d + @intFromBool(up);
+        break;
+    }
+
+    r.deinit();
+    s.deinit();
+    mp.deinit();
+    mm.deinit();
+
+    const exponent: i32 = k - @as(i32, @intCast(count));
+    const digits_arr, const olength = formatU128Digits(mantissa);
+    const digits = digits_arr[0..olength];
+
+    if (sign) try w.writeByte('-');
+    const dp_offset: i32 = exponent + @as(i32, @intCast(olength));
+    if (dp_offset <= 0) {
+        try w.writeAll("0.");
+        try w.splatByteAll('0', @intCast(-dp_offset));
+        try w.writeAll(digits);
+    } else if (@as(usize, @intCast(dp_offset)) >= olength) {
+        const dp_u: usize = @intCast(dp_offset);
+        try w.writeAll(digits);
+        try w.splatByteAll('0', dp_u - olength);
+    } else {
+        const dp_u: usize = @intCast(dp_offset);
+        try w.writeAll(digits[0..dp_u]);
+        try w.writeByte('.');
+        try w.writeAll(digits[dp_u..olength]);
+    }
+}
+
+// =========================================================================================================
+// Unit tests for `ZonGen` (`generate`, `addGoirErrorMessages`, `parseStrLit`, `strLitSizeHint`) & `print_goir`
+// =========================================================================================================
+
+const ZonGen = @import("frontend/ZonGen.gig");
+const ErrorBundle = support.ErrorBundle;
+
+/// Lightweight ZON test AST builder (no dependency on `Parse.gig`).
+const TestZonParser = struct {
+    gpa: Allocator,
+    pos: u32,
+    node_tags: unique ArrayList(Ast.Node.Tag),
+    node_mains: unique ArrayList(Ast.TokenIndex),
+    node_datas: unique ArrayList(Ast.Node.Data),
+    extra_data: unique ArrayList(u32),
+
+    fn addNode(
+        self_in: unique TestZonParser,
+        tag: Ast.Node.Tag,
+        main_tok: Ast.TokenIndex,
+        data: Ast.Node.Data,
+    ) region(self_in) Allocator.Error!(unique TestZonParser, Ast.Node.Index) {
+        const idx: Ast.Node.Index = @fromBackingInt(@intCast(self_in.node_tags.len));
+        const tags = try self_in.node_tags.append(tag);
+        const mains = try self_in.node_mains.append(main_tok);
+        const datas = try self_in.node_datas.append(data);
+        return .{
+            .{
+                .gpa = self_in.gpa,
+                .pos = self_in.pos,
+                .node_tags = move tags,
+                .node_mains = move mains,
+                .node_datas = move datas,
+                .extra_data = move self_in.extra_data,
+            },
+            idx,
+        };
+    }
+
+    fn setNode(
+        self_in: unique TestZonParser,
+        idx: Ast.Node.Index,
+        tag: Ast.Node.Tag,
+        main_tok: Ast.TokenIndex,
+        data: Ast.Node.Data,
+    ) unique TestZonParser {
+        const raw_i: usize = @backingInt(idx);
+        return .{
+            .gpa = self_in.gpa,
+            .pos = self_in.pos,
+            .node_tags = self_in.node_tags.set(raw_i, tag),
+            .node_mains = self_in.node_mains.set(raw_i, main_tok),
+            .node_datas = self_in.node_datas.set(raw_i, data),
+            .extra_data = move self_in.extra_data,
+        };
+    }
+
+    fn bump(self_in: unique TestZonParser) (unique TestZonParser, Ast.TokenIndex) {
+        const cur = self_in.pos;
+        return .{
+            .{
+                .gpa = self_in.gpa,
+                .pos = cur + 1,
+                .node_tags = move self_in.node_tags,
+                .node_mains = move self_in.node_mains,
+                .node_datas = move self_in.node_datas,
+                .extra_data = move self_in.extra_data,
+            },
+            cur,
+        };
+    }
+
+    fn parseExpr(
+        self_in: unique TestZonParser,
+        tok_tags: []Ast.Token.Tag,
+    ) region(self_in) Allocator.Error!(unique TestZonParser, Ast.Node.Index) {
+        var p = move self_in;
+        const tok = p.pos;
+        switch (tok_tags[tok]) {
+            .identifier => {
+                p, _ = p.bump();
+                return p.addNode(.identifier, tok, .{ .none = {} });
+            },
+            .number_literal => {
+                p, _ = p.bump();
+                return p.addNode(.number_literal, tok, .{ .none = {} });
+            },
+            .char_literal => {
+                p, _ = p.bump();
+                return p.addNode(.char_literal, tok, .{ .none = {} });
+            },
+            .string_literal => {
+                p, _ = p.bump();
+                return p.addNode(.string_literal, tok, .{ .none = {} });
+            },
+            .multiline_string_literal_line => {
+                const first_tok = tok;
+                var last_tok = tok;
+                p, _ = p.bump();
+                while (tok_tags[p.pos] == .multiline_string_literal_line) {
+                    last_tok = p.pos;
+                    p, _ = p.bump();
+                }
+                return p.addNode(.multiline_string_literal, first_tok, .{
+                    .token_and_token = .{ first_tok, last_tok },
+                });
+            },
+            .minus => {
+                p, const minus_tok = p.bump();
+                p, const child = try p.parseExpr(tok_tags);
+                return p.addNode(.negation, minus_tok, .{ .node = child });
+            },
+            .l_paren => {
+                p, const lparen = p.bump();
+                p, const inner = try p.parseExpr(tok_tags);
+                assert(tok_tags[p.pos] == .r_paren);
+                p, const rparen = p.bump();
+                return p.addNode(.grouped_expression, lparen, .{ .node_and_token = .{ inner, rparen } });
+            },
+            .period => {
+                p, _ = p.bump();
+                if (tok_tags[p.pos] == .identifier) {
+                    p, const id_tok = p.bump();
+                    return p.addNode(.enum_literal, id_tok, .{ .none = {} });
+                }
+                assert(tok_tags[p.pos] == .l_brace);
+                p, const lbrace = p.bump();
+                if (tok_tags[p.pos] == .r_brace) {
+                    p, _ = p.bump();
+                    return p.addNode(.struct_init_dot_two, lbrace, .{
+                        .opt_node_and_opt_node = .{ .none, .none },
+                    });
+                }
+
+                // Struct literal if starts with `.ident = ...`
+                const is_struct = tok_tags[p.pos] == .period and
+                    tok_tags[p.pos + 1] == .identifier and
+                    tok_tags[p.pos + 2] == .equal;
+
+                var elems = ArrayList(Ast.Node.Index).init(p.gpa);
+                var trailing_comma = false;
+                while (tok_tags[p.pos] != .r_brace) {
+                    if (is_struct) {
+                        assert(tok_tags[p.pos] == .period);
+                        p, _ = p.bump();
+                        assert(tok_tags[p.pos] == .identifier);
+                        p, _ = p.bump();
+                        assert(tok_tags[p.pos] == .equal);
+                        p, _ = p.bump();
+                    }
+                    p, const elem = try p.parseExpr(tok_tags);
+                    elems = try elems.append(elem);
+                    if (tok_tags[p.pos] == .comma) {
+                        p, _ = p.bump();
+                        trailing_comma = tok_tags[p.pos] == .r_brace;
+                    } else {
+                        trailing_comma = false;
+                        break;
+                    }
+                }
+                assert(tok_tags[p.pos] == .r_brace);
+                p, _ = p.bump();
+
+                const items = elems.items();
+                if (items.len <= 2) {
+                    const first_opt = items[0].toOptional();
+                    const second_opt: Ast.Node.OptionalIndex = if (items.len == 2) items[1].toOptional() else .none;
+                    const tag: Ast.Node.Tag = if (is_struct)
+                        (if (trailing_comma) .struct_init_dot_two_comma else .struct_init_dot_two)
+                    else
+                        (if (trailing_comma) .array_init_dot_two_comma else .array_init_dot_two);
+                    elems.deinit();
+                    return p.addNode(tag, lbrace, .{
+                        .opt_node_and_opt_node = .{ first_opt, second_opt },
+                    });
+                }
+
+                const start_extra: Ast.ExtraIndex = @fromBackingInt(@intCast(p.extra_data.len));
+                var ex = move p.extra_data;
+                for (items) |el| {
+                    ex = try ex.append(@backingInt(el));
+                }
+                const end_extra: Ast.ExtraIndex = @fromBackingInt(@intCast(ex.len));
+                elems.deinit();
+                p = .{
+                    .gpa = p.gpa,
+                    .pos = p.pos,
+                    .node_tags = move p.node_tags,
+                    .node_mains = move p.node_mains,
+                    .node_datas = move p.node_datas,
+                    .extra_data = move ex,
+                };
+                const tag: Ast.Node.Tag = if (is_struct)
+                    (if (trailing_comma) .struct_init_dot_comma else .struct_init_dot)
+                else
+                    (if (trailing_comma) .array_init_dot_comma else .array_init_dot);
+                return p.addNode(tag, lbrace, .{
+                    .extra_range = .{ .start = start_extra, .end = end_extra },
+                });
+            },
+            else => unreachable,
+        }
+    }
+};
+
+fn buildZonAst(gpa: Allocator, src: [:0]u8) Allocator.Error!unique Ast {
+    var tok_tags = ArrayList(Ast.Token.Tag).init(gpa);
+    var tok_starts = ArrayList(Ast.ByteOffset).init(gpa);
+    var tok_iter = Ast.Tokenizer.init(src);
+    while (true) {
+        tok_iter, const tok = tok_iter.next();
+        tok_tags = try tok_tags.append(tok.tag);
+        tok_starts = try tok_starts.append(@intCast(tok.loc.start));
+        if (tok.tag == .eof) break;
+    }
+
+    const owned_tok_tags = try tok_tags.toOwnedSlice();
+    errdefer gpa.free(Ast.Token.Tag, move owned_tok_tags);
+    const owned_tok_starts = try tok_starts.toOwnedSlice();
+    errdefer gpa.free(Ast.ByteOffset, move owned_tok_starts);
+
+    var n_tags = ArrayList(Ast.Node.Tag).init(gpa);
+    n_tags = try n_tags.append(.root);
+    var n_mains = ArrayList(Ast.TokenIndex).init(gpa);
+    n_mains = try n_mains.append(0);
+    var n_datas = ArrayList(Ast.Node.Data).init(gpa);
+    n_datas = try n_datas.append(.{ .none = {} });
+
+    const root_expr: Ast.Node.Index, const node_tags_list, const node_mains_list, const node_datas_list, const extra_list = blk: {
+        var parser: unique TestZonParser = .{
+            .gpa = gpa,
+            .pos = 0,
+            .node_tags = move n_tags,
+            .node_mains = move n_mains,
+            .node_datas = move n_datas,
+            .extra_data = ArrayList(u32).init(gpa),
+        };
+        parser, const expr_idx = try parser.parseExpr(owned_tok_tags.asSlice());
+        assert(owned_tok_tags.asSlice()[parser.pos] == .eof);
+        parser = parser.setNode(.root, .root, 0, .{ .node = expr_idx });
+        break :blk .{
+            expr_idx,
+            move parser.node_tags,
+            move parser.node_mains,
+            move parser.node_datas,
+            move parser.extra_data,
+        };
+    };
+    _ = root_expr;
+
+    const out_n_tags = try node_tags_list.toOwnedSlice();
+    errdefer gpa.free(Ast.Node.Tag, move out_n_tags);
+    const out_n_mains = try node_mains_list.toOwnedSlice();
+    errdefer gpa.free(Ast.TokenIndex, move out_n_mains);
+    const out_n_datas = try node_datas_list.toOwnedSlice();
+    errdefer gpa.free(Ast.Node.Data, move out_n_datas);
+    const out_extra = try extra_list.toOwnedSlice();
+    errdefer gpa.free(u32, move out_extra);
+    const empty_errs = try ArrayList(Ast.Error).init(gpa).toOwnedSlice();
+
+    return .{
+        .alloc = gpa,
+        .source = src,
+        .token_tags = move owned_tok_tags,
+        .token_starts = move owned_tok_starts,
+        .node_tags = move out_n_tags,
+        .node_main_tokens = move out_n_mains,
+        .node_data = move out_n_datas,
+        .extra_data = move out_extra,
+        .errors = move empty_errs,
+        .mode = .zon,
+    };
+}
+
+fn buildSingleNodeZonAst(
+    gpa: Allocator,
+    src: [:0]u8,
+    node_tag: Ast.Node.Tag,
+    main_tok: Ast.TokenIndex,
+    data: Ast.Node.Data,
+) Allocator.Error!unique Ast {
+    var tok_tags = ArrayList(Ast.Token.Tag).init(gpa);
+    var tok_starts = ArrayList(Ast.ByteOffset).init(gpa);
+    var tok_iter = Ast.Tokenizer.init(src);
+    while (true) {
+        tok_iter, const tok = tok_iter.next();
+        tok_tags = try tok_tags.append(tok.tag);
+        tok_starts = try tok_starts.append(@intCast(tok.loc.start));
+        if (tok.tag == .eof) break;
+    }
+
+    var n_tags = ArrayList(Ast.Node.Tag).init(gpa);
+    n_tags = try n_tags.appendSlice(&.{ .root, node_tag });
+    var n_mains = ArrayList(Ast.TokenIndex).init(gpa);
+    n_mains = try n_mains.appendSlice(&.{ 0, main_tok });
+    var n_datas = ArrayList(Ast.Node.Data).init(gpa);
+    const child_idx: Ast.Node.Index = @fromBackingInt(1);
+    n_datas = try n_datas.appendSlice(&.{ .{ .node = child_idx }, data });
+
+    return .{
+        .alloc = gpa,
+        .source = src,
+        .token_tags = try tok_tags.toOwnedSlice(),
+        .token_starts = try tok_starts.toOwnedSlice(),
+        .node_tags = try n_tags.toOwnedSlice(),
+        .node_main_tokens = try n_mains.toOwnedSlice(),
+        .node_data = try n_datas.toOwnedSlice(),
+        .extra_data = try ArrayList(u32).init(gpa).toOwnedSlice(),
+        .errors = try ArrayList(Ast.Error).init(gpa).toOwnedSlice(),
+        .mode = .zon,
+    };
+}
+
+fn renderZonToString(gpa: Allocator, src: [:0]u8) !unique std.mem.OwnedSlice(u8) {
+    const tree = try buildZonAst(gpa, src);
+    const goir = try ZonGen.generate(gpa, &tree, .{});
+    const aw = try Writer.Allocating.init(gpa);
+    const w = aw.writer();
+    try renderToWriter(&goir, &tree, gpa, &w);
+    return aw.toOwnedSlice();
+}
+
+fn renderErrorsToString(gpa: Allocator, tree: &Ast, goir: &Goir, path: []u8) !unique std.mem.OwnedSlice(u8) {
+    var wip = try ErrorBundle.Wip.init(gpa);
+    wip = try ZonGen.addGoirErrorMessages(move wip, goir, tree, path);
+    const bundle = try wip.toOwnedBundle("");
+    defer bundle.deinit();
+
+    const aw = try Writer.Allocating.init(gpa);
+    const w = aw.writer();
+    try bundle.renderToWriter(.{ .ttycolor = .off }, &w);
+    return aw.toOwnedSlice();
+}
+
+fn expectContains(haystack: []u8, needle: []u8) !void {
+    if (mem.find(u8, haystack, needle) == null) {
+        std.debug.print("\nexpected substring: {s}\nactual output:\n{s}\n", .{ needle, haystack });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test {
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(ZonGen);
+}
+
+test "ZonGen and print_goir: primitives, inf, -inf, nan, and empty literal" {
+    const gpa = std.testing.allocator;
+
+    const cases = [_]([:0]u8, []u8){
+        .{ "true", "%0 = true\n" },
+        .{ "false", "%0 = false\n" },
+        .{ "null", "%0 = null\n" },
+        .{ "inf", "%0 = inf\n" },
+        .{ "-inf", "%0 = -inf\n" },
+        .{ "nan", "%0 = nan\n" },
+        .{ ".{}", "%0 = empty_literal(.{})\n" },
+    };
+
+    for (cases) |pair| {
+        const out = try renderZonToString(gpa, pair[0]);
+        defer gpa.free(u8, move out);
+        try std.testing.expect(mem.endsWith(u8, out.asSlice(), pair[1]));
+    }
+}
+
+test "ZonGen and print_goir: small i32 and arbitrary-precision integers across all bases" {
+    const gpa = std.testing.allocator;
+    const src: [:0]u8 =
+        \\.{
+        \\    0,
+        \\    2147483647,
+        \\    -2147483648,
+        \\    2147483648,
+        \\    -2147483649,
+        \\    18446744073709551615,
+        \\    -18446744073709551615,
+        \\    36893488147419103231,
+        \\    -36893488147419103232,
+        \\    0xff,
+        \\    -0o77,
+        \\    0b1010_0101,
+        \\    0x1_0000_0000_0000_0000,
+        \\    -0o2000000000000000000000,
+        \\    0b1_00000000_00000000_00000000_00000000_00000000_00000000_00000000_00000000,
+        \\}
+    ;
+
+    const tree = try buildZonAst(gpa, src);
+    const goir = try ZonGen.generate(gpa, &tree, .{});
+    try std.testing.expect(!goir.hasCompileErrors());
+
+    const arr = Goir.Node.Index.root.get(&goir).array_literal;
+    try std.testing.expectEqual(@as(u32, 15), arr.len);
+    try std.testing.expectEqual(@as(i32, 0), arr.at(0).get(&goir).int_literal.small);
+    try std.testing.expectEqual(@as(i32, 2147483647), arr.at(1).get(&goir).int_literal.small);
+    try std.testing.expectEqual(@as(i32, -2147483648), arr.at(2).get(&goir).int_literal.small);
+    try std.testing.expectEqual(@as(i64, 2147483648), try arr.at(3).get(&goir).int_literal.big.toInt(i64));
+    try std.testing.expectEqual(@as(i64, -2147483649), try arr.at(4).get(&goir).int_literal.big.toInt(i64));
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), try arr.at(5).get(&goir).int_literal.big.toInt(u64));
+    try std.testing.expectEqual(@as(i128, -18446744073709551615), try arr.at(6).get(&goir).int_literal.big.toInt(i128));
+    try std.testing.expectEqual(@as(u128, 36893488147419103231), try arr.at(7).get(&goir).int_literal.big.toInt(u128));
+    try std.testing.expectEqual(@as(i128, -36893488147419103232), try arr.at(8).get(&goir).int_literal.big.toInt(i128));
+    try std.testing.expectEqual(@as(i32, 255), arr.at(9).get(&goir).int_literal.small);
+    try std.testing.expectEqual(@as(i32, -63), arr.at(10).get(&goir).int_literal.small);
+    try std.testing.expectEqual(@as(i32, 0xa5), arr.at(11).get(&goir).int_literal.small);
+    try std.testing.expectEqual(@as(u128, @as(u128, 1) << 64), try arr.at(12).get(&goir).int_literal.big.toInt(u128));
+    try std.testing.expectEqual(@as(i128, -(@as(i128, 1) << 64)), try arr.at(13).get(&goir).int_literal.big.toInt(i128));
+    try std.testing.expectEqual(@as(u128, @as(u128, 1) << 64), try arr.at(14).get(&goir).int_literal.big.toInt(u128));
+
+    const aw = try Writer.Allocating.init(gpa);
+    const w = aw.writer();
+    try renderToWriter(&goir, &tree, gpa, &w);
+    const rendered = try aw.toOwnedSlice();
+    defer gpa.free(u8, move rendered);
+
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%3 = int(-2147483648),") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%4 = int(big 2147483648),") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%8 = int(big 36893488147419103231),") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%9 = int(big -36893488147419103232),") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%13 = int(big 18446744073709551616),") != null);
+}
+
+test "ZonGen and print_goir: f32 small fast-path and full f128 decimal & hex floats" {
+    const gpa = std.testing.allocator;
+    const src: [:0]u8 =
+        \\.{
+        \\    0.0,
+        \\    -0.0,
+        \\    0.5,
+        \\    -42.25,
+        \\    3.14,
+        \\    -123.456,
+        \\    3.14159265358979323846264338327950288,
+        \\    0x103.70p-5,
+        \\    -0x103.70,
+        \\    0x1.ffffffffffffffffffffffffffffp+16383,
+        \\    0x1p-16494,
+        \\    1e5000,
+        \\    1e-5000,
+        \\}
+    ;
+
+    const tree = try buildZonAst(gpa, src);
+    const goir = try ZonGen.generate(gpa, &tree, .{});
+    try std.testing.expect(!goir.hasCompileErrors());
+
+    const tags = goir.node_tags.asSlice();
+    const arr = Goir.Node.Index.root.get(&goir).array_literal;
+    try std.testing.expectEqual(@as(u32, 13), arr.len);
+
+    // 0.0, -0.0, 0.5, -42.25, 0x103.70p-5, -0x103.70, 1e5000 (inf), 1e-5000 (0.0) fit in f32 losslessly
+    try std.testing.expectEqual(Goir.Node.Repr.Tag.float_literal_small, tags[@backingInt(arr.at(0))]);
+    try std.testing.expectEqual(Goir.Node.Repr.Tag.float_literal_small, tags[@backingInt(arr.at(1))]);
+    // Verify -0.0 preserved its negative sign bit
+    const neg_zero_bits: u128 = @bitCast(arr.at(1).get(&goir).float_literal);
+    try std.testing.expectEqual(@as(u128, 1) << 127, neg_zero_bits);
+
+    try std.testing.expectEqual(Goir.Node.Repr.Tag.float_literal_small, tags[@backingInt(arr.at(2))]);
+    try std.testing.expectEqual(Goir.Node.Repr.Tag.float_literal_small, tags[@backingInt(arr.at(3))]);
+
+    // 3.14, -123.456, 36-digit pi, f128 max, f128 min subnormal require full 128-bit storage
+    try std.testing.expectEqual(Goir.Node.Repr.Tag.float_literal, tags[@backingInt(arr.at(4))]);
+    try std.testing.expectEqual(Goir.Node.Repr.Tag.float_literal, tags[@backingInt(arr.at(5))]);
+    try std.testing.expectEqual(Goir.Node.Repr.Tag.float_literal, tags[@backingInt(arr.at(6))]);
+    try std.testing.expectEqual(Goir.Node.Repr.Tag.float_literal, tags[@backingInt(arr.at(9))]);
+    try std.testing.expectEqual(Goir.Node.Repr.Tag.float_literal, tags[@backingInt(arr.at(10))]);
+
+    const max_f128_bits: u128 = @bitCast(arr.at(9).get(&goir).float_literal);
+    try std.testing.expectEqual(@as(u128, 0x7ffe_ffff_ffff_ffff_ffff_ffff_ffff_ffff), max_f128_bits);
+    const min_sub_bits: u128 = @bitCast(arr.at(10).get(&goir).float_literal);
+    try std.testing.expectEqual(@as(u128, 1), min_sub_bits);
+
+    // Subnormal f32 boundary: `0x1p-149` fits in f32 subnormal (`float_literal_small`), `0x1p-150` needs f128 (`float_literal`)
+    {
+        const sub_tree = try buildZonAst(gpa, ".{ 0x1p-149, 0x1p-150 }");
+        const sub_goir = try ZonGen.generate(gpa, &sub_tree, .{});
+        const sub_arr = Goir.Node.Index.root.get(&sub_goir).array_literal;
+        try std.testing.expectEqual(Goir.Node.Repr.Tag.float_literal_small, sub_goir.node_tags.asSlice()[@backingInt(sub_arr.at(0))]);
+        try std.testing.expectEqual(Goir.Node.Repr.Tag.float_literal, sub_goir.node_tags.asSlice()[@backingInt(sub_arr.at(1))]);
+    }
+
+    const aw = try Writer.Allocating.init(gpa);
+    const w = aw.writer();
+    try renderToWriter(&goir, &tree, gpa, &w);
+    const rendered = try aw.toOwnedSlice();
+    defer gpa.free(u8, move rendered);
+
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%1 = float(0),") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%2 = float(-0),") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%3 = float(0.5),") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%4 = float(-42.25),") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%5 = float(3.14),") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%6 = float(-123.456),") != null);
+    try std.testing.expect(mem.find(u8, rendered.asSlice(), "%7 = float(3.1415926535897932384626433832795028),") != null);
+
+    // Bit-exact round-trip: `writeFloatF128Decimal` -> `ZonGen` produces identical 128-bit IEEE-754 bits
+    var state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for (0..64) |_| {
+        state = state ^ (state << 13);
+        state = state ^ (state >> 7);
+        state = state ^ (state << 17);
+        const lo: u128 = state;
+        state = state ^ (state << 13);
+        state = state ^ (state >> 7);
+        state = state ^ (state << 17);
+        // Restrict exponent to moderate range [-200, +200] so `.decimal` output has no `.` omission on integers
+        const biased_exp: u128 = 16383 - 100 + (state % 200);
+        const frac_hi: u128 = (state >> 16) & 0xffff_ffff_ffff;
+        const sign_bit: u128 = @as(u128, state & 1) << 127;
+        const orig_bits: u128 = sign_bit | (biased_exp << 112) | (frac_hi << 64) | lo;
+        const orig_f128: f128 = @bitCast(orig_bits);
+
+        const f_aw = try Writer.Allocating.init(gpa);
+        const f_w = f_aw.writer();
+        try writeFloatF128Decimal(orig_f128, gpa, &f_w);
+        const dec_slice = f_aw.written();
+        if (mem.findScalar(u8, dec_slice, '.') == null) {
+            try f_w.writeAll(".0");
+        }
+        const zon_src_buf = try source_util.SourceBuffer.fromBytes(gpa, f_aw.written());
+        const rt_tree = try buildZonAst(gpa, zon_src_buf.sliceZ());
+        const rt_goir = try ZonGen.generate(gpa, &rt_tree, .{});
+        try std.testing.expect(!rt_goir.hasCompileErrors());
+        const rt_bits: u128 = @bitCast(Goir.Node.Index.root.get(&rt_goir).float_literal);
+        try std.testing.expectEqual(orig_bits, rt_bits);
+    }
+}
+
+test "ZonGen and print_goir: chars, enums, strings, multiline strings, embedded NUL, and parse_str_lits = false" {
+    const gpa = std.testing.allocator;
+    const src: [:0]u8 =
+        \\.{
+        \\    .plain = 'A',
+        \\    .u32 = '💯',
+        \\    .true = .foo_bar,
+        \\    .@"move" = .@"return",
+        \\    .@"_" = .true,
+        \\    .@"a-b" = .@"_",
+        \\    .empty_s = "",
+        \\    .dup1 = "hello\nworld",
+        \\    .dup2 = "hello\x0aworld",
+        \\    .nul_s = "ab\x00cd",
+        \\    .multi =
+        \\        \\first line
+        \\        \\second "line"
+        \\    ,
+        \\}
+    ;
+
+    const tree = try buildZonAst(gpa, src);
+    const goir = try ZonGen.generate(gpa, &tree, .{});
+    try std.testing.expect(!goir.hasCompileErrors());
+
+    const root_struct = Goir.Node.Index.root.get(&goir).struct_literal;
+    try std.testing.expectEqual(@as(usize, 11), root_struct.names.len);
+    try std.testing.expectEqual(@as(u21, 'A'), root_struct.vals.at(0).get(&goir).char_literal);
+    try std.testing.expectEqual(@as(u21, 0x1f4af), root_struct.vals.at(1).get(&goir).char_literal);
+    try std.testing.expectEqualStrings("", root_struct.vals.at(6).get(&goir).string_literal);
+
+    // Identical unescaped strings without embedded NULs share the same StringTable offset
+    const dup1_idx = root_struct.vals.at(7);
+    const dup2_idx = root_struct.vals.at(8);
+    try std.testing.expectEqual(
+        goir.node_datas.asSlice()[@backingInt(dup1_idx)],
+        goir.node_datas.asSlice()[@backingInt(dup2_idx)],
+    );
+    try std.testing.expectEqualStrings("ab\x00cd", root_struct.vals.at(9).get(&goir).string_literal);
+    try std.testing.expectEqualStrings("first line\nsecond \"line\"", root_struct.vals.at(10).get(&goir).string_literal);
+
+    const aw = try Writer.Allocating.init(gpa);
+    const w = aw.writer();
+    try renderToWriter(&goir, &tree, gpa, &w);
+    const rendered = try aw.toOwnedSlice();
+    defer gpa.free(u8, move rendered);
+
+    const expected_body =
+        \\%0 = struct_literal({
+        \\  [plain] %1 = char(65),
+        \\  [u32] %2 = char(128175),
+        \\  [true] %3 = enum_literal(foo_bar),
+        \\  [@"move"] %4 = enum_literal(@"return"),
+        \\  [@"_"] %5 = enum_literal(true),
+        \\  [@"a-b"] %6 = enum_literal(@"_"),
+        \\  [empty_s] %7 = str(""),
+        \\  [dup1] %8 = str("hello\nworld"),
+        \\  [dup2] %9 = str("hello\nworld"),
+        \\  [nul_s] %10 = str("ab\x00cd"),
+        \\  [multi] %11 = str("first line\nsecond \"line\""),
+        \\})
+        \\
+    ;
+    const body_pos = mem.find(u8, rendered.asSlice(), "%0 = ").?;
+    try std.testing.expectEqualStrings(expected_body, rendered.asSlice()[body_pos..]);
+
+    // Verify WriteFailed propagation on tiny buffer without leaking
+    const tiny = Writer.Fixed(16).init();
+    const tiny_w = tiny.writer();
+    try std.testing.expectError(error.WriteFailed, renderToWriter(&goir, &tree, gpa, &tiny_w));
+
+    // Verify `parse_str_lits = false` + `parseStrLit` / `strLitSizeHint`
+    const unparsed_goir = try ZonGen.generate(gpa, &tree, .{ .parse_str_lits = false });
+    try std.testing.expect(!unparsed_goir.hasCompileErrors());
+    const unparsed_struct = Goir.Node.Index.root.get(&unparsed_goir).struct_literal;
+    try std.testing.expectEqualStrings("", unparsed_struct.vals.at(7).get(&unparsed_goir).string_literal);
+    try std.testing.expectEqualStrings("", unparsed_struct.vals.at(10).get(&unparsed_goir).string_literal);
+
+    const multi_ast_node = unparsed_struct.vals.at(10).getAstNode(&unparsed_goir);
+    const hint = ZonGen.strLitSizeHint(&tree, multi_ast_node);
+    try std.testing.expectEqual("first line\nsecond \"line\"".len, hint);
+
+    const fx = Writer.Fixed(64).init();
+    const fx_w = fx.writer();
+    const res = try ZonGen.parseStrLit(&tree, multi_ast_node, &fx_w);
+    try std.testing.expectEqual(ZonGen.parseStrLit(&tree, dup1_idx.getAstNode(&goir), &fx_w) catch unreachable, res);
+    try std.testing.expectEqualStrings("first line\nsecond \"line\"hello\nworld", fx.buffered());
+
+    // Verify `fmtId`, `fmtIdP`, `fmtIdPU` formatting flags
+    try std.testing.expectFmt("@\"u32\"|u32|_", "{f}|{f}|{f}", .{ fmtId("u32"), fmtIdP("u32"), fmtIdPU("_") });
+}
+
+test "ZonGen and print_goir: nested structs and arrays indentation" {
+    const gpa = std.testing.allocator;
+    const src: [:0]u8 =
+        \\.{
+        \\    .pkg = .{
+        \\        .name = .demo,
+        \\        .items = .{ 10, .{ .nested = true }, .{} },
+        \\    },
+        \\    .enabled = false,
+        \\}
+    ;
+
+    const out = try renderZonToString(gpa, src);
+    defer gpa.free(u8, move out);
+
+    const expected_body =
+        \\%0 = struct_literal({
+        \\  [pkg] %1 = struct_literal({
+        \\    [name] %3 = enum_literal(demo),
+        \\    [items] %4 = array_literal({
+        \\      %5 = int(10),
+        \\      %6 = struct_literal({
+        \\        [nested] %8 = true,
+        \\      }),
+        \\      %7 = empty_literal(.{}),
+        \\    }),
+        \\  }),
+        \\  [enabled] %2 = false,
+        \\})
+        \\
+    ;
+    try std.testing.expect(mem.endsWith(u8, out.asSlice(), expected_body));
+}
+
+test "ZonGen diagnostics and addGoirErrorMessages: duplicate fields, literals, expressions, and AST errors" {
+    const gpa = std.testing.allocator;
+
+    // 1. Duplicate struct field across multiple lines (plus third duplicate suppressed)
+    {
+        const src: [:0]u8 =
+            \\.{
+            \\    .alpha = 1,
+            \\    .beta = 2,
+            \\    .@"alpha" = 3,
+            \\    .alpha = 4,
+            \\}
+        ;
+        const tree = try buildZonAst(gpa, src);
+        const goir = try ZonGen.generate(gpa, &tree, .{});
+        try std.testing.expect(goir.hasCompileErrors());
+        try std.testing.expectEqual(@as(usize, 1), goir.compile_errors.len);
+
+        const rendered = try renderErrorsToString(gpa, &tree, &goir, "build.gig.zon");
+        defer gpa.free(u8, move rendered);
+        try expectContains(rendered.asSlice(), "build.gig.zon:2:6: error: duplicate struct field name");
+        try expectContains(rendered.asSlice(), "build.gig.zon:4:6: note: duplicate name here");
+    }
+
+    // 2. Same-location note (`-0`) omits redundant `source_line = 0`, while different-column note keeps `source_line != 0`
+    {
+        const same_col_tree = try buildZonAst(gpa, "-0");
+        const same_col_goir = try ZonGen.generate(gpa, &same_col_tree, .{});
+        try std.testing.expect(same_col_goir.hasCompileErrors());
+
+        var wip1 = try ErrorBundle.Wip.init(gpa);
+        wip1 = try ZonGen.addGoirErrorMessages(move wip1, &same_col_goir, &same_col_tree, "zero.zon");
+        const bundle1 = try wip1.toOwnedBundle("");
+        defer bundle1.deinit();
+
+        const root1: ErrorBundle.MessageIndex = @fromBackingInt(bundle1.getRootMessages()[0]);
+        const note1: ErrorBundle.MessageIndex = @fromBackingInt(bundle1.getNotes(root1)[0]);
+        const note1_loc = bundle1.getSourceLocation(bundle1.getErrorMessage(note1).src_loc);
+        try std.testing.expectEqual(@as(ErrorBundle.String, 0), note1_loc.source_line);
+
+        const diff_col_tree = try buildZonAst(gpa, ".{ .x = 1, .x = 2 }");
+        const diff_col_goir = try ZonGen.generate(gpa, &diff_col_tree, .{});
+        var wip2 = try ErrorBundle.Wip.init(gpa);
+        wip2 = try ZonGen.addGoirErrorMessages(move wip2, &diff_col_goir, &diff_col_tree, "same.zon");
+        const bundle2 = try wip2.toOwnedBundle("");
+        defer bundle2.deinit();
+
+        const root2: ErrorBundle.MessageIndex = @fromBackingInt(bundle2.getRootMessages()[0]);
+        const note2: ErrorBundle.MessageIndex = @fromBackingInt(bundle2.getNotes(root2)[0]);
+        const note2_loc = bundle2.getSourceLocation(bundle2.getErrorMessage(note2).src_loc);
+        try std.testing.expect(note2_loc.source_line != 0);
+    }
+
+    // 3. Ambiguous -0, invalid identifier, invalid negation, grouped expression, bad escapes & numbers
+    const err_cases = [_]([:0]u8, []u8, []u8){
+        .{ "-0", "error: integer literal '-0' is ambiguous", "note: use '-0.0' for a floating-point signed zero" },
+        .{ "foobar", "error: invalid expression", "note: precede identifier with '.' for an enum literal" },
+        .{ "-true", "error: expected number or 'inf' after '-'", "" },
+        .{ "(42)", "error: expression grouping is not allowed in ZON", "note: these parentheses are always redundant" },
+        .{ "\"bad\\q\"", "error: invalid escape character: 'q'", "" },
+        .{ "'\\x0z'", "error: expected hex digit, found 'z'", "" },
+        .{ ".@\"\"", "error: identifier cannot be empty", "" },
+        .{ ".@\"a\\x00b\"", "error: identifier cannot contain null bytes", "" },
+        .{ "0123", "error: number '0123' has leading zero", "note: use '0o' prefix for octal literals" },
+        .{ "01.5", "error: number '01.5' has leading zero", "" },
+        .{ "0X1", "error: base prefix must be lowercase", "" },
+        .{ "0b1.0", "error: invalid base for float literal", "" },
+        .{ "1__0", "error: repeated digit separator", "" },
+        .{ "0x_1", "error: expected digit before digit separator", "" },
+        .{ "1_", "error: trailing digit separator", "" },
+        .{ "0x", "error: expected a digit after base prefix", "" },
+        .{ "0b2", "error: invalid digit '2' for binary base", "" },
+        .{ "0x1pA", "error: invalid digit 'A' in exponent", "" },
+        .{ "1e2e3", "error: duplicate exponent", "" },
+        .{ "1_e2", "error: expected digit before exponent", "" },
+        .{ "1e", "error: expected digit after '1'", "" },
+        .{ "0x1e+2", "error: sign '+' cannot follow digit 'e' in hex base", "" },
+    };
+
+    for (err_cases) |tc| {
+        const tree = try buildZonAst(gpa, tc[0]);
+        const goir = try ZonGen.generate(gpa, &tree, .{});
+        try std.testing.expect(goir.hasCompileErrors());
+        const rendered = try renderErrorsToString(gpa, &tree, &goir, "test.zon");
+        defer gpa.free(u8, move rendered);
+        try expectContains(rendered.asSlice(), tc[1]);
+        if (tc[2].len > 0) {
+            try expectContains(rendered.asSlice(), tc[2]);
+        }
+    }
+
+    // 4. Disallowed Zig/Gig AST node constructs in ZON
+    {
+        // Binary operator `+`
+        const add_tree = try buildSingleNodeZonAst(gpa, "1 + 2", .add, 1, .{
+            .node_and_node = .{ .root, .root },
+        });
+        const add_goir = try ZonGen.generate(gpa, &add_tree, .{});
+        const add_err = try renderErrorsToString(gpa, &add_tree, &add_goir, "op.zon");
+        defer gpa.free(u8, move add_err);
+        try expectContains(add_err.asSlice(), "error: operator '+' is not allowed in ZON");
+
+        // Void block `{}`
+        const void_tree = try buildSingleNodeZonAst(gpa, "{}", .block_two, 0, .{
+            .opt_node_and_opt_node = .{ .none, .none },
+        });
+        const void_goir = try ZonGen.generate(gpa, &void_tree, .{});
+        const void_err = try renderErrorsToString(gpa, &void_tree, &void_goir, "void.zon");
+        defer gpa.free(u8, move void_err);
+        try expectContains(void_err.asSlice(), "error: void literals are not available in ZON");
+        try expectContains(void_err.asSlice(), "note: void union payloads can be represented by enum literals");
+
+        // Non-empty block, control flow, pointers, optionals, errors, builtins, slices, fields, indexing, comptime, asm, types
+        const disallowed = [_]([:0]u8, Ast.Node.Tag, Ast.TokenIndex, Ast.Node.Data, []u8){
+            .{ "{ 1 }", .block_two, 0, .{ .opt_node_and_opt_node = .{ .root, .none } }, "error: blocks are not allowed in ZON" },
+            .{ "unreachable", .unreachable_literal, 0, .{ .none = {} }, "error: control flow is not allowed in ZON" },
+            .{ "move x", .@"move", 0, .{ .node = .root }, "error: control flow is not allowed in ZON" },
+            .{ "unique T", .unique_type, 0, .{ .node = .root }, "error: types are not available in ZON" },
+            .{ "comptime 1", .@"comptime", 0, .{ .node = .root }, "error: keyword 'comptime' is not allowed in ZON" },
+            .{ "asm (\"\")", .asm_simple, 0, .{ .node_and_token = .{ .root, 3 } }, "error: inline asm is not allowed in ZON" },
+            .{ "@foo()", .builtin_call_two, 0, .{ .opt_node_and_opt_node = .{ .none, .none } }, "error: builtin function calls are not allowed in ZON" },
+            .{ "a.b", .field_access, 1, .{ .node_and_token = .{ .root, 2 } }, "error: field accesses are not allowed in ZON" },
+            .{ "a[0..]", .slice_open, 1, .{ .node_and_node = .{ .root, .root } }, "error: slice operator is not allowed in ZON" },
+            .{ "&a", .address_of, 0, .{ .node = .root }, "error: pointers are not available in ZON" },
+            .{ "a.?", .unwrap_optional, 1, .{ .node_and_token = .{ .root, 2 } }, "error: optionals are not available in ZON" },
+            .{ "error.Foo", .error_value, 0, .{ .none = {} }, "error: errors are not available in ZON" },
+            .{ "a[0]", .array_access, 1, .{ .node_and_node = .{ .root, .root } }, "error: array indexing is not allowed in ZON" },
+        };
+        for (disallowed) |d| {
+            const d_tree = try buildSingleNodeZonAst(gpa, d[0], d[1], d[2], d[3]);
+            const d_goir = try ZonGen.generate(gpa, &d_tree, .{});
+            try std.testing.expect(d_goir.hasCompileErrors());
+            const d_err = try renderErrorsToString(gpa, &d_tree, &d_goir, "disallowed.zon");
+            defer gpa.free(u8, move d_err);
+            try expectContains(d_err.asSlice(), d[4]);
+        }
+
+        // Typed struct init `S{}` (`node 1 = struct_init_one`, `node 2 = identifier S`)
+        {
+            var tok_tags = ArrayList(Ast.Token.Tag).init(gpa);
+            tok_tags = try tok_tags.appendSlice(&.{ .identifier, .l_brace, .r_brace, .eof });
+            var tok_starts = ArrayList(Ast.ByteOffset).init(gpa);
+            tok_starts = try tok_starts.appendSlice(&.{ 0, 1, 2, 3 });
+            var n_tags = ArrayList(Ast.Node.Tag).init(gpa);
+            n_tags = try n_tags.appendSlice(&.{ .root, .struct_init_one, .identifier });
+            var n_mains = ArrayList(Ast.TokenIndex).init(gpa);
+            n_mains = try n_mains.appendSlice(&.{ 0, 1, 0 });
+            const n1: Ast.Node.Index = @fromBackingInt(1);
+            const n2: Ast.Node.Index = @fromBackingInt(2);
+            var n_datas = ArrayList(Ast.Node.Data).init(gpa);
+            n_datas = try n_datas.appendSlice(&.{
+                .{ .node = n1 },
+                .{ .node_and_opt_node = .{ n2, .none } },
+                .{ .none = {} },
+            });
+            const typed_tree = Ast{
+                .alloc = gpa,
+                .source = "S{}",
+                .token_tags = try tok_tags.toOwnedSlice(),
+                .token_starts = try tok_starts.toOwnedSlice(),
+                .node_tags = try n_tags.toOwnedSlice(),
+                .node_main_tokens = try n_mains.toOwnedSlice(),
+                .node_data = try n_datas.toOwnedSlice(),
+                .extra_data = try ArrayList(u32).init(gpa).toOwnedSlice(),
+                .errors = try ArrayList(Ast.Error).init(gpa).toOwnedSlice(),
+                .mode = .zon,
+            };
+            const typed_goir = try ZonGen.generate(gpa, &typed_tree, .{});
+            const typed_err = try renderErrorsToString(gpa, &typed_tree, &typed_goir, "typed.zon");
+            defer gpa.free(u8, move typed_err);
+            try std.testing.expect(mem.find(u8, typed_err.asSlice(), "error: types are not available in ZON") != null);
+            try std.testing.expect(mem.find(u8, typed_err.asSlice(), "note: replace the type with '.'") != null);
+        }
+    }
+
+    // 5. AST parse errors + notes lowered via `tree.renderError` (both via `generate` and unlowered fallback)
+    {
+        const bad_src: [:0]u8 = ".{ .a = }";
+        var tok_tags = ArrayList(Ast.Token.Tag).init(gpa);
+        var tok_starts = ArrayList(Ast.ByteOffset).init(gpa);
+        var tok_iter = Ast.Tokenizer.init(bad_src);
+        while (true) {
+            tok_iter, const tok = tok_iter.next();
+            tok_tags = try tok_tags.append(tok.tag);
+            tok_starts = try tok_starts.append(@intCast(tok.loc.start));
+            if (tok.tag == .eof) break;
+        }
+        var errs = ArrayList(Ast.Error).init(gpa);
+        errs = try errs.append(.{
+            .tag = .expected_expr,
+            .token_is_prev = true,
+            .token = 4, // `=` + len("=") -> column 8
+        });
+        errs = try errs.append(.{
+            .tag = .expected_comma_after_initializer,
+            .is_note = true,
+            .token = 4, // `=` -> column 7
+        });
+
+        errs = try errs.append(.{
+            .tag = .expected_expr,
+            .token = 5, // trailing secondary error ignored by `lowerAstErrors`
+        });
+
+        var n_tags = ArrayList(Ast.Node.Tag).init(gpa);
+        n_tags = try n_tags.append(.root);
+        var n_mains = ArrayList(Ast.TokenIndex).init(gpa);
+        n_mains = try n_mains.append(0);
+        var n_datas = ArrayList(Ast.Node.Data).init(gpa);
+        n_datas = try n_datas.append(.{ .none = {} });
+
+        const err_tree = Ast{
+            .alloc = gpa,
+            .source = bad_src,
+            .token_tags = try tok_tags.toOwnedSlice(),
+            .token_starts = try tok_starts.toOwnedSlice(),
+            .node_tags = try n_tags.toOwnedSlice(),
+            .node_main_tokens = try n_mains.toOwnedSlice(),
+            .node_data = try n_datas.toOwnedSlice(),
+            .extra_data = try ArrayList(u32).init(gpa).toOwnedSlice(),
+            .errors = try errs.toOwnedSlice(),
+            .mode = .zon,
+        };
+
+        // Via `ZonGen.generate` -> `addGoirErrorMessages`
+        const goir = try ZonGen.generate(gpa, &err_tree, .{});
+        try std.testing.expect(goir.hasCompileErrors());
+        try std.testing.expectEqual(@as(usize, 1), goir.compile_errors.len);
+        const rendered1 = try renderErrorsToString(gpa, &err_tree, &goir, "broken.zon");
+        defer gpa.free(u8, move rendered1);
+        try expectContains(rendered1.asSlice(), "broken.zon:1:8: error: expected expression, found '}'");
+        try expectContains(rendered1.asSlice(), "broken.zon:1:7: note: expected ',' after initializer");
+
+        // Direct fallback when `goir.compile_errors` is empty but `tree.errors` is non-empty
+        const ok_tree = try buildZonAst(gpa, "true");
+        const ok_goir = try ZonGen.generate(gpa, &ok_tree, .{});
+        const rendered2 = try renderErrorsToString(gpa, &err_tree, &ok_goir, "broken.zon");
+        defer gpa.free(u8, move rendered2);
+        try std.testing.expectEqualStrings(rendered1.asSlice(), rendered2.asSlice());
+    }
+}

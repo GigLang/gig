@@ -1,13 +1,13 @@
-//! Lowers `Zoir` (`.zon` IR) nodes into `InternPool` comptime values.
+//! Lowers `Goir` (`.zon` IR) nodes into `InternPool` comptime values.
 //!
-//! Pure-Gig port of `src/Sema/LowerZon.zig`.
+//! Pure-Gig implementation.
 
 const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const ArrayList = std.ArrayList;
 
-const Zoir = @import("../frontend/Zoir.gig");
+const Goir = @import("../frontend/Goir.gig");
 const InternPool = @import("../InternPool.gig");
 const Type = @import("../Type.gig");
 const Value = @import("../Value.gig");
@@ -17,24 +17,24 @@ pub const LowerResult = union(enum) {
     err_msg: []u8,
 };
 
-pub fn lowerZoirRoot(
+pub fn lowerGoirRoot(
     gpa: Allocator,
     ip_in: unique InternPool,
-    zoir: &Zoir,
+    goir: &Goir,
     expected_ty: InternPool.Index,
 ) region(ip_in) Allocator.Error!(unique InternPool, LowerResult) {
-    return lowerNode(gpa, move ip_in, zoir, .root, expected_ty);
+    return lowerNode(gpa, move ip_in, goir, .root, expected_ty);
 }
 
 pub fn lowerNode(
     gpa: Allocator,
     ip_in: unique InternPool,
-    zoir: &Zoir,
-    node_idx: Zoir.Node.Index,
+    goir: &Goir,
+    node_idx: Goir.Node.Index,
     expected_ty: InternPool.Index,
 ) region(ip_in) Allocator.Error!(unique InternPool, LowerResult) {
     var ip = move ip_in;
-    const node = node_idx.get(zoir);
+    const node = node_idx.get(goir);
     switch (node) {
         .true => return .{ move ip, .{ .val = .bool_true } },
         .false => return .{ move ip, .{ .val = .bool_false } },
@@ -101,7 +101,7 @@ pub fn lowerNode(
             return .{ move ip, .{ .val = v } };
         },
         .enum_literal => |el| {
-            const lit_bytes = el.get(zoir);
+            const lit_bytes = el.get(goir);
             if (expected_ty != .none) {
                 const base = ip.unwrapGigQual(expected_ty);
                 if (ip.indexToKey(base) == .enum_type) {
@@ -192,7 +192,7 @@ pub fn lowerNode(
                     break :blk if (i < tt.types.len) ip.indexAt(tt.types, i) else .none;
                 } else child_expected;
 
-                ip, const sub_res = try lowerNode(gpa, move ip, zoir, range.at(i), item_expected);
+                ip, const sub_res = try lowerNode(gpa, move ip, goir, range.at(i), item_expected);
                 switch (sub_res) {
                     .val => |v| {
                         elem_vals = try elem_vals.append(v);
@@ -229,11 +229,11 @@ pub fn lowerNode(
 
                 var i: u32 = 0;
                 while (i < slit.vals.len) : (i += 1) {
-                    const fname = slit.names[i].get(zoir);
+                    const fname = slit.names[i].get(goir);
                     const fidx = ip.loadStructType(base).findField(&ip, fname) orelse
                         return .{ move ip, .{ .err_msg = "no such field in struct" } };
                     const fty = ip.indexAt(ftypes, fidx);
-                    ip, const sub_res = try lowerNode(gpa, move ip, zoir, slit.vals.at(i), fty);
+                    ip, const sub_res = try lowerNode(gpa, move ip, goir, slit.vals.at(i), fty);
                     switch (sub_res) {
                         .val => |v| out_fields = out_fields.set(fidx, v),
                         .err_msg => |m| return .{ move ip, .{ .err_msg = m } },
@@ -258,9 +258,9 @@ pub fn lowerNode(
             var fvals = ArrayList(InternPool.Index).init(gpa);
             var i: u32 = 0;
             while (i < slit.vals.len) : (i += 1) {
-                ip, const ns = try ip.getOrPutString(slit.names[i].get(zoir));
+                ip, const ns = try ip.getOrPutString(slit.names[i].get(goir));
                 fnames_u32 = try fnames_u32.append(@backingInt(ns));
-                ip, const sub_res = try lowerNode(gpa, move ip, zoir, slit.vals.at(i), .none);
+                ip, const sub_res = try lowerNode(gpa, move ip, goir, slit.vals.at(i), .none);
                 switch (sub_res) {
                     .val => |v| {
                         fvals = try fvals.append(v);
@@ -295,10 +295,10 @@ test "LowerZon lowers ZON struct and scalar literals into InternPool" {
 
     const sb = try SourceBuffer.fromBytes(gpa, ".{ .version = 42, .ok = true }");
     const tree = try Parse.parseZon(gpa, sb.sliceZ(), .{});
-    const zoir = try ZonGen.generate(gpa, &tree, .{});
+    const goir = try ZonGen.generate(gpa, &tree, .{});
 
     var ip = try InternPool.init(gpa);
-    ip, const res = try lowerZoirRoot(gpa, move ip, &zoir, .none);
+    ip, const res = try lowerGoirRoot(gpa, move ip, &goir, .none);
     const val = Value.fromInterned(res.val);
     try std.testing.expectEqual(@as(u64, 42), val.elemValueAt(&ip, 0).?.toUnsignedInt(&ip));
     try std.testing.expect(val.elemValueAt(&ip, 1).?.toBool(&ip));

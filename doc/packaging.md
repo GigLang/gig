@@ -37,7 +37,7 @@ Each target script in `ci/` builds a stripped `ReleaseFast` flat distribution (`
 | `ci/x86_64-windows-release.sh` / `.ps1` | `gig-x86_64-windows-<ver>.zip` | `gig.exe`, `lib/`, `LICENSE`, `README.md` |
 | `ci/aarch64-windows-release.sh` / `.ps1` | `gig-aarch64-windows-<ver>.zip` | `gig.exe`, `lib/`, `LICENSE`, `README.md` |
 
-Both `gig` (`src/frontend.zig`) and `gigc` (`src/main.gig`) automatically locate the standard library relative to their own executable path across both flat archive layouts (`<prefix>/lib/std/std.gig`) and POSIX FHS package layouts (`<prefix>/lib/gig/std/std.gig`).
+Both `gig` and `gigc` (`src/main.gig`) automatically locate the standard library relative to their own executable path across both flat archive layouts (`<prefix>/lib/std/std.gig`) and POSIX FHS package layouts (`<prefix>/lib/gig/std/std.gig`).
 
 ---
 
@@ -91,7 +91,7 @@ Run all package builders at once via `sh packaging/build-packages.sh`, or indivi
 ## 4. Automated GitHub Actions Release Workflow
 
 Pushing a version tag (`git tag v0.2.0 && git push origin v0.2.0`) or triggering `.github/workflows/release.yml` via `workflow_dispatch` automatically:
-1. Runs `zig build test-compiler-gig` and `zig build test-gig`.
+1. Bootstraps `gig` from C11 shards via CMake and runs the CTest verification suite (`ctest --test-dir build`).
 2. Builds all 6 target archives (`x86_64-linux`, `aarch64-linux`, `aarch64-macos`, `x86_64-macos`, `x86_64-windows`, `aarch64-windows`).
 3. Builds `.deb`, `.rpm`, `.snap`, and `.flatpak` packages on Linux, native `.pkg` installers on `macos-15`, and native WiX v5 `.msi` installers on `windows-2022`.
 4. Generates SHA-256-verified Homebrew (`gig.rb`), WinGet (`GigLang.Gig*.yaml`), and Flathub (`org.giglang.Gig.yml`) manifests plus `SHA256SUMS`.

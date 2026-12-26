@@ -4,7 +4,7 @@ Batch: `unicode`, `leb128`, `base64`, `parse` (the `parse*` functions of `std.fm
 `Uri`, `static_string_map`. Run any module's tests with
 
 ```sh
-gig test --test-filter <module> --zig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig
+gig test --test-filter <module> --gig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig
 ```
 
 (`unicode`, `leb128`, `base64`, `parse`, `Uri`, `static_string_map`; each also has a one-line

@@ -15,7 +15,7 @@ Batch: output and formatting. Branch `worktree-agent-a6f776942f84566e3`. Files:
 
 Compile-error tests for malformed format strings: `test/gig/compile_errors/fmt_*.gig`.
 
-Tests: `gig test --test-filter <f> --zig-lib-dir lib lib/std/std.gig` with `f` = `fmt` (fmt.gig, fmt/float.gig,
+Tests: `gig test --test-filter <f> --gig-lib-dir lib lib/std/std.gig` with `f` = `fmt` (fmt.gig, fmt/float.gig,
 fmt/comptime_print.gig), `Io.Writer`, `Io.Reader`, `testing`; plus `test/gig/stdlib/fmt_api.gig` (the public face,
 written the way a user of the library writes it). The `// MODE: test-std` files are `fmt.gig`, `io_writer.gig`,
 `io_reader.gig` in `test/gig/stdlib/`.

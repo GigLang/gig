@@ -4,7 +4,7 @@ What of Zig's `std` (0.17.1, `git show master:lib/std/...`: 563 files, about 485
 what does not, and what stopped it. [stdlib-porting.md](stdlib-porting.md) is the how-to; the per-batch notes in
 [stdlib-port/](stdlib-port/) have the function-level tables and the minimal reproductions.
 
-Verified by `zig build test-gig -Dno-lib -j64` (**700** cases run in parallel across all CPU cores under `-Werror`,
+Verified by `./gig-out/bin/runner ./gig-out/bin/gig lib test/gig -j 64` (**700** cases run in parallel across all CPU cores under `-Werror`,
 including 43 per-module `test-std` suites and 41 `compiler_rt` programs checked against independently computed values)
 and by the unfiltered `gig test -Werror lib/std/std.gig`, which runs ~1,160 `test` blocks on x86_64 Linux with every
 `std.testing.allocator` allocation checked for leaks.

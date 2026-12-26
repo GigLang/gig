@@ -1,0 +1,251 @@
+//! Zig Object Intermediate Representation (`Goir`).
+//!
+//! Pure-Gig implementation storing lowered `.zon` trees,
+//! interned strings, big-integer limbs, and ZON diagnostics.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+
+const Ast = @import("Ast.gig");
+const big_int = @import("../support.gig").big_int;
+
+const Goir = @This();
+
+alloc: Allocator,
+node_tags: unique OwnedSlice(Node.Repr.Tag),
+node_datas: unique OwnedSlice(u32),
+node_ast_nodes: unique OwnedSlice(Ast.Node.Index),
+extra: unique OwnedSlice(u32),
+limbs: unique OwnedSlice(big_int.Limb),
+string_bytes: unique OwnedSlice(u8),
+compile_errors: unique OwnedSlice(CompileError),
+error_notes: unique OwnedSlice(CompileError.Note),
+
+pub fn hasCompileErrors(goir: &Goir) bool {
+    return goir.compile_errors.len > 0;
+}
+
+pub fn deinit(goir: unique Goir) void {
+    const gpa = goir.alloc;
+    gpa.free(Node.Repr.Tag, move goir.node_tags);
+    gpa.free(u32, move goir.node_datas);
+    gpa.free(Ast.Node.Index, move goir.node_ast_nodes);
+    gpa.free(u32, move goir.extra);
+    gpa.free(big_int.Limb, move goir.limbs);
+    gpa.free(u8, move goir.string_bytes);
+    gpa.free(CompileError, move goir.compile_errors);
+    gpa.free(CompileError.Note, move goir.error_notes);
+}
+
+pub const Node = union(enum) {
+    true,
+    false,
+    null,
+    pos_inf,
+    neg_inf,
+    nan,
+    int_literal: union(enum) {
+        small: i32,
+        big: big_int.Const,
+    },
+    float_literal: f128,
+    char_literal: u21,
+    enum_literal: NullTerminatedString,
+    string_literal: []u8,
+    empty_literal,
+    array_literal: Node.Index.Range,
+    struct_literal: struct {
+        names: []NullTerminatedString,
+        vals: Node.Index.Range,
+    },
+
+    pub const Index = enum(u32) {
+        root = 0,
+        _,
+
+        pub fn get(idx: Index, goir: &Goir) Node {
+            const raw_i: usize = @backingInt(idx);
+            const tag = goir.node_tags.asSlice()[raw_i];
+            const data = goir.node_datas.asSlice()[raw_i];
+            const ex = goir.extra.asSlice();
+            return switch (tag) {
+                .true => .true,
+                .false => .false,
+                .null => .null,
+                .pos_inf => .pos_inf,
+                .neg_inf => .neg_inf,
+                .nan => .nan,
+                .int_literal_small => .{ .int_literal = .{ .small = @bitCast(data) } },
+                .int_literal_pos, .int_literal_neg => .{
+                    .int_literal = .{
+                        .big = .{
+                            .limbs = blk: {
+                                const limb_count = ex[data];
+                                const limbs_idx = ex[data + 1];
+                                break :blk goir.limbs.asSlice()[limbs_idx..][0..limb_count];
+                            },
+                            .positive = tag == .int_literal_pos,
+                        },
+                    },
+                },
+                .float_literal_small => .{ .float_literal = @as(f32, @bitCast(data)) },
+                .float_literal => blk: {
+                    const words = [4]u32{ ex[data], ex[data + 1], ex[data + 2], ex[data + 3] };
+                    break :blk .{ .float_literal = @bitCast(words) };
+                },
+                .char_literal => .{ .char_literal = @intCast(data) },
+                .enum_literal => .{ .enum_literal = @fromBackingInt(@intCast(data)) },
+                .string_literal => .{
+                    .string_literal = blk: {
+                        const start = ex[data];
+                        const len = ex[data + 1];
+                        break :blk goir.string_bytes.asSlice()[start..][0..len];
+                    },
+                },
+                .string_literal_null => .{
+                    .string_literal = NullTerminatedString.get(@fromBackingInt(@intCast(data)), goir),
+                },
+                .empty_literal => .empty_literal,
+                .array_literal => .{
+                    .array_literal = .{
+                        .start = @fromBackingInt(@intCast(ex[data + 1])),
+                        .len = ex[data],
+                    },
+                },
+                .struct_literal => blk: {
+                    const elem_count = ex[data];
+                    const first_elem = ex[data + 1];
+                    const field_words = ex[data + 2 ..][0..elem_count];
+                    const names: []NullTerminatedString = if (elem_count == 0)
+                        &.{}
+                    else unsafe pblk: {
+                        const p: [*]raw const NullTerminatedString = @ptrCast(field_words.ptr);
+                        break :pblk p[0..elem_count];
+                    };
+                    break :blk .{
+                        .struct_literal = .{
+                            .names = names,
+                            .vals = .{ .start = @fromBackingInt(@intCast(first_elem)), .len = elem_count },
+                        },
+                    };
+                },
+            };
+        }
+
+        pub fn getAstNode(idx: Index, goir: &Goir) Ast.Node.Index {
+            return goir.node_ast_nodes.asSlice()[@backingInt(idx)];
+        }
+
+        pub const Range = struct {
+            start: Index,
+            len: u32,
+
+            pub fn at(r: Range, i: u32) Index {
+                assert(i < r.len);
+                return @fromBackingInt(@intCast(@backingInt(r.start) + i));
+            }
+        };
+    };
+
+    pub const Repr = struct {
+        tag: Tag,
+        data: u32,
+        ast_node: Ast.Node.Index,
+
+        pub const Tag = enum(u8) {
+            true,
+            false,
+            null,
+            pos_inf,
+            neg_inf,
+            nan,
+            int_literal_small,
+            int_literal_pos,
+            int_literal_neg,
+            float_literal_small,
+            float_literal,
+            char_literal,
+            enum_literal,
+            string_literal,
+            string_literal_null,
+            empty_literal,
+            array_literal,
+            struct_literal,
+        };
+    };
+};
+
+pub const NullTerminatedString = enum(u32) {
+    _,
+
+    pub fn get(nts: NullTerminatedString, goir: &Goir) [:0]u8 {
+        const rest = goir.string_bytes.asSlice()[@backingInt(nts)..];
+        const idx = mem.findScalar(u8, rest, 0).?;
+        return unsafe blk: {
+            const p: [*:0]raw const u8 = @ptrCast(rest.ptr);
+            break :blk p[0..idx :0];
+        };
+    }
+};
+
+pub const CompileError = extern struct {
+    msg: NullTerminatedString,
+    token: Ast.OptionalTokenIndex,
+    node_or_offset: u32,
+    first_note: u32,
+    note_count: u32,
+
+    pub fn getNotes(err: CompileError, goir: &Goir) []Note {
+        if (err.note_count == 0) return &.{};
+        return goir.error_notes.asSlice()[err.first_note..][0..err.note_count];
+    }
+
+    pub const Note = extern struct {
+        msg: NullTerminatedString,
+        token: Ast.OptionalTokenIndex,
+        node_or_offset: u32,
+    };
+};
+
+test "Goir node representation round-trip" {
+    const gpa = std.testing.allocator;
+    var tags = try gpa.alloc(Node.Repr.Tag, 1, .int_literal_small);
+    tags = tags.set(0, .int_literal_small);
+    var datas = try gpa.alloc(u32, 1, 0);
+    datas = datas.set(0, @bitCast(@as(i32, -77)));
+    const ast_nodes = try gpa.alloc(Ast.Node.Index, 1, .root);
+    const extra = try gpa.alloc(u32, 0, 0);
+    const limbs = try gpa.alloc(big_int.Limb, 0, 0);
+    const sb = try gpa.alloc(u8, 1, 0);
+    const errs = try gpa.alloc(CompileError, 0, .{
+        .msg = @fromBackingInt(0),
+        .token = .none,
+        .node_or_offset = 0,
+        .first_note = 0,
+        .note_count = 0,
+    });
+    const notes = try gpa.alloc(CompileError.Note, 0, .{
+        .msg = @fromBackingInt(0),
+        .token = .none,
+        .node_or_offset = 0,
+    });
+
+    const goir = Goir{
+        .alloc = gpa,
+        .node_tags = move tags,
+        .node_datas = move datas,
+        .node_ast_nodes = move ast_nodes,
+        .extra = move extra,
+        .limbs = move limbs,
+        .string_bytes = move sb,
+        .compile_errors = move errs,
+        .error_notes = move notes,
+    };
+
+    try std.testing.expect(!goir.hasCompileErrors());
+    const root_val = Node.Index.root.get(&goir);
+    try std.testing.expectEqual(@as(i32, -77), root_val.int_literal.small);
+}

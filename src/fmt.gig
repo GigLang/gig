@@ -1,6 +1,6 @@
 //! Canonical source formatter CLI and in-memory API (`gig fmt`).
 //!
-//! Pure-Gig port of `src/fmt.zig` with zero `unsafe` blocks, providing both
+//! Pure-Gig implementation with zero `unsafe` blocks, providing both
 //! `formatSourceAlloc` (returning formatted bytes or structured `ErrorBundle`
 //! diagnostics) and `run` (returning exit code `0`, `1`, or `2` over caller
 //! `stdout` / `stderr` writers without calling `std.process.exit`).
@@ -50,7 +50,7 @@ pub const FormatSourceResult = struct {
     errors: ?unique ErrorBundle,
 };
 
-/// Parses and formats `source` in `.zig` (`.gig`) or `.zon` mode.
+/// Parses and formats `source` in `.gig` or `.zon` mode.
 /// Returns `formatted` bytes when valid, or an `ErrorBundle` when syntax or ZON errors occur.
 pub fn formatSourceAlloc(
     gpa: Allocator,
@@ -77,10 +77,10 @@ pub fn formatSourceWithPathAlloc(
     }
 
     if (mode == .zon) {
-        const zoir = try ZonGen.generate(gpa, &tree, .{});
-        if (zoir.hasCompileErrors()) {
+        const goir = try ZonGen.generate(gpa, &tree, .{});
+        if (goir.hasCompileErrors()) {
             var wip = try ErrorBundle.Wip.init(gpa);
-            wip = try ZonGen.addZoirErrorMessages(move wip, &zoir, &tree, src_path);
+            wip = try ZonGen.addGoirErrorMessages(move wip, &goir, &tree, src_path);
             const bundle = try wip.toOwnedBundle("");
             return .{ .formatted = null, .errors = move bundle };
         }
@@ -191,7 +191,7 @@ pub fn runWithStdin(
             break :blk try SourceBuffer.fromBytes(gpa, raw_stdin.asSlice());
         };
 
-        const mode: Ast.Mode = if (force_zon) .zon else .zig;
+        const mode: Ast.Mode = if (force_zon) .zon else .gig;
         const tree = try Parse.parse(gpa, sb.sliceZ(), .{ .mode = mode });
 
         if (tree.errorsSlice().len != 0) {
@@ -201,10 +201,10 @@ pub fn runWithStdin(
         }
 
         if (check_ast_flag and mode == .zon) {
-            const zoir = try ZonGen.generate(gpa, &tree, .{});
-            if (zoir.hasCompileErrors()) {
+            const goir = try ZonGen.generate(gpa, &tree, .{});
+            if (goir.hasCompileErrors()) {
                 var wip = try ErrorBundle.Wip.init(gpa);
-                wip = try ZonGen.addZoirErrorMessages(move wip, &zoir, &tree, "<stdin>");
+                wip = try ZonGen.addGoirErrorMessages(move wip, &goir, &tree, "<stdin>");
                 const bundle = try wip.toOwnedBundle("");
                 defer bundle.deinit();
                 try bundle.renderToWriter(.{ .ttycolor = color }, stderr);
@@ -484,7 +484,7 @@ fn fmtPathFile(
             return .{ move st, .ok };
         }
         if (mem.endsWith(u8, sub_path, ".zon")) break :mode_blk .zon;
-        break :mode_blk .zig;
+        break :mode_blk .gig;
     };
 
     const sb = try SourceBuffer.fromBytes(cfg.gpa, raw_source.asSlice());
@@ -497,10 +497,10 @@ fn fmtPathFile(
     }
 
     if (cfg.check_ast and mode == .zon) {
-        const zoir = try ZonGen.generate(cfg.gpa, &tree, .{});
-        if (zoir.hasCompileErrors()) {
+        const goir = try ZonGen.generate(cfg.gpa, &tree, .{});
+        if (goir.hasCompileErrors()) {
             var wip = try ErrorBundle.Wip.init(cfg.gpa);
-            wip = try ZonGen.addZoirErrorMessages(move wip, &zoir, &tree, file_path);
+            wip = try ZonGen.addGoirErrorMessages(move wip, &goir, &tree, file_path);
             const bundle = try wip.toOwnedBundle("");
             defer bundle.deinit();
             try bundle.renderToWriter(.{ .ttycolor = cfg.color }, cfg.stderr);
@@ -785,7 +785,7 @@ test "formatSourceAlloc: formats unformatted .gig and .zon sources" {
             \\}
             \\
         ;
-        const res = try formatSourceAlloc(gpa, unformatted, .zig);
+        const res = try formatSourceAlloc(gpa, unformatted, .gig);
         try testing.expect(res.errors == null);
         const formatted = (move res.formatted).?;
         defer gpa.free(u8, move formatted);
@@ -817,7 +817,7 @@ test "formatSourceAlloc: idempotence on real .gig files on disk" {
 
     for (files) |file_path| {
         const sb = try SourceBuffer.readFile(gpa, file_path, source_util.max_src_size);
-        const res = try formatSourceAlloc(gpa, sb.sliceZ(), .zig);
+        const res = try formatSourceAlloc(gpa, sb.sliceZ(), .gig);
         try testing.expect(res.errors == null);
         const formatted = (move res.formatted).?;
         defer gpa.free(u8, move formatted);
@@ -831,7 +831,7 @@ test "formatSourceAlloc & fmt.run: syntax and ZON error reporting via ErrorBundl
     // 1. `.gig` syntax error in `formatSourceAlloc`
     {
         const bad_gig: [:0]u8 = "pub fn broken( { return 1; }";
-        const res = try formatSourceAlloc(gpa, bad_gig, .zig);
+        const res = try formatSourceAlloc(gpa, bad_gig, .gig);
         if (move res.formatted) |unexpected| {
             gpa.free(u8, move unexpected);
             return error.TestUnexpectedResult;

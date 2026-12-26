@@ -4,40 +4,40 @@ How to migrate a subsystem of `src/` from Stage-0 Zig (`0.17.1`) to pure Gig (`0
 
 ## Running & Verifying
 
-With Stage-0 `./gig-out/bin/gig` built via `zig build -Dno-lib -j64`:
+With `./gig-out/bin/gig` bootstrapped via `bootstrap.c` (`cc -std=c99 -O2 -o bootstrap bootstrap.c && ./bootstrap -j64 --with-gigc`):
 
 ```sh
 GIG=./gig-out/bin/gig
 # Test an individual ported compiler module (with leak-checking std.testing.allocator):
-$GIG test -Werror --stack 39845888 --zig-lib-dir lib --cache-dir "$(mktemp -d)" src/<path>.gig
-# Build and install the pure-Gig compiler executable (`gig-out/bin/gigc`):
-zig build gigc -Dno-lib -j64
-# Format-check `src/**/*.gig` and run the pure-Gig compiler E2E suite:
-zig build test-compiler-gig -Dno-lib -j64
-# Format ported `.gig` files canonically:
+$GIG test -Werror --stack 39845888 --gig-lib-dir lib --cache-dir "$(mktemp -d)" src/<path>.gig
+# Rebuild the pure-Gig compiler executable (`gig-out/bin/gigc`) from live `src/main.gig`:
+$GIG build-exe -O ReleaseFast --gig-lib-dir lib -femit-bin=gig-out/bin/gigc src/main.gig
+# Format-check `src` and `lib` and run CTest verification suites:
+cmake -B build && cmake --build build -j64 && ctest --test-dir build --output-on-failure -j64
+# Format `.gig` files canonically:
 $GIG fmt src/<path>.gig
 # Run the full parallel language test harness (700 cases):
-zig build test-gig -Dno-lib -j64
+$GIG build-exe -O ReleaseFast --gig-lib-dir lib -femit-bin=gig-out/bin/runner test/gig/runner.gig
+./gig-out/bin/runner $GIG lib test/gig -j 64
 ```
 
 * Always pass `-Werror` and an isolated `--cache-dir` when running parallel checks.
 * Format every created/edited `.gig` file with `./gig-out/bin/gig fmt` and confirm `--check` exits `0`.
-* Stage-0 `.zig` files in `src/` remain intact alongside `.gig` counterparts so `zig build` and `zig build test-gig` continue bootstrapping without disruption while `gigc` builds from `src/main.gig`.
 
 ## Target Scope (Matching `doc/stdlib-port.md`)
 
 * **In scope:** Linux `x86_64` + C backend (`-ofmt=c`):
   1. `src/support/` (`source`, `StringTable`, `ErrorBundle`, `big_int`)
-  2. `src/frontend/` + `src/frontend.gig` + `src/fmt.gig` + `src/print_gir.gig` + `src/print_zoir.gig` (`tokenizer`, `primitives`, `BuiltinFn`, `string_literal`, `number_literal`, `Ast`, `Parse`, `Ast/Render`, `AstRlAnnotate`, `Zoir`, `ZonGen`, `Gir`, `AstGen`)
+  2. `src/frontend/` + `src/frontend.gig` + `src/fmt.gig` + `src/print_gir.gig` + `src/print_goir.gig` (`tokenizer`, `primitives`, `BuiltinFn`, `string_literal`, `number_literal`, `Ast`, `Parse`, `Ast/Render`, `AstRlAnnotate`, `Goir`, `ZonGen`, `Gir`, `AstGen`)
   3. Core IR, types, values & targets (`dev`, `RangeSet`, `Builtin`, `target`, `print_targets`, `print_env`, `Air`, `Air/{Verify,Liveness,Liveness/Verify,print,Legalize}`, `InternPool`, `Type`, `Value`, `mutable_value`, `print_value`)
-  4. Gig safety & semantic passes (`Gig/Check`, `Gig/Lower`, `Sema/{LowerZon,arith,comptime_ptr_access,reinterpret,type_resolution}`, `Sema`, `Module`, `Zcu`, `Zcu/PerThread`, `Compilation`, `Compilation/Config`)
+  4. Gig safety & semantic passes (`Gig/Check`, `Gig/Lower`, `Sema/{air_ext,arith,comptime_eval,comptime_ptr_access,LowerZon,reinterpret,type_info,type_resolution}`, `Sema`, `Module`, `Gcu`, `Gcu/PerThread`, `Compilation`, `Compilation/Config`)
   5. Codegen, linker & CLI (`codegen`, `codegen/c*`, `link`, `link/C`, `register_manager`, `codegen/x86_64/{abi,bits,Mir,Encoding,encoder,Disassembler}`, `link/{ConstPool,StringTable,Queue,LdScript,table_section}`, `crash_report`, `tracy`, `main`)
 * **Out of scope (by design):** Non-Linux OS/linker targets (`MachO`, `tapi`, `Coff`, `mingw`, `libs/*`), LLVM/Clang C++ bindings (`codegen/llvm`, `Lld`, `zig_*.cpp`), Wasm (`codegen/wasm`, `link/Wasm`), and disabled backends (`loongarch`, `spirv`, `sparc64`, `riscv64`, `powerpc`, `spork8`, `arm`, `mips`, `s390x`).
 
 ## Key Compiler-Specific Zig -> Gig 0.2 Patterns
 
 1. **Read-only slices & borrows:** `[]const T` -> `[]T`, `[:0]const u8` -> `[:0]u8`, `*const T` -> `&T`, `*Writer` -> `&Writer` (`format(self: T, w: &Writer) Writer.Error!void` works directly with `{f}`).
-2. **Owned IRs (`Ast`, `Gir`, `Zoir`, `Air`) with struct-of-arrays `OwnedSlice`s:**
+2. **Owned IRs (`Ast`, `Gir`, `Goir`, `Air`) with struct-of-arrays `OwnedSlice`s:**
    Store `alloc: Allocator` + `unique OwnedSlice(...)` parallel arrays instead of unmanaged slices; define `pub fn deinit(self: unique Self) void` for automatic scope-exit cleanup and `&Self` accessors for zero-`unsafe` O(1) reads (which also work on `frozen Self` via `F10`).
 3. **Stateful recursive passes (`Parse`, `Render`, `AstRlAnnotate`, `ZonGen`, `AstGen`, `Check`, `Lower`):**
    * Thread state by consume-and-return on a local `var` (`p, const node = try p.parseExpr();`), **or**

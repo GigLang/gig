@@ -37,21 +37,95 @@ rm -rf "$PREFIX_DIR" "$CMAKE_BUILD_DIR"
 HOST_OS="$(uname -s 2>/dev/null || echo unknown)"
 HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
 
-echo "==> Building $BUNDLE_NAME via C-only 64-shard bootstrap (CC=$CC_BIN, jobs=$JOBS)..."
-cmake -B "$CMAKE_BUILD_DIR" -S "$REPO_ROOT" \
+case "$HOST_OS" in
+  Linux) HOST_OS_NORM="linux" ;;
+  Darwin) HOST_OS_NORM="macos" ;;
+  FreeBSD) HOST_OS_NORM="freebsd" ;;
+  NetBSD) HOST_OS_NORM="netbsd" ;;
+  OpenBSD) HOST_OS_NORM="openbsd" ;;
+  MINGW*|MSYS*|CYGWIN*) HOST_OS_NORM="windows" ;;
+  *) HOST_OS_NORM="$(printf '%s' "$HOST_OS" | tr '[:upper:]' '[:lower:]')" ;;
+esac
+
+case "$HOST_ARCH" in
+  amd64|x64) HOST_ARCH_NORM="x86_64" ;;
+  arm64) HOST_ARCH_NORM="aarch64" ;;
+  *) HOST_ARCH_NORM="$HOST_ARCH" ;;
+esac
+
+TARGET_ARCH="${GIG_TARGET%%-*}"
+_target_rest="${GIG_TARGET#*-}"
+TARGET_OS="${_target_rest%%-*}"
+TARGET_ABI="${_target_rest#*-}"
+
+IS_NATIVE=0
+if [ "$TARGET_OS" = "$HOST_OS_NORM" ] && [ "$TARGET_ARCH" = "$HOST_ARCH_NORM" ]; then
+  IS_NATIVE=1
+fi
+
+set -- \
+  -B "$CMAKE_BUILD_DIR" \
+  -S "$REPO_ROOT" \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_C_COMPILER="$CC_BIN" \
   -DCMAKE_INSTALL_PREFIX="$PREFIX_DIR" \
+  -DGIG_HOST_TARGET="$ARCHIVE_ID" \
   -DGIG_FLAT=ON
+
+if [ "$IS_NATIVE" = "0" ]; then
+  case "$TARGET_OS" in
+    linux) CMAKE_SYS_NAME="Linux" ;;
+    macos) CMAKE_SYS_NAME="Darwin" ;;
+    windows) CMAKE_SYS_NAME="Windows" ;;
+    freebsd) CMAKE_SYS_NAME="FreeBSD" ;;
+    netbsd) CMAKE_SYS_NAME="NetBSD" ;;
+    openbsd) CMAKE_SYS_NAME="OpenBSD" ;;
+    *) CMAKE_SYS_NAME="$TARGET_OS" ;;
+  esac
+  set -- "$@" \
+    -DCMAKE_SYSTEM_NAME="$CMAKE_SYS_NAME" \
+    -DCMAKE_SYSTEM_PROCESSOR="$TARGET_ARCH"
+
+  if [ -z "${CC:-}" ]; then
+    if [ "$TARGET_OS" = "linux" ] && command -v "${TARGET_ARCH}-linux-musl-gcc" >/dev/null 2>&1; then
+      CC_BIN="${TARGET_ARCH}-linux-musl-gcc"
+    elif [ "$TARGET_OS" = "linux" ] && command -v "${TARGET_ARCH}-linux-gnu-gcc" >/dev/null 2>&1; then
+      CC_BIN="${TARGET_ARCH}-linux-gnu-gcc"
+    elif [ "$TARGET_OS" = "windows" ] && command -v "${TARGET_ARCH}-w64-mingw32-gcc" >/dev/null 2>&1; then
+      CC_BIN="${TARGET_ARCH}-w64-mingw32-gcc"
+    elif [ "$TARGET_OS" = "windows" ] && command -v "${TARGET_ARCH}-w64-mingw32-clang" >/dev/null 2>&1; then
+      CC_BIN="${TARGET_ARCH}-w64-mingw32-clang"
+    elif command -v clang >/dev/null 2>&1; then
+      CC_BIN="clang"
+      if [ -n "$TARGET_ABI" ] && [ "$TARGET_ABI" != "none" ]; then
+        set -- "$@" -DCMAKE_C_COMPILER_TARGET="${TARGET_ARCH}-${TARGET_OS}-${TARGET_ABI}"
+      else
+        set -- "$@" -DCMAKE_C_COMPILER_TARGET="${TARGET_ARCH}-${TARGET_OS}"
+      fi
+    fi
+  fi
+fi
+
+if [ "$ARCHIVE_ID" = "x86_64-linux" ] && [ "$IS_NATIVE" = "1" ]; then
+  set -- "$@" -DGIG_BUILD_GIGC=ON
+fi
+
+set -- "$@" -DCMAKE_C_COMPILER="$CC_BIN"
+
+echo "==> Building $BUNDLE_NAME for $GIG_TARGET via C-only 64-shard bootstrap (CC=$CC_BIN, jobs=$JOBS)..."
+cmake "$@"
 cmake --build "$CMAKE_BUILD_DIR" -j"$JOBS"
 cmake --install "$CMAKE_BUILD_DIR"
 
-if [ -f "$PREFIX_DIR/gig" ] && command -v strip >/dev/null 2>&1; then
-  strip "$PREFIX_DIR/gig" || true
+if command -v strip >/dev/null 2>&1 && [ "$IS_NATIVE" = "1" ]; then
+  for _bin in "$PREFIX_DIR/gig" "$PREFIX_DIR/gigc"; do
+    if [ -f "$_bin" ]; then
+      strip "$_bin" || true
+    fi
+  done
 fi
 
 # Native smoke-verification when building for the current host
-if [ "$ARCHIVE_ID" = "x86_64-linux" ] && [ "$HOST_OS" = "Linux" ] && [ "$HOST_ARCH" = "x86_64" ]; then
+if [ "$IS_NATIVE" = "1" ] && [ -x "$PREFIX_DIR/gig" ]; then
   GOT_VER="$("$PREFIX_DIR/gig" version)"
   if [ "$GOT_VER" != "$GIG_VERSION" ]; then
     echo "error: built gig reported version '$GOT_VER', expected '$GIG_VERSION'" >&2

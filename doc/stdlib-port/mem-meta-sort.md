@@ -2,7 +2,7 @@
 
 Batch `mem-meta-sort`. Conventions are those of [../stdlib-porting.md](../stdlib-porting.md). Tests live next to
 the code (like Zig's) and run with
-`gig test --test-filter <module> --zig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig`, with one
+`gig test --test-filter <module> --gig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig`, with one
 `test/gig/stdlib/<module>.gig` (`// MODE: test-std <module>`) per module. `gig test lib/std/std.gig` runs them all.
 
 ## Ported

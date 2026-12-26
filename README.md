@@ -11,7 +11,7 @@ Think of Gig as Zig with Rust-style memory safety, minus Rust's complexity. You 
 - **Stackful coroutines instead of `async`/`await`:** concurrent tasks are fibers, each with its own stack, so any ordinary function can suspend. There are no `async` functions and no function colouring, and Zig's old `async`/`suspend`/`resume` syntax is removed. You write `scope { join .{ spawn a(), spawn b() } }` and no task can outlive its scope or borrow a mutable local `var`. Pass a threaded `std.Io` as `scope(io)` and the same code runs on OS threads.
 - **Verified tail calls alongside loops & folds:** `tail return f(...)` is guaranteed not to grow the stack, complementing local `var` loops and stateful `for` folds.
 
-It's early. The compiler is **100% self-hosted in pure Gig** (`src/**/*.gig`, 80 modules / ~110K lines), bootstrapped in ~5 seconds across 64 parallel ISO C11 shards using only a C compiler (`bootstrap.c` or `CMakeLists.txt`, with zero Zig or LLVM build dependency).
+It's early. The compiler is **100% self-hosted in pure Gig** (`src/**/*.gig`, 79 modules / ~115K lines), bootstrapped in ~5 seconds across 64 parallel ISO C11 shards using only a C compiler (`bootstrap.c` or `CMakeLists.txt`, with zero Zig or LLVM build dependency).
 
 ## Overview
 
@@ -66,8 +66,8 @@ ctest --test-dir build --output-on-failure -j64
 Rebuild the compiler from live `.gig` sources, refresh the 64-shard C11 bootstrap, or run the parallel test suite:
 
 ```sh
-./gig-out/bin/gig build-exe -O ReleaseFast --zig-lib-dir lib -femit-bin=gig-out/bin/gig2 src/main.gig
-./gig-out/bin/gig build-exe -O ReleaseFast --zig-lib-dir lib -femit-bin=gig-out/bin/runner test/gig/runner.gig
+./gig-out/bin/gig build-exe -O ReleaseFast --gig-lib-dir lib -femit-bin=gig-out/bin/gig2 src/main.gig
+./gig-out/bin/gig build-exe -O ReleaseFast --gig-lib-dir lib -femit-bin=gig-out/bin/runner test/gig/runner.gig
 ./gig-out/bin/runner ./gig-out/bin/gig lib test/gig -j 64
 ```
 
@@ -77,7 +77,7 @@ Run Gig CLI commands:
 ./gig-out/bin/gig version
 ./gig-out/bin/gig fmt --check path/to/file.gig
 ./gig-out/bin/gig ast-check -Werror path/to/file.gig
-./gig-out/bin/gig build-exe -Werror --zig-lib-dir ./lib path/to/main.gig
+./gig-out/bin/gig build-exe -Werror --gig-lib-dir ./lib path/to/main.gig
 ```
 
 ## Architecture Overview

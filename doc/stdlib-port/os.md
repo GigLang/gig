@@ -11,7 +11,7 @@ unit constants and `epoch`, `std.fs` only re-exports `std.Io.Dir`, and `std.posi
 `sleep`, `Timer`, `Instant`, `fs.File`, `fs.Dir` and the safe `posix` calls of the earlier `std` (0.14) are what the
 task asked for, so they are ported in that shape on top of the 0.17 `os.linux`.
 
-Run: `gig test --test-filter <os|posix|fs|time|process|log> --zig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig`
+Run: `gig test --test-filter <os|posix|fs|time|process|log> --gig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig`
 (one file per module under `test/gig/stdlib/`). The tests make real system calls; files and directories are created
 under `/tmp` with a name made of the process id and the monotonic clock, and removed again.
 

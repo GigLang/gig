@@ -18,7 +18,7 @@ const InternPool = @import("../InternPool.gig");
 const Type = @import("../Type.gig");
 const Value = @import("../Value.gig");
 const Air = @import("../Air.gig");
-const Zcu = @import("../Zcu.gig");
+const Gcu = @import("../Gcu.gig");
 const Sema = @import("../Sema.gig");
 const comptime_eval = @import("comptime_eval.gig");
 const type_info = @import("type_info.gig");
@@ -40,15 +40,15 @@ fn isComptimeOnlyType(ip: &InternPool, ty_raw: InternPool.Index) bool {
 // ---- Method Dispatch & Generic Call Specialization ------------------------------------------
 
 pub fn lowerCallOrFieldCallAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     inst: Gir.Inst.Index,
     is_field_call: bool,
     payload_index: u32,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
-    const gpa = zcu_in.gpa;
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = gcu_in.gpa;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
     const file_idx = ab.file_idx;
@@ -68,7 +68,7 @@ pub fn lowerCallOrFieldCallAir(
 
     if (is_field_call) {
         const obj_gir, const fname_b, const f_flags, const ar = blk: {
-            const gir = zcu.getFile(file_idx).girRef().?;
+            const gir = gcu.getFile(file_idx).girRef().?;
             const fc = gir.extraData(Gir.Inst.FieldCall, payload_index);
             const fn_s = try gpa.dupe(u8, gir.nullTerminatedString(fc.data.field_name_start));
             const a = try gpa.dupe(Gir.Inst.Ref, gir.refSlice(fc.end, fc.data.flags.args_len));
@@ -79,34 +79,34 @@ pub fn lowerCallOrFieldCallAir(
         self_is_var_slot = f_flags.pop_error_return_trace;
         arg_girs_opt = move ar;
 
-        zcu, ab, out_body, const oo = try Sema.resolveOperandAir(move zcu, move ab, obj_gir, move out_body);
+        gcu, ab, out_body, const oo = try Sema.resolveOperandAir(move gcu, move ab, obj_gir, move out_body);
         if (oo == .fail) {
             if (move arg_girs_opt) |ago| gpa.free(Gir.Inst.Ref, move ago);
-            return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         }
 
         // Case 1: Type / module namespace call (`std.mem.eql(...)`, `ArrayList(u8).init(gpa)`)
         if (oo.ok.toInterned()) |ip_v| {
-            if (zcu.ip.typeOf(ip_v) == .type_type) {
-                zcu = try Sema.ensureTypeLayoutResolved(move zcu, ip_v);
-                const base = zcu.ip.unwrapGigQual(ip_v);
-                const tns = Type.fromInterned(base).getNamespace(&zcu.ip);
+            if (gcu.ip.typeOf(ip_v) == .type_type) {
+                gcu = try Sema.ensureTypeLayoutResolved(move gcu, ip_v);
+                const base = gcu.ip.unwrapGigQual(ip_v);
+                const tns = Type.fromInterned(base).getNamespace(&gcu.ip);
                 if (tns != .none) {
-                    if (zcu.getNamespace(tns).findDeclByBytes(&zcu.ip, fname_b.asSlice())) |dnav| {
-                        zcu, const no = try Sema.ensureNavResolved(move zcu, dnav);
+                    if (gcu.getNamespace(tns).findDeclByBytes(&gcu.ip, fname_b.asSlice())) |dnav| {
+                        gcu, const no = try Sema.ensureNavResolved(move gcu, dnav);
                         if (no == .fail) {
                             if (move arg_girs_opt) |ago| gpa.free(Gir.Inst.Ref, move ago);
-                            return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                            return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
                         }
                         callee_ref = Air.Inst.Ref.fromIntern(no.ok);
                     }
                 }
                 if (callee_ref == .none) {
-                    const msg = try std.fmt.allocPrint(gpa, "type '{f}' has no member '{s}'", .{ Type.fromInterned(ip_v).fmt(&zcu.ip), fname_b.asSlice() });
+                    const msg = try std.fmt.allocPrint(gpa, "type '{f}' has no member '{s}'", .{ Type.fromInterned(ip_v).fmt(&gcu.ip), fname_b.asSlice() });
                     defer gpa.free(u8, move msg);
-                    zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, msg.asSlice());
+                    gcu = try gcu.addDiagnostic(file_idx, 0, 0, 1, msg.asSlice());
                     if (move arg_girs_opt) |ago| gpa.free(Gir.Inst.Ref, move ago);
-                    return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                    return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
                 }
             }
         }
@@ -114,14 +114,14 @@ pub fn lowerCallOrFieldCallAir(
         // Case 2: Value or pointer receiver (`s.foo(...)` or `ptr.foo(...)`)
         if (callee_ref == .none) {
             var cur_ref = oo.ok;
-            var cur_ty = ab.refType(cur_ref, &zcu.ip);
+            var cur_ty = ab.refType(cur_ref, &gcu.ip);
             // If `var p: *C`, `cur_ref` is `**C` (`self_is_var_slot`): unwrap outer slot if pointee is itself a pointer to container!
-            while (cur_ty.isSinglePointer(&zcu.ip)) {
-                const slot_elem = cur_ty.childType(&zcu.ip);
-                if (!slot_elem.isSinglePointer(&zcu.ip)) break;
-                const inner_c = slot_elem.childType(&zcu.ip).toIntern();
-                zcu = try Sema.ensureTypeLayoutResolved(move zcu, inner_c);
-                if (Type.fromInterned(zcu.ip.unwrapGigQual(inner_c)).getNamespace(&zcu.ip) == .none) break;
+            while (cur_ty.isSinglePointer(&gcu.ip)) {
+                const slot_elem = cur_ty.childType(&gcu.ip);
+                if (!slot_elem.isSinglePointer(&gcu.ip)) break;
+                const inner_c = slot_elem.childType(&gcu.ip).toIntern();
+                gcu = try Sema.ensureTypeLayoutResolved(move gcu, inner_c);
+                if (Type.fromInterned(gcu.ip.unwrapGigQual(inner_c)).getNamespace(&gcu.ip) == .none) break;
                 ab, const ld = try ab.addInst(.load, .{ .ty_op = .{ .ty = slot_elem, .operand = cur_ref } });
                 out_body = try out_body.append(ld);
                 cur_ref = ld.toRef();
@@ -129,21 +129,21 @@ pub fn lowerCallOrFieldCallAir(
                 self_is_var_slot = false;
             }
 
-            var container_ty = zcu.ip.unwrapGigQual(cur_ty.toIntern());
-            if (zcu.ip.indexToKey(container_ty) == .ptr_type and zcu.ip.indexToKey(container_ty).ptr_type.flags.size == .one) {
-                container_ty = zcu.ip.unwrapGigQual(zcu.ip.indexToKey(container_ty).ptr_type.child);
+            var container_ty = gcu.ip.unwrapGigQual(cur_ty.toIntern());
+            if (gcu.ip.indexToKey(container_ty) == .ptr_type and gcu.ip.indexToKey(container_ty).ptr_type.flags.size == .one) {
+                container_ty = gcu.ip.unwrapGigQual(gcu.ip.indexToKey(container_ty).ptr_type.child);
             }
-            zcu = try Sema.ensureTypeLayoutResolved(move zcu, container_ty);
+            gcu = try Sema.ensureTypeLayoutResolved(move gcu, container_ty);
 
             // Check if `.fname` is a function-pointer struct field (`vtable.alloc(...)`)!
-            if (zcu.ip.indexToKey(container_ty) == .struct_type) {
-                if (zcu.ip.loadStructType(container_ty).findField(&zcu.ip, fname_b.asSlice())) |fidx| {
-                    const fty = zcu.ip.indexAt(zcu.ip.loadStructType(container_ty).field_types, fidx);
-                    if (cur_ty.isSinglePointer(&zcu.ip)) {
-                        const is_c = cur_ty.isConstPtr(&zcu.ip);
-                        const sh, var ip = zcu.takeIp();
+            if (gcu.ip.indexToKey(container_ty) == .struct_type) {
+                if (gcu.ip.loadStructType(container_ty).findField(&gcu.ip, fname_b.asSlice())) |fidx| {
+                    const fty = gcu.ip.indexAt(gcu.ip.loadStructType(container_ty).field_types, fidx);
+                    if (cur_ty.isSinglePointer(&gcu.ip)) {
+                        const is_c = cur_ty.isConstPtr(&gcu.ip);
+                        const sh, var ip = gcu.takeIp();
                         ip, const fpty = try ip.get(.{ .ptr_type = .{ .child = fty, .flags = .{ .size = .one, .is_const = is_c } } });
-                        zcu = sh.putIp(move ip);
+                        gcu = sh.putIp(move ip);
                         ab, const pl = try ab.appendExtraSlice(&.{ @backingInt(cur_ref), @intCast(fidx) });
                         ab, const fp = try ab.addInst(.struct_field_ptr, .{ .ty_pl = .{ .ty = Type.fromInterned(fpty), .payload = pl } });
                         out_body = try out_body.append(fp);
@@ -160,13 +160,13 @@ pub fn lowerCallOrFieldCallAir(
             }
 
             if (callee_ref == .none) {
-                const tns = Type.fromInterned(container_ty).getNamespace(&zcu.ip);
+                const tns = Type.fromInterned(container_ty).getNamespace(&gcu.ip);
                 if (tns != .none) {
-                    if (zcu.getNamespace(tns).findDeclByBytes(&zcu.ip, fname_b.asSlice())) |dnav| {
-                        zcu, const no = try Sema.ensureNavResolved(move zcu, dnav);
+                    if (gcu.getNamespace(tns).findDeclByBytes(&gcu.ip, fname_b.asSlice())) |dnav| {
+                        gcu, const no = try Sema.ensureNavResolved(move gcu, dnav);
                         if (no == .fail) {
                             if (move arg_girs_opt) |ago| gpa.free(Gir.Inst.Ref, move ago);
-                            return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                            return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
                         }
                         callee_ref = Air.Inst.Ref.fromIntern(no.ok);
                         has_self = true;
@@ -176,26 +176,26 @@ pub fn lowerCallOrFieldCallAir(
             }
 
             if (callee_ref == .none) {
-                const msg = try std.fmt.allocPrint(gpa, "no method or field '{s}' on '{f}'", .{ fname_b.asSlice(), cur_ty.fmt(&zcu.ip) });
+                const msg = try std.fmt.allocPrint(gpa, "no method or field '{s}' on '{f}'", .{ fname_b.asSlice(), cur_ty.fmt(&gcu.ip) });
                 defer gpa.free(u8, move msg);
-                zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, msg.asSlice());
+                gcu = try gcu.addDiagnostic(file_idx, 0, 0, 1, msg.asSlice());
                 if (move arg_girs_opt) |ago| gpa.free(Gir.Inst.Ref, move ago);
-                return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             }
         }
     } else {
         const callee_gir, const f_flags, const ar = blk: {
-            const gir = zcu.getFile(file_idx).girRef().?;
+            const gir = gcu.getFile(file_idx).girRef().?;
             const c = gir.extraData(Gir.Inst.Call, payload_index);
             const a = try gpa.dupe(Gir.Inst.Ref, gir.refSlice(c.end, c.data.flags.args_len));
             break :blk .{ c.data.callee, c.data.flags, move a };
         };
         flags = f_flags;
         arg_girs_opt = move ar;
-        zcu, ab, out_body, const co = try Sema.resolveOperandAir(move zcu, move ab, callee_gir, move out_body);
+        gcu, ab, out_body, const co = try Sema.resolveOperandAir(move gcu, move ab, callee_gir, move out_body);
         if (co == .fail) {
             if (move arg_girs_opt) |ago| gpa.free(Gir.Inst.Ref, move ago);
-            return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         }
         callee_ref = co.ok;
     }
@@ -206,16 +206,16 @@ pub fn lowerCallOrFieldCallAir(
     var raw_args = ArrayList(Air.Inst.Ref).init(gpa);
     if (has_self) raw_args = try raw_args.append(self_ref);
     for (arg_girs.asSlice()) |ag| {
-        zcu, ab, out_body, const ao = try Sema.resolveOperandAir(move zcu, move ab, ag, move out_body);
-        if (ao == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const ao = try Sema.resolveOperandAir(move gcu, move ab, ag, move out_body);
+        if (ao == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         raw_args = try raw_args.append(ao.ok);
     }
 
-    return finishCallAir(move zcu, move ab, inst, callee_ref, raw_args.items(), has_self, self_is_var_slot, flags, move out_body);
+    return finishCallAir(move gcu, move ab, inst, callee_ref, raw_args.items(), has_self, self_is_var_slot, flags, move out_body);
 }
 
 pub fn finishCallAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     inst: Gir.Inst.Index,
     callee_ref_in: Air.Inst.Ref,
@@ -224,26 +224,26 @@ pub fn finishCallAir(
     self_is_var_slot: bool,
     flags: Gir.Inst.Call.Flags,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
-    const gpa = zcu_in.gpa;
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = gcu_in.gpa;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
     var callee_ref = callee_ref_in;
 
     // Check if callee is an interned `Func` that is generic or comptime-returning!
     if (callee_ref.toInterned()) |ip_callee| {
-        const inner_c = Value.fromInterned(ip_callee).unwrapGigVal(&zcu.ip).toIntern();
-        if (zcu.ip.indexToKey(inner_c) == .func) {
-            const fn_k = zcu.ip.indexToKey(inner_c).func;
-            const fty_base = zcu.ip.unwrapGigQual(fn_k.ty);
-            if (zcu.ip.indexToKey(fty_base) == .func_type) {
-                const ft = zcu.ip.indexToKey(fty_base).func_type;
-                var is_gen = isComptimeOnlyType(&zcu.ip, ft.return_type);
+        const inner_c = Value.fromInterned(ip_callee).unwrapGigVal(&gcu.ip).toIntern();
+        if (gcu.ip.indexToKey(inner_c) == .func) {
+            const fn_k = gcu.ip.indexToKey(inner_c).func;
+            const fty_base = gcu.ip.unwrapGigQual(fn_k.ty);
+            if (gcu.ip.indexToKey(fty_base) == .func_type) {
+                const ft = gcu.ip.indexToKey(fty_base).func_type;
+                var is_gen = isComptimeOnlyType(&gcu.ip, ft.return_type);
                 var pi: usize = 0;
                 while (pi < ft.param_types.len) : (pi += 1) {
-                    const pty = zcu.ip.indexAt(ft.param_types, pi);
-                    if ((pi < 32 and ft.paramIsComptime(@intCast(pi))) or isComptimeOnlyType(&zcu.ip, pty)) {
+                    const pty = gcu.ip.indexAt(ft.param_types, pi);
+                    if ((pi < 32 and ft.paramIsComptime(@intCast(pi))) or isComptimeOnlyType(&gcu.ip, pty)) {
                         is_gen = true;
                         break;
                     }
@@ -260,19 +260,19 @@ pub fn finishCallAir(
                         break;
                     }
                 }
-                const ret_is_known_ct = ft.return_type != .generic_poison_type and isComptimeOnlyType(&zcu.ip, ft.return_type);
+                const ret_is_known_ct = ft.return_type != .generic_poison_type and isComptimeOnlyType(&gcu.ip, ft.return_type);
                 if (all_interned and (ret_is_known_ct or flags.packed_modifier == 2)) {
-                    zcu, const ct_res = try comptime_eval.invokeFuncComptime(move zcu, inner_c, ct_args.items());
-                    if (ct_res == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                    gcu, const ct_res = try comptime_eval.invokeFuncComptime(move gcu, inner_c, ct_args.items());
+                    if (ct_res == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
                     const r = Air.Inst.Ref.fromIntern(ct_res.ok);
                     ab = ab.putMap(inst, r);
-                    return .{ move zcu, move ab, move out_body, .{ .ok = r } };
+                    return .{ move gcu, move ab, move out_body, .{ .ok = r } };
                 }
 
                 // Runtime call to a generic function (`comptime` or `anytype` parameters)!
                 if (is_gen) {
-                    zcu, ab, out_body, const spec = try specializeGenericCall(
-                        move zcu,
+                    gcu, ab, out_body, const spec = try specializeGenericCall(
+                        move gcu,
                         move ab,
                         inner_c,
                         raw_args,
@@ -282,25 +282,25 @@ pub fn finishCallAir(
                     );
                     const rt_slice = move spec.runtime_args;
                     defer gpa.free(Air.Inst.Ref, move rt_slice);
-                    if (spec.fn_val == .none) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                    if (spec.fn_val == .none) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
                     if (all_interned) {
-                        const spec_ft = zcu.ip.indexToKey(zcu.ip.unwrapGigQual(zcu.ip.indexToKey(spec.fn_val).func.ty)).func_type;
-                        if (isComptimeOnlyType(&zcu.ip, spec_ft.return_type)) {
-                            zcu, const ct_res = try comptime_eval.invokeFuncComptime(move zcu, inner_c, ct_args.items());
-                            if (ct_res == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                        const spec_ft = gcu.ip.indexToKey(gcu.ip.unwrapGigQual(gcu.ip.indexToKey(spec.fn_val).func.ty)).func_type;
+                        if (isComptimeOnlyType(&gcu.ip, spec_ft.return_type)) {
+                            gcu, const ct_res = try comptime_eval.invokeFuncComptime(move gcu, inner_c, ct_args.items());
+                            if (ct_res == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
                             const r = Air.Inst.Ref.fromIntern(ct_res.ok);
                             ab = ab.putMap(inst, r);
-                            return .{ move zcu, move ab, move out_body, .{ .ok = r } };
+                            return .{ move gcu, move ab, move out_body, .{ .ok = r } };
                         }
                     }
                     callee_ref = Air.Inst.Ref.fromIntern(spec.fn_val);
-                    return emitTypedAirCall(move zcu, move ab, inst, callee_ref, rt_slice.asSlice(), false, false, flags, move out_body);
+                    return emitTypedAirCall(move gcu, move ab, inst, callee_ref, rt_slice.asSlice(), false, false, flags, move out_body);
                 }
             }
         }
     }
 
-    return emitTypedAirCall(move zcu, move ab, inst, callee_ref, raw_args, has_self, self_is_var_slot, flags, move out_body);
+    return emitTypedAirCall(move gcu, move ab, inst, callee_ref, raw_args, has_self, self_is_var_slot, flags, move out_body);
 }
 
 const SpecResult = struct {
@@ -309,38 +309,38 @@ const SpecResult = struct {
 };
 
 fn adjustSelfArgAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     self_ref: Air.Inst.Ref,
     self_is_var_slot: bool,
     expected_param_ty: InternPool.Index,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
     _ = self_is_var_slot;
-    var zcu = move zcu_in;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
 
     const exp_ty = Type.fromInterned(expected_param_ty);
-    const cur_ty = ab.refType(self_ref, &zcu.ip);
-    const exp_is_ptr = exp_ty.isSinglePointer(&zcu.ip);
-    const cur_is_ptr = cur_ty.isSinglePointer(&zcu.ip);
+    const cur_ty = ab.refType(self_ref, &gcu.ip);
+    const exp_is_ptr = exp_ty.isSinglePointer(&gcu.ip);
+    const cur_is_ptr = cur_ty.isSinglePointer(&gcu.ip);
 
     if (!exp_is_ptr and cur_is_ptr) {
         // Method takes receiver by value (`self: T` or `self: unique T`), and we have `*T` (`var s` slot, `const s` slot, or `&s.field`)!
-        const child_ty = cur_ty.childType(&zcu.ip);
+        const child_ty = cur_ty.childType(&gcu.ip);
         ab, const ld = try ab.addInst(.load, .{ .ty_op = .{ .ty = child_ty, .operand = self_ref } });
         out_body = try out_body.append(ld);
         var val_ref = ld.toRef();
-        if (Sema.isUniqueOrAffineType(&zcu.ip, expected_param_ty)) {
+        if (Sema.isUniqueOrAffineType(&gcu.ip, expected_param_ty)) {
             ab, const mv_i = try ab.addInst(.gig_move, .{ .ty_op = .{ .ty = child_ty, .operand = ld.toRef() } });
             out_body = try out_body.append(mv_i);
             val_ref = mv_i.toRef();
         }
-        return Sema.coerceAirOperand(move zcu, move ab, val_ref, expected_param_ty, move out_body);
+        return Sema.coerceAirOperand(move gcu, move ab, val_ref, expected_param_ty, move out_body);
     }
 
-    if (!exp_is_ptr and !cur_is_ptr and Sema.isUniqueOrAffineType(&zcu.ip, expected_param_ty)) {
+    if (!exp_is_ptr and !cur_is_ptr and Sema.isUniqueOrAffineType(&gcu.ip, expected_param_ty)) {
         var need_mv = true;
         if (self_ref.toIndex()) |si| {
             const st = ab.tags.items()[@backingInt(si)];
@@ -351,61 +351,61 @@ fn adjustSelfArgAir(
         if (need_mv) {
             ab, const mv_i = try ab.addInst(.gig_move, .{ .ty_op = .{ .ty = cur_ty, .operand = self_ref } });
             out_body = try out_body.append(mv_i);
-            return Sema.coerceAirOperand(move zcu, move ab, mv_i.toRef(), expected_param_ty, move out_body);
+            return Sema.coerceAirOperand(move gcu, move ab, mv_i.toRef(), expected_param_ty, move out_body);
         }
     }
 
     if (exp_is_ptr and !cur_is_ptr) {
         // Method takes `&T` (`*const T`), and we have `const s: T` by value -> peel `load` if addressable, else spill to const borrow slot!
-        if (!exp_ty.isConstPtr(&zcu.ip)) {
-            zcu = try zcu.addDiagnostic(ab.file_idx, 0, 0, 1, "cannot call mutable pointer method on constant value");
-            return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        if (!exp_ty.isConstPtr(&gcu.ip)) {
+            gcu = try gcu.addDiagnostic(ab.file_idx, 0, 0, 1, "cannot call mutable pointer method on constant value");
+            return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         }
         if (self_ref.toIndex()) |s_idx| {
             if (ab.tags.items()[@backingInt(s_idx)] == .load) {
                 const orig_ptr = ab.datas.items()[@backingInt(s_idx)].ty_op.operand;
-                const orig_pty = ab.refType(orig_ptr, &zcu.ip);
-                if (orig_pty.isSinglePointer(&zcu.ip) and !orig_pty.isRawPtr(&zcu.ip)) {
-                    return Sema.coerceAirOperand(move zcu, move ab, orig_ptr, expected_param_ty, move out_body);
+                const orig_pty = ab.refType(orig_ptr, &gcu.ip);
+                if (orig_pty.isSinglePointer(&gcu.ip) and !orig_pty.isRawPtr(&gcu.ip)) {
+                    return Sema.coerceAirOperand(move gcu, move ab, orig_ptr, expected_param_ty, move out_body);
                 }
             }
         }
-        const sh, var ip = zcu.takeIp();
+        const sh, var ip = gcu.takeIp();
         ip, const const_slot_ty = try ip.get(.{ .ptr_type = .{ .child = cur_ty.toIntern(), .flags = .{ .size = .one, .is_const = true } } });
-        zcu = sh.putIp(move ip);
+        gcu = sh.putIp(move ip);
         ab, const slot = try ab.addInst(.alloc, .{ .ty = Type.fromInterned(const_slot_ty) });
         out_body = try out_body.append(slot);
         ab, const st = try ab.addInst(.store_safe, .{ .bin_op = .{ .lhs = slot.toRef(), .rhs = self_ref } });
         out_body = try out_body.append(st);
-        return Sema.coerceAirOperand(move zcu, move ab, slot.toRef(), expected_param_ty, move out_body);
+        return Sema.coerceAirOperand(move gcu, move ab, slot.toRef(), expected_param_ty, move out_body);
     }
 
-    return Sema.coerceAirOperand(move zcu, move ab, self_ref, expected_param_ty, move out_body);
+    return Sema.coerceAirOperand(move gcu, move ab, self_ref, expected_param_ty, move out_body);
 }
 
 fn specializeGenericCall(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     generic_fn_val: InternPool.Index,
     raw_args: []Air.Inst.Ref,
     has_self: bool,
     self_is_var_slot: bool,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), SpecResult) {
-    const gpa = zcu_in.gpa;
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), SpecResult) {
+    const gpa = gcu_in.gpa;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
 
-    const fn_k = zcu.ip.indexToKey(generic_fn_val).func;
-    const ti = zcu.ip.getTrackedInst(fn_k.gir_body_inst.unwrap().?);
+    const fn_k = gcu.ip.indexToKey(generic_fn_val).func;
+    const ti = gcu.ip.getTrackedInst(fn_k.gir_body_inst.unwrap().?);
     const fn_file = ti.file;
     const fn_inst = ti.inst;
     const owner_nav = fn_k.owner_nav;
-    const fn_ns = zcu.ip.getNav(owner_nav).namespace;
+    const fn_ns = gcu.ip.getNav(owner_nav).namespace;
 
     const param_copy, const ret_body_copy, const ret_ref, const body_copy, const is_uns_fn, const rrd_u32, const ies = blk: {
-        const gir = zcu.getFile(fn_file).girRef().?;
+        const gir = gcu.getFile(fn_file).girRef().?;
         const fi = gir.getFnInfo(fn_inst);
         break :blk .{
             try gpa.dupe(Gir.Inst.Index, fi.param_body),
@@ -421,7 +421,7 @@ fn specializeGenericCall(
     defer gpa.free(Gir.Inst.Index, move ret_body_copy);
     defer gpa.free(Gir.Inst.Index, move body_copy);
 
-    var cf = try comptime_eval.ComptimeFrame.init(gpa, &zcu, fn_file, fn_ns);
+    var cf = try comptime_eval.ComptimeFrame.init(gpa, &gcu, fn_file, fn_ns);
     var memo_key = ArrayList(u32).init(gpa);
     memo_key = try memo_key.append(0x59EC_F11C);
     memo_key = try memo_key.append(@backingInt(generic_fn_val));
@@ -434,18 +434,18 @@ fn specializeGenericCall(
 
     var arg_i: usize = 0;
     for (param_copy.asSlice()) |p_inst| {
-        const ptag = zcu.getFile(fn_file).girRef().?.instTag(p_inst);
+        const ptag = gcu.getFile(fn_file).girRef().?.instTag(p_inst);
         switch (ptag) {
             .param_comptime, .param_anytype_comptime => {
                 var pty: InternPool.Index = .none;
                 if (ptag == .param_comptime) {
                     const pb = blk: {
-                        const gir = zcu.getFile(fn_file).girRef().?;
+                        const gir = gcu.getFile(fn_file).girRef().?;
                         const ex = gir.extraData(Gir.Inst.Param, gir.instData(p_inst).pl_tok.payload_index);
                         break :blk try gpa.dupe(Gir.Inst.Index, gir.bodySlice(ex.end, ex.data.type.body_len));
                     };
                     defer gpa.free(Gir.Inst.Index, move pb);
-                    zcu, cf, const pto = try comptime_eval.evalBlockInFrame(move zcu, move cf, pb.asSlice(), .type_type);
+                    gcu, cf, const pto = try comptime_eval.evalBlockInFrame(move gcu, move cf, pb.asSlice(), .type_type);
                     if (pto == .ok) pty = pto.ok;
                     if (cf.active_break_blk != comptime_eval.no_target) {
                         pty = cf.active_break_val;
@@ -455,15 +455,15 @@ fn specializeGenericCall(
                 const aref = if (arg_i < raw_args.len) raw_args[arg_i] else .void_value;
                 arg_i += 1;
                 var aval = aref.toInterned() orelse blk: {
-                    zcu = try zcu.addDiagnostic(ab.file_idx, 0, 0, 1, "unable to evaluate comptime parameter at compile time");
+                    gcu = try gcu.addDiagnostic(ab.file_idx, 0, 0, 1, "unable to evaluate comptime parameter at compile time");
                     break :blk InternPool.Index.none;
                 };
                 if (aval == .none) {
                     const empty_rt = try rt_args.toOwnedSlice();
-                    return .{ move zcu, move ab, move out_body, .{ .fn_val = .none, .runtime_args = move empty_rt } };
+                    return .{ move gcu, move ab, move out_body, .{ .fn_val = .none, .runtime_args = move empty_rt } };
                 }
                 if (pty != .none and pty != .generic_poison_type) {
-                    zcu, const co = try Sema.coerceComptimeValue(move zcu, fn_file, aval, pty);
+                    gcu, const co = try Sema.coerceComptimeValue(move gcu, fn_file, aval, pty);
                     if (co == .ok) aval = co.ok;
                 }
                 cf = cf.setVal(p_inst, aval);
@@ -479,12 +479,12 @@ fn specializeGenericCall(
                 var pty: InternPool.Index = .none;
                 if (ptag == .param) {
                     const pb = blk: {
-                        const gir = zcu.getFile(fn_file).girRef().?;
+                        const gir = gcu.getFile(fn_file).girRef().?;
                         const ex = gir.extraData(Gir.Inst.Param, gir.instData(p_inst).pl_tok.payload_index);
                         break :blk try gpa.dupe(Gir.Inst.Index, gir.bodySlice(ex.end, ex.data.type.body_len));
                     };
                     defer gpa.free(Gir.Inst.Index, move pb);
-                    zcu, cf, const pto = try comptime_eval.evalBlockInFrame(move zcu, move cf, pb.asSlice(), .type_type);
+                    gcu, cf, const pto = try comptime_eval.evalBlockInFrame(move gcu, move cf, pb.asSlice(), .type_type);
                     if (pto == .ok) pty = pto.ok;
                     if (cf.active_break_blk != comptime_eval.no_target) {
                         pty = cf.active_break_val;
@@ -492,7 +492,7 @@ fn specializeGenericCall(
                     }
                 } else {
                     // `anytype`: if `var s.method()` (`is_first_self and self_is_var_slot`), `aref` is `*T` (or `&T`); keep pointer for `anytype` self!
-                    var aty = ab.refType(aref, &zcu.ip).toIntern();
+                    var aty = ab.refType(aref, &gcu.ip).toIntern();
                     if (aty == .comptime_int_type) aty = .usize_type;
                     if (aty == .comptime_float_type) aty = .f64_type;
                     if (aty == .enum_literal_type) {
@@ -519,7 +519,7 @@ fn specializeGenericCall(
                 }
 
                 // If parameter type itself is comptime-only (`type`, `comptime_int`), fold as comptime!
-                if (isComptimeOnlyType(&zcu.ip, pty)) {
+                if (isComptimeOnlyType(&gcu.ip, pty)) {
                     const iv = aref.toInterned() orelse .zero;
                     cf = cf.setVal(p_inst, iv);
                     cap_insts = try cap_insts.append(@backingInt(p_inst));
@@ -529,23 +529,23 @@ fn specializeGenericCall(
                 }
 
                 // Seed `cf` with `.undef` of `pty` so `@TypeOf(param)` in `ret_ty` yields `pty`!
-                const sh_u, var ip_u = zcu.takeIp();
+                const sh_u, var ip_u = gcu.takeIp();
                 ip_u, const undef_p = try ip_u.get(.{ .undef = pty });
-                zcu = sh_u.putIp(move ip_u);
+                gcu = sh_u.putIp(move ip_u);
                 cf = cf.setVal(p_inst, undef_p);
 
                 if (is_first_self) {
-                    zcu, ab, out_body, const adj = try adjustSelfArgAir(move zcu, move ab, aref, self_is_var_slot, pty, move out_body);
+                    gcu, ab, out_body, const adj = try adjustSelfArgAir(move gcu, move ab, aref, self_is_var_slot, pty, move out_body);
                     if (adj == .fail) {
                         const empty_rt = try rt_args.toOwnedSlice();
-                        return .{ move zcu, move ab, move out_body, .{ .fn_val = .none, .runtime_args = move empty_rt } };
+                        return .{ move gcu, move ab, move out_body, .{ .fn_val = .none, .runtime_args = move empty_rt } };
                     }
                     aref = adj.ok;
                 } else {
-                    zcu, ab, out_body, const co = try Sema.coerceAirOperand(move zcu, move ab, aref, pty, move out_body);
+                    gcu, ab, out_body, const co = try Sema.coerceAirOperand(move gcu, move ab, aref, pty, move out_body);
                     if (co == .fail) {
                         const empty_rt = try rt_args.toOwnedSlice();
-                        return .{ move zcu, move ab, move out_body, .{ .fn_val = .none, .runtime_args = move empty_rt } };
+                        return .{ move gcu, move ab, move out_body, .{ .fn_val = .none, .runtime_args = move empty_rt } };
                     }
                     aref = co.ok;
                 }
@@ -559,39 +559,39 @@ fn specializeGenericCall(
     }
 
     const rt_owned = try rt_args.toOwnedSlice();
-    if (zcu.memo.find(memo_key.items())) |existing_fn_val| {
-        return .{ move zcu, move ab, move out_body, .{ .fn_val = existing_fn_val, .runtime_args = move rt_owned } };
+    if (gcu.memo.find(memo_key.items())) |existing_fn_val| {
+        return .{ move gcu, move ab, move out_body, .{ .fn_val = existing_fn_val, .runtime_args = move rt_owned } };
     }
 
     var ret_ty: InternPool.Index = .void_type;
     if (ret_ref != .none) {
-        zcu, cf, const ro = try comptime_eval.evalRef(move zcu, move cf, ret_ref);
+        gcu, cf, const ro = try comptime_eval.evalRef(move gcu, move cf, ret_ref);
         if (ro == .ok) ret_ty = ro.ok;
     } else if (ret_body_copy.len > 0) {
-        zcu, cf, const ro = try comptime_eval.evalBlockInFrame(move zcu, move cf, ret_body_copy.asSlice(), .type_type);
+        gcu, cf, const ro = try comptime_eval.evalBlockInFrame(move gcu, move cf, ret_body_copy.asSlice(), .type_type);
         if (ro == .ok) ret_ty = ro.ok;
         if (cf.active_break_blk != comptime_eval.no_target) {
             ret_ty = cf.active_break_val;
             cf = cf.clearActiveBreak();
         }
     }
-    if (ies and zcu.ip.indexToKey(zcu.ip.unwrapGigQual(ret_ty)) != .error_union_type) {
-        const sh_eu, var ip_eu = zcu.takeIp();
+    if (ies and gcu.ip.indexToKey(gcu.ip.unwrapGigQual(ret_ty)) != .error_union_type) {
+        const sh_eu, var ip_eu = gcu.takeIp();
         ip_eu, ret_ty = try ip_eu.get(.{ .error_union_type = .{
             .error_set_type = .anyerror_type,
             .payload_type = ret_ty,
         } });
-        zcu = sh_eu.putIp(move ip_eu);
+        gcu = sh_eu.putIp(move ip_eu);
     }
 
-    zcu, const spec_ns = try zcu.createNamespaceWithCaptures(fn_file, .none, fn_ns, cap_insts.items(), cap_vals.items());
-    const base_name = try gpa.dupe(u8, zcu.ip.getString(zcu.ip.getNav(owner_nav).name));
+    gcu, const spec_ns = try gcu.createNamespaceWithCaptures(fn_file, .none, fn_ns, cap_insts.items(), cap_vals.items());
+    const base_name = try gpa.dupe(u8, gcu.ip.getString(gcu.ip.getNav(owner_nav).name));
     defer gpa.free(u8, move base_name);
-    const spec_name_b = try std.fmt.allocPrint(gpa, "{s}__spec_{d}", .{ base_name.asSlice(), zcu.memo.results.len });
+    const spec_name_b = try std.fmt.allocPrint(gpa, "{s}__spec_{d}", .{ base_name.asSlice(), gcu.memo.results.len });
     defer gpa.free(u8, move spec_name_b);
-    zcu, const spec_name_s = try zcu.internString(spec_name_b.asSlice());
+    gcu, const spec_name_s = try gcu.internString(spec_name_b.asSlice());
 
-    const sh, var ip = zcu.takeIp();
+    const sh, var ip = gcu.takeIp();
     ip, const pt_sl = try ip.addIndexSlice(rt_param_tys.items());
     ip, const spec_fn_ty = try ip.get(.{ .func_type = .{
         .param_types = pt_sl,
@@ -616,13 +616,13 @@ fn specializeGenericCall(
     var upd_nav = ip.getNav(spec_nav);
     upd_nav.val = spec_fn_val;
     ip = ip.setNav(spec_nav, upd_nav);
-    zcu = sh.putIp(move ip);
+    gcu = sh.putIp(move ip);
 
     // Memoize BEFORE lowering body to break recursive generic call cycles!
-    zcu = try zcu.putMemo(memo_key.items(), spec_fn_val);
+    gcu = try gcu.putMemo(memo_key.items(), spec_fn_val);
 
-    zcu = try Sema.analyzeSpecializedFuncBodyToAir(
-        move zcu,
+    gcu = try Sema.analyzeSpecializedFuncBodyToAir(
+        move gcu,
         spec_nav,
         fn_file,
         spec_ns,
@@ -635,11 +635,11 @@ fn specializeGenericCall(
         body_copy.asSlice(),
     );
 
-    return .{ move zcu, move ab, move out_body, .{ .fn_val = spec_fn_val, .runtime_args = move rt_owned } };
+    return .{ move gcu, move ab, move out_body, .{ .fn_val = spec_fn_val, .runtime_args = move rt_owned } };
 }
 
 pub fn emitTypedAirCall(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     inst: Gir.Inst.Index,
     callee_ref: Air.Inst.Ref,
@@ -648,41 +648,41 @@ pub fn emitTypedAirCall(
     self_is_var_slot: bool,
     flags: Gir.Inst.Call.Flags,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
 
     if (callee_ref.toInterned()) |ip_c| {
-        zcu = try Sema.ensureFuncValAirLowered(move zcu, ip_c);
+        gcu = try Sema.ensureFuncValAirLowered(move gcu, ip_c);
     }
-    const callee_ty = ab.refType(callee_ref, &zcu.ip);
-    var fn_ty_idx = zcu.ip.unwrapGigQual(callee_ty.toIntern());
-    if (zcu.ip.indexToKey(fn_ty_idx) == .ptr_type) {
-        fn_ty_idx = zcu.ip.unwrapGigQual(zcu.ip.indexToKey(fn_ty_idx).ptr_type.child);
+    const callee_ty = ab.refType(callee_ref, &gcu.ip);
+    var fn_ty_idx = gcu.ip.unwrapGigQual(callee_ty.toIntern());
+    if (gcu.ip.indexToKey(fn_ty_idx) == .ptr_type) {
+        fn_ty_idx = gcu.ip.unwrapGigQual(gcu.ip.indexToKey(fn_ty_idx).ptr_type.child);
     }
-    if (zcu.ip.indexToKey(fn_ty_idx) != .func_type) {
-        zcu = try ab.addDiag(move zcu, "attempt to call non-function");
-        return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+    if (gcu.ip.indexToKey(fn_ty_idx) != .func_type) {
+        gcu = try ab.addDiag(move gcu, "attempt to call non-function");
+        return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
     }
-    const ft = zcu.ip.indexToKey(fn_ty_idx).func_type;
+    const ft = gcu.ip.indexToKey(fn_ty_idx).func_type;
     if (ft.is_unsafe and ab.unsafe_depth == 0) {
-        zcu = try zcu.addDiagnostic(ab.file_idx, 0, 0, 1, "call to unsafe function requires 'unsafe' block");
-        return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu = try gcu.addDiagnostic(ab.file_idx, 0, 0, 1, "call to unsafe function requires 'unsafe' block");
+        return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
     }
 
-    var call_words = ArrayList(u32).init(zcu.gpa);
+    var call_words = ArrayList(u32).init(gcu.gpa);
     call_words = try call_words.append(@intCast(raw_args.len));
     for (raw_args, 0..) |ra, i| {
         if (i < ft.param_types.len) {
-            const p_ty = zcu.ip.indexAt(ft.param_types, i);
+            const p_ty = gcu.ip.indexAt(ft.param_types, i);
             if (has_self and i == 0) {
-                zcu, ab, out_body, const adj = try adjustSelfArgAir(move zcu, move ab, ra, self_is_var_slot, p_ty, move out_body);
-                if (adj == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                gcu, ab, out_body, const adj = try adjustSelfArgAir(move gcu, move ab, ra, self_is_var_slot, p_ty, move out_body);
+                if (adj == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
                 call_words = try call_words.append(@backingInt(adj.ok));
             } else {
-                zcu, ab, out_body, const c_arg = try Sema.coerceAirOperand(move zcu, move ab, ra, p_ty, move out_body);
-                if (c_arg == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                gcu, ab, out_body, const c_arg = try Sema.coerceAirOperand(move gcu, move ab, ra, p_ty, move out_body);
+                if (c_arg == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
                 call_words = try call_words.append(@backingInt(c_arg.ok));
             }
         } else {
@@ -702,7 +702,7 @@ pub fn emitTypedAirCall(
 
     if (flags.is_gig_spawn) {
         const ret_ty = Type.fromInterned(ft.return_type);
-        var sp_words = ArrayList(u32).init(zcu.gpa);
+        var sp_words = ArrayList(u32).init(gcu.gpa);
         sp_words = try sp_words.append(ab.next_scope_id -| 1);
         sp_words = try sp_words.append(@backingInt(call_inst.toRef()));
         sp_words = try sp_words.append(@intCast(raw_args.len));
@@ -711,11 +711,11 @@ pub fn emitTypedAirCall(
         ab, const sp_inst = try ab.addInst(.gig_spawn, .{ .ty_pl = .{ .ty = ret_ty, .payload = sp_pl } });
         out_body = try out_body.append(sp_inst);
         ab = ab.putMap(inst, sp_inst.toRef());
-        return .{ move zcu, move ab, move out_body, .{ .ok = sp_inst.toRef() } };
+        return .{ move gcu, move ab, move out_body, .{ .ok = sp_inst.toRef() } };
     }
 
     ab = ab.putMap(inst, call_inst.toRef());
-    return .{ move zcu, move ab, move out_body, .{ .ok = call_inst.toRef() } };
+    return .{ move gcu, move ab, move out_body, .{ .ok = call_inst.toRef() } };
 }
 
 // ---- Runtime `gig_switch` Lowering (with Comptime Dead-Branch Elimination & Tagged Unions!) --
@@ -744,51 +744,51 @@ fn girHasSwitchContinueFor(gir: &Gir, target_sw: Gir.Inst.Index) bool {
 }
 
 pub fn lowerGigSwitchAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     sw_inst: Gir.Inst.Index,
     operand: u32,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
-    const gpa = zcu_in.gpa;
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = gcu_in.gpa;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
     const file_idx = ab.file_idx;
 
     const cond_gir, const prongs_len, const start_pos = blk: {
-        const gir = zcu.getFile(file_idx).girRef().?;
+        const gir = gcu.getFile(file_idx).girRef().?;
         const gs = gir.extraData(Gir.Inst.GigSwitch, operand);
         break :blk .{ gs.data.cond, gs.data.prongs_len, gs.end };
     };
-    zcu, ab, out_body, const cond_op = try Sema.resolveOperandAir(move zcu, move ab, cond_gir, move out_body);
-    if (cond_op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+    gcu, ab, out_body, const cond_op = try Sema.resolveOperandAir(move gcu, move ab, cond_gir, move out_body);
+    if (cond_op == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
 
     // Determine condition type & switch tag type (for tagged unions, items coerce to `tag_ty`!)
-    const cond_ty = ab.refType(cond_op.ok, &zcu.ip);
-    var cond_base = zcu.ip.unwrapGigQual(cond_ty.toIntern());
-    const cond_is_ptr = cond_ty.isSinglePointer(&zcu.ip);
-    if (cond_is_ptr) cond_base = zcu.ip.unwrapGigQual(cond_ty.childType(&zcu.ip).toIntern());
-    zcu = try Sema.ensureTypeLayoutResolved(move zcu, cond_base);
+    const cond_ty = ab.refType(cond_op.ok, &gcu.ip);
+    var cond_base = gcu.ip.unwrapGigQual(cond_ty.toIntern());
+    const cond_is_ptr = cond_ty.isSinglePointer(&gcu.ip);
+    if (cond_is_ptr) cond_base = gcu.ip.unwrapGigQual(cond_ty.childType(&gcu.ip).toIntern());
+    gcu = try Sema.ensureTypeLayoutResolved(move gcu, cond_base);
 
-    const is_tagged_union = zcu.ip.indexToKey(cond_base) == .union_type and zcu.ip.loadUnionType(cond_base).tag_ty != .none;
+    const is_tagged_union = gcu.ip.indexToKey(cond_base) == .union_type and gcu.ip.loadUnionType(cond_base).tag_ty != .none;
     const item_expected_ty: InternPool.Index = if (is_tagged_union)
-        zcu.ip.loadUnionType(cond_base).tag_ty
+        gcu.ip.loadUnionType(cond_base).tag_ty
     else
         cond_base;
     if (item_expected_ty != .none) {
-        zcu = try Sema.ensureTypeLayoutResolved(move zcu, item_expected_ty);
+        gcu = try Sema.ensureTypeLayoutResolved(move gcu, item_expected_ty);
     }
 
     var prongs = ArrayList(ProngDesc).init(gpa);
-    var cf = try comptime_eval.ComptimeFrame.init(gpa, &zcu, file_idx, ab.ns_idx);
-    zcu, cf = try comptime_eval.ComptimeFrame.seedFromAir(move zcu, move cf, &ab);
+    var cf = try comptime_eval.ComptimeFrame.init(gpa, &gcu, file_idx, ab.ns_idx);
+    gcu, cf = try comptime_eval.ComptimeFrame.seedFromAir(move gcu, move cf, &ab);
 
     var pos = start_pos;
     var pi: u32 = 0;
     while (pi < prongs_len) : (pi += 1) {
         const pflags, const pph, const tph, const items_cnt, const blen = blk: {
-            const w = zcu.getFile(file_idx).girRef().?.extraWords()[pos..][0..5];
+            const w = gcu.getFile(file_idx).girRef().?.extraWords()[pos..][0..5];
             break :blk .{
                 w[0],
                 @as(Gir.Inst.Index, @fromBackingInt(w[1])),
@@ -806,41 +806,41 @@ pub fn lowerGigSwitchAir(
         var ii: u32 = 0;
         while (ii < items_cnt) : (ii += 1) {
             const ikind, const l_len, const h_len = blk: {
-                const w = zcu.getFile(file_idx).girRef().?.extraWords()[pos..][0..3];
+                const w = gcu.getFile(file_idx).girRef().?.extraWords()[pos..][0..3];
                 break :blk .{ w[0], w[1], w[2] };
             };
             pos += 3;
-            const l_sl = try gpa.dupe(Gir.Inst.Index, zcu.getFile(file_idx).girRef().?.bodySlice(pos, l_len));
+            const l_sl = try gpa.dupe(Gir.Inst.Index, gcu.getFile(file_idx).girRef().?.bodySlice(pos, l_len));
             defer gpa.free(Gir.Inst.Index, move l_sl);
             pos += l_len;
 
-            zcu, cf, const lo = try comptime_eval.evalBlockInFrame(move zcu, move cf, l_sl.asSlice(), item_expected_ty);
+            gcu, cf, const lo = try comptime_eval.evalBlockInFrame(move gcu, move cf, l_sl.asSlice(), item_expected_ty);
             var lv = if (lo == .ok) lo.ok else .zero;
             if (cf.active_break_blk == @backingInt(sw_inst)) {
                 lv = cf.active_break_val;
                 cf = cf.clearActiveBreak();
             }
             if (item_expected_ty != .none and lv != .none) {
-                zcu, const lc = try Sema.coerceComptimeValue(move zcu, file_idx, lv, item_expected_ty);
+                gcu, const lc = try Sema.coerceComptimeValue(move gcu, file_idx, lv, item_expected_ty);
                 if (lc == .ok) lv = lc.ok;
             }
             if (item_expected_ty != .none and item_expected_ty != .type_type) {
-                zcu, const lc = try Sema.coerceComptimeValue(move zcu, file_idx, lv, item_expected_ty);
+                gcu, const lc = try Sema.coerceComptimeValue(move gcu, file_idx, lv, item_expected_ty);
                 if (lc == .ok) lv = lc.ok;
             }
 
             if (ikind == 1) {
-                const h_sl = try gpa.dupe(Gir.Inst.Index, zcu.getFile(file_idx).girRef().?.bodySlice(pos, h_len));
+                const h_sl = try gpa.dupe(Gir.Inst.Index, gcu.getFile(file_idx).girRef().?.bodySlice(pos, h_len));
                 defer gpa.free(Gir.Inst.Index, move h_sl);
                 pos += h_len;
-                zcu, cf, const ho = try comptime_eval.evalBlockInFrame(move zcu, move cf, h_sl.asSlice(), item_expected_ty);
+                gcu, cf, const ho = try comptime_eval.evalBlockInFrame(move gcu, move cf, h_sl.asSlice(), item_expected_ty);
                 var hv = if (ho == .ok) ho.ok else .zero;
                 if (cf.active_break_blk == @backingInt(sw_inst)) {
                     hv = cf.active_break_val;
                     cf = cf.clearActiveBreak();
                 }
                 if (item_expected_ty != .none and item_expected_ty != .type_type) {
-                    zcu, const hc = try Sema.coerceComptimeValue(move zcu, file_idx, hv, item_expected_ty);
+                    gcu, const hc = try Sema.coerceComptimeValue(move gcu, file_idx, hv, item_expected_ty);
                     if (hc == .ok) hv = hc.ok;
                 }
                 rlos = try rlos.append(lv);
@@ -850,7 +850,7 @@ pub fn lowerGigSwitchAir(
             }
         }
 
-        const pbody = try gpa.dupe(Gir.Inst.Index, zcu.getFile(file_idx).girRef().?.bodySlice(pos, blen));
+        const pbody = try gpa.dupe(Gir.Inst.Index, gcu.getFile(file_idx).girRef().?.bodySlice(pos, blen));
         pos += blen;
 
         prongs = try prongs.append(.{
@@ -864,16 +864,16 @@ pub fn lowerGigSwitchAir(
         });
     }
 
-    const has_sw_cont = girHasSwitchContinueFor(zcu.getFile(file_idx).girRef().?, sw_inst);
+    const has_sw_cont = girHasSwitchContinueFor(gcu.getFile(file_idx).girRef().?, sw_inst);
 
     // Fast path 1: Comptime-known switch condition (non-looping switch) -> Dead-branch eliminate untaken prongs!
     if (!has_sw_cont) {
         if (cond_op.ok.toInterned()) |cv_raw| {
-            var cv = Value.fromInterned(cv_raw).unwrapGigVal(&zcu.ip).toIntern();
-            if (cond_is_ptr and zcu.ip.indexToKey(cv) == .ptr and zcu.ip.indexToKey(cv).ptr.base_addr == .uav) {
-                cv = Value.fromInterned(zcu.ip.indexToKey(cv).ptr.base_addr.uav.val).unwrapGigVal(&zcu.ip).toIntern();
+            var cv = Value.fromInterned(cv_raw).unwrapGigVal(&gcu.ip).toIntern();
+            if (cond_is_ptr and gcu.ip.indexToKey(cv) == .ptr and gcu.ip.indexToKey(cv).ptr.base_addr == .uav) {
+                cv = Value.fromInterned(gcu.ip.indexToKey(cv).ptr.base_addr.uav.val).unwrapGigVal(&gcu.ip).toIntern();
             }
-            const match_v = if (zcu.ip.indexToKey(cv) == .un) zcu.ip.indexToKey(cv).un.tag else cv;
+            const match_v = if (gcu.ip.indexToKey(cv) == .un) gcu.ip.indexToKey(cv).un.tag else cv;
             var matched_idx: ?usize = null;
             var else_idx: ?usize = null;
             for (prongs.items(), 0..) |*pr, idx| {
@@ -882,7 +882,7 @@ pub fn lowerGigSwitchAir(
                     continue;
                 }
                 for (pr.item_vals.items()) |iv| {
-                    if (comptime_eval.comptimeValuesEqual(&zcu.ip, match_v, iv)) {
+                    if (comptime_eval.comptimeValuesEqual(&gcu.ip, match_v, iv)) {
                         matched_idx = idx;
                         break;
                     }
@@ -890,8 +890,8 @@ pub fn lowerGigSwitchAir(
                 if (matched_idx != null) break;
                 for (pr.range_los.items(), 0..) |lo_v, ri| {
                     const hi_v = pr.range_his.items()[ri];
-                    const c_s = Value.fromInterned(match_v).toSignedInt(&zcu.ip);
-                    if (c_s >= Value.fromInterned(lo_v).toSignedInt(&zcu.ip) and c_s <= Value.fromInterned(hi_v).toSignedInt(&zcu.ip)) {
+                    const c_s = Value.fromInterned(match_v).toSignedInt(&gcu.ip);
+                    if (c_s >= Value.fromInterned(lo_v).toSignedInt(&gcu.ip) and c_s <= Value.fromInterned(hi_v).toSignedInt(&gcu.ip)) {
                         matched_idx = idx;
                         break;
                     }
@@ -909,30 +909,30 @@ pub fn lowerGigSwitchAir(
 
                 if ((pflags & 8) != 0) {
                     var pv = cv;
-                    if (zcu.ip.indexToKey(cv) == .un) pv = zcu.ip.indexToKey(cv).un.val;
+                    if (gcu.ip.indexToKey(cv) == .un) pv = gcu.ip.indexToKey(cv).un.val;
                     ab = ab.putMap(pph, Air.Inst.Ref.fromIntern(pv));
                 }
                 if ((pflags & 16) != 0) {
                     var tv = cv;
-                    if (zcu.ip.indexToKey(cv) == .un) tv = zcu.ip.indexToKey(cv).un.tag;
+                    if (gcu.ip.indexToKey(cv) == .un) tv = gcu.ip.indexToKey(cv).un.tag;
                     ab = ab.putMap(tph, Air.Inst.Ref.fromIntern(tv));
                 }
 
                 ab, const blk_inst = try ab.addInst(.block, .{ .ty_pl = .{ .ty = Type.void, .payload = 0 } });
                 ab = try ab.registerBlockTarget(sw_inst, blk_inst);
                 var sub_air = ArrayList(Air.Inst.Index).init(gpa);
-                zcu, ab, sub_air, const ok_b = try Sema.analyzeAirBlockBody(move zcu, move ab, chosen_body.asSlice(), move sub_air);
-                if (!ok_b) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                gcu, ab, sub_air, const ok_b = try Sema.analyzeAirBlockBody(move gcu, move ab, chosen_body.asSlice(), move sub_air);
+                if (!ok_b) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
 
                 if (singleInternedBlockBreak(&ab, blk_inst)) |folded_ref| {
                     const is_single_br = sub_air.len == 1 and ab.tags.items()[@backingInt(sub_air.items()[0])] == .br;
-                    if (is_single_br or ab.refType(folded_ref, &zcu.ip).toIntern() == .type_type) {
+                    if (is_single_br or ab.refType(folded_ref, &gcu.ip).toIntern() == .type_type) {
                         ab = ab.putMap(sw_inst, folded_ref);
-                        return .{ move zcu, move ab, move out_body, .{ .ok = folded_ref } };
+                        return .{ move gcu, move ab, move out_body, .{ .ok = folded_ref } };
                     }
                 }
 
-                zcu, ab, const blk_ty = try finalizeAirBlockType(move zcu, move ab, blk_inst);
+                gcu, ab, const blk_ty = try finalizeAirBlockType(move gcu, move ab, blk_inst);
                 var words = ArrayList(u32).init(gpa);
                 words = try words.append(@intCast(sub_air.len));
                 for (sub_air.items()) |si| words = try words.append(@backingInt(si));
@@ -940,10 +940,10 @@ pub fn lowerGigSwitchAir(
                 ab = ab.setInstData(blk_inst, .block, .{ .ty_pl = .{ .ty = blk_ty, .payload = pl } });
                 out_body = try out_body.append(blk_inst);
                 ab = ab.putMap(sw_inst, blk_inst.toRef());
-                return .{ move zcu, move ab, move out_body, .{ .ok = blk_inst.toRef() } };
+                return .{ move gcu, move ab, move out_body, .{ .ok = blk_inst.toRef() } };
             }
             freeProngDescs(gpa, move prongs);
-            return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = .void_value } };
         }
     }
 
@@ -955,14 +955,14 @@ pub fn lowerGigSwitchAir(
             out_body = try out_body.append(ld_init);
             init_val_ref = ld_init.toRef();
         }
-        zcu, ab, out_body, const c_init = try Sema.coerceAirOperand(move zcu, move ab, init_val_ref, cond_base, move out_body);
+        gcu, ab, out_body, const c_init = try Sema.coerceAirOperand(move gcu, move ab, init_val_ref, cond_base, move out_body);
         if (c_init == .fail) {
             freeProngDescs(gpa, move prongs);
-            return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         }
-        const sh_st, var ip_st = zcu.takeIp();
+        const sh_st, var ip_st = gcu.takeIp();
         ip_st, const st_slot_pty = try ip_st.get(.{ .ptr_type = .{ .child = cond_base, .flags = .{ .size = .one, .is_const = false } } });
-        zcu = sh_st.putIp(move ip_st);
+        gcu = sh_st.putIp(move ip_st);
 
         ab, const st_slot = try ab.addInst(.alloc, .{ .ty = Type.fromInterned(st_slot_pty) });
         out_body = try out_body.append(st_slot);
@@ -982,7 +982,7 @@ pub fn lowerGigSwitchAir(
         var cur_tag_ref = cur_val_ref;
         var cur_ptr_ref: Air.Inst.Ref = .none;
         if (is_tagged_union) {
-            const tag_ty = zcu.ip.loadUnionType(cond_base).tag_ty;
+            const tag_ty = gcu.ip.loadUnionType(cond_base).tag_ty;
             ab, const gt = try ab.addInst(.get_union_tag, .{ .ty_op = .{ .ty = Type.fromInterned(tag_ty), .operand = cur_val_ref } });
             loop_air = try loop_air.append(gt);
             cur_tag_ref = gt.toRef();
@@ -1000,8 +1000,8 @@ pub fn lowerGigSwitchAir(
         var ok_loop = false;
         {
             const pslice = prongs.items();
-            zcu, ab, loop_air, ok_loop = try emitSwitchProngChainAir(
-                move zcu,
+            gcu, ab, loop_air, ok_loop = try emitSwitchProngChainAir(
+                move gcu,
                 move ab,
                 sw_blk,
                 cond_base,
@@ -1017,7 +1017,7 @@ pub fn lowerGigSwitchAir(
         ab = ab.setInRtBranch(prev_rt_sw);
         ab = ab.setSwitchCont(prev_sw_gir, prev_sw_slot, prev_sw_loop, prev_sw_ty);
         freeProngDescs(gpa, move prongs);
-        if (!ok_loop) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        if (!ok_loop) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
 
         var lwords = ArrayList(u32).init(gpa);
         lwords = try lwords.append(@intCast(loop_air.len));
@@ -1025,12 +1025,12 @@ pub fn lowerGigSwitchAir(
         ab, const lpl = try ab.appendExtraSlice(lwords.items());
         ab = ab.setInstData(sw_loop, .loop, .{ .ty_pl = .{ .ty = Type.noreturn, .payload = lpl } });
 
-        zcu, ab, const blk_ty = try finalizeAirBlockType(move zcu, move ab, sw_blk);
+        gcu, ab, const blk_ty = try finalizeAirBlockType(move gcu, move ab, sw_blk);
         ab, const bpl = try ab.appendExtraSlice(&.{ 1, @backingInt(sw_loop) });
         ab = ab.setInstData(sw_blk, .block, .{ .ty_pl = .{ .ty = blk_ty, .payload = bpl } });
         out_body = try out_body.append(sw_blk);
         ab = ab.putMap(sw_inst, sw_blk.toRef());
-        return .{ move zcu, move ab, move out_body, .{ .ok = sw_blk.toRef() } };
+        return .{ move gcu, move ab, move out_body, .{ .ok = sw_blk.toRef() } };
     }
 
     // Runtime switch! Extract active tag if `cond_op` is a tagged union (or pointer to tagged union).
@@ -1045,7 +1045,7 @@ pub fn lowerGigSwitchAir(
 
     var tag_ref = cond_val_ref;
     if (is_tagged_union) {
-        const tag_ty = zcu.ip.loadUnionType(cond_base).tag_ty;
+        const tag_ty = gcu.ip.loadUnionType(cond_base).tag_ty;
         ab, const gt = try ab.addInst(.get_union_tag, .{ .ty_op = .{ .ty = Type.fromInterned(tag_ty), .operand = cond_val_ref } });
         out_body = try out_body.append(gt);
         tag_ref = gt.toRef();
@@ -1058,16 +1058,16 @@ pub fn lowerGigSwitchAir(
             if (cond_val_ref.toIndex()) |cv_idx| {
                 if (ab.tags.items()[@backingInt(cv_idx)] == .load) {
                     const orig_ptr = ab.datas.items()[@backingInt(cv_idx)].ty_op.operand;
-                    const orig_pty = ab.refType(orig_ptr, &zcu.ip);
-                    if (orig_pty.isSinglePointer(&zcu.ip) and !orig_pty.isRawPtr(&zcu.ip)) {
+                    const orig_pty = ab.refType(orig_ptr, &gcu.ip);
+                    if (orig_pty.isSinglePointer(&gcu.ip) and !orig_pty.isRawPtr(&gcu.ip)) {
                         cond_ptr_ref = orig_ptr;
                     }
                 }
             }
             if (cond_ptr_ref == .none) {
-                const sh, var ip = zcu.takeIp();
+                const sh, var ip = gcu.takeIp();
                 ip, const u_slot_ty = try ip.get(.{ .ptr_type = .{ .child = cond_base, .flags = .{ .size = .one, .is_const = true } } });
-                zcu = sh.putIp(move ip);
+                gcu = sh.putIp(move ip);
                 ab, const uslot = try ab.addInst(.alloc, .{ .ty = Type.fromInterned(u_slot_ty) });
                 out_body = try out_body.append(uslot);
                 ab, const ust = try ab.addInst(.store_safe, .{ .bin_op = .{ .lhs = uslot.toRef(), .rhs = cond_val_ref } });
@@ -1086,8 +1086,8 @@ pub fn lowerGigSwitchAir(
         const prev_rt_c = ab.in_rt_branch;
         ab = ab.setInRtBranch(prev_rt_c + 1);
         const pslice = prongs.items();
-        zcu, ab, chain_air, ok_c = try emitSwitchProngChainAir(
-            move zcu,
+        gcu, ab, chain_air, ok_c = try emitSwitchProngChainAir(
+            move gcu,
             move ab,
             sw_blk,
             cond_base,
@@ -1102,9 +1102,9 @@ pub fn lowerGigSwitchAir(
         ab = ab.setInRtBranch(prev_rt_c);
     }
     freeProngDescs(gpa, move prongs);
-    if (!ok_c) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+    if (!ok_c) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
 
-    zcu, ab, const blk_ty = try finalizeAirBlockType(move zcu, move ab, sw_blk);
+    gcu, ab, const blk_ty = try finalizeAirBlockType(move gcu, move ab, sw_blk);
     var words = ArrayList(u32).init(gpa);
     words = try words.append(@intCast(chain_air.len));
     for (chain_air.items()) |ci| words = try words.append(@backingInt(ci));
@@ -1112,7 +1112,7 @@ pub fn lowerGigSwitchAir(
     ab = ab.setInstData(sw_blk, .block, .{ .ty_pl = .{ .ty = blk_ty, .payload = pl } });
     out_body = try out_body.append(sw_blk);
     ab = ab.putMap(sw_inst, sw_blk.toRef());
-    return .{ move zcu, move ab, move out_body, .{ .ok = sw_blk.toRef() } };
+    return .{ move gcu, move ab, move out_body, .{ .ok = sw_blk.toRef() } };
 }
 
 fn freeProngDescs(gpa: Allocator, prongs_in: unique ArrayList(ProngDesc)) void {
@@ -1151,85 +1151,85 @@ fn isSoftPeerType(ty: InternPool.Index) bool {
         ty == .enum_literal_type or ty == .null_type or ty == .undefined_type;
 }
 
-pub fn resolveTwoPeerTypes(zcu_in: unique Zcu, a: InternPool.Index, b: InternPool.Index) Allocator.Error!(unique Zcu, InternPool.Index) {
-    var zcu = move zcu_in;
-    if (a == b or b == .noreturn_type or b == .undefined_type) return .{ move zcu, a };
-    if (a == .noreturn_type or a == .undefined_type) return .{ move zcu, b };
+pub fn resolveTwoPeerTypes(gcu_in: unique Gcu, a: InternPool.Index, b: InternPool.Index) Allocator.Error!(unique Gcu, InternPool.Index) {
+    var gcu = move gcu_in;
+    if (a == b or b == .noreturn_type or b == .undefined_type) return .{ move gcu, a };
+    if (a == .noreturn_type or a == .undefined_type) return .{ move gcu, b };
 
-    const abase = zcu.ip.unwrapGigQual(a);
-    const bbase = zcu.ip.unwrapGigQual(b);
+    const abase = gcu.ip.unwrapGigQual(a);
+    const bbase = gcu.ip.unwrapGigQual(b);
 
     if (a == .null_type) {
-        if (zcu.ip.indexToKey(bbase) == .opt_type) return .{ move zcu, b };
-        const sh, var ip = zcu.takeIp();
+        if (gcu.ip.indexToKey(bbase) == .opt_type) return .{ move gcu, b };
+        const sh, var ip = gcu.takeIp();
         ip, const oty = try ip.get(.{ .opt_type = b });
-        zcu = sh.putIp(move ip);
-        return .{ move zcu, oty };
+        gcu = sh.putIp(move ip);
+        return .{ move gcu, oty };
     }
     if (b == .null_type) {
-        if (zcu.ip.indexToKey(abase) == .opt_type) return .{ move zcu, a };
-        const sh, var ip = zcu.takeIp();
+        if (gcu.ip.indexToKey(abase) == .opt_type) return .{ move gcu, a };
+        const sh, var ip = gcu.takeIp();
         ip, const oty = try ip.get(.{ .opt_type = a });
-        zcu = sh.putIp(move ip);
-        return .{ move zcu, oty };
+        gcu = sh.putIp(move ip);
+        return .{ move gcu, oty };
     }
 
-    if (isSoftPeerType(a) and !isSoftPeerType(b)) return .{ move zcu, b };
-    if (!isSoftPeerType(a) and isSoftPeerType(b)) return .{ move zcu, a };
+    if (isSoftPeerType(a) and !isSoftPeerType(b)) return .{ move gcu, b };
+    if (!isSoftPeerType(a) and isSoftPeerType(b)) return .{ move gcu, a };
 
     // Error union peer: `(E1!P1)` + `(E2!P2)` / `ErrSet` / `Payload`!
-    if (zcu.ip.indexToKey(abase) == .error_union_type or zcu.ip.indexToKey(bbase) == .error_union_type) {
-        if (zcu.ip.indexToKey(abase) == .error_union_type and zcu.ip.indexToKey(bbase) == .error_union_type) {
-            const ea = zcu.ip.indexToKey(abase).error_union_type;
-            const eb = zcu.ip.indexToKey(bbase).error_union_type;
-            zcu, const pp = try resolveTwoPeerTypes(move zcu, ea.payload_type, eb.payload_type);
+    if (gcu.ip.indexToKey(abase) == .error_union_type or gcu.ip.indexToKey(bbase) == .error_union_type) {
+        if (gcu.ip.indexToKey(abase) == .error_union_type and gcu.ip.indexToKey(bbase) == .error_union_type) {
+            const ea = gcu.ip.indexToKey(abase).error_union_type;
+            const eb = gcu.ip.indexToKey(bbase).error_union_type;
+            gcu, const pp = try resolveTwoPeerTypes(move gcu, ea.payload_type, eb.payload_type);
             const es = if (ea.error_set_type == eb.error_set_type) ea.error_set_type else .anyerror_type;
-            const sh, var ip = zcu.takeIp();
+            const sh, var ip = gcu.takeIp();
             ip, const ety = try ip.get(.{ .error_union_type = .{ .error_set_type = es, .payload_type = pp } });
-            zcu = sh.putIp(move ip);
-            return .{ move zcu, ety };
+            gcu = sh.putIp(move ip);
+            return .{ move gcu, ety };
         }
-        const eu_ty = if (zcu.ip.indexToKey(abase) == .error_union_type) abase else bbase;
-        const other = if (zcu.ip.indexToKey(abase) == .error_union_type) b else a;
-        const obase = zcu.ip.unwrapGigQual(other);
-        const eu = zcu.ip.indexToKey(eu_ty).error_union_type;
-        if (Type.fromInterned(obase).zigTypeTag(&zcu.ip) == .error_set) {
+        const eu_ty = if (gcu.ip.indexToKey(abase) == .error_union_type) abase else bbase;
+        const other = if (gcu.ip.indexToKey(abase) == .error_union_type) b else a;
+        const obase = gcu.ip.unwrapGigQual(other);
+        const eu = gcu.ip.indexToKey(eu_ty).error_union_type;
+        if (Type.fromInterned(obase).gigTypeTag(&gcu.ip) == .error_set) {
             const es = if (eu.error_set_type == obase) eu.error_set_type else .anyerror_type;
-            const sh, var ip = zcu.takeIp();
+            const sh, var ip = gcu.takeIp();
             ip, const ety = try ip.get(.{ .error_union_type = .{ .error_set_type = es, .payload_type = eu.payload_type } });
-            zcu = sh.putIp(move ip);
-            return .{ move zcu, ety };
+            gcu = sh.putIp(move ip);
+            return .{ move gcu, ety };
         }
-        zcu, const pp = try resolveTwoPeerTypes(move zcu, eu.payload_type, other);
-        const sh, var ip = zcu.takeIp();
+        gcu, const pp = try resolveTwoPeerTypes(move gcu, eu.payload_type, other);
+        const sh, var ip = gcu.takeIp();
         ip, const ety = try ip.get(.{ .error_union_type = .{ .error_set_type = eu.error_set_type, .payload_type = pp } });
-        zcu = sh.putIp(move ip);
-        return .{ move zcu, ety };
+        gcu = sh.putIp(move ip);
+        return .{ move gcu, ety };
     }
 
     // Optional peer: `?P1` + `?P2` / `P2`!
-    if (zcu.ip.indexToKey(abase) == .opt_type or zcu.ip.indexToKey(bbase) == .opt_type) {
-        const pa = if (zcu.ip.indexToKey(abase) == .opt_type) zcu.ip.indexToKey(abase).opt_type else a;
-        const pb = if (zcu.ip.indexToKey(bbase) == .opt_type) zcu.ip.indexToKey(bbase).opt_type else b;
-        zcu, const pp = try resolveTwoPeerTypes(move zcu, pa, pb);
-        const sh, var ip = zcu.takeIp();
+    if (gcu.ip.indexToKey(abase) == .opt_type or gcu.ip.indexToKey(bbase) == .opt_type) {
+        const pa = if (gcu.ip.indexToKey(abase) == .opt_type) gcu.ip.indexToKey(abase).opt_type else a;
+        const pb = if (gcu.ip.indexToKey(bbase) == .opt_type) gcu.ip.indexToKey(bbase).opt_type else b;
+        gcu, const pp = try resolveTwoPeerTypes(move gcu, pa, pb);
+        const sh, var ip = gcu.takeIp();
         ip, const oty = try ip.get(.{ .opt_type = pp });
-        zcu = sh.putIp(move ip);
-        return .{ move zcu, oty };
+        gcu = sh.putIp(move ip);
+        return .{ move gcu, oty };
     }
 
     // Pointer / slice / array-pointer peer (`*[M:0]u8` + `*[N:0]u8` -> `[:0]u8`, `*[0]T` + `[]T` -> `[]T`, `[:0]T` + `[]T` -> `[]T`)!
-    if (zcu.ip.indexToKey(abase) == .ptr_type and zcu.ip.indexToKey(bbase) == .ptr_type) {
-        const pa = zcu.ip.indexToKey(abase).ptr_type;
-        const pb = zcu.ip.indexToKey(bbase).ptr_type;
+    if (gcu.ip.indexToKey(abase) == .ptr_type and gcu.ip.indexToKey(bbase) == .ptr_type) {
+        const pa = gcu.ip.indexToKey(abase).ptr_type;
+        const pb = gcu.ip.indexToKey(bbase).ptr_type;
         const is_c = pa.flags.is_const or pb.flags.is_const;
 
-        const a_arr_child: ?InternPool.Key.ArrayType = if (pa.flags.size == .one and zcu.ip.indexToKey(zcu.ip.unwrapGigQual(pa.child)) == .array_type)
-            zcu.ip.indexToKey(zcu.ip.unwrapGigQual(pa.child)).array_type
+        const a_arr_child: ?InternPool.Key.ArrayType = if (pa.flags.size == .one and gcu.ip.indexToKey(gcu.ip.unwrapGigQual(pa.child)) == .array_type)
+            gcu.ip.indexToKey(gcu.ip.unwrapGigQual(pa.child)).array_type
         else
             null;
-        const b_arr_child: ?InternPool.Key.ArrayType = if (pb.flags.size == .one and zcu.ip.indexToKey(zcu.ip.unwrapGigQual(pb.child)) == .array_type)
-            zcu.ip.indexToKey(zcu.ip.unwrapGigQual(pb.child)).array_type
+        const b_arr_child: ?InternPool.Key.ArrayType = if (pb.flags.size == .one and gcu.ip.indexToKey(gcu.ip.unwrapGigQual(pb.child)) == .array_type)
+            gcu.ip.indexToKey(gcu.ip.unwrapGigQual(pb.child)).array_type
         else
             null;
 
@@ -1238,92 +1238,92 @@ pub fn resolveTwoPeerTypes(zcu_in: unique Zcu, a: InternPool.Index, b: InternPoo
             const ba = b_arr_child.?;
             if (aa.child == ba.child) {
                 if (aa.len == ba.len and aa.sentinel == ba.sentinel) {
-                    const sh, var ip = zcu.takeIp();
+                    const sh, var ip = gcu.takeIp();
                     ip, const pty = try ip.get(.{ .ptr_type = .{ .child = pa.child, .flags = .{ .size = .one, .is_const = is_c } } });
-                    zcu = sh.putIp(move ip);
-                    return .{ move zcu, pty };
+                    gcu = sh.putIp(move ip);
+                    return .{ move gcu, pty };
                 }
                 const sent = if (aa.sentinel == ba.sentinel) aa.sentinel else .none;
-                const sh, var ip = zcu.takeIp();
+                const sh, var ip = gcu.takeIp();
                 ip, const sl_ty = try ip.get(.{ .ptr_type = .{ .child = aa.child, .sentinel = sent, .flags = .{ .size = .slice, .is_const = is_c } } });
-                zcu = sh.putIp(move ip);
-                return .{ move zcu, sl_ty };
+                gcu = sh.putIp(move ip);
+                return .{ move gcu, sl_ty };
             }
         }
         if (a_arr_child != null and pb.flags.size == .slice) {
             const aa = a_arr_child.?;
-            if (zcu.ip.unwrapGigQual(aa.child) == zcu.ip.unwrapGigQual(pb.child)) {
+            if (gcu.ip.unwrapGigQual(aa.child) == gcu.ip.unwrapGigQual(pb.child)) {
                 const sent = if (aa.sentinel == pb.sentinel) pb.sentinel else .none;
-                const sh, var ip = zcu.takeIp();
+                const sh, var ip = gcu.takeIp();
                 ip, const sl_ty = try ip.get(.{ .ptr_type = .{ .child = pb.child, .sentinel = sent, .flags = .{ .size = .slice, .is_const = is_c } } });
-                zcu = sh.putIp(move ip);
-                return .{ move zcu, sl_ty };
+                gcu = sh.putIp(move ip);
+                return .{ move gcu, sl_ty };
             }
         }
         if (pa.flags.size == .slice and b_arr_child != null) {
             const ba = b_arr_child.?;
-            if (zcu.ip.unwrapGigQual(pa.child) == zcu.ip.unwrapGigQual(ba.child)) {
+            if (gcu.ip.unwrapGigQual(pa.child) == gcu.ip.unwrapGigQual(ba.child)) {
                 const sent = if (pa.sentinel == ba.sentinel) pa.sentinel else .none;
-                const sh, var ip = zcu.takeIp();
+                const sh, var ip = gcu.takeIp();
                 ip, const sl_ty = try ip.get(.{ .ptr_type = .{ .child = pa.child, .sentinel = sent, .flags = .{ .size = .slice, .is_const = is_c } } });
-                zcu = sh.putIp(move ip);
-                return .{ move zcu, sl_ty };
+                gcu = sh.putIp(move ip);
+                return .{ move gcu, sl_ty };
             }
         }
-        if (pa.flags.size == .slice and pb.flags.size == .slice and zcu.ip.unwrapGigQual(pa.child) == zcu.ip.unwrapGigQual(pb.child)) {
+        if (pa.flags.size == .slice and pb.flags.size == .slice and gcu.ip.unwrapGigQual(pa.child) == gcu.ip.unwrapGigQual(pb.child)) {
             const sent = if (pa.sentinel == pb.sentinel) pa.sentinel else .none;
-            const sh, var ip = zcu.takeIp();
+            const sh, var ip = gcu.takeIp();
             ip, const sl_ty = try ip.get(.{ .ptr_type = .{ .child = pa.child, .sentinel = sent, .flags = .{ .size = .slice, .is_const = is_c } } });
-            zcu = sh.putIp(move ip);
-            return .{ move zcu, sl_ty };
+            gcu = sh.putIp(move ip);
+            return .{ move gcu, sl_ty };
         }
-        if (pa.flags.size == pb.flags.size and zcu.ip.unwrapGigQual(pa.child) == zcu.ip.unwrapGigQual(pb.child)) {
-            const sh, var ip = zcu.takeIp();
+        if (pa.flags.size == pb.flags.size and gcu.ip.unwrapGigQual(pa.child) == gcu.ip.unwrapGigQual(pb.child)) {
+            const sh, var ip = gcu.takeIp();
             ip, const pty = try ip.get(.{ .ptr_type = .{ .child = pa.child, .sentinel = if (pa.sentinel == pb.sentinel) pa.sentinel else .none, .flags = .{ .size = pa.flags.size, .is_const = is_c }, .gig_flags = pa.gig_flags } });
-            zcu = sh.putIp(move ip);
-            return .{ move zcu, pty };
+            gcu = sh.putIp(move ip);
+            return .{ move gcu, pty };
         }
     }
 
     // Tuple peer: `(A0, A1, ...)` + `(B0, B1, ...)`!
-    if (zcu.ip.indexToKey(abase) == .tuple_type and zcu.ip.indexToKey(bbase) == .tuple_type) {
-        const ta = zcu.ip.indexToKey(abase).tuple_type;
-        const tb = zcu.ip.indexToKey(bbase).tuple_type;
+    if (gcu.ip.indexToKey(abase) == .tuple_type and gcu.ip.indexToKey(bbase) == .tuple_type) {
+        const ta = gcu.ip.indexToKey(abase).tuple_type;
+        const tb = gcu.ip.indexToKey(bbase).tuple_type;
         if (ta.types.len == tb.types.len) {
-            var ftys = ArrayList(InternPool.Index).init(zcu.gpa);
+            var ftys = ArrayList(InternPool.Index).init(gcu.gpa);
             var ti_k: usize = 0;
             while (ti_k < ta.types.len) : (ti_k += 1) {
-                const fa = zcu.ip.indexAt(ta.types, ti_k);
-                const fb = zcu.ip.indexAt(tb.types, ti_k);
-                zcu, const fp = try resolveTwoPeerTypes(move zcu, fa, fb);
+                const fa = gcu.ip.indexAt(ta.types, ti_k);
+                const fb = gcu.ip.indexAt(tb.types, ti_k);
+                gcu, const fp = try resolveTwoPeerTypes(move gcu, fa, fb);
                 ftys = try ftys.append(fp);
             }
-            const sh, var ip = zcu.takeIp();
+            const sh, var ip = gcu.takeIp();
             ip, const ts_sl = try ip.addIndexSlice(ftys.items());
             ip, const tty = try ip.get(.{ .tuple_type = .{ .types = ts_sl, .values = .empty } });
-            zcu = sh.putIp(move ip);
-            return .{ move zcu, tty };
+            gcu = sh.putIp(move ip);
+            return .{ move gcu, tty };
         }
     }
 
     if (a != .comptime_int_type and b != .comptime_int_type and
-        Type.fromInterned(abase).zigTypeTag(&zcu.ip) == .int and Type.fromInterned(bbase).zigTypeTag(&zcu.ip) == .int)
+        Type.fromInterned(abase).gigTypeTag(&gcu.ip) == .int and Type.fromInterned(bbase).gigTypeTag(&gcu.ip) == .int)
     {
-        const li = Type.fromInterned(abase).intInfo(&zcu.ip, &zcu.target);
-        const ri_i = Type.fromInterned(bbase).intInfo(&zcu.ip, &zcu.target);
-        if (ri_i.bits > li.bits) return .{ move zcu, b };
-        return .{ move zcu, a };
+        const li = Type.fromInterned(abase).intInfo(&gcu.ip, &gcu.target);
+        const ri_i = Type.fromInterned(bbase).intInfo(&gcu.ip, &gcu.target);
+        if (ri_i.bits > li.bits) return .{ move gcu, b };
+        return .{ move gcu, a };
     }
 
-    return .{ move zcu, a };
+    return .{ move gcu, a };
 }
 
 pub fn finalizeAirBlockType(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     blk_inst: Air.Inst.Index,
-) Allocator.Error!(unique Zcu, unique AirBuilder, Type) {
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, Type) {
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var peer_ty: InternPool.Index = .void_type;
     var saw_br = false;
@@ -1335,23 +1335,23 @@ pub fn finalizeAirBlockType(
             const br_d = ab.datas.items()[k].br;
             if (br_d.block_inst == blk_inst) {
                 saw_br = true;
-                const oti = ab.refType(br_d.operand, &zcu.ip).toIntern();
+                const oti = ab.refType(br_d.operand, &gcu.ip).toIntern();
                 if (oti != .void_type and oti != .noreturn_type) {
                     if (!saw_non_void) {
                         peer_ty = oti;
                         saw_non_void = true;
                     } else {
-                        zcu, peer_ty = try resolveTwoPeerTypes(move zcu, peer_ty, oti);
+                        gcu, peer_ty = try resolveTwoPeerTypes(move gcu, peer_ty, oti);
                     }
                 }
             }
         }
     }
-    if (!saw_br) return .{ move zcu, move ab, Type.noreturn };
+    if (!saw_br) return .{ move gcu, move ab, Type.noreturn };
     if (saw_non_void and peer_ty != .void_type and peer_ty != .noreturn_type and !isSoftPeerType(peer_ty)) {
-        zcu, ab, _ = try Sema.tryCoerceAirBlockInPlace(move zcu, move ab, blk_inst, peer_ty);
+        gcu, ab, _ = try Sema.tryCoerceAirBlockInPlace(move gcu, move ab, blk_inst, peer_ty);
     }
-    return .{ move zcu, move ab, Type.fromInterned(peer_ty) };
+    return .{ move gcu, move ab, Type.fromInterned(peer_ty) };
 }
 
 pub fn inferAirBlockBreakType(ab: &AirBuilder, blk_inst: Air.Inst.Index, ip: &InternPool) Type {
@@ -1386,7 +1386,7 @@ pub fn inferAirBlockBreakType(ab: &AirBuilder, blk_inst: Air.Inst.Index, ip: &In
 }
 
 fn emitSwitchProngChainAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     sw_blk: Air.Inst.Index,
     cond_base: InternPool.Index,
@@ -1397,9 +1397,9 @@ fn emitSwitchProngChainAir(
     prongs: []ProngDesc,
     idx: usize,
     cur_air_in: unique ArrayList(Air.Inst.Index),
-) region(zcu_in, ab_in, cur_air_in) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), bool) {
-    const gpa = zcu_in.gpa;
-    var zcu = move zcu_in;
+) region(gcu_in, ab_in, cur_air_in) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), bool) {
+    const gpa = gcu_in.gpa;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var cur_air = move cur_air_in;
 
@@ -1411,7 +1411,7 @@ fn emitSwitchProngChainAir(
         for (prongs) |*pr| {
             if ((pr.pflags & 1) != 0) {
                 return lowerSingleRuntimeProngBody(
-                    move zcu,
+                    move gcu,
                     move ab,
                     sw_blk,
                     cond_base,
@@ -1426,7 +1426,7 @@ fn emitSwitchProngChainAir(
         }
         ab, const unr = try ab.addInst(.unreach, .{ .no_op = {} });
         cur_air = try cur_air.append(unr);
-        return .{ move zcu, move ab, move cur_air, true };
+        return .{ move gcu, move ab, move cur_air, true };
     }
 
     const pr = &prongs[cur_idx];
@@ -1434,7 +1434,7 @@ fn emitSwitchProngChainAir(
     // If this prong is an `inline` prong (`pr.pflags & 2`) with multiple items (e.g. `inline .a, .b => |payload, comptime tag|`), unroll one `cond_br` per item so each unrolled copy gets a comptime-known `tag` and concrete union payload type!!
     if ((pr.pflags & 2) != 0 and pr.item_vals.len > 1 and pr.range_los.len == 0) {
         return emitInlineMultiItemProngChain(
-            move zcu,
+            move gcu,
             move ab,
             sw_blk,
             cond_base,
@@ -1479,8 +1479,8 @@ fn emitSwitchProngChainAir(
     }
 
     var then_air = ArrayList(Air.Inst.Index).init(gpa);
-    zcu, ab, then_air, const ok_t = try lowerSingleRuntimeProngBody(
-        move zcu,
+    gcu, ab, then_air, const ok_t = try lowerSingleRuntimeProngBody(
+        move gcu,
         move ab,
         sw_blk,
         cond_base,
@@ -1491,11 +1491,11 @@ fn emitSwitchProngChainAir(
         pr,
         move then_air,
     );
-    if (!ok_t) return .{ move zcu, move ab, move cur_air, false };
+    if (!ok_t) return .{ move gcu, move ab, move cur_air, false };
 
     var else_air = ArrayList(Air.Inst.Index).init(gpa);
-    zcu, ab, else_air, const ok_e = try emitSwitchProngChainAir(
-        move zcu,
+    gcu, ab, else_air, const ok_e = try emitSwitchProngChainAir(
+        move gcu,
         move ab,
         sw_blk,
         cond_base,
@@ -1507,7 +1507,7 @@ fn emitSwitchProngChainAir(
         cur_idx + 1,
         move else_air,
     );
-    if (!ok_e) return .{ move zcu, move ab, move cur_air, false };
+    if (!ok_e) return .{ move gcu, move ab, move cur_air, false };
 
     var words = ArrayList(u32).init(gpa);
     words = try words.append(@intCast(then_air.len));
@@ -1518,11 +1518,11 @@ fn emitSwitchProngChainAir(
     ab, const pl = try ab.appendExtraSlice(words.items());
     ab, const cb = try ab.addInst(.cond_br, .{ .pl_op = .{ .operand = match_bool orelse .bool_false, .payload = pl } });
     cur_air = try cur_air.append(cb);
-    return .{ move zcu, move ab, move cur_air, true };
+    return .{ move gcu, move ab, move cur_air, true };
 }
 
 fn emitInlineMultiItemProngChain(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     sw_blk: Air.Inst.Index,
     cond_base: InternPool.Index,
@@ -1534,21 +1534,21 @@ fn emitInlineMultiItemProngChain(
     prong_idx: usize,
     item_idx: usize,
     cur_air_in: unique ArrayList(Air.Inst.Index),
-) region(zcu_in, ab_in, cur_air_in) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), bool) {
-    const gpa = zcu_in.gpa;
-    var zcu = move zcu_in;
+) region(gcu_in, ab_in, cur_air_in) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), bool) {
+    const gpa = gcu_in.gpa;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var cur_air = move cur_air_in;
     const pr = &prongs[prong_idx];
     if (item_idx >= pr.item_vals.len) {
-        return emitSwitchProngChainAir(move zcu, move ab, sw_blk, cond_base, is_tagged_union, cond_val_ref, cond_ptr_ref, tag_ref, prongs, prong_idx + 1, move cur_air);
+        return emitSwitchProngChainAir(move gcu, move ab, sw_blk, cond_base, is_tagged_union, cond_val_ref, cond_ptr_ref, tag_ref, prongs, prong_idx + 1, move cur_air);
     }
     const iv = pr.item_vals.items()[item_idx];
     ab, const eq = try ab.addInst(.cmp_eq, .{ .bin_op = .{ .lhs = tag_ref, .rhs = Air.Inst.Ref.fromIntern(iv) } });
     cur_air = try cur_air.append(eq);
 
     // Clear `inst_map` for instructions (including nested blocks/defers) inside `pr.body` before each unrolled specialization!
-    ab = Sema.clearGirSubtreeMap(zcu.getFile(ab.file_idx).girRef().?, move ab, pr.body.asSlice());
+    ab = Sema.clearGirSubtreeMap(gcu.getFile(ab.file_idx).girRef().?, move ab, pr.body.asSlice());
 
     var single_iv = ArrayList(InternPool.Index).init(gpa);
     single_iv = try single_iv.append(iv);
@@ -1566,8 +1566,8 @@ fn emitInlineMultiItemProngChain(
     var then_air = ArrayList(Air.Inst.Index).init(gpa);
     var ok_t = false;
     {
-        zcu, ab, then_air, ok_t = try lowerSingleRuntimeProngBody(
-            move zcu,
+        gcu, ab, then_air, ok_t = try lowerSingleRuntimeProngBody(
+            move gcu,
             move ab,
             sw_blk,
             cond_base,
@@ -1583,11 +1583,11 @@ fn emitInlineMultiItemProngChain(
     single_pr.range_los.deinit();
     single_pr.range_his.deinit();
     gpa.free(Gir.Inst.Index, move single_pr.body);
-    if (!ok_t) return .{ move zcu, move ab, move cur_air, false };
+    if (!ok_t) return .{ move gcu, move ab, move cur_air, false };
 
     var else_air = ArrayList(Air.Inst.Index).init(gpa);
-    zcu, ab, else_air, const ok_e = try emitInlineMultiItemProngChain(
-        move zcu,
+    gcu, ab, else_air, const ok_e = try emitInlineMultiItemProngChain(
+        move gcu,
         move ab,
         sw_blk,
         cond_base,
@@ -1600,7 +1600,7 @@ fn emitInlineMultiItemProngChain(
         item_idx + 1,
         move else_air,
     );
-    if (!ok_e) return .{ move zcu, move ab, move cur_air, false };
+    if (!ok_e) return .{ move gcu, move ab, move cur_air, false };
 
     var words = ArrayList(u32).init(gpa);
     words = try words.append(@intCast(then_air.len));
@@ -1611,11 +1611,11 @@ fn emitInlineMultiItemProngChain(
     ab, const pl = try ab.appendExtraSlice(words.items());
     ab, const cb = try ab.addInst(.cond_br, .{ .pl_op = .{ .operand = eq.toRef(), .payload = pl } });
     cur_air = try cur_air.append(cb);
-    return .{ move zcu, move ab, move cur_air, true };
+    return .{ move gcu, move ab, move cur_air, true };
 }
 
 fn lowerSingleRuntimeProngBody(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     sw_blk: Air.Inst.Index,
     cond_base: InternPool.Index,
@@ -1625,9 +1625,9 @@ fn lowerSingleRuntimeProngBody(
     tag_ref: Air.Inst.Ref,
     pr: &ProngDesc,
     p_air_in: unique ArrayList(Air.Inst.Index),
-) region(zcu_in, ab_in, p_air_in) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), bool) {
+) region(gcu_in, ab_in, p_air_in) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), bool) {
     _ = sw_blk;
-    var zcu = move zcu_in;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var p_air = move p_air_in;
 
@@ -1648,25 +1648,25 @@ fn lowerSingleRuntimeProngBody(
     // Bind `payload_ph` (`|payload|` or `|*payload|`)!
     if ((pr.pflags & 8) != 0) {
         if (is_tagged_union and pr.item_vals.len > 0) {
-            const un_info = zcu.ip.loadUnionType(cond_base);
-            const tag_en = zcu.ip.loadEnumType(zcu.ip.unwrapGigQual(un_info.tag_ty));
-            const target_s = Value.fromInterned(pr.item_vals.items()[0]).toSignedInt(&zcu.ip);
+            const un_info = gcu.ip.loadUnionType(cond_base);
+            const tag_en = gcu.ip.loadEnumType(gcu.ip.unwrapGigQual(un_info.tag_ty));
+            const target_s = Value.fromInterned(pr.item_vals.items()[0]).toSignedInt(&gcu.ip);
             var fidx: usize = 0;
             var k: usize = 0;
             while (k < tag_en.field_values.len) : (k += 1) {
-                if (Value.fromInterned(zcu.ip.indexAt(tag_en.field_values, k)).toSignedInt(&zcu.ip) == target_s) {
+                if (Value.fromInterned(gcu.ip.indexAt(tag_en.field_values, k)).toSignedInt(&gcu.ip) == target_s) {
                     fidx = k;
                     break;
                 }
             }
-            const fty = zcu.ip.indexAt(un_info.field_types, fidx);
+            const fty = gcu.ip.indexAt(un_info.field_types, fidx);
             if (fty == .void_type) {
                 ab = ab.putMap(pr.pph, .void_value);
             } else {
-                const is_const_p = ab.refType(cond_ptr_ref, &zcu.ip).isConstPtr(&zcu.ip);
-                const sh, var ip = zcu.takeIp();
+                const is_const_p = ab.refType(cond_ptr_ref, &gcu.ip).isConstPtr(&gcu.ip);
+                const sh, var ip = gcu.takeIp();
                 ip, const fpty = try ip.get(.{ .ptr_type = .{ .child = fty, .flags = .{ .size = .one, .is_const = is_const_p } } });
-                zcu = sh.putIp(move ip);
+                gcu = sh.putIp(move ip);
                 ab, const pl = try ab.appendExtraSlice(&.{ @backingInt(cond_ptr_ref), @intCast(fidx) });
                 ab, const fp = try ab.addInst(.struct_field_ptr, .{ .ty_pl = .{ .ty = Type.fromInterned(fpty), .payload = pl } });
                 p_air = try p_air.append(fp);
@@ -1687,28 +1687,28 @@ fn lowerSingleRuntimeProngBody(
         }
     }
 
-    zcu, ab, p_air, const ok = try Sema.analyzeAirBlockBody(move zcu, move ab, pr.body.asSlice(), move p_air);
-    if (!ok) return .{ move zcu, move ab, move p_air, false };
-    return .{ move zcu, move ab, move p_air, true };
+    gcu, ab, p_air, const ok = try Sema.analyzeAirBlockBody(move gcu, move ab, pr.body.asSlice(), move p_air);
+    if (!ok) return .{ move gcu, move ab, move p_air, false };
+    return .{ move gcu, move ab, move p_air, true };
 }
 
 // ---- Runtime `gig_for_fold` Lowering --------------------------------------------------------
 
 pub fn lowerGigForFoldAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     fold_inst: Gir.Inst.Index,
     operand: u32,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
-    const gpa = zcu_in.gpa;
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = gcu_in.gpa;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
     const file_idx = ab.file_idx;
 
     const hdr, const pos_after = blk: {
-        const gir = zcu.getFile(file_idx).girRef().?;
+        const gir = gcu.getFile(file_idx).girRef().?;
         const gf = gir.extraData(Gir.Inst.GigForFold, operand);
         break :blk .{ gf.data, gf.end };
     };
@@ -1720,28 +1720,28 @@ pub fn lowerGigForFoldAir(
 
     var si: u32 = 0;
     while (si < hdr.states_len) : (si += 1) {
-        const st_it = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.GigForFoldState, pos);
+        const st_it = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.GigForFoldState, pos);
         pos = st_it.end;
         var sty: InternPool.Index = .none;
         if (st_it.data.explicit_ty != .none) {
-            zcu, ab, out_body, const to = try Sema.resolveOperandAir(move zcu, move ab, st_it.data.explicit_ty, move out_body);
-            if (to == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            gcu, ab, out_body, const to = try Sema.resolveOperandAir(move gcu, move ab, st_it.data.explicit_ty, move out_body);
+            if (to == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             sty = to.ok.toInterned() orelse .usize_type;
         }
-        zcu, ab, out_body, const io = try Sema.resolveOperandAir(move zcu, move ab, st_it.data.init_val, move out_body);
-        if (io == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const io = try Sema.resolveOperandAir(move gcu, move ab, st_it.data.init_val, move out_body);
+        if (io == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         var init_ref = io.ok;
         if (sty == .none) {
-            sty = ab.refType(init_ref, &zcu.ip).toIntern();
+            sty = ab.refType(init_ref, &gcu.ip).toIntern();
             if (sty == .comptime_int_type) sty = .usize_type;
         }
-        zcu, ab, out_body, const ic = try Sema.coerceAirOperand(move zcu, move ab, init_ref, sty, move out_body);
-        if (ic == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const ic = try Sema.coerceAirOperand(move gcu, move ab, init_ref, sty, move out_body);
+        if (ic == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         init_ref = ic.ok;
 
-        const sh, var ip = zcu.takeIp();
+        const sh, var ip = gcu.takeIp();
         ip, const pty = try ip.get(.{ .ptr_type = .{ .child = sty, .flags = .{ .size = .one, .is_const = false } } });
-        zcu = sh.putIp(move ip);
+        gcu = sh.putIp(move ip);
         ab, const slot = try ab.addInst(.alloc, .{ .ty = Type.fromInterned(pty) });
         out_body = try out_body.append(slot);
         ab, const st_i = try ab.addInst(.store_safe, .{ .bin_op = .{ .lhs = slot.toRef(), .rhs = init_ref } });
@@ -1759,64 +1759,64 @@ pub fn lowerGigForFoldAir(
 
     var ii: u32 = 0;
     while (ii < hdr.inputs_len) : (ii += 1) {
-        const inp = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.GigForInput, pos);
+        const inp = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.GigForInput, pos);
         pos = inp.end;
         inp_flags = try inp_flags.append(inp.data.flags);
         inp_phs = try inp_phs.append(inp.data.cap_inst);
 
         if ((inp.data.flags & Gir.Inst.GigForInput.flag_range) != 0) {
-            zcu, ab, out_body, const so = try Sema.resolveOperandAir(move zcu, move ab, inp.data.a, move out_body);
-            if (so == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            zcu, ab, out_body, const sc = try Sema.coerceAirOperand(move zcu, move ab, so.ok, .usize_type, move out_body);
-            if (sc == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            gcu, ab, out_body, const so = try Sema.resolveOperandAir(move gcu, move ab, inp.data.a, move out_body);
+            if (so == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            gcu, ab, out_body, const sc = try Sema.coerceAirOperand(move gcu, move ab, so.ok, .usize_type, move out_body);
+            if (sc == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             inp_refs = try inp_refs.append(sc.ok);
             if (inp.data.b != .none) {
-                zcu, ab, out_body, const eo = try Sema.resolveOperandAir(move zcu, move ab, inp.data.b, move out_body);
-                if (eo == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-                zcu, ab, out_body, const ec = try Sema.coerceAirOperand(move zcu, move ab, eo.ok, .usize_type, move out_body);
-                if (ec == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                gcu, ab, out_body, const eo = try Sema.resolveOperandAir(move gcu, move ab, inp.data.b, move out_body);
+                if (eo == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+                gcu, ab, out_body, const ec = try Sema.coerceAirOperand(move gcu, move ab, eo.ok, .usize_type, move out_body);
+                if (ec == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
                 ab, const diff = try ab.addInst(.sub, .{ .bin_op = .{ .lhs = ec.ok, .rhs = sc.ok } });
                 out_body = try out_body.append(diff);
                 bound_ref = diff.toRef();
             }
         } else {
-            zcu, ab, out_body, const to = try Sema.resolveOperandAir(move zcu, move ab, inp.data.a, move out_body);
-            if (to == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            gcu, ab, out_body, const to = try Sema.resolveOperandAir(move gcu, move ab, inp.data.a, move out_body);
+            if (to == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             var tref = to.ok;
-            var tty = ab.refType(tref, &zcu.ip);
+            var tty = ab.refType(tref, &gcu.ip);
             // Coerce `*[N]T` or `[N]T` to slice or read `.len`!
-            if (tty.isSinglePointer(&zcu.ip) and zcu.ip.indexToKey(zcu.ip.unwrapGigQual(tty.childType(&zcu.ip).toIntern())) == .array_type) {
-                const ai = zcu.ip.indexToKey(zcu.ip.unwrapGigQual(tty.childType(&zcu.ip).toIntern())).array_type;
-                const is_c = tty.isConstPtr(&zcu.ip);
-                const sh, var ip = zcu.takeIp();
+            if (tty.isSinglePointer(&gcu.ip) and gcu.ip.indexToKey(gcu.ip.unwrapGigQual(tty.childType(&gcu.ip).toIntern())) == .array_type) {
+                const ai = gcu.ip.indexToKey(gcu.ip.unwrapGigQual(tty.childType(&gcu.ip).toIntern())).array_type;
+                const is_c = tty.isConstPtr(&gcu.ip);
+                const sh, var ip = gcu.takeIp();
                 ip, const sl_ty = try ip.get(.{ .ptr_type = .{ .child = ai.child, .flags = .{ .size = .slice, .is_const = is_c } } });
-                zcu = sh.putIp(move ip);
+                gcu = sh.putIp(move ip);
                 ab, const asl = try ab.addInst(.array_to_slice, .{ .ty_op = .{ .ty = Type.fromInterned(sl_ty), .operand = tref } });
                 out_body = try out_body.append(asl);
                 tref = asl.toRef();
                 tty = Type.fromInterned(sl_ty);
             }
             inp_refs = try inp_refs.append(tref);
-            if (tty.isSlice(&zcu.ip)) {
+            if (tty.isSlice(&gcu.ip)) {
                 ab, const sl_l = try ab.addInst(.slice_len, .{ .ty_op = .{ .ty = Type.usize, .operand = tref } });
                 out_body = try out_body.append(sl_l);
                 bound_ref = sl_l.toRef();
-            } else if (zcu.ip.indexToKey(zcu.ip.unwrapGigQual(tty.toIntern())) == .array_type) {
-                const alen = zcu.ip.indexToKey(zcu.ip.unwrapGigQual(tty.toIntern())).array_type.len;
-                const sh, var ip = zcu.takeIp();
+            } else if (gcu.ip.indexToKey(gcu.ip.unwrapGigQual(tty.toIntern())) == .array_type) {
+                const alen = gcu.ip.indexToKey(gcu.ip.unwrapGigQual(tty.toIntern())).array_type.len;
+                const sh, var ip = gcu.takeIp();
                 ip, const lv = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = alen } } });
-                zcu = sh.putIp(move ip);
+                gcu = sh.putIp(move ip);
                 bound_ref = Air.Inst.Ref.fromIntern(lv);
             }
         }
     }
 
-    const bslice = try gpa.dupe(Gir.Inst.Index, zcu.getFile(file_idx).girRef().?.bodySlice(pos, hdr.body_len));
+    const bslice = try gpa.dupe(Gir.Inst.Index, gcu.getFile(file_idx).girRef().?.bodySlice(pos, hdr.body_len));
     defer gpa.free(Gir.Inst.Index, move bslice);
 
-    const sh_idx, var ip_idx = zcu.takeIp();
+    const sh_idx, var ip_idx = gcu.takeIp();
     ip_idx, const idx_pty = try ip_idx.get(.{ .ptr_type = .{ .child = .usize_type, .flags = .{ .size = .one, .is_const = false } } });
-    zcu = sh_idx.putIp(move ip_idx);
+    gcu = sh_idx.putIp(move ip_idx);
     ab, const idx_slot = try ab.addInst(.alloc, .{ .ty = Type.fromInterned(idx_pty) });
     out_body = try out_body.append(idx_slot);
     ab, const idx_init = try ab.addInst(.store_safe, .{ .bin_op = .{ .lhs = idx_slot.toRef(), .rhs = .zero_usize } });
@@ -1827,10 +1827,10 @@ pub fn lowerGigForFoldAir(
     if (hdr.states_len == 1) {
         fold_res_ty = st_tys.items()[0];
     } else if (hdr.states_len > 1) {
-        const sh_t, var ip_t = zcu.takeIp();
+        const sh_t, var ip_t = gcu.takeIp();
         ip_t, const ts_sl = try ip_t.addIndexSlice(st_tys.items());
         ip_t, fold_res_ty = try ip_t.get(.{ .tuple_type = .{ .types = ts_sl, .values = .empty } });
-        zcu = sh_t.putIp(move ip_t);
+        gcu = sh_t.putIp(move ip_t);
     }
 
     ab, const outer_blk = try ab.addInst(.block, .{ .ty_pl = .{ .ty = Type.fromInterned(fold_res_ty), .payload = 0 } });
@@ -1860,13 +1860,13 @@ pub fn lowerGigForFoldAir(
             ab = ab.putMap(ph, rv.toRef());
         } else {
             const tr = inp_refs.items()[k];
-            const tty = ab.refType(tr, &zcu.ip);
-            if (tty.isSlice(&zcu.ip)) {
+            const tty = ab.refType(tr, &gcu.ip);
+            if (tty.isSlice(&gcu.ip)) {
                 if ((flg & Gir.Inst.GigForInput.flag_ref_capture) != 0) {
-                    const pinfo = tty.ptrInfo(&zcu.ip);
-                    const sh_e, var ip_e = zcu.takeIp();
+                    const pinfo = tty.ptrInfo(&gcu.ip);
+                    const sh_e, var ip_e = gcu.takeIp();
                     ip_e, const epty = try ip_e.get(.{ .ptr_type = .{ .child = pinfo.child, .flags = .{ .size = .one, .is_const = pinfo.flags.is_const } } });
-                    zcu = sh_e.putIp(move ip_e);
+                    gcu = sh_e.putIp(move ip_e);
                     ab, const pl = try ab.appendExtraSlice(&.{ @backingInt(tr), @backingInt(cur_idx.toRef()) });
                     ab, const ep = try ab.addInst(.slice_elem_ptr, .{ .ty_pl = .{ .ty = Type.fromInterned(epty), .payload = pl } });
                     then_air = try then_air.append(ep);
@@ -1888,8 +1888,8 @@ pub fn lowerGigForFoldAir(
     ab = try ab.registerBlockTarget(hdr.body_break_target, step_blk);
 
     var body_air = ArrayList(Air.Inst.Index).init(gpa);
-    zcu, ab, body_air, const ok_b = try Sema.analyzeAirBlockBody(move zcu, move ab, bslice.asSlice(), move body_air);
-    if (!ok_b) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+    gcu, ab, body_air, const ok_b = try Sema.analyzeAirBlockBody(move gcu, move ab, bslice.asSlice(), move body_air);
+    if (!ok_b) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
 
     var step_words = ArrayList(u32).init(gpa);
     step_words = try step_words.append(@intCast(body_air.len));
@@ -1899,8 +1899,8 @@ pub fn lowerGigForFoldAir(
     then_air = try then_air.append(step_blk);
 
     if (hdr.states_len == 1) {
-        zcu, ab, then_air, const sc = try Sema.coerceAirOperand(move zcu, move ab, step_blk.toRef(), st_tys.items()[0], move then_air);
-        if (sc == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, then_air, const sc = try Sema.coerceAirOperand(move gcu, move ab, step_blk.toRef(), st_tys.items()[0], move then_air);
+        if (sc == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         ab, const upd = try ab.addInst(.store_safe, .{ .bin_op = .{ .lhs = st_slots.items()[0].toRef(), .rhs = sc.ok } });
         then_air = try then_air.append(upd);
     } else {
@@ -1908,8 +1908,8 @@ pub fn lowerGigForFoldAir(
             ab, const pl = try ab.appendExtraSlice(&.{ @backingInt(step_blk.toRef()), @intCast(k) });
             ab, const fv = try ab.addInst(.agg_field_val, .{ .ty_pl = .{ .ty = Type.fromInterned(st_tys.items()[k]), .payload = pl } });
             then_air = try then_air.append(fv);
-            zcu, ab, then_air, const sc = try Sema.coerceAirOperand(move zcu, move ab, fv.toRef(), st_tys.items()[k], move then_air);
-            if (sc == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            gcu, ab, then_air, const sc = try Sema.coerceAirOperand(move gcu, move ab, fv.toRef(), st_tys.items()[k], move then_air);
+            if (sc == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             ab, const upd = try ab.addInst(.store_safe, .{ .bin_op = .{ .lhs = slot_k.toRef(), .rhs = sc.ok } });
             then_air = try then_air.append(upd);
         }
@@ -1969,24 +1969,24 @@ pub fn lowerGigForFoldAir(
     ab = ab.setInstData(outer_blk, .block, .{ .ty_pl = .{ .ty = Type.fromInterned(fold_res_ty), .payload = out_pl } });
     out_body = try out_body.append(outer_blk);
     ab = ab.putMap(fold_inst, outer_blk.toRef());
-    return .{ move zcu, move ab, move out_body, .{ .ok = outer_blk.toRef() } };
+    return .{ move gcu, move ab, move out_body, .{ .ok = outer_blk.toRef() } };
 }
 
 pub fn lowerGigForArrayAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     fa_inst: Gir.Inst.Index,
     operand: u32,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
-    const gpa = zcu_in.gpa;
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = gcu_in.gpa;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
     const file_idx = ab.file_idx;
 
     const hdr, var pos = blk: {
-        const gir = zcu.getFile(file_idx).girRef().?;
+        const gir = gcu.getFile(file_idx).girRef().?;
         const ga = gir.extraData(Gir.Inst.GigForArray, operand);
         break :blk .{ ga.data, ga.end };
     };
@@ -1994,12 +1994,12 @@ pub fn lowerGigForArrayAir(
     var res_arr_ty: InternPool.Index = .none;
     var elem_ty: InternPool.Index = .none;
     if (hdr.result_ty != .none) {
-        zcu, ab, out_body, const rto = try Sema.resolveOperandAir(move zcu, move ab, hdr.result_ty, move out_body);
-        if (rto == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const rto = try Sema.resolveOperandAir(move gcu, move ab, hdr.result_ty, move out_body);
+        if (rto == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         if (rto.ok.toInterned()) |rt_ip| {
             res_arr_ty = rt_ip;
-            const rb = zcu.ip.unwrapGigQual(rt_ip);
-            if (zcu.ip.indexToKey(rb) == .array_type) elem_ty = zcu.ip.indexToKey(rb).array_type.child;
+            const rb = gcu.ip.unwrapGigQual(rt_ip);
+            if (gcu.ip.indexToKey(rb) == .array_type) elem_ty = gcu.ip.indexToKey(rb).array_type.child;
         }
     }
 
@@ -2007,36 +2007,36 @@ pub fn lowerGigForArrayAir(
     var inp_refs = ArrayList(Air.Inst.Ref).init(gpa);
     var inp_phs = ArrayList(Gir.Inst.Index).init(gpa);
     var bound_ref: ?Air.Inst.Ref = null;
-    var const_len: ?u64 = if (res_arr_ty != .none and zcu.ip.indexToKey(zcu.ip.unwrapGigQual(res_arr_ty)) == .array_type)
-        zcu.ip.indexToKey(zcu.ip.unwrapGigQual(res_arr_ty)).array_type.len
+    var const_len: ?u64 = if (res_arr_ty != .none and gcu.ip.indexToKey(gcu.ip.unwrapGigQual(res_arr_ty)) == .array_type)
+        gcu.ip.indexToKey(gcu.ip.unwrapGigQual(res_arr_ty)).array_type.len
     else
         null;
 
     var ii: u32 = 0;
     while (ii < hdr.inputs_len) : (ii += 1) {
-        const inp = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.GigForInput, pos);
+        const inp = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.GigForInput, pos);
         pos = inp.end;
         inp_flags = try inp_flags.append(inp.data.flags);
         inp_phs = try inp_phs.append(inp.data.cap_inst);
         if ((inp.data.flags & Gir.Inst.GigForInput.flag_range) != 0) {
-            zcu, ab, out_body, const so = try Sema.resolveOperandAir(move zcu, move ab, inp.data.a, move out_body);
-            if (so == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            zcu, ab, out_body, const sc = try Sema.coerceAirOperand(move zcu, move ab, so.ok, .usize_type, move out_body);
-            if (sc == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            gcu, ab, out_body, const so = try Sema.resolveOperandAir(move gcu, move ab, inp.data.a, move out_body);
+            if (so == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            gcu, ab, out_body, const sc = try Sema.coerceAirOperand(move gcu, move ab, so.ok, .usize_type, move out_body);
+            if (sc == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             inp_refs = try inp_refs.append(sc.ok);
             if (inp.data.b != .none) {
-                zcu, ab, out_body, const eo = try Sema.resolveOperandAir(move zcu, move ab, inp.data.b, move out_body);
-                if (eo == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-                zcu, ab, out_body, const ec = try Sema.coerceAirOperand(move zcu, move ab, eo.ok, .usize_type, move out_body);
-                if (ec == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                gcu, ab, out_body, const eo = try Sema.resolveOperandAir(move gcu, move ab, inp.data.b, move out_body);
+                if (eo == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+                gcu, ab, out_body, const ec = try Sema.coerceAirOperand(move gcu, move ab, eo.ok, .usize_type, move out_body);
+                if (ec == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
                 if (sc.ok.toInterned() != null and ec.ok.toInterned() != null) {
-                    const sv = Value.fromInterned(sc.ok.toInterned().?).toUnsignedInt(&zcu.ip);
-                    const ev = Value.fromInterned(ec.ok.toInterned().?).toUnsignedInt(&zcu.ip);
+                    const sv = Value.fromInterned(sc.ok.toInterned().?).toUnsignedInt(&gcu.ip);
+                    const ev = Value.fromInterned(ec.ok.toInterned().?).toUnsignedInt(&gcu.ip);
                     const rlen = if (ev >= sv) ev - sv else 0;
                     if (const_len == null) const_len = rlen;
-                    const sh_l, var ip_l = zcu.takeIp();
+                    const sh_l, var ip_l = gcu.takeIp();
                     ip_l, const lv = try ip_l.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = rlen } } });
-                    zcu = sh_l.putIp(move ip_l);
+                    gcu = sh_l.putIp(move ip_l);
                     bound_ref = Air.Inst.Ref.fromIntern(lv);
                 } else {
                     ab, const diff = try ab.addInst(.sub, .{ .bin_op = .{ .lhs = ec.ok, .rhs = sc.ok } });
@@ -2045,47 +2045,47 @@ pub fn lowerGigForArrayAir(
                 }
             }
         } else {
-            zcu, ab, out_body, const to = try Sema.resolveOperandAir(move zcu, move ab, inp.data.a, move out_body);
-            if (to == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            gcu, ab, out_body, const to = try Sema.resolveOperandAir(move gcu, move ab, inp.data.a, move out_body);
+            if (to == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             var tref = to.ok;
-            var tty = ab.refType(tref, &zcu.ip);
-            if (tty.isSinglePointer(&zcu.ip) and zcu.ip.indexToKey(zcu.ip.unwrapGigQual(tty.childType(&zcu.ip).toIntern())) == .array_type) {
-                const ai = zcu.ip.indexToKey(zcu.ip.unwrapGigQual(tty.childType(&zcu.ip).toIntern())).array_type;
+            var tty = ab.refType(tref, &gcu.ip);
+            if (tty.isSinglePointer(&gcu.ip) and gcu.ip.indexToKey(gcu.ip.unwrapGigQual(tty.childType(&gcu.ip).toIntern())) == .array_type) {
+                const ai = gcu.ip.indexToKey(gcu.ip.unwrapGigQual(tty.childType(&gcu.ip).toIntern())).array_type;
                 if (const_len == null) const_len = ai.len;
-                const is_c = tty.isConstPtr(&zcu.ip);
-                const sh, var ip = zcu.takeIp();
+                const is_c = tty.isConstPtr(&gcu.ip);
+                const sh, var ip = gcu.takeIp();
                 ip, const sl_ty = try ip.get(.{ .ptr_type = .{ .child = ai.child, .flags = .{ .size = .slice, .is_const = is_c } } });
-                zcu = sh.putIp(move ip);
+                gcu = sh.putIp(move ip);
                 ab, const asl = try ab.addInst(.array_to_slice, .{ .ty_op = .{ .ty = Type.fromInterned(sl_ty), .operand = tref } });
                 out_body = try out_body.append(asl);
                 tref = asl.toRef();
                 tty = Type.fromInterned(sl_ty);
             }
             inp_refs = try inp_refs.append(tref);
-            if (tty.isSlice(&zcu.ip)) {
+            if (tty.isSlice(&gcu.ip)) {
                 ab, const sl_l = try ab.addInst(.slice_len, .{ .ty_op = .{ .ty = Type.usize, .operand = tref } });
                 out_body = try out_body.append(sl_l);
                 bound_ref = sl_l.toRef();
-            } else if (zcu.ip.indexToKey(zcu.ip.unwrapGigQual(tty.toIntern())) == .array_type) {
-                const alen = zcu.ip.indexToKey(zcu.ip.unwrapGigQual(tty.toIntern())).array_type.len;
+            } else if (gcu.ip.indexToKey(gcu.ip.unwrapGigQual(tty.toIntern())) == .array_type) {
+                const alen = gcu.ip.indexToKey(gcu.ip.unwrapGigQual(tty.toIntern())).array_type.len;
                 if (const_len == null) const_len = alen;
-                const sh, var ip = zcu.takeIp();
+                const sh, var ip = gcu.takeIp();
                 ip, const lv = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = alen } } });
-                zcu = sh.putIp(move ip);
+                gcu = sh.putIp(move ip);
                 bound_ref = Air.Inst.Ref.fromIntern(lv);
             }
         }
     }
 
-    const bslice = try gpa.dupe(Gir.Inst.Index, zcu.getFile(file_idx).girRef().?.bodySlice(pos, hdr.body_len));
+    const bslice = try gpa.dupe(Gir.Inst.Index, gcu.getFile(file_idx).girRef().?.bodySlice(pos, hdr.body_len));
     defer gpa.free(Gir.Inst.Index, move bslice);
 
     ab, const out_slot = try ab.addInst(.alloc, .{ .ty = Type.ptr_usize });
     out_body = try out_body.append(out_slot);
 
-    const sh_idx, var ip_idx = zcu.takeIp();
+    const sh_idx, var ip_idx = gcu.takeIp();
     ip_idx, const idx_pty = try ip_idx.get(.{ .ptr_type = .{ .child = .usize_type, .flags = .{ .size = .one, .is_const = false } } });
-    zcu = sh_idx.putIp(move ip_idx);
+    gcu = sh_idx.putIp(move ip_idx);
     ab, const idx_slot = try ab.addInst(.alloc, .{ .ty = Type.fromInterned(idx_pty) });
     out_body = try out_body.append(idx_slot);
     ab, const idx_init = try ab.addInst(.store_safe, .{ .bin_op = .{ .lhs = idx_slot.toRef(), .rhs = .zero_usize } });
@@ -2112,8 +2112,8 @@ pub fn lowerGigForArrayAir(
             ab = ab.putMap(ph, rv.toRef());
         } else {
             const tr = inp_refs.items()[k];
-            const tty = ab.refType(tr, &zcu.ip);
-            if (tty.isSlice(&zcu.ip)) {
+            const tty = ab.refType(tr, &gcu.ip);
+            if (tty.isSlice(&gcu.ip)) {
                 ab, const ev = try ab.addInst(.slice_elem_val, .{ .bin_op = .{ .lhs = tr, .rhs = cur_idx.toRef() } });
                 then_air = try then_air.append(ev);
                 ab = ab.putMap(ph, ev.toRef());
@@ -2129,8 +2129,8 @@ pub fn lowerGigForArrayAir(
     ab = try ab.registerBlockTarget(hdr.body_break_target, step_blk);
 
     var body_air = ArrayList(Air.Inst.Index).init(gpa);
-    zcu, ab, body_air, const ok_b = try Sema.analyzeAirBlockBody(move zcu, move ab, bslice.asSlice(), move body_air);
-    if (!ok_b) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+    gcu, ab, body_air, const ok_b = try Sema.analyzeAirBlockBody(move gcu, move ab, bslice.asSlice(), move body_air);
+    if (!ok_b) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
 
     if (elem_ty != .none) {
         var bk: usize = 0;
@@ -2139,7 +2139,7 @@ pub fn lowerGigForArrayAir(
                 const br_d = ab.datas.items()[bk].br;
                 if (br_d.block_inst == step_blk) {
                     if (br_d.operand.toInterned()) |b_iv| {
-                        zcu, const b_co = try Sema.coerceComptimeValue(move zcu, file_idx, b_iv, elem_ty);
+                        gcu, const b_co = try Sema.coerceComptimeValue(move gcu, file_idx, b_iv, elem_ty);
                         if (b_co == .ok) {
                             ab = ab.setInstData(@fromBackingInt(@intCast(bk)), .br, .{ .br = .{
                                 .block_inst = step_blk,
@@ -2159,7 +2159,7 @@ pub fn lowerGigForArrayAir(
             }
         }
     }
-    zcu, ab, const inferred_step_ty = try finalizeAirBlockType(move zcu, move ab, step_blk);
+    gcu, ab, const inferred_step_ty = try finalizeAirBlockType(move gcu, move ab, step_blk);
     if (elem_ty == .none) {
         elem_ty = inferred_step_ty.toIntern();
         if (elem_ty == .comptime_int_type) elem_ty = .usize_type;
@@ -2171,18 +2171,18 @@ pub fn lowerGigForArrayAir(
     ab = ab.setInstData(step_blk, .block, .{ .ty_pl = .{ .ty = inferred_step_ty, .payload = step_pl } });
     then_air = try then_air.append(step_blk);
 
-    zcu, ab, then_air, const sc = try Sema.coerceAirOperand(move zcu, move ab, step_blk.toRef(), elem_ty, move then_air);
-    if (sc == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+    gcu, ab, then_air, const sc = try Sema.coerceAirOperand(move gcu, move ab, step_blk.toRef(), elem_ty, move then_air);
+    if (sc == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
 
     const final_len = const_len orelse 0;
-    const sh_a, var ip_a = zcu.takeIp();
+    const sh_a, var ip_a = gcu.takeIp();
     if (res_arr_ty == .none or ip_a.indexToKey(ip_a.unwrapGigQual(res_arr_ty)) != .array_type) {
         ip_a, res_arr_ty = try ip_a.get(.{ .array_type = .{ .len = final_len, .child = elem_ty } });
     }
     ip_a, const out_pty = try ip_a.get(.{ .ptr_type = .{ .child = res_arr_ty, .flags = .{ .size = .one, .is_const = false } } });
     ip_a, const elem_pty = try ip_a.get(.{ .ptr_type = .{ .child = elem_ty, .flags = .{ .size = .one, .is_const = false } } });
     ip_a, const many_pty = try ip_a.get(.{ .ptr_type = .{ .child = elem_ty, .flags = .{ .size = .many, .is_const = false } } });
-    zcu = sh_a.putIp(move ip_a);
+    gcu = sh_a.putIp(move ip_a);
 
     ab = ab.setInstData(out_slot, .alloc, .{ .ty = Type.fromInterned(out_pty) });
     ab, const base_m = try ab.addInst(.ptr_cast, .{ .ty_op = .{ .ty = Type.fromInterned(many_pty), .operand = out_slot.toRef() } });
@@ -2230,24 +2230,24 @@ pub fn lowerGigForArrayAir(
     ab = ab.setInstData(outer_blk, .block, .{ .ty_pl = .{ .ty = Type.fromInterned(res_arr_ty), .payload = out_pl } });
     out_body = try out_body.append(outer_blk);
     ab = ab.putMap(fa_inst, outer_blk.toRef());
-    return .{ move zcu, move ab, move out_body, .{ .ok = outer_blk.toRef() } };
+    return .{ move gcu, move ab, move out_body, .{ .ok = outer_blk.toRef() } };
 }
 
 pub fn lowerGigArraySpreadAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     inst: Gir.Inst.Index,
     operand: u32,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
-    const gpa = zcu_in.gpa;
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = gcu_in.gpa;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
     const file_idx = ab.file_idx;
 
     const hdr, var pos = blk: {
-        const gir = zcu.getFile(file_idx).girRef().?;
+        const gir = gcu.getFile(file_idx).girRef().?;
         const gs = gir.extraData(Gir.Inst.GigArraySpreadInit, operand);
         break :blk .{ gs.data, gs.end };
     };
@@ -2255,12 +2255,12 @@ pub fn lowerGigArraySpreadAir(
     var explicit_arr_ty: InternPool.Index = .none;
     var elem_ty: InternPool.Index = .none;
     if (hdr.explicit_ty != .none) {
-        zcu, ab, out_body, const eto = try Sema.resolveOperandAir(move zcu, move ab, hdr.explicit_ty, move out_body);
-        if (eto == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const eto = try Sema.resolveOperandAir(move gcu, move ab, hdr.explicit_ty, move out_body);
+        if (eto == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         if (eto.ok.toInterned()) |et_ip| {
             explicit_arr_ty = et_ip;
-            const rb = zcu.ip.unwrapGigQual(et_ip);
-            if (zcu.ip.indexToKey(rb) == .array_type) elem_ty = zcu.ip.indexToKey(rb).array_type.child;
+            const rb = gcu.ip.unwrapGigQual(et_ip);
+            if (gcu.ip.indexToKey(rb) == .array_type) elem_ty = gcu.ip.indexToKey(rb).array_type.child;
         }
     }
 
@@ -2271,16 +2271,16 @@ pub fn lowerGigArraySpreadAir(
 
     var ii: u32 = 0;
     while (ii < hdr.items_len) : (ii += 1) {
-        const it = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.GigArraySpreadItem, pos);
+        const it = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.GigArraySpreadItem, pos);
         pos = it.end;
-        zcu, ab, out_body, const vo = try Sema.resolveOperandAir(move zcu, move ab, it.data.value, move out_body);
-        if (vo == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const vo = try Sema.resolveOperandAir(move gcu, move ab, it.data.value, move out_body);
+        if (vo == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         if (it.data.kind == Gir.Inst.GigArraySpreadItem.elem) {
             elem_refs = try elem_refs.append(vo.ok);
             if (elem_ty == .none) {
                 const is_inf = if (vo.ok.toIndex()) |vi| ab.isInferredCast(vi) else false;
                 if (!is_inf) {
-                    const vt = ab.refType(vo.ok, &zcu.ip).toIntern();
+                    const vt = ab.refType(vo.ok, &gcu.ip).toIntern();
                     if (vt != .comptime_int_type) elem_ty = vt;
                 }
             }
@@ -2296,26 +2296,26 @@ pub fn lowerGigArraySpreadAir(
             }
             if (!handled_inf_splat) {
                 var arr_ref = vo.ok;
-                var arr_ty = ab.refType(arr_ref, &zcu.ip);
-                if (arr_ty.isSinglePointer(&zcu.ip)) {
-                    const cty = arr_ty.childType(&zcu.ip);
+                var arr_ty = ab.refType(arr_ref, &gcu.ip);
+                if (arr_ty.isSinglePointer(&gcu.ip)) {
+                    const cty = arr_ty.childType(&gcu.ip);
                     ab, const ld = try ab.addInst(.load, .{ .ty_op = .{ .ty = cty, .operand = arr_ref } });
                     out_body = try out_body.append(ld);
                     arr_ref = ld.toRef();
                     arr_ty = cty;
                 }
-                const abase = zcu.ip.unwrapGigQual(arr_ty.toIntern());
-                if (zcu.ip.indexToKey(abase) == .array_type) {
-                    const ai = zcu.ip.indexToKey(abase).array_type;
+                const abase = gcu.ip.unwrapGigQual(arr_ty.toIntern());
+                if (gcu.ip.indexToKey(abase) == .array_type) {
+                    const ai = gcu.ip.indexToKey(abase).array_type;
                     if (elem_ty == .none) elem_ty = ai.child;
                     var k: u64 = 0;
                     while (k < ai.len) : (k += 1) {
                         if (ab.peekAggregateInitElem(arr_ref, @intCast(k))) |pe| {
                             elem_refs = try elem_refs.append(pe);
                         } else {
-                            const sh_k, var ip_k = zcu.takeIp();
+                            const sh_k, var ip_k = gcu.takeIp();
                             ip_k, const kv = try ip_k.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = k } } });
-                            zcu = sh_k.putIp(move ip_k);
+                            gcu = sh_k.putIp(move ip_k);
                             ab, const ev = try ab.addInst(.array_elem_val, .{ .bin_op = .{ .lhs = arr_ref, .rhs = Air.Inst.Ref.fromIntern(kv) } });
                             out_body = try out_body.append(ev);
                             elem_refs = try elem_refs.append(ev.toRef());
@@ -2326,8 +2326,8 @@ pub fn lowerGigArraySpreadAir(
         }
     }
 
-    if (has_inferred_splat and explicit_arr_ty != .none and zcu.ip.indexToKey(zcu.ip.unwrapGigQual(explicit_arr_ty)) == .array_type) {
-        const target_len: usize = @intCast(zcu.ip.indexToKey(zcu.ip.unwrapGigQual(explicit_arr_ty)).array_type.len);
+    if (has_inferred_splat and explicit_arr_ty != .none and gcu.ip.indexToKey(gcu.ip.unwrapGigQual(explicit_arr_ty)) == .array_type) {
+        const target_len: usize = @intCast(gcu.ip.indexToKey(gcu.ip.unwrapGigQual(explicit_arr_ty)).array_type.len);
         const fill_cnt = target_len -| elem_refs.len;
         var expanded = ArrayList(Air.Inst.Ref).init(gpa);
         var p_i: usize = 0;
@@ -2353,8 +2353,8 @@ pub fn lowerGigArraySpreadAir(
                 }
             }
         }
-        zcu, ab, out_body, const ce = try Sema.coerceAirOperand(move zcu, move ab, er, elem_ty, move out_body);
-        if (ce == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const ce = try Sema.coerceAirOperand(move gcu, move ab, er, elem_ty, move out_body);
+        if (ce == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         aw = try aw.append(@backingInt(ce.ok));
     }
     if (was_anon_arr and has_inferred_splat) {
@@ -2362,46 +2362,46 @@ pub fn lowerGigArraySpreadAir(
         aw = try aw.append(@backingInt(splat_fill_ref));
         aw = try aw.append(@intCast(splat_insert_pos));
     }
-    const sh, var ip = zcu.takeIp();
+    const sh, var ip = gcu.takeIp();
     const final_arr_ty = if (explicit_arr_ty != .none and ip.indexToKey(ip.unwrapGigQual(explicit_arr_ty)) == .array_type)
         explicit_arr_ty
     else blk: {
         ip, const at = try ip.get(.{ .array_type = .{ .len = elem_refs.len, .child = elem_ty } });
         break :blk at;
     };
-    zcu = sh.putIp(move ip);
+    gcu = sh.putIp(move ip);
     ab, const pl = try ab.appendExtraSlice(aw.items());
     ab, const ag = try ab.addInst(.aggregate_init, .{ .ty_pl = .{ .ty = Type.fromInterned(final_arr_ty), .payload = pl } });
     if (was_anon_arr) ab = ab.markInferredCast(ag);
     out_body = try out_body.append(ag);
     ab = ab.putMap(inst, ag.toRef());
-    return .{ move zcu, move ab, move out_body, .{ .ok = ag.toRef() } };
+    return .{ move gcu, move ab, move out_body, .{ .ok = ag.toRef() } };
 }
 
 // ---- Runtime Inline Assembly (`Air.Asm`), Atomics, Overflow & Slicing ------------------------
 
 pub fn lowerAsmAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     inst: Gir.Inst.Index,
     ext: Gir.Inst.Extended.InstData,
     is_expr_tmpl: bool,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
-    const gpa = zcu_in.gpa;
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    const gpa = gcu_in.gpa;
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
     const file_idx = ab.file_idx;
 
     if (ab.unsafe_depth == 0) {
-        zcu = try zcu.addDiagnostic(file_idx, 0, 0, 1, "inline assembly requires 'unsafe' block");
-        return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu = try gcu.addDiagnostic(file_idx, 0, 0, 1, "inline assembly requires 'unsafe' block");
+        return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
     }
 
     const small: Gir.Inst.Asm.Small = @bitCast(ext.small);
     const hdr, const after_hdr = blk: {
-        const gir = zcu.getFile(file_idx).girRef().?;
+        const gir = gcu.getFile(file_idx).girRef().?;
         const ex = gir.extraData(Gir.Inst.Asm, ext.operand);
         break :blk .{ ex.data, ex.end };
     };
@@ -2409,15 +2409,15 @@ pub fn lowerAsmAir(
     var src_bytes = ArrayList(u8).init(gpa);
     if (is_expr_tmpl) {
         const tmpl_ref: Gir.Inst.Ref = @fromBackingInt(@backingInt(hdr.asm_source));
-        zcu, ab, out_body, const to = try Sema.resolveOperandAir(move zcu, move ab, tmpl_ref, move out_body);
-        if (to == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const to = try Sema.resolveOperandAir(move gcu, move ab, tmpl_ref, move out_body);
+        if (to == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         if (to.ok.toInterned()) |iv| {
-            const sb = try type_info.extractComptimeStringBytes(gpa, &zcu.ip, iv);
+            const sb = try type_info.extractComptimeStringBytes(gpa, &gcu.ip, iv);
             src_bytes = try src_bytes.appendSlice(sb.items());
         }
     } else {
         const ns = hdr.asm_source;
-        src_bytes = try src_bytes.appendSlice(zcu.getFile(file_idx).girRef().?.nullTerminatedString(ns));
+        src_bytes = try src_bytes.appendSlice(gcu.getFile(file_idx).girRef().?.nullTerminatedString(ns));
     }
 
     var out_refs = ArrayList(u32).init(gpa);
@@ -2428,18 +2428,18 @@ pub fn lowerAsmAir(
     var pos = after_hdr;
     var oi: u32 = 0;
     while (oi < small.outputs_len) : (oi += 1) {
-        const out_d = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.Asm.Output, pos);
+        const out_d = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.Asm.Output, pos);
         pos = out_d.end;
-        const n_b = try gpa.dupe(u8, zcu.getFile(file_idx).girRef().?.nullTerminatedString(out_d.data.name));
+        const n_b = try gpa.dupe(u8, gcu.getFile(file_idx).girRef().?.nullTerminatedString(out_d.data.name));
         defer gpa.free(u8, move n_b);
-        const c_b = try gpa.dupe(u8, zcu.getFile(file_idx).girRef().?.nullTerminatedString(out_d.data.constraint));
+        const c_b = try gpa.dupe(u8, gcu.getFile(file_idx).girRef().?.nullTerminatedString(out_d.data.constraint));
         defer gpa.free(u8, move c_b);
 
         cn_bytes = try appendPackedCStrPair(move cn_bytes, c_b.asSlice(), n_b.asSlice());
 
         const is_ret_ty = oi < 32 and ((hdr.output_type_bits >> @intCast(oi)) & 1) != 0;
-        zcu, ab, out_body, const op = try Sema.resolveOperandAir(move zcu, move ab, out_d.data.operand, move out_body);
-        if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const op = try Sema.resolveOperandAir(move gcu, move ab, out_d.data.operand, move out_body);
+        if (op == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         if (is_ret_ty) {
             res_ty = op.ok.toInterned() orelse .usize_type;
             out_refs = try out_refs.append(@backingInt(Air.Inst.Ref.none));
@@ -2450,20 +2450,20 @@ pub fn lowerAsmAir(
 
     var ii: u32 = 0;
     while (ii < small.inputs_len) : (ii += 1) {
-        const in_d = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.Asm.Input, pos);
+        const in_d = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.Asm.Input, pos);
         pos = in_d.end;
-        const n_b = try gpa.dupe(u8, zcu.getFile(file_idx).girRef().?.nullTerminatedString(in_d.data.name));
+        const n_b = try gpa.dupe(u8, gcu.getFile(file_idx).girRef().?.nullTerminatedString(in_d.data.name));
         defer gpa.free(u8, move n_b);
-        const c_b = try gpa.dupe(u8, zcu.getFile(file_idx).girRef().?.nullTerminatedString(in_d.data.constraint));
+        const c_b = try gpa.dupe(u8, gcu.getFile(file_idx).girRef().?.nullTerminatedString(in_d.data.constraint));
         defer gpa.free(u8, move c_b);
 
         cn_bytes = try appendPackedCStrPair(move cn_bytes, c_b.asSlice(), n_b.asSlice());
 
-        zcu, ab, out_body, const op = try Sema.resolveOperandAir(move zcu, move ab, in_d.data.operand, move out_body);
-        if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const op = try Sema.resolveOperandAir(move gcu, move ab, in_d.data.operand, move out_body);
+        if (op == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         var in_ref = op.ok;
-        if (ab.refType(in_ref, &zcu.ip).toIntern() == .comptime_int_type) {
-            zcu, ab, out_body, const ic = try Sema.coerceAirOperand(move zcu, move ab, in_ref, .usize_type, move out_body);
+        if (ab.refType(in_ref, &gcu.ip).toIntern() == .comptime_int_type) {
+            gcu, ab, out_body, const ic = try Sema.coerceAirOperand(move gcu, move ab, in_ref, .usize_type, move out_body);
             if (ic == .ok) in_ref = ic.ok;
         }
         in_refs = try in_refs.append(@backingInt(in_ref));
@@ -2471,8 +2471,8 @@ pub fn lowerAsmAir(
 
     var clob_ip: InternPool.Index = .none;
     if (hdr.clobbers != .none) {
-        var cf = try comptime_eval.ComptimeFrame.init(gpa, &zcu, file_idx, ab.ns_idx);
-        zcu, cf, const co = try comptime_eval.evalRef(move zcu, move cf, hdr.clobbers);
+        var cf = try comptime_eval.ComptimeFrame.init(gpa, &gcu, file_idx, ab.ns_idx);
+        gcu, cf, const co = try comptime_eval.evalRef(move gcu, move cf, hdr.clobbers);
         if (co == .ok) clob_ip = co.ok;
     }
 
@@ -2519,7 +2519,7 @@ pub fn lowerAsmAir(
     ab, const asm_i = try ab.addInst(.assembly, .{ .ty_pl = .{ .ty = Type.fromInterned(res_ty), .payload = pl } });
     out_body = try out_body.append(asm_i);
     ab = ab.putMap(inst, asm_i.toRef());
-    return .{ move zcu, move ab, move out_body, .{ .ok = asm_i.toRef() } };
+    return .{ move gcu, move ab, move out_body, .{ .ok = asm_i.toRef() } };
 }
 
 fn appendPackedCStrPair(buf_in: unique ArrayList(u8), cstr: []u8, nstr: []u8) Allocator.Error!unique ArrayList(u8) {
@@ -2587,41 +2587,41 @@ fn parseAtomicRmwOp(ip: &InternPool, op_ref: Air.Inst.Ref) std.lang.AtomicRmwOp 
 }
 
 pub fn lowerAtomicOrMiscAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     inst: Gir.Inst.Index,
     tag: Gir.Inst.Tag,
     data: Gir.Inst.Data,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
     const file_idx = ab.file_idx;
 
     switch (tag) {
         .atomic_load => {
-            const al = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.AtomicLoad, data.pl_node.payload_index).data;
-            zcu, ab, out_body, const to = try Sema.resolveOperandAir(move zcu, move ab, al.elem_type, move out_body);
-            zcu, ab, out_body, const po = try Sema.resolveOperandAir(move zcu, move ab, al.ptr, move out_body);
-            zcu, ab, out_body, const oo = try Sema.resolveOperandAir(move zcu, move ab, al.ordering, move out_body);
-            if (to == .fail or po == .fail or oo == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const ord = parseAtomicOrder(&zcu.ip, oo.ok);
+            const al = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.AtomicLoad, data.pl_node.payload_index).data;
+            gcu, ab, out_body, const to = try Sema.resolveOperandAir(move gcu, move ab, al.elem_type, move out_body);
+            gcu, ab, out_body, const po = try Sema.resolveOperandAir(move gcu, move ab, al.ptr, move out_body);
+            gcu, ab, out_body, const oo = try Sema.resolveOperandAir(move gcu, move ab, al.ordering, move out_body);
+            if (to == .fail or po == .fail or oo == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const ord = parseAtomicOrder(&gcu.ip, oo.ok);
             ab, const ai = try ab.addInst(.atomic_load, .{ .atomic_load = .{ .ptr = po.ok, .order = ord } });
             out_body = try out_body.append(ai);
             ab = ab.putMap(inst, ai.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = ai.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = ai.toRef() } };
         },
         .atomic_store => {
-            const as_d = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.AtomicStore, data.pl_node.payload_index).data;
-            zcu, ab, out_body, const po = try Sema.resolveOperandAir(move zcu, move ab, as_d.ptr, move out_body);
-            zcu, ab, out_body, const vo = try Sema.resolveOperandAir(move zcu, move ab, as_d.operand, move out_body);
-            zcu, ab, out_body, const oo = try Sema.resolveOperandAir(move zcu, move ab, as_d.ordering, move out_body);
-            if (po == .fail or vo == .fail or oo == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const ety = ab.refType(po.ok, &zcu.ip).childType(&zcu.ip).toIntern();
-            zcu, ab, out_body, const vc = try Sema.coerceAirOperand(move zcu, move ab, vo.ok, ety, move out_body);
-            if (vc == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const ord = parseAtomicOrder(&zcu.ip, oo.ok);
+            const as_d = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.AtomicStore, data.pl_node.payload_index).data;
+            gcu, ab, out_body, const po = try Sema.resolveOperandAir(move gcu, move ab, as_d.ptr, move out_body);
+            gcu, ab, out_body, const vo = try Sema.resolveOperandAir(move gcu, move ab, as_d.operand, move out_body);
+            gcu, ab, out_body, const oo = try Sema.resolveOperandAir(move gcu, move ab, as_d.ordering, move out_body);
+            if (po == .fail or vo == .fail or oo == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const ety = ab.refType(po.ok, &gcu.ip).childType(&gcu.ip).toIntern();
+            gcu, ab, out_body, const vc = try Sema.coerceAirOperand(move gcu, move ab, vo.ok, ety, move out_body);
+            if (vc == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const ord = parseAtomicOrder(&gcu.ip, oo.ok);
             const st_tag: Air.Inst.Tag = switch (ord) {
                 .unordered => .atomic_store_unordered,
                 .monotonic => .atomic_store_monotonic,
@@ -2631,74 +2631,74 @@ pub fn lowerAtomicOrMiscAir(
             ab, const ai = try ab.addInst(st_tag, .{ .bin_op = .{ .lhs = po.ok, .rhs = vc.ok } });
             out_body = try out_body.append(ai);
             ab = ab.putMap(inst, .void_value);
-            return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = .void_value } };
         },
         .atomic_rmw => {
-            const rmw = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.AtomicRmw, data.pl_node.payload_index).data;
-            zcu, ab, out_body, const po = try Sema.resolveOperandAir(move zcu, move ab, rmw.ptr, move out_body);
-            zcu, ab, out_body, const op_o = try Sema.resolveOperandAir(move zcu, move ab, rmw.operation, move out_body);
-            zcu, ab, out_body, const vo = try Sema.resolveOperandAir(move zcu, move ab, rmw.operand, move out_body);
-            zcu, ab, out_body, const oo = try Sema.resolveOperandAir(move zcu, move ab, rmw.ordering, move out_body);
-            if (po == .fail or op_o == .fail or vo == .fail or oo == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const ety = ab.refType(po.ok, &zcu.ip).childType(&zcu.ip).toIntern();
-            zcu, ab, out_body, const vc = try Sema.coerceAirOperand(move zcu, move ab, vo.ok, ety, move out_body);
-            if (vc == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const rmw_op = parseAtomicRmwOp(&zcu.ip, op_o.ok);
-            const rmw_ord = parseAtomicOrder(&zcu.ip, oo.ok);
+            const rmw = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.AtomicRmw, data.pl_node.payload_index).data;
+            gcu, ab, out_body, const po = try Sema.resolveOperandAir(move gcu, move ab, rmw.ptr, move out_body);
+            gcu, ab, out_body, const op_o = try Sema.resolveOperandAir(move gcu, move ab, rmw.operation, move out_body);
+            gcu, ab, out_body, const vo = try Sema.resolveOperandAir(move gcu, move ab, rmw.operand, move out_body);
+            gcu, ab, out_body, const oo = try Sema.resolveOperandAir(move gcu, move ab, rmw.ordering, move out_body);
+            if (po == .fail or op_o == .fail or vo == .fail or oo == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const ety = ab.refType(po.ok, &gcu.ip).childType(&gcu.ip).toIntern();
+            gcu, ab, out_body, const vc = try Sema.coerceAirOperand(move gcu, move ab, vo.ok, ety, move out_body);
+            if (vc == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const rmw_op = parseAtomicRmwOp(&gcu.ip, op_o.ok);
+            const rmw_ord = parseAtomicOrder(&gcu.ip, oo.ok);
             const rmw_flags: u32 = @as(u32, @backingInt(rmw_ord)) | (@as(u32, @backingInt(rmw_op)) << 3);
             ab, const pl = try ab.appendExtraSlice(&.{ @backingInt(vc.ok), rmw_flags });
             ab, const ai = try ab.addInst(.atomic_rmw, .{ .pl_op = .{ .operand = po.ok, .payload = pl } });
             out_body = try out_body.append(ai);
             ab = ab.putMap(inst, ai.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = ai.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = ai.toRef() } };
         },
         .slice_start, .slice_end, .slice_length, .slice_sentinel => {
-            return lowerSliceAir(move zcu, move ab, inst, tag, data, move out_body);
+            return lowerSliceAir(move gcu, move ab, inst, tag, data, move out_body);
         },
         .union_init => {
-            const ui = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnionInit, data.pl_node.payload_index).data;
-            zcu, ab, out_body, const to = try Sema.resolveOperandAir(move zcu, move ab, ui.union_type, move out_body);
-            zcu, ab, out_body, const no = try Sema.resolveOperandAir(move zcu, move ab, ui.field_name, move out_body);
-            zcu, ab, out_body, const vo = try Sema.resolveOperandAir(move zcu, move ab, ui.init, move out_body);
-            if (to == .fail or no == .fail or vo == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const uty = to.ok.toInterned() orelse return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            zcu = try Sema.ensureTypeLayoutResolved(move zcu, uty);
-            const nb = try type_info.extractComptimeStringBytes(zcu.gpa, &zcu.ip, no.ok.toInterned() orelse .none);
-            const base = zcu.ip.unwrapGigQual(uty);
-            const fi = zcu.ip.loadUnionType(base).findField(&zcu.ip, nb.items()) orelse return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const fty = zcu.ip.indexAt(zcu.ip.loadUnionType(base).field_types, fi);
-            zcu, ab, out_body, const vc = try Sema.coerceAirOperand(move zcu, move ab, vo.ok, fty, move out_body);
-            if (vc == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const ui = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnionInit, data.pl_node.payload_index).data;
+            gcu, ab, out_body, const to = try Sema.resolveOperandAir(move gcu, move ab, ui.union_type, move out_body);
+            gcu, ab, out_body, const no = try Sema.resolveOperandAir(move gcu, move ab, ui.field_name, move out_body);
+            gcu, ab, out_body, const vo = try Sema.resolveOperandAir(move gcu, move ab, ui.init, move out_body);
+            if (to == .fail or no == .fail or vo == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const uty = to.ok.toInterned() orelse return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            gcu = try Sema.ensureTypeLayoutResolved(move gcu, uty);
+            const nb = try type_info.extractComptimeStringBytes(gcu.gpa, &gcu.ip, no.ok.toInterned() orelse .none);
+            const base = gcu.ip.unwrapGigQual(uty);
+            const fi = gcu.ip.loadUnionType(base).findField(&gcu.ip, nb.items()) orelse return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const fty = gcu.ip.indexAt(gcu.ip.loadUnionType(base).field_types, fi);
+            gcu, ab, out_body, const vc = try Sema.coerceAirOperand(move gcu, move ab, vo.ok, fty, move out_body);
+            if (vc == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             ab, const pl = try ab.appendExtraSlice(&.{ @intCast(fi), @backingInt(vc.ok) });
             ab, const u_i = try ab.addInst(.union_init, .{ .ty_pl = .{ .ty = Type.fromInterned(uty), .payload = pl } });
             out_body = try out_body.append(u_i);
             ab = ab.putMap(inst, u_i.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = u_i.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = u_i.toRef() } };
         },
         .builtin_call => {
-            const bc = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.BuiltinCall, data.pl_node.payload_index).data;
-            zcu, ab, out_body, const mo = try Sema.resolveOperandAir(move zcu, move ab, bc.modifier, move out_body);
-            zcu, ab, out_body, const fo = try Sema.resolveOperandAir(move zcu, move ab, bc.callee, move out_body);
-            zcu, ab, out_body, const ao = try Sema.resolveOperandAir(move zcu, move ab, bc.args, move out_body);
-            if (mo == .fail or fo == .fail or ao == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            var call_args = ArrayList(Air.Inst.Ref).init(zcu.gpa);
+            const bc = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.BuiltinCall, data.pl_node.payload_index).data;
+            gcu, ab, out_body, const mo = try Sema.resolveOperandAir(move gcu, move ab, bc.modifier, move out_body);
+            gcu, ab, out_body, const fo = try Sema.resolveOperandAir(move gcu, move ab, bc.callee, move out_body);
+            gcu, ab, out_body, const ao = try Sema.resolveOperandAir(move gcu, move ab, bc.args, move out_body);
+            if (mo == .fail or fo == .fail or ao == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            var call_args = ArrayList(Air.Inst.Ref).init(gcu.gpa);
             if (ao.ok.toInterned()) |iv| {
-                const items = try type_info.extractComptimeSliceItems(zcu.gpa, &zcu.ip, iv);
+                const items = try type_info.extractComptimeSliceItems(gcu.gpa, &gcu.ip, iv);
                 for (items.items()) |it| call_args = try call_args.append(Air.Inst.Ref.fromIntern(it));
             } else {
-                const tup_ty = zcu.ip.unwrapGigQual(ab.refType(ao.ok, &zcu.ip).toIntern());
-                if (zcu.ip.indexToKey(tup_ty) == .tuple_type) {
-                    const tt = zcu.ip.indexToKey(tup_ty).tuple_type;
+                const tup_ty = gcu.ip.unwrapGigQual(ab.refType(ao.ok, &gcu.ip).toIntern());
+                if (gcu.ip.indexToKey(tup_ty) == .tuple_type) {
+                    const tt = gcu.ip.indexToKey(tup_ty).tuple_type;
                     var i: usize = 0;
                     while (i < tt.types.len) : (i += 1) {
                         if (i < tt.values.len) {
-                            const cv = zcu.ip.indexAt(tt.values, i);
+                            const cv = gcu.ip.indexAt(tt.values, i);
                             if (cv != .none) {
                                 call_args = try call_args.append(Air.Inst.Ref.fromIntern(cv));
                                 continue;
                             }
                         }
-                        const fty = zcu.ip.indexAt(tt.types, i);
+                        const fty = gcu.ip.indexAt(tt.types, i);
                         ab, const pl = try ab.appendExtraSlice(&.{ @backingInt(ao.ok), @intCast(i) });
                         ab, const fv = try ab.addInst(.agg_field_val, .{ .ty_pl = .{ .ty = Type.fromInterned(fty), .payload = pl } });
                         out_body = try out_body.append(fv);
@@ -2713,53 +2713,53 @@ pub fn lowerAtomicOrMiscAir(
                 .args_len = @intCast(call_args.len),
                 .is_gig_spawn = false,
             };
-            return finishCallAir(move zcu, move ab, inst, fo.ok, call_args.items(), false, false, cflags, move out_body);
+            return finishCallAir(move gcu, move ab, inst, fo.ok, call_args.items(), false, false, cflags, move out_body);
         },
         .@"export" => {
-            const exp = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.Export, data.pl_node.payload_index).data;
-            zcu, ab, out_body, const eo = try Sema.resolveOperandAir(move zcu, move ab, exp.exported, move out_body);
-            zcu, ab, out_body, const oo = try Sema.resolveOperandAir(move zcu, move ab, exp.options, move out_body);
+            const exp = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.Export, data.pl_node.payload_index).data;
+            gcu, ab, out_body, const eo = try Sema.resolveOperandAir(move gcu, move ab, exp.exported, move out_body);
+            gcu, ab, out_body, const oo = try Sema.resolveOperandAir(move gcu, move ab, exp.options, move out_body);
             if (eo == .ok and oo == .ok) {
                 if (eo.ok.toInterned()) |ptr_v| {
-                    zcu = try markExportedNav(move zcu, ptr_v, oo.ok.toInterned() orelse .none);
+                    gcu = try markExportedNav(move gcu, ptr_v, oo.ok.toInterned() orelse .none);
                 }
             }
             ab = ab.putMap(inst, .void_value);
-            return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = .void_value } };
         },
-        else => return .{ move zcu, move ab, move out_body, .{ .ok = .void_value } },
+        else => return .{ move gcu, move ab, move out_body, .{ .ok = .void_value } },
     }
 }
 
-pub fn markExportedNav(zcu_in: unique Zcu, exported_val: InternPool.Index, opts_val: InternPool.Index) Allocator.Error!unique Zcu {
-    const gpa = zcu_in.gpa;
-    var zcu = move zcu_in;
-    const inner = Value.fromInterned(exported_val).unwrapGigVal(&zcu.ip).toIntern();
+pub fn markExportedNav(gcu_in: unique Gcu, exported_val: InternPool.Index, opts_val: InternPool.Index) Allocator.Error!unique Gcu {
+    const gpa = gcu_in.gpa;
+    var gcu = move gcu_in;
+    const inner = Value.fromInterned(exported_val).unwrapGigVal(&gcu.ip).toIntern();
     var target_nav: ?InternPool.Nav.Index = null;
-    if (zcu.ip.indexToKey(inner) == .ptr and zcu.ip.indexToKey(inner).ptr.base_addr == .nav) {
-        target_nav = zcu.ip.indexToKey(inner).ptr.base_addr.nav;
-    } else if (zcu.ip.indexToKey(inner) == .func) {
-        target_nav = zcu.ip.indexToKey(inner).func.owner_nav;
+    if (gcu.ip.indexToKey(inner) == .ptr and gcu.ip.indexToKey(inner).ptr.base_addr == .nav) {
+        target_nav = gcu.ip.indexToKey(inner).ptr.base_addr.nav;
+    } else if (gcu.ip.indexToKey(inner) == .func) {
+        target_nav = gcu.ip.indexToKey(inner).func.owner_nav;
     }
-    const nav_idx = target_nav orelse return move zcu;
+    const nav_idx = target_nav orelse return move gcu;
 
     // Extract `.name` from `ExportOptions`
     var exp_name_s: ?InternPool.NullTerminatedString = null;
     if (opts_val != .none) {
-        const oi = Value.fromInterned(opts_val).unwrapGigVal(&zcu.ip).toIntern();
-        const oty = zcu.ip.unwrapGigQual(zcu.ip.typeOf(oi));
-        if (zcu.ip.indexToKey(oty) == .struct_type) {
-            if (zcu.ip.loadStructType(oty).findField(&zcu.ip, "name")) |fi| {
-                if (Value.fromInterned(oi).elemValueAt(&zcu.ip, fi)) |nv| {
-                    const sb = try type_info.extractComptimeStringBytes(gpa, &zcu.ip, nv.toIntern());
-                    zcu, const s = try zcu.internString(sb.items());
+        const oi = Value.fromInterned(opts_val).unwrapGigVal(&gcu.ip).toIntern();
+        const oty = gcu.ip.unwrapGigQual(gcu.ip.typeOf(oi));
+        if (gcu.ip.indexToKey(oty) == .struct_type) {
+            if (gcu.ip.loadStructType(oty).findField(&gcu.ip, "name")) |fi| {
+                if (Value.fromInterned(oi).elemValueAt(&gcu.ip, fi)) |nv| {
+                    const sb = try type_info.extractComptimeStringBytes(gpa, &gcu.ip, nv.toIntern());
+                    gcu, const s = try gcu.internString(sb.items());
                     exp_name_s = s;
                 }
             }
         }
     }
 
-    const sh, var ip = zcu.takeIp();
+    const sh, var ip = gcu.takeIp();
     var nav = ip.getNav(nav_idx);
     nav.is_export = true;
     if (exp_name_s) |ns| {
@@ -2768,20 +2768,20 @@ pub fn markExportedNav(zcu_in: unique Zcu, exported_val: InternPool.Index, opts_
     }
     const nval = nav.val;
     ip = ip.setNav(nav_idx, nav);
-    zcu = sh.putIp(move ip);
-    if (nval != .none) zcu = try Sema.ensureFuncValAirLowered(move zcu, nval);
-    return move zcu;
+    gcu = sh.putIp(move ip);
+    if (nval != .none) gcu = try Sema.ensureFuncValAirLowered(move gcu, nval);
+    return move gcu;
 }
 
 fn lowerSliceAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     inst: Gir.Inst.Index,
     tag: Gir.Inst.Tag,
     data: Gir.Inst.Data,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
     const file_idx = ab.file_idx;
@@ -2794,25 +2794,25 @@ fn lowerSliceAir(
 
     switch (tag) {
         .slice_start => {
-            const s = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.SliceStart, data.pl_node.payload_index).data;
+            const s = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.SliceStart, data.pl_node.payload_index).data;
             lhs_r = s.lhs;
             start_r = s.start;
         },
         .slice_end => {
-            const s = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.SliceEnd, data.pl_node.payload_index).data;
+            const s = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.SliceEnd, data.pl_node.payload_index).data;
             lhs_r = s.lhs;
             start_r = s.start;
             end_r = s.end;
         },
         .slice_length => {
-            const s = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.SliceLength, data.pl_node.payload_index).data;
+            const s = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.SliceLength, data.pl_node.payload_index).data;
             lhs_r = s.lhs;
             start_r = s.start;
             len_r = s.len;
             sent_r = s.sentinel;
         },
         .slice_sentinel => {
-            const s = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.SliceSentinel, data.pl_node.payload_index).data;
+            const s = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.SliceSentinel, data.pl_node.payload_index).data;
             lhs_r = s.lhs;
             start_r = s.start;
             end_r = s.end;
@@ -2821,36 +2821,36 @@ fn lowerSliceAir(
         else => unreachable,
     }
 
-    zcu, ab, out_body, const lo = try Sema.resolveOperandAir(move zcu, move ab, lhs_r, move out_body);
-    zcu, ab, out_body, const so = try Sema.resolveOperandAir(move zcu, move ab, start_r, move out_body);
-    if (lo == .fail or so == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-    zcu, ab, out_body, const start_u = try Sema.coerceAirOperand(move zcu, move ab, so.ok, .usize_type, move out_body);
-    if (start_u == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+    gcu, ab, out_body, const lo = try Sema.resolveOperandAir(move gcu, move ab, lhs_r, move out_body);
+    gcu, ab, out_body, const so = try Sema.resolveOperandAir(move gcu, move ab, start_r, move out_body);
+    if (lo == .fail or so == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+    gcu, ab, out_body, const start_u = try Sema.coerceAirOperand(move gcu, move ab, so.ok, .usize_type, move out_body);
+    if (start_u == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
 
     var lhs_cur = lo.ok;
-    var lty = ab.refType(lhs_cur, &zcu.ip);
-    while (lty.isSinglePointer(&zcu.ip)) {
-        const pt = lty.childType(&zcu.ip);
-        if (pt.isPointer(&zcu.ip)) {
+    var lty = ab.refType(lhs_cur, &gcu.ip);
+    while (lty.isSinglePointer(&gcu.ip)) {
+        const pt = lty.childType(&gcu.ip);
+        if (pt.isPointer(&gcu.ip)) {
             ab, const ld_p = try ab.addInst(.load, .{ .ty_op = .{ .ty = pt, .operand = lhs_cur } });
             out_body = try out_body.append(ld_p);
             lhs_cur = ld_p.toRef();
             lty = pt;
         } else break;
     }
-    const lbase = zcu.ip.unwrapGigQual(lty.toIntern());
+    const lbase = gcu.ip.unwrapGigQual(lty.toIntern());
     var elem_ty: InternPool.Index = .u8_type;
     var is_const = true;
     var base_many_ptr: Air.Inst.Ref = .none;
     var total_len_ref: Air.Inst.Ref = .zero_usize;
 
-    if (lty.isSlice(&zcu.ip)) {
-        const pinfo = lty.ptrInfo(&zcu.ip);
+    if (lty.isSlice(&gcu.ip)) {
+        const pinfo = lty.ptrInfo(&gcu.ip);
         elem_ty = pinfo.child;
         is_const = pinfo.flags.is_const;
-        const sh, var ip = zcu.takeIp();
+        const sh, var ip = gcu.takeIp();
         ip, const mty = try ip.get(.{ .ptr_type = .{ .child = elem_ty, .flags = .{ .size = .many, .is_const = is_const }, .gig_flags = .{ .is_raw = true } } });
-        zcu = sh.putIp(move ip);
+        gcu = sh.putIp(move ip);
         ab, const sp = try ab.addInst(.slice_ptr, .{ .ty_op = .{ .ty = Type.fromInterned(mty), .operand = lhs_cur } });
         out_body = try out_body.append(sp);
         base_many_ptr = sp.toRef();
@@ -2859,39 +2859,39 @@ fn lowerSliceAir(
             out_body = try out_body.append(sl_l);
             total_len_ref = sl_l.toRef();
         }
-    } else if (zcu.ip.indexToKey(lbase) == .ptr_type and zcu.ip.indexToKey(lbase).ptr_type.flags.size == .one) {
-        const pi = zcu.ip.indexToKey(lbase).ptr_type;
+    } else if (gcu.ip.indexToKey(lbase) == .ptr_type and gcu.ip.indexToKey(lbase).ptr_type.flags.size == .one) {
+        const pi = gcu.ip.indexToKey(lbase).ptr_type;
         is_const = pi.flags.is_const;
-        const pointee = zcu.ip.unwrapGigQual(pi.child);
-        if (zcu.ip.indexToKey(pointee) == .array_type) {
-            const ai = zcu.ip.indexToKey(pointee).array_type;
+        const pointee = gcu.ip.unwrapGigQual(pi.child);
+        if (gcu.ip.indexToKey(pointee) == .array_type) {
+            const ai = gcu.ip.indexToKey(pointee).array_type;
             elem_ty = ai.child;
-            const sh, var ip = zcu.takeIp();
+            const sh, var ip = gcu.takeIp();
             ip, const mty = try ip.get(.{ .ptr_type = .{ .child = elem_ty, .flags = .{ .size = .many, .is_const = is_const }, .gig_flags = .{ .is_raw = true } } });
             ip, const lv = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = ai.len } } });
-            zcu = sh.putIp(move ip);
+            gcu = sh.putIp(move ip);
             ab, const pc = try ab.addInst(.ptr_cast, .{ .ty_op = .{ .ty = Type.fromInterned(mty), .operand = lhs_cur } });
             out_body = try out_body.append(pc);
             base_many_ptr = pc.toRef();
             total_len_ref = Air.Inst.Ref.fromIntern(lv);
         } else {
             elem_ty = pointee;
-            const sh, var ip = zcu.takeIp();
+            const sh, var ip = gcu.takeIp();
             ip, const mty = try ip.get(.{ .ptr_type = .{ .child = elem_ty, .flags = .{ .size = .many, .is_const = is_const }, .gig_flags = .{ .is_raw = true } } });
-            zcu = sh.putIp(move ip);
+            gcu = sh.putIp(move ip);
             ab, const pc = try ab.addInst(.ptr_cast, .{ .ty_op = .{ .ty = Type.fromInterned(mty), .operand = lhs_cur } });
             out_body = try out_body.append(pc);
             base_many_ptr = pc.toRef();
         }
-    } else if (zcu.ip.indexToKey(lbase) == .array_type) {
-        const ai = zcu.ip.indexToKey(lbase).array_type;
+    } else if (gcu.ip.indexToKey(lbase) == .array_type) {
+        const ai = gcu.ip.indexToKey(lbase).array_type;
         elem_ty = ai.child;
         is_const = true;
-        const sh, var ip = zcu.takeIp();
+        const sh, var ip = gcu.takeIp();
         ip, const slot_pty = try ip.get(.{ .ptr_type = .{ .child = lbase, .flags = .{ .size = .one, .is_const = false } } });
         ip, const mty = try ip.get(.{ .ptr_type = .{ .child = elem_ty, .flags = .{ .size = .many, .is_const = true }, .gig_flags = .{ .is_raw = true } } });
         ip, const lv = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = ai.len } } });
-        zcu = sh.putIp(move ip);
+        gcu = sh.putIp(move ip);
         ab, const aslot = try ab.addInst(.alloc, .{ .ty = Type.fromInterned(slot_pty) });
         out_body = try out_body.append(aslot);
         ab, const ast = try ab.addInst(.store_safe, .{ .bin_op = .{ .lhs = aslot.toRef(), .rhs = lhs_cur } });
@@ -2900,8 +2900,8 @@ fn lowerSliceAir(
         out_body = try out_body.append(pc);
         base_many_ptr = pc.toRef();
         total_len_ref = Air.Inst.Ref.fromIntern(lv);
-    } else if (zcu.ip.indexToKey(lbase) == .ptr_type) {
-        const pi = zcu.ip.indexToKey(lbase).ptr_type;
+    } else if (gcu.ip.indexToKey(lbase) == .ptr_type) {
+        const pi = gcu.ip.indexToKey(lbase).ptr_type;
         elem_ty = pi.child;
         is_const = pi.flags.is_const;
         base_many_ptr = lhs_cur;
@@ -2909,47 +2909,47 @@ fn lowerSliceAir(
 
     var sent_val: InternPool.Index = .none;
     if (sent_r != .none) {
-        zcu, ab, out_body, const sno = try Sema.resolveOperandAir(move zcu, move ab, sent_r, move out_body);
+        gcu, ab, out_body, const sno = try Sema.resolveOperandAir(move gcu, move ab, sent_r, move out_body);
         if (sno == .ok) {
             if (sno.ok.toInterned()) |iv| {
-                zcu, const sc = try Sema.coerceComptimeValue(move zcu, file_idx, iv, elem_ty);
+                gcu, const sc = try Sema.coerceComptimeValue(move gcu, file_idx, iv, elem_ty);
                 if (sc == .ok) sent_val = sc.ok;
             }
         }
     }
 
-    const mptr_ty = ab.refType(base_many_ptr, &zcu.ip);
+    const mptr_ty = ab.refType(base_many_ptr, &gcu.ip);
     ab, const pa_pl = try ab.appendExtraSlice(&.{ @backingInt(base_many_ptr), @backingInt(start_u.ok) });
     ab, const new_ptr = try ab.addInst(.ptr_add, .{ .ty_pl = .{ .ty = mptr_ty, .payload = pa_pl } });
     out_body = try out_body.append(new_ptr);
 
     var slice_len_ref: Air.Inst.Ref = .zero_usize;
     if (len_r != .none) {
-        zcu, ab, out_body, const lno = try Sema.resolveOperandAir(move zcu, move ab, len_r, move out_body);
-        if (lno == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-        zcu, ab, out_body, const lnc = try Sema.coerceAirOperand(move zcu, move ab, lno.ok, .usize_type, move out_body);
-        if (lnc == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const lno = try Sema.resolveOperandAir(move gcu, move ab, len_r, move out_body);
+        if (lno == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+        gcu, ab, out_body, const lnc = try Sema.coerceAirOperand(move gcu, move ab, lno.ok, .usize_type, move out_body);
+        if (lnc == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
         slice_len_ref = lnc.ok;
 
         // Note: `ptr[start..][0..comptime_len]` -> `*[comptime_len]T`!
         if (slice_len_ref.toInterned()) |clen_v| {
-            const clen = Value.fromInterned(clen_v).toUnsignedInt(&zcu.ip);
-            const sh_a, var ip_a = zcu.takeIp();
+            const clen = Value.fromInterned(clen_v).toUnsignedInt(&gcu.ip);
+            const sh_a, var ip_a = gcu.takeIp();
             ip_a, const arr_t = try ip_a.get(.{ .array_type = .{ .len = clen, .child = elem_ty, .sentinel = sent_val } });
             ip_a, const p_arr_t = try ip_a.get(.{ .ptr_type = .{ .child = arr_t, .flags = .{ .size = .one, .is_const = is_const } } });
-            zcu = sh_a.putIp(move ip_a);
+            gcu = sh_a.putIp(move ip_a);
             ab, const pcast = try ab.addInst(.ptr_cast, .{ .ty_op = .{ .ty = Type.fromInterned(p_arr_t), .operand = new_ptr.toRef() } });
             out_body = try out_body.append(pcast);
             ab = ab.putMap(inst, pcast.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = pcast.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = pcast.toRef() } };
         }
     } else {
         var end_u = total_len_ref;
         if (end_r != .none) {
-            zcu, ab, out_body, const eo = try Sema.resolveOperandAir(move zcu, move ab, end_r, move out_body);
-            if (eo == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            zcu, ab, out_body, const ec = try Sema.coerceAirOperand(move zcu, move ab, eo.ok, .usize_type, move out_body);
-            if (ec == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            gcu, ab, out_body, const eo = try Sema.resolveOperandAir(move gcu, move ab, end_r, move out_body);
+            if (eo == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            gcu, ab, out_body, const ec = try Sema.coerceAirOperand(move gcu, move ab, eo.ok, .usize_type, move out_body);
+            if (ec == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             end_u = ec.ok;
         }
         ab, const sub_l = try ab.addInst(.sub, .{ .bin_op = .{ .lhs = end_u, .rhs = start_u.ok } });
@@ -2958,58 +2958,58 @@ fn lowerSliceAir(
 
         // `slice[comptime_start..comptime_end]` -> `*[end - start]T`!
         if (end_r != .none and start_u.ok.toInterned() != null and end_u.toInterned() != null) {
-            const sv = Value.fromInterned(start_u.ok.toInterned().?).toUnsignedInt(&zcu.ip);
-            const ev = Value.fromInterned(end_u.toInterned().?).toUnsignedInt(&zcu.ip);
+            const sv = Value.fromInterned(start_u.ok.toInterned().?).toUnsignedInt(&gcu.ip);
+            const ev = Value.fromInterned(end_u.toInterned().?).toUnsignedInt(&gcu.ip);
             const clen = if (ev >= sv) ev - sv else 0;
-            const sh_a, var ip_a = zcu.takeIp();
+            const sh_a, var ip_a = gcu.takeIp();
             ip_a, const arr_t = try ip_a.get(.{ .array_type = .{ .len = clen, .child = elem_ty, .sentinel = sent_val } });
             ip_a, const p_arr_t = try ip_a.get(.{ .ptr_type = .{ .child = arr_t, .flags = .{ .size = .one, .is_const = is_const } } });
-            zcu = sh_a.putIp(move ip_a);
+            gcu = sh_a.putIp(move ip_a);
             ab, const pcast = try ab.addInst(.ptr_cast, .{ .ty_op = .{ .ty = Type.fromInterned(p_arr_t), .operand = new_ptr.toRef() } });
             out_body = try out_body.append(pcast);
             ab = ab.putMap(inst, pcast.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = pcast.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = pcast.toRef() } };
         }
     }
 
-    const sh, var ip = zcu.takeIp();
+    const sh, var ip = gcu.takeIp();
     ip, const res_slice_ty = try ip.get(.{ .ptr_type = .{
         .child = elem_ty,
         .sentinel = sent_val,
         .flags = .{ .size = .slice, .is_const = is_const },
     } });
-    zcu = sh.putIp(move ip);
+    gcu = sh.putIp(move ip);
 
     ab, const sl_pl = try ab.appendExtraSlice(&.{ @backingInt(new_ptr.toRef()), @backingInt(slice_len_ref) });
     ab, const sl_i = try ab.addInst(.slice, .{ .ty_pl = .{ .ty = Type.fromInterned(res_slice_ty), .payload = sl_pl } });
     out_body = try out_body.append(sl_i);
     ab = ab.putMap(inst, sl_i.toRef());
-    return .{ move zcu, move ab, move out_body, .{ .ok = sl_i.toRef() } };
+    return .{ move gcu, move ab, move out_body, .{ .ok = sl_i.toRef() } };
 }
 
 pub fn lowerExtendedMiscAir(
-    zcu_in: unique Zcu,
+    gcu_in: unique Gcu,
     ab_in: unique AirBuilder,
     inst: Gir.Inst.Index,
     ext: Gir.Inst.Extended.InstData,
     out_body_in: unique ArrayList(Air.Inst.Index),
-) Allocator.Error!(unique Zcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
-    var zcu = move zcu_in;
+) Allocator.Error!(unique Gcu, unique AirBuilder, unique ArrayList(Air.Inst.Index), Outcome) {
+    var gcu = move gcu_in;
     var ab = move ab_in;
     var out_body = move out_body_in;
     const file_idx = ab.file_idx;
 
     switch (ext.opcode) {
-        .@"asm" => return lowerAsmAir(move zcu, move ab, inst, ext, false, move out_body),
-        .asm_expr => return lowerAsmAir(move zcu, move ab, inst, ext, true, move out_body),
-        .gig_switch => return lowerGigSwitchAir(move zcu, move ab, inst, ext.operand, move out_body),
-        .gig_for_fold => return lowerGigForFoldAir(move zcu, move ab, inst, ext.operand, move out_body),
-        .gig_for_array => return lowerGigForArrayAir(move zcu, move ab, inst, ext.operand, move out_body),
-        .gig_array_spread_init => return lowerGigArraySpreadAir(move zcu, move ab, inst, ext.operand, move out_body),
+        .@"asm" => return lowerAsmAir(move gcu, move ab, inst, ext, false, move out_body),
+        .asm_expr => return lowerAsmAir(move gcu, move ab, inst, ext, true, move out_body),
+        .gig_switch => return lowerGigSwitchAir(move gcu, move ab, inst, ext.operand, move out_body),
+        .gig_for_fold => return lowerGigForFoldAir(move gcu, move ab, inst, ext.operand, move out_body),
+        .gig_for_array => return lowerGigForArrayAir(move gcu, move ab, inst, ext.operand, move out_body),
+        .gig_array_spread_init => return lowerGigArraySpreadAir(move gcu, move ab, inst, ext.operand, move out_body),
         .gig_decl_lit_call => {
-            const gpa = zcu.gpa;
+            const gpa = gcu.gpa;
             const fname_u32, const pmod, const arg_refs = blk: {
-                const gir = zcu.getFile(file_idx).girRef().?;
+                const gir = gcu.getFile(file_idx).girRef().?;
                 const w = gir.extraWords()[ext.operand..];
                 break :blk .{ w[0], w[1], try gpa.dupe(Gir.Inst.Ref, gir.refSlice(ext.operand + 3, w[2])) };
             };
@@ -3017,32 +3017,32 @@ pub fn lowerExtendedMiscAir(
             var ew = ArrayList(u32).init(gpa);
             ew = try ew.appendSlice(&.{ 0xDEC1_CA11, @intCast(file_idx), fname_u32, pmod, @intCast(arg_refs.len) });
             for (arg_refs.asSlice()) |ar| {
-                zcu, ab, out_body, const ao = try Sema.resolveOperandAir(move zcu, move ab, ar, move out_body);
-                if (ao == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+                gcu, ab, out_body, const ao = try Sema.resolveOperandAir(move gcu, move ab, ar, move out_body);
+                if (ao == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
                 ew = try ew.append(@backingInt(ao.ok));
             }
             ab, const pl = try ab.appendExtraSlice(ew.items());
             ab, const ph = try ab.addInst(.dbg_empty_stmt, .{ .ty_pl = .{ .ty = Type.fromInterned(.enum_literal_type), .payload = pl } });
             ab = ab.putMap(inst, ph.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = ph.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = ph.toRef() } };
         },
         .cmpxchg => {
-            const cx = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.Cmpxchg, ext.operand).data;
-            zcu, ab, out_body, const po = try Sema.resolveOperandAir(move zcu, move ab, cx.ptr, move out_body);
-            zcu, ab, out_body, const eo = try Sema.resolveOperandAir(move zcu, move ab, cx.expected_value, move out_body);
-            zcu, ab, out_body, const no = try Sema.resolveOperandAir(move zcu, move ab, cx.new_value, move out_body);
-            zcu, ab, out_body, const so = try Sema.resolveOperandAir(move zcu, move ab, cx.success_order, move out_body);
-            zcu, ab, out_body, const fo = try Sema.resolveOperandAir(move zcu, move ab, cx.failure_order, move out_body);
-            if (po == .fail or eo == .fail or no == .fail or so == .fail or fo == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const elem_ty = ab.refType(po.ok, &zcu.ip).childType(&zcu.ip).toIntern();
-            zcu, ab, out_body, const ec = try Sema.coerceAirOperand(move zcu, move ab, eo.ok, elem_ty, move out_body);
-            zcu, ab, out_body, const nc = try Sema.coerceAirOperand(move zcu, move ab, no.ok, elem_ty, move out_body);
-            if (ec == .fail or nc == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const sh, var ip = zcu.takeIp();
+            const cx = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.Cmpxchg, ext.operand).data;
+            gcu, ab, out_body, const po = try Sema.resolveOperandAir(move gcu, move ab, cx.ptr, move out_body);
+            gcu, ab, out_body, const eo = try Sema.resolveOperandAir(move gcu, move ab, cx.expected_value, move out_body);
+            gcu, ab, out_body, const no = try Sema.resolveOperandAir(move gcu, move ab, cx.new_value, move out_body);
+            gcu, ab, out_body, const so = try Sema.resolveOperandAir(move gcu, move ab, cx.success_order, move out_body);
+            gcu, ab, out_body, const fo = try Sema.resolveOperandAir(move gcu, move ab, cx.failure_order, move out_body);
+            if (po == .fail or eo == .fail or no == .fail or so == .fail or fo == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const elem_ty = ab.refType(po.ok, &gcu.ip).childType(&gcu.ip).toIntern();
+            gcu, ab, out_body, const ec = try Sema.coerceAirOperand(move gcu, move ab, eo.ok, elem_ty, move out_body);
+            gcu, ab, out_body, const nc = try Sema.coerceAirOperand(move gcu, move ab, no.ok, elem_ty, move out_body);
+            if (ec == .fail or nc == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const sh, var ip = gcu.takeIp();
             ip, const opt_ty = try ip.get(.{ .opt_type = elem_ty });
-            zcu = sh.putIp(move ip);
-            const s_ord = parseAtomicOrder(&zcu.ip, so.ok);
-            const f_ord = parseAtomicOrder(&zcu.ip, fo.ok);
+            gcu = sh.putIp(move ip);
+            const s_ord = parseAtomicOrder(&gcu.ip, so.ok);
+            const f_ord = parseAtomicOrder(&gcu.ip, fo.ok);
             const cx_flags: u32 = @as(u32, @backingInt(s_ord)) | (@as(u32, @backingInt(f_ord)) << 3);
             ab, const pl = try ab.appendExtraSlice(&.{
                 @backingInt(po.ok),
@@ -3054,24 +3054,24 @@ pub fn lowerExtendedMiscAir(
             ab, const ci = try ab.addInst(ctag, .{ .ty_pl = .{ .ty = Type.fromInterned(opt_ty), .payload = pl } });
             out_body = try out_body.append(ci);
             ab = ab.putMap(inst, ci.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = ci.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = ci.toRef() } };
         },
         .add_with_overflow, .sub_with_overflow, .mul_with_overflow, .shl_with_overflow => {
             const ov_lhs, const ov_rhs = blk: {
-                const gir = zcu.getFile(file_idx).girRef().?;
+                const gir = gcu.getFile(file_idx).girRef().?;
                 const s = gir.extraWords()[ext.operand..][0..3];
                 break :blk .{ @as(Gir.Inst.Ref, @fromBackingInt(s[1])), @as(Gir.Inst.Ref, @fromBackingInt(s[2])) };
             };
-            zcu, ab, out_body, const lo = try Sema.resolveOperandAir(move zcu, move ab, ov_lhs, move out_body);
-            zcu, ab, out_body, const ro = try Sema.resolveOperandAir(move zcu, move ab, ov_rhs, move out_body);
-            if (lo == .fail or ro == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const lty = ab.refType(lo.ok, &zcu.ip).toIntern();
-            zcu, ab, out_body, const rc = try Sema.coerceAirOperand(move zcu, move ab, ro.ok, lty, move out_body);
-            if (rc == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const sh, var ip = zcu.takeIp();
+            gcu, ab, out_body, const lo = try Sema.resolveOperandAir(move gcu, move ab, ov_lhs, move out_body);
+            gcu, ab, out_body, const ro = try Sema.resolveOperandAir(move gcu, move ab, ov_rhs, move out_body);
+            if (lo == .fail or ro == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const lty = ab.refType(lo.ok, &gcu.ip).toIntern();
+            gcu, ab, out_body, const rc = try Sema.coerceAirOperand(move gcu, move ab, ro.ok, lty, move out_body);
+            if (rc == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const sh, var ip = gcu.takeIp();
             ip, const tup_ts = try ip.addIndexSlice(&.{ lty, .u1_type });
             ip, const tup_ty = try ip.get(.{ .tuple_type = .{ .types = tup_ts, .values = .empty } });
-            zcu = sh.putIp(move ip);
+            gcu = sh.putIp(move ip);
             const atag: Air.Inst.Tag = switch (ext.opcode) {
                 .add_with_overflow => .add_with_overflow,
                 .sub_with_overflow => .sub_with_overflow,
@@ -3083,122 +3083,122 @@ pub fn lowerExtendedMiscAir(
             ab, const oi = try ab.addInst(atag, .{ .ty_pl = .{ .ty = Type.fromInterned(tup_ty), .payload = pl } });
             out_body = try out_body.append(oi);
             ab = ab.putMap(inst, oi.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = oi.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = oi.toRef() } };
         },
         .field_parent_ptr => {
-            const fp = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.FieldParentPtr, ext.operand).data;
-            zcu, ab, out_body, const dto = try Sema.resolveOperandAir(move zcu, move ab, fp.parent_ptr_type, move out_body);
-            zcu, ab, out_body, const fpo = try Sema.resolveOperandAir(move zcu, move ab, fp.field_ptr, move out_body);
-            zcu, ab, out_body, const fno = try Sema.resolveOperandAir(move zcu, move ab, fp.field_name, move out_body);
-            if (dto == .fail or fpo == .fail or fno == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const dty = dto.ok.toInterned() orelse return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const st_ty = Type.fromInterned(dty).childType(&zcu.ip).toIntern();
-            zcu = try Sema.ensureTypeLayoutResolved(move zcu, st_ty);
-            const nb = try type_info.extractComptimeStringBytes(zcu.gpa, &zcu.ip, fno.ok.toInterned() orelse .none);
-            const fidx = zcu.ip.loadStructType(zcu.ip.unwrapGigQual(st_ty)).findField(&zcu.ip, nb.items()) orelse 0;
+            const fp = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.FieldParentPtr, ext.operand).data;
+            gcu, ab, out_body, const dto = try Sema.resolveOperandAir(move gcu, move ab, fp.parent_ptr_type, move out_body);
+            gcu, ab, out_body, const fpo = try Sema.resolveOperandAir(move gcu, move ab, fp.field_ptr, move out_body);
+            gcu, ab, out_body, const fno = try Sema.resolveOperandAir(move gcu, move ab, fp.field_name, move out_body);
+            if (dto == .fail or fpo == .fail or fno == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const dty = dto.ok.toInterned() orelse return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const st_ty = Type.fromInterned(dty).childType(&gcu.ip).toIntern();
+            gcu = try Sema.ensureTypeLayoutResolved(move gcu, st_ty);
+            const nb = try type_info.extractComptimeStringBytes(gcu.gpa, &gcu.ip, fno.ok.toInterned() orelse .none);
+            const fidx = gcu.ip.loadStructType(gcu.ip.unwrapGigQual(st_ty)).findField(&gcu.ip, nb.items()) orelse 0;
             ab, const pl = try ab.appendExtraSlice(&.{ @backingInt(fpo.ok), @intCast(fidx) });
             ab, const fi = try ab.addInst(.field_parent_ptr, .{ .ty_pl = .{ .ty = Type.fromInterned(dty), .payload = pl } });
             out_body = try out_body.append(fi);
             ab = ab.putMap(inst, fi.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = fi.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = fi.toRef() } };
         },
         .ptr_cast_full => {
             const w = blk: {
-                const gir = zcu.getFile(file_idx).girRef().?;
+                const gir = gcu.getFile(file_idx).girRef().?;
                 break :blk [2]Gir.Inst.Ref{
                     @fromBackingInt(gir.extraWords()[ext.operand + 1]),
                     @fromBackingInt(gir.extraWords()[ext.operand + 2]),
                 };
             };
-            zcu, ab, out_body, const dto = try Sema.resolveOperandAir(move zcu, move ab, w[0], move out_body);
-            zcu, ab, out_body, const op = try Sema.resolveOperandAir(move zcu, move ab, w[1], move out_body);
-            if (dto == .fail or op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const dty = dto.ok.toInterned() orelse ab.refType(op.ok, &zcu.ip).toIntern();
+            gcu, ab, out_body, const dto = try Sema.resolveOperandAir(move gcu, move ab, w[0], move out_body);
+            gcu, ab, out_body, const op = try Sema.resolveOperandAir(move gcu, move ab, w[1], move out_body);
+            if (dto == .fail or op == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const dty = dto.ok.toInterned() orelse ab.refType(op.ok, &gcu.ip).toIntern();
             ab, const pc = try ab.addInst(.ptr_cast, .{ .ty_op = .{ .ty = Type.fromInterned(dty), .operand = op.ok } });
             out_body = try out_body.append(pc);
             ab = ab.putMap(inst, pc.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = pc.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = pc.toRef() } };
         },
         .ptr_cast_no_dest => {
             const flags: Gir.Inst.FullPtrCastFlags = @bitCast(@as(u5, @truncate(ext.small)));
-            const op_r: Gir.Inst.Ref = @fromBackingInt(zcu.getFile(file_idx).girRef().?.extraWords()[ext.operand + 1]);
-            zcu, ab, out_body, const op = try Sema.resolveOperandAir(move zcu, move ab, op_r, move out_body);
-            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
-            const src_ty = ab.refType(op.ok, &zcu.ip);
-            if (flags.const_cast and src_ty.isPointer(&zcu.ip)) {
-                var pinfo = src_ty.ptrInfo(&zcu.ip);
+            const op_r: Gir.Inst.Ref = @fromBackingInt(gcu.getFile(file_idx).girRef().?.extraWords()[ext.operand + 1]);
+            gcu, ab, out_body, const op = try Sema.resolveOperandAir(move gcu, move ab, op_r, move out_body);
+            if (op == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
+            const src_ty = ab.refType(op.ok, &gcu.ip);
+            if (flags.const_cast and src_ty.isPointer(&gcu.ip)) {
+                var pinfo = src_ty.ptrInfo(&gcu.ip);
                 pinfo.flags.is_const = false;
-                const sh, var ip = zcu.takeIp();
+                const sh, var ip = gcu.takeIp();
                 ip, const dty = try ip.get(.{ .ptr_type = pinfo });
-                zcu = sh.putIp(move ip);
+                gcu = sh.putIp(move ip);
                 ab, const pc = try ab.addInst(.ptr_cast, .{ .ty_op = .{ .ty = Type.fromInterned(dty), .operand = op.ok } });
                 out_body = try out_body.append(pc);
                 ab = ab.putMap(inst, pc.toRef());
-                return .{ move zcu, move ab, move out_body, .{ .ok = pc.toRef() } };
+                return .{ move gcu, move ab, move out_body, .{ .ok = pc.toRef() } };
             }
             ab = ab.putMap(inst, op.ok);
-            return .{ move zcu, move ab, move out_body, .{ .ok = op.ok } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = op.ok } };
         },
         .int_from_error => {
-            const un = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnNode, ext.operand).data;
-            zcu, ab, out_body, const op = try Sema.resolveOperandAir(move zcu, move ab, un.operand, move out_body);
-            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const un = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnNode, ext.operand).data;
+            gcu, ab, out_body, const op = try Sema.resolveOperandAir(move gcu, move ab, un.operand, move out_body);
+            if (op == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             ab, const ie = try ab.addInst(.bit_cast, .{ .ty_op = .{ .ty = Type.u16, .operand = op.ok } });
             out_body = try out_body.append(ie);
             ab = ab.putMap(inst, ie.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = ie.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = ie.toRef() } };
         },
         .error_from_int => {
-            const un = zcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnNode, ext.operand).data;
-            zcu, ab, out_body, const op = try Sema.resolveOperandAir(move zcu, move ab, un.operand, move out_body);
-            if (op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            const un = gcu.getFile(file_idx).girRef().?.extraData(Gir.Inst.UnNode, ext.operand).data;
+            gcu, ab, out_body, const op = try Sema.resolveOperandAir(move gcu, move ab, un.operand, move out_body);
+            if (op == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             ab, const ei = try ab.addInst(.bit_cast, .{ .ty_op = .{ .ty = Type.anyerror, .operand = op.ok } });
             out_body = try out_body.append(ei);
             ab = ab.putMap(inst, ei.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = ei.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = ei.toRef() } };
         },
         .error_cast => {
             const w = blk: {
-                const gir = zcu.getFile(file_idx).girRef().?;
+                const gir = gcu.getFile(file_idx).girRef().?;
                 break :blk [2]Gir.Inst.Ref{
                     @fromBackingInt(gir.extraWords()[ext.operand + 1]),
                     @fromBackingInt(gir.extraWords()[ext.operand + 2]),
                 };
             };
-            zcu, ab, out_body, const dto = try Sema.resolveOperandAir(move zcu, move ab, w[0], move out_body);
-            zcu, ab, out_body, const op = try Sema.resolveOperandAir(move zcu, move ab, w[1], move out_body);
-            if (dto == .fail or op == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            gcu, ab, out_body, const dto = try Sema.resolveOperandAir(move gcu, move ab, w[0], move out_body);
+            gcu, ab, out_body, const op = try Sema.resolveOperandAir(move gcu, move ab, w[1], move out_body);
+            if (dto == .fail or op == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             const dty = dto.ok.toInterned() orelse .anyerror_type;
             ab, const ec = try ab.addInst(.bit_cast, .{ .ty_op = .{ .ty = Type.fromInterned(dty), .operand = op.ok } });
             out_body = try out_body.append(ec);
             ab = ab.putMap(inst, ec.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = ec.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = ec.toRef() } };
         },
         .in_comptime => {
             ab = ab.putMap(inst, .bool_false);
-            return .{ move zcu, move ab, move out_body, .{ .ok = .bool_false } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = .bool_false } };
         },
         .ret_addr => {
             ab, const ri = try ab.addInst(.ret_addr, .{ .no_op = {} });
             out_body = try out_body.append(ri);
             ab = ab.putMap(inst, ri.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = ri.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = ri.toRef() } };
         },
         .frame_address => {
             ab, const fi = try ab.addInst(.frame_addr, .{ .no_op = {} });
             out_body = try out_body.append(fi);
             ab = ab.putMap(inst, fi.toRef());
-            return .{ move zcu, move ab, move out_body, .{ .ok = fi.toRef() } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = fi.toRef() } };
         },
         else => {
             // Comptime-only extended opcodes (`struct_decl`, `union_decl`, `enum_decl`, `reify_*`, `typeof_peer`, etc.) inside runtime functions!
-            var cf = try comptime_eval.ComptimeFrame.init(zcu.gpa, &zcu, file_idx, ab.ns_idx);
-            zcu, cf = try comptime_eval.ComptimeFrame.seedFromAir(move zcu, move cf, &ab);
-            zcu, cf, const out = try comptime_eval.evalInst(move zcu, move cf, inst, .none);
-            if (out == .fail) return .{ move zcu, move ab, move out_body, .{ .fail = {} } };
+            var cf = try comptime_eval.ComptimeFrame.init(gcu.gpa, &gcu, file_idx, ab.ns_idx);
+            gcu, cf = try comptime_eval.ComptimeFrame.seedFromAir(move gcu, move cf, &ab);
+            gcu, cf, const out = try comptime_eval.evalInst(move gcu, move cf, inst, .none);
+            if (out == .fail) return .{ move gcu, move ab, move out_body, .{ .fail = {} } };
             const r = Air.Inst.Ref.fromIntern(out.ok);
             ab = ab.putMap(inst, r);
-            return .{ move zcu, move ab, move out_body, .{ .ok = r } };
+            return .{ move gcu, move ab, move out_body, .{ .ok = r } };
         },
     }
 }

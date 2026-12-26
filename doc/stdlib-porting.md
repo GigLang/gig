@@ -13,19 +13,19 @@ blocks, and keep Zig's public names unless Gig's ownership/aliasing rules requir
 ```sh
 GIG=./gig-out/bin/gig
 # the tests of one library module, which live in the module's own file (like Zig's):
-$GIG test -Werror --test-filter <module> --zig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig
+$GIG test -Werror --test-filter <module> --gig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig
 # a standalone test file, or a program:
-$GIG test -Werror      --zig-lib-dir lib --cache-dir "$(mktemp -d)" file.gig
-$GIG build-exe -Werror --zig-lib-dir lib --cache-dir "$(mktemp -d)" file.gig -femit-bin=/tmp/x && /tmp/x
+$GIG test -Werror      --gig-lib-dir lib --cache-dir "$(mktemp -d)" file.gig
+$GIG build-exe -Werror --gig-lib-dir lib --cache-dir "$(mktemp -d)" file.gig -femit-bin=/tmp/x && /tmp/x
 # format edited files canonically:
 $GIG fmt lib/std/<module>.gig
 # full parallel suite (uses all CPU cores automatically; `-j N` overrides worker count):
-zig build test-gig -Dno-lib -j64
+./gig-out/bin/runner $GIG lib test/gig -j 64
 ```
 
 * Pass `-Werror` so deprecated constructs or warnings fail immediately, and use an isolated `--cache-dir` when running multiple `gig` processes concurrently.
 * `gig test lib/std/std.gig` runs the `test` blocks of every module that `std.gig` exports (`pub const name = @import("name.gig");`).
-* `// MODE: test-std <filter>` in `test/gig/stdlib/<module>.gig` registers a standard-library filter with `test/gig/runner.zig`.
+* `// MODE: test-std <filter>` in `test/gig/stdlib/<module>.gig` registers a standard-library filter with `test/gig/runner.gig`.
 * A module exporting `__zig_`/`mem*`/`__*ti3` symbols belongs in `lib/compiler_rt/`; test it via a standalone program under `test/gig/stdlib/compiler_rt_*.gig` and compile-check `-target aarch64-linux`.
 
 ## The language in one page

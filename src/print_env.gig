@@ -1,6 +1,6 @@
 //! ZON-formatted `gig env` printer (`print_env`).
 //!
-//! Pure-Gig port of `src/print_env.zig`, writing compiler paths, version, host
+//! Pure-Gig implementation writing compiler paths, version, host
 //! target triple, and environment variables directly to `&std.Io.Writer` without
 //! depending on `std.zon` or global state.
 
@@ -14,29 +14,23 @@ const Target = std.Target;
 const Cache = @import("support/Cache.gig");
 const target_util = @import("target.gig");
 
-pub const default_version: []u8 = if (@hasDecl(builtin, "gig_version_string"))
-    builtin.gig_version_string
-else
-    builtin.zig_version_string;
+pub const default_version: []u8 = builtin.gig_version_string;
 
 pub const EnvVar = enum {
     GIG_GLOBAL_CACHE_DIR,
     GIG_LOCAL_CACHE_DIR,
+    GIG_LOCAL_PKG_DIR,
     GIG_LIB_DIR,
-    ZIG_GLOBAL_CACHE_DIR,
-    ZIG_LOCAL_CACHE_DIR,
-    ZIG_LOCAL_PKG_DIR,
-    ZIG_LIB_DIR,
-    ZIG_LIBC,
-    ZIG_BUILD_ERROR_STYLE,
-    ZIG_BUILD_MULTILINE_ERRORS,
-    ZIG_BUILD_SUMMARY,
-    ZIG_VERBOSE_LINK,
-    ZIG_VERBOSE_CC,
-    ZIG_VERBOSE_CMD,
-    ZIG_DEBUG_CMD,
-    ZIG_IS_DETECTING_LIBC_PATHS,
-    ZIG_IS_AVOIDING_CALLING_ITSELF,
+    GIG_LIBC,
+    GIG_BUILD_ERROR_STYLE,
+    GIG_BUILD_MULTILINE_ERRORS,
+    GIG_BUILD_SUMMARY,
+    GIG_VERBOSE_LINK,
+    GIG_VERBOSE_CC,
+    GIG_VERBOSE_CMD,
+    GIG_DEBUG_CMD,
+    GIG_IS_DETECTING_LIBC_PATHS,
+    GIG_IS_AVOIDING_CALLING_ITSELF,
     NIX_CFLAGS_COMPILE,
     NIX_CFLAGS_LINK,
     NIX_LDFLAGS,
@@ -54,7 +48,8 @@ pub const EnvVar = enum {
     HOMEBREW_PREFIX,
 
     pub fn getFromProcess(self: EnvVar) ?[]u8 {
-        return std.process.getenv(@tagName(self));
+        if (std.process.getenv(@tagName(self))) |v| return v;
+        return null;
     }
 };
 
@@ -89,18 +84,17 @@ pub fn cmdEnvWithOptions(
     self_exe_path: []u8,
     options: Options,
 ) Error!void {
-    const lib_dir = dirs.zig_lib.path orelse "";
+    const lib_dir = dirs.gig_lib.path orelse "";
     const std_parts = [_][]u8{"std"};
-    const std_dir = try dirs.zig_lib.@"join"(gpa, &std_parts);
+    const std_dir = try dirs.gig_lib.@"join"(gpa, &std_parts);
     defer gpa.free(u8, move std_dir);
 
     const global_cache_dir = dirs.global_cache.path orelse "";
-    const triple = try target_util.zigTriple(host, gpa);
+    const triple = try target_util.gigTriple(host, gpa);
     defer gpa.free(u8, move triple);
 
     try out.writeAll(".{\n");
     try writeStringField(out, 1, "gig_exe", self_exe_path);
-    try writeStringField(out, 1, "zig_exe", self_exe_path);
     try writeStringField(out, 1, "lib_dir", lib_dir);
     try writeStringField(out, 1, "std_dir", std_dir.asSlice());
     try writeStringField(out, 1, "global_cache_dir", global_cache_dir);
@@ -206,7 +200,7 @@ test "cmdEnvWithOptions renders deterministic ZON output" {
 
     const dirs: Cache.Directories = .{
         .cwd = "/workspace",
-        .zig_lib = Cache.Directory.init("/opt/gig/lib"),
+        .gig_lib = Cache.Directory.init("/opt/gig/lib"),
         .global_cache = Cache.Directory.init("/home/dev/.cache/gig"),
         .local_cache = Cache.Directory.init("/workspace/.gig-cache"),
     };
@@ -232,7 +226,6 @@ test "cmdEnvWithOptions renders deterministic ZON output" {
     try testing.expect(mem.startsWith(u8, text, ".{\n"));
     try testing.expect(mem.endsWith(u8, text, "}\n"));
     try testing.expect(mem.find(u8, text, "    .gig_exe = \"/opt/gig/bin/gig\",\n") != null);
-    try testing.expect(mem.find(u8, text, "    .zig_exe = \"/opt/gig/bin/gig\",\n") != null);
     try testing.expect(mem.find(u8, text, "    .lib_dir = \"/opt/gig/lib\",\n") != null);
     try testing.expect(mem.find(u8, text, "    .std_dir = \"/opt/gig/lib/std\",\n") != null);
     try testing.expect(mem.find(u8, text, "    .global_cache_dir = \"/home/dev/.cache/gig\",\n") != null);
@@ -241,7 +234,7 @@ test "cmdEnvWithOptions renders deterministic ZON output" {
     try testing.expect(mem.find(u8, text, "        .GIG_LIB_DIR = \"/opt/gig/lib\",\n") != null);
     try testing.expect(mem.find(u8, text, "        .NO_COLOR = \"1\",\n") != null);
     try testing.expect(mem.find(u8, text, "        .HOME = \"/home/dev\",\n") != null);
-    try testing.expect(mem.find(u8, text, "        .ZIG_LIBC = null,\n") != null);
+    try testing.expect(mem.find(u8, text, "        .GIG_LIBC = null,\n") != null);
 }
 
 test "cmdEnv handles cwd-relative empty directory paths and failing writer" {

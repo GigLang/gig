@@ -1,0 +1,1251 @@
+//! Gig Compilation Unit (`Gcu`).
+//!
+//! Pure-Gig implementation: owns the `InternPool`, source `File`s
+//! (`SourceBuffer`, `Gir`, `Goir`), `Namespace` declaration tables, analyzed
+//! `Air` function bodies, test `Nav` list, and structured `ErrorBundle` diagnostics.
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const ArrayList = std.ArrayList;
+
+const support = @import("support.gig");
+const SourceBuffer = support.source.SourceBuffer;
+const ErrorBundle = support.ErrorBundle;
+const Ast = @import("frontend/Ast.gig");
+const Parse = @import("frontend/Parse.gig");
+const Gir = @import("frontend/Gir.gig");
+const AstGen = @import("frontend/AstGen.gig");
+const Goir = @import("frontend/Goir.gig");
+const ZonGen = @import("frontend/ZonGen.gig");
+const Builtin = @import("Builtin.gig");
+const InternPool = @import("InternPool.gig");
+const Type = @import("Type.gig");
+const Value = @import("Value.gig");
+const Air = @import("Air.gig");
+pub const PerThread = @import("Gcu/PerThread.gig");
+
+const Gcu = @This();
+
+pub const FileIndex = u32;
+
+pub const File = struct {
+    path: unique ArrayList(u8),
+    source: unique SourceBuffer,
+    gir: ?unique Gir = null,
+    goir: ?unique Goir = null,
+    root_ty: InternPool.Index = .none,
+    root_ns: InternPool.NamespaceIndex = .none,
+    is_zon: bool = false,
+    has_parse_or_lower_errors: bool = false,
+    analyzed: bool = false,
+
+    pub fn pathSlice(f: &File) []u8 {
+        return f.path.items();
+    }
+
+    pub fn girRef(f: &File) ?&Gir {
+        if (f.gir) |*g| return g;
+        return null;
+    }
+
+    pub fn goirRef(f: &File) ?&Goir {
+        if (f.goir) |*z| return z;
+        return null;
+    }
+};
+
+pub const Namespace = struct {
+    file_idx: FileIndex,
+    owner_ty: InternPool.Index = .none,
+    parent: InternPool.NamespaceIndex = .none,
+    decl_names: unique ArrayList(InternPool.NullTerminatedString),
+    decl_navs: unique ArrayList(InternPool.Nav.Index),
+    cap_insts: unique ArrayList(u32),
+    cap_vals: unique ArrayList(InternPool.Index),
+
+    pub fn init(gpa: Allocator, file_idx: FileIndex, owner_ty: InternPool.Index, parent: InternPool.NamespaceIndex) Namespace {
+        return .{
+            .file_idx = file_idx,
+            .owner_ty = owner_ty,
+            .parent = parent,
+            .decl_names = ArrayList(InternPool.NullTerminatedString).init(gpa),
+            .decl_navs = ArrayList(InternPool.Nav.Index).init(gpa),
+            .cap_insts = ArrayList(u32).init(gpa),
+            .cap_vals = ArrayList(InternPool.Index).init(gpa),
+        };
+    }
+
+    pub fn findDecl(ns: &Namespace, name: InternPool.NullTerminatedString) ?InternPool.Nav.Index {
+        for (ns.decl_names.items(), 0..) |existing, i| {
+            if (existing == name) return ns.decl_navs.items()[i];
+        }
+        return null;
+    }
+
+    pub fn findDeclByBytes(ns: &Namespace, ip: &InternPool, bytes: []u8) ?InternPool.Nav.Index {
+        for (ns.decl_names.items(), 0..) |existing, i| {
+            if (mem.eql(u8, ip.getString(existing), bytes)) return ns.decl_navs.items()[i];
+        }
+        return null;
+    }
+
+    pub fn findCaptureDirect(ns: &Namespace, gir_inst_u32: u32) ?InternPool.Index {
+        for (ns.cap_insts.items(), 0..) |ci, i| {
+            if (ci == gir_inst_u32) return ns.cap_vals.items()[i];
+        }
+        return null;
+    }
+};
+
+pub const StdLangCache = struct {
+    populated: bool = false,
+    type_union: InternPool.Index = .none,
+    type_id_enum: InternPool.Index = .none,
+    signedness_enum: InternPool.Index = .none,
+    container_layout_enum: InternPool.Index = .none,
+    address_space_enum: InternPool.Index = .none,
+    calling_conv_union: InternPool.Index = .none,
+    int_struct: InternPool.Index = .none,
+    float_struct: InternPool.Index = .none,
+    pointer_struct: InternPool.Index = .none,
+    pointer_size_enum: InternPool.Index = .none,
+    pointer_attrs_struct: InternPool.Index = .none,
+    array_struct: InternPool.Index = .none,
+    struct_struct: InternPool.Index = .none,
+    struct_field_attrs: InternPool.Index = .none,
+    optional_struct: InternPool.Index = .none,
+    error_union_struct: InternPool.Index = .none,
+    error_set_struct: InternPool.Index = .none,
+    enum_struct: InternPool.Index = .none,
+    enum_mode_enum: InternPool.Index = .none,
+    union_struct: InternPool.Index = .none,
+    union_field_attrs: InternPool.Index = .none,
+    fn_struct: InternPool.Index = .none,
+    fn_attrs_struct: InternPool.Index = .none,
+    fn_param_attrs_struct: InternPool.Index = .none,
+    opaque_struct: InternPool.Index = .none,
+    vector_struct: InternPool.Index = .none,
+    type_options_struct: InternPool.Index = .none,
+};
+
+pub const MemoPool = struct {
+    words: unique ArrayList(u32),
+    starts: unique ArrayList(u32),
+    lens: unique ArrayList(u32),
+    results: unique ArrayList(InternPool.Index),
+
+    pub fn init(gpa: Allocator) unique MemoPool {
+        return .{
+            .words = ArrayList(u32).init(gpa),
+            .starts = ArrayList(u32).init(gpa),
+            .lens = ArrayList(u32).init(gpa),
+            .results = ArrayList(InternPool.Index).init(gpa),
+        };
+    }
+
+    pub fn find(self: &MemoPool, key: []u32) ?InternPool.Index {
+        const w = self.words.items();
+        for (self.starts.items(), 0..) |st, i| {
+            const ln: usize = self.lens.items()[i];
+            if (ln == key.len and mem.eql(u32, w[st..][0..ln], key)) {
+                return self.results.items()[i];
+            }
+        }
+        return null;
+    }
+
+    pub fn put(self_in: unique MemoPool, key: []u32, res: InternPool.Index) Allocator.Error!unique MemoPool {
+        for (self_in.starts.items(), 0..) |st, i| {
+            const ln: usize = self_in.lens.items()[i];
+            if (ln == key.len and mem.eql(u32, self_in.words.items()[st..][0..ln], key)) {
+                const results = self_in.results.set(i, res);
+                return .{
+                    .words = move self_in.words,
+                    .starts = move self_in.starts,
+                    .lens = move self_in.lens,
+                    .results = move results,
+                };
+            }
+        }
+        const start: u32 = @intCast(self_in.words.len);
+        const words = try self_in.words.appendSlice(key);
+        const starts = try self_in.starts.append(start);
+        const lens = try self_in.lens.append(@intCast(key.len));
+        const results = try self_in.results.append(res);
+        return .{
+            .words = move words,
+            .starts = move starts,
+            .lens = move lens,
+            .results = move results,
+        };
+    }
+};
+
+pub const FuncAir = struct {
+    nav: InternPool.Nav.Index,
+    file_idx: FileIndex,
+    air: unique Air,
+};
+
+pub const CompileDiag = struct {
+    file_idx: FileIndex,
+    byte_offset: u32,
+    span_start: u32,
+    span_end: u32,
+    msg: unique ArrayList(u8),
+    has_note: bool = false,
+    note_file_idx: FileIndex = 0,
+    note_byte_offset: u32 = 0,
+    note_msg: unique ArrayList(u8),
+};
+
+gpa: Allocator,
+target: std.Target,
+optimize_mode: std.lang.Optimize,
+output_mode: std.lang.OutputMode,
+is_test: bool,
+lib_dir: unique ArrayList(u8),
+builtin_opts: Builtin,
+ip: unique InternPool,
+files: unique ArrayList(File),
+namespaces: unique ArrayList(Namespace),
+func_airs: unique ArrayList(FuncAir),
+test_navs: unique ArrayList(InternPool.Nav.Index),
+diagnostics: unique ArrayList(CompileDiag),
+wip_errors: unique ErrorBundle.Wip,
+root_file_idx: ?FileIndex = null,
+builtin_file_idx: ?FileIndex = null,
+std_file_idx: ?FileIndex = null,
+main_nav: InternPool.Nav.Index.Optional = .none,
+memo: unique MemoPool,
+std_lang: StdLangCache = .{},
+
+pub const InitOptions = struct {
+    target: std.Target,
+    optimize_mode: std.lang.Optimize = .debug,
+    output_mode: std.lang.OutputMode = .Exe,
+    is_test: bool = false,
+    single_threaded: bool = false,
+    link_libc: bool = true,
+    lib_dir: ?[]u8 = null,
+    gig_backend: std.lang.CompilerBackend = .c,
+};
+
+pub fn init(gpa: Allocator, opts: InitOptions) Allocator.Error!unique Gcu {
+    var lib_dir_list = ArrayList(u8).init(gpa);
+    if (opts.lib_dir) |ld| {
+        lib_dir_list = try lib_dir_list.appendSlice(ld);
+    }
+    const b_opts = Builtin{
+        .target = opts.target,
+        .gig_backend = opts.gig_backend,
+        .output_mode = opts.output_mode,
+        .link_mode = .static,
+        .unwind_tables = .none,
+        .is_test = opts.is_test,
+        .single_threaded = opts.single_threaded,
+        .link_libc = opts.link_libc,
+        .link_libcpp = false,
+        .optimize_mode = opts.optimize_mode,
+        .error_tracing = opts.optimize_mode == .debug,
+        .valgrind = false,
+        .sanitize_thread = false,
+        .fuzz = false,
+        .pic = true,
+        .pie = opts.output_mode == .Exe,
+        .strip = false,
+        .code_model = .default,
+        .omit_frame_pointer = false,
+        .wasi_exec_model = .command,
+    };
+    return .{
+        .gpa = gpa,
+        .target = opts.target,
+        .optimize_mode = opts.optimize_mode,
+        .output_mode = opts.output_mode,
+        .is_test = opts.is_test,
+        .lib_dir = move lib_dir_list,
+        .builtin_opts = b_opts,
+        .ip = try InternPool.init(gpa),
+        .files = ArrayList(File).init(gpa),
+        .namespaces = ArrayList(Namespace).init(gpa),
+        .func_airs = ArrayList(FuncAir).init(gpa),
+        .test_navs = ArrayList(InternPool.Nav.Index).init(gpa),
+        .diagnostics = ArrayList(CompileDiag).init(gpa),
+        .wip_errors = try ErrorBundle.Wip.init(gpa),
+        .memo = MemoPool.init(gpa),
+    };
+}
+
+pub fn getFile(gcu: &Gcu, idx: FileIndex) &File {
+    return &gcu.files.items()[idx];
+}
+
+pub fn findFileByPath(gcu: &Gcu, path: []u8) ?FileIndex {
+    for (gcu.files.items(), 0..) |*f, i| {
+        if (mem.eql(u8, f.pathSlice(), path)) return @intCast(i);
+    }
+    return null;
+}
+
+pub fn getNamespace(gcu: &Gcu, idx: InternPool.NamespaceIndex) &Namespace {
+    assert(idx != .none);
+    return &gcu.namespaces.items()[@backingInt(idx)];
+}
+
+pub fn createNamespace(
+    gcu_in: unique Gcu,
+    file_idx: FileIndex,
+    owner_ty: InternPool.Index,
+    parent: InternPool.NamespaceIndex,
+) Allocator.Error!(unique Gcu, InternPool.NamespaceIndex) {
+    const idx: InternPool.NamespaceIndex = @fromBackingInt(@intCast(gcu_in.namespaces.len));
+    const ns = Namespace.init(gcu_in.gpa, file_idx, owner_ty, parent);
+    const namespaces = try gcu_in.namespaces.append(move ns);
+    return .{
+        .{
+            .gpa = gcu_in.gpa,
+            .target = gcu_in.target,
+            .optimize_mode = gcu_in.optimize_mode,
+            .output_mode = gcu_in.output_mode,
+            .is_test = gcu_in.is_test,
+            .lib_dir = move gcu_in.lib_dir,
+            .builtin_opts = gcu_in.builtin_opts,
+            .ip = move gcu_in.ip,
+            .files = move gcu_in.files,
+            .namespaces = move namespaces,
+            .func_airs = move gcu_in.func_airs,
+            .test_navs = move gcu_in.test_navs,
+            .diagnostics = move gcu_in.diagnostics,
+            .wip_errors = move gcu_in.wip_errors,
+            .root_file_idx = gcu_in.root_file_idx,
+            .builtin_file_idx = gcu_in.builtin_file_idx,
+            .std_file_idx = gcu_in.std_file_idx,
+            .main_nav = gcu_in.main_nav,
+            .memo = move gcu_in.memo,
+            .std_lang = gcu_in.std_lang,
+        },
+        idx,
+    };
+}
+
+pub fn addNamespaceDecl(
+    gcu_in: unique Gcu,
+    ns_idx: InternPool.NamespaceIndex,
+    name: InternPool.NullTerminatedString,
+    nav: InternPool.Nav.Index,
+) Allocator.Error!unique Gcu {
+    const raw_i: usize = @backingInt(ns_idx);
+    var namespaces = move gcu_in.namespaces;
+    const old_ref = &namespaces.items()[raw_i];
+    const fidx = old_ref.file_idx;
+    const oty = old_ref.owner_ty;
+    const par = old_ref.parent;
+    var dn = ArrayList(InternPool.NullTerminatedString).init(gcu_in.gpa);
+    var dv = ArrayList(InternPool.Nav.Index).init(gcu_in.gpa);
+    dn = try dn.appendSlice(old_ref.decl_names.items());
+    dn = try dn.append(name);
+    dv = try dv.appendSlice(old_ref.decl_navs.items());
+    dv = try dv.append(nav);
+    var ci = ArrayList(u32).init(gcu_in.gpa);
+    var cv = ArrayList(InternPool.Index).init(gcu_in.gpa);
+    ci = try ci.appendSlice(old_ref.cap_insts.items());
+    cv = try cv.appendSlice(old_ref.cap_vals.items());
+    namespaces = namespaces.set(raw_i, .{
+        .file_idx = fidx,
+        .owner_ty = oty,
+        .parent = par,
+        .decl_names = move dn,
+        .decl_navs = move dv,
+        .cap_insts = move ci,
+        .cap_vals = move cv,
+    });
+    return .{
+        .gpa = gcu_in.gpa,
+        .target = gcu_in.target,
+        .optimize_mode = gcu_in.optimize_mode,
+        .output_mode = gcu_in.output_mode,
+        .is_test = gcu_in.is_test,
+        .lib_dir = move gcu_in.lib_dir,
+        .builtin_opts = gcu_in.builtin_opts,
+        .ip = move gcu_in.ip,
+        .files = move gcu_in.files,
+        .namespaces = move namespaces,
+        .func_airs = move gcu_in.func_airs,
+        .test_navs = move gcu_in.test_navs,
+        .diagnostics = move gcu_in.diagnostics,
+        .wip_errors = move gcu_in.wip_errors,
+        .root_file_idx = gcu_in.root_file_idx,
+        .builtin_file_idx = gcu_in.builtin_file_idx,
+        .std_file_idx = gcu_in.std_file_idx,
+        .main_nav = gcu_in.main_nav,
+        .memo = move gcu_in.memo,
+        .std_lang = gcu_in.std_lang,
+    };
+}
+
+pub fn createNamespaceWithCaptures(
+    gcu_in: unique Gcu,
+    file_idx: FileIndex,
+    owner_ty: InternPool.Index,
+    parent: InternPool.NamespaceIndex,
+    cap_insts_slice: []u32,
+    cap_vals_slice: []InternPool.Index,
+) Allocator.Error!(unique Gcu, InternPool.NamespaceIndex) {
+    const idx: InternPool.NamespaceIndex = @fromBackingInt(@intCast(gcu_in.namespaces.len));
+    var ci = ArrayList(u32).init(gcu_in.gpa);
+    var cv = ArrayList(InternPool.Index).init(gcu_in.gpa);
+    ci = try ci.appendSlice(cap_insts_slice);
+    cv = try cv.appendSlice(cap_vals_slice);
+    const ns: Namespace = .{
+        .file_idx = file_idx,
+        .owner_ty = owner_ty,
+        .parent = parent,
+        .decl_names = ArrayList(InternPool.NullTerminatedString).init(gcu_in.gpa),
+        .decl_navs = ArrayList(InternPool.Nav.Index).init(gcu_in.gpa),
+        .cap_insts = move ci,
+        .cap_vals = move cv,
+    };
+    const namespaces = try gcu_in.namespaces.append(move ns);
+    return .{
+        .{
+            .gpa = gcu_in.gpa,
+            .target = gcu_in.target,
+            .optimize_mode = gcu_in.optimize_mode,
+            .output_mode = gcu_in.output_mode,
+            .is_test = gcu_in.is_test,
+            .lib_dir = move gcu_in.lib_dir,
+            .builtin_opts = gcu_in.builtin_opts,
+            .ip = move gcu_in.ip,
+            .files = move gcu_in.files,
+            .namespaces = move namespaces,
+            .func_airs = move gcu_in.func_airs,
+            .test_navs = move gcu_in.test_navs,
+            .diagnostics = move gcu_in.diagnostics,
+            .wip_errors = move gcu_in.wip_errors,
+            .root_file_idx = gcu_in.root_file_idx,
+            .builtin_file_idx = gcu_in.builtin_file_idx,
+            .std_file_idx = gcu_in.std_file_idx,
+            .main_nav = gcu_in.main_nav,
+            .memo = move gcu_in.memo,
+            .std_lang = gcu_in.std_lang,
+        },
+        idx,
+    };
+}
+
+pub fn addNamespaceCapture(
+    gcu_in: unique Gcu,
+    ns_idx: InternPool.NamespaceIndex,
+    gir_inst_u32: u32,
+    val: InternPool.Index,
+) Allocator.Error!unique Gcu {
+    const raw_i: usize = @backingInt(ns_idx);
+    const fidx, const oty, const par, const dn, const dv, var ci, var cv = blk: {
+        const old_ref = &gcu_in.namespaces.items()[raw_i];
+        var d_n = ArrayList(InternPool.NullTerminatedString).init(gcu_in.gpa);
+        var d_v = ArrayList(InternPool.Nav.Index).init(gcu_in.gpa);
+        var c_i = ArrayList(u32).init(gcu_in.gpa);
+        var c_v = ArrayList(InternPool.Index).init(gcu_in.gpa);
+        d_n = try d_n.appendSlice(old_ref.decl_names.items());
+        d_v = try d_v.appendSlice(old_ref.decl_navs.items());
+        c_i = try c_i.appendSlice(old_ref.cap_insts.items());
+        c_v = try c_v.appendSlice(old_ref.cap_vals.items());
+        break :blk .{ old_ref.file_idx, old_ref.owner_ty, old_ref.parent, move d_n, move d_v, move c_i, move c_v };
+    };
+    ci = try ci.append(gir_inst_u32);
+    cv = try cv.append(val);
+    const namespaces = gcu_in.namespaces.set(raw_i, .{
+        .file_idx = fidx,
+        .owner_ty = oty,
+        .parent = par,
+        .decl_names = move dn,
+        .decl_navs = move dv,
+        .cap_insts = move ci,
+        .cap_vals = move cv,
+    });
+    return .{
+        .gpa = gcu_in.gpa,
+        .target = gcu_in.target,
+        .optimize_mode = gcu_in.optimize_mode,
+        .output_mode = gcu_in.output_mode,
+        .is_test = gcu_in.is_test,
+        .lib_dir = move gcu_in.lib_dir,
+        .builtin_opts = gcu_in.builtin_opts,
+        .ip = move gcu_in.ip,
+        .files = move gcu_in.files,
+        .namespaces = move namespaces,
+        .func_airs = move gcu_in.func_airs,
+        .test_navs = move gcu_in.test_navs,
+        .diagnostics = move gcu_in.diagnostics,
+        .wip_errors = move gcu_in.wip_errors,
+        .root_file_idx = gcu_in.root_file_idx,
+        .builtin_file_idx = gcu_in.builtin_file_idx,
+        .std_file_idx = gcu_in.std_file_idx,
+        .main_nav = gcu_in.main_nav,
+        .memo = move gcu_in.memo,
+        .std_lang = gcu_in.std_lang,
+    };
+}
+
+pub fn lookupCapture(gcu: &Gcu, start_ns: InternPool.NamespaceIndex, file_idx: FileIndex, gir_inst_u32: u32) ?InternPool.Index {
+    var cur = start_ns;
+    while (cur != .none) {
+        const ns = gcu.getNamespace(cur);
+        if (ns.file_idx == file_idx) {
+            if (ns.findCaptureDirect(gir_inst_u32)) |v| return v;
+        }
+        cur = ns.parent;
+    }
+    return null;
+}
+
+pub fn putMemo(gcu_in: unique Gcu, key: []u32, res: InternPool.Index) Allocator.Error!unique Gcu {
+    const memo = try gcu_in.memo.put(key, res);
+    return .{
+        .gpa = gcu_in.gpa,
+        .target = gcu_in.target,
+        .optimize_mode = gcu_in.optimize_mode,
+        .output_mode = gcu_in.output_mode,
+        .is_test = gcu_in.is_test,
+        .lib_dir = move gcu_in.lib_dir,
+        .builtin_opts = gcu_in.builtin_opts,
+        .ip = move gcu_in.ip,
+        .files = move gcu_in.files,
+        .namespaces = move gcu_in.namespaces,
+        .func_airs = move gcu_in.func_airs,
+        .test_navs = move gcu_in.test_navs,
+        .diagnostics = move gcu_in.diagnostics,
+        .wip_errors = move gcu_in.wip_errors,
+        .root_file_idx = gcu_in.root_file_idx,
+        .builtin_file_idx = gcu_in.builtin_file_idx,
+        .std_file_idx = gcu_in.std_file_idx,
+        .main_nav = gcu_in.main_nav,
+        .memo = move memo,
+        .std_lang = gcu_in.std_lang,
+    };
+}
+
+pub fn setStdLang(gcu_in: unique Gcu, sl: StdLangCache) unique Gcu {
+    return .{
+        .gpa = gcu_in.gpa,
+        .target = gcu_in.target,
+        .optimize_mode = gcu_in.optimize_mode,
+        .output_mode = gcu_in.output_mode,
+        .is_test = gcu_in.is_test,
+        .lib_dir = move gcu_in.lib_dir,
+        .builtin_opts = gcu_in.builtin_opts,
+        .ip = move gcu_in.ip,
+        .files = move gcu_in.files,
+        .namespaces = move gcu_in.namespaces,
+        .func_airs = move gcu_in.func_airs,
+        .test_navs = move gcu_in.test_navs,
+        .diagnostics = move gcu_in.diagnostics,
+        .wip_errors = move gcu_in.wip_errors,
+        .root_file_idx = gcu_in.root_file_idx,
+        .builtin_file_idx = gcu_in.builtin_file_idx,
+        .std_file_idx = gcu_in.std_file_idx,
+        .main_nav = gcu_in.main_nav,
+        .memo = move gcu_in.memo,
+        .std_lang = sl,
+    };
+}
+
+pub fn replaceFiles(gcu_in: unique Gcu, new_files: unique ArrayList(File)) unique Gcu {
+    gcu_in.files.deinit();
+    return .{
+        .gpa = gcu_in.gpa,
+        .target = gcu_in.target,
+        .optimize_mode = gcu_in.optimize_mode,
+        .output_mode = gcu_in.output_mode,
+        .is_test = gcu_in.is_test,
+        .lib_dir = move gcu_in.lib_dir,
+        .builtin_opts = gcu_in.builtin_opts,
+        .ip = move gcu_in.ip,
+        .files = move new_files,
+        .namespaces = move gcu_in.namespaces,
+        .func_airs = move gcu_in.func_airs,
+        .test_navs = move gcu_in.test_navs,
+        .diagnostics = move gcu_in.diagnostics,
+        .wip_errors = move gcu_in.wip_errors,
+        .root_file_idx = gcu_in.root_file_idx,
+        .builtin_file_idx = gcu_in.builtin_file_idx,
+        .std_file_idx = gcu_in.std_file_idx,
+        .main_nav = gcu_in.main_nav,
+        .memo = move gcu_in.memo,
+        .std_lang = gcu_in.std_lang,
+    };
+}
+
+pub fn pushTestNav(gcu_in: unique Gcu, nav_idx: InternPool.Nav.Index) Allocator.Error!unique Gcu {
+    const tnavs = try gcu_in.test_navs.append(nav_idx);
+    return .{
+        .gpa = gcu_in.gpa,
+        .target = gcu_in.target,
+        .optimize_mode = gcu_in.optimize_mode,
+        .output_mode = gcu_in.output_mode,
+        .is_test = gcu_in.is_test,
+        .lib_dir = move gcu_in.lib_dir,
+        .builtin_opts = gcu_in.builtin_opts,
+        .ip = move gcu_in.ip,
+        .files = move gcu_in.files,
+        .namespaces = move gcu_in.namespaces,
+        .func_airs = move gcu_in.func_airs,
+        .test_navs = move tnavs,
+        .diagnostics = move gcu_in.diagnostics,
+        .wip_errors = move gcu_in.wip_errors,
+        .root_file_idx = gcu_in.root_file_idx,
+        .builtin_file_idx = gcu_in.builtin_file_idx,
+        .std_file_idx = gcu_in.std_file_idx,
+        .main_nav = gcu_in.main_nav,
+        .memo = move gcu_in.memo,
+        .std_lang = gcu_in.std_lang,
+    };
+}
+
+pub fn pushFuncAir(gcu_in: unique Gcu, nav_idx: InternPool.Nav.Index, file_idx: FileIndex, air: unique Air) Allocator.Error!unique Gcu {
+    const fairs = try gcu_in.func_airs.append(.{
+        .nav = nav_idx,
+        .file_idx = file_idx,
+        .air = move air,
+    });
+    return .{
+        .gpa = gcu_in.gpa,
+        .target = gcu_in.target,
+        .optimize_mode = gcu_in.optimize_mode,
+        .output_mode = gcu_in.output_mode,
+        .is_test = gcu_in.is_test,
+        .lib_dir = move gcu_in.lib_dir,
+        .builtin_opts = gcu_in.builtin_opts,
+        .ip = move gcu_in.ip,
+        .files = move gcu_in.files,
+        .namespaces = move gcu_in.namespaces,
+        .func_airs = move fairs,
+        .test_navs = move gcu_in.test_navs,
+        .diagnostics = move gcu_in.diagnostics,
+        .wip_errors = move gcu_in.wip_errors,
+        .root_file_idx = gcu_in.root_file_idx,
+        .builtin_file_idx = gcu_in.builtin_file_idx,
+        .std_file_idx = gcu_in.std_file_idx,
+        .main_nav = gcu_in.main_nav,
+        .memo = move gcu_in.memo,
+        .std_lang = gcu_in.std_lang,
+    };
+}
+
+pub fn createNav(gcu_in: unique Gcu, nav: InternPool.Nav) Allocator.Error!(unique Gcu, InternPool.Nav.Index) {
+    var ip = move gcu_in.ip;
+    ip, const idx = try ip.createNav(nav);
+    return .{
+        .{
+            .gpa = gcu_in.gpa,
+            .target = gcu_in.target,
+            .optimize_mode = gcu_in.optimize_mode,
+            .output_mode = gcu_in.output_mode,
+            .is_test = gcu_in.is_test,
+            .lib_dir = move gcu_in.lib_dir,
+            .builtin_opts = gcu_in.builtin_opts,
+            .ip = move ip,
+            .files = move gcu_in.files,
+            .namespaces = move gcu_in.namespaces,
+            .func_airs = move gcu_in.func_airs,
+            .test_navs = move gcu_in.test_navs,
+            .diagnostics = move gcu_in.diagnostics,
+            .wip_errors = move gcu_in.wip_errors,
+            .root_file_idx = gcu_in.root_file_idx,
+            .builtin_file_idx = gcu_in.builtin_file_idx,
+            .std_file_idx = gcu_in.std_file_idx,
+            .main_nav = gcu_in.main_nav,
+            .memo = move gcu_in.memo,
+            .std_lang = gcu_in.std_lang,
+        },
+        idx,
+    };
+}
+
+pub const GcuShell = struct {
+    gpa: Allocator,
+    target: std.Target,
+    optimize_mode: std.lang.Optimize,
+    output_mode: std.lang.OutputMode,
+    is_test: bool,
+    lib_dir: unique ArrayList(u8),
+    builtin_opts: Builtin,
+    files: unique ArrayList(File),
+    namespaces: unique ArrayList(Namespace),
+    func_airs: unique ArrayList(FuncAir),
+    test_navs: unique ArrayList(InternPool.Nav.Index),
+    diagnostics: unique ArrayList(CompileDiag),
+    wip_errors: unique ErrorBundle.Wip,
+    root_file_idx: ?FileIndex,
+    builtin_file_idx: ?FileIndex,
+    std_file_idx: ?FileIndex,
+    main_nav: InternPool.Nav.Index.Optional,
+    memo: unique MemoPool,
+    std_lang: StdLangCache,
+
+    pub fn putIp(sh: unique GcuShell, ip: unique InternPool) unique Gcu {
+        return .{
+            .gpa = sh.gpa,
+            .target = sh.target,
+            .optimize_mode = sh.optimize_mode,
+            .output_mode = sh.output_mode,
+            .is_test = sh.is_test,
+            .lib_dir = move sh.lib_dir,
+            .builtin_opts = sh.builtin_opts,
+            .ip = move ip,
+            .files = move sh.files,
+            .namespaces = move sh.namespaces,
+            .func_airs = move sh.func_airs,
+            .test_navs = move sh.test_navs,
+            .diagnostics = move sh.diagnostics,
+            .wip_errors = move sh.wip_errors,
+            .root_file_idx = sh.root_file_idx,
+            .builtin_file_idx = sh.builtin_file_idx,
+            .std_file_idx = sh.std_file_idx,
+            .main_nav = sh.main_nav,
+            .memo = move sh.memo,
+            .std_lang = sh.std_lang,
+        };
+    }
+};
+
+pub fn takeFuncAirs(gcu_in: unique Gcu) (unique GcuShell, unique InternPool, unique ArrayList(FuncAir)) {
+    const ip = move gcu_in.ip;
+    const fairs = move gcu_in.func_airs;
+    const empty_fairs = ArrayList(FuncAir).init(gcu_in.gpa);
+    return .{
+        .{
+            .gpa = gcu_in.gpa,
+            .target = gcu_in.target,
+            .optimize_mode = gcu_in.optimize_mode,
+            .output_mode = gcu_in.output_mode,
+            .is_test = gcu_in.is_test,
+            .lib_dir = move gcu_in.lib_dir,
+            .builtin_opts = gcu_in.builtin_opts,
+            .files = move gcu_in.files,
+            .namespaces = move gcu_in.namespaces,
+            .func_airs = move empty_fairs,
+            .test_navs = move gcu_in.test_navs,
+            .diagnostics = move gcu_in.diagnostics,
+            .wip_errors = move gcu_in.wip_errors,
+            .root_file_idx = gcu_in.root_file_idx,
+            .builtin_file_idx = gcu_in.builtin_file_idx,
+            .std_file_idx = gcu_in.std_file_idx,
+            .main_nav = gcu_in.main_nav,
+            .memo = move gcu_in.memo,
+            .std_lang = gcu_in.std_lang,
+        },
+        move ip,
+        move fairs,
+    };
+}
+
+pub fn putFuncAirs(sh: unique GcuShell, ip: unique InternPool, fairs: unique ArrayList(FuncAir)) unique Gcu {
+    sh.func_airs.deinit();
+    return .{
+        .gpa = sh.gpa,
+        .target = sh.target,
+        .optimize_mode = sh.optimize_mode,
+        .output_mode = sh.output_mode,
+        .is_test = sh.is_test,
+        .lib_dir = move sh.lib_dir,
+        .builtin_opts = sh.builtin_opts,
+        .ip = move ip,
+        .files = move sh.files,
+        .namespaces = move sh.namespaces,
+        .func_airs = move fairs,
+        .test_navs = move sh.test_navs,
+        .diagnostics = move sh.diagnostics,
+        .wip_errors = move sh.wip_errors,
+        .root_file_idx = sh.root_file_idx,
+        .builtin_file_idx = sh.builtin_file_idx,
+        .std_file_idx = sh.std_file_idx,
+        .main_nav = sh.main_nav,
+        .memo = move sh.memo,
+        .std_lang = sh.std_lang,
+    };
+}
+
+pub fn takeIp(gcu_in: unique Gcu) (unique GcuShell, unique InternPool) {
+    const ip = move gcu_in.ip;
+    return .{
+        .{
+            .gpa = gcu_in.gpa,
+            .target = gcu_in.target,
+            .optimize_mode = gcu_in.optimize_mode,
+            .output_mode = gcu_in.output_mode,
+            .is_test = gcu_in.is_test,
+            .lib_dir = move gcu_in.lib_dir,
+            .builtin_opts = gcu_in.builtin_opts,
+            .files = move gcu_in.files,
+            .namespaces = move gcu_in.namespaces,
+            .func_airs = move gcu_in.func_airs,
+            .test_navs = move gcu_in.test_navs,
+            .diagnostics = move gcu_in.diagnostics,
+            .wip_errors = move gcu_in.wip_errors,
+            .root_file_idx = gcu_in.root_file_idx,
+            .builtin_file_idx = gcu_in.builtin_file_idx,
+            .std_file_idx = gcu_in.std_file_idx,
+            .main_nav = gcu_in.main_nav,
+            .memo = move gcu_in.memo,
+            .std_lang = gcu_in.std_lang,
+        },
+        move ip,
+    };
+}
+
+pub fn setMainNav(gcu_in: unique Gcu, main_nav: InternPool.Nav.Index.Optional) unique Gcu {
+    return with(move gcu_in, .{ .main_nav = main_nav });
+}
+
+pub fn setRootFileIdx(gcu_in: unique Gcu, rfi: FileIndex) unique Gcu {
+    return with(move gcu_in, .{ .root_file_idx = rfi });
+}
+
+pub fn setBuiltinFileIdx(gcu_in: unique Gcu, bfi: FileIndex) unique Gcu {
+    return with(move gcu_in, .{ .builtin_file_idx = bfi });
+}
+
+pub fn setFileRoot(
+    gcu_in: unique Gcu,
+    file_idx: FileIndex,
+    root_ty: InternPool.Index,
+    root_ns: InternPool.NamespaceIndex,
+) unique Gcu {
+    var files = move gcu_in.files;
+    var rebuilt = ArrayList(File).init(gcu_in.gpa);
+    while (files.len > 0) {
+        files, const opt_f = files.pop();
+        var f = (move opt_f).?;
+        if (files.len == file_idx) {
+            f = .{
+                .path = move f.path,
+                .source = move f.source,
+                .gir = move f.gir,
+                .goir = move f.goir,
+                .root_ty = root_ty,
+                .root_ns = root_ns,
+                .is_zon = f.is_zon,
+                .has_parse_or_lower_errors = f.has_parse_or_lower_errors,
+                .analyzed = true,
+            };
+        }
+        rebuilt = rebuilt.append(move f) catch unreachable;
+    }
+    files.deinit();
+    var ordered = ArrayList(File).init(gcu_in.gpa);
+    while (rebuilt.len > 0) {
+        rebuilt, const opt_f2 = rebuilt.pop();
+        const f = (move opt_f2).?;
+        ordered = ordered.append(move f) catch unreachable;
+    }
+    rebuilt.deinit();
+    return .{
+        .gpa = gcu_in.gpa,
+        .target = gcu_in.target,
+        .optimize_mode = gcu_in.optimize_mode,
+        .output_mode = gcu_in.output_mode,
+        .is_test = gcu_in.is_test,
+        .lib_dir = move gcu_in.lib_dir,
+        .builtin_opts = gcu_in.builtin_opts,
+        .ip = move gcu_in.ip,
+        .files = move ordered,
+        .namespaces = move gcu_in.namespaces,
+        .func_airs = move gcu_in.func_airs,
+        .test_navs = move gcu_in.test_navs,
+        .diagnostics = move gcu_in.diagnostics,
+        .wip_errors = move gcu_in.wip_errors,
+        .root_file_idx = gcu_in.root_file_idx,
+        .builtin_file_idx = gcu_in.builtin_file_idx,
+        .std_file_idx = gcu_in.std_file_idx,
+        .main_nav = gcu_in.main_nav,
+        .memo = move gcu_in.memo,
+        .std_lang = gcu_in.std_lang,
+    };
+}
+
+pub fn internString(
+    gcu_in: unique Gcu,
+    bytes: []u8,
+) region(gcu_in) Allocator.Error!(unique Gcu, InternPool.NullTerminatedString) {
+    var ip = move gcu_in.ip;
+    ip, const s = try ip.getOrPutString(bytes);
+    return .{
+        .{
+            .gpa = gcu_in.gpa,
+            .target = gcu_in.target,
+            .optimize_mode = gcu_in.optimize_mode,
+            .output_mode = gcu_in.output_mode,
+            .is_test = gcu_in.is_test,
+            .lib_dir = move gcu_in.lib_dir,
+            .builtin_opts = gcu_in.builtin_opts,
+            .ip = move ip,
+            .files = move gcu_in.files,
+            .namespaces = move gcu_in.namespaces,
+            .func_airs = move gcu_in.func_airs,
+            .test_navs = move gcu_in.test_navs,
+            .diagnostics = move gcu_in.diagnostics,
+            .wip_errors = move gcu_in.wip_errors,
+            .root_file_idx = gcu_in.root_file_idx,
+            .builtin_file_idx = gcu_in.builtin_file_idx,
+            .std_file_idx = gcu_in.std_file_idx,
+            .main_nav = gcu_in.main_nav,
+            .memo = move gcu_in.memo,
+            .std_lang = gcu_in.std_lang,
+        },
+        s,
+    };
+}
+
+/// Adds a source file, parses it (and runs `ZonGen` if `.zon`), records any
+/// AST/ZON errors into `wip_errors`, and drops the temporary `Ast` before
+/// moving `SourceBuffer` into `files` (avoiding any self-referential borrow!).
+pub fn addSourceFile(
+    gcu_in: unique Gcu,
+    path: []u8,
+    source_bytes: []u8,
+    is_zon: bool,
+) region(gcu_in) Allocator.Error!(unique Gcu, FileIndex) {
+    if (gcu_in.findFileByPath(path)) |existing| {
+        return .{ move gcu_in, existing };
+    }
+    const gpa = gcu_in.gpa;
+    var path_list = ArrayList(u8).init(gpa);
+    path_list = try path_list.appendSlice(path);
+    const sb = try SourceBuffer.fromBytes(gpa, source_bytes);
+
+    var wip = move gcu_in.wip_errors;
+    var gir: ?unique Gir = null;
+    var goir: ?unique Goir = null;
+    var had_err = false;
+    if (!is_zon and mem.endsWith(u8, path, ".zig")) {
+        had_err = true;
+        wip, const msg_str = try wip.addString("'.zig' files are not supported by Gig; use '.gig' instead");
+        wip, const path_str = try wip.addString(path);
+        wip, const line_str = try wip.addString("");
+        wip, const src_loc = try wip.addSourceLocation(.{
+            .src_path = path_str,
+            .span_start = 0,
+            .span_main = 0,
+            .span_end = 1,
+            .line = 0,
+            .column = 0,
+            .source_line = line_str,
+        });
+        wip, _ = try wip.addRootErrorMessage(.{
+            .msg = msg_str,
+            .src_loc = src_loc,
+            .notes_len = 0,
+        });
+    } else {
+        const tree = if (is_zon)
+            try Parse.parseZon(gpa, sb.sliceZ(), .{})
+        else
+            try Parse.parse(gpa, sb.sliceZ(), .{});
+        if (is_zon) {
+            const z = try ZonGen.generate(gpa, &tree, .{});
+            if (z.hasCompileErrors()) {
+                had_err = true;
+                wip = try ZonGen.addGoirErrorMessages(move wip, &z, &tree, path);
+            }
+            goir = move z;
+        } else if (tree.errorsSlice().len > 0) {
+            had_err = true;
+            wip = try putTreeErrorsIntoWip(gpa, &tree, path, move wip);
+        } else {
+            const g = try AstGen.generate(gpa, &tree);
+            if (g.hasCompileErrors()) {
+                had_err = true;
+                wip = try Gir.addGirErrorMessages(move wip, &g, &tree, sb.sliceZ(), path);
+            }
+            gir = move g;
+        }
+    }
+
+    const file_idx: FileIndex = @intCast(gcu_in.files.len);
+    const files = try gcu_in.files.append(.{
+        .path = move path_list,
+        .source = move sb,
+        .gir = move gir,
+        .goir = move goir,
+        .is_zon = is_zon,
+        .has_parse_or_lower_errors = had_err,
+    });
+    return .{
+        .{
+            .gpa = gpa,
+            .target = gcu_in.target,
+            .optimize_mode = gcu_in.optimize_mode,
+            .output_mode = gcu_in.output_mode,
+            .is_test = gcu_in.is_test,
+            .lib_dir = move gcu_in.lib_dir,
+            .builtin_opts = gcu_in.builtin_opts,
+            .ip = move gcu_in.ip,
+            .files = move files,
+            .namespaces = move gcu_in.namespaces,
+            .func_airs = move gcu_in.func_airs,
+            .test_navs = move gcu_in.test_navs,
+            .diagnostics = move gcu_in.diagnostics,
+            .wip_errors = move wip,
+            .root_file_idx = gcu_in.root_file_idx,
+            .builtin_file_idx = gcu_in.builtin_file_idx,
+            .std_file_idx = gcu_in.std_file_idx,
+            .main_nav = gcu_in.main_nav,
+            .memo = move gcu_in.memo,
+            .std_lang = gcu_in.std_lang,
+        },
+        file_idx,
+    };
+}
+
+pub fn putTreeErrorsIntoWip(
+    gpa: Allocator,
+    tree: &Ast,
+    path: []u8,
+    wip_in: unique ErrorBundle.Wip,
+) region(wip_in) Allocator.Error!unique ErrorBundle.Wip {
+    var wip = move wip_in;
+    for (tree.errorsSlice()) |err| {
+        if (err.is_note) continue;
+        const main_off = tree.tokenStart(err.token) + tree.errorOffset(err);
+        const err_loc = support.source.findLineColumn(tree.source, main_off);
+        const aw = try std.Io.Writer.Allocating.init(gpa);
+        const mw = aw.writer();
+        tree.renderError(err, &mw) catch return error.OutOfMemory;
+        const msg_bytes = try aw.toOwnedSlice();
+        defer gpa.free(u8, move msg_bytes);
+
+        wip, const msg_str = try wip.addString(msg_bytes.asSlice());
+        wip, const path_str = try wip.addString(path);
+        wip, const line_str = try wip.addString(err_loc.source_line);
+        wip, const src_loc = try wip.addSourceLocation(.{
+            .src_path = path_str,
+            .span_start = main_off,
+            .span_main = main_off,
+            .span_end = main_off + 1,
+            .line = @intCast(err_loc.line),
+            .column = @intCast(err_loc.column),
+            .source_line = line_str,
+        });
+        wip, _ = try wip.addRootErrorMessage(.{
+            .msg = msg_str,
+            .src_loc = src_loc,
+            .notes_len = 0,
+        });
+    }
+    return wip;
+}
+
+pub fn loadFileFromDisk(
+    gcu_in: unique Gcu,
+    path: []u8,
+) region(gcu_in) (Allocator.Error || std.fs.File.OpenError || std.fs.File.ReadError || error{FileTooBig})!(unique Gcu, FileIndex) {
+    if (gcu_in.findFileByPath(path)) |existing| {
+        return .{ move gcu_in, existing };
+    }
+    const gpa = gcu_in.gpa;
+    const raw_bytes = try std.fs.cwd().readFileAlloc(gpa, path, support.source.max_src_size);
+    defer gpa.free(u8, move raw_bytes);
+    const is_zon = mem.endsWith(u8, path, ".zon");
+    return gcu_in.addSourceFile(path, raw_bytes.asSlice(), is_zon);
+}
+
+pub fn addDiagnostic(
+    gcu_in: unique Gcu,
+    file_idx: FileIndex,
+    byte_offset: u32,
+    span_start: u32,
+    span_end: u32,
+    msg_bytes: []u8,
+) region(gcu_in) Allocator.Error!unique Gcu {
+    var msg_list = ArrayList(u8).init(gcu_in.gpa);
+    msg_list = try msg_list.appendSlice(msg_bytes);
+    const diags = try gcu_in.diagnostics.append(.{
+        .file_idx = file_idx,
+        .byte_offset = byte_offset,
+        .span_start = span_start,
+        .span_end = span_end,
+        .msg = move msg_list,
+        .note_msg = ArrayList(u8).init(gcu_in.gpa),
+    });
+    return .{
+        .gpa = gcu_in.gpa,
+        .target = gcu_in.target,
+        .optimize_mode = gcu_in.optimize_mode,
+        .output_mode = gcu_in.output_mode,
+        .is_test = gcu_in.is_test,
+        .lib_dir = move gcu_in.lib_dir,
+        .builtin_opts = gcu_in.builtin_opts,
+        .ip = move gcu_in.ip,
+        .files = move gcu_in.files,
+        .namespaces = move gcu_in.namespaces,
+        .func_airs = move gcu_in.func_airs,
+        .test_navs = move gcu_in.test_navs,
+        .diagnostics = move diags,
+        .wip_errors = move gcu_in.wip_errors,
+        .root_file_idx = gcu_in.root_file_idx,
+        .builtin_file_idx = gcu_in.builtin_file_idx,
+        .std_file_idx = gcu_in.std_file_idx,
+        .main_nav = gcu_in.main_nav,
+        .memo = move gcu_in.memo,
+        .std_lang = gcu_in.std_lang,
+    };
+}
+
+pub fn addDiagnosticWithNote(
+    gcu_in: unique Gcu,
+    file_idx: FileIndex,
+    byte_offset: u32,
+    span_start: u32,
+    span_end: u32,
+    msg_bytes: []u8,
+    note_byte_offset: u32,
+    note_bytes: []u8,
+) region(gcu_in) Allocator.Error!unique Gcu {
+    var msg_list = ArrayList(u8).init(gcu_in.gpa);
+    msg_list = try msg_list.appendSlice(msg_bytes);
+    var note_list = ArrayList(u8).init(gcu_in.gpa);
+    note_list = try note_list.appendSlice(note_bytes);
+    const diags = try gcu_in.diagnostics.append(.{
+        .file_idx = file_idx,
+        .byte_offset = byte_offset,
+        .span_start = span_start,
+        .span_end = span_end,
+        .msg = move msg_list,
+        .has_note = true,
+        .note_file_idx = file_idx,
+        .note_byte_offset = note_byte_offset,
+        .note_msg = move note_list,
+    });
+    return .{
+        .gpa = gcu_in.gpa,
+        .target = gcu_in.target,
+        .optimize_mode = gcu_in.optimize_mode,
+        .output_mode = gcu_in.output_mode,
+        .is_test = gcu_in.is_test,
+        .lib_dir = move gcu_in.lib_dir,
+        .builtin_opts = gcu_in.builtin_opts,
+        .ip = move gcu_in.ip,
+        .files = move gcu_in.files,
+        .namespaces = move gcu_in.namespaces,
+        .func_airs = move gcu_in.func_airs,
+        .test_navs = move gcu_in.test_navs,
+        .diagnostics = move diags,
+        .wip_errors = move gcu_in.wip_errors,
+        .root_file_idx = gcu_in.root_file_idx,
+        .builtin_file_idx = gcu_in.builtin_file_idx,
+        .std_file_idx = gcu_in.std_file_idx,
+        .main_nav = gcu_in.main_nav,
+        .memo = move gcu_in.memo,
+        .std_lang = gcu_in.std_lang,
+    };
+}
+
+pub fn hasErrors(gcu: &Gcu) bool {
+    if (gcu.diagnostics.len > 0 or gcu.wip_errors.rootCount() > 0) return true;
+    for (gcu.files.items()) |*f| {
+        if (f.has_parse_or_lower_errors) return true;
+        if (f.gir) |*g| {
+            if (g.hasCompileErrors()) return true;
+        }
+    }
+    return false;
+}
+
+pub fn intoErrorBundle(gcu_in: unique Gcu) Allocator.Error!unique ErrorBundle {
+    const gpa = gcu_in.gpa;
+    var wip = move gcu_in.wip_errors;
+    const files = move gcu_in.files;
+    const diagnostics = move gcu_in.diagnostics;
+    const lib_dir = move gcu_in.lib_dir;
+    const ip = move gcu_in.ip;
+    const namespaces = move gcu_in.namespaces;
+    const func_airs = move gcu_in.func_airs;
+    const test_navs = move gcu_in.test_navs;
+    const memo = move gcu_in.memo;
+    _ = gpa;
+    _ = lib_dir;
+    _ = ip;
+    _ = namespaces;
+    _ = func_airs;
+    _ = test_navs;
+    _ = memo;
+
+    for (diagnostics.items()) |*d| {
+        const f = &files.items()[d.file_idx];
+        const loc = support.source.findLineColumn(f.source.slice(), d.byte_offset);
+        wip, const msg_s = try wip.addString(d.msg.items());
+        wip, const path_s = try wip.addString(f.pathSlice());
+        wip, const line_s = try wip.addString(loc.source_line);
+        wip, const src_loc = try wip.addSourceLocation(.{
+            .src_path = path_s,
+            .line = @intCast(loc.line),
+            .column = @intCast(loc.column),
+            .span_start = d.span_start,
+            .span_main = d.byte_offset,
+            .span_end = @max(d.byte_offset + 1, d.span_end),
+            .source_line = line_s,
+        });
+        const notes_len: u32 = @intFromBool(d.has_note);
+        wip, const notes_start = try wip.addRootErrorMessage(.{
+            .msg = msg_s,
+            .src_loc = src_loc,
+            .notes_len = notes_len,
+        });
+        if (d.has_note) {
+            const nf = &files.items()[d.note_file_idx];
+            const nloc = support.source.findLineColumn(nf.source.slice(), d.note_byte_offset);
+            wip, const n_msg = try wip.addString(d.note_msg.items());
+            wip, const n_path = try wip.addString(nf.pathSlice());
+            wip, const n_line = try wip.addString(nloc.source_line);
+            wip, const n_src = try wip.addSourceLocation(.{
+                .src_path = n_path,
+                .line = @intCast(nloc.line),
+                .column = @intCast(nloc.column),
+                .span_start = d.note_byte_offset,
+                .span_main = d.note_byte_offset,
+                .span_end = d.note_byte_offset + 1,
+                .source_line = n_line,
+            });
+            wip, const note_idx = try wip.addErrorMessage(.{
+                .msg = n_msg,
+                .src_loc = n_src,
+                .notes_len = 0,
+            });
+            wip = wip.setNote(notes_start, note_idx);
+        }
+    }
+
+    return wip.toOwnedBundle("");
+}
+
+test "Gcu source file management, namespaces, and diagnostic bundle" {
+    const gpa = std.testing.allocator;
+    const builtin_mod = @import("builtin");
+
+    var gcu = try Gcu.init(gpa, .{ .target = builtin_mod.target });
+    gcu, const fidx = try gcu.addSourceFile("hello.gig", "pub fn main() void {}\n", false);
+    try std.testing.expect(!gcu.hasErrors());
+
+    gcu, const ns_idx = try gcu.createNamespace(fidx, .none, .none);
+    gcu, const main_s = try gcu.internString("main");
+    gcu, const main_nav = try gcu.createNav(.{ .name = main_s, .fqn = main_s });
+    gcu = try gcu.addNamespaceDecl(ns_idx, main_s, main_nav);
+    try std.testing.expectEqual(@as(?InternPool.Nav.Index, main_nav), gcu.getNamespace(ns_idx).findDeclByBytes(&gcu.ip, "main"));
+
+    gcu = try gcu.addDiagnostic(fidx, 4, 4, 6, "sample semantic error");
+    try std.testing.expect(gcu.hasErrors());
+    const eb = try gcu.intoErrorBundle();
+    defer eb.deinit();
+    try std.testing.expectEqual(@as(u32, 1), eb.errorMessageCount());
+    _ = Type;
+    _ = Value;
+    std.testing.refAllDecls(PerThread);
+    std.testing.refAllDecls(@import("Sema/LowerZon.gig"));
+    std.testing.refAllDecls(@import("Sema/type_resolution.gig"));
+    std.testing.refAllDecls(@import("Sema/reinterpret.gig"));
+    std.testing.refAllDecls(@import("Sema/comptime_ptr_access.gig"));
+}

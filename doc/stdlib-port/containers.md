@@ -2,7 +2,7 @@
 
 Batch: `lib/std/heap.gig` + `lib/std/heap/`, `ArrayList`, `HashMap` and the container modules. Guide:
 [../stdlib-porting.md](../stdlib-porting.md). Run one module with
-`gig test --test-filter <name> --zig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig`; each module has a
+`gig test --test-filter <name> --gig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig`; each module has a
 one-line `test/gig/stdlib/<module>.gig` (`// MODE: test-std <name>`). Program-level checks:
 `test/gig/behavior/stdlib_containers.gig` (and the older `stdlib_collections_and_sync.gig`, still green) and
 three `compile_errors/*_use_after_*.gig` files for the `unique` containers.

@@ -161,7 +161,6 @@ static void print_usage(const char *prog) {
         "  -o <path>          Output path for bootstrapped gig binary (default: gig-out/bin/gig)\n"
         "  --build-dir <dir>  Intermediate directory (default: build-bootstrap)\n"
         "  -j <N>             Parallel worker count (default: detected CPU cores, up to 64)\n"
-        "  --target <id>      Accepted for CLI compatibility\n"
         "  --with-gigc        Also self-compile live src/main.gig -> gigc alongside gig\n"
         "  -O0|-O1|-O2|-Os    C compiler optimization level for shards (default: -O1)\n"
         "  -h, --help         Show this help message\n",
@@ -227,9 +226,6 @@ int main(int argc, char **argv) {
             jobs = atoi(argv[i] + 2);
             if (jobs < 1) jobs = 1;
             if (jobs > GIG0_SHARD_COUNT) jobs = GIG0_SHARD_COUNT;
-        } else if (strcmp(argv[i], "--target") == 0) {
-            if (i + 1 >= argc) panic("missing argument after --target");
-            i++;
         } else if (strcmp(argv[i], "--with-gigc") == 0) {
             with_gigc = true;
         } else if (strcmp(argv[i], "-O0") == 0 || strcmp(argv[i], "-O1") == 0 ||
@@ -422,7 +418,7 @@ int main(int argc, char **argv) {
             out_gig,
             "build-exe",
             "-O", "ReleaseFast",
-            "--zig-lib-dir", "lib",
+            "--gig-lib-dir", "lib",
             emit_arg,
             "src/main.gig",
             NULL

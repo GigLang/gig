@@ -69,8 +69,8 @@ cat > "$RELEASE_DIR/RELEASE_NOTES.md" <<EOF
 ## Highlights
 - **Checked Local \`var\` Bindings (Proposal 2):** Function-local and \`comptime\` \`var\` bindings with static loan/exclusivity verification, zero \`&mut\`, and zero global mutable state.
 - **Language Ergonomics (Proposal 1):** Array-producing \`for\` comprehensions (\`F1\`), array spreads (\`F2\`), stateful folds (\`F3\`), aggregate \`join\` (\`F6\`), update-first \`with\` (\`F7\`), \`unsafe(expr)\` (\`F8\`), tuple type sugar (\`F9\`), \`frozen\` receiver auto-borrow (\`F10\`), \`.wipe_on_drop\` (\`F11\`), single-source \`region(...)\` function-pointer coercion (\`F12\`), and container header options (\`F14\`).
-- **Pure-Gig Self-Hosted Compiler (\`gigc\`):** 76 pure-Gig compiler modules (~96K lines, \`0\` global \`var\`s) shipped alongside \`gig\` on Linux \`x86_64\`.
-- **Standard Library:** 69K lines across 167 \`.gig\` modules verified by 700 end-to-end test cases and ~1,160 \`std\` unit test blocks.
+- **Pure-Gig Self-Hosted Compiler (\`gigc\`):** 79 pure-Gig compiler modules (~115K lines, \`0\` global \`var\`s) shipped alongside \`gig\` on Linux \`x86_64\`.
+- **Standard Library & Runtime:** ~69K lines across 171 \`.gig\` modules verified by 700 end-to-end test cases and ~1,160 \`std\` unit test blocks.
 
 ## Release Artifacts
 - **Binary Archives:**

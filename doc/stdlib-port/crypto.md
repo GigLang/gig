@@ -5,7 +5,7 @@ Original: `lib/std/crypto.zig` and `lib/std/crypto/*.zig` (`git show master:lib/
 run them with
 
 ```sh
-gig test --test-filter crypto --zig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig
+gig test --test-filter crypto --gig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig
 ```
 
 (`test/gig/stdlib/crypto.gig` is the one-line `// MODE: test-std crypto` entry of the full suite).

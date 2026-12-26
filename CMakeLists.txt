@@ -13,7 +13,6 @@ project(gig
 )
 
 option(GIG_NO_LIB "Skip copying lib/ files to install prefix" OFF)
-option(ZIG_NO_LIB "Legacy alias for GIG_NO_LIB" OFF)
 option(GIG_FLAT "Install files in flat archive layout (<prefix>/gig, <prefix>/lib)" OFF)
 option(GIG_PIE "Produce a position-independent Stage-0 gig executable" ${CMAKE_POSITION_INDEPENDENT_CODE})
 
@@ -33,7 +32,7 @@ elseif(GIG_DETECTED_ARCH STREQUAL "arm64")
 endif()
 
 set(GIG_HOST_TARGET "${GIG_DETECTED_ARCH}-${GIG_DETECTED_OS}" CACHE STRING
-    "Host bootstrap target identifier matching stage1/gig0-<target>.c.gz")
+    "Host target identifier (<arch>-<os>)")
 
 set(GIG_DEFAULT_BUILD_GIGC OFF)
 option(GIG_BUILD_GIGC "Also self-compile live src/main.gig -> gigc during default build" ${GIG_DEFAULT_BUILD_GIGC})
@@ -51,9 +50,24 @@ message(STATUS "Configuring Gig ${PROJECT_VERSION} 64-shard pure-Gig C11 bootstr
 find_package(Threads REQUIRED)
 
 # 1. Self-contained ISO C99 gzip decompressor (`gig-gunzip`)
-add_executable(gig-gunzip "${PROJECT_SOURCE_DIR}/stage1/gunzip.c")
-if(NOT MSVC)
-  target_compile_options(gig-gunzip PRIVATE -std=c99 -O2)
+if(CMAKE_CROSSCOMPILING)
+  find_program(GIG_HOST_CC NAMES cc gcc clang REQUIRED)
+  set(GIG_GUNZIP_CMD "${PROJECT_BINARY_DIR}/gig-gunzip-host")
+  execute_process(
+    COMMAND "${GIG_HOST_CC}" -std=c99 -O2 -o "${GIG_GUNZIP_CMD}" "${PROJECT_SOURCE_DIR}/stage1/gunzip.c"
+    RESULT_VARIABLE _gunzip_rc
+  )
+  if(NOT _gunzip_rc EQUAL 0)
+    message(FATAL_ERROR "Failed to build host gig-gunzip with ${GIG_HOST_CC}")
+  endif()
+  set(GIG_GUNZIP_DEP "${GIG_GUNZIP_CMD}")
+else()
+  add_executable(gig-gunzip "${PROJECT_SOURCE_DIR}/stage1/gunzip.c")
+  if(NOT MSVC)
+    target_compile_options(gig-gunzip PRIVATE -std=c99 -O2)
+  endif()
+  set(GIG_GUNZIP_CMD gig-gunzip)
+  set(GIG_GUNZIP_DEP gig-gunzip)
 endif()
 
 # 2. Decompress shared header (`gig0_common.h`) and 64 C11 translation unit shards (`gig0_s00.c .. gig0_s63.c`)
@@ -63,8 +77,8 @@ file(MAKE_DIRECTORY "${GIG0_GEN_DIR}")
 set(GIG0_HDR_OUT "${GIG0_GEN_DIR}/gig0_common.h")
 add_custom_command(
   OUTPUT "${GIG0_HDR_OUT}"
-  COMMAND gig-gunzip "${GIG0_HDR_GZ}" "${GIG0_HDR_OUT}"
-  DEPENDS gig-gunzip "${GIG0_HDR_GZ}"
+  COMMAND ${GIG_GUNZIP_CMD} "${GIG0_HDR_GZ}" "${GIG0_HDR_OUT}"
+  DEPENDS ${GIG_GUNZIP_DEP} "${GIG0_HDR_GZ}"
   COMMENT "Decompressing gig0_common.h"
   VERBATIM
 )
@@ -80,8 +94,8 @@ foreach(_idx RANGE 0 63)
   set(_sh_c  "${GIG0_GEN_DIR}/gig0_s${_tag}.c")
   add_custom_command(
     OUTPUT "${_sh_c}"
-    COMMAND gig-gunzip "${_sh_gz}" "${_sh_c}"
-    DEPENDS gig-gunzip "${_sh_gz}" "${GIG0_HDR_OUT}"
+    COMMAND ${GIG_GUNZIP_CMD} "${_sh_gz}" "${_sh_c}"
+    DEPENDS ${GIG_GUNZIP_DEP} "${_sh_gz}" "${GIG0_HDR_OUT}"
     COMMENT "Decompressing gig0_s${_tag}.c"
     VERBATIM
   )
@@ -141,7 +155,7 @@ add_custom_command(
   COMMAND "$<TARGET_FILE:gig>"
     build-exe
     -O ReleaseFast
-    --zig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
+    --gig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
     "-femit-bin=${GIGC_OUTPUT}"
     "${PROJECT_SOURCE_DIR}/src/main.gig"
   DEPENDS gig ${GIG_COMPILER_SOURCES}
@@ -172,7 +186,7 @@ if(GIG_BUILD_GIGC)
   install(PROGRAMS "${GIGC_OUTPUT}" DESTINATION "${GIG_INSTALL_BINDIR}")
 endif()
 
-if(NOT GIG_NO_LIB AND NOT ZIG_NO_LIB)
+if(NOT GIG_NO_LIB)
   install(DIRECTORY "${PROJECT_SOURCE_DIR}/lib/"
     DESTINATION "${GIG_INSTALL_LIBDIR}"
     PATTERN "*.expect" EXCLUDE
@@ -210,35 +224,35 @@ if(BUILD_TESTING)
   add_test(
     NAME gig-compile-and-test
     COMMAND "$<TARGET_FILE:gig>" test -Werror
-      --zig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
+      --gig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
       "${PROJECT_SOURCE_DIR}/src/support/big_int.gig"
   )
 
   add_test(
     NAME gig-test-check
     COMMAND "$<TARGET_FILE:gig>" test -Werror
-      --zig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
+      --gig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
       "${PROJECT_SOURCE_DIR}/src/Gig/Check.gig"
   )
 
   add_test(
     NAME gig-test-lower
     COMMAND "$<TARGET_FILE:gig>" test -Werror
-      --zig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
+      --gig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
       "${PROJECT_SOURCE_DIR}/src/Gig/Lower.gig"
   )
 
   add_test(
     NAME gig-test-link-c
     COMMAND "$<TARGET_FILE:gig>" test -Werror
-      --zig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
+      --gig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
       "${PROJECT_SOURCE_DIR}/src/link/C.gig"
   )
 
   add_test(
     NAME gig-test-compilation
     COMMAND "$<TARGET_FILE:gig>" test -Werror
-      --zig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
+      --gig-lib-dir "${PROJECT_SOURCE_DIR}/lib"
       "${PROJECT_SOURCE_DIR}/src/Compilation.gig"
   )
 endif()

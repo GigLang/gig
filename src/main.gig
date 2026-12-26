@@ -1,6 +1,6 @@
 //! Pure-Gig Compiler CLI Entrypoint (`src/main.gig`).
 //!
-//! Pure-Gig port of `src/main.zig` (`0` `unsafe` blocks, `0` global `var`s).
+//! Pure-Gig implementation (`0` `unsafe` blocks, `0` global `var`s).
 //! Supports `version`, `targets`, `env`, `fmt`, `ast-check`, `build-exe`,
 //! `build-obj`, `build-lib`, `run`, and `test`.
 
@@ -22,7 +22,7 @@ const AstGen = @import("frontend/AstGen.gig");
 const ZonGen = @import("frontend/ZonGen.gig");
 const print_gir = @import("print_gir.gig");
 const fmt_cmd = @import("fmt.gig");
-const Zcu = @import("Zcu.gig");
+const Gcu = @import("Gcu.gig");
 const Compilation = @import("Compilation.gig");
 
 pub const compiler_version: [:0]u8 = build_options.version;
@@ -48,7 +48,7 @@ const usage_text =
     \\  -fno-emit-bin                     Semantic & Gig safety check only
     \\  -ofmt=c                           Emit portable ISO C11 source file
     \\  -O <Debug|ReleaseSafe|ReleaseFast|ReleaseSmall>
-    \\  --zig-lib-dir <dir>               Override Gig standard library directory
+    \\  --gig-lib-dir <dir>               Override Gig standard library directory
     \\  --name <name>                     Override output artifact stem
     \\  -h, --help                        Print this help and exit
     \\
@@ -188,16 +188,16 @@ fn runAstCheck(
             const tree = try Parse.parseZon(gpa, sb.sliceZ(), .{});
             if (tree.errorsSlice().len > 0) {
                 var wip = try ErrorBundle.Wip.init(gpa);
-                wip = try Zcu.putTreeErrorsIntoWip(gpa, &tree, path, move wip);
+                wip = try Gcu.putTreeErrorsIntoWip(gpa, &tree, path, move wip);
                 const eb = try wip.toOwnedBundle("");
                 defer eb.deinit();
                 try eb.renderToWriter(.{}, stderr);
                 return 1;
             }
-            const zoir = try ZonGen.generate(gpa, &tree, .{});
-            if (zoir.hasCompileErrors()) {
+            const goir = try ZonGen.generate(gpa, &tree, .{});
+            if (goir.hasCompileErrors()) {
                 var wip = try ErrorBundle.Wip.init(gpa);
-                wip = try ZonGen.addZoirErrorMessages(move wip, &zoir, &tree, path);
+                wip = try ZonGen.addGoirErrorMessages(move wip, &goir, &tree, path);
                 const eb = try wip.toOwnedBundle("");
                 defer eb.deinit();
                 try eb.renderToWriter(.{}, stderr);
@@ -212,7 +212,7 @@ fn runAstCheck(
         const tree = try Parse.parse(gpa, sb.sliceZ(), .{});
         if (tree.errorsSlice().len > 0) {
             var wip = try ErrorBundle.Wip.init(gpa);
-            wip = try Zcu.putTreeErrorsIntoWip(gpa, &tree, path, move wip);
+            wip = try Gcu.putTreeErrorsIntoWip(gpa, &tree, path, move wip);
             const eb = try wip.toOwnedBundle("");
             defer eb.deinit();
             try eb.renderToWriter(.{}, stderr);
@@ -279,7 +279,7 @@ fn runBuildCmd(
             optimize = parseOptimizeMode(args[i]);
         } else if (mem.startsWith(u8, arg, "-O")) {
             optimize = parseOptimizeMode(arg[2..]);
-        } else if (mem.eql(u8, arg, "--zig-lib-dir") and i + 1 < args.len) {
+        } else if (mem.eql(u8, arg, "--gig-lib-dir") and i + 1 < args.len) {
             i += 1;
             lib_dir = args[i];
         } else if (mem.eql(u8, arg, "--name") and i + 1 < args.len) {
@@ -292,8 +292,8 @@ fn runBuildCmd(
             test_filter = arg["--test-filter=".len..];
         } else if ((mem.eql(u8, arg, "--cache-dir") or mem.eql(u8, arg, "--global-cache-dir") or mem.eql(u8, arg, "--stack")) and i + 1 < args.len) {
             i += 1;
-        } else if (mem.eql(u8, arg, "-Werror") or mem.eql(u8, arg, "-lc") or mem.eql(u8, arg, "-fno-llvm") or mem.startsWith(u8, arg, "-freference-trace")) {
-            // Accepted for CLI compatibility with gig0
+        } else if (mem.eql(u8, arg, "-Werror") or mem.eql(u8, arg, "-lc")) {
+            // Accepted build/warning flags
         } else if (arg.len > 0 and arg[0] != '-') {
             root_path = arg;
         }
@@ -404,13 +404,10 @@ fn deriveStem(path: []u8) []u8 {
     return base;
 }
 
-/// Resolves the Gig standard library root directory (`GIG_LIB_DIR`, `ZIG_LIB_DIR`,
+/// Resolves the Gig standard library root directory (`GIG_LIB_DIR`,
 /// CWD `./lib`, or `<prefix>/lib/gig` / `<prefix>/lib` relative to `/proc/self/exe`).
 fn resolveDefaultLibDir(gpa: Allocator) Allocator.Error!unique OwnedSlice(u8) {
     if (std.posix.getenv("GIG_LIB_DIR")) |v| {
-        if (v.len > 0) return gpa.dupe(u8, v);
-    }
-    if (std.posix.getenv("ZIG_LIB_DIR")) |v| {
         if (v.len > 0) return gpa.dupe(u8, v);
     }
     if (std.posix.access("lib/std/std.gig", std.posix.R_OK)) |_| {

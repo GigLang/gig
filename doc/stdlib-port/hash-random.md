@@ -1,7 +1,7 @@
 # Port notes: hashing and random numbers
 
 Batch: `std.hash` (and the hash functions of `std.crypto`), `std.Random`, `std.crypto.timing_safe`.
-Run the tests with `gig test --test-filter hash|Random|timing_safe --zig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig`
+Run the tests with `gig test --test-filter hash|Random|timing_safe --gig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig`
 (the three have a one-line harness file each in `test/gig/stdlib/`: `hash.gig`, `random.gig`, `timing_safe.gig`).
 Everything below passes (about 40 s for the whole `hash` filter, most of it compiling the CRC catalogue).
 

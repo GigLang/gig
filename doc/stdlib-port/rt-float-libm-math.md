@@ -116,7 +116,7 @@ Probable bug in Zig's source (read, not run): `log2_f64` and `log10_f64` in `lib
 
 ## Reproducing the checks
 
-* Library tests: `gig test --test-filter math --zig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig`
+* Library tests: `gig test --test-filter math --gig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig`
   (about 4 s for the whole of `std`).
 * Every libm export was also compared with Python's `math` module (`sin cos tan asin acos atan atan2 sinh cosh
   tanh asinh acosh atanh exp exp2 expm1 log log2 log10 log1p pow fmod cbrt hypot fabs floor ceil trunc round

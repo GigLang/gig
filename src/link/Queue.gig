@@ -1,9 +1,9 @@
 //! Pure-Gig index-based two-phase linker task queue (`src/link/Queue.gig`).
 //!
-//! Port of `src/link/Queue.zig` adapted to pure Gig without unstructured
+//! Pure-Gig implementation adapted to pure Gig without unstructured
 //! detached `Future`s or raw `*Compilation` pointers. Preserves the exact
 //! two-stage linker pipeline (`PrelinkTask` queue -> prelink barrier ->
-//! `ZcuTask` queue), idle-task scheduling transitions, early ZCU close
+//! `GcuTask` queue), idle-task scheduling transitions, early GCU close
 //! fallback, and cooperative cancellation using dense u32 index handles.
 
 const std = @import("std");
@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Queue = @This();
 
-/// Default capacity hint matching `src/link/Queue.zig`.
+/// Default capacity hint.
 pub const buffer_size: usize = 512;
 
 /// Maximum batch size drained per worker step matching `runLinkTasks`.
@@ -49,7 +49,7 @@ pub const LineNumberUpdate = struct {
     line: u32,
 };
 
-pub const ZcuTask = union(enum) {
+pub const GcuTask = union(enum) {
     files_ready,
     link_nav: NavIndex,
     link_func: CodegenTaskIndex,
@@ -205,13 +205,13 @@ pub const StepAction = enum {
     pop_prelink,
     idle_prelink,
     run_prelink_barrier,
-    pop_zcu,
-    idle_zcu,
+    pop_gcu,
+    idle_gcu,
     finished,
 };
 
 prelink_queue: unique IndexedQueue(PrelinkTask),
-zcu_queue: unique IndexedQueue(ZcuTask),
+gcu_queue: unique IndexedQueue(GcuTask),
 prelink_barrier_done: bool,
 have_idle_tasks: bool,
 canceled: bool,
@@ -219,7 +219,7 @@ canceled: bool,
 pub fn init(gpa: Allocator) unique Queue {
     return .{
         .prelink_queue = IndexedQueue(PrelinkTask).init(gpa),
-        .zcu_queue = IndexedQueue(ZcuTask).init(gpa),
+        .gcu_queue = IndexedQueue(GcuTask).init(gpa),
         .prelink_barrier_done = false,
         .have_idle_tasks = true,
         .canceled = false,
@@ -229,7 +229,7 @@ pub fn init(gpa: Allocator) unique Queue {
 pub fn initCapacity(gpa: Allocator) Allocator.Error!unique Queue {
     return .{
         .prelink_queue = try IndexedQueue(PrelinkTask).initCapacity(gpa, buffer_size),
-        .zcu_queue = try IndexedQueue(ZcuTask).initCapacity(gpa, buffer_size),
+        .gcu_queue = try IndexedQueue(GcuTask).initCapacity(gpa, buffer_size),
         .prelink_barrier_done = false,
         .have_idle_tasks = true,
         .canceled = false,
@@ -240,16 +240,16 @@ pub fn pendingPrelinkCount(q: &Queue) usize {
     return q.prelink_queue.pendingLen();
 }
 
-pub fn pendingZcuCount(q: &Queue) usize {
-    return q.zcu_queue.pendingLen();
+pub fn pendingGcuCount(q: &Queue) usize {
+    return q.gcu_queue.pendingLen();
 }
 
 pub fn isPrelinkClosed(q: &Queue) bool {
     return q.prelink_queue.isClosed();
 }
 
-pub fn isZcuClosed(q: &Queue) bool {
-    return q.zcu_queue.isClosed();
+pub fn isGcuClosed(q: &Queue) bool {
+    return q.gcu_queue.isClosed();
 }
 
 pub fn isPrelinkComplete(q: &Queue) bool {
@@ -261,7 +261,7 @@ pub fn isCanceled(q: &Queue) bool {
 }
 
 pub fn isFinished(q: &Queue) bool {
-    return q.canceled or (q.prelink_barrier_done and q.zcu_queue.isDrained());
+    return q.canceled or (q.prelink_barrier_done and q.gcu_queue.isDrained());
 }
 
 pub fn nextAction(q: &Queue) StepAction {
@@ -276,25 +276,25 @@ pub fn nextAction(q: &Queue) StepAction {
         return .run_prelink_barrier;
     }
 
-    if (!q.zcu_queue.isDrained()) {
-        if (q.zcu_queue.pendingLen() > 0) return .pop_zcu;
-        return .idle_zcu;
+    if (!q.gcu_queue.isDrained()) {
+        if (q.gcu_queue.pendingLen() > 0) return .pop_gcu;
+        return .idle_gcu;
     }
 
     return .finished;
 }
 
-/// Enqueues all prelink tasks in `tasks`. Asserts `tasks.len > 0` (matching `Queue.zig`).
+/// Enqueues all prelink tasks in `tasks`. Asserts `tasks.len > 0`.
 pub fn enqueuePrelink(q: unique Queue, tasks: []PrelinkTask) region(q) EnqueueError!unique Queue {
     assert(tasks.len > 0);
     if (q.canceled) return error.Canceled;
     var pre = move q.prelink_queue;
-    const zcu = move q.zcu_queue;
+    const gcu = move q.gcu_queue;
     const barrier_done = q.prelink_barrier_done;
     pre = try pre.enqueueSlice(tasks);
     return .{
         .prelink_queue = move pre,
-        .zcu_queue = move zcu,
+        .gcu_queue = move gcu,
         .prelink_barrier_done = barrier_done,
         .have_idle_tasks = true,
         .canceled = false,
@@ -309,14 +309,14 @@ pub fn enqueuePrelinkOne(q: unique Queue, task: PrelinkTask) EnqueueError!unique
 pub fn dequeuePrelink(q: unique Queue) (unique Queue, ?PrelinkTask) {
     if (q.canceled) return .{ move q, null };
     var pre = move q.prelink_queue;
-    const zcu = move q.zcu_queue;
+    const gcu = move q.gcu_queue;
     const barrier_done = q.prelink_barrier_done;
     const idle = q.have_idle_tasks;
     pre, const item = pre.dequeue();
     return .{
         .{
             .prelink_queue = move pre,
-            .zcu_queue = move zcu,
+            .gcu_queue = move gcu,
             .prelink_barrier_done = barrier_done,
             .have_idle_tasks = if (item != null) true else idle,
             .canceled = false,
@@ -327,14 +327,14 @@ pub fn dequeuePrelink(q: unique Queue) (unique Queue, ?PrelinkTask) {
 
 pub fn finishPrelinkQueue(q: unique Queue) unique Queue {
     var pre = move q.prelink_queue;
-    const zcu = move q.zcu_queue;
+    const gcu = move q.gcu_queue;
     const barrier_done = q.prelink_barrier_done;
     const idle = q.have_idle_tasks;
     const canceled = q.canceled;
     pre = pre.close();
     return .{
         .prelink_queue = move pre,
-        .zcu_queue = move zcu,
+        .gcu_queue = move gcu,
         .prelink_barrier_done = barrier_done,
         .have_idle_tasks = idle,
         .canceled = canceled,
@@ -345,46 +345,46 @@ pub fn finishPrelinkQueue(q: unique Queue) unique Queue {
 pub fn completePrelinkBarrier(q: unique Queue) unique Queue {
     assert(q.prelink_queue.isDrained());
     const pre = move q.prelink_queue;
-    const zcu = move q.zcu_queue;
+    const gcu = move q.gcu_queue;
     const idle = q.have_idle_tasks;
     const canceled = q.canceled;
     return .{
         .prelink_queue = move pre,
-        .zcu_queue = move zcu,
+        .gcu_queue = move gcu,
         .prelink_barrier_done = true,
         .have_idle_tasks = idle,
         .canceled = canceled,
     };
 }
 
-pub fn enqueueZcu(q: unique Queue, task: ZcuTask) EnqueueError!unique Queue {
+pub fn enqueueGcu(q: unique Queue, task: GcuTask) EnqueueError!unique Queue {
     if (q.canceled) return error.Canceled;
     const pre = move q.prelink_queue;
-    var zcu = move q.zcu_queue;
+    var gcu = move q.gcu_queue;
     const barrier_done = q.prelink_barrier_done;
-    zcu = try zcu.enqueue(task);
+    gcu = try gcu.enqueue(task);
     return .{
         .prelink_queue = move pre,
-        .zcu_queue = move zcu,
+        .gcu_queue = move gcu,
         .prelink_barrier_done = barrier_done,
         .have_idle_tasks = true,
         .canceled = false,
     };
 }
 
-/// Dequeues the next `ZcuTask` only after all prelink tasks and the prelink barrier have completed.
-pub fn dequeueZcu(q: unique Queue) (unique Queue, ?ZcuTask) {
+/// Dequeues the next `GcuTask` only after all prelink tasks and the prelink barrier have completed.
+pub fn dequeueGcu(q: unique Queue) (unique Queue, ?GcuTask) {
     if (q.canceled or !q.prelink_barrier_done) {
         return .{ move q, null };
     }
     const pre = move q.prelink_queue;
-    var zcu = move q.zcu_queue;
+    var gcu = move q.gcu_queue;
     const idle = q.have_idle_tasks;
-    zcu, const item = zcu.dequeue();
+    gcu, const item = gcu.dequeue();
     return .{
         .{
             .prelink_queue = move pre,
-            .zcu_queue = move zcu,
+            .gcu_queue = move gcu,
             .prelink_barrier_done = true,
             .have_idle_tasks = if (item != null) true else idle,
             .canceled = false,
@@ -393,16 +393,16 @@ pub fn dequeueZcu(q: unique Queue) (unique Queue, ?ZcuTask) {
     };
 }
 
-pub fn finishZcuQueue(q: unique Queue) unique Queue {
+pub fn finishGcuQueue(q: unique Queue) unique Queue {
     const pre = move q.prelink_queue;
-    var zcu = move q.zcu_queue;
+    var gcu = move q.gcu_queue;
     const barrier_done = q.prelink_barrier_done;
     const idle = q.have_idle_tasks;
     const canceled = q.canceled;
-    zcu = zcu.close();
+    gcu = gcu.close();
     return .{
         .prelink_queue = move pre,
-        .zcu_queue = move zcu,
+        .gcu_queue = move gcu,
         .prelink_barrier_done = barrier_done,
         .have_idle_tasks = idle,
         .canceled = canceled,
@@ -411,12 +411,12 @@ pub fn finishZcuQueue(q: unique Queue) unique Queue {
 
 pub fn setIdleTasksRemaining(q: unique Queue, more_idle: bool) unique Queue {
     const pre = move q.prelink_queue;
-    const zcu = move q.zcu_queue;
+    const gcu = move q.gcu_queue;
     const barrier_done = q.prelink_barrier_done;
     const canceled = q.canceled;
     return .{
         .prelink_queue = move pre,
-        .zcu_queue = move zcu,
+        .gcu_queue = move gcu,
         .prelink_barrier_done = barrier_done,
         .have_idle_tasks = more_idle,
         .canceled = canceled,
@@ -425,20 +425,20 @@ pub fn setIdleTasksRemaining(q: unique Queue, more_idle: bool) unique Queue {
 
 pub fn cancel(q: unique Queue) unique Queue {
     var pre = move q.prelink_queue;
-    var zcu = move q.zcu_queue;
+    var gcu = move q.gcu_queue;
     const barrier_done = q.prelink_barrier_done;
     pre = pre.close();
-    zcu = zcu.close();
+    gcu = gcu.close();
     return .{
         .prelink_queue = move pre,
-        .zcu_queue = move zcu,
+        .gcu_queue = move gcu,
         .prelink_barrier_done = barrier_done,
         .have_idle_tasks = false,
         .canceled = true,
     };
 }
 
-test "Queue enforces prelink-before-ZCU ordering, barrier, and full lifecycle" {
+test "Queue enforces prelink-before-GCU ordering, barrier, and full lifecycle" {
     const gpa = std.testing.allocator;
     var q = try Queue.initCapacity(gpa);
 
@@ -450,15 +450,15 @@ test "Queue enforces prelink-before-ZCU ordering, barrier, and full lifecycle" {
         .{ .load_archive = .{ .path = 11, .must_link = true } },
     };
     q = try q.enqueuePrelink(&pre_tasks);
-    q = try q.enqueueZcu(.files_ready);
-    q = try q.enqueueZcu(.{ .link_func = 42 });
+    q = try q.enqueueGcu(.files_ready);
+    q = try q.enqueueGcu(.{ .link_func = 42 });
 
     try std.testing.expectEqual(@as(usize, 3), q.pendingPrelinkCount());
-    try std.testing.expectEqual(@as(usize, 2), q.pendingZcuCount());
+    try std.testing.expectEqual(@as(usize, 2), q.pendingGcuCount());
 
-    // ZCU tasks cannot be dequeued before prelink completes.
-    q, const blocked_zcu = q.dequeueZcu();
-    try std.testing.expect(blocked_zcu == null);
+    // GCU tasks cannot be dequeued before prelink completes.
+    q, const blocked_gcu = q.dequeueGcu();
+    try std.testing.expect(blocked_gcu == null);
 
     // Drain prelink tasks and close prelink queue.
     q, const p0 = q.dequeuePrelink();
@@ -472,34 +472,34 @@ test "Queue enforces prelink-before-ZCU ordering, barrier, and full lifecycle" {
     try std.testing.expectEqual(PrelinkTask{ .load_archive = .{ .path = 11, .must_link = true } }, p2.?);
     try std.testing.expectEqual(StepAction.run_prelink_barrier, q.nextAction());
 
-    // Complete prelink barrier, then drain ZCU tasks.
+    // Complete prelink barrier, then drain GCU tasks.
     q = q.completePrelinkBarrier();
     try std.testing.expect(q.isPrelinkComplete());
-    try std.testing.expectEqual(StepAction.pop_zcu, q.nextAction());
+    try std.testing.expectEqual(StepAction.pop_gcu, q.nextAction());
 
-    q, const z0 = q.dequeueZcu();
-    try std.testing.expectEqual(ZcuTask.files_ready, z0.?);
-    q = q.finishZcuQueue();
-    q, const z1 = q.dequeueZcu();
-    try std.testing.expectEqual(ZcuTask{ .link_func = 42 }, z1.?);
+    q, const z0 = q.dequeueGcu();
+    try std.testing.expectEqual(GcuTask.files_ready, z0.?);
+    q = q.finishGcuQueue();
+    q, const z1 = q.dequeueGcu();
+    try std.testing.expectEqual(GcuTask{ .link_func = 42 }, z1.?);
 
     try std.testing.expect(q.isFinished());
     try std.testing.expectEqual(StepAction.finished, q.nextAction());
 }
 
-test "Queue early finishZcuQueue, cancellation, and IndexedQueue compaction" {
+test "Queue early finishGcuQueue, cancellation, and IndexedQueue compaction" {
     const gpa = std.testing.allocator;
 
-    // Early ZCU queue close (for backends without separate_thread) allows prelink to finish first.
+    // Early GCU queue close (for backends without separate_thread) allows prelink to finish first.
     var q = Queue.init(gpa);
-    q = q.finishZcuQueue();
+    q = q.finishGcuQueue();
     q = try q.enqueuePrelinkOne(.load_host_libc);
     q = q.finishPrelinkQueue();
     q, const p = q.dequeuePrelink();
     try std.testing.expectEqual(PrelinkTask.load_host_libc, p.?);
     q = q.completePrelinkBarrier();
     try std.testing.expect(q.isFinished());
-    if (q.enqueueZcu(.files_ready)) |unexpected_q| {
+    if (q.enqueueGcu(.files_ready)) |unexpected_q| {
         _ = move unexpected_q;
         return error.TestExpectedError;
     } else |err| {

@@ -1,7 +1,7 @@
 //! Top-Level Pure-Gig Compilation Pipeline (`src/Compilation.gig`).
 //!
-//! Pure-Gig counterpart of `src/Compilation.zig` (`0` `unsafe` blocks):
-//! orchestrates `Source -> Parse -> AstGen -> Gir -> Zcu/Sema -> Air ->
+//! Pure-Gig implementation (`0` `unsafe` blocks):
+//! orchestrates `Source -> Parse -> AstGen -> Gir -> Gcu/Sema -> Air ->
 //! Gig/Check -> Gig/Lower -> Air/Verify -> codegen/c -> link/C` to produce
 //! C11 translation units (`-ofmt=c`), native Linux `x86_64` executables,
 //! object files, shared libraries, and `test` runner binaries.
@@ -20,7 +20,7 @@ const InternPool = @import("InternPool.gig");
 const Type = @import("Type.gig");
 const Air = @import("Air.gig");
 const AirVerify = @import("Air/Verify.gig");
-const Zcu = @import("Zcu.gig");
+const Gcu = @import("Gcu.gig");
 const Sema = @import("Sema.gig");
 const GigCheck = @import("Gig/Check.gig");
 const GigLower = @import("Gig/Lower.gig");
@@ -81,7 +81,7 @@ pub const Error = Allocator.Error ||
     };
 
 const PendingCheckDiag = struct {
-    file_idx: Zcu.FileIndex,
+    file_idx: Gcu.FileIndex,
     msg: unique OwnedSlice(u8),
     note_msg: ?unique OwnedSlice(u8),
 };
@@ -89,7 +89,7 @@ const PendingCheckDiag = struct {
 /// Runs the complete Gig frontend, Sema, `Gig/Check`, `Gig/Lower`, and C11/native backend.
 pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
     const tgt = opts.target orelse builtin.target;
-    var zcu = try Zcu.init(gpa, .{
+    var gcu = try Gcu.init(gpa, .{
         .target = tgt,
         .optimize_mode = opts.optimize_mode,
         .output_mode = if (opts.is_test) .Exe else opts.output_mode,
@@ -97,23 +97,23 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
         .lib_dir = opts.lib_dir,
     });
 
-    const root_fidx: Zcu.FileIndex = if (opts.root_src_bytes) |bytes| blk: {
-        zcu, const fi = try zcu.addSourceFile(opts.root_src_path, bytes, false);
+    const root_fidx: Gcu.FileIndex = if (opts.root_src_bytes) |bytes| blk: {
+        gcu, const fi = try gcu.addSourceFile(opts.root_src_path, bytes, false);
         break :blk fi;
     } else blk: {
-        zcu, const fi = try zcu.loadFileFromDisk(opts.root_src_path);
+        gcu, const fi = try gcu.loadFileFromDisk(opts.root_src_path);
         break :blk fi;
     };
-    zcu = zcu.setRootFileIdx(root_fidx);
+    gcu = gcu.setRootFileIdx(root_fidx);
 
-    if (zcu.hasErrors()) {
-        const eb = try zcu.intoErrorBundle();
+    if (gcu.hasErrors()) {
+        const eb = try gcu.intoErrorBundle();
         return .{ .compile_errors = move eb };
     }
 
-    zcu, _ = try Sema.registerFileDecls(move zcu, root_fidx);
-    if (zcu.hasErrors()) {
-        const eb = try zcu.intoErrorBundle();
+    gcu, _ = try Sema.registerFileDecls(move gcu, root_fidx);
+    if (gcu.hasErrors()) {
+        const eb = try gcu.intoErrorBundle();
         return .{ .compile_errors = move eb };
     }
 
@@ -121,35 +121,35 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
     var missing_exe_main = false;
     if (opts.is_test) {
         var ti: usize = 0;
-        while (ti < zcu.test_navs.len) : (ti += 1) {
-            const tnav = zcu.test_navs.items()[ti];
+        while (ti < gcu.test_navs.len) : (ti += 1) {
+            const tnav = gcu.test_navs.items()[ti];
             if (opts.test_filter) |tf| {
-                const nav = zcu.ip.getNav(tnav);
-                const fqn = zcu.ip.getString(nav.fqn);
-                const fpath = if (nav.namespace != .none) zcu.getFile(zcu.getNamespace(nav.namespace).file_idx).pathSlice() else "";
+                const nav = gcu.ip.getNav(tnav);
+                const fqn = gcu.ip.getString(nav.fqn);
+                const fpath = if (nav.namespace != .none) gcu.getFile(gcu.getNamespace(nav.namespace).file_idx).pathSlice() else "";
                 if (mem.indexOf(u8, fqn, tf) == null and mem.indexOf(u8, fpath, tf) == null) continue;
             }
-            zcu, const to = try Sema.ensureNavResolved(move zcu, tnav);
-            if (to == .ok) zcu = try Sema.ensureFuncValAirLowered(move zcu, to.ok);
+            gcu, const to = try Sema.ensureNavResolved(move gcu, tnav);
+            if (to == .ok) gcu = try Sema.ensureFuncValAirLowered(move gcu, to.ok);
         }
     } else if (opts.output_mode == .Exe) {
-        if (zcu.main_nav.unwrap()) |mnav| {
-            zcu, const mo = try Sema.ensureNavResolved(move zcu, mnav);
+        if (gcu.main_nav.unwrap()) |mnav| {
+            gcu, const mo = try Sema.ensureNavResolved(move gcu, mnav);
             var wrapped_by_start = false;
             if (mo == .ok and opts.lib_dir != null) {
-                const m_fty = zcu.ip.unwrapGigQual(zcu.ip.getNav(mnav).ty);
-                if (zcu.ip.indexToKey(m_fty) == .func_type and zcu.ip.indexToKey(m_fty).func_type.param_types.len > 0) {
+                const m_fty = gcu.ip.unwrapGigQual(gcu.ip.getNav(mnav).ty);
+                if (gcu.ip.indexToKey(m_fty) == .func_type and gcu.ip.indexToKey(m_fty).func_type.param_types.len > 0) {
                     const start_path = try std.fmt.allocPrint(gpa, "{s}/std/start.gig", .{opts.lib_dir.?});
                     defer gpa.free(u8, move start_path);
-                    zcu, const start_fi = try zcu.loadFileFromDisk(start_path.asSlice());
-                    zcu, _ = try Sema.registerFileDecls(move zcu, start_fi);
-                    const start_ns = zcu.getFile(start_fi).root_ns;
+                    gcu, const start_fi = try gcu.loadFileFromDisk(start_path.asSlice());
+                    gcu, _ = try Sema.registerFileDecls(move gcu, start_fi);
+                    const start_ns = gcu.getFile(start_fi).root_ns;
                     if (start_ns != .none) {
                         if (start_ns != .none) {
-                            if (zcu.getNamespace(start_ns).findDeclByBytes(&zcu.ip, "callMain")) |cm_nav| {
-                                zcu = Sema.setMainNav(move zcu, cm_nav.toOptional());
-                                zcu, const cmo = try Sema.ensureNavResolved(move zcu, cm_nav);
-                                if (cmo == .ok) zcu = try Sema.ensureFuncValAirLowered(move zcu, cmo.ok);
+                            if (gcu.getNamespace(start_ns).findDeclByBytes(&gcu.ip, "callMain")) |cm_nav| {
+                                gcu = Sema.setMainNav(move gcu, cm_nav.toOptional());
+                                gcu, const cmo = try Sema.ensureNavResolved(move gcu, cm_nav);
+                                if (cmo == .ok) gcu = try Sema.ensureFuncValAirLowered(move gcu, cmo.ok);
                                 wrapped_by_start = true;
                             }
                         }
@@ -157,29 +157,29 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
                 }
             }
             if (!wrapped_by_start and mo == .ok) {
-                zcu = try Sema.ensureFuncValAirLowered(move zcu, mo.ok);
+                gcu = try Sema.ensureFuncValAirLowered(move gcu, mo.ok);
             }
-            zcu = try resolveExportedNavsInRoot(gpa, move zcu, root_fidx, false);
+            gcu = try resolveExportedNavsInRoot(gpa, move gcu, root_fidx, false);
         } else {
             missing_exe_main = true;
-            zcu = try resolveExportedNavsInRoot(gpa, move zcu, root_fidx, opts.no_emit_bin);
+            gcu = try resolveExportedNavsInRoot(gpa, move gcu, root_fidx, opts.no_emit_bin);
         }
     } else {
-        zcu = try resolveExportedNavsInRoot(gpa, move zcu, root_fidx, true);
+        gcu = try resolveExportedNavsInRoot(gpa, move gcu, root_fidx, true);
     }
 
-    if (zcu.hasErrors()) {
-        const eb = try zcu.intoErrorBundle();
+    if (gcu.hasErrors()) {
+        const eb = try gcu.intoErrorBundle();
         return .{ .compile_errors = move eb };
     }
 
     // Run `Gig/Check` (Passes A, B, C, D) and `Gig/Lower` on every analyzed `Air` function!
-    const sh, const ip, var raw_fairs = zcu.takeFuncAirs();
-    var lowered_fairs = ArrayList(Zcu.FuncAir).init(gpa);
+    const sh, const ip, var raw_fairs = gcu.takeFuncAirs();
+    var lowered_fairs = ArrayList(Gcu.FuncAir).init(gpa);
     var check_diags = ArrayList(PendingCheckDiag).init(gpa);
 
     // Pop and reverse so functions stay in original order
-    var rev_fairs = ArrayList(Zcu.FuncAir).init(gpa);
+    var rev_fairs = ArrayList(Gcu.FuncAir).init(gpa);
     while (raw_fairs.len > 0) {
         raw_fairs, const opt_fa = raw_fairs.pop();
         const fa = (move opt_fa).?;
@@ -250,46 +250,46 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
     }
     rev_fairs.deinit();
 
-    zcu = Zcu.putFuncAirs(move sh, move ip, move lowered_fairs);
+    gcu = Gcu.putFuncAirs(move sh, move ip, move lowered_fairs);
 
     while (check_diags.len > 0) {
         check_diags, const opt_cd = check_diags.pop();
         const cd = (move opt_cd).?;
         if (move cd.note_msg) |nm| {
-            zcu = try zcu.addDiagnosticWithNote(cd.file_idx, 0, 0, 1, cd.msg.asSlice(), 0, nm.asSlice());
+            gcu = try gcu.addDiagnosticWithNote(cd.file_idx, 0, 0, 1, cd.msg.asSlice(), 0, nm.asSlice());
             gpa.free(u8, move nm);
         } else {
-            zcu = try zcu.addDiagnostic(cd.file_idx, 0, 0, 1, cd.msg.asSlice());
+            gcu = try gcu.addDiagnostic(cd.file_idx, 0, 0, 1, cd.msg.asSlice());
         }
         gpa.free(u8, move cd.msg);
     }
     check_diags.deinit();
 
-    if (missing_exe_main and !zcu.hasErrors()) {
+    if (missing_exe_main and !gcu.hasErrors()) {
         var has_c_main = false;
-        for (zcu.func_airs.items()) |*fa| {
-            if (mem.eql(u8, zcu.ip.getString(zcu.ip.getNav(fa.nav).name), "main") and zcu.ip.getNav(fa.nav).is_export) {
+        for (gcu.func_airs.items()) |*fa| {
+            if (mem.eql(u8, gcu.ip.getString(gcu.ip.getNav(fa.nav).name), "main") and gcu.ip.getNav(fa.nav).is_export) {
                 has_c_main = true;
                 break;
             }
         }
-        if (!has_c_main and (!opts.no_emit_bin or zcu.func_airs.len == 0)) {
-            zcu = try zcu.addDiagnostic(root_fidx, 0, 0, 1, "root source file has no 'pub fn main'");
+        if (!has_c_main and (!opts.no_emit_bin or gcu.func_airs.len == 0)) {
+            gcu = try gcu.addDiagnostic(root_fidx, 0, 0, 1, "root source file has no 'pub fn main'");
         }
     }
 
-    if (zcu.hasErrors()) {
-        const eb = try zcu.intoErrorBundle();
+    if (gcu.hasErrors()) {
+        const eb = try gcu.intoErrorBundle();
         return .{ .compile_errors = move eb };
     }
 
     var active_test_navs = ArrayList(InternPool.Nav.Index).init(gpa);
     if (opts.is_test) {
-        for (zcu.test_navs.items()) |tnav| {
-            const nav = zcu.ip.getNav(tnav);
+        for (gcu.test_navs.items()) |tnav| {
+            const nav = gcu.ip.getNav(tnav);
             if (opts.test_filter) |tf| {
-                const fqn = zcu.ip.getString(nav.fqn);
-                const fpath = if (nav.namespace != .none) zcu.getFile(zcu.getNamespace(nav.namespace).file_idx).pathSlice() else "";
+                const fqn = gcu.ip.getString(nav.fqn);
+                const fpath = if (nav.namespace != .none) gcu.getFile(gcu.getNamespace(nav.namespace).file_idx).pathSlice() else "";
                 if (mem.indexOf(u8, fqn, tf) == null and mem.indexOf(u8, fpath, tf) == null) continue;
             }
             if (nav.status == .fully_resolved and nav.ty != .none) {
@@ -306,7 +306,7 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
         try gpa.dupe(u8, "")
     else blk: {
         var func_entries = ArrayList(link_c.FuncEntry).init(gpa);
-        for (zcu.func_airs.items()) |*fa| {
+        for (gcu.func_airs.items()) |*fa| {
             func_entries = try func_entries.append(.{
                 .nav = fa.nav,
                 .air = &fa.air,
@@ -314,9 +314,9 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
         }
         var extern_navs = ArrayList(InternPool.Nav.Index).init(gpa);
         var ni: usize = 0;
-        while (ni < zcu.ip.navCount()) : (ni += 1) {
+        while (ni < gcu.ip.navCount()) : (ni += 1) {
             const nav_i: InternPool.Nav.Index = @fromBackingInt(@intCast(ni));
-            const nav = zcu.ip.getNav(nav_i);
+            const nav = gcu.ip.getNav(nav_i);
             if (nav.is_extern and nav.status == .fully_resolved) {
                 extern_navs = try extern_navs.append(nav_i);
             }
@@ -326,7 +326,7 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
             .funcs = func_entries.items(),
             .extern_navs = extern_navs.items(),
             .builtin_externs = builtin_exts,
-            .main_nav = if (opts.is_test) null else zcu.main_nav.unwrap(),
+            .main_nav = if (opts.is_test) null else gcu.main_nav.unwrap(),
             .test_navs = active_test_navs.items(),
             .output_mode = effective_mode,
         };
@@ -334,8 +334,8 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
         if (opts.emit_shards_dir) |sh_dir| {
             const sharded = try link_c.emitShardedCSource(
                 gpa,
-                &zcu.ip,
-                &zcu.target,
+                &gcu.ip,
+                &gcu.target,
                 emit_opts,
                 opts.shard_count,
                 "gig0_common.h",
@@ -347,7 +347,7 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
         const use_sharded_cc = (!opts.no_emit_bin and !opts.emit_c and opts.out_path != null and effective_mode != .Obj and func_entries.len >= 8 and opts.shard_count > 1);
 
         if (opts.emit_c or (!opts.no_emit_bin and opts.out_path != null and !use_sharded_cc)) {
-            const emitted_c = try link_c.emitCSource(gpa, &zcu.ip, &zcu.target, emit_opts);
+            const emitted_c = try link_c.emitCSource(gpa, &gcu.ip, &gcu.target, emit_opts);
             errdefer gpa.free(u8, move emitted_c);
             if (!opts.no_emit_bin) {
                 if (opts.out_path) |out_p| {
@@ -374,8 +374,8 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
                 opts.shard_count;
             const sharded = try link_c.emitShardedCSource(
                 gpa,
-                &zcu.ip,
-                &zcu.target,
+                &gcu.ip,
+                &gcu.target,
                 emit_opts,
                 target_shards,
                 "gig_common.h",
@@ -402,24 +402,24 @@ pub fn build(gpa: Allocator, opts: BuildOptions) Error!unique BuildResult {
 
 fn resolveExportedNavsInRoot(
     gpa: Allocator,
-    zcu_in: unique Zcu,
-    root_fidx: Zcu.FileIndex,
+    gcu_in: unique Gcu,
+    root_fidx: Gcu.FileIndex,
     include_pub: bool,
-) Allocator.Error!unique Zcu {
-    var zcu = move zcu_in;
-    const root_ns = zcu.getFile(root_fidx).root_ns;
-    if (root_ns == .none) return move zcu;
-    const navs_copy = try gpa.dupe(InternPool.Nav.Index, zcu.getNamespace(root_ns).decl_navs.items());
+) Allocator.Error!unique Gcu {
+    var gcu = move gcu_in;
+    const root_ns = gcu.getFile(root_fidx).root_ns;
+    if (root_ns == .none) return move gcu;
+    const navs_copy = try gpa.dupe(InternPool.Nav.Index, gcu.getNamespace(root_ns).decl_navs.items());
     defer gpa.free(InternPool.Nav.Index, move navs_copy);
 
     for (navs_copy.asSlice()) |nav_i| {
-        const nav = zcu.ip.getNav(nav_i);
+        const nav = gcu.ip.getNav(nav_i);
         if (nav.is_export or (include_pub and nav.is_pub)) {
-            zcu, const eo = try Sema.ensureNavResolved(move zcu, nav_i);
-            if (eo == .ok) zcu = try Sema.ensureFuncValAirLowered(move zcu, eo.ok);
+            gcu, const eo = try Sema.ensureNavResolved(move gcu, nav_i);
+            if (eo == .ok) gcu = try Sema.ensureFuncValAirLowered(move gcu, eo.ok);
         }
     }
-    return move zcu;
+    return move gcu;
 }
 
 // ---- Full-Stack End-to-End Tests ------------------------------------------------------------
