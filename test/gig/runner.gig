@@ -1,0 +1,739 @@
+//! Pure-Gig parallel end-to-end test runner for the Gig test suite (`test/gig/`).
+//!
+//! Usage:
+//!   runner <gig_exe> <lib_dir> <test_dir> [--filter <substring>] [-j <jobs>]
+//!
+//! Spawns up to `jobs` (default `64`) OS worker processes in parallel across all
+//! CPU cores with zero `unsafe` blocks and zero shared-memory lock contention.
+
+const std = @import("std");
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const OwnedSlice = mem.OwnedSlice;
+const ArrayList = std.ArrayList;
+const Writer = std.Io.Writer;
+
+const Category = enum {
+    zero_zig_compat,
+    compile_errors,
+    fmt,
+    memory_safety,
+    behavior,
+};
+
+const TestEntry = struct {
+    category: Category,
+    rel_path: []u8,
+    full_path: []u8,
+};
+
+pub fn main(init: std.process.Init) u8 {
+    const stdout = Writer.stdout();
+    const stderr = Writer.stderr();
+    const slab = std.heap.SlabAllocator.init(init.gpa) catch {
+        stderr.writeAll("error: out of memory initializing runner allocator\n") catch {};
+        return 1;
+    };
+    const gpa = slab.allocator();
+
+    const self_exe = init.args.get(0) orelse "runner";
+    var args = ArrayList([]u8).init(gpa);
+    const argc = init.args.count();
+    var ai: usize = 1;
+    while (ai < argc) : (ai += 1) {
+        if (init.args.get(ai)) |a| {
+            args = args.append(a) catch return 1;
+        }
+    }
+
+    return runRunner(gpa, self_exe, args.items(), &stdout, &stderr) catch |err| {
+        stderr.print("runner error: {s}\n", .{@errorName(err)}) catch {};
+        return 1;
+    };
+}
+
+fn runRunner(
+    gpa: Allocator,
+    self_exe: []u8,
+    args: [][]u8,
+    stdout: &Writer,
+    stderr: &Writer,
+) !u8 {
+    if (args.len < 3) {
+        try stderr.writeAll("Usage: runner <gig_exe> <lib_dir> <test_dir> [--filter <str>] [-j <N>]\n");
+        return 1;
+    }
+
+    const gig_exe = args[0];
+    const lib_dir = args[1];
+    const test_dir = args[2];
+    var filter: ?[]u8 = null;
+    var jobs: usize = 64;
+    var worker_idx: ?usize = null;
+    var worker_cnt: usize = 1;
+    var worker_out: ?[]u8 = null;
+
+    var i: usize = 3;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (mem.eql(u8, a, "--filter") and i + 1 < args.len) {
+            i += 1;
+            filter = args[i];
+        } else if (mem.eql(u8, a, "-j") and i + 1 < args.len) {
+            i += 1;
+            jobs = parseUsize(args[i]) orelse 64;
+        } else if (mem.eql(u8, a, "--worker") and i + 3 < args.len) {
+            worker_idx = parseUsize(args[i + 1]) orelse 0;
+            worker_cnt = parseUsize(args[i + 2]) orelse 1;
+            worker_out = args[i + 3];
+            i += 3;
+        }
+    }
+
+    var tests = ArrayList(TestEntry).init(gpa);
+    tests = try collectTests(gpa, test_dir, "", filter, move tests);
+    tests = sortTestEntries(gpa, move tests);
+
+    if (tests.len == 0) {
+        try stderr.writeAll("error: no tests matched\n");
+        return 1;
+    }
+
+    if (worker_idx) |w_idx| {
+        const raw_tmp = try std.os.tmp.uniqueName(gpa, "gig-twork");
+        defer gpa.free(u8, move raw_tmp);
+        const tmp_dir = raw_tmp.asSlice()[0 .. raw_tmp.len - 1];
+        try std.fs.cwd().makePath(tmp_dir);
+        defer std.fs.cwd().deleteTree(gpa, tmp_dir) catch {};
+
+        const log_sink = try Writer.Allocating.init(gpa);
+        const lw = log_sink.writer();
+
+        var passed: usize = 0;
+        var failed: usize = 0;
+        var ti: usize = w_idx;
+        while (ti < tests.len) : (ti += worker_cnt) {
+            const entry = tests.items()[ti];
+            const ok = runSingleTest(gpa, gig_exe, lib_dir, tmp_dir, entry, &lw) catch |err| blk: {
+                lw.print("FAIL {s}: runner error {s}\n", .{ entry.rel_path, @errorName(err) }) catch {};
+                break :blk false;
+            };
+            if (ok) passed += 1 else failed += 1;
+        }
+
+        if (worker_out) |out_path| {
+            const sum_sink = try Writer.Allocating.init(gpa);
+            const sw = sum_sink.writer();
+            try sw.print("{d} {d}\n{s}", .{ passed, failed, log_sink.written() });
+            try std.fs.cwd().writeFile(out_path, sum_sink.written());
+        }
+        return if (failed > 0) 1 else 0;
+    }
+
+    const eff_jobs: usize = @min(if (jobs == 0) 1 else if (jobs > 64) 64 else jobs, tests.len);
+    const raw_coord = try std.os.tmp.uniqueName(gpa, "gig-tcoord");
+    defer gpa.free(u8, move raw_coord);
+    const coord_dir = raw_coord.asSlice()[0 .. raw_coord.len - 1];
+    try std.fs.cwd().makePath(coord_dir);
+    defer std.fs.cwd().deleteTree(gpa, coord_dir) catch {};
+
+    _ = spawnAndWaitWorkers(gpa, self_exe, gig_exe, lib_dir, test_dir, filter, coord_dir, 0, eff_jobs);
+
+    var total_passed: usize = 0;
+    var total_failed: usize = 0;
+    var wi: usize = 0;
+    while (wi < eff_jobs) : (wi += 1) {
+        const wpath = try std.fmt.allocPrint(gpa, "{s}/w{d}.txt", .{ coord_dir, wi });
+        defer gpa.free(u8, move wpath);
+        const wbytes = std.fs.cwd().readFileAlloc(gpa, wpath.asSlice(), 16 * 1024 * 1024) catch {
+            total_failed += 1;
+            continue;
+        };
+        defer gpa.free(u8, move wbytes);
+        const content = wbytes.asSlice();
+        const nl = mem.indexOfScalar(u8, content, '\n') orelse continue;
+        const hdr = content[0..nl];
+        const sp = mem.indexOfScalar(u8, hdr, ' ') orelse continue;
+        total_passed += parseUsize(hdr[0..sp]) orelse 0;
+        total_failed += parseUsize(hdr[sp + 1 ..]) orelse 0;
+        if (nl + 1 < content.len) {
+            try stdout.writeAll(content[nl + 1 ..]);
+        }
+    }
+
+    try stdout.print("\n=== Gig Test Summary: {d} passed, {d} failed ===\n", .{ total_passed, total_failed });
+    return if (total_failed > 0) 1 else 0;
+}
+
+fn spawnWorkerChild(
+    gpa: Allocator,
+    self_exe: []u8,
+    gig_exe: []u8,
+    lib_dir: []u8,
+    test_dir: []u8,
+    filter: ?[]u8,
+    coord_dir: []u8,
+    w_idx: usize,
+    total_w: usize,
+) !unique std.process.Child {
+    const idx_s = try std.fmt.allocPrint(gpa, "{d}", .{w_idx});
+    const tot_s = try std.fmt.allocPrint(gpa, "{d}", .{total_w});
+    const out_s = try std.fmt.allocPrint(gpa, "{s}/w{d}.txt", .{ coord_dir, w_idx });
+    var argv = ArrayList([]u8).init(gpa);
+    argv = try argv.appendSlice(&.{
+        self_exe,
+        gig_exe,
+        lib_dir,
+        test_dir,
+        "--worker",
+        idx_s.asSlice(),
+        tot_s.asSlice(),
+        out_s.asSlice(),
+    });
+    if (filter) |flt| {
+        argv = try argv.appendSlice(&.{ "--filter", flt });
+    }
+    return std.process.Child.@"spawn"(gpa, .{ .argv = argv.items(), .stdin = .ignore });
+}
+
+fn spawnAndWaitWorkers(
+    gpa: Allocator,
+    self_exe: []u8,
+    gig_exe: []u8,
+    lib_dir: []u8,
+    test_dir: []u8,
+    filter: ?[]u8,
+    coord_dir: []u8,
+    w_idx: usize,
+    total_w: usize,
+) bool {
+    if (w_idx >= total_w) return true;
+    const ch_opt: ?unique std.process.Child = spawnWorkerChild(
+        gpa,
+        self_exe,
+        gig_exe,
+        lib_dir,
+        test_dir,
+        filter,
+        coord_dir,
+        w_idx,
+        total_w,
+    ) catch null;
+    const rest_ok = spawnAndWaitWorkers(gpa, self_exe, gig_exe, lib_dir, test_dir, filter, coord_dir, w_idx + 1, total_w);
+    if (move ch_opt) |ch| {
+        if (ch.wait()) |term| {
+            return term.success() and rest_ok;
+        } else |_| {
+            return false;
+        }
+    }
+    return false;
+}
+
+fn collectTests(
+    gpa: Allocator,
+    root_dir: []u8,
+    sub_rel: []u8,
+    filter: ?[]u8,
+    list_in: unique ArrayList(TestEntry),
+) !unique ArrayList(TestEntry) {
+    var list = move list_in;
+    const dir_path = if (sub_rel.len == 0)
+        try gpa.dupe(u8, root_dir)
+    else
+        try std.fmt.allocPrint(gpa, "{s}/{s}", .{ root_dir, sub_rel });
+    defer gpa.free(u8, move dir_path);
+
+    const dir = try std.fs.cwd().openDir(dir_path.asSlice(), .{ .iterate = true });
+    defer dir.close();
+    const it = try dir.iterate(gpa);
+    defer it.deinit();
+
+    while (try it.next()) |entry| {
+        const name_dup = try gpa.dupe(u8, entry.name);
+        if (entry.kind == .directory) {
+            const child_rel = if (sub_rel.len == 0)
+                move name_dup
+            else blk: {
+                const j = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sub_rel, name_dup.asSlice() });
+                gpa.free(u8, move name_dup);
+                break :blk move j;
+            };
+            defer gpa.free(u8, move child_rel);
+            list = try collectTests(gpa, root_dir, child_rel.asSlice(), filter, move list);
+            continue;
+        }
+        defer gpa.free(u8, move name_dup);
+        if (entry.kind != .file) continue;
+
+        const ename = name_dup.asSlice();
+        if (sub_rel.len == 0 and (mem.eql(u8, ename, "runner.gig") or mem.eql(u8, ename, "runner.zig"))) continue;
+
+        const is_gig = mem.endsWith(u8, ename, ".gig");
+        const is_zig_in = mem.endsWith(u8, ename, ".zig.in");
+        if (!is_gig and !is_zig_in) continue;
+        if (mem.endsWith(u8, ename, ".input.gig")) continue;
+
+        const rel_s = if (sub_rel.len == 0)
+            try gpa.dupe(u8, ename)
+        else
+            try std.fmt.allocPrint(gpa, "{s}/{s}", .{ sub_rel, ename });
+        if (filter) |flt| {
+            if (mem.indexOf(u8, rel_s.asSlice(), flt) == null) {
+                gpa.free(u8, move rel_s);
+                continue;
+            }
+        }
+        const full_s = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ root_dir, rel_s.asSlice() });
+        const cat: Category = if (mem.startsWith(u8, rel_s.asSlice(), "zero_zig_compat/"))
+            .zero_zig_compat
+        else if (mem.startsWith(u8, rel_s.asSlice(), "compile_errors/"))
+            .compile_errors
+        else if (mem.startsWith(u8, rel_s.asSlice(), "fmt/"))
+            .fmt
+        else if (mem.startsWith(u8, rel_s.asSlice(), "memory_safety/"))
+            .memory_safety
+        else
+            .behavior;
+
+        list = try list.append(.{
+            .category = cat,
+            .rel_path = rel_s.asSlice(),
+            .full_path = full_s.asSlice(),
+        });
+    }
+    return list;
+}
+
+fn sortTestEntries(gpa: Allocator, list_in: unique ArrayList(TestEntry)) unique ArrayList(TestEntry) {
+    _ = gpa;
+    var list = move list_in;
+    var i: usize = 1;
+    while (i < list.len) : (i += 1) {
+        const key = list.items()[i];
+        var j = i;
+        while (j > 0 and mem.order(u8, key.rel_path, list.items()[j - 1].rel_path) == .lt) : (j -= 1) {
+            const prev = list.items()[j - 1];
+            list = list.set(j, prev);
+        }
+        list = list.set(j, key);
+    }
+    return list;
+}
+
+fn parseUsize(s: []u8) ?usize {
+    if (s.len == 0) return null;
+    var v: usize = 0;
+    for (s) |c| {
+        if (c < '0' or c > '9') return null;
+        v = v * 10 + (c - '0');
+    }
+    return v;
+}
+
+fn hasErrorDiagnostic(stderr: []u8, expected_err: []u8) bool {
+    if (expected_err.len == 0) return false;
+    var start: usize = 0;
+    while (start <= stderr.len) {
+        const end = if (mem.indexOfScalar(u8, stderr[start..], '\n')) |off| start + off else stderr.len;
+        const line = stderr[start..end];
+        if ((mem.startsWith(u8, line, "error: ") or mem.indexOf(u8, line, ": error: ") != null) and
+            mem.indexOf(u8, line, expected_err) != null)
+        {
+            return true;
+        }
+        if (end == stderr.len) break;
+        start = end + 1;
+    }
+    return false;
+}
+
+fn isCleanRejection(term: std.process.Child.Term, stderr: []u8) bool {
+    if (term != .exited) return false;
+    return term.exited == 1 and mem.indexOf(u8, stderr, "air_verify") == null;
+}
+
+fn extractDirective(source: []u8, prefix: []u8) ?[]u8 {
+    var start: usize = 0;
+    while (start <= source.len) {
+        const end = if (mem.indexOfScalar(u8, source[start..], '\n')) |off| start + off else source.len;
+        const line = mem.trim(u8, source[start..end], " \t\r");
+        if (mem.startsWith(u8, line, prefix)) {
+            const val = mem.trim(u8, line[prefix.len..], " \t\r");
+            if (val.len > 0) return val;
+        }
+        if (end == source.len) break;
+        start = end + 1;
+    }
+    return null;
+}
+
+fn appendSourceFlags(argv_in: unique ArrayList([]u8), source: []u8) !unique ArrayList([]u8) {
+    var argv = move argv_in;
+    var start: usize = 0;
+    while (start <= source.len) {
+        const end = if (mem.indexOfScalar(u8, source[start..], '\n')) |off| start + off else source.len;
+        const line = mem.trim(u8, source[start..end], " \t\r");
+        if (mem.startsWith(u8, line, "// FLAGS:")) {
+            const rest = line["// FLAGS:".len..];
+            var k: usize = 0;
+            while (k < rest.len) {
+                while (k < rest.len and (rest[k] == ' ' or rest[k] == '\t')) : (k += 1) {}
+                const fstart = k;
+                while (k < rest.len and rest[k] != ' ' and rest[k] != '\t') : (k += 1) {}
+                if (k > fstart) argv = try argv.append(rest[fstart..k]);
+            }
+        }
+        if (end == source.len) break;
+        start = end + 1;
+    }
+    return argv;
+}
+
+fn sanitizeRel(gpa: Allocator, rel: []u8) !unique OwnedSlice(u8) {
+    var out = try gpa.dupe(u8, rel);
+    var i: usize = 0;
+    while (i < out.len) : (i += 1) {
+        const c = out.asSlice()[i];
+        if (c == '/' or c == '.') out = out.set(i, '_');
+    }
+    return out;
+}
+
+fn runSingleTest(
+    gpa: Allocator,
+    gig_exe: []u8,
+    lib_dir: []u8,
+    tmp_dir: []u8,
+    entry: TestEntry,
+    lw: &Writer,
+) !bool {
+    const source_owned = try std.fs.cwd().readFileAlloc(gpa, entry.full_path, 4 * 1024 * 1024);
+    const source = source_owned.asSlice();
+
+    return switch (entry.category) {
+        .zero_zig_compat, .compile_errors => runNegativeTest(gpa, gig_exe, lib_dir, tmp_dir, entry, source, lw),
+        .fmt => runFmtTest(gpa, gig_exe, tmp_dir, entry, source, lw),
+        .memory_safety => runMemorySafetyTest(gpa, gig_exe, lib_dir, tmp_dir, entry, source, lw),
+        .behavior => runBehaviorTest(gpa, gig_exe, lib_dir, tmp_dir, entry, source, lw),
+    };
+}
+
+fn runNegativeTest(
+    gpa: Allocator,
+    gig_exe: []u8,
+    lib_dir: []u8,
+    tmp_dir: []u8,
+    entry: TestEntry,
+    source: []u8,
+    lw: &Writer,
+) !bool {
+    const is_ast = mem.indexOf(u8, source, "// MODE: ast-check") != null;
+    const is_zig_file = mem.endsWith(u8, entry.rel_path, ".zig.in");
+
+    var check_path = entry.full_path;
+    var copied_zig: ?unique OwnedSlice(u8) = null;
+    if (is_zig_file) {
+        const san = try sanitizeRel(gpa, entry.rel_path);
+        const dst = try std.fmt.allocPrint(gpa, "{s}/{s}.zig", .{ tmp_dir, san.asSlice() });
+        try std.fs.cwd().writeFile(dst.asSlice(), source);
+        check_path = dst.asSlice();
+        copied_zig = move dst;
+    }
+    defer if (move copied_zig) |cz| gpa.free(u8, move cz);
+
+    var argv = ArrayList([]u8).init(gpa);
+    if (is_ast) {
+        argv = try argv.appendSlice(&.{ gig_exe, "ast-check", check_path });
+    } else if (is_zig_file) {
+        argv = try argv.appendSlice(&.{ gig_exe, "build-obj", "-fno-emit-bin", "--zig-lib-dir", lib_dir });
+        argv = try appendSourceFlags(move argv, source);
+        argv = try argv.append(check_path);
+    } else {
+        argv = try argv.appendSlice(&.{ gig_exe, "build-exe", "-fno-emit-bin", "--zig-lib-dir", lib_dir });
+        argv = try appendSourceFlags(move argv, source);
+        argv = try argv.append(check_path);
+    }
+
+    const res = try std.process.Child.run(gpa, argv.items(), 4 * 1024 * 1024);
+    const stderr_s = res.stderr.asSlice();
+    if (!isCleanRejection(res.term, stderr_s)) {
+        try lw.print("FAIL [{s}] {s}: expected compiler rejection, got:\n{s}\n", .{
+            @tagName(entry.category),
+            entry.rel_path,
+            stderr_s,
+        });
+        return false;
+    }
+
+    var has_exp = false;
+    var start: usize = 0;
+    while (start <= source.len) {
+        const end = if (mem.indexOfScalar(u8, source[start..], '\n')) |off| start + off else source.len;
+        const trimmed = mem.trim(u8, source[start..end], " \t\r");
+        if (mem.startsWith(u8, trimmed, "// EXPECT-ERROR:")) {
+            has_exp = true;
+            const want = mem.trim(u8, trimmed["// EXPECT-ERROR:".len..], " \t");
+            if (!hasErrorDiagnostic(stderr_s, want)) {
+                try lw.print("FAIL [{s}] {s}: expected '{s}', got:\n{s}\n", .{
+                    @tagName(entry.category),
+                    entry.rel_path,
+                    want,
+                    stderr_s,
+                });
+                return false;
+            }
+        } else if (mem.startsWith(u8, trimmed, "// EXPECT-ERROR-ANY:")) {
+            has_exp = true;
+            const alts = trimmed["// EXPECT-ERROR-ANY:".len..];
+            var found_alt = false;
+            var a_pos: usize = 0;
+            while (a_pos <= alts.len) {
+                const a_end = if (mem.indexOf(u8, alts[a_pos..], " | ")) |off| a_pos + off else alts.len;
+                const alt = mem.trim(u8, alts[a_pos..a_end], " \t");
+                if (alt.len > 0 and hasErrorDiagnostic(stderr_s, alt)) {
+                    found_alt = true;
+                    break;
+                }
+                if (a_end == alts.len) break;
+                a_pos = a_end + 3;
+            }
+            if (!found_alt) {
+                try lw.print("FAIL [{s}] {s}: expected one of '{s}', got:\n{s}\n", .{
+                    @tagName(entry.category),
+                    entry.rel_path,
+                    mem.trim(u8, alts, " \t"),
+                    stderr_s,
+                });
+                return false;
+            }
+        }
+        if (end == source.len) break;
+        start = end + 1;
+    }
+
+    if (!has_exp) {
+        try lw.print("FAIL [{s}] {s}: missing EXPECT-ERROR directive\n", .{ @tagName(entry.category), entry.rel_path });
+        return false;
+    }
+    try lw.print("PASS [{s}] {s}\n", .{ @tagName(entry.category), entry.rel_path });
+    return true;
+}
+
+fn runFmtTest(
+    gpa: Allocator,
+    gig_exe: []u8,
+    tmp_dir: []u8,
+    entry: TestEntry,
+    source: []u8,
+    lw: &Writer,
+) !bool {
+    const san = try sanitizeRel(gpa, entry.rel_path);
+    const scratch1 = try std.fmt.allocPrint(gpa, "{s}/fmt1_{s}.gig", .{ tmp_dir, san.asSlice() });
+    const scratch2 = try std.fmt.allocPrint(gpa, "{s}/fmt2_{s}.gig", .{ tmp_dir, san.asSlice() });
+    try std.fs.cwd().writeFile(scratch1.asSlice(), source);
+
+    const fmt1 = try std.process.Child.run(gpa, &.{ gig_exe, "fmt", scratch1.asSlice() }, 4 * 1024 * 1024);
+    if (!fmt1.term.success()) {
+        try lw.print("FAIL [fmt] {s}: fmt pass 1 failed:\n{s}\n", .{ entry.rel_path, fmt1.stderr.asSlice() });
+        return false;
+    }
+    const pass1_out = try std.fs.cwd().readFileAlloc(gpa, scratch1.asSlice(), 4 * 1024 * 1024);
+    try std.fs.cwd().writeFile(scratch2.asSlice(), pass1_out.asSlice());
+
+    const fmt2 = try std.process.Child.run(gpa, &.{ gig_exe, "fmt", scratch2.asSlice() }, 4 * 1024 * 1024);
+    if (!fmt2.term.success()) {
+        try lw.print("FAIL [fmt] {s}: fmt pass 2 failed:\n{s}\n", .{ entry.rel_path, fmt2.stderr.asSlice() });
+        return false;
+    }
+    const pass2_out = try std.fs.cwd().readFileAlloc(gpa, scratch2.asSlice(), 4 * 1024 * 1024);
+    if (!mem.eql(u8, pass1_out.asSlice(), pass2_out.asSlice())) {
+        try lw.print("FAIL [fmt] {s}: gig fmt is not idempotent\n", .{entry.rel_path});
+        return false;
+    }
+
+    const ac = try std.process.Child.run(gpa, &.{ gig_exe, "ast-check", scratch1.asSlice() }, 4 * 1024 * 1024);
+    if (!ac.term.success()) {
+        try lw.print("FAIL [fmt] {s}: ast-check failed:\n{s}\n", .{ entry.rel_path, ac.stderr.asSlice() });
+        return false;
+    }
+
+    try lw.print("PASS [fmt] {s}\n", .{entry.rel_path});
+    return true;
+}
+
+fn runMemorySafetyTest(
+    gpa: Allocator,
+    gig_exe: []u8,
+    lib_dir: []u8,
+    tmp_dir: []u8,
+    entry: TestEntry,
+    source: []u8,
+    lw: &Writer,
+) !bool {
+    const exp_err = extractDirective(source, "// EXPECT-ERROR:");
+    const exp_panic = extractDirective(source, "// EXPECT-PANIC:");
+    const exp_stdout = extractDirective(source, "// EXPECT-STDOUT:");
+
+    const san = try sanitizeRel(gpa, entry.rel_path);
+    const out_bin = try std.fmt.allocPrint(gpa, "{s}/ms_{s}", .{ tmp_dir, san.asSlice() });
+    const emit_flag = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{out_bin.asSlice()});
+
+    var argv = ArrayList([]u8).init(gpa);
+    argv = try argv.appendSlice(&.{ gig_exe, "build-exe", "--zig-lib-dir", lib_dir, emit_flag.asSlice() });
+    argv = try appendSourceFlags(move argv, source);
+    argv = try argv.append(entry.full_path);
+
+    const bres = try std.process.Child.run(gpa, argv.items(), 4 * 1024 * 1024);
+    if (exp_err) |want_err| {
+        if (!isCleanRejection(bres.term, bres.stderr.asSlice()) or !hasErrorDiagnostic(bres.stderr.asSlice(), want_err)) {
+            try lw.print("FAIL [memory_safety] {s}: expected error '{s}', got:\n{s}\n", .{ entry.rel_path, want_err, bres.stderr.asSlice() });
+            return false;
+        }
+        try lw.print("PASS [memory_safety] {s}\n", .{entry.rel_path});
+        return true;
+    }
+
+    if (!bres.term.success()) {
+        try lw.print("FAIL [memory_safety] {s}: build failed:\n{s}\n", .{ entry.rel_path, bres.stderr.asSlice() });
+        return false;
+    }
+
+    const rres = try std.process.Child.run(gpa, &.{out_bin.asSlice()}, 4 * 1024 * 1024);
+    std.fs.cwd().deleteFile(out_bin.asSlice()) catch {};
+
+    if (exp_panic) |want_panic| {
+        const stderr_s = mem.trim(u8, rres.stderr.asSlice(), " \t\r\n");
+        const ok_exit = (rres.term == .exited and rres.term.exited == 1) or (rres.term == .signal);
+        if (!ok_exit or mem.indexOf(u8, stderr_s, want_panic) == null) {
+            try lw.print("FAIL [memory_safety] {s}: expected panic '{s}', got:\n{s}\n", .{ entry.rel_path, want_panic, stderr_s });
+            return false;
+        }
+        try lw.print("PASS [memory_safety] {s}\n", .{entry.rel_path});
+        return true;
+    }
+
+    if (exp_stdout) |want_out| {
+        const out_trimmed = mem.trim(u8, rres.stdout.asSlice(), "\r\n");
+        if (!rres.term.success() or !mem.eql(u8, out_trimmed, want_out)) {
+            try lw.print("FAIL [memory_safety] {s}: expected stdout '{s}', got '{s}'\n", .{ entry.rel_path, want_out, out_trimmed });
+            return false;
+        }
+        try lw.print("PASS [memory_safety] {s}\n", .{entry.rel_path});
+        return true;
+    }
+
+    try lw.print("FAIL [memory_safety] {s}: missing EXPECT-* directive\n", .{entry.rel_path});
+    return false;
+}
+
+fn runBehaviorTest(
+    gpa: Allocator,
+    gig_exe: []u8,
+    lib_dir: []u8,
+    tmp_dir: []u8,
+    entry: TestEntry,
+    source: []u8,
+    lw: &Writer,
+) !bool {
+    if (mem.indexOf(u8, source, "// MODE: ast-check") != null) {
+        const res = try std.process.Child.run(gpa, &.{ gig_exe, "ast-check", entry.full_path }, 4 * 1024 * 1024);
+        if (!res.term.success()) {
+            try lw.print("FAIL [ast-check] {s}:\n{s}\n", .{ entry.rel_path, res.stderr.asSlice() });
+            return false;
+        }
+        try lw.print("PASS [ast-check] {s}\n", .{entry.rel_path});
+        return true;
+    }
+
+    if (mem.indexOf(u8, source, "// MODE: build-obj") != null) {
+        var argv = ArrayList([]u8).init(gpa);
+        argv = try argv.appendSlice(&.{ gig_exe, "build-obj", "-fno-emit-bin", "--zig-lib-dir", lib_dir });
+        argv = try appendSourceFlags(move argv, source);
+        argv = try argv.append(entry.full_path);
+        const res = try std.process.Child.run(gpa, argv.items(), 4 * 1024 * 1024);
+        if (!res.term.success()) {
+            try lw.print("FAIL [build-obj] {s}:\n{s}\n", .{ entry.rel_path, res.stderr.asSlice() });
+            return false;
+        }
+        try lw.print("PASS [build-obj] {s}\n", .{entry.rel_path});
+        return true;
+    }
+
+    if (extractDirective(source, "// MODE: test-std")) |std_filter| {
+        const std_root = try std.fmt.allocPrint(gpa, "{s}/std/std.gig", .{lib_dir});
+        var argv = ArrayList([]u8).init(gpa);
+        argv = try argv.appendSlice(&.{ gig_exe, "test", "--test-filter", std_filter, "--zig-lib-dir", lib_dir });
+        argv = try appendSourceFlags(move argv, source);
+        argv = try argv.append(std_root.asSlice());
+        const res = try std.process.Child.run(gpa, argv.items(), 8 * 1024 * 1024);
+        if (!res.term.success()) {
+            try lw.print("FAIL [test-std] {s} ({s}):\n{s}{s}\n", .{ entry.rel_path, std_filter, res.stdout.asSlice(), res.stderr.asSlice() });
+            return false;
+        }
+        try lw.print("PASS [test-std] {s}\n", .{entry.rel_path});
+        return true;
+    }
+
+    const wants_test_fail = mem.indexOf(u8, source, "// MODE: test-fail") != null;
+    const wants_test_pass = !wants_test_fail and mem.indexOf(u8, source, "// MODE: test") != null;
+    if (wants_test_pass or wants_test_fail) {
+        var argv = ArrayList([]u8).init(gpa);
+        argv = try argv.appendSlice(&.{ gig_exe, "test", "--zig-lib-dir", lib_dir });
+        argv = try appendSourceFlags(move argv, source);
+        argv = try argv.append(entry.full_path);
+        const res = try std.process.Child.run(gpa, argv.items(), 8 * 1024 * 1024);
+        const passed = res.term.success();
+        if (passed != wants_test_pass) {
+            try lw.print("FAIL [test] {s}:\n{s}{s}\n", .{ entry.rel_path, res.stdout.asSlice(), res.stderr.asSlice() });
+            return false;
+        }
+        try lw.print("PASS [test] {s}\n", .{entry.rel_path});
+        return true;
+    }
+
+    const san = try sanitizeRel(gpa, entry.rel_path);
+    const out_bin = try std.fmt.allocPrint(gpa, "{s}/beh_{s}", .{ tmp_dir, san.asSlice() });
+    const emit_flag = try std.fmt.allocPrint(gpa, "-femit-bin={s}", .{out_bin.asSlice()});
+
+    var argv = ArrayList([]u8).init(gpa);
+    argv = try argv.appendSlice(&.{ gig_exe, "build-exe", "--zig-lib-dir", lib_dir, emit_flag.asSlice() });
+    argv = try appendSourceFlags(move argv, source);
+    argv = try argv.append(entry.full_path);
+
+    const bres = try std.process.Child.run(gpa, argv.items(), 8 * 1024 * 1024);
+    if (!bres.term.success()) {
+        try lw.print("FAIL [behavior] {s}: build failed:\n{s}\n", .{ entry.rel_path, bres.stderr.asSlice() });
+        return false;
+    }
+
+    const rres = try std.process.Child.run(gpa, &.{out_bin.asSlice()}, 8 * 1024 * 1024);
+    std.fs.cwd().deleteFile(out_bin.asSlice()) catch {};
+
+    if (!rres.term.success()) {
+        try lw.print("FAIL [behavior] {s}: runtime failed:\n{s}{s}\n", .{ entry.rel_path, rres.stdout.asSlice(), rres.stderr.asSlice() });
+        return false;
+    }
+
+    var start_l: usize = 0;
+    while (start_l <= source.len) {
+        const end_l = if (mem.indexOfScalar(u8, source[start_l..], '\n')) |off| start_l + off else source.len;
+        const trimmed = mem.trim(u8, source[start_l..end_l], " \t\r");
+        if (mem.startsWith(u8, trimmed, "// EXPECT-STDOUT:")) {
+            const want_out = mem.trim(u8, trimmed["// EXPECT-STDOUT:".len..], " \t");
+            if (want_out.len > 0 and mem.indexOf(u8, rres.stdout.asSlice(), want_out) == null) {
+                try lw.print("FAIL [behavior] {s}: expected stdout '{s}', got:\n{s}\n", .{
+                    entry.rel_path,
+                    want_out,
+                    rres.stdout.asSlice(),
+                });
+                return false;
+            }
+        }
+        if (end_l == source.len) break;
+        start_l = end_l + 1;
+    }
+
+    try lw.print("PASS [behavior] {s}\n", .{entry.rel_path});
+    return true;
+}

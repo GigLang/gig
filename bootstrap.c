@@ -6,7 +6,7 @@
  *   ./bootstrap [options]
  *
  * Options:
- *   -o <path>          Output path for bootstrapped gig binary (default: zig-out/bin/gig)
+ *   -o <path>          Output path for bootstrapped gig binary (default: gig-out/bin/gig)
  *   --build-dir <dir>  Directory for intermediate C/object files (default: build-bootstrap)
  *   -j <N>             Parallel worker count (default: detected CPU core count, up to 64)
  *   --with-gigc        Also self-compile live src/main.gig -> gigc using bootstrapped gig
@@ -158,7 +158,7 @@ static void print_usage(const char *prog) {
         "Bootstraps the pure-Gig self-hosted compiler (`gig`) across parallel C11 shards.\n"
         "\n"
         "Options:\n"
-        "  -o <path>          Output path for bootstrapped gig binary (default: zig-out/bin/gig)\n"
+        "  -o <path>          Output path for bootstrapped gig binary (default: gig-out/bin/gig)\n"
         "  --build-dir <dir>  Intermediate directory (default: build-bootstrap)\n"
         "  -j <N>             Parallel worker count (default: detected CPU cores, up to 64)\n"
         "  --target <id>      Accepted for CLI compatibility\n"
@@ -198,9 +198,9 @@ static void wait_wave(pid_t *pids, int count, const char *phase) {
 
 int main(int argc, char **argv) {
 #if defined(_WIN32)
-    const char *out_gig = "zig-out\\bin\\gig.exe";
+    const char *out_gig = "gig-out\\bin\\gig.exe";
 #else
-    const char *out_gig = "zig-out/bin/gig";
+    const char *out_gig = "gig-out/bin/gig";
 #endif
     const char *build_dir = "build-bootstrap";
     const char *opt_flag = getenv("GIG_BOOTSTRAP_OPT");

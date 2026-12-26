@@ -26,7 +26,7 @@ if (Test-Path $PrefixDir) { Remove-Item -Recurse -Force $PrefixDir }
 $env:ZIG_GLOBAL_CACHE_DIR = "$StageRoot\.zig-global-cache"
 & $Zig build install `
     --prefix $PrefixDir `
-    --cache-dir "$StageRoot\.zig-cache" `
+    --cache-dir "$StageRoot\.gig-cache" `
     -Dtarget="$Target" `
     -Dcpu="$Mcpu" `
     -Doptimize=ReleaseFast `

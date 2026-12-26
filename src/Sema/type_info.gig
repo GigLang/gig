@@ -1,0 +1,1171 @@
+//! Compile-Time Reflection (`@typeInfo`) and Type Reification (`@Int`, `@Vector`,
+//! `@Tuple`, `@Pointer`, `@Fn`, `@Enum`, `@Struct`, `@Union`) (`Sema/type_info.gig`).
+//!
+//! Constructs canonical `InternPool` values of `std.lang.Type` matching
+//! `lib/std/lang.gig` by field/variant name (`0` `unsafe` blocks, `0` global `var`s).
+
+const std = @import("std");
+const assert = std.debug.assert;
+const mem = std.mem;
+const math = std.math;
+const Allocator = mem.Allocator;
+const ArrayList = std.ArrayList;
+
+const InternPool = @import("../InternPool.gig");
+const Type = @import("../Type.gig");
+const Value = @import("../Value.gig");
+const Zcu = @import("../Zcu.gig");
+const Sema = @import("../Sema.gig");
+
+pub const NamedField = struct {
+    name: []u8,
+    val: InternPool.Index,
+};
+
+fn resolveDeclValInType(zcu_in: unique Zcu, container_ty: InternPool.Index, decl_name: []u8) Allocator.Error!(unique Zcu, InternPool.Index) {
+    var zcu = move zcu_in;
+    const ns_idx = Type.fromInterned(container_ty).getNamespace(&zcu.ip);
+    if (ns_idx == .none) return .{ move zcu, .none };
+    const nav_idx = zcu.getNamespace(ns_idx).findDeclByBytes(&zcu.ip, decl_name) orelse return .{ move zcu, .none };
+    zcu, const out = try Sema.ensureNavResolved(move zcu, nav_idx);
+    if (out == .fail) return .{ move zcu, .none };
+    return .{ move zcu, out.ok };
+}
+
+pub fn ensureStdLangLoaded(zcu_in: unique Zcu, requester_file: Zcu.FileIndex) Allocator.Error!(unique Zcu, bool) {
+    if (zcu_in.std_lang.populated) return .{ move zcu_in, true };
+    var zcu = move zcu_in;
+    zcu, const std_out = try Sema.resolveImport(move zcu, requester_file, "std");
+    if (std_out == .fail) return .{ move zcu, false };
+    zcu, const lang_ty = try resolveDeclValInType(move zcu, std_out.ok, "lang");
+    if (lang_ty == .none) return .{ move zcu, false };
+
+    zcu, const type_u = try resolveDeclValInType(move zcu, lang_ty, "Type");
+    if (type_u == .none) return .{ move zcu, false };
+    zcu = try Sema.ensureTypeLayoutResolved(move zcu, type_u);
+
+    zcu, const sign_e = try resolveDeclValInType(move zcu, lang_ty, "Signedness");
+    zcu, const as_e = try resolveDeclValInType(move zcu, lang_ty, "AddressSpace");
+    zcu, const cc_u = try resolveDeclValInType(move zcu, lang_ty, "CallingConvention");
+    if (cc_u != .none) zcu = try Sema.ensureTypeLayoutResolved(move zcu, cc_u);
+
+    zcu, const cl_e = try resolveDeclValInType(move zcu, type_u, "ContainerLayout");
+    zcu, const to_s = try resolveDeclValInType(move zcu, type_u, "TypeOptions");
+    zcu, const int_s = try resolveDeclValInType(move zcu, type_u, "Int");
+    zcu, const flt_s = try resolveDeclValInType(move zcu, type_u, "Float");
+    zcu, const ptr_s = try resolveDeclValInType(move zcu, type_u, "Pointer");
+    zcu, const arr_s = try resolveDeclValInType(move zcu, type_u, "Array");
+    zcu, const st_s = try resolveDeclValInType(move zcu, type_u, "Struct");
+    zcu, const opt_s = try resolveDeclValInType(move zcu, type_u, "Optional");
+    zcu, const eu_s = try resolveDeclValInType(move zcu, type_u, "ErrorUnion");
+    zcu, const es_s = try resolveDeclValInType(move zcu, type_u, "ErrorSet");
+    zcu, const en_s = try resolveDeclValInType(move zcu, type_u, "Enum");
+    zcu, const un_s = try resolveDeclValInType(move zcu, type_u, "Union");
+    zcu, const fn_s = try resolveDeclValInType(move zcu, type_u, "Fn");
+    zcu, const opq_s = try resolveDeclValInType(move zcu, type_u, "Opaque");
+    zcu, const vec_s = try resolveDeclValInType(move zcu, type_u, "Vector");
+
+    const sub_tys = [_]InternPool.Index{
+        sign_e, as_e, cl_e, to_s, int_s, flt_s, ptr_s, arr_s, st_s, opt_s, eu_s, es_s, en_s, un_s, fn_s, opq_s, vec_s,
+    };
+    for (sub_tys) |st| {
+        if (st != .none) zcu = try Sema.ensureTypeLayoutResolved(move zcu, st);
+    }
+
+    zcu, const ptr_sz = if (ptr_s != .none) try resolveDeclValInType(move zcu, ptr_s, "Size") else .{ move zcu, .none };
+    if (ptr_sz != .none) zcu = try Sema.ensureTypeLayoutResolved(move zcu, ptr_sz);
+    zcu, const ptr_at = if (ptr_s != .none) try resolveDeclValInType(move zcu, ptr_s, "Attributes") else .{ move zcu, .none };
+    if (ptr_at != .none) zcu = try Sema.ensureTypeLayoutResolved(move zcu, ptr_at);
+
+    zcu, const st_fa = if (st_s != .none) try resolveDeclValInType(move zcu, st_s, "FieldAttributes") else .{ move zcu, .none };
+    if (st_fa != .none) zcu = try Sema.ensureTypeLayoutResolved(move zcu, st_fa);
+
+    zcu, const en_md = if (en_s != .none) try resolveDeclValInType(move zcu, en_s, "Mode") else .{ move zcu, .none };
+    if (en_md != .none) zcu = try Sema.ensureTypeLayoutResolved(move zcu, en_md);
+
+    zcu, const un_fa = if (un_s != .none) try resolveDeclValInType(move zcu, un_s, "FieldAttributes") else .{ move zcu, .none };
+    if (un_fa != .none) zcu = try Sema.ensureTypeLayoutResolved(move zcu, un_fa);
+
+    zcu, const fn_at = if (fn_s != .none) try resolveDeclValInType(move zcu, fn_s, "Attributes") else .{ move zcu, .none };
+    if (fn_at != .none) zcu = try Sema.ensureTypeLayoutResolved(move zcu, fn_at);
+
+    zcu, const fn_pa = if (fn_s != .none) try resolveDeclValInType(move zcu, fn_s, "ParamAttributes") else .{ move zcu, .none };
+    if (fn_pa != .none) zcu = try Sema.ensureTypeLayoutResolved(move zcu, fn_pa);
+
+    const tag_ty = if (zcu.ip.indexToKey(zcu.ip.unwrapGigQual(type_u)) == .union_type)
+        zcu.ip.loadUnionType(zcu.ip.unwrapGigQual(type_u)).tag_ty
+    else
+        .none;
+
+    zcu = zcu.setStdLang(.{
+        .populated = true,
+        .type_union = type_u,
+        .type_id_enum = tag_ty,
+        .signedness_enum = sign_e,
+        .container_layout_enum = cl_e,
+        .address_space_enum = as_e,
+        .calling_conv_union = cc_u,
+        .int_struct = int_s,
+        .float_struct = flt_s,
+        .pointer_struct = ptr_s,
+        .pointer_size_enum = ptr_sz,
+        .pointer_attrs_struct = ptr_at,
+        .array_struct = arr_s,
+        .struct_struct = st_s,
+        .struct_field_attrs = st_fa,
+        .optional_struct = opt_s,
+        .error_union_struct = eu_s,
+        .error_set_struct = es_s,
+        .enum_struct = en_s,
+        .enum_mode_enum = en_md,
+        .union_struct = un_s,
+        .union_field_attrs = un_fa,
+        .fn_struct = fn_s,
+        .fn_attrs_struct = fn_at,
+        .fn_param_attrs_struct = fn_pa,
+        .opaque_struct = opq_s,
+        .vector_struct = vec_s,
+        .type_options_struct = to_s,
+    });
+    return .{ move zcu, true };
+}
+
+fn makeEnumByName(ip_in: unique InternPool, enum_ty: InternPool.Index, tag_name: []u8) Allocator.Error!(unique InternPool, InternPool.Index) {
+    var ip = move ip_in;
+    const base = ip.unwrapGigQual(enum_ty);
+    if (ip.indexToKey(base) != .enum_type) return .{ move ip, .zero };
+    const fidx = ip.loadEnumType(base).findField(&ip, tag_name) orelse 0;
+    const int_v = ip.indexAt(ip.loadEnumType(base).field_values, fidx);
+    ip, const ev = try ip.get(.{ .enum_tag = .{ .ty = enum_ty, .int = int_v } });
+    return .{ move ip, ev };
+}
+
+fn makeUnionByName(
+    ip_in: unique InternPool,
+    union_ty: InternPool.Index,
+    variant_name: []u8,
+    payload_val: InternPool.Index,
+) Allocator.Error!(unique InternPool, InternPool.Index) {
+    var ip = move ip_in;
+    const base = ip.unwrapGigQual(union_ty);
+    if (ip.indexToKey(base) != .union_type) return .{ move ip, .void_value };
+    const tag_ty = ip.loadUnionType(base).tag_ty;
+    ip, const tag_v = try makeEnumByName(move ip, tag_ty, variant_name);
+    ip, const uv = try ip.get(.{ .un = .{ .ty = union_ty, .tag = tag_v, .val = payload_val } });
+    return .{ move ip, uv };
+}
+
+fn makeStructByNames(
+    gpa: Allocator,
+    ip_in: unique InternPool,
+    struct_ty: InternPool.Index,
+    pairs: []NamedField,
+) Allocator.Error!(unique InternPool, InternPool.Index) {
+    var ip = move ip_in;
+    const base = ip.unwrapGigQual(struct_ty);
+    if (ip.indexToKey(base) != .struct_type) return .{ move ip, .void_value };
+    const fcount = ip.loadStructType(base).field_types.len;
+    var elems = ArrayList(InternPool.Index).init(gpa);
+    var i: usize = 0;
+    while (i < fcount) : (i += 1) {
+        const fname = ip.getString(@fromBackingInt(ip.extraSlice(ip.loadStructType(base).field_names)[i]));
+        var chosen: InternPool.Index = .none;
+        for (pairs) |p| {
+            if (mem.eql(u8, p.name, fname)) {
+                chosen = p.val;
+                break;
+            }
+        }
+        if (chosen == .none and i < ip.loadStructType(base).field_inits.len) {
+            chosen = ip.indexAt(ip.loadStructType(base).field_inits, i);
+        }
+        if (chosen == .none) {
+            const fty = ip.indexAt(ip.loadStructType(base).field_types, i);
+            if (fty == .bool_type) {
+                chosen = .bool_false;
+            } else if (ip.indexToKey(ip.unwrapGigQual(fty)) == .opt_type) {
+                ip, chosen = try ip.get(.{ .opt = .{ .ty = fty, .val = .none } });
+            } else {
+                ip, chosen = try ip.get(.{ .undef = fty });
+            }
+        }
+        elems = try elems.append(chosen);
+    }
+    ip, const sl = try ip.addIndexSlice(elems.items());
+    ip, const agg = try ip.get(.{ .aggregate = .{ .ty = struct_ty, .storage = .{ .elems = sl } } });
+    return .{ move ip, agg };
+}
+
+fn makeConstSlice(
+    ip_in: unique InternPool,
+    elem_ty: InternPool.Index,
+    elem_vals: []InternPool.Index,
+) Allocator.Error!(unique InternPool, InternPool.Index) {
+    var ip = move ip_in;
+    ip, const arr_ty = try ip.get(.{ .array_type = .{ .len = elem_vals.len, .child = elem_ty } });
+    ip, const sl_idxs = try ip.addIndexSlice(elem_vals);
+    ip, const arr_val = try ip.get(.{ .aggregate = .{ .ty = arr_ty, .storage = .{ .elems = sl_idxs } } });
+    ip, const slice_ty = try ip.get(.{ .ptr_type = .{
+        .child = elem_ty,
+        .flags = .{ .size = .slice, .is_const = true },
+    } });
+    ip, const many_ty = try ip.get(.{ .ptr_type = .{
+        .child = elem_ty,
+        .flags = .{ .size = .many, .is_const = true },
+    } });
+    ip, const ptr_val = try ip.get(.{ .ptr = .{
+        .ty = many_ty,
+        .base_addr = .{ .uav = .{ .val = arr_val, .orig_ty = many_ty } },
+    } });
+    ip, const len_val = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = elem_vals.len } } });
+    ip, const s_val = try ip.get(.{ .slice = .{ .ty = slice_ty, .ptr = ptr_val, .len = len_val } });
+    return .{ move ip, s_val };
+}
+
+fn makeStringZVal(ip_in: unique InternPool, bytes: []u8) Allocator.Error!(unique InternPool, InternPool.Index) {
+    var ip = move ip_in;
+    ip, const bs = try ip.putRawBytes(bytes);
+    ip, const arr_ty = try ip.get(.{ .array_type = .{ .len = bytes.len, .child = .u8_type, .sentinel = .zero_u8 } });
+    ip, const arr_val = try ip.get(.{ .aggregate = .{ .ty = arr_ty, .storage = .{ .bytes = bs } } });
+    ip, const many_z_ty = try ip.get(.{ .ptr_type = .{
+        .child = .u8_type,
+        .sentinel = .zero_u8,
+        .flags = .{ .size = .many, .is_const = true },
+    } });
+    ip, const ptr_val = try ip.get(.{ .ptr = .{
+        .ty = many_z_ty,
+        .base_addr = .{ .uav = .{ .val = arr_val, .orig_ty = many_z_ty } },
+    } });
+    ip, const len_val = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = bytes.len } } });
+    ip, const s_val = try ip.get(.{ .slice = .{
+        .ty = .slice_const_u8_sentinel_0_type,
+        .ptr = ptr_val,
+        .len = len_val,
+    } });
+    return .{ move ip, s_val };
+}
+
+fn makeTypeOptionsVal(
+    gpa: Allocator,
+    ip_in: unique InternPool,
+    to_ty: InternPool.Index,
+    opts: InternPool.ContainerOptions,
+) Allocator.Error!(unique InternPool, InternPool.Index) {
+    return makeStructByNames(gpa, move ip_in, to_ty, &.{
+        .{ .name = "must_consume", .val = if (opts.must_consume) .bool_true else .bool_false },
+        .{ .name = "unsafe_init", .val = if (opts.unsafe_init) .bool_true else .bool_false },
+        .{ .name = "unsafe_send", .val = if (opts.unsafe_send) .bool_true else .bool_false },
+        .{ .name = "unsafe_sync", .val = if (opts.unsafe_sync) .bool_true else .bool_false },
+    });
+}
+
+fn makeOpaqueSentinelPtr(
+    ip_in: unique InternPool,
+    child_ty: InternPool.Index,
+    sentinel_val: InternPool.Index,
+) Allocator.Error!(unique InternPool, InternPool.Index) {
+    var ip = move ip_in;
+    ip, const raw_any_ptr = try ip.get(.{ .ptr_type = .{
+        .child = .anyopaque_type,
+        .flags = .{ .size = .one, .is_const = true },
+        .gig_flags = .{ .is_raw = true },
+    } });
+    ip, const opt_raw_any = try ip.get(.{ .opt_type = raw_any_ptr });
+    if (sentinel_val == .none) {
+        ip, const n = try ip.get(.{ .opt = .{ .ty = opt_raw_any, .val = .none } });
+        return .{ move ip, n };
+    }
+    ip, const orig_ptr_ty = try ip.get(.{ .ptr_type = .{
+        .child = child_ty,
+        .flags = .{ .size = .one, .is_const = true },
+        .gig_flags = .{ .is_raw = true },
+    } });
+    ip, const p = try ip.get(.{ .ptr = .{
+        .ty = raw_any_ptr,
+        .base_addr = .{ .uav = .{ .val = sentinel_val, .orig_ty = orig_ptr_ty } },
+    } });
+    ip, const ov = try ip.get(.{ .opt = .{ .ty = opt_raw_any, .val = p } });
+    return .{ move ip, ov };
+}
+
+pub fn evalTypeInfo(
+    zcu_in: unique Zcu,
+    file_idx: Zcu.FileIndex,
+    raw_ty_idx: InternPool.Index,
+) Allocator.Error!(unique Zcu, Sema.ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu, const ok_lang = try ensureStdLangLoaded(move zcu_in, file_idx);
+    if (!ok_lang) return .{ move zcu, .{ .fail = {} } };
+
+    // Preserve Gig qualifiers on pointers (`&unique T` / `&frozen T`), unwrap on value types.
+    const is_ptr_outer = Type.fromInterned(raw_ty_idx).zigTypeTag(&zcu.ip) == .pointer;
+    const ty_idx = if (is_ptr_outer) raw_ty_idx else zcu.ip.unwrapGigQual(raw_ty_idx);
+    zcu = try Sema.ensureTypeLayoutResolved(move zcu, ty_idx);
+
+    const sl = zcu.std_lang;
+    const tag_id = Type.fromInterned(ty_idx).zigTypeTag(&zcu.ip);
+
+    switch (tag_id) {
+        .type, .void, .bool, .noreturn, .comptime_float, .comptime_int, .undefined, .null, .enum_literal => {
+            const sh, var ip = zcu.takeIp();
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, @tagName(tag_id), .void_value);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .int => {
+            const info = Type.fromInterned(ty_idx).intInfo(&zcu.ip, &zcu.target);
+            const sh, var ip = zcu.takeIp();
+            ip, const s_val = try makeEnumByName(move ip, sl.signedness_enum, @tagName(info.signedness));
+            ip, const b_val = try ip.get(.{ .int = .{ .ty = .u16_type, .storage = .{ .u64 = info.bits } } });
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.int_struct, &.{
+                .{ .name = "signedness", .val = s_val },
+                .{ .name = "bits", .val = b_val },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "int", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .float => {
+            const bits = Type.fromInterned(ty_idx).floatBits(&zcu.ip, &zcu.target);
+            const sh, var ip = zcu.takeIp();
+            ip, const b_val = try ip.get(.{ .int = .{ .ty = .u16_type, .storage = .{ .u64 = bits } } });
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.float_struct, &.{
+                .{ .name = "bits", .val = b_val },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "float", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .optional => {
+            const child_ty = zcu.ip.indexToKey(ty_idx).opt_type;
+            const sh, var ip = zcu.takeIp();
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.optional_struct, &.{
+                .{ .name = "child", .val = child_ty },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "optional", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .error_union => {
+            const eu = zcu.ip.indexToKey(ty_idx).error_union_type;
+            const sh, var ip = zcu.takeIp();
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.error_union_struct, &.{
+                .{ .name = "error_set", .val = eu.error_set_type },
+                .{ .name = "payload", .val = eu.payload_type },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "error_union", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .error_set => {
+            const is_any = ty_idx == .anyerror_type or ty_idx == .adhoc_inferred_error_set_type;
+            const sh, var ip = zcu.takeIp();
+            ip, const slice_str_ty = try ip.get(.{ .ptr_type = .{
+                .child = .slice_const_u8_sentinel_0_type,
+                .flags = .{ .size = .slice, .is_const = true },
+            } });
+            ip, const opt_slice_ty = try ip.get(.{ .opt_type = slice_str_ty });
+            var names_opt_val: InternPool.Index = .none;
+            if (is_any) {
+                ip, names_opt_val = try ip.get(.{ .opt = .{ .ty = opt_slice_ty, .val = .none } });
+            } else {
+                const codes_copy = try gpa.dupe(u32, ip.extraSlice(ip.indexToKey(ty_idx).error_set_type));
+                defer gpa.free(u32, move codes_copy);
+                var svals = ArrayList(InternPool.Index).init(gpa);
+                for (codes_copy.asSlice()) |code| {
+                    const nb = try gpa.dupe(u8, ip.getString(ip.errorNameFromCode(@intCast(code))));
+                    defer gpa.free(u8, move nb);
+                    ip, const sv = try makeStringZVal(move ip, nb.asSlice());
+                    svals = try svals.append(sv);
+                }
+                ip, const sl_v = try makeConstSlice(move ip, .slice_const_u8_sentinel_0_type, svals.items());
+                ip, names_opt_val = try ip.get(.{ .opt = .{ .ty = opt_slice_ty, .val = sl_v } });
+            }
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.error_set_struct, &.{
+                .{ .name = "error_names", .val = names_opt_val },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "error_set", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .pointer => {
+            const pinfo = Type.fromInterned(ty_idx).ptrInfo(&zcu.ip);
+            const outer_qual: ?InternPool.Key.GigQual = if (zcu.ip.indexToKey(ty_idx) == .gig_qual_type)
+                zcu.ip.indexToKey(ty_idx).gig_qual_type.kind
+            else
+                null;
+            const is_uniq = outer_qual == .@"unique" or pinfo.gig_flags.is_unique;
+            const is_froz = outer_qual == .@"frozen" or pinfo.gig_flags.is_frozen;
+
+            const sh, var ip = zcu.takeIp();
+            ip, const sz_v = try makeEnumByName(move ip, sl.pointer_size_enum, @tagName(pinfo.flags.size));
+            ip, const opt_usize_ty = try ip.get(.{ .opt_type = .usize_type });
+            const align_opt_v: InternPool.Index = if (pinfo.flags.alignment != .none) blk: {
+                ip, const av = try ip.get(.{ .int = .{ .ty = .usize_type, .storage = .{ .u64 = pinfo.flags.alignment.toByteUnits().? } } });
+                ip, const ov = try ip.get(.{ .opt = .{ .ty = opt_usize_ty, .val = av } });
+                break :blk ov;
+            } else blk: {
+                ip, const ov = try ip.get(.{ .opt = .{ .ty = opt_usize_ty, .val = .none } });
+                break :blk ov;
+            };
+            ip, const opt_as_ty = try ip.get(.{ .opt_type = sl.address_space_enum });
+            ip, const as_none = try ip.get(.{ .opt = .{ .ty = opt_as_ty, .val = .none } });
+
+            ip, const attrs_v = try makeStructByNames(gpa, move ip, sl.pointer_attrs_struct, &.{
+                .{ .name = "const", .val = if (pinfo.flags.is_const) .bool_true else .bool_false },
+                .{ .name = "volatile", .val = if (pinfo.flags.is_volatile) .bool_true else .bool_false },
+                .{ .name = "allowzero", .val = if (pinfo.flags.is_allowzero) .bool_true else .bool_false },
+                .{ .name = "addrspace", .val = as_none },
+                .{ .name = "align", .val = align_opt_v },
+                .{ .name = "is_raw", .val = if (pinfo.gig_flags.is_raw) .bool_true else .bool_false },
+                .{ .name = "is_unique", .val = if (is_uniq) .bool_true else .bool_false },
+                .{ .name = "is_frozen", .val = if (is_froz) .bool_true else .bool_false },
+            });
+            ip, const sent_ptr_v = try makeOpaqueSentinelPtr(move ip, pinfo.child, pinfo.sentinel);
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.pointer_struct, &.{
+                .{ .name = "size", .val = sz_v },
+                .{ .name = "attrs", .val = attrs_v },
+                .{ .name = "child", .val = pinfo.child },
+                .{ .name = "sentinel_ptr", .val = sent_ptr_v },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "pointer", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .array => {
+            const ai = zcu.ip.indexToKey(ty_idx).array_type;
+            const sh, var ip = zcu.takeIp();
+            ip, const len_v = try ip.get(.{ .int = .{ .ty = .comptime_int_type, .storage = .{ .u64 = ai.len } } });
+            ip, const sent_ptr_v = try makeOpaqueSentinelPtr(move ip, ai.child, ai.sentinel);
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.array_struct, &.{
+                .{ .name = "len", .val = len_v },
+                .{ .name = "child", .val = ai.child },
+                .{ .name = "sentinel_ptr", .val = sent_ptr_v },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "array", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .vector => {
+            const vi = zcu.ip.indexToKey(ty_idx).vector_type;
+            const sh, var ip = zcu.takeIp();
+            ip, const len_v = try ip.get(.{ .int = .{ .ty = .comptime_int_type, .storage = .{ .u64 = vi.len } } });
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.vector_struct, &.{
+                .{ .name = "len", .val = len_v },
+                .{ .name = "child", .val = vi.child },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "vector", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .@"struct" => {
+            if (zcu.ip.indexToKey(ty_idx) == .tuple_type) {
+                const tup = zcu.ip.indexToKey(ty_idx).tuple_type;
+                const sh, var ip = zcu.takeIp();
+                const tys_copy = try gpa.dupe(u32, ip.extraSlice(tup.types));
+                defer gpa.free(u32, move tys_copy);
+                var fnames = ArrayList(InternPool.Index).init(gpa);
+                var ftys = ArrayList(InternPool.Index).init(gpa);
+                var fattrs = ArrayList(InternPool.Index).init(gpa);
+                for (tys_copy.asSlice(), 0..) |raw_ft, i| {
+                    const idx_str = try std.fmt.allocPrint(gpa, "{d}", .{i});
+                    defer gpa.free(u8, move idx_str);
+                    ip, const nv = try makeStringZVal(move ip, idx_str.asSlice());
+                    fnames = try fnames.append(nv);
+                    const ft: InternPool.Index = @fromBackingInt(raw_ft);
+                    ftys = try ftys.append(ft);
+                    const def_v: InternPool.Index = if (i < tup.values.len) ip.indexAt(tup.values, i) else .none;
+                    ip, const dp = try makeOpaqueSentinelPtr(move ip, ft, def_v);
+                    ip, const fa = try makeStructByNames(gpa, move ip, sl.struct_field_attrs, &.{
+                        .{ .name = "comptime", .val = if (def_v != .none) .bool_true else .bool_false },
+                        .{ .name = "default_value_ptr", .val = dp },
+                    });
+                    fattrs = try fattrs.append(fa);
+                }
+                ip, const fn_sl = try makeConstSlice(move ip, .slice_const_u8_sentinel_0_type, fnames.items());
+                ip, const ft_sl = try makeConstSlice(move ip, .type_type, ftys.items());
+                ip, const fa_sl = try makeConstSlice(move ip, sl.struct_field_attrs, fattrs.items());
+                ip, const dn_sl = try makeConstSlice(move ip, .slice_const_u8_sentinel_0_type, &.{});
+                ip, const lay_v = try makeEnumByName(move ip, sl.container_layout_enum, "auto");
+                ip, const back_null = try ip.get(.{ .opt = .{ .ty = .optional_type_type, .val = .none } });
+                ip, const to_v = try makeTypeOptionsVal(gpa, move ip, sl.type_options_struct, .{});
+                ip, const p_val = try makeStructByNames(gpa, move ip, sl.struct_struct, &.{
+                    .{ .name = "is_tuple", .val = .bool_true },
+                    .{ .name = "layout", .val = lay_v },
+                    .{ .name = "backing_integer", .val = back_null },
+                    .{ .name = "field_names", .val = fn_sl },
+                    .{ .name = "field_types", .val = ft_sl },
+                    .{ .name = "field_attrs", .val = fa_sl },
+                    .{ .name = "decl_names", .val = dn_sl },
+                    .{ .name = "options", .val = to_v },
+                });
+                ip, const uv = try makeUnionByName(move ip, sl.type_union, "struct", p_val);
+                zcu = sh.putIp(move ip);
+                return .{ move zcu, .{ .ok = uv } };
+            }
+
+            const st_copy = zcu.ip.loadStructType(ty_idx).*;
+            const sh, var ip = zcu.takeIp();
+            ip, const dn_sl = try makeDeclNamesFromShell(gpa, &sh, move ip, st_copy.namespace);
+            var fnames = ArrayList(InternPool.Index).init(gpa);
+            var ftys = ArrayList(InternPool.Index).init(gpa);
+            var fattrs = ArrayList(InternPool.Index).init(gpa);
+            var fi: usize = 0;
+            while (fi < st_copy.field_types.len) : (fi += 1) {
+                const nb = try gpa.dupe(u8, ip.getString(@fromBackingInt(ip.extraSlice(st_copy.field_names)[fi])));
+                defer gpa.free(u8, move nb);
+                ip, const nv = try makeStringZVal(move ip, nb.asSlice());
+                fnames = try fnames.append(nv);
+                const ft = ip.indexAt(st_copy.field_types, fi);
+                ftys = try ftys.append(ft);
+                const def_v: InternPool.Index = if (fi < st_copy.field_inits.len) ip.indexAt(st_copy.field_inits, fi) else .none;
+                ip, const dp = try makeOpaqueSentinelPtr(move ip, ft, def_v);
+                const is_ct = fi < 64 and ((st_copy.comptime_bits >> @intCast(fi)) & 1) != 0;
+                ip, const fa = try makeStructByNames(gpa, move ip, sl.struct_field_attrs, &.{
+                    .{ .name = "comptime", .val = if (is_ct) .bool_true else .bool_false },
+                    .{ .name = "default_value_ptr", .val = dp },
+                });
+                fattrs = try fattrs.append(fa);
+            }
+            ip, const fn_sl = try makeConstSlice(move ip, .slice_const_u8_sentinel_0_type, fnames.items());
+            ip, const ft_sl = try makeConstSlice(move ip, .type_type, ftys.items());
+            ip, const fa_sl = try makeConstSlice(move ip, sl.struct_field_attrs, fattrs.items());
+            ip, const lay_v = try makeEnumByName(move ip, sl.container_layout_enum, @tagName(st_copy.layout));
+            const back_v: InternPool.Index = if (st_copy.layout == .@"packed") blk: {
+                var b_int_ty = st_copy.backing_int_ty;
+                if (b_int_ty == .none) {
+                    var total_bits: u64 = 0;
+                    for (ftys.items()) |ft_i| {
+                        total_bits += Type.fromInterned(ft_i).bitSize(&ip, &sh.target);
+                    }
+                    ip, b_int_ty = try ip.get(.{ .int_type = .{ .signedness = .unsigned, .bits = @intCast(total_bits) } });
+                }
+                ip, const ov = try ip.get(.{ .opt = .{ .ty = .optional_type_type, .val = b_int_ty } });
+                break :blk ov;
+            } else blk: {
+                ip, const ov = try ip.get(.{ .opt = .{ .ty = .optional_type_type, .val = .none } });
+                break :blk ov;
+            };
+            ip, const to_v = try makeTypeOptionsVal(gpa, move ip, sl.type_options_struct, st_copy.options);
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.struct_struct, &.{
+                .{ .name = "is_tuple", .val = .bool_false },
+                .{ .name = "layout", .val = lay_v },
+                .{ .name = "backing_integer", .val = back_v },
+                .{ .name = "field_names", .val = fn_sl },
+                .{ .name = "field_types", .val = ft_sl },
+                .{ .name = "field_attrs", .val = fa_sl },
+                .{ .name = "decl_names", .val = dn_sl },
+                .{ .name = "options", .val = to_v },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "struct", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .@"enum" => {
+            const en_copy = zcu.ip.loadEnumType(ty_idx).*;
+            const sh, var ip = zcu.takeIp();
+            ip, const dn_sl = try makeDeclNamesFromShell(gpa, &sh, move ip, en_copy.namespace);
+            var fnames = ArrayList(InternPool.Index).init(gpa);
+            var fvals = ArrayList(InternPool.Index).init(gpa);
+            var fi: usize = 0;
+            while (fi < en_copy.field_names.len) : (fi += 1) {
+                const nb = try gpa.dupe(u8, ip.getString(@fromBackingInt(ip.extraSlice(en_copy.field_names)[fi])));
+                defer gpa.free(u8, move nb);
+                ip, const nv = try makeStringZVal(move ip, nb.asSlice());
+                fnames = try fnames.append(nv);
+                const raw_v = ip.indexAt(en_copy.field_values, fi);
+                const s_int = Value.fromInterned(raw_v).toSignedInt(&ip);
+                ip, const cv = try ip.get(.{ .int = .{ .ty = .comptime_int_type, .storage = .{ .i64 = s_int } } });
+                fvals = try fvals.append(cv);
+            }
+            ip, const fn_sl = try makeConstSlice(move ip, .slice_const_u8_sentinel_0_type, fnames.items());
+            ip, const fv_sl = try makeConstSlice(move ip, .comptime_int_type, fvals.items());
+            ip, const md_v = try makeEnumByName(move ip, sl.enum_mode_enum, if (en_copy.nonexhaustive) "nonexhaustive" else "exhaustive");
+            ip, const to_v = try makeTypeOptionsVal(gpa, move ip, sl.type_options_struct, .{});
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.enum_struct, &.{
+                .{ .name = "tag_type", .val = en_copy.tag_ty },
+                .{ .name = "mode", .val = md_v },
+                .{ .name = "field_names", .val = fn_sl },
+                .{ .name = "field_values", .val = fv_sl },
+                .{ .name = "decl_names", .val = dn_sl },
+                .{ .name = "options", .val = to_v },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "enum", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .@"union" => {
+            const un_copy = zcu.ip.loadUnionType(ty_idx).*;
+            const sh, var ip = zcu.takeIp();
+            ip, const dn_sl = try makeDeclNamesFromShell(gpa, &sh, move ip, un_copy.namespace);
+            var fnames = ArrayList(InternPool.Index).init(gpa);
+            var ftys = ArrayList(InternPool.Index).init(gpa);
+            var fattrs = ArrayList(InternPool.Index).init(gpa);
+            var fi: usize = 0;
+            while (fi < un_copy.field_types.len) : (fi += 1) {
+                const nb = try gpa.dupe(u8, ip.getString(@fromBackingInt(ip.extraSlice(un_copy.field_names)[fi])));
+                defer gpa.free(u8, move nb);
+                ip, const nv = try makeStringZVal(move ip, nb.asSlice());
+                fnames = try fnames.append(nv);
+                ftys = try ftys.append(ip.indexAt(un_copy.field_types, fi));
+                ip, const fa = try makeStructByNames(gpa, move ip, sl.union_field_attrs, &.{});
+                fattrs = try fattrs.append(fa);
+            }
+            ip, const fn_sl = try makeConstSlice(move ip, .slice_const_u8_sentinel_0_type, fnames.items());
+            ip, const ft_sl = try makeConstSlice(move ip, .type_type, ftys.items());
+            ip, const fa_sl = try makeConstSlice(move ip, sl.union_field_attrs, fattrs.items());
+            ip, const lay_v = try makeEnumByName(move ip, sl.container_layout_enum, @tagName(un_copy.layout));
+            ip, const tag_opt_v = try ip.get(.{ .opt = .{
+                .ty = .optional_type_type,
+                .val = un_copy.tag_ty,
+            } });
+            ip, const back_null = try ip.get(.{ .opt = .{ .ty = .optional_type_type, .val = .none } });
+            ip, const to_v = try makeTypeOptionsVal(gpa, move ip, sl.type_options_struct, un_copy.options);
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.union_struct, &.{
+                .{ .name = "layout", .val = lay_v },
+                .{ .name = "tag_type", .val = tag_opt_v },
+                .{ .name = "backing_integer", .val = back_null },
+                .{ .name = "field_names", .val = fn_sl },
+                .{ .name = "field_types", .val = ft_sl },
+                .{ .name = "field_attrs", .val = fa_sl },
+                .{ .name = "decl_names", .val = dn_sl },
+                .{ .name = "options", .val = to_v },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "union", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .@"fn" => {
+            const ft = zcu.ip.indexToKey(ty_idx).func_type;
+            const sh, var ip = zcu.takeIp();
+            const pt_raw = try gpa.dupe(u32, ip.extraSlice(ft.param_types));
+            defer gpa.free(u32, move pt_raw);
+            var p_opt_tys = ArrayList(InternPool.Index).init(gpa);
+            var p_attrs = ArrayList(InternPool.Index).init(gpa);
+            var is_gen = ft.return_type == .generic_poison_type;
+            for (pt_raw.asSlice(), 0..) |raw_pt, i| {
+                const pt: InternPool.Index = @fromBackingInt(raw_pt);
+                const p_gen = pt == .generic_poison_type or (i < 32 and ft.paramIsComptime(@intCast(i)));
+                if (p_gen) is_gen = true;
+                ip, const ov = try ip.get(.{ .opt = .{
+                    .ty = .optional_type_type,
+                    .val = if (pt == .generic_poison_type) .none else pt,
+                } });
+                p_opt_tys = try p_opt_tys.append(ov);
+                const noal = i < 32 and ft.paramIsNoalias(@intCast(i));
+                ip, const pa = try makeStructByNames(gpa, move ip, sl.fn_param_attrs_struct, &.{
+                    .{ .name = "noalias", .val = if (noal) .bool_true else .bool_false },
+                });
+                p_attrs = try p_attrs.append(pa);
+            }
+            ip, const pt_sl = try makeConstSlice(move ip, .optional_type_type, p_opt_tys.items());
+            ip, const pa_sl = try makeConstSlice(move ip, sl.fn_param_attrs_struct, p_attrs.items());
+            ip, const ret_opt = try ip.get(.{ .opt = .{
+                .ty = .optional_type_type,
+                .val = if (ft.return_type == .generic_poison_type) .none else ft.return_type,
+            } });
+            ip, const rrd_v = try ip.get(.{ .int = .{ .ty = .u32_type, .storage = .{ .u64 = ft.return_region_deps } } });
+            ip, const fn_at = try makeStructByNames(gpa, move ip, sl.fn_attrs_struct, &.{
+                .{ .name = "varargs", .val = if (ft.is_var_args) .bool_true else .bool_false },
+                .{ .name = "is_unsafe", .val = if (ft.is_unsafe) .bool_true else .bool_false },
+                .{ .name = "return_regions", .val = rrd_v },
+            });
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.fn_struct, &.{
+                .{ .name = "attrs", .val = fn_at },
+                .{ .name = "is_generic", .val = if (is_gen) .bool_true else .bool_false },
+                .{ .name = "return_type", .val = ret_opt },
+                .{ .name = "param_types", .val = pt_sl },
+                .{ .name = "param_attrs", .val = pa_sl },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "fn", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        .@"opaque" => {
+            const sh, var ip = zcu.takeIp();
+            ip, const dn_sl = try makeConstSlice(move ip, .slice_const_u8_sentinel_0_type, &.{});
+            ip, const p_val = try makeStructByNames(gpa, move ip, sl.opaque_struct, &.{
+                .{ .name = "decl_names", .val = dn_sl },
+            });
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "opaque", p_val);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+        else => {
+            const sh, var ip = zcu.takeIp();
+            ip, const uv = try makeUnionByName(move ip, sl.type_union, "void", .void_value);
+            zcu = sh.putIp(move ip);
+            return .{ move zcu, .{ .ok = uv } };
+        },
+    }
+}
+
+fn makeDeclNamesFromShell(
+    gpa: Allocator,
+    sh: &Zcu.ZcuShell,
+    ip_in: unique InternPool,
+    ns_idx: InternPool.NamespaceIndex,
+) Allocator.Error!(unique InternPool, InternPool.Index) {
+    var ip = move ip_in;
+    var str_vals = ArrayList(InternPool.Index).init(gpa);
+    if (ns_idx != .none) {
+        const dnames = sh.namespaces.items()[@backingInt(ns_idx)].decl_names.items();
+        for (dnames) |dn| {
+            const copy = try gpa.dupe(u8, ip.getString(dn));
+            defer gpa.free(u8, move copy);
+            ip, const sv = try makeStringZVal(move ip, copy.asSlice());
+            str_vals = try str_vals.append(sv);
+        }
+    }
+    return makeConstSlice(move ip, .slice_const_u8_sentinel_0_type, str_vals.items());
+}
+
+// ---- Type Reification (`@Int`, `@Vector`, `@Tuple`, `@Pointer`, `@Fn`, `@Enum`, `@Struct`, `@Union`) ----
+
+fn enumOrLitName(ip: &InternPool, val_idx: InternPool.Index) []u8 {
+    const inner = Value.fromInterned(val_idx).unwrapGigVal(ip).toIntern();
+    switch (ip.indexToKey(inner)) {
+        .enum_literal => |s| return ip.getString(s),
+        .enum_tag => |et| {
+            const base = ip.unwrapGigQual(et.ty);
+            if (ip.indexToKey(base) == .enum_type) {
+                const en = ip.loadEnumType(base);
+                const target = Value.fromInterned(et.int).toSignedInt(ip);
+                var i: usize = 0;
+                while (i < en.field_values.len) : (i += 1) {
+                    if (Value.fromInterned(ip.indexAt(en.field_values, i)).toSignedInt(ip) == target) {
+                        return ip.getString(@fromBackingInt(ip.extraSlice(en.field_names)[i]));
+                    }
+                }
+            }
+            return "";
+        },
+        else => return "",
+    }
+}
+
+pub fn extractComptimeSliceItems(
+    gpa: Allocator,
+    ip: &InternPool,
+    val_idx: InternPool.Index,
+) region(gpa) Allocator.Error!unique ArrayList(InternPool.Index) {
+    var out = ArrayList(InternPool.Index).init(gpa);
+    const inner = Value.fromInterned(val_idx).unwrapGigVal(ip).toIntern();
+    switch (ip.indexToKey(inner)) {
+        .aggregate => |agg| {
+            const agg_ty = ip.unwrapGigQual(agg.ty);
+            if (ip.indexToKey(agg_ty) == .struct_type) {
+                return out;
+            }
+            switch (agg.storage) {
+                .elems => |sl| {
+                    for (ip.extraSlice(sl)) |raw_w| out = try out.append(@fromBackingInt(raw_w));
+                },
+                .repeated_elem => |rep| {
+                    const len = Type.fromInterned(agg.ty).arrayLen(ip);
+                    var k: u64 = 0;
+                    while (k < len) : (k += 1) out = try out.append(rep);
+                },
+                .bytes => |bs| {
+                    for (ip.rawBytesSlice(bs)) |b| out = try out.append(ip.u8Val(b));
+                },
+            }
+        },
+        .slice => |sv| {
+            const len: usize = @intCast(Value.fromInterned(sv.len).toUnsignedInt(ip));
+            var cur_ptr = Value.fromInterned(sv.ptr).unwrapGigVal(ip).toIntern();
+            var start_off: usize = 0;
+            while (ip.indexToKey(cur_ptr) == .ptr) {
+                const pk = ip.indexToKey(cur_ptr).ptr;
+                switch (pk.base_addr) {
+                    .arr_elem => |ae| {
+                        start_off += @intCast(ae.index);
+                        cur_ptr = Value.fromInterned(ae.base).unwrapGigVal(ip).toIntern();
+                    },
+                    .uav => |u| {
+                        const base_items = try extractComptimeSliceItems(gpa, ip, u.val);
+                        const end_off = @min(start_off + len, base_items.len);
+                        if (start_off < end_off) {
+                            out = try out.appendSlice(base_items.items()[start_off..end_off]);
+                        }
+                        break;
+                    },
+                    .nav => |n| {
+                        const base_items = try extractComptimeSliceItems(gpa, ip, ip.getNav(n).val);
+                        const end_off = @min(start_off + len, base_items.len);
+                        if (start_off < end_off) {
+                            out = try out.appendSlice(base_items.items()[start_off..end_off]);
+                        }
+                        break;
+                    },
+                    else => break,
+                }
+            }
+        },
+        .ptr => |pk| switch (pk.base_addr) {
+            .uav => |u| return extractComptimeSliceItems(gpa, ip, u.val),
+            .nav => |n| return extractComptimeSliceItems(gpa, ip, ip.getNav(n).val),
+            else => {},
+        },
+        else => {},
+    }
+    return out;
+}
+
+fn extractComptimeSliceOrSplatItems(
+    gpa: Allocator,
+    ip: &InternPool,
+    val_idx: InternPool.Index,
+    expected_len: usize,
+) region(gpa) Allocator.Error!unique ArrayList(InternPool.Index) {
+    const inner = Value.fromInterned(val_idx).unwrapGigVal(ip).toIntern();
+    if (ip.indexToKey(inner) == .slice or expected_len == 0) {
+        return extractComptimeSliceItems(gpa, ip, val_idx);
+    }
+    var items = try extractComptimeSliceItems(gpa, ip, val_idx);
+    if (items.len > 0) return items;
+
+    var cand = inner;
+    if (ip.indexToKey(cand) == .ptr) {
+        const pk = ip.indexToKey(cand).ptr;
+        switch (pk.base_addr) {
+            .uav => |u| cand = Value.fromInterned(u.val).unwrapGigVal(ip).toIntern(),
+            .nav => |n| cand = Value.fromInterned(ip.getNav(n).val).unwrapGigVal(ip).toIntern(),
+            else => return items,
+        }
+    }
+    if (cand == .none) return items;
+    const cty = ip.unwrapGigQual(ip.typeOf(cand));
+    if (ip.indexToKey(cty) == .array_type or ip.indexToKey(cty) == .tuple_type) return items;
+    var k: usize = 0;
+    while (k < expected_len) : (k += 1) {
+        items = try items.append(cand);
+    }
+    return items;
+}
+
+pub fn extractComptimeStringBytes(gpa: Allocator, ip: &InternPool, val_idx: InternPool.Index) region(gpa) Allocator.Error!unique ArrayList(u8) {
+    var out = ArrayList(u8).init(gpa);
+    const owned = try Value.fromInterned(val_idx).toAllocatedBytes(gpa, ip);
+    defer gpa.free(u8, move owned);
+    out = try out.appendSlice(owned.asSlice());
+    return out;
+}
+
+pub fn reifyInt(zcu_in: unique Zcu, sign_val: InternPool.Index, bits_val: InternPool.Index) Allocator.Error!(unique Zcu, Sema.ValOutcome) {
+    var zcu = move zcu_in;
+    const sname = enumOrLitName(&zcu.ip, sign_val);
+    const sign: std.lang.Signedness = if (mem.eql(u8, sname, "signed")) .signed else .unsigned;
+    const bits: u16 = @intCast(Value.fromInterned(bits_val).toUnsignedInt(&zcu.ip));
+    const sh, var ip = zcu.takeIp();
+    ip, const ty = try ip.get(.{ .int_type = .{ .signedness = sign, .bits = bits } });
+    zcu = sh.putIp(move ip);
+    return .{ move zcu, .{ .ok = ty } };
+}
+
+pub fn reifyVector(zcu_in: unique Zcu, len_val: InternPool.Index, child_ty: InternPool.Index) Allocator.Error!(unique Zcu, Sema.ValOutcome) {
+    var zcu = move zcu_in;
+    const len: u32 = @intCast(Value.fromInterned(len_val).toUnsignedInt(&zcu.ip));
+    const sh, var ip = zcu.takeIp();
+    ip, const ty = try ip.get(.{ .vector_type = .{ .len = len, .child = child_ty } });
+    zcu = sh.putIp(move ip);
+    return .{ move zcu, .{ .ok = ty } };
+}
+
+pub fn reifyTuple(zcu_in: unique Zcu, types_slice_val: InternPool.Index) Allocator.Error!(unique Zcu, Sema.ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    const items = try extractComptimeSliceItems(gpa, &zcu.ip, types_slice_val);
+    const sh, var ip = zcu.takeIp();
+    ip, const sl = try ip.addIndexSlice(items.items());
+    ip, const ty = try ip.get(.{ .tuple_type = .{ .types = sl, .values = .empty } });
+    zcu = sh.putIp(move ip);
+    return .{ move zcu, .{ .ok = ty } };
+}
+
+fn readStructFieldVal(ip: &InternPool, agg_val: InternPool.Index, field_name: []u8) ?InternPool.Index {
+    const inner = Value.fromInterned(agg_val).unwrapGigVal(ip).toIntern();
+    const ty = ip.unwrapGigQual(ip.typeOf(inner));
+    if (ip.indexToKey(ty) == .struct_type) {
+        if (ip.loadStructType(ty).findField(ip, field_name)) |fidx| {
+            if (Value.fromInterned(inner).elemValueAt(ip, fidx)) |ev| return ev.toIntern();
+        }
+    }
+    return null;
+}
+
+pub fn reifyPointer(
+    zcu_in: unique Zcu,
+    size_val: InternPool.Index,
+    attrs_val: InternPool.Index,
+    child_ty: InternPool.Index,
+    sentinel_opt_val: InternPool.Index,
+) Allocator.Error!(unique Zcu, Sema.ValOutcome) {
+    var zcu = move zcu_in;
+    const sz_s = enumOrLitName(&zcu.ip, size_val);
+    const size: std.lang.Type.Pointer.Size = if (mem.eql(u8, sz_s, "many"))
+        .many
+    else if (mem.eql(u8, sz_s, "slice"))
+        .slice
+    else if (mem.eql(u8, sz_s, "c"))
+        .c
+    else
+        .one;
+
+    var is_const = false;
+    var is_vol = false;
+    var is_az = false;
+    var is_raw = false;
+    var is_uniq = false;
+    var is_froz = false;
+    if (readStructFieldVal(&zcu.ip, attrs_val, "const")) |v| is_const = Value.fromInterned(v).toBool(&zcu.ip);
+    if (readStructFieldVal(&zcu.ip, attrs_val, "volatile")) |v| is_vol = Value.fromInterned(v).toBool(&zcu.ip);
+    if (readStructFieldVal(&zcu.ip, attrs_val, "allowzero")) |v| is_az = Value.fromInterned(v).toBool(&zcu.ip);
+    if (readStructFieldVal(&zcu.ip, attrs_val, "is_raw")) |v| is_raw = Value.fromInterned(v).toBool(&zcu.ip);
+    if (readStructFieldVal(&zcu.ip, attrs_val, "is_unique")) |v| is_uniq = Value.fromInterned(v).toBool(&zcu.ip);
+    if (readStructFieldVal(&zcu.ip, attrs_val, "is_frozen")) |v| is_froz = Value.fromInterned(v).toBool(&zcu.ip);
+
+    var sent: InternPool.Index = .none;
+    if (sentinel_opt_val != .null_value) {
+        const si = Value.fromInterned(sentinel_opt_val).unwrapGigVal(&zcu.ip).toIntern();
+        if (zcu.ip.indexToKey(si) == .opt) {
+            sent = zcu.ip.indexToKey(si).opt.val;
+        }
+    }
+
+    const sh, var ip = zcu.takeIp();
+    ip, var pty = try ip.get(.{ .ptr_type = .{
+        .child = child_ty,
+        .sentinel = sent,
+        .flags = .{ .size = size, .is_const = is_const, .is_volatile = is_vol, .is_allowzero = is_az },
+        .gig_flags = .{ .is_raw = is_raw },
+    } });
+    if (is_uniq) {
+        ip, pty = try ip.get(.{ .gig_qual_type = .{ .kind = .@"unique", .child = pty } });
+    } else if (is_froz) {
+        ip, pty = try ip.get(.{ .gig_qual_type = .{ .kind = .@"frozen", .child = pty } });
+    }
+    zcu = sh.putIp(move ip);
+    return .{ move zcu, .{ .ok = pty } };
+}
+
+pub fn reifyFn(
+    zcu_in: unique Zcu,
+    params_val: InternPool.Index,
+    param_attrs_val: InternPool.Index,
+    ret_ty: InternPool.Index,
+    attrs_val: InternPool.Index,
+) Allocator.Error!(unique Zcu, Sema.ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    const p_items = try extractComptimeSliceItems(gpa, &zcu.ip, params_val);
+    const pa_items = try extractComptimeSliceOrSplatItems(gpa, &zcu.ip, param_attrs_val, p_items.len);
+    var ct_mask: u32 = 0;
+    for (pa_items.items(), 0..) |pai, pi| {
+        if (pi < 32) {
+            if (readStructFieldVal(&zcu.ip, pai, "is_comptime")) |cv| {
+                if (Value.fromInterned(cv).toBool(&zcu.ip)) ct_mask |= @as(u32, 1) << @intCast(pi);
+            }
+        }
+    }
+    var is_va = false;
+    var is_uns = false;
+    var rrd: u32 = 0;
+    if (readStructFieldVal(&zcu.ip, attrs_val, "varargs")) |v| is_va = Value.fromInterned(v).toBool(&zcu.ip);
+    if (readStructFieldVal(&zcu.ip, attrs_val, "is_unsafe")) |v| is_uns = Value.fromInterned(v).toBool(&zcu.ip);
+    if (readStructFieldVal(&zcu.ip, attrs_val, "return_regions")) |v| rrd = @intCast(Value.fromInterned(v).toUnsignedInt(&zcu.ip));
+
+    const sh, var ip = zcu.takeIp();
+    ip, const pt_sl = try ip.addIndexSlice(p_items.items());
+    ip, const fty = try ip.get(.{ .func_type = .{
+        .param_types = pt_sl,
+        .return_type = ret_ty,
+        .comptime_bits = ct_mask,
+        .is_var_args = is_va,
+        .is_unsafe = is_uns,
+        .return_region_deps = rrd,
+    } });
+    zcu = sh.putIp(move ip);
+    return .{ move zcu, .{ .ok = fty } };
+}
+
+pub fn reifyEnum(
+    zcu_in: unique Zcu,
+    tag_ty: InternPool.Index,
+    mode_val: InternPool.Index,
+    names_val: InternPool.Index,
+    vals_val: InternPool.Index,
+) Allocator.Error!(unique Zcu, Sema.ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    const nonex = mem.eql(u8, enumOrLitName(&zcu.ip, mode_val), "nonexhaustive");
+    const n_items = try extractComptimeSliceItems(gpa, &zcu.ip, names_val);
+    const v_items = try extractComptimeSliceItems(gpa, &zcu.ip, vals_val);
+
+    var fnames_u32 = ArrayList(u32).init(gpa);
+    var fvals = ArrayList(InternPool.Index).init(gpa);
+    for (n_items.items(), 0..) |ni, i| {
+        const sb = try extractComptimeStringBytes(gpa, &zcu.ip, ni);
+        zcu, const ns = try zcu.internString(sb.items());
+        fnames_u32 = try fnames_u32.append(@backingInt(ns));
+        const raw_v = if (i < v_items.len) v_items.items()[i] else .zero;
+        const iv_s = Value.fromInterned(raw_v).toSignedInt(&zcu.ip);
+        const sh_i, var ip_i = zcu.takeIp();
+        ip_i, const tv = try ip_i.get(.{ .int = .{ .ty = tag_ty, .storage = .{ .i64 = iv_s } } });
+        zcu = sh_i.putIp(move ip_i);
+        fvals = try fvals.append(tv);
+    }
+
+    zcu, const en_s = try zcu.internString("ReifiedEnum");
+    const sh, var ip = zcu.takeIp();
+    ip, const fn_sl = try ip.addExtraSlice(fnames_u32.items());
+    ip, const fv_sl = try ip.addIndexSlice(fvals.items());
+    ip, const ety, _ = try ip.createEnumType(.{
+        .name = en_s,
+        .fqn = en_s,
+        .tag_ty = tag_ty,
+        .nonexhaustive = nonex,
+        .field_names = fn_sl,
+        .field_values = fv_sl,
+    });
+    zcu = sh.putIp(move ip);
+    return .{ move zcu, .{ .ok = ety } };
+}
+
+pub fn reifyStruct(
+    zcu_in: unique Zcu,
+    layout_val: InternPool.Index,
+    backing_opt_val: InternPool.Index,
+    names_val: InternPool.Index,
+    types_val: InternPool.Index,
+    attrs_val: InternPool.Index,
+) Allocator.Error!(unique Zcu, Sema.ValOutcome) {
+    const gpa = zcu_in.gpa;
+    var zcu = move zcu_in;
+    const lay_s = enumOrLitName(&zcu.ip, layout_val);
+    const layout: std.lang.Type.ContainerLayout = if (mem.eql(u8, lay_s, "extern"))
+        .@"extern"
+    else if (mem.eql(u8, lay_s, "packed"))
+        .@"packed"
+    else
+        .auto;
+
+    var back_ty: InternPool.Index = .none;
+    if (backing_opt_val != .null_value) {
+        const bi = Value.fromInterned(backing_opt_val).unwrapGigVal(&zcu.ip).toIntern();
+        if (zcu.ip.indexToKey(bi) == .opt) back_ty = zcu.ip.indexToKey(bi).opt.val;
+    }
+
+    const n_items = try extractComptimeSliceItems(gpa, &zcu.ip, names_val);
+    const t_items = try extractComptimeSliceOrSplatItems(gpa, &zcu.ip, types_val, n_items.len);
+    const a_items = try extractComptimeSliceOrSplatItems(gpa, &zcu.ip, attrs_val, n_items.len);
+
+    var fnames_u32 = ArrayList(u32).init(gpa);
+    var finits = ArrayList(InternPool.Index).init(gpa);
+    var ct_bits: u64 = 0;
+    for (n_items.items(), 0..) |ni, i| {
+        const sb = try extractComptimeStringBytes(gpa, &zcu.ip, ni);
+        zcu, const ns = try zcu.internString(sb.items());
+        fnames_u32 = try fnames_u32.append(@backingInt(ns));
+        var def_v: InternPool.Index = .none;
+        if (i < a_items.len) {
+            const ai = a_items.items()[i];
+            if (readStructFieldVal(&zcu.ip, ai, "comptime")) |cv| {
+                if (Value.fromInterned(cv).toBool(&zcu.ip) and i < 64) ct_bits |= @as(u64, 1) << @intCast(i);
+            }
+            if (readStructFieldVal(&zcu.ip, ai, "default_value_ptr")) |dp| {
+                const dpi = Value.fromInterned(dp).unwrapGigVal(&zcu.ip).toIntern();
+                var ptr_cand = dpi;
+                if (zcu.ip.indexToKey(dpi) == .opt) {
+                    ptr_cand = zcu.ip.indexToKey(dpi).opt.val;
+                }
+                if (ptr_cand != .none and ptr_cand != .null_value) {
+                    const p_v = Value.fromInterned(ptr_cand).unwrapGigVal(&zcu.ip).toIntern();
+                    if (zcu.ip.indexToKey(p_v) == .ptr) {
+                        switch (zcu.ip.indexToKey(p_v).ptr.base_addr) {
+                            .uav => |u| def_v = u.val,
+                            .nav => |n| def_v = zcu.ip.getNav(n).val,
+                            else => {},
+                        }
+                    }
+                }
+            }
+            if (def_v != .none and i < t_items.len) {
+                zcu, const dc = try Sema.coerceComptimeValue(move zcu, 0, def_v, t_items.items()[i]);
+                if (dc == .ok) def_v = dc.ok;
+            }
+        }
+        finits = try finits.append(def_v);
+    }
+
+    zcu, const sn_s = try zcu.internString("ReifiedStruct");
+    const sh, var ip = zcu.takeIp();
+    ip, const fn_sl = try ip.addExtraSlice(fnames_u32.items());
+    ip, const ft_sl = try ip.addIndexSlice(t_items.items());
+    ip, const fi_sl = try ip.addIndexSlice(finits.items());
+    ip, const sty, _ = try ip.createStructType(.{
+        .name = sn_s,
+        .fqn = sn_s,
+        .layout = layout,
+        .backing_int_ty = back_ty,
+        .field_names = fn_sl,
+        .field_types = ft_sl,
+        .field_inits = fi_sl,
+        .comptime_bits = ct_bits,
+        .layout_resolved = true,
+    });
+    zcu = sh.putIp(move ip);
+    return .{ move zcu, .{ .ok = sty } };
+}
+
+pub fn reifyUnion(
+    zcu_in: unique Zcu,
+    layout_val: InternPool.Index,
+    tag_opt_val: InternPool.Index,
+    names_val: InternPool.Index,
+    types_val: InternPool.Index,
+    attrs_val: InternPool.Index,
+) Allocator.Error!(unique Zcu, Sema.ValOutcome) {
+    const gpa = zcu_in.gpa;
+    _ = attrs_val;
+    var zcu = move zcu_in;
+    const lay_s = enumOrLitName(&zcu.ip, layout_val);
+    const layout: std.lang.Type.ContainerLayout = if (mem.eql(u8, lay_s, "extern"))
+        .@"extern"
+    else if (mem.eql(u8, lay_s, "packed"))
+        .@"packed"
+    else
+        .auto;
+
+    var tag_ty: InternPool.Index = .none;
+    if (tag_opt_val != .null_value) {
+        const ti = Value.fromInterned(tag_opt_val).unwrapGigVal(&zcu.ip).toIntern();
+        if (zcu.ip.indexToKey(ti) == .opt) tag_ty = zcu.ip.indexToKey(ti).opt.val;
+    }
+
+    const n_items = try extractComptimeSliceItems(gpa, &zcu.ip, names_val);
+    const t_items = try extractComptimeSliceOrSplatItems(gpa, &zcu.ip, types_val, n_items.len);
+    var fnames_u32 = ArrayList(u32).init(gpa);
+    for (n_items.items()) |ni| {
+        const sb = try extractComptimeStringBytes(gpa, &zcu.ip, ni);
+        zcu, const ns = try zcu.internString(sb.items());
+        fnames_u32 = try fnames_u32.append(@backingInt(ns));
+    }
+
+    zcu, const un_s = try zcu.internString("ReifiedUnion");
+    const sh, var ip = zcu.takeIp();
+    ip, const fn_sl = try ip.addExtraSlice(fnames_u32.items());
+    ip, const ft_sl = try ip.addIndexSlice(t_items.items());
+    ip, const uty, _ = try ip.createUnionType(.{
+        .name = un_s,
+        .fqn = un_s,
+        .layout = layout,
+        .has_runtime_tag = tag_ty != .none,
+        .tag_ty = tag_ty,
+        .field_names = fn_sl,
+        .field_types = ft_sl,
+        .layout_resolved = true,
+    });
+    zcu = sh.putIp(move ip);
+    return .{ move zcu, .{ .ok = uty } };
+}

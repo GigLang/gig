@@ -5,8 +5,8 @@ following [`doc/zig-to-gig.md`](zig-to-gig.md) and [`doc/stdlib-port.md`](stdlib
 [`doc/compiler-porting.md`](compiler-porting.md) is the how-to; the per-batch notes in
 [`doc/compiler-port/`](compiler-port/) record design deviations and Stage-0 compiler findings.
 
-Stage-0 `src/*.zig` (`zig-out/bin/gig`) remains in tree as the host Zig bootstrap compiler that builds and verifies
-the standalone pure-Gig compiler binary **`zig-out/bin/gigc`** (`zig build gigc -Dno-lib` and
+Stage-0 `src/*.zig` (`gig-out/bin/gig`) remains in tree as the host Zig bootstrap compiler that builds and verifies
+the standalone pure-Gig compiler binary **`gig-out/bin/gigc`** (`zig build gigc -Dno-lib` and
 `zig build test-compiler-gig -Dno-lib`).
 
 ---
@@ -22,7 +22,7 @@ the standalone pure-Gig compiler binary **`zig-out/bin/gigc`** (`zig build gigc 
 | **Semantic Analysis & Compilation Unit** | `Module.gig`, `Zcu.gig`, `Zcu/PerThread.gig`, `RangeSet.gig`, `mutable_value.gig`, `Sema.gig`, `Sema/{arith,LowerZon,type_resolution,reinterpret,comptime_ptr_access}.gig` | `0`-`unsafe` multi-file `Zcu`, namespace/container/Nav resolution, comptime evaluator, `@import`, checked/wrapping/saturating arithmetic, endian-aware `@bitCast`, runtime `Gir -> Air` lowering & `unsafe` gating |
 | **Gig Safety Verifier & Lowerer** | `Gig/Check.gig`, `Gig/Lower.gig` | `0`-`unsafe` implementation of all 4 compile-time safety passes (**Pass A** affine moves / `must_consume`, **Pass B** lexical regions & borrow escape, **Pass C** `scope`/`spawn`/`join` concurrency, **Pass D** `tail return`) + deterministic RAII destructor & drop-flag lowering |
 | **Backends, Register Manager & Linker** | `codegen.gig`, `codegen/c.gig`, `codegen/c/type.gig`, `codegen/x86_64/{bits,abi,Encoding,encoder,Disassembler,Mir}.gig`, `register_manager.gig`, `link.gig`, `link/{C,StringTable,MappedFile,ConstPool,Queue,LdScript,table_section}.gig` | Portable ISO C11 code generator (`-ofmt=c`) + native Linux `x86_64` executable/object/shared-library/test-runner linker via system `cc`, plus pure-Gig `x86_64` instruction encoder/disassembler/MIR & register manager |
-| **Top-Level Pipeline & CLI (`gigc`)** | `Compilation.gig`, `main.gig`, `compiler.gig` | Standalone `zig-out/bin/gigc` supporting `build-exe`, `build-obj`, `build-lib`, `run`, `test`, `fmt`, `ast-check`, `targets`, `env`, `version` |
+| **Top-Level Pipeline & CLI (`gigc`)** | `Compilation.gig`, `main.gig`, `compiler.gig` | Standalone `gig-out/bin/gigc` supporting `build-exe`, `build-obj`, `build-lib`, `run`, `test`, `fmt`, `ast-check`, `targets`, `env`, `version` |
 
 ---
 
@@ -59,17 +59,17 @@ the standalone pure-Gig compiler binary **`zig-out/bin/gigc`** (`zig build gigc 
 ## Building & Verifying `gigc`
 
 ```sh
-# Build Stage-0 gig (`zig-out/bin/gig`) and the pure-Gig compiler (`zig-out/bin/gigc`):
+# Build Stage-0 gig (`gig-out/bin/gig`) and the pure-Gig compiler (`gig-out/bin/gigc`):
 zig build -Dno-lib -j64
 zig build gigc -Dno-lib -j64
 
 # Format-check all 76 `src/**/*.gig` modules and run end-to-end compiler tests:
 zig build test-compiler-gig -Dno-lib -j64
 
-# Invoke `zig-out/bin/gigc` directly:
-./zig-out/bin/gigc version
-./zig-out/bin/gigc run hello.gig
-./zig-out/bin/gigc test hello.gig
-./zig-out/bin/gigc build-exe -O ReleaseFast -femit-bin=hello hello.gig
-./zig-out/bin/gigc build-exe -ofmt=c -femit-bin=hello.c hello.gig
+# Invoke `gig-out/bin/gigc` directly:
+./gig-out/bin/gigc version
+./gig-out/bin/gigc run hello.gig
+./gig-out/bin/gigc test hello.gig
+./gig-out/bin/gigc build-exe -O ReleaseFast -femit-bin=hello hello.gig
+./gig-out/bin/gigc build-exe -ofmt=c -femit-bin=hello.c hello.gig
 ```

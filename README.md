@@ -48,7 +48,7 @@ Gig is early. The compiler is **100% self-hosted in pure Gig** (`src/**/*.gig`),
 
 ## Building & Testing
 
-Bootstrap the self-hosted Gig compiler (`zig-out/bin/gig`) across all CPU cores using **only a C99/C11 compiler** (no host Zig or LLVM required):
+Bootstrap the self-hosted Gig compiler (`gig-out/bin/gig`) across all CPU cores using **only a C99/C11 compiler** (no host Zig or LLVM required):
 
 ```sh
 cc -std=c99 -O2 -o bootstrap bootstrap.c
@@ -66,18 +66,18 @@ ctest --test-dir build --output-on-failure -j64
 Rebuild the compiler from live `.gig` sources, refresh the 64-shard C11 bootstrap, or run the parallel test suite:
 
 ```sh
-./zig-out/bin/gig build-exe -O ReleaseFast --zig-lib-dir lib -femit-bin=zig-out/bin/gig2 src/main.gig
-./zig-out/bin/gig build-exe -O ReleaseFast --zig-lib-dir lib -femit-bin=zig-out/bin/runner test/gig/runner.gig
-./zig-out/bin/runner ./zig-out/bin/gig lib test/gig -j 64
+./gig-out/bin/gig build-exe -O ReleaseFast --zig-lib-dir lib -femit-bin=gig-out/bin/gig2 src/main.gig
+./gig-out/bin/gig build-exe -O ReleaseFast --zig-lib-dir lib -femit-bin=gig-out/bin/runner test/gig/runner.gig
+./gig-out/bin/runner ./gig-out/bin/gig lib test/gig -j 64
 ```
 
 Run Gig CLI commands:
 
 ```sh
-./zig-out/bin/gig version
-./zig-out/bin/gig fmt --check path/to/file.gig
-./zig-out/bin/gig ast-check -Werror path/to/file.gig
-./zig-out/bin/gig build-exe -Werror --zig-lib-dir ./lib path/to/main.gig
+./gig-out/bin/gig version
+./gig-out/bin/gig fmt --check path/to/file.gig
+./gig-out/bin/gig ast-check -Werror path/to/file.gig
+./gig-out/bin/gig build-exe -Werror --zig-lib-dir ./lib path/to/main.gig
 ```
 
 ## Architecture Overview

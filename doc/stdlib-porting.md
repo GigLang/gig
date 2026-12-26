@@ -11,7 +11,7 @@ blocks, and keep Zig's public names unless Gig's ownership/aliasing rules requir
 ## Running things
 
 ```sh
-GIG=./zig-out/bin/gig
+GIG=./gig-out/bin/gig
 # the tests of one library module, which live in the module's own file (like Zig's):
 $GIG test -Werror --test-filter <module> --zig-lib-dir lib --cache-dir "$(mktemp -d)" lib/std/std.gig
 # a standalone test file, or a program:
@@ -104,4 +104,4 @@ Inside a type's own file (or when a `unique` struct contains no raw pointers), p
   * Ensure `region(...)` clauses name every argument whose memory or borrows the result can hold (`region(self, m.*)` when copying slices of borrows), and include `_borrowed: [0]&T = .{}` if the returned view wraps only a raw pointer.
   * Never free or move backing memory through `&Self` while a slice returned by another `&Self` method may still view it (see `Io.Writer.Allocating`'s retired-buffer list).
   * Reject borrow-containing types (`std.meta.containsBorrow(T)`) when storing through `&Self` without propagating origins, and reject affine types (`std.meta.isAffine(T)`) in bitwise `dupe`/`copy` helpers.
-* Format every file with `./zig-out/bin/gig fmt` and ensure zero warnings under `-Werror`.
+* Format every file with `./gig-out/bin/gig fmt` and ensure zero warnings under `-Werror`.

@@ -4,13 +4,13 @@ How to migrate a subsystem of `src/` from Stage-0 Zig (`0.17.1`) to pure Gig (`0
 
 ## Running & Verifying
 
-With Stage-0 `./zig-out/bin/gig` built via `zig build -Dno-lib -j64`:
+With Stage-0 `./gig-out/bin/gig` built via `zig build -Dno-lib -j64`:
 
 ```sh
-GIG=./zig-out/bin/gig
+GIG=./gig-out/bin/gig
 # Test an individual ported compiler module (with leak-checking std.testing.allocator):
 $GIG test -Werror --stack 39845888 --zig-lib-dir lib --cache-dir "$(mktemp -d)" src/<path>.gig
-# Build and install the pure-Gig compiler executable (`zig-out/bin/gigc`):
+# Build and install the pure-Gig compiler executable (`gig-out/bin/gigc`):
 zig build gigc -Dno-lib -j64
 # Format-check `src/**/*.gig` and run the pure-Gig compiler E2E suite:
 zig build test-compiler-gig -Dno-lib -j64
@@ -21,7 +21,7 @@ zig build test-gig -Dno-lib -j64
 ```
 
 * Always pass `-Werror` and an isolated `--cache-dir` when running parallel checks.
-* Format every created/edited `.gig` file with `./zig-out/bin/gig fmt` and confirm `--check` exits `0`.
+* Format every created/edited `.gig` file with `./gig-out/bin/gig fmt` and confirm `--check` exits `0`.
 * Stage-0 `.zig` files in `src/` remain intact alongside `.gig` counterparts so `zig build` and `zig build test-gig` continue bootstrapping without disruption while `gigc` builds from `src/main.gig`.
 
 ## Target Scope (Matching `doc/stdlib-port.md`)

@@ -1,0 +1,191 @@
+//! Fast segregated power-of-two size-class allocator backed by 2 MiB slabs (`<= 1 MiB` blocks)
+//! and direct page mappings (`> 1 MiB` blocks).
+//!
+//! * `allocBytes` / `freeBytes` recycle `16 B .. 1 MiB` allocations in O(1) per-class freelists,
+//!   preventing unbounded arena growth in allocation-heavy workloads such as the compiler.
+//! * Allocations `> 1 MiB` are tracked in a doubly-linked list and returned to the backing
+//!   allocator immediately on `freeBytes`.
+//! * `deinit` releases all slabs and any remaining large allocations at once, so arena-style
+//!   callers remain leak-free at scope exit.
+
+const mem = @import("../mem.gig");
+const std = @import("../std.gig");
+
+const SlabAllocator = @This();
+
+const num_bins: usize = 17; // 16 B (2^4) .. 1 MiB (2^20)
+const max_binned_size: usize = 1 << 20;
+const slab_size: usize = 2 * 1024 * 1024;
+const slab_header_size: usize = 16;
+const big_header_size: usize = 64;
+
+const FreeNode = struct {
+    next: ?*raw FreeNode,
+};
+
+const Slab = struct {
+    next: ?*raw Slab,
+    size: usize,
+};
+
+const BigBlock = struct {
+    prev: ?*raw BigBlock,
+    next: ?*raw BigBlock,
+    total_size: usize,
+    _pad: usize,
+};
+
+pub const State = struct {
+    child: mem.Allocator,
+    slab_head: ?*raw Slab,
+    end_index: usize,
+    big_head: ?*raw BigBlock,
+    bins: [num_bins]?*raw FreeNode,
+};
+
+state: *raw State,
+
+const vtable: mem.Allocator.VTable = .{
+    .allocBytes = &allocBytes,
+    .freeBytes = &freeBytes,
+};
+
+pub fn init(child: mem.Allocator) mem.Allocator.Error!unique SlabAllocator {
+    unsafe {
+        const bytes = try child.vtable.allocBytes(child.ptr, @sizeOf(State), 16);
+        const st: *raw State = @ptrCast(@alignCast(bytes));
+        st.* = .{
+            .child = child,
+            .slab_head = null,
+            .end_index = 0,
+            .big_head = null,
+            .bins = [_]?*raw FreeNode{null} ** num_bins,
+        };
+        return .{ .state = st };
+    }
+}
+
+pub fn deinit(self: unique SlabAllocator) void {
+    unsafe {
+        const st = self.state;
+        const child = st.child;
+        var cur_slab = st.slab_head;
+        while (cur_slab) |s| {
+            cur_slab = s.next;
+            child.vtable.freeBytes(child.ptr, @ptrCast(s), s.size);
+        }
+        var cur_big = st.big_head;
+        while (cur_big) |b| {
+            cur_big = b.next;
+            child.vtable.freeBytes(child.ptr, @ptrCast(b), b.total_size);
+        }
+        child.vtable.freeBytes(child.ptr, @ptrCast(st), @sizeOf(State));
+    }
+}
+
+pub fn allocator(self: &SlabAllocator) region(self) mem.Allocator {
+    return unsafe(.{ .ptr = @ptrCast(self.state), .vtable = &vtable });
+}
+
+fn binIndexForLen(len: usize) (usize, usize) {
+    if (len <= 16) return .{ 0, 16 };
+    const shift: u6 = @intCast(64 - @clz(len - 1));
+    const bsize: usize = @as(usize, 1) << shift;
+    return .{ @as(usize, shift) - 4, bsize };
+}
+
+unsafe fn allocBytes(ctx: ?*raw anyopaque, len: usize, alignment: usize) mem.Allocator.Error![*]raw u8 {
+    const st: *raw State = @ptrCast(@alignCast(ctx.?));
+    const eff_align = if (alignment < 16) 16 else alignment;
+
+    if (len > max_binned_size or eff_align > 4096) {
+        const hdr_off = if (eff_align > big_header_size) eff_align else big_header_size;
+        const raw_need = hdr_off + len;
+        const total = (raw_need + 4095) & ~@as(usize, 4095);
+        const bytes = try st.child.vtable.allocBytes(st.child.ptr, total, 16);
+        const user_addr = @intFromPtr(bytes) + hdr_off;
+        const hdr: *raw BigBlock = @ptrFromInt(user_addr - big_header_size);
+        hdr.* = .{
+            .prev = null,
+            .next = st.big_head,
+            .total_size = total,
+            ._pad = hdr_off,
+        };
+        if (st.big_head) |bh| bh.prev = hdr;
+        st.big_head = hdr;
+        return @ptrFromInt(user_addr);
+    }
+
+    const bin, const bsize = binIndexForLen(len);
+    const step_align = eff_align;
+
+    if (st.bins[bin]) |head_node| {
+        if ((@intFromPtr(head_node) & (eff_align - 1)) == 0) {
+            st.bins[bin] = head_node.next;
+            return @ptrCast(head_node);
+        }
+    }
+
+    if (st.slab_head) |slab| {
+        const base = @intFromPtr(slab) + slab_header_size;
+        const addr = base + st.end_index;
+        const aligned = (addr + step_align - 1) & ~(step_align - 1);
+        const start = aligned - base;
+        const payload = slab.size - slab_header_size;
+        if (start <= payload and bsize <= payload - start) {
+            st.end_index = start + bsize;
+            return @ptrFromInt(aligned);
+        }
+    }
+
+    const bytes = try st.child.vtable.allocBytes(st.child.ptr, slab_size, 16);
+    const slab: *raw Slab = @ptrCast(@alignCast(bytes));
+    slab.* = .{ .next = st.slab_head, .size = slab_size };
+    st.slab_head = slab;
+    const base = @intFromPtr(slab) + slab_header_size;
+    const aligned = (base + step_align - 1) & ~(step_align - 1);
+    st.end_index = (aligned - base) + bsize;
+    return @ptrFromInt(aligned);
+}
+
+unsafe fn freeBytes(ctx: ?*raw anyopaque, ptr: [*]raw u8, len: usize) void {
+    const st: *raw State = @ptrCast(@alignCast(ctx.?));
+    const user_addr = @intFromPtr(ptr);
+    if (user_addr == 0) return;
+
+    if (len > max_binned_size) {
+        const hdr: *raw BigBlock = @ptrFromInt(user_addr - big_header_size);
+        if (hdr.prev) |p| {
+            p.next = hdr.next;
+        } else {
+            st.big_head = hdr.next;
+        }
+        if (hdr.next) |n| {
+            n.prev = hdr.prev;
+        }
+        const map_base: [*]raw u8 = @ptrFromInt(user_addr - hdr._pad);
+        st.child.vtable.freeBytes(st.child.ptr, map_base, hdr.total_size);
+        return;
+    }
+
+    const bin, _ = binIndexForLen(len);
+    const node: *raw FreeNode = @ptrCast(@alignCast(ptr));
+    node.next = st.bins[bin];
+    st.bins[bin] = node;
+}
+
+test "SlabAllocator: recycles binned blocks and frees large blocks" {
+    const slab = try init(std.heap.page_allocator);
+    const a = slab.allocator();
+    const s1 = try a.alloc(u64, 8, 42);
+    const addr1 = unsafe(@intFromPtr(s1.ptr));
+    a.free(u64, move s1);
+    const s2 = try a.alloc(u64, 8, 99);
+    const addr2 = unsafe(@intFromPtr(s2.ptr));
+    try std.testing.expectEqual(addr1, addr2);
+    a.free(u64, move s2);
+
+    const big = try a.alloc(u8, 2 * 1024 * 1024, 7);
+    try std.testing.expectEqual(@as(u8, 7), big.get(2 * 1024 * 1024 - 1));
+    a.free(u8, move big);
+}
